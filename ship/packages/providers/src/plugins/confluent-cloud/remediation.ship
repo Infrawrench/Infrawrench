@@ -1,0 +1,132 @@
+import { trim } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func idOf(resource: Json, fieldKey: string) string {
+    fVal := remediationField(resource.get("fields"), fieldKey)
+    if fVal != "" { return fVal }
+    return trim(resource.text("externalId"))
+}
+
+func envFlag(resource: Json) string {
+    env := remediationField(resource.get("fields"), "environmentId")
+    return env != "" ? " --environment " + shellQuote(env) : ""
+}
+
+func resizeCluster(resource: Json, currentSize: string, targetSize: string) Json[] {
+    id := idOf(resource, "clusterId")
+    target := parseNumber(targetSize)
+    current := parseNumber(currentSize)
+    if id == "" || !finite(target) || floor(target) != target || target < 1 {
+        return []
+    }
+    var steps: number[] = []
+    if finite(current) && floor(current) == current && current > target {
+        var cku = current - 1
+        for cku >= target && steps.length < 10 {
+            steps.push(cku)
+            cku = cku - 1
+        }
+    } else {
+        steps.push(target)
+    }
+    env := envFlag(resource)
+    var out: Json[] = []
+    for cku in steps {
+        desc := steps.length > 1 ?
+            "Shrink the Dedicated cluster to " + cku + " CKUs online; Confluent only shrinks one CKU at a time, so wait for each step to finish." :
+            "Resize the Dedicated cluster to " + cku + " CKUs online; billing follows the new size from the next hour."
+        out.push(Json {
+            tool: "confluent",
+            command: "confluent kafka cluster update " + shellQuote(id) + " --cku " + cku + env,
+            description: desc,
+            destructive: false
+        })
+    }
+    return out
+}
+
+func deleteCluster(resource: Json) Json[] {
+    id := idOf(resource, "clusterId")
+    if id == "" { return [] }
+    env := envFlag(resource)
+    return [
+        Json {
+            tool: "confluent",
+            command: "confluent kafka cluster describe " + shellQuote(id) + env + " --output json",
+            description: "Record the cluster's configuration before deleting it.",
+            destructive: false
+        },
+        Json {
+            tool: "confluent",
+            command: "confluent kafka topic list --cluster " + shellQuote(id) + env,
+            description: "List the topics that will be lost, to confirm nothing still needs them.",
+            destructive: false
+        },
+        Json {
+            tool: "confluent",
+            command: "confluent kafka cluster delete " + shellQuote(id) + env + " --force",
+            description: "Delete the cluster and every topic and record in it; Kafka clusters have no snapshot to restore from.",
+            destructive: true
+        }
+    ]
+}
+
+func deleteConnector(resource: Json) Json[] {
+    id := remediationField(resource.get("fields"), "connectorId")
+    cluster := remediationField(resource.get("fields"), "clusterId")
+    if id == "" || cluster == "" { return [] }
+    scope := " --cluster " + shellQuote(cluster) + envFlag(resource)
+    backup := id + "-connector.json"
+    return [
+        Json {
+            tool: "confluent",
+            command: "confluent connect cluster describe " + shellQuote(id) + scope + " --output json > " + shellQuote(backup),
+            description: "Save the connector's configuration so it can be recreated later.",
+            destructive: false
+        },
+        Json {
+            tool: "confluent",
+            command: "confluent connect cluster delete " + shellQuote(id) + scope + " --force",
+            description: "Delete the connector, which stops its task-hour billing (pausing it does not).",
+            destructive: true
+        }
+    ]
+}
+
+func deleteNetwork(resource: Json) Json[] {
+    id := idOf(resource, "networkId")
+    if id == "" { return [] }
+    env := envFlag(resource)
+    return [
+        Json {
+            tool: "confluent",
+            command: "confluent network describe " + shellQuote(id) + env + " --output json",
+            description: "Record the network's CIDR, zones and connection types before deleting it.",
+            destructive: false
+        },
+        Json {
+            tool: "confluent",
+            command: "confluent network delete " + shellQuote(id) + env + " --force",
+            description: "Delete the idle network; a new one would get new DNS names and need peering or private links set up again.",
+            destructive: true
+        }
+    ]
+}
+
+export func confluentRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        if rtId != "kafka-cluster" { return [] }
+        return resizeCluster(resource, finding.text("currentSize"), finding.text("targetSize"))
+    }
+
+    if rtId == "kafka-cluster" { return deleteCluster(resource) }
+    if rtId == "connector" { return deleteConnector(resource) }
+    if rtId == "network" { return deleteNetwork(resource) }
+    return []
+}

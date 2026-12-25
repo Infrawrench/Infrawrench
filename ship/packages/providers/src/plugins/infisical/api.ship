@@ -1,0 +1,282 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, trimEndChars, join, len, substring, contains, toLower } from "std/str"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HostServices, HttpHostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export struct InfisicalApi {
+    siteUrl: string
+    request: async (method: string, path: string, query: Json, bodyJson: Json) => Json
+    getAllOffset: async (path: string, listKey: string, query: Json, pageSize: number, maxPages: number, partial: bool) => Json
+}
+
+export func defaultSiteUrl() string {
+    return "https://app.infisical.com"
+}
+
+func tokenSkewMs() number { return 60000 }
+func defaultPageSize() number { return 100 }
+func defaultMaxPages() number { return 100 }
+
+export func normalizeSiteUrl(raw: string) string {
+    var url = trim(raw)
+    if url == "" { return defaultSiteUrl() }
+    if !testPattern("^https?://", "i", url) {
+        url = "https://" + url
+    }
+    url = trimEndChars(url, "/")
+    matches := findMatches("/api(/.*)?$", "i", url).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 0 {
+            suffix := parts[0].asText()
+            url = substring(url, 0, len(url) - len(suffix))
+        }
+    }
+    return url
+}
+
+export func readInfisicalCredentials(credentials: Json) Json {
+    clientId := trim(credentials.text("clientId"))
+    clientSecret := trim(credentials.text("clientSecret"))
+    if clientId == "" {
+        return Json { "ok": false, "error": "Infisical plugin: missing clientId credential" }
+    }
+    if clientSecret == "" {
+        return Json { "ok": false, "error": "Infisical plugin: missing clientSecret credential" }
+    }
+    return Json {
+        "ok": true,
+        creds: Json {
+            siteUrl: normalizeSiteUrl(credentials.text("siteUrl")),
+            clientId,
+            clientSecret,
+            organizationSlug: trim(credentials.text("organizationSlug")),
+            caCert: credentials.text("caCert")
+        }
+    }
+}
+
+export func buildInfisicalQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func appendInfisicalQuery(path: string, query: Json) string {
+    qs := buildInfisicalQuery(query)
+    if qs == "" { return path }
+    return contains(path, "?") ? path + "&" + qs : path + "?" + qs
+}
+
+export func formatInfisicalError(status: number, path: string, rawBody: string) string {
+    var detail = len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        errPart := parsed.get("error").kind() == "string" ? parsed.text("error") : ""
+        msgPart := parsed.get("message").kind() == "string" ? parsed.text("message") : ""
+        var parts: string[] = []
+        if errPart != "" { parts.push(errPart) }
+        if msgPart != "" { parts.push(msgPart) }
+        if parts.length > 0 { detail = join(parts, ": ") }
+    }
+    return "Infisical API error " + status + " for " + path + ": " + detail
+}
+
+func rawHttpCall(url: string, path: string, method: string, headers: Json, body: string, caCert: string, httpService: HttpHostServices) Json {
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if body != "" { req = req.set("body", jsonValue(body)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                status: 0,
+                headers: Json {},
+                body: "",
+                transportError: "Infisical network error for " + path
+            }
+        }
+        rawHeaders := res.get("headers")
+        var lowerH = Json {}
+        if rawHeaders.kind() == "object" {
+            for k in rawHeaders.keys() {
+                lowerH = lowerH.set(toLower(k), jsonValue(rawHeaders.text(k)))
+            }
+        }
+        return Json { status: res.num("status"), headers: lowerH, body: res.text("body") }
+    }
+    if caCert != "" {
+        return Json {
+            status: 0,
+            headers: Json {},
+            body: "",
+            transportError: "Infisical plugin: a custom CA certificate needs the host HTTP service, which is not available here"
+        }
+    }
+    var opts = Json {
+        vendor: "Infisical",
+        url,
+        errorPath: path,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if body != "" { opts = opts.set("body", jsonValue(body)) }
+    r := typedRestRequest(opts, HttpHostServices {})
+    return Json {
+        status: r.num("status"),
+        headers: r.get("headers"),
+        body: r.flag("ok") ? r.text("body") : r.text("error")
+    }
+}
+
+export func createInfisicalApi(creds: Json, services: HostServices) InfisicalApi {
+    siteUrl := creds.text("siteUrl")
+    clientId := creds.text("clientId")
+    clientSecret := creds.text("clientSecret")
+    organizationSlug := creds.text("organizationSlug")
+    caCert := creds.text("caCert")
+    httpService := httpOf(services)
+
+    var tokenValue = ""
+    var tokenExpiresAt = 0
+
+    doLogin := () => {
+        path := "/api/v1/auth/universal-auth/login"
+        var body = Json { clientId, clientSecret }
+        if organizationSlug != "" {
+            body = body.set("organizationSlug", jsonValue(organizationSlug))
+        }
+        hdrs := Json {
+            "Content-Type": "application/json",
+            Accept: "application/json"
+        }
+        res := rawHttpCall(siteUrl + path, path, "POST", hdrs, body.encode(), caCert, httpService)
+        if res.text("transportError") != "" {
+            return Json { "ok": false, status: 0, "error": res.text("transportError") }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        if status < 200 || status >= 300 {
+            return Json { "ok": false, status, "error": formatInfisicalError(status, path, rawBody) }
+        }
+        parsed := readJson(rawBody)
+        accessToken := parsed.kind() == "object" ? parsed.text("accessToken") : ""
+        if accessToken == "" {
+            return Json { "ok": false, status: 502, "error": "Infisical plugin: login returned no access token" }
+        }
+        ttlSec := parsed.get("expiresIn").kind() == "number" ? parsed.num("expiresIn") : 600
+        tokenValue = accessToken
+        tokenExpiresAt = now() + ttlSec * 1000
+        return Json { "ok": true, token: tokenValue }
+    }
+
+    getAccessToken := (force: bool) => {
+        if !force && tokenValue != "" && tokenExpiresAt - tokenSkewMs() > now() {
+            return Json { "ok": true, token: tokenValue }
+        }
+        return doLogin()
+    }
+
+    sendSignedIn := (method: string, path: string, query: Json, bodyJson: Json) => {
+        fullPath := appendInfisicalQuery(path, query)
+        url := siteUrl + fullPath
+        hasBody := bodyJson.present() && bodyJson.kind() != "null"
+        encodedBody := hasBody ? bodyJson.encode() : ""
+
+        sendOnce := (force: bool) => {
+            tok := getAccessToken(force)
+            if !tok.flag("ok") {
+                return Json { "ok": false, status: tok.num("status"), "error": tok.text("error") }
+            }
+            var hdrs = Json {
+                Authorization: "Bearer " + tok.text("token"),
+                Accept: "application/json"
+            }
+            if hasBody {
+                hdrs = hdrs.set("Content-Type", jsonValue("application/json"))
+            }
+            r := rawHttpCall(url, path, method, hdrs, encodedBody, caCert, httpService)
+            if r.text("transportError") != "" {
+                return Json { "ok": false, status: 0, "error": r.text("transportError") }
+            }
+            return Json { "ok": true, status: r.num("status"), headers: r.get("headers"), body: r.text("body") }
+        }
+
+        var attempt = sendOnce(false)
+        if !attempt.flag("ok") { return attempt }
+        if attempt.num("status") == 401 {
+            tokenValue = ""
+            attempt = sendOnce(true)
+            if !attempt.flag("ok") { return attempt }
+        }
+
+        var status = attempt.num("status")
+        rawBody := attempt.text("body")
+        if status == 204 && rawBody != "" { status = 200 }
+        if status < 200 || status >= 300 {
+            return Json {
+                "ok": false,
+                status,
+                headers: attempt.get("headers"),
+                body: null,
+                "error": formatInfisicalError(status, path, rawBody)
+            }
+        }
+        if status == 204 || rawBody == "" {
+            return Json { "ok": true, status, headers: attempt.get("headers"), body: null }
+        }
+        return Json { "ok": true, status, headers: attempt.get("headers"), body: readJson(rawBody) }
+    }
+
+    getAllOffset := (path: string, listKey: string, query: Json, pageSize: number, maxPages: number, partial: bool) => {
+        pSize := pageSize > 0 ? pageSize : defaultPageSize()
+        pMax := maxPages > 0 ? maxPages : defaultMaxPages()
+        var all: Json[] = []
+        var page = 0
+        for page < pMax {
+            var q = query.kind() == "object" ? query : Json {}
+            q = q.set("offset", jsonValue(page * pSize))
+            q = q.set("limit", jsonValue(pSize))
+            res := sendSignedIn("GET", path, q, jsonValue(null))
+            if !res.flag("ok") {
+                return Json { "ok": false, status: res.num("status"), items: [], "error": res.text("error") }
+            }
+            body := res.get("body")
+            checked := requireListPage(body, "Infisical", path, listKey)
+            if !checked.flag("ok") {
+                return Json { "ok": false, status: 0, items: [], "error": checked.text("error"), incompleteList: true }
+            }
+            rows := checked.rows("items")
+            for row in rows { all.push(row) }
+            hasTotal := body.get("totalCount").kind() == "number"
+            if rows.length < pSize || (hasTotal && all.length >= body.num("totalCount")) {
+                return Json { "ok": true, items: all }
+            }
+            page = page + 1
+        }
+        if partial {
+            return Json { "ok": true, items: all }
+        }
+        truncErr := listTruncatedError("Infisical", path, all.length, pMax, 0)
+        return Json { "ok": false, status: 0, items: [], "error": truncErr.errorMessage(), incompleteList: true }
+    }
+
+    return InfisicalApi {
+        siteUrl,
+        request: (method: string, path: string, query: Json, bodyJson: Json) => sendSignedIn(method, path, query, bodyJson),
+        getAllOffset: (path: string, listKey: string, query: Json, pageSize: number, maxPages: number, partial: bool) => getAllOffset(path, listKey, query, pageSize, maxPages, partial)
+    }
+}

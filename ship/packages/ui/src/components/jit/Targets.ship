@@ -1,0 +1,107 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { itemBy, serviceLimit, withItem } from "../services/form"
+import { inputStyle, labelStyle, secondary } from "../settings/styles"
+
+import { providerOptions, matchingRoles, addTarget } from "./policies"
+
+func scopeLabel(scope: string) string {
+    name := jsonField(scope,"name")
+    description := jsonField(scope,"description")
+    if description != "" && description != name { return name + " (" + description + ")" }
+    return name
+}
+
+export func Targets(org: string, token: string, instance: string, account: string, fields: string, view: string, change: (value: string) => void) {
+    var current = ""
+    var scopes = ""
+    var scopeId = ""
+    var requested = ""
+    var roles = ""
+    var roleId = ""
+    var filter = ""
+    var issue = ""
+    var version = 0
+    accountId := jsonField(account,"id")
+    labels := jsonField(account,"labels")
+    scopeName := account == "" ? "Scope" : jsonField(labels,"scopeLabel")
+    roleName := account == "" ? "Role" : jsonField(labels,"roleLabel")
+    key := instance + "/" + accountId
+    if current != key {
+        current = key
+        scopes = ""
+        scopeId = ""
+        filter = ""
+        issue = ""
+        requested = ""
+        if accountId != "" {
+            spawn (() => {
+                result := providerOptions(org,token,accountId,"")
+                if current != key { return }
+                issue = jsonField(result,"error")
+                scopes = result
+            })()
+        }
+    }
+    roleKey := key + "/" + scopeId
+    if requested != roleKey {
+        requested = roleKey
+        version = version + 1
+        generation := version
+        roles = ""
+        roleId = ""
+        if scopeId != "" {
+            issue = ""
+            spawn (() => {
+                result := providerOptions(org,token,accountId,scopeId)
+                if current != key || generation != version { return }
+                issue = jsonField(result,"error")
+                roles = result
+            })()
+        }
+    }
+    available := matchingRoles(jsonArrayItems(roles),filter)
+    targets := jsonSubArray(fields,"targets")
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class={labelStyle()}>What may be requested</span>
+            {targets.length > 0 ? (
+                <div class="flex flex-col gap-1 mb-2">
+                    {targets.map((item,i) => (
+                        <div class="flex items-center justify-between text-sm text-on-surface-secondary">
+                            <span>{jsonField(item,"roleName") + " · " + jsonField(item,"scopeName")}</span>
+                            <button class="text-xs text-danger" onClick={() => { change(withItem(fields,"targets",i,"")) }}>Remove</button>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex items-stretch gap-2">
+                <div class="flex flex-1 min-w-0 flex-col">
+                    <select id="jit-scope" ariaLabel={scopeName} class={inputStyle() + " h-[79px]"} value={scopeId} onChange={(v: string) => { scopeId = v }}>
+                        <option value="">{scopes == "" && accountId != "" ? "Loading…" : "Pick a " + scopeName}</option>
+                        {jsonArrayItems(scopes).map((item) => (<option value={jsonField(item,"id")}>{scopeLabel(item)}</option>))}
+                    </select>
+                </div>
+                <div class="flex flex-col flex-1 min-w-0 gap-1">
+                    <input class={inputStyle()} id="jit-role-filter" ariaLabel="Filter roles" placeholder="Filter roles" disabled={scopeId == ""}
+                        value={filter} onInput={(v: string) => { filter = v; roleId = "" }} />
+                    <select id="jit-role" ariaLabel={roleName} class={inputStyle()} value={roleId} disabled={scopeId == ""} onChange={(v: string) => { roleId = v }}>
+                        <option value="">{scopeId != "" && roles == "" ? "Loading…" : "Pick a " + roleName}</option>
+                        {available.map((role) => (
+                            <option value={jsonField(role,"id")}>{jsonField(role,"name") + (jsonField(role,"privileged") == "true" ? " ⚠" : "")}</option>
+                        ))}
+                    </select>
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <button class={secondary() + " w-full h-[79px]"} disabled={scopeId == "" || roleId == "" || targets.length >= serviceLimit(view,"maxTargets")}
+                    onClick={() => {
+                        chosenScope := itemBy(jsonArrayItems(scopes),"id",scopeId)
+                        chosenRole := itemBy(available,"id",roleId)
+                        change(addTarget(fields,chosenScope,chosenRole))
+                        roleId = ""
+                    }}>Add</button>
+                </div>
+            </div>
+            {issue != "" ? (<span role="alert" class="text-xs text-danger mt-2 whitespace-normal">{issue}</span>) : null}
+        </div>
+    )
+}

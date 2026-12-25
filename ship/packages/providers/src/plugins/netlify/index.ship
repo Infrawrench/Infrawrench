@@ -1,0 +1,123 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { ClientReply, HostServices, HttpHostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createNetlifyClient } from "./client"
+import { parseNetlifyStatusFeed } from "./status_feed"
+import { netlifyTerraformExport, mapNetlifyTerraformResource } from "./terraform"
+import { netlifyDeployEvents, toNetlifyDeployEvent } from "./deploy_events"
+import { completeNetlifyOAuth } from "./oauth"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseNetlifyStatusFeed(body)
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(netlifyTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapNetlifyTerraformResource(resource))
+    })
+    extra.put("deployEvents", (_args: Json[]) => ClientReply.Ok(netlifyDeployEvents()))
+    extra.put("toDeployEvent", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        target := args.length > 1 ? args[1] : jsonValue(null)
+        return ClientReply.Ok(toNetlifyDeployEvent(resource, target))
+    })
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createNetlifyClient(creds, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseNetlifyStatusFeed(body),
+        completeOAuthConnection: (tokens: Json, http: HttpHostServices) => completeNetlifyOAuth(tokens, http),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "netlify")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "[]"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        firstTypeId := p.resourceTypes[0].text("id")
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock response")
+                assertEq(replyJson(listReply).kind(), "array")
+                assertEq(replyJson(listReply).list().length, 0)
+
+                detailReply := client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":site-1",
+                    pluginId: "netlify",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "docs-site",
+                    status: "healthy",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                })
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => {
+                fail("expected PluginClient")
+            },
+        }
+    }
+
+    [test]
+    func status_feed_and_extra_hooks() {
+        p := plugin()
+        feedParser := p.parseStatusFeed
+        assert(feedParser != null, "expected parseStatusFeed hook")
+        if feedParser != null {
+            assertEq(feedParser("").length, 0)
+            assertEq(feedParser("{\"incidents\":[]}").length, 0)
+        }
+        extraMap := p.extra
+        assert(extraMap != null, "expected extra hooks")
+        if extraMap != null {
+            assert(extraMap.has("terraformExport"), "expected terraformExport hook")
+            assert(extraMap.has("deployEvents"), "expected deployEvents hook")
+        }
+    }
+}

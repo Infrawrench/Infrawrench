@@ -1,0 +1,104 @@
+import { compareText, dict, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { containsOnly, join, split, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { Caller, ToolAnswer, gave, wrong } from "./tool_call"
+import { createOne } from "./tool_resources"
+
+// A tool of its own for everything a provider can create.
+
+const made = dict<Json[]>()
+
+func safeName(text: string) string {
+    var out: string[] = []
+    for one in split(text, "") { out.push(containsOnly(one, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ? one : "_") }
+    return join(out, "")
+}
+
+func text(description: string) Json { return Json { description }.set("type", jsonValue("string")) }
+
+func fieldSchema(field: Json) Json {
+    kind := field.text("kind")
+    var shape = Json {}.set("type", jsonValue("string"))
+    if kind == "number" || kind == "boolean" { shape = Json {}.set("type", jsonValue([kind, "string"])) }
+    choices := field.rows("enumValues")
+    if kind == "enum" && choices.length > 0 { shape = shape.set(choices.length == 1 ? "const" : "enum", choices.length == 1 ? choices[0] : jsonValue(choices)) }
+    return field.text("description") != "" ? shape.set("description", field.get("description")) : shape
+}
+
+func toolFor(plugin: Plugin, kind: Json) Json {
+    provider := plugin.manifest.text("displayName")
+    var properties = Json {
+        accountId: text("Connected account id (see list_accounts)"),
+        parentResourceId: text("For sidecar plugins (e.g. creating a kubernetes resource inside a managed cluster): the parent resource id providing credentials; see list_resource_sidecars")
+    }
+    var required = ["accountId"]
+    for field in kind.rows("fields") {
+        properties = properties.set(field.text("key"), fieldSchema(field))
+        if field.flag("required") { required.push(field.text("key")) }
+    }
+    keyField := kind.get("agentVm").text("sshKeyFieldKey")
+    if keyField != "" {
+        properties = properties.set("sshKeyId", text("Stored org SSH key id (see list_ssh_keys); its public key is installed on the machine for SSH access. Alternative to " + keyField + "."))
+        if !properties.get(keyField).exists() { properties = properties.set(keyField, text("OpenSSH public key text to install for SSH access (alternative to sshKeyId)")) }
+    }
+    var about = kind.text("description")
+    if kind.text("apiDocsUrl") != "" {
+        about = trim(about)
+        if about != "" && !testPattern("[.!?]$", "", about) { about = about + "." }
+        about = trim(about + " " + provider + " API reference: " + kind.text("apiDocsUrl"))
+    }
+    return Json {
+        name: safeName(plugin.manifest.text("id")) + "_create_" + safeName(kind.text("id")),
+        title: "Create " + kind.text("displayName") + " (" + provider + ")",
+        description: "Create a new " + kind.text("displayName") + " via the " + provider + " plugin. Pass the connected accountId plus the type's fields. " + about,
+        schema: Json { properties, required }.set("type", jsonValue("object")),
+        risk: "write",
+        permission: "resources:write",
+        pluginId: plugin.manifest.get("id"),
+        creates: kind.get("id")
+    }
+}
+
+export func createTools() Json[] {
+    if made.has("all") {
+        var none: Json[] = []
+        return made.getOr("all", none)
+    }
+    var out: Json[] = []
+    for plugin in installedPlugins().values() {
+        for kind in plugin.resourceTypes { if kind.flag("supportsCreate") { out.push(toolFor(plugin, kind)) } }
+    }
+    ordered := sorted(out, (a: Json, b: Json) => compareText(a.text("name"), b.text("name")))
+    made.put("all", ordered)
+    return ordered
+}
+
+export func runCreate(call: Caller, tool: Json, input: Json) ToolAnswer {
+    var fields = Json {}
+    for key in input.keys() {
+        if key == "accountId" || key == "parentResourceId" || key == "sshKeyId" || !input.get(key).present() { continue }
+        value := input.get(key)
+        fields = fields.set(key, value.kind() == "string" ? value : jsonValue(value.encode()))
+    }
+    answer := createOne(call, tool, Json { pluginId: tool.get("pluginId"), accountId: input.get("accountId"), resourceTypeId: tool.get("creates"), fields, parentResourceId: input.get("parentResourceId"), sshKeyId: input.get("sshKeyId") })
+    return answer
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func every_creatable_type_has_a_tool() {
+        seen := dict<bool>()
+        for tool in createTools() {
+            assert(!seen.has(tool.text("name")), tool.text("name"))
+            seen.put(tool.text("name"), true)
+        }
+        assert(seen.has("aws_create_s3_bucket"), "a bucket")
+        assertEq(seen.size() > 1000, true)
+    }
+}

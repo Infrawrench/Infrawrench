@@ -1,0 +1,99 @@
+import { HttpReply, httpJson } from "std/http"
+import { testPattern } from "std/regex"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { recordAuditEvent } from "./auth"
+import { appUrl } from "./deliver"
+import { Pager, deliverPage, forgetPage, pageKey } from "./workflow_pages"
+
+// Pages from code that runs somewhere else: a health check, a deploy script.
+
+const HELP = "source must be 1-64 characters of letters, digits, \".\", \"_\" or \"-\", starting with a letter or digit."
+
+func named(source: string) bool { return testPattern("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", "", source) }
+
+func pagerOf(ctx: RouteContext, orgId: string, source: string, key: string) Pager {
+    return Pager { orgId, table: "external_pages", column: "source", sender: source, name: source, context: "Source: " + source, url: appUrl(ctx.services, "/org/" + orgId), pushData: Json { "type": "api_page", orgId, source, key }, lifecycleKey: "page:" + source + ":" + key }
+}
+
+func raise(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    source := ctx.bodyJson.text("source")
+    if !named(source) { return jsonError(400, HELP) }
+    key := pageKey(ctx.bodyJson)
+    answer := deliverPage(ctx.services, pagerOf(ctx, orgId, source, key), ctx.bodyJson)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "page.raise", "page", source + "/" + key, answer.dropKey("retryAt"))
+    return httpJson(200, answer, Json {})
+}
+
+func clear(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    source := ctx.req.queryParam("source")
+    if !named(source) { return jsonError(400, HELP) }
+    key := ctx.req.queryParam("key") != "" ? ctx.req.queryParam("key") : "default"
+    cleared := forgetPage(ctx.services, pagerOf(ctx, orgId, source, key), key)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "page.clear", "page", source + "/" + key, Json { cleared })
+    return httpJson(200, Json { cleared }, Json {})
+}
+
+export func pagesRoutes() Route[] {
+    return [
+        Route { method: "POST", pattern: "/api/org/:orgId/pages", auth: "org", permission: "pages:write", handler: (ctx: RouteContext) => raise(ctx) },
+        Route { method: "DELETE", pattern: "/api/org/:orgId/pages", auth: "org", permission: "pages:write", handler: (ctx: RouteContext) => clear(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlExec } from "std/sql"
+    import { jsonValue, readJson } from "std/json"
+    import { contains } from "std/str"
+    import { buildAad, encrypt, generateKey, jwtSignHs256 } from "std/crypto"
+    import { makeHttpRequest } from "std/http"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { ApiServices, Domain } from "./types"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { addMember, addOrganization, addUser } from "./identity"
+
+    [test]
+    func a_script_reaches_the_people_on_call_once() {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        key := generateKey()
+        var now = 1790000000
+        var asked: string[] = []
+        services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: key, nowSec: () => now, hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+            asked.push(req.text("body"))
+            return Json { status: 201, body: "{}" }
+        } } } }
+        addOrganization(services, "o", "Org", 0)
+        addUser(services, "u", "u@x.test", "U")
+        addMember(services, "o", "u", "owner")
+        api := makeApiRouter([Domain { name: "pages", routes: pagesRoutes() }], services)
+        who := Json { authorization: "Bearer " + jwtSignHs256(Json { sub: "u", email: "u@x.test", exp: now + 90000 }, "s", Json {}), "content-type": "application/json" }
+        send := (method: string, path: string, body: Json) => readJson(api.handle(makeHttpRequest(method, "https://app.test/api/org/o/pages" + path, who, body.encode())).bodyText())
+        page := Json { source: "deploy.sh", message: "It broke", title: "Deploy" }
+        // Nobody to tell is said, and does not start the cooldown.
+        assertEq(send("POST", "", page).flag("delivered"), false)
+        assertEq(send("POST", "", page).flag("suppressed"), false)
+        assertEq(send("POST", "", page.set("source", jsonValue("_x"))).text("error"), HELP)
+        sid := match encrypt("AC1", key, buildAad("twilio", "o", "accountSid")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        token := match encrypt("t", key, buildAad("twilio", "o", "authToken")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        for sql in [
+            "INSERT INTO twilio_settings (organization_id, enabled, from_number, encrypted_account_sid, account_sid_iv, encrypted_auth_token, auth_token_iv) VALUES ('o', TRUE, '+15550000', '" + sid.ciphertext + "', '" + sid.iv + "', '" + token.ciphertext + "', '" + token.iv + "')",
+            "INSERT INTO twilio_recipients (id, organization_id, display_name, phone_number, sms, voice) VALUES ('a', 'o', 'A', '+15551111', TRUE, FALSE)"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        sent := send("POST", "", page)
+        assert(sent.flag("delivered") && sent.num("sms") == 1, sent.encode())
+        assertEq(asked.length, 1)
+        assert(contains(asked[0], "Deploy"), asked[0])
+        again := send("POST", "", page)
+        assert(again.flag("suppressed") && !again.flag("delivered"), again.encode())
+        assertEq(asked.length, 1)
+        assertEq(send("POST", "", page.set("key", jsonValue("other"))).num("sms"), 1)
+        assertEq(send("DELETE", "?source=deploy.sh", Json {}).flag("cleared"), true)
+        assertEq(send("DELETE", "?source=deploy.sh", Json {}).flag("cleared"), false)
+        assertEq(send("POST", "", page).num("sms"), 1)
+    }
+}

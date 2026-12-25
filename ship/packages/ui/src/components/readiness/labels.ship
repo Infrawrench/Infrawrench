@@ -1,0 +1,62 @@
+export func statusKeys() string[] {
+    return ["vulnerable","hybrid","pq","not-affected","unknown"]
+}
+
+export func priorityKeys() string[] {
+    return ["1","2","3","4"]
+}
+
+export func statusName(key: string) string {
+    if key == "vulnerable" { return "Vulnerable" }
+    if key == "hybrid" { return "Hybrid" }
+    if key == "pq" { return "Post-quantum" }
+    if key == "not-affected" { return "Not affected" }
+    if key == "unreachable" { return "Unreachable" }
+    if key == "not-probed" { return "Not probed yet" }
+    return "Unknown"
+}
+
+export func tone(key: string) string {
+    if key == "vulnerable" { return "bg-red-500/10 text-danger" }
+    if key == "hybrid" { return "bg-surface-overlay text-info" }
+    if key == "pq" { return "bg-emerald-500/10 text-success" }
+    if key == "unreachable" { return "bg-surface-overlay text-on-surface-secondary" }
+    if key == "not-affected" || key == "not-probed" { return "bg-surface-overlay text-on-surface-tertiary" }
+    return "bg-amber-500/10 text-warning"
+}
+
+export func priorityLabel(key: string) string {
+    if key == "1" { return "1: Key exchange and encryption" }
+    if key == "2" { return "2: Certificates, SSH host keys and stored keys" }
+    if key == "3" { return "3: Short-lived signatures" }
+    if key == "4" { return "4: Hybrid, post-quantum and library signals" }
+    return key
+}
+
+export func sourceName(key: string) string {
+    if key == "infrastructure" { return "Synced resource" }
+    if key == "endpoint" { return "Endpoint probe" }
+    if key == "held-key" { return "Held key" }
+    if key == "static" { return "Static analysis" }
+    if key == "ai" { return "AI analysis" }
+    if key == "code-scanning" { return "Code scanning" }
+    if key == "ssh-keys" { return "SSH keys" }
+    if key == "trusted-ssh-hosts" { return "Trusted SSH hosts" }
+    if key == "ssh-tunnels" { return "SSH tunnels" }
+    return key
+}
+
+export func usageName(key: string) string {
+    if key == "key-exchange" { return "Key exchange" }
+    if key == "encryption" { return "Encryption" }
+    if key == "signature" { return "Signature" }
+    if key == "certificate" { return "Certificate" }
+    if key == "stored-key" { return "Stored key" }
+    if key == "ssh-host-key" { return "SSH host key" }
+    if key == "ssh-user-key" { return "SSH user key" }
+    if key == "library" { return "Library" }
+    if key == "confirmed" { return "Confirmed" }
+    if key == "possible" { return "Possible" }
+    if key == "likely" { return "Likely" }
+    return key
+}

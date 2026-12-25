@@ -1,0 +1,471 @@
+import { SecretHostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { canKeep, keepIfAble, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import { jsonValue, readJson } from "std/json"
+import { contains, endsWith, len, split, substring, trim } from "std/str"
+import { Dict } from "std/collections"
+import { parseOpenAiSseChunks } from "@infrawrench/ship-plugin-base"
+import {
+    doDelete,
+    doExternalRequest,
+    doGet,
+    doGetAll,
+    doPost,
+    doPut,
+    idSegment,
+    pickerOpts,
+    tailExternalId
+} from "./api"
+import {
+    executeDropletCommand,
+    executeReservedIpCommand,
+    executeVolumeCommand
+} from "./actions"
+import { safeParseJson } from "./service_listers"
+import { parsePromptArgs } from "./service_ops"
+
+const PLAYGROUND_KEY_FIELD = "__playgroundEndpointKey"
+
+func modelIdsOf(p: Json) string[] {
+    var out: string[] = []
+    for m in p.rows("models") {
+        id := m.kind() == "string" ? m.asText() : m.text("uuid")
+        if id != "" { out.push(id) }
+    }
+    return out
+}
+
+func normalizeRouterPolicy(p: Json) Json {
+    sel := p.get("selection_policy")
+    prefer := sel.kind() == "object" && sel.text("prefer") != "" ? sel.text("prefer") : "none"
+    var out = Json {
+        task_slug: p.text("task_slug"),
+        selection_policy: Json { prefer },
+        models: modelIdsOf(p)
+    }
+    if p.get("custom_task").present() {
+        out = out.set("custom_task", p.get("custom_task"))
+    }
+    return out
+}
+
+export func executeDoNoSqlCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    secrets: SecretHostServices,
+    getResource: (typeId: string, resId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    if typeId == "droplet" {
+        return executeDropletCommand(cfg, http, resourceId, command, rawArgs)
+    }
+    if typeId == "volume" {
+        return executeVolumeCommand(cfg, http, getResource, resourceId, accountId, command, rawArgs)
+    }
+    if typeId == "reserved-ip" {
+        return executeReservedIpCommand(cfg, http, resourceId, command, rawArgs)
+    }
+
+    if typeId == "managed-database" && command == "make-db-user" {
+        clusterId := tailExternalId(resourceId)
+        values := parsePromptArgs(rawArgs)
+        name := trim(values.text("name"))
+        if name == "" { return Json { ok: false, error: "Username is required." } }
+        if !canKeep(secrets) {
+            return Json { ok: false, error: "This host can't persist credentials, so the user couldn't be stored." }
+        }
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { return seg }
+        clusterPath := "/databases/" + seg.text("value")
+        var engine = ""
+        cRes := doGet(cfg, http, clusterPath, Json {})
+        if cRes.flag("ok") {
+            engine = cRes.get("body").get("database").text("engine")
+        }
+        var body = Json { name }
+        if engine == "kafka" {
+            topic := trim(values.text("topic")) != "" ? trim(values.text("topic")) : "*"
+            permission := trim(values.text("permission")) != "" ? trim(values.text("permission")) : "admin"
+            body = body.set("settings", Json { acl: [Json { topic, permission }] })
+        }
+        postRes := doPost(cfg, http, clusterPath + "/users", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        user := postRes.get("body").get("user")
+        uname := user.text("name") != "" ? user.text("name") : name
+        dbUserId := accountId + ":db-user:" + clusterId + ":" + uname
+        var stored = false
+        for pair in [["password", "password"], ["accessCert", "access_cert"], ["accessKey", "access_key"]] {
+            value := user.text(pair[1])
+            if value == "" { continue }
+            kept := keepValue(secrets, dbUserId, pair[0], value)
+            if !kept.flag("ok") { return kept }
+            stored = true
+        }
+        if !stored {
+            return Json {
+                ok: false,
+                error: "DigitalOcean returned no credential for the new user. Ensure the API token has the `database:view_credentials` scope, then try again."
+            }
+        }
+        return Json { ok: true, body: null }
+    }
+
+    if typeId == "gen-ai-agent" {
+        seg := idSegment(tailExternalId(resourceId))
+        if !seg.flag("ok") { return seg }
+        agentSeg := seg.text("value")
+        values := parsePromptArgs(rawArgs)
+
+        if command == "attach-knowledge-base" {
+            kbUuid := values.text("knowledgeBaseUuid")
+            if kbUuid == "" { return Json { ok: false, error: "Pick a knowledge base." } }
+            kbSeg := idSegment(kbUuid)
+            if !kbSeg.flag("ok") { return kbSeg }
+            res := doPost(cfg, http, "/gen-ai/agents/" + agentSeg + "/knowledge_bases/" + kbSeg.text("value"), Json {}, jsonValue(null))
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+        if command == "detach-knowledge-base" {
+            kbUuid := values.text("knowledgeBaseUuid")
+            if kbUuid == "" { return Json { ok: false, error: "Missing knowledge base UUID." } }
+            kbSeg := idSegment(kbUuid)
+            if !kbSeg.flag("ok") { return kbSeg }
+            res := doDelete(cfg, http, "/gen-ai/agents/" + agentSeg + "/knowledge_bases/" + kbSeg.text("value"), Json {})
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+        if command == "attach-child-agent" {
+            childUuid := values.text("childAgentUuid")
+            if childUuid == "" { return Json { ok: false, error: "Pick an agent to route to." } }
+            cSeg := idSegment(childUuid)
+            if !cSeg.flag("ok") { return cSeg }
+            var body = Json {}
+            if values.text("routeName") != "" { body = body.set("route_name", jsonValue(values.text("routeName"))) }
+            if values.text("ifCase") != "" { body = body.set("if_case", jsonValue(values.text("ifCase"))) }
+            res := doPost(cfg, http, "/gen-ai/agents/" + agentSeg + "/child_agents/" + cSeg.text("value"), Json {}, body)
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+        if command == "detach-child-agent" {
+            childUuid := values.text("childAgentUuid")
+            if childUuid == "" { return Json { ok: false, error: "Missing child agent UUID." } }
+            cSeg := idSegment(childUuid)
+            if !cSeg.flag("ok") { return cSeg }
+            res := doDelete(cfg, http, "/gen-ai/agents/" + agentSeg + "/child_agents/" + cSeg.text("value"), Json {})
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+        if command == "attach-function" {
+            name := trim(values.text("functionName"))
+            faasName := trim(values.text("faasName"))
+            faasNamespace := trim(values.text("faasNamespace"))
+            if name == "" || faasName == "" || faasNamespace == "" {
+                return Json { ok: false, error: "Function name, FaaS function name, and FaaS namespace are all required." }
+            }
+            var body = Json {
+                function_name: name,
+                faas_name: faasName,
+                faas_namespace: faasNamespace
+            }
+            if values.text("description") != "" { body = body.set("description", jsonValue(values.text("description"))) }
+            if values.text("inputSchema") != "" { body = body.set("input_schema", safeParseJson(values.text("inputSchema"))) }
+            if values.text("outputSchema") != "" { body = body.set("output_schema", safeParseJson(values.text("outputSchema"))) }
+            res := doPost(cfg, http, "/gen-ai/agents/" + agentSeg + "/functions", Json {}, body)
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+        if command == "detach-function" {
+            fnUuid := values.text("functionUuid")
+            if fnUuid == "" { return Json { ok: false, error: "Missing function UUID." } }
+            fnSeg := idSegment(fnUuid)
+            if !fnSeg.flag("ok") { return fnSeg }
+            res := doDelete(cfg, http, "/gen-ai/agents/" + agentSeg + "/functions/" + fnSeg.text("value"), Json {})
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+    }
+
+    if typeId == "gen-ai-knowledge-base" {
+        kbUuid := tailExternalId(resourceId)
+        seg := idSegment(kbUuid)
+        if !seg.flag("ok") { return seg }
+        kbSeg := seg.text("value")
+        values := parsePromptArgs(rawArgs)
+
+        if command == "add-spaces-source" {
+            picked := trim(values.text("spacesBucket"))
+            var bucketName = ""
+            var region = ""
+            if contains(picked, "|") {
+                parts := split(picked, "|")
+                bucketName = parts.length > 0 ? trim(parts[0]) : ""
+                region = parts.length > 1 ? trim(parts[1]) : ""
+            } else {
+                bucketName = trim(values.text("spacesBucketName") != "" ? values.text("spacesBucketName") : picked)
+                region = trim(values.text("spacesRegion"))
+            }
+            if bucketName == "" { return Json { ok: false, error: "Pick or enter a Spaces bucket." } }
+            if region == "" { return Json { ok: false, error: "Pick the bucket's region." } }
+            itemPath := trim(values.text("itemPath"))
+            var sp = Json { bucket_name: bucketName, region }
+            if itemPath != "" { sp = sp.set("item_path", jsonValue(itemPath)) }
+            res := doPost(cfg, http, "/gen-ai/knowledge_bases/" + kbSeg + "/data_sources", Json {}, Json {
+                knowledge_base_uuid: kbUuid,
+                spaces_data_source: sp
+            })
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+
+        if command == "add-web-source" {
+            baseUrl := trim(values.text("baseUrl"))
+            if baseUrl == "" { return Json { ok: false, error: "Enter a base URL to crawl." } }
+            crawlingOption := trim(values.text("crawlingOption")) != "" ? trim(values.text("crawlingOption")) : "SCOPED"
+            res := doPost(cfg, http, "/gen-ai/knowledge_bases/" + kbSeg + "/data_sources", Json {}, Json {
+                knowledge_base_uuid: kbUuid,
+                web_crawler_data_source: Json {
+                    base_url: baseUrl,
+                    crawling_option: crawlingOption,
+                    embed_media: values.text("embedMedia") == "yes"
+                }
+            })
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+
+        if command == "remove-data-source" {
+            dsUuid := trim(values.text("dataSourceUuid"))
+            if dsUuid == "" { return Json { ok: false, error: "Missing data source UUID." } }
+            dsSeg := idSegment(dsUuid)
+            if !dsSeg.flag("ok") { return dsSeg }
+            res := doDelete(cfg, http, "/gen-ai/knowledge_bases/" + kbSeg + "/data_sources/" + dsSeg.text("value"), Json {})
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+
+        if command == "start-indexing" || command == "reindex-source" {
+            dsUuid := trim(values.text("dataSourceUuid"))
+            var body = Json { knowledge_base_uuid: kbUuid }
+            if dsUuid != "" { body = body.set("data_source_uuids", jsonValue([dsUuid])) }
+            res := doPost(cfg, http, "/gen-ai/indexing_jobs", Json {}, body)
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+
+        if command == "cancel-indexing" {
+            jobUuid := trim(values.text("jobUuid"))
+            if jobUuid == "" { return Json { ok: false, error: "Missing indexing job UUID." } }
+            jSeg := idSegment(jobUuid)
+            if !jSeg.flag("ok") { return jSeg }
+            res := doPut(cfg, http, "/gen-ai/indexing_jobs/" + jSeg.text("value") + "/cancel", Json {}, Json { uuid: jobUuid })
+            return res.flag("ok") ? Json { ok: true, body: null } : res
+        }
+    }
+
+    if typeId == "gen-ai-model-router" {
+        routerUuid := tailExternalId(resourceId)
+        seg := idSegment(routerUuid)
+        if !seg.flag("ok") { return seg }
+        routerPath := "/gen-ai/models/routers/" + seg.text("value")
+        values := parsePromptArgs(rawArgs)
+
+        if command == "save-router-policy" {
+            task := trim(values.text("task"))
+            if task == "" { return Json { ok: false, error: "Pick a task for this policy." } }
+            prefer := trim(values.text("prefer")) != "" ? trim(values.text("prefer")) : "none"
+            var models: string[] = []
+            parsedModels := readJson(values.text("modelIds"))
+            if parsedModels.kind() == "array" {
+                for m in parsedModels.list() {
+                    if m.asText() != "" { models.push(m.asText()) }
+                }
+            }
+            originalTask := trim(values.text("originalTask"))
+
+            curRes := doGet(cfg, http, routerPath, Json {})
+            if !curRes.flag("ok") { return curRes }
+            r := curRes.get("body").get("model_router")
+            rCfg := r.get("config").kind() == "object" ? r.get("config") : Json {}
+
+            if models.length == 0 {
+                presetsRes := doGetAll(cfg, http, "/gen-ai/models/routers/tasks/presets", "tasks", pickerOpts())
+                if presetsRes.flag("ok") {
+                    for preset in presetsRes.rows("items") {
+                        if preset.text("task_slug") == task {
+                            for pm in preset.rows("models") {
+                                if pm.asText() != "" { models.push(pm.asText()) }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if models.length == 0 {
+                return Json { ok: false, error: "No models selected and the task has no default models. Pick at least one." }
+            }
+
+            replaceTarget := originalTask != "" ? originalTask : task
+            var nextPolicies: Json[] = []
+            for p in rCfg.rows("policies") {
+                norm := normalizeRouterPolicy(p)
+                tSlug := norm.text("task_slug")
+                if tSlug != replaceTarget && tSlug != task {
+                    nextPolicies.push(norm)
+                }
+            }
+            nextPolicies.push(Json {
+                task_slug: task,
+                selection_policy: Json { prefer },
+                models
+            })
+
+            var putBody = Json {
+                uuid: routerUuid,
+                name: r.text("name"),
+                fallback_models: rCfg.rows("fallback_models"),
+                policies: nextPolicies
+            }
+            if r.text("description") != "" {
+                putBody = putBody.set("description", jsonValue(r.text("description")))
+            }
+            putRes := doPut(cfg, http, routerPath, Json {}, putBody)
+            return putRes.flag("ok") ? Json { ok: true, body: null } : putRes
+        }
+
+        if command == "remove-router-policy" {
+            task := trim(values.text("task"))
+            if task == "" { return Json { ok: false, error: "Missing task slug." } }
+            curRes := doGet(cfg, http, routerPath, Json {})
+            if !curRes.flag("ok") { return curRes }
+            r := curRes.get("body").get("model_router")
+            rCfg := r.get("config").kind() == "object" ? r.get("config") : Json {}
+            var nextPolicies: Json[] = []
+            for p in rCfg.rows("policies") {
+                norm := normalizeRouterPolicy(p)
+                if norm.text("task_slug") != task {
+                    nextPolicies.push(norm)
+                }
+            }
+            var putBody = Json {
+                uuid: routerUuid,
+                name: r.text("name"),
+                fallback_models: rCfg.rows("fallback_models"),
+                policies: nextPolicies
+            }
+            if r.text("description") != "" {
+                putBody = putBody.set("description", jsonValue(r.text("description")))
+            }
+            putRes := doPut(cfg, http, routerPath, Json {}, putBody)
+            return putRes.flag("ok") ? Json { ok: true, body: null } : putRes
+        }
+    }
+
+    return Json { ok: false, error: "DigitalOcean plugin: executeNoSqlCommand not supported for type \"" + typeId + "\"" }
+}
+
+func getOrMintPlaygroundKey(
+    cfg: Json,
+    http: HttpHostServices,
+    secrets: SecretHostServices,
+    playgroundKeyCache: Dict<string>,
+    agentUuid: string,
+    agentResourceId: string
+) Json {
+    if playgroundKeyCache.has(agentUuid) {
+        return Json { ok: true, key: playgroundKeyCache.getOr(agentUuid, "") }
+    }
+    kept := readKept(secrets, agentResourceId, PLAYGROUND_KEY_FIELD)
+    if !kept.flag("ok") { return kept }
+    stored := kept.text("value")
+    if stored != "" {
+        playgroundKeyCache.put(agentUuid, stored)
+        return Json { ok: true, key: stored }
+    }
+    seg := idSegment(agentUuid)
+    if !seg.flag("ok") { return seg }
+    res := doPost(cfg, http, "/gen-ai/agents/" + seg.text("value") + "/api_keys", Json {}, Json {
+        name: "infrawrench-playground"
+    })
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    info := body.get("api_key_info")
+    secret := info.kind() == "object" && info.text("secret_key") != "" ? info.text("secret_key") : body.text("secret_key")
+    if secret == "" {
+        return Json {
+            ok: false,
+            error: "DigitalOcean didn't return an endpoint access key secret. Confirm the API token has the `genai:create` scope and try again."
+        }
+    }
+    playgroundKeyCache.put(agentUuid, secret)
+    // The next chat makes another when this one could not be kept.
+    _kept := keepIfAble(secrets, agentResourceId, PLAYGROUND_KEY_FIELD, secret)
+    return Json { ok: true, key: secret }
+}
+
+func trimTrailingSlashes(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func runDoChatEvents(
+    cfg: Json,
+    http: HttpHostServices,
+    secrets: SecretHostServices,
+    playgroundKeyCache: Dict<string>,
+    typeId: string,
+    resourceId: string,
+    messages: Json[]
+) Json[] {
+    if typeId != "gen-ai-agent" {
+        return [Json { kind: "error", message: "DigitalOcean plugin: streamChatMessage not supported for type \"" + typeId + "\"." }]
+    }
+    agentUuid := tailExternalId(resourceId)
+    if agentUuid == "" {
+        return [Json { kind: "error", message: "Couldn't determine the agent UUID." }]
+    }
+    seg := idSegment(agentUuid)
+    if !seg.flag("ok") {
+        return [Json { kind: "error", message: seg.text("error") }]
+    }
+
+    agentRes := doGet(cfg, http, "/gen-ai/agents/" + seg.text("value"), Json {})
+    if !agentRes.flag("ok") {
+        return [Json { kind: "error", message: agentRes.text("error") }]
+    }
+    deploymentUrl := agentRes.get("body").get("agent").get("deployment").text("url")
+    if deploymentUrl == "" {
+        return [Json {
+            kind: "error",
+            message: "Agent has no deployment URL yet. Wait for the agent to finish provisioning and reload."
+        }]
+    }
+
+    keyRes := getOrMintPlaygroundKey(cfg, http, secrets, playgroundKeyCache, agentUuid, resourceId)
+    if !keyRes.flag("ok") {
+        return [Json { kind: "error", message: keyRes.text("error") }]
+    }
+
+    var wireMessages: Json[] = []
+    for m in messages {
+        wireMessages.push(Json { role: m.text("role"), content: m.text("content") })
+    }
+    endpoint := trimTrailingSlashes(deploymentUrl) + "/api/v1/chat/completions"
+    reqBody := Json {
+        messages: wireMessages,
+        stream: true,
+        stream_options: Json { include_usage: true }
+    }
+    res := doExternalRequest(
+        http,
+        "POST",
+        endpoint,
+        endpoint,
+        Json {
+            Authorization: "Bearer " + keyRes.text("key"),
+            "Content-Type": "application/json",
+            Accept: "text/event-stream"
+        },
+        reqBody.encode(),
+        "text"
+    )
+    if !res.flag("ok") {
+        return [Json { kind: "error", message: "Agent endpoint returned " + res.num("status") + ": " + res.text("error") }]
+    }
+    return parseOpenAiSseChunks(res.text("body"))
+}

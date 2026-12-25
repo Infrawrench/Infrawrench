@@ -1,0 +1,69 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { Downloads } from "./Downloads"
+import { StatusIcon } from "./Nodes"
+import { statusName } from "./Actions"
+
+func Machine(cloud: string) {
+    return (
+        <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs">
+            <div class="flex items-center gap-1 rounded bg-surface-sunken px-2 py-0.5">
+                <icon name="cloud" class="size-3" />
+                <span>Cloud job</span>
+            </div>
+            <span class="font-mono text-on-surface-muted">{jsonField(cloud,"label")}</span>
+            {jsonField(cloud,"state") != "" ? <span class="text-on-surface-faint">{jsonField(cloud,"state")}</span> : null}
+            {jsonField(cloud,"executor") != "" ? <span class="font-mono text-on-surface-faint">{jsonField(cloud,"executor")}</span> : null}
+            {jsonField(cloud,"reason") != "" ? <p class="w-full text-on-surface-muted whitespace-normal">{jsonField(cloud,"reason")}</p> : null}
+        </div>
+    )
+}
+
+export func JobLog(org: string, token: string, runId: string, job: string, truncated: bool) {
+    status := jsonField(job,"status")
+    files := jsonSubArray(job,"kept")
+    lent := jsonSubArray(job,"lent")
+    lines := jsonSubArray(job,"lines")
+    return (
+        <div class="flex min-w-0 flex-col rounded-md border border-border bg-surface overflow-hidden">
+            <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+                <StatusIcon status={status} size={16} />
+                <h3 class="min-w-0 truncate text-sm font-semibold text-on-surface">{jsonField(job,"name")}</h3>
+                <span class="text-xs text-on-surface-faint">{status == "skipped" ? "Skipped" : statusName(status)}</span>
+                <span class="ml-auto text-xs text-on-surface-faint">{jsonField(job,"time")}</span>
+            </div>
+            {jsonField(job,"machine") != "" ? <Machine cloud={jsonField(job,"machine")} /> : null}
+            {lent.length > 0 ? (
+                <div class="flex flex-wrap gap-4 border-b border-border px-4 py-2 text-xs" ariaLabel="Lent to this job">
+                    {lent.map((item) => (
+                        <div class="flex gap-1.5">
+                            <span class="text-on-surface-faint">{jsonField(item,"label")}</span>
+                            <span class="font-mono text-on-surface-muted">{jsonField(item,"names")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            {jsonField(job,"reason") != "" ? <p class="border-b border-border px-4 py-2 text-xs text-on-surface-muted whitespace-normal">{jsonField(job,"reason")}</p> : null}
+            {files.length > 0 ? (
+                <div class="border-b border-border p-3">
+                    <Downloads org={org} token={token} runId={runId} files={files} showJob={false} />
+                </div>
+            ) : null}
+            {truncated ? (
+                <p class="border-b border-border px-4 py-2 text-xs text-warning whitespace-normal">{"The run printed more than the live log keeps; later output shows when it finishes."}</p>
+            ) : null}
+            {lines.length > 0 ? (
+                <div class="flex flex-col max-h-[574px] min-h-48 overflow-y-auto overflow-x-auto bg-surface-sunken px-4 py-3 font-mono text-[11px] leading-5 text-on-surface"
+                    id={"ci-log-" + jsonField(job,"uid")} scrollEndKey={jsonField(job,"uid") + "/" + jsonField(job,"lines").length} scrollEndThreshold={24} role="log" ariaLabel="Job output">
+                    {lines.map((line) => (
+                        <div class="flex shrink-0 min-h-5">
+                            <span class={jsonField(line,"stream") == "stderr" ? "whitespace-pre text-danger shrink-0" : "whitespace-pre shrink-0"}>{jsonField(line,"line")}</span>
+                            {jsonField(line,"errorSuffix") != "" ? <span class="whitespace-pre text-danger shrink-0">{jsonField(line,"errorSuffix")}</span> : null}
+                        </div>
+                    ))}
+                </div>
+            ) : (
+                <p class="px-4 py-6 text-xs text-on-surface-faint">{status == "pending" ? "This job has not started yet." : status == "running" ? "No output yet." : "This job printed nothing."}</p>
+            )}
+        </div>
+    )
+}

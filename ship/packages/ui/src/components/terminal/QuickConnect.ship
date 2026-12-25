@@ -1,0 +1,163 @@
+import { loadPref, savePref } from "std/app"
+import { toLower, trim } from "std/str"
+import { sshKeys } from "@infrawrench/ship-providers/ssh/keys"
+import { readJson, jsonField, jsonArrayItems, jsonSet } from "std/json"
+import { orgRequest } from "../organization"
+import { KeyGroup, group, usable } from "./Keys"
+import { setText } from "../services/form"
+
+func matchKey(rows: string[], username: string, current: string) string {
+    for row in rows {
+        if toLower(jsonField(row,"name")) == toLower(username) { return jsonField(row,"id") }
+    }
+    if current != "" || rows.length == 0 { return current }
+    return jsonField(rows[0],"id")
+}
+
+export func QuickConnect(org: string, token: string, target: string, instance: string, connect: (data: string) => void) {
+    var current = ""
+    var username = ""
+    var selected = ""
+    var keys: string[] = []
+    var forward = false
+    var waiting = false
+    var issue = ""
+    pref := "ssh:agentForward:" + org + ":" + jsonField(target,"accountId") + ":" + jsonField(target,"resourceId")
+    var adding = false
+    var saving = false
+    var keyName = ""
+    var privateText = ""
+    var removing = ""
+    var submit = false
+    var preferred = ""
+    var refresh = false
+    if current != instance {
+        current = instance
+        username = jsonField(target,"sshUsername")
+        forward = loadPref(pref) == "1"
+        keys = []
+        issue = ""
+        selected = ""
+        preferred = ""
+        saving = false
+        adding = false
+        removing = ""
+        keyName = ""
+        privateText = ""
+        submit = false
+        refresh = true
+    }
+    if refresh {
+        refresh = false
+        waiting = true
+        scope := instance
+        oid := org
+        tok := token
+        input := target
+        pickId := preferred
+        preferred = ""
+        spawn (() => {
+            data := oid == "" ? sshKeys(readJson(input).set("action","list")).encode() : orgRequest(oid,tok,"GET","/ssh-keys","")
+            if current != scope { return }
+            // Imported cloud keys only have a public half on the server.
+            keys = usable(jsonArrayItems(data))
+            selected = pickId == "" ? matchKey(keys,username,"") : pickId
+            issue = jsonField(data,"error")
+            waiting = false
+        })()
+    }
+    canSave := !waiting && !saving && trim(keyName) != "" && trim(privateText) != ""
+    if org == "" && !saving && (removing != "" || submit) {
+        saving = true
+        submit = false
+        issue = ""
+        entry := removing
+        scope := instance
+        removing = ""
+        request := entry == ""
+            ? setText(setText(setText(target,"action","save"),"name",trim(keyName)),"privateKey",privateText)
+            : setText(setText(target,"action","remove"),"id",entry)
+        privateText = ""
+        spawn (() => {
+            result := sshKeys(readJson(request)).encode()
+            if current != scope { return }
+            saving = false
+            issue = jsonField(result,"error")
+            if issue == "" {
+                adding = false
+                keyName = ""
+                preferred = entry == "" ? jsonField(result,"id") : selected == entry ? "" : selected
+                refresh = true
+            }
+        })()
+    }
+    disabled := saving || waiting || adding || selected == "" || trim(username) == ""
+    pick := (id: string) => { if !saving { selected = id } }
+    forget := (id: string) => { if org == "" && !adding && !saving { removing = id } }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-y-auto">
+            <div class="shrink-0 flex items-center gap-2 px-3 py-1.5 border-b border-border bg-surface">
+                <input type="checkbox" id="forward-agent" ariaLabel="Forward SSH agent" checked={forward} onChange={(v: bool) => {
+                    forward = v
+                    savePref(pref,v ? "1" : "0")
+                }} />
+                <label htmlFor="forward-agent" class="text-xs text-on-surface-muted">Forward SSH agent</label>
+                <span class="text-[10px] text-on-surface-faint" title="A compromised remote could use this key against other hosts. Only enable for hosts you trust.">(forwards your selected key; applies on next connect)</span>
+            </div>
+            <div class="shrink-0 flex items-center gap-2 px-4 py-2 border-t border-b border-border">
+                <span class="font-mono text-success text-xs">SSH</span>
+                <span class="font-mono text-on-surface-muted text-xs">{jsonField(target,"sshHost")}</span>
+            </div>
+            <div class="px-4 pb-4 pt-3 flex flex-col gap-3">
+                <div class="flex items-center gap-3">
+                    <label htmlFor="ssh-username" class="text-xs text-on-surface-muted w-20 shrink-0">Username</label>
+                    <input id="ssh-username" ariaLabel="Username" placeholder="root" spellCheck={false} class="flex-1 bg-surface-raised border border-border-strong rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary font-mono" value={username} onInput={(v: string) => { username = v; selected = matchKey(keys,v,selected) }} />
+                </div>
+                <div class="flex items-start gap-3">
+                    <span class="text-xs text-on-surface-muted w-20 shrink-0 pt-1">SSH Key</span>
+                    <div class="flex flex-col flex-1 min-w-0 gap-1.5">
+                        {issue != "" ? (<span class="text-xs text-danger py-1" role="alert">{issue}</span>) : null}
+                        {waiting ? (<span class="text-xs text-on-surface-faint py-1">Loading…</span>) : (
+                            <div class="flex flex-col gap-1.5" role="radiogroup" ariaLabel="SSH Key">
+                                {keys.length == 0 && issue == "" ? (<span class="text-xs text-on-surface-faint py-1">No SSH keys available.</span>) : null}
+                                {org == "" ? (
+                                    <KeyGroup rows={group(keys,true)} title="System (~/.ssh)" prefix="~/.ssh/" selected={selected} busy={saving || adding} pick={pick} forget={forget} />
+                                ) : null}
+                                <KeyGroup rows={group(keys,false)} title={org == "" ? "Saved keys" : "Cloud keys"} prefix={org == "" ? "" : "cloud/"}
+                                    selected={selected} busy={saving || adding} pick={pick} forget={forget} />
+                            </div>
+                        )}
+                        {org != "" ? null : adding ? (
+                            <div class="flex flex-col gap-2 mt-1.5">
+                                <input id="ssh-key-name" ariaLabel="Key name" autoFocus={true} disabled={saving} value={keyName}
+                                    class="w-full bg-surface-overlay border border-border-strong rounded px-2 py-1 text-xs text-on-surface-secondary"
+                                    placeholder="Key name (e.g. my-droplet-key)" onInput={(v: string) => { keyName = v }} />
+                                <textarea id="ssh-key-private" ariaLabel="Private key" rows={5} disabled={saving} value={privateText}
+                                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"
+                                    autoComplete="off" spellCheck={false} class="w-full bg-surface-overlay border border-border-strong rounded px-2 py-1.5 text-xs text-on-surface-secondary font-mono resize-none"
+                                    onInput={(v: string) => { privateText = v }} />
+                                <div class="flex gap-2 justify-end">
+                                    <button class="px-3 py-1 text-xs text-on-surface-muted hover:text-on-surface-secondary" disabled={saving}
+                                        onClick={() => { if !saving { privateText = ""; keyName = ""; adding = false; issue = "" } }}>Cancel</button>
+                                    <button class="px-3 py-1 rounded bg-surface-sunken text-xs text-on-surface-secondary disabled:opacity-40" disabled={!canSave}
+                                        onClick={() => { if canSave { submit = true } }}>{saving ? "Saving…" : "Save Key"}</button>
+                                </div>
+                            </div>
+                        ) : (
+                            <div class="flex">
+                                <button class="mt-1 text-xs text-on-surface-faint hover:text-on-surface-tertiary" disabled={saving || waiting}
+                                    onClick={() => { adding = true; issue = "" }}>+ Add key to registry</button>
+                            </div>
+                        )}
+                    </div>
+                </div>
+                <div class="flex justify-end pt-1">
+                    <button class="px-4 py-1.5 rounded-lg bg-green-900 border border-green-700 hover:bg-green-800 text-success text-xs font-medium disabled:opacity-40" disabled={disabled}
+                        onClick={() => {
+                            if !disabled { connect(jsonSet(setText(setText("{}","sshUsername",trim(username)),"sshKeyId",selected),"agentForward",forward ? "true" : "false")) }
+                        }}>Connect</button>
+                </div>
+            </div>
+        </div>
+    )
+}

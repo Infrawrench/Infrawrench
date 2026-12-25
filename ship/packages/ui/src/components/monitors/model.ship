@@ -1,0 +1,92 @@
+import { probeList, probeOptions, probeDraft, latency, validateProbe } from "./probes"
+import { heartbeatList, heartbeatOptions, pingHistory } from "./heartbeats"
+import { heartbeatDraft, validateHeartbeat } from "./heartbeatFields"
+import { now } from "std/time"
+import { round } from "std/math"
+import { jsonField, jsonFieldKind, jsonSubArray, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func monitorDraft(probes: bool, target: string) string {
+    return probes ? probeDraft(target) : heartbeatDraft(target)
+}
+
+func basePath(probes: bool) string {
+    return probes ? "/probes" : "/heartbeats"
+}
+
+func getArray(probes: bool, org: string, token: string, path: string, key: string) string {
+    data := orgRequest(org,token,"GET",basePath(probes) + path,"")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,key) != "array" { return "{\"error\":\"Could not load monitoring data.\"}" }
+    return jsonSet("{}",key,jsonField(data,key))
+}
+
+export func loadMonitors(probes: bool, org: string, token: string, resourceId: string) string {
+    response := getArray(probes,org,token,"",probes ? "probes" : "heartbeats")
+    if jsonField(response,"error") != "" { return response }
+    return probes ? probeList(response) : heartbeatList(response,cloudBaseUrl(),resourceId)
+}
+
+export func loadSuggestions(probes: bool, org: string, token: string, resourceId: string) string {
+    query := resourceId == "" ? "" : "?resourceId=" + encodeUrlComponent(resourceId)
+    response := getArray(probes,org,token,"/suggestions" + query,"suggestions")
+    if jsonField(response,"error") != "" { return response }
+    return probes ? probeOptions(response) : heartbeatOptions(response,resourceId)
+}
+
+export func loadHistory(probes: bool, org: string, token: string, id: string) string {
+    endMs := round(now())
+    suffix := probes ? "/metrics?startMs=" + (endMs - 86400000) + "&endMs=" + endMs : "/pings"
+    response := getArray(probes,org,token,"/" + encodeUrlComponent(id) + suffix,probes ? "series" : "pings")
+    if jsonField(response,"error") != "" { return response }
+    return probes ? latency(response) : pingHistory(response)
+}
+
+export func monitorTarget(action: string, row: string) string {
+    var target = setText("{}","action",action)
+    if row != "" {
+        target = setText(setText(target,"id",jsonField(row,"id")),"name",jsonField(row,"name"))
+        if action == "edit" { target = jsonSet(target,"fields",jsonField(row,"fields")) }
+    }
+    return target
+}
+
+export func watchTarget(view: string, option: string) string {
+    fields := setText(jsonField(option,"fields"),"name",jsonField(view,"resourceDisplayName"))
+    return jsonSet(jsonSet(monitorTarget("new",""),"seed",option),"fields",fields)
+}
+
+export func suggestedFields(probes: bool, fields: string, option: string) string {
+    if option == "" { return fields }
+    if probes {
+        draft := setText(fields,"url",jsonField(option,"url"))
+        return trim(jsonField(fields,"name")) == "" ? setText(draft,"name",jsonField(option,"displayName")) : draft
+    }
+    suggested := jsonField(option,"fields")
+    var result = setText(fields,"kind",jsonField(suggested,"kind"))
+    if trim(jsonField(fields,"name")) == "" { result = setText(result,"name",jsonField(suggested,"name")) }
+    if jsonField(suggested,"kind") == "interval" { return setText(result,"interval",jsonField(suggested,"interval")) }
+    if jsonField(option,"unreadable") != "true" { result = setText(result,"zone",jsonField(suggested,"zone")) }
+    return setText(result,"cron",jsonField(suggested,"cron"))
+}
+
+export func validateMonitor(probes: bool, fields: string, option: string) string {
+    return probes ? validateProbe(fields,option) : validateHeartbeat(fields,option,now())
+}
+
+export func updateMonitor(probes: bool, org: string, token: string, action: string, id: string, body: string) string {
+    if action == "new" && id == "" && body != "" { return orgRequest(org,token,"POST",basePath(probes),body) }
+    if id != "" {
+        path := basePath(probes) + "/" + encodeUrlComponent(id)
+        if action == "pause" { return orgRequest(org,token,"PUT",path,"{\"enabled\":false}") }
+        if action == "resume" { return orgRequest(org,token,"PUT",path,"{\"enabled\":true}") }
+        if action == "delete" { return orgRequest(org,token,"DELETE",path,"") }
+        if !probes && action == "rotate" { return orgRequest(org,token,"POST",path + "/rotate-token","") }
+        if action == "edit" && body != "" { return orgRequest(org,token,"PUT",path,body) }
+    }
+    return "{\"error\":\"Choose a monitor.\"}"
+}

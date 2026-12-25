@@ -1,0 +1,69 @@
+import { trim } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { regionLocation } from "./api"
+
+func placeholders() Json[] {
+    return [
+        Json {
+            name: "INFLUX_TOKEN",
+            description: "An InfluxDB Cloud API token for this organization"
+        }
+    ]
+}
+
+func idOf(resource: Json, key: string) string {
+    fromField := remediationField(resource.get("fields"), key)
+    if fromField != "" { return fromField }
+    return trim(resource.text("externalId"))
+}
+
+func hostFlag(resource: Json) string {
+    region := remediationField(resource.get("fields"), "region")
+    location := regionLocation(region)
+    if location == "" { return "" }
+    return " --host " + shellQuote("https://" + location)
+}
+
+export func influxRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    typeId := resource.text("resourceTypeId")
+
+    if kind == "orphan" && typeId == "influx-token" {
+        id := idOf(resource, "tokenId")
+        if id == "" { return [] }
+        return [
+            Json {
+                tool: "influx",
+                command: "influx auth delete" + hostFlag(resource) + " --id " + shellQuote(id),
+                description: "Delete the inactive API token.",
+                destructive: true,
+                placeholders: placeholders()
+            }
+        ]
+    }
+
+    if kind == "sleep-schedule" && typeId == "influx-task" {
+        id := idOf(resource, "taskId")
+        if id == "" { return [] }
+        base := "influx task update" + hostFlag(resource) + " --id " + shellQuote(id)
+        return [
+            Json {
+                tool: "influx",
+                command: base + " --status inactive",
+                description: "Disable the task so it stops running.",
+                destructive: false,
+                placeholders: placeholders()
+            },
+            Json {
+                tool: "influx",
+                command: base + " --status active",
+                description: "Enable the task again.",
+                destructive: false,
+                placeholders: placeholders()
+            }
+        ]
+    }
+
+    return []
+}

@@ -1,0 +1,131 @@
+import { Bytes } from "std/bytes"
+import { eprintln } from "std/io"
+import { sync } from "std/js"
+import { HttpReply, HttpRequest, httpSocket } from "std/http"
+import { substring } from "std/str"
+import { sleep } from "std/time"
+import { WebSocket } from "std/ws"
+import { hostFrame } from "@infrawrench/ship-appstream/wire"
+import { recordAuditEvent } from "./auth"
+import { Channel, HostLink, endLink, linkHost, privateKeyOf } from "./linux_host"
+import { endChannel, startServing, writeTo } from "./linux_serve"
+import { Target } from "./remote"
+import { ApiServices, Principal } from "./types"
+
+// A browser's own session with the applications on a host. This server passes
+// the bytes on and doesn't look at them.
+
+// While a browser is this far behind, nothing more is read from the host.
+const FULL = 4194304
+const ROOM = 1048576
+// What a browser may send before the host is ready for it, or stops taking it.
+const MOST_WAITING = 8388608
+const IDLE_SECONDS = 1800
+
+struct Session {
+    gone: bool
+    link: HostLink | null
+    channel: Channel | null
+    early: Bytes[]
+    waiting: number
+    slowed: bool
+}
+
+// Null when something the address must name is missing.
+export func appsConnection(services: ApiServices, req: HttpRequest, who: Principal) HttpReply | null {
+    accountId := req.queryParam("account")
+    resourceId := req.queryParam("resource")
+    keyId := req.queryParam("key")
+    host := req.queryParam("host")
+    user := req.queryParam("user")
+    if accountId == "" || resourceId == "" || keyId == "" || host == "" || user == "" { return null }
+    var early: Bytes[] = []
+    session := Session { gone: false, link: null, channel: null, early, waiting: 0, slowed: false }
+    return httpSocket(
+        (socket: WebSocket) => {
+            problem := open(services, who, session, socket, Json { accountId, resourceId, keyId, host, user })
+            if problem != "" {
+                eprintln("[apps] session setup failed: " + problem)
+                giveUp(socket, problem)
+                finish(session)
+            }
+        },
+        (socket: WebSocket, data: Bytes, _isText: bool) => { said(session, socket, data) },
+        (_socket: WebSocket) => { finish(session) }
+    )
+}
+
+// The reason goes ahead of the close: a close from here can't carry one.
+func giveUp(socket: WebSocket, problem: string) void {
+    if !socket.isOpen() { return }
+    _sent := socket.sendBytes(hostFrame(Json { "type": "error", code: "internal", message: substring(problem, 0, 120) }))
+    socket.close()
+}
+
+func said(session: Session, socket: WebSocket, data: Bytes) void {
+    if session.gone { return }
+    match session.channel {
+        channel: Channel => {
+            writeTo(channel, data)
+            session.waiting = channel.js.get("writableLength").asNum()
+        },
+        _ => {
+            session.early.push(data)
+            session.waiting = session.waiting + data.size()
+        },
+    }
+    if session.waiting > MOST_WAITING {
+        giveUp(socket, "the host is not keeping up with what this app sends")
+        finish(session)
+    }
+}
+
+func finish(session: Session) void {
+    session.gone = true
+    match session.channel {
+        channel: Channel => endChannel(channel),
+        _ => {},
+    }
+    match session.link {
+        link: HostLink => endLink(link),
+        _ => {},
+    }
+}
+
+func passOn(session: Session, socket: WebSocket, channel: Channel, data: Bytes) void {
+    if !socket.isOpen() { return }
+    _sent := socket.sendBytes(data)
+    if session.slowed || socket.bufferedAmount() <= FULL { return }
+    session.slowed = true
+    _held := sync(channel.js.pause())
+    for socket.isOpen() && socket.bufferedAmount() > ROOM { sleep(20) }
+    session.slowed = false
+    _going := sync(channel.js.resume())
+}
+
+// Gives what went wrong, or "". The browser may leave at any point.
+func open(services: ApiServices, who: Principal, session: Session, socket: WebSocket, to: Json) string {
+    key := privateKeyOf(services, who.orgId, to.text("keyId"))
+    if key.problem != "" { return key.problem == "missing" ? "ssh key not found" : key.problem }
+    link := linkHost(services, who.orgId, Target { host: to.text("host"), port: 22, user: to.text("user"), privateKey: key.text }, () => {
+        socket.close()
+    })
+    if link.problem != "" { return link.problem }
+    session.link = link
+    if session.gone {
+        endLink(link)
+        return ""
+    }
+    resourceId := to.text("resourceId")
+    channel := startServing(link, substring(who.orgId + "-" + resourceId, 0, 48), IDLE_SECONDS, (line: string) => { eprintln("[apps " + resourceId + "] " + line) },
+        (source: Channel, data: Bytes) => { passOn(session, socket, source, data) },
+        () => { socket.close() })
+    if channel.problem != "" { return session.gone ? "" : channel.problem }
+    // Nothing else records what is done in these sessions, so this always is.
+    recordAuditEvent(services, who.orgId, who, "linux_app.session_start", "resource", resourceId, Json { accountId: to.text("accountId"), host: to.text("host") })
+    for data in session.early { writeTo(channel, data) }
+    session.early = []
+    session.channel = channel
+    if session.gone { finish(session) }
+    return ""
+}

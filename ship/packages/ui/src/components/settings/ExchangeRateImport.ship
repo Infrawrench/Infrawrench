@@ -1,0 +1,107 @@
+import { readJson } from "std/json"
+import { len } from "std/str"
+import { chooseTextDocumentWithLimit, downloadText } from "std/dialog"
+import { canImport, editAmount, rateAmount, rateTemplate } from "./currency/model"
+
+func ImportRow(row: Json) {
+    entry := row.get("rate")
+    action := row.text("action")
+    until := entry.text("effectiveTo")
+    previous := rateAmount(editAmount(row.text("previousRate")))
+    result := action == "create" ? "New" : action == "update" ? "Replaces" : action == "unchanged" ? "Unchanged" : "Error"
+    return (
+        <div class="flex items-center px-4 py-1.5 text-xs border-b border-border/50">
+            <span class="w-22 text-on-surface-faint tabular-nums">{row.get("line").asText()}</span>
+            <span class="w-[212px] text-on-surface-secondary tabular-nums">{!entry.present() ? "–" : "1 " + entry.text("fromCurrency") + " = " + entry.text("rate") + " " + entry.text("toCurrency")}</span>
+            <span class="w-[201px] text-on-surface-tertiary">{!entry.present() ? "–" : until == "" ? "from " + entry.text("effectiveFrom") : entry.text("effectiveFrom") + " to " + until}</span>
+            <div class="flex flex-1 gap-1 flex-wrap">
+                <span class={action == "error" ? "text-danger whitespace-normal" : action == "create" ? "text-success" : action == "update" ? "text-warning" : "text-on-surface-faint"}>{result + (row.text("error") == "" ? "" : " " + row.text("error"))}</span>
+                {action == "update" && previous != "" ? <span class="text-on-surface-faint">{"(was " + previous + ")"}</span> : null}
+            </div>
+        </div>
+    )
+}
+
+export func ExchangeRateImport(response: string, failure: string, csv: string, pending: string, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    var name = ""
+    var skip = false
+    var issue = ""
+    var picking = false
+    endpoint := "/currency/rates/import"
+    reply := readJson(response)
+    counts := reply.get("counts")
+    added := counts.num("create")
+    replaced := counts.num("update")
+    same := counts.num("unchanged")
+    errors := counts.num("error")
+    writable := added + replaced
+    applied := reply.flag("applied")
+    busy := pending != "" || picking
+    ready := !busy && csv != "" && canImport(reply,skip)
+    if applied && name != "" { name = ""; skip = false }
+    return (
+        <div class="pt-3 border-t border-border/50 flex flex-col gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+                <button disabled={busy} class="px-3 py-1.5 text-sm font-medium border border-border hover:bg-surface-overlay text-on-surface-secondary rounded-lg" onClick={() => {
+                    if !busy {
+                        picking = true
+                        spawn (() => {
+                            file := chooseTextDocumentWithLimit(".csv,text/csv,.tsv,text/tab-separated-values,.txt",2097152)
+                            if file.length > 0 {
+                                onAction("RESET",endpoint,"","")
+                                skip = false
+                                name = ""
+                                issue = ""
+                                if file[0] == "size" || (file.length == 3 && len(file[2]) > 524288) {
+                                    issue = "The file is larger than 512 KB; split it into smaller files."
+                                } else if file.length == 3 && file[0] == "ok" {
+                                    name = file[1]
+                                    onAction("POST",endpoint,Json { csv: file[2], dryRun: true }.encode(),"")
+                                } else { issue = "Couldn’t read the file" }
+                            }
+                            picking = false
+                        })()
+                    }
+                }}>{picking || (pending == endpoint && !counts.present()) ? "Checking…" : "Upload CSV…"}</button>
+                <button class="text-xs text-on-surface-secondary underline hover:text-on-surface" onClick={() => {
+                    issue = downloadText("exchange-rates-template.csv",rateTemplate()) ? "" : "Couldn’t save the template."
+                }}>Download template</button>
+            </div>
+            <span class="text-xs text-on-surface-faint whitespace-normal">{"Columns: from, to, rate, and either effective_from (with an optional effective_to) or billing_period as YYYY-MM for one month. Rows matching a stored pair and start date replace it; nothing else is touched. Uploaded rates are stated rates, so they win over automatic rates for the days they cover."}</span>
+            {issue != "" || failure != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{issue != "" ? issue : failure}</span> : null}
+            {applied ? <span role="status" class="text-xs text-success">{"Imported: " + added + " new, " + replaced + " replaced, " + same + " unchanged."}</span> : counts.present() ? (
+                <div class="flex flex-col border border-border rounded-xl overflow-hidden">
+                    <div class="flex flex-wrap gap-x-4 gap-y-1 items-center px-4 py-2 bg-surface-raised/50 border-b border-border text-xs">
+                        <span class="font-medium text-on-surface-secondary">{name}</span>
+                        <span class="text-success">{"" + added + " new"}</span>
+                        <span class="text-warning">{"" + replaced + " replace a stored rate"}</span>
+                        <span class="text-on-surface-faint">{"" + same + " unchanged"}</span>
+                        {errors > 0 ? <span class="text-danger">{"" + errors + " with errors"}</span> : null}
+                    </div>
+                    <div class="flex flex-col max-h-72 overflow-y-auto">
+                        <div class="flex px-4 py-1.5 border-b border-border text-xs text-on-surface-muted font-medium">
+                            <span class="w-22">Line</span><span class="w-[212px]">Rate</span><span class="w-[201px]">Effective</span><span>Result</span>
+                        </div>
+                        {reply.rows("rows").map((row) => (<ImportRow row={row} />))}
+                    </div>
+                    <div class="flex flex-wrap items-center gap-3 px-4 py-2 border-t border-border">
+                        {errors > 0 ? (
+                            <label class="flex items-center gap-2 text-xs text-on-surface-secondary">
+                                <input type="checkbox" class="size-[13px]" id="currency-skip-invalid" ariaLabel="Skip the rows with errors"
+                                    checked={skip} disabled={busy} onChange={(v: bool) => { if !busy { skip = v } }} />
+                                <span>Skip the rows with errors</span>
+                            </label>
+                        ) : null}
+                        <button disabled={!ready} class={ready ? "px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg" : "px-3 py-1.5 text-sm font-medium bg-accent/50 text-on-accent rounded-lg"} onClick={() => {
+                            if ready { onAction("POST",endpoint,Json { csv, skipInvalid: skip }.encode(),"") }
+                        }}>{pending == endpoint ? "Importing…" : "Import " + writable + " rates"}</button>
+                        <button disabled={busy} class="px-3 py-1.5 text-sm text-on-surface-secondary font-medium border border-border hover:bg-surface-overlay rounded-lg" onClick={() => {
+                            if !busy { skip = false; name = ""; issue = ""; onAction("RESET",endpoint,"","") }
+                        }}>Cancel</button>
+                        {writable == 0 && errors == 0 ? <span class="text-xs text-on-surface-faint">Every rate in this file is already stored.</span> : null}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

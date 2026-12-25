@@ -1,0 +1,173 @@
+import { dict, includes } from "std/collections"
+import { utf8 } from "std/bytes"
+import { findMatches, testPattern } from "std/regex"
+import { asciiUpper, contains, endsWith, indexOf, join, split, startsWith, substring, trim } from "std/str"
+import { parseNumber } from "std/math"
+
+// Notes a job prints for its branch page, one a line:
+// `::must-fix file=a.ts,line=3::What is wrong`.
+
+const FINDINGS = ["must-fix", "should-fix", "note"]
+const TRACES = ["doubt", "decision", "step", "evidence"]
+const PARAMETERS = ["file", "line", "end_line", "title", "needs_code"]
+const MOST = 100
+
+export struct Note {
+    command: string
+    file: string
+    line: number
+    endLine: number
+    title: string
+    // "", "true" or "false".
+    needsCode: string
+    message: string
+    logLine: number
+}
+
+export struct Notes {
+    notes: Note[]
+    malformed: number
+    tooLong: number
+    overLimit: number
+}
+
+// One line read: a note, or why it was refused, or neither.
+struct Line {
+    note: Note | null
+    refused: string
+}
+
+func bad(why: string) Line { return Line { note: null, refused: why } }
+
+export func unescapeNote(text: string) string {
+    if !contains(text, "%") { return text }
+    var out = ""
+    var i = 0
+    for i < text.length {
+        code := asciiUpper(substring(text, i + 1, i + 3))
+        said := match code { "25" => "%", "0A" => "\n", "0D" => "\r", "3A" => ":", "2C" => ",", _ => "" }
+        if substring(text, i, i + 1) == "%" && said != "" {
+            out = out + said
+            i = i + 3
+        } else {
+            out = out + substring(text, i, i + 1)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+func repositoryPath(given: string) string {
+    var path = trim(given)
+    for startsWith(path, "./") { path = substring(path, 2, path.length) }
+    if path == "" || startsWith(path, "/") || contains(path, "\\") || testPattern("[\\x00-\\x1f\\x7f]", "", path) { return "" }
+    for part in split(path, "/") {
+        if part == ".." || part == "." || part == "" { return "" }
+    }
+    return path
+}
+
+func positive(text: string) number { return testPattern("^[1-9][0-9]{0,8}$", "", text) ? parseNumber(text) : 0 }
+
+func readLine(text: string, logLine: number) Line {
+    if !startsWith(text, "::") { return bad("") }
+    heads := findMatches("^::([a-z][a-z-]*)(?: ([^\\n]*?))?::", "", text)
+    if heads.list().length == 0 {
+        named := findMatches("^::([a-z][a-z-]*)(?: |$)", "", text)
+        name := named.list().length > 0 ? named.at(0).at(1).asText() : ""
+        return bad(includes(FINDINGS, name) || includes(TRACES, name) ? "malformed" : "")
+    }
+    head := heads.at(0)
+    command := head.at(1).asText()
+    finding := includes(FINDINGS, command)
+    if !finding && !includes(TRACES, command) { return bad("") }
+    given := dict<string>()
+    if trim(head.at(2).asText()) != "" {
+        for pair in split(head.at(2).asText(), ",") {
+            at := indexOf(pair, "=")
+            if at <= 0 { return bad("malformed") }
+            key := trim(substring(pair, 0, at))
+            if !includes(PARAMETERS, key) || given.has(key) { return bad("malformed") }
+            given.put(key, unescapeNote(substring(pair, at + 1, pair.length)))
+        }
+    }
+    var file = ""
+    if given.has("file") {
+        if given.getOr("file", "").length > 1024 { return bad("tooLong") }
+        file = repositoryPath(given.getOr("file", ""))
+        if file == "" { return bad("malformed") }
+    }
+    line := positive(trim(given.getOr("line", "")))
+    if given.has("line") && (file == "" || line == 0) { return bad("malformed") }
+    endLine := positive(trim(given.getOr("end_line", "")))
+    if given.has("end_line") && (line == 0 || endLine < line) { return bad("malformed") }
+    needsCode := trim(given.getOr("needs_code", ""))
+    if given.has("needs_code") && needsCode != "true" && needsCode != "false" { return bad("malformed") }
+    var words: string[] = []
+    for word in split(join(split(join(split(join(split(given.getOr("title", ""), "\n"), " "), "\r"), " "), "\t"), " "), " ") {
+        if word != "" { words.push(word) }
+    }
+    title := join(words, " ")
+    if given.has("title") && title == "" { return bad("malformed") }
+    if title.length > 200 { return bad("tooLong") }
+    message := trim(unescapeNote(substring(text, head.at(0).asText().length, text.length)))
+    if message == "" && (!finding || title == "") { return bad("malformed") }
+    if utf8(message).size() > 8192 { return bad("tooLong") }
+    return Line { note: Note { command, file, line, endLine, title, needsCode, message, logLine }, refused: "" }
+}
+
+func linesOf(text: string) string[] {
+    var none: string[] = []
+    if text == "" { return none }
+    lines := split(endsWith(text, "\n") ? substring(text, 0, text.length - 1) : text, "\n")
+    return lines
+}
+
+export func readNotes(stdout: string, stderr: string, limit: number) Notes {
+    var notes: Note[] = []
+    out := Notes { notes, malformed: 0, tooLong: 0, overLimit: 0 }
+    var at = 0
+    for stream in [stdout, stderr] {
+        for raw in linesOf(stream) {
+            at = at + 1
+            if startsWith(raw, "::") {
+                read := readLine(endsWith(raw, "\r") ? substring(raw, 0, raw.length - 1) : raw, at)
+                if read.refused == "malformed" { out.malformed = out.malformed + 1 }
+                if read.refused == "tooLong" { out.tooLong = out.tooLong + 1 }
+                match read.note {
+                    note: Note => {
+                        if out.notes.length >= limit || out.notes.length >= MOST { out.overLimit = out.overLimit + 1 } else { out.notes.push(note) }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    return out
+}
+
+export func ignoredNotes(read: Notes) string {
+    total := read.malformed + read.tooLong + read.overLimit
+    if total == 0 { return "" }
+    var why: string[] = []
+    if read.malformed > 0 { why.push(read.malformed + " malformed") }
+    if read.tooLong > 0 { why.push(read.tooLong + " too long") }
+    if read.overLimit > 0 { why.push(read.overLimit + " past the limit") }
+    return total + " note command" + (total == 1 ? "" : "s") + " ignored (" + join(why, ", ") + ")"
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func notes_are_read_and_bad_ones_counted() {
+        read := readNotes("::must-fix file=./a/b.ts,line=3,end_line=5,title=Too%2C slow::It%0Awaits\nplain\n::note\n::other x::y\n", "::step::Built it\r\n::note file=../x::no\n", 100)
+        assertEq(read.notes.length, 2)
+        first := read.notes[0]
+        assertEq(first.file + " " + first.line + " " + first.endLine + " " + first.title + " " + first.message, "a/b.ts 3 5 Too, slow It\nwaits")
+        assertEq(read.notes[1].message + " " + read.notes[1].logLine, "Built it 5")
+        assertEq(ignoredNotes(read), "2 note commands ignored (2 malformed)")
+        assertEq(ignoredNotes(readNotes("::note::a\n::note::b", "", 1)), "1 note command ignored (1 past the limit)")
+    }
+}

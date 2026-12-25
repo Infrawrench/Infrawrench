@@ -1,0 +1,110 @@
+import { readJson, jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { reportUnreadListPart, requireListPage } from "@infrawrench/ship-plugin-base"
+
+export func makeOvhError(path: string, status: number, rawBody: string) Json {
+    parsed := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+    errCode := parsed.kind() == "object" ? parsed.text("errorCode") : ""
+    errClass := parsed.kind() == "object" ? parsed.text("class") : ""
+    return Json {
+        ok: false,
+        status,
+        error: "OVH API error " + status + " for " + path + ": " + rawBody,
+        errorCode: errCode,
+        errorClass: errClass
+    }
+}
+
+export func isAccessRefusal(res: Json) bool {
+    if res.flag("ok") || res.num("status") != 403 { return false }
+    errCode := res.text("errorCode")
+    if errCode != "" {
+        return errCode == "NOT_GRANTED_CALL" || errCode == "FORBIDDEN"
+    }
+    return startsWith(res.text("errorClass"), "Client::Forbidden")
+}
+
+export func isMissingRoute(res: Json) bool {
+    return !res.flag("ok") && res.num("status") == 404
+}
+
+export func isDeclinedRequest(res: Json) bool {
+    return !res.flag("ok") && res.num("status") == 400 && res.text("errorCode") == ""
+}
+
+export func isNotAvailable(res: Json) bool {
+    return isAccessRefusal(res) || isMissingRoute(res) || isDeclinedRequest(res)
+}
+
+export func readOvhList(res: Json, path: string) Json {
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("body"), "OVH", path, "")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: checked.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, items: checked.get("items") }
+}
+
+// Returns ok:true when the host accepts unread tracking, or the original error when not.
+export func reportTypeUnread(res: Json) Json {
+    if reportUnreadListPart(Json { idPrefixes: [""] }) {
+        return Json { ok: true, items: [] }
+    }
+    return res
+}
+
+export func perRegion(
+    regions: string[],
+    typeId: string,
+    accountId: string,
+    readFn: (region: string) => Json
+) Json {
+    var refused: string[] = []
+    var firstRefusal = jsonValue(null)
+    var declinedRegions: string[] = []
+    var firstDeclined = jsonValue(null)
+    var results: Json[] = []
+
+    for region in regions {
+        res := readFn(region)
+        if res.flag("ok") {
+            for item in res.rows("items") {
+                results.push(item)
+            }
+            continue
+        }
+        if isMissingRoute(res) { continue }
+        if isAccessRefusal(res) {
+            refused.push(region)
+            if !firstRefusal.present() { firstRefusal = res }
+            continue
+        }
+        if isDeclinedRequest(res) {
+            declinedRegions.push(region)
+            if !firstDeclined.present() { firstDeclined = res }
+            continue
+        }
+        return res
+    }
+
+    if firstDeclined.present() && declinedRegions.length == regions.length {
+        return firstDeclined
+    }
+
+    var unread: string[] = []
+    for r in refused { unread.push(r) }
+    for r in declinedRegions { unread.push(r) }
+
+    if unread.length == regions.length && unread.length > 0 {
+        chosen := firstRefusal.present() ? firstRefusal : firstDeclined
+        return reportTypeUnread(chosen)
+    }
+    if unread.length > 0 {
+        var prefixes: string[] = []
+        for r in unread {
+            prefixes.push(accountId + ":" + typeId + ":" + r + "/")
+        }
+        reportUnreadListPart(Json { idPrefixes: prefixes })
+    }
+    return Json { ok: true, items: results }
+}

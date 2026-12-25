@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    v := fields.get(key)
+    if !v.present() { return "" }
+    return trim(v.asText())
+}
+
+func readOutput(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return "" }
+    v := outputs.get(key)
+    if !v.present() { return "" }
+    return trim(v.asText())
+}
+
+func mapRunDeployStatus(st: string) string {
+    if st == "applied" { return "success" }
+    if st == "errored" { return "failure" }
+    if st == "canceled" || st == "discarded" || st == "force_canceled" { return "canceled" }
+    return "in_progress"
+}
+
+export func hcpTerraformDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["run"]
+    }
+}
+
+export func hcpTerraformToDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    if (fields.get("planOnly").kind() == "boolean" && fields.flag("planOnly")) ||
+        (fields.get("refreshOnly").kind() == "boolean" && fields.flag("refreshOnly")) {
+        return jsonValue(null)
+    }
+    st := toLower(readField(resource, "status"))
+    if st == "planned_and_finished" {
+        return jsonValue(null)
+    }
+    at := deployTime(fields.get("createdAt"))
+    if at == "" {
+        return jsonValue(null)
+    }
+    workspace := readField(resource, "workspaceName")
+    repo := target.kind() == "object" ? readField(target, "vcsRepo") : ""
+    urlStr := readOutput(resource, "url")
+    return Json {
+        kind: "deployment",
+        name: workspace != "" ? workspace : resource.text("displayName"),
+        environment: workspace != "" ? jsonValue(workspace) : jsonValue(null),
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: null,
+        commitAt: null,
+        deployedAt: at,
+        status: mapRunDeployStatus(st),
+        isRollback: false,
+        url: urlStr != "" ? jsonValue(urlStr) : jsonValue(null)
+    }
+}

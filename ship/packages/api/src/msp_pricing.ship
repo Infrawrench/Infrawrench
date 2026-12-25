@@ -1,0 +1,402 @@
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, finite, max, min, round } from "std/math"
+import { join, toUpper, trim } from "std/str"
+import { ruleClaims } from "./cost_rows"
+import { stringsOf } from "./auth"
+import { PricedLine, compileExpression, runExpression } from "./pricing_expression"
+
+// Works out what a customer is charged for spend: list prices, how much of the
+// provider's discounts they get, then the billing rules in order. Every change
+// is kept apart, so an invoice can show how it came about.
+
+const CATEGORIES = ["discounts", "credits", "commitmentBenefits"]
+
+func about(category: string) string {
+    return match category {
+        "discounts" => "provider discounts (enterprise agreements, private pricing, savings plan negation)",
+        "credits" => "credits",
+        _ => "reservation and savings plan benefits on covered usage",
+    }
+}
+
+export func round6(value: number) number { return round(value * 1000000) / 1000000 }
+
+// Adds to one currency's running total.
+export func addTo(into: Json, currency: string, amount: number) Json { return into.set(currency, jsonValue(round6(into.num(currency) + amount))) }
+
+// ---------------------------------------------------------------------------
+// A customer's settings
+// ---------------------------------------------------------------------------
+
+func treatment(given: Json) Json {
+    mode := given.text("mode") != "" ? given.text("mode") : "pass_through"
+    share := given.get("passThroughPercent")
+    return Json { mode, passThroughPercent: mode == "partial" && share.present() ? share : jsonValue(null) }
+}
+
+func scopes(items: Json[], withPercent: bool) Json[] {
+    var out: Json[] = []
+    for item in items {
+        plugin := trim(item.text("pluginId"))
+        if plugin == "" { continue }
+        service := trim(item.text("service"))
+        entry := Json { pluginId: plugin, service: service != "" ? jsonValue(service) : jsonValue(null) }
+        out.push(withPercent ? entry.set("percent", item.get("percent")) : entry)
+    }
+    return out
+}
+
+export func tidyPricing(given: Json) Json {
+    rerate := given.get("rerate")
+    return Json {
+        rerate: Json {
+            enabled: rerate.flag("enabled"),
+            scope: scopes(rerate.rows("scope"), false),
+            fallbackUpliftPercent: rerate.num("fallbackUpliftPercent"),
+            uplifts: scopes(rerate.rows("uplifts"), true)
+        },
+        discounts: treatment(given.get("discounts")),
+        credits: treatment(given.get("credits")),
+        commitmentBenefits: treatment(given.get("commitmentBenefits"))
+    }
+}
+
+export func pricingProblem(pricing: Json) string {
+    rerate := pricing.get("rerate")
+    uplifts := rerate.rows("uplifts")
+    if rerate.rows("scope").length > 100 { return "Re-rating can name at most 100 providers or services." }
+    if uplifts.length > 100 { return "Re-rating can have at most 100 fallback uplifts." }
+    fine := (v: Json) => v.kind() == "number" && finite(v.asNum()) && v.asNum() >= -100 && v.asNum() <= 1000
+    if !fine(rerate.get("fallbackUpliftPercent")) { return "The fallback uplift must be between -100% and 1000%." }
+    named := (u: Json) => u.text("pluginId") + (u.text("service") != "" ? " " + u.text("service") : "")
+    for u in uplifts { if !fine(u.get("percent")) { return "The uplift for " + named(u) + " must be between -100% and 1000%." } }
+    var seen: string[] = []
+    for u in uplifts {
+        key := u.text("pluginId") + "\u0000" + u.text("service")
+        if includes(seen, key) { return "There are two fallback uplifts for " + named(u) + "." }
+        seen.push(key)
+    }
+    for category in CATEGORIES {
+        t := pricing.get(category)
+        if !includes(["pass_through", "partial", "retain"], t.text("mode")) { return "Unknown treatment \"" + t.text("mode") + "\" for " + about(category) + "." }
+        if t.text("mode") == "partial" && !(t.get("passThroughPercent").kind() == "number" && t.num("passThroughPercent") > 0 && t.num("passThroughPercent") < 100) {
+            return "Partly passing through " + about(category) + " needs a share between 0% and 100% (exclusive); use pass through or retain for the ends."
+        }
+    }
+    return ""
+}
+
+// How much of a discount the customer gets, from 0 to 1.
+func shareOf(t: Json) number {
+    if t.text("mode") == "pass_through" { return 1 }
+    if t.text("mode") == "retain" { return 0 }
+    return min(100, max(0, t.get("passThroughPercent").kind() == "number" ? t.num("passThroughPercent") : 100)) / 100
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+// Rules that only make sense on a customer's invoice.
+export func invoiceOnly(kind: string) bool { return kind == "tiered" || kind == "expression" }
+
+func pricesLines(kind: string) bool { return kind == "percentage" || invoiceOnly(kind) }
+
+export func appliesTo(rule: Json, customerId: string) bool {
+    ids := stringsOf(rule.get("managedAccountIds"))
+    return !invoiceOnly(rule.get("adjustment").text("kind")) || ids.length == 0 || (customerId != "" && includes(ids, customerId))
+}
+
+export func lineRules(rules: Json[], customerId: string, everyCustomer: bool) Json[] {
+    var out: Json[] = []
+    for rule in rules {
+        if rule.flag("enabled") && pricesLines(rule.get("adjustment").text("kind")) && (everyCustomer || appliesTo(rule, customerId)) { out.push(rule) }
+    }
+    return out
+}
+
+// The tags the rules look at.
+export func pricingTags(rules: Json[]) string[] {
+    var out: string[] = []
+    for rule in rules {
+        adjustment := rule.get("adjustment")
+        if !rule.flag("enabled") || !pricesLines(adjustment.text("kind")) { continue }
+        key := rule.get("match").text("tagKey")
+        if key != "" && !includes(out, key) { out.push(key) }
+        if adjustment.text("kind") == "expression" {
+            for tag in compileExpression(adjustment.text("expression")).tagKeys { if !includes(out, tag) { out.push(tag) } }
+        }
+    }
+    return sorted(out, (a: string, b: string) => compareText(a, b))
+}
+
+// What tiers add to a volume of spend. Marginal tiers each price their own
+// slice; otherwise the tier the whole volume lands in prices all of it.
+export func tierAmount(tiers: Json[], mode: string, volume: number) number {
+    if !(volume > 0) || tiers.length == 0 { return 0 }
+    if mode == "volume" {
+        for tier in tiers { if tier.get("upTo").kind() != "number" || volume < tier.num("upTo") { return volume * tier.num("percent") / 100 } }
+        return volume * tiers[tiers.length - 1].num("percent") / 100
+    }
+    var low = 0
+    var total = 0
+    for tier in tiers {
+        open := tier.get("upTo").kind() != "number"
+        top := open ? volume : min(volume, tier.num("upTo"))
+        total = total + max(0, top - low) * tier.num("percent") / 100
+        if open || volume <= tier.num("upTo") { break }
+        low = tier.num("upTo")
+    }
+    return total
+}
+
+// ---------------------------------------------------------------------------
+// Pricing
+// ---------------------------------------------------------------------------
+
+export struct PricedSpend {
+    // {bucket, currency, collected, adjustment, adjusted, effects}
+    buckets: Json[]
+    effects: Json[]
+    coverage: Json
+    warnings: string[]
+    failures: Json[]
+    lineCosts: number[]
+}
+
+struct Books {
+    costs: number[]
+    ledgers: Dict<number>[]
+    // What each kind of change is called, in the order they are applied.
+    steps: Json[]
+}
+
+func record(books: Books, i: number, key: string, delta: number) void {
+    if delta == 0 || !finite(delta) { return }
+    books.ledgers[i].put(key, books.ledgers[i].getOr(key, 0) + delta)
+    books.costs[i] = books.costs[i] + delta
+}
+
+func nameStep(books: Books, key: string, ruleId: Json, label: string, kind: string) void {
+    for step in books.steps { if step.text("key") == key { return } }
+    books.steps.push(Json { key, ruleId, label, kind })
+}
+
+func inScope(scope: Json[], line: Json) bool {
+    if scope.length == 0 { return true }
+    for s in scope { if s.text("pluginId") == line.text("pluginId") && (s.text("service") == "" || s.text("service") == line.text("service")) { return true } }
+    return false
+}
+
+func upliftFor(rerate: Json, line: Json) number {
+    var best = Json {}
+    for u in rerate.rows("uplifts") {
+        if u.text("pluginId") != line.text("pluginId") || (u.text("service") != "" && u.text("service") != line.text("service")) { continue }
+        if !best.exists() || best.text("pluginId") == "" || (u.text("service") != "" && best.text("service") == "") { best = u }
+    }
+    return best.text("pluginId") != "" ? best.num("percent") : rerate.num("fallbackUpliftPercent")
+}
+
+func rerated(books: Books, lines: Json[], rerate: Json) Json {
+    nameStep(books, "rerate:list", jsonValue(null), "Re-rated to public list price", "rerate_list")
+    nameStep(books, "rerate:fallback", jsonValue(null), "Uplift where no list price exists", "rerate_fallback")
+    var totals = Json {}
+    services := dict<Json>()
+    for i, line := range lines {
+        kind := line.text("chargeType")
+        if (kind != "usage" && kind != "commitment_covered_usage") || !inScope(rerate.rows("scope"), line) { continue }
+        listed := line.num("listedCollected")
+        unlisted := line.num("collected") - listed
+        record(books, i, "rerate:list", line.num("listAmount") - listed)
+        record(books, i, "rerate:fallback", unlisted * upliftFor(rerate, line) / 100)
+        code := line.text("currency")
+        so := totals.get(code)
+        totals = totals.set(code, Json { listPriced: so.num("listPriced") + listed, listTotal: so.num("listTotal") + line.num("listAmount"), fallback: so.num("fallback") + unlisted })
+        key := line.text("pluginId") + "\u0000" + line.text("service") + "\u0000" + code
+        s := services.getOr(key, Json {})
+        services.put(key, Json { pluginId: line.text("pluginId"), service: line.text("service"), currency: code, listPriced: s.num("listPriced") + listed, fallback: s.num("fallback") + unlisted })
+    }
+    for code in totals.keys() {
+        t := totals.get(code)
+        totals = totals.set(code, Json { listPriced: round6(t.num("listPriced")), listTotal: round6(t.num("listTotal")), fallback: round6(t.num("fallback")) })
+    }
+    var each: Json[] = []
+    for s in services.values() { each.push(s.set("listPriced", jsonValue(round6(s.num("listPriced")))).set("fallback", jsonValue(round6(s.num("fallback"))))) }
+    size := (s: Json) => abs(s.num("listPriced")) + abs(s.num("fallback"))
+    var top: Json[] = []
+    for i, s := range sorted(each, (a: Json, b: Json) => size(b) - size(a)) { if i < 50 { top.push(s) } }
+    return Json { byCurrency: totals, services: top }
+}
+
+func treated(books: Books, lines: Json[], pricing: Json, warnings: string[]) void {
+    discounts := shareOf(pricing.get("discounts"))
+    credits := shareOf(pricing.get("credits"))
+    benefits := shareOf(pricing.get("commitmentBenefits"))
+    if discounts != 1 { nameStep(books, "treatment:discounts", jsonValue(null), "Provider discounts retained", "discounts") }
+    if credits != 1 { nameStep(books, "treatment:credits", jsonValue(null), "Credits retained", "credits") }
+    if benefits != 1 { nameStep(books, "treatment:commitment_benefits", jsonValue(null), "Commitment benefits retained", "commitment_benefits") }
+    rerate := pricing.get("rerate")
+    var unmeasured = 0
+    for i, line := range lines {
+        kind := line.text("chargeType")
+        discount := kind == "commitment_discount" || ((kind == "other" || kind == "adjustment") && line.num("collected") < 0)
+        if discount && discounts != 1 {
+            record(books, i, "treatment:discounts", books.costs[i] * (discounts - 1))
+        } else if kind == "credit" && credits != 1 {
+            record(books, i, "treatment:credits", books.costs[i] * (credits - 1))
+        } else if kind == "commitment_covered_usage" && benefits != 1 && !(rerate.flag("enabled") && inScope(rerate.rows("scope"), line)) {
+            benefit := line.num("listAmount") - line.num("listedCollected")
+            if benefit > 0 { record(books, i, "treatment:commitment_benefits", benefit * (1 - benefits)) }
+            unmeasured = unmeasured + line.num("collected") - line.num("listedCollected")
+        }
+    }
+    if benefits != 1 && abs(unmeasured) > 0.0000005 {
+        warnings.push("Some reservation or Savings Plan covered usage has no reported list price, so its benefit could not be measured and was passed through.")
+    }
+}
+
+func seenBy(line: Json, cost: number, customer: string) PricedLine {
+    tags := dict<string>()
+    for key in line.get("tags").keys() { tags.put(key, line.get("tags").text(key)) }
+    listed := line.num("listedCollected") != 0 || line.num("listAmount") != 0
+    return PricedLine {
+        cost, collected: line.num("collected"), listed, listCost: line.num("listAmount") + (line.num("collected") - line.num("listedCollected")),
+        usage: line.num("usage"), unit: line.text("unit"), service: line.text("service"), provider: line.text("pluginId"),
+        account: line.text("accountId"), accountName: line.text("accountName"), region: line.text("region"), chargeType: line.text("chargeType"),
+        currency: line.text("currency"), month: line.text("month"), customer, tags
+    }
+}
+
+func applyExpression(books: Books, lines: Json[], matched: number[], rule: Json, customer: string, failures: Json[]) void {
+    compiled := compileExpression(rule.get("adjustment").text("expression"))
+    var failed = compiled.problem != "" ? matched.length : 0
+    var why = compiled.problem
+    if compiled.problem == "" {
+        for i in matched {
+            next := runExpression(compiled, seenBy(lines[i], books.costs[i], customer))
+            if next.problem == "" {
+                record(books, i, rule.text("id"), next.amount - books.costs[i])
+            } else {
+                failed = failed + 1
+                if why == "" { why = next.problem }
+            }
+        }
+    }
+    if why != "" { failures.push(Json { ruleId: rule.text("id"), name: rule.text("name"), lines: failed, message: why }) }
+}
+
+func applyTiers(books: Books, lines: Json[], matched: number[], rule: Json, warnings: string[]) void {
+    adjustment := rule.get("adjustment")
+    currency := toUpper(adjustment.text("currency"))
+    var keys: string[] = []
+    groups := dict<string>()
+    volumes := dict<number>()
+    var skipped: string[] = []
+    for i in matched {
+        line := lines[i]
+        if line.text("currency") != currency {
+            if line.num("collected") != 0 && !includes(skipped, line.text("currency")) { skipped.push(line.text("currency")) }
+            continue
+        }
+        key := line.text("month") + (adjustment.text("tierScope") == "per_service" ? "\u0000" + line.text("service") : "")
+        if !includes(keys, key) { keys.push(key) }
+        groups.put("" + i, key)
+        volumes.put(key, volumes.getOr(key, 0) + books.costs[i])
+    }
+    added := dict<number>()
+    for key in keys { added.put(key, tierAmount(adjustment.rows("tiers"), adjustment.text("tierMode"), volumes.getOr(key, 0))) }
+    for i in matched {
+        if !groups.has("" + i) { continue }
+        key := groups.getOr("" + i, "")
+        // Shared out by what each line cost.
+        if volumes.getOr(key, 0) > 0 && added.getOr(key, 0) != 0 { record(books, i, rule.text("id"), added.getOr(key, 0) * books.costs[i] / volumes.getOr(key, 0)) }
+    }
+    if skipped.length > 0 {
+        warnings.push("\"" + rule.text("name") + "\" states its tiers in " + currency + ", so spend in " + join(sorted(skipped, (a: string, b: string) => compareText(a, b)), ", ") + " was not tiered.")
+    }
+}
+
+// Each line needs bucket, currency, month, accountId, accountName, pluginId,
+// service, region, chargeType, unit, usage, tags, collected, listedCollected
+// and listAmount. The rules come in the order they apply.
+export func priceLines(lines: Json[], pricing: Json, rules: Json[], customer: string) PricedSpend {
+    books := Books { costs: [], ledgers: [], steps: [] }
+    for line in lines {
+        books.costs.push(line.num("collected"))
+        books.ledgers.push(dict<number>())
+    }
+    var warnings: string[] = []
+    var failures: Json[] = []
+    coverage := pricing.get("rerate").flag("enabled") ? rerated(books, lines, pricing.get("rerate")) : jsonValue(null)
+    treated(books, lines, pricing, warnings)
+    for rule in rules {
+        kind := rule.get("adjustment").text("kind")
+        if !rule.flag("enabled") || !pricesLines(kind) { continue }
+        nameStep(books, rule.text("id"), rule.get("id"), rule.text("name"), kind)
+        var matched: number[] = []
+        for i, line := range lines { if ruleClaims(rule.get("match"), line) { matched.push(i) } }
+        if kind == "percentage" { for i in matched { record(books, i, rule.text("id"), books.costs[i] * rule.get("adjustment").num("percent") / 100) } }
+        if kind == "expression" { applyExpression(books, lines, matched, rule, customer, failures) }
+        if kind == "tiered" { applyTiers(books, lines, matched, rule, warnings) }
+    }
+
+    sums := dict<Json>()
+    changes := dict<number>()
+    for i, line := range lines {
+        key := line.text("bucket") + "\u0000" + line.text("currency")
+        known := sums.getOr(key, Json { bucket: line.text("bucket"), currency: line.text("currency"), collected: 0 })
+        sums.put(key, known.set("collected", jsonValue(known.num("collected") + line.num("collected"))))
+        for step in books.ledgers[i].keys() { changes.put(key + "\u0000" + step, changes.getOr(key + "\u0000" + step, 0) + books.ledgers[i].getOr(step, 0)) }
+    }
+    totals := dict<Json>()
+    var buckets: Json[] = []
+    for key in sums.keys() {
+        sum := sums.getOr(key, Json {})
+        var effects = Json {}
+        var adjustment = 0
+        for step in books.steps {
+            amount := round6(changes.getOr(key + "\u0000" + step.text("key"), 0))
+            if amount == 0 { continue }
+            effects = effects.set(step.text("key"), jsonValue(amount))
+            adjustment = adjustment + amount
+            totals.put(step.text("key"), addTo(totals.getOr(step.text("key"), Json {}), sum.text("currency"), amount))
+        }
+        collected := round6(sum.num("collected"))
+        buckets.push(Json { bucket: sum.text("bucket"), currency: sum.text("currency"), collected, adjustment: round6(adjustment), adjusted: round6(collected + round6(adjustment)), effects })
+    }
+    var effects: Json[] = []
+    for step in books.steps { if totals.has(step.text("key")) { effects.push(step.set("totals", totals.getOr(step.text("key"), Json {}))) } }
+    var lineCosts: number[] = []
+    for cost in books.costs { lineCosts.push(round6(cost)) }
+    return PricedSpend { buckets, effects, coverage, warnings, failures, lineCosts }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func line(collected: number, more: Json) Json {
+        return Json { bucket: "c1", currency: "USD", month: "2026-11", accountId: "a1", accountName: "Main", pluginId: "aws", service: "EC2", region: "eu", chargeType: "usage", unit: "Hrs", usage: 1, tags: Json {}, collected, listedCollected: 0, listAmount: 0 }.merge(more)
+    }
+
+    [test]
+    func tiers_price_each_slice_or_the_whole_volume() {
+        tiers := [Json { upTo: 100, percent: 10 }, Json { upTo: jsonValue(null), percent: 5 }]
+        assertEq(tierAmount(tiers, "marginal", 300), 20)
+        assertEq(tierAmount(tiers, "volume", 300), 15)
+        assertEq(tierAmount(tiers, "marginal", 0), 0)
+    }
+
+    [test]
+    func every_change_is_kept_apart() {
+        pricing := tidyPricing(Json { rerate: { enabled: true, fallbackUpliftPercent: 10 }, credits: { mode: "retain" } })
+        rules := [Json { id: "r1", name: "Markup", enabled: true, "match": {}, adjustment: { kind: "percentage", percent: 50 } }]
+        out := priceLines([line(80, Json { listedCollected: 80, listAmount: 100 }), line(20, Json {}), line(-30, Json { chargeType: "credit" })], pricing, rules, "Acme")
+        bucket := out.buckets[0]
+        assertEq(bucket.num("collected"), 70)
+        assertEq(bucket.get("effects").encode(), "{\"rerate:list\":20,\"rerate:fallback\":2,\"treatment:credits\":30,\"r1\":61}")
+        assertEq(bucket.num("adjusted"), 183)
+        assertEq(out.effects.length, 4)
+    }
+}

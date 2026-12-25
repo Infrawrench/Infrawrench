@@ -1,0 +1,114 @@
+import { registerBearer, revokeBearer } from "std/http"
+import { uuid } from "std/crypto"
+import { cancelAuthorization } from "std/web_auth"
+import { cloudBaseUrl } from "../index"
+import { eraseCredentials, readCredentials, restoreCredentials, saveCredentials } from "./credentials"
+import { credential, refreshGrant, requestGrant } from "./workos"
+
+export struct DesktopLogin {
+    started: bool = false
+    ready: bool = false
+    handle: string = ""
+    attempt: string = ""
+    expired: bool = false
+}
+
+export func createLogin() DesktopLogin { return DesktopLogin {} }
+
+func renew(login: DesktopLogin, rejected: string) string {
+    saved := readCredentials()
+    refresh := credential(saved,"refresh_token")
+    if credential(saved,"access_token") != rejected || refresh == "" { return "" }
+    updated := refreshGrant(refresh)
+    // A different window may have replaced this login while the network
+    // request was outstanding. Never overwrite that window's credentials.
+    if readCredentials().encode() != saved.encode() { return "" }
+    if updated.flag("revoked") {
+        eraseCredentials()
+        login.expired = true
+        return ""
+    }
+    access := credential(updated,"access_token")
+    if access == "" { return "" }
+    rotated := credential(updated,"refresh_token")
+    next := Json {
+        access_token: access, refresh_token: rotated == "" ? refresh : rotated,
+        email: saved.text("email")
+    }
+    return saveCredentials(next) ? access : ""
+}
+
+func attach(login: DesktopLogin, data: Json) string {
+    access := credential(data,"access_token")
+    if access == "" { return "" }
+    return registerBearer(cloudBaseUrl(),access,(failed: string) => renew(login,failed))
+}
+
+export func restoreDesktop(login: DesktopLogin) string {
+    return attach(login,restoreCredentials())
+}
+
+export func signInDesktop(login: DesktopLogin) string {
+    attempt := uuid()
+    login.attempt = attempt
+    data := requestGrant(attempt)
+    if login.attempt != attempt || credential(data,"access_token") == "" { return "" }
+    revokeBearer(login.handle)
+    if login.attempt != attempt || !saveCredentials(data) { return "" }
+    if login.attempt != attempt {
+        eraseCredentials()
+        return ""
+    }
+    login.attempt = ""
+    login.expired = false
+    login.handle = attach(login,data)
+    return login.handle
+}
+
+export func disconnectDesktop(login: DesktopLogin) {
+    attempt := login.attempt
+    login.attempt = ""
+    if attempt != "" { cancelAuthorization(attempt) }
+    revokeBearer(login.handle)
+    login.handle = ""
+    login.expired = false
+}
+
+[cfg(test)]
+mod tests {
+    import { httpGet } from "std/http"
+    import { startsWith, contains } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func create_login_attach_origin_isolation_and_disconnect() {
+        login := createLogin()
+        assertEq(login.started, false)
+        assertEq(login.ready, false)
+        assertEq(login.handle, "")
+        assertEq(login.attempt, "")
+        assertEq(login.expired, false)
+
+        assertEq(attach(login, Json {}), "")
+        assertEq(attach(login, Json { access_token: "bad token" }), "")
+        assertEq(attach(login, Json { access_token: "null" }), "")
+
+        handle := attach(login, Json { access_token: "old_token_123" })
+        assert(startsWith(handle, "ship-bearer:"))
+        login.handle = handle
+        login.expired = true
+
+        // Requests to any other origin must be rejected locally without hitting the network.
+        crossOrigin := httpGet(cloudBaseUrl() + ".other.invalid/path", handle)
+        assert(crossOrigin == "" || contains(crossOrigin, "HTTP request failed"))
+
+        disconnectDesktop(login)
+        assertEq(login.handle, "")
+        assertEq(login.attempt, "")
+        assertEq(login.expired, false)
+
+        // Revoked bearer handles must also be rejected locally after sign-out.
+        revoked := httpGet(cloudBaseUrl() + "/api/auth/me", handle)
+        assert(revoked == "" || contains(revoked, "HTTP request failed"))
+    }
+}

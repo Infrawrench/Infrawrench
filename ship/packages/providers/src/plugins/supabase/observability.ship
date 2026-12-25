@@ -1,0 +1,356 @@
+import { jsonValue } from "std/json"
+import { trim, trimEnd, split, join, startsWith, replace, substring, len } from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { includes, reversed } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sbGet, sbGetText } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 86400000
+}
+
+export func intervalFor(rangeMs: number) string {
+    if rangeMs <= 900000 { return "15min" }
+    if rangeMs <= 1800000 { return "30min" }
+    if rangeMs <= 3600000 { return "1hr" }
+    if rangeMs <= 10800000 { return "3hr" }
+    if rangeMs <= 86400000 { return "1day" }
+    if rangeMs <= 259200000 { return "3day" }
+    return "7day"
+}
+
+export func parsePrometheus(text: string) Json[] {
+    var out: Json[] = []
+    for rawLine in split(text, "\n") {
+        line := trim(rawLine)
+        if line == "" || startsWith(line, "#") { continue }
+        matches := findMatches("^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\\{([^}]*)\\})?\\s+(\\S+)", "", line).list()
+        if matches.length == 0 { continue }
+        parts := matches[0].list()
+        if parts.length < 4 { continue }
+        metricName := parts[1].asText()
+        labelText := parts[2].kind() == "string" ? parts[2].asText() : ""
+        valNum := parseNumber(parts[3].asText())
+        if !finite(valNum) { continue }
+        var labels = Json {}
+        if labelText != "" {
+            for pair in findMatches("([a-zA-Z_][a-zA-Z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\"", "", labelText).list() {
+                p := pair.list()
+                if p.length >= 3 {
+                    labels = labels.set(p[1].asText(), jsonValue(p[2].asText()))
+                }
+            }
+        }
+        out.push(Json { name: metricName, labels, value: valNum })
+    }
+    return out
+}
+
+func sumOf(samples: Json[], name: string) Json {
+    var found = false
+    var total = 0
+    for s in samples {
+        if s.text("name") == name {
+            found = true
+            total = total + s.num("value")
+        }
+    }
+    return found ? jsonValue(total) : jsonValue(null)
+}
+
+func jsonToFiniteNum(v: Json) Json {
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v : jsonValue(null)
+    }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func fetchProjectMetrics(ctx: Json, httpService: HttpHostServices, ref: string, timeRange: Json) Json {
+    hasRange := timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number"
+    startMs := hasRange ? timeRange.num("startMs") : 0
+    endMs := hasRange ? timeRange.num("endMs") : 0
+    rangeMs := hasRange ? endMs - startMs : defaultMetricsWindowMs()
+    base := "/v1/projects/" + pathEncode(ref)
+
+    countsRes := sbGet(ctx, httpService, base + "/analytics/endpoints/usage.api-counts", Json {
+        interval: intervalFor(rangeMs)
+    })
+    diskRes := sbGet(ctx, httpService, base + "/config/disk/util", Json {})
+    scrapeRes := sbGetText(ctx, httpService, base + "/analytics/endpoints/metrics", Json {})
+
+    var series: Json[] = []
+    rows := countsRes.flag("ok") && countsRes.get("body").kind() == "object" ? countsRes.get("body").rows("result") : []
+    reqDefs := [
+        Json { label: "REST requests", key: "total_rest_requests" },
+        Json { label: "Auth requests", key: "total_auth_requests" },
+        Json { label: "Storage requests", key: "total_storage_requests" },
+        Json { label: "Realtime requests", key: "total_realtime_requests" }
+    ]
+    for def in reqDefs {
+        key := def.text("key")
+        var points: Json[] = []
+        for r in rows {
+            timestamp := isoMillis(r.text("timestamp"))
+            valObj := jsonToFiniteNum(r.get(key))
+            if !finite(timestamp) || !valObj.present() { continue }
+            if hasRange && (timestamp < startMs || timestamp > endMs) { continue }
+            points.push(Json { timestamp, value: valObj.asNum() })
+        }
+        if points.length > 0 {
+            series.push(Json { label: def.text("label"), unit: "requests", points })
+        }
+    }
+
+    nowMs := now()
+    if diskRes.flag("ok") && diskRes.get("body").kind() == "object" {
+        disk := diskRes.get("body")
+        metrics := disk.get("metrics")
+        if metrics.kind() == "object" && metrics.num("fs_size_bytes") > 0 {
+            parsedTs := isoMillis(disk.text("timestamp"))
+            timestamp := finite(parsedTs) ? parsedTs : nowMs
+            pct := (metrics.num("fs_used_bytes") / metrics.num("fs_size_bytes")) * 100
+            series.push(Json {
+                label: "Disk used",
+                unit: "%",
+                points: [Json { timestamp, value: pct }]
+            })
+        }
+    }
+
+    scrape := scrapeRes.flag("ok") ? scrapeRes.text("body") : ""
+    if scrape != "" {
+        samples := parsePrometheus(scrape)
+        totalMem := sumOf(samples, "node_memory_MemTotal_bytes")
+        availMem := sumOf(samples, "node_memory_MemAvailable_bytes")
+        if totalMem.present() && totalMem.asNum() > 0 && availMem.present() {
+            series.push(Json {
+                label: "Memory used",
+                unit: "%",
+                points: [Json { timestamp: nowMs, value: ((totalMem.asNum() - availMem.asNum()) / totalMem.asNum()) * 100 }]
+            })
+        }
+        load := sumOf(samples, "node_load1")
+        if load.present() {
+            series.push(Json {
+                label: "Load (1m)",
+                points: [Json { timestamp: nowMs, value: load.asNum() }]
+            })
+        }
+        backends := sumOf(samples, "pg_stat_database_num_backends")
+        if backends.present() {
+            series.push(Json {
+                label: "Database connections",
+                unit: "connections",
+                points: [Json { timestamp: nowMs, value: backends.asNum() }]
+            })
+        }
+        dbSize := sumOf(samples, "pg_database_size_bytes")
+        if dbSize.present() {
+            series.push(Json {
+                label: "Database size",
+                unit: "MB",
+                points: [Json { timestamp: nowMs, value: dbSize.asNum() / 1048576 }]
+            })
+        }
+    }
+    return Json { ok: true, series }
+}
+
+func fnMetricMeta(key: string) Json {
+    if key == "requests_count" || key == "count" { return Json { label: "Invocations", unit: "requests" } }
+    if key == "avg_execution_time" { return Json { label: "Average execution time", unit: "ms" } }
+    if key == "max_execution_time" { return Json { label: "Max execution time", unit: "ms" } }
+    if key == "avg_cpu_time_used" { return Json { label: "Average CPU time", unit: "ms" } }
+    if key == "avg_memory_used" { return Json { label: "Average memory", unit: "MB" } }
+    if key == "server_err_count" { return Json { label: "Server errors", unit: "requests" } }
+    if key == "client_err_count" { return Json { label: "Client errors", unit: "requests" } }
+    if key == "redirect_count" { return Json { label: "Redirects", unit: "requests" } }
+    if key == "success_count" { return Json { label: "Successful", unit: "requests" } }
+    return Json { label: key, unit: "" }
+}
+
+export func fetchFunctionMetrics(ctx: Json, httpService: HttpHostServices, ref: string, functionId: string, timeRange: Json) Json {
+    hasRange := timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number"
+    rangeMs := hasRange ? timeRange.num("endMs") - timeRange.num("startMs") : defaultMetricsWindowMs()
+    interval := rangeMs <= 900000 ? "15min" : rangeMs <= 3600000 ? "1hr" : rangeMs <= 10800000 ? "3hr" : "1day"
+
+    res := sbGet(ctx, httpService, "/v1/projects/" + pathEncode(ref) + "/analytics/endpoints/functions.combined-stats", Json {
+        interval,
+        function_id: functionId
+    })
+    if !res.flag("ok") { return res }
+    rows := res.get("body").kind() == "object" ? res.get("body").rows("result") : []
+    var labelsOrder: string[] = []
+    var byLabel = Json {}
+
+    for row in rows {
+        timestamp := isoMillis(row.text("timestamp"))
+        if !finite(timestamp) { continue }
+        for key in row.keys() {
+            if key == "timestamp" { continue }
+            valObj := jsonToFiniteNum(row.get(key))
+            if !valObj.present() { continue }
+            meta := fnMetricMeta(key)
+            label := meta.text("label")
+            unit := meta.text("unit")
+            var entry = byLabel.get(label)
+            if !entry.present() {
+                labelsOrder.push(label)
+                entry = Json { label, points: [] }
+                if unit != "" { entry = entry.set("unit", jsonValue(unit)) }
+            }
+            var pts: Json[] = []
+            for p in entry.rows("points") { pts.push(p) }
+            pts.push(Json { timestamp, value: valObj.asNum() })
+            entry = entry.set("points", jsonValue(pts))
+            byLabel = byLabel.set(label, entry)
+        }
+    }
+
+    var out: Json[] = []
+    for label in labelsOrder {
+        out.push(byLabel.get(label))
+    }
+    return Json { ok: true, series: out }
+}
+
+func logSourceIds() string[] {
+    return [
+        "edge_logs",
+        "postgres_logs",
+        "auth_logs",
+        "postgrest_logs",
+        "storage_logs",
+        "realtime_logs",
+        "function_edge_logs",
+        "function_logs",
+        "supavisor_logs",
+        "pg_cron_logs"
+    ]
+}
+
+func sqlString(value: string) string {
+    var escaped = replace(value, "\\", "\\\\")
+    escaped = replace(escaped, "'", "\\'")
+    return "'" + escaped + "'"
+}
+
+func queryLogs(ctx: Json, httpService: HttpHostServices, ref: string, sql: string) Json {
+    endMs := now()
+    startMs := endMs - 86400000 + 60000
+    res := sbGet(ctx, httpService, "/v1/projects/" + pathEncode(ref) + "/analytics/endpoints/logs", Json {
+        sql,
+        iso_timestamp_start: isoFromMillis(startMs),
+        iso_timestamp_end: isoFromMillis(endMs)
+    })
+    if !res.flag("ok") { return res }
+    data := res.get("body")
+    if data.kind() == "object" && data.get("error").present() {
+        errVal := data.get("error")
+        msg := errVal.kind() == "string" ? errVal.asText() : substring(errVal.encode(), 0, min(len(errVal.encode()), 300))
+        return Json { ok: false, status: 200, error: "Supabase logs query failed: " + msg }
+    }
+    return Json {
+        ok: true,
+        rows: data.kind() == "object" ? data.rows("result") : []
+    }
+}
+
+func formatLogTimestamp(raw: Json) string {
+    if raw.kind() == "number" {
+        v := raw.asNum()
+        ms := v > 100000000000000 ? v / 1000 : v > 100000000000 ? v : v * 1000
+        return isoFromMillis(ms)
+    }
+    return raw.asText()
+}
+
+func logsToText(rows: Json[]) string {
+    var lines: string[] = []
+    for r in reversed(rows) {
+        lines.push(formatLogTimestamp(r.get("timestamp")) + " " + trimEnd(r.text("event_message")) + "\n")
+    }
+    return join(lines, "")
+}
+
+export func fetchProjectLogs(ctx: Json, httpService: HttpHostServices, ref: string, params: Json) Json {
+    containers := logSourceIds()
+    reqContainer := params.text("container")
+    source := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "edge_logs"
+    tailVal := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+    limit := min(max(tailVal, 1), 1000)
+    qRes := queryLogs(
+        ctx,
+        httpService,
+        ref,
+        "select timestamp, event_message from logs where source = " + sqlString(source) + " order by timestamp desc limit " + limit
+    )
+    if !qRes.flag("ok") { return qRes }
+    return Json {
+        ok: true,
+        result: Json {
+            text: logsToText(qRes.rows("rows")),
+            containers,
+            activeContainer: source
+        }
+    }
+}
+
+export func fetchFunctionLogs(ctx: Json, httpService: HttpHostServices, ref: string, functionId: string, params: Json) Json {
+    containers := ["function_logs", "function_edge_logs"]
+    reqContainer := params.text("container")
+    source := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "function_logs"
+    tailVal := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+    limit := min(max(tailVal, 1), 1000)
+    qRes := queryLogs(
+        ctx,
+        httpService,
+        ref,
+        "select timestamp, event_message from logs where source = " + sqlString(source) + " and log_attributes['function_id'] = " + sqlString(functionId) + " order by timestamp desc limit " + limit
+    )
+    if !qRes.flag("ok") { return qRes }
+    return Json {
+        ok: true,
+        result: Json {
+            text: logsToText(qRes.rows("rows")),
+            containers,
+            activeContainer: source
+        }
+    }
+}
+
+export func fetchDiskQuotas(ctx: Json, httpService: HttpHostServices, projects: Json[]) Json {
+    var quotas: Json[] = []
+    for p in projects {
+        st := p.text("status")
+        if st != "ACTIVE_HEALTHY" && st != "ACTIVE_UNHEALTHY" { continue }
+        ref := p.text("ref")
+        res := sbGet(ctx, httpService, "/v1/projects/" + pathEncode(ref) + "/config/disk/util", Json {})
+        if !res.flag("ok") { return res }
+        metrics := res.get("body").get("metrics")
+        if metrics.kind() != "object" || !(metrics.num("fs_size_bytes") > 0) { continue }
+        quotas.push(Json {
+            id: "disk/" + ref,
+            service: "database",
+            name: "Database disk (" + p.text("name") + ")",
+            region: p.text("region"),
+            limit: metrics.num("fs_size_bytes") / 1073741824,
+            used: metrics.num("fs_used_bytes") / 1073741824,
+            unit: "GB",
+            adjustable: true,
+            docsUrl: "https://supabase.com/docs/guides/platform/database-size"
+        })
+    }
+    return Json { ok: true, quotas }
+}

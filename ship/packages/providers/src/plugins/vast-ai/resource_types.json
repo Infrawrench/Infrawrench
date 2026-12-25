@@ -1,0 +1,719 @@
+[
+  {
+    "id": "instance",
+    "description": "A Vast.ai GPU instance rented from a marketplace host",
+    "dependsOn": [
+      {
+        "fieldKey": "volumeIds",
+        "targetTypeId": "volume",
+        "label": "uses volume"
+      },
+      {
+        "fieldKey": "templateId",
+        "targetTypeId": "template",
+        "label": "from template"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped", "exited"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "stopped"
+        }
+      ],
+      "reason": "Instance is stopped. Vast stops billing GPU time but keeps billing its disk storage until the instance is destroyed."
+    },
+    "expiryFields": [
+      {
+        "fieldKey": "contractEnd",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Host rental contract ends"
+      }
+    ],
+    "displayName": "Instance",
+    "pluralDisplayName": "Instances",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["running", "loading", "created", "stopped", "exited", "offline", "unknown"],
+        "editable": false
+      },
+      {
+        "key": "intendedStatus",
+        "label": "Intended Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuName",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numGpus",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuRamGb",
+        "label": "VRAM per GPU (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ramGb",
+        "label": "RAM (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "templateName",
+        "label": "Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricing",
+        "label": "Pricing",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["on-demand", "interruptible"],
+        "editable": false
+      },
+      {
+        "key": "pricePerHour",
+        "label": "Price ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "GPU, storage and the host's other hourly charges"
+      },
+      {
+        "key": "bidPrice",
+        "label": "Bid ($/hr)",
+        "kind": "number",
+        "required": false,
+        "description": "Interruptible instances only. Raising it above competing bids keeps the instance running"
+      },
+      {
+        "key": "minBid",
+        "label": "Minimum Bid ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "machineId",
+        "label": "Machine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostId",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verification",
+        "label": "Host Verification",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reliability",
+        "label": "Host Reliability (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuUtilPercent",
+        "label": "GPU Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuTempC",
+        "label": "GPU Temperature (°C)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuUtilPercent",
+        "label": "CPU Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskUsagePercent",
+        "label": "Disk Usage (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cudaMax",
+        "label": "Max CUDA",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "volumeIds",
+        "label": "Volumes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contractEnd",
+        "label": "Host Contract Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "When the host's offer expires and the instance can be reclaimed"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sshCommand",
+        "label": "SSH Command",
+        "sensitive": false,
+        "description": "Through Vast's SSH proxy"
+      },
+      {
+        "key": "directSshCommand",
+        "label": "Direct SSH Command",
+        "sensitive": false,
+        "description": "Over the host's public IP and mapped port, when direct SSH is enabled"
+      },
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false
+      },
+      {
+        "key": "sshHost",
+        "label": "SSH Host",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "sshPort",
+        "label": "SSH Port",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "template",
+    "description": "A Vast.ai launch template (image, launch mode, environment, start script)",
+    "showInSidebar": true,
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "diskGb",
+        "label": "Recommended Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "runtype",
+        "label": "Launch Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshDirect",
+        "label": "Direct SSH",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "private",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "envKeys",
+        "label": "Environment Variables",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Names only; values are not synced"
+      },
+      {
+        "key": "ports",
+        "label": "Ports",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hashId",
+        "label": "Hash ID",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Changes every time the template is edited"
+      },
+      {
+        "key": "timesUsed",
+        "label": "Instances Created",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "A Vast.ai storage volume on one host machine",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceIds",
+        "targetTypeId": "instance",
+        "label": "used by"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "instanceIds",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "No instance uses this volume, but Vast bills its storage every hour until it is deleted."
+    },
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "machineId",
+        "label": "Machine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskName",
+        "label": "Disk",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricePerHour",
+        "label": "Price ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceIds",
+        "label": "Used By",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "IDs of the instances using this volume"
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "An SSH public key Vast installs on your instances",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": true,
+        "description": "Replacing it updates the key on Vast",
+        "crypto": {
+          "role": "ssh-key"
+        }
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "serverless-endpoint",
+    "description": "A Vast.ai Serverless endpoint and its autoscaling targets",
+    "showInSidebar": true,
+    "iconKey": "function",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Serverless Endpoint",
+    "pluralDisplayName": "Serverless Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "maxWorkers",
+        "label": "Max Workers",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "coldWorkers",
+        "label": "Cold Workers",
+        "kind": "number",
+        "required": false,
+        "description": "Workers kept stopped and ready when there is no load"
+      },
+      {
+        "key": "minLoad",
+        "label": "Minimum Load",
+        "kind": "number",
+        "required": false,
+        "description": "Floor load in perf units per second (tokens/s for LLMs)"
+      },
+      {
+        "key": "targetUtil",
+        "label": "Target Utilization",
+        "kind": "number",
+        "required": false,
+        "description": "Fraction of capacity to aim for, at most 1.0"
+      },
+      {
+        "key": "coldMult",
+        "label": "Cold Capacity Multiplier",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workergroup",
+    "description": "A group of Vast.ai Serverless workers launched from one template for an endpoint",
+    "dependsOn": [
+      {
+        "fieldKey": "endpointId",
+        "targetTypeId": "serverless-endpoint",
+        "label": "serves"
+      },
+      {
+        "fieldKey": "templateId",
+        "targetTypeId": "template",
+        "label": "runs"
+      }
+    ],
+    "parentTypeId": "serverless-endpoint",
+    "showInSidebar": true,
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Workergroup",
+    "pluralDisplayName": "Workergroups",
+    "fields": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "endpointName",
+        "label": "Endpoint Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "templateHash",
+        "label": "Template Hash",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "templateId",
+        "label": "Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "searchQuery",
+        "label": "Offer Filter",
+        "kind": "string",
+        "required": false,
+        "description": "Vast search query for the machines workers run on, e.g. gpu_name=RTX_4090 num_gpus=1"
+      },
+      {
+        "key": "gpuRamGb",
+        "label": "Minimum VRAM (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "testWorkers",
+        "label": "Test Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "launchArgs",
+        "label": "Launch Arguments",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "env-var",
+    "description": "An encrypted environment variable Vast injects into every instance you launch",
+    "iconKey": "secret",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Account Environment Variable",
+    "pluralDisplayName": "Account Environment Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Never synced. Enter a new value to replace it; leave blank to keep the current one"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,18 @@
+import { UserProfileInfo } from "@infrawrench/ship-ui-core/models"
+
+export struct ProfileState {
+    access: Json = Json {}
+    securityIntent: Json = Json {}
+    emailDialog: bool = false
+    pendingEmail: string = ""
+    saving: bool = false
+    feedback: string = ""
+    loadIssue: string = ""
+    passwordBusy: bool = false
+    passwordIssue: string = ""
+    resending: bool = false
+    busy: bool = false
+    issue: string = ""
+    revision: number = 0
+    details: UserProfileInfo = UserProfileInfo { id: "", firstName: "", lastName: "", email: "", emailVerified: false, profilePictureUrl: "", providerLabel: "", createdAt: "", lastSignInAt: "" }
+}

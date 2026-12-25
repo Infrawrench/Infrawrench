@@ -1,0 +1,1440 @@
+import { jsonValue } from "std/json"
+import { fromBase64, utf8, noBytes } from "std/bytes"
+import { split, join, len, substring, startsWith, endsWith, contains } from "std/str"
+import { floor, max, min } from "std/math"
+import { now, nowIso } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict, dict, includes, slice, concat, reversed } from "std/collections"
+import {
+    externalIdOf,
+    listTruncatedError,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    createApiConfig,
+    headerValue,
+    osEndpoint,
+    osGet,
+    osHasService,
+    osJson,
+    osPaginate,
+    osRequest
+} from "./api"
+import {
+    invalidateCache,
+    osContainers,
+    osFlavors,
+    osImages,
+    osLbList,
+    osNetworks,
+    osNeutron,
+    osPorts,
+    osProjectId,
+    osSecurityGroups,
+    osServers,
+    osVolumes
+} from "./cache"
+import {
+    openstackCiListTagged,
+    openstackCiPreflight,
+    openstackCiStart,
+    openstackCiStatus,
+    openstackCiTeardown
+} from "./ci_executor"
+import {
+    enrichKey,
+    rtContainer,
+    rtDnsRecordset,
+    rtDnsZone,
+    rtFlavor,
+    rtFloatingIp,
+    rtImage,
+    rtKeypair,
+    rtLbListener,
+    rtLbPool,
+    rtLoadBalancer,
+    rtNetwork,
+    rtRouter,
+    rtSecurityGroup,
+    rtServer,
+    rtSgRule,
+    rtStack,
+    rtSubnet,
+    rtVolume,
+    rtVolumeBackup,
+    rtVolumeSnapshot,
+    serviceOf
+} from "./constants"
+import { openstackCreateConfig, openstackCreateResource } from "./create"
+import { fetchOpenStackQuotas, fetchServerMetrics } from "./extras"
+import {
+    describeRule,
+    gib,
+    isPublicReadAcl,
+    mapRuleFields,
+    mapServerFields,
+    numOr,
+    serverAddresses,
+    strVal
+} from "./mappers"
+import {
+    openstackAttach,
+    openstackDelete,
+    openstackInvokeAction,
+    openstackPrompt,
+    openstackUpdate
+} from "./ops"
+import { renderOpenStackDetail, renderOpenStackSidebar } from "./render"
+
+func maxContainerHeads() number { return 1000 }
+func objectPageSize() number { return 10000 }
+func maxObjectPages() number { return 100 }
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string,
+    resolvedOutputs: Json
+) Json {
+    stamp := nowIso()
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "openstack",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+func shortId(id: string) string {
+    return len(id) > 8 ? substring(id, 0, 8) : id
+}
+
+func swiftObjectPath(bucket: string, key: string) string {
+    var segs: string[] = []
+    for part in split(key, "/") {
+        segs.push(encodeUrlComponent(part))
+    }
+    return "/" + encodeUrlComponent(bucket) + "/" + join(segs, "/")
+}
+
+func listResourcesImpl(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string
+) Json {
+    service := serviceOf(typeId)
+    if service == "" {
+        return Json { ok: false, error: "OpenStack plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    if !includes(["compute", "network", "image", "block-storage"], service) {
+        hasRes := osHasService(cfg, tokenCache, http, service)
+        if !hasRes.flag("ok") { return hasRes }
+        if !hasRes.flag("present") { return Json { ok: true, items: [] } }
+    }
+
+    if typeId == rtServer() {
+        srvRes := osServers(cfg, tokenCache, cache, http)
+        if !srvRes.flag("ok") { return srvRes }
+        netRes := osNetworks(cfg, tokenCache, cache, http)
+        if !netRes.flag("ok") && netRes.flag("incompleteList") { return netRes }
+        byName := dict<string>()
+        if netRes.flag("ok") {
+            for n in netRes.rows("items") {
+                byName.put(strVal(n.get("name")), strVal(n.get("id")))
+            }
+        }
+        var out: Json[] = []
+        for s in srvRes.rows("items") {
+            addrs := serverAddresses(s)
+            sid := s.text("id")
+            out.push(makeInstance(
+                accountId,
+                rtServer(),
+                sid,
+                s.text("name"),
+                mapServerFields(s, byName),
+                "",
+                Json {
+                    serverId: sid,
+                    publicIp: addrs.text("publicIp"),
+                    privateIp: addrs.text("privateIp")
+                }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtFlavor() {
+        flvRes := osFlavors(cfg, tokenCache, cache, http)
+        if !flvRes.flag("ok") { return flvRes }
+        var out: Json[] = []
+        for fl in flvRes.rows("items") {
+            flId := fl.text("id")
+            flName := fl.text("name")
+            isPubVal := fl.get("os-flavor-access:is_public")
+            isPub := isPubVal.kind() == "boolean" ? isPubVal.asBool() : true
+            out.push(makeInstance(
+                accountId,
+                rtFlavor(),
+                flId,
+                flName,
+                Json {
+                    name: flName,
+                    vcpus: fl.num("vcpus"),
+                    ramMb: fl.num("ram"),
+                    diskGb: fl.num("disk"),
+                    ephemeralGb: fl.num("OS-FLV-EXT-DATA:ephemeral"),
+                    isPublic: isPub
+                },
+                "",
+                Json { flavorId: flId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtKeypair() {
+        res := osGet(cfg, tokenCache, http, "compute", "/os-keypairs", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for item in res.get("body").rows("keypairs") {
+            k := item.get("keypair")
+            kName := k.text("name")
+            kType := k.text("type") != "" ? k.text("type") : "ssh"
+            out.push(makeInstance(
+                accountId,
+                rtKeypair(),
+                kName,
+                kName,
+                Json { name: kName, "type": kType, fingerprint: k.text("fingerprint") },
+                "",
+                Json { publicKey: k.text("public_key") }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtImage() {
+        pidRes := osProjectId(cfg, tokenCache, http)
+        if !pidRes.flag("ok") { return pidRes }
+        pid := pidRes.text("projectId")
+        imgRes := osImages(cfg, tokenCache, cache, http, true)
+        if !imgRes.flag("ok") { return imgRes }
+        var out: Json[] = []
+        for img in imgRes.rows("items") {
+            imgId := strVal(img.get("id"))
+            imgType := strVal(img.get("image_type"))
+            out.push(makeInstance(
+                accountId,
+                rtImage(),
+                imgId,
+                strVal(img.get("name")),
+                Json {
+                    name: strVal(img.get("name")),
+                    status: strVal(img.get("status")),
+                    visibility: strVal(img.get("visibility")),
+                    protected: img.flag("protected"),
+                    osDistro: strVal(img.get("os_distro")),
+                    diskFormat: strVal(img.get("disk_format")),
+                    sizeGb: gib(img.get("size")),
+                    minDiskGb: numOr(img.get("min_disk"), 0),
+                    minRamMb: numOr(img.get("min_ram"), 0),
+                    owned: img.text("owner") == pid,
+                    imageType: imgType != "" ? imgType : "image",
+                    sourceServerId: strVal(img.get("instance_uuid")),
+                    createdAt: strVal(img.get("created_at"))
+                },
+                "",
+                Json { imageId: imgId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtVolume() {
+        volRes := osVolumes(cfg, tokenCache, cache, http)
+        if !volRes.flag("ok") { return volRes }
+        var out: Json[] = []
+        for v in volRes.rows("items") {
+            vId := strVal(v.get("id"))
+            vName := strVal(v.get("name"))
+            atts := v.rows("attachments")
+            serverId := atts.length > 0 ? atts[0].text("server_id") : ""
+            device := atts.length > 0 ? atts[0].text("device") : ""
+            bootVal := v.get("bootable")
+            bootable := bootVal.asBool() || bootVal.asText() == "true"
+            out.push(makeInstance(
+                accountId,
+                rtVolume(),
+                vId,
+                vName != "" ? vName : shortId(vId),
+                Json {
+                    name: vName,
+                    description: strVal(v.get("description")),
+                    sizeGb: numOr(v.get("size"), 0),
+                    status: strVal(v.get("status")),
+                    volumeType: strVal(v.get("volume_type")),
+                    availabilityZone: strVal(v.get("availability_zone")),
+                    bootable,
+                    encrypted: v.flag("encrypted"),
+                    serverId,
+                    device,
+                    createdAt: strVal(v.get("created_at"))
+                },
+                "",
+                Json { volumeId: vId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtVolumeSnapshot() {
+        snapRes := osPaginate(cfg, tokenCache, http, "block-storage", "/snapshots/detail", "snapshots", Json {}, Json {})
+        if !snapRes.flag("ok") { return snapRes }
+        var out: Json[] = []
+        for s in snapRes.rows("items") {
+            sId := strVal(s.get("id"))
+            sName := strVal(s.get("name"))
+            out.push(makeInstance(
+                accountId,
+                rtVolumeSnapshot(),
+                sId,
+                sName != "" ? sName : shortId(sId),
+                Json {
+                    name: sName,
+                    description: strVal(s.get("description")),
+                    status: strVal(s.get("status")),
+                    sizeGb: numOr(s.get("size"), 0),
+                    volumeId: strVal(s.get("volume_id")),
+                    createdAt: strVal(s.get("created_at"))
+                },
+                "",
+                Json { snapshotId: sId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtVolumeBackup() {
+        bkpRes := osPaginate(cfg, tokenCache, http, "block-storage", "/backups/detail", "backups", Json {}, Json {})
+        if !bkpRes.flag("ok") {
+            st := bkpRes.num("status")
+            if st == 404 { return Json { ok: true, items: [] } }
+            if st == 403 {
+                if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return Json { ok: true, items: [] }
+                }
+            }
+            return bkpRes
+        }
+        var out: Json[] = []
+        for b in bkpRes.rows("items") {
+            bId := strVal(b.get("id"))
+            bName := strVal(b.get("name"))
+            out.push(makeInstance(
+                accountId,
+                rtVolumeBackup(),
+                bId,
+                bName != "" ? bName : shortId(bId),
+                Json {
+                    name: bName,
+                    description: strVal(b.get("description")),
+                    status: strVal(b.get("status")),
+                    sizeGb: numOr(b.get("size"), 0),
+                    volumeId: strVal(b.get("volume_id")),
+                    incremental: b.flag("is_incremental"),
+                    createdAt: strVal(b.get("created_at"))
+                },
+                "",
+                Json { backupId: bId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtNetwork() {
+        pidRes := osProjectId(cfg, tokenCache, http)
+        if !pidRes.flag("ok") { return pidRes }
+        pid := pidRes.text("projectId")
+        netRes := osNetworks(cfg, tokenCache, cache, http)
+        if !netRes.flag("ok") { return netRes }
+        var out: Json[] = []
+        for n in netRes.rows("items") {
+            nId := strVal(n.get("id"))
+            nName := strVal(n.get("name"))
+            adminUpVal := n.get("admin_state_up")
+            adminUp := adminUpVal.kind() == "boolean" ? adminUpVal.asBool() : true
+            var subIds: string[] = []
+            for sid in n.rows("subnets") { subIds.push(sid.asText()) }
+            out.push(makeInstance(
+                accountId,
+                rtNetwork(),
+                nId,
+                nName != "" ? nName : shortId(nId),
+                Json {
+                    name: nName,
+                    description: strVal(n.get("description")),
+                    status: strVal(n.get("status")),
+                    adminStateUp: adminUp,
+                    mtu: numOr(n.get("mtu"), 0),
+                    external: n.flag("router:external"),
+                    shared: n.flag("shared"),
+                    owned: n.text("project_id") == pid || n.text("tenant_id") == pid,
+                    subnetIds: join(subIds, ", ")
+                },
+                "",
+                Json { networkId: nId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtSubnet() {
+        subRes := osNeutron(cfg, tokenCache, cache, http, "subnets", "subnets", true)
+        if !subRes.flag("ok") { return subRes }
+        var out: Json[] = []
+        for s in subRes.rows("items") {
+            sId := strVal(s.get("id"))
+            sName := strVal(s.get("name"))
+            cidr := strVal(s.get("cidr"))
+            dhcpVal := s.get("enable_dhcp")
+            dhcp := dhcpVal.kind() == "boolean" ? dhcpVal.asBool() : true
+            var dnsList: string[] = []
+            for d in s.rows("dns_nameservers") { dnsList.push(d.asText()) }
+            out.push(makeInstance(
+                accountId,
+                rtSubnet(),
+                sId,
+                sName != "" ? sName : cidr,
+                Json {
+                    name: sName,
+                    description: strVal(s.get("description")),
+                    cidr,
+                    ipVersion: numOr(s.get("ip_version"), 4),
+                    gatewayIp: strVal(s.get("gateway_ip")),
+                    enableDhcp: dhcp,
+                    dnsNameservers: join(dnsList, ", "),
+                    networkId: strVal(s.get("network_id"))
+                },
+                "",
+                Json { subnetId: sId, cidr }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtRouter() {
+        portsRes := osPorts(cfg, tokenCache, cache, http)
+        if !portsRes.flag("ok") && portsRes.flag("incompleteList") { return portsRes }
+        ports := portsRes.flag("ok") ? portsRes.rows("items") : []
+        rtrRes := osNeutron(cfg, tokenCache, cache, http, "routers", "routers", true)
+        if !rtrRes.flag("ok") { return rtrRes }
+        var out: Json[] = []
+        for r in rtrRes.rows("items") {
+            rId := strVal(r.get("id"))
+            rName := strVal(r.get("name"))
+            gw := r.get("external_gateway_info")
+            var extIps: string[] = []
+            if gw.kind() == "object" {
+                for fi in gw.rows("external_fixed_ips") {
+                    ipAddr := fi.text("ip_address")
+                    if ipAddr != "" { extIps.push(ipAddr) }
+                }
+            }
+            var ifaces: string[] = []
+            for p in ports {
+                if p.text("device_id") == rId && startsWith(p.text("device_owner"), "network:router_interface") {
+                    for fi in p.rows("fixed_ips") {
+                        sid := fi.text("subnet_id")
+                        if sid != "" && !includes(ifaces, sid) { ifaces.push(sid) }
+                    }
+                }
+            }
+            adminUpVal := r.get("admin_state_up")
+            adminUp := adminUpVal.kind() == "boolean" ? adminUpVal.asBool() : true
+            out.push(makeInstance(
+                accountId,
+                rtRouter(),
+                rId,
+                rName != "" ? rName : shortId(rId),
+                Json {
+                    name: rName,
+                    description: strVal(r.get("description")),
+                    status: strVal(r.get("status")),
+                    adminStateUp: adminUp,
+                    externalNetworkId: gw.kind() == "object" ? gw.text("network_id") : "",
+                    externalIps: join(extIps, ", "),
+                    subnetIds: join(ifaces, ", ")
+                },
+                "",
+                Json { routerId: rId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtFloatingIp() {
+        fipRes := osNeutron(cfg, tokenCache, cache, http, "floatingips", "floatingips", true)
+        if !fipRes.flag("ok") { return fipRes }
+        portsRes := osPorts(cfg, tokenCache, cache, http)
+        if !portsRes.flag("ok") && portsRes.flag("incompleteList") { return portsRes }
+        portsById := dict<Json>()
+        if portsRes.flag("ok") {
+            for p in portsRes.rows("items") {
+                portsById.put(strVal(p.get("id")), p)
+            }
+        }
+        var out: Json[] = []
+        for ip in fipRes.rows("items") {
+            portId := strVal(ip.get("port_id"))
+            var serverId = ""
+            if portId != "" && portsById.has(portId) {
+                port := portsById.getOr(portId, Json {})
+                if startsWith(port.text("device_owner"), "compute:") {
+                    serverId = strVal(port.get("device_id"))
+                }
+            }
+            addr := strVal(ip.get("floating_ip_address"))
+            out.push(makeInstance(
+                accountId,
+                rtFloatingIp(),
+                strVal(ip.get("id")),
+                addr,
+                Json {
+                    ip: addr,
+                    description: strVal(ip.get("description")),
+                    status: strVal(ip.get("status")),
+                    networkId: strVal(ip.get("floating_network_id")),
+                    portId,
+                    fixedIp: strVal(ip.get("fixed_ip_address")),
+                    serverId,
+                    dnsName: strVal(ip.get("dns_name"))
+                },
+                "",
+                Json { ip: addr }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtSecurityGroup() {
+        sgRes := osSecurityGroups(cfg, tokenCache, cache, http)
+        if !sgRes.flag("ok") { return sgRes }
+        var out: Json[] = []
+        for g in sgRes.rows("items") {
+            gId := g.text("id")
+            gName := g.text("name")
+            sfVal := g.get("stateful")
+            stateful := sfVal.kind() == "boolean" ? sfVal.asBool() : true
+            out.push(makeInstance(
+                accountId,
+                rtSecurityGroup(),
+                gId,
+                gName,
+                Json {
+                    name: gName,
+                    description: strVal(g.get("description")),
+                    stateful,
+                    ruleCount: g.rows("security_group_rules").length
+                },
+                "",
+                Json { securityGroupId: gId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtSgRule() {
+        sgRes := osSecurityGroups(cfg, tokenCache, cache, http)
+        if !sgRes.flag("ok") { return sgRes }
+        var out: Json[] = []
+        for g in sgRes.rows("items") {
+            gId := g.text("id")
+            gName := g.text("name")
+            parentId := accountId + ":" + rtSecurityGroup() + ":" + gId
+            for r in g.rows("security_group_rules") {
+                out.push(makeInstance(
+                    accountId,
+                    rtSgRule(),
+                    r.text("id"),
+                    gName + ": " + describeRule(r),
+                    mapRuleFields(r),
+                    parentId,
+                    Json {}
+                ))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtLoadBalancer() {
+        lbRes := osLbList(cfg, tokenCache, cache, http, "loadbalancers")
+        if !lbRes.flag("ok") { return lbRes }
+        var out: Json[] = []
+        for lb in lbRes.rows("items") {
+            lbId := strVal(lb.get("id"))
+            lbName := strVal(lb.get("name"))
+            vip := strVal(lb.get("vip_address"))
+            adminUpVal := lb.get("admin_state_up")
+            adminUp := adminUpVal.kind() == "boolean" ? adminUpVal.asBool() : true
+            var lIds: string[] = []
+            for l in lb.rows("listeners") { lIds.push(l.text("id")) }
+            var pIds: string[] = []
+            for p in lb.rows("pools") { pIds.push(p.text("id")) }
+            out.push(makeInstance(
+                accountId,
+                rtLoadBalancer(),
+                lbId,
+                lbName != "" ? lbName : vip,
+                Json {
+                    name: lbName,
+                    description: strVal(lb.get("description")),
+                    provisioningStatus: strVal(lb.get("provisioning_status")),
+                    operatingStatus: strVal(lb.get("operating_status")),
+                    vipAddress: vip,
+                    vipSubnetId: strVal(lb.get("vip_subnet_id")),
+                    vipPortId: strVal(lb.get("vip_port_id")),
+                    provider: strVal(lb.get("provider")),
+                    adminStateUp: adminUp,
+                    listenerIds: join(lIds, ", "),
+                    poolIds: join(pIds, ", ")
+                },
+                "",
+                Json { vipAddress: vip, loadBalancerId: lbId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtLbListener() {
+        lRes := osLbList(cfg, tokenCache, cache, http, "listeners")
+        if !lRes.flag("ok") { return lRes }
+        var out: Json[] = []
+        for l in lRes.rows("items") {
+            lbs := l.rows("loadbalancers")
+            lbId := lbs.length > 0 ? lbs[0].text("id") : ""
+            lId := strVal(l.get("id"))
+            lName := strVal(l.get("name"))
+            adminUpVal := l.get("admin_state_up")
+            adminUp := adminUpVal.kind() == "boolean" ? adminUpVal.asBool() : true
+            parentId := lbId != "" ? accountId + ":" + rtLoadBalancer() + ":" + lbId : ""
+            out.push(makeInstance(
+                accountId,
+                rtLbListener(),
+                lId,
+                lName != "" ? lName : strVal(l.get("protocol")) + ":" + strVal(l.get("protocol_port")),
+                Json {
+                    name: lName,
+                    protocol: strVal(l.get("protocol")),
+                    port: numOr(l.get("protocol_port"), 0),
+                    defaultPoolId: strVal(l.get("default_pool_id")),
+                    connectionLimit: numOr(l.get("connection_limit"), -1),
+                    adminStateUp: adminUp,
+                    provisioningStatus: strVal(l.get("provisioning_status")),
+                    operatingStatus: strVal(l.get("operating_status")),
+                    loadBalancerId: lbId
+                },
+                parentId,
+                Json {}
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtLbPool() {
+        pRes := osLbList(cfg, tokenCache, cache, http, "pools")
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for p in pRes.rows("items") {
+            lbs := p.rows("loadbalancers")
+            lbId := lbs.length > 0 ? lbs[0].text("id") : ""
+            pId := strVal(p.get("id"))
+            pName := strVal(p.get("name"))
+            parentId := lbId != "" ? accountId + ":" + rtLoadBalancer() + ":" + lbId : ""
+            out.push(makeInstance(
+                accountId,
+                rtLbPool(),
+                pId,
+                pName != "" ? pName : shortId(pId),
+                Json {
+                    name: pName,
+                    protocol: strVal(p.get("protocol")),
+                    lbAlgorithm: strVal(p.get("lb_algorithm")),
+                    memberCount: p.rows("members").length,
+                    healthMonitorId: strVal(p.get("healthmonitor_id")),
+                    provisioningStatus: strVal(p.get("provisioning_status")),
+                    operatingStatus: strVal(p.get("operating_status")),
+                    loadBalancerId: lbId
+                },
+                parentId,
+                Json {}
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtContainer() {
+        cRes := osContainers(cfg, tokenCache, cache, http)
+        if !cRes.flag("ok") { return cRes }
+        epRes := osEndpoint(cfg, tokenCache, http, "object-store")
+        if !epRes.flag("ok") { return epRes }
+        base := epRes.text("url")
+        allContainers := cRes.rows("items")
+
+        var nowList = allContainers
+        var laterList: Json[] = []
+        if allContainers.length > maxContainerHeads() {
+            minute := floor(now() / 60000)
+            prod := minute * 0.61803398875
+            frac := prod - floor(prod)
+            start := floor(frac * allContainers.length)
+            rotated := concat(slice(allContainers, start, allContainers.length), slice(allContainers, 0, start))
+            nowList = slice(rotated, 0, maxContainerHeads())
+            laterList = slice(rotated, maxContainerHeads(), rotated.length)
+        }
+        var tracked = true
+        if laterList.length > 0 {
+            var prefixes: string[] = []
+            for c in laterList {
+                prefixes.push(accountId + ":" + rtContainer() + ":" + c.text("name"))
+            }
+            tracked = reportUnreadListPart(Json { idPrefixes: prefixes })
+        }
+        toRead := tracked ? nowList : allContainers
+        var out: Json[] = []
+        for c in toRead {
+            cName := c.text("name")
+            headRes := osRequest(cfg, tokenCache, http, "object-store", "HEAD", "/" + encodeUrlComponent(cName), Json {}, noBytes(), false)
+            if !headRes.flag("ok") {
+                if headRes.num("status") == 404 { continue }
+                return headRes
+            }
+            acl := headerValue(headRes.get("headers"), "x-container-read")
+            out.push(makeInstance(
+                accountId,
+                rtContainer(),
+                cName,
+                cName,
+                Json {
+                    name: cName,
+                    objectCount: c.num("count"),
+                    sizeGb: gib(c.get("bytes")),
+                    publicRead: isPublicReadAcl(acl),
+                    lastModified: c.text("last_modified")
+                },
+                "",
+                Json { url: base + "/" + encodeUrlComponent(cName) }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtDnsZone() {
+        zRes := osPaginate(cfg, tokenCache, http, "dns", "/v2/zones", "zones", Json {}, Json {})
+        if !zRes.flag("ok") { return zRes }
+        var out: Json[] = []
+        for z in zRes.rows("items") {
+            zId := strVal(z.get("id"))
+            zName := strVal(z.get("name"))
+            disp := endsWith(zName, ".") ? substring(zName, 0, len(zName) - 1) : zName
+            out.push(makeInstance(
+                accountId,
+                rtDnsZone(),
+                zId,
+                disp,
+                Json {
+                    name: zName,
+                    email: strVal(z.get("email")),
+                    ttl: numOr(z.get("ttl"), 0),
+                    description: strVal(z.get("description")),
+                    status: strVal(z.get("status")),
+                    "type": strVal(z.get("type")),
+                    serial: numOr(z.get("serial"), 0)
+                },
+                "",
+                Json { zoneId: zId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtDnsRecordset() {
+        rRes := osPaginate(cfg, tokenCache, http, "dns", "/v2/recordsets", "recordsets", Json {}, Json {})
+        if !rRes.flag("ok") { return rRes }
+        var out: Json[] = []
+        for r in rRes.rows("items") {
+            zoneId := strVal(r.get("zone_id"))
+            rId := strVal(r.get("id"))
+            var recs: string[] = []
+            for rec in r.rows("records") { recs.push(rec.asText()) }
+            out.push(makeInstance(
+                accountId,
+                rtDnsRecordset(),
+                zoneId + "/" + rId,
+                strVal(r.get("name")) + " " + strVal(r.get("type")),
+                Json {
+                    name: strVal(r.get("name")),
+                    "type": strVal(r.get("type")),
+                    content: join(recs, ", "),
+                    ttl: numOr(r.get("ttl"), 0),
+                    description: strVal(r.get("description")),
+                    status: strVal(r.get("status")),
+                    zoneId
+                },
+                accountId + ":" + rtDnsZone() + ":" + zoneId,
+                Json {}
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == rtStack() {
+        sRes := osPaginate(cfg, tokenCache, http, "orchestration", "/stacks", "stacks", Json {}, Json {})
+        if !sRes.flag("ok") { return sRes }
+        var out: Json[] = []
+        for s in sRes.rows("items") {
+            sName := strVal(s.get("stack_name"))
+            sId := strVal(s.get("id"))
+            out.push(makeInstance(
+                accountId,
+                rtStack(),
+                sName + "/" + sId,
+                sName,
+                Json {
+                    name: sName,
+                    status: strVal(s.get("stack_status")),
+                    statusReason: strVal(s.get("stack_status_reason")),
+                    description: strVal(s.get("description")),
+                    createdAt: strVal(s.get("creation_time")),
+                    updatedAt: strVal(s.get("updated_time"))
+                },
+                "",
+                Json { stackId: sId }
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    return Json { ok: false, error: "OpenStack plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceImpl(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    ext := externalIdOf(resourceId)
+    listRes := listResourcesImpl(cfg, tokenCache, cache, http, typeId, accountId)
+    if !listRes.flag("ok") { return listRes }
+    for r in listRes.rows("items") {
+        if r.text("externalId") == ext {
+            return Json { ok: true, resource: r }
+        }
+    }
+    return Json { ok: false, status: 404, error: "OpenStack " + typeId + " " + ext + " not found" }
+}
+
+func swiftObjectNames(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, bucket: string, prefix: string) Json {
+    var names: string[] = []
+    var marker = ""
+    var page = 0
+    for page < maxObjectPages() {
+        var q = Json { format: "json", prefix, limit: objectPageSize() }
+        if marker != "" { q = q.set("marker", jsonValue(marker)) }
+        res := osGet(cfg, tokenCache, http, "object-store", "/" + encodeUrlComponent(bucket), q)
+        if !res.flag("ok") { return res }
+        if res.flag("empty") { return Json { ok: true, names } }
+        checked := requireListPage(res.get("body"), "OpenStack", "/v1/{account}/{container}", "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 502, error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        for o in rows { names.push(o.text("name")) }
+        if rows.length < objectPageSize() { return Json { ok: true, names } }
+        marker = rows[rows.length - 1].text("name")
+        page = page + 1
+    }
+    truncErr := listTruncatedError("OpenStack", "/v1/{account}/{container}", names.length, maxObjectPages(), 0)
+    return Json { ok: false, status: 502, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func createOpenStackClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    authUrl := creds.text("authUrl")
+    if authUrl == "" { return null }
+    hasApp := creds.text("applicationCredentialId") != "" && creds.text("applicationCredentialSecret") != ""
+    hasPw := creds.text("username") != "" && creds.text("password") != ""
+    if !hasApp && !hasPw { return null }
+    cfgRes := createApiConfig(creds)
+    if !cfgRes.flag("ok") { return null }
+    cfg := cfgRes.get("config")
+    http := httpOf(services)
+    tokenCache := dict<Json>()
+    cache := dict<Json>()
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var bodyText = ""
+        var hasBase64 = false
+        var fileType = "application/octet-stream"
+        if file.kind() == "object" {
+            if file.text("contentType") != "" {
+                fileType = file.text("contentType")
+            } else if file.text("type") != "" {
+                fileType = file.text("type")
+            }
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+                hasBase64 = true
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+                hasBase64 = true
+            } else if file.get("body").kind() == "string" {
+                bodyText = file.text("body")
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+            hasBase64 = bodyBase64 != ""
+        }
+        var bodyBytes = utf8(bodyText)
+        if hasBase64 {
+            decoded := fromBase64(bodyBase64)
+            if !decoded.present() {
+                return ClientReply.Err("OpenStack plugin: could not read file bytes", 0)
+            }
+            bodyBytes = decoded
+        }
+        res := osRequest(
+            cfg,
+            tokenCache,
+            http,
+            "object-store",
+            "PUT",
+            swiftObjectPath(bucket, keyVal),
+            Json { headers: Json { "Content-Type": fileType } },
+            bodyBytes,
+            true
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        k := endsWith(keyVal, "/") ? keyVal : keyVal + "/"
+        res := osRequest(
+            cfg,
+            tokenCache,
+            http,
+            "object-store",
+            "PUT",
+            swiftObjectPath(bucket, k),
+            Json { rawBody: "", headers: Json { "Content-Type": "application/directory" } },
+            noBytes(),
+            false
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        if !endsWith(keyVal, "/") {
+            res := osRequest(cfg, tokenCache, http, "object-store", "DELETE", swiftObjectPath(bucket, keyVal), Json {}, noBytes(), false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        namesRes := swiftObjectNames(cfg, tokenCache, http, bucket, keyVal)
+        if !namesRes.flag("ok") { return ClientReply.Err(namesRes.text("error"), namesRes.num("status")) }
+        names := namesRes.rows("names")
+        var failedCount = 0
+        var firstErr = ""
+        for nameVal in names {
+            objName := nameVal.asText()
+            dRes := osRequest(cfg, tokenCache, http, "object-store", "DELETE", swiftObjectPath(bucket, objName), Json {}, noBytes(), false)
+            if !dRes.flag("ok") && dRes.num("status") != 404 {
+                failedCount = failedCount + 1
+                if firstErr == "" { firstErr = dRes.text("error") }
+            }
+        }
+        if failedCount > 0 {
+            return ClientReply.Err("" + failedCount + " of " + names.length + " objects under " + keyVal + " could not be deleted, so the folder was kept: " + firstErr, 0)
+        }
+        markerRes := osRequest(cfg, tokenCache, http, "object-store", "DELETE", swiftObjectPath(bucket, keyVal), Json {}, noBytes(), false)
+        if !markerRes.flag("ok") && markerRes.num("status") != 404 {
+            return ClientReply.Err(markerRes.text("error"), markerRes.num("status"))
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := openstackCiPreflight(cfg, tokenCache, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := openstackCiStart(cfg, tokenCache, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := openstackCiStatus(cfg, tokenCache, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := openstackCiTeardown(cfg, tokenCache, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := openstackCiListTagged(cfg, tokenCache, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        res := openstackPrompt(cfg, tokenCache, cache, http, typeId, externalIdOf(resourceId), command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        res := openstackAttach(cfg, tokenCache, cache, http, sourceTypeId, externalIdOf(sourceResourceId), targetTypeId, externalIdOf(targetResourceId))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(cfg, tokenCache, cache, http, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(cfg, tokenCache, cache, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceImpl(cfg, tokenCache, cache, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.exists() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            if typeId == rtSubnet() && outputKey == "cidr" {
+                return ClientReply.Ok(jsonValue(strVal(r.get("fields").get("cidr"))))
+            }
+            return ClientReply.Err("OpenStack plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        enrichDetail: (resource: Json) => {
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            t := resource.text("resourceTypeId")
+            var d = Json {}
+
+            if t == rtServer() {
+                flvRes := osFlavors(cfg, tokenCache, cache, http)
+                var flvOpts: Json[] = []
+                if flvRes.flag("ok") {
+                    for fl in flvRes.rows("items") {
+                        flvOpts.push(Json {
+                            id: fl.text("id"),
+                            label: fl.text("name"),
+                            description: "" + fl.num("vcpus") + " vCPU, " + fl.num("ram") + " MiB, " + fl.num("disk") + " GiB"
+                        })
+                    }
+                }
+                d = d.set("flavors", jsonValue(flvOpts))
+
+                fipRes := osNeutron(cfg, tokenCache, cache, http, "floatingips", "floatingips", true)
+                var freeFips: Json[] = []
+                var attachedFips: Json[] = []
+                srvFloatingIps := strVal(resource.get("fields").get("floatingIps"))
+                if fipRes.flag("ok") {
+                    for ip in fipRes.rows("items") {
+                        fipAddr := strVal(ip.get("floating_ip_address"))
+                        fipId := strVal(ip.get("id"))
+                        if strVal(ip.get("port_id")) == "" {
+                            freeFips.push(Json { id: fipId, label: fipAddr })
+                        } else if fipAddr != "" && contains(srvFloatingIps, fipAddr) {
+                            attachedFips.push(Json { id: fipId, label: fipAddr })
+                        }
+                    }
+                }
+                d = d.set("freeFloatingIps", jsonValue(freeFips))
+                d = d.set("attachedFloatingIps", jsonValue(attachedFips))
+
+                sgRes := osSecurityGroups(cfg, tokenCache, cache, http)
+                var sgOpts: Json[] = []
+                if sgRes.flag("ok") {
+                    for g in sgRes.rows("items") {
+                        sgOpts.push(Json { id: g.text("name"), label: g.text("name") })
+                    }
+                }
+                d = d.set("securityGroups", jsonValue(sgOpts))
+
+                volRes := osVolumes(cfg, tokenCache, cache, http)
+                var freeVols: Json[] = []
+                if volRes.flag("ok") {
+                    for v in volRes.rows("items") {
+                        if v.text("status") == "available" {
+                            vId := strVal(v.get("id"))
+                            vName := strVal(v.get("name"))
+                            freeVols.push(Json { id: vId, label: vName != "" ? vName : vId })
+                        }
+                    }
+                }
+                d = d.set("freeVolumes", jsonValue(freeVols))
+
+                if resource.get("fields").text("status") == "ACTIVE" {
+                    conRes := osJson(cfg, tokenCache, http, "compute", "POST", "/servers/" + encodeUrlComponent(ext) + "/remote-consoles", Json {
+                        body: Json { remote_console: Json { protocol: "vnc", "type": "novnc" } }
+                    })
+                    if conRes.flag("ok") {
+                        conUrl := conRes.get("body").get("remote_console").text("url")
+                        if conUrl != "" { d = d.set("consoleUrl", jsonValue(conUrl)) }
+                    }
+                }
+            }
+
+            if t == rtSecurityGroup() {
+                sgRes := osSecurityGroups(cfg, tokenCache, cache, http)
+                var rules: Json[] = []
+                if sgRes.flag("ok") {
+                    for g in sgRes.rows("items") {
+                        if g.text("id") == ext {
+                            for r in g.rows("security_group_rules") {
+                                rules.push(Json { id: r.text("id"), label: describeRule(r), description: strVal(r.get("description")) })
+                            }
+                            break
+                        }
+                    }
+                }
+                d = d.set("rules", jsonValue(rules))
+            }
+
+            if t == rtRouter() {
+                subRes := osNeutron(cfg, tokenCache, cache, http, "subnets", "subnets", true)
+                var subOpts: Json[] = []
+                if subRes.flag("ok") {
+                    for s in subRes.rows("items") {
+                        sId := strVal(s.get("id"))
+                        sName := strVal(s.get("name"))
+                        subOpts.push(Json { id: sId, label: (sName != "" ? sName : shortId(sId)) + " (" + strVal(s.get("cidr")) + ")" })
+                    }
+                }
+                d = d.set("subnets", jsonValue(subOpts))
+
+                netRes := osNetworks(cfg, tokenCache, cache, http)
+                var extNets: Json[] = []
+                if netRes.flag("ok") {
+                    for n in netRes.rows("items") {
+                        if n.flag("router:external") {
+                            extNets.push(Json { id: strVal(n.get("id")), label: strVal(n.get("name")) })
+                        }
+                    }
+                }
+                d = d.set("externalNetworks", jsonValue(extNets))
+            }
+
+            if t == rtLbPool() {
+                mRes := osGet(cfg, tokenCache, http, "load-balancer", "/v2/lbaas/pools/" + encodeUrlComponent(ext) + "/members", Json {})
+                var memOpts: Json[] = []
+                if mRes.flag("ok") {
+                    for m in mRes.get("body").rows("members") {
+                        memOpts.push(Json {
+                            id: strVal(m.get("id")),
+                            label: strVal(m.get("address")) + ":" + strVal(m.get("protocol_port")),
+                            description: strVal(m.get("operating_status")) + " weight " + strVal(m.get("weight"))
+                        })
+                    }
+                }
+                d = d.set("members", jsonValue(memOpts))
+
+                subRes := osNeutron(cfg, tokenCache, cache, http, "subnets", "subnets", true)
+                var subOpts: Json[] = []
+                if subRes.flag("ok") {
+                    for s in subRes.rows("items") {
+                        subOpts.push(Json { id: strVal(s.get("id")), label: strVal(s.get("name")) + " (" + strVal(s.get("cidr")) + ")" })
+                    }
+                }
+                d = d.set("subnets", jsonValue(subOpts))
+            }
+
+            if t == rtLoadBalancer() {
+                pRes := osLbList(cfg, tokenCache, cache, http, "pools")
+                var poolOpts: Json[] = []
+                if pRes.flag("ok") {
+                    for p in pRes.rows("items") {
+                        var matchesLb = false
+                        for l in p.rows("loadbalancers") {
+                            if l.text("id") == ext { matchesLb = true }
+                        }
+                        if matchesLb {
+                            pId := strVal(p.get("id"))
+                            pName := strVal(p.get("name"))
+                            poolOpts.push(Json { id: pId, label: pName != "" ? pName : shortId(pId) })
+                        }
+                    }
+                }
+                d = d.set("pools", jsonValue(poolOpts))
+            }
+
+            if t == rtStack() {
+                detRes := osGet(cfg, tokenCache, http, "orchestration", "/stacks/" + ext, Json {})
+                resRes := osGet(cfg, tokenCache, http, "orchestration", "/stacks/" + ext + "/resources", Json {})
+                var sOutputs: Json[] = []
+                var sParams: Json[] = []
+                if detRes.flag("ok") {
+                    stack := detRes.get("body").get("stack")
+                    for o in stack.rows("outputs") {
+                        oVal := o.get("output_value")
+                        lbl := oVal.kind() == "string" ? oVal.asText() : oVal.encode()
+                        sOutputs.push(Json { id: o.text("output_key"), label: lbl, description: o.text("description") })
+                    }
+                    paramsObj := stack.get("parameters")
+                    if paramsObj.kind() == "object" {
+                        for pk in paramsObj.keys() {
+                            if !startsWith(pk, "OS::") {
+                                sParams.push(Json { id: pk, label: paramsObj.text(pk) })
+                            }
+                        }
+                    }
+                }
+                var sResources: Json[] = []
+                if resRes.flag("ok") {
+                    for sr in resRes.get("body").rows("resources") {
+                        sResources.push(Json {
+                            id: strVal(sr.get("resource_name")),
+                            label: strVal(sr.get("resource_type")),
+                            description: strVal(sr.get("resource_status")) + " " + strVal(sr.get("physical_resource_id"))
+                        })
+                    }
+                }
+                d = d.set("stackOutputs", jsonValue(sOutputs))
+                d = d.set("stackParameters", jsonValue(sParams))
+                d = d.set("stackResources", jsonValue(sResources))
+            }
+
+            outs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+            nextOuts := outs.set(enrichKey(), jsonValue(d.encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", nextOuts))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderOpenStackDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderOpenStackSidebar(resource),
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceImpl(cfg, tokenCache, cache, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            f := r.get("fields")
+            if typeId == rtServer() {
+                st := strVal(f.get("status"))
+                variant := st == "ACTIVE" ? "status-healthy" : (st == "ERROR" ? "status-error" : "status-degraded")
+                var stats: Json[] = [
+                    Json { label: "Status", value: st, variant },
+                    Json { label: "Flavor", value: strVal(f.get("flavor")) }
+                ]
+                pubIp := r.get("resolvedOutputs").text("publicIp")
+                if pubIp != "" { stats.push(Json { label: "IP", value: pubIp }) }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == rtVolume() {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Size", value: strVal(f.get("sizeGb")) + " GiB" },
+                    Json { label: "Status", value: strVal(f.get("status")) }
+                ]))
+            }
+            if typeId == rtContainer() {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Objects", value: strVal(f.get("objectCount")) },
+                    Json { label: "Size", value: strVal(f.get("sizeGb")) + " GiB" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            ext := externalIdOf(resourceId)
+            tailLines := options.get("tailLines").kind() == "number" ? options.num("tailLines") : 200
+            if typeId == rtServer() {
+                clamped := min(max(tailLines, 10), 5000)
+                res := osJson(cfg, tokenCache, http, "compute", "POST", "/servers/" + encodeUrlComponent(ext) + "/action", Json {
+                    body: Json { "os-getConsoleOutput": Json { length: clamped } }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json {
+                    text: res.get("body").text("output"),
+                    containers: ["Console log"],
+                    activeContainer: "Console log"
+                })
+            }
+            if typeId == rtStack() {
+                res := osGet(cfg, tokenCache, http, "orchestration", "/stacks/" + ext + "/events", Json {
+                    sort_dir: "desc",
+                    limit: tailLines
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var lines: string[] = []
+                for ev in reversed(res.get("body").rows("events")) {
+                    lines.push(
+                        strVal(ev.get("event_time")) + " " +
+                        strVal(ev.get("resource_name")) + " " +
+                        strVal(ev.get("resource_status")) + " " +
+                        strVal(ev.get("resource_status_reason")) + "\n"
+                    )
+                }
+                return ClientReply.Ok(Json {
+                    text: join(lines, ""),
+                    containers: ["Events"],
+                    activeContainer: "Events"
+                })
+            }
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            tr := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != rtServer() { return ClientReply.Ok(jsonValue([])) }
+            return ClientReply.Ok(jsonValue(fetchServerMetrics(cfg, tokenCache, cache, http, externalIdOf(resourceId), tr)))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := fetchOpenStackQuotas(cfg, tokenCache, http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("quotas"))
+        },
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.present() ? prefix.asText() : ""
+            res := osGet(cfg, tokenCache, http, "object-store", "/" + encodeUrlComponent(bucket), Json {
+                format: "json",
+                prefix: prefixStr,
+                delimiter: "/",
+                limit: 10000
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            items := res.get("body").kind() == "array" ? res.get("body").list() : []
+            var out: Json[] = []
+            for item in items {
+                subdir := item.text("subdir")
+                if subdir != "" {
+                    var subName = substring(subdir, len(prefixStr), len(subdir))
+                    if endsWith(subName, "/") { subName = substring(subName, 0, len(subName) - 1) }
+                    out.push(Json {
+                        key: subdir,
+                        name: subName,
+                        size: 0,
+                        lastModified: "",
+                        isDirectory: true
+                    })
+                } else {
+                    k := item.text("name")
+                    var obj = Json {
+                        key: k,
+                        name: substring(k, len(prefixStr), len(k)),
+                        size: item.num("bytes"),
+                        lastModified: item.text("last_modified"),
+                        isDirectory: false
+                    }
+                    if item.text("content_type") != "" {
+                        obj = obj.set("contentType", jsonValue(item.text("content_type")))
+                    }
+                    out.push(obj)
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            res := openstackCreateConfig(cfg, tokenCache, cache, http, typeId, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            res := openstackCreateResource(cfg, tokenCache, http, typeId, fields, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateCache(cache)
+            ext := res.text("externalId")
+            got := getResourceImpl(cfg, tokenCache, cache, http, typeId, accountId + ":" + typeId + ":" + ext, accountId)
+            fallbackInst := makeInstance(accountId, typeId, ext, fields.text("name") != "" ? fields.text("name") : ext, Json { name: fields.text("name") }, "", Json {})
+            resource := got.flag("ok") ? got.get("resource") : fallbackInst
+            return ClientReply.Ok(Json { resource, warnings: res.rows("warnings") })
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+            res := openstackInvokeAction(cfg, tokenCache, cache, http, typeId, ext, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            res := openstackDelete(cfg, tokenCache, cache, http, typeId, externalIdOf(resourceId))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := openstackUpdate(cfg, tokenCache, cache, http, typeId, externalIdOf(resourceId), fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceImpl(cfg, tokenCache, cache, http, typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        },
+        capabilities
+    }
+}

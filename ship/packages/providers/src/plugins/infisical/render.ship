@@ -1,0 +1,749 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, contains, endsWith } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+func metricsDefaultRangeMs() number { return 24 * 60 * 60 * 1000 }
+
+func stashedArray(resource: Json, key: string) Json[] {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" { return parsed.list() }
+    return []
+}
+
+func stashedObject(resource: Json, key: string) Json {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() == "object" { return parsed }
+    return jsonValue(null)
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func overviewSection(resource: Json, title: string, skip: string[], resourceTypes: Json[]) Json {
+    var filtered = Json {}
+    fields := resource.get("fields")
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            if !includes(skip, k) {
+                filtered = filtered.set(k, fields.get(k))
+            }
+        }
+    }
+    rawItems := labeledFieldItems(filtered, resourceTypes, resource.text("resourceTypeId"))
+    var items: Json[] = []
+    for item in rawItems {
+        if endsWith(item.text("key"), " ID") {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "key-value-list", items }]
+    }
+}
+
+func isExpired(raw: string) bool {
+    if raw == "" { return false }
+    at := isoMillis(raw)
+    return finite(at) && at <= now()
+}
+
+func expiresSoon(raw: string, days: number) bool {
+    if raw == "" { return false }
+    at := isoMillis(raw)
+    return finite(at) && at - now() < days * 86400000
+}
+
+export func statusOf(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "secret-sync" {
+        st := fields.text("syncStatus")
+        if st == "failed" { return Json { status: "error", label: "Sync failed" } }
+        if st == "running" || st == "pending" { return Json { status: "provisioning", label: "Syncing" } }
+        if fields.get("isAutoSyncEnabled").kind() == "boolean" && !fields.flag("isAutoSyncEnabled") {
+            return Json { status: "degraded", label: "Auto-sync off" }
+        }
+        var out = Json { status: st == "succeeded" ? "healthy" : "info" }
+        if st != "" { out = out.set("label", jsonValue(st)) }
+        return out
+    }
+
+    if rtId == "integration" {
+        if fields.get("isActive").kind() == "boolean" && !fields.flag("isActive") {
+            return Json { status: "degraded", label: "Inactive" }
+        }
+        if fields.get("isSynced").kind() == "boolean" && !fields.flag("isSynced") && fields.text("syncMessage") != "" {
+            return Json { status: "error", label: "Sync failed" }
+        }
+        return Json { status: "healthy" }
+    }
+
+    if rtId == "dynamic-secret" {
+        stRaw := fields.text("status")
+        stLow := toLower(stRaw)
+        if contains(stLow, "fail") || contains(stLow, "error") {
+            return Json { status: "error", label: stRaw }
+        }
+        return Json { status: "healthy" }
+    }
+
+    if rtId == "machine-identity" {
+        if fields.text("lockedOut") != "" {
+            return Json { status: "error", label: "Locked out" }
+        }
+        return Json { status: "healthy" }
+    }
+
+    if rtId == "certificate" || rtId == "certificate-authority" {
+        stRaw := fields.text("status")
+        stLow := toLower(stRaw)
+        if stLow == "revoked" || fields.text("revokedAt") != "" {
+            return Json { status: "error", label: "Revoked" }
+        }
+        if isExpired(fields.text("notAfter")) {
+            return Json { status: "error", label: "Expired" }
+        }
+        if stLow != "" && stLow != "active" {
+            return Json { status: "provisioning", label: stRaw }
+        }
+        if expiresSoon(fields.text("notAfter"), 30) {
+            return Json { status: "degraded", label: "Expires soon" }
+        }
+        return Json { status: "healthy" }
+    }
+
+    return Json { status: "healthy" }
+}
+
+func statusDot(resource: Json) Json {
+    st := statusOf(resource)
+    var dot = Json { kind: "status-dot", status: st.text("status") }
+    if st.text("label") != "" {
+        dot = dot.set("label", jsonValue(st.text("label")))
+    }
+    return dot
+}
+
+export func renderInfisicalSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: statusDot(resource)
+    }
+}
+
+func dashboardLink(siteUrl: string, projectId: string) Json {
+    url := projectId != "" ? siteUrl + "/projects/secret-management/" + projectId + "/overview" : siteUrl
+    return Json {
+        kind: "action",
+        label: "Open in Infisical",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func renderIdentity(resource: Json, title: string, dot: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    ua := stashedObject(resource, "__universalAuth__")
+    secrets := stashedArray(resource, "__clientSecrets__")
+    projects := stashedArray(resource, "__projects__")
+    hasUa := ua.kind() == "object" && ua.text("clientId") != ""
+
+    var sections: Json[] = [overviewSection(resource, "Machine identity", [], resourceTypes)]
+    var uaChildren: Json[] = []
+    if hasUa {
+        uaChildren.push(Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Client ID", value: ua.text("clientId"), copyable: true },
+                Json { key: "Access token TTL", value: ua.text("accessTokenTTL") + " s" },
+                Json { key: "Access token max TTL", value: ua.text("accessTokenMaxTTL") + " s" }
+            ]
+        })
+        if secrets.length == 0 {
+            uaChildren.push(Json { kind: "text", variant: "muted", content: "No active client secrets." })
+        } else {
+            var secRows: Json[] = []
+            for s in secrets {
+                desc := s.text("description") != "" ? s.text("description") : "—"
+                uses := s.get("clientSecretNumUses").present() ? s.text("clientSecretNumUses") : "0"
+                created := s.text("createdAt") != "" ? s.text("createdAt") : "—"
+                secRows.push(Json {
+                    cells: Json {
+                        prefix: s.text("clientSecretPrefix") + "…",
+                        description: desc,
+                        uses,
+                        created
+                    }
+                })
+            }
+            uaChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "prefix", label: "Secret", mono: true },
+                    Json { key: "description", label: "Description" },
+                    Json { key: "uses", label: "Uses", width: "narrow" },
+                    Json { key: "created", label: "Created" }
+                ],
+                rows: secRows
+            })
+        }
+    } else {
+        uaChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Universal Auth is not enabled on this identity."
+        })
+    }
+    sections.push(Json { kind: "section", title: "Universal Auth", children: uaChildren })
+
+    var headerActions: Json[] = [refreshAction()]
+    if !hasUa {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Enable Universal Auth",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "enable-universal-auth",
+                successMessage: "Universal Auth enabled. Use Get credentials to mint a client secret."
+            }
+        })
+    } else {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Token settings…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "configure-universal-auth",
+                title: "Universal Auth settings",
+                fields: [
+                    Json {
+                        key: "accessTokenTTL",
+                        label: "Access token TTL (seconds)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: ua.text("accessTokenTTL")
+                    },
+                    Json {
+                        key: "accessTokenMaxTTL",
+                        label: "Access token max TTL (seconds)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: ua.text("accessTokenMaxTTL")
+                    },
+                    Json {
+                        key: "trustedIps",
+                        label: "Trusted IPs",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add CIDR",
+                        description: "Leave empty to keep the current allow list. Applies to logins and token use."
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        })
+        if fields.text("lockedOut") != "" {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Clear lockouts",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "clear-lockouts",
+                    successMessage: "Lockouts cleared."
+                }
+            })
+        }
+        if secrets.length > 0 {
+            var secOpts: Json[] = []
+            for s in secrets {
+                lbl := trim(s.text("clientSecretPrefix") + "… " + s.text("description"))
+                secOpts.push(Json { id: s.text("id"), label: lbl })
+            }
+            headerActions.push(Json {
+                kind: "action",
+                label: "Revoke client secret…",
+                variant: "danger",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "revoke-client-secret",
+                    title: "Revoke a client secret",
+                    fields: [
+                        Json {
+                            key: "clientSecretId",
+                            label: "Client secret",
+                            kind: "select",
+                            required: true,
+                            options: secOpts
+                        }
+                    ],
+                    submitLabel: "Revoke",
+                    danger: true
+                }
+            })
+        }
+    }
+
+    if projects.length > 0 {
+        firstProjId := projects[0].text("id")
+        headerActions.push(Json {
+            kind: "action",
+            label: "Add to project…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-to-project",
+                title: "Give this identity access to a project",
+                fields: [
+                    Json {
+                        key: "projectId",
+                        label: "Project",
+                        kind: "select",
+                        required: true,
+                        options: projects,
+                        defaultValue: firstProjId
+                    },
+                    Json {
+                        key: "role",
+                        label: "Project role",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "viewer",
+                        options: [
+                            Json { id: "admin", label: "Admin" },
+                            Json { id: "member", label: "Developer" },
+                            Json { id: "viewer", label: "Viewer" },
+                            Json { id: "no-access", label: "No access" }
+                        ],
+                        description: "Custom project roles can be assigned in Infisical."
+                    }
+                ],
+                submitLabel: "Add"
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Remove from project…",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "remove-from-project",
+                title: "Remove this identity from a project",
+                fields: [
+                    Json {
+                        key: "projectId",
+                        label: "Project",
+                        kind: "select",
+                        required: true,
+                        options: projects
+                    }
+                ],
+                submitLabel: "Remove",
+                danger: true
+            }
+        })
+    }
+
+    return Json {
+        title,
+        status: dot,
+        subtitle: joinSubtitle(["Machine identity", fields.text("role")]),
+        sections,
+        logs: Json { defaultTailLines: 100 },
+        headerActions
+    }
+}
+
+func buildDetail(resource: Json, siteUrl: string, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    title := resource.text("displayName")
+    dot := statusDot(resource)
+
+    if rtId == "project" {
+        var sections: Json[] = [overviewSection(resource, "Project", [], resourceTypes)]
+        envs := stashedArray(resource, "__environments__")
+        if envs.length > 0 {
+            var envRows: Json[] = []
+            for e in envs {
+                envRows.push(Json { cells: Json { name: e.text("name"), slug: e.text("slug") } })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Environments",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "name", label: "Name" },
+                            Json { key: "slug", label: "Slug", mono: true }
+                        ],
+                        rows: envRows
+                    }
+                ]
+            })
+        }
+        identities := stashedArray(resource, "__identities__")
+        if identities.length > 0 {
+            var idRows: Json[] = []
+            for i in identities {
+                roles := i.text("roles") != "" ? i.text("roles") : "—"
+                idRows.push(Json { cells: Json { name: i.text("name"), roles } })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Machine identities with access",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "name", label: "Identity" },
+                            Json { key: "roles", label: "Roles" }
+                        ],
+                        rows: idRows
+                    }
+                ]
+            })
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Infisical project", fields.text("type")]),
+            sections,
+            logs: Json { defaultTailLines: 100 },
+            headerActions: [refreshAction(), dashboardLink(siteUrl, fields.text("projectId"))]
+        }
+    }
+
+    if rtId == "environment" {
+        cliCmd := "infisical run --projectId=" + fields.text("projectId") + " --env=" + fields.text("slug") + " -- <command>"
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Environment", fields.text("projectName")]),
+            sections: [
+                overviewSection(resource, "Environment", [], resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Use it",
+                    children: [
+                        Json { kind: "text", variant: "mono", copyable: true, content: cliCmd }
+                    ]
+                }
+            ],
+            childTables: [
+                Json {
+                    typeId: "secret",
+                    title: "Secrets",
+                    columns: [
+                        Json { key: "key", label: "Key", source: Json { kind: "field", fieldKey: "key" }, format: "mono" },
+                        Json { key: "path", label: "Folder", source: Json { kind: "field", fieldKey: "path" }, format: "mono" },
+                        Json { key: "comment", label: "Comment", source: Json { kind: "field", fieldKey: "comment" } },
+                        Json { key: "version", label: "Version", source: Json { kind: "field", fieldKey: "version" } }
+                    ],
+                    onRowClick: "edit"
+                }
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: [refreshAction(), dashboardLink(siteUrl, fields.text("projectId"))]
+        }
+    }
+
+    if rtId == "folder" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Folder", fields.text("environment")]),
+            sections: [overviewSection(resource, "Folder", [], resourceTypes)],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "secret" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Secret", fields.text("environment"), fields.text("path")]),
+            sections: [
+                overviewSection(resource, "Secret", [], resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Value",
+                    children: [
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "The value is not stored in Infrawrench. Reveal it from Outputs, or reference the Value output from another resource. Edit to set a new value."
+                        }
+                    ]
+                }
+            ],
+            logs: Json { defaultTailLines: 50 },
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "dynamic-secret" {
+        leases := stashedArray(resource, "__leases__")
+        var headerActions: Json[] = [refreshAction()]
+        if leases.length > 0 {
+            var leaseOpts: Json[] = []
+            for l in leases {
+                ent := l.text("externalEntityId") != "" ? l.text("externalEntityId") : l.text("id")
+                exp := l.text("expireAt") != "" ? l.text("expireAt") : "?"
+                leaseOpts.push(Json { id: l.text("id"), label: ent + " (expires " + exp + ")" })
+            }
+            headerActions.push(Json {
+                kind: "action",
+                label: "Revoke lease…",
+                variant: "danger",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "revoke-lease",
+                    title: "Revoke a lease",
+                    description: "Deletes the credentials the lease minted at the provider.",
+                    fields: [
+                        Json {
+                            key: "leaseId",
+                            label: "Lease",
+                            kind: "select",
+                            required: true,
+                            options: leaseOpts
+                        }
+                    ],
+                    submitLabel: "Revoke",
+                    danger: true
+                }
+            })
+        }
+
+        var leaseChildren: Json[] = []
+        if leases.length == 0 {
+            leaseChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "No active leases. Use Get credentials to mint one."
+            })
+        } else {
+            var leaseRows: Json[] = []
+            for l in leases {
+                ent := l.text("externalEntityId") != "" ? l.text("externalEntityId") : l.text("id")
+                exp := l.text("expireAt") != "" ? l.text("expireAt") : "—"
+                st := l.text("status") != "" ? l.text("status") : "active"
+                leaseRows.push(Json { cells: Json { entity: ent, expires: exp, status: st } })
+            }
+            leaseChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "entity", label: "Credential", mono: true },
+                    Json { key: "expires", label: "Expires" },
+                    Json { key: "status", label: "Status", width: "narrow" }
+                ],
+                rows: leaseRows
+            })
+        }
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Dynamic secret", fields.text("type"), fields.text("environment")]),
+            sections: [
+                overviewSection(resource, "Dynamic secret", ["projectSlug"], resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Active leases (" + leases.length + ")",
+                    children: leaseChildren
+                }
+            ],
+            headerActions
+        }
+    }
+
+    if rtId == "secret-sync" {
+        var headerActions: Json[] = [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Sync now",
+                action: Json { "type": "plugin-action", actionId: "sync", successMessage: "Sync queued." }
+            }
+        ]
+        if fields.flag("canImport") {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Import from destination…",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "import",
+                    title: "Import secrets from the destination",
+                    description: "Copies secrets that exist at the destination into the source folder.",
+                    fields: [
+                        Json {
+                            key: "importBehavior",
+                            label: "On conflict",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "prioritize-source",
+                            options: [
+                                Json { id: "prioritize-source", label: "Keep Infisical's value" },
+                                Json { id: "prioritize-destination", label: "Take the destination's value" }
+                            ]
+                        }
+                    ],
+                    submitLabel: "Import"
+                }
+            })
+        }
+        headerActions.push(Json {
+            kind: "action",
+            label: "Remove synced secrets",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "remove",
+                destructive: true,
+                confirmMessage: "Delete every secret this sync wrote at the destination?",
+                successMessage: "Removal queued."
+            }
+        })
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Secret sync", fields.text("destination")]),
+            sections: [overviewSection(resource, "Secret sync", [], resourceTypes)],
+            headerActions
+        }
+    }
+
+    if rtId == "integration" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Native integration", fields.text("integration")]),
+            sections: [
+                overviewSection(resource, "Integration", [], resourceTypes),
+                Json {
+                    kind: "section",
+                    children: [
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "Native integrations are deprecated in favour of secret syncs."
+                        }
+                    ]
+                }
+            ],
+            headerActions: [
+                refreshAction(),
+                Json {
+                    kind: "action",
+                    label: "Sync now",
+                    action: Json { "type": "plugin-action", actionId: "sync", successMessage: "Sync queued." }
+                }
+            ]
+        }
+    }
+
+    if rtId == "machine-identity" {
+        return renderIdentity(resource, title, dot, resourceTypes)
+    }
+
+    if rtId == "certificate-authority" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Certificate authority", fields.text("caType")]),
+            sections: [overviewSection(resource, "Certificate authority", [], resourceTypes)],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "certificate" {
+        revoked := fields.text("revokedAt") != "" || toLower(fields.text("status")) == "revoked"
+        var headerActions: Json[] = [refreshAction()]
+        if !revoked {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Renew",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "renew",
+                    confirmMessage: "Issue a renewed certificate with the same profile?",
+                    successMessage: "Renewal requested."
+                }
+            })
+            headerActions.push(Json {
+                kind: "action",
+                label: "Revoke…",
+                variant: "danger",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "revoke",
+                    title: "Revoke certificate",
+                    description: "Revocation is permanent and is published in the CA's CRL.",
+                    fields: [
+                        Json {
+                            key: "reason",
+                            label: "Reason",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "UNSPECIFIED",
+                            options: [
+                                Json { id: "UNSPECIFIED", label: "Unspecified" },
+                                Json { id: "KEY_COMPROMISE", label: "Key compromise" },
+                                Json { id: "CA_COMPROMISE", label: "CA compromise" },
+                                Json { id: "AFFILIATION_CHANGED", label: "Affiliation changed" },
+                                Json { id: "SUPERSEDED", label: "Superseded" },
+                                Json { id: "CESSATION_OF_OPERATION", label: "Cessation of operation" },
+                                Json { id: "CERTIFICATE_HOLD", label: "Certificate hold" },
+                                Json { id: "PRIVILEGE_WITHDRAWN", label: "Privilege withdrawn" }
+                            ]
+                        }
+                    ],
+                    submitLabel: "Revoke",
+                    danger: true
+                }
+            })
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Certificate", fields.text("serialNumber")]),
+            sections: [overviewSection(resource, "Certificate", [], resourceTypes)],
+            headerActions
+        }
+    }
+
+    return Json {
+        title,
+        status: dot,
+        sections: [overviewSection(resource, "Resource", [], resourceTypes)],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderInfisicalDetail(resource: Json, siteUrl: string, resourceTypes: Json[]) Json {
+    schema := buildDetail(resource, siteUrl, resourceTypes)
+    return withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), metricsDefaultRangeMs())
+}

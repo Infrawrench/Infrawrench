@@ -1,0 +1,306 @@
+import { chooseTextFile } from "std/dialog"
+import { formatJsonObject, jsonField, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+
+func configLabel(key: string) string {
+    if key == "budgets" { return "Budgets" }
+    if key == "customGraphs" { return "Custom graphs" }
+    if key == "workflows" { return "Workflows" }
+    if key == "dashboards" { return "Dashboards" }
+    if key == "metricAlerts" { return "Metric alerts" }
+    if key == "probes" { return "Synthetic probes" }
+    if key == "slos" { return "SLOs" }
+    if key == "costCentres" { return "Cost centres" }
+    if key == "tagPolicy" { return "Tag policy" }
+    if key == "alertSettings" { return "Alert settings" }
+    if key == "savingsViews" { return "Savings views" }
+    return key
+}
+
+func configAccess(key: string, write: bool) string {
+    suffix := write ? ":write" : ":read"
+    if key == "alertSettings" || (key == "tagPolicy" && write) { return "org:settings:write" }
+    if key == "customGraphs" || key == "dashboards" { return "dashboards" + suffix }
+    if key == "budgets" || key == "workflows" { return key + suffix }
+    if key == "metricAlerts" { return "metric-alerts" + suffix }
+    if key == "costCentres" { return "costs" + suffix }
+    return "resources" + suffix
+}
+
+export func configSections(grants: string[], write: bool, allowed: bool) string[] {
+    var result: string[] = []
+    for key in ["budgets","customGraphs","workflows","dashboards","metricAlerts","probes","slos","costCentres","tagPolicy","alertSettings","savingsViews"] {
+        if hasOrgPermission(grants,configAccess(key,write)) == allowed { result.push(key) }
+    }
+    return result
+}
+
+func configIncludes(list: string[], key: string) bool {
+    for item in list { if item == key { return true } }
+    return false
+}
+
+func toggleConfig(keys: string[], key: string) string[] {
+    var next: string[] = []
+    for item in keys { if item != key { next.push(item) } }
+    if !configIncludes(keys,key) { next.push(key) }
+    return next
+}
+
+func configList(keys: string[], excluded: string[], labels: bool) string {
+    var out = ""
+    for key in keys {
+        if !configIncludes(excluded,key) {
+            out = out + (out == "" ? "" : labels ? ", " : ",") + (labels ? configLabel(key) : key)
+        }
+    }
+    return out
+}
+
+func changedSections(changes: string[]) string[] {
+    var sections: string[] = []
+    for change in changes {
+        section := jsonField(change,"section")
+        if jsonField(change,"action") != "unchanged" && !configIncludes(sections,section) {
+            sections.push(section)
+        }
+    }
+    return sections
+}
+
+func sectionChanges(changes: string[], section: string) string[] {
+    var result: string[] = []
+    for change in changes {
+        if jsonField(change,"section") == section && jsonField(change,"action") != "unchanged" {
+            result.push(change)
+        }
+    }
+    return result
+}
+
+func changedFields(change: string) string {
+    if jsonField(change,"action") != "update" { return "" }
+    var names = ""
+    for field in jsonSubArray(change,"fields") {
+        names = names + (names == "" ? "" : ", ") + jsonField("{\"name\":" + field + "}","name")
+    }
+    return names == "" ? "" : " (" + names + ")"
+}
+
+func ConfigChangeGroup(changes: string[], section: string) {
+    return (
+        <div class="flex flex-col gap-1">
+            <span class="text-xs font-semibold">{configLabel(section)}</span>
+            {sectionChanges(changes,section).map((change) => (
+                <div class="flex gap-2 items-center text-sm font-mono">
+                    <span class={jsonField(change,"action") == "create" ? "text-success" : jsonField(change,"action") == "delete" ? "text-danger" : "text-warning"}>{jsonField(change,"action") == "create" ? "+" : jsonField(change,"action") == "delete" ? "−" : "~"}</span>
+                    <span>{jsonField(change,"name")}</span>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">{"[" + jsonField(change,"key") + "]" + changedFields(change)}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func ConfigChanges(plan: string) {
+    counts := jsonField(plan,"counts")
+    changes := jsonSubArray(plan,"changes")
+    sections := changedSections(changes)
+    return (
+        <div class="flex flex-col border border-border rounded-lg p-3 bg-surface gap-3">
+            {sections.length == 0 ? <span class="text-sm text-on-surface-muted">No changes. This organization already matches.</span> : (
+                sections.map((section) => (
+                    <ConfigChangeGroup changes={changes} section={section} />
+                ))
+            )}
+            <div class="flex flex-col text-xs">
+                <span class="text-on-surface-muted">{jsonField(counts,"create") + " to create · " + jsonField(counts,"update") + " to update · " + jsonField(counts,"delete") + " to delete · " + jsonField(counts,"unchanged") + " unchanged"}</span>
+                {jsonSubArray(plan,"unresolved").length > 0 ? (
+                    <div class="mt-3 flex flex-col gap-1 border-t border-border/50 pt-2">
+                        <h3 class="text-xs font-semibold text-warning">Not applied</h3>
+                        {jsonSubArray(plan,"unresolved").map((issue) => (
+                            <p class="text-xs text-on-surface-muted whitespace-normal">
+                                <span class="text-on-surface-secondary">{configLabel(jsonField(issue,"section")) + " · " + jsonField(issue,"key") + ": "}</span>{jsonField(issue,"detail")}
+                            </p>
+                        ))}
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func ConfigAsCodeSettingsSection(grants: string[], exportStatus: Json, busy: bool, preview: string, result: string, failure: string,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    canRead := hasOrgPermission(grants,"config:read")
+    canWrite := hasOrgPermission(grants,"config:write")
+    readable := configSections(grants,false,true)
+    var excluded: string[] = []
+    selection := configList(readable,excluded,false)
+    exportPath := "/config/export?sections=" + selection
+    missingRead := configList(configSections(grants,false,false),[],true)
+    missingWrite := configList(configSections(grants,true,false),[],true)
+    var draft = ""
+    var prune = false
+    var issue = ""
+    var reviewed = false
+    text := trim(draft)
+    mode := prune ? "replace" : "merge"
+    payload := "{\"document\":" + text + ",\"mode\":\"" + mode + "\"}"
+    counts := jsonField(result,"counts")
+    removed := unsignedValue(jsonField(counts,"delete"),0)
+    pending := removed + unsignedValue(jsonField(counts,"create"),0) + unsignedValue(jsonField(counts,"update"),0)
+    hasPreview := canWrite && reviewed && preview == payload && pending > 0
+    ready := hasPreview && !busy
+    canExport := canRead && !exportStatus.flag("busy") && selection != ""
+    canPreview := canWrite && !busy && text != ""
+    return (
+        <div class="flex flex-col gap-6">
+            <div class="flex flex-col">
+                <span class="text-sm text-on-surface-muted whitespace-normal">Your dashboards, workflows, graphs, budgets, alerts, probes, cost centres and tag policy as one JSON document, to keep in git or copy to another organization. Accounts, credentials and resources are never included.</span>
+                {!canRead && !canWrite ? <span class="text-sm text-on-surface-muted">You need the config:read permission to export, and config:write to import.</span> : <div />}
+            </div>
+            {canRead ? (
+                <div class="flex flex-col gap-3 p-4 border border-border rounded-xl bg-surface-raised/50">
+                    <span class="text-sm font-semibold">Export</span>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">Entries are keyed by name, so the document works in any organization, and re-exporting an unchanged organization produces the same file.</span>
+                    {exportStatus.text("error") != "" ? <p class="text-sm text-danger whitespace-normal px-3 py-2 border border-red-900/50 bg-red-950/20 rounded-lg" role="alert">{exportStatus.text("error")}</p> : null}
+                    <div class="flex flex-wrap gap-x-[15px] gap-y-2 pt-1">
+                        {readable.map((key) => (
+                            <label class="flex items-center gap-2 text-sm text-on-surface-secondary" htmlFor={"config-section-" + key}>
+                                <input type="checkbox" class="size-[13px]" id={"config-section-" + key} ariaLabel={configLabel(key)} checked={!configIncludes(excluded,key)}
+                                    onChange={(checked: bool) => { if checked == configIncludes(excluded,key) { excluded = toggleConfig(excluded,key) } }} />
+                                <span>{configLabel(key)}</span>
+                            </label>
+                        ))}
+                    </div>
+                    <div class="flex flex-col">
+                        {missingRead != "" ? <span class="mb-3 text-xs text-on-surface-muted whitespace-normal">{"Not available to you: " + missingRead + "."}</span> : <div />}
+                        <div class="flex items-center gap-2 pt-1">
+                            <button disabled={!canExport} class={"text-sm px-3 py-1.5 font-medium rounded-lg text-on-accent " + (canExport ? "bg-accent hover:bg-accent-hover" : "bg-accent/50")}
+                                onClick={() => { if canExport { onAction("GET",exportPath,"","download") } }}>{exportStatus.flag("busy") ? "Working…" : "Download infrawrench.json"}</button>
+                            <button disabled={!canExport} class="text-sm px-3 py-1.5 font-medium rounded-lg border border-border disabled:opacity-50"
+                                onClick={() => { if canExport { onAction("GET",exportPath,"","copy") } }}>{exportStatus.flag("copied") ? "Copied" : "Copy JSON"}</button>
+                        </div>
+                    </div>
+                </div>
+            ) : <div />}
+            {canWrite ? (
+                <div class="flex flex-col gap-3 mt-2 p-4 border border-border rounded-xl bg-surface-raised/50">
+                    <span class="text-sm font-semibold">Import</span>
+                    <div class="flex flex-col">
+                        <span class="text-xs text-on-surface-muted whitespace-normal">Sections the document leaves out are never touched. It applies in one transaction: if any part fails, nothing changes.</span>
+                        {missingWrite != "" ? <span class="text-xs text-on-surface-muted whitespace-normal">{"You cannot import these sections, and a document carrying one will be refused: " + missingWrite + "."}</span> : <div />}
+                        {issue != "" || failure != "" ? <p role="alert" class="mt-3 px-3 py-2 text-sm text-danger whitespace-normal border border-red-900/50 bg-red-950/20 rounded-lg">{issue != "" ? issue : failure}</p> : null}
+                    </div>
+                    <textarea id="config-import-input" spellCheck="false" rows={8} ariaLabel="Configuration document" value={draft} placeholder={'{ "version": 1, "budgets": [ … ] }'}
+                        class="w-full px-3 py-2 text-xs font-mono bg-surface border border-border rounded-lg focus:outline-none focus:border-border-strong"
+                        onInput={(v) => { draft = v; reviewed = false; issue = "" }} />
+                    <div class="flex flex-col">
+                        <div class="flex flex-wrap items-center gap-3 mt-1">
+                            <button disabled={busy} class="text-sm px-3 py-1.5 font-medium border border-border rounded-lg disabled:opacity-50" onClick={() => {
+                                if !busy {
+                                    spawn (() => {
+                                        file := chooseTextFile()
+                                        if file != "" { draft = file; reviewed = false; issue = "" }
+                                    })()
+                                }
+                            }}>Choose file…</button>
+                            <label class="flex items-center gap-2 text-sm text-on-surface-secondary" htmlFor="config-prune">
+                                <input id="config-prune" type="checkbox" class="size-[13px]" checked={prune} ariaLabel="Delete anything the document doesn't name"
+                                    onChange={(value: bool) => { prune = value; reviewed = false }} />
+                                <span>{"Delete anything the document doesn't name"}</span>
+                            </label>
+                            <button disabled={!canPreview} class={"text-sm px-3 py-1.5 font-medium rounded-lg text-on-accent " + (canPreview ? "bg-accent hover:bg-accent-hover" : "bg-accent/50")} onClick={() => {
+                                if canPreview {
+                                    if formatJsonObject(text) == "" {
+                                        issue = "Expected a config document object at the top level."
+                                    } else {
+                                        issue = ""
+                                        reviewed = true
+                                        onAction("POST","/config/plan",payload,"")
+                                    }
+                                }
+                            }}>{busy ? "Working…" : "Preview changes"}</button>
+                        </div>
+                        {reviewed && counts != "" && (preview == payload || jsonField(result,"applied") == "true") ? (
+                            <div class="flex flex-col mt-4 gap-3">
+                                <div class="flex flex-col">
+                                    {jsonField(result,"applied") == "true" ? <span role="status" class="text-sm mb-3 text-success">Applied.</span> : <div />}
+                                    <ConfigChanges plan={result} />
+                                </div>
+                                {pending == 0 && preview == payload ? <button disabled={true} class="self-start text-sm px-3 py-1.5 font-medium rounded-lg bg-accent/50 text-on-accent">Already up to date</button> : hasPreview ? (
+                                    <button disabled={!ready} class={removed > 0 ? "self-start text-sm px-3 py-1.5 rounded-lg bg-red-600 text-white" : "self-start text-sm px-3 py-1.5 rounded-lg bg-accent text-on-accent"} onClick={() => {
+                                        if ready { onAction("POST","/config/apply",payload,"") }
+                                    }}>{removed > 0 ? "Apply (" + removed + " will be deleted)" : pending == 1 ? "Apply 1 change" : "Apply " + pending + " changes"}</button>
+                                ) : <div />}
+                            </div>
+                        ) : <div />}
+                    </div>
+                </div>
+            ) : <div />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func complementConfigSections(allSections: string[], subset: string[]) string[] {
+        var out: string[] = []
+        for section in allSections {
+            if !configIncludes(subset, section) { out.push(section) }
+        }
+        return out
+    }
+
+    [test]
+    func config_as_code_honors_section_read_and_write_grants_independently() {
+        allSections := [
+            "budgets", "customGraphs", "workflows", "dashboards", "metricAlerts",
+            "probes", "slos", "costCentres", "tagPolicy", "alertSettings", "savingsViews",
+        ]
+        writeCases := [
+            Json { perm: "budgets:write", sections: ["budgets"] },
+            Json { perm: "dashboards:write", sections: ["customGraphs", "dashboards"] },
+            Json { perm: "workflows:write", sections: ["workflows"] },
+            Json { perm: "metric-alerts:write", sections: ["metricAlerts"] },
+            Json { perm: "resources:write", sections: ["probes", "slos", "savingsViews"] },
+            Json { perm: "costs:write", sections: ["costCentres"] },
+            Json { perm: "org:settings:write", sections: ["tagPolicy", "alertSettings"] },
+        ]
+        for entry in writeCases {
+            perm := "\"" + entry.text("perm") + "\""
+            var expected: string[] = []
+            for item in entry.rows("sections") { expected.push(item.asText()) }
+            assertEq(configSections([perm], true, true), expected)
+            assertEq(configSections([perm], true, false), complementConfigSections(allSections, expected))
+        }
+
+        readCases := [
+            Json { perm: "budgets:read", sections: ["budgets"] },
+            Json { perm: "dashboards:read", sections: ["customGraphs", "dashboards"] },
+            Json { perm: "workflows:read", sections: ["workflows"] },
+            Json { perm: "metric-alerts:read", sections: ["metricAlerts"] },
+            Json { perm: "resources:read", sections: ["probes", "slos", "tagPolicy", "savingsViews"] },
+            Json { perm: "costs:read", sections: ["costCentres"] },
+            Json { perm: "org:settings:write", sections: ["alertSettings"] },
+        ]
+        for entry in readCases {
+            perm := "\"" + entry.text("perm") + "\""
+            var expected: string[] = []
+            for item in entry.rows("sections") { expected.push(item.asText()) }
+            assertEq(configSections([perm], false, true), expected)
+            assertEq(configSections([perm], false, false), complementConfigSections(allSections, expected))
+        }
+
+        var emptyList: string[] = []
+        for writeMode in [true, false] {
+            assertEq(configSections(["\"*\""], writeMode, true), allSections)
+            assertEq(configSections(["\"config:read\"", "\"config:write\""], writeMode, true), emptyList)
+        }
+    }
+}

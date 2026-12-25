@@ -1,0 +1,149 @@
+import { map, sorted, compareText, groupBy, unique, concat } from "std/collections"
+import { indexBy } from "std/json"
+import { systemLocale } from "std/intl"
+import { bucketStart, bucketLabel } from "./periods"
+
+export func seriesTotal(points: Json[], cumulative: bool) number {
+    if points.length == 0 { return 0 }
+    if cumulative { return points[points.length-1].num("amount") }
+    var total = 0
+    for p in points { total = total+p.num("amount") }
+    return total
+}
+
+func chronological(rows: Json[]) Json[] {
+    return sorted(rows,(a: Json,b: Json) => compareText(a.text("bucket"),b.text("bucket")))
+}
+
+func observed(series: Json[]) Json[] {
+    var cells: Json[] = []
+    for i, s := range series {
+        for point in s.rows("points") {
+            cells.push(Json { bucket: point.text("bucket"), key: "s"+i, amount: point.get("amount") })
+        }
+    }
+    var rows: Json[] = []
+    for group in groupBy(cells,(cell: Json) => cell.text("bucket")) {
+        var row = Json { bucket: group[0].text("bucket") }
+        var total = 0
+        for cell in group {
+            total = total+cell.num("amount")
+            row = row.set(cell.text("key"),cell.get("amount"))
+        }
+        rows.push(row.set("total",total))
+    }
+    return chronological(rows)
+}
+
+export func bounded(points: Json[]) bool {
+    for p in points {
+        if !p.get("low").present() || !p.get("high").present() { return false }
+    }
+    return true
+}
+
+// Every forecast is reported per day, even for a monthly chart. Aggregate
+// the whole interval before applying a running total and preserve gaps.
+export func forecastBins(daily: Json[], bin: string, cumulative: bool, initial: number) Json[] {
+    withBand := bounded(daily)
+    var rows: Json[] = []
+    for group in groupBy(daily,(p: Json) => bucketStart(p.text("bucket"),bin)) {
+        var amount = 0
+        var low = 0
+        var high = 0
+        for p in group {
+            amount = amount+p.num("amount")
+            low = low+p.num("low")
+            high = high+p.num("high")
+        }
+        row := Json { bucket: bucketStart(group[0].text("bucket"),bin), amount }
+        rows.push(withBand ? row.merge(Json { low, high }) : row)
+    }
+    values := chronological(rows)
+    if !cumulative { return values }
+    var running = initial
+    var bottom = initial
+    var top = initial
+    var out: Json[] = []
+    for value in values {
+        running = running+value.num("amount")
+        bottom = bottom+value.num("low")
+        top = top+value.num("high")
+        item := value.set("amount",running)
+        out.push(withBand ? item.merge(Json { low: bottom, high: top }) : item)
+    }
+    return out
+}
+
+// Both projections start at the final observed point. A partial month
+// contributes its actuals once, already included in a cumulative series.
+func projected(rows: Json[], response: Json, bin: string, cumulative: bool) Json[] {
+    if rows.length == 0 || response.rows("forecast").length == 0 { return rows }
+    last := rows[rows.length-1]
+    actual := last.num("total")
+    trends := forecastBins(response.rows("forecast"),bin,cumulative,actual)
+    scenarios := forecastBins(response.get("scenario").rows("points"),bin,cumulative,actual)
+    trend := indexBy(trends,"bucket")
+    scenario := indexBy(scenarios,"bucket")
+    dates := unique(concat(map(rows,(r: Json) => r.text("bucket")),map(trends,(p: Json) => p.text("bucket"))))
+    lookup := indexBy(rows,"bucket")
+    band := bounded(trends)
+    var result: Json[] = []
+    for bucket in dates {
+        observedRow := lookup.get(bucket)
+        var row = observedRow.present() ? observedRow : Json { bucket }
+        anchor := bucket == last.text("bucket")
+        prior := anchor && !cumulative ? actual : 0
+        future := trend.get(bucket)
+        adjusted := scenario.get(bucket)
+        if anchor || future.present() {
+            baseline := future.present() ? prior + future.num("amount") : actual
+            row = row.set("__forecast__",baseline)
+            if band {
+                low := future.present() ? prior + future.num("low") : actual
+                high := future.present() ? prior + future.num("high") : actual
+                row = row.set("band",[low,high])
+            }
+        }
+        if scenarios.length > 0 && (anchor || adjusted.present()) {
+            row = row.set("__scenario__",adjusted.present() ? prior + adjusted.num("amount") : actual)
+        }
+        result.push(row)
+    }
+    return result
+}
+
+export func columns(response: Json, bin: string, dimension: bool) Json[] {
+    series := response.rows("series")
+    mixed := unique(map(series,(s: Json) => s.text("currency"))).length > 1
+    dateLabels := dimension && response.get("xAxis").text("segment") == "date"
+    var defs: Json[] = []
+    for i, s := range series {
+        currency := s.text("currency")
+        base := dateLabels ? bucketLabel(s.text("key"),bin,systemLocale()) : s.text("label")
+        label := mixed && currency != "" ? base + " (" + currency + ")" : base
+        defs.push(Json { key: s.text("key"), label, currency, dataKey: "s"+i, isOther: s.text("key") == "__other__" })
+    }
+    return defs
+}
+
+export func pivot(response: Json, bin: string, dimension: bool, totals: bool, table: bool, cumulative: bool) Json[] {
+    rows := observed(response.rows("series"))
+    if totals { return rows }
+    previous := observed(response.rows("comparison"))
+    var out: Json[] = []
+    if dimension {
+        data := indexBy(rows,"bucket")
+        comparison := indexBy(previous,"bucket")
+        for axis in response.get("xAxis").rows("values") {
+            key := axis.text("key")
+            row := Json { bucket: key, label: axis.text("label"), "__previous__": comparison.get(key).get("total") }
+            out.push(data.get(key).present() ? row.merge(data.get(key)) : row)
+        }
+        return out
+    }
+    for i, row := range rows {
+        out.push(i < previous.length ? row.set("__previous__",previous[i].num("total")) : row)
+    }
+    return table ? out : projected(out,response,bin,cumulative)
+}

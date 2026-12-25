@@ -2,6 +2,8 @@ import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { useGT } from "gt-react";
 import {
   SERVICE_LIMITS,
+  SERVICE_COMMON_CURRENCIES,
+  virtualTagValues,
   SERVICE_NAME_MATCHES,
   SERVICE_NAME_MATCH_LABELS,
   SERVICE_RULE_KINDS,
@@ -50,7 +52,6 @@ import {
 import type { ServiceAccountOption, ServiceResourceOption, ServicesClient } from "./types.js";
 
 /** Common ISO 4217 codes offered beside the free field; any three letters work. */
-const COMMON_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR", "SEK", "NZD"];
 
 export interface ServiceEditorModalProps {
   client: ServicesClient;
@@ -127,21 +128,6 @@ function chunks<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
-}
-
-/** Every value a virtual tag can produce that the definition or its last run names. */
-function virtualTagValues(tag: VirtualTag | undefined): string[] {
-  if (!tag) return [];
-  const values = new Set<string>();
-  if (tag.defaultValue) values.add(tag.defaultValue);
-  for (const rule of tag.rules) {
-    if (rule.kind === "value" && rule.value) values.add(rule.value);
-    for (const a of rule.allocations) if (a.value) values.add(a.value);
-  }
-  for (const c of tag.status.stats?.currencies ?? []) {
-    for (const v of c.topValues) values.add(v.value);
-  }
-  return [...values].sort((a, b) => a.localeCompare(b));
 }
 
 function statusFor(
@@ -1077,7 +1063,7 @@ export function ServiceEditorModal({
                     onChange={(e) => setCurrency(e.target.value.toUpperCase())}
                   />
                   <datalist id={ids.currencies}>
-                    {COMMON_CURRENCIES.map((c) => (
+                    {SERVICE_COMMON_CURRENCIES.map((c) => (
                       <option key={c} value={c} />
                     ))}
                   </datalist>

@@ -1,0 +1,110 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, replace, startsWith, toLower, words } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { parseNumber } from "std/math"
+import { slice } from "std/collections"
+
+func isProtocol(value: string) bool {
+    return value == "tcp" || value == "udp" || value == "icmp" || value == "all"
+}
+
+export func formatRule(r: Json) string {
+    rangeNode := r.get("port_range")
+    var ports = "-"
+    if rangeNode.kind() == "array" {
+        arr := rangeNode.list()
+        if arr.length >= 2 {
+            lo := arr[0].asNum()
+            hi := arr[1].asNum()
+            ports = lo == hi ? "" + lo : "" + lo + "-" + hi
+        }
+    }
+    var parts: string[] = []
+    proto := r.text("protocol")
+    if proto != "" { parts.push(proto) }
+    if ports != "" { parts.push(ports) }
+    src := r.text("source_network")
+    if src != "" { parts.push(src) }
+    desc := r.text("description")
+    if desc != "" { parts.push(desc) }
+    return join(parts, " ")
+}
+
+export func formatRules(rules: Json[]) string {
+    var lines: string[] = []
+    for r in rules {
+        lines.push(formatRule(r))
+    }
+    return join(lines, "\n")
+}
+
+// Returns Json { ok: true, rules: [...] } or Json { ok: false, error: "..." }
+export func parseRules(text: string) Json {
+    var rules: Json[] = []
+    normalized := replace(text, "\r\n", "\n")
+    rawLines := split(normalized, "\n")
+    var i = 0
+    for i < rawLines.length {
+        line := trim(rawLines[i])
+        i = i + 1
+        if line == "" || startsWith(line, "#") { continue }
+        tokens := words(line)
+        proto := tokens.length > 0 ? toLower(tokens[0]) : ""
+        ports := tokens.length > 1 ? tokens[1] : ""
+        source := tokens.length > 2 ? tokens[2] : ""
+        rest := tokens.length > 3 ? slice(tokens, 3, tokens.length) : []
+        if !isProtocol(proto) {
+            return Json { ok: false, error: "Firewall rule line " + i + ": protocol must be tcp, udp, icmp or all" }
+        }
+        if source == "" || !testPattern("^[\\d.]+/\\d{1,2}$", "", source) {
+            return Json { ok: false, error: "Firewall rule line " + i + ": source must be an IPv4 CIDR such as 0.0.0.0/0" }
+        }
+        var rule = Json {
+            protocol: proto,
+            source_network: source,
+            description: join(rest, " ")
+        }
+        if proto != "icmp" {
+            if ports == "" || ports == "-" || ports == "*" {
+                rule = rule.set("port_range", jsonValue([1, 65535]))
+            } else {
+                m := findMatches("^(\\d+)(?:-(\\d+))?$", "", ports).list()
+                if m.length == 0 {
+                    return Json { ok: false, error: "Firewall rule line " + i + ": ports must be a port, a range or -" }
+                }
+                groups := m[0].list()
+                lo := parseNumber(groups[1].asText())
+                hiText := groups.length > 2 && groups[2].kind() == "string" && groups[2].asText() != "" ? groups[2].asText() : groups[1].asText()
+                hi := parseNumber(hiText)
+                if lo < 1 || hi > 65535 || lo > hi {
+                    return Json { ok: false, error: "Firewall rule line " + i + ": ports must be within 1-65535" }
+                }
+                rule = rule.set("port_range", jsonValue([lo, hi]))
+            }
+        }
+        rules.push(rule)
+    }
+    return Json { ok: true, rules }
+}
+
+export func openToInternet(rules: Json[]) bool {
+    for r in rules {
+        if r.text("source_network") == "0.0.0.0/0" { return true }
+    }
+    return false
+}
+
+export func sshOpenToInternet(rules: Json[]) bool {
+    for r in rules {
+        if r.text("source_network") != "0.0.0.0/0" { continue }
+        proto := r.text("protocol")
+        if proto != "tcp" && proto != "all" { continue }
+        rangeNode := r.get("port_range")
+        if rangeNode.kind() != "array" { return true }
+        arr := rangeNode.list()
+        if arr.length >= 2 && arr[0].asNum() <= 22 && arr[1].asNum() >= 22 {
+            return true
+        }
+    }
+    return false
+}

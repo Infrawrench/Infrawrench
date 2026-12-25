@@ -1,0 +1,116 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { sleep } from "std/time"
+import { setText, itemBy, serviceLimit } from "../services/form"
+import { queryWarning, queryBadge, queryPrimary } from "./model"
+
+func QueryResult(result: string) {
+    return (
+        <div class="rounded-lg border border-border p-3 flex flex-col text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class={queryBadge(jsonField(result,"state"))}>{jsonField(result,"label")}</span>
+                <span class="text-on-surface">{jsonField(result,"value")}</span>
+                <span class="text-on-surface-faint">{jsonField(result,"duration")}</span>
+            </div>
+            {jsonField(result,"problem") != "" ? (<span role="alert" class="mt-1 text-danger whitespace-normal">{jsonField(result,"problem")}</span>) : null}
+            {jsonField(result,"sample") != "" ? (
+                <div class="mt-2 max-h-40 overflow-y-auto">
+                    <pre class="flex-1 whitespace-pre-wrap font-mono text-xs text-on-surface-tertiary">{jsonField(result,"sample")}</pre>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func QueryEditor(view: string, row: string, draft: string, busy: bool, result: string, change: (next: string) => void, act: (action: string) => void) {
+    var compact = false
+    var warning = ""
+    var last = ""
+    var version = 0
+    sql := jsonField(draft,"sql")
+    if last != sql {
+        last = sql
+        version = version + 1
+        ticket := version
+        warning = ""
+        spawn (() => {
+            sleep(140)
+            if ticket != version { return }
+            message := queryWarning(sql)
+            if ticket == version { warning = message }
+        })()
+    }
+    label := "flex-1 min-w-0 flex flex-col gap-1 text-xs text-on-surface-tertiary"
+    input := "rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+    button := "rounded-lg border border-border px-3 py-1.5 text-xs text-on-surface-tertiary disabled:opacity-50"
+    layout := compact ? "flex flex-col gap-3" : "flex gap-3"
+    orphan := jsonField(row,"orphan")
+    return (
+        <div class="mb-4 flex flex-col gap-3 rounded-xl border border-border p-4" onResize={(w: number, h: number) => { if w > 0 { compact = w < 502 } }}>
+            <div class={layout}>
+                <div class={label}>
+                    <span>Name</span>
+                    <input ariaLabel="Name" id="query-name" value={jsonField(draft,"name")} maxLength={serviceLimit(view,"maxNameLength")} placeholder="Dead letters piling up"
+                        class="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-sm text-on-surface" disabled={busy} onInput={(v: string) => { change(setText(draft,"name",v)) }} />
+                </div>
+                <div class={label}>
+                    <span>Run against</span>
+                    <select ariaLabel="Run against" id="query-target" value={jsonField(jsonField(draft,"target"),"key")} disabled={busy} class={input}
+                        onChange={(v: string) => {
+                            option := jsonField(orphan,"key") == v ? orphan : itemBy(jsonSubArray(view,"options"),"key",v)
+                            if option != "" { change(jsonSet(draft,"target",option)) }
+                        }}>
+                        {orphan != "" ? (<option value={jsonField(orphan,"key")}>{jsonField(orphan,"label")}</option>) : null}
+                        {jsonSubArray(view,"groups").map((group) => (
+                            <optgroup label={jsonField(group,"label")}>
+                                {jsonSubArray(group,"options").map((choice) => (
+                                    <option value={jsonField(choice,"key")}>{jsonField(choice,"label")}</option>
+                                ))}
+                            </optgroup>
+                        ))}
+                    </select>
+                </div>
+            </div>
+            <div class="flex flex-col gap-1 text-xs text-on-surface-tertiary">
+                <span>Query (read-only, one statement)</span>
+                <textarea id="query-sql" ariaLabel="Query (read-only, one statement)" rows={4} maxLength={serviceLimit(view,"maxSqlLength")} spellCheck={false} disabled={busy} value={sql}
+                    class="h-[78px] rounded-lg border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-on-surface" onInput={(v: string) => { change(setText(draft,"sql",v)) }} />
+            </div>
+            {warning != "" ? (<span class="text-xs text-warning whitespace-normal" role="alert">{warning}</span>) : null}
+            <div class={layout}>
+                <div class={label}>
+                    <span>Measure</span>
+                    <select ariaLabel="Measure" id="query-mode" class={input} value={jsonField(draft,"mode")} disabled={busy} onChange={(v: string) => { change(setText(draft,"mode",v)) }}>
+                        <option value="scalar">First value</option>
+                        <option value="rowCount">Row count</option>
+                    </select>
+                </div>
+                <div class={label}>
+                    <span>Alert when</span>
+                    <select ariaLabel="Alert when" id="query-operator" class={input} value={jsonField(draft,"operator")} disabled={busy} onChange={(v: string) => { change(setText(draft,"operator",v)) }}>
+                        {jsonSubArray(view,"operators").map((op) => (<option value={jsonField(op,"id")}>{jsonField(op,"label")}</option>))}
+                    </select>
+                </div>
+                <div class={label}>
+                    <span>Threshold</span>
+                    <input ariaLabel="Threshold" id="query-threshold" class={input} type="number" step="any" disabled={busy} value={jsonField(draft,"threshold")} onInput={(v: string) => { change(setText(draft,"threshold",v)) }} />
+                </div>
+                <div class={label}>
+                    <span>Every (minutes)</span>
+                    <input ariaLabel="Every (minutes)" id="query-interval" class={input} type="number" disabled={busy} value={jsonField(draft,"intervalMinutes")} min={serviceLimit(view,"minIntervalMinutes")}
+                        max={serviceLimit(view,"maxIntervalMinutes")} onInput={(v: string) => { change(setText(draft,"intervalMinutes",v)) }} />
+                </div>
+            </div>
+            <div class="flex flex-col items-start gap-1 text-xs text-on-surface-tertiary">
+                <span>Breach this many runs in a row before alerting</span>
+                <input ariaLabel="Breach this many runs in a row before alerting" id="query-streak" type="number" class={input + " w-24"} disabled={busy} value={jsonField(draft,"consecutiveBreaches")}
+                    min={serviceLimit(view,"minConsecutiveBreaches")} max={serviceLimit(view,"maxConsecutiveBreaches")} onInput={(v: string) => { change(setText(draft,"consecutiveBreaches",v)) }} />
+            </div>
+            {result != "" ? (<QueryResult result={result} />) : null}
+            <div class="flex gap-2">
+                <button class={queryPrimary()} disabled={busy} onClick={() => { act("submit") }}>Save</button>
+                <button class={button} disabled={busy} onClick={() => { act("test") }}>Try it</button>
+                <button class={button} onClick={() => { act("cancel") }}>Cancel</button>
+            </div>
+        </div>
+    )
+}

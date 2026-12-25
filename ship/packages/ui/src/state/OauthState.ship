@@ -1,0 +1,9 @@
+
+export struct OauthState {
+    scope: string = ""
+    generation: number = 0
+    catalog: Json = Json {}
+    formScope: string = ""
+    consent: Json = Json {}
+    sidebar: Json = Json {}
+}

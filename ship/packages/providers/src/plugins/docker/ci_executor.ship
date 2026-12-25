@@ -1,0 +1,377 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, startsWith, stripPrefix, indexOf, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { round, ceil, max, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { ciComputeKey, ciJobTag, parseCiContainerSize } from "@infrawrench/ship-plugin-base"
+import { ClientReply, replyOk, replyJson, replyError } from "@infrawrench/ship-plugin-base/types"
+
+export struct DockerCommandHost {
+    available: bool
+    command: async (op: string, params: Json) => ClientReply
+}
+
+func replyStatus(reply: ClientReply) number {
+    return match reply {
+        ClientReply.Ok(_) => 0,
+        ClientReply.Void => 0,
+        ClientReply.Err(_, st) => st,
+    }
+}
+
+func defaultMachine() string { return "2vcpu-4gb" }
+func defaultImage() string { return "buildpack-deps:noble-curl" }
+func defaultBuildImage() string { return "docker:29-dind" }
+func stopTimeout() number { return 10 }
+func noDockerMsg() string {
+    return "This Infrawrench host has no Docker driver, so it cannot run CI jobs on Docker."
+}
+
+export func tagsLabel() string {
+    return "com.infrawrench.ci.tags"
+}
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func parseMachine(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if !size.present() { return jsonValue(null) }
+    return Json {
+        nanoCpus: round(size.num("vcpus") * 1000000000),
+        memory: round(size.num("memoryGb") * 1024 * 1024 * 1024)
+    }
+}
+
+export func gpuRequest(gpu: string) Json {
+    parts := split(gpu, ":")
+    countStr := parts.length > 1 ? parts[1] : "1"
+    if !testPattern("^\\d+$", "", countStr) || countStr == "0" {
+        return Json {
+            ok: false,
+            error: "`cloud.gpu` wants a GPU count after the colon, not " + countStr + "."
+        }
+    }
+    count := parseNumber(countStr)
+    return Json {
+        ok: true,
+        request: Json {
+            Driver: "nvidia",
+            Count: count,
+            Capabilities: [jsonValue(["gpu"])]
+        }
+    }
+}
+
+export func containerName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func buildScript(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: a Docker daemon of the job's own, on a unix socket only.",
+        "export DOCKER_TLS_CERTDIR=",
+        "dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock >/var/log/iwci-dockerd.log 2>&1 &",
+        "i=0",
+        "until docker info >/dev/null 2>&1; do i=$((i + 1)); if [ \"$i\" -gt 60 ]; then echo \"Infrawrench CI: the job's Docker daemon did not start\" >&2; tail -n 20 /var/log/iwci-dockerd.log >&2; exit 1; fi; sleep 1; done",
+        stripShebang(ciBootstrapWithTools(bootstrap))
+    ], "\n")
+}
+
+export func createBody(spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "container" && kind != "build" {
+        return Json {
+            ok: false,
+            error: "Docker runs CI jobs of kind `container` or `build`, not `" + kind + "`."
+        }
+    }
+    machine := spec.text("machine") != "" ? spec.text("machine") : defaultMachine()
+    size := parseMachine(machine)
+    if !size.present() {
+        return Json {
+            ok: false,
+            error: "`cloud.machine` for a Docker job is CPUs and memory, like " + defaultMachine() + ", not " + machine + "."
+        }
+    }
+    gpu := spec.text("gpu")
+    if gpu != "" && kind == "build" {
+        return Json {
+            ok: false,
+            error: "A Docker `build` job has no GPUs; use kind `container` for a GPU job."
+        }
+    }
+    seconds := max(60, ceil(spec.num("maxSeconds")))
+    image := spec.text("image") != "" ? spec.text("image") : (kind == "build" ? defaultBuildImage() : defaultImage())
+    script := kind == "build" ? buildScript(spec.text("bootstrap")) : ciBootstrapWithTools(spec.text("bootstrap"))
+    command := ciContainerCommand(script, seconds)
+    entrypoint := [command[0], command[1]]
+    cmd := [command[2], command[3], command[4]]
+
+    tags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    var labels = Json {}
+    for k in tags.keys() {
+        labels = labels.set(k, jsonValue(tags.text(k)))
+    }
+    labels = labels.set(tagsLabel(), jsonValue(tags.encode()))
+    labels = labels.set("com.infrawrench.ci.name", jsonValue(spec.text("name")))
+
+    var hostConfig = Json {
+        AutoRemove: true,
+        Init: true,
+        NanoCpus: size.num("nanoCpus"),
+        Memory: size.num("memory")
+    }
+    if kind == "build" {
+        hostConfig = hostConfig.set("Privileged", jsonValue(true))
+    }
+    if gpu != "" {
+        gpuRes := gpuRequest(gpu)
+        if !gpuRes.flag("ok") { return gpuRes }
+        hostConfig = hostConfig.set("DeviceRequests", jsonValue([gpuRes.get("request")]))
+    }
+
+    return Json {
+        ok: true,
+        body: Json {
+            Image: image,
+            Entrypoint: entrypoint,
+            Cmd: cmd,
+            Labels: labels,
+            StopTimeout: stopTimeout(),
+            HostConfig: hostConfig
+        }
+    }
+}
+
+func handleOf(id: string, name: string) Json {
+    shortId := substring(id, 0, 12)
+    return Json {
+        id,
+        label: "docker container " + name + " (" + shortId + ")",
+        data: Json { name }
+    }
+}
+
+func tagsOf(labels: Json, tagKey: string) Json {
+    if labels.kind() != "object" { return Json {} }
+    raw := labels.text(tagsLabel())
+    if raw != "" {
+        parsed := readJson(raw)
+        if parsed.kind() == "object" {
+            var out = Json {}
+            for k in parsed.keys() {
+                if parsed.get(k).kind() == "string" {
+                    out = out.set(k, jsonValue(parsed.text(k)))
+                }
+            }
+            return out
+        }
+    }
+    if labels.get(tagKey).exists() && labels.get(tagKey).kind() != "null" {
+        var fallback = Json {}
+        fallback = fallback.set(tagKey, jsonValue(labels.text(tagKey)))
+        return fallback
+    }
+    return Json {}
+}
+
+export func runCiPreflight(host: DockerCommandHost, kind: string) ClientReply {
+    if !host.available {
+        return ClientReply.Ok(Json {
+            ok: false,
+            missing: [],
+            problems: [noDockerMsg()]
+        })
+    }
+    if kind != "container" && kind != "build" {
+        return ClientReply.Err("Docker runs CI jobs of kind `container` or `build`, not `" + kind + "`.", 0)
+    }
+    var problems: string[] = []
+    res := host.command("ciInfo", jsonValue(null))
+    if !replyOk(res) {
+        rawErr := replyError(res)
+        errMsg := rawErr != "" ? rawErr : "daemon unreachable"
+        problems.push("Infrawrench could not reach this Docker daemon: " + errMsg + ". A daemon on a local socket is only reachable from the desktop app; connect one over TCP or an SSH tunnel to run CI jobs from the cloud.")
+    } else {
+        info := replyJson(res)
+        osType := info.text("OSType")
+        if osType != "" && osType != "linux" {
+            problems.push("This Docker daemon runs " + osType + " containers, and a CI job needs a Linux one. Switch it to Linux containers or connect another daemon.")
+        }
+    }
+    return ClientReply.Ok(Json {
+        ok: problems.length == 0,
+        missing: [],
+        problems
+    })
+}
+
+export func runCiStart(host: DockerCommandHost, spec: Json) ClientReply {
+    if !host.available {
+        return ClientReply.Err(noDockerMsg(), 0)
+    }
+    bodyRes := createBody(spec)
+    if !bodyRes.flag("ok") {
+        return ClientReply.Err(bodyRes.text("error"), 0)
+    }
+    body := bodyRes.get("body")
+    name := containerName(spec)
+    createdRes := host.command("ciRun", Json {
+        name,
+        image: body.text("Image"),
+        body
+    })
+    if !replyOk(createdRes) {
+        rawErr := replyError(createdRes)
+        errMsg := rawErr != "" ? rawErr : "Docker ciRun failed"
+        return ClientReply.Err(errMsg, replyStatus(createdRes))
+    }
+    created := replyJson(createdRes)
+    if created.get("id").present() && created.text("id") != "" {
+        return ClientReply.Ok(handleOf(created.text("id"), name))
+    }
+
+    existingRes := host.command("ciInspect", Json { id: name })
+    if !replyOk(existingRes) {
+        rawErr := replyError(existingRes)
+        errMsg := rawErr != "" ? rawErr : "Docker ciInspect failed"
+        return ClientReply.Err(errMsg, replyStatus(existingRes))
+    }
+    existing := replyJson(existingRes)
+    existingId := existing.present() ? existing.text("Id") : ""
+    mine := existing.present() ? existing.get("Config").get("Labels").text(ciJobTag()) : ""
+    wantJob := spec.get("tags").text(ciJobTag())
+    if existingId == "" || mine == "" || mine != wantJob {
+        return ClientReply.Err("A container named " + name + " already exists and is not this CI job's.", 0)
+    }
+    if existing.get("State").text("Status") == "created" {
+        startRes := host.command("ciStartContainer", Json { id: existingId })
+        if !replyOk(startRes) {
+            rawErr := replyError(startRes)
+            errMsg := rawErr != "" ? rawErr : "Docker ciStartContainer failed"
+            return ClientReply.Err(errMsg, replyStatus(startRes))
+        }
+    }
+    return ClientReply.Ok(handleOf(existingId, name))
+}
+
+export func runCiStatus(host: DockerCommandHost, handle: Json) ClientReply {
+    if !host.available {
+        return ClientReply.Err(noDockerMsg(), 0)
+    }
+    res := host.command("ciInspect", Json { id: handle.text("id") })
+    if !replyOk(res) {
+        rawErr := replyError(res)
+        errMsg := rawErr != "" ? rawErr : "Docker ciInspect failed"
+        return ClientReply.Err(errMsg, replyStatus(res))
+    }
+    container := replyJson(res)
+    if !container.present() || container.kind() != "object" {
+        return ClientReply.Ok(Json { state: "gone" })
+    }
+    stateObj := container.get("State")
+    status := stateObj.text("Status")
+    if status == "created" { return ClientReply.Ok(Json { state: "starting" }) }
+    if status == "running" || status == "paused" || status == "restarting" {
+        return ClientReply.Ok(Json { state: "running" })
+    }
+    hasExitCode := stateObj.get("ExitCode").kind() == "number"
+    exitCode := stateObj.num("ExitCode")
+    detail := stateObj.flag("OOMKilled")
+        ? "out of memory"
+        : (stateObj.text("Error") != "" ? stateObj.text("Error") : (hasExitCode ? "exit code " + exitCode : ""))
+    if detail != "" {
+        return ClientReply.Ok(Json { state: "stopped", detail })
+    }
+    return ClientReply.Ok(Json { state: "stopped" })
+}
+
+export func runCiTeardown(host: DockerCommandHost, handle: Json) ClientReply {
+    if !host.available {
+        return ClientReply.Err(noDockerMsg(), 0)
+    }
+    res := host.command("ciRemove", Json { id: handle.text("id") })
+    if !replyOk(res) {
+        rawErr := replyError(res)
+        errMsg := rawErr != "" ? rawErr : "Docker ciRemove failed"
+        return ClientReply.Err(errMsg, replyStatus(res))
+    }
+    return ClientReply.Void
+}
+
+export func runCiListTagged(host: DockerCommandHost, tagKey: string) ClientReply {
+    if !host.available {
+        return ClientReply.Err(noDockerMsg(), 0)
+    }
+    res := host.command("ciList", Json { label: tagKey })
+    if !replyOk(res) {
+        rawErr := replyError(res)
+        errMsg := rawErr != "" ? rawErr : "Docker ciList failed"
+        return ClientReply.Err(errMsg, replyStatus(res))
+    }
+    var out: Json[] = []
+    for c in replyJson(res).list() {
+        id := c.text("Id")
+        if id == "" { continue }
+        names := c.rows("Names")
+        rawName := names.length > 0 && names[0].asText() != "" ? names[0].asText() : id
+        name := stripPrefix(rawName, "/")
+        tags := tagsOf(c.get("Labels"), tagKey)
+        state := c.text("State")
+        live := state == "created" || state == "running" || state == "restarting" || state == "paused"
+        var entry = Json {
+            handle: handleOf(id, name),
+            tags,
+            live
+        }
+        if c.get("Created").kind() == "number" && c.num("Created") != 0 {
+            entry = entry.set("createdAt", jsonValue(isoFromMillis(c.num("Created") * 1000)))
+        }
+        out.push(entry)
+    }
+    return ClientReply.Ok(jsonValue(out))
+}

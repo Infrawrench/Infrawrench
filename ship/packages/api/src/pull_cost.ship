@@ -1,0 +1,398 @@
+// What a pull request's Terraform changes would cost, what depends on what they
+// touch, and what an organization's own rules say about them. Only literal
+// values are priced; everything that is not known says why.
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { Dict, dict, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { fixed, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { join, len, substring, toLower } from "std/str"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn } from "./auth"
+import { blastRadius } from "./blast"
+import { resizeCarbon, resourceCost } from "./carbon"
+import { dependencyGraph } from "./depends"
+import { getTagPolicyRec } from "./domains/wave3_finops_allocation"
+import { comparePostureFinding, postureRuleMatches } from "./domains/wave5_security_posture"
+import { findRow, rowsOrLog } from "./found"
+import { HclBlock, blockCount, literals } from "./hcl_blocks"
+import { inventory } from "./inventory"
+import { accountPlugin } from "./provider_call"
+import { BlockChange, SourceFile, diffFiles, plainDirectory } from "./pull_diff"
+import { oversized, simpleFields, typeOf } from "./savings"
+import { getDomainRecord } from "./store"
+import { candidatesFor, instanceOf, reconcile, resourceColumns } from "./terraform"
+import { ApiServices } from "./types"
+
+const MOST_PRICED = 40
+const MOST_BLAST = 10
+
+// "plugin/type" -> { terraform attribute: field }. Made by running each
+// provider's Terraform mapping over a probe resource.
+func fieldTable() Json { return embed<Json>("./terraform_fields.json") }
+
+func nothing() Json { return jsonValue(null) }
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : nothing() }
+func cents(amount: number) number { return parseNumber(fixed(amount, 2)) }
+
+func fieldsFor(pluginId: string, typeId: string, block: HclBlock | null) Json {
+    return match block {
+        b: HclBlock => fieldsIn(pluginId, typeId, b),
+        _ => Json {},
+    }
+}
+
+func fieldsIn(pluginId: string, typeId: string, block: HclBlock) Json { return terraformFields(pluginId, typeId, literals(block)) }
+
+// Terraform attributes as the fields a provider's create form has.
+export func terraformFields(pluginId: string, typeId: string, held: Json) Json {
+    names := fieldTable().get(pluginId + "/" + typeId)
+    var out = Json {}
+    for attribute in held.keys() { if names.text(attribute) != "" { out = out.set(names.text(attribute), held.get(attribute)) } }
+    return out
+}
+
+func changedFields(before: Json, after: Json) Json {
+    var out = Json {}
+    for key in after.keys() { if !before.get(key).exists() || before.text(key) != after.text(key) { out = out.set(key, after.get(key)) } }
+    return out
+}
+
+// Without its index: aws_instance.web[0] is one of aws_instance.web.
+func baseAddress(address: string) string {
+    found := findMatches("\\[[^\\]]*\\]$", "", address).list()
+    return found.length > 0 ? substring(address, 0, len(address) - len(found[0].at(0).asText())) : address
+}
+
+// The resources each address stands for, by the newest state of every account.
+func byAddress(services: ApiServices, orgId: string, repo: string, directories: Dict<bool>, notes: string[]) Dict<Json[]> {
+    index := dict<Json[]>()
+    states := rowsOrLog(services.db, "pr-checks", "SELECT id, label, account_id FROM iac_states WHERE organization_id = $1 ORDER BY created_at DESC", [jsonValue(orgId)])
+    if states.length == 0 {
+        notes.push("No Terraform state has been uploaded under IaC, so existing resources could not be matched; edits and removals are priced from the code alone.")
+        return index
+    }
+    newest := dict<bool>()
+    var scopes: Json[] = []
+    for s in states {
+        if newest.has(s.text("account_id")) { continue }
+        newest.put(s.text("account_id"), true)
+        scopes.push(s)
+    }
+    if repo != "" {
+        wanted := dict<bool>()
+        for source in getDomainRecord(services.db, "github_issue_settings", orgId, "settings").rows("iacSources") {
+            if toLower(source.get("repo").text("fullName")) != toLower(repo) { continue }
+            if directories.size() == 0 || directories.has(plainDirectory(source.text("directory"))) { wanted.put(source.text("iacAccountId"), true) }
+        }
+        var narrowed: Json[] = []
+        for s in scopes { if wanted.has(s.text("account_id")) { narrowed.push(s) } }
+        if narrowed.length > 0 { scopes = narrowed }
+    }
+    owners := dict<string>()
+    for s in scopes {
+        state := getDomainRecord(services.db, "iac_states", orgId, s.text("id"))
+        if state.text("id") == "" {
+            notes.push("The Terraform state \"" + s.text("label") + "\" could not be read.")
+            continue
+        }
+        own := s.text("account_id") != ""
+        args := own ? [jsonValue(orgId), s.get("account_id")] : [jsonValue(orgId)]
+        var held: Json[] = []
+        for row in rowsOrLog(services.db, "pr-checks", "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND deleted_at IS NULL" + (own ? " AND account_id = $2" : "") + " ORDER BY display_name ASC", args) { held.push(instanceOf(row)) }
+        for e in reconcile(services, state.rows("entries"), held).rows("resources") {
+            if e.text("status") == "unmanaged" || e.text("terraformAddress") == "" { continue }
+            address := baseAddress(e.text("terraformAddress"))
+            if owners.has(address) && owners.getOr(address, "") != s.text("id") {
+                // Two states claim it, so it matches nothing.
+                index.put(address, [])
+                continue
+            }
+            owners.put(address, s.text("id"))
+            index.append(address, e)
+        }
+    }
+    return index
+}
+
+func sideOf(cost: Json) Json {
+    return cost.present() ? Json { monthlyAmount: cost.num("monthlyAmount"), currency: cost.text("currency"), partial: cost.flag("partial") } : nothing()
+}
+
+func priced(services: ApiServices, orgId: string, change: Json, c: BlockChange, resourceId: string, accountId: string) Json {
+    typeId := change.text("resourceTypeId")
+    was := fieldsFor(change.text("pluginId"), typeId, c.before)
+    now := fieldsFor(change.text("pluginId"), typeId, c.after)
+    var before = nothing()
+    var after = nothing()
+    if c.action != "create" { before = resourceCost(services, orgId, accountId, typeId, resourceId, resourceId != "" ? Json {} : was) }
+    if c.action != "delete" { after = resourceCost(services, orgId, accountId, typeId, resourceId, resourceId != "" ? changedFields(was, now) : now) }
+    out := change.set("before", sideOf(before)).set("after", sideOf(after))
+    why := (reason: string) => out.set("unpricedReason", jsonValue(reason))
+    if (c.action != "create" && !before.present()) || (c.action != "delete" && !after.present()) {
+        read := c.action == "delete" ? was : now
+        return why(read.keys().length == 0 && resourceId == "" ? "None of the block's attributes are literals the provider's price list is keyed by." : "The provider's pricing did not return a rate for this configuration.")
+    }
+    if before.present() && after.present() && before.text("currency") != after.text("currency") { return why("The two sides were priced in different currencies.") }
+    if change.get("count").kind() != "number" { return why("The block uses for_each or a computed count, so how many instances it makes is unknown until plan.") }
+    return out.set("monthlyDelta", jsonValue(cents((after.num("monthlyAmount") - before.num("monthlyAmount")) * change.num("count")))).set("currency", after.present() ? after.get("currency") : before.get("currency"))
+}
+
+export func totalsOf(changes: Json[]) Json {
+    amounts := dict<number>()
+    counts := dict<number>()
+    var unpriced = 0
+    var partial = false
+    for c in changes {
+        currency := c.text("currency")
+        if c.get("monthlyDelta").kind() != "number" || currency == "" {
+            unpriced = unpriced + 1
+            continue
+        }
+        if c.get("before").flag("partial") || c.get("after").flag("partial") { partial = true }
+        amounts.put(currency, amounts.getOr(currency, 0) + c.num("monthlyDelta"))
+        counts.put(currency, counts.getOr(currency, 0) + 1)
+    }
+    // Two currencies have no sum: the one most changes use is the total.
+    ranked := sorted(counts.keys(), (a: string, b: string) => counts.getOr(b, 0) - counts.getOr(a, 0))
+    var other = 0
+    for i, currency := range ranked { if i > 0 { other = other + counts.getOr(currency, 0) } }
+    some := ranked.length > 0
+    return Json {
+        monthlyDelta: some ? jsonValue(cents(amounts.getOr(ranked[0], 0))) : nothing(),
+        currency: some ? jsonValue(ranked[0]) : nothing(),
+        partial: partial || unpriced > 0 || other > 0,
+        pricedChanges: some ? counts.getOr(ranked[0], 0) : 0,
+        unpricedChanges: unpriced,
+        otherCurrencyChanges: other
+    }
+}
+
+// Warnings -------------------------------------------------------------------
+
+struct Warned {
+    list: Dict<Json[]>
+}
+
+func warn(w: Warned, at: number, kind: string, severity: string, message: string) void { w.list.append("" + at, Json { kind, severity, message }) }
+
+func tagWarnings(services: ApiServices, orgId: string, blocks: BlockChange[], w: Warned) void {
+    required := getTagPolicyRec(services.db, orgId).rows("requiredTags")
+    if required.length == 0 { return }
+    var names: string[] = []
+    for r in required { names.push(r.text("key")) }
+    for i, c := range blocks {
+        if c.action == "delete" { continue }
+        held := match c.after {
+            b: HclBlock => b.attributes,
+            _ => dict<Json>(),
+        }
+        attribute := held.has("tags") ? "tags" : (held.has("labels") ? "labels" : "")
+        if attribute == "" {
+            if c.action == "create" { warn(w, i, "tag-policy", "notice", "Sets no tags; the org's tag policy requires " + join(names, ", ") + " (provider-level default tags are not visible to this check).") }
+            continue
+        }
+        value := held.getOr(attribute, Json {})
+        if value.text("kind") != "map" {
+            warn(w, i, "tag-policy", "notice", attribute + " is set from an expression, so the tag policy could not be checked.")
+            continue
+        }
+        lower := dict<string>()
+        for key in value.get("entries").keys() { lower.put(toLower(key), value.get("entries").text(key)) }
+        var wrong: string[] = []
+        for r in required {
+            has := lower.getOr(toLower(r.text("key")), "")
+            if has == "" {
+                wrong.push("missing \"" + r.text("key") + "\"")
+                continue
+            }
+            var allowed: string[] = []
+            var fits = false
+            for a in r.rows("allowedValues") {
+                allowed.push(a.asText())
+                if a.asText() == has { fits = true }
+            }
+            if allowed.length > 0 && !fits { wrong.push("\"" + r.text("key") + "\" is \"" + has + "\" (allowed: " + join(allowed, ", ") + ")") }
+        }
+        if wrong.length > 0 { warn(w, i, "tag-policy", "warning", "Tag policy: " + join(wrong, "; ") + ".") }
+    }
+}
+
+func declaredType(services: ApiServices, pluginId: string, typeId: string) Json {
+    return match accountPlugin(services, pluginId) {
+        p: Plugin => typeOf(p, typeId),
+        _ => Json {},
+    }
+}
+
+func sizeWarnings(services: ApiServices, orgId: string, changes: Json[], blocks: BlockChange[], edited: number[], w: Warned) void {
+    flagged := dict<Json>()
+    for r in oversized(services, orgId, resizeCarbon) { flagged.put(r.text("id"), r) }
+    for i in edited {
+        change := changes[i]
+        if !flagged.has(change.text("resourceId")) { continue }
+        finding := flagged.getOr(change.text("resourceId"), Json {})
+        key := finding.text("sizeFieldKey")
+        now := fieldsFor(change.text("pluginId"), change.text("resourceTypeId"), blocks[i].after).text(key)
+        was := fieldsFor(change.text("pluginId"), change.text("resourceTypeId"), blocks[i].before).text(key)
+        if now == "" || now == was { continue }
+        better := finding.get("recommendedSize")
+        if now == better.text("id") { warn(w, i, "rightsizing", "notice", "Matches the right-sizing recommendation (" + better.text("label") + ").") } else {
+            warn(w, i, "rightsizing", "warning", "Infrawrench flags this resource as oversized (p95 CPU " + finding.num("cpuP95") + "% over 14 days) and recommends " + better.text("label") + "; this change sets " + now + ".")
+        }
+    }
+}
+
+func postureWarnings(services: ApiServices, orgId: string, changes: Json[], blocks: BlockChange[], edited: number[], w: Warned) void {
+    stamp := currentMillis(services)
+    for i in edited {
+        change := changes[i]
+        found := findRow(services.db, "SELECT plugin_id, resource_type_id, fields_json FROM resources WHERE id = $1 AND organization_id = $2", [change.get("resourceId"), jsonValue(orgId)])
+        if !found.row.present() { continue }
+        pluginId := found.row.text("plugin_id")
+        typeId := found.row.text("resource_type_id")
+        now := jsonColumn(found.row, "fields_json")
+        then := simpleFields(now).merge(changedFields(fieldsFor(pluginId, typeId, blocks[i].before), fieldsFor(pluginId, typeId, blocks[i].after)))
+        var fresh: Json[] = []
+        for rule in declaredType(services, pluginId, typeId).rows("postureChecks") {
+            if postureRuleMatches(rule, then, stamp) && !postureRuleMatches(rule, now, stamp) { fresh.push(rule.set("ruleId", rule.get("id"))) }
+        }
+        for f in sorted(fresh, comparePostureFinding) { warn(w, i, "posture", "warning", "Posture: " + f.text("title") + " (" + f.text("severity") + "). " + f.text("reason")) }
+    }
+}
+
+// The report -----------------------------------------------------------------
+
+func rankOf(severity: string) number {
+    for i, name := range ["none", "unknown", "low", "medium", "high"] { if name == severity { return i } }
+    return -1
+}
+
+// PrCheckReport. `repo` narrows which Terraform states are looked at.
+export func analyzeFiles(services: ApiServices, orgId: string, input: SourceFile[], repo: string, only: string[]) Json {
+    diff := diffFiles(input, only)
+    notes := diff.notes
+    var truncated = diff.truncated
+    var blast = Json { touchedResources: 0, dependants: 0, highestSeverity: null }
+    generatedAt := isoFromMillis(currentMillis(services))
+    if diff.changes.length == 0 {
+        for f in diff.files {
+            if f.text("kind") != "terraform" { continue }
+            notes.push("The Terraform files changed, but no resource block did.")
+            break
+        }
+        var none: Json[] = []
+        return Json { generatedAt, files: jsonValue(diff.files), changes: none, totals: totalsOf(none), blast, notes, truncated }
+    }
+    directories := dict<bool>()
+    for c in diff.changes { directories.put(c.directory, true) }
+    index := byAddress(services, orgId, repo, directories, notes)
+    payers := dict<string>()
+    for row in rowsOrLog(services.db, "pr-checks", "SELECT id, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC", [jsonValue(orgId)]) {
+        if !payers.has(row.text("plugin_id")) { payers.put(row.text("plugin_id"), row.text("id")) }
+    }
+    var changes: Json[] = []
+    var asked = 0
+    for c in diff.changes {
+        matches := c.action == "create" ? [] : index.getOr(c.movedFrom != "" ? c.movedFrom : c.address, [])
+        matched := matches.length == 1 ? matches[0] : Json {}
+        known := candidatesFor(c.kind)
+        typed := matches.length == 1 ? matched : (known.length == 1 ? known[0] : Json {})
+        pluginId := typed.text("pluginId")
+        count := match c.after {
+            b: HclBlock => blockCount(b),
+            _ => countOf(c.before),
+        }
+        var change = Json {
+            address: c.address,
+            terraformType: c.kind,
+            action: c.action,
+            path: c.path,
+            line: c.line > 0 ? jsonValue(c.line) : nothing(),
+            resourceId: orNull(matched.text("resourceId")),
+            displayName: matched.text("displayName") != "" ? matched.get("displayName") : (matches.length > 1 ? jsonValue(matches.length + " instances") : nothing()),
+            pluginId: orNull(pluginId),
+            resourceTypeId: orNull(typed.text("resourceTypeId")),
+            changedAttributes: c.changed,
+            count: count >= 0 ? jsonValue(count) : nothing(),
+            before: null,
+            after: null,
+            monthlyDelta: null,
+            currency: null,
+            unpricedReason: null,
+            blastRadius: null,
+            warnings: []
+        }
+        accountId := matched.text("accountId") != "" ? matched.text("accountId") : payers.getOr(pluginId, "")
+        if pluginId == "" {
+            change = change.set("unpricedReason", jsonValue(known.length > 1 ? c.kind + " maps to several Infrawrench resource types, so the check will not pick one." : "No connected provider describes " + c.kind + "."))
+        } else if asked >= MOST_PRICED * 2 {
+            change = change.set("unpricedReason", jsonValue("Not priced: the check prices at most " + MOST_PRICED + " changes."))
+            truncated = true
+        } else if accountId == "" {
+            name := match accountPlugin(services, pluginId) {
+                p: Plugin => p.manifest.text("displayName"),
+                _ => pluginId,
+            }
+            change = change.set("unpricedReason", jsonValue("No " + name + " account is connected to price it through."))
+        } else {
+            asked = asked + (c.action == "update" ? 2 : 1)
+            change = priced(services, orgId, change, c, matched.text("resourceId"), accountId)
+        }
+        changes.push(change)
+    }
+
+    var touched: number[] = []
+    var edited: number[] = []
+    for i, c := range changes {
+        if c.text("resourceId") == "" || c.text("action") == "create" { continue }
+        touched.push(i)
+        if c.text("action") == "update" { edited.push(i) }
+    }
+    if touched.length > 0 {
+        graph := dependencyGraph(services, orgId, inventory(services, orgId), (_id: string) => "", "")
+        if touched.length > MOST_BLAST {
+            notes.push("Blast radius was checked for the first " + MOST_BLAST + " existing resources only.")
+            truncated = true
+        }
+        var dependants = 0
+        var highest = ""
+        for n, i := range touched {
+            if n >= MOST_BLAST { break }
+            radius := blastRadius(services, orgId, changes[i].text("resourceId"), graph)
+            var top: string[] = []
+            for d in radius.rows("dependants") { if d.num("depth") == 1 && top.length < 5 { top.push(d.get("node").text("displayName")) } }
+            changes[i] = changes[i].set("blastRadius", Json {
+                directDependants: radius.num("directCount"),
+                transitiveDependants: radius.num("transitiveCount"),
+                references: radius.rows("references").length,
+                severity: radius.text("severity"),
+                headline: radius.text("headline"),
+                topDependants: top,
+                unchecked: radius.rows("unchecked").length
+            })
+            dependants = dependants + radius.num("directCount") + radius.num("transitiveCount")
+            if highest == "" || rankOf(radius.text("severity")) > rankOf(highest) { highest = radius.text("severity") }
+        }
+        blast = Json { touchedResources: touched.length, dependants, highestSeverity: orNull(highest) }
+    }
+
+    w := Warned { list: dict<Json[]>() }
+    tagWarnings(services, orgId, diff.changes, w)
+    if edited.length > 0 {
+        sizeWarnings(services, orgId, changes, diff.changes, edited, w)
+        postureWarnings(services, orgId, changes, diff.changes, edited, w)
+    }
+    var out: Json[] = []
+    for i, c := range changes { out.push(c.set("warnings", jsonValue(w.list.getOr("" + i, [])))) }
+    for message in diff.errors { notes.push(message) }
+    return Json { generatedAt, files: jsonValue(diff.files), changes: jsonValue(out), totals: totalsOf(out), blast, notes, truncated }
+}
+
+func countOf(block: HclBlock | null) number {
+    return match block {
+        b: HclBlock => blockCount(b),
+        _ => 1,
+    }
+}

@@ -1,0 +1,91 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoMillis } from "std/time"
+
+func extractPoints(data: Json[]) Json[] {
+    var out: Json[] = []
+    for p in data {
+        timestamp := isoMillis(p.text("x"))
+        yVal := p.get("y")
+        val := yVal.kind() == "number" ? yVal.asNum() : parseNumber(yVal.asText())
+        if finite(timestamp) && finite(val) {
+            out.push(Json { timestamp, value: val })
+        }
+    }
+    return out
+}
+
+func shortReplica(id: string) string {
+    if id == "" { return "replica" }
+    parts := split(id, "-")
+    if parts.length > 2 {
+        return parts[parts.length - 2] + "-" + parts[parts.length - 1]
+    }
+    return id
+}
+
+func appendPerReplica(out: Json[], label: string, seriesList: Json[], unit: string) Json[] {
+    var res = out
+    for s in seriesList {
+        pts := extractPoints(s.rows("data"))
+        if pts.length == 0 { continue }
+        device := s.get("deviceId").kind() == "number" ? " GPU " + s.num("deviceId") : ""
+        var entry = Json {
+            label: label + " (" + shortReplica(s.text("replicaId")) + device + ")",
+            points: pts
+        }
+        if unit != "" { entry = entry.set("unit", jsonValue(unit)) }
+        res.push(entry)
+    }
+    return res
+}
+
+export func endpointMetricSeries(graphs: Json) Json[] {
+    var out: Json[] = []
+    if graphs.kind() != "object" { return out }
+
+    for s in graphs.get("responseStatusCodeGrouped").rows("series") {
+        pts := extractPoints(s.rows("data"))
+        if pts.length > 0 {
+            code := s.text("statusCode") != "" ? s.text("statusCode") : "?"
+            out.push(Json { label: "Requests (" + code + ")", unit: "requests", points: pts })
+        }
+    }
+    for s in graphs.get("responseElapsed").rows("series") {
+        pts := extractPoints(s.rows("data"))
+        if pts.length > 0 {
+            label := trim("Response time " + s.text("percentile"))
+            out.push(Json { label, unit: "ms", points: pts })
+        }
+    }
+    for s in graphs.get("pendingRequest").rows("series") {
+        pts := extractPoints(s.rows("data"))
+        if pts.length > 0 {
+            st := s.text("status") != "" ? s.text("status") : "all"
+            out.push(Json { label: "Pending requests (" + st + ")", unit: "requests", points: pts })
+        }
+    }
+    for s in graphs.get("replicasRunning").rows("series") {
+        pts := extractPoints(s.rows("data"))
+        if pts.length > 0 {
+            st := s.text("status") != "" ? s.text("status") : "running"
+            out.push(Json { label: "Replicas (" + st + ")", unit: "replicas", points: pts })
+        }
+    }
+    out = appendPerReplica(out, "CPU", graphs.get("hardwareCpu").rows("series"), "")
+    out = appendPerReplica(out, "Memory", graphs.get("hardwareMem").rows("series"), "")
+    out = appendPerReplica(out, "GPU", graphs.get("hardwareGpu").rows("series"), "")
+    out = appendPerReplica(out, "GPU memory", graphs.get("hardwareGpuMem").rows("series"), "")
+
+    inf := graphs.get("inference")
+    if inf.kind() == "object" {
+        out = appendPerReplica(out, "KV cache usage", inf.get("kvCache").rows("series"), "")
+        out = appendPerReplica(out, "Prefix cache hit ratio", inf.get("prefixCache").rows("series"), "")
+        out = appendPerReplica(out, "Time to first token", inf.get("ttft").rows("series"), "")
+        out = appendPerReplica(out, "Inter-token latency", inf.get("itl").rows("series"), "")
+        out = appendPerReplica(out, "Requests waiting", inf.get("requests").get("waiting").rows("series"), "requests")
+        out = appendPerReplica(out, "Requests running", inf.get("requests").get("running").rows("series"), "requests")
+    }
+    return out
+}

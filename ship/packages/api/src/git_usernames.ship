@@ -1,0 +1,132 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { Found, findRow } from "./found"
+import { connectNamespace } from "./git_workspaces"
+import { orNull } from "./inventory"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// Short usernames on the Git forge, which a person pays for once. The forge
+// holds the name while they pay; what they paid for is given to them here.
+
+// Their hold, while it lasts.
+export func liveHold(services: ApiServices, holdId: string, userId: string) Found {
+    return findRow(services.db, "SELECT * FROM git_username_holds WHERE id = $1 AND user_id = $2 AND expires_at > $3", [jsonValue(holdId), jsonValue(userId), jsonValue(isoFromMillis(currentMillis(services)))])
+}
+
+// Notes the payment page opened for a hold, which now lasts until `until`.
+export func keepHold(services: ApiServices, holdId: string, sessionId: string, until: number) string {
+    return findRow(services.db, "UPDATE git_username_holds SET stripe_checkout_session_id = $1, expires_at = $2 WHERE id = $3 RETURNING id", [jsonValue(sessionId), jsonValue(isoFromMillis(until)), jsonValue(holdId)]).problem
+}
+
+export func purchaseOf(services: ApiServices, sessionId: string) Found {
+    return findRow(services.db, "SELECT * FROM git_username_purchases WHERE stripe_checkout_session_id = $1", [jsonValue(sessionId)])
+}
+
+export func markRefunded(services: ApiServices, sessionId: string) string {
+    return findRow(services.db, "UPDATE git_username_purchases SET status = 'refunded', updated_at = $1 WHERE stripe_checkout_session_id = $2 AND status = 'refund_due' RETURNING id", [jsonValue(isoFromMillis(currentMillis(services))), jsonValue(sessionId)]).problem
+}
+
+export struct Payment {
+    userId: string
+    slug: string
+    holdId: string
+    sessionId: string
+    paymentIntent: string
+    amount: Json
+    currency: string
+}
+
+export struct Purchase {
+    // claimed, refund_due or refunded.
+    status: string
+    slug: string
+    // The organization the new name was connected to, or "".
+    connected: string
+    namespaceId: string
+    // Where on the forge they were, or "" when the hold is gone.
+    returnPath: string
+    problem: string
+}
+
+// Whether the name is free for them: nobody has it, is paying for it, or is
+// having it kept for them.
+func freeIn(batch: Batch, payment: Payment, now: Json) bool {
+    lower := jsonValue(toLower(payment.slug))
+    held := rowsIn(batch, "SELECT id FROM git_username_holds WHERE slug_lower = $1 AND user_id <> $2 AND expires_at > $3", [lower, jsonValue(payment.userId), now])
+    kept := rowsIn(batch, "SELECT id FROM git_username_reservations WHERE slug_lower = $1 AND applied_at IS NULL", [lower])
+    taken := rowsIn(batch, "SELECT id FROM git_namespaces WHERE slug_lower = $1", [lower])
+    return held.length == 0 && kept.length == 0 && taken.length == 0
+}
+
+// The id of the namespace that has the name now, or "" when it went to
+// somebody else first.
+func nameIn(batch: Batch, payment: Payment, user: Json, currentId: string, now: Json) string {
+    slug := jsonValue(payment.slug)
+    lower := jsonValue(toLower(payment.slug))
+    if currentId != "" {
+        renamed := rowsIn(batch, "UPDATE git_namespaces SET slug = $1, slug_lower = $2, renamed_at = $3, updated_at = $4 WHERE id = $5 RETURNING id", [slug, lower, now, now, jsonValue(currentId)])
+        return renamed.length > 0 ? renamed[0].text("id") : ""
+    }
+    added := rowsIn(
+        batch, "INSERT INTO git_namespaces (id, slug, slug_lower, kind, user_id, display_name, claimed_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING RETURNING id",
+        [jsonValue(uuid()), slug, lower, user.get("id"), orNull(user.text("display_name")), user.get("id"), now, now]
+    )
+    if added.length == 0 { return "" }
+    changeIn(
+        batch, "INSERT INTO git_users (user_id, onboarded_at, created_at, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT (user_id) DO UPDATE SET onboarded_at = excluded.onboarded_at, suggested_slug = NULL, updated_at = excluded.updated_at",
+        [user.get("id"), now, now, now]
+    )
+    return added[0].text("id")
+}
+
+// The payment went through: give them the name, once. The row for the payment
+// goes in first, so of several calls about one payment a single one does this
+// and the rest report what it did. A name that cannot be given is refund_due.
+export func completePurchase(services: ApiServices, payment: Payment) Purchase {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    who := jsonValue(payment.userId)
+    var out = Purchase { status: "", slug: payment.slug, connected: "", namespaceId: "", returnPath: "", problem: "" }
+    var workspace = ""
+    failed := together(services.db, (batch: Batch) => {
+        users := rowsIn(batch, "SELECT id, display_name FROM users WHERE id = $1", [who])
+        mine := rowsIn(batch, "SELECT id FROM git_namespaces WHERE user_id = $1", [who])
+        noted := rowsIn(
+            batch,
+            "INSERT INTO git_username_purchases (id, user_id, slug, kind, status, stripe_checkout_session_id, stripe_payment_intent_id, amount_paid_cents, currency, created_at, updated_at) VALUES ($1, $2, $3, $4, 'refund_due', $5, $6, $7, $8, $9, $10) ON CONFLICT (stripe_checkout_session_id) DO NOTHING RETURNING id",
+            [
+                jsonValue(uuid()), users.length > 0 ? who : jsonValue(null), jsonValue(payment.slug), jsonValue(mine.length > 0 ? "rename" : "claim"), jsonValue(payment.sessionId), orNull(payment.paymentIntent),
+                payment.amount.present() ? payment.amount : jsonValue(null), orNull(payment.currency), now, now
+            ]
+        )
+        if noted.length == 0 { return }
+        out.status = "refund_due"
+        for hold in rowsIn(batch, "SELECT workspace_organization_id, return_path FROM git_username_holds WHERE id = $1 AND user_id = $2", [jsonValue(payment.holdId), who]) {
+            out.returnPath = hold.text("return_path")
+            workspace = hold.text("workspace_organization_id")
+        }
+        if users.length == 0 || !freeIn(batch, payment, now) { return }
+        out.namespaceId = nameIn(batch, payment, users[0], mine.length > 0 ? mine[0].text("id") : "", now)
+        if out.namespaceId == "" { return }
+        changeIn(batch, "UPDATE git_username_purchases SET status = 'claimed', updated_at = $1 WHERE id = $2", [now, noted[0].get("id")])
+        changeIn(batch, "DELETE FROM git_username_holds WHERE user_id = $1", [who])
+        out.status = "claimed"
+        if mine.length > 0 { workspace = "" }
+    })
+    if failed != "" { return Purchase { status: "", slug: payment.slug, connected: "", namespaceId: "", returnPath: "", problem: failed } }
+    if out.status == "" {
+        // Settled already. Unread, it must not pass for a refund.
+        before := purchaseOf(services, payment.sessionId)
+        if before.problem != "" || !before.row.present() { return Purchase { status: "", slug: payment.slug, connected: "", namespaceId: "", returnPath: "", problem: before.problem != "" ? before.problem : "The purchase " + payment.sessionId + " could not be read back" } }
+        return Purchase { status: before.row.text("status"), slug: before.row.text("slug"), connected: "", namespaceId: "", returnPath: "", problem: "" }
+    }
+    if out.status == "claimed" && workspace != "" {
+        joined := connectNamespace(services, payment.userId, workspace)
+        if joined.done { out.connected = workspace }
+        out.problem = joined.problem
+    }
+    return out
+}

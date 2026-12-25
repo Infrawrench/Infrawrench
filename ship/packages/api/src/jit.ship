@@ -1,0 +1,281 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { floor, min, pow } from "std/math"
+import { now } from "std/time"
+import { eprintln } from "std/io"
+import { endsWith, len, substring } from "std/str"
+import { includes } from "std/collections"
+import { ClientReply, Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Principal } from "./types"
+import { findRow, rowsOrLog } from "./found"
+import { isoAt, recordAuditEvent } from "./auth"
+import { getDomainRecord } from "./store"
+import { accountPlugin, callEvenIfGone } from "./provider_call"
+import { Alert, appUrl, nobodyElse, routeAlert } from "./deliver"
+import { Event, publishEvent } from "./events"
+import { closeJit, tellRequester } from "./approvals"
+
+// The life of a temporary access grant at its provider.
+//
+// Each step claims the request's row before calling the provider, and records
+// what the provider said. An approval that could not be carried out is never
+// shown as active, and a revoke that failed is retried until it succeeds:
+// giving up would leave somebody with access that nobody approved.
+
+const REQUESTS = "jit_access_requests"
+const LEASE_SEC = 300
+const MAX_GRANT_ATTEMPTS = 3
+const MAX_REVOKE_WAIT_SEC = 3600
+
+func nowOf(services: ApiServices) number {
+    if services.nowSec != null {
+        clock := services.nowSec
+        return clock()
+    }
+    return floor(now() / 1000)
+}
+
+func request(services: ApiServices, orgId: string, id: string) Json {
+    return getDomainRecord(services.db, REQUESTS, orgId, id)
+}
+
+// Change a request if it is still as `where` says. False if it had moved on.
+func move(services: ApiServices, orgId: string, id: string, changes: string, where: string, params: Json[]) bool {
+    var all: Json[] = [jsonValue(orgId), jsonValue(id), jsonValue(isoAt(nowOf(services)))]
+    for param in params { all.push(param) }
+    return match sqlExec(services.db, "UPDATE jit_access_requests SET updated_at = $3, " + changes + " WHERE organization_id = $1 AND id = $2 AND " + where, all) {
+        ok(info) => info.num("rowCount") > 0,
+        err(e) => {
+            eprintln("Could not update access request " + id + ": " + e.message)
+            return false
+        },
+    }
+}
+
+func grantSpec(row: Json) Json {
+    return Json {
+        grantId: row.text("id"),
+        scopeId: row.text("scopeId"),
+        roleId: row.text("roleId"),
+        principal: Json {
+            id: row.text("principalId"),
+            name: row.text("principalName"),
+            kind: row.text("principalKind") == "group" ? "group" : "user"
+        },
+        expiresAt: row.text("grantExpiresAt"),
+        reason: row.text("reason"),
+        ref: row.get("grantRef")
+    }
+}
+
+// What a provider says about lending its roles, or null when it can't.
+export func jitSupport(services: ApiServices, pluginId: string) Json {
+    return match accountPlugin(services, pluginId) {
+        plugin: Plugin => plugin.manifest.get("jitAccess").kind() == "object" ? plugin.manifest.get("jitAccess") : jsonValue(null),
+        _ => jsonValue(null),
+    }
+}
+
+// Ask an account's provider. A grant outlives the account being disconnected
+// here, so that does not stop it from being taken back.
+export func askProvider(services: ApiServices, orgId: string, accountId: string, name: string, args: Json[]) ClientReply {
+    account := findRow(services.db, "SELECT plugin_id FROM accounts WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(accountId)]).row
+    if !account.present() { return ClientReply.Err("The account this grant was made through is no longer connected, so it cannot be changed from Infrawrench. Remove the access in the provider's console.", 502) }
+    if !jitSupport(services, account.text("plugin_id")).present() { return ClientReply.Err("This account's provider no longer supports just-in-time access.", 502) }
+    return callEvenIfGone(services, orgId, accountId, name, args)
+}
+
+func call(services: ApiServices, orgId: string, row: Json, name: string) ClientReply {
+    return askProvider(services, orgId, row.text("accountId"), name, [grantSpec(row)])
+}
+
+struct Held {
+    present: bool
+    problem: string
+}
+
+// Not every provider can say whether somebody holds a role.
+func heldAtProvider(services: ApiServices, orgId: string, row: Json) Held {
+    reply := call(services, orgId, row, "checkJitAccess")
+    if !replyOk(reply) { return Held { present: false, problem: endsWith(replyError(reply), " does not support this.") ? "" : replyError(reply) } }
+    held := replyJson(reply)
+    return Held { present: (held.kind() == "string" ? held.asText() : held.text("presence")) == "present", problem: "" }
+}
+
+func short(message: string) string {
+    return len(message) > 1000 ? substring(message, 0, 1000) : message
+}
+
+const TOLD = ["requested", "approved", "denied", "expired"]
+
+// Every change of a request passes here, so this is also where those who
+// subscribed to events hear of it.
+export func audit(services: ApiServices, orgId: string, actor: Principal, action: string, row: Json, more: Json) void {
+    recordAuditEvent(services, orgId, actor, "jit_access." + action, "jit-access-request", row.text("id"), Json {
+        requesterUserId: row.text("userId"),
+        accountId: row.text("accountId"),
+        pluginId: row.text("pluginId"),
+        scopeId: row.text("scopeId"),
+        roleId: row.text("roleId"),
+        principalId: row.text("principalId")
+    }.merge(actor.userId == "" ? Json { via: "the expiry sweep" } : Json {}).merge(more))
+    if !includes(TOLD, action) { return }
+    by := findRow(services.db, "SELECT COALESCE(display_name, email) AS name FROM users WHERE id = $1", [jsonValue(actor.userId)]).row
+    _queued := publishEvent(services, orgId, Event {
+        kind: "jit_access." + action, severity: action == "approved" ? "warning" : "info",
+        title: "Just-in-time access " + action + ": " + row.text("roleId") + " on " + row.text("scopeId"),
+        url: appUrl(services, "/org/" + orgId + "/jit-access"), accountId: row.text("accountId"), environment: "", key: "jit:" + row.text("id") + ":" + action,
+        data: Json {
+            requestId: row.text("id"), accountId: row.text("accountId"), pluginId: row.text("pluginId"), scopeId: row.text("scopeId"), roleId: row.text("roleId"), principalId: row.text("principalId"),
+            requesterUserId: row.get("userId"), actorName: by.text("name") != "" ? by.get("name") : jsonValue(null), durationMinutes: row.get("durationMinutes")
+        }
+    })
+}
+
+func nobodyAtAll() Principal {
+    return Principal { authenticated: false, kind: "system", userId: "", email: "", sessionId: "", orgId: "", role: "", permissions: [], apiKeyId: "", agentId: "", scopes: [], refreshedSessionCookie: "" }
+}
+
+// Carry an approved request, whose status is "granting", through to "active".
+export func grantAccess(services: ApiServices, orgId: string, id: string) Json {
+    var row = request(services, orgId, id)
+    if row.text("status") != "granting" { return row }
+    stamp := nowOf(services)
+    if row.text("grantedAt") == "" {
+        // Someone who already had this access keeps it when the grant ends.
+        checked := heldAtProvider(services, orgId, row)
+        if checked.problem != "" { return grantFailed(services, orgId, row, checked.problem) }
+        held := checked.present
+        ends := isoAt(stamp + row.num("durationMinutes") * 60)
+        status := held ? "active" : "granting"
+        if !move(services, orgId, id, "granted_at = $3, grant_expires_at = $4, preexisting = $5, status = $6, next_action_at = $7", "status = 'granting'", [
+            jsonValue(ends), jsonValue(held), jsonValue(status), jsonValue(held ? ends : isoAt(stamp + LEASE_SEC))
+        ]) { return request(services, orgId, id) }
+        row = request(services, orgId, id)
+        if held {
+            audit(services, orgId, nobodyAtAll(), "grant_preexisting", row, Json { grantExpiresAt: row.get("grantExpiresAt") })
+            return row
+        }
+    }
+    if row.text("grantExpiresAt") <= isoAt(stamp) { return revokeAccess(services, orgId, id, "expired", nobodyAtAll(), "", true, Json {}) }
+    reply := call(services, orgId, row, "grantJitAccess")
+    if replyOk(reply) {
+        ref := replyJson(reply).get("ref")
+        moved := move(services, orgId, id, "status = 'active', grant_ref = $4, grant_attempts = $5, next_action_at = grant_expires_at, last_error = NULL", "status = 'granting'", [
+            ref.present() ? jsonValue(ref.kind() == "string" ? ref.asText() : ref.encode()) : jsonValue(null), jsonValue(row.num("grantAttempts") + 1)
+        ])
+        row = request(services, orgId, id)
+        if moved { audit(services, orgId, nobodyAtAll(), "granted", row, Json { grantExpiresAt: row.get("grantExpiresAt") }) }
+        return row
+    }
+    return grantFailed(services, orgId, row, replyError(reply))
+}
+
+func grantFailed(services: ApiServices, orgId: string, row: Json, why: string) Json {
+    id := row.text("id")
+    stamp := nowOf(services)
+    attempts := row.num("grantAttempts") + 1
+    message := short(why)
+    eprintln("Access grant " + id + " failed, attempt " + attempts + ": " + message)
+    if attempts < MAX_GRANT_ATTEMPTS {
+        _again := move(services, orgId, id, "grant_attempts = $4, last_error = $5, next_action_at = $6", "status = 'granting'", [
+            jsonValue(attempts), jsonValue(message), jsonValue(isoAt(stamp + 60 * attempts))
+        ])
+        return request(services, orgId, id)
+    }
+    // A grant can fail half way, so what may be left behind is taken back.
+    if move(services, orgId, id, "grant_attempts = $4, last_error = $5, end_reason = 'grant_failed'", "status = 'granting'", [jsonValue(attempts), jsonValue(message)]) {
+        audit(services, orgId, nobodyAtAll(), "grant_failed", row, Json { error: message })
+    }
+    return revokeAccess(services, orgId, id, "grant_failed", nobodyAtAll(), "", true, Json {})
+}
+
+// End a grant at the provider. `holdsClaim` is for the caller that is granting
+// it: anyone else has to wait for that call to finish, or the access could
+// arrive after it was taken away.
+export func revokeAccess(services: ApiServices, orgId: string, id: string, reason: string, actor: Principal, actorName: string, holdsClaim: bool, more: Json) Json {
+    stamp := nowOf(services)
+    claimed := move(
+        services,
+        orgId,
+        id,
+        "status = 'revoking', next_action_at = $4, end_reason = COALESCE(end_reason, $5), ended_by_user_id = COALESCE(ended_by_user_id, $6), ended_by_name = COALESCE(ended_by_name, $7)",
+        "(status IN ('active', 'revoke_failed') OR (status IN ('revoking', 'granting') AND next_action_at <= $3)" + (holdsClaim ? " OR status = 'granting'" : "") + ")",
+        [
+            jsonValue(isoAt(stamp + LEASE_SEC)),
+            jsonValue(reason),
+            actor.userId != "" ? jsonValue(actor.userId) : jsonValue(null),
+            actorName != "" ? jsonValue(actorName) : jsonValue(null)
+        ]
+    )
+    row := request(services, orgId, id)
+    if !claimed { return row }
+    var failure = ""
+    if !row.flag("preexisting") {
+        reply := call(services, orgId, row, "revokeJitAccess")
+        if !replyOk(reply) {
+            failure = short(replyError(reply))
+        }
+        after := failure == "" ? heldAtProvider(services, orgId, row) : Held { present: false, problem: "" }
+        if after.problem != "" { failure = short(after.problem) }
+        if after.present {
+            failure = "The provider still reports the grant after it was revoked. Remove it in the provider's console; Infrawrench will keep retrying."
+        }
+    }
+    attempts := row.num("revokeAttempts") + 1
+    if failure == "" {
+        ended := row.text("endReason") == "grant_failed" ? "grant_failed" : "revoked"
+        _done := move(services, orgId, id, "status = $4, ended_at = $3, next_action_at = NULL" + (ended == "revoked" ? ", last_error = NULL" : ""), "status = 'revoking'", [jsonValue(ended)])
+        done := request(services, orgId, id)
+        if ended == "revoked" {
+            audit(services, orgId, actor, row.text("endReason") == "expired" ? "expired" : "revoked", done, more.merge(Json { preexisting: row.flag("preexisting"), revokeAttempts: attempts }))
+        }
+        return done
+    }
+    eprintln("ACCESS NOT REVOKED: request " + id + " in " + orgId + ", attempt " + attempts + ": " + failure)
+    wait := min(MAX_REVOKE_WAIT_SEC, 60 * pow(2, min(attempts - 1, 10)))
+    _later := move(services, orgId, id, "status = 'revoke_failed', revoke_attempts = $4, last_error = $5, next_action_at = $6", "status = 'revoking'", [
+        jsonValue(attempts), jsonValue(failure), jsonValue(isoAt(stamp + wait))
+    ])
+    failed := request(services, orgId, id)
+    audit(services, orgId, actor, "revoke_failed", failed, more.merge(Json { error: failure, attempt: attempts }))
+    // The first failure, then about once a day.
+    if attempts == 1 || attempts % 24 == 0 {
+        still := failed.text("principalName") + " still holds " + failed.text("roleName") + " on " + failed.text("scopeName")
+        account := failed.text("accountName") != "" ? failed.text("accountName") : failed.text("accountId")
+        _routed := routeAlert(services, Alert {
+            orgId, trigger: "postureAlerts", severity: "critical", title: "Just-in-time access could not be revoked",
+            body: still + " (" + account + ") after the window ended. Infrawrench will keep retrying. Last error: " + failure,
+            context: "", url: appUrl(services, "/org/" + orgId + "/jit-access"), pushData: Json { type: "posture_alert", orgId }, facts: Json { key: "jit:" + id, pushBody: still + "." }
+        }, nobodyElse(), "", false)
+    }
+    return failed
+}
+
+// One pass over the requests that are due: undecided ones time out, unfinished
+// grants and failed revokes are tried again, and ended ones are revoked.
+export func sweepAccess(services: ApiServices) number {
+    stamp := nowOf(services)
+    rows := rowsOrLog(services.db, "Could not read the access requests that are due", "SELECT id, organization_id, status FROM jit_access_requests WHERE (status IN ('granting', 'active', 'revoking', 'revoke_failed') AND next_action_at <= $1) OR (status = 'pending' AND request_expires_at <= $1) ORDER BY next_action_at LIMIT 50", [jsonValue(isoAt(stamp))])
+    nobody := nobodyAtAll()
+    for due in rows {
+        orgId := due.text("organization_id")
+        id := due.text("id")
+        status := due.text("status")
+        if status == "pending" {
+            if move(services, orgId, id, "status = 'timed_out', ended_at = $3, next_action_at = NULL", "status = 'pending'", []) {
+                ended := request(services, orgId, id)
+                audit(services, orgId, nobody, "timed_out", ended, Json {})
+                closeJit(services, orgId, ended, "expired", "")
+                tellRequester(services, orgId, ended, "timed out")
+            }
+        } else if status == "granting" {
+            if move(services, orgId, id, "next_action_at = $4", "status = 'granting' AND next_action_at <= $3", [jsonValue(isoAt(stamp + LEASE_SEC))]) {
+                _granted := grantAccess(services, orgId, id)
+            }
+        } else {
+            _revoked := revokeAccess(services, orgId, id, "expired", nobody, "", false, Json {})
+        }
+    }
+    return rows.length
+}

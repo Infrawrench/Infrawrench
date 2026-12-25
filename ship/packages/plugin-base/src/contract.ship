@@ -1,0 +1,90 @@
+import { testPattern } from "std/regex"
+import { findUnsafeSvgConstructs } from "./svg_safety"
+
+export func validateManifest(manifest: Json) Json {
+    var errors: string[] = []
+    if manifest.kind() != "object" {
+        errors.push("manifest must be an object")
+        return Json { success: false, errors }
+    }
+    id := manifest.text("id")
+    if id == "" || !testPattern("^[a-z][a-z0-9-]*$", "", id) {
+        errors.push("id must be lowercase kebab-case")
+    }
+    if manifest.text("displayName") == "" {
+        errors.push("displayName must be non-empty")
+    }
+    logo := manifest.text("logoSvg")
+    svgIssues := findUnsafeSvgConstructs(logo)
+    for issue in svgIssues {
+        errors.push("logoSvg is not inert: " + issue)
+    }
+    if manifest.get("egressHosts").kind() != "array" {
+        errors.push("egressHosts must be an array")
+    }
+    if manifest.get("credentialFields").kind() != "array" {
+        errors.push("credentialFields must be an array")
+    } else {
+        for field in manifest.rows("credentialFields") {
+            if field.get("key").kind() != "string" || field.get("label").kind() != "string" || field.get("sensitive").kind() != "boolean" {
+                errors.push("credentialField requires key, label, and boolean sensitive")
+            }
+        }
+    }
+    return Json { success: errors.length == 0, errors }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func accepts_valid_manifest() {
+        manifest := Json {
+            id: "my-cloud",
+            displayName: "My Cloud",
+            logoSvg: "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>",
+            egressHosts: ["api.example.com"],
+            credentialFields: [
+                Json { key: "apiKey", label: "API Key", sensitive: true }
+            ]
+        }
+        result := validateManifest(manifest)
+        assert(result.flag("success"), "valid manifest should succeed")
+        assertEq(result.rows("errors").length, 0)
+    }
+
+    [test]
+    func rejects_invalid_id_empty_display_name_and_unsafe_svg() {
+        manifest := Json {
+            id: "Bad_Id",
+            displayName: "",
+            logoSvg: "<svg><foreignObject/></svg>",
+            egressHosts: [],
+            credentialFields: []
+        }
+        result := validateManifest(manifest)
+        assert(!result.flag("success"), "invalid manifest should fail")
+        assert(result.rows("errors").length >= 3, "expected at least 3 validation errors")
+    }
+
+    [test]
+    func validates_manifest_shape_and_credential_fields() {
+        nonObject := validateManifest(jsonValue("not-an-object"))
+        assert(!nonObject.flag("success"), "non-object manifest should fail")
+        assertEq(nonObject.rows("errors").length, 1)
+
+        badCreds := validateManifest(Json {
+            id: "valid-id",
+            displayName: "Valid",
+            logoSvg: "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>",
+            egressHosts: "not-an-array",
+            credentialFields: [
+                Json { key: "token", label: "Token", sensitive: "yes" }
+            ]
+        })
+        assert(!badCreds.flag("success"), "invalid egressHosts and credentialField should fail")
+        assertEq(badCreds.rows("errors").length, 2)
+    }
+}

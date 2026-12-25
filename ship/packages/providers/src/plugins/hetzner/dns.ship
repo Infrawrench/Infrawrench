@@ -1,0 +1,342 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, split, join, toLower, stripSuffix } from "std/str"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { hetznerGet, hetznerGetAll, hetznerPost, hetznerDelete, trailingId, parseNum } from "./api"
+
+export func dnsRecordTypes() string[] {
+    return [
+        "A", "AAAA", "CAA", "CNAME", "DS", "HINFO", "HTTPS",
+        "MX", "NS", "PTR", "RP", "SRV", "SVCB", "TLSA", "TXT"
+    ]
+}
+
+export func mapZone(z: Json, accountId: string) Json {
+    authNs := z.get("authoritative_nameservers")
+    var nsList: string[] = []
+    if authNs.kind() == "object" {
+        for ns in authNs.rows("assigned") { nsList.push(ns.asText()) }
+    }
+    nameservers := join(nsList, ", ")
+    created := z.text("created") != "" ? z.text("created") : isoFromMillis(now())
+    id := z.text("id")
+    prot := z.get("protection")
+    ttlVal := z.get("ttl").kind() == "number" ? z.num("ttl") : 3600
+    mode := z.text("mode") != "" ? z.text("mode") : "primary"
+    return Json {
+        id: accountId + ":dns-zone:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "dns-zone",
+        accountId,
+        displayName: z.text("name"),
+        fields: Json {
+            name: z.text("name"),
+            mode,
+            ttl: ttlVal,
+            status: z.text("status"),
+            recordCount: z.num("record_count"),
+            registrar: z.text("registrar"),
+            delegationStatus: authNs.kind() == "object" ? authNs.text("delegation_status") : "",
+            nameservers,
+            deleteProtection: prot.kind() == "object" ? prot.flag("delete") : false
+        },
+        resolvedOutputs: Json { nameservers, zoneId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+export func mapRrset(r: Json, zone: Json, accountId: string) Json {
+    zoneId := zone.text("id")
+    rName := r.text("name")
+    rType := r.text("type")
+    extId := zoneId + "/" + rName + "/" + rType
+    zoneName := zone.text("name")
+    fqdn := rName == "@" ? zoneName : rName + "." + zoneName
+    nowIso := isoFromMillis(now())
+    var vals: string[] = []
+    for rec in r.rows("records") { vals.push(rec.text("value")) }
+    prot := r.get("protection")
+    var fields = Json {
+        name: rName,
+        "type": rType,
+        content: join(vals, ", "),
+        zoneName,
+        zoneId,
+        changeProtection: prot.kind() == "object" ? prot.flag("change") : false
+    }
+    if r.get("ttl").present() && r.get("ttl").kind() == "number" {
+        fields = fields.set("ttl", r.get("ttl"))
+    } else {
+        fields = fields.set("ttl", jsonValue(""))
+    }
+    created := zone.text("created") != "" ? zone.text("created") : nowIso
+    return Json {
+        id: accountId + ":dns-record:" + extId,
+        pluginId: "hetzner",
+        resourceTypeId: "dns-record",
+        accountId,
+        displayName: rType + " " + fqdn,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: accountId + ":dns-zone:" + zoneId,
+        createdAt: created,
+        updatedAt: nowIso
+    }
+}
+
+export func parseRecordValues(input: string) string[] {
+    var out: string[] = []
+    var current = ""
+    var quoted = false
+    for ch in split(input, "") {
+        if ch == "\"" { quoted = !quoted }
+        if !quoted && (ch == "," || ch == "\n") {
+            t := trim(current)
+            if t != "" { out.push(t) }
+            current = ""
+            continue
+        }
+        current = current + ch
+    }
+    last := trim(current)
+    if last != "" { out.push(last) }
+    return out
+}
+
+export func listZones(cloudCfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := hetznerGetAll(cloudCfg, http, "/zones", "zones", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for z in res.rows("items") { out.push(mapZone(z, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func listRrsets(cloudCfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := hetznerGetAll(cloudCfg, http, "/zones", "zones", Json {})
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zone in zRes.rows("items") {
+        rRes := hetznerGetAll(cloudCfg, http, "/zones/" + pathEncode(zone.text("id")) + "/rrsets", "rrsets", Json {})
+        if !rRes.flag("ok") { return rRes }
+        for r in rRes.rows("items") {
+            if r.text("type") != "SOA" {
+                out.push(mapRrset(r, zone, accountId))
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func zoneCreateConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Domain",
+                kind: "text",
+                required: true,
+                placeholder: "example.com",
+                description: "The apex domain, lowercase, without a trailing dot"
+            },
+            Json {
+                key: "ttl",
+                label: "Default TTL",
+                kind: "number",
+                required: false,
+                defaultValue: "3600",
+                minValue: 60,
+                description: "Seconds"
+            }
+        ]
+    }
+}
+
+export func recordCreateConfig(cloudCfg: Json, http: HttpHostServices, parentResourceId: string) Json {
+    var fields: Json[] = []
+    if parentResourceId == "" {
+        zRes := hetznerGetAll(cloudCfg, http, "/zones", "zones", Json { mode: "primary" })
+        if !zRes.flag("ok") { return zRes }
+        var opts: Json[] = []
+        for z in zRes.rows("items") {
+            opts.push(Json { id: z.text("id"), label: z.text("name") })
+        }
+        var zField = Json {
+            key: "zoneId",
+            label: "Zone",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 { zField = zField.set("defaultValue", jsonValue(opts[0].text("id"))) }
+        fields.push(zField)
+    }
+    var typeOpts: Json[] = []
+    for t in dnsRecordTypes() { typeOpts.push(Json { id: t, label: t }) }
+    fields.push(Json {
+        key: "type",
+        label: "Record Type",
+        kind: "select",
+        required: true,
+        options: typeOpts,
+        defaultValue: "A"
+    })
+    fields.push(Json {
+        key: "name",
+        label: "Name",
+        kind: "text",
+        required: true,
+        defaultValue: "@",
+        description: "Relative to the zone, e.g. www; @ for the zone apex"
+    })
+    fields.push(Json {
+        key: "content",
+        label: "Values",
+        kind: "string-list",
+        required: true,
+        description: "One value per row, e.g. 203.0.113.1, or \"10 mail.example.com.\" for MX. Quote TXT values"
+    })
+    fields.push(Json {
+        key: "ttl",
+        label: "TTL",
+        kind: "number",
+        required: false,
+        minValue: 60,
+        description: "Seconds. Leave empty to use the zone's default TTL"
+    })
+    return Json { ok: true, config: Json { fields } }
+}
+
+export func createZone(cloudCfg: Json, http: HttpHostServices, accountId: string, fields: Json) Json {
+    var body = Json {
+        name: stripSuffix(toLower(trim(fields.text("name"))), "."),
+        mode: "primary"
+    }
+    ttlParsed := parseNum(fields.text("ttl"))
+    if ttlParsed.kind() == "number" && ttlParsed.asNum() > 0 {
+        body = body.set("ttl", ttlParsed)
+    }
+    res := hetznerPost(cloudCfg, http, "/zones", Json {}, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, resource: mapZone(res.get("body").get("zone"), accountId) }
+}
+
+export func createRrset(cloudCfg: Json, http: HttpHostServices, accountId: string, fields: Json, parentResourceId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : (parentResourceId != "" ? trailingId(parentResourceId) : "")
+    if zoneId == "" {
+        return Json { ok: false, error: "Hetzner plugin: a zone is required to create a DNS record" }
+    }
+    values := parseRecordValues(fields.text("content"))
+    if values.length == 0 {
+        return Json { ok: false, error: "Hetzner plugin: a DNS record needs at least one value" }
+    }
+    var records: Json[] = []
+    for v in values { records.push(Json { value: v }) }
+    rawName := fields.text("name") != "" ? fields.text("name") : "@"
+    rType := fields.text("type") != "" ? fields.text("type") : "A"
+    var body = Json {
+        name: toLower(trim(rawName)),
+        "type": rType,
+        records
+    }
+    ttlParsed := parseNum(fields.text("ttl"))
+    if ttlParsed.kind() == "number" && ttlParsed.asNum() > 0 {
+        body = body.set("ttl", ttlParsed)
+    }
+    zonePath := "/zones/" + pathEncode(zoneId)
+    zRes := hetznerGet(cloudCfg, http, zonePath, Json {})
+    if !zRes.flag("ok") { return zRes }
+    cRes := hetznerPost(cloudCfg, http, zonePath + "/rrsets", Json {}, body)
+    if !cRes.flag("ok") { return cRes }
+    return Json { ok: true, resource: mapRrset(cRes.get("body").get("rrset"), zRes.get("body").get("zone"), accountId) }
+}
+
+func rrsetAddress(resourceId: string) Json {
+    colonParts := split(resourceId, ":")
+    var rest: string[] = []
+    var i = 2
+    for i < colonParts.length {
+        rest.push(colonParts[i])
+        i = i + 1
+    }
+    extId := colonParts.length > 2 ? join(rest, ":") : resourceId
+    parts := split(extId, "/")
+    if parts.length < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+        return Json { ok: false, error: "Cannot parse DNS record ID \"" + resourceId + "\"" }
+    }
+    zEnc := pathEncode(parts[0])
+    return Json {
+        ok: true,
+        zoneId: zEnc,
+        path: "/zones/" + zEnc + "/rrsets/" + pathEncode(parts[1]) + "/" + pathEncode(parts[2])
+    }
+}
+
+export func deleteRrset(cloudCfg: Json, http: HttpHostServices, resourceId: string) Json {
+    addr := rrsetAddress(resourceId)
+    if !addr.flag("ok") { return addr }
+    return hetznerDelete(cloudCfg, http, addr.text("path"), Json {})
+}
+
+export func deleteZone(cloudCfg: Json, http: HttpHostServices, resourceId: string) Json {
+    id := trailingId(resourceId)
+    if id == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    return hetznerDelete(cloudCfg, http, "/zones/" + pathEncode(id), Json {})
+}
+
+export func updateZone(cloudCfg: Json, http: HttpHostServices, resourceId: string, accountId: string, fields: Json) Json {
+    id := trailingId(resourceId)
+    if id == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    zEnc := pathEncode(id)
+    if fields.get("ttl").exists() && fields.text("ttl") != "" {
+        ttlParsed := parseNum(fields.text("ttl"))
+        if ttlParsed.kind() == "number" {
+            tRes := hetznerPost(cloudCfg, http, "/zones/" + zEnc + "/actions/change_ttl", Json {}, Json { ttl: ttlParsed.asNum() })
+            if !tRes.flag("ok") { return tRes }
+        }
+    }
+    zRes := hetznerGet(cloudCfg, http, "/zones/" + zEnc, Json {})
+    if !zRes.flag("ok") { return zRes }
+    return Json { ok: true, resource: mapZone(zRes.get("body").get("zone"), accountId) }
+}
+
+export func updateRrset(cloudCfg: Json, http: HttpHostServices, resourceId: string, accountId: string, fields: Json) Json {
+    addr := rrsetAddress(resourceId)
+    if !addr.flag("ok") { return addr }
+    zoneId := addr.text("zoneId")
+    path := addr.text("path")
+    var failures: string[] = []
+
+    if fields.get("content").exists() {
+        values := parseRecordValues(fields.text("content"))
+        if values.length == 0 {
+            failures.push("a DNS record needs at least one value")
+        } else {
+            var records: Json[] = []
+            for v in values { records.push(Json { value: v }) }
+            sRes := hetznerPost(cloudCfg, http, path + "/actions/set_records", Json {}, Json { records })
+            if !sRes.flag("ok") { failures.push("set records failed: " + sRes.text("error")) }
+        }
+    }
+
+    if fields.get("ttl").exists() {
+        ttlVal := fields.text("ttl") == "" ? jsonValue(null) : parseNum(fields.text("ttl"))
+        tRes := hetznerPost(cloudCfg, http, path + "/actions/change_ttl", Json {}, Json { ttl: ttlVal })
+        if !tRes.flag("ok") { failures.push("change TTL failed: " + tRes.text("error")) }
+    }
+
+    if failures.length > 0 {
+        return Json { ok: false, error: "Hetzner DNS record update: " + join(failures, "; ") }
+    }
+
+    zRes := hetznerGet(cloudCfg, http, "/zones/" + zoneId, Json {})
+    if !zRes.flag("ok") { return zRes }
+    rRes := hetznerGet(cloudCfg, http, path, Json {})
+    if !rRes.flag("ok") { return rRes }
+    return Json { ok: true, resource: mapRrset(rRes.get("body").get("rrset"), zRes.get("body").get("zone"), accountId) }
+}

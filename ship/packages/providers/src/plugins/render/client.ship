@@ -1,0 +1,1855 @@
+import { jsonValue } from "std/json"
+import { trim, split, replace, startsWith, endsWith, contains, indexOf, len, substring, stripPrefix } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    renderGet,
+    renderPost,
+    renderPut,
+    renderPatch,
+    renderDelete,
+    listOwners,
+    listServices,
+    listProjects,
+    listEnvironments,
+    listDisks,
+    listPostgres,
+    listKeyValues,
+    listBlueprints,
+    listEnvVars,
+    listCustomDomains,
+    listEnvGroups,
+    listEnvGroupChoices,
+    listRecentDeploys,
+    listRecentJobs
+} from "./api"
+import {
+    serviceSizes,
+    postgresPlans,
+    postgresVersions,
+    keyValuePlans,
+    regionOptions,
+    evictionPolicies
+} from "./catalog"
+import {
+    externalOf,
+    isStatus,
+    parseFormArg,
+    parseScopedId,
+    strVal
+} from "./kit"
+import { logFilters, fetchRenderLogs } from "./logs"
+import {
+    mapBlueprint,
+    mapCustomDomain,
+    mapDeploy,
+    mapDisk,
+    mapEnvGroup,
+    mapEnvGroupVar,
+    mapEnvironment,
+    mapEnvVar,
+    mapJob,
+    mapKeyValue,
+    mapMaintenance,
+    mapPostgres,
+    mapProject,
+    mapService,
+    mapWorkspace,
+    parseIpAllowList
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    fetchRenderMetrics,
+    metricSpecsFor
+} from "./metrics"
+import {
+    enrichEvents,
+    enrichInstances,
+    enrichUsers,
+    enrichRecovery,
+    enrichExports,
+    enrichSnapshots,
+    enrichSecretFiles,
+    enrichSyncs,
+    enrichMembers,
+    enrichServices,
+    renderRenderDetail,
+    renderRenderSidebarItem
+} from "./render"
+
+func listTtlMs() number { return 30000 }
+func deploysPerService() number { return 10 }
+func jobsPerService() number { return 20 }
+func maxFanoutParents() number { return 60 }
+
+func isRuntimeType(svcType: string) bool {
+    return includes(["web_service", "private_service", "background_worker"], svcType)
+}
+
+func isDomainType(svcType: string) bool {
+    return includes(["web_service", "static_site"], svcType)
+}
+
+func isInt(n: number) bool {
+    return finite(n) && floor(n) == n
+}
+
+func fanOutWindow(parents: Json[], parentType: string, accountId: string) Json[] {
+    if parents.length <= maxFanoutParents() { return parents }
+    ordered := sorted(parents, (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+    minute := floor(now() / 60000)
+    prod := minute * 0.61803398875
+    frac := prod - floor(prod)
+    start := floor(frac * ordered.length)
+    var rotated: Json[] = []
+    var i = start
+    for i < ordered.length {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        rotated.push(ordered[j])
+        j = j + 1
+    }
+    var unreadIds: string[] = []
+    var k = maxFanoutParents()
+    for k < rotated.length {
+        unreadIds.push(accountId + ":" + parentType + ":" + rotated[k].text("id"))
+        k = k + 1
+    }
+    tracked := reportUnreadListPart(Json { parentResourceIds: unreadIds })
+    if !tracked { return parents }
+    var head: Json[] = []
+    var m = 0
+    for m < maxFanoutParents() && m < rotated.length {
+        head.push(rotated[m])
+        m = m + 1
+    }
+    return head
+}
+
+func autoDeployOptions() Json[] {
+    return [
+        Json { id: "commit", label: "On every commit" },
+        Json { id: "checksPass", label: "After CI checks pass" },
+        Json { id: "off", label: "Off" }
+    ]
+}
+
+func serviceCreateFields() Json[] {
+    runtimeTypes := ["web_service", "private_service", "background_worker", "cron_job"]
+    gitRuntime := Json { fieldKey: "runtime", fieldValuesNot: ["image"] }
+    return [
+        Json {
+            key: "type",
+            label: "Service Type",
+            kind: "select",
+            required: true,
+            defaultValue: "web_service",
+            options: [
+                Json { id: "web_service", label: "Web service" },
+                Json { id: "private_service", label: "Private service" },
+                Json { id: "background_worker", label: "Background worker" },
+                Json { id: "cron_job", label: "Cron job" },
+                Json { id: "static_site", label: "Static site" }
+            ]
+        },
+        Json { key: "name", label: "Name", kind: "text", required: true },
+        Json {
+            key: "runtime",
+            label: "Runtime",
+            kind: "select",
+            required: true,
+            defaultValue: "node",
+            showWhen: Json { fieldKey: "type", fieldValues: runtimeTypes },
+            options: [
+                Json { id: "node", label: "Node" },
+                Json { id: "python", label: "Python" },
+                Json { id: "ruby", label: "Ruby" },
+                Json { id: "go", label: "Go" },
+                Json { id: "rust", label: "Rust" },
+                Json { id: "elixir", label: "Elixir" },
+                Json { id: "docker", label: "Docker (build a Dockerfile)" },
+                Json { id: "image", label: "Prebuilt image" }
+            ]
+        },
+        Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            defaultValue: "oregon",
+            regions: regionOptions(),
+            showWhen: Json { fieldKey: "type", fieldValues: runtimeTypes }
+        },
+        Json {
+            key: "plan",
+            label: "Instance Type",
+            kind: "size-picker",
+            required: true,
+            defaultValue: "0.5c-512mb",
+            sizes: serviceSizes(),
+            showWhen: Json { fieldKey: "type", fieldValues: runtimeTypes }
+        },
+        Json {
+            key: "repo",
+            label: "Git Repository URL",
+            kind: "text",
+            required: false,
+            placeholder: "https://github.com/acme/api",
+            description: "The repository must be reachable by the Git provider connected to Render.",
+            showWhen: gitRuntime
+        },
+        Json { key: "branch", label: "Branch", kind: "text", required: false, placeholder: "main", showWhen: gitRuntime },
+        Json { key: "rootDir", label: "Root Directory", kind: "text", required: false, showWhen: gitRuntime },
+        Json {
+            key: "imageUrl",
+            label: "Image",
+            kind: "text",
+            required: false,
+            placeholder: "docker.io/acme/api:latest",
+            showWhen: Json { fieldKey: "runtime", fieldValue: "image" }
+        },
+        Json {
+            key: "buildCommand",
+            label: "Build Command",
+            kind: "text",
+            required: false,
+            placeholder: "npm ci && npm run build",
+            showWhen: Json { fieldKey: "runtime", fieldValuesNot: ["docker", "image"] }
+        },
+        Json {
+            key: "startCommand",
+            label: "Start Command",
+            kind: "text",
+            required: false,
+            placeholder: "npm start",
+            description: "For Docker and image services, overrides the image's command.",
+            showWhen: Json { fieldKey: "type", fieldValues: runtimeTypes }
+        },
+        Json {
+            key: "publishPath",
+            label: "Publish Directory",
+            kind: "text",
+            required: false,
+            placeholder: "dist",
+            showWhen: Json { fieldKey: "type", fieldValue: "static_site" }
+        },
+        Json {
+            key: "schedule",
+            label: "Schedule (cron, UTC)",
+            kind: "text",
+            required: false,
+            placeholder: "0 * * * *",
+            showWhen: Json { fieldKey: "type", fieldValue: "cron_job" }
+        },
+        Json {
+            key: "healthCheckPath",
+            label: "Health Check Path",
+            kind: "text",
+            required: false,
+            placeholder: "/healthz",
+            showWhen: Json { fieldKey: "type", fieldValue: "web_service" }
+        },
+        Json {
+            key: "autoDeploy",
+            label: "Auto-Deploy",
+            kind: "select",
+            required: false,
+            defaultValue: "commit",
+            options: autoDeployOptions(),
+            showWhen: gitRuntime
+        }
+    ]
+}
+
+export func buildServiceCreateBody(fields: Json, ownerId: string) Json {
+    svcType := strVal(fields.get("type")) != "" ? strVal(fields.get("type")) : "web_service"
+    name := strVal(fields.get("name"))
+    if name == "" { return Json { ok: false, error: "Render plugin: enter a name" } }
+    runtime := svcType == "static_site" ? "" : (strVal(fields.get("runtime")) != "" ? strVal(fields.get("runtime")) : "node")
+    var body = Json { "type": svcType, name, ownerId }
+    if runtime == "image" {
+        imagePath := strVal(fields.get("imageUrl"))
+        if imagePath == "" { return Json { ok: false, error: "Render plugin: enter the image to deploy" } }
+        body = body.set("image", Json { ownerId, imagePath })
+    } else {
+        repo := strVal(fields.get("repo"))
+        if repo == "" { return Json { ok: false, error: "Render plugin: enter the Git repository URL" } }
+        body = body.set("repo", jsonValue(repo))
+        if strVal(fields.get("branch")) != "" { body = body.set("branch", jsonValue(strVal(fields.get("branch")))) }
+        if strVal(fields.get("rootDir")) != "" { body = body.set("rootDir", jsonValue(strVal(fields.get("rootDir")))) }
+        if strVal(fields.get("autoDeploy")) != "" { body = body.set("autoDeployTrigger", jsonValue(strVal(fields.get("autoDeploy")))) }
+    }
+    if strVal(fields.get("environmentId")) != "" {
+        body = body.set("environmentId", jsonValue(strVal(fields.get("environmentId"))))
+    }
+    if svcType == "static_site" {
+        var sd = Json { publishPath: strVal(fields.get("publishPath")) != "" ? strVal(fields.get("publishPath")) : "public" }
+        if strVal(fields.get("buildCommand")) != "" { sd = sd.set("buildCommand", jsonValue(strVal(fields.get("buildCommand")))) }
+        body = body.set("serviceDetails", sd)
+        return Json { ok: true, body }
+    }
+    startCmd := strVal(fields.get("startCommand"))
+    buildCmd := strVal(fields.get("buildCommand"))
+    var details = Json {
+        runtime,
+        plan: strVal(fields.get("plan")) != "" ? strVal(fields.get("plan")) : "0.5c-512mb",
+        region: strVal(fields.get("region")) != "" ? strVal(fields.get("region")) : "oregon"
+    }
+    if runtime == "docker" || runtime == "image" {
+        if startCmd != "" {
+            details = details.set("envSpecificDetails", Json { dockerCommand: startCmd })
+        }
+    } else {
+        if startCmd == "" { return Json { ok: false, error: "Render plugin: enter a start command" } }
+        details = details.set("envSpecificDetails", Json { buildCommand: buildCmd, startCommand: startCmd })
+    }
+    if svcType == "cron_job" {
+        sched := strVal(fields.get("schedule"))
+        if sched == "" { return Json { ok: false, error: "Render plugin: enter a cron schedule" } }
+        details = details.set("schedule", jsonValue(sched))
+        body = body.set("serviceDetails", details)
+        return Json { ok: true, body }
+    }
+    if svcType == "web_service" && strVal(fields.get("healthCheckPath")) != "" {
+        details = details.set("healthCheckPath", jsonValue(strVal(fields.get("healthCheckPath"))))
+    }
+    body = body.set("serviceDetails", details)
+    return Json { ok: true, body }
+}
+
+export func buildServicePatch(current: Json, fields: Json) Json {
+    var body = Json {}
+    var details = Json {}
+    has := (k: string) => fields.get(k).exists() && fields.get(k).kind() != "null"
+
+    if has("name") && strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+    if has("branch") && strVal(fields.get("branch")) != "" { body = body.set("branch", jsonValue(strVal(fields.get("branch")))) }
+    if has("rootDir") { body = body.set("rootDir", jsonValue(strVal(fields.get("rootDir")))) }
+    if has("autoDeploy") && strVal(fields.get("autoDeploy")) != "" {
+        body = body.set("autoDeployTrigger", jsonValue(strVal(fields.get("autoDeploy"))))
+    }
+
+    curType := current.text("type")
+    isStatic := curType == "static_site"
+    sd := current.get("serviceDetails")
+    runtime := sd.kind() == "object" ? (sd.text("runtime") != "" ? sd.text("runtime") : sd.text("env")) : ""
+    isDocker := runtime == "docker" || runtime == "image"
+
+    if has("plan") && strVal(fields.get("plan")) != "" && !isStatic {
+        details = details.set("plan", jsonValue(strVal(fields.get("plan"))))
+    }
+    if has("preDeployCommand") && !isStatic && curType != "cron_job" {
+        details = details.set("preDeployCommand", jsonValue(strVal(fields.get("preDeployCommand"))))
+    }
+    if has("healthCheckPath") && curType == "web_service" {
+        details = details.set("healthCheckPath", jsonValue(strVal(fields.get("healthCheckPath"))))
+    }
+    if has("schedule") && curType == "cron_job" && strVal(fields.get("schedule")) != "" {
+        details = details.set("schedule", jsonValue(strVal(fields.get("schedule"))))
+    }
+    if has("maxShutdownDelaySeconds") && !isStatic && curType != "cron_job" && fields.text("maxShutdownDelaySeconds") != "" {
+        n := parseNumber(fields.text("maxShutdownDelaySeconds"))
+        if finite(n) { details = details.set("maxShutdownDelaySeconds", jsonValue(n)) }
+    }
+    if has("previews") && strVal(fields.get("previews")) != "" && curType != "cron_job" {
+        details = details.set("previews", Json { generation: strVal(fields.get("previews")) })
+    }
+    if isStatic {
+        if has("buildCommand") { details = details.set("buildCommand", jsonValue(strVal(fields.get("buildCommand")))) }
+        if has("publishPath") { details = details.set("publishPath", jsonValue(strVal(fields.get("publishPath")))) }
+    } else if has("buildCommand") || has("startCommand") {
+        env := sd.kind() == "object" ? sd.get("envSpecificDetails") : Json {}
+        if isDocker {
+            cmd := has("startCommand") ? strVal(fields.get("startCommand")) : (env.kind() == "object" ? env.text("dockerCommand") : "")
+            details = details.set("envSpecificDetails", Json { dockerCommand: cmd })
+        } else {
+            bCmd := has("buildCommand") ? strVal(fields.get("buildCommand")) : (env.kind() == "object" ? env.text("buildCommand") : "")
+            sCmd := has("startCommand") ? strVal(fields.get("startCommand")) : (env.kind() == "object" ? env.text("startCommand") : "")
+            details = details.set("envSpecificDetails", Json { buildCommand: bCmd, startCommand: sCmd })
+        }
+    }
+    if details.keys().length > 0 {
+        body = body.set("serviceDetails", details)
+    }
+    return body
+}
+
+export func parseDotenv(raw: string) Json[] {
+    var out: Json[] = []
+    for line in split(raw, "\n") {
+        trimmed := trim(line)
+        if trimmed == "" || startsWith(trimmed, "#") { continue }
+        eq := indexOf(trimmed, "=")
+        if eq <= 0 { continue }
+        var value = trim(substring(trimmed, eq + 1, len(trimmed)))
+        if len(value) >= 2 && (
+            (startsWith(value, "\"") && endsWith(value, "\"")) ||
+            (startsWith(value, "'") && endsWith(value, "'"))
+        ) {
+            value = substring(value, 1, len(value) - 1)
+        }
+        var key = trim(substring(trimmed, 0, eq))
+        if testPattern("^export\\s+", "", key) {
+            key = trim(stripPrefix(key, "export"))
+        }
+        out.push(Json { key, value })
+    }
+    return out
+}
+
+export func listRenderCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "workspaceId" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    apiKey := strVal(credentials.get("apiKey"))
+    if apiKey == "" {
+        return ClientReply.Err("Enter a Render API key first.", 0)
+    }
+    http := httpOf(services)
+    ctx := Json { apiKey, caCert: credentials.text("caCert") }
+    res := listOwners(ctx, http)
+    if !res.flag("ok") {
+        if isStatus(res, [401, 403]) {
+            return ClientReply.Err("Render rejected the API key.", res.num("status"))
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+    var opts: Json[] = []
+    for o in res.rows("items") {
+        oid := o.text("id")
+        label := o.text("name") != "" ? o.text("name") : (o.text("email") != "" ? o.text("email") : oid)
+        kindLabel := o.text("type") == "team" ? "Team" : "Personal"
+        opts.push(Json {
+            id: oid,
+            label,
+            description: kindLabel + " · " + oid
+        })
+    }
+    return ClientReply.Ok(jsonValue(opts))
+}
+
+export func createRenderClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := strVal(credentials.get("apiKey"))
+    if apiKey == "" { return null }
+    workspaceId := strVal(credentials.get("workspaceId"))
+    http := httpOf(services)
+    ctx := Json { apiKey, caCert: credentials.text("caCert") }
+    cache := dict<Json>()
+
+    ownerQuery := () => workspaceId != "" ? Json { ownerId: [workspaceId] } : Json {}
+
+    loadOwnersCached := () => {
+        if cache.has("owners") {
+            hit := cache.getOr("owners", Json {})
+            if now() - hit.num("at") < listTtlMs() {
+                return Json { ok: true, items: hit.get("items") }
+            }
+        }
+        res := listOwners(ctx, http)
+        if !res.flag("ok") { return res }
+        var items = res.rows("items")
+        if workspaceId != "" {
+            var filtered: Json[] = []
+            for o in items {
+                if o.text("id") == workspaceId { filtered.push(o) }
+            }
+            items = filtered
+        }
+        cache.put("owners", Json { at: now(), items })
+        return Json { ok: true, items }
+    }
+
+    loadServicesCached := () => {
+        if cache.has("services") {
+            hit := cache.getOr("services", Json {})
+            if now() - hit.num("at") < listTtlMs() {
+                return Json { ok: true, items: hit.get("items") }
+            }
+        }
+        res := listServices(ctx, http, ownerQuery())
+        if !res.flag("ok") { return res }
+        cache.put("services", Json { at: now(), items: res.get("items") })
+        return res
+    }
+
+    invalidateServices := () => {
+        cache.remove("services")
+    }
+
+    serviceById := (id: string) => {
+        sRes := loadServicesCached()
+        if sRes.flag("ok") {
+            for s in sRes.rows("items") {
+                if s.text("id") == id { return Json { ok: true, service: s } }
+            }
+        }
+        gRes := renderGet(ctx, http, "/services/" + pathEncode(id), Json {})
+        if !gRes.flag("ok") { return gRes }
+        return Json { ok: true, service: gRes.get("body") }
+    }
+
+    loadEnvironments := (accountId: string) => {
+        pRes := listProjects(ctx, http, ownerQuery())
+        if !pRes.flag("ok") { return pRes }
+        allProjects := pRes.rows("items")
+        projects := accountId != "" ? fanOutWindow(allProjects, "project", accountId) : allProjects
+        var out: Json[] = []
+        for p in projects {
+            eRes := listEnvironments(ctx, http, p.text("id"))
+            if !eRes.flag("ok") { return eRes }
+            for env in eRes.rows("items") {
+                out.push(Json { env, projectName: p.text("name") })
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    perService := (accountId: string, kind: string) => {
+        sRes := loadServicesCached()
+        if !sRes.flag("ok") { return sRes }
+        var filtered: Json[] = []
+        for s in sRes.rows("items") {
+            if kind == "custom-domain" && !isDomainType(s.text("type")) { continue }
+            if kind == "job" && s.text("type") == "static_site" { continue }
+            filtered.push(s)
+        }
+        svcs := fanOutWindow(filtered, "service", accountId)
+        var out: Json[] = []
+        for s in svcs {
+            sid := s.text("id")
+            if kind == "deploy" {
+                subRes := listRecentDeploys(ctx, http, sid, deploysPerService())
+                if !subRes.flag("ok") {
+                    if isStatus(subRes, [403, 404]) { continue }
+                    return subRes
+                }
+                for d in subRes.rows("items") { out.push(mapDeploy(d, s, accountId)) }
+            } else if kind == "env-var" {
+                subRes := listEnvVars(ctx, http, sid)
+                if !subRes.flag("ok") {
+                    if isStatus(subRes, [403, 404]) { continue }
+                    return subRes
+                }
+                for v in subRes.rows("items") { out.push(mapEnvVar(v, s, accountId)) }
+            } else if kind == "custom-domain" {
+                subRes := listCustomDomains(ctx, http, sid)
+                if !subRes.flag("ok") {
+                    if isStatus(subRes, [403, 404]) { continue }
+                    return subRes
+                }
+                for c in subRes.rows("items") { out.push(mapCustomDomain(c, s, accountId)) }
+            } else if kind == "job" {
+                subRes := listRecentJobs(ctx, http, sid, jobsPerService())
+                if !subRes.flag("ok") {
+                    if isStatus(subRes, [403, 404]) { continue }
+                    return subRes
+                }
+                for j in subRes.rows("items") { out.push(mapJob(j, s, accountId)) }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "workspace" {
+            res := loadOwnersCached()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for o in res.rows("items") { out.push(mapWorkspace(o, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "service" {
+            res := loadServicesCached()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapService(s, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "deploy" || typeId == "env-var" || typeId == "custom-domain" || typeId == "job" {
+            return perService(accountId, typeId)
+        }
+        if typeId == "disk" {
+            dRes := listDisks(ctx, http, ownerQuery())
+            if !dRes.flag("ok") { return dRes }
+            sRes := loadServicesCached()
+            if !sRes.flag("ok") && sRes.flag("incomplete") { return sRes }
+            names := dict<string>()
+            if sRes.flag("ok") {
+                for s in sRes.rows("items") { names.put(s.text("id"), s.text("name")) }
+            }
+            var out: Json[] = []
+            for d in dRes.rows("items") { out.push(mapDisk(d, names, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "postgres" {
+            q := ownerQuery().set("includeReplicas", jsonValue(true))
+            pRes := listPostgres(ctx, http, q)
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapPostgres(p, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "key-value" {
+            kRes := listKeyValues(ctx, http, ownerQuery())
+            if !kRes.flag("ok") { return kRes }
+            var out: Json[] = []
+            for k in kRes.rows("items") { out.push(mapKeyValue(k, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "env-group" {
+            gRes := listEnvGroups(ctx, http, ownerQuery())
+            if !gRes.flag("ok") { return gRes }
+            var out: Json[] = []
+            for g in gRes.rows("items") { out.push(mapEnvGroup(g, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "env-group-var" {
+            gRes := listEnvGroups(ctx, http, ownerQuery())
+            if !gRes.flag("ok") { return gRes }
+            groups := fanOutWindow(gRes.rows("items"), "env-group", accountId)
+            var out: Json[] = []
+            for g in groups {
+                fullRes := renderGet(ctx, http, "/env-groups/" + pathEncode(g.text("id")), Json {})
+                if !fullRes.flag("ok") { return fullRes }
+                checked := requireListPage(fullRes.get("body"), "Render", "/env-groups/{envGroupId}", "envVars")
+                if !checked.flag("ok") {
+                    return Json { ok: false, error: checked.text("error"), incomplete: true }
+                }
+                for v in checked.rows("items") {
+                    out.push(mapEnvGroupVar(v, g, accountId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project" {
+            pRes := listProjects(ctx, http, ownerQuery())
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapProject(p, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "environment" {
+            eRes := loadEnvironments(accountId)
+            if !eRes.flag("ok") { return eRes }
+            var out: Json[] = []
+            for item in eRes.rows("items") {
+                out.push(mapEnvironment(item.get("env"), item.text("projectName"), accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "blueprint" {
+            bRes := listBlueprints(ctx, http, ownerQuery())
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("items") { out.push(mapBlueprint(b, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "maintenance" {
+            mRes := renderGet(ctx, http, "/maintenance", ownerQuery())
+            if !mRes.flag("ok") { return mRes }
+            checked := requireListPage(mRes.get("body"), "Render", "/maintenance", "")
+            if !checked.flag("ok") {
+                return Json { ok: false, error: checked.text("error"), incomplete: true }
+            }
+            names := dict<string>()
+            sRes := loadServicesCached()
+            if !sRes.flag("ok") && sRes.flag("incomplete") { return sRes }
+            if sRes.flag("ok") { for r in sRes.rows("items") { names.put(r.text("id"), r.text("name")) } }
+            pRes := listPostgres(ctx, http, ownerQuery())
+            if !pRes.flag("ok") && pRes.flag("incomplete") { return pRes }
+            if pRes.flag("ok") { for r in pRes.rows("items") { names.put(r.text("id"), r.text("name")) } }
+            kRes := listKeyValues(ctx, http, ownerQuery())
+            if !kRes.flag("ok") && kRes.flag("incomplete") { return kRes }
+            if kRes.flag("ok") { for r in kRes.rows("items") { names.put(r.text("id"), r.text("name")) } }
+            var out: Json[] = []
+            for m in checked.rows("items") { out.push(mapMaintenance(m, names, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Render plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "service" {
+            res := renderGet(ctx, http, "/services/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapService(res.get("body"), accountId) }
+        }
+        if typeId == "deploy" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return sc }
+            dRes := renderGet(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/deploys/" + pathEncode(sc.text("id")), Json {})
+            if !dRes.flag("ok") { return dRes }
+            sRes := serviceById(sc.text("scope"))
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, resource: mapDeploy(dRes.get("body"), sRes.get("service"), accountId) }
+        }
+        if typeId == "custom-domain" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return sc }
+            cRes := renderGet(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/custom-domains/" + pathEncode(sc.text("id")), Json {})
+            if !cRes.flag("ok") { return cRes }
+            sRes := serviceById(sc.text("scope"))
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, resource: mapCustomDomain(cRes.get("body"), sRes.get("service"), accountId) }
+        }
+        if typeId == "job" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return sc }
+            jRes := renderGet(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/jobs/" + pathEncode(sc.text("id")), Json {})
+            if !jRes.flag("ok") { return jRes }
+            sRes := serviceById(sc.text("scope"))
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, resource: mapJob(jRes.get("body"), sRes.get("service"), accountId) }
+        }
+        if typeId == "env-var" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return sc }
+            vRes := renderGet(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")), Json {})
+            if !vRes.flag("ok") { return vRes }
+            sRes := serviceById(sc.text("scope"))
+            if !sRes.flag("ok") { return sRes }
+            vObj := vRes.get("body").kind() == "object" ? vRes.get("body") : Json { key: sc.text("id"), value: "" }
+            return Json { ok: true, resource: mapEnvVar(vObj, sRes.get("service"), accountId) }
+        }
+        if typeId == "env-group-var" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return sc }
+            gRes := renderGet(ctx, http, "/env-groups/" + pathEncode(sc.text("scope")), Json {})
+            if !gRes.flag("ok") { return gRes }
+            grp := gRes.get("body")
+            for v in grp.rows("envVars") {
+                if v.text("key") == sc.text("id") {
+                    return Json { ok: true, resource: mapEnvGroupVar(v, grp, accountId) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Render plugin: variable " + sc.text("id") + " not found" }
+        }
+        if typeId == "disk" {
+            dRes := renderGet(ctx, http, "/disks/" + pathEncode(id), Json {})
+            if !dRes.flag("ok") { return dRes }
+            disk := dRes.get("body")
+            names := dict<string>()
+            if disk.text("serviceId") != "" {
+                sRes := serviceById(disk.text("serviceId"))
+                if sRes.flag("ok") {
+                    names.put(sRes.get("service").text("id"), sRes.get("service").text("name"))
+                }
+            }
+            return Json { ok: true, resource: mapDisk(disk, names, accountId) }
+        }
+        if typeId == "postgres" {
+            res := renderGet(ctx, http, "/postgres/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapPostgres(res.get("body"), accountId) }
+        }
+        if typeId == "key-value" {
+            res := renderGet(ctx, http, "/key-value/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapKeyValue(res.get("body"), accountId) }
+        }
+        if typeId == "env-group" {
+            res := renderGet(ctx, http, "/env-groups/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapEnvGroup(res.get("body"), accountId) }
+        }
+        if typeId == "project" {
+            res := renderGet(ctx, http, "/projects/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapProject(res.get("body"), accountId) }
+        }
+        if typeId == "environment" {
+            eRes := renderGet(ctx, http, "/environments/" + pathEncode(id), Json {})
+            if !eRes.flag("ok") { return eRes }
+            env := eRes.get("body")
+            pName := ""
+            if env.text("projectId") != "" {
+                pRes := renderGet(ctx, http, "/projects/" + pathEncode(env.text("projectId")), Json {})
+                if pRes.flag("ok") { pName = pRes.get("body").text("name") }
+            }
+            return Json { ok: true, resource: mapEnvironment(env, pName, accountId) }
+        }
+        if typeId == "blueprint" {
+            res := renderGet(ctx, http, "/blueprints/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapBlueprint(res.get("body"), accountId) }
+        }
+        listed := listResourcesImpl(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        for r in listed.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Render plugin: " + typeId + " " + id + " not found" }
+    }
+
+    workspaceField := () => {
+        var empty: Json[] = []
+        if workspaceId != "" { return empty }
+        oRes := loadOwnersCached()
+        if !oRes.flag("ok") { return empty }
+        owners := oRes.rows("items")
+        if owners.length == 1 { return empty }
+        var opts: Json[] = []
+        for o in owners {
+            oid := o.text("id")
+            label := o.text("name") != "" ? o.text("name") : (o.text("email") != "" ? o.text("email") : oid)
+            opts.push(Json { id: oid, label })
+        }
+        var fDef = Json { key: "ownerId", label: "Workspace", kind: "select", required: true, options: opts }
+        if owners.length > 0 { fDef = fDef.set("defaultValue", jsonValue(owners[0].text("id"))) }
+        return [fDef]
+    }
+
+    resolveOwner := (fields: Json) => {
+        if workspaceId != "" { return Json { ok: true, ownerId: workspaceId } }
+        picked := strVal(fields.get("ownerId"))
+        if picked != "" { return Json { ok: true, ownerId: picked } }
+        oRes := loadOwnersCached()
+        if !oRes.flag("ok") { return oRes }
+        owners := oRes.rows("items")
+        if owners.length == 1 { return Json { ok: true, ownerId: owners[0].text("id") } }
+        return Json { ok: false, error: "Render plugin: choose a workspace" }
+    }
+
+    environmentField := () => {
+        var empty: Json[] = []
+        eRes := loadEnvironments("")
+        if !eRes.flag("ok") { return empty }
+        envs := eRes.rows("items")
+        if envs.length == 0 { return empty }
+        var opts: Json[] = [Json { id: "", label: "None" }]
+        for item in envs {
+            env := item.get("env")
+            opts.push(Json { id: env.text("id"), label: item.text("projectName") + " / " + env.text("name") })
+        }
+        return [Json {
+            key: "environmentId",
+            label: "Project Environment",
+            kind: "select",
+            required: false,
+            options: opts,
+            defaultValue: ""
+        }]
+    }
+
+    servicePicker := (parentResourceId: string, matches: (s: Json) => bool, label: string) => {
+        var empty: Json[] = []
+        if contains(parentResourceId, ":service:") { return empty }
+        sRes := loadServicesCached()
+        var opts: Json[] = []
+        if sRes.flag("ok") {
+            for s in sRes.rows("items") {
+                if !matches(s) { continue }
+                opts.push(Json {
+                    id: s.text("id"),
+                    label: s.text("name"),
+                    description: replace(s.text("type"), "_", " ")
+                })
+            }
+        }
+        var fDef = Json { key: "serviceId", label, kind: "select", required: true, options: opts }
+        if opts.length > 0 { fDef = fDef.set("defaultValue", jsonValue(opts[0].text("id"))) }
+        return [fDef]
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalOf(resourceId)
+
+        if typeId == "postgres" {
+            cRes := renderGet(ctx, http, "/postgres/" + pathEncode(id) + "/connection-info", Json {})
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            c := cRes.get("body")
+            if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(c.text("externalConnectionString"))) }
+            if outputKey == "internalConnectionString" { return ClientReply.Ok(jsonValue(c.text("internalConnectionString"))) }
+            if outputKey == "poolConnectionString" {
+                extPool := c.text("externalConnectionPoolString")
+                return ClientReply.Ok(jsonValue(extPool != "" ? extPool : c.text("internalConnectionPoolString")))
+            }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue(c.text("password"))) }
+            if outputKey == "psqlCommand" { return ClientReply.Ok(jsonValue(c.text("psqlCommand"))) }
+        }
+        if typeId == "key-value" {
+            cRes := renderGet(ctx, http, "/key-value/" + pathEncode(id) + "/connection-info", Json {})
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            c := cRes.get("body")
+            if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(c.text("externalConnectionString"))) }
+            if outputKey == "internalConnectionString" { return ClientReply.Ok(jsonValue(c.text("internalConnectionString"))) }
+            if outputKey == "cliCommand" { return ClientReply.Ok(jsonValue(c.text("cliCommand"))) }
+        }
+        if typeId == "env-var" && outputKey == "value" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            vRes := renderGet(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")), Json {})
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            return ClientReply.Ok(jsonValue(vRes.get("body").text("value")))
+        }
+        if typeId == "env-group-var" && outputKey == "value" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            vRes := renderGet(ctx, http, "/env-groups/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")), Json {})
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            return ClientReply.Ok(jsonValue(vRes.get("body").text("value")))
+        }
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        if r.get("resolvedOutputs").get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(r.get("resolvedOutputs").text(outputKey)))
+        }
+        return ClientReply.Ok(jsonValue(r.get("fields").text(outputKey)))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+        rtId := resource.text("resourceTypeId")
+        var flds = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+
+        if rtId == "service" {
+            evRes := renderGet(ctx, http, "/services/" + pathEncode(id) + "/events", Json {
+                limit: 20,
+                startTime: isoFromMillis(now() - 7 * 86400000)
+            })
+            if evRes.flag("ok") && evRes.get("body").kind() == "array" {
+                var evs: Json[] = []
+                for row in evRes.get("body").list() {
+                    evs.push(row.get("event").present() ? row.get("event") : row)
+                }
+                flds = flds.set(enrichEvents(), jsonValue(jsonValue(evs).encode()))
+            }
+            if isRuntimeType(flds.text("serviceType")) {
+                instRes := renderGet(ctx, http, "/services/" + pathEncode(id) + "/instances", Json {})
+                if instRes.flag("ok") && instRes.get("body").present() {
+                    flds = flds.set(enrichInstances(), jsonValue(instRes.get("body").encode()))
+                }
+            }
+        } else if rtId == "postgres" {
+            uRes := renderGet(ctx, http, "/postgres/" + pathEncode(id) + "/credentials", Json {})
+            if uRes.flag("ok") && uRes.get("body").present() {
+                flds = flds.set(enrichUsers(), jsonValue(uRes.get("body").encode()))
+            }
+            rRes := renderGet(ctx, http, "/postgres/" + pathEncode(id) + "/recovery", Json {})
+            if rRes.flag("ok") && rRes.get("body").present() {
+                flds = flds.set(enrichRecovery(), jsonValue(rRes.get("body").encode()))
+            }
+            eRes := renderGet(ctx, http, "/postgres/" + pathEncode(id) + "/export", Json {})
+            if eRes.flag("ok") && eRes.get("body").present() {
+                flds = flds.set(enrichExports(), jsonValue(eRes.get("body").encode()))
+            }
+        } else if rtId == "disk" {
+            sRes := renderGet(ctx, http, "/disks/" + pathEncode(id) + "/snapshots", Json {})
+            if sRes.flag("ok") && sRes.get("body").present() {
+                flds = flds.set(enrichSnapshots(), jsonValue(sRes.get("body").encode()))
+            }
+        } else if rtId == "env-group" {
+            gRes := renderGet(ctx, http, "/env-groups/" + pathEncode(id), Json {})
+            if gRes.flag("ok") && gRes.get("body").kind() == "object" {
+                var sfNames: string[] = []
+                for sf in gRes.get("body").rows("secretFiles") { sfNames.push(sf.text("name")) }
+                flds = flds.set(enrichSecretFiles(), jsonValue(jsonValue(sfNames).encode()))
+            }
+            sRes := loadServicesCached()
+            if sRes.flag("ok") {
+                var svcList: Json[] = []
+                for s in sRes.rows("items") { svcList.push(Json { id: s.text("id"), name: s.text("name") }) }
+                flds = flds.set(enrichServices(), jsonValue(jsonValue(svcList).encode()))
+            }
+        } else if rtId == "blueprint" {
+            syRes := renderGet(ctx, http, "/blueprints/" + pathEncode(id) + "/syncs", Json { limit: 10 })
+            if syRes.flag("ok") && syRes.get("body").kind() == "array" {
+                var syncs: Json[] = []
+                for row in syRes.get("body").list() {
+                    syncs.push(row.get("sync").present() ? row.get("sync") : row)
+                }
+                flds = flds.set(enrichSyncs(), jsonValue(jsonValue(syncs).encode()))
+            }
+        } else if rtId == "workspace" {
+            mRes := renderGet(ctx, http, "/owners/" + pathEncode(id) + "/members", Json {})
+            if mRes.flag("ok") && mRes.get("body").present() {
+                flds = flds.set(enrichMembers(), jsonValue(mRes.get("body").encode()))
+            }
+        } else {
+            return ClientReply.Ok(resource)
+        }
+        return ClientReply.Ok(resource.set("fields", flds))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderRenderDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderRenderSidebarItem(resource)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "service" {
+            var fields: Json[] = []
+            for f in workspaceField() { fields.push(f) }
+            for f in serviceCreateFields() { fields.push(f) }
+            for f in environmentField() { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "env-var" {
+            var fields: Json[] = []
+            for f in servicePicker(parentResourceId, (s: Json) => true, "Service") { fields.push(f) }
+            fields.push(Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "DATABASE_URL" })
+            fields.push(Json { key: "value", label: "Value", kind: "password", required: false, description: "Leave blank and pick Generate to have Render create a random value." })
+            fields.push(Json {
+                key: "generate",
+                label: "Generate a random value",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "No, use the value above" },
+                    Json { id: "true", label: "Yes" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "custom-domain" {
+            var fields: Json[] = []
+            for f in servicePicker(parentResourceId, (s: Json) => isDomainType(s.text("type")), "Service") { fields.push(f) }
+            fields.push(Json {
+                key: "name",
+                label: "Domain",
+                kind: "text",
+                required: true,
+                placeholder: "app.example.com",
+                description: "Point a CNAME (or ALIAS/A record for an apex) at the service, then verify it."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "job" {
+            var fields: Json[] = []
+            for f in servicePicker(parentResourceId, (s: Json) => s.text("type") != "static_site", "Service") { fields.push(f) }
+            fields.push(Json { key: "startCommand", label: "Command", kind: "text", required: true, placeholder: "npm run migrate" })
+            var planOpts: Json[] = [Json { id: "", label: "Same as the service" }]
+            for sz in serviceSizes() {
+                if sz.text("id") != "free" {
+                    planOpts.push(Json { id: sz.text("id"), label: sz.text("label") })
+                }
+            }
+            fields.push(Json {
+                key: "planId",
+                label: "Instance Type",
+                kind: "select",
+                required: false,
+                description: "Defaults to the service's own instance type.",
+                defaultValue: "",
+                options: planOpts
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "disk" {
+            var fields: Json[] = []
+            for f in servicePicker("", (s: Json) => {
+                sd := s.get("serviceDetails")
+                hasDisk := sd.kind() == "object" && sd.get("disk").kind() == "object" && sd.get("disk").present()
+                return isRuntimeType(s.text("type")) && !hasDisk
+            }, "Attach To") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "data" })
+            fields.push(Json { key: "sizeGB", label: "Size (GB)", kind: "number", required: true, minValue: 1, defaultValue: "10" })
+            fields.push(Json { key: "mountPath", label: "Mount Path", kind: "text", required: true, placeholder: "/var/data" })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "postgres" {
+            var fields: Json[] = []
+            for f in workspaceField() { fields.push(f) }
+            var verOpts: Json[] = []
+            for v in postgresVersions() { verOpts.push(Json { id: v, label: v }) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "plan", label: "Instance Type", kind: "select", required: true, defaultValue: "basic_256mb", options: postgresPlans() })
+            fields.push(Json { key: "region", label: "Region", kind: "region-picker", required: true, defaultValue: "oregon", regions: regionOptions() })
+            fields.push(Json { key: "version", label: "Postgres Version", kind: "select", required: true, defaultValue: "17", options: verOpts })
+            fields.push(Json { key: "databaseName", label: "Database Name", kind: "text", required: false })
+            fields.push(Json { key: "databaseUser", label: "User", kind: "text", required: false })
+            fields.push(Json { key: "diskSizeGB", label: "Storage (GB)", kind: "number", required: false, minValue: 1, description: "Paid instance types only. Storage can grow later but not shrink." })
+            fields.push(Json {
+                key: "enableHighAvailability",
+                label: "High Availability",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "Off" },
+                    Json { id: "true", label: "On (Pro and Accelerated types)" }
+                ]
+            })
+            fields.push(Json {
+                key: "allowedCidrs",
+                label: "Allowed Sources",
+                kind: "text",
+                required: false,
+                placeholder: "203.0.113.4/32, 198.51.100.0/24",
+                description: "CIDR blocks that may connect from outside Render. Leave blank for private network only."
+            })
+            for f in environmentField() { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "key-value" {
+            var fields: Json[] = []
+            for f in workspaceField() { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "plan", label: "Instance Type", kind: "select", required: true, defaultValue: "starter", options: keyValuePlans() })
+            fields.push(Json { key: "region", label: "Region", kind: "region-picker", required: true, defaultValue: "oregon", regions: regionOptions() })
+            fields.push(Json { key: "maxmemoryPolicy", label: "Eviction Policy", kind: "select", required: false, defaultValue: "allkeys_lru", options: evictionPolicies() })
+            fields.push(Json {
+                key: "persistenceMode",
+                label: "Persistence",
+                kind: "select",
+                required: false,
+                defaultValue: "",
+                options: [
+                    Json { id: "", label: "Default for the instance type" },
+                    Json { id: "journal_snapshot", label: "Journal and snapshots" },
+                    Json { id: "snapshot", label: "Snapshots only" },
+                    Json { id: "off", label: "Off" }
+                ]
+            })
+            fields.push(Json {
+                key: "allowedCidrs",
+                label: "Allowed Sources",
+                kind: "text",
+                required: false,
+                placeholder: "203.0.113.4/32",
+                description: "CIDR blocks that may connect from outside Render. Leave blank for private network only."
+            })
+            for f in environmentField() { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "env-group" {
+            var fields: Json[] = []
+            for f in workspaceField() { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json {
+                key: "variables",
+                label: "Variables",
+                kind: "text",
+                multiline: true,
+                required: false,
+                placeholder: "KEY=value",
+                description: "One KEY=value per line."
+            })
+            for f in environmentField() { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "env-group-var" {
+            var fields: Json[] = []
+            if !contains(parentResourceId, ":env-group:") {
+                gRes := listEnvGroupChoices(ctx, http, ownerQuery())
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                groups := gRes.rows("items")
+                var opts: Json[] = []
+                for g in groups { opts.push(Json { id: g.text("id"), label: g.text("name") }) }
+                var gField = Json { key: "envGroupId", label: "Environment Group", kind: "select", required: true, options: opts }
+                if groups.length > 0 { gField = gField.set("defaultValue", jsonValue(groups[0].text("id"))) }
+                fields.push(gField)
+            }
+            fields.push(Json { key: "key", label: "Key", kind: "text", required: true })
+            fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "project" {
+            var fields: Json[] = []
+            for f in workspaceField() { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "environments", label: "Environments", kind: "string-list", required: true, defaultValue: "production", addLabel: "Add environment" })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "environment" {
+            var fields: Json[] = []
+            if !contains(parentResourceId, ":project:") {
+                pRes := listProjects(ctx, http, ownerQuery())
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projects := pRes.rows("items")
+                var opts: Json[] = []
+                for p in projects { opts.push(Json { id: p.text("id"), label: p.text("name") }) }
+                var pField = Json { key: "projectId", label: "Project", kind: "select", required: true, options: opts }
+                if projects.length > 0 { pField = pField.set("defaultValue", jsonValue(projects[0].text("id"))) }
+                fields.push(pField)
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "staging" })
+            fields.push(Json {
+                key: "protectedStatus",
+                label: "Protection",
+                kind: "select",
+                required: false,
+                defaultValue: "unprotected",
+                options: [
+                    Json { id: "unprotected", label: "Unprotected" },
+                    Json { id: "protected", label: "Protected (admins only for destructive changes)" }
+                ]
+            })
+            fields.push(Json {
+                key: "networkIsolationEnabled",
+                label: "Network Isolation",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [Json { id: "false", label: "Off" }, Json { id: "true", label: "On" }]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        return ClientReply.Err("Render plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+        parent := parentResourceId != "" ? externalOf(parentResourceId) : ""
+        serviceId := strVal(fields.get("serviceId")) != "" ? strVal(fields.get("serviceId")) :
+            (contains(parentResourceId, ":service:") ? parent : "")
+
+        if typeId == "service" {
+            ownRes := resolveOwner(fields)
+            if !ownRes.flag("ok") { return ClientReply.Err(ownRes.text("error"), ownRes.num("status")) }
+            built := buildServiceCreateBody(fields, ownRes.text("ownerId"))
+            if !built.flag("ok") { return ClientReply.Err(built.text("error"), 0) }
+            cRes := renderPost(ctx, http, "/services", built.get("body"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            invalidateServices()
+            svcObj := cRes.get("body").get("service").present() ? cRes.get("body").get("service") : cRes.get("body")
+            return ClientReply.Ok(mapService(svcObj, accountId))
+        }
+        if typeId == "env-var" {
+            if serviceId == "" { return ClientReply.Err("Render plugin: choose a service", 0) }
+            key := strVal(fields.get("key"))
+            if key == "" { return ClientReply.Err("Render plugin: enter a key", 0) }
+            body := fields.text("generate") == "true" ? Json { generateValue: true } : Json { value: fields.text("value") }
+            pRes := renderPut(ctx, http, "/services/" + pathEncode(serviceId) + "/env-vars/" + pathEncode(key), body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            sRes := serviceById(serviceId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            return ClientReply.Ok(mapEnvVar(Json { key, value: "" }, sRes.get("service"), accountId))
+        }
+        if typeId == "custom-domain" {
+            if serviceId == "" { return ClientReply.Err("Render plugin: choose a service", 0) }
+            domName := strVal(fields.get("name"))
+            cRes := renderPost(ctx, http, "/services/" + pathEncode(serviceId) + "/custom-domains", Json { name: domName })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            rows := cRes.get("body").list()
+            var created = jsonValue(null)
+            for c in rows {
+                if c.text("name") == domName { created = c }
+            }
+            if !created.present() && rows.length > 0 { created = rows[0] }
+            if !created.present() { return ClientReply.Err("Render plugin: Render did not return the new domain", 0) }
+            sRes := serviceById(serviceId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            return ClientReply.Ok(mapCustomDomain(created, sRes.get("service"), accountId))
+        }
+        if typeId == "job" {
+            if serviceId == "" { return ClientReply.Err("Render plugin: choose a service", 0) }
+            var body = Json { startCommand: strVal(fields.get("startCommand")) }
+            if strVal(fields.get("planId")) != "" { body = body.set("planId", jsonValue(strVal(fields.get("planId")))) }
+            jRes := renderPost(ctx, http, "/services/" + pathEncode(serviceId) + "/jobs", body)
+            if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), jRes.num("status")) }
+            sRes := serviceById(serviceId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            return ClientReply.Ok(mapJob(jRes.get("body"), sRes.get("service"), accountId))
+        }
+        if typeId == "disk" {
+            if serviceId == "" { return ClientReply.Err("Render plugin: choose a service", 0) }
+            szNum := parseNumber(fields.text("sizeGB"))
+            dRes := renderPost(ctx, http, "/disks", Json {
+                name: strVal(fields.get("name")),
+                sizeGB: finite(szNum) ? szNum : 10,
+                mountPath: strVal(fields.get("mountPath")),
+                serviceId
+            })
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            names := dict<string>()
+            sRes := serviceById(serviceId)
+            if sRes.flag("ok") { names.put(sRes.get("service").text("id"), sRes.get("service").text("name")) }
+            return ClientReply.Ok(mapDisk(dRes.get("body"), names, accountId))
+        }
+        if typeId == "postgres" {
+            ownRes := resolveOwner(fields)
+            if !ownRes.flag("ok") { return ClientReply.Err(ownRes.text("error"), ownRes.num("status")) }
+            var body = Json {
+                name: strVal(fields.get("name")),
+                ownerId: ownRes.text("ownerId"),
+                plan: strVal(fields.get("plan")) != "" ? strVal(fields.get("plan")) : "basic_256mb",
+                region: strVal(fields.get("region")) != "" ? strVal(fields.get("region")) : "oregon",
+                version: strVal(fields.get("version")) != "" ? strVal(fields.get("version")) : "17"
+            }
+            if strVal(fields.get("databaseName")) != "" { body = body.set("databaseName", jsonValue(strVal(fields.get("databaseName")))) }
+            if strVal(fields.get("databaseUser")) != "" { body = body.set("databaseUser", jsonValue(strVal(fields.get("databaseUser")))) }
+            if strVal(fields.get("diskSizeGB")) != "" {
+                dn := parseNumber(strVal(fields.get("diskSizeGB")))
+                if finite(dn) { body = body.set("diskSizeGB", jsonValue(dn)) }
+            }
+            if fields.text("enableHighAvailability") == "true" { body = body.set("enableHighAvailability", jsonValue(true)) }
+            if strVal(fields.get("allowedCidrs")) != "" {
+                body = body.set("ipAllowList", jsonValue(parseIpAllowList(fields.text("allowedCidrs"))))
+            }
+            if strVal(fields.get("environmentId")) != "" { body = body.set("environmentId", jsonValue(strVal(fields.get("environmentId")))) }
+            pRes := renderPost(ctx, http, "/postgres", body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapPostgres(pRes.get("body"), accountId))
+        }
+        if typeId == "key-value" {
+            ownRes := resolveOwner(fields)
+            if !ownRes.flag("ok") { return ClientReply.Err(ownRes.text("error"), ownRes.num("status")) }
+            var body = Json {
+                name: strVal(fields.get("name")),
+                ownerId: ownRes.text("ownerId"),
+                plan: strVal(fields.get("plan")) != "" ? strVal(fields.get("plan")) : "starter",
+                region: strVal(fields.get("region")) != "" ? strVal(fields.get("region")) : "oregon"
+            }
+            if strVal(fields.get("maxmemoryPolicy")) != "" { body = body.set("maxmemoryPolicy", jsonValue(strVal(fields.get("maxmemoryPolicy")))) }
+            if strVal(fields.get("persistenceMode")) != "" { body = body.set("persistenceMode", jsonValue(strVal(fields.get("persistenceMode")))) }
+            if strVal(fields.get("allowedCidrs")) != "" {
+                body = body.set("ipAllowList", jsonValue(parseIpAllowList(fields.text("allowedCidrs"))))
+            }
+            if strVal(fields.get("environmentId")) != "" { body = body.set("environmentId", jsonValue(strVal(fields.get("environmentId")))) }
+            kRes := renderPost(ctx, http, "/key-value", body)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            return ClientReply.Ok(mapKeyValue(kRes.get("body"), accountId))
+        }
+        if typeId == "env-group" {
+            ownRes := resolveOwner(fields)
+            if !ownRes.flag("ok") { return ClientReply.Err(ownRes.text("error"), ownRes.num("status")) }
+            var body = Json {
+                name: strVal(fields.get("name")),
+                ownerId: ownRes.text("ownerId"),
+                envVars: parseDotenv(fields.text("variables"))
+            }
+            if strVal(fields.get("environmentId")) != "" { body = body.set("environmentId", jsonValue(strVal(fields.get("environmentId")))) }
+            gRes := renderPost(ctx, http, "/env-groups", body)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(mapEnvGroup(gRes.get("body"), accountId))
+        }
+        if typeId == "env-group-var" {
+            groupId := strVal(fields.get("envGroupId")) != "" ? strVal(fields.get("envGroupId")) :
+                (contains(parentResourceId, ":env-group:") ? parent : "")
+            if groupId == "" { return ClientReply.Err("Render plugin: choose an environment group", 0) }
+            key := strVal(fields.get("key"))
+            gRes := renderPut(ctx, http, "/env-groups/" + pathEncode(groupId) + "/env-vars/" + pathEncode(key), Json { value: fields.text("value") })
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            grpObj := gRes.get("body").kind() == "object" ? gRes.get("body") : Json { id: groupId, name: "" }
+            return ClientReply.Ok(mapEnvGroupVar(Json { key, value: "" }, grpObj, accountId))
+        }
+        if typeId == "project" {
+            ownRes := resolveOwner(fields)
+            if !ownRes.flag("ok") { return ClientReply.Err(ownRes.text("error"), ownRes.num("status")) }
+            rawEnvs := fields.text("environments") != "" ? fields.text("environments") : "production"
+            var envObjs: Json[] = []
+            for part in split(rawEnvs, ",") {
+                n := trim(part)
+                if n != "" { envObjs.push(Json { name: n }) }
+            }
+            pRes := renderPost(ctx, http, "/projects", Json {
+                name: strVal(fields.get("name")),
+                ownerId: ownRes.text("ownerId"),
+                environments: envObjs
+            })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapProject(pRes.get("body"), accountId))
+        }
+        if typeId == "environment" {
+            projectId := strVal(fields.get("projectId")) != "" ? strVal(fields.get("projectId")) :
+                (contains(parentResourceId, ":project:") ? parent : "")
+            if projectId == "" { return ClientReply.Err("Render plugin: choose a project", 0) }
+            eRes := renderPost(ctx, http, "/environments", Json {
+                name: strVal(fields.get("name")),
+                projectId,
+                protectedStatus: strVal(fields.get("protectedStatus")) != "" ? strVal(fields.get("protectedStatus")) : "unprotected",
+                networkIsolationEnabled: fields.text("networkIsolationEnabled") == "true"
+            })
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+            env := eRes.get("body")
+            got := getResourceImpl("environment", accountId + ":environment:" + env.text("id"), accountId)
+            if got.flag("ok") { return ClientReply.Ok(got.get("resource")) }
+            return ClientReply.Ok(mapEnvironment(env, "", accountId))
+        }
+        return ClientReply.Err("Render plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalOf(resourceId)
+
+        if typeId == "service" {
+            curRes := renderGet(ctx, http, "/services/" + pathEncode(id), Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            body := buildServicePatch(curRes.get("body"), fields)
+            if body.keys().length > 0 {
+                pRes := renderPatch(ctx, http, "/services/" + pathEncode(id), body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                invalidateServices()
+            }
+        } else if typeId == "env-var" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            if fields.text("value") != "" {
+                pRes := renderPut(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")), Json { value: fields.text("value") })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "env-group-var" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            if fields.text("value") != "" {
+                pRes := renderPut(ctx, http, "/env-groups/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")), Json { value: fields.text("value") })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "disk" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.get("sizeGB").exists() {
+                sn := parseNumber(fields.text("sizeGB"))
+                if finite(sn) { body = body.set("sizeGB", jsonValue(sn)) }
+            }
+            if fields.get("mountPath").exists() { body = body.set("mountPath", jsonValue(strVal(fields.get("mountPath")))) }
+            if body.keys().length > 0 {
+                pRes := renderPatch(ctx, http, "/disks/" + pathEncode(id), body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "postgres" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.text("plan") != "" { body = body.set("plan", jsonValue(strVal(fields.get("plan")))) }
+            if fields.text("diskSizeGB") != "" {
+                dn := parseNumber(fields.text("diskSizeGB"))
+                if finite(dn) { body = body.set("diskSizeGB", jsonValue(dn)) }
+            }
+            if fields.get("diskAutoscalingEnabled").exists() {
+                body = body.set("enableDiskAutoscaling", jsonValue(fields.text("diskAutoscalingEnabled") == "true"))
+            }
+            if fields.get("highAvailabilityEnabled").exists() {
+                body = body.set("enableHighAvailability", jsonValue(fields.text("highAvailabilityEnabled") == "true"))
+            }
+            if fields.get("allowedCidrs").exists() {
+                body = body.set("ipAllowList", jsonValue(parseIpAllowList(fields.text("allowedCidrs"))))
+            }
+            if body.keys().length > 0 {
+                pRes := renderPatch(ctx, http, "/postgres/" + pathEncode(id), body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "key-value" {
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.text("plan") != "" { body = body.set("plan", jsonValue(strVal(fields.get("plan")))) }
+            if fields.text("maxmemoryPolicy") != "" { body = body.set("maxmemoryPolicy", jsonValue(strVal(fields.get("maxmemoryPolicy")))) }
+            if fields.text("persistenceMode") != "" { body = body.set("persistenceMode", jsonValue(strVal(fields.get("persistenceMode")))) }
+            if fields.get("allowedCidrs").exists() {
+                body = body.set("ipAllowList", jsonValue(parseIpAllowList(fields.text("allowedCidrs"))))
+            }
+            if body.keys().length > 0 {
+                pRes := renderPatch(ctx, http, "/key-value/" + pathEncode(id), body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "env-group" {
+            if strVal(fields.get("name")) != "" {
+                pRes := renderPatch(ctx, http, "/env-groups/" + pathEncode(id), Json { name: strVal(fields.get("name")) })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "project" {
+            if strVal(fields.get("name")) != "" {
+                pRes := renderPatch(ctx, http, "/projects/" + pathEncode(id), Json { name: strVal(fields.get("name")) })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "environment" {
+            var body = Json {}
+            if strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.text("protectedStatus") != "" { body = body.set("protectedStatus", jsonValue(strVal(fields.get("protectedStatus")))) }
+            if fields.get("networkIsolationEnabled").exists() {
+                body = body.set("networkIsolationEnabled", jsonValue(fields.text("networkIsolationEnabled") == "true"))
+            }
+            if body.keys().length > 0 {
+                pRes := renderPatch(ctx, http, "/environments/" + pathEncode(id), body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "blueprint" {
+            var body = Json {}
+            if strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.get("autoSync").exists() { body = body.set("autoSync", jsonValue(fields.text("autoSync") == "true")) }
+            if strVal(fields.get("path")) != "" { body = body.set("path", jsonValue(strVal(fields.get("path")))) }
+            if body.keys().length > 0 {
+                pRes := renderPatch(ctx, http, "/blueprints/" + pathEncode(id), body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "maintenance" {
+            at := strVal(fields.get("scheduledAt"))
+            if at != "" {
+                ms := isoMillis(at)
+                if !finite(ms) { return ClientReply.Err("Enter the new time as an ISO 8601 date.", 0) }
+                pRes := renderPatch(ctx, http, "/maintenance/" + pathEncode(id), Json { scheduledAt: isoFromMillis(ms) })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else {
+            return ClientReply.Err("Render plugin: cannot update \"" + typeId + "\"", 0)
+        }
+
+        refreshed := getResourceImpl(typeId, resourceId, accountId)
+        if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+        return ClientReply.Ok(refreshed.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalOf(resourceId)
+        var res = Json { ok: false, error: "Render plugin: cannot delete \"" + typeId + "\"" }
+        if typeId == "service" {
+            res = renderDelete(ctx, http, "/services/" + pathEncode(id))
+            if res.flag("ok") { invalidateServices() }
+        } else if typeId == "env-var" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            res = renderDelete(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")))
+        } else if typeId == "custom-domain" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            res = renderDelete(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/custom-domains/" + pathEncode(sc.text("id")))
+        } else if typeId == "env-group-var" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            res = renderDelete(ctx, http, "/env-groups/" + pathEncode(sc.text("scope")) + "/env-vars/" + pathEncode(sc.text("id")))
+        } else if typeId == "disk" {
+            res = renderDelete(ctx, http, "/disks/" + pathEncode(id))
+        } else if typeId == "postgres" {
+            res = renderDelete(ctx, http, "/postgres/" + pathEncode(id))
+        } else if typeId == "key-value" {
+            res = renderDelete(ctx, http, "/key-value/" + pathEncode(id))
+        } else if typeId == "env-group" {
+            res = renderDelete(ctx, http, "/env-groups/" + pathEncode(id))
+        } else if typeId == "project" {
+            res = renderDelete(ctx, http, "/projects/" + pathEncode(id))
+        } else if typeId == "environment" {
+            res = renderDelete(ctx, http, "/environments/" + pathEncode(id))
+        } else if typeId == "blueprint" {
+            res = renderDelete(ctx, http, "/blueprints/" + pathEncode(id))
+        }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resourceId)
+
+        if typeId == "service" {
+            svc := pathEncode(id)
+            if actionId == "deploy" {
+                r := renderPost(ctx, http, "/services/" + svc + "/deploys", Json { clearCache: "do_not_clear" })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "deploy-clear-cache" {
+                r := renderPost(ctx, http, "/services/" + svc + "/deploys", Json { clearCache: "clear" })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "restart" {
+                r := renderPost(ctx, http, "/services/" + svc + "/restart", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                invalidateServices()
+                return ClientReply.Void
+            }
+            if actionId == "suspend" {
+                r := renderPost(ctx, http, "/services/" + svc + "/suspend", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                invalidateServices()
+                return ClientReply.Void
+            }
+            if actionId == "resume" {
+                r := renderPost(ctx, http, "/services/" + svc + "/resume", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                invalidateServices()
+                return ClientReply.Void
+            }
+            if actionId == "purge-cache" {
+                r := renderPost(ctx, http, "/services/" + svc + "/cache/purge", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "run-cron" {
+                r := renderPost(ctx, http, "/cron-jobs/" + svc + "/runs", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "cancel-cron" {
+                r := renderDelete(ctx, http, "/cron-jobs/" + svc + "/runs")
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "deploy" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            if actionId == "cancel" {
+                r := renderPost(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/deploys/" + pathEncode(sc.text("id")) + "/cancel", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "rollback" {
+                r := renderPost(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/rollback", Json { deployId: sc.text("id") })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "custom-domain" && actionId == "verify" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            r := renderPost(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/custom-domains/" + pathEncode(sc.text("id")) + "/verify", jsonValue(null))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "job" && actionId == "cancel" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            r := renderPost(ctx, http, "/services/" + pathEncode(sc.text("scope")) + "/jobs/" + pathEncode(sc.text("id")) + "/cancel", jsonValue(null))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "postgres" {
+            pg := pathEncode(id)
+            if includes(["suspend", "resume", "restart", "failover", "export"], actionId) {
+                r := renderPost(ctx, http, "/postgres/" + pg + "/" + actionId, jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "key-value" && (actionId == "suspend" || actionId == "resume") {
+            r := renderPost(ctx, http, "/key-value/" + pathEncode(id) + "/" + actionId, jsonValue(null))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "maintenance" && actionId == "trigger" {
+            r := renderPost(ctx, http, "/maintenance/" + pathEncode(id) + "/trigger", jsonValue(null))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Render plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        firstArg := cmdArgs.kind() == "array" ? cmdArgs.at(0) : cmdArgs
+        v := parseFormArg(firstArg)
+        id := externalOf(resourceId)
+        key := typeId + ":" + command
+
+        if key == "service:deployVersion" {
+            commitId := strVal(v.get("commitId"))
+            imageUrl := strVal(v.get("imageUrl"))
+            if commitId == "" && imageUrl == "" { return ClientReply.Err("Enter a commit SHA or an image URL.", 0) }
+            var body = Json { clearCache: v.text("clearCache") == "true" ? "clear" : "do_not_clear" }
+            if commitId != "" { body = body.set("commitId", jsonValue(commitId)) }
+            if imageUrl != "" { body = body.set("imageUrl", jsonValue(imageUrl)) }
+            r := renderPost(ctx, http, "/services/" + pathEncode(id) + "/deploys", body)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "service:scale" {
+            n := parseNumber(v.text("numInstances"))
+            if !isInt(n) || n < 1 { return ClientReply.Err("Enter a whole number of instances.", 0) }
+            r := renderPost(ctx, http, "/services/" + pathEncode(id) + "/scale", Json { numInstances: n })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            invalidateServices()
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "service:autoscaling" {
+            enabled := v.text("enabled") == "true"
+            if !enabled {
+                r := renderDelete(ctx, http, "/services/" + pathEncode(id) + "/autoscaling")
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                invalidateServices()
+                return ClientReply.Ok(jsonValue(null))
+            }
+            minN := parseNumber(v.text("min"))
+            maxN := parseNumber(v.text("max"))
+            if !finite(minN) || minN < 1 || !finite(maxN) || maxN < minN {
+                return ClientReply.Err("Maximum must be at least the minimum.", 0)
+            }
+            cpuN := parseNumber(v.text("cpuPercent"))
+            memN := parseNumber(v.text("memoryPercent"))
+            cpuOn := v.text("cpuPercent") != "" && finite(cpuN) && cpuN > 0
+            memOn := v.text("memoryPercent") != "" && finite(memN) && memN > 0
+            if !cpuOn && !memOn { return ClientReply.Err("Set a CPU or memory target.", 0) }
+            r := renderPut(ctx, http, "/services/" + pathEncode(id) + "/autoscaling", Json {
+                enabled: true,
+                min: minN,
+                max: maxN,
+                criteria: Json {
+                    cpu: Json { enabled: cpuOn, percentage: cpuOn ? cpuN : 70 },
+                    memory: Json { enabled: memOn, percentage: memOn ? memN : 70 }
+                }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            invalidateServices()
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "service:runJob" {
+            r := renderPost(ctx, http, "/services/" + pathEncode(id) + "/jobs", Json { startCommand: strVal(v.get("startCommand")) })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "service:maintenanceMode" {
+            r := renderPatch(ctx, http, "/services/" + pathEncode(id), Json {
+                serviceDetails: Json {
+                    maintenanceMode: Json { enabled: v.text("enabled") == "true", uri: strVal(v.get("uri")) }
+                }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            invalidateServices()
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "postgres:recover" {
+            ms := isoMillis(strVal(v.get("restoreTime")))
+            if !finite(ms) { return ClientReply.Err("Choose a time to restore to.", 0) }
+            var body = Json { restoreTime: isoFromMillis(ms) }
+            if strVal(v.get("restoreName")) != "" { body = body.set("restoreName", jsonValue(strVal(v.get("restoreName")))) }
+            r := renderPost(ctx, http, "/postgres/" + pathEncode(id) + "/recovery", body)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "postgres:createUser" {
+            r := renderPost(ctx, http, "/postgres/" + pathEncode(id) + "/credentials", Json { username: strVal(v.get("username")) })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "postgres:deleteUser" {
+            r := renderDelete(ctx, http, "/postgres/" + pathEncode(id) + "/credentials/" + pathEncode(strVal(v.get("username"))))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "disk:restoreSnapshot" {
+            r := renderPost(ctx, http, "/disks/" + pathEncode(id) + "/snapshots/restore", Json { snapshotKey: strVal(v.get("snapshotKey")) })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "env-group:linkService" {
+            r := renderPost(ctx, http, "/env-groups/" + pathEncode(id) + "/services/" + pathEncode(strVal(v.get("serviceId"))), jsonValue(null))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if key == "env-group:unlinkService" {
+            r := renderDelete(ctx, http, "/env-groups/" + pathEncode(id) + "/services/" + pathEncode(strVal(v.get("serviceId"))))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("Render plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        if sourceTypeId != "env-group" || targetTypeId != "service" {
+            return ClientReply.Err("Render plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        r := renderPost(
+            ctx,
+            http,
+            "/env-groups/" + pathEncode(externalOf(sourceResourceId)) + "/services/" + pathEncode(externalOf(targetResourceId)),
+            jsonValue(null)
+        )
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Void
+    })
+
+    getLogsFn := (typeId: string, resourceId: string, accountId: string, params: Json) => {
+        var target = externalOf(resourceId)
+        var ownerId = ""
+        if typeId == "job" {
+            sc := parseScopedId(target)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            target = sc.text("id")
+            sRes := serviceById(sc.text("scope"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            ownerId = sRes.get("service").text("ownerId")
+        } else {
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            ownerId = gRes.get("resource").get("fields").text("ownerId")
+        }
+        if ownerId == "" {
+            return ClientReply.Err("Render plugin: cannot tell which workspace owns this resource", 0)
+        }
+        filters := typeId == "service" ? logFilters() : [logFilters()[0]]
+        tail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        lRes := fetchRenderLogs(ctx, http, ownerId, target, tail, params.text("container"), filters)
+        if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+        return ClientReply.Ok(lRes.get("result"))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : Json {}
+        var target = externalOf(resourceId)
+        var serviceType = ""
+        if resourceTypeId == "service" {
+            sRes := serviceById(target)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            serviceType = sRes.get("service").text("type")
+        } else if resourceTypeId == "disk" {
+            dRes := getResourceImpl(resourceTypeId, resourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            target = dRes.get("resource").get("fields").text("serviceId")
+            if target == "" { return ClientReply.Ok(jsonValue([])) }
+        }
+        specs := metricSpecsFor(resourceTypeId, serviceType)
+        if specs.length == 0 { return ClientReply.Ok(jsonValue([])) }
+        series := fetchRenderMetrics(ctx, http, specs, target, timeRange)
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        getLogs: getLogsFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        capabilities
+    }
+}

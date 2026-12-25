@@ -1,0 +1,290 @@
+import { jsonValue } from "std/json"
+import { resolveUrl } from "std/url"
+import { join, endsWith, toLower } from "std/str"
+
+export struct ListError {
+    tag: string
+    vendor: string
+    path: string
+    message: string
+    details: Json
+    errorMessage: () => string
+}
+
+struct UnreadHookHolder {
+    fn?: (part: Json) => bool
+}
+
+struct IncompleteHookHolder {
+    fn?: (errInfo: Json) => void
+}
+
+var unreadHook = UnreadHookHolder {}
+var incompleteHook = IncompleteHookHolder {}
+
+export func setUnreadListPartHook(fn: (part: Json) => bool) void {
+    unreadHook = UnreadHookHolder { fn }
+}
+
+export func clearUnreadListPartHook() void {
+    unreadHook = UnreadHookHolder {}
+}
+
+export func setIncompleteListHook(fn: (errInfo: Json) => void) void {
+    incompleteHook = IncompleteHookHolder { fn }
+}
+
+export func clearIncompleteListHook() void {
+    incompleteHook = IncompleteHookHolder {}
+}
+
+func makeIncompleteListErrorPayload(tag: string, vendor: string, path: string, message: string, extra: Json) Json {
+    base := Json {
+        name: tag,
+        _tag: tag,
+        incompleteList: true,
+        vendor,
+        path,
+        message
+    }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+func describeJson(value: Json) string {
+    k := value.kind()
+    if k == "missing" { return "nothing" }
+    if k == "null" { return "null" }
+    if k == "array" { return "an array" }
+    if k != "object" { return "a " + k }
+    keys := value.keys()
+    if keys.length == 0 { return "an empty object" }
+    var shown: string[] = []
+    var i = 0
+    for i < keys.length && i < 8 {
+        shown.push(keys[i])
+        i = i + 1
+    }
+    joined := join(shown, ", ")
+    return keys.length > 8 ? "an object with " + joined + ", ..." : "an object with " + joined
+}
+
+func whatWasThere(key: string, found: Json, page: Json) string {
+    if key == "" { return "it was " + describeJson(found) }
+    if found.exists() { return "its \"" + key + "\" was " + describeJson(found) }
+    if !page.present() { return "it was empty" }
+    return "it has no \"" + key + "\", only " + describeJson(page)
+}
+
+func listPageMessage(vendor: string, path: string, key: string, found: Json, page: Json) string {
+    return vendor + " answered " + path + " with a page that is not a list: " + whatWasThere(key, found, page) + ". Refusing to read that as the end of the list."
+}
+
+func formatCapReached(items: number, maxPages: number, maxItems: number, hasMaxItems: bool) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    if maxPages > 0 {
+        return "" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + read + ")"
+    }
+    if hasMaxItems {
+        return "" + maxItems + " items"
+    }
+    return read
+}
+
+func listTruncatedMessage(vendor: string, path: string, items: number, maxPages: number, maxItems: number, hasMaxItems: bool) string {
+    return vendor + ": " + path + " has more than Infrawrench reads. It stopped at " + formatCapReached(items, maxPages, maxItems, hasMaxItems) + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+func originOf(link: string) string {
+    parsed := resolveUrl(link, "")
+    if parsed.kind() == "object" { return parsed.text("origin") }
+    return "something that is not a URL"
+}
+
+export func reportUnreadListPart(part: Json) bool {
+    if unreadHook.fn == null { return false }
+    cb := unreadHook.fn
+    return cb(part)
+}
+
+export func noteIncompleteList(errInfo: Json) void {
+    if incompleteHook.fn == null { return }
+    cb := incompleteHook.fn
+    cb(errInfo)
+}
+
+export func listPageError(vendor: string, path: string, key: string, found: Json, page: Json) ListError {
+    msg := listPageMessage(vendor, path, key, found, page)
+    extra := key == "" ? Json { key: null } : Json { key }
+    payload := makeIncompleteListErrorPayload("ListPageError", vendor, path, msg, extra)
+    noteIncompleteList(payload)
+    return ListError { tag: "ListPageError", vendor, path, message: msg, details: payload, errorMessage: () => msg }
+}
+
+export func listTruncatedError(vendor: string, path: string, items: number, maxPages: number, maxItems: number) ListError {
+    hasMaxItems := maxItems > 0
+    msg := listTruncatedMessage(vendor, path, items, maxPages, maxItems, hasMaxItems)
+    var extra = Json { items }
+    if maxPages > 0 { extra = extra.set("maxPages", jsonValue(maxPages)) }
+    if hasMaxItems { extra = extra.set("maxItems", jsonValue(maxItems)) }
+    payload := makeIncompleteListErrorPayload("ListTruncatedError", vendor, path, msg, extra)
+    noteIncompleteList(payload)
+    return ListError { tag: "ListTruncatedError", vendor, path, message: msg, details: payload, errorMessage: () => msg }
+}
+
+export func requireListPage(body: Json, vendor: string, path: string, key: string) Json {
+    if key == "" {
+        if body.kind() == "array" {
+            return Json { ok: true, items: body }
+        }
+        msg := listPageMessage(vendor, path, "", body, body)
+        payload := makeIncompleteListErrorPayload("ListPageError", vendor, path, msg, Json { key: null })
+        noteIncompleteList(payload)
+        return Json { ok: false, error: msg }
+    }
+    found := body.get(key)
+    if found.kind() == "array" {
+        return Json { ok: true, items: found }
+    }
+    if found.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    msg := listPageMessage(vendor, path, key, found, body)
+    payload := makeIncompleteListErrorPayload("ListPageError", vendor, path, msg, Json { key })
+    noteIncompleteList(payload)
+    return Json { ok: false, error: msg }
+}
+
+export func withinListCap(items: Json[], maxItems: number, vendor: string, path: string) Json {
+    if items.length > maxItems {
+        msg := listTruncatedMessage(vendor, path, items.length, 0, maxItems, true)
+        payload := makeIncompleteListErrorPayload("ListTruncatedError", vendor, path, msg, Json { items: items.length, maxItems })
+        noteIncompleteList(payload)
+        return Json { ok: false, error: msg }
+    }
+    return Json { ok: true, items }
+}
+
+export func isSameOrigin(link: string, pageUrl: string) bool {
+    base := resolveUrl(pageUrl, "")
+    if base.kind() != "object" { return false }
+    resolved := resolveUrl(link, pageUrl)
+    if resolved.kind() != "object" { return false }
+    return resolved.text("origin") == base.text("origin")
+}
+
+export func linkHostMatches(link: string, domains: string[]) bool {
+    parsed := resolveUrl(link, "")
+    if parsed.kind() != "object" { return false }
+    if parsed.text("scheme") != "https" { return false }
+    hostname := toLower(parsed.text("hostname"))
+    if hostname == "" { return false }
+    for domain in domains {
+        d := toLower(domain)
+        if d == "" { continue }
+        if hostname == d || endsWith(hostname, "." + d) {
+            return true
+        }
+    }
+    return false
+}
+
+export func followableLink(link: string, pageUrl: string, vendor: string, path: string, allowedDomains: string[]) Json {
+    base := resolveUrl(pageUrl, "")
+    origin := base.kind() == "object" ? base.text("origin") : "something that is not a URL"
+    resolved := base.kind() == "object" ? resolveUrl(link, pageUrl) : jsonValue(null)
+    if resolved.kind() != "object" {
+        msg := vendor + ": the next page of " + path + " is on " + originOf(link) + ", not " + origin + ". Refusing to send the account's credentials there."
+        payload := makeIncompleteListErrorPayload("ForeignLinkError", vendor, path, msg, Json {})
+        noteIncompleteList(payload)
+        return Json { ok: false, error: msg }
+    }
+    href := resolved.text("href")
+    if resolved.text("origin") == origin {
+        return Json { ok: true, url: href }
+    }
+    if allowedDomains.length > 0 && linkHostMatches(href, allowedDomains) {
+        return Json { ok: true, url: href }
+    }
+    msg := vendor + ": the next page of " + path + " is on " + resolved.text("origin") + ", not " + origin + ". Refusing to send the account's credentials there."
+    payload := makeIncompleteListErrorPayload("ForeignLinkError", vendor, path, msg, Json {})
+    noteIncompleteList(payload)
+    return Json { ok: false, error: msg }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func require_list_page_and_within_list_cap() {
+        rootOk := requireListPage(jsonValue([Json { id: 1 }]), "Acme", "/items", "")
+        assert(rootOk.flag("ok"), "root array should pass")
+        assertEq(rootOk.rows("items").length, 1)
+
+        keyedOk := requireListPage(Json { items: [Json { id: 1 }, Json { id: 2 }] }, "Acme", "/items", "items")
+        assert(keyedOk.flag("ok"), "keyed array should pass")
+        assertEq(keyedOk.rows("items").length, 2)
+
+        keyedNull := requireListPage(Json { items: null }, "Acme", "/items", "items")
+        assert(keyedNull.flag("ok"), "null list key should normalize to empty array")
+        assertEq(keyedNull.rows("items").length, 0)
+
+        keyedBad := requireListPage(Json { other: "value" }, "Acme", "/items", "items")
+        assert(!keyedBad.flag("ok"), "missing list key should fail")
+        assertContains(keyedBad.text("error"), "Acme answered /items")
+
+        capOk := withinListCap([Json { id: 1 }, Json { id: 2 }], 2, "Acme", "/items")
+        assert(capOk.flag("ok"), "list within cap should pass")
+        assertEq(capOk.rows("items").length, 2)
+
+        capExceeded := withinListCap([Json { id: 1 }, Json { id: 2 }, Json { id: 3 }], 2, "Acme", "/items")
+        assert(!capExceeded.flag("ok"), "list exceeding cap should fail")
+        assertContains(capExceeded.text("error"), "stopped at 2 items")
+    }
+
+    [test]
+    func same_origin_host_matching_and_followable_link() {
+        assert(isSameOrigin("https://api.example.com/v2?page=2", "https://api.example.com/v2?page=1"), "same origin should match")
+        assert(isSameOrigin("/v2?page=2", "https://api.example.com/v2?page=1"), "relative link should resolve to same origin")
+        assert(!isSameOrigin("https://evil.example.com/v2", "https://api.example.com/v2"), "different host must fail")
+
+        assert(linkHostMatches("https://api.example.com/next", ["example.com"]), "subdomain on https should match")
+        assert(linkHostMatches("https://example.com/next", ["example.com"]), "exact domain on https should match")
+        assert(!linkHostMatches("http://api.example.com/next", ["example.com"]), "http link must not match")
+        assert(!linkHostMatches("https://notexample.com/next", ["example.com"]), "suffix spoof must not match")
+
+        sameLink := followableLink("/next?p=2", "https://api.example.com/items", "Acme", "/items", [])
+        assert(sameLink.flag("ok"), "relative same-origin link should be followable")
+        assertEq(sameLink.text("url"), "https://api.example.com/next?p=2")
+
+        allowedLink := followableLink("https://eu.example.com/next", "https://api.example.com/items", "Acme", "/items", ["example.com"])
+        assert(allowedLink.flag("ok"), "allowlisted https domain should be followable")
+
+        foreignLink := followableLink("https://evil.test/steal", "https://api.example.com/items", "Acme", "/items", ["example.com"])
+        assert(!foreignLink.flag("ok"), "foreign link must be rejected")
+        assertContains(foreignLink.text("error"), "Refusing to send the account's credentials there")
+    }
+
+    [test]
+    func list_error_constructors_and_hooks() {
+        setUnreadListPartHook((part: Json) => part.text("kind") == "skip")
+        assert(reportUnreadListPart(Json { kind: "skip" }), "unread hook should return true for matching part")
+        assert(!reportUnreadListPart(Json { kind: "keep" }), "unread hook should return false for non-matching part")
+        clearUnreadListPartHook()
+        assert(!reportUnreadListPart(Json { kind: "skip" }), "cleared unread hook should return false")
+
+        setIncompleteListHook((info: Json) => {
+            assert(info.flag("incompleteList"), "hook payload should mark incompleteList")
+            assertEq(info.text("vendor"), "Acme")
+        })
+        pageErr := listPageError("Acme", "/vms", "data", jsonValue("bad"), Json { data: "bad" })
+        assertEq(pageErr.tag, "ListPageError")
+        assertContains(pageErr.message, "its \"data\" was a string")
+        assertEq(pageErr.errorMessage(), pageErr.message)
+
+        truncErr := listTruncatedError("Acme", "/vms", 500, 5, 0)
+        assertEq(truncErr.tag, "ListTruncatedError")
+        assertContains(truncErr.message, "5 pages (500 items)")
+        clearIncompleteListHook()
+    }
+}

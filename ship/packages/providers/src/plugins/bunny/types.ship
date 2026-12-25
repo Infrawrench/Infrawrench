@@ -1,0 +1,132 @@
+import { floor } from "std/math"
+
+export func dnsRecordTypes() string[] {
+    return [
+        "A",
+        "AAAA",
+        "CNAME",
+        "TXT",
+        "MX",
+        "Redirect",
+        "Flatten",
+        "PullZone",
+        "SRV",
+        "CAA",
+        "PTR",
+        "Script",
+        "NS",
+        "SVCB",
+        "HTTPS",
+        "TLSA"
+    ]
+}
+
+export func edgeActions() string[] {
+    return [
+        "ForceSSL",
+        "Redirect",
+        "OriginUrl",
+        "OverrideCacheTime",
+        "BlockRequest",
+        "SetResponseHeader",
+        "SetRequestHeader",
+        "ForceDownload",
+        "DisableTokenAuthentication",
+        "EnableTokenAuthentication",
+        "OverrideCacheTimePublic",
+        "IgnoreQueryString",
+        "DisableOptimizer",
+        "ForceCompression",
+        "SetStatusCode",
+        "BypassPermaCache",
+        "OverrideBrowserCacheTime",
+        "OriginStorage",
+        "SetNetworkRateLimit",
+        "SetConnectionLimit",
+        "SetRequestsPerSecondLimit",
+        "RunEdgeScript",
+        "OriginMagicContainers",
+        "DisableWAF",
+        "RetryOrigin",
+        "OverrideBrowserCacheResponseHeader",
+        "RemoveBrowserCacheResponseHeader",
+        "DisableShieldChallenge",
+        "DisableShield",
+        "DisableShieldBotDetection",
+        "BypassAwsS3Authentication",
+        "DisableShieldAccessLists",
+        "DisableShieldRateLimiting",
+        "EnableRequestCoalescing",
+        "DisableRequestCoalescing",
+        "UseLoadBalancer",
+        "ForceLoadBalancerStickySessionMode",
+        "StripCookiesClientToOrigin"
+    ]
+}
+
+export func triggerTypes() string[] {
+    return [
+        "Url",
+        "RequestHeader",
+        "ResponseHeader",
+        "UrlExtension",
+        "CountryCode",
+        "RemoteIP",
+        "UrlQueryString",
+        "RandomChance",
+        "StatusCode",
+        "RequestMethod",
+        "CookieValue",
+        "CountryStateCode",
+        "OriginRetryAttemptCount",
+        "OriginConnectionError"
+    ]
+}
+
+export func matchTypes() string[] {
+    return ["MatchAny", "MatchAll", "MatchNone"]
+}
+
+export func pullZoneTypes() string[] {
+    return ["Premium", "Volume"]
+}
+
+export func originTypes() string[] {
+    return [
+        "Standard",
+        "DnsAccelerate",
+        "Storage",
+        "LoadBalancer",
+        "EdgeScript",
+        "MagicContainer",
+        "PushZone"
+    ]
+}
+
+export func scriptTypes() string[] {
+    return ["DNS", "CDN", "Middleware"]
+}
+
+export func zoneTiers() string[] {
+    return ["Standard", "Edge"]
+}
+
+export func enumName(list: string[], val: Json) string {
+    if !val.present() || val.kind() != "number" { return "" }
+    idx := floor(val.asNum())
+    if idx >= 0 && idx < list.length {
+        return list[idx]
+    }
+    return "" + val.asNum()
+}
+
+export func enumIndex(list: string[], name: string, label: string) Json {
+    var i = 0
+    for i < list.length {
+        if list[i] == name {
+            return Json { ok: true, index: i }
+        }
+        i = i + 1
+    }
+    return Json { ok: false, error: "Unknown " + label + " \"" + name + "\"." }
+}

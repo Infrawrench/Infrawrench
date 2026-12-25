@@ -1,0 +1,432 @@
+import { jsonValue, readJson } from "std/json"
+import { join } from "std/str"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+
+export func enrichNodes() string { return "__nodes" }
+export func enrichAlerts() string { return "__alerts" }
+export func enrichPackages() string { return "__packages" }
+export func enrichReleases() string { return "__releases" }
+export func enrichCollections() string { return "__collections" }
+export func enrichHasDbKey() string { return "__hasDbKey" }
+
+func parseJsonArray(v: Json) Json[] {
+    if v.kind() != "string" || v.asText() == "" { return [] }
+    parsed := readJson(v.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func failedPhases() string[] {
+    return [
+        "FAILED_TO_CREATE",
+        "FAILED_TO_UPDATE",
+        "FAILED_TO_SUSPEND",
+        "FAILED_TO_RESUME",
+        "FAILED_TO_SYNC",
+        "NOT_FOUND"
+    ]
+}
+
+export func resourceStatus(resource: Json) string {
+    s := resource.get("fields").text("status")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "cluster" {
+        if s == "HEALTHY" { return "healthy" }
+        if s == "SUSPENDED" { return "info" }
+        if includes(failedPhases(), s) { return "error" }
+        if s == "NOT_READY" || s == "RECOVERY_MODE" || s == "MANUAL_MAINTENANCE" { return "degraded" }
+        if s == "UNKNOWN" || s == "" { return "unknown" }
+        return "provisioning"
+    }
+    if typeId == "backup" || typeId == "backup-restore" {
+        if s == "SUCCEEDED" { return "healthy" }
+        if s == "RUNNING" { return "provisioning" }
+        if s == "SKIPPED" { return "info" }
+        if s != "" { return "error" }
+        return "unknown"
+    }
+    if typeId == "backup-schedule" {
+        if s == "ACTIVE" { return "healthy" }
+        if s == "DISABLED" { return "info" }
+        return s != "" ? "error" : "unknown"
+    }
+    if typeId == "hybrid-environment" {
+        if s == "READY" { return "healthy" }
+        if s == "FAILED_TO_SYNC" { return "error" }
+        return "provisioning"
+    }
+    if typeId == "collection" {
+        if s == "green" { return "healthy" }
+        if s == "yellow" || s == "grey" { return "degraded" }
+        if s == "red" { return "error" }
+        return "unknown"
+    }
+    return "info"
+}
+
+func makePluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func makePromptAction(
+    label: string,
+    command: string,
+    title: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string
+) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json {
+            "type": "prompt-nosql-command",
+            command,
+            title,
+            description,
+            fields,
+            submitLabel
+        }
+    }
+}
+
+func clusterActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    s := fields.text("status")
+    var out: Json[] = []
+    if s == "SUSPENDED" {
+        out.push(makePluginAction("Resume", "unsuspend", "", "Resume requested.", false))
+    } else {
+        out.push(makePluginAction(
+            "Restart",
+            "restart",
+            "Restart every node of this cluster? Requests may fail while nodes come back.",
+            "Restart requested.",
+            false
+        ))
+        out.push(makePluginAction(
+            "Suspend",
+            "suspend",
+            "Suspend this cluster? It stops serving requests and compute billing stops; storage is kept.",
+            "Suspend requested.",
+            true
+        ))
+    }
+    packages := parseJsonArray(fields.get(enrichPackages()))
+    if packages.length > 0 {
+        defaultPkg := fields.text("packageId") != "" ? fields.text("packageId") : packages[0].text("id")
+        nodesDefault := fields.get("nodes").kind() == "number" ? ("" + fields.num("nodes")) : "1"
+        out.push(makePromptAction(
+            "Resize",
+            "resize",
+            "Resize cluster",
+            "Changes the resource package of every node. Qdrant refuses a downscale that would not fit the data.",
+            [
+                Json {
+                    key: "packageId",
+                    label: "Package",
+                    kind: "select",
+                    required: true,
+                    defaultValue: defaultPkg,
+                    options: packages
+                },
+                Json {
+                    key: "nodes",
+                    label: "Nodes",
+                    kind: "number",
+                    required: true,
+                    minValue: 1,
+                    defaultValue: nodesDefault
+                }
+            ],
+            "Resize"
+        ))
+    }
+    out.push(makePromptAction(
+        "Back up now",
+        "createBackup",
+        "Back up cluster",
+        "Takes an on-demand backup. Backups are billed for storage until they expire or are deleted.",
+        [
+            Json { key: "name", label: "Name", kind: "text", required: false },
+            Json {
+                key: "retentionDays",
+                label: "Keep for (days)",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 365,
+                defaultValue: "7"
+            }
+        ],
+        "Create backup"
+    ))
+    if fields.text(enrichHasDbKey()) == "" {
+        out.push(makePluginAction(
+            "Connect Infrawrench",
+            "mint-db-key",
+            "Create a database API key named infrawrench with manage access and keep it in Infrawrench? It lets Infrawrench list collections and fills the API Key output.",
+            "Database key created. Collections appear on the next refresh.",
+            false
+        ))
+    }
+    if !fields.flag("jwtRbac") && s == "HEALTHY" {
+        out.push(makePluginAction(
+            "Enable JWT RBAC",
+            "enable-jwt",
+            "Enable JWT role-based access control? The cluster restarts, and fine-grained database keys become available.",
+            "JWT RBAC is being enabled.",
+            false
+        ))
+    }
+    return out
+}
+
+func consoleUrl(resource: Json) string {
+    fields := resource.get("fields")
+    cluster := fields.text("clusterId")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "cluster" || typeId == "collection" || typeId == "database-api-key" || typeId == "backup-schedule" {
+        return cluster != "" ? "https://cloud.qdrant.io/clusters/" + cluster + "/overview" : "https://cloud.qdrant.io/clusters"
+    }
+    if typeId == "backup" || typeId == "backup-restore" {
+        return "https://cloud.qdrant.io/backups"
+    }
+    if typeId == "hybrid-environment" {
+        return "https://cloud.qdrant.io/hybrid-cloud"
+    }
+    return "https://cloud.qdrant.io"
+}
+
+func headerActions(resource: Json) Json[] {
+    var out: Json[] = []
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "cluster" {
+        out = clusterActions(resource)
+    } else if typeId == "backup" {
+        if fields.text("status") == "SUCCEEDED" {
+            out.push(makePluginAction(
+                "Restore into cluster",
+                "restore",
+                "Restore this backup into its cluster? The cluster's current data is replaced by the backup.",
+                "Restore started.",
+                true
+            ))
+            out.push(makePromptAction(
+                "Restore as new cluster",
+                "createClusterFromBackup",
+                "Create cluster from backup",
+                "Creates a new cluster with the backup's data and the resources it was taken with.",
+                [Json { key: "name", label: "Cluster name", kind: "text", required: true }],
+                "Create cluster"
+            ))
+        }
+    } else if typeId == "hybrid-environment" {
+        out.push(makePluginAction(
+            "Generate bootstrap commands",
+            "bootstrap",
+            "Generate the kubectl and helm commands that connect your Kubernetes cluster? Generating again rotates the access key in them.",
+            "Commands generated. Reveal the Bootstrap Commands output to copy them.",
+            false
+        ))
+    }
+    out.push(Json {
+        kind: "action",
+        label: "Open in Qdrant Cloud",
+        action: Json { "type": "open-url", url: consoleUrl(resource) }
+    })
+    out.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return out
+}
+
+func findTypeDef(types: Json[], typeId: string) Json {
+    for t in types {
+        if t.text("id") == typeId { return t }
+    }
+    return jsonValue(null)
+}
+
+func detailItems(resource: Json, types: Json[]) Json[] {
+    def := findTypeDef(types, resource.text("resourceTypeId"))
+    if !def.present() { return [] }
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for fd in def.rows("fields") {
+        key := fd.text("key")
+        v := fields.get(key)
+        if !v.present() { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        valStr := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        items.push(Json { key: fd.text("label"), value: valStr })
+    }
+    return items
+}
+
+func makeTable(title: string, columns: Json[], rows: Json[]) Json {
+    var tableRows: Json[] = []
+    for r in rows {
+        tableRows.push(Json { cells: r })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+func extraSections(resource: Json) Json[] {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var out: Json[] = []
+    if typeId == "cluster" && fields.text("statusReason") != "" {
+        out.push(Json {
+            kind: "section",
+            title: "Status",
+            children: [Json { kind: "text", variant: "muted", content: fields.text("statusReason") }]
+        })
+    }
+    alerts := parseJsonArray(fields.get(enrichAlerts()))
+    if alerts.length > 0 {
+        out.push(makeTable(
+            "Firing alerts",
+            [
+                Json { key: "severity", label: "Severity" },
+                Json { key: "title", label: "Alert" },
+                Json { key: "description", label: "Details" },
+                Json { key: "at", label: "Last fired", mono: true }
+            ],
+            alerts
+        ))
+    }
+    nodes := parseJsonArray(fields.get(enrichNodes()))
+    if nodes.length > 0 {
+        out.push(makeTable(
+            "Nodes",
+            [
+                Json { key: "name", label: "Node", mono: true },
+                Json { key: "state", label: "State" },
+                Json { key: "zone", label: "Zone" },
+                Json { key: "version", label: "Version" },
+                Json { key: "note", label: "Note" }
+            ],
+            nodes
+        ))
+    }
+    collections := parseJsonArray(fields.get(enrichCollections()))
+    if collections.length > 0 {
+        out.push(makeTable(
+            "Collections",
+            [
+                Json { key: "name", label: "Collection", mono: true },
+                Json { key: "status", label: "Status" },
+                Json { key: "points", label: "Points" }
+            ],
+            collections
+        ))
+    }
+    releases := parseJsonArray(fields.get(enrichReleases()))
+    if releases.length > 0 {
+        var relStrs: string[] = []
+        for r in releases { relStrs.push(r.asText()) }
+        out.push(Json {
+            kind: "section",
+            title: "Available Qdrant versions",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: join(relStrs, ", ") + ". Edit the cluster's Qdrant Version to upgrade."
+                }
+            ]
+        })
+    }
+    if typeId == "collection" && fields.text("status") == "" {
+        out.push(Json {
+            kind: "section",
+            title: "Collection details unavailable",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Run Connect Infrawrench on the cluster so Infrawrench has a database key to read collection details with."
+                }
+            ]
+        })
+    }
+    return out
+}
+
+export func renderQdrantDetail(resource: Json, types: Json[]) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: detailItems(resource, types) }]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), types, typeId)
+    var connItems: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            connItems.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if connItems.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connection",
+            children: [Json { kind: "key-value-list", items: connItems }]
+        })
+    }
+    for sec in extraSections(resource) { sections.push(sec) }
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            resourceTypeDisplayName(types, typeId),
+            fields.text("cloudProvider"),
+            fields.text("region"),
+            fields.text("clusterName")
+        ]),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if typeId == "cluster" {
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+export func renderQdrantSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

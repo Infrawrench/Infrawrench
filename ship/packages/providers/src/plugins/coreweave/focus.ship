@@ -1,0 +1,110 @@
+import { jsonValue } from "std/json"
+import { len, substring, indexOf } from "std/str"
+import { min, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cwFetch } from "./api"
+
+const FOCUS_MAX_WINDOW_DAYS = 90
+const PAGE_SIZE = 1000
+const MAX_PAGES = 500
+const FOCUS_PATH = "/v1/billing/focus"
+const DAY_MS = 86400000
+
+export func focusMaxWindowDays() number { return FOCUS_MAX_WINDOW_DAYS }
+
+export func toApiTime(ms: number) string {
+    iso := isoFromMillis(ms)
+    if iso == "" { return "" }
+    dot := indexOf(iso, ".")
+    if dot >= 0 {
+        return substring(iso, 0, dot) + "Z"
+    }
+    return iso
+}
+
+export func splitWindow(startIso: string, endIso: string) Json[] {
+    start := isoMillis(startIso)
+    end := isoMillis(endIso)
+    if !finite(start) || !finite(end) || end <= start { return [] }
+    var out: Json[] = []
+    var s = start
+    step := FOCUS_MAX_WINDOW_DAYS * DAY_MS
+    for s < end {
+        e := min(end, s + step)
+        out.push(Json { start: toApiTime(s), end: toApiTime(e) })
+        s = s + step
+    }
+    return out
+}
+
+export func quantityOf(row: Json) number {
+    val := row.get("PricingQuantity")
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : 0
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func dayOf(row: Json) string {
+    s := row.text("ChargePeriodStart")
+    return len(s) >= 10 ? substring(s, 0, 10) : s
+}
+
+export func fetchFocusRows(ctx: Json, q: Json, httpService: HttpHostServices) Json {
+    var out: Json[] = []
+    windows := splitWindow(q.text("startTime"), q.text("endTime"))
+    groupBy := q.text("groupBy")
+    productFamily := q.text("productFamily")
+    cluster := q.text("cluster")
+    partial := q.flag("partial")
+
+    for win in windows {
+        var token = ""
+        var page = 0
+        for page < MAX_PAGES {
+            var query = Json {
+                start_time: win.text("start"),
+                end_time: win.text("end"),
+                group_by: groupBy,
+                format: "json",
+                page_size: PAGE_SIZE
+            }
+            if productFamily != "" {
+                query = query.set("product_family", jsonValue(productFamily))
+            }
+            if cluster != "" && groupBy == "location" {
+                query = query.set("cluster", jsonValue(cluster))
+            }
+            if token != "" {
+                query = query.set("page_token", jsonValue(token))
+            }
+            res := cwFetch(ctx, FOCUS_PATH, Json { query }, httpService)
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), rows: [], error: res.text("error") }
+            }
+            body := res.get("body")
+            checked := requireListPage(body, "CoreWeave", FOCUS_PATH, "data")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, rows: [], error: checked.text("error") }
+            }
+            for item in checked.rows("items") {
+                out.push(item)
+            }
+            token = body.text("next_page_token")
+            if token == "" { break }
+            page = page + 1
+        }
+        if token != "" && !partial {
+            errRes := listTruncatedError("CoreWeave", FOCUS_PATH, out.length, MAX_PAGES, 0)
+            return Json { ok: false, status: 0, rows: [], error: errRes.errorMessage() }
+        }
+    }
+    return Json { ok: true, status: 200, rows: out, error: "" }
+}

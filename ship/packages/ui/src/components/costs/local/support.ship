@@ -1,0 +1,381 @@
+import { indexBy, jsonValue } from "std/json"
+import { dict, sorted } from "std/collections"
+import { finite, floor, round, parseNumber } from "std/math"
+import { join, substring } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { compareLabels } from "std/intl"
+import { identity, typeIndex, typeKey } from "../../inventory/local/records"
+import { supportRelease, supportValue, chargedByPolicy } from "../../inventory/local/expiry"
+import { nullable } from "../../records"
+
+func quantityFor(decl: Json, fields: Json) Json {
+    key := decl.text("quantityFieldKey")
+    if key == "" { return jsonValue(1) }
+    n := parseNumber(supportValue(fields.get(key)))
+    return finite(n) && n > 0 ? jsonValue(n) : jsonValue(null)
+}
+
+func monthlyFor(tier: Json, quantity: Json) Json {
+    if !tier.get("rate").present() || !quantity.present() { return jsonValue(null) }
+    // Prices in the declarations are hourly. Match the desktop's 730 hour
+    // billing month, rounding each resource before adding currencies.
+    return jsonValue(round(tier.num("rate") * quantity.asNum() * 730 * 100) / 100)
+}
+
+func estimate(fee: Json, quantity: Json, time: number, upcoming: bool) Json {
+    tiers := fee.get("tiers")
+    var index = -1
+    for i, tier := range tiers.list() {
+        if isoMillis(tier.text("from") + "T00:00:00Z") <= time { index = i }
+    }
+    // A future release uses its initial rate. Once support has started, a
+    // provider's grace period leaves that same tier as the next price.
+    if upcoming && index == -1 { index = 0 }
+    current := index < 0 ? jsonValue(null) : tiers.at(index)
+    monthly := monthlyFor(current,quantity)
+    next := tiers.at(index + 1)
+    var nextTier = jsonValue(null)
+    if next.present() {
+        nextTier = Json { from: next.text("from"), label: next.text("label"), monthlySurcharge: monthlyFor(next,quantity) }
+    }
+    return Json {
+        quantity, unit: nullable(fee.text("unit")), currency: nullable(fee.text("currency")),
+        tierLabel: nullable(current.text("label")), monthlySurcharge: monthly, listMonthlySurcharge: monthly,
+        costBasis: monthly.present() ? "list-price" : "unpriced", billedLineItems: [],
+        nextTier, priceNote: nullable(fee.text("priceNote"))
+    }
+}
+
+func finding(info: Json, decl: Json, fields: Json, release: Json, time: number, lead: number) Json {
+    start := isoMillis(release.text("standardSupportEnds") + "T00:00:00Z") + 86400000
+    days := floor((start - time) / 86400000)
+    if !finite(start) || days > lead { return jsonValue(null) }
+    end := isoMillis(release.text("extendedSupportEnds") + "T00:00:00Z") + 86400000
+    forced := finite(end) ? jsonValue(floor((end - time) / 86400000)) : jsonValue(null)
+    policy := chargedByPolicy(decl,fields)
+    surcharge := release.get("surcharge")
+    charged := surcharge.present() && policy
+    upcoming := time < start
+    status := upcoming ? "upcoming" : finite(end) && time >= end ? "end-of-life" : charged ? "surcharged" : "unsupported"
+    var notes: string[] = []
+    if release.text("note") != "" { notes.push(release.text("note")) }
+    if !policy && decl.text("notChargedNote") != "" { notes.push(decl.text("notChargedNote")) }
+    quantity := charged ? quantityFor(decl,fields) : jsonValue(null)
+    price := estimate(charged ? surcharge : jsonValue(null),quantity,upcoming ? start : time,upcoming)
+    return info.merge(Json {
+        region: nullable(supportValue(fields.get(decl.text("regionFieldKey")))),
+        engine: nullable(supportValue(fields.get(decl.text("engineFieldKey")))),
+        releaseId: release.text("id"), product: release.text("product"),
+        currentVersion: supportValue(fields.get(decl.text("versionFieldKey"))), targetVersion: release.text("targetVersion"),
+        status, standardSupportEnds: release.text("standardSupportEnds"),
+        surchargeStartsOn: substring(isoFromMillis(start),0,10), daysUntilSurcharge: days,
+        extendedSupportEnds: nullable(release.text("extendedSupportEnds")), daysUntilForcedUpgrade: forced,
+        charged, pricingUrl: nullable(surcharge.text("pricingUrl")), upgradeUrl: release.text("upgradeUrl"),
+        note: nullable(join(notes," "))
+    }).merge(price)
+}
+
+func urgency(status: string) number {
+    return status == "end-of-life" ? 0 : status == "surcharged" ? 1 : status == "unsupported" ? 2 : 3
+}
+
+func cost(row: Json) number {
+    return row.get("monthlySurcharge").present() ? row.num("monthlySurcharge") : -1
+}
+
+func order(a: Json, b: Json) number {
+    rank := urgency(a.text("status")) - urgency(b.text("status"))
+    if rank != 0 { return rank }
+    if cost(a) != cost(b) { return cost(b) - cost(a) }
+    delta := a.num("daysUntilSurcharge") - b.num("daysUntilSurcharge")
+    if delta != 0 { return delta }
+    label := compareLabels(a.text("displayName"),b.text("displayName"))
+    return label != 0 ? label : compareLabels(a.text("resourceId"),b.text("resourceId"))
+}
+
+func totals(items: Json[], upcoming: bool) Json[] {
+    amounts := dict<number>()
+    for item in items {
+        status := item.text("status")
+        if (status == "upcoming") != upcoming || status == "unsupported" { continue }
+        currency := item.text("currency")
+        if currency == "" || !item.get("monthlySurcharge").present() { continue }
+        amounts.put(currency,amounts.getOr(currency,0) + item.num("monthlySurcharge"))
+    }
+    var rows: Json[] = []
+    for currency in amounts.keys() {
+        rows.push(Json { currency, monthly: round(amounts.getOr(currency,0) * 100) / 100 })
+    }
+    return sorted(rows,(a: Json,b: Json) => a.num("monthly") != b.num("monthly") ?
+        b.num("monthly") - a.num("monthly") : compareLabels(a.text("currency"),b.text("currency")))
+}
+
+export func localSupport(input: Json, time: number, lead: number) Json {
+    if input.text("error") != "" { return input }
+    accounts := indexBy(input.rows("accounts"),"id")
+    types := typeIndex(input)
+    var items: Json[] = []
+    var counts = Json { "end-of-life": 0, surcharged: 0, unsupported: 0, upcoming: 0 }
+    for row in input.rows("resources") {
+        kind := types.get(typeKey(row))
+        decl := kind.get("extendedSupport")
+        fields := row.get("fields")
+        account := accounts.get(row.text("accountId"))
+        if !decl.present() || fields.kind() != "object" || !account.present() || account.text("pluginId") != row.text("pluginId") { continue }
+        release := supportRelease(decl,fields)
+        if !release.present() { continue }
+        item := finding(identity(row,kind,account),decl,fields,release,time,lead)
+        if !item.present() { continue }
+        items.push(item)
+        key := item.text("status")
+        counts = counts.set(key,counts.num(key) + 1)
+    }
+    findings := sorted(items,(a: Json,b: Json) => order(a,b))
+    return Json {
+        findings, totalCount: findings.length, counts, currentMonthly: totals(findings,false),
+        upcomingMonthly: totals(findings,true), leadDays: lead, generatedAt: isoFromMillis(time)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { includes } from "std/collections"
+    import { endsWith, toUpper } from "std/str"
+    import { inventoryDefinitions } from "@infrawrench/ship-plugins/catalog"
+    import { strings } from "../../records"
+
+    func makeResource(pluginId: string, resourceTypeId: string, id: string, fields: Json) Json {
+        return Json {
+            id,
+            pluginId,
+            resourceTypeId,
+            accountId: pluginId,
+            displayName: id,
+            externalId: null,
+            fields,
+            lastSyncedAt: "2026-12-01T00:00:00.000Z"
+        }
+    }
+
+    [test]
+    func all_published_releases_agree_on_urgency_policy_exclusions_quantities_price_tiers_and_totals() {
+        plugins := inventoryDefinitions().list()
+        var accounts: Json[] = []
+        var resources: Json[] = []
+
+        for plugin in plugins {
+            pid := plugin.text("id")
+            accounts.push(Json {
+                id: pid,
+                displayName: plugin.text("displayName") + " test",
+                pluginId: pid
+            })
+            for rt in plugin.rows("resourceTypes") {
+                decl := rt.get("extendedSupport")
+                if !decl.present() { continue }
+                tid := rt.text("id")
+                supportKeys := strings(rt.rows("supportFields"))
+                versionKey := decl.text("versionFieldKey")
+                assert(includes(supportKeys, versionKey))
+                engineKey := decl.text("engineFieldKey")
+                regionKey := decl.text("regionFieldKey")
+                qtyKey := decl.text("quantityFieldKey")
+                for rel in decl.rows("releases") {
+                    rid := rel.text("id")
+                    var fields = Json {}
+                    fields = fields.set(versionKey, "v" + rel.rows("versions")[0].asText() + ".3")
+                    if engineKey != "" && rel.rows("engines").length > 0 {
+                        fields = fields.set(engineKey, toUpper(rel.rows("engines")[0].asText()))
+                    }
+                    if regionKey != "" { fields = fields.set(regionKey, "test-region") }
+                    if qtyKey != "" { fields = fields.set(qtyKey, " 3.25 ") }
+                    var excluded = fields
+                    for cond in decl.rows("chargedWhen") {
+                        fkey := cond.text("fieldKey")
+                        inVals := cond.rows("in")
+                        notInVals := cond.rows("notIn")
+                        fields = fields.set(fkey, inVals.length > 0 ? inVals[0] : jsonValue("other"))
+                        excluded = excluded.set(fkey, notInVals.length > 0 ? notInVals[0] : jsonValue("other"))
+                    }
+                    badQuantity := qtyKey != "" ? fields.set(qtyKey, false) : jsonValue(null)
+                    bags := [fields, excluded, badQuantity]
+                    for i, bag := range bags {
+                        resources.push(makeResource(pid, tid, pid + "-" + tid + "-" + rid + "-" + i, bag))
+                    }
+                }
+            }
+        }
+
+        assert(resources.length > 200)
+        input := Json { plugins, accounts, resources }
+        times := [
+            isoMillis("2025-05-01T00:00:00Z"),
+            isoMillis("2026-12-22T12:06:00Z"),
+            isoMillis("2028-02-29T23:59:59Z")
+        ]
+        for instant in times {
+            report := localSupport(input, instant, 90)
+            findings := report.rows("findings")
+            assert(report.num("totalCount") > 0)
+            assertEq(report.num("totalCount"), findings.length)
+            assertEq(report.num("leadDays"), 90)
+            assertEq(report.text("generatedAt"), isoFromMillis(instant))
+            assert(!report.get("billing").exists())
+
+            var eol = 0
+            var sur = 0
+            var unsup = 0
+            var up = 0
+            var prev = jsonValue(null)
+            for item in findings {
+                st := item.text("status")
+                if st == "end-of-life" { eol = eol + 1 }
+                else if st == "surcharged" { sur = sur + 1 }
+                else if st == "unsupported" { unsup = unsup + 1 }
+                else if st == "upcoming" { up = up + 1 }
+                if prev.present() { assert(order(prev, item) <= 0) }
+                prev = item
+
+                if endsWith(item.text("resourceId"), "-2") {
+                    assert(!item.get("quantity").present())
+                    assert(!item.get("monthlySurcharge").present())
+                    assertEq(item.text("costBasis"), "unpriced")
+                }
+                if !item.flag("charged") {
+                    assert(!item.get("monthlySurcharge").present())
+                    assertEq(item.text("costBasis"), "unpriced")
+                }
+            }
+            counts := report.get("counts")
+            assertEq(counts.num("end-of-life"), eol)
+            assertEq(counts.num("surcharged"), sur)
+            assertEq(counts.num("unsupported"), unsup)
+            assertEq(counts.num("upcoming"), up)
+            assertEq(eol + sur + unsup + up, findings.length)
+
+            assert(report.get("currentMonthly").equivalent(jsonValue(totals(findings, false))))
+            assert(report.get("upcomingMonthly").equivalent(jsonValue(totals(findings, true))))
+        }
+    }
+
+    [test]
+    func future_surcharge_grace_period_and_forced_upgrade_use_utc_day_boundaries() {
+        release := Json {
+            id: "one",
+            product: "Database",
+            versions: ["1.2"],
+            standardSupportEnds: "2026-12-31",
+            extendedSupportEnds: "2027-01-31",
+            targetVersion: "2",
+            upgradeUrl: "https://fixture.invalid/guide",
+            surcharge: Json {
+                currency: "EUR",
+                unit: "cluster-hour",
+                pricingUrl: "https://fixture.invalid/prices",
+                tiers: [
+                    Json { from: "2027-01-02", label: "First", rate: 0.13 },
+                    Json { from: "2027-01-30", label: "Next", rate: 0.25 }
+                ]
+            }
+        }
+        versions := [jsonValue("v1.2.3"), jsonValue("1.20"), jsonValue("1.2beta"), jsonValue("1.2-rc"), jsonValue(true)]
+        var resources: Json[] = []
+        for i, ver := range versions {
+            resources.push(makeResource("lab", "db", "r" + i, Json { version: ver }))
+        }
+        input := Json {
+            plugins: [
+                Json {
+                    id: "lab",
+                    displayName: "Lab",
+                    resourceTypes: [
+                        Json {
+                            id: "db",
+                            displayName: "Database",
+                            extendedSupport: Json {
+                                versionFieldKey: "version",
+                                releases: [release]
+                            }
+                        }
+                    ]
+                }
+            ],
+            accounts: [Json { id: "lab", pluginId: "lab", displayName: "Lab" }],
+            resources
+        }
+
+        begins := isoMillis("2027-01-01T00:00:00Z")
+        dayMs := 86400000
+
+        // 91 days before surcharge: outside 90-day lead window
+        tooEarly := localSupport(input, begins - 91 * dayMs, 90)
+        assertEq(tooEarly.num("totalCount"), 0)
+        assertEq(tooEarly.rows("findings").length, 0)
+        assertEq(tooEarly.rows("currentMonthly").length, 0)
+        assertEq(tooEarly.rows("upcomingMonthly").length, 0)
+
+        // 90 days before surcharge: enters upcoming at first tier rate (0.13 * 730 = 94.9)
+        onEdge := localSupport(input, begins - 90 * dayMs, 90)
+        assertEq(onEdge.num("totalCount"), 2)
+        assertEq(onEdge.rows("findings")[0].text("resourceId"), "r0")
+        assertEq(onEdge.rows("findings")[1].text("resourceId"), "r3")
+        assertEq(onEdge.rows("findings")[0].text("status"), "upcoming")
+        assertEq(onEdge.rows("findings")[0].num("daysUntilSurcharge"), 90)
+        assertEq(onEdge.rows("findings")[0].num("daysUntilForcedUpgrade"), 121)
+        assertEq(onEdge.rows("findings")[0].text("tierLabel"), "First")
+        assertEq(onEdge.rows("findings")[0].num("monthlySurcharge"), 94.9)
+        assertEq(onEdge.rows("findings")[0].text("costBasis"), "list-price")
+        assert(onEdge.rows("findings")[0].get("nextTier").equivalent(Json { from: "2027-01-30", label: "Next", monthlySurcharge: 182.5 }))
+        assert(onEdge.get("upcomingMonthly").equivalent(jsonValue([Json { currency: "EUR", monthly: 189.8 }])))
+        assertEq(onEdge.rows("currentMonthly").length, 0)
+
+        // 1 ms before surcharge starts: still upcoming with 0 days remaining
+        justBefore := localSupport(input, begins - 1, 90)
+        assertEq(justBefore.num("totalCount"), 2)
+        assertEq(justBefore.rows("findings")[0].text("status"), "upcoming")
+        assertEq(justBefore.rows("findings")[0].num("daysUntilSurcharge"), 0)
+        assertEq(justBefore.rows("findings")[0].num("daysUntilForcedUpgrade"), 31)
+        assertEq(justBefore.rows("findings")[0].num("monthlySurcharge"), 94.9)
+
+        // Exact surcharge start (2027-01-01): grace period before first tier (2027-01-02)
+        grace := localSupport(input, begins, 90)
+        assertEq(grace.num("totalCount"), 2)
+        assertEq(grace.rows("findings")[0].text("status"), "surcharged")
+        assertEq(grace.rows("findings")[0].num("daysUntilSurcharge"), 0)
+        assertEq(grace.rows("findings")[0].num("daysUntilForcedUpgrade"), 31)
+        assertEq(grace.rows("findings")[0].get("tierLabel").kind(), "null")
+        assertEq(grace.rows("findings")[0].get("monthlySurcharge").kind(), "null")
+        assertEq(grace.rows("findings")[0].text("costBasis"), "unpriced")
+        assert(grace.rows("findings")[0].get("nextTier").equivalent(Json { from: "2027-01-02", label: "First", monthlySurcharge: 94.9 }))
+        assertEq(grace.rows("currentMonthly").length, 0)
+
+        // First tier begins (2027-01-02)
+        tierOne := localSupport(input, begins + dayMs, 90)
+        assertEq(tierOne.rows("findings")[0].text("status"), "surcharged")
+        assertEq(tierOne.rows("findings")[0].num("daysUntilSurcharge"), -1)
+        assertEq(tierOne.rows("findings")[0].num("daysUntilForcedUpgrade"), 30)
+        assertEq(tierOne.rows("findings")[0].text("tierLabel"), "First")
+        assertEq(tierOne.rows("findings")[0].num("monthlySurcharge"), 94.9)
+        assert(tierOne.get("currentMonthly").equivalent(jsonValue([Json { currency: "EUR", monthly: 189.8 }])))
+
+        // Last day of extended support (2027-01-31): second tier (0.25 * 730 = 182.5), still surcharged
+        tierTwo := localSupport(input, begins + 30 * dayMs, 90)
+        assertEq(tierTwo.rows("findings")[0].text("status"), "surcharged")
+        assertEq(tierTwo.rows("findings")[0].num("daysUntilSurcharge"), -30)
+        assertEq(tierTwo.rows("findings")[0].num("daysUntilForcedUpgrade"), 1)
+        assertEq(tierTwo.rows("findings")[0].text("tierLabel"), "Next")
+        assertEq(tierTwo.rows("findings")[0].num("monthlySurcharge"), 182.5)
+        assertEq(tierTwo.rows("findings")[0].get("nextTier").kind(), "null")
+        assert(tierTwo.get("currentMonthly").equivalent(jsonValue([Json { currency: "EUR", monthly: 365 }])))
+
+        // Day after extended support ends (2027-02-01): end-of-life forced upgrade
+        eol := localSupport(input, begins + 31 * dayMs, 90)
+        assertEq(eol.rows("findings")[0].text("status"), "end-of-life")
+        assertEq(eol.rows("findings")[0].num("daysUntilSurcharge"), -31)
+        assertEq(eol.rows("findings")[0].num("daysUntilForcedUpgrade"), 0)
+        assertEq(eol.rows("findings")[0].text("tierLabel"), "Next")
+        assertEq(eol.rows("findings")[0].num("monthlySurcharge"), 182.5)
+        assert(eol.get("currentMonthly").equivalent(jsonValue([Json { currency: "EUR", monthly: 365 }])))
+    }
+}

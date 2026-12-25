@@ -1,0 +1,242 @@
+import { trim, trimEnd, padStart, replace } from "std/str"
+import { testPattern } from "std/regex"
+import { includes, concat, chunk } from "std/collections"
+import { strings } from "../../records"
+import { addTier, dropTier } from "./billing"
+import { fieldNames, pricingFunctions, expressionProblem } from "./expression"
+import { compactInput } from "./controls"
+import { replaceRow, toggleItem } from "./form"
+import { Check } from "./EditorFields"
+
+export func TierEditor(tiers: Json[], change: (next: Json[]) => void) {
+    return (
+        <div class="flex flex-col gap-1">
+            {tiers.map((tier,i) => (
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <span class="w-28 text-on-surface-secondary">
+                        {(i+1 == tiers.length ? "above " : "from ") + (i == 0 ? "0" : tiers[i-1].text("upTo")) + (i+1 == tiers.length ? "" : " to")}
+                    </span>
+                    {i+1 < tiers.length ? (
+                        <input type="number" id={"billing-tier-limit-" + i} ariaLabel={"Tier " + (i+1) + " upper bound"} class={compactInput() + " w-28"} value={tier.text("upTo")}
+                            onInput={(v) => { change(replaceRow(tiers,i,tier.set("upTo",v))) }} />
+                    ) : null}
+                    <input type="number" id={"billing-tier-percent-" + i} ariaLabel={"Tier " + (i+1) + " percent"} class={compactInput() + " w-20"} value={tier.text("percent")}
+                        onInput={(v) => { change(replaceRow(tiers,i,tier.set("percent",v))) }} />
+                    <span class="text-on-surface-muted">%</span>
+                    {tiers.length > 1 ? <button class="text-danger" onClick={() => { change(dropTier(tiers,i)) }}>Remove</button> : null}
+                </div>
+            ))}
+            <button class="self-start text-xs text-on-surface-secondary underline" onClick={() => { change(addTier(tiers)) }}>Add a tier</button>
+        </div>
+    )
+}
+
+func condition(field: string, value: string) string {
+    quoted := "\"" + replace(replace(value,"\\","\\\\"),"\"","\\\"") + "\""
+    if field == "tag" {
+        key := testPattern("^[A-Za-z_][A-Za-z0-9_]*$","",value) ? "." + value : "[" + quoted + "]"
+        return "tag" + key + " == \"\""
+    }
+    return field + " == " + quoted
+}
+
+func Reference() {
+    fields := Json {
+        cost: "This line's amount so far, after every earlier rule.",
+        collected: "What the provider charged for this line, before any rule.",
+        list_cost: "The provider's public on-demand price for this line, or the collected amount when the provider reports none.",
+        has_list_price: "Whether the provider reported a public price for this line.",
+        usage: "The usage quantity behind this line.", unit: "The unit of `usage`, e.g. Hrs or GB-Mo.",
+        service: "The provider's service name.", provider: "The provider id, e.g. aws or gcp.",
+        account: "The cloud account's id.", account_name: "The cloud account's display name.",
+        region: "The provider region.", charge_type: "usage, commitment_covered_usage, credit, tax, and so on.",
+        currency: "The line's currency, e.g. USD.", month: "The calendar month, as YYYY-MM.",
+        customer: "The managed account (customer) being invoiced, or empty.",
+        "tag.key": "A tag's value, or empty when the line does not carry it."
+    }
+    functions := Json {
+        min: "The smallest of its arguments.", max: "The largest of its arguments.", abs: "The absolute value.",
+        round: "Round to a number of decimal places (default 2, at most 6).",
+        contains: "Whether the first string contains the second.", starts_with: "Whether the first string starts with the second.",
+        ends_with: "Whether the first string ends with the second.", lower: "The string in lower case.",
+        has_tag: "Whether the line carries the tag at all."
+    }
+    names := concat(concat(fieldNames(),["tag.key"]),pricingFunctions())
+    rows := chunk(names,2)
+    return (
+        <div class="flex flex-col gap-1 text-xs text-on-surface-muted">
+            <p class="leading-[16.5px] whitespace-normal">
+                {"The expression gives the line’s new cost. Write "}<code>if</code>{" condition "}<code>then</code>
+                {" cost to change only matching lines. Without an "}<code>else</code>{", other lines keep their cost. Conditions use "}
+                <code>==</code>{", "}<code>!=</code>{", "}<code>{"<"}</code>{", "}<code>{">"}</code>{", "}
+                <code>and</code>{", "}<code>or</code>{", "}<code>not</code>{" and "}<code>in […]</code>{". Text is compared exactly."}
+            </p>
+            <div class="flex flex-col gap-0.5">
+                {rows.map((row) => (
+                    <div class="flex items-start gap-0.5">
+                        {row.map((key) => (
+                            <p class="flex-1 min-w-0 leading-[16.5px] whitespace-normal">
+                                <code>{key + (functions.get(key).present() ? "()" : "")}</code>{" " + fields.text(key) + functions.text(key)}
+                            </p>
+                        ))}
+                        {row.length == 1 ? <div class="flex-1" /> : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func ExpressionEditor(value: string, page: Json, change: (next: string) => void) {
+    var reference = false
+    problem := trim(value) == "" ? Json {} : expressionProblem(value)
+    return (
+        <div class="flex flex-col gap-1">
+            <textarea ariaLabel="Pricing expression" id="billing-expression" value={value} class={compactInput() + " h-[62px] w-full font-mono text-xs"}
+                placeholder={"if service == \"AmazonEC2\" and tag.env == \"prod\" then cost * 1.1"} onInput={(v) => { change(v) }} />
+            {problem.text("error") != "" ? (
+                <div role="alert" class="flex flex-col text-xs text-warning">
+                    <span class="font-mono whitespace-pre">{replace(value,"\n"," ") + "\n" + padStart("^",problem.num("pos")+1," ")}</span>
+                    <span class="whitespace-normal">{"Character " + (problem.num("pos")+1) + ": " + problem.text("message")}</span>
+                </div>
+            ) : trim(value) != "" ? <span class="text-xs text-success">The expression is valid.</span> : null}
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="text-on-surface-muted">Insert:</span>
+                {["service","provider","account","tag"].map((dim) => (
+                    <select value="" ariaLabel={dim == "tag" ? "Insert a tag" : "Insert " + (dim == "account" ? "an " : "a ") + dim + " condition"}
+                        class={compactInput() + (dim == "tag" ? " w-[74px]" : dim == "service" ? " w-[100px]" : " w-[106px]")} onChange={(v) => {
+                            if v != "" { change((trim(value) == "" ? "" : trimEnd(value) + " ") + condition(dim,v)) }
+                        }}>
+                        <option value="">{dim + "…"}</option>
+                        {page.rows(dim == "tag" ? "tag-keys" : dim).map((item) => <option value={item.text("value")}>{item.text("label")}</option>)}
+                    </select>
+                ))}
+            </div>
+            <button class="self-start text-xs text-on-surface-muted" ariaLabel="Expression reference" ariaExpanded={reference}
+                onClick={() => { reference = !reference }}>{(reference ? "▾ " : "▸ ") + "Expression reference"}</button>
+            {reference ? <Reference /> : null}
+        </div>
+    )
+}
+
+export func Customers(page: Json, ids: Json[], change: (next: string[]) => void) {
+    selected := strings(ids)
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <span class="text-on-surface-secondary">Customers whose invoices this prices (none ticked means every customer)</span>
+            {!page.flag("invoices") ? (
+                <p class="text-on-surface-muted whitespace-normal">Limiting a rule to particular customers needs the invoices:read permission to list them.</p>
+            ) : page.rows("customers").length == 0 ? (
+                <p class="text-on-surface-muted">No managed accounts yet; add customers under Invoices.</p>
+            ) : (
+                <div class="flex flex-wrap gap-3">
+                    {page.rows("customers").map((item) => (
+                        <Check label={item.text("name")} checked={includes(selected,item.text("id"))}
+                            change={(v: bool) => { change(toggleItem(selected,item.text("id"))) }} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml, controlClick, controlChange } from "std/testing"
+
+    [test]
+    func expression_condition_pickers_escape_names_and_reference_covers_full_vocabulary() {
+        var updates: string[] = []
+        page := Json {
+            account: [Json { value: "team/\"A\"", label: "Team A" }],
+            service: [Json { value: "Ops\\East\tA", label: "East A" }],
+            "tag-keys": [
+                Json { value: "team", label: "Team" },
+                Json { value: "delivery-team", label: "Delivery Team" },
+            ],
+        }
+        editor := ExpressionEditor("if  ", page, (next: string) => { updates.push(next) })
+
+        controlChange(editor, "Insert an account condition", "team/\"A\"")
+        controlChange(editor, "Insert a service condition", "Ops\\East\tA")
+        controlChange(editor, "Insert a tag", "team")
+        controlChange(editor, "Insert a tag", "delivery-team")
+        controlChange(editor, "Insert a tag", "")
+
+        assertEq(updates, [
+            "if account == \"team/\\\"A\\\"\"",
+            "if service == \"Ops\\\\East\tA\"",
+            "if tag.team == \"\"",
+            "if tag[\"delivery-team\"] == \"\"",
+        ])
+        assert(!contains(renderHtml(editor), "Text is compared exactly."))
+
+        controlClick(editor, "Expression reference")
+        reference := renderHtml(editor)
+        assertContains(reference, "Text is compared exactly.")
+
+        fieldList := [
+            "cost",
+            "collected",
+            "list_cost",
+            "has_list_price",
+            "usage",
+            "unit",
+            "service",
+            "provider",
+            "account",
+            "account_name",
+            "region",
+            "charge_type",
+            "currency",
+            "month",
+            "customer",
+        ]
+        fieldDescs := [
+            "This line's amount so far, after every earlier rule.",
+            "What the provider charged for this line, before any rule.",
+            "The provider's public on-demand price for this line, or the collected amount when the provider reports none.",
+            "Whether the provider reported a public price for this line.",
+            "The usage quantity behind this line.",
+            "The unit of `usage`, e.g. Hrs or GB-Mo.",
+            "The provider's service name.",
+            "The provider id, e.g. aws or gcp.",
+            "The cloud account's id.",
+            "The cloud account's display name.",
+            "The provider region.",
+            "usage, commitment_covered_usage, credit, tax, and so on.",
+            "The line's currency, e.g. USD.",
+            "The calendar month, as YYYY-MM.",
+            "The managed account (customer) being invoiced, or empty.",
+        ]
+        var fi = 0
+        for fi < fieldList.length {
+            assertContains(reference, "<code>" + fieldList[fi] + "</code>")
+            assertContains(reference, fieldDescs[fi])
+            fi = fi + 1
+        }
+
+        funcList := ["min", "max", "abs", "round", "contains", "starts_with", "ends_with", "lower", "has_tag"]
+        funcDescs := [
+            "The smallest of its arguments.",
+            "The largest of its arguments.",
+            "The absolute value.",
+            "Round to a number of decimal places (default 2, at most 6).",
+            "Whether the first string contains the second.",
+            "Whether the first string starts with the second.",
+            "Whether the first string ends with the second.",
+            "The string in lower case.",
+            "Whether the line carries the tag at all.",
+        ]
+        var fni = 0
+        for fni < funcList.length {
+            assertContains(reference, "<code>" + funcList[fni] + "()</code>")
+            assertContains(reference, funcDescs[fni])
+            fni = fni + 1
+        }
+
+        controlClick(editor, "Expression reference")
+        assert(!contains(renderHtml(editor), "Text is compared exactly."))
+    }
+}

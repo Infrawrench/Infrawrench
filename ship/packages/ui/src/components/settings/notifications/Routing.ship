@@ -1,0 +1,187 @@
+import { concat } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { localTimeZone } from "std/time"
+import { dateLabel, textOr } from "../../records"
+import { replaceRow, swapRows, removeRow } from "../costs/form"
+import { Notice, pushOptions } from "./Common"
+import { ConditionRow, RuleSelect, RuleToggle, QuietWindow, ruleInput } from "./RuleControls"
+import { Destinations } from "./Destinations"
+import { blankRule, newCondition, routingPayload, ruleProblem, canSaveRules, conditionFields, optionLabel } from "./rules"
+
+func firstWindow() Json {
+    var days: number[] = []
+    return Json { timezone: textOr(localTimeZone(),"UTC"), startMinute: 1320, endMinute: 480, days, urgentOverride: "critical" }
+}
+
+func firstEscalation() Json {
+    var destinations: Json[] = []
+    return Json { afterMinutes: 15, destinations }
+}
+
+func RuleTiming(field: string, rule: Json, data: Json, busy: bool, change: (next: Json) => void) {
+    quiet := rule.get("quietHours")
+    escalation := rule.get("escalation")
+    var showQuiet = false
+    var showEscalation = false
+    return (
+        <div class="flex flex-col gap-3">
+            <button class="self-start text-xs text-on-surface-tertiary" ariaExpanded={showQuiet} ariaLabel="Quiet hours"
+                onClick={() => { showQuiet = !showQuiet }}>{(showQuiet ? "▾ " : "▸ ") + "Quiet hours · " + (quiet.present() ? "on" : "off")}</button>
+            {showQuiet ? (
+                <div class="flex flex-col gap-2 pl-3 border-l border-border/60">
+                    <RuleToggle field={field + "-quiet"} label="Hold matching alerts during a window" busy={busy} value={quiet.present()}
+                        change={(v: bool) => { change(rule.set("quietHours",v ? firstWindow() : jsonValue(null))) }} />
+                    {quiet.present() ? <QuietWindow field={field} rule={rule} busy={busy} change={(next: Json) => { change(rule.set("quietHours",next)) }} /> : null}
+                </div>
+            ) : null}
+            <button class="self-start text-xs text-on-surface-tertiary" ariaExpanded={showEscalation} ariaLabel="Escalation"
+                onClick={() => { showEscalation = !showEscalation }}>{(showEscalation ? "▾ " : "▸ ") + "Escalation · " + (escalation.present() ? "after " + escalation.text("afterMinutes") + " min" : "off")}</button>
+            {showEscalation ? (
+                <div class="flex flex-col gap-2 pl-3 border-l border-border/60">
+                    <RuleToggle field={field + "-escalate"} label="Escalate if nobody acknowledges" busy={busy} value={escalation.present()}
+                        change={(v: bool) => { change(rule.set("escalation",v ? firstEscalation() : jsonValue(null))) }} />
+                    {escalation.present() ? (
+                        <div class="flex flex-col gap-2">
+                            <div class="flex items-center gap-2 text-sm text-on-surface-tertiary">
+                                <span>If nobody acknowledges within</span>
+                                <input type="number" class={ruleInput() + " w-24"} id={field + "-wait"} ariaLabel="Minutes to wait before escalating"
+                                    value={escalation.text("afterMinutes")} disabled={busy} onInput={(v: string) => {
+                                        n := parseNumber(v)
+                                        change(rule.set("escalation",escalation.set("afterMinutes",finite(n) ? n : 0)))
+                                    }} />
+                                <span>minutes, send to</span>
+                            </div>
+                            <Destinations field={field + "-escalation"} data={data} values={escalation.rows("destinations")} escalation={true} busy={busy}
+                                change={(next: Json[]) => { change(rule.set("escalation",escalation.set("destinations",next))) }} />
+                            <p class="text-xs text-on-surface-faint whitespace-normal">Acknowledge from the button on the Slack message. Alerts sent only to Teams or push have no way to be acknowledged, so they will always escalate.</p>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func RuleCard(rule: Json, index: number, total: number, catalog: Json, busy: bool, change: (next: Json) => void, remove: () => void, move: (delta: number) => void) {
+    var added = "trigger"
+    field := "rule-" + rule.text("id")
+    order := index + 1
+    problem := ruleProblem(rule)
+    clauses := rule.rows("conditions")
+    return (
+        <div class="flex flex-col gap-3 border border-border rounded-lg p-4 min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs text-on-surface-faint w-6 shrink-0">{"" + order}</span>
+                <input id={field + "-name"} ariaLabel={"Name of rule " + order} class={ruleInput() + " flex-1 min-w-48 font-medium"}
+                    value={rule.text("name")} placeholder="Rule name" disabled={busy} onInput={(v: string) => { change(rule.set("name",v)) }} />
+                <RuleToggle field={field + "-enabled"} label="Enabled" busy={busy} value={rule.flag("enabled")}
+                    change={(v: bool) => { change(rule.set("enabled",v)) }} />
+                <button class="px-1.5 text-xs text-on-surface-tertiary disabled:opacity-30" ariaLabel={"Move rule " + order + " up"} disabled={busy || index == 0}
+                    onClick={() => { move(-1) }}>↑</button>
+                <button class="px-1.5 text-xs text-on-surface-tertiary disabled:opacity-30" ariaLabel={"Move rule " + order + " down"} disabled={busy || index == total - 1}
+                    onClick={() => { move(1) }}>↓</button>
+                <button class="text-xs text-danger hover:text-danger-strong" disabled={busy}
+                    ariaLabel={"Delete rule " + order + (rule.text("name") == "" ? "" : ", " + rule.text("name"))} onClick={remove}>Delete</button>
+            </div>
+            <div class="flex flex-col gap-2">
+                <h4 class="text-xs font-semibold text-on-surface-tertiary uppercase tracking-wide">When</h4>
+                {clauses.length == 0 ? <p class="text-xs text-on-surface-faint">No conditions. This rule matches every alert.</p> : null}
+                {clauses.map((condition,i) => (
+                    <ConditionRow field={field + "-c" + i} condition={condition} catalog={catalog} busy={busy}
+                        change={(next: Json) => { change(rule.set("conditions",replaceRow(clauses,i,next))) }}
+                        remove={() => { change(rule.set("conditions",removeRow(clauses,i))) }} />
+                ))}
+                <div class="flex items-center gap-2">
+                    <RuleSelect field={field + "-condition"} label="Condition to add" options={conditionFields()} value={added} busy={busy}
+                        change={(v: string) => { added = v }} />
+                    <button class="text-xs text-info hover:text-info-strong" disabled={busy}
+                        onClick={() => { change(rule.set("conditions",concat(clauses,[newCondition(added)]))) }}>Add condition</button>
+                    <span class="text-xs text-on-surface-faint">all conditions must match</span>
+                </div>
+            </div>
+            <div class="flex flex-col gap-2">
+                <h4 class="text-xs font-semibold text-on-surface-tertiary uppercase tracking-wide">Send to</h4>
+                <Destinations field={field} data={catalog} values={rule.rows("destinations")} escalation={false} busy={busy}
+                    change={(values: Json[]) => { change(rule.set("destinations",values)) }} />
+                {rule.rows("destinations").length == 0 ? <p class="text-xs text-warning whitespace-normal">No destinations. Matching alerts are dropped and never reach the rules below.</p> : null}
+            </div>
+            <RuleToggle field={field + "-stop"} label="Stop here (don't evaluate the rules below)" value={!rule.flag("continueOnMatch")} busy={busy}
+                change={(v: bool) => { change(rule.set("continueOnMatch",!v)) }} />
+            <RuleTiming field={field} rule={rule} data={catalog} busy={busy} change={change} />
+            {problem != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{problem}</p> : null}
+        </div>
+    )
+}
+
+func deliveryText(row: Json) string {
+    state := row.text("state")
+    label := optionLabel(["held|Held for quiet hours","awaiting_ack|Waiting for acknowledgement","sent|Sent","acknowledged|Acknowledged","escalated|Escalated","expired|Given up"],state)
+    var result = optionLabel(concat(pushOptions(),["weeklyDigest|Weekly digest"]),row.text("trigger")) + " · " + label
+    if row.text("ruleName") != "" { result = result + " · " + row.text("ruleName") }
+    if state == "held" && row.text("deliverAfter") != "" { result = result + " · sends " + dateLabel(row.text("deliverAfter"),"instant") }
+    if state == "awaiting_ack" && row.text("escalateAt") != "" { result = result + " · escalates " + dateLabel(row.text("escalateAt"),"instant") }
+    return result
+}
+
+export func AlertRouting(data: Json, draft: Json, feedback: Json, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    raw := data.get("/alert-rules")
+    catalog := raw.set("paging",data.get("/paging-providers/destinations").rows("accounts"))
+    deliveries := data.rows("/alert-rules/deliveries?limit=20")
+    dirty := draft.get("rules").present()
+    rules := dirty ? draft.rows("rules") : raw.rows("rules")
+    busy := feedback.text("pending") != ""
+    serial := draft.num("serial") + 1
+    valid := canSaveRules(rules)
+    return (
+        <div class="rounded-xl border border-border p-5 flex flex-col gap-4">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-sm font-semibold text-on-surface-secondary">Alert routing</h2>
+                <p class="text-xs text-on-surface-muted whitespace-normal">Rules run top to bottom, and the first match decides where an alert goes unless it says to continue. Put specific rules above general ones.</p>
+            </div>
+            {raw.flag("usingDefaults") && !dirty ? (
+                <div class="rounded-lg border border-border/60 bg-surface-sunken/40 p-3 flex flex-col gap-2">
+                    <p class="text-xs text-on-surface-secondary whitespace-normal">You haven't written any rules, so alerts follow the default: everything except drift goes to every connected channel and to mobile push.</p>
+                    <button class="self-start text-xs text-info hover:text-info-strong disabled:opacity-50" disabled={busy}
+                        onClick={() => { onAction("POST","/alert-rules/adopt-defaults","","") }}>Start from the default and edit it</button>
+                </div>
+            ) : null}
+            {rules.length > 0 ? (
+                <div class="flex flex-col gap-3">
+                    {rules.map((rule,i) => (
+                        <RuleCard rule={rule} index={i} total={rules.length} catalog={catalog} busy={busy}
+                            change={(next: Json) => { update(Json { rules: replaceRow(rules,i,next) }) }}
+                            move={(delta: number) => { update(Json { rules: swapRows(rules,i,i + delta) }) }}
+                            remove={() => { update(Json { rules: removeRow(rules,i) }) }} />
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex flex-wrap items-center gap-3">
+                <button class="text-xs text-info hover:text-info-strong" disabled={busy} onClick={() => {
+                    update(Json { rules: concat(rules,[blankRule(rules.length,serial)]), serial })
+                }}>Add rule</button>
+                {dirty ? (
+                    <div class="flex items-center gap-3">
+                        <button class="rounded-md bg-accent px-3 py-1.5 text-xs text-on-accent disabled:opacity-50" disabled={busy || !valid}
+                            onClick={() => { if valid && !busy { onAction("PUT","/alert-rules",routingPayload(rules).encode(),"") } }}>{busy ? "Saving…" : "Save rules"}</button>
+                        <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary" disabled={busy}
+                            onClick={() => { update(Json { rules: jsonValue(null) }) }}>Discard changes</button>
+                    </div>
+                ) : null}
+            </div>
+            {feedback.text("error") != "" ? <Notice result={feedback} /> : null}
+            {deliveries.length > 0 ? (
+                <div class="pt-3 border-t border-border/50 flex flex-col gap-2">
+                    <h3 class="text-xs font-semibold text-on-surface-tertiary uppercase tracking-wide">Recent held and escalating alerts</h3>
+                    {deliveries.map((row) => (
+                        <div class="flex flex-col py-2 text-sm border-b border-border/50">
+                            <p class="text-on-surface-secondary truncate">{row.text("title")}</p>
+                            <p class="text-xs text-on-surface-tertiary whitespace-normal">{deliveryText(row)}</p>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}

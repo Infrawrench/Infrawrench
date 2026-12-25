@@ -1,0 +1,363 @@
+import { embed } from "std/embed"
+
+export struct PluginEntry {
+    id: string
+    displayName: string
+    egressHost: string
+    resourceTypeCount: number
+}
+
+export func pluginCatalog() PluginEntry[] {
+    return embed<PluginEntry[]>("./data/entries.json")
+}
+
+export func pluginInfo(pluginId: string) Json {
+    return embed<Json>("./data/details.json").get(pluginId)
+}
+
+func declarations(pluginId: string, key: string) string {
+    value := pluginInfo(pluginId).get(key)
+    return value.present() ? value.encode() : ""
+}
+
+export func credentialDeclarations(pluginId: string) string {
+    return declarations(pluginId, "fields")
+}
+
+export func checkDeclaration(pluginId: string) string {
+    return declarations(pluginId, "check")
+}
+
+export func resourceDeclarations(pluginId: string) string {
+    return declarations(pluginId, "types")
+}
+
+export func logoData(pluginId: string) string {
+    return pluginInfo(pluginId).text("logo")
+}
+
+export func pluginHasOAuth(pluginId: string) bool {
+    return pluginInfo(pluginId).flag("oauth")
+}
+
+export func inventoryDefinitions() Json {
+    return embed<Json>("./data/inventory.json")
+}
+
+export func inventoryFields() Json {
+    return embed<Json>("./data/inventoryFields.json")
+}
+
+export func inventoryLabels() Json {
+    return embed<Json>("./data/inventoryLabels.json")
+}
+
+export func dependencyRules() Json {
+    return embed<Json>("./data/dependencyRules.json")
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { readJson } from "std/json"
+    import { contains, startsWith } from "std/str"
+    import { assert, assertEq, assertNe, assertContains } from "std/testing"
+
+    func findCatalogEntry(entries: PluginEntry[], pluginId: string) PluginEntry {
+        for entry in entries {
+            if entry.id == pluginId {
+                return entry
+            }
+        }
+        return PluginEntry { id: "", displayName: "", egressHost: "", resourceTypeCount: 0 }
+    }
+
+    [test]
+    func catalog_entries_have_unique_ids_and_valid_manifests() {
+        entries := pluginCatalog()
+        assert(entries.length >= 153, "expected full plugin catalog")
+
+        seen := dict<string>()
+        for entry in entries {
+            assertNe(entry.id, "", "plugin id must not be empty")
+            assertNe(entry.displayName, "", "displayName must not be empty for " + entry.id)
+            assert(entry.resourceTypeCount > 0, "resourceTypeCount must be positive for " + entry.id)
+            assert(!seen.has(entry.id), "duplicate plugin id: " + entry.id)
+            seen.put(entry.id, entry.displayName)
+
+            info := pluginInfo(entry.id)
+            assert(info.present(), "missing details entry for " + entry.id)
+            assertEq(info.kind(), "object", "details entry must be an object for " + entry.id)
+            assertEq(
+                info.rows("types").length,
+                entry.resourceTypeCount,
+                "resourceTypeCount mismatch for " + entry.id
+            )
+        }
+    }
+
+    [test]
+    func known_provider_entries_match_expected_metadata() {
+        entries := pluginCatalog()
+
+        aws := findCatalogEntry(entries, "aws")
+        assertEq(aws.id, "aws")
+        assertEq(aws.displayName, "Amazon Web Services")
+        assertEq(aws.egressHost, "*.amazonaws.com")
+        assert(aws.resourceTypeCount >= 65, "aws should expose at least 65 resource types")
+
+        anthropic := findCatalogEntry(entries, "anthropic")
+        assertEq(anthropic.displayName, "Anthropic")
+        assertEq(anthropic.egressHost, "api.anthropic.com")
+
+        cloudflare := findCatalogEntry(entries, "cloudflare")
+        assertEq(cloudflare.displayName, "Cloudflare")
+        assertEq(cloudflare.egressHost, "api.cloudflare.com")
+
+        github := findCatalogEntry(entries, "github")
+        assertEq(github.displayName, "GitHub")
+        assertEq(github.egressHost, "api.github.com")
+
+        gcp := findCatalogEntry(entries, "gcp")
+        assertEq(gcp.displayName, "Google Cloud")
+        assertEq(gcp.egressHost, "*.googleapis.com")
+
+        // Self-hosted / user-endpoint providers intentionally declare an empty egressHost
+        sshEntry := findCatalogEntry(entries, "ssh")
+        assertEq(sshEntry.displayName, "SSH")
+        assertEq(sshEntry.egressHost, "")
+
+        k8s := findCatalogEntry(entries, "kubernetes")
+        assertEq(k8s.displayName, "Kubernetes")
+        assertEq(k8s.egressHost, "")
+    }
+
+    [test]
+    func plugin_info_and_declarations_handle_missing_plugins_and_keys() {
+        missing := pluginInfo("nonexistent-plugin-xyz")
+        assert(!missing.present(), "unknown plugin must not be present")
+        assertEq(missing.kind(), "missing")
+
+        assertEq(declarations("aws", "nonexistent-key"), "")
+        assertEq(declarations("nonexistent-plugin-xyz", "fields"), "")
+        assertEq(declarations("", "types"), "")
+
+        assertEq(credentialDeclarations("nonexistent-plugin-xyz"), "")
+        assertEq(checkDeclaration("nonexistent-plugin-xyz"), "")
+        assertEq(resourceDeclarations("nonexistent-plugin-xyz"), "")
+        assertEq(logoData("nonexistent-plugin-xyz"), "")
+        assertEq(pluginHasOAuth("nonexistent-plugin-xyz"), false)
+    }
+
+    [test]
+    func every_plugin_provides_logo_credentials_and_resource_declarations() {
+        for entry in pluginCatalog() {
+            logo := logoData(entry.id)
+            assert(startsWith(logo, "<svg"), "logo must start with <svg for " + entry.id)
+            assertContains(logo, "</svg>", "logo must close </svg> for " + entry.id)
+
+            credRaw := credentialDeclarations(entry.id)
+            assertNe(credRaw, "", "credentialDeclarations missing for " + entry.id)
+            credJson := readJson(credRaw)
+            assertEq(credJson.kind(), "array", "fields must encode a JSON array for " + entry.id)
+            assert(credJson.list().length > 0, "fields array must be non-empty for " + entry.id)
+
+            resRaw := resourceDeclarations(entry.id)
+            assertNe(resRaw, "", "resourceDeclarations missing for " + entry.id)
+            resJson := readJson(resRaw)
+            assertEq(resJson.kind(), "array", "types must encode a JSON array for " + entry.id)
+            assertEq(
+                resJson.list().length,
+                entry.resourceTypeCount,
+                "encoded types length mismatch for " + entry.id
+            )
+        }
+    }
+
+    [test]
+    func oauth_flags_match_supported_and_non_oauth_providers() {
+        assertEq(pluginHasOAuth("github"), true)
+        assertEq(pluginHasOAuth("cloudflare"), true)
+        assertEq(pluginHasOAuth("vercel"), true)
+        assertEq(pluginHasOAuth("supabase"), true)
+        assertEq(pluginHasOAuth("sentry"), true)
+        assertEq(pluginHasOAuth("bitbucket"), true)
+
+        assertEq(pluginHasOAuth("aws"), false)
+        assertEq(pluginHasOAuth("gcp"), false)
+        assertEq(pluginHasOAuth("anthropic"), false)
+        assertEq(pluginHasOAuth("ssh"), false)
+
+        var oauthCount = 0
+        for entry in pluginCatalog() {
+            if pluginHasOAuth(entry.id) {
+                oauthCount = oauthCount + 1
+            }
+        }
+        assert(oauthCount >= 17, "expected at least 17 OAuth-capable plugins")
+    }
+
+    [test]
+    func check_declarations_expose_aws_preflight_products_and_capabilities() {
+        awsCheckRaw := checkDeclaration("aws")
+        assertNe(awsCheckRaw, "", "aws must declare preflight checks")
+        awsCheck := readJson(awsCheckRaw)
+        assertEq(awsCheck.kind(), "object")
+
+        products := awsCheck.get("products")
+        assertEq(products.list().length, 3)
+        assertEq(products.at(0).asText(), "infrastructure")
+        assertEq(products.at(1).asText(), "costs")
+        assertEq(products.at(2).asText(), "observability")
+
+        capIds := dict<string>()
+        for cap in awsCheck.rows("capabilities") {
+            capIds.put(cap.text("id"), cap.text("product"))
+        }
+        assertEq(capIds.getOr("resources", ""), "infrastructure")
+        assertEq(capIds.getOr("metrics", ""), "observability")
+        assertEq(capIds.getOr("costs", ""), "costs")
+        assertEq(capIds.getOr("idle-findings", ""), "costs")
+        assertEq(capIds.getOr("ai-request-logs", ""), "costs")
+
+        // Providers with and without check declarations
+        assertEq(readJson(checkDeclaration("gcp")).kind(), "object")
+        assertEq(readJson(checkDeclaration("github")).kind(), "object")
+        assertEq(readJson(checkDeclaration("cloudflare")).kind(), "object")
+        assertEq(checkDeclaration("anthropic"), "")
+        assertEq(checkDeclaration("vercel"), "")
+    }
+
+    [test]
+    func inventory_definitions_align_with_catalog_and_expiry_support_rules() {
+        inv := inventoryDefinitions()
+        assertEq(inv.kind(), "array")
+        plugins := inv.list()
+        assertEq(plugins.length, pluginCatalog().length)
+
+        var extendedSupportCount = 0
+        var orphanRuleCount = 0
+        var expiryFieldTypeCount = 0
+        var foundAwsEks = false
+
+        for plugin in plugins {
+            pid := plugin.text("id")
+            assertNe(pid, "")
+            assertNe(plugin.text("displayName"), "")
+            assert(pluginInfo(pid).present(), "inventory plugin missing from details: " + pid)
+
+            for resType in plugin.rows("resourceTypes") {
+                tid := resType.text("id")
+                assertNe(tid, "")
+
+                ext := resType.get("extendedSupport")
+                if ext.present() {
+                    extendedSupportCount = extendedSupportCount + 1
+                    versionKey := ext.text("versionFieldKey")
+                    assertNe(versionKey, "", "extendedSupport missing versionFieldKey for " + pid + ":" + tid)
+                    releases := ext.rows("releases")
+                    assert(releases.length > 0, "extendedSupport missing releases for " + pid + ":" + tid)
+
+                    supportFieldSet := dict<string>()
+                    for sf in resType.rows("supportFields") {
+                        supportFieldSet.put(sf.asText(), "1")
+                    }
+                    assert(
+                        supportFieldSet.has(versionKey),
+                        "versionFieldKey not in supportFields for " + pid + ":" + tid
+                    )
+
+                    if pid == "aws" && tid == "eks-cluster" {
+                        foundAwsEks = true
+                        assertEq(versionKey, "version")
+                        assertEq(ext.text("regionFieldKey"), "region")
+                    }
+                }
+
+                orphan := resType.get("orphanRule")
+                if orphan.present() {
+                    orphanRuleCount = orphanRuleCount + 1
+                    orphanFieldSet := dict<string>()
+                    for orphanField in resType.rows("orphanFields") {
+                        orphanFieldSet.put(orphanField.asText(), "1")
+                    }
+                    for cond in orphan.rows("conditions") {
+                        fk := cond.text("fieldKey")
+                        assert(
+                            orphanFieldSet.has(fk),
+                            "orphanRule fieldKey not in orphanFields for " + pid + ":" + tid
+                        )
+                    }
+                }
+
+                if resType.rows("expiryFields").length > 0 {
+                    expiryFieldTypeCount = expiryFieldTypeCount + 1
+                }
+            }
+        }
+
+        assert(foundAwsEks, "expected aws:eks-cluster extendedSupport declaration")
+        assert(extendedSupportCount >= 13, "expected at least 13 extendedSupport declarations")
+        assert(orphanRuleCount >= 100, "expected at least 100 orphanRule declarations")
+        assert(expiryFieldTypeCount >= 100, "expected at least 100 expiryFields declarations")
+    }
+
+    [test]
+    func inventory_fields_labels_and_dependency_rules_integrity() {
+        invFields := inventoryFields()
+        assertEq(invFields.kind(), "object")
+        fieldKeys := invFields.keys()
+        assert(fieldKeys.length >= 40, "expected at least 40 inventoryFields entries")
+
+        alb := invFields.get("aws:alb")
+        assertEq(alb.text("pluginName"), "Amazon Web Services")
+        assertEq(alb.text("resourceTypeName"), "Load Balancer")
+        assert(alb.rows("fields").length > 0)
+
+        acm := invFields.get("aws:acm-certificate")
+        assertEq(acm.text("resourceTypeName"), "ACM Certificate")
+        assert(acm.rows("fields").length > 0)
+
+        for key in fieldKeys {
+            item := invFields.get(key)
+            assertNe(item.text("pluginName"), "", "missing pluginName for " + key)
+            assertNe(item.text("resourceTypeName"), "", "missing resourceTypeName for " + key)
+            assert(item.rows("fields").length > 0, "missing fields for " + key)
+        }
+
+        invLabels := inventoryLabels()
+        assertEq(invLabels.kind(), "array")
+        labelItems := invLabels.list()
+        assert(labelItems.length >= 80, "expected at least 80 inventoryLabels entries")
+        var foundRsa = false
+        for label in labelItems {
+            assertNe(label.text("name"), "")
+            assertNe(label.text("status"), "")
+            assertNe(label.text("family"), "")
+            if label.text("name") == "RSA" {
+                foundRsa = true
+                assertEq(label.text("status"), "vulnerable")
+                assertEq(label.text("family"), "rsa")
+            }
+        }
+        assert(foundRsa, "expected RSA label in inventoryLabels")
+
+        depRules := dependencyRules()
+        assertEq(depRules.kind(), "object")
+        depKeys := depRules.keys()
+        assert(depKeys.length >= 700, "expected at least 700 dependencyRules keys")
+        for depKey in depKeys {
+            assert(contains(depKey, ":"), "dependency key must be plugin:type: " + depKey)
+            rules := depRules.rows(depKey)
+            assert(rules.length > 0, "dependency rule list must be non-empty for " + depKey)
+            for rule in rules {
+                assertNe(rule.text("fieldKey"), "", "missing fieldKey in dependency rule for " + depKey)
+            }
+        }
+
+        aivenProj := depRules.rows("aiven:aiven-project")
+        assertEq(aivenProj.length, 1)
+        assertEq(depRules.get("aiven:aiven-project").at(0).text("fieldKey"), "billingGroupId")
+        assertEq(depRules.get("aiven:aiven-project").at(0).text("targetTypeId"), "aiven-billing-group")
+    }
+}

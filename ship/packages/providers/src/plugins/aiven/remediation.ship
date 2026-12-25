@@ -1,0 +1,71 @@
+import { trim, split } from "std/str"
+import { shellQuote, remediationField } from "@infrawrench/ship-plugin-base"
+import { T_SERVICE, T_CONNECTOR } from "./constants"
+
+func segments(resource: Json, count: number, fieldKeys: string[]) string[] {
+    fields := resource.get("fields")
+    rawExt := trim(resource.text("externalId"))
+    parts := rawExt != "" ? split(rawExt, "/") : []
+    hasFromId := parts.length == count
+    var out: string[] = []
+    var i = 0
+    for i < fieldKeys.length {
+        val := remediationField(fields, fieldKeys[i])
+        if val == "" && hasFromId && i < parts.length {
+            val = trim(parts[i])
+        }
+        out.push(val)
+        i = i + 1
+    }
+    return out
+}
+
+func avnCmd(command: string, description: string) Json {
+    return Json {
+        tool: "avn",
+        command,
+        description,
+        destructive: false
+    }
+}
+
+export func aivenRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" {
+        return []
+    }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == T_SERVICE() {
+        segs := segments(resource, 2, ["project", "name"])
+        project := segs.length > 0 ? segs[0] : ""
+        service := segs.length > 1 ? segs[1] : ""
+        if project == "" || service == "" { return [] }
+        base := "avn service update --project " + shellQuote(project) + " " + shellQuote(service)
+        return [
+            avnCmd(
+                base + " --power-off",
+                "Power the service off to stop billing it. Its backups are kept, but a service with no backups (such as Kafka) loses all its data, and Aiven deletes a service left powered off for 180 days."
+            ),
+            avnCmd(
+                base + " --power-on",
+                "Power the service back on; it is restored from its latest backup."
+            )
+        ]
+    }
+
+    if rtId == T_CONNECTOR() {
+        segs := segments(resource, 3, ["project", "serviceName", "name"])
+        project := segs.length > 0 ? segs[0] : ""
+        service := segs.length > 1 ? segs[1] : ""
+        connector := segs.length > 2 ? segs[2] : ""
+        if project == "" || service == "" || connector == "" { return [] }
+        args := "--project " + shellQuote(project) + " " + shellQuote(service) + " " + shellQuote(connector)
+        return [
+            avnCmd("avn service connector pause " + args, "Pause the Kafka connector."),
+            avnCmd("avn service connector resume " + args, "Resume the connector.")
+        ]
+    }
+
+    return []
+}

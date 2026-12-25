@@ -1,0 +1,148 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createKubernetesClient, listLabelKeyOptionsForKind } from "./client"
+import { peerPaneResource as buildPeerPaneResource } from "./peer_pane"
+import { maxLabelKeys } from "./cost_labels"
+import {
+    findServerUnsafeKubeconfigFields as findUnsafeFields,
+    serverKubeconfigError as kubeconfigErr
+} from "./kubeconfig_policy"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func findServerUnsafeKubeconfigFields(raw: string) string[] {
+    return findUnsafeFields(raw)
+}
+
+export func serverKubeconfigError(raw: string) string {
+    return kubeconfigErr(raw)
+}
+
+export func listKubernetesCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    kind := fieldKey == "costNodeLabelKeys" ? "node" :
+        (fieldKey == "costPvcLabelKeys" ? "pvc" :
+            (fieldKey == "costPodLabelKeys" ? "pod" : ""))
+    if kind == "" {
+        return ClientReply.Err("Kubernetes plugin: no options for \"" + fieldKey + "\"", 0)
+    }
+    if creds.text("kubeconfig") == "" {
+        return ClientReply.Err("Paste the kubeconfig first.", 0)
+    }
+    res := listLabelKeyOptionsForKind(creds, services, kind)
+    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+    var options: Json[] = [Json {
+        id: "none",
+        label: "none",
+        description: "Record no extra labels (up to " + maxLabelKeys() + " may be picked otherwise)"
+    }]
+    for opt in res.rows("options") {
+        options.push(opt)
+    }
+    return ClientReply.Ok(jsonValue(options))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("peerPaneResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(buildPeerPaneResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createKubernetesClient(creds, services),
+        testCredentials: testCredentials(),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listKubernetesCredentialOptions(fieldKey, creds, HostServices {}),
+        validateServerCredentials: (creds: Json, _services: HostServices) => {
+            kubeconfig := creds.text("kubeconfig")
+            if kubeconfig == "" { return ClientReply.Void }
+            errMsg := kubeconfigErr(kubeconfig)
+            return errMsg != "" ? ClientReply.Ok(jsonValue(errMsg)) : ClientReply.Void
+        },
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "kubernetes")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func rejects_empty_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            _client: PluginClient => fail("expected null client for empty credentials"),
+            _ => assert(true),
+        }
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: "{\"items\":[],\"gitVersion\":\"v1.30.0\"}"
+        })
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":cluster-1",
+                    externalId: "cluster-1",
+                    resourceTypeId: firstTypeId,
+                    displayName: "cluster-1",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        clusterCreds := Json {
+            kubeconfig: "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: https://k8s.test:6443\nusers:\n- name: test\n  user:\n    token: test-token\n"
+        }
+        match p.createClient(clusterCreds, mock.services) {
+            client: PluginClient => {
+                listReply := client.listResources("k8s-namespace", "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+            },
+            _ => fail("expected PluginClient for valid kubeconfig"),
+        }
+    }
+}

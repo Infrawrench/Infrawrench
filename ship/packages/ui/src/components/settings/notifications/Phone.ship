@@ -1,0 +1,154 @@
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { jsonValue } from "std/json"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+import { primary, secondary } from "../styles"
+import { AlertField, Check, Notice } from "./Common"
+
+func positive(text: string) number {
+    n := unsignedValue(trim(text),1)
+    return n < 1 ? 1 : n
+}
+
+export func phoneSettings(raw: Json, draft: Json) Json {
+    view := raw.merge(draft)
+    numberText := trim(view.text("fromNumber"))
+    var result = Json { enabled: view.flag("enabled"), fromNumber: numberText == "" ? jsonValue(null) : jsonValue(numberText),
+        failureThreshold: positive(view.text("failureThreshold")), windowMinutes: positive(view.text("windowMinutes")), cooldownMinutes: positive(view.text("cooldownMinutes")) }
+    // Existing credentials are never copied into a new request.
+    if trim(draft.text("accountSid")) != "" { result = result.set("accountSid",trim(draft.text("accountSid"))) }
+    if trim(draft.text("authToken")) != "" { result = result.set("authToken",trim(draft.text("authToken"))) }
+    return result
+}
+
+export func PhoneChannels(data: Json, draft: Json, feedback: Json, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    source := data.get("/twilio")
+    settings := draft.get("settings").present() ? draft.get("settings") : Json {}
+    view := source.merge(settings)
+    recipient := Json { sms: true, voice: true, displayName: "", phoneNumber: "" }.merge(draft.get("recipient"))
+    recipients := data.rows("/twilio/recipients")
+    pending := feedback.text("pending")
+    busy := pending != ""
+    stored := source.flag("credentialsConfigured")
+    canTest := stored && !busy && recipients.length > 0
+    canAdd := !busy && trim(recipient.text("displayName")) != "" && trim(recipient.text("phoneNumber")) != "" && (recipient.flag("sms") || recipient.flag("voice"))
+    change := (key: string,v: string) => { if !busy { update(Json { settings: settings.set(key,v), saved: false }) } }
+    return (
+        <div class="flex flex-col min-w-0 gap-5 w-full">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-sm font-semibold text-on-surface-secondary">SMS & voice</h2>
+                <p class="text-xs text-on-surface-muted whitespace-normal">Paging over Twilio. Add your credentials, list who should be reached, then send a test to confirm the whole path works.</p>
+            </div>
+            <div class="flex flex-col gap-4">
+                <Check label="Paging enabled" checked={view.flag("enabled")} onToggle={() => { update(Json { settings: settings.set("enabled",!view.flag("enabled")), saved: false }) }} />
+                <div class="grid grid-cols-2 gap-4 w-full">
+                    <AlertField fieldId="twilio-account" label="Account SID" hint={stored ? "•••• (stored)" : "ACxxxxxxxx..."} secret={false} value={settings.text("accountSid")} onChange={(v: string) => { change("accountSid",v) }} />
+                    <AlertField fieldId="twilio-token" label="Auth Token" hint={stored ? "•••• (stored)" : "Token"} secret={true} value={settings.text("authToken")} onChange={(v: string) => { change("authToken",v) }} />
+                </div>
+                <div class="flex flex-col gap-1">
+                    <AlertField fieldId="twilio-from" label="From number (E.164)" hint="+15551234567" secret={false} value={view.text("fromNumber")} onChange={(v: string) => { change("fromNumber",v) }} />
+                    <span class="text-xs text-on-surface-faint">The Twilio number SMS and calls originate from.</span>
+                </div>
+                <div class="grid grid-cols-3 gap-4 w-full">
+                    <div class="flex flex-col gap-1 min-w-0">
+                        <AlertField fieldId="twilio-failures" label="Failures" hint="" secret={false} value={view.text("failureThreshold")} onChange={(v: string) => { change("failureThreshold",v) }} />
+                        <span class="text-xs whitespace-normal text-on-surface-faint">Distinct sync failures…</span>
+                    </div>
+                    <div class="flex flex-col gap-1 min-w-0">
+                        <AlertField fieldId="twilio-window" label="Window (min)" hint="" secret={false} value={view.text("windowMinutes")} onChange={(v: string) => { change("windowMinutes",v) }} />
+                        <span class="text-xs whitespace-normal text-on-surface-faint">…within this many minutes.</span>
+                    </div>
+                    <div class="flex flex-col gap-1 min-w-0">
+                        <AlertField fieldId="twilio-cooldown" label="Re-page after (min)" hint="" secret={false} value={view.text("cooldownMinutes")} onChange={(v: string) => { change("cooldownMinutes",v) }} />
+                        <span class="text-xs whitespace-normal text-on-surface-faint">Min interval between re-pages.</span>
+                    </div>
+                </div>
+                <div class="flex items-center justify-between">
+                    <span class="text-xs text-success">{draft.flag("saved") ? "Saved." : ""}</span>
+                    <button disabled={busy} class={primary()} onClick={() => {
+                        if !busy { onAction("PUT","/twilio",phoneSettings(source,settings).encode(),"") }
+                    }}>{pending == "/twilio" ? "Saving..." : "Save settings"}</button>
+                </div>
+            </div>
+            {feedback.text("error") != "" ? <Notice result={feedback} /> : null}
+            <div class="flex flex-col gap-3">
+                <h3 class="text-xs font-semibold tracking-wide text-on-surface-tertiary">RECIPIENTS</h3>
+                {recipients.length == 0 ? <p class="text-sm text-on-surface-muted">No recipients yet.</p> : (
+                    <div class="flex flex-col">
+                        {recipients.map((person) => (
+                            <div class="flex items-center justify-between py-2 text-sm">
+                                <div class="flex flex-col">
+                                    <span class="text-on-surface-secondary">{person.text("displayName")}</span>
+                                    <span class="text-xs font-mono text-on-surface-tertiary">{person.text("phoneNumber")}</span>
+                                </div>
+                                <div class="flex items-center gap-3 text-xs text-on-surface-tertiary">
+                                    {person.flag("sms") ? <span>SMS</span> : null}
+                                    {person.flag("voice") ? <span>Voice</span> : null}
+                                    <button disabled={busy || person.text("id") == ""} class="text-danger hover:text-danger-strong" onClick={() => {
+                                        onAction("DELETE","/twilio/recipients/" + encodeUrlComponent(person.text("id")),"","")
+                                    }}>Remove</button>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                )}
+                <div class="grid grid-cols-2 gap-4 pt-2 border-t border-border/50">
+                    <AlertField fieldId="recipient-name" label="Name" hint="On-call" secret={false} value={recipient.text("displayName")} onChange={(v: string) => { update(Json { recipient: recipient.set("displayName",v) }) }} />
+                    <AlertField fieldId="recipient-phone" label="Phone (E.164)" hint="+15551234567" secret={false} value={recipient.text("phoneNumber")} onChange={(v: string) => { update(Json { recipient: recipient.set("phoneNumber",v) }) }} />
+                </div>
+                <div class="flex items-center gap-4">
+                    <Check label="SMS" checked={recipient.flag("sms")} onToggle={() => { update(Json { recipient: recipient.set("sms",!recipient.flag("sms")) }) }} />
+                    <Check label="Voice call" checked={recipient.flag("voice")} onToggle={() => { update(Json { recipient: recipient.set("voice",!recipient.flag("voice")) }) }} />
+                </div>
+                <div class="flex justify-end">
+                    <button disabled={!canAdd} class={primary()} onClick={() => {
+                        if canAdd {
+                            body := Json { displayName: trim(recipient.text("displayName")), phoneNumber: trim(recipient.text("phoneNumber")), sms: recipient.flag("sms"), voice: recipient.flag("voice") }
+                            onAction("POST","/twilio/recipients",body.encode(),"")
+                        }
+                    }}>{pending == "/twilio/recipients" ? "Adding..." : "Add recipient"}</button>
+                </div>
+            </div>
+            <div class="flex flex-col gap-3 pt-5 border-t border-border/50">
+                <p class="text-xs text-on-surface-muted whitespace-normal">Sends a one-off SMS and/or voice call to every recipient to verify your Twilio setup. Save credentials and add at least one recipient first.</p>
+                {feedback.text("notice") != "" ? <Notice result={feedback} /> : null}
+                <div class="flex justify-end">
+                    <button class={secondary()} disabled={!canTest} onClick={() => { if canTest { onAction("POST","/twilio/test","","") } }}>{pending == "/twilio/test" ? "Sending..." : "Send test page"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func phone_settings_never_resubmit_stored_credentials_and_blank_numbers_are_null() {
+        raw := Json {
+            enabled: true,
+            accountSid: "stored-id",
+            authToken: "stored-token",
+            fromNumber: "+10000000000",
+            failureThreshold: 3,
+            windowMinutes: 15,
+            cooldownMinutes: 60
+        }
+        draft := Json {
+            accountSid: "",
+            authToken: "   ",
+            fromNumber: " ",
+            failureThreshold: "0"
+        }
+        expected := Json {
+            enabled: true,
+            fromNumber: jsonValue(null),
+            failureThreshold: 1,
+            windowMinutes: 15,
+            cooldownMinutes: 60
+        }
+        assert(phoneSettings(raw, draft).equivalent(expected))
+    }
+}

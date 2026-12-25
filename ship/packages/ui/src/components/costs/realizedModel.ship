@@ -1,0 +1,112 @@
+import { substring } from "std/str"
+import { finite, round, parseNumber } from "std/math"
+import { utcMillis } from "std/time"
+import { utcDate } from "../dates"
+
+export func savingsPeriod(months: number, today: string) string {
+    year := parseNumber(substring(today,0,4))
+    month := parseNumber(substring(today,5,7))
+    day := parseNumber(substring(today,8,10))
+    first := utcDate(utcMillis(year,month-months+1,1))
+    last := utcDate(utcMillis(year,month,day-1))
+    return "/savings/realized?from=" + first + "&to=" + last
+}
+
+export func savingsDefaults() Json {
+    return Json { horizonMonths: 12, shortfallThresholdPercent: 70, baselineWindowDays: 14 }
+}
+
+export func savingsSettings(draft: Json) Json {
+    limits := Json { horizonMonths: [1,36], shortfallThresholdPercent: [10,100], baselineWindowDays: [3,30] }
+    labels := Json { horizonMonths: "Horizon", shortfallThresholdPercent: "Shortfall threshold", baselineWindowDays: "Baseline window" }
+    var body = Json {}
+    for key in limits.keys() {
+        values := limits.get(key)
+        low := parseNumber(values.at(0).asText())
+        high := parseNumber(values.at(1).asText())
+        value := parseNumber(draft.text(key))
+        if !finite(value) || round(value) != value || value < low || value > high {
+            return Json { error: labels.text(key) + " must be a whole number from " + low + " to " + high + "." }
+        }
+        body = body.set(key,value)
+    }
+    return Json { method: "PUT", path: "/savings/settings", body }
+}
+
+[cfg(test)]
+mod tests {
+    import { padStart } from "std/str"
+    import { assert, assertEq } from "std/testing"
+    import { savingsInput } from "./savingsModel"
+
+    [test]
+    func realized_savings_use_utc_whole_month_windows_and_validate_settings_and_inputs() {
+        todays := ["2024-03-01", "2025-01-01", "2026-12-22"]
+        monthsList := [3, 6, 12, 24]
+        expectedFroms := [
+            ["2024-01-01", "2023-10-01", "2023-04-01", "2022-04-01"],
+            ["2024-11-01", "2024-08-01", "2024-02-01", "2023-02-01"],
+            ["2026-10-01", "2026-07-01", "2026-01-01", "2025-01-01"],
+        ]
+        expectedTos := ["2024-02-29", "2024-12-31", "2026-12-21"]
+        var ti = 0
+        for ti < todays.length {
+            var mi = 0
+            for mi < monthsList.length {
+                assertEq(
+                    savingsPeriod(monthsList[mi], todays[ti]),
+                    "/savings/realized?from=" + expectedFroms[ti][mi] + "&to=" + expectedTos[ti],
+                )
+                mi = mi + 1
+            }
+            ti = ti + 1
+        }
+
+        settings := Json { horizonMonths: 12, baselineWindowDays: 14, shortfallThresholdPercent: 80 }
+        saved := savingsSettings(settings)
+        assertEq(saved.text("method"), "PUT")
+        assertEq(saved.text("path"), "/savings/settings")
+        assertEq(saved.get("body").num("horizonMonths"), 12)
+        assertEq(saved.get("body").num("baselineWindowDays"), 14)
+        assertEq(saved.get("body").num("shortfallThresholdPercent"), 80)
+
+        for changed in [
+            Json { horizonMonths: 0 },
+            Json { baselineWindowDays: 31 },
+            Json { shortfallThresholdPercent: 5 },
+        ] {
+            assert(savingsSettings(settings.merge(changed)).text("error") != "")
+        }
+
+        input := Json {
+            title: "Manual",
+            occurredOn: "2025-02-01",
+            projectedMonthlyAmount: "125.5",
+            currency: "usd",
+            horizonMonths: "24",
+            resourceId: "worker/2",
+            accountId: "cloud/test",
+            costCentreId: "cc",
+        }
+        actual := savingsInput(input)
+        assertEq(actual.text("error"), "")
+        body := actual.get("body")
+        assertEq(body.num("horizonMonths"), 24)
+        assertEq(body.text("currency"), "USD")
+        assertEq(body.text("resourceId"), "worker/2")
+        assertEq(body.text("accountId"), "cloud/test")
+        assertEq(body.text("costCentreId"), "cc")
+        assertEq(body.num("projectedMonthlyAmount"), 125.5)
+        assert(!body.get("note").present())
+        assert(!body.get("endedOn").present())
+
+        for bad in [
+            Json { horizonMonths: "37" },
+            Json { horizonMonths: "1.5" },
+            Json { title: padStart("", 201, "x") },
+            Json { note: padStart("", 2001, "x") },
+        ] {
+            assert(savingsInput(input.merge(bad)).text("error") != "")
+        }
+    }
+}

@@ -1,0 +1,114 @@
+import { jsonValue } from "std/json"
+import { substring, padStart } from "std/str"
+import { round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { Dict } from "std/collections"
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { herokuListAll } from "./api"
+import { enc } from "./kit"
+
+export func periodDay(raw: string) string {
+    if testPattern("^\\d{4}-\\d{2}-\\d{2}", "", raw) {
+        return substring(raw, 0, 10)
+    }
+    usMatches := findMatches("^(\\d{1,2})/(\\d{1,2})/(\\d{4})$", "", raw).list()
+    if usMatches.length > 0 {
+        parts := usMatches[0].list()
+        if parts.length >= 4 {
+            return parts[3].asText() + "-" + padStart(parts[1].asText(), 2, "0") + "-" + padStart(parts[2].asText(), 2, "0")
+        }
+    }
+    ms := isoMillis(raw)
+    if !finite(ms) { return "" }
+    iso := isoFromMillis(ms)
+    return iso != "" ? substring(iso, 0, 10) : ""
+}
+
+func makeRow(date: string, service: string, amount: number, tags: Json, chargeType: string) Json {
+    var r = Json {
+        date,
+        service,
+        currency: "USD",
+        amount: round(amount * 100) / 100,
+        tags
+    }
+    if chargeType != "" {
+        r = r.set("chargeType", jsonValue(chargeType))
+    }
+    return r
+}
+
+export func invoiceRows(inv: Json, teamName: string) Json[] {
+    date := periodDay(inv.text("period_start"))
+    if date == "" { return [] }
+    tags := Json { billing: teamName != "" ? "team:" + teamName : "personal" }
+    var out: Json[] = []
+    scale := teamName != "" ? 0.01 : 1
+    total := inv.num("total") * scale
+    var explained = 0
+
+    var parts: Json[] = []
+    if teamName != "" {
+        parts = [
+            Json { svc: "Platform", val: inv.get("platform_total") },
+            Json { svc: "Add-ons", val: inv.get("addons_total") },
+            Json { svc: "Data", val: inv.get("database_total") }
+        ]
+    } else {
+        parts = [
+            Json { svc: "Heroku", val: inv.get("charges_total") }
+        ]
+    }
+
+    for part in parts {
+        val := part.get("val")
+        if val.kind() != "number" || val.asNum() == 0 { continue }
+        amount := val.asNum() * scale
+        explained = explained + amount
+        out.push(makeRow(date, part.text("svc"), amount, tags, "usage"))
+    }
+
+    rest := round((total - explained) * 100) / 100
+    if rest != 0 {
+        out.push(makeRow(
+            date,
+            rest < 0 ? "Credits" : "Other charges",
+            rest,
+            tags,
+            rest < 0 ? "credit" : "other"
+        ))
+    }
+    return out
+}
+
+func invoiceInRange(inv: Json, fromDate: string, toDate: string) bool {
+    d := periodDay(inv.text("period_start"))
+    if d == "" { return false }
+    monthStart := substring(fromDate, 0, 7) + "-01"
+    return d >= monthStart && d <= toDate
+}
+
+export func fetchHerokuCostData(token: string, caCert: string, services: HostServices, poolState: Dict<number>, teams: Json[], includePersonal: bool, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    var out: Json[] = []
+    if includePersonal {
+        res := herokuListAll(token, caCert, services, poolState, "/account/invoices", jsonValue(null))
+        if !res.flag("ok") { return res }
+        for inv in res.rows("items") {
+            if !invoiceInRange(inv, fromDate, toDate) { continue }
+            for r in invoiceRows(inv, "") { out.push(r) }
+        }
+    }
+    for team in teams {
+        res := herokuListAll(token, caCert, services, poolState, "/teams/" + enc(team.text("id")) + "/invoices", jsonValue(null))
+        if !res.flag("ok") { return res }
+        teamName := team.text("name")
+        for inv in res.rows("items") {
+            if !invoiceInRange(inv, fromDate, toDate) { continue }
+            for r in invoiceRows(inv, teamName) { out.push(r) }
+        }
+    }
+    return Json { ok: true, rows: out }
+}

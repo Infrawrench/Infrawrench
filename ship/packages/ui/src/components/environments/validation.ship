@@ -1,0 +1,80 @@
+import { includes, sorted, compareText, map, filter } from "std/collections"
+import { len, containsOnly, startsWith, join } from "std/str"
+
+func validKey(key: string) bool {
+    return key != "" && len(key) <= 63 && !startsWith(key,"-") && containsOnly(key,"abcdefghijklmnopqrstuvwxyz0123456789-")
+}
+
+func referenceProblem(m: Json, resources: string[], parameters: string[]) string {
+    label := "Resource \"" + m.text("key") + "\""
+    fields := m.get("fields")
+    for key in fields.keys() {
+        value := fields.get(key)
+        kind := value.text("kind")
+        if kind == "parameter" && !includes(parameters,value.text("parameter")) {
+            return label + " uses parameter \"" + value.text("parameter") + "\", which the template does not define."
+        }
+        if (kind == "output" || kind == "member-id") && !includes(resources,value.text("member")) {
+            return label + " field \"" + key + "\" references \"" + value.text("member") + "\", which is not in the template."
+        }
+    }
+    return ""
+}
+
+func waiting(m: Json, pending: string[]) bool {
+    key := m.text("key")
+    parent := m.text("parentMember")
+    if parent != key && includes(pending,parent) { return true }
+    fields := m.get("fields")
+    for id in fields.keys() {
+        v := fields.get(id)
+        if v.text("kind") != "output" && v.text("kind") != "member-id" { continue }
+        if v.text("member") != key && includes(pending,v.text("member")) { return true }
+    }
+    return false
+}
+
+func cycles(members: Json[]) string {
+    var pending = members
+    for pending.length > 0 {
+        keys := map(pending,(m: Json) => m.text("key"))
+        next := filter(pending,(m: Json) => waiting(m,keys))
+        if next.length == pending.length {
+            names := sorted(keys,(a: string,b: string) => compareText(a,b))
+            return "These resources reference each other in a loop: " + join(names,", ") + "."
+        }
+        pending = next
+    }
+    return ""
+}
+
+export func templateIssue(name: string, members: Json[], parameters: Json[]) string {
+    if name == "" { return "A template needs a name." }
+    if len(name) > 60 { return "Template names are limited to 60 characters." }
+    if members.length == 0 { return "A template needs at least one resource." }
+    if members.length > 50 { return "Templates are limited to 50 resources." }
+    if parameters.length > 20 { return "Templates are limited to 20 parameters." }
+    var resources: string[] = []
+    for m in members {
+        key := m.text("key")
+        if !validKey(key) { return "\"" + key + "\" is not a valid resource key (lowercase letters, digits and dashes)." }
+        if includes(resources,key) { return "Duplicate resource key \"" + key + "\"." }
+        resources.push(key)
+        if m.text("pluginId") == "" || m.text("resourceTypeId") == "" || m.text("accountId") == "" {
+            return "Resource \"" + key + "\" is missing its plugin, type or account."
+        }
+    }
+    var names: string[] = []
+    for p in parameters {
+        key := p.text("key")
+        if !validKey(key) { return "\"" + key + "\" is not a valid parameter key (lowercase letters, digits and dashes)." }
+        if includes(names,key) { return "Duplicate parameter \"" + key + "\"." }
+        names.push(key)
+        if p.text("type") == "select" && p.rows("options").length == 0 { return "Parameter \"" + key + "\" is a dropdown with no options." }
+    }
+    for member in members {
+        issue := referenceProblem(member,resources,names)
+        if issue != "" { return issue }
+    }
+    return cycles(members)
+}

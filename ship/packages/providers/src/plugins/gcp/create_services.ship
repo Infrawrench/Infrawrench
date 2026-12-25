@@ -1,0 +1,2505 @@
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { readYaml } from "std/yaml"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, contains, replace, toLower, stripPrefix, stripSuffix
+} from "std/str"
+import { floor } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { timeZones } from "std/time"
+import { findMatches } from "std/regex"
+import { compareLabels } from "std/intl"
+import { includes, sorted } from "std/collections"
+import {
+    gcpGet, gcpPost, gcpPut, gcpPaginatePlain,
+    makeResourceId, nowIso, lastSegment, parseNumOr
+} from "./api"
+import { gcpRegions, cloudBuildRegions, regionOption } from "./regions"
+import { cloudRunJobToResource } from "./listers_data_services"
+
+const SERVICES_CREATE_TYPES = [
+    "gcs-bucket",
+    "artifact-registry-repo",
+    "filestore-instance",
+    "pubsub-topic",
+    "pubsub-subscription",
+    "cloud-run-service",
+    "cloud-run-job",
+    "cloud-function",
+    "cloud-build-trigger",
+    "cloud-tasks-queue",
+    "cloud-scheduler-job",
+    "workflow"
+]
+
+export func handlesServicesCreate(typeId: string) bool {
+    return includes(SERVICES_CREATE_TYPES, typeId)
+}
+
+func fieldStr(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    return v.asText()
+}
+
+func fieldNonEmpty(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    s := v.asText()
+    return s != "" ? s : fallback
+}
+
+func apiFailMsg(prefix: string, res: Json) string {
+    if res.num("status") == 0 {
+        return res.text("error")
+    }
+    return prefix + " " + res.num("status") + ": " + res.text("rawBody")
+}
+
+func tailAfterColon2(resourceId: string) string {
+    if resourceId == "" { return "" }
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    var tail: string[] = []
+    var idx = 2
+    for idx < parts.length {
+        tail.push(parts[idx])
+        idx = idx + 1
+    }
+    return join(tail, ":")
+}
+
+// ---------------------------------------------------------------------------
+// Stored (uncompressed) ZIP archive builder + binary PUT upload for Cloud Functions
+// ---------------------------------------------------------------------------
+
+func u32(v: number) number {
+    return v < 0 ? (v + 4294967296) : v
+}
+
+func bytesToNums(data: Bytes) number[] {
+    hex := bytesToHex(data)
+    total := len(hex)
+    digits := "0123456789abcdef"
+    var out: number[] = []
+    var i = 0
+    for i + 1 < total {
+        hi := indexOf(digits, substring(hex, i, i + 1))
+        lo := indexOf(digits, substring(hex, i + 1, i + 2))
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    return out
+}
+
+func bytesFromNums(vals: number[]) Bytes {
+    if vals.length == 0 { return utf8("") }
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var b64 = ""
+    var j = 0
+    total := vals.length
+    for j < total {
+        b0 := vals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := vals[j + 1]
+            b2 := vals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := vals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return fromBase64(b64)
+}
+
+func pushU16LE(out: number[], v: number) void {
+    out.push(v % 256)
+    out.push(floor(v / 256) % 256)
+}
+
+func pushU32LE(out: number[], v: number) void {
+    out.push(v % 256)
+    out.push(floor(v / 256) % 256)
+    out.push(floor(v / 65536) % 256)
+    out.push(floor(v / 16777216) % 256)
+}
+
+// CRC-32 (ISO 3309) for ZIP file construction.
+func crc32cf(data: number[]) number {
+    var crc = 4294967295
+    for byteVal in data {
+        crc = u32(crc ^ byteVal)
+        var j = 0
+        for j < 8 {
+            lsb := crc % 2
+            shifted := floor(crc / 2)
+            crc = lsb == 1 ? u32(shifted ^ 3988292384) : shifted
+            j = j + 1
+        }
+    }
+    return u32(crc ^ 4294967295)
+}
+
+// Build a (stored, uncompressed) ZIP archive from a list of { name, content } Json objects.
+func buildZipArchive(files: Json[]) Bytes {
+    var nameBytesList: Bytes[] = []
+    var dataBytesList: Bytes[] = []
+    var crcList: number[] = []
+    var offsetList: number[] = []
+    var parts: Bytes[] = []
+    var cursor = 0
+
+    for f in files {
+        nb := utf8(f.text("name"))
+        db := utf8(f.text("content"))
+        crc := crc32cf(bytesToNums(db))
+        nameLen := nb.size()
+        dataLen := db.size()
+
+        nameBytesList.push(nb)
+        dataBytesList.push(db)
+        crcList.push(crc)
+        offsetList.push(cursor)
+
+        var lh: number[] = []
+        pushU32LE(lh, 67324752) // 0x04034b50
+        pushU16LE(lh, 20)
+        pushU16LE(lh, 0)
+        pushU16LE(lh, 0)
+        pushU16LE(lh, 0)
+        pushU16LE(lh, 0)
+        pushU32LE(lh, crc)
+        pushU32LE(lh, dataLen)
+        pushU32LE(lh, dataLen)
+        pushU16LE(lh, nameLen)
+        pushU16LE(lh, 0)
+
+        parts.push(bytesFromNums(lh))
+        parts.push(nb)
+        parts.push(db)
+        cursor = cursor + 30 + nameLen + dataLen
+    }
+
+    centralStart := cursor
+    var i = 0
+    for i < files.length {
+        nb := nameBytesList[i]
+        db := dataBytesList[i]
+        crc := crcList[i]
+        off := offsetList[i]
+        nameLen := nb.size()
+        dataLen := db.size()
+
+        var ch: number[] = []
+        pushU32LE(ch, 33639248) // 0x02014b50
+        pushU16LE(ch, 20)
+        pushU16LE(ch, 20)
+        pushU16LE(ch, 0)
+        pushU16LE(ch, 0)
+        pushU16LE(ch, 0)
+        pushU16LE(ch, 0)
+        pushU32LE(ch, crc)
+        pushU32LE(ch, dataLen)
+        pushU32LE(ch, dataLen)
+        pushU16LE(ch, nameLen)
+        pushU16LE(ch, 0)
+        pushU16LE(ch, 0)
+        pushU16LE(ch, 0)
+        pushU16LE(ch, 0)
+        pushU32LE(ch, 0)
+        pushU32LE(ch, off)
+
+        parts.push(bytesFromNums(ch))
+        parts.push(nb)
+        cursor = cursor + 46 + nameLen
+        i = i + 1
+    }
+
+    centralSize := cursor - centralStart
+    var eocd: number[] = []
+    pushU32LE(eocd, 101010256) // 0x06054b50
+    pushU16LE(eocd, 0)
+    pushU16LE(eocd, 0)
+    pushU16LE(eocd, files.length)
+    pushU16LE(eocd, files.length)
+    pushU32LE(eocd, centralSize)
+    pushU32LE(eocd, centralStart)
+    pushU16LE(eocd, 0)
+    parts.push(bytesFromNums(eocd))
+
+    return concatBytes(parts)
+}
+
+// PUT binary ZIP bytes to a signed upload URL (no Authorization header).
+func uploadZipBytes(httpService: HttpHostServices, url: string, bodyBytes: Bytes) Json {
+    headers := Json { "Content-Type": "application/zip" }
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json { url, method: "PUT", headers }
+        var res = Json {}
+        if httpService.requestBytes != null {
+            res = httpService.requestBytes(req, bodyBytes)
+        } else if httpService.request != null {
+            req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, rawBody: "", error: "Cloud Functions source upload network error" }
+        }
+        status := res.num("status")
+        return Json {
+            ok: status >= 200 && status < 300,
+            status,
+            rawBody: res.text("body"),
+            error: ""
+        }
+    }
+    reqInput := Json {
+        url,
+        method: "PUT",
+        headers,
+        bodyBase64: bodyBytes.base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, rawBody: "", error: "Cloud Functions source upload network error" }
+    }
+    status := res.num("status")
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: status >= 200 && status < 300,
+        status,
+        rawBody,
+        error: ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Run / Cloud Build helpers
+// ---------------------------------------------------------------------------
+
+// Cloud Run's own region list, falling back to the static list if it can't be read.
+func cloudRunRegionOptions(ctx: Json, httpService: HttpHostServices) Json[] {
+    staticRegions := gcpRegions()
+    res := gcpGet(
+        ctx,
+        httpService,
+        "https://run.googleapis.com/v2/projects/" + ctx.text("project") + "/locations"
+    )
+    if !res.flag("ok") {
+        return staticRegions
+    }
+    data := res.get("data")
+    var dynamicRegionIds: string[] = []
+    for loc in data.rows("locations") {
+        locId := loc.text("locationId")
+        if locId == "" {
+            locId = lastSegment(loc.text("name"))
+        }
+        if locId != "" {
+            dynamicRegionIds.push(locId)
+        }
+    }
+    for item in data.rows("items") {
+        locId := lastSegment(item.text("name"))
+        if locId != "" {
+            dynamicRegionIds.push(locId)
+        }
+    }
+    if dynamicRegionIds.length == 0 {
+        return staticRegions
+    }
+    var out: Json[] = []
+    for id in dynamicRegionIds {
+        var found = Json { id, label: id }
+        for sr in staticRegions {
+            if sr.text("id") == id {
+                found = sr
+                break
+            }
+        }
+        out.push(found)
+    }
+    return out
+}
+
+func niceRemoteRepoName(remote: string) string {
+    var s = remote
+    if startsWith(s, "https://") {
+        s = stripPrefix(s, "https://")
+    } else if startsWith(s, "http://") {
+        s = stripPrefix(s, "http://")
+    }
+    slashIdx := indexOf(s, "/")
+    if slashIdx >= 0 {
+        s = substring(s, slashIdx + 1, len(s))
+    }
+    s = stripSuffix(s, ".git")
+    return s != "" ? s : remote
+}
+
+func sanitizeRepoId(remoteUri: string) string {
+    var s = remoteUri
+    if startsWith(s, "https://") {
+        s = stripPrefix(s, "https://")
+    } else if startsWith(s, "http://") {
+        s = stripPrefix(s, "http://")
+    }
+    s = stripSuffix(s, ".git")
+    s = toLower(s)
+    allowed := "abcdefghijklmnopqrstuvwxyz0123456789-"
+    var cleaned = ""
+    var i = 0
+    total := len(s)
+    for i < total {
+        ch := substring(s, i, i + 1)
+        if contains(allowed, ch) {
+            cleaned = cleaned + ch
+        } else {
+            cleaned = cleaned + "-"
+        }
+        i = i + 1
+    }
+    if len(cleaned) > 63 {
+        cleaned = substring(cleaned, 0, 63)
+    }
+    var start = 0
+    for start < len(cleaned) && substring(cleaned, start, start + 1) == "-" {
+        start = start + 1
+    }
+    var end = len(cleaned)
+    for end > start && substring(cleaned, end - 1, end) == "-" {
+        end = end - 1
+    }
+    return substring(cleaned, start, end)
+}
+
+func makeCloudBuildRepoField(
+    connectedRepoOptions: Json[],
+    nonCsrRepoOptions: Json[],
+    eventValue: string,
+    requiredFlag: bool,
+    overrideLabel: string,
+    overrideDesc: string
+) Json {
+    var field = Json {}
+    if connectedRepoOptions.length > 0 {
+        opts := eventValue == "pull-request" ? nonCsrRepoOptions : connectedRepoOptions
+        field = Json {
+            key: "repository",
+            label: "Repository (2nd gen)",
+            kind: "select",
+            required: requiredFlag,
+            options: opts,
+            description: "Pick from your connected Cloud Build repos. Manage connections at console.cloud.google.com/cloud-build/repositories/2nd-gen.",
+            showWhen: Json { fieldKey: "eventType", fieldValue: eventValue }
+        }
+    } else {
+        field = Json {
+            key: "repository",
+            label: "Repository (2nd gen)",
+            kind: "text",
+            required: requiredFlag,
+            placeholder: "projects/PROJECT/locations/REGION/connections/CONN/repositories/REPO",
+            description: "No 2nd-gen Cloud Build connections found in this project. Connect a repo at console.cloud.google.com/cloud-build/repositories/2nd-gen, or paste a full resource path.",
+            showWhen: Json { fieldKey: "eventType", fieldValue: eventValue }
+        }
+    }
+    if overrideLabel != "" {
+        field = field.set("label", jsonValue(overrideLabel))
+    }
+    if overrideDesc != "" {
+        field = field.set("description", jsonValue(overrideDesc))
+    }
+    return field
+}
+
+// ---------------------------------------------------------------------------
+// Config builders
+// ---------------------------------------------------------------------------
+
+func gcsBucketConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Bucket Name",
+                kind: "text",
+                required: true,
+                description: "Globally unique bucket name"
+            },
+            Json {
+                key: "location",
+                label: "Location",
+                kind: "region-picker",
+                required: true,
+                regions: [
+                    Json { id: "US", label: "US (multi-region)" },
+                    Json { id: "EU", label: "EU (multi-region)" },
+                    Json { id: "ASIA", label: "Asia (multi-region)" },
+                    regionOption("us-central1", ""),
+                    regionOption("us-east1", ""),
+                    regionOption("us-west1", ""),
+                    regionOption("europe-west1", ""),
+                    regionOption("europe-west4", ""),
+                    regionOption("asia-east1", ""),
+                    regionOption("asia-southeast1", "")
+                ],
+                defaultValue: "US"
+            },
+            Json {
+                key: "storageClass",
+                label: "Storage Class",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "STANDARD", label: "Standard" },
+                    Json { id: "NEARLINE", label: "Nearline" },
+                    Json { id: "COLDLINE", label: "Coldline" },
+                    Json { id: "ARCHIVE", label: "Archive" }
+                ],
+                defaultValue: "STANDARD"
+            }
+        ]
+    }
+}
+
+func artifactRegistryRepoConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Repository Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "location",
+                label: "Location",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "format",
+                label: "Format",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "DOCKER", label: "Docker" },
+                    Json { id: "NPM", label: "NPM" },
+                    Json { id: "MAVEN", label: "Maven" },
+                    Json { id: "PYTHON", label: "Python" },
+                    Json { id: "APT", label: "APT" },
+                    Json { id: "YUM", label: "YUM" },
+                    Json { id: "GO", label: "Go" },
+                    Json { id: "HELM", label: "Helm" }
+                ],
+                defaultValue: "DOCKER"
+            }
+        ]
+    }
+}
+
+func filestoreInstanceConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Instance Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "location",
+                label: "Zone",
+                kind: "region-picker",
+                required: true,
+                regions: [
+                    regionOption("us-central1-a", ""),
+                    regionOption("us-central1-b", ""),
+                    regionOption("us-east1-b", ""),
+                    regionOption("us-west1-a", ""),
+                    regionOption("europe-west1-b", ""),
+                    regionOption("europe-west4-a", ""),
+                    regionOption("asia-east1-a", "")
+                ],
+                defaultValue: "us-central1-a"
+            },
+            Json {
+                key: "tier",
+                label: "Tier",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "BASIC_HDD", label: "Basic HDD" },
+                    Json { id: "BASIC_SSD", label: "Basic SSD" },
+                    Json { id: "HIGH_SCALE_SSD", label: "High Scale SSD" },
+                    Json { id: "ENTERPRISE", label: "Enterprise" }
+                ],
+                defaultValue: "BASIC_HDD"
+            },
+            Json {
+                key: "fileShareName",
+                label: "File Share Name",
+                kind: "text",
+                required: true,
+                description: "Name of the file share (e.g. vol1)"
+            },
+            Json {
+                key: "capacityGb",
+                label: "Capacity (GB)",
+                kind: "number",
+                required: true,
+                defaultValue: "1024",
+                minValue: 1024,
+                maxValue: 65536
+            }
+        ]
+    }
+}
+
+func pubsubTopicConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Topic Name",
+                kind: "text",
+                required: true,
+                description: "Topic ID (letters, numbers, hyphens, underscores)"
+            }
+        ]
+    }
+}
+
+func pubsubSubscriptionConfig(ctx: Json, httpService: HttpHostServices, parentResourceId: string) Json {
+    p := ctx.text("project")
+    var fields: Json[] = [
+        Json {
+            key: "name",
+            label: "Subscription Name",
+            kind: "text",
+            required: true
+        }
+    ]
+    if parentResourceId == "" {
+        topicsRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://pubsub.googleapis.com/v1/projects/" + p + "/topics",
+            "topics",
+            Json {}
+        )
+        if !topicsRes.flag("ok") {
+            return Json { ok: false, error: topicsRes.text("error") }
+        }
+        var topicOptions: Json[] = []
+        for t in topicsRes.rows("items") {
+            fullName := t.text("name")
+            shortName := lastSegment(fullName)
+            if shortName == "" { shortName = fullName }
+            topicOptions.push(Json { id: fullName, label: shortName })
+        }
+        var topicField = Json {
+            key: "topic",
+            label: "Topic",
+            kind: "select",
+            required: true,
+            options: topicOptions
+        }
+        if topicOptions.length > 0 {
+            topicField = topicField.set("defaultValue", jsonValue(topicOptions[0].text("id")))
+        }
+        fields.push(topicField)
+    }
+    fields.push(Json {
+        key: "ackDeadlineSeconds",
+        label: "Ack Deadline (seconds)",
+        kind: "number",
+        required: false,
+        defaultValue: "10",
+        minValue: 10,
+        maxValue: 600
+    })
+    return Json { ok: true, config: Json { fields } }
+}
+
+func cloudRunServiceConfig(ctx: Json, httpService: HttpHostServices) Json {
+    regionOptions := cloudRunRegionOptions(ctx, httpService)
+    return Json {
+        fields: [
+            Json { key: "name", label: "Service Name", kind: "text", required: true },
+            Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: regionOptions,
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "image",
+                label: "Container Image",
+                kind: "text",
+                required: true,
+                description: "Container image URL (e.g. gcr.io/project/image:tag)"
+            },
+            Json {
+                key: "port",
+                label: "Container Port",
+                kind: "number",
+                required: false,
+                defaultValue: "8080"
+            },
+            Json {
+                key: "ingress",
+                label: "Ingress",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "INGRESS_TRAFFIC_ALL", label: "All traffic" },
+                    Json { id: "INGRESS_TRAFFIC_INTERNAL_ONLY", label: "Internal only" },
+                    Json { id: "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", label: "Internal load balancer" }
+                ],
+                defaultValue: "INGRESS_TRAFFIC_ALL"
+            },
+            Json {
+                key: "network",
+                label: "VPC Network",
+                kind: "resource-picker",
+                required: false,
+                description: "VPC network for private service access",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                ]
+            }
+        ]
+    }
+}
+
+func cloudRunJobConfig(ctx: Json, httpService: HttpHostServices) Json {
+    regionOptions := cloudRunRegionOptions(ctx, httpService)
+    var memOptions: Json[] = []
+    for m in ["512Mi", "1Gi", "2Gi", "4Gi", "8Gi", "16Gi", "32Gi"] {
+        lbl := replace(replace(m, "Mi", " MiB"), "Gi", " GiB")
+        memOptions.push(Json { id: m, label: lbl })
+    }
+    var cpuOptions: Json[] = []
+    for c in ["1", "2", "4", "6", "8"] {
+        cpuOptions.push(Json { id: c, label: c + " vCPU" })
+    }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Job Name", kind: "text", required: true },
+            Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: regionOptions,
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "image",
+                label: "Container Image",
+                kind: "text",
+                required: true,
+                description: "Container image URL, e.g. us-docker.pkg.dev/cloudrun/container/job:latest"
+            },
+            Json {
+                key: "taskCount",
+                label: "Tasks",
+                kind: "number",
+                required: false,
+                defaultValue: "1",
+                minValue: 1,
+                maxValue: 10000,
+                description: "Tasks per execution. Each gets CLOUD_RUN_TASK_INDEX in its environment"
+            },
+            Json {
+                key: "parallelism",
+                label: "Parallelism",
+                kind: "number",
+                required: false,
+                defaultValue: "0",
+                minValue: 0,
+                description: "Maximum tasks running at once; 0 runs as many as possible"
+            },
+            Json {
+                key: "maxRetries",
+                label: "Max Retries",
+                kind: "number",
+                required: false,
+                defaultValue: "3",
+                minValue: 0,
+                maxValue: 10
+            },
+            Json {
+                key: "timeoutSeconds",
+                label: "Task Timeout (s)",
+                kind: "number",
+                required: false,
+                defaultValue: "600",
+                minValue: 1,
+                maxValue: 604800
+            },
+            Json {
+                key: "memory",
+                label: "Memory",
+                kind: "select",
+                required: false,
+                options: memOptions,
+                defaultValue: "512Mi"
+            },
+            Json {
+                key: "cpu",
+                label: "CPU",
+                kind: "select",
+                required: false,
+                options: cpuOptions,
+                defaultValue: "1"
+            },
+            Json {
+                key: "serviceAccount",
+                label: "Service Account",
+                kind: "resource-picker",
+                required: false,
+                description: "Identity the tasks run as. Leave empty for the Compute Engine default",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "gcp-service-account", outputKey: "email" }
+                ]
+            }
+        ]
+    }
+}
+
+func cloudFunctionConfig() Json {
+    nodeDefault := "const functions = require('@google-cloud/functions-framework');\n\nfunctions.http('helloHttp', (req, res) => {\n  res.send('Hello from Cloud Functions!');\n});\n"
+    pythonDefault := "import functions_framework\n\n@functions_framework.http\ndef helloHttp(request):\n    return \"Hello from Cloud Functions!\"\n"
+    goDefault := "package function\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\n\t\"github.com/GoogleCloudPlatform/functions-framework-go/functions\"\n)\n\nfunc init() {\n\tfunctions.HTTP(\"helloHttp\", helloHttp)\n}\n\nfunc helloHttp(w http.ResponseWriter, r *http.Request) {\n\tfmt.Fprint(w, \"Hello from Cloud Functions!\")\n}\n"
+    javaDefault := "package com.example;\n\nimport com.google.cloud.functions.HttpFunction;\nimport com.google.cloud.functions.HttpRequest;\nimport com.google.cloud.functions.HttpResponse;\nimport java.io.BufferedWriter;\n\npublic class HelloHttp implements HttpFunction {\n  @Override\n  public void service(HttpRequest request, HttpResponse response) throws Exception {\n    BufferedWriter writer = response.getWriter();\n    writer.write(\"Hello from Cloud Functions!\");\n  }\n}\n"
+
+    return Json {
+        fields: [
+            Json { key: "name", label: "Function Name", kind: "text", required: true },
+            Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "language",
+                label: "Language",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "nodejs", label: "Node.js" },
+                    Json { id: "python", label: "Python" },
+                    Json { id: "go", label: "Go" },
+                    Json { id: "java", label: "Java" }
+                ],
+                defaultValue: "nodejs"
+            },
+            Json {
+                key: "runtime_nodejs",
+                label: "Runtime",
+                kind: "select",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "nodejs" },
+                options: [
+                    Json { id: "nodejs24", label: "Node.js 24" },
+                    Json { id: "nodejs22", label: "Node.js 22" },
+                    Json { id: "nodejs20", label: "Node.js 20" }
+                ],
+                defaultValue: "nodejs24"
+            },
+            Json {
+                key: "runtime_python",
+                label: "Runtime",
+                kind: "select",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "python" },
+                options: [
+                    Json { id: "python314", label: "Python 3.14" },
+                    Json { id: "python313", label: "Python 3.13" },
+                    Json { id: "python312", label: "Python 3.12" },
+                    Json { id: "python311", label: "Python 3.11" },
+                    Json { id: "python310", label: "Python 3.10" }
+                ],
+                defaultValue: "python314"
+            },
+            Json {
+                key: "runtime_go",
+                label: "Runtime",
+                kind: "select",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "go" },
+                options: [
+                    Json { id: "go124", label: "Go 1.24" },
+                    Json { id: "go123", label: "Go 1.23" }
+                ],
+                defaultValue: "go124"
+            },
+            Json {
+                key: "runtime_java",
+                label: "Runtime",
+                kind: "select",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "java" },
+                options: [
+                    Json { id: "java25", label: "Java 25" },
+                    Json { id: "java21", label: "Java 21" },
+                    Json { id: "java17", label: "Java 17" }
+                ],
+                defaultValue: "java25"
+            },
+            Json {
+                key: "entryPoint",
+                label: "Entry Point",
+                kind: "text",
+                required: true,
+                defaultValue: "helloHttp",
+                description: "The exported function name (Node.js/Python/Go) or the fully-qualified class for Java that handles requests"
+            },
+            Json {
+                key: "code_nodejs",
+                label: "Source Code (index.js)",
+                kind: "code",
+                codeLanguage: "javascript",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "nodejs" },
+                defaultValue: nodeDefault,
+                description: "Saved as index.js. A package.json depending on @google-cloud/functions-framework is added automatically."
+            },
+            Json {
+                key: "code_python",
+                label: "Source Code (main.py)",
+                kind: "code",
+                codeLanguage: "python",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "python" },
+                defaultValue: pythonDefault,
+                description: "Saved as main.py. A requirements.txt with functions-framework is added automatically."
+            },
+            Json {
+                key: "code_go",
+                label: "Source Code (function.go)",
+                kind: "code",
+                codeLanguage: "go",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "go" },
+                defaultValue: goDefault,
+                description: "Saved as function.go alongside an auto-generated go.mod."
+            },
+            Json {
+                key: "code_java",
+                label: "Source Code (HelloHttp.java)",
+                kind: "code",
+                codeLanguage: "java",
+                required: true,
+                showWhen: Json { fieldKey: "language", fieldValue: "java" },
+                defaultValue: javaDefault,
+                description: "Saved under src/main/java alongside an auto-generated pom.xml that depends on functions-framework-api."
+            },
+            Json {
+                key: "availableMemory",
+                label: "Memory",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "128M", label: "128 MB" },
+                    Json { id: "256M", label: "256 MB" },
+                    Json { id: "512M", label: "512 MB" },
+                    Json { id: "1024M", label: "1 GB" },
+                    Json { id: "2048M", label: "2 GB" }
+                ],
+                defaultValue: "256M"
+            },
+            Json {
+                key: "timeout",
+                label: "Timeout (seconds)",
+                kind: "number",
+                required: false,
+                defaultValue: "60"
+            }
+        ]
+    }
+}
+
+func cloudBuildTriggerConfig(ctx: Json, httpService: HttpHostServices) Json {
+    p := ctx.text("project")
+    inlineYamlDefault := "steps:\n  - name: gcr.io/cloud-builders/docker\n    args: ['build', '-t', 'gcr.io/$PROJECT_ID/example:$SHORT_SHA', '.']\n"
+
+    var rawRepoOptions: Json[] = []
+    for loc in cloudBuildRegions() {
+        connsRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://cloudbuild.googleapis.com/v2/projects/" + p + "/locations/" + loc + "/connections",
+            "connections",
+            Json {}
+        )
+        if !connsRes.flag("ok") { continue }
+        for conn in connsRes.rows("items") {
+            connFullName := conn.text("name")
+            connShort := lastSegment(connFullName)
+            if connShort == "" { continue }
+
+            repoListUrl := "https://cloudbuild.googleapis.com/v2/projects/" + p + "/locations/" + loc + "/connections/" + connShort + "/repositories"
+            reposRes := gcpPaginatePlain(ctx, httpService, repoListUrl, "repositories", Json {})
+            if reposRes.flag("ok") {
+                for r in reposRes.rows("items") {
+                    rName := r.text("name")
+                    rShort := lastSegment(rName)
+                    if rShort == "" || !startsWith(rName, "projects/") { continue }
+                    rawRepoOptions.push(Json {
+                        id: rName,
+                        label: connShort + "/" + rShort + " (2nd gen, " + loc + ")"
+                    })
+                }
+            }
+
+            fetchUrl := "https://cloudbuild.googleapis.com/v2/projects/" + p + "/locations/" + loc + "/connections/" + connShort + ":fetchLinkableRepositories"
+            fetchedRes := gcpGet(ctx, httpService, fetchUrl)
+            if fetchedRes.flag("ok") {
+                for lr in fetchedRes.get("data").rows("repositories") {
+                    remote := lr.text("remoteUri")
+                    if remote == "" { continue }
+                    niceName := niceRemoteRepoName(remote)
+                    rawRepoOptions.push(Json {
+                        id: "link:" + connFullName + "|" + remote,
+                        label: niceName + " (link via " + connShort + ", " + loc + ")"
+                    })
+                }
+            }
+        }
+    }
+
+    csrRes := gcpPaginatePlain(
+        ctx,
+        httpService,
+        "https://sourcerepo.googleapis.com/v1/projects/" + p + "/repos",
+        "repos",
+        Json {}
+    )
+    if csrRes.flag("ok") {
+        for r in csrRes.rows("items") {
+            rShort := lastSegment(r.text("name"))
+            if rShort == "" { continue }
+            rawRepoOptions.push(Json {
+                id: "csr:" + rShort,
+                label: rShort + " (Cloud Source Repos)"
+            })
+        }
+    }
+
+    connectedRepoOptions := sorted(
+        rawRepoOptions,
+        (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label"))
+    )
+    var nonCsrRepoOptions: Json[] = []
+    for opt in connectedRepoOptions {
+        if !startsWith(opt.text("id"), "csr:") {
+            nonCsrRepoOptions.push(opt)
+        }
+    }
+
+    var triggerRegions: Json[] = [Json { id: "global", label: "global", location: "Multi-region" }]
+    for r in gcpRegions() {
+        triggerRegions.push(r)
+    }
+
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                description: "Must be unique within the project's region."
+            },
+            Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: triggerRegions,
+                defaultValue: "global"
+            },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json {
+                key: "tags",
+                label: "Tags",
+                kind: "string-list",
+                required: false,
+                placeholder: "tag",
+                addLabel: "+ Add tag",
+                description: "Tags."
+            },
+            Json {
+                key: "eventType",
+                label: "Event",
+                kind: "select",
+                required: true,
+                defaultValue: "manual",
+                options: [
+                    Json { id: "push-branch", label: "Push to a branch" },
+                    Json { id: "push-tag", label: "Push new tag" },
+                    Json { id: "pull-request", label: "Pull request" },
+                    Json { id: "manual", label: "Manual invocation" },
+                    Json { id: "pubsub", label: "Pub/Sub message" },
+                    Json { id: "webhook", label: "Webhook event" }
+                ]
+            },
+            makeCloudBuildRepoField(connectedRepoOptions, nonCsrRepoOptions, "push-branch", true, "", ""),
+            makeCloudBuildRepoField(connectedRepoOptions, nonCsrRepoOptions, "push-tag", true, "", ""),
+            makeCloudBuildRepoField(connectedRepoOptions, nonCsrRepoOptions, "pull-request", true, "", ""),
+            makeCloudBuildRepoField(
+                connectedRepoOptions,
+                nonCsrRepoOptions,
+                "manual",
+                false,
+                "Repository (optional, 2nd gen)",
+                "If set, manual builds check out this repo to read the build config. Required when Config location = Repository."
+            ),
+            Json {
+                key: "manualRef",
+                label: "Manual build ref",
+                kind: "text",
+                required: false,
+                defaultValue: "refs/heads/main",
+                description: "Git ref Cloud Build checks out when running manually.",
+                showWhen: Json { fieldKey: "eventType", fieldValue: "manual" }
+            },
+            Json {
+                key: "branchPattern",
+                label: "Branch (regex)",
+                kind: "text",
+                required: false,
+                defaultValue: "^main$",
+                description: "RE2 regex matched against branch names. Use \".*\" to match all.",
+                showWhen: Json { fieldKey: "eventType", fieldValue: "push-branch" }
+            },
+            Json {
+                key: "tagPattern",
+                label: "Tag (regex)",
+                kind: "text",
+                required: false,
+                defaultValue: "^v.*",
+                description: "RE2 regex matched against tag names.",
+                showWhen: Json { fieldKey: "eventType", fieldValue: "push-tag" }
+            },
+            Json {
+                key: "branchPattern",
+                label: "Base branch (regex)",
+                kind: "text",
+                required: false,
+                defaultValue: "^main$",
+                description: "RE2 regex matched against the PR base branch.",
+                showWhen: Json { fieldKey: "eventType", fieldValue: "pull-request" }
+            },
+            Json {
+                key: "prComment",
+                label: "Comment control",
+                kind: "select",
+                required: false,
+                defaultValue: "COMMENTS_DISABLED",
+                options: [
+                    Json { id: "COMMENTS_DISABLED", label: "Build immediately" },
+                    Json {
+                        id: "COMMENTS_ENABLED",
+                        label: "Require \"/gcbrun\" comment from owner/collaborator"
+                    },
+                    Json {
+                        id: "COMMENTS_ENABLED_FOR_EXTERNAL_CONTRIBUTORS_ONLY",
+                        label: "Require \"/gcbrun\" only for external contributors"
+                    }
+                ],
+                showWhen: Json { fieldKey: "eventType", fieldValue: "pull-request" }
+            },
+            Json {
+                key: "pubsubTopic",
+                label: "Pub/Sub topic",
+                kind: "resource-picker",
+                required: true,
+                showWhen: Json { fieldKey: "eventType", fieldValue: "pubsub" },
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "pubsub-topic", outputKey: "topicName" }
+                ]
+            },
+            Json {
+                key: "configType",
+                label: "Configuration type",
+                kind: "select",
+                required: true,
+                defaultValue: "yaml",
+                options: [
+                    Json { id: "yaml", label: "Cloud Build configuration file (yaml or json)" },
+                    Json { id: "dockerfile", label: "Dockerfile" },
+                    Json { id: "buildpacks", label: "Buildpacks" }
+                ],
+                showWhen: Json {
+                    fieldKey: "eventType",
+                    fieldValues: ["push-branch", "push-tag", "pull-request"]
+                }
+            },
+            Json {
+                key: "configLocation",
+                label: "Config location",
+                kind: "select",
+                required: true,
+                defaultValue: "repository",
+                options: [
+                    Json { id: "repository", label: "Repository (read from source)" },
+                    Json { id: "inline", label: "Inline (write YAML below)" }
+                ],
+                showWhen: Json { fieldKey: "configType", fieldValue: "yaml" }
+            },
+            Json {
+                key: "filename",
+                label: "Config file location",
+                kind: "text",
+                required: false,
+                defaultValue: "cloudbuild.yaml",
+                description: "Path within the repo (e.g. cloudbuild.yaml).",
+                showWhen: Json { fieldKey: "configLocation", fieldValue: "repository" }
+            },
+            Json {
+                key: "filename",
+                label: "Config file location",
+                kind: "text",
+                required: false,
+                defaultValue: "cloudbuild.yaml",
+                description: "Path within the repo (e.g. cloudbuild.yaml).",
+                showWhen: Json {
+                    fieldKey: "eventType",
+                    fieldValues: ["manual", "pubsub", "webhook"]
+                }
+            },
+            Json {
+                key: "inlineConfig",
+                label: "Inline build config",
+                kind: "code",
+                codeLanguage: "yaml",
+                required: false,
+                defaultValue: inlineYamlDefault,
+                description: "YAML build config, written into the trigger.",
+                showWhen: Json { fieldKey: "configLocation", fieldValue: "inline" }
+            },
+            Json {
+                key: "dockerfilePath",
+                label: "Dockerfile path",
+                kind: "text",
+                required: false,
+                defaultValue: "Dockerfile",
+                description: "Path to the Dockerfile within the repo.",
+                showWhen: Json { fieldKey: "configType", fieldValue: "dockerfile" }
+            },
+            Json {
+                key: "dockerfileImage",
+                label: "Image name",
+                kind: "text",
+                required: false,
+                defaultValue: "gcr.io/$PROJECT_ID/$REPO_NAME:$COMMIT_SHA",
+                description: "Tag for the resulting image. Substitutions are supported.",
+                showWhen: Json { fieldKey: "configType", fieldValue: "dockerfile" }
+            },
+            Json {
+                key: "buildpacksImage",
+                label: "Image name",
+                kind: "text",
+                required: false,
+                defaultValue: "gcr.io/$PROJECT_ID/$REPO_NAME:$COMMIT_SHA",
+                showWhen: Json { fieldKey: "configType", fieldValue: "buildpacks" }
+            },
+            Json {
+                key: "buildpacksDir",
+                label: "Source directory",
+                kind: "text",
+                required: false,
+                defaultValue: ".",
+                description: "Directory inside the repo to build with Buildpacks.",
+                showWhen: Json { fieldKey: "configType", fieldValue: "buildpacks" }
+            },
+            Json {
+                key: "substitutions",
+                label: "Substitution variables",
+                kind: "key-value-list",
+                required: false,
+                description: "User-defined substitutions. Keys must start with an underscore (e.g. _MY_VAR).",
+                entryKeyLabel: "Key",
+                entryKeyPlaceholder: "_MY_VAR",
+                entryValueLabel: "Value",
+                entryValueDefault: "literal",
+                entryValueOptions: [Json { id: "literal", label: "Value" }],
+                addLabel: "+ Add variable"
+            },
+            Json {
+                key: "requireApproval",
+                label: "Approval",
+                kind: "select",
+                required: false,
+                defaultValue: "no",
+                options: [
+                    Json { id: "no", label: "Build runs immediately" },
+                    Json { id: "yes", label: "Require approval before build executes" }
+                ]
+            },
+            Json {
+                key: "serviceAccount",
+                label: "Service account",
+                kind: "resource-picker",
+                required: true,
+                description: "User-managed service account the build runs as. Required for new projects; without it the API returns INVALID_ARGUMENT.",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "gcp-service-account", outputKey: "email" }
+                ]
+            },
+            Json {
+                key: "disabled",
+                label: "Disabled",
+                kind: "select",
+                required: false,
+                defaultValue: "no",
+                options: [
+                    Json { id: "no", label: "Enabled (runs on event)" },
+                    Json { id: "yes", label: "Disabled (won't run automatically)" }
+                ]
+            }
+        ]
+    }
+}
+
+func cloudTasksQueueConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Queue Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "location",
+                label: "Location",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            }
+        ]
+    }
+}
+
+func cloudSchedulerJobConfig() Json {
+    var tzOptions: Json[] = []
+    for tz in timeZones() {
+        tzOptions.push(Json { id: tz, label: tz })
+    }
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Job Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "location",
+                label: "Location",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "schedule",
+                label: "Schedule (cron)",
+                kind: "text",
+                required: true,
+                description: "Cron expression (e.g. */5 * * * *)"
+            },
+            Json {
+                key: "timeZone",
+                label: "Time Zone",
+                kind: "select",
+                required: false,
+                description: "IANA time zone (e.g. America/New_York)",
+                options: tzOptions,
+                defaultValue: "UTC"
+            },
+            Json {
+                key: "httpUri",
+                label: "HTTP Target URI",
+                kind: "text",
+                required: true,
+                description: "The URL that will be called on schedule"
+            },
+            Json {
+                key: "httpMethod",
+                label: "HTTP Method",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "POST", label: "POST" },
+                    Json { id: "GET", label: "GET" },
+                    Json { id: "PUT", label: "PUT" },
+                    Json { id: "DELETE", label: "DELETE" }
+                ],
+                defaultValue: "POST"
+            }
+        ]
+    }
+}
+
+func workflowConfig() Json {
+    return Json {
+        fields: [
+            Json { key: "name", label: "Workflow Name", kind: "text", required: true },
+            Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "sourceContents",
+                label: "Workflow Definition (YAML)",
+                kind: "text",
+                required: true,
+                description: "Workflow definition in YAML format"
+            }
+        ]
+    }
+}
+
+export func servicesGetCreateConfig(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "gcs-bucket" {
+        return Json { ok: true, config: gcsBucketConfig() }
+    }
+    if typeId == "artifact-registry-repo" {
+        return Json { ok: true, config: artifactRegistryRepoConfig() }
+    }
+    if typeId == "filestore-instance" {
+        return Json { ok: true, config: filestoreInstanceConfig() }
+    }
+    if typeId == "pubsub-topic" {
+        return Json { ok: true, config: pubsubTopicConfig() }
+    }
+    if typeId == "pubsub-subscription" {
+        return pubsubSubscriptionConfig(ctx, httpService, parentResourceId)
+    }
+    if typeId == "cloud-run-service" {
+        return Json { ok: true, config: cloudRunServiceConfig(ctx, httpService) }
+    }
+    if typeId == "cloud-run-job" {
+        return Json { ok: true, config: cloudRunJobConfig(ctx, httpService) }
+    }
+    if typeId == "cloud-function" {
+        return Json { ok: true, config: cloudFunctionConfig() }
+    }
+    if typeId == "cloud-build-trigger" {
+        return Json { ok: true, config: cloudBuildTriggerConfig(ctx, httpService) }
+    }
+    if typeId == "cloud-tasks-queue" {
+        return Json { ok: true, config: cloudTasksQueueConfig() }
+    }
+    if typeId == "cloud-scheduler-job" {
+        return Json { ok: true, config: cloudSchedulerJobConfig() }
+    }
+    if typeId == "workflow" {
+        return Json { ok: true, config: workflowConfig() }
+    }
+    return Json { ok: false, error: "Unsupported service resource type: " + typeId }
+}
+
+// ---------------------------------------------------------------------------
+// Resource creation handlers
+// ---------------------------------------------------------------------------
+
+func createGcsBucket(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "US")
+    storageClass := fieldStr(fields, "storageClass", "STANDARD")
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://storage.googleapis.com/storage/v1/b?project=" + p,
+        Json { name, location, storageClass }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("GCS API", res) }
+    }
+    bucket := res.get("data")
+    tsNow := nowIso()
+    locOut := bucket.text("location") != "" ? bucket.text("location") : location
+    clsOut := bucket.text("storageClass") != "" ? bucket.text("storageClass") : storageClass
+    createdOut := bucket.text("timeCreated") != "" ? bucket.text("timeCreated") : tsNow
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "gcs-bucket", name),
+            pluginId: "gcp",
+            resourceTypeId: "gcs-bucket",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: locOut,
+                storageClass: clsOut,
+                publicAccessPrevention: "",
+                versioning: false
+            },
+            resolvedOutputs: Json {
+                endpoint: "https://storage.googleapis.com/" + name,
+                bucketName: name
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: createdOut,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createArtifactRegistryRepo(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "")
+    format := fieldStr(fields, "format", "DOCKER")
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://artifactregistry.googleapis.com/v1/projects/" + p + "/locations/" + location + "/repositories?repositoryId=" + name,
+        Json { format }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Artifact Registry API", res) }
+    }
+    tsNow := nowIso()
+    fullName := "projects/" + p + "/locations/" + location + "/repositories/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "artifact-registry-repo", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "artifact-registry-repo",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location,
+                format,
+                description: "",
+                sizeBytes: "0 KB"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createFilestoreInstance(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "")
+    tier := fieldStr(fields, "tier", "BASIC_HDD")
+    fileShareName := fieldStr(fields, "fileShareName", "")
+    capacityGb := parseNumOr(fieldNonEmpty(fields, "capacityGb", "1024"), 1024)
+
+    body := Json {
+        tier,
+        fileShares: [Json { name: fileShareName, capacityGb }],
+        networks: [Json { network: "default", modes: ["MODE_IPV4"] }]
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://file.googleapis.com/v1/projects/" + p + "/locations/" + location + "/instances?instanceId=" + name,
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Filestore API", res) }
+    }
+    tsNow := nowIso()
+    fullName := "projects/" + p + "/locations/" + location + "/instances/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "filestore-instance", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "filestore-instance",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location,
+                tier,
+                state: "CREATING",
+                capacityGb,
+                network: "default",
+                fileShareName,
+                ipAddress: ""
+            },
+            resolvedOutputs: Json { ipAddress: "" },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createPubSubTopic(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    fullName := "projects/" + p + "/topics/" + name
+
+    res := gcpPut(
+        ctx,
+        httpService,
+        "https://pubsub.googleapis.com/v1/" + fullName,
+        Json {}
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Pub/Sub API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "pubsub-topic", name),
+            pluginId: "gcp",
+            resourceTypeId: "pubsub-topic",
+            accountId,
+            displayName: name,
+            fields: Json { name, kmsKeyName: "", messageRetentionDuration: "" },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createPubSubSubscription(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    parentTopicPath := tailAfterColon2(parentResourceId)
+    topic := fieldNonEmpty(fields, "topic", parentTopicPath)
+    ackDeadlineSeconds := parseNumOr(fieldNonEmpty(fields, "ackDeadlineSeconds", "10"), 10)
+    fullName := "projects/" + p + "/subscriptions/" + name
+
+    res := gcpPut(
+        ctx,
+        httpService,
+        "https://pubsub.googleapis.com/v1/" + fullName,
+        Json { topic, ackDeadlineSeconds }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Pub/Sub API", res) }
+    }
+    tsNow := nowIso()
+    shortTopic := lastSegment(topic)
+    if shortTopic == "" { shortTopic = topic }
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "pubsub-subscription", name),
+            pluginId: "gcp",
+            resourceTypeId: "pubsub-subscription",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                topic: shortTopic,
+                ackDeadlineSeconds,
+                messageRetentionDuration: "",
+                filter: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createCloudRunService(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    region := fieldStr(fields, "region", "us-central1")
+    image := fieldStr(fields, "image", "")
+    port := parseNumOr(fieldStr(fields, "port", "8080"), 8080)
+    ingress := fieldStr(fields, "ingress", "INGRESS_TRAFFIC_ALL")
+    network := fieldStr(fields, "network", "")
+
+    var template = Json {
+        containers: [
+            Json {
+                image,
+                ports: [Json { containerPort: port }]
+            }
+        ]
+    }
+    if network != "" {
+        template = template.set(
+            "vpcAccess",
+            Json { network: "projects/" + p + "/global/networks/" + network }
+        )
+    }
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://run.googleapis.com/v2/projects/" + p + "/locations/" + region + "/services?serviceId=" + encodeUrlComponent(name),
+        Json { ingress, template }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud Run create failed:", res) }
+    }
+    tsNow := nowIso()
+    fullName := "projects/" + p + "/locations/" + region + "/services/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "cloud-run-service", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-run-service",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                latestRevision: "",
+                state: "PROVISIONING",
+                ingress
+            },
+            resolvedOutputs: Json { url: "" },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createCloudRunJob(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    region := fieldNonEmpty(fields, "region", "us-central1")
+    image := fieldStr(fields, "image", "")
+    if name == "" || image == "" {
+        return Json { ok: false, error: "Job name and container image are required" }
+    }
+    taskCount := parseNumOr(fieldNonEmpty(fields, "taskCount", "1"), 1)
+    parallelism := parseNumOr(fieldNonEmpty(fields, "parallelism", "0"), 0)
+    maxRetries := parseNumOr(fieldStr(fields, "maxRetries", "3"), 3)
+    timeoutSeconds := parseNumOr(fieldNonEmpty(fields, "timeoutSeconds", "600"), 600)
+    serviceAccount := trim(fieldStr(fields, "serviceAccount", ""))
+    cpu := fieldNonEmpty(fields, "cpu", "1")
+    memory := fieldNonEmpty(fields, "memory", "512Mi")
+
+    var innerTemplate = Json {
+        containers: [
+            Json {
+                image,
+                resources: Json {
+                    limits: Json { cpu, memory }
+                }
+            }
+        ],
+        maxRetries,
+        timeout: "" + timeoutSeconds + "s"
+    }
+    if serviceAccount != "" {
+        innerTemplate = innerTemplate.set("serviceAccount", jsonValue(serviceAccount))
+    }
+
+    job := Json {
+        template: Json {
+            taskCount,
+            parallelism,
+            template: innerTemplate
+        }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://run.googleapis.com/v2/projects/" + p + "/locations/" + region + "/jobs?jobId=" + encodeUrlComponent(name),
+        job
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud Run job create failed:", res) }
+    }
+    fullName := "projects/" + p + "/locations/" + region + "/jobs/" + name
+    jobWithMeta := job.set("name", jsonValue(fullName)).set("reconciling", jsonValue(true))
+    tsNow := nowIso()
+    created := cloudRunJobToResource(accountId, jobWithMeta).set("createdAt", jsonValue(tsNow)).set("updatedAt", jsonValue(tsNow))
+    return Json { ok: true, resource: created }
+}
+
+func createCloudFunction(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    region := fieldStr(fields, "region", "us-central1")
+    language := fieldStr(fields, "language", "nodejs")
+    runtime := fieldStr(fields, "runtime_" + language, "nodejs24")
+    entryPoint := fieldStr(fields, "entryPoint", "helloHttp")
+    availableMemory := fieldStr(fields, "availableMemory", "256M")
+    timeout := fieldStr(fields, "timeout", "60")
+    userCode := fieldStr(fields, "code_" + language, "")
+
+    var sourceFiles: Json[] = []
+    if language == "nodejs" {
+        pkgJson := "{\n  \"name\": \"function\",\n  \"version\": \"0.0.1\",\n  \"main\": \"index.js\",\n  \"dependencies\": {\n    \"@google-cloud/functions-framework\": \"^3.4.0\"\n  }\n}"
+        sourceFiles = [
+            Json { name: "index.js", content: userCode },
+            Json { name: "package.json", content: pkgJson }
+        ]
+    } else if language == "python" {
+        sourceFiles = [
+            Json { name: "main.py", content: userCode },
+            Json { name: "requirements.txt", content: "functions-framework==3.*\n" }
+        ]
+    } else if language == "go" {
+        rawGo := stripPrefix(runtime, "go")
+        var goVersion = rawGo
+        mGo := findMatches("^([0-9])([0-9]+)$", "", rawGo).list()
+        if mGo.length > 0 && mGo[0].list().length >= 3 {
+            g := mGo[0].list()
+            goVersion = g[1].asText() + "." + g[2].asText()
+        }
+        sourceFiles = [
+            Json { name: "function.go", content: userCode },
+            Json {
+                name: "go.mod",
+                content: "module example.com/function\n\ngo " + goVersion + "\n\nrequire github.com/GoogleCloudPlatform/functions-framework-go v1.9.1\n"
+            }
+        ]
+    } else if language == "java" {
+        pomXml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.example</groupId>\n  <artifactId>function</artifactId>\n  <version>0.0.1</version>\n  <properties>\n    <maven.compiler.source>17</maven.compiler.source>\n    <maven.compiler.target>17</maven.compiler.target>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>com.google.cloud.functions</groupId>\n      <artifactId>functions-framework-api</artifactId>\n      <version>1.1.0</version>\n      <scope>provided</scope>\n    </dependency>\n  </dependencies>\n</project>\n"
+        sourceFiles = [
+            Json { name: "src/main/java/com/example/HelloHttp.java", content: userCode },
+            Json { name: "pom.xml", content: pomXml }
+        ]
+    } else {
+        return Json { ok: false, error: "Cloud Functions: unsupported language \"" + language + "\"" }
+    }
+
+    // Step 1: Generate upload URL (GEN_2)
+    uploadUrlRes := gcpPost(
+        ctx,
+        httpService,
+        "https://cloudfunctions.googleapis.com/v2/projects/" + p + "/locations/" + region + "/functions:generateUploadUrl",
+        Json { environment: "GEN_2" }
+    )
+    if !uploadUrlRes.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud Functions generateUploadUrl failed:", uploadUrlRes) }
+    }
+    uploadUrlData := uploadUrlRes.get("data")
+    uploadUrl := uploadUrlData.text("uploadUrl")
+    storageSource := uploadUrlData.get("storageSource")
+
+    // Step 2: Upload the ZIP archive to the signed URL without Authorization.
+    zipBytes := buildZipArchive(sourceFiles)
+    uploadRes := uploadZipBytes(httpService, uploadUrl, zipBytes)
+    if !uploadRes.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud Functions source upload failed:", uploadRes) }
+    }
+
+    // Step 3: Resolve default compute SA and create the function.
+    fullResourceName := "projects/" + p + "/locations/" + region + "/functions/" + name
+    var computeSaEmail = ""
+    projRes := gcpGet(
+        ctx,
+        httpService,
+        "https://cloudresourcemanager.googleapis.com/v3/projects/" + p
+    )
+    if projRes.flag("ok") {
+        projNum := projRes.get("data").text("projectNumber")
+        if projNum != "" {
+            computeSaEmail = projNum + "-compute@developer.gserviceaccount.com"
+        }
+    }
+
+    var buildConfig = Json {
+        runtime,
+        entryPoint,
+        source: Json { storageSource }
+    }
+    var serviceConfig = Json {
+        availableMemory,
+        timeoutSeconds: floor(parseNumOr(timeout, 60)),
+        ingressSettings: "ALLOW_ALL",
+        allTrafficOnLatestRevision: true
+    }
+    if computeSaEmail != "" {
+        buildConfig = buildConfig.set(
+            "serviceAccount",
+            jsonValue("projects/" + p + "/serviceAccounts/" + computeSaEmail)
+        )
+        serviceConfig = serviceConfig.set("serviceAccountEmail", jsonValue(computeSaEmail))
+    }
+
+    createBody := Json {
+        name: fullResourceName,
+        environment: "GEN_2",
+        buildConfig,
+        serviceConfig
+    }
+    createRes := gcpPost(
+        ctx,
+        httpService,
+        "https://cloudfunctions.googleapis.com/v2/projects/" + p + "/locations/" + region + "/functions?functionId=" + encodeUrlComponent(name),
+        createBody
+    )
+    if !createRes.flag("ok") {
+        if createRes.num("status") == 0 {
+            return Json { ok: false, error: createRes.text("error") }
+        }
+        errMsg := "Cloud Functions create failed (" + createRes.num("status") + "): " + createRes.text("rawBody") + "\n\n" +
+            "Tip: ensure these APIs are enabled on the project: " +
+            "cloudfunctions, cloudbuild, run, eventarc, artifactregistry. " +
+            "The default compute service account also needs roles/cloudfunctions.developer " +
+            "and roles/iam.serviceAccountUser."
+        return Json { ok: false, error: errMsg }
+    }
+
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "cloud-function", fullResourceName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-function",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                runtime,
+                state: "DEPLOYING",
+                availableMemory,
+                timeout
+            },
+            resolvedOutputs: Json { url: "" },
+            secretStates: [],
+            externalId: fullResourceName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createCloudBuildTrigger(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    region := fieldNonEmpty(fields, "region", "global")
+    description := fieldStr(fields, "description", "")
+    tagsCsv := fieldStr(fields, "tags", "")
+    eventType := fieldStr(fields, "eventType", "manual")
+    repository := trim(fieldStr(fields, "repository", ""))
+    manualRefRaw := trim(fieldStr(fields, "manualRef", ""))
+    manualRef := manualRefRaw != "" ? manualRefRaw : "refs/heads/main"
+    branchPattern := trim(fieldStr(fields, "branchPattern", ""))
+    tagPattern := trim(fieldStr(fields, "tagPattern", ""))
+    prComment := trim(fieldStr(fields, "prComment", ""))
+    pubsubTopic := trim(fieldStr(fields, "pubsubTopic", ""))
+    configType := fieldStr(fields, "configType", "yaml")
+    configLocation := fieldStr(fields, "configLocation", "repository")
+    filename := fieldStr(fields, "filename", "cloudbuild.yaml")
+    inlineConfig := fieldStr(fields, "inlineConfig", "")
+    dockerfilePath := fieldStr(fields, "dockerfilePath", "Dockerfile")
+    dockerfileImage := fieldStr(fields, "dockerfileImage", "")
+    buildpacksImage := fieldStr(fields, "buildpacksImage", "")
+    buildpacksDir := fieldStr(fields, "buildpacksDir", ".")
+    substitutionsRaw := fieldStr(fields, "substitutions", "")
+    requireApproval := fieldStr(fields, "requireApproval", "") == "yes"
+    serviceAccount := trim(fieldStr(fields, "serviceAccount", ""))
+    disabled := fieldStr(fields, "disabled", "") == "yes"
+
+    var resolvedRepository = repository
+    if startsWith(repository, "link:") {
+        rest := stripPrefix(repository, "link:")
+        sepIdx := indexOf(rest, "|")
+        if sepIdx <= 0 {
+            return Json { ok: false, error: "Malformed link option: " + repository }
+        }
+        connectionPath := substring(rest, 0, sepIdx)
+        remoteUri := substring(rest, sepIdx + 1, len(rest))
+        repoId := sanitizeRepoId(remoteUri)
+        linkUrl := "https://cloudbuild.googleapis.com/v2/" + connectionPath + "/repositories?repositoryId=" + encodeUrlComponent(repoId)
+        linkRes := gcpPost(
+            ctx,
+            httpService,
+            linkUrl,
+            Json {
+                name: connectionPath + "/repositories/" + repoId,
+                remoteUri
+            }
+        )
+        if !linkRes.flag("ok") && linkRes.num("status") != 409 {
+            if linkRes.num("status") == 0 {
+                return Json { ok: false, error: linkRes.text("error") }
+            }
+            return Json {
+                ok: false,
+                error: "Failed to link repository: " + linkRes.num("status") + " " + linkRes.text("rawBody")
+            }
+        }
+        resolvedRepository = connectionPath + "/repositories/" + repoId
+    }
+
+    if startsWith(resolvedRepository, "projects/") && !contains(resolvedRepository, "/repositories/") {
+        return Json {
+            ok: false,
+            error: "\"" + resolvedRepository + "\" is a connection path, not a repository path. Link a repo to that connection in console.cloud.google.com/cloud-build/repositories/2nd-gen, or pick a \"(link via …)\" option from the dropdown."
+        }
+    }
+
+    var body = Json { name }
+    if description != "" {
+        body = body.set("description", jsonValue(description))
+    }
+    if tagsCsv != "" {
+        var tags: string[] = []
+        for t in split(tagsCsv, ",") {
+            tt := trim(t)
+            if tt != "" { tags.push(tt) }
+        }
+        body = body.set("tags", jsonValue(tags))
+    }
+    if disabled {
+        body = body.set("disabled", jsonValue(true))
+    }
+
+    isCsrRepo := startsWith(resolvedRepository, "csr:")
+    csrRepoName := isCsrRepo ? stripPrefix(resolvedRepository, "csr:") : ""
+
+    // Event configuration
+    if eventType == "push-branch" {
+        if repository == "" {
+            return Json { ok: false, error: "Repository is required for branch-push triggers" }
+        }
+        branchVal := branchPattern != "" ? branchPattern : ".*"
+        if isCsrRepo {
+            body = body.set(
+                "triggerTemplate",
+                Json { projectId: p, repoName: csrRepoName, branchName: branchVal }
+            )
+        } else {
+            body = body.set(
+                "repositoryEventConfig",
+                Json { repository: resolvedRepository, push: Json { branch: branchVal } }
+            )
+        }
+    } else if eventType == "push-tag" {
+        if repository == "" {
+            return Json { ok: false, error: "Repository is required for tag-push triggers" }
+        }
+        tagVal := tagPattern != "" ? tagPattern : ".*"
+        if isCsrRepo {
+            body = body.set(
+                "triggerTemplate",
+                Json { projectId: p, repoName: csrRepoName, tagName: tagVal }
+            )
+        } else {
+            body = body.set(
+                "repositoryEventConfig",
+                Json { repository: resolvedRepository, push: Json { tag: tagVal } }
+            )
+        }
+    } else if eventType == "pull-request" {
+        if repository == "" {
+            return Json { ok: false, error: "Repository is required for pull-request triggers" }
+        }
+        if isCsrRepo {
+            return Json {
+                ok: false,
+                error: "Pull-request triggers aren't supported with Cloud Source Repositories. Use a 2nd-gen connected repo (GitHub/Bitbucket/GitLab)."
+            }
+        }
+        var pr = Json { branch: branchPattern != "" ? branchPattern : ".*" }
+        if prComment != "" {
+            pr = pr.set("commentControl", jsonValue(prComment))
+        }
+        body = body.set(
+            "repositoryEventConfig",
+            Json { repository: resolvedRepository, pullRequest: pr }
+        )
+    } else if eventType == "pubsub" {
+        if pubsubTopic == "" {
+            return Json { ok: false, error: "Pub/Sub topic is required for pubsub triggers" }
+        }
+        topic := startsWith(pubsubTopic, "projects/") ? pubsubTopic : ("projects/" + p + "/topics/" + pubsubTopic)
+        body = body.set("pubsubConfig", Json { topic })
+    } else if eventType == "webhook" {
+        body = body.set("webhookConfig", Json { state: "ENABLED" })
+    }
+
+    if eventType == "manual" || eventType == "pubsub" || eventType == "webhook" {
+        if repository == "" {
+            return Json {
+                ok: false,
+                error: "Cloud Build " + eventType + " triggers need a source repository; inline builds aren't supported. Either:\n" +
+                    "  • Connect a 2nd-gen repo at console.cloud.google.com/cloud-build/repositories/2nd-gen, or\n" +
+                    "  • Create a Cloud Source Repos repo (gcloud source repos create <name>).\n" +
+                    "Then reopen this form to pick it."
+            }
+        }
+        ref := eventType == "manual" ? manualRef : "refs/heads/main"
+        if isCsrRepo {
+            body = body.set(
+                "triggerTemplate",
+                Json {
+                    projectId: p,
+                    repoName: csrRepoName,
+                    branchName: stripPrefix(ref, "refs/heads/")
+                }
+            )
+        } else {
+            body = body.set("sourceToBuild", Json { repository: resolvedRepository, ref })
+        }
+    }
+
+    // Build configuration
+    isPushEvent := eventType == "push-branch" || eventType == "push-tag" || eventType == "pull-request"
+    if configType == "yaml" && configLocation == "repository" {
+        if !isPushEvent && !isCsrRepo {
+            if repository == "" {
+                return Json { ok: false, error: "A repository is required to read the build config from." }
+            }
+            body = body.set(
+                "gitFileSource",
+                Json {
+                    path: filename,
+                    repository: resolvedRepository,
+                    revision: eventType == "manual" ? manualRef : "refs/heads/main"
+                }
+            )
+        } else {
+            body = body.set("filename", jsonValue(filename))
+        }
+    } else if configType == "yaml" && configLocation == "inline" {
+        parsed := readYaml(inlineConfig)
+        if parsed.kind() == "missing" {
+            if trim(inlineConfig) == "" {
+                return Json { ok: false, error: "Inline build config must be a YAML mapping with steps: [...]" }
+            }
+            return Json { ok: false, error: "Inline build config is not valid YAML/JSON" }
+        }
+        if parsed.kind() != "object" {
+            return Json { ok: false, error: "Inline build config must be a YAML mapping with steps: [...]" }
+        }
+        body = body.set("build", parsed)
+    } else if configType == "dockerfile" {
+        var buildObj = Json {
+            steps: [
+                Json {
+                    name: "gcr.io/cloud-builders/docker",
+                    args: ["build", "-t", dockerfileImage, "-f", dockerfilePath, "."]
+                }
+            ]
+        }
+        if dockerfileImage != "" {
+            buildObj = buildObj.set("images", jsonValue([dockerfileImage]))
+        }
+        body = body.set("build", buildObj)
+    } else if configType == "buildpacks" {
+        var buildObj = Json {
+            steps: [
+                Json {
+                    name: "gcr.io/k8s-skaffold/pack",
+                    entrypoint: "pack",
+                    args: [
+                        "build",
+                        buildpacksImage,
+                        "--builder",
+                        "gcr.io/buildpacks/builder:v1",
+                        "--path",
+                        buildpacksDir
+                    ]
+                }
+            ]
+        }
+        if buildpacksImage != "" {
+            buildObj = buildObj.set("images", jsonValue([buildpacksImage]))
+        }
+        body = body.set("build", buildObj)
+    }
+
+    // Substitutions
+    if substitutionsRaw != "" {
+        parsedSubs := readJson(substitutionsRaw)
+        if parsedSubs.kind() == "array" {
+            var subs = Json {}
+            var hasSubs = false
+            for row in parsedSubs.list() {
+                k := row.text("key")
+                v := row.text("value")
+                if k != "" {
+                    subs = subs.set(k, jsonValue(v))
+                    hasSubs = true
+                }
+            }
+            if hasSubs {
+                body = body.set("substitutions", subs)
+            }
+        }
+    }
+
+    if requireApproval {
+        body = body.set("approvalConfig", Json { approvalRequired: true })
+    }
+    if serviceAccount != "" {
+        sa := contains(serviceAccount, "@") ? serviceAccount : (serviceAccount + "@" + p + ".iam.gserviceaccount.com")
+        body = body.set("serviceAccount", jsonValue("projects/" + p + "/serviceAccounts/" + sa))
+        inlineBuild := body.get("build")
+        if inlineBuild.kind() == "object" {
+            var opts = inlineBuild.get("options")
+            if opts.kind() != "object" {
+                opts = Json {}
+            }
+            if opts.text("logging") == "" {
+                opts = opts.set("logging", jsonValue("CLOUD_LOGGING_ONLY"))
+            }
+            body = body.set("build", inlineBuild.set("options", opts))
+        }
+    }
+
+    url := region == "global" ? ("https://cloudbuild.googleapis.com/v1/projects/" + p + "/triggers") : ("https://cloudbuild.googleapis.com/v1/projects/" + p + "/locations/" + region + "/triggers")
+    bodyJson := body.encode()
+    res := gcpPost(ctx, httpService, url, body)
+    if !res.flag("ok") {
+        if res.num("status") == 0 {
+            return Json { ok: false, error: res.text("error") }
+        }
+        return Json {
+            ok: false,
+            error: "Cloud Build Trigger create failed (" + res.num("status") + "): " + res.text("rawBody") + "\n\nRequest body sent:\n" + bodyJson
+        }
+    }
+
+    result := res.get("data")
+    triggerId := result.text("id")
+    tsNow := nowIso()
+    var triggerTypeLabel = "Push branch"
+    if eventType == "manual" {
+        triggerTypeLabel = "Manual"
+    } else if eventType == "webhook" {
+        triggerTypeLabel = "Webhook"
+    } else if eventType == "pubsub" {
+        triggerTypeLabel = "Pub/Sub"
+    } else if eventType == "pull-request" {
+        triggerTypeLabel = "Pull request"
+    } else if eventType == "push-tag" {
+        triggerTypeLabel = "Push tag"
+    }
+
+    externalId := region + "/" + triggerId
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "cloud-build-trigger", externalId),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-build-trigger",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                description,
+                disabled,
+                triggerType: triggerTypeLabel,
+                repoName: repository,
+                branchName: branchPattern != "" ? branchPattern : tagPattern,
+                filename: configLocation == "repository" ? filename : ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createCloudTasksQueue(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "")
+    fullName := "projects/" + p + "/locations/" + location + "/queues/" + name
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://cloudtasks.googleapis.com/v2/projects/" + p + "/locations/" + location + "/queues",
+        Json { name: fullName }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud Tasks API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "cloud-tasks-queue", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-tasks-queue",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: location,
+                state: "RUNNING",
+                maxDispatchesPerSecond: 0,
+                maxConcurrentDispatches: 0,
+                maxAttempts: 0
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createCloudSchedulerJob(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "")
+    schedule := fieldStr(fields, "schedule", "")
+    timeZone := fieldStr(fields, "timeZone", "UTC")
+    httpUri := fieldStr(fields, "httpUri", "")
+    httpMethod := fieldStr(fields, "httpMethod", "POST")
+    fullName := "projects/" + p + "/locations/" + location + "/jobs/" + name
+
+    body := Json {
+        name: fullName,
+        schedule,
+        timeZone,
+        httpTarget: Json { uri: httpUri, httpMethod }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://cloudscheduler.googleapis.com/v1/projects/" + p + "/locations/" + location + "/jobs",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud Scheduler API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "cloud-scheduler-job", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-scheduler-job",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: location,
+                schedule,
+                timeZone,
+                state: "ENABLED",
+                targetType: "HTTP",
+                targetUri: httpUri,
+                lastAttemptTime: "",
+                scheduleTime: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createWorkflow(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    region := fieldStr(fields, "region", "us-central1")
+    sourceContents := fieldStr(fields, "sourceContents", "")
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://workflows.googleapis.com/v1/projects/" + p + "/locations/" + region + "/workflows?workflowId=" + encodeUrlComponent(name),
+        Json { sourceContents }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Workflow create failed:", res) }
+    }
+    fullName := "projects/" + p + "/locations/" + region + "/workflows/" + name
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "workflow", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "workflow",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                state: "ACTIVE",
+                revisionId: "",
+                serviceAccount: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+export func servicesCreateResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "gcs-bucket" {
+        return createGcsBucket(ctx, httpService, accountId, fields)
+    }
+    if typeId == "artifact-registry-repo" {
+        return createArtifactRegistryRepo(ctx, httpService, accountId, fields)
+    }
+    if typeId == "filestore-instance" {
+        return createFilestoreInstance(ctx, httpService, accountId, fields)
+    }
+    if typeId == "pubsub-topic" {
+        return createPubSubTopic(ctx, httpService, accountId, fields)
+    }
+    if typeId == "pubsub-subscription" {
+        return createPubSubSubscription(ctx, httpService, accountId, fields, parentResourceId)
+    }
+    if typeId == "cloud-run-service" {
+        return createCloudRunService(ctx, httpService, accountId, fields)
+    }
+    if typeId == "cloud-run-job" {
+        return createCloudRunJob(ctx, httpService, accountId, fields)
+    }
+    if typeId == "cloud-function" {
+        return createCloudFunction(ctx, httpService, accountId, fields)
+    }
+    if typeId == "cloud-build-trigger" {
+        return createCloudBuildTrigger(ctx, httpService, accountId, fields)
+    }
+    if typeId == "cloud-tasks-queue" {
+        return createCloudTasksQueue(ctx, httpService, accountId, fields)
+    }
+    if typeId == "cloud-scheduler-job" {
+        return createCloudSchedulerJob(ctx, httpService, accountId, fields)
+    }
+    if typeId == "workflow" {
+        return createWorkflow(ctx, httpService, accountId, fields)
+    }
+    return Json { ok: false, error: "Unsupported service resource type: " + typeId }
+}

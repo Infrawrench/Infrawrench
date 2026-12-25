@@ -1,0 +1,275 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, substring, len, indexOf, startsWith } from "std/str"
+import { finite } from "std/math"
+import { utf8 } from "std/bytes"
+import { resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiBase() string {
+    return "https://api.bitbucket.org/2.0"
+}
+
+export func webBase() string {
+    return "https://bitbucket.org"
+}
+
+export func listPages() number {
+    return 100
+}
+
+export func pickerPages() number {
+    return 10
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func isAbsentStatus(status: number) bool {
+    return status == 403 || status == 404
+}
+
+export func authHeader(ctx: Json) string {
+    email := ctx.text("email")
+    token := ctx.text("token")
+    if email != "" {
+        return "Basic " + utf8(email + ":" + token).base64()
+    }
+    return "Bearer " + token
+}
+
+// Bitbucket errors are {"type": "error", "error": {"message": "...", "detail": ..., "fields": {...}}}.
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" {
+            var parts: string[] = []
+            msgVal := errObj.get("message")
+            if msgVal.kind() == "string" && msgVal.asText() != "" {
+                parts.push(msgVal.asText())
+            }
+            detailVal := errObj.get("detail")
+            if detailVal.kind() == "string" && detailVal.asText() != "" {
+                parts.push(detailVal.asText())
+            } else if detailVal.kind() == "object" || detailVal.kind() == "array" {
+                parts.push(detailVal.encode())
+            }
+            fieldsVal := errObj.get("fields")
+            if fieldsVal.kind() == "object" {
+                var fieldParts: string[] = []
+                for k in fieldsVal.keys() {
+                    fv := fieldsVal.get(k)
+                    if fv.kind() == "array" {
+                        var vals: string[] = []
+                        for item in fv.list() { vals.push(item.asText()) }
+                        fieldParts.push(k + ": " + join(vals, ", "))
+                    } else {
+                        fieldParts.push(k + ": " + fv.asText())
+                    }
+                }
+                if fieldParts.length > 0 {
+                    parts.push(join(fieldParts, "; "))
+                }
+            }
+            if parts.length > 0 {
+                return join(parts, ": ")
+            }
+        }
+        topMsg := parsed.get("message")
+        if topMsg.kind() == "string" && topMsg.asText() != "" {
+            return topMsg.asText()
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func extractRawErrorBody(errMsg: string, errorPath: string) string {
+    marker := " for " + errorPath + ": "
+    idx := indexOf(errMsg, marker)
+    if idx >= 0 {
+        return substring(errMsg, idx + len(marker), len(errMsg))
+    }
+    colon := indexOf(errMsg, ": ")
+    if colon >= 0 {
+        return substring(errMsg, colon + 2, len(errMsg))
+    }
+    return errMsg
+}
+
+func shownPath(path: string, isAbsoluteLink: bool) string {
+    if !isAbsoluteLink { return path }
+    if startsWith(path, "http") {
+        parsed := resolveUrl(path, "")
+        if parsed.kind() == "object" && parsed.text("pathname") != "" {
+            return parsed.text("pathname")
+        }
+    }
+    return path
+}
+
+export func bbRequest(ctx: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json, responseAs: string, extraHeaders: Json, isLink: bool) Json {
+    fullUrl := isLink ? path : apiBase() + appendQuery(path, query)
+    shown := shownPath(path, isLink)
+    hasBody := body.present() && body.kind() != "null"
+    var opts = Json {
+        vendor: "Bitbucket",
+        url: fullUrl,
+        errorPath: shown,
+        method,
+        headers: Json {
+            Authorization: authHeader(ctx),
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if extraHeaders.kind() == "object" && extraHeaders.keys().length > 0 {
+        opts = opts.set("extraHeaders", extraHeaders)
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(body.encode()))
+    }
+    res := typedRestRequest(opts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawBody := extractRawErrorBody(res.text("error"), shown)
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            error: "Bitbucket API error " + status + " for " + method + " " + shown + ": " + errorDetail(rawBody)
+        }
+    }
+    rawText := res.text("body")
+    if responseAs == "text" {
+        return Json { ok: true, status: res.num("status"), body: rawText, url: fullUrl }
+    }
+    if rawText == "" {
+        return Json { ok: true, status: res.num("status"), body: null, url: fullUrl }
+    }
+    return Json { ok: true, status: res.num("status"), body: readJson(rawText), url: fullUrl }
+}
+
+export func bbGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return bbRequest(ctx, httpService, "GET", path, query, jsonValue(null), "json", Json {}, false)
+}
+
+export func bbGetText(ctx: Json, httpService: HttpHostServices, path: string, extraHeaders: Json) Json {
+    return bbRequest(ctx, httpService, "GET", path, Json {}, jsonValue(null), "text", extraHeaders, false)
+}
+
+export func bbPost(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return bbRequest(ctx, httpService, "POST", path, Json {}, body, "json", Json {}, false)
+}
+
+export func bbPostUnread(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return bbRequest(ctx, httpService, "POST", path, Json {}, body, "text", Json {}, false)
+}
+
+export func bbPut(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return bbRequest(ctx, httpService, "PUT", path, Json {}, body, "json", Json {}, false)
+}
+
+export func bbDelete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    return bbRequest(ctx, httpService, "DELETE", path, Json {}, jsonValue(null), "json", Json {}, false)
+}
+
+// Follow Bitbucket's { values, next } link pagination.
+// opts: { query, pageSize, maxPages, partial, stopBeforeMs }
+export func bbListAll(ctx: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    pageSize := opts.num("pageSize") > 0 ? opts.num("pageSize") : 100
+    maxPages := opts.num("maxPages") > 0 ? opts.num("maxPages") : listPages()
+    partial := opts.flag("partial")
+    stopBeforeMs := opts.get("stopBeforeMs").kind() == "number" ? opts.num("stopBeforeMs") : 0
+    hasStop := stopBeforeMs > 0
+
+    var q = opts.get("query").kind() == "object" ? opts.get("query") : Json {}
+    q = q.set("pagelen", jsonValue(pageSize))
+
+    var items: Json[] = []
+    var currentUrl = apiBase() + appendQuery(path, q)
+    var isLink = false
+    var pages = 0
+
+    for pages < maxPages {
+        var res = Json {}
+        if isLink {
+            res = bbRequest(ctx, httpService, "GET", currentUrl, Json {}, jsonValue(null), "json", Json {}, true)
+        } else {
+            res = bbGet(ctx, httpService, path, q)
+        }
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        page := res.get("body")
+        checked := requireListPage(page, "Bitbucket", path, "values")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+        }
+        batch := checked.rows("items")
+        for row in batch {
+            items.push(row)
+        }
+        pages = pages + 1
+
+        if hasStop && batch.length > 0 {
+            oldest := batch[batch.length - 1].text("created_on")
+            oldestMs := oldest != "" ? isoMillis(oldest) : (0 - 1)
+            if oldest == "" || !finite(oldestMs) || oldestMs < stopBeforeMs {
+                return Json { ok: true, status: 200, items }
+            }
+        }
+
+        nextVal := page.get("next")
+        nextLink := nextVal.kind() == "string" ? trim(nextVal.asText()) : ""
+        if nextLink == "" {
+            return Json { ok: true, status: 200, items }
+        }
+
+        if pages >= maxPages {
+            if partial {
+                return Json { ok: true, status: 200, items }
+            }
+            truncErr := listTruncatedError("Bitbucket", path, items.length, maxPages, 0)
+            return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage() }
+        }
+
+        linkCheck := followableLink(nextLink, currentUrl, "Bitbucket", path, [])
+        if !linkCheck.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: linkCheck.text("error") }
+        }
+        currentUrl = linkCheck.text("url")
+        isLink = true
+    }
+
+    return Json { ok: true, status: 200, items }
+}
+
+// {uuid} in a path. Accepts the UUID with or without braces.
+export func encUuid(uuid: string) string {
+    v := trim(uuid)
+    braced := startsWith(v, "{") ? v : "{" + v + "}"
+    return pathEncode(braced)
+}
+
+// Split head/rest at the first slash: composite external ids.
+export func splitScoped(id: string) Json {
+    i := indexOf(id, "/")
+    if i < 0 {
+        return Json { scope: id, rest: "" }
+    }
+    return Json {
+        scope: substring(id, 0, i),
+        rest: substring(id, i + 1, len(id))
+    }
+}

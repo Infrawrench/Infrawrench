@@ -1,0 +1,582 @@
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue, readJson } from "std/json"
+import { buildAad, encrypt, uuid } from "std/crypto"
+import { Dict, dict, includes } from "std/collections"
+import { eprintln } from "std/io"
+import { endsWith, join, len, startsWith, substring, toLower, trim } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, keyedHash } from "./auth"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { storeValue } from "./secret_store"
+import { getDomainRecord, upsertDomainRecord } from "./store"
+import { accountPlugin, callProvider } from "./provider_call"
+import { Alert, appUrl, nobodyElse, reached, routeAlert } from "./deliver"
+import { Event, publishEvent } from "./events"
+import { refreshReferences } from "./references"
+
+// Leaked secrets: reading what scanners found, working out which stored secret
+// it is, and replacing that secret. The raw value is hashed and dropped. A leak
+// is only marked rotated once the stored value is no longer the leaked one.
+
+const SCAN_EVERY = 1800
+const SCAN_CLAIM = 600
+const MIN_SECRET = 8
+
+func pluginsOf(services: ApiServices) Dict<Plugin> { return services.plugins ?? installedPlugins() }
+
+func manifestOf(services: ApiServices, id: string) Json {
+    if id == "" { return Json {} }
+    return match accountPlugin(services, id) { plugin: Plugin => plugin.manifest, _ => Json {} }
+}
+
+func fingerprint(services: ApiServices, orgId: string, value: string) string { return keyedHash(trim(value), "leaked-secret:" + orgId, services) }
+
+func fieldAad(row: Json, part: string) string { return buildAad("secretField", row.text("resource_id") + ":" + row.text("field_key"), part) }
+
+func credentialsOf(services: ApiServices, account: Json) Json {
+    opened := openSecret(account.text("encrypted_credentials"), account.text("credentials_iv"), services.encryptionKey, buildAad("account", account.text("id"), "credentials"))
+    return opened.problem != "" ? Json {} : readJson(opened.text)
+}
+
+func hint(secret: string) Json {
+    value := trim(secret)
+    return len(value) < 16 ? jsonValue(null) : jsonValue(substring(value, 0, 4) + "…" + substring(value, len(value) - 4, len(value)))
+}
+
+// ---------------------------------------------------------------------------
+// Whose is it?
+// ---------------------------------------------------------------------------
+
+struct Known {
+    // What each fingerprint belongs to, best answer only.
+    held: Dict<Json>
+    accounts: Dict<Json>
+    // Scanner names of token types, and value prefixes, to the plugin that issues them.
+    types: Dict<Json>
+    prefixes: Json[]
+}
+
+func kindRank(kind: string) number { return kind == "account" ? 0 : (kind == "output" ? 1 : 2) }
+
+func remember(known: Known, print: string, ref: Json) {
+    if known.held.has(print) && kindRank(known.held.getOr(print, Json {}).text("matchKind")) <= kindRank(ref.text("matchKind")) { return }
+    known.held.put(print, ref)
+}
+
+func knownSecrets(services: ApiServices, orgId: string) Known {
+    known := Known { held: dict<Json>(), accounts: dict<Json>(), types: dict<Json>(), prefixes: [] }
+    plugins := pluginsOf(services)
+    for id in plugins.keys() {
+        manifest := manifestOf(services, id)
+        for format in manifest.rows("tokenFormats") {
+            var fields: Json[] = []
+            for field in format.rows("credentialFields") { fields.push(field) }
+            owner := Json { pluginId: id, formatId: format.text("id"), fields }
+            for name in format.rows("scannerTypes") { if !known.types.has(toLower(name.asText())) { known.types.put(toLower(name.asText()), owner) } }
+            for prefix in format.rows("prefixes") { known.prefixes.push(owner.set("prefix", prefix)) }
+        }
+    }
+    for account in rowsOrLog(services.db, "[leaks]", "SELECT id, plugin_id, encrypted_credentials, credentials_iv FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) {
+        pluginId := account.text("plugin_id")
+        var same = known.accounts.getOr(pluginId, jsonValue([])).list()
+        same.push(account.get("id"))
+        known.accounts.put(pluginId, jsonValue(same))
+        manifest := manifestOf(services, pluginId)
+        var keys: string[] = []
+        for field in manifest.rows("credentialFields") { if field.flag("sensitive") { keys.push(field.text("key")) } }
+        for format in manifest.rows("tokenFormats") { for field in format.rows("credentialFields") { if !includes(keys, field.asText()) { keys.push(field.asText()) } } }
+        credentials := credentialsOf(services, account)
+        for key in keys {
+            value := trim(credentials.text(key))
+            if len(value) >= MIN_SECRET { remember(known, fingerprint(services, orgId, value), Json { matchKind: "account", matchedAccountId: account.get("id"), matchedPluginId: pluginId, matchedFieldKey: key }) }
+        }
+    }
+    for row in rowsOrLog(services.db, "[leaks]", "SELECT s.*, r.account_id, r.plugin_id, r.resource_type_id FROM secret_field_states s JOIN resources r ON r.id = s.resource_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL", [jsonValue(orgId)]) {
+        literal := row.text("resolution_kind") == "literal"
+        if !literal && (row.text("source_resource_id") == "" || row.text("source_account_id") == "" || row.text("source_output_key") == "") { continue }
+        opened := literal
+            ? openSecret(row.text("encrypted_value"), row.text("value_iv"), services.encryptionKey, fieldAad(row, "value"))
+            : openSecret(row.text("cached_encrypted_value"), row.text("cached_value_iv"), services.encryptionKey, fieldAad(row, "cache"))
+        if opened.problem != "" || len(trim(opened.text)) < MIN_SECRET { continue }
+        // An output is changed where it is made, so that is what is named.
+        remember(known, fingerprint(services, orgId, opened.text), literal
+            ? Json { matchKind: "secret-field", matchedAccountId: row.get("account_id"), matchedPluginId: row.get("plugin_id"), matchedResourceId: row.get("resource_id"), matchedResourceTypeId: row.get("resource_type_id"), matchedFieldKey: row.get("field_key") }
+            : Json { matchKind: "output", matchedAccountId: row.get("source_account_id"), matchedPluginId: row.get("source_plugin_id"), matchedResourceId: row.get("source_resource_id"), matchedResourceTypeId: row.get("source_resource_type_id"), matchedFieldKey: row.get("source_output_key") })
+    }
+    return known
+}
+
+func ownerOf(known: Known, tokenType: string, secret: string) Json {
+    named := known.types.getOr(toLower(trim(tokenType)), Json {})
+    if named.text("pluginId") != "" || secret == "" { return named }
+    // The longest prefix is the most exact.
+    var best = Json {}
+    for candidate in known.prefixes {
+        if startsWith(secret, candidate.text("prefix")) && len(candidate.text("prefix")) > len(best.text("prefix")) { best = candidate }
+    }
+    return best
+}
+
+// With a value, only an exact match counts: offering another key to rotate
+// would be offering the wrong one. Without, the issuer's accounts are possible.
+func attribute(services: ApiServices, orgId: string, known: Known, finding: Json, stored: string) Json {
+    secret := trim(finding.text("secret"))
+    print := secret != "" ? fingerprint(services, orgId, secret) : stored
+    owner := ownerOf(known, finding.text("tokenType"), secret)
+    nothing := jsonValue(null)
+    var found = Json {
+        fingerprint: print != "" ? jsonValue(print) : nothing, ownerPluginId: owner.text("pluginId") != "" ? owner.get("pluginId") : nothing, tokenFormatId: owner.text("formatId") != "" ? owner.get("formatId") : nothing,
+        matchKind: "none", matchConfidence: "none", matchedAccountId: nothing, matchedPluginId: nothing, matchedResourceId: nothing, matchedResourceTypeId: nothing, matchedFieldKey: nothing, candidateAccountIds: jsonValue([])
+    }
+    if secret != "" { found = found.set("secretHint", hint(secret)) }
+    if print != "" {
+        return known.held.has(print) ? found.merge(known.held.getOr(print, Json {})).set("matchConfidence", jsonValue("fingerprint")) : found
+    }
+    possible := known.accounts.getOr(owner.text("pluginId"), jsonValue([])).list()
+    if possible.length == 0 { return found }
+    found = found.set("matchConfidence", jsonValue("token-type"))
+    if possible.length > 1 { return found.set("candidateAccountIds", jsonValue(possible)) }
+    fields := owner.rows("fields")
+    return found.merge(Json { matchKind: "account", matchedAccountId: possible[0], matchedPluginId: owner.get("pluginId"), matchedFieldKey: fields.length == 1 ? fields[0] : nothing })
+}
+
+// The fingerprint of what is stored now where a leak was matched, or nothing
+// when it is gone or cannot be read.
+func currentFingerprint(services: ApiServices, orgId: string, leak: Json) string {
+    kind := leak.text("matchKind")
+    key := leak.text("matchedFieldKey")
+    if key == "" { return "" }
+    if kind == "account" {
+        found := findRow(services.db, "SELECT id, encrypted_credentials, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [leak.get("matchedAccountId"), jsonValue(orgId)])
+        value := found.row.present() ? trim(credentialsOf(services, found.row).text(key)) : ""
+        return value != "" ? fingerprint(services, orgId, value) : ""
+    }
+    literal := kind == "secret-field"
+    rows := rowsOrLog(
+        services.db,
+        "[leaks]",
+        literal
+            ? "SELECT s.* FROM secret_field_states s JOIN resources r ON r.id = s.resource_id WHERE s.resource_id = $1 AND s.field_key = $2 AND s.resolution_kind = 'literal' AND r.organization_id = $3"
+            : "SELECT s.* FROM secret_field_states s JOIN resources r ON r.id = s.resource_id WHERE s.source_resource_id = $1 AND s.source_output_key = $2 AND s.resolution_kind = 'output-ref' AND r.organization_id = $3 AND r.deleted_at IS NULL LIMIT 5",
+        [leak.get("matchedResourceId"), jsonValue(key), jsonValue(orgId)]
+    )
+    for row in rows {
+        opened := literal
+            ? openSecret(row.text("encrypted_value"), row.text("value_iv"), services.encryptionKey, fieldAad(row, "value"))
+            : openSecret(row.text("cached_encrypted_value"), row.text("cached_value_iv"), services.encryptionKey, fieldAad(row, "cache"))
+        if opened.problem == "" && opened.text != "" { return fingerprint(services, orgId, opened.text) }
+    }
+    return ""
+}
+
+// Whether the leaked value is still the one in use.
+export func stillLeaked(services: ApiServices, orgId: string, leak: Json) bool {
+    print := leak.text("fingerprint")
+    return leak.text("matchConfidence") == "fingerprint" && print != "" && currentFingerprint(services, orgId, leak) == print
+}
+
+// ---------------------------------------------------------------------------
+// Showing
+// ---------------------------------------------------------------------------
+
+// A stored leak with the names and choices people see.
+export func describeLeak(services: ApiServices, orgId: string, leak: Json) Json {
+    owner := manifestOf(services, leak.text("ownerPluginId"))
+    var format = Json {}
+    for candidate in owner.rows("tokenFormats") { if candidate.text("id") == leak.text("tokenFormatId") { format = candidate } }
+    account := findRow(services.db, "SELECT display_name FROM accounts WHERE id = $1 AND organization_id = $2", [leak.get("matchedAccountId"), jsonValue(orgId)]).row
+    resource := findRow(services.db, "SELECT display_name FROM resources WHERE id = $1 AND organization_id = $2", [leak.get("matchedResourceId"), jsonValue(orgId)]).row
+    kind := leak.text("matchKind")
+    mode := kind == "output" ? "reissue" : (kind == "secret-field" ? (isOutput(services, leak) ? "reissue" : "replace") : (kind == "account" ? "account" : "manual"))
+    return leak.merge(Json {
+        tokenTypeLabel: format.text("label") != "" ? format.text("label") : (leak.text("tokenTypeLabel") != "" ? leak.text("tokenTypeLabel") : leak.text("tokenType")),
+        ownerPluginName: owner.get("displayName"),
+        url: leak.get("upstreamUrl"),
+        matchedAccountName: account.get("display_name"),
+        matchedResourceName: resource.get("display_name"),
+        rotation: Json { mode, manageUrl: format.text("manageUrl") != "" ? format.get("manageUrl") : jsonValue(null) },
+        canResolveUpstream: manifestOf(services, leak.text("scannerPluginId")).get("secretScanning").flag("canResolve")
+    })
+}
+
+func isOutput(services: ApiServices, leak: Json) bool {
+    types := match accountPlugin(services, leak.text("matchedPluginId")) { plugin: Plugin => plugin.resourceTypes, _ => noTypes() }
+    for kind in types {
+        if kind.text("id") != leak.text("matchedResourceTypeId") { continue }
+        for output in kind.rows("outputs") { if output.text("key") == leak.text("matchedFieldKey") { return true } }
+    }
+    return false
+}
+
+func noTypes() Json[] {
+    var none: Json[] = []
+    return none
+}
+
+// ---------------------------------------------------------------------------
+// Closing
+// ---------------------------------------------------------------------------
+
+func now(services: ApiServices) Json { return jsonValue(isoAt(currentUnixSec(services))) }
+
+func changed(db: SqlDb, sql: string, args: Json[]) bool {
+    return match sqlExec(db, sql, args) {
+        ok(info) => info.num("rowCount") > 0,
+        err(e) => {
+            eprintln("[leaks] " + e.message)
+            return false
+        },
+    }
+}
+
+// Close the finding where it was found. If that fails, the leak says why.
+export func closeAtScanner(services: ApiServices, orgId: string, leak: Json, reason: string, comment: string) void {
+    if !manifestOf(services, leak.text("scannerPluginId")).get("secretScanning").flag("canResolve") { return }
+    reply := callProvider(services, orgId, leak.text("scannerAccountId"), "resolveLeakedSecret", [leak.get("externalRef"), Json { reason, comment }])
+    if replyOk(reply) {
+        _closed := changed(services.db, "UPDATE leaked_secrets SET upstream_resolved_at = $1, upstream_resolve_error = NULL, upstream_state = 'resolved', upstream_resolution = $2, updated_at = $1 WHERE id = $3", [now(services), jsonValue(reason), leak.get("id")])
+    } else {
+        problem := replyError(reply) != "" ? replyError(reply) : "The scanner refused"
+        _noted := changed(services.db, "UPDATE leaked_secrets SET upstream_resolve_error = $1, updated_at = $2 WHERE id = $3", [jsonValue(substring(problem, 0, 500)), now(services), leak.get("id")])
+    }
+}
+
+// False when it was no longer open, so two people cannot both record it.
+export func recordRotation(services: ApiServices, orgId: string, leak: Json, how: string, userId: string, close: bool) bool {
+    if !changed(
+        services.db,
+        "UPDATE leaked_secrets SET status = 'rotated', rotated_at = $1, rotated_by_user_id = $2, rotation_method = $3, updated_at = $1 WHERE id = $4 AND organization_id = $5 AND status = 'open'",
+        [now(services), userId != "" ? jsonValue(userId) : jsonValue(null), jsonValue(how), leak.get("id"), jsonValue(orgId)]
+    ) { return false }
+    if close { closeAtScanner(services, orgId, leak, "revoked", "Rotated in Infrawrench.") }
+    done := describeLeak(services, orgId, getDomainRecord(services.db, "leaked_secrets", orgId, leak.text("id")))
+    by := findRow(services.db, "SELECT email FROM users WHERE id = $1", [jsonValue(userId)]).row
+    _queued := publishEvent(services, orgId, Event {
+        kind: "secret.rotated", severity: "info", title: "Leaked " + done.text("tokenTypeLabel") + " rotated", url: done.text("url"), accountId: done.text("matchedAccountId"), environment: "",
+        key: "leaked-secret:" + leak.text("id") + ":rotated:" + currentUnixSec(services) * 1000,
+        data: Json {
+            leakId: leak.text("id"), tokenType: done.text("tokenType"), tokenTypeLabel: done.text("tokenTypeLabel"), ownerPluginId: done.get("ownerPluginId"), matchKind: done.text("matchKind"),
+            matchedAccountId: done.get("matchedAccountId"), matchedResourceId: done.get("matchedResourceId"), method: how,
+            rotatedBy: by.text("email") != "" ? by.get("email") : jsonValue(null), upstreamResolved: done.text("upstreamResolvedAt") != ""
+        }
+    })
+    return true
+}
+
+func canDo(services: ApiServices, orgId: string, accountId: string, name: string, args: Json[]) ClientReply { return callProvider(services, orgId, accountId, name, args) }
+
+func unsupported(reply: ClientReply) bool { return match reply { ClientReply.Err(message, status) => status == 400 && endsWith(message, " does not support this."), _ => false } }
+
+export struct Rotated {
+    status: number
+    problem: string
+    how: string
+}
+
+func no(status: number, problem: string) Rotated { return Rotated { status, problem, how: "" } }
+
+// Replace the leaked value at the provider, and store the new one.
+export func rotateLeak(services: ApiServices, orgId: string, leak: Json, value: string, userId: string, close: bool) Rotated {
+    mode := describeLeak(services, orgId, leak).get("rotation").text("mode")
+    if mode != "reissue" && mode != "replace" { return no(400, "Infrawrench cannot rotate this one itself. Rotate it at the provider, then mark it rotated.") }
+    accountId := leak.text("matchedAccountId")
+    resourceId := leak.text("matchedResourceId")
+    key := leak.text("matchedFieldKey")
+    if accountId == "" || resourceId == "" || key == "" { return no(409, "The leak no longer points at a stored secret") }
+    typeId := leak.get("matchedResourceTypeId")
+    if mode == "reissue" {
+        reply := canDo(services, orgId, accountId, "rerollOutput", [typeId, jsonValue(resourceId), jsonValue(key), jsonValue(accountId)])
+        if unsupported(reply) { return no(400, "This provider cannot reissue that value. Paste a new one instead.") }
+        if !replyOk(reply) { return no(502, "The provider refused the reissue: " + replyError(reply)) }
+        if leak.text("matchKind") == "output" {
+            for row in rowsOrLog(services.db, "[leaks]", "SELECT DISTINCT r.account_id FROM secret_field_states s JOIN resources r ON r.id = s.resource_id WHERE s.source_resource_id = $1 AND r.organization_id = $2 AND r.deleted_at IS NULL", [jsonValue(resourceId), jsonValue(orgId)]) {
+                refreshReferences(services, orgId, row.text("account_id"))
+            }
+        }
+    } else {
+        if value == "" { return no(400, "Paste the new value to store") }
+        if leak.text("fingerprint") != "" && fingerprint(services, orgId, value) == leak.text("fingerprint") { return no(409, "The stored value is still the leaked one. Nothing was rotated.") }
+        reply := canDo(services, orgId, accountId, "applySecretReroll", [typeId, jsonValue(resourceId), jsonValue(accountId), jsonValue(key), jsonValue(value)])
+        if !replyOk(reply) && !unsupported(reply) { return no(502, "The provider refused the new value: " + replyError(reply)) }
+        problem := storeValue(services, resourceId, key, value)
+        if problem != "" {
+            eprintln("[leaks] " + resourceId + "." + key + " was changed at the provider but not stored: " + problem)
+            return no(500, "The provider has the new value, but it could not be stored here. Save it on the resource yourself.")
+        }
+    }
+    if stillLeaked(services, orgId, leak) { return no(409, "The stored value is still the leaked one. Nothing was rotated.") }
+    how := mode == "reissue" ? "reissued" : "replaced"
+    _recorded := recordRotation(services, orgId, leak, how, userId, close)
+    return Rotated { status: 200, problem: "", how }
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------
+
+export struct Scan {
+    scanned: number
+    newLeaks: number
+    errors: number
+}
+
+func upstreamOf(services: ApiServices, finding: Json) Json {
+    place := finding.get("location")
+    return Json {
+        upstreamState: finding.text("state") == "resolved" ? "resolved" : "open", upstreamResolution: finding.get("resolution"), upstreamUrl: finding.get("url"), validity: finding.get("validity"),
+        publiclyLeaked: finding.flag("publiclyLeaked"), tokenTypeLabel: finding.get("tokenTypeLabel"), repository: place.get("repository"), path: place.get("path"), line: place.get("line"), commitSha: place.get("commitSha"), lastSeenAt: now(services)
+    }
+}
+
+// Returns what went wrong, or nothing.
+func scanAccount(services: ApiServices, orgId: string, account: Json, known: Known, tally: (fresh: number) => void) string {
+    accountId := account.text("id")
+    reply := callProvider(services, orgId, accountId, "listLeakedSecrets", [Json { limit: 1000, includeResolved: true }])
+    if !replyOk(reply) { return replyError(reply) != "" ? replyError(reply) : "The scanner did not answer" }
+    page := replyJson(reply)
+    stamp := currentUnixSec(services)
+    held := dict<Json>()
+    for row in rowsOrLog(services.db, "[leaks]", "SELECT id, external_ref FROM leaked_secrets WHERE scanner_account_id = $1", [jsonValue(accountId)]) { held.put(row.text("external_ref"), row) }
+    var lost = 0
+    for finding in page.rows("findings") {
+        ref := finding.text("ref")
+        if ref == "" { continue }
+        upstream := upstreamOf(services, finding)
+        closed := upstream.text("upstreamState") == "resolved"
+        if !held.has(ref) {
+            // One that was closed before we saw it is history, not news.
+            saved := upsertDomainRecord(services.db, "leaked_secrets", orgId, uuid(), upstream.merge(attribute(services, orgId, known, finding, "")).merge(Json {
+                scannerAccountId: accountId, scannerPluginId: account.text("plugin_id"), externalRef: ref, tokenType: finding.text("tokenType"),
+                detectedAt: finding.text("detectedAt") != "" ? finding.get("detectedAt") : now(services), firstSeenAt: now(services), status: closed ? "resolved" : "open", notifiedAt: closed ? now(services) : jsonValue(null)
+            }), stamp)
+            if saved.text("id") == "" { lost = lost + 1 } else if !closed { tally(1) }
+            continue
+        }
+        prior := getDomainRecord(services.db, "leaked_secrets", orgId, held.getOr(ref, Json {}).text("id"))
+        if prior.text("id") == "" { continue }
+        var next = prior.merge(upstream)
+        if closed && prior.text("status") == "open" && prior.text("upstreamResolvedAt") == "" { next = next.set("status", jsonValue("resolved")) }
+        if !closed && prior.text("status") == "resolved" { next = next.set("status", jsonValue("open")) }
+        if next.text("status") == "open" && prior.text("matchConfidence") != "fingerprint" { next = next.merge(attribute(services, orgId, known, finding, prior.text("fingerprint"))) }
+        if upsertDomainRecord(services.db, "leaked_secrets", orgId, prior.text("id"), next, stamp).text("id") == "" { lost = lost + 1 }
+    }
+    // Replaced somewhere else. Gone entirely is not that: it may still work.
+    for row in rowsOrLog(services.db, "[leaks]", "SELECT id FROM leaked_secrets WHERE scanner_account_id = $1 AND status = 'open' AND match_confidence = 'fingerprint'", [jsonValue(accountId)]) {
+        leak := getDomainRecord(services.db, "leaked_secrets", orgId, row.text("id"))
+        current := currentFingerprint(services, orgId, leak)
+        if current != "" && leak.text("fingerprint") != "" && current != leak.text("fingerprint") { _seen := recordRotation(services, orgId, leak, "detected", "", true) }
+    }
+    if lost > 0 { return "" + lost + " findings could not be saved" }
+    _done := changed(services.db, "UPDATE leaked_secret_scans SET last_error = NULL, last_count = $1, last_partial = $2, last_scanned_at = $3, updated_at = $3 WHERE account_id = $4", [jsonValue(page.rows("findings").length), jsonValue(page.flag("truncated")), now(services), jsonValue(accountId)])
+    return ""
+}
+
+func grave(leak: Json) bool { return leak.text("validity") != "inactive" || leak.text("matchKind") != "none" }
+
+func tellSubscribers(services: ApiServices, orgId: string, leak: Json) void {
+    _queued := publishEvent(services, orgId, Event {
+        kind: "secret.leaked", severity: grave(leak) ? "critical" : "warning", title: "Leaked credential: " + leak.text("tokenTypeLabel"),
+        url: leak.text("url") != "" ? leak.text("url") : appUrl(services, "/org/" + orgId + "/posture"), accountId: leak.text("matchedAccountId"), environment: "", key: "leaked-secret:" + leak.text("id"),
+        data: Json {
+            leakId: leak.text("id"), tokenType: leak.text("tokenType"), tokenTypeLabel: leak.text("tokenTypeLabel"), ownerPluginId: leak.get("ownerPluginId"), matchKind: leak.text("matchKind"),
+            matchedAccountId: leak.get("matchedAccountId"), matchedResourceId: leak.get("matchedResourceId"), scannerPluginId: leak.text("scannerPluginId"), scannerAccountId: leak.text("scannerAccountId"),
+            matchConfidence: leak.get("matchConfidence"), repository: leak.get("repository"), path: leak.get("path"), url: leak.get("url"), validity: leak.get("validity"),
+            publiclyLeaked: leak.flag("publiclyLeaked"), detectedAt: leak.get("detectedAt")
+        }
+    })
+}
+
+func where(leak: Json) string {
+    file := leak.text("path") + (leak.num("line") > 0 ? ":" + leak.num("line") : "")
+    place := leak.text("repository") != "" && file != "" ? leak.text("repository") + ": " + file : leak.text("repository") + file
+    target := leak.text("matchKind") == "account" && leak.text("matchedAccountName") != "" ? " (account " + leak.text("matchedAccountName") + (leak.text("matchConfidence") == "token-type" ? ", by token type" : "") + ")"
+        : (leak.text("matchedResourceName") != "" ? " (stored on " + leak.text("matchedResourceName") + ")" : "")
+    label := leak.text("tokenTypeLabel") != "" ? leak.text("tokenTypeLabel") : leak.text("tokenType")
+    return label + " in " + (place != "" ? place : leak.text("scannerAccountName")) + target
+}
+
+// One message for everything not yet announced. If nobody got it, the next
+// scan tries again.
+func announce(services: ApiServices, orgId: string) void {
+    var leaks: Json[] = []
+    for row in rowsOrLog(services.db, "[leaks]", "SELECT id FROM leaked_secrets WHERE organization_id = $1 AND status = 'open' AND notified_at IS NULL LIMIT 50", [jsonValue(orgId)]) {
+        if changed(services.db, "UPDATE leaked_secrets SET notified_at = $1 WHERE id = $2 AND notified_at IS NULL", [now(services), row.get("id")]) {
+            leaks.push(describeLeak(services, orgId, getDomainRecord(services.db, "leaked_secrets", orgId, row.text("id"))))
+        }
+    }
+    if leaks.length == 0 { return }
+    for leak in leaks { tellSubscribers(services, orgId, leak) }
+    var lines: string[] = []
+    var matched = 0
+    var critical = false
+    for leak in leaks {
+        if lines.length < 10 { lines.push("• " + where(leak)) }
+        if leak.text("matchKind") != "none" { matched = matched + 1 }
+        if grave(leak) { critical = true }
+    }
+    if leaks.length > 10 { lines.push("• and " + (leaks.length - 10) + " more") }
+    tail := matched > 0
+        ? "" + matched + (matched == 1 ? " matches a credential" : " match credentials") + " Infrawrench holds and can be rotated from the Posture tab."
+        : "None match a credential Infrawrench holds; rotate them at the provider."
+    first := leaks[0]
+    single := leaks.length == 1
+    var facts = Json { pushBody: single ? where(first) : "" + leaks.length + " found. " + tail }
+    var push = Json { "type": "leaked_secret", orgId }
+    if single {
+        facts = facts.merge(Json { key: first.text("tokenType"), accountId: first.text("matchedAccountId"), pluginId: first.text("ownerPluginId") })
+        push = push.set("leakId", first.get("id"))
+    }
+    routed := routeAlert(services, Alert {
+        orgId, trigger: "leakedSecretAlerts", severity: critical ? "critical" : "warning",
+        title: single ? "Leaked credential: " + (first.text("tokenTypeLabel") != "" ? first.text("tokenTypeLabel") : first.text("tokenType")) : "" + leaks.length + " leaked credentials found",
+        body: join(lines, "\n") + "\n\n" + tail, context: "Leaked credentials", url: appUrl(services, "/org/" + orgId + "/posture"), pushData: push, facts
+    }, nobodyElse(), "", false)
+    if reached(routed) { return }
+    for leak in leaks { _again := changed(services.db, "UPDATE leaked_secrets SET notified_at = NULL WHERE id = $1", [leak.get("id")]) }
+}
+
+func scannerAccounts(services: ApiServices, orgId: string) Json[] {
+    var out: Json[] = []
+    rows := orgId != ""
+        ? rowsOrLog(services.db, "[leaks]", "SELECT id, organization_id, plugin_id FROM accounts WHERE deleted_at IS NULL AND organization_id = $1", [jsonValue(orgId)])
+        : rowsOrLog(services.db, "[leaks]", "SELECT id, organization_id, plugin_id FROM accounts WHERE deleted_at IS NULL", [])
+    for row in rows { if manifestOf(services, row.text("plugin_id")).get("secretScanning").kind() == "object" { out.push(row) } }
+    return out
+}
+
+// Read the scanners that are due, or with an organization, all of its own now.
+export func scanForLeaks(services: ApiServices, onlyOrg: string) Scan {
+    at := currentUnixSec(services)
+    known := dict<Known>()
+    var orgs: string[] = []
+    var scanned = 0
+    var fresh = 0
+    var errors = 0
+    for account in scannerAccounts(services, onlyOrg) {
+        orgId := account.text("organization_id")
+        _row := changed(services.db, "INSERT INTO leaked_secret_scans (account_id, organization_id, next_scan_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [account.get("id"), jsonValue(orgId), jsonValue(isoAt(at))])
+        claimed := onlyOrg != ""
+            ? changed(services.db, "UPDATE leaked_secret_scans SET next_scan_at = $1 WHERE account_id = $2", [jsonValue(isoAt(at + SCAN_CLAIM)), account.get("id")])
+            : changed(services.db, "UPDATE leaked_secret_scans SET next_scan_at = $1 WHERE account_id = $2 AND next_scan_at <= $3", [jsonValue(isoAt(at + SCAN_CLAIM)), account.get("id"), jsonValue(isoAt(at))])
+        if !claimed { continue }
+        if !includes(orgs, orgId) {
+            orgs.push(orgId)
+            known.put(orgId, knownSecrets(services, orgId))
+        }
+        problem := scanAccount(services, orgId, account, known.getOr(orgId, Known { held: dict<Json>(), accounts: dict<Json>(), types: dict<Json>(), prefixes: [] }), (count: number) => { fresh = fresh + count })
+        if problem == "" { scanned = scanned + 1 } else {
+            errors = errors + 1
+            _noted := changed(services.db, "UPDATE leaked_secret_scans SET last_error = $1, updated_at = $2 WHERE account_id = $3", [jsonValue(substring(problem, 0, 500)), now(services), account.get("id")])
+        }
+        _next := changed(services.db, "UPDATE leaked_secret_scans SET next_scan_at = $1 WHERE account_id = $2", [jsonValue(isoAt(at + SCAN_EVERY)), account.get("id")])
+    }
+    for orgId in orgs { announce(services, orgId) }
+    return Scan { scanned, newLeaks: fresh, errors }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { HostServices, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    const LEAKED = "tok_0123456789abcdef"
+
+    struct Lab {
+        services: ApiServices
+        calls: string[]
+        // What the database's password is at its provider.
+        live: Dict<string>
+    }
+
+    // A scanner that found `LEAKED`, and a database whose password it is.
+    func lab(refuse: bool) Lab {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        key := generateKey()
+        var calls: string[] = []
+        live := dict<string>()
+        live.put("password", LEAKED)
+        base := emptyClient()
+        abilities := dict<async (args: Json[]) => ClientReply>()
+        abilities.put("listLeakedSecrets", (_args: Json[]) => ClientReply.Ok(Json { truncated: false, findings: [
+            Json { ref: "a/1", tokenType: "db_password", secret: LEAKED, state: "open", detectedAt: "2026-01-01T00:00:00.000Z", url: "https://git.test/1", location: Json { repository: "org/app", path: ".env", line: 3 } },
+            Json { ref: "a/2", tokenType: "db_password", secret: "somebody-elses-password", state: "open", detectedAt: "2026-01-01T00:00:00.000Z" },
+            Json { ref: "a/3", tokenType: "db_password", state: "resolved", detectedAt: "2025-01-01T00:00:00.000Z" }
+        ] }))
+        abilities.put("resolveLeakedSecret", (args: Json[]) => {
+            calls.push("close " + args[0].asText() + " " + args[1].text("reason"))
+            return ClientReply.Void
+        })
+        abilities.put("rerollOutput", (args: Json[]) => {
+            calls.push("reissue " + args[1].asText())
+            if refuse { return ClientReply.Err("Not allowed", 403) }
+            live.put("password", "a-brand-new-password")
+            return ClientReply.Void
+        })
+        client := PluginClient {
+            listResources: base.listResources, getResource: base.getResource, renderDetail: base.renderDetail, capabilities: abilities,
+            resolveOutput: (_t: string, _r: string, _o: string, _a: string) => ClientReply.Ok(jsonValue(live.getOr("password", ""))),
+            updateResource: (_t: string, id: string, _a: string, fields: Json) => {
+                calls.push("give " + id + " " + fields.text("dbPassword"))
+                return ClientReply.Void
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("cloud", Plugin { manifest: Json { id: "cloud", displayName: "Cloud", secretScanning: Json { label: "Scan", canResolve: true, returnsSecretValue: true } }, resourceTypes: [Json { id: "db", outputs: [Json { key: "password" }] }], createClient: (_c: Json, _h: HostServices) => client })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => 1767654000 }
+        seal := (value: string, aad: string) => match encrypt(value, key, aad) { ok(v) => "'" + v.ciphertext + "', '" + v.iv + "'", err(_) => "'', ''" }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('acc', 'o', 'cloud', 'Cloud', " + seal("{}", buildAad("account", "acc", "credentials")) + ")",
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name) VALUES ('db1', 'o', 'acc', 'cloud', 'db', 'Main'), ('app', 'o', 'acc', 'cloud', 'service', 'App')",
+            "INSERT INTO secret_field_states (id, resource_id, field_key, resolution_kind, source_plugin_id, source_resource_type_id, source_resource_id, source_account_id, source_output_key, cached_encrypted_value, cached_value_iv) VALUES ('s', 'app', 'dbPassword', 'output-ref', 'cloud', 'db', 'db1', 'acc', 'password', " + seal(LEAKED, buildAad("secretField", "app:dbPassword", "cache")) + ")"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        return Lab { services, calls, live }
+    }
+
+    func leakOf(lab: Lab, ref: string) Json {
+        row := findRow(lab.services.db, "SELECT id FROM leaked_secrets WHERE external_ref = $1", [jsonValue(ref)]).row
+        return getDomainRecord(lab.services.db, "leaked_secrets", "o", row.text("id"))
+    }
+
+    [test]
+    func a_leak_is_matched_and_really_replaced() {
+        made := lab(false)
+        defer sqlClose(made.services.db)
+        first := scanForLeaks(made.services, "o")
+        assertEq(first.errors, 0)
+        assertEq(first.newLeaks, 2)
+        assertEq(scanForLeaks(made.services, "o").newLeaks, 0)
+        leak := leakOf(made, "a/1")
+        assertEq(leak.text("matchKind"), "output")
+        assertEq(leak.text("matchedResourceId"), "db1")
+        assertEq(leakOf(made, "a/2").text("matchKind"), "none")
+        assertEq(leakOf(made, "a/3").text("status"), "resolved")
+        // The value itself is nowhere in the database.
+        assertEq(findRow(made.services.db, "SELECT COUNT(*) AS n FROM leaked_secrets WHERE fingerprint = $1 OR secret_hint = $1", [jsonValue(LEAKED)]).row.num("n"), 0)
+
+        assert(stillLeaked(made.services, "o", leak))
+        done := rotateLeak(made.services, "o", leak, "", "", true)
+        assertEq(done.problem, "")
+        assertEq(join(made.calls, "; "), "reissue db1; give app a-brand-new-password; close a/1 revoked")
+        after := leakOf(made, "a/1")
+        assertEq(after.text("status"), "rotated")
+        assertEq(after.text("upstreamState"), "resolved")
+        assert(!stillLeaked(made.services, "o", after))
+    }
+
+    [test]
+    func a_refused_rotation_leaves_the_leak_open() {
+        made := lab(true)
+        defer sqlClose(made.services.db)
+        _scan := scanForLeaks(made.services, "o")
+        done := rotateLeak(made.services, "o", leakOf(made, "a/1"), "", "", true)
+        assertEq(done.status, 502)
+        assertEq(leakOf(made, "a/1").text("status"), "open")
+        assertEq(join(made.calls, "; "), "reissue db1")
+    }
+}

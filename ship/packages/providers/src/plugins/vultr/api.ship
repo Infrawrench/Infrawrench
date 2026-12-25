@@ -1,0 +1,279 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, contains, removeChars, toBase64
+} from "std/str"
+import { fromBase64 } from "std/bytes"
+import { floor, finite, min, max, pow, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import {
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+export func vultrApiBase() string {
+    return "https://api.vultr.com/v2"
+}
+
+func pageSize() number { return 500 }
+func maxPages() number { return 200 }
+func throttleRetries() number { return 3 }
+func maxRetryWaitMs() number { return 10000 }
+
+export func summariseErrorBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errText := parsed.text("error")
+        if errText != "" { return errText }
+        msgText := parsed.text("message")
+        if msgText != "" { return msgText }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func vultrBuildUrl(base: string, path: string, query: Json) string {
+    url := base + path
+    if query.kind() != "object" { return url }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.asText()
+        if text == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(text))
+    }
+    if parts.length == 0 { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + join(parts, "&")
+}
+
+func retryWaitMs(headers: Json, attempt: number, baseMs: number) number {
+    header := headers.kind() == "object" ? trim(headers.text("retry-after")) : ""
+    var wait = baseMs * pow(2, attempt)
+    if header != "" {
+        seconds := parseNumber(header)
+        if finite(seconds) {
+            wait = seconds * 1000
+        }
+    }
+    return min(max(0, wait), maxRetryWaitMs())
+}
+
+func vultrRequest(cfg: Json, http: HttpHostServices, method: string, url: string, path: string, bodyJson: Json, hasBody: bool) Json {
+    apiKey := cfg.text("apiKey")
+    caCert := cfg.text("caCert")
+    var headers = Json { Accept: "application/json" }
+    if apiKey != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + apiKey))
+    }
+    var opts = Json {
+        vendor: "Vultr",
+        url,
+        errorPath: path,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "text",
+        caCert
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(bodyJson.encode()))
+    }
+
+    retryBase := cfg.get("retryDelayMs").kind() == "number" ? cfg.num("retryDelayMs") : 1000
+    attempts := method == "GET" ? throttleRetries() + 1 : 1
+    var attempt = 0
+    var res = Json {}
+    for attempt < attempts {
+        res = typedRestRequest(opts, http)
+        if res.flag("ok") || res.num("status") != 429 || attempt == attempts - 1 {
+            break
+        }
+        wait := retryWaitMs(res.get("headers"), attempt, retryBase)
+        if wait > 0 {
+            sleep(wait)
+        }
+        attempt = attempt + 1
+    }
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        errStr := res.text("error")
+        if status == 0 {
+            return Json {
+                ok: false,
+                status: 0,
+                path,
+                rawBody: "",
+                error: errStr
+            }
+        }
+        marker := "for " + path + ": "
+        at := indexOf(errStr, marker)
+        rawBody := at >= 0 ? substring(errStr, at + len(marker), len(errStr)) : errStr
+        summary := summariseErrorBody(rawBody)
+        return Json {
+            ok: false,
+            status,
+            path,
+            rawBody,
+            error: "Vultr API error " + status + " for " + path + ": " + summary
+        }
+    }
+
+    status := res.num("status")
+    rawText := res.text("body")
+    if status == 204 || rawText == "" {
+        return Json { ok: true, status, body: Json {} }
+    }
+    return Json { ok: true, status, body: readJson(rawText) }
+}
+
+export func vultrGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    base := cfg.text("baseUrl") != "" ? cfg.text("baseUrl") : vultrApiBase()
+    return vultrRequest(cfg, http, "GET", vultrBuildUrl(base, path, query), path, jsonValue(null), false)
+}
+
+export func vultrSend(cfg: Json, http: HttpHostServices, method: string, path: string, body: Json, hasBody: bool) Json {
+    base := cfg.text("baseUrl") != "" ? cfg.text("baseUrl") : vultrApiBase()
+    return vultrRequest(cfg, http, method, base + path, path, body, hasBody)
+}
+
+export func vultrAll(cfg: Json, http: HttpHostServices, path: string, key: string, query: Json) Json {
+    baseQuery := query.kind() == "object" ? query : Json {}
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages() {
+        var q = baseQuery.set("per_page", jsonValue(pageSize()))
+        if cursor != "" {
+            q = q.set("cursor", jsonValue(cursor))
+        }
+        res := vultrGet(cfg, http, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Vultr", path, key)
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                incompleteList: true,
+                status: 0,
+                path,
+                error: checked.text("error")
+            }
+        }
+        for row in checked.rows("items") {
+            out.push(row)
+        }
+        meta := body.get("meta")
+        links := meta.kind() == "object" ? meta.get("links") : jsonValue(null)
+        next := links.kind() == "object" ? links.text("next") : ""
+        if next == "" {
+            return Json { ok: true, items: out }
+        }
+        if next == cursor {
+            errJs := listPageError("Vultr", path, key, body.get(key), body)
+            return Json {
+                ok: false,
+                incompleteList: true,
+                status: 0,
+                path,
+                error: errJs.errorMessage()
+            }
+        }
+        cursor = next
+        page = page + 1
+    }
+    trunc := listTruncatedError("Vultr", path, out.length, maxPages(), 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        status: 0,
+        path,
+        error: trunc.errorMessage()
+    }
+}
+
+export func trailingId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length > 2 {
+        var rest: string[] = []
+        var i = 2
+        for i < parts.length {
+            rest.push(parts[i])
+            i = i + 1
+        }
+        joined := join(rest, ":")
+        if joined != "" { return joined }
+    }
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+export func formBool(val: string) Json {
+    if val == "true" { return jsonValue(true) }
+    if val == "false" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+export func listValue(v: string) string[] {
+    t := trim(v)
+    if t == "" { return [] }
+    var out: string[] = []
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" && !includes(out, s) { out.push(s) }
+            }
+            return out
+        }
+    }
+    for line in split(t, "\n") {
+        for part in split(line, ",") {
+            s := trim(part)
+            if s != "" && !includes(out, s) { out.push(s) }
+        }
+    }
+    return out
+}
+
+export func intOrDefault(v: string, fallback: number) number {
+    t := trim(v)
+    if t == "" { return fallback }
+    n := parseNumber(t)
+    if !finite(n) { return fallback }
+    return floor(n)
+}
+
+export func intOrNull(v: string) Json {
+    t := trim(v)
+    if t == "" { return jsonValue(null) }
+    n := parseNumber(t)
+    if !finite(n) { return jsonValue(null) }
+    return jsonValue(floor(n))
+}
+
+export func encodeBase64(text: string) string {
+    return toBase64(text)
+}
+
+export func decodeBase64(b64: string) string {
+    var clean = removeChars(b64, " \t\r\n")
+    if clean == "" { return "" }
+    rem := len(clean) % 4
+    if rem == 2 {
+        clean = clean + "=="
+    } else if rem == 3 {
+        clean = clean + "="
+    }
+    decoded := fromBase64(clean)
+    if decoded.present() && decoded.validUtf8() {
+        return decoded.text()
+    }
+    return b64
+}

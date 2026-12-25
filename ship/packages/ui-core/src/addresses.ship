@@ -1,0 +1,112 @@
+// The addresses the server puts in emails, alerts and sign-in redirects:
+// /org/<id>/<page>/<item>. The app names an open item in the query instead.
+
+import { dict } from "std/collections"
+import { split, substring } from "std/str"
+import { decodeUrlComponent, encodeUrlComponent } from "std/url"
+import { matchPath, pathWithoutQuery, queryParam } from "std/router"
+
+export struct Address {
+    orgId: string
+    path: string
+}
+
+func itemKey(page: string) string {
+    keys := dict<string>()
+    keys.put("incidents","incident")
+    keys.put("invoices","invoice")
+    keys.put("services","service")
+    keys.put("slos","slo")
+    keys.put("cost-reports","report")
+    keys.put("cost-canvases","canvas")
+    keys.put("resource-reports","report")
+    keys.put("k8s-efficiency","report")
+    keys.put("migration-estimates","estimate")
+    keys.put("offboarding","offboarding")
+    keys.put("compliance","framework")
+    keys.put("workflows","workflow")
+    keys.put("chat","conversation")
+    keys.put("ci","run")
+    keys.put("home","product")
+    keys.put("settings","section")
+    return keys.getOr(page,"")
+}
+
+func withQuery(path: string, query: string) string {
+    if query == "" { return path }
+    return path + (pathWithoutQuery(path) == path ? "?" : "&") + query
+}
+
+func pageFor(parts: string[], source: string) string {
+    page := parts.length > 0 ? parts[0] : ""
+    item := parts.length > 1 ? parts[1] : ""
+    if page == "" { return "/home" }
+    if page == "resources" {
+        account := queryParam(source,"accountId")
+        if parts.length < 4 || account == "" { return "/home?product=infrastructure" }
+        return "/resource/" + encodeUrlComponent(account) + "/" + parts[3] + "?plugin=" + parts[1] + "&type=" + parts[2]
+    }
+    // The app's own address for one.
+    if page == "resource" && parts.length > 2 { return "/resource/" + parts[1] + "/" + parts[2] }
+    if page == "budgets" { return "/costs" }
+    if page == "accounts" { return item == "" ? "/home?product=infrastructure" : "/accounts/" + item }
+    if page == "dashboard" || page == "dashboards" { return item == "" ? "/home" : "/dashboard/" + item }
+    if page == "team" || page == "api-keys" || page == "access-requests" { return "/settings?section=" + page }
+    if page == "services" && item == "scorecards" { return "/services?view=scorecards" }
+    key := itemKey(page)
+    return "/" + page + (item == "" || key == "" ? "" : "?" + key + "=" + item)
+}
+
+// Anything that isn't one of these addresses comes back unchanged.
+export func readAddress(source: string) Address {
+    whole := split(source,"#")[0]
+    clean := pathWithoutQuery(whole)
+    var parts: string[] = []
+    for part in split(clean,"/") { if part != "" { parts.push(part) } }
+    if parts.length < 2 || parts[0] != "org" { return Address { orgId: "", path: source } }
+    var rest: string[] = []
+    for i, part := range parts { if i > 1 { rest.push(part) } }
+    query := clean == whole ? "" : substring(whole, clean.length + 1, whole.length)
+    return Address { orgId: decodeUrlComponent(parts[1]), path: withQuery(pageFor(rest,whole),query) }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func opens(source: string, path: string) {
+        found := readAddress("/org/org_1" + source)
+        assertEq(found.orgId,"org_1")
+        assertEq(found.path,path)
+    }
+
+    [test]
+    func links_from_the_server_open_the_item_they_name() {
+        opens("","/home")
+        opens("/costs","/costs")
+        opens("/invoices/inv%2F1","/invoices?invoice=inv%2F1")
+        opens("/settings/paging?slack=linked","/settings?section=paging&slack=linked")
+        opens("/dashboards/d1","/dashboard/d1")
+        opens("/services/scorecards","/services?view=scorecards")
+        opens("/api-keys","/settings?section=api-keys")
+        opens("/budgets/b1","/costs")
+        opens("/accounts/a1?type=vm","/accounts/a1?type=vm")
+        opens("/resource/a1/i%2F1?plugin=aws&type=ec2","/resource/a1/i%2F1?plugin=aws&type=ec2")
+        opens("/incidents?incident=i1","/incidents?incident=i1")
+        opens("/moment?at=2026-01-02T03:04:05Z&window=30","/moment?at=2026-01-02T03:04:05Z&window=30")
+    }
+
+    [test]
+    func a_resource_needs_its_account() {
+        opens("/resources/aws/ec2/i-1?accountId=a1","/resource/a1/i-1?plugin=aws&type=ec2&accountId=a1")
+        opens("/resources/aws/ec2/i-1","/home?product=infrastructure")
+        assert(matchPath("/resource/:accountId/:resourceId",readAddress("/org/o/resources/aws/ec2/a%2Fb?accountId=x").path),"opens the resource")
+    }
+
+    [test]
+    func the_apps_own_addresses_are_left_alone() {
+        found := readAddress("/invoices?invoice=1")
+        assertEq(found.orgId,"")
+        assertEq(found.path,"/invoices?invoice=1")
+    }
+}

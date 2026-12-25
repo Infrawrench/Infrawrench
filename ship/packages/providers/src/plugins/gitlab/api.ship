@@ -1,0 +1,373 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, trimEndChars, toLower, startsWith, endsWith,
+    indexOf, substring, len, join, stripPrefix
+} from "std/str"
+import { finite, min, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import {
+    appendQuery,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func gitlabCom() string {
+    return "https://gitlab.com"
+}
+
+export func statusOf(res: Json) number {
+    return res.num("status")
+}
+
+export func isPermissionError(res: Json) bool {
+    s := statusOf(res)
+    return s == 401 || s == 403
+}
+
+export func isAbsent(res: Json) bool {
+    s := statusOf(res)
+    return s == 403 || s == 404
+}
+
+export func resolveBaseUrl(raw: string) Json {
+    var value = trim(raw)
+    if value == "" {
+        return Json { ok: true, url: gitlabCom() }
+    }
+    if !testPattern("^[a-z][a-z0-9+.-]*://", "i", value) {
+        value = "https://" + value
+    }
+    parsed := resolveUrl(value, "")
+    if parsed.kind() != "object" {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: \"" + raw + "\" is not a URL. Enter https://gitlab.com or your instance's address."
+        }
+    }
+    scheme := parsed.text("scheme")
+    if scheme != "https" && scheme != "http" {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: the instance URL must start with https:// (got \"" + raw + "\")"
+        }
+    }
+    if parsed.flag("credentials") {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: put the token in the token field, not in the URL"
+        }
+    }
+    var pathPart = trimEndChars(parsed.text("path"), "/")
+    if endsWith(toLower(pathPart), "/api/v4") {
+        pathPart = substring(pathPart, 0, len(pathPart) - 7)
+    }
+    return Json {
+        ok: true,
+        url: parsed.text("origin") + pathPart
+    }
+}
+
+export func errorDetail(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        m := parsed.get("message")
+        if m.kind() == "string" {
+            return m.asText()
+        }
+        if m.kind() == "array" {
+            var parts: string[] = []
+            for item in m.list() {
+                parts.push(item.asText())
+            }
+            return join(parts, "; ")
+        }
+        if m.kind() == "object" {
+            var parts: string[] = []
+            for k in m.keys() {
+                v := m.get(k)
+                if v.kind() == "array" {
+                    var vals: string[] = []
+                    for item in v.list() {
+                        vals.push(item.asText())
+                    }
+                    parts.push(k + " " + join(vals, ", "))
+                } else {
+                    parts.push(k + " " + v.asText())
+                }
+            }
+            return join(parts, "; ")
+        }
+        if parsed.get("error_description").kind() == "string" {
+            return parsed.text("error_description")
+        }
+        if parsed.get("error").kind() == "string" {
+            return parsed.text("error")
+        }
+    }
+    return substring(rawBody, 0, min(len(rawBody), 500))
+}
+
+func glHeaders(token: string) Json {
+    return Json { Accept: "application/json" }
+        .set("PRIVATE-TOKEN", jsonValue(token))
+}
+
+func formatFailure(res: Json, method: string, path: string) Json {
+    status := res.num("status")
+    rawErr := res.text("error")
+    errPath := method + " " + path
+    prefix := "GitLab API error " + status + " for " + errPath + ": "
+    if status <= 0 || !startsWith(rawErr, prefix) {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: res.get("headers"),
+            error: rawErr
+        }
+    }
+    rawBody := stripPrefix(rawErr, prefix)
+    return Json {
+        ok: false,
+        status,
+        headers: res.get("headers"),
+        error: "GitLab API error " + status + " for " + method + " " + path + ": " + errorDetail(rawBody)
+    }
+}
+
+export func glRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    responseAs: string
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    errPath := method + " " + path
+    res := typedRestRequest(Json {
+        vendor: "GitLab",
+        url: ctx.text("baseUrl") + "/api/v4" + fullPath,
+        errorPath: errPath,
+        method,
+        headers: glHeaders(ctx.text("token")),
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: responseAs != "" ? responseAs : "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return formatFailure(res, method, path)
+    }
+    return res
+}
+
+export func glGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return glRequest(ctx, httpService, "GET", path, query, jsonValue(null), "json")
+}
+
+export func glGetText(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return glRequest(ctx, httpService, "GET", path, query, jsonValue(null), "text")
+}
+
+export func glPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return glRequest(ctx, httpService, "POST", path, query, body, "json")
+}
+
+export func glPut(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return glRequest(ctx, httpService, "PUT", path, query, body, "json")
+}
+
+export func glPatch(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return glRequest(ctx, httpService, "PATCH", path, query, body, "json")
+}
+
+export func glDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return glRequest(ctx, httpService, "DELETE", path, query, jsonValue(null), "json")
+}
+
+export func glGetAll(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    maxPagesOpt: number,
+    partial: bool
+) Json {
+    limit := maxPagesOpt > 0 ? maxPagesOpt : 100
+    var all: Json[] = []
+    var cursor = "1"
+    var pageCount = 0
+    for pageCount < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(cursor)).set("per_page", jsonValue(100))
+        res := glGet(ctx, httpService, path, q)
+        if !res.flag("ok") {
+            return res
+        }
+        checked := requireListPage(res.get("body"), "GitLab", path, "")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                incompleteList: true,
+                error: checked.text("error")
+            }
+        }
+        items := checked.rows("items")
+        for row in items {
+            all.push(row)
+        }
+        headers := res.get("headers")
+        nextHdr := headers.get("x-next-page")
+        var nextCursor = ""
+        if nextHdr.exists() && nextHdr.kind() == "string" {
+            rawNext := nextHdr.asText()
+            if rawNext == "" {
+                return Json { ok: true, items: all }
+            }
+            parsedNext := parseNumber(rawNext)
+            if finite(parsedNext) {
+                nextCursor = "" + parsedNext
+            } else if items.length >= 100 {
+                curNum := parseNumber(cursor)
+                nextCursor = "" + (finite(curNum) ? curNum + 1 : pageCount + 2)
+            }
+        } else if items.length >= 100 {
+            curNum := parseNumber(cursor)
+            nextCursor = "" + (finite(curNum) ? curNum + 1 : pageCount + 2)
+        }
+        if nextCursor == "" {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        pageCount = pageCount + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("GitLab", path, all.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+export func glGetJobPages(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    maxPagesOpt: number,
+    stopBeforeMs: number
+) Json {
+    limit := maxPagesOpt > 0 ? maxPagesOpt : 10
+    var all: Json[] = []
+    var page = 1
+    for page <= limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page)).set("per_page", jsonValue(100))
+        res := glGet(ctx, httpService, path, q)
+        if !res.flag("ok") {
+            return res
+        }
+        checked := requireListPage(res.get("body"), "GitLab", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: true, items: all }
+        }
+        items := checked.rows("items")
+        for row in items {
+            all.push(row)
+        }
+        if items.length == 0 {
+            return Json { ok: true, items: all }
+        }
+        if stopBeforeMs > 0 {
+            oldest := items[items.length - 1].text("created_at")
+            if oldest != "" {
+                oldestMs := isoMillis(oldest)
+                if finite(oldestMs) && oldestMs < stopBeforeMs {
+                    return Json { ok: true, items: all }
+                }
+            }
+        }
+        headers := res.get("headers")
+        nextHdr := headers.get("x-next-page")
+        if (nextHdr.exists() && nextHdr.kind() == "string" && nextHdr.asText() == "") || items.length < 100 {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, items: all }
+}
+
+export func environmentFilter(name: string) Json {
+    if name == "" {
+        return Json {}
+    }
+    return Json { environment: name }
+}
+
+export func totalOf(res: Json) Json {
+    headers := res.get("headers")
+    val := headers.get("x-total")
+    if !val.present() || val.kind() != "string" {
+        return jsonValue(null)
+    }
+    raw := val.asText()
+    if raw == "" {
+        return jsonValue(null)
+    }
+    n := parseNumber(raw)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+export func glGraphql(ctx: Json, httpService: HttpHostServices, query: string, variables: Json) Json {
+    varsObj := variables.kind() == "object" ? variables : Json {}
+    headers := Json {
+        Authorization: "Bearer " + ctx.text("token"),
+        Accept: "application/json"
+    }.set("Content-Type", jsonValue("application/json"))
+    errPath := "POST /api/graphql"
+    res := typedRestRequest(Json {
+        vendor: "GitLab",
+        url: ctx.text("baseUrl") + "/api/graphql",
+        errorPath: errPath,
+        method: "POST",
+        headers,
+        body: Json { query, variables: varsObj }.encode(),
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+    if !res.flag("ok") {
+        return formatFailure(res, "POST", "/api/graphql")
+    }
+    parsed := readJson(res.text("body"))
+    if parsed.kind() != "object" {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "GitLab API error: invalid GraphQL JSON response"
+        }
+    }
+    return Json { ok: true, status: res.num("status"), body: parsed }
+}
+
+export func splitScoped(id: string) Json {
+    idx := indexOf(id, "/")
+    if idx < 0 {
+        return Json { scope: id, rest: "" }
+    }
+    return Json {
+        scope: substring(id, 0, idx),
+        rest: substring(id, idx + 1, len(id))
+    }
+}

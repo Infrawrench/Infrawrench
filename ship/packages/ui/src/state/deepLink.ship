@@ -1,0 +1,96 @@
+import { includes } from "std/collections"
+import { replace, split, startsWith, trim } from "std/str"
+import { decodeUrlComponent, encodeUrlComponent, resolveUrl } from "std/url"
+import { resultPath } from "../command-palette/model"
+import { resourcePath } from "../components/resources/model"
+import { Workspace } from "./Workspace"
+import { openWorkspaceTarget } from "./openTarget"
+
+// Links other apps make to something in here: infrawrench://open/<kind>?org=…
+
+const OBJECTS = ["cost_report", "cost_report_folder", "dashboard", "budget", "cost_canvas", "saved_cost_filter", "virtual_tag", "business_metric", "scenario_model", "slo", "service", "runbook", "status_page", "probe", "log_query", "query_monitor"]
+
+export struct DeepLink {
+    org: string
+    path: string
+    title: string
+}
+
+func named(query: string, key: string) string {
+    for pair in split(query, "&") {
+        parts := split(pair, "=")
+        if parts.length == 2 && parts[0] == key { return decodeUrlComponent(replace(parts[1], "+", " ")) }
+    }
+    return ""
+}
+
+export func isDeepLink(source: string) bool { return startsWith(trim(source), "infrawrench://open/") }
+
+// No path when the link lacks something: half a link opens nothing.
+export func readDeepLink(source: string) DeepLink {
+    nothing := DeepLink { org: "", path: "", title: "" }
+    if !isDeepLink(source) { return nothing }
+    url := resolveUrl(trim(source), "")
+    query := url.text("query")
+    org := named(query, "org")
+    id := named(query, "id")
+    kind := split(url.text("path"), "/").length > 1 ? split(url.text("path"), "/")[1] : ""
+    if org == "" { return nothing }
+    if kind == "vulnerabilities" { return DeepLink { org, path: "/vulnerabilities", title: "Vulnerabilities" } }
+    if id == "" { return nothing }
+    if kind == "incident" { return DeepLink { org, path: "/incidents?incident=" + encodeUrlComponent(id), title: "Incidents" } }
+    if kind == "service" { return DeepLink { org, path: "/services?service=" + encodeUrlComponent(id), title: "Services" } }
+    typeId := named(query, "type")
+    if kind == "object" && includes(OBJECTS, typeId) { return DeepLink { org, path: resultPath(typeId, id, "{}"), title: titleOf(typeId) } }
+    account := named(query, "account")
+    plugin := named(query, "plugin")
+    if kind != "resource" || account == "" || plugin == "" || typeId == "" { return nothing }
+    return DeepLink { org, path: resourcePath(Json { accountId: account, id, pluginId: plugin, resourceTypeId: typeId }.encode()), title: id }
+}
+
+func titleOf(kind: string) string {
+    if kind == "cost_report" || kind == "cost_report_folder" { return "Cost reports" }
+    if kind == "cost_canvas" { return "Cost canvases" }
+    if kind == "dashboard" { return "Dashboard" }
+    if kind == "slo" { return "SLOs" }
+    if kind == "service" { return "Services" }
+    if kind == "runbook" { return "Runbooks" }
+    if kind == "status_page" { return "Status pages" }
+    if kind == "probe" { return "Probes" }
+    if kind == "log_query" { return "Logs" }
+    if kind == "query_monitor" { return "Query monitors" }
+    return kind == "virtual_tag" ? "Settings" : "Costs"
+}
+
+// A link only opens in the organization on screen: switching because a link was
+// followed would be a surprise.
+export func openDeepLink(app: Workspace, source: string) {
+    link := readDeepLink(source)
+    if link.path == "" { app.nav.toast = "That Infrawrench link isn't one this version can open."; return }
+    if app.session.orgId == "" { app.nav.toast = "Sign in to Infrawrench Cloud to open links from other apps."; return }
+    if app.session.orgId != link.org { app.nav.toast = "That link is for another organization. Switch to it, then open the link again."; return }
+    openWorkspaceTarget(app, link.path, link.title, true)
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_link_names_what_it_opens() {
+        opens := (link: string) => readDeepLink("infrawrench://open/" + link).path
+        assertEq(opens("resource?org=o&account=a1&plugin=aws&type=ec2&id=i%2F1+x"), "/resource/a1/i%2F1%20x?plugin=aws&type=ec2")
+        assertEq(opens("incident?org=o&id=i1"), "/incidents?incident=i1")
+        assertEq(opens("service?org=o&id=s1"), "/services?service=s1")
+        assertEq(opens("vulnerabilities?org=o"), "/vulnerabilities")
+        assertEq(opens("object?org=o&type=dashboard&id=d1"), "/dashboard/d1")
+        assertEq(readDeepLink("infrawrench://open/service?org=o%201&id=s").org, "o 1")
+    }
+
+    [test]
+    func half_a_link_opens_nothing() {
+        for link in ["infrawrench://open/resource?org=o&id=1", "infrawrench://open/incident?id=1", "infrawrench://open/incident?org=o", "infrawrench://open/object?org=o&type=resource&id=1", "infrawrench://callback?org=o&id=1", "infrawrench://open/other?org=o&id=1", "https://open/incident?org=o&id=1"] {
+            assertEq(readDeepLink(link).path, "")
+        }
+    }
+}

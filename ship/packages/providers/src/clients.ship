@@ -1,0 +1,126 @@
+import { jsonValue } from "std/json"
+import { now, withTimeout } from "std/time"
+import { startsWith } from "std/str"
+import { accountCredentials } from "@infrawrench/ship-storage"
+import { ClientReply, PluginClient, emptyClient, emptyPlugin, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { accountServices } from "./live/tunnels"
+import { Directory, resourceTypes, scopedId } from "./metadata"
+
+export func ownedBy(accountId: string, pluginId: string, kind: string, row: Json) bool {
+    return row.text("accountId") == accountId && row.text("pluginId") == pluginId && row.text("resourceTypeId") == kind && scopedId(accountId,kind,row.text("id"))
+}
+
+export func openClient(catalog: Directory, accountId: string) PluginClient | null {
+    account := catalog.accounts.getOr(accountId,Json {})
+    if account.text("id") != accountId || accountId == "" { return null }
+    if catalog.clients.has(accountId) { return catalog.clients.getOr(accountId,emptyClient()) }
+    credentials := accountCredentials(catalog.path,account)
+    if !credentials.present() { return null }
+    pluginId := account.text("pluginId")
+    if !catalog.plugins.has(pluginId) { return null }
+    plugin := catalog.plugins.getOr(pluginId,emptyPlugin())
+    return match plugin.createClient(credentials, accountServices(catalog.path, accountId, plugin.manifest, credentials)) {
+        c: PluginClient => {
+            catalog.clients.put(accountId, c)
+            return c
+        },
+        null => null,
+    }
+}
+
+export func visiblePeer(link: Json, fields: Json) bool {
+    for key in link.rows("requiresFields") {
+        if fields.text(key.asText()) == "" { return false }
+    }
+    if link.get("unreachableWhen").present() {
+        var reachable = false
+        for key in link.get("unreachableWhen").rows("fieldsEmpty") {
+            if fields.text(key.asText()) != "" { reachable = true }
+        }
+        if !reachable { return false }
+    }
+    condition := link.get("showWhen")
+    if !condition.present() { return true }
+    field := fields.get(condition.text("fieldKey"))
+    value := field.asText()
+    if value == "" { return false }
+    if condition.get("equals").present() { return value == condition.text("equals") }
+    if condition.get("prefix").present() { return startsWith(value,condition.text("prefix")) }
+    if field.kind() == "boolean" { return field.asBool() }
+    return field.kind() != "number" || field.asNum() != 0
+}
+
+// Derive a peer client only through an installed integration on the verified
+// parent. Never accept a credential mapping or output key from a route.
+export func peerClient(catalog: Directory, accountId: string, source: PluginClient, parent: Json, targetId: string) PluginClient | null {
+    return peerBefore(catalog,accountId,source,parent,targetId,now() + 30000)
+}
+
+export func peerBefore(catalog: Directory, accountId: string, source: PluginClient, parent: Json, targetId: string, deadline: number) PluginClient | null {
+    credentials := credentialsBefore(catalog,accountId,source,parent,targetId,deadline)
+    if !credentials.present() { return null }
+    target := catalog.plugins.getOr(targetId,emptyPlugin())
+    client: PluginClient | null = withTimeout(
+        deadline - now(),
+        () => target.createClient(credentials, accountServices(catalog.path, "", target.manifest, credentials)),
+        null
+    )
+    return client
+}
+
+// What the resource gives the other provider to sign in with, or null.
+export func peerCredentials(catalog: Directory, accountId: string, source: PluginClient, parent: Json, targetId: string) Json {
+    return credentialsBefore(catalog,accountId,source,parent,targetId,now() + 30000)
+}
+
+func credentialsBefore(catalog: Directory, accountId: string, source: PluginClient, parent: Json, targetId: string, deadline: number) Json {
+    none := jsonValue(null)
+    pluginId := catalog.accounts.getOr(accountId,Json {}).text("pluginId")
+    kind := parent.text("resourceTypeId")
+    if !ownedBy(accountId,pluginId,kind,parent) || !catalog.plugins.has(targetId) { return none }
+    if catalog.plugins.getOr(targetId,emptyPlugin()).manifest.text("id") != targetId || source.resolveOutput == null { return none }
+    resolveFn := source.resolveOutput
+    for link in resourceTypes(catalog,pluginId).get(kind).rows("peerIntegrations") {
+        if link.text("pluginId") != targetId || !visiblePeer(link,parent.get("fields")) { continue }
+        var credentials = Json {}
+        for mapping in link.rows("credentialMappings") {
+            outKey := mapping.text("outputKey")
+            res: ClientReply = withTimeout(
+                deadline - now(),
+                () => resolveFn(kind, parent.text("id"), outKey, accountId),
+                ClientReply.Err("Timed out", 0)
+            )
+            output := replyJson(res)
+            if !output.present() || output.kind() != "string" { return none }
+            credentials = credentials.set(mapping.text("credentialKey"),output)
+        }
+        return credentials
+    }
+    return none
+}
+
+export func resolveClient(catalog: Directory, accountId: string, pluginId: string, kind: string, id: string, parentId: string) PluginClient | null {
+    account := catalog.accounts.getOr(accountId,Json {})
+    if !scopedId(accountId,kind,id) || !resourceTypes(catalog,pluginId).get(kind).present() { return null }
+    owner := account.text("pluginId")
+    if parentId == "" {
+        if pluginId != owner { return null }
+        return openClient(catalog,accountId)
+    }
+    types := resourceTypes(catalog,owner)
+    for key in types.keys() {
+        if !scopedId(accountId,key,parentId) { continue }
+        for link in types.get(key).rows("peerIntegrations") {
+            if link.text("pluginId") != pluginId { continue }
+            return match openClient(catalog,accountId) {
+                source: PluginClient => {
+                    parent := replyJson(source.getResource(key, parentId, accountId))
+                    if parent.text("id") != parentId || parent.text("resourceTypeId") != key { return null }
+                    return peerClient(catalog,accountId,source,parent,pluginId)
+                },
+                null => null,
+            }
+        }
+    }
+    return null
+}

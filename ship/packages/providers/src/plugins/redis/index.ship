@@ -1,0 +1,89 @@
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createRedisClient } from "./client"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: resourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createRedisClient(creds, services),
+        testCredentials: embed<Json>("./test_credentials.json")
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "redis")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "redis manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":redis_1",
+                    pluginId: "redis",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "redis_1",
+                    displayName: "Redis Instance",
+                    name: "Redis Instance",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(redis-instance) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+                assertEq(replyJson(listReply).list().length, 1)
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func unknown_resource_type_returns_error() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                badReply := client.listResources("nonexistent-type", "acc_1")
+                assert(!replyOk(badReply), "unknown resource type should return error")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+}

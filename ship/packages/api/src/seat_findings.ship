@@ -1,0 +1,152 @@
+import { dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { floor, max, min, round } from "std/math"
+import { isoMillis } from "std/time"
+
+// Paid seats nobody uses, seats that overlap another tool's, and seats a
+// cheaper plan would do for.
+
+const DAY_MS = 86400000
+
+func round2(v: number) number { return round(v * 100) / 100 }
+
+func unset() Json { return jsonValue(null) }
+
+func daysSince(at: string, now: number) number { return at == "" ? -1 : max(0, floor((now - isoMillis(at)) / DAY_MS)) }
+
+func state(status: string, days: number, never: bool) Json { return Json { status, daysInactive: days >= 0 ? jsonValue(days) : unset(), neverActive: never } }
+
+func judged(seat: Json, inactiveDays: number, now: number) Json {
+    if seat.text("pendingRemovalOn") != "" { return state("pending-removal", -1, false) }
+    if seat.text("activityBasis") == "none" { return state("unknown", -1, false) }
+    active := daysSince(seat.text("lastActiveAt"), now)
+    if active >= 0 { return state(active >= inactiveDays ? "inactive" : "active", active, false) }
+    // Nothing on record. What that proves depends on how far back the provider
+    // looks and on how long the seat has been held.
+    held := daysSince(seat.text("assignedAt"), now)
+    if held >= 0 && held < inactiveDays { return state("new", held, true) }
+    if seat.text("activityBasis") == "usage-window" {
+        window := seat.num("activityWindowDays")
+        if window < inactiveDays { return state("unknown", -1, false) }
+        return state("inactive", held < 0 ? window : min(held, window), held >= 0 && held <= window)
+    }
+    return held < 0 ? state("unknown", -1, false) : state("inactive", held, true)
+}
+
+func keepRank(status: string) number {
+    if status == "active" { return 0 }
+    if status == "new" { return 1 }
+    if status == "unknown" { return 2 }
+    return status == "inactive" ? 3 : 4
+}
+
+// The seat to keep comes first.
+func keepOrder(a: Json, b: Json) number {
+    ranked := keepRank(a.text("status")) - keepRank(b.text("status"))
+    if ranked != 0 { return ranked }
+    aAt := a.text("lastActiveAt") != "" ? isoMillis(a.text("lastActiveAt")) : -1
+    bAt := b.text("lastActiveAt") != "" ? isoMillis(b.text("lastActiveAt")) : -1
+    return aAt != bAt ? bAt - aAt : compareLabels(a.text("id"), b.text("id"))
+}
+
+func totals(rows: Json[], amount: string) Json {
+    sums := dict<number>()
+    for row in rows {
+        if row.text("currency") != "" && row.get(amount).kind() == "number" { sums.put(row.text("currency"), sums.getOr(row.text("currency"), 0) + row.num(amount)) }
+    }
+    var out: Json[] = []
+    for currency in sums.keys() { out.push(Json { currency, monthly: round2(sums.getOr(currency, 0)) }) }
+    return jsonValue(sorted(out, (a: Json, b: Json) => b.num("monthly") - a.num("monthly")))
+}
+
+// Each seat is in at most one finding: unused, then duplicate, then too dear.
+export func seatFindings(rows: Json[], inactiveDays: number, now: number) Json {
+    var seats: Json[] = []
+    for row in rows { seats.push(row.merge(judged(row, inactiveDays, now))) }
+    var findings: Json[] = []
+    flagged := dict<bool>()
+    for seat in seats {
+        if seat.text("status") != "inactive" { continue }
+        flagged.put(seat.text("id"), true)
+        findings.push(Json { kind: "inactive", seatId: seat.text("id"), monthlySaving: seat.get("monthlyPrice"), currency: seat.get("currency") })
+    }
+    people := dict<Json[]>()
+    for seat in seats {
+        if seat.text("email") == "" || seat.text("category") == "other" || seat.text("status") == "pending-removal" || flagged.has(seat.text("id")) { continue }
+        key := seat.text("email") + "\n" + seat.text("category")
+        var held = people.getOr(key, [])
+        held.push(seat)
+        people.put(key, held)
+    }
+    for key in people.keys() {
+        ordered := sorted(people.getOr(key, []), keepOrder)
+        kept := ordered[0]
+        for seat in ordered {
+            // A second seat of the kept product is not a duplicate of another tool.
+            if seat.text("product") == kept.text("product") { continue }
+            flagged.put(seat.text("id"), true)
+            findings.push(Json {
+                kind: "duplicate", seatId: seat.text("id"), monthlySaving: seat.get("monthlyPrice"), currency: seat.get("currency"),
+                duplicate: Json { keptSeatId: kept.get("id"), keptProduct: kept.get("product"), keptAccountName: kept.get("accountName"), keptLastActiveAt: kept.get("lastActiveAt") }
+            })
+        }
+    }
+    for seat in seats {
+        cheaper := seat.get("downgrade")
+        if cheaper.kind() != "object" || flagged.has(seat.text("id")) || seat.text("status") == "pending-removal" { continue }
+        if seat.get("monthlyPrice").kind() != "number" || seat.text("currency") == "" || cheaper.get("price").text("currency") != seat.text("currency") { continue }
+        saving := seat.num("monthlyPrice") - cheaper.get("price").num("monthly")
+        if saving <= 0 { continue }
+        flagged.put(seat.text("id"), true)
+        findings.push(Json { kind: "downgrade", seatId: seat.text("id"), monthlySaving: round2(saving), currency: seat.get("currency"), targetSeatType: cheaper.get("seatType"), reason: cheaper.get("reason") })
+    }
+    idle := dict<number>()
+    for seat in seats { idle.put(seat.text("id"), seat.num("daysInactive")) }
+    worth := (f: Json) => f.get("monthlySaving").kind() == "number" ? f.num("monthlySaving") : -1
+    ranked := sorted(findings, (a: Json, b: Json) => worth(a) != worth(b) ? worth(b) - worth(a) : idle.getOr(b.text("seatId"), 0) - idle.getOr(a.text("seatId"), 0))
+    count := (list: Json[], key: string, value: string) => {
+        var n = 0
+        for item in list { if item.text(key) == value { n = n + 1 } }
+        return n
+    }
+    var staying: Json[] = []
+    var unpriced = 0
+    for seat in seats {
+        if seat.text("status") != "pending-removal" { staying.push(seat) }
+        if seat.get("monthlyPrice").kind() != "number" { unpriced = unpriced + 1 }
+    }
+    return Json {
+        inactiveDays, seats, findings: ranked, savingsMonthly: totals(ranked, "monthlySaving"), spendMonthly: totals(staying, "monthlyPrice"),
+        counts: Json {
+            seats: seats.length, inactive: count(ranked, "kind", "inactive"), duplicate: count(ranked, "kind", "duplicate"), downgrade: count(ranked, "kind", "downgrade"),
+            unknownActivity: count(seats, "status", "unknown"), unpriced
+        }
+    }
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func held(id: string, product: string, more: Json) Json { return Json { id, product, category: "code", email: "a@x.io", activityBasis: "last-activity", monthlyPrice: 20, currency: "USD" }.merge(more) }
+
+    [test]
+    func a_seat_is_flagged_once_and_only_on_evidence() {
+        now := isoMillis("2026-06-30T00:00:00Z")
+        out := seatFindings([
+            held("idle", "A", Json { lastActiveAt: "2026-01-01T00:00:00Z" }),
+            held("used", "A", Json { lastActiveAt: "2026-06-29T00:00:00Z" }),
+            held("twice", "B", Json { lastActiveAt: "2026-06-20T00:00:00Z" }),
+            // Never used, but nobody knows since when it is held.
+            held("unsure", "A", Json { email: "b@x.io" }),
+            held("short", "A", Json { email: "c@x.io", activityBasis: "usage-window", activityWindowDays: 7 }),
+            held("dear", "A", Json { email: "d@x.io", lastActiveAt: "2026-06-29T00:00:00Z", downgrade: Json { seatType: "Lite", reason: "Light use", price: Json { monthly: 5, currency: "USD" } } }),
+            held("leaving", "B", Json { pendingRemovalOn: "2026-07-01T00:00:00Z" })
+        ], 30, now)
+        var said = ""
+        for f in out.rows("findings") { said = said + f.text("kind") + " " + f.text("seatId") + " " + f.num("monthlySaving") + "; " }
+        assertEq(said, "inactive idle 20; duplicate twice 20; downgrade dear 15; ")
+        assertEq(out.get("counts").num("unknownActivity"), 2)
+        assertEq(out.rows("spendMonthly")[0].num("monthly"), 120)
+    }
+}

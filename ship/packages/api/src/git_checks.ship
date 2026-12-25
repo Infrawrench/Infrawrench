@@ -1,0 +1,257 @@
+import { dict, includes, slice } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { contains, join, len, substring, words } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoMillis, isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf } from "./auth"
+import { Found, findRow, findRows, rowsOrLog } from "./found"
+import { gitForgeBase } from "./git_forge"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// What follows when a check on the Git forge ends: a draft that waited for its
+// checks is marked ready, the agent behind a failing branch is told, and so is
+// a chat watching it. The forge does the same for the checks it writes itself.
+// Only rows are written here. The forge delivers them on its next round.
+
+const CHAT_DELAY_MS = 30000
+const MOST_LISTED = 30
+
+func statusesOn(services: ApiServices, repositoryId: string, sha: string) Json[] {
+    return rowsOrLog(services.db, "git", "SELECT context, state, description, target_url, ci_run_id FROM git_commit_statuses WHERE repository_id = $1 AND sha = $2 ORDER BY created_at, context", [jsonValue(repositoryId), jsonValue(sha)])
+}
+
+func inState(statuses: Json[], state: string) Json[] {
+    var out: Json[] = []
+    for status in statuses { if status.text("state") == state { out.push(status) } }
+    return out
+}
+
+// "none", "pending", "failed", "errored" when one did not finish, or "passed".
+func verdictOf(statuses: Json[]) string {
+    if statuses.length == 0 { return "none" }
+    if inState(statuses, "pending").length > 0 { return "pending" }
+    if inState(statuses, "failure").length > 0 { return "failed" }
+    return inState(statuses, "error").length > 0 ? "errored" : "passed"
+}
+
+export func followCheck(services: ApiServices, repositoryId: string, sha: string, state: string) void {
+    if state == "pending" { return }
+    statuses := statusesOn(services, repositoryId, sha)
+    verdict := verdictOf(statuses)
+    if verdict == "none" || verdict == "pending" { return }
+    if state == "success" && verdict == "passed" { markReady(services, repositoryId, sha, statuses) }
+    if verdict != "errored" { tellAgents(services, repositoryId, sha, statuses, verdict) }
+    detail := Json { passed: verdict == "passed", failed: inState(statuses, "failure").length, errored: inState(statuses, "error").length }
+    for page in rowsOrLog(services.db, "git", "SELECT p.issue_id FROM git_pull_requests p JOIN git_issues i ON i.id = p.issue_id WHERE p.repository_id = $1 AND p.head_oid = $2 AND p.merged_at IS NULL AND i.state = 'open'", [jsonValue(repositoryId), jsonValue(sha)]) {
+        // Again when a rerun changes how it went, but not when it fails twice.
+        tellChats(services, page.text("issue_id"), "checks_finished", detail, sha + ":" + verdict)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drafts that are ready once their checks pass
+// ---------------------------------------------------------------------------
+
+// "*" stays within a part of the branch's name and "**" does not.
+func branchFits(pattern: string, branch: string) bool {
+    var source = ""
+    var i = 0
+    for i < len(pattern) {
+        char := substring(pattern, i, i + 1)
+        if char == "*" {
+            wide := substring(pattern, i + 1, i + 2) == "*"
+            source = source + (wide ? ".*" : "[^/]*")
+            if wide { i = i + 1 }
+        } else { source = source + (contains("\\^$+?.()|[]{}", char) ? "\\" + char : char) }
+        i = i + 1
+    }
+    return testPattern("^" + source + "$", "", branch)
+}
+
+func markReady(services: ApiServices, repositoryId: string, sha: string, statuses: Json[]) void {
+    repository := jsonValue(repositoryId)
+    pages := rowsOrLog(
+        services.db, "git", "SELECT p.issue_id, p.base_ref FROM git_pull_requests p JOIN git_issues i ON i.id = p.issue_id WHERE p.repository_id = $1 AND p.head_oid = $2 AND p.draft AND p.ready_when_checks_pass AND i.state = 'open'",
+        [repository, jsonValue(sha)]
+    )
+    if pages.length == 0 { return }
+    rules := findRows(services.db, "SELECT pattern, required_status_contexts FROM git_protected_branches WHERE repository_id = $1", [repository])
+    if rules.problem != "" {
+        eprintln("git: could not read the branch rules of " + repositoryId + ": " + rules.problem)
+        return
+    }
+    passed := dict<bool>()
+    for status in statuses { passed.put(status.text("context"), true) }
+    for page in pages {
+        // A required check that has not reported keeps the page a draft.
+        var ready = true
+        for rule in rules.rows {
+            if !branchFits(rule.text("pattern"), page.text("base_ref")) { continue }
+            for context in stringsOf(jsonColumn(rule, "required_status_contexts")) { if !passed.has(context) { ready = false } }
+        }
+        if !ready { continue }
+        now := jsonValue(isoFromMillis(currentMillis(services)))
+        marked := [false]
+        problem := together(services.db, (batch: Batch) => {
+            turned := rowsIn(batch, "UPDATE git_pull_requests SET draft = FALSE, ready_when_checks_pass = FALSE, updated_at = $1 WHERE issue_id = $2 AND head_oid = $3 AND draft AND ready_when_checks_pass RETURNING issue_id", [now, page.get("issue_id"), jsonValue(sha)])
+            if turned.length == 0 { return }
+            changeIn(batch, "INSERT INTO git_timeline_events (id, issue_id, repository_id, type, payload, created_at) VALUES ($1, $2, $3, 'ready_for_review', $4, $5)", [jsonValue(uuid()), page.get("issue_id"), repository, jsonValue(Json { whenChecksPassed: true }.encode()), now])
+            marked[0] = true
+        })
+        if problem != "" { eprintln("git: could not mark " + page.text("issue_id") + " ready: " + problem) } else if marked[0] { tellChats(services, page.text("issue_id"), "ready_for_review", Json {}, uuid()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The agent behind a branch
+// ---------------------------------------------------------------------------
+
+func oneLine(text: string) string {
+    line := join(words(text), " ")
+    return line.length <= 200 ? line : line.slice(0, 199) + "…"
+}
+
+func listed(statuses: Json[], page: string) string {
+    var lines: string[] = []
+    for status in slice(statuses, 0, MOST_LISTED) {
+        run := status.text("ci_run_id")
+        target := status.text("target_url")
+        link := run != "" ? page + "/ci/runs/" + encodeUrlComponent(run) : (testPattern("^https?://", "i", target) ? target : "")
+        lines.push("- `" + status.text("context") + "`" + (status.text("description") != "" ? ": " + oneLine(status.text("description")) : "") + (link != "" ? " (" + link + ")" : ""))
+    }
+    if statuses.length > MOST_LISTED { lines.push("- and " + (statuses.length - MOST_LISTED) + " more") }
+    return join(lines, "\n")
+}
+
+// What the agent is told. `at` is the commit, with its version when it has one.
+func failureText(branch: string, at: string, owner: string, name: string, statuses: Json[]) string {
+    failed := inState(statuses, "failure")
+    errored := inState(statuses, "error")
+    path := encodeUrlComponent(owner) + "/" + encodeUrlComponent(name)
+    var runs = false
+    for status in statuses { if status.text("ci_run_id") != "" && includes(["failure", "error"], status.text("state")) { runs = true } }
+    var parts = [
+        "Checks failed: " + (failed.length == 1 ? "1 check" : failed.length + " checks") + " on `" + branch + "` at " + at + ".",
+        "Failed:\n\n" + listed(failed, gitForgeBase() + "/" + path)
+    ]
+    if errored.length > 0 { parts.push("Did not finish (cancelled or not run, which may not be the code):\n\n" + listed(errored, gitForgeBase() + "/" + path)) }
+    if runs { parts.push("Each run's page has every job's output; `GET " + gitForgeBase() + "/api/repos/" + path + "/ci/runs/<run id>` answers the same as JSON with this machine's Git credential for the forge as a Bearer token. A job's `::must-fix` and `::should-fix` notes are also in `list_findings`.") }
+    parts.push("Read the failing output and decide whether this branch caused it:\n\n- **It did**: fix the code (or the test, when the test is what is wrong), run the failing check locally, and push. Record what you changed and the check passing.\n- **It did not** (a flaky test, an outage, a failure the base branch has too): change nothing. Record a `decision` saying why it is not this branch's, with the evidence, and mark this instruction answered.")
+    return join(parts, "\n\n")
+}
+
+// The newest version of the branch at this commit.
+func versionAt(services: ApiServices, page: Json, sha: string) Found {
+    return findRow(services.db, "SELECT id, number, created_at FROM git_branch_versions WHERE tip_oid = $1 AND (pull_request_id = $2 OR (repository_id = $3 AND branch = $4)) ORDER BY created_at DESC LIMIT 1", [
+        jsonValue(sha), page.get("issue_id"), page.get("head_repository_id").present() ? page.get("head_repository_id") : jsonValue(null), page.get("head_ref")
+    ])
+}
+
+// What the forge itself asked about failing checks and is not settled yet.
+const OPEN = "pull_request_id = $1 AND source = 'ci_failure' AND created_by_user_id IS NULL AND status IN ('queued', 'delivered')"
+
+func tellAgents(services: ApiServices, repositoryId: string, sha: string, statuses: Json[], verdict: string) void {
+    pages := rowsOrLog(
+        services.db, "git",
+        "SELECT p.issue_id, p.head_ref, p.head_repository_id, n.slug, r.name FROM git_pull_requests p JOIN git_issues i ON i.id = p.issue_id JOIN git_agent_links l ON l.pull_request_id = p.issue_id JOIN git_repositories r ON r.id = p.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE p.repository_id = $1 AND p.head_oid = $2 AND p.head_ref_exists AND p.merged_at IS NULL AND i.state = 'open' AND NOT EXISTS (SELECT 1 FROM git_review_settings s WHERE s.repository_id = p.repository_id AND NOT s.ci_failures_to_agent)",
+        [jsonValue(repositoryId), jsonValue(sha)]
+    )
+    for page in pages {
+        version := versionAt(services, page, sha)
+        problem := version.problem != "" ? version.problem : (verdict == "passed" ? settleAsked(services, page, version.row) : askAgent(services, repositoryId, page, sha, version.row, statuses))
+        if problem != "" { eprintln("git: could not tell the agent of " + page.text("issue_id") + " about its checks: " + problem) }
+    }
+}
+
+// Once for each commit, and instead of what an older one failed on.
+func askAgent(services: ApiServices, repositoryId: string, page: Json, sha: string, version: Json, statuses: Json[]) string {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    id := page.get("issue_id")
+    at := sha.slice(0, 12) + (version.present() ? " (v" + version.num("number") + ")" : "")
+    return together(services.db, (batch: Batch) => {
+        claimed := rowsIn(batch, "UPDATE git_pull_requests SET ci_failure_sent_head_oid = $1 WHERE issue_id = $2 AND head_oid = $3 AND (ci_failure_sent_head_oid IS NULL OR ci_failure_sent_head_oid <> $4) RETURNING issue_id", [jsonValue(sha), id, jsonValue(sha), jsonValue(sha)])
+        if claimed.length == 0 { return }
+        changeIn(batch, "UPDATE git_instructions SET status = 'dismissed', dismissed_by_user_id = NULL, dismissed_at = $2, updated_at = $3 WHERE " + OPEN, [id, now, now])
+        changeIn(batch, "INSERT INTO git_instructions (id, repository_id, pull_request_id, source, body, created_at, updated_at) VALUES ($1, $2, $3, 'ci_failure', $4, $5, $6)", [jsonValue(uuid()), jsonValue(repositoryId), id, jsonValue(failureText(page.text("head_ref"), at, page.text("slug"), page.text("name"), statuses)), now, now])
+    })
+}
+
+// The checks pass, so nothing is being asked any more. A version pushed after
+// the question is the answer to it. Without one a rerun passed.
+func settleAsked(services: ApiServices, page: Json, version: Json) string {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    id := page.get("issue_id")
+    return together(services.db, (batch: Batch) => {
+        for asked in rowsIn(batch, "SELECT id, created_at FROM git_instructions WHERE " + OPEN, [id]) {
+            if version.present() && isoMillis(version.text("created_at")) >= isoMillis(asked.text("created_at")) {
+                changeIn(batch, "UPDATE git_instructions SET status = 'answered', answered_in_version_id = $1, answered_in_version_number = $2, answered_at = $3, delivered_at = COALESCE(delivered_at, $4), updated_at = $5 WHERE id = $6 AND status IN ('queued', 'delivered')", [version.get("id"), version.get("number"), now, now, now, asked.get("id")])
+            } else {
+                changeIn(batch, "UPDATE git_instructions SET status = 'dismissed', dismissed_by_user_id = NULL, dismissed_at = $1, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'delivered')", [now, now, asked.get("id")])
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Chats
+// ---------------------------------------------------------------------------
+
+// Queues something that happened to a page for every chat watching it, once
+// for each `once`. The chat's turn comes half a minute after the first of them.
+func tellChats(services: ApiServices, pageId: string, kind: string, detail: Json, once: string) void {
+    now := currentMillis(services)
+    for chat in rowsOrLog(services.db, "git", "SELECT chat_id FROM git_chat_pages WHERE pull_request_id = $1", [jsonValue(pageId)]) {
+        // The event is there before the chat is woken, or the turn could miss it.
+        queued := rowsOrLog(services.db, "git", "INSERT INTO git_chat_events (id, chat_id, pull_request_id, kind, detail, dedupe_key, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (chat_id, dedupe_key) DO NOTHING RETURNING id", [
+            jsonValue(uuid()), chat.get("chat_id"), jsonValue(pageId), jsonValue(kind), jsonValue(detail.encode()), jsonValue(pageId + ":" + kind + ":" + once), jsonValue(isoFromMillis(now))
+        ])
+        if queued.length > 0 { _woken := rowsOrLog(services.db, "git", "UPDATE git_chats SET wake_at = $1 WHERE id = $2 AND wake_at IS NULL", [jsonValue(isoFromMillis(now + CHAT_DELAY_MS)), chat.get("chat_id")]) }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql, sqlClose } from "std/sql"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_star_stays_within_a_part_of_the_branch() {
+        assert(branchFits("rel/*", "rel/a"))
+        assert(!branchFits("rel/*", "rel/a/b"))
+        assert(branchFits("rel/**", "rel/a/b"))
+        assert(!branchFits("v1.0", "v1x0"))
+    }
+
+    [test]
+    func a_draft_waits_for_every_required_check_and_the_agent_hears_once() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        services := ApiServices { db, baseUrl: "", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "", hostServices: HostServices {}, nowSec: () => 1766656800 }
+        run := (sql: string) => assertEq(findRow(db, sql, []).problem, "")
+        value := (sql: string) => findRow(db, sql, []).row.text("v")
+        run("INSERT INTO git_namespaces (id, slug, slug_lower, kind) VALUES ('n', 'org', 'org', 'org') RETURNING id")
+        run("INSERT INTO git_repositories (id, namespace_id, name, name_lower) VALUES ('r', 'n', 'app', 'app') RETURNING id")
+        run("INSERT INTO git_issues (id, repository_id, number, title) VALUES ('p', 'r', 1, 't') RETURNING id")
+        run("INSERT INTO git_pull_requests (issue_id, repository_id, base_ref, head_ref, head_oid, base_oid, draft, ready_when_checks_pass) VALUES ('p', 'r', 'main', 'feat', 'sha', 'b', TRUE, TRUE) RETURNING issue_id")
+        run("INSERT INTO git_agent_links (pull_request_id, repository_id, kind, display_name) VALUES ('p', 'r', 'claude', 'c') RETURNING kind")
+        run("INSERT INTO git_protected_branches (id, repository_id, pattern, required_status_contexts) VALUES ('b', 'r', 'main', '[\"test\"]') RETURNING id")
+        end := (context: string, state: string) => {
+            run("INSERT INTO git_commit_statuses (id, repository_id, sha, context, state) VALUES ('" + context + "', 'r', 'sha', '" + context + "', '" + state + "') ON CONFLICT (repository_id, sha, context) DO UPDATE SET state = excluded.state RETURNING id")
+            followCheck(services, "r", "sha", state)
+        }
+        end("lint", "success")
+        assertEq(value("SELECT draft AS v FROM git_pull_requests"), "1")
+        for _twice in [1, 2] { end("test", "failure") }
+        assertEq(value("SELECT count(*) || status AS v FROM git_instructions"), "1queued")
+        end("test", "success")
+        assertEq(value("SELECT draft || (SELECT count(*) FROM git_timeline_events) AS v FROM git_pull_requests"), "01")
+        assertEq(value("SELECT status AS v FROM git_instructions"), "dismissed")
+    }
+}

@@ -1,0 +1,1537 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, endsWith,
+    contains, toUpper
+} from "std/str"
+import { floor, round, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { externalIdOf, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import { statsPaged, wacFetch } from "./api"
+import {
+    iamEndpoint,
+    iamListUsers,
+    iamCreateUser,
+    iamListAccessKeys,
+    iamLastUsed,
+    iamCreateAccessKey,
+    iamUpdateAccessKey,
+    iamDeleteAccessKey,
+    iamListPolicies,
+    iamAttachedPolicies,
+    iamInlinePolicies,
+    iamGroupsForUser,
+    iamAttachPolicy,
+    iamDetachPolicy,
+    iamPutUserPolicy,
+    iamDeleteUser,
+    bucketPolicyDocument
+} from "./iam"
+import { wasabiRegionOptions, endpointFor, regionFromLocation } from "./regions"
+import { renderWasabiDetail, renderWasabiSidebar } from "./render"
+import {
+    s3WithRegion,
+    s3ListBuckets,
+    s3BucketLocation,
+    s3CreateBucket,
+    s3DeleteBucket,
+    s3GetVersioning,
+    s3PutVersioning,
+    s3GetLifecycle,
+    s3PutLifecycle,
+    s3GetCors,
+    s3PutCors,
+    s3GetPolicy,
+    s3PutPolicy,
+    s3GetTags,
+    s3PutTags,
+    s3GetObjectLock,
+    s3PutObjectLock,
+    s3ListObjects,
+    s3PutObject,
+    s3DeleteObject,
+    s3DeleteObjects,
+    parseTagString,
+    tagString
+} from "./s3"
+import {
+    defaultMetricsWindowMs,
+    bucketMatches,
+    costRows,
+    dayOf,
+    monthlyEstimate,
+    utilizationSeries
+} from "./usage"
+
+const PLUGIN_ID = "wasabi"
+const GIB = 1073741824
+const SUB_ACCESS = "accessKey"
+const SUB_SECRET = "secretKey"
+const BASE36_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+func toBase36(value: number) string {
+    var n = floor(value)
+    if !finite(n) || n <= 0 { return "0" }
+    var out = ""
+    for n > 0 {
+        rem := n % 36
+        out = substring(BASE36_CHARS, rem, rem + 1) + out
+        n = floor(n / 36)
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: PLUGIN_ID,
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+func splitChild(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx < 0 {
+        return Json { parent: externalId, key: "" }
+    }
+    return Json {
+        parent: substring(externalId, 0, idx),
+        key: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func splitList(raw: string) string[] {
+    var out: string[] = []
+    seen := dict<bool>()
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" && !seen.has(t) {
+            seen.put(t, true)
+            out.push(t)
+        }
+    }
+    return out
+}
+
+func parsePicked(raw: string) string[] {
+    t := trim(raw)
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitList(t)
+}
+
+func parseDays(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, hasValue: false, value: 0 } }
+    n := parseNumber(t)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, error: "\"" + raw + "\" is not a number of days." }
+    }
+    f := floor(n)
+    if f == 0 { return Json { ok: true, hasValue: false, value: 0 } }
+    return Json { ok: true, hasValue: true, value: f }
+}
+
+func parseOptBool(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return Json { present: false, value: false } }
+    raw := fields.text(key)
+    if raw == "" { return Json { present: false, value: false } }
+    val := raw == "true" || raw == "on" || raw == "1" || raw == "yes"
+    return Json { present: true, value: val }
+}
+
+export func validateBucketName(name: string) string {
+    if !testPattern("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", "", name) || contains(name, "..") {
+        return "Bucket names are 3 to 63 lowercase letters, digits, dots and hyphens, starting and ending with a letter or digit."
+    }
+    return ""
+}
+
+export func lifecycleFromFields(fields: Json) Json {
+    id := trim(fields.text("ruleId"))
+    if id == "" || len(id) > 255 {
+        return Json { ok: false, error: "Give the rule an ID." }
+    }
+    enBool := parseOptBool(fields, "enabled")
+    enabled := !enBool.flag("present") || enBool.flag("value")
+    exp := parseDays(fields.text("expirationDays"))
+    if !exp.flag("ok") { return exp }
+    nc := parseDays(fields.text("noncurrentDays"))
+    if !nc.flag("ok") { return nc }
+    abort := parseDays(fields.text("abortMultipartDays"))
+    if !abort.flag("ok") { return abort }
+    if !exp.flag("hasValue") && !nc.flag("hasValue") && !abort.flag("hasValue") {
+        return Json { ok: false, error: "Set at least one of the day counts; a rule with none does nothing." }
+    }
+    var rule = Json {
+        id,
+        enabled,
+        prefix: fields.text("prefix")
+    }
+    if exp.flag("hasValue") { rule = rule.set("expirationDays", jsonValue(exp.num("value"))) }
+    if nc.flag("hasValue") { rule = rule.set("noncurrentDays", jsonValue(nc.num("value"))) }
+    if abort.flag("hasValue") { rule = rule.set("abortMultipartDays", jsonValue(abort.num("value"))) }
+    return Json { ok: true, rule }
+}
+
+export func corsFromFields(fields: Json) Json {
+    id := trim(fields.text("ruleId"))
+    if id == "" { return Json { ok: false, error: "Give the rule an ID." } }
+    allowedOrigins := parsePicked(fields.text("allowedOrigins"))
+    rawMethods := parsePicked(fields.text("allowedMethods"))
+    var allowedMethods: string[] = []
+    validMethods := ["GET", "PUT", "POST", "DELETE", "HEAD"]
+    var hasBadMethod = false
+    for m in rawMethods {
+        u := toUpper(m)
+        if !includes(validMethods, u) { hasBadMethod = true }
+        allowedMethods.push(u)
+    }
+    if allowedOrigins.length == 0 {
+        return Json { ok: false, error: "Add at least one allowed origin." }
+    }
+    if allowedMethods.length == 0 || hasBadMethod {
+        return Json { ok: false, error: "Allowed methods are GET, PUT, POST, DELETE and HEAD." }
+    }
+    var rule = Json {
+        id,
+        allowedOrigins,
+        allowedMethods,
+        allowedHeaders: parsePicked(fields.text("allowedHeaders")),
+        exposeHeaders: parsePicked(fields.text("exposeHeaders"))
+    }
+    rawAge := fields.text("maxAgeSeconds")
+    if rawAge != "" {
+        age := parseNumber(rawAge)
+        if finite(age) {
+            rule = rule.set("maxAgeSeconds", jsonValue(max(0, floor(age))))
+        }
+    }
+    return Json { ok: true, rule }
+}
+
+export func lifecycleInstance(accountId: string, bucket: string, r: Json) Json {
+    var fields = Json {
+        bucket,
+        ruleId: r.text("id"),
+        prefix: r.text("prefix"),
+        enabled: r.flag("enabled")
+    }
+    if r.get("expirationDays").kind() == "number" {
+        fields = fields.set("expirationDays", r.get("expirationDays"))
+    }
+    if r.get("noncurrentDays").kind() == "number" {
+        fields = fields.set("noncurrentDays", r.get("noncurrentDays"))
+    }
+    if r.get("abortMultipartDays").kind() == "number" {
+        fields = fields.set("abortMultipartDays", r.get("abortMultipartDays"))
+    }
+    return makeInstance(accountId, "lifecycle-rule", bucket + "/" + r.text("id"), r.text("id"), fields, "bucket", bucket)
+}
+
+export func corsInstance(accountId: string, bucket: string, r: Json) Json {
+    var origins: string[] = []
+    for o in r.rows("allowedOrigins") { origins.push(o.asText()) }
+    var methods: string[] = []
+    for m in r.rows("allowedMethods") { methods.push(m.asText()) }
+    var headers: string[] = []
+    for h in r.rows("allowedHeaders") { headers.push(h.asText()) }
+    var expose: string[] = []
+    for e in r.rows("exposeHeaders") { expose.push(e.asText()) }
+    var fields = Json {
+        bucket,
+        ruleId: r.text("id"),
+        allowedOrigins: join(origins, ", "),
+        allowedMethods: join(methods, ", "),
+        allowedHeaders: join(headers, ", "),
+        exposeHeaders: join(expose, ", ")
+    }
+    if r.get("maxAgeSeconds").kind() == "number" {
+        fields = fields.set("maxAgeSeconds", r.get("maxAgeSeconds"))
+    }
+    return makeInstance(accountId, "cors-rule", bucket + "/" + r.text("id"), r.text("id"), fields, "bucket", bucket)
+}
+
+func keyInstance(accountId: string, k: Json, lastUsed: string) Json {
+    userName := k.text("userName")
+    akId := k.text("accessKeyId")
+    fields := Json {
+        accessKeyId: akId,
+        userName,
+        status: k.text("status"),
+        createdAt: k.text("createDate"),
+        lastUsedAt: lastUsed
+    }
+    return makeInstance(accountId, "access-key", userName + "/" + akId, akId, fields, "iam-user", userName)
+}
+
+export func subAccountInstance(accountId: string, s: Json) Json {
+    acctNum := s.num("AcctNum")
+    acctName := s.text("AcctName")
+    allowDelete := s.get("AllowAccountDelete").kind() == "boolean" ? s.flag("AllowAccountDelete") : true
+    var fields = Json {
+        acctNum,
+        acctName,
+        isTrial: s.flag("IsTrial"),
+        inactive: s.flag("Inactive"),
+        mfa: s.flag("StatusMFA"),
+        allowAccountDelete: allowDelete,
+        createdAt: s.text("CreateTime")
+    }
+    if s.text("TrialExpiry") != "" {
+        fields = fields.set("trialExpiry", jsonValue(s.text("TrialExpiry")))
+    }
+    if s.get("QuotaGB").kind() == "number" {
+        fields = fields.set("quotaGb", s.get("QuotaGB"))
+    }
+    if s.get("FTPEnabled").kind() == "boolean" {
+        fields = fields.set("enableFtp", s.get("FTPEnabled"))
+    }
+    extId := "" + acctNum
+    display := acctName != "" ? acctName : extId
+    return makeInstance(accountId, "sub-account", extId, display, fields, "", "")
+}
+
+func latestRecord(records: Json[]) Json {
+    var best = jsonValue(null)
+    var bestDay = ""
+    for u in records {
+        d := dayOf(u)
+        if !best.present() || d > bestDay {
+            best = u
+            bestDay = d
+        }
+    }
+    return best
+}
+
+func keepRowsOfRefusedType(status: number, errMsg: string) Json {
+    if status == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: false, items: [], error: errMsg }
+}
+
+export func createWasabiClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    return createWasabiClientWithServices(credentials, services, resourceTypes, secretsOf(services))
+}
+
+export func createWasabiClientWithServices(
+    credentials: Json,
+    services: HostServices,
+    resourceTypes: Json[],
+    secretsSvc: SecretHostServices
+) PluginClient | null {
+    accessKey := trim(credentials.text("accessKey"))
+    secretKey := trim(credentials.text("secretKey"))
+    if accessKey == "" || secretKey == "" {
+        return null
+    }
+    wacKey := trim(credentials.text("wacApiKey"))
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    ctx := Json { accessKey, secretKey, wacKey, caCert }
+    baseS3 := Json {
+        endpoint: "https://s3.wasabisys.com",
+        region: "us-east-1",
+        pathStyle: true,
+        accessKey,
+        secretKey,
+        caCert
+    }
+    iamCfg := s3WithRegion(baseS3, "us-east-1", iamEndpoint())
+    regionCache := dict<string>()
+
+    s3For := (bucket: string) => {
+        if regionCache.has(bucket) {
+            r := regionCache.getOr(bucket, "us-east-1")
+            return Json { ok: true, cfg: s3WithRegion(baseS3, r, endpointFor(r)) }
+        }
+        locRes := s3BucketLocation(baseS3, bucket, http)
+        if !locRes.flag("ok") {
+            return Json { ok: false, status: locRes.num("status"), error: locRes.text("error") }
+        }
+        r := regionFromLocation(locRes.text("location"))
+        regionCache.put(bucket, r)
+        return Json { ok: true, cfg: s3WithRegion(baseS3, r, endpointFor(r)) }
+    }
+
+    latestBucketStats := () => {
+        todayMs := now()
+        fromDate := substring(isoFromMillis(todayMs - 3 * 86400000), 0, 10)
+        toDate := substring(isoFromMillis(todayMs), 0, 10)
+        res := statsPaged(ctx, "/v1/standalone/utilizations/bucket", Json { "from": fromDate, to: toDate }, 1000, false, http)
+        var empty: Json[] = []
+        return res.flag("ok") ? res.rows("records") : empty
+    }
+
+    bucketInstance := (accountId: string, b: Json, stats: Json[]) => {
+        bName := b.text("name")
+        s3Res := s3For(bName)
+        if !s3Res.flag("ok") { return Json { ok: false, error: s3Res.text("error") } }
+        bCfg := s3Res.get("cfg")
+
+        verRes := s3GetVersioning(bCfg, bName, http)
+        versioning := verRes.flag("ok") ? verRes.text("status") : ""
+        lockRes := s3GetObjectLock(bCfg, bName, http)
+        lock := lockRes.flag("ok") ? lockRes.get("lock") : Json { enabled: false }
+        tagsRes := s3GetTags(bCfg, bName, http)
+        tags := tagsRes.flag("ok") ? tagsRes.get("tags") : Json {}
+
+        var matchingStats: Json[] = []
+        for u in stats {
+            if bucketMatches(u.text("Bucket"), bName) { matchingStats.push(u) }
+        }
+        latest := latestRecord(matchingStats)
+
+        var fields = Json {
+            name: bName,
+            region: bCfg.text("region"),
+            createdAt: b.text("creationDate"),
+            objectLock: lock.flag("enabled"),
+            tags: tagString(tags)
+        }
+        if versioning != "" {
+            fields = fields.set("versioning", jsonValue(versioning))
+        }
+        if lock.flag("enabled") {
+            mode := lock.text("mode") != "" ? lock.text("mode") : "none"
+            fields = fields.set("retentionMode", jsonValue(mode))
+            if lock.get("days").kind() == "number" {
+                fields = fields.set("retentionDays", lock.get("days"))
+            } else if lock.get("years").kind() == "number" && lock.num("years") > 0 {
+                fields = fields.set("retentionDays", jsonValue(lock.num("years") * 365))
+            }
+        }
+        if latest.present() {
+            activeGib := round((latest.num("PaddedStorageSizeBytes") / GIB) * 100) / 100
+            fields = fields.set("activeStorageGib", jsonValue(activeGib))
+            fields = fields.set("objects", jsonValue(latest.num("NumBillableObjects")))
+        }
+        return Json { ok: true, resource: makeInstance(accountId, "bucket", bName, bName, fields, "", "") }
+    }
+
+    accountInstance := (accountId: string) => {
+        bRes := s3ListBuckets(baseS3, http)
+        if !bRes.flag("ok") { return Json { ok: false, error: bRes.text("error") } }
+        buckets := bRes.rows("buckets")
+        statsRes := statsPaged(ctx, "/v1/standalone/utilizations", Json { latest: true }, 1000, false, http)
+        latest := statsRes.flag("ok") ? latestRecord(statsRes.rows("records")) : jsonValue(null)
+
+        acctNumVal := latest.present() && latest.get("AcctNum").present() ? latest.get("AcctNum").asText() : ""
+        var fields = Json {
+            acctNum: acctNumVal,
+            bucketCount: buckets.length,
+            subAccounts: wacKey != "" ? "Connected" : "Not connected"
+        }
+        if latest.present() {
+            fields = fields.set("activeStorageGib", jsonValue(round((latest.num("PaddedStorageSizeBytes") / GIB) * 100) / 100))
+            fields = fields.set("deletedStorageGib", jsonValue(round((latest.num("DeletedStorageSizeBytes") / GIB) * 100) / 100))
+            fields = fields.set("objects", jsonValue(latest.num("NumBillableObjects")))
+            fields = fields.set("utilizationDate", jsonValue(dayOf(latest)))
+            est := monthlyEstimate(latest)
+            if est.kind() == "number" {
+                fields = fields.set("estimatedMonthlyUsd", est)
+            }
+        }
+        extId := acctNumVal != "" ? acctNumVal : "key-" + accessKey
+        display := acctNumVal != "" ? "Wasabi account " + acctNumVal : "Wasabi account"
+        return Json { ok: true, resource: makeInstance(accountId, "account", extId, display, fields, "", "") }
+    }
+
+    storeSubKeys := (resourceId: string, subObj: Json) => {
+        ak := subObj.text("AccessKey")
+        sk := subObj.text("SecretKey")
+        if ak == "" || sk == "" { return Json { ok: true } }
+        kept := keepIfAble(secretsSvc, resourceId, SUB_ACCESS, ak)
+        return kept.flag("ok") ? keepIfAble(secretsSvc, resourceId, SUB_SECRET, sk) : kept
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "account" {
+            aRes := accountInstance(accountId)
+            if !aRes.flag("ok") { return Json { ok: false, items: [], error: aRes.text("error") } }
+            return Json { ok: true, items: [aRes.get("resource")] }
+        }
+        if typeId == "bucket" {
+            bRes := s3ListBuckets(baseS3, http)
+            if !bRes.flag("ok") { return Json { ok: false, items: [], error: bRes.text("error") } }
+            stats := latestBucketStats()
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                instRes := bucketInstance(accountId, b, stats)
+                if !instRes.flag("ok") { return Json { ok: false, items: [], error: instRes.text("error") } }
+                out.push(instRes.get("resource"))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "lifecycle-rule" {
+            bRes := s3ListBuckets(baseS3, http)
+            if !bRes.flag("ok") { return Json { ok: false, items: [], error: bRes.text("error") } }
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                bName := b.text("name")
+                s3Res := s3For(bName)
+                if !s3Res.flag("ok") { return Json { ok: false, items: [], error: s3Res.text("error") } }
+                lcRes := s3GetLifecycle(s3Res.get("cfg"), bName, http)
+                if !lcRes.flag("ok") { return Json { ok: false, items: [], error: lcRes.text("error") } }
+                for r in lcRes.rows("rules") {
+                    out.push(lifecycleInstance(accountId, bName, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "cors-rule" {
+            bRes := s3ListBuckets(baseS3, http)
+            if !bRes.flag("ok") { return Json { ok: false, items: [], error: bRes.text("error") } }
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                bName := b.text("name")
+                s3Res := s3For(bName)
+                if !s3Res.flag("ok") { return Json { ok: false, items: [], error: s3Res.text("error") } }
+                cRes := s3GetCors(s3Res.get("cfg"), bName, http)
+                if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+                for r in cRes.rows("rules") {
+                    out.push(corsInstance(accountId, bName, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "iam-user" {
+            uRes := iamListUsers(iamCfg, http)
+            if !uRes.flag("ok") {
+                return keepRowsOfRefusedType(uRes.num("status"), uRes.text("error"))
+            }
+            var out: Json[] = []
+            for u in uRes.rows("users") {
+                uName := u.text("userName")
+                kRes := iamListAccessKeys(iamCfg, uName, http)
+                if !kRes.flag("ok") { return keepRowsOfRefusedType(kRes.num("status"), kRes.text("error")) }
+                aRes := iamAttachedPolicies(iamCfg, uName, http)
+                if !aRes.flag("ok") { return keepRowsOfRefusedType(aRes.num("status"), aRes.text("error")) }
+                iRes := iamInlinePolicies(iamCfg, uName, http)
+                if !iRes.flag("ok") { return keepRowsOfRefusedType(iRes.num("status"), iRes.text("error")) }
+                gRes := iamGroupsForUser(iamCfg, uName, http)
+                if !gRes.flag("ok") { return keepRowsOfRefusedType(gRes.num("status"), gRes.text("error")) }
+
+                var polArns: string[] = []
+                var isAdmin = false
+                for p in aRes.rows("policies") {
+                    polArns.push(p.text("arn"))
+                    if testPattern("AdministratorAccess|FullAccess", "i", p.text("name")) {
+                        isAdmin = true
+                    }
+                }
+                var inlineNames: string[] = []
+                for nItem in iRes.rows("names") { inlineNames.push(nItem.asText()) }
+                var groupNames: string[] = []
+                for gItem in gRes.rows("groups") { groupNames.push(gItem.asText()) }
+
+                out.push(makeInstance(accountId, "iam-user", uName, uName, Json {
+                    userName: uName,
+                    userId: u.text("userId"),
+                    arn: u.text("arn"),
+                    createdAt: u.text("createDate"),
+                    policies: join(polArns, ", "),
+                    inlinePolicies: join(inlineNames, ", "),
+                    groups: join(groupNames, ", "),
+                    accessKeyCount: kRes.rows("keys").length,
+                    isAdmin
+                }, "", ""))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "access-key" {
+            uRes := iamListUsers(iamCfg, http)
+            if !uRes.flag("ok") {
+                return keepRowsOfRefusedType(uRes.num("status"), uRes.text("error"))
+            }
+            var out: Json[] = []
+            for u in uRes.rows("users") {
+                kRes := iamListAccessKeys(iamCfg, u.text("userName"), http)
+                if !kRes.flag("ok") { return Json { ok: false, items: [], error: kRes.text("error") } }
+                for k in kRes.rows("keys") {
+                    used := iamLastUsed(iamCfg, k.text("accessKeyId"), http)
+                    out.push(keyInstance(accountId, k, used))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "sub-account" {
+            if wacKey == "" { return Json { ok: true, items: [] } }
+            sRes := wacFetch(ctx, "/v1/accounts", "GET", Json {}, jsonValue(null), http)
+            if !sRes.flag("ok") { return Json { ok: false, items: [], error: sRes.text("error") } }
+            var out: Json[] = []
+            for s in sRes.get("body").list() {
+                out.push(subAccountInstance(accountId, s))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "bucket" {
+            bRes := s3ListBuckets(baseS3, http)
+            if !bRes.flag("ok") { return Json { ok: false, error: bRes.text("error") } }
+            for b in bRes.rows("buckets") {
+                if b.text("name") == extId {
+                    return bucketInstance(accountId, b, latestBucketStats())
+                }
+            }
+            return Json { ok: false, status: 404, error: "Wasabi bucket " + extId + " not found" }
+        }
+        if typeId == "sub-account" {
+            sRes := wacFetch(ctx, "/v1/accounts/" + encodeUrlComponent(extId), "GET", Json {}, jsonValue(null), http)
+            if !sRes.flag("ok") { return Json { ok: false, status: sRes.num("status"), error: sRes.text("error") } }
+            return Json { ok: true, resource: subAccountInstance(accountId, sRes.get("body")) }
+        }
+        allRes := listResourcesImpl(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("externalId") == extId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Wasabi plugin: " + typeId + " " + extId + " not found" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : (args.length > 2 ? args[2].asText() : "")
+        extId := externalIdOf(resourceId)
+
+        var userName = ""
+        var endpoint = "https://s3.wasabisys.com"
+        var region = "us-east-1"
+
+        if typeId == "iam-user" && formatId == "access-key" {
+            userName = extId
+        } else if typeId == "bucket" && (formatId == "bucket-rw" || formatId == "bucket-ro") {
+            readOnly := formatId == "bucket-ro"
+            s3Res := s3For(extId)
+            if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+            bCfg := s3Res.get("cfg")
+            endpoint = bCfg.text("endpoint")
+            region = bCfg.text("region")
+            rawUser := "infrawrench-" + extId + "-" + (readOnly ? "ro" : "rw") + "-" + toBase36(now())
+            userName = len(rawUser) > 64 ? substring(rawUser, 0, 64) : rawUser
+            cuRes := iamCreateUser(iamCfg, userName, http)
+            if !cuRes.flag("ok") { return ClientReply.Err(cuRes.text("error"), cuRes.num("status")) }
+            polName := readOnly ? "bucket-read" : "bucket-readwrite"
+            ppRes := iamPutUserPolicy(iamCfg, userName, polName, bucketPolicyDocument(extId, readOnly), http)
+            if !ppRes.flag("ok") { return ClientReply.Err(ppRes.text("error"), ppRes.num("status")) }
+        } else {
+            return ClientReply.Err("Wasabi plugin: unknown credential format " + formatId, 0)
+        }
+
+        keyRes := iamCreateAccessKey(iamCfg, userName, http)
+        if !keyRes.flag("ok") { return ClientReply.Err(keyRes.text("error"), keyRes.num("status")) }
+        akId := keyRes.text("accessKeyId")
+        sk := keyRes.text("secretAccessKey")
+
+        content := join([
+            "[default]",
+            "aws_access_key_id = " + akId,
+            "aws_secret_access_key = " + sk,
+            "region = " + region,
+            "endpoint_url = " + endpoint,
+            ""
+        ], "\n")
+
+        return ClientReply.Ok(Json {
+            content,
+            filename: "wasabi-" + extId + ".ini",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "IAM user", value: userName },
+                Json { label: "Access key", value: akId },
+                Json { label: "Secret key", value: sk, sensitive: true, hint: "Only shown once" },
+                Json { label: "Endpoint", value: endpoint },
+                Json { label: "Region", value: region }
+            ],
+            warning: "Save the secret key now: Wasabi never shows it again."
+        })
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        bucket := externalIdOf(resourceId)
+        s3Res := s3For(bucket)
+        if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+        res := s3GetPolicy(s3Res.get("cfg"), bucket, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        raw := res.text("policy")
+        if raw == "" { return ClientReply.Ok(jsonValue("")) }
+        parsed := readJson(raw)
+        return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : raw))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        bucket := externalIdOf(resourceId)
+        s3Res := s3For(bucket)
+        if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+        res := s3PutPolicy(s3Res.get("cfg"), bucket, manifestText, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        s3Res := s3For(bucket)
+        if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+            contentType = file.text("contentType") != "" ? file.text("contentType") : file.text("type")
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        putRes := s3PutObject(s3Res.get("cfg"), bucket, key, bodyBase64, contentType, http)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        s3Res := s3For(bucket)
+        if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+        folderKey := endsWith(key, "/") ? key : key + "/"
+        putRes := s3PutObject(s3Res.get("cfg"), bucket, folderKey, "", "application/x-directory", http)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        s3Res := s3For(bucket)
+        if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+        bCfg := s3Res.get("cfg")
+        if !endsWith(key, "/") {
+            delRes := s3DeleteObject(bCfg, bucket, key, http)
+            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+            return ClientReply.Void
+        }
+        allRes := s3ListObjects(bCfg, bucket, key, "", 1000, false, http)
+        if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+        var keys: string[] = []
+        for o in allRes.rows("objects") {
+            keys.push(o.text("key"))
+        }
+        if !includes(keys, key) { keys.push(key) }
+        delRes := s3DeleteObjects(bCfg, bucket, keys, http)
+        if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            extId := externalIdOf(resourceId)
+
+            if typeId == "account" && outputKey == "s3Endpoint" {
+                return ClientReply.Ok(jsonValue("https://s3.wasabisys.com"))
+            }
+            if typeId == "bucket" {
+                s3Res := s3For(extId)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                if outputKey == "bucketName" { return ClientReply.Ok(jsonValue(extId)) }
+                if outputKey == "region" { return ClientReply.Ok(jsonValue(bCfg.text("region"))) }
+                if outputKey == "s3Endpoint" { return ClientReply.Ok(jsonValue(bCfg.text("endpoint"))) }
+                if outputKey == "s3Url" { return ClientReply.Ok(jsonValue(bCfg.text("endpoint") + "/" + extId)) }
+            }
+            if typeId == "iam-user" && outputKey == "arn" {
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(jsonValue(gRes.get("resource").get("fields").text("arn")))
+            }
+            if typeId == "access-key" && outputKey == "accessKeyId" {
+                return ClientReply.Ok(jsonValue(splitChild(extId).text("key")))
+            }
+            if typeId == "sub-account" && (outputKey == SUB_ACCESS || outputKey == SUB_SECRET) {
+                kept := readKept(secretsSvc, resourceId, outputKey)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+                return ClientReply.Err("Only sub-accounts created (or whose keys were reset) from Infrawrench have stored keys.", 0)
+            }
+            return ClientReply.Err("Wasabi plugin: unknown output " + outputKey + " on " + typeId, 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderWasabiDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderWasabiSidebar(resource),
+        verifyCredentials: () => {
+            var checks: Json[] = []
+            addProbe := (capId: string, res: Json, perms: Json[]) => {
+                if res.flag("ok") {
+                    checks.push(Json { capabilityId: capId, status: "ok" })
+                } else {
+                    st := res.num("status")
+                    if st == 401 || st == 403 {
+                        checks.push(Json { capabilityId: capId, status: "missing", missingPermissions: perms })
+                    } else {
+                        checks.push(Json { capabilityId: capId, status: "unknown", message: res.text("error") })
+                    }
+                }
+            }
+            addProbe("resources", s3ListBuckets(baseS3, http), [
+                Json { id: "s3:ListAllMyBuckets", label: "List buckets" }
+            ])
+            addProbe("iam", iamListUsers(iamCfg, http), [
+                Json { id: "iam:ListUsers", label: "List IAM users" }
+            ])
+            addProbe("costs", statsPaged(ctx, "/v1/standalone/utilizations", Json { latest: true }, 1000, false, http), [
+                Json { id: "billing", label: "Root key or billing permissions" }
+            ])
+            if wacKey != "" {
+                addProbe("sub-accounts", wacFetch(ctx, "/v1/accounts", "GET", Json {}, jsonValue(null), http), [
+                    Json { id: "wac", label: "Wasabi Account Control API key" }
+                ])
+            }
+            return ClientReply.Ok(Json { checks })
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            if typeId == "bucket" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Bucket name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "my-backups",
+                            description: "Globally unique. Lowercase letters, digits, dots and hyphens."
+                        },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            defaultValue: "us-east-1",
+                            regions: wasabiRegionOptions()
+                        },
+                        Json {
+                            key: "versioning",
+                            label: "Versioning",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "off",
+                            options: [
+                                Json { id: "off", label: "Off" },
+                                Json { id: "Enabled", label: "Enabled", description: "Keeps every version; can only be suspended later" }
+                            ]
+                        },
+                        Json {
+                            key: "objectLock",
+                            label: "Object Lock",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "off",
+                            options: [
+                                Json { id: "off", label: "Off" },
+                                Json { id: "on", label: "Enabled", description: "Turns versioning on; cannot be turned off" }
+                            ]
+                        },
+                        Json {
+                            key: "retentionMode",
+                            label: "Default retention",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "none",
+                            showWhen: Json { fieldKey: "objectLock", fieldValue: "on" },
+                            options: [
+                                Json { id: "none", label: "None" },
+                                Json { id: "GOVERNANCE", label: "Governance" },
+                                Json { id: "COMPLIANCE", label: "Compliance", description: "Nobody can shorten or remove it" }
+                            ]
+                        },
+                        Json {
+                            key: "retentionDays",
+                            label: "Retention period (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "30",
+                            minValue: 1,
+                            showWhen: Json {
+                                allOf: [
+                                    Json { fieldKey: "objectLock", fieldValue: "on" },
+                                    Json { fieldKey: "retentionMode", fieldValuesNot: ["none"] }
+                                ]
+                            }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "lifecycle-rule" || typeId == "cors-rule" {
+                var fields: Json[] = []
+                if parentStr == "" {
+                    bRes := s3ListBuckets(baseS3, http)
+                    if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                    var bOpts: Json[] = []
+                    for b in bRes.rows("buckets") {
+                        bOpts.push(Json { id: b.text("name"), label: b.text("name") })
+                    }
+                    fields.push(Json {
+                        key: "bucket",
+                        label: "Bucket",
+                        kind: "select",
+                        required: true,
+                        options: bOpts
+                    })
+                }
+                if typeId == "lifecycle-rule" {
+                    fields.push(Json { key: "ruleId", label: "Rule ID", kind: "text", required: true, placeholder: "expire-logs" })
+                    fields.push(Json { key: "prefix", label: "Prefix", kind: "text", required: false, placeholder: "logs/", description: "Leave empty for every object." })
+                    fields.push(Json { key: "expirationDays", label: "Expire objects after (days)", kind: "number", required: false, minValue: 1 })
+                    fields.push(Json { key: "noncurrentDays", label: "Expire previous versions after (days)", kind: "number", required: false, minValue: 1 })
+                    fields.push(Json { key: "abortMultipartDays", label: "Abort incomplete uploads after (days)", kind: "number", required: false, minValue: 1 })
+                } else {
+                    fields.push(Json { key: "ruleId", label: "Rule ID", kind: "text", required: true, placeholder: "allow-app" })
+                    fields.push(Json { key: "allowedOrigins", label: "Allowed origins", kind: "string-list", required: true, placeholder: "https://app.example.com" })
+                    fields.push(Json {
+                        key: "allowedMethods",
+                        label: "Allowed methods",
+                        kind: "policy-picker",
+                        required: true,
+                        policies: [
+                            Json { id: "GET", label: "GET" },
+                            Json { id: "PUT", label: "PUT" },
+                            Json { id: "POST", label: "POST" },
+                            Json { id: "DELETE", label: "DELETE" },
+                            Json { id: "HEAD", label: "HEAD" }
+                        ]
+                    })
+                    fields.push(Json { key: "allowedHeaders", label: "Allowed headers", kind: "string-list", required: false, placeholder: "*" })
+                    fields.push(Json { key: "exposeHeaders", label: "Exposed headers", kind: "string-list", required: false, placeholder: "ETag" })
+                    fields.push(Json { key: "maxAgeSeconds", label: "Preflight cache (seconds)", kind: "number", required: false, defaultValue: "3600", minValue: 0 })
+                }
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "iam-user" {
+                pRes := iamListPolicies(iamCfg, http)
+                var polItems: Json[] = []
+                if pRes.flag("ok") {
+                    for p in pRes.rows("policies") {
+                        if !p.flag("isAttachable") { continue }
+                        arn := p.text("arn")
+                        cat := contains(arn, ":aws:policy/") || !testPattern(":[0-9]+:policy/", "", arn) ? "Wasabi managed" : "Customer managed"
+                        var item = Json {
+                            id: arn,
+                            label: p.text("policyName"),
+                            category: cat
+                        }
+                        if p.text("description") != "" {
+                            item = item.set("description", jsonValue(p.text("description")))
+                        }
+                        polItems.push(item)
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "userName", label: "User name", kind: "text", required: true, placeholder: "backup-agent" },
+                        Json { key: "policies", label: "Policies", kind: "policy-picker", required: false, policies: polItems }
+                    ]
+                })
+            }
+
+            if typeId == "sub-account" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "acctName", label: "Root user email", kind: "text", required: true, placeholder: "customer@example.com" },
+                        Json { key: "password", label: "Initial password", kind: "password", required: true },
+                        Json {
+                            key: "isTrial",
+                            label: "Account type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "Paid" },
+                                Json { id: "true", label: "Trial" }
+                            ]
+                        },
+                        Json { key: "numTrialDays", label: "Trial length (days)", kind: "number", required: false, showWhen: Json { fieldKey: "isTrial", fieldValue: "true" } },
+                        Json { key: "quotaGb", label: "Trial quota (GB)", kind: "number", required: false, showWhen: Json { fieldKey: "isTrial", fieldValue: "true" } },
+                        Json {
+                            key: "enableFtp",
+                            label: "FTP/FTPS access",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "Disabled" },
+                                Json { id: "true", label: "Enabled" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Ok(Json { fields: [] })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            parentBucket := parentStr != "" ? externalIdOf(parentStr) : ""
+
+            if typeId == "bucket" {
+                name := trim(fields.text("name"))
+                invalid := validateBucketName(name)
+                if invalid != "" { return ClientReply.Err(invalid, 0) }
+                region := fields.text("region") != "" ? fields.text("region") : "us-east-1"
+                bCfg := s3WithRegion(baseS3, region, endpointFor(region))
+                lock := fields.text("objectLock") == "on"
+                cRes := s3CreateBucket(bCfg, name, region, lock, http)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                regionCache.put(name, region)
+                if !lock && fields.text("versioning") == "Enabled" {
+                    vRes := s3PutVersioning(bCfg, name, "Enabled", http)
+                    if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                }
+                mode := fields.text("retentionMode")
+                dRes := parseDays(fields.text("retentionDays"))
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                if lock && mode != "" && mode != "none" && dRes.flag("hasValue") {
+                    lRes := s3PutObjectLock(bCfg, name, mode, dRes.num("value"), true, http)
+                    if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+                }
+                instRes := bucketInstance(accountId, Json { name, creationDate: isoFromMillis(now()) }, [])
+                if !instRes.flag("ok") { return ClientReply.Err(instRes.text("error"), 0) }
+                return ClientReply.Ok(instRes.get("resource"))
+            }
+
+            if typeId == "lifecycle-rule" {
+                bucket := fields.text("bucket") != "" ? fields.text("bucket") : parentBucket
+                ruleRes := lifecycleFromFields(fields)
+                if !ruleRes.flag("ok") { return ClientReply.Err(ruleRes.text("error"), 0) }
+                rule := ruleRes.get("rule")
+                s3Res := s3For(bucket)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                existingRes := s3GetLifecycle(bCfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var rules: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") == rule.text("id") {
+                        return ClientReply.Err("A lifecycle rule " + rule.text("id") + " already exists on " + bucket + ".", 0)
+                    }
+                    rules.push(r)
+                }
+                rules.push(rule)
+                putRes := s3PutLifecycle(bCfg, bucket, rules, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(lifecycleInstance(accountId, bucket, rule))
+            }
+
+            if typeId == "cors-rule" {
+                bucket := fields.text("bucket") != "" ? fields.text("bucket") : parentBucket
+                ruleRes := corsFromFields(fields)
+                if !ruleRes.flag("ok") { return ClientReply.Err(ruleRes.text("error"), 0) }
+                rule := ruleRes.get("rule")
+                s3Res := s3For(bucket)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                existingRes := s3GetCors(bCfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var rules: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") == rule.text("id") {
+                        return ClientReply.Err("A CORS rule " + rule.text("id") + " already exists on " + bucket + ".", 0)
+                    }
+                    rules.push(r)
+                }
+                rules.push(rule)
+                putRes := s3PutCors(bCfg, bucket, rules, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(corsInstance(accountId, bucket, rule))
+            }
+
+            if typeId == "iam-user" {
+                userName := trim(fields.text("userName"))
+                if !testPattern("^[A-Za-z0-9_+=,.@-]{1,64}$", "", userName) {
+                    return ClientReply.Err("User names are up to 64 letters, digits and +=,.@_- characters.", 0)
+                }
+                cRes := iamCreateUser(iamCfg, userName, http)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                for arn in parsePicked(fields.text("policies")) {
+                    aRes := iamAttachPolicy(iamCfg, userName, arn, http)
+                    if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                }
+                gRes := getResourceImpl("iam-user", accountId + ":iam-user:" + userName, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "sub-account" {
+                var body = Json {
+                    AcctName: trim(fields.text("acctName")),
+                    Password: fields.text("password"),
+                    IsTrial: fields.text("isTrial") == "true",
+                    EnableFTP: fields.text("enableFtp") == "true"
+                }
+                if fields.text("numTrialDays") != "" {
+                    body = body.set("NumTrialDays", jsonValue(parseNumber(fields.text("numTrialDays"))))
+                }
+                if fields.text("quotaGb") != "" {
+                    body = body.set("QuotaGB", jsonValue(parseNumber(fields.text("quotaGb"))))
+                }
+                cRes := wacFetch(ctx, "/v1/accounts", "PUT", Json {}, body, http)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                created := cRes.get("body")
+                resource := subAccountInstance(accountId, created)
+                kept := storeSubKeys(resource.text("id"), created)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                return ClientReply.Ok(resource)
+            }
+
+            return ClientReply.Err("Wasabi plugin: cannot create " + typeId, 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+
+            if typeId == "bucket" {
+                s3Res := s3For(extId)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                ver := fields.text("versioning")
+                if ver == "Enabled" || ver == "Suspended" {
+                    vRes := s3PutVersioning(bCfg, extId, ver, http)
+                    if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                } else if ver == "Unversioned" {
+                    return ClientReply.Err("Versioning cannot be turned off once enabled; suspend it instead.", 0)
+                }
+                if fields.get("retentionMode").exists() || fields.get("retentionDays").exists() {
+                    lockRes := s3GetObjectLock(bCfg, extId, http)
+                    if !lockRes.flag("ok") { return ClientReply.Err(lockRes.text("error"), lockRes.num("status")) }
+                    lock := lockRes.get("lock")
+                    if !lock.flag("enabled") {
+                        return ClientReply.Err("Default retention needs a bucket created with Object Lock.", 0)
+                    }
+                    var mode = fields.get("retentionMode").exists() ? fields.text("retentionMode") : lock.text("mode")
+                    if mode == "" { mode = "none" }
+                    dRes := parseDays(fields.text("retentionDays"))
+                    if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                    var retDays = 0
+                    var hasDays = false
+                    if dRes.flag("hasValue") {
+                        retDays = dRes.num("value")
+                        hasDays = true
+                    } else if lock.get("days").kind() == "number" {
+                        retDays = lock.num("days")
+                        hasDays = true
+                    } else if lock.get("years").kind() == "number" && lock.num("years") > 0 {
+                        retDays = lock.num("years") * 365
+                        hasDays = true
+                    }
+                    if mode == "none" {
+                        pRes := s3PutObjectLock(bCfg, extId, "", 0, false, http)
+                        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    } else {
+                        finalDays := hasDays ? retDays : 1
+                        pRes := s3PutObjectLock(bCfg, extId, mode, finalDays, true, http)
+                        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    }
+                }
+                if fields.get("tags").exists() {
+                    parsedTags := parseTagString(fields.text("tags"))
+                    if !parsedTags.flag("ok") { return ClientReply.Err(parsedTags.text("error"), 0) }
+                    tRes := s3PutTags(bCfg, extId, parsedTags.get("tags"), http)
+                    if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                }
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "lifecycle-rule" {
+                sp := splitChild(extId)
+                bucket := sp.text("parent")
+                key := sp.text("key")
+                s3Res := s3For(bucket)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                existingRes := s3GetLifecycle(bCfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                rules := existingRes.rows("rules")
+                var foundIdx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("id") == key {
+                        foundIdx = i
+                        break
+                    }
+                    i = i + 1
+                }
+                if foundIdx < 0 { return ClientReply.Err("That lifecycle rule no longer exists.", 0) }
+                cur := rules[foundIdx]
+                var merged = Json {
+                    ruleId: cur.text("id"),
+                    prefix: cur.text("prefix"),
+                    enabled: cur.flag("enabled") ? "true" : "false",
+                    expirationDays: cur.get("expirationDays").kind() == "number" ? cur.get("expirationDays").asText() : "",
+                    noncurrentDays: cur.get("noncurrentDays").kind() == "number" ? cur.get("noncurrentDays").asText() : "",
+                    abortMultipartDays: cur.get("abortMultipartDays").kind() == "number" ? cur.get("abortMultipartDays").asText() : ""
+                }
+                for k in fields.keys() { merged = merged.set(k, fields.get(k)) }
+                nextRes := lifecycleFromFields(merged)
+                if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), 0) }
+                var nextRule = nextRes.get("rule")
+                if cur.flag("expiredDeleteMarker") && !nextRule.get("expirationDays").present() {
+                    nextRule = nextRule.set("expiredDeleteMarker", jsonValue(true))
+                }
+                var updated: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    updated.push(j == foundIdx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                putRes := s3PutLifecycle(bCfg, bucket, updated, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(lifecycleInstance(accountId, bucket, nextRule))
+            }
+
+            if typeId == "cors-rule" {
+                sp := splitChild(extId)
+                bucket := sp.text("parent")
+                key := sp.text("key")
+                s3Res := s3For(bucket)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                existingRes := s3GetCors(bCfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                rules := existingRes.rows("rules")
+                var foundIdx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("id") == key {
+                        foundIdx = i
+                        break
+                    }
+                    i = i + 1
+                }
+                if foundIdx < 0 { return ClientReply.Err("That CORS rule no longer exists.", 0) }
+                cur := rules[foundIdx]
+                var curOrigins: string[] = []
+                for o in cur.rows("allowedOrigins") { curOrigins.push(o.asText()) }
+                var curMethods: string[] = []
+                for m in cur.rows("allowedMethods") { curMethods.push(m.asText()) }
+                var curHeaders: string[] = []
+                for h in cur.rows("allowedHeaders") { curHeaders.push(h.asText()) }
+                var curExpose: string[] = []
+                for e in cur.rows("exposeHeaders") { curExpose.push(e.asText()) }
+                var merged = Json {
+                    ruleId: cur.text("id"),
+                    allowedOrigins: join(curOrigins, ","),
+                    allowedMethods: join(curMethods, ","),
+                    allowedHeaders: join(curHeaders, ","),
+                    exposeHeaders: join(curExpose, ","),
+                    maxAgeSeconds: cur.get("maxAgeSeconds").kind() == "number" ? cur.get("maxAgeSeconds").asText() : ""
+                }
+                for k in fields.keys() { merged = merged.set(k, fields.get(k)) }
+                nextRes := corsFromFields(merged)
+                if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), 0) }
+                nextRule := nextRes.get("rule")
+                var updated: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    updated.push(j == foundIdx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                putRes := s3PutCors(bCfg, bucket, updated, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(corsInstance(accountId, bucket, nextRule))
+            }
+
+            if typeId == "iam-user" {
+                if fields.get("policies").exists() {
+                    want := splitList(fields.text("policies"))
+                    haveRes := iamAttachedPolicies(iamCfg, extId, http)
+                    if !haveRes.flag("ok") { return ClientReply.Err(haveRes.text("error"), haveRes.num("status")) }
+                    haveArns := dict<bool>()
+                    for p in haveRes.rows("policies") {
+                        arn := p.text("arn")
+                        haveArns.put(arn, true)
+                        if !includes(want, arn) {
+                            dRes := iamDetachPolicy(iamCfg, extId, arn, http)
+                            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                        }
+                    }
+                    for arn in want {
+                        if !haveArns.has(arn) {
+                            aRes := iamAttachPolicy(iamCfg, extId, arn, http)
+                            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                        }
+                    }
+                }
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "sub-account" {
+                var body = Json {}
+                if fields.get("quotaGb").exists() {
+                    body = body.set("QuotaGB", jsonValue(parseNumber(fields.text("quotaGb"))))
+                }
+                inact := parseOptBool(fields, "inactive")
+                if inact.flag("present") { body = body.set("Inactive", jsonValue(inact.flag("value"))) }
+                ftp := parseOptBool(fields, "enableFtp")
+                if ftp.flag("present") { body = body.set("EnableFTP", jsonValue(ftp.flag("value"))) }
+                del := parseOptBool(fields, "allowAccountDelete")
+                if del.flag("present") { body = body.set("AllowAccountDelete", jsonValue(del.flag("value"))) }
+                uRes := wacFetch(ctx, "/v1/accounts/" + encodeUrlComponent(extId), "POST", Json {}, body, http)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            return ClientReply.Err("Wasabi plugin: " + typeId + " cannot be edited", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+
+            if typeId == "bucket" {
+                s3Res := s3For(extId)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                dRes := s3DeleteBucket(s3Res.get("cfg"), extId, http)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                regionCache.remove(extId)
+                return ClientReply.Void
+            }
+            if typeId == "lifecycle-rule" {
+                sp := splitChild(extId)
+                bucket := sp.text("parent")
+                key := sp.text("key")
+                s3Res := s3For(bucket)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                existingRes := s3GetLifecycle(bCfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var kept: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") != key { kept.push(r) }
+                }
+                putRes := s3PutLifecycle(bCfg, bucket, kept, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "cors-rule" {
+                sp := splitChild(extId)
+                bucket := sp.text("parent")
+                key := sp.text("key")
+                s3Res := s3For(bucket)
+                if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+                bCfg := s3Res.get("cfg")
+                existingRes := s3GetCors(bCfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var kept: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") != key { kept.push(r) }
+                }
+                putRes := s3PutCors(bCfg, bucket, kept, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "iam-user" {
+                dRes := iamDeleteUser(iamCfg, extId, http)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "access-key" {
+                sp := splitChild(extId)
+                dRes := iamDeleteAccessKey(iamCfg, sp.text("parent"), sp.text("key"), http)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "sub-account" {
+                dRes := wacFetch(ctx, "/v1/accounts/" + encodeUrlComponent(extId), "DELETE", Json {}, jsonValue(null), http)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Wasabi plugin: " + typeId + " cannot be deleted", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            resourceId := resource.text("id")
+            extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+
+            if typeId == "access-key" && (actionId == "activate" || actionId == "deactivate") {
+                sp := splitChild(extId)
+                newStatus := actionId == "activate" ? "Active" : "Inactive"
+                uRes := iamUpdateAccessKey(iamCfg, sp.text("parent"), sp.text("key"), newStatus, http)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "sub-account" && actionId == "convert-to-paid" {
+                uRes := wacFetch(ctx, "/v1/accounts/" + encodeUrlComponent(extId), "POST", Json {}, Json { ConvertToPaid: true }, http)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "sub-account" && actionId == "reset-access-keys" {
+                uRes := wacFetch(ctx, "/v1/accounts/" + encodeUrlComponent(extId), "POST", Json {}, Json { ResetAccessKeys: true }, http)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                kept := storeSubKeys(resourceId, uRes.get("body"))
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Wasabi plugin: unknown action " + actionId + " on " + typeId, 0)
+        },
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.present() && prefix.kind() == "string" ? prefix.asText() : ""
+            s3Res := s3For(bucket)
+            if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+            pageRes := s3ListObjects(s3Res.get("cfg"), bucket, prefixStr, "/", 50, true, http)
+            if !pageRes.flag("ok") { return ClientReply.Err(pageRes.text("error"), pageRes.num("status")) }
+            var out: Json[] = []
+            for fItem in pageRes.rows("folders") {
+                k := fItem.asText()
+                stripped := substring(k, len(prefixStr), len(k))
+                name := endsWith(stripped, "/") ? substring(stripped, 0, len(stripped) - 1) : stripped
+                out.push(Json {
+                    key: k,
+                    name,
+                    size: 0,
+                    lastModified: "",
+                    isDirectory: true
+                })
+            }
+            for o in pageRes.rows("objects") {
+                k := o.text("key")
+                if k == prefixStr { continue }
+                out.push(Json {
+                    key: k,
+                    name: substring(k, len(prefixStr), len(k)),
+                    size: o.num("size"),
+                    lastModified: o.text("lastModified"),
+                    isDirectory: false
+                })
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("range").kind() == "object" ? opts.get("range") : opts
+            fromDate := costRange.text("fromDate")
+            toDate := costRange.text("toDate")
+            recRes := statsPaged(ctx, "/v1/standalone/utilizations/bucket", Json { "from": fromDate, to: toDate }, 1000, false, http)
+            if !recRes.flag("ok") {
+                st := recRes.num("status")
+                if st == 401 || st == 403 {
+                    return ClientReply.Err("The Wasabi Stats API needs the account's root access key, or a sub-user key whose policy grants billing access. Swap in such a key to see costs.", st)
+                }
+                return ClientReply.Err(recRes.text("error"), st)
+            }
+            var names: string[] = []
+            bRes := s3ListBuckets(baseS3, http)
+            if bRes.flag("ok") {
+                for b in bRes.rows("buckets") { names.push(b.text("name")) }
+            }
+            var filtered: Json[] = []
+            for row in costRows(recRes.rows("records"), names) {
+                d := row.text("date")
+                if d >= fromDate && d <= toDate {
+                    filtered.push(row)
+                }
+            }
+            return ClientReply.Ok(jsonValue(filtered))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+            q := Json {
+                "from": substring(isoFromMillis(startMs), 0, 10),
+                to: substring(isoFromMillis(endMs), 0, 10)
+            }
+            extId := externalIdOf(resourceId)
+
+            if resourceTypeId == "account" {
+                res := statsPaged(ctx, "/v1/standalone/utilizations", q, 200, true, http)
+                if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Ok(jsonValue(utilizationSeries(res.rows("records"))))
+            }
+            if resourceTypeId == "bucket" {
+                res := statsPaged(ctx, "/v1/standalone/utilizations/bucket", q, 200, true, http)
+                if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+                var matched: Json[] = []
+                for u in res.rows("records") {
+                    if bucketMatches(u.text("Bucket"), extId) { matched.push(u) }
+                }
+                return ClientReply.Ok(jsonValue(utilizationSeries(matched)))
+            }
+            if resourceTypeId == "sub-account" {
+                res := wacFetch(ctx, "/v1/accounts/" + encodeUrlComponent(extId) + "/utilizations", "GET", q, jsonValue(null), http)
+                if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Ok(jsonValue(utilizationSeries(res.get("body").list())))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        capabilities
+    }
+}

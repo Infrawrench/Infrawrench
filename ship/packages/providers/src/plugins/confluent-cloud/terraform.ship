@@ -1,0 +1,160 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { includes } from "std/collections"
+import {
+    fieldString, fieldNumber, tfStr, tfNum, tfRef, tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func envBlock(fields: Json) Json {
+    env := fieldString(fields, "environmentId")
+    if env == "" { return Json {} }
+    return tfBlock(Json { id: tfStr(env) })
+}
+
+func mapCluster(resource: Json) Json {
+    fields := resource.get("fields")
+    envId := fieldString(fields, "environmentId")
+    cType := toLower(fieldString(fields, "clusterType"))
+    cloud := fieldString(fields, "cloud")
+    region := fieldString(fields, "region")
+    availability := fieldString(fields, "availability")
+    if envId == "" || cType == "" || cloud == "" || region == "" || availability == "" {
+        return Json {}
+    }
+    displayName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    var attributes = Json {
+        display_name: tfStr(displayName),
+        availability: tfStr(availability),
+        cloud: tfStr(cloud),
+        region: tfStr(region),
+        environment: envBlock(fields)
+    }
+    if cType == "dedicated" {
+        cku := fieldNumber(fields, "cku")
+        if cku.kind() != "number" { return Json {} }
+        attributes = attributes.set("dedicated", tfBlock(Json { cku: tfNum(cku.asNum()) }))
+    } else if includes(["basic", "standard", "enterprise", "freight"], cType) {
+        maxEcku := fieldNumber(fields, "maxEcku")
+        if maxEcku.kind() == "number" {
+            attributes = attributes.set(cType, tfBlock(Json { max_ecku: tfNum(maxEcku.asNum()) }))
+        } else {
+            attributes = attributes.set(cType, tfBlock(Json {}))
+        }
+    } else {
+        return Json {}
+    }
+    network := fieldString(fields, "networkId")
+    if network != "" {
+        attributes = attributes.set("network", tfBlock(Json { id: tfStr(network) }))
+    }
+    clusterId := fieldString(fields, "clusterId") != "" ? fieldString(fields, "clusterId") : resource.text("externalId")
+    return Json {
+        resource: Json {
+            "type": "confluent_kafka_cluster",
+            name: resource.text("displayName"),
+            attributes,
+            importId: envId + "/" + clusterId,
+            comments: [
+                "Dedicated zone placement and BYOK settings are not carried over.",
+                "Import first and review `terraform plan` before applying."
+            ]
+        }
+    }
+}
+
+export func mapConfluentTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "environment" {
+        displayName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json { display_name: tfStr(displayName) }
+        pkg := fieldString(fields, "streamGovernance")
+        if pkg != "" {
+            attributes = attributes.set("stream_governance", tfBlock(Json { "package": tfStr(pkg) }))
+        }
+        importId := fieldString(fields, "environmentId") != "" ? fieldString(fields, "environmentId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "confluent_environment",
+                name: resource.text("displayName"),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if rtId == "kafka-cluster" {
+        mapped := mapCluster(resource)
+        if !mapped.get("resource").exists() { return jsonValue(null) }
+        return mapped
+    }
+
+    if rtId == "flink-compute-pool" {
+        envId := fieldString(fields, "environmentId")
+        maxCfu := fieldNumber(fields, "maxCfu")
+        cloud := fieldString(fields, "cloud")
+        region := fieldString(fields, "region")
+        if envId == "" || maxCfu.kind() != "number" || cloud == "" || region == "" {
+            return jsonValue(null)
+        }
+        displayName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        poolId := fieldString(fields, "poolId") != "" ? fieldString(fields, "poolId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "confluent_flink_compute_pool",
+                name: resource.text("displayName"),
+                attributes: Json {
+                    display_name: tfStr(displayName),
+                    cloud: tfStr(cloud),
+                    region: tfStr(region),
+                    max_cfu: tfNum(maxCfu.asNum()),
+                    environment: envBlock(fields)
+                },
+                importId: envId + "/" + poolId
+            }
+        }
+    }
+
+    if rtId == "service-account" {
+        displayName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json { display_name: tfStr(displayName) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        importId := fieldString(fields, "serviceAccountId") != "" ? fieldString(fields, "serviceAccountId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "confluent_service_account",
+                name: resource.text("displayName"),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func confluentTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "confluent",
+            source: "confluentinc/confluent",
+            version: "~> 2.0"
+        },
+        providerConfig: Json {
+            cloud_api_key: tfRef("var.confluent_cloud_api_key"),
+            cloud_api_secret: tfRef("var.confluent_cloud_api_secret")
+        },
+        variables: [
+            Json { name: "confluent_cloud_api_key", description: "Confluent Cloud API key", sensitive: true },
+            Json { name: "confluent_cloud_api_secret", description: "Confluent Cloud API secret", sensitive: true }
+        ],
+        supportedResourceTypeIds: [
+            "environment",
+            "kafka-cluster",
+            "flink-compute-pool",
+            "service-account"
+        ]
+    }
+}

@@ -1,0 +1,1909 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, replace, startsWith, endsWith, contains,
+    indexOf, substring, len, toLower
+} from "std/str"
+import { round, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { randomBytesHex } from "std/crypto"
+import { findMatches } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    listTruncatedError,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    crdbGet,
+    crdbPost,
+    crdbPatch,
+    crdbPut,
+    crdbDelete,
+    crdbGetAll,
+    crdbVendor,
+    namesNextPage
+} from "./api"
+import { invoicesToCostRows } from "./cost_data"
+import { getCrdbCreateConfig } from "./create_config"
+import { verifyCockroachCredentials } from "./preflight"
+import { renderCrdbDetail, renderCrdbSidebarItem } from "./render"
+
+export func passwordField() string {
+    return "password"
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string,
+    createdAt: string
+) Json {
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.present() && v.kind() != "null" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "cockroachdb-cloud",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+func optBool(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true")
+}
+
+func optNum(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return Json { ok: true, has: false } }
+    if val.kind() == "number" {
+        n := val.asNum()
+        if !finite(n) {
+            return Json { ok: false, error: "CockroachDB Cloud plugin: \"" + val.asText() + "\" is not a number." }
+        }
+        return Json { ok: true, has: true, value: n }
+    }
+    raw := val.asText()
+    if trim(raw) == "" { return Json { ok: true, has: false } }
+    parsed := parseNumber(trim(raw))
+    if !finite(parsed) {
+        return Json { ok: false, error: "CockroachDB Cloud plugin: \"" + raw + "\" is not a number." }
+    }
+    return Json { ok: true, has: true, value: parsed }
+}
+
+func requiredText(fields: Json, key: string, what: string) Json {
+    s := trim(fields.text(key))
+    if s == "" {
+        return Json { ok: false, error: "CockroachDB Cloud plugin: " + what + " is required." }
+    }
+    return Json { ok: true, value: s }
+}
+
+export func listValue(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.exists() && parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    normalized := replace(t, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+export func durationHours(d: string) Json {
+    t := trim(d)
+    if t == "" { return jsonValue(null) }
+    matches := findMatches("^(-?\\d+(?:\\.\\d+)?)s$", "", t).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 2 { return jsonValue(null) }
+    secs := parseNumber(parts[1].asText())
+    if !finite(secs) { return jsonValue(null) }
+    return jsonValue(secs / 3600)
+}
+
+export func hoursDuration(h: number) string {
+    return "" + round(h * 3600) + "s"
+}
+
+func hexNibble(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx >= 0 ? idx : 0
+}
+
+func randomPassword() string {
+    alphabet := "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    alphaLen := len(alphabet)
+    hex := randomBytesHex(28)
+    var out = ""
+    var i = 0
+    for i < 56 {
+        b := hexNibble(substring(hex, i, i + 1)) * 16 + hexNibble(substring(hex, i + 1, i + 2))
+        pos := b % alphaLen
+        out = out + substring(alphabet, pos, pos + 1)
+        i = i + 2
+    }
+    return out
+}
+
+func splitPair(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx < 0 {
+        return Json { first: externalId, rest: "" }
+    }
+    return Json {
+        first: substring(externalId, 0, idx),
+        rest: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func parseCidr(cidr: string) Json {
+    parts := split(cidr, "/")
+    ip := parts.length > 0 ? parts[0] : ""
+    hasMask := parts.length > 1
+    mask := hasMask ? parseNumber(parts[1]) : 32
+    if ip == "" || !finite(mask) || floor(mask) != mask || mask < 0 || mask > 32 {
+        return Json {
+            ok: false,
+            error: "CockroachDB Cloud plugin: \"" + cidr + "\" is not an IPv4 CIDR."
+        }
+    }
+    return Json { ok: true, ip, mask }
+}
+
+export func portable(connectionString: string) string {
+    if !contains(connectionString, "?sslrootcert=") && !contains(connectionString, "&sslrootcert=") {
+        return connectionString
+    }
+    var out = connectionString
+    matches := findMatches("([?&])sslrootcert=[^&]*&?", "", out).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length >= 2 {
+            out = replace(out, parts[0].asText(), parts[1].asText())
+        }
+    }
+    out = replace(out, "sslmode=verify-full", "sslmode=require")
+    if endsWith(out, "?") || endsWith(out, "&") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func withPassword(template: string, user: string, password: string) string {
+    pw := encodeUrlComponent(password)
+    u := encodeUrlComponent(user)
+    schemeIdx := indexOf(template, "://")
+    if schemeIdx < 0 { return template }
+    prefix := substring(template, 0, schemeIdx + 3)
+    rest := substring(template, schemeIdx + 3, len(template))
+    if contains(template, u + "@") || contains(template, user + "@") {
+        atIdx := indexOf(rest, "@")
+        if atIdx >= 0 {
+            authPart := substring(rest, 0, atIdx)
+            if authPart == u || startsWith(authPart, u + ":") || authPart == user || startsWith(authPart, user + ":") {
+                return prefix + u + ":" + pw + substring(rest, atIdx, len(rest))
+            }
+        }
+    }
+    return prefix + u + ":" + pw + "@" + rest
+}
+
+export func folderResource(fo: Json, accountId: string) Json {
+    var pathParts: string[] = []
+    for p in fo.rows("path") {
+        n := p.text("name")
+        if n != "" { pathParts.push(n) }
+    }
+    name := fo.text("name")
+    if name != "" { pathParts.push(name) }
+    return makeInstance(
+        accountId,
+        "crdb-folder",
+        fo.text("resource_id"),
+        name,
+        Json {
+            name,
+            parentId: fo.text("parent_id"),
+            path: join(pathParts, " / ")
+        },
+        "",
+        "",
+        ""
+    )
+}
+
+export func allowlistResource(clusterId: string, entry: Json, accountId: string) Json {
+    cidr := entry.text("cidr_ip") + "/" + entry.num("cidr_mask")
+    name := entry.text("name")
+    display := name != "" ? name + " (" + cidr + ")" : cidr
+    return makeInstance(
+        accountId,
+        "crdb-allowlist-entry",
+        clusterId + "/" + cidr,
+        display,
+        Json {
+            cidr,
+            clusterId,
+            name,
+            sql: entry.flag("sql"),
+            ui: entry.flag("ui")
+        },
+        "crdb-cluster",
+        clusterId,
+        ""
+    )
+}
+
+export func serviceAccountResource(sa: Json, accountId: string) Json {
+    var roleLabels: string[] = []
+    var isOrgAdmin = false
+    for r in sa.rows("roles") {
+        rName := r.text("name")
+        resType := r.get("resource").text("type")
+        if resType != "" && resType != "ORGANIZATION" {
+            roleLabels.push(rName + " (" + toLower(resType) + ")")
+        } else {
+            roleLabels.push(rName)
+        }
+        if rName == "ORG_ADMIN" || (rName == "CLUSTER_ADMIN" && resType == "ORGANIZATION") {
+            isOrgAdmin = true
+        }
+    }
+    return makeInstance(
+        accountId,
+        "crdb-service-account",
+        sa.text("id"),
+        sa.text("name"),
+        Json {
+            name: sa.text("name"),
+            description: sa.text("description"),
+            roles: join(roleLabels, ", "),
+            orgAdmin: isOrgAdmin,
+            creator: sa.text("creator_name"),
+            createdAt: sa.text("created_at")
+        },
+        "",
+        "",
+        sa.text("created_at")
+    )
+}
+
+func metricExportResource(c: Json, kind: string, res: Json, targetText: string, accountId: string) Json {
+    if res.kind() != "object" { return jsonValue(null) }
+    status := res.text("status")
+    if status == "" || status == "NOT_DEPLOYED" { return jsonValue(null) }
+    cid := c.text("id")
+    return makeInstance(
+        accountId,
+        "crdb-metric-export",
+        cid + "/" + kind,
+        c.text("name") + " metrics → " + kind,
+        Json {
+            kind,
+            clusterId: cid,
+            status,
+            message: res.text("user_message"),
+            target: targetText
+        },
+        "crdb-cluster",
+        cid,
+        ""
+    )
+}
+
+func restoreResource(clusterId: string, r: Json, accountId: string) Json {
+    rType := r.text("type")
+    createdAt := r.text("created_at")
+    datePrefix := len(createdAt) >= 10 ? substring(createdAt, 0, 10) : createdAt
+    var objNames: string[] = []
+    for o in r.rows("objects") {
+        var segs: string[] = []
+        if o.text("database") != "" { segs.push(o.text("database")) }
+        if o.text("schema") != "" { segs.push(o.text("schema")) }
+        if o.text("table") != "" { segs.push(o.text("table")) }
+        if segs.length > 0 { objNames.push(join(segs, ".")) }
+    }
+    var fields = Json {
+        clusterId,
+        "type": rType,
+        status: r.text("status"),
+        backupId: r.text("backup_id"),
+        backupEndTime: r.text("backup_end_time"),
+        sourceCluster: r.text("source_cluster_name"),
+        objects: join(objNames, ", "),
+        "error": r.text("client_error_message"),
+        createdAt,
+        completedAt: r.text("completed_at")
+    }
+    if r.get("completion_percent").kind() == "number" {
+        fields = fields.set("progressPercent", jsonValue(round(r.num("completion_percent") * 100)))
+    }
+    return makeInstance(
+        accountId,
+        "crdb-restore",
+        clusterId + "/" + r.text("id"),
+        rType + " restore " + datePrefix,
+        fields,
+        "crdb-cluster",
+        clusterId,
+        createdAt
+    )
+}
+
+func optStrNum(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" { return val }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    n := parseNumber(s)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+export func clusterResource(c: Json, accountId: string, extras: Json) Json {
+    cfg := c.get("config")
+    hasDedicated := cfg.get("dedicated").kind() == "object"
+    hasHost := cfg.get("host").kind() == "object"
+    hw := hasDedicated ? cfg.get("dedicated") : hasHost ? cfg.get("host") : jsonValue(null)
+    serverless := cfg.get("serverless")
+    limits := serverless.kind() == "object" ? serverless.get("usage_limits") : jsonValue(null)
+    regions := c.rows("regions")
+    var regionNames: string[] = []
+    for r in regions {
+        if r.text("name") != "" { regionNames.push(r.text("name")) }
+    }
+    firstRegion := regions.length > 0 ? regions[0] : Json {}
+    plan := c.text("plan") != "" ? c.text("plan") : c.text("edition")
+    sqlDns := c.text("sql_dns") != "" ? c.text("sql_dns") : firstRegion.text("sql_dns")
+    parentId := c.text("parent_id")
+    folderId := parentId != "" && parentId != "root" ? parentId : ""
+
+    var fields = Json {
+        name: c.text("name"),
+        plan,
+        cloudProvider: c.text("cloud_provider"),
+        region: firstRegion.text("name"),
+        regions: join(regionNames, ", "),
+        version: c.text("cockroach_version"),
+        state: c.text("state"),
+        operationStatus: c.text("operation_status"),
+        upgradeStatus: c.text("upgrade_status"),
+        sqlDns,
+        networkVisibility: c.text("network_visibility"),
+        egressPolicy: c.text("egress_traffic_policy"),
+        folderId,
+        createdAt: c.text("created_at")
+    }
+    if c.text("delete_protection") != "" {
+        fields = fields.set("deleteProtection", jsonValue(c.text("delete_protection") == "ENABLED"))
+    }
+    if hw.kind() == "object" {
+        if firstRegion.get("node_count").kind() == "number" {
+            fields = fields.set("nodeCount", firstRegion.get("node_count"))
+        }
+        if hw.get("num_virtual_cpus").kind() == "number" {
+            fields = fields.set("vcpus", hw.get("num_virtual_cpus"))
+        }
+        if hw.get("machine_type").kind() == "string" {
+            fields = fields.set("machineType", hw.get("machine_type"))
+        }
+        if hw.get("memory_gib").kind() == "number" {
+            fields = fields.set("memoryGib", hw.get("memory_gib"))
+        }
+        if hw.get("storage_gib").kind() == "number" {
+            fields = fields.set("storageGib", hw.get("storage_gib"))
+        }
+        if hw.get("disk_iops").kind() == "number" {
+            fields = fields.set("diskIops", hw.get("disk_iops"))
+        }
+    }
+    if limits.kind() == "object" {
+        pv := optStrNum(limits.get("provisioned_virtual_cpus"))
+        if pv.present() { fields = fields.set("provisionedVcpus", pv) }
+        ru := optStrNum(limits.get("request_unit_limit"))
+        if ru.present() { fields = fields.set("requestUnitLimit", ru) }
+        st := optStrNum(limits.get("storage_mib_limit"))
+        if st.present() { fields = fields.set("storageMibLimit", st) }
+    }
+    if serverless.kind() == "object" && serverless.get("upgrade_type").kind() == "string" {
+        fields = fields.set("upgradeType", serverless.get("upgrade_type"))
+    }
+
+    backups := extras.get("backups")
+    if backups.kind() == "object" {
+        if backups.get("enabled").kind() == "boolean" {
+            fields = fields.set("backupsEnabled", backups.get("enabled"))
+        }
+        if backups.get("frequency_minutes").present() {
+            fields = fields.set("backupFrequencyMinutes", jsonValue("" + backups.num("frequency_minutes")))
+        }
+        if backups.get("retention_days").present() {
+            fields = fields.set("backupRetentionDays", jsonValue("" + backups.num("retention_days")))
+        }
+    }
+    deferral := extras.get("deferral")
+    if deferral.kind() == "object" && deferral.get("deferral_policy").kind() == "string" {
+        fields = fields.set("deferralPolicy", deferral.get("deferral_policy"))
+    }
+    win := extras.get("window")
+    if win.kind() == "object" {
+        offH := durationHours(win.text("offset_duration"))
+        if offH.present() { fields = fields.set("maintenanceOffsetHours", offH) }
+        durH := durationHours(win.text("window_duration"))
+        if durH.present() { fields = fields.set("maintenanceDurationHours", durH) }
+    }
+    cmek := extras.get("cmek")
+    if cmek.kind() == "object" && cmek.get("status").kind() == "string" {
+        fields = fields.set("cmekStatus", cmek.get("status"))
+    }
+    allowlist := extras.get("allowlist")
+    if allowlist.kind() == "array" {
+        var isOpen = false
+        for e in allowlist.list() {
+            if e.num("cidr_mask") == 0 && e.flag("sql") {
+                isOpen = true
+            }
+        }
+        fields = fields.set("allowlistOpen", jsonValue(isOpen))
+    }
+
+    return makeInstance(accountId, "crdb-cluster", c.text("id"), c.text("name"), fields, "", "", c.text("created_at"))
+}
+
+func protectionStr(on: bool) string {
+    return on ? "ENABLED" : "DISABLED"
+}
+
+func planUpdate(current: Json, fields: Json) Json {
+    cfg := current.get("config")
+    hasDedicated := cfg.get("dedicated").kind() == "object"
+    hasHost := cfg.get("host").kind() == "object"
+    if hasDedicated || hasHost {
+        vcpusRes := optNum(fields, "vcpus")
+        if !vcpusRes.flag("ok") { return vcpusRes }
+        storageRes := optNum(fields, "storageGib")
+        if !storageRes.flag("ok") { return storageRes }
+        iopsRes := optNum(fields, "diskIops")
+        if !iopsRes.flag("ok") { return iopsRes }
+        nodesRes := optNum(fields, "nodeCount")
+        if !nodesRes.flag("ok") { return nodesRes }
+
+        var hardware = Json {}
+        if vcpusRes.flag("has") {
+            hardware = hardware.set("machine_spec", Json { num_virtual_cpus: vcpusRes.num("value") })
+        }
+        if storageRes.flag("has") {
+            hardware = hardware.set("storage_gib", jsonValue(storageRes.num("value")))
+        }
+        if iopsRes.flag("has") {
+            hardware = hardware.set("disk_iops", jsonValue(iopsRes.num("value")))
+        }
+
+        var spec = Json {}
+        if hardware.keys().length > 0 {
+            spec = spec.set("hardware", hardware)
+        }
+        if nodesRes.flag("has") {
+            var regionNodes = Json {}
+            for r in current.rows("regions") {
+                regionNodes = regionNodes.set(r.text("name"), jsonValue(nodesRes.num("value")))
+            }
+            spec = spec.set("region_nodes", regionNodes)
+        }
+        if spec.keys().length == 0 {
+            return Json { ok: true, body: Json {} }
+        }
+        if hasDedicated {
+            return Json { ok: true, body: Json { dedicated: spec } }
+        }
+        return Json { ok: true, body: Json { host: spec } }
+    }
+    if cfg.get("serverless").kind() == "object" {
+        provRes := optNum(fields, "provisionedVcpus")
+        if !provRes.flag("ok") { return provRes }
+        ruRes := optNum(fields, "requestUnitLimit")
+        if !ruRes.flag("ok") { return ruRes }
+        stRes := optNum(fields, "storageMibLimit")
+        if !stRes.flag("ok") { return stRes }
+
+        var limits = Json {}
+        if provRes.flag("has") {
+            limits = limits.set("provisioned_virtual_cpus", jsonValue("" + provRes.num("value")))
+        }
+        if ruRes.flag("has") {
+            limits = limits.set("request_unit_limit", jsonValue("" + ruRes.num("value")))
+        }
+        if stRes.flag("has") {
+            limits = limits.set("storage_mib_limit", jsonValue("" + stRes.num("value")))
+        }
+
+        var serverless = Json {}
+        if limits.keys().length > 0 {
+            serverless = serverless.set("usage_limits", limits)
+        }
+        if fields.text("upgradeType") != "" {
+            serverless = serverless.set("upgrade_type", jsonValue(fields.text("upgradeType")))
+        }
+        if serverless.keys().length > 0 {
+            return Json { ok: true, body: Json { serverless } }
+        }
+    }
+    return Json { ok: true, body: Json {} }
+}
+
+export func clusterCreateBody(fields: Json) Json {
+    plan := fields.text("plan") != "" ? fields.text("plan") : "BASIC"
+    regions := listValue(fields.text("regions"))
+    if regions.length == 0 {
+        return Json { ok: false, error: "CockroachDB Cloud plugin: pick at least one region." }
+    }
+    nameRes := requiredText(fields, "name", "a cluster name")
+    if !nameRes.flag("ok") { return nameRes }
+
+    var spec = Json { plan }
+    if fields.text("folderId") != "" {
+        spec = spec.set("parent_id", jsonValue(fields.text("folderId")))
+    }
+    dp := optBool(fields, "deleteProtection")
+    if dp.present() {
+        spec = spec.set("delete_protection", jsonValue(protectionStr(dp.asBool())))
+    }
+
+    if plan == "ADVANCED" {
+        nodesRes := optNum(fields, "nodeCount")
+        if !nodesRes.flag("ok") { return nodesRes }
+        vcpusRes := optNum(fields, "vcpus")
+        if !vcpusRes.flag("ok") { return vcpusRes }
+        storageRes := optNum(fields, "storageGib")
+        if !storageRes.flag("ok") { return storageRes }
+
+        nodes := nodesRes.flag("has") ? nodesRes.num("value") : 3
+        vcpus := vcpusRes.flag("has") ? vcpusRes.num("value") : 4
+        storage := storageRes.flag("has") ? storageRes.num("value") : 0
+
+        var regionNodes = Json {}
+        for r in regions {
+            regionNodes = regionNodes.set(r, jsonValue(nodes))
+        }
+        var dedicated = Json {
+            region_nodes: regionNodes,
+            hardware: Json {
+                machine_spec: Json { num_virtual_cpus: vcpus },
+                storage_gib: storage
+            }
+        }
+        if fields.text("version") != "" {
+            dedicated = dedicated.set("cockroach_version", jsonValue(fields.text("version")))
+        }
+        spec = spec.set("dedicated", dedicated)
+    } else {
+        var serverless = Json { regions }
+        if regions.length > 1 {
+            serverless = serverless.set("primary_region", jsonValue(regions[0]))
+        }
+        if plan == "STANDARD" {
+            provRes := optNum(fields, "provisionedVcpus")
+            if !provRes.flag("ok") { return provRes }
+            if provRes.flag("has") {
+                serverless = serverless.set("usage_limits", Json {
+                    provisioned_virtual_cpus: "" + provRes.num("value")
+                })
+            }
+        }
+        if fields.text("closedAllowlist") == "true" {
+            serverless = serverless.set("with_empty_ip_allowlist", jsonValue(true))
+        }
+        spec = spec.set("serverless", serverless)
+    }
+
+    provider := fields.text("provider") != "" ? fields.text("provider") : "AWS"
+    return Json {
+        ok: true,
+        body: Json {
+            name: nameRes.text("value"),
+            provider,
+            spec
+        }
+    }
+}
+
+export func createCockroachClient(creds: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(creds.text("apiKey"))
+    if token == "" {
+        return null
+    }
+    caCert := creds.text("caCert")
+    ctx := Json { token, caCert }
+    http := httpOf(services)
+    secrets := secretsOf(services)
+
+    fetchClusters := () => crdbGetAll(ctx, http, "/api/v1/clusters", "clusters", Json {}, false)
+    fetchFolders := () => crdbGetAll(ctx, http, "/api/v1/folders", "folders", Json {}, false)
+    fetchServiceAccounts := () => crdbGetAll(ctx, http, "/api/v1/service-accounts", "service_accounts", Json {}, false)
+
+    fetchInvoices := (query: Json) => {
+        path := "/api/v1/invoices"
+        res := crdbGet(ctx, http, path, query)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        page := res.get("body")
+        check := requireListPage(page, crdbVendor(), path, "invoices")
+        if !check.flag("ok") {
+            return Json { ok: false, status: 0, items: [], incomplete: true, error: check.text("error") }
+        }
+        items := check.rows("items")
+        if namesNextPage(page) {
+            truncErr := listTruncatedError(crdbVendor(), path, items.length, 1, 0)
+            return Json { ok: false, status: 0, items: [], incomplete: true, error: truncErr.errorMessage() }
+        }
+        return Json { ok: true, items }
+    }
+
+    getClusterList := (only: Json) => {
+        if only.kind() == "array" {
+            var filtered: Json[] = []
+            for c in only.list() {
+                if c.text("state") != "DELETED" { filtered.push(c) }
+            }
+            return Json { ok: true, items: filtered }
+        }
+        res := fetchClusters()
+        if !res.flag("ok") { return res }
+        var filtered: Json[] = []
+        for c in res.rows("items") {
+            if c.text("state") != "DELETED" { filtered.push(c) }
+        }
+        return Json { ok: true, items: filtered }
+    }
+
+    buildClusterResource := (c: Json, accountId: string) => {
+        cid := pathEncode(c.text("id"))
+        cfg := c.get("config")
+        advanced := c.text("plan") == "ADVANCED" || cfg.get("dedicated").kind() == "object"
+        var extras = Json {}
+
+        bRes := crdbGet(ctx, http, "/api/v1/clusters/" + cid + "/backups-config", Json {})
+        if bRes.flag("ok") && bRes.get("body").kind() == "object" {
+            extras = extras.set("backups", bRes.get("body"))
+        }
+        dRes := crdbGet(ctx, http, "/api/v1/clusters/" + cid + "/version-deferral", Json {})
+        if dRes.flag("ok") && dRes.get("body").kind() == "object" {
+            extras = extras.set("deferral", dRes.get("body"))
+        }
+        if advanced {
+            wRes := crdbGet(ctx, http, "/api/v1/clusters/" + cid + "/maintenance-window", Json {})
+            if wRes.flag("ok") && wRes.get("body").kind() == "object" {
+                extras = extras.set("window", wRes.get("body"))
+            }
+            cRes := crdbGet(ctx, http, "/api/v1/clusters/" + cid + "/cmek", Json {})
+            if cRes.flag("ok") && cRes.get("body").kind() == "object" {
+                extras = extras.set("cmek", cRes.get("body"))
+            }
+        }
+        if cfg.get("host").kind() != "object" {
+            alRes := crdbGetAll(ctx, http, "/api/v1/clusters/" + cid + "/networking/allowlist", "allowlist", Json {}, false)
+            if alRes.flag("ok") {
+                extras = extras.set("allowlist", alRes.get("items"))
+            } else if alRes.flag("incomplete") {
+                return Json { ok: false, error: alRes.text("error") }
+            }
+        }
+        return Json { ok: true, resource: clusterResource(c, accountId, extras) }
+    }
+
+    listInternal := (typeId: string, accountId: string, only: Json) => {
+        if typeId == "crdb-organization" {
+            res := crdbGet(ctx, http, "/api/v1/organization", Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            org := res.get("body")
+            return Json {
+                ok: true,
+                items: [
+                    makeInstance(
+                        accountId,
+                        typeId,
+                        org.text("id"),
+                        org.text("name"),
+                        Json {
+                            name: org.text("name"),
+                            label: org.text("label"),
+                            organizationId: org.text("id"),
+                            createdAt: org.text("created_at")
+                        },
+                        "",
+                        "",
+                        ""
+                    )
+                ]
+            }
+        }
+
+        if typeId == "crdb-folder" {
+            res := fetchFolders()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for fo in res.rows("items") { out.push(folderResource(fo, accountId)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-cluster" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                built := buildClusterResource(c, accountId)
+                if !built.flag("ok") { return Json { ok: false, error: built.text("error") } }
+                out.push(built.get("resource"))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-database" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/databases", "databases", Json {}, false)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for d in res.rows("items") {
+                    dName := d.text("name")
+                    var fields = Json { name: dName, clusterId: cid }
+                    tc := optStrNum(d.get("table_count"))
+                    if tc.present() { fields = fields.set("tableCount", tc) }
+                    out.push(makeInstance(accountId, typeId, cid + "/" + dName, dName, fields, "crdb-cluster", cid, ""))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-sql-user" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/sql-users", "users", Json {}, false)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for u in res.rows("items") {
+                    uName := u.text("name")
+                    out.push(makeInstance(accountId, typeId, cid + "/" + uName, uName, Json { name: uName, clusterId: cid }, "crdb-cluster", cid, ""))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-allowlist-entry" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/networking/allowlist", "allowlist", Json {}, false)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for e in res.rows("items") {
+                    out.push(allowlistResource(cid, e, accountId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-backup" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/backups", "backups", Json {}, false)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for b in res.rows("items") {
+                    asOf := b.text("as_of_time")
+                    shortTime := len(asOf) >= 16 ? replace(substring(asOf, 0, 16), "T", " ") : asOf
+                    out.push(makeInstance(
+                        accountId,
+                        typeId,
+                        cid + "/" + b.text("id"),
+                        c.text("name") + " · " + shortTime,
+                        Json { clusterId: cid, backupId: b.text("id"), asOfTime: asOf },
+                        "crdb-cluster",
+                        cid,
+                        asOf
+                    ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-restore" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/restores", "restores", Json {}, false)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for r in res.rows("items") {
+                    out.push(restoreResource(cid, r, accountId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-log-export" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGet(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/logexport", Json {})
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                le := res.get("body")
+                spec := le.get("spec")
+                leType := spec.text("type")
+                if leType == "" || le.text("status") == "DISABLED" { continue }
+                msg := le.text("delivery_status_message") != "" ? le.text("delivery_status_message") : le.text("user_message")
+                var fields = Json {
+                    "type": leType,
+                    clusterId: cid,
+                    status: le.text("status"),
+                    deliveryStatus: le.text("delivery_status"),
+                    message: msg,
+                    logName: spec.text("log_name"),
+                    region: spec.text("region")
+                }
+                if spec.get("redact").kind() == "boolean" {
+                    fields = fields.set("redact", spec.get("redact"))
+                }
+                out.push(makeInstance(
+                    accountId,
+                    typeId,
+                    cid,
+                    c.text("name") + " logs → " + leType,
+                    fields,
+                    "crdb-cluster",
+                    cid,
+                    le.text("created_at")
+                ))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-metric-export" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                encId := pathEncode(cid)
+
+                ddRes := crdbGet(ctx, http, "/api/v1/clusters/" + encId + "/metricexport/datadog", Json {})
+                if !ddRes.flag("ok") {
+                    st := ddRes.num("status")
+                    if st != 400 && st != 403 && st != 404 {
+                        return Json { ok: false, error: ddRes.text("error") }
+                    }
+                } else {
+                    dd := ddRes.get("body")
+                    item := metricExportResource(c, "datadog", dd, "Datadog " + dd.text("site"), accountId)
+                    if item.present() { out.push(item) }
+                }
+
+                cwRes := crdbGet(ctx, http, "/api/v1/clusters/" + encId + "/metricexport/cloudwatch", Json {})
+                if !cwRes.flag("ok") {
+                    st := cwRes.num("status")
+                    if st != 400 && st != 403 && st != 404 {
+                        return Json { ok: false, error: cwRes.text("error") }
+                    }
+                } else {
+                    cw := cwRes.get("body")
+                    item := metricExportResource(c, "cloudwatch", cw, cw.text("role_arn"), accountId)
+                    if item.present() { out.push(item) }
+                }
+
+                promRes := crdbGet(ctx, http, "/api/v1/clusters/" + encId + "/metricexport/prometheus", Json {})
+                if !promRes.flag("ok") {
+                    st := promRes.num("status")
+                    if st != 400 && st != 403 && st != 404 {
+                        return Json { ok: false, error: promRes.text("error") }
+                    }
+                } else {
+                    prom := promRes.get("body")
+                    targets := prom.get("targets")
+                    var targetParts: string[] = []
+                    if targets.kind() == "object" {
+                        for reg in targets.keys() {
+                            targetParts.push(reg + ": " + targets.text(reg))
+                        }
+                    }
+                    item := metricExportResource(c, "prometheus", prom, join(targetParts, ", "), accountId)
+                    if item.present() { out.push(item) }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-blackout-window" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                plan := c.text("plan")
+                if plan != "" && plan != "ADVANCED" { continue }
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/blackout-windows", "blackout_windows", Json {}, true)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for w in res.rows("items") {
+                    st := w.text("start_time")
+                    et := w.text("end_time")
+                    stDay := len(st) >= 10 ? substring(st, 0, 10) : st
+                    etDay := len(et) >= 10 ? substring(et, 0, 10) : et
+                    out.push(makeInstance(
+                        accountId,
+                        typeId,
+                        cid + "/" + w.text("id"),
+                        stDay + " → " + etDay,
+                        Json { clusterId: cid, startTime: st, endTime: et },
+                        "crdb-cluster",
+                        cid,
+                        ""
+                    ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-egress-rule" {
+            cList := getClusterList(only)
+            if !cList.flag("ok") { return cList }
+            var out: Json[] = []
+            for c in cList.rows("items") {
+                cid := c.text("id")
+                res := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/networking/egress-rules", "rules", Json {}, true)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return Json { ok: false, error: res.text("error") }
+                }
+                for r in res.rows("items") {
+                    var portStrs: string[] = []
+                    for p in r.rows("ports") { portStrs.push(p.asText()) }
+                    var fields = Json {
+                        name: r.text("name"),
+                        clusterId: cid,
+                        "type": r.text("type"),
+                        destination: r.text("destination"),
+                        ports: join(portStrs, ", "),
+                        description: r.text("description"),
+                        state: r.text("state")
+                    }
+                    if r.get("crl_managed").kind() == "boolean" {
+                        fields = fields.set("managed", r.get("crl_managed"))
+                    }
+                    out.push(makeInstance(
+                        accountId,
+                        typeId,
+                        cid + "/" + r.text("id"),
+                        r.text("name"),
+                        fields,
+                        "crdb-cluster",
+                        cid,
+                        r.text("created_at")
+                    ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-service-account" {
+            res := fetchServiceAccounts()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for sa in res.rows("items") { out.push(serviceAccountResource(sa, accountId)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "crdb-api-key" {
+            keysRes := crdbGetAll(ctx, http, "/api/v1/api-keys", "api_keys", Json {}, false)
+            if !keysRes.flag("ok") { return keysRes }
+            sasRes := fetchServiceAccounts()
+            var saNames = Json {}
+            if sasRes.flag("ok") {
+                for sa in sasRes.rows("items") {
+                    saNames = saNames.set(sa.text("id"), jsonValue(sa.text("name")))
+                }
+            } else if sasRes.flag("incomplete") {
+                return sasRes
+            }
+            var out: Json[] = []
+            for k in keysRes.rows("items") {
+                saId := k.text("service_account_id")
+                out.push(makeInstance(
+                    accountId,
+                    typeId,
+                    k.text("id"),
+                    k.text("name"),
+                    Json {
+                        name: k.text("name"),
+                        serviceAccountId: saId,
+                        serviceAccountName: saNames.text(saId),
+                        createdAt: k.text("created_at")
+                    },
+                    "crdb-service-account",
+                    saId,
+                    k.text("created_at")
+                ))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        return Json { ok: false, error: "CockroachDB Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        nonCluster := ["crdb-organization", "crdb-folder", "crdb-service-account", "crdb-api-key"]
+        clusterScoped := startsWith(typeId, "crdb-") && !includes(nonCluster, typeId)
+        var listRes = Json {}
+        if clusterScoped {
+            parts := splitPair(ext)
+            cRes := crdbGet(ctx, http, "/api/v1/clusters/" + pathEncode(parts.text("first")), Json {})
+            if !cRes.flag("ok") {
+                return Json { ok: false, status: cRes.num("status"), error: cRes.text("error") }
+            }
+            listRes = listInternal(typeId, accountId, jsonValue([cRes.get("body")]))
+        } else {
+            listRes = listInternal(typeId, accountId, jsonValue(null))
+        }
+        if !listRes.flag("ok") {
+            return Json { ok: false, error: listRes.text("error") }
+        }
+        for item in listRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json {
+            ok: false,
+            status: 404,
+            error: "CockroachDB Cloud plugin: " + typeId + "/" + ext + " not found"
+        }
+    }
+
+    fetchConnectionString := (clusterId: string, sqlUser: string) => {
+        var q = Json { os: "LINUX" }
+        if sqlUser != "" { q = q.set("sql_user", jsonValue(sqlUser)) }
+        res := crdbGet(ctx, http, "/api/v1/clusters/" + pathEncode(clusterId) + "/connection-string", q)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, value: res.get("body").text("connection_string") }
+    }
+
+    setPasswordInternal := (resourceId: string, chosen: string) => {
+        parts := splitPair(externalIdOf(resourceId))
+        clusterId := parts.text("first")
+        user := parts.text("rest")
+        password := chosen != "" ? chosen : randomPassword()
+        putRes := crdbPut(
+            ctx,
+            http,
+            "/api/v1/clusters/" + pathEncode(clusterId) + "/sql-users/" + pathEncode(user) + "/password",
+            Json { password }
+        )
+        if !putRes.flag("ok") {
+            return Json { ok: false, error: putRes.text("error") }
+        }
+        if !canKeep(secrets) { return Json { ok: false, error: "The password was changed but this host cannot store it. The new password is: " + password } }
+        return keepValue(secrets, resourceId, passwordField(), password)
+    }
+
+    updateClusterInternal := (clusterId: string, fields: Json) => {
+        encId := pathEncode(clusterId)
+        curRes := crdbGet(ctx, http, "/api/v1/clusters/" + encId, Json {})
+        if !curRes.flag("ok") { return curRes }
+        current := curRes.get("body")
+
+        planRes := planUpdate(current, fields)
+        if !planRes.flag("ok") { return planRes }
+        var patchBody = planRes.get("body")
+        dp := optBool(fields, "deleteProtection")
+        if dp.present() {
+            patchBody = patchBody.set("delete_protection", jsonValue(protectionStr(dp.asBool())))
+        }
+        if patchBody.keys().length > 0 {
+            pRes := crdbPatch(ctx, http, "/api/v1/clusters/" + encId, patchBody)
+            if !pRes.flag("ok") { return pRes }
+        }
+
+        enabled := optBool(fields, "backupsEnabled")
+        freqRes := optNum(fields, "backupFrequencyMinutes")
+        if !freqRes.flag("ok") { return freqRes }
+        retRes := optNum(fields, "backupRetentionDays")
+        if !retRes.flag("ok") { return retRes }
+        var backup = Json {}
+        if enabled.present() { backup = backup.set("enabled", enabled) }
+        if freqRes.flag("has") { backup = backup.set("frequency_minutes", jsonValue(freqRes.num("value"))) }
+        if retRes.flag("has") { backup = backup.set("retention_days", jsonValue(retRes.num("value"))) }
+        if backup.keys().length > 0 {
+            bRes := crdbPatch(ctx, http, "/api/v1/clusters/" + encId + "/backups-config", backup)
+            if !bRes.flag("ok") { return bRes }
+        }
+
+        if fields.text("deferralPolicy") != "" {
+            dRes := crdbPut(ctx, http, "/api/v1/clusters/" + encId + "/version-deferral", Json {
+                deferral_policy: fields.text("deferralPolicy")
+            })
+            if !dRes.flag("ok") { return dRes }
+        }
+
+        offRes := optNum(fields, "maintenanceOffsetHours")
+        if !offRes.flag("ok") { return offRes }
+        lenRes := optNum(fields, "maintenanceDurationHours")
+        if !lenRes.flag("ok") { return lenRes }
+        if offRes.flag("has") || lenRes.flag("has") {
+            curWin := crdbGet(ctx, http, "/api/v1/clusters/" + encId + "/maintenance-window", Json {})
+            curOff := curWin.flag("ok") ? durationHours(curWin.get("body").text("offset_duration")) : jsonValue(null)
+            curDur := curWin.flag("ok") ? durationHours(curWin.get("body").text("window_duration")) : jsonValue(null)
+            offVal := offRes.flag("has") ? offRes.num("value") : (curOff.present() ? curOff.asNum() : 0)
+            durVal := lenRes.flag("has") ? lenRes.num("value") : (curDur.present() ? curDur.asNum() : 6)
+            wRes := crdbPut(ctx, http, "/api/v1/clusters/" + encId + "/maintenance-window", Json {
+                offset_duration: hoursDuration(offVal),
+                window_duration: hoursDuration(durVal)
+            })
+            if !wRes.flag("ok") { return wRes }
+        }
+
+        return Json { ok: true }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("rerollOutput", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        outputKey := args.length > 2 ? args[2].asText() : ""
+        if typeId == "crdb-sql-user" && outputKey == "connectionString" {
+            res := setPasswordInternal(resourceId, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("CockroachDB Cloud plugin: \"" + outputKey + "\" cannot be reissued.", 0)
+    })
+
+    capabilities.put("applySecretReroll", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        fieldKey := args.length > 3 ? args[3].asText() : ""
+        plaintext := args.length > 4 ? args[4].asText() : ""
+        if typeId == "crdb-sql-user" && fieldKey == passwordField() {
+            res := setPasswordInternal(resourceId, plaintext)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : Json {}
+        values := decodePromptArgs(rawArgs)
+
+        if typeId == "crdb-sql-user" && command == "reset-password" {
+            res := setPasswordInternal(resourceId, values.text("password"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if typeId == "crdb-cluster" && command == "move-to-folder" {
+            folderId := values.text("folderId")
+            res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(externalIdOf(resourceId)), Json {
+                parent_id: folderId != "" ? folderId : "root"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if typeId == "crdb-cluster" && command == "upgrade" {
+            verRes := requiredText(values, "version", "a version")
+            if !verRes.flag("ok") { return ClientReply.Err(verRes.text("error"), 0) }
+            res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(externalIdOf(resourceId)), Json {
+                cockroach_version: verRes.text("value")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("CockroachDB Cloud plugin: unknown command \"" + command + "\".", 0)
+    })
+
+    return PluginClient {
+        verifyCredentials: () => ClientReply.Ok(verifyCockroachCredentials(ctx, http)),
+
+        listResources: (typeId: string, accountId: string) => {
+            res := listInternal(typeId, accountId, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            parts := splitPair(ext)
+            key := typeId + "." + outputKey
+
+            if key == "crdb-organization.organizationId" || key == "crdb-folder.folderId" || key == "crdb-cluster.clusterId" || key == "crdb-service-account.serviceAccountId" {
+                return ClientReply.Ok(jsonValue(ext))
+            }
+            if key == "crdb-cluster.sqlHost" {
+                cRes := crdbGet(ctx, http, "/api/v1/clusters/" + pathEncode(ext), Json {})
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                c := cRes.get("body")
+                regions := c.rows("regions")
+                dns := c.text("sql_dns") != "" ? c.text("sql_dns") : (regions.length > 0 ? regions[0].text("sql_dns") : "")
+                return ClientReply.Ok(jsonValue(dns))
+            }
+            if key == "crdb-cluster.connectionStringTemplate" {
+                csRes := fetchConnectionString(ext, "")
+                if !csRes.flag("ok") { return ClientReply.Err(csRes.text("error"), csRes.num("status")) }
+                return ClientReply.Ok(jsonValue(csRes.text("value")))
+            }
+            if key == "crdb-database.databaseName" || key == "crdb-sql-user.username" {
+                return ClientReply.Ok(jsonValue(parts.text("rest")))
+            }
+            if key == "crdb-sql-user.connectionString" {
+                kept := readKept(secrets, resourceId, passwordField())
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                password := kept.text("value")
+                if password == "" {
+                    return ClientReply.Err("CockroachDB Cloud never returns SQL passwords. Use \"Set password\" on this SQL user so Infrawrench can build its connection string.", 0)
+                }
+                csRes := fetchConnectionString(parts.text("first"), parts.text("rest"))
+                if !csRes.flag("ok") { return ClientReply.Err(csRes.text("error"), csRes.num("status")) }
+                return ClientReply.Ok(jsonValue(withPassword(portable(csRes.text("value")), parts.text("rest"), password)))
+            }
+            if key == "crdb-api-key.secret" {
+                return ClientReply.Err("CockroachDB Cloud shows an API key's secret only when it is created. Create a new key to get one.", 0)
+            }
+            return ClientReply.Err("CockroachDB Cloud plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+            rtId := resource.text("resourceTypeId")
+
+            if rtId == "crdb-cluster" {
+                id := resource.text("externalId")
+                nodesRes := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(id) + "/nodes", "nodes", Json {}, false)
+                if nodesRes.flag("ok") {
+                    fields = fields.set("_nodes", jsonValue(nodesRes.get("items").encode()))
+                }
+                versionsRes := crdbGetAll(ctx, http, "/api/v1/cluster-versions", "versions", Json {}, false)
+                if versionsRes.flag("ok") {
+                    fields = fields.set("_versions", jsonValue(versionsRes.get("items").encode()))
+                }
+                foldersRes := fetchFolders()
+                if foldersRes.flag("ok") {
+                    var brief: Json[] = []
+                    for fo in foldersRes.rows("items") {
+                        brief.push(Json { id: fo.text("resource_id"), name: fo.text("name") })
+                    }
+                    fields = fields.set("_folders", jsonValue(jsonValue(brief).encode()))
+                }
+            }
+
+            if rtId == "crdb-organization" {
+                invRes := fetchInvoices(Json {})
+                if invRes.flag("ok") {
+                    invs := invRes.rows("items")
+                    if invs.length > 0 {
+                        ordered := sorted(invs, (a: Json, b: Json) => compareText(b.text("period_start"), a.text("period_start")))
+                        latest := ordered[0]
+                        summary := Json {
+                            period_start: latest.text("period_start"),
+                            status: latest.text("status"),
+                            totals: latest.get("totals"),
+                            balances: latest.get("balances")
+                        }
+                        fields = fields.set("_latestInvoice", jsonValue(summary.encode()))
+                    }
+                }
+            }
+
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCrdbDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderCrdbSidebarItem(resource),
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if typeId != "crdb-cluster" { return ClientReply.Ok(jsonValue([])) }
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Plan", value: f.text("plan") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Version", value: f.text("version") }
+            ]))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            res := getCrdbCreateConfig(ctx, http, typeId, parentStr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("config"))
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            parent := parentStr != "" ? externalIdOf(parentStr) : ""
+
+            resolveClusterId := () => {
+                raw := parent != "" ? parent : fields.text("clusterId")
+                s := trim(raw)
+                if s == "" {
+                    return Json { ok: false, error: "CockroachDB Cloud plugin: a cluster is required." }
+                }
+                return Json { ok: true, value: s }
+            }
+
+            if typeId == "crdb-folder" {
+                nameRes := requiredText(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                pId := fields.text("parentId")
+                res := crdbPost(ctx, http, "/api/v1/folders", Json {
+                    name: nameRes.text("value"),
+                    parent_id: pId != "" ? pId : "root"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(folderResource(res.get("body"), accountId))
+            }
+
+            if typeId == "crdb-cluster" {
+                bodyRes := clusterCreateBody(fields)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                res := crdbPost(ctx, http, "/api/v1/clusters", bodyRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(clusterResource(res.get("body"), accountId, Json {}))
+            }
+
+            if typeId == "crdb-database" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                nameRes := requiredText(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                cid := cRes.text("value")
+                name := nameRes.text("value")
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/databases", Json { name })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    cid + "/" + name,
+                    name,
+                    Json { name, clusterId: cid, tableCount: 0 },
+                    "crdb-cluster",
+                    cid,
+                    ""
+                ))
+            }
+
+            if typeId == "crdb-sql-user" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                nameRes := requiredText(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                cid := cRes.text("value")
+                name := nameRes.text("value")
+                password := fields.text("password") != "" ? fields.text("password") : randomPassword()
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/sql-users", Json {
+                    name,
+                    password
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                inst := makeInstance(
+                    accountId,
+                    typeId,
+                    cid + "/" + name,
+                    name,
+                    Json { name, clusterId: cid },
+                    "crdb-cluster",
+                    cid,
+                    ""
+                )
+                if !canKeep(secrets) { return ClientReply.Ok(Json { resource: inst, warnings: [Json { code: "password-not-stored", message: "Save this password now, it is not stored: " + password }] }) }
+                kept := keepValue(secrets, inst.text("id"), passwordField(), password)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                return ClientReply.Ok(Json { resource: inst, warnings: [] })
+            }
+
+            if typeId == "crdb-allowlist-entry" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                cidrReq := requiredText(fields, "cidr", "a CIDR")
+                if !cidrReq.flag("ok") { return ClientReply.Err(cidrReq.text("error"), 0) }
+                parsed := parseCidr(cidrReq.text("value"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                cid := cRes.text("value")
+                var body = Json {
+                    cidr_ip: parsed.text("ip"),
+                    cidr_mask: parsed.num("mask"),
+                    sql: fields.text("sql") != "false",
+                    ui: fields.text("ui") == "true"
+                }
+                if fields.text("name") != "" {
+                    body = body.set("name", jsonValue(fields.text("name")))
+                }
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/networking/allowlist", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(allowlistResource(cid, res.get("body"), accountId))
+            }
+
+            if typeId == "crdb-log-export" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                tRes := requiredText(fields, "type", "a destination")
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+                lnRes := requiredText(fields, "logName", "a log name")
+                if !lnRes.flag("ok") { return ClientReply.Err(lnRes.text("error"), 0) }
+                cid := cRes.text("value")
+                destType := tRes.text("value")
+                var body = Json {
+                    "type": destType,
+                    log_name: lnRes.text("value")
+                }
+                if fields.text("authPrincipal") != "" {
+                    body = body.set("auth_principal", jsonValue(fields.text("authPrincipal")))
+                }
+                if fields.text("otlpEndpoint") != "" {
+                    body = body.set("otlp_endpoint", jsonValue(fields.text("otlpEndpoint")))
+                }
+                if fields.text("otlpAuthorization") != "" {
+                    body = body.set("otlp_headers", Json { authorization: fields.text("otlpAuthorization") })
+                }
+                if fields.text("region") != "" {
+                    body = body.set("region", jsonValue(fields.text("region")))
+                }
+                red := optBool(fields, "redact")
+                if red.present() { body = body.set("redact", red) }
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/logexport", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                loaded := getInternal(typeId, accountId + ":" + typeId + ":" + cid, accountId)
+                if loaded.flag("ok") { return ClientReply.Ok(loaded.get("resource")) }
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    cid,
+                    "logs → " + destType,
+                    Json { "type": destType, clusterId: cid, status: "ENABLING" },
+                    "",
+                    "",
+                    ""
+                ))
+            }
+
+            if typeId == "crdb-metric-export" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                kRes := requiredText(fields, "kind", "a destination")
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+                cid := cRes.text("value")
+                kind := kRes.text("value")
+                var body = Json {}
+                if kind == "datadog" {
+                    apiKeyRes := requiredText(fields, "datadogApiKey", "a Datadog API key")
+                    if !apiKeyRes.flag("ok") { return ClientReply.Err(apiKeyRes.text("error"), 0) }
+                    site := fields.text("datadogSite") != "" ? fields.text("datadogSite") : "US1"
+                    body = Json { api_key: apiKeyRes.text("value"), site }
+                } else if kind == "cloudwatch" {
+                    arnRes := requiredText(fields, "roleArn", "an IAM role ARN")
+                    if !arnRes.flag("ok") { return ClientReply.Err(arnRes.text("error"), 0) }
+                    body = Json { role_arn: arnRes.text("value") }
+                    if fields.text("targetRegion") != "" {
+                        body = body.set("target_region", jsonValue(fields.text("targetRegion")))
+                    }
+                    if fields.text("logGroupName") != "" {
+                        body = body.set("log_group_name", jsonValue(fields.text("logGroupName")))
+                    }
+                }
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/metricexport/" + pathEncode(kind), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    cid + "/" + kind,
+                    "metrics → " + kind,
+                    Json { kind, clusterId: cid, status: "ENABLING" },
+                    "crdb-cluster",
+                    cid,
+                    ""
+                ))
+            }
+
+            if typeId == "crdb-blackout-window" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                stRes := requiredText(fields, "startTime", "a start time")
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), 0) }
+                etRes := requiredText(fields, "endTime", "an end time")
+                if !etRes.flag("ok") { return ClientReply.Err(etRes.text("error"), 0) }
+                cid := cRes.text("value")
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/blackout-windows", Json {
+                    start_time: stRes.text("value"),
+                    end_time: etRes.text("value")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                w := res.get("body")
+                st := w.text("start_time")
+                et := w.text("end_time")
+                stDay := len(st) >= 10 ? substring(st, 0, 10) : st
+                etDay := len(et) >= 10 ? substring(et, 0, 10) : et
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    cid + "/" + w.text("id"),
+                    stDay + " → " + etDay,
+                    Json { clusterId: cid, startTime: st, endTime: et },
+                    "crdb-cluster",
+                    cid,
+                    ""
+                ))
+            }
+
+            if typeId == "crdb-egress-rule" {
+                cRes := resolveClusterId()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                nameRes := requiredText(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                destRes := requiredText(fields, "destination", "a destination")
+                if !destRes.flag("ok") { return ClientReply.Err(destRes.text("error"), 0) }
+                cid := cRes.text("value")
+                var ports: number[] = []
+                for p in listValue(fields.text("ports")) {
+                    pn := parseNumber(p)
+                    if finite(pn) { ports.push(pn) }
+                }
+                var body = Json {
+                    name: nameRes.text("value"),
+                    "type": fields.text("type") == "CIDR" ? "CIDR" : "FQDN",
+                    destination: destRes.text("value"),
+                    description: fields.text("description")
+                }
+                if ports.length > 0 { body = body.set("ports", jsonValue(ports)) }
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(cid) + "/networking/egress-rules", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                ruleId := res.get("body").get("Rule").text("id")
+                loaded := getInternal(typeId, accountId + ":" + typeId + ":" + cid + "/" + ruleId, accountId)
+                if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                return ClientReply.Ok(loaded.get("resource"))
+            }
+
+            if typeId == "crdb-service-account" {
+                nameRes := requiredText(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                var roles: Json[] = []
+                for rName in listValue(fields.text("roles")) {
+                    roles.push(Json { name: rName, resource: Json { "type": "ORGANIZATION" } })
+                }
+                res := crdbPost(ctx, http, "/api/v1/service-accounts", Json {
+                    name: nameRes.text("value"),
+                    description: fields.text("description"),
+                    roles
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(serviceAccountResource(res.get("body"), accountId))
+            }
+
+            if typeId == "crdb-api-key" {
+                nameRes := requiredText(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                var saId = parent
+                if saId == "" {
+                    saRes := requiredText(fields, "serviceAccountId", "a service account")
+                    if !saRes.flag("ok") { return ClientReply.Err(saRes.text("error"), 0) }
+                    saId = saRes.text("value")
+                }
+                res := crdbPost(ctx, http, "/api/v1/api-keys", Json {
+                    name: nameRes.text("value"),
+                    service_account_id: saId
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                ak := body.get("api_key")
+                inst := makeInstance(
+                    accountId,
+                    typeId,
+                    ak.text("id"),
+                    ak.text("name"),
+                    Json {
+                        name: ak.text("name"),
+                        serviceAccountId: saId,
+                        createdAt: ak.text("created_at")
+                    },
+                    "crdb-service-account",
+                    saId,
+                    ak.text("created_at")
+                )
+                return ClientReply.Ok(inst.set("resolvedOutputs", Json { secret: body.text("secret") }))
+            }
+
+            return ClientReply.Err("CockroachDB Cloud plugin: cannot create \"" + typeId + "\".", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            ext := externalIdOf(resourceId)
+            parts := splitPair(ext)
+            first := parts.text("first")
+            rest := parts.text("rest")
+
+            if typeId == "crdb-folder" {
+                if fields.text("name") != "" {
+                    res := crdbPatch(ctx, http, "/api/v1/folders/" + pathEncode(ext), Json { name: fields.text("name") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "crdb-cluster" {
+                res := updateClusterInternal(ext, fields)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "crdb-database" {
+                newName := fields.text("name")
+                if newName != "" && newName != rest {
+                    res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(first) + "/databases/" + pathEncode(rest), Json {
+                        name: rest,
+                        new_name: newName
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    loaded := getInternal(typeId, accountId + ":" + typeId + ":" + first + "/" + newName, accountId)
+                    if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                    return ClientReply.Ok(loaded.get("resource"))
+                }
+            } else if typeId == "crdb-sql-user" {
+                if fields.text("password") != "" {
+                    res := setPasswordInternal(resourceId, fields.text("password"))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                }
+            } else if typeId == "crdb-allowlist-entry" {
+                parsed := parseCidr(rest)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                ip := parsed.text("ip")
+                mask := parsed.num("mask")
+                alRes := crdbGetAll(ctx, http, "/api/v1/clusters/" + pathEncode(first) + "/networking/allowlist", "allowlist", Json {}, false)
+                if !alRes.flag("ok") { return ClientReply.Err(alRes.text("error"), alRes.num("status")) }
+                var current = Json {}
+                for e in alRes.rows("items") {
+                    if e.text("cidr_ip") == ip && e.num("cidr_mask") == mask {
+                        current = e
+                        break
+                    }
+                }
+                curName := current.text("name")
+                curSql := current.get("sql").kind() == "boolean" ? current.flag("sql") : true
+                curUi := current.get("ui").kind() == "boolean" ? current.flag("ui") : false
+                sqlVal := optBool(fields, "sql")
+                uiVal := optBool(fields, "ui")
+                pRes := crdbPatch(
+                    ctx,
+                    http,
+                    "/api/v1/clusters/" + pathEncode(first) + "/networking/allowlist/" + pathEncode(ip) + "/" + pathEncode("" + mask),
+                    Json {
+                        name: fields.get("name").exists() ? fields.text("name") : curName,
+                        sql: sqlVal.present() ? sqlVal.asBool() : curSql,
+                        ui: uiVal.present() ? uiVal.asBool() : curUi
+                    }
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            } else if typeId == "crdb-blackout-window" {
+                var body = Json {}
+                if fields.text("startTime") != "" { body = body.set("start_time", jsonValue(fields.text("startTime"))) }
+                if fields.text("endTime") != "" { body = body.set("end_time", jsonValue(fields.text("endTime"))) }
+                res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(first) + "/blackout-windows/" + pathEncode(rest), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "crdb-egress-rule" {
+                curRes := getInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curType := curRes.get("resource").get("fields").text("type")
+                var body = Json { "type": curType != "" ? curType : "FQDN" }
+                if fields.get("description").exists() {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                if fields.get("ports").exists() {
+                    var ports: number[] = []
+                    for p in listValue(fields.text("ports")) {
+                        pn := parseNumber(p)
+                        if finite(pn) { ports.push(pn) }
+                    }
+                    body = body.set("ports", jsonValue(ports))
+                }
+                res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(first) + "/networking/egress-rules/" + pathEncode(rest), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "crdb-service-account" {
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("description").exists() {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := crdbPatch(ctx, http, "/api/v1/service-accounts/" + pathEncode(ext), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "crdb-api-key" {
+                if fields.text("name") != "" {
+                    res := crdbPatch(ctx, http, "/api/v1/api-keys/" + pathEncode(ext), Json { name: fields.text("name") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else {
+                return ClientReply.Err("CockroachDB Cloud plugin: cannot update \"" + typeId + "\".", 0)
+            }
+
+            loaded := getInternal(typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+            return ClientReply.Ok(loaded.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            parts := splitPair(ext)
+            encFirst := pathEncode(parts.text("first"))
+            encRest := pathEncode(parts.text("rest"))
+            var res = Json { ok: false, error: "CockroachDB Cloud plugin: \"" + typeId + "\" cannot be deleted." }
+
+            if typeId == "crdb-folder" {
+                res = crdbDelete(ctx, http, "/api/v1/folders/" + pathEncode(ext))
+            } else if typeId == "crdb-cluster" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + pathEncode(ext))
+            } else if typeId == "crdb-database" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + encFirst + "/databases/" + encRest)
+            } else if typeId == "crdb-sql-user" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + encFirst + "/sql-users/" + encRest)
+            } else if typeId == "crdb-allowlist-entry" {
+                parsed := parseCidr(parts.text("rest"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                res = crdbDelete(
+                    ctx,
+                    http,
+                    "/api/v1/clusters/" + encFirst + "/networking/allowlist/" + pathEncode(parsed.text("ip")) + "/" + pathEncode("" + parsed.num("mask"))
+                )
+            } else if typeId == "crdb-log-export" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + pathEncode(ext) + "/logexport")
+            } else if typeId == "crdb-metric-export" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + encFirst + "/metricexport/" + encRest)
+            } else if typeId == "crdb-blackout-window" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + encFirst + "/blackout-windows/" + encRest)
+            } else if typeId == "crdb-egress-rule" {
+                res = crdbDelete(ctx, http, "/api/v1/clusters/" + encFirst + "/networking/egress-rules/" + encRest)
+            } else if typeId == "crdb-service-account" {
+                res = crdbDelete(ctx, http, "/api/v1/service-accounts/" + pathEncode(ext))
+            } else if typeId == "crdb-api-key" {
+                res = crdbDelete(ctx, http, "/api/v1/api-keys/" + pathEncode(ext))
+            }
+
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+
+            if typeId == "crdb-backup" && actionId == "restore-cluster" {
+                parts := splitPair(ext)
+                res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(parts.text("first")) + "/restores", Json {
+                    "type": "CLUSTER",
+                    backup_id: parts.text("rest")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "crdb-cluster" {
+                if actionId == "finalize-upgrade" {
+                    res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(ext), Json { upgrade_status: "FINALIZED" })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "rollback-upgrade" {
+                    res := crdbPatch(ctx, http, "/api/v1/clusters/" + pathEncode(ext), Json { upgrade_status: "ROLLBACK_RUNNING" })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "enable-prometheus" {
+                    res := crdbPost(ctx, http, "/api/v1/clusters/" + pathEncode(ext) + "/metricexport/prometheus", jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+
+            return ClientReply.Err("CockroachDB Cloud plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\".", 0)
+        },
+
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            fromDate := dateRange.text("fromDate")
+            monthPrefix := len(fromDate) >= 7 ? substring(fromDate, 0, 7) : fromDate
+            invRes := fetchInvoices(Json { start_time: monthPrefix + "-01T00:00:00Z" })
+            if !invRes.flag("ok") { return ClientReply.Err(invRes.text("error"), invRes.num("status")) }
+            return ClientReply.Ok(jsonValue(invoicesToCostRows(invRes.rows("items"), dateRange)))
+        },
+
+        capabilities
+    }
+}

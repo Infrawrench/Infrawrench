@@ -1,0 +1,56 @@
+import { readJson, indexBy } from "std/json"
+import { map, filter, includes } from "std/collections"
+import { trim } from "std/str"
+import { invalid, nullable, strings } from "../records"
+import { count } from "./instances"
+import { templateIssue } from "./validation"
+
+export func preview(raw: string) string {
+    draft := readJson(raw)
+    members := draft.rows("members")
+    var rows: Json[] = []
+    var references = 0
+    for item in members {
+        fields := item.get("fields")
+        for key in fields.keys() {
+            kind := fields.get(key).text("kind")
+            if kind == "output" || kind == "member-id" { references = references+1 }
+        }
+        parent := item.text("parentMember")
+        inside := parent == "" ? "" : " · inside " + parent
+        description := " · " + item.text("pluginId") + "/" + item.text("resourceTypeId") + " · " + fields.keys().length + " fields" + inside
+        rows.push(Json { name: item.get("sourceName"), description })
+    }
+    summary := count(members.length,"resource") + " captured" + (references == 0 ? "" : " · " + count(references,"reference") + " preserved")
+    chosen := map(draft.rows("suggestedParameters"),(p: Json) => p.text("key"))
+    return Json { draft, summary, chosen, rows }.encode()
+}
+
+// A user can choose a subset of the suggestions. Only matching literal defaults
+// become parameters. Resource references and per-resource overrides stay intact.
+func member(row: Json, byLabel: Json) Json {
+    var fields = row.get("fields")
+    meta := row.get("fieldMeta")
+    for key in fields.keys() {
+        value := fields.get(key)
+        if value.text("kind") != "literal" || !meta.get(key).present() { continue }
+        suggestion := byLabel.get(meta.get(key).text("label"))
+        if suggestion.text("key") != "" && suggestion.get("defaultValue").encode() == value.get("value").encode() {
+            fields = fields.set(key,Json { kind: "parameter", parameter: suggestion.get("key") })
+        }
+    }
+    return row.dropKey("fieldMeta").set("fields",fields)
+}
+
+export func capture(raw: string) string {
+    data := readJson(raw)
+    name := trim(data.text("name"))
+    draft := data.get("draft")
+    chosen := strings(data.rows("chosen"))
+    parameters := filter(draft.rows("suggestedParameters"),(p: Json) => includes(chosen,p.text("key")))
+    labels := indexBy(parameters,"label")
+    members := map(draft.rows("members"),(row: Json) => member(row,labels))
+    issue := templateIssue(name,members,parameters)
+    if issue != "" { return invalid(issue) }
+    return Json { name, description: nullable(data.text("description")), parameters, members }.encode()
+}

@@ -1,0 +1,58 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { bsFetch } from "./api"
+
+func preflightProbes() Json[] {
+    return [
+        Json {
+            capabilityId: "resources",
+            host: "uptime",
+            path: "/api/v2/monitors",
+            requiredPermissions: [
+                Json { id: "Uptime API token", label: "A global API token or a team Uptime API token" }
+            ]
+        },
+        Json {
+            capabilityId: "telemetry",
+            host: "telemetry",
+            path: "/api/v2/sources",
+            requiredPermissions: [
+                Json { id: "Telemetry API token", label: "A global API token or a team Telemetry API token" }
+            ]
+        },
+        Json {
+            capabilityId: "costs",
+            host: "main",
+            path: "/api/v2/usage",
+            requiredPermissions: [
+                Json { id: "Global API token", label: "A global API token" }
+            ]
+        }
+    ]
+}
+
+export func verifyBetterStackCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    var checks: Json[] = []
+    for probe in preflightProbes() {
+        capId := probe.text("capabilityId")
+        res := bsFetch(ctx, httpService, probe.text("host"), probe.text("path"), "GET", Json {}, "")
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: capId, status: "ok" })
+            continue
+        }
+        status := res.num("status")
+        if status == 401 || status == 403 {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "missing",
+                missingPermissions: probe.get("requiredPermissions")
+            })
+        } else {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "unknown",
+                message: res.text("error")
+            })
+        }
+    }
+    return Json { checks }
+}

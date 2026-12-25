@@ -1,0 +1,116 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite } from "std/math"
+import { substring, toUpper } from "std/str"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiHost, accountPath, twilioGetAll } from "./api"
+import { parseNumVal } from "./mappers"
+
+export func metricsWindowMs() number {
+    return 30 * 24 * 3600000
+}
+
+export func rangeOrDefault(timeRange: Json) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - metricsWindowMs(), endMs }
+}
+
+func dayText(ms: number) string {
+    iso := isoFromMillis(ms)
+    return iso != "" ? substring(iso, 0, 10) : ""
+}
+
+func volumeSpecs() Json[] {
+    return [
+        Json { category: "sms-outbound", field: "count", label: "SMS sent", unit: "messages" },
+        Json { category: "sms-inbound", field: "count", label: "SMS received", unit: "messages" },
+        Json { category: "mms", field: "count", label: "MMS messages", unit: "messages" },
+        Json { category: "calls", field: "count", label: "Calls", unit: "calls" },
+        Json { category: "calls", field: "usage", label: "Call minutes", unit: "minutes" },
+        Json { category: "totalprice", field: "price", label: "Spend", unit: "" }
+    ]
+}
+
+export func usageSeries(
+    ctx: Json,
+    http: HttpHostServices,
+    accountSid: string,
+    includeSubaccounts: bool,
+    timeRange: Json
+) Json {
+    specs := volumeSpecs()
+    fetched := dict<Json[]>()
+    startDate := dayText(timeRange.num("startMs"))
+    endDate := dayText(timeRange.num("endMs"))
+    path := accountPath(accountSid) + "/Usage/Records/Daily.json"
+
+    for spec in specs {
+        cat := spec.text("category")
+        if fetched.has(cat) { continue }
+        res := twilioGetAll(
+            ctx,
+            http,
+            apiHost(),
+            path,
+            "usage_records",
+            Json {
+                Category: cat,
+                StartDate: startDate,
+                EndDate: endDate,
+                IncludeSubaccounts: includeSubaccounts
+            },
+            "next_page_uri",
+            false
+        )
+        if !res.flag("ok") {
+            return res
+        }
+        fetched.put(cat, res.rows("items"))
+    }
+
+    var out: Json[] = []
+    for spec in specs {
+        cat := spec.text("category")
+        field := spec.text("field")
+        records := fetched.getOr(cat, [])
+        var rawPoints: Json[] = []
+        var anyNonZero = false
+        for r in records {
+            sd := r.text("start_date")
+            if sd == "" { continue }
+            stamp := isoMillis(sd + "T00:00:00Z")
+            if !finite(stamp) { continue }
+            valJson := field == "price" ? parseNumVal(r.get("price")) : parseNumVal(r.get(field))
+            val := valJson.kind() == "number" ? valJson.asNum() : 0
+            if val != 0 { anyNonZero = true }
+            rawPoints.push(Json { timestamp: stamp, value: val })
+        }
+        if rawPoints.length == 0 || !anyNonZero { continue }
+        points := sorted(rawPoints, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+
+        var unit = spec.text("unit")
+        if field == "price" {
+            var foundUnit = ""
+            for r in records {
+                pu := r.text("price_unit")
+                if pu != "" {
+                    foundUnit = pu
+                    break
+                }
+            }
+            unit = toUpper(foundUnit != "" ? foundUnit : "usd")
+        }
+
+        var entry = Json { label: spec.text("label"), points }
+        if unit != "" {
+            entry = entry.set("unit", jsonValue(unit))
+        }
+        out.push(entry)
+    }
+
+    return Json { ok: true, items: out }
+}

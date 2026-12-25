@@ -1,0 +1,48 @@
+import { copyText } from "std/app"
+import { inputStyle, labelStyle, primary } from "../styles"
+
+export func RegistrationDialog(name: string, issue: string, busy: bool, edit: (name: string) => void, submit: () => void, close: () => void) {
+    return (
+        <div role="dialog" ariaModal ariaLabel="Register a bastion" class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6"
+            onKeyDown={(key: string) => { if key == "escape" { close() } }}>
+            <div onClickOutside={close} class="bg-surface-raised border border-border-strong rounded-xl w-full max-w-md shadow-2xl flex flex-col">
+                <div class="flex items-center justify-between px-5 py-4 border-b border-border">
+                    <h2 class="text-sm font-semibold text-on-surface-secondary">Register a bastion</h2>
+                    <button class="text-on-surface-faint hover:text-on-surface-tertiary text-lg" ariaLabel="Close" disabled={busy} onClick={close}>×</button>
+                </div>
+                <div class="p-5 flex flex-col gap-4">
+                    <div class="flex flex-col">
+                        <label class={labelStyle()} for="bastion-name">Name</label>
+                        <input autoFocus id="bastion-name" ariaLabel="Name" value={name} disabled={busy} placeholder="prod-egress-eu-west-1"
+                            class={inputStyle()} onInput={edit} onSubmit={submit} />
+                    </div>
+                    <p class="text-xs text-on-surface-muted whitespace-normal">You’ll receive a one-time enrollment token and a docker run command to start the agent container on your infrastructure. Copy the token then. You won’t be able to retrieve it again.</p>
+                    {issue != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{issue}</p> : null}
+                    <button class={primary() + " w-full py-2"} disabled={busy} onClick={submit}>{busy ? "Creating…" : "Create bastion"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func EnrollmentDialog(command: string, close: () => void) {
+    var failed = false
+    return (
+        <div role="dialog" ariaModal ariaLabel="Bastion created: start the agent" class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6"
+            onKeyDown={(key: string) => { if key == "escape" { close() } }}>
+            <div onClickOutside={close} class="bg-surface-raised border border-border-strong rounded-xl w-full max-w-2xl shadow-2xl p-5 flex flex-col">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-on-surface-secondary">Bastion created: start the agent</h2>
+                    <button class="text-on-surface-faint hover:text-on-surface-tertiary text-lg" ariaLabel="Close" onClick={close}>×</button>
+                </div>
+                <p class="text-xs text-on-surface-tertiary mb-3 whitespace-normal">Copy the command below and run it on your Docker host. The bastion will appear as Connected once the agent dials in. The token is shown only this once.</p>
+                <label class={labelStyle()} for="bastion-command">Run command</label>
+                <textarea id="bastion-command" ariaLabel="Run command" readOnly={true} value={command}
+                    class="bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 font-mono text-xs text-on-surface-secondary h-40 w-full" />
+                {failed ? <p role="alert" class="text-xs text-danger mt-2">Copy failed. Select the command to copy it manually.</p> : null}
+                <button class={primary() + " w-full mt-3 py-2"} onClick={() => { failed = !copyText(command) }}>Copy command to clipboard</button>
+                <p class="mt-4 text-xs text-on-surface-muted whitespace-normal">When adding a cloud account, pick this bastion in the “Egress via” dropdown. All control-plane API calls for that account will route through the agent.</p>
+            </div>
+        </div>
+    )
+}

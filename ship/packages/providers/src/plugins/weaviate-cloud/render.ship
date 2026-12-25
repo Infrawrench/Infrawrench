@@ -1,0 +1,382 @@
+import { jsonValue, readJson } from "std/json"
+import { substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func enrichNodesKey() string { return "__nodes" }
+export func enrichPropertiesKey() string { return "__properties" }
+export func enrichShardsKey() string { return "__shards" }
+export func enrichPermissionsKey() string { return "__permissions" }
+export func enrichCollectionsKey() string { return "__collectionNames" }
+
+func parseJsonArray(v: Json) Json[] {
+    if v.kind() != "string" || v.asText() == "" { return [] }
+    parsed := readJson(v.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+export func resourceStatus(resource: Json) string {
+    f := resource.get("fields")
+    s := f.text("status") != "" ? f.text("status") : f.text("activityStatus")
+    rt := resource.text("resourceTypeId")
+    if rt == "cluster" {
+        lifecycle := f.text("lifecycle")
+        if includes(["PENDING", "CREATING", "UPDATING", "WAITING", "DELETING"], lifecycle) {
+            return "provisioning"
+        }
+        if lifecycle == "FAILED" { return "error" }
+        if includes(["SUSPENDED", "EXPIRED", "DELETED"], lifecycle) { return "info" }
+        if s == "HEALTHY" { return "healthy" }
+        if s == "DEGRADED" { return "degraded" }
+        if s == "UNAVAILABLE" || s == "UNREACHABLE" { return "error" }
+        if s == "NOT_CONNECTED" { return "info" }
+        return "unknown"
+    }
+    if rt == "tenant" {
+        if s == "ACTIVE" { return "healthy" }
+        if s == "OFFLOADING" || s == "ONLOADING" { return "provisioning" }
+        return "info"
+    }
+    if rt == "backup" {
+        if s == "SUCCESS" { return "healthy" }
+        if s == "FAILED" { return "error" }
+        if s == "CANCELED" || s == "CANCELLING" { return "info" }
+        return "provisioning"
+    }
+    if rt == "db-user" {
+        return f.get("active").kind() == "boolean" && !f.flag("active") ? "info" : "healthy"
+    }
+    if rt == "collection" {
+        return f.num("vectorQueueLength") > 0 ? "provisioning" : "healthy"
+    }
+    return "info"
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func connectAction(resource: Json, signedIn: bool) Json {
+    f := resource.get("fields")
+    claimable := signedIn && f.text("clusterId") != ""
+    desc := claimable ?
+        "Paste an Admin API key from the cluster's API Keys panel in the Weaviate Cloud console. Leave it empty to take the key Weaviate Cloud shows once for a new cluster, if it has not been shown yet." :
+        "Paste an Admin API key from the cluster's API Keys panel in the Weaviate Cloud console."
+    return Json {
+        kind: "action",
+        label: f.text("connection") == "Connected key" ? "Replace API key" : "Connect",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command: "connect",
+            title: "Connect Infrawrench to this cluster",
+            description: desc,
+            fields: [
+                Json {
+                    key: "apiKey",
+                    label: "API key",
+                    kind: "password",
+                    required: !claimable
+                }
+            ],
+            submitLabel: "Connect"
+        }
+    }
+}
+
+func headerActions(resource: Json, signedIn: bool) Json[] {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    var out: Json[] = []
+    if rt == "cluster" {
+        conn := f.text("connection")
+        connected := conn != "Not connected"
+        if conn != "Account credentials" {
+            out.push(connectAction(resource, signedIn))
+        }
+        if conn == "Connected key" {
+            out.push(makeAction(
+                "Disconnect",
+                "disconnect",
+                "Forget this cluster's API key? The cluster keeps running; Infrawrench stops managing what is inside it.",
+                "Cluster disconnected.",
+                true
+            ))
+        }
+        if connected {
+            cols := parseJsonArray(f.get(enrichCollectionsKey()))
+            var policies: Json[] = []
+            for c in cols {
+                name := c.asText()
+                policies.push(Json { id: name, label: name })
+            }
+            dateStr := substring(isoFromMillis(now()), 0, 10)
+            out.push(Json {
+                kind: "action",
+                label: "Back up now",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "createBackup",
+                    title: "Back up the cluster",
+                    description: "Writes a backup through the cluster's backup module. Leave collections empty to include every collection.",
+                    fields: [
+                        Json {
+                            key: "id",
+                            label: "Backup ID",
+                            kind: "text",
+                            required: true,
+                            placeholder: "backup-" + dateStr,
+                            description: "Lowercase letters, digits, hyphens and underscores"
+                        },
+                        Json {
+                            key: "include",
+                            label: "Collections",
+                            kind: "policy-picker",
+                            required: false,
+                            policies
+                        }
+                    ],
+                    submitLabel: "Start backup"
+                }
+            })
+        }
+    } else if rt == "backup" {
+        st := f.text("status")
+        if st == "SUCCESS" {
+            out.push(makeAction(
+                "Restore",
+                "restore",
+                "Restore this backup? Collections in it must not exist on the cluster, so delete or rename them first.",
+                "Restore started.",
+                true
+            ))
+        } else if !includes(["FAILED", "CANCELED", "CANCELLING"], st) {
+            out.push(makeAction(
+                "Cancel",
+                "cancel",
+                "Cancel this backup?",
+                "Cancellation requested.",
+                true
+            ))
+        }
+    } else if rt == "db-user" {
+        out.push(makeAction(
+            "Rotate API key",
+            "rotate-key",
+            "Rotate this user's API key? The current key stops working at once.",
+            "Key rotated. The new key is in the API Key output.",
+            true
+        ))
+        if f.get("active").kind() == "boolean" && !f.flag("active") {
+            out.push(makeAction("Activate", "activate", "", "User activated.", false))
+        } else {
+            out.push(makeAction(
+                "Deactivate",
+                "deactivate",
+                "Deactivate this user? Requests with its key are refused until it is activated.",
+                "User deactivated.",
+                true
+            ))
+        }
+    } else if rt == "tenant" {
+        if f.text("activityStatus") != "ACTIVE" {
+            out.push(makeAction("Activate", "activate", "", "Tenant activating.", false))
+        } else {
+            out.push(makeAction(
+                "Deactivate",
+                "deactivate",
+                "Deactivate this tenant? It stops answering queries until it is activated.",
+                "Tenant deactivated.",
+                false
+            ))
+        }
+    }
+    out.push(Json {
+        kind: "action",
+        label: "Open Weaviate Cloud console",
+        action: Json { "type": "open-url", url: "https://console.weaviate.cloud/" }
+    })
+    out.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return out
+}
+
+func detailItems(resource: Json, types: Json[]) Json[] {
+    rtId := resource.text("resourceTypeId")
+    var typeDef = jsonValue(null)
+    for t in types {
+        if t.text("id") == rtId {
+            typeDef = t
+            break
+        }
+    }
+    fields := resource.get("fields")
+    var items: Json[] = []
+    if typeDef.kind() == "object" {
+        for fd in typeDef.rows("fields") {
+            key := fd.text("key")
+            v := fields.get(key)
+            if !v.present() { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            valText := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+            items.push(Json { key: fd.text("label"), value: valText })
+        }
+    }
+    return items
+}
+
+func makeTableSection(title: string, columns: Json[], rows: Json[]) Json {
+    var tableRows: Json[] = []
+    for cells in rows {
+        tableRows.push(Json { cells })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+func extraSections(resource: Json) Json[] {
+    f := resource.get("fields")
+    var out: Json[] = []
+    nodes := parseJsonArray(f.get(enrichNodesKey()))
+    if nodes.length > 0 {
+        out.push(makeTableSection("Nodes", [
+            Json { key: "name", label: "Node", mono: true },
+            Json { key: "status", label: "Status" },
+            Json { key: "version", label: "Version" },
+            Json { key: "objects", label: "Objects" },
+            Json { key: "shards", label: "Shards" },
+            Json { key: "mode", label: "Mode" }
+        ], nodes))
+    }
+    props := parseJsonArray(f.get(enrichPropertiesKey()))
+    if props.length > 0 {
+        out.push(makeTableSection("Properties", [
+            Json { key: "name", label: "Property", mono: true },
+            Json { key: "type", label: "Type" },
+            Json { key: "tokenization", label: "Tokenization" },
+            Json { key: "indexes", label: "Indexes" }
+        ], props))
+    }
+    shards := parseJsonArray(f.get(enrichShardsKey()))
+    if shards.length > 0 {
+        out.push(makeTableSection("Shards", [
+            Json { key: "node", label: "Node", mono: true },
+            Json { key: "name", label: "Shard", mono: true },
+            Json { key: "objects", label: "Objects" },
+            Json { key: "indexing", label: "Vector indexing" },
+            Json { key: "queue", label: "Queue" }
+        ], shards))
+    }
+    perms := parseJsonArray(f.get(enrichPermissionsKey()))
+    if perms.length > 0 {
+        out.push(makeTableSection("Permissions", [
+            Json { key: "action", label: "Action", mono: true },
+            Json { key: "scope", label: "Applies to" }
+        ], perms))
+    }
+    if resource.text("resourceTypeId") == "cluster" {
+        var children: Json[] = []
+        if f.text("connection") == "Not connected" {
+            children.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "Infrawrench has no API key for this cluster yet, so it cannot see inside it. Use Connect."
+            })
+        }
+        children.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Weaviate Cloud's provisioning API lists and creates free clusters only. Resizing, upgrading, deleting, paid tiers and organization members stay in the Weaviate Cloud console. Everything inside a connected cluster (collections, tenants, aliases, backups, users and roles) is managed here."
+        })
+        out.push(Json {
+            kind: "section",
+            title: "Cluster management",
+            children
+        })
+    }
+    return out
+}
+
+export func renderWeaviateDetail(resource: Json, types: Json[], signedIn: bool) Json {
+    f := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: detailItems(resource, types) }]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), types, rtId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connection",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    for sec in extraSections(resource) {
+        sections.push(sec)
+    }
+    schema := Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            resourceTypeDisplayName(types, rtId),
+            f.text("version"),
+            f.text("region"),
+            f.text("tier"),
+            f.text("collection")
+        ]),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource, signedIn)
+    }
+    return withDetailMetricsCapability(schema, types, rtId, 0)
+}
+
+export func renderWeaviateSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

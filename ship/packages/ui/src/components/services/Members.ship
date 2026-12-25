@@ -1,0 +1,85 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+
+func memberPath(item: string) string {
+    return "/resource/" + encodeUrlComponent(jsonField(item,"accountId")) + "/" + encodeUrlComponent(jsonField(item,"resourceId")) + "?plugin=" + encodeUrlComponent(jsonField(item,"pluginId")) + "&type=" + encodeUrlComponent(jsonField(item,"resourceTypeId"))
+}
+
+func memberLabel(item: string) string {
+    return jsonField(item,"source") == "manual" ? "Remove" : "Exclude"
+}
+
+func memberSource(item: string) string {
+    return jsonField(item,"source") == "manual" ? "Added by hand" : "Rule " + (parseNumber(jsonField(item,"ruleIndex")) + 1)
+}
+
+export func Members(detail: string, busy: bool, open: (dest: string, title: string) => void, update: (rid: string, restore: bool) => void, add: () => void) {
+    rows := jsonSubArray(detail,"members")
+    excluded := jsonSubArray(detail,"excluded")
+    return (
+        <section class="flex flex-col shrink-0">
+            <div class="flex items-center justify-between mb-2">
+                <span class="text-sm font-semibold text-on-surface">{"Members (" + rows.length + ")"}</span>
+                <button disabled={busy} class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" onClick={add}>Add resources</button>
+            </div>
+            {rows.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No members yet. Add resources by hand or with a membership rule.</span>
+            ) : (
+                <div class="flex flex-col overflow-x-auto" role="table" ariaLabel="Members">
+                    <div class="flex flex-col min-w-[680px]">
+                        <div class="flex items-center py-1.5 text-xs text-on-surface-secondary font-medium" role="row">
+                            <span class="flex-1 pr-3">Resource</span>
+                            <span class="w-7/50 pr-3">Provider</span>
+                            <span class="w-7/50 pr-3">Account</span>
+                            <span class="w-1/4 pr-3">Source</span>
+                            <span class="w-1/6 pr-3">Owner</span>
+                            <div class="w-20" />
+                        </div>
+                        {rows.map((item) => (
+                            <div role="row" class="flex items-center border-t border-border hover:bg-surface-sunken text-sm py-1.5 text-on-surface-secondary">
+                                <div class="flex flex-1 min-w-0 items-center gap-1.5 pr-3">
+                                    {jsonField(item,"missing") == "true" ? (
+                                        <div class="flex items-center gap-1.5">
+                                            <span class="text-on-surface truncate">{jsonField(item,"resourceName")}</span>
+                                            <icon name="incidents" title="This resource was deleted upstream" class="size-3.5 text-warning" />
+                                        </div>
+                                    ) : (
+                                        <button class="text-on-surface hover:underline truncate text-left"
+                                            onClick={() => { open(memberPath(item),jsonField(item,"resourceName")) }}>{jsonField(item,"resourceName")}</button>
+                                    )}
+                                </div>
+                                <span class="w-7/50 pr-3 truncate">{jsonField(item,"pluginId")}</span>
+                                <span class="w-7/50 pr-3 truncate">{jsonField(item,"accountName") == "" ? "Unknown account" : jsonField(item,"accountName")}</span>
+                                <span class="w-1/4 pr-3 truncate">{memberSource(item)}</span>
+                                <span class="w-1/6 pr-3 truncate">{jsonField(jsonField(item,"owner"),"displayName") == "" ? "-" : jsonField(jsonField(item,"owner"),"displayName")}</span>
+                                <div class="w-20 flex justify-end">
+                                    <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                                        ariaLabel={memberLabel(item) + " " + jsonField(item,"resourceName")}
+                                        title={jsonField(item,"source") == "rule" ? "Exclude this resource even while a rule matches it" : "Remove"}
+                                        onClick={() => { update(jsonField(item,"resourceId"),false) }}>{memberLabel(item)}</button>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+            {excluded.length > 0 ? (
+                <div class="flex flex-col mt-3">
+                    <span class="text-xs font-semibold text-on-surface-secondary mb-1">Excluded</span>
+                    <span class="text-xs text-on-surface-faint mb-1.5">A rule matches these, but they were taken out of the service.</span>
+                    {excluded.map((item) => (
+                        <div class="flex items-center gap-2 text-sm">
+                            <div class="flex items-center flex-1 min-w-0 gap-1 text-on-surface-secondary">
+                                <span class="truncate">{jsonField(item,"resourceName")}</span>
+                                <span class="text-xs text-on-surface-faint">{"· " + jsonField(item,"pluginId") + (jsonField(item,"accountName") == "" ? "" : " · " + jsonField(item,"accountName"))}</span>
+                            </div>
+                            <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50"
+                                disabled={busy} ariaLabel={"Restore " + jsonField(item,"resourceName")} onClick={() => { update(jsonField(item,"resourceId"),true) }}>Restore</button>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </section>
+    )
+}

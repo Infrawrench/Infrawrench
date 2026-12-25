@@ -1,0 +1,925 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, replace, startsWith } from "std/str"
+import { round } from "std/math"
+import { includes, sorted } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { stripeApiVersion, formatMoney } from "./api"
+import {
+    rtAccount,
+    rtConnectedAccount,
+    rtWebhookEndpoint,
+    rtEventDestination,
+    rtProduct,
+    rtPrice,
+    rtMeter,
+    rtPayout,
+    rtReportRun,
+    rtSigmaRun
+} from "./mappers"
+
+export func defaultMetricsWindowMs() number { return 30 * 24 * 60 * 60 * 1000 }
+
+export func stashSubscriptions() string { return "__subscriptions__" }
+export func stashFailedEvents() string { return "__failedEvents__" }
+export func stashBalance() string { return "__balance__" }
+export func stashEnrichError() string { return "__enrichError__" }
+
+func parseStash(resource: Json, key: string) Json {
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return jsonValue(null) }
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func fieldStr(resource: Json, key: string) string {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return val.asText()
+}
+
+func fieldIsFalse(resource: Json, key: string) bool {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return false }
+    val := fields.get(key)
+    return val.kind() == "boolean" && !val.asBool()
+}
+
+func fieldIsTrue(resource: Json, key: string) bool {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return false }
+    val := fields.get(key)
+    return val.kind() == "boolean" && val.asBool()
+}
+
+func dash(val: string) string {
+    return val != "" ? val : "—"
+}
+
+func yesNo(resource: Json, key: string) string {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "—" }
+    val := fields.get(key)
+    if val.kind() != "boolean" { return "—" }
+    return val.asBool() ? "Yes" : "No"
+}
+
+func kv(pairs: Json[], copyable: string[]) Json {
+    var items: Json[] = []
+    for pair in pairs {
+        k := pair.text("k")
+        v := pair.text("v")
+        var item = Json { key: k, value: dash(v) }
+        if includes(copyable, k) && v != "" {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func pair(k: string, v: string) Json {
+    return Json { k, v }
+}
+
+func section(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if destructive { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func dot(status: string, label: string) Json {
+    var out = Json { kind: "status-dot", status }
+    if label != "" { out = out.set("label", jsonValue(label)) }
+    return out
+}
+
+func replaceDotUnderscore(text: string) string {
+    return replace(replace(text, ".", " "), "_", " ")
+}
+
+func accountIssue(resource: Json) Json {
+    disabled := fieldStr(resource, "disabledReason")
+    fields := resource.get("fields")
+    pastDue := fields.get("requirementsPastDue").kind() == "number" ? fields.num("requirementsPastDue") : 0
+    due := fields.get("requirementsDue").kind() == "number" ? fields.num("requirementsDue") : 0
+    if disabled != "" { return dot("error", "Disabled: " + replaceDotUnderscore(disabled)) }
+    if pastDue > 0 { return dot("error", "" + pastDue + " verification requirement(s) past due") }
+    if fieldIsFalse(resource, "chargesEnabled") { return dot("degraded", "Charges are not enabled") }
+    if fieldIsFalse(resource, "payoutsEnabled") { return dot("degraded", "Payouts are not enabled") }
+    if due > 0 { return dot("degraded", "" + due + " verification requirement(s) due") }
+    return dot("healthy", "Active")
+}
+
+export func statusFor(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    status := fieldStr(resource, "status")
+    if rtId == rtAccount() || rtId == rtConnectedAccount() {
+        return accountIssue(resource)
+    }
+    if rtId == rtWebhookEndpoint() {
+        return status == "disabled" ? dot("degraded", "Disabled: receives no events") : dot("healthy", "Enabled")
+    }
+    if rtId == rtEventDestination() {
+        if status == "disabled" {
+            reason := fieldStr(resource, "disabledReason")
+            if reason != "" && reason != "user" {
+                return dot("error", "Disabled by Stripe: " + replace(reason, "_", " "))
+            }
+            return dot("degraded", "Disabled: receives no events")
+        }
+        src := fieldStr(resource, "awsEventSourceStatus") != "" ? fieldStr(resource, "awsEventSourceStatus") : fieldStr(resource, "azurePartnerTopicStatus")
+        if src != "" && src != "active" {
+            return dot("degraded", "Event source is " + replace(src, "_", " ") + "; activate it in your cloud console")
+        }
+        return dot("healthy", "Enabled")
+    }
+    if rtId == rtProduct() || rtId == rtPrice() {
+        return fieldIsFalse(resource, "active") ? dot("info", "Archived") : dot("healthy", "Active")
+    }
+    if rtId == rtMeter() {
+        return status == "inactive" ? dot("info", "Deactivated") : dot("healthy", "Active")
+    }
+    if rtId == rtPayout() {
+        if status == "paid" { return dot("healthy", "Paid") }
+        if status == "failed" {
+            why := fieldStr(resource, "failureMessage") != "" ? fieldStr(resource, "failureMessage") : fieldStr(resource, "failureCode")
+            return dot("error", why != "" ? "Failed: " + why : "Payout failed")
+        }
+        if status == "canceled" { return dot("info", "Canceled") }
+        lbl := replace(status, "_", " ")
+        return dot("provisioning", lbl != "" ? lbl : "Pending")
+    }
+    if rtId == rtReportRun() || rtId == rtSigmaRun() {
+        if status == "succeeded" || status == "completed" { return dot("healthy", "Succeeded") }
+        if status == "failed" {
+            why := fieldStr(resource, "error")
+            return dot("error", why != "" ? "Failed: " + why : "Run failed")
+        }
+        if status == "timed_out" { return dot("error", "Timed out") }
+        if status == "canceled" { return dot("info", "Canceled") }
+        return dot("provisioning", status != "" ? status : "Pending")
+    }
+    return dot("unknown", "")
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: statusFor(resource)
+    }
+}
+
+func moneyList(listVal: Json) string {
+    if listVal.kind() != "array" { return "" }
+    var out = ""
+    for a in listVal.list() {
+        if a.kind() != "object" { continue }
+        if a.get("amount").kind() != "number" || a.text("currency") == "" { continue }
+        part := formatMoney(a.num("amount"), a.text("currency"))
+        out = out == "" ? part : out + ", " + part
+    }
+    return out
+}
+
+func eventsTable(events: string) Json {
+    var list: string[] = []
+    for item in split(events, ",") {
+        t := trim(item)
+        if t != "" { list.push(t) }
+    }
+    if list.length == 0 {
+        return Json { kind: "text", variant: "muted", content: "No events selected." }
+    }
+    if includes(list, "*") {
+        return Json {
+            kind: "text",
+            content: "All events (`*`), except those Stripe requires you to select explicitly."
+        }
+    }
+    var rows: Json[] = []
+    for ev in list {
+        rows.push(Json { cells: Json { event: ev } })
+    }
+    return Json {
+        kind: "table",
+        columns: [Json { key: "event", label: "Event (" + list.length + ")", mono: true }],
+        rows
+    }
+}
+
+func renderAccount(resource: Json, dashboard: string) Json {
+    balance := parseStash(resource, stashBalance())
+    subs := parseStash(resource, stashSubscriptions())
+    failed := parseStash(resource, stashFailedEvents())
+    outputs := resource.get("resolvedOutputs")
+    enrichError := outputs.kind() == "object" ? outputs.text(stashEnrichError()) : ""
+    mode := fieldStr(resource, "mode")
+
+    var sections: Json[] = [
+        section("Account", [
+            kv([
+                pair("Account ID", fieldStr(resource, "accountId")),
+                pair("Name", fieldStr(resource, "name")),
+                pair("Email", fieldStr(resource, "email")),
+                pair("Country", fieldStr(resource, "country")),
+                pair("Default Currency", fieldStr(resource, "defaultCurrency")),
+                pair("Business Type", fieldStr(resource, "businessType")),
+                pair("Mode", mode == "live" ? "Live" : "Test / sandbox"),
+                pair("Statement Descriptor", fieldStr(resource, "statementDescriptor")),
+                pair("Pinned API Version", stripeApiVersion())
+            ], ["Account ID"])
+        ]),
+        section("Capabilities", [
+            kv([
+                pair("Charges Enabled", yesNo(resource, "chargesEnabled")),
+                pair("Payouts Enabled", yesNo(resource, "payoutsEnabled")),
+                pair("Details Submitted", yesNo(resource, "detailsSubmitted")),
+                pair("Requirements Due", fieldStr(resource, "requirementsDue")),
+                pair("Requirements Past Due", fieldStr(resource, "requirementsPastDue")),
+                pair("Deadline", fieldStr(resource, "requirementsDeadline")),
+                pair("Disabled Reason", fieldStr(resource, "disabledReason")),
+                pair("Payout Schedule", fieldStr(resource, "payoutSchedule"))
+            ], [])
+        ]),
+        section("Balance", [
+            kv([
+                pair("Available", balance.kind() == "object" ? moneyList(balance.get("available")) : fieldStr(resource, "availableBalance")),
+                pair("Pending", balance.kind() == "object" ? moneyList(balance.get("pending")) : fieldStr(resource, "pendingBalance")),
+                pair("Instant Payout Available", balance.kind() == "object" ? moneyList(balance.get("instantAvailable")) : ""),
+                pair("Connect Reserved", balance.kind() == "object" ? moneyList(balance.get("connectReserved")) : "")
+            ], [])
+        ])
+    ]
+
+    if subs.kind() == "object" {
+        byStatus := subs.get("byStatus")
+        var statusEntries: Json[] = []
+        if byStatus.kind() == "object" {
+            for k in byStatus.keys() {
+                statusEntries.push(Json { k, count: byStatus.num(k) })
+            }
+        }
+        statusEntries = sorted(statusEntries, (a: Json, b: Json) => b.num("count") - a.num("count"))
+        var statusRows: Json[] = []
+        for e in statusEntries {
+            statusRows.push(Json {
+                cells: Json {
+                    status: replace(e.text("k"), "_", " "),
+                    count: "" + e.num("count")
+                }
+            })
+        }
+
+        mrrObj := subs.get("mrrMinor")
+        var mrr = ""
+        if mrrObj.kind() == "object" {
+            for cur in mrrObj.keys() {
+                part := formatMoney(round(mrrObj.num(cur)), cur)
+                mrr = mrr == "" ? part : mrr + ", " + part
+            }
+        }
+        totalSuffix := subs.flag("truncated") ? " (most recent only)" : ""
+        var subChildren: Json[] = [
+            kv([
+                pair("Monthly Recurring Revenue", mrr != "" ? mrr : "None"),
+                pair("Subscriptions Read", "" + subs.num("total") + totalSuffix),
+                pair("Canceling at Period End", "" + subs.num("cancelingAtPeriodEnd"))
+            ], [])
+        ]
+        if statusRows.length > 0 {
+            subChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "status", label: "Status" },
+                    Json { key: "count", label: "Subscriptions" }
+                ],
+                rows: statusRows
+            })
+        }
+        subChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Monthly recurring revenue normalises each active, trialing or past-due subscription's licensed items to a month at list price, before discounts and tax. Metered items are excluded because their amount depends on usage."
+        })
+        sections.push(section("Subscriptions", subChildren))
+    }
+
+    if failed.kind() == "array" {
+        failedList := failed.list()
+        var failChildren: Json[] = []
+        if failedList.length == 0 {
+            failChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "No events failed to deliver in the last 30 days."
+            })
+        } else {
+            var failRows: Json[] = []
+            for e in failedList {
+                failRows.push(Json {
+                    cells: Json {
+                        "type": e.text("type"),
+                        created: e.text("created"),
+                        pending: "" + e.num("pendingWebhooks"),
+                        id: e.text("id")
+                    }
+                })
+            }
+            failChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "type", label: "Event" },
+                    Json { key: "created", label: "Created" },
+                    Json { key: "pending", label: "Endpoints Still Retrying" },
+                    Json { key: "id", label: "Event ID", mono: true }
+                ],
+                rows: failRows
+            })
+        }
+        failChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Events at least one webhook endpoint failed to acknowledge. Stripe retries for up to three days; it does not say which endpoint failed, so check each endpoint's delivery log in the Dashboard."
+        })
+        sections.push(section("Failing Webhook Deliveries", failChildren))
+    }
+
+    if enrichError != "" {
+        sections.push(section("Partial Data", [Json { kind: "text", variant: "muted", content: enrichError }]))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Account", mode == "live" ? "Live" : "Test"]),
+        status: accountIssue(resource),
+        sections,
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Open Dashboard",
+                action: Json { "type": "open-url", url: dashboard + "/dashboard" }
+            },
+            Json {
+                kind: "action",
+                label: "API keys",
+                action: Json { "type": "open-url", url: dashboard + "/apikeys" }
+            }
+        ],
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderConnectedAccount(resource: Json) Json {
+    outputs := resource.get("resolvedOutputs")
+    url := outputs.kind() == "object" ? outputs.text("dashboardUrl") : ""
+    var actions: Json[] = [refreshAction()]
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open in Dashboard",
+            action: Json { "type": "open-url", url }
+        })
+    }
+    if startsWith(fieldStr(resource, "disabledReason"), "rejected") {
+        actions.push(pluginAction("Unreject account", "unreject", "Restore this rejected connected account?", "Account restored.", false))
+    } else {
+        actions.push(pluginAction(
+            "Reject account",
+            "reject",
+            "Reject this connected account? It can no longer take charges or receive payouts. Stripe only allows it for accounts where your platform is liable for losses.",
+            "Account rejected.",
+            true
+        ))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Connected Account", fieldStr(resource, "country")]),
+        status: accountIssue(resource),
+        sections: [
+            section("Account", [
+                kv([
+                    pair("Account ID", fieldStr(resource, "accountId")),
+                    pair("Email", fieldStr(resource, "email")),
+                    pair("Country", fieldStr(resource, "country")),
+                    pair("Default Currency", fieldStr(resource, "defaultCurrency")),
+                    pair("Type", fieldStr(resource, "type")),
+                    pair("Created", fieldStr(resource, "created"))
+                ], ["Account ID"])
+            ]),
+            section("Controller", [
+                kv([
+                    pair("Dashboard Access", fieldStr(resource, "dashboard")),
+                    pair("Requirement Collection", fieldStr(resource, "requirementCollection")),
+                    pair("Negative Balance Liability", fieldStr(resource, "lossesPayer")),
+                    pair("Stripe Fees Paid By", fieldStr(resource, "feesPayer"))
+                ], [])
+            ]),
+            section("Capabilities", [
+                kv([
+                    pair("Charges Enabled", yesNo(resource, "chargesEnabled")),
+                    pair("Payouts Enabled", yesNo(resource, "payoutsEnabled")),
+                    pair("Details Submitted", yesNo(resource, "detailsSubmitted")),
+                    pair("Requirements Due", fieldStr(resource, "requirementsDue")),
+                    pair("Requirements Past Due", fieldStr(resource, "requirementsPastDue")),
+                    pair("Deadline", fieldStr(resource, "requirementsDeadline")),
+                    pair("Disabled Reason", fieldStr(resource, "disabledReason"))
+                ], [])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderWebhookEndpoint(resource: Json, dashboard: string) Json {
+    disabled := fieldStr(resource, "status") == "disabled"
+    failed := parseStash(resource, stashFailedEvents())
+    id := resource.text("externalId")
+    apiVer := fieldStr(resource, "apiVersion")
+    var sections: Json[] = [
+        section("Endpoint", [
+            kv([
+                pair("URL", fieldStr(resource, "url")),
+                pair("Description", fieldStr(resource, "description")),
+                pair("Status", fieldStr(resource, "status")),
+                pair("API Version", apiVer != "" ? apiVer : "Account default"),
+                pair("Events From", fieldIsTrue(resource, "connect") ? "Connected accounts" : "This account"),
+                pair("Connect Application", fieldStr(resource, "application")),
+                pair("Endpoint ID", fieldStr(resource, "endpointId")),
+                pair("Created", fieldStr(resource, "created"))
+            ], ["URL", "Endpoint ID"])
+        ]),
+        section("Enabled Events", [eventsTable(fieldStr(resource, "enabledEvents"))]),
+        section("Signing Secret", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Stripe returns the whsec_… signing secret only when the endpoint is created. Endpoints created from Infrawrench keep it as the Signing Secret output; for others, reveal or roll it in the Dashboard."
+            }
+        ])
+    ]
+    if failed.kind() == "array" && failed.list().length > 0 {
+        var failRows: Json[] = []
+        for e in failed.list() {
+            failRows.push(Json {
+                cells: Json {
+                    "type": e.text("type"),
+                    created: e.text("created"),
+                    pending: "" + e.num("pendingWebhooks")
+                }
+            })
+        }
+        sections.push(section("Recent Failed Deliveries", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "type", label: "Event" },
+                    Json { key: "created", label: "Created" },
+                    Json { key: "pending", label: "Endpoints Still Retrying" }
+                ],
+                rows: failRows
+            },
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Events of a type this endpoint subscribes to that at least one endpoint failed to acknowledge in the last 30 days. Stripe does not say which endpoint failed: the Dashboard's delivery log does."
+            }
+        ]))
+    }
+    var toggleAction = pluginAction(
+        "Disable",
+        "disable",
+        "Disable this endpoint? Stripe stops sending it events until you enable it again.",
+        "Endpoint disabled.",
+        false
+    )
+    if disabled {
+        toggleAction = pluginAction("Enable", "enable", "", "Endpoint enabled.", false)
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Webhook Endpoint", fieldStr(resource, "status")]),
+        status: statusFor(resource),
+        sections,
+        headerActions: [
+            refreshAction(),
+            toggleAction,
+            Json {
+                kind: "action",
+                label: "Delivery log",
+                action: Json { "type": "open-url", url: dashboard + "/workbench/webhooks/" + id }
+            }
+        ]
+    }
+}
+
+func renderEventDestination(resource: Json, dashboard: string) Json {
+    destType := fieldStr(resource, "type")
+    disabled := fieldStr(resource, "status") == "disabled"
+    var targetPairs: Json[] = []
+    if destType == "webhook_endpoint" {
+        targetPairs = [pair("Webhook URL", fieldStr(resource, "url"))]
+    } else if destType == "amazon_eventbridge" {
+        targetPairs = [
+            pair("AWS Account", fieldStr(resource, "awsAccountId")),
+            pair("AWS Region", fieldStr(resource, "awsRegion")),
+            pair("Event Source ARN", fieldStr(resource, "awsEventSourceArn")),
+            pair("Event Source Status", fieldStr(resource, "awsEventSourceStatus"))
+        ]
+    } else {
+        targetPairs = [
+            pair("Azure Subscription", fieldStr(resource, "azureSubscriptionId")),
+            pair("Resource Group", fieldStr(resource, "azureResourceGroup")),
+            pair("Region", fieldStr(resource, "azureRegion")),
+            pair("Partner Topic", fieldStr(resource, "azurePartnerTopicName")),
+            pair("Partner Topic Status", fieldStr(resource, "azurePartnerTopicStatus"))
+        ]
+    }
+    pending := fieldStr(resource, "awsEventSourceStatus") == "pending" ||
+        fieldStr(resource, "azurePartnerTopicStatus") == "pending"
+    var targetChildren: Json[] = [kv(targetPairs, ["Webhook URL", "Event Source ARN"])]
+    if pending {
+        var pendingMsg = "Stripe created a partner topic in your Azure subscription. Activate it in the Event Grid console to start receiving events."
+        if destType == "amazon_eventbridge" {
+            pendingMsg = "Stripe created a partner event source in your AWS account. Associate it with an event bus in the EventBridge console to start receiving events."
+        }
+        targetChildren.push(Json { kind: "text", variant: "muted", content: pendingMsg })
+    }
+    var toggleAction = pluginAction(
+        "Disable",
+        "disable",
+        "Disable this destination? Stripe stops sending it events until you enable it again.",
+        "Destination disabled.",
+        false
+    )
+    if disabled {
+        toggleAction = pluginAction("Enable", "enable", "", "Destination enabled.", false)
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Event Destination", replace(destType, "_", " ")]),
+        status: statusFor(resource),
+        sections: [
+            section("Destination", [
+                kv([
+                    pair("Name", fieldStr(resource, "name")),
+                    pair("Description", fieldStr(resource, "description")),
+                    pair("Type", replace(destType, "_", " ")),
+                    pair("Payload", fieldStr(resource, "eventPayload")),
+                    pair("Snapshot API Version", fieldStr(resource, "snapshotApiVersion")),
+                    pair("Events From", fieldStr(resource, "eventsFrom")),
+                    pair("Status", fieldStr(resource, "status")),
+                    pair("Disabled Reason", fieldStr(resource, "disabledReason")),
+                    pair("Destination ID", fieldStr(resource, "destinationId")),
+                    pair("Created", fieldStr(resource, "created")),
+                    pair("Updated", fieldStr(resource, "updated"))
+                ], ["Destination ID"])
+            ]),
+            section("Target", targetChildren),
+            section("Enabled Events", [eventsTable(fieldStr(resource, "enabledEvents"))])
+        ],
+        headerActions: [
+            refreshAction(),
+            toggleAction,
+            pluginAction("Send ping", "ping", "", "Ping event sent.", false),
+            Json {
+                kind: "action",
+                label: "Open in Workbench",
+                action: Json { "type": "open-url", url: dashboard + "/workbench/event-destinations/" + resource.text("externalId") }
+            }
+        ]
+    }
+}
+
+func renderProduct(resource: Json) Json {
+    active := !fieldIsFalse(resource, "active")
+    outputs := resource.get("resolvedOutputs")
+    url := outputs.kind() == "object" ? outputs.text("dashboardUrl") : ""
+    var archiveAction = pluginAction("Unarchive", "unarchive", "", "Product restored.", false)
+    if active {
+        archiveAction = pluginAction(
+            "Archive",
+            "archive",
+            "Archive this product? It can no longer be added to new checkouts or subscriptions; existing subscriptions keep billing.",
+            "Product archived.",
+            false
+        )
+    }
+    var actions: Json[] = [refreshAction(), archiveAction]
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open in Dashboard",
+            action: Json { "type": "open-url", url }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Product", active ? "Active" : "Archived"]),
+        status: statusFor(resource),
+        sections: [
+            section("Product", [
+                kv([
+                    pair("Name", fieldStr(resource, "name")),
+                    pair("Description", fieldStr(resource, "description")),
+                    pair("Product ID", fieldStr(resource, "productId")),
+                    pair("Default Price", fieldStr(resource, "defaultPrice")),
+                    pair("Unit Label", fieldStr(resource, "unitLabel")),
+                    pair("Statement Descriptor", fieldStr(resource, "statementDescriptor")),
+                    pair("Tax Code", fieldStr(resource, "taxCode")),
+                    pair("URL", fieldStr(resource, "url")),
+                    pair("Created", fieldStr(resource, "created")),
+                    pair("Updated", fieldStr(resource, "updated"))
+                ], ["Product ID"])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderPrice(resource: Json, dashboard: string) Json {
+    active := !fieldIsFalse(resource, "active")
+    interval := fieldStr(resource, "interval")
+    var sections: Json[] = [
+        section("Price", [
+            kv([
+                pair("Price ID", fieldStr(resource, "priceId")),
+                pair("Nickname", fieldStr(resource, "nickname")),
+                pair("Amount", fieldStr(resource, "amount")),
+                pair("Currency", fieldStr(resource, "currency")),
+                pair("Type", replace(fieldStr(resource, "type"), "_", " ")),
+                pair("Billing Scheme", replace(fieldStr(resource, "billingScheme"), "_", " ")),
+                pair("Lookup Key", fieldStr(resource, "lookupKey")),
+                pair("Tax Behavior", fieldStr(resource, "taxBehavior")),
+                pair("Product", fieldStr(resource, "productId")),
+                pair("Created", fieldStr(resource, "created"))
+            ], ["Price ID", "Lookup Key"])
+        ])
+    ]
+    if interval != "" {
+        sections.push(section("Recurring", [
+            kv([
+                pair("Interval", interval),
+                pair("Interval Count", fieldStr(resource, "intervalCount")),
+                pair("Usage Type", fieldStr(resource, "usageType")),
+                pair("Meter", fieldStr(resource, "meterId"))
+            ], [])
+        ]))
+    }
+    var archiveAction = pluginAction("Unarchive", "unarchive", "", "Price restored.", false)
+    if active {
+        archiveAction = pluginAction(
+            "Archive",
+            "archive",
+            "Archive this price? New purchases can no longer use it; existing subscriptions keep billing at it.",
+            "Price archived.",
+            false
+        )
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Price", fieldStr(resource, "amount")]),
+        status: statusFor(resource),
+        sections,
+        headerActions: [
+            refreshAction(),
+            archiveAction,
+            Json {
+                kind: "action",
+                label: "Open in Dashboard",
+                action: Json { "type": "open-url", url: dashboard + "/prices/" + resource.text("externalId") }
+            }
+        ]
+    }
+}
+
+func renderMeter(resource: Json, dashboard: string) Json {
+    active := fieldStr(resource, "status") != "inactive"
+    win := fieldStr(resource, "eventTimeWindow")
+    custKey := fieldStr(resource, "customerPayloadKey")
+    valKey := fieldStr(resource, "valuePayloadKey")
+    var toggleAction = pluginAction("Reactivate", "reactivate", "", "Meter reactivated.", false)
+    if active {
+        toggleAction = pluginAction(
+            "Deactivate",
+            "deactivate",
+            "Deactivate this meter? Stripe rejects new meter events for it, and prices on it stop accruing usage.",
+            "Meter deactivated.",
+            false
+        )
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Billing Meter", fieldStr(resource, "eventName")]),
+        status: statusFor(resource),
+        sections: [
+            section("Meter", [
+                kv([
+                    pair("Meter ID", fieldStr(resource, "meterId")),
+                    pair("Display Name", fieldStr(resource, "displayName")),
+                    pair("Event Name", fieldStr(resource, "eventName")),
+                    pair("Aggregation", fieldStr(resource, "aggregation")),
+                    pair("Customer Payload Key", custKey),
+                    pair("Value Payload Key", valKey),
+                    pair("Pre-aggregation Window", win != "" ? win : "None"),
+                    pair("Status", fieldStr(resource, "status")),
+                    pair("Deactivated", fieldStr(resource, "deactivatedAt")),
+                    pair("Created", fieldStr(resource, "created"))
+                ], ["Meter ID", "Event Name"])
+            ]),
+            section("Recording Usage", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Send meter events named \"" + fieldStr(resource, "eventName") + "\" with the customer id under \"" + (custKey != "" ? custKey : "stripe_customer_id") + "\" and the quantity under \"" + (valKey != "" ? valKey : "value") + "\" in the payload. The Metrics tab charts daily usage for the customers subscribed to prices on this meter."
+                }
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            toggleAction,
+            Json {
+                kind: "action",
+                label: "Open in Dashboard",
+                action: Json { "type": "open-url", url: dashboard + "/meters/" + resource.text("externalId") }
+            }
+        ]
+    }
+}
+
+func renderPayout(resource: Json, dashboard: string) Json {
+    cancellable := fieldStr(resource, "status") == "pending" && fieldIsFalse(resource, "automatic")
+    var sections: Json[] = [
+        section("Payout", [
+            kv([
+                pair("Payout ID", fieldStr(resource, "payoutId")),
+                pair("Amount", fieldStr(resource, "amount")),
+                pair("Status", replace(fieldStr(resource, "status"), "_", " ")),
+                pair("Arrival Date", fieldStr(resource, "arrivalDate")),
+                pair("Method", fieldStr(resource, "method")),
+                pair("Destination Type", replace(fieldStr(resource, "type"), "_", " ")),
+                pair("Destination", fieldStr(resource, "destination")),
+                pair("Automatic", yesNo(resource, "automatic")),
+                pair("Reconciliation", replace(fieldStr(resource, "reconciliationStatus"), "_", " ")),
+                pair("Statement Descriptor", fieldStr(resource, "statementDescriptor")),
+                pair("Description", fieldStr(resource, "description")),
+                pair("Created", fieldStr(resource, "created"))
+            ], ["Payout ID"])
+        ])
+    ]
+    if fieldStr(resource, "failureCode") != "" || fieldStr(resource, "failureMessage") != "" {
+        sections.push(section("Failure", [
+            kv([
+                pair("Code", fieldStr(resource, "failureCode")),
+                pair("Message", fieldStr(resource, "failureMessage"))
+            ], [])
+        ]))
+    }
+    var actions: Json[] = [refreshAction()]
+    if cancellable {
+        actions.push(pluginAction(
+            "Cancel payout",
+            "cancel",
+            "Cancel this payout? The funds return to your available balance.",
+            "Payout canceled.",
+            true
+        ))
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Open in Dashboard",
+        action: Json { "type": "open-url", url: dashboard + "/payouts/" + resource.text("externalId") }
+    })
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Payout", replace(fieldStr(resource, "status"), "_", " ")]),
+        status: statusFor(resource),
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderReportRun(resource: Json, dashboard: string) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Report Run", fieldStr(resource, "status")]),
+        status: statusFor(resource),
+        sections: [
+            section("Report", [
+                kv([
+                    pair("Report Type", fieldStr(resource, "reportType")),
+                    pair("Status", fieldStr(resource, "status")),
+                    pair("From", fieldStr(resource, "intervalStart")),
+                    pair("To", fieldStr(resource, "intervalEnd")),
+                    pair("Currency", fieldStr(resource, "currency")),
+                    pair("Result File", fieldStr(resource, "fileId")),
+                    pair("Result Size (bytes)", fieldStr(resource, "fileSize")),
+                    pair("Succeeded", fieldStr(resource, "succeededAt")),
+                    pair("Error", fieldStr(resource, "error")),
+                    pair("Report Run ID", fieldStr(resource, "reportRunId")),
+                    pair("Created", fieldStr(resource, "created"))
+                ], ["Report Run ID", "Result File"]),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Report files need your API key to download. Open the run in the Dashboard's Reports section to download the CSV."
+                }
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Reports in Dashboard",
+                action: Json { "type": "open-url", url: dashboard + "/reports/hub" }
+            }
+        ]
+    }
+}
+
+func renderSigmaRun(resource: Json, dashboard: string) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Stripe Sigma Query Run", fieldStr(resource, "status")]),
+        status: statusFor(resource),
+        sections: [
+            section("Run", [
+                kv([
+                    pair("Title", fieldStr(resource, "title")),
+                    pair("Status", fieldStr(resource, "status")),
+                    pair("Data As Of", fieldStr(resource, "dataLoadTime")),
+                    pair("Result File", fieldStr(resource, "fileId")),
+                    pair("Result Size (bytes)", fieldStr(resource, "fileSize")),
+                    pair("Result Available Until", fieldStr(resource, "resultAvailableUntil")),
+                    pair("Error", fieldStr(resource, "error")),
+                    pair("Run ID", fieldStr(resource, "runId")),
+                    pair("Created", fieldStr(resource, "created"))
+                ], ["Run ID", "Result File"])
+            ]),
+            section("SQL", [
+                Json { kind: "text", variant: "mono", copyable: true, content: dash(fieldStr(resource, "sql")) }
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Open Sigma",
+                action: Json { "type": "open-url", url: dashboard + "/sigma/queries" }
+            }
+        ]
+    }
+}
+
+export func renderDetail(resource: Json, resourceTypes: Json[], dashboard: string) Json {
+    rtId := resource.text("resourceTypeId")
+    var base = Json {}
+    if rtId == rtAccount() {
+        base = renderAccount(resource, dashboard)
+    } else if rtId == rtConnectedAccount() {
+        base = renderConnectedAccount(resource)
+    } else if rtId == rtWebhookEndpoint() {
+        base = renderWebhookEndpoint(resource, dashboard)
+    } else if rtId == rtEventDestination() {
+        base = renderEventDestination(resource, dashboard)
+    } else if rtId == rtProduct() {
+        base = renderProduct(resource)
+    } else if rtId == rtPrice() {
+        base = renderPrice(resource, dashboard)
+    } else if rtId == rtMeter() {
+        base = renderMeter(resource, dashboard)
+    } else if rtId == rtPayout() {
+        base = renderPayout(resource, dashboard)
+    } else if rtId == rtReportRun() {
+        base = renderReportRun(resource, dashboard)
+    } else if rtId == rtSigmaRun() {
+        base = renderSigmaRun(resource, dashboard)
+    } else {
+        base = Json {
+            title: resource.text("displayName"),
+            subtitle: "Stripe",
+            sections: [section("Details", [kv([pair("ID", resource.text("externalId"))], [])])]
+        }
+    }
+    return withDetailMetricsCapability(base, resourceTypes, rtId, defaultMetricsWindowMs())
+}

@@ -1,0 +1,138 @@
+import { trim, len } from "std/str"
+import { finite, round, parseNumber } from "std/math"
+import { filter, includes } from "std/collections"
+import { keyed, dimensions } from "../dashboard/query/dimensions"
+import { entityPath, saveRecord } from "./feeds"
+
+export func alertDraft(original: Json) Json {
+    if original.text("id") == "" {
+        return Json { name: "", filters: [], groupBy: null, cadence: "weekly", thresholdPercent: 25,
+            thresholdAmountCents: 10000, direction: "increase", enabled: true }
+    }
+    return original
+}
+
+export func alertInput(input: Json, percent: string, amount: string) Json {
+    name := trim(input.text("name"))
+    if name == "" || len(name) > 120 { return Json { error: "Enter an alert name of up to 120 characters." } }
+    group := input.text("groupBy")
+    if group != "" && !includes(dimensions(),group) { return Json { error: "Choose a valid cost dimension." } }
+    if !includes(["daily","weekly","monthly"],input.text("cadence")) { return Json { error: "Choose an alert cadence." } }
+    if !includes(["increase","decrease","both"],input.text("direction")) { return Json { error: "Choose an alert direction." } }
+    terms := filter(input.rows("filters"),(row: Json) => row.rows("values").length > 0 || row.text("op") == "is_set" || row.text("op") == "is_not_set")
+    var body = Json { name, filters: terms, groupBy: null, cadence: input.text("cadence"), enabled: input.flag("enabled"),
+        direction: input.text("direction"), thresholdPercent: null, thresholdAmountCents: null }
+    if trim(percent) == "" && trim(amount) == "" { return Json { error: "Set a percent threshold, an amount threshold, or both." } }
+    if trim(percent) != "" {
+        pct := parseNumber(percent)
+        if !finite(pct) || round(pct) < 1 || round(pct) > 10000 { return Json { error: "Set a percent threshold from 1 to 10000." } }
+        body = body.set("thresholdPercent",round(pct))
+    }
+    if trim(amount) != "" {
+        value := parseNumber(amount)
+        if !finite(value) || round(value*100) <= 0 { return Json { error: "The amount threshold must be a positive number (or empty)." } }
+        body = body.set("thresholdAmountCents",round(value*100))
+    }
+    if group != "" { body = body.set("groupBy",group) }
+    if keyed(group) {
+        key := trim(input.text("groupByTagKey"))
+        if key == "" { return Json { error: "Choose a tag key to group by." } }
+        body = body.set("groupByTagKey",key)
+    }
+    if input.get("emailRecipients").present() { body = body.set("emailRecipients",input.get("emailRecipients")) }
+    return saveRecord("/cost-alerts",input.text("id"),body)
+}
+
+export func anomalyJob(id: string, action: string, note: string) Json {
+    path := entityPath("/costs/anomalies",id)
+    if path == "" { return Json { error: "Choose an anomaly." } }
+    if action == "clear" { return Json { method: "DELETE", path: path + "/feedback" } }
+    if action == "expected" || action == "unexpected" {
+        return Json { method: "POST", path: path + "/feedback", body: Json { verdict: action } }
+    }
+    explanation := trim(note)
+    if explanation == "" || len(explanation) > 500 { return Json { error: "Enter an explanation of up to 500 characters." } }
+    return Json { method: "POST", path: path + "/acknowledge", body: Json { explanation } }
+}
+
+export func alertToolPath(mode: string) string {
+    if mode == "Suppressions" { return "/costs/anomaly-suppressions" }
+    if mode == "Precision" { return "/costs/anomaly-precision?months=6" }
+    if mode == "Tune alerts" { return "/costs/efficiency-alert-settings" }
+    return "/costs/anomaly-settings"
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func change_alerts_round_cents_retain_recipients_validate_grouping_and_anomalies() {
+        draft := alertDraft(Json {}).set("name", "  Spike  ")
+        job := alertInput(draft, "25.9", "12.34")
+        assert(job.equivalent(Json {
+            path: "/cost-alerts",
+            method: "POST",
+            body: draft.merge(Json { name: "Spike", thresholdPercent: 26, thresholdAmountCents: 1234 })
+        }))
+
+        badPairs := [
+            ["", ""],
+            ["-1", "12.5"],
+            ["", "0"],
+            ["", "oops"]
+        ]
+        for pair in badPairs {
+            assert(alertInput(draft, pair[0], pair[1]).text("error") != "")
+        }
+
+        grouped := draft
+            .set("id", "a/b")
+            .set("groupBy", "tag")
+            .set("emailRecipients", Json { userIds: [], teamIds: [] })
+        assert(alertInput(grouped, "", "99").text("error") != "")
+        assert(alertInput(grouped.set("groupByTagKey", " owner "), "", "99").equivalent(Json {
+            method: "PUT",
+            path: "/cost-alerts/a%2Fb",
+            body: job.get("body").merge(Json {
+                groupBy: "tag",
+                groupByTagKey: "owner",
+                emailRecipients: Json { userIds: [], teamIds: [] },
+                thresholdPercent: jsonValue(null),
+                thresholdAmountCents: 9900
+            })
+        }))
+
+        filters := [
+            Json { dimension: "provider", op: "in", values: [] },
+            Json { dimension: "provider", op: "in", values: ["test"] },
+            Json { dimension: "tag", tagKey: "env", op: "is_set", values: [] },
+            Json { dimension: "virtual_tag", tagKey: "team", op: "is_not_set", values: [] }
+        ]
+        expectedComplete := [filters[1], filters[2], filters[3]]
+        assert(alertInput(draft.set("filters", filters), "20", "").get("body").get("filters").equivalent(jsonValue(expectedComplete)))
+
+        for key in ["groupBy", "cadence", "direction"] {
+            assert(alertInput(draft.set(key, "unsupported"), "20", "").text("error") != "")
+        }
+
+        for verdict in ["expected", "unexpected"] {
+            assert(anomalyJob("x/y", verdict, "").equivalent(Json {
+                method: "POST",
+                path: "/costs/anomalies/x%2Fy/feedback",
+                body: Json { verdict }
+            }))
+        }
+        assert(anomalyJob("x", "clear", "").equivalent(Json {
+            method: "DELETE",
+            path: "/costs/anomalies/x/feedback"
+        }))
+        assert(anomalyJob("x", "explain", " Expected on weekends ").equivalent(Json {
+            method: "POST",
+            path: "/costs/anomalies/x/acknowledge",
+            body: Json { explanation: "Expected on weekends" }
+        }))
+        assert(anomalyJob("x", "explain", " ").text("error") != "")
+    }
+}

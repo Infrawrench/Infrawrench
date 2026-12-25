@@ -1,0 +1,273 @@
+import { Session, askWithin } from "std/session"
+import { trim, len, contains, utf8Length } from "std/str"
+import { min, floor } from "std/math"
+import { sorted, compareText, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { PluginClient, emptyPlugin, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, directory } from "../metadata"
+import { accountPlugins } from "../registry"
+import { openClient } from "../clients"
+import { HostReview, validEndpoint } from "./trust"
+import { execute, Command } from "./exec"
+
+func available(catalog: Directory, account: Json) bool {
+    plugin := catalog.plugins.getOr(account.text("pluginId"),emptyPlugin())
+    return account.text("id") != "" && plugin.manifest.flag("jumpHost")
+}
+
+export func selectable(catalog: Directory) Json {
+    var entries: Json[] = []
+    for account in catalog.accounts.values() {
+        if !available(catalog,account) { continue }
+        entries.push(Json {
+            kind: "account",id: account.text("id"),label: account.text("displayName"),pluginId: account.text("pluginId"),
+            running: true,needsKey: false,tags: []
+        })
+    }
+    return Json { targets: sorted(entries,(a: Json,b: Json) => compareText(a.text("label"),b.text("label"))) }
+}
+
+[host]
+export func fanoutTargets(input: Json) Json {
+    return selectable(directory(input.text("path"),accountPlugins(input.text("path"))))
+}
+
+func runOne(catalog: Directory, selection: Json, request: Command, review: HostReview) Json {
+    id := selection.text("id")
+    row := Json { targetId: id,label: selection.text("label") }
+    failure := row.merge(Json { status: "error",exitCode: null,stdout: "",stderr: "" })
+    config := match openClient(catalog,id) {
+        client: PluginClient => client.getSshConfig != null ? replyJson(client.getSshConfig()) : Json {},
+        null => Json {},
+    }
+    if !validEndpoint(config) { return failure.set("error","Account has no usable SSH configuration.") }
+    result := execute(catalog.path,config,review,request)
+    if result.text("error") != "" { return failure.set("error",result.text("error")) }
+    if result.get("code").kind() != "number" { return failure.set("error","SSH command failed.") }
+    return row.merge(Json { status: "done",exitCode: result.num("code"),stdout: result.text("stdout"),stderr: result.text("stderr") })
+}
+
+export func localFanout(catalog: Directory, input: Json, port: Session) Json {
+    targets := input.rows("targets")
+    command := input.text("command")
+    if input.text("action") != "run" || targets.length == 0 || targets.length > 100 || input.get("command").kind() != "string" ||
+        trim(command) == "" || len(command) > 4000 || contains(command,"\u0000") {
+        return Json { error: "Invalid command or host selection." }
+    }
+    // Bind the complete confirmation before looking up any credential.
+    seen := dict<bool>()
+    for selection in targets {
+        id := selection.text("id")
+        account := catalog.accounts.getOr(id,Json {})
+        if !available(catalog,account) || selection.text("kind") != "account" || seen.has(id) ||
+            selection.text("pluginId") != account.text("pluginId") || selection.text("label") != account.text("displayName") {
+            return Json { error: "Selected hosts changed. Reload and review the selection." }
+        }
+        seen.put(id,true)
+    }
+    request := Command { command: trim(command),stdin: jsonValue(null),timeout: 120000,limit: floor(524288 / targets.length) }
+    review := HostReview { ask: (q: Json) => askWithin(port,Json { question: q },89000) }
+    var results: Json[] = []
+    for start := 0; start < targets.length; start = start + 8 {
+        var pending: Task<Json>[] = []
+        for i := start; i < min(targets.length,start + 8); i++ {
+            job := spawn runOne(catalog,targets[i],request,review)
+            pending.push(job)
+        }
+        for job in pending { results.push(job.result()) }
+    }
+    return Json { results }
+}
+
+[channel]
+export func runOnHosts(input: Json, port: Session) string {
+    catalog := directory(input.text("path"),accountPlugins(input.text("path")))
+    output := localFanout(catalog,input,port).encode()
+    if utf8Length(jsonValue(output).encode()) > 1900000 { return Json { error: "The run finished but the output was too large to display." }.encode() }
+    return output
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { session } from "std/session"
+    import { tempFolder } from "std/fs"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+    import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+
+    func makeFanoutPlugin(id: string, jumpHost: bool, trace: string[]) Plugin {
+        return Plugin {
+            manifest: Json { id, displayName: id, jumpHost },
+            resourceTypes: [],
+            createClient: (creds: Json, _services: HostServices) => {
+                trace.push(creds.text("host"))
+                return null
+            }
+        }
+    }
+
+    [test]
+    func selectable_filters_to_jump_host_accounts_and_sorts_by_label() {
+        testVaultReset()
+        dir := tempFolder("ship-fanout-sel-")
+        path := dir.path() + "/data.db"
+
+        zetaId := manageAccount(path, "create", Json {
+            pluginId: "host",
+            displayName: "zeta",
+            credentials: Json { host: "zeta", secret: "private" }
+        }.encode())
+        alphaId := manageAccount(path, "create", Json {
+            pluginId: "host",
+            displayName: "alpha",
+            credentials: Json { host: "alpha", secret: "private" }
+        }.encode())
+        betaId := manageAccount(path, "create", Json {
+            pluginId: "storage",
+            displayName: "beta",
+            credentials: Json { host: "beta", secret: "private" }
+        }.encode())
+        assert(zetaId != "" && alphaId != "" && betaId != "")
+
+        var trace: string[] = []
+        plugins := dict<Plugin>()
+        plugins.put("host", makeFanoutPlugin("host", true, trace))
+        plugins.put("storage", makeFanoutPlugin("storage", false, trace))
+        catalog := directory(path, plugins)
+
+        result := selectable(catalog)
+        targets := result.rows("targets")
+        assertEq(targets.length, 2)
+        assertEq(targets[0].text("id"), alphaId)
+        assertEq(targets[0].text("label"), "alpha")
+        assertEq(targets[0].text("kind"), "account")
+        assertEq(targets[0].text("pluginId"), "host")
+        assertEq(targets[0].flag("running"), true)
+        assertEq(targets[0].flag("needsKey"), false)
+        assertEq(targets[1].text("id"), zetaId)
+        assertEq(targets[1].text("label"), "zeta")
+        assertEq(trace.length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func local_fanout_validates_selection_and_command_before_reading_credentials() {
+        testVaultReset()
+        dir := tempFolder("ship-fanout-val-")
+        path := dir.path() + "/data.db"
+
+        alphaId := manageAccount(path, "create", Json {
+            pluginId: "host",
+            displayName: "alpha",
+            credentials: Json { host: "alpha", secret: "private" }
+        }.encode())
+        betaId := manageAccount(path, "create", Json {
+            pluginId: "storage",
+            displayName: "beta",
+            credentials: Json { host: "beta", secret: "private" }
+        }.encode())
+
+        target := Json { kind: "account", id: alphaId, label: "alpha", pluginId: "host" }
+        other := Json { kind: "account", id: betaId, label: "beta", pluginId: "storage" }
+
+        var trace: string[] = []
+        plugins := dict<Plugin>()
+        plugins.put("host", makeFanoutPlugin("host", true, trace))
+        plugins.put("storage", makeFanoutPlugin("storage", false, trace))
+        catalog := directory(path, plugins)
+        port := session((_line: string) => true, () => "")
+
+        var tooMany: Json[] = []
+        for i := 0; i < 101; i++ {
+            tooMany.push(target)
+        }
+
+        badTargets := [
+            jsonValue([]),
+            jsonValue([target, other]),
+            jsonValue([target, target]),
+            jsonValue([target.set("label", jsonValue("changed"))]),
+            jsonValue([target.set("pluginId", jsonValue("storage"))]),
+            jsonValue([target.set("id", jsonValue("bad"))]),
+            jsonValue([target.set("kind", jsonValue("resource"))]),
+            jsonValue(tooMany)
+        ]
+        for selection in badTargets {
+            res := localFanout(catalog, Json { action: "run", targets: selection, command: "report" }, port)
+            assert(res.text("error") != "", "expected validation error for bad targets")
+        }
+
+        var overlong = "x"
+        for i := 0; i < 12; i++ {
+            overlong = overlong + overlong
+        }
+        badCommands := [
+            jsonValue("   "),
+            jsonValue(123),
+            jsonValue(overlong),
+            jsonValue("a\u0000b")
+        ]
+        for badCmd in badCommands {
+            res := localFanout(catalog, Json { action: "run", targets: [target], command: badCmd }, port)
+            assert(res.text("error") != "", "expected validation error for bad command")
+        }
+
+        badAction := localFanout(catalog, Json { action: "preview", targets: [target], command: "report" }, port)
+        assert(badAction.text("error") != "")
+        assertEq(trace.length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func local_fanout_handles_missing_ssh_config_and_redacts_provider_errors() {
+        testVaultReset()
+        dir := tempFolder("ship-fanout-err-")
+        path := dir.path() + "/data.db"
+
+        alphaId := manageAccount(path, "create", Json {
+            pluginId: "host",
+            displayName: "alpha",
+            credentials: Json { host: "alpha", secret: "private" }
+        }.encode())
+        target := Json { kind: "account", id: alphaId, label: "alpha", pluginId: "host" }
+
+        var trace: string[] = []
+        errPlugin := Plugin {
+            manifest: Json { id: "host", displayName: "host", jumpHost: true },
+            resourceTypes: [],
+            createClient: (creds: Json, _services: HostServices) => {
+                trace.push(creds.text("host"))
+                return PluginClient {
+                    listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                    getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                    renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                    getSshConfig: () => ClientReply.Err("Provider rejected " + creds.text("secret"), 500)
+                }
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("host", errPlugin)
+        catalog := directory(path, plugins)
+        port := session((_line: string) => true, () => "")
+
+        outcome := localFanout(catalog, Json { action: "run", targets: [target], command: "  report " }, port)
+        assertEq(trace.length, 1)
+        assertEq(trace[0], "alpha")
+        rows := outcome.rows("results")
+        assertEq(rows.length, 1)
+        assertEq(rows[0].text("targetId"), alphaId)
+        assertEq(rows[0].text("label"), "alpha")
+        assertEq(rows[0].text("status"), "error")
+        assertEq(rows[0].get("exitCode").kind(), "null")
+        assertEq(rows[0].text("error"), "Account has no usable SSH configuration.")
+        assert(!contains(outcome.encode(), "private"))
+
+        dir.close()
+        testVaultReset()
+    }
+}

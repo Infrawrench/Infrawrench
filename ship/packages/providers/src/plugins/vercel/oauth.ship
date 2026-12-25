@@ -1,0 +1,132 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, stripPrefix } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { now } from "std/time"
+import { parseOAuthTokenResponse, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func vercelIntegrationSlug() string {
+    return "infrawrench"
+}
+
+export func vercelAuthorizeBaseUrl() string {
+    return "https://vercel.com/integrations/" + vercelIntegrationSlug() + "/new"
+}
+
+export func vercelTokenUrl() string {
+    return "https://api.vercel.com/v2/oauth/access_token"
+}
+
+export func buildVercelAuthorizeUrl(params: Json) string {
+    return vercelAuthorizeBaseUrl() + "?state=" + encodeUrlComponent(params.text("state"))
+}
+
+export func exchangeVercelCode(reqJson: Json, httpService: HttpHostServices) ClientReply {
+    client := reqJson.get("client")
+    bodyStr := "client_id=" + encodeUrlComponent(client.text("clientId")) +
+        "&client_secret=" + encodeUrlComponent(client.text("clientSecret")) +
+        "&code=" + encodeUrlComponent(reqJson.text("code")) +
+        "&redirect_uri=" + encodeUrlComponent(reqJson.text("redirectUri"))
+
+    res := typedRestRequest(Json {
+        vendor: "Vercel",
+        url: vercelTokenUrl(),
+        errorPath: "/v2/oauth/access_token",
+        method: "POST",
+        headers: Json {
+            Accept: "application/json"
+        },
+        bodyType: "application/x-www-form-urlencoded",
+        body: bodyStr,
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return ClientReply.Err("Vercel token exchange request failed", 0)
+        }
+        prefix := "Vercel API error " + status + " for /v2/oauth/access_token: "
+        rawText := stripPrefix(res.text("error"), prefix)
+        parsed := readJson(rawText)
+        bodyObj := parsed.kind() == "object" ? parsed : Json {}
+        var msg = ""
+        if bodyObj.get("error_description").kind() == "string" && bodyObj.text("error_description") != "" {
+            msg = bodyObj.text("error_description")
+        } else {
+            errField := bodyObj.get("error")
+            if errField.kind() == "object" && errField.get("message").kind() == "string" && errField.text("message") != "" {
+                msg = errField.text("message")
+            } else if errField.kind() == "string" && errField.asText() != "" {
+                msg = errField.asText()
+            } else {
+                msg = "Vercel token endpoint returned HTTP " + status
+            }
+        }
+        return ClientReply.Err(msg, status)
+    }
+
+    parsed := readJson(res.text("body"))
+    bodyObj := parsed.kind() == "object" ? parsed : Json {}
+    tokenSet := parseOAuthTokenResponse(bodyObj, now())
+    if tokenSet.get("error").kind() == "string" {
+        return ClientReply.Err(tokenSet.text("error"), 0)
+    }
+    return ClientReply.Ok(tokenSet)
+}
+
+func nonEmpty(val: Json) string {
+    if val.kind() != "string" { return "" }
+    return trim(val.asText())
+}
+
+func fetchVercelJson(httpService: HttpHostServices, token: string, path: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "Vercel",
+        url: "https://api.vercel.com" + path,
+        errorPath: path,
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return jsonValue(null) }
+    return res.get("body")
+}
+
+export func completeVercelOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    raw := tokens.get("raw")
+    teamId := raw.kind() == "object" ? nonEmpty(raw.get("team_id")) : ""
+    if teamId != "" {
+        enc := pathEncode(teamId)
+        team := fetchVercelJson(httpService, accessToken, "/v2/teams/" + enc + "?teamId=" + enc)
+        var name = ""
+        if team.kind() == "object" {
+            name = nonEmpty(team.get("name"))
+            if name == "" { name = nonEmpty(team.get("slug")) }
+        }
+        var out = Json { credentials: Json { teamId } }
+        if name != "" { out = out.set("accountName", jsonValue(name)) }
+        return out
+    }
+    me := fetchVercelJson(httpService, accessToken, "/v2/user")
+    var name = ""
+    if me.kind() == "object" {
+        user := me.get("user")
+        if user.kind() == "object" {
+            name = nonEmpty(user.get("name"))
+            if name == "" { name = nonEmpty(user.get("username")) }
+            if name == "" { name = nonEmpty(user.get("email")) }
+        }
+    }
+    if name != "" {
+        return Json { accountName: name }
+    }
+    return Json {}
+}

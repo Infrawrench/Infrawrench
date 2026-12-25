@@ -1,0 +1,229 @@
+import { readJson } from "std/json"
+import { now, isoMillis } from "std/time"
+import { measureText } from "std/app"
+import { dateText, numberText } from "std/intl"
+import { min, max, ceil, finite } from "std/math"
+import { substring, join, toLower } from "std/str"
+import { filenameSlug } from "../csv"
+import { utcDate } from "../dates"
+import { textOr } from "../records"
+import { columnLabel, limits } from "./config"
+
+export func exportName(name: string) string {
+    return textOr(substring(filenameSlug(name),0,60),"resource-report") + "-" + utcDate(now()) + ".csv"
+}
+
+func costNote(cost: Json) string {
+    if !cost.present() { return "" }
+    if !cost.flag("available") {
+        return "Cost columns are empty" + (cost.text("reason") == "" ? "." : ": " + cost.text("reason"))
+    }
+    for window in cost.rows("windows") {
+        if window.text("window") == "range" {
+            return "Accrued cost covers " + window.text("from") + " to " + window.text("to") + ", " + toLower(cost.text("basis")) +
+                ". Spend is matched by the provider's resource id, so providers that do not bill per resource show none."
+        }
+    }
+    return ""
+}
+
+func charges(amounts: Json[], locale: string) string {
+    if amounts.length == 0 { return "-" }
+    var values: string[] = []
+    for item in amounts {
+        value := item.num("amount")
+        formatted := numberText(value,locale,textOr(item.text("currency"),"USD"),2,2)
+        values.push(formatted == "" ? numberText(value,locale,"",2,2) : formatted)
+    }
+    return join(values," + ")
+}
+
+func cellText(column: Json, row: Json, locale: string, first: bool) string {
+    id := column.text("id")
+    if column.text("kind") == "cost" { return charges(row.get("costs").rows(id),locale) }
+    value := row.get("values").text(id)
+    if first && value == "" { return "(unnamed)" }
+    if id != "core:created" || value == "" { return value }
+    time := isoMillis(value)
+    return finite(time) ? dateText(time,"date",locale,"") : value
+}
+
+func count(value: number, locale: string) string {
+    return numberText(value,locale,"",0,0)
+}
+
+func rangeLabel(data: Json, locale: string) string {
+    total := data.num("total")
+    if total == 0 { return "No matching resources" }
+    offset := data.num("offset")
+    end := min(offset+data.num("limit"),total)
+    return count(offset + 1,locale) + " to " + count(end,locale) + " of " + (data.flag("truncated") ? "≥" : "") + count(total,locale)
+}
+
+export func reportTable(raw: string, locale: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    columns := data.rows("columns")
+    sort := data.get("sort")
+    var widths: number[] = []
+    var labels: string[] = []
+    for column in columns {
+        id := column.text("id")
+        label := columnLabel(id,column.text("label"))
+        labels.push(label)
+        marker := sort.text("column") != id ? "" : sort.text("direction") == "asc" ? " ▲" : " ▼"
+        widths.push(ceil(measureText(label + marker,14,500)) + 24)
+    }
+    var rows: Json[] = []
+    for row in data.rows("rows") {
+        var cells: string[] = []
+        for i, column := range columns {
+            text := cellText(column,row,locale,i == 0)
+            cells.push(text)
+            cost := column.text("kind") == "cost"
+            width := ceil(measureText(text,14,i == 0 && !cost ? 500 : 400)) + 24
+            widths[i] = max(widths[i],cost ? width : min(width,384))
+        }
+        key := columns.length == 0 ? "" : columns[0].text("id")
+        rows.push(Json {
+            id: row.get("id"), accountId: row.get("accountId"), pluginId: row.get("pluginId"),
+            resourceTypeId: row.get("resourceTypeId"), name: textOr(row.get("values").text(key),row.text("id")), cells
+        })
+    }
+    var minWidth = 0
+    for width in widths { minWidth = minWidth + width }
+    var headers: Json[] = []
+    for i, column := range columns {
+        headers.push(Json {
+            id: column.get("id"), label: labels[i], cost: column.text("kind") == "cost",
+            width: widths[i], share: 100 * widths[i] / minWidth
+        })
+    }
+    warning := data.flag("truncated") ? "This report scanned the first " + count(limits().num("maxScan"),locale) + " matching resources. Narrow the filters to see everything." : ""
+    return Json {
+        columns: headers, minWidth, rows, total: data.get("total"), "range": rangeLabel(data,locale),
+        note: costNote(data.get("cost")), warning
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { abs } from "std/math"
+    import { testPattern } from "std/regex"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func table_keeps_row_targets_per_region_currency_truncation_and_missing_cost() {
+        result := Json {
+            columns: [
+                Json { id: "core:name", kind: "core", key: "name", label: "Name" },
+                Json { id: "core:type", kind: "core", key: "type", label: "Type" },
+                Json { id: "core:account", kind: "core", key: "account", label: "Account" },
+                Json { id: "core:region", kind: "core", key: "region", label: "Region" },
+                Json { id: "core:status", kind: "core", key: "status", label: "Status" },
+                Json { id: "cost:range", kind: "cost", key: "range", label: "Accrued cost" }
+            ],
+            rows: [
+                Json {
+                    id: "db",
+                    accountId: "aws",
+                    pluginId: "aws",
+                    resourceTypeId: "db",
+                    values: Json {
+                        "core:name": "checkout",
+                        "core:type": "Database",
+                        "core:account": "Payments",
+                        "core:region": "eu-west-2",
+                        "core:status": "Available"
+                    },
+                    costs: Json {
+                        "cost:range": [
+                            Json { amount: 221.1, currency: "USD" },
+                            Json { amount: 9.7, currency: "EUR" }
+                        ]
+                    }
+                },
+                Json {
+                    id: "vpc",
+                    accountId: "aws",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    values: Json {
+                        "core:name": "payments",
+                        "core:type": "VPC",
+                        "core:account": "Payments",
+                        "core:region": "eu-west-1",
+                        "core:status": "Available"
+                    },
+                    costs: Json { "cost:range": [] }
+                },
+                Json {
+                    id: "warehouse",
+                    accountId: "gcp",
+                    pluginId: "gcp",
+                    resourceTypeId: "instance",
+                    values: Json {
+                        "core:name": "warehouse",
+                        "core:type": "Instance",
+                        "core:account": "Data platform",
+                        "core:region": "europe-west2",
+                        "core:status": "Running"
+                    },
+                    costs: Json {
+                        "cost:range": [Json { amount: 98, currency: "GBP" }]
+                    }
+                }
+            ],
+            total: 3,
+            offset: 0,
+            limit: 50,
+            truncated: false,
+            sort: Json { column: "core:name", direction: "asc" },
+            cost: Json {
+                available: true,
+                reason: null,
+                basis: "cash",
+                windows: [Json { window: "range", from: "2026-04-01", to: "2026-04-30" }]
+            }
+        }
+
+        tableGb := readJson(reportTable(result.encode(), "en-GB"))
+        row0CellsGb := tableGb.rows("rows")[0].rows("cells")
+        assertEq(row0CellsGb[row0CellsGb.length - 1].asText(), "US$221.10 + €9.70")
+
+        tableUs := readJson(reportTable(result.encode(), "en-US"))
+        row0CellsUs := tableUs.rows("rows")[0].rows("cells")
+        assertEq(row0CellsUs[row0CellsUs.length - 1].asText(), "$221.10 + €9.70")
+
+        row1 := tableGb.rows("rows")[1]
+        assertEq(row1.text("id"), "vpc")
+        assertEq(row1.text("accountId"), "aws")
+        assertEq(row1.text("name"), "payments")
+        row1Cells := row1.rows("cells")
+        assertEq(row1Cells[row1Cells.length - 1].asText(), "-")
+
+        var shareSum = 0
+        for col in tableGb.rows("columns") {
+            shareSum = shareSum + col.num("share")
+        }
+        assert(abs(shareSum - 100) < 0.01)
+        assertContains(tableGb.text("note"), "2026-04-01 to 2026-04-30, cash.")
+
+        limitedPayload := result
+            .set("truncated", true)
+            .set("offset", 25)
+            .set("total", 26)
+            .set("limit", 25)
+            .set("cost", result.get("cost").set("available", false).set("reason", "No access"))
+        limited := readJson(reportTable(limitedPayload.encode(), "en-GB"))
+        assertEq(limited.text("range"), "26 to 26 of ≥26")
+        assertContains(limited.text("warning"), "100,000")
+        assertEq(limited.text("note"), "Cost columns are empty: No access")
+    }
+
+    [test]
+    func export_filename_cannot_leave_downloads_and_contains_date() {
+        answer := exportName("../../A@ B//C")
+        assert(testPattern("^a-b-c-\\d{4}-\\d{2}-\\d{2}\\.csv$", "", answer))
+    }
+}

@@ -1,0 +1,122 @@
+import { caCertCredentialField } from "@infrawrench/ship-plugin-base"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { statusFeedDeclaration, parseStatusFeed } from "./status_feed"
+import { falResourceTypes } from "./resource_types"
+import { createFalClient } from "./client"
+
+func logoSvg() string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"20\" fill=\"#FFFFFF\"/>\n  <g transform=\"translate(14 14) scale(3)\">\n    <path clip-rule=\"evenodd\" d=\"M15.477 0c.415 0 .749.338.788.752a7.775 7.775 0 006.985 6.984c.413.04.752.373.752.788v6.952c0 .415-.338.748-.752.788a7.775 7.775 0 00-6.985 6.984c-.04.414-.373.752-.788.752H8.525c-.416 0-.749-.338-.789-.752a7.775 7.775 0 00-6.984-6.984c-.414-.04-.752-.373-.752-.788V8.524c0-.415.338-.748.752-.788A7.775 7.775 0 007.736.752C7.776.338 8.11 0 8.526 0h6.95zM4.819 11.98a7.226 7.226 0 007.223 7.23 7.226 7.226 0 007.223-7.23c0-3.994-3.234-7.23-7.223-7.23a7.227 7.227 0 00-7.223 7.23z\" fill=\"#EC0648\" fill-rule=\"evenodd\"/>\n  </g>\n</svg>"
+}
+
+export func manifest() Json {
+    return Json {
+        id: "fal",
+        egressHosts: ["api.fal.ai"],
+        displayName: "fal",
+        description: "fal Model API usage, prices and analytics, Serverless apps, Compute instances, API keys, workflows, billed spend and credits.",
+        logoSvg: logoSvg(),
+        credentialFields: [
+            Json {
+                key: "apiKey",
+                label: "API Key",
+                description: "A key from fal.ai/dashboard/keys, pasted whole as key_id:key_secret. Create it with the FULL preset, the only one that covers everything here; a legacy ADMIN key works the same. READONLY shows Serverless apps, Compute instances, workflows and credits, but not models, costs or API keys, and changes nothing. Whatever a narrower preset cannot read stays empty.",
+                sensitive: true,
+                placeholder: "0123abcd-...:abcdef0123...",
+                helpLink: Json { label: "Create an API key", url: "https://fal.ai/dashboard/keys" }
+            },
+            caCertCredentialField()
+        ],
+        costs: Json {
+            dimensions: ["service", "resource", "tag"],
+            maxHistoryDays: 365,
+            restatementDays: 3,
+            focus: Json {
+                default: Json { category: "AI and Machine Learning", subcategory: "Generative AI" }
+            }
+        },
+        credits: Json {
+            label: "fal credits",
+            topUpUrl: "https://fal.ai/dashboard/billing",
+            requiresElevatedCredential: true
+        },
+        statusFeed: statusFeedDeclaration()
+    }
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: falResourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createFalClient(creds, services),
+        testCredentials: Json { apiKey: "key-id:key-secret" },
+        parseStatusFeed: (body: string) => parseStatusFeed(body)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "fal")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func rejects_empty_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            _client: PluginClient => fail("expected null client for empty credentials"),
+            _ => assert(true),
+        }
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: "{\"models\":[],\"summary\":[],\"time_series\":[],\"instances\":[],\"data\":[],\"items\":[],\"results\":[]}"
+        })
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":fal-ai/flux",
+                    externalId: "fal-ai/flux",
+                    resourceTypeId: firstTypeId,
+                    displayName: "fal-ai/flux",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        feedFn := p.parseStatusFeed
+        assert(feedFn != null, "expected parseStatusFeed")
+        if feedFn != null {
+            assert(feedProblem(feedFn("{\"incidents\":[]}")) != "")
+        }
+    }
+}

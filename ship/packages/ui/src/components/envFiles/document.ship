@@ -1,0 +1,134 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { emptyDocument, serialize } from "./syntax"
+import { parseFile } from "./parse"
+import { changeEnvironment, changeRow, own, overrideRow, environments, flushRows } from "./scopes"
+import { variables, describe } from "./templates"
+import { withKind, pickResource, toggled } from "./references"
+
+export func initial(file: Json) Json {
+    content := file.get("content")
+    parsed := content.present() ? parseFile(content.asText()) : Json { document: emptyDocument() }
+    doc := parsed.get("document")
+    target := Json {
+        repo: file.get("repo"), installationId: file.get("installationId"), branch: file.get("branch"),
+        path: file.get("path"), sha: file.get("sha")
+    }
+    notice := content.kind() == "null" ? file.text("path") + " does not exist on " + file.text("branch") + " yet." : ""
+    return Json {
+        doc, baseline: serialize(doc), draft: parsed.rows("problems").length > 0 ? content : jsonValue(null),
+        loaded: file.present() ? target : jsonValue(null), scope: null, typed: [], notice
+    }
+}
+
+export func source(state: Json) string {
+    if state.get("draft").present() { return state.text("draft") }
+    return serialize(state.get("doc"))
+}
+
+func syncDocument(state: Json, doc: Json) Json {
+    scope := state.text("scope")
+    if scope != "" && !environments(doc).get(scope).present() { return state.merge(Json { doc, scope: null }) }
+    return state.set("doc",doc)
+}
+
+export func flush(state: Json, edits: Json) Json {
+    if !state.get("draft").present() {
+        return state.set("doc",flushRows(state.get("doc"),state.text("scope"),edits))
+    }
+    if !edits.get("source").exists() { return state }
+    draft := edits.text("source")
+    next := state.set("draft",draft)
+    parsed := parseFile(draft)
+    if parsed.rows("problems").length != 0 { return next }
+    return syncDocument(next,parsed.get("document"))
+}
+
+func committed(state: Json, file: Json) Json {
+    conflict := Json { "error": "The file changed. Reload before committing again." }
+    target := state.get("loaded")
+    if !target.present() || file.text("sha") == "" || !file.get("content").present() { return conflict }
+    for key in ["repo","installationId","branch","path"] {
+        if target.text(key) != file.text(key) { return conflict }
+    }
+    // A newer commit can land between the write response and reloading this file.
+    if file.text("content") != source(state) { return conflict }
+    return state.merge(Json {
+        loaded: target.set("sha",file.get("sha")), baseline: serialize(state.get("doc")), notice: ""
+    })
+}
+
+func typedRows(state: Json, op: string, index: number) number[] {
+    var typed: number[] = []
+    for item in state.rows("typed") {
+        i := item.asNum()
+        if i == index && includes(["kind","secret","list","remove"],op) { continue }
+        typed.push(op == "remove" && i > index ? i-1 : i)
+    }
+    if op == "type" && !includes(typed,index) { typed.push(index) }
+    return typed
+}
+
+func editRow(state: Json, command: Json, described: Json) Json {
+    doc := state.get("doc")
+    scope := state.text("scope")
+    op := command.text("op")
+    index := command.get("index").present() ? command.num("index") : -1
+    text := command.text("value")
+    items := own(doc,scope,false)
+    row := jsonValue(items).at(index)
+    value := row.get("value")
+    typed := typedRows(state,op,index)
+    var updated = doc
+    if op == "add-var" {
+        updated = changeRow(doc,scope,true,-1,Json { key: "", value: "" })
+    } else if op == "add" {
+        updated = changeRow(doc,scope,false,-1,Json { key: "", value: Json { kind: "literal", value: "" } })
+    } else if op == "remove" || op == "remove-var" {
+        updated = changeRow(doc,scope,op == "remove-var",index,jsonValue(null))
+    } else if op == "override" || op == "override-var" {
+        updated = overrideRow(doc,scope,op == "override-var",text)
+    } else if op == "kind" && row.present() && includes(["resource","literal","secret"],text) {
+        updated = changeRow(doc,scope,false,index,withKind(row,text))
+    } else if (op == "list" || op == "secret") && value.text("kind") == "secret" {
+        updated = changeRow(doc,scope,false,index,row.set("value",Json { kind: "secret", name: text }))
+    } else if op == "pick" {
+        data := command.get("picker")
+        if !data.present() || (!row.present() && index != -1) { return Json { "error": "Choose a resource output." } }
+        updated = changeRow(doc,scope,false,index,pickResource(items,row,data))
+    } else if op == "toggle" && row.present() {
+        hit := describe(value,variables(doc,scope),described).get("hit")
+        next := toggled(value,hit)
+        if next.present() { updated = changeRow(doc,scope,false,index,row.set("value",next)) }
+    } else if !includes(["list","secret","type","sync","toggle","kind"],op) {
+        return Json { "error": "Could not edit this environment file." }
+    }
+    return state.merge(Json { doc: updated, typed })
+}
+
+export func applyEdit(state: Json, command: Json, described: Json) Json {
+    doc := state.get("doc")
+    op := command.text("op")
+    text := command.text("value")
+    if op == "new" { return initial(jsonValue(null)) }
+    if op == "open" { return initial(command.get("file")) }
+    if op == "committed" { return committed(state,command.get("file")) }
+    if op == "import" {
+        parsed := parseFile(text)
+        draft := parsed.rows("problems").length > 0 ? jsonValue(text) : jsonValue(null)
+        return state.merge(Json { doc: parsed.get("document"), scope: null, draft, notice: "", typed: [] })
+    }
+    if op == "file" { return state.set("draft",serialize(doc)) }
+    if op == "variables" {
+        next := state.get("draft").present() ? parseFile(state.text("draft")).get("document") : doc
+        return syncDocument(state,next).merge(Json { draft: null, typed: [] })
+    }
+    if op == "scope" { return state.merge(Json { scope: text != "" ? jsonValue(text) : jsonValue(null), typed: [] }) }
+    if includes(["add-env","rename","remove-env"],op) {
+        updated := changeEnvironment(doc,op,state.text("scope"),text)
+        if updated.get("error").present() { return updated }
+        scope := op == "remove-env" ? jsonValue(null) : jsonValue(text)
+        return state.merge(Json { doc: updated, scope, typed: [] })
+    }
+    return editRow(state,command,described)
+}

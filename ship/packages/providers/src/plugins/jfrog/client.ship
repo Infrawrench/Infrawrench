@@ -1,0 +1,1631 @@
+import { utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, endsWith, toLower, decodeBase64Url
+} from "std/str"
+import { finite, min, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { dict, includes, slice, compareText } from "std/collections"
+import {
+    externalIdOf, reportUnreadListPart, requireListPage
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply, HostServices, PluginClient, httpOf,
+    SecretHostServices
+} from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    accessPaged, encodePath, jfrogBinaryPut, jfrogFetch, jfrogText, normaliseBaseUrl
+} from "./api"
+import {
+    lastSegment, mapBuild, mapBuildRun, mapGroup, mapPermission, mapPlatform,
+    mapPolicy, mapRepository, mapToken, mapUser, mapViolation, mapWatch,
+    parseBuildRunId, parseSize, repoClass
+} from "./mappers"
+import { platformSeries, repositorySeries } from "./metrics"
+import { verifyJfrogCredentials } from "./preflight"
+import { reindexPath } from "./reindex"
+import { fetchJfrogVulnerabilityFindings } from "./vulnerabilities"
+import {
+    buildModulesKey, permissionKey, policyRulesKey, repoStorageKey,
+    renderJfrogDetail, renderJfrogSidebar
+} from "./render"
+
+export func packageTypes() string[] {
+    return [
+        "alpine", "ansible", "bower", "cargo", "chef", "cocoapods", "composer",
+        "conan", "conda", "cran", "debian", "docker", "gems", "generic", "gitlfs",
+        "go", "gradle", "helm", "helmoci", "hex", "huggingfaceml", "ivy", "maven",
+        "nix", "npm", "nuget", "oci", "opkg", "p2", "pub", "puppet", "pypi",
+        "rpm", "sbt", "swift", "terraform", "vagrant"
+    ]
+}
+
+func tokenLifetimes() Json[] {
+    return [
+        Json { id: "86400", label: "1 day" },
+        Json { id: "604800", label: "7 days" },
+        Json { id: "2592000", label: "30 days" },
+        Json { id: "7776000", label: "90 days" },
+        Json { id: "31536000", label: "1 year" },
+        Json { id: "0", label: "Never expires", description: "Admin only, and not recommended" }
+    ]
+}
+
+func runsPerBuild() number { return 25 }
+func maxDetailLookups() number { return 200 }
+func violationsLimit() number { return 100 }
+func pickerMaxPages() number { return 20 }
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func pickList(raw: string) string[] {
+    value := trim(raw)
+    if value == "" { return [] }
+    if startsWith(value, "[") {
+        parsed := readJson(value)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return csvList(value)
+}
+
+func parseBoolFlag(raw: string) bool {
+    return testPattern("^(true|yes|1|on)$", "i", trim(raw))
+}
+
+func stripLeadingSlashes(s: string) string {
+    var out = s
+    for len(out) > 0 && substring(out, 0, 1) == "/" {
+        out = substring(out, 1, len(out))
+    }
+    return out
+}
+
+export func tokenIdFromJwt(token: string) string {
+    parts := split(token, ".")
+    if parts.length < 2 || parts[1] == "" { return "" }
+    decoded := decodeBase64Url(parts[1])
+    if decoded == "" { return "" }
+    claims := readJson(decoded)
+    if claims.kind() != "object" { return "" }
+    jti := claims.get("jti")
+    return jti.kind() == "string" ? jti.asText() : ""
+}
+
+func sortRunsDesc(runs: Json[]) Json[] {
+    var out: Json[] = []
+    for r in runs {
+        s := r.text("started")
+        var inserted = false
+        var next: Json[] = []
+        for ex in out {
+            if !inserted && compareText(s, ex.text("started")) > 0 {
+                next.push(r)
+                inserted = true
+            }
+            next.push(ex)
+        }
+        if !inserted { next.push(r) }
+        out = next
+    }
+    return out
+}
+
+func sortReposByUsedDesc(rows: Json[]) Json[] {
+    var out: Json[] = []
+    for row in rows {
+        if row.text("repoKey") == "TOTAL" { continue }
+        usedVal := row.get("usedSpaceInBytes").kind() == "number" ?
+            row.num("usedSpaceInBytes") :
+            (parseSize(row.get("usedSpace")).kind() == "number" ? parseSize(row.get("usedSpace")).asNum() : 0)
+        var inserted = false
+        var next: Json[] = []
+        for ex in out {
+            exUsed := ex.get("usedSpaceInBytes").kind() == "number" ?
+                ex.num("usedSpaceInBytes") :
+                (parseSize(ex.get("usedSpace")).kind() == "number" ? parseSize(ex.get("usedSpace")).asNum() : 0)
+            if !inserted && usedVal > exUsed {
+                next.push(row)
+                inserted = true
+            }
+            next.push(ex)
+        }
+        if !inserted { next.push(row) }
+        out = next
+    }
+    return out
+}
+
+func yesNoField(key: string, label: string, desc: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: "false",
+        options: [
+            Json { id: "false", label: "No" },
+            Json { id: "true", label: "Yes" }
+        ]
+    }
+    if desc != "" {
+        field = field.set("description", jsonValue(desc))
+    }
+    return field
+}
+
+export func createJfrogClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createJfrogClientWithServices(creds, resourceTypes, services, secretsOf(services))
+}
+
+export func createJfrogClientWithServices(
+    creds: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    baseUrl := normaliseBaseUrl(creds.text("baseUrl"))
+    if baseUrl == "" { return null }
+    token := trim(creds.text("accessToken"))
+    if token == "" { return null }
+    caCert := creds.text("caCert")
+
+    httpService := httpOf(services)
+
+    ctx := Json { baseUrl, token, caCert }
+
+    var storageCache = dict<Json>()
+
+    loadStorage := (fresh: bool) => {
+        if fresh || !storageCache.has("info") {
+            res := jfrogFetch(ctx, httpService, "/artifactory/api/storageinfo", Json {})
+            val := res.flag("ok") && res.get("body").kind() == "object" ? res.get("body") : jsonValue(null)
+            storageCache.put("info", val)
+        }
+        return storageCache.getOr("info", jsonValue(null))
+    }
+
+    loadRepoStorageMap := () => {
+        s := loadStorage(false)
+        m := dict<Json>()
+        if s.kind() == "object" {
+            for row in s.rows("repositoriesSummaryList") {
+                rk := row.text("repoKey")
+                if rk != "" { m.put(rk, row) }
+            }
+        }
+        return m
+    }
+
+    loadRepoConfig := (key: string) => {
+        return jfrogFetch(ctx, httpService, "/artifactory/api/repositories/" + encodeUrlComponent(key), Json {})
+    }
+
+    loadRepoConfigs := (summaries: Json[]) => {
+        out := dict<Json>()
+        allRes := jfrogFetch(ctx, httpService, "/artifactory/api/repositories/configurations", Json {})
+        if allRes.flag("ok") && allRes.get("body").kind() == "object" {
+            allBody := allRes.get("body")
+            for cls in allBody.keys() {
+                for c in allBody.rows(cls) {
+                    rk := c.text("key")
+                    if rk != "" {
+                        withCls := c.text("rclass") != "" ? c : c.set("rclass", jsonValue(toLower(cls)))
+                        out.put(rk, withCls)
+                    }
+                }
+            }
+            if out.keys().length > 0 { return out }
+        }
+        limit := min(summaries.length, maxDetailLookups())
+        var i = 0
+        for i < limit {
+            rk := summaries[i].text("key")
+            cRes := loadRepoConfig(rk)
+            if cRes.flag("ok") && cRes.get("body").kind() == "object" {
+                out.put(rk, cRes.get("body"))
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    loadRepoSummaries := () => {
+        path := "/artifactory/api/repositories"
+        res := jfrogFetch(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        checked := requireListPage(res.get("body"), "JFrog", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        return Json { ok: true, status: 200, items: checked.get("items"), error: "", incompleteList: false }
+    }
+
+    loadBuildNames := () => {
+        path := "/artifactory/api/build"
+        res := jfrogFetch(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+            }
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        checked := requireListPage(res.get("body"), "JFrog", path, "builds")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        var items: Json[] = []
+        for b in checked.rows("items") {
+            bName := lastSegment(b.text("uri"))
+            if bName != "" {
+                var row = Json { name: bName }
+                if b.text("lastStarted") != "" {
+                    row = row.set("lastStarted", jsonValue(b.text("lastStarted")))
+                }
+                items.push(row)
+            }
+        }
+        return Json { ok: true, status: 200, items, error: "", incompleteList: false }
+    }
+
+    loadBuildRuns := (name: string) => {
+        path := "/artifactory/api/build/" + encodeUrlComponent(name)
+        res := jfrogFetch(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+            }
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        checked := requireListPage(res.get("body"), "JFrog", path, "buildsNumbers")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        var items: Json[] = []
+        for b in checked.rows("items") {
+            numStr := lastSegment(b.text("uri"))
+            if numStr != "" {
+                var row = Json { number: numStr }
+                if b.text("started") != "" {
+                    row = row.set("started", jsonValue(b.text("started")))
+                }
+                items.push(row)
+            }
+        }
+        return Json { ok: true, status: 200, items: sortRunsDesc(items), error: "", incompleteList: false }
+    }
+
+    loadXrayList := (path: string) => {
+        res := jfrogFetch(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+            }
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        body := res.get("body")
+        if body.kind() == "null" {
+            return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+        }
+        checked := requireListPage(body, "JFrog Xray", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        return Json { ok: true, status: 200, items: checked.get("items"), error: "", incompleteList: false }
+    }
+
+    violationsV1 := (filters: Json) => {
+        path := "/xray/api/v1/violations"
+        res := jfrogFetch(ctx, httpService, path, Json {
+            method: "POST",
+            body: Json {
+                filters,
+                pagination: Json {
+                    order_by: "created",
+                    direction: "desc",
+                    limit: violationsLimit(),
+                    offset: 1
+                }
+            }
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        checked := requireListPage(res.get("body"), "JFrog Xray", path, "violations")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        return Json { ok: true, status: 200, items: checked.get("items"), error: "", incompleteList: false }
+    }
+
+    violationsByCursor := (filters: Json) => {
+        path := "/xray/api/v2/violations"
+        res := jfrogFetch(ctx, httpService, path, Json {
+            method: "POST",
+            body: Json {
+                filters,
+                pagination: Json {
+                    order_by: "updated",
+                    direction: "desc",
+                    limit: violationsLimit(),
+                    include_details: "full"
+                }
+            }
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        checked := requireListPage(res.get("body"), "JFrog Xray", path, "violations")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        return Json { ok: true, status: 200, items: checked.get("items"), error: "", incompleteList: false }
+    }
+
+    loadViolations := (filters: Json) => {
+        v1Res := violationsV1(filters)
+        if v1Res.flag("ok") { return v1Res }
+        if v1Res.num("status") == 404 {
+            return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+        }
+        if v1Res.num("status") != 429 || v1Res.flag("incompleteList") {
+            return v1Res
+        }
+        v2Res := violationsByCursor(filters)
+        if v2Res.flag("ok") { return v2Res }
+        if v2Res.flag("incompleteList") { return v2Res }
+        v2Status := v2Res.num("status")
+        if v2Status == 404 {
+            for days in [30, 1] {
+                createdFrom := isoFromMillis(now() - days * 86400000)
+                wFilters := filters.set("created_from", jsonValue(createdFrom))
+                wRes := violationsV1(wFilters)
+                if wRes.flag("ok") { return wRes }
+                if wRes.num("status") != 429 { return wRes }
+            }
+        }
+        suffix := v2Status == 404 ?
+            ", and it did for the last 30 and the last 1 days too" :
+            ""
+        msg := v1Res.text("error") +
+            ". Past 50,000 matching violations Xray answers this route with a 429" +
+            suffix +
+            "; an Xray 3.152.0 or later with the system property server.api.v2.violations.enabled " +
+            "set is read through the cursor route instead."
+        return Json { ok: false, status: 429, items: [], error: msg, incompleteList: false }
+    }
+
+    loadUser := (name: string) => {
+        return jfrogFetch(ctx, httpService, "/access/api/v2/users/" + encodeUrlComponent(name), Json {})
+    }
+
+    loadGroup := (name: string) => {
+        return jfrogFetch(ctx, httpService, "/access/api/v2/groups/" + encodeUrlComponent(name), Json {})
+    }
+
+    loadPermission := (name: string) => {
+        return jfrogFetch(ctx, httpService, "/access/api/v2/permissions/" + encodeUrlComponent(name), Json {})
+    }
+
+    loadWatch := (name: string) => {
+        return jfrogFetch(ctx, httpService, "/xray/api/v2/watches/" + encodeUrlComponent(name), Json {})
+    }
+
+    loadPolicy := (name: string) => {
+        return jfrogFetch(ctx, httpService, "/xray/api/v1/policies/" + encodeUrlComponent(name), Json {})
+    }
+
+    loadUserNames := () => {
+        res := accessPaged(ctx, httpService, "/access/api/v2/users", "users", pickerMaxPages(), true)
+        if !res.flag("ok") { return [] }
+        var out: string[] = []
+        for u in res.rows("items") {
+            un := u.text("username")
+            if un != "" { out.push(un) }
+        }
+        return out
+    }
+
+    loadGroupNames := (maxP: number, partial: bool) => {
+        res := accessPaged(ctx, httpService, "/access/api/v2/groups", "groups", maxP, partial)
+        if !res.flag("ok") { return res }
+        var names: string[] = []
+        for g in res.rows("items") {
+            gn := g.text("group_name") != "" ? g.text("group_name") : g.text("name")
+            if gn != "" { names.push(gn) }
+        }
+        return Json { ok: true, status: 200, names, error: "", incompleteList: false }
+    }
+
+    withRules := (r: Json, p: Json) => {
+        ro := r.get("resolvedOutputs").set(policyRulesKey(), jsonValue(p.get("rules").kind() == "array" ? p.get("rules").encode() : "[]"))
+        return r.set("resolvedOutputs", ro)
+    }
+
+    withGrants := (r: Json, p: Json) => {
+        ro := r.get("resolvedOutputs").set(permissionKey(), jsonValue(p.get("resources").kind() == "object" ? p.get("resources").encode() : "{}"))
+        return r.set("resolvedOutputs", ro)
+    }
+
+    loadPlatform := (accountId: string, fresh: bool) => {
+        vRes := jfrogFetch(ctx, httpService, "/artifactory/api/system/version", Json {})
+        ver := vRes.flag("ok") && vRes.get("body").kind() == "object" ? vRes.get("body") : jsonValue(null)
+        storage := loadStorage(fresh)
+        if !ver.present() && !storage.present() {
+            probe := jfrogFetch(ctx, httpService, "/artifactory/api/repositories", Json {})
+            if !probe.flag("ok") {
+                return Json { ok: false, status: probe.num("status"), resource: null, error: probe.text("error") }
+            }
+        }
+        var r = mapPlatform(accountId, baseUrl, ver, storage)
+        if storage.kind() == "object" {
+            sorted := sortReposByUsedDesc(storage.rows("repositoriesSummaryList"))
+            top := slice(sorted, 0, min(sorted.length, 15))
+            if top.length > 0 {
+                ro := r.get("resolvedOutputs").set(repoStorageKey(), jsonValue(jsonValue(top).encode()))
+                r = r.set("resolvedOutputs", ro)
+            }
+        }
+        return Json { ok: true, status: 200, resource: r, error: "" }
+    }
+
+    readResources := (typeId: string, accountId: string) => {
+        if typeId == "jfrog-platform" {
+            pRes := loadPlatform(accountId, true)
+            if !pRes.flag("ok") {
+                return Json { ok: false, status: pRes.num("status"), items: [], error: pRes.text("error") }
+            }
+            return Json { ok: true, status: 200, items: [pRes.get("resource")], error: "" }
+        }
+        if typeId == "jfrog-repository" {
+            storageCache.remove("info")
+            sRes := loadRepoSummaries()
+            if !sRes.flag("ok") { return sRes }
+            summaries := sRes.rows("items")
+            configs := loadRepoConfigs(summaries)
+            storageMap := loadRepoStorageMap()
+            var out: Json[] = []
+            for s in summaries {
+                rk := s.text("key")
+                out.push(mapRepository(
+                    accountId,
+                    baseUrl,
+                    s,
+                    configs.getOr(rk, jsonValue(null)),
+                    storageMap.getOr(rk, jsonValue(null))
+                ))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-build" {
+            bRes := loadBuildNames()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("items") {
+                out.push(mapBuild(accountId, b.text("name"), b.text("lastStarted"), jsonValue(null), ""))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-build-run" {
+            bRes := loadBuildNames()
+            if !bRes.flag("ok") { return bRes }
+            builds := bRes.rows("items")
+            var toRead = builds
+            if builds.length > maxDetailLookups() {
+                start := now() % builds.length
+                var rotated: Json[] = []
+                var ri = start
+                for ri < builds.length {
+                    rotated.push(builds[ri])
+                    ri = ri + 1
+                }
+                ri = 0
+                for ri < start {
+                    rotated.push(builds[ri])
+                    ri = ri + 1
+                }
+                rest := slice(rotated, maxDetailLookups(), rotated.length)
+                var unreadParents: string[] = []
+                for b in rest { unreadParents.push(accountId + ":jfrog-build:" + b.text("name")) }
+                tracked := reportUnreadListPart(Json { parentResourceIds: unreadParents })
+                toRead = tracked ? slice(rotated, 0, maxDetailLookups()) : rotated
+            }
+            var out: Json[] = []
+            for b in toRead {
+                bName := b.text("name")
+                rRes := loadBuildRuns(bName)
+                if !rRes.flag("ok") { return rRes }
+                runs := rRes.rows("items")
+                limit := min(runs.length, runsPerBuild())
+                var i = 0
+                for i < limit {
+                    out.push(mapBuildRun(accountId, bName, runs[i].text("number"), runs[i].text("started"), jsonValue(null)))
+                    i = i + 1
+                }
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-xray-watch" {
+            wRes := loadXrayList("/xray/api/v2/watches")
+            if !wRes.flag("ok") { return wRes }
+            var out: Json[] = []
+            for w in wRes.rows("items") {
+                if w.get("general_data").text("name") != "" {
+                    out.push(mapWatch(accountId, w))
+                }
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-xray-policy" {
+            pRes := loadXrayList("/xray/api/v1/policies")
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                out.push(withRules(mapPolicy(accountId, p), p))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-xray-violation" {
+            vRes := loadViolations(Json {})
+            if !vRes.flag("ok") { return vRes }
+            var out: Json[] = []
+            for v in vRes.rows("items") {
+                out.push(mapViolation(accountId, v))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-access-token" {
+            path := "/access/api/v1/tokens"
+            res := jfrogFetch(ctx, httpService, path, Json {})
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+            }
+            checked := requireListPage(res.get("body"), "JFrog", path, "tokens")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error") }
+            }
+            var out: Json[] = []
+            for t in checked.rows("items") {
+                if t.text("token_id") != "" { out.push(mapToken(accountId, t)) }
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-user" {
+            uRes := accessPaged(ctx, httpService, "/access/api/v2/users", "users", 0, false)
+            if !uRes.flag("ok") { return uRes }
+            users := uRes.rows("items")
+            var out: Json[] = []
+            var i = 0
+            for i < users.length {
+                u := users[i]
+                if i < maxDetailLookups() {
+                    detail := loadUser(u.text("username"))
+                    full := detail.flag("ok") && detail.get("body").kind() == "object" ? detail.get("body") : u
+                    out.push(mapUser(accountId, full))
+                } else {
+                    out.push(mapUser(accountId, u))
+                }
+                i = i + 1
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-group" {
+            gRes := loadGroupNames(0, false)
+            if !gRes.flag("ok") { return gRes }
+            var names: string[] = []
+            for n in gRes.rows("names") { names.push(n.asText()) }
+            var toRead = names
+            if names.length > maxDetailLookups() {
+                start := now() % names.length
+                var rotated: string[] = []
+                var ri = start
+                for ri < names.length {
+                    rotated.push(names[ri])
+                    ri = ri + 1
+                }
+                ri = 0
+                for ri < start {
+                    rotated.push(names[ri])
+                    ri = ri + 1
+                }
+                rest := slice(rotated, maxDetailLookups(), rotated.length)
+                var prefixes: string[] = []
+                for nm in rest { prefixes.push(accountId + ":jfrog-group:" + nm) }
+                tracked := reportUnreadListPart(Json { idPrefixes: prefixes })
+                toRead = tracked ? slice(rotated, 0, maxDetailLookups()) : rotated
+            }
+            var out: Json[] = []
+            for name in toRead {
+                detail := loadGroup(name)
+                full := detail.flag("ok") && detail.get("body").kind() == "object" ? detail.get("body") : Json { name }
+                out.push(mapGroup(accountId, full))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "jfrog-permission" {
+            pRes := accessPaged(ctx, httpService, "/access/api/v2/permissions", "permissions", 0, false)
+            if !pRes.flag("ok") { return pRes }
+            perms := pRes.rows("items")
+            var toRead = perms
+            if perms.length > maxDetailLookups() {
+                start := now() % perms.length
+                var rotated: Json[] = []
+                var ri = start
+                for ri < perms.length {
+                    rotated.push(perms[ri])
+                    ri = ri + 1
+                }
+                ri = 0
+                for ri < start {
+                    rotated.push(perms[ri])
+                    ri = ri + 1
+                }
+                rest := slice(rotated, maxDetailLookups(), rotated.length)
+                var prefixes: string[] = []
+                for p in rest { prefixes.push(accountId + ":jfrog-permission:" + p.text("name")) }
+                tracked := reportUnreadListPart(Json { idPrefixes: prefixes })
+                toRead = tracked ? slice(rotated, 0, maxDetailLookups()) : rotated
+            }
+            var out: Json[] = []
+            for p in toRead {
+                pName := p.text("name")
+                detail := loadPermission(pName)
+                full := detail.flag("ok") && detail.get("body").kind() == "object" ? detail.get("body") : Json { name: pName }
+                out.push(withGrants(mapPermission(accountId, full), full))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        return Json { ok: false, status: 0, items: [], error: "JFrog plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getSingle := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "jfrog-platform" {
+            return loadPlatform(accountId, false)
+        }
+        if typeId == "jfrog-repository" {
+            cRes := loadRepoConfig(id)
+            if !cRes.flag("ok") { return Json { ok: false, status: cRes.num("status"), resource: null, error: cRes.text("error") } }
+            config := cRes.get("body")
+            storageMap := loadRepoStorageMap()
+            var summary = Json { key: config.text("key") != "" ? config.text("key") : id }
+            if config.text("packageType") != "" {
+                summary = summary.set("packageType", jsonValue(config.text("packageType")))
+            }
+            return Json {
+                ok: true,
+                status: 200,
+                resource: mapRepository(accountId, baseUrl, summary, config, storageMap.getOr(id, jsonValue(null))),
+                error: ""
+            }
+        }
+        if typeId == "jfrog-build" {
+            rRes := loadBuildRuns(id)
+            if !rRes.flag("ok") { return Json { ok: false, status: rRes.num("status"), resource: null, error: rRes.text("error") } }
+            runs := rRes.rows("items")
+            if runs.length == 0 {
+                return Json { ok: false, status: 404, resource: null, error: "JFrog plugin: build \"" + id + "\" not found" }
+            }
+            return Json {
+                ok: true,
+                status: 200,
+                resource: mapBuild(accountId, id, runs[0].text("started"), jsonValue(runs.length), runs[0].text("number")),
+                error: ""
+            }
+        }
+        if typeId == "jfrog-build-run" {
+            parsed := parseBuildRunId(id)
+            if !parsed.flag("ok") { return Json { ok: false, status: 0, resource: null, error: parsed.text("error") } }
+            bName := parsed.text("name")
+            numStr := parsed.text("number")
+            res := jfrogFetch(ctx, httpService, "/artifactory/api/build/" + encodeUrlComponent(bName) + "/" + encodeUrlComponent(numStr), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), resource: null, error: res.text("error") } }
+            bInfo := res.get("body").kind() == "object" ? res.get("body").get("buildInfo") : jsonValue(null)
+            r := mapBuildRun(accountId, bName, numStr, "", bInfo)
+            mods := bInfo.kind() == "object" && bInfo.get("modules").kind() == "array" ? bInfo.get("modules").encode() : "[]"
+            ro := r.get("resolvedOutputs").set("number", jsonValue(numStr)).set(buildModulesKey(), jsonValue(mods))
+            return Json { ok: true, status: 200, resource: r.set("resolvedOutputs", ro), error: "" }
+        }
+        if typeId == "jfrog-xray-watch" {
+            wRes := loadWatch(id)
+            if !wRes.flag("ok") { return Json { ok: false, status: wRes.num("status"), resource: null, error: wRes.text("error") } }
+            return Json { ok: true, status: 200, resource: mapWatch(accountId, wRes.get("body")), error: "" }
+        }
+        if typeId == "jfrog-xray-policy" {
+            pRes := loadPolicy(id)
+            if !pRes.flag("ok") { return Json { ok: false, status: pRes.num("status"), resource: null, error: pRes.text("error") } }
+            p := pRes.get("body")
+            return Json { ok: true, status: 200, resource: withRules(mapPolicy(accountId, p), p), error: "" }
+        }
+        if typeId == "jfrog-xray-violation" {
+            vRes := loadViolations(Json {})
+            if !vRes.flag("ok") { return Json { ok: false, status: vRes.num("status"), resource: null, error: vRes.text("error") } }
+            for v in vRes.rows("items") {
+                mapped := mapViolation(accountId, v)
+                if mapped.text("externalId") == id {
+                    return Json { ok: true, status: 200, resource: mapped, error: "" }
+                }
+            }
+            return Json { ok: false, status: 404, resource: null, error: "JFrog plugin: violation \"" + id + "\" not found" }
+        }
+        if typeId == "jfrog-access-token" {
+            tRes := jfrogFetch(ctx, httpService, "/access/api/v1/tokens/" + encodeUrlComponent(id), Json {})
+            if !tRes.flag("ok") { return Json { ok: false, status: tRes.num("status"), resource: null, error: tRes.text("error") } }
+            t := tRes.get("body").kind() == "object" ? tRes.get("body") : Json {}
+            tWithId := t.text("token_id") != "" ? t : t.set("token_id", jsonValue(id))
+            return Json { ok: true, status: 200, resource: mapToken(accountId, tWithId), error: "" }
+        }
+        if typeId == "jfrog-user" {
+            uRes := loadUser(id)
+            if !uRes.flag("ok") { return Json { ok: false, status: uRes.num("status"), resource: null, error: uRes.text("error") } }
+            return Json { ok: true, status: 200, resource: mapUser(accountId, uRes.get("body")), error: "" }
+        }
+        if typeId == "jfrog-group" {
+            gRes := loadGroup(id)
+            if !gRes.flag("ok") { return Json { ok: false, status: gRes.num("status"), resource: null, error: gRes.text("error") } }
+            return Json { ok: true, status: 200, resource: mapGroup(accountId, gRes.get("body")), error: "" }
+        }
+        if typeId == "jfrog-permission" {
+            pRes := loadPermission(id)
+            if !pRes.flag("ok") { return Json { ok: false, status: pRes.num("status"), resource: null, error: pRes.text("error") } }
+            p := pRes.get("body")
+            return Json { ok: true, status: 200, resource: withGrants(mapPermission(accountId, p), p), error: "" }
+        }
+        return Json { ok: false, status: 0, resource: null, error: "JFrog plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+        sRes := loadRepoSummaries()
+        if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+        summaries := sRes.rows("items")
+        configs := loadRepoConfigs(summaries)
+        var repos: Json[] = []
+        for s in summaries {
+            rk := s.text("key")
+            cfg := configs.getOr(rk, jsonValue(null))
+            hasCfg := cfg.kind() == "object"
+            rc := repoClass(hasCfg && cfg.text("rclass") != "" ? cfg.text("rclass") : s.text("type"))
+            pkg := toLower(hasCfg && cfg.text("packageType") != "" ? cfg.text("packageType") : s.text("packageType"))
+            xrayIdx := !(hasCfg && cfg.get("xrayIndex").kind() == "boolean" && !cfg.flag("xrayIndex"))
+            repos.push(Json {
+                key: rk,
+                rclass: rc,
+                packageType: pkg,
+                xrayIndex: xrayIdx
+            })
+        }
+        vRes := fetchJfrogVulnerabilityFindings(ctx, httpService, repos)
+        if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), 0) }
+        return ClientReply.Ok(vRes.get("findings"))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+            contentType = file.text("contentType") != "" ? file.text("contentType") : file.text("type")
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        ct := contentType != "" ? contentType : "application/octet-stream"
+        path := "/artifactory/" + encodeUrlComponent(bucket) + "/" + encodePath(key)
+        putRes := jfrogBinaryPut(ctx, httpService, path, bodyBase64, ct)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        path := "/artifactory/" + encodeUrlComponent(bucket) + "/" + encodePath(key) + "/"
+        res := jfrogText(ctx, httpService, path, Json { method: "PUT" })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        path := "/artifactory/" + encodeUrlComponent(bucket) + "/" + encodePath(key)
+        res := jfrogText(ctx, httpService, path, Json { method: "DELETE" })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := readResources(typeId, accountId)
+            if !res.flag("ok") {
+                if res.num("status") == 403 && typeId != "jfrog-platform" {
+                    if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                        return ClientReply.Ok(jsonValue([]))
+                    }
+                }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getSingle(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "jfrog-access-token" && outputKey == "accessToken" {
+                kept := readKept(secretsService, resourceId, "accessToken")
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+                return ClientReply.Err("JFrog plugin: the token's value is only kept for tokens created from Infrawrench, and JFrog never shows it again.", 0)
+            }
+
+            res := getSingle(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("resource")
+            ro := resource.get("resolvedOutputs")
+            if ro.kind() == "object" && ro.get(outputKey).present() {
+                return ClientReply.Ok(jsonValue(ro.text(outputKey)))
+            }
+            fields := resource.get("fields")
+            if fields.kind() == "object" && fields.get(outputKey).present() {
+                fv := fields.get(outputKey)
+                if fv.kind() == "number" { return ClientReply.Ok(jsonValue("" + fv.asNum())) }
+                if fv.kind() == "boolean" { return ClientReply.Ok(jsonValue(fv.asBool() ? "true" : "false")) }
+                return ClientReply.Ok(jsonValue(fv.asText()))
+            }
+            return ClientReply.Err("JFrog plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            res := getSingle(rtId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            show := (v: Json) => {
+                if !v.present() || v.kind() == "null" { return "—" }
+                if v.kind() == "string" && v.asText() == "" { return "—" }
+                if v.kind() == "number" { return numberText(v.asNum(), "en-US", "", -1, -1) }
+                return v.asText()
+            }
+            if rtId == "jfrog-platform" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Artifacts", value: show(f.get("artifactsCount")) },
+                    Json { label: "Storage", value: show(f.get("artifactsSize")) }
+                ]))
+            }
+            if rtId == "jfrog-repository" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Files", value: show(f.get("filesCount")) },
+                    Json { label: "Used", value: show(f.get("usedSpace")) }
+                ]))
+            }
+            if rtId == "jfrog-xray-watch" {
+                active := f.get("active").kind() == "boolean" && f.flag("active")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Status",
+                        value: active ? "active" : "disabled",
+                        variant: active ? "status-healthy" : "status-degraded"
+                    }
+                ]))
+            }
+            if rtId == "jfrog-access-token" {
+                neverExp := f.get("neverExpires").kind() == "boolean" && f.flag("neverExpires")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Expires",
+                        value: neverExp ? "never" : show(f.get("expiresAt"))
+                    }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId")
+            resourceId := opts.text("resourceId")
+            storage := loadStorage(true)
+            if !storage.present() || storage.kind() != "object" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            nowMs := now()
+            if rtId == "jfrog-platform" {
+                return ClientReply.Ok(jsonValue(platformSeries(storage, nowMs)))
+            }
+            if rtId == "jfrog-repository" {
+                key := externalIdOf(resourceId)
+                for row in storage.rows("repositoriesSummaryList") {
+                    if row.text("repoKey") == key {
+                        return ClientReply.Ok(jsonValue(repositorySeries(row, nowMs)))
+                    }
+                }
+                return ClientReply.Ok(jsonValue([]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        verifyCredentials: () => {
+            return ClientReply.Ok(verifyJfrogCredentials(ctx, httpService))
+        },
+
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.kind() == "string" ? prefix.asText() : ""
+            folder := stripLeadingSlashes(prefixStr)
+            base := folder != "" && !endsWith(folder, "/") ? folder + "/" : folder
+            path := "/artifactory/api/storage/" + encodeUrlComponent(bucket) + (base != "" ? "/" + encodePath(base) : "")
+            res := jfrogFetch(ctx, httpService, path, Json {
+                query: Json { list: true, deep: 0, listFolders: 1 }
+            })
+            if res.flag("ok") {
+                var out: Json[] = []
+                body := res.get("body")
+                if body.kind() == "object" {
+                    for file in body.rows("files") {
+                        name := stripLeadingSlashes(file.text("uri"))
+                        fVal := file.get("folder")
+                        isDir := (fVal.kind() == "boolean" && fVal.asBool()) || (fVal.kind() == "string" && fVal.asText() == "true")
+                        sizeVal := file.get("size")
+                        var sizeNum = 0
+                        if !isDir {
+                            if sizeVal.kind() == "number" && finite(sizeVal.asNum()) && sizeVal.asNum() >= 0 {
+                                sizeNum = sizeVal.asNum()
+                            } else if sizeVal.kind() == "string" {
+                                pn := parseNumber(sizeVal.asText())
+                                if finite(pn) && pn >= 0 { sizeNum = pn }
+                            }
+                        }
+                        out.push(Json {
+                            key: base + name + (isDir ? "/" : ""),
+                            name,
+                            size: sizeNum,
+                            lastModified: file.text("lastModified"),
+                            isDirectory: isDir
+                        })
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            st := res.num("status")
+            if st != 400 && st != 403 && st != 404 {
+                return ClientReply.Err(res.text("error"), st)
+            }
+            infoRes := jfrogFetch(ctx, httpService, path, Json {})
+            if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), infoRes.num("status")) }
+            var fallbackOut: Json[] = []
+            infoBody := infoRes.get("body")
+            if infoBody.kind() == "object" {
+                for c in infoBody.rows("children") {
+                    name := stripLeadingSlashes(c.text("uri"))
+                    isDir := c.get("folder").kind() == "boolean" && c.flag("folder")
+                    fallbackOut.push(Json {
+                        key: base + name + (isDir ? "/" : ""),
+                        name,
+                        size: 0,
+                        lastModified: "",
+                        isDirectory: isDir
+                    })
+                }
+            }
+            return ClientReply.Ok(jsonValue(fallbackOut))
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "jfrog-repository" {
+                sRes := loadRepoSummaries()
+                repos := sRes.flag("ok") ? sRes.rows("items") : []
+                var repoPolicies: Json[] = []
+                var localOpts: Json[] = [Json { id: "", label: "None" }]
+                for r in repos {
+                    rk := r.text("key")
+                    rc := repoClass(r.text("type"))
+                    pkg := toLower(r.text("packageType"))
+                    var descParts: string[] = []
+                    if rc != "" { descParts.push(rc) }
+                    if pkg != "" { descParts.push(pkg) }
+                    repoPolicies.push(Json {
+                        id: rk,
+                        label: rk,
+                        description: join(descParts, " · "),
+                        category: rc != "" ? rc : "repository"
+                    })
+                    if rc == "local" {
+                        localOpts.push(Json { id: rk, label: rk })
+                    }
+                }
+                var pkgOpts: Json[] = []
+                for p in packageTypes() {
+                    pkgOpts.push(Json { id: p, label: p })
+                }
+                virtualOnly := Json { fieldKey: "rclass", fieldValue: "virtual" }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "key",
+                            label: "Key",
+                            kind: "text",
+                            required: true,
+                            placeholder: "libs-release-local",
+                            description: "Unique repository key: letters, digits, dashes and dots; it becomes part of the URL."
+                        },
+                        Json {
+                            key: "rclass",
+                            label: "Class",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "local",
+                            options: [
+                                Json { id: "local", label: "Local", description: "Hosts artifacts you deploy" },
+                                Json { id: "remote", label: "Remote", description: "Caching proxy of another registry" },
+                                Json { id: "virtual", label: "Virtual", description: "Several repositories behind one URL" },
+                                Json { id: "federated", label: "Federated", description: "Local repository mirrored across platforms (Enterprise X+)" }
+                            ]
+                        },
+                        Json {
+                            key: "packageType",
+                            label: "Package type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "generic",
+                            options: pkgOpts
+                        },
+                        Json {
+                            key: "remoteUrl",
+                            label: "Upstream URL",
+                            kind: "text",
+                            required: false,
+                            placeholder: "https://registry.npmjs.org",
+                            description: "The registry this remote repository proxies.",
+                            showWhen: Json { fieldKey: "rclass", fieldValue: "remote" }
+                        },
+                        Json {
+                            key: "repositories",
+                            label: "Member repositories",
+                            kind: "policy-picker",
+                            required: false,
+                            description: "Repositories this virtual repository aggregates, in resolution order.",
+                            policies: repoPolicies,
+                            showWhen: virtualOnly
+                        },
+                        Json {
+                            key: "defaultDeploymentRepo",
+                            label: "Default deployment repository",
+                            kind: "select",
+                            required: false,
+                            description: "The local repository deploys to this virtual repository land in.",
+                            options: localOpts,
+                            showWhen: virtualOnly
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "xrayIndex",
+                            label: "Scan with Xray",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes" }
+                            ],
+                            showWhen: Json { fieldKey: "rclass", fieldValuesNot: ["virtual"] }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "jfrog-access-token" {
+                users := loadUserNames()
+                gRes := loadGroupNames(pickerMaxPages(), true)
+                var userOpts: Json[] = [Json { id: "", label: "The user this connection uses" }]
+                for u in users { userOpts.push(Json { id: u, label: u }) }
+                var scopeOpts: Json[] = [
+                    Json { id: "applied-permissions/user", label: "User", description: "The user's own permissions" },
+                    Json { id: "applied-permissions/admin", label: "Admin", description: "Full platform admin (admin only)" }
+                ]
+                if gRes.flag("ok") {
+                    for g in gRes.rows("names") {
+                        gn := g.asText()
+                        scopeOpts.push(Json {
+                            id: "applied-permissions/groups:" + gn,
+                            label: "Group: " + gn,
+                            description: "Only what this group is permitted"
+                        })
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "CI deploy token" },
+                        Json {
+                            key: "username",
+                            label: "User",
+                            kind: "select",
+                            required: false,
+                            description: "Whose permissions the token carries. Leave as yourself unless the connection's token is an admin token.",
+                            options: userOpts
+                        },
+                        Json {
+                            key: "scope",
+                            label: "Scope",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "applied-permissions/user",
+                            options: scopeOpts
+                        },
+                        Json {
+                            key: "expiresIn",
+                            label: "Expires after",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "2592000",
+                            options: tokenLifetimes()
+                        },
+                        yesNoField("refreshable", "Refreshable", "")
+                    ]
+                })
+            }
+
+            if typeId == "jfrog-user" {
+                gRes := loadGroupNames(pickerMaxPages(), true)
+                var gPolicies: Json[] = []
+                if gRes.flag("ok") {
+                    for g in gRes.rows("names") {
+                        gn := g.asText()
+                        gPolicies.push(Json { id: gn, label: gn })
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "username", label: "Username", kind: "text", required: true, placeholder: "alice" },
+                        Json { key: "email", label: "Email", kind: "text", required: true, placeholder: "alice@example.com" },
+                        Json { key: "password", label: "Password", kind: "password", required: true, description: "Must satisfy the platform's password policy." },
+                        Json { key: "groups", label: "Groups", kind: "policy-picker", required: false, policies: gPolicies },
+                        yesNoField("admin", "Admin", ""),
+                        yesNoField("disableUiAccess", "API only (no UI access)", "")
+                    ]
+                })
+            }
+
+            if typeId == "jfrog-group" {
+                users := loadUserNames()
+                var uPolicies: Json[] = []
+                for u in users { uPolicies.push(Json { id: u, label: u }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "developers" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "members", label: "Members", kind: "policy-picker", required: false, policies: uPolicies },
+                        yesNoField("autoJoin", "Add new users automatically", "Every user created from now on joins this group."),
+                        yesNoField("adminPrivileges", "Admin privileges", "Members become platform admins.")
+                    ]
+                })
+            }
+
+            return ClientReply.Err("JFrog plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            text := (k: string) => trim(fields.text(k))
+
+            if typeId == "jfrog-repository" {
+                key := text("key")
+                rclass := text("rclass") != "" ? text("rclass") : "local"
+                if key == "" { return ClientReply.Err("JFrog plugin: a repository key is required", 0) }
+                var body = Json {
+                    key,
+                    rclass,
+                    packageType: text("packageType") != "" ? text("packageType") : "generic"
+                }
+                if text("description") != "" { body = body.set("description", jsonValue(text("description"))) }
+                if rclass == "remote" {
+                    rUrl := text("remoteUrl")
+                    if !testPattern("^https?://", "i", rUrl) {
+                        return ClientReply.Err("JFrog plugin: a remote repository needs the upstream URL (http:// or https://)", 0)
+                    }
+                    body = body.set("url", jsonValue(rUrl))
+                }
+                if rclass == "virtual" {
+                    body = body.set("repositories", jsonValue(pickList(fields.text("repositories"))))
+                    if text("defaultDeploymentRepo") != "" {
+                        body = body.set("defaultDeploymentRepo", jsonValue(text("defaultDeploymentRepo")))
+                    }
+                } else if fields.get("xrayIndex").exists() {
+                    body = body.set("xrayIndex", jsonValue(parseBoolFlag(fields.text("xrayIndex"))))
+                }
+                putRes := jfrogText(ctx, httpService, "/artifactory/api/repositories/" + encodeUrlComponent(key), Json {
+                    method: "PUT",
+                    body
+                })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                gRes := getSingle(typeId, accountId + ":" + typeId + ":" + key, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "jfrog-access-token" {
+                expRaw := text("expiresIn") != "" ? text("expiresIn") : "2592000"
+                expNum := parseNumber(expRaw)
+                expiresIn := finite(expNum) ? expNum : 2592000
+                scopeVal := text("scope") != "" ? text("scope") : "applied-permissions/user"
+                var body = Json {
+                    grant_type: "client_credentials",
+                    scope: scopeVal,
+                    expires_in: expiresIn,
+                    refreshable: parseBoolFlag(fields.text("refreshable")),
+                    description: text("description")
+                }
+                if text("username") != "" { body = body.set("username", jsonValue(text("username"))) }
+                postRes := jfrogFetch(ctx, httpService, "/access/api/v1/tokens", Json {
+                    method: "POST",
+                    body
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                newTok := postRes.get("body").text("access_token")
+                if newTok == "" { return ClientReply.Err("JFrog plugin: the platform returned no token", 0) }
+
+                var id = tokenIdFromJwt(newTok)
+                if id == "" {
+                    listRes := jfrogFetch(ctx, httpService, "/access/api/v1/tokens", Json {})
+                    if listRes.flag("ok") && listRes.get("body").kind() == "object" {
+                        var bestIssued = -1
+                        for t in listRes.get("body").rows("tokens") {
+                            if t.text("description") == text("description") {
+                                issued := t.get("issued_at").kind() == "number" ? t.num("issued_at") : 0
+                                if issued > bestIssued {
+                                    bestIssued = issued
+                                    id = t.text("token_id")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var base = jsonValue(null)
+                if id != "" {
+                    gRes := getSingle(typeId, accountId + ":" + typeId + ":" + id, accountId)
+                    if gRes.flag("ok") {
+                        base = gRes.get("resource")
+                    } else {
+                        base = mapToken(accountId, Json { token_id: id, description: text("description"), scope: scopeVal })
+                    }
+                } else {
+                    base = mapToken(accountId, Json { token_id: "new-" + now(), description: text("description"), scope: scopeVal })
+                }
+                resId := base.text("id")
+                ro := base.get("resolvedOutputs").set("accessToken", jsonValue(newTok))
+                secretStates := [Json {
+                    fieldKey: "accessToken",
+                    resolution: Json { kind: "plaintext", value: newTok }
+                }]
+                return ClientReply.Ok(base.set("resolvedOutputs", ro).set("secretStates", jsonValue(secretStates)))
+            }
+
+            if typeId == "jfrog-user" {
+                username := text("username")
+                email := text("email")
+                if username == "" || email == "" {
+                    return ClientReply.Err("JFrog plugin: a username and email are required", 0)
+                }
+                body := Json {
+                    username,
+                    email,
+                    password: fields.text("password"),
+                    admin: parseBoolFlag(fields.text("admin")),
+                    disable_ui_access: parseBoolFlag(fields.text("disableUiAccess")),
+                    groups: pickList(fields.text("groups"))
+                }
+                postRes := jfrogFetch(ctx, httpService, "/access/api/v2/users", Json {
+                    method: "POST",
+                    body
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                u := postRes.get("body")
+                if u.kind() == "object" && u.text("username") != "" {
+                    return ClientReply.Ok(mapUser(accountId, u))
+                }
+                gRes := loadUser(username)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(mapUser(accountId, gRes.get("body")))
+            }
+
+            if typeId == "jfrog-group" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("JFrog plugin: a group name is required", 0) }
+                body := Json {
+                    name,
+                    description: text("description"),
+                    auto_join: parseBoolFlag(fields.text("autoJoin")),
+                    admin_privileges: parseBoolFlag(fields.text("adminPrivileges")),
+                    members: pickList(fields.text("members"))
+                }
+                postRes := jfrogFetch(ctx, httpService, "/access/api/v2/groups", Json {
+                    method: "POST",
+                    body
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                g := postRes.get("body")
+                if g.kind() == "object" && g.text("name") != "" {
+                    return ClientReply.Ok(mapGroup(accountId, g))
+                }
+                gRes := loadGroup(name)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(mapGroup(accountId, gRes.get("body")))
+            }
+
+            return ClientReply.Err("JFrog plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+            hasKey := (k: string) => fields.kind() == "object" && fields.get(k).exists()
+            text := (k: string) => trim(fields.text(k))
+
+            if typeId == "jfrog-repository" {
+                curRes := loadRepoConfig(id)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                rclass := repoClass(curRes.get("body").text("rclass"))
+                var body = Json { key: id, rclass }
+                if hasKey("description") { body = body.set("description", jsonValue(text("description"))) }
+                if hasKey("notes") { body = body.set("notes", jsonValue(text("notes"))) }
+                if hasKey("includesPattern") {
+                    inc := text("includesPattern") != "" ? text("includesPattern") : "**/*"
+                    body = body.set("includesPattern", jsonValue(inc))
+                }
+                if hasKey("excludesPattern") { body = body.set("excludesPattern", jsonValue(text("excludesPattern"))) }
+                if hasKey("xrayIndex") { body = body.set("xrayIndex", jsonValue(parseBoolFlag(fields.text("xrayIndex")))) }
+                if hasKey("blackedOut") { body = body.set("blackedOut", jsonValue(parseBoolFlag(fields.text("blackedOut")))) }
+                if rclass == "remote" {
+                    if hasKey("remoteUrl") {
+                        rUrl := text("remoteUrl")
+                        if !testPattern("^https?://", "i", rUrl) {
+                            return ClientReply.Err("JFrog plugin: the upstream URL must start with http:// or https://", 0)
+                        }
+                        body = body.set("url", jsonValue(rUrl))
+                    }
+                    if hasKey("offline") { body = body.set("offline", jsonValue(parseBoolFlag(fields.text("offline")))) }
+                    if hasKey("retrievalCachePeriodSecs") {
+                        n := parseNumber(text("retrievalCachePeriodSecs"))
+                        if !finite(n) || n < 0 {
+                            return ClientReply.Err("JFrog plugin: the cache period must be a number of seconds", 0)
+                        }
+                        body = body.set("retrievalCachePeriodSecs", jsonValue(n))
+                    }
+                }
+                if rclass == "virtual" {
+                    if hasKey("repositories") { body = body.set("repositories", jsonValue(csvList(fields.text("repositories")))) }
+                    if hasKey("defaultDeploymentRepo") { body = body.set("defaultDeploymentRepo", jsonValue(text("defaultDeploymentRepo"))) }
+                }
+                upRes := jfrogText(ctx, httpService, "/artifactory/api/repositories/" + encodeUrlComponent(id), Json {
+                    method: "POST",
+                    body
+                })
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+            } else if typeId == "jfrog-xray-watch" {
+                if hasKey("description") {
+                    wRes := loadWatch(id)
+                    if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+                    w := wRes.get("body")
+                    gd := w.get("general_data").kind() == "object" ? w.get("general_data") : Json {}
+                    updated := w.set("general_data", gd.set("description", jsonValue(text("description"))))
+                    putRes := jfrogFetch(ctx, httpService, "/xray/api/v2/watches/" + encodeUrlComponent(id), Json {
+                        method: "PUT",
+                        body: updated
+                    })
+                    if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                }
+            } else if typeId == "jfrog-xray-policy" {
+                if hasKey("description") {
+                    pRes := loadPolicy(id)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    updated := pRes.get("body").set("description", jsonValue(text("description")))
+                    putRes := jfrogFetch(ctx, httpService, "/xray/api/v1/policies/" + encodeUrlComponent(id), Json {
+                        method: "PUT",
+                        body: updated
+                    })
+                    if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                }
+            } else if typeId == "jfrog-user" {
+                var body = Json {}
+                if hasKey("email") && text("email") != "" { body = body.set("email", jsonValue(text("email"))) }
+                if hasKey("admin") { body = body.set("admin", jsonValue(parseBoolFlag(fields.text("admin")))) }
+                if hasKey("disableUiAccess") { body = body.set("disable_ui_access", jsonValue(parseBoolFlag(fields.text("disableUiAccess")))) }
+                if hasKey("profileUpdatable") { body = body.set("profile_updatable", jsonValue(parseBoolFlag(fields.text("profileUpdatable")))) }
+                if hasKey("internalPasswordDisabled") { body = body.set("internal_password_disabled", jsonValue(parseBoolFlag(fields.text("internalPasswordDisabled")))) }
+                if hasKey("password") && fields.text("password") != "" { body = body.set("password", jsonValue(fields.text("password"))) }
+                if body.keys().length > 0 {
+                    pRes := jfrogFetch(ctx, httpService, "/access/api/v2/users/" + encodeUrlComponent(id), Json {
+                        method: "PATCH",
+                        body
+                    })
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                if hasKey("groups") {
+                    curRes := loadUser(id)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    var currentList: string[] = []
+                    for g in curRes.get("body").rows("groups") { currentList.push(g.asText()) }
+                    wanted := csvList(fields.text("groups"))
+                    var toAdd: string[] = []
+                    var toRemove: string[] = []
+                    for g in wanted { if !includes(currentList, g) { toAdd.push(g) } }
+                    for g in currentList { if !includes(wanted, g) { toRemove.push(g) } }
+                    if toAdd.length > 0 || toRemove.length > 0 {
+                        gRes := jfrogFetch(ctx, httpService, "/access/api/v2/users/" + encodeUrlComponent(id) + "/groups", Json {
+                            method: "PATCH",
+                            body: Json { add: toAdd, remove: toRemove }
+                        })
+                        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    }
+                }
+            } else if typeId == "jfrog-group" {
+                var body = Json {}
+                if hasKey("description") { body = body.set("description", jsonValue(text("description"))) }
+                if hasKey("autoJoin") { body = body.set("auto_join", jsonValue(parseBoolFlag(fields.text("autoJoin")))) }
+                if hasKey("adminPrivileges") { body = body.set("admin_privileges", jsonValue(parseBoolFlag(fields.text("adminPrivileges")))) }
+                if hasKey("externalId") { body = body.set("external_id", jsonValue(text("externalId"))) }
+                if body.keys().length > 0 {
+                    pRes := jfrogFetch(ctx, httpService, "/access/api/v2/groups/" + encodeUrlComponent(id), Json {
+                        method: "PATCH",
+                        body
+                    })
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                if hasKey("members") {
+                    curRes := loadGroup(id)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    var currentList: string[] = []
+                    for m in curRes.get("body").rows("members") { currentList.push(m.asText()) }
+                    wanted := csvList(fields.text("members"))
+                    var toAdd: string[] = []
+                    var toRemove: string[] = []
+                    for m in wanted { if !includes(currentList, m) { toAdd.push(m) } }
+                    for m in currentList { if !includes(wanted, m) { toRemove.push(m) } }
+                    if toAdd.length > 0 || toRemove.length > 0 {
+                        mRes := jfrogFetch(ctx, httpService, "/access/api/v2/groups/" + encodeUrlComponent(id) + "/members", Json {
+                            method: "PATCH",
+                            body: Json { add: toAdd, remove: toRemove }
+                        })
+                        if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                    }
+                }
+            } else {
+                return ClientReply.Err("JFrog plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+            }
+
+            refreshed := getSingle(typeId, resourceId, accountId)
+            if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+            return ClientReply.Ok(refreshed.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            var res = Json { ok: false, status: 0, error: "JFrog plugin: \"" + typeId + "\" cannot be deleted from Infrawrench" }
+            if typeId == "jfrog-repository" {
+                res = jfrogText(ctx, httpService, "/artifactory/api/repositories/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            } else if typeId == "jfrog-build" {
+                res = jfrogText(ctx, httpService, "/artifactory/api/build/delete", Json {
+                    method: "POST",
+                    body: Json { buildName: id, deleteAll: true, deleteArtifacts: false }
+                })
+            } else if typeId == "jfrog-build-run" {
+                parsed := parseBuildRunId(id)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                res = jfrogText(ctx, httpService, "/artifactory/api/build/delete", Json {
+                    method: "POST",
+                    body: Json { buildName: parsed.text("name"), buildNumbers: [parsed.text("number")], deleteArtifacts: false }
+                })
+            } else if typeId == "jfrog-xray-watch" {
+                res = jfrogText(ctx, httpService, "/xray/api/v2/watches/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            } else if typeId == "jfrog-xray-policy" {
+                res = jfrogText(ctx, httpService, "/xray/api/v1/policies/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            } else if typeId == "jfrog-access-token" {
+                res = jfrogText(ctx, httpService, "/access/api/v1/tokens/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            } else if typeId == "jfrog-user" {
+                res = jfrogText(ctx, httpService, "/access/api/v2/users/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            } else if typeId == "jfrog-group" {
+                res = jfrogText(ctx, httpService, "/access/api/v2/groups/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            } else if typeId == "jfrog-permission" {
+                res = jfrogText(ctx, httpService, "/access/api/v2/permissions/" + encodeUrlComponent(id), Json { method: "DELETE" })
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            resourceId := resource.text("id")
+            accountId := resource.text("accountId")
+            id := externalIdOf(resourceId)
+            actionKey := typeId + ":" + actionId
+
+            if actionKey == "jfrog-platform:refresh-storage" {
+                res := jfrogText(ctx, httpService, "/artifactory/api/storageinfo/calculate", Json { method: "POST" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                storageCache.remove("info")
+                return ClientReply.Void
+            }
+            if actionKey == "jfrog-repository:zap-cache" {
+                res := jfrogText(ctx, httpService, "/artifactory/api/zap/" + encodeUrlComponent(id), Json { method: "POST" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionKey == "jfrog-repository:reindex" {
+                gRes := getSingle(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                pkg := gRes.get("resource").get("fields").text("packageType")
+                path := reindexPath(pkg, id)
+                if path == "" {
+                    return ClientReply.Err("JFrog plugin: " + pkg + " repositories have no index to recalculate", 0)
+                }
+                res := jfrogText(ctx, httpService, path, Json { method: "POST" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionKey == "jfrog-xray-watch:enable" || actionKey == "jfrog-xray-watch:disable" {
+                wRes := loadWatch(id)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+                w := wRes.get("body")
+                gd := w.get("general_data").kind() == "object" ? w.get("general_data") : Json {}
+                updated := w.set("general_data", gd.set("active", jsonValue(actionId == "enable")))
+                putRes := jfrogFetch(ctx, httpService, "/xray/api/v2/watches/" + encodeUrlComponent(id), Json {
+                    method: "PUT",
+                    body: updated
+                })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+            if actionKey == "jfrog-access-token:revoke" {
+                res := jfrogText(ctx, httpService, "/access/api/v1/tokens/" + encodeUrlComponent(id), Json { method: "DELETE" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("JFrog plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => {
+            var schema = renderJfrogDetail(resource, baseUrl, resourceTypes)
+            sb := schema.get("storageBrowser")
+            if sb.kind() == "object" && resource.get("fields").text("rclass") == "remote" {
+                schema = schema.set("storageBrowser", Json { bucketName: sb.text("bucketName") + "-cache" })
+            }
+            return ClientReply.Ok(schema)
+        },
+
+        renderSidebarItem: (resource: Json) => renderJfrogSidebar(resource),
+
+        capabilities
+    }
+}

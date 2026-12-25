@@ -1,0 +1,351 @@
+import { jsonValue } from "std/json"
+import { toUpper } from "std/str"
+import { floor, max } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, dict, sorted, compareText, slice, concat } from "std/collections"
+import { listPageError, listTruncatedError, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ident, isPrivilegeDenied, literal, qualified, runSql, strVal } from "./api"
+
+const SHOW_LIMIT = 10000
+const MAX_LIST_ROWS = 100000
+const MAX_PAGES = 1000
+const MAX_SCOPE_READS = 400
+
+export func showRecordLimit() number { return SHOW_LIMIT }
+
+export func isShowOverflow(res: Json) bool {
+    if !res.flag("isSnowflakeError") { return false }
+    if res.text("code") == "090153" { return true }
+    return testPattern("max number of rows\\s*\\(\\s*10000\\s*\\)", "i", res.text("error"))
+}
+
+func showPagingError(statement: string, problem: string) Json {
+    msg := "Snowflake answered " + statement + " with " + problem + ". Refusing to read that as the whole list."
+    listPageError("Snowflake", statement, "", jsonValue(problem), Json {})
+    return Json { ok: false, rows: [], error: msg, isIncompleteList: true }
+}
+
+func showTruncatedError(statement: string, items: number, maxPages: number, maxItems: number) Json {
+    errJs := listTruncatedError("Snowflake", statement, items, maxPages, maxItems)
+    return Json { ok: false, rows: [], error: errJs.errorMessage(), isIncompleteList: true }
+}
+
+func rowName(row: Json) string {
+    return strVal(row.get("name"))
+}
+
+func execShow(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, counter: Dict<number>) Json {
+    if counter.has("n") {
+        counter.put("n", counter.getOr("n", 0) + 1)
+    }
+    return runSql(ctx, httpService, authCache, statement, Json { everyRow: true })
+}
+
+func pageShowInternal(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, atLeast: number, counter: Dict<number>) Json {
+    first := statement + " LIMIT " + SHOW_LIMIT
+    firstRes := execShow(ctx, httpService, authCache, first, counter)
+    if !firstRes.flag("ok") { return firstRes }
+    var out = firstRes.rows("rows")
+    seen := dict<bool>()
+    for row in out {
+        nm := rowName(row)
+        if seen.has(nm) {
+            return showPagingError(first, "\"" + nm + "\" a second time")
+        }
+        seen.put(nm, true)
+    }
+
+    var page = 1
+    for out.length > 0 {
+        if page >= MAX_PAGES {
+            return showTruncatedError(statement, out.length, MAX_PAGES, 0)
+        }
+        if out.length > MAX_LIST_ROWS {
+            return showTruncatedError(statement, out.length, 0, MAX_LIST_ROWS)
+        }
+        last := rowName(out[out.length - 1])
+        hasBefore := out.length >= 2
+        before := hasBefore ? rowName(out[out.length - 2]) : ""
+        cursor := hasBefore ? before : last
+        nextStmt := first + " FROM " + literal(cursor)
+        nextRes := execShow(ctx, httpService, authCache, nextStmt, counter)
+        if !nextRes.flag("ok") { return nextRes }
+        rows := nextRes.rows("rows")
+        var carried = -1
+        if rows.length > 0 && rowName(rows[0]) == last {
+            carried = 1
+        } else if hasBefore && rows.length >= 2 && rowName(rows[0]) == before && rowName(rows[1]) == last {
+            carried = 2
+        } else if !hasBefore && rows.length == 0 {
+            carried = 0
+        } else {
+            return showPagingError(
+                nextStmt,
+                "a page that does not carry on from \"" + last + "\", the last row of the page before"
+            )
+        }
+        fresh := slice(rows, carried, rows.length)
+        if fresh.length == 0 { break }
+        for row in fresh {
+            nm := rowName(row)
+            if seen.has(nm) {
+                return showPagingError(nextStmt, "\"" + nm + "\" a second time")
+            }
+            seen.put(nm, true)
+            out.push(row)
+        }
+        page = page + 1
+    }
+
+    if out.length < atLeast {
+        return showPagingError(
+            statement,
+            "" + out.length + " rows read page by page, where the whole answer had more than " + (atLeast - 1)
+        )
+    }
+    return Json { ok: true, rows: out, error: "" }
+}
+
+export func pageShow(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, atLeast: number) Json {
+    return pageShowInternal(ctx, httpService, authCache, statement, atLeast, dict<number>())
+}
+
+func wholeInternal(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, deniedIsEmpty: bool, counter: Dict<number>) Json {
+    firstRes := execShow(ctx, httpService, authCache, statement, counter)
+    var atLeast = 0
+    if firstRes.flag("ok") {
+        rows := firstRes.rows("rows")
+        if rows.length < SHOW_LIMIT {
+            return Json { ok: true, rows, error: "" }
+        }
+        atLeast = rows.length
+    } else {
+        if deniedIsEmpty && isPrivilegeDenied(firstRes) {
+            return Json { ok: true, rows: [], error: "" }
+        }
+        if !isShowOverflow(firstRes) {
+            return firstRes
+        }
+        atLeast = SHOW_LIMIT + 1
+    }
+    return pageShowInternal(ctx, httpService, authCache, statement, atLeast, counter)
+}
+
+export func whole(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, deniedIsEmpty: bool) Json {
+    return wholeInternal(ctx, httpService, authCache, statement, deniedIsEmpty, dict<number>())
+}
+
+func inClause(scope: string[]) string {
+    if scope.length == 0 { return " IN ACCOUNT" }
+    if scope.length == 1 { return " IN DATABASE " + ident(scope[0]) }
+    return " IN SCHEMA " + qualified([scope[0], scope[1]])
+}
+
+func rotateNames(names: string[], budget: number) Json {
+    if names.length <= budget {
+        return Json { now: names, later: [] }
+    }
+    ordered := sorted(names, compareText)
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    start := floor(frac * ordered.length)
+    rotated := concat(slice(ordered, start, ordered.length), slice(ordered, 0, start))
+    cut := max(budget, 0)
+    return Json {
+        now: slice(rotated, 0, cut),
+        later: slice(rotated, cut, rotated.length)
+    }
+}
+
+func showOnce(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, counter: Dict<number>) Json {
+    res := execShow(ctx, httpService, authCache, statement, counter)
+    if res.flag("ok") {
+        rows := res.rows("rows")
+        if rows.length >= SHOW_LIMIT {
+            return Json { ok: true, overflow: true, atLeast: rows.length, rows }
+        }
+        return Json { ok: true, overflow: false, atLeast: 0, rows }
+    }
+    if isShowOverflow(res) {
+        return Json { ok: true, overflow: true, atLeast: SHOW_LIMIT + 1, rows: [] }
+    }
+    return res
+}
+
+func scopeChildren(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, scope: string[], counter: Dict<number>) Json {
+    if scope.length == 0 {
+        dRes := wholeInternal(ctx, httpService, authCache, "SHOW DATABASES", false, counter)
+        if !dRes.flag("ok") { return dRes }
+        var names: string[] = []
+        for r in dRes.rows("rows") { names.push(strVal(r.get("name"))) }
+        return Json { ok: true, names, error: "" }
+    }
+    sRes := wholeInternal(ctx, httpService, authCache, "SHOW SCHEMAS IN DATABASE " + ident(scope[0]), false, counter)
+    if !sRes.flag("ok") { return sRes }
+    var names: string[] = []
+    for r in sRes.rows("rows") {
+        nm := strVal(r.get("name"))
+        if toUpper(nm) != "INFORMATION_SCHEMA" { names.push(nm) }
+    }
+    return Json { ok: true, names, error: "" }
+}
+
+func readDeepestScope(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    objKeyword: string,
+    scope: string[],
+    unpaged: bool,
+    unread: (scope: string[]) => bool,
+    counter: Dict<number>
+) Json {
+    stmt := "SHOW " + objKeyword + inClause(scope)
+    res := showOnce(ctx, httpService, authCache, stmt, counter)
+    if !res.flag("ok") { return res }
+    if !res.flag("overflow") {
+        return Json { ok: true, rows: res.rows("rows"), error: "" }
+    }
+    answer := res.num("atLeast")
+    if !unpaged {
+        return pageShowInternal(ctx, httpService, authCache, stmt, answer, counter)
+    }
+    if !unread(scope) {
+        return showTruncatedError(stmt, answer, 0, SHOW_LIMIT)
+    }
+    return Json { ok: true, rows: res.rows("rows"), error: "" }
+}
+
+func readDbScope(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    objKeyword: string,
+    depth: number,
+    dbName: string,
+    unpaged: bool,
+    unread: (scope: string[]) => bool,
+    counter: Dict<number>
+) Json {
+    scope := [dbName]
+    if depth == 1 {
+        return readDeepestScope(ctx, httpService, authCache, objKeyword, scope, unpaged, unread, counter)
+    }
+    stmt := "SHOW " + objKeyword + inClause(scope)
+    res := showOnce(ctx, httpService, authCache, stmt, counter)
+    if !res.flag("ok") { return res }
+    if !res.flag("overflow") {
+        return Json { ok: true, rows: res.rows("rows"), error: "" }
+    }
+    answer := res.num("atLeast")
+    cRes := scopeChildren(ctx, httpService, authCache, scope, counter)
+    if !cRes.flag("ok") { return cRes }
+    var names: string[] = []
+    for n in cRes.rows("names") { names.push(n.asText()) }
+    rot := rotateNames(names, MAX_SCOPE_READS - counter.getOr("n", 0))
+    var nowNames: string[] = []
+    for n in rot.rows("now") { nowNames.push(n.asText()) }
+    var laterNames: string[] = []
+    for n in rot.rows("later") { laterNames.push(n.asText()) }
+
+    var kept = true
+    for nm in laterNames {
+        if !unread([dbName, nm]) {
+            kept = false
+            break
+        }
+    }
+    var complete = laterNames.length == 0 || !kept
+    work := kept ? nowNames : names
+    var out: Json[] = []
+    for schName in work {
+        subRes := readDeepestScope(ctx, httpService, authCache, objKeyword, [dbName, schName], unpaged, unread, counter)
+        if !subRes.flag("ok") {
+            if !isPrivilegeDenied(subRes) { return subRes }
+            if !unread([dbName, schName]) { return subRes }
+            complete = false
+            continue
+        }
+        for row in subRes.rows("rows") { out.push(row) }
+    }
+    if complete && out.length < answer {
+        return showPagingError(
+            stmt,
+            "" + out.length + " rows read one scope at a time, where the whole answer had more than " + (answer - 1)
+        )
+    }
+    if out.length > MAX_LIST_ROWS {
+        return showTruncatedError(stmt, out.length, 0, MAX_LIST_ROWS)
+    }
+    return Json { ok: true, rows: out, error: "" }
+}
+
+export func showAcrossAccount(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    objKeyword: string,
+    depth: number,
+    unpaged: bool,
+    unread: (scope: string[]) => bool
+) Json {
+    counter := dict<number>()
+    counter.put("n", 0)
+
+    rootStmt := "SHOW " + objKeyword + " IN ACCOUNT"
+    rootRes := showOnce(ctx, httpService, authCache, rootStmt, counter)
+    if !rootRes.flag("ok") { return rootRes }
+    if !rootRes.flag("overflow") {
+        return Json { ok: true, rows: rootRes.rows("rows"), error: "" }
+    }
+    rootAnswer := rootRes.num("atLeast")
+    if unpaged && !reportUnreadListPart(Json { idPrefixes: [""] }) {
+        return showTruncatedError(rootStmt, rootAnswer, 0, SHOW_LIMIT)
+    }
+    dbRes := scopeChildren(ctx, httpService, authCache, [], counter)
+    if !dbRes.flag("ok") { return dbRes }
+    var dbNames: string[] = []
+    for n in dbRes.rows("names") { dbNames.push(n.asText()) }
+    rot := rotateNames(dbNames, MAX_SCOPE_READS - counter.getOr("n", 0))
+    var nowDbs: string[] = []
+    for n in rot.rows("now") { nowDbs.push(n.asText()) }
+    var laterDbs: string[] = []
+    for n in rot.rows("later") { laterDbs.push(n.asText()) }
+
+    var kept = true
+    for db in laterDbs {
+        if !unread([db]) {
+            kept = false
+            break
+        }
+    }
+    var complete = laterDbs.length == 0 || !kept
+    work := kept ? nowDbs : dbNames
+    var out: Json[] = []
+    for db in work {
+        subRes := readDbScope(ctx, httpService, authCache, objKeyword, depth, db, unpaged, unread, counter)
+        if !subRes.flag("ok") {
+            if !isPrivilegeDenied(subRes) { return subRes }
+            if !unread([db]) { return subRes }
+            complete = false
+            continue
+        }
+        for row in subRes.rows("rows") { out.push(row) }
+    }
+    if complete && out.length < rootAnswer {
+        return showPagingError(
+            rootStmt,
+            "" + out.length + " rows read one scope at a time, where the whole answer had more than " + (rootAnswer - 1)
+        )
+    }
+    if out.length > MAX_LIST_ROWS {
+        return showTruncatedError(rootStmt, out.length, 0, MAX_LIST_ROWS)
+    }
+    return Json { ok: true, rows: out, error: "" }
+}
+
+export func reportUnreadPrefix(prefix: string) bool {
+    return reportUnreadListPart(Json { idPrefixes: [prefix] })
+}

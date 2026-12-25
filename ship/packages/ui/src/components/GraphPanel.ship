@@ -1,0 +1,238 @@
+import { localDependencyGraph } from "./graph/local"
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { graphView, graphOptions } from "./graph/view"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+
+export func localGraph() string {
+    return localDependencyGraph(infrawrenchDbPath())
+}
+
+func graphLegendLine(dash: string) string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 18 6\"><path d=\"M0 3H18\" stroke=\"#55555c\" stroke-width=\"1.5\" stroke-dasharray=\"" + dash + "\"/></svg>"
+}
+
+func GraphLegend() {
+    return (
+        <div class="flex items-center gap-3 text-xs text-on-surface-faint shrink-0">
+            <div class="flex items-center gap-1.5">
+                <icon svg={graphLegendLine("none")} class="w-[18px] h-[6px]" />
+                <span>Reference or provider link</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+                <icon svg={graphLegendLine("2 3")} class="w-[18px] h-[6px]" />
+                <span>Belongs to</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+                <icon svg={graphLegendLine("5 4")} class="w-[18px] h-[6px]" />
+                <span>Named in a field</span>
+            </div>
+        </div>
+    )
+}
+
+func GraphCanvas(view: string, selected: string, onSelect: (id: string) => void, onOpen: (account: string, resource: string, title: string, plugin: string, kind: string) => void) {
+    return (
+        <div class="flex-1 min-h-0 overflow-x-auto overflow-y-auto" id="dependency-scroll">
+            <div class="relative shrink-0" role="group" ariaLabel="Resource dependency graph"
+                pixelWidth={parseNumber(jsonField(view,"width"))} pixelHeight={parseNumber(jsonField(view,"height"))} onClick={() => { onSelect("") }}>
+                {jsonSubArray(view,"links").map((tile) => (
+                    <icon class="absolute" svg={jsonField(tile,"svg")} pixelLeft={parseNumber(jsonField(tile,"x"))} pixelTop={parseNumber(jsonField(tile,"y"))}
+                        pixelWidth={parseNumber(jsonField(tile,"width"))} pixelHeight={parseNumber(jsonField(tile,"height"))} />
+                ))}
+                {jsonSubArray(view,"nodes").map((node) => (
+                    <div class={jsonField(node,"dimmed") == "true" ? "absolute w-[190px] h-[54px] opacity-35" : "absolute w-[190px] h-[54px]"}
+                        pixelLeft={parseNumber(jsonField(node,"x"))} pixelTop={parseNumber(jsonField(node,"y"))}>
+                        {jsonField(node,"count") != "1" ? (
+                            <div class="absolute w-full h-full">
+                                <div class="absolute top-1.5 left-1.5 w-[190px] h-[54px] rounded-lg bg-surface-raised border border-border-strong opacity-40" />
+                                <div class="absolute top-[3px] left-[3px] w-[190px] h-[54px] rounded-lg bg-surface-raised border border-border-strong opacity-70" />
+                            </div>
+                        ) : null}
+                        <button id={"graph-node-" + jsonField(node,"id")} ariaLabel={jsonField(node,"label")} title={jsonField(node,"title")}
+                            class={jsonField(node,"selected") == "true"
+                                ? "relative w-full h-full rounded-lg bg-surface-raised border-2 border-accent flex items-center gap-2 px-2 text-left"
+                                : (selected != "" && jsonField(node,"dimmed") != "true"
+                                    ? "relative w-full h-full rounded-lg bg-surface-raised border border-accent-subtle flex items-center gap-2 pl-[9px] text-left"
+                                    : "relative w-full h-full rounded-lg bg-surface-raised border border-border-strong flex items-center gap-2 pl-[9px] text-left")}
+                            onKeyDown={(key: string) => { if key == "escape" { onSelect("") } }}
+                            onClick={() => {
+                                if jsonField(node,"id") == selected { onOpen(jsonField(node,"accountId"),selected,jsonField(node,"displayName"),jsonField(node,"pluginId"),jsonField(node,"resourceTypeId")) } else { onSelect(jsonField(node,"id")) }
+                            }}>
+                            <icon class="size-[18px]" svg={pluginLogoSvg(jsonField(node,"pluginId"))} />
+                            <div class="flex-1 flex flex-col min-w-0">
+                                <span class="text-xs text-on-surface truncate">{jsonField(node,"name")}</span>
+                                <span class="text-3xs text-on-surface-muted truncate">{jsonField(node,"subtitle")}</span>
+                            </div>
+                            {jsonField(node,"count") != "1" ? (
+                                <div class="absolute top-4 right-[5px] w-7 h-5 border border-border-strong rounded-full bg-surface-overlay flex items-center justify-center">
+                                    <span class="text-2xs text-on-surface-secondary">×{jsonField(node,"count")}</span>
+                                </div>
+                            ) : null}
+                        </button>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func GraphPanel(
+    org: string,
+    token: string,
+    workspace: number,
+    revision: number,
+    desktop: bool,
+    onOpenResource: (accountId: string, resourceId: string, displayName: string, plugin: string, kind: string) => void,
+) {
+    var scope = ""
+    var request = 0
+    var retry = 0
+    var data = ""
+    var issue = ""
+    var view = ""
+    var selectedId = ""
+    var showInferred = true
+    var groupIdentical = true
+    var expanded: string[] = []
+    var drawn = ""
+    var layoutRequest = 0
+    var loaded = ""
+    owner := "" + workspace + "/" + org
+    if owner != scope {
+        scope = owner
+        loaded = ""
+        drawn = ""
+        view = ""
+        data = ""
+        issue = ""
+        selectedId = ""
+        showInferred = true
+        groupIdentical = true
+        expanded = []
+        layoutRequest = layoutRequest + 1
+    }
+    source := owner + "/" + revision + "/" + retry
+    if source != loaded {
+        loaded = source
+        request = request + 1
+        current := request
+        oid := org
+        tok := token
+        spawn (() => {
+            raw := oid != "" ? loadSettingsRawJson(oid,tok,"/dependency-graph") : (desktop ? localGraph() : "")
+            if current != request { return }
+            if jsonField(raw,"nodes") == "" || jsonField(raw,"edges") == "" {
+                issue = jsonField(raw,"error") == "" ? "Failed to load graph" : jsonField(raw,"error")
+            } else {
+                data = raw
+                issue = ""
+                drawn = ""
+            }
+        })()
+    }
+    options := graphOptions(selectedId,showInferred,groupIdentical,expanded)
+    key := options.encode()
+    if data != "" && key != drawn {
+        drawn = key
+        layoutRequest = layoutRequest + 1
+        generation := layoutRequest
+        snapshot := data
+        spawn (() => {
+            task := spawn graphView(snapshot,options)
+            result := task.result()
+            if generation != layoutRequest { return }
+            if jsonField(result,"nodes") == "" {
+                issue = "Graph layout failed"
+            } else {
+                issue = ""
+                view = result
+            }
+        })()
+    }
+
+    selected := jsonField(view,"selected")
+    name := jsonField(selected,"displayName")
+    count := jsonField(selected,"count")
+    dependents := jsonField(view,"dependents")
+    merged := jsonField(view,"merged")
+    inferred := jsonField(view,"inferredCount")
+    explicit := jsonField(view,"explicitCount")
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            {view == "" ? (
+                <div class="flex flex-col items-start p-6">
+                    {issue == "" ? (
+                        <span class="text-sm text-on-surface-muted">Loading…</span>
+                    ) : (
+                        <div class="flex flex-col items-start">
+                            <span class="text-danger text-sm">{issue}</span>
+                            <button class="mt-3 border border-border rounded-md px-2.5 py-1 text-xs text-on-surface-secondary hover:bg-surface-overlay" onClick={() => { issue = ""; retry = retry + 1 }}>Retry</button>
+                        </div>
+                    )}
+                </div>
+            ) : (
+                <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+                    <div class="shrink-0 px-6 pt-6 pb-4 border-b border-border flex flex-col">
+                        <h1 class="text-xl font-semibold text-on-surface">Dependency graph</h1>
+                        <span class="text-sm text-on-surface-muted mt-0.5">How your resources connect, from synced cloud data and the output references you wire.</span>
+                        {issue != "" ? (<span class="mt-2 text-xs text-danger">Couldn’t refresh. Showing the last loaded graph. {issue}</span>) : null}
+                    </div>
+                    {jsonSubArray(view,"nodes").length == 0 ? (
+                        <div class="flex-1 flex flex-col items-center justify-center gap-2 p-8 text-center">
+                            {inferred != "0" && !showInferred ? (
+                                <div class="flex flex-col items-center gap-2">
+                                    <p class="text-sm text-on-surface-secondary">No output references yet.</p>
+                                    <p class="text-xs text-on-surface-muted max-w-md whitespace-normal">Nothing here is wired through an output reference, but {inferred} {inferred == "1" ? "link was" : "links were"} found in your synced cloud data.</p>
+                                    <button class="mt-1 px-3 py-1 text-xs text-on-surface-secondary border border-border-strong rounded-lg hover:border-accent" onClick={() => { showInferred = true }}>Show links from cloud data</button>
+                                </div>
+                            ) : (
+                                <div class="flex flex-col items-center gap-2">
+                                    <p class="text-sm text-on-surface-secondary">No connections yet.</p>
+                                    <p class="text-xs text-on-surface-muted max-w-md whitespace-normal">The graph is built from synced cloud data and the output references you wire. Add an account and let it sync, or pick "Output reference" on a secret field when creating a resource.</p>
+                                </div>
+                            )}
+                        </div>
+                    ) : (
+                        <div class="flex-1 flex flex-col min-h-0 overflow-hidden">
+                            {jsonField(selected,"id") != "" ? (
+                                <div class="shrink-0 flex items-center gap-3 px-4 py-2 border-b border-border text-sm min-h-10">
+                                    <icon class="size-4" svg={pluginLogoSvg(jsonField(selected,"pluginId"))} />
+                                    <span class="text-on-surface truncate">{name}</span>
+                                    <span class="text-xs text-on-surface-muted truncate">{count != "1" ? count + " identical resources, wired the same way." : (dependents == "0" ? "Nothing depends on this resource." : "Blast radius: " + dependents + (dependents == "1" ? " dependent resource highlighted." : " dependent resources highlighted."))}</span>
+                                    <div class="flex-1" />
+                                    {count != "1" ? (<button class="px-3 py-1 text-xs text-on-surface-secondary border border-border-strong rounded-lg hover:border-accent shrink-0" onClick={() => { expanded.push(jsonField(selected,"id")) }}>Show all {count}</button>) : null}
+                                    <button class="px-3 py-1 text-xs text-on-surface-secondary border border-border-strong rounded-lg hover:border-accent shrink-0" onClick={() => { onOpenResource(jsonField(selected,"accountId"),jsonField(selected,"id"),name,jsonField(selected,"pluginId"),jsonField(selected,"resourceTypeId")) }}>Open resource →</button>
+                                    <button class="px-3 py-1 text-xs text-on-surface-muted border border-border rounded-lg hover:border-border-strong shrink-0" onClick={() => { selectedId = "" }}>Clear</button>
+                                </div>
+                            ) : (
+                                <div class="shrink-0 flex items-center gap-3 px-4 py-2 border-b border-border text-xs text-on-surface-muted min-h-10">
+                                    <span class="flex-1 min-w-0 truncate">Arrows point at what a resource depends on. Click a resource to highlight its blast radius; click it again to open it.</span>
+                                    <GraphLegend />
+                                    {inferred != "0" ? (
+                                        <label class="flex items-center gap-1.5 shrink-0 cursor-pointer">
+                                            <input id="graph-inferred" type="checkbox" class="accent-accent" ariaLabel="From cloud data" checked={showInferred} onChange={(v: bool) => { showInferred = v }} />
+                                            <span>From cloud data ({inferred})</span>
+                                        </label>
+                                    ) : null}
+                                    {merged != "0" || !groupIdentical ? (
+                                        <label class="flex items-center gap-1.5 shrink-0 cursor-pointer">
+                                            <input id="graph-group" type="checkbox" class="accent-accent" ariaLabel="Group identical" checked={groupIdentical} onChange={(v: bool) => { groupIdentical = v; expanded = [] }} />
+                                            <span>Group identical{merged == "0" ? "" : " (" + merged + " merged)"}</span>
+                                        </label>
+                                    ) : null}
+                                    {expanded.length != 0 ? (<button class="px-3 py-1 text-xs text-on-surface-muted border border-border rounded-lg hover:border-border-strong shrink-0" onClick={() => { expanded = [] }}>Regroup</button>) : null}
+                                    {explicit != "0" ? (<span class="text-xs text-on-surface-faint shrink-0">{explicit} {explicit == "1" ? "output reference" : "output references"}</span>) : null}
+                                </div>
+                            )}
+                            {jsonField(view,"truncated") == "true" ? (<div class="shrink-0 px-4 py-1.5 border-b border-border text-xs text-warning">{"Too many links to draw, so this graph is partial. Open a resource's Dependencies tab for its full neighbourhood."}</div>) : null}
+                            <GraphCanvas view={view} selected={jsonField(selected,"id")} onSelect={(id: string) => { selectedId = id }} onOpen={onOpenResource} />
+                        </div>
+                    )}
+                </div>
+            )}
+        </div>
+    )
+}

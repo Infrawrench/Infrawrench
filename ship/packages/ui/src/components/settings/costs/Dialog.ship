@@ -1,0 +1,140 @@
+import { readJson } from "std/json"
+import { localTimeZone } from "std/time"
+import { Workspace } from "../../../state/Workspace"
+import { orgRequest } from "../../organization"
+import { secondary } from "../styles"
+import { costWriter } from "./access"
+import { dimensionValues, removeDefinition, saveDefinition, pageChoices } from "./requests"
+import { tagDraft, tagInput } from "./tagModel"
+import { exportDraft, exportInput } from "./exportModel"
+import { TagEditor } from "./TagEditor"
+import { ExportEditor } from "./ExportEditor"
+
+func title(section: string, deleting: bool, existing: bool, upload: bool) string {
+    if deleting {
+        if upload { return "Delete upload" }
+        if section == "virtual-tags" { return "Delete virtual tag" }
+        if section == "cost-centres" { return "Delete cost centre" }
+        if section == "billing-rules" { return "Delete billing rule" }
+        if section == "cost-exports" { return "Delete cost export" }
+        return "Delete custom cost source"
+    }
+    return (existing ? "Edit " : "New ") + (section == "virtual-tags" ? "virtual tag" : "cost export")
+}
+
+func editorOptions(org: string, token: string, section: string, options: Json) Json {
+    var choices = options
+    if !options.get(section == "cost-exports" ? "sinks" : "metrics").exists() {
+        choices = pageChoices(org,token,section,true,false)
+    }
+    choices = choices.set("keys",dimensionValues(org,token,"tag-keys","","").rows("values"))
+    if section == "cost-exports" {
+        choices = choices.set("virtual",dimensionValues(org,token,"virtual-tag-keys","","").rows("values"))
+    }
+    return choices
+}
+
+func submitDialog(org: string, token: string, section: string, command: Json, action: string, body: Json) Json {
+    row := command.get("row")
+    if command.text("action") == "delete" { return removeDefinition(org,token,section,row,command.text("upload")) }
+    if action == "preview" {
+        response := readJson(orgRequest(org,token,"POST","/virtual-tags/preview",body.encode()))
+        if response.get("currencies").kind() != "array" && response.text("error") == "" { return Json { error: "Preview failed" } }
+        return response
+    }
+    return saveDefinition(org,token,section,row.text("id"),body)
+}
+
+export func CostDialog(app: Workspace, instance: string) {
+    var owner = ""
+    var draft = Json {}
+    var options = Json {}
+    var stats = Json {}
+    var pending = ""
+    var failure = ""
+    command := readJson(app.dialog.payload)
+    section := command.text("section")
+    row := command.get("row")
+    deleting := command.text("action") == "delete"
+    tags := section == "virtual-tags"
+    existing := row.text("id") != ""
+    org := app.session.orgId
+    token := app.session.token
+    label := title(section,deleting,existing,command.text("upload") != "")
+    if owner != instance {
+        owner = instance
+        options = command.get("options")
+        draft = deleting ? Json {} : tags ? tagDraft(row) : exportDraft(row,localTimeZone())
+        stats = Json {}; pending = ""; failure = ""
+        if !deleting {
+            spawn (() => {
+                choices := editorOptions(org,token,section,command.get("options"))
+                if owner == instance { options = choices }
+            })()
+        }
+    }
+    change := (next: Json) => { if pending == "" { draft = next; stats = Json {}; failure = "" } }
+    close := () => {
+        if app.dialog.instance != instance { return }
+        app.dialog.busy = false
+        app.dialog.kind = ""
+        app.dialog.instance = ""
+        app.dialog.payload = ""
+        draft = Json {}
+    }
+    submit := (action: string) => {
+        if app.dialog.instance != instance || pending != "" { return }
+        if action == "cancel" { close(); return }
+        if !costWriter(app.session.grants,section) { failure = "You do not have permission to change these settings."; return }
+        input := deleting ? Json {} : tags ? tagInput(draft) : exportInput(draft)
+        failure = input.text("error")
+        if failure != "" { return }
+        pending = action
+        app.dialog.busy = true
+        spawn (() => {
+            result := submitDialog(org,token,section,command,action,input.get("body"))
+            if app.dialog.instance != instance || owner != instance { return }
+            pending = ""
+            app.dialog.busy = false
+            failure = result.text("error")
+            if failure != "" { return }
+            if action == "preview" { stats = result; return }
+            if section == "cost-exports" {
+                name := deleting ? row.text("name") : input.get("body").text("name")
+                app.nav.toast = (deleting ? "Deleted" : existing ? "Saved" : "Created") + " \"" + name + "\"."
+            }
+            app.settings.editor = Json { instance, section, removed: deleting ? row.text("id") : "", upload: command.text("upload") }.encode()
+            close()
+        })()
+    }
+    size := deleting ? "w-[448px] max-w-94/100" : tags ? "w-[768px] max-w-94/100 max-h-82/100" : "w-[672px] max-w-92/100 max-h-80/100"
+    // The scrollport's height includes both 1px borders. Keep a 20px
+    // inset at each end of that height, including the border.
+    padding := deleting ? "p-5" : "px-5 py-[19px]"
+    return (
+        <div role="dialog" ariaModal ariaLabel={label} class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+            <div class="absolute inset-0" onClick={() => { submit("cancel") }} />
+            <div class={size + " bg-surface-raised border border-border-strong rounded-xl shadow-2xl overflow-y-auto"}>
+                <div class={padding + " flex flex-col shrink-0 " + (tags || deleting ? "gap-4" : "gap-5")}>
+                    <h2 class="text-lg font-semibold">{label}</h2>
+                    {deleting ? (
+                        <div class="flex flex-col gap-4">
+                            <p class="text-sm text-on-surface-secondary whitespace-pre-wrap">{command.text("question")}</p>
+                            {failure != "" ? <p role="alert" class="text-sm text-danger whitespace-normal">{failure}</p> : null}
+                            <div class="flex justify-end gap-2">
+                                <button class={secondary()} disabled={pending != ""} onClick={() => { submit("cancel") }}>Cancel</button>
+                                <button class="text-sm text-danger border border-red-500/40 rounded-lg px-3 py-1.5 hover:bg-red-500/10" disabled={pending != ""} onClick={() => { submit("delete") }}>
+                                    {pending == "" ? "Delete" : "Deleting…"}
+                                </button>
+                            </div>
+                        </div>
+                    ) : tags ? (
+                        <TagEditor org={org} token={token} draft={draft} options={options} stats={stats} pending={pending} failure={failure} change={change} submit={submit} />
+                    ) : (
+                        <ExportEditor org={org} token={token} instance={instance} draft={draft} existing={row} options={options} pending={pending} failure={failure} change={change} submit={submit} />
+                    )}
+                </div>
+            </div>
+        </div>
+    )
+}

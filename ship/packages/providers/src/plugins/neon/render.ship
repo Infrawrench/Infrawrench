@@ -1,0 +1,625 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { finite, fixed, parseNumber } from "std/math"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+
+export func neonRegionInfo(regionId: string) Json {
+    if regionId == "aws-us-east-1" { return Json { location: "Virginia, USA", flag: "🇺🇸" } }
+    if regionId == "aws-us-east-2" { return Json { location: "Ohio, USA", flag: "🇺🇸" } }
+    if regionId == "aws-us-west-2" { return Json { location: "Oregon, USA", flag: "🇺🇸" } }
+    if regionId == "aws-eu-central-1" { return Json { location: "Frankfurt, Germany", flag: "🇩🇪" } }
+    if regionId == "aws-eu-west-1" { return Json { location: "Ireland", flag: "🇮🇪" } }
+    if regionId == "aws-eu-west-2" { return Json { location: "London, UK", flag: "🇬🇧" } }
+    if regionId == "aws-ap-southeast-1" { return Json { location: "Singapore", flag: "🇸🇬" } }
+    if regionId == "aws-ap-southeast-2" { return Json { location: "Sydney, Australia", flag: "🇦🇺" } }
+    if regionId == "aws-ap-northeast-1" { return Json { location: "Tokyo, Japan", flag: "🇯🇵" } }
+    if regionId == "aws-sa-east-1" { return Json { location: "São Paulo, Brazil", flag: "🇧🇷" } }
+    if regionId == "azure-eastus2" { return Json { location: "East US 2 (Azure)", flag: "🇺🇸" } }
+    if regionId == "azure-westeurope" { return Json { location: "West Europe (Azure)", flag: "🇪🇺" } }
+    return jsonValue(null)
+}
+
+export func neonStaticRegions() Json[] {
+    ids := [
+        "aws-us-east-1",
+        "aws-us-east-2",
+        "aws-us-west-2",
+        "aws-eu-central-1",
+        "aws-eu-west-1",
+        "aws-eu-west-2",
+        "aws-ap-southeast-1",
+        "aws-ap-southeast-2",
+        "aws-ap-northeast-1",
+        "aws-sa-east-1",
+        "azure-eastus2",
+        "azure-westeurope"
+    ]
+    var out: Json[] = []
+    for id in ids {
+        info := neonRegionInfo(id)
+        out.push(Json {
+            id,
+            label: id,
+            location: info.text("location"),
+            flag: info.text("flag")
+        })
+    }
+    return out
+}
+
+export func mapNeonState(state: string) string {
+    s := toLower(state)
+    if s == "active" || s == "ready" || s == "created" || s == "enabled" || s == "idle" {
+        return "healthy"
+    }
+    if s == "init" || s == "starting" { return "provisioning" }
+    if s == "stopping" { return "degraded" }
+    if s == "stopped" { return "info" }
+    if s == "error" || s == "failed" { return "error" }
+    return "info"
+}
+
+func formatBytesLocal(bytes: number) string {
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var n = bytes
+    var i = 0
+    for n >= 1024 && i < units.length - 1 {
+        n = n / 1024
+        i = i + 1
+    }
+    if i == 0 { return "" + n + " " + units[0] }
+    return fixed(n, 1) + " " + units[i]
+}
+
+func formatDuration(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "—" }
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" {
+        if val.asText() == "" { return "—" }
+        n = parseNumber(val.asText())
+    } else {
+        return "—"
+    }
+    if !finite(n) { return "—" }
+    if n == 0 { return "Off" }
+    if n % 86400 == 0 {
+        days := n / 86400
+        return "" + days + (n == 86400 ? " day" : " days")
+    }
+    if n % 3600 == 0 {
+        hours := n / 3600
+        return "" + hours + (n == 3600 ? " hour" : " hours")
+    }
+    return "" + n + "s"
+}
+
+func fieldOrDash(fields: Json, key: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return "—" }
+    if v.kind() == "number" { return "" + v.asNum() }
+    if v.kind() == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.asText()
+}
+
+func valToStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "number" { return "" + v.asNum() }
+    if v.kind() == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.asText()
+}
+
+func neonMetricsCap() Json {
+    return Json { defaultTimeRangeMs: 86400000 }
+}
+
+func renderProjectDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    regionId := fields.text("region")
+    regionInfo := neonRegionInfo(regionId)
+    regionLabel := regionInfo.kind() == "object" ? regionInfo.text("flag") + " " + regionInfo.text("location") + " (" + regionId + ")" : regionId
+    extId := resource.text("externalId")
+
+    var items: Json[] = [
+        Json { key: "Project ID", value: extId != "" ? extId : "—" },
+        Json { key: "Region", value: regionLabel },
+        Json { key: "PostgreSQL Version", value: fieldOrDash(fields, "pgVersion") },
+        Json { key: "Restore Window", value: formatDuration(fields.get("historyRetentionSeconds")) }
+    ]
+    if fields.text("proxyHost") != "" {
+        items.push(Json { key: "Proxy Host", value: fields.text("proxyHost") })
+    }
+    if fields.text("computeLastActiveAt") != "" {
+        items.push(Json { key: "Compute Last Active", value: fields.text("computeLastActiveAt") })
+    }
+    items.push(Json { key: "Created", value: fieldOrDash(fields, "createdAt") })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Neon Project · " + regionLabel,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Project Info",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Open in Neon Console",
+                action: Json {
+                    "type": "open-url",
+                    url: "https://console.neon.tech/app/projects/" + extId
+                }
+            }
+        ],
+        metricsCapability: neonMetricsCap()
+    }
+}
+
+func renderBranchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    isPrimary := fields.flag("primary")
+    isProtected := fields.flag("protected")
+    state := fields.text("currentState") != "" ? fields.text("currentState") : "unknown"
+    extId := resource.text("externalId")
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+        Json {
+            kind: "action",
+            label: "Restore to Point in Time",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "restore",
+                title: "Restore branch",
+                description: "Rewind this branch to an earlier moment inside the project's restore window. The current state is kept as a separate branch, and connections drop briefly.",
+                danger: true,
+                submitLabel: "Restore",
+                fields: [
+                    Json { key: "timestamp", label: "Restore To", kind: "datetime", required: true },
+                    Json {
+                        key: "preserveUnderName",
+                        label: "Keep Current State As",
+                        kind: "text",
+                        required: false,
+                        placeholder: "Leave blank for an automatic name"
+                    }
+                ]
+            }
+        }
+    ]
+    if !isPrimary {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Set as Default",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "set-default",
+                confirmMessage: "Make this the project's default branch? Connections that don't name a branch go here from now on.",
+                successMessage: "Default branch changed."
+            }
+        })
+    }
+    if fields.text("parentId") != "" && !isProtected {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Reset from Parent",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "reset-from-parent",
+                confirmMessage: "Reset this branch to the latest state of its parent? Every change made on this branch is lost.",
+                successMessage: "Reset started.",
+                destructive: true
+            },
+            variant: "danger"
+        })
+    }
+
+    var items: Json[] = [
+        Json { key: "Branch ID", value: extId != "" ? extId : "—" },
+        Json { key: "Project ID", value: fieldOrDash(fields, "projectId") },
+        Json { key: "Primary", value: isPrimary ? "Yes" : "No" },
+        Json { key: "State", value: state }
+    ]
+    if fields.text("parentId") != "" {
+        items.push(Json { key: "Parent", value: fields.text("parentId") })
+    }
+    if fields.get("logicalSize").kind() == "number" {
+        items.push(Json { key: "Logical Size", value: formatBytesLocal(fields.num("logicalSize")) })
+    }
+    items.push(Json { key: "Protected", value: isProtected ? "Yes" : "No" })
+    expires := fields.text("expiresAt")
+    items.push(Json { key: "Expires", value: expires != "" ? expires : "Never" })
+    if fields.text("initSource") == "schema-only" {
+        items.push(Json { key: "Created From", value: "Schema only" })
+    }
+    if fields.text("lastResetAt") != "" {
+        items.push(Json { key: "Last Reset", value: fields.text("lastResetAt") })
+    }
+    items.push(Json { key: "Created", value: fieldOrDash(fields, "createdAt") })
+
+    primarySuffix := isPrimary ? " (primary)" : ""
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Branch" + primarySuffix + " · " + state,
+        status: Json { kind: "status-dot", status: mapNeonState(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Branch Info",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions,
+        metricsCapability: neonMetricsCap(),
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderEndpointDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("currentState") != "" ? fields.text("currentState") : "unknown"
+    minCu := fieldOrDash(fields, "autoscalingMinCu")
+    maxCu := fieldOrDash(fields, "autoscalingMaxCu")
+    suspendTimeout := fieldOrDash(fields, "suspendTimeout")
+    host := fields.text("host")
+    extId := resource.text("externalId")
+
+    var suspendLabel = suspendTimeout + "s"
+    if suspendTimeout == "—" {
+        suspendLabel = "—"
+    } else if suspendTimeout == "-1" {
+        suspendLabel = "Never"
+    } else if suspendTimeout == "0" {
+        suspendLabel = "Plan default"
+    }
+
+    var infoItems: Json[] = [
+        Json { key: "Host", value: fieldOrDash(fields, "host"), copyable: true },
+        Json { key: "Endpoint ID", value: extId != "" ? extId : "—" }
+    ]
+    if fields.text("name") != "" {
+        infoItems.push(Json { key: "Name", value: fields.text("name") })
+    }
+    infoItems.push(Json { key: "Type", value: fieldOrDash(fields, "type") })
+    infoItems.push(Json { key: "State", value: state })
+    if fields.text("lastActive") != "" {
+        infoItems.push(Json { key: "Last Active", value: fields.text("lastActive") })
+    }
+
+    var headerActions: Json[] = []
+    if state == "idle" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Start",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "start",
+                successMessage: "Start requested. The compute is warming up."
+            }
+        })
+    } else if state == "active" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Suspend",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "suspend",
+                confirmMessage: "Suspend this compute endpoint? Open connections drop; the next connection wakes it (or a scheduled start does).",
+                successMessage: "Suspend requested."
+            },
+            variant: "danger"
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Restart",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "restart",
+                confirmMessage: "Restart this compute? Open connections drop and reconnect once it is back, which also applies pending configuration changes.",
+                successMessage: "Restart requested."
+            }
+        })
+    }
+    headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+    return Json {
+        title: host != "" ? host : resource.text("displayName"),
+        subtitle: "Endpoint · " + state,
+        status: Json { kind: "status-dot", status: mapNeonState(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Endpoint Info",
+                children: [Json { kind: "key-value-list", items: infoItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Autoscaling",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Min Compute Units", value: minCu },
+                            Json { key: "Max Compute Units", value: maxCu },
+                            Json { key: "Suspend Timeout", value: suspendLabel }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderDatabaseDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var cs = jsonValue(null)
+    for st in resource.rows("secretStates") {
+        if st.text("fieldKey") == "connectionString" {
+            cs = st
+            break
+        }
+    }
+    resolvedCs := resource.get("resolvedOutputs").text("connectionString")
+
+    var connValue = jsonValue("(unavailable)")
+    var copyable = false
+    if cs.kind() == "object" {
+        connValue = Json {
+            kind: "secret-placeholder",
+            fieldKey: "connectionString",
+            resolution: cs.get("resolution")
+        }
+    } else if resolvedCs != "" {
+        connValue = jsonValue(resolvedCs)
+        copyable = true
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Database", fields.text("ownerName")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Database Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Name", value: fieldOrDash(fields, "name") },
+                            Json { key: "Owner", value: fieldOrDash(fields, "ownerName") },
+                            Json { key: "Project ID", value: fieldOrDash(fields, "projectId") },
+                            Json { key: "Branch ID", value: fieldOrDash(fields, "branchId") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Connection",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json {
+                                key: "Connection String",
+                                value: connValue,
+                                sensitive: true,
+                                copyable
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderRoleDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    isProtected := fields.flag("protected")
+    suffix := isProtected ? " (protected)" : ""
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Role" + suffix,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Role Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Name", value: fieldOrDash(fields, "name") },
+                            Json { key: "Protected", value: isProtected ? "Yes" : "No" },
+                            Json { key: "Project ID", value: fieldOrDash(fields, "projectId") },
+                            Json { key: "Branch ID", value: fieldOrDash(fields, "branchId") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderDataApiDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status") != "" ? fields.text("status") : "unknown"
+    schemas := fields.text("schemas")
+    anonRole := fields.text("anonymousRole")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Data API · " + status,
+        status: Json { kind: "status-dot", status: mapNeonState(status) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Data API",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "URL", value: fieldOrDash(fields, "url"), copyable: true },
+                            Json { key: "Status", value: status },
+                            Json { key: "Database", value: fieldOrDash(fields, "database") },
+                            Json { key: "Project ID", value: fieldOrDash(fields, "projectId") },
+                            Json { key: "Branch ID", value: fieldOrDash(fields, "branchId") },
+                            Json { key: "Schemas", value: schemas != "" ? schemas : "—" },
+                            Json { key: "Anonymous Role", value: anonRole != "" ? anonRole : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func genericFieldItems(resource: Json) Json[] {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            items.push(Json { key, value: valToStr(fields.get(key)) })
+        }
+    }
+    return items
+}
+
+func renderSnapshotDetail(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items: genericFieldItems(resource) }]
+            }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Restore",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "restore",
+                    confirmMessage: "Restore this snapshot into a new branch? The branch is created unfinalized so you can inspect the data before moving computes onto it.",
+                    successMessage: "Restore started. A new branch is being created."
+                }
+            }
+        ]
+    }
+}
+
+func renderBucketDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    bucketName := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    var detail = Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items: genericFieldItems(resource) }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+    if bucketName != "" {
+        detail = detail.set("storageBrowser", Json { bucketName })
+    }
+    return detail
+}
+
+func renderGenericDetail(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items: genericFieldItems(resource) }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+export func renderNeonDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "neon-project" { return renderProjectDetail(resource) }
+    if rtId == "neon-branch" { return renderBranchDetail(resource) }
+    if rtId == "neon-endpoint" { return renderEndpointDetail(resource) }
+    if rtId == "neon-database" { return renderDatabaseDetail(resource) }
+    if rtId == "neon-role" { return renderRoleDetail(resource) }
+    if rtId == "neon-data-api" { return renderDataApiDetail(resource) }
+    if rtId == "neon-snapshot" { return renderSnapshotDetail(resource) }
+    if rtId == "neon-bucket" { return renderBucketDetail(resource) }
+    return renderGenericDetail(resource)
+}
+
+export func renderNeonSidebarItem(resource: Json) Json {
+    stateField := resource.get("fields").get("currentState")
+    status := stateField.kind() == "string" ? mapNeonState(stateField.asText()) : "info"
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status }
+    }
+}
+
+export func buildDashboardStats(resourceTypeId: string, resource: Json) Json[] {
+    fields := resource.get("fields")
+    if resourceTypeId == "neon-project" {
+        region := fields.text("region")
+        regionInfo := neonRegionInfo(region)
+        regionValue := regionInfo.kind() == "object" ? regionInfo.text("flag") + " " + region : region
+        return [
+            Json { label: "Region", value: regionValue },
+            Json { label: "PG Version", value: fields.text("pgVersion") }
+        ]
+    }
+    if resourceTypeId == "neon-endpoint" {
+        state := fields.text("currentState") != "" ? fields.text("currentState") : "unknown"
+        var variant = "default"
+        if state == "active" {
+            variant = "status-healthy"
+        } else if state == "idle" {
+            variant = "status-degraded"
+        }
+        return [
+            Json { label: "State", value: state, variant },
+            Json { label: "Type", value: fields.text("type") },
+            Json {
+                label: "Compute",
+                value: fields.text("autoscalingMinCu") + "–" + fields.text("autoscalingMaxCu") + " CU"
+            }
+        ]
+    }
+    if resourceTypeId == "neon-branch" {
+        state := fields.text("currentState") != "" ? fields.text("currentState") : "unknown"
+        variant := state == "ready" ? "status-healthy" : "status-degraded"
+        var stats: Json[] = [Json { label: "State", value: state, variant }]
+        if fields.flag("primary") {
+            stats.push(Json { label: "Primary", value: "Yes" })
+        }
+        return stats
+    }
+    return []
+}

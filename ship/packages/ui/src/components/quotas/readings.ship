@@ -1,0 +1,416 @@
+import { readJson, jsonValue } from "std/json"
+import { numberText } from "std/intl"
+import { groupBy, map } from "std/collections"
+import { abs, round, fixed } from "std/math"
+import { join } from "std/str"
+import { dateLabel, textOr, helpLink, strings } from "../records"
+
+export func percent(value: number) string {
+    if value > 0 && value < 0.01 { return "<1%" }
+    return "" + round(value*100) + "%"
+}
+
+export func quantity(value: number, unit: string, runway: bool) string {
+    if runway && unit == "bytes" {
+        units := ["B","KiB","MiB","GiB","TiB","PiB"]
+        var bytes = abs(value)
+        var i = 0
+        for bytes >= 1024 && i < units.length-1 {
+            bytes = bytes/1024
+            i++
+        }
+        return (value < 0 ? "-" : "") + fixed(bytes,bytes >= 100 || i == 0 ? 0 : 1) + " " + units[i]
+    }
+    n := runway && abs(value) >= 100 ? round(value) : round(value*100)/100
+    suffix := unit == "" ? "" : runway && unit == "%" ? "%" : " " + unit
+    return numberText(n,"en-US","",0,2) + suffix
+}
+
+func duration(days: number, runway: bool) string {
+    if days < 1 { return "under a day" }
+    unit := !runway || days < 14 ? "day" : days < 60 ? "week" : "month"
+    n := round(days/(unit == "day" ? 1 : unit == "week" ? 7 : 30))
+    return "" + n + " " + unit + (n == 1 ? "" : "s")
+}
+
+// Days left, in the unit that suits how far off it is.
+export func runwayTime(count: number) string { return duration(count,true) }
+
+func forecast(row: Json) Json {
+    if row.text("status") == "full" { return Json { eta: "at the limit", hint: "", muted: false } }
+    forecast := row.get("forecast")
+    confidence := forecast.text("confidence")
+    if confidence == "short" {
+        return Json { eta: "no trend yet", hint: "Not enough history for a trend yet. This doesn't mean there's room.", muted: true }
+    }
+    noisy := confidence == "noisy"
+    hint := noisy ? "The readings scatter as much as they trend, so this is a rough projection." : ""
+    days := forecast.get("daysLeft")
+    cycle := row.get("cycle")
+    if row.text("kind") == "allowance" && cycle.present() {
+        date := dateLabel(cycle.text("end"),"date")
+        projected := cycle.get("projectedUtilization").present() ? percent(cycle.num("projectedUtilization")) : "n/a"
+        eta := days.present() ? "out in " + duration(days.asNum(),true) + ", resets " + date : projected + " by " + date
+        return Json { eta, hint, muted: false }
+    }
+    if days.present() { return Json { eta: duration(days.asNum(),true) + (noisy ? " ~" : ""), hint, muted: false } }
+    return Json { eta: forecast.num("perDay") > 0 ? "over a year" : "not rising", hint: "", muted: true }
+}
+
+func measurement(row: Json, runway: bool) Json {
+    unit := row.text("unit")
+    return Json {
+        accountName: row.get("accountName"), width: row.num("utilization")*100, percent: percent(row.num("utilization")),
+        used: quantity(row.num("used"),unit,runway), total: "/ " + quantity(row.num("limit"),unit,runway)
+    }
+}
+
+func quotaRow(row: Json) Json {
+    trend := row.get("trend")
+    days := trend.get("daysToExhaustion")
+    history := trend.get("perDay").present()
+    hard := row.get("adjustable").kind() == "boolean" && !row.flag("adjustable")
+    url := hard ? jsonValue(null) : helpLink(row.text("docsUrl"))
+    projection := days.present() ? "full in " + duration(days.asNum(),false) : history ? "not rising" : "no trend yet"
+    var hint = "Flat or falling over the last 14 days."
+    if days.present() { hint = "Fitted over " + trend.text("points") + " readings from the last 14 days." }
+    else if !history { hint = "Not enough history for a trend yet. This doesn't mean the quota is safe." }
+    return measurement(row,false).merge(Json {
+        name: row.get("name"), service: row.get("service"), region: row.get("region"), status: row.get("severity"),
+        predicted: days.present(), trend: projection, hint, url, action: hard ? "hard limit" : !url.present() ? "" : row.flag("adjustable") ? "Request increase" : "Docs"
+    })
+}
+
+func runwayRow(row: Json) Json {
+    constant := row.text("limitSource") == "constant"
+    plan := row.text("plan")
+    source := constant ? "documented" : row.text("limitSource") == "plan" ? (plan == "" ? "plan" : plan + " plan") : ""
+    return measurement(row,true).merge(Json {
+        resourceId: row.get("resourceId"), accountId: row.get("accountId"), pluginId: row.get("pluginId"),
+        resourceTypeId: row.get("resourceTypeId"), displayName: row.get("resourceName"), usage: row.get("label"),
+        monthly: row.text("kind") == "allowance", status: row.get("status"), source,
+        basis: constant ? "A fixed limit the provider documents for this resource type." : "The provider's published allowance for this plan."
+    }).merge(forecast(row))
+}
+
+func note(text: string) Json { return Json { failure: false, text, label: "", url: null } }
+
+func coverage(data: Json) Json[] {
+    var notes: Json[] = []
+    var pending: string[] = []
+    var partial: string[] = []
+    for account in data.rows("accounts") {
+        name := account.text("accountName")
+        if account.get("lastError").present() {
+            notes.push(Json {
+                failure: true, text: name + ": quotas could not be read. " + account.text("lastError"),
+                url: helpLink(account.text("lastErrorHelpUrl")), label: textOr(account.text("lastErrorHelpLabel"),"How to fix this")
+            })
+        } else {
+            if !account.get("lastPolledAt").present() { pending.push(name) }
+            if account.flag("partial") { partial.push(name) }
+        }
+    }
+    skipped := strings(data.rows("unsupportedPluginIds"))
+    if pending.length > 0 {
+        notes.push(note("Not collected yet: " + join(pending,", ") + ". The first reading lands within a few hours of adding an account."))
+    }
+    if partial.length > 0 {
+        notes.push(note(join(partial,", ") + " report only some of their provider's quotas. A missing row means unmeasured, not headroom."))
+    }
+    if skipped.length > 0 {
+        notes.push(note("No quota API: " + join(skipped,", ") + ". Their limits can't be read, so nothing is shown."))
+    }
+    return notes
+}
+
+func groupKey(row: Json, field: string) string {
+    if field == "service" { return jsonValue([row.text("pluginId"),row.text("service")]).encode() }
+    return row.text(field)
+}
+
+func grouping(entries: Json[], field: string, levels: Json) Json[] {
+    var groups: Json[] = []
+    var severity = Json {}
+    for items in groupBy(entries,(item: Json) => groupKey(item,field)) {
+        first := items[0]
+        indices := map(items,(item: Json) => item.num("index"))
+        if field == "severity" {
+            key := first.text(field)
+            severity = severity.set(key,Json { title: levels.text(key), indices })
+        } else {
+            title := first.text(field == "accountId" ? "accountName" : "service")
+            groups.push(Json { title, subtitle: first.get("pluginId"), indices })
+        }
+    }
+    for level in levels.keys() {
+        if severity.get(level).exists() { groups.push(severity.get(level)) }
+    }
+    return groups
+}
+
+func summaries(rows: Json[], levels: Json, threshold: string) Json[] {
+    var badges: Json[] = []
+    for status in levels.keys() {
+        var count = 0
+        for row in rows { if row.text("status") == status { count++ } }
+        label := status == "critical" && threshold != "" ? "Over " + threshold : levels.text(status)
+        badges.push(Json { status, label, count })
+    }
+    return badges
+}
+
+export func quotaTable(raw: string, runway: bool) string {
+    data := readJson(raw)
+    if runway {
+        levels := Json { full: "At the limit", critical: "Running out", watch: "Noisy trend", ok: "Healthy" }
+        rows := map(data.rows("rows"),(item: Json) => runwayRow(item))
+        note := "Recorded on every sync. Trends fit the last " + data.text("windowDays") + " days; monthly allowances project to the end of their billing cycle. Alerts at " + data.text("runwayDays") + " days of runway or " + percent(data.num("allowanceThreshold")) + " of an allowance."
+        return Json { badges: summaries(rows,levels,""), rows, note }.encode()
+    }
+    levels := Json { exhausted: "At the limit", critical: "Over threshold", trending: "Trending to exhaustion", ok: "Healthy" }
+    entries := map(data.rows("rows"),(item: Json, i: number) => item.set("index",i))
+    rows := map(entries,(item: Json) => quotaRow(item))
+    limit := percent(data.num("threshold"))
+    return Json {
+        badges: summaries(rows,levels,limit), notes: coverage(data), threshold: data.num("threshold")*100, marker: "Alert threshold: " + limit,
+        account: grouping(entries,"accountId",levels), service: grouping(entries,"service",levels), severity: grouping(entries,"severity",levels), rows,
+        note: "Collected a few times a day. Trends fit the last 14 days and only predict exhaustion within 30 days. The marker on each bar is your organization's " + limit + " alert threshold.",
+        empty: "Nothing is at or heading for a limit. " + rows.length + " quota" + (rows.length == 1 ? "" : "s") + " tracked."
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func quota_groups_preserve_ordering_and_distinguish_missing_or_partial_data() {
+        account := Json {
+            accountId: "20000000-0000-4000-8000-000000000032",
+            accountName: "Production",
+            pluginId: "aws",
+            quotaCount: 4,
+            lastPolledAt: "2026-12-15T10:00:00Z",
+            lastError: null,
+            lastErrorHelpLabel: null,
+            lastErrorHelpUrl: null,
+            partial: false
+        }
+        rowsReversed := [
+            Json {
+                key: "nets",
+                accountId: "20000000-0000-4000-8000-000000000032",
+                accountName: "Production",
+                pluginId: "aws",
+                service: "Networking",
+                name: "Networks",
+                region: "us-east-1",
+                limit: 50,
+                used: 10,
+                utilization: 0.2,
+                unit: null,
+                adjustable: null,
+                docsUrl: null,
+                observedAt: "2026-12-15T10:00:00Z",
+                severity: "ok",
+                trend: Json { perDay: 0, daysToExhaustion: null, points: 14 }
+            },
+            Json {
+                key: "tables",
+                accountId: "20000000-0000-4000-8000-000000000032",
+                accountName: "Production",
+                pluginId: "aws",
+                service: "Networking",
+                name: "Route tables",
+                region: "us-east-1",
+                limit: 20,
+                used: 14,
+                utilization: 0.7,
+                unit: null,
+                adjustable: null,
+                docsUrl: "https://example.org/docs",
+                observedAt: "2026-12-15T10:00:00Z",
+                severity: "trending",
+                trend: Json { perDay: 0.02, daysToExhaustion: 15, points: 10 }
+            },
+            Json {
+                key: "compute",
+                accountId: "20000000-0000-4000-8000-000000000032",
+                accountName: "Production",
+                pluginId: "aws",
+                service: "Compute",
+                name: "Instances",
+                region: "us-east-1",
+                limit: 100,
+                used: 81,
+                utilization: 0.81,
+                unit: null,
+                adjustable: false,
+                docsUrl: null,
+                observedAt: "2026-12-15T10:00:00Z",
+                severity: "critical",
+                trend: Json { perDay: 0.05, daysToExhaustion: 3.8, points: 8 }
+            },
+            Json {
+                key: "addresses",
+                accountId: "20000000-0000-4000-8000-000000000032",
+                accountName: "Production",
+                pluginId: "aws",
+                service: "Networking",
+                name: "Elastic IPs",
+                region: "us-east-1",
+                limit: 5,
+                used: 5,
+                utilization: 1,
+                unit: null,
+                adjustable: true,
+                docsUrl: "https://example.org/limits",
+                observedAt: "2026-12-15T10:00:00Z",
+                severity: "exhausted",
+                trend: Json { perDay: null, daysToExhaustion: null, points: 0 }
+            }
+        ]
+        payload := Json {
+            threshold: 0.8,
+            unsupportedPluginIds: ["vercel"],
+            accounts: [
+                account.set("lastError", "offline").set("lastErrorHelpUrl", "javascript:invalid"),
+                account.set("lastPolledAt", jsonValue(null)),
+                account.set("partial", true)
+            ],
+            rows: rowsReversed
+        }
+
+        view := readJson(quotaTable(payload.encode(), false))
+        sevGroups := view.rows("severity")
+        assertEq(sevGroups.length, 4)
+        assertEq(sevGroups[0].rows("indices")[0].asNum(), 3)
+        assertEq(sevGroups[1].rows("indices")[0].asNum(), 2)
+        assertEq(sevGroups[2].rows("indices")[0].asNum(), 1)
+        assertEq(sevGroups[3].rows("indices")[0].asNum(), 0)
+
+        var acctIndices: number[] = []
+        for idx in view.rows("account")[0].rows("indices") {
+            acctIndices.push(idx.asNum())
+        }
+        assertEq(acctIndices, [0, 1, 2, 3])
+
+        notes := view.rows("notes")
+        assertEq(notes.length, 4)
+        assert(!notes[0].get("url").present())
+
+        var foundHardLimit = false
+        for row in view.rows("rows") {
+            if row.text("action") == "hard limit" {
+                foundHardLimit = true
+                assert(!row.get("url").present())
+            }
+        }
+        assert(foundHardLimit)
+        assertEq(view.rows("badges")[1].text("label"), "Over 80%")
+    }
+
+    [test]
+    func runway_distinguishes_full_no_trend_monthly_usage_and_long_projection() {
+        firstRow := Json {
+            key: "addresses",
+            resourceId: "network",
+            resourceName: "Payments network",
+            resourceTypeId: "vpc",
+            accountId: "20000000-0000-4000-8000-000000000032",
+            accountName: "Production",
+            pluginId: "aws",
+            label: "Public addresses",
+            unit: null,
+            used: 44,
+            limit: 50,
+            utilization: 0.88,
+            limitSource: "plan",
+            plan: "Standard",
+            kind: "runway",
+            source: "field",
+            observedAt: "2026-12-15T10:00:00Z",
+            forecast: Json {
+                perDay: 2,
+                points: 7,
+                daysLeft: 3,
+                fullAt: "2026-12-18T10:00:00Z",
+                method: "trend",
+                confidence: "ok"
+            },
+            cycle: null,
+            status: "critical"
+        }
+        allowanceRow := Json {
+            key: "transfer",
+            resourceId: "network",
+            resourceName: "Payments network",
+            resourceTypeId: "vpc",
+            accountId: "20000000-0000-4000-8000-000000000032",
+            accountName: "Production",
+            pluginId: "aws",
+            label: "Traffic",
+            unit: "GB",
+            used: 122,
+            limit: 200,
+            utilization: 0.61,
+            limitSource: "provider",
+            plan: null,
+            kind: "allowance",
+            source: "field",
+            observedAt: "2026-12-15T10:00:00Z",
+            forecast: Json {
+                perDay: 15.6,
+                points: 7,
+                daysLeft: 5,
+                fullAt: "2026-12-18T10:00:00Z",
+                method: "trend",
+                confidence: "noisy"
+            },
+            cycle: Json {
+                start: "2026-12-01T00:00:00Z",
+                end: "2027-01-01T00:00:00Z",
+                projectedUsed: 238,
+                projectedUtilization: 1.19
+            },
+            status: "watch"
+        }
+        base := Json {
+            runwayDays: 7,
+            allowanceThreshold: 0.8,
+            windowDays: 14,
+            rows: [firstRow, allowanceRow]
+        }
+
+        fullView := readJson(quotaTable(base.encode(), true))
+        assertContains(fullView.rows("rows")[1].text("eta"), "out in 5 days, resets")
+
+        fullRow := firstRow.set("status", "full")
+        assertEq(
+            readJson(quotaTable(base.set("rows", [fullRow]).encode(), true)).rows("rows")[0].text("eta"),
+            "at the limit"
+        )
+
+        shortRow := firstRow.set("forecast", firstRow.get("forecast").set("confidence", "short"))
+        assertEq(
+            readJson(quotaTable(base.set("rows", [shortRow]).encode(), true)).rows("rows")[0].text("eta"),
+            "no trend yet"
+        )
+
+        longRow := firstRow.set("forecast", firstRow.get("forecast").set("daysLeft", jsonValue(null)))
+        assertEq(
+            readJson(quotaTable(base.set("rows", [longRow]).encode(), true)).rows("rows")[0].text("eta"),
+            "over a year"
+        )
+
+        noisyRow := firstRow.set(
+            "forecast",
+            firstRow.get("forecast").set("daysLeft", 85).set("confidence", "noisy")
+        )
+        assertEq(
+            readJson(quotaTable(base.set("rows", [noisyRow]).encode(), true)).rows("rows")[0].text("eta"),
+            "3 months ~"
+        )
+    }
+}

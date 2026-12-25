@@ -1,0 +1,278 @@
+import { jsonValue } from "std/json"
+import { split, trim, indexOf, substring, len } from "std/str"
+import { includes } from "std/collections"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+export func mapVaultTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    outs := resource.get("resolvedOutputs")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "vault-mount" {
+        path := fieldString(fields, "path")
+        mType := fieldString(fields, "type")
+        systemTypes := ["cubbyhole", "identity", "system", "ns_system", "ns_identity", "ns_cubbyhole"]
+        if path == "" || mType == "" || includes(systemTypes, mType) {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            path: tfStr(path),
+            "type": tfStr(mType == "kv-v2" ? "kv" : mType)
+        }
+        if mType == "kv-v2" {
+            attributes = attributes.set("options", tfMap(Json { version: tfStr("2") }))
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        dt := fieldNumber(fields, "defaultLeaseTtl")
+        if dt.kind() == "number" && dt.asNum() != 0 {
+            attributes = attributes.set("default_lease_ttl_seconds", tfNum(dt.asNum()))
+        }
+        mt := fieldNumber(fields, "maxLeaseTtl")
+        if mt.kind() == "number" && mt.asNum() != 0 {
+            attributes = attributes.set("max_lease_ttl_seconds", tfNum(mt.asNum()))
+        }
+        if fieldBool(fields, "local") {
+            attributes = attributes.set("local", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "vault_mount",
+                name: path,
+                attributes,
+                importId: path
+            }
+        }
+    }
+
+    if rtId == "vault-auth-method" {
+        path := fieldString(fields, "path")
+        aType := fieldString(fields, "type")
+        if path == "" || aType == "" || aType == "token" { return jsonValue(null) }
+        var attributes = Json {
+            "type": tfStr(aType),
+            path: tfStr(path)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        if fieldBool(fields, "local") {
+            attributes = attributes.set("local", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "vault_auth_backend",
+                name: path,
+                attributes,
+                importId: path
+            }
+        }
+    }
+
+    if rtId == "vault-policy" {
+        name := fieldString(fields, "name")
+        policy := outs.text("policy")
+        if name == "" || name == "root" || policy == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "vault_policy",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    policy: tfStr(policy)
+                },
+                importId: name
+            }
+        }
+    }
+
+    if rtId == "vault-audit-device" {
+        path := fieldString(fields, "path")
+        aType := fieldString(fields, "type")
+        if path == "" || aType == "" { return jsonValue(null) }
+        var optEntries = Json {}
+        for pair in csvList(fieldString(fields, "options")) {
+            eq := indexOf(pair, "=")
+            if eq > 0 {
+                optEntries = optEntries.set(substring(pair, 0, eq), tfStr(substring(pair, eq + 1, len(pair))))
+            }
+        }
+        var attributes = Json {
+            "type": tfStr(aType),
+            path: tfStr(path),
+            options: tfMap(optEntries)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "vault_audit",
+                name: path,
+                attributes,
+                importId: path
+            }
+        }
+    }
+
+    if rtId == "vault-pki-role" {
+        mount := fieldString(fields, "mount")
+        name := fieldString(fields, "name")
+        if mount == "" || name == "" { return jsonValue(null) }
+        var attributes = Json {
+            backend: tfStr(mount),
+            name: tfStr(name)
+        }
+        domains := csvList(fieldString(fields, "allowedDomains"))
+        if domains.length > 0 {
+            var dVals: Json[] = []
+            for d in domains { dVals.push(tfStr(d)) }
+            attributes = attributes.set("allowed_domains", tfList(dVals))
+        }
+        flagPairs := [
+            ["allowSubdomains", "allow_subdomains"],
+            ["allowBareDomains", "allow_bare_domains"],
+            ["allowGlobDomains", "allow_glob_domains"],
+            ["allowAnyName", "allow_any_name"],
+            ["allowIpSans", "allow_ip_sans"],
+            ["allowLocalhost", "allow_localhost"],
+            ["enforceHostnames", "enforce_hostnames"],
+            ["serverFlag", "server_flag"],
+            ["clientFlag", "client_flag"]
+        ]
+        for pair in flagPairs {
+            if fields.get(pair[0]).exists() {
+                attributes = attributes.set(pair[1], tfBool(fieldBool(fields, pair[0])))
+            }
+        }
+        ttlVal := fieldNumber(fields, "ttl")
+        if ttlVal.kind() == "number" && ttlVal.asNum() != 0 {
+            attributes = attributes.set("ttl", tfStr("" + ttlVal.asNum()))
+        }
+        maxTtlVal := fieldNumber(fields, "maxTtl")
+        if maxTtlVal.kind() == "number" && maxTtlVal.asNum() != 0 {
+            attributes = attributes.set("max_ttl", tfStr("" + maxTtlVal.asNum()))
+        }
+        keyType := fieldString(fields, "keyType")
+        if keyType != "" { attributes = attributes.set("key_type", tfStr(keyType)) }
+        bitsVal := fieldNumber(fields, "keyBits")
+        if bitsVal.kind() == "number" && bitsVal.asNum() != 0 {
+            attributes = attributes.set("key_bits", tfNum(bitsVal.asNum()))
+        }
+        return Json {
+            resource: Json {
+                "type": "vault_pki_secret_backend_role",
+                name: mount + "_" + name,
+                attributes,
+                importId: mount + "/roles/" + name
+            }
+        }
+    }
+
+    if rtId == "vault-transit-key" {
+        mount := fieldString(fields, "mount")
+        name := fieldString(fields, "name")
+        kType := fieldString(fields, "type")
+        if mount == "" || name == "" || kType == "" || kType == "managed_key" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            backend: tfStr(mount),
+            name: tfStr(name),
+            "type": tfStr(kType)
+        }
+        if fieldString(fields, "parameterSet") != "" {
+            attributes = attributes.set("parameter_set", tfStr(fieldString(fields, "parameterSet")))
+        }
+        if fieldString(fields, "hybridKeyTypePqc") != "" {
+            attributes = attributes.set("hybrid_key_type_pqc", tfStr(fieldString(fields, "hybridKeyTypePqc")))
+        }
+        if fieldString(fields, "hybridKeyTypeEc") != "" {
+            attributes = attributes.set("hybrid_key_type_ec", tfStr(fieldString(fields, "hybridKeyTypeEc")))
+        }
+        flagPairs := [
+            ["deletionAllowed", "deletion_allowed"],
+            ["exportable", "exportable"],
+            ["allowPlaintextBackup", "allow_plaintext_backup"],
+            ["derived", "derived"],
+            ["convergentEncryption", "convergent_encryption"]
+        ]
+        for pair in flagPairs {
+            if fieldBool(fields, pair[0]) {
+                attributes = attributes.set(pair[1], tfBool(true))
+            }
+        }
+        minDec := fieldNumber(fields, "minDecryptionVersion")
+        if minDec.kind() == "number" && minDec.asNum() != 0 {
+            attributes = attributes.set("min_decryption_version", tfNum(minDec.asNum()))
+        }
+        minEnc := fieldNumber(fields, "minEncryptionVersion")
+        if minEnc.kind() == "number" && minEnc.asNum() != 0 {
+            attributes = attributes.set("min_encryption_version", tfNum(minEnc.asNum()))
+        }
+        rot := fieldNumber(fields, "autoRotatePeriod")
+        if rot.kind() == "number" && rot.asNum() != 0 {
+            attributes = attributes.set("auto_rotate_period", tfNum(rot.asNum()))
+        }
+        return Json {
+            resource: Json {
+                "type": "vault_transit_secret_backend_key",
+                name: mount + "_" + name,
+                attributes,
+                importId: mount + "/keys/" + name
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func vaultTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "vault",
+            source: "hashicorp/vault",
+            version: "~> 5.12"
+        },
+        providerConfig: Json {
+            address: tfRef("var.vault_address"),
+            token: tfRef("var.vault_token")
+        },
+        variables: [
+            Json {
+                name: "vault_address",
+                description: "Vault address, e.g. https://vault.example.com:8200"
+            },
+            Json {
+                name: "vault_token",
+                description: "Vault token with rights over the exported objects",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "vault-mount",
+            "vault-auth-method",
+            "vault-policy",
+            "vault-audit-device",
+            "vault-pki-role",
+            "vault-transit-key"
+        ]
+    }
+}

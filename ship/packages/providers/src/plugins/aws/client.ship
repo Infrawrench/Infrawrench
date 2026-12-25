@@ -1,0 +1,1412 @@
+import { utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, contains, replace
+} from "std/str"
+import { finite, fixed, round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes } from "std/collections"
+import {
+    aiSetupProblem,
+    withAiCostTags,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    InstancePricingHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { fetchInstanceOnDemandRates, instancePricingOf } from "@infrawrench/ship-plugin-base/instance_rates"
+import { ensureArray, xmlEscape } from "./xml"
+import {
+    classifyAwsFailure,
+    isRegionUnavailable,
+    reportTypeUnread
+} from "./errors"
+import {
+    credsFor,
+    ec2Call,
+    fetchSigned,
+    hostForService,
+    jsonCall,
+    queryPostCall
+} from "./transport"
+import {
+    sizePickerPricing
+} from "./constants"
+import {
+    listEC2Instances,
+    listEBSVolumes,
+    listVPCs,
+    listEKSClusters,
+    listRDSInstances,
+    listS3Buckets,
+    listLambdaFunctions,
+    listECSServices,
+    listDynamoDBTables,
+    listElastiCacheClusters,
+    listSQSQueues,
+    listSNSTopics,
+    listECRRepositories,
+    listSecretsManagerSecrets,
+    listCloudFrontDistributions,
+    listIAMUsers
+} from "./listers_core"
+import {
+    listAutoScalingGroups,
+    listAppRunnerServices,
+    listBatchJobQueues,
+    listSageMakerEndpoints,
+    listBedrockModels,
+    listRedshiftClusters,
+    listRDSClusters,
+    listOpenSearchDomains,
+    listNeptuneClusters,
+    listDocumentDBClusters,
+    listEFSFileSystems,
+    listDBSubnetGroups,
+    listElastiCacheServerlessCaches
+} from "./listers_compute_db"
+import {
+    listALBs,
+    listClassicELBs,
+    listTargetGroups,
+    listSecurityGroups,
+    listSubnets,
+    listRouteTables,
+    listNATGateways,
+    listElasticIPs,
+    listInternetGateways,
+    listRoute53HostedZones,
+    listRoute53RecordSets,
+    listRoute53HealthChecks,
+    listKinesisStreams,
+    listMSKClusters,
+    listMQBrokers,
+    listEventBridgeRules,
+    listStepFunctions
+} from "./listers_net_msg"
+import {
+    listIAMRoles,
+    listACMCertificates,
+    listWAFWebACLs,
+    listSSMParameters,
+    listCognitoUserPools,
+    listKMSKeys,
+    listEC2KeyPairs,
+    listIAMServerCertificates,
+    listTransferServers,
+    listAPIGatewayDomains,
+    listCodeBuildProjects,
+    listCodePipelines,
+    listCloudFormationStacks,
+    listGlueDatabases,
+    listAPIGateways,
+    listCloudWatchAlarms,
+    listCloudWatchLogGroups,
+    listCloudTrailTrails,
+    listBackupVaults
+} from "./listers_sec_dev_obs"
+import { awsGetCreateConfig, awsCreateResource } from "./create_other"
+import {
+    updateLambdaFunction,
+    buildServerlessCacheModifyParams,
+    modifyServerlessCache,
+    updateKmsKey,
+    updateTransferServer,
+    updateApiGatewayDomain,
+    deleteAwsResource,
+    attachAwsResource,
+    executeAwsFieldAction,
+    publishSqs,
+    publishSns,
+    publishKinesis,
+    publishEventBridge,
+    resolveAwsOutput,
+    awsListStorageObjects,
+    awsUploadStorageObject,
+    awsMakeStorageFolder,
+    awsDeleteStorageObject,
+    awsGetBucketPolicy,
+    awsPutBucketPolicy
+} from "./mutations"
+import { executeDynamoDbCommand } from "./dynamodb"
+import { fetchAwsDashboardStats, fetchAwsMetricSeries } from "./metrics_net_msg_other"
+import { renderAwsDetail, renderAwsSidebarItem, awsInstancePricing } from "./render"
+import { isAwsLogType, getAwsLogs } from "./logs"
+import {
+    pricingHoursPerMonth,
+    fetchEc2MonthlyPrices,
+    estimateAwsCost,
+    fetchAwsPriceCatalog
+} from "./pricing"
+import { fetchAwsCostData, fetchAwsExtendedSupportCharges } from "./cost_data"
+import {
+    fetchAwsCommitments,
+    fetchAwsQuotas,
+    fetchAwsVulnerabilityFindings
+} from "./commitments_quotas"
+import { fetchAwsIdleFindings } from "./idle_findings"
+import {
+    classifyAwsCostRow,
+    listAwsAiRequestLogLocations,
+    fetchAwsAiRequestLogs
+} from "./ai_request_logs"
+import { awsNetworkFlowMaxPairs, fetchAwsNetworkFlows } from "./network_flows"
+import { listCloudWatchSourceOptions, runCloudWatchSource } from "./business_metrics"
+import {
+    listAwsJitScopes,
+    listAwsJitRoles,
+    resolveAwsJitPrincipal,
+    listAwsJitPrincipals,
+    checkAwsJitAccess,
+    grantAwsJitAccess,
+    revokeAwsJitAccess
+} from "./jit_access"
+import {
+    awsCiPreflight,
+    awsCiStart,
+    awsCiStatus,
+    awsCiTeardown,
+    awsCiListTagged,
+    awsLendCiCredential
+} from "./ci_executors"
+import { runAwsPreflight } from "./hooks"
+
+const GLOBAL_TYPES = [
+    "s3-bucket",
+    "iam-user",
+    "iam-role",
+    "iam-server-certificate",
+    "route53-hosted-zone",
+    "route53-record-set",
+    "cloudfront-distribution"
+]
+
+const HOME_REGION_TYPES = ["bedrock-model"]
+
+func dispatchLister(typeId: string, creds: Json, http: HttpHostServices, accountId: string) Json {
+    if typeId == "ec2-instance" { return listEC2Instances(creds, http, accountId) }
+    if typeId == "ebs-volume" { return listEBSVolumes(creds, http, accountId) }
+    if typeId == "vpc" { return listVPCs(creds, http, accountId) }
+    if typeId == "eks-cluster" { return listEKSClusters(creds, http, accountId) }
+    if typeId == "rds-instance" { return listRDSInstances(creds, http, accountId) }
+    if typeId == "s3-bucket" { return listS3Buckets(creds, http, accountId) }
+    if typeId == "lambda-function" { return listLambdaFunctions(creds, http, accountId) }
+    if typeId == "ecs-service" { return listECSServices(creds, http, accountId) }
+    if typeId == "dynamodb-table" { return listDynamoDBTables(creds, http, accountId) }
+    if typeId == "elasticache-cluster" { return listElastiCacheClusters(creds, http, accountId) }
+    if typeId == "elasticache-serverless-cache" { return listElastiCacheServerlessCaches(creds, http, accountId) }
+    if typeId == "sqs-queue" { return listSQSQueues(creds, http, accountId) }
+    if typeId == "sns-topic" { return listSNSTopics(creds, http, accountId) }
+    if typeId == "ecr-repository" { return listECRRepositories(creds, http, accountId) }
+    if typeId == "secrets-manager-secret" { return listSecretsManagerSecrets(creds, http, accountId) }
+    if typeId == "cloudfront-distribution" { return listCloudFrontDistributions(creds, http, accountId) }
+    if typeId == "iam-user" { return listIAMUsers(creds, http, accountId) }
+    if typeId == "route53-hosted-zone" { return listRoute53HostedZones(creds, http, accountId) }
+    if typeId == "route53-record-set" { return listRoute53RecordSets(creds, http, accountId) }
+    if typeId == "alb" { return listALBs(creds, http, accountId) }
+    if typeId == "classic-elb" { return listClassicELBs(creds, http, accountId) }
+    if typeId == "target-group" { return listTargetGroups(creds, http, accountId) }
+    if typeId == "auto-scaling-group" { return listAutoScalingGroups(creds, http, accountId) }
+    if typeId == "iam-role" { return listIAMRoles(creds, http, accountId) }
+    if typeId == "security-group" { return listSecurityGroups(creds, http, accountId) }
+    if typeId == "subnet" { return listSubnets(creds, http, accountId) }
+    if typeId == "route-table" { return listRouteTables(creds, http, accountId) }
+    if typeId == "nat-gateway" { return listNATGateways(creds, http, accountId) }
+    if typeId == "elastic-ip" { return listElasticIPs(creds, http, accountId) }
+    if typeId == "step-function" { return listStepFunctions(creds, http, accountId) }
+    if typeId == "eventbridge-rule" { return listEventBridgeRules(creds, http, accountId) }
+    if typeId == "kinesis-stream" { return listKinesisStreams(creds, http, accountId) }
+    if typeId == "redshift-cluster" { return listRedshiftClusters(creds, http, accountId) }
+    if typeId == "rds-cluster" { return listRDSClusters(creds, http, accountId) }
+    if typeId == "opensearch-domain" { return listOpenSearchDomains(creds, http, accountId) }
+    if typeId == "acm-certificate" { return listACMCertificates(creds, http, accountId) }
+    if typeId == "waf-web-acl" { return listWAFWebACLs(creds, http, accountId) }
+    if typeId == "codebuild-project" { return listCodeBuildProjects(creds, http, accountId) }
+    if typeId == "codepipeline-pipeline" { return listCodePipelines(creds, http, accountId) }
+    if typeId == "cloudformation-stack" { return listCloudFormationStacks(creds, http, accountId) }
+    if typeId == "ssm-parameter" { return listSSMParameters(creds, http, accountId) }
+    if typeId == "efs-file-system" { return listEFSFileSystems(creds, http, accountId) }
+    if typeId == "api-gateway" { return listAPIGateways(creds, http, accountId) }
+    if typeId == "cloudwatch-alarm" { return listCloudWatchAlarms(creds, http, accountId) }
+    if typeId == "cloudwatch-log-group" { return listCloudWatchLogGroups(creds, http, accountId) }
+    if typeId == "apprunner-service" { return listAppRunnerServices(creds, http, accountId) }
+    if typeId == "glue-database" { return listGlueDatabases(creds, http, accountId) }
+    if typeId == "internet-gateway" { return listInternetGateways(creds, http, accountId) }
+    if typeId == "cloudtrail-trail" { return listCloudTrailTrails(creds, http, accountId) }
+    if typeId == "msk-cluster" { return listMSKClusters(creds, http, accountId) }
+    if typeId == "neptune-cluster" { return listNeptuneClusters(creds, http, accountId) }
+    if typeId == "documentdb-cluster" { return listDocumentDBClusters(creds, http, accountId) }
+    if typeId == "db-subnet-group" { return listDBSubnetGroups(creds, http, accountId) }
+    if typeId == "mq-broker" { return listMQBrokers(creds, http, accountId) }
+    if typeId == "batch-job-queue" { return listBatchJobQueues(creds, http, accountId) }
+    if typeId == "sagemaker-endpoint" { return listSageMakerEndpoints(creds, http, accountId) }
+    if typeId == "bedrock-model" { return listBedrockModels(creds, http, accountId) }
+    if typeId == "route53-health-check" { return listRoute53HealthChecks(creds, http, accountId) }
+    if typeId == "cognito-user-pool" { return listCognitoUserPools(creds, http, accountId) }
+    if typeId == "backup-vault" { return listBackupVaults(creds, http, accountId) }
+    if typeId == "kms-key" { return listKMSKeys(creds, http, accountId) }
+    if typeId == "ec2-key-pair" { return listEC2KeyPairs(creds, http, accountId) }
+    if typeId == "iam-server-certificate" { return listIAMServerCertificates(creds, http, accountId) }
+    if typeId == "transfer-server" { return listTransferServers(creds, http, accountId) }
+    if typeId == "api-gateway-domain" { return listAPIGatewayDomains(creds, http, accountId) }
+    return Json {
+        ok: false,
+        unknownType: true,
+        error: "AWS plugin: unknown resource type \"" + typeId + "\""
+    }
+}
+
+func knownType(typeId: string) bool {
+    known := [
+        "ec2-instance", "ebs-volume", "vpc", "eks-cluster", "rds-instance", "s3-bucket",
+        "lambda-function", "ecs-service", "dynamodb-table", "elasticache-cluster",
+        "elasticache-serverless-cache", "sqs-queue", "sns-topic", "ecr-repository",
+        "secrets-manager-secret", "cloudfront-distribution", "iam-user",
+        "route53-hosted-zone", "route53-record-set", "alb", "classic-elb", "target-group",
+        "auto-scaling-group", "iam-role", "security-group", "subnet", "route-table",
+        "nat-gateway", "elastic-ip", "step-function", "eventbridge-rule", "kinesis-stream",
+        "redshift-cluster", "rds-cluster", "opensearch-domain", "acm-certificate",
+        "waf-web-acl", "codebuild-project", "codepipeline-pipeline", "cloudformation-stack",
+        "ssm-parameter", "efs-file-system", "api-gateway", "cloudwatch-alarm",
+        "cloudwatch-log-group", "apprunner-service", "glue-database", "internet-gateway",
+        "cloudtrail-trail", "msk-cluster", "neptune-cluster", "documentdb-cluster",
+        "db-subnet-group", "mq-broker", "batch-job-queue", "sagemaker-endpoint",
+        "bedrock-model", "route53-health-check", "cognito-user-pool", "backup-vault",
+        "kms-key", "ec2-key-pair", "iam-server-certificate", "transfer-server",
+        "api-gateway-domain"
+    ]
+    return includes(known, typeId)
+}
+
+func runBedrockConverseEvents(creds: Json, http: HttpHostServices, typeId: string, resourceId: string, messages: Json[]) Json[] {
+    if typeId != "bedrock-model" {
+        return [Json {
+            kind: "error",
+            message: "AWS plugin: streamChatMessage not supported for type \"" + typeId + "\"."
+        }]
+    }
+    parts := split(resourceId, ":")
+    var modelParts: string[] = []
+    var idx = 2
+    for idx < parts.length {
+        modelParts.push(parts[idx])
+        idx = idx + 1
+    }
+    modelId := join(modelParts, ":")
+    if modelId == "" {
+        return [Json { kind: "error", message: "Couldn't determine the Bedrock model id." }]
+    }
+    var systemBlocks: Json[] = []
+    var conversation: Json[] = []
+    for m in messages {
+        role := m.text("role")
+        content := m.text("content")
+        if role == "system" {
+            systemBlocks.push(Json { text: content })
+        } else {
+            conversation.push(Json { role, content: [Json { text: content }] })
+        }
+    }
+    var body = Json {
+        messages: conversation,
+        inferenceConfig: Json { maxTokens: 1024 }
+    }
+    if systemBlocks.length > 0 {
+        body = body.set("system", jsonValue(systemBlocks))
+    }
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    host := "bedrock-runtime." + region + ".amazonaws.com"
+    res := fetchSigned(creds, http, Json {
+        method: "POST",
+        url: "https://" + host + "/model/" + encodeUrlComponent(modelId) + "/converse",
+        headers: Json { Host: host, "Content-Type": "application/json" },
+        body: body.encode(),
+        service: "bedrock",
+        region
+    })
+    if !res.flag("ok") {
+        return [Json { kind: "error", message: res.text("error") }]
+    }
+    parsed := readJson(res.text("bodyText"))
+    if !parsed.exists() || parsed.kind() != "object" {
+        return [Json { kind: "error", message: "Invalid JSON response from Bedrock Converse API" }]
+    }
+    contentBlocks := parsed.get("output").get("message").rows("content")
+    var textParts: string[] = []
+    for block in contentBlocks {
+        textParts.push(block.text("text"))
+    }
+    replyText := join(textParts, "")
+
+    usageIn := parsed.get("usage")
+    var usageOut = Json {}
+    if usageIn.kind() == "object" {
+        if usageIn.get("inputTokens").kind() == "number" {
+            usageOut = usageOut.set("inputTokens", usageIn.get("inputTokens"))
+        }
+        if usageIn.get("outputTokens").kind() == "number" {
+            usageOut = usageOut.set("outputTokens", usageIn.get("outputTokens"))
+        }
+        if usageIn.get("totalTokens").kind() == "number" {
+            usageOut = usageOut.set("totalTokens", usageIn.get("totalTokens"))
+        }
+    }
+    var doneEv = Json {
+        kind: "done",
+        message: Json { role: "assistant", content: replyText }
+    }
+    if usageOut.keys().length > 0 {
+        doneEv = doneEv.set("usage", usageOut)
+    }
+    return [Json { kind: "delta", text: replyText }, doneEv]
+}
+
+export func createAwsClientWithPricing(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    instancePricing: InstancePricingHostServices
+) PluginClient | null {
+    accessKeyId := credentials.text("accessKeyId")
+    secretAccessKey := credentials.text("secretAccessKey")
+    homeRegion := credentials.text("region") != "" ? credentials.text("region") : "us-east-1"
+    if accessKeyId == "" || secretAccessKey == "" {
+        return null
+    }
+    var creds = Json {
+        accessKeyId,
+        secretAccessKey,
+        region: homeRegion
+    }
+    sessionToken := credentials.text("sessionToken")
+    if sessionToken != "" {
+        creds = creds.set("sessionToken", jsonValue(sessionToken))
+    }
+
+    http := httpOf(services)
+
+    var hasCachedRegions = false
+    var cachedRegions: string[] = []
+
+    getEnabledRegions := () => {
+        if hasCachedRegions {
+            return Json { ok: true, regions: jsonValue(cachedRegions) }
+        }
+        res := ec2Call(creds, http, "DescribeRegions", Json {})
+        if !res.flag("ok") {
+            if classifyAwsFailure(res) != "refused" {
+                return res
+            }
+            cachedRegions = [homeRegion]
+            hasCachedRegions = true
+            return Json { ok: true, regions: jsonValue(cachedRegions) }
+        }
+        regionInfo := res.get("data").get("regionInfo")
+        items := regionInfo.kind() == "object" ? ensureArray(regionInfo.get("item")) : []
+        var names: string[] = []
+        for r in items {
+            rName := r.text("regionName")
+            if rName != "" { names.push(rName) }
+        }
+        if names.length == 0 {
+            return Json {
+                ok: false,
+                error: "AWS DescribeRegions answered without naming a region"
+            }
+        }
+        cachedRegions = names
+        hasCachedRegions = true
+        return Json { ok: true, regions: jsonValue(cachedRegions) }
+    }
+
+    listAcrossRegions := (typeId: string, accountId: string, stopAtFailure: bool) => {
+        regRes := getEnabledRegions()
+        if !regRes.flag("ok") {
+            return Json { ok: false, failure: regRes, rows: [] }
+        }
+        var rows: Json[] = []
+        var answered = 0
+        var hasRefusal = false
+        var lastRefusal = Json {}
+        var hasFailure = false
+        var firstFailure = Json {}
+
+        for regVal in regRes.rows("regions") {
+            reg := regVal.asText()
+            if reg == "" { continue }
+            res := dispatchLister(typeId, credsFor(creds, reg), http, accountId)
+            if res.flag("ok") {
+                answered = answered + 1
+                for row in res.rows("items") {
+                    rows.push(row)
+                }
+            } else if isRegionUnavailable(res) {
+                hasRefusal = true
+                lastRefusal = res
+            } else {
+                if !hasFailure {
+                    hasFailure = true
+                    firstFailure = res
+                }
+                if stopAtFailure {
+                    return Json { ok: false, hasFailure: true, failure: firstFailure, rows }
+                }
+            }
+        }
+
+        if hasFailure {
+            return Json { ok: false, hasFailure: true, failure: firstFailure, rows }
+        }
+        if answered == 0 && hasRefusal {
+            return Json { ok: true, hasRefusal: true, refusal: lastRefusal, rows }
+        }
+        return Json { ok: true, rows }
+    }
+
+    loadList := (typeId: string, accountId: string, regionHint: string) => {
+        if !knownType(typeId) {
+            return Json { ok: false, error: "AWS plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        if includes(GLOBAL_TYPES, typeId) || includes(HOME_REGION_TYPES, typeId) {
+            res := dispatchLister(typeId, creds, http, accountId)
+            if res.flag("ok") { return res }
+            if !isRegionUnavailable(res) { return res }
+            if !reportTypeUnread(res) { return res }
+            return Json { ok: true, items: [] }
+        }
+        if regionHint != "" {
+            return dispatchLister(typeId, credsFor(creds, regionHint), http, accountId)
+        }
+        fan := listAcrossRegions(typeId, accountId, true)
+        if fan.flag("hasFailure") {
+            return fan.get("failure")
+        }
+        if !fan.flag("ok") {
+            return fan.get("failure")
+        }
+        if fan.flag("hasRefusal") {
+            refusal := fan.get("refusal")
+            if !reportTypeUnread(refusal) { return refusal }
+        }
+        return Json { ok: true, items: fan.get("rows") }
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        if !knownType(typeId) || includes(GLOBAL_TYPES, typeId) || includes(HOME_REGION_TYPES, typeId) {
+            listRes := loadList(typeId, accountId, "")
+            if !listRes.flag("ok") { return listRes }
+            for row in listRes.rows("items") {
+                if row.text("id") == resourceId {
+                    return Json { ok: true, resource: row }
+                }
+            }
+            return Json { ok: false, error: "AWS plugin: resource " + typeId + "/" + resourceId + " not found" }
+        }
+        fan := listAcrossRegions(typeId, accountId, false)
+        for row in fan.rows("rows") {
+            if row.text("id") == resourceId {
+                return Json { ok: true, resource: row }
+            }
+        }
+        if fan.flag("hasFailure") { return fan.get("failure") }
+        if !fan.flag("ok") { return fan.get("failure") }
+        if fan.flag("hasRefusal") { return fan.get("refusal") }
+        return Json { ok: false, error: "AWS plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    exportCredInternal := (typeId: string, resourceId: string, accountId: string, formatId: string) => {
+        if typeId == "iam-user" && formatId == "access-key" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return rRes }
+            resource := rRes.get("resource")
+            userName := resource.text("externalId") != "" ? resource.text("externalId") : resource.get("fields").text("userName")
+            if userName == "" {
+                return Json { ok: false, error: "Cannot determine IAM user name" }
+            }
+            res := queryPostCall(creds, http, "iam", "CreateAccessKey", "2010-05-08", Json { UserName: userName })
+            if !res.flag("ok") { return res }
+            ak := res.get("data").get("CreateAccessKeyResult").get("AccessKey")
+            akId := ak.text("AccessKeyId")
+            secret := ak.text("SecretAccessKey")
+            if akId == "" || secret == "" {
+                return Json { ok: false, error: "AWS returned an empty access key" }
+            }
+            ini := "[default]\naws_access_key_id=" + akId + "\naws_secret_access_key=" + secret + "\n"
+            return Json {
+                ok: true,
+                credential: Json {
+                    content: ini,
+                    filename: userName + ".credentials",
+                    mimeType: "text/plain",
+                    fields: [
+                        Json { label: "Access Key ID", value: akId },
+                        Json { label: "Secret Access Key", value: secret, sensitive: true, hint: "Only shown once" }
+                    ],
+                    warning: "Save this secret access key now. AWS will not show it again. If lost, delete this key and create a new one."
+                }
+            }
+        }
+        return Json {
+            ok: false,
+            error: "AWS plugin: exportCredential not supported for type \"" + typeId + "\" / format \"" + formatId + "\""
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Domain-specific capabilities
+    // -----------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := awsCiPreflight(creds, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := awsCiStart(creds, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := awsCiStatus(creds, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := awsCiTeardown(creds, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        var regions: string[] = []
+        if args.length > 1 {
+            for r in args[1].list() {
+                t := r.asText()
+                if t != "" { regions.push(t) }
+            }
+        }
+        res := awsCiListTagged(creds, http, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("lendCiCredential", (args: Json[]) => {
+        req := args.length > 0 ? args[0] : Json {}
+        res := awsLendCiCredential(creds, http, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+        res := attachAwsResource(creds, http, loadOne, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listAiRequestLogLocations", (args: Json[]) => {
+        sourceKindId := args.length > 1 ? args[1].asText() : (args.length > 0 ? args[0].asText() : "")
+        res := listAwsAiRequestLogLocations(creds, http, sourceKindId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchAiRequestLogs", (args: Json[]) => {
+        timeRange := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        res := fetchAwsAiRequestLogs(creds, http, timeRange)
+        if res.flag("setupError") { return ClientReply.Ok(aiSetupProblem(res.text("error"), res.text("helpUrl"))) }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("fetchNetworkFlows", (args: Json[]) => {
+        timeRange := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        day := timeRange.text("day")
+        res := fetchAwsNetworkFlows(creds, http, day, awsNetworkFlowMaxPairs())
+        // Something to set up, not a failure: the caller shows where to read how.
+        if res.flag("setupError") { return ClientReply.Ok(res) }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 2 ? args[2] : Json {}
+        res := listCloudWatchSourceOptions(creds, http, fieldKey, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        timeRange := args.length > 2 ? args[2] : Json {}
+        res := runCloudWatchSource(creds, http, params, timeRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("fetchExtendedSupportCharges", (args: Json[]) => {
+        timeRange := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        res := fetchAwsExtendedSupportCharges(creds, http, timeRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchCommitments", (_args: Json[]) => {
+        regRes := getEnabledRegions()
+        if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), regRes.num("status")) }
+        var regions: string[] = []
+        for r in regRes.rows("regions") {
+            t := r.asText()
+            if t != "" { regions.push(t) }
+        }
+        res := fetchAwsCommitments(creds, http, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchPriceCatalog", (args: Json[]) => {
+        req := args.length > 0 ? args[0] : Json {}
+        res := fetchAwsPriceCatalog(creds, http, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listJitScopes", (_args: Json[]) => {
+        res := listAwsJitScopes(creds, http, getEnabledRegions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("scopes"))
+    })
+
+    capabilities.put("listJitRoles", (args: Json[]) => {
+        scopeId := args.length > 0 ? args[0].asText() : ""
+        res := listAwsJitRoles(creds, http, getEnabledRegions, scopeId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("roles"))
+    })
+
+    capabilities.put("resolveJitPrincipal", (args: Json[]) => {
+        identity := args.length > 0 ? args[0] : Json {}
+        res := resolveAwsJitPrincipal(creds, http, getEnabledRegions, identity)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("principal"))
+    })
+
+    capabilities.put("listJitPrincipals", (args: Json[]) => {
+        query := args.length > 0 ? args[0].asText() : ""
+        res := listAwsJitPrincipals(creds, http, getEnabledRegions, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("principals"))
+    })
+
+    capabilities.put("grantJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := grantAwsJitAccess(creds, http, getEnabledRegions, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("revokeJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := revokeAwsJitAccess(creds, http, getEnabledRegions, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("checkJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := checkAwsJitAccess(creds, http, getEnabledRegions, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("presence")))
+    })
+
+    capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+        regRes := getEnabledRegions()
+        if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), regRes.num("status")) }
+        var regions: string[] = []
+        for r in regRes.rows("regions") {
+            t := r.asText()
+            if t != "" { regions.push(t) }
+        }
+        res := fetchAwsVulnerabilityFindings(creds, http, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchIdleFindings", (args: Json[]) => {
+        req := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        res := fetchAwsIdleFindings(creds, http, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var contentType = "application/octet-stream"
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("content").kind() == "string" {
+                bodyBase64 = utf8(file.text("content")).base64()
+            }
+            if file.text("contentType") != "" {
+                contentType = file.text("contentType")
+            } else if file.text("type") != "" {
+                contentType = file.text("type")
+            }
+        } else if file.present() && file.kind() != "null" {
+            bodyBase64 = file.asText()
+        }
+        if args.length > 3 && args[3].asText() != "" {
+            contentType = args[3].asText()
+        }
+        res := awsUploadStorageObject(creds, http, bucket, key, bodyBase64, contentType)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := awsMakeStorageFolder(creds, http, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := awsDeleteStorageObject(creds, http, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listArtifacts", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        params := args.length > 3 ? args[3] : Json {}
+        if typeId != "ecr-repository" {
+            return ClientReply.Err("listArtifacts not supported for type " + typeId, 0)
+        }
+        parts := split(resourceId, ":")
+        repositoryName := parts.length > 0 ? parts[parts.length - 1] : resourceId
+        var body = Json { repositoryName, maxResults: 50 }
+        pageToken := params.text("pageToken")
+        if pageToken != "" { body = body.set("nextToken", jsonValue(pageToken)) }
+        rRes := loadOne(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        resource := rRes.get("resource")
+        reg := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : homeRegion
+        res := jsonCall(
+            credsFor(creds, reg),
+            http,
+            "ecr",
+            "AmazonEC2ContainerRegistry_V20150921.DescribeImages",
+            body
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        data := res.get("data")
+        var items: Json[] = []
+        for img in data.rows("imageDetails") {
+            var entry = Json { name: repositoryName }
+            var tags: string[] = []
+            for t in img.rows("imageTags") {
+                tv := t.asText()
+                if tv != "" { tags.push(tv) }
+            }
+            if tags.length > 0 {
+                entry = entry.set("tags", jsonValue(tags)).set("version", jsonValue(tags[0]))
+            }
+            if img.text("imageDigest") != "" { entry = entry.set("digest", jsonValue(img.text("imageDigest"))) }
+            if img.get("imageSizeInBytes").kind() == "number" {
+                entry = entry.set("sizeBytes", img.get("imageSizeInBytes"))
+            }
+            if img.text("imagePushedAt") != "" { entry = entry.set("updatedAt", jsonValue(img.text("imagePushedAt"))) }
+            if img.text("artifactMediaType") != "" { entry = entry.set("mediaType", jsonValue(img.text("artifactMediaType"))) }
+            items.push(entry)
+        }
+        prefix := trim(params.text("prefix"))
+        var filtered: Json[] = []
+        if prefix != "" {
+            for item in items {
+                var matched = contains(item.text("name"), prefix) || contains(item.text("digest"), prefix)
+                if !matched {
+                    for t in item.rows("tags") {
+                        if contains(t.asText(), prefix) { matched = true }
+                    }
+                }
+                if matched { filtered.push(item) }
+            }
+        } else {
+            filtered = items
+        }
+        var out = Json { items: jsonValue(filtered) }
+        nextTok := data.text("nextToken")
+        if nextTok != "" { out = out.set("nextPageToken", jsonValue(nextTok)) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("executeFieldAction", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        actionId := args.length > 2 ? args[2].asText() : ""
+        fields := args.length > 4 ? args[4] : Json {}
+        actionFields := args.length > 5 ? args[5] : Json {}
+        res := executeAwsFieldAction(creds, http, typeId, fieldKey, actionId, fields, actionFields)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        var out = Json { value: res.text("value") }
+        if res.get("option").kind() == "object" {
+            out = out.set("option", res.get("option"))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        rRes := loadOne(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        resource := rRes.get("resource")
+        var pubRes = Json { ok: false, error: "AWS plugin: publishMessage not supported for type \"" + typeId + "\"" }
+        if typeId == "sqs-queue" {
+            pubRes = publishSqs(creds, http, resource, payload)
+        } else if typeId == "sns-topic" {
+            pubRes = publishSns(creds, http, resource, payload)
+        } else if typeId == "kinesis-stream" {
+            pubRes = publishKinesis(creds, http, resource, payload)
+        } else if typeId == "eventbridge-rule" {
+            pubRes = publishEventBridge(creds, http, resource, payload)
+        }
+        if !pubRes.flag("ok") { return ClientReply.Err(pubRes.text("error"), pubRes.num("status")) }
+        var out = Json { summary: pubRes.text("summary") }
+        if pubRes.text("id") != "" { out = out.set("id", jsonValue(pubRes.text("id"))) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4].list() : []
+        if typeId == "dynamodb-table" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            resource := rRes.get("resource")
+            cur := resource.get("fields")
+            tableName := cur.text("tableName") != "" ? cur.text("tableName") : resource.text("externalId")
+            reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+            res := executeDynamoDbCommand(credsFor(creds, reg), http, tableName, command, cmdArgs)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        return ClientReply.Err("AWS plugin: executeNoSqlCommand not supported for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        res := exportCredInternal(typeId, resourceId, accountId, formatId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("credential"))
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId == "s3-bucket" {
+            var tailParts: string[] = []
+            var idx = 2
+            for idx < parts.length {
+                tailParts.push(parts[idx])
+                idx = idx + 1
+            }
+            bucket := join(tailParts, ":")
+            polRes := awsGetBucketPolicy(creds, http, bucket)
+            if !polRes.flag("ok") { return ClientReply.Err(polRes.text("error"), polRes.num("status")) }
+            raw := polRes.text("policy")
+            if raw == "" { return ClientReply.Ok(jsonValue("")) }
+            parsed := readJson(raw)
+            return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : raw))
+        }
+        rRes := loadOne(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        resource := rRes.get("resource")
+        dump := Json {
+            resourceTypeId: resource.text("resourceTypeId"),
+            externalId: resource.text("externalId"),
+            displayName: resource.text("displayName"),
+            fields: resource.get("fields"),
+            resolvedOutputs: resource.get("resolvedOutputs")
+        }
+        return ClientReply.Ok(jsonValue(dump.pretty()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId != "s3-bucket" {
+            return ClientReply.Err("AWS plugin: applyManifest not supported for type \"" + typeId + "\"", 0)
+        }
+        var tailParts: string[] = []
+        var idx = 2
+        for idx < parts.length {
+            tailParts.push(parts[idx])
+            idx = idx + 1
+        }
+        bucket := join(tailParts, ":")
+        putRes := awsPutBucketPolicy(creds, http, bucket, manifestText)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        events := runBedrockConverseEvents(creds, http, typeId, resourceId, messages)
+        return ClientReply.Ok(jsonValue(events))
+    })
+
+    // -----------------------------------------------------------------------
+    // Standard PluginClient methods
+    // -----------------------------------------------------------------------
+
+    return PluginClient {
+        verifyCredentials: () => ClientReply.Ok(runAwsPreflight(creds, http)),
+        listResources: (typeId: string, accountId: string) => {
+            res := loadList(typeId, accountId, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := loadOne(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if outputKey == "nodeHourlyRates" {
+                if typeId != "eks-cluster" { return ClientReply.Ok(jsonValue("")) }
+                cRes := loadOne("eks-cluster", resourceId, accountId)
+                if !cRes.flag("ok") { return ClientReply.Ok(jsonValue("")) }
+                cluster := cRes.get("resource")
+                rawTypes := split(cluster.get("fields").text("instanceTypes"), ",")
+                var types: string[] = []
+                for t in rawTypes {
+                    tt := trim(t)
+                    if tt != "" { types.push(tt) }
+                }
+                if types.length == 0 { return ClientReply.Ok(jsonValue("")) }
+                reg := cluster.get("fields").text("region") != "" ? cluster.get("fields").text("region") : homeRegion
+                mRes := fetchEc2MonthlyPrices(creds, http, reg, types, instancePricing)
+                if !mRes.flag("ok") { return ClientReply.Ok(jsonValue("")) }
+                monthly := mRes.get("prices")
+                var byInstanceType = Json {}
+                for k in monthly.keys() {
+                    p := monthly.num(k)
+                    if finite(p) && p > 0 {
+                        byInstanceType = byInstanceType.set(k, jsonValue(p / pricingHoursPerMonth()))
+                    }
+                }
+                if byInstanceType.keys().length == 0 { return ClientReply.Ok(jsonValue("")) }
+                payload := Json {
+                    currency: "USD",
+                    source: "list-price",
+                    byInstanceType,
+                    byNodeName: Json {}
+                }
+                return ClientReply.Ok(jsonValue(payload.encode()))
+            }
+            res := resolveAwsOutput(creds, http, loadOne, exportCredInternal, typeId, resourceId, outputKey, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("value")))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(jsonValue(fetchAwsDashboardStats(rRes.get("resource"), typeId)))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            resource := rRes.get("resource")
+            reg := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : homeRegion
+            mRes := fetchAwsMetricSeries(credsFor(creds, reg), http, resource, typeId, timeRange)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            return ClientReply.Ok(mRes.get("series"))
+        },
+        fetchCostData: (opts: Json) => {
+            timeRange := opts.get("timeRange").kind() == "object"
+                ? opts.get("timeRange")
+                : (opts.get("dateRange").kind() == "object"
+                    ? opts.get("dateRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchAwsCostData(creds, http, timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            result := res.get("result")
+            var taggedRows: Json[] = []
+            for row in result.rows("rows") {
+                aiTags := classifyAwsCostRow(row.text("service"))
+                if aiTags.present() && aiTags.kind() == "object" {
+                    taggedRows.push(withAiCostTags(row, aiTags))
+                } else {
+                    taggedRows.push(row)
+                }
+            }
+            return ClientReply.Ok(result.set("rows", jsonValue(taggedRows)))
+        },
+        fetchQuotas: (_opts: Json) => {
+            regRes := getEnabledRegions()
+            if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), regRes.num("status")) }
+            var regions: string[] = []
+            for r in regRes.rows("regions") {
+                t := r.asText()
+                if t != "" { regions.push(t) }
+            }
+            res := fetchAwsQuotas(creds, http, regions)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            reg := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : homeRegion
+            var detail = withDetailMetricsCapability(
+                renderAwsDetail(resource, resourceTypes, reg),
+                resourceTypes,
+                typeId,
+                3600000
+            )
+            if isAwsLogType(typeId) {
+                detail = detail.set("logs", Json { defaultTailLines: 200 })
+            }
+            ip := awsInstancePricing(resource, reg)
+            if ip.present() && ip.kind() == "object" {
+                detail = detail.set("instancePricing", ip)
+            }
+            return ClientReply.Ok(detail)
+        },
+        getLogs: (typeId: string, resourceId: string, accountId: string, params: Json) => {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            resource := rRes.get("resource")
+            reg := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : homeRegion
+            res := getAwsLogs(credsFor(creds, reg), http, resource, typeId, params)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        },
+        renderSidebarItem: (resource: Json) => renderAwsSidebarItem(resource),
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.present() && prefix.kind() != "null" ? prefix.asText() : ""
+            res := awsListStorageObjects(creds, http, bucket, prefixStr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("objects"))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            res := awsGetCreateConfig(creds, http, instancePricing, typeId, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            res := awsCreateResource(creds, http, loadOne, typeId, accountId, fields, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId == "route53-record-set" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                current := rRes.get("resource")
+                cur := current.get("fields")
+                hostedZoneId := cur.text("hostedZoneId")
+                recordName := cur.text("name")
+                recordType := cur.text("type") != "" ? cur.text("type") : "A"
+                ttl := cur.text("ttl") != "" ? cur.text("ttl") : "300"
+                val := fields.get("value").exists() ? fields.text("value") : cur.text("values")
+                host := hostForService(creds, "route53")
+                url := "https://" + host + "/2013-04-01/hostedzone/" + hostedZoneId + "/rrset"
+                bodyXml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+                    "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">" +
+                    "<ChangeBatch><Changes><Change>" +
+                    "<Action>UPSERT</Action>" +
+                    "<ResourceRecordSet>" +
+                    "<Name>" + xmlEscape(recordName) + "</Name>" +
+                    "<Type>" + xmlEscape(recordType) + "</Type>" +
+                    "<TTL>" + xmlEscape(ttl) + "</TTL>" +
+                    "<ResourceRecords><ResourceRecord><Value>" + xmlEscape(val) + "</Value></ResourceRecord></ResourceRecords>" +
+                    "</ResourceRecordSet>" +
+                    "</Change></Changes></ChangeBatch>" +
+                    "</ChangeResourceRecordSetsRequest>"
+                upRes := fetchSigned(creds, http, Json {
+                    method: "POST",
+                    url,
+                    headers: Json { Host: host, "Content-Type": "application/xml" },
+                    body: bodyXml,
+                    service: "route53",
+                    region: "us-east-1"
+                })
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+                return ClientReply.Ok(
+                    current.set("fields", cur.set("values", jsonValue(val))).set("updatedAt", jsonValue(isoFromMillis(now())))
+                )
+            }
+
+            if typeId == "ec2-instance" {
+                instanceType := fields.text("instanceType")
+                if instanceType == "" {
+                    return ClientReply.Err("AWS plugin: instanceType is the only editable EC2 instance field", 0)
+                }
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                resource := rRes.get("resource")
+                cur := resource.get("fields")
+                instanceId := resource.text("externalId") != "" ? resource.text("externalId") : cur.text("instanceId")
+                if instanceId == "" { return ClientReply.Err("Cannot determine EC2 instance ID", 0) }
+                reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+                mRes := ec2Call(credsFor(creds, reg), http, "ModifyInstanceAttribute", Json {
+                    InstanceId: instanceId,
+                    "InstanceType.Value": instanceType
+                })
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                return ClientReply.Ok(
+                    resource.set("fields", cur.set("instanceType", jsonValue(instanceType))).set("updatedAt", jsonValue(isoFromMillis(now())))
+                )
+            }
+
+            if typeId == "lambda-function" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                resource := rRes.get("resource")
+                cur := resource.get("fields")
+                name := resource.text("externalId") != "" ? resource.text("externalId") : cur.text("name")
+                if name == "" { return ClientReply.Err("Cannot determine the Lambda function name", 0) }
+                reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+                upRes := updateLambdaFunction(credsFor(creds, reg), http, name, fields)
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+                updated := upRes.get("data")
+                var nextFields = cur
+                for k in fields.keys() {
+                    nextFields = nextFields.set(k, fields.get(k))
+                }
+                if updated.get("MemorySize").kind() == "number" {
+                    nextFields = nextFields.set("memorySize", updated.get("MemorySize"))
+                }
+                if updated.get("Timeout").kind() == "number" {
+                    nextFields = nextFields.set("timeout", updated.get("Timeout"))
+                }
+                if updated.get("Runtime").kind() == "string" {
+                    nextFields = nextFields.set("runtime", updated.get("Runtime"))
+                }
+                ephemeral := updated.get("EphemeralStorage")
+                if ephemeral.kind() == "object" && ephemeral.get("Size").kind() == "number" {
+                    nextFields = nextFields.set("ephemeralStorageMb", ephemeral.get("Size"))
+                }
+                logging := updated.get("LoggingConfig")
+                if logging.kind() == "object" {
+                    nextFields = nextFields.set("logFormat", jsonValue(logging.text("LogFormat") != "" ? logging.text("LogFormat") : "Text"))
+                    nextFields = nextFields.set("applicationLogLevel", jsonValue(logging.text("ApplicationLogLevel")))
+                    nextFields = nextFields.set("systemLogLevel", jsonValue(logging.text("SystemLogLevel")))
+                }
+                return ClientReply.Ok(resource.set("fields", nextFields).set("updatedAt", jsonValue(isoFromMillis(now()))))
+            }
+
+            if typeId == "elasticache-serverless-cache" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                resource := rRes.get("resource")
+                cur := resource.get("fields")
+                name := resource.text("externalId") != "" ? resource.text("externalId") : cur.text("name")
+                if name == "" { return ClientReply.Err("Cannot determine the serverless cache name", 0) }
+                reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+                pRes := buildServerlessCacheModifyParams(name, fields, cur)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                mRes := modifyServerlessCache(credsFor(creds, reg), http, pRes)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                var nextFields = cur
+                for k in fields.keys() {
+                    nextFields = nextFields.set(k, fields.get(k))
+                }
+                nextFields = nextFields.set("status", jsonValue("modifying"))
+                return ClientReply.Ok(resource.set("fields", nextFields).set("updatedAt", jsonValue(isoFromMillis(now()))))
+            }
+
+            if typeId == "kms-key" || typeId == "transfer-server" || typeId == "api-gateway-domain" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                resource := rRes.get("resource")
+                cur := resource.get("fields")
+                externalId := resource.text("externalId")
+                if externalId == "" { return ClientReply.Err("Cannot determine which resource to update", 0) }
+                reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+                rCreds := credsFor(creds, reg)
+                var upRes = Json { ok: true }
+                if typeId == "kms-key" {
+                    upRes = updateKmsKey(rCreds, http, externalId, fields)
+                } else if typeId == "transfer-server" {
+                    upRes = updateTransferServer(rCreds, http, externalId, fields)
+                } else {
+                    upRes = updateApiGatewayDomain(rCreds, http, fields, cur)
+                }
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+                var nextFields = cur
+                for k in fields.keys() {
+                    nextFields = nextFields.set(k, fields.get(k))
+                }
+                if fields.get("rotationEnabled").exists() {
+                    nextFields = nextFields.set("rotationEnabled", jsonValue(fields.text("rotationEnabled") == "true"))
+                }
+                if typeId == "transfer-server" && fields.text("securityPolicy") != "" {
+                    sp := fields.text("securityPolicy")
+                    if cur.text("sshKexPolicy") != "" { nextFields = nextFields.set("sshKexPolicy", jsonValue(sp)) }
+                    if cur.text("ftpsTlsPolicy") != "" { nextFields = nextFields.set("ftpsTlsPolicy", jsonValue(sp)) }
+                }
+                return ClientReply.Ok(resource.set("fields", nextFields).set("updatedAt", jsonValue(isoFromMillis(now()))))
+            }
+
+            return ClientReply.Err("AWS plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+        estimateCost: (typeId: string, fields: Json) => {
+            res := estimateAwsCost(creds, http, typeId, fields, instancePricing)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("estimate"))
+        },
+        getCreateSizePricing: (typeId: string, req: Json) => {
+            reg := req.text("regionId") != "" ? req.text("regionId") : homeRegion
+            var sizes: string[] = []
+            for s in req.rows("sizes") {
+                sid := s.text("id")
+                if sid != "" { sizes.push(sid) }
+            }
+            if typeId == "ec2-instance" || typeId == "eks-cluster" {
+                mRes := fetchEc2MonthlyPrices(creds, http, reg, sizes, instancePricing)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                return ClientReply.Ok(mRes.get("prices"))
+            }
+            picker := sizePickerPricing(typeId)
+            if !picker.present() || picker.kind() != "object" {
+                return ClientReply.Ok(Json {})
+            }
+            rates := fetchInstanceOnDemandRates(instancePricing, Json {
+                platform: picker.text("platform"),
+                selection: picker.get("selection"),
+                region: reg,
+                instanceTypes: sizes
+            })
+            if !rates.present() || rates.kind() != "object" {
+                return ClientReply.Ok(Json {})
+            }
+            var out = Json {}
+            for k in rates.keys() {
+                hourly := rates.num(k)
+                monthly := round(hourly * pricingHoursPerMonth() * 100) / 100
+                out = out.set(k, jsonValue(monthly))
+            }
+            return ClientReply.Ok(out)
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := deleteAwsResource(creds, http, loadOne, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resourceArg: Json, args: Json) => {
+            typeId := resourceArg.text("resourceTypeId") != "" ? resourceArg.text("resourceTypeId") : resourceArg.text("typeId")
+            resourceId := resourceArg.text("id") != "" ? resourceArg.text("id") : resourceArg.text("resourceId")
+            accountId := resourceArg.text("accountId") != "" ? resourceArg.text("accountId") : args.text("accountId")
+            if typeId == "ec2-instance" && (actionId == "start" || actionId == "stop") {
+                var resource = resourceArg
+                if accountId != "" {
+                    rRes := loadOne(typeId, resourceId, accountId)
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                    resource = rRes.get("resource")
+                }
+                cur := resource.get("fields")
+                instanceId := resource.text("externalId") != "" ? resource.text("externalId") : cur.text("instanceId")
+                if instanceId == "" { return ClientReply.Err("Cannot determine EC2 instance ID", 0) }
+                reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+                res := ec2Call(
+                    credsFor(creds, reg),
+                    http,
+                    actionId == "start" ? "StartInstances" : "StopInstances",
+                    Json { "InstanceId.1": instanceId }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "rds-instance" && (actionId == "start" || actionId == "stop") {
+                var resource = resourceArg
+                if accountId != "" {
+                    rRes := loadOne(typeId, resourceId, accountId)
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                    resource = rRes.get("resource")
+                }
+                cur := resource.get("fields")
+                dbId := resource.text("externalId") != "" ? resource.text("externalId") : cur.text("dbInstanceId")
+                if dbId == "" { return ClientReply.Err("Cannot determine RDS instance identifier", 0) }
+                reg := cur.text("region") != "" ? cur.text("region") : homeRegion
+                res := queryPostCall(
+                    credsFor(creds, reg),
+                    http,
+                    "rds",
+                    actionId == "start" ? "StartDBInstance" : "StopDBInstance",
+                    "2014-10-31",
+                    Json { DBInstanceIdentifier: dbId }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("AWS plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+        },
+        capabilities
+    }
+}
+
+export func createAwsClient(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices
+) PluginClient | null {
+    return createAwsClientWithPricing(credentials, resourceTypes, services, instancePricingOf(services))
+}

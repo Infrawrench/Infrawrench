@@ -1,0 +1,213 @@
+import { getPluginCredFields } from "@infrawrench/ship-plugins"
+import { indexBy, jsonValue, readJson } from "std/json"
+import { decodeBase64Url, len, startsWith, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { queryParam } from "std/router"
+import { awaitAuthorization, cancelAuthorization } from "std/web_auth"
+import { orgRequest } from "../organization"
+
+// Availability depends on the server's configured client, not just the
+// declaration bundled into the app. Refresh it each time the form opens.
+export func providerCatalog(org: string, token: string) Json {
+    if org == "" || token == "" { return Json {} }
+    response := readJson(orgRequest(org,token,"GET","/accounts/plugins",""))
+    return indexBy(response.list(),"id")
+}
+
+export func connectionState(catalog: Json, plugin: string, status: string, session: Json) Json {
+    if plugin == "" { return Json {} }
+    info := catalog.get(plugin).get("oauth")
+    var key = ""
+    for field in getPluginCredFields(plugin) {
+        if field.sensitive && (info.text("tokenField") == "" || field.key == info.text("tokenField")) {
+            key = field.key
+            break
+        }
+    }
+    wired := status == "connected" || status == "reconnect_required"
+    fresh := session.get("credentials").text("__oauth") != ""
+    available := key != "" && info.kind() == "object" && (info.text("access") == "full" || info.text("access") == "read-only" || info.text("access") == "read-write")
+    return session.merge(Json {
+        key, available, info, fresh, wired,
+        connected: key != "" && (fresh || (wired && !session.flag("manual"))),
+        broken: !fresh && status == "reconnect_required"
+    })
+}
+
+// Validate the callback before copying anything into the form. In particular
+// an add flow cannot supply credentials for a different account being edited.
+export func authorizationResult(response: Json, desktop: bool, plugin: string, account: string, key: string) Json {
+    if response.flag("cancelled") { return Json { cancelled: true } }
+    invalid := Json { error: "The sign-in response was invalid. Try connecting again." }
+    if response.text("error") != "" { return Json { error: "Sign-in could not finish. Try connecting again." } }
+    var message = response.get("message")
+    if desktop {
+        url := response.text("url")
+        if len(url) > 131072 || !startsWith(url,"infrawrench://provider-oauth?payload=") { return invalid }
+        payload := queryParam(url,"payload")
+        if len(payload) > 65536 || url != "infrawrench://provider-oauth?payload=" + payload { return invalid }
+        message = readJson(decodeBase64Url(payload))
+    }
+    if message.text("type") != "infrawrench:provider-oauth" || message.text("pluginId") != plugin { return invalid }
+    // Written by our own server, and only ever shown as text.
+    if !message.flag("ok") { return Json { error: message.text("error") != "" ? message.text("error") : "The provider did not approve this connection." } }
+    if message.text("accountId") != account || (message.get("accountId").exists() && message.get("accountId").kind() != "string") { return invalid }
+    grant := message.get("credentials")
+    if key == "" || grant.kind() != "object" || trim(grant.text(key)) == "" || trim(grant.text("__oauth")) == "" { return invalid }
+    for name in grant.keys() {
+        if name == "" || name == "__proto__" || name == "constructor" || name == "prototype" || grant.get(name).kind() != "string" { return invalid }
+    }
+    return Json { credentials: grant, accountName: message.text("accountName") }
+}
+
+export func authorizeProvider(ticket: string, org: string, token: string, plugin: string, account: string, key: string, desktop: bool) Json {
+    var request = Json { returnTo: desktop ? "desktop" : "web" }
+    if account != "" { request = request.set("accountId",jsonValue(account)) }
+    path := "/provider-oauth/" + encodeUrlComponent(plugin) + "/authorize"
+    reply := readJson(orgRequest(org,token,"POST",path,request.encode()))
+    if !startsWith(reply.text("url"),"https://") {
+        cancelAuthorization(ticket)
+        said := reply.text("error")
+        return Json { error: said != "" ? said : "Could not start sign-in. Check your organization permissions and try again." }
+    }
+    response := awaitAuthorization(ticket,reply.text("url"),"infrawrench","infrawrench:provider-oauth",600)
+    return authorizationResult(response,desktop,plugin,account,key)
+}
+
+// Keep the sealed grant away from the draft, provider options and checks.
+// Only the final account write receives it. User-edited identity fields win.
+export func connectionPayload(fields: string, connection: Json, save: bool) string {
+    grant := connection.get("credentials")
+    var result = readJson(fields).dropKey("__oauth")
+    if connection.flag("fresh") && connection.flag("connected") {
+        key := connection.text("key")
+        result = grant.merge(result).set(key,grant.get(key))
+    }
+    if !save { result = result.dropKey("__oauth") }
+    return result.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains, replace, toBase64, toUpper, trimEndChars } from "std/str"
+
+    func toBase64Url(text: string) string {
+        return trimEndChars(replace(replace(toBase64(text), "+", "-"), "/", "_"), "=")
+    }
+
+    func sampleCatalog() Json {
+        return Json {
+            github: Json { oauth: Json { access: "read-only", tokenField: "token" } }
+        }
+    }
+
+    func sampleCredentials() Json {
+        return Json {
+            "__oauth": "sealed-fixture",
+            token: "temporary-fixture",
+            owner: "org",
+            host: "github.com",
+        }
+    }
+
+    func sampleCallback() Json {
+        return Json {
+            "type": "infrawrench:provider-oauth",
+            "ok": true,
+            pluginId: "github",
+            credentials: sampleCredentials(),
+            accountName: "Team ✈️",
+        }
+    }
+
+    func webResult(message: Json, account: string) Json {
+        return authorizationResult(Json { message }, false, "github", account, "token")
+    }
+
+    func nativeResult(url: string) Json {
+        return authorizationResult(Json { url }, true, "github", "", "token")
+    }
+
+    [test]
+    func canonical_desktop_callback_and_popup_produce_same_result() {
+        prefix := "infrawrench://provider-oauth?payload="
+        callback := sampleCallback()
+        body := toBase64Url(callback.encode())
+        payload := webResult(callback, "")
+        assert(payload.equivalent(Json {
+            credentials: sampleCredentials(),
+            accountName: "Team ✈️",
+        }))
+        assert(nativeResult(prefix + body).equivalent(payload))
+
+        malformed := [
+            prefix + body + "#",
+            prefix + body + "&payload=" + body,
+            prefix + body + "=",
+            prefix + "e30",
+            "other" + prefix + body,
+            toUpper(prefix) + body,
+        ]
+        for bad in malformed {
+            assert(nativeResult(bad).text("error") != "")
+        }
+    }
+
+    [test]
+    func rejects_foreign_incomplete_or_malformed_results_without_echoing() {
+        callback := sampleCallback()
+        creds := sampleCredentials()
+        modified := [
+            callback.set("pluginId", jsonValue("other")),
+            callback.set("type", jsonValue("unrelated")),
+            callback.set("ok", jsonValue("true")),
+            callback.set("ok", jsonValue(false)),
+            callback.set("accountId", jsonValue("foreign")),
+            callback.set("accountId", Json {}),
+            callback.set("credentials", Json { token: "x" }),
+            callback.set("credentials", Json { "__oauth": "x" }),
+            callback.set("credentials", creds.set("unexpected", Json {})),
+            callback.set("credentials", creds.set("constructor", jsonValue("bad"))),
+        ]
+        for variant in modified {
+            response := webResult(variant, "")
+            assert(response.text("error") != "")
+            assert(!contains(response.encode(), "fixture"))
+        }
+
+        said := callback.set("ok", jsonValue(false)).set("error", jsonValue("GitHub did not accept the sign-in: bad code"))
+        assertEq(webResult(said, "").encode(), "{\"error\":\"GitHub did not accept the sign-in: bad code\"}")
+        assert(webResult(callback, "saved").text("error") != "")
+        assert(webResult(callback.set("accountId", jsonValue("saved")), "saved").equivalent(webResult(callback, "")))
+        cancelled := authorizationResult(Json { cancelled: true }, false, "github", "", "token")
+        assert(cancelled.equivalent(Json { cancelled: true }))
+    }
+
+    [test]
+    func oauth_availability_fallback_and_connection_states() {
+        catalog := sampleCatalog()
+        avail := connectionState(catalog, "github", "", Json {})
+        assertEq(avail.flag("available"), true)
+        assertEq(avail.flag("connected"), false)
+
+        broken := connectionState(Json {}, "github", "reconnect_required", Json {})
+        assertEq(broken.flag("available"), false)
+        assertEq(broken.flag("connected"), true)
+        assertEq(broken.flag("broken"), true)
+        assertEq(broken.text("key"), "token")
+
+        manual := connectionState(catalog, "github", "connected", Json { manual: true })
+        assertEq(manual.flag("connected"), false)
+        assertEq(manual.flag("wired"), true)
+        assertEq(manual.flag("manual"), true)
+
+        nonSensitiveToken := connectionState(
+            Json { github: Json { oauth: Json { access: "full", tokenField: "owner" } } },
+            "github",
+            "",
+            Json {},
+        )
+        assertEq(nonSensitiveToken.flag("available"), false)
+    }
+}

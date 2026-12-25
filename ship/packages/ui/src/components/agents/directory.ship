@@ -1,0 +1,321 @@
+import { dict, Dict, includes, map } from "std/collections"
+import { apiKeyScopes } from "../settings/keys/permissions"
+import { accounts, reconcile } from "./accounts"
+import { sessionList, defaultsInfo } from "./sessionRows"
+
+func selector(key: string, label: string, labels: Json) Json {
+    var options: Json[] = []
+    for id in labels.keys() { options.push(Json { id, label: labels.text(id) }) }
+    return Json { key, label, kind: "select", required: true, options }
+}
+
+func selectors(options: Json[]) Json {
+    var names = Json {}
+    for option in options { names = names.set(option.text("id"),option.text("label")) }
+    return Json {
+        account: selector("account","Account",names),
+        tool: selector("tool","Tool",Json { codex: "Codex", "claude-code": "Claude Code" }),
+        surface: selector("surface","Interface",Json { terminal: "Terminal (SSH)", "t3-code": "T3 Code", nibblets: "Nibblets" }),
+        access: selector("t3Access","T3 Code access",Json { "t3-connect": "T3 Connect", tailscale: "Tailscale" })
+    }
+}
+
+func linkable(scope: string) bool {
+    return !includes(["apikeys:read","apikeys:write","billing:read","billing:write","org:apps:write","org:settings:write"],scope)
+}
+
+export func scopeGroups(allowed: string[]) Json[] {
+    var groups: Json[] = []
+    for group in apiKeyScopes() {
+        var scopes: Json[] = []
+        for option in group.rows("scopes") {
+            id := option.text("value")
+            if linkable(id) && includes(allowed,id) { scopes.push(option) }
+        }
+        if scopes.length > 0 { groups.push(Json { title: group.text("title"), scopes }) }
+    }
+    return groups
+}
+
+export func groupChoices(groups: Json[]) Dict<bool> {
+    allowed := dict<bool>()
+    for group in groups {
+        for option in group.rows("scopes") { allowed.put(option.text("value"),true) }
+    }
+    return allowed
+}
+
+export func directory(data: Json) Json {
+    if data.get("accounts").kind() != "array" || data.get("sessions").kind() != "array" {
+        return Json { "error": "Could not read the agent settings or session." }
+    }
+    options := accounts(data.rows("accounts"))
+    settings := reconcile(options,data.get("settings"))
+    services := data.rows("services")
+    groups := scopeGroups(map(data.rows("scopes"),(item: Json) => item.asText()))
+    allowed := groupChoices(groups)
+    var scopes: string[] = []
+    for id in ["accounts:read","resources:read","costs:read","budgets:read","dashboards:read","metric-alerts:read","incidents:read","deployments:read"] {
+        if allowed.has(id) { scopes.push(id) }
+    }
+    summary := sessionList(data.set("settings",settings))
+    return summary.merge(Json {
+        accounts: options, settings, services, info: defaultsInfo(settings,services), groups, scopes,
+        linkable: data.get("scopes").kind() == "array", selectors: selectors(options)
+    })
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { startsWith } from "std/str"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    func sampleSavedSettings() Json {
+        return Json {
+            accountId: "acct-aws",
+            pluginId: "aws",
+            resourceTypeId: "ec2",
+            tool: "codex",
+            fields: Json {
+                location: "London",
+                machine: "t3.medium",
+                diskGb: "40",
+                sshKey: ""
+            },
+            surface: "terminal"
+        }
+    }
+
+    func sampleAccounts() Json[] {
+        return [
+            Json {
+                accountId: "acct-aws",
+                accountName: "Production",
+                pluginId: "aws",
+                pluginName: "Amazon Web Services",
+                resourceTypeId: "ec2",
+                resourceTypeName: "Instance",
+                defaultUsername: "ubuntu",
+                defaultFields: Json {
+                    location: "London",
+                    machine: "t3.medium",
+                    diskGb: "40",
+                    sshKey: ""
+                },
+                hiddenFieldKeys: ["sshKey"],
+                defaultFieldLabels: Json {
+                    location: "Region",
+                    machine: "Instance type"
+                }
+            },
+            Json {
+                accountId: "acct-digitalocean",
+                accountName: "Staging",
+                pluginId: "digitalocean",
+                pluginName: "DigitalOcean",
+                resourceTypeId: "droplet",
+                resourceTypeName: "Droplet",
+                defaultUsername: "root",
+                defaultFields: Json {
+                    region: "lon1",
+                    size: "s-1vcpu-2gb"
+                },
+                hiddenFieldKeys: []
+            }
+        ]
+    }
+
+    func sampleSessions() Json[] {
+        return [
+            Json {
+                id: "agent-1",
+                repo: "https://github.com/example/checkout.git",
+                projectName: "Invoice retry",
+                workspaceName: "checkout",
+                accountId: "acct-aws",
+                pluginId: "aws",
+                resourceTypeId: "ec2",
+                tool: "codex",
+                branchName: "agent/retry",
+                status: "up",
+                vmResourceId: "vm-1",
+                logs: ["Agent VM setup complete."],
+                createdAt: "2026-12-15T10:00:00Z",
+                updatedAt: "2026-12-15T10:00:00Z"
+            },
+            Json {
+                id: "agent-2",
+                repo: "",
+                projectName: "Console",
+                workspaceName: "projects",
+                accountId: "acct-aws",
+                pluginId: "aws",
+                resourceTypeId: "ec2",
+                tool: "codex",
+                branchName: "",
+                status: "up",
+                vmResourceId: "vm-2",
+                logs: [],
+                createdAt: "2026-12-15T10:00:00Z",
+                updatedAt: "2026-12-15T10:00:00Z",
+                surface: "t3-code",
+                t3Access: "tailscale",
+                t3PolicyRestartPending: true,
+                serviceInstalls: [
+                    Json {
+                        accountId: "svc-tail",
+                        pluginId: "tailscale",
+                        address: "console.test",
+                        message: "Connected"
+                    }
+                ]
+            },
+            Json {
+                id: "agent-3",
+                repo: "",
+                projectName: "Bots",
+                workspaceName: "nibblets",
+                accountId: "acct-aws",
+                pluginId: "aws",
+                resourceTypeId: "ec2",
+                tool: "codex",
+                branchName: "",
+                status: "up",
+                vmResourceId: "vm-3",
+                logs: [],
+                createdAt: "2026-12-15T10:00:00Z",
+                updatedAt: "2026-12-15T10:00:00Z",
+                surface: "nibblets",
+                agentLinkId: "link-1"
+            },
+            Json {
+                id: "agent-4",
+                repo: "https://github.com/example/billing.git",
+                projectName: "Import job",
+                workspaceName: "checkout",
+                accountId: "acct-aws",
+                pluginId: "aws",
+                resourceTypeId: "ec2",
+                tool: "codex",
+                branchName: "agent/billing",
+                status: "setting-up",
+                vmResourceId: "vm-4",
+                logs: [
+                    "Waiting for VM SSH to become available.",
+                    "Setup failed: The VM is offline."
+                ],
+                createdAt: "2026-12-15T10:00:00Z",
+                updatedAt: "2026-12-15T10:00:00Z"
+            },
+            Json {
+                id: "agent-5",
+                repo: "",
+                projectName: "Retired",
+                workspaceName: "checkout",
+                accountId: "acct-aws",
+                pluginId: "aws",
+                resourceTypeId: "ec2",
+                tool: "codex",
+                branchName: "",
+                status: "up",
+                vmResourceId: null,
+                logs: [],
+                createdAt: "2026-12-15T10:00:00Z",
+                updatedAt: "2026-12-15T10:00:00Z"
+            }
+        ]
+    }
+
+    func sampleDirectory() Json {
+        return Json {
+            settings: sampleSavedSettings(),
+            accounts: sampleAccounts(),
+            sessions: sampleSessions(),
+            services: [
+                Json {
+                    accountId: "svc-tail",
+                    displayName: "Company",
+                    pluginId: "tailscale",
+                    serviceName: "Tailscale",
+                    description: "Join the tailnet"
+                }
+            ],
+            scopes: ["accounts:read", "resources:read", "resources:write", "costs:read"]
+        }
+    }
+
+    [test]
+    func empty_agent_workspace_is_distinct_from_failed_or_malformed_read() {
+        empty := Json { accounts: [], settings: null, sessions: [], services: [], scopes: null }
+        initial := directory(empty)
+        assertEq(initial.rows("accounts").length, 0)
+        assertEq(initial.rows("list").length, 0)
+        assertEq(initial.num("servers"), 0)
+        assertEq(initial.flag("linkable"), false)
+        assert(!initial.get("error").exists())
+
+        brokenInputs := [
+            Json {},
+            empty.set("accounts", jsonValue(null)),
+            empty.set("sessions", Json {})
+        ]
+        for broken in brokenInputs {
+            assertEq(directory(broken).text("error"), "Could not read the agent settings or session.")
+        }
+    }
+
+    [test]
+    func only_sessions_with_backing_vm_appear_and_setup_failures_can_retry() {
+        loaded := directory(sampleDirectory())
+        list := loaded.rows("list")
+        assertEq(list.length, 4)
+        assertEq(list[0].text("id"), "agent-1")
+        assertEq(list[1].text("id"), "agent-2")
+        assertEq(list[2].text("id"), "agent-3")
+        assertEq(list[3].text("id"), "agent-4")
+        assertEq(loaded.num("servers"), 1)
+
+        assertEq(list[0].flag("reconcile"), true)
+
+        assertEq(list[1].flag("reconcile"), false)
+        assertEq(list[1].text("policy"), "pending")
+        installs := list[1].rows("installs")
+        assertEq(installs.length, 1)
+        assertEq(installs[0].asText(), "Tailscale: console.test")
+
+        assertEq(list[2].flag("linked"), true)
+        assertEq(list[2].flag("reconcile"), false)
+
+        assertEq(list[3].flag("retry"), true)
+        assertEq(list[3].flag("reconcile"), false)
+
+        accountRows := loaded.rows("accounts")
+        fields := accountRows[0].rows("fields")
+        assertEq(fields.length, 3)
+        assertEq(fields[0].text("key"), "location")
+        assertEq(fields[1].text("key"), "machine")
+        assertEq(fields[2].text("key"), "diskGb")
+        assert(accountRows[0].get("defaults").get("fields").get("sshKey").exists())
+
+        var noAccounts: Json[] = []
+        fallback := directory(sampleDirectory().set("accounts", noAccounts).set("settings", jsonValue(null)))
+        assert(startsWith(fallback.rows("list")[0].text("location"), "aws"))
+    }
+
+    [test]
+    func reconciles_deleted_accounts_and_stale_provider_defaults() {
+        saved := sampleSavedSettings()
+        staleSettings := saved.set("fields", Json { stale: "x", diskGb: "250" })
+        current := directory(sampleDirectory().set("settings", staleSettings))
+        assertJsonEq(
+            current.get("settings").get("fields"),
+            saved.get("fields").set("diskGb", "250")
+        )
+
+        accountRows := sampleAccounts()
+        switched := directory(sampleDirectory().set("accounts", [accountRows[1]]))
+        assertEq(switched.get("settings").text("accountId"), "acct-digitalocean")
+        assertJsonEq(switched.get("settings").get("fields"), accountRows[1].get("defaultFields"))
+    }
+}

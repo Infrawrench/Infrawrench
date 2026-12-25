@@ -1,0 +1,305 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, len, substring, indexOf, startsWith, contains, toBase64
+} from "std/str"
+import { dict, includes } from "std/collections"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import {
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiHost(region: string) string {
+    return region == "eu" ? "https://api.eu.mailgun.net" : "https://api.mailgun.net"
+}
+
+export func smtpHost(region: string) string {
+    return region == "eu" ? "smtp.eu.mailgun.org" : "smtp.mailgun.org"
+}
+
+export func mailgunRegions() string[] {
+    return ["us", "eu"]
+}
+
+export func mailgunHostnames() string[] {
+    return ["api.mailgun.net", "api.eu.mailgun.net"]
+}
+
+func vendorName() string {
+    return "Mailgun"
+}
+
+func maxListRows() number {
+    return 100000
+}
+
+func maxListRequests() number {
+    return 1000
+}
+
+func paramValueText(val: Json) string {
+    k := val.kind()
+    if k == "number" { return "" + val.asNum() }
+    if k == "boolean" { return val.asBool() ? "true" : "false" }
+    return val.asText()
+}
+
+export func encodeFormParams(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in params.keys() {
+        val := params.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                if !item.present() || item.kind() == "null" { continue }
+                parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(paramValueText(item)))
+            }
+        } else {
+            s := paramValueText(val)
+            if s == "" { continue }
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return join(parts, "&")
+}
+
+export func describeMailgunError(status: number, body: string, path: string) string {
+    var message = body
+    parsed := readJson(body)
+    if parsed.exists() && parsed.kind() == "object" {
+        if parsed.get("message").kind() == "string" {
+            message = parsed.text("message")
+        } else if parsed.get("Error").kind() == "string" {
+            message = parsed.text("Error")
+        }
+    }
+    var hint = ""
+    if status == 401 {
+        hint = " Check the API key (Account settings, API keys); a domain sending key cannot manage the account."
+    } else if status == 403 {
+        hint = " The key's role or the plan does not allow this."
+    } else if status == 429 {
+        hint = " Mailgun is rate limiting this key; try again shortly."
+    }
+    trimmedMsg := trim(message)
+    detail := trimmedMsg != "" ? trimmedMsg : "(empty)"
+    return "Mailgun API error " + status + " for " + path + ": " + detail + "." + hint
+}
+
+func pathLabel(path: string) string {
+    var raw = path
+    if startsWith(path, "http") {
+        parsed := resolveUrl(path, "")
+        if parsed.kind() == "object" && parsed.text("path") != "" {
+            raw = parsed.text("path")
+        }
+    }
+    qIdx := indexOf(raw, "?")
+    return qIdx < 0 ? raw : substring(raw, 0, qIdx)
+}
+
+// One request against a region. `path` may also be an absolute paging URL.
+// Returns Json { ok, status, body, error }
+export func mailgunFetch(
+    ctx: Json,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    req: Json
+) Json {
+    base := startsWith(path, "http") ? path : apiHost(region) + path
+    qs := req.kind() == "object" ? encodeFormParams(req.get("query")) : ""
+    url := qs != "" ? base + (contains(base, "?") ? "&" : "?") + qs : base
+
+    hasJson := req.kind() == "object" && req.get("json").exists() && req.get("json").kind() != "missing"
+    hasForm := req.kind() == "object" && req.get("form").kind() == "object"
+    reqMethod := req.kind() == "object" ? req.text("method") : ""
+    method := reqMethod != "" ? reqMethod : (hasForm || hasJson ? "POST" : "GET")
+
+    var headers = Json {
+        Authorization: "Basic " + toBase64("api:" + ctx.text("apiKey")),
+        Accept: "application/json"
+    }
+    if req.kind() == "object" && req.get("headers").kind() == "object" {
+        extraHeaders := req.get("headers")
+        for hk in extraHeaders.keys() {
+            headers = headers.set(hk, jsonValue(extraHeaders.text(hk)))
+        }
+    }
+
+    var bodyStr = ""
+    var bodyType = "application/json"
+    if hasJson {
+        bodyStr = req.get("json").encode()
+        bodyType = "application/json"
+    } else if hasForm {
+        bodyStr = encodeFormParams(req.get("form"))
+        bodyType = "application/x-www-form-urlencoded"
+    }
+
+    label := pathLabel(path)
+    var opts = Json {
+        vendor: vendorName(),
+        url,
+        errorPath: label,
+        method,
+        headers,
+        bodyType,
+        contentType: "with-body",
+        responseAs: "text",
+        caCert: ctx.text("caCert")
+    }
+    if hasJson || hasForm {
+        opts = opts.set("body", jsonValue(bodyStr))
+    }
+
+    res := typedRestRequest(opts, http)
+    status := res.num("status")
+    if !res.flag("ok") {
+        if status == 0 {
+            return Json { ok: false, status: 0, body: null, error: res.text("error") }
+        }
+        errStr := res.text("error")
+        prefix := "Mailgun API error " + status + " for " + label + ": "
+        rawBody := startsWith(errStr, prefix) ? substring(errStr, len(prefix), len(errStr)) : errStr
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            error: describeMailgunError(status, rawBody, label)
+        }
+    }
+
+    rawText := res.text("body")
+    if status == 204 || rawText == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(rawText)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed }
+    }
+    return Json { ok: true, status, body: rawText }
+}
+
+// `limit`/`skip` lists returning `{ items, total_count }` or `{ subaccounts, total }`.
+// Returns Json { ok, status, items, error }
+export func listSkip(
+    ctx: Json,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    opts: Json
+) Json {
+    baseQuery := opts.kind() == "object" && opts.get("query").kind() == "object" ? opts.get("query") : Json {}
+    pageSize := opts.kind() == "object" && opts.get("pageSize").kind() == "number" ? opts.num("pageSize") : 100
+    maxItems := opts.kind() == "object" && opts.get("maxItems").kind() == "number" ? opts.num("maxItems") : maxListRows()
+    listKey := opts.kind() == "object" && opts.text("key") != "" ? opts.text("key") : "items"
+
+    var out: Json[] = []
+    var reqCount = 0
+    for reqCount < maxListRequests() && out.length < maxItems {
+        q := baseQuery.set("limit", jsonValue(pageSize)).set("skip", jsonValue(out.length))
+        res := mailgunFetch(ctx, http, region, path, Json { query: q })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        page := requireListPage(body, vendorName(), path, listKey)
+        if !page.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: page.text("error") }
+        }
+        rows := page.rows("items")
+        for row in rows {
+            out.push(row)
+        }
+        if rows.length == 0 {
+            return Json { ok: true, status: res.num("status"), items: out }
+        }
+        hasTotalCount := body.kind() == "object" && body.get("total_count").kind() == "number"
+        hasTotal := body.kind() == "object" && body.get("total").kind() == "number"
+        if hasTotalCount {
+            if out.length >= body.num("total_count") {
+                return Json { ok: true, status: res.num("status"), items: out }
+            }
+        } else if hasTotal {
+            if out.length >= body.num("total") {
+                return Json { ok: true, status: res.num("status"), items: out }
+            }
+        } else if rows.length < pageSize {
+            return Json { ok: true, status: res.num("status"), items: out }
+        }
+        reqCount = reqCount + 1
+    }
+
+    trunc := listTruncatedError(vendorName(), path, out.length, 0, maxItems)
+    return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+}
+
+func isMailgunExactHost(link: string) bool {
+    parsed := resolveUrl(link, "")
+    if parsed.kind() != "object" { return false }
+    if parsed.text("scheme") != "https" { return false }
+    return includes(mailgunHostnames(), parsed.text("hostname"))
+}
+
+// Lists that page by an absolute `paging.next` URL and end on an empty page.
+// Returns Json { ok, status, items, error }
+export func listPaging(
+    ctx: Json,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    query: Json,
+    maxPages: number
+) Json {
+    limit := maxPages > 0 ? maxPages : maxListRequests()
+    var out: Json[] = []
+    seen := dict<bool>()
+    var pageUrl = apiHost(region) + path
+    var pageIdx = 0
+
+    for pageIdx < limit {
+        reqObj := pageIdx == 0 && query.kind() == "object" ? Json { query } : Json {}
+        res := mailgunFetch(ctx, http, region, pageUrl, reqObj)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        page := requireListPage(body, vendorName(), path, "items")
+        if !page.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: page.text("error") }
+        }
+        rows := page.rows("items")
+        for row in rows {
+            out.push(row)
+        }
+        paging := body.kind() == "object" ? body.get("paging") : jsonValue(null)
+        nextUrl := paging.kind() == "object" ? paging.text("next") : ""
+        if rows.length == 0 || nextUrl == "" {
+            return Json { ok: true, status: res.num("status"), items: out }
+        }
+        checked := followableLink(nextUrl, pageUrl, vendorName(), path, mailgunHostnames())
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+        }
+        resolvedNext := checked.text("url")
+        if !isMailgunExactHost(resolvedNext) {
+            checkedStrict := followableLink(nextUrl, pageUrl, vendorName(), path, [])
+            return Json { ok: false, status: 0, items: [], error: checkedStrict.text("error") }
+        }
+        pageUrl = resolvedNext
+        if seen.has(pageUrl) {
+            trunc := listTruncatedError(vendorName(), path, out.length, pageIdx + 1, 0)
+            return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+        }
+        seen.put(pageUrl, true)
+        pageIdx = pageIdx + 1
+    }
+
+    trunc := listTruncatedError(vendorName(), path, out.length, limit, 0)
+    return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+}

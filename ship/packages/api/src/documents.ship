@@ -1,0 +1,374 @@
+import { HttpReply, httpBytes } from "std/http"
+import { Bytes } from "std/bytes"
+import { compareText, dict, includes, sorted } from "std/collections"
+import { dateText } from "std/intl"
+import { jsonValue, readJson } from "std/json"
+import { join, replace, substring } from "std/str"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { currentUnixSec, hasPermission, jsonColumn, timeOrNull } from "./auth"
+import { Reader, budgetsOf, graphData, readerFor, runCanvas } from "./cost_canvas_run"
+import { viewOf } from "./cost_rows"
+import { drawGraph, graphOf, needsPlan } from "./custom_graphs"
+import { Enclosure, appUrl } from "./deliver"
+import { placementsOf, viewOfOwner } from "./domains/wave3_costs_core"
+import { findRow, rowsOrLog } from "./found"
+import { Parcel, brokenParcel } from "./parcels"
+import { knownZone, reportPdf } from "./pdf_report"
+import { CanvasPages, Card, budgetCard, canvasPages, costCard, failedCard, graphCard, kpiCard, noCostsCard, noteCard, pdfHeaders, pdfName, savingsCard, savingsSpan, textCard, unitCard } from "./report_cards"
+import { sharesOf, visible, withoutHiddenReports } from "./sharing"
+import { getDomainRecord } from "./store"
+import { ApiServices, RouteContext, jsonError, paramOf } from "./types"
+
+// Dashboards, saved reports and canvases as PDFs, to download or to send on a
+// schedule.
+
+const MOST_LINES = 8
+
+export func readerOf(ctx: RouteContext, orgId: string) Reader { return readerFor(ctx.services, viewOf(ctx, orgId), ctx.principal.userId, ctx.principal.permissions, currentUnixSec(ctx.services)) }
+
+func orgName(who: Reader) string { return findRow(who.view.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(who.view.orgId)]).row.text("display_name") }
+
+func link(who: Reader, place: string) string { return appUrl(who.services, "/org/" + who.view.orgId + "/" + place) }
+
+func download(name: string, fallback: string, pdf: Bytes) HttpReply { return httpBytes(200, pdfHeaders(pdfName(name, fallback), pdf.size()), pdf) }
+
+func zoneOf(ctx: RouteContext) string { return knownZone(ctx.req.queryParam("tz")) }
+
+// A graph's settings and their answer as a card, or why there is none.
+func configCard(given: string, otherwise: string, config: Json, data: Json) Card {
+    if data.text("error") != "" { return failedCard(given, data.text("error")) }
+    title := given != "" ? given : otherwise
+    first := data.text("from")
+    last := data.text("to")
+    return data.get("unitCost").present() ? unitCard(title, config, data.get("unitCost"), first, last) : costCard(title, config, data.get("cost"), first, last)
+}
+
+// ---------------------------------------------------------------------------
+// Saved reports
+// ---------------------------------------------------------------------------
+
+export func reportFile(ctx: RouteContext, orgId: string, rep: Json) HttpReply {
+    who := readerOf(ctx, orgId)
+    data := graphData(who, rep.get("config"))
+    if data.text("error") != "" { return jsonError(400, data.text("error")) }
+    var names: string[] = []
+    for p in placementsOf(ctx.db, orgId, rep.text("id")) { names.push(p.text("dashboardName")) }
+    notes := names.length > 0 ? ["Shown on: " + join(names, ", ") + "."] : []
+    section := configCard("", "Spend", rep.get("config"), data).section
+    pdf := reportPdf(Json { title: rep.text("name"), subtitle: rep.text("description"), orgName: orgName(who), url: link(who, "cost-reports/" + rep.text("id")), notes, sections: [section], timezone: zoneOf(ctx) }, who.nowSec * 1000)
+    return download(rep.text("name"), "infrawrench-export", pdf)
+}
+
+// ---------------------------------------------------------------------------
+// Canvases
+// ---------------------------------------------------------------------------
+
+func canvasPagesFor(who: Reader, canvas: Json, spec: Json) CanvasPages { return canvasPages(canvas.text("name"), spec.rows("blocks"), runCanvas(who, canvas.text("id"), canvas.text("name"), spec, true)) }
+
+func canvasPdf(who: Reader, canvas: Json, pages: CanvasPages, zone: string) Bytes {
+    subtitle := canvas.text("description") != "" ? canvas.text("description") : "Canvas"
+    return reportPdf(Json { title: canvas.text("name"), subtitle, orgName: orgName(who), url: link(who, "cost-canvases/" + canvas.text("id")), sections: pages.sections, timezone: zone }, who.nowSec * 1000)
+}
+
+export func canvasFile(ctx: RouteContext, orgId: string, canvas: Json) HttpReply {
+    who := readerOf(ctx, orgId)
+    pages := canvasPagesFor(who, canvas, withoutHiddenReports(ctx, orgId, canvas.get("spec")))
+    return download(canvas.text("name"), "canvas", canvasPdf(who, canvas, pages, zoneOf(ctx)))
+}
+
+// ---------------------------------------------------------------------------
+// Dashboards
+// ---------------------------------------------------------------------------
+
+struct Placed {
+    kind: string
+    id: string
+    at: number
+}
+
+func rank(kind: string) number { return kind == "resource" ? 0 : (kind == "workflow" ? 1 : 2) }
+
+// The order the page shows its cards in. Before anybody has moved one, each
+// kind counts its own places from the start.
+func inOrder(cards: Placed[]) Placed[] {
+    places := dict<bool>()
+    for c in cards { places.put("" + c.at, true) }
+    moved := places.keys().length == cards.length
+    return sorted(cards, (a: Placed, b: Placed) => {
+        if !moved && a.kind != b.kind { return rank(a.kind) - rank(b.kind) }
+        if a.at != b.at { return a.at - b.at }
+        return a.kind != b.kind ? rank(a.kind) - rank(b.kind) : compareText(a.id, b.id)
+    })
+}
+
+func tableCard(title: string, columns: string[], rows: string[][]) Card { return Card { section: Json { title, blocks: [Json { kind: "table", columns, rows }] }, highlight: "" } }
+
+func resourcesCard(pins: Json[]) Card {
+    var rows: string[][] = []
+    for p in pins {
+        var provider = p.text("plugin_id")
+        var kind = p.text("resource_type_id")
+        match installedPlugin(p.text("plugin_id")) {
+            plugin: Plugin => {
+                provider = plugin.manifest.text("displayName")
+                for t in plugin.resourceTypes { if t.text("id") == kind { kind = t.text("displayName") } }
+            },
+            _ => {},
+        }
+        rows.push([p.text("display_name"), provider, kind, p.text("account_name")])
+    }
+    return tableCard("Pinned resources", ["Resource", "Provider", "Type", "Account"], rows)
+}
+
+func workflowsCard(pins: Json[]) Card {
+    var rows: string[][] = []
+    for p in pins {
+        ran := timeOrNull(p, "last_run_at").asText()
+        rows.push([p.text("name"), ran != "" ? replace(substring(ran, 0, 16), "T", " ") + " UTC" : "Never"])
+    }
+    return tableCard("Pinned workflows", ["Workflow", "Last run"], rows)
+}
+
+// Asks the route that answers this on screen, as the same person.
+func asked(ctx: RouteContext, orgId: string, method: string, path: string, body: Json) Json {
+    if ctx.act == null { return Json { error: "This figure cannot be worked out here" } }
+    act := ctx.act
+    reply := act(ctx.principal, method, "/api/org/" + orgId + path, body)
+    told := readJson(reply.bodyText())
+    if reply.status() == 200 { return told }
+    return Json { error: told.text("error") != "" ? told.text("error") : "This figure cannot be worked out here" }
+}
+
+func canvasOn(ctx: RouteContext, who: Reader, title: string, canvasId: string) Card {
+    orgId := who.view.orgId
+    canvas := getDomainRecord(ctx.db, "cost_canvases", orgId, canvasId)
+    if canvas.text("id") == "" || canvas.flag("deleted") || !visible(sharesOf(ctx, orgId, "cost_canvas"), canvasId) { return noteCard(title != "" ? title : "Canvas", "This canvas was deleted.") }
+    pages := canvasPagesFor(who, canvas, withoutHiddenReports(ctx, orgId, canvas.get("spec")))
+    var blocks: Json[] = []
+    for section in pages.sections {
+        blocks.push(Json { kind: "text", text: section.text("title"), tone: "muted" })
+        for block in section.rows("blocks") { blocks.push(block) }
+    }
+    return Card { section: Json { title: title != "" ? title : canvas.text("name"), subtitle: "Canvas", blocks }, highlight: pages.highlights.length > 0 ? pages.highlights[0] : "" }
+}
+
+func reportOn(ctx: RouteContext, who: Reader, title: string, reportId: string) Card {
+    orgId := who.view.orgId
+    rep := getDomainRecord(ctx.db, "cost_reports", orgId, reportId)
+    if rep.text("id") == "" || rep.flag("deleted") || !visible(sharesOf(ctx, orgId, "cost_report"), reportId) { return noteCard(title != "" ? title : "Saved report", "This saved report was deleted.") }
+    data := graphData(who, rep.get("config"))
+    card := configCard(title, rep.text("name"), rep.get("config"), data)
+    if data.text("error") != "" || rep.text("description") == "" { return card }
+    var blocks: Json[] = [Json { kind: "text", text: rep.text("description"), tone: "muted" }]
+    for block in card.section.rows("blocks") { blocks.push(block) }
+    return Card { section: card.section.set("blocks", jsonValue(blocks)), highlight: card.highlight }
+}
+
+func graphOn(who: Reader, title: string, graphId: string) Card {
+    unpaid := needsPlan(who.services, who.view.orgId, "Custom graphs")
+    if unpaid != "" { return failedCard(title, unpaid) }
+    row := graphOf(who.services, who.view.orgId, graphId)
+    if !row.present() { return failedCard(title, "Custom graph not found: " + graphId) }
+    return graphCard(title, drawGraph(who.services, who.view, who.view.orgId, row, Json { trigger: "manual" }))
+}
+
+func widgetCard(ctx: RouteContext, who: Reader, widget: Json) Card {
+    orgId := who.view.orgId
+    title := widget.text("title")
+    kind := widget.text("kind")
+    config := jsonColumn(widget, "config")
+    if includes(["cost_graph", "cost_report", "budget", "cost_canvas", "realized_savings", "kpi"], kind) && !hasPermission(ctx.principal, "costs:read") { return noCostsCard(title) }
+    if kind == "cost_graph" { return configCard(title, "Cost graph", config, graphData(who, config)) }
+    if kind == "cost_report" { return reportOn(ctx, who, title, config.text("reportId")) }
+    if kind == "cost_canvas" { return canvasOn(ctx, who, title, config.text("canvasId")) }
+    if kind == "custom_graph" { return graphOn(who, title, config.text("graphId")) }
+    if kind == "text" { return textCard(title, config.text("markdown")) }
+    if kind == "budget" {
+        found := budgetsOf(who, [config.text("budgetId")])
+        if found.text("error") != "" { return failedCard(title, found.text("error")) }
+        return found.rows("budgets").length == 0 ? noteCard(title != "" ? title : "Budget", "This budget was deleted.") : budgetCard(title, found.rows("budgets")[0])
+    }
+    if kind == "kpi" {
+        answer := asked(ctx, orgId, "POST", "/dashboards/kpi", Json { config })
+        return answer.text("error") != "" ? failedCard(title, answer.text("error")) : kpiCard(title, config, answer)
+    }
+    if kind == "realized_savings" {
+        span := savingsSpan(config, who.nowSec * 1000)
+        report := asked(ctx, orgId, "GET", "/savings/realized?from=" + span.text("from") + "&to=" + span.text("to"), Json {})
+        return report.text("error") != "" ? failedCard(title, report.text("error")) : savingsCard(title, config, report, span)
+    }
+    return noteCard(title != "" ? title : kind, "This card type has no PDF form yet.")
+}
+
+struct Drawn {
+    // What reportPdf lays out.
+    report: Json
+    highlights: string[]
+}
+
+func drawnDashboard(ctx: RouteContext, who: Reader, dash: Json, zone: string) Drawn {
+    mine := [dash.get("id"), jsonValue(who.view.orgId)]
+    pins := rowsOrLog(ctx.db, "Dashboard pins", "SELECT p.id, p.grid_x, r.display_name, r.plugin_id, r.resource_type_id, a.display_name AS account_name FROM dashboard_pins p JOIN resources r ON r.id = p.resource_id LEFT JOIN accounts a ON a.id = r.account_id WHERE p.dashboard_id = $1 AND r.organization_id = $2 AND p.deleted_at IS NULL AND r.deleted_at IS NULL ORDER BY p.grid_x, p.id", mine)
+    flows := rowsOrLog(ctx.db, "Dashboard workflows", "SELECT p.id, p.grid_x, w.name, w.last_run_at FROM dashboard_workflow_pins p JOIN workflows w ON w.id = p.workflow_id WHERE p.dashboard_id = $1 AND p.organization_id = $2 AND p.deleted_at IS NULL AND w.deleted_at IS NULL ORDER BY p.grid_x, p.id", mine)
+    var cards: Placed[] = []
+    for p in pins { cards.push(Placed { kind: "resource", id: p.text("id"), at: p.num("grid_x") }) }
+    for p in flows { cards.push(Placed { kind: "workflow", id: p.text("id"), at: p.num("grid_x") }) }
+    widgets := dict<Json>()
+    for w in rowsOrLog(ctx.db, "Dashboard cards", "SELECT id, kind, title, config, grid_x FROM dashboard_widgets WHERE dashboard_id = $1 AND organization_id = $2 AND deleted_at IS NULL", mine) {
+        widgets.put(w.text("id"), w)
+        cards.push(Placed { kind: "widget", id: w.text("id"), at: w.num("grid_x") })
+    }
+
+    var sections: Json[] = []
+    var highlights: string[] = []
+    var gathered: string[] = []
+    for c in inOrder(cards) {
+        // Pins are small on screen. On paper each kind is one table, where its first stands.
+        if includes(gathered, c.kind) { continue }
+        if c.kind != "widget" { gathered.push(c.kind) }
+        card := c.kind == "resource" ? resourcesCard(pins) : (c.kind == "workflow" ? workflowsCard(flows) : widgetCard(ctx, who, widgets.getOr(c.id, Json {})))
+        sections.push(card.section)
+        if card.highlight != "" { highlights.push(card.highlight) }
+    }
+    notes := who.shown != "" && hasPermission(ctx.principal, "costs:read") ? ["Amounts in " + who.shown + " where the org's exchange rates allow."] : []
+    subtitle := "Dashboard · " + cards.length + " card" + (cards.length == 1 ? "" : "s")
+    return Drawn { report: Json { title: dash.text("name"), subtitle, orgName: orgName(who), url: link(who, "dashboard/" + dash.text("id")), notes, sections, timezone: zone }, highlights }
+}
+
+export func dashboardFile(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    dash := getDomainRecord(ctx.db, "dashboards", orgId, paramOf(ctx, "id"))
+    if dash.text("id") == "" { return jsonError(404, "Dashboard not found") }
+    who := readerOf(ctx, orgId)
+    return download(dash.text("name"), "dashboard", reportPdf(drawnDashboard(ctx, who, dash, zoneOf(ctx)).report, who.nowSec * 1000))
+}
+
+// ---------------------------------------------------------------------------
+// Schedules
+// ---------------------------------------------------------------------------
+
+func quoted(highlights: string[], noun: string, piece: string) string[] {
+    if highlights.length == 0 { return ["This " + noun + " has no " + piece + "s with a figure to quote. Open it for the full picture."] }
+    var lines: string[] = []
+    for said in highlights { if lines.length < MOST_LINES { lines.push("• " + said) } }
+    if highlights.length > MOST_LINES { lines.push("…and " + (highlights.length - MOST_LINES) + " more " + piece + "(s).") }
+    return lines
+}
+
+func parcelOf(noun: string, name: string, lines: string[], url: string, files: Enclosure[], who: Reader, zone: string) Parcel {
+    day := dateText(who.nowSec * 1000, "month-day", "en-US", zone != "" ? zone : "UTC")
+    return Parcel { noun, title: name + " · " + day, lines, url, files, gone: false, problem: "" }
+}
+
+func enclosed(noun: string, name: string, pdf: Bytes) Enclosure { return Enclosure { name: pdfName(name, noun), contentType: "application/pdf", content: pdf } }
+
+export func dashboardParcel(ctx: RouteContext, orgId: string, dashId: string, withPdf: bool, timezone: string) Parcel {
+    dash := getDomainRecord(ctx.db, "dashboards", orgId, dashId)
+    if dash.text("id") == "" { return brokenParcel("The dashboard this schedule delivers was deleted.", true) }
+    who := readerOf(ctx, orgId)
+    zone := knownZone(timezone)
+    drawn := drawnDashboard(ctx, who, dash, zone)
+    files := withPdf ? [enclosed("dashboard", dash.text("name"), reportPdf(drawn.report, who.nowSec * 1000))] : []
+    return parcelOf("dashboard", dash.text("name"), quoted(drawn.highlights, "dashboard", "card"), drawn.report.text("url"), files, who, zone)
+}
+
+// Worked out with its owner's access, so it never says more than they could see.
+export func canvasParcel(services: ApiServices, orgId: string, canvasId: string, ownerId: string, withPdf: bool, timezone: string) Parcel {
+    canvas := getDomainRecord(services.db, "cost_canvases", orgId, canvasId)
+    if canvas.text("id") == "" || canvas.flag("deleted") { return brokenParcel("The canvas this schedule delivers was deleted.", true) }
+    who := readerFor(services, viewOfOwner(services, orgId, ownerId), ownerId, ["costs:read", "budgets:read", "dashboards:read"], currentUnixSec(services))
+    zone := knownZone(timezone)
+    pages := canvasPagesFor(who, canvas, canvas.get("spec"))
+    files := withPdf ? [enclosed("canvas", canvas.text("name"), canvasPdf(who, canvas, pages, zone))] : []
+    return parcelOf("canvas", canvas.text("name"), quoted(pages.highlights, "canvas", "block"), link(who, "cost-canvases/" + canvasId), files, who, zone)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { makeHttpRequest } from "std/http"
+    import { openSql, sqlExec } from "std/sql"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { wave3_analytics_dashboardsDomain } from "./domains/wave3_analytics_dashboards"
+    import { wave3_costs_coreDomain } from "./domains/wave3_costs_core"
+    import { wave3_finops_allocationDomain } from "./domains/wave3_finops_allocation"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { ApiRouter, makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { emptyPrincipal } from "./types"
+
+    // 20 December 2026.
+    const NOW = 1797777300
+    const SECRET = "a-test-secret-that-is-long-enough-000"
+
+    func run(services: ApiServices, sql: string) void { assertEq(match sqlExec(services.db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+    func setUp() ApiServices {
+        services := ApiServices { db: openSql(":memory:", Json {}), production: true, encryptionKey: generateKey(), sessionSecret: SECRET, adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => NOW }
+        assert(initCoreSchema(services.db) && addOrganization(services, "org", "Org", NOW + 3600))
+        for name in ["owner", "member"] { assert(addUser(services, "user_" + name, name + "@app.test", "") && addMember(services, "org", "user_" + name, name)) }
+        for sql in [
+            "INSERT INTO dashboards (id, organization_id, name, is_default) VALUES ('d', 'org', 'Größe', false)",
+            "INSERT INTO budgets (id, organization_id, name, amount_cents, currency) VALUES ('b', 'org', 'Everything', 10000, 'USD')",
+            "INSERT INTO dashboard_widgets (id, organization_id, dashboard_id, kind, title, config, grid_x) VALUES ('w1', 'org', 'd', 'budget', 'Limit', '{\"version\":1,\"budgetId\":\"b\"}', 1)",
+            "INSERT INTO dashboard_widgets (id, organization_id, dashboard_id, kind, title, config, grid_x) VALUES ('w2', 'org', 'd', 'text', 'Notes', '{\"version\":1,\"markdown\":\"Hi\"}', 0)",
+            "INSERT INTO cost_canvases (id, organization_id, name, spec) VALUES ('c', 'org', 'Month', '{\"version\":1,\"blocks\":[{\"id\":\"a\",\"kind\":\"text\",\"text\":\"Used {{k}}\"},{\"id\":\"k\",\"kind\":\"kpi\",\"title\":\"Used\",\"metric\":{\"type\":\"budget\",\"budgetId\":\"b\"}},{\"id\":\"n\",\"kind\":\"kpi\",\"title\":\"Odd\",\"metric\":{\"type\":\"anomaly_count\",\"days\":7}}]}')"
+        ] { run(services, sql) }
+        return services
+    }
+
+    func routerFor(services: ApiServices) ApiRouter { return makeApiRouter([wave3_analytics_dashboardsDomain(), wave3_costs_coreDomain(), wave3_finops_allocationDomain()], services) }
+
+    func get(router: ApiRouter, who: string, path: string) HttpReply {
+        token := jwtSignHs256(Json { sub: "user_" + who, email: who + "@app.test", exp: NOW + 60 }, SECRET, Json {})
+        return router.handle(makeHttpRequest("GET", "https://app.test/api/org/org" + path, Json { authorization: "Bearer " + token }, ""))
+    }
+
+    [test]
+    func a_hidden_dashboard_cannot_be_downloaded() {
+        services := setUp()
+        router := routerFor(services)
+        open := get(router, "member", "/dashboards/d/pdf")
+        assertEq(open.status(), 200)
+        assertEq(open.headers().text("content-type"), "application/pdf")
+        assertEq(open.headers().text("cache-control"), "private, no-store")
+        run(services, "INSERT INTO object_access_grants (id, organization_id, object_type, object_id, principal_kind, principal_id, level) VALUES ('g', 'org', 'dashboard', 'd', 'org', '', 'none')")
+        assertEq(get(router, "member", "/dashboards/d/pdf").status(), 404)
+        assertEq(get(router, "owner", "/dashboards/d/pdf").status(), 200)
+        assertEq(get(router, "owner", "/dashboards/gone/pdf").status(), 404)
+    }
+
+    [test]
+    func a_schedule_quotes_the_figures_in_the_cards_order() {
+        services := setUp()
+        var who = emptyPrincipal()
+        who.kind = "system"
+        who.orgId = "org"
+        who.permissions = ["costs:read", "budgets:read", "dashboards:read"]
+        ctx := RouteContext { req: makeHttpRequest("GET", "http://app.internal/", Json {}, ""), params: dict<string>(), principal: who, db: services.db, services, bodyJson: Json {}, act: routerFor(services).act }
+        sent := dashboardParcel(ctx, "org", "d", true, "Asia/Tokyo")
+        assertEq(sent.title, "Größe · Dec 20")
+        assertEq(sent.files.length, 1)
+        assertEq(sent.lines.length, 1)
+        assert(sent.lines[0].indexOf("• Everything: ") == 0, sent.lines[0])
+        assertEq(sent.url, "https://app.test/org/org/dashboard/d")
+        assert(dashboardParcel(ctx, "org", "gone", true, "").gone)
+    }
+
+    [test]
+    func a_canvas_shows_somebody_limited_only_what_is_theirs() {
+        services := setUp()
+        spec := getDomainRecord(services.db, "cost_canvases", "org", "c").get("spec")
+        whole := runCanvas(readerFor(services, viewOfOwner(services, "org", ""), "", ["costs:read", "budgets:read"], NOW), "c", "Month", spec, true).rows("blocks")
+        assertEq(whole[0].text("text"), "Used 0%")
+        assertEq(whole[2].get("kpi").encode(), "{\"value\":0,\"unit\":\"count\",\"from\":\"2026-12-13\",\"to\":\"2026-12-20\"}")
+        run(services, "INSERT INTO cost_visibility_scopes (id, organization_id, principal_kind, principal_id, cost_centre_ids, account_ids) VALUES ('s', 'org', 'member', 'user_member', '[]', '[\"a1\"]')")
+        limited := runCanvas(readerFor(services, viewOfOwner(services, "org", "user_member"), "user_member", ["costs:read", "budgets:read"], NOW), "c", "Month", spec, true).rows("blocks")
+        assertEq(limited[1].text("error"), "This budget was deleted or is not visible to you.")
+        assert(!limited[2].get("kpi").get("value").present())
+        without := runCanvas(readerFor(services, viewOfOwner(services, "org", ""), "", ["costs:read"], NOW), "c", "Month", spec, true).rows("blocks")
+        assertEq(without[1].text("error"), "Your role cannot see budgets (budgets:read).")
+    }
+}

@@ -1,0 +1,1475 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, contains, startsWith, toUpper, stripPrefix } from "std/str"
+import { floor, round, max, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, sorted, slice, concat, compareText } from "std/collections"
+import {
+    pathEncode,
+    externalIdOf,
+    reportUnreadListPart,
+    withDetailMetricsCapability,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { koyebRequest, koyebListAll, pageRows } from "./api"
+import {
+    parseNumVal,
+    strVal,
+    mapOrganization,
+    mapProject,
+    mapApp,
+    mapService,
+    mapDeployment,
+    mapInstance,
+    mapSecret,
+    mapDomain,
+    mapVolume,
+    mapSnapshot
+} from "./mappers"
+import {
+    enrichQuotasKey,
+    enrichInvoiceKey,
+    enrichRolesKey,
+    renderKoyebDetail,
+    renderKoyebSidebarItem
+} from "./render"
+import { fetchKoyebLogs } from "./logs"
+import { defaultMetricsWindowMs, fetchKoyebMetrics } from "./metrics"
+import { invoiceRows } from "./cost_data"
+
+func ttlMs() number { return 60000 }
+func deploymentsPerService() number { return 10 }
+func maxDeploymentServices() number { return 1000 }
+
+func regionFlag(regionId: string) string {
+    if regionId == "fra" { return "🇩🇪" }
+    if regionId == "par" { return "🇫🇷" }
+    if regionId == "was" || regionId == "sfo" { return "🇺🇸" }
+    if regionId == "sin" { return "🇸🇬" }
+    if regionId == "tyo" { return "🇯🇵" }
+    return ""
+}
+
+// Koyeb's memory strings ("512MB", "2GB") in MB.
+export func memoryMb(raw: string) number {
+    matches := findMatches("^([\\d.]+)\\s*(MB|GB)$", "i", trim(raw)).list()
+    if matches.length == 0 { return 0 }
+    caps := matches[0].list()
+    if caps.length < 3 { return 0 }
+    val := parseNumber(caps[1].asText())
+    if !finite(val) { return 0 }
+    mult := toUpper(caps[2].asText()) == "GB" ? 1024 : 1
+    return round(val * mult)
+}
+
+// Postgres URL from a database service's latest deployment and its revealed role password.
+export func connectionUrl(deployment: Json, roleName: string, rolePassword: string) string {
+    if roleName == "" || rolePassword == "" { return "" }
+    info := deployment.get("database_info").get("neon_postgres")
+    host := info.text("server_host")
+    if host == "" { return "" }
+    dbs := deployment.get("definition").get("database").get("neon_postgres").rows("databases")
+    db := dbs.length > 0 && dbs[0].text("name") != "" ? dbs[0].text("name") : "koyebdb"
+    portVal := parseNumVal(info.get("server_port"))
+    port := portVal.kind() == "number" && portVal.asNum() > 0 ? ":" + portVal.asNum() : ""
+    return "postgres://" + encodeUrlComponent(roleName) + ":" + encodeUrlComponent(rolePassword) + "@" + host + port + "/" + encodeUrlComponent(db) + "?sslmode=require"
+}
+
+// Quota pairs as QuotaUsage, skipping any the plan leaves unlimited (limit 0 or absent).
+export func quotasFrom(u: Json) Json[] {
+    var out: Json[] = []
+    if u.kind() != "object" { return out }
+    addQuota := (id: string, name: string, usedRaw: Json, limitRaw: Json, unit: string, region: string) => {
+        limVal := parseNumVal(limitRaw)
+        if limVal.kind() == "number" && limVal.asNum() > 0 {
+            usedVal := parseNumVal(usedRaw)
+            usedNum := usedVal.kind() == "number" ? usedVal.asNum() : 0
+            var item = Json {
+                id,
+                service: "Koyeb",
+                name,
+                used: usedNum,
+                limit: limVal.asNum(),
+                adjustable: true
+            }
+            if unit != "" { item = item.set("unit", jsonValue(unit)) }
+            if region != "" { item = item.set("region", jsonValue(region)) }
+            out.push(item)
+        }
+    }
+    addQuota("apps", "Apps", u.get("apps_used"), u.get("apps_limit"), "", "")
+    addQuota("services", "Services", u.get("services_used"), u.get("services_limit"), "", "")
+    addQuota("memory", "Memory", u.get("memory_mb_used"), u.get("memory_mb_limit"), "MB", "")
+    addQuota("custom-domains", "Custom domains", u.get("custom_domains_used"), u.get("custom_domains_limit"), "", "")
+    addQuota("koyeb-domains", "Koyeb domains", u.get("koyeb_lb_domains_used"), u.get("koyeb_lb_domains_limit"), "", "")
+    addQuota("proxy-ports", "TCP proxy ports", u.get("proxy_ports_used"), u.get("proxy_ports_limit"), "", "")
+    for instQ in u.rows("instances_by_type") {
+        tName := instQ.text("instance_type")
+        addQuota("instances/" + tName, tName + " instances", instQ.get("used"), instQ.get("limit"), "", "")
+    }
+    for volQ in u.rows("persistent_volumes_by_region") {
+        reg := volQ.text("region")
+        addQuota("volumes/" + reg, "Volume storage in " + reg, volQ.get("total_size_gb_used"), volQ.get("total_size_gb_limit"), "GB", reg)
+    }
+    for snapQ in u.rows("instance_snapshots_by_type") {
+        sType := snapQ.text("type")
+        addQuota("snapshots/" + sType, sType + " instance snapshots", snapQ.get("used"), snapQ.get("limit"), "", "")
+    }
+    return out
+}
+
+func stripGithubPrefix(repo: string) string {
+    if startsWith(repo, "https://github.com/") { return stripPrefix(repo, "https://github.com/") }
+    if startsWith(repo, "http://github.com/") { return stripPrefix(repo, "http://github.com/") }
+    return repo
+}
+
+// A service definition from the create form. Returns Json { ok, definition, error }.
+export func buildDefinition(fields: Json) Json {
+    name := strVal(fields.get("name"))
+    if name == "" {
+        return Json { ok: false, error: "Koyeb plugin: enter a name" }
+    }
+    svcType := strVal(fields.get("type"))
+    if svcType == "" { svcType = "WEB" }
+    if svcType == "DATABASE" {
+        owner := strVal(fields.get("dbOwner"))
+        if owner == "" { owner = "koyeb-adm" }
+        region := strVal(fields.get("dbRegion"))
+        if region == "" {
+            return Json { ok: false, error: "Koyeb plugin: choose a database region" }
+        }
+        pgVerVal := parseNumVal(fields.get("pgVersion"))
+        pgVer := pgVerVal.kind() == "number" ? pgVerVal.asNum() : 17
+        dbInstType := strVal(fields.get("dbInstanceType"))
+        if dbInstType == "" { dbInstType = "free" }
+        dbName := strVal(fields.get("dbName"))
+        if dbName == "" { dbName = "koyebdb" }
+        return Json {
+            ok: true,
+            definition: Json {
+                name,
+                "type": svcType,
+                database: Json {
+                    neon_postgres: Json {
+                        pg_version: pgVer,
+                        region,
+                        instance_type: dbInstType,
+                        roles: [Json { name: owner }],
+                        databases: [Json { name: dbName, owner }]
+                    }
+                }
+            }
+        }
+    }
+
+    region := strVal(fields.get("region"))
+    if region == "" {
+        return Json { ok: false, error: "Koyeb plugin: choose a region" }
+    }
+    instType := strVal(fields.get("instanceType"))
+    if instType == "" { instType = "nano" }
+    minVal := parseNumVal(fields.get("minScale"))
+    minNum := minVal.kind() == "number" ? minVal.asNum() : 1
+    maxVal := parseNumVal(fields.get("maxScale"))
+    maxNum := max(maxVal.kind() == "number" ? maxVal.asNum() : 1, minNum)
+
+    var defObj = Json {
+        name,
+        "type": svcType,
+        regions: [region],
+        instance_types: [Json { "type": instType }],
+        scalings: [Json { min: minNum, max: maxNum }],
+        env: []
+    }
+    if svcType == "WEB" {
+        portVal := parseNumVal(fields.get("port"))
+        portNum := portVal.kind() == "number" && portVal.asNum() > 0 ? portVal.asNum() : 8000
+        defObj = defObj.set("ports", jsonValue([Json { port: portNum, protocol: "http" }]))
+        defObj = defObj.set("routes", jsonValue([Json { port: portNum, path: "/" }]))
+    }
+
+    source := strVal(fields.get("source"))
+    if source == "" { source = "docker" }
+    if source == "git" {
+        repo := strVal(fields.get("repository"))
+        if repo == "" {
+            return Json { ok: false, error: "Koyeb plugin: enter the repository" }
+        }
+        fullRepo := startsWith(repo, "github.com/") ? repo : "github.com/" + stripGithubPrefix(repo)
+        branch := strVal(fields.get("branch"))
+        if branch == "" { branch = "main" }
+        var bp = Json {}
+        if strVal(fields.get("buildCommand")) != "" {
+            bp = bp.set("build_command", jsonValue(strVal(fields.get("buildCommand"))))
+        }
+        if strVal(fields.get("runCommand")) != "" {
+            bp = bp.set("run_command", jsonValue(strVal(fields.get("runCommand"))))
+        }
+        defObj = defObj.set("git", Json {
+            repository: fullRepo,
+            branch,
+            buildpack: bp
+        })
+    } else {
+        image := strVal(fields.get("image"))
+        if image == "" {
+            return Json { ok: false, error: "Koyeb plugin: enter the image" }
+        }
+        var docker = Json { image }
+        if strVal(fields.get("runCommand")) != "" {
+            docker = docker.set("command", jsonValue(strVal(fields.get("runCommand"))))
+        }
+        defObj = defObj.set("docker", docker)
+    }
+    return Json { ok: true, definition: defObj }
+}
+
+// Apply edit-form changes to the live definition; returns Json { ok, changed, definition, error }.
+export func applyServiceEdits(current: Json, fields: Json) Json {
+    var defObj = current.kind() == "object" ? current : Json {}
+    var changed = false
+    hasField := (k: string) => fields.get(k).present() && strVal(fields.get(k)) != ""
+
+    if hasField("instanceType") {
+        instVal := strVal(fields.get("instanceType"))
+        dbObj := defObj.get("database")
+        if dbObj.kind() == "object" && dbObj.get("neon_postgres").kind() == "object" {
+            nextPg := dbObj.get("neon_postgres").set("instance_type", jsonValue(instVal))
+            defObj = defObj.set("database", dbObj.set("neon_postgres", nextPg))
+        } else {
+            defObj = defObj.set("instance_types", jsonValue([Json { "type": instVal }]))
+        }
+        changed = true
+    }
+
+    if hasField("regions") && defObj.get("database").kind() != "object" {
+        var regs: string[] = []
+        for part in split(strVal(fields.get("regions")), ",") {
+            r := trim(part)
+            if r != "" { regs.push(r) }
+        }
+        defObj = defObj.set("regions", jsonValue(regs))
+        changed = true
+    }
+
+    if hasField("minScale") || hasField("maxScale") {
+        scalings := defObj.rows("scalings")
+        cur := scalings.length > 0 ? scalings[0] : Json {}
+        curMin := parseNumVal(cur.get("min"))
+        minNum := hasField("minScale") ?
+            parseNumber(strVal(fields.get("minScale"))) :
+            (curMin.kind() == "number" ? curMin.asNum() : 1)
+        curMax := parseNumVal(cur.get("max"))
+        maxNum := hasField("maxScale") ?
+            parseNumber(strVal(fields.get("maxScale"))) :
+            (curMax.kind() == "number" ? curMax.asNum() : minNum)
+        if maxNum < minNum {
+            return Json { ok: false, error: "Max instances must be at least min instances." }
+        }
+        nextSc := cur.set("min", jsonValue(minNum)).set("max", jsonValue(maxNum))
+        defObj = defObj.set("scalings", jsonValue([nextSc]))
+        changed = true
+    }
+
+    if hasField("image") && defObj.get("docker").kind() == "object" {
+        defObj = defObj.set("docker", defObj.get("docker").set("image", jsonValue(strVal(fields.get("image")))))
+        changed = true
+    }
+
+    if hasField("branch") && defObj.get("git").kind() == "object" {
+        defObj = defObj.set("git", defObj.get("git").set("branch", jsonValue(strVal(fields.get("branch")))))
+        changed = true
+    }
+
+    if fields.get("buildCommand").exists() && defObj.get("git").kind() == "object" {
+        gitObj := defObj.get("git")
+        bp := gitObj.get("buildpack").kind() == "object" ? gitObj.get("buildpack") : Json {}
+        bp = bp.set("build_command", jsonValue(strVal(fields.get("buildCommand"))))
+        defObj = defObj.set("git", gitObj.set("buildpack", bp))
+        changed = true
+    }
+
+    if fields.get("runCommand").exists() {
+        runStr := strVal(fields.get("runCommand"))
+        if defObj.get("git").kind() == "object" {
+            gitObj := defObj.get("git")
+            bp := gitObj.get("buildpack").kind() == "object" ? gitObj.get("buildpack") : Json {}
+            bp = bp.set("run_command", jsonValue(runStr))
+            defObj = defObj.set("git", gitObj.set("buildpack", bp))
+        } else if defObj.get("docker").kind() == "object" {
+            defObj = defObj.set("docker", defObj.get("docker").set("command", jsonValue(runStr)))
+        }
+        changed = true
+    }
+
+    return Json { ok: true, changed, definition: defObj }
+}
+
+// An old deployment's definition, pinned to the commit it built, for a rollback.
+export func pinDefinition(d: Json) Json {
+    defObj := d.get("definition").kind() == "object" ? d.get("definition") : Json {}
+    provSha := d.get("provisioning_info").text("sha")
+    trigSha := d.get("metadata").get("trigger").get("git").text("sha")
+    sha := provSha != "" ? provSha : trigSha
+    if defObj.get("git").kind() == "object" && sha != "" {
+        return defObj.set("git", defObj.get("git").set("sha", jsonValue(sha)))
+    }
+    return defObj
+}
+
+func deploymentWindow(services: Json[]) Json {
+    if services.length <= maxDeploymentServices() {
+        return Json { nowList: services, laterList: [] }
+    }
+    ordered := sorted(services, (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    start := floor(frac * ordered.length)
+    rotated := concat(slice(ordered, start, ordered.length), slice(ordered, 0, start))
+    return Json {
+        nowList: slice(rotated, 0, maxDeploymentServices()),
+        laterList: slice(rotated, maxDeploymentServices(), rotated.length)
+    }
+}
+
+export func createKoyebClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := strVal(credentials.get("apiToken"))
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    var orgCacheAt = 0
+    var orgCacheVal = jsonValue(null)
+    var appsCacheAt = 0
+    var appsCacheVal = jsonValue(null)
+    var catalogCacheAt = 0
+    var catalogCacheVal = jsonValue(null)
+
+    invalidate := () => {
+        appsCacheAt = 0
+        appsCacheVal = jsonValue(null)
+    }
+
+    fetchOrganization := () => {
+        t := now()
+        if orgCacheVal.present() && t - orgCacheAt < ttlMs() {
+            return Json { ok: true, organization: orgCacheVal }
+        }
+        res := koyebRequest(token, caCert, http, "GET", "/v1/account/organization", Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        org := res.get("body").get("organization")
+        orgCacheVal = org
+        orgCacheAt = now()
+        return Json { ok: true, organization: org }
+    }
+
+    fetchApps := () => {
+        t := now()
+        if appsCacheVal.present() && t - appsCacheAt < ttlMs() {
+            return Json { ok: true, items: appsCacheVal }
+        }
+        res := koyebListAll(token, caCert, http, "/v1/apps", "apps", Json {})
+        if !res.flag("ok") { return res }
+        appsCacheVal = res.get("items")
+        appsCacheAt = now()
+        return res
+    }
+
+    fetchCatalog := () => {
+        t := now()
+        if catalogCacheVal.present() && t - catalogCacheAt < 10 * ttlMs() {
+            return catalogCacheVal
+        }
+        regRes := koyebListAll(token, caCert, http, "/v1/catalog/regions", "regions", Json {})
+        instRes := koyebListAll(token, caCert, http, "/v1/catalog/instances", "instances", Json {})
+        cat := Json {
+            regions: regRes.flag("ok") ? regRes.get("items") : jsonValue([]),
+            instances: instRes.flag("ok") ? instRes.get("items") : jsonValue([])
+        }
+        catalogCacheVal = cat
+        catalogCacheAt = now()
+        return cat
+    }
+
+    fetchDeployment := (id: string) => {
+        res := koyebRequest(token, caCert, http, "GET", "/v1/deployments/" + pathEncode(id), Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        return Json { ok: true, deployment: res.get("body").get("deployment") }
+    }
+
+    fetchLatestDeployments := (ids: string[]) => {
+        var out = dict<Json>()
+        var i = 0
+        for i < ids.length {
+            endIdx := i + 50 < ids.length ? i + 50 : ids.length
+            chunk := slice(ids, i, endIdx)
+            res := koyebListAll(token, caCert, http, "/v1/deployments", "deployments", Json { ids: chunk })
+            if !res.flag("ok") {
+                return Json { ok: false, error: res.text("error"), isIncompleteList: res.flag("isIncompleteList") }
+            }
+            for d in res.rows("items") {
+                out.put(d.text("id"), d)
+            }
+            i = i + 50
+        }
+        var asObj = Json {}
+        for k in out.keys() {
+            asObj = asObj.set(k, out.getOr(k, Json {}))
+        }
+        return Json { ok: true, map: asObj }
+    }
+
+    revealSecret := (secretId: string) => {
+        res := koyebRequest(token, caCert, http, "POST", "/v1/secrets/" + pathEncode(secretId) + "/reveal", Json {}, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, value: res.get("body").get("value") }
+    }
+
+    organizationInstance := (accountId: string) => {
+        orgRes := fetchOrganization()
+        if !orgRes.flag("ok") { return orgRes }
+        org := orgRes.get("organization")
+        orgId := org.text("id")
+        var extra = Json {}
+        budgetRes := koyebRequest(token, caCert, http, "GET", "/v1/organizations/" + pathEncode(orgId) + "/budget", Json {}, jsonValue(null))
+        if budgetRes.flag("ok") {
+            amt := parseNumVal(budgetRes.get("body").get("budget").get("amount"))
+            if amt.kind() == "number" {
+                extra = extra.set("budgetCents", amt)
+            }
+        }
+        sumRes := koyebRequest(token, caCert, http, "GET", "/v1/organizations/" + pathEncode(orgId) + "/summary", Json {}, jsonValue(null))
+        if sumRes.flag("ok") {
+            summary := sumRes.get("body").get("summary")
+            if summary.kind() == "object" {
+                appsTot := parseNumVal(summary.get("apps").get("total"))
+                if appsTot.kind() == "number" { extra = extra.set("apps", appsTot) }
+                instTot := parseNumVal(summary.get("instances").get("total"))
+                if instTot.kind() == "number" { extra = extra.set("instances", instTot) }
+                svcsObj := summary.get("services")
+                if svcsObj.kind() == "object" {
+                    var totalSvcs = 0
+                    for sk in svcsObj.keys() {
+                        sNum := parseNumVal(svcsObj.get(sk).get("total"))
+                        if sNum.kind() == "number" { totalSvcs = totalSvcs + sNum.asNum() }
+                    }
+                    extra = extra.set("services", jsonValue(totalSvcs))
+                }
+            }
+        }
+        return Json { ok: true, instance: mapOrganization(org, extra, accountId) }
+    }
+
+    fetchQuotasInternal := () => {
+        orgRes := fetchOrganization()
+        if !orgRes.flag("ok") { return orgRes }
+        org := orgRes.get("organization")
+        res := koyebRequest(token, caCert, http, "GET", "/v1/quotas/organizations/" + pathEncode(org.text("id")) + "/usage", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return Json {
+                    ok: false,
+                    isQuotaAccessError: true,
+                    error: "Koyeb refused the organization's quota usage for this token."
+                }
+            }
+            return res
+        }
+        usage := res.get("body").kind() == "object" ? res.get("body").get("usage") : Json {}
+        return Json { ok: true, quotas: quotasFrom(usage) }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            orgRes := organizationInstance(accountId)
+            if !orgRes.flag("ok") { return orgRes }
+            return Json { ok: true, items: [orgRes.get("instance")] }
+        }
+        if typeId == "project" {
+            res := koyebListAll(token, caCert, http, "/v1/projects", "projects", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapProject(p, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "app" {
+            res := fetchApps()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for a in res.rows("items") { out.push(mapApp(a, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "service" {
+            svcsRes := koyebListAll(token, caCert, http, "/v1/services", "services", Json {})
+            if !svcsRes.flag("ok") { return svcsRes }
+            appsRes := fetchApps()
+            if !appsRes.flag("ok") { return appsRes }
+            svcs := svcsRes.rows("items")
+            var latestIds: string[] = []
+            for s in svcs {
+                lid := s.text("latest_deployment_id")
+                if lid != "" { latestIds.push(lid) }
+            }
+            depRes := fetchLatestDeployments(latestIds)
+            if !depRes.flag("ok") { return depRes }
+            depMap := depRes.get("map")
+            var appById = dict<Json>()
+            for a in appsRes.rows("items") {
+                appById.put(a.text("id"), a)
+            }
+            var out: Json[] = []
+            for s in svcs {
+                appObj := appById.getOr(s.text("app_id"), jsonValue(null))
+                lid := s.text("latest_deployment_id")
+                latestObj := lid != "" ? depMap.get(lid) : jsonValue(null)
+                out.push(mapService(s, appObj, latestObj, accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "deployment" {
+            svcsRes := koyebListAll(token, caCert, http, "/v1/services", "services", Json {})
+            if !svcsRes.flag("ok") { return svcsRes }
+            svcs := svcsRes.rows("items")
+            win := deploymentWindow(svcs)
+            nowList := win.rows("nowList")
+            laterList := win.rows("laterList")
+            var tracked = true
+            if laterList.length > 0 {
+                var parentIds: string[] = []
+                for s in laterList {
+                    parentIds.push(accountId + ":service:" + s.text("id"))
+                }
+                tracked = reportUnreadListPart(Json { parentResourceIds: parentIds })
+            }
+            targetList := tracked ? nowList : svcs
+            var out: Json[] = []
+            for s in targetList {
+                path := "/v1/deployments"
+                res := koyebRequest(token, caCert, http, "GET", path, Json {
+                    service_id: s.text("id"),
+                    limit: "" + deploymentsPerService()
+                }, jsonValue(null))
+                if !res.flag("ok") { return res }
+                rowsRes := pageRows(res.get("body"), "deployments", path)
+                if !rowsRes.flag("ok") { return rowsRes }
+                activeId := s.text("active_deployment_id")
+                for d in rowsRes.rows("rows") {
+                    out.push(mapDeployment(d, activeId, accountId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "instance" {
+            res := koyebListAll(token, caCert, http, "/v1/instances", "instances", Json {
+                statuses: ["ALLOCATING", "STARTING", "HEALTHY", "UNHEALTHY", "SLEEPING"]
+            })
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for inst in res.rows("items") { out.push(mapInstance(inst, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "secret" {
+            res := koyebListAll(token, caCert, http, "/v1/secrets", "secrets", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSecret(s, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "domain" {
+            domRes := koyebListAll(token, caCert, http, "/v1/domains", "domains", Json {})
+            if !domRes.flag("ok") { return domRes }
+            appsRes := fetchApps()
+            if !appsRes.flag("ok") && appsRes.flag("isIncompleteList") {
+                return appsRes
+            }
+            var appNames = dict<string>()
+            if appsRes.flag("ok") {
+                for a in appsRes.rows("items") {
+                    appNames.put(a.text("id"), a.text("name"))
+                }
+            }
+            var out: Json[] = []
+            for d in domRes.rows("items") { out.push(mapDomain(d, appNames, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "volume" {
+            res := koyebListAll(token, caCert, http, "/v1/volumes", "volumes", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for v in res.rows("items") { out.push(mapVolume(v, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "snapshot" {
+            res := koyebListAll(token, caCert, http, "/v1/snapshots", "snapshots", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSnapshot(s, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Koyeb plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "app" {
+            res := koyebRequest(token, caCert, http, "GET", "/v1/apps/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapApp(res.get("body").get("app"), accountId) }
+        }
+        if typeId == "service" {
+            res := koyebRequest(token, caCert, http, "GET", "/v1/services/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            s := res.get("body").get("service")
+            appRes := koyebRequest(token, caCert, http, "GET", "/v1/apps/" + pathEncode(s.text("app_id")), Json {}, jsonValue(null))
+            appObj := appRes.flag("ok") ? appRes.get("body").get("app") : jsonValue(null)
+            lid := s.text("latest_deployment_id")
+            var latestObj = jsonValue(null)
+            if lid != "" {
+                depRes := fetchDeployment(lid)
+                if depRes.flag("ok") { latestObj = depRes.get("deployment") }
+            }
+            return Json { ok: true, item: mapService(s, appObj, latestObj, accountId) }
+        }
+        if typeId == "deployment" {
+            depRes := fetchDeployment(id)
+            if !depRes.flag("ok") { return depRes }
+            d := depRes.get("deployment")
+            sid := d.text("service_id")
+            var activeId = ""
+            if sid != "" {
+                sRes := koyebRequest(token, caCert, http, "GET", "/v1/services/" + pathEncode(sid), Json {}, jsonValue(null))
+                if sRes.flag("ok") {
+                    activeId = sRes.get("body").get("service").text("active_deployment_id")
+                }
+            }
+            return Json { ok: true, item: mapDeployment(d, activeId, accountId) }
+        }
+        if typeId == "instance" {
+            res := koyebRequest(token, caCert, http, "GET", "/v1/instances/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapInstance(res.get("body").get("instance"), accountId) }
+        }
+        if typeId == "secret" {
+            res := koyebRequest(token, caCert, http, "GET", "/v1/secrets/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapSecret(res.get("body").get("secret"), accountId) }
+        }
+        if typeId == "volume" {
+            res := koyebRequest(token, caCert, http, "GET", "/v1/volumes/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapVolume(res.get("body").get("volume"), accountId) }
+        }
+        if typeId == "project" {
+            res := koyebRequest(token, caCert, http, "GET", "/v1/projects/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapProject(res.get("body").get("project"), accountId) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId || item.text("externalId") == id {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Koyeb plugin: " + typeId + " " + id + " not found" }
+    }
+
+    pickers := () => {
+        cat := fetchCatalog()
+        rawRegions := cat.rows("regions")
+        rawInstances := cat.rows("instances")
+        toRegion := (r: Json) => {
+            rid := r.text("id")
+            var obj = Json {
+                id: rid,
+                label: r.text("name"),
+                location: toUpper(rid)
+            }
+            fl := regionFlag(rid)
+            if fl != "" { obj = obj.set("flag", jsonValue(fl)) }
+            return obj
+        }
+        var regions: Json[] = []
+        var dbRegions: Json[] = []
+        for r in rawRegions {
+            if r.text("status") != "AVAILABLE" || r.text("scope") == "continental" { continue }
+            var hasDb = false
+            var hasCompute = false
+            for instKind in r.rows("instances") {
+                k := instKind.asText()
+                if k == "database-compute" { hasDb = true }
+                if k != "database-compute" && k != "database-storage" { hasCompute = true }
+            }
+            if hasCompute { regions.push(toRegion(r)) }
+            if hasDb { dbRegions.push(toRegion(r)) }
+        }
+        var sizes: Json[] = []
+        for inst in rawInstances {
+            if inst.text("status") != "AVAILABLE" { continue }
+            var supportsRuntime = false
+            for st in inst.rows("service_types") {
+                if st.asText() == "web" || st.asText() == "worker" { supportsRuntime = true }
+            }
+            if !supportsRuntime { continue }
+            vcpuVal := parseNumVal(inst.get("vcpu_shares"))
+            vcpuFallback := parseNumVal(inst.get("vcpu"))
+            vcpus := vcpuVal.kind() == "number" ? vcpuVal.asNum() : (vcpuFallback.kind() == "number" ? vcpuFallback.asNum() : 0)
+            var sObj = Json {
+                id: inst.text("id"),
+                label: inst.text("display_name") != "" ? inst.text("display_name") : inst.text("id"),
+                vcpus,
+                memoryMb: memoryMb(inst.text("memory")),
+                category: inst.text("type") != "" ? inst.text("type") : "standard"
+            }
+            pm := parseNumVal(inst.get("price_monthly"))
+            if pm.kind() == "number" { sObj = sObj.set("priceMonthly", pm) }
+            if inst.rows("regions").length > 0 {
+                sObj = sObj.set("availableFor", inst.get("regions"))
+            }
+            sizes.push(sObj)
+        }
+        return Json { regions, sizes, dbRegions }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        id := externalIdOf(resourceId)
+        v := decodePromptArgs(cmdArgs)
+
+        if typeId == "service" && command == "scale" {
+            nVal := parseNumVal(v.get("instances"))
+            if nVal.kind() != "number" || nVal.asNum() < 0 || floor(nVal.asNum()) != nVal.asNum() {
+                return ClientReply.Err("Enter a whole number of instances.", 0)
+            }
+            res := koyebRequest(token, caCert, http, "PUT", "/v1/services/" + pathEncode(id) + "/scale", Json {}, Json {
+                scalings: [Json { instances: nVal.asNum() }]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" && command == "snapshot" {
+            res := koyebRequest(token, caCert, http, "POST", "/v1/snapshots", Json {}, Json {
+                parent_volume_id: id,
+                name: strVal(v.get("name"))
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Koyeb plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "secret" && outputKey == "value" {
+                rev := revealSecret(id)
+                if !rev.flag("ok") { return ClientReply.Err(rev.text("error"), rev.num("status")) }
+                val := rev.get("value")
+                if val.kind() == "string" { return ClientReply.Ok(jsonValue(val.asText())) }
+                if !val.present() || val.kind() == "null" { return ClientReply.Ok(jsonValue("")) }
+                return ClientReply.Ok(jsonValue(val.encode()))
+            }
+
+            if typeId == "service" && outputKey == "connectionString" {
+                sRes := koyebRequest(token, caCert, http, "GET", "/v1/services/" + pathEncode(id), Json {}, jsonValue(null))
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                s := sRes.get("body").get("service")
+                lid := s.text("latest_deployment_id")
+                if s.text("type") != "DATABASE" || lid == "" { return ClientReply.Ok(jsonValue("")) }
+                depRes := fetchDeployment(lid)
+                if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), depRes.num("status")) }
+                d := depRes.get("deployment")
+                roles := d.get("database_info").get("neon_postgres").rows("roles")
+                if roles.length == 0 { return ClientReply.Ok(jsonValue("")) }
+                roleName := roles[0].text("name")
+                roleSecretId := roles[0].text("secret_id")
+                if roleName == "" || roleSecretId == "" { return ClientReply.Ok(jsonValue("")) }
+                rev := revealSecret(roleSecretId)
+                if !rev.flag("ok") { return ClientReply.Err(rev.text("error"), rev.num("status")) }
+                val := rev.get("value")
+                var password = ""
+                if val.kind() == "string" {
+                    password = val.asText()
+                } else if val.kind() == "object" && val.get("password").kind() == "string" {
+                    password = val.text("password")
+                }
+                return ClientReply.Ok(jsonValue(connectionUrl(d, roleName, password)))
+            }
+
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fieldVal := item.get("fields").get(outputKey)
+            return ClientReply.Ok(jsonValue(fieldVal.present() ? fieldVal.asText() : ""))
+        },
+        enrichDetail: (resource: Json) => {
+            rt := resource.text("resourceTypeId")
+            var fields = resource.get("fields")
+            if rt == "organization" {
+                qRes := fetchQuotasInternal()
+                if qRes.flag("ok") && qRes.rows("quotas").length > 0 {
+                    fields = fields.set(enrichQuotasKey(), jsonValue(qRes.get("quotas").encode()))
+                }
+                invRes := koyebRequest(token, caCert, http, "GET", "/v1/billing/next_invoice", Json {}, jsonValue(null))
+                if invRes.flag("ok") && invRes.get("body").kind() == "object" {
+                    var lines: Json[] = []
+                    for l in invRes.get("body").rows("lines") {
+                        centsVal := parseNumVal(l.get("amount_excluding_tax"))
+                        if centsVal.kind() != "number" || centsVal.asNum() == 0 { continue }
+                        lbl := l.text("plan_nickname") != "" ? l.text("plan_nickname") : "Koyeb"
+                        var row = Json { label: lbl, amount: centsVal.asNum() / 100 }
+                        if l.get("quantity").kind() == "number" {
+                            row = row.set("quantity", l.get("quantity"))
+                        }
+                        lines.push(row)
+                    }
+                    if lines.length > 0 {
+                        fields = fields.set(enrichInvoiceKey(), jsonValue(jsonValue(lines).encode()))
+                    }
+                }
+                return ClientReply.Ok(resource.set("fields", fields))
+            }
+            if rt == "service" && fields.text("type") == "DATABASE" {
+                latest := fields.text("latestDeploymentId")
+                if latest != "" {
+                    depRes := fetchDeployment(latest)
+                    if depRes.flag("ok") {
+                        var roles: string[] = []
+                        for r in depRes.get("deployment").get("database_info").get("neon_postgres").rows("roles") {
+                            rn := r.text("name")
+                            if rn != "" { roles.push(rn) }
+                        }
+                        if roles.length > 0 {
+                            fields = fields.set(enrichRolesKey(), jsonValue(jsonValue(roles).encode()))
+                        }
+                    }
+                }
+                return ClientReply.Ok(resource.set("fields", fields))
+            }
+            return ClientReply.Ok(resource)
+        },
+        renderDetail: (resource: Json) => {
+            schema := renderKoyebDetail(resource, resourceTypes)
+            return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+        },
+        renderSidebarItem: (resource: Json) => renderKoyebSidebarItem(resource),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+
+            if typeId == "project" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "app" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            description: "Also the start of the app's koyeb.app domain."
+                        }
+                    ]
+                })
+            }
+            if typeId == "service" {
+                fromApp := contains(parentId, ":app:")
+                var apps: Json[] = []
+                if !fromApp {
+                    aRes := fetchApps()
+                    if aRes.flag("ok") { apps = aRes.rows("items") }
+                }
+                p := pickers()
+                runtime := Json { fieldKey: "type", fieldValuesNot: ["DATABASE"] }
+                var fields: Json[] = []
+                if !fromApp {
+                    var appOpts: Json[] = []
+                    for a in apps {
+                        appOpts.push(Json { id: a.text("id"), label: a.text("name") })
+                    }
+                    var appField = Json {
+                        key: "appId",
+                        label: "App",
+                        kind: "select",
+                        required: true,
+                        options: appOpts
+                    }
+                    if apps.length > 0 {
+                        appField = appField.set("defaultValue", jsonValue(apps[0].text("id")))
+                    }
+                    fields.push(appField)
+                }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+                fields.push(Json {
+                    key: "type",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "WEB",
+                    options: [
+                        Json { id: "WEB", label: "Web service" },
+                        Json { id: "WORKER", label: "Worker" },
+                        Json { id: "DATABASE", label: "Postgres database" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "source",
+                    label: "Source",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "docker",
+                    options: [
+                        Json { id: "docker", label: "Docker image" },
+                        Json { id: "git", label: "GitHub repository" }
+                    ],
+                    showWhen: runtime
+                })
+                fields.push(Json {
+                    key: "image",
+                    label: "Image",
+                    kind: "text",
+                    required: false,
+                    placeholder: "docker.io/koyeb/demo:latest",
+                    showWhen: Json { fieldKey: "source", fieldValue: "docker" }
+                })
+                fields.push(Json {
+                    key: "repository",
+                    label: "Repository",
+                    kind: "text",
+                    required: false,
+                    placeholder: "github.com/acme/api",
+                    description: "A repository the Koyeb GitHub app can read.",
+                    showWhen: Json { fieldKey: "source", fieldValue: "git" }
+                })
+                fields.push(Json {
+                    key: "branch",
+                    label: "Branch",
+                    kind: "text",
+                    required: false,
+                    placeholder: "main",
+                    showWhen: Json { fieldKey: "source", fieldValue: "git" }
+                })
+                fields.push(Json {
+                    key: "buildCommand",
+                    label: "Build Command",
+                    kind: "text",
+                    required: false,
+                    showWhen: Json { fieldKey: "source", fieldValue: "git" }
+                })
+                fields.push(Json {
+                    key: "runCommand",
+                    label: "Run Command",
+                    kind: "text",
+                    required: false,
+                    showWhen: runtime
+                })
+                fields.push(Json {
+                    key: "port",
+                    label: "Port",
+                    kind: "number",
+                    required: false,
+                    defaultValue: "8000",
+                    minValue: 1,
+                    maxValue: 65535,
+                    showWhen: Json { fieldKey: "type", fieldValue: "WEB" }
+                })
+                pRegions := p.rows("regions")
+                var regField = Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: pRegions,
+                    showWhen: runtime
+                }
+                if pRegions.length > 0 {
+                    var defReg = pRegions[0].text("id")
+                    for r in pRegions {
+                        if r.text("id") == "fra" { defReg = "fra" }
+                    }
+                    regField = regField.set("defaultValue", jsonValue(defReg))
+                }
+                fields.push(regField)
+                fields.push(Json {
+                    key: "instanceType",
+                    label: "Instance Type",
+                    kind: "size-picker",
+                    required: true,
+                    defaultValue: "nano",
+                    sizes: p.rows("sizes"),
+                    filterByFieldKey: "region",
+                    showWhen: runtime
+                })
+                fields.push(Json {
+                    key: "minScale",
+                    label: "Min Instances",
+                    kind: "number",
+                    required: false,
+                    defaultValue: "1",
+                    minValue: 0,
+                    showWhen: runtime
+                })
+                fields.push(Json {
+                    key: "maxScale",
+                    label: "Max Instances",
+                    kind: "number",
+                    required: false,
+                    defaultValue: "1",
+                    minValue: 1,
+                    showWhen: runtime
+                })
+                pDbRegions := p.rows("dbRegions")
+                var dbRegField = Json {
+                    key: "dbRegion",
+                    label: "Database Region",
+                    kind: "region-picker",
+                    required: false,
+                    regions: pDbRegions,
+                    showWhen: Json { fieldKey: "type", fieldValue: "DATABASE" }
+                }
+                if pDbRegions.length > 0 {
+                    dbRegField = dbRegField.set("defaultValue", jsonValue(pDbRegions[0].text("id")))
+                }
+                fields.push(dbRegField)
+                fields.push(Json {
+                    key: "dbInstanceType",
+                    label: "Database Size",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "free",
+                    options: [
+                        Json { id: "free", label: "Free (0.25 vCPU, 1 GB, 5 compute hours a month)" },
+                        Json { id: "small", label: "Small (0.25 vCPU, 1 GB)" },
+                        Json { id: "medium", label: "Medium (0.5 vCPU, 2 GB)" },
+                        Json { id: "large", label: "Large (1 vCPU, 4 GB)" },
+                        Json { id: "xlarge", label: "XLarge (2 vCPU, 8 GB)" },
+                        Json { id: "2xlarge", label: "2XLarge (4 vCPU, 16 GB)" },
+                        Json { id: "3xlarge", label: "3XLarge (8 vCPU, 32 GB)" }
+                    ],
+                    showWhen: Json { fieldKey: "type", fieldValue: "DATABASE" }
+                })
+                fields.push(Json {
+                    key: "pgVersion",
+                    label: "Postgres Version",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "17",
+                    options: [
+                        Json { id: "17", label: "17" },
+                        Json { id: "16", label: "16" },
+                        Json { id: "15", label: "15" },
+                        Json { id: "14", label: "14" }
+                    ],
+                    showWhen: Json { fieldKey: "type", fieldValue: "DATABASE" }
+                })
+                fields.push(Json {
+                    key: "dbName",
+                    label: "Database Name",
+                    kind: "text",
+                    required: false,
+                    defaultValue: "koyebdb",
+                    showWhen: Json { fieldKey: "type", fieldValue: "DATABASE" }
+                })
+                fields.push(Json {
+                    key: "dbOwner",
+                    label: "Owner Role",
+                    kind: "text",
+                    required: false,
+                    defaultValue: "koyeb-adm",
+                    showWhen: Json { fieldKey: "type", fieldValue: "DATABASE" }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "secret" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "DATABASE_PASSWORD" },
+                        Json { key: "value", label: "Value", kind: "password", required: true }
+                    ]
+                })
+            }
+            if typeId == "domain" {
+                aRes := fetchApps()
+                apps := aRes.flag("ok") ? aRes.rows("items") : []
+                var appOpts: Json[] = []
+                for a in apps {
+                    appOpts.push(Json { id: a.text("id"), label: a.text("name") })
+                }
+                var appField = Json {
+                    key: "appId",
+                    label: "App",
+                    kind: "select",
+                    required: true,
+                    options: appOpts
+                }
+                if apps.length > 0 {
+                    appField = appField.set("defaultValue", jsonValue(apps[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Domain", kind: "text", required: true, placeholder: "api.example.com" },
+                        appField
+                    ]
+                })
+            }
+            if typeId == "volume" {
+                cat := fetchCatalog()
+                var vr: Json[] = []
+                for r in cat.rows("regions") {
+                    if r.flag("volumes_enabled") && r.text("status") == "AVAILABLE" {
+                        rid := r.text("id")
+                        var rObj = Json { id: rid, label: r.text("name"), location: toUpper(rid) }
+                        fl := regionFlag(rid)
+                        if fl != "" { rObj = rObj.set("flag", jsonValue(fl)) }
+                        vr.push(rObj)
+                    }
+                }
+                var regField = Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: vr
+                }
+                if vr.length > 0 {
+                    regField = regField.set("defaultValue", jsonValue(vr[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        regField,
+                        Json { key: "sizeGb", label: "Size (GB)", kind: "number", required: true, defaultValue: "10", minValue: 1 }
+                    ]
+                })
+            }
+            return ClientReply.Err("Koyeb plugin: cannot create \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+
+            if typeId == "project" {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/projects", Json {}, Json {
+                    name: strVal(fields.get("name")),
+                    description: strVal(fields.get("description"))
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProject(res.get("body").get("project"), accountId))
+            }
+            if typeId == "app" {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/apps", Json {}, Json {
+                    name: strVal(fields.get("name"))
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+                return ClientReply.Ok(mapApp(res.get("body").get("app"), accountId))
+            }
+            if typeId == "service" {
+                appId := contains(parentId, ":app:") ? externalIdOf(parentId) : strVal(fields.get("appId"))
+                if appId == "" { return ClientReply.Err("Koyeb plugin: choose an app", 0) }
+                defRes := buildDefinition(fields)
+                if !defRes.flag("ok") { return ClientReply.Err(defRes.text("error"), 0) }
+                res := koyebRequest(token, caCert, http, "POST", "/v1/services", Json {}, Json {
+                    app_id: appId,
+                    definition: defRes.get("definition")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                svc := res.get("body").get("service")
+                fullRes := getResourceInternal("service", accountId + ":service:" + svc.text("id"), accountId)
+                if fullRes.flag("ok") { return ClientReply.Ok(fullRes.get("item")) }
+                return ClientReply.Ok(mapService(svc, jsonValue(null), jsonValue(null), accountId))
+            }
+            if typeId == "secret" {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/secrets", Json {}, Json {
+                    name: strVal(fields.get("name")),
+                    "type": "SIMPLE",
+                    value: fields.text("value")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSecret(res.get("body").get("secret"), accountId))
+            }
+            if typeId == "domain" {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/domains", Json {}, Json {
+                    name: strVal(fields.get("name")),
+                    "type": "CUSTOM",
+                    app_id: strVal(fields.get("appId"))
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                aRes := fetchApps()
+                var appNames = dict<string>()
+                if aRes.flag("ok") {
+                    for a in aRes.rows("items") { appNames.put(a.text("id"), a.text("name")) }
+                }
+                return ClientReply.Ok(mapDomain(res.get("body").get("domain"), appNames, accountId))
+            }
+            if typeId == "volume" {
+                szVal := parseNumVal(fields.get("sizeGb"))
+                szNum := szVal.kind() == "number" && szVal.asNum() > 0 ? szVal.asNum() : 10
+                res := koyebRequest(token, caCert, http, "POST", "/v1/volumes", Json {}, Json {
+                    name: strVal(fields.get("name")),
+                    region: strVal(fields.get("region")),
+                    max_size: szNum,
+                    volume_type: "PERSISTENT_VOLUME_BACKING_STORE_LOCAL_BLK"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVolume(res.get("body").get("volume"), accountId))
+            }
+            return ClientReply.Err("Koyeb plugin: cannot create \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "organization" {
+                if fields.get("spendingAlert").exists() {
+                    orgRes := fetchOrganization()
+                    if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                    org := orgRes.get("organization")
+                    path := "/v1/organizations/" + pathEncode(org.text("id")) + "/budget"
+                    dollars := strVal(fields.get("spendingAlert"))
+                    dNum := parseNumber(dollars)
+                    if dollars == "" || (finite(dNum) && dNum == 0) {
+                        delRes := koyebRequest(token, caCert, http, "DELETE", path, Json {}, jsonValue(null))
+                        if !delRes.flag("ok") && delRes.num("status") != 404 {
+                            return ClientReply.Err(delRes.text("error"), delRes.num("status"))
+                        }
+                    } else {
+                        if !finite(dNum) || dNum < 5 {
+                            return ClientReply.Err("Koyeb spending alerts start at $5.", 0)
+                        }
+                        body := Json { amount: "" + round(dNum * 100) }
+                        putRes := koyebRequest(token, caCert, http, "PUT", path, Json {}, body)
+                        if !putRes.flag("ok") {
+                            if putRes.num("status") != 404 { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                            postRes := koyebRequest(token, caCert, http, "POST", path, Json {}, body)
+                            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                        }
+                    }
+                }
+                orgInstRes := organizationInstance(accountId)
+                if !orgInstRes.flag("ok") { return ClientReply.Err(orgInstRes.text("error"), orgInstRes.num("status")) }
+                return ClientReply.Ok(orgInstRes.get("instance"))
+            }
+            if typeId == "project" {
+                var body = Json {}
+                var masks: string[] = []
+                if strVal(fields.get("name")) != "" {
+                    body = body.set("name", jsonValue(strVal(fields.get("name"))))
+                    masks.push("name")
+                }
+                if fields.get("description").exists() {
+                    body = body.set("description", jsonValue(strVal(fields.get("description"))))
+                    masks.push("description")
+                }
+                if masks.length > 0 {
+                    pRes := koyebRequest(token, caCert, http, "PATCH", "/v1/projects/" + pathEncode(id), Json { update_mask: join(masks, ",") }, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+            if typeId == "app" {
+                if strVal(fields.get("name")) != "" {
+                    pRes := koyebRequest(token, caCert, http, "PATCH", "/v1/apps/" + pathEncode(id), Json { update_mask: "name" }, Json { name: strVal(fields.get("name")) })
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    invalidate()
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+            if typeId == "service" {
+                sRes := koyebRequest(token, caCert, http, "GET", "/v1/services/" + pathEncode(id), Json {}, jsonValue(null))
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                s := sRes.get("body").get("service")
+                lid := s.text("latest_deployment_id")
+                if lid == "" {
+                    return ClientReply.Err("Koyeb plugin: the service has no deployment to update", 0)
+                }
+                depRes := fetchDeployment(lid)
+                if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), depRes.num("status")) }
+                curDef := depRes.get("deployment").get("definition")
+                editRes := applyServiceEdits(curDef, fields)
+                if !editRes.flag("ok") { return ClientReply.Err(editRes.text("error"), 0) }
+                if editRes.flag("changed") {
+                    patchRes := koyebRequest(token, caCert, http, "PATCH", "/v1/services/" + pathEncode(id), Json {}, Json {
+                        definition: editRes.get("definition")
+                    })
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+            if typeId == "secret" {
+                if fields.text("value") != "" {
+                    pRes := koyebRequest(token, caCert, http, "PATCH", "/v1/secrets/" + pathEncode(id), Json { update_mask: "value" }, Json { value: fields.text("value") })
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+            if typeId == "volume" {
+                var body = Json {}
+                if strVal(fields.get("name")) != "" {
+                    body = body.set("name", jsonValue(strVal(fields.get("name"))))
+                }
+                if strVal(fields.get("sizeGb")) != "" {
+                    sz := parseNumVal(fields.get("sizeGb"))
+                    if sz.kind() == "number" { body = body.set("max_size", sz) }
+                }
+                if body.keys().length > 0 {
+                    pRes := koyebRequest(token, caCert, http, "POST", "/v1/volumes/" + pathEncode(id), Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+            return ClientReply.Err("Koyeb plugin: cannot update \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+            var basePath = ""
+            if typeId == "project" { basePath = "/v1/projects/" }
+            else if typeId == "app" { basePath = "/v1/apps/" }
+            else if typeId == "service" { basePath = "/v1/services/" }
+            else if typeId == "secret" { basePath = "/v1/secrets/" }
+            else if typeId == "domain" { basePath = "/v1/domains/" }
+            else if typeId == "volume" { basePath = "/v1/volumes/" }
+            else if typeId == "snapshot" { basePath = "/v1/snapshots/" }
+            if basePath == "" {
+                return ClientReply.Err("Koyeb plugin: cannot delete \"" + typeId + "\"", 0)
+            }
+            res := koyebRequest(token, caCert, http, "DELETE", basePath + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : (resource.text("resourceId") != "" ? resource.text("resourceId") : resource.text("externalId"))
+            id := externalIdOf(resourceId)
+
+            if (typeId == "app" || typeId == "service") && (actionId == "pause" || actionId == "resume") {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/" + typeId + "s/" + pathEncode(id) + "/" + actionId, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+                return ClientReply.Void
+            }
+            if typeId == "service" && (actionId == "redeploy" || actionId == "redeploy-no-cache") {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/services/" + pathEncode(id) + "/redeploy", Json {}, Json {
+                    use_cache: actionId == "redeploy"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "deployment" && actionId == "cancel" {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/deployments/" + pathEncode(id) + "/cancel", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "deployment" && actionId == "rollback" {
+                depRes := fetchDeployment(id)
+                if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), depRes.num("status")) }
+                d := depRes.get("deployment")
+                sid := d.text("service_id")
+                if sid == "" || d.get("definition").kind() != "object" {
+                    return ClientReply.Err("Koyeb plugin: this deployment has no definition to redeploy", 0)
+                }
+                patchRes := koyebRequest(token, caCert, http, "PATCH", "/v1/services/" + pathEncode(sid), Json {}, Json {
+                    definition: pinDefinition(d)
+                })
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "domain" && actionId == "refresh" {
+                res := koyebRequest(token, caCert, http, "POST", "/v1/domains/" + pathEncode(id) + "/refresh", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Koyeb plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            id := externalIdOf(resourceId)
+            var scope = jsonValue(null)
+            if typeId == "service" {
+                scope = Json { service_id: id }
+            } else if typeId == "deployment" {
+                scope = Json { deployment_id: id }
+            } else if typeId == "instance" {
+                scope = Json { instance_ids: [id] }
+            }
+            if !scope.present() {
+                return ClientReply.Err("Koyeb plugin: no logs for \"" + typeId + "\"", 0)
+            }
+            tailVal := parseNumVal(options.get("tailLines"))
+            tail := tailVal.kind() == "number" ? tailVal.asNum() : 200
+            res := fetchKoyebLogs(token, caCert, http, scope, tail, options.text("container"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "service" { return ClientReply.Ok(jsonValue([])) }
+            sRes := getResourceInternal(typeId, resourceId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            svcType := sRes.get("item").get("fields").text("type")
+            if svcType == "DATABASE" { return ClientReply.Ok(jsonValue([])) }
+            series := fetchKoyebMetrics(token, caCert, http, externalIdOf(resourceId), svcType == "WEB", timeRange)
+            return ClientReply.Ok(jsonValue(series))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := koyebRequest(token, caCert, http, "GET", "/v1/billing/next_invoice", Json {}, jsonValue(null))
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 400 || st == 404 || st == 412 {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            return ClientReply.Ok(jsonValue(invoiceRows(res.get("body"), costRange)))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := fetchQuotasInternal()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("quotas"))
+        },
+        capabilities
+    }
+}

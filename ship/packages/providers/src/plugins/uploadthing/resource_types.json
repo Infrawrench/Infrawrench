@@ -1,0 +1,211 @@
+[
+  {
+    "id": "ut-app",
+    "description": "An UploadThing app: the storage namespace an API key belongs to",
+    "accountRoot": true,
+    "supportsStorageBrowser": true,
+    "supportsMetrics": true,
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "iconKey": "app",
+    "displayName": "App",
+    "pluralDisplayName": "Apps",
+    "fields": [
+      {
+        "key": "appId",
+        "label": "App ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "defaultAcl",
+        "label": "Default ACL",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["public-read", "private"]
+      },
+      {
+        "key": "allowAclOverride",
+        "label": "Per-file ACL Overrides",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "filesUploaded",
+        "label": "Files Uploaded",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "appTotalBytes",
+        "label": "Storage Used",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "totalBytes",
+        "label": "Storage Counted Against Quota",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "limitBytes",
+        "label": "Storage Quota",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appId",
+        "label": "App ID",
+        "sensitive": false
+      },
+      {
+        "key": "appUrl",
+        "label": "App URL",
+        "sensitive": false,
+        "description": "https://<appId>.ufs.sh, the app's file-serving host",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "fileUrlPrefix",
+        "label": "File URL Prefix",
+        "sensitive": false,
+        "description": "Prepend to a file key to get its public URL"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ut-file",
+    "description": "A file uploaded to UploadThing",
+    "parentTypeId": "ut-app",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "Failed"
+        }
+      ],
+      "reason": "Upload never completed. This file cannot be served and can be deleted."
+    },
+    "iconKey": "file",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "key",
+        "label": "File Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "size",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeLabel",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["Uploaded", "Uploading", "Failed", "Deletion Pending"],
+        "editable": false
+      },
+      {
+        "key": "customId",
+        "label": "Custom ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contentType",
+        "label": "Content Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uploadedAt",
+        "label": "Uploaded At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ufsUrl",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aclOverrideAllowed",
+        "label": "ACL Overrides Allowed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appDefaultAcl",
+        "label": "App Default ACL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileKey",
+        "label": "File Key",
+        "sensitive": false
+      },
+      {
+        "key": "ufsUrl",
+        "label": "File URL",
+        "sensitive": false,
+        "description": "Public URL. Only resolves for files whose ACL is public-read."
+      },
+      {
+        "key": "signedUrl",
+        "label": "Signed URL",
+        "sensitive": true,
+        "description": "Short-lived presigned GET URL, minted on demand. This is how a private file is read."
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,40 @@
+import { Workspace } from "../state/Workspace"
+import { watchAccountDraft } from "./AccountDraft"
+import { watchApps } from "./Apps"
+import { watchBudget } from "./Budget"
+import { watchChat } from "./Chat"
+import { watchConnection } from "./Connection"
+import { watchCosts } from "./Costs"
+import { watchDashboard } from "./Dashboard"
+import { watchDashboardDeletion } from "./DashboardDeletion"
+import { watchDialogs } from "./Dialogs"
+import { watchInventory } from "./Inventory"
+import { watchNotices } from "./Notices"
+import { watchPalette } from "./Palette"
+import { watchRouting } from "./Routing"
+import { watchSession } from "./Session"
+import { watchSettings } from "./Settings"
+import { watchTools } from "./Tools"
+import { watchTrackers } from "./Trackers"
+import { watchWorkflows } from "./Workflows"
+
+export func bindWorkspace(app: Workspace) {
+    watchRouting(app)
+    watchAccountDraft(app)
+    watchDashboard(app)
+    watchWorkflows(app)
+    watchSession(app)
+    watchTrackers(app)
+    watchPalette(app)
+    watchBudget(app)
+    watchInventory(app)
+    watchTools(app)
+    watchChat(app)
+    watchCosts(app)
+    watchSettings(app)
+    watchDashboardDeletion(app)
+    watchDialogs(app)
+    watchConnection(app)
+    watchNotices(app)
+    watchApps(app)
+}

@@ -1,0 +1,269 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, toUpper, substring, len } from "std/str"
+import { floor, round, finite, fixed, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { isRouteUnavailable, listInvoices, listInvoiceLineItems } from "./api"
+import {
+    serviceActions,
+    serviceBuilds,
+    serviceCache,
+    serviceCi,
+    serviceInvoiceAdjustment,
+    serviceMacos,
+    serviceOther,
+    servicePlan,
+    serviceRegistry,
+    serviceSandboxes
+} from "./services"
+
+func dayMs() number { return 86400000 }
+func lookbackMs() number { return 366 * 86400000 }
+
+export func minorUnitsPerMajor(currency: string) number {
+    c := toLower(currency)
+    zeroDecimal := [
+        "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga",
+        "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf"
+    ]
+    if includes(zeroDecimal, c) { return 1 }
+    threeDecimal := ["bhd", "jod", "kwd", "omr", "tnd"]
+    if includes(threeDecimal, c) { return 1000 }
+    return 100
+}
+
+func int64Val(val: Json) number {
+    if !val.present() { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : 0
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+func round6(n: number) number {
+    if !finite(n) { return 0 }
+    s := fixed(n, 6)
+    if s == "" { return round(n * 1000000) / 1000000 }
+    p := parseNumber(s)
+    return finite(p) ? p : round(n * 1000000) / 1000000
+}
+
+func nearestMidnight(ms: number) number {
+    return round(ms / dayMs()) * dayMs()
+}
+
+export func periodDays(startStr: string, endStr: string) number[] {
+    startMs := isoMillis(startStr)
+    endMs := isoMillis(endStr)
+    if !finite(startMs) || !finite(endMs) { return [] }
+    var days: number[] = []
+    var d = nearestMidnight(startMs)
+    endDay := nearestMidnight(endMs)
+    for d < endDay {
+        days.push(d)
+        d = d + dayMs()
+    }
+    return days
+}
+
+func lineDays(line: Json, invoice: Json) number[] {
+    days := periodDays(line.text("periodStart"), line.text("periodEnd"))
+    if days.length > 0 { return days }
+    candidates := [line.text("periodStart"), invoice.text("createdAt"), invoice.text("finalizedAt")]
+    for c in candidates {
+        if c == "" { continue }
+        at := isoMillis(c)
+        if finite(at) {
+            return [floor(at / dayMs()) * dayMs()]
+        }
+    }
+    return []
+}
+
+export func cleanDescription(description: string) string {
+    var out = description
+    lead := findMatches("^\\s*[\\d.,]+\\s*[×x]\\s+", "", out).list()
+    if lead.length > 0 && lead[0].list().length > 0 {
+        prefix := lead[0].list()[0].asText()
+        if len(prefix) > 0 && len(prefix) <= len(out) {
+            out = substring(out, len(prefix), len(out))
+        }
+    }
+    tail := findMatches("\\s*\\((?:tier\\s*\\d+\\s*)?at\\s[^)]*\\)\\s*$", "i", out).list()
+    if tail.length > 0 && tail[0].list().length > 0 {
+        suffix := tail[0].list()[0].asText()
+        if len(suffix) > 0 && len(suffix) <= len(out) {
+            out = substring(out, 0, len(out) - len(suffix))
+        }
+    }
+    return trim(out)
+}
+
+export func invoiceLineService(description: string) string {
+    d := cleanDescription(description)
+    if testPattern("mac\\s?os", "i", d) { return serviceMacos() }
+    if testPattern("\\bdepot ci\\b", "i", d) { return serviceCi() }
+    if !testPattern("sandbox compute", "i", d) && testPattern("sandbox|\\bagents?\\b", "i", d) {
+        return serviceSandboxes()
+    }
+    if testPattern("github actions|\\bactions\\b|runner", "i", d) { return serviceActions() }
+    if testPattern("registry", "i", d) { return serviceRegistry() }
+    if testPattern("cache|storage", "i", d) { return serviceCache() }
+    if testPattern("docker|container|\\bbuild", "i", d) { return serviceBuilds() }
+    if testPattern("\\b(plan|subscription|developer|startup|business)\\b", "i", d) { return servicePlan() }
+    return d != "" ? d : serviceOther()
+}
+
+func negativeLineChargeType(line: Json) string {
+    if line.flag("proration") { return "adjustment" }
+    if testPattern("refund", "i", line.text("description")) { return "refund" }
+    return "credit"
+}
+
+export func invoiceCostRows(invoices: Json[], fromMs: number, toMs: number) Json {
+    rowMap := dict<Json>()
+    var rowKeys: string[] = []
+    coveredSet := dict<bool>()
+    subLineSet := dict<bool>()
+
+    spread := (days: number[], baseRow: Json, amount: number) => {
+        if amount == 0 || days.length == 0 { return }
+        share := amount / days.length
+        for day in days {
+            if day < fromMs || day > toMs { continue }
+            date := substring(isoFromMillis(day), 0, 10)
+            key := Json {
+                date,
+                service: baseRow.text("service"),
+                chargeType: baseRow.text("chargeType"),
+                currency: baseRow.text("currency"),
+                tags: baseRow.get("tags")
+            }.encode()
+            if rowMap.has(key) {
+                existing := rowMap.getOr(key, Json {})
+                rowMap.put(key, existing.set("amount", jsonValue(existing.num("amount") + share)))
+            } else {
+                rowKeys.push(key)
+                rowMap.put(key, baseRow.set("date", jsonValue(date)).set("amount", jsonValue(share)))
+            }
+        }
+    }
+
+    for entry in invoices {
+        invoice := entry.get("invoice")
+        lines := entry.rows("lines")
+        invStatus := invoice.text("status")
+        if invStatus == "void" || invStatus == "draft" { continue }
+        invoiceCurrency := toLower(invoice.text("currency") != "" ? invoice.text("currency") : "usd")
+        invTagVal := invoice.text("number") != "" ? invoice.text("number") : invoice.text("id")
+        tags := Json { invoice: invTagVal }
+        ownDays := periodDays(invoice.text("periodStart"), invoice.text("periodEnd"))
+        isSub := invoice.text("subscriptionId") != ""
+        if isSub {
+            for d in ownDays { coveredSet.put("" + d, true) }
+        }
+
+        var linesTotal = 0
+        for line in lines {
+            lineCurrRaw := line.text("currency") != "" ? line.text("currency") : invoiceCurrency
+            currency := toLower(lineCurrRaw)
+            perMajor := minorUnitsPerMajor(currency)
+            amount := int64Val(line.get("amount"))
+            base := line.get("amountExcludingTax").exists() && line.get("amountExcludingTax").kind() != "null" ? int64Val(line.get("amountExcludingTax")) : amount
+            tax := int64Val(line.get("taxAmount"))
+            discount := int64Val(line.get("discountAmount"))
+            linesTotal = linesTotal + base + tax - discount
+
+            days := lineDays(line, invoice)
+            if isSub && base > 0 && periodDays(line.text("periodStart"), line.text("periodEnd")).length > 0 {
+                for d in days { subLineSet.put("" + d, true) }
+            }
+            service := invoiceLineService(line.text("description"))
+            common := Json { service, tags, currency: toUpper(currency) }
+            baseRow := base < 0 ? common.set("chargeType", jsonValue(negativeLineChargeType(line))) : common
+            spread(days, baseRow, base / perMajor)
+            spread(days, common.set("chargeType", jsonValue("tax")), tax / perMajor)
+            spread(days, common.set("chargeType", jsonValue("credit")), (0 - discount) / perMajor)
+        }
+
+        residual := int64Val(invoice.get("total")) - linesTotal
+        if residual != 0 {
+            days := ownDays.length > 0 ? ownDays : lineDays(Json {}, invoice)
+            spread(
+                days,
+                Json {
+                    service: serviceInvoiceAdjustment(),
+                    tags,
+                    currency: toUpper(invoiceCurrency),
+                    chargeType: "adjustment"
+                },
+                residual / minorUnitsPerMajor(invoiceCurrency)
+            )
+        }
+    }
+
+    var rows: Json[] = []
+    for k in rowKeys {
+        row := rowMap.getOr(k, Json {})
+        rounded := round6(row.num("amount"))
+        if rounded != 0 {
+            rows.push(row.set("amount", jsonValue(rounded)))
+        }
+    }
+
+    var coveredDays: number[] = []
+    for k in coveredSet.keys() {
+        coveredDays.push(parseNumber(k))
+    }
+    var feeBilledDays: number[] = []
+    for k in subLineSet.keys() {
+        if !coveredSet.has(k) {
+            feeBilledDays.push(parseNumber(k))
+        }
+    }
+    return Json { rows, coveredDays, feeBilledDays }
+}
+
+export func fetchInvoiceCosts(transport: Json, httpService: HttpHostServices, fromMs: number, toMs: number) Json {
+    invRes := listInvoices(transport, httpService, fromMs - lookbackMs())
+    if !invRes.flag("ok") {
+        if isRouteUnavailable(invRes.text("error")) {
+            return Json { ok: true, available: false, rows: [], coveredDays: [], feeBilledDays: [], error: "" }
+        }
+        return Json { ok: false, available: false, rows: [], coveredDays: [], feeBilledDays: [], error: invRes.text("error") }
+    }
+    var withLines: Json[] = []
+    for inv in invRes.rows("items") {
+        st := inv.text("status")
+        if st == "void" || st == "draft" { continue }
+        invId := inv.text("id")
+        if invId != "" {
+            linesRes := listInvoiceLineItems(transport, httpService, invId)
+            if !linesRes.flag("ok") {
+                if isRouteUnavailable(linesRes.text("error")) {
+                    return Json { ok: true, available: false, rows: [], coveredDays: [], feeBilledDays: [], error: "" }
+                }
+                return Json { ok: false, available: false, rows: [], coveredDays: [], feeBilledDays: [], error: linesRes.text("error") }
+            }
+            withLines.push(Json { invoice: inv, lines: linesRes.get("items") })
+        } else {
+            withLines.push(Json { invoice: inv, lines: [] })
+        }
+    }
+    result := invoiceCostRows(withLines, fromMs, toMs)
+    return Json {
+        ok: true,
+        available: true,
+        rows: result.get("rows"),
+        coveredDays: result.get("coveredDays"),
+        feeBilledDays: result.get("feeBilledDays"),
+        error: ""
+    }
+}

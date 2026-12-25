@@ -1,0 +1,161 @@
+import { jsonValue } from "std/json"
+import {
+    fieldNumber, fieldString, tfStr, tfNum, tfRef
+} from "@infrawrench/ship-plugin-base"
+
+func mapCluster(resource: Json) Json {
+    fields := resource.get("fields")
+    fName := fieldString(fields, "clusterName")
+    clusterName := fName != "" ? fName : resource.text("displayName")
+    sparkVersion := fieldString(fields, "sparkVersion")
+    nodeTypeId := fieldString(fields, "nodeTypeId")
+    if clusterName == "" || sparkVersion == "" || nodeTypeId == "" {
+        return jsonValue(null)
+    }
+    var attrs = Json {
+        cluster_name: tfStr(clusterName),
+        spark_version: tfStr(sparkVersion),
+        node_type_id: tfStr(nodeTypeId)
+    }
+    numWorkers := fieldNumber(fields, "numWorkers")
+    if numWorkers.kind() == "number" {
+        attrs = attrs.set("num_workers", tfNum(numWorkers.asNum()))
+    }
+    driverNode := fieldString(fields, "driverNodeTypeId")
+    if driverNode != "" {
+        attrs = attrs.set("driver_node_type_id", tfStr(driverNode))
+    }
+    autoTerm := fieldNumber(fields, "autoterminationMinutes")
+    if autoTerm.kind() == "number" {
+        attrs = attrs.set("autotermination_minutes", tfNum(autoTerm.asNum()))
+    }
+    return Json {
+        resource: Json {
+            "type": "databricks_cluster",
+            name: clusterName,
+            attributes: attrs,
+            importId: resource.text("externalId")
+        }
+    }
+}
+
+func mapWarehouse(resource: Json) Json {
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    clusterSize := fieldString(fields, "clusterSize")
+    if name == "" || clusterSize == "" {
+        return jsonValue(null)
+    }
+    var attrs = Json {
+        name: tfStr(name),
+        cluster_size: tfStr(clusterSize)
+    }
+    minClusters := fieldNumber(fields, "minNumClusters")
+    if minClusters.kind() == "number" {
+        attrs = attrs.set("min_num_clusters", tfNum(minClusters.asNum()))
+    }
+    maxClusters := fieldNumber(fields, "maxNumClusters")
+    if maxClusters.kind() == "number" {
+        attrs = attrs.set("max_num_clusters", tfNum(maxClusters.asNum()))
+    }
+    autoStop := fieldNumber(fields, "autoStopMinutes")
+    if autoStop.kind() == "number" {
+        attrs = attrs.set("auto_stop_mins", tfNum(autoStop.asNum()))
+    }
+    return Json {
+        resource: Json {
+            "type": "databricks_sql_endpoint",
+            name,
+            attributes: attrs,
+            importId: resource.text("externalId")
+        }
+    }
+}
+
+func mapCatalog(resource: Json) Json {
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    if name == "" { return jsonValue(null) }
+    var attrs = Json { name: tfStr(name) }
+    owner := fieldString(fields, "owner")
+    if owner != "" { attrs = attrs.set("owner", tfStr(owner)) }
+    comment := fieldString(fields, "comment")
+    if comment != "" { attrs = attrs.set("comment", tfStr(comment)) }
+    extId := resource.text("externalId")
+    return Json {
+        resource: Json {
+            "type": "databricks_catalog",
+            name,
+            attributes: attrs,
+            importId: extId != "" ? extId : name
+        }
+    }
+}
+
+func mapSchema(resource: Json) Json {
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    catalogName := fieldString(fields, "catalogName")
+    if name == "" || catalogName == "" { return jsonValue(null) }
+    var attrs = Json {
+        catalog_name: tfStr(catalogName),
+        name: tfStr(name)
+    }
+    owner := fieldString(fields, "owner")
+    if owner != "" { attrs = attrs.set("owner", tfStr(owner)) }
+    comment := fieldString(fields, "comment")
+    if comment != "" { attrs = attrs.set("comment", tfStr(comment)) }
+    extId := resource.text("externalId")
+    fullName := catalogName + "." + name
+    return Json {
+        resource: Json {
+            "type": "databricks_schema",
+            name: fullName,
+            attributes: attrs,
+            importId: extId != "" ? extId : fullName
+        }
+    }
+}
+
+export func mapDatabricksTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "databricks-cluster" { return mapCluster(resource) }
+    if rtId == "databricks-sql-warehouse" { return mapWarehouse(resource) }
+    if rtId == "databricks-catalog" { return mapCatalog(resource) }
+    if rtId == "databricks-schema" { return mapSchema(resource) }
+    return jsonValue(null)
+}
+
+export func databricksTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "databricks",
+            source: "databricks/databricks",
+            version: "~> 1.0"
+        },
+        providerConfig: Json {
+            host: tfRef("var.databricks_host"),
+            token: tfRef("var.databricks_token")
+        },
+        variables: [
+            Json {
+                name: "databricks_host",
+                description: "Databricks workspace URL (https://…)"
+            },
+            Json {
+                name: "databricks_token",
+                description: "Databricks personal access token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "databricks-cluster",
+            "databricks-sql-warehouse",
+            "databricks-catalog",
+            "databricks-schema"
+        ]
+    }
+}

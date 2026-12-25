@@ -1,0 +1,1212 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, endsWith,
+    contains, toLower, toUpper
+} from "std/str"
+import { floor, round, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { dict, includes, slice } from "std/collections"
+import { testPattern } from "std/regex"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    s3Url, s3Send, s3ListBuckets, s3BucketLocation, s3CreateBucket, s3DeleteBucket,
+    s3GetVersioning, s3PutVersioning, s3GetLifecycle, s3PutLifecycle,
+    s3GetCors, s3PutCors, s3GetPolicy, s3PutPolicy, s3GetTags, s3PutTags,
+    s3GetObjectLock, s3PutObjectLock, s3ListObjects, s3PutObject,
+    s3DeleteObject, s3DeleteObjects, parseTagString, tagString
+} from "./s3"
+import { minioRawGet, minioParseGet, detectServer } from "./minio"
+import { renderS3Detail, renderS3Sidebar } from "./render"
+
+export func pluginId() string { return "s3-compatible" }
+
+func trimTrailingSlashes(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    timestamp := isoFromMillis(now())
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        out = out.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return out
+}
+
+func splitChild(externalId: string) Json {
+    i := indexOf(externalId, "/")
+    if i < 0 { return Json { parent: externalId, key: "" } }
+    return Json {
+        parent: substring(externalId, 0, i),
+        key: substring(externalId, i + 1, len(externalId))
+    }
+}
+
+func splitList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        p := trim(part)
+        if p != "" && !includes(out, p) { out.push(p) }
+    }
+    return out
+}
+
+func parsePicked(raw: string) string[] {
+    t := trim(raw)
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitList(t)
+}
+
+func parseDays(fields: Json, key: string) Json {
+    if !fields.get(key).present() { return Json { ok: true, hasValue: false, value: 0 } }
+    raw := fields.text(key)
+    if trim(raw) == "" { return Json { ok: true, hasValue: false, value: 0 } }
+    n := parseNumber(raw)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, error: "\"" + raw + "\" is not a number of days." }
+    }
+    floored := floor(n)
+    if floored == 0 { return Json { ok: true, hasValue: false, value: 0 } }
+    return Json { ok: true, hasValue: true, value: floored }
+}
+
+func parseOptBool(fields: Json, key: string) Json {
+    if !fields.get(key).present() { return Json { present: false, value: false } }
+    raw := fields.text(key)
+    if raw == "" { return Json { present: false, value: false } }
+    v := raw == "true" || raw == "on" || raw == "1" || raw == "yes"
+    return Json { present: true, value: v }
+}
+
+export func normalizeEndpoint(raw: string) string {
+    t := trimTrailingSlashes(trim(raw))
+    if t == "" { return "" }
+    withScheme := testPattern("^https?://", "i", t) ? t : "https://" + t
+    parsed := resolveUrl(withScheme, "")
+    if !parsed.present() || parsed.kind() != "object" { return "" }
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    host := port != "" ? hostname + ":" + port : hostname
+    return parsed.text("scheme") + "://" + host
+}
+
+func isUnsupported(res: Json) bool {
+    return res.num("status") == 501 || res.text("code") == "NotImplemented"
+}
+
+export func validateBucketName(name: string) string {
+    if !testPattern("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", "", name) || contains(name, "..") {
+        return "Bucket names are 3 to 63 lowercase letters, digits, dots and hyphens, starting and ending with a letter or digit."
+    }
+    return ""
+}
+
+export func serverInstance(accountId: string, host: string, s: Json) Json {
+    drives := s.rows("drives")
+    endpoint := s.text("endpoint") != "" ? s.text("endpoint") : "unknown"
+    var drivesOnline = 0
+    var drivesHealing = 0
+    var usedBytes = 0
+    var totalBytes = 0
+    var driveRows: Json[] = []
+    for d in drives {
+        if toLower(d.text("state")) == "ok" { drivesOnline = drivesOnline + 1 }
+        if d.flag("healing") { drivesHealing = drivesHealing + 1 }
+        usedBytes = usedBytes + d.num("usedspace")
+        totalBytes = totalBytes + d.num("totalspace")
+        drivePath := d.text("path") != "" ? d.text("path") : d.text("endpoint")
+        var driveItem = Json {
+            path: drivePath,
+            state: d.text("state"),
+            healing: d.flag("healing")
+        }
+        if d.get("usedspace").kind() == "number" {
+            driveItem = driveItem.set("usedspace", d.get("usedspace"))
+        }
+        if d.get("totalspace").kind() == "number" {
+            driveItem = driveItem.set("totalspace", d.get("totalspace"))
+        }
+        driveRows.push(driveItem)
+    }
+
+    var fields = Json {
+        endpoint,
+        state: s.text("state"),
+        version: s.text("version"),
+        drivesTotal: drives.length,
+        drivesOnline,
+        drivesHealing,
+        usedBytes,
+        totalBytes,
+        drives: jsonValue(driveRows).encode()
+    }
+    if s.text("edition") != "" { fields = fields.set("edition", jsonValue(s.text("edition"))) }
+    if s.get("uptime").kind() == "number" { fields = fields.set("uptimeSeconds", s.get("uptime")) }
+    if s.get("poolNumber").kind() == "number" { fields = fields.set("pool", s.get("poolNumber")) }
+    return makeInstance(accountId, "minio-server", host + "/" + endpoint, endpoint, fields, "endpoint", host)
+}
+
+export func lifecycleFromFields(fields: Json) Json {
+    ruleId := trim(fields.text("ruleId"))
+    if ruleId == "" || len(ruleId) > 255 {
+        return Json { ok: false, error: "Give the rule an ID." }
+    }
+    enabledOpt := parseOptBool(fields, "enabled")
+    enabled := !enabledOpt.flag("present") || enabledOpt.flag("value")
+    expRes := parseDays(fields, "expirationDays")
+    if !expRes.flag("ok") { return expRes }
+    ncRes := parseDays(fields, "noncurrentDays")
+    if !ncRes.flag("ok") { return ncRes }
+    abortRes := parseDays(fields, "abortMultipartDays")
+    if !abortRes.flag("ok") { return abortRes }
+    if !expRes.flag("hasValue") && !ncRes.flag("hasValue") && !abortRes.flag("hasValue") {
+        return Json { ok: false, error: "Set at least one of the day counts; a rule with none does nothing." }
+    }
+    var rule = Json {
+        id: ruleId,
+        enabled,
+        prefix: fields.text("prefix")
+    }
+    if expRes.flag("hasValue") { rule = rule.set("expirationDays", expRes.get("value")) }
+    if ncRes.flag("hasValue") { rule = rule.set("noncurrentDays", ncRes.get("value")) }
+    if abortRes.flag("hasValue") { rule = rule.set("abortMultipartDays", abortRes.get("value")) }
+    return Json { ok: true, rule }
+}
+
+export func corsFromFields(fields: Json) Json {
+    ruleId := trim(fields.text("ruleId"))
+    if ruleId == "" { return Json { ok: false, error: "Give the rule an ID." } }
+    allowedOrigins := parsePicked(fields.text("allowedOrigins"))
+    rawMethods := parsePicked(fields.text("allowedMethods"))
+    var allowedMethods: string[] = []
+    validMethods := ["GET", "PUT", "POST", "DELETE", "HEAD"]
+    var hasBadMethod = false
+    for m in rawMethods {
+        u := toUpper(m)
+        allowedMethods.push(u)
+        if !includes(validMethods, u) { hasBadMethod = true }
+    }
+    if allowedOrigins.length == 0 {
+        return Json { ok: false, error: "Add at least one allowed origin." }
+    }
+    if allowedMethods.length == 0 || hasBadMethod {
+        return Json { ok: false, error: "Allowed methods are GET, PUT, POST, DELETE and HEAD." }
+    }
+    var rule = Json {
+        id: ruleId,
+        allowedOrigins,
+        allowedMethods,
+        allowedHeaders: parsePicked(fields.text("allowedHeaders")),
+        exposeHeaders: parsePicked(fields.text("exposeHeaders"))
+    }
+    ageRaw := fields.text("maxAgeSeconds")
+    if ageRaw != "" {
+        ageNum := parseNumber(ageRaw)
+        if finite(ageNum) {
+            rule = rule.set("maxAgeSeconds", jsonValue(max(0, floor(ageNum))))
+        }
+    }
+    return Json { ok: true, rule }
+}
+
+export func lifecycleInstance(accountId: string, bucket: string, r: Json) Json {
+    ruleId := r.text("id")
+    var fields = Json {
+        bucket,
+        ruleId,
+        prefix: r.text("prefix"),
+        enabled: r.flag("enabled")
+    }
+    if r.get("expirationDays").kind() == "number" {
+        fields = fields.set("expirationDays", r.get("expirationDays"))
+    }
+    if r.get("noncurrentDays").kind() == "number" {
+        fields = fields.set("noncurrentDays", r.get("noncurrentDays"))
+    }
+    if r.get("abortMultipartDays").kind() == "number" {
+        fields = fields.set("abortMultipartDays", r.get("abortMultipartDays"))
+    }
+    return makeInstance(accountId, "lifecycle-rule", bucket + "/" + ruleId, ruleId, fields, "bucket", bucket)
+}
+
+export func corsInstance(accountId: string, bucket: string, r: Json) Json {
+    ruleId := r.text("id")
+    var origins: string[] = []
+    for o in r.rows("allowedOrigins") { origins.push(o.asText()) }
+    var methods: string[] = []
+    for m in r.rows("allowedMethods") { methods.push(m.asText()) }
+    var headers: string[] = []
+    for h in r.rows("allowedHeaders") { headers.push(h.asText()) }
+    var expose: string[] = []
+    for h in r.rows("exposeHeaders") { expose.push(h.asText()) }
+    var fields = Json {
+        bucket,
+        ruleId,
+        allowedOrigins: join(origins, ", "),
+        allowedMethods: join(methods, ", "),
+        allowedHeaders: join(headers, ", "),
+        exposeHeaders: join(expose, ", ")
+    }
+    if r.get("maxAgeSeconds").kind() == "number" {
+        fields = fields.set("maxAgeSeconds", r.get("maxAgeSeconds"))
+    }
+    return makeInstance(accountId, "cors-rule", bucket + "/" + ruleId, ruleId, fields, "bucket", bucket)
+}
+
+func gib(b: number) number {
+    return round((b / 1073741824) * 1000) / 1000
+}
+
+func pushPoint(series: Json[], label: string, unit: string, timestamp: number, value: number) void {
+    series.push(Json {
+        label,
+        unit,
+        points: [Json { timestamp, value }]
+    })
+}
+
+export func createS3CompatibleClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    endpoint := normalizeEndpoint(credentials.text("endpoint"))
+    accessKey := trim(credentials.text("accessKey"))
+    secretKey := trim(credentials.text("secretKey"))
+    if endpoint == "" || accessKey == "" || secretKey == "" {
+        return null
+    }
+    regionRaw := trim(credentials.text("region"))
+    region := regionRaw != "" ? regionRaw : "us-east-1"
+    addressing := credentials.text("addressing") != "" ? credentials.text("addressing") : "path"
+    pathStyle := addressing != "virtual"
+    sessionToken := trim(credentials.text("sessionToken"))
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    var cfg = Json {
+        endpoint,
+        region,
+        pathStyle,
+        accessKey,
+        secretKey
+    }
+    if sessionToken != "" { cfg = cfg.set("sessionToken", jsonValue(sessionToken)) }
+    if caCert != "" { cfg = cfg.set("caCert", jsonValue(caCert)) }
+
+    parsedEp := resolveUrl(endpoint, "")
+    epPort := parsedEp.text("port")
+    hostName := epPort != "" ? parsedEp.text("hostname") + ":" + epPort : parsedEp.text("hostname")
+
+    var cachedServer = ""
+    var hasCachedServer = false
+    var cachedAdminVersion = ""
+
+    getServer := () => {
+        if hasCachedServer { return Json { ok: true, server: cachedServer } }
+        res := s3Send(cfg, "GET", Json {}, "ListBuckets", http)
+        if !res.flag("ok") { return res }
+        srv := detectServer(res.get("headers").text("server"))
+        cachedServer = srv
+        hasCachedServer = true
+        return Json { ok: true, server: srv }
+    }
+
+    minioAdminGet := (path: string, query: Json) => {
+        if cachedAdminVersion == "" {
+            probe := minioRawGet(cfg, "v4", "/info", Json {}, http)
+            st := probe.num("status")
+            cachedAdminVersion = (st == 426 || st == 404 || st == 400) ? "v3" : "v4"
+        }
+        raw := minioRawGet(cfg, cachedAdminVersion, path, query, http)
+        return minioParseGet(raw, path)
+    }
+
+    fetchMinio := () => {
+        srvRes := getServer()
+        if !srvRes.flag("ok") || srvRes.text("server") != "MinIO" {
+            return Json { hasInfo: false, hasUsage: false, error: "" }
+        }
+        infoRes := minioAdminGet("/info", Json {})
+        if !infoRes.flag("ok") {
+            return Json { hasInfo: false, hasUsage: false, error: infoRes.text("error") }
+        }
+        usageRes := minioAdminGet("/datausageinfo", Json { capacity: "true" })
+        var out = Json {
+            hasInfo: true,
+            info: infoRes.get("data"),
+            hasUsage: usageRes.flag("ok"),
+            error: ""
+        }
+        if usageRes.flag("ok") {
+            out = out.set("usage", usageRes.get("data"))
+        }
+        return out
+    }
+
+    buildBucketInstance := (accountId: string, b: Json, hasUsage: bool, usage: Json) => {
+        bName := b.text("name")
+        locRes := s3BucketLocation(cfg, bName, http)
+        verRes := s3GetVersioning(cfg, bName, http)
+        lockRes := s3GetObjectLock(cfg, bName, http)
+        tagsRes := s3GetTags(cfg, bName, http)
+        polRes := s3GetPolicy(cfg, bName, http)
+
+        location := locRes.flag("ok") ? locRes.text("location") : ""
+        versioning := verRes.flag("ok") ? verRes.text("status") : ""
+        lock := lockRes.flag("ok") ? lockRes.get("lock") : Json { enabled: false }
+        tags := tagsRes.flag("ok") ? tagsRes.get("tags") : Json {}
+        policy := polRes.flag("ok") ? polRes.text("policy") : ""
+
+        var fields = Json {
+            name: bName,
+            region: location != "" ? location : region,
+            createdAt: b.text("creationDate"),
+            objectLock: lock.flag("enabled"),
+            tags: tagString(tags),
+            hasPolicy: trim(policy) != ""
+        }
+        if versioning != "" { fields = fields.set("versioning", jsonValue(versioning)) }
+        if lock.flag("enabled") {
+            retMode := lock.text("mode") != "" ? lock.text("mode") : "none"
+            fields = fields.set("retentionMode", jsonValue(retMode))
+            if lock.get("days").kind() == "number" {
+                fields = fields.set("retentionDays", lock.get("days"))
+            } else if lock.get("years").kind() == "number" && lock.num("years") > 0 {
+                fields = fields.set("retentionDays", jsonValue(lock.num("years") * 365))
+            }
+        }
+        if hasUsage {
+            bUsage := usage.get("bucketsUsageInfo").get(bName)
+            if bUsage.kind() == "object" {
+                fields = fields.set("sizeBytes", jsonValue(bUsage.num("size")))
+                fields = fields.set("objects", jsonValue(bUsage.num("objectsCount")))
+            }
+        }
+        return makeInstance(accountId, "bucket", bName, bName, fields, "", "")
+    }
+
+    buildEndpointInstance := (accountId: string) => {
+        bucketsRes := s3ListBuckets(cfg, http)
+        if !bucketsRes.flag("ok") { return bucketsRes }
+        srvRes := getServer()
+        if !srvRes.flag("ok") { return srvRes }
+        server := srvRes.text("server")
+        var fields = Json {
+            endpoint,
+            region,
+            addressing: pathStyle ? "Path-style" : "Virtual-hosted",
+            server,
+            bucketCount: bucketsRes.rows("buckets").length
+        }
+        if server == "MinIO" {
+            m := fetchMinio()
+            if m.text("error") != "" {
+                errText := m.text("error")
+                fields = fields.set("adminApi", jsonValue("Unavailable: " + substring(errText, 0, min(len(errText), 160))))
+            }
+            if m.flag("hasInfo") {
+                info := m.get("info")
+                fields = fields.set("adminApi", jsonValue("Connected"))
+                if info.text("mode") != "" { fields = fields.set("minioMode", jsonValue(info.text("mode"))) }
+                if info.text("deploymentID") != "" { fields = fields.set("deploymentId", jsonValue(info.text("deploymentID"))) }
+                servers := info.rows("servers")
+                var minioVer = ""
+                var serversOnline = 0
+                var drivesTotal = 0
+                var drivesOnline = 0
+                for s in servers {
+                    if minioVer == "" && s.text("version") != "" { minioVer = s.text("version") }
+                    if toLower(s.text("state")) == "online" { serversOnline = serversOnline + 1 }
+                    for d in s.rows("drives") {
+                        drivesTotal = drivesTotal + 1
+                        if toLower(d.text("state")) == "ok" { drivesOnline = drivesOnline + 1 }
+                    }
+                }
+                if minioVer != "" { fields = fields.set("minioVersion", jsonValue(minioVer)) }
+                fields = fields.set("serversTotal", jsonValue(servers.length))
+                fields = fields.set("serversOnline", jsonValue(serversOnline))
+                fields = fields.set("drivesTotal", jsonValue(drivesTotal))
+                fields = fields.set("drivesOnline", jsonValue(drivesOnline))
+                if info.get("objects").get("count").kind() == "number" {
+                    fields = fields.set("objects", info.get("objects").get("count"))
+                }
+                if info.get("usage").get("size").kind() == "number" {
+                    fields = fields.set("usedBytes", info.get("usage").get("size"))
+                }
+            }
+            if m.flag("hasUsage") {
+                usage := m.get("usage")
+                if usage.get("capacity").kind() == "number" && usage.num("capacity") > 0 {
+                    fields = fields.set("capacityBytes", usage.get("capacity"))
+                }
+                if usage.get("freeCapacity").kind() == "number" {
+                    fields = fields.set("freeBytes", usage.get("freeCapacity"))
+                }
+                if usage.get("objectsCount").kind() == "number" {
+                    fields = fields.set("objects", usage.get("objectsCount"))
+                }
+                if usage.get("objectsTotalSize").kind() == "number" {
+                    fields = fields.set("usedBytes", usage.get("objectsTotalSize"))
+                }
+            }
+        }
+        return Json { ok: true, item: makeInstance(accountId, "endpoint", hostName, hostName, fields, "", "") }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "endpoint" {
+            epRes := buildEndpointInstance(accountId)
+            if !epRes.flag("ok") { return epRes }
+            return Json { ok: true, items: [epRes.get("item")] }
+        }
+        if typeId == "minio-server" {
+            m := fetchMinio()
+            var items: Json[] = []
+            if m.flag("hasInfo") {
+                for s in m.get("info").rows("servers") {
+                    items.push(serverInstance(accountId, hostName, s))
+                }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "bucket" {
+            bucketsRes := s3ListBuckets(cfg, http)
+            if !bucketsRes.flag("ok") { return bucketsRes }
+            m := fetchMinio()
+            var items: Json[] = []
+            for b in bucketsRes.rows("buckets") {
+                items.push(buildBucketInstance(accountId, b, m.flag("hasUsage"), m.get("usage")))
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "lifecycle-rule" {
+            bucketsRes := s3ListBuckets(cfg, http)
+            if !bucketsRes.flag("ok") { return bucketsRes }
+            var items: Json[] = []
+            for b in bucketsRes.rows("buckets") {
+                bName := b.text("name")
+                lcRes := s3GetLifecycle(cfg, bName, http)
+                if !lcRes.flag("ok") {
+                    if isUnsupported(lcRes) || lcRes.text("code") == "NoSuchLifecycleConfiguration" {
+                        continue
+                    }
+                    return lcRes
+                }
+                for r in lcRes.rows("rules") {
+                    items.push(lifecycleInstance(accountId, bName, r))
+                }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "cors-rule" {
+            bucketsRes := s3ListBuckets(cfg, http)
+            if !bucketsRes.flag("ok") { return bucketsRes }
+            var items: Json[] = []
+            for b in bucketsRes.rows("buckets") {
+                bName := b.text("name")
+                corsRes := s3GetCors(cfg, bName, http)
+                if !corsRes.flag("ok") {
+                    if isUnsupported(corsRes) || corsRes.text("code") == "NoSuchCORSConfiguration" {
+                        continue
+                    }
+                    return corsRes
+                }
+                for r in corsRes.rows("rules") {
+                    items.push(corsInstance(accountId, bName, r))
+                }
+            }
+            return Json { ok: true, items }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "bucket" {
+            bucketsRes := s3ListBuckets(cfg, http)
+            if !bucketsRes.flag("ok") { return bucketsRes }
+            for b in bucketsRes.rows("buckets") {
+                if b.text("name") == extId {
+                    m := fetchMinio()
+                    return Json { ok: true, item: buildBucketInstance(accountId, b, m.flag("hasUsage"), m.get("usage")) }
+                }
+            }
+            return Json { ok: false, error: "Bucket " + extId + " not found" }
+        }
+        listed := listResourcesInternal(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        for item in listed.rows("items") {
+            if item.text("externalId") == extId {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, error: "S3-compatible plugin: " + typeId + " " + extId + " not found" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := s3GetPolicy(cfg, externalIdOf(resourceId), http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        raw := res.text("policy")
+        if raw == "" { return ClientReply.Ok(jsonValue("")) }
+        parsed := readJson(raw)
+        return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : raw))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        res := s3PutPolicy(cfg, externalIdOf(resourceId), manifestText, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+            contentType = file.text("contentType") != "" ? file.text("contentType") : file.text("type")
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        putRes := s3PutObject(cfg, bucket, key, bodyBase64, contentType, http)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        folderKey := endsWith(key, "/") ? key : key + "/"
+        putRes := s3PutObject(cfg, bucket, folderKey, "", "application/x-directory", http)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        if !endsWith(key, "/") {
+            delRes := s3DeleteObject(cfg, bucket, key, http)
+            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+            return ClientReply.Void
+        }
+        allRes := s3ListObjects(cfg, bucket, key, "", 1000, http)
+        if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+        var keys: string[] = []
+        for o in allRes.rows("objects") {
+            keys.push(o.text("key"))
+        }
+        if !includes(keys, key) { keys.push(key) }
+        delRes := s3DeleteObjects(cfg, bucket, keys, http)
+        if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            if outputKey == "endpoint" { return ClientReply.Ok(jsonValue(endpoint)) }
+            if outputKey == "region" { return ClientReply.Ok(jsonValue(region)) }
+            if typeId == "bucket" {
+                if outputKey == "bucketName" { return ClientReply.Ok(jsonValue(extId)) }
+                if outputKey == "s3Url" {
+                    rawUrl := s3Url(cfg, extId, "", Json {})
+                    return ClientReply.Ok(jsonValue(endsWith(rawUrl, "/") ? substring(rawUrl, 0, len(rawUrl) - 1) : rawUrl))
+                }
+            }
+            return ClientReply.Err("S3-compatible plugin: unknown output " + outputKey + " on " + typeId, 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderS3Detail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderS3Sidebar(resource),
+        verifyCredentials: () => {
+            var checks: Json[] = []
+            var server = ""
+            srvRes := getServer()
+            if srvRes.flag("ok") {
+                server = srvRes.text("server")
+                checks.push(Json { capabilityId: "resources", status: "ok" })
+            } else {
+                st := srvRes.num("status")
+                if st == 401 || st == 403 {
+                    checks.push(Json {
+                        capabilityId: "resources",
+                        status: "missing",
+                        missingPermissions: [Json { id: "s3:ListAllMyBuckets", label: "List buckets" }],
+                        message: srvRes.text("error")
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: "resources",
+                        status: "unknown",
+                        message: srvRes.text("error")
+                    })
+                }
+            }
+
+            if server == "MinIO" {
+                infoRes := minioAdminGet("/info", Json {})
+                if infoRes.flag("ok") {
+                    checks.push(Json { capabilityId: "minio-admin", status: "ok" })
+                } else {
+                    checks.push(Json {
+                        capabilityId: "minio-admin",
+                        status: "missing",
+                        missingPermissions: [Json { id: "admin:ServerInfo", label: "Read server info" }],
+                        message: infoRes.text("error")
+                    })
+                }
+            } else {
+                checks.push(Json {
+                    capabilityId: "minio-admin",
+                    status: "unknown",
+                    message: "Not a MinIO server (" + (server != "" ? server : "unknown") + ")."
+                })
+            }
+
+            var result = Json { checks }
+            if server != "" {
+                result = result.set("identity", jsonValue(server + " at " + endpoint))
+            }
+            return ClientReply.Ok(result)
+        },
+        getCreateConfig: (typeId: string, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() ? parentResourceIdVal.asText() : ""
+
+            if typeId == "bucket" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Bucket name", kind: "text", required: true, placeholder: "my-bucket" },
+                        Json {
+                            key: "versioning",
+                            label: "Versioning",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "off",
+                            options: [
+                                Json { id: "off", label: "Off" },
+                                Json { id: "Enabled", label: "Enabled" }
+                            ]
+                        },
+                        Json {
+                            key: "objectLock",
+                            label: "Object Lock",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "off",
+                            options: [
+                                Json { id: "off", label: "Off" },
+                                Json { id: "on", label: "Enabled", description: "Turns versioning on; cannot be turned off" }
+                            ]
+                        },
+                        Json {
+                            key: "retentionMode",
+                            label: "Default retention",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "none",
+                            showWhen: Json { fieldKey: "objectLock", fieldValue: "on" },
+                            options: [
+                                Json { id: "none", label: "None" },
+                                Json { id: "GOVERNANCE", label: "Governance" },
+                                Json { id: "COMPLIANCE", label: "Compliance" }
+                            ]
+                        },
+                        Json {
+                            key: "retentionDays",
+                            label: "Retention period (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "30",
+                            minValue: 1,
+                            showWhen: Json {
+                                allOf: [
+                                    Json { fieldKey: "objectLock", fieldValue: "on" },
+                                    Json { fieldKey: "retentionMode", fieldValuesNot: ["none"] }
+                                ]
+                            }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "lifecycle-rule" || typeId == "cors-rule" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    bucketsRes := s3ListBuckets(cfg, http)
+                    if !bucketsRes.flag("ok") { return ClientReply.Err(bucketsRes.text("error"), bucketsRes.num("status")) }
+                    var opts: Json[] = []
+                    for b in bucketsRes.rows("buckets") {
+                        opts.push(Json { id: b.text("name"), label: b.text("name") })
+                    }
+                    fields.push(Json {
+                        key: "bucket",
+                        label: "Bucket",
+                        kind: "select",
+                        required: true,
+                        options: opts
+                    })
+                }
+                if typeId == "lifecycle-rule" {
+                    fields.push(Json { key: "ruleId", label: "Rule ID", kind: "text", required: true, placeholder: "expire-logs" })
+                    fields.push(Json { key: "prefix", label: "Prefix", kind: "text", required: false, placeholder: "logs/" })
+                    fields.push(Json { key: "expirationDays", label: "Expire objects after (days)", kind: "number", required: false, minValue: 1 })
+                    fields.push(Json { key: "noncurrentDays", label: "Expire previous versions after (days)", kind: "number", required: false, minValue: 1 })
+                    fields.push(Json { key: "abortMultipartDays", label: "Abort incomplete uploads after (days)", kind: "number", required: false, minValue: 1 })
+                    return ClientReply.Ok(Json { fields })
+                }
+                fields.push(Json { key: "ruleId", label: "Rule ID", kind: "text", required: true, placeholder: "allow-app" })
+                fields.push(Json { key: "allowedOrigins", label: "Allowed origins", kind: "string-list", required: true, placeholder: "https://app.example.com" })
+                fields.push(Json {
+                    key: "allowedMethods",
+                    label: "Allowed methods",
+                    kind: "policy-picker",
+                    required: true,
+                    policies: [
+                        Json { id: "GET", label: "GET" },
+                        Json { id: "PUT", label: "PUT" },
+                        Json { id: "POST", label: "POST" },
+                        Json { id: "DELETE", label: "DELETE" },
+                        Json { id: "HEAD", label: "HEAD" }
+                    ]
+                })
+                fields.push(Json { key: "allowedHeaders", label: "Allowed headers", kind: "string-list", required: false })
+                fields.push(Json { key: "exposeHeaders", label: "Exposed headers", kind: "string-list", required: false })
+                fields.push(Json { key: "maxAgeSeconds", label: "Preflight cache (seconds)", kind: "number", required: false, defaultValue: "3600", minValue: 0 })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Ok(Json { fields: [] })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() ? parentResourceIdVal.asText() : ""
+            parentBucket := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+            if typeId == "bucket" {
+                name := trim(fields.text("name"))
+                invalid := validateBucketName(name)
+                if invalid != "" { return ClientReply.Err(invalid, 0) }
+                lock := fields.text("objectLock") == "on"
+                cr := s3CreateBucket(cfg, name, region, lock, http)
+                if !cr.flag("ok") { return ClientReply.Err(cr.text("error"), cr.num("status")) }
+                if !lock && fields.text("versioning") == "Enabled" {
+                    vr := s3PutVersioning(cfg, name, "Enabled", http)
+                    if !vr.flag("ok") { return ClientReply.Err(vr.text("error"), vr.num("status")) }
+                }
+                mode := fields.text("retentionMode")
+                dRes := parseDays(fields, "retentionDays")
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                if lock && mode != "" && mode != "none" && dRes.flag("hasValue") {
+                    lr := s3PutObjectLock(cfg, name, mode, dRes.num("value"), true, http)
+                    if !lr.flag("ok") { return ClientReply.Err(lr.text("error"), lr.num("status")) }
+                }
+                return ClientReply.Ok(buildBucketInstance(accountId, Json { name, creationDate: isoFromMillis(now()) }, false, Json {}))
+            }
+
+            if typeId == "lifecycle-rule" {
+                bucket := fields.text("bucket") != "" ? fields.text("bucket") : parentBucket
+                ruleRes := lifecycleFromFields(fields)
+                if !ruleRes.flag("ok") { return ClientReply.Err(ruleRes.text("error"), 0) }
+                rule := ruleRes.get("rule")
+                existingRes := s3GetLifecycle(cfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var rules: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") == rule.text("id") {
+                        return ClientReply.Err("A lifecycle rule " + rule.text("id") + " already exists on " + bucket + ".", 0)
+                    }
+                    rules.push(r)
+                }
+                rules.push(rule)
+                putRes := s3PutLifecycle(cfg, bucket, rules, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(lifecycleInstance(accountId, bucket, rule))
+            }
+
+            if typeId == "cors-rule" {
+                bucket := fields.text("bucket") != "" ? fields.text("bucket") : parentBucket
+                ruleRes := corsFromFields(fields)
+                if !ruleRes.flag("ok") { return ClientReply.Err(ruleRes.text("error"), 0) }
+                rule := ruleRes.get("rule")
+                existingRes := s3GetCors(cfg, bucket, http)
+                if !existingRes.flag("ok") {
+                    if isUnsupported(existingRes) {
+                        return ClientReply.Err("This server does not support bucket CORS configuration.", existingRes.num("status"))
+                    }
+                    return ClientReply.Err(existingRes.text("error"), existingRes.num("status"))
+                }
+                var rules: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") == rule.text("id") {
+                        return ClientReply.Err("A CORS rule " + rule.text("id") + " already exists on " + bucket + ".", 0)
+                    }
+                    rules.push(r)
+                }
+                rules.push(rule)
+                putRes := s3PutCors(cfg, bucket, rules, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(corsInstance(accountId, bucket, rule))
+            }
+
+            return ClientReply.Err("S3-compatible plugin: cannot create " + typeId, 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+
+            if typeId == "bucket" {
+                ver := fields.text("versioning")
+                if ver == "Enabled" || ver == "Suspended" {
+                    vr := s3PutVersioning(cfg, extId, ver, http)
+                    if !vr.flag("ok") { return ClientReply.Err(vr.text("error"), vr.num("status")) }
+                } else if ver == "Unversioned" {
+                    return ClientReply.Err("Versioning cannot be turned off once enabled; suspend it instead.", 0)
+                }
+                if fields.get("retentionMode").present() || fields.get("retentionDays").present() {
+                    lockRes := s3GetObjectLock(cfg, extId, http)
+                    if !lockRes.flag("ok") { return ClientReply.Err(lockRes.text("error"), lockRes.num("status")) }
+                    lock := lockRes.get("lock")
+                    if !lock.flag("enabled") {
+                        return ClientReply.Err("Default retention needs a bucket created with Object Lock.", 0)
+                    }
+                    var mode = fields.get("retentionMode").present() ? fields.text("retentionMode") : lock.text("mode")
+                    if mode == "" { mode = "none" }
+                    dRes := parseDays(fields, "retentionDays")
+                    if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                    var retDays = 1
+                    var hasDays = false
+                    if dRes.flag("hasValue") {
+                        retDays = dRes.num("value")
+                        hasDays = true
+                    } else if lock.get("days").kind() == "number" {
+                        retDays = lock.num("days")
+                        hasDays = true
+                    } else if lock.get("years").kind() == "number" && lock.num("years") > 0 {
+                        retDays = lock.num("years") * 365
+                        hasDays = true
+                    }
+                    putLock := mode == "none"
+                        ? s3PutObjectLock(cfg, extId, "", 0, false, http)
+                        : s3PutObjectLock(cfg, extId, mode, hasDays ? retDays : 1, true, http)
+                    if !putLock.flag("ok") { return ClientReply.Err(putLock.text("error"), putLock.num("status")) }
+                }
+                if fields.get("tags").present() {
+                    parsedTags := parseTagString(fields.text("tags"))
+                    if !parsedTags.flag("ok") { return ClientReply.Err(parsedTags.text("error"), 0) }
+                    putTags := s3PutTags(cfg, extId, parsedTags.get("tags"), http)
+                    if !putTags.flag("ok") { return ClientReply.Err(putTags.text("error"), putTags.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("item"))
+            }
+
+            if typeId == "lifecycle-rule" {
+                child := splitChild(extId)
+                bucket := child.text("parent")
+                key := child.text("key")
+                existingRes := s3GetLifecycle(cfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                rules := existingRes.rows("rules")
+                var idx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("id") == key {
+                        idx = i
+                        break
+                    }
+                    i = i + 1
+                }
+                if idx < 0 { return ClientReply.Err("That lifecycle rule no longer exists.", 404) }
+                cur := rules[idx]
+                base := Json {
+                    ruleId: cur.text("id"),
+                    prefix: cur.text("prefix"),
+                    enabled: cur.flag("enabled") ? "true" : "false",
+                    expirationDays: cur.get("expirationDays").kind() == "number" ? "" + cur.num("expirationDays") : "",
+                    noncurrentDays: cur.get("noncurrentDays").kind() == "number" ? "" + cur.num("noncurrentDays") : "",
+                    abortMultipartDays: cur.get("abortMultipartDays").kind() == "number" ? "" + cur.num("abortMultipartDays") : ""
+                }
+                merged := base.merge(fields)
+                nextRes := lifecycleFromFields(merged)
+                if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), 0) }
+                var nextRule = nextRes.get("rule")
+                if cur.flag("expiredDeleteMarker") && !nextRule.get("expirationDays").present() {
+                    nextRule = nextRule.set("expiredDeleteMarker", jsonValue(true))
+                }
+                var updated: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    updated.push(j == idx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                putRes := s3PutLifecycle(cfg, bucket, updated, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(lifecycleInstance(accountId, bucket, nextRule))
+            }
+
+            if typeId == "cors-rule" {
+                child := splitChild(extId)
+                bucket := child.text("parent")
+                key := child.text("key")
+                existingRes := s3GetCors(cfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                rules := existingRes.rows("rules")
+                var idx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("id") == key {
+                        idx = i
+                        break
+                    }
+                    i = i + 1
+                }
+                if idx < 0 { return ClientReply.Err("That CORS rule no longer exists.", 404) }
+                cur := rules[idx]
+                var curOrigins: string[] = []
+                for o in cur.rows("allowedOrigins") { curOrigins.push(o.asText()) }
+                var curMethods: string[] = []
+                for m in cur.rows("allowedMethods") { curMethods.push(m.asText()) }
+                var curHeaders: string[] = []
+                for h in cur.rows("allowedHeaders") { curHeaders.push(h.asText()) }
+                var curExpose: string[] = []
+                for h in cur.rows("exposeHeaders") { curExpose.push(h.asText()) }
+                base := Json {
+                    ruleId: cur.text("id"),
+                    allowedOrigins: join(curOrigins, ","),
+                    allowedMethods: join(curMethods, ","),
+                    allowedHeaders: join(curHeaders, ","),
+                    exposeHeaders: join(curExpose, ","),
+                    maxAgeSeconds: cur.get("maxAgeSeconds").kind() == "number" ? "" + cur.num("maxAgeSeconds") : ""
+                }
+                merged := base.merge(fields)
+                nextRes := corsFromFields(merged)
+                if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), 0) }
+                nextRule := nextRes.get("rule")
+                var updated: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    updated.push(j == idx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                putRes := s3PutCors(cfg, bucket, updated, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(corsInstance(accountId, bucket, nextRule))
+            }
+
+            return ClientReply.Err("S3-compatible plugin: " + typeId + " cannot be edited", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+
+            if typeId == "bucket" {
+                delRes := s3DeleteBucket(cfg, extId, http)
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "lifecycle-rule" {
+                child := splitChild(extId)
+                bucket := child.text("parent")
+                key := child.text("key")
+                existingRes := s3GetLifecycle(cfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var kept: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") != key { kept.push(r) }
+                }
+                putRes := s3PutLifecycle(cfg, bucket, kept, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "cors-rule" {
+                child := splitChild(extId)
+                bucket := child.text("parent")
+                key := child.text("key")
+                existingRes := s3GetCors(cfg, bucket, http)
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), existingRes.num("status")) }
+                var kept: Json[] = []
+                for r in existingRes.rows("rules") {
+                    if r.text("id") != key { kept.push(r) }
+                }
+                putRes := s3PutCors(cfg, bucket, kept, http)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("S3-compatible plugin: " + typeId + " cannot be deleted", 0)
+        },
+        listStorageObjects: (bucket: string, prefixVal: Json) => {
+            prefix := prefixVal.present() ? prefixVal.asText() : ""
+            res := s3ListObjects(cfg, bucket, prefix, "/", 50, http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for fKey in res.rows("folders") {
+                k := fKey.asText()
+                stripped := substring(k, len(prefix), len(k))
+                name := endsWith(stripped, "/") ? substring(stripped, 0, len(stripped) - 1) : stripped
+                out.push(Json {
+                    key: k,
+                    name,
+                    size: 0,
+                    lastModified: "",
+                    isDirectory: true
+                })
+            }
+            for o in res.rows("objects") {
+                k := o.text("key")
+                if k == prefix { continue }
+                out.push(Json {
+                    key: k,
+                    name: substring(k, len(prefix), len(k)),
+                    size: o.num("size"),
+                    lastModified: o.text("lastModified"),
+                    isDirectory: false
+                })
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            m := fetchMinio()
+            if !m.flag("hasInfo") && !m.flag("hasUsage") {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            timestamp := now()
+            info := m.get("info")
+            usage := m.get("usage")
+            var series: Json[] = []
+
+            if resourceTypeId == "endpoint" {
+                servers := m.flag("hasInfo") ? info.rows("servers") : []
+                var serversOnline = 0
+                var drivesOffline = 0
+                for s in servers {
+                    if toLower(s.text("state")) == "online" { serversOnline = serversOnline + 1 }
+                    for d in s.rows("drives") {
+                        if toLower(d.text("state")) != "ok" { drivesOffline = drivesOffline + 1 }
+                    }
+                }
+                if m.flag("hasUsage") && usage.get("objectsTotalSize").kind() == "number" {
+                    pushPoint(series, "Used", "GiB", timestamp, gib(usage.num("objectsTotalSize")))
+                } else if m.flag("hasInfo") && info.get("usage").get("size").kind() == "number" {
+                    pushPoint(series, "Used", "GiB", timestamp, gib(info.get("usage").num("size")))
+                }
+                if m.flag("hasUsage") && usage.get("freeCapacity").kind() == "number" {
+                    pushPoint(series, "Free capacity", "GiB", timestamp, gib(usage.num("freeCapacity")))
+                }
+                if m.flag("hasUsage") && usage.get("objectsCount").kind() == "number" {
+                    pushPoint(series, "Objects", "objects", timestamp, usage.num("objectsCount"))
+                } else if m.flag("hasInfo") && info.get("objects").get("count").kind() == "number" {
+                    pushPoint(series, "Objects", "objects", timestamp, info.get("objects").num("count"))
+                }
+                if m.flag("hasUsage") && usage.get("bucketsCount").kind() == "number" {
+                    pushPoint(series, "Buckets", "buckets", timestamp, usage.num("bucketsCount"))
+                } else if m.flag("hasInfo") && info.get("buckets").get("count").kind() == "number" {
+                    pushPoint(series, "Buckets", "buckets", timestamp, info.get("buckets").num("count"))
+                }
+                pushPoint(series, "Servers online", "servers", timestamp, serversOnline)
+                pushPoint(series, "Drives offline", "drives", timestamp, drivesOffline)
+                return ClientReply.Ok(jsonValue(series))
+            }
+
+            if resourceTypeId == "minio-server" {
+                extParts := split(externalIdOf(resourceId), "/")
+                targetEndpoint := extParts.length > 1 ? join(slice(extParts, 1, extParts.length), "/") : ""
+                if m.flag("hasInfo") {
+                    for s in info.rows("servers") {
+                        if s.text("endpoint") == targetEndpoint {
+                            drives := s.rows("drives")
+                            var usedSum = 0
+                            var onlineCount = 0
+                            for d in drives {
+                                usedSum = usedSum + d.num("usedspace")
+                                if toLower(d.text("state")) == "ok" { onlineCount = onlineCount + 1 }
+                            }
+                            pushPoint(series, "Drive used", "GiB", timestamp, gib(usedSum))
+                            pushPoint(series, "Drives online", "drives", timestamp, onlineCount)
+                            if s.get("uptime").kind() == "number" {
+                                pushPoint(series, "Uptime", "hours", timestamp, round(s.num("uptime") / 36) / 100)
+                            }
+                            break
+                        }
+                    }
+                }
+                return ClientReply.Ok(jsonValue(series))
+            }
+
+            if resourceTypeId == "bucket" && m.flag("hasUsage") {
+                u := usage.get("bucketsUsageInfo").get(externalIdOf(resourceId))
+                if u.kind() == "object" {
+                    if u.get("size").kind() == "number" {
+                        pushPoint(series, "Size", "GiB", timestamp, gib(u.num("size")))
+                    }
+                    if u.get("objectsCount").kind() == "number" {
+                        pushPoint(series, "Objects", "objects", timestamp, u.num("objectsCount"))
+                    }
+                    if u.get("versionsCount").kind() == "number" {
+                        pushPoint(series, "Versions", "versions", timestamp, u.num("versionsCount"))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(series))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+        capabilities
+    }
+}

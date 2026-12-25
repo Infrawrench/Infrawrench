@@ -1,0 +1,236 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    split, join, indexOf, substring, len, toLower
+} from "std/str"
+import { floor } from "std/math"
+import { Bytes, utf8, fromBase64, concatBytes, noBytes } from "std/bytes"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedApiCall } from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func capellaApiBase() string { return "https://cloudapi.cloud.couchbase.com" }
+export func capellaVendor() string { return "Capella" }
+
+func perPage() number { return 100 }
+func maxPages() number { return 100 }
+
+export func isUnavailableStatus(status: number) bool {
+    return status == 403 || status == 404 || status == 422
+}
+
+func friendlyError(status: number, rawErr: string) string {
+    if status == 401 {
+        return "Capella API error 401: the API key was rejected or has expired. Create a new one under Organization Settings, API Keys in the Capella UI."
+    }
+    brace := indexOf(rawErr, "{")
+    if brace >= 0 {
+        parsed := readJson(substring(rawErr, brace, len(rawErr)))
+        if parsed.kind() == "object" {
+            msg := parsed.text("message")
+            if msg != "" {
+                hint := parsed.text("hint")
+                return "Capella API error " + status + ": " + msg + (hint != "" ? " " + hint : "")
+            }
+        }
+    }
+    return rawErr
+}
+
+func makeConfig(ctx: Json) Json {
+    baseUrl := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : capellaApiBase()
+    return Json {
+        vendor: capellaVendor(),
+        baseUrl,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + ctx.text("apiKey")
+        },
+        contentType: "with-body"
+    }
+}
+
+export func capellaRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    res := typedApiCall(makeConfig(ctx), httpService, method, path, query, body, "json")
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        msg := status > 0 ? friendlyError(status, rawErr) : rawErr
+        return Json { ok: false, status, body: null, error: msg }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+export func capellaGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return capellaRequest(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func capellaPost(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return capellaRequest(ctx, httpService, "POST", path, Json {}, body)
+}
+
+export func capellaPut(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return capellaRequest(ctx, httpService, "PUT", path, Json {}, body)
+}
+
+export func capellaPatch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return capellaRequest(ctx, httpService, "PATCH", path, Json {}, body)
+}
+
+export func capellaDelete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    return capellaRequest(ctx, httpService, "DELETE", path, Json {}, jsonValue(null))
+}
+
+export func rowsAt(path: string, key: string, answer: Json) Json {
+    pageObj := answer.present() ? answer : Json {}
+    checked := requireListPage(pageObj, capellaVendor(), path, key)
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+    }
+    return Json { ok: true, status: 200, items: checked.rows("items"), error: "" }
+}
+
+export func capellaList(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    var out: Json[] = []
+    var page = 1
+    for page <= maxPages() {
+        res := capellaGet(ctx, httpService, path, Json { page, perPage: perPage() })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := rowsAt(path, "data", body)
+        if !checked.flag("ok") { return checked }
+        rows := checked.rows("items")
+        for r in rows { out.push(r) }
+        cursor := body.kind() == "object" ? body.get("cursor") : jsonValue(null)
+        pages := cursor.kind() == "object" ? cursor.get("pages") : jsonValue(null)
+        lastVal := pages.kind() == "object" ? pages.get("last") : jsonValue(null)
+        lastPage := lastVal.kind() == "number" ? lastVal.asNum() : page
+        if page >= lastPage || rows.length == 0 {
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(capellaVendor(), path, out.length, maxPages(), 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage() }
+}
+
+// ---------------------------------------------------------------------------
+// Composite external IDs (percent-encoded segments joined by "/")
+// ---------------------------------------------------------------------------
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+func hexToBytes(hex: string) Bytes {
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    n := len(hex)
+    if n == 0 || n % 2 != 0 { return noBytes() }
+    var byteVals: number[] = []
+    var i = 0
+    for i + 1 < n {
+        hi := hexNibble(substring(hex, i, i + 1))
+        lo := hexNibble(substring(hex, i + 1, i + 2))
+        if hi < 0 || lo < 0 { return noBytes() }
+        byteVals.push(hi * 16 + lo)
+        i = i + 2
+    }
+    var b64 = ""
+    var j = 0
+    total := byteVals.length
+    for j < total {
+        b0 := byteVals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := byteVals[j + 1]
+            b2 := byteVals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := byteVals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return fromBase64(b64)
+}
+
+export func decodeUrlComponent(text: string) string {
+    chars := split(text, "")
+    var parts: Bytes[] = []
+    var hexBuf = ""
+    var i = 0
+    for i < chars.length {
+        if chars[i] == "%" && i + 2 < chars.length {
+            h1 := chars[i + 1]
+            h2 := chars[i + 2]
+            if hexNibble(h1) >= 0 && hexNibble(h2) >= 0 {
+                hexBuf = hexBuf + h1 + h2
+                i = i + 3
+                continue
+            }
+            return ""
+        }
+        if hexBuf != "" {
+            dec := hexToBytes(hexBuf)
+            if !dec.present() { return "" }
+            parts.push(dec)
+            hexBuf = ""
+        }
+        parts.push(utf8(chars[i]))
+        i = i + 1
+    }
+    if hexBuf != "" {
+        dec := hexToBytes(hexBuf)
+        if !dec.present() { return "" }
+        parts.push(dec)
+    }
+    if parts.length == 0 { return "" }
+    combined := concatBytes(parts)
+    if !combined.present() || !combined.validUtf8() { return "" }
+    return combined.text()
+}
+
+export func joinId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts {
+        encoded.push(encodeUrlComponent(p))
+    }
+    return join(encoded, "/")
+}
+
+export func splitId(externalId: string, count: number) Json {
+    rawParts := split(externalId, "/")
+    if rawParts.length != count {
+        return Json { ok: false, parts: [], error: "Capella plugin: malformed id \"" + externalId + "\"" }
+    }
+    var decoded: string[] = []
+    for p in rawParts {
+        d := decodeUrlComponent(p)
+        if d == "" {
+            return Json { ok: false, parts: [], error: "Capella plugin: malformed id \"" + externalId + "\"" }
+        }
+        decoded.push(d)
+    }
+    return Json { ok: true, parts: decoded, error: "" }
+}

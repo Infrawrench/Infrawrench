@@ -1,0 +1,329 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, indexOf, substring, len, contains, startsWith, endsWith, replace } from "std/str"
+import { round, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+
+export func pluginId() string { return "boat" }
+
+export func onlineStates() string[] {
+    return ["ready", "idle", "running"]
+}
+
+export func sandboxSizeIds() string[] {
+    return ["small", "default", "large", "xlarge"]
+}
+
+export func webhookEvents() string[] {
+    return [
+        "sandbox.ready",
+        "sandbox.error",
+        "sandbox.archived",
+        "sandbox.hydrated",
+        "sandbox.degraded",
+        "sandbox.recovered"
+    ]
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    createdAt: string
+) Json {
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+}
+
+export func externalOf(resourceId: string) string {
+    return externalIdOf(resourceId)
+}
+
+export func formatLabels(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in labels.keys() {
+        parts.push(k + "=" + labels.text(k))
+    }
+    return join(parts, ", ")
+}
+
+func stripExportPrefix(raw: string) string {
+    t := trim(raw)
+    matches := findMatches("^export\\s+", "", t).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        prefix := matches[0].list()[0].asText()
+        if prefix != "" && startsWith(t, prefix) {
+            return substring(t, len(prefix), len(t))
+        }
+    }
+    return t
+}
+
+export func parseLabels(text: string) Json {
+    var out = Json {}
+    normalized := replace(text, "\r", "")
+    normalized = replace(normalized, "\n", ",")
+    for part in split(normalized, ",") {
+        p := trim(part)
+        if p == "" { continue }
+        eq := indexOf(p, "=")
+        key := trim(eq < 0 ? p : substring(p, 0, eq))
+        if !testPattern("^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$", "", key) {
+            return Json { ok: false, labels: Json {}, error: "boat plugin: \"" + key + "\" is not a valid label key" }
+        }
+        val := eq < 0 ? "" : trim(substring(p, eq + 1, len(p)))
+        out = out.set(key, jsonValue(val))
+    }
+    if out.keys().length > 20 {
+        return Json { ok: false, labels: Json {}, error: "boat plugin: at most 20 labels" }
+    }
+    return Json { ok: true, labels: out, error: "" }
+}
+
+export func parseEnv(text: string) Json {
+    var out = Json {}
+    for raw in split(text, "\n") {
+        line := stripExportPrefix(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        eq := indexOf(line, "=")
+        if eq < 0 {
+            return Json { ok: false, env: Json {}, error: "boat plugin: \"" + line + "\" is not KEY=value" }
+        }
+        key := trim(substring(line, 0, eq))
+        if !testPattern("^[A-Za-z_][A-Za-z0-9_]{0,127}$", "", key) {
+            return Json { ok: false, env: Json {}, error: "boat plugin: \"" + key + "\" is not a valid variable name" }
+        }
+        var val = trim(substring(line, eq + 1, len(line)))
+        if len(val) >= 2 {
+            if (startsWith(val, "\"") && endsWith(val, "\"")) || (startsWith(val, "'") && endsWith(val, "'")) {
+                val = substring(val, 1, len(val) - 1)
+            }
+        }
+        out = out.set(key, jsonValue(val))
+    }
+    return Json { ok: true, env: out, error: "" }
+}
+
+export func envVarNames(envContents: string) string[] {
+    var names: string[] = []
+    for raw in split(envContents, "\n") {
+        line := stripExportPrefix(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        eq := indexOf(line, "=")
+        key := trim(eq < 0 ? line : substring(line, 0, eq))
+        if key != "" && testPattern("^[A-Za-z_][A-Za-z0-9_]{0,127}$", "", key) && !includes(names, key) {
+            names.push(key)
+        }
+    }
+    return names
+}
+
+export func splitEndpoint(endpoint: string) Json {
+    t := trim(endpoint)
+    matches := findMatches("^\\[?([^\\]]+?)\\]?:(\\d+)$", "", t).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 3 { return jsonValue(null) }
+    return Json { host: parts[1].asText(), port: parseNumber(parts[2].asText()) }
+}
+
+export func sshCommand(ip: string, endpoint: string) string {
+    if endpoint != "" {
+        relay := splitEndpoint(endpoint)
+        if relay.present() {
+            return "ssh -p " + relay.num("port") + " user@" + relay.text("host")
+        }
+    }
+    if ip == "" { return "" }
+    host := contains(ip, ":") ? "[" + ip + "]" : ip
+    return "ssh user@" + host
+}
+
+func gb(bytesVal: Json) number {
+    if bytesVal.kind() != "number" { return 0 }
+    return round((bytesVal.asNum() / 1000000000) * 100) / 100
+}
+
+export func mapSandbox(s: Json, accountId: string) Json {
+    id := s.text("id")
+    ip := s.text("ip")
+    endpoint := s.text("sshEndpoint")
+    state := s.text("state")
+    isOnline := includes(onlineStates(), state)
+    ttlVal := s.get("ttlSeconds")
+    hasNumericTtl := ttlVal.kind() == "number"
+    isNullTtl := ttlVal.kind() == "null"
+    costObj := s.get("cost")
+    hasCost := costObj.kind() == "object" && costObj.get("dollars").kind() == "number"
+    teamObj := s.get("team")
+
+    var fields = Json {
+        name: s.text("name"),
+        state,
+        online: isOnline,
+        size: s.text("type"),
+        vcpus: s.get("vcpu").kind() == "number" ? s.num("vcpu") : 0,
+        memoryGb: s.get("memoryGB").kind() == "number" ? s.num("memoryGB") : 0,
+        billingMultiplier: s.get("billingMultiplier").kind() == "number" ? s.num("billingMultiplier") : 0,
+        health: s.text("health"),
+        healthReason: s.text("healthReason"),
+        error: s.text("error"),
+        environment: s.text("environment"),
+        environmentVersion: s.text("environmentVersion"),
+        autoStopAt: s.text("archiveAfter"),
+        autoStopDisabled: isNullTtl && isOnline,
+        subdomain: s.text("subdomain"),
+        labels: formatLabels(s.get("labels")),
+        organization: teamObj.kind() == "object" ? teamObj.text("name") : "",
+        access: s.text("access"),
+        visibility: s.text("visibility"),
+        createdBy: s.text("createdBy"),
+        snapshots: s.flag("snapshots"),
+        monitoring: s.flag("monitoring"),
+        lastSnapshotAt: s.text("snapshotCompletedAt"),
+        setupStatus: s.text("setupStatus"),
+        setupError: s.text("setupError"),
+        stoppedAt: s.text("stoppedAt"),
+        dataExpiredAt: s.text("dataExpiredAt"),
+        createdAt: s.text("createdAt")
+    }
+    fields = fields.set("ttlSeconds", hasNumericTtl ? jsonValue(ttlVal.asNum()) : jsonValue(""))
+    fields = fields.set("monthCost", hasCost ? jsonValue(round(costObj.num("dollars") * 10000) / 10000) : jsonValue(""))
+
+    outputs := Json {
+        ip,
+        sshEndpoint: endpoint,
+        sshCommand: sshCommand(ip, endpoint),
+        url: s.text("url")
+    }
+    displayName := s.text("name") != "" ? s.text("name") : id
+    return makeInstance(accountId, "sandbox", id, displayName, fields, outputs, s.text("createdAt"))
+}
+
+export func mapSavedSnapshot(s: Json, accountId: string) Json {
+    name := s.text("name")
+    fields := Json {
+        name,
+        status: s.text("status"),
+        error: s.text("error"),
+        sourceSandboxId: s.text("sourceSandboxId"),
+        size: s.text("type"),
+        sizeGb: gb(s.get("sizeBytes")),
+        createdAt: s.text("createdAt")
+    }
+    return makeInstance(accountId, "saved-snapshot", name, name, fields, Json {}, s.text("createdAt"))
+}
+
+export func mapEnvironment(e: Json, accountId: string) Json {
+    id := e.text("id")
+    names := envVarNames(e.text("envContents"))
+    var secretFilePaths: string[] = []
+    for sf in e.rows("secretFiles") {
+        p := sf.text("path")
+        if p != "" { secretFilePaths.push(p) }
+    }
+    var repoNames: string[] = []
+    for r in e.rows("selectedRepositories") {
+        rn := r.text("fullName") != "" ? r.text("fullName") : r.text("name")
+        if rn != "" { repoNames.push(rn) }
+    }
+    fields := Json {
+        name: e.text("name"),
+        isDefault: e.flag("isDefault"),
+        latestVersion: e.get("latestVersionNumber").kind() == "number" ? e.num("latestVersionNumber") : 0,
+        safeForThirdParties: e.flag("safeForThirdParties"),
+        passGithub: e.flag("passGithub"),
+        passSecrets: e.flag("passSecrets"),
+        passSandboxCredentials: e.flag("passSandboxCredentials"),
+        passAgentsCredentials: e.flag("passAgentsCredentials"),
+        proxyAiCredentials: e.flag("proxyAiCredentials"),
+        envVarNames: join(names, ", "),
+        envVarCount: names.length,
+        secretFiles: join(secretFilePaths, ", "),
+        repositories: join(repoNames, ", ")
+    }
+    displayName := e.text("name") != "" ? e.text("name") : id
+    return makeInstance(accountId, "environment", id, displayName, fields, Json {}, "")
+}
+
+export func mapWebhook(w: Json, accountId: string) Json {
+    id := w.text("id")
+    var evs: string[] = []
+    for ev in w.rows("events") {
+        s := ev.asText()
+        if s != "" { evs.push(s) }
+    }
+    fields := Json {
+        name: w.text("name"),
+        url: w.text("url"),
+        events: join(evs, ", "),
+        createdAt: w.text("createdAt"),
+        updatedAt: w.text("updatedAt")
+    }
+    displayName := w.text("name") != "" ? w.text("name") : (w.text("url") != "" ? w.text("url") : id)
+    return makeInstance(accountId, "webhook", id, displayName, fields, Json {}, w.text("createdAt"))
+}
+
+func scopeList(scopeVal: Json) string {
+    if !scopeVal.exists() || scopeVal.kind() == "null" { return "" }
+    if scopeVal.kind() == "string" {
+        return scopeVal.asText() == "*" ? "All" : scopeVal.asText()
+    }
+    if scopeVal.kind() == "array" {
+        var out: string[] = []
+        for item in scopeVal.list() {
+            out.push(item.asText())
+        }
+        return join(out, ", ")
+    }
+    return ""
+}
+
+export func mapApiKey(k: Json, accountId: string) Json {
+    id := k.text("id")
+    scope := k.get("scope")
+    hasScope := scope.kind() == "object"
+    var actions: string[] = []
+    if hasScope {
+        for a in scope.rows("actions") {
+            actions.push(a.asText())
+        }
+    }
+    expiresAt := k.text("expiresAt") != "" ? k.text("expiresAt") : (hasScope ? scope.text("expiresAt") : "")
+    keyPrefix := k.text("keyPrefix")
+    keyHint := keyPrefix != "" ? keyPrefix + "…" + k.text("keyLastFour") : ""
+    sandboxScope := k.text("sandboxId") != "" ? k.text("sandboxId") : (hasScope ? scopeList(scope.get("sandboxes")) : "")
+    fields := Json {
+        name: k.text("name"),
+        keyHint,
+        actions: join(actions, ", "),
+        admin: includes(actions, "*") || includes(actions, "account.admin") || !hasScope,
+        sandboxScope,
+        expiresAt,
+        neverExpires: expiresAt == "",
+        expired: k.flag("expired"),
+        lastUsedAt: k.text("lastUsedAt"),
+        createdAt: k.text("createdAt")
+    }
+    displayName := k.text("name") != "" ? k.text("name") : id
+    return makeInstance(accountId, "api-key", id, displayName, fields, Json {}, k.text("createdAt"))
+}

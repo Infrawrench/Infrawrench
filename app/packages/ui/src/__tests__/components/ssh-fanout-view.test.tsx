@@ -92,6 +92,22 @@ describe("SshFanoutView", () => {
     expect(onRun.mock.calls[1]?.[0]).toMatchObject({ overrideFreeze: true });
   });
 
+  it("does not carry freeze approval across a command or target change", async () => {
+    const onRun = vi.fn().mockResolvedValue({ kind: "freeze", message: "Change freeze in effect" });
+    render(<SshFanoutView targets={targets} sshKeys={[]} snippets={[]} onRun={onRun} />);
+    fireEvent.click(screen.getByLabelText(/web-01/));
+    fireEvent.change(screen.getByLabelText("Command"), { target: { value: "uptime" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run command…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run on 1 host" }));
+    await screen.findByText("Change freeze in effect");
+    fireEvent.change(screen.getByLabelText("Command"), { target: { value: "uname -r" } });
+    expect(screen.queryByText("Override freeze and run")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Run command…" }));
+    fireEvent.click(screen.getByLabelText(/web-02/));
+    expect(screen.queryByText("Run on 2 hosts")).toBeNull();
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
   it("groups results and diffs the outlier against the majority", async () => {
     const onRun = vi.fn().mockResolvedValue({
       kind: "results",

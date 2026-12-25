@@ -1,0 +1,99 @@
+import { jsonValue } from "std/json"
+import { appendQuery, requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func vercelApiBase() string {
+    return "https://api.vercel.com"
+}
+
+func maxPages() number {
+    return 500
+}
+
+func mergeTeamScope(ctx: Json, scoped: bool, query: Json) Json {
+    var q = query.kind() == "object" ? query : Json {}
+    if scoped {
+        tid := ctx.text("teamId")
+        if tid != "" && !q.get("teamId").exists() {
+            q = q.set("teamId", jsonValue(tid))
+        }
+    }
+    return q
+}
+
+export func vercelCall(ctx: Json, http: HttpHostServices, scoped: bool, method: string, path: string, query: Json, body: Json, responseAs: string) Json {
+    q := mergeTeamScope(ctx, scoped, query)
+    fullPath := appendQuery(path, q)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    headers := Json {
+        Authorization: "Bearer " + ctx.text("accessToken")
+    }
+    res := typedRestRequest(Json {
+        vendor: "Vercel",
+        url: vercelApiBase() + fullPath,
+        errorPath: fullPath,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        caCert: ctx.text("caCert"),
+        responseAs
+    }, http)
+    return res
+}
+
+export func vercelGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return vercelCall(ctx, http, true, "GET", path, query, jsonValue(null), "json")
+}
+
+export func vercelGetUnscoped(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return vercelCall(ctx, http, false, "GET", path, query, jsonValue(null), "json")
+}
+
+export func vercelPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return vercelCall(ctx, http, true, "POST", path, query, body, "json")
+}
+
+export func vercelPatch(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return vercelCall(ctx, http, true, "PATCH", path, query, body, "json")
+}
+
+export func vercelDelete(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return vercelCall(ctx, http, true, "DELETE", path, query, jsonValue(null), "json")
+}
+
+export func vercelGetAll(ctx: Json, http: HttpHostServices, scoped: bool, path: string, listKey: string, cursorParam: string, pageSize: number) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages() {
+        var q = Json {}
+        if pageSize > 0 {
+            q = q.set("limit", jsonValue(pageSize))
+        }
+        if cursor != "" {
+            q = q.set(cursorParam, jsonValue(cursor))
+        }
+        res := vercelCall(ctx, http, scoped, "GET", path, q, jsonValue(null), "json")
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Vercel", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, incomplete: true, items: [], error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        pagination := body.get("pagination")
+        nextVal := pagination.kind() == "object" ? pagination.get("next") : jsonValue(null)
+        nextCursor := nextVal.present() && nextVal.kind() != "null" ? nextVal.asText() : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Vercel", path, all.length, maxPages(), 0)
+    return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+}

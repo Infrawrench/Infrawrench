@@ -1,0 +1,228 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, len, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { now, sleep } from "std/time"
+import { findMatches } from "std/regex"
+import { finite, parseNumber } from "std/math"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func redisCloudApiUrl() string {
+    return "https://api.redislabs.com/v1"
+}
+
+func filterNonEmptyQuery(query: Json) Json {
+    if query.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        out = out.set(k, val)
+    }
+    return out
+}
+
+func friendlyError(status: number, raw: string) string {
+    jsonStart := indexOf(raw, "{")
+    if jsonStart >= 0 {
+        parsed := readJson(substring(raw, jsonStart, len(raw)))
+        if parsed.kind() == "object" {
+            desc := parsed.text("description")
+            errField := parsed.text("error")
+            detail := desc != "" ? desc : errField
+            if detail != "" {
+                return "Redis Cloud API error " + status + ": " + detail
+            }
+        }
+    }
+    if status == 401 {
+        return "Redis Cloud API error 401: the account key or user key was rejected. Check both keys, that the API is enabled for the account, and that the user key's CIDR allow list includes this server."
+    }
+    return raw
+}
+
+export func rcFetch(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    body: Json,
+    query: Json
+) Json {
+    baseUrl := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : redisCloudApiUrl()
+    fullPath := appendQuery(path, filterNonEmptyQuery(query))
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    headers := Json {
+        Accept: "application/json",
+        "x-api-key": ctx.text("accountKey"),
+        "x-api-secret-key": ctx.text("userKey")
+    }
+    var reqOpts = Json {
+        vendor: "Redis Cloud",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    if hasBody {
+        reqOpts = reqOpts.set("body", jsonValue(encodedBody))
+    }
+    res := typedRestRequest(reqOpts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawMsg := res.text("error")
+        msg := status > 0 ? friendlyError(status, rawMsg) : rawMsg
+        return Json {
+            ok: false,
+            status,
+            error: msg,
+            isTaskError: false
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: res.get("body")
+    }
+}
+
+export func taskFinished(task: Json) bool {
+    st := task.text("status")
+    return st == "processing-completed" || st == "processing-error"
+}
+
+export func taskErrorText(task: Json) string {
+    resp := task.get("response")
+    errObj := resp.get("error")
+    if errObj.kind() == "string" && errObj.asText() != "" {
+        return errObj.asText()
+    }
+    if errObj.kind() == "object" {
+        if errObj.text("description") != "" { return errObj.text("description") }
+        if errObj.text("type") != "" { return errObj.text("type") }
+    }
+    if task.text("description") != "" { return task.text("description") }
+    return "the operation failed"
+}
+
+export func taskErrorStatus(task: Json) number {
+    resp := task.get("response")
+    errObj := resp.get("error")
+    if errObj.kind() != "object" { return 0 }
+    named := errObj.text("status")
+    if named == "" { return 0 }
+    matches := findMatches("^\\s*(\\d{3})", "", named).list()
+    if matches.length == 0 { return 0 }
+    parts := matches[0].list()
+    if parts.length < 2 { return 0 }
+    n := parseNumber(parts[1].asText())
+    return finite(n) ? n : 0
+}
+
+export func failureStatus(res: Json) number {
+    if res.flag("isTaskError") {
+        return taskErrorStatus(res.get("task"))
+    }
+    return res.num("status")
+}
+
+export func saysSubscriptionHasNone(res: Json) bool {
+    status := failureStatus(res)
+    if !res.flag("isTaskError") {
+        return status == 400 || status == 404
+    }
+    return status != 401 && status != 403 && status != 429 && status < 500
+}
+
+export func waitForTask(
+    ctx: Json,
+    httpService: HttpHostServices,
+    initial: Json,
+    timeoutMs: number,
+    intervalMs: number
+) Json {
+    var task = initial.kind() == "object" ? initial : Json {}
+    pollDelay := ctx.get("pollIntervalMs").kind() == "number" ? ctx.num("pollIntervalMs") : intervalMs
+    deadline := now() + timeoutMs
+    for !taskFinished(task) && task.text("taskId") != "" && now() < deadline {
+        if pollDelay > 0 {
+            sleep(pollDelay)
+        }
+        tid := task.text("taskId")
+        res := rcFetch(ctx, httpService, "GET", "/tasks/" + encodeUrlComponent(tid), jsonValue(null), Json {})
+        if !res.flag("ok") {
+            return res
+        }
+        task = res.get("body")
+        if task.kind() != "object" { task = Json {} }
+    }
+    return Json { ok: true, task }
+}
+
+export func readViaTask(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    timeoutMs: number
+) Json {
+    started := rcFetch(ctx, httpService, "GET", path, jsonValue(null), Json {})
+    if !started.flag("ok") { return started }
+    waited := waitForTask(ctx, httpService, started.get("body"), timeoutMs, 750)
+    if !waited.flag("ok") { return waited }
+    task := waited.get("task")
+    if !taskFinished(task) {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Redis Cloud is still preparing " + path + "; refresh in a moment.",
+            isTaskError: false
+        }
+    }
+    if task.text("status") == "processing-error" {
+        return Json {
+            ok: false,
+            status: taskErrorStatus(task),
+            error: taskErrorText(task),
+            isTaskError: true,
+            task
+        }
+    }
+    return Json {
+        ok: true,
+        resource: task.get("response").get("resource")
+    }
+}
+
+export func submitTask(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    body: Json,
+    timeoutMs: number
+) Json {
+    started := rcFetch(ctx, httpService, method, path, body, Json {})
+    if !started.flag("ok") { return started }
+    waited := waitForTask(ctx, httpService, started.get("body"), timeoutMs, 1000)
+    if !waited.flag("ok") { return waited }
+    task := waited.get("task")
+    if task.text("status") == "processing-error" {
+        return Json {
+            ok: false,
+            status: taskErrorStatus(task),
+            error: "Redis Cloud rejected the change: " + taskErrorText(task),
+            isTaskError: true,
+            task
+        }
+    }
+    return Json {
+        ok: true,
+        task,
+        finished: taskFinished(task)
+    }
+}

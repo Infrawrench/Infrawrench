@@ -1,0 +1,109 @@
+import { readJson } from "std/json"
+import { toUpper } from "std/str"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { bar, field, heading, quiet, strong } from "./look"
+import { changedSettings, settingGroups } from "./settingRows"
+
+func Control(row: Json, value: string, locked: bool, change: (value: string) => void) {
+    on := value == "on" || value == "true"
+    kind := row.text("control")
+    return kind == "toggle" ? (
+        <button role="switch" ariaChecked={on} ariaLabel={row.text("label")} disabled={locked} onClick={() => { change(on ? "off" : "on") }}
+            class={on ? "relative w-9 h-5 rounded-full bg-accent shrink-0 disabled:opacity-60" : "relative w-9 h-5 rounded-full bg-surface-sunken border border-border-strong shrink-0 disabled:opacity-60"}>
+            <div ariaHidden class={on ? "absolute left-[18px] top-[3px] size-3.5 rounded-full bg-white" : "absolute left-[3px] top-[2px] size-3.5 rounded-full bg-on-surface-muted"} />
+        </button>
+    ) : kind == "select" ? (
+        <select ariaLabel={row.text("label")} disabled={locked} value={value} class={field()} onChange={(v: string) => { change(v) }}>
+            {row.rows("options").map((option) => (<option value={option.text("value")}>{option.text("label")}</option>))}
+        </select>
+    ) : kind == "number" || kind == "text" ? (
+        <input type={kind} ariaLabel={row.text("label")} disabled={locked} value={value} class={field() + (kind == "number" ? " w-28 text-right" : " w-48 font-mono text-xs")} onInput={(v: string) => { change(v) }} />
+    ) : (<span class="text-xs font-mono text-on-surface-faint" title="Managed by the provider">{value == "" ? "—" : value}</span>)
+}
+
+// A provider's settings of this resource as a form. Only what changed is sent.
+export func Settings(target: Target, scope: string, capability: Json, write: bool) {
+    var current = ""
+    var turn = 0
+    var settings: Json[] = []
+    var values = Json {}
+    var loading = false
+    var saving = false
+    var problem = ""
+    var search = ""
+    load := () => {
+        turn = turn + 1
+        ticket := turn
+        loading = true
+        problem = ""
+        spawn (() => {
+            answer := askResource(target, "manifest", Json {})
+            if ticket != turn { return }
+            loading = false
+            problem = answer.problem
+            settings = answer.problem != "" ? [] : readJson(answer.value.text("manifest")).rows("settings")
+            values = Json {}
+        })()
+    }
+    if current != scope {
+        current = scope
+        settings = []
+        saving = false
+        search = ""
+        load()
+    }
+    changed := changedSettings(settings, values)
+    apply := () => {
+        if saving || changed.length == 0 { return }
+        saving = true
+        problem = ""
+        mine := scope
+        sent := Json { changed }.get("changed").encode()
+        spawn (() => {
+            answer := askResource(target, "manifest-apply", Json { manifest: sent })
+            if current != mine { return }
+            saving = false
+            if answer.problem != "" { problem = answer.problem; return }
+            load()
+        })()
+    }
+    groups := settingGroups(settings, search)
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class={bar()}>
+                <span class={heading()}>{toUpper(capability.text("tabLabel") == "" ? "Settings" : capability.text("tabLabel"))}</span>
+                <div class="ml-auto flex items-center gap-2">
+                    <button class={quiet()} disabled={loading || saving} onClick={() => { load() }}>Reload</button>
+                    {write ? <button class={strong()} disabled={changed.length == 0 || saving || loading} onClick={() => { apply() }}>{saving ? "Applying…" : changed.length > 0 ? "Apply (" + changed.length + ")" : "Apply"}</button> : null}
+                </div>
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto px-6 py-5 flex flex-col gap-4">
+                {capability.text("description") != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{capability.text("description")}</p> : null}
+                {!loading && settings.length > 0 ? <input type="search" ariaLabel="Search settings" placeholder="Search settings…" value={search} class={field() + " w-full"} onInput={(v: string) => { search = v }} /> : null}
+                {problem != "" ? <p role="alert" class="rounded bg-red-500/10 px-3 py-2 text-xs text-danger whitespace-pre-wrap">{problem}</p> : null}
+                {loading ? <p role="status" class="text-sm text-on-surface-muted">Loading settings…</p> : settings.length == 0 && problem == "" ? <p class="text-sm text-on-surface-faint">No settings.</p>
+                    : settings.length > 0 && groups.length == 0 ? <p class="text-sm text-on-surface-faint">{"No settings match “" + search + "”."}</p> : null}
+                {!loading ? groups.map((group) => (
+                    <div class="flex flex-col gap-2 shrink-0">
+                        {group.name != "" ? <h2 class={heading()}>{toUpper(group.name)}</h2> : null}
+                        <div class="border border-border rounded-lg flex flex-col overflow-hidden">
+                            {group.rows.map((row, i) => (
+                                <div class={i == 0 ? "flex items-center justify-between gap-4 px-4 py-3" : "flex items-center justify-between gap-4 px-4 py-3 border-t border-border"}>
+                                    <div class="min-w-0 flex flex-col gap-0.5">
+                                        <div class="text-sm text-on-surface-secondary flex items-center gap-2">
+                                            <span>{row.text("label")}</span>
+                                            {changedSettings([row], values).length > 0 ? <span class="size-1.5 rounded-full bg-accent" ariaLabel="changed" /> : null}
+                                        </div>
+                                        {row.text("description") != "" ? <span class="text-xs text-on-surface-faint whitespace-normal">{row.text("description")}</span> : null}
+                                    </div>
+                                    <Control row={row} value={values.get(row.text("id")).kind() == "string" ? values.text(row.text("id")) : row.text("value")} locked={!write || saving} change={(v: string) => { values = values.set(row.text("id"), v) }} />
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                )) : null}
+            </div>
+        </div>
+    )
+}

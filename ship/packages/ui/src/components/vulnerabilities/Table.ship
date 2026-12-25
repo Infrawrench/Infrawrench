@@ -1,0 +1,92 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { widths } from "./model"
+import { includes } from "std/collections"
+import { Header, Cells, Severity, Running } from "./Cells"
+
+func Dismiss(row: string, everywhere: bool, reason: string, busy: bool, scope: (all: bool) => void, replace: (value: string) => void, submit: () => void, cancel: () => void) {
+    id := jsonField(row,"advisory")
+    label := jsonField(row,"scope")
+    return (
+        <div class="flex flex-col px-4 py-2.5 border-b border-border bg-surface-raised/50">
+            <div class="flex flex-wrap items-center gap-3 text-xs">
+                <div role="radiogroup" ariaLabel="Dismiss for" class="flex items-center gap-3 text-on-surface-secondary">
+                    <label class="flex items-center gap-1" htmlFor="vuln-artifact">
+                        <input type="radio" id="vuln-artifact" name="vuln-scope" class="size-[13px]" ariaLabel={label} checked={!everywhere}
+                            onChange={(v: bool) => { if v { scope(false) } }} />
+                        <span>{label}</span>
+                    </label>
+                    <label class="flex items-center gap-1" htmlFor="vuln-all">
+                        <input type="radio" id="vuln-all" name="vuln-scope" class="size-[13px]" ariaLabel="Everywhere" checked={everywhere}
+                            onChange={(v: bool) => { if v { scope(true) } }} />
+                        <span>Everywhere</span>
+                    </label>
+                </div>
+                <input id="vuln-reason" autoFocus={true} value={reason} maxLength={500} readOnly={busy}
+                    placeholder="Why is this acceptable? (optional)" ariaLabel={"Reason for dismissing " + id} onInput={replace}
+                    class="min-w-56 flex-1 rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface" />
+                <button disabled={busy} onClick={submit} class="rounded-lg border border-border px-2 py-1 text-xs text-on-surface hover:bg-surface-overlay disabled:opacity-50">{busy ? "Dismissing…" : "Confirm"}</button>
+                <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary" onClick={cancel}>Cancel</button>
+            </div>
+            <p class="mt-1 text-[11px] leading-[15.7px] text-on-surface-faint whitespace-normal">{"Hides " + id + (everywhere ? " on every artifact in the organization, including ones scanned later." : " on this artifact; a rebuild of the same repository stays dismissed.")}</p>
+        </div>
+    )
+}
+
+export func Findings(view: string, expanded: string, editing: string, pending: string[], everywhere: bool, reason: string,
+    more: () => void, open: (row: string) => void, service: (id: string) => void, expand: (id: string) => void, edit: (id: string) => void,
+    scope: (all: bool) => void, replace: (value: string) => void, submit: (row: string, restore: bool) => void) {
+    items := jsonSubArray(view,"rows")
+    w := widths(items,jsonSubArray(view,"services").length > 0)
+    return (
+        <div class="mb-6 flex flex-col overflow-x-auto rounded-xl border border-border shrink-0" role="table">
+            <div class="flex flex-col shrink-0" pixelMinWidth={w.minWidth}>
+                <Header w={w} />
+                {items.map((row) => (
+                    <div class="flex flex-col shrink-0">
+                        <Cells row={row} w={w} expanded={expanded == jsonField(row,"key")} busy={includes(pending,jsonField(row,"key"))} service={service}
+                            toggle={() => { expand(jsonField(row,"key")) }} dismiss={() => { edit(jsonField(row,"key")) }} />
+                        {expanded == jsonField(row,"key") ? (<Running row={row} open={open} />) : null}
+                        {editing == jsonField(row,"key") ? (
+                            <Dismiss row={row} everywhere={everywhere} reason={reason} busy={includes(pending,jsonField(row,"key"))} scope={scope}
+                                replace={replace} submit={() => { submit(row,false) }} cancel={() => { edit("") }} />
+                        ) : null}
+                    </div>
+                ))}
+                {parseNumber(jsonField(view,"more")) > 0 ? (
+                    <div class="border-t border-border px-4 py-2 text-xs">
+                        <button class="text-on-surface-tertiary underline hover:text-on-surface-secondary" onClick={more}>{"Show " + jsonField(view,"more") + " more"}</button>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func Accepted(rows: string[], expanded: bool, pending: string[], toggle: () => void, submit: (row: string, restore: bool) => void) {
+    return (
+        <div class="mb-8 flex flex-col shrink-0">
+            <button class="my-0.5 flex self-start items-center gap-1 text-sm font-medium text-on-surface-secondary hover:text-on-surface" ariaExpanded={expanded} onClick={toggle}>
+                <icon name={expanded ? "chevron-down" : "chevron-right"} class="size-3" />
+                <span>{"Dismissed (" + rows.length + ")"}</span>
+            </button>
+            <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">Accepted risks. Still collected, but hidden from the list above and from vulnerability alerts until restored.</p>
+            {expanded ? (
+                <div class="mt-3 flex flex-col overflow-x-auto rounded-xl border border-border">
+                    {rows.map((row,i) => (
+                        <div class={"flex items-start py-2.5 hover:bg-surface-raised " + (i == rows.length - 1 ? "" : "border-b border-border")}>
+                            <span class="px-4 font-mono text-xs text-on-surface-secondary">{jsonField(row,"advisory")}</span>
+                            <div class="px-3 pt-0.5 flex"><Severity row={row} muted={true} /></div>
+                            <div class="flex-1 flex flex-col px-3 text-xs">
+                                <span class="font-mono text-on-surface-tertiary">{jsonField(row,"artifact")}</span>
+                                <span class="text-on-surface-faint whitespace-normal">{jsonField(row,"note")}</span>
+                            </div>
+                            <button class="px-3 pt-0.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50" disabled={includes(pending,jsonField(row,"key"))}
+                                onClick={() => { submit(row,true) }}>{includes(pending,jsonField(row,"key")) ? "Restoring…" : "Restore"}</button>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}

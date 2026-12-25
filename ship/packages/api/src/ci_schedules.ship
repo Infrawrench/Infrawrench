@@ -1,0 +1,426 @@
+import { get as envGet } from "std/env"
+import { utf8 } from "std/bytes"
+import { includes } from "std/collections"
+import { hmacSha256Raw, uuid } from "std/crypto"
+import { matchesCron, nextCronRun, parseCron } from "std/cron"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor, max, min, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, endsWith, indexOf, join, padStart, replace, split, startsWith, substring, toLower, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt, jsonColumn, timeOrNull } from "./auth"
+import { Ci, ciGave, ciPlanProblem, ciRefused, proxyBase, proxyRead, repoKey, repoUrl, sourceOwnerKey } from "./ci_base"
+import { finishedReport, runJson } from "./ci_runs"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { githubRaw, githubTokenOr } from "./github"
+import { gitForgeBase } from "./git_forge"
+import { readToken } from "./git_tokens"
+import { requestOwn } from "./outbound"
+
+// The pipelines a repository keeps on its default branch: the ones run on a
+// schedule and the ones a person starts. Also a run's files and the usage.
+
+const MINUTE = 60000
+
+// Repositories whose CI is still on.
+const LIVE = "ci_schedules s LEFT JOIN ci_accounts a ON s.git_repository_id IS NULL AND a.installation_id = s.installation_id AND a.organization_id = s.organization_id LEFT JOIN ci_git_repositories g ON g.git_repository_id = s.git_repository_id AND g.organization_id = s.organization_id AND g.ci_enabled = TRUE WHERE (a.id IS NOT NULL OR g.id IS NOT NULL)"
+
+func listIn(row: Json, column: string) Json[] {
+    held := jsonColumn(row, column)
+    var none: Json[] = []
+    return held.kind() == "array" ? held.list() : none
+}
+
+func plainCron(source: string) string {
+    line := trim(source)
+    return match line { "@yearly" => "0 0 1 1 *", "@annually" => "0 0 1 1 *", "@monthly" => "0 0 1 * *", "@weekly" => "0 0 * * 0", "@daily" => "0 0 * * *", "@midnight" => "0 0 * * *", "@hourly" => "0 * * * *", _ => line }
+}
+
+func readable(line: string) bool { return match parseCron(line) { ok(_) => true, err(_) => false } }
+
+// Whether any day in the next four years fits, so 30 February is never due.
+export func hasDay(line: string, after: number) bool {
+    var parts: string[] = []
+    for part in split(replace(line, "\t", " "), " ") { if part != "" { parts.push(part) } }
+    days := "0 0 " + parts[2] + " " + parts[3] + " " + parts[4]
+    start := floor(after / 86400000) * 86400000
+    var i = 1
+    for i < 1461 {
+        if matchesCron(days, start + i * 86400000) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func dueAt(sources: Json[], at: number) bool {
+    for source in sources {
+        line := plainCron(source.asText())
+        if readable(line) && matchesCron(line, at) { return true }
+    }
+    return false
+}
+
+func nextDue(sources: Json[], after: number) Json {
+    var soonest = 0
+    for source in sources {
+        line := plainCron(source.asText())
+        if readable(line) && hasDay(line, after) {
+            at := nextCronRun(line, after)
+            if soonest == 0 || at < soonest { soonest = at }
+        }
+    }
+    return soonest > 0 ? jsonValue(isoFromMillis(soonest)) : jsonValue(null)
+}
+
+func repositories(services: ApiServices, orgId: string) Ci {
+    found := findRows(services.db, "SELECT s.* FROM " + LIVE + " AND s.organization_id = $1 ORDER BY s.repo_full_name", [jsonValue(orgId)])
+    return found.problem != "" ? ciRefused("The repositories could not be read.", 500) : ciGave(jsonValue(found.rows))
+}
+
+func scheduledOf(row: Json, now: number) Json {
+    var pipelines: Json[] = []
+    for p in listIn(row, "pipelines") { pipelines.push(Json { file: p.text("file"), name: p.text("name"), cron: p.get("cron"), nextRunAt: nextDue(p.rows("cron"), now) }) }
+    return Json {
+        installationId: row.num("installation_id"), repoFullName: row.text("repo_full_name"), defaultBranch: row.text("default_branch"),
+        sha: row.text("sha") != "" ? row.get("sha") : jsonValue(null), pipelines, refreshedAt: timeOrNull(row, "refreshed_at"), error: row.text("error") != "" ? row.get("error") : jsonValue(null)
+    }
+}
+
+func manualOf(row: Json) Json[] {
+    var out: Json[] = []
+    for p in listIn(row, "manual") { out.push(Json { file: p.text("file"), name: p.text("name"), inputs: p.get("inputs") }) }
+    return out
+}
+
+export func listCiSchedules(services: ApiServices, orgId: string) Ci {
+    found := repositories(services, orgId)
+    if found.problem != "" { return found }
+    var schedules: Json[] = []
+    for row in found.value.list() { if listIn(row, "pipelines").length > 0 || row.text("error") != "" { schedules.push(scheduledOf(row, currentMillis(services))) } }
+    return ciGave(Json { schedules })
+}
+
+export func listCiManual(services: ApiServices, orgId: string) Ci {
+    found := repositories(services, orgId)
+    if found.problem != "" { return found }
+    var out: Json[] = []
+    for row in found.value.list() {
+        pipelines := manualOf(row)
+        if pipelines.length > 0 { out.push(scheduledOf(row, 0).dropKey("error").set("pipelines", jsonValue(pipelines))) }
+    }
+    return ciGave(Json { repositories: out })
+}
+
+// Every repository, with both kinds of pipeline.
+export func listCiRepositories(services: ApiServices, orgId: string) Ci {
+    found := repositories(services, orgId)
+    if found.problem != "" { return found }
+    var out: Json[] = []
+    for row in found.value.list() { out.push(scheduledOf(row, currentMillis(services)).set("manual", jsonColumn(row, "manual").kind() == "array" ? jsonValue(manualOf(row)) : jsonValue(null))) }
+    return ciGave(jsonValue(out))
+}
+
+func branchFits(branch: string) bool {
+    if branch == "" || branch.length > 255 || branch == "@" || testPattern("[\\x00-\\x20\\x7f~^:?*\\[\\\\]", "", branch) { return false }
+    for part in ["..", "@{", "//"] { if contains(branch, part) { return false } }
+    for part in ["-", "/", "refs/"] { if startsWith(branch, part) { return false } }
+    for part in ["/", ".", ".lock"] { if endsWith(branch, part) { return false } }
+    return true
+}
+
+func inputText(value: Json) string { return value.kind() == "string" ? value.asText() : value.encode() }
+
+func inputProblem(input: Json, given: Json) string {
+    name := input.text("name")
+    kind := input.text("type")
+    raw := given.present() ? inputText(given) : ""
+    if !given.present() || raw == "" && (kind != "string" || input.flag("required")) { return input.get("default").kind() != "string" && input.flag("required") ? name + " is required." : "" }
+    if utf8(raw).size() > 8192 { return name + " is over 8 KiB." }
+    if testPattern("\\x00", "", raw) { return name + " contains a NUL character." }
+    if kind == "boolean" && raw != "true" && raw != "false" { return name + " is true or false." }
+    if kind == "number" && !testPattern("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$", "", trim(raw)) { return name + " is a number." }
+    if kind == "choice" {
+        var options: string[] = []
+        for one in input.rows("options") { options.push(one.asText()) }
+        if !includes(options, raw) { return name + " is one of " + join(options, ", ") + "." }
+    }
+    return ""
+}
+
+func inputProblems(inputs: Json[], given: Json) string {
+    var said: string[] = []
+    for name in given.keys() {
+        var declared = false
+        for input in inputs { if input.text("name") == name { declared = true } }
+        if !declared { said.push("The pipeline declares no input " + name + ".") }
+    }
+    for input in inputs {
+        problem := inputProblem(input, given.get(input.text("name")))
+        if problem != "" { said.push(problem) }
+    }
+    return join(said, " ")
+}
+
+func hex4(n: number) string {
+    digits := "0123456789abcdef"
+    var out = ""
+    var left = n
+    for left > 0 {
+        out = substring(digits, left % 16, left % 16 + 1) + out
+        left = floor(left / 16)
+    }
+    return padStart(out, 4, "0")
+}
+
+func packet(text: string) string { return hex4(utf8(text).size() + 4) + text }
+
+// The commit a branch is on, "" when there is none.
+func branchHead(services: ApiServices, row: Json, branch: string) Ci {
+    repo := row.text("repo_full_name")
+    if row.text("git_repository_id") == "" {
+        reply := githubRaw(services, row.num("installation_id"), "GET", "/repos/" + repo + "/branches/" + encodeUrlComponent(branch), jsonValue(null))
+        if reply.num("status") == 404 { return ciGave(jsonValue("")) }
+        if reply.num("status") != 200 { return ciRefused(repo + " could not be read; try again.", 409) }
+        return ciGave(jsonValue(readJson(reply.text("body")).get("commit").text("sha")))
+    }
+    token := readToken(services, row.text("git_repository_id"), "manual", 600)
+    if token.problem != "" { return ciRefused(repo + " could not be read; try again.", 409) }
+    wanted := "refs/heads/" + branch
+    headers := Json {
+        authorization: "Basic " + utf8("x-access-token:" + token.token).base64(), "git-protocol": "version=2", "content-type": "application/x-git-upload-pack-request",
+        accept: "application/x-git-upload-pack-result", "user-agent": "infrawrench-ci"
+    }
+    reply := requestOwn(services, "POST", repoUrl(repo, row.text("git_repository_id")) + ".git/git-upload-pack", headers, packet("command=ls-refs\n") + packet("agent=infrawrench-ci\n") + "0001" + packet("ref-prefix " + wanted + "\n") + "0000")
+    if reply.num("status") == 404 { return ciGave(jsonValue("")) }
+    if reply.num("status") != 200 { return ciRefused(repo + " could not be read; try again.", 409) }
+    for line in split(reply.text("body"), "\n") {
+        // Each line is its length, the commit, a space and the ref.
+        if testPattern("[0-9a-f]{40} ", "", line) && endsWith(split(line, " ")[1], wanted) && split(line, " ")[1] == wanted {
+            oid := split(line, " ")[0]
+            return ciGave(jsonValue(substring(oid, oid.length - 40, oid.length)))
+        }
+    }
+    return ciGave(jsonValue(""))
+}
+
+export func startManualRun(services: ApiServices, orgId: string, userId: string, actor: string, wanted: Json) Ci {
+    plan := ciPlanProblem(services, orgId)
+    if plan != "" { return ciRefused(plan, 402) }
+    asked := wanted.text("repoFullName")
+    found := findRow(services.db, "SELECT s.* FROM " + LIVE + " AND s.organization_id = $1 AND s.installation_id = $2 AND s.repo_full_name = $3 LIMIT 1", [jsonValue(orgId), jsonValue(wanted.num("installationId")), jsonValue(asked)])
+    if found.problem != "" { return ciRefused("The repository could not be read.", 500) }
+    row := found.row
+    if row.text("id") == "" { return ciRefused("No repository " + asked + " runs CI here.", 404) }
+    var pipeline = Json {}
+    for p in listIn(row, "manual") { if p.text("file") == wanted.text("pipelineFile") && pipeline.text("file") == "" { pipeline = p } }
+    if pipeline.text("file") == "" { return ciRefused(row.text("repo_full_name") + " has no pipeline " + wanted.text("pipelineFile") + " with on.manual on " + row.text("default_branch") + ".", 404) }
+    branch := trim(wanted.text("branch")) != "" ? trim(wanted.text("branch")) : row.text("default_branch")
+    if !branchFits(branch) { return ciRefused("\"" + branch + "\" is not a branch name.", 400) }
+    given := wanted.get("inputs").kind() == "object" ? wanted.get("inputs") : Json {}
+    problems := inputProblems(pipeline.rows("inputs"), given)
+    if problems != "" { return ciRefused(problems, 400) }
+    head := branchHead(services, row, branch)
+    if head.problem != "" { return head }
+    if head.value.asText() == "" { return ciRefused(row.text("repo_full_name") + " has no branch " + branch + ".", 404) }
+    var inputs = Json {}
+    for name in given.keys() { inputs = inputs.set(name, jsonValue(inputText(given.get(name)))) }
+    id := uuid()
+    made := findRow(services.db, "INSERT INTO ci_runs (id, organization_id, installation_id, git_repository_id, repo_full_name, owner_key, repo_key, event, pipeline_file, inputs, branch, head_ref, default_branch, sha, actor_login, started_by_user_id, status, dedupe_key) VALUES ($1, $2, $3, $4, $5, $6, $7, 'manual', $8, $9, $10, $10, $11, $12, $13, $14, 'queued', $15) RETURNING *", [
+        jsonValue(id), jsonValue(orgId), row.get("installation_id"), orNull(row.text("git_repository_id")), row.get("repo_full_name"), jsonValue(sourceOwnerKey(row.text("repo_full_name"), row.text("git_repository_id"))), jsonValue(repoKey(row.text("repo_full_name"))),
+        pipeline.get("file"), jsonValue(inputs.encode()), jsonValue(branch), row.get("default_branch"), head.value, orNull(actor), orNull(userId), jsonValue("manual:" + id)
+    ])
+    return made.row.text("id") != "" ? ciGave(runJson(made.row, "")) : ciRefused("The run could not be recorded.", 409)
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+// Remembers a repository so its pipelines are read, at once when `soon`.
+export func noteRepository(services: ApiServices, orgId: string, installationId: number, gitRepositoryId: string, repo: string, defaultBranch: string, soon: bool) void {
+    now := isoFromMillis(currentMillis(services))
+    kept := findRow(services.db, "INSERT INTO ci_schedules (id, organization_id, installation_id, git_repository_id, repo_full_name, default_branch, refresh_after) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (installation_id, repo_full_name) DO UPDATE SET organization_id = excluded.organization_id, git_repository_id = excluded.git_repository_id, default_branch = excluded.default_branch" + (soon ? ", refresh_after = excluded.refresh_after" : ""), [
+        jsonValue(uuid()), jsonValue(orgId), jsonValue(installationId), orNull(gitRepositoryId), jsonValue(repo), jsonValue(defaultBranch), jsonValue(now)
+    ])
+    if kept.problem != "" { eprintln("[ci] could not note " + repo + " for its schedules: " + kept.problem) }
+}
+
+func scheduleEntries(pipelines: Json) Json[] {
+    var out: Json[] = []
+    if pipelines.kind() != "array" { return out }
+    for p in pipelines.list() {
+        var cron: Json[] = []
+        if p.get("cron").kind() == "array" { for c in p.rows("cron") { if c.kind() == "string" && cron.length < 16 { cron.push(c) } } }
+        if p.get("file").kind() == "string" && p.get("text").kind() == "string" && p.text("text").length <= 262144 && cron.length > 0 && out.length < 32 {
+            out.push(Json { file: p.text("file"), name: p.get("name").kind() == "string" ? p.text("name") : p.text("file"), cron, text: p.text("text") })
+        }
+    }
+    return out
+}
+
+func manualEntries(manual: Json) Json[] {
+    var out: Json[] = []
+    if manual.kind() != "array" { return out }
+    for p in manual.list() {
+        var inputs: Json[] = []
+        var good = p.get("file").kind() == "string"
+        if p.get("inputs").kind() == "array" {
+            for i, raw := range p.rows("inputs") {
+                if i < 32 {
+                    kind := raw.text("type")
+                    if raw.get("name").kind() != "string" || !includes(["string", "boolean", "choice", "number"], kind) { good = false }
+                    var input = Json { name: raw.text("name"), type: kind }
+                    if raw.get("description").kind() == "string" { input = input.set("description", raw.get("description")) }
+                    input = input.set("required", jsonValue(raw.flag("required")))
+                    if raw.get("default").kind() == "string" { input = input.set("default", raw.get("default")) }
+                    if kind == "choice" && raw.get("options").kind() == "array" {
+                        var options: Json[] = []
+                        for o in raw.rows("options") { if o.kind() == "string" { options.push(o) } }
+                        input = input.set("options", jsonValue(options))
+                    }
+                    inputs.push(input)
+                }
+            }
+        }
+        if good && out.length < 32 { out.push(Json { file: p.text("file"), name: p.get("name").kind() == "string" ? p.text("name") : p.text("file"), inputs }) }
+    }
+    return out
+}
+
+func readRepository(services: ApiServices, row: Json) void {
+    now := currentMillis(services)
+    token := row.text("git_repository_id") != "" ? readToken(services, row.text("git_repository_id"), "schedules", 3600).token : githubTokenOr(services, row.num("installation_id")).text("token")
+    repo := row.text("repo_full_name")
+    read := token == "" ? ciRefused("The repository could not be opened.", 0) : proxyRead(services, "POST", "/v1/schedules/read", Json {
+        repo: repoUrl(repo, row.text("git_repository_id")) + ".git", branch: row.text("default_branch"), "default-branch": row.text("default_branch"),
+        owner: sourceOwnerKey(repo, row.text("git_repository_id")), "repo-id": repoKey(repo), token
+    }.encode())
+    if read.problem != "" {
+        good := row.text("read_ok_at") != "" ? isoMillis(row.text("read_ok_at")) : isoMillis(row.text("created_at"))
+        // Unreadable for a day: gone, or no longer ours to read.
+        if now - good > 86400000 {
+            _gone := rowsOrLog(services.db, "ci", "DELETE FROM ci_schedules WHERE id = $1", [row.get("id")])
+            return
+        }
+        _kept := rowsOrLog(services.db, "ci", "UPDATE ci_schedules SET error = $1, refreshed_at = $2, refresh_after = $3, manual = COALESCE(manual, '[]') WHERE id = $4", [jsonValue(read.problem), jsonValue(isoFromMillis(now)), jsonValue(isoFromMillis(now + 15 * MINUTE)), row.get("id")])
+        return
+    }
+    pipelines := scheduleEntries(read.value.get("pipelines"))
+    var problems: string[] = []
+    if read.value.get("problems").kind() == "array" { for p in read.value.rows("problems") { if p.kind() == "string" { problems.push(p.asText()) } } }
+    _kept := rowsOrLog(services.db, "ci", "UPDATE ci_schedules SET sha = $1, pipelines = $2, manual = $3, error = $4, refreshed_at = $5, read_ok_at = $5, refresh_after = $6 WHERE id = $7", [
+        orNull(read.value.text("commit")), jsonValue(jsonValue(pipelines).encode()), jsonValue(jsonValue(manualEntries(read.value.get("manual"))).encode()), orNull(substring(join(problems, "; "), 0, 4000)),
+        jsonValue(isoFromMillis(now)), jsonValue(isoFromMillis(now + (pipelines.length > 0 ? 60 : 10080) * MINUTE)), row.get("id")
+    ])
+}
+
+// Reads a few repositories whose pipelines are due another look.
+export func refreshSchedules(services: ApiServices) void {
+    now := currentMillis(services)
+    for due in rowsOrLog(services.db, "ci", "SELECT id FROM ci_schedules WHERE refresh_after <= $1 OR manual IS NULL ORDER BY refresh_after LIMIT 5", [jsonValue(isoFromMillis(now))]) {
+        for row in rowsOrLog(services.db, "ci", "UPDATE ci_schedules SET refresh_after = $1 WHERE id = $2 AND (refresh_after <= $3 OR manual IS NULL) RETURNING *", [jsonValue(isoFromMillis(now + 2 * MINUTE)), due.get("id"), jsonValue(isoFromMillis(now))]) { readRepository(services, row) }
+    }
+}
+
+// Queues what its cron says is due, catching up at most five minutes.
+export func fireDueSchedules(services: ApiServices) number {
+    minute := floor(currentMillis(services) / MINUTE) * MINUTE
+    at := jsonValue(isoFromMillis(minute))
+    var queued = 0
+    for row in rowsOrLog(services.db, "ci", "SELECT s.* FROM " + LIVE + " AND s.sha IS NOT NULL AND (s.fired_through IS NULL OR s.fired_through < $1)", [at]) {
+        pipelines := listIn(row, "pipelines")
+        if pipelines.length > 0 {
+            repo := row.text("repo_full_name")
+            if ciPlanProblem(services, row.text("organization_id")) == "" {
+                var m = row.text("fired_through") == "" ? minute : max(isoMillis(row.text("fired_through")) + MINUTE, minute - 4 * MINUTE)
+                for m <= minute {
+                    for p in pipelines {
+                        if dueAt(p.rows("cron"), m) {
+                            made := findRow(services.db, "INSERT INTO ci_runs (id, organization_id, installation_id, git_repository_id, repo_full_name, owner_key, repo_key, event, pipeline_file, pipeline_text, branch, head_ref, default_branch, sha, status, dedupe_key) VALUES ($1, $2, $3, $4, $5, $6, $7, 'schedule', $8, $9, $10, $10, $10, $11, 'queued', $12) ON CONFLICT DO NOTHING RETURNING id", [
+                                jsonValue(uuid()), row.get("organization_id"), row.get("installation_id"), orNull(row.text("git_repository_id")), row.get("repo_full_name"), jsonValue(sourceOwnerKey(repo, row.text("git_repository_id"))), jsonValue(repoKey(repo)),
+                                p.get("file"), p.get("text"), row.get("default_branch"), row.get("sha"), jsonValue("schedule:" + row.num("installation_id") + ":" + toLower(repo) + ":" + p.text("file") + ":" + isoFromMillis(m))
+                            ])
+                            if made.row.text("id") != "" { queued = queued + 1 }
+                        }
+                    }
+                    m = m + MINUTE
+                }
+            }
+            _through := rowsOrLog(services.db, "ci", "UPDATE ci_schedules SET fired_through = $1 WHERE id = $2 AND (fired_through IS NULL OR fired_through < $1)", [at, row.get("id")])
+        }
+    }
+    return queued
+}
+
+func urlSafe(base64: string) string { return replace(replace(replace(base64, "+", "-"), "/", "_"), "=", "") }
+
+// A link to one file a job kept, good for a quarter of an hour.
+export func downloadLink(services: ApiServices, orgId: string, id: string, job: string, path: string) Ci {
+    found := finishedReport(services, orgId, id)
+    if found.problem != "" { return found }
+    var file = Json {}
+    for p in found.value.get("report").get("result").rows("pipelines") {
+        for j in p.get("report").rows("jobs") { if j.text("id") == job { for d in j.rows("downloads") { if d.text("path") == path && file.text("path") == "" { file = d } } } }
+    }
+    if file.text("path") == "" { return ciRefused("No such download in this run.", 404) }
+    secret := envGet("CI_ARTIFACT_SIGNING_KEY")
+    if secret == null || secret == "" || proxyBase() == "" { return ciRefused("Downloads are not set up on this server (CI_ARTIFACT_SIGNING_KEY).", 409) }
+    row := found.value.get("row")
+    owner := row.text("owner_key")
+    repo := row.text("repo_key")
+    named := found.value.get("report").get("result").text("run_id")
+    proxyId := row.text("proxy_run_id")
+    run := named != "" ? named : substring(proxyId, indexOf(proxyId, ".") + 1, proxyId.length)
+    prefix := "artifacts/" + owner + "/" + repo + "/" + run + "/"
+    object := startsWith(file.text("key"), prefix) ? substring(file.text("key"), prefix.length, file.text("key").length) : ""
+    if !testPattern("^[0-9]{1,12}-[0-9a-f]{32}$", "", object) { return ciRefused("That download is not stored where this run keeps its files.", 404) }
+    for part in [owner, repo, run] { if !testPattern("^[A-Za-z0-9._-]{1,128}$", "", part) { return ciRefused("That download is not stored where this run keeps its files.", 404) } }
+    now := floor(currentUnixSec(services))
+    ends := parseNumber(split(object, "-")[0])
+    if ends <= now { return ciRefused("That download has expired.", 404) }
+    parts := split(path, "/")
+    var name = ""
+    for c in split(parts[parts.length - 1], "") { name = name + (testPattern("^[\\x00-\\x1f\\x7f\\\\]$", "", c) ? "_" : c) }
+    name = substring(name, 0, 255) != "" ? substring(name, 0, 255) : "download"
+    expires := min(now + 900, ends)
+    signed := urlSafe(hmacSha256Raw(utf8(secret), utf8(join(["iwci-download-v1", owner, repo, run, object, name, "" + expires], "\n"))).base64())
+    return ciGave(Json { url: proxyBase() + "/v1/artifacts/" + owner + "/" + repo + "/" + run + "/" + object + "?n=" + encodeUrlComponent(name) + "&e=" + expires + "&s=" + signed, expiresAt: isoAt(expires) })
+}
+
+// What a month's finished runs and stored caches came to. `month` is YYYY-MM.
+export func ciUsage(services: ApiServices, orgId: string, month: string) Ci {
+    named := testPattern("^[0-9]{4}-[0-9]{2}$", "", month) ? month : substring(isoAt(currentUnixSec(services)), 0, 7)
+    y := parseNumber(split(named, "-")[0])
+    m := parseNumber(split(named, "-")[1])
+    start := isoFromMillis(utcMillis(y, m, 1))
+    end := isoFromMillis(utcMillis(m >= 12 ? y + 1 : y, m >= 12 ? 1 : m + 1, 1))
+    within := [jsonValue(orgId), jsonValue(start), jsonValue(end)]
+    runs := findRow(services.db, "SELECT CAST(COALESCE(SUM(CASE WHEN status <> 'skipped' THEN 1 ELSE 0 END), 0) AS double precision) AS runs, COALESCE(SUM(vcpu_seconds), 0) AS vcpu, COALESCE(SUM(memory_gib_seconds), 0) AS memory FROM ci_runs WHERE organization_id = $1 AND finished_at IS NOT NULL AND finished_at >= $2 AND finished_at < $3", within)
+    held := findRow(services.db, "SELECT CAST(COALESCE(SUM(bytes), 0) AS double precision) AS bytes FROM ci_storage_samples WHERE organization_id = $1 AND hour >= $2 AND hour < $3", within)
+    latest := findRow(services.db, "SELECT CAST(SUM(bytes) AS double precision) AS bytes FROM ci_storage_samples WHERE organization_id = $1 AND hour = (SELECT MAX(hour) FROM ci_storage_samples WHERE organization_id = $1)", [jsonValue(orgId)])
+    if runs.problem != "" || held.problem != "" || latest.problem != "" { return ciRefused("The usage could not be read.", 500) }
+    bytes := latest.row.get("bytes")
+    return ciGave(Json {
+        month: substring(start, 0, 7), runs: runs.row.num("runs"), vcpuSeconds: runs.row.num("vcpu"), memoryGibSeconds: runs.row.num("memory"),
+        storageGibHours: held.row.num("bytes") / 1073741824, storageBytes: bytes.kind() == "number" ? bytes : jsonValue(null)
+    })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func inputs_branches_and_crons_are_checked() {
+        inputs := [Json { name: "env", type: "choice", options: ["a", "b"], required: true }, Json { name: "n", type: "number" }, Json { name: "dry", type: "boolean" }]
+        assertEq(inputProblems(inputs, Json { env: "c", n: "x", dry: true, more: 1 }), "The pipeline declares no input more. env is one of a, b. n is a number.")
+        assertEq(inputProblems(inputs, Json {}), "env is required.")
+        assert(branchFits("feat/a") && !branchFits("a..b") && !branchFits("refs/heads/a") && !branchFits("a.lock") && !branchFits("a b"))
+        at := isoMillis("2026-12-25T10:00:00.000Z")
+        assertEq(nextDue([jsonValue("@daily"), jsonValue("bad")], at).asText(), "2026-12-26T00:00:00.000Z")
+        assert(!nextDue([jsonValue("0 0 30 2 *")], at).present())
+        assert(dueAt([jsonValue("0 10 * * 5")], at) && !dueAt([jsonValue("0 11 * * *")], at))
+        assertEq(packet("agent=infrawrench-ci\n"), "0019agent=infrawrench-ci\n")
+    }
+}

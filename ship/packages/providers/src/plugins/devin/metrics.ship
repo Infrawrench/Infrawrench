@@ -1,0 +1,193 @@
+import { now, isoMillis } from "std/time"
+import { floor, ceil, max, min, round } from "std/math"
+import { dict, sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { billingDay, devinGet, fetchConsumptionAt, orgConsumptionPath } from "./api"
+import { splitDay } from "./cost_data"
+import { productKeys, productLabel, roundMoney } from "./pricing"
+
+export func defaultMetricsWindowMs() number {
+    return 30 * 86400000
+}
+
+export func rangeOrDefault(timeRange: Json) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - defaultMetricsWindowMs(), endMs }
+}
+
+export func metricBuckets(timeRange: Json) Json[] {
+    start := floor(timeRange.num("startMs") / 1000)
+    end := ceil(timeRange.num("endMs") / 1000)
+    if end <= start { return [] }
+    span := end - start
+    size := max(86400, ceil(span / 31))
+    var out: Json[] = []
+    var t = start
+    for t < end {
+        out.push(Json { after: t, before: min(end, t + size) })
+        t = t + size
+    }
+    return out
+}
+
+func dayMs(seconds: number) number {
+    return isoMillis(billingDay(seconds) + "T00:00:00Z")
+}
+
+func rangeFromDay(timeRange: Json) string {
+    return billingDay(timeRange.num("startMs") / 1000)
+}
+
+func rangeToDay(timeRange: Json) string {
+    return billingDay(timeRange.num("endMs") / 1000)
+}
+
+export func consumptionSeries(days: Json[], acuPrice: number) Json[] {
+    ordered := sorted(days, (a: Json, b: Json) => a.num("date") - b.num("date"))
+    var totalPts: Json[] = []
+    var costPts: Json[] = []
+    perProduct := dict<Json[]>()
+    for d in ordered {
+        timestamp := dayMs(d.num("date"))
+        acus := d.num("acus")
+        totalPts.push(Json { timestamp, value: roundMoney(acus) })
+        costPts.push(Json { timestamp, value: round(acus * acuPrice * 100) / 100 })
+        sp := splitDay(d)
+        for k in productKeys() {
+            label := "ACUs: " + productLabel(k)
+            perProduct.append(label, Json { timestamp, value: roundMoney(sp.num(k)) })
+        }
+    }
+    if totalPts.length == 0 { return [] }
+    var out: Json[] = [
+        Json { label: "ACUs", unit: "ACU", points: totalPts },
+        Json { label: "Estimated cost", unit: "USD", points: costPts }
+    ]
+    var usedSeries: Json[] = []
+    for k in productKeys() {
+        label := "ACUs: " + productLabel(k)
+        pts := perProduct.getOr(label, [])
+        var hasPositive = false
+        for p in pts {
+            if p.num("value") > 0 {
+                hasPositive = true
+                break
+            }
+        }
+        if hasPositive {
+            usedSeries.push(Json { label, unit: "ACU", points: pts })
+        }
+    }
+    if usedSeries.length > 1 {
+        for s in usedSeries {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+export func orgSeries(cfg: Json, http: HttpHostServices, orgId: string, acuPrice: number, timeRange: Json) Json[] {
+    fromDate := rangeFromDay(timeRange)
+    toDate := rangeToDay(timeRange)
+    windows := metricBuckets(timeRange)
+    org := pathEncode(orgId)
+
+    daysRes := fetchConsumptionAt(cfg, http, orgConsumptionPath(orgId), fromDate, toDate)
+    var out: Json[] = daysRes.flag("ok") ? consumptionSeries(daysRes.rows("items"), acuPrice) : []
+
+    var usageRows: Json[] = []
+    var usageOk = true
+    for w in windows {
+        uRes := devinGet(cfg, http, "/v3/organizations/" + org + "/metrics/usage", Json {
+            time_after: w.num("after"),
+            time_before: w.num("before")
+        })
+        if !uRes.flag("ok") {
+            usageOk = false
+            break
+        }
+        usageRows.push(Json { after: w.num("after"), m: uRes.get("body") })
+    }
+    if usageOk {
+        var sessPts: Json[] = []
+        var prsCreatedPts: Json[] = []
+        var prsMergedPts: Json[] = []
+        var searchPts: Json[] = []
+        for row in usageRows {
+            timestamp := row.num("after") * 1000
+            m := row.get("m")
+            sessPts.push(Json { timestamp, value: m.num("sessions_count") })
+            prsCreatedPts.push(Json { timestamp, value: m.num("prs_created_count") })
+            prsMergedPts.push(Json { timestamp, value: m.num("prs_merged_count") })
+            searchPts.push(Json { timestamp, value: m.num("searches_count") })
+        }
+        out.push(Json { label: "Sessions", points: sessPts })
+        out.push(Json { label: "PRs created", points: prsCreatedPts })
+        out.push(Json { label: "PRs merged", points: prsMergedPts })
+        out.push(Json { label: "Searches", points: searchPts })
+    }
+
+    dauRes := devinGet(cfg, http, "/v3/organizations/" + org + "/metrics/dau", Json {
+        time_after: floor(timeRange.num("startMs") / 1000),
+        time_before: ceil(timeRange.num("endMs") / 1000)
+    })
+    if dauRes.flag("ok") {
+        dauList := dauRes.get("body").list()
+        if dauList.length > 0 {
+            var dauPts: Json[] = []
+            for d in dauList {
+                dauPts.push(Json {
+                    timestamp: d.num("start_time") * 1000,
+                    value: d.num("active_users")
+                })
+            }
+            out.push(Json { label: "Daily active users", points: dauPts })
+        }
+    }
+
+    return out
+}
+
+export func consumptionAt(cfg: Json, http: HttpHostServices, path: string, acuPrice: number, timeRange: Json) Json {
+    res := fetchConsumptionAt(cfg, http, path, rangeFromDay(timeRange), rangeToDay(timeRange))
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error"), series: [] }
+    }
+    return Json { ok: true, error: "", series: consumptionSeries(res.rows("items"), acuPrice) }
+}
+
+export func playbookSeries(cfg: Json, http: HttpHostServices, orgId: string, playbookId: string, timeRange: Json) Json[] {
+    windows := metricBuckets(timeRange)
+    org := pathEncode(orgId)
+    var sessPts: Json[] = []
+    var prPts: Json[] = []
+    var anyOk = false
+    for w in windows {
+        q := Json {
+            time_after: w.num("after"),
+            time_before: w.num("before"),
+            playbook_id: playbookId
+        }
+        sRes := devinGet(cfg, http, "/v3/organizations/" + org + "/metrics/sessions", q)
+        pRes := devinGet(cfg, http, "/v3/organizations/" + org + "/metrics/prs", q)
+        if sRes.flag("ok") || pRes.flag("ok") { anyOk = true }
+        timestamp := w.num("after") * 1000
+        sessPts.push(Json {
+            timestamp,
+            value: sRes.flag("ok") ? sRes.get("body").num("sessions_created_count") : 0
+        })
+        prPts.push(Json {
+            timestamp,
+            value: pRes.flag("ok") ? pRes.get("body").num("prs_merged_count") : 0
+        })
+    }
+    if !anyOk { return [] }
+    return [
+        Json { label: "Sessions", points: sessPts },
+        Json { label: "PRs merged", points: prPts }
+    ]
+}

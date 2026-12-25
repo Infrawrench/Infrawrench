@@ -1,0 +1,137 @@
+import { readJson } from "std/json"
+import { trim, len, toLower } from "std/str"
+import { includes } from "std/collections"
+import { textOr } from "../records"
+
+func limited(value: Json, maximum: number) string {
+    if value.kind() != "string" { return "" }
+    text := trim(value.asText())
+    return len(text) <= maximum ? text : ""
+}
+
+func option(value: Json) Json {
+    var id = ""
+    var label = ""
+    if value.kind() == "string" {
+        label = limited(value,200)
+        if label == "" { return Json { error: "Each option needs a non-empty label." } }
+        id = label
+    } else {
+        if value.kind() != "object" { return Json { error: "Each option must be an object with id and label." } }
+        id = limited(value.get("id").present() ? value.get("id") : value.get("label"),64)
+        label = limited(value.get("label").present() ? value.get("label") : value.get("id"),200)
+        if id == "" || label == "" { return Json { error: "Each option needs a non-empty id and label." } }
+    }
+    if toLower(id) == "other" { return Json { error: "Option id \"other\" is reserved for the Other field." } }
+    return Json { id, label }
+}
+
+func question(value: Json, position: number) Json {
+    prefix := "Question " + position
+    if value.kind() != "object" { return Json { error: prefix + " must be an object." } }
+    id := textOr(limited(value.get("id"),64),"q" + position)
+    prompt := limited(value.get("prompt"),500)
+    if prompt == "" { return Json { error: prefix + " needs a non-empty prompt (max 500 characters)." } }
+    kind := value.text("type")
+    if kind == "text" { return Json { id, prompt, type: kind } }
+    if kind != "selection" { return Json { error: prefix + " type must be \"selection\" or \"text\"." } }
+    if value.get("options").kind() != "array" { return Json { error: prefix + " is a selection and needs an options array." } }
+    raw := value.rows("options")
+    if raw.length < 2 || raw.length > 12 { return Json { error: prefix + " needs between 2 and 12 options." } }
+    var options: Json[] = []
+    var seen: string[] = []
+    for row in raw {
+        choice := option(row)
+        if choice.text("error") != "" { return Json { error: prefix + ": " + choice.text("error") } }
+        key := toLower(choice.text("id"))
+        if includes(seen,key) { return Json { error: prefix + " has a duplicate option id \"" + choice.text("id") + "\"." } }
+        seen.push(key)
+        options.push(choice)
+    }
+    return Json { id, prompt, type: kind, options }
+}
+
+export func parseQuestions(input: Json) Json {
+    if input.kind() != "object" { return Json { error: "ask_question input must be an object." } }
+    raw := input.rows("questions")
+    if raw.length == 0 { return Json { error: "ask_question needs a non-empty questions array." } }
+    if raw.length > 8 { return Json { error: "ask_question accepts at most 8 questions per call." } }
+    var questions: Json[] = []
+    var seen: string[] = []
+    for value in raw {
+        item := question(value,questions.length + 1)
+        if item.text("error") != "" { return item }
+        key := toLower(item.text("id"))
+        if includes(seen,key) { return Json { error: "Duplicate question id \"" + item.text("id") + "\"." } }
+        seen.push(key)
+        questions.push(item)
+    }
+    return Json { questions }
+}
+
+func answer(item: Json, input: Json) Json {
+    questionId := item.text("id")
+    prefix := "Question \"" + questionId + "\""
+    answerLabel := "Answer for \"" + questionId + "\""
+    optionId := limited(input.get("optionId"),64)
+    if input.get("optionId").present() && optionId == "" { return Json { error: answerLabel + " has an empty optionId." } }
+    if input.get("text").present() && input.get("text").kind() != "string" { return Json { error: answerLabel + " text must be a string." } }
+    text := trim(input.text("text"))
+    if len(text) > 4000 { return Json { error: answerLabel + " is longer than 4000 characters." } }
+    if item.text("type") == "text" {
+        if text == "" { return Json { error: prefix + " needs a text answer." } }
+        return Json { questionId, text }
+    }
+    if optionId == "" { return Json { error: prefix + " needs a selected option." } }
+    if optionId == "other" {
+        if text == "" { return Json { error: prefix + " Other option needs a text value." } }
+        return Json { questionId, optionId, text }
+    }
+    for choice in item.rows("options") {
+        if choice.text("id") == optionId { return Json { questionId, optionId } }
+    }
+    return Json { error: prefix + " has unknown option \"" + optionId + "\"." }
+}
+
+export func questionAnswers(raw: string) string {
+    request := readJson(raw)
+    parsed := parseQuestions(request)
+    if parsed.text("error") != "" { return parsed.encode() }
+    var answers: Json[] = []
+    for item in parsed.rows("questions") {
+        result := answer(item,request.get("draft").get(item.text("id")))
+        if result.text("error") != "" { return result.encode() }
+        answers.push(result)
+    }
+    return Json { answers }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func unlisted_answers_and_incomplete_other_answers_are_rejected() {
+        questions := [
+            Json { "type": "selection", id: "unit", prompt: "Which?", options: ["A", "B"] }
+        ]
+        missingOther := readJson(questionAnswers(Json {
+            questions,
+            draft: Json { unit: Json { optionId: "other" } }
+        }.encode()))
+        assert(missingOther.text("error") != "")
+
+        unlisted := readJson(questionAnswers(Json {
+            questions,
+            draft: Json { unit: Json { optionId: "C" } }
+        }.encode()))
+        assert(unlisted.text("error") != "")
+
+        validOther := readJson(questionAnswers(Json {
+            questions,
+            draft: Json { unit: Json { optionId: "other", text: "user" } }
+        }.encode()))
+        assertEq(validOther.rows("answers").length, 1)
+        assertEq(validOther.rows("answers")[0].text("text"), "user")
+    }
+}

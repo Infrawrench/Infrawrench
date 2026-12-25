@@ -1,0 +1,159 @@
+import { eventOperation } from "./eventModel"
+import { compareBase } from "std/intl"
+import { includes, sorted } from "std/collections"
+import { trim, split, startsWith, toLower, contains, len } from "std/str"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+
+export func channelNames() string[] {
+    return ["Slack","Microsoft Teams","Email","Mobile app","SMS & voice"]
+}
+
+export func normalizedDomain(input: string) string {
+    var domain = toLower(trim(input))
+    parts := split(domain,"@")
+    if parts.length == 2 && parts[0] == "" { domain = parts[1] }
+    labels := split(domain,".")
+    if len(domain) > 253 || labels.length < 2 || startsWith(domain,"-") { return "" }
+    for label in labels {
+        if label == "" { return "" }
+        for ch in split(label,"") {
+            if ch != "" && !contains("abcdefghijklmnopqrstuvwxyz0123456789-",ch) { return "" }
+        }
+    }
+    return domain
+}
+
+export func updateDomains(domains: string[], input: string, enabled: bool) string[] {
+    domain := normalizedDomain(input)
+    if domain == "" || (enabled && domains.length >= 50) || includes(domains,domain) == enabled { return domains }
+    var values: string[] = []
+    for item in domains { if item != domain { values.push(item) } }
+    if enabled { values.push(domain) }
+    return sorted(values,(a: string,b: string) => compareBase(a,b))
+}
+
+func itemPath(path: string, prefix: string) bool {
+    if !startsWith(path,prefix) { return false }
+    tail := split(path,prefix)
+    return tail.length == 2 && tail[1] != "" && tail[1] != "." && tail[1] != ".." && !contains(tail[1],"/")
+}
+
+// Keep a late click from a different pane from submitting to the active one.
+export func notificationAllowed(grants: string[], view: string, method: string, path: string) bool {
+    if view == "Mobile app" {
+        return (method == "PUT" && path == "/push/preferences") || (method == "POST" && path == "/push/test") || (method == "DELETE" && itemPath(path,"/api/push/devices/"))
+    }
+    if view == "Email" {
+        return (method == "PUT" && path == "/alert-email/settings") || (method == "DELETE" && itemPath(path,"/alert-email/suppressions/"))
+    }
+    if view == "Microsoft Teams" {
+        return (method == "POST" && (path == "/msteams/webhooks" || path == "/msteams/test")) || (method == "DELETE" && itemPath(path,"/msteams/webhooks/"))
+    }
+    if view == "SMS & voice" {
+        return (method == "PUT" && path == "/twilio") || (method == "POST" && (path == "/twilio/test" || path == "/twilio/recipients")) || (method == "DELETE" && itemPath(path,"/twilio/recipients/"))
+    }
+    if view == "Slack" {
+        if method == "GET" {
+            if path == "/slack/install-url" { return true }
+            parts := split(path,"/available-channels")
+            return parts.length == 2 && parts[1] == "" && itemPath(parts[0],"/slack/installations/")
+        }
+        return (method == "POST" && (path == "/slack/test" || path == "/slack/channels")) || (method == "DELETE" && (itemPath(path,"/slack/installations/") || itemPath(path,"/slack/channels/")))
+    }
+    if view == "Event subscriptions" {
+        return hasOrgPermission(grants,"org:settings:write") && eventOperation(method,path)
+    }
+    if view == "Routing" {
+        return (method == "PUT" && path == "/alert-rules") || (method == "POST" && path == "/alert-rules/adopt-defaults")
+    }
+    if view == "Alerts & digest" {
+        if method == "PUT" { return includes(["/digest","/changes/alert-settings","/expiring/settings","/extended-support/settings","/quotas/settings"],path) }
+        return (method == "DELETE" && itemPath(path,"/digest/recipients/")) || (method == "POST" && (path == "/digest/recipients" || path == "/digest/send"))
+    }
+    return false
+}
+
+export func deliveryMessage(path: string, result: Json) string {
+    if path == "/push/test" && result.get("succeeded").present() && result.get("attempted").present() {
+        return "Delivered " + result.text("succeeded") + "/" + result.text("attempted") + " test notification(s)."
+    }
+    if path == "/twilio/test" && result.get("attempted").present() && result.get("recipientCount").present() {
+        return "Sent " + result.text("attempted") + " message(s) to " + result.text("recipientCount") + " recipient(s)."
+    }
+    if path == "/msteams/test" || path == "/slack/test" {
+        count := result.text(path == "/msteams/test" ? "webhookCount" : "channelCount")
+        if count != "" && result.get("succeeded").present() { return "Posted to " + result.text("succeeded") + "/" + count + " channel(s)." }
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func repeatStr(ch: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + ch
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func email_domain_normalization_duplicates_order_and_ceiling_match_the_reference() {
+        longValid := repeatStr("a", 250) + ".co"
+        longInvalid := repeatStr("a", 251) + ".co"
+        assertEq(normalizedDomain(" @PARTNER.example "), "partner.example")
+        assertEq(normalizedDomain("two words.org"), "")
+        assertEq(normalizedDomain("a.b"), "a.b")
+        assertEq(normalizedDomain("@@a.b"), "")
+        assertEq(normalizedDomain("bad..domain.com"), "")
+        assertEq(normalizedDomain("-no.example"), "")
+        assertEq(normalizedDomain("a.-second.example"), "a.-second.example")
+        assertEq(normalizedDomain(" A-B.example"), "a-b.example")
+        assertEq(normalizedDomain("a@b.c"), "")
+        assertEq(normalizedDomain("single"), "")
+        assertEq(normalizedDomain(""), "")
+        assertEq(normalizedDomain(longValid), longValid)
+        assertEq(normalizedDomain(longInvalid), "")
+
+        assertEq(updateDomains(["z.test"], "@A.Test", true), ["a.test", "z.test"])
+        assertEq(updateDomains(["a.test"], "A.TEST", true), ["a.test"])
+        var emptyStrs: string[] = []
+        assertEq(updateDomains(["a.test"], "a.test", false), emptyStrs)
+
+        var full: string[] = []
+        var i = 0
+        for i < 50 {
+            full.push("" + i + ".test")
+            i = i + 1
+        }
+        assertEq(updateDomains(full, "extra.test", true), full)
+    }
+
+    [test]
+    func actions_cannot_cross_channels_or_target_an_unselected_route() {
+        var noGrants: string[] = []
+        assertEq(notificationAllowed(noGrants, "Mobile app", "DELETE", "/api/push/devices/a%2Fb"), true)
+        assertEq(notificationAllowed(noGrants, "Mobile app", "DELETE", "/api/push/devices/"), false)
+        assertEq(notificationAllowed(noGrants, "Email", "DELETE", "/api/push/devices/a%2Fb"), false)
+        assertEq(notificationAllowed(noGrants, "Slack", "POST", "/msteams/test"), false)
+        assertEq(notificationAllowed(noGrants, "Slack", "GET", "/slack/installations/one/available-channels"), true)
+        assertEq(notificationAllowed(noGrants, "Slack", "GET", "/slack/installations/one/extra/available-channels"), false)
+        assertEq(notificationAllowed(noGrants, "Event subscriptions", "POST", "/event-subscriptions"), false)
+        assertEq(notificationAllowed(["\"org:settings:write\""], "Event subscriptions", "POST", "/event-subscriptions"), true)
+        assertEq(notificationAllowed(["\"*\""], "Event subscriptions", "POST", "/event-subscriptions/channel/test"), true)
+        assertEq(notificationAllowed(["\"*\""], "Alerts & digest", "POST", "/twilio/test"), false)
+    }
+
+    [test]
+    func test_action_reports_real_delivery_counts_only_with_complete_result() {
+        assertEq(deliveryMessage("/push/test", Json { attempted: 2, succeeded: 0 }), "Delivered 0/2 test notification(s).")
+        assertEq(deliveryMessage("/slack/test", Json { channelCount: 3, succeeded: 1 }), "Posted to 1/3 channel(s).")
+        assertEq(deliveryMessage("/msteams/test", Json { webhookCount: 2, succeeded: 2 }), "Posted to 2/2 channel(s).")
+        assertEq(deliveryMessage("/twilio/test", Json { recipientCount: 1, attempted: 2 }), "Sent 2 message(s) to 1 recipient(s).")
+        assertEq(deliveryMessage("/push/test", Json { attempted: 2 }), "")
+    }
+}

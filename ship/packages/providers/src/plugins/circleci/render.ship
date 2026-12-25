@@ -1,0 +1,823 @@
+import { jsonValue, readJson } from "std/json"
+import { replace, join } from "std/str"
+import { floor, round, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { isoMillis } from "std/time"
+import { sorted, slice, includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func detailKeyOrgSummary() string { return "__orgSummary__" }
+export func detailKeyWorkflows() string { return "__workflows__" }
+export func detailKeyFlakyTests() string { return "__flakyTests__" }
+export func detailKeyJobs() string { return "__jobs__" }
+export func detailKeyRuns() string { return "__runs__" }
+export func detailKeyPipelineWorkflows() string { return "__pipelineWorkflows__" }
+export func detailKeyRestrictions() string { return "__restrictions__" }
+
+func fmtNum(val: Json, digits: number) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    return numberText(val.asNum(), "en-US", "", 0, digits)
+}
+
+func fmtUsd(val: Json) string {
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" && val.asText() != "" {
+        n = parseNumber(val.asText())
+    } else {
+        return ""
+    }
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", 2, 2)
+}
+
+export func duration(secsVal: Json) string {
+    if secsVal.kind() != "number" || !finite(secsVal.asNum()) { return "" }
+    s := round(secsVal.asNum())
+    h := floor(s / 3600)
+    m := floor((s % 3600) / 60)
+    rest := s % 60
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + rest + "s" }
+    return "" + rest + "s"
+}
+
+func pctText(rateVal: Json) string {
+    if rateVal.kind() != "number" || !finite(rateVal.asNum()) { return "" }
+    pctNum := round(rateVal.asNum() * 1000) / 10
+    return numberText(pctNum, "en-US", "", 0, 1) + "%"
+}
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    if !val.present() { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(rawItems: Json[]) Json {
+    var list: Json[] = []
+    for item in rawItems {
+        if item.kind() == "object" { list.push(item) }
+    }
+    return Json { kind: "key-value-list", items: list }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json {
+        kind: "action",
+        label: "Open in CircleCI",
+        action: Json { "type": "open-url", url }
+    }]
+}
+
+func actionNode(label: string, actionId: string, successMessage: string, confirmMessage: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    return Json { kind: "action", label, action: act }
+}
+
+func parseStashed(outputs: Json, key: string) Json {
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+export func runStatus(status: string) string {
+    if status == "success" { return "healthy" }
+    if includes(["running", "queued", "on_hold", "created", "pending", "setup", "setup-pending"], status) {
+        return "provisioning"
+    }
+    if includes(["failing", "not_run", "canceled", "blocked"], status) {
+        return "degraded"
+    }
+    if includes(["failed", "error", "errored", "infrastructure_fail", "timedout", "unauthorized"], status) {
+        return "error"
+    }
+    return "unknown"
+}
+
+export func workflowActions(id: string, status: string) Json {
+    rerunnable := includes(["success", "failed", "error", "canceled", "not_run", "unauthorized"], status)
+    failed := includes(["failed", "error", "canceled"], status)
+    cancellable := includes(["running", "on_hold", "failing"], status)
+    return Json {
+        rerun: rerunnable ? actionNode("Rerun", "rerun:" + id, "Workflow rerun started.", "") : jsonValue(""),
+        rerunFailed: failed ? actionNode("Rerun failed", "rerun-failed:" + id, "Rerun of failed jobs started.", "") : jsonValue(""),
+        cancel: cancellable ? actionNode("Cancel", "cancel:" + id, "Workflow cancelled.", "Cancel this workflow?") : jsonValue("")
+    }
+}
+
+func estimateNote(rates: Json) string {
+    price := rates.num("pricePerCredit")
+    inc := rates.num("includedCredits")
+    extra := inc > 0 ? ", after " + numberText(inc, "en-US", "", 0, 0) + " included credits a month" : ""
+    return "Estimated: CircleCI reports credits, not money. Credits are priced at $" + price + " each (the published price unless you changed it under Edit credentials)" + extra + ". Insights figures are refreshed daily and are not a billing record."
+}
+
+func renderOrganization(r: Json, rates: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    summary := parseStashed(outputs, detailKeyOrgSummary())
+    rateVal := fields.get("successRate30d")
+    rateStr := rateVal.present() ? rateVal.asText() + "%" : ""
+    var sections: Json[] = [
+        sectionNode("Last 30 days", [
+            kvList([
+                kvItem("Credits used", jsonValue(fmtNum(fields.get("credits30d"), 0)), false),
+                kvItem("Estimated cost", jsonValue(fmtUsd(fields.get("estimatedCost30d"))), false),
+                kvItem("Workflow runs", jsonValue(fmtNum(fields.get("runs30d"), 0)), false),
+                kvItem("Success rate", jsonValue(rateStr), false),
+                kvItem("Projects", jsonValue(fmtNum(fields.get("projectCount"), 0)), false)
+            ]),
+            mutedNode(estimateNote(rates))
+        ]),
+        sectionNode("Organization", [
+            kvList([
+                kvItem("Name", fields.get("name"), false),
+                kvItem("Slug", fields.get("slug"), true),
+                kvItem("VCS", fields.get("vcsType"), false),
+                kvItem("Organization ID", fields.get("orgId"), true)
+            ])
+        ])
+    ]
+    if summary.kind() == "object" {
+        projData := sorted(summary.rows("org_project_data"), (a: Json, b: Json) =>
+            b.get("metrics").num("total_credits_used") - a.get("metrics").num("total_credits_used")
+        )
+        if projData.length > 0 {
+            var rows: Json[] = []
+            price := rates.num("pricePerCredit")
+            for p in projData {
+                m := p.get("metrics")
+                creds := m.kind() == "object" ? m.get("total_credits_used") : jsonValue(null)
+                costAmt := (creds.kind() == "number" ? creds.asNum() : 0) * price
+                rows.push(Json {
+                    cells: Json {
+                        project: p.text("project_name"),
+                        credits: fmtNum(creds, 0),
+                        cost: fmtUsd(jsonValue(costAmt)),
+                        runs: fmtNum(m.kind() == "object" ? m.get("total_runs") : jsonValue(null), 0),
+                        success: pctText(m.kind() == "object" ? m.get("success_rate") : jsonValue(null)),
+                        duration: duration(m.kind() == "object" ? m.get("total_duration_secs") : jsonValue(null))
+                    }
+                })
+            }
+            sections.push(sectionNode("Projects by credits (30 days)", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "project", label: "Project", width: "wide" },
+                        Json { key: "credits", label: "Credits" },
+                        Json { key: "cost", label: "Estimated cost" },
+                        Json { key: "runs", label: "Runs" },
+                        Json { key: "success", label: "Success rate" },
+                        Json { key: "duration", label: "Total duration" }
+                    ],
+                    rows
+                }
+            ]))
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Organization", fields.text("vcsType")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions: openInActions(outputs.text("url"))
+    }
+}
+
+func workflowTable(workflows: Json[]) Json {
+    var rows: Json[] = []
+    for w in workflows {
+        m := w.get("metrics")
+        dur := m.kind() == "object" ? m.get("duration_metrics") : Json {}
+        rows.push(Json {
+            cells: Json {
+                name: w.text("name"),
+                runs: fmtNum(m.kind() == "object" ? m.get("total_runs") : jsonValue(null), 0),
+                success: pctText(m.kind() == "object" ? m.get("success_rate") : jsonValue(null)),
+                p50: duration(dur.kind() == "object" ? dur.get("median") : jsonValue(null)),
+                p95: duration(dur.kind() == "object" ? dur.get("p95") : jsonValue(null)),
+                credits: fmtNum(m.kind() == "object" ? m.get("total_credits_used") : jsonValue(null), 0),
+                mttr: duration(m.kind() == "object" ? m.get("mttr") : jsonValue(null))
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "name", label: "Workflow", width: "wide" },
+            Json { key: "runs", label: "Runs" },
+            Json { key: "success", label: "Success rate" },
+            Json { key: "p50", label: "p50" },
+            Json { key: "p95", label: "p95" },
+            Json { key: "credits", label: "Credits" },
+            Json { key: "mttr", label: "Time to recover" }
+        ],
+        rows
+    }
+}
+
+func renderProject(r: Json, rates: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    wfJson := parseStashed(outputs, detailKeyWorkflows())
+    workflows := wfJson.kind() == "array" ? wfJson.list() : []
+    flakyJson := parseStashed(outputs, detailKeyFlakyTests())
+    rateVal := fields.get("successRate30d")
+    rateStr := rateVal.present() ? rateVal.asText() + "%" : ""
+
+    var sections: Json[] = [
+        sectionNode("Last 30 days", [
+            kvList([
+                kvItem("Credits used", jsonValue(fmtNum(fields.get("credits30d"), 0)), false),
+                kvItem("Estimated cost", jsonValue(fmtUsd(fields.get("estimatedCost30d"))), false),
+                kvItem("Workflow runs", jsonValue(fmtNum(fields.get("runs30d"), 0)), false),
+                kvItem("Success rate", jsonValue(rateStr), false),
+                kvItem("Total duration", jsonValue(duration(fields.get("durationSecs30d"))), false)
+            ]),
+            mutedNode(estimateNote(rates))
+        ]),
+        sectionNode("Project", [
+            kvList([
+                kvItem("Repository", fields.get("vcsUrl"), false),
+                kvItem("VCS provider", fields.get("vcsProvider"), false),
+                kvItem("Default branch", fields.get("defaultBranch"), false),
+                kvItem("Slug", fields.get("slug"), true),
+                kvItem("Project ID", fields.get("projectId"), true)
+            ])
+        ])
+    ]
+    if workflows.length > 0 {
+        sections.push(sectionNode("Workflows (30 days, all branches)", [workflowTable(workflows)]))
+    }
+    if flakyJson.kind() == "array" {
+        flakyList := flakyJson.list()
+        if flakyList.length > 0 {
+            capped := flakyList.length > 25 ? slice(flakyList, 0, 25) : flakyList
+            var rows: Json[] = []
+            for t in capped {
+                var testParts: string[] = []
+                if t.text("classname") != "" { testParts.push(t.text("classname")) }
+                if t.text("test-name") != "" { testParts.push(t.text("test-name")) }
+                wastedVal := t.get("time-wasted")
+                wastedSecs := wastedVal.kind() == "number" ? jsonValue(wastedVal.asNum() / 1000) : jsonValue(null)
+                rows.push(Json {
+                    cells: Json {
+                        test: join(testParts, " "),
+                        job: t.text("job-name"),
+                        workflow: t.text("workflow-name"),
+                        flaked: fmtNum(t.get("times-flaked"), 0),
+                        wasted: duration(wastedSecs)
+                    }
+                })
+            }
+            sections.push(sectionNode("Flaky tests", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "test", label: "Test", width: "wide" },
+                        Json { key: "job", label: "Job" },
+                        Json { key: "workflow", label: "Workflow" },
+                        Json { key: "flaked", label: "Times flaked" },
+                        Json { key: "wasted", label: "Time wasted" }
+                    ],
+                    rows
+                }
+            ]))
+        } else {
+            sections.push(sectionNode("Flaky tests", [mutedNode("No flaky tests detected.")]))
+        }
+    }
+
+    var dotStatus = "unknown"
+    var dotLabel = "Project"
+    if rateVal.kind() == "number" {
+        rv := rateVal.asNum()
+        dotStatus = rv >= 90 ? "healthy" : rv >= 70 ? "degraded" : "error"
+        dotLabel = "" + rv + "% success"
+    }
+    urlStr := outputs.text("url")
+    var headerActions = openInActions(urlStr)
+    headerActions.push(Json {
+        kind: "action",
+        label: "Insights",
+        variant: "ghost",
+        action: Json {
+            "type": "open-url",
+            url: replace(urlStr, "/pipelines/", "/insights/")
+        }
+    })
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Project", fields.text("vcsProvider")]),
+        status: Json { kind: "status-dot", status: dotStatus, label: dotLabel },
+        sections,
+        headerActions
+    }
+}
+
+func renderWorkflow(r: Json, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    jobsJson := parseStashed(outputs, detailKeyJobs())
+    jobs := jobsJson.kind() == "array" ? jobsJson.list() : []
+    runsJson := parseStashed(outputs, detailKeyRuns())
+    runs := runsJson.kind() == "array" ? runsJson.list() : []
+    rateVal := fields.get("successRate")
+    rateStr := rateVal.present() ? rateVal.asText() + "%" : ""
+
+    var sections: Json[] = [
+        sectionNode("Last 30 days (all branches)", [
+            kvList([
+                kvItem("Runs", jsonValue(fmtNum(fields.get("totalRuns"), 0)), false),
+                kvItem("Success rate", jsonValue(rateStr), false),
+                kvItem("Failed runs", jsonValue(fmtNum(fields.get("failedRuns"), 0)), false),
+                kvItem("Duration p50", jsonValue(duration(fields.get("durationMedianSecs"))), false),
+                kvItem("Duration p95", jsonValue(duration(fields.get("durationP95Secs"))), false),
+                kvItem("Credits used", jsonValue(fmtNum(fields.get("credits"), 0)), false),
+                kvItem("Mean time to recovery", jsonValue(duration(fields.get("mttrSecs"))), false),
+                kvItem("Runs per day", jsonValue(fmtNum(fields.get("throughput"), 2)), false),
+                kvItem("Project", fields.get("projectSlug"), true)
+            ])
+        ])
+    ]
+
+    if jobs.length > 0 {
+        orderedJobs := sorted(jobs, (a: Json, b: Json) =>
+            b.get("metrics").num("total_credits_used") - a.get("metrics").num("total_credits_used")
+        )
+        var jobRows: Json[] = []
+        for j in orderedJobs {
+            m := j.get("metrics")
+            dur := m.kind() == "object" ? m.get("duration_metrics") : Json {}
+            jobRows.push(Json {
+                cells: Json {
+                    name: j.text("name"),
+                    runs: fmtNum(m.kind() == "object" ? m.get("total_runs") : jsonValue(null), 0),
+                    success: pctText(m.kind() == "object" ? m.get("success_rate") : jsonValue(null)),
+                    p50: duration(dur.kind() == "object" ? dur.get("median") : jsonValue(null)),
+                    p95: duration(dur.kind() == "object" ? dur.get("p95") : jsonValue(null)),
+                    credits: fmtNum(m.kind() == "object" ? m.get("total_credits_used") : jsonValue(null), 0)
+                }
+            })
+        }
+        sections.push(sectionNode("Jobs", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Job", width: "wide" },
+                    Json { key: "runs", label: "Runs" },
+                    Json { key: "success", label: "Success rate" },
+                    Json { key: "p50", label: "p50" },
+                    Json { key: "p95", label: "p95" },
+                    Json { key: "credits", label: "Credits" }
+                ],
+                rows: jobRows
+            }
+        ]))
+    }
+
+    if runs.length > 0 {
+        capped := runs.length > 20 ? slice(runs, 0, 20) : runs
+        var runRows: Json[] = []
+        for run in capped {
+            acts := workflowActions(run.text("id"), run.text("status"))
+            runRows.push(Json {
+                cells: Json {
+                    created: run.text("created_at"),
+                    branch: run.text("branch"),
+                    status: run.text("status"),
+                    duration: duration(run.get("duration")),
+                    credits: fmtNum(run.get("credits_used"), 0),
+                    rerun: acts.get("rerun"),
+                    rerunFailed: acts.get("rerunFailed")
+                }
+            })
+        }
+        sections.push(sectionNode("Recent runs", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "created", label: "Started", width: "wide" },
+                    Json { key: "branch", label: "Branch" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "duration", label: "Duration" },
+                    Json { key: "credits", label: "Credits" },
+                    Json { key: "rerun", label: "" },
+                    Json { key: "rerunFailed", label: "" }
+                ],
+                rows: runRows
+            }
+        ]))
+    }
+
+    var dotStatus = "unknown"
+    var dotLabel = "Workflow"
+    if rateVal.kind() == "number" {
+        rv := rateVal.asNum()
+        dotStatus = rv >= 90 ? "healthy" : rv >= 70 ? "degraded" : "error"
+        dotLabel = "" + rv + "% success"
+    }
+
+    return withDetailMetricsCapability(
+        Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Workflow", fields.text("projectSlug")]),
+            status: Json { kind: "status-dot", status: dotStatus, label: dotLabel },
+            sections,
+            headerActions: openInActions(outputs.text("url"))
+        },
+        resourceTypes,
+        r.text("resourceTypeId"),
+        defaultMetricsWindowMs()
+    )
+}
+
+func renderPipeline(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    wfJson := parseStashed(outputs, detailKeyPipelineWorkflows())
+    workflows := wfJson.kind() == "array" ? wfJson.list() : []
+
+    var sections: Json[] = [
+        sectionNode("Pipeline", [
+            kvList([
+                kvItem("Project", fields.get("projectSlug"), true),
+                kvItem("Number", fields.get("number"), false),
+                kvItem("State", fields.get("state"), false),
+                kvItem("Branch", fields.get("branch"), false),
+                kvItem("Tag", fields.get("tag"), false),
+                kvItem("Revision", fields.get("revision"), true),
+                kvItem("Commit", fields.get("commitSubject"), false),
+                kvItem("Trigger", fields.get("trigger"), false),
+                kvItem("Triggered by", fields.get("actor"), false),
+                kvItem("Created", fields.get("createdAt"), false),
+                kvItem("Errors", fields.get("errors"), false)
+            ])
+        ])
+    ]
+
+    if workflows.length > 0 {
+        var wfRows: Json[] = []
+        for w in workflows {
+            startMs := w.text("created_at") != "" ? isoMillis(w.text("created_at")) : 0
+            stopMs := w.text("stopped_at") != "" ? isoMillis(w.text("stopped_at")) : 0
+            durStr := w.text("created_at") != "" && w.text("stopped_at") != "" && finite(startMs) && finite(stopMs) ? duration(jsonValue((stopMs - startMs) / 1000)) : ""
+            acts := workflowActions(w.text("id"), w.text("status"))
+            wfRows.push(Json {
+                cells: Json {
+                    name: w.text("name"),
+                    status: w.text("status"),
+                    duration: durStr,
+                    rerun: acts.get("rerun"),
+                    rerunFailed: acts.get("rerunFailed"),
+                    cancel: acts.get("cancel")
+                }
+            })
+        }
+        sections.push(sectionNode("Workflows", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Workflow", width: "wide" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "duration", label: "Duration" },
+                    Json { key: "rerun", label: "" },
+                    Json { key: "rerunFailed", label: "" },
+                    Json { key: "cancel", label: "" }
+                ],
+                rows: wfRows
+            }
+        ]))
+
+        for w in workflows {
+            wJobs := w.rows("jobs")
+            if wJobs.length == 0 { continue }
+            var jobRows: Json[] = []
+            for j in wJobs {
+                startMs := j.text("started_at") != "" ? isoMillis(j.text("started_at")) : 0
+                stopMs := j.text("stopped_at") != "" ? isoMillis(j.text("stopped_at")) : 0
+                durStr := j.text("started_at") != "" && j.text("stopped_at") != "" && finite(startMs) && finite(stopMs) ? duration(jsonValue((stopMs - startMs) / 1000)) : ""
+                approvalId := j.text("approval_request_id")
+                approveCell := j.text("type") == "approval" && j.text("status") == "on_hold" && approvalId != "" ? actionNode(
+                    "Approve",
+                    "approve:" + w.text("id") + ":" + approvalId,
+                    "Job approved.",
+                    "Approve \"" + j.text("name") + "\" and let the workflow continue?"
+                ) : jsonValue("")
+                jobRows.push(Json {
+                    cells: Json {
+                        name: j.text("name"),
+                        status: j.text("status"),
+                        duration: durStr,
+                        approve: approveCell
+                    }
+                })
+            }
+            sections.push(sectionNode("Jobs in " + w.text("name"), [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Job", width: "wide" },
+                        Json { key: "status", label: "Status" },
+                        Json { key: "duration", label: "Duration" },
+                        Json { key: "approve", label: "" }
+                    ],
+                    rows: jobRows
+                }
+            ]))
+        }
+    }
+
+    var anyError = false
+    var anyProv = false
+    var allSuccess = workflows.length > 0
+    for w in workflows {
+        st := runStatus(w.text("status"))
+        if st == "error" { anyError = true }
+        if st == "provisioning" { anyProv = true }
+        if w.text("status") != "success" { allSuccess = false }
+    }
+    var overall = runStatus(fields.text("state"))
+    if anyError {
+        overall = "error"
+    } else if anyProv {
+        overall = "provisioning"
+    } else if allSuccess {
+        overall = "healthy"
+    }
+
+    ref := fields.text("branch") != "" ? fields.text("branch") : fields.text("tag")
+    stateLabel := fields.text("state") != "" ? fields.text("state") : "Pipeline"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Pipeline", ref]),
+        status: Json { kind: "status-dot", status: overall, label: stateLabel },
+        sections,
+        headerActions: openInActions(outputs.text("url"))
+    }
+}
+
+func renderContext(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    restrJson := parseStashed(outputs, detailKeyRestrictions())
+    var sections: Json[] = [
+        sectionNode("Context", [
+            kvList([
+                kvItem("Name", fields.get("name"), false),
+                kvItem("Variables", jsonValue(fmtNum(fields.get("variableCount"), 0)), false),
+                kvItem("Created", fields.get("createdAt"), false),
+                kvItem("Context ID", fields.get("contextId"), true)
+            ]),
+            mutedNode("CircleCI never returns variable values. Add a variable, or replace one's value with Edit on the variable.")
+        ])
+    ]
+    if restrJson.kind() == "array" {
+        rList := restrJson.list()
+        if rList.length > 0 {
+            var rows: Json[] = []
+            for x in rList {
+                val := x.text("name") != "" ? x.text("name") : x.text("restriction_value")
+                rows.push(Json {
+                    cells: Json {
+                        "type": x.text("restriction_type"),
+                        value: val
+                    }
+                })
+            }
+            sections.push(sectionNode("Restrictions", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "type", label: "Type" },
+                        Json { key: "value", label: "Restricted to", width: "wide" }
+                    ],
+                    rows
+                }
+            ]))
+        } else {
+            sections.push(sectionNode("Restrictions", [
+                mutedNode("No restrictions: every project in the organization can use this context.")
+            ]))
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Context",
+        status: Json { kind: "status-dot", status: "healthy", label: "Context" },
+        sections
+    }
+}
+
+func simpleDetail(
+    r: Json,
+    subtitle: string,
+    items: Json[],
+    extra: Json[],
+    status: string,
+    statusLabel: string,
+    headerActions: Json[]
+) Json {
+    var children: Json[] = [kvList(items)]
+    for node in extra { children.push(node) }
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status, label: statusLabel },
+        sections: [sectionNode(subtitle, children)]
+    }
+    if headerActions.length > 0 {
+        out = out.set("headerActions", jsonValue(headerActions))
+    }
+    return out
+}
+
+func renderTrigger(r: Json) Json {
+    fields := r.get("fields")
+    disabled := fields.flag("disabled")
+    act := disabled ? actionNode("Enable", "enable", "Trigger enabled.", "") : actionNode(
+        "Disable",
+        "disable",
+        "Trigger disabled.",
+        "Disable this trigger? It stops starting pipelines until enabled again."
+    )
+    return simpleDetail(
+        r,
+        "Trigger",
+        [
+            kvItem("Source", fields.get("source"), false),
+            kvItem("Event", fields.get("eventPreset"), false),
+            kvItem("Cron schedule (UTC)", fields.get("cronExpression"), true),
+            kvItem("Checkout ref", fields.get("checkoutRef"), false),
+            kvItem("Config ref", fields.get("configRef"), false),
+            kvItem("Pipeline definition", fields.get("pipelineDefinition"), false),
+            kvItem("Repository", fields.get("repository"), false),
+            kvItem("Project", fields.get("projectSlug"), true)
+        ],
+        [],
+        disabled ? "info" : "healthy",
+        disabled ? "Disabled" : "Enabled",
+        [act]
+    )
+}
+
+func renderRunnerClass(r: Json) Json {
+    fields := r.get("fields")
+    runnersVal := fields.get("runnerCount")
+    hasRunners := runnersVal.kind() == "number"
+    runners := hasRunners ? runnersVal.asNum() : -1
+    waiting := fields.get("unclaimedTasks").kind() == "number" ? fields.num("unclaimedTasks") : 0
+    dotStatus := hasRunners && runners == 0 ? (waiting > 0 ? "error" : "info") : waiting > 0 ? "degraded" : "healthy"
+    dotLabel := hasRunners && runners == 0 ? "No runners" : waiting > 0 ? "" + waiting + " waiting" : "Ready"
+    return simpleDetail(
+        r,
+        "Runner Resource Class",
+        [
+            kvItem("Resource class", fields.get("name"), true),
+            kvItem("Description", fields.get("description"), false),
+            kvItem("Runners", jsonValue(fmtNum(runnersVal, 0)), false),
+            kvItem("Tasks waiting", jsonValue(fmtNum(fields.get("unclaimedTasks"), 0)), false),
+            kvItem("Tasks running", jsonValue(fmtNum(fields.get("runningTasks"), 0)), false),
+            kvItem("ID", fields.get("resourceClassId"), true)
+        ],
+        [mutedNode("Tasks waiting is the queue: jobs for this resource class that no runner has claimed. Use Get credentials to mint a token for another runner.")],
+        dotStatus,
+        dotLabel,
+        []
+    )
+}
+
+export func renderCircleDetail(r: Json, rates: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    if typeId == "workflow" {
+        return renderWorkflow(r, resourceTypes)
+    }
+    var schema = Json { title: r.text("displayName"), sections: [] }
+    if typeId == "organization" {
+        schema = renderOrganization(r, rates)
+    } else if typeId == "project" {
+        schema = renderProject(r, rates)
+    } else if typeId == "pipeline" {
+        schema = renderPipeline(r)
+    } else if typeId == "context" {
+        schema = renderContext(r)
+    } else if typeId == "context-variable" {
+        schema = simpleDetail(
+            r,
+            "Context Variable",
+            [
+                kvItem("Name", fields.get("name"), true),
+                kvItem("Context", fields.get("context"), false),
+                kvItem("Created", fields.get("createdAt"), false),
+                kvItem("Updated", fields.get("updatedAt"), false)
+            ],
+            [mutedNode("The value is write-only. Use Edit to replace it.")],
+            "healthy",
+            "Context Variable",
+            []
+        )
+    } else if typeId == "project-variable" {
+        schema = simpleDetail(
+            r,
+            "Project Variable",
+            [
+                kvItem("Name", fields.get("name"), true),
+                kvItem("Masked value", fields.get("maskedValue"), false),
+                kvItem("Project", fields.get("projectSlug"), true),
+                kvItem("Created", fields.get("createdAt"), false)
+            ],
+            [mutedNode("CircleCI only returns a masked value. Use Edit to replace it.")],
+            "healthy",
+            "Project Variable",
+            []
+        )
+    } else if typeId == "schedule" {
+        schema = simpleDetail(
+            r,
+            "Schedule",
+            [
+                kvItem("Runs", fields.get("timetable"), false),
+                kvItem("Branch", fields.get("branch"), false),
+                kvItem("Parameters", fields.get("parameters"), true),
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Runs as", fields.get("actor"), false),
+                kvItem("Project", fields.get("projectSlug"), true),
+                kvItem("Updated", fields.get("updatedAt"), false)
+            ],
+            [],
+            "healthy",
+            "Schedule",
+            []
+        )
+    } else if typeId == "trigger" {
+        schema = renderTrigger(r)
+    } else if typeId == "runner-resource-class" {
+        schema = renderRunnerClass(r)
+    } else if typeId == "runner" {
+        busy := fields.flag("busy")
+        schema = simpleDetail(
+            r,
+            "Runner",
+            [
+                kvItem("Resource class", fields.get("resourceClass"), true),
+                kvItem("Version", fields.get("version"), false),
+                kvItem("Running a job", fields.get("busy"), false),
+                kvItem("First connected", fields.get("firstConnected"), false),
+                kvItem("Last connected", fields.get("lastConnected"), false)
+            ],
+            [],
+            busy ? "provisioning" : "healthy",
+            busy ? "Busy" : "Idle",
+            []
+        )
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderCircleSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    id := r.text("id")
+    label := r.text("displayName")
+    if typeId == "pipeline" {
+        return Json { id, label, status: Json { kind: "status-dot", status: runStatus(fields.text("state")) } }
+    }
+    if typeId == "trigger" {
+        return Json { id, label, status: Json { kind: "status-dot", status: fields.flag("disabled") ? "info" : "healthy" } }
+    }
+    if typeId == "runner" {
+        return Json { id, label, status: Json { kind: "status-dot", status: fields.flag("busy") ? "provisioning" : "healthy" } }
+    }
+    if typeId == "runner-resource-class" {
+        rcVal := fields.get("runnerCount")
+        waiting := fields.get("unclaimedTasks").kind() == "number" ? fields.num("unclaimedTasks") : 0
+        st := rcVal.kind() == "number" && rcVal.asNum() == 0 ? "info" : waiting > 0 ? "degraded" : "healthy"
+        return Json { id, label, status: Json { kind: "status-dot", status: st } }
+    }
+    return Json { id, label }
+}

@@ -1,0 +1,77 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { primary, secondary } from "../settings/styles"
+
+
+func tone(status: string) string {
+    if status == "grant_failed" || status == "revoke_failed" { return "bg-red-500/15 text-danger" }
+    if status == "active" { return "bg-amber-500/15 text-warning" }
+    if status == "pending" { return "bg-accent/15 text-info" }
+    return "bg-surface-overlay text-on-surface-tertiary"
+}
+
+func RequestRow(row: string, last: bool, busy: bool, act: (id: string, action: string, value: string) => void) {
+    id := jsonField(row,"id")
+    return (
+        <div class={"flex flex-col p-4 gap-2 shrink-0 " + (last ? "" : "border-b border-border")}>
+            <div class="flex flex-wrap items-center gap-2">
+                <span class={"px-2 py-0.5 rounded-md text-xs font-medium " + tone(jsonField(row,"status"))}>{jsonField(row,"statusLabel")}</span>
+                <div class="flex text-sm font-medium flex-wrap">
+                    <span class="text-on-surface">{jsonField(row,"roleName")}</span>
+                    <span class="text-on-surface-muted whitespace-normal">{jsonField(row,"scope")}</span>
+                </div>
+            </div>
+            <p class="text-sm text-on-surface-secondary whitespace-normal">{jsonField(row,"detail")}</p>
+            {jsonField(row,"matched") != "true" ? (
+                <p class="text-xs text-warning whitespace-normal">{"This grant goes to a principal that was not matched from the requester's own email."}</p>
+            ) : null}
+            <p class="text-sm text-on-surface-muted whitespace-pre-wrap">{jsonField(row,"reason")}</p>
+            {jsonField(row,"ticket") != "" ? (<p class="text-xs text-on-surface-tertiary whitespace-normal">{"Ticket: " + jsonField(row,"ticket")}</p>) : null}
+            {jsonField(row,"decision") != "" ? (<p class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"decision")}</p>) : null}
+            {jsonField(row,"preexisting") == "true" ? (
+                <p class="text-xs text-on-surface-tertiary whitespace-normal">The principal already held this role, so nothing was granted and nothing will be removed.</p>
+            ) : null}
+            {jsonField(row,"failure") != "" ? (<p class="text-xs text-danger whitespace-normal">{jsonField(row,"failure")}</p>) : null}
+            <div class="flex flex-wrap gap-2 pt-1">
+                {jsonField(row,"decide") == "true" ? (
+                    <div class="flex gap-2">
+                        <button disabled={busy} class={primary()} onClick={() => { act(id,"approve","") }}>Approve</button>
+                        <button disabled={busy} class={secondary()} onClick={() => { act(id,"deny","") }}>Deny</button>
+                    </div>
+                ) : null}
+                {jsonField(row,"cancel") == "true" ? (<button disabled={busy} class={secondary()} onClick={() => { act(id,"cancel","") }}>Cancel request</button>) : null}
+                {jsonSubArray(row,"extend").map((m) => (
+                    <button disabled={busy} class={secondary()} onClick={() => { act(id,"extend",jsonField(m,"minutes")) }}>{"Extend " + jsonField(m,"label")}</button>
+                ))}
+                {jsonField(row,"revoke") == "true" ? (<button disabled={busy} class={secondary()} onClick={() => { act(id,"revoke","") }}>Revoke now</button>) : null}
+            </div>
+        </div>
+    )
+}
+
+export func RequestList(title: string, empty: string, rows: string[], busy: string, loading: bool, highlight: bool,
+    act: (id: string, action: string, value: string) => void) {
+    return (
+        <div role="region" ariaLabel={title} class="flex flex-col gap-2 shrink-0">
+            <h2 class="text-sm font-semibold text-on-surface-secondary">{title}</h2>
+            {loading ? (
+                <p class="text-sm text-on-surface-faint">Loading…</p>
+            ) : rows.length == 0 ? (
+                <p class="text-sm text-on-surface-muted">{empty}</p>
+            ) : (
+                <div class={"border rounded-xl overflow-hidden flex flex-col " + (highlight ? "border-amber-500/40" : "border-border")}>
+                    {rows.map((row,i) => (<RequestRow row={row} last={i + 1 == rows.length} busy={busy == jsonField(row,"id")} act={act} />))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Requests(view: string, busy: string, act: (id: string, action: string, value: string) => void) {
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <RequestList title="Waiting for a decision" empty="Nothing is waiting." loading={view == ""} rows={jsonSubArray(view,"pending")} busy={busy} highlight={false} act={act} />
+            <RequestList title="Granted now" empty="Nobody holds just-in-time access right now." loading={view == ""} rows={jsonSubArray(view,"active")} busy={busy} highlight={true} act={act} />
+            <RequestList title="History" empty="No earlier requests." loading={view == ""} rows={jsonSubArray(view,"history")} busy={busy} highlight={false} act={act} />
+        </div>
+    )
+}

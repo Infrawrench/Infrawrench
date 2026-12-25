@@ -1,0 +1,88 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { toLower } from "std/str"
+import { max } from "std/math"
+
+export func tone(level: string) string {
+    if level == "unknown" { return "bg-surface-overlay text-on-surface-faint" }
+    if level == "expired" { return "bg-red-500/10 text-danger" }
+    if level == "warning" { return "bg-amber-500/10 text-warning" }
+    if level == "upcoming" { return "bg-accent/10 text-info" }
+    if level == "critical" { return "bg-red-500/10 text-danger" }
+    if level == "high" { return "bg-orange-500/10 text-severe" }
+    if level == "medium" { return "bg-amber-500/10 text-warning" }
+    return "bg-surface-overlay text-on-surface-tertiary"
+}
+
+export func optionStyle(selected: bool) string {
+    return "px-2.5 py-1 " + (selected ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")
+}
+
+export struct TableWidths {
+    name: number
+    kind: number
+    account: number
+    severity: number
+}
+
+export func tableWidths(rows: string[], accepted: bool) TableWidths {
+    var name = 0
+    var kind = 0
+    var account = 0
+    var level = 0
+    for row in rows {
+        name = max(name,measureText(jsonField(row,"displayName"),14,500))
+        kind = max(kind,measureText(jsonField(row,"resourceTypeName"),12,400))
+        account = max(account,measureText(jsonField(row,"pluginName") + " · " + jsonField(row,"accountName"),12,400))
+        level = max(level,measureText(jsonField(row,"label"),11,500))
+    }
+    return TableWidths { name: name + 32, kind: kind + 42, account: account + 24, severity: level + (accepted ? 50 : 48) }
+}
+
+export func Badges(view: string) {
+    count := jsonField(view,"dismissedCount")
+    return (
+        <div class="flex flex-wrap items-center gap-2 mb-4">
+            {jsonSubArray(view,"badges").map((badge) => (
+                <div class={"flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium " + tone(jsonField(badge,"key"))}>
+                    <span class="tabular-nums">{jsonField(badge,"count")}</span>
+                    <span>{jsonField(badge,"label")}</span>
+                </div>
+            ))}
+            {count != "" && count != "0" ? (
+                <div class="flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-xs font-medium text-on-surface-tertiary">
+                    <span class="tabular-nums">{count}</span>
+                    <span>Dismissed</span>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func GroupBy(mode: string, labels: string[], description: string, choose: (key: string) => void) {
+    return (
+        <div class="flex items-center gap-1 text-xs" role="group" ariaLabel={description}>
+            <span class="text-on-surface-faint mr-1">Group by</span>
+            <div class="flex rounded-lg border border-border overflow-hidden">
+                {labels.map((label) => (
+                    <button class={optionStyle(toLower(label) == mode)} ariaPressed={toLower(label) == mode}
+                        onClick={() => { choose(toLower(label)) }}>{label}</button>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func GroupHeader(group: string, noun: string) {
+    subtitle := jsonField(group,"subtitle")
+    count := jsonSubArray(group,"items").length
+    return (
+        <div class="flex items-baseline justify-between gap-3">
+            <div class="flex gap-2 items-baseline text-sm">
+                <h2 class="text-sm font-medium text-on-surface">{jsonField(group,"title")}</h2>
+                {subtitle != "" ? (<span class="text-on-surface-tertiary">{subtitle}</span>) : null}
+            </div>
+            <span class="text-xs text-on-surface-faint">{"" + count + " " + noun + (count == 1 ? "" : "s")}</span>
+        </div>
+    )
+}

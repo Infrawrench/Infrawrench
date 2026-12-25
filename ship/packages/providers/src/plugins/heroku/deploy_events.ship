@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func mapReleaseStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "succeeded" { return "success" }
+    if s == "failed" || s == "expired" { return "failure" }
+    return "in_progress"
+}
+
+export func toHerokuDeployEvent(resource: Json, target: Json) Json {
+    description := readField(resource, "description")
+    rollback := testPattern("^rollback\\b", "i", description)
+    if !rollback && !testPattern("^(?:deploy|promote)\\b", "i", description) {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    at := deployTime(fields.get("createdAt"))
+    if at == "" { return jsonValue(null) }
+
+    var sha = ""
+    shaMatches := findMatches("^deploy\\s+([0-9a-f]{7,40})\\b", "i", description).list()
+    if shaMatches.length > 0 {
+        parts := shaMatches[0].list()
+        if parts.length > 1 { sha = parts[1].asText() }
+    }
+
+    var name = readField(resource, "appName")
+    if name == "" && target.kind() == "object" {
+        name = target.text("displayName")
+    }
+    if name == "" {
+        name = resource.text("displayName")
+    }
+
+    return Json {
+        kind: "deployment",
+        name,
+        environment: "production",
+        repository: null,
+        commitSha: sha != "" ? jsonValue(sha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status: mapReleaseStatus(readField(resource, "status")),
+        isRollback: rollback,
+        url: null
+    }
+}
+
+export func herokuDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["release"]
+    }
+}

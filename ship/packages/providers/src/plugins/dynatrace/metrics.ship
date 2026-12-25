@@ -1,0 +1,147 @@
+import { jsonValue } from "std/json"
+import { join, replace, startsWith } from "std/str"
+import { max, round } from "std/math"
+import { now } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { envFetch } from "./api"
+
+export func metricsWindowMs() number { return 24 * 60 * 60 * 1000 }
+
+export func metricSpecsFor(key: string) Json[] {
+    if key == "host" {
+        return [
+            Json { selector: "builtin:host.cpu.usage", label: "CPU usage", unit: "%" },
+            Json { selector: "builtin:host.mem.usage", label: "Memory usage", unit: "%" },
+            Json { selector: "builtin:host.disk.usedPct:max:splitBy()", label: "Fullest disk", unit: "%" },
+            Json { selector: "builtin:host.net.nic.trafficIn:splitBy()", label: "Network in", unit: "bit/s" },
+            Json { selector: "builtin:host.net.nic.trafficOut:splitBy()", label: "Network out", unit: "bit/s" }
+        ]
+    }
+    if key == "service" {
+        return [
+            Json { selector: "builtin:service.response.time:avg", label: "Response time", unit: "ms", scale: 0.001 },
+            Json { selector: "builtin:service.requestCount.server", label: "Requests", unit: "count" },
+            Json { selector: "builtin:service.errors.total.rate", label: "Failure rate", unit: "%" }
+        ]
+    }
+    if key == "application" {
+        return [
+            Json { selector: "builtin:apps.web.actionCount.category:splitBy()", label: "User actions", unit: "count" },
+            Json { selector: "builtin:apps.web.action.speedIndex.load.browser:avg:splitBy()", label: "Speed index", unit: "ms" }
+        ]
+    }
+    if key == "synthetic-monitor-HTTP" {
+        return [
+            Json { selector: "builtin:synthetic.http.availability.location.total:splitBy()", label: "Availability", unit: "%" }
+        ]
+    }
+    if key == "synthetic-monitor-BROWSER" {
+        return [
+            Json { selector: "builtin:synthetic.browser.availability.location.total:splitBy()", label: "Availability", unit: "%" }
+        ]
+    }
+    return []
+}
+
+export func resolutionFor(windowMs: number) string {
+    minutes := max(1, round(windowMs / 60000 / 120))
+    if minutes < 60 { return "" + minutes + "m" }
+    hours := max(1, round(minutes / 60))
+    if hours < 24 { return "" + hours + "h" }
+    return "" + round(hours / 24) + "d"
+}
+
+export func rangeOrDefault(rangeVal: Json, windowMs: number) Json {
+    if rangeVal.kind() == "object" {
+        startMs := rangeVal.num("startMs")
+        endMs := rangeVal.num("endMs")
+        if endMs > startMs {
+            return Json { startMs, endMs }
+        }
+    }
+    endMs := now()
+    win := windowMs > 0 ? windowMs : metricsWindowMs()
+    return Json { startMs: endMs - win, endMs }
+}
+
+export func querySeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    spec: Json,
+    entitySelector: string,
+    rangeVal: Json
+) Json {
+    startMs := rangeVal.num("startMs")
+    endMs := rangeVal.num("endMs")
+    res := envFetch(ctx, httpService, "/api/v2/metrics/query", "GET", Json {
+        metricSelector: spec.text("selector"),
+        entitySelector,
+        "from": startMs,
+        to: endMs,
+        resolution: resolutionFor(endMs - startMs)
+    }, jsonValue(null))
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), series: [], error: res.text("error") }
+    }
+    body := res.get("body")
+    scale := spec.get("scale").kind() == "number" ? spec.num("scale") : 1
+    specLabel := spec.text("label")
+    specUnit := spec.text("unit")
+    var out: Json[] = []
+    for rItem in body.rows("result") {
+        dataRows := rItem.rows("data")
+        for d in dataRows {
+            timestamps := d.rows("timestamps")
+            values := d.rows("values")
+            var points: Json[] = []
+            var i = 0
+            for i < timestamps.length {
+                if i < values.length && values[i].kind() == "number" {
+                    points.push(Json {
+                        timestamp: timestamps[i].asNum(),
+                        value: values[i].asNum() * scale
+                    })
+                }
+                i = i + 1
+            }
+            dimMap := d.get("dimensionMap")
+            var dims: string[] = []
+            if dimMap.kind() == "object" {
+                for dk in dimMap.keys() {
+                    if !startsWith(dk, "dt.entity.") {
+                        dv := dimMap.text(dk)
+                        if dv != "" { dims.push(dv) }
+                    }
+                }
+            }
+            label := dataRows.length > 1 && dims.length > 0 ? specLabel + " (" + join(dims, ", ") + ")" : specLabel
+            var sObj = Json { label, points }
+            if specUnit != "" { sObj = sObj.set("unit", jsonValue(specUnit)) }
+            out.push(sObj)
+        }
+    }
+    return Json { ok: true, status: 200, series: out, error: "" }
+}
+
+export func entitySeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    specs: Json[],
+    entityId: string,
+    rangeVal: Json
+) Json {
+    selector := "entityId(\"" + replace(entityId, "\"", "") + "\")"
+    var all: Json[] = []
+    for spec in specs {
+        qRes := querySeries(ctx, httpService, spec, selector, rangeVal)
+        if !qRes.flag("ok") {
+            status := qRes.num("status")
+            if status == 400 || status == 404 { continue }
+            return Json { ok: false, status, series: [], error: qRes.text("error") }
+        }
+        for s in qRes.rows("series") {
+            all.push(s)
+        }
+    }
+    return Json { ok: true, status: 200, series: all, error: "" }
+}

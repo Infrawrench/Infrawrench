@@ -1,0 +1,72 @@
+import { externalSource } from "std/signal"
+import { trimStart, indexOf, substring } from "std/str"
+import { downloadText } from "std/dialog"
+import { uuid } from "std/crypto"
+import { orgRequest } from "../../organization"
+import { accessPath } from "../access/requests"
+import { Feedback } from "../trackers/Common"
+import { castFilename, parseCast } from "./cast"
+import { RecordingPlayer } from "./Player"
+
+// Keep the original file out of component state. Download is its own
+// audited request, made only after the user clicks the download control.
+func saveCast(row: Json, raw: string) string {
+    text := trimStart(raw)
+    end := indexOf(text,"\n")
+    header := parseCast(end < 0 ? text : substring(text,0,end))
+    if header.text("error") != "" { return header.text("error") }
+    return downloadText(castFilename(row),raw) ? "" : "Could not save the recording."
+}
+
+export func RecordingViewer(org: string, token: string, scope: string, row: Json) {
+    mounted := externalSource()
+    var problem = ""
+    var busy = false
+    var requested = ""
+    var cast = Json {}
+    var viewer = ""
+    path := accessPath("session-recordings",row.text("id"))
+    context := scope + path
+    if requested != context {
+        requested = context
+        cast = Json {}
+        busy = false
+        problem = ""
+        viewer = uuid()
+        ticket := viewer
+        if path != "" {
+            spawn (() => {
+                raw := orgRequest(org,token,"GET",path + "/cast","")
+                if !mounted.active() || viewer != ticket { return }
+                cast = parseCast(raw)
+            })()
+        } else { cast = Json { error: "Could not load the recording." } }
+    }
+    return (
+        <div class="flex flex-col gap-2 w-full pt-3">
+            {cast.text("error") != "" ? (
+                <Feedback problem={cast.text("error")} notice="" retry={true} onRetry={() => { requested = "" }} />
+            ) : !cast.get("size").present() ? <p class="text-sm text-on-surface-faint">Loading recording…</p> : (
+                <div class="flex flex-col gap-2">
+                    <RecordingPlayer viewer={viewer} cast={cast} />
+                    <div class="flex gap-1 items-center text-xs text-on-surface-muted">
+                        <span>{cast.text("count") + " events · recorded at " + row.text("cols") + "×" + row.text("rows") + " · "}</span>
+                        <button class="text-xs underline" disabled={busy} onClick={() => {
+                            if busy || path == "" { return }
+                            busy = true
+                            problem = ""
+                            ticket := viewer
+                            spawn (() => {
+                                raw := orgRequest(org,token,"GET",path + "/cast?download=1","")
+                                if !mounted.active() || viewer != ticket { return }
+                                busy = false
+                                problem = saveCast(row,raw)
+                            })()
+                        }}>{busy ? "Downloading…" : "download .cast"}</button>
+                    </div>
+                    {problem != "" ? <p role="alert" class="text-sm text-danger whitespace-normal">{problem}</p> : null}
+                </div>
+            )}
+        </div>
+    )
+}

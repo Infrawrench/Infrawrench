@@ -1,0 +1,984 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, indexOf, substring, len } from "std/str"
+import { round, fixed, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted, slice } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { parseRules } from "./firewall"
+import {
+    externalOf,
+    globalFirewallId,
+    mapFilesystem,
+    mapInstance,
+    mapRuleset,
+    mapSshKey,
+    parseTags
+} from "./mappers"
+import { renderLambdaDetail, renderLambdaSidebarItem } from "./render"
+import {
+    ciDefaultMachine,
+    ciHandleOf,
+    ciJobTagName,
+    ciLaunchBody,
+    ciMachineName,
+    ciNoSuchId,
+    ciPermissions,
+    generateThrowawaySshKey,
+    placeJob,
+    tagsOf
+} from "./ci_executor"
+
+export func apiBase() string { return "https://cloud.lambda.com/api/v1" }
+func cacheTtlMs() number { return 60000 }
+func hoursPerMonth() number { return 730 }
+func noneSentinel() string { return "none" }
+func defaultImageSentinel() string { return "default" }
+func rulesPlaceholder() string { return "tcp 22 0.0.0.0/0 SSH\nicmp - 0.0.0.0/0 ping" }
+
+func trimmed(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+func picked(v: Json) string {
+    s := trimmed(v)
+    return s == noneSentinel() ? "" : s
+}
+
+export func parseError(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        e := parsed.get("error")
+        if e.kind() == "object" {
+            msg := e.text("message")
+            code := e.text("code")
+            if msg != "" || code != "" {
+                return Json {
+                    code,
+                    message: msg != "" ? msg : code,
+                    suggestion: e.text("suggestion")
+                }
+            }
+        }
+    }
+    snippet := len(body) > 500 ? substring(body, 0, 500) : body
+    return Json {
+        code: "",
+        message: snippet != "" ? snippet : "(empty response)",
+        suggestion: ""
+    }
+}
+
+func formatLambdaError(status: number, path: string, rawBody: string, fallback: string) string {
+    if status == 0 { return fallback }
+    parsed := parseError(rawBody)
+    sugg := parsed.text("suggestion")
+    suffix := sugg != "" ? " (" + sugg + ")" : ""
+    return "Lambda Cloud API error " + status + " for " + path + ": " + parsed.text("message") + suffix
+}
+
+func sizeOption(item: Json) Json {
+    t := item.get("instance_type")
+    specs := t.get("specs")
+    regions := item.rows("regions_with_capacity_available")
+    name := t.text("name")
+    var out = Json {
+        id: name,
+        label: name + (regions.length > 0 ? "" : " (no capacity)"),
+        vcpus: specs.num("vcpus"),
+        memoryMb: specs.num("memory_gib") * 1024,
+        category: t.text("gpu_description") != "" ? t.text("gpu_description") : (t.text("description") != "" ? t.text("description") : "GPU")
+    }
+    storage := specs.num("storage_gib")
+    if storage > 0 { out = out.set("diskGb", jsonValue(storage)) }
+    cents := t.num("price_cents_per_hour")
+    if cents > 0 {
+        monthly := round((cents / 100) * hoursPerMonth() * 100) / 100
+        out = out.set("priceMonthly", jsonValue(monthly))
+    }
+    return out
+}
+
+func regionOptions(regions: Json[], types: Json[]) Json[] {
+    byRegion := dict<string[]>()
+    for item in types {
+        tname := item.get("instance_type").text("name")
+        for r in item.rows("regions_with_capacity_available") {
+            rname := r.text("name")
+            if rname == "" { continue }
+            var list = byRegion.getOr(rname, [])
+            list.push(tname)
+            byRegion.put(rname, list)
+        }
+    }
+    var out: Json[] = []
+    for r in regions {
+        rname := r.text("name")
+        var opt = Json {
+            id: rname,
+            label: rname,
+            availableFor: byRegion.getOr(rname, [])
+        }
+        if r.text("description") != "" {
+            opt = opt.set("location", jsonValue(r.text("description")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func imageOptions(images: Json[]) Json[] {
+    families := dict<Json>()
+    var order: string[] = []
+    for img in images {
+        fam := img.text("family")
+        if fam == "" { continue }
+        if !families.has(fam) {
+            order.push(fam)
+            families.put(fam, img)
+        } else {
+            prev := families.getOr(fam, Json {})
+            if img.text("version") > prev.text("version") {
+                families.put(fam, img)
+            }
+        }
+    }
+    var out: Json[] = [
+        Json {
+            id: defaultImageSentinel(),
+            label: "Lambda Stack (latest)",
+            description: "Ubuntu with CUDA, PyTorch and drivers preinstalled; Lambda's default",
+            family: "lambda-stack",
+            category: "Lambda Stack"
+        }
+    ]
+    for fam in order {
+        img := families.getOr(fam, Json {})
+        var opt = Json {
+            id: fam,
+            label: img.text("name") != "" ? img.text("name") : fam,
+            family: fam,
+            category: img.text("architecture") == "arm64" ? "Arm64" : "x86_64"
+        }
+        if img.text("description") != "" {
+            opt = opt.set("description", jsonValue(img.text("description")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func toCents(amount: number) number {
+    return round(amount * 100) / 100
+}
+
+func buildCostEstimate(lineItems: Json[], partial: bool, notes: string[]) Json {
+    var priced: Json[] = []
+    for item in lineItems {
+        amt := item.num("monthlyAmount")
+        if !finite(amt) || amt == 0 { continue }
+        priced.push(item.set("monthlyAmount", jsonValue(toCents(amt))))
+    }
+    if priced.length == 0 { return jsonValue(null) }
+    ranked := sorted(priced, (a: Json, b: Json) => b.num("monthlyAmount") - a.num("monthlyAmount"))
+    var total = 0
+    for item in ranked { total = total + item.num("monthlyAmount") }
+    var out = Json {
+        monthlyAmount: toCents(total),
+        currency: "USD",
+        lineItems: ranked
+    }
+    if partial { out = out.set("partial", jsonValue(true)) }
+    if notes.length > 0 { out = out.set("notes", jsonValue(notes)) }
+    return out
+}
+
+export func createLambdaCloudClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trimmed(credentials.get("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + apiKey
+    }
+
+    var typesCacheAt = 0
+    var typesCacheValid = false
+    var typesCacheVal: Json[] = []
+
+    apiReq := (method: string, path: string, bodyJson: Json) => {
+        bodyStr := bodyJson.present() && bodyJson.kind() != "null" ? bodyJson.encode() : ""
+        res := typedRestRequest(Json {
+            vendor: "Lambda Cloud",
+            url: apiBase() + path,
+            errorPath: path,
+            method,
+            headers,
+            body: bodyStr,
+            contentType: "with-body",
+            caCert
+        }, http)
+        if !res.flag("ok") {
+            status := res.num("status")
+            errStr := res.text("error")
+            marker := "for " + path + ": "
+            at := indexOf(errStr, marker)
+            rawBody := at >= 0 ? substring(errStr, at + len(marker), len(errStr)) : errStr
+            return Json {
+                ok: false,
+                status,
+                error: formatLambdaError(status, path, rawBody, errStr)
+            }
+        }
+        return res
+    }
+
+    listOf := (res: Json, path: string) => {
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+        body := res.get("body")
+        data := body.get("data")
+        if data.kind() != "array" {
+            return Json { ok: false, status: 0, error: "Lambda Cloud API response for " + path + " field \"data\" is not a list" }
+        }
+        return Json { ok: true, items: data.list() }
+    }
+
+    listInstances := () => {
+        var all: Json[] = []
+        var cursor = ""
+        var pages = 0
+        for pages < 100 {
+            path := "/instances?page_size=100" + (cursor != "" ? "&page_token=" + encodeUrlComponent(cursor) : "")
+            res := apiReq("GET", path, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            body := res.get("body")
+            data := body.get("data")
+            if data.kind() != "array" {
+                return Json { ok: false, status: 0, error: "Lambda Cloud API response for /instances field \"data\" is not a list" }
+            }
+            for row in data.list() { all.push(row) }
+            nextTok := body.get("page_token")
+            nextCursor := nextTok.kind() == "string" ? nextTok.asText() : ""
+            if nextCursor == "" || nextCursor == cursor {
+                return Json { ok: true, items: all }
+            }
+            cursor = nextCursor
+            pages = pages + 1
+        }
+        return Json { ok: false, status: 0, error: "Lambda Cloud API list for /instances exceeded 100 pages" }
+    }
+
+    getInstanceTypes := () => {
+        if typesCacheValid && (now() - typesCacheAt) <= cacheTtlMs() {
+            return Json { ok: true, items: typesCacheVal }
+        }
+        res := apiReq("GET", "/instance-types", jsonValue(null))
+        if !res.flag("ok") {
+            typesCacheValid = false
+            return Json { ok: false, status: res.num("status"), error: res.text("error") }
+        }
+        data := res.get("body").get("data")
+        var items: Json[] = []
+        if data.kind() == "object" {
+            for k in data.keys() {
+                items.push(data.get(k))
+            }
+        }
+        typesCacheVal = items
+        typesCacheAt = now()
+        typesCacheValid = true
+        return Json { ok: true, items }
+    }
+
+    getRegions := () => {
+        return listOf(apiReq("GET", "/regions", jsonValue(null)), "/regions")
+    }
+
+    getFilesystems := () => {
+        return listOf(apiReq("GET", "/filesystems", jsonValue(null)), "/filesystems")
+    }
+
+    getRulesets := () => {
+        return listOf(apiReq("GET", "/firewall-rulesets", jsonValue(null)), "/firewall-rulesets")
+    }
+
+    getSshKeys := () => {
+        return listOf(apiReq("GET", "/ssh-keys", jsonValue(null)), "/ssh-keys")
+    }
+
+    getImages := () => {
+        return listOf(apiReq("GET", "/images", jsonValue(null)), "/images")
+    }
+
+    loadList := (typeId: string, accountId: string) => {
+        if typeId == "instance" {
+            res := listInstances()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for i in res.rows("items") { out.push(mapInstance(i, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "filesystem" {
+            res := getFilesystems()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for fs in res.rows("items") { out.push(mapFilesystem(fs, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "firewall-ruleset" {
+            res := getRulesets()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapRuleset(r, accountId, false)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "global-firewall" {
+            res := apiReq("GET", "/firewall-rulesets/global", jsonValue(null))
+            if !res.flag("ok") { return res }
+            g := res.get("body").get("data")
+            if !g.present() || g.kind() != "object" {
+                return Json { ok: false, error: "Lambda Cloud plugin: Lambda answered with no global firewall" }
+            }
+            return Json { ok: true, items: [mapRuleset(g, accountId, true)] }
+        }
+        if typeId == "ssh-key" {
+            res := getSshKeys()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapSshKey(k, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Lambda Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "instance" {
+            res := apiReq("GET", "/instances/" + pathEncode(id), jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapInstance(res.get("body").get("data"), accountId) }
+        }
+        if typeId == "firewall-ruleset" {
+            res := apiReq("GET", "/firewall-rulesets/" + pathEncode(id), jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapRuleset(res.get("body").get("data"), accountId, false) }
+        }
+        listRes := loadList(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Lambda Cloud plugin: " + typeId + " " + id + " not found" }
+    }
+
+    buildLaunchBody := (fields: Json) => {
+        region := trimmed(fields.get("regionName"))
+        instType := trimmed(fields.get("instanceTypeName"))
+        sshKey := trimmed(fields.get("sshKeyName"))
+        if region == "" || instType == "" {
+            return Json { ok: false, error: "Lambda Cloud plugin: choose an instance type and region" }
+        }
+        if sshKey == "" {
+            return Json { ok: false, error: "Lambda Cloud plugin: choose an SSH key" }
+        }
+        var body = Json {
+            region_name: region,
+            instance_type_name: instType,
+            ssh_key_names: [sshKey]
+        }
+        name := trimmed(fields.get("name"))
+        if name != "" { body = body.set("name", jsonValue(name)) }
+        hostname := trimmed(fields.get("hostname"))
+        if hostname != "" { body = body.set("hostname", jsonValue(hostname)) }
+        img := trimmed(fields.get("image"))
+        if img != "" && img != defaultImageSentinel() {
+            body = body.set("image", Json { family: img })
+        }
+        fs := picked(fields.get("filesystemName"))
+        if fs != "" { body = body.set("file_system_names", jsonValue([fs])) }
+        ruleset := picked(fields.get("firewallRulesetId"))
+        if ruleset != "" { body = body.set("firewall_rulesets", jsonValue([Json { id: ruleset }])) }
+        tags := parseTags(fields.text("tags"))
+        if tags.length > 0 { body = body.set("tags", jsonValue(tags)) }
+        userData := fields.text("userData")
+        if trim(userData) != "" { body = body.set("user_data", jsonValue(userData)) }
+        return Json { ok: true, body }
+    }
+
+    checkCiStatus := (handle: Json) => {
+        res := apiReq("GET", "/instances/" + pathEncode(handle.text("id")), jsonValue(null))
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, result: Json { state: "gone" } }
+            }
+            return Json { ok: false, status: res.num("status"), error: res.text("error") }
+        }
+        inst := res.get("body").get("data")
+        if !inst.present() || inst.kind() != "object" {
+            return Json { ok: true, result: Json { state: "gone" } }
+        }
+        st := inst.text("status")
+        state := st == "booting" ? "starting"
+            : (st == "active" || st == "unhealthy") ? "running"
+            : (st == "terminating" || st == "terminated") ? "gone"
+            : "stopped"
+        return Json { ok: true, result: Json { state, detail: st } }
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+
+    caps.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        if kind != "vm" {
+            return ClientReply.Err("Lambda Cloud runs CI jobs of kind `vm`, not `" + kind + "`.", 0)
+        }
+        perms := ciPermissions()
+        var missing: Json[] = []
+        var problems: string[] = []
+
+        probe := (perm: Json, res: Json) => {
+            if res.flag("ok") { return }
+            st := res.num("status")
+            if st == 403 {
+                missing.push(perm)
+            } else if st != 404 {
+                problems.push("Lambda Cloud refused a check: " + res.text("error"))
+            }
+        }
+
+        probe(perms.get("readInstances"), apiReq("GET", "/instances?page_size=1", jsonValue(null)))
+        probe(perms.get("readKeys"), apiReq("GET", "/ssh-keys", jsonValue(null)))
+        probe(perms.get("terminate"), apiReq("POST", "/instance-operations/terminate", Json { instance_ids: [ciNoSuchId()] }))
+        probe(perms.get("deleteKey"), apiReq("DELETE", "/ssh-keys/" + pathEncode(ciNoSuchId()), jsonValue(null)))
+
+        if region != "" {
+            rRes := getRegions()
+            if rRes.flag("ok") {
+                regions := rRes.rows("items")
+                var foundReg = false
+                var sample: string[] = []
+                for r in regions {
+                    rn := r.text("name")
+                    if rn == region { foundReg = true }
+                    if sample.length < 4 && rn != "" { sample.push(rn) }
+                }
+                if !foundReg {
+                    problems.push("Lambda Cloud has no region `" + region + "`. Name one such as " + join(sample, ", ") + ".")
+                }
+            }
+        }
+        var out = Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems
+        }
+        if region != "" { out = out.set("region", jsonValue(region)) }
+        return ClientReply.Ok(out)
+    })
+
+    caps.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        kind := spec.text("kind")
+        if kind != "vm" {
+            return ClientReply.Err("Lambda Cloud runs CI jobs of kind `vm`, not `" + kind + "`.", 0)
+        }
+        machineName := ciMachineName(spec)
+        jobTag := spec.get("tags").text(ciJobTagName())
+        instRes := listInstances()
+        if !instRes.flag("ok") { return ClientReply.Err(instRes.text("error"), instRes.num("status")) }
+        for inst in instRes.rows("items") {
+            st := inst.text("status")
+            if inst.text("name") == machineName && st != "terminated" && st != "terminating" {
+                if jobTag == "" || tagsOf(inst).text(ciJobTagName()) == jobTag {
+                    return ClientReply.Ok(ciHandleOf(inst))
+                }
+            }
+        }
+
+        var placed = Json {}
+        if spec.text("gpu") == "" && spec.text("region") != "" {
+            m := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+            placed = Json { ok: true, machine: m, region: spec.text("region") }
+        } else {
+            tRes := getInstanceTypes()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            placed = placeJob(tRes.rows("items"), spec)
+            if !placed.flag("ok") { return ClientReply.Err(placed.text("error"), 0) }
+        }
+
+        keysRes := getSshKeys()
+        if !keysRes.flag("ok") { return ClientReply.Err(keysRes.text("error"), keysRes.num("status")) }
+        var keyId = ""
+        for k in keysRes.rows("items") {
+            if k.text("name") == machineName {
+                keyId = k.text("id")
+                break
+            }
+        }
+        if keyId == "" {
+            pub := generateThrowawaySshKey(machineName)
+            createdKey := apiReq("POST", "/ssh-keys", Json { name: machineName, public_key: pub })
+            if !createdKey.flag("ok") { return ClientReply.Err(createdKey.text("error"), createdKey.num("status")) }
+            keyId = createdKey.get("body").get("data").text("id")
+        }
+
+        launchRes := apiReq("POST", "/instance-operations/launch", ciLaunchBody(spec, placed, machineName))
+        if keyId != "" {
+            apiReq("DELETE", "/ssh-keys/" + pathEncode(keyId), jsonValue(null))
+        }
+        if !launchRes.flag("ok") { return ClientReply.Err(launchRes.text("error"), launchRes.num("status")) }
+        ids := launchRes.get("body").get("data").rows("instance_ids")
+        if ids.length == 0 || ids[0].asText() == "" {
+            return ClientReply.Err("Lambda Cloud launched no instance", 0)
+        }
+        id := ids[0].asText()
+        shortId := len(id) > 12 ? substring(id, 0, 12) : id
+        return ClientReply.Ok(Json {
+            id,
+            region: placed.text("region"),
+            label: "lambda-cloud instance " + shortId + " (" + placed.text("region") + ")"
+        })
+    })
+
+    caps.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := checkCiStatus(handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    caps.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := apiReq("POST", "/instance-operations/terminate", Json { instance_ids: [handle.text("id")] })
+        if res.flag("ok") { return ClientReply.Void }
+        if res.num("status") == 404 { return ClientReply.Void }
+        st := checkCiStatus(handle)
+        if st.flag("ok") && st.get("result").text("state") == "gone" {
+            return ClientReply.Void
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    })
+
+    caps.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        instRes := listInstances()
+        if !instRes.flag("ok") { return ClientReply.Err(instRes.text("error"), instRes.num("status")) }
+        var out: Json[] = []
+        for inst in instRes.rows("items") {
+            tags := tagsOf(inst)
+            if !tags.get(tagKey).exists() { continue }
+            st := inst.text("status")
+            if st == "terminated" { continue }
+            out.push(Json {
+                handle: ciHandleOf(inst),
+                tags,
+                live: st == "booting" || st == "active" || st == "unhealthy"
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := loadList(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := loadOne(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "instance" && (outputKey == "jupyterUrl" || outputKey == "jupyterToken") {
+                res := apiReq("GET", "/instances/" + pathEncode(externalOf(resourceId)), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                inst := res.get("body").get("data")
+                return ClientReply.Ok(jsonValue(outputKey == "jupyterUrl" ? inst.text("jupyter_url") : inst.text("jupyter_token")))
+            }
+            loaded := loadOne(typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+            return ClientReply.Ok(jsonValue(loaded.get("item").get("resolvedOutputs").text(outputKey)))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "instance" {
+                tRes := getInstanceTypes()
+                types := tRes.flag("ok") ? tRes.rows("items") : []
+                rRes := getRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                kRes := getSshKeys()
+                keys := kRes.flag("ok") ? kRes.rows("items") : []
+                iRes := getImages()
+                images := iRes.flag("ok") ? iRes.rows("items") : []
+                fRes := getFilesystems()
+                filesystems := fRes.flag("ok") ? fRes.rows("items") : []
+                fwRes := getRulesets()
+                rulesets := fwRes.flag("ok") ? fwRes.rows("items") : []
+
+                rankedTypes := sorted(types, (a: Json, b: Json) => {
+                    aCap := a.rows("regions_with_capacity_available").length > 0 ? 1 : 0
+                    bCap := b.rows("regions_with_capacity_available").length > 0 ? 1 : 0
+                    if bCap != aCap { return bCap - aCap }
+                    return a.get("instance_type").num("price_cents_per_hour") - b.get("instance_type").num("price_cents_per_hour")
+                })
+                var sizes: Json[] = []
+                for item in rankedTypes { sizes.push(sizeOption(item)) }
+
+                var keyOptions: Json[] = []
+                for k in keys {
+                    kl := k.text("name") != "" ? k.text("name") : k.text("id")
+                    keyOptions.push(Json { id: kl, label: kl })
+                }
+                var sshKeyField = Json {
+                    key: "sshKeyName",
+                    label: "SSH Key",
+                    kind: "select",
+                    required: true,
+                    options: keyOptions,
+                    description: "Add one under SSH Keys first if this list is empty"
+                }
+                if keyOptions.length > 0 { sshKeyField = sshKeyField.set("defaultValue", jsonValue(keyOptions[0].text("id"))) }
+
+                var fsOptions: Json[] = [Json { id: noneSentinel(), label: "None" }]
+                for fs in filesystems {
+                    fl := fs.text("name") != "" ? fs.text("name") : fs.text("id")
+                    rname := fs.get("region").text("name")
+                    fsOptions.push(Json {
+                        id: fl,
+                        label: fl,
+                        description: (rname != "" ? rname : "?") + ": must match the instance's region"
+                    })
+                }
+
+                var fwOptions: Json[] = [Json { id: noneSentinel(), label: "Global rules only" }]
+                for r in rulesets {
+                    rl := r.text("name") != "" ? r.text("name") : r.text("id")
+                    rname := r.get("region").text("name")
+                    fwOptions.push(Json {
+                        id: r.text("id"),
+                        label: rl,
+                        description: (rname != "" ? rname : "?") + ": must match the instance's region"
+                    })
+                }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: false, placeholder: "my-gpu-box" },
+                        Json {
+                            key: "instanceTypeName",
+                            label: "Instance Type",
+                            kind: "size-picker",
+                            required: true,
+                            description: "Prices are Lambda's on-demand list prices. Types without capacity cannot launch now",
+                            sizes
+                        },
+                        Json {
+                            key: "regionName",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            description: "Only regions with capacity for the chosen instance type are shown",
+                            regions: regionOptions(regions, types),
+                            filterByFieldKey: "instanceTypeName"
+                        },
+                        sshKeyField,
+                        Json {
+                            key: "image",
+                            label: "Image",
+                            kind: "image-picker",
+                            required: false,
+                            defaultValue: defaultImageSentinel(),
+                            images: imageOptions(images)
+                        },
+                        Json {
+                            key: "filesystemName",
+                            label: "Filesystem",
+                            kind: "select",
+                            required: false,
+                            defaultValue: noneSentinel(),
+                            options: fsOptions
+                        },
+                        Json {
+                            key: "firewallRulesetId",
+                            label: "Firewall Ruleset",
+                            kind: "select",
+                            required: false,
+                            defaultValue: noneSentinel(),
+                            options: fwOptions
+                        },
+                        Json { key: "hostname", label: "Hostname", kind: "text", required: false, placeholder: "trainer-01" },
+                        Json { key: "tags", label: "Tags", kind: "text", required: false, placeholder: "team=ml, env=dev" },
+                        Json {
+                            key: "userData",
+                            label: "Cloud-init User Data",
+                            kind: "text",
+                            required: false,
+                            multiline: true,
+                            placeholder: "#cloud-config\npackages:\n  - htop"
+                        }
+                    ]
+                })
+            }
+            if typeId == "filesystem" {
+                rRes := getRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                var regOpts: Json[] = []
+                for r in regions {
+                    var o = Json { id: r.text("name"), label: r.text("name") }
+                    if r.text("description") != "" { o = o.set("location", jsonValue(r.text("description"))) }
+                    regOpts.push(o)
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, description: "Letters, numbers and dashes; unique in your account" },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            description: "Instances can only mount filesystems in their own region",
+                            regions: regOpts
+                        }
+                    ]
+                })
+            }
+            if typeId == "firewall-ruleset" {
+                rRes := getRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                var regOpts: Json[] = []
+                for r in regions {
+                    var o = Json { id: r.text("name"), label: r.text("name") }
+                    if r.text("description") != "" { o = o.set("location", jsonValue(r.text("description"))) }
+                    regOpts.push(o)
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: regOpts },
+                        Json {
+                            key: "rules",
+                            label: "Rules",
+                            kind: "text",
+                            required: true,
+                            multiline: true,
+                            defaultValue: "tcp 22 0.0.0.0/0 SSH",
+                            placeholder: rulesPlaceholder(),
+                            description: "One rule per line: protocol ports source description. Ports is a port, a min-max range, or - for all"
+                        }
+                    ]
+                })
+            }
+            if typeId == "ssh-key" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "publicKey", label: "Public Key", kind: "ssh-key-picker", required: true }
+                    ]
+                })
+            }
+            return ClientReply.Err("Lambda Cloud plugin: \"" + typeId + "\" cannot be created", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            name := trimmed(fields.get("name"))
+            if typeId == "instance" {
+                built := buildLaunchBody(fields)
+                if !built.flag("ok") { return ClientReply.Err(built.text("error"), 0) }
+                res := apiReq("POST", "/instance-operations/launch", built.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                ids := res.get("body").get("data").rows("instance_ids")
+                if ids.length == 0 || ids[0].asText() == "" {
+                    return ClientReply.Err("Lambda Cloud plugin: launch returned no instance id", 0)
+                }
+                id := ids[0].asText()
+                loaded := loadOne("instance", id, accountId)
+                if loaded.flag("ok") { return ClientReply.Ok(loaded.get("item")) }
+                timestamp := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":instance:" + id,
+                    pluginId: "lambda-cloud",
+                    resourceTypeId: "instance",
+                    accountId,
+                    displayName: name != "" ? name : id,
+                    fields: Json {
+                        name,
+                        status: "booting",
+                        region: trimmed(fields.get("regionName")),
+                        instanceType: trimmed(fields.get("instanceTypeName"))
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            if typeId == "filesystem" {
+                res := apiReq("POST", "/filesystems", Json { name, region: trimmed(fields.get("region")) })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapFilesystem(res.get("body").get("data"), accountId))
+            }
+            if typeId == "firewall-ruleset" {
+                parsed := parseRules(fields.text("rules"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                res := apiReq("POST", "/firewall-rulesets", Json {
+                    name,
+                    region: trimmed(fields.get("region")),
+                    rules: parsed.get("rules")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRuleset(res.get("body").get("data"), accountId, false))
+            }
+            if typeId == "ssh-key" {
+                publicKey := trimmed(fields.get("publicKey"))
+                if publicKey == "" { return ClientReply.Err("Lambda Cloud plugin: paste or pick a public key", 0) }
+                res := apiReq("POST", "/ssh-keys", Json { name, public_key: publicKey })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSshKey(res.get("body").get("data"), accountId))
+            }
+            return ClientReply.Err("Lambda Cloud plugin: cannot create \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := pathEncode(externalOf(resourceId))
+            if typeId == "instance" {
+                var body = Json {}
+                var hasChange = false
+                if fields.get("name").exists() {
+                    body = body.set("name", jsonValue(trimmed(fields.get("name"))))
+                    hasChange = true
+                }
+                if fields.get("tags").exists() {
+                    body = body.set("tags", jsonValue(parseTags(fields.text("tags"))))
+                    hasChange = true
+                }
+                if !hasChange {
+                    loaded := loadOne(typeId, resourceId, accountId)
+                    if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                    return ClientReply.Ok(loaded.get("item"))
+                }
+                res := apiReq("POST", "/instances/" + id, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapInstance(res.get("body").get("data"), accountId))
+            }
+            if typeId == "firewall-ruleset" {
+                var body = Json {}
+                var hasChange = false
+                if fields.get("name").exists() {
+                    body = body.set("name", jsonValue(trimmed(fields.get("name"))))
+                    hasChange = true
+                }
+                if fields.get("rules").exists() {
+                    parsed := parseRules(fields.text("rules"))
+                    if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                    body = body.set("rules", parsed.get("rules"))
+                    hasChange = true
+                }
+                if !hasChange {
+                    loaded := loadOne(typeId, resourceId, accountId)
+                    if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                    return ClientReply.Ok(loaded.get("item"))
+                }
+                res := apiReq("PATCH", "/firewall-rulesets/" + id, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRuleset(res.get("body").get("data"), accountId, false))
+            }
+            if typeId == "global-firewall" {
+                if !fields.get("rules").exists() {
+                    loaded := loadOne(typeId, resourceId, accountId)
+                    if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                    return ClientReply.Ok(loaded.get("item"))
+                }
+                parsed := parseRules(fields.text("rules"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                res := apiReq("PATCH", "/firewall-rulesets/" + globalFirewallId(), Json { rules: parsed.get("rules") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRuleset(res.get("body").get("data"), accountId, true))
+            }
+            return ClientReply.Err("Lambda Cloud plugin: cannot update \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            raw := externalOf(resourceId)
+            id := pathEncode(raw)
+            if typeId == "instance" {
+                res := apiReq("POST", "/instance-operations/terminate", Json { instance_ids: [raw] })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "filesystem" {
+                res := apiReq("DELETE", "/filesystems/" + id, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "firewall-ruleset" {
+                res := apiReq("DELETE", "/firewall-rulesets/" + id, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "ssh-key" {
+                res := apiReq("DELETE", "/ssh-keys/" + id, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Lambda Cloud plugin: cannot delete \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resourceId)
+            if typeId == "instance" && actionId == "restart" {
+                res := apiReq("POST", "/instance-operations/restart", Json { instance_ids: [extId] })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Lambda Cloud plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+        },
+        estimateCost: (typeId: string, fields: Json) => {
+            if typeId != "instance" { return ClientReply.Ok(jsonValue(null)) }
+            var name = trimmed(fields.get("instanceTypeName"))
+            if name == "" { name = trimmed(fields.get("instanceType")) }
+            if name == "" { return ClientReply.Ok(jsonValue(null)) }
+            tRes := getInstanceTypes()
+            if !tRes.flag("ok") { return ClientReply.Ok(jsonValue(null)) }
+            var found = Json {}
+            var hasFound = false
+            for item in tRes.rows("items") {
+                if item.get("instance_type").text("name") == name {
+                    found = item
+                    hasFound = true
+                    break
+                }
+            }
+            if !hasFound { return ClientReply.Ok(jsonValue(null)) }
+            cents := found.get("instance_type").num("price_cents_per_hour")
+            if cents <= 0 { return ClientReply.Ok(jsonValue(null)) }
+            rate := cents / 100
+            gpuDesc := found.get("instance_type").text("gpu_description")
+            label := name + (gpuDesc != "" ? " (" + gpuDesc + ")" : "")
+            est := buildCostEstimate(
+                [
+                    Json {
+                        label,
+                        monthlyAmount: rate * hoursPerMonth(),
+                        detail: "" + hoursPerMonth() + " h × $" + fixed(rate, 2) + "/h",
+                        quantity: 1,
+                        unit: "instance"
+                    }
+                ],
+                true,
+                ["On-demand list price. Filesystem storage is billed separately."]
+            )
+            return ClientReply.Ok(est)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderLambdaDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderLambdaSidebarItem(resource),
+        capabilities: caps
+    }
+}

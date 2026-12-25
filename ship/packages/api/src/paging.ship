@@ -1,0 +1,787 @@
+import { httpJson, httpReply } from "std/http"
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { buildAad, encrypt, randomBytesHex, uuid } from "std/crypto"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { contains, join, len, substring, toLower, trim, trimEndChars } from "std/str"
+import { clamp, finite, floor, max, min, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { eprintln } from "std/io"
+import { ClientReply, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, recordAuditEvent, secondsOf, timeOrNull } from "./auth"
+import { findRow, findRows, openSecret, rowsOrLog } from "./found"
+import { accountPlugin, callProvider, withAccount } from "./provider_call"
+import { isTrue } from "./team"
+
+// Paging services such as PagerDuty and incident.io: raising, acknowledging and
+// resolving our alerts there, and mirroring their incidents here. An event is
+// queued before it is sent, so a provider that is down gets it later.
+
+const MAX_WEBHOOK_BYTES = 1000000
+const MAX_SECRET = 512
+const MAX_REFRESH = 20
+const MAX_ATTEMPTS = 8
+const LEASE_SEC = 120
+const BATCH = 25
+const SYNC_SEC = 120
+const SYNC_WITH_WEBHOOK_SEC = 900
+const KEEP_SEC = 2592000
+
+const INCIDENTS = "SELECT i.*, a.display_name AS account_name, a.plugin_id FROM paging_provider_incidents i INNER JOIN accounts a ON a.id = i.account_id AND a.deleted_at IS NULL WHERE i.organization_id = $1"
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func pagingOf(services: ApiServices, pluginId: string) Json {
+    return match accountPlugin(services, pluginId) {
+        plugin: Plugin => plugin.manifest.get("paging").kind() == "object" ? plugin.manifest.get("paging") : jsonValue(null),
+        _ => jsonValue(null),
+    }
+}
+
+struct Answer {
+    value: Json
+    problem: string
+    status: number
+}
+
+func answerOf(reply: ClientReply) Answer {
+    return match reply {
+        ClientReply.Ok(value) => Answer { value, problem: "", status: 200 },
+        ClientReply.Void => Answer { value: jsonValue(null), problem: "", status: 200 },
+        ClientReply.Err(message, status) => Answer { value: jsonValue(null), problem: message != "" ? message : "The provider did not answer.", status },
+    }
+}
+
+func ask(services: ApiServices, orgId: string, accountId: string, name: string, args: Json[]) Answer {
+    return answerOf(callProvider(services, orgId, accountId, name, args))
+}
+
+func refused(answer: Answer) number { return answer.status >= 400 && answer.status < 500 ? answer.status : 502 }
+
+func webhookAad(accountId: string) string { return buildAad("paging-provider", accountId, "webhook-secret") }
+
+func webhookUrl(services: ApiServices, token: string) string {
+    return token != "" && services.baseUrl != "" ? trimEndChars(services.baseUrl, "/") + "/api/paging-webhooks/" + token : ""
+}
+
+func settingsOf(services: ApiServices, orgId: string, accountId: string) Json {
+    return findRow(services.db, "SELECT * FROM paging_provider_settings WHERE account_id = $1 AND organization_id = $2", [jsonValue(accountId), jsonValue(orgId)]).row
+}
+
+// People ------------------------------------------------------------------
+
+func membersByEmail(services: ApiServices, orgId: string) Dict<string> {
+    out := dict<string>()
+    for row in rowsOrLog(services.db, "[paging] members", "SELECT u.id, u.email FROM organization_members m INNER JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1", [jsonValue(orgId)]) {
+        if row.text("email") != "" { out.put(toLower(row.text("email")), row.text("id")) }
+    }
+    return out
+}
+
+func levelOf(person: Json) number { return person.get("level").kind() == "number" ? person.num("level") : 1 }
+
+// Who the provider says is on call first, as far as they are members here.
+export func providerOnCall(services: ApiServices, orgId: string, accountId: string, sourceId: string) string[] {
+    var out: string[] = []
+    answer := ask(services, orgId, accountId, "resolvePagingOnCall", [jsonValue(sourceId), jsonValue(isoAt(currentUnixSec(services)))])
+    if answer.problem != "" {
+        eprintln("[paging] who is on call for " + sourceId + " could not be read: " + answer.problem)
+        return out
+    }
+    var first = 1000000
+    for person in answer.value.list() { first = min(first, levelOf(person)) }
+    members := membersByEmail(services, orgId)
+    for person in answer.value.list() {
+        id := levelOf(person) == first ? members.getOr(toLower(person.text("email")), "") : ""
+        if id != "" && !includes(out, id) { out.push(id) }
+    }
+    return out
+}
+
+// Outbound ----------------------------------------------------------------
+
+func dedupKeyOf(orgId: string, lifecycleKey: string) string {
+    key := "iw:" + orgId + ":" + lifecycleKey
+    return len(key) > 255 ? substring(key, 0, 255) : key
+}
+
+func actionFor(state: string) string { return state == "resolved" ? "resolve" : (state == "acknowledged" ? "acknowledge" : "trigger") }
+
+func sendClaimed(services: ApiServices, row: Json) bool {
+    action := row.text("pending_action")
+    orgId := row.text("organization_id")
+    now := currentUnixSec(services)
+    reply := withAccount(services, orgId, row.text("account_id"), (plugin: Plugin, client: PluginClient) => {
+        if action == "acknowledge" && !plugin.manifest.get("paging").flag("supportsAcknowledgeEvent") { return ClientReply.Void }
+        missing := ClientReply.Err("That account's provider cannot page anyone", 400)
+        if client.capabilities == null { return missing }
+        capabilities := client.capabilities
+        send := capabilities.getOr("sendPagingEvent", (_args: Json[]) => missing)
+        return send([row.get("target_id"), jsonColumn(row, "payload").merge(Json { action, dedupKey: row.text("dedup_key") })])
+    })
+    answer := answerOf(reply)
+    id := row.get("id")
+    if answer.problem == "" {
+        url := answer.value.text("url") != "" ? answer.value.get("url") : row.get("external_url")
+        // Someone may have acknowledged or resolved it while it was being sent.
+        saved := findRow(
+            services.db,
+            "UPDATE paging_provider_events SET pending_action = CASE WHEN state = $2 THEN NULL WHEN state = 'resolved' THEN 'resolve' WHEN state = 'acknowledged' THEN 'acknowledge' ELSE 'trigger' END, next_attempt_at = CASE WHEN state = $2 THEN NULL ELSE COALESCE($3, created_at) END, attempts = 0, last_error = NULL, sent_at = $3, external_url = $4, updated_at = $3 WHERE id = $1 RETURNING id",
+            [id, jsonValue(action == "resolve" ? "resolved" : (action == "acknowledge" ? "acknowledged" : "triggered")), jsonValue(isoAt(now)), url]
+        )
+        if saved.problem != "" { eprintln("[paging] " + action + " was sent but not recorded: " + saved.problem) }
+        return true
+    }
+    attempts := row.num("attempts") + 1
+    final := (answer.status >= 400 && answer.status < 500 && answer.status != 408 && answer.status != 429) || attempts >= MAX_ATTEMPTS
+    eprintln("[paging] " + action + " on account " + row.text("account_id") + " failed (attempt " + attempts + "): " + answer.problem)
+    var wait = 60
+    var n = 1
+    for n < attempts { wait = min(3600, wait * 2) n = n + 1 }
+    note := (final ? "Gave up: " : "") + (len(answer.problem) > 500 ? substring(answer.problem, 0, 500) : answer.problem)
+    _saved := sqlExec(
+        services.db,
+        "UPDATE paging_provider_events SET attempts = $2, last_error = $3, pending_action = $4, next_attempt_at = $5, updated_at = $6 WHERE id = $1",
+        [id, jsonValue(attempts), jsonValue(note), final ? jsonValue(null) : jsonValue(action), final ? jsonValue(null) : jsonValue(isoAt(now + wait)), jsonValue(isoAt(now))]
+    )
+    return false
+}
+
+// Whoever moves the time on sends it, so two servers never both do.
+func flush(services: ApiServices, id: string) bool {
+    now := currentUnixSec(services)
+    claimed := findRow(
+        services.db,
+        "UPDATE paging_provider_events SET next_attempt_at = $2, updated_at = $3 WHERE id = $1 AND pending_action IS NOT NULL AND (next_attempt_at IS NULL OR next_attempt_at <= $3) RETURNING *",
+        [jsonValue(id), jsonValue(isoAt(now + LEASE_SEC)), jsonValue(isoAt(now))]
+    )
+    // Not ours to send: somebody else has it.
+    if claimed.problem == "" && claimed.row.text("id") == "" { return true }
+    return claimed.problem == "" && sendClaimed(services, claimed.row)
+}
+
+export struct Page {
+    orgId: string
+    trigger: string
+    severity: string
+    title: string
+    body: string
+    context: string
+    url: string
+    facts: Json
+}
+
+export func raisePage(services: ApiServices, page: Page, accountId: string, targetId: string, deliveryId: string) bool {
+    owned := findRow(services.db, "SELECT id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(page.orgId)])
+    if owned.row.text("id") == "" { return false }
+    facts := page.facts
+    title := len(page.title) > 500 ? substring(page.title, 0, 500) : page.title
+    var subject = facts.text("resourceId")
+    for other in [facts.text("key"), facts.text("accountId"), len(page.title) > 120 ? substring(page.title, 0, 120) : page.title] {
+        if subject == "" { subject = other }
+    }
+    lifecycleKey := facts.text("lifecycleKey") != "" ? facts.text("lifecycleKey") : page.trigger + ":" + subject
+    var details = Json { trigger: page.trigger }
+    if facts.text("key") != "" { details = details.set("key", facts.get("key")) }
+    if facts.text("pluginId") != "" { details = details.set("provider", facts.get("pluginId")) }
+    if page.context != "" { details = details.set("context", jsonValue(page.context)) }
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    payload := Json { summary: page.title, body: page.body, severity: page.severity, source: "infrawrench/" + page.trigger, url: orNull(page.url), details, timestamp: now }
+    queued := findRow(
+        services.db,
+        "INSERT INTO paging_provider_events (id, organization_id, account_id, target_id, dedup_key, lifecycle_key, alert_delivery_id, \"trigger\", title, state, pending_action, payload, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'triggered', 'trigger', $10, $11, $11, $11) ON CONFLICT (account_id, target_id, dedup_key) DO UPDATE SET state = 'triggered', pending_action = 'trigger', payload = excluded.payload, title = excluded.title, \"trigger\" = excluded.\"trigger\", lifecycle_key = excluded.lifecycle_key, alert_delivery_id = COALESCE(excluded.alert_delivery_id, paging_provider_events.alert_delivery_id), attempts = 0, last_error = NULL, next_attempt_at = excluded.next_attempt_at, updated_at = excluded.updated_at RETURNING id",
+        [jsonValue(uuid()), jsonValue(page.orgId), jsonValue(accountId), jsonValue(targetId), jsonValue(dedupKeyOf(page.orgId, lifecycleKey)), jsonValue(lifecycleKey), orNull(deliveryId), jsonValue(page.trigger), jsonValue(title), jsonValue(payload.encode()), now]
+    )
+    if queued.problem != "" {
+        eprintln("[paging] " + page.trigger + " could not be queued: " + queued.problem)
+        return false
+    }
+    return flush(services, queued.row.text("id"))
+}
+
+// Pass an acknowledgement or an all-clear on to everywhere the alert went.
+// A page that never got out is dropped by a resolve instead of sent late.
+func moveOn(services: ApiServices, orgId: string, column: string, value: string, phase: string) void {
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    change := phase == "resolved"
+        ? "state = 'resolved', pending_action = CASE WHEN sent_at IS NULL THEN NULL ELSE 'resolve' END"
+        : "state = 'acknowledged', pending_action = CASE WHEN sent_at IS NULL THEN pending_action ELSE 'acknowledge' END"
+    rows := rowsOrLog(
+        services.db,
+        "[paging] " + phase,
+        "UPDATE paging_provider_events SET " + change + ", attempts = 0, last_error = NULL, next_attempt_at = $3, updated_at = $3 WHERE organization_id = $1 AND " + column + " = $2 AND " + (phase == "resolved" ? "state <> 'resolved'" : "state = 'triggered'") + " RETURNING id, pending_action",
+        [jsonValue(orgId), jsonValue(value), now]
+    )
+    for row in rows { if row.text("pending_action") != "" { _sent := flush(services, row.text("id")) } }
+}
+
+export func pageSettled(services: ApiServices, orgId: string, lifecycleKey: string, phase: string) void { moveOn(services, orgId, "lifecycle_key", lifecycleKey, phase) }
+
+export func deliveryAcknowledged(services: ApiServices, orgId: string, deliveryId: string) void { moveOn(services, orgId, "alert_delivery_id", deliveryId, "acknowledged") }
+
+// Inbound -----------------------------------------------------------------
+
+// The provider's own people answered an alert of ours, so stop escalating it.
+func settledThere(services: ApiServices, orgId: string, accountId: string, pluginId: string, dedupKey: string, phase: string, email: string) void {
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    rows := rowsOrLog(
+        services.db,
+        "[paging] settle",
+        "UPDATE paging_provider_events SET state = " + (phase == "resolved" ? "'resolved'" : "'acknowledged'") + ", pending_action = CASE WHEN pending_action IN ('trigger', 'acknowledge') THEN NULL ELSE pending_action END, updated_at = $4 WHERE organization_id = $1 AND account_id = $2 AND dedup_key = $3 AND " + (phase == "resolved" ? "state <> 'resolved'" : "state = 'triggered'") + " RETURNING alert_delivery_id",
+        [jsonValue(orgId), jsonValue(accountId), jsonValue(dedupKey), now]
+    )
+    for row in rows {
+        if row.text("alert_delivery_id") == "" { continue }
+        who := email != "" ? membersByEmail(services, orgId).getOr(toLower(email), "") : ""
+        _saved := sqlExec(
+            services.db,
+            "UPDATE alert_deliveries SET state = 'acknowledged', acknowledged_at = $3, acknowledged_by_user_id = $4, acknowledged_via = $5, escalate_at = NULL, deliver_after = NULL, updated_at = $3 WHERE organization_id = $1 AND id = $2 AND state = 'awaiting_ack'",
+            [jsonValue(orgId), row.get("alert_delivery_id"), now, orNull(who), jsonValue(pluginId)]
+        )
+    }
+}
+
+func timeFrom(value: Json) Json {
+    ms := value.kind() == "number" ? value.asNum() : isoMillis(value.asText())
+    return value.present() && finite(ms) ? jsonValue(isoFromMillis(ms)) : jsonValue(null)
+}
+
+// Returns what went wrong, or nothing.
+func storeIncident(services: ApiServices, orgId: string, accountId: string, pluginId: string, incident: Json, mirror: bool) string {
+    now := isoAt(currentUnixSec(services))
+    if mirror {
+        var people: Json[] = []
+        for person in incident.rows("assignees") { if people.length < 20 { people.push(person) } }
+        opened := timeFrom(incident.get("createdAt"))
+        title := incident.text("title")
+        saved := findRow(
+            services.db,
+            "INSERT INTO paging_provider_incidents (id, organization_id, account_id, external_id, reference, title, status, status_label, urgency, url, service_name, assignees, dedup_key, external_created_at, external_updated_at, resolved_at, synced_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT (account_id, external_id) DO UPDATE SET reference = excluded.reference, title = excluded.title, status = excluded.status, status_label = excluded.status_label, urgency = excluded.urgency, url = excluded.url, service_name = excluded.service_name, assignees = excluded.assignees, dedup_key = excluded.dedup_key, external_created_at = excluded.external_created_at, external_updated_at = excluded.external_updated_at, resolved_at = excluded.resolved_at, synced_at = excluded.synced_at RETURNING id",
+            [
+                jsonValue(uuid()), jsonValue(orgId), jsonValue(accountId), jsonValue(incident.text("id")), orNull(incident.text("reference")),
+                jsonValue(len(title) > 1000 ? substring(title, 0, 1000) : title), jsonValue(incident.text("status")), orNull(incident.text("statusLabel")),
+                orNull(incident.text("urgency")), orNull(incident.text("url")), orNull(incident.text("serviceName")), jsonValue(jsonValue(people).encode()),
+                orNull(incident.text("dedupKey")), opened.present() ? opened : jsonValue(now), timeFrom(incident.get("updatedAt")), timeFrom(incident.get("resolvedAt")), jsonValue(now)
+            ]
+        )
+        if saved.problem != "" { return saved.problem }
+    }
+    if incident.text("dedupKey") != "" && incident.text("status") != "triggered" {
+        people := incident.rows("assignees")
+        settledThere(services, orgId, accountId, pluginId, incident.text("dedupKey"), incident.text("status"), people.length > 0 ? people[0].text("email") : "")
+    }
+    return ""
+}
+
+func pluginIdOf(services: ApiServices, orgId: string, accountId: string) string {
+    return findRow(services.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)]).row.text("plugin_id")
+}
+
+struct Synced {
+    count: number
+    problem: string
+    status: number
+}
+
+func syncIncidents(services: ApiServices, orgId: string, accountId: string) Synced {
+    now := currentUnixSec(services)
+    settings := settingsOf(services, orgId, accountId)
+    pluginId := pluginIdOf(services, orgId, accountId)
+    if pluginId == "" { return Synced { count: 0, problem: "No such account in this organization", status: 404 } }
+    paging := pagingOf(services, pluginId)
+    if !paging.present() { return Synced { count: 0, problem: "That account's provider cannot page anyone", status: 400 } }
+    if paging.get("incidents").kind() != "object" { return Synced { count: 0, problem: "", status: 200 } }
+    last := secondsOf(settings, "last_synced_at")
+    inbound := isTrue(settings, "inbound_enabled")
+    answer := ask(services, orgId, accountId, "listPagingIncidents", [Json { since: isoAt(last > 0 ? last - 600 : now - 86400), includeResolved: true }])
+    var problem = answer.problem
+    var count = 0
+    if problem == "" {
+        for incident in answer.value.list() {
+            failed := storeIncident(services, orgId, accountId, pluginId, incident, inbound)
+            if failed != "" { problem = failed } else { count = count + 1 }
+        }
+    }
+    if problem != "" {
+        _noted := sqlExec(services.db, "UPDATE paging_provider_settings SET last_sync_error = $2, updated_at = $3 WHERE account_id = $1", [jsonValue(accountId), jsonValue(len(problem) > 500 ? substring(problem, 0, 500) : problem), jsonValue(isoAt(now))])
+        return Synced { count, problem, status: answer.problem != "" ? refused(answer) : 500 }
+    }
+    next := now + (settings.text("encrypted_webhook_secret") != "" ? SYNC_WITH_WEBHOOK_SEC : SYNC_SEC)
+    _noted := sqlExec(
+        services.db,
+        "UPDATE paging_provider_settings SET last_synced_at = $2, last_sync_error = NULL, next_sync_at = $3, updated_at = $2 WHERE account_id = $1",
+        [jsonValue(accountId), jsonValue(isoAt(now)), inbound ? jsonValue(isoAt(next)) : jsonValue(null)]
+    )
+    return Synced { count, problem: "", status: 200 }
+}
+
+export func runPaging(services: ApiServices) void {
+    now := currentUnixSec(services)
+    at := jsonValue(isoAt(now))
+    due := rowsOrLog(services.db, "[paging] due", "SELECT id FROM paging_provider_events WHERE pending_action IS NOT NULL AND next_attempt_at <= $1 LIMIT " + BATCH, [at])
+    for row in due { _sent := flush(services, row.text("id")) }
+    accounts := rowsOrLog(
+        services.db,
+        "[paging] accounts",
+        "UPDATE paging_provider_settings SET next_sync_at = $2 WHERE account_id IN (SELECT account_id FROM paging_provider_settings WHERE inbound_enabled = TRUE AND (next_sync_at IS NULL OR next_sync_at <= $1) LIMIT " + BATCH + ") AND (next_sync_at IS NULL OR next_sync_at <= $1) RETURNING account_id, organization_id",
+        [at, jsonValue(isoAt(now + SYNC_SEC))]
+    )
+    for row in accounts {
+        done := syncIncidents(services, row.text("organization_id"), row.text("account_id"))
+        if done.problem != "" { eprintln("[paging] account " + row.text("account_id") + " could not be synced: " + done.problem) }
+    }
+    old := jsonValue(isoAt(now - KEEP_SEC))
+    _events := sqlExec(services.db, "DELETE FROM paging_provider_events WHERE state = 'resolved' AND pending_action IS NULL AND updated_at <= $1", [old])
+    _incidents := sqlExec(services.db, "DELETE FROM paging_provider_incidents WHERE status = 'resolved' AND synced_at <= $1", [old])
+}
+
+// Routes ------------------------------------------------------------------
+
+func accountJson(services: ApiServices, account: Json, paging: Json, settings: Json) Json {
+    inbound := isTrue(settings, "inbound_enabled")
+    webhook := paging.get("webhook")
+    url := inbound && webhook.kind() == "object" ? webhookUrl(services, settings.text("webhook_token")) : ""
+    return Json {
+        accountId: account.text("id"),
+        displayName: account.text("display_name"),
+        pluginId: account.text("plugin_id"),
+        targetLabel: paging.text("targetLabel"),
+        targetDescription: orNull(paging.text("targetDescription")),
+        supportsAcknowledgeEvent: paging.flag("supportsAcknowledgeEvent"),
+        onCallSourceLabel: orNull(paging.get("onCall").text("sourceLabel")),
+        incidents: paging.get("incidents").kind() == "object" ? paging.get("incidents") : jsonValue(null),
+        webhookMode: orNull(webhook.text("mode")),
+        webhookSetupHelp: orNull(webhook.text("setupHelp")),
+        settings: Json {
+            inboundEnabled: inbound,
+            webhookConfigured: settings.text("encrypted_webhook_secret") != "",
+            webhookUrl: orNull(url),
+            lastSyncedAt: timeOrNull(settings, "last_synced_at"),
+            lastSyncError: orNull(settings.text("last_sync_error"))
+        }
+    }
+}
+
+func pagingAccounts(services: ApiServices, orgId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[paging] accounts", "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name", [jsonValue(orgId)]) {
+        paging := pagingOf(services, row.text("plugin_id"))
+        if paging.present() { out.push(row.set("paging", paging)) }
+    }
+    return out
+}
+
+func incidentJson(services: ApiServices, orgId: string, row: Json) Json {
+    can := pagingOf(services, row.text("plugin_id")).get("incidents")
+    status := row.text("status")
+    ours := row.text("dedup_key") != "" && findRow(services.db, "SELECT id FROM paging_provider_events WHERE organization_id = $1 AND account_id = $2 AND dedup_key = $3 LIMIT 1", [jsonValue(orgId), row.get("account_id"), row.get("dedup_key")]).row.text("id") != ""
+    people := jsonColumn(row, "assignees")
+    return Json {
+        id: row.text("id"),
+        accountId: row.text("account_id"),
+        accountName: row.text("account_name"),
+        pluginId: row.text("plugin_id"),
+        externalId: row.text("external_id"),
+        reference: orNull(row.text("reference")),
+        title: row.text("title"),
+        status,
+        statusLabel: orNull(row.text("status_label")),
+        urgency: orNull(row.text("urgency")),
+        url: orNull(row.text("url")),
+        serviceName: orNull(row.text("service_name")),
+        assignees: people.kind() == "array" ? people : jsonValue([]),
+        createdAt: timeOrNull(row, "external_created_at"),
+        updatedAt: timeOrNull(row, "external_updated_at"),
+        resolvedAt: timeOrNull(row, "resolved_at"),
+        fromInfrawrench: ours,
+        canAcknowledge: can.flag("canAcknowledge") && status == "triggered",
+        canResolve: can.flag("canResolve") && status != "resolved"
+    }
+}
+
+func actOn(action: string) Route {
+    return Route {
+        method: "POST",
+        pattern: "/api/org/:orgId/paging-incidents/:id/" + action,
+        auth: "org",
+        permission: "incidents:write",
+        handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            args := [jsonValue(orgId), jsonValue(paramOf(ctx, "id"))]
+            found := findRow(ctx.db, INCIDENTS + " AND i.id = $2", args)
+            if found.problem != "" { return jsonError(500, "The incident could not be read") }
+            row := found.row
+            if row.text("id") == "" { return jsonError(404, "No such incident") }
+            accountId := row.text("account_id")
+            can := pagingOf(ctx.services, row.text("plugin_id")).get("incidents")
+            if !can.flag(action == "resolve" ? "canResolve" : "canAcknowledge") { return jsonError(400, "This provider cannot " + action + " incidents from Infrawrench") }
+            person := findRow(ctx.db, "SELECT email FROM users WHERE id = $1", [jsonValue(ctx.principal.userId)]).row
+            answer := ask(ctx.services, orgId, accountId, "updatePagingIncident", [row.get("external_id"), Json { action, actorEmail: orNull(person.text("email")) }])
+            if answer.problem != "" { return jsonError(refused(answer), answer.problem) }
+            failed := storeIncident(ctx.services, orgId, accountId, row.text("plugin_id"), answer.value, true)
+            if failed != "" { return jsonError(500, "The provider took it, but it could not be saved here: " + failed) }
+            var details = Json { accountId, externalId: row.text("external_id") }
+            if row.text("reference") != "" { details = details.set("reference", row.get("reference")) }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "paging_incident." + action, "paging_incident", row.text("id"), details)
+            return httpJson(200, incidentJson(ctx.services, orgId, findRow(ctx.db, INCIDENTS + " AND i.id = $2", args).row).set("fromInfrawrench", jsonValue(false)), Json {})
+        }
+    }
+}
+
+struct Saved {
+    warning: string
+    problem: string
+}
+
+func saveSettings(services: ApiServices, orgId: string, accountId: string, paging: Json, inbound: bool, given: Json) Saved {
+    at := jsonValue(isoAt(currentUnixSec(services)))
+    _made := sqlExec(services.db, "INSERT INTO paging_provider_settings (account_id, organization_id, webhook_token) VALUES ($1, $2, $3) ON CONFLICT (account_id) DO NOTHING", [jsonValue(accountId), jsonValue(orgId), jsonValue(randomBytesHex(24))])
+    current := settingsOf(services, orgId, accountId)
+    if current.text("account_id") == "" { return Saved { warning: "", problem: "The settings could not be saved" } }
+    var sealed = current.get("encrypted_webhook_secret")
+    var iv = current.get("webhook_secret_iv")
+    var webhookId = current.get("webhook_id")
+    var warning = ""
+    var plain = ""
+    mode := paging.get("webhook").text("mode")
+    if mode == "manual" && given.exists() {
+        sealed = jsonValue(null)
+        iv = jsonValue(null)
+        plain = trim(given.asText())
+    }
+    if mode == "managed" && inbound && webhookId.asText() == "" {
+        url := webhookUrl(services, current.text("webhook_token"))
+        if url == "" {
+            warning = "APP_URL is not set on this deployment, so incidents are reconciled on a timer instead of by webhook."
+        } else {
+            answer := ask(services, orgId, accountId, "registerPagingWebhook", [jsonValue(url)])
+            if answer.problem != "" {
+                warning = "Could not subscribe a webhook (" + answer.problem + "); incidents will be reconciled on a timer instead."
+            } else {
+                webhookId = answer.value.get("webhookId")
+                plain = answer.value.text("secret")
+            }
+        }
+    }
+    if mode == "managed" && !inbound && webhookId.asText() != "" {
+        answer := ask(services, orgId, accountId, "removePagingWebhook", [webhookId])
+        if answer.problem != "" { warning = "Could not remove the webhook subscription upstream (" + answer.problem + ")." }
+        webhookId = jsonValue(null)
+        sealed = jsonValue(null)
+        iv = jsonValue(null)
+    }
+    if plain != "" {
+        locked := match encrypt(plain, services.encryptionKey, webhookAad(accountId)) {
+            ok(payload) => Json { sealed: payload.ciphertext, iv: payload.iv },
+            err(e) => Json { problem: e.message },
+        }
+        if locked.text("sealed") == "" { return Saved { warning: "", problem: "The webhook secret could not be encrypted" } }
+        sealed = locked.get("sealed")
+        iv = locked.get("iv")
+    }
+    saved := findRow(
+        services.db,
+        "UPDATE paging_provider_settings SET inbound_enabled = $2, encrypted_webhook_secret = $3, webhook_secret_iv = $4, webhook_id = $5, next_sync_at = $6, updated_at = $7 WHERE account_id = $1 RETURNING account_id",
+        [jsonValue(accountId), jsonValue(inbound), sealed, iv, webhookId, inbound ? at : jsonValue(null), at]
+    )
+    if saved.problem != "" { return Saved { warning: "", problem: "The settings could not be saved" } }
+    if !inbound { _gone := sqlExec(services.db, "DELETE FROM paging_provider_incidents WHERE account_id = $1", [jsonValue(accountId)]) }
+    return Saved { warning, problem: "" }
+}
+
+func textsOf(value: Json) string[] {
+    var out: string[] = []
+    for item in value.list() { if item.asText() != "" && !includes(out, item.asText()) { out.push(item.asText()) } }
+    return out
+}
+
+export func pagingRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/paging-incidents",
+            auth: "org",
+            permission: "incidents:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                open := ctx.req.queryParam("status") == "all" ? "" : " AND i.status <> 'resolved'"
+                found := findRows(ctx.db, INCIDENTS + open + " ORDER BY i.external_created_at DESC LIMIT 100", [jsonValue(orgId)])
+                if found.problem != "" { return jsonError(500, "The incidents could not be read") }
+                var incidents: Json[] = []
+                for row in found.rows { incidents.push(incidentJson(ctx.services, orgId, row)) }
+                return httpJson(200, Json { incidents }, Json {})
+            }
+        },
+        actOn("acknowledge"),
+        actOn("resolve"),
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/paging-providers",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var accounts: Json[] = []
+                for row in pagingAccounts(ctx.services, orgId) { accounts.push(accountJson(ctx.services, row, row.get("paging"), settingsOf(ctx.services, orgId, row.text("id")))) }
+                return httpJson(200, Json { accounts }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/paging-providers/destinations",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var accounts: Json[] = []
+                for row in pagingAccounts(ctx.services, orgId) {
+                    paging := row.get("paging")
+                    listed := ask(ctx.services, orgId, row.text("id"), "listPagingTargets", [])
+                    var none: Json[] = []
+                    onCall := paging.get("onCall").kind() == "object" && listed.problem == ""
+                    sources := onCall ? ask(ctx.services, orgId, row.text("id"), "listPagingOnCallSources", []) : Answer { value: jsonValue(none), problem: listed.problem, status: 200 }
+                    var targets: Json[] = []
+                    var onCallSources: Json[] = []
+                    if sources.problem == "" {
+                        for t in listed.value.list() { targets.push(Json { id: t.text("id"), name: t.text("name"), description: orNull(t.text("description")) }) }
+                        for s in sources.value.list() { onCallSources.push(Json { id: s.text("id"), name: s.text("name"), kind: s.text("kind") }) }
+                    }
+                    accounts.push(Json {
+                        accountId: row.text("id"),
+                        displayName: row.text("display_name"),
+                        pluginId: row.text("plugin_id"),
+                        targetLabel: paging.text("targetLabel"),
+                        onCallSourceLabel: orNull(paging.get("onCall").text("sourceLabel")),
+                        targets,
+                        onCallSources,
+                        error: orNull(sources.problem)
+                    })
+                }
+                return httpJson(200, Json { accounts }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/paging-providers/events",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                wanted := parseNumber(ctx.req.queryParam("limit"))
+                limit := ctx.req.queryParam("limit") != "" && finite(wanted) ? clamp(floor(wanted), 1, 200) : 50
+                found := findRows(ctx.db, "SELECT * FROM paging_provider_events WHERE organization_id = $1 ORDER BY updated_at DESC LIMIT " + limit, [jsonValue(paramOf(ctx, "orgId"))])
+                if found.problem != "" { return jsonError(500, "The events could not be read") }
+                var events: Json[] = []
+                for row in found.rows {
+                    events.push(Json {
+                        id: row.text("id"),
+                        accountId: row.text("account_id"),
+                        targetId: row.text("target_id"),
+                        dedupKey: row.text("dedup_key"),
+                        trigger: row.text("trigger"),
+                        title: row.text("title"),
+                        state: row.text("state"),
+                        pendingAction: orNull(row.text("pending_action")),
+                        attempts: row.num("attempts"),
+                        lastError: orNull(row.text("last_error")),
+                        createdAt: timeOrNull(row, "created_at"),
+                        updatedAt: timeOrNull(row, "updated_at"),
+                        sentAt: timeOrNull(row, "sent_at")
+                    })
+                }
+                return httpJson(200, Json { events }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/paging-providers/:accountId/on-call/:sourceId",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "accountId")
+                pluginId := pluginIdOf(ctx.services, orgId, accountId)
+                if pluginId == "" { return jsonError(404, "No such account in this organization") }
+                paging := pagingOf(ctx.services, pluginId)
+                if !paging.present() { return jsonError(400, "That account's provider cannot page anyone") }
+                if paging.get("onCall").kind() != "object" { return jsonError(400, "This provider cannot say who is on call") }
+                answer := ask(ctx.services, orgId, accountId, "resolvePagingOnCall", [jsonValue(paramOf(ctx, "sourceId")), jsonValue(isoAt(currentUnixSec(ctx.services)))])
+                if answer.problem != "" { return jsonError(refused(answer), answer.problem) }
+                members := membersByEmail(ctx.services, orgId)
+                var people: Json[] = []
+                for p in answer.value.list() {
+                    people.push(Json {
+                        name: p.get("name"),
+                        email: orNull(p.text("email")),
+                        memberUserId: orNull(members.getOr(toLower(p.text("email")), "")),
+                        until: orNull(p.text("until")),
+                        level: p.get("level").kind() == "number" ? p.get("level") : jsonValue(null)
+                    })
+                }
+                return httpJson(200, Json { people }, Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/paging-providers/:accountId/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "accountId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Request body must be a JSON object") }
+                if body.get("inboundEnabled").kind() != "boolean" { return jsonError(400, "inboundEnabled must be a boolean") }
+                given := body.get("webhookSecret")
+                if given.present() && given.kind() != "string" { return jsonError(400, "webhookSecret must be a string or null") }
+                if len(given.asText()) > MAX_SECRET { return jsonError(400, "webhookSecret is too long") }
+                found := findRow(ctx.db, "SELECT id, display_name, plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)])
+                paging := found.row.text("id") != "" ? pagingOf(ctx.services, found.row.text("plugin_id")) : jsonValue(null)
+                if !paging.present() { return jsonError(404, "No paging provider account with that id") }
+                inbound := body.flag("inboundEnabled")
+                if inbound && paging.get("incidents").kind() != "object" { return jsonError(400, "This provider has no incidents to mirror") }
+                saved := saveSettings(ctx.services, orgId, accountId, paging, inbound, given)
+                if saved.problem != "" { return jsonError(500, saved.problem) }
+                var details = Json { inboundEnabled: inbound }
+                if given.exists() { details = details.set("webhookSecretSet", jsonValue(given.asText() != "")) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "paging_provider.settings", "account", accountId, details)
+                return httpJson(200, Json { account: accountJson(ctx.services, found.row, paging, settingsOf(ctx.services, orgId, accountId)), warning: orNull(saved.warning) }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/paging-providers/:accountId/sync",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                done := syncIncidents(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "accountId"))
+                return done.problem != "" ? jsonError(done.status, done.problem) : httpJson(200, Json { synced: done.count }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/paging-webhooks/:token",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                token := paramOf(ctx, "token")
+                if !testPattern("^[A-Za-z0-9_-]{16,64}$", "", token) { return jsonError(404, "Not found") }
+                body := ctx.req.text()
+                if len(body) > MAX_WEBHOOK_BYTES { return jsonError(413, "Payload too large") }
+                services := ctx.services
+                found := findRow(ctx.db, "SELECT s.*, a.plugin_id FROM paging_provider_settings s INNER JOIN accounts a ON a.id = s.account_id AND a.deleted_at IS NULL WHERE s.webhook_token = $1", [jsonValue(token)])
+                if found.problem != "" { return jsonError(500, "Webhook processing failed") }
+                row := found.row
+                if row.text("encrypted_webhook_secret") == "" || row.text("webhook_secret_iv") == "" { return jsonError(404, "Not found") }
+                accountId := row.text("account_id")
+                orgId := row.text("organization_id")
+                pluginId := row.text("plugin_id")
+                secret := openSecret(row.text("encrypted_webhook_secret"), row.text("webhook_secret_iv"), services.encryptionKey, webhookAad(accountId))
+                if secret.problem != "" { return jsonError(500, "Webhook processing failed") }
+                var checked = Answer { value: jsonValue(null), problem: "none", status: 404 }
+                match accountPlugin(services, pluginId) {
+                    plugin: Plugin => {
+                        verify := plugin.verifyPagingWebhook
+                        if verify != null {
+                            checked = answerOf(verify(Json { headers: ctx.req.headers(), body, secret: secret.text, now: isoAt(currentUnixSec(services)) }))
+                        }
+                    },
+                    _ => {},
+                }
+                if checked.problem != "" { return jsonError(404, "Not found") }
+                result := checked.value
+                if !result.flag("valid") { return jsonError(401, "Invalid signature") }
+                email := result.text("actorEmail")
+                for key in textsOf(result.get("acknowledgedDedupKeys")) { settledThere(services, orgId, accountId, pluginId, key, "acknowledged", email) }
+                for key in textsOf(result.get("resolvedDedupKeys")) { settledThere(services, orgId, accountId, pluginId, key, "resolved", email) }
+                if isTrue(row, "inbound_enabled") {
+                    var read = 0
+                    for id in textsOf(result.get("incidentIds")) {
+                        if read >= MAX_REFRESH { break }
+                        read = read + 1
+                        answer := ask(services, orgId, accountId, "getPagingIncident", [jsonValue(id)])
+                        failed := answer.problem != "" ? answer.problem : (answer.value.text("id") != "" ? storeIncident(services, orgId, accountId, pluginId, answer.value, true) : "")
+                        if failed != "" { eprintln("[paging] incident " + id + " could not be refreshed: " + failed) }
+                    }
+                }
+                return httpReply(202, Json {}, "")
+            }
+        }
+    ]
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_page_survives_an_outage_and_an_answer_there_counts_here() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        sealed := match encrypt("{}", key, buildAad("account", "acc", "credentials")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        var sent: string[] = []
+        down := dict<bool>()
+        incident := Json { id: "P1", title: "Disk full", status: "acknowledged", assignees: [Json { name: "Sam", email: "Sam@x.test" }], createdAt: "2026-01-05T10:00:00Z", dedupKey: "iw:o:probe:p1" }
+        table := dict<async (args: Json[]) => ClientReply>()
+        table.put("sendPagingEvent", (args: Json[]) => {
+            if down.has("yes") { return ClientReply.Err("Try later", 503) }
+            sent.push(args[1].text("action"))
+            return ClientReply.Ok(Json { url: "https://pager.test/1" })
+        })
+        table.put("listPagingIncidents", (_args: Json[]) => ClientReply.Ok(jsonValue([incident])))
+        plugins := dict<Plugin>()
+        plugins.put("pager", Plugin {
+            manifest: Json { displayName: "Pager", paging: Json { targetLabel: "Service", supportsAcknowledgeEvent: true, incidents: Json { canAcknowledge: true, canResolve: false } } },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void,
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Void,
+                renderDetail: (_r: Json) => ClientReply.Void,
+                capabilities: table
+            }
+        })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, plugins, nowSec: () => 1767654000 }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO users (id, email) VALUES ('u', 'sam@x.test')",
+            "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('m', 'o', 'u', 'owner')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('acc', 'o', 'pager', 'Pager', '" + sealed.ciphertext + "', '" + sealed.iv + "')",
+            "INSERT INTO paging_provider_settings (account_id, organization_id, inbound_enabled, webhook_token) VALUES ('acc', 'o', FALSE, 'abcdefghijklmnopqrstuvwx')",
+            "INSERT INTO alert_deliveries (id, organization_id, rule_name, \"trigger\", severity, state, payload, destinations) VALUES ('d', 'o', 'r', 'probeAlerts', 'critical', 'awaiting_ack', '{}', '[]')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+        page := Page { orgId: "o", trigger: "probeAlerts", severity: "critical", title: "Site down", body: "", context: "", url: "", facts: Json { lifecycleKey: "probe:p1" } }
+        down.put("yes", true)
+        assert(!raisePage(services, page, "acc", "svc", "d"))
+        assert(!raisePage(services, page, "elsewhere", "svc", ""))
+        services.nowSec = () => 1767654030
+        runPaging(services)
+        assertEq(sent.length, 0)
+        down.remove("yes")
+        services.nowSec = () => 1767654060
+        runPaging(services)
+        assertEq(join(sent, ","), "trigger")
+        runPaging(services)
+        assertEq(sent.length, 1, "it is only sent once")
+
+        // Sam takes it over there.
+        _on := sqlExec(db, "UPDATE paging_provider_settings SET inbound_enabled = TRUE", [])
+        runPaging(services)
+        delivery := findRow(db, "SELECT state, acknowledged_by_user_id, acknowledged_via FROM alert_deliveries WHERE id = 'd'", []).row
+        assertEq(delivery.text("state"), "acknowledged")
+        assertEq(delivery.text("acknowledged_by_user_id"), "u")
+        assertEq(delivery.text("acknowledged_via"), "pager")
+        shown := incidentJson(services, "o", findRow(db, INCIDENTS, [jsonValue("o")]).row)
+        assertEq(shown.text("title"), "Disk full")
+        assert(shown.flag("fromInfrawrench") && !shown.flag("canAcknowledge") && !shown.flag("canResolve"))
+
+        pageSettled(services, "o", "probe:p1", "resolved")
+        assertEq(join(sent, ","), "trigger,resolve")
+    }
+}

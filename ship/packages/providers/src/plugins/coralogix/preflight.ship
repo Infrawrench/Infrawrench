@@ -1,0 +1,254 @@
+import { jsonValue } from "std/json"
+import { substring, len, join } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiV4Post, apiV5Get } from "./api"
+import { nextDayIso } from "./usage"
+
+func keysHelp() Json {
+    return Json {
+        label: "Coralogix API keys",
+        url: "https://coralogix.com/docs/user-guides/account-management/api-keys/api-keys/"
+    }
+}
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func todayStr() string {
+    iso := isoFromMillis(now())
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func probeDefinitions() Json[] {
+    return [
+        Json {
+            id: "costs",
+            label: "Data usage and cost",
+            description: "Daily units and GB by pillar and TCO priority, priced into estimated cost, and the team's daily quota usage.",
+            presets: ["DataUsage"],
+            requiredPermissions: [
+                perm("data-usage:Read", "View Data Usage Metrics"),
+                perm("data-usage:Manage", "Enable and disable Data Usage Metrics")
+            ]
+        },
+        Json {
+            id: "alerts",
+            label: "Alerts",
+            description: "List alert definitions and their trigger history; edit, enable and disable them.",
+            presets: ["Alerts"],
+            requiredPermissions: [
+                perm("alerts:ReadConfig", "View alert settings"),
+                perm("alerts:UpdateConfig", "Manage alert settings")
+            ]
+        },
+        Json {
+            id: "dashboards",
+            label: "Dashboards",
+            presets: ["Dashboards"],
+            requiredPermissions: [
+                perm("team-dashboards:Read", "View public Custom Dashboards"),
+                perm("team-dashboards:Update", "Manage public Custom Dashboards")
+            ]
+        },
+        Json {
+            id: "tco",
+            label: "TCO policies",
+            description: "List TCO policies, change their priority and chart the volume they match.",
+            presets: ["TCOPolicies"],
+            requiredPermissions: [
+                perm("logs.tco:ReadPolicies", "View log TCO policies"),
+                perm("logs.tco:UpdatePolicies", "Manage log TCO policies"),
+                perm("spans.tco:ReadPolicies", "View tracing TCO policies"),
+                perm("spans.tco:UpdatePolicies", "Manage tracing TCO policies")
+            ]
+        },
+        Json {
+            id: "parsing",
+            label: "Parsing rules",
+            presets: ["ParsingRules"],
+            requiredPermissions: [
+                perm("parsing-rules:ReadConfig", "View parsing rules"),
+                perm("parsing-rules:UpdateConfig", "Manage parsing rules")
+            ]
+        },
+        Json {
+            id: "enrichments",
+            label: "Enrichments",
+            presets: ["Enrichments"],
+            requiredPermissions: [
+                perm("geo-enrichment:ReadConfig", "View Geo Enrichment"),
+                perm("geo-enrichment:UpdateConfig", "Manage Geo Enrichment"),
+                perm("security-enrichment:ReadConfig", "View threat intelligence enrichment"),
+                perm("team-custom-enrichment:ReadConfig", "View Custom Enrichment"),
+                perm("team-custom-enrichment:UpdateConfig", "Manage Custom Enrichment"),
+                perm("cloud-metadata-enrichment:ReadConfig", "View AWS Enrichment")
+            ]
+        },
+        Json {
+            id: "webhooks",
+            label: "Outbound webhooks",
+            presets: ["OutboundWebhooks"],
+            requiredPermissions: [
+                perm("outbound-webhooks:ReadConfig", "View outbound webhooks"),
+                perm("outbound-webhooks:UpdateConfig", "Manage outbound webhooks")
+            ]
+        },
+        Json {
+            id: "quota",
+            label: "Quota rules",
+            description: "How the daily quota is shared between entity types, and editing it.",
+            presets: [],
+            requiredPermissions: [
+                perm("team-quota-rules:Read", "View team quota rules"),
+                perm("team-quota-rules:Manage", "Manage team quota rules")
+            ]
+        },
+        Json {
+            id: "events2metrics",
+            label: "Events2Metrics",
+            presets: ["Events2Metrics"],
+            requiredPermissions: [
+                perm("logs.events2metrics:ReadConfig", "View Events2Metrics for logs"),
+                perm("logs.events2metrics:UpdateConfig", "Manage Events2Metrics for logs"),
+                perm("spans.events2metrics:ReadConfig", "View Events2Metrics for spans")
+            ]
+        }
+    ]
+}
+
+func runProbe(ctx: Json, httpService: HttpHostServices, probeId: string) Json {
+    if probeId == "costs" {
+        day := todayStr()
+        return apiV4Post(ctx, httpService, "/dataplans/data-usage/v2/daily/units", Json {}, Json {
+            dateRange: Json {
+                fromDate: day + "T00:00:00.000Z",
+                toDate: nextDayIso(day)
+            }
+        })
+    }
+    if probeId == "alerts" {
+        return apiV5Get(ctx, httpService, "/alerts/alerts/v3", Json { pagination: Json { pageSize: 1 } })
+    }
+    if probeId == "dashboards" {
+        return apiV5Get(ctx, httpService, "/dashboards/dashboards/v1/catalog/list", Json {})
+    }
+    if probeId == "tco" {
+        return apiV5Get(ctx, httpService, "/dataplans/policies/v1", Json {})
+    }
+    if probeId == "parsing" {
+        return apiV5Get(ctx, httpService, "/parsing-rules/rule-groups/v1", Json {})
+    }
+    if probeId == "enrichments" {
+        return apiV5Get(ctx, httpService, "/enrichment-rules/enrichment-rules/v1", Json {})
+    }
+    if probeId == "webhooks" {
+        return apiV5Get(ctx, httpService, "/integrations/webhooks/v1", Json {})
+    }
+    if probeId == "quota" {
+        return apiV5Get(ctx, httpService, "/dataplan/quota-rules/v1", Json {})
+    }
+    return apiV5Get(ctx, httpService, "/events2metrics/events2metrics/v2", Json {})
+}
+
+export func verifyCoralogixCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    probes := probeDefinitions()
+    var results: Json[] = []
+    var all401 = true
+    for probe in probes {
+        res := runProbe(ctx, httpService, probe.text("id"))
+        status := res.flag("ok") ? 200 : res.num("status")
+        if status != 401 { all401 = false }
+        results.push(Json {
+            probe,
+            status,
+            error: res.text("error")
+        })
+    }
+
+    if all401 && results.length > 0 {
+        region := ctx.get("region")
+        message := "Coralogix rejected the API key in " + region.text("label") + ". Check the key, and that the account's region matches the address you sign in at (" + region.text("teamHostSuffix") + ")."
+        var checks: Json[] = []
+        for r in results {
+            checks.push(Json {
+                capabilityId: r.get("probe").text("id"),
+                status: "unknown",
+                message
+            })
+        }
+        return Json { checks }
+    }
+
+    var checks: Json[] = []
+    for r in results {
+        probe := r.get("probe")
+        capabilityId := probe.text("id")
+        status := r.num("status")
+        if status >= 200 && status < 300 {
+            checks.push(Json { capabilityId, status: "ok" })
+            continue
+        }
+        if status == 403 {
+            var presetNames: string[] = []
+            for p in probe.rows("presets") {
+                if p.asText() != "" { presetNames.push(p.asText()) }
+            }
+            msg := presetNames.length > 0 ?
+                ("The API key lacks this. Attach the " + join(presetNames, ", ") + " preset to the key.") :
+                "The API key lacks these permissions. Add them to the key under Advanced."
+            checks.push(Json {
+                capabilityId,
+                status: "missing",
+                missingPermissions: probe.get("requiredPermissions"),
+                message: msg,
+                helpLink: keysHelp()
+            })
+            continue
+        }
+        checks.push(Json {
+            capabilityId,
+            status: "unknown",
+            message: r.text("error")
+        })
+    }
+    return Json { checks }
+}
+
+export func coralogixPolicyTemplate(capabilityIds: string[]) Json {
+    probes := probeDefinitions()
+    var presets: string[] = []
+    var permissions: string[] = []
+    for probe in probes {
+        if capabilityIds.length > 0 && !includes(capabilityIds, probe.text("id")) {
+            continue
+        }
+        for p in probe.rows("presets") {
+            s := p.asText()
+            if s != "" && !includes(presets, s) { presets.push(s) }
+        }
+        for permItem in probe.rows("requiredPermissions") {
+            pid := permItem.text("id")
+            if pid != "" && !includes(permissions, pid) { permissions.push(pid) }
+        }
+    }
+    sortedPresets := sorted(presets, compareText)
+    sortedPerms := sorted(permissions, compareText)
+    var lines: string[] = []
+    if sortedPresets.length > 0 {
+        lines.push("# Presets")
+        for p in sortedPresets { lines.push(p) }
+        lines.push("")
+    }
+    lines.push("# Permissions (the presets above include these)")
+    for p in sortedPerms { lines.push(p) }
+    return Json {
+        formatLabel: "API key presets and permissions",
+        language: "text",
+        document: join(lines, "\n"),
+        instructions: "In Coralogix, open Settings, then API Keys, and create a Team key (or a Personal key for testing). Pick the presets listed here under Role Presets. For anything without a preset, open Advanced and tick the permissions by name. Update, Manage and UpdateConfig are only needed for the matching actions.",
+        helpLink: keysHelp()
+    }
+}

@@ -1,0 +1,211 @@
+import { Choice, centrePaths } from "./AllocationRules"
+import { readJson, jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { includes } from "std/collections"
+import { principalChoices, scopeInput, scopePath, changeIds } from "./ScopeIds"
+import { labelStyle, primary, secondary } from "./styles"
+
+func findScopeItem(rows: string[], id: string) string {
+    for row in rows { if jsonField(row,"id") == id { return row } }
+    return ""
+}
+
+func scopeKind(kind: string) string {
+    return kind == "role" ? "Role" : kind == "member" ? "Member" : "API key"
+}
+
+func optionLabel(row: string, kind: string) string {
+    if kind == "member" {
+        name := jsonField(row,"displayName")
+        email := jsonField(row,"email")
+        return name == "" ? email : name + " (" + email + ")"
+    }
+    if kind == "api_key" { return jsonField(row,"name") + " (" + jsonField(row,"prefix") + "…)" }
+    return jsonField(row,"name")
+}
+
+func scopeAccounts(rows: string[]) Choice[] {
+    var choices: Choice[] = []
+    for item in rows {
+        if jsonField(item,"id") != "" { choices.push(Choice { value: jsonField(item,"id"), label: jsonField(item,"displayName") }) }
+    }
+    return choices
+}
+
+func scopeNames(rows: Choice[], ids: string[], missing: string) string {
+    var names = ""
+    for id in ids {
+        var name = missing
+        for item in rows { if item.value == id { name = item.label } }
+        names = names + (names == "" ? "" : ", ") + name
+    }
+    return names
+}
+
+func describeVisibility(raw: string, paths: Choice[], connected: Choice[], costCentres: string[], accounts: string[], saved: string) string {
+    a := scopeNames(paths,costCentres,"Deleted centre")
+    b := scopeNames(connected,accounts,"Removed account")
+    base := a + (a != "" && b != "" ? " or " : "") + b
+    if saved == "" { return base == "" ? "Nothing (sees no costs)" : base }
+    name := jsonField(findScopeItem(jsonSubArray(raw,"/saved-cost-filters"),saved),"name")
+    return (base == "" ? "Filtered by " : base + ", filtered by ") + (name == "" ? "Deleted saved filter" : name)
+}
+
+func scopeSelect() string {
+    return "w-full bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm text-on-surface-secondary"
+}
+
+func ScopeTarget(row: Choice, centres: bool, first: bool, checked: bool, full: bool, toggle: () => void) {
+    id := (centres ? "scope-centre-" : "scope-account-") + row.value
+    return (
+        <label htmlFor={id} class={"flex items-center gap-2 text-sm px-3 py-1.5 shrink-0" + (first ? "" : " border-t border-border/50")}>
+            <input id={id} ariaLabel={row.label} type="checkbox" class="size-[13px] shrink-0"
+                checked={checked} disabled={full && !checked} onChange={toggle} />
+            <span class="min-w-0 truncate text-on-surface-secondary">{row.label}</span>
+        </label>
+    )
+}
+
+func ScopeTargets(centres: bool, rows: Choice[], ids: string[], onChange: (ids: string[]) => void) {
+    limit := centres ? 50 : 200
+    return (
+        <div class="flex flex-col">
+            <span class={labelStyle()}>{centres ? "Cost centres" : "Accounts"}</span>
+            <span class="text-xs mb-2 text-on-surface-muted whitespace-normal">{centres ? "Spend the allocation rules assign to these centres, including their sub-centres." : "All spend on these connected accounts."}</span>
+            {rows.length == 0 ? (
+                <span class="text-xs text-on-surface-faint whitespace-normal">{centres ? "No cost centres yet. Create them under Cost Centres." : "No connected accounts."}</span>
+            ) : (
+                <div class="flex flex-col max-h-44 overflow-y-auto border border-border rounded-lg">
+                    {rows.map((row,index) => (
+                        <ScopeTarget row={row} centres={centres} first={index == 0} checked={includes(ids,row.value)}
+                            full={ids.length >= limit} toggle={() => { onChange(changeIds(ids,row.value,limit)) }} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+export func CostVisibilitySettingsSection(raw: string, saving: bool, failure: string, editable: bool, editing: string, onEdit: (value: string) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    scopes := jsonSubArray(raw,"scopes")
+    paths := centrePaths(jsonSubArray(raw,"/cost-centres"))
+    connected := scopeAccounts(jsonSubArray(raw,"/accounts"))
+    var kind = "role"
+    var principal = ""
+    var centres: string[] = []
+    var accounts: string[] = []
+    var saved = ""
+    locked := editing != "" && editing != "new"
+    choices := principalChoices(raw,kind)
+    selected := jsonField(editing,"principalLabel")
+    ready := principal != "" && (locked || findScopeItem(choices,principal) != "")
+    filters := jsonSubArray(raw,"/saved-cost-filters")
+    if jsonField(raw,"scopes") == "" { return <span class="text-sm text-danger">Failed to load cost visibility</span> }
+    return (
+        <div class="flex flex-col gap-6 w-full max-w-3xl">
+            <span class="text-sm text-on-surface-muted whitespace-normal">Restrict which costs a role, member or API key can see, everywhere spend appears. Combined scopes only narrow access. Owners always see everything.</span>
+            <div class="flex flex-col gap-4">
+                {failure != "" ? <span role="alert" class="px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg whitespace-normal">{failure}</span> : null}
+                <div class="flex flex-col rounded-xl border border-border overflow-hidden">
+                    {scopes.length == 0 ? <span class="px-4 py-3 text-sm text-on-surface-muted">{"No scopes yet. Everyone with cost access sees all of the organization's spend."}</span> : (
+                        scopes.map((scope,index) => (
+                            <div class={"flex items-center gap-3 px-4 py-3" + (index == 0 ? "" : " border-t border-border/50")}>
+                                <span class="w-16 shrink-0 text-xs text-on-surface-muted">{scopeKind(jsonField(scope,"principalKind"))}</span>
+                                <div class="flex flex-col flex-1 min-w-0">
+                                    <span class="text-sm text-on-surface-secondary truncate">{jsonField(scope,"principalLabel") == "" ? "Deleted principal" : jsonField(scope,"principalLabel")}</span>
+                                    <span class="text-xs text-on-surface-muted truncate">{describeVisibility(raw,paths,connected,jsonStrings(jsonField(scope,"costCentreIds")),jsonStrings(jsonField(scope,"accountIds")),jsonField(scope,"savedFilterId"))}</span>
+                                </div>
+                                {editable ? (
+                                    <div class="flex items-center gap-2 shrink-0">
+                                        <button class="text-xs text-on-surface-muted hover:text-on-surface-secondary" disabled={saving} onClick={() => {
+                                            onEdit(scope)
+                                            kind = jsonField(scope,"principalKind")
+                                            principal = jsonField(scope,"principalId")
+                                            centres = jsonStrings(jsonField(scope,"costCentreIds"))
+                                            accounts = jsonStrings(jsonField(scope,"accountIds"))
+                                            saved = jsonField(scope,"savedFilterId")
+                                        }}>Edit</button>
+                                        <button class="text-xs text-danger hover:text-danger-strong" disabled={saving} onClick={() => {
+                                            onAction("DELETE",scopePath(readJson(scope)),"","")
+                                        }}>Remove</button>
+                                    </div>
+                                ) : null}
+                            </div>
+                        ))
+                    )}
+                </div>
+            </div>
+            {editable && editing == "" ? (
+                <button class={primary() + " self-start"} disabled={saving} onClick={() => {
+                    onEdit("new")
+                    kind = "role"
+                    principal = ""
+                    centres = []
+                    accounts = []
+                    saved = ""
+                }}>Add a scope</button>
+            ) : editable ? (
+                <div class="flex flex-col gap-4 rounded-xl border border-border p-5">
+                    <h2 class="text-sm font-semibold">Scope</h2>
+                    <div class="flex flex-wrap gap-3">
+                        <div class="flex flex-col w-23">
+                            <label htmlFor="scope-kind" class={labelStyle()}>Applies to</label>
+                            <select id="scope-kind" ariaLabel="Applies to" class={scopeSelect()} disabled={locked} value={kind}
+                                onChange={(v: string) => { if !locked { kind = v; principal = "" } }}>
+                                <option value="role">Role</option>
+                                <option value="member">Member</option>
+                                <option value="api_key">API key</option>
+                            </select>
+                        </div>
+                        <div class="flex flex-col flex-1 min-w-48">
+                            {locked ? (
+                                <div class="flex flex-col">
+                                    <span class={labelStyle()}>{scopeKind(kind)}</span>
+                                    <span class="text-sm text-on-surface-secondary py-1.5">{selected == "" ? principal : selected}</span>
+                                </div>
+                            ) : (
+                                <div class="flex flex-col">
+                                    <label htmlFor="scope-principal" class={labelStyle()}>{scopeKind(kind)}</label>
+                                    <select id="scope-principal" ariaLabel={scopeKind(kind)} class={scopeSelect()} value={principal}
+                                        onChange={(v: string) => { if !locked { principal = v } }}>
+                                        <option value="">Choose…</option>
+                                        {choices.map((row) => (
+                                            <option value={jsonField(row,"id")}>{optionLabel(row,kind)}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                    <ScopeTargets centres={true} rows={paths} ids={centres} onChange={(v: string[]) => { centres = v }} />
+                    <ScopeTargets centres={false} rows={connected} ids={accounts} onChange={(v: string[]) => { accounts = v }} />
+                    <div class="flex flex-col">
+                        <label htmlFor="scope-filter" class={labelStyle()}>Saved filter (optional)</label>
+                        <select id="scope-filter" ariaLabel="Saved filter (optional)" class={scopeSelect()} value={saved} onChange={(v: string) => { saved = v }}>
+                            <option value="">None</option>
+                            {filters.map((row) => (
+                                <option value={jsonField(row,"id")}>{jsonField(row,"name")}</option>
+                            ))}
+                        </select>
+                        <span class="mt-1 text-xs text-on-surface-muted whitespace-normal">Applied on top of the centres and accounts. On its own, it decides what is visible.</span>
+                    </div>
+                    <div class="flex flex-col">
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{"Will see: " + describeVisibility(raw,paths,connected,centres,accounts,saved)}</span>
+                        {centres.length == 0 && accounts.length == 0 && saved == "" ? <span class="mt-4 text-xs text-warning whitespace-normal">A scope with nothing picked hides all costs from this principal.</span> : null}
+                    </div>
+                    <div class="flex gap-2">
+                        <button class={primary()} disabled={saving || !ready} onClick={() => {
+                            if !saving && ready {
+                                onAction("PUT","/cost-visibility",scopeInput(kind,principal,centres,accounts,saved).encode(),"")
+                            }
+                        }}>{saving ? "Saving…" : "Save scope"}</button>
+                        <button class={secondary()} onClick={() => { onEdit("") }}>Cancel</button>
+                    </div>
+                </div>
+            ) : null}
+            <div class="flex flex-col gap-1 text-xs text-on-surface-muted">
+                <span class="whitespace-normal">Scoped people cannot use cost exports, invoices, the weekly digest or config as code, or change roles, invitations or scopes.</span>
+                <span class="whitespace-normal">Budgets, change alerts and report schedules a scoped person creates only ever measure what they can see. Anomaly findings are detected org-wide and are hidden from them.</span>
+            </div>
+        </div>
+    )
+}

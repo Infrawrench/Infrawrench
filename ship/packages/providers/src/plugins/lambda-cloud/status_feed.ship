@@ -1,0 +1,62 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapComponent(name: string) Json {
+    if name == "Website" || name == "Chat Completions API" {
+        return jsonValue(null)
+    }
+    if name == "Virtual Machines" {
+        return Json { services: [name], resourceTypes: ["instance"] }
+    }
+    if name == "Storage" {
+        return Json { services: [name], resourceTypes: ["filesystem"] }
+    }
+    if name == "Cloud API" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func regionsInTitle(title: string) string[] {
+    var out: string[] = []
+    matches := findMatches("\\b([a-z]{2}-[a-z]+-\\d+)\\b", "i", title).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 1 {
+            region := toLower(parts[1].asText())
+            if region != "" && !includes(out, region) {
+                out.push(region)
+            }
+        }
+    }
+    return out
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    parsed := parseStatuspageIncidents(body, "https://status.lambda.com", mapComponent)
+    var out: Json[] = []
+    for incident in parsed {
+        if incident.text("state") == "resolved" || incident.text("resolvedAt") != "" {
+            continue
+        }
+        titleRegions := regionsInTitle(incident.text("title"))
+        if titleRegions.length == 0 {
+            out.push(incident)
+            continue
+        }
+        var merged: string[] = []
+        for r in incident.rows("regions") {
+            v := r.asText()
+            if v != "" && !includes(merged, v) { merged.push(v) }
+        }
+        for r in titleRegions {
+            if !includes(merged, r) { merged.push(r) }
+        }
+        updated := incident.set("regions", jsonValue(merged)).set("providerWide", jsonValue(false))
+        out.push(updated)
+    }
+    return out
+}

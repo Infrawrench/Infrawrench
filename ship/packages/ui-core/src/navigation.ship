@@ -1,0 +1,357 @@
+import { matchPath, queryParam, routeParam } from "std/router"
+import { jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { loadPref, savePref } from "std/app"
+import { containsText, splitOrEmpty } from "std/str"
+import { findAccount } from "./accounts"
+import { AccountRow, ToolInfo, WorkspaceTab } from "./models"
+import { isProductDisabled, toolsForProductMode } from "./products"
+import { productForToolKey, routeTitleForPath, toolKeyFromPath } from "./routes"
+
+export func settingsGroupProductId(group: string) string {
+    if group == "Infrastructure" { return "infrastructure" }
+    if group == "Costs" { return "costs" }
+    if group == "Incidents" { return "incidents" }
+    if group == "Security" { return "security" }
+    if group == "Delivery" { return "delivery" }
+    if group == "Automation" { return "automation" }
+    return ""
+}
+
+// Match an array move: remove the source, then insert at the original
+// target index. Dropping a tab immediately to its right must swap them.
+export func moveTab(tabs: WorkspaceTab[], draggedId: string, targetId: string) WorkspaceTab[] {
+    if draggedId == targetId || draggedId == "" || targetId == "" { return tabs }
+    dragged := findTab(tabs,draggedId)
+    if dragged.id != draggedId || findTab(tabs,targetId).id != targetId { return tabs }
+    var next: WorkspaceTab[] = []
+    var passed = false
+    for tab in tabs {
+        if tab.id == draggedId {
+            passed = true
+        } else {
+            if tab.id == targetId && !passed { next.push(dragged) }
+            next.push(tab)
+            if tab.id == targetId && passed { next.push(dragged) }
+        }
+    }
+    return next
+}
+
+// Recent targets are scoped by the signed-in member and the organization.
+// When membership cannot be established keep only the current in-memory list.
+export func loadRecentTabs(scope: string) WorkspaceTab[] {
+    var tabs: WorkspaceTab[] = []
+    if scope == "" { return tabs }
+    for item in jsonArrayItems(loadPref("palette_recent_" + scope)) {
+        path := jsonField(item,"path")
+        title := jsonField(item,"title")
+        if tabs.length < 20 && path != "" && title != "" && splitOrEmpty(path,"/")[0] == "" && !containsText(path,"//") {
+            tabs.push(WorkspaceTab { id:path, path:path, title:title })
+        }
+    }
+    return tabs
+}
+
+func storeRecentTabs(tabs: WorkspaceTab[], scope: string) {
+    if scope == "" { return }
+    var data = ""
+    for tab in tabs {
+        if data != "" { data = data + "," }
+        data = data + "{\"path\":" + jsonQuote(tab.path) + ",\"title\":" + jsonQuote(tab.title) + "}"
+    }
+    savePref("palette_recent_" + scope,"[" + data + "]")
+}
+
+export func forgetRecentTab(tabs: WorkspaceTab[], path: string, scope: string) WorkspaceTab[] {
+    var next: WorkspaceTab[] = []
+    for tab in tabs {
+        if tab.path != path { next.push(tab) }
+    }
+    storeRecentTabs(next,scope)
+    return next
+}
+
+export func recordRecentTabs(tabs: WorkspaceTab[], active: WorkspaceTab, scope: string) WorkspaceTab[] {
+    if active.title == "" || active.path == "" { return tabs }
+    if tabs.length > 0 && tabs[0].path == active.path && tabs[0].title == active.title { return tabs }
+    var next: WorkspaceTab[] = [active]
+    for tab in tabs {
+        if tab.path != active.path && next.length < 20 { next.push(tab) }
+    }
+    storeRecentTabs(next,scope)
+    return next
+}
+
+export func forgetResourceTabs(tabs: WorkspaceTab[], account: string, resource: string, scope: string) WorkspaceTab[] {
+    updated := withoutResourceTabs(tabs,account,resource,"")
+    storeRecentTabs(updated,scope)
+    return updated
+}
+
+export func withoutResourceTabs(tabs: WorkspaceTab[], account: string, resource: string, keep: string) WorkspaceTab[] {
+    var remaining: WorkspaceTab[] = []
+    for tab in tabs {
+        aid := routeParam("/resource/:accountId/:resourceId",tab.path,"accountId")
+        rid := routeParam("/resource/:accountId/:resourceId",tab.path,"resourceId")
+        // Removing an account also closes its resource and terminal tabs.
+        whole := resource == "" && account != ""
+        owned := whole ? aid == account || routeParam("/accounts/:accountId",tab.path,"accountId") == account : aid == account && rid == resource
+        if !owned || (keep != "" && tab.id == keep) { remaining.push(tab) }
+    }
+    return remaining
+}
+
+export func removeDashboardTabs(tabs: WorkspaceTab[], dashboardId: string) WorkspaceTab[] {
+    var remaining: WorkspaceTab[] = []
+    for tab in tabs {
+        if routeParam("/dashboard/:dashboardId",tab.path,"dashboardId") != dashboardId {
+            remaining.push(tab)
+        }
+    }
+    if remaining.length == 0 { return initialWorkspaceTabs("/home") }
+    return remaining
+}
+
+export func accountTabTitles(tabs: WorkspaceTab[], accounts: AccountRow[]) WorkspaceTab[] {
+    var out: WorkspaceTab[] = []
+    for tab in tabs {
+        if matchPath("/accounts/:accountId",tab.path) {
+            account := findAccount(accounts,routeParam("/accounts/:accountId",tab.path,"accountId"))
+            out.push(WorkspaceTab {id: tab.id, path: tab.path, title: account.pluginId == "" ? tab.title : account.displayName})
+        } else { out.push(tab) }
+    }
+    return out
+}
+
+export func renameDashboardTabs(tabs: WorkspaceTab[], dashboardId: string, title: string) WorkspaceTab[] {
+    var out: WorkspaceTab[] = []
+    for tab in tabs {
+        if routeParam("/dashboard/:dashboardId",tab.path,"dashboardId") == dashboardId {
+            out.push(WorkspaceTab {id: tab.id, path: tab.path, title: title})
+        } else { out.push(tab) }
+    }
+    return out
+}
+
+export func initialWorkspaceTabs(initialPath: string) WorkspaceTab[] {
+    p := initialPath == "" ? "/home" : initialPath
+    return [
+        WorkspaceTab { id: "tab-home", path: p, title: routeTitleForPath(p, [], []) },
+    ]
+}
+
+// Navigates the ACTIVE tab in-place without opening a new tab (matches `openInActiveWorkspaceTab`).
+export func navigateActiveTab(
+    tabs: WorkspaceTab[],
+    activeTabId: string,
+    path: string,
+    title: string,
+) WorkspaceTab[] {
+    var next: WorkspaceTab[] = []
+    var updated = false
+    for t in tabs {
+        if t.id == activeTabId {
+            next.push(WorkspaceTab { id: t.id, path: path, title: title })
+            updated = true
+        } else {
+            next.push(t)
+        }
+    }
+    if !updated {
+        next.push(WorkspaceTab { id: activeTabId, path: path, title: title })
+    }
+    return next
+}
+
+// Inserts a brand new tab right after the active tab (ONLY called when user clicks `+`).
+export func insertNewTab(
+    tabs: WorkspaceTab[],
+    activeTabId: string,
+    newTabId: string,
+    path: string,
+    title: string,
+) WorkspaceTab[] {
+    var next: WorkspaceTab[] = []
+    var inserted = false
+    for t in tabs {
+        next.push(t)
+        if t.id == activeTabId {
+            next.push(WorkspaceTab { id: newTabId, path: path, title: title })
+            inserted = true
+        }
+    }
+    if !inserted {
+        next.push(WorkspaceTab { id: newTabId, path: path, title: title })
+    }
+    return next
+}
+
+export func closeWorkspaceTab(tabs: WorkspaceTab[], tabId: string) WorkspaceTab[] {
+    var next: WorkspaceTab[] = []
+    for t in tabs {
+        if t.id != tabId {
+            next.push(t)
+        }
+    }
+    if next.length == 0 {
+        next.push(WorkspaceTab { id: "tab-home", path: "/home", title: "Home" })
+    }
+    return next
+}
+
+export func activeTabAfterClose(tabs: WorkspaceTab[], closedId: string, currentActive: string) string {
+    if currentActive != closedId {
+        return currentActive
+    }
+    var previous = ""
+    var closed = false
+    for tab in tabs {
+        if closed { return tab.id }
+        if tab.id == closedId { closed = true }
+        else { previous = tab.id }
+    }
+    return previous == "" ? "tab-home" : previous
+}
+
+export func findTab(tabs: WorkspaceTab[], tabId: string) WorkspaceTab {
+    if tabs.length == 0 { return WorkspaceTab { id: "", path: "", title: "" } }
+    for t in tabs {
+        if t.id == tabId {
+            return t
+        }
+    }
+    return tabs[0]
+}
+
+// The sidebar remembers explicit expansions independently of the tool in view.
+export func loadExpandedApps() string[] {
+    return splitOrEmpty(loadPref("sidebar_apps_open"), ",")
+}
+
+export func saveExpandedApps(ids: string[]) {
+    var packed = ""
+    for id in ids {
+        packed = packed == "" ? id : packed + "," + id
+    }
+    savePref("sidebar_apps_open", packed)
+}
+
+export func appExpanded(ids: string[], product: string, path: string) bool {
+    key := toolKeyFromPath(path)
+    if key != "" && productForToolKey(key) == product { return true }
+    if queryParam(path, "product") == product { return true }
+    for id in ids {
+        if id == product { return true }
+    }
+    return false
+}
+
+export func recentTools(path: string, org: string, disabled: string[]) ToolInfo[] {
+    pref := "recent_tools_" + org
+    previous := loadPref(pref)
+    active := toolKeyFromPath(path)
+    var packed = active
+    var count = active == "" ? 0 : 1
+    for key in splitOrEmpty(previous, ",") {
+        if key != "" && key != active && count < 4 {
+            packed = packed == "" ? key : packed + "," + key
+            count = count + 1
+        }
+    }
+    if previous != packed { savePref(pref, packed) }
+    var rows: ToolInfo[] = []
+    for key in splitOrEmpty(packed, ",") {
+        product := productForToolKey(key)
+        if !isProductDisabled(disabled, product) {
+            for tool in toolsForProductMode(product, org != "", false) {
+                if tool.key == key { rows.push(tool) }
+            }
+        }
+    }
+    return rows
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func sampleTabs() WorkspaceTab[] {
+        return [
+            WorkspaceTab { id: "a", title: "a", path: "/dashboard/a" },
+            WorkspaceTab { id: "b", title: "b", path: "/dashboard/b" },
+            WorkspaceTab { id: "c", title: "c", path: "/dashboard/c" },
+            WorkspaceTab { id: "d", title: "d", path: "/dashboard/d" }
+        ]
+    }
+
+    func tabIds(tabs: WorkspaceTab[]) string[] {
+        var ids: string[] = []
+        for tab in tabs { ids.push(tab.id) }
+        return ids
+    }
+
+    [test]
+    func palette_recents_start_at_entry_route_and_move_revisited_pages_to_front() {
+        tabs := sampleTabs()
+        home := WorkspaceTab { id: "home", path: "/home", title: "Home" }
+        var empty: WorkspaceTab[] = []
+
+        initial := recordRecentTabs(empty, tabs[0], "")
+        assertEq(initial.length, 1)
+        assertEq(initial[0].id, "a")
+        assertEq(initial[0].path, "/dashboard/a")
+        assertEq(initial[0].title, "a")
+
+        visited := recordRecentTabs(initial, home, "")
+        assertEq(visited.length, 2)
+        assertEq(visited[0].id, "home")
+        assertEq(visited[1].id, "a")
+
+        renamed := WorkspaceTab { id: "a", path: "/dashboard/a", title: "Sales" }
+        revisited := recordRecentTabs(visited, renamed, "")
+        assertEq(revisited.length, 2)
+        assertEq(revisited[0].id, "a")
+        assertEq(revisited[0].title, "Sales")
+        assertEq(revisited[1].id, "home")
+    }
+
+    [test]
+    func moving_tabs_follows_remove_insert_positions_in_either_direction() {
+        tabs := sampleTabs()
+        for i := 0; i < tabs.length; i++ {
+            for j := 0; j < tabs.length; j++ {
+                var without: WorkspaceTab[] = []
+                for k := 0; k < tabs.length; k++ {
+                    if k != i { without.push(tabs[k]) }
+                }
+                var expected: string[] = []
+                for k := 0; k < without.length; k++ {
+                    if k == j { expected.push(tabs[i].id) }
+                    expected.push(without[k].id)
+                }
+                if j >= without.length { expected.push(tabs[i].id) }
+
+                moved := moveTab(tabs, tabs[i].id, tabs[j].id)
+                assertEq(tabIds(moved), expected)
+            }
+        }
+
+        assertEq(tabIds(moveTab(tabs, "a", "missing")), ["a", "b", "c", "d"])
+        assertEq(tabIds(moveTab(tabs, "missing", "b")), ["a", "b", "c", "d"])
+        var empty: WorkspaceTab[] = []
+        assertEq(moveTab(empty, "a", "b").length, 0)
+        assertEq(tabIds(tabs), ["a", "b", "c", "d"])
+    }
+
+    [test]
+    func closing_active_tab_selects_nearest_surviving_neighbour() {
+        tabs := sampleTabs()
+        assertEq(activeTabAfterClose(tabs, "b", "b"), "c")
+        assertEq(activeTabAfterClose(tabs, "a", "a"), "b")
+        assertEq(activeTabAfterClose(tabs, "d", "d"), "c")
+        assertEq(activeTabAfterClose(tabs, "c", "a"), "a")
+
+        single := [tabs[0]]
+        assertEq(activeTabAfterClose(single, "a", "a"), closeWorkspaceTab(single, "a")[0].id)
+    }
+}

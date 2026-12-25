@@ -1,0 +1,25 @@
+import { trim } from "std/str"
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapSpaceliftComponent(name: string) Json {
+    n := trim(name)
+    if n == "GraphQL API" {
+        return Json { services: [n], providerWide: true }
+    }
+    if n == "Event processing" {
+        return Json { services: [n], resourceTypes: ["stack", "run"] }
+    }
+    if n == "Public workers" {
+        return Json { services: [n], resourceTypes: ["run", "stack"] }
+    }
+    return jsonValue(null)
+}
+
+export func parseSpaceliftStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(
+        body,
+        "https://spacelift.statuspage.io",
+        (name: string) => mapSpaceliftComponent(name)
+    )
+}

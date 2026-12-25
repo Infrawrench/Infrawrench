@@ -1,0 +1,111 @@
+{
+  "id": "fastly",
+  "egressHosts": ["api.fastly.com", "rt.fastly.com"],
+  "displayName": "Fastly",
+  "description": "Edge cloud and CDN. Track spend by product, chart requests, bandwidth, cache hit ratio and errors per service, purge cache, activate versions, and manage services, domains, backends, logging, stores, TLS certificates and API tokens.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#FF282D\"/><path transform=\"translate(17,17) scale(2.75)\" fill=\"#FFFFFF\" d=\"M13.919 3.036V1.3h.632V0H9.377v1.3h.631v1.749a10.572 10.572 0 00-8.575 10.384C1.433 19.275 6.17 24 12 24c5.842 0 10.567-4.737 10.567-10.567 0-5.186-3.729-9.486-8.648-10.397zm-1.628 15.826v-.607h-.619v.607c-2.757-.158-4.955-2.38-5.101-5.137h.607v-.62h-.607a5.436 5.436 0 015.101-5.089v.607h.62v-.607a5.435 5.435 0 015.137 5.114h-.607v.619h.607a5.444 5.444 0 01-5.138 5.113zm2.26-7.712l-.39-.389-1.979 1.725a.912.912 0 00-.316-.06c-.534 0-.971.448-.971.995 0 .547.437.996.971.996.535 0 .972-.45.972-.996a.839.839 0 00-.049-.304Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "A Fastly API token. global:read browses and shows costs, purge_all adds purging, and global also activates versions and edits stores. Cost data needs a token whose owner has the Billing or Superuser role.",
+      "sensitive": true,
+      "placeholder": "32-character token",
+      "helpLink": {
+        "label": "Create an API token",
+        "url": "https://manage.fastly.com/account/personal/tokens"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "tag"],
+    "maxHistoryDays": 730,
+    "periodNative": true,
+    "chargeTypes": true,
+    "restatementDays": 62
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "inventory",
+        "label": "List services, TLS, stores and traffic",
+        "description": "Services, versions, domains, backends, logging endpoints, dictionaries, stores, TLS certificates and subscriptions, and the traffic charts.",
+        "requiredPermissions": [
+          {
+            "id": "scope:global:read",
+            "label": "Token scope global:read (or global)"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "costs",
+        "label": "Cost data",
+        "description": "Monthly invoices and the month-to-date bill, broken down by product.",
+        "requiredPermissions": [
+          {
+            "id": "scope:global:read",
+            "label": "Token scope global:read (or global)"
+          },
+          {
+            "id": "role:billing",
+            "label": "Owner role Billing or Superuser"
+          }
+        ]
+      },
+      {
+        "id": "purge",
+        "label": "Purge cache",
+        "description": "Purge by URL or surrogate key, and purge everything from a service.",
+        "requiredPermissions": [
+          {
+            "id": "scope:purge_select",
+            "label": "Token scope purge_select (or global)"
+          },
+          {
+            "id": "scope:purge_all",
+            "label": "Token scope purge_all (or global)"
+          }
+        ]
+      },
+      {
+        "id": "manage",
+        "label": "Change configuration",
+        "description": "Activate, deactivate and clone versions, edit services, dictionary and store items, enable products and revoke tokens.",
+        "requiredPermissions": [
+          {
+            "id": "scope:global",
+            "label": "Token scope global"
+          },
+          {
+            "id": "role:engineer",
+            "label": "Owner role Engineer or Superuser"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "API token settings",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://www.fastlystatus.com/rss/",
+    "format": "rss",
+    "statusPageUrl": "https://www.fastlystatus.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 5
+  }
+}

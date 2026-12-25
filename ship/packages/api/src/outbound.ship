@@ -1,0 +1,146 @@
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { fetchOnce } from "std/host"
+import { HttpHostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { startsWith, toLower } from "std/str"
+import { dialEndpoint } from "@infrawrench/ship-providers/drivers/dial"
+import { endpointOf } from "@infrawrench/ship-providers/drivers/endpoints"
+import { fetchWithTrailers } from "./trailers"
+
+// Requests to other people's servers. The answer always has a status, and 0
+// means there was no answer. Nothing that did not get an answer may be counted
+// as delivered.
+
+const TIMEOUT_MS = 10000
+// A provider may think for a while, to list much or to write an answer.
+const PROVIDER_MS = 60000
+const MAX_BYTES = 16777216
+// The most the platform takes in one answer.
+const MAX_FILE = 67108864
+
+// The reason is the body too, because that is what a provider's client quotes.
+export func unanswered(problem: string) Json { return Json { status: 0, body: problem, headers: Json {}, error: problem } }
+
+// To anywhere on the internet, but not into this server's own network. The
+// address that was checked is the one connected to.
+export func send(req: Json) Json {
+    to := endpointOf(req.text("url"), ["https", "http"], startsWith(toLower(req.text("url")), "http:") ? 80 : 443)
+    if to.problem != "" { return unanswered("The address must start with https:// or http://") }
+    dial := dialEndpoint("HTTP host", to.host, to.port)
+    if dial.problem != "" { return unanswered(dial.problem) }
+    return deliver(req.set("address", dial.address))
+}
+
+// Through a port of this machine that leads to the host. The host was checked
+// by whoever opened the port.
+export func requestVia(req: Json, port: number) Json {
+    return deliver(req.set("address", jsonValue("127.0.0.1")).set("addressPort", jsonValue(port)))
+}
+
+func deliver(req: Json) Json {
+    // What a provider's client asks for when the answer may not be text.
+    binary := req.flag("raw") || req.text("responseEncoding") == "binary"
+    var input = Json {
+        url: req.text("url"),
+        method: req.text("method") != "" ? req.text("method") : "GET",
+        headers: req.get("headers").kind() == "object" ? req.get("headers") : Json {},
+        maxBytes: req.num("maxBytes") > 0 ? req.num("maxBytes") : (binary ? MAX_FILE : MAX_BYTES),
+        timeoutMs: req.num("timeoutMs") > 0 ? req.num("timeoutMs") : TIMEOUT_MS
+    }
+    for key in ["address", "caCert", "clientCert", "clientKey"] { if req.text(key) != "" { input = input.set(key, req.get(key)) } }
+    if req.num("addressPort") > 0 { input = input.set("addressPort", req.get("addressPort")) }
+    if req.get("body").kind() == "string" { input = input.set("bodyBase64", jsonValue(utf8(req.text("body")).base64())) }
+    if req.get("bodyBase64").kind() == "string" { input = input.set("bodyBase64", req.get("bodyBase64")) }
+    reply := req.flag("readTrailers") && input.text("address") != "" ? fetchWithTrailers(input) : fetchOnce(input)
+    if !reply.present() { return unanswered("No answer") }
+    if binary { return Json { status: reply.num("status"), headers: reply.get("headers"), trailers: reply.get("trailers"), bodyBase64: reply.get("bodyBase64") } }
+    bytes := fromBase64(reply.text("bodyBase64"))
+    return Json { status: reply.num("status"), headers: reply.get("headers"), body: bytes.present() ? bytes.text() : "" }
+}
+
+// As a provider's client may ask it.
+export func patient(req: Json) Json { return req.num("timeoutMs") > 0 ? req.dropKey("own") : req.dropKey("own").set("timeoutMs", jsonValue(PROVIDER_MS)) }
+
+// The same for a provider's client, which only ever goes to a customer's.
+export func providerHttp(services: ApiServices) HttpHostServices {
+    given := httpOf(services.hostServices)
+    if given.request == null { return given }
+    return HttpHostServices { request: (req: Json) => ask(services, patient(req)), requestBytes: given.requestBytes }
+}
+
+// What a running server sends with. A test gives its own instead.
+export func liveHttp() HttpHostServices {
+    return HttpHostServices { request: (req: Json) => req.flag("own") ? deliver(req.dropKey("address").dropKey("addressPort")) : send(req.dropKey("addressPort")) }
+}
+
+// As send, through whatever this server or a test was given.
+export func ask(services: ApiServices, req: Json) Json {
+    given := httpOf(services.hostServices)
+    if given.request != null {
+        call := given.request
+        reply := call(req)
+        return reply.present() ? reply : unanswered("No answer")
+    }
+    return send(req)
+}
+
+// To a service this server was set up with, wherever that is. Never for an
+// address that came from a customer.
+export func requestOwn(services: ApiServices, method: string, url: string, headers: Json, body: string) Json {
+    req := Json { method, url, headers, own: true }
+    return ask(services, body != "" ? req.set("body", jsonValue(body)) : req)
+}
+
+export func request(services: ApiServices, method: string, url: string, headers: Json, body: string) Json {
+    req := Json { method, url, headers }
+    return ask(services, body != "" ? req.set("body", jsonValue(body)) : req)
+}
+
+// The same for a body that is not text.
+export func requestBytes(services: ApiServices, method: string, url: string, headers: Json, body: Bytes) Json {
+    return ask(services, Json { method, url, headers, bodyBase64: body.base64(), timeoutMs: 30000 })
+}
+
+export func accepted(reply: Json) bool { return reply.num("status") >= 200 && reply.num("status") < 300 }
+
+// A public feed as text, or why there is none.
+export func feedText(services: ApiServices, url: string, timeoutMs: number) Json {
+    reply := ask(services, Json { method: "GET", url, headers: Json { accept: "application/json, application/xml, text/xml;q=0.9, */*;q=0.5" }, timeoutMs })
+    status := reply.num("status")
+    problem := accepted(reply) ? "" : (status == 0 ? "No answer from " + url : url + " answered " + status)
+    return Json { body: problem == "" ? reply.text("body") : "", problem }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { TcpConn, listenTcp, tcpRead, tcpWrite } from "std/net"
+    import { contains } from "std/str"
+
+    [test]
+    func a_customer_cannot_point_this_server_at_itself() {
+        for url in ["http://127.0.0.1:1/", "http://169.254.169.254/latest/meta-data", "http://[::ffff:10.0.0.1]/", "https://localhost/", "http://u@10.0.0.1/", "file:///etc/passwd", "http://2130706433/", "http://0x7f.1/"] {
+            reply := send(Json { url })
+            assertEq(reply.num("status"), 0)
+            assert(!contains(reply.text("error"), "No answer"))
+        }
+    }
+
+    [test]
+    func an_answer_that_is_not_text_arrives_whole() {
+        serve := (conn: TcpConn) => {
+            _asked := tcpRead(conn, 65536)
+            _head := tcpWrite(conn, utf8("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\n"))
+            _body := tcpWrite(conn, fromBase64("H4v/AA=="))
+            conn.close()
+        }
+        match listenTcp("127.0.0.1", 0, Json {}, serve) {
+            ok(server) => {
+                reply := requestVia(Json { url: "http://files.example/a.gz", responseEncoding: "binary" }, server.port())
+                assertEq(reply.text("bodyBase64"), "H4v/AA==")
+                server.close()
+            },
+            err(e) => assertEq(e.message, ""),
+        }
+    }
+}

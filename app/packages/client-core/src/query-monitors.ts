@@ -31,6 +31,14 @@ export type QueryMonitorOperator = "gt" | "gte" | "lt" | "lte" | "eq" | "neq";
  */
 export type QueryMonitorState = "ok" | "breaching" | "unknown";
 
+export interface QueryMonitorTestResult {
+  value: number | null;
+  state: QueryMonitorState;
+  error: string | null;
+  durationMs: number;
+  rows: Record<string, unknown>[];
+}
+
 export interface QueryMonitor {
   id: string;
   name: string;

@@ -1,0 +1,382 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split } from "std/str"
+import { now, isoMillis } from "std/time"
+import { finite } from "std/math"
+import {
+    formatBytes,
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { algoliaAclLabel } from "./acls"
+
+export func enrichSourcesKey() string { return "__sources" }
+export func enrichTopSearchesKey() string { return "__topSearches" }
+export func enrichNoResultsKey() string { return "__noResults" }
+export func enrichIndexesKey() string { return "__indexNames" }
+export func enrichCrawlStatsKey() string { return "__crawlStats" }
+
+func parseJsonArray(fields: Json, key: string) Json[] {
+    raw := fields.get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+export func algoliaResourceStatus(resource: Json) string {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    s := fields.text("status")
+    if typeId == "ab-test" {
+        if s == "active" { return "healthy" }
+        if s == "failed" { return "error" }
+        return "info"
+    }
+    if typeId == "crawler" {
+        if s == "blocked" { return "error" }
+        if s == "reindexing" { return "provisioning" }
+        if s == "running" { return "healthy" }
+        return "info"
+    }
+    if typeId == "api-key" {
+        expStr := fields.text("expiresAt")
+        if expStr != "" {
+            exp := isoMillis(expStr)
+            if finite(exp) && exp < now() {
+                return "error"
+            }
+        }
+        return "healthy"
+    }
+    return "healthy"
+}
+
+func makePluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        type: "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func indexActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    name := fields.text("name")
+    var otherOpts: Json[] = []
+    var firstOther = ""
+    for item in parseJsonArray(fields, enrichIndexesKey()) {
+        n := item.asText()
+        if n != "" && n != name {
+            if firstOther == "" { firstOther = n }
+            otherOpts.push(Json { id: n, label: n })
+        }
+    }
+    var destField = Json {
+        key: "destination",
+        label: "Destination index",
+        kind: "select",
+        required: true,
+        options: otherOpts
+    }
+    if firstOther != "" {
+        destField = destField.set("defaultValue", jsonValue(firstOther))
+    }
+    return [
+        Json {
+            kind: "action",
+            label: "Copy index",
+            action: Json {
+                type: "prompt-nosql-command",
+                command: "copyIndex",
+                title: "Copy index",
+                description: "Copies this index to another name. An existing destination is overwritten, but its replicas and analytics are kept.",
+                fields: [
+                    Json {
+                        key: "destination",
+                        label: "Destination index",
+                        kind: "text",
+                        required: true,
+                        placeholder: name + "_copy"
+                    },
+                    Json {
+                        key: "scope",
+                        label: "What to copy",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "all",
+                        options: [
+                            Json { id: "all", label: "Everything (records, settings, synonyms, rules)" },
+                            Json { id: "settings,synonyms,rules", label: "Configuration only (settings, synonyms, rules)" },
+                            Json { id: "settings", label: "Settings only" },
+                            Json { id: "synonyms", label: "Synonyms only" },
+                            Json { id: "rules", label: "Rules only" }
+                        ]
+                    }
+                ],
+                submitLabel: "Copy"
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Move into",
+            action: Json {
+                type: "prompt-nosql-command",
+                command: "moveIndex",
+                title: "Move index",
+                description: "Moves this index onto another name (the usual way to swap in a freshly built index). This index disappears and the destination is replaced.",
+                descriptionVariant: "error",
+                fields: [destField],
+                submitLabel: "Move",
+                danger: true
+            }
+        },
+        makePluginAction(
+            "Clear records",
+            "clear",
+            "Delete every record in " + name + "? Settings, synonyms and rules are kept.",
+            "Clearing records.",
+            true
+        )
+    ]
+}
+
+func headerActions(resource: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var out: Json[] = []
+    if typeId == "index" {
+        out = indexActions(resource)
+    } else if typeId == "ab-test" {
+        if fields.text("status") == "active" {
+            out.push(makePluginAction(
+                "Stop test",
+                "stop",
+                "Stop this A/B test? All traffic returns to variant A and the test cannot be restarted.",
+                "A/B test stopped.",
+                true
+            ))
+        }
+    } else if typeId == "crawler" {
+        st := fields.text("status")
+        if st == "paused" {
+            out.push(makePluginAction("Resume", "run", "", "Crawler resumed.", false))
+        } else if st != "blocked" {
+            out.push(makePluginAction("Pause", "pause", "Pause this crawler?", "Crawler paused.", false))
+        }
+        out.push(makePluginAction(
+            "Recrawl now",
+            "reindex",
+            "Start a full recrawl? Records are rebuilt into a temporary index and swapped in when done.",
+            "Recrawl started.",
+            false
+        ))
+    }
+    url := typeId == "crawler" ? "https://dashboard.algolia.com/crawler" : "https://dashboard.algolia.com/"
+    out.push(Json { kind: "action", label: "Open Algolia dashboard", action: Json { type: "open-url", url } })
+    out.push(Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } })
+    return out
+}
+
+func detailItems(resource: Json, types: Json[]) Json[] {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var typeDef = jsonValue(null)
+    for t in types {
+        if t.text("id") == typeId {
+            typeDef = t
+            break
+        }
+    }
+    var items: Json[] = []
+    if !typeDef.present() { return items }
+    for fd in typeDef.rows("fields") {
+        key := fd.text("key")
+        v := fields.get(key)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        var value = v.asText()
+        if v.kind() == "boolean" {
+            value = v.asBool() ? "Yes" : "No"
+        } else if (key == "dataSize" || key == "fileSize") && v.kind() == "number" {
+            value = formatBytes(v.asNum())
+        }
+        items.push(Json { key: fd.text("label"), value })
+    }
+    return items
+}
+
+func makeTableSection(title: string, columns: Json[], rows: Json[]) Json {
+    var tableRows: Json[] = []
+    for cells in rows {
+        tableRows.push(Json { cells })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+func extraSections(resource: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var out: Json[] = []
+
+    sources := parseJsonArray(fields, enrichSourcesKey())
+    if sources.length > 0 {
+        out.push(makeTableSection(
+            "Allowed sources for the Admin API key",
+            [
+                Json { key: "source", label: "Source", mono: true },
+                Json { key: "description", label: "Description" }
+            ],
+            sources
+        ))
+    }
+
+    top := parseJsonArray(fields, enrichTopSearchesKey())
+    if top.length > 0 {
+        out.push(makeTableSection(
+            "Top searches (last 7 days)",
+            [
+                Json { key: "search", label: "Query", mono: true },
+                Json { key: "count", label: "Searches" },
+                Json { key: "hits", label: "Avg. hits" }
+            ],
+            top
+        ))
+    }
+
+    none := parseJsonArray(fields, enrichNoResultsKey())
+    if none.length > 0 {
+        out.push(makeTableSection(
+            "Searches with no results (last 7 days)",
+            [
+                Json { key: "search", label: "Query", mono: true },
+                Json { key: "count", label: "Searches" }
+            ],
+            none
+        ))
+    }
+
+    if typeId == "api-key" {
+        var aclRows: Json[] = []
+        for part in split(fields.text("acl"), ",") {
+            a := trim(part)
+            if a != "" {
+                aclRows.push(Json { acl: a, meaning: algoliaAclLabel(a) })
+            }
+        }
+        if aclRows.length > 0 {
+            out.push(makeTableSection(
+                "Permissions",
+                [
+                    Json { key: "acl", label: "ACL", mono: true },
+                    Json { key: "meaning", label: "Allows" }
+                ],
+                aclRows
+            ))
+        }
+    }
+
+    crawl := parseJsonArray(fields, enrichCrawlStatsKey())
+    if crawl.length > 0 {
+        out.push(makeTableSection(
+            "Crawled URLs by outcome",
+            [
+                Json { key: "status", label: "Status" },
+                Json { key: "reason", label: "Reason" },
+                Json { key: "count", label: "URLs" }
+            ],
+            crawl
+        ))
+    }
+
+    if typeId == "crawler" && fields.text("blockingError") != "" {
+        out.push(Json {
+            kind: "section",
+            title: "Crawler blocked",
+            children: [
+                Json { kind: "text", variant: "muted", content: fields.text("blockingError") }
+            ]
+        })
+    }
+
+    return out
+}
+
+export func renderAlgoliaDetail(resource: Json, types: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: detailItems(resource, types) }]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), types, typeId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connection",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    for sec in extraSections(resource) {
+        sections.push(sec)
+    }
+    isIndex := typeId == "index"
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            resourceTypeDisplayName(types, typeId),
+            fields.text("role"),
+            fields.text("appId"),
+            fields.text("status")
+        ]),
+        status: Json { kind: "status-dot", status: algoliaResourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if isIndex || typeId == "application" {
+        schema = schema.set("logs", Json { defaultTailLines: 100 })
+    }
+    if isIndex {
+        schema = schema.set("manifestEditor", Json { language: "json", resourceKind: "Index settings" })
+    }
+    return withDetailMetricsCapability(schema, types, typeId, 0)
+}
+
+export func renderAlgoliaSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: algoliaResourceStatus(resource) }
+    }
+}

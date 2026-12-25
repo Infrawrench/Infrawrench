@@ -1,0 +1,126 @@
+import { jsonField, jsonSet, jsonQuote, jsonSubArray } from "std/json"
+import { orgRequest } from "../organization"
+import { AlertDestinations } from "./AlertDestinations"
+import { costReportsModel } from "./model"
+
+func alertInput(enabled: bool, sigmas: string, floor: string, choices: string, selected: string, recipients: string[]) string {
+    if choices == "" { return "" }
+    var list = "["
+    for entry in recipients { list = list + (list == "[" ? "" : ",") + entry }
+    body := "{\"enabled\":" + (enabled ? "true" : "false") + ",\"floor\":" + jsonQuote(floor) + ",\"sigmas\":" + jsonQuote(sigmas) + ",\"recipients\":" + list + "]}"
+    return jsonSet(jsonSet(body,"choices",choices),"selected",selected)
+}
+
+func loadAlertOptions(org: string, token: string, path: string, alert: string) string {
+    targets := orgRequest(org,token,"GET",path + "/targets","")
+    if jsonField(targets,"error") != "" { return targets }
+    ids := jsonField(alert,"destinations")
+    return costReportsModel("alert-choices","{\"catalog\":" + targets + ",\"destinations\":" + (ids == "" ? "[]" : ids) + "}")
+}
+
+export func ReportAlertEditor(org: string, token: string, path: string, instance: string, view: string, close: (changed: bool) => void) {
+    var loaded = ""
+    var enabled = true
+    var sigmas = ""
+    var floor = ""
+    var options = ""
+    var selected = "[]"
+    var recipients: string[] = []
+    var checked = ""
+    var problem = ""
+    var request = ""
+    var saving = false
+    var issue = ""
+    var confirm = false
+    alert := jsonField(view,"alert")
+    if loaded != instance {
+        loaded = instance
+        enabled = jsonField(view,"enabled") == "true"
+        sigmas = jsonField(view,"sigmas")
+        floor = jsonField(view,"floor")
+        options = ""
+        selected = "[]"
+        recipients = []
+        checked = ""
+        request = ""
+        problem = ""
+        saving = false
+        issue = ""
+        confirm = false
+        spawn (() => {
+            loadedOptions := loadAlertOptions(org,token,path,alert)
+            if loaded != instance { return }
+            issue = jsonField(loadedOptions,"error")
+            if issue == "" {
+                selected = jsonField(loadedOptions,"selected")
+                recipients = jsonSubArray(loadedOptions,"recipients")
+                options = loadedOptions
+            }
+        })()
+    }
+    input := alertInput(enabled,sigmas,floor,jsonField(options,"choices"),selected,recipients)
+    if input != "" && checked != input {
+        validation := input
+        checked = validation
+        request = ""
+        problem = ""
+        issue = ""
+        spawn (() => {
+            plan := costReportsModel("alert-save",validation)
+            if loaded != instance || checked != validation { return }
+            request = jsonField(plan,"body")
+            problem = jsonField(plan,"problem")
+            issue = jsonField(plan,"error")
+        })()
+    }
+    field := "px-2.5 py-1.5 text-sm bg-surface border border-border rounded-lg focus:border-border-strong"
+    return (
+        <div class="flex flex-col gap-3 rounded-xl border border-border bg-surface-raised/50 p-3">
+            <label class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                <input type="checkbox" id="report-alert-enabled" ariaLabel="Alert on anomalies in this report" checked={enabled} class="size-3.5" onChange={(value: bool) => { enabled = value }} />
+                <span>Alert on anomalies in this report</span>
+            </label>
+            <div class="flex flex-wrap items-end gap-3">
+                <label class="flex flex-col gap-1">
+                    <span class="text-xs text-on-surface-tertiary">Sensitivity (standard deviations)</span>
+                    <input id="report-alert-sigmas" ariaLabel="Sensitivity (standard deviations)" type="number" min={1} max={10} step={0.5} class={field + " w-28"} value={sigmas} onInput={(value) => { sigmas = value }} />
+                </label>
+                <label class="flex flex-col gap-1">
+                    <span class="text-xs text-on-surface-tertiary">Minimum rise per day</span>
+                    <input id="report-alert-floor" ariaLabel="Minimum rise per day" type="number" min={1} step={1} class={field + " w-32"} value={floor} onInput={(value) => { floor = value }} />
+                </label>
+            </div>
+            <span class="text-xs text-on-surface-faint whitespace-normal">{"Lower is more sensitive. A day fires when it is that many standard deviations above the 28-day average and at least the minimum rise above it, in the spend's own currency."}</span>
+            <div class="flex flex-col gap-1">
+                <span class="text-xs text-on-surface-tertiary">Send to</span>
+                {options != "" ? (
+                    <AlertDestinations instance={instance} options={options} selection={selected} recipients={recipients}
+                        choose={(next: string) => { selected = next }} emails={(next: string[]) => { recipients = next }} />
+                ) : issue == "" ? (<span class="text-xs text-on-surface-faint">Loading destinations…</span>) : null}
+            </div>
+            {issue != "" || problem != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal">{issue != "" ? issue : problem}</span>) : null}
+            {confirm ? (<span role="alert" class="text-sm text-danger">{"Delete this report's anomaly alert and its history?"}</span>) : null}
+            <div class="flex flex-wrap gap-2">
+                <button class={confirm ? "px-3 py-1.5 text-sm font-medium bg-red-600 text-white rounded-lg" : "px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"}
+                    disabled={saving || (!confirm && request == "")} onClick={() => {
+                        if saving || (!confirm && request == "") { return }
+                        removing := confirm
+                        body := request
+                        saving = true
+                        issue = ""
+                        spawn (() => {
+                            response := orgRequest(org,token,removing ? "DELETE" : "PUT",path,removing ? "" : body)
+                            if loaded != instance { return }
+                            saving = false
+                            issue = jsonField(response,"error")
+                            if issue == "" { close(true) }
+                        })()
+                    }}>{confirm ? "Delete" : saving ? "Saving…" : "Save"}</button>
+                <button class="px-3 py-1.5 text-sm font-medium border border-border rounded-lg hover:bg-surface-overlay text-on-surface-secondary" disabled={saving} onClick={() => { if confirm { confirm = false } else { close(false) } }}>Cancel</button>
+                {alert != "" && !confirm ? (
+                    <button class="ml-auto px-3 py-1.5 text-sm font-medium text-danger hover:underline" disabled={saving} onClick={() => { confirm = true }}>Delete alert</button>
+                ) : null}
+            </div>
+        </div>
+    )
+}

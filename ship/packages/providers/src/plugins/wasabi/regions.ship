@@ -1,0 +1,45 @@
+import { trim } from "std/str"
+
+export func wasabiRegions() Json[] {
+    return [
+        Json { id: "us-east-1", label: "us-east-1", location: "N. Virginia, USA", flag: "🇺🇸", endpoint: "s3.us-east-1.wasabisys.com" },
+        Json { id: "us-east-2", label: "us-east-2", location: "N. Virginia, USA", flag: "🇺🇸", endpoint: "s3.us-east-2.wasabisys.com" },
+        Json { id: "us-central-1", label: "us-central-1", location: "Texas, USA", flag: "🇺🇸", endpoint: "s3.us-central-1.wasabisys.com" },
+        Json { id: "us-west-1", label: "us-west-1", location: "Oregon, USA", flag: "🇺🇸", endpoint: "s3.us-west-1.wasabisys.com" },
+        Json { id: "us-west-2", label: "us-west-2", location: "San Jose, USA", flag: "🇺🇸", endpoint: "s3.us-west-2.wasabisys.com" },
+        Json { id: "ca-central-1", label: "ca-central-1", location: "Toronto, Canada", flag: "🇨🇦", endpoint: "s3.ca-central-1.wasabisys.com" },
+        Json { id: "eu-central-1", label: "eu-central-1", location: "Amsterdam, Netherlands", flag: "🇳🇱", endpoint: "s3.eu-central-1.wasabisys.com" },
+        Json { id: "eu-central-2", label: "eu-central-2", location: "Frankfurt, Germany", flag: "🇩🇪", endpoint: "s3.eu-central-2.wasabisys.com" },
+        Json { id: "eu-west-1", label: "eu-west-1", location: "London, United Kingdom", flag: "🇬🇧", endpoint: "s3.eu-west-1.wasabisys.com" },
+        Json { id: "eu-west-2", label: "eu-west-2", location: "Paris, France", flag: "🇫🇷", endpoint: "s3.eu-west-2.wasabisys.com" },
+        Json { id: "eu-west-3", label: "eu-west-3", location: "London, United Kingdom", flag: "🇬🇧", endpoint: "s3.eu-west-3.wasabisys.com" },
+        Json { id: "eu-south-1", label: "eu-south-1", location: "Milan, Italy", flag: "🇮🇹", endpoint: "s3.eu-south-1.wasabisys.com" },
+        Json { id: "ap-northeast-1", label: "ap-northeast-1", location: "Tokyo, Japan", flag: "🇯🇵", endpoint: "s3.ap-northeast-1.wasabisys.com" },
+        Json { id: "ap-northeast-2", label: "ap-northeast-2", location: "Osaka, Japan", flag: "🇯🇵", endpoint: "s3.ap-northeast-2.wasabisys.com" },
+        Json { id: "ap-southeast-1", label: "ap-southeast-1", location: "Singapore", flag: "🇸🇬", endpoint: "s3.ap-southeast-1.wasabisys.com" },
+        Json { id: "ap-southeast-2", label: "ap-southeast-2", location: "Sydney, Australia", flag: "🇦🇺", endpoint: "s3.ap-southeast-2.wasabisys.com" }
+    ]
+}
+
+export func wasabiRegionOptions() Json[] {
+    var out: Json[] = []
+    for r in wasabiRegions() {
+        out.push(r.dropKey("endpoint"))
+    }
+    return out
+}
+
+export func endpointFor(region: string) string {
+    r := region != "" ? region : "us-east-1"
+    for item in wasabiRegions() {
+        if item.text("id") == r {
+            return "https://" + item.text("endpoint")
+        }
+    }
+    return "https://s3." + r + ".wasabisys.com"
+}
+
+export func regionFromLocation(location: string) string {
+    t := trim(location)
+    return t != "" ? t : "us-east-1"
+}

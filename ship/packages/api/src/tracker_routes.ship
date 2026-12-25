@@ -1,0 +1,490 @@
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { indexOf, len, replace, split, substring } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, recordAuditEvent } from "./auth"
+import { Synced, applyChange, refreshLinks } from "./issue_status"
+import { hubSignatureFits, jiraChange, linearChange, linearSignatureFits } from "./issue_readings"
+import { checkJira, connectJira, disconnectJira, fileInJira, jiraIssueTypes, jiraJson, jiraProjects, removeJiraWebhook, setUpJiraWebhook } from "./jira"
+import { checkLinear, connectLinear, disconnectLinear, fileInLinear, linearJson, linearTeams, promiseLinearUrl, removeLinearWebhook, setUpLinearWebhook } from "./linear"
+import { Answer, Tracker, connectionOf, jiraTracker, keepLink, linearTracker, linksOf, trackerRefusal, webhookByToken, webhookDelivered, webhookState } from "./trackers"
+
+// Jira and Linear as issue trackers for findings. What a request may look
+// like is in the contract, which is checked before any of this runs.
+
+type Handler = async (ctx: RouteContext, orgId: string) => HttpReply
+
+func answer(value: Json) HttpReply { return httpJson(200, value, Json {}) }
+
+func answerOf(t: Tracker, got: Answer) HttpReply { return got.problem != "" ? trackerRefusal(t, got) : answer(got.value) }
+
+func audited(ctx: RouteContext, t: Tracker, orgId: string, action: string, details: Json) void { recordAuditEvent(ctx.services, orgId, ctx.principal, t.name + "." + action, t.name + "_integration", orgId, details) }
+
+func route(t: Tracker, method: string, path: string, write: bool, handler: Handler) Route {
+    return Route { method, pattern: "/api/org/:orgId/" + t.name + path, auth: "org", permission: t.name + (write ? ":write" : ":read"), handler: (ctx: RouteContext) => handler(ctx, paramOf(ctx, "orgId")) }
+}
+
+// Every value of a parameter that may be given several times.
+func every(query: string, name: string) string[] {
+    var out: string[] = []
+    for part in split(query, "&") {
+        at := indexOf(part, "=")
+        if at > 0 && decodeUrlComponent(substring(part, 0, at)) == name { out.push(decodeUrlComponent(replace(substring(part, at + 1, len(part)), "+", " "))) }
+    }
+    return out
+}
+
+func refreshed(t: Tracker, got: Synced) HttpReply { return got.answer.problem != "" ? trackerRefusal(t, got.answer) : answer(Json { checked: got.checked, changed: got.changed }) }
+
+func disconnected(ctx: RouteContext, t: Tracker, orgId: string, got: Answer) HttpReply {
+    if got.problem != "" { return trackerRefusal(t, got) }
+    if !got.value.asBool() { return jsonError(404, t.label + " is not connected") }
+    audited(ctx, t, orgId, "delete", Json {})
+    return answer(Json { "ok": true })
+}
+
+func unhooked(ctx: RouteContext, t: Tracker, orgId: string, got: Answer) HttpReply {
+    if got.problem != "" { return trackerRefusal(t, got) }
+    if !got.value.asBool() { return jsonError(404, "No status webhook is set up") }
+    audited(ctx, t, orgId, "webhook.delete", Json {})
+    return answer(Json { "ok": true })
+}
+
+// The issue first, then the link: the other way round a failure would leave a
+// link to an issue that does not exist.
+func filed(ctx: RouteContext, t: Tracker, orgId: string, issue: Answer, handle: string, details: Json) HttpReply {
+    if issue.problem != "" { return trackerRefusal(t, issue) }
+    body := ctx.bodyJson
+    link := keepLink(ctx.services, t, orgId, ctx.principal.userId, body.text("sourceKind"), body.text("sourceId"), handle, issue.value.text("url"), issue.value.text("id"))
+    if link.problem != "" { return trackerRefusal(t, link) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, t.name + ".issue.create", t.name + "_issue_link", link.value.text("id"), Json { sourceKind: body.get("sourceKind"), sourceId: body.get("sourceId") }.set(t.field, jsonValue(handle)).merge(details))
+    return answer(Json { issue: issue.value, link: link.value })
+}
+
+// The two have these in common.
+func sharedRoutes(t: Tracker, shown: async (ctx: RouteContext, row: Json) => Json) Route[] {
+    return [
+        route(t, "GET", "", false, (ctx: RouteContext, orgId: string) => {
+            found := connectionOf(ctx.services, t, orgId)
+            // Members see this on pages about something else, which still open.
+            if found.problem != "" { eprintln("[" + t.name + "] " + found.problem) }
+            return answer(Json { integration: found.value.present() ? shown(ctx, found.value) : jsonValue(null) })
+        }),
+        route(t, "GET", "/links", false, (ctx: RouteContext, orgId: string) => answer(jsonValue(linksOf(ctx.services, t, orgId, ctx.req.queryParam("sourceKind"), every(ctx.req.query(), "sourceId"))))),
+        route(t, "POST", "/links/refresh", false, (ctx: RouteContext, orgId: string) => refreshed(t, refreshLinks(ctx.services, t, orgId))),
+        Route { method: "POST", pattern: "/api/issue-webhooks/" + t.name + "/:token", auth: "public", permission: "", handler: (ctx: RouteContext) => received(ctx, t) }
+    ]
+}
+
+// The token in the address says whose it is, and the signature that it is from
+// the tracker. An answer of 500 makes the tracker send it again.
+func received(ctx: RouteContext, t: Tracker) HttpReply {
+    token := paramOf(ctx, "token")
+    if !testPattern("^[A-Za-z0-9_-]{20,128}$", "", token) { return jsonError(404, "Not found") }
+    body := ctx.req.text()
+    if len(body) > 2000000 { return jsonError(413, "Payload too large") }
+    hook := webhookByToken(ctx.services, t, token)
+    if hook.problem != "" { return again(t, hook.problem) }
+    if hook.orgId == "" { return jsonError(404, "Not found") }
+    sent := readJson(body)
+    genuine := t.name == "jira" ? hubSignatureFits(hook.secret, body, ctx.req.header("x-hub-signature")) : linearSignatureFits(hook.secret, body, ctx.req.header("linear-signature"), sent.get("webhookTimestamp"), currentMillis(ctx.services))
+    if !genuine { return jsonError(401, "Invalid signature") }
+    webhookDelivered(ctx.services, t, hook.orgId)
+    problem := applyChange(ctx.services, t, hook.orgId, t.name == "jira" ? jiraChange(sent) : linearChange(sent))
+    return problem != "" ? again(t, problem) : httpReply(202, Json {}, "")
+}
+
+func again(t: Tracker, problem: string) HttpReply {
+    eprintln("[issue-status] " + t.label + " webhook failed: " + problem)
+    return jsonError(500, "Webhook processing failed")
+}
+
+export func trackerRoutes() Route[] {
+    jira := jiraTracker()
+    linear := linearTracker()
+    var routes = sharedRoutes(jira, (ctx: RouteContext, row: Json) => jiraJson(ctx.services, row))
+    for r in sharedRoutes(linear, (ctx: RouteContext, row: Json) => linearJson(ctx.services, row)) { routes.push(r) }
+    for r in [
+        route(jira, "PUT", "", true, (ctx: RouteContext, orgId: string) => {
+            saved := connectJira(ctx.services, orgId, ctx.principal.userId, ctx.bodyJson)
+            v := saved.value
+            // The token itself must not reach the audit log.
+            if saved.problem == "" { audited(ctx, jira, orgId, "configure", Json { siteUrl: v.get("siteUrl"), accountEmail: v.get("accountEmail"), tokenChanged: ctx.bodyJson.get("apiToken").exists(), defaultProjectKey: v.get("defaultProjectKey"), acknowledgeOnDone: v.get("acknowledgeOnDone") }) }
+            return answerOf(jira, saved)
+        }),
+        route(jira, "DELETE", "", true, (ctx: RouteContext, orgId: string) => disconnected(ctx, jira, orgId, disconnectJira(ctx.services, orgId))),
+        route(jira, "POST", "/verify", true, (ctx: RouteContext, orgId: string) => answerOf(jira, checkJira(ctx.services, orgId, ctx.bodyJson))),
+        route(jira, "GET", "/projects", false, (ctx: RouteContext, orgId: string) => answerOf(jira, jiraProjects(ctx.services, orgId))),
+        route(jira, "GET", "/projects/:key/issue-types", false, (ctx: RouteContext, orgId: string) => answerOf(jira, jiraIssueTypes(ctx.services, orgId, paramOf(ctx, "key")))),
+        route(jira, "POST", "/issues", true, (ctx: RouteContext, orgId: string) => {
+            issue := fileInJira(ctx.services, orgId, ctx.bodyJson)
+            return filed(ctx, jira, orgId, issue, issue.value.text("key"), Json { projectKey: ctx.bodyJson.get("projectKey") })
+        }),
+        route(jira, "POST", "/webhook", true, (ctx: RouteContext, orgId: string) => {
+            mode := ctx.bodyJson.text("mode") != "" ? ctx.bodyJson.text("mode") : "auto"
+            made := setUpJiraWebhook(ctx.services, orgId, mode)
+            if made.problem != "" { return trackerRefusal(jira, made) }
+            var out = Json { webhook: webhookState(ctx.services, jira, made.value.get("row")) }
+            if made.value.text("secret") != "" { out = out.set("secret", made.value.get("secret")) }
+            if made.value.text("reason") != "" { out = out.set("fallbackReason", made.value.get("reason")) }
+            audited(ctx, jira, orgId, "webhook.configure", Json { mode: out.get("webhook").get("mode"), requested: mode })
+            return answer(out)
+        }),
+        route(jira, "DELETE", "/webhook", true, (ctx: RouteContext, orgId: string) => unhooked(ctx, jira, orgId, removeJiraWebhook(ctx.services, orgId))),
+        route(linear, "PUT", "", true, (ctx: RouteContext, orgId: string) => {
+            saved := connectLinear(ctx.services, orgId, ctx.principal.userId, ctx.bodyJson)
+            if saved.problem == "" { audited(ctx, linear, orgId, "configure", Json { keyChanged: ctx.bodyJson.get("apiKey").exists(), defaultTeamId: saved.value.get("defaultTeamId"), acknowledgeOnDone: saved.value.get("acknowledgeOnDone") }) }
+            return answerOf(linear, saved)
+        }),
+        route(linear, "DELETE", "", true, (ctx: RouteContext, orgId: string) => disconnected(ctx, linear, orgId, disconnectLinear(ctx.services, orgId))),
+        route(linear, "POST", "/verify", true, (ctx: RouteContext, orgId: string) => answerOf(linear, checkLinear(ctx.services, orgId, ctx.bodyJson.text("apiKey")))),
+        route(linear, "GET", "/teams", false, (ctx: RouteContext, orgId: string) => answerOf(linear, linearTeams(ctx.services, orgId))),
+        route(linear, "POST", "/issues", true, (ctx: RouteContext, orgId: string) => {
+            issue := fileInLinear(ctx.services, orgId, ctx.bodyJson)
+            return filed(ctx, linear, orgId, issue, issue.value.text("identifier"), Json { teamId: ctx.bodyJson.get("teamId") })
+        }),
+        route(linear, "POST", "/webhook/url", true, (ctx: RouteContext, orgId: string) => {
+            promised := promiseLinearUrl(ctx.services, orgId)
+            return promised.problem != "" ? trackerRefusal(linear, promised) : answer(Json { url: promised.value })
+        }),
+        route(linear, "POST", "/webhook", true, (ctx: RouteContext, orgId: string) => {
+            made := setUpLinearWebhook(ctx.services, orgId, ctx.bodyJson.text("mode"), ctx.bodyJson.text("signingSecret"))
+            if made.problem != "" { return trackerRefusal(linear, made) }
+            state := webhookState(ctx.services, linear, made.value)
+            audited(ctx, linear, orgId, "webhook.configure", Json { mode: state.get("mode") })
+            return answer(Json { webhook: state })
+        }),
+        route(linear, "DELETE", "/webhook", true, (ctx: RouteContext, orgId: string) => unhooked(ctx, linear, orgId, removeLinearWebhook(ctx.services, orgId)))
+    ] { routes.push(r) }
+    return routes
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { generateKey, hmacSha256, jwtSignHs256 } from "std/crypto"
+    import { get as envGet, set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { openSql, sqlExec } from "std/sql"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { wave6_git_hostingDomain } from "./domains/wave6_git_hosting"
+    import { rowsOrLog } from "./found"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { findingFingerprint } from "./issue_filing"
+    import { claimLinks, syncDueIssues } from "./issue_status"
+    import { ApiRouter, makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { ApiServices, Domain } from "./types"
+
+    // Christmas Day 2025, 10:00.
+    const START = 1766656800
+    // 512 bits, made for this test and used nowhere else.
+    const APP_KEY = "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCAUAwggE8AgEAAkEA5RQn7arD4FWPg8/qUrF4ZtfylnQBxl/mNKPOH8SMlgY07VVSgZvG38aVVsMxEJWtfstxqbQ6+l2FMUgZibH9QwIDAQABAkBZdpozYOX3hiKyxS/LlMCjVYHJjUumKAy1ESXuVSncapm4HQar/PSLwjayvn7DhJoruyYFXjmgJHtcw1o1gygJAiEA/w7OIUP9rDYOs7ps4zz6MnaoK1epIpti41dEAvIVLisCIQDl7Mig6NfWEjK5Hg7dE8XAtqMYObSljXuiiMlPl0D5SQIhALOTevHU6v+at9M2yH9daVKqVFDf0Ud6W69wu4PPabYtAiEAydnxXIpuCeqaCzhfNikIoCH21uq6M+kc1Fkf2rbf/LkCIQDnYiQXlDAMhGJst9zwsygQWSKpDBIvHzeahPYeoHv29A==\n-----END PRIVATE KEY-----"
+
+    struct World {
+        services: ApiServices
+        router: ApiRouter
+        clock: number[]
+        // What the trackers answer, by "METHOD address", and what they were sent.
+        says: Dict<Json>
+        asked: Json[]
+    }
+
+    func world() World {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        clock := [START]
+        says := dict<Json>()
+        var asked: Json[] = []
+        services := ApiServices {
+            db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: generateKey(), nowSec: () => clock[0],
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                asked.push(req)
+                return says.getOr(req.text("method") + " " + req.text("url"), Json { status: 0, error: "nobody is there" })
+            } } }
+        }
+        addUser(services, "u", "u@app.test", "U")
+        for org in ["o", "p"] {
+            addOrganization(services, org, org, 0)
+            addMember(services, org, "u", "owner")
+        }
+        w := World { services, router: makeApiRouter([Domain { name: "trackers", routes: trackerRoutes() }, wave6_git_hostingDomain()], services), clock, says, asked }
+        run(w, "INSERT INTO event_subscriptions (id, organization_id, name, destination_kind, url, min_severity, encrypted_secret, secret_iv) VALUES ('s', 'o', 'Hook', 'webhook', 'https://8.8.8.8/in', 'info', 'x', 'x')")
+        run(w, "INSERT INTO cost_anomalies (id, organization_id, day, dimension, dimension_key, currency, actual_amount_cents, baseline_amount_cents, threshold_amount_cents) VALUES ('an', 'o', '2025-12-20', 'service', 'ec2', 'USD', 9, 1, 2)")
+        says.put("POST https://api.github.com/app/installations/7/access_tokens", reply(201, Json { token: "t", expires_at: "2099-01-01T00:00:00Z" }))
+        return w
+    }
+
+    func run(w: World, sql: string) void { assertEq(match sqlExec(w.services.db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+    func rowOf(w: World, sql: string) Json { return jsonValue(rowsOrLog(w.services.db, "test", sql, [])).at(0) }
+
+    func count(w: World, table: string) number { return rowOf(w, "SELECT COUNT(*) AS n FROM " + table).num("n") }
+
+    func reply(status: number, body: Json) Json { return Json { status, body: body.encode() } }
+
+    func call(w: World, method: string, path: string, body: Json) HttpReply {
+        token := jwtSignHs256(Json { sub: "u", email: "u@app.test", exp: w.clock[0] + 600 }, "s", Json {})
+        return w.router.handle(makeHttpRequest(method, "https://app.test/api/org/o/" + path, Json { authorization: "Bearer " + token, "content-type": "application/json" }, body.present() ? body.encode() : ""))
+    }
+
+    func jsonOf(r: HttpReply) Json {
+        assertEq(r.status() + (r.status() == 200 ? "" : r.bodyText()), "200")
+        return readJson(r.bodyText())
+    }
+
+    func deliver(w: World, address: string, header: string, signature: string, body: string) number {
+        return w.router.handle(makeHttpRequest("POST", address, Json { "content-type": "application/json", "x-github-event": "issues" }.set(header, jsonValue(signature)), body)).status()
+    }
+
+    func nothing() Json { return jsonValue(null) }
+
+    const SITE = "https://acme.atlassian.net"
+
+    func connectedJira(w: World) void {
+        w.says.put("POST " + SITE + "/rest/webhooks/1.0/webhook", reply(201, Json { self: SITE + "/rest/webhooks/1.0/webhook/72" }))
+        _on := jsonOf(call(w, "PUT", "jira", Json { siteUrl: "acme.atlassian.net/jira/x", accountEmail: "a@acme.test", apiToken: "jira-token", acknowledgeOnDone: true }))
+    }
+
+    func jiraIssue(status: string, key: string, updated: string) Json {
+        return Json { id: "10412", key: "OPS-1", fields: Json { status: Json { name: status, statusCategory: Json { key } }, assignee: Json { displayName: "Ada" }, updated } }
+    }
+
+    func eventsOf(w: World) Json { return jsonValue(rowsOrLog(w.services.db, "test", "SELECT payload FROM event_deliveries ORDER BY created_at, id", [])) }
+
+    [test]
+    func jira_tells_of_a_finished_issue() {
+        w := world()
+        connectedJira(w)
+        made := jsonOf(call(w, "POST", "jira/webhook", Json {}))
+        address := made.get("webhook").text("url")
+        assertContains(address, "https://app.test/api/issue-webhooks/jira/")
+        assertEq(made.get("webhook").text("mode") + made.text("secret"), "registered")
+        sent := readJson(w.asked[w.asked.length - 1].text("body"))
+        secret := sent.text("secret")
+        assertEq(sent.text("url"), address)
+        // What is stored opens nothing by itself.
+        kept := rowOf(w, "SELECT * FROM jira_integrations").encode()
+        assert(!testPattern(secret, "", kept) && !testPattern("jira-token", "", kept))
+
+        w.says.put("POST " + SITE + "/rest/api/3/issue", reply(201, Json { id: "10412", key: "OPS-1" }))
+        filing := Json { projectKey: "OPS", issueTypeId: "1", summary: "Spike", description: "a\nb\n\n```sh\nls\n```", labels: ["cost spike"], sourceKind: "cost_anomaly", sourceId: "an" }
+        link := jsonOf(call(w, "POST", "jira/issues", filing)).get("link")
+        assertEq(link.text("issueKey") + " " + link.text("issueUrl") + " " + link.get("status").kind(), "OPS-1 " + SITE + "/browse/OPS-1 null")
+        fields := readJson(w.asked[w.asked.length - 1].text("body")).get("fields")
+        assertEq(fields.get("labels").encode(), "[\"cost-spike\"]")
+        assertEq(fields.get("description").rows("content")[1].text("type"), "codeBlock")
+
+        tell := (issue: Json, key: string) => {
+            body := Json { webhookEvent: "jira:issue_updated", issue }.encode()
+            return deliver(w, address, "x-hub-signature", "sha256=" + hmacSha256(body, key), body)
+        }
+        started := jiraIssue("Doing", "indeterminate", "2025-12-25T09:00:00.000+0000")
+        assertEq(tell(started, "wrong"), 401)
+        assertEq(rowOf(w, "SELECT webhook_last_delivery_at AS a FROM jira_integrations").text("a"), "")
+        assertEq(tell(started, secret), 202)
+        // The first status learned is not a change.
+        assertEq(count(w, "event_deliveries"), 0)
+        done := jiraIssue("Done", "done", "2025-12-25T09:30:00.000+0000")
+        assertEq(tell(done, secret), 202)
+        assertEq(tell(done, secret), 202)
+        // Delivered late: what is stored is newer.
+        assertEq(tell(started, secret), 202)
+        shown := jsonOf(call(w, "GET", "jira/links?sourceKind=cost_anomaly&sourceId=x&sourceId=an", nothing())).at(0)
+        assertEq(shown.text("status") + shown.text("statusCategory") + shown.text("assignee") + shown.text("issueUpdatedAt"), "DonedoneAda2025-12-25T09:30:00.000Z")
+        assertEq(count(w, "event_deliveries"), 1)
+        assertContains(eventsOf(w).at(0).encode(), "OPS-1 moved to Done in Jira")
+        anomaly := rowOf(w, "SELECT explanation, acknowledged_at, annotation_id FROM cost_anomalies")
+        assertEq(anomaly.text("explanation"), "Resolved in Jira as OPS-1 (Done).")
+        note := rowOf(w, "SELECT id, start_date, text FROM cost_annotations")
+        assertEq(note.text("id") + note.text("start_date"), anomaly.text("annotation_id") + "2025-12-20")
+        assertEq(count(w, "cost_annotations"), 1)
+
+        assertEq(deliver(w, "https://app.test/api/issue-webhooks/jira/short", "x-hub-signature", "", "{}"), 404)
+        assertEq(deliver(w, "https://app.test/api/issue-webhooks/jira/aaaaaaaaaaaaaaaaaaaaaaaaa", "x-hub-signature", "", "{}"), 404)
+        // A Jira address is not a Linear one.
+        assertEq(deliver(w, "https://app.test/api/issue-webhooks/linear/" + split(address, "/")[6], "x-hub-signature", "", "{}"), 404)
+    }
+
+    [test]
+    func a_person_who_explained_the_anomaly_keeps_their_words() {
+        w := world()
+        connectedJira(w)
+        run(w, "UPDATE cost_anomalies SET explanation = 'mine', acknowledged_at = '2025-12-24T00:00:00.000Z'")
+        run(w, "INSERT INTO jira_issue_links (id, organization_id, source_kind, source_id, issue_key, issue_url, status, status_category, created_at) VALUES ('l', 'o', 'cost_anomaly', 'an', 'OPS-1', 'u', 'Doing', 'in_progress', '2025-12-24T00:00:00.000Z')")
+        w.says.put("POST " + SITE + "/rest/api/3/issue/bulkfetch", reply(200, Json { issues: [jiraIssue("Done", "done", "2025-12-25T09:30:00.000+0000")] }))
+        assertEq(jsonOf(call(w, "POST", "jira/links/refresh", nothing())).encode(), "{\"checked\":1,\"changed\":1}")
+        assertEq(rowOf(w, "SELECT explanation AS e FROM cost_anomalies").text("e") + count(w, "cost_annotations"), "mine0")
+        assertEq(rowOf(w, "SELECT issue_id AS i FROM jira_issue_links").text("i"), "10412")
+        assertEq(count(w, "event_deliveries"), 1)
+        // Nothing moved since.
+        assertEq(jsonOf(call(w, "POST", "jira/links/refresh", nothing())).encode(), "{\"checked\":1,\"changed\":0}")
+        w.says.put("POST " + SITE + "/rest/api/3/issue/bulkfetch", reply(401, Json {}))
+        refused := call(w, "POST", "jira/links/refresh", nothing())
+        assertEq(refused.status(), 502)
+        assertContains(refused.bodyText(), "rejected the credentials (401)")
+    }
+
+    [test]
+    func jira_lets_only_administrators_add_a_webhook() {
+        w := world()
+        assertEq(call(w, "DELETE", "jira", nothing()).status(), 404)
+        assertEq(call(w, "GET", "jira/projects", nothing()).status(), 400)
+        assertEq(call(w, "PUT", "jira", Json { siteUrl: "https://evil.test", accountEmail: "a@acme.test", apiToken: "t" }).status(), 400)
+        connectedJira(w)
+        w.says.put("POST " + SITE + "/rest/webhooks/1.0/webhook", reply(403, Json {}))
+        made := jsonOf(call(w, "POST", "jira/webhook", Json {}))
+        assertEq(made.get("webhook").text("mode"), "manual")
+        assertContains(made.text("fallbackReason"), "Ask a Jira admin")
+        body := "{}"
+        assertEq(deliver(w, made.get("webhook").text("url"), "x-hub-signature", "sha256=" + hmacSha256(body, made.text("secret")), body), 202)
+        // Settings can change without the token being typed again.
+        again := jsonOf(call(w, "PUT", "jira", Json { siteUrl: SITE, accountEmail: "new@acme.test" }))
+        assertEq(again.text("tokenHint") + again.flag("acknowledgeOnDone") + again.get("webhook").text("mode"), "…okentruemanual")
+        assertEq(jsonOf(call(w, "DELETE", "jira/webhook", nothing())).encode(), "{\"ok\":true}")
+        assertEq(call(w, "DELETE", "jira/webhook", nothing()).status(), 404)
+        assertEq(deliver(w, made.get("webhook").text("url"), "x-hub-signature", "sha256=" + hmacSha256(body, made.text("secret")), body), 404)
+        assertEq(jsonOf(call(w, "DELETE", "jira", nothing())).encode(), "{\"ok\":true}")
+        assertEq(count(w, "jira_integrations"), 0)
+    }
+
+    const LINEAR = "POST https://api.linear.app/graphql"
+
+    [test]
+    func linear_is_asked_when_it_leaves_the_state_out() {
+        w := world()
+        _on := jsonOf(call(w, "PUT", "linear", Json { apiKey: "lin_key" }))
+        url := jsonOf(call(w, "POST", "linear/webhook/url", nothing())).text("url")
+        assertEq(jsonOf(call(w, "POST", "linear/webhook/url", nothing())).text("url"), url)
+        // Promised, but nobody can use it before the secret is known.
+        assertEq(deliver(w, url, "linear-signature", "", "{}"), 404)
+        kept := jsonOf(call(w, "POST", "linear/webhook", Json { mode: "manual", signingSecret: "shh" }))
+        assertEq(kept.get("webhook").text("url") + kept.get("webhook").text("mode"), url + "manual")
+        run(w, "INSERT INTO linear_issue_links (id, organization_id, source_kind, source_id, issue_identifier, issue_url, issue_id, status, status_category, created_at) VALUES ('l', 'o', 'orphan', 'x', 'ENG-1', 'u', 'uuid-1', 'Todo', 'todo', '2025-12-24T00:00:00.000Z'), ('other', 'p', 'orphan', 'x', 'ENG-1', 'u', 'uuid-1', 'Todo', 'todo', '2025-12-24T00:00:00.000Z')")
+        tell := (data: Json, action: string, at: number) => {
+            body := Json { "type": "Issue", action, data, webhookTimestamp: at }.encode()
+            return deliver(w, url, "linear-signature", hmacSha256(body, "shh"), body)
+        }
+        // It has moved to another team, and is known by its id.
+        moved := Json { id: "uuid-1", identifier: "OPS-9", updatedAt: "2025-12-25T09:00:00.000Z" }
+        assertEq(tell(moved, "update", START * 1000 - 60001), 401)
+        w.says.put(LINEAR, reply(500, Json {}))
+        // A tracker that errs for one issue is not told apart from a missing one.
+        assertEq(tell(moved, "update", START * 1000), 202)
+        w.says.put(LINEAR, Json { status: 0, error: "timed out" })
+        assertEq(tell(moved, "update", START * 1000), 500)
+        w.says.put(LINEAR, reply(200, Json { data: Json { issue: moved.set("state", Json { name: "Duplicate", "type": "duplicate" }) } }))
+        assertEq(tell(moved, "update", START * 1000), 202)
+        assertEq(rowOf(w, "SELECT status, status_category FROM linear_issue_links WHERE id = 'l'").encode(), "{\"status\":\"Duplicate\",\"status_category\":\"canceled\"}")
+        // Another organization's link to an issue of the same name is not ours.
+        assertEq(rowOf(w, "SELECT status AS s FROM linear_issue_links WHERE id = 'other'").text("s"), "Todo")
+        assertEq(w.asked[0].get("headers").text("authorization"), "lin_key")
+        w.clock[0] = w.clock[0] + 10
+        assertEq(tell(moved, "remove", w.clock[0] * 1000), 202)
+        assertEq(rowOf(w, "SELECT status AS s FROM linear_issue_links WHERE id = 'l'").text("s"), "Deleted")
+        assertEq(count(w, "event_deliveries"), 2)
+    }
+
+    func githubLink(w: World, id: string, sourceId: string, number: number, state: string) void {
+        run(w, "INSERT INTO github_issue_links (id, organization_id, source_kind, source_id, fingerprint, installation_id, repo, issue_number, issue_url, state, status, status_category, created_at) VALUES ('" + id + "', 'o', 'cost_anomaly', '" + sourceId + "', '" + findingFingerprint("o", "cost_anomaly", sourceId) + "', 7, 'acme/app', " + number + ", 'u', '" + state + "', 'Open', 'todo', '2025-12-24T00:00:00.000Z')")
+    }
+
+    func githubSays(state: string, number: number, updated: string) Json { return Json { number, state, state_reason: state == "closed" ? "completed" : null, assignees: [], updated_at: updated, html_url: "u" } }
+
+    // The app's settings, put back afterwards for the other tests.
+    func asGithubApp(work: async () => void) void {
+        names := ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_WEBHOOK_SECRET"]
+        var before: string[] = []
+        for i, name := range names {
+            before.push(envGet(name))
+            envSet(name, ["1", APP_KEY, "app-secret"][i])
+        }
+        work()
+        for i, name := range names { envSet(name, before[i]) }
+    }
+
+    const ISSUES = "https://api.github.com/repos/acme/app/issues/"
+
+    [test]
+    func github_issues_open_and_close_their_links() {
+        asGithubApp(() => {
+            w := world()
+            run(w, "INSERT INTO github_issue_settings (organization_id, resolve_action, acknowledge_on_done) VALUES ('o', 'close', TRUE)")
+            githubLink(w, "l", "an", 1, "open")
+            tell := (action: string, issue: Json, more: Json) => {
+                body := Json { action, installation: Json { id: 7 }, repository: Json { full_name: "acme/app" }, issue }.merge(more).encode()
+                return deliver(w, "https://app.test/api/issue-webhooks/github", "x-hub-signature-256", "sha256=" + hmacSha256(body, "app-secret"), body)
+            }
+            assertEq(deliver(w, "https://app.test/api/issue-webhooks/github", "x-hub-signature-256", "sha256=00", "{}"), 401)
+            assertEq(tell("closed", githubSays("closed", 1, "2025-12-25T09:00:00Z"), Json {}), 202)
+            state := (id: string) => rowOf(w, "SELECT state FROM github_issue_links WHERE id = '" + id + "'").text("state")
+            assertEq(state("l"), "closed")
+            assertEq(rowOf(w, "SELECT explanation AS e FROM cost_anomalies").text("e"), "Resolved in GitHub as acme/app#1 (Closed).")
+            // Filed again meanwhile: the old issue coming back leaves the new link the open one.
+            githubLink(w, "l2", "an", 2, "open")
+            assertEq(tell("reopened", githubSays("open", 1, "2025-12-25T09:10:00Z"), Json {}), 202)
+            assertEq(state("l") + rowOf(w, "SELECT status AS s FROM github_issue_links WHERE id = 'l'").text("s"), "closedOpen")
+            run(w, "DELETE FROM github_issue_links WHERE id = 'l2'")
+            assertEq(tell("reopened", githubSays("open", 1, "2025-12-25T09:20:00Z"), Json {}), 202)
+            assertEq(state("l"), "open")
+            assertEq(tell("transferred", githubSays("open", 1, "2025-12-25T09:30:00Z"), Json { changes: Json { new_issue: Json { number: 5, html_url: "https://n" }, new_repository: Json { full_name: "acme/new" } } }), 202)
+            assertEq(rowOf(w, "SELECT repo, issue_number, issue_url, status_synced_at FROM github_issue_links").encode(), "{\"repo\":\"acme/new\",\"issue_number\":5,\"issue_url\":\"https://n\",\"status_synced_at\":null}")
+        })
+    }
+
+    [test]
+    func a_finished_jira_issue_settles_the_github_one() {
+        asGithubApp(() => {
+            w := world()
+            connectedJira(w)
+            run(w, "INSERT INTO github_issue_settings (organization_id, resolve_action) VALUES ('o', 'close')")
+            githubLink(w, "l", "an", 1, "open")
+            run(w, "INSERT INTO jira_issue_links (id, organization_id, source_kind, source_id, issue_key, issue_url, status, status_category, created_at) VALUES ('j', 'o', 'cost_anomaly', 'an', 'OPS-1', 'u', 'Doing', 'in_progress', '2025-12-24T00:00:00.000Z')")
+            w.says.put("POST " + SITE + "/rest/api/3/issue/bulkfetch", reply(200, Json { issues: [jiraIssue("Done", "done", "2025-12-25T09:30:00.000+0000")] }))
+            w.says.put("POST " + ISSUES + "1/comments", reply(201, Json {}))
+            w.says.put("PATCH " + ISSUES + "1", reply(200, Json {}))
+            _read := jsonOf(call(w, "POST", "jira/links/refresh", nothing()))
+            link := rowOf(w, "SELECT state, resolved_at FROM github_issue_links")
+            assertEq(link.text("state") + (link.text("resolved_at") != ""), "closedtrue")
+            var comment = ""
+            for a in w.asked { if a.text("url") == ISSUES + "1/comments" { comment = readJson(a.text("body")).text("body") } }
+            assertEq(comment, "Infrawrench no longer sees this finding: Resolved in Jira as OPS-1 (Done). Closing.")
+        })
+    }
+
+    [test]
+    func the_poll_reads_what_is_due_once() {
+        asGithubApp(() => {
+            w := world()
+            connectedJira(w)
+            row := (id: string, category: string, created: string, looked: string) => run(w, "INSERT INTO jira_issue_links (id, organization_id, source_kind, source_id, issue_key, issue_url, status_category, created_at, status_synced_at) VALUES ('" + id + "', 'o', 'orphan', '" + id + "', 'K-" + id + "', 'u', " + category + ", '" + created + "T00:00:00.000Z', " + looked + ")")
+            row("never", "NULL", "2025-12-24", "NULL")
+            row("open", "'todo'", "2025-12-24", "'2025-12-25T09:29:00.000Z'")
+            row("justnow", "'todo'", "2025-12-24", "'2025-12-25T09:31:00.000Z'")
+            row("done", "'done'", "2025-12-24", "'2025-12-24T10:01:00.000Z'")
+            row("longdone", "'canceled'", "2025-12-24", "'2025-12-24T09:59:00.000Z'")
+            row("old", "NULL", "2024-12-20", "NULL")
+            githubLink(w, "g", "gone", 3, "open")
+            githubLink(w, "h", "other", 4, "open")
+            w.says.put("GET " + ISSUES + "3", reply(410, Json {}))
+            w.says.put("GET " + ISSUES + "4", reply(200, githubSays("open", 4, "2025-12-25T09:00:00Z")))
+            w.says.put("POST " + SITE + "/rest/api/3/issue/bulkfetch", reply(503, Json {}))
+            passed := syncDueIssues(w.services)
+            // Jira being away does not keep GitHub from being read.
+            assertEq(passed.failedOrgs + " " + passed.checked + " " + passed.changed, "1 2 2")
+            assertEq(rowOf(w, "SELECT state, status FROM github_issue_links WHERE id = 'g'").encode(), "{\"state\":\"closed\",\"status\":\"Deleted\"}")
+            var refs: string[] = []
+            for a in w.asked { if a.text("url") == SITE + "/rest/api/3/issue/bulkfetch" { refs.push(readJson(a.text("body")).get("issueIdsOrKeys").encode()) } }
+            assertEq(jsonValue(refs).encode(), "[\"[\\\"K-never\\\",\\\"K-longdone\\\",\\\"K-open\\\"]\"]")
+            // Taken, so another server finds nothing until half an hour has gone by.
+            assertEq(claimLinks(w.services, "jira_issue_links", 200).length, 0)
+            w.clock[0] = w.clock[0] + 1801
+            assertEq(claimLinks(w.services, "jira_issue_links", 1).length, 1)
+            assertEq(claimLinks(w.services, "jira_issue_links", 200).length, 3)
+        })
+    }
+}

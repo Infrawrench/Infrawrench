@@ -1,0 +1,15 @@
+import { ChatConversationRow } from "@infrawrench/ship-ui-core/models"
+
+export struct ChatState {
+    sessions: ChatConversationRow[] = []
+    orgId: string = ""
+    revision: number = -1
+    listVersion: number = 0
+    loading: bool = false
+    failed: bool = false
+    refresh: bool = false
+    busy: bool = false
+    model: string = ""
+    archiveId: string = ""
+    fromList: bool = false
+}

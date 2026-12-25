@@ -1,0 +1,326 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { floor, max, min, round, pow, finite, parseNumber } from "std/math"
+import { now, sleep, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { circleV2, downloadExport, isPermissionStatus } from "./api"
+import { parseCsv } from "./csv"
+
+export func maxExportDays() number {
+    return 31
+}
+
+export func maxExportHistoryDays() number {
+    return 360
+}
+
+func dayMs() number {
+    return 86400000
+}
+
+func creditColumns() Json[] {
+    return [
+        Json { column: "COMPUTE_CREDITS", service: "Compute" },
+        Json { column: "DLC_CREDITS", service: "Docker Layer Caching" },
+        Json { column: "STORAGE_CREDITS", service: "Storage" },
+        Json { column: "NETWORK_CREDITS", service: "Network" },
+        Json { column: "IPRANGES_CREDITS", service: "IP Ranges" },
+        Json { column: "LEASE_CREDITS", service: "Leases" },
+        Json { column: "LEASE_OVERAGE_CREDITS", service: "Lease Overage" },
+        Json { column: "USER_CREDITS", service: "Users" }
+    ]
+}
+
+func roundTo(n: number, digits: number) number {
+    factor := pow(10, digits)
+    return round(n * factor) / factor
+}
+
+func parseNumOrZero(raw: string) number {
+    if raw == "" { return 0 }
+    n := parseNumber(raw)
+    return finite(n) ? n : 0
+}
+
+func isoDate(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+export func rowDate(row: Json) string {
+    var raw = row.text("JOB_RUN_DATE")
+    if raw == "" { raw = row.text("JOB_RUN_STARTED_AT") }
+    if raw == "" { raw = row.text("PIPELINE_CREATED_AT") }
+    if len(raw) < 10 { return "" }
+    dateStr := substring(raw, 0, 10)
+    return testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", dateStr) ? dateStr : ""
+}
+
+export func aggregateCredits(rows: Json[]) Json[] {
+    cells := dict<Json>()
+    cols := creditColumns()
+    for row in rows {
+        dateStr := rowDate(row)
+        if dateStr == "" { continue }
+        project := row.text("PROJECT_NAME")
+        resourceClass := row.text("RESOURCE_CLASS")
+        executor := row.text("EXECUTOR")
+        var itemised = 0
+        for col in cols {
+            credits := parseNumOrZero(row.text(col.text("column")))
+            itemised = itemised + credits
+            if credits > 0 {
+                service := col.text("service")
+                key := dateStr + "\u0000" + service + "\u0000" + project + "\u0000" + resourceClass + "\u0000" + executor
+                if cells.has(key) {
+                    prev := cells.getOr(key, Json {})
+                    cells.put(key, prev.set("credits", jsonValue(prev.num("credits") + credits)))
+                } else {
+                    cells.put(key, Json {
+                        date: dateStr,
+                        service,
+                        project,
+                        resourceClass,
+                        executor,
+                        credits
+                    })
+                }
+            }
+        }
+        total := parseNumOrZero(row.text("TOTAL_CREDITS"))
+        extra := total - itemised
+        if extra > 0.000001 {
+            service := "Other"
+            key := dateStr + "\u0000" + service + "\u0000" + project + "\u0000" + resourceClass + "\u0000" + executor
+            if cells.has(key) {
+                prev := cells.getOr(key, Json {})
+                cells.put(key, prev.set("credits", jsonValue(prev.num("credits") + extra)))
+            } else {
+                cells.put(key, Json {
+                    date: dateStr,
+                    service,
+                    project,
+                    resourceClass,
+                    executor,
+                    credits: extra
+                })
+            }
+        }
+    }
+    return cells.values()
+}
+
+export func priceCells(cells: Json[], rates: Json, fromDate: string, toDate: string) Json[] {
+    pricePerCredit := rates.num("pricePerCredit")
+    includedCredits := rates.num("includedCredits")
+
+    perDay := dict<number>()
+    for c in cells {
+        d := c.text("date")
+        perDay.put(d, perDay.getOr(d, 0) + c.num("credits"))
+    }
+
+    byMonth := dict<string[]>()
+    sortedDays := sorted(perDay.keys(), compareText)
+    for d in sortedDays {
+        m := len(d) >= 7 ? substring(d, 0, 7) : d
+        byMonth.append(m, d)
+    }
+
+    billableShare := dict<number>()
+    for m in byMonth.keys() {
+        days := byMonth.getOr(m, [])
+        var cumulative = 0
+        for d in days {
+            credits := perDay.getOr(d, 0)
+            before := max(0, cumulative - includedCredits)
+            cumulative = cumulative + credits
+            billable := max(0, cumulative - includedCredits) - before
+            billableShare.put(d, credits > 0 ? billable / credits : 0)
+        }
+    }
+
+    var out: Json[] = []
+    for c in cells {
+        d := c.text("date")
+        if d < fromDate || d > toDate { continue }
+        var tags = Json {}
+        var hasTags = false
+        if c.text("project") != "" {
+            tags = tags.set("project", jsonValue(c.text("project")))
+            hasTags = true
+        }
+        if c.text("resourceClass") != "" {
+            tags = tags.set("resource_class", jsonValue(c.text("resourceClass")))
+            hasTags = true
+        }
+        if c.text("executor") != "" {
+            tags = tags.set("executor", jsonValue(c.text("executor")))
+            hasTags = true
+        }
+        credits := c.num("credits")
+        share := billableShare.getOr(d, 0)
+        var row = Json {
+            date: d,
+            service: c.text("service"),
+            currency: "USD",
+            amount: roundTo(credits * share * pricePerCredit, 6),
+            usageAmount: roundTo(credits, 4),
+            usageUnit: "Credits"
+        }
+        if hasTags {
+            row = row.set("tags", tags)
+        }
+        out.push(row)
+    }
+    return out
+}
+
+export func exportWindow(dateRange: Json, rates: Json, nowMs: number) Json {
+    earliest := isoMillis(isoDate(nowMs - maxExportHistoryDays() * dayMs()) + "T00:00:00Z")
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    monthStart := (len(fromDate) >= 7 ? substring(fromDate, 0, 7) : fromDate) + "-01"
+    fromEff := rates.num("includedCredits") > 0 ? monthStart : fromDate
+    var startMs = max(isoMillis(fromEff + "T00:00:00Z"), earliest)
+    var endMs = min(isoMillis(toDate + "T00:00:00Z") + dayMs(), nowMs)
+    if endMs - startMs > maxExportDays() * dayMs() {
+        startMs = endMs - maxExportDays() * dayMs()
+    }
+    endMs = floor(endMs / 60000) * 60000
+    if !finite(startMs) || !finite(endMs) || endMs <= startMs {
+        return jsonValue(null)
+    }
+    return Json {
+        startMs,
+        endMs,
+        start: isoFromMillis(startMs),
+        end: isoFromMillis(endMs)
+    }
+}
+
+func rateLimitedMsg(what: string) string {
+    return "CircleCI rate-limited the usage export (" + what + "). It allows about 10 exports an hour per organization; collection retries later."
+}
+
+export func runUsageExport(
+    token: string,
+    httpService: HttpHostServices,
+    orgId: string,
+    startIso: string,
+    endIso: string,
+    opts: Json
+) Json {
+    var delays: number[] = [5000, 10000, 20000, 30000, 60000, 120000, 240000]
+    if opts.kind() == "object" && opts.get("pollDelaysMs").kind() == "array" {
+        delays = []
+        for d in opts.rows("pollDelaysMs") {
+            delays.push(d.asNum())
+        }
+    }
+    maxWait := opts.kind() == "object" && opts.get("maxWaitMs").kind() == "number" ? opts.num("maxWaitMs") : 20 * 60000
+    base := "/organizations/" + pathEncode(orgId) + "/usage_export_job"
+
+    startRes := circleV2(token, httpService, "POST", base, Json {}, Json { start: startIso, end: endIso })
+    if !startRes.flag("ok") {
+        status := startRes.num("status")
+        if status == 429 {
+            return Json { ok: false, status: 429, error: rateLimitedMsg("too many exports started") }
+        }
+        return Json { ok: false, status, error: startRes.text("error") }
+    }
+
+    var job = startRes.get("body")
+    var waited = 0
+    var attempt = 0
+    for job.text("state") != "completed" {
+        if job.text("state") == "failed" {
+            reason := job.text("error_reason")
+            suffix := reason != "" ? ": " + reason : ""
+            return Json { ok: false, status: 0, error: "CircleCI usage export failed" + suffix }
+        }
+        if waited >= maxWait {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "CircleCI's usage export did not finish in time. Collection retries later; large organizations can take several minutes per month of usage."
+            }
+        }
+        idx := delays.length > 0 ? min(attempt, delays.length - 1) : -1
+        delay := idx >= 0 ? delays[idx] : 60000
+        if delay > 0 {
+            sleep(delay)
+        }
+        waited = waited + delay
+        attempt = attempt + 1
+        pollRes := circleV2(
+            token,
+            httpService,
+            "GET",
+            base + "/" + pathEncode(job.text("usage_export_job_id")),
+            Json {},
+            jsonValue(null)
+        )
+        if !pollRes.flag("ok") {
+            if pollRes.num("status") != 429 {
+                return Json { ok: false, status: pollRes.num("status"), error: pollRes.text("error") }
+            }
+            if waited >= maxWait {
+                return Json { ok: false, status: 429, error: rateLimitedMsg("too many status checks") }
+            }
+        } else {
+            job = pollRes.get("body")
+        }
+    }
+
+    checked := requireListPage(job, "CircleCI", base, "download_urls")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error") }
+    }
+
+    var rows: Json[] = []
+    for urlVal in checked.rows("items") {
+        dlRes := downloadExport(httpService, urlVal.asText())
+        if !dlRes.flag("ok") {
+            return Json { ok: false, status: dlRes.num("status"), error: dlRes.text("error") }
+        }
+        parsed := parseCsv(dlRes.text("body"))
+        for r in parsed {
+            rows.push(r)
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func fetchCircleCostData(
+    token: string,
+    httpService: HttpHostServices,
+    orgId: string,
+    rates: Json,
+    dateRange: Json,
+    opts: Json
+) Json {
+    nowMs := opts.kind() == "object" && opts.get("nowMs").kind() == "number" ? opts.num("nowMs") : now()
+    win := exportWindow(dateRange, rates, nowMs)
+    if !win.present() {
+        return Json { ok: true, rows: [] }
+    }
+    expRes := runUsageExport(token, httpService, orgId, win.text("start"), win.text("end"), opts)
+    if !expRes.flag("ok") {
+        if isPermissionStatus(expRes.num("status")) {
+            return Json {
+                ok: false,
+                status: expRes.num("status"),
+                isSetupError: true,
+                error: "CircleCI refused the usage export for this organization. Exports need a personal token whose user can see the organization's plan usage, normally an organization admin."
+            }
+        }
+        return Json { ok: false, status: expRes.num("status"), error: expRes.text("error") }
+    }
+    cells := aggregateCredits(expRes.rows("rows"))
+    priced := priceCells(cells, rates, dateRange.text("fromDate"), dateRange.text("toDate"))
+    return Json { ok: true, rows: priced }
+}

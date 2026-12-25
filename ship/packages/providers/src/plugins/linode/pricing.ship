@@ -1,0 +1,170 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { finite, max, min } from "std/math"
+import { linodeGetAll } from "./api"
+
+export func hoursPerMonth() number {
+    return 730
+}
+
+export func catalogTtlMs() number {
+    return 6 * 60 * 60 * 1000
+}
+
+func finiteNum(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return jsonValue(val.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func regionalPrice(item: Json, region: string) Json {
+    if !item.present() || item.kind() != "object" {
+        return Json { hourly: null, monthly: null }
+    }
+    var src = item.get("price")
+    if region != "" {
+        for rp in item.rows("region_prices") {
+            if rp.text("id") == region {
+                src = rp
+                break
+            }
+        }
+    }
+    if !src.present() || src.kind() != "object" {
+        return Json { hourly: null, monthly: null }
+    }
+    return Json {
+        hourly: finiteNum(src.get("hourly")),
+        monthly: finiteNum(src.get("monthly"))
+    }
+}
+
+export func monthlyOf(p: Json) Json {
+    m := p.get("monthly")
+    if m.kind() == "number" && finite(m.asNum()) {
+        return jsonValue(m.asNum())
+    }
+    h := p.get("hourly")
+    if h.kind() == "number" && finite(h.asNum()) {
+        return jsonValue(h.asNum() * hoursPerMonth())
+    }
+    return jsonValue(null)
+}
+
+export func accrue(p: Json, hours: number) Json {
+    h := p.get("hourly")
+    if h.kind() != "number" || !finite(h.asNum()) {
+        return jsonValue(null)
+    }
+    raw := h.asNum() * max(0, hours)
+    m := p.get("monthly")
+    if m.kind() == "number" && finite(m.asNum()) {
+        return jsonValue(min(raw, m.asNum()))
+    }
+    return jsonValue(raw)
+}
+
+export func findLinodeType(catalog: Json, id: string) Json {
+    if id == "" || catalog.kind() != "object" { return jsonValue(null) }
+    for t in catalog.rows("linodeTypes") {
+        if t.text("id") == id { return t }
+    }
+    return jsonValue(null)
+}
+
+export func backupsPrice(linodeType: Json, region: string) Json {
+    if !linodeType.present() || linodeType.kind() != "object" {
+        return Json { hourly: null, monthly: null }
+    }
+    addons := linodeType.get("addons")
+    if addons.kind() != "object" {
+        return Json { hourly: null, monthly: null }
+    }
+    backups := addons.get("backups")
+    if backups.kind() != "object" {
+        return Json { hourly: null, monthly: null }
+    }
+    return regionalPrice(backups, region)
+}
+
+export func simpleType(list: Json[], id: string) Json {
+    for t in list {
+        if t.text("id") == id { return t }
+    }
+    return jsonValue(null)
+}
+
+export func databasePrice(catalog: Json, typeId: string, engine: string, clusterSize: number) Json {
+    if catalog.kind() != "object" { return Json { hourly: null, monthly: null } }
+    var dbType = jsonValue(null)
+    for d in catalog.rows("databaseTypes") {
+        if d.text("id") == typeId {
+            dbType = d
+            break
+        }
+    }
+    if !dbType.present() { return Json { hourly: null, monthly: null } }
+    engines := dbType.get("engines")
+    if engines.kind() != "object" { return Json { hourly: null, monthly: null } }
+    key := (engine == "postgresql" || engine == "postgres") ? "postgresql" : "mysql"
+    for row in engines.rows(key) {
+        qty := row.get("quantity").kind() == "number" ? row.num("quantity") : 1
+        if qty == clusterSize {
+            p := row.get("price")
+            if p.kind() == "object" {
+                return Json {
+                    hourly: finiteNum(p.get("hourly")),
+                    monthly: finiteNum(p.get("monthly"))
+                }
+            }
+        }
+    }
+    return Json { hourly: null, monthly: null }
+}
+
+export func planCategory(cls: string) string {
+    if cls == "nanode" || cls == "standard" { return "Shared CPU" }
+    if cls == "dedicated" { return "Dedicated CPU" }
+    if cls == "premium" { return "Premium CPU" }
+    if cls == "highmem" { return "High Memory" }
+    if cls == "gpu" { return "GPU" }
+    if cls == "accelerated" { return "Accelerated" }
+    return "Other"
+}
+
+export func loadPriceCatalog(cfg: Json, http: HttpHostServices) Json {
+    paths := [
+        Json { key: "linodeTypes", path: "/linode/types" },
+        Json { key: "volumeTypes", path: "/volumes/types" },
+        Json { key: "nodeBalancerTypes", path: "/nodebalancers/types" },
+        Json { key: "lkeTypes", path: "/lke/types" },
+        Json { key: "objectStorageTypes", path: "/object-storage/types" },
+        Json { key: "transferPrices", path: "/network-transfer/prices" },
+        Json { key: "reservedIpTypes", path: "/networking/reserved/ips/types" },
+        Json { key: "databaseTypes", path: "/databases/types" }
+    ]
+    var complete = true
+    var catalog = Json {
+        linodeTypes: [],
+        volumeTypes: [],
+        nodeBalancerTypes: [],
+        lkeTypes: [],
+        objectStorageTypes: [],
+        transferPrices: [],
+        reservedIpTypes: [],
+        databaseTypes: []
+    }
+    for spec in paths {
+        res := linodeGetAll(cfg, http, spec.text("path"), "data", Json {}, Json {}, false)
+        if res.flag("ok") {
+            catalog = catalog.set(spec.text("key"), jsonValue(res.rows("items")))
+        } else {
+            if res.flag("incompleteList") {
+                return res
+            }
+            complete = false
+        }
+    }
+    return Json { ok: true, complete, catalog }
+}

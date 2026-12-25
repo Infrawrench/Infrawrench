@@ -1,0 +1,21 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://status.snowflake.com"
+
+export func mapSnowflakeComponent(name: string) Json {
+    feature := trim(name)
+    if feature == "" || testPattern("^(AWS|Azure|GCP)\\b", "", feature) {
+        return jsonValue(null)
+    }
+    if feature == "Virtual Warehouses" || feature == "Organization and Account Management" {
+        return Json { services: [feature], providerWide: true }
+    }
+    return Json { services: [feature] }
+}
+
+export func parseSnowflakeStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, STATUS_PAGE_URL, mapSnowflakeComponent)
+}

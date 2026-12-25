@@ -1,0 +1,83 @@
+import { dateOptions } from "../graph/fields"
+import { indexBy, jsonValue } from "std/json"
+import { measures, sourceLabels, actionLabels } from "./labels"
+
+export func usesDates(source: Json) bool {
+    kind := source.text("kind")
+    return kind != "budget" && (kind != "commitments" || source.text("measure") == "savings")
+}
+
+export func aggregate(source: Json) bool {
+    measure := source.text("measure")
+    return source.text("kind") == "cost_report" && (measure == "cost" || measure == "usage" || measure == "business_metric")
+}
+
+export func risingIsGood(source: Json) bool {
+    if source.text("kind") == "budget" { return source.text("measure") == "remaining" }
+    if source.text("kind") == "cost_report" { return source.text("measure") == "business_metric" }
+    return true
+}
+
+export func sourceError(c: Json) Json {
+    source := c.get("source")
+    kind := source.text("kind")
+    if kind == "cost_report" {
+        if source.text("aggregation") == "daily_average" && !aggregate(source) { return jsonValue("A daily average only applies to spend, usage and business metric values.") }
+        if source.text("usageUnit") != "" && source.text("measure") != "usage" { return jsonValue("A usage unit only applies to the usage measure.") }
+    }
+    if c.get("dateRange").present() && !usesDates(source) {
+        if kind == "budget" { return jsonValue("A budget KPI follows the budget's own period, so it takes no date range.") }
+        return jsonValue("Commitment coverage and utilization are measured over their own trailing window, so they take no date range.")
+    }
+    return jsonValue(null)
+}
+
+func initial(kind: string) Json {
+    if kind == "cost_report" { return Json { kind, reportId: "", measure: "cost", aggregation: "sum" } }
+    if kind == "budget" { return Json { kind, budgetId: "", measure: "actual" } }
+    if kind == "commitments" { return Json { kind, measure: "coverage" } }
+    return Json { kind }
+}
+
+func updateSource(source: Json, key: string, value: string) Json {
+    kind := source.text("kind")
+    if key == "source" { return initial(value) }
+    if key == "eventKind" && kind == "realized_savings" {
+        return actionLabels().get(value).exists() ? source.set(key,value) : source.dropKey(key)
+    }
+    if key == "budgetId" && kind == "budget" { return source.set(key,value) }
+    if key == "measure" && kind != "realized_savings" {
+        fallback := initial(kind).text("measure")
+        return source.set(key,measures(kind).get(value).exists() ? value : fallback)
+    }
+    if kind != "cost_report" { return source }
+    if key == "usageUnit" { return value == "" ? source.dropKey(key) : source.set(key,value) }
+    if key == "reportId" { return source.set(key,value) }
+    if key == "aggregation" { return source.set(key,value == "daily_average" ? "daily_average" : "sum") }
+    return source
+}
+
+export func applyChange(raw: Json, change: Json) Json {
+    var c = raw.present() ? raw : Json { version: 1, source: initial("cost_report"), comparePreviousPeriod: true }
+    if !change.present() { return c }
+    key := change.text("key")
+    value := change.text("value")
+    if key == "source" {
+        if !sourceLabels().get(value).exists() { return Json { "error": "Select a KPI source." } }
+        c = c.dropKey("upIsGood")
+    } else if key == "dateRange" {
+        preset := indexBy(dateOptions(),"value").get(value)
+        c = preset.present() ? c.set("dateRange",Json { kind: "relative", preset: value }) : c.dropKey("dateRange")
+    } else if key == "upIsGood" {
+        c = value == "" ? c.dropKey(key) : c.set(key,value == "good")
+    } else if key == "comparePreviousPeriod" {
+        c = c.set(key,value == "true")
+    }
+    var source = updateSource(c.get("source"),key,value)
+    if !usesDates(source) { c = c.dropKey("dateRange") }
+    if source.text("kind") == "cost_report" {
+        if !aggregate(source) { source = source.set("aggregation","sum") }
+        if source.text("measure") != "usage" { source = source.dropKey("usageUnit") }
+    }
+    return c.set("source",source)
+}

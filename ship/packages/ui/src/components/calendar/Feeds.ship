@@ -1,0 +1,121 @@
+import { jsonField, jsonSubArray, jsonStrings, jsonArrayItems } from "std/json"
+import { trim } from "std/str"
+import { copyText } from "std/app"
+import { hasChoice, toggleChoice } from "../services/form"
+import { saveFeed, kindButton } from "./model"
+
+export func FeedList(org: string, token: string, instance: string, options: string[], feeds: string, write: bool, reload: () => void) {
+    var scope = ""
+    var name = ""
+    var kinds = "[]"
+    var minted = ""
+    var remove = ""
+    var notify = ""
+    var issue = ""
+    var busy = false
+    var expanded = false
+    var pending = false
+    if instance != scope {
+        scope = instance
+        name = ""
+        kinds = "[]"
+        minted = ""
+        issue = ""
+        notify = ""
+        remove = ""
+        expanded = false
+        pending = false
+        busy = false
+    }
+    if pending && write && !busy {
+        pending = false
+        busy = true
+        issue = ""
+        notify = ""
+        minted = ""
+        id := remove
+        title := name
+        chosen := kinds
+        spawn (() => {
+            response := saveFeed(org,token,id,title,chosen)
+            if instance != scope { return }
+            busy = false
+            issue = jsonField(response,"error")
+            if issue == "" {
+                if id == "" {
+                    minted = jsonField(response,"url")
+                    name = ""
+                    kinds = "[]"
+                }
+                reload()
+            }
+        })()
+    }
+    live := jsonSubArray(feeds,"live")
+    revoked := jsonStrings(jsonField(feeds,"revoked"))
+    selected := jsonArrayItems(kinds)
+    return (
+        <div class="flex flex-col gap-5 shrink-0">
+            <span class="max-w-2xl text-sm text-on-surface-muted whitespace-normal">Paste a subscription URL into Google Calendar, Outlook or your phone; it updates about hourly. Anyone with the URL can read this calendar (names and times only), so keep it private like a password.</span>
+            {minted != "" ? (
+                <div class="flex flex-col rounded-xl border border-accent/40 bg-accent/5 p-4">
+                    <span class="mb-2 text-sm font-medium text-on-surface">{"Copy this now. It won't be shown again"}</span>
+                    <input ariaLabel="Private feed URL" id="calendar-url" class="w-full rounded bg-surface-overlay px-2 py-1.5 font-mono text-xs text-on-surface-secondary" readOnly value={minted} />
+                    <div class="mt-2 flex gap-3">
+                        <button class="text-xs text-on-surface-tertiary underline hover:text-on-surface" onClick={() => { minted = ""; notify = "" }}>Done</button>
+                        <button class="text-xs text-on-surface-tertiary underline hover:text-on-surface" onClick={() => { notify = copyText(minted) ? "Copied" : "Copy failed" }}>{notify == "" ? "Copy URL" : notify}</button>
+                    </div>
+                </div>
+            ) : null}
+            {issue != "" ? (<span role="alert" class="text-xs text-danger">{issue}</span>) : null}
+            {write ? (
+                <div class="flex flex-col gap-3 rounded-xl border border-border p-4">
+                    <div class="flex flex-col gap-1 text-xs text-on-surface-tertiary">
+                        <span>Name</span>
+                        <input ariaLabel="Name" id="calendar-name" maxLength={80} placeholder="Platform team calendar"
+                            class="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-sm text-on-surface"
+                            disabled={busy} value={name} onInput={(value: string) => { name = value }} />
+                    </div>
+                    <div class="flex flex-col">
+                        <span class="text-xs text-on-surface-tertiary">Include (none selected means everything, including kinds added later)</span>
+                        <div class="flex flex-wrap gap-1.5 text-xs">
+                            {options.map((kind) => (
+                                <button ariaPressed={hasChoice(selected,jsonField(kind,"id"))} class={kindButton(hasChoice(selected,jsonField(kind,"id")))}
+                                    disabled={busy} onClick={() => { kinds = toggleChoice(selected,jsonField(kind,"id")) }}>{jsonField(kind,"label")}</button>
+                            ))}
+                        </div>
+                    </div>
+                    <div class="flex">
+                        <button class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent disabled:opacity-50" disabled={busy || trim(name) == ""}
+                            onClick={() => { remove = ""; pending = true }}>Create subscription</button>
+                    </div>
+                </div>
+            ) : null}
+            {feeds == "" ? (<span role="status" class="text-sm text-on-surface-faint">Loading subscriptions…</span>) : null}
+            {feeds != "" && live.length == 0 ? (<span class="text-sm text-on-surface-faint">No subscriptions yet.</span>) : null}
+            {live.length > 0 ? (
+                <div class="flex flex-col gap-2">
+                    {live.map((row) => (
+                        <div class="flex flex-wrap items-center gap-3 rounded-xl border border-border p-3">
+                            <span class="text-base font-medium text-on-surface">{jsonField(row,"name")}</span>
+                            <span class="text-xs text-on-surface-tertiary">{jsonField(row,"kinds")}</span>
+                            <span class="text-xs text-on-surface-faint">{jsonField(row,"last")}</span>
+                            <div class="flex-1" />
+                            {write ? (<button class="text-xs text-danger underline disabled:opacity-50" disabled={busy}
+                                onClick={() => { remove = jsonField(row,"id"); pending = true }}>Revoke</button>) : null}
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            {revoked.length > 0 ? (
+                <div class="flex flex-col text-xs text-on-surface-tertiary">
+                    <button class="flex items-center gap-1 self-start" ariaExpanded={expanded} onClick={() => { expanded = !expanded }}>
+                        <icon class="size-3" name={expanded ? "chevron-down" : "chevron-right"} />
+                        <span>{"" + revoked.length + " revoked"}</span>
+                    </button>
+                    {expanded ? (<div class="mt-2 flex flex-col gap-1">{revoked.map((text) => (<span>{text}</span>))}</div>) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

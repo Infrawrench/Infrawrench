@@ -1,0 +1,91 @@
+import { abs, min, max, round, ceil, floor, log10, pow, clamp, fixed, finite, parseNumber } from "std/math"
+import { join } from "std/str"
+
+export struct PlotPoint {
+    x: number
+    y: number
+}
+
+export struct Axis {
+    low: number
+    high: number
+    ticks: number[]
+}
+
+export func num(n: number) number {
+    return round(n*100)/100
+}
+
+func coordinate(x: number, y: number) string {
+    return "" + num(x) + " " + num(y)
+}
+
+func slope(a: PlotPoint, b: PlotPoint) number {
+    if b.x == a.x { return 0 }
+    return (b.y-a.y)/(b.x-a.x)
+}
+
+// Limit tangents to the neighbouring slopes. A local maximum or minimum
+// must stay at the sample, including when the series touches zero.
+func tangent(before: number, after: number) number {
+    if before*after <= 0 { return 0 }
+    magnitude := min(abs(before+after)/2,2*min(abs(before),abs(after)))
+    return after < 0 ? -magnitude : magnitude
+}
+
+export func curve(points: PlotPoint[]) string {
+    n := points.length
+    if n == 0 { return "" }
+    var path = ["M" + coordinate(points[0].x,points[0].y)]
+    if n == 1 { return path[0] }
+    var previous = slope(points[0],points[1])
+    var i = 1
+    for i < n {
+        a := points[i-1]
+        b := points[i]
+        current := slope(a,b)
+        var end = (3*current-previous)/2
+        if i+1 < n { end = tangent(current,slope(b,points[i+1])) }
+        if i == 1 { previous = (3*current-end)/2 }
+        dx := (b.x-a.x)/3
+        first := coordinate(a.x+dx,a.y+dx*previous)
+        last := coordinate(b.x-dx,b.y-dx*end)
+        path.push("C" + first + " " + last + " " + coordinate(b.x,b.y))
+        previous = end
+        i = i+1
+    }
+    return join(path,"")
+}
+
+func stepSize(rough: number) number {
+    magnitude := pow(10,floor(log10(rough)))
+    normalized := rough/magnitude
+    for multiple in [1,2,2.5,5,10] {
+        if normalized <= multiple + 0.000000001 { return multiple*magnitude }
+    }
+    return 10*magnitude
+}
+
+func tick(value: number, step: number) number {
+    digits := clamp(1-floor(log10(step)),0,12)
+    return parseNumber(fixed(value,digits))
+}
+
+export func niceAxis(low: number, high: number, target: number) Axis {
+    rawLo := finite(low) ? min(0,low) : 0
+    rawHi := finite(high) ? max(0,high) : 0
+    lo := -rawLo <= (rawHi-rawLo)*0.000000001 ? 0 : rawLo
+    hi := lo == 0 && rawHi == 0 ? 1 : rawHi
+    step := stepSize((hi-lo)/max(1,target-1))
+    if !finite(step) || step <= 0 { return Axis { low: 0, high: 1, ticks: [0,1] } }
+    unit := -lo <= step/2 ? step*0.1 : step
+    bottom := floor(lo/unit)*unit
+    top := ceil(hi/step)*step
+    var ticks: number[] = []
+    var v = ceil(bottom/step)*step
+    for v <= top+step/2 && ticks.length < 1000 {
+        ticks.push(tick(v,step))
+        v = v+step
+    }
+    return Axis { low: tick(bottom,step*0.1), high: tick(top,step), ticks: ticks }
+}

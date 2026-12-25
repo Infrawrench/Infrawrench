@@ -1,0 +1,394 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { anyscaleHost } from "./api"
+
+export func pluginId() string {
+    return "anyscale"
+}
+
+export func consoleUrlClouds() string {
+    return anyscaleHost() + "/clouds"
+}
+
+export func consoleUrlProject(id: string) string {
+    return anyscaleHost() + "/projects/" + encodeUrlComponent(id)
+}
+
+export func consoleUrlWorkspace(id: string) string {
+    return anyscaleHost() + "/workspaces/" + encodeUrlComponent(id)
+}
+
+export func consoleUrlJob(id: string) string {
+    return anyscaleHost() + "/jobs/" + encodeUrlComponent(id)
+}
+
+export func consoleUrlService(id: string) string {
+    return anyscaleHost() + "/services/" + encodeUrlComponent(id)
+}
+
+export func consoleUrlComputeConfig(id: string) string {
+    return anyscaleHost() + "/configurations/cluster-computes/" + encodeUrlComponent(id)
+}
+
+export func consoleUrlHome() string {
+    return anyscaleHost()
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    rawFields: Json,
+    rawOutputs: Json
+) Json {
+    stamp := isoFromMillis(now())
+    var cleanFields = Json {}
+    if rawFields.kind() == "object" {
+        for key in rawFields.keys() {
+            val := rawFields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            cleanFields = cleanFields.set(key, val)
+        }
+    }
+    var resolved = Json {}
+    if rawOutputs.kind() == "object" {
+        for key in rawOutputs.keys() {
+            val := rawOutputs.text(key)
+            if val != "" {
+                resolved = resolved.set(key, jsonValue(val))
+            }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+}
+
+func who(u: Json) string {
+    if u.kind() != "object" { return "" }
+    if u.text("email") != "" { return u.text("email") }
+    if u.text("name") != "" { return u.text("name") }
+    return u.text("username")
+}
+
+export func mapOrganization(accountId: string, info: Json, org: Json, extra: Json) Json {
+    orgId := org.text("id")
+    id := orgId != "" ? orgId : "current"
+    name := org.text("name")
+    displayName := name != "" ? name : "Anyscale organization"
+    fields := Json {
+        name: org.get("name"),
+        organizationId: org.get("id"),
+        permissionLevel: info.get("organization_permission_level"),
+        defaultCloudId: org.get("default_cloud_id"),
+        ssoMode: org.get("sso_mode"),
+        monthToDate: extra.get("monthToDate"),
+        creditBalance: extra.get("creditBalance")
+    }
+    return makeInstance(accountId, "organization", id, displayName, fields, Json { organizationId: orgId })
+}
+
+export func hostingLabel(c: Json) string {
+    return c.flag("is_aioa") ? "Anyscale-hosted" : "Customer cloud"
+}
+
+export func mapCloud(accountId: string, c: Json, runningClusters: Json) Json {
+    id := c.text("id")
+    name := c.text("name")
+    computeStack := c.text("compute_stack") != "" ? c.text("compute_stack") : (c.flag("is_k8s") ? "K8S" : "")
+    fields := Json {
+        name: c.get("name"),
+        cloudId: id,
+        hosting: hostingLabel(c),
+        provider: c.get("provider"),
+        computeStack,
+        region: c.get("region"),
+        state: c.get("state"),
+        isDefault: c.flag("is_default"),
+        runningClusters,
+        creator: who(c.get("creator")),
+        createdAt: c.get("created_at")
+    }
+    return makeInstance(accountId, "cloud", id, name != "" ? name : id, fields, Json {
+        cloudId: id,
+        url: consoleUrlClouds()
+    })
+}
+
+export func mapProject(accountId: string, p: Json, cloudNames: Json) Json {
+    id := p.text("id")
+    name := p.text("name")
+    cloudId := p.text("parent_cloud_id") != "" ? p.text("parent_cloud_id") : p.text("cloud_id")
+    cloudName := cloudId != "" ? cloudNames.text(cloudId) : ""
+    var ownerParts: string[] = []
+    for o in p.rows("owners") {
+        label := who(o)
+        if label != "" { ownerParts.push(label) }
+    }
+    fields := Json {
+        name: p.get("name"),
+        description: p.get("description"),
+        cloudId,
+        cloudName,
+        isDefault: p.flag("is_default"),
+        owners: join(ownerParts, ", "),
+        projectId: id,
+        createdAt: p.get("created_at")
+    }
+    return makeInstance(accountId, "project", id, name != "" ? name : id, fields, Json {
+        projectId: id,
+        url: consoleUrlProject(id)
+    })
+}
+
+export func activityLabel(status: string) string {
+    if status == "ACTIVE_RAY" { return "Active (Ray workload)" }
+    if status == "ACTIVE_COMMAND" { return "Active (command running)" }
+    if status == "ACTIVE_WORKSPACE" { return "Active (editor in use)" }
+    if status == "IDLE" { return "Idle" }
+    if status == "DISABLED" { return "Auto-termination disabled" }
+    if status == "ERROR" { return "Unknown (activity check failed)" }
+    return ""
+}
+
+export func mapWorkspace(accountId: string, w: Json, cluster: Json, projectNames: Json) Json {
+    id := w.text("id")
+    name := w.text("name")
+    hasCluster := cluster.kind() == "object"
+    state := w.text("state") != "" ? w.text("state") : (hasCluster ? cluster.text("state") : "")
+    running := includes(["Running", "Updating"], state)
+    idleTermStatus := hasCluster ? cluster.text("idle_termination_status") : ""
+    idle := running && idleTermStatus == "IDLE"
+
+    projId := w.text("project_id")
+    projName := projId != "" ? projectNames.text(projId) : ""
+    computeConfigId := w.text("compute_config_id") != "" ? w.text("compute_config_id") : (hasCluster ? cluster.get("compute_template").text("id") : "")
+    idleTimeoutVal := hasCluster ? cluster.get("idle_timeout") : jsonValue(null)
+    idleTermMins := idleTimeoutVal.kind() == "number" && idleTimeoutVal.asNum() > 0 ? jsonValue(idleTimeoutVal.asNum()) : jsonValue(null)
+    creator := w.text("creator_email") != "" ? w.text("creator_email") : (hasCluster ? who(cluster.get("creator")) : "")
+    lastStartedAt := w.text("latest_started_at") != "" ? w.text("latest_started_at") : (hasCluster ? cluster.text("latest_started_at") : "")
+
+    fields := Json {
+        name: w.get("name"),
+        state,
+        projectId: w.get("project_id"),
+        projectName: projName,
+        cloudId: w.get("cloud_id"),
+        computeConfigId,
+        activity: running ? activityLabel(idleTermStatus) : "",
+        idle: running ? (idle ? "yes" : "no") : "",
+        idleTerminationMinutes: idleTermMins,
+        idleSince: idle && hasCluster ? cluster.text("idle_timeout_last_activity_at") : "",
+        rayVersion: hasCluster ? cluster.text("ray_version") : "",
+        creator,
+        lastStartedAt,
+        createdAt: w.get("created_at"),
+        workspaceId: id,
+        clusterId: w.get("cluster_id")
+    }
+    return makeInstance(accountId, "workspace", id, name != "" ? name : id, fields, Json {
+        workspaceId: id,
+        url: consoleUrlWorkspace(id)
+    })
+}
+
+export func mapJob(accountId: string, j: Json) Json {
+    id := j.text("id")
+    name := j.text("name")
+    st := j.get("state")
+    cfg := j.get("config")
+    proj := j.get("project")
+    projId := j.text("project_id") != "" ? j.text("project_id") : proj.text("id")
+    maxRetries := cfg.get("max_retries").kind() == "number" ? cfg.get("max_retries") : jsonValue(null)
+    timeoutSeconds := cfg.get("timeout_s").kind() == "number" ? cfg.get("timeout_s") : jsonValue(null)
+    updatedAt := j.text("status_updated_at") != "" ? j.text("status_updated_at") : j.text("updated_at")
+    overviewUrl := j.text("overview_url") != "" ? j.text("overview_url") : consoleUrlJob(id)
+    fields := Json {
+        name: j.get("name"),
+        state: st.get("current_state"),
+        goalState: st.get("goal_state"),
+        lastRunStatus: j.get("last_job_run").get("status"),
+        projectId: projId,
+        projectName: proj.get("name"),
+        cloudId: j.get("cloud_id"),
+        computeConfigId: cfg.get("compute_config_id"),
+        entrypoint: cfg.get("entrypoint"),
+        image: cfg.get("image_uri"),
+        maxRetries,
+        timeoutSeconds,
+        schedule: j.get("schedule").get("name"),
+        jobQueue: j.get("job_queue").get("name"),
+        error: st.get("error"),
+        creator: who(j.get("creator")),
+        createdAt: j.get("created_at"),
+        updatedAt,
+        jobId: id
+    }
+    return makeInstance(accountId, "job", id, name != "" ? name : id, fields, Json {
+        jobId: id,
+        url: overviewUrl
+    })
+}
+
+export func rolloutSummary(s: Json) string {
+    canary := s.get("canary_version")
+    state := s.text("current_state")
+    if canary.kind() == "object" && (state == "ROLLING_OUT" || state == "ROLLING_BACK") {
+        nowWeight := canary.get("current_weight").present() ? canary.num("current_weight") : canary.num("weight")
+        targetWeight := canary.get("target_weight").present() ? canary.num("target_weight") : 100
+        verb := state == "ROLLING_BACK" ? "Rolling back" : "Rolling out"
+        ver := canary.text("version") != "" ? canary.text("version") : "canary"
+        return verb + " " + ver + ": " + nowWeight + "% of traffic, target " + targetWeight + "%"
+    }
+    if state == "TERMINATED" { return "Terminated" }
+    primaryVer := s.get("primary_version").text("version")
+    return primaryVer != "" ? "Serving " + primaryVer : ""
+}
+
+export func mapService(accountId: string, s: Json) Json {
+    id := s.text("id")
+    name := s.text("name")
+    primary := s.get("primary_version")
+    canary := s.get("canary_version")
+    primaryWeight := primary.kind() == "object" ? (primary.get("current_weight").present() ? primary.get("current_weight") : primary.get("weight")) : jsonValue(null)
+    canaryWeight := canary.kind() == "object" ? (canary.get("current_weight").present() ? canary.get("current_weight") : canary.get("weight")) : jsonValue(null)
+    fields := Json {
+        name: s.get("name"),
+        state: s.get("current_state"),
+        goalState: s.get("goal_state"),
+        rollout: rolloutSummary(s),
+        primaryVersion: primary.get("version"),
+        primaryWeight,
+        canaryVersion: canary.get("version"),
+        canaryWeight,
+        autoRollout: s.get("auto_rollout_enabled"),
+        baseUrl: s.get("base_url"),
+        projectId: s.get("project_id"),
+        cloudId: s.get("cloud_id"),
+        computeConfigId: primary.get("compute_config_id"),
+        error: s.get("error_message"),
+        creator: who(s.get("creator")),
+        createdAt: s.get("created_at"),
+        serviceId: id
+    }
+    return makeInstance(accountId, "service", id, name != "" ? name : id, fields, Json {
+        serviceId: id,
+        baseUrl: s.text("base_url"),
+        url: consoleUrlService(id)
+    })
+}
+
+func describeNode(n: Json) string {
+    nodeType := n.text("instance_type") != "" ? n.text("instance_type") : (n.text("name") != "" ? n.text("name") : "auto")
+    hasMin := n.get("min_workers").present()
+    hasMax := n.get("max_workers").present()
+    var bounds = ""
+    if hasMin || hasMax {
+        minStr := hasMin ? n.text("min_workers") : "0"
+        maxStr := hasMax ? n.text("max_workers") : "∞"
+        bounds = " ×" + minStr + "-" + maxStr
+    }
+    spot := n.flag("use_spot") ? " (spot)" : ""
+    return nodeType + bounds + spot
+}
+
+export func mapComputeConfig(accountId: string, c: Json) Json {
+    id := c.text("id")
+    name := c.text("name")
+    cfg := c.get("config")
+    workers := cfg.rows("worker_node_types")
+    var hasMaxWorkers = false
+    var maxWorkers = 0
+    var usesSpot = false
+    var workerDescs: string[] = []
+    for w in workers {
+        if w.get("max_workers").kind() == "number" {
+            hasMaxWorkers = true
+            maxWorkers = maxWorkers + w.num("max_workers")
+        }
+        if w.flag("use_spot") { usesSpot = true }
+        workerDescs.push(describeNode(w))
+    }
+    head := cfg.get("head_node_type")
+    headNodeType := head.text("instance_type") != "" ? head.text("instance_type") : head.text("name")
+    workerNodeTypes := cfg.flag("auto_select_worker_config") ? "Selected automatically" : join(workerDescs, ", ")
+    cloudId := cfg.text("cloud_id") != "" ? cfg.text("cloud_id") : cfg.get("cloud").text("id")
+    idleMin := cfg.get("idle_termination_minutes").kind() == "number" && cfg.num("idle_termination_minutes") > 0 ? cfg.get("idle_termination_minutes") : jsonValue(null)
+    maxUp := cfg.get("maximum_uptime_minutes").kind() == "number" && cfg.num("maximum_uptime_minutes") > 0 ? cfg.get("maximum_uptime_minutes") : jsonValue(null)
+
+    fields := Json {
+        name: c.get("name"),
+        version: c.get("version"),
+        cloudId,
+        region: cfg.get("region"),
+        headNodeType,
+        workerNodeTypes,
+        maxWorkers: hasMaxWorkers ? jsonValue(maxWorkers) : jsonValue(null),
+        usesSpot,
+        idleTerminationMinutes: idleMin,
+        maximumUptimeMinutes: maxUp,
+        creator: who(c.get("creator")),
+        createdAt: c.get("created_at"),
+        computeConfigId: id
+    }
+    return makeInstance(accountId, "compute-config", id, name != "" ? name : id, fields, Json {
+        computeConfigId: id,
+        url: consoleUrlComputeConfig(id)
+    })
+}
+
+export func budgetScope(b: Json) string {
+    cloud := b.get("cloud").text("name") != "" ? b.get("cloud").text("name") : b.text("cloud_id")
+    project := b.get("project").text("name") != "" ? b.get("project").text("name") : b.text("project_id")
+    if cloud != "" && project != "" { return "Project " + project + " in " + cloud }
+    if cloud != "" { return "Cloud " + cloud }
+    return "Whole organization"
+}
+
+export func mapBudget(accountId: string, b: Json) Json {
+    id := b.text("id")
+    name := b.text("name")
+    amountVal := b.get("budget_amount")
+    amount := amountVal.kind() == "number" ? amountVal.asNum() : (amountVal.kind() == "string" ? parseNumber(amountVal.asText()) : 0)
+    usageVal := b.get("curr_instance_usage")
+    hasUsage := usageVal.kind() == "number"
+    var pctVal = jsonValue(null)
+    if hasUsage && finite(amount) && amount > 0 {
+        pctVal = jsonValue(round((usageVal.asNum() / amount) * 1000) / 10)
+    }
+    enabled := b.get("is_enabled").kind() == "boolean" ? b.flag("is_enabled") : true
+    unit := b.text("budget_unit") != "" ? b.text("budget_unit") : "ANYSCALE_CREDITS"
+
+    fields := Json {
+        name: b.get("name"),
+        budgetAmount: b.get("budget_amount"),
+        budgetUnit: unit,
+        evaluationPeriod: b.get("evaluation_period"),
+        scope: budgetScope(b),
+        cloudId: b.get("cloud_id"),
+        projectId: b.get("project_id"),
+        currentUsage: hasUsage ? usageVal : jsonValue(null),
+        percentUsed: pctVal,
+        enabled,
+        lastNotifiedAt: b.get("last_notified_at"),
+        creator: who(b.get("creator")),
+        createdAt: b.get("created_at")
+    }
+    return makeInstance(accountId, "budget", id, name != "" ? name : id, fields, Json {})
+}

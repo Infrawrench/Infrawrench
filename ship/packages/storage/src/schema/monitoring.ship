@@ -1,0 +1,41 @@
+import { defaultNow, primaryKey, references, unique } from "std/orm"
+import { schema } from "std/sqlite"
+import { Account } from "./resources"
+
+[unique("resourceId", "metricLabel")]
+export struct MetricPing {
+    [primaryKey] id: string
+    resourceId: string
+    [references(Account.id, "cascade")] accountId: string
+    pluginId: string
+    resourceTypeId: string
+    resourceDisplayName: string
+    metricLabel: string
+    minValue?: f64
+    maxValue?: f64
+    lastAlertAt?: string
+    lastAlertState?: string
+    [defaultNow] createdAt: string
+}
+
+[unique("resourceId", "ruleId")]
+export struct PostureDismissal {
+    [primaryKey] id: string
+    resourceId: string
+    ruleId: string
+    reason?: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+}
+
+export struct CryptoDismissal {
+    [primaryKey] id: string
+    [unique] assetKey: string
+    reason?: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+}
+
+export func monitoringTables() Json[] {
+    return schema<MetricPing, PostureDismissal, CryptoDismissal>()
+}

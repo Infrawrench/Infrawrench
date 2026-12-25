@@ -1,0 +1,6 @@
+[package]
+name = "@infrawrench/ship-agents"
+version = "0.1.0"
+kind = "lib"
+entry = "src/policy/editor.ship"
+target = "both"

@@ -1,0 +1,1906 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, startsWith, stripPrefix, stripSuffix
+} from "std/str"
+import { min, round, fixed, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes, unique } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import {
+    listerGet, gcpPaginate,
+    makeResourceId, nowIso, lastSegment, isLocationPlaceholder,
+    isApiDisabledRes, isPermissionRefusalRes, isWholeTypeRefusalRes,
+    isRegionRefusalRes, isParentGoneRes, parseNumOr
+} from "./api"
+import { engineInfoFromVersion, cloudSqlTierVcpus, cloudBuildRegions } from "./regions"
+
+func locationOfFullName(fullName: string) string {
+    parts := split(fullName, "/locations/")
+    if parts.length < 2 { return "" }
+    sub := split(parts[1], "/")
+    return sub.length > 0 ? sub[0] : ""
+}
+
+func partAt(s: string, idx: number) string {
+    parts := split(s, "/")
+    return idx >= 0 && idx < parts.length ? parts[idx] : ""
+}
+
+// ---------------------------------------------------------------------------
+// Databases: Cloud SQL, Spanner, Bigtable, Firestore, Memorystore (Redis/Valkey/Memcached), AlloyDB
+// ---------------------------------------------------------------------------
+
+export func cloudSqlMaxConnections(db: Json) Json {
+    flags := db.get("settings").rows("databaseFlags")
+    for flg in flags {
+        if flg.text("name") == "max_connections" {
+            v := parseNumber(flg.text("value"))
+            if finite(v) && v > 0 { return jsonValue(v) }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func listCloudSqlInstances(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloudsql-instance", "https://sqladmin.googleapis.com/v1/projects/" + p + "/instances", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for db in res.rows("items") {
+        var publicIp = ""
+        var privateIp = ""
+        for ip in db.rows("ipAddresses") {
+            t := ip.text("type")
+            if t == "PRIMARY" && publicIp == "" { publicIp = ip.text("ipAddress") }
+            if t == "PRIVATE" && privateIp == "" { privateIp = ip.text("ipAddress") }
+        }
+        dbVer := db.text("databaseVersion")
+        engine := engineInfoFromVersion(dbVer)
+        settings := db.get("settings")
+        tier := settings.text("tier")
+        avail := settings.text("availabilityType")
+        privNet := lastSegment(settings.get("ipConfiguration").text("privateNetwork"))
+        maxConn := cloudSqlMaxConnections(db)
+        name := db.text("name")
+        var fields = Json {
+            name,
+            databaseVersion: dbVer,
+            region: db.text("region"),
+            tier,
+            state: db.text("state"),
+            availabilityType: avail,
+            billableVcpus: cloudSqlTierVcpus(tier) * (avail == "REGIONAL" ? 2 : 1),
+            publicIpAddress: publicIp,
+            privateIpAddress: privateIp,
+            privateNetwork: privNet
+        }
+        if maxConn.kind() == "number" { fields = fields.set("maxConnections", maxConn) }
+        out.push(Json {
+            id: makeResourceId(accountId, "cloudsql-instance", name),
+            pluginId: "gcp",
+            resourceTypeId: "cloudsql-instance",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json {
+                connectionName: db.text("connectionName"),
+                ipAddress: publicIp,
+                username: engine.text("username"),
+                port: engine.text("port")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSpannerInstances(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "spanner-instance", "https://spanner.googleapis.com/v1/projects/" + p + "/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.rows("items") {
+        name := lastSegment(inst.text("name"))
+        disp := inst.text("displayName") != "" ? inst.text("displayName") : name
+        out.push(Json {
+            id: makeResourceId(accountId, "spanner-instance", name),
+            pluginId: "gcp",
+            resourceTypeId: "spanner-instance",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                name,
+                displayName: inst.text("displayName"),
+                config: lastSegment(inst.text("config")),
+                nodeCount: inst.get("nodeCount").kind() == "number" ? inst.num("nodeCount") : 0,
+                processingUnits: inst.get("processingUnits").kind() == "number" ? inst.num("processingUnits") : 0,
+                state: inst.text("state")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listSpannerInstanceIds(ctx: Json, httpService: HttpHostServices, accountId: string, typeId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, typeId, "https://spanner.googleapis.com/v1/projects/" + p + "/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var ids: string[] = []
+    for inst in res.rows("items") {
+        n := lastSegment(inst.text("name"))
+        if n != "" { ids.push(n) }
+    }
+    return Json { ok: true, ids }
+}
+
+export func listSpannerDatabases(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    idRes := listSpannerInstanceIds(ctx, httpService, accountId, "spanner-database", p)
+    if !idRes.flag("ok") { return idRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for instance in idRes.rows("ids") {
+        inst := instance.asText()
+        dRes := gcpPaginate(ctx, httpService, accountId, "spanner-database", "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + inst + "/databases", "databases", Json {})
+        if !dRes.flag("ok") {
+            if isParentGoneRes(dRes) { continue }
+            if isPermissionRefusalRes(dRes) {
+                if !isApiDisabledRes(dRes) && !refusal.present() { refusal = dRes }
+                if isWholeTypeRefusalRes(dRes) { denied = true }
+                if !reportUnreadListPart(Json { parentResourceIds: [makeResourceId(accountId, "spanner-instance", inst)] }) { return dRes }
+                continue
+            }
+            return dRes
+        }
+        answered = true
+        for db in dRes.rows("items") {
+            name := lastSegment(db.text("name"))
+            enc := db.get("encryptionConfig").text("kmsKeyName")
+            extId := inst + "/" + name
+            out.push(Json {
+                id: makeResourceId(accountId, "spanner-database", extId),
+                pluginId: "gcp",
+                resourceTypeId: "spanner-database",
+                accountId,
+                displayName: name,
+                parentResourceId: makeResourceId(accountId, "spanner-instance", inst),
+                fields: Json {
+                    name,
+                    instance: inst,
+                    state: db.text("state"),
+                    dialect: db.text("databaseDialect") != "" ? db.text("databaseDialect") : "GOOGLE_STANDARD_SQL",
+                    versionRetentionPeriod: db.text("versionRetentionPeriod"),
+                    earliestVersionTime: db.text("earliestVersionTime"),
+                    createTime: db.text("createTime"),
+                    enableDropProtection: db.flag("enableDropProtection"),
+                    encryptionConfig: enc,
+                    defaultLeader: db.text("defaultLeader")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: db.text("createTime") != "" ? db.text("createTime") : tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSpannerBackups(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    idRes := listSpannerInstanceIds(ctx, httpService, accountId, "spanner-backup", p)
+    if !idRes.flag("ok") { return idRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for instance in idRes.rows("ids") {
+        inst := instance.asText()
+        bRes := gcpPaginate(ctx, httpService, accountId, "spanner-backup", "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + inst + "/backups", "backups", Json {})
+        if !bRes.flag("ok") {
+            if isParentGoneRes(bRes) { continue }
+            if isPermissionRefusalRes(bRes) {
+                if !isApiDisabledRes(bRes) && !refusal.present() { refusal = bRes }
+                if isWholeTypeRefusalRes(bRes) { denied = true }
+                if !reportUnreadListPart(Json { parentResourceIds: [makeResourceId(accountId, "spanner-instance", inst)] }) { return bRes }
+                continue
+            }
+            return bRes
+        }
+        answered = true
+        for b in bRes.rows("items") {
+            name := lastSegment(b.text("name"))
+            database := lastSegment(b.text("database"))
+            var scheds: string[] = []
+            for s in b.rows("backupSchedules") {
+                seg := lastSegment(s.asText())
+                if seg != "" { scheds.push(seg) }
+            }
+            extId := inst + "/" + name
+            out.push(Json {
+                id: makeResourceId(accountId, "spanner-backup", extId),
+                pluginId: "gcp",
+                resourceTypeId: "spanner-backup",
+                accountId,
+                displayName: name,
+                parentResourceId: makeResourceId(accountId, "spanner-instance", inst),
+                fields: Json {
+                    name,
+                    instance: inst,
+                    database,
+                    state: b.text("state"),
+                    sizeBytes: b.text("sizeBytes") != "" ? b.text("sizeBytes") : "0",
+                    createTime: b.text("createTime"),
+                    expireTime: b.text("expireTime"),
+                    versionTime: b.text("versionTime"),
+                    backupSchedules: join(scheds, ", ")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: b.text("createTime") != "" ? b.text("createTime") : tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBigtableInstances(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := listerGet(ctx, httpService, accountId, "bigtable-instance", "https://bigtableadmin.googleapis.com/v2/projects/" + p + "/instances")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.get("data").rows("instances") {
+        name := lastSegment(inst.text("name"))
+        disp := inst.text("displayName") != "" ? inst.text("displayName") : name
+        out.push(Json {
+            id: makeResourceId(accountId, "bigtable-instance", name),
+            pluginId: "gcp",
+            resourceTypeId: "bigtable-instance",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                name,
+                displayName: inst.text("displayName"),
+                "type": inst.text("type"),
+                state: inst.text("state")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listFirestoreDatabases(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := listerGet(ctx, httpService, accountId, "firestore-database", "https://firestore.googleapis.com/v1/projects/" + p + "/databases")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for db in res.get("data").rows("databases") {
+        name := lastSegment(db.text("name"))
+        disp := name == "(default)" ? p + " (default)" : name
+        out.push(Json {
+            id: makeResourceId(accountId, "firestore-database", p + "/" + name),
+            pluginId: "gcp",
+            resourceTypeId: "firestore-database",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                name,
+                locationId: db.text("locationId"),
+                "type": db.text("type"),
+                databaseEdition: db.text("databaseEdition") != "" ? db.text("databaseEdition") : "STANDARD",
+                concurrencyMode: db.text("concurrencyMode"),
+                state: db.text("state")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: db.text("createTime") != "" ? db.text("createTime") : tsNow,
+            updatedAt: db.text("updateTime") != "" ? db.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listMemorystoreRedis(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "memorystore-redis", "https://redis.googleapis.com/v1/projects/" + p + "/locations/-/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.rows("items") {
+        if isLocationPlaceholder(inst) { continue }
+        fullName := inst.text("name")
+        name := lastSegment(fullName)
+        region := partAt(fullName, 3)
+        port := inst.text("port") != "" ? inst.text("port") : "6379"
+        out.push(Json {
+            id: makeResourceId(accountId, "memorystore-redis", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "memorystore-redis",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                tier: inst.text("tier"),
+                memorySizeGb: inst.get("memorySizeGb").kind() == "number" ? inst.num("memorySizeGb") : 0,
+                redisVersion: inst.text("redisVersion"),
+                state: inst.text("state"),
+                authorizedNetwork: lastSegment(inst.text("authorizedNetwork"))
+            },
+            resolvedOutputs: Json { host: inst.text("host"), port },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: inst.text("createTime") != "" ? inst.text("createTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func valkeyEndpoints(inst: Json) Json {
+    var conns: Json[] = []
+    for ep in inst.rows("endpoints") {
+        for c in ep.rows("connections") {
+            auto := c.get("pscAutoConnection").kind() == "object" ? c.get("pscAutoConnection") : c.get("pscConnection")
+            if auto.kind() == "object" { conns.push(auto) }
+        }
+    }
+    for auto in inst.rows("pscAutoConnections") { conns.push(auto) }
+    var primary = Json {}
+    var reader = Json {}
+    for c in conns {
+        ct := c.text("connectionType")
+        if ct == "CONNECTION_TYPE_DISCOVERY" && primary.keys().length == 0 { primary = c }
+    }
+    if primary.keys().length == 0 {
+        for c in conns {
+            if c.text("connectionType") == "CONNECTION_TYPE_PRIMARY" { primary = c; break }
+        }
+    }
+    for c in conns {
+        if c.text("connectionType") == "CONNECTION_TYPE_READER" { reader = c; break }
+    }
+    disc := inst.rows("discoveryEndpoints")
+    legacy := disc.length > 0 ? disc[0] : Json {}
+    host := primary.text("ipAddress") != "" ? primary.text("ipAddress") : legacy.text("address")
+    port := primary.text("port") != "" ? primary.text("port") : (legacy.text("port") != "" ? legacy.text("port") : (host != "" ? "6379" : ""))
+    netRaw := primary.text("network") != "" ? primary.text("network") : (conns.length > 0 && conns[0].text("network") != "" ? conns[0].text("network") : legacy.text("network"))
+    return Json { host, port, readerHost: reader.text("ipAddress"), network: lastSegment(netRaw) }
+}
+
+export func listMemorystoreValkey(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "memorystore-valkey", "https://memorystore.googleapis.com/v1/projects/" + p + "/locations/-/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.rows("items") {
+        fullName := inst.text("name")
+        name := lastSegment(fullName)
+        region := partAt(fullName, 3)
+        ep := valkeyEndpoints(inst)
+        host := ep.text("host")
+        port := ep.text("port")
+        scheme := inst.text("transitEncryptionMode") == "SERVER_AUTHENTICATION" ? "rediss" : "redis"
+        out.push(Json {
+            id: makeResourceId(accountId, "memorystore-valkey", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "memorystore-valkey",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                mode: inst.text("mode"),
+                nodeType: inst.text("nodeType"),
+                engineVersion: inst.text("engineVersion"),
+                shardCount: inst.get("shardCount").kind() == "number" ? inst.num("shardCount") : 0,
+                replicaCount: inst.get("replicaCount").kind() == "number" ? inst.num("replicaCount") : 0,
+                deletionProtectionEnabled: inst.flag("deletionProtectionEnabled"),
+                state: inst.text("state"),
+                authorizationMode: inst.text("authorizationMode"),
+                transitEncryptionMode: inst.text("transitEncryptionMode"),
+                persistenceMode: inst.get("persistenceConfig").text("mode"),
+                network: ep.text("network")
+            },
+            resolvedOutputs: Json {
+                host,
+                port,
+                readerHost: ep.text("readerHost"),
+                valkeyUrl: host != "" ? scheme + "://" + host + ":" + port : ""
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: inst.text("createTime") != "" ? inst.text("createTime") : tsNow,
+            updatedAt: inst.text("updateTime") != "" ? inst.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listAlloyDbClusters(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "alloydb-cluster", "https://alloydb.googleapis.com/v1/projects/" + p + "/locations/-/clusters", "clusters", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for c in res.rows("items") {
+        fullName := c.text("name")
+        name := lastSegment(fullName)
+        disp := c.text("displayName") != "" ? c.text("displayName") : name
+        out.push(Json {
+            id: makeResourceId(accountId, "alloydb-cluster", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "alloydb-cluster",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                name,
+                location: partAt(fullName, 3),
+                databaseVersion: c.text("databaseVersion"),
+                state: c.text("state"),
+                clusterType: c.text("clusterType")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: c.text("createTime") != "" ? c.text("createTime") : tsNow,
+            updatedAt: c.text("updateTime") != "" ? c.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listAlloyDbInstances(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    cRes := gcpPaginate(ctx, httpService, accountId, "alloydb-instance", "https://alloydb.googleapis.com/v1/projects/" + p + "/locations/-/clusters", "clusters", Json {})
+    if !cRes.flag("ok") { return cRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for c in cRes.rows("items") {
+        parentFull := c.text("name")
+        iRes := gcpPaginate(ctx, httpService, accountId, "alloydb-instance", "https://alloydb.googleapis.com/v1/" + parentFull + "/instances", "instances", Json {})
+        if !iRes.flag("ok") {
+            if isParentGoneRes(iRes) { continue }
+            if isPermissionRefusalRes(iRes) {
+                if !isApiDisabledRes(iRes) && !refusal.present() { refusal = iRes }
+                if isWholeTypeRefusalRes(iRes) { denied = true }
+                if !reportUnreadListPart(Json { parentResourceIds: [makeResourceId(accountId, "alloydb-cluster", parentFull)] }) { return iRes }
+                continue
+            }
+            return iRes
+        }
+        answered = true
+        for inst in iRes.rows("items") {
+            fullName := inst.text("name")
+            name := lastSegment(fullName)
+            ipAddr := inst.text("ipAddress")
+            mc := inst.get("machineConfig")
+            out.push(Json {
+                id: makeResourceId(accountId, "alloydb-instance", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "alloydb-instance",
+                accountId,
+                parentResourceId: makeResourceId(accountId, "alloydb-cluster", parentFull),
+                displayName: name,
+                fields: Json {
+                    name,
+                    instanceType: inst.text("instanceType"),
+                    state: inst.text("state"),
+                    cpuCount: mc.get("cpuCount").kind() == "number" ? mc.num("cpuCount") : 0,
+                    ipAddress: ipAddr,
+                    availabilityType: inst.text("availabilityType"),
+                    cluster: lastSegment(parentFull)
+                },
+                resolvedOutputs: Json { ipAddress: ipAddr },
+                secretStates: [],
+                externalId: fullName,
+                createdAt: inst.text("createTime") != "" ? inst.text("createTime") : tsNow,
+                updatedAt: inst.text("updateTime") != "" ? inst.text("updateTime") : tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listMemorystoreMemcached(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "memorystore-memcached", "https://memcache.googleapis.com/v1/projects/" + p + "/locations/-/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.rows("items") {
+        fullName := inst.text("name")
+        name := lastSegment(fullName)
+        nc := inst.get("nodeConfig")
+        de := inst.get("discoveryEndpoint")
+        addr := de.text("address")
+        endpoint := addr != "" ? addr + ":" + de.text("port") : ""
+        out.push(Json {
+            id: makeResourceId(accountId, "memorystore-memcached", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "memorystore-memcached",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: locationOfFullName(fullName),
+                state: inst.text("state"),
+                nodeCount: inst.get("nodeCount").kind() == "number" ? inst.num("nodeCount") : 0,
+                cpuCount: nc.get("cpuCount").kind() == "number" ? nc.num("cpuCount") : 0,
+                memorySizeMb: nc.get("memorySizeMb").kind() == "number" ? nc.num("memorySizeMb") : 0,
+                memcacheVersion: inst.text("memcacheVersion"),
+                discoveryEndpoint: endpoint,
+                authorizedNetwork: lastSegment(inst.text("authorizedNetwork"))
+            },
+            resolvedOutputs: Json { discoveryEndpoint: endpoint },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: inst.text("createTime") != "" ? inst.text("createTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Storage: GCS Buckets, Artifact Registry, Filestore
+// ---------------------------------------------------------------------------
+
+export func listGcsBuckets(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "gcs-bucket", "https://storage.googleapis.com/storage/v1/b", "items", Json { project: p })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for b in res.rows("items") {
+        name := b.text("name")
+        out.push(Json {
+            id: makeResourceId(accountId, "gcs-bucket", name),
+            pluginId: "gcp",
+            resourceTypeId: "gcs-bucket",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: b.text("location"),
+                storageClass: b.text("storageClass"),
+                publicAccessPrevention: b.get("iamConfiguration").text("publicAccessPrevention"),
+                versioning: b.get("versioning").flag("enabled")
+            },
+            resolvedOutputs: Json { endpoint: "https://storage.googleapis.com/" + name },
+            secretStates: [],
+            externalId: name,
+            createdAt: b.text("timeCreated") != "" ? b.text("timeCreated") : tsNow,
+            updatedAt: b.text("updated") != "" ? b.text("updated") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listArtifactRegistryRepos(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    locRes := gcpPaginate(ctx, httpService, accountId, "artifact-registry-repo", "https://artifactregistry.googleapis.com/v1/projects/" + p + "/locations", "locations", Json {})
+    if !locRes.flag("ok") { return locRes }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for loc in locRes.rows("items") {
+        locId := loc.text("locationId")
+        if locId == "" { continue }
+        rRes := gcpPaginate(ctx, httpService, accountId, "artifact-registry-repo", "https://artifactregistry.googleapis.com/v1/projects/" + p + "/locations/" + locId + "/repositories", "repositories", Json {})
+        if !rRes.flag("ok") { return rRes }
+        for repo in rRes.rows("items") {
+            fullName := repo.text("name")
+            name := lastSegment(fullName)
+            sz := parseNumOr(repo.text("sizeBytes"), repo.get("sizeBytes").kind() == "number" ? repo.num("sizeBytes") : 0)
+            sizeLabel := sz > 1073741824
+                ? fixed(sz / 1073741824, 1) + " GB"
+                : (sz > 1048576 ? fixed(sz / 1048576, 1) + " MB" : "" + round(sz / 1024) + " KB")
+            out.push(Json {
+                id: makeResourceId(accountId, "artifact-registry-repo", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "artifact-registry-repo",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    location: partAt(fullName, 3),
+                    format: repo.text("format"),
+                    description: repo.text("description"),
+                    sizeBytes: sizeLabel
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: repo.text("createTime") != "" ? repo.text("createTime") : tsNow,
+                updatedAt: repo.text("updateTime") != "" ? repo.text("updateTime") : tsNow
+            })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listFilestoreInstances(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "filestore-instance", "https://file.googleapis.com/v1/projects/" + p + "/locations/-/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.rows("items") {
+        fullName := inst.text("name")
+        name := lastSegment(fullName)
+        nets := inst.rows("networks")
+        net0 := nets.length > 0 ? nets[0] : Json {}
+        ips := net0.rows("ipAddresses")
+        ip0 := ips.length > 0 ? ips[0].asText() : ""
+        shares := inst.rows("fileShares")
+        sh0 := shares.length > 0 ? shares[0] : Json {}
+        out.push(Json {
+            id: makeResourceId(accountId, "filestore-instance", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "filestore-instance",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: locationOfFullName(fullName),
+                tier: inst.text("tier"),
+                state: inst.text("state"),
+                capacityGb: parseNumOr(sh0.text("capacityGb"), sh0.get("capacityGb").kind() == "number" ? sh0.num("capacityGb") : 0),
+                network: lastSegment(net0.text("network")),
+                fileShareName: sh0.text("name"),
+                ipAddress: ip0
+            },
+            resolvedOutputs: Json { ipAddress: ip0 },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: inst.text("createTime") != "" ? inst.text("createTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Serverless: Cloud Run Services, Cloud Run Jobs, Cloud Functions, App Engine
+// ---------------------------------------------------------------------------
+
+export func durationSeconds(raw: string) number {
+    if raw == "" { return 0 }
+    n := parseNumber(stripSuffix(raw, "s"))
+    return finite(n) ? n : 0
+}
+
+export func cloudRunContainerImages(containers: Json[]) string {
+    var imgs: string[] = []
+    for c in containers {
+        img := trim(c.text("image"))
+        if img != "" { imgs.push(img) }
+    }
+    return join(imgs, "\n")
+}
+
+export func cloudRunMaxInstances(svc: Json) Json {
+    svcScaling := svc.get("scaling")
+    if svcScaling.text("scalingMode") == "MANUAL" { return jsonValue(null) }
+    revScaling := svc.get("template").get("scaling")
+    var caps: number[] = []
+    for v in [svcScaling.get("maxInstanceCount"), revScaling.get("maxInstanceCount")] {
+        if v.kind() == "number" && finite(v.asNum()) && v.asNum() > 0 {
+            caps.push(v.asNum())
+        }
+    }
+    if caps.length == 0 { return jsonValue(null) }
+    var best = caps[0]
+    for c in caps { best = min(best, c) }
+    return jsonValue(best)
+}
+
+func cloudRunState(item: Json) string {
+    if item.flag("reconciling") { return "PROVISIONING" }
+    cond := item.get("terminalCondition").text("state")
+    if cond == "CONDITION_SUCCEEDED" { return "READY" }
+    if cond == "CONDITION_FAILED" { return "FAILED" }
+    if cond == "CONDITION_PENDING" || cond == "CONDITION_RECONCILING" { return "PROVISIONING" }
+    return "UNKNOWN"
+}
+
+export func listCloudRunServices(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloud-run-service", "https://run.googleapis.com/v2/projects/" + p + "/locations/-/services", "services", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for svc in res.rows("items") {
+        fullName := svc.text("name")
+        name := lastSegment(fullName)
+        region := partAt(fullName, 3)
+        tpl := svc.get("template")
+        containers := tpl.rows("containers")
+        image := containers.length > 0 ? containers[0].text("image") : ""
+        maxInst := cloudRunMaxInstances(svc)
+        var fields = Json {
+            name,
+            region,
+            latestRevision: lastSegment(svc.text("latestReadyRevision")),
+            state: cloudRunState(svc),
+            ingress: svc.text("ingress"),
+            lastModifier: svc.text("lastModifier"),
+            image,
+            containerImages: cloudRunContainerImages(containers),
+            deployClient: svc.text("client"),
+            deployClientVersion: svc.text("clientVersion"),
+            sourceLocation: svc.get("annotations").text("client.knative.dev/source-location"),
+            serviceAccount: tpl.text("serviceAccount")
+        }
+        if maxInst.kind() == "number" { fields = fields.set("maxInstances", maxInst) }
+        var outputs = Json {
+            url: svc.text("uri"),
+            traffic: jsonValue(svc.rows("traffic")).encode()
+        }
+        if tpl.get("vpcAccess").kind() == "object" {
+            outputs = outputs.set("vpcAccess", jsonValue(tpl.get("vpcAccess").encode()))
+        }
+        out.push(Json {
+            id: makeResourceId(accountId, "cloud-run-service", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-run-service",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: fullName,
+            createdAt: svc.text("createTime") != "" ? svc.text("createTime") : tsNow,
+            updatedAt: svc.text("updateTime") != "" ? svc.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func cloudRunJobToResource(accountId: string, job: Json) Json {
+    fullName := job.text("name")
+    name := lastSegment(fullName)
+    region := partAt(fullName, 3)
+    execTpl := job.get("template")
+    taskTpl := execTpl.get("template")
+    containers := taskTpl.rows("containers")
+    latest := job.get("latestCreatedExecution")
+    tsNow := nowIso()
+    return Json {
+        id: makeResourceId(accountId, "cloud-run-job", fullName),
+        pluginId: "gcp",
+        resourceTypeId: "cloud-run-job",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            region,
+            image: containers.length > 0 ? containers[0].text("image") : "",
+            containerImages: cloudRunContainerImages(containers),
+            taskCount: execTpl.get("taskCount").kind() == "number" ? execTpl.num("taskCount") : 1,
+            parallelism: execTpl.get("parallelism").kind() == "number" ? execTpl.num("parallelism") : 0,
+            maxRetries: taskTpl.get("maxRetries").kind() == "number" ? taskTpl.num("maxRetries") : 3,
+            timeoutSeconds: durationSeconds(taskTpl.text("timeout")),
+            serviceAccount: taskTpl.text("serviceAccount"),
+            state: cloudRunState(job),
+            executionCount: job.get("executionCount").kind() == "number" ? job.num("executionCount") : 0,
+            lastExecution: lastSegment(latest.text("name")),
+            lastExecutionStatus: latest.text("completionStatus"),
+            lastExecutionTime: latest.text("completionTime") != "" ? latest.text("completionTime") : latest.text("createTime")
+        },
+        resolvedOutputs: Json { jobName: fullName },
+        secretStates: [],
+        externalId: fullName,
+        createdAt: job.text("createTime") != "" ? job.text("createTime") : tsNow,
+        updatedAt: job.text("updateTime") != "" ? job.text("updateTime") : tsNow
+    }
+}
+
+export func listCloudRunJobs(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloud-run-job", "https://run.googleapis.com/v2/projects/" + p + "/locations/-/jobs", "jobs", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for job in res.rows("items") { out.push(cloudRunJobToResource(accountId, job)) }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudFunctions(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloud-function", "https://cloudfunctions.googleapis.com/v2/projects/" + p + "/locations/-/functions", "functions", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for fn in res.rows("items") {
+        fullName := fn.text("name")
+        name := lastSegment(fullName)
+        region := partAt(fullName, 3)
+        svcCfg := fn.get("serviceConfig")
+        bldCfg := fn.get("buildConfig")
+        var smLines: string[] = []
+        for m in fn.rows("stateMessages") {
+            sev := m.text("severity") != "" ? m.text("severity") : "INFO"
+            tp := m.text("type") != "" ? m.text("type") + ": " : ""
+            smLines.push("[" + sev + "] " + tp + m.text("message"))
+        }
+        ss := bldCfg.get("source").get("storageSource")
+        bucket := ss.text("bucket")
+        sourceLoc := bucket != "" ? "gs://" + bucket + "/" + ss.text("object") : ""
+        out.push(Json {
+            id: makeResourceId(accountId, "cloud-function", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-function",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                runtime: bldCfg.text("runtime"),
+                state: fn.text("state"),
+                stateMessage: join(smLines, "\n"),
+                availableMemory: svcCfg.text("availableMemory"),
+                timeout: svcCfg.text("timeoutSeconds"),
+                ingress: svcCfg.text("ingressSettings"),
+                image: "",
+                lastModifier: "",
+                latestRevision: "",
+                serviceAccount: svcCfg.text("serviceAccountEmail"),
+                entryPoint: bldCfg.text("entryPoint"),
+                sourceLocation: sourceLoc,
+                sourceBucket: bucket,
+                environment: fn.text("environment"),
+                buildId: bldCfg.text("build"),
+                minInstances: svcCfg.text("minInstanceCount") != "" ? svcCfg.text("minInstanceCount") : "0",
+                maxInstances: svcCfg.text("maxInstanceCount") != "" ? svcCfg.text("maxInstanceCount") : "100",
+                concurrency: svcCfg.text("maxInstanceRequestConcurrency") != "" ? svcCfg.text("maxInstanceRequestConcurrency") : "1"
+            },
+            resolvedOutputs: Json {
+                url: svcCfg.text("uri"),
+                cloudRunServiceName: svcCfg.text("service")
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: fn.text("createTime") != "" ? fn.text("createTime") : tsNow,
+            updatedAt: fn.text("updateTime") != "" ? fn.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listAppEngineServices(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "app-engine-service", "https://appengine.googleapis.com/v1/apps/" + p + "/services", "services", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for svc in res.rows("items") {
+        name := svc.text("id") != "" ? svc.text("id") : svc.text("name")
+        allocs := svc.get("split").get("allocations")
+        var splits: string[] = []
+        var latestVersion = ""
+        if allocs.kind() == "object" {
+            keys := allocs.keys()
+            if keys.length > 0 { latestVersion = keys[0] }
+            for k in keys {
+                splits.push(k + ": " + fixed(allocs.num(k) * 100, 0) + "%")
+            }
+        }
+        hostPrefix := name == "default" ? "" : name + "-dot-"
+        out.push(Json {
+            id: makeResourceId(accountId, "app-engine-service", name),
+            pluginId: "gcp",
+            resourceTypeId: "app-engine-service",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                servingStatus: svc.text("servingStatus"),
+                latestVersion,
+                trafficSplit: join(splits, ", ")
+            },
+            resolvedOutputs: Json { url: "https://" + hostPrefix + p + ".appspot.com" },
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Messaging: Pub/Sub Topics & Subscriptions, Cloud Tasks, Cloud Scheduler
+// ---------------------------------------------------------------------------
+
+export func listPubSubTopics(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "pubsub-topic", "https://pubsub.googleapis.com/v1/projects/" + p + "/topics", "topics", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for t in res.rows("items") {
+        fullName := t.text("name")
+        name := lastSegment(fullName)
+        out.push(Json {
+            id: makeResourceId(accountId, "pubsub-topic", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "pubsub-topic",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                kmsKeyName: t.text("kmsKeyName"),
+                messageRetentionDuration: t.text("messageRetentionDuration")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listPubSubSubscriptions(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "pubsub-subscription", "https://pubsub.googleapis.com/v1/projects/" + p + "/subscriptions", "subscriptions", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for s in res.rows("items") {
+        fullName := s.text("name")
+        name := lastSegment(fullName)
+        topicFull := s.text("topic")
+        topic := lastSegment(topicFull) != "" ? lastSegment(topicFull) : topicFull
+        retSec := durationSeconds(s.text("messageRetentionDuration"))
+        var fields = Json {
+            name,
+            topic,
+            ackDeadlineSeconds: s.get("ackDeadlineSeconds").kind() == "number" ? s.num("ackDeadlineSeconds") : 10,
+            messageRetentionDuration: s.text("messageRetentionDuration"),
+            filter: s.text("filter")
+        }
+        if retSec > 0 { fields = fields.set("messageRetentionSeconds", jsonValue(retSec)) }
+        var item = Json {
+            id: makeResourceId(accountId, "pubsub-subscription", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "pubsub-subscription",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+        if startsWith(topicFull, "projects/" + p + "/topics/") {
+            item = item.set("parentResourceId", jsonValue(makeResourceId(accountId, "pubsub-topic", topicFull)))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudTasksQueues(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    locRes := gcpPaginate(ctx, httpService, accountId, "cloud-tasks-queue", "https://cloudtasks.googleapis.com/v2/projects/" + p + "/locations", "locations", Json {})
+    if !locRes.flag("ok") { return locRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for loc in locRes.rows("items") {
+        locName := loc.text("name")
+        locId := loc.text("locationId")
+        qRes := gcpPaginate(ctx, httpService, accountId, "cloud-tasks-queue", "https://cloudtasks.googleapis.com/v2/" + locName + "/queues", "queues", Json {})
+        if !qRes.flag("ok") {
+            if isRegionRefusalRes(qRes) {
+                if !isApiDisabledRes(qRes) && !refusal.present() { refusal = qRes }
+                if isWholeTypeRefusalRes(qRes) { denied = true }
+                kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "cloud-tasks-queue", locName + "/")] })
+                if !kept && (isPermissionRefusalRes(qRes) || isApiDisabledRes(qRes)) { return qRes }
+                continue
+            }
+            return qRes
+        }
+        answered = true
+        for queue in qRes.rows("items") {
+            fullName := queue.text("name")
+            name := lastSegment(fullName)
+            rl := queue.get("rateLimits")
+            rc := queue.get("retryConfig")
+            out.push(Json {
+                id: makeResourceId(accountId, "cloud-tasks-queue", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-tasks-queue",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region: locId,
+                    state: queue.text("state"),
+                    maxDispatchesPerSecond: rl.get("maxDispatchesPerSecond").kind() == "number" ? rl.num("maxDispatchesPerSecond") : 0,
+                    maxConcurrentDispatches: rl.get("maxConcurrentDispatches").kind() == "number" ? rl.num("maxConcurrentDispatches") : 0,
+                    maxBurstSize: rl.get("maxBurstSize").kind() == "number" ? rl.num("maxBurstSize") : 0,
+                    maxAttempts: rc.get("maxAttempts").kind() == "number" ? rc.num("maxAttempts") : 0,
+                    minBackoff: rc.text("minBackoff"),
+                    maxBackoff: rc.text("maxBackoff"),
+                    maxDoublings: rc.get("maxDoublings").kind() == "number" ? rc.num("maxDoublings") : 0,
+                    maxRetryDuration: rc.text("maxRetryDuration")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudSchedulerJobs(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    locRes := gcpPaginate(ctx, httpService, accountId, "cloud-scheduler-job", "https://cloudscheduler.googleapis.com/v1/projects/" + p + "/locations", "locations", Json {})
+    if !locRes.flag("ok") { return locRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for loc in locRes.rows("items") {
+        locName := loc.text("name")
+        locId := loc.text("locationId")
+        jRes := gcpPaginate(ctx, httpService, accountId, "cloud-scheduler-job", "https://cloudscheduler.googleapis.com/v1/" + locName + "/jobs", "jobs", Json {})
+        if !jRes.flag("ok") {
+            if isRegionRefusalRes(jRes) {
+                if !isApiDisabledRes(jRes) && !refusal.present() { refusal = jRes }
+                if isWholeTypeRefusalRes(jRes) { denied = true }
+                kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "cloud-scheduler-job", locName + "/")] })
+                if !kept && (isPermissionRefusalRes(jRes) || isApiDisabledRes(jRes)) { return jRes }
+                continue
+            }
+            return jRes
+        }
+        answered = true
+        for job in jRes.rows("items") {
+            fullName := job.text("name")
+            name := lastSegment(fullName)
+            var targetType = "unknown"
+            var targetUri = ""
+            if job.get("httpTarget").kind() == "object" {
+                targetType = "HTTP"
+                targetUri = job.get("httpTarget").text("uri")
+            } else if job.get("pubsubTarget").kind() == "object" {
+                targetType = "Pub/Sub"
+                targetUri = lastSegment(job.get("pubsubTarget").text("topicName"))
+            } else if job.get("appEngineHttpTarget").kind() == "object" {
+                targetType = "App Engine"
+                targetUri = job.get("appEngineHttpTarget").text("relativeUri")
+            }
+            out.push(Json {
+                id: makeResourceId(accountId, "cloud-scheduler-job", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-scheduler-job",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region: locId,
+                    schedule: job.text("schedule"),
+                    timeZone: job.text("timeZone"),
+                    state: job.text("state"),
+                    targetType,
+                    targetUri,
+                    lastAttemptTime: job.text("lastAttemptTime"),
+                    scheduleTime: job.text("scheduleTime")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Analytics & AI: BigQuery Datasets & Tables, Dataflow, Vertex AI, Composer
+// ---------------------------------------------------------------------------
+
+func formatBqTs(val: Json) string {
+    if !val.present() || val.asText() == "" { return "" }
+    ms := parseNumber(val.asText())
+    if !finite(ms) || ms <= 0 { return "" }
+    return isoFromMillis(ms)
+}
+
+func formatBqBytes(val: Json) string {
+    if !val.present() || val.asText() == "" { return "0 B" }
+    n := parseNumber(val.asText())
+    if !finite(n) || n <= 0 { return "0 B" }
+    if n < 1024 { return "" + n + " B" }
+    if n < 1048576 { return fixed(n / 1024, 2) + " KB" }
+    if n < 1073741824 { return fixed(n / 1048576, 2) + " MB" }
+    if n < 1099511627776 { return fixed(n / 1073741824, 2) + " GB" }
+    return fixed(n / 1099511627776, 2) + " TB"
+}
+
+func formatLabelsStr(labelsObj: Json) string {
+    if labelsObj.kind() != "object" { return "" }
+    var pairs: string[] = []
+    for k in labelsObj.keys() { pairs.push(k + "=" + labelsObj.text(k)) }
+    return join(pairs, ", ")
+}
+
+export func listBigQueryDatasets(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "bigquery-dataset", "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets", "datasets", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for ds in res.rows("items") {
+        ref := ds.get("datasetReference")
+        dsId := ref.text("datasetId") != "" ? ref.text("datasetId") : lastSegment(ds.text("id"))
+        hRes := listerGet(ctx, httpService, accountId, "bigquery-dataset", "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets/" + dsId)
+        hydrated := hRes.flag("ok")
+        full := hydrated ? hRes.get("data") : ds
+        friendlyName := full.text("friendlyName")
+        var fields = Json {
+            name: dsId,
+            friendlyName,
+            location: full.text("location"),
+            labels: formatLabelsStr(full.get("labels"))
+        }
+        if hydrated {
+            fields = fields.merge(Json {
+                description: full.text("description"),
+                defaultTableExpirationMs: parseNumOr(full.text("defaultTableExpirationMs"), 0),
+                defaultPartitionExpirationMs: parseNumOr(full.text("defaultPartitionExpirationMs"), 0),
+                defaultCollation: full.text("defaultCollation"),
+                defaultRoundingMode: full.text("defaultRoundingMode"),
+                isCaseInsensitive: full.flag("isCaseInsensitive"),
+                storageBillingModel: full.text("storageBillingModel"),
+                maxTimeTravelHours: parseNumOr(full.text("maxTimeTravelHours"), 0),
+                creationTime: formatBqTs(full.get("creationTime")),
+                lastModifiedTime: formatBqTs(full.get("lastModifiedTime"))
+            })
+        }
+        extId := p + ":" + dsId
+        out.push(Json {
+            id: makeResourceId(accountId, "bigquery-dataset", extId),
+            pluginId: "gcp",
+            resourceTypeId: "bigquery-dataset",
+            accountId,
+            displayName: friendlyName != "" ? friendlyName : dsId,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBigQueryTables(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    dsRes := gcpPaginate(ctx, httpService, accountId, "bigquery-table", "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets", "datasets", Json {})
+    if !dsRes.flag("ok") { return dsRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for ds in dsRes.rows("items") {
+        datasetId := ds.get("datasetReference").text("datasetId")
+        if datasetId == "" { continue }
+        tRes := gcpPaginate(ctx, httpService, accountId, "bigquery-table", "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets/" + datasetId + "/tables", "tables", Json {})
+        if !tRes.flag("ok") {
+            if isParentGoneRes(tRes) { continue }
+            if isPermissionRefusalRes(tRes) {
+                if !isApiDisabledRes(tRes) && !refusal.present() { refusal = tRes }
+                if isWholeTypeRefusalRes(tRes) { denied = true }
+                if !reportUnreadListPart(Json { parentResourceIds: [makeResourceId(accountId, "bigquery-dataset", p + ":" + datasetId)] }) { return tRes }
+                continue
+            }
+            return tRes
+        }
+        answered = true
+        for t in tRes.rows("items") {
+            tableId := t.get("tableReference").text("tableId")
+            hRes := listerGet(ctx, httpService, accountId, "bigquery-table", "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets/" + datasetId + "/tables/" + tableId)
+            hydrated := hRes.flag("ok")
+            full := hydrated ? hRes.get("data") : t
+
+            var partitioning = ""
+            if full.get("timePartitioning").kind() == "object" {
+                tp := full.get("timePartitioning")
+                tpType := tp.text("type") != "" ? tp.text("type") : "DAY"
+                tpField := tp.text("field") != "" ? tp.text("field") : "_PARTITIONTIME"
+                partitioning = tpType + " on " + tpField
+            } else if full.get("rangePartitioning").text("field") != "" {
+                partitioning = "RANGE on " + full.get("rangePartitioning").text("field")
+            }
+
+            var clFields: string[] = []
+            for cf in full.get("clustering").rows("fields") { clFields.push(cf.asText()) }
+            friendlyName := full.text("friendlyName")
+            expTime := full.get("expirationTime").present() && full.text("expirationTime") != "" ? formatBqTs(full.get("expirationTime")) : "NEVER"
+
+            var fields = Json {
+                name: tableId,
+                datasetId: p + ":" + datasetId,
+                friendlyName,
+                "type": full.text("type") != "" ? full.text("type") : "TABLE",
+                labels: formatLabelsStr(full.get("labels")),
+                creationTime: formatBqTs(full.get("creationTime")),
+                expirationTime: expTime,
+                partitioning,
+                clusteringFields: join(clFields, ", ")
+            }
+            if hydrated {
+                var pks: string[] = []
+                for pk in full.get("tableConstraints").get("primaryKey").rows("columns") { pks.push(pk.asText()) }
+                schema := full.get("schema")
+                schemaStr := schema.kind() == "object" ? jsonValue(schema.rows("fields")).encode() : ""
+                fields = fields.merge(Json {
+                    location: full.text("location"),
+                    description: full.text("description"),
+                    lastModifiedTime: formatBqTs(full.get("lastModifiedTime")),
+                    primaryKeys: join(pks, ", "),
+                    defaultCollation: full.text("defaultCollation"),
+                    defaultRoundingMode: full.text("defaultRoundingMode"),
+                    caseInsensitive: full.flag("caseInsensitive"),
+                    numRows: full.text("numRows") != "" ? full.text("numRows") : "0",
+                    numBytes: formatBqBytes(full.get("numBytes")),
+                    numActiveLogicalBytes: formatBqBytes(full.get("numActiveLogicalBytes")),
+                    numLongTermLogicalBytes: formatBqBytes(full.get("numLongTermLogicalBytes")),
+                    numCurrentPhysicalBytes: formatBqBytes(full.get("numCurrentPhysicalBytes")),
+                    numTotalPhysicalBytes: formatBqBytes(full.get("numTotalPhysicalBytes")),
+                    numActivePhysicalBytes: formatBqBytes(full.get("numActivePhysicalBytes")),
+                    numLongTermPhysicalBytes: formatBqBytes(full.get("numLongTermPhysicalBytes")),
+                    numTimeTravelPhysicalBytes: formatBqBytes(full.get("numTimeTravelPhysicalBytes")),
+                    schemaJson: schemaStr
+                })
+            }
+            extId := p + ":" + datasetId + "/" + tableId
+            created := formatBqTs(full.get("creationTime"))
+            updated := formatBqTs(full.get("lastModifiedTime"))
+            out.push(Json {
+                id: makeResourceId(accountId, "bigquery-table", extId),
+                pluginId: "gcp",
+                resourceTypeId: "bigquery-table",
+                accountId,
+                displayName: friendlyName != "" ? friendlyName : tableId,
+                parentResourceId: makeResourceId(accountId, "bigquery-dataset", p + ":" + datasetId),
+                fields,
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: created != "" ? created : tsNow,
+                updatedAt: updated != "" ? updated : tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDataflowJobs(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "dataflow-job", "https://dataflow.googleapis.com/v1b3/projects/" + p + "/jobs:aggregated", "jobs", Json { filter: "ACTIVE" })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for job in res.rows("items") {
+        jobId := job.text("id")
+        name := job.text("name")
+        out.push(Json {
+            id: makeResourceId(accountId, "dataflow-job", jobId),
+            pluginId: "gcp",
+            resourceTypeId: "dataflow-job",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: job.text("location"),
+                "type": job.text("type"),
+                state: job.text("currentState"),
+                sdkVersion: job.get("jobMetadata").get("sdkVersion").text("version")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: jobId,
+            createdAt: job.text("createTime") != "" ? job.text("createTime") : tsNow,
+            updatedAt: job.text("currentStateTime") != "" ? job.text("currentStateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listVertexAiEndpoints(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    fallback := ["us-central1", "us-east1", "us-west1", "europe-west1", "europe-west4", "asia-east1", "asia-northeast1"]
+    var regions: string[] = []
+    locRes := gcpPaginate(ctx, httpService, accountId, "vertex-ai-endpoint", "https://aiplatform.googleapis.com/v1/projects/" + p + "/locations", "locations", Json {})
+    if locRes.flag("ok") {
+        for loc in locRes.rows("items") {
+            lid := loc.text("locationId") != "" ? loc.text("locationId") : lastSegment(loc.text("name"))
+            if testPattern("^[a-z]+-[a-z]+\\d+$", "", lid) { regions.push(lid) }
+        }
+        regions = unique(regions)
+        if regions.length == 0 { regions = fallback }
+    } else if isRegionRefusalRes(locRes) {
+        regions = fallback
+    } else {
+        return locRes
+    }
+
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for region in regions {
+        epRes := gcpPaginate(ctx, httpService, accountId, "vertex-ai-endpoint", "https://" + region + "-aiplatform.googleapis.com/v1/projects/" + p + "/locations/" + region + "/endpoints", "endpoints", Json {})
+        if !epRes.flag("ok") {
+            if isRegionRefusalRes(epRes) {
+                if !isApiDisabledRes(epRes) && !refusal.present() { refusal = epRes }
+                if isWholeTypeRefusalRes(epRes) { denied = true }
+                kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "vertex-ai-endpoint", "")] })
+                if !kept && (isPermissionRefusalRes(epRes) || isApiDisabledRes(epRes)) { return epRes }
+                continue
+            }
+            return epRes
+        }
+        answered = true
+        for ep in epRes.rows("items") {
+            fullName := ep.text("name")
+            name := lastSegment(fullName)
+            disp := ep.text("displayName") != "" ? ep.text("displayName") : name
+            tsObj := ep.get("trafficSplit")
+            out.push(Json {
+                id: makeResourceId(accountId, "vertex-ai-endpoint", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "vertex-ai-endpoint",
+                accountId,
+                displayName: disp,
+                fields: Json {
+                    name: fullName,
+                    displayName: disp,
+                    region,
+                    state: ep.text("state"),
+                    deployedModelCount: ep.rows("deployedModels").length,
+                    trafficSplit: tsObj.kind() == "object" ? tsObj.encode() : ""
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: ep.text("createTime") != "" ? ep.text("createTime") : tsNow,
+                updatedAt: ep.text("updateTime") != "" ? ep.text("updateTime") : tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listComposerEnvironments(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "composer-environment", "https://composer.googleapis.com/v1/projects/" + p + "/locations/-/environments", "environments", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for env in res.rows("items") {
+        fullName := env.text("name")
+        name := lastSegment(fullName)
+        cfg := env.get("config")
+        airflowUri := cfg.text("airflowUri")
+        out.push(Json {
+            id: makeResourceId(accountId, "composer-environment", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "composer-environment",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: locationOfFullName(fullName),
+                state: env.text("state"),
+                imageVersion: cfg.get("softwareConfig").text("imageVersion"),
+                airflowUri,
+                dagGcsPrefix: cfg.text("dagGcsPrefix")
+            },
+            resolvedOutputs: Json { airflowUri },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: env.text("createTime") != "" ? env.text("createTime") : tsNow,
+            updatedAt: env.text("updateTime") != "" ? env.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// DevOps: Cloud Build Triggers, Cloud Deploy Pipelines, Workflows
+// ---------------------------------------------------------------------------
+
+export func listCloudBuildTriggers(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for region in cloudBuildRegions() {
+        url := region == "global"
+            ? "https://cloudbuild.googleapis.com/v1/projects/" + p + "/triggers"
+            : "https://cloudbuild.googleapis.com/v1/projects/" + p + "/locations/" + region + "/triggers"
+        tRes := gcpPaginate(ctx, httpService, accountId, "cloud-build-trigger", url, "triggers", Json {})
+        if !tRes.flag("ok") {
+            if isRegionRefusalRes(tRes) {
+                if !isApiDisabledRes(tRes) && !refusal.present() { refusal = tRes }
+                if isWholeTypeRefusalRes(tRes) { denied = true }
+                kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "cloud-build-trigger", region + "/")] })
+                if !kept && (isPermissionRefusalRes(tRes) || isApiDisabledRes(tRes)) { return tRes }
+                continue
+            }
+            return tRes
+        }
+        answered = true
+        for tr in tRes.rows("items") {
+            tid := tr.text("id")
+            name := tr.text("name") != "" ? tr.text("name") : (tr.text("description") != "" ? tr.text("description") : tid)
+            var triggerType = "Manual"
+            var repoName = ""
+            var branchName = ""
+            if tr.get("github").kind() == "object" {
+                gh := tr.get("github")
+                triggerType = "GitHub"
+                repoName = gh.text("owner") + "/" + gh.text("name")
+                branchName = gh.get("push").text("branch")
+            } else if tr.get("triggerTemplate").kind() == "object" {
+                tt := tr.get("triggerTemplate")
+                triggerType = "Cloud Source"
+                repoName = tt.text("repoName")
+                branchName = tt.text("branchName")
+            }
+            extId := region + "/" + tid
+            out.push(Json {
+                id: makeResourceId(accountId, "cloud-build-trigger", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-build-trigger",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    description: tr.text("description"),
+                    disabled: tr.flag("disabled"),
+                    triggerType,
+                    repoName,
+                    branchName,
+                    filename: tr.text("filename")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: tr.text("createTime") != "" ? tr.text("createTime") : tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudDeployPipelines(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloud-deploy-pipeline", "https://clouddeploy.googleapis.com/v1/projects/" + p + "/locations/-/deliveryPipelines", "deliveryPipelines", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for pl in res.rows("items") {
+        fullName := pl.text("name")
+        name := lastSegment(fullName)
+        stages := pl.get("serialPipeline").rows("stages")
+        var stageIds: string[] = []
+        for s in stages { stageIds.push(s.text("targetId")) }
+        out.push(Json {
+            id: makeResourceId(accountId, "cloud-deploy-pipeline", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-deploy-pipeline",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: locationOfFullName(fullName),
+                description: pl.text("description"),
+                stageCount: stages.length,
+                stages: join(stageIds, ", ")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: pl.text("createTime") != "" ? pl.text("createTime") : tsNow,
+            updatedAt: pl.text("updateTime") != "" ? pl.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listWorkflows(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "workflow", "https://workflows.googleapis.com/v1/projects/" + p + "/locations/-/workflows", "workflows", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for wf in res.rows("items") {
+        fullName := wf.text("name")
+        name := lastSegment(fullName)
+        out.push(Json {
+            id: makeResourceId(accountId, "workflow", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "workflow",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: locationOfFullName(fullName),
+                state: wf.text("state"),
+                revisionId: wf.text("revisionId"),
+                serviceAccount: lastSegment(wf.text("serviceAccount"))
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: wf.text("createTime") != "" ? wf.text("createTime") : tsNow,
+            updatedAt: wf.text("updateTime") != "" ? wf.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Security & IAM: Service Accounts, Cloud Armor, Secret Manager, KMS
+// ---------------------------------------------------------------------------
+
+export func listServiceAccounts(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "gcp-service-account", "https://iam.googleapis.com/v1/projects/" + p + "/serviceAccounts", "accounts", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for sa in res.rows("items") {
+        email := sa.text("email")
+        emailPrefix := split(email, "@")[0]
+        disp := sa.text("displayName") != "" ? sa.text("displayName") : (emailPrefix != "" ? emailPrefix : email)
+        out.push(Json {
+            id: makeResourceId(accountId, "gcp-service-account", email),
+            pluginId: "gcp",
+            resourceTypeId: "gcp-service-account",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                name: lastSegment(sa.text("name")),
+                email,
+                displayName: sa.text("displayName"),
+                disabled: sa.flag("disabled"),
+                description: sa.text("description")
+            },
+            resolvedOutputs: Json { email },
+            secretStates: [],
+            externalId: email,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudArmorPolicies(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloud-armor-policy", "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/securityPolicies", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for pol in res.rows("items") {
+        name := pol.text("name")
+        extId := p + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "cloud-armor-policy", extId),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-armor-policy",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                description: pol.text("description"),
+                "type": pol.text("type") != "" ? pol.text("type") : "CLOUD_ARMOR",
+                ruleCount: pol.rows("rules").length
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: pol.text("creationTimestamp") != "" ? pol.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSecretManagerSecrets(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "secret-manager-secret", "https://secretmanager.googleapis.com/v1/projects/" + p + "/secrets", "secrets", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for sec in res.rows("items") {
+        fullName := sec.text("name")
+        name := lastSegment(fullName)
+        rep := sec.get("replication")
+        repType := rep.get("automatic").kind() == "object"
+            ? "automatic"
+            : (rep.get("userManaged").kind() == "object" ? "user-managed" : "unknown")
+        out.push(Json {
+            id: makeResourceId(accountId, "secret-manager-secret", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "secret-manager-secret",
+            accountId,
+            displayName: name,
+            fields: Json { name, replicationType: repType },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: sec.text("createTime") != "" ? sec.text("createTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listKmsLocations(ctx: Json, httpService: HttpHostServices, accountId: string, typeId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, typeId, "https://cloudkms.googleapis.com/v1/projects/" + p + "/locations", "locations", Json {})
+    if !res.flag("ok") {
+        if isApiDisabledRes(res) && reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, typeId, "")] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    return res
+}
+
+export func listKmsKeyRings(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    locRes := listKmsLocations(ctx, httpService, accountId, "kms-key-ring", p)
+    if !locRes.flag("ok") { return locRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for loc in locRes.rows("items") {
+        locName := loc.text("name")
+        locId := loc.text("locationId")
+        krRes := gcpPaginate(ctx, httpService, accountId, "kms-key-ring", "https://cloudkms.googleapis.com/v1/" + locName + "/keyRings", "keyRings", Json {})
+        if !krRes.flag("ok") {
+            if isRegionRefusalRes(krRes) {
+                if !isApiDisabledRes(krRes) && !refusal.present() { refusal = krRes }
+                if isWholeTypeRefusalRes(krRes) { denied = true }
+                kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "kms-key-ring", locName + "/")] })
+                if !kept && (isPermissionRefusalRes(krRes) || isApiDisabledRes(krRes)) { return krRes }
+                continue
+            }
+            return krRes
+        }
+        answered = true
+        for kr in krRes.rows("items") {
+            fullName := kr.text("name")
+            name := lastSegment(fullName)
+            out.push(Json {
+                id: makeResourceId(accountId, "kms-key-ring", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "kms-key-ring",
+                accountId,
+                displayName: name,
+                fields: Json { name, location: locId, keyCount: 0 },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: kr.text("createTime") != "" ? kr.text("createTime") : tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listKmsKeys(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    locRes := listKmsLocations(ctx, httpService, accountId, "kms-key", p)
+    if !locRes.flag("ok") { return locRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+    for loc in locRes.rows("items") {
+        locName := loc.text("name")
+        locId := loc.text("locationId")
+        krRes := gcpPaginate(ctx, httpService, accountId, "kms-key", "https://cloudkms.googleapis.com/v1/" + locName + "/keyRings", "keyRings", Json {})
+        if !krRes.flag("ok") {
+            if isRegionRefusalRes(krRes) {
+                if !isApiDisabledRes(krRes) && !refusal.present() { refusal = krRes }
+                if isWholeTypeRefusalRes(krRes) { denied = true }
+                kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "kms-key", locName + "/")] })
+                if !kept && (isPermissionRefusalRes(krRes) || isApiDisabledRes(krRes)) { return krRes }
+                continue
+            }
+            return krRes
+        }
+        answered = true
+        for kr in krRes.rows("items") {
+            krName := kr.text("name")
+            krShort := lastSegment(krName)
+            kRes := gcpPaginate(ctx, httpService, accountId, "kms-key", "https://cloudkms.googleapis.com/v1/" + krName + "/cryptoKeys", "cryptoKeys", Json {})
+            if !kRes.flag("ok") {
+                if isParentGoneRes(kRes) { continue }
+                if isPermissionRefusalRes(kRes) {
+                    if !reportUnreadListPart(Json { parentResourceIds: [makeResourceId(accountId, "kms-key-ring", krName)] }) { return kRes }
+                    continue
+                }
+                return kRes
+            }
+            for key in kRes.rows("items") {
+                fullName := key.text("name")
+                keyName := lastSegment(fullName)
+                primary := key.get("primary")
+                vt := key.get("versionTemplate")
+                alg := primary.text("algorithm") != "" ? primary.text("algorithm") : vt.text("algorithm")
+                out.push(Json {
+                    id: makeResourceId(accountId, "kms-key", fullName),
+                    pluginId: "gcp",
+                    resourceTypeId: "kms-key",
+                    accountId,
+                    displayName: keyName,
+                    fields: Json {
+                        name: keyName,
+                        keyRing: krShort,
+                        location: locId,
+                        purpose: key.text("purpose"),
+                        algorithm: alg,
+                        protectionLevel: primary.text("protectionLevel"),
+                        state: primary.text("state"),
+                        rotationPeriod: key.text("rotationPeriod")
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    externalId: fullName,
+                    parentResourceId: makeResourceId(accountId, "kms-key-ring", krName),
+                    createdAt: key.text("createTime") != "" ? key.text("createTime") : tsNow,
+                    updatedAt: tsNow
+                })
+            }
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Observability: Log Sinks, Alert Policies
+// ---------------------------------------------------------------------------
+
+export func listLogSinks(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "log-sink", "https://logging.googleapis.com/v2/projects/" + p + "/sinks", "sinks", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for sink in res.rows("items") {
+        name := sink.text("name")
+        dest := sink.text("destination")
+        destBucket := startsWith(dest, "storage.googleapis.com/") ? stripPrefix(dest, "storage.googleapis.com/") : ""
+        var destDataset = ""
+        dsM := findMatches("^bigquery\\.googleapis\\.com/projects/([^/]+)/datasets/([^/]+)$", "", dest).list()
+        if dsM.length > 0 && dsM[0].list().length >= 3 {
+            destDataset = dsM[0].list()[1].asText() + ":" + dsM[0].list()[2].asText()
+        }
+        var destTopic = ""
+        tpM := findMatches("^pubsub\\.googleapis\\.com/(projects/[^/]+/topics/[^/]+)$", "", dest).list()
+        if tpM.length > 0 && tpM[0].list().length >= 2 {
+            destTopic = tpM[0].list()[1].asText()
+        }
+        out.push(Json {
+            id: makeResourceId(accountId, "log-sink", name),
+            pluginId: "gcp",
+            resourceTypeId: "log-sink",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                destination: dest,
+                destinationBucket: destBucket,
+                destinationDataset: destDataset,
+                destinationTopic: destTopic,
+                filter: sink.text("filter"),
+                disabled: sink.flag("disabled"),
+                writerIdentity: sink.text("writerIdentity")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: sink.text("createTime") != "" ? sink.text("createTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listAlertPolicies(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "alert-policy", "https://monitoring.googleapis.com/v3/projects/" + p + "/alertPolicies", "alertPolicies", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for pol in res.rows("items") {
+        fullName := pol.text("name")
+        dispName := pol.text("displayName")
+        enabled := pol.get("enabled").kind() == "boolean" ? pol.flag("enabled") : true
+        out.push(Json {
+            id: makeResourceId(accountId, "alert-policy", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "alert-policy",
+            accountId,
+            displayName: dispName != "" ? dispName : lastSegment(fullName),
+            fields: Json {
+                name: fullName,
+                displayName: dispName,
+                enabled,
+                conditionCount: pol.rows("conditions").length,
+                notificationChannelCount: pol.rows("notificationChannels").length,
+                combiner: pol.text("combiner")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}

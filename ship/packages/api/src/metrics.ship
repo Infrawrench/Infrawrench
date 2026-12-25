@@ -1,0 +1,278 @@
+import { SqlDb } from "std/sql"
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { floor, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { join } from "std/str"
+import { timeOrNull } from "./auth"
+import { rowsOrLog } from "./found"
+
+// Measurements over time. Each reading is kept for a week, as minutes for a
+// month and as hours for a year.
+
+const MINUTE = 60000
+const HOUR = 3600000
+const DAY = 86400000
+const PER_STATEMENT = 100
+
+export struct Measured {
+    orgId: string
+    accountId: string
+    resourceId: string
+    pluginId: string
+    resourceTypeId: string
+}
+
+struct Rolled {
+    label: string
+    unit: string
+    at: number
+    sum: number
+    count: number
+    least: number
+    most: number
+}
+
+func rollUp(into: Dict<Rolled>, label: string, unit: string, at: number, value: number) {
+    key := label + "\n" + at
+    old := into.getOr(key, Rolled { label, unit, at, sum: 0, count: 0, least: value, most: value })
+    into.put(key, Rolled { label, unit, at, sum: old.sum + value, count: old.count + 1, least: value < old.least ? value : old.least, most: value > old.most ? value : old.most })
+}
+
+func placesFor(rows: number, columns: number) string {
+    var out: string[] = []
+    for r := 0; r < rows; r++ {
+        var one: string[] = []
+        for c := 1; c <= columns; c++ { one.push("$" + (r * columns + c)) }
+        out.push("(" + join(one, ", ") + ")")
+    }
+    return join(out, ", ")
+}
+
+func saveRolled(db: SqlDb, of: Measured, table: string, column: string, rolled: Dict<Rolled>) {
+    var args: Json[] = []
+    var count = 0
+    all := rolled.values()
+    for i, r := range all {
+        for v in [jsonValue(of.orgId), jsonValue(of.resourceId), jsonValue(r.label), jsonValue(r.unit), jsonValue(isoFromMillis(r.at)), jsonValue(r.sum), jsonValue(r.count), jsonValue(r.least), jsonValue(r.most)] { args.push(v) }
+        count = count + 1
+        if count < PER_STATEMENT && i < all.length - 1 { continue }
+        _saved := rowsOrLog(
+            db, "[metrics] " + table,
+            "INSERT INTO " + table + " AS m (organization_id, resource_id, series_label, unit, " + column + ", value_sum, value_count, value_min, value_max) VALUES " + placesFor(count, 9) + " ON CONFLICT (organization_id, resource_id, series_label, " + column + ") DO UPDATE SET unit = excluded.unit, value_sum = m.value_sum + excluded.value_sum, value_count = m.value_count + excluded.value_count, value_min = CASE WHEN excluded.value_min < m.value_min THEN excluded.value_min ELSE m.value_min END, value_max = CASE WHEN excluded.value_max > m.value_max THEN excluded.value_max ELSE m.value_max END RETURNING resource_id",
+            args
+        )
+        args = []
+        count = 0
+    }
+}
+
+// Keep [{label, unit, points: [{timestamp, value}]}]. A reading already kept
+// is not counted twice.
+export func keepSeries(db: SqlDb, of: Measured, series: Json[]) void {
+    var points: Json[] = []
+    seen := dict<bool>()
+    for s in series {
+        for p in s.rows("points") {
+            key := s.text("label") + "\n" + p.num("timestamp")
+            if p.get("value").kind() != "number" || !finite(p.num("value")) || p.num("timestamp") <= 0 || seen.has(key) { continue }
+            seen.put(key, true)
+            points.push(Json { label: s.text("label"), unit: s.text("unit"), at: p.num("timestamp"), value: p.num("value") })
+        }
+    }
+    units := dict<string>()
+    minutes := dict<Rolled>()
+    hours := dict<Rolled>()
+    var at = 0
+    for at < points.length {
+        var args: Json[] = []
+        var count = 0
+        for i := at; i < points.length && count < PER_STATEMENT; i++ {
+            p := points[i]
+            units.put(p.text("label"), p.text("unit"))
+            for v in [jsonValue(of.orgId), jsonValue(of.accountId), jsonValue(of.resourceId), jsonValue(of.pluginId), jsonValue(of.resourceTypeId), p.get("label"), p.get("unit"), jsonValue(isoFromMillis(p.num("at"))), p.get("value")] { args.push(v) }
+            count = count + 1
+        }
+        fresh := rowsOrLog(db, "[metrics] metric_points_raw", "INSERT INTO metric_points_raw (organization_id, account_id, resource_id, plugin_id, resource_type_id, series_label, unit, ts, value) VALUES " + placesFor(count, 9) + " ON CONFLICT DO NOTHING RETURNING series_label, ts, value", args)
+        for row in fresh {
+            label := row.text("series_label")
+            when := isoMillis(timeOrNull(row, "ts").asText())
+            rollUp(minutes, label, units.getOr(label, ""), when - when % MINUTE, row.num("value"))
+            rollUp(hours, label, units.getOr(label, ""), when - when % HOUR, row.num("value"))
+        }
+        at = at + PER_STATEMENT
+    }
+    saveRolled(db, of, "metric_points_1m", "ts_minute", minutes)
+    saveRolled(db, of, "metric_points_1h", "ts_hour", hours)
+}
+
+// The readings between two moments, no finer than such a range can show.
+export func seriesBetween(db: SqlDb, orgId: string, resourceId: string, fromMs: number, toMs: number) Json[] {
+    span := toMs - fromMs
+    var sql = "SELECT series_label, unit, ts, value FROM metric_points_raw"
+    var column = "ts"
+    if span > 7 * DAY {
+        column = "ts_hour"
+        sql = "SELECT series_label, unit, ts_hour AS ts, value_sum / value_count AS value FROM metric_points_1h"
+    } else if span > 2 * HOUR {
+        column = "ts_minute"
+        sql = "SELECT series_label, unit, ts_minute AS ts, value_sum / value_count AS value FROM metric_points_1m"
+    }
+    rows := rowsOrLog(db, "metrics", sql + " WHERE organization_id = $1 AND resource_id = $2 AND " + column + " >= $3 AND " + column + " <= $4 ORDER BY " + column, [jsonValue(orgId), jsonValue(resourceId), jsonValue(isoFromMillis(floor(fromMs / 1000) * 1000)), jsonValue(isoFromMillis(toMs))])
+    points := dict<Json[]>()
+    units := dict<string>()
+    for row in rows {
+        label := row.text("series_label")
+        var list = points.getOr(label, [])
+        list.push(Json { timestamp: isoMillis(timeOrNull(row, "ts").asText()), value: row.num("value") })
+        points.put(label, list)
+        if !units.has(label) { units.put(label, row.text("unit")) }
+    }
+    var out: Json[] = []
+    for label in units.keys() {
+        one := Json { label, points: points.getOr(label, []) }
+        out.push(units.getOr(label, "") != "" ? one.set("unit", jsonValue(units.getOr(label, ""))) : one)
+    }
+    return out
+}
+
+export struct Reading {
+    at: number
+    value: number
+}
+
+// The average of each minute with readings, oldest first, by resource.
+export func minuteReadings(db: SqlDb, orgId: string, label: string, ids: string[], fromMs: number, toMs: number) Dict<Reading[]> {
+    out := dict<Reading[]>()
+    if ids.length == 0 { return out }
+    var args = [jsonValue(orgId), jsonValue(label), jsonValue(isoFromMillis(fromMs)), jsonValue(isoFromMillis(toMs))]
+    var places: string[] = []
+    for id in ids {
+        args.push(jsonValue(id))
+        places.push("$" + args.length)
+    }
+    for row in rowsOrLog(db, "metrics", "SELECT resource_id, ts_minute, value_sum / value_count AS value FROM metric_points_1m WHERE organization_id = $1 AND series_label = $2 AND ts_minute >= $3 AND ts_minute <= $4 AND resource_id IN (" + join(places, ", ") + ") ORDER BY ts_minute", args) {
+        var list = out.getOr(row.text("resource_id"), [])
+        list.push(Reading { at: isoMillis(timeOrNull(row, "ts_minute").asText()), value: row.num("value") })
+        out.put(row.text("resource_id"), list)
+    }
+    return out
+}
+
+export struct Spread {
+    low: number
+    high: number
+    samples: number
+}
+
+func between(a: number, b: number, hundredths: number) number { return a + (b - a) * hundredths / 100 }
+
+// The 5th and 95th percentile of a series' minutes, by resource. The database
+// sorts them, so only the four readings around those places come back.
+export func spreads(db: SqlDb, orgId: string, label: string, ids: string[], fromMs: number, toMs: number) Dict<Spread> {
+    out := dict<Spread>()
+    var at = 0
+    for at < ids.length {
+        var args = [jsonValue(orgId), jsonValue(label), jsonValue(isoFromMillis(fromMs)), jsonValue(isoFromMillis(toMs))]
+        var places: string[] = []
+        for i, id := range ids {
+            if i < at || i >= at + 500 { continue }
+            args.push(jsonValue(id))
+            places.push("$" + args.length)
+        }
+        at = at + 500
+        picked := dict<Json>()
+        for row in rowsOrLog(db, "metrics", "SELECT resource_id, v, rn, n FROM (SELECT resource_id, value_sum / value_count AS v, ROW_NUMBER() OVER (PARTITION BY resource_id ORDER BY value_sum / value_count) AS rn, COUNT(*) OVER (PARTITION BY resource_id) AS n FROM metric_points_1m WHERE organization_id = $1 AND series_label = $2 AND ts_minute >= $3 AND ts_minute <= $4 AND value_count > 0 AND resource_id IN (" + join(places, ", ") + ")) ranked WHERE rn IN (1 + (n - 1) * 5 / 100, 2 + (n - 1) * 5 / 100, 1 + (n - 1) * 95 / 100, 2 + (n - 1) * 95 / 100)", args) {
+            id := row.text("resource_id")
+            picked.put(id, picked.getOr(id, Json {}).set("" + row.num("rn"), row.num("v")).set("n", row.num("n")))
+        }
+        for id in picked.keys() {
+            held := picked.getOr(id, Json {})
+            n := held.num("n")
+            place := (hundredth: number) => {
+                whole := floor((n - 1) * hundredth / 100)
+                first := held.num("" + (whole + 1))
+                next := held.get("" + (whole + 2)).present() ? held.num("" + (whole + 2)) : first
+                return between(first, next, (n - 1) * hundredth % 100)
+            }
+            out.put(id, Spread { low: place(5), high: place(95), samples: n })
+        }
+    }
+    return out
+}
+
+// What a series was called in the last week: {resource_id, series_label, unit}.
+export func recentSeries(db: SqlDb, orgId: string, nowMs: number, pluginId: string, typeId: string) Json[] {
+    var where = "organization_id = $1 AND ts > $2 AND plugin_id <> 'synthetic-probe'"
+    var args = [jsonValue(orgId), jsonValue(isoFromMillis(nowMs - 7 * DAY))]
+    if pluginId != "" {
+        args.push(jsonValue(pluginId))
+        where = where + " AND plugin_id = $" + args.length
+    }
+    if typeId != "" {
+        args.push(jsonValue(typeId))
+        where = where + " AND resource_type_id = $" + args.length
+    }
+    return rowsOrLog(db, "metrics", "SELECT resource_id, series_label, MIN(unit) AS unit FROM metric_points_raw WHERE " + where + " GROUP BY resource_id, series_label ORDER BY resource_id, series_label LIMIT 5000", args)
+}
+
+// The average of a series' minutes, by resource. A resource without any is absent.
+export func averages(db: SqlDb, orgId: string, label: string, fromMs: number, toMs: number) Dict<number> {
+    out := dict<number>()
+    rows := rowsOrLog(db, "metrics", "SELECT resource_id, AVG(value_sum / value_count) AS value FROM metric_points_1m WHERE organization_id = $1 AND series_label = $2 AND ts_minute >= $3 AND ts_minute <= $4 GROUP BY resource_id", [jsonValue(orgId), jsonValue(label), jsonValue(isoFromMillis(floor(fromMs / 1000) * 1000)), jsonValue(isoFromMillis(toMs))])
+    for row in rows { out.put(row.text("resource_id"), row.num("value")) }
+    return out
+}
+
+// The average of each UTC day with readings, by resource and then day, as
+// "resource\n2026-01-31". Every hour of a day counts the same.
+export func dailyAverages(db: SqlDb, orgId: string, label: string, ids: string[], fromMs: number, toMs: number) Dict<number> {
+    out := dict<number>()
+    if ids.length == 0 { return out }
+    var args = [jsonValue(orgId), jsonValue(label), jsonValue(isoFromMillis(floor(fromMs / 1000) * 1000)), jsonValue(isoFromMillis(toMs))]
+    var places: string[] = []
+    for id in ids {
+        args.push(jsonValue(id))
+        places.push("$" + args.length)
+    }
+    hours := dict<number>()
+    for row in rowsOrLog(db, "metrics", "SELECT resource_id, ts_hour, value_sum / value_count AS value FROM metric_points_1h WHERE organization_id = $1 AND series_label = $2 AND ts_hour >= $3 AND ts_hour <= $4 AND resource_id IN (" + join(places, ", ") + ")", args) {
+        key := row.text("resource_id") + "\n" + timeOrNull(row, "ts_hour").asText().slice(0, 10)
+        out.put(key, out.getOr(key, 0) + row.num("value"))
+        hours.put(key, hours.getOr(key, 0) + 1)
+    }
+    for key in hours.keys() { out.put(key, out.getOr(key, 0) / hours.getOr(key, 1)) }
+    return out
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func readings_are_kept_once_and_averaged() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        of := Measured { orgId: "o", accountId: "a", resourceId: "r", pluginId: "p", resourceTypeId: "t" }
+        start := 1766656800000
+        series := [Json { label: "CPU", unit: "%", points: [Json { timestamp: start, value: 10 }, Json { timestamp: start + 30000, value: 30 }, Json { timestamp: start + 60000, value: 50 }] }]
+        keepSeries(db, of, series)
+        keepSeries(db, of, series)
+        fine := seriesBetween(db, "o", "r", start - 1000, start + HOUR)
+        assertEq(fine[0].rows("points").length, 3)
+        assertEq(fine[0].text("unit"), "%")
+        minutes := seriesBetween(db, "o", "r", start - 3 * HOUR, start + HOUR)[0].rows("points")
+        assertEq(minutes.length, 2)
+        assertEq(minutes[0].num("value"), 20)
+        assertEq(seriesBetween(db, "o", "r", start - 9 * DAY, start + HOUR)[0].rows("points")[0].num("value"), 30)
+        assertEq(averages(db, "o", "CPU", start, start + HOUR).getOr("r", 0), 35)
+        keepSeries(db, of, [Json { label: "CPU", unit: "%", points: [Json { timestamp: start + 2 * HOUR, value: 90 }, Json { timestamp: start + DAY, value: 7 }] }])
+        days := dailyAverages(db, "o", "CPU", ["r", "x"], start - DAY, start + 2 * DAY)
+        assertEq(days.getOr("r\n2025-12-25", 0), 60)
+        assertEq(days.getOr("r\n2025-12-26", 0), 7)
+        assertEq(days.size(), 2)
+        assertEq(seriesBetween(db, "other", "r", start - 1000, start + HOUR).length, 0)
+    }
+}

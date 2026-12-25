@@ -1,0 +1,75 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { hostCount } from "./model"
+
+func diffColor(kind: string) string {
+    if kind == "added" { return "text-success leading-5" }
+    if kind == "removed" { return "text-danger leading-5" }
+    if kind == "skipped" { return "text-on-surface-faint leading-5" }
+    return "text-on-surface-secondary leading-5"
+}
+
+func OutputGroup(item: string, revision: number) {
+    var show = false
+    var opened = -1
+    if opened != revision {
+        show = false
+        opened = revision
+    }
+    badge := jsonField(item,"badge")
+    failed := badge == "failed"
+    output := jsonField(item,"output")
+    hosts := jsonSubArray(item,"hosts")
+    lines := jsonSubArray(item,"diff")
+    return (
+        <div class={failed ? "flex flex-col border border-red-500/50 rounded shrink-0" : badge == "outlier" ? "flex flex-col border border-amber-500/50 rounded shrink-0" : "flex flex-col border border-border rounded shrink-0"}>
+            <div class="flex flex-wrap items-center gap-2 px-3 py-2">
+                <span class={failed ? "text-[11px] leading-[16.5px] px-1.5 py-0.5 rounded font-medium bg-red-500/10 text-danger" : badge == "outlier" ? "text-[11px] leading-[16.5px] px-1.5 py-0.5 rounded font-medium bg-amber-500/10 text-warning" : "text-[11px] leading-[16.5px] px-1.5 py-0.5 rounded font-medium bg-accent-muted text-accent-on-muted"}>{badge}</span>
+                <span class="text-sm text-on-surface">{hostCount(hosts.length)}</span>
+                {!failed ? (
+                    <span class="text-xs text-on-surface-muted">{"exit " + jsonField(item,"code")}</span>
+                ) : null}
+                {!failed ? (
+                    <button class="ml-auto text-xs text-on-surface-muted hover:text-on-surface" onClick={() => { show = !show }}>{show ? "Hide output" : "Show output"}</button>
+                ) : null}
+            </div>
+            <div class="px-3 pb-2 flex flex-wrap gap-1">
+                {hosts.map((host) => (
+                    <span title={jsonField(host,"error")} class="text-[11px] leading-[16.5px] px-1.5 py-0.5 rounded bg-surface-overlay text-on-surface-secondary">{jsonField(host,"label")}</span>
+                ))}
+            </div>
+            {lines.length > 0 ? (
+                <div class="flex flex-col border-t border-border px-3 py-2 overflow-x-auto">
+                    <span class="text-[11px] leading-[16.5px] text-on-surface-faint mb-1">Diff vs majority output (green = only on these hosts, red = missing here)</span>
+                    <div class="flex flex-col text-xs font-mono leading-5 whitespace-pre">
+                        {lines.map((line) => (<span class={diffColor(jsonField(line,"type"))}>{jsonField(line,"line")}</span>))}
+                    </div>
+                </div>
+            ) : null}
+            {failed || show ? (
+                <div class="flex flex-col border-t border-border px-3 py-2 overflow-x-auto">
+                    <span class={failed ? "text-xs font-mono text-danger whitespace-pre-wrap" : "text-xs font-mono text-on-surface-secondary whitespace-pre-wrap max-h-64 overflow-y-auto"}>{output == "" ? "(no output)" : output}</span>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func FanoutResults(view: string, command: string, revision: number, back: () => void) {
+    return (
+        <div class="flex flex-col gap-3 p-3 flex-1 min-h-0 overflow-y-auto" id="fanout-results">
+            <div class="flex items-center gap-3 shrink-0">
+                <button class="flex items-center gap-1 px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay" onClick={back}>
+                    <icon name="arrow-left" class="size-3" />
+                    <span>New run</span>
+                </button>
+                <div class="flex flex-col min-w-0">
+                    <span class="text-sm font-mono text-on-surface truncate">{command}</span>
+                    <span class="text-xs text-on-surface-muted">{jsonField(view,"summary")}</span>
+                </div>
+            </div>
+            {jsonSubArray(view,"groups").map((item) => (
+                <OutputGroup item={item} revision={revision} />
+            ))}
+        </div>
+    )
+}

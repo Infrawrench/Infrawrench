@@ -1,0 +1,408 @@
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { finite, floor, parseNumber } from "std/math"
+import { contains, join, len, split, trim } from "std/str"
+import { compareLabels } from "std/intl"
+import { isoFromMillis, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, recordAuditEvent, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, findRows, refusal, refused } from "./found"
+import { isTrue } from "./team"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { backupCoverage, drillStanding } from "./backups"
+import { readOnly, wholeOrg } from "./cost_rows"
+import { Item, inventory } from "./inventory"
+import { dayOf, dayPlus } from "./ranges"
+
+// Backup coverage, the policies it is held to, and the log of restore drills.
+
+const MOST_POLICIES = 50
+const OUTCOMES = ["verified", "restored-unverified", "failed", "blocked"]
+const DRILLS = "SELECT d.*, u.display_name AS performed_by_name FROM restore_drills d LEFT JOIN users u ON u.id = d.performed_by_user_id WHERE d.organization_id = $1"
+
+func orNull(value: Json) Json { return value.present() ? value : jsonValue(null) }
+
+func written(text: string) Json { return trim(text) != "" ? jsonValue(trim(text)) : jsonValue(null) }
+
+func changed(db: SqlDb, sql: string, args: Json[]) string {
+    return match sqlExec(db, sql, args) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+}
+
+// Policies -------------------------------------------------------------------
+
+func typesIn(text: string) string[] {
+    var out: string[] = []
+    for part in split(text, ",") { if trim(part) != "" { out.push(trim(part)) } }
+    return out
+}
+
+func policyOf(row: Json) Json {
+    return Json {
+        id: row.get("id"),
+        name: row.get("name"),
+        resourceTypeIds: jsonValue(typesIn(row.text("resource_type_ids"))),
+        tagKey: orNull(row.get("tag_key")),
+        tagValue: orNull(row.get("tag_value")),
+        maxRpoHours: orNull(row.get("max_rpo_hours")),
+        minRetentionDays: orNull(row.get("min_retention_days")),
+        enabled: isTrue(row, "enabled"),
+        createdAt: timeOrNull(row, "created_at"),
+        updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func policiesOf(db: SqlDb, orgId: string) Outcome {
+    found := findRows(db, "SELECT * FROM backup_policies WHERE organization_id = $1", [jsonValue(orgId)])
+    if found.problem != "" { return broken("[backups]", found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(policyOf(row)) }
+    return done(jsonValue(sorted(out, (a: Json, b: Json) => {
+        later := isoMillis(b.text("createdAt")) - isoMillis(a.text("createdAt"))
+        return later != 0 ? later : compareLabels(a.text("id"), b.text("id"))
+    })))
+}
+
+// What is wrong with a policy, or "".
+export func policyProblem(policy: Json) string {
+    name := trim(policy.text("name"))
+    if name == "" { return "A policy needs a name" }
+    if len(name) > 120 { return "The name must be at most 120 characters" }
+    if policy.rows("resourceTypeIds").length > 100 { return "A policy can select at most 100 resource types" }
+    if len(policy.text("tagKey")) > 128 { return "The tag key must be at most 128 characters" }
+    if len(policy.text("tagValue")) > 256 { return "The tag value must be at most 256 characters" }
+    if policy.text("tagValue") != "" && policy.text("tagKey") == "" { return "A tag value needs a tag key" }
+    rpo := policy.get("maxRpoHours")
+    if rpo.present() && (rpo.asNum() < 1 || rpo.asNum() > 8760) { return "maxRpoHours must be between 1 and 8760" }
+    kept := policy.get("minRetentionDays")
+    if kept.present() && (kept.asNum() < 1 || kept.asNum() > 3650) { return "minRetentionDays must be between 1 and 3650" }
+    return !rpo.present() && !kept.present() ? "A policy must set an RPO, a minimum retention, or both" : ""
+}
+
+func wholeOrNull(body: Json, key: string) string {
+    value := body.get(key)
+    if !value.exists() || value.kind() == "null" { return "" }
+    return value.kind() != "number" || value.asNum() != floor(value.asNum()) ? key + " must be a whole number or null" : ""
+}
+
+func textProblem(body: Json, key: string) string {
+    value := body.get(key)
+    return value.exists() && value.kind() != "null" && value.kind() != "string" ? key + " must be a string or null" : ""
+}
+
+// The settings somebody sent, each of the right kind; null clears one.
+func sentPolicy(body: Json) Outcome {
+    types := body.get("resourceTypeIds")
+    if types.exists() {
+        if types.kind() != "array" { return refused(400, "resourceTypeIds must be an array of strings") }
+        for one in types.list() { if one.kind() != "string" { return refused(400, "resourceTypeIds must be an array of strings") } }
+    }
+    for problem in [textProblem(body, "tagKey"), textProblem(body, "tagValue"), wholeOrNull(body, "maxRpoHours"), wholeOrNull(body, "minRetentionDays")] { if problem != "" { return refused(400, problem) } }
+    if body.get("enabled").exists() && body.get("enabled").kind() != "boolean" { return refused(400, "enabled must be a boolean") }
+    var out = Json {}
+    for key in ["name", "resourceTypeIds", "tagKey", "tagValue", "maxRpoHours", "minRetentionDays", "enabled"] { if body.get(key).exists() { out = out.set(key, body.get(key)) } }
+    return done(out)
+}
+
+// The columns after the id and organization, as they are stored.
+func policyArgs(policy: Json) Json[] {
+    var types: string[] = []
+    for one in policy.rows("resourceTypeIds") { if trim(one.asText()) != "" && !includes(types, trim(one.asText())) { types.push(trim(one.asText())) } }
+    tagKey := written(policy.text("tagKey"))
+    return [
+        jsonValue(trim(policy.text("name"))), jsonValue(join(types, ",")), tagKey, tagKey.present() ? written(policy.text("tagValue")) : jsonValue(null),
+        orNull(policy.get("maxRpoHours")), orNull(policy.get("minRetentionDays")), jsonValue(!policy.get("enabled").exists() || policy.flag("enabled"))
+    ]
+}
+
+func policyBy(ctx: RouteContext, id: string) Outcome {
+    found := findRow(ctx.db, "SELECT * FROM backup_policies WHERE organization_id = $1 AND id = $2", [jsonValue(paramOf(ctx, "orgId")), jsonValue(id)])
+    if found.problem != "" { return broken("[backups]", found.problem) }
+    return found.row.present() ? done(policyOf(found.row)) : refused(404, "No such backup policy")
+}
+
+func createPolicy(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    if body.get("name").kind() != "string" { return jsonError(400, "name is required") }
+    sent := sentPolicy(body)
+    if sent.problem != "" { return refusal(sent) }
+    problem := policyProblem(sent.value)
+    if problem != "" { return jsonError(400, problem) }
+    id := uuid()
+    a := policyArgs(sent.value)
+    var full = false
+    failed := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "backup-policies:" + orgId)
+        held := rowsIn(batch, "SELECT id FROM backup_policies WHERE organization_id = $1", [jsonValue(orgId)])
+        full = held.length >= MOST_POLICIES
+        if full { return }
+        changeIn(batch, "INSERT INTO backup_policies (id, organization_id, name, resource_type_ids, tag_key, tag_value, max_rpo_hours, min_retention_days, enabled, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)", [
+            jsonValue(id), jsonValue(orgId), a[0], a[1], a[2], a[3], a[4], a[5], a[6], written(ctx.principal.userId), jsonValue(isoFromMillis(currentMillis(ctx.services)))
+        ])
+    })
+    if failed != "" { return refusal(broken("[backups]", failed)) }
+    if full { return jsonError(409, "An organization can have at most " + MOST_POLICIES + " backup policies") }
+    made := policyBy(ctx, id)
+    if made.problem != "" { return refusal(made) }
+    p := made.value
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "backup_policy.create", "backup_policy", id, Json { name: p.get("name"), maxRpoHours: p.get("maxRpoHours"), minRetentionDays: p.get("minRetentionDays") })
+    return httpJson(200, p, Json {})
+}
+
+func updatePolicy(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "policyId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    if body.get("name").exists() && body.get("name").kind() != "string" { return jsonError(400, "name must be a string") }
+    sent := sentPolicy(body)
+    if sent.problem != "" { return refusal(sent) }
+    if sent.value.keys().length == 0 { return jsonError(400, "No changes supplied") }
+    current := policyBy(ctx, id)
+    if current.problem != "" { return refusal(current) }
+    // Judged as a whole: clearing one demand is fine while the other stays.
+    next := current.value.merge(sent.value)
+    problem := policyProblem(next)
+    if problem != "" { return jsonError(400, problem) }
+    a := policyArgs(next)
+    failed := changed(ctx.db, "UPDATE backup_policies SET name = $3, resource_type_ids = $4, tag_key = $5, tag_value = $6, max_rpo_hours = $7, min_retention_days = $8, enabled = $9, updated_at = $10 WHERE organization_id = $1 AND id = $2", [
+        jsonValue(orgId), jsonValue(id), a[0], a[1], a[2], a[3], a[4], a[5], a[6], jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    ])
+    if failed != "" { return refusal(broken("[backups]", failed)) }
+    made := policyBy(ctx, id)
+    if made.problem != "" { return refusal(made) }
+    p := made.value
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "backup_policy.update", "backup_policy", id, Json { name: p.get("name"), maxRpoHours: p.get("maxRpoHours"), minRetentionDays: p.get("minRetentionDays"), enabled: p.get("enabled") })
+    return httpJson(200, p, Json {})
+}
+
+// Deletes one row of `table`, or says `missing`.
+func remove(ctx: RouteContext, table: string, id: string, missing: string, kind: string, action: string) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    args := [jsonValue(orgId), jsonValue(id)]
+    had := findRow(ctx.db, "SELECT id FROM " + table + " WHERE organization_id = $1 AND id = $2", args)
+    if had.problem != "" { return refusal(broken("[backups]", had.problem)) }
+    if !had.row.present() { return jsonError(404, missing) }
+    failed := changed(ctx.db, "DELETE FROM " + table + " WHERE organization_id = $1 AND id = $2", args)
+    if failed != "" { return refusal(broken("[backups]", failed)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, action, kind, id, Json {})
+    return httpReply(204, Json {}, "")
+}
+
+// Coverage -------------------------------------------------------------------
+
+// What each resource cost over the last 30 days, by account and provider id.
+func recentCosts(db: SqlDb, orgId: string, now: number) Dict<Json> {
+    out := dict<Json>()
+    today := dayOf(now)
+    for row in readOnly(wholeOrg(db, orgId), ["account_id", "resource_id", "currency"], dayPlus(today, -29), today, "", []).rows {
+        if row.text("resourceId") == "" { continue }
+        key := row.text("accountId") + "\n" + row.text("resourceId")
+        held := out.getOr(key, Json { amount: 0, currency: row.text("currency") })
+        // Billed in two currencies, so there is no one total.
+        currency := held.text("currency") == row.text("currency") ? held.text("currency") : ""
+        out.put(key, Json { amount: held.num("amount") + row.num("amount"), currency })
+    }
+    return out
+}
+
+export func coverageOf(ctx: RouteContext, orgId: string) Json {
+    now := currentMillis(ctx.services)
+    return backupCoverage(inventory(ctx.services, orgId), policiesOf(ctx.db, orgId).value.list(), recentCosts(ctx.db, orgId, now), now)
+}
+
+// For the weekly digest, which says nothing of what backups cost.
+export func weekCoverage(services: ApiServices, orgId: string, items: Item[]) Json {
+    return backupCoverage(items, policiesOf(services.db, orgId).value.list(), dict<Json>(), currentMillis(services))
+}
+
+// Drills ---------------------------------------------------------------------
+
+// The resource's names come from the coverage report, where they are known:
+// a drill on something since deleted stays in the log without them.
+func drillOf(row: Json) Json {
+    none := jsonValue(null)
+    return Json {
+        id: row.get("id"),
+        resourceId: row.get("resource_id"),
+        resourceName: none,
+        accountId: none,
+        accountName: none,
+        performedAt: timeOrNull(row, "performed_at"),
+        outcome: row.get("outcome"),
+        rtoMinutes: orNull(row.get("rto_minutes")),
+        restoredFrom: orNull(row.get("restored_from")),
+        notes: orNull(row.get("notes")),
+        performedByUserId: orNull(row.get("performed_by_user_id")),
+        performedByName: orNull(row.get("performed_by_name")),
+        createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+func drillSummary(rows: Json[]) Json {
+    var counts = Json { verified: 0, stale: 0, failed: 0, never: 0 }
+    var times: number[] = []
+    for row in rows {
+        standing := row.text("standing")
+        counts = counts.set(standing, jsonValue(counts.num(standing) + 1))
+        // A time measured on a system that has changed since says nothing.
+        if standing == "verified" && row.get("verifiedRtoMinutes").present() { times.push(row.num("verifiedRtoMinutes")) }
+    }
+    rising := sorted(times, (a: number, b: number) => a - b)
+    n := rising.length
+    return Json {
+        eligibleCount: rows.length,
+        verifiedCount: counts.num("verified"),
+        staleCount: counts.num("stale"),
+        failedCount: counts.num("failed"),
+        neverCount: counts.num("never"),
+        worstRtoMinutes: n > 0 ? jsonValue(rising[n - 1]) : jsonValue(null),
+        medianRtoMinutes: n > 0 ? jsonValue(rising[floor((n - 1) / 2)]) : jsonValue(null)
+    }
+}
+
+func drillCoverage(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    // "validDays=" is a wrong number, not one left out.
+    validDays := contains(ctx.req.url(), "validDays=") ? parseNumber(ctx.req.queryParam("validDays")) : 180
+    if !finite(validDays) || validDays != floor(validDays) || validDays < 7 || validDays > 730 { return jsonError(400, "validDays must be a whole number between 7 and 730") }
+    now := currentMillis(ctx.services)
+    found := findRows(ctx.db, DRILLS + " ORDER BY d.performed_at", [jsonValue(orgId)])
+    if found.problem != "" { return refusal(broken("[backups]", found.problem)) }
+    names := dict<Json>()
+    // Only what has something to restore from is asked about its restore.
+    eligible := dict<bool>()
+    known := coverageOf(ctx, orgId).rows("resources")
+    for r in known {
+        names.put(r.text("resourceId"), Json { resourceName: r.get("displayName"), accountId: r.get("accountId"), accountName: r.get("accountName") })
+        if includes(["protected", "automated"], r.text("state")) { eligible.put(r.text("resourceId"), true) }
+    }
+    byResource := dict<Json[]>()
+    var none: Json[] = []
+    for row in found.rows {
+        id := row.text("resource_id")
+        var own = byResource.getOr(id, none)
+        if own.length == 0 { own = [] }
+        own.push(drillOf(row).merge(names.getOr(id, Json {})))
+        byResource.put(id, own)
+    }
+    var rows: Json[] = []
+    for r in known {
+        id := r.text("resourceId")
+        if eligible.has(id) { rows.push(Json { resourceId: id, resourceTypeId: r.get("resourceTypeId") }.merge(names.getOr(id, Json {})).merge(drillStanding(byResource.getOr(id, none), validDays, now))) }
+    }
+    var orphaned: Json[] = []
+    for id in byResource.keys() { if !eligible.has(id) { for drill in byResource.getOr(id, none) { orphaned.push(drill) } } }
+    return httpJson(200, Json {
+        rows,
+        summary: drillSummary(rows),
+        validDays,
+        orphanedDrills: sorted(orphaned, (a: Json, b: Json) => isoMillis(b.text("performedAt")) - isoMillis(a.text("performedAt"))),
+        generatedAt: isoFromMillis(now)
+    }, Json {})
+}
+
+func drillLog(ctx: RouteContext) HttpReply {
+    resourceId := ctx.req.queryParam("resourceId")
+    var args = [jsonValue(paramOf(ctx, "orgId"))]
+    if resourceId != "" { args.push(jsonValue(resourceId)) }
+    found := findRows(ctx.db, DRILLS + (resourceId != "" ? " AND d.resource_id = $2" : "") + " ORDER BY d.performed_at DESC LIMIT 200", args)
+    if found.problem != "" { return refusal(broken("[backups]", found.problem)) }
+    var drills: Json[] = []
+    for row in found.rows { drills.push(drillOf(row)) }
+    return httpJson(200, Json { drills }, Json {})
+}
+
+// What is wrong with a drill somebody recorded, or "".
+export func drillProblem(body: Json, now: number) string {
+    if body.text("resourceId") == "" { return "Choose the resource whose backup you restored." }
+    at := isoMillis(body.text("performedAt"))
+    if !finite(at) { return "When was the drill performed?" }
+    // Always a typo, and it would claim the backup is fine.
+    if at > now + 60000 { return "A drill cannot be in the future." }
+    outcome := body.text("outcome")
+    rto := body.get("rtoMinutes")
+    if rto.present() {
+        if rto.asNum() < 0 { return "The time to restore must be a positive number of minutes." }
+        if rto.asNum() > 10080 { return "A drill taking more than a week is a migration, not a drill." }
+        if outcome == "blocked" { return "A blocked drill has no restore time; it never got that far." }
+    }
+    if len(body.text("notes")) > 4000 { return "Notes must be 4000 characters or fewer." }
+    if len(body.text("restoredFrom")) > 300 { return "\"Restored from\" must be 300 characters or fewer." }
+    return outcome == "verified" && !rto.present() ? "A verified drill needs the measured time to restore; that is the number nobody else can supply." : ""
+}
+
+func recordDrill(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    if body.get("resourceId").kind() != "string" { return jsonError(400, "resourceId is required") }
+    if body.get("performedAt").kind() != "string" { return jsonError(400, "performedAt is required") }
+    if body.get("outcome").kind() != "string" || !includes(OUTCOMES, body.text("outcome")) { return jsonError(400, "outcome must be one of " + join(OUTCOMES, ", ")) }
+    now := currentMillis(ctx.services)
+    for problem in [wholeOrNull(body, "rtoMinutes"), textProblem(body, "restoredFrom"), textProblem(body, "notes"), drillProblem(body, now)] { if problem != "" { return jsonError(400, problem) } }
+    id := uuid()
+    failed := changed(ctx.db, "INSERT INTO restore_drills (id, organization_id, resource_id, performed_at, outcome, rto_minutes, restored_from, notes, performed_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", [
+        jsonValue(id), jsonValue(orgId), body.get("resourceId"), jsonValue(isoFromMillis(isoMillis(body.text("performedAt")))), body.get("outcome"),
+        orNull(body.get("rtoMinutes")), written(body.text("restoredFrom")), written(body.text("notes")), written(ctx.principal.userId), jsonValue(isoFromMillis(now))
+    ])
+    if failed != "" { return refusal(broken("[backups]", failed)) }
+    made := findRow(ctx.db, DRILLS + " AND d.id = $2", [jsonValue(orgId), jsonValue(id)])
+    if made.problem != "" { return refusal(broken("[backups]", made.problem)) }
+    drill := drillOf(made.row)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "restore_drill.record", "restore_drill", id, Json { resourceId: drill.get("resourceId"), outcome: drill.get("outcome"), rtoMinutes: drill.get("rtoMinutes") })
+    return httpJson(200, drill, Json {})
+}
+
+export func backupRoutes() Route[] {
+    route := (method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId/backups" + path, auth: "org", permission, handler }
+    return [
+        route("GET", "", "resources:read", (ctx: RouteContext) => httpJson(200, coverageOf(ctx, paramOf(ctx, "orgId")), Json {})),
+        route("GET", "/drills", "resources:read", (ctx: RouteContext) => drillCoverage(ctx)),
+        route("POST", "/drills", "resources:write", (ctx: RouteContext) => recordDrill(ctx)),
+        route("GET", "/drills/log", "resources:read", (ctx: RouteContext) => drillLog(ctx)),
+        route("DELETE", "/drills/:drillId", "resources:write", (ctx: RouteContext) => remove(ctx, "restore_drills", paramOf(ctx, "drillId"), "No such drill", "restore_drill", "restore_drill.delete")),
+        route("GET", "/policies", "resources:read", (ctx: RouteContext) => {
+            held := policiesOf(ctx.db, paramOf(ctx, "orgId"))
+            return held.problem != "" ? refusal(held) : httpJson(200, Json { policies: held.value }, Json {})
+        }),
+        route("POST", "/policies", "org:settings:write", (ctx: RouteContext) => createPolicy(ctx)),
+        route("PATCH", "/policies/:policyId", "org:settings:write", (ctx: RouteContext) => updatePolicy(ctx)),
+        route("DELETE", "/policies/:policyId", "org:settings:write", (ctx: RouteContext) => remove(ctx, "backup_policies", paramOf(ctx, "policyId"), "No such backup policy", "backup_policy", "backup_policy.delete"))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_drill_says_what_it_measured() {
+        now := 1767225600000
+        drill := Json { resourceId: "r", performedAt: "2025-12-31T00:00:00Z", outcome: "verified", rtoMinutes: 20 }
+        assertEq(drillProblem(drill, now), "")
+        assertEq(drillProblem(drill.set("outcome", jsonValue("blocked")), now), "A blocked drill has no restore time; it never got that far.")
+        assertEq(drillProblem(drill.dropKey("rtoMinutes"), now), "A verified drill needs the measured time to restore; that is the number nobody else can supply.")
+        assertEq(drillProblem(drill.set("performedAt", jsonValue("2026-02-01T00:00:00Z")), now), "A drill cannot be in the future.")
+    }
+
+    [test]
+    func a_policy_demands_something() {
+        assertEq(policyProblem(Json { name: "Daily", maxRpoHours: 24 }), "")
+        assertEq(policyProblem(Json { name: "Daily" }), "A policy must set an RPO, a minimum retention, or both")
+        assertEq(policyProblem(Json { name: "Daily", maxRpoHours: 24, tagValue: "x" }), "A tag value needs a tag key")
+    }
+
+    [test]
+    func the_median_time_is_one_that_was_measured() {
+        row := (minutes: number) => Json { standing: "verified", verifiedRtoMinutes: minutes }
+        assertEq(drillSummary([row(30), row(10), row(20), row(40)]).num("medianRtoMinutes"), 20)
+    }
+}

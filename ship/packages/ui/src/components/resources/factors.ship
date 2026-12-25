@@ -1,0 +1,288 @@
+// Location-based intensity in g CO2e/kWh. Source data shared with
+// client-core/carbon-factors (Cloud Carbon Footprint and Ember 2024).
+// An unknown site has no forecast. Never replace it with a world average.
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+
+export func intensity(grid: string, site: string) Json {
+    if grid == "aws" {
+        table := Json {
+            "us-east-1": 365.1,
+            "us-east-2": 376.1,
+            "us-west-1": 298.7,
+            "us-west-2": 298.7,
+            "us-gov-east-1": 365.1,
+            "us-gov-west-1": 298.7,
+            "af-south-1": 757.4,
+            "ap-east-1": 673.5,
+            "ap-east-2": 641.4,
+            "ap-south-1": 951.8,
+            "ap-south-2": 951.8,
+            "ap-northeast-1": 439.8,
+            "ap-northeast-2": 477.4,
+            "ap-northeast-3": 439.8,
+            "ap-southeast-1": 494.5,
+            "ap-southeast-2": 580.2,
+            "ap-southeast-3": 717.7,
+            "ap-southeast-4": 580.2,
+            "ap-southeast-5": 620.5,
+            "ap-southeast-6": 79.4,
+            "ap-southeast-7": 508.2,
+            "ca-central-1": 115.4,
+            "ca-west-1": 115.4,
+            "cn-north-1": 537.4,
+            "cn-northwest-1": 537.4,
+            "eu-central-1": 368,
+            "eu-central-2": 368,
+            "eu-west-1": 305,
+            "eu-west-2": 305,
+            "eu-west-3": 74,
+            "eu-south-1": 297,
+            "eu-south-2": 178,
+            "eu-north-1": 8,
+            "il-central-1": 539.8,
+            "me-south-1": 505.5,
+            "me-central-1": 365.2,
+            "mx-central-1": 419,
+            "sa-east-1": 64
+        }
+        value := table.get(site)
+        if value.kind() == "number" { return Json { gPerKwh: value, basis: "ccf", zone: grid + " " + site } }
+    }
+    if grid == "gcp" {
+        table := Json {
+            "us-central1": 413,
+            "us-central2": 372,
+            "us-east1": 576,
+            "us-east4": 323,
+            "us-east5": 323,
+            "us-west1": 79,
+            "us-west2": 169,
+            "us-west3": 555,
+            "us-west4": 357,
+            "us-south1": 303,
+            "asia-east1": 439,
+            "asia-east2": 505,
+            "asia-northeast1": 453,
+            "asia-northeast2": 296,
+            "asia-northeast3": 357,
+            "asia-south1": 679,
+            "asia-south2": 532,
+            "asia-southeast1": 367,
+            "asia-southeast2": 561,
+            "australia-southeast1": 498,
+            "australia-southeast2": 454,
+            "europe-central2": 643,
+            "europe-north1": 39,
+            "europe-southwest1": 89,
+            "europe-west1": 103,
+            "europe-west2": 106,
+            "europe-west3": 276,
+            "europe-west4": 209,
+            "europe-west6": 15,
+            "europe-west8": 202,
+            "europe-west9": 16,
+            "europe-west10": 276,
+            "europe-west12": 202,
+            "northamerica-northeast1": 5,
+            "northamerica-northeast2": 59,
+            "southamerica-east1": 67,
+            "southamerica-west1": 238,
+            "africa-south1": 657,
+            "europe-north2": 3,
+            "me-central1": 366,
+            "me-central2": 382,
+            "me-west1": 434,
+            "northamerica-south1": 305,
+            "us-east2": 340
+        }
+        value := table.get(site)
+        if value.kind() == "number" { return Json { gPerKwh: value, basis: "ccf", zone: grid + " " + site } }
+    }
+    if grid == "azure" {
+        table := Json {
+            "southafrica": 900.6,
+            "southafricanorth": 900.6,
+            "southafricawest": 900.6,
+            "australia": 790,
+            "australiacentral": 790,
+            "australiacentral2": 790,
+            "australiaeast": 790,
+            "australiasoutheast": 960,
+            "apeast": 710,
+            "apsoutheast": 408,
+            "japaneast": 465.8,
+            "japanwest": 465.8,
+            "japan": 465.8,
+            "korea": 415.6,
+            "koreacentral": 415.6,
+            "koreasouth": 415.6,
+            "asia": 564.7,
+            "asiapacific": 564.7,
+            "eastasia": 710,
+            "southeastasia": 408,
+            "india": 708.2,
+            "centralindia": 708.2,
+            "jioindiacentral": 708.2,
+            "jioindiawest": 708.2,
+            "southindia": 708.2,
+            "westindia": 708.2,
+            "northeurope": 278.6,
+            "westeurope": 328.4,
+            "francecentral": 51.3,
+            "francesouth": 51.3,
+            "france": 51.3,
+            "swedencentral": 5.7,
+            "switzerland": 11.5,
+            "switzerlandnorth": 11.5,
+            "switzerlandwest": 11.5,
+            "uksouth": 225,
+            "ukwest": 225,
+            "uk": 225,
+            "germany": 338.7,
+            "germanynorth": 338.7,
+            "germanywestcentral": 338.7,
+            "norway": 7.6,
+            "norwayeast": 7.6,
+            "norwaywest": 7.6,
+            "uae": 404.1,
+            "uaecentral": 404.1,
+            "uaenorth": 404.1,
+            "canada": 120,
+            "canadacentral": 120,
+            "canadaeast": 120,
+            "centralus": 391,
+            "unitedstates": 391,
+            "eastus": 365.1,
+            "eastus2": 365.1,
+            "eastus3": 365.1,
+            "usnorth": 376.1,
+            "northcentralus": 376.1,
+            "southcentralus": 334.2,
+            "westcentralus": 298.7,
+            "westus": 298.7,
+            "westus2": 298.7,
+            "westus3": 298.7,
+            "brazil": 61.7,
+            "brazilsouth": 61.7,
+            "brazilsoutheast": 61.7
+        }
+        value := table.get(site)
+        if value.kind() == "number" { return Json { gPerKwh: value, basis: "ccf", zone: grid + " " + site } }
+        if site == "polandcentral" { return Json { gPerKwh: 608.2, basis: "ember-2024", zone: "Poland" } }
+        if site == "italynorth" { return Json { gPerKwh: 281.4, basis: "ember-2024", zone: "Italy" } }
+        if site == "qatarcentral" { return Json { gPerKwh: 581.7, basis: "ember-2024", zone: "Qatar" } }
+        if site == "israelcentral" { return Json { gPerKwh: 540.6, basis: "ember-2024", zone: "Israel" } }
+        if site == "spaincentral" { return Json { gPerKwh: 146.2, basis: "ember-2024", zone: "Spain" } }
+        if site == "mexicocentral" { return Json { gPerKwh: 483.1, basis: "ember-2024", zone: "Mexico" } }
+        if site == "newzealandnorth" { return Json { gPerKwh: 112, basis: "ember-2024", zone: "New Zealand" } }
+    }
+    if grid == "digitalocean" {
+        if includes(["nyc1", "nyc3"],site) { return Json { gPerKwh: 376.1, basis: "ccf", zone: "US (RFC)" } }
+        if includes(["sfo1", "sfo2", "sfo3"],site) { return Json { gPerKwh: 298.7, basis: "ccf", zone: "US (WECC)" } }
+        if includes(["atl1", "ric1"],site) { return Json { gPerKwh: 365.1, basis: "ccf", zone: "US (SERC)" } }
+        if site == "tor1" { return Json { gPerKwh: 185.4, basis: "ember-2024", zone: "Canada" } }
+        if includes(["ams2", "ams3"],site) { return Json { gPerKwh: 250.7, basis: "ember-2024", zone: "Netherlands" } }
+        if site == "lon1" { return Json { gPerKwh: 216.5, basis: "ember-2024", zone: "United Kingdom" } }
+        if site == "fra1" { return Json { gPerKwh: 336.4, basis: "ember-2024", zone: "Germany" } }
+        if site == "sgp1" { return Json { gPerKwh: 498.7, basis: "ember-2024", zone: "Singapore" } }
+        if site == "blr1" { return Json { gPerKwh: 705.4, basis: "ember-2024", zone: "India" } }
+        if site == "syd1" { return Json { gPerKwh: 553.8, basis: "ember-2024", zone: "Australia" } }
+    }
+    if grid == "hetzner" {
+        if includes(["fsn1", "nbg1"],site) { return Json { gPerKwh: 336.4, basis: "ember-2024", zone: "Germany" } }
+        if site == "hel1" { return Json { gPerKwh: 66.6, basis: "ember-2024", zone: "Finland" } }
+        if site == "ash" { return Json { gPerKwh: 365.1, basis: "ccf", zone: "US (SERC)" } }
+        if site == "hil" { return Json { gPerKwh: 298.7, basis: "ccf", zone: "US (WECC)" } }
+        if site == "sin" { return Json { gPerKwh: 498.7, basis: "ember-2024", zone: "Singapore" } }
+    }
+    if grid == "fly" {
+        if includes(["iad", "atl", "mia"],site) { return Json { gPerKwh: 365.1, basis: "ccf", zone: "US (SERC)" } }
+        if includes(["ewr", "ord"],site) { return Json { gPerKwh: 376.1, basis: "ccf", zone: "US (RFC)" } }
+        if site == "dfw" { return Json { gPerKwh: 334.2, basis: "ccf", zone: "US (Texas)" } }
+        if includes(["lax", "sjc", "sea", "den", "phx"],site) { return Json { gPerKwh: 298.7, basis: "ccf", zone: "US (WECC)" } }
+        if includes(["yyz", "yul"],site) { return Json { gPerKwh: 185.4, basis: "ember-2024", zone: "Canada" } }
+        if includes(["gru", "gig"],site) { return Json { gPerKwh: 106.1, basis: "ember-2024", zone: "Brazil" } }
+        if site == "scl" { return Json { gPerKwh: 259.9, basis: "ember-2024", zone: "Chile" } }
+        if site == "eze" { return Json { gPerKwh: 344.8, basis: "ember-2024", zone: "Argentina" } }
+        if site == "bog" { return Json { gPerKwh: 298.3, basis: "ember-2024", zone: "Colombia" } }
+        if includes(["gdl", "qro"],site) { return Json { gPerKwh: 483.1, basis: "ember-2024", zone: "Mexico" } }
+        if site == "ams" { return Json { gPerKwh: 250.7, basis: "ember-2024", zone: "Netherlands" } }
+        if site == "cdg" { return Json { gPerKwh: 40.5, basis: "ember-2024", zone: "France" } }
+        if site == "fra" { return Json { gPerKwh: 336.4, basis: "ember-2024", zone: "Germany" } }
+        if site == "lhr" { return Json { gPerKwh: 216.5, basis: "ember-2024", zone: "United Kingdom" } }
+        if site == "arn" { return Json { gPerKwh: 34.9, basis: "ember-2024", zone: "Sweden" } }
+        if site == "waw" { return Json { gPerKwh: 608.2, basis: "ember-2024", zone: "Poland" } }
+        if site == "mad" { return Json { gPerKwh: 146.2, basis: "ember-2024", zone: "Spain" } }
+        if site == "otp" { return Json { gPerKwh: 251.3, basis: "ember-2024", zone: "Romania" } }
+        if site == "jnb" { return Json { gPerKwh: 717.4, basis: "ember-2024", zone: "South Africa" } }
+        if site == "bom" { return Json { gPerKwh: 705.4, basis: "ember-2024", zone: "India" } }
+        if site == "sin" { return Json { gPerKwh: 498.7, basis: "ember-2024", zone: "Singapore" } }
+        if site == "hkg" { return Json { gPerKwh: 675.5, basis: "ember-2024", zone: "Hong Kong" } }
+        if site == "nrt" { return Json { gPerKwh: 483.4, basis: "ember-2024", zone: "Japan" } }
+        if site == "syd" { return Json { gPerKwh: 553.8, basis: "ember-2024", zone: "Australia" } }
+    }
+    if grid == "scaleway" {
+        if site == "fr-par" { return Json { gPerKwh: 40.5, basis: "ember-2024", zone: "France" } }
+        if site == "nl-ams" { return Json { gPerKwh: 250.7, basis: "ember-2024", zone: "Netherlands" } }
+        if site == "pl-waw" { return Json { gPerKwh: 608.2, basis: "ember-2024", zone: "Poland" } }
+        if site == "it-mil" { return Json { gPerKwh: 281.4, basis: "ember-2024", zone: "Italy" } }
+    }
+    if grid == "linode" {
+        if includes(["us-east", "us-ord"],site) { return Json { gPerKwh: 376.1, basis: "ccf", zone: "US (RFC)" } }
+        if site == "us-central" { return Json { gPerKwh: 334.2, basis: "ccf", zone: "US (Texas)" } }
+        if includes(["us-west", "us-sea", "us-lax"],site) { return Json { gPerKwh: 298.7, basis: "ccf", zone: "US (WECC)" } }
+        if includes(["us-southeast", "us-iad", "us-iad-2", "us-mia"],site) { return Json { gPerKwh: 365.1, basis: "ccf", zone: "US (SERC)" } }
+        if site == "ca-central" { return Json { gPerKwh: 185.4, basis: "ember-2024", zone: "Canada" } }
+        if includes(["eu-west", "gb-lon"],site) { return Json { gPerKwh: 216.5, basis: "ember-2024", zone: "United Kingdom" } }
+        if includes(["eu-central", "de-fra-2"],site) { return Json { gPerKwh: 336.4, basis: "ember-2024", zone: "Germany" } }
+        if includes(["fr-par", "fr-par-2"],site) { return Json { gPerKwh: 40.5, basis: "ember-2024", zone: "France" } }
+        if site == "se-sto" { return Json { gPerKwh: 34.9, basis: "ember-2024", zone: "Sweden" } }
+        if site == "es-mad" { return Json { gPerKwh: 146.2, basis: "ember-2024", zone: "Spain" } }
+        if site == "it-mil" { return Json { gPerKwh: 281.4, basis: "ember-2024", zone: "Italy" } }
+        if site == "nl-ams" { return Json { gPerKwh: 250.7, basis: "ember-2024", zone: "Netherlands" } }
+        if includes(["ap-south", "sg-sin-2"],site) { return Json { gPerKwh: 498.7, basis: "ember-2024", zone: "Singapore" } }
+        if includes(["ap-northeast", "jp-tyo-3", "jp-osa"],site) { return Json { gPerKwh: 483.4, basis: "ember-2024", zone: "Japan" } }
+        if includes(["ap-west", "in-bom-2", "in-maa"],site) { return Json { gPerKwh: 705.4, basis: "ember-2024", zone: "India" } }
+        if includes(["ap-southeast", "au-mel"],site) { return Json { gPerKwh: 553.8, basis: "ember-2024", zone: "Australia" } }
+        if site == "br-gru" { return Json { gPerKwh: 106.1, basis: "ember-2024", zone: "Brazil" } }
+    }
+    if grid == "ovh" {
+        if includes(["gra", "sbg", "rbx", "eu-west-par"],site) { return Json { gPerKwh: 40.5, basis: "ember-2024", zone: "France" } }
+        if site == "de" { return Json { gPerKwh: 336.4, basis: "ember-2024", zone: "Germany" } }
+        if site == "uk" { return Json { gPerKwh: 216.5, basis: "ember-2024", zone: "United Kingdom" } }
+        if site == "waw" { return Json { gPerKwh: 608.2, basis: "ember-2024", zone: "Poland" } }
+        if site == "bhs" { return Json { gPerKwh: 185.4, basis: "ember-2024", zone: "Canada" } }
+        if site == "us-east-va" { return Json { gPerKwh: 365.1, basis: "ccf", zone: "US (SERC)" } }
+        if site == "us-west-or" { return Json { gPerKwh: 298.7, basis: "ccf", zone: "US (WECC)" } }
+        if site == "sgp" { return Json { gPerKwh: 498.7, basis: "ember-2024", zone: "Singapore" } }
+        if site == "syd" { return Json { gPerKwh: 553.8, basis: "ember-2024", zone: "Australia" } }
+        if site == "ynm" { return Json { gPerKwh: 705.4, basis: "ember-2024", zone: "India" } }
+        if site == "eu-south-mil" { return Json { gPerKwh: 281.4, basis: "ember-2024", zone: "Italy" } }
+    }
+    if grid == "oracle-cloud" {
+        if site == "us-ashburn-1" { return Json { gPerKwh: 365.1, basis: "ccf", zone: "US (SERC)" } }
+        if includes(["us-phoenix-1", "us-sanjose-1", "us-boardman-1"],site) { return Json { gPerKwh: 298.7, basis: "ccf", zone: "US (WECC)" } }
+        if includes(["us-chicago-1", "us-columbus-1"],site) { return Json { gPerKwh: 376.1, basis: "ccf", zone: "US (RFC)" } }
+        if includes(["ca-montreal-1", "ca-toronto-1"],site) { return Json { gPerKwh: 185.4, basis: "ember-2024", zone: "Canada" } }
+        if includes(["mx-queretaro-1", "mx-monterrey-1"],site) { return Json { gPerKwh: 483.1, basis: "ember-2024", zone: "Mexico" } }
+        if includes(["sa-saopaulo-1", "sa-vinhedo-1", "sa-riodejaneiro-2"],site) { return Json { gPerKwh: 106.1, basis: "ember-2024", zone: "Brazil" } }
+        if includes(["sa-santiago-1", "sa-valparaiso-1"],site) { return Json { gPerKwh: 259.9, basis: "ember-2024", zone: "Chile" } }
+        if site == "sa-bogota-1" { return Json { gPerKwh: 298.3, basis: "ember-2024", zone: "Colombia" } }
+        if includes(["uk-london-1", "uk-cardiff-1"],site) { return Json { gPerKwh: 216.5, basis: "ember-2024", zone: "United Kingdom" } }
+        if site == "eu-amsterdam-1" { return Json { gPerKwh: 250.7, basis: "ember-2024", zone: "Netherlands" } }
+        if includes(["eu-frankfurt-1", "eu-frankfurt-2"],site) { return Json { gPerKwh: 336.4, basis: "ember-2024", zone: "Germany" } }
+        if includes(["eu-paris-1", "eu-marseille-1"],site) { return Json { gPerKwh: 40.5, basis: "ember-2024", zone: "France" } }
+        if includes(["eu-madrid-1", "eu-madrid-2", "eu-madrid-3"],site) { return Json { gPerKwh: 146.2, basis: "ember-2024", zone: "Spain" } }
+        if includes(["eu-milan-1", "eu-turin-1"],site) { return Json { gPerKwh: 281.4, basis: "ember-2024", zone: "Italy" } }
+        if site == "eu-stockholm-1" { return Json { gPerKwh: 34.9, basis: "ember-2024", zone: "Sweden" } }
+        if site == "il-jerusalem-1" { return Json { gPerKwh: 540.6, basis: "ember-2024", zone: "Israel" } }
+        if includes(["me-abudhabi-1", "me-dubai-1"],site) { return Json { gPerKwh: 467.5, basis: "ember-2024", zone: "United Arab Emirates" } }
+        if site == "af-johannesburg-1" { return Json { gPerKwh: 717.4, basis: "ember-2024", zone: "South Africa" } }
+        if includes(["ap-mumbai-1", "ap-hyderabad-1"],site) { return Json { gPerKwh: 705.4, basis: "ember-2024", zone: "India" } }
+        if includes(["ap-singapore-1", "ap-singapore-2"],site) { return Json { gPerKwh: 498.7, basis: "ember-2024", zone: "Singapore" } }
+        if includes(["ap-tokyo-1", "ap-osaka-1"],site) { return Json { gPerKwh: 483.4, basis: "ember-2024", zone: "Japan" } }
+        if includes(["ap-sydney-1", "ap-melbourne-1"],site) { return Json { gPerKwh: 553.8, basis: "ember-2024", zone: "Australia" } }
+    }
+    return jsonValue(null)
+}

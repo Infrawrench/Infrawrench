@@ -1,0 +1,373 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, Dict } from "std/collections"
+
+export func pluginId() string {
+    return "pagerduty"
+}
+
+export func teamNamesOf(teams: Json[]) Dict<string> {
+    out := dict<string>()
+    for t in teams {
+        tid := t.text("id")
+        nm := t.text("name")
+        if tid != "" && nm != "" {
+            out.put(tid, nm)
+        }
+    }
+    return out
+}
+
+func teamNameFor(teamObj: Json, names: Dict<string>) string {
+    if teamObj.kind() != "object" { return "" }
+    if teamObj.text("summary") != "" { return teamObj.text("summary") }
+    tid := teamObj.text("id")
+    if tid != "" { return names.getOr(tid, "") }
+    return ""
+}
+
+export func resourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func cleanFields(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        v := fields.get(k)
+        if !v.present() { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    stamp := isoFromMillis(now())
+    var res = Json {
+        id: resourceId(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    if parentResourceId != "" {
+        res = res.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return res
+}
+
+func refNames(refs: Json[]) string {
+    var out: string[] = []
+    for r in refs {
+        nm := r.text("summary") != "" ? r.text("summary") : r.text("id")
+        if nm != "" { out.push(nm) }
+    }
+    return join(out, ", ")
+}
+
+func refIds(refs: Json[]) string {
+    var out: string[] = []
+    for r in refs {
+        rid := r.text("id")
+        if rid != "" { out.push(rid) }
+    }
+    return join(out, ",")
+}
+
+func secondsToMinutes(val: Json) Json {
+    if val.kind() == "number" {
+        return jsonValue(round(val.asNum() / 60))
+    }
+    return jsonValue(null)
+}
+
+export func mapService(accountId: string, s: Json) Json {
+    id := s.text("id")
+    urgRule := s.get("incident_urgency_rule")
+    urgency := urgRule.text("type") == "constant" ? urgRule.text("urgency") : urgRule.text("type")
+
+    var fields = Json {
+        name: s.get("name"),
+        description: s.get("description").present() ? s.text("description") : "",
+        status: s.get("status"),
+        escalationPolicyId: s.get("escalation_policy").get("id"),
+        escalationPolicyName: s.get("escalation_policy").get("summary"),
+        autoResolveMinutes: secondsToMinutes(s.get("auto_resolve_timeout")),
+        acknowledgementTimeoutMinutes: secondsToMinutes(s.get("acknowledgement_timeout")),
+        alertCreation: s.get("alert_creation"),
+        teams: refNames(s.rows("teams")),
+        teamIds: refIds(s.rows("teams")),
+        createdAt: s.get("created_at"),
+        htmlUrl: s.get("html_url")
+    }
+    if urgency != "" { fields = fields.set("urgency", jsonValue(urgency)) }
+    if s.get("integrations").kind() == "array" {
+        fields = fields.set("integrationCount", jsonValue(s.rows("integrations").length))
+    }
+    if s.get("last_incident_timestamp").present() {
+        fields = fields.set("lastIncidentAt", s.get("last_incident_timestamp"))
+    }
+    return makeInstance(accountId, "pagerduty-service", id, s.text("name") != "" ? s.text("name") : id, fields, "")
+}
+
+export func mapEscalationPolicy(accountId: string, p: Json) Json {
+    id := p.text("id")
+    rules := p.rows("escalation_rules")
+    firstTargets := rules.length > 0 ? refNames(rules[0].rows("targets")) : ""
+
+    var ruleRows: Json[] = []
+    for r in rules {
+        var tRows: Json[] = []
+        for t in r.rows("targets") {
+            var tr = Json {}
+            if t.get("id").present() { tr = tr.set("id", t.get("id")) }
+            if t.get("type").present() { tr = tr.set("type", t.get("type")) }
+            if t.get("summary").present() { tr = tr.set("name", t.get("summary")) }
+            tRows.push(tr)
+        }
+        var rr = Json { targets: tRows }
+        if r.get("escalation_delay_in_minutes").present() {
+            rr = rr.set("delay", r.get("escalation_delay_in_minutes"))
+        }
+        ruleRows.push(rr)
+    }
+
+    fields := Json {
+        name: p.get("name"),
+        description: p.get("description").present() ? p.text("description") : "",
+        numLoops: p.get("num_loops"),
+        levels: rules.length,
+        firstLevelTargets: firstTargets,
+        rulesJson: jsonValue(ruleRows).encode(),
+        services: refNames(p.rows("services")),
+        teams: refNames(p.rows("teams")),
+        htmlUrl: p.get("html_url")
+    }
+    return makeInstance(accountId, "pagerduty-escalation-policy", id, p.text("name") != "" ? p.text("name") : id, fields, "")
+}
+
+export func mapSchedule(accountId: string, s: Json) Json {
+    id := s.text("id")
+    var fields = Json {
+        name: s.get("name"),
+        description: s.get("description").present() ? s.text("description") : "",
+        timeZone: s.get("time_zone"),
+        users: refNames(s.rows("users")),
+        escalationPolicies: refNames(s.rows("escalation_policies")),
+        teams: refNames(s.rows("teams")),
+        htmlUrl: s.get("html_url")
+    }
+    if s.get("users").kind() == "array" {
+        fields = fields.set("userCount", jsonValue(s.rows("users").length))
+    }
+    return makeInstance(accountId, "pagerduty-schedule", id, s.text("name") != "" ? s.text("name") : id, fields, "")
+}
+
+export func mapTeam(accountId: string, t: Json, teamNames: Dict<string>) Json {
+    id := t.text("id")
+    parentName := teamNameFor(t.get("parent"), teamNames)
+    var fields = Json {
+        name: t.get("name"),
+        description: t.get("description").present() ? t.text("description") : "",
+        htmlUrl: t.get("html_url")
+    }
+    if parentName != "" { fields = fields.set("parentTeam", jsonValue(parentName)) }
+    return makeInstance(accountId, "pagerduty-team", id, t.text("name") != "" ? t.text("name") : id, fields, "")
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    id := u.text("id")
+    disp := u.text("name") != "" ? u.text("name") : (u.text("email") != "" ? u.text("email") : id)
+    fields := Json {
+        name: u.get("name"),
+        email: u.get("email"),
+        role: u.get("role"),
+        timeZone: u.get("time_zone"),
+        jobTitle: u.get("job_title"),
+        teams: refNames(u.rows("teams")),
+        invitationPending: u.get("invitation_sent"),
+        htmlUrl: u.get("html_url")
+    }
+    return makeInstance(accountId, "pagerduty-user", id, disp, fields, "")
+}
+
+export func incidentReference(i: Json) string {
+    if i.get("incident_number").kind() == "number" {
+        return "#" + i.text("incident_number")
+    }
+    return ""
+}
+
+func assigneeNames(i: Json) string {
+    var out: string[] = []
+    for a in i.rows("assignments") {
+        assignee := a.get("assignee")
+        nm := assignee.text("name") != "" ? assignee.text("name") : assignee.text("summary")
+        if nm != "" { out.push(nm) }
+    }
+    return join(out, ", ")
+}
+
+export func mapIncident(accountId: string, i: Json) Json {
+    id := i.text("id")
+    refStr := incidentReference(i)
+    service := i.get("service")
+    serviceId := service.text("id")
+    serviceName := service.text("name") != "" ? service.text("name") : service.text("summary")
+    prio := i.get("priority").text("name") != "" ? i.get("priority").text("name") : i.get("priority").text("summary")
+    titleText := i.text("title") != "" ? i.text("title") : id
+    disp := refStr != "" ? refStr + " " + titleText : titleText
+
+    var fields = Json {
+        title: i.get("title"),
+        number: i.get("incident_number"),
+        status: i.get("status"),
+        urgency: i.get("urgency"),
+        serviceId: service.get("id"),
+        escalationPolicyName: i.get("escalation_policy").get("summary"),
+        assignees: assigneeNames(i),
+        createdAt: i.get("created_at"),
+        lastStatusChangeAt: i.get("last_status_change_at"),
+        htmlUrl: i.get("html_url")
+    }
+    if prio != "" { fields = fields.set("priority", jsonValue(prio)) }
+    if serviceName != "" { fields = fields.set("serviceName", jsonValue(serviceName)) }
+    if i.get("incident_key").present() { fields = fields.set("incidentKey", i.get("incident_key")) }
+    if i.get("resolved_at").present() { fields = fields.set("resolvedAt", i.get("resolved_at")) }
+
+    parentId := serviceId != "" ? resourceId(accountId, "pagerduty-service", serviceId) : ""
+    return makeInstance(accountId, "pagerduty-incident", id, disp, fields, parentId)
+}
+
+export func mapMaintenanceWindow(accountId: string, w: Json) Json {
+    id := w.text("id")
+    nowMs := now()
+    startStr := w.text("start_time")
+    endStr := w.text("end_time")
+    startMs := startStr != "" ? isoMillis(startStr) : (0.0 / 0.0)
+    endMs := endStr != "" ? isoMillis(endStr) : (0.0 / 0.0)
+    var state = "ongoing"
+    if finite(startMs) && nowMs < startMs {
+        state = "upcoming"
+    } else if finite(endMs) && nowMs >= endMs {
+        state = "past"
+    }
+    seq := w.get("sequence_number").present() ? w.text("sequence_number") : id
+    disp := w.text("description") != "" ? w.text("description") : "Maintenance #" + seq
+
+    fields := Json {
+        description: w.get("description").present() ? w.text("description") : "",
+        startTime: w.get("start_time"),
+        endTime: w.get("end_time"),
+        state,
+        services: refNames(w.rows("services")),
+        serviceIds: refIds(w.rows("services")),
+        createdBy: w.get("created_by").get("summary"),
+        htmlUrl: w.get("html_url")
+    }
+    return makeInstance(accountId, "pagerduty-maintenance-window", id, disp, fields, "")
+}
+
+export func mapBusinessService(accountId: string, b: Json, teamNames: Dict<string>) Json {
+    id := b.text("id")
+    tName := teamNameFor(b.get("team"), teamNames)
+    var fields = Json {
+        name: b.get("name"),
+        description: b.get("description").present() ? b.text("description") : "",
+        pointOfContact: b.get("point_of_contact").present() ? b.text("point_of_contact") : "",
+        teamId: b.get("team").get("id"),
+        htmlUrl: b.get("html_url")
+    }
+    if tName != "" { fields = fields.set("teamName", jsonValue(tName)) }
+    return makeInstance(accountId, "pagerduty-business-service", id, b.text("name") != "" ? b.text("name") : id, fields, "")
+}
+
+export func mapOrchestration(accountId: string, o: Json, teamNames: Dict<string>) Json {
+    id := o.text("id")
+    tName := teamNameFor(o.get("team"), teamNames)
+    var fields = Json {
+        name: o.get("name"),
+        description: o.get("description").present() ? o.text("description") : "",
+        routes: o.get("routes"),
+        createdAt: o.get("created_at"),
+        updatedAt: o.get("updated_at")
+    }
+    if tName != "" { fields = fields.set("teamName", jsonValue(tName)) }
+    return makeInstance(accountId, "pagerduty-event-orchestration", id, o.text("name") != "" ? o.text("name") : id, fields, "")
+}
+
+export func toPagingIncident(i: Json) Json {
+    var assignees: Json[] = []
+    for a in i.rows("assignments") {
+        assignee := a.get("assignee")
+        nm := assignee.text("name") != "" ? assignee.text("name") : assignee.text("summary")
+        em := assignee.text("email")
+        assignees.push(Json {
+            name: nm != "" ? jsonValue(nm) : jsonValue(null),
+            email: em != "" ? jsonValue(em) : jsonValue(null)
+        })
+    }
+    acks := i.rows("acknowledgements")
+    if acks.length > 0 {
+        acker := acks[0].get("acknowledger")
+        if acker.kind() == "object" {
+            ackEmail := acker.text("email")
+            var dup = false
+            if ackEmail != "" {
+                for a in assignees {
+                    if a.text("email") == ackEmail {
+                        dup = true
+                        break
+                    }
+                }
+            }
+            if !dup {
+                ackName := acker.text("name") != "" ? acker.text("name") : acker.text("summary")
+                var nextAssignees: Json[] = [
+                    Json {
+                        name: ackName != "" ? jsonValue(ackName) : jsonValue(null),
+                        email: ackEmail != "" ? jsonValue(ackEmail) : jsonValue(null)
+                    }
+                ]
+                for a in assignees { nextAssignees.push(a) }
+                assignees = nextAssignees
+            }
+        }
+    }
+
+    service := i.get("service")
+    serviceName := service.text("name") != "" ? service.text("name") : service.text("summary")
+    refStr := incidentReference(i)
+    titleText := i.text("title") != "" ? i.text("title") : (i.text("summary") != "" ? i.text("summary") : i.text("id"))
+    updatedAt := i.text("updated_at") != "" ? i.text("updated_at") : i.text("last_status_change_at")
+
+    return Json {
+        id: i.text("id"),
+        reference: refStr != "" ? jsonValue(refStr) : jsonValue(null),
+        title: titleText,
+        status: i.text("status") != "" ? i.text("status") : "triggered",
+        urgency: i.text("urgency") != "" ? jsonValue(i.text("urgency")) : jsonValue(null),
+        url: i.text("html_url") != "" ? jsonValue(i.text("html_url")) : jsonValue(null),
+        createdAt: i.text("created_at") != "" ? i.text("created_at") : isoFromMillis(now()),
+        updatedAt: updatedAt != "" ? jsonValue(updatedAt) : jsonValue(null),
+        resolvedAt: i.text("resolved_at") != "" ? jsonValue(i.text("resolved_at")) : jsonValue(null),
+        serviceName: serviceName != "" ? jsonValue(serviceName) : jsonValue(null),
+        assignees,
+        dedupKey: i.text("incident_key") != "" ? jsonValue(i.text("incident_key")) : jsonValue(null)
+    }
+}

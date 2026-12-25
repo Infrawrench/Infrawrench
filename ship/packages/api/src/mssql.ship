@@ -1,0 +1,872 @@
+import { Bytes, bytesOf, concatBytes, float64Bytes, utf8 } from "std/bytes"
+import { randomBytes } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { floor, min, pow } from "std/math"
+import { TcpConn, TcpListener, dialTcp, listenTcp, tcpRead, tcpReadExact, tcpStartTls, tcpWrite } from "std/net"
+import { contains, indexOf, join, len, padStart, split, substring, toUpper } from "std/str"
+import { isoFromMillis, now, sleep } from "std/time"
+import { ClientReply } from "@infrawrench/ship-plugin-base/types"
+import { int32, int64Text, little } from "@infrawrench/ship-providers/drivers/bson"
+import { pageOf, readPage } from "./code_pages"
+import { dialEndpoint } from "@infrawrench/ship-providers/drivers/dial"
+import { Endpoint, endpointOf } from "@infrawrench/ship-providers/drivers/endpoints"
+import { spatial } from "./mssql_spatial"
+import { rawBytes } from "./mysql"
+
+// Microsoft SQL Server and Azure SQL (TDS 7.4): one connection for each call.
+
+const LARGEST_ANSWER = 67108864
+const CONNECT_MS = 15000
+const REQUEST_MS = 15000
+const DAY_MS = 86400000
+
+const BATCH = 1
+const RPC = 3
+const LOGIN = 16
+const PRELOGIN = 18
+
+// What production's driver sets on each connection, and so what a query may
+// rely on.
+const SETTINGS = "set ansi_nulls on\nset ansi_null_dflt_on on\nset ansi_padding on\nset ansi_warnings on\nset arithabort on\nset concat_null_yields_null on\nset datefirst 7\nset dateformat mdy\nset implicit_transactions off\nset language us_english\nset numeric_roundabort off\nset quoted_identifier on\nset textsize 2147483647\nset transaction isolation level read committed\nset xact_abort off"
+
+// Text ---------------------------------------------------------------------
+
+func hex4(value: number) string {
+    digits := "0123456789abcdef"
+    digit := (n: number) => substring(digits, n, n + 1)
+    return digit(value >> 12 & 15) + digit(value >> 8 & 15) + digit(value >> 4 & 15) + digit(value & 15)
+}
+
+// UTF-16, lowest byte first.
+export func wideText(b: Bytes) string {
+    units := floor(b.size() / 2)
+    var out: number[] = []
+    var i = 0
+    for i < units {
+        unit := b.at(i * 2) + b.at(i * 2 + 1) * 256
+        i = i + 1
+        if unit < 128 {
+            out.push(unit)
+            continue
+        }
+        if unit < 2048 {
+            out.push(192 + (unit >> 6))
+            out.push(128 + (unit & 63))
+            continue
+        }
+        if unit >= 55296 && unit < 57344 {
+            low := i < units ? b.at(i * 2) + b.at(i * 2 + 1) * 256 : 0
+            if unit >= 56320 || low < 56320 || low >= 57344 { return halves(b, units) }
+            i = i + 1
+            whole := 65536 + (unit - 55296) * 1024 + (low - 56320)
+            out.push(240 + (whole >> 18))
+            out.push(128 + (whole >> 12 & 63))
+            out.push(128 + (whole >> 6 & 63))
+            out.push(128 + (whole & 63))
+            continue
+        }
+        out.push(224 + (unit >> 12))
+        out.push(128 + (unit >> 6 & 63))
+        out.push(128 + (unit & 63))
+    }
+    return bytesOf(out).text()
+}
+
+// The server allows half of a pair, which only an escape can write.
+func halves(b: Bytes, units: number) string {
+    var parts: string[] = []
+    for parts.length < units { parts.push("\\u" + hex4(b.at(parts.length * 2) + b.at(parts.length * 2 + 1) * 256)) }
+    return readJson("\"" + join(parts, "") + "\"").asText()
+}
+
+func wide(text: string) Bytes {
+    b := utf8(text)
+    var out: number[] = []
+    unit := (value: number) => {
+        out.push(value & 255)
+        out.push(value >> 8)
+    }
+    var i = 0
+    for i < b.size() {
+        first := b.at(i)
+        size := first < 128 ? 1 : (first < 224 ? 2 : (first < 240 ? 3 : 4))
+        var point = size == 1 ? first : first & (size == 2 ? 31 : (size == 3 ? 15 : 7))
+        var more = 1
+        for more < size {
+            point = point * 64 + (b.at(i + more) & 63)
+            more = more + 1
+        }
+        i = i + size
+        if point < 65536 { unit(point) } else {
+            unit(55296 + (point - 65536 >> 10))
+            unit(56320 + (point - 65536 & 1023))
+        }
+    }
+    return bytesOf(out)
+}
+
+// Packets ------------------------------------------------------------------
+
+struct Wire {
+    conn: TcpConn
+    // How messages name the server.
+    server: string
+    // Until when this step may take.
+    until: number
+    // "connecting", "securing", "opening" or "asking"
+    step: string
+    largest: number
+    collation: Bytes
+    read: number
+}
+
+struct Message {
+    body: Bytes
+    problem: string
+}
+
+func late(wire: Wire) string { return wire.step == "asking" ? "Timeout: Request failed to complete in " + REQUEST_MS + "ms" : "Failed to connect to " + wire.server + " in " + CONNECT_MS + "ms" }
+
+func lost(wire: Wire, code: string, message: string) string {
+    if code == "TIMEOUT" || contains(message, "Timed out") { return late(wire) }
+    reason := contains(message, "closed the connection") || contains(message, "is closed") ? "socket hang up" : message
+    if wire.step == "asking" { return reason }
+    return wire.step == "connecting" || wire.step == "securing" ? "Failed to connect to " + wire.server + " - " + reason : "Connection lost - " + reason
+}
+
+func receive(wire: Wire) Message {
+    failed := (problem: string) => Message { body: utf8(""), problem }
+    var parts: Bytes[] = []
+    for true {
+        if now() > wire.until { return failed(late(wire)) }
+        head := match tcpReadExact(wire.conn, 8) { ok(b) => Message { body: b, problem: "" }, err(e) => failed(lost(wire, e.code, e.message)), }
+        if head.problem != "" { return head }
+        size := head.body.at(2) * 256 + head.body.at(3) - 8
+        if head.body.at(0) != 4 && head.body.at(0) != PRELOGIN || size < 0 { return failed("The server does not speak the SQL Server protocol") }
+        wire.read = wire.read + size
+        if wire.read > LARGEST_ANSWER { return failed("The answer is larger than 64 MB. Ask for fewer rows.") }
+        body := match tcpReadExact(wire.conn, size) { ok(b) => Message { body: b, problem: "" }, err(e) => failed(lost(wire, e.code, e.message)), }
+        if body.problem != "" { return body }
+        parts.push(body.body)
+        if (head.body.at(1) & 1) == 1 { break }
+    }
+    return Message { body: parts.length == 1 ? parts[0] : concatBytes(parts), problem: "" }
+}
+
+func packed(kind: number, body: Bytes, largest: number) Bytes {
+    room := largest - 8
+    var parts: Bytes[] = []
+    var at = 0
+    var order = 1
+    for at < body.size() || order == 1 {
+        end := min(at + room, body.size())
+        size := end - at + 8
+        parts.push(bytesOf([kind, end == body.size() ? 1 : 0, floor(size / 256), size % 256, 0, 0, order % 256, 0]))
+        parts.push(body.slice(at, end))
+        at = end
+        order = order + 1
+    }
+    return concatBytes(parts)
+}
+
+// Why it did not work, or nothing.
+func transmit(wire: Wire, kind: number, body: Bytes) string {
+    return match tcpWrite(wire.conn, packed(kind, body, wire.largest)) { ok(_) => "", err(e) => lost(wire, e.code, e.message), }
+}
+
+// TLS ----------------------------------------------------------------------
+
+// The server wants the handshake inside packets of its own, and everything
+// after it as it is. So TLS runs over a port of this machine, where a relay
+// puts the packets on and takes them off. It sees only what is encrypted.
+
+struct Relay {
+    taken: bool
+    listener: TcpListener | null
+}
+
+func outward(near: TcpConn, far: TcpConn) void {
+    var exchanged = false
+    var bare = false
+    for !bare {
+        head := match tcpReadExact(near, 5) { ok(b) => b, err(_) => utf8(""), }
+        if head.size() != 5 { break }
+        body := match tcpReadExact(near, head.at(3) * 256 + head.at(4)) { ok(b) => b, err(_) => utf8(""), }
+        if body.size() == 0 { break }
+        record := concatBytes([head, body])
+        if head.at(0) == 22 && body.at(0) == 16 { exchanged = true }
+        // Data, which TLS 1.3 also calls the last message of the handshake.
+        data := head.at(0) == 23
+        wrapped := !data || !exchanged
+        sent := match tcpWrite(far, wrapped ? packed(PRELOGIN, record, 16384 + 512) : record) { ok(_) => true, err(_) => false, }
+        if !sent { break }
+        bare = data
+    }
+    for bare {
+        some := arrived(near, far)
+        if some.size() == 0 { break }
+        bare = match tcpWrite(far, some) { ok(_) => true, err(_) => false, }
+    }
+    far.close()
+}
+
+// What came, or nothing once there is no more. How long to wait is for the
+// other end to say.
+func arrived(source: TcpConn, to: TcpConn) Bytes {
+    for true {
+        var again = false
+        var some = utf8("")
+        match tcpRead(source, 65536) {
+            ok(b) => { some = b },
+            err(e) => {
+                again = e.code == "TIMEOUT" && to.present()
+            },
+        }
+        if !again { return some }
+    }
+    return utf8("")
+}
+
+func inward(near: TcpConn, far: TcpConn) void {
+    var wrapped = true
+    for near.present() {
+        var some = utf8("")
+        if wrapped {
+            head := match tcpReadExact(far, 1) { ok(b) => b, err(_) => utf8(""), }
+            if head.size() == 0 { break }
+            if head.at(0) == PRELOGIN || head.at(0) == 4 {
+                rest := match tcpReadExact(far, 7) { ok(b) => b, err(_) => utf8(""), }
+                if rest.size() == 0 { break }
+                some = match tcpReadExact(far, rest.at(1) * 256 + rest.at(2) - 8) { ok(b) => b, err(_) => utf8(""), }
+            } else {
+                wrapped = false
+                some = head
+            }
+        } else {
+            some = arrived(far, near)
+        }
+        if some.size() == 0 { break }
+        sent := match tcpWrite(near, some) { ok(_) => true, err(_) => false, }
+        if !sent { break }
+    }
+    near.close()
+}
+
+func secured(wire: Wire, host: string, anyone: bool, relay: Relay) string {
+    far := wire.conn
+    opened := listenTcp("127.0.0.1", 0, Json { timeoutMs: CONNECT_MS + REQUEST_MS }, (near: TcpConn) => {
+        // Nobody else on this machine gets a turn.
+        if relay.taken { return }
+        relay.taken = true
+        _in := spawn inward(near, far)
+        outward(near, far)
+    })
+    var port = 0
+    match opened {
+        ok(listener) => {
+            relay.listener = listener
+            port = listener.port()
+        },
+        err(_) => {},
+    }
+    if port == 0 { return "Failed to connect to " + wire.server + " - this server could not open a port for TLS" }
+    var problem = ""
+    match dialTcp("127.0.0.1", port, Json { timeoutMs: REQUEST_MS }) {
+        err(e) => { problem = e.message },
+        ok(near) => {
+            wire.conn = near
+            problem = match tcpStartTls(near, Json { serverName: host, skipVerify: anyone }) { ok(_) => "", err(e) => lost(wire, e.code, e.message), }
+        },
+    }
+    return problem
+}
+
+// Logging in ---------------------------------------------------------------
+
+func hello(encrypt: bool) Bytes {
+    var head: number[] = []
+    var parts: Bytes[] = [bytesOf([0, 0, 0, 0, 0, 0]), bytesOf([encrypt ? 1 : 2]), bytesOf([0]), bytesOf([0, 0, 0, 0]), bytesOf([0]), randomBytes(36), bytesOf([1])]
+    var at = parts.length * 5 + 1
+    for i, part := range parts {
+        for b in [i, floor(at / 256), at % 256, 0, part.size()] { head.push(b) }
+        at = at + part.size()
+    }
+    head.push(255)
+    var all: Bytes[] = [bytesOf(head)]
+    for part in parts { all.push(part) }
+    return concatBytes(all)
+}
+
+// What the server says of encryption: 0 off, 1 on, 2 not supported, 3 required.
+func encryptionOf(body: Bytes) number {
+    var at = 0
+    for body.at(at) >= 0 && body.at(at) != 255 {
+        if body.at(at) == 1 { return body.at(body.at(at + 1) * 256 + body.at(at + 2)) }
+        at = at + 5
+    }
+    return 2
+}
+
+func scrambled(password: Bytes) Bytes {
+    var out: number[] = []
+    for out.length < password.size() {
+        b := password.at(out.length)
+        out.push(((b & 15) << 4 | b >> 4) ^ 165)
+    }
+    return bytesOf(out)
+}
+
+func loginBody(to: Endpoint, database: string, largest: number) Bytes {
+    var fixed: number[] = []
+    put := (value: number, size: number) => { for b in little(value, size) { fixed.push(b) } }
+    // 7.4, the size of packets, and nothing about this server.
+    put(1946157060, 4)
+    put(largest, 4)
+    put(0, 12)
+    for b in [240, 0, 0, 24] { fixed.push(b) }
+    put(0, 4)
+    put(1033, 4)
+    var data: Bytes[] = []
+    var at = 94
+    place := (body: Bytes, units: number) => {
+        put(at, 2)
+        put(units, 2)
+        data.push(body)
+        at = at + body.size()
+    }
+    words := (text: string) => {
+        body := wide(text)
+        place(body, body.size() / 2)
+    }
+    words("infrawrench")
+    words(to.user)
+    secret := wide(to.password)
+    place(scrambled(secret), secret.size() / 2)
+    words("Infrawrench")
+    words(to.host)
+    // Where the extension is, which is written behind everything else.
+    tail := len("us_english") * 2 + wide(database).size() + len("Infrawrench") * 2
+    place(bytesOf(little(at + 4 + tail, 4)), 4)
+    words("Infrawrench")
+    words("us_english")
+    words(database)
+    for b in [1, 2, 3, 4, 5, 6] { fixed.push(b) }
+    words("")
+    words("")
+    words("")
+    put(0, 4)
+    // Text in UTF-8 columns may be sent as it is.
+    data.push(bytesOf([10, 1, 0, 0, 0, 1, 255]))
+    var all: Bytes[] = [bytesOf(little(at + 7, 4)), bytesOf(fixed)]
+    for part in data { all.push(part) }
+    return concatBytes(all)
+}
+
+// Answers ------------------------------------------------------------------
+
+struct Cursor {
+    body: Bytes
+    at: number
+    problem: string
+}
+
+func whole(c: Cursor, size: number) number {
+    var out = 0
+    var i = size - 1
+    for i >= 0 {
+        out = out * 256 + c.body.at(c.at + i)
+        i = i - 1
+    }
+    c.at = c.at + size
+    if c.at > c.body.size() && c.problem == "" { c.problem = "The server's answer ends early" }
+    return c.problem == "" ? out : 0
+}
+
+func piece(c: Cursor, size: number) Bytes {
+    c.at = c.at + size
+    if c.at > c.body.size() {
+        if c.problem == "" { c.problem = "The server's answer ends early" }
+        return utf8("")
+    }
+    return c.body.slice(c.at - size, c.at)
+}
+
+func short(c: Cursor) string { return wideText(piece(c, whole(c, 1) * 2)) }
+func long(c: Cursor) string { return wideText(piece(c, whole(c, 2) * 2)) }
+
+struct Column {
+    name: string
+    kind: number
+    size: number
+    scale: number
+    page: string
+    // The name of a type made with the CLR.
+    udt: string
+}
+
+const GUID = 36
+const TEXT = 35
+const NTEXT = 99
+const IMAGE = 34
+const VARIANT = 98
+const XML = 241
+const UDT = 240
+
+func among(kind: number, kinds: number[]) bool {
+    for k in kinds { if k == kind { return true } }
+    return false
+}
+
+func columnOf(c: Cursor) Column {
+    c.at = c.at + 6
+    kind := whole(c, 1)
+    var column = Column { name: "", kind, size: 0, scale: 0, page: "", udt: "" }
+    if among(kind, [38, 104, 109, 110, 111, GUID]) { column.size = whole(c, 1) }
+    else if among(kind, [41, 42, 43]) { column.scale = whole(c, 1) }
+    else if among(kind, [106, 108]) {
+        column.size = whole(c, 1)
+        c.at = c.at + 1
+        column.scale = whole(c, 1)
+    } else if among(kind, [165, 173]) { column.size = whole(c, 2) }
+    else if among(kind, [167, 175, 231, 239]) {
+        column.size = whole(c, 2)
+        column.page = pageOf(piece(c, 5))
+    } else if among(kind, [TEXT, NTEXT, IMAGE, VARIANT]) {
+        column.size = whole(c, 4)
+        if kind == TEXT || kind == NTEXT { column.page = pageOf(piece(c, 5)) }
+        if kind != VARIANT {
+            var parts = whole(c, 1)
+            for parts > 0 && c.problem == "" {
+                _part := long(c)
+                parts = parts - 1
+            }
+        }
+    } else if kind == XML {
+        if whole(c, 1) == 1 {
+            _database := short(c)
+            _owner := short(c)
+            _collection := long(c)
+        }
+    } else if kind == UDT {
+        c.at = c.at + 2
+        _database := short(c)
+        _owner := short(c)
+        column.udt = short(c)
+        _assembly := long(c)
+    } else if !among(kind, [31, 40, 48, 50, 52, 56, 58, 59, 60, 61, 62, 122, 127]) && c.problem == "" {
+        c.problem = "Unrecognised data type 0x" + toUpper(substring(hex4(kind), 2, 4))
+    }
+    column.name = short(c)
+    return column
+}
+
+func day(days: number) number { return (days - 719162) * DAY_MS }
+
+func ticks(c: Cursor, size: number, scale: number) number { return floor(whole(c, size) * pow(10, 7 - scale) / 10000) }
+
+func decimal(c: Cursor, size: number, scale: number) Json {
+    sign := whole(c, 1) == 1 ? 1 : -1
+    var value = 0
+    var unit = 1
+    var left = size - 1
+    for left > 0 {
+        value = value + whole(c, 4) * unit
+        unit = unit * 4294967296
+        left = left - 4
+    }
+    return jsonValue(value * sign / pow(10, scale))
+}
+
+func text(c: Cursor, page: string, body: Bytes) Json {
+    got := readPage(page, body)
+    if got.problem != "" && c.problem == "" { c.problem = got.problem }
+    return jsonValue(got.text)
+}
+
+func guid(b: Bytes) string {
+    var out = ""
+    for i, at := range [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if among(i, [4, 6, 8, 10]) { out = out + "-" }
+        out = out + substring(hex4(b.at(at)), 2, 4)
+    }
+    return toUpper(out)
+}
+
+// A value that has `size` bytes of its own.
+func scalar(c: Cursor, kind: number, size: number, scale: number) Json {
+    if among(kind, [38, 48, 52, 56, 127]) {
+        if size == 1 { return jsonValue(whole(c, 1)) }
+        if size == 8 { return jsonValue(int64Text(piece(c, 8), 0)) }
+        value := whole(c, size)
+        half := size == 2 ? 32768 : 2147483648
+        return jsonValue(value >= half ? value - half * 2 : value)
+    }
+    if kind == 50 || kind == 104 { return jsonValue(whole(c, 1) != 0) }
+    if among(kind, [59, 62, 109]) {
+        b := piece(c, size)
+        return jsonValue(size == 4 ? b.float32(0) : b.float64(0))
+    }
+    if among(kind, [60, 110, 122]) {
+        high := int32(piece(c, 4), 0)
+        return jsonValue((size == 4 ? high : high * 4294967296 + whole(c, 4)) / 10000)
+    }
+    if among(kind, [58, 61, 111]) {
+        if size == 4 {
+            days := whole(c, 2)
+            return jsonValue(isoFromMillis(day(days + 693595) + whole(c, 2) * 60000))
+        }
+        days := int32(piece(c, 4), 0)
+        return jsonValue(isoFromMillis(day(days + 693595) + floor(whole(c, 4) * (3 + 1 / 3) + 0.5)))
+    }
+    if kind == GUID { return jsonValue(guid(piece(c, 16))) }
+    if kind == 40 { return jsonValue(isoFromMillis(day(whole(c, 3)))) }
+    if kind == 41 { return jsonValue(isoFromMillis(ticks(c, size, scale))) }
+    if kind == 42 || kind == 43 {
+        // The time comes first. An offset at the end is not needed: the time
+        // is already UTC.
+        time := ticks(c, size - (kind == 42 ? 3 : 5), scale)
+        date := day(whole(c, 3))
+        if kind == 43 { c.at = c.at + 2 }
+        return jsonValue(isoFromMillis(date + time))
+    }
+    return decimal(c, size, scale)
+}
+
+func variant(c: Cursor, given: number) Json {
+    end := c.at + given
+    kind := whole(c, 1)
+    extra := whole(c, 1)
+    size := given - extra - 2
+    if among(kind, [165, 173]) {
+        c.at = c.at + 2
+        return rawBytes(piece(c, size))
+    }
+    if among(kind, [167, 175, 231, 239]) {
+        c.at = c.at + 2
+        page := pageOf(piece(c, 5))
+        body := piece(c, size)
+        return kind >= 231 ? jsonValue(wideText(body)) : text(c, page, body)
+    }
+    if among(kind, [106, 108]) { c.at = c.at + 1 }
+    scale := among(kind, [41, 42, 43, 106, 108]) ? whole(c, 1) : 0
+    if !among(kind, [GUID, 40, 41, 42, 43, 48, 50, 52, 56, 58, 59, 60, 61, 62, 106, 108, 122, 127]) {
+        c.at = end
+        if c.problem == "" { c.problem = "Invalid type!" }
+        return jsonValue(null)
+    }
+    return scalar(c, kind, size, scale)
+}
+
+// A value sent in chunks, or nothing at all for NULL.
+func chunks(c: Cursor) Bytes[] {
+    var parts: Bytes[] = []
+    size := piece(c, 8)
+    if size.at(7) == 255 && size.at(0) == 255 { return parts }
+    parts.push(utf8(""))
+    for c.problem == "" {
+        next := whole(c, 4)
+        if next == 0 { break }
+        parts.push(piece(c, next))
+    }
+    return parts
+}
+
+func valueOf(c: Cursor, column: Column) Json {
+    kind := column.kind
+    var body = utf8("")
+    if kind == XML || kind == UDT || among(kind, [165, 167, 231]) && column.size == 65535 {
+        parts := chunks(c)
+        if parts.length == 0 { return jsonValue(null) }
+        body = concatBytes(parts)
+    } else if among(kind, [165, 167, 173, 175, 231, 239]) {
+        size := whole(c, 2)
+        if size == 65535 { return jsonValue(null) }
+        body = piece(c, size)
+    } else if among(kind, [TEXT, NTEXT, IMAGE]) {
+        pointer := whole(c, 1)
+        if pointer == 0 { return jsonValue(null) }
+        c.at = c.at + pointer + 8
+        body = piece(c, whole(c, 4))
+    } else if kind == VARIANT {
+        size := whole(c, 4)
+        return size == 0 ? jsonValue(null) : variant(c, size)
+    } else if among(kind, [31, 48, 50, 52, 56, 58, 59, 60, 61, 62, 122, 127]) {
+        size := among(kind, [48, 50]) ? 1 : (kind == 52 ? 2 : (among(kind, [56, 58, 59, 122]) ? 4 : 8))
+        return kind == 31 ? jsonValue(null) : scalar(c, kind, size, 0)
+    } else {
+        size := whole(c, 1)
+        return size == 0 ? jsonValue(null) : scalar(c, kind, size, column.scale)
+    }
+    if among(kind, [231, 239, NTEXT, XML]) { return jsonValue(wideText(body)) }
+    if among(kind, [167, 175, TEXT]) { return text(c, column.page, body) }
+    if column.udt == "geography" || column.udt == "geometry" {
+        shape := spatial(body, column.udt == "geometry")
+        if shape.exists() { return shape }
+    }
+    return rawBytes(body)
+}
+
+struct Answer {
+    rows: Json[]
+    // How many rows the first statement changed or found.
+    changed: number
+    problem: string
+    // The number of the error that `problem` is.
+    code: number
+    accepted: bool
+    moved: Endpoint | null
+}
+
+func nothing(problem: string) Answer { return Answer { rows: [], changed: -1, problem, code: 0, accepted: false, moved: null } }
+
+func added(row: Json, name: string, value: Json) Json {
+    held := row.get(name)
+    if !held.exists() { return row.set(name, value) }
+    // Two columns of one name share a list.
+    var all: Json[] = held.kind() == "array" ? held.list() : [held]
+    all.push(value)
+    return row.set(name, jsonValue(all))
+}
+
+func inPieces(columns: Column[]) bool { return columns.length == 1 && (columns[0].name == "JSON_F52E2B61-18A1-11d1-B105-00805F49916B" || columns[0].name == "XML_F52E2B61-18A1-11d1-B105-00805F49916B") }
+
+func environment(wire: Wire, answer: Answer, c: Cursor) void {
+    kind := whole(c, 1)
+    if kind == 4 {
+        size := readJson(short(c)).asNum()
+        if size >= 512 && size <= 32767 { wire.largest = size }
+    } else if kind == 7 {
+        given := piece(c, whole(c, 1))
+        if given.size() == 5 { wire.collation = given }
+    } else if kind == 20 {
+        c.at = c.at + 3
+        port := whole(c, 2)
+        answer.moved = Endpoint { scheme: "", user: "", password: "", host: long(c), port, path: "", query: Json {}, problem: "" }
+    }
+}
+
+func collect(wire: Wire) Answer {
+    message := receive(wire)
+    if message.problem != "" { return nothing(message.problem) }
+    answer := nothing("")
+    c := Cursor { body: message.body, at: 0, problem: "" }
+    var columns: Column[] = []
+    var rows: Json[] = []
+    var kept = false
+    for c.at < c.body.size() && c.problem == "" {
+        token := whole(c, 1)
+        if token == 129 {
+            count := whole(c, 2)
+            columns = []
+            rows = []
+            for count != 65535 && columns.length < count && c.problem == "" { columns.push(columnOf(c)) }
+        } else if token == 209 || token == 210 {
+            nulls := token == 210 ? piece(c, floor((columns.length + 7) / 8)) : utf8("")
+            var row = Json {}
+            for i, column := range columns {
+                absent := token == 210 && (nulls.at(floor(i / 8)) >> i % 8 & 1) == 1
+                value := absent ? jsonValue(null) : valueOf(c, column)
+                if !kept { row = added(row, column.name, value) }
+            }
+            if !kept { rows.push(row) }
+        } else if token == 253 || token == 254 || token == 255 {
+            status := whole(c, 2)
+            c.at = c.at + 2
+            count := whole(c, 4)
+            c.at = c.at + 4
+            if token == 254 { continue }
+            if (status & 16) != 0 && answer.changed < 0 { answer.changed = count }
+            if columns.length > 0 && !kept {
+                kept = true
+                answer.rows = inPieces(columns) ? [Json {}.set(columns[0].name, joined(rows, columns[0].name))] : rows
+            }
+            columns = []
+        } else if token == 121 { c.at = c.at + 4 } else if token == 174 {
+            // What the server makes of the extensions that were asked for.
+            for c.problem == "" && whole(c, 1) != 255 { _said := piece(c, whole(c, 4)) }
+        } else if among(token, [164, 165, 169, 170, 171, 173, 227, 237]) {
+            size := whole(c, 2)
+            end := c.at + size
+            if token == 170 {
+                answer.code = whole(c, 4)
+                c.at = c.at + 2
+                answer.problem = long(c)
+            } else if token == 173 { answer.accepted = true } else if token == 227 { environment(wire, answer, c) }
+            c.at = end
+        } else { c.problem = "The server sent something unexpected (" + token + ")" }
+    }
+    if c.problem != "" { return nothing(c.problem) }
+    return answer
+}
+
+func joined(rows: Json[], name: string) Json {
+    var parts: string[] = []
+    for row in rows { parts.push(row.text(name)) }
+    return jsonValue(join(parts, ""))
+}
+
+// Asking -------------------------------------------------------------------
+
+func headers() Bytes { return bytesOf([22, 0, 0, 0, 18, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]) }
+
+struct Param {
+    declared: string
+    // Its type, and then its value.
+    body: Bytes
+    problem: string
+}
+
+func textParam(text: string, wire: Wire) Param {
+    body := wide(text)
+    units := body.size() / 2
+    small := units <= 4000
+    var head: number[] = [231]
+    for b in little(small ? (units == 0 ? 2 : units * 2) : 65535, 2) { head.push(b) }
+    size := small ? bytesOf(little(units * 2, 2)) : concatBytes([bytesOf([254, 255, 255, 255, 255, 255, 255, 255]), bytesOf(little(units * 2, 4))])
+    var parts: Bytes[] = [bytesOf(head), wire.collation, size, body]
+    if !small { parts.push(bytesOf([0, 0, 0, 0])) }
+    return Param { declared: small ? "nvarchar(" + (units == 0 ? 1 : units) + ")" : "nvarchar(max)", body: concatBytes(parts), problem: "" }
+}
+
+func paramOf(value: Json, wire: Wire) Param {
+    kind := value.kind()
+    if kind == "null" || kind == "missing" { return Param { declared: "nvarchar(1)", body: concatBytes([bytesOf([231, 64, 31]), wire.collation, bytesOf([255, 255])]), problem: "" } }
+    if kind == "string" { return textParam(value.asText(), wire) }
+    if kind == "boolean" { return Param { declared: "bit", body: bytesOf([104, 1, 1, value.asBool() ? 1 : 0]), problem: "" } }
+    if kind != "number" { return Param { declared: "", body: utf8(""), problem: "Invalid string." } }
+    n := value.asNum()
+    if floor(n) != n { return Param { declared: "float", body: concatBytes([bytesOf([109, 8, 8]), float64Bytes(n)]), problem: "" } }
+    small := n >= -2147483648 && n <= 2147483647
+    if n >= 9223372036854775807 || n < -9223372036854775807 { return Param { declared: "", body: utf8(""), problem: "Value must be between -9223372036854775808 and 9223372036854775807, inclusive." } }
+    size := small ? 4 : 8
+    return Param { declared: small ? "int" : "bigint", body: concatBytes([bytesOf([38, size, size]), bytesOf(little(n, size))]), problem: "" }
+}
+
+func named(name: string, body: Bytes) Bytes { return concatBytes([bytesOf([len(name)]), wide(name), bytesOf([0]), body]) }
+
+func ask(wire: Wire, sql: string, params: Json[]) Answer {
+    var parts: Bytes[] = [headers(), bytesOf([255, 255, 10, 0, 0, 0]), named("@statement", textParam(sql, wire).body)]
+    var declared: string[] = []
+    var values: Bytes[] = []
+    for i, value := range params {
+        param := paramOf(value, wire)
+        if param.problem != "" { return nothing("Validation failed for parameter 'p" + i + "'. " + param.problem) }
+        declared.push("@p" + i + " " + param.declared)
+        values.push(named("@p" + i, param.body))
+    }
+    if values.length > 0 { parts.push(named("@params", textParam(join(declared, ", "), wire).body)) }
+    for value in values { parts.push(value) }
+    sent := transmit(wire, RPC, concatBytes(parts))
+    return sent != "" ? nothing(sent) : collect(wire)
+}
+
+// Connecting ---------------------------------------------------------------
+
+func opened(wire: Wire, to: Endpoint, relay: Relay) Answer {
+    encrypt := to.query.text("encrypt") != "false"
+    wire.step = "opening"
+    asked := transmit(wire, PRELOGIN, hello(encrypt))
+    if asked != "" { return nothing(asked) }
+    told := receive(wire)
+    if told.problem != "" { return nothing(told.problem) }
+    wants := encryptionOf(told.body)
+    if wants == 1 || wants == 3 {
+        if !encrypt { return nothing("Server requires encryption, set 'encrypt' config option to true.") }
+        wire.step = "securing"
+        problem := secured(wire, to.host, to.query.text("trustServerCertificate") == "true", relay)
+        if problem != "" { return nothing(problem) }
+        wire.step = "opening"
+    } else if encrypt { return nothing("The server does not offer encryption, so the password was not sent. Add encrypt=false to the connection string to connect without it.") }
+    sent := transmit(wire, LOGIN, loginBody(to, to.path != "" ? to.path : "master", 4096))
+    if sent != "" { return nothing(sent) }
+    answer := collect(wire)
+    if answer.problem == "" && !answer.accepted { answer.problem = "Login failed." }
+    if answer.problem != "" || answer.moved != null { return answer }
+    set := transmit(wire, BATCH, concatBytes([headers(), wide(SETTINGS)]))
+    return set != "" ? nothing(set) : collect(wire)
+}
+
+func closed(wire: Wire, far: TcpConn, relay: Relay) void {
+    wire.conn.close()
+    far.close()
+    match relay.listener { listener: TcpListener => listener.close(), _ => {}, }
+}
+
+func refusal(reason: string, to: Endpoint) string {
+    at := indexOf(reason, to.port + ": ")
+    return at < 0 ? reason : substring(reason, at + len(to.port + ": "), len(reason))
+}
+
+func shown(url: string) Endpoint {
+    to := endpointOf(url, ["mssql", "sqlserver"], 1433)
+    return contains(to.host, "\\") ? Endpoint { scheme: "", user: "", password: "", host: "", port: 0, path: "", query: Json {}, problem: "Name the server's port instead of its instance." } : to
+}
+
+func onServer(url: string, sql: string, params: Json[], shape: (answer: Answer) => Json) ClientReply {
+    var to = shown(url)
+    if to.problem != "" { return ClientReply.Err(to.problem, 400) }
+    var retries = 0
+    var moves = 0
+    for true {
+        dial := dialEndpoint("Database host", to.host, to.port)
+        if dial.problem != "" { return ClientReply.Err(dial.problem, 400) }
+        server := to.host + ":" + to.port
+        dialled := match dialTcp(to.host, to.port, Json { address: dial.address, connectTimeoutMs: CONNECT_MS, timeoutMs: REQUEST_MS }) {
+            ok(conn) => attempt(conn, to, server, sql, params),
+            err(e) => Tried { answer: nothing(e.code == "TIMEOUT" ? "Failed to connect to " + server + " in " + CONNECT_MS + "ms" : "Failed to connect to " + server + " - " + refusal(e.message, to)), asked: false },
+        }
+        answer := dialled.answer
+        if !dialled.asked {
+            // Azure moves databases between machines, and says so while it does.
+            if answer.problem != "" && among(answer.code, [4060, 10928, 10929, 40197, 40501, 40613]) && retries < 3 {
+                retries = retries + 1
+                sleep(500)
+                continue
+            }
+            if answer.problem == "" && moves < 5 {
+                match answer.moved {
+                    there: Endpoint => {
+                        // Azure names an instance too, which its port already leads to.
+                        to.host = split(there.host, "\\")[0]
+                        to.port = there.port
+                    },
+                    _ => {},
+                }
+                moves = moves + 1
+                continue
+            }
+        }
+        if answer.problem != "" { return ClientReply.Err(answer.problem, dialled.asked ? 400 : 502) }
+        return dialled.asked ? ClientReply.Ok(shape(answer)) : ClientReply.Err("The server keeps passing this connection on", 502)
+    }
+    return ClientReply.Err("The server did not answer", 502)
+}
+
+struct Tried {
+    answer: Answer
+    // Whether it got as far as the statement.
+    asked: bool
+}
+
+func attempt(conn: TcpConn, to: Endpoint, server: string, sql: string, params: Json[]) Tried {
+    wire := Wire { conn, server, until: now() + CONNECT_MS, step: "connecting", largest: 4096, collation: bytesOf([0, 0, 0, 0, 0]), read: 0 }
+    relay := Relay { taken: false, listener: null }
+    ready := opened(wire, to, relay)
+    var tried = Tried { answer: ready, asked: false }
+    if ready.problem == "" && ready.moved == null {
+        wire.step = "asking"
+        wire.until = now() + REQUEST_MS
+        tried = Tried { answer: ask(wire, sql, params), asked: true }
+    }
+    closed(wire, conn, relay)
+    return tried
+}
+
+export func mssqlQuery(url: string, sql: string, params: Json[]) ClientReply {
+    if params.length > 0 { return ClientReply.Err("SQL Server queries take no separate values here", 400) }
+    return onServer(url, sql, params, (a: Answer) => jsonValue(a.rows))
+}
+
+export func mssqlExecute(url: string, sql: string, params: Json[]) ClientReply {
+    return onServer(url, sql, params, (a: Answer) => jsonValue(a.changed < 0 ? 0 : a.changed))
+}

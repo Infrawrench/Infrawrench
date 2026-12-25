@@ -1,0 +1,61 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { EstimateRows } from "./Rows"
+
+func SummaryCard(title: string, amount: string, sign: string, note: string) {
+    tone := sign == "1" ? "text-danger" : (sign == "-1" ? "text-success" : "text-on-surface")
+    return (
+        <div class="flex flex-col flex-1 min-w-0 rounded-xl border border-border p-4">
+            <span class="text-xs text-on-surface-faint">{title}</span>
+            {amount != "" ? (<span class={"mt-1 text-xl font-semibold tabular-nums whitespace-normal " + tone}>{amount}</span>) : null}
+            {note != "" ? (<span class={amount == "" ? "mt-1 text-sm text-on-surface-faint whitespace-normal" : "mt-1 text-xs text-on-surface-faint whitespace-normal"}>{note}</span>) : null}
+        </div>
+    )
+}
+
+func notPriced(count: string) string {
+    return count == "" || count == "0" ? "" : count + " resources not priced"
+}
+
+func Unmatched(rows: string[], amount: string, provider: string) {
+    return (
+        <div class="mt-6 flex flex-col shrink-0">
+            <span class="mb-2 text-sm font-semibold text-on-surface">{"No equivalent on " + provider}</span>
+            <div class="flex flex-col rounded-xl border border-border text-sm">
+                {rows.map((row) => (
+                    <div class="flex flex-wrap items-center gap-2 px-3 py-2">
+                        <span class="font-medium text-on-surface whitespace-normal">{jsonField(row,"name")}</span>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"subtitle")}</span>
+                        <span class="ml-auto text-xs text-on-surface-secondary whitespace-normal">{jsonField(row,"reason")}</span>
+                        {jsonField(row,"current") != "" ? (<span class="text-xs tabular-nums text-on-surface-secondary">{jsonField(row,"current")}</span>) : null}
+                    </div>
+                ))}
+            </div>
+            {amount != "" ? (<span class="mt-2 text-xs text-on-surface-faint whitespace-normal">{"These cost " + amount + " a month today and are left out of the totals."}</span>) : null}
+        </div>
+    )
+}
+
+export func EstimateResult(view: string, busy: bool, open: (path: string, title: string) => void, update: (change: string) => void) {
+    var narrow = false
+    provider := jsonField(view,"provider")
+    rows := jsonSubArray(view,"rows")
+    unmatched := jsonSubArray(view,"unmatched")
+    return (
+        <div class={busy ? "flex flex-col shrink-0 opacity-60" : "flex flex-col shrink-0"} ariaBusy={busy}
+            id="estimate-result" onResize={(w: number, h: number) => { if w > 0 { narrow = w < 592 } }}>
+            <div class={narrow ? "mb-4 flex flex-col gap-3 shrink-0" : "mb-4 flex gap-3 shrink-0"}>
+                <SummaryCard title="Today" amount={jsonField(view,"current")} sign="" note={notPriced(jsonField(view,"currentUnknown"))} />
+                <SummaryCard title={"On " + provider} amount={jsonField(view,"target")} sign="" note={notPriced(jsonField(view,"targetUnknown"))} />
+                <SummaryCard title="Change per month" amount={jsonField(view,"delta")} sign={jsonField(view,"sign")} note={jsonField(view,"change")} />
+            </div>
+            <div class="mb-3 flex flex-col gap-1 text-xs text-on-surface-secondary shrink-0">
+                <span class="whitespace-normal">{jsonField(view,"location")}</span>
+                {jsonField(view,"crossesArea") == "true" ? (<span class="text-warning whitespace-normal">Some resources run in another part of the world than this region, so latency to their users will change.</span>) : null}
+                {jsonField(view,"truncated") == "true" ? (<span class="text-warning">Only the first 500 resources are estimated.</span>) : null}
+            </div>
+            {rows.length > 0 ? (<EstimateRows provider={provider} rows={rows} busy={busy} open={open} update={update} />) : null}
+            {unmatched.length > 0 ? (<Unmatched rows={unmatched} amount={jsonField(view,"unpriced")} provider={provider} />) : null}
+            {rows.length == 0 && unmatched.length == 0 ? (<span class="rounded-xl border border-border p-6 text-sm text-on-surface-faint">This estimate has no resources.</span>) : null}
+        </div>
+    )
+}

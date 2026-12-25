@@ -1,0 +1,72 @@
+import { max, min, round } from "std/math"
+import { systemLocale, dateText } from "std/intl"
+import { seriesColor } from "../../charts/values"
+import { filter } from "std/collections"
+import { stepDrawing, valueAt } from "./steps"
+
+export func day(seconds: number) string { return dateText(seconds * 1000, "date", systemLocale(), "UTC") }
+
+// Series as {label, points}, with the value of each under the pointer.
+export func StepChart(series: Json[], end: number, zero: bool, height: number, label: string, format: (value: number) => string) {
+    var width = 0
+    var pointer = -1
+    shown := filter(series, (one: Json) => one.rows("points").length > 0)
+    drawn := width > 0 ? stepDrawing(series, end, zero, width, height) : Json {}
+    left := drawn.num("left")
+    right := drawn.num("right")
+    at := pointer < 0 || right <= left ? drawn.num("last") : drawn.num("first") + (drawn.num("last") - drawn.num("first")) * max(0, min(1, (pointer - left) / (right - left)))
+    return (
+        <div class="flex flex-col gap-1 w-full min-w-0">
+            <div class="relative w-full" pixelHeight={height} role="img" ariaLabel={label} onResize={(w: number, h: number) => { if w > 0 && width != round(w) { width = round(w) } }}
+                onHover={(inside: bool) => { if !inside { pointer = -1 } }} onHoverPos={(x: number, y: number) => { pointer = x * width }}>
+                {drawn.text("svg") != "" ? (
+                    <div class="relative size-full">
+                        <icon svg={drawn.text("svg")} class="size-full" />
+                        {drawn.rows("ticks").map((tick) => (
+                            <div class="absolute left-0 flex justify-end" pixelTop={tick.num("y") - 7} pixelWidth={left - 8}><span class="text-[11px] text-on-surface-tertiary">{format(tick.num("v"))}</span></div>
+                        ))}
+                        {drawn.rows("dates").map((tick) => (
+                            <div class="absolute flex justify-center" pixelTop={height - 20} pixelLeft={max(0, min(width - 84, tick.num("x") - 42))} pixelWidth={84}><span class="text-[11px] text-on-surface-tertiary whitespace-nowrap">{day(tick.num("at"))}</span></div>
+                        ))}
+                        {pointer >= left && pointer <= right ? <div class="absolute top-2 bg-border-strong" pixelLeft={pointer} pixelWidth={1} pixelHeight={height - 32} /> : null}
+                    </div>
+                ) : width > 0 ? <span class="text-xs text-on-surface-faint">No history.</span> : null}
+            </div>
+            {drawn.text("svg") != "" ? (
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                    <span class="text-on-surface-faint">{pointer < 0 ? "Now" : day(at)}</span>
+                    {shown.map((one, i) => (
+                        <div class="flex items-center gap-1.5">
+                            <icon svg={"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><circle cx=\"4\" cy=\"4\" r=\"4\" fill=\"" + seriesColor(i) + "\"/></svg>"} class="size-2" />
+                            <span class="text-on-surface-secondary">{one.text("label") + " " + (valueAt(one.rows("points"), at).present() ? format(valueAt(one.rows("points"), at).asNum()) : "—")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+const FEW = 8
+
+// Rows of {id, label, detail, value, selected}, cheapest first. Each can be chosen.
+export func Bars(rows: Json[], label: string, times: number, format: (value: number) => string, choose: (id: string) => void) {
+    var all = false
+    var most = 0
+    for row in rows { most = max(most, row.num("value")) }
+    folds := rows.length > FEW + 1
+    var shown: Json[] = []
+    for i, row := range rows { if !folds || all || i < FEW || row.flag("selected") { shown.push(row) } }
+    return (
+        <div class="flex flex-col gap-0.5 text-xs items-start w-full" role="group" ariaLabel={label}>
+            {shown.map((row) => (
+                <button ariaPressed={row.flag("selected")} title={row.text("detail") != "" ? row.text("label") + " (" + row.text("detail") + ")" : row.text("label")} class="w-full flex items-center gap-2 rounded px-1 py-0.5 hover:bg-surface-overlay" onClick={() => { choose(row.text("id")) }}>
+                    <div class="w-44 shrink-0 flex gap-1 min-w-0"><span class={row.flag("selected") ? "truncate font-semibold text-on-surface" : "truncate text-on-surface-secondary"}>{row.text("label")}</span>{row.text("detail") != "" ? <span class="text-on-surface-faint shrink-0">{row.text("detail")}</span> : null}</div>
+                    <div class={row.flag("selected") ? "h-3 shrink-0 rounded-sm bg-accent" : "h-3 shrink-0 rounded-sm bg-accent-muted"} pixelWidth={max(2, most > 0 ? row.num("value") / most * 240 : 2)} />
+                    <span class="shrink-0 text-on-surface-secondary">{format(row.num("value") * times)}</span>
+                </button>
+            ))}
+            {folds ? <button ariaExpanded={all} class="mt-1 px-1 text-xs text-accent hover:text-accent-hover" onClick={() => { all = !all }}>{all ? "Show fewer" : "Show all " + rows.length}</button> : null}
+        </div>
+    )
+}

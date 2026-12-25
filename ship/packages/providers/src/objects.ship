@@ -1,0 +1,73 @@
+import { Bytes, fromBase64, noBytes } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { startsWith } from "std/str"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+// What is inside a bucket's object.
+
+// A file may take a while to arrive.
+const FETCH_MS = 60000
+
+export struct ObjectRead {
+    data: Bytes
+    problem: string
+}
+
+func fetched(http: HttpHostServices, req: Json, hops: number) ObjectRead {
+    if http.request == null { return ObjectRead { data: noBytes(), problem: "No answer" } }
+    call := http.request
+    reply := call(req.set("responseEncoding", jsonValue("binary")).set("timeoutMs", jsonValue(FETCH_MS)))
+    if reply.text("error") != "" { return ObjectRead { data: noBytes(), problem: reply.text("error") } }
+    status := reply.num("status")
+    next := resolveUrl(reply.get("headers").text("location"), req.text("url")).text("href")
+    if status >= 300 && status < 400 && reply.get("headers").text("location") != "" && next != "" && hops > 0 { return fetched(http, req.set("url", jsonValue(next)), hops - 1) }
+    if status < 200 || status >= 300 { return ObjectRead { data: noBytes(), problem: "HTTP " + status } }
+    return ObjectRead { data: fromBase64(reply.text("bodyBase64")), problem: "" }
+}
+
+// The two providers whose objects are handed out this way. A file's
+// link from UploadThing is a grant for that one file, and both are reached the
+// way the account reaches everything else.
+export func readObject(google: HttpHostServices, http: HttpHostServices, pluginId: string, bucket: string, key: string, token: string) ObjectRead {
+    if pluginId == "gcp" {
+        return fetched(google, Json { method: "GET", url: "https://storage.googleapis.com/storage/v1/b/" + encodeUrlComponent(bucket) + "/o/" + encodeUrlComponent(key) + "?alt=media", headers: Json { Authorization: "Bearer " + token } }, 0)
+    }
+    // The key alone, or with the authority the account's requests go by.
+    given := startsWith(token, "{") ? readJson(token) : Json {}
+    apiKey := given.text("apiKey") != "" ? given.text("apiKey") : token
+    asked := given.text("caCert") != "" ? Json { method: "GET", headers: Json {}, caCert: given.text("caCert") } : Json { method: "GET", headers: Json {} }
+    grant := typedRestRequest(Json { vendor: "UploadThing", url: "https://api.uploadthing.com/v6/requestFileAccess", errorPath: "/v6/requestFileAccess", method: "POST", headers: Json { "Content-Type": "application/json", "x-uploadthing-api-key": apiKey }, body: Json { fileKey: key }.encode(), caCert: given.text("caCert") }, http)
+    if !grant.flag("ok") { return ObjectRead { data: noBytes(), problem: grant.text("error") } }
+    links := grant.get("body")
+    url := links.text("ufsUrl") != "" ? links.text("ufsUrl") : links.text("url")
+    if url == "" { return ObjectRead { data: noBytes(), problem: "UploadThing returned no download URL for file \"" + key + "\"" } }
+    file := fetched(http, asked.set("url", jsonValue(url)), 5)
+    return startsWith(file.problem, "HTTP ") ? ObjectRead { data: noBytes(), problem: "UploadThing download failed for \"" + key + "\": " + file.problem } : file
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_file_comes_by_the_accounts_own_way() {
+        var asked: string[] = []
+        http := HttpHostServices { request: (req: Json) => {
+            asked.push(req.text("method") + " " + req.text("url") + " " + req.text("caCert") + " " + req.get("headers").text("x-uploadthing-api-key"))
+            if contains(req.text("url"), "requestFileAccess") {
+                key := readJson(req.text("body")).text("fileKey")
+                return key == "none" ? Json { status: 200, headers: Json {}, body: "{}" } : Json { status: 200, headers: Json {}, body: Json { url: "https://old/x", ufsUrl: "https://app.ufs.sh/f/" + key }.encode() }
+            }
+            if req.text("url") == "https://app.ufs.sh/f/a" { return Json { status: 302, headers: Json { location: "/real" }, bodyBase64: "" } }
+            return req.text("url") == "https://app.ufs.sh/real" ? Json { status: 200, headers: Json {}, bodyBase64: "H4v/AA==" } : Json { status: 403, headers: Json {}, bodyBase64: "" }
+        } }
+        token := Json { apiKey: "sk_1", caCert: "CA" }.encode()
+        assertEq(readObject(HttpHostServices {}, http, "uploadthing", "app", "a", token).data.base64(), "H4v/AA==")
+        assertEq(jsonValue(asked).encode(), "[\"POST https://api.uploadthing.com/v6/requestFileAccess CA sk_1\",\"GET https://app.ufs.sh/f/a CA \",\"GET https://app.ufs.sh/real CA \"]")
+        assertEq(readObject(HttpHostServices {}, http, "uploadthing", "app", "b", "sk_1").problem, "UploadThing download failed for \"b\": HTTP 403")
+        assertEq(readObject(HttpHostServices {}, http, "uploadthing", "app", "none", "sk_1").problem, "UploadThing returned no download URL for file \"none\"")
+    }
+}

@@ -1,0 +1,460 @@
+import { SqlDb } from "std/sql"
+import { Bytes, noBytes } from "std/bytes"
+import { includes } from "std/collections"
+import { eprintln, println } from "std/io"
+import { jsonValue } from "std/json"
+import { max, parseNumber } from "std/math"
+import { join, padStart, startsWith, substring, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refused } from "./found"
+import { billingFor, findProfile, invoiceCurrency, logoId, profileColumns, profileJson, splitEmails } from "./billing_profiles"
+import { customerColumns, customerJson, findCustomer } from "./managed_accounts"
+import { addsUp, figuresFor, totalsOf } from "./invoice_figures"
+import { invoicePdf } from "./invoice_pdf"
+import { mailInvoice } from "./invoice_mail"
+import { dayOf, daySpan } from "./ranges"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// Customers' invoices. A draft follows live spend; approving one freezes its
+// figures and gives it a number. After that it can be sent or made void.
+
+const COLUMNS = "id, managed_account_id, managed_account_name, number, status, CAST(period_from AS TEXT) AS first_day, CAST(period_to AS TEXT) AS last_day, currency, notes, lines, totals, derivation, billing, computed_at, issued_at, approved_by_user_id, sent_at, sent_by_user_id, voided_at, voided_by_user_id, void_reason, supersedes_invoice_id, superseded_by_invoice_id, delivery_status, delivery_recipients, delivery_delivered, delivery_attempted_at, delivered_at, delivery_attempt_count, delivery_error, created_by_user_id, created_at, updated_at"
+
+func orNull(value: string) Json { return value != "" ? jsonValue(value) : jsonValue(null) }
+
+func at(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+func today(services: ApiServices) string { return dayOf(currentMillis(services)) }
+
+func deliveryOf(row: Json) Json {
+    if row.text("delivery_status") == "" || !row.get("delivery_attempted_at").present() { return jsonValue(null) }
+    return Json {
+        status: row.text("delivery_status"), recipients: stringsOf(jsonColumn(row, "delivery_recipients")), delivered: row.num("delivery_delivered"),
+        attemptedAt: timeOrNull(row, "delivery_attempted_at"), deliveredAt: timeOrNull(row, "delivered_at"), attempts: row.num("delivery_attempt_count"), error: row.get("delivery_error")
+    }
+}
+
+func summaryOf(row: Json) Json {
+    totals := jsonColumn(row, "totals")
+    return Json {
+        id: row.text("id"), managedAccountId: row.text("managed_account_id"), managedAccountName: row.text("managed_account_name"), number: row.get("number"), status: row.text("status"),
+        periodFrom: substring(row.text("first_day"), 0, 10), periodTo: substring(row.text("last_day"), 0, 10), currency: row.text("currency"),
+        totals: totals.get("billed").exists() ? totals : jsonValue(null), issuedAt: timeOrNull(row, "issued_at"), sentAt: timeOrNull(row, "sent_at"), delivery: deliveryOf(row),
+        voidedAt: timeOrNull(row, "voided_at"), voidReason: row.get("void_reason"), supersedesInvoiceId: row.get("supersedes_invoice_id"), supersededByInvoiceId: row.get("superseded_by_invoice_id"),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func whole(row: Json) Json {
+    return summaryOf(row).merge(Json {
+        notes: row.get("notes"), approvedByUserId: row.get("approved_by_user_id"), sentByUserId: row.get("sent_by_user_id"), voidedByUserId: row.get("voided_by_user_id"), createdByUserId: row.get("created_by_user_id")
+    })
+}
+
+func frozen(row: Json) Json {
+    computed := timeOrNull(row, "computed_at")
+    billing := jsonColumn(row, "billing")
+    var none: Json[] = []
+    totals := jsonColumn(row, "totals")
+    return whole(row).merge(Json {
+        lines: jsonColumn(row, "lines").list(), totals: totals.get("billed").exists() ? totals : totalsOf(none, ""), derivation: jsonColumn(row, "derivation"),
+        billing: billing.kind() == "object" && billing.keys().length > 0 ? billing : jsonValue(null), live: false, computedAt: computed.present() ? computed : timeOrNull(row, "created_at")
+    })
+}
+
+func liveInvoice(services: ApiServices, row: Json, figures: Json, customer: Json, profile: Json) Json {
+    return whole(row).merge(figures).merge(Json { billing: billingFor(customer, profile, today(services)), live: true, computedAt: at(services) })
+}
+
+func findInvoiceRow(db: SqlDb, orgId: string, id: string) Outcome {
+    read := findRow(db, "SELECT " + COLUMNS + " FROM managed_invoices WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    if read.problem != "" { return broken("Invoice", read.problem) }
+    return read.row.text("id") != "" ? done(read.row) : refused(404, "Invoice not found")
+}
+
+struct Payer {
+    customer: Json
+    // Empty when the customer has none.
+    profile: Json
+    refusal: Outcome
+}
+
+func payerOf(db: SqlDb, orgId: string, customerId: string, gone: string) Payer {
+    customer := findCustomer(db, orgId, customerId)
+    if customer.problem != "" {
+        return Payer { customer: Json {}, profile: Json {}, refusal: customer.status == 404 ? refused(404, gone) : customer }
+    }
+    id := customer.value.text("billingProfileId")
+    profile := id != "" ? findProfile(db, orgId, id) : done(Json {})
+    // One that is gone counts as none.
+    return Payer { customer: customer.value, profile: profile.problem == "" ? profile.value : Json {}, refusal: profile.status == 500 ? profile : done(Json {}) }
+}
+
+export func listInvoices(db: SqlDb, orgId: string, customerId: string, status: string) Outcome {
+    var sql = "SELECT " + COLUMNS + " FROM managed_invoices WHERE organization_id = $1"
+    var args = [jsonValue(orgId)]
+    if customerId != "" {
+        args.push(jsonValue(customerId))
+        sql = sql + " AND managed_account_id = $" + args.length
+    }
+    if status != "" {
+        args.push(jsonValue(status))
+        sql = sql + " AND status = $" + args.length
+    }
+    read := findRows(db, sql + " ORDER BY period_to DESC, created_at DESC", args)
+    if read.problem != "" { return broken("Invoices", read.problem) }
+    var out: Json[] = []
+    for row in read.rows { out.push(summaryOf(row)) }
+    return done(jsonValue(out))
+}
+
+func withFigures(services: ApiServices, orgId: string, row: Json, payer: Payer) Outcome {
+    figures := figuresFor(services.db, orgId, payer.customer, payer.profile, substring(row.text("first_day"), 0, 10), substring(row.text("last_day"), 0, 10))
+    return figures.problem != "" ? figures : done(liveInvoice(services, row, figures.value, payer.customer, payer.profile))
+}
+
+export func findInvoice(services: ApiServices, orgId: string, id: string) Outcome {
+    row := findInvoiceRow(services.db, orgId, id)
+    if row.problem != "" { return row.status == 404 ? refused(404, "Not found") : row }
+    if row.value.text("status") != "draft" { return done(frozen(row.value)) }
+    payer := payerOf(services.db, orgId, row.value.text("managed_account_id"), "The customer this draft belongs to no longer exists")
+    return payer.refusal.problem != "" ? payer.refusal : withFigures(services, orgId, row.value, payer)
+}
+
+// ---------------------------------------------------------------------------
+// What may be done to one
+// ---------------------------------------------------------------------------
+
+func sendRefusal(status: string, delivery: Json, again: bool) string {
+    if status == "draft" { return "Approve this invoice before sending it; the figures are not frozen yet." }
+    if status != "sent" || again || includes(["failed", "no_targets"], delivery.text("status")) { return "" }
+    if delivery.text("status") == "pending" {
+        return "A previous send was interrupted before its outcome could be recorded, so there is no way to tell from here whether the customer received it. Use “Send again” to send another copy deliberately."
+    }
+    if !delivery.present() {
+        return "This invoice has already been marked as sent, and this deployment holds no record of delivering it; whoever released it may have sent it themselves. Use “Send again” if you mean to email the customer another copy."
+    }
+    count := delivery.rows("recipients").length
+    when := substring(delivery.text("deliveredAt") != "" ? delivery.text("deliveredAt") : delivery.text("attemptedAt"), 0, 10)
+    return "This invoice already reached " + delivery.num("delivered") + " of " + count + " recipient" + (count == 1 ? "" : "s") + " on " + when + ". Sending it again puts a second copy of the same bill in the customer's inbox. Use “Send again” if that is what you mean to do."
+}
+
+func whyNot(status: string, action: string) string {
+    if status == "void" { return action == "void" ? "This invoice is already void." : "A void invoice is a historical record. Raise a corrective invoice instead." }
+    if (action == "edit" || action == "delete") && status != "draft" {
+        return "This invoice has been " + (status == "sent" ? "sent to the customer" : "approved") + ", so its figures are frozen and it can no longer be " + (action == "edit" ? "edited" : "deleted") + ". Void it and raise a corrective invoice."
+    }
+    if action == "approve" && status != "draft" { return "Only a draft invoice can be approved." }
+    if action == "void" && status == "draft" { return "A draft was never issued, so there is nothing to void. Delete it instead." }
+    return ""
+}
+
+func inputProblem(first: string, last: string, notes: string) string {
+    pattern := "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    if !testPattern(pattern, "", first) || !testPattern(pattern, "", last) { return "periodFrom and periodTo must be YYYY-MM-DD dates" }
+    if last < first { return "periodTo must not be before periodFrom" }
+    if daySpan(first, last) > 366 { return "An invoice may cover at most 366 days" }
+    return notes.length > 4000 ? "notes must be 4000 characters or fewer" : ""
+}
+
+// ---------------------------------------------------------------------------
+// Drafts
+// ---------------------------------------------------------------------------
+
+func addDraft(services: ApiServices, batch: Batch, orgId: string, customer: Json, currency: string, first: string, last: string, notes: string, replaces: string, userId: string) Json {
+    id := uuid()
+    rows := rowsIn(batch,
+        "INSERT INTO managed_invoices (id, organization_id, managed_account_id, managed_account_name, status, period_from, period_to, currency, notes, supersedes_invoice_id, created_by_user_id, created_at, updated_at, delivery_attempt_count) VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10, $11, $11, 0) RETURNING " + COLUMNS,
+        [jsonValue(id), jsonValue(orgId), customer.get("id"), customer.get("name"), jsonValue(first), jsonValue(last), jsonValue(currency), orNull(notes), orNull(replaces), orNull(userId), at(services)])
+    if replaces != "" { changeIn(batch, "UPDATE managed_invoices SET superseded_by_invoice_id = $2, updated_at = $3 WHERE id = $1", [jsonValue(replaces), jsonValue(id), at(services)]) }
+    return rows.length > 0 ? rows[0] : Json {}
+}
+
+// Writing a row to itself holds it until the batch ends.
+func heldInvoice(batch: Batch, orgId: string, id: string) Json {
+    rows := rowsIn(batch, "UPDATE managed_invoices SET status = status WHERE id = $1 AND organization_id = $2 RETURNING " + COLUMNS, [jsonValue(id), jsonValue(orgId)])
+    return rows.length > 0 ? rows[0] : Json {}
+}
+
+func heldCustomer(batch: Batch, orgId: string, id: string) Json {
+    rows := rowsIn(batch, "UPDATE managed_accounts SET name = name WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING " + customerColumns(), [jsonValue(id), jsonValue(orgId)])
+    return rows.length > 0 ? customerJson(rows[0], 0) : Json {}
+}
+
+func heldProfile(batch: Batch, orgId: string, id: string) Json {
+    if id == "" { return Json {} }
+    rows := rowsIn(batch, "UPDATE billing_profiles SET name = name WHERE id = $1 AND organization_id = $2 RETURNING " + profileColumns(), [jsonValue(id), jsonValue(orgId)])
+    return rows.length > 0 ? profileJson(rows[0], []) : Json {}
+}
+
+func refuseIn(batch: Batch, out: Outcome, status: number, problem: string) void {
+    if batch.problem != "" { return }
+    out.status = status
+    out.problem = problem
+    batch.problem = problem
+}
+
+export func createInvoice(services: ApiServices, orgId: string, body: Json, userId: string) Outcome {
+    first := body.text("periodFrom")
+    last := body.text("periodTo")
+    notes := trim(body.text("notes"))
+    problem := inputProblem(first, last, notes)
+    if problem != "" { return refused(400, problem) }
+    payer := payerOf(services.db, orgId, body.text("managedAccountId"), "Managed account not found")
+    if payer.refusal.problem != "" { return payer.refusal }
+    replaces := body.text("supersedesInvoiceId")
+    out := refused(200, "")
+    failed := together(services.db, (batch: Batch) => {
+        if replaces != "" {
+            original := heldInvoice(batch, orgId, replaces)
+            if original.text("id") == "" {
+                refuseIn(batch, out, 404, "The invoice being superseded was not found")
+            } else if original.text("status") != "void" {
+                refuseIn(batch, out, 409, "Only a void invoice can be superseded. Void the original first; a correction that leaves the original standing means the customer holds two live invoices for one period.")
+            } else if original.text("superseded_by_invoice_id") != "" {
+                refuseIn(batch, out, 409, "This invoice has already been superseded by a corrective invoice. Two corrections for one void invoice would leave the link pointing at only one of them, and a customer holding two bills for the same period.")
+            }
+        }
+        out.value = addDraft(services, batch, orgId, payer.customer, invoiceCurrency(payer.customer, payer.profile), first, last, notes, replaces, userId)
+    })
+    if out.problem != "" { return out }
+    return failed != "" ? broken("Invoice", failed) : withFigures(services, orgId, out.value, payer)
+}
+
+export func updateInvoice(services: ApiServices, orgId: string, id: string, body: Json) Outcome {
+    row := findInvoiceRow(services.db, orgId, id)
+    if row.problem != "" { return row.status == 404 ? refused(404, "Not found") : row }
+    blocked := whyNot(row.value.text("status"), "edit")
+    if blocked != "" { return refused(409, blocked) }
+    first := body.text("periodFrom")
+    last := body.text("periodTo")
+    notes := trim(body.text("notes"))
+    problem := inputProblem(first, last, notes)
+    if problem != "" { return refused(400, problem) }
+    changed := findRow(services.db, "UPDATE managed_invoices SET period_from = $2, period_to = $3, notes = $4, updated_at = $5 WHERE id = $1 AND status = 'draft' RETURNING " + COLUMNS, [jsonValue(id), jsonValue(first), jsonValue(last), orNull(notes), at(services)])
+    if changed.problem != "" { return broken("Invoice", changed.problem) }
+    if changed.row.text("id") == "" { return refused(409, "This invoice is no longer a draft") }
+    payer := payerOf(services.db, orgId, changed.row.text("managed_account_id"), "Managed account not found")
+    return payer.refusal.problem != "" ? payer.refusal : withFigures(services, orgId, changed.row, payer)
+}
+
+export func deleteInvoice(db: SqlDb, orgId: string, id: string) Outcome {
+    row := findInvoiceRow(db, orgId, id)
+    if row.problem != "" { return row.status == 404 ? refused(404, "Not found") : row }
+    blocked := whyNot(row.value.text("status"), "delete")
+    if blocked != "" { return refused(409, blocked) }
+    gone := findRow(db, "DELETE FROM managed_invoices WHERE id = $1 AND status = 'draft' RETURNING id", [jsonValue(id)])
+    if gone.problem != "" { return broken("Invoice", gone.problem) }
+    return gone.row.text("id") != "" ? done(Json { ok: true }) : refused(409, "This invoice is no longer a draft")
+}
+
+// ---------------------------------------------------------------------------
+// Approving
+// ---------------------------------------------------------------------------
+
+// One past the highest in the same series. A series restarts each year only
+// when the year is part of the number.
+export func nextNumber(prefix: string, withYear: bool, year: string, start: number, used: string[]) string {
+    series := prefix + "-" + (withYear ? year + "-" : "")
+    var highest = 0
+    for number in used {
+        rest := startsWith(number, series) ? substring(number, series.length, number.length) : ""
+        if testPattern("^[0-9]{4,}$", "", rest) { highest = max(highest, parseNumber(rest)) }
+    }
+    return series + padStart("" + max(highest + 1, start), 4, "0")
+}
+
+// Everything the figures were worked out from.
+func inputsOf(row: Json, customer: Json, profile: Json) Json {
+    return Json {
+        period: substring(row.text("first_day"), 0, 10) + " → " + substring(row.text("last_day"), 0, 10), name: customer.get("name"), currency: invoiceCurrency(customer, profile),
+        basis: customer.get("costBasis"), rules: customer.get("applyBillingRules"), pricing: customer.get("pricing"),
+        profile: Json { id: profile.get("id"), currency: profile.get("currency"), taxRates: profile.get("taxRates") }, centres: customer.get("costCentreIds"), accounts: customer.get("accountIds")
+    }
+}
+
+func whatChanged(before: Json, after: Json) string[] {
+    names := [
+        ["period", "the period (now " + after.text("period") + ")"], ["name", "the customer's name"], ["currency", "the billing currency"], ["basis", "the cost basis"],
+        ["rules", "whether the billing rules apply"], ["pricing", "the customer's pricing settings"], ["profile", "the billing profile's currency or taxes"],
+        ["centres", "the cost centres in scope"], ["accounts", "the accounts in scope"]
+    ]
+    var out: string[] = []
+    for name in names { if before.get(name[0]).encode() != after.get(name[0]).encode() { out.push(name[1]) } }
+    return out
+}
+
+export func approveInvoice(services: ApiServices, orgId: string, id: string, userId: string) Outcome {
+    row := findInvoiceRow(services.db, orgId, id)
+    if row.problem != "" { return row }
+    blocked := whyNot(row.value.text("status"), "approve")
+    if blocked != "" { return refused(409, blocked) }
+    payer := payerOf(services.db, orgId, row.value.text("managed_account_id"), "Managed account not found")
+    if payer.refusal.problem != "" { return payer.refusal }
+    inputs := inputsOf(row.value, payer.customer, payer.profile)
+    last := substring(row.value.text("last_day"), 0, 10)
+    figures := figuresFor(services.db, orgId, payer.customer, payer.profile, substring(row.value.text("first_day"), 0, 10), last)
+    if figures.problem != "" { return figures }
+    unconverted := stringsOf(figures.value.get("derivation").get("unconverted"))
+    if unconverted.length > 0 {
+        return refused(409, "This invoice holds spend in " + join(unconverted, ", ") + ", and the organisation has stated no exchange rate for it on the period's last day. Approving would freeze a total that cannot be expressed in the customer's currency. Add the rate in Settings → Currency, then approve.")
+    }
+    if !addsUp(figures.value.get("totals")) {
+        return refused(409, "This invoice does not reconcile: the collected amounts plus the adjustments do not equal the invoiced figure. Nothing has been approved. Please report this; an invoice that cannot be explained must not be issued.")
+    }
+    // Another invoice may take the number first, so this tries again.
+    for _ in [1, 2, 3] {
+        out := refused(200, "")
+        failed := together(services.db, (batch: Batch) => {
+            current := heldInvoice(batch, orgId, id)
+            if current.text("id") == "" { refuseIn(batch, out, 404, "Invoice not found") }
+            if current.text("status") != "draft" { refuseIn(batch, out, 409, "This invoice is no longer a draft") }
+            customer := heldCustomer(batch, orgId, current.text("managed_account_id"))
+            if customer.text("id") == "" { refuseIn(batch, out, 409, "The customer this draft belongs to was retired while it was being approved. Nothing has been approved.") }
+            profile := heldProfile(batch, orgId, customer.text("billingProfileId"))
+            if batch.problem != "" { return }
+            changed := whatChanged(inputs, inputsOf(current, customer, profile))
+            if changed.length > 0 {
+                refuseIn(batch, out, 409, "This invoice changed while it was being approved: " + join(changed, ", ") + " changed after these figures were computed, so they no longer describe it. Nothing has been approved. Re-open the draft, check the numbers, and approve again.")
+                return
+            }
+            billing := billingFor(customer, profile, today(services))
+            if profile.text("logo") != "" {
+                changeIn(batch, "INSERT INTO billing_logos (organization_id, id, data_url, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [jsonValue(orgId), jsonValue(logoId(profile.text("logo"))), profile.get("logo"), at(services)])
+            }
+            prefix := billing.text("numberPrefix")
+            var used: string[] = []
+            for held in rowsIn(batch, "SELECT number FROM managed_invoices WHERE organization_id = $1 AND number LIKE $2", [jsonValue(orgId), jsonValue(prefix + "-%")]) { used.push(held.text("number")) }
+            number := nextNumber(prefix, billing.flag("numberIncludesYear"), substring(last, 0, 4), profile.num("numberStart") > 1 ? profile.num("numberStart") : 1, used)
+            rows := rowsIn(batch,
+                "UPDATE managed_invoices SET status = 'approved', number = $2, managed_account_name = $3, currency = $4, lines = $5, totals = $6, derivation = $7, billing = $8, computed_at = $9, issued_at = $9, approved_by_user_id = $10, updated_at = $9 WHERE id = $1 AND status = 'draft' RETURNING " + COLUMNS,
+                [jsonValue(id), jsonValue(number), customer.get("name"), inputs.get("currency"), jsonValue(figures.value.get("lines").encode()), jsonValue(figures.value.get("totals").encode()), jsonValue(figures.value.get("derivation").encode()), jsonValue(billing.encode()), at(services), orNull(userId)])
+            if rows.length > 0 { out.value = frozen(rows[0]) }
+        })
+        if out.problem != "" { return out }
+        if failed == "" { return done(out.value) }
+        if !alreadyThere(failed) { return broken("Invoice", failed) }
+    }
+    return refused(409, "Could not allocate an invoice number; please try again")
+}
+
+// ---------------------------------------------------------------------------
+// The PDF
+// ---------------------------------------------------------------------------
+
+func issuerOf(db: SqlDb, orgId: string) string { return findRow(db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)]).row.text("display_name") }
+
+export func pdfOf(services: ApiServices, orgId: string, invoice: Json) Bytes {
+    db := services.db
+    var billing = invoice.get("billing")
+    var logo = ""
+    if !billing.present() {
+        // Issued before invoices kept who they were billed to.
+        customer := findCustomer(db, orgId, invoice.text("managedAccountId"))
+        issued := invoice.text("issuedAt") != "" ? invoice.text("issuedAt") : invoice.text("createdAt")
+        billing = customer.problem == "" ? billingFor(customer.value.set("name", invoice.get("managedAccountName")), Json {}, substring(issued, 0, 10)) : Json {}
+    } else if billing.text("logoId") != "" && invoice.text("status") == "draft" {
+        logo = findRow(db, "SELECT logo FROM billing_profiles WHERE id = $1 AND organization_id = $2", [billing.get("profileId"), jsonValue(orgId)]).row.text("logo")
+    } else if billing.text("logoId") != "" {
+        logo = findRow(db, "SELECT data_url FROM billing_logos WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), billing.get("logoId")]).row.text("data_url")
+    }
+    return invoicePdf(invoice, billing, issuerOf(db, orgId), logo, currentMillis(services))
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+export func sendInvoice(services: ApiServices, orgId: string, id: string, userId: string, again: bool) Outcome {
+    row := findInvoiceRow(services.db, orgId, id)
+    if row.problem != "" { return row }
+    status := row.value.text("status")
+    closed := whyNot(status, "send")
+    blocked := closed != "" ? closed : sendRefusal(status, deliveryOf(row.value), again)
+    if blocked != "" { return refused(409, blocked) }
+    tried := row.value.num("delivery_attempt_count")
+    var args = [jsonValue(id), jsonValue(orgId), jsonValue(status), jsonValue(tried), jsonValue(tried + 1), at(services)]
+    if status == "approved" { args.push(orNull(userId)) }
+    released := status == "approved" ? ", sent_at = $6, sent_by_user_id = $7" : ""
+    // Whoever changes the attempt count gets to send it.
+    claimed := findRow(services.db,
+        "UPDATE managed_invoices SET status = 'sent', delivery_attempt_count = $5, delivery_attempted_at = $6, delivery_status = 'pending', delivery_recipients = NULL, delivery_delivered = NULL, delivery_error = NULL, updated_at = $6" + released + " WHERE id = $1 AND organization_id = $2 AND status = $3 AND delivery_attempt_count = $4 RETURNING " + COLUMNS, args)
+    if claimed.problem != "" { return broken("Invoice", claimed.problem) }
+    if claimed.row.text("id") == "" { return refused(409, "This invoice is no longer awaiting sending; it was voided, or another send is already in flight. Reload it to see where it stands.") }
+    invoice := frozen(claimed.row)
+    name := invoice.text("number") != "" ? invoice.text("number") : id
+
+    billing := invoice.get("billing")
+    var to: string[] = []
+    var retired = false
+    if billing.present() {
+        for field in ["to", "cc"] { for email in stringsOf(billing.get(field)) { to.push(email) } }
+    } else {
+        customer := findCustomer(services.db, orgId, invoice.text("managedAccountId"))
+        retired = customer.problem != ""
+        to = splitEmails(customer.value.text("contactEmail"))
+    }
+    var none: Json[] = []
+    outcome := retired
+        ? Json { status: "no_targets", recipients: none, delivered: 0, error: "The customer this invoice bills has been retired, so it has no contact address to send to. The invoice is still recorded as issued." }
+        : mailInvoice(services, orgId, issuerOf(services.db, orgId), invoice, to, pdfOf(services, orgId, invoice), tried + 1, (line: string) => { eprintln("[invoice-delivery] " + name + ": " + line) })
+    arrived := outcome.num("delivered") > 0 ? ", delivered_at = $6" : ""
+    recorded := findRow(services.db,
+        "UPDATE managed_invoices SET delivery_status = $2, delivery_recipients = $3, delivery_delivered = $4, delivery_error = $5, updated_at = $6" + arrived + " WHERE id = $1 RETURNING " + COLUMNS,
+        [jsonValue(id), outcome.get("status"), jsonValue(outcome.get("recipients").encode()), outcome.get("delivered"), outcome.get("error"), at(services)])
+    line := "[invoice-delivery] " + name + " attempt " + (tried + 1) + ": " + outcome.text("status") + ": " + outcome.num("delivered") + "/" + outcome.rows("recipients").length + " recipient(s)"
+    if outcome.text("status") == "succeeded" { println(line) } else { eprintln(line + (outcome.text("error") != "" ? ": " + outcome.text("error") : "")) }
+    if recorded.problem != "" { return broken("Invoice", recorded.problem) }
+    return done(recorded.row.text("id") != "" ? frozen(recorded.row) : invoice)
+}
+
+// ---------------------------------------------------------------------------
+// Taking one back
+// ---------------------------------------------------------------------------
+
+// Gives {invoice, replacement}. The replacement is a new draft, if one is wanted.
+export func voidInvoice(services: ApiServices, orgId: string, id: string, userId: string, given: string, replace: bool) Outcome {
+    reason := trim(given)
+    if reason == "" { return refused(400, "A void needs a reason. It is the only record of why a customer was sent an invoice that was then withdrawn.") }
+    if reason.length > 1000 { return refused(400, "reason must be 1000 characters or fewer") }
+    row := findInvoiceRow(services.db, orgId, id)
+    if row.problem != "" { return row }
+    blocked := whyNot(row.value.text("status"), "void")
+    if blocked != "" { return refused(409, blocked) }
+    out := refused(200, "")
+    payer := Payer { customer: Json {}, profile: Json {}, refusal: done(Json {}) }
+    var draft = Json {}
+    failed := together(services.db, (batch: Batch) => {
+        current := heldInvoice(batch, orgId, id)
+        now := current.text("id") == "" ? "Invoice not found" : whyNot(current.text("status"), "void")
+        if now != "" {
+            refuseIn(batch, out, current.text("id") == "" ? 404 : 409, now)
+            return
+        }
+        rows := rowsIn(batch, "UPDATE managed_invoices SET status = 'void', voided_at = $2, voided_by_user_id = $3, void_reason = $4, updated_at = $2 WHERE id = $1 RETURNING " + COLUMNS, [jsonValue(id), at(services), orNull(userId), jsonValue(reason)])
+        if rows.length == 0 { return }
+        out.value = frozen(rows[0])
+        if !replace { return }
+        payer.customer = heldCustomer(batch, orgId, current.text("managed_account_id"))
+        if payer.customer.text("id") == "" {
+            refuseIn(batch, out, 409, "The customer this invoice bills has been retired, so no corrective invoice can be raised for it. Nothing has been voided.")
+            return
+        }
+        payer.profile = heldProfile(batch, orgId, payer.customer.text("billingProfileId"))
+        draft = addDraft(services, batch, orgId, payer.customer, invoiceCurrency(payer.customer, payer.profile), substring(current.text("first_day"), 0, 10), substring(current.text("last_day"), 0, 10), current.text("notes"), id, userId)
+        out.value = out.value.set("supersededByInvoiceId", draft.get("id"))
+    })
+    if out.problem != "" { return out }
+    if failed != "" { return broken("Invoice", failed) }
+    if draft.text("id") == "" { return done(Json { invoice: out.value, replacement: jsonValue(null) }) }
+    replacement := withFigures(services, orgId, draft, payer)
+    if replacement.problem != "" {
+        name := out.value.text("number") != "" ? out.value.text("number") : "The invoice"
+        return refused(409, name + " was voided and its corrective draft was raised; both are saved and linked. Its figures could not be computed just now (" + replacement.problem + "); open the draft to see them.")
+    }
+    return done(Json { invoice: out.value, replacement: replacement.value })
+}

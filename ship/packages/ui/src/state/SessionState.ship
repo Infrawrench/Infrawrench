@@ -1,0 +1,29 @@
+import { DesktopLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+import { CloudOrgRow } from "@infrawrench/ship-ui-core/models"
+
+export struct SessionState {
+    readonly login: DesktopLogin
+    // The address this window was opened at, and the organization it named.
+    readonly entry: string
+    entryOrg: string
+    orgId: string
+    orgName: string
+    token: string
+    orgMenuOpen: bool = false
+    organizations: CloudOrgRow[] = []
+    locale: string
+    shellInstalled: bool
+    installingShell: bool = false
+    disabledProducts: string[] = []
+    grants: string[] = []
+    savingApps: bool = false
+    policyRevision: number = 0
+    authRevision: number = 0
+    signInRequested: bool = false
+    signingIn: bool = false
+    signingOut: bool = false
+    restoreBrowser: bool
+    loadedOrg: string = ""
+    loadedToken: string = ""
+    revision: number = 0
+}

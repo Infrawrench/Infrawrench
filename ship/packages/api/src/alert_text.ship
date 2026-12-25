@@ -1,0 +1,82 @@
+import { indexOf, len, replace, substring } from "std/str"
+import { findMatches, matchPositions } from "std/regex"
+import { includes } from "std/collections"
+import { escapeHtml } from "./deliver"
+
+// Alerts are written for Slack: *bold*, `code` and <address|label>. This is
+// how the same text reads in an email.
+
+func decoded(text: string) string { return replace(replace(replace(text, "&lt;", "<"), "&gt;", ">"), "&amp;", "&") }
+
+func rewritten(pattern: string, text: string, write: (parts: Json) => string) string {
+    starts := matchPositions(pattern, "", text)
+    var out = ""
+    var at = 0
+    for i, found := range findMatches(pattern, "", text).list() {
+        out = out + substring(text, at, starts[i]) + write(found)
+        at = starts[i] + len(found.at(0).asText())
+    }
+    return out + substring(text, at, len(text))
+}
+
+const LINK = "<(https?://[^|>\\s]+)(?:\\|([^>]+))?>"
+const CODE = "`([^`\\n]+)`"
+
+// Bold only where a word could begin and end, so 2*3*4 stays as it is.
+func emphasized(text: string, open: string, close: string) string {
+    var out = ""
+    var at = 0
+    var i = 0
+    for i < len(text) {
+        before := i > 0 ? substring(text, i - 1, i) : " "
+        if substring(text, i, i + 1) == "*" && includes([" ", "\n", "\t", "("], before) {
+            size := indexOf(substring(text, i + 1, len(text)), "*")
+            inner := size > 0 ? substring(text, i + 1, i + 1 + size) : ""
+            end := i + size + 2
+            after := end < len(text) ? substring(text, end, end + 1) : " "
+            if inner != "" && indexOf(inner, "\n") < 0 && includes([" ", "\n", "\t", ".", ",", ";", ":", "!", "?", ")"], after) {
+                out = out + substring(text, at, i) + open + inner + close
+                at = end
+                i = end
+                continue
+            }
+        }
+        i = i + 1
+    }
+    return out + substring(text, at, len(text))
+}
+
+export func plainText(text: string) string {
+    linked := rewritten(LINK, text, (parts: Json) => {
+        url := parts.at(1).asText()
+        label := parts.at(2).kind() == "string" ? parts.at(2).asText() : ""
+        return label != "" && label != url ? label + " (" + url + ")" : url
+    })
+    return decoded(rewritten(CODE, emphasized(linked, "", ""), (parts: Json) => parts.at(1).asText()))
+}
+
+export func htmlText(text: string) string {
+    var links: string[] = []
+    // Links wait outside while everything else is escaped.
+    held := rewritten(LINK, decoded(text), (parts: Json) => {
+        url := parts.at(1).asText()
+        label := parts.at(2).kind() == "string" ? parts.at(2).asText() : url
+        links.push("<a href=\"" + escapeHtml(url) + "\" style=\"color:#2563eb;\">" + escapeHtml(label) + "</a>")
+        return "\u0000" + (links.length - 1) + "\u0000"
+    })
+    marked := rewritten(CODE, emphasized(escapeHtml(held), "<strong>", "</strong>"), (parts: Json) => "<code style=\"font-family:SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;background:#f3f4f6;padding:1px 4px;border-radius:4px;\">" + parts.at(1).asText() + "</code>")
+    var out = marked
+    for i, link := range links { out = replace(out, "\u0000" + i + "\u0000", link) }
+    return replace(out, "\n", "<br>\n")
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func slack_marks_become_mail() {
+        said := "*3 deadlines* *soon* in `a&b` (*x*), 2*3*4 <https://a.test/?q=1|the *list*> <https://b.test>"
+        assertEq(plainText(said), "3 deadlines soon in a&b (x), 2*3*4 the list (https://a.test/?q=1) https://b.test")
+        assertEq(htmlText("*<b>* <https://a.test|go>\n2*3*4"), "<strong>&lt;b&gt;</strong> <a href=\"https://a.test\" style=\"color:#2563eb;\">go</a><br>\n2*3*4")
+    }
+}

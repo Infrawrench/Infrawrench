@@ -1,0 +1,386 @@
+import { jsonValue } from "std/json"
+import {
+    join, len, substring, indexOf, lastIndexOf, toLower, stripPrefix
+} from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+
+export func dockerHubPluginId() string { return "docker-hub" }
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    extra: Json
+) Json {
+    stamp := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.present() && v.kind() != "null" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    var base = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: dockerHubPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+func nsParent(accountId: string, ns: string) string {
+    return accountId + ":dockerhub-namespace:" + ns
+}
+
+// Split `a/b` (or `a/b:c`) on its first slash: namespace names never contain one.
+export func splitScoped(id: string) Json {
+    i := indexOf(id, "/")
+    if i <= 0 || i == len(id) - 1 {
+        return Json { ok: false, error: "Docker Hub plugin: \"" + id + "\" is not a namespaced id" }
+    }
+    return Json {
+        ok: true,
+        ns: substring(id, 0, i),
+        rest: substring(id, i + 1, len(id))
+    }
+}
+
+// `ns/repo:tag` -> its three parts (a tag never contains a colon or slash).
+export func splitTagId(id: string) Json {
+    sp := splitScoped(id)
+    if !sp.flag("ok") { return sp }
+    rest := sp.text("rest")
+    i := lastIndexOf(rest, ":")
+    if i <= 0 || i == len(rest) - 1 {
+        return Json { ok: false, error: "Docker Hub plugin: \"" + id + "\" is not a tag id" }
+    }
+    return Json {
+        ok: true,
+        ns: sp.text("ns"),
+        repo: substring(rest, 0, i),
+        tag: substring(rest, i + 1, len(rest))
+    }
+}
+
+export func mapNamespace(
+    accountId: string,
+    ns: string,
+    kind: string,
+    info: Json,
+    stats: Json,
+    org: Json
+) Json {
+    var fields = Json { name: ns, kind }
+    if info.kind() == "object" {
+        if info.text("full_name") != "" { fields = fields.set("fullName", jsonValue(info.text("full_name"))) }
+        if info.text("company") != "" { fields = fields.set("company", jsonValue(info.text("company"))) }
+        if info.text("location") != "" { fields = fields.set("location", jsonValue(info.text("location"))) }
+        if info.get("date_joined").present() { fields = fields.set("dateJoined", info.get("date_joined")) }
+    }
+    if stats.kind() == "object" {
+        if stats.get("repositories").kind() == "number" { fields = fields.set("repositories", stats.get("repositories")) }
+        if stats.get("privateRepositories").kind() == "number" { fields = fields.set("privateRepositories", stats.get("privateRepositories")) }
+        if stats.get("pulls").kind() == "number" { fields = fields.set("totalPulls", stats.get("pulls")) }
+        if stats.get("storageBytes").kind() == "number" { fields = fields.set("storageBytes", stats.get("storageBytes")) }
+    }
+    if org.kind() == "object" {
+        if org.get("members").kind() == "number" { fields = fields.set("members", org.get("members")) }
+        if org.get("teams").kind() == "number" { fields = fields.set("teams", org.get("teams")) }
+        restricted := org.get("restricted")
+        if restricted.kind() == "object" {
+            if restricted.get("enabled").kind() == "boolean" { fields = fields.set("restrictedImages", restricted.get("enabled")) }
+            if restricted.get("allow_official_images").kind() == "boolean" { fields = fields.set("allowOfficialImages", restricted.get("allow_official_images")) }
+            if restricted.get("allow_verified_publishers").kind() == "boolean" { fields = fields.set("allowVerifiedPublishers", restricted.get("allow_verified_publishers")) }
+        }
+    }
+    return makeInstance(
+        accountId,
+        "dockerhub-namespace",
+        ns,
+        ns,
+        fields,
+        Json {
+            resolvedOutputs: Json {
+                namespace: ns,
+                url: "https://hub.docker.com/u/" + ns
+            }
+        }
+    )
+}
+
+func joinNonEmpty(items: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, ", ")
+}
+
+export func mapRepository(accountId: string, r: Json) Json {
+    ns := r.text("namespace")
+    name := r.text("name")
+    id := ns + "/" + name
+    image := ns == "library" ? name : id
+
+    var fields = Json {
+        namespace: ns,
+        name,
+        description: r.text("description"),
+        isPrivate: r.flag("is_private")
+    }
+    if r.get("full_description").present() && r.get("full_description").kind() != "null" {
+        fields = fields.set("fullDescription", r.get("full_description"))
+    }
+    imm := r.get("immutable_tags_settings")
+    if imm.kind() == "object" {
+        if imm.get("enabled").kind() == "boolean" {
+            fields = fields.set("immutableTags", imm.get("enabled"))
+        }
+        if imm.get("rules").kind() == "array" {
+            var rules: string[] = []
+            for ru in imm.rows("rules") { rules.push(ru.asText()) }
+            fields = fields.set("immutableTagsRules", jsonValue(join(rules, ", ")))
+        }
+    }
+    if r.get("pull_count").kind() == "number" { fields = fields.set("pullCount", r.get("pull_count")) }
+    if r.get("star_count").kind() == "number" { fields = fields.set("starCount", r.get("star_count")) }
+    if r.get("storage_size").kind() == "number" { fields = fields.set("storageSize", r.get("storage_size")) }
+    if r.get("status_description").present() { fields = fields.set("status", r.get("status_description")) }
+    if r.get("repository_type").present() && r.get("repository_type").kind() != "null" {
+        fields = fields.set("repositoryType", r.get("repository_type"))
+    }
+    if r.get("last_updated").present() && r.get("last_updated").kind() != "null" {
+        fields = fields.set("lastUpdated", r.get("last_updated"))
+    }
+    if r.get("last_modified").present() && r.get("last_modified").kind() != "null" {
+        fields = fields.set("lastModified", r.get("last_modified"))
+    }
+    if r.get("date_registered").present() { fields = fields.set("dateRegistered", r.get("date_registered")) }
+    contentTypes := joinNonEmpty(r.rows("content_types"))
+    if contentTypes != "" { fields = fields.set("contentTypes", jsonValue(contentTypes)) }
+    mediaTypes := joinNonEmpty(r.rows("media_types"))
+    if mediaTypes != "" { fields = fields.set("mediaTypes", jsonValue(mediaTypes)) }
+    var cats: string[] = []
+    for c in r.rows("categories") {
+        label := c.text("name") != "" ? c.text("name") : c.text("slug")
+        if label != "" { cats.push(label) }
+    }
+    if cats.length > 0 { fields = fields.set("categories", jsonValue(join(cats, ", "))) }
+
+    return makeInstance(
+        accountId,
+        "dockerhub-repository",
+        id,
+        id,
+        fields,
+        Json {
+            parentResourceId: nsParent(accountId, ns),
+            resolvedOutputs: Json {
+                image: "docker.io/" + image,
+                url: "https://hub.docker.com/r/" + id
+            }
+        }
+    )
+}
+
+export func mapTag(accountId: string, ns: string, repo: string, t: Json) Json {
+    tagName := t.text("name")
+    images := t.rows("images")
+    var platforms: string[] = []
+    for img in images {
+        var segs: string[] = []
+        if img.text("os") != "" { segs.push(img.text("os")) }
+        if img.text("architecture") != "" { segs.push(img.text("architecture")) }
+        if img.text("variant") != "" { segs.push(img.text("variant")) }
+        if segs.length > 0 { platforms.push(join(segs, "/")) }
+    }
+    var digest = t.text("digest")
+    if digest == "" && images.length > 0 {
+        digest = images[0].text("digest")
+    }
+    repoRef := ns == "library" ? repo : ns + "/" + repo
+    var fields = Json {
+        repository: ns + "/" + repo,
+        tag: tagName,
+        sizeBytes: t.get("full_size"),
+        status: t.get("tag_status"),
+        lastPushed: t.get("tag_last_pushed"),
+        lastPulled: t.get("tag_last_pulled"),
+        lastUpdated: t.get("last_updated"),
+        lastUpdater: t.get("last_updater_username"),
+        mediaType: t.get("media_type")
+    }
+    if digest != "" { fields = fields.set("digest", jsonValue(digest)) }
+    if platforms.length > 0 { fields = fields.set("platforms", jsonValue(join(platforms, ", "))) }
+
+    var outputs = Json { image: "docker.io/" + repoRef + ":" + tagName }
+    if digest != "" {
+        outputs = outputs.set("pinned", jsonValue("docker.io/" + repoRef + "@" + digest))
+    }
+    return makeInstance(
+        accountId,
+        "dockerhub-tag",
+        ns + "/" + repo + ":" + tagName,
+        repo + ":" + tagName,
+        fields,
+        Json {
+            parentResourceId: accountId + ":dockerhub-repository:" + ns + "/" + repo,
+            resolvedOutputs: outputs
+        }
+    )
+}
+
+export func mapTeam(accountId: string, org: string, t: Json, members: Json) Json {
+    name := t.text("name")
+    var fields = Json {
+        organization: org,
+        name,
+        description: t.text("description"),
+        memberCount: t.get("member_count"),
+        role: t.get("role"),
+        teamId: t.get("id")
+    }
+    if members.kind() == "array" {
+        var memList: string[] = []
+        for m in members.list() { memList.push(m.asText()) }
+        fields = fields.set("members", jsonValue(join(memList, ", ")))
+    }
+    return makeInstance(
+        accountId,
+        "dockerhub-team",
+        org + "/" + name,
+        name,
+        fields,
+        Json { parentResourceId: nsParent(accountId, org) }
+    )
+}
+
+export func mapMember(accountId: string, org: string, m: Json) Json {
+    username := m.text("username")
+    role := toLower(m.text("role"))
+    var fields = Json {
+        organization: org,
+        username,
+        dateJoined: m.get("date_joined"),
+        lastLoggedIn: m.get("last_logged_in_at"),
+        lastSeenAt: m.get("last_seen_at")
+    }
+    if m.text("full_name") != "" { fields = fields.set("fullName", jsonValue(m.text("full_name"))) }
+    if m.text("email") != "" { fields = fields.set("email", jsonValue(m.text("email"))) }
+    if role != "" { fields = fields.set("role", jsonValue(role)) }
+    groups := joinNonEmpty(m.rows("groups"))
+    if groups != "" { fields = fields.set("teams", jsonValue(groups)) }
+
+    return makeInstance(
+        accountId,
+        "dockerhub-member",
+        org + "/" + username,
+        username,
+        fields,
+        Json { parentResourceId: nsParent(accountId, org) }
+    )
+}
+
+export func mapInvite(accountId: string, org: string, i: Json) Json {
+    id := i.text("id")
+    invitee := i.text("invitee")
+    orgName := i.text("org") != "" ? i.text("org") : org
+    return makeInstance(
+        accountId,
+        "dockerhub-invite",
+        id,
+        invitee != "" ? invitee : id,
+        Json {
+            organization: orgName,
+            invitee: i.get("invitee"),
+            team: i.get("team"),
+            inviter: i.get("inviter_username"),
+            createdAt: i.get("created_at")
+        },
+        Json { parentResourceId: nsParent(accountId, org) }
+    )
+}
+
+export func mapPat(accountId: string, t: Json) Json {
+    uuid := t.text("uuid")
+    label := t.text("token_label")
+    var scopes: string[] = []
+    for s in t.rows("scopes") { scopes.push(s.asText()) }
+    active := t.get("is_active").kind() == "boolean" ? t.flag("is_active") : true
+    expiresAt := t.text("expires_at")
+    var fields = Json {
+        label,
+        scopes: join(scopes, ", "),
+        active,
+        createdAt: t.get("created_at"),
+        lastUsedAt: t.get("last_used"),
+        neverExpires: expiresAt == "",
+        generatedBy: t.get("generated_by"),
+        creatorIp: t.get("creator_ip"),
+        admin: includes(scopes, "repo:admin")
+    }
+    if expiresAt != "" { fields = fields.set("expiresAt", jsonValue(expiresAt)) }
+    return makeInstance(
+        accountId,
+        "dockerhub-access-token",
+        uuid,
+        label != "" ? label : uuid,
+        fields,
+        Json {}
+    )
+}
+
+export func describeOatResources(resources: Json[]) string {
+    var parts: string[] = []
+    for r in resources {
+        var scopes: string[] = []
+        for s in r.rows("scopes") {
+            scopes.push(stripPrefix(s.asText(), "scope-"))
+        }
+        parts.push(r.text("path") + " (" + join(scopes, ", ") + ")")
+    }
+    return join(parts, "; ")
+}
+
+export func mapOat(accountId: string, org: string, t: Json) Json {
+    id := t.text("id")
+    label := t.text("label")
+    active := t.get("is_active").kind() == "boolean" ? t.flag("is_active") : true
+    expiresAt := t.text("expires_at")
+    var fields = Json {
+        organization: org,
+        label,
+        description: t.text("description"),
+        active,
+        createdBy: t.get("created_by"),
+        createdAt: t.get("created_at"),
+        neverExpires: expiresAt == "",
+        lastUsedAt: t.get("last_used_at")
+    }
+    if expiresAt != "" { fields = fields.set("expiresAt", jsonValue(expiresAt)) }
+    if t.get("resources").kind() == "array" {
+        fields = fields.set("resources", jsonValue(describeOatResources(t.rows("resources"))))
+    }
+    return makeInstance(
+        accountId,
+        "dockerhub-org-access-token",
+        org + "/" + id,
+        label != "" ? label : id,
+        fields,
+        Json { parentResourceId: nsParent(accountId, org) }
+    )
+}

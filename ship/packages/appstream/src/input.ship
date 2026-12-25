@@ -1,0 +1,108 @@
+import { Bytes, bytesOf } from "std/bytes"
+import { floor } from "std/math"
+import { put32 } from "./wire"
+
+// What a person does to a window, as Wayland wants it. Keys travel as evdev
+// codes, which name the key and not what it types, and positions as 24.8
+// fixed point.
+
+export struct InputEvent {
+    // "key", "keysym", "pointerMotion", "pointerButton", "pointerAxis" or "pointerLeave"
+    kind: string
+    timeMs: number
+    // The key, keysym or button.
+    value: number
+    pressed: bool
+    x: number
+    y: number
+}
+
+export func keyEvent(timeMs: number, keycode: number, pressed: bool) InputEvent {
+    return InputEvent { kind: "key", timeMs, value: keycode, pressed, x: 0, y: 0 }
+}
+
+export func keysymEvent(timeMs: number, keysym: number, pressed: bool) InputEvent {
+    return InputEvent { kind: "keysym", timeMs, value: keysym, pressed, x: 0, y: 0 }
+}
+
+export func motionEvent(timeMs: number, x: number, y: number) InputEvent {
+    return InputEvent { kind: "pointerMotion", timeMs, value: 0, pressed: false, x, y }
+}
+
+export func buttonEvent(timeMs: number, button: number, pressed: bool) InputEvent {
+    return InputEvent { kind: "pointerButton", timeMs, value: button, pressed, x: 0, y: 0 }
+}
+
+export func axisEvent(timeMs: number, dx: number, dy: number) InputEvent {
+    return InputEvent { kind: "pointerAxis", timeMs, value: 0, pressed: false, x: dx, y: dy }
+}
+
+export func leaveEvent(timeMs: number) InputEvent {
+    return InputEvent { kind: "pointerLeave", timeMs, value: 0, pressed: false, x: 0, y: 0 }
+}
+
+func tagOf(kind: string) number {
+    for i, name := range ["key", "keysym", "pointerMotion", "pointerButton", "pointerAxis", "pointerLeave"] { if name == kind { return i + 1 } }
+    return 0
+}
+
+export func encodeInput(events: InputEvent[]) Bytes {
+    var out: number[] = []
+    for event in events {
+        tag := tagOf(event.kind)
+        if tag == 0 { continue }
+        out.push(tag)
+        put32(out, event.timeMs)
+        if tag == 3 || tag == 5 {
+            put32(out, event.x)
+            put32(out, event.y)
+        } else if tag != 6 {
+            put32(out, event.value)
+            out.push(event.pressed ? 1 : 0)
+        }
+    }
+    return bytesOf(out)
+}
+
+// Halves round up, also below zero, as the other clients do it.
+export func fixedPoint(pixels: number) number { return floor(pixels * 256 + 0.5) }
+
+// "left", "right" or "middle".
+export func buttonNamed(name: string) number { return name == "right" ? 273 : (name == "middle" ? 274 : 272) }
+
+// A browser counts left, middle, right; evdev counts left, right, middle.
+// 0 for a button there is no code for.
+export func buttonFromDom(button: number) number {
+    if button == 0 { return buttonNamed("left") }
+    if button == 1 { return buttonNamed("middle") }
+    if button == 2 { return buttonNamed("right") }
+    return button == 3 ? 275 : (button == 4 ? 276 : 0)
+}
+
+// Wayland moves ten units per notch. `mode` is the browser's unit for the
+// wheel: 0 pixels (about 100 to a notch), 1 lines, 2 pages.
+export func axisFromWheel(delta: number, mode: number) number {
+    notch := mode == 1 ? 3 : (mode == 2 ? 1 : 100)
+    return fixedPoint(delta / notch * 10)
+}
+
+const KEYS = Json {
+    Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7, Digit7: 8, Digit8: 9, Digit9: 10, Digit0: 11,
+    Minus: 12, Equal: 13, Backspace: 14, Tab: 15,
+    KeyQ: 16, KeyW: 17, KeyE: 18, KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22, KeyI: 23, KeyO: 24, KeyP: 25,
+    BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29,
+    KeyA: 30, KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34, KeyH: 35, KeyJ: 36, KeyK: 37, KeyL: 38,
+    Semicolon: 39, Quote: 40, Backquote: 41, ShiftLeft: 42, Backslash: 43,
+    KeyZ: 44, KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48, KeyN: 49, KeyM: 50, Comma: 51, Period: 52, Slash: 53, ShiftRight: 54,
+    NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58,
+    F1: 59, F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68, NumLock: 69, ScrollLock: 70,
+    Numpad7: 71, Numpad8: 72, Numpad9: 73, NumpadSubtract: 74, Numpad4: 75, Numpad5: 76, Numpad6: 77, NumpadAdd: 78,
+    Numpad1: 79, Numpad2: 80, Numpad3: 81, Numpad0: 82, NumpadDecimal: 83,
+    IntlBackslash: 86, F11: 87, F12: 88, IntlRo: 89, Convert: 92, KanaMode: 93, NonConvert: 94,
+    NumpadEnter: 96, ControlRight: 97, NumpadDivide: 98, PrintScreen: 99, AltRight: 100,
+    Home: 102, ArrowUp: 103, PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108, PageDown: 109, Insert: 110, Delete: 111,
+    AudioVolumeMute: 113, AudioVolumeDown: 114, AudioVolumeUp: 115, Pause: 119, IntlYen: 124, MetaLeft: 125, MetaRight: 126, ContextMenu: 127
+}
+
+// The evdev code of a browser's `KeyboardEvent.code`; 0 when there is none.
+export func evdevFromCode(code: string) number { return KEYS.num(code) }

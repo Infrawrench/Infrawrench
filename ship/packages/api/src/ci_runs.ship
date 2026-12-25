@@ -1,0 +1,584 @@
+import { utf8 } from "std/bytes"
+import { includes } from "std/collections"
+import { hmacSha256Hex, uuid } from "std/crypto"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { max, min, pow } from "std/math"
+import { contains, indexOf, join, replace, split, startsWith, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { Ci, allowanceSpent, ciGave, ciPlanProblem, ciRefused, freeAllowance, proxyAsk, proxyRead, repoUrl, sourceOwnerKey } from "./ci_base"
+import { Check, abandonJobChecks, completed, syncJobChecks, upsertCheck } from "./ci_checks"
+import { admitRun, entriesOf, resendCancels, resolvePipelines, sendCancel, withPlatforms } from "./ci_groups"
+import { cachedReason, checkSummary, groupsFromJobs, groupsFromProgress, jobsOf } from "./ci_jobs"
+import { lendTo } from "./ci_lend"
+import { appUrl } from "./deliver"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { githubTokenOr } from "./github"
+import { gitForgeBase } from "./git_forge"
+import { readToken } from "./git_tokens"
+import { isTrue } from "./team"
+import { terraformGrant } from "./terraform_run"
+
+// A CI run from the moment it is recorded until its result is written back.
+
+const MOST_ATTEMPTS = 40
+const CLAIM_MS = 120000
+const LOST_MS = 7200000
+const GONE_MS = 120000
+const SEEN_MS = 300000
+const BY_PERSON = "Cancelled from Infrawrench."
+const GONE = "The runner restarted while this run was going, and the run went with it. Retry it from the CI tab, or push again."
+const MOVED = "This repository no longer runs CI in this organization."
+
+func nowText(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+func orNull(row: Json, column: string) Json { return row.text(column) != "" ? jsonValue(row.text(column)) : jsonValue(null) }
+
+func numberOrNull(row: Json, column: string) Json { return row.get(column).kind() == "number" ? row.get(column) : jsonValue(null) }
+
+func millisOf(row: Json, column: string) number { return row.text(column) != "" ? isoMillis(row.text(column)) : 0 }
+
+func onGit(row: Json) bool { return row.text("git_repository_id") != "" }
+
+func inUrl(path: string) string {
+    var parts: string[] = []
+    for part in split(path, "/") { parts.push(encodeUrlComponent(part)) }
+    return join(parts, "/")
+}
+
+func sourceUrl(row: Json) string {
+    repo := row.text("repo_full_name")
+    if numberOrNull(row, "pull_number").kind() != "number" { return repoUrl(repo, row.text("git_repository_id")) + "/commit/" + encodeUrlComponent(row.text("sha")) }
+    if !onGit(row) { return repoUrl(repo, "") + "/pull/" + row.num("pull_number") }
+    var fork = ""
+    if isTrue(row, "from_fork") {
+        parts := split(row.text("head_repo_full_name"), "/")
+        fork = parts.length == 2 && parts[0] != "" && parts[1] != "" ? parts[0] + "/" + parts[1] + ":" : "-:"
+    }
+    return gitForgeBase() + "/" + inUrl(repo) + "/branches/" + inUrl(fork + row.text("head_ref"))
+}
+
+export func runJson(row: Json, retriedAs: string) Json {
+    url := sourceUrl(row)
+    jobs := jsonColumn(row, "jobs")
+    var out = Json {
+        id: row.text("id"),
+        repoFullName: row.text("repo_full_name"),
+        event: row.text("event"),
+        headRef: row.text("head_ref"),
+        sha: row.text("sha"),
+        pullNumber: numberOrNull(row, "pull_number"),
+        headRepoFullName: orNull(row, "head_repo_full_name"),
+        fromFork: isTrue(row, "from_fork"),
+        actorLogin: orNull(row, "actor_login"),
+        status: row.text("status"),
+        statusReason: orNull(row, "status_reason"),
+        createdAt: timeOrNull(row, "created_at"),
+        startedAt: timeOrNull(row, "started_at"),
+        finishedAt: timeOrNull(row, "finished_at"),
+        jobs: jobs.kind() == "array" ? jobs : jsonValue(null),
+        vcpuSeconds: numberOrNull(row, "vcpu_seconds"),
+        memoryGibSeconds: numberOrNull(row, "memory_gib_seconds"),
+        githubUrl: url,
+        source: onGit(row) ? "git" : "github",
+        sourceUrl: url,
+        retryOfRunId: orNull(row, "retry_of_run_id"),
+        retriedAsRunId: retriedAs != "" ? jsonValue(retriedAs) : jsonValue(null),
+        noTaskCache: isTrue(row, "no_task_cache")
+    }
+    if row.text("pipeline_file") != "" { out = out.set("pipelineFile", jsonValue(row.text("pipeline_file"))) }
+    inputs := jsonColumn(row, "inputs")
+    if inputs.kind() == "object" { out = out.set("inputs", inputs) }
+    if jsonColumn(row, "concurrency").kind() == "array" {
+        var groups: string[] = []
+        for e in entriesOf(row) { if e.text("group") != "" && !includes(groups, e.text("group")) { groups.push(e.text("group")) } }
+        out = out.set("concurrencyGroups", jsonValue(groups))
+    }
+    return row.text("cancel_requested_at") != "" && row.text("status") == "running" ? out.set("cancelRequested", jsonValue(true)) : out
+}
+
+// {limit, status, includeHidden, repo, branch, event, pullNumber, beforeRunId}
+export func listRuns(services: ApiServices, orgId: string, wanted: Json) Ci {
+    args := [jsonValue(orgId)]
+    var where = "organization_id = $1"
+    also := (sql: string, value: Json) => {
+        args.push(value)
+        where = where + " AND " + replace(sql, "?", "$" + args.length)
+    }
+    if wanted.text("status") != "" { also("status = ?", wanted.get("status")) } else { if !wanted.flag("includeHidden") { where = where + " AND status <> 'skipped'" } }
+    if wanted.text("repo") != "" { also("lower(repo_full_name) = ?", jsonValue(toLower(wanted.text("repo")))) }
+    if wanted.text("branch") != "" { also("head_ref = ?", wanted.get("branch")) }
+    if wanted.text("event") != "" { also("event = ?", wanted.get("event")) }
+    if wanted.num("pullNumber") > 0 { also("pull_number = ?", wanted.get("pullNumber")) }
+    if wanted.text("beforeRunId") != "" { also("(created_at, id) < (SELECT c.created_at, c.id FROM ci_runs c WHERE c.id = ? AND c.organization_id = $1)", wanted.get("beforeRunId")) }
+    args.push(jsonValue(wanted.num("limit")))
+    found := findRows(services.db, "SELECT * FROM ci_runs WHERE " + where + " ORDER BY created_at DESC, id DESC LIMIT $" + args.length, args)
+    if found.problem != "" { return ciRefused("The runs could not be read.", 500) }
+    var ids: string[] = []
+    for row in found.rows { ids.push(row.text("id")) }
+    retries := newestRetries(services, orgId, ids)
+    var runs: Json[] = []
+    for row in found.rows { runs.push(runJson(row, retries.text(row.text("id")))) }
+    return ciGave(jsonValue(runs))
+}
+
+func newestRetries(services: ApiServices, orgId: string, ids: string[]) Json {
+    var out = Json {}
+    if ids.length == 0 { return out }
+    args := [jsonValue(orgId)]
+    var marks: string[] = []
+    for id in ids {
+        args.push(jsonValue(id))
+        marks.push("$" + args.length)
+    }
+    for row in rowsOrLog(services.db, "ci", "SELECT id, retry_of_run_id FROM ci_runs WHERE organization_id = $1 AND retry_of_run_id IN (" + join(marks, ", ") + ") ORDER BY created_at", args) { out = out.set(row.text("retry_of_run_id"), row.get("id")) }
+    return out
+}
+
+func owned(services: ApiServices, orgId: string, id: string) Ci {
+    found := findRow(services.db, "SELECT * FROM ci_runs WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    if found.problem != "" { return ciRefused("The run could not be read.", 500) }
+    return found.row.text("id") != "" ? ciGave(found.row) : ciRefused("No such run.", 404)
+}
+
+func reported(status: string) bool { return status == "passed" || status == "failed" || status == "cancelled" }
+
+func reportPath(row: Json, part: string) string { return "/v1/runs/" + encodeUrlComponent(row.text("proxy_run_id")) + part + "?owner=" + encodeUrlComponent(row.text("owner_key")) }
+
+export func getRun(services: ApiServices, orgId: string, id: string) Ci {
+    found := owned(services, orgId, id)
+    if found.problem != "" { return found }
+    row := found.value
+    var jobs = jsonValue(null)
+    if row.text("proxy_run_id") != "" && reported(row.text("status")) {
+        read := proxyRead(services, "GET", reportPath(row, ""), "")
+        if read.problem == "" { jobs = jsonValue(jobsOf(read.value, true)) } else { eprintln("[ci] could not read the output of run " + id + ": " + read.problem) }
+    }
+    var out = Json { run: runJson(row, newestRetries(services, orgId, [id]).text(id)), jobs }
+    var cloud: Json[] = []
+    for job in rowsOrLog(services.db, "ci", "SELECT j.*, a.display_name AS account_name FROM ci_cloud_jobs j LEFT JOIN accounts a ON a.id = j.account_id WHERE j.organization_id = $1 AND j.run_id = $2 ORDER BY j.claimed_at", [jsonValue(orgId), jsonValue(id)]) {
+        label := jsonColumn(job, "handle").text("label")
+        cloud.push(Json {
+            jobId: job.text("job_id"), jobName: orNull(job, "job_name"), pipeline: orNull(job, "pipeline"), accountId: orNull(job, "account_id"), accountName: orNull(job, "account_name"), pluginId: job.text("plugin_id"), kind: job.text("kind"),
+            machine: orNull(job, "machine"), region: orNull(job, "region"), state: job.text("state"), outcome: orNull(job, "outcome"), reason: orNull(job, "reason"),
+            label: label != "" ? jsonValue(label) : jsonValue(null), claimedAt: timeOrNull(job, "claimed_at"), finishedAt: timeOrNull(job, "finished_at")
+        })
+    }
+    return ciGave(cloud.length > 0 ? out.set("cloudJobs", jsonValue(cloud)) : out)
+}
+
+// The run's report and its row: {row, report}, for a finished run.
+export func finishedReport(services: ApiServices, orgId: string, id: string) Ci {
+    found := owned(services, orgId, id)
+    if found.problem != "" { return found }
+    if found.value.text("proxy_run_id") == "" || !reported(found.value.text("status")) { return ciRefused("The run has not finished.", 409) }
+    read := proxyRead(services, "GET", reportPath(found.value, ""), "")
+    if read.problem != "" { return read.status == 404 ? ciRefused("The runners no longer have this run's report.", 404) : ciRefused(read.problem, 500) }
+    return ciGave(Json { row: found.value, report: read.value })
+}
+
+// Where a going run's log can be followed on the proxy.
+export func logPath(services: ApiServices, orgId: string, id: string) Ci {
+    found := owned(services, orgId, id)
+    if found.problem != "" { return found }
+    if found.value.text("status") != "running" || found.value.text("proxy_run_id") == "" { return ciRefused("The run is not running; its jobs' output is in the run.", 409) }
+    return ciGave(jsonValue(reportPath(found.value, "/logs")))
+}
+
+// Ends a run, only from the state `only` when given, and lets go of its machines.
+func finish(services: ApiServices, row: Json, status: string, reason: string, extra: Json, only: string) bool {
+    now := nowText(services)
+    args := [jsonValue(status), reason != "" ? jsonValue(reason) : jsonValue(null), now, jsonValue(row.text("id"))]
+    var sets = "status = $1, status_reason = $2, finished_at = $3, updated_at = $3"
+    for column in extra.keys() {
+        args.push(extra.get(column).kind() == "array" ? jsonValue(extra.get(column).encode()) : extra.get(column))
+        sets = sets + ", " + column + " = $" + args.length
+    }
+    var where = "id = $4"
+    if only != "" {
+        args.push(jsonValue(only))
+        where = where + " AND status = $" + args.length
+    }
+    ended := findRow(services.db, "UPDATE ci_runs SET " + sets + " WHERE " + where + " RETURNING id", args)
+    if ended.problem != "" { eprintln("[ci] could not end run " + row.text("id") + ": " + ended.problem) }
+    if ended.row.text("id") == "" { return false }
+    _freed := rowsOrLog(services.db, "ci", "UPDATE ci_cloud_jobs SET state = 'tearing_down', outcome = COALESCE(outcome, 'cancelled'), reason = COALESCE(reason, 'The run ended.'), encrypted_claim = NULL, claim_iv = NULL, finished_at = $1, next_attempt_at = $1, updated_at = $1 WHERE run_id = $2 AND state IN ('starting', 'running')", [now, jsonValue(row.text("id"))])
+    return true
+}
+
+func pauseMs(attempts: number) number { return min(15000 * pow(2, max(0, attempts - 1)), 300000) }
+
+func retryLater(services: ApiServices, row: Json, reason: string) void {
+    if row.num("attempts") >= MOST_ATTEMPTS {
+        if finish(services, row, "error", "Gave up after " + row.num("attempts") + " attempts. " + reason, Json {}, "queued") { upsertCheck(services, row, completed("failure", "Could not start", reason)) }
+        return
+    }
+    due := isoFromMillis(currentMillis(services) + pauseMs(row.num("attempts")))
+    _later := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET status_reason = $1, next_attempt_at = $2, updated_at = $3 WHERE id = $4 AND status = 'queued'", [jsonValue(reason), jsonValue(due), nowText(services), jsonValue(row.text("id"))])
+}
+
+func skipsWhenEmpty(row: Json) bool { return row.text("event") == "push" || row.text("event") == "pull-request" }
+
+func skipRun(services: ApiServices, row: Json, extra: Json, only: string) bool {
+    what := row.text("event") == "pull-request" ? "pull request" : "push"
+    var none: Json[] = []
+    if !finish(services, row, "skipped", "No pipeline runs on this " + what + ".", Json { concurrency: none, access: none, jobs: none }.merge(extra), only) { return false }
+    if row.text("terraform_run_id") != "" {
+        // It did not plan, and its run says so.
+        upsertCheck(services, row, completed("failure", "Nothing ran", "The runners found nothing to run for this workspace on this commit."))
+        return true
+    }
+    // A push nobody was told about needs no check.
+    if row.text("event") == "pull-request" || row.num("check_run_id") > 0 || row.text("check_run_id") != "" { upsertCheck(services, row, completed("skipped", "No pipeline runs on this " + what, "No pipeline in `.infrawrench/ci` runs on this " + what + ".")) }
+    return true
+}
+
+// Where a repository on the organization's own Git hosting runs its CI:
+// {organizationId, personal}.
+export func gitHome(services: ApiServices, repositoryId: string) Ci {
+    found := findRow(services.db, "SELECT n.kind, n.organization_id, (SELECT om.organization_id FROM organization_members om WHERE om.organization_id = n.workspace_organization_id AND om.user_id = n.user_id LIMIT 1) AS workspace FROM git_repositories r JOIN git_namespaces n ON n.id = r.namespace_id WHERE r.id = $1", [jsonValue(repositoryId)])
+    if found.problem != "" { return ciRefused(found.problem, 500) }
+    personal := found.row.text("kind") != "org"
+    return ciGave(Json { organizationId: found.row.text(personal ? "workspace" : "organization_id"), personal })
+}
+
+func startBody(row: Json, token: string) Json {
+    repo := row.text("repo_full_name")
+    var body = Json {
+        repo: repoUrl(repo, row.text("git_repository_id")) + ".git", sha: row.text("sha"), branch: row.text("branch"), event: row.text("event"),
+        owner: row.text("owner_key"), "repo-id": row.text("repo_key"), "default-branch": row.text("default_branch"), token
+    }
+    if row.text("base_sha") != "" { body = body.set("base", row.get("base_sha")) }
+    if row.text("event") == "pull-request" {
+        body = body.set("ref", jsonValue("refs/pull/" + row.num("pull_number") + "/head"))
+        if !isTrue(row, "from_fork") { body = body.set("trusted", jsonValue(true)) }
+    }
+    written := row.get("pipeline_text").kind() == "string"
+    if written { body = body.set("pipeline", row.get("pipeline_text")) }
+    if row.text("event") == "manual" {
+        if !written && row.text("pipeline_file") != "" { body = body.set("pipeline-file", row.get("pipeline_file")) }
+        inputs := jsonColumn(row, "inputs")
+        if inputs.kind() == "object" && inputs.keys().length > 0 { body = body.set("inputs", inputs) }
+    }
+    return isTrue(row, "no_task_cache") ? body.set("no-task-cache", jsonValue(true)) : body
+}
+
+// Proves a notice about a run came from the runners it was sent to.
+export func noticeToken(runId: string) string {
+    key := envGet("CI_PROXY_KEY")
+    return key != null && key != "" ? hmacSha256Hex(utf8(key), utf8("infrawrench ci run notice v1\n" + runId)) : ""
+}
+
+func runningSummary(row: Json) string {
+    going := isTrue(row, "from_fork") ? "Running a fork's pull request, without secrets." : "Running."
+    if row.text("retry_of_run_id") == "" { return going }
+    return going + "\n\nA retry of an earlier run: every job runs again, whichever check was re-run." + (isTrue(row, "no_task_cache") ? "" : " A `task-cache:` job whose inputs have not changed since it passed is replayed from the cache.")
+}
+
+// A new run is due by the database's clock, which may be a little ahead.
+const CLOCK_SLACK_MS = 1000
+
+// Sends a queued run to the runners, if it is due and nobody else is on it.
+export func dispatchRun(services: ApiServices, id: string) void {
+    now := currentMillis(services)
+    claimed := findRow(services.db, "UPDATE ci_runs SET attempts = attempts + 1, next_attempt_at = $1, updated_at = $2 WHERE id = $3 AND status = 'queued' AND next_attempt_at <= $4 RETURNING *", [jsonValue(isoFromMillis(now + CLAIM_MS)), jsonValue(isoFromMillis(now)), jsonValue(id), jsonValue(isoFromMillis(now + CLOCK_SLACK_MS))])
+    if claimed.problem != "" { eprintln("[ci] could not claim run " + id + ": " + claimed.problem) }
+    row := claimed.row
+    if row.text("id") == "" { return }
+    if ciPlanProblem(services, row.text("organization_id")) != "" {
+        _ended := finish(services, row, "error", allowanceSpent() + ".", Json {}, "queued")
+        upsertCheck(services, row, completed("neutral", "Not run", "Monthly free CI allowance (" + freeAllowance() + ") reached. Upgrade to Pro to continue running CI."))
+        return
+    }
+    var personal = false
+    if onGit(row) {
+        home := gitHome(services, row.text("git_repository_id"))
+        if home.problem != "" {
+            retryLater(services, row, "The repository could not be read.")
+            return
+        }
+        if home.value.text("organizationId") != row.text("organization_id") {
+            _ended := finish(services, row, "error", MOVED, Json {}, "queued")
+            upsertCheck(services, row, completed("neutral", "Not run", MOVED))
+            return
+        }
+        personal = home.value.flag("personal")
+    }
+    var token = ""
+    if onGit(row) {
+        given := readToken(services, row.text("git_repository_id"), id, 3600)
+        if given.problem != "" {
+            retryLater(services, row, given.problem)
+            return
+        }
+        token = given.token
+    } else {
+        given := githubTokenOr(services, row.num("installation_id"))
+        if given.text("problem") != "" {
+            retryLater(services, row, "GitHub refused an installation token: " + given.text("problem"))
+            return
+        }
+        token = given.text("token")
+    }
+    var body = startBody(row, token)
+    var entries = entriesOf(row)
+    asked := jsonColumn(row, "access")
+    var none: Json[] = []
+    var access = asked.kind() == "array" ? asked.list() : none
+    if jsonColumn(row, "concurrency").kind() != "array" {
+        read := resolvePipelines(services, body)
+        if read.retry != "" {
+            retryLater(services, row, read.retry)
+            return
+        }
+        if read.nothing && skipsWhenEmpty(row) {
+            _skipped := skipRun(services, row, Json {}, "queued")
+            return
+        }
+        entries = read.entries
+        access = read.access
+        kept := findRow(services.db, "UPDATE ci_runs SET access = $1 WHERE id = $2", [jsonValue(jsonValue(access).encode()), jsonValue(id)])
+        if kept.problem != "" {
+            retryLater(services, row, "The run could not be saved.")
+            return
+        }
+        var grouped = false
+        for e in entries { if e.text("group") != "" { grouped = true } }
+        if grouped {
+            if !admitRun(services, row, jsonValue(entries)) { return }
+        } else {
+            _kept := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET concurrency = $1 WHERE id = $2", [jsonValue(jsonValue(entries).encode()), jsonValue(id)])
+        }
+    }
+    body = withPlatforms(body, entries)
+    notify := appUrl(services, "/api/ci-notify/runs/" + encodeUrlComponent(id))
+    if startsWith(notify, "https://") { body = body.set("notify", Json { url: notify, token: noticeToken(id) }) }
+    var linked = Json {}
+    if row.text("terraform_run_id") != "" {
+        grant := terraformGrant(services, row)
+        if grant.wait != "" {
+            retryLater(services, row, grant.wait)
+            return
+        }
+        if grant.refused != "" {
+            _ended := finish(services, row, "error", grant.refused, Json {}, "queued")
+            upsertCheck(services, row, completed("failure", "Not run", grant.refused))
+            return
+        }
+        body = body.set("secrets", grant.secrets)
+        linked = grant.linked
+    }
+    lent := lendTo(services, row, access, isTrue(row, "from_fork"), personal, linked, body)
+    if lent.wait != "" {
+        retryLater(services, row, lent.wait)
+        return
+    }
+    if lent.value.present() { body = body.set("lent", lent.value) }
+    var reply = proxyAsk(services, "POST", "/v1/runs", body.encode())
+    // Older runners do not know how to give notice.
+    if reply.num("status") == 400 && contains(reply.text("body"), "unknown field `notify`") { reply = proxyAsk(services, "POST", "/v1/runs", body.dropKey("notify").encode()) }
+    status := reply.num("status")
+    if status == 0 || status == 429 || status >= 500 {
+        retryLater(services, row, status == 0 ? "The CI proxy did not answer: " + reply.text("error") : "Every runner was busy (" + status + ").")
+        return
+    }
+    answer := readJson(reply.text("body"))
+    if status < 200 || status >= 300 || answer.text("id") == "" {
+        reason := answer.text("error") != "" ? answer.text("error") : "The CI proxy answered " + status + "."
+        _ended := finish(services, row, "error", reason, Json {}, "queued")
+        upsertCheck(services, row, completed("failure", "Could not start", reason))
+        return
+    }
+    started := findRow(services.db, "UPDATE ci_runs SET status = 'running', status_reason = NULL, proxy_run_id = $1, started_at = $2, updated_at = $2 WHERE id = $3 AND status = 'queued' RETURNING *", [answer.get("id"), nowText(services), jsonValue(id)])
+    if started.row.text("id") == "" {
+        // Cancelled while it was being sent.
+        var all: string[] = []
+        _told := sendCancel(services, answer.text("id"), all)
+        _kept := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET proxy_run_id = $1 WHERE id = $2", [answer.get("id"), jsonValue(id)])
+        return
+    }
+    resendCancels(services, started.row)
+    if !skipsWhenEmpty(row) || entriesOf(started.row).length > 0 { upsertCheck(services, row, Check { status: "in_progress", conclusion: "", title: "Running", summary: runningSummary(row) }) }
+    // Its start has been told, so its end may be.
+    _told := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET next_attempt_at = $1 WHERE id = $2", [nowText(services), jsonValue(id)])
+}
+
+func cancelledReason(row: Json) string {
+    if row.text("cancel_requested_at") != "" { return BY_PERSON }
+    for e in entriesOf(row) { if e.flag("cancelled") && e.text("group") != "" { return "Cancelled by a newer run of its concurrency group `" + e.text("group") + "`." } }
+    return "Cancelled."
+}
+
+func finishedCheck(row: Json, jobs: Json[], passed: bool, failed: number, cancelled: string) Check {
+    if cancelled != "" { return completed("cancelled", "Cancelled", cancelled + "\n\n" + checkSummary(jobs)) }
+    if passed && jobs.length == 0 {
+        what := row.text("event") == "pull-request" ? "pull request" : row.text("event") == "manual" ? "manual run" : "push"
+        return completed("skipped", "No pipeline runs on this " + what, "No pipeline in `.infrawrench/ci` runs on this " + what + ".")
+    }
+    var cached = 0
+    for job in jobs { if job.text("reason") == cachedReason() { cached = cached + 1 } }
+    title := passed ? jobs.length + " job(s) passed" + (cached > 0 ? ", " + cached + " from the task cache" : "") : failed + " of " + jobs.length + " job(s) failed"
+    return completed(passed ? "success" : "failure", title, checkSummary(jobs))
+}
+
+// Reads a going run and writes down what changed: "running", "ended",
+// "settled" (someone else did), "announcing" (its start is still being told)
+// or "unread".
+export func syncRun(services: ApiServices, row: Json, jobChecks: bool) string {
+    if row.text("status") != "running" || row.text("proxy_run_id") == "" { return "settled" }
+    resendCancels(services, row)
+    read := proxyRead(services, "GET", reportPath(row, ""), "")
+    now := currentMillis(services)
+    if read.problem != "" {
+        started := row.text("started_at") != "" ? millisOf(row, "started_at") : millisOf(row, "created_at")
+        gone := read.status == 404
+        if gone && row.text("cancel_requested_at") != "" && now - started > GONE_MS {
+            if !finish(services, row, "cancelled", BY_PERSON, Json {}, "running") { return "settled" }
+            abandonJobChecks(services, row, BY_PERSON)
+            upsertCheck(services, row, completed("cancelled", "Cancelled", BY_PERSON))
+            return "ended"
+        }
+        if gone ? now - started > GONE_MS : now - max(started, millisOf(row, "updated_at")) > LOST_MS {
+            reason := gone ? GONE : "The runner stopped reporting on this run."
+            if !finish(services, row, "error", reason, Json {}, "running") { return "settled" }
+            abandonJobChecks(services, row, reason)
+            upsertCheck(services, row, completed("failure", "Lost", reason))
+            return "ended"
+        }
+        if !gone { eprintln("[ci] could not read run " + row.text("id") + ": " + read.problem) }
+        return "unread"
+    }
+    run := read.value
+    if run.text("state") == "running" {
+        if now - millisOf(row, "updated_at") > SEEN_MS { _seen := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET updated_at = $1 WHERE id = $2", [nowText(services), jsonValue(row.text("id"))]) }
+        if jobChecks && run.get("progress").kind() == "object" { syncJobChecks(services, row, groupsFromProgress(run.get("progress")), false) }
+        return "running"
+    }
+    if millisOf(row, "next_attempt_at") > now + 30000 { return "announcing" }
+    if run.text("state") != "finished" {
+        reason := run.text("error") != "" ? run.text("error") : "The runner could not run this commit."
+        if !finish(services, row, "error", reason, Json {}, "running") { return "settled" }
+        upsertCheck(services, row, completed("failure", "Could not run", reason))
+        return "ended"
+    }
+    result := run.get("result")
+    usage := Json { vcpu_seconds: result.get("usage").num("vcpu_seconds"), memory_gib_seconds: result.get("usage").num("memory_gib_seconds") }
+    jobs := jobsOf(run, false)
+    passed := result.flag("passed")
+    var failed = 0
+    var stopped = result.flag("cancelled")
+    for job in jobs {
+        if job.text("status") == "failed" || job.text("status") == "error" { failed = failed + 1 }
+        if job.text("status") == "cancelled" { stopped = true }
+    }
+    if passed && jobs.length == 0 && skipsWhenEmpty(row) { return skipRun(services, row, usage, "running") ? "ended" : "settled" }
+    cancelled := !passed && failed == 0 && stopped ? cancelledReason(row) : ""
+    if !finish(services, row, passed ? "passed" : cancelled != "" ? "cancelled" : "failed", cancelled, usage.set("jobs", jsonValue(jobs)), "running") { return "settled" }
+    upsertCheck(services, row, finishedCheck(row, jobs, passed, failed, cancelled))
+    syncJobChecks(services, row, groupsFromJobs(jobs), true)
+    return "ended"
+}
+
+export func approveRun(services: ApiServices, orgId: string, id: string, userId: string) Ci {
+    plan := ciPlanProblem(services, orgId)
+    if plan != "" { return ciRefused(plan, 402) }
+    changed := findRow(services.db, "UPDATE ci_runs SET status = 'queued', decided_by_user_id = $1, decided_at = $2, next_attempt_at = $2, updated_at = $2 WHERE id = $3 AND organization_id = $4 AND status = 'awaiting_approval' RETURNING id", [orUser(userId), nowText(services), jsonValue(id), jsonValue(orgId)])
+    if changed.problem != "" { return ciRefused("The run could not be changed.", 500) }
+    return changed.row.text("id") != "" ? ciGave(Json { "ok": true }) : ciRefused("This run is not waiting for approval.", 409)
+}
+
+func orUser(userId: string) Json { return userId != "" ? jsonValue(userId) : jsonValue(null) }
+
+export func rejectRun(services: ApiServices, orgId: string, id: string, userId: string) Ci {
+    changed := findRow(services.db, "UPDATE ci_runs SET status = 'rejected', status_reason = 'Rejected by a maintainer.', decided_by_user_id = $1, decided_at = $2, finished_at = $2, updated_at = $2 WHERE id = $3 AND organization_id = $4 AND status = 'awaiting_approval' RETURNING *", [orUser(userId), nowText(services), jsonValue(id), jsonValue(orgId)])
+    if changed.problem != "" { return ciRefused("The run could not be changed.", 500) }
+    if changed.row.text("id") == "" { return ciRefused("This run is not waiting for approval.", 409) }
+    upsertCheck(services, changed.row, completed("cancelled", "Not approved", "A maintainer chose not to run CI for this commit from a fork."))
+    return ciGave(Json { "ok": true })
+}
+
+export func cancelRun(services: ApiServices, orgId: string, id: string) Ci {
+    found := owned(services, orgId, id)
+    if found.problem != "" { return found }
+    status := found.value.text("status")
+    if status == "awaiting_approval" { return ciRefused("This run is waiting for approval; reject it instead.", 409) }
+    if !includes(["queued", "pending", "running"], status) { return ciRefused("Only a queued, waiting or running run can be cancelled.", 409) }
+    now := nowText(services)
+    if status != "running" {
+        ended := findRow(services.db, "UPDATE ci_runs SET status = 'cancelled', status_reason = $1, cancel_requested_at = $2, finished_at = $2, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'pending') RETURNING *", [jsonValue(BY_PERSON), now, jsonValue(id)])
+        if ended.problem != "" { return ciRefused("The run could not be changed.", 500) }
+        // It started meanwhile, so it is cancelled as a running one.
+        if ended.row.text("id") == "" { return cancelRun(services, orgId, id) }
+        upsertCheck(services, ended.row, completed("cancelled", "Cancelled", BY_PERSON))
+        return ciGave(runJson(ended.row, ""))
+    }
+    marked := findRow(services.db, "UPDATE ci_runs SET cancel_requested_at = $1, updated_at = $1 WHERE id = $2 AND status = 'running' RETURNING *", [now, jsonValue(id)])
+    if marked.problem != "" { return ciRefused("The run could not be changed.", 500) }
+    if marked.row.text("id") == "" { return ciRefused("The run has just finished.", 409) }
+    if marked.row.text("proxy_run_id") == "" { return ciGave(runJson(marked.row, "")) }
+    told := proxyAsk(services, "POST", "/v1/runs/" + encodeUrlComponent(marked.row.text("proxy_run_id")) + "/cancel", "{}").num("status")
+    if told == 404 {
+        _undone := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET cancel_requested_at = NULL, updated_at = $1 WHERE id = $2", [now, jsonValue(id)])
+        return ciRefused("The runner with this run cannot cancel it (it predates cancelling, or lost the run); it will finish on its own.", 409)
+    }
+    // Anything else is sent again by the next pass.
+    if told > 0 && told < 500 { _sent := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET cancel_sent_at = $1 WHERE id = $2", [now, jsonValue(id)]) }
+    return ciGave(runJson(marked.row, ""))
+}
+
+export func retryRefusal(status: string) string {
+    if includes(["passed", "failed", "error", "cancelled"], status) { return "" }
+    if status == "awaiting_approval" { return "This run is waiting for approval; approve it instead." }
+    return status == "rejected" ? "A rejected run cannot be retried." : "This run has not finished yet."
+}
+
+// Records a run again, or gives an empty row when it already is. Without a
+// person, a fork's run waits for approval again.
+export func insertRetry(services: ApiServices, row: Json, userId: string, noTaskCache: bool, firstOnly: bool) Ci {
+    var count = 0
+    if !firstOnly {
+        counted := findRow(services.db, "SELECT COUNT(*) AS n FROM ci_runs WHERE retry_of_run_id = $1", [row.get("id")])
+        if counted.problem != "" { return ciRefused("The run could not be recorded.", 500) }
+        count = counted.row.text("n") != "" ? readJson(counted.row.text("n")).asNum() : counted.row.num("n")
+    }
+    fork := isTrue(row, "from_fork")
+    waits := fork && userId == ""
+    copied := ["organization_id", "installation_id", "git_repository_id", "repo_full_name", "repo_key", "event", "pipeline_file", "pipeline_text", "terraform_run_id", "inputs", "branch", "head_ref", "default_branch", "sha", "base_sha", "pull_number", "head_repo_full_name", "from_fork", "actor_login"]
+    columns := ["id", "owner_key", "retry_of_run_id", "no_task_cache", "status", "dedupe_key", "started_by_user_id", "decided_by_user_id", "decided_at"]
+    values := [
+        jsonValue(uuid()), jsonValue(sourceOwnerKey(row.text("repo_full_name"), row.text("git_repository_id"))), row.get("id"), jsonValue(noTaskCache), jsonValue(waits ? "awaiting_approval" : "queued"),
+        jsonValue("retry:" + row.text("id") + ":" + (count + 1)), row.text("event") == "manual" ? orUser(userId) : jsonValue(null), fork && !waits ? orUser(userId) : jsonValue(null), fork && !waits ? nowText(services) : jsonValue(null)
+    ]
+    for column in copied {
+        value := row.get(column)
+        columns.push(column)
+        values.push(value.kind() == "object" ? jsonValue(value.encode()) : value.present() ? value : jsonValue(null))
+    }
+    var marks: string[] = []
+    for i, _column := range columns { marks.push("$" + (i + 1)) }
+    made := findRow(services.db, "INSERT INTO ci_runs (" + join(columns, ", ") + ") VALUES (" + join(marks, ", ") + ") ON CONFLICT DO NOTHING RETURNING *", values)
+    return made.problem != "" ? ciRefused("The run could not be recorded.", 500) : ciGave(made.row)
+}
+
+export func retryRun(services: ApiServices, orgId: string, id: string, userId: string, noTaskCache: bool) Ci {
+    plan := ciPlanProblem(services, orgId)
+    if plan != "" { return ciRefused(plan, 402) }
+    found := owned(services, orgId, id)
+    if found.problem != "" { return found }
+    refusal := retryRefusal(found.value.text("status"))
+    if refusal != "" { return ciRefused(refusal, 409) }
+    made := insertRetry(services, found.value, userId, noTaskCache, false)
+    if made.problem != "" { return made }
+    return made.value.text("id") != "" ? ciGave(runJson(made.value, "")) : ciRefused("This run is already being retried.", 409)
+}
+
+export func announceAwaitingApproval(services: ApiServices, id: string) void {
+    row := findRow(services.db, "SELECT * FROM ci_runs WHERE id = $1 AND status = 'awaiting_approval'", [jsonValue(id)]).row
+    if row.text("id") == "" { return }
+    fork := row.text("head_repo_full_name") != "" ? row.text("head_repo_full_name") : "a deleted repository"
+    upsertCheck(services, row, completed("action_required", "Waiting for a maintainer", "This pull request comes from a fork (" + fork + "), so CI runs only after a maintainer approves this commit in Infrawrench. It will run without secrets."))
+}

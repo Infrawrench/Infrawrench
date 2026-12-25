@@ -1,0 +1,121 @@
+import { includes } from "std/collections"
+import { jsUndefined } from "std/js"
+import { HttpReply, httpJson, httpStream, streamWrite } from "std/http"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { recordAuditEvent, stringsOf } from "./auth"
+import { firstOf, listIssue, objectIssue, textIssue, wholeIssue } from "./first_issue"
+import { freezeRefusal } from "./freezes"
+import { HostLink, endLink, linkHost, privateKeyOf, shellOn } from "./linux_host"
+import { installNeeds, needIds, planInstall, probeHost } from "./linux_setup"
+import { Target } from "./remote"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+
+// Whether a host can run graphical applications, and getting it there.
+
+func needsIssue(wanted: Json) string {
+    if !wanted.exists() { return "" }
+    issue := listIssue(wanted, 1)
+    if issue != "" { return issue }
+    ids := needIds()
+    if wanted.list().length > ids.length { return "Array must contain at most " + ids.length + " element(s)" }
+    for item in wanted.list() {
+        plain := item.kind() == "string"
+        if !plain || !includes(ids, item.asText()) { return "Invalid enum value. Expected '" + join(ids, "' | '") + "', received " + (plain ? "'" + item.asText() + "'" : item.encode()) }
+    }
+    return ""
+}
+
+func bodyIssue(body: Json, setup: bool) string {
+    known := ["accountId", "resourceId", "sshKeyId", "host", "username", "port"]
+    if setup { known.push("requirements") }
+    return firstOf([
+        objectIssue(body, known),
+        textIssue(body.get("accountId"), true, 1, 0),
+        textIssue(body.get("resourceId"), true, 1, 0),
+        textIssue(body.get("sshKeyId"), true, 1, 0),
+        textIssue(body.get("host"), true, 1, 0),
+        textIssue(body.get("username"), true, 1, 64),
+        wholeIssue(body.get("port"), 1, 65535),
+        setup ? needsIssue(body.get("requirements")) : ""
+    ])
+}
+
+struct Reached {
+    link: HostLink
+    missingKey: bool
+}
+
+func reach(ctx: RouteContext, body: Json) Reached {
+    orgId := paramOf(ctx, "orgId")
+    key := privateKeyOf(ctx.services, orgId, body.text("sshKeyId"))
+    if key.problem != "" { return Reached { link: HostLink { client: jsUndefined(), problem: key.problem, trust: jsonValue(null) }, missingKey: key.problem == "missing" } }
+    port := body.num("port") > 0 ? body.num("port") : 22
+    return Reached { link: linkHost(ctx.services, orgId, Target { host: body.text("host"), port, user: body.text("username"), privateKey: key.text }, () => {}), missingKey: false }
+}
+
+func trustBody(link: HostLink) Json { return Json { "error": "ssh_host_key_trust_required", message: link.problem }.merge(link.trust) }
+
+func check(ctx: RouteContext) HttpReply {
+    issue := bodyIssue(ctx.bodyJson, false)
+    if issue != "" { return jsonError(400, issue) }
+    reached := reach(ctx, ctx.bodyJson)
+    link := reached.link
+    if link.trust.present() { return httpJson(409, trustBody(link), Json {}) }
+    if reached.missingKey { return jsonError(404, "SSH key not found") }
+    if link.problem != "" { return jsonError(502, link.problem) }
+    looked := probeHost(shellOn(link))
+    endLink(link)
+    if looked.problem != "" { return jsonError(502, looked.problem) }
+    return httpJson(200, Json { preflight: looked.preflight, plan: planInstall(looked.preflight, []) }, Json {})
+}
+
+// {outcome}, or what went wrong.
+func install(ctx: RouteContext, body: Json, say: (event: Json) => void) Json {
+    reached := reach(ctx, body)
+    link := reached.link
+    if link.trust.present() { return trustBody(link) }
+    if link.problem != "" { return Json { "error": reached.missingKey ? "SSH key not found" : link.problem } }
+    defer endLink(link)
+    shell := shellOn(link)
+    looked := probeHost(shell)
+    if looked.problem != "" { return Json { "error": looked.problem } }
+    plan := planInstall(looked.preflight, stringsOf(body.get("requirements")))
+    var none: string[] = []
+    if !plan.present() { return Json { outcome: Json { log: none, failed: none, preflight: looked.preflight } } }
+    for command in stringsOf(plan.get("commands")) { say(Json { line: "$ " + command }) }
+    done := installNeeds(shell, plan, (text: string) => { say(Json { line: text }) })
+    if done.problem != "" { return Json { "error": done.problem } }
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "linux_app.host_setup", "resource", body.text("resourceId"), Json {
+        accountId: body.text("accountId"),
+        host: body.text("host"),
+        packageManager: plan.get("packageManager"),
+        packages: plan.get("packages"),
+        failed: done.outcome.get("failed"),
+        ready: done.outcome.get("preflight").get("ready")
+    })
+    return Json { outcome: done.outcome }
+}
+
+// Installing takes a while, so what the host prints is passed on line by line.
+func setup(ctx: RouteContext) HttpReply {
+    body := ctx.bodyJson
+    issue := bodyIssue(body, true)
+    if issue != "" { return jsonError(400, issue) }
+    frozen := freezeRefusal(ctx, paramOf(ctx, "orgId"), "linux_app.host_setup", "resource", body.text("resourceId"), Json { accountId: body.text("accountId"), host: body.text("host") })
+    return match frozen {
+        refusal: HttpReply => refusal,
+        _ => httpStream(200, Json { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" }, (out) => {
+            // It goes on when nobody is listening any more.
+            say := (event: Json) => { _heard := streamWrite(out, event.encode() + "\n") }
+            say(install(ctx, body, say))
+        }),
+    }
+}
+
+export func linuxAppRoutes() Route[] {
+    return [
+        Route { method: "POST", pattern: "/api/org/:orgId/apps/check", auth: "org", permission: "resources:execute", handler: check },
+        Route { method: "POST", pattern: "/api/org/:orgId/apps/setup", auth: "org", permission: "resources:execute", handler: setup }
+    ]
+}

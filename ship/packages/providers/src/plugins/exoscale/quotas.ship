@@ -1,0 +1,41 @@
+import { replace } from "std/str"
+import { max } from "std/math"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { defaultZone, exoGet, strVal, numVal } from "./api"
+
+export func quotasFrom(list: Json[]) Json[] {
+    var out: Json[] = []
+    for q in list {
+        resName := strVal(q.get("resource"))
+        limit := numVal(q.get("limit"))
+        if resName == "" || limit <= 0 { continue }
+        out.push(Json {
+            id: resName,
+            service: "Organization",
+            name: replace(resName, "-", " "),
+            used: max(0, numVal(q.get("usage"))),
+            limit,
+            adjustable: true
+        })
+    }
+    return out
+}
+
+export func fetchQuotas(cfg: Json, http: HttpHostServices) Json {
+    res := exoGet(cfg, http, defaultZone(), "/quota")
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                status: st,
+                error: "This API key's role cannot read the organization's quotas."
+            }
+        }
+        return res
+    }
+    return Json {
+        ok: true,
+        items: quotasFrom(res.get("body").rows("quotas"))
+    }
+}

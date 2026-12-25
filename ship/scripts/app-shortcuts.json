@@ -1,0 +1,9 @@
+[
+  ["Infrastructure", "ssh-keys"],
+  ["Costs", "cost-visibility"],
+  ["Observability", null],
+  ["Incident response", "on-call"],
+  ["Security", "access-requests"],
+  ["Delivery", "freezes"],
+  ["Automation", "approvals"]
+]

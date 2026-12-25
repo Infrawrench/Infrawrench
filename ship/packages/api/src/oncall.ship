@@ -1,0 +1,169 @@
+import { jsonValue } from "std/json"
+import { trim, split, substring } from "std/str"
+import { finite, floor, max, min, round, parseNumber } from "std/math"
+import { isoFromMillis, utcMillis, isoMillis, dayInZone, wallMillis } from "std/time"
+
+// Who is on call, worked out from a rotation and the covers on top of it.
+
+const MS_PER_DAY = 86400000
+
+export struct ShiftPos {
+    found: bool
+    index: number
+    startDay: string
+}
+
+export func resolveOnCallShift(schedule: Json, overrides: Json[], atMs: number) Json {
+    if !schedule.flag("enabled") { return jsonValue(null) }
+    schedId := schedule.text("id")
+    var bestOverride = Json {}
+    var bestStart = -1
+    for ov in overrides {
+        if ov.text("scheduleId") != schedId { continue }
+        sMs := parseIsoOrNeg(ov.text("startsAt"))
+        eMs := parseIsoOrNeg(ov.text("endsAt"))
+        if sMs >= 0 && eMs >= 0 && sMs <= atMs && atMs < eMs {
+            if sMs > bestStart {
+                bestStart = sMs
+                bestOverride = ov
+            }
+        }
+    }
+    if bestOverride.text("id") != "" {
+        return Json {
+            startsAt: bestOverride.text("startsAt"),
+            endsAt: bestOverride.text("endsAt"),
+            userId: bestOverride.text("userId"),
+            name: bestOverride.get("userName"),
+            email: jsonValue(null),
+            source: "override",
+            rotationIndex: jsonValue(null)
+        }
+    }
+
+    parts := schedule.rows("participants")
+    if parts.length == 0 { return jsonValue(null) }
+    pos := shiftIndexAt(schedule, atMs)
+    if !pos.found { return jsonValue(null) }
+    rotIdx := pos.index % parts.length
+    person := parts[rotIdx]
+    zone := schedule.text("timezone")
+    handoff := schedule.text("handoffTime")
+    rotDays := schedule.num("rotationDays")
+    sMs := handoffInstantMs(zone, handoff, pos.startDay)
+    eMs := handoffInstantMs(zone, handoff, addCalendarDays(pos.startDay, rotDays))
+    return Json {
+        startsAt: isoFromMillis(sMs),
+        endsAt: isoFromMillis(eMs),
+        userId: person.text("userId"),
+        name: person.get("name"),
+        email: person.get("email"),
+        source: "rotation",
+        rotationIndex: rotIdx
+    }
+}
+
+const MOST_SHIFTS = 60
+
+// The rota from here on, covers left out.
+export func computeUpcomingShifts(schedule: Json, fromMs: number, count: number) Json[] {
+    var shifts: Json[] = []
+    if !schedule.flag("enabled") { return shifts }
+    parts := schedule.rows("participants")
+    if parts.length == 0 { return shifts }
+    capped := max(0, min(count, MOST_SHIFTS))
+    pos := shiftIndexAt(schedule, fromMs)
+    firstIndex := pos.found ? pos.index : 0
+    firstDay := pos.found ? pos.startDay : schedule.text("startDate")
+    zone := schedule.text("timezone")
+    handoff := schedule.text("handoffTime")
+    rotDays := schedule.num("rotationDays")
+    var step = 0
+    for step < capped {
+        sDay := addCalendarDays(firstDay, step * rotDays)
+        rotIdx := (firstIndex + step) % parts.length
+        person := parts[rotIdx]
+        sMs := handoffInstantMs(zone, handoff, sDay)
+        eMs := handoffInstantMs(zone, handoff, addCalendarDays(sDay, rotDays))
+        shifts.push(Json {
+            startsAt: isoFromMillis(sMs),
+            endsAt: isoFromMillis(eMs),
+            userId: person.text("userId"),
+            name: person.get("name"),
+            email: person.get("email"),
+            source: "rotation",
+            rotationIndex: rotIdx
+        })
+        step = step + 1
+    }
+    return shifts
+}
+
+export func addCalendarDays(dayKey: string, delta: number) string {
+    base := isoMillis(dayKey + "T00:00:00Z")
+    return substring(isoFromMillis(base + delta * MS_PER_DAY), 0, 10)
+}
+
+export func parseIsoOrNeg(raw: string) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return -1 }
+    ms := isoMillis(cleaned)
+    if !finite(ms) { return -1 }
+    return ms
+}
+
+export func shiftIndexAt(schedule: Json, atMs: number) ShiftPos {
+    zone := schedule.text("timezone")
+    handoff := schedule.text("handoffTime")
+    startDate := schedule.text("startDate")
+    rotDays := schedule.num("rotationDays")
+    if rotDays < 1 { return ShiftPos { found: false, index: 0, startDay: "" } }
+    dayKey := dayInZone(atMs, zone)
+    if dayKey == "" { return ShiftPos { found: false, index: 0, startDay: "" } }
+    effectiveDay := atMs < handoffInstantMs(zone, handoff, dayKey) ? addCalendarDays(dayKey, -1) : dayKey
+    elapsed := daysBetweenKeys(startDate, effectiveDay)
+    if elapsed < 0 { return ShiftPos { found: false, index: 0, startDay: "" } }
+    idx := floor(elapsed / rotDays)
+    sDay := addCalendarDays(startDate, idx * rotDays)
+    return ShiftPos { found: true, index: idx, startDay: sDay }
+}
+
+export func daysBetweenKeys(fromKey: string, toKey: string) number {
+    a := isoMillis(fromKey + "T00:00:00Z")
+    b := isoMillis(toKey + "T00:00:00Z")
+    return round((b - a) / MS_PER_DAY)
+}
+
+export func handoffInstantMs(timezone: string, handoffTime: string, dayKey: string) number {
+    dateParts := split(dayKey, "-")
+    timeParts := split(handoffTime, ":")
+    if dateParts.length < 3 || timeParts.length < 2 { return isoMillis(dayKey + "T00:00:00Z") }
+    yr := parseNumber(dateParts[0])
+    mo := parseNumber(dateParts[1])
+    dy := parseNumber(dateParts[2])
+    hr := parseNumber(timeParts[0])
+    mn := parseNumber(timeParts[1])
+    wall := utcMillis(yr, mo, dy) + hr * 3600000 + mn * 60000
+    return wallInstant(wall, timezone)
+}
+
+// The moment a clock in this zone shows this. A time skipped when the clocks go
+// forward is the one the older offset gives, an hour before or after, where
+// std's answer is no moment at all.
+export func wallInstant(wall: number, zone: string) number {
+    offset := (at: number) => wallMillis(at, zone) - at
+    inst := wall - offset(wall - offset(wall))
+    return finite(inst) ? inst : wall
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_handover_the_clocks_skip_still_happens_that_night() {
+        assertEq(isoFromMillis(handoffInstantMs("America/New_York", "02:30", "2027-03-13")), "2027-03-13T07:30:00.000Z")
+        assertEq(isoFromMillis(handoffInstantMs("America/New_York", "02:30", "2027-03-14")), "2027-03-14T06:30:00.000Z")
+        assertEq(isoFromMillis(handoffInstantMs("America/New_York", "02:30", "2027-03-15")), "2027-03-15T06:30:00.000Z")
+    }
+}

@@ -1,0 +1,578 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, startsWith, stripPrefix, substring, len, toLower } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { abs, finite, parseNumber } from "std/math"
+import { fromBase64, utf8 } from "std/bytes"
+import { hmacSha256Raw, timingSafeEqual } from "std/crypto"
+import { dict, Dict, sorted, includes } from "std/collections"
+import { pathEncode, listPageError, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ioGet, ioPost, ioGetAll, readAllMaxPages, requireIoList, vendorName } from "./api"
+import { openCategories, toPagingIncident } from "./mappers"
+
+export func schedulePrefix() string {
+    return "schedule:"
+}
+
+export func pathPrefix() string {
+    return "path:"
+}
+
+export func webhookToleranceMs() number {
+    return 300000
+}
+
+func titleLimit() number {
+    return 500
+}
+
+func entryMaxPages() number {
+    return 100
+}
+
+export func isSendableSource(s: Json) bool {
+    st := s.text("source_type")
+    return (st == "http" || st == "http_custom") && s.text("secret_token") != ""
+}
+
+export func alertSources(ctx: Json, http: HttpHostServices) Json {
+    path := "/v2/alert_sources"
+    res := ioGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    return requireIoList(res.get("body"), path, "alert_sources")
+}
+
+export func listTargets(ctx: Json, http: HttpHostServices) Json {
+    res := alertSources(ctx, http)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        if !isSendableSource(s) { continue }
+        id := s.text("id")
+        name := s.text("name") != "" ? s.text("name") : id
+        out.push(Json {
+            id,
+            name,
+            description: "HTTP alert source"
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func sourceFor(ctx: Json, http: HttpHostServices, cache: Dict<Json>, targetId: string) Json {
+    if cache.has(targetId) {
+        return Json { ok: true, source: cache.getOr(targetId, jsonValue(null)) }
+    }
+    res := ioGet(ctx, http, "/v2/alert_sources/" + pathEncode(targetId), Json {})
+    if !res.flag("ok") {
+        cache.remove(targetId)
+        return res
+    }
+    src := res.get("body").get("alert_source")
+    val := src.kind() == "object" ? src : jsonValue(null)
+    cache.put(targetId, val)
+    return Json { ok: true, source: val }
+}
+
+export func buildAlertEvent(event: Json) Json {
+    summary := event.text("summary")
+    title := len(summary) > titleLimit() ? substring(summary, 0, titleLimit() - 1) + "…" : summary
+    status := event.text("action") == "resolve" ? "resolved" : "firing"
+    var metadata = Json {
+        severity: event.get("severity"),
+        source: event.get("source")
+    }
+    if event.text("timestamp") != "" {
+        metadata = metadata.set("raised_at", jsonValue(event.text("timestamp")))
+    }
+    details := event.get("details")
+    if details.kind() == "object" {
+        for k in details.keys() {
+            metadata = metadata.set(k, details.get(k))
+        }
+    }
+    var payload = Json {
+        title,
+        status,
+        deduplication_key: event.text("dedupKey"),
+        metadata
+    }
+    if event.text("body") != "" {
+        payload = payload.set("description", jsonValue(event.text("body")))
+    }
+    if event.text("url") != "" {
+        payload = payload.set("source_url", jsonValue(event.text("url")))
+    }
+    return payload
+}
+
+export func sendPagingEvent(ctx: Json, http: HttpHostServices, cache: Dict<Json>, targetId: string, event: Json) Json {
+    if event.text("action") == "acknowledge" {
+        return Json { ok: true, result: Json { dedupKey: event.text("dedupKey") } }
+    }
+    srcRes := sourceFor(ctx, http, cache, targetId)
+    if !srcRes.flag("ok") { return srcRes }
+    source := srcRes.get("source")
+    secretToken := source.text("secret_token")
+    if secretToken == "" {
+        cache.remove(targetId)
+        return Json {
+            ok: false,
+            status: 404,
+            error: "That incident.io alert source has no secret token: it must be an HTTP source"
+        }
+    }
+    res := ioPost(
+        ctx,
+        http,
+        "/v2/alert_events/http/" + pathEncode(targetId),
+        Json {},
+        buildAlertEvent(event),
+        Json { Authorization: "Bearer " + secretToken }
+    )
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 404 {
+            cache.remove(targetId)
+        }
+        return res
+    }
+    dedup := res.get("body").text("deduplication_key")
+    return Json {
+        ok: true,
+        result: Json { dedupKey: dedup != "" ? dedup : event.text("dedupKey") }
+    }
+}
+
+export func listOnCallSources(ctx: Json, http: HttpHostServices) Json {
+    schedRes := ioGetAll(ctx, http, "/v2/schedules", "schedules", Json {}, 250, readAllMaxPages(250), true)
+    if !schedRes.flag("ok") { return schedRes }
+    pathRes := ioGetAll(ctx, http, "/v2/escalation_paths", "escalation_paths", Json {}, 25, readAllMaxPages(25), true)
+    if !pathRes.flag("ok") { return pathRes }
+    var out: Json[] = []
+    for s in schedRes.rows("items") {
+        id := s.text("id")
+        name := s.text("name") != "" ? s.text("name") : id
+        out.push(Json {
+            id: schedulePrefix() + id,
+            name,
+            kind: "schedule"
+        })
+    }
+    for p in pathRes.rows("items") {
+        id := p.text("id")
+        name := p.text("name") != "" ? p.text("name") : id
+        out.push(Json {
+            id: pathPrefix() + id,
+            name,
+            kind: "escalation-policy"
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func scheduleEntries(ctx: Json, http: HttpHostServices, scheduleId: string, fromMs: number, toMs: number) Json {
+    path := "/v2/schedule_entries"
+    shifts := dict<Json>()
+    var order: string[] = []
+    windowEnd := isoFromMillis(toMs)
+    var windowStart = isoFromMillis(fromMs)
+    var page = 0
+    for page < entryMaxPages() {
+        res := ioGet(ctx, http, path, Json {
+            schedule_id: scheduleId,
+            entry_window_start: windowStart,
+            entry_window_end: windowEnd
+        })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        entriesObj := body.get("schedule_entries")
+        if entriesObj.kind() != "object" {
+            pageErr := listPageError(vendorName(), path, "schedule_entries.final", jsonValue(null), body)
+            return Json { ok: false, status: 0, incomplete: true, items: [], error: pageErr.errorMessage() }
+        }
+        finalVal := entriesObj.get("final")
+        if finalVal.kind() != "array" {
+            if finalVal.kind() != "null" {
+                pageErr := listPageError(vendorName(), path, "schedule_entries.final", finalVal, body)
+                return Json { ok: false, status: 0, incomplete: true, items: [], error: pageErr.errorMessage() }
+            }
+        }
+        rows := finalVal.list()
+        for row in rows {
+            fp := row.text("fingerprint")
+            key := fp != "" ? fp : (row.get("user").text("id") + "|" + row.text("start_at") + "|" + row.text("end_at"))
+            if !shifts.has(key) {
+                order.push(key)
+            }
+            shifts.put(key, row)
+        }
+        after := body.get("pagination_meta").text("after")
+        if after == "" {
+            var out: Json[] = []
+            for k in order {
+                out.push(shifts.getOr(k, Json {}))
+            }
+            return Json { ok: true, items: out }
+        }
+        windowStart = after
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, shifts.size(), entryMaxPages(), 0)
+    return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+}
+
+export func dateMs(val: Json, fallback: number) number {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return val.asNum()
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        parsed := isoMillis(val.asText())
+        if finite(parsed) { return parsed }
+    }
+    return fallback
+}
+
+export func resolveOnCall(ctx: Json, http: HttpHostServices, sourceId: string, atMs: number) Json {
+    if startsWith(sourceId, schedulePrefix()) {
+        id := stripPrefix(sourceId, schedulePrefix())
+        entriesRes := scheduleEntries(ctx, http, id, atMs, atMs + 60000)
+        if !entriesRes.flag("ok") { return entriesRes }
+        var seen: string[] = []
+        var out: Json[] = []
+        for entry in entriesRes.rows("items") {
+            startStr := entry.text("start_at")
+            endStr := entry.text("end_at")
+            if startStr != "" {
+                sMs := isoMillis(startStr)
+                if finite(sMs) && sMs > atMs { continue }
+            }
+            if endStr != "" {
+                eMs := isoMillis(endStr)
+                if finite(eMs) && eMs <= atMs { continue }
+            }
+            userObj := entry.get("user")
+            userId := userObj.text("id")
+            if userId == "" || includes(seen, userId) { continue }
+            seen.push(userId)
+            out.push(Json {
+                userId,
+                name: userObj.text("name") != "" ? jsonValue(userObj.text("name")) : jsonValue(null),
+                email: userObj.text("email") != "" ? jsonValue(userObj.text("email")) : jsonValue(null),
+                until: endStr != "" ? jsonValue(endStr) : jsonValue(null),
+                level: 1
+            })
+        }
+        return Json { ok: true, items: out }
+    }
+    if startsWith(sourceId, pathPrefix()) {
+        id := stripPrefix(sourceId, pathPrefix())
+        res := ioGet(ctx, http, "/v2/escalation_paths/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for u in res.get("body").get("escalation_path").rows("current_responders") {
+            out.push(Json {
+                userId: u.text("id"),
+                name: u.text("name") != "" ? jsonValue(u.text("name")) : jsonValue(null),
+                email: u.text("email") != "" ? jsonValue(u.text("email")) : jsonValue(null),
+                level: 1
+            })
+        }
+        return Json { ok: true, items: out }
+    }
+    return Json { ok: false, status: 400, error: "Unknown on-call source \"" + sourceId + "\"" }
+}
+
+func dayOfMillis(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+export func listIncidents(ctx: Json, http: HttpHostServices, query: Json) Json {
+    openRes := ioGetAll(
+        ctx,
+        http,
+        "/v2/incidents",
+        "incidents",
+        Json { status_category: Json { one_of: openCategories() } },
+        250,
+        readAllMaxPages(250),
+        false
+    )
+    if !openRes.flag("ok") { return openRes }
+
+    includeResolved := !(query.get("includeResolved").kind() == "boolean" && !query.flag("includeResolved"))
+    var recentItems: Json[] = []
+    if includeResolved {
+        sinceMs := dateMs(query.get("since"), now())
+        recentRes := ioGetAll(
+            ctx,
+            http,
+            "/v2/incidents",
+            "incidents",
+            Json { updated_at: Json { gte: [dayOfMillis(sinceMs)] } },
+            250,
+            readAllMaxPages(250),
+            false
+        )
+        if !recentRes.flag("ok") { return recentRes }
+        recentItems = recentRes.rows("items")
+    }
+
+    byId := dict<Json>()
+    var order: string[] = []
+    for inc in recentItems {
+        id := inc.text("id")
+        mode := inc.text("mode") != "" ? inc.text("mode") : "standard"
+        if id != "" && mode == "standard" {
+            if !byId.has(id) { order.push(id) }
+            byId.put(id, inc)
+        }
+    }
+    for inc in openRes.rows("items") {
+        id := inc.text("id")
+        mode := inc.text("mode") != "" ? inc.text("mode") : "standard"
+        if id != "" && mode == "standard" {
+            if !byId.has(id) { order.push(id) }
+            byId.put(id, inc)
+        }
+    }
+    var out: Json[] = []
+    for id in order {
+        out.push(toPagingIncident(byId.getOr(id, Json {})))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getIncident(ctx: Json, http: HttpHostServices, incidentId: string) Json {
+    res := ioGet(ctx, http, "/v2/incidents/" + pathEncode(incidentId), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, incident: null }
+        }
+        return res
+    }
+    inc := res.get("body").get("incident")
+    if inc.kind() != "object" {
+        return Json { ok: true, incident: null }
+    }
+    return Json { ok: true, incident: toPagingIncident(inc) }
+}
+
+export func incidentStatuses(ctx: Json, http: HttpHostServices) Json {
+    path := "/v1/incident_statuses"
+    res := ioGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    checked := requireIoList(res.get("body"), path, "incident_statuses")
+    if !checked.flag("ok") { return checked }
+    rows := sorted(checked.rows("items"), (a: Json, b: Json) => a.num("rank") - b.num("rank"))
+    return Json { ok: true, items: rows }
+}
+
+export func updateIncident(ctx: Json, http: HttpHostServices, incidentId: string, update: Json) Json {
+    if trim(incidentId) == "" {
+        return Json { ok: false, status: 400, error: "incident.io plugin: that incident has no id" }
+    }
+    stRes := incidentStatuses(ctx, http)
+    if !stRes.flag("ok") { return stRes }
+    statuses := stRes.rows("items")
+    isAck := update.text("action") == "acknowledge"
+    var candidates: Json[] = []
+    if isAck {
+        for s in statuses {
+            if s.text("category") == "live" { candidates.push(s) }
+        }
+    } else {
+        for s in statuses {
+            if s.text("category") == "closed" { candidates.push(s) }
+        }
+        for s in statuses {
+            if s.text("category") == "learning" { candidates.push(s) }
+        }
+    }
+    if candidates.length == 0 {
+        kindText := isAck ? "active" : "closed or post-incident"
+        return Json {
+            ok: false,
+            status: 400,
+            error: "This incident.io account has no " + kindText + " status to move the incident to"
+        }
+    }
+    var lastError = Json { ok: false, status: 400, error: "Failed to update incident" }
+    for st in candidates {
+        editRes := ioPost(
+            ctx,
+            http,
+            "/v2/incidents/" + pathEncode(incidentId) + "/actions/edit",
+            Json {},
+            Json {
+                incident: Json { incident_status_id: st.text("id") },
+                notify_incident_channel: true
+            },
+            Json {}
+        )
+        if !editRes.flag("ok") {
+            lastError = editRes
+            code := editRes.num("status")
+            if code != 400 && code != 422 {
+                return editRes
+            }
+            continue
+        }
+        note := update.text("note")
+        if note != "" {
+            ioPost(
+                ctx,
+                http,
+                "/v2/incident_updates",
+                Json {},
+                Json {
+                    incident_id: incidentId,
+                    message: note,
+                    idempotency_key: "infrawrench-" + incidentId + "-" + now()
+                },
+                Json {}
+            )
+        }
+        refetched := getIncident(ctx, http, incidentId)
+        if refetched.flag("ok") && refetched.get("incident").kind() == "object" {
+            return Json { ok: true, incident: refetched.get("incident") }
+        }
+        updatedInc := editRes.get("body").get("incident")
+        if updatedInc.kind() == "object" {
+            return Json { ok: true, incident: toPagingIncident(updatedInc) }
+        }
+        return Json { ok: true, incident: toPagingIncident(Json { id: incidentId, incident_status: st }) }
+    }
+    return lastError
+}
+
+func headerLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    direct := headers.text(target)
+    if direct != "" { return direct }
+    wanted := toLower(target)
+    for k in headers.keys() {
+        if toLower(k) == wanted {
+            return headers.text(k)
+        }
+    }
+    return ""
+}
+
+func padBase64(raw: string) string {
+    rem := len(raw) % 4
+    if rem == 2 { return raw + "==" }
+    if rem == 3 { return raw + "=" }
+    return raw
+}
+
+export func verifySvixSignature(request: Json) bool {
+    headers := request.get("headers")
+    id := headerLookup(headers, "webhook-id")
+    timestamp := headerLookup(headers, "webhook-timestamp")
+    sigHeader := headerLookup(headers, "webhook-signature")
+    secret := request.text("secret")
+    if id == "" || timestamp == "" || sigHeader == "" || secret == "" {
+        return false
+    }
+    seconds := parseNumber(timestamp)
+    if !finite(seconds) { return false }
+    nowMs := dateMs(request.get("now"), now())
+    if abs(nowMs - seconds * 1000) > webhookToleranceMs() {
+        return false
+    }
+    rawSecret := stripPrefix(trim(secret), "whsec_")
+    key := fromBase64(padBase64(rawSecret))
+    if !key.present() || key.size() == 0 {
+        return false
+    }
+    signedContent := id + "." + timestamp + "." + request.text("body")
+    digest := hmacSha256Raw(key, utf8(signedContent))
+    if !digest.present() { return false }
+    expected := digest.base64()
+    for part in split(sigHeader, " ") {
+        tok := trim(part)
+        if startsWith(tok, "v1,") {
+            sig := substring(tok, 3, len(tok))
+            if timingSafeEqual(sig, expected) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func verifyWebhook(request: Json) Json {
+    if !verifySvixSignature(request) {
+        return Json {
+            valid: false,
+            incidentIds: [],
+            acknowledgedDedupKeys: [],
+            resolvedDedupKeys: []
+        }
+    }
+    var incidentIds: string[] = []
+    var acknowledgedDedupKeys: string[] = []
+    var resolvedDedupKeys: string[] = []
+    body := readJson(request.text("body"))
+    if body.kind() != "object" {
+        return Json {
+            valid: true,
+            incidentIds,
+            acknowledgedDedupKeys,
+            resolvedDedupKeys
+        }
+    }
+    eventType := body.text("event_type")
+    payload := body.get(eventType)
+
+    if startsWith(eventType, "public_incident.incident_") || startsWith(eventType, "private_incident.incident_") {
+        inc := payload.get("incident").kind() == "object" ? payload.get("incident") : payload
+        incId := inc.get("id").kind() == "string" ? inc.text("id") : ""
+        if incId != "" {
+            incidentIds.push(incId)
+        }
+        return Json {
+            valid: true,
+            incidentIds,
+            acknowledgedDedupKeys,
+            resolvedDedupKeys
+        }
+    }
+    if eventType == "public_escalation.escalation_status_updated_v1" {
+        escalation := payload.get("escalation")
+        var keys: string[] = []
+        for a in escalation.rows("related_alerts") {
+            dk := a.text("deduplication_key")
+            if dk != "" { keys.push(dk) }
+        }
+        newStatus := payload.text("new_status")
+        if newStatus == "acked" {
+            for k in keys { acknowledgedDedupKeys.push(k) }
+        }
+        if newStatus == "resolved" {
+            for k in keys { resolvedDedupKeys.push(k) }
+        }
+        email := payload.get("actor").get("user").text("email")
+        return Json {
+            valid: true,
+            incidentIds,
+            acknowledgedDedupKeys,
+            resolvedDedupKeys,
+            actorEmail: email != "" ? jsonValue(email) : jsonValue(null)
+        }
+    }
+    if eventType == "public_alert.alert_resolved_v1" {
+        dk := payload.get("deduplication_key").kind() == "string" ? payload.text("deduplication_key") : ""
+        if dk != "" {
+            resolvedDedupKeys.push(dk)
+        }
+    }
+    return Json {
+        valid: true,
+        incidentIds,
+        acknowledgedDedupKeys,
+        resolvedDedupKeys
+    }
+}

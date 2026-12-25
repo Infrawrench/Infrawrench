@@ -1,0 +1,163 @@
+import { jsonValue } from "std/json"
+import { endsWith, len, split, substring } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfRef
+} from "@infrawrench/ship-plugin-base"
+
+export func relativeDnsRecordName(storedName: string, domain: string) string {
+    if storedName == domain { return "@" }
+    if domain != "" && endsWith(storedName, "." + domain) {
+        return substring(storedName, 0, len(storedName) - len(domain) - 1)
+    }
+    return storedName
+}
+
+export func mapDigitalOceanTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    disp := resource.text("displayName")
+    ext := resource.text("externalId")
+
+    if rtId == "droplet" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        size := fieldString(fields, "size")
+        image := fieldString(fields, "image")
+        if name == "" || size == "" || image == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            size: tfStr(size),
+            image: tfStr(image)
+        }
+        region := fieldString(fields, "region")
+        if region != "" { attrs = attrs.set("region", tfStr(region)) }
+        return Json {
+            resource: Json {
+                "type": "digitalocean_droplet",
+                name,
+                attributes: attrs,
+                importId: ext,
+                comments: [
+                    "`image` is the image the droplet was created from; applying a changed",
+                    "image forces a replacement, not an in-place rebuild."
+                ]
+            }
+        }
+    }
+
+    if rtId == "volume" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        region := fieldString(fields, "region")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if name == "" || region == "" || sizeVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            name: tfStr(name),
+            region: tfStr(region),
+            size: tfNum(sizeVal.asNum())
+        }
+        fsType := fieldString(fields, "filesystemType")
+        if fsType != "" {
+            attrs = attrs.set("initial_filesystem_type", tfStr(fsType))
+        }
+        var comments: string[] = []
+        dropletIds := fieldString(fields, "dropletIds")
+        if dropletIds != "" {
+            comments.push("Currently attached to droplet(s) " + dropletIds + "; model attachments with")
+            comments.push("digitalocean_volume_attachment resources (or volume_ids on the droplet).")
+        }
+        var resObj = Json {
+            "type": "digitalocean_volume",
+            name,
+            attributes: attrs,
+            importId: ext
+        }
+        if comments.length > 0 {
+            resObj = resObj.set("comments", jsonValue(comments))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "domain" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        if name == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "digitalocean_domain",
+                name,
+                attributes: Json { name: tfStr(name) },
+                importId: name
+            }
+        }
+    }
+
+    if rtId == "dns-record" {
+        parts := split(ext, "/")
+        domainFromId := parts.length > 0 ? parts[0] : ""
+        recordId := parts.length > 1 ? parts[1] : ""
+        domain := fieldString(fields, "domainName") != "" ? fieldString(fields, "domainName") : domainFromId
+        recType := fieldString(fields, "type")
+        storedName := fieldString(fields, "name")
+        name := relativeDnsRecordName(storedName, domain)
+        val := fieldString(fields, "data")
+        if domain == "" || recType == "" || storedName == "" || val == "" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            domain: tfStr(domain),
+            "type": tfStr(recType),
+            name: tfStr(name),
+            value: tfStr(val)
+        }
+        ttlVal := fieldNumber(fields, "ttl")
+        if ttlVal.kind() == "number" {
+            attrs = attrs.set("ttl", tfNum(ttlVal.asNum()))
+        }
+        prioVal := fieldNumber(fields, "priority")
+        if prioVal.kind() == "number" && (recType == "MX" || recType == "SRV") {
+            attrs = attrs.set("priority", tfNum(prioVal.asNum()))
+        }
+        if recType == "SRV" {
+            portVal := fieldNumber(fields, "port")
+            if portVal.kind() == "number" { attrs = attrs.set("port", tfNum(portVal.asNum())) }
+            weightVal := fieldNumber(fields, "weight")
+            if weightVal.kind() == "number" { attrs = attrs.set("weight", tfNum(weightVal.asNum())) }
+        }
+        if recType == "CAA" {
+            flagsVal := fieldNumber(fields, "flags")
+            if flagsVal.kind() == "number" { attrs = attrs.set("flags", tfNum(flagsVal.asNum())) }
+            tag := fieldString(fields, "tag")
+            if tag != "" { attrs = attrs.set("tag", tfStr(tag)) }
+        }
+        var resObj = Json {
+            "type": "digitalocean_record",
+            name: domain + " " + recType + " " + name,
+            attributes: attrs
+        }
+        if recordId != "" {
+            resObj = resObj.set("importId", jsonValue(domain + "," + recordId))
+        }
+        return Json { resource: resObj }
+    }
+
+    return jsonValue(null)
+}
+
+export func digitaloceanTerraformExport() Json {
+    return Json {
+        provider: Json { name: "digitalocean", source: "digitalocean/digitalocean", version: "~> 2.0" },
+        providerConfig: Json { token: tfRef("var.do_token") },
+        variables: [
+            Json {
+                name: "do_token",
+                description: "DigitalOcean personal access token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["droplet", "volume", "domain", "dns-record"]
+    }
+}

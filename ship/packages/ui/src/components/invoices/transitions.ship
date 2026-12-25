@@ -1,0 +1,86 @@
+import { trim, len, substring, join } from "std/str"
+import { includes } from "std/collections"
+import { strings, textOr } from "../records"
+import { invoiceLimits } from "./rules"
+
+export func deliveryLabel(status: string) string {
+    labels := Json {
+        pending: "Send interrupted", succeeded: "Delivered", partial: "Partly delivered",
+        failed: "Delivery failed", no_targets: "No recipients"
+    }
+    return labels.text(status)
+}
+
+export func retryable(delivery: Json) bool {
+    return delivery.text("status") == "failed" || delivery.text("status") == "no_targets"
+}
+
+func resendWarning(delivery: Json) string {
+    if retryable(delivery) { return "" }
+    if !delivery.present() {
+        return "This invoice has already been marked as sent, and this deployment holds no record of delivering it; " +
+            "whoever released it may have sent it themselves. Use “Send again” if you mean to email the customer another copy."
+    }
+    if delivery.text("status") == "pending" {
+        return "A previous send was interrupted before its outcome could be recorded, so there is no way to tell from " +
+            "here whether the customer received it. Use “Send again” to send another copy deliberately."
+    }
+    when := textOr(delivery.text("deliveredAt"),delivery.text("attemptedAt"))
+    count := delivery.rows("recipients").length
+    return "This invoice already reached " + delivery.text("delivered") + " of " + count +
+        (count == 1 ? " recipient" : " recipients") + " on " + substring(when,0,10) +
+        ". Sending it again puts a second copy of the same bill in the customer's inbox. Use “Send again” if that is what you mean to do."
+}
+
+// Both display and submission use these checks, including the distinction
+// between a failed first attempt and a possible second delivery.
+export func blocker(invoice: Json, action: string, resend: bool) string {
+    status := invoice.text("status")
+    if status == "void" {
+        return action == "void" ? "This invoice is already void." :
+            "A void invoice is a historical record. Raise a corrective invoice instead."
+    }
+    if !includes(["draft","approved","sent"],status) { return "Unknown invoice status." }
+    if action == "delete" && status != "draft" {
+        state := status == "sent" ? "sent to the customer" : "approved"
+        return "This invoice has been " + state + ", so its figures are frozen and it can no longer be deleted. Void it and raise a corrective invoice."
+    }
+    if action == "approve" {
+        if status != "draft" { return "Only a draft invoice can be approved." }
+        missing := strings(invoice.get("derivation").rows("unconverted"))
+        if missing.length > 0 {
+            return "This invoice holds spend in " + join(missing,", ") +
+                ", and the organisation has stated no exchange rate for it on the period's last day. Approving would freeze a " +
+                "total that cannot be expressed in the customer's currency. Add the rate in Settings → Currency, then approve."
+        }
+    }
+    if action == "send" {
+        if status == "draft" { return "Approve this invoice before sending it; the figures are not frozen yet." }
+        if status == "sent" && !resend { return resendWarning(invoice.get("delivery")) }
+    }
+    if action == "void" && status == "draft" {
+        return "A draft was never issued, so there is nothing to void. Delete it instead."
+    }
+    return ""
+}
+
+export func invoiceAction(input: Json) Json {
+    invoice := input.get("invoice")
+    resend := input.text("action") == "resend"
+    action := resend ? "send" : input.text("action")
+    if !includes(["send","delete","approve","void"],action) { return Json { error: "Unsupported invoice action." } }
+    issue := blocker(invoice,action,resend)
+    if issue != "" { return Json { error: issue } }
+    if resend && blocker(invoice,"send",false) == "" {
+        return Json { error: "Review the current delivery before retrying." }
+    }
+    if action == "void" {
+        reason := trim(input.text("reason"))
+        if reason == "" || len(reason) > invoiceLimits().num("maxVoidReasonLength") {
+            return Json { error: "Enter a reason for voiding this invoice." }
+        }
+        return Json { body: Json { reason, supersede: input.flag("supersede") } }
+    }
+    if action == "send" { return Json { body: Json { resend } } }
+    return Json {}
+}

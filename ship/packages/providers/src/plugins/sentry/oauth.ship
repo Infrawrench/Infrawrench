@@ -1,0 +1,91 @@
+import { jsonValue } from "std/json"
+import { resolveUrl } from "std/url"
+import { oauthCredentialKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { sentryControlUrl, sentryRegions, resolveInstance } from "./regions"
+
+export func validateOAuthInstance(credentials: Json) string {
+    if credentials.kind() != "object" { return "" }
+    oauthVal := credentials.get(oauthCredentialKey())
+    if !oauthVal.present() || oauthVal.asText() == "" { return "" }
+    instRes := resolveInstance(credentials.text("region"), credentials.text("baseUrl"))
+    if !instRes.flag("ok") { return instRes.text("error") }
+    if instRes.get("instance").flag("selfHosted") {
+        return "Connect with Sentry works for sentry.io only. For a self-hosted Sentry, use an auth token instead."
+    }
+    return ""
+}
+
+func hostOfUrl(rawUrl: string) string {
+    parsed := resolveUrl(rawUrl, "")
+    if parsed.kind() != "object" { return "" }
+    h := parsed.text("hostname")
+    p := parsed.text("port")
+    return p != "" ? h + ":" + p : h
+}
+
+export func regionIdFor(regionUrl: string) string {
+    regions := sentryRegions()
+    fallback := regions[0].text("id")
+    if regionUrl == "" { return fallback }
+    host := hostOfUrl(regionUrl)
+    if host == "" { return fallback }
+    for r in regions {
+        if hostOfUrl(r.text("apiUrl")) == host {
+            return r.text("id")
+        }
+    }
+    return fallback
+}
+
+export func completeSentryOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    res := typedRestRequest(Json {
+        vendor: "Sentry",
+        url: sentryControlUrl() + "/api/0/organizations/",
+        errorPath: "/api/0/organizations/",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return Json { credentials: Json { baseUrl: "" } }
+    }
+    orgs := res.get("body").list()
+    rawObj := tokens.get("raw")
+    scopedVal := rawObj.kind() == "object" ? rawObj.get("organization_id") : jsonValue(null)
+
+    var chosen = jsonValue(null)
+    if scopedVal.present() {
+        scopedStr := scopedVal.asText()
+        for o in orgs {
+            if o.get("id").asText() == scopedStr {
+                chosen = o
+                break
+            }
+        }
+    }
+    if !chosen.present() && orgs.length == 1 {
+        chosen = orgs[0]
+    }
+    if !chosen.present() {
+        return Json { credentials: Json { baseUrl: "" } }
+    }
+    links := chosen.get("links")
+    regionUrl := links.kind() == "object" ? links.text("regionUrl") : ""
+    slug := chosen.text("slug")
+    orgName := chosen.text("name") != "" ? chosen.text("name") : slug
+    return Json {
+        credentials: Json {
+            region: regionIdFor(regionUrl),
+            baseUrl: "",
+            organization: slug
+        },
+        accountName: "Sentry " + orgName
+    }
+}

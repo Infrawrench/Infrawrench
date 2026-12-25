@@ -1,0 +1,174 @@
+import { matchPath, queryParam } from "std/router"
+import { readJson, jsonField, jsonQuote } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { formatMicros } from "std/intl"
+import { formatNumericDateTime } from "std/time"
+import { httpDelete, httpGet, httpPatch, httpPost } from "std/http"
+import { cloudBaseUrl } from "./index"
+import { ChatConversationRow, WorkspaceTab } from "./models"
+
+export func chatTabs(tabs: WorkspaceTab[], sessions: ChatConversationRow[], archived: string) WorkspaceTab[] {
+    var next: WorkspaceTab[] = []
+    for tab in tabs {
+        cid := matchPath("/chat", tab.path) ? queryParam(tab.path, "conversation") : ""
+        if cid == "" || cid != archived {
+            var title = tab.title
+            for session in sessions {
+                if session.id == cid { title = session.title }
+            }
+            next.push(WorkspaceTab { id: tab.id, path: tab.path, title: title })
+        }
+    }
+    return next
+}
+
+export struct ChatList {
+    rows: ChatConversationRow[]
+    failed: bool
+}
+
+// A denied or interrupted refresh must not erase the sidebar or invite the
+// user to create their first chat when the existing list is unavailable.
+export func chatList(raw: string) ChatList {
+    data := readJson(raw)
+    items := data.kind() == "array" ? data : data.get("conversations")
+    if items.kind() != "array" { return ChatList { rows: [], failed: true } }
+    entries := items.list()
+    var out: ChatConversationRow[] = []
+    for item in entries {
+        cid := item.text("id")
+        if cid == "" { continue }
+        title := item.text("title")
+        out.push(ChatConversationRow {
+            id: cid, title: title == "" ? "New chat" : title, model: item.text("model"),
+            updatedAt: formatNumericDateTime(item.text("updatedAt")),
+        })
+    }
+    return ChatList { rows: out, failed: out.length == 0 && entries.length > 0 }
+}
+
+export func loadChatConversations(activeOrgId: string, bearerToken: string) ChatList {
+    if activeOrgId == "" || bearerToken == "" { return ChatList { rows: [], failed: true } }
+    return chatList(httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/chat/conversations", bearerToken))
+}
+
+export func createChatConversation(activeOrgId: string, bearerToken: string, model: string) ChatConversationRow {
+    if activeOrgId == "" || bearerToken == "" {
+        return ChatConversationRow { id: "", title: "New chat", model: "", updatedAt: "" }
+    }
+    raw := httpPost(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/chat/conversations", bearerToken, "{\"model\":" + jsonQuote(model) + "}")
+    cid := jsonField(raw, "id")
+    t := jsonField(raw, "title")
+    return ChatConversationRow {
+        id: cid,
+        title: t == "" ? "New chat" : t,
+        model: jsonField(raw, "model"),
+        updatedAt: formatNumericDateTime(jsonField(raw, "updatedAt")),
+    }
+}
+
+export func archiveChatConversation(activeOrgId: string, bearerToken: string, conversationId: string) string {
+    if activeOrgId == "" || bearerToken == "" || conversationId == "" {
+        return ""
+    }
+    return httpDelete(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/chat/conversations/" + encodeUrlComponent(conversationId), bearerToken)
+}
+
+export func loadChatSpend(oid: string, tok: string) string {
+    raw := httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(oid) + "/chat/spend", tok)
+    used := jsonField(raw, "monthToDateMicros")
+    if used == "" { return "" }
+    cap := jsonField(raw, "monthlyCapMicros")
+    tier := jsonField(raw, "freeTier") == "true" ? " (free tier)" : jsonField(raw, "complimentary") == "true" ? " (complimentary)" : ""
+    return "Spend: " + formatMicros(used, "USD") + (cap == "" ? "" : " / " + formatMicros(cap, "USD")) + tier + (jsonField(raw,"exceeded") == "true" ? "\nCap reached" : "")
+}
+
+export func updateChatModel(oid: string, tok: string, cid: string, model: string) string {
+    return httpPatch(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(oid) + "/chat/conversations/" + encodeUrlComponent(cid), tok, "{\"model\":" + jsonQuote(model) + "}")
+}
+
+export func chatMessageUrl(oid: string, cid: string) string {
+    return cloudBaseUrl() + "/api/org/" + encodeUrlComponent(oid) + "/chat/conversations/" + encodeUrlComponent(cid) + "/messages"
+}
+
+export func chatMessageBody(text: string) string {
+    return "{\"text\":" + jsonQuote(text) + "}"
+}
+
+[cfg(test)]
+mod tests {
+    import { findTab, navigateActiveTab } from "./navigation"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func chat_history_distinguishes_empty_unavailable_and_nonempty_lists() {
+        brokenPayloads := ["", "not JSON", "{\"error\":\"Denied\"}", "{\"conversations\":[{}]}"]
+        for raw in brokenPayloads {
+            assertEq(chatList(raw).failed, true)
+        }
+
+        emptyPayloads := ["[]", "{\"conversations\":[]}"]
+        for raw in emptyPayloads {
+            parsed := chatList(raw)
+            assertEq(parsed.failed, false)
+            assertEq(parsed.rows.length, 0)
+        }
+
+        item := Json {
+            id: "abc",
+            model: "claude-sonnet-5-5",
+            title: "Questions",
+            updatedAt: "2026-01-11T10:00:00Z"
+        }
+        listPayload := Json { list: [item] }.get("list").encode()
+        wrappedPayload := Json { conversations: [item] }.encode()
+        for raw in [listPayload, wrappedPayload] {
+            parsed := chatList(raw)
+            assertEq(parsed.failed, false)
+            assertEq(parsed.rows.length, 1)
+            assertEq(parsed.rows[0].title, "Questions")
+        }
+    }
+
+    [test]
+    func archiving_last_open_conversation_leaves_no_tab_and_navigation_reopens_one() {
+        tab := WorkspaceTab { id: "tab-home", title: "New chat", path: "/chat?conversation=abc" }
+        account := WorkspaceTab { id: "second", title: "Demo", path: "/accounts/demo" }
+        session := ChatConversationRow {
+            id: "abc",
+            model: "claude-sonnet-5-5",
+            title: "Questions",
+            updatedAt: "2026-01-11T10:00:00Z"
+        }
+        var noSessions: ChatConversationRow[] = []
+
+        titled := chatTabs([tab], [session], "")
+        assertEq(titled.length, 1)
+        assertEq(titled[0].title, "Questions")
+
+        remaining := chatTabs([tab, account], noSessions, "abc")
+        assertEq(remaining.length, 1)
+        assertEq(remaining[0].id, account.id)
+        assertEq(remaining[0].title, account.title)
+        assertEq(remaining[0].path, account.path)
+
+        empty := chatTabs([tab], noSessions, "abc")
+        assertEq(empty.length, 0)
+        assertEq(findTab(empty, tab.id).path, "")
+        assertEq(chatTabs(empty, noSessions, "").length, 0)
+
+        reopened := navigateActiveTab(empty, tab.id, "/chat", "Chat")
+        assertEq(reopened.length, 1)
+        assertEq(reopened[0].id, tab.id)
+        assertEq(reopened[0].title, "Chat")
+        assertEq(reopened[0].path, "/chat")
+    }
+
+    [test]
+    func chat_message_body_preserves_exact_multiline_input() {
+        text := "What is the \"cost\"?\n\t**today** 🚢\\test"
+        parsed := readJson(chatMessageBody(text))
+        assertEq(parsed.keys().length, 1)
+        assertEq(parsed.text("text"), text)
+    }
+}

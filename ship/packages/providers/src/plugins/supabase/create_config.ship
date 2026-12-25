@@ -1,0 +1,488 @@
+import { jsonValue } from "std/json"
+import { split, replace, substring, len } from "std/str"
+import { includes } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sbGet } from "./api"
+import { fetchOrganizations, fetchProjects, isRunning } from "./listers"
+import { computeSizes } from "./mappers"
+
+export func defaultFunctionCode() string {
+    return "Deno.serve(async (req) => {\n  const { name } = await req.json().catch(() => ({ name: \"world\" }));\n  return new Response(JSON.stringify({ message: `Hello ${name}!` }), {\n    headers: { \"Content-Type\": \"application/json\" },\n  });\n});\n"
+}
+
+func regionFlag(code: string) string {
+    prefix := len(code) >= 2 ? substring(code, 0, 2) : ""
+    if prefix == "us" { return "🇺🇸" }
+    if prefix == "ca" { return "🇨🇦" }
+    if prefix == "sa" { return "🇧🇷" }
+    if prefix == "eu" { return "🇪🇺" }
+    if prefix == "ap" { return "🌏" }
+    return ""
+}
+
+func regionOption(code: string, name: string, recommended: bool) Json {
+    return Json {
+        id: code,
+        label: code,
+        location: name + (recommended ? " (recommended)" : ""),
+        flag: regionFlag(code)
+    }
+}
+
+func fallbackRegions() Json[] {
+    return [
+        regionOption("us-east-1", "East US (North Virginia)", false),
+        regionOption("us-east-2", "East US (Ohio)", false),
+        regionOption("us-west-1", "West US (North California)", false),
+        regionOption("us-west-2", "West US (Oregon)", false),
+        regionOption("ca-central-1", "Canada (Central)", false),
+        regionOption("sa-east-1", "South America (São Paulo)", false),
+        regionOption("eu-west-1", "West EU (Ireland)", false),
+        regionOption("eu-west-2", "West Europe (London)", false),
+        regionOption("eu-west-3", "West EU (Paris)", false),
+        regionOption("eu-central-1", "Central EU (Frankfurt)", false),
+        regionOption("eu-central-2", "Central Europe (Zurich)", false),
+        regionOption("eu-north-1", "North EU (Stockholm)", false),
+        regionOption("ap-south-1", "South Asia (Mumbai)", false),
+        regionOption("ap-southeast-1", "Southeast Asia (Singapore)", false),
+        regionOption("ap-southeast-2", "Oceania (Sydney)", false),
+        regionOption("ap-northeast-1", "Northeast Asia (Tokyo)", false),
+        regionOption("ap-northeast-2", "Northeast Asia (Seoul)", false),
+        regionOption("ap-east-1", "East Asia (Hong Kong)", false)
+    ]
+}
+
+export func regionOptions(ctx: Json, httpService: HttpHostServices, orgSlug: string) Json[] {
+    if orgSlug != "" {
+        res := sbGet(ctx, httpService, "/v1/projects/available-regions", Json {
+            organization_slug: orgSlug
+        })
+        if res.flag("ok") && res.get("body").kind() == "object" {
+            data := res.get("body")
+            var recCodes: string[] = []
+            for r in data.get("recommendations").rows("specific") {
+                recCodes.push(r.text("code"))
+            }
+            all := data.get("all").rows("specific")
+            if all.length > 0 {
+                var out: Json[] = []
+                for r in all {
+                    if includes(recCodes, r.text("code")) {
+                        out.push(regionOption(r.text("code"), r.text("name"), true))
+                    }
+                }
+                for r in all {
+                    if !includes(recCodes, r.text("code")) {
+                        out.push(regionOption(r.text("code"), r.text("name"), false))
+                    }
+                }
+                return out
+            }
+        }
+    }
+    return fallbackRegions()
+}
+
+export func computeSizeOptions(includeDefault: bool) Json[] {
+    var out: Json[] = []
+    if includeDefault {
+        out.push(Json { id: "", label: "Smallest available" })
+    }
+    for s in computeSizes() {
+        out.push(Json { id: s, label: replace(s, "_", " ") })
+    }
+    return out
+}
+
+func projectPicker(ctx: Json, httpService: HttpHostServices, parentResourceId: string, runningOnly: bool) Json {
+    if parentResourceId != "" {
+        return Json { ok: true, fields: [] }
+    }
+    projsRes := fetchProjects(ctx, httpService)
+    if !projsRes.flag("ok") { return projsRes }
+    var options: Json[] = []
+    for p in projsRes.rows("items") {
+        if runningOnly && !isRunning(p) { continue }
+        options.push(Json {
+            id: p.text("ref"),
+            label: p.text("name"),
+            description: p.text("ref") + " · " + p.text("region")
+        })
+    }
+    var picker = Json {
+        key: "projectRef",
+        label: "Project",
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        picker = picker.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return Json { ok: true, fields: [picker] }
+}
+
+export func targetProjectRef(fields: Json, parentResourceId: string) Json {
+    var ref = ""
+    if parentResourceId != "" {
+        parts := split(externalIdOf(parentResourceId), "/")
+        if parts.length > 0 { ref = parts[0] }
+    } else {
+        ref = fields.text("projectRef")
+    }
+    if ref == "" {
+        return Json { ok: false, error: "Supabase plugin: pick a project." }
+    }
+    return Json { ok: true, ref }
+}
+
+func verifyJwtField() Json {
+    return Json {
+        key: "verifyJwt",
+        label: "Verify JWT",
+        kind: "select",
+        required: false,
+        options: [
+            Json { id: "true", label: "Yes, require a valid Supabase JWT" },
+            Json { id: "false", label: "No, public (webhooks and the like)" }
+        ],
+        defaultValue: "true"
+    }
+}
+
+export func getCreateConfig(ctx: Json, httpService: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "supabase-project" {
+        orgsRes := fetchOrganizations(ctx, httpService)
+        if !orgsRes.flag("ok") { return orgsRes }
+        orgs := orgsRes.rows("items")
+        firstOrg := orgs.length > 0 ? orgs[0].text("slug") : ""
+        regions := regionOptions(ctx, httpService, firstOrg)
+        var orgOpts: Json[] = []
+        for o in orgs {
+            orgOpts.push(Json { id: o.text("slug"), label: o.text("name"), description: o.text("slug") })
+        }
+        var orgField = Json {
+            key: "organizationSlug",
+            label: "Organization",
+            kind: "select",
+            required: true,
+            options: orgOpts
+        }
+        if firstOrg != "" { orgField = orgField.set("defaultValue", jsonValue(firstOrg)) }
+        var regionField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions
+        }
+        if regions.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Project Name", kind: "text", required: true },
+                    orgField,
+                    regionField,
+                    Json {
+                        key: "dbPassword",
+                        label: "Database Password",
+                        kind: "password",
+                        required: false,
+                        description: "Password for the postgres role. Leave blank to generate one; Infrawrench stores it encrypted so it can build connection strings."
+                    },
+                    Json {
+                        key: "computeSize",
+                        label: "Compute Size",
+                        kind: "select",
+                        required: false,
+                        options: computeSizeOptions(true),
+                        defaultValue: "",
+                        description: "Paid organizations only. Free organizations always get the smallest size."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "supabase-branch" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, false)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json { key: "name", label: "Branch Name", kind: "text", required: true })
+        fields.push(Json {
+            key: "gitBranch",
+            label: "Git Branch",
+            kind: "text",
+            required: false,
+            description: "Git branch to sync migrations from, when the project is linked to GitHub."
+        })
+        fields.push(Json {
+            key: "persistent",
+            label: "Persistent",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "false", label: "No, a preview branch" },
+                Json { id: "true", label: "Yes, keep it (staging)" }
+            ],
+            defaultValue: "false"
+        })
+        fields.push(Json {
+            key: "withData",
+            label: "Data",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "false", label: "Schema only" },
+                Json { id: "true", label: "Copy data from the parent" }
+            ],
+            defaultValue: "false"
+        })
+        fields.push(Json {
+            key: "computeSize",
+            label: "Compute Size",
+            kind: "select",
+            required: false,
+            options: computeSizeOptions(true),
+            defaultValue: ""
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-function" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json {
+            key: "slug",
+            label: "Slug",
+            kind: "text",
+            required: true,
+            placeholder: "hello-world",
+            description: "Letters, digits, - and _; the function is served at /functions/v1/{slug}."
+        })
+        fields.push(Json { key: "name", label: "Display Name", kind: "text", required: false })
+        fields.push(Json {
+            key: "code",
+            label: "Code (index.ts)",
+            kind: "code",
+            codeLanguage: "typescript",
+            required: true,
+            defaultValue: defaultFunctionCode()
+        })
+        fields.push(verifyJwtField())
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-secret" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "STRIPE_SECRET_KEY",
+            description: "Cannot start with SUPABASE_ (reserved for platform secrets)."
+        })
+        fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-api-key" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "secret", label: "Secret (server-side, bypasses RLS)" },
+                Json { id: "publishable", label: "Publishable (browsers and apps)" }
+            ],
+            defaultValue: "secret"
+        })
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "backend" })
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-bucket" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json { key: "name", label: "Bucket Name", kind: "text", required: true })
+        fields.push(Json {
+            key: "public",
+            label: "Access",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "false", label: "Private (signed URLs and RLS)" },
+                Json { id: "true", label: "Public (anyone with the URL)" }
+            ],
+            defaultValue: "false"
+        })
+        fields.push(Json {
+            key: "fileSizeLimit",
+            label: "File Size Limit (bytes)",
+            kind: "number",
+            required: false,
+            description: "Leave empty for the project's upload limit."
+        })
+        fields.push(Json {
+            key: "allowedMimeTypes",
+            label: "Allowed MIME Types",
+            kind: "string-list",
+            required: false,
+            addLabel: "Add MIME type"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-read-replica" {
+        var orgSlug = ""
+        if parentResourceId == "" {
+            projsRes := fetchProjects(ctx, httpService)
+            if !projsRes.flag("ok") { return projsRes }
+            projs := projsRes.rows("items")
+            if projs.length > 0 { orgSlug = projs[0].text("organization_slug") }
+        }
+        if orgSlug == "" {
+            orgsRes := fetchOrganizations(ctx, httpService)
+            if !orgsRes.flag("ok") { return orgsRes }
+            orgs := orgsRes.rows("items")
+            if orgs.length > 0 { orgSlug = orgs[0].text("slug") }
+        }
+        regions := regionOptions(ctx, httpService, orgSlug)
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        var regField = Json {
+            key: "region",
+            label: "Replica Region",
+            kind: "region-picker",
+            required: true,
+            regions,
+            description: "Pro plan or above, and the project must run on Small compute or larger."
+        }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-sso-provider" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json {
+            key: "metadataUrl",
+            label: "IdP Metadata URL",
+            kind: "text",
+            required: false,
+            placeholder: "https://idp.example.com/saml/metadata",
+            description: "Either this or the metadata XML below."
+        })
+        fields.push(Json {
+            key: "metadataXml",
+            label: "IdP Metadata XML",
+            kind: "code",
+            codeLanguage: "xml",
+            required: false
+        })
+        fields.push(Json {
+            key: "domains",
+            label: "Email Domains",
+            kind: "string-list",
+            required: false,
+            addLabel: "Add domain"
+        })
+        fields.push(Json {
+            key: "nameIdFormat",
+            label: "NameID Format",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "", label: "IdP default" },
+                Json { id: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress", label: "Email address" },
+                Json { id: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent", label: "Persistent" },
+                Json { id: "urn:oasis:names:tc:SAML:2.0:nameid-format:transient", label: "Transient" },
+                Json { id: "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified", label: "Unspecified" }
+            ],
+            defaultValue: ""
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-third-party-auth" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json {
+            key: "source",
+            label: "Trust",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "oidc", label: "An OIDC issuer (Clerk, Auth0, Firebase, Cognito, WorkOS…)" },
+                Json { id: "jwks", label: "A JWKS URL" }
+            ],
+            defaultValue: "oidc"
+        })
+        fields.push(Json {
+            key: "url",
+            label: "Issuer or JWKS URL",
+            kind: "text",
+            required: true,
+            placeholder: "https://clerk.example.com"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "supabase-signing-key" {
+        pRes := projectPicker(ctx, httpService, parentResourceId, true)
+        if !pRes.flag("ok") { return pRes }
+        var fields: Json[] = []
+        for f in pRes.rows("fields") { fields.push(f) }
+        fields.push(Json {
+            key: "algorithm",
+            label: "Algorithm",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "ES256", label: "ES256 (ECC P-256, recommended)" },
+                Json { id: "RS256", label: "RS256 (RSA 2048)" },
+                Json { id: "EdDSA", label: "EdDSA (Ed25519)" },
+                Json { id: "HS256", label: "HS256 (shared secret)" }
+            ],
+            defaultValue: "ES256"
+        })
+        fields.push(Json {
+            key: "status",
+            label: "Start As",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "standby", label: "Standby (publish now, sign later)" },
+                Json { id: "in_use", label: "In use (start signing immediately)" }
+            ],
+            defaultValue: "standby"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    return Json { ok: false, error: "Supabase plugin: no create form for \"" + typeId + "\"." }
+}

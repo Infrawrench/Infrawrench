@@ -1,0 +1,72 @@
+import { join, toUpper } from "std/str"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { min, max } from "std/math"
+import { includes } from "std/collections"
+import { railwayGql } from "./api"
+import { qBuildLogs, qDeploymentLogs, qHttpLogs } from "./queries"
+
+export func logStreams() string[] {
+    return ["Deploy logs", "Build logs", "HTTP logs"]
+}
+
+export func formatLog(l: Json) string {
+    sev := toUpper(l.text("severity"))
+    var prefixParts: string[] = []
+    if l.text("timestamp") != "" { prefixParts.push(l.text("timestamp")) }
+    if sev != "" { prefixParts.push(sev) }
+    return join(prefixParts, " ") + " " + l.text("message")
+}
+
+export func formatHttpLog(l: Json) string {
+    var parts: string[] = []
+    if l.text("timestamp") != "" { parts.push(l.text("timestamp")) }
+    if l.text("method") != "" { parts.push(l.text("method")) }
+    if l.text("path") != "" { parts.push(l.text("path")) }
+    if l.get("httpStatus").kind() == "number" { parts.push("" + l.num("httpStatus")) }
+    if l.get("totalDuration").kind() == "number" { parts.push("" + l.num("totalDuration") + "ms") }
+    if l.text("srcIp") != "" { parts.push(l.text("srcIp")) }
+    if l.text("edgeRegion") != "" { parts.push("[" + l.text("edgeRegion") + "]") }
+    return join(parts, " ")
+}
+
+export func fetchRailwayLogs(
+    ctx: Json,
+    httpService: HttpHostServices,
+    deploymentId: string,
+    tailLines: number,
+    stream: string
+) Json {
+    streams := logStreams()
+    active := includes(streams, stream) ? stream : streams[0]
+    limit := min(1000, max(1, tailLines > 0 ? tailLines : 200))
+
+    var lines: string[] = []
+    if active == "HTTP logs" {
+        res := railwayGql(ctx, httpService, qHttpLogs(), Json { id: deploymentId, limit })
+        if !res.flag("ok") { return res }
+        for item in res.get("data").rows("httpLogs") {
+            lines.push(formatHttpLog(item) + "\n")
+        }
+    } else if active == "Build logs" {
+        res := railwayGql(ctx, httpService, qBuildLogs(), Json { id: deploymentId, limit })
+        if !res.flag("ok") { return res }
+        for item in res.get("data").rows("buildLogs") {
+            lines.push(formatLog(item) + "\n")
+        }
+    } else {
+        res := railwayGql(ctx, httpService, qDeploymentLogs(), Json { id: deploymentId, limit })
+        if !res.flag("ok") { return res }
+        for item in res.get("data").rows("deploymentLogs") {
+            lines.push(formatLog(item) + "\n")
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            text: join(lines, ""),
+            containers: streams,
+            activeContainer: active
+        }
+    }
+}

@@ -1,0 +1,689 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, toLower } from "std/str"
+import { floor, round, finite } from "std/math"
+import { isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { formatBytes, joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { webBase } from "./api"
+import { bare, deploymentStatus, restrictionKindLabel, stateWord } from "./mappers"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func detailKeyPipelines() string { return "__pipelines__" }
+export func detailKeySteps() string { return "__steps__" }
+export func detailKeyDeployments() string { return "__deployments__" }
+export func detailKeyExecutions() string { return "__executions__" }
+
+func valText(v: Json) string {
+    if !v.present() { return "" }
+    if v.kind() == "boolean" { return v.asBool() ? "Yes" : "No" }
+    return v.asText()
+}
+
+func parseJsonArray(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" { return parsed.list() }
+    return []
+}
+
+export func duration(secs: Json) string {
+    if secs.kind() != "number" { return "" }
+    n := secs.asNum()
+    if !finite(n) { return "" }
+    s := round(n)
+    h := floor(s / 3600)
+    m := floor((s % 3600) / 60)
+    rest := s % 60
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + rest + "s" }
+    return "" + rest + "s"
+}
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    text := valText(val)
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvNode(rawItems: Json[]) Json {
+    var items: Json[] = []
+    for item in rawItems {
+        if item.present() && item.kind() == "object" {
+            items.push(item)
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func actionNode(label: string, actionId: string, successMessage: string, confirmMsg: string, destructive: bool, variant: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [
+        Json {
+            kind: "action",
+            label: "Open in Bitbucket",
+            action: Json { "type": "open-url", url }
+        }
+    ]
+}
+
+// Pipeline, step, deployment and runner words as a status dot.
+export func runStatus(word: string) string {
+    u := toUpper(word)
+    if u == "SUCCESSFUL" || u == "ONLINE" || u == "ENABLED" || u == "COMPLETED" {
+        return "healthy"
+    }
+    if u == "PENDING" || u == "IN_PROGRESS" || u == "RUNNING" || u == "READY" {
+        return "provisioning"
+    }
+    if u == "PAUSED" || u == "STOPPED" || u == "NOT_RUN" || u == "EXPIRED" ||
+        u == "UNDEPLOYED" || u == "DISABLED" || u == "UNREGISTERED" {
+        return "info"
+    }
+    if u == "OFFLINE" || u == "UNHEALTHY" {
+        return "degraded"
+    }
+    if u == "FAILED" || u == "ERROR" {
+        return "error"
+    }
+    return "unknown"
+}
+
+func simpleDetail(r: Json, subtitle: string, items: Json[], extra: Json[], status: string, statusLabel: string, headerActions: Json[], extraSections: Json[]) Json {
+    var mainChildren: Json[] = [kvNode(items)]
+    for ex in extra { mainChildren.push(ex) }
+    var sections: Json[] = [sectionNode(subtitle, mainChildren)]
+    for sec in extraSections { sections.push(sec) }
+
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json {
+            kind: "status-dot",
+            status: status != "" ? status : "healthy",
+            label: statusLabel != "" ? statusLabel : subtitle
+        },
+        sections
+    }
+    if headerActions.length > 0 {
+        out = out.set("headerActions", jsonValue(headerActions))
+    }
+    return out
+}
+
+func runCells(p: Json) Json {
+    target := p.get("target")
+    ref := target.kind() == "object" ? (target.text("ref_name") != "" ? target.text("ref_name") : target.text("source")) : ""
+    trigger := p.get("trigger")
+    return Json {
+        n: p.get("build_number").present() ? p.get("build_number").asText() : "",
+        ref,
+        result: stateWord(p.get("state")),
+        trigger: trigger.kind() == "object" ? trigger.text("name") : "",
+        minutes: duration(p.get("build_seconds_used")),
+        created: p.text("created_on")
+    }
+}
+
+func runTable(rows: Json[]) Json {
+    var tableRows: Json[] = []
+    for cells in rows {
+        tableRows.push(Json { cells })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "n", label: "#" },
+            Json { key: "ref", label: "Ref", width: "wide" },
+            Json { key: "result", label: "Result" },
+            Json { key: "trigger", label: "Trigger" },
+            Json { key: "minutes", label: "Build time" },
+            Json { key: "created", label: "Started" }
+        ],
+        rows: tableRows
+    }
+}
+
+func pipelineTable(pipelines: Json[]) Json {
+    var rows: Json[] = []
+    for p in pipelines { rows.push(runCells(p)) }
+    return runTable(rows)
+}
+
+func scheduleRunTable(runs: Json[]) Json {
+    var rows: Json[] = []
+    for e in runs {
+        hasPipeline := e.get("pipeline").kind() == "object"
+        cells := runCells(hasPipeline ? e.get("pipeline") : e)
+        errObj := e.get("error")
+        if !hasPipeline && errObj.kind() == "object" {
+            errText := errObj.text("message") != "" ? errObj.text("message") : (errObj.text("key") != "" ? errObj.text("key") : "error")
+            rows.push(cells.set("result", jsonValue("Did not start: " + errText)))
+        } else {
+            rows.push(cells)
+        }
+    }
+    return runTable(rows)
+}
+
+func renderRepository(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    pipelines := parseJsonArray(outs.text(detailKeyPipelines()))
+    hasLatest := pipelines.length > 0
+    latestWord := hasLatest ? stateWord(pipelines[0].get("state")) : ""
+    hasEnabled := f.get("pipelinesEnabled").kind() == "boolean"
+    enabled := hasEnabled && f.flag("pipelinesEnabled")
+
+    statusObj := hasLatest ? Json {
+        kind: "status-dot",
+        status: runStatus(latestWord),
+        label: "Latest pipeline " + toLower(latestWord)
+    } : Json {
+        kind: "status-dot",
+        status: "healthy",
+        label: f.get("private").kind() == "boolean" && !f.flag("private") ? "Public" : "Private"
+    }
+
+    sizeStr := f.get("sizeBytes").kind() == "number" ? formatBytes(f.num("sizeBytes")) : ""
+    var sections: Json[] = [
+        sectionNode("Repository", [
+            kvNode([
+                kvItem("Full name", f.get("fullName"), true),
+                kvItem("Project", f.get("project"), false),
+                kvItem("Main branch", f.get("mainBranch"), false),
+                kvItem("Language", f.get("language"), false),
+                kvItem("Size", jsonValue(sizeStr), false),
+                kvItem("Private", f.get("private"), false),
+                kvItem("Fork policy", f.get("forkPolicy"), false),
+                kvItem("Pipelines enabled", f.get("pipelinesEnabled"), false),
+                kvItem("Description", f.get("description"), false),
+                kvItem("Updated", f.get("updatedAt"), false)
+            ])
+        ]),
+        sectionNode("Clone", [
+            kvNode([
+                kvItem("HTTPS", outs.get("httpsCloneUrl"), true),
+                kvItem("SSH", outs.get("sshCloneUrl"), true)
+            ])
+        ])
+    ]
+    if pipelines.length > 0 {
+        sections.push(sectionNode("Recent pipelines", [pipelineTable(pipelines)]))
+    }
+
+    var actions = openInActions(outs.text("webUrl"))
+    if hasEnabled {
+        if enabled {
+            actions.push(actionNode(
+                "Disable Pipelines",
+                "disable-pipelines",
+                "Pipelines disabled.",
+                "Turn Pipelines off for this repository? Pushes stop starting builds.",
+                false,
+                "ghost"
+            ))
+        } else {
+            actions.push(actionNode("Enable Pipelines", "enable-pipelines", "Pipelines enabled.", "", false, ""))
+        }
+    }
+    actions.push(actionNode(
+        "Clear caches",
+        "clear-caches",
+        "Pipeline caches deleted.",
+        "Delete every Pipelines cache in this repository? The next builds rebuild them.",
+        true,
+        "ghost"
+    ))
+
+    var subParts: string[] = ["Repository"]
+    if f.text("language") != "" { subParts.push(f.text("language")) }
+
+    schema := Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(subParts),
+        status: statusObj,
+        sections,
+        headerActions: actions
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), defaultMetricsWindowMs())
+}
+
+func renderPipeline(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    steps := parseJsonArray(outs.text(detailKeySteps()))
+    result := f.text("result")
+    running := result == "PENDING" || result == "IN_PROGRESS" || result == "RUNNING" ||
+        result == "PAUSED" || f.text("state") == "IN_PROGRESS"
+
+    var sections: Json[] = [
+        sectionNode("Pipeline", [
+            kvNode([
+                kvItem("Repository", f.get("repository"), true),
+                kvItem("Result", jsonValue(result), false),
+                kvItem("Ref", f.get("refName"), false),
+                kvItem("Ref type", f.get("refType"), false),
+                kvItem("Commit", f.get("commit"), true),
+                kvItem("Pipeline", f.get("selector"), false),
+                kvItem("Trigger", f.get("trigger"), false),
+                kvItem("Started by", f.get("creator"), false),
+                kvItem("Build time", jsonValue(duration(f.get("buildSeconds"))), false),
+                kvItem("Duration", jsonValue(duration(f.get("durationSecs"))), false),
+                kvItem("Created", f.get("createdAt"), false),
+                kvItem("Completed", f.get("completedAt"), false)
+            ]),
+            mutedNode("Build time is what counts against the workspace's build minutes.")
+        ])
+    ]
+
+    if steps.length > 0 {
+        var stepRows: Json[] = []
+        for s in steps {
+            img := s.get("image")
+            var durVal = s.get("duration_in_seconds")
+            if durVal.kind() != "number" && s.text("started_on") != "" && s.text("completed_on") != "" {
+                a := isoMillis(s.text("started_on"))
+                b := isoMillis(s.text("completed_on"))
+                if finite(a) && finite(b) {
+                    durVal = jsonValue((b - a) / 1000)
+                }
+            }
+            stepRows.push(Json {
+                cells: Json {
+                    name: s.text("name"),
+                    result: stateWord(s.get("state")),
+                    image: img.kind() == "object" ? img.text("name") : "",
+                    duration: duration(durVal)
+                }
+            })
+        }
+        sections.push(sectionNode("Steps", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Step", width: "wide" },
+                    Json { key: "result", label: "Result" },
+                    Json { key: "image", label: "Image" },
+                    Json { key: "duration", label: "Duration" }
+                ],
+                rows: stepRows
+            }
+        ]))
+    }
+
+    var actions = openInActions(outs.text("webUrl"))
+    if running {
+        actions.push(actionNode("Stop", "stop", "Pipeline stopping.", "Stop this pipeline?", false, ""))
+    }
+
+    var subParts: string[] = ["Pipeline"]
+    if f.text("refName") != "" { subParts.push(f.text("refName")) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(subParts),
+        status: Json {
+            kind: "status-dot",
+            status: runStatus(result),
+            label: result != "" ? toLower(result) : "Pipeline"
+        },
+        sections,
+        logs: Json { defaultTailLines: 500 },
+        headerActions: actions
+    }
+}
+
+func renderEnvironment(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    deployments := parseJsonArray(outs.text(detailKeyDeployments()))
+    last := f.text("lastDeploymentStatus")
+    isLocked := f.get("locked").kind() == "boolean" && f.flag("locked")
+
+    var extraSections: Json[] = []
+    if deployments.length > 0 {
+        var depRows: Json[] = []
+        for d in deployments {
+            rel := d.get("release")
+            st := d.get("state")
+            dep := st.kind() == "object" ? st.get("deployer") : jsonValue(null)
+            at := st.kind() == "object" ? (st.text("completion_date") != "" ? st.text("completion_date") : st.text("start_date")) : ""
+            depRows.push(Json {
+                cells: Json {
+                    release: rel.kind() == "object" ? rel.text("name") : "",
+                    status: deploymentStatus(d),
+                    by: dep.kind() == "object" ? dep.text("display_name") : "",
+                    at
+                }
+            })
+        }
+        extraSections.push(sectionNode("Recent deployments", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "release", label: "Release", width: "wide" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "by", label: "By" },
+                    Json { key: "at", label: "When" }
+                ],
+                rows: depRows
+            }
+        ]))
+    }
+
+    schema := simpleDetail(
+        r,
+        "Deployment Environment",
+        [
+            kvItem("Type", f.get("environmentType"), false),
+            kvItem("Admins only", f.get("adminOnly"), false),
+            kvItem("Locked", f.get("locked"), false),
+            kvItem("Hidden", f.get("hidden"), false),
+            kvItem("Last deployment", jsonValue(last), false),
+            kvItem("Last deployed", f.get("lastDeployedAt"), false),
+            kvItem("Last deployed by", f.get("lastDeployedBy"), false),
+            kvItem("Last release", f.get("lastRelease"), false),
+            kvItem("Repository", f.get("repository"), true)
+        ],
+        [],
+        last != "" ? runStatus(last) : "info",
+        isLocked ? "Deploying" : (last != "" ? toLower(last) : "No deployments"),
+        [],
+        extraSections
+    )
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), defaultMetricsWindowMs())
+}
+
+export func renderBitbucketDetail(r: Json, workspace: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    typeId := r.text("resourceTypeId")
+    repoName := f.text("repository")
+
+    if typeId == "workspace" {
+        membersStr := f.get("members").kind() == "number" ? numberText(f.num("members"), "en-US", "", 0, 0) : ""
+        return simpleDetail(
+            r,
+            "Workspace",
+            [
+                kvItem("Slug", f.get("slug"), true),
+                kvItem("Private", f.get("private"), false),
+                kvItem("Forking", f.get("forkingMode"), false),
+                kvItem("Members", jsonValue(membersStr), false),
+                kvItem("UUID", outs.get("uuid"), true),
+                kvItem("Created", f.get("createdAt"), false)
+            ],
+            [mutedNode("Bitbucket has no billing API: check build minutes and plan under Workspace settings, Plan details.")],
+            "healthy",
+            "Workspace",
+            openInActions(outs.text("webUrl")),
+            []
+        )
+    }
+
+    if typeId == "project" {
+        return simpleDetail(
+            r,
+            "Project",
+            [
+                kvItem("Key", f.get("key"), true),
+                kvItem("Description", f.get("description"), false),
+                kvItem("Private", f.get("private"), false),
+                kvItem("Has public repositories", f.get("publicRepos"), false),
+                kvItem("Updated", f.get("updatedAt"), false)
+            ],
+            [],
+            "healthy",
+            "Project",
+            openInActions(outs.text("webUrl")),
+            []
+        )
+    }
+
+    if typeId == "repository" { return renderRepository(r, resourceTypes) }
+    if typeId == "pipeline" { return renderPipeline(r) }
+    if typeId == "environment" { return renderEnvironment(r, resourceTypes) }
+
+    if typeId == "repository-variable" || typeId == "workspace-variable" || typeId == "deployment-variable" {
+        subtitle := typeId == "workspace-variable" ? "Workspace Variable" :
+            (typeId == "deployment-variable" ? "Deployment Variable" : "Repository Variable")
+        secured := f.get("secured").kind() == "boolean" && f.flag("secured")
+        note := secured ?
+            "Secured: Bitbucket never returns the value. Type a new value under Edit to change it." :
+            "The value is never stored in Infrawrench. Edit replaces it, or keeps it when left empty."
+        return simpleDetail(
+            r,
+            subtitle,
+            [
+                kvItem("Name", f.get("key"), true),
+                kvItem("Secured", f.get("secured"), false),
+                kvItem("Environment", f.get("environment"), false),
+                kvItem("Repository", f.get("repository"), true)
+            ],
+            [mutedNode(note)],
+            secured ? "healthy" : "degraded",
+            secured ? "Secured" : "Visible",
+            [],
+            []
+        )
+    }
+
+    if typeId == "branch-restriction" {
+        repoUrl := repoName != "" ? webBase() + "/" + workspace + "/" + repoName + "/admin/branch-restrictions" : ""
+        return simpleDetail(
+            r,
+            "Branch Restriction",
+            [
+                kvItem("Rule", jsonValue(restrictionKindLabel(f.text("kind"))), false),
+                kvItem("Applies to", f.get("pattern"), false),
+                kvItem("Required count", f.get("value"), false),
+                kvItem("Exempt users", f.get("users"), false),
+                kvItem("Exempt groups", f.get("groups"), false),
+                kvItem("Repository", f.get("repository"), true)
+            ],
+            [mutedNode("Exempt users and groups are kept when you edit; manage them in Bitbucket's branch permissions.")],
+            "healthy",
+            "Branch Restriction",
+            openInActions(repoUrl),
+            []
+        )
+    }
+
+    if typeId == "repository-webhook" || typeId == "workspace-webhook" {
+        active := !(f.get("active").kind() == "boolean" && !f.flag("active"))
+        subtitle := typeId == "workspace-webhook" ? "Workspace Webhook" : "Repository Webhook"
+        toggleAction := active ?
+            actionNode("Deactivate", "deactivate", "Webhook deactivated.", "", false, "ghost") :
+            actionNode("Activate", "activate", "Webhook activated.", "", false, "")
+        return simpleDetail(
+            r,
+            subtitle,
+            [
+                kvItem("URL", f.get("url"), true),
+                kvItem("Description", f.get("description"), false),
+                kvItem("Events", f.get("events"), false),
+                kvItem("Active", f.get("active"), false),
+                kvItem("Secret set", f.get("secretSet"), false),
+                kvItem("Created", f.get("createdAt"), false)
+            ],
+            [],
+            active ? "healthy" : "info",
+            active ? "Active" : "Inactive",
+            [toggleAction],
+            []
+        )
+    }
+
+    if typeId == "deploy-key" || typeId == "project-deploy-key" {
+        subtitle := typeId == "project-deploy-key" ? "Project Deploy Key" : "Deploy Key"
+        lastUsed := f.get("lastUsedAt").present() && f.text("lastUsedAt") != "" ? f.get("lastUsedAt") : jsonValue("Never")
+        return simpleDetail(
+            r,
+            subtitle,
+            [
+                kvItem("Label", f.get("label"), false),
+                kvItem("Key type", f.get("keyType"), false),
+                kvItem("Comment", f.get("comment"), false),
+                kvItem("Last used", lastUsed, false),
+                kvItem("Added", f.get("createdAt"), false),
+                kvItem("Repository", f.get("repository"), true),
+                kvItem("Project", f.get("project"), true)
+            ],
+            [],
+            "healthy",
+            "Read-only",
+            [],
+            []
+        )
+    }
+
+    if typeId == "runner" {
+        status := f.text("status")
+        ver := f.text("version")
+        latestVer := f.text("latestVersion")
+        outdated := ver != "" && latestVer != "" && ver != latestVer
+        note := "Start a runner with the OAuth client ID and secret outputs (kept only for runners created from Infrawrench), the workspace UUID and this runner's UUID " + bare(outs.text("runnerUuid")) + "." + (outdated ? " A newer runner version is available." : "")
+        toggleAction := status == "DISABLED" ?
+            actionNode("Enable", "enable", "Runner enabled.", "", false, "") :
+            actionNode("Disable", "disable", "Runner disabled.", "Disable this runner? It stops taking steps.", false, "ghost")
+        return simpleDetail(
+            r,
+            "Runner",
+            [
+                kvItem("Status", jsonValue(status), false),
+                kvItem("Registered to", f.get("scope"), false),
+                kvItem("Labels", f.get("labels"), false),
+                kvItem("Version", f.get("version"), false),
+                kvItem("Latest version", f.get("latestVersion"), false),
+                kvItem("Cordoned", f.get("cordoned"), false),
+                kvItem("Last seen", f.get("stateUpdatedAt"), false),
+                kvItem("UUID", outs.get("runnerUuid"), true)
+            ],
+            [mutedNode(note)],
+            runStatus(status),
+            status != "" ? toLower(status) : "Runner",
+            [toggleAction],
+            []
+        )
+    }
+
+    if typeId == "pipeline-schedule" {
+        runs := parseJsonArray(outs.text(detailKeyExecutions()))
+        enabled := !(f.get("enabled").kind() == "boolean" && !f.flag("enabled"))
+        toggleAction := enabled ?
+            actionNode("Disable", "disable", "Schedule disabled.", "", false, "ghost") :
+            actionNode("Enable", "enable", "Schedule enabled.", "", false, "")
+        var extraSections: Json[] = []
+        if runs.length > 0 {
+            extraSections.push(sectionNode("Recent runs", [scheduleRunTable(runs)]))
+        }
+        return simpleDetail(
+            r,
+            "Pipeline Schedule",
+            [
+                kvItem("Cron (UTC)", f.get("cron"), true),
+                kvItem("Branch", f.get("refName"), false),
+                kvItem("Pipeline", f.get("selector"), false),
+                kvItem("Enabled", f.get("enabled"), false),
+                kvItem("Repository", f.get("repository"), true),
+                kvItem("Updated", f.get("updatedAt"), false)
+            ],
+            [],
+            enabled ? "healthy" : "info",
+            enabled ? "Enabled" : "Disabled",
+            [toggleAction],
+            extraSections
+        )
+    }
+
+    if typeId == "pipeline-cache" {
+        sizeStr := f.get("sizeBytes").kind() == "number" ? formatBytes(f.num("sizeBytes")) : ""
+        return simpleDetail(
+            r,
+            "Pipeline Cache",
+            [
+                kvItem("Name", f.get("name"), false),
+                kvItem("Path", f.get("path"), true),
+                kvItem("Size", jsonValue(sizeStr), false),
+                kvItem("Repository", f.get("repository"), true),
+                kvItem("Created", f.get("createdAt"), false)
+            ],
+            [],
+            "healthy",
+            "Pipeline Cache",
+            [],
+            []
+        )
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        sections: [sectionNode("Details", [mutedNode("No details.")])]
+    }
+}
+
+export func renderBitbucketSidebar(r: Json) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    if typeId == "pipeline" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: runStatus(f.text("result")) }
+        }
+    }
+    if typeId == "runner" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: runStatus(f.text("status")) }
+        }
+    }
+    if typeId == "environment" {
+        last := f.text("lastDeploymentStatus")
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: last != "" ? runStatus(last) : "info" }
+        }
+    }
+    if typeId == "pipeline-schedule" {
+        disabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: disabled ? "info" : "healthy" }
+        }
+    }
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName")
+    }
+}

@@ -1,0 +1,75 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+import {
+    rtCluster,
+    rtAppService,
+    rtBucket,
+    rtScope,
+    rtCollection,
+    rtCredential,
+    rtBackup,
+    rtReplication
+} from "./catalog"
+
+func statusPageUrl() string { return "https://status.couchbase.com" }
+
+func dataTypes() string[] {
+    return [
+        rtCluster(),
+        rtBucket(),
+        rtScope(),
+        rtCollection(),
+        rtCredential(),
+        rtBackup(),
+        rtReplication()
+    ]
+}
+
+export func mapCapellaComponent(name: string) Json {
+    n := trim(name)
+    awsMatches := findMatches("^AWS\\s+ec2-([a-z]{2}-[a-z]+-\\d)$", "i", n).list()
+    if awsMatches.length > 0 {
+        parts := awsMatches[0].list()
+        if parts.length > 1 {
+            return Json { regions: [toLower(parts[1].asText())], services: [n] }
+        }
+    }
+    if n == "Couchbase Capella Operational" {
+        return Json { services: [n], resourceTypes: dataTypes() }
+    }
+    if n == "Couchbase Capella App Services" {
+        return Json { services: [n], resourceTypes: [rtAppService()] }
+    }
+    if n == "Couchbase Capella Management API" || n == "Couchbase Capella UI" {
+        return Json { services: [n], providerWide: true }
+    }
+    if n == "Couchbase Capella Analytics" {
+        return Json { services: [n] }
+    }
+    if n == "Capella Notifications" {
+        return jsonValue(null)
+    }
+    return Json { services: [n], resourceTypes: dataTypes() }
+}
+
+export func parseCapellaStatusFeed(body: string) Json[] {
+    cutoff := now() - 14 * 24 * 60 * 60 * 1000
+    all := parseStatuspageIncidents(body, statusPageUrl(), (name: string) => mapCapellaComponent(name))
+    var out: Json[] = []
+    for inc in all {
+        resolved := inc.text("resolvedAt")
+        if resolved == "" {
+            out.push(inc)
+        } else {
+            ms := isoMillis(resolved)
+            if finite(ms) && ms >= cutoff {
+                out.push(inc)
+            }
+        }
+    }
+    return out
+}

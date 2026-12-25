@@ -1,0 +1,320 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, join, toLower } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { finite } from "std/math"
+import { Dict, includes } from "std/collections"
+import { devinAppBase } from "./api"
+import { roundMoney, roundDigits } from "./pricing"
+
+export func devinPluginId() string {
+    return "devin"
+}
+
+export func pullRequestsKey() string {
+    return "__pullRequests__"
+}
+
+export func summaryKey() string {
+    return "__summary__"
+}
+
+export func isActiveSessionStatus(status: string) bool {
+    return includes(["new", "claimed", "running", "suspended", "resuming"], status)
+}
+
+export func scopedId(orgId: string, id: string) string {
+    return orgId + "/" + id
+}
+
+export func parseScopedId(extId: string) Json {
+    slash := indexOf(extId, "/")
+    if slash <= 0 {
+        return Json {
+            ok: false,
+            orgId: "",
+            id: "",
+            error: "Devin plugin: malformed id \"" + extId + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        orgId: substring(extId, 0, slash),
+        id: substring(extId, slash + 1, len(extId)),
+        error: ""
+    }
+}
+
+export func isoTime(val: Json) string {
+    if val.kind() != "number" { return "" }
+    secs := val.asNum()
+    if !finite(secs) || secs <= 0 { return "" }
+    return isoFromMillis(secs * 1000)
+}
+
+export func orgLabel(org: Json) string {
+    name := org.text("name")
+    return name != "" ? name : org.text("org_id")
+}
+
+export func userLabel(user: Json, fallbackId: string) string {
+    if user.kind() == "object" {
+        if user.text("name") != "" { return user.text("name") }
+        if user.text("email") != "" { return user.text("email") }
+        if user.text("user_id") != "" { return user.text("user_id") }
+    }
+    return fallbackId
+}
+
+func makeDevinInstance(accountId: string, typeId: string, extId: string, displayName: string, rawFields: Json, rawOutputs: Json) Json {
+    nowIso := isoFromMillis(now())
+    var cleanFields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            v := rawFields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            cleanFields = cleanFields.set(k, v)
+        }
+    }
+    var cleanOutputs = Json {}
+    if rawOutputs.kind() == "object" {
+        for k in rawOutputs.keys() {
+            v := rawOutputs.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                cleanOutputs = cleanOutputs.set(k, v)
+            }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: devinPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : extId,
+        fields: cleanFields,
+        resolvedOutputs: cleanOutputs,
+        secretStates: [],
+        externalId: extId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapOrganization(accountId: string, org: Json, month: Json) Json {
+    label := orgLabel(org)
+    orgId := org.text("org_id")
+    var fields = Json {
+        name: label,
+        orgId
+    }
+    if org.get("max_session_acu_limit").kind() == "number" {
+        fields = fields.set("sessionAcuLimit", org.get("max_session_acu_limit"))
+    }
+    if org.get("max_cycle_acu_limit").kind() == "number" {
+        fields = fields.set("cycleAcuLimit", org.get("max_cycle_acu_limit"))
+    }
+    if month.kind() == "object" {
+        fields = fields.set("monthAcus", jsonValue(roundDigits(month.num("acus"), 2)))
+        fields = fields.set("monthCost", jsonValue(roundDigits(month.num("cost"), 2)))
+    }
+    return makeDevinInstance(accountId, "organization", orgId, label, fields, Json { orgId })
+}
+
+export func mapSession(accountId: string, org: Json, s: Json, acuPrice: number, usersById: Dict<Json>, playbooksById: Dict<Json>) Json {
+    orgId := org.text("org_id")
+    sessionId := s.text("session_id")
+    prs := s.rows("pull_requests")
+    var mergedCount = 0
+    var prSummary: Json[] = []
+    for pr in prs {
+        st := pr.text("pr_state")
+        if toLower(st) == "merged" {
+            mergedCount = mergedCount + 1
+        }
+        prSummary.push(Json { url: pr.text("pr_url"), state: st })
+    }
+
+    var tagTexts: string[] = []
+    for t in s.rows("tags") {
+        if t.asText() != "" { tagTexts.push(t.asText()) }
+    }
+
+    userId := s.text("user_id")
+    serviceUserId := s.text("service_user_id")
+    var startedBy = ""
+    if userId != "" {
+        u := usersById.getOr(userId, jsonValue(null))
+        startedBy = userLabel(u, userId)
+    } else if serviceUserId != "" {
+        startedBy = "Service user " + serviceUserId
+    }
+
+    playbookId := s.text("playbook_id")
+    var playbookName = playbookId
+    if playbookId != "" {
+        pb := playbooksById.getOr(playbookId, jsonValue(null))
+        if pb.kind() == "object" && pb.text("title") != "" {
+            playbookName = pb.text("title")
+        }
+    }
+
+    var fields = Json {
+        title: s.text("title"),
+        tags: join(tagTexts, ", "),
+        status: s.text("status"),
+        statusDetail: s.text("status_detail"),
+        user: startedBy,
+        userId,
+        serviceUserId,
+        playbookId,
+        playbook: playbookName,
+        origin: s.text("origin"),
+        category: s.text("category"),
+        mode: s.text("devin_mode"),
+        pullRequests: prs.length,
+        pullRequestsMerged: mergedCount,
+        archived: s.flag("is_archived"),
+        createdAt: isoTime(s.get("created_at")),
+        updatedAt: isoTime(s.get("updated_at")),
+        sessionId,
+        orgName: orgLabel(org),
+        orgId
+    }
+    if s.get("acus_consumed").kind() == "number" {
+        acus := s.num("acus_consumed")
+        fields = fields.set("acus", jsonValue(roundDigits(acus, 2)))
+        fields = fields.set("estimatedCost", jsonValue(roundDigits(roundMoney(acus * acuPrice), 2)))
+    }
+
+    url := s.text("url") != "" ? s.text("url") : devinAppBase() + "/sessions/" + sessionId
+    var outputs = Json {
+        sessionId,
+        url
+    }
+    if prSummary.length > 0 {
+        outputs = outputs.set(pullRequestsKey(), jsonValue(jsonValue(prSummary).encode()))
+    }
+    title := s.text("title")
+    return makeDevinInstance(accountId, "session", scopedId(orgId, sessionId), title != "" ? title : sessionId, fields, outputs)
+}
+
+export func mapPlaybook(accountId: string, org: Json, p: Json) Json {
+    orgId := org.text("org_id")
+    playbookId := p.text("playbook_id")
+    schemaVal := p.get("structured_output_schema")
+    schemaText := schemaVal.present() && schemaVal.kind() != "null" ? schemaVal.encode() : ""
+    fields := Json {
+        title: p.text("title"),
+        "macro": p.text("macro"),
+        body: p.text("body"),
+        structuredOutputSchema: schemaText,
+        accessType: p.text("access_type"),
+        updatedAt: isoTime(p.get("updated_at")),
+        playbookId,
+        orgName: orgLabel(org),
+        orgId
+    }
+    title := p.text("title")
+    return makeDevinInstance(accountId, "playbook", scopedId(orgId, playbookId), title != "" ? title : playbookId, fields, Json { playbookId })
+}
+
+export func mapNote(accountId: string, org: Json, n: Json) Json {
+    orgId := org.text("org_id")
+    noteId := n.text("note_id")
+    enabled := n.get("is_enabled").kind() == "boolean" ? n.flag("is_enabled") : true
+    fields := Json {
+        name: n.text("name"),
+        trigger: n.text("trigger"),
+        body: n.text("body"),
+        enabled,
+        pinnedRepo: n.text("pinned_repo"),
+        folder: n.text("folder_path"),
+        accessType: n.text("access_type"),
+        updatedAt: isoTime(n.get("updated_at")),
+        noteId,
+        orgName: orgLabel(org),
+        orgId
+    }
+    name := n.text("name")
+    return makeDevinInstance(accountId, "knowledge-note", scopedId(orgId, noteId), name != "" ? name : noteId, fields, Json { noteId })
+}
+
+export func mapSecret(accountId: string, org: Json, s: Json) Json {
+    orgId := org.text("org_id")
+    secretId := s.text("secret_id")
+    keyName := s.text("key") != "" ? s.text("key") : secretId
+    fields := Json {
+        key: keyName,
+        secretType: s.text("secret_type"),
+        note: s.text("note"),
+        sensitive: s.flag("is_sensitive"),
+        accessType: s.text("access_type"),
+        createdBy: s.text("created_by"),
+        createdAt: isoTime(s.get("created_at")),
+        updatedAt: isoTime(s.get("updated_at")),
+        secretId,
+        orgName: orgLabel(org),
+        orgId
+    }
+    return makeDevinInstance(accountId, "secret", scopedId(orgId, secretId), keyName, fields, Json { secretId })
+}
+
+export func mapMember(accountId: string, org: Json, u: Json, usage: Json) Json {
+    orgId := org.text("org_id")
+    userId := u.text("user_id")
+    var roles: string[] = []
+    for ra in u.rows("role_assignments") {
+        raOrg := ra.text("org_id")
+        if raOrg != "" && raOrg != orgId { continue }
+        roleObj := ra.get("role")
+        roleName := roleObj.kind() == "object" ? roleObj.text("role_name") : ""
+        if roleName != "" && !includes(roles, roleName) {
+            roles.push(roleName)
+        }
+    }
+    var fields = Json {
+        name: u.text("name"),
+        email: u.text("email"),
+        roles: join(roles, ", "),
+        userId,
+        orgName: orgLabel(org),
+        orgId
+    }
+    if usage.kind() == "object" {
+        fields = fields.set("acus30d", jsonValue(roundDigits(usage.num("acus"), 2)))
+        fields = fields.set("cost30d", jsonValue(roundDigits(usage.num("cost"), 2)))
+    }
+    return makeDevinInstance(accountId, "member", scopedId(orgId, userId), userLabel(u, userId), fields, Json {
+        userId,
+        email: u.text("email")
+    })
+}
+
+export func mapAutomation(accountId: string, org: Json, a: Json) Json {
+    orgId := org.text("org_id")
+    automationId := a.text("automation_id")
+    var triggers: string[] = []
+    for t in a.rows("triggers") {
+        ev := t.text("event_type")
+        if ev != "" && !includes(triggers, ev) {
+            triggers.push(ev)
+        }
+    }
+    lastInv := a.get("last_invocation")
+    createdByObj := a.get("created_by")
+    createdBy := createdByObj.kind() == "object" ? (createdByObj.text("name") != "" ? createdByObj.text("name") : createdByObj.text("id")) : ""
+    fields := Json {
+        name: a.text("name"),
+        enabled: a.flag("enabled"),
+        triggers: join(triggers, ", "),
+        lastRunAt: lastInv.kind() == "object" ? isoTime(lastInv.get("fired_at")) : "",
+        lastRunStatus: lastInv.kind() == "object" ? lastInv.text("status") : "",
+        nextRunAt: isoTime(a.get("next_run_at")),
+        createdBy,
+        automationId,
+        orgName: orgLabel(org),
+        orgId
+    }
+    name := a.text("name")
+    return makeDevinInstance(accountId, "automation", scopedId(orgId, automationId), name != "" ? name : automationId, fields, Json { automationId })
+}

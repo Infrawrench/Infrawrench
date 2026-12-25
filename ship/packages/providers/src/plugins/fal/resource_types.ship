@@ -1,0 +1,140 @@
+import { f, o, rt } from "@infrawrench/ship-plugin-base"
+
+export func falModelType() Json {
+    return rt(Json {
+        name: "Model",
+        id: "fal-model",
+        description: "A fal Model API endpoint used by this workspace, with its price, usage and request analytics",
+        fields: [
+            f("endpointId", "Endpoint ID", Json {}),
+            f("displayName", "Name", Json { required: false }),
+            f("category", "Category", Json { showcase: true, required: false }),
+            f("status", "Status", Json { showcase: true, required: false }),
+            f("unitPrice", "Unit Price (USD)", Json { kind: "number", required: false }),
+            f("unit", "Billing Unit", Json { required: false }),
+            f("quantity30d", "Units (30 days)", Json { kind: "number", required: false }),
+            f("cost30d", "Cost (30 days, USD)", Json { kind: "number", required: false }),
+            f("licenseType", "License", Json { required: false }),
+            f("modelUrl", "Model Page", Json { required: false })
+        ],
+        outputs: [
+            o("endpointId", "Endpoint ID", Json {}),
+            o("queueUrl", "Queue URL", Json {})
+        ],
+        supportsMetrics: true,
+        iconKey: "sparkles"
+    })
+}
+
+export func falAppType() Json {
+    return rt(Json {
+        name: "Serverless App",
+        id: "fal-app",
+        description: "A Python app deployed on fal Serverless GPUs, with its queue, revisions, logs and analytics",
+        fields: [
+            f("endpointId", "App ID", Json {}),
+            f("name", "Name", Json { required: false }),
+            f("owner", "Owner", Json { required: false }),
+            f("environment", "Environment", Json { showcase: true, required: false }),
+            f("machineType", "Machine Type", Json { showcase: true, required: false }),
+            f("authMode", "Auth Mode", Json { required: false }),
+            f("keepAlive", "Keep Alive (s)", Json { kind: "number", required: false }),
+            f("minConcurrency", "Min Concurrency", Json { kind: "number", required: false }),
+            f("maxConcurrency", "Max Concurrency", Json { kind: "number", required: false }),
+            f("requestTimeout", "Request Timeout (s)", Json { kind: "number", required: false }),
+            f("startupTimeout", "Startup Timeout (s)", Json { kind: "number", required: false }),
+            f("regions", "Regions", Json { required: false }),
+            f("routes", "Routes", Json { required: false }),
+            f("updatedAt", "Updated", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("endpointId", "App ID", Json {}),
+            o("queueUrl", "Queue URL", Json {})
+        ],
+        supportsMetrics: true,
+        iconKey: "app"
+    })
+}
+
+export func falComputeInstanceType() Json {
+    return rt(Json {
+        name: "Compute Instance",
+        id: "fal-compute-instance",
+        description: "A dedicated fal Compute GPU machine (H100) reachable over SSH",
+        fields: [
+            f("instanceId", "Instance ID", Json {}),
+            f("instanceType", "Instance Type", Json { showcase: true, required: false }),
+            f("region", "Region", Json { showcase: true, required: false }),
+            f("sector", "Sector", Json { required: false }),
+            f("ip", "IP Address", Json { showcase: true, required: false }),
+            f("status", "Status", Json { showcase: true, required: false }),
+            f("creator", "Created By", Json { required: false })
+        ],
+        outputs: [o("ip", "IP Address", Json {})],
+        supportsDelete: true,
+        iconKey: "server"
+    })
+}
+
+export func falApiKeyType() Json {
+    return rt(Json {
+        name: "API Key",
+        id: "fal-api-key",
+        description: "A fal API key; secrets are never returned after creation",
+        fields: [
+            f("keyId", "Key ID", Json {}),
+            f("alias", "Alias", Json { required: false }),
+            f("access", "Access", Json { showcase: true, required: false }),
+            f("permissions", "Permissions", Json { required: false }),
+            f("description", "Description", Json { required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("expiresAt", "Expires", Json { required: false }),
+            f("creator", "Created By", Json { required: false })
+        ],
+        outputs: [o("keyId", "Key ID", Json {})],
+        expiryFields: [
+            Json { fieldKey: "createdAt", from: "created", kind: "api-token", label: "Key due for rotation" },
+            Json { fieldKey: "expiresAt", from: "expiry", kind: "api-token", label: "API key expires" }
+        ],
+        credentialFormats: [
+            Json {
+                id: "replacement-key",
+                label: "Create a replacement key",
+                description: "Creates a new key with the same alias, description and permissions. Switch your apps over, then delete this one.",
+                mediaType: "text",
+                filenameTemplate: "fal-{resource}-replacement.txt"
+            }
+        ],
+        supportsDelete: true,
+        iconKey: "key"
+    })
+}
+
+export func falWorkflowType() Json {
+    return rt(Json {
+        name: "Workflow",
+        id: "fal-workflow",
+        description: "A fal workflow chaining model endpoints",
+        fields: [
+            f("name", "Name", Json {}),
+            f("title", "Title", Json { required: false }),
+            f("owner", "Owner", Json { required: false }),
+            f("description", "Description", Json { required: false }),
+            f("endpoints", "Endpoints", Json { required: false }),
+            f("tags", "Tags", Json { required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false })
+        ],
+        outputs: [o("name", "Workflow", Json {})],
+        iconKey: "workflow"
+    })
+}
+
+export func falResourceTypes() Json[] {
+    return [
+        falModelType(),
+        falAppType(),
+        falComputeInstanceType(),
+        falApiKeyType(),
+        falWorkflowType()
+    ]
+}

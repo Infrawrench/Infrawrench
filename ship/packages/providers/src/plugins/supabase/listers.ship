@@ -1,0 +1,662 @@
+import { jsonValue } from "std/json"
+import { join, substring, len, startsWith, stripPrefix } from "std/str"
+import { includes, unique } from "std/collections"
+import { pathEncode, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { projectUrl, sbGet, supabaseList } from "./api"
+import {
+    makeInstance,
+    toApiKey,
+    toBranch,
+    toBucket,
+    toFunction,
+    toReadReplica,
+    toSigningKey,
+    toSsoProvider,
+    toThirdPartyAuth
+} from "./mappers"
+import { enabledProviders } from "./settings"
+import { listStorageBuckets } from "./storage"
+
+export func isRunning(project: Json) bool {
+    st := project.text("status")
+    return st == "ACTIVE_HEALTHY" || st == "ACTIVE_UNHEALTHY"
+}
+
+export func fetchProjects(ctx: Json, httpService: HttpHostServices) Json {
+    res := sbGet(ctx, httpService, "/v1/projects", Json {})
+    if !res.flag("ok") { return res }
+    return supabaseList(res.get("body"), "/v1/projects", "")
+}
+
+export func fetchProject(ctx: Json, httpService: HttpHostServices, ref: string) Json {
+    res := sbGet(ctx, httpService, "/v1/projects/" + pathEncode(ref), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, project: res.get("body") }
+}
+
+export func fetchOrganizations(ctx: Json, httpService: HttpHostServices) Json {
+    res := sbGet(ctx, httpService, "/v1/organizations", Json {})
+    if !res.flag("ok") { return res }
+    return supabaseList(res.get("body"), "/v1/organizations", "")
+}
+
+export func fetchOrgProjects(ctx: Json, httpService: HttpHostServices, slug: string) Json {
+    var out: Json[] = []
+    limit := 100
+    maxPages := 500
+    path := "/v1/organizations/" + pathEncode(slug) + "/projects"
+    var page = 0
+    for page < maxPages {
+        res := sbGet(ctx, httpService, path, Json {
+            offset: page * limit,
+            limit
+        })
+        if !res.flag("ok") { return res }
+        answer := res.get("body")
+        batchRes := supabaseList(answer, path, "projects")
+        if !batchRes.flag("ok") { return batchRes }
+        batch := batchRes.rows("items")
+        for item in batch { out.push(item) }
+        pag := answer.get("pagination")
+        hasTotal := pag.kind() == "object" && pag.get("count").kind() == "number"
+        total := hasTotal ? pag.num("count") : 0
+        if batch.length < limit || (hasTotal && out.length >= total) {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Supabase", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+export func listOrganizations(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    orgsRes := fetchOrganizations(ctx, httpService)
+    if !orgsRes.flag("ok") { return orgsRes }
+    var out: Json[] = []
+    for org in orgsRes.rows("items") {
+        slug := org.text("slug")
+        name := org.text("name")
+        detailRes := sbGet(ctx, httpService, "/v1/organizations/" + pathEncode(slug), Json {})
+        membersRes := sbGet(ctx, httpService, "/v1/organizations/" + pathEncode(slug) + "/members", Json {})
+        projectsRes := fetchOrgProjects(ctx, httpService, slug)
+        if !projectsRes.flag("ok") && projectsRes.flag("incompleteList") {
+            return projectsRes
+        }
+        plan := detailRes.flag("ok") && detailRes.get("body").kind() == "object" ? detailRes.get("body").text("plan") : ""
+        var fields = Json {
+            name,
+            slug,
+            plan
+        }
+        if membersRes.flag("ok") && membersRes.get("body").kind() == "array" {
+            members := membersRes.get("body").list()
+            var withoutMfa = 0
+            for m in members {
+                if !m.flag("mfa_enabled") { withoutMfa = withoutMfa + 1 }
+            }
+            fields = fields.set("memberCount", jsonValue(members.length))
+            fields = fields.set("membersWithoutMfa", jsonValue(withoutMfa))
+        }
+        if projectsRes.flag("ok") {
+            var count = 0
+            for p in projectsRes.rows("items") {
+                if !p.flag("is_branch") { count = count + 1 }
+            }
+            fields = fields.set("projectCount", jsonValue(count))
+        }
+        out.push(makeInstance(accountId, "supabase-organization", slug, name, fields, "", "", ""))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func fetchOrgProjectIndex(ctx: Json, httpService: HttpHostServices, slugs: string[]) Json {
+    var index = Json {}
+    for slug in unique(slugs) {
+        if slug == "" { continue }
+        res := fetchOrgProjects(ctx, httpService, slug)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if !res.flag("incompleteList") && (st == 403 || st == 404) {
+                continue
+            }
+            return res
+        }
+        for p in res.rows("items") {
+            ref := p.text("ref")
+            if ref != "" {
+                index = index.set(ref, p)
+            }
+        }
+    }
+    return Json { ok: true, index }
+}
+
+export func primaryPooler(poolers: Json[]) Json {
+    for p in poolers {
+        if p.text("database_type") == "PRIMARY" { return p }
+    }
+    if poolers.length > 0 { return poolers[0] }
+    return jsonValue(null)
+}
+
+export func networkIsOpen(net: Json) Json {
+    if !net.present() || net.kind() != "object" { return jsonValue(null) }
+    cfg := net.get("config")
+    v4 := cfg.kind() == "object" ? cfg.rows("dbAllowedCidrs") : []
+    v6 := cfg.kind() == "object" ? cfg.rows("dbAllowedCidrsV6") : []
+    if v4.length == 0 && v6.length == 0 { return jsonValue(true) }
+    for cidr in v4 {
+        if cidr.asText() == "0.0.0.0/0" { return jsonValue(true) }
+    }
+    for cidr in v6 {
+        if cidr.asText() == "::/0" { return jsonValue(true) }
+    }
+    return jsonValue(false)
+}
+
+export func orgPlan(ctx: Json, httpService: HttpHostServices, slug: string) string {
+    if slug == "" { return "" }
+    res := sbGet(ctx, httpService, "/v1/organizations/" + pathEncode(slug), Json {})
+    if !res.flag("ok") || res.get("body").kind() != "object" { return "" }
+    return res.get("body").text("plan")
+}
+
+export func toProjectResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    project: Json,
+    accountId: string,
+    org: Json,
+    planOverride: string,
+    hasPlanOverride: bool
+) Json {
+    ref := project.text("ref")
+    running := isRunning(project)
+    base := "/v1/projects/" + pathEncode(ref)
+
+    var ssl = jsonValue(null)
+    var net = jsonValue(null)
+    var backups = jsonValue(null)
+    var poolers: Json[] = []
+    var hasPoolers = false
+    var legacy = jsonValue(null)
+    var addons = jsonValue(null)
+    var hasFunctions = false
+    var functionCount = 0
+
+    if running {
+        sslRes := sbGet(ctx, httpService, base + "/ssl-enforcement", Json {})
+        if sslRes.flag("ok") && sslRes.get("body").kind() == "object" { ssl = sslRes.get("body") }
+
+        netRes := sbGet(ctx, httpService, base + "/network-restrictions", Json {})
+        if netRes.flag("ok") && netRes.get("body").kind() == "object" { net = netRes.get("body") }
+
+        backupsRes := sbGet(ctx, httpService, base + "/database/backups", Json {})
+        if backupsRes.flag("ok") && backupsRes.get("body").kind() == "object" { backups = backupsRes.get("body") }
+
+        poolerRes := sbGet(ctx, httpService, base + "/config/database/pooler", Json {})
+        if poolerRes.flag("ok") && poolerRes.get("body").kind() == "array" {
+            poolers = poolerRes.get("body").list()
+            hasPoolers = true
+        }
+
+        legacyRes := sbGet(ctx, httpService, base + "/api-keys/legacy", Json {})
+        if legacyRes.flag("ok") && legacyRes.get("body").kind() == "object" { legacy = legacyRes.get("body") }
+
+        addonsRes := sbGet(ctx, httpService, base + "/billing/addons", Json {})
+        if addonsRes.flag("ok") && addonsRes.get("body").kind() == "object" { addons = addonsRes.get("body") }
+
+        fnsRes := sbGet(ctx, httpService, base + "/functions", Json {})
+        if fnsRes.flag("ok") && fnsRes.get("body").kind() == "array" {
+            hasFunctions = true
+            functionCount = fnsRes.get("body").list().length
+        }
+    }
+
+    plan := hasPlanOverride ? planOverride : orgPlan(ctx, httpService, project.text("organization_slug"))
+
+    var primary = jsonValue(null)
+    var replicaCount = 0
+    hasOrg := org.present() && org.kind() == "object"
+    if hasOrg {
+        for db in org.rows("databases") {
+            if db.text("type") == "PRIMARY" && !primary.present() {
+                primary = db
+            } else if db.text("type") == "READ_REPLICA" {
+                replicaCount = replicaCount + 1
+            }
+        }
+    }
+
+    pooler := hasPoolers ? primaryPooler(poolers) : jsonValue(null)
+    dbObj := project.get("database")
+    dbHost := dbObj.kind() == "object" && dbObj.text("host") != "" ? dbObj.text("host") : "db." + ref + ".supabase.co"
+    createdAt := project.text("created_at")
+
+    var fields = Json {
+        name: project.text("name"),
+        ref,
+        organizationSlug: project.text("organization_slug"),
+        region: project.text("region"),
+        status: project.text("status"),
+        dbHost,
+        postgresVersion: dbObj.kind() == "object" ? dbObj.text("version") : "",
+        postgresEngine: dbObj.kind() == "object" ? dbObj.text("postgres_engine") : "",
+        releaseChannel: dbObj.kind() == "object" ? dbObj.text("release_channel") : "",
+        apiUrl: projectUrl(ref),
+        computeSize: primary.present() ? primary.text("infra_compute_size") : "",
+        diskType: primary.present() ? primary.text("disk_type") : "",
+        createdAt
+    }
+
+    if primary.present() && primary.get("disk_volume_size_gb").kind() == "number" {
+        fields = fields.set("diskSizeGb", primary.get("disk_volume_size_gb"))
+    }
+    if primary.present() && primary.get("disk_throughput_mbps").kind() == "number" {
+        fields = fields.set("diskThroughputMbps", primary.get("disk_throughput_mbps"))
+    }
+
+    if addons.present() {
+        var pitrVariant = ""
+        var hasIpv4 = false
+        for addon in addons.rows("selected_addons") {
+            if addon.text("type") == "pitr" && pitrVariant == "" {
+                pitrVariant = addon.get("variant").text("id")
+            }
+            if addon.text("type") == "ipv4" {
+                hasIpv4 = true
+            }
+        }
+        stripped := stripPrefix(pitrVariant, "pitr_")
+        fields = fields.set("pitrDays", jsonValue(stripped != "" ? stripped : "0"))
+        fields = fields.set("ipv4", jsonValue(hasIpv4))
+    }
+
+    if ssl.present() {
+        curCfg := ssl.get("currentConfig")
+        if curCfg.kind() == "object" && curCfg.get("database").kind() == "boolean" {
+            fields = fields.set("sslEnforced", curCfg.get("database"))
+        }
+    }
+
+    if net.present() {
+        cfg := net.get("config")
+        var v4List: string[] = []
+        var v6List: string[] = []
+        if cfg.kind() == "object" {
+            for c in cfg.rows("dbAllowedCidrs") { v4List.push(c.asText()) }
+            for c in cfg.rows("dbAllowedCidrsV6") { v6List.push(c.asText()) }
+        }
+        fields = fields.set("allowedCidrs", jsonValue(join(v4List, ", ")))
+        fields = fields.set("allowedCidrsV6", jsonValue(join(v6List, ", ")))
+        openVal := networkIsOpen(net)
+        if openVal.present() {
+            fields = fields.set("networkOpen", openVal)
+        }
+    }
+
+    if pooler.present() {
+        if pooler.text("pool_mode") != "" {
+            fields = fields.set("poolMode", jsonValue(pooler.text("pool_mode")))
+        }
+        if pooler.get("default_pool_size").kind() == "number" {
+            fields = fields.set("poolSize", pooler.get("default_pool_size"))
+        }
+    }
+
+    if legacy.present() && legacy.get("enabled").kind() == "boolean" {
+        fields = fields.set("legacyApiKeysEnabled", legacy.get("enabled"))
+    }
+
+    if backups.present() {
+        if backups.get("pitr_enabled").kind() == "boolean" {
+            fields = fields.set("pitrEnabled", backups.get("pitr_enabled"))
+        }
+        automated := backups.flag("walg_enabled") || backups.flag("pitr_enabled")
+        fields = fields.set("automatedBackups", jsonValue(automated))
+    }
+
+    if hasOrg {
+        fields = fields.set("readReplicaCount", jsonValue(replicaCount))
+    }
+    if plan != "" {
+        fields = fields.set("organizationPlan", jsonValue(plan))
+    }
+    if hasFunctions {
+        fields = fields.set("functionCount", jsonValue(functionCount))
+    }
+
+    return makeInstance(accountId, "supabase-project", ref, project.text("name"), fields, "", "", createdAt)
+}
+
+export func listProjects(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var slugs: string[] = []
+    for p in projects { slugs.push(p.text("organization_slug")) }
+    indexRes := fetchOrgProjectIndex(ctx, httpService, slugs)
+    if !indexRes.flag("ok") { return indexRes }
+    index := indexRes.get("index")
+
+    var primaries: Json[] = []
+    for p in projects {
+        orgEntry := index.get(p.text("ref"))
+        if !(orgEntry.kind() == "object" && orgEntry.flag("is_branch")) {
+            primaries.push(p)
+        }
+    }
+
+    var plans = Json {}
+    for p in primaries {
+        slug := p.text("organization_slug")
+        if slug != "" && !plans.get(slug).exists() {
+            plans = plans.set(slug, jsonValue(orgPlan(ctx, httpService, slug)))
+        }
+    }
+
+    var out: Json[] = []
+    for p in primaries {
+        slug := p.text("organization_slug")
+        plan := slug != "" ? plans.text(slug) : ""
+        out.push(toProjectResource(ctx, httpService, p, accountId, index.get(p.text("ref")), plan, true))
+    }
+    return Json { ok: true, items: out }
+}
+
+func isToleratedStatus(res: Json, tolerate: number[]) bool {
+    if res.flag("incompleteList") { return false }
+    st := res.num("status")
+    return st == 404 || includes(tolerate, st)
+}
+
+export func listBranches(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/branches"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, [400, 422]) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "")
+        if !listRes.flag("ok") { return listRes }
+        for b in listRes.rows("items") {
+            if b.text("parent_project_ref") == ref {
+                out.push(toBranch(b, accountId))
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listFunctions(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/functions"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, []) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "")
+        if !listRes.flag("ok") { return listRes }
+        for fn in listRes.rows("items") {
+            out.push(toFunction(fn, ref, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSecrets(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/secrets"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, []) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "")
+        if !listRes.flag("ok") { return listRes }
+        for s in listRes.rows("items") {
+            name := s.text("name")
+            if startsWith(name, "SUPABASE_") { continue }
+            fields := Json {
+                name,
+                projectRef: ref,
+                digest: s.text("value"),
+                updatedAt: s.text("updated_at")
+            }
+            out.push(makeInstance(accountId, "supabase-secret", ref + "/" + name, name, fields, "supabase-project", ref, ""))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listApiKeys(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/api-keys"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, []) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "")
+        if !listRes.flag("ok") { return listRes }
+        for k in listRes.rows("items") {
+            out.push(toApiKey(k, ref, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBuckets(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    projects: Json[],
+    secretKeyFor: (ref: string) => Json
+) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        var buckets: Json[] = []
+        var gotStorage = false
+        keyRes := secretKeyFor(ref)
+        if keyRes.flag("ok") {
+            stRes := listStorageBuckets(ctx, httpService, ref, keyRes.text("key"))
+            if stRes.flag("ok") {
+                buckets = stRes.rows("items")
+                gotStorage = true
+            } else if stRes.flag("incompleteList") {
+                return stRes
+            }
+        }
+        if !gotStorage {
+            path := "/v1/projects/" + pathEncode(ref) + "/storage/buckets"
+            res := sbGet(ctx, httpService, path, Json {})
+            if !res.flag("ok") {
+                if isToleratedStatus(res, []) { continue }
+                return res
+            }
+            listRes := supabaseList(res.get("body"), path, "")
+            if !listRes.flag("ok") { return listRes }
+            buckets = listRes.rows("items")
+        }
+        for b in buckets {
+            out.push(toBucket(b, ref, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBackups(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        ref := p.text("ref")
+        pName := p.text("name")
+        path := "/v1/projects/" + pathEncode(ref) + "/database/backups"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, [400, 402, 403]) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "backups")
+        if !listRes.flag("ok") { return listRes }
+        for b in listRes.rows("items") {
+            insertedAt := b.text("inserted_at")
+            datePart := len(insertedAt) >= 10 ? substring(insertedAt, 0, 10) : insertedAt
+            bId := b.get("id").kind() == "number" ? "" + b.num("id") : b.text("id")
+            var fields = Json {
+                projectRef: ref,
+                status: b.text("status"),
+                physical: b.flag("is_physical_backup"),
+                createdAt: insertedAt
+            }
+            if b.get("id").present() {
+                fields = fields.set("backupId", b.get("id"))
+            }
+            out.push(makeInstance(
+                accountId,
+                "supabase-backup",
+                ref + "/" + bId,
+                pName + " · " + datePart,
+                fields,
+                "supabase-project",
+                ref,
+                insertedAt
+            ))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listReadReplicas(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var slugs: string[] = []
+    for p in projects { slugs.push(p.text("organization_slug")) }
+    indexRes := fetchOrgProjectIndex(ctx, httpService, slugs)
+    if !indexRes.flag("ok") { return indexRes }
+    index := indexRes.get("index")
+    var out: Json[] = []
+    for p in projects {
+        ref := p.text("ref")
+        orgEntry := index.get(ref)
+        if orgEntry.kind() != "object" { continue }
+        for db in orgEntry.rows("databases") {
+            if db.text("type") == "READ_REPLICA" {
+                out.push(toReadReplica(db, ref, accountId))
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func authResource(cfg: Json, project: Json, accountId: string) Json {
+    ref := project.text("ref")
+    name := project.text("name")
+    var fields = Json {
+        projectRef: ref,
+        siteUrl: cfg.get("site_url").kind() == "string" ? cfg.text("site_url") : "",
+        disableSignup: cfg.get("disable_signup").kind() == "boolean" && cfg.flag("disable_signup"),
+        enabledProviders: join(enabledProviders(cfg), ", "),
+        leakedPasswordProtection: cfg.get("password_hibp_enabled").kind() == "boolean" && cfg.flag("password_hibp_enabled"),
+        mfaTotp: cfg.get("mfa_totp_enroll_enabled").kind() == "boolean" && cfg.flag("mfa_totp_enroll_enabled"),
+        customSmtp: cfg.get("smtp_host").kind() == "string" && cfg.text("smtp_host") != ""
+    }
+    if cfg.get("password_min_length").kind() == "number" {
+        fields = fields.set("passwordMinLength", cfg.get("password_min_length"))
+    }
+    if cfg.get("jwt_exp").kind() == "number" {
+        fields = fields.set("jwtExpirySeconds", cfg.get("jwt_exp"))
+    }
+    return makeInstance(accountId, "supabase-auth", ref, name + " Auth", fields, "supabase-project", ref, "")
+}
+
+export func listAuth(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        res := sbGet(ctx, httpService, "/v1/projects/" + pathEncode(ref) + "/config/auth", Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, []) { continue }
+            return res
+        }
+        cfg := res.get("body").kind() == "object" ? res.get("body") : Json {}
+        out.push(authResource(cfg, p, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSsoProviders(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/config/auth/sso/providers"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, [400, 402, 403]) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "items")
+        if !listRes.flag("ok") { return listRes }
+        for sp in listRes.rows("items") {
+            out.push(toSsoProvider(sp, ref, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listThirdPartyAuth(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/config/auth/third-party-auth"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, []) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "")
+        if !listRes.flag("ok") { return listRes }
+        for t in listRes.rows("items") {
+            out.push(toThirdPartyAuth(t, ref, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSigningKeys(ctx: Json, httpService: HttpHostServices, accountId: string, projects: Json[]) Json {
+    var out: Json[] = []
+    for p in projects {
+        if !isRunning(p) { continue }
+        ref := p.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/config/auth/signing-keys"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") {
+            if isToleratedStatus(res, []) { continue }
+            return res
+        }
+        listRes := supabaseList(res.get("body"), path, "keys")
+        if !listRes.flag("ok") { return listRes }
+        for k in listRes.rows("items") {
+            out.push(toSigningKey(k, ref, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}

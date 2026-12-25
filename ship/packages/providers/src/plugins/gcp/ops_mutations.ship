@@ -1,0 +1,1511 @@
+import { SecretHostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { readKept } from "@infrawrench/ship-plugin-base/secrets"
+import { fromBase64 } from "std/bytes"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, contains
+} from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { includes, unique } from "std/collections"
+import {
+    fetchAccessToken, gcpAuthRequest, gcpGet, gcpPost, gcpPatch,
+    formatGcpError, makeResourceId, lastSegment, parseNumOr
+} from "./api"
+import { gkeCiToken } from "./ci_executor"
+import { gcpRegions, engineInfoFromVersion, buildConnectionUrl } from "./regions"
+import { sslPolicyInstance } from "./listers_compute_net"
+
+const COMPUTE = "https://compute.googleapis.com/compute/v1"
+const RUN_API = "https://run.googleapis.com/v2"
+const MEMORYSTORE_API = "https://memorystore.googleapis.com/v1"
+const GLOBAL_SCOPE = "global"
+const CI_LEND_SECONDS = 25200
+
+const SSL_POLICY_PROFILES = ["COMPATIBLE", "MODERN", "RESTRICTED", "FIPS_202205", "CUSTOM"]
+const SSL_POLICY_CREATE_PROFILES = ["COMPATIBLE", "MODERN", "RESTRICTED", "FIPS_202205"]
+const SSL_POLICY_MIN_TLS_VERSIONS = ["TLS_1_0", "TLS_1_1", "TLS_1_2", "TLS_1_3"]
+const SSL_POLICY_PQ_KEY_EXCHANGE = ["DEFAULT", "ENABLED", "DEFERRED"]
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+func fieldStr(obj: Json, key: string) string {
+    v := obj.get(key)
+    if !v.present() { return "" }
+    k := v.kind()
+    if k == "string" { return v.asText() }
+    if k == "number" { return "" + v.asNum() }
+    if k == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.encode()
+}
+
+func numOrZero(obj: Json, key: string) number {
+    v := obj.get(key)
+    if !v.present() { return 0 }
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    if v.kind() == "string" { return parseNumOr(v.asText(), 0) }
+    return 0
+}
+
+func decodeBase64Text(b64: string) string {
+    if b64 == "" { return "" }
+    bytes := fromBase64(b64)
+    return bytes.present() ? bytes.text() : ""
+}
+
+func loadResource(
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    res := loadOne(typeId, resourceId, accountId)
+    if !res.flag("ok") {
+        msg := res.text("error") != "" ? res.text("error") : ("Resource not found: " + resourceId)
+        return Json { ok: false, error: msg }
+    }
+    return Json { ok: true, resource: res.get("resource") }
+}
+
+func apiLabelErr(apiLabel: string, res: Json) Json {
+    st := res.num("status")
+    if st == 0 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: false, error: apiLabel + " " + st + ": " + res.text("rawBody") }
+}
+
+func formattedErr(operation: string, res: Json, project: string) Json {
+    st := res.num("status")
+    if st == 0 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: false, error: formatGcpError(operation, st, res.text("rawBody"), project) }
+}
+
+func oneOf(allowed: string[], rawVal: string, label: string) Json {
+    v := trim(rawVal)
+    if !includes(allowed, v) {
+        return Json { ok: false, error: label + " must be one of " + join(allowed, ", ") }
+    }
+    return Json { ok: true, value: v }
+}
+
+func intField(fields: Json, key: string) Json {
+    v := fields.get(key)
+    if !v.present() {
+        return Json { ok: true, has: false, value: 0 }
+    }
+    raw := fieldStr(fields, key)
+    if raw == "" {
+        return Json { ok: true, has: false, value: 0 }
+    }
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n || n < 0 {
+        return Json { ok: false, error: key + " must be a whole number" }
+    }
+    return Json { ok: true, has: true, value: n }
+}
+
+// ---------------------------------------------------------------------------
+// Output Resolution & Credential Export (resolve-output-client.ts)
+// ---------------------------------------------------------------------------
+
+export func exportCredential(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    formatId: string
+) Json {
+    p := ctx.text("project")
+    if typeId == "gcp-service-account" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        email := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "email")
+        if email == "" {
+            return Json { ok: false, error: "Cannot determine service account email" }
+        }
+        privateKeyType := formatId == "p12-key" ? "TYPE_PKCS12_FILE" : "TYPE_GOOGLE_CREDENTIALS_FILE"
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://iam.googleapis.com/v1/projects/" + p + "/serviceAccounts/" + encodeUrlComponent(email) + "/keys",
+            Json {
+                keyAlgorithm: "KEY_ALG_RSA_2048",
+                privateKeyType
+            }
+        )
+        if !res.flag("ok") {
+            return formattedErr("Create service account key", res, p)
+        }
+        data := res.get("data")
+        privateKeyData := data.text("privateKeyData")
+        if privateKeyData == "" {
+            return Json { ok: false, error: "GCP returned an empty key" }
+        }
+        keyId := lastSegment(data.text("name"))
+        emailParts := split(email, "@")
+        baseName := (emailParts.length > 0 && emailParts[0] != "") ? emailParts[0] : "service-account"
+        if formatId == "p12-key" {
+            return Json {
+                ok: true,
+                credential: Json {
+                    content: privateKeyData,
+                    filename: baseName + ".p12",
+                    mimeType: "application/x-pkcs12",
+                    fields: [
+                        Json { label: "Key ID", value: keyId },
+                        Json { label: "Password", value: "notasecret", hint: "Fixed by GCP" }
+                    ],
+                    warning: "Save this now. The PKCS#12 bundle cannot be re-downloaded from GCP once this dialog closes."
+                }
+            }
+        }
+        jsonContent := decodeBase64Text(privateKeyData)
+        return Json {
+            ok: true,
+            credential: Json {
+                content: jsonContent,
+                filename: baseName + ".json",
+                mimeType: "application/json",
+                fields: [Json { label: "Key ID", value: keyId }],
+                warning: "Save this now. GCP keeps the public key but the private key portion cannot be re-downloaded."
+            }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "GCP plugin: exportCredential not supported for type \"" + typeId + "\" / format \"" + formatId + "\""
+    }
+}
+
+export func resolveOutputWithSecrets(
+    ctx: Json,
+    httpService: HttpHostServices,
+    secretsService: SecretHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    outputKey: string,
+    accountId: string
+) Json {
+    p := ctx.text("project")
+
+    if typeId == "gcp-project" {
+        if outputKey == "accessToken" {
+            tokRes := fetchAccessToken(ctx.get("key"), httpService)
+            if !tokRes.flag("ok") { return tokRes }
+            return Json { ok: true, value: tokRes.text("token") }
+        }
+        if outputKey == "projectId" {
+            loaded := loadResource(loadOne, typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return loaded }
+            resource := loaded.get("resource")
+            val := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "projectId")
+            return Json { ok: true, value: val }
+        }
+    }
+
+    if typeId == "gke-cluster" && (outputKey == "kubeconfig" || outputKey == "ciKubeconfig") {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        location := fieldStr(resource.get("fields"), "location")
+        extId := resource.text("externalId")
+        clusterRes := gcpGet(
+            ctx,
+            httpService,
+            "https://container.googleapis.com/v1/projects/" + p + "/locations/" + location + "/clusters/" + extId
+        )
+        if !clusterRes.flag("ok") {
+            return Json { ok: false, error: clusterRes.text("error") }
+        }
+        cluster := clusterRes.get("data")
+        endpoint := cluster.text("endpoint")
+        caCert := cluster.get("masterAuth").text("clusterCaCertificate")
+        clusterName := cluster.text("name")
+        var tok = ""
+        if outputKey == "ciKubeconfig" {
+            ciTokRes := gkeCiToken(ctx, httpService, CI_LEND_SECONDS)
+            if !ciTokRes.flag("ok") {
+                return Json { ok: false, error: ciTokRes.text("error") }
+            }
+            tok = ciTokRes.text("token")
+        } else {
+            tokRes := fetchAccessToken(ctx.get("key"), httpService)
+            if !tokRes.flag("ok") { return tokRes }
+            tok = tokRes.text("token")
+        }
+        kubeconfig := join([
+            "apiVersion: v1",
+            "kind: Config",
+            "clusters:",
+            "- cluster:",
+            "    server: https://" + endpoint,
+            "    certificate-authority-data: " + caCert,
+            "  name: " + clusterName,
+            "contexts:",
+            "- context:",
+            "    cluster: " + clusterName,
+            "    user: " + clusterName,
+            "  name: " + clusterName,
+            "current-context: " + clusterName,
+            "users:",
+            "- name: " + clusterName,
+            "  user:",
+            "    token: " + tok
+        ], "\n")
+        return Json { ok: true, value: kubeconfig }
+    }
+
+    if typeId == "memorystore-redis" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        fields := resource.get("fields")
+        outputs := resource.get("resolvedOutputs")
+        if outputKey == "authString" {
+            extId := resource.text("externalId")
+            authRes := gcpGet(ctx, httpService, "https://redis.googleapis.com/v1/" + extId + "/authString")
+            if !authRes.flag("ok") {
+                return Json { ok: false, error: authRes.text("error") }
+            }
+            return Json { ok: true, value: authRes.get("data").text("authString") }
+        }
+        if outputKey == "host" {
+            host := fieldStr(fields, "host") != "" ? fieldStr(fields, "host") : fieldStr(outputs, "host")
+            return Json { ok: true, value: host }
+        }
+        if outputKey == "port" {
+            fPort := fieldStr(fields, "port")
+            oPort := fieldStr(outputs, "port")
+            port := fPort != "" ? fPort : (oPort != "" ? oPort : "6379")
+            return Json { ok: true, value: port }
+        }
+        if outputKey == "redisUrl" {
+            host := fieldStr(fields, "host") != "" ? fieldStr(fields, "host") : fieldStr(outputs, "host")
+            fPort := fieldStr(fields, "port")
+            oPort := fieldStr(outputs, "port")
+            port := fPort != "" ? fPort : (oPort != "" ? oPort : "6379")
+            extId := resource.text("externalId")
+            authRes := gcpGet(ctx, httpService, "https://redis.googleapis.com/v1/" + extId + "/authString")
+            if authRes.flag("ok") {
+                auth := authRes.get("data").text("authString")
+                if auth != "" {
+                    return Json { ok: true, value: "redis://:" + auth + "@" + host + ":" + port }
+                }
+            }
+            return Json { ok: true, value: "redis://" + host + ":" + port }
+        }
+    }
+
+    if typeId == "cloudsql-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        fields := resource.get("fields")
+        outputs := resource.get("resolvedOutputs")
+        databaseVersion := fieldStr(fields, "databaseVersion")
+        engine := engineInfoFromVersion(databaseVersion)
+        ipAddress := fieldStr(outputs, "ipAddress")
+        kept := readKept(secretsService, resourceId, "rootPassword")
+        if !kept.flag("ok") { return kept }
+        password := kept.text("value") != "" ? kept.text("value") : fieldStr(fields, "rootPassword")
+        if outputKey == "connectionName" {
+            cn := fieldStr(fields, "connectionName") != "" ? fieldStr(fields, "connectionName") : fieldStr(outputs, "connectionName")
+            return Json { ok: true, value: cn }
+        }
+        if outputKey == "ipAddress" { return Json { ok: true, value: ipAddress } }
+        if outputKey == "username" { return Json { ok: true, value: engine.text("username") } }
+        if outputKey == "port" { return Json { ok: true, value: engine.text("port") } }
+        if outputKey == "password" { return Json { ok: true, value: password } }
+        if outputKey == "connectionUrl" {
+            return Json { ok: true, value: buildConnectionUrl(databaseVersion, ipAddress, password) }
+        }
+    }
+
+    if typeId == "alloydb-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        ipAddress := fieldStr(resource.get("resolvedOutputs"), "ipAddress")
+        extParts := split(resource.text("externalId"), "/instances/")
+        clusterFullName := extParts.length > 0 ? extParts[0] : ""
+        clusterResourceId := clusterFullName != "" ? makeResourceId(accountId, "alloydb-cluster", clusterFullName) : ""
+        kept := clusterResourceId != "" ? readKept(secretsService, clusterResourceId, "rootPassword") : Json { ok: true, value: "" }
+        if !kept.flag("ok") { return kept }
+        password := kept.text("value")
+        if outputKey == "ipAddress" { return Json { ok: true, value: ipAddress } }
+        if outputKey == "username" { return Json { ok: true, value: "postgres" } }
+        if outputKey == "port" { return Json { ok: true, value: "5432" } }
+        if outputKey == "password" { return Json { ok: true, value: password } }
+        if outputKey == "connectionUrl" {
+            if ipAddress == "" { return Json { ok: true, value: "" } }
+            pw := encodeUrlComponent(password)
+            return Json { ok: true, value: "postgres://postgres:" + pw + "@" + ipAddress + ":5432/postgres" }
+        }
+    }
+
+    if typeId == "ssl-certificate" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        fields := resource.get("fields")
+        if outputKey == "dnsRecords" {
+            domains := fieldStr(fields, "domains")
+            if domains == "" { return Json { ok: true, value: "" } }
+            certIdent := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("displayName")
+            var records: string[] = []
+            for rawDom in split(domains, ",") {
+                dom := trim(rawDom)
+                if dom != "" {
+                    recordName := "_acme-challenge." + dom + "."
+                    recordValue := certIdent + "." + p + ".dscvr.cloud.goog."
+                    records.push("CNAME " + recordName + " -> " + recordValue)
+                }
+            }
+            return Json { ok: true, value: join(records, "\n") }
+        }
+        if outputKey == "domains" {
+            return Json { ok: true, value: fieldStr(fields, "domains") }
+        }
+    }
+
+    if typeId == "gcs-bucket" {
+        if outputKey == "bucketName" {
+            loaded := loadResource(loadOne, typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return loaded }
+            resource := loaded.get("resource")
+            bName := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("displayName")
+            return Json { ok: true, value: bName }
+        }
+        if outputKey == "endpoint" {
+            loaded := loadResource(loadOne, typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return loaded }
+            resource := loaded.get("resource")
+            bName := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("displayName")
+            return Json { ok: true, value: "https://storage.googleapis.com/" + bName }
+        }
+        if outputKey == "serviceAccountKey" {
+            email := ctx.get("key").text("client_email")
+            res := gcpPost(
+                ctx,
+                httpService,
+                "https://iam.googleapis.com/v1/projects/" + p + "/serviceAccounts/" + encodeUrlComponent(email) + "/keys",
+                Json { keyAlgorithm: "KEY_ALG_RSA_2048" }
+            )
+            if !res.flag("ok") { return apiLabelErr("IAM API", res) }
+            b64 := res.get("data").text("privateKeyData")
+            return Json { ok: true, value: decodeBase64Text(b64) }
+        }
+    }
+
+    if typeId == "cloud-dns-zone" && outputKey == "nameservers" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        return Json { ok: true, value: fieldStr(loaded.get("resource").get("fields"), "nameservers") }
+    }
+
+    if typeId == "secret-manager-secret" && outputKey == "latestVersion" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        secretName := loaded.get("resource").text("externalId")
+        res := gcpGet(ctx, httpService, "https://secretmanager.googleapis.com/v1/" + secretName + "/versions/latest:access")
+        if !res.flag("ok") {
+            return Json { ok: false, error: res.text("error") }
+        }
+        b64 := res.get("data").get("payload").text("data")
+        return Json { ok: true, value: decodeBase64Text(b64) }
+    }
+
+    if typeId == "static-ip" && outputKey == "address" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := fieldStr(resource.get("fields"), "address") != ""
+            ? fieldStr(resource.get("fields"), "address")
+            : fieldStr(resource.get("resolvedOutputs"), "address")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "forwarding-rule" && outputKey == "IPAddress" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := fieldStr(resource.get("fields"), "IPAddress") != ""
+            ? fieldStr(resource.get("fields"), "IPAddress")
+            : fieldStr(resource.get("resolvedOutputs"), "IPAddress")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "filestore-instance" && outputKey == "ipAddress" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := fieldStr(resource.get("fields"), "ipAddress") != ""
+            ? fieldStr(resource.get("fields"), "ipAddress")
+            : fieldStr(resource.get("resolvedOutputs"), "ipAddress")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "memorystore-memcached" && outputKey == "discoveryEndpoint" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := fieldStr(resource.get("fields"), "discoveryEndpoint") != ""
+            ? fieldStr(resource.get("fields"), "discoveryEndpoint")
+            : fieldStr(resource.get("resolvedOutputs"), "discoveryEndpoint")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "composer-environment" && outputKey == "airflowUri" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := fieldStr(resource.get("fields"), "airflowUri") != ""
+            ? fieldStr(resource.get("fields"), "airflowUri")
+            : fieldStr(resource.get("resolvedOutputs"), "airflowUri")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "app-engine-service" && outputKey == "url" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        return Json { ok: true, value: fieldStr(loaded.get("resource").get("resolvedOutputs"), "url") }
+    }
+
+    if typeId == "cloud-function" && outputKey == "url" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        return Json { ok: true, value: fieldStr(loaded.get("resource").get("resolvedOutputs"), "url") }
+    }
+
+    if typeId == "memorystore-valkey" ||
+        typeId == "cloud-run-job" ||
+        typeId == "vpc-network" ||
+        typeId == "cloud-router" ||
+        typeId == "instance-template" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        return Json { ok: true, value: fieldStr(loaded.get("resource").get("resolvedOutputs"), outputKey) }
+    }
+
+    if (typeId == "health-check" || typeId == "backend-service") && outputKey == "selfLink" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        cached := fieldStr(resource.get("resolvedOutputs"), "selfLink")
+        if cached != "" { return Json { ok: true, value: cached } }
+        name := fieldStr(resource.get("fields"), "name") != ""
+            ? fieldStr(resource.get("fields"), "name")
+            : resource.text("externalId")
+        segment := typeId == "health-check" ? "healthChecks" : "backendServices"
+        return Json {
+            ok: true,
+            value: "https://www.googleapis.com/compute/v1/projects/" + p + "/global/" + segment + "/" + name
+        }
+    }
+
+    if typeId == "gcp-service-account" && outputKey == "key" {
+        exp := exportCredential(ctx, httpService, loadOne, typeId, resourceId, accountId, "json-key")
+        if !exp.flag("ok") { return exp }
+        return Json { ok: true, value: exp.get("credential").text("content") }
+    }
+
+    if typeId == "firewall-rule" && outputKey == "name" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "pubsub-topic" && (outputKey == "topicName" || outputKey == "name") {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        val := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        return Json { ok: true, value: val }
+    }
+
+    if typeId == "gcp-service-account" && outputKey == "email" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        return Json { ok: true, value: fieldStr(loaded.get("resource").get("fields"), "email") }
+    }
+
+    return Json {
+        ok: false,
+        error: "GCP plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\""
+    }
+}
+
+export func resolveOutput(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    outputKey: string,
+    accountId: string
+) Json {
+    return resolveOutputWithSecrets(
+        ctx,
+        httpService,
+        SecretHostServices {},
+        loadOne,
+        typeId,
+        resourceId,
+        outputKey,
+        accountId
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Compute Extras (compute-extras-client.ts)
+// ---------------------------------------------------------------------------
+
+export func listManagedInstances(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    zone := fieldStr(fields, "zone")
+    region := fieldStr(fields, "region")
+    groupName := fieldStr(fields, "name")
+    if groupName == "" || (zone == "" && region == "") {
+        return Json { ok: true, items: [] }
+    }
+    base := zone != ""
+        ? (COMPUTE + "/projects/" + p + "/zones/" + zone + "/instanceGroupManagers/" + groupName)
+        : (COMPUTE + "/projects/" + p + "/regions/" + region + "/instanceGroupManagers/" + groupName)
+    res := gcpPost(ctx, httpService, base + "/listManagedInstances", Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    var results: Json[] = []
+    accId := resource.text("accountId")
+    for m in res.get("data").rows("managedInstances") {
+        fullUrl := m.text("instance")
+        found := findMatches("/zones/([^/]+)/instances/([^/]+)$", "", fullUrl).list()
+        if found.length == 0 || found[0].list().length < 3 { continue }
+        instZone := found[0].list()[1].asText()
+        instName := found[0].list()[2].asText()
+        externalId := p + "/" + instZone + "/" + instName
+        curAction := m.text("currentAction") != "" ? m.text("currentAction") : "NONE"
+        results.push(Json {
+            name: instName,
+            zone: instZone,
+            externalId,
+            resourceId: makeResourceId(accId, "gce-instance", externalId),
+            status: m.text("instanceStatus"),
+            currentAction: curAction
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listCloudTasksQueueTasks(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    fullName := resource.text("externalId")
+    if fullName == "" { return Json { ok: true, items: [] } }
+    url := "https://cloudtasks.googleapis.com/v2/" + fullName + "/tasks?pageSize=50&responseView=FULL"
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    var items: Json[] = []
+    for t in res.get("data").rows("tasks") {
+        tName := t.text("name")
+        shortName := lastSegment(tName) != "" ? lastSegment(tName) : tName
+        httpReq := t.get("httpRequest").kind() == "object"
+            ? t.get("httpRequest")
+            : t.get("appEngineHttpRequest")
+        reqUrl := httpReq.text("url") != "" ? httpReq.text("url") : httpReq.text("relativeUri")
+        items.push(Json {
+            name: tName,
+            shortName,
+            scheduleTime: t.text("scheduleTime"),
+            createTime: t.text("createTime"),
+            dispatchCount: numOrZero(t, "dispatchCount"),
+            responseCount: numOrZero(t, "responseCount"),
+            url: reqUrl,
+            method: httpReq.text("httpMethod")
+        })
+    }
+    return Json { ok: true, items }
+}
+
+export func fetchCloudRouterFull(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    region := fieldStr(fields, "region")
+    name := fieldStr(fields, "name") != "" ? fieldStr(fields, "name") : resource.text("displayName")
+    if region == "" || name == "" {
+        return Json { ok: true, data: Json {} }
+    }
+    res := gcpGet(ctx, httpService, COMPUTE + "/projects/" + p + "/regions/" + region + "/routers/" + name)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+export func listCloudRouterRoutePolicies(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    region := fieldStr(fields, "region")
+    name := fieldStr(fields, "name") != "" ? fieldStr(fields, "name") : resource.text("displayName")
+    if region == "" || name == "" {
+        return Json { ok: true, items: [] }
+    }
+    res := gcpGet(
+        ctx,
+        httpService,
+        COMPUTE + "/projects/" + p + "/regions/" + region + "/routers/" + name + "/listRoutePolicies"
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, items: res.get("data").rows("result") }
+}
+
+export func fetchCloudNatRouter(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    region := fieldStr(fields, "region")
+    router := fieldStr(fields, "router")
+    if region == "" || router == "" {
+        return Json { ok: true, data: Json {} }
+    }
+    res := gcpGet(ctx, httpService, COMPUTE + "/projects/" + p + "/regions/" + region + "/routers/" + router)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+export func fetchCloudNatRouterStatus(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    region := fieldStr(fields, "region")
+    router := fieldStr(fields, "router")
+    if region == "" || router == "" {
+        return Json { ok: true, data: Json {} }
+    }
+    res := gcpGet(
+        ctx,
+        httpService,
+        COMPUTE + "/projects/" + p + "/regions/" + region + "/routers/" + router + "/getRouterStatus"
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+export func setGceInstancePower(ctx: Json, httpService: HttpHostServices, resource: Json, action: string) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    zone := fieldStr(fields, "zone")
+    name := fieldStr(fields, "name")
+    if zone == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine zone/name for VM instance" }
+    }
+    url := COMPUTE + "/projects/" + p + "/zones/" + zone + "/instances/" + name + "/" + action
+    res := gcpAuthRequest(ctx, httpService, "POST", url, "", false, Json {})
+    if !res.flag("ok") {
+        opLabel := action == "start" ? "Start VM" : "Stop VM"
+        return formattedErr(opLabel, res, p)
+    }
+    return Json { ok: true }
+}
+
+export func setGceInstanceMachineType(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    machineType: string
+) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    zone := fieldStr(fields, "zone")
+    name := fieldStr(fields, "name")
+    if zone == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine zone/name for VM instance" }
+    }
+    url := COMPUTE + "/projects/" + p + "/zones/" + zone + "/instances/" + name + "/setMachineType"
+    res := gcpPost(ctx, httpService, url, Json {
+        machineType: "zones/" + zone + "/machineTypes/" + machineType
+    })
+    if !res.flag("ok") {
+        return formattedErr("Set machine type", res, p)
+    }
+    return Json { ok: true }
+}
+
+export func restartReplaceInstanceGroup(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    zone := fieldStr(fields, "zone")
+    region := fieldStr(fields, "region")
+    groupName := fieldStr(fields, "name")
+    if groupName == "" || (zone == "" && region == "") {
+        return Json { ok: false, error: "Cannot determine zone/region for instance group" }
+    }
+    mRes := listManagedInstances(ctx, httpService, resource)
+    if !mRes.flag("ok") { return mRes }
+    managed := mRes.rows("items")
+    if managed.length == 0 {
+        return Json { ok: false, error: "No VMs in this instance group to restart/replace." }
+    }
+    var instRefs: string[] = []
+    for m in managed {
+        instRefs.push("zones/" + m.text("zone") + "/instances/" + m.text("name"))
+    }
+    base := zone != ""
+        ? (COMPUTE + "/projects/" + p + "/zones/" + zone + "/instanceGroupManagers/" + groupName)
+        : (COMPUTE + "/projects/" + p + "/regions/" + region + "/instanceGroupManagers/" + groupName)
+    res := gcpPost(ctx, httpService, base + "/applyUpdatesToInstances", Json {
+        instances: instRefs,
+        minimalAction: "RESTART",
+        mostDisruptiveAllowedAction: "REPLACE"
+    })
+    if !res.flag("ok") {
+        return formattedErr("Restart/replace VMs", res, p)
+    }
+    return Json { ok: true }
+}
+
+func applyFirewallToInstance(ctx: Json, httpService: HttpHostServices, firewall: Json, instance: Json) Json {
+    p := ctx.text("project")
+    firewallName := firewall.text("externalId") != ""
+        ? firewall.text("externalId")
+        : fieldStr(firewall.get("fields"), "name")
+    instFields := instance.get("fields")
+    instanceZone := fieldStr(instFields, "zone")
+    instanceName := fieldStr(instFields, "name") != ""
+        ? fieldStr(instFields, "name")
+        : instance.text("displayName")
+    if firewallName == "" {
+        return Json { ok: false, error: "Cannot determine firewall name" }
+    }
+    if instanceZone == "" || instanceName == "" {
+        return Json { ok: false, error: "Cannot determine instance zone or name" }
+    }
+    fwRes := gcpGet(ctx, httpService, COMPUTE + "/projects/" + p + "/global/firewalls/" + firewallName)
+    if !fwRes.flag("ok") {
+        return Json { ok: false, error: fwRes.text("error") }
+    }
+    var targetTags: string[] = []
+    for t in fwRes.get("data").rows("targetTags") {
+        targetTags.push(t.asText())
+    }
+    if targetTags.length == 0 {
+        return Json {
+            ok: false,
+            error: "Firewall \"" + firewallName + "\" has no target tags, so it already applies to all VMs in its network. No changes needed."
+        }
+    }
+    instRes := gcpGet(
+        ctx,
+        httpService,
+        COMPUTE + "/projects/" + p + "/zones/" + instanceZone + "/instances/" + instanceName
+    )
+    if !instRes.flag("ok") {
+        return Json { ok: false, error: instRes.text("error") }
+    }
+    tagsObj := instRes.get("data").get("tags")
+    var currentTags: string[] = []
+    for t in tagsObj.rows("items") {
+        currentTags.push(t.asText())
+    }
+    var combined: string[] = []
+    for t in currentTags { combined.push(t) }
+    for t in targetTags { combined.push(t) }
+    merged := unique(combined)
+    if merged.length == currentTags.length {
+        return Json { ok: true }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        COMPUTE + "/projects/" + p + "/zones/" + instanceZone + "/instances/" + instanceName + "/setTags",
+        Json {
+            fingerprint: tagsObj.text("fingerprint"),
+            items: merged
+        }
+    )
+    if !res.flag("ok") { return apiLabelErr("GCP Compute API", res) }
+    return Json { ok: true }
+}
+
+func computeBackendServiceUrl(ctx: Json, backendService: Json) Json {
+    p := ctx.text("project")
+    selfLink := fieldStr(backendService.get("resolvedOutputs"), "selfLink")
+    if contains(selfLink, "/regions/") {
+        found := findMatches("/regions/([^/]+)/backendServices/([^/]+)$", "", selfLink).list()
+        if found.length == 0 || found[0].list().length < 3 {
+            return Json { ok: false, error: "Cannot determine regional backend service URL" }
+        }
+        reg := found[0].list()[1].asText()
+        bsName := found[0].list()[2].asText()
+        return Json { ok: true, url: COMPUTE + "/projects/" + p + "/regions/" + reg + "/backendServices/" + bsName }
+    }
+    name := fieldStr(backendService.get("fields"), "name") != ""
+        ? fieldStr(backendService.get("fields"), "name")
+        : backendService.text("displayName")
+    if name == "" {
+        return Json { ok: false, error: "Cannot determine backend service name" }
+    }
+    return Json { ok: true, url: COMPUTE + "/projects/" + p + "/global/backendServices/" + name }
+}
+
+func instanceGroupSelfLink(ctx: Json, group: Json) Json {
+    p := ctx.text("project")
+    output := fieldStr(group.get("resolvedOutputs"), "selfLink")
+    if output != "" { return Json { ok: true, url: output } }
+    fields := group.get("fields")
+    name := fieldStr(fields, "name") != "" ? fieldStr(fields, "name") : group.text("displayName")
+    zone := fieldStr(fields, "zone")
+    region := fieldStr(fields, "region")
+    if name == "" || (zone == "" && region == "") {
+        return Json { ok: false, error: "Cannot determine instance group location" }
+    }
+    url := zone != ""
+        ? ("https://www.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/instanceGroups/" + name)
+        : ("https://www.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/instanceGroups/" + name)
+    return Json { ok: true, url }
+}
+
+func addInstanceGroupToBackendService(
+    ctx: Json,
+    httpService: HttpHostServices,
+    group: Json,
+    backendService: Json
+) Json {
+    sUrlRes := computeBackendServiceUrl(ctx, backendService)
+    if !sUrlRes.flag("ok") { return sUrlRes }
+    serviceUrl := sUrlRes.text("url")
+    gUrlRes := instanceGroupSelfLink(ctx, group)
+    if !gUrlRes.flag("ok") { return gUrlRes }
+    groupUrl := gUrlRes.text("url")
+
+    curRes := gcpGet(ctx, httpService, serviceUrl)
+    if !curRes.flag("ok") {
+        return Json { ok: false, error: curRes.text("error") }
+    }
+    current := curRes.get("data")
+    var backends: Json[] = []
+    for b in current.rows("backends") {
+        if b.text("group") == groupUrl {
+            return Json { ok: true }
+        }
+        backends.push(b)
+    }
+    backends.push(Json { group: groupUrl })
+    var payload = Json { backends }
+    if current.get("fingerprint").present() {
+        payload = payload.set("fingerprint", current.get("fingerprint"))
+    }
+    res := gcpPatch(ctx, httpService, serviceUrl, payload)
+    if !res.flag("ok") { return apiLabelErr("GCP Compute API", res) }
+    return Json { ok: true }
+}
+
+export func attachResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string,
+    accountId: string
+) Json {
+    p := ctx.text("project")
+
+    if sourceTypeId == "gce-disk" && targetTypeId == "gce-instance" {
+        dLoad := loadResource(loadOne, sourceTypeId, sourceResourceId, accountId)
+        if !dLoad.flag("ok") { return dLoad }
+        iLoad := loadResource(loadOne, targetTypeId, targetResourceId, accountId)
+        if !iLoad.flag("ok") { return iLoad }
+        diskFields := dLoad.get("resource").get("fields")
+        instFields := iLoad.get("resource").get("fields")
+        diskZone := fieldStr(diskFields, "zone")
+        instanceZone := fieldStr(instFields, "zone")
+        if diskZone == "" || instanceZone == "" {
+            return Json { ok: false, error: "Cannot determine zone for disk or instance" }
+        }
+        if diskZone != instanceZone {
+            return Json {
+                ok: false,
+                error: "Disk zone " + diskZone + " does not match instance zone " + instanceZone + ". Persistent disks must be in the same zone as the instance."
+            }
+        }
+        diskName := fieldStr(diskFields, "name")
+        instanceName := fieldStr(instFields, "name")
+        if diskName == "" || instanceName == "" {
+            return Json { ok: false, error: "Cannot determine disk or instance name" }
+        }
+        diskSelfLink := "https://www.googleapis.com/compute/v1/projects/" + p + "/zones/" + diskZone + "/disks/" + diskName
+        res := gcpPost(
+            ctx,
+            httpService,
+            COMPUTE + "/projects/" + p + "/zones/" + instanceZone + "/instances/" + instanceName + "/attachDisk",
+            Json { source: diskSelfLink, deviceName: diskName }
+        )
+        if !res.flag("ok") { return apiLabelErr("GCP Compute API", res) }
+        return Json { ok: true }
+    }
+
+    if sourceTypeId == "static-ip" && targetTypeId == "gce-instance" {
+        ipLoad := loadResource(loadOne, sourceTypeId, sourceResourceId, accountId)
+        if !ipLoad.flag("ok") { return ipLoad }
+        iLoad := loadResource(loadOne, targetTypeId, targetResourceId, accountId)
+        if !iLoad.flag("ok") { return iLoad }
+        ipRes := ipLoad.get("resource")
+        ipVal := fieldStr(ipRes.get("fields"), "address") != ""
+            ? fieldStr(ipRes.get("fields"), "address")
+            : fieldStr(ipRes.get("resolvedOutputs"), "address")
+        instFields := iLoad.get("resource").get("fields")
+        instanceZone := fieldStr(instFields, "zone")
+        instanceName := fieldStr(instFields, "name")
+        if ipVal == "" || instanceZone == "" || instanceName == "" {
+            return Json { ok: false, error: "Cannot determine IP address or VM for attachment" }
+        }
+        url := COMPUTE + "/projects/" + p + "/zones/" + instanceZone + "/instances/" + instanceName + "/addAccessConfig"
+        res := gcpPost(ctx, httpService, url, Json {
+            networkInterface: "nic0",
+            "type": "ONE_TO_ONE_NAT",
+            natIP: ipVal
+        })
+        if !res.flag("ok") { return apiLabelErr("GCP Compute API", res) }
+        return Json { ok: true }
+    }
+
+    if sourceTypeId == "firewall-rule" && targetTypeId == "gce-instance" {
+        fwLoad := loadResource(loadOne, sourceTypeId, sourceResourceId, accountId)
+        if !fwLoad.flag("ok") { return fwLoad }
+        iLoad := loadResource(loadOne, targetTypeId, targetResourceId, accountId)
+        if !iLoad.flag("ok") { return iLoad }
+        return applyFirewallToInstance(ctx, httpService, fwLoad.get("resource"), iLoad.get("resource"))
+    }
+
+    if sourceTypeId == "instance-group" && targetTypeId == "backend-service" {
+        gLoad := loadResource(loadOne, sourceTypeId, sourceResourceId, accountId)
+        if !gLoad.flag("ok") { return gLoad }
+        bsLoad := loadResource(loadOne, targetTypeId, targetResourceId, accountId)
+        if !bsLoad.flag("ok") { return bsLoad }
+        return addInstanceGroupToBackendService(ctx, httpService, gLoad.get("resource"), bsLoad.get("resource"))
+    }
+
+    if sourceTypeId == "cloud-nat" && targetTypeId == "subnet" {
+        nLoad := loadResource(loadOne, sourceTypeId, sourceResourceId, accountId)
+        if !nLoad.flag("ok") { return nLoad }
+        sLoad := loadResource(loadOne, targetTypeId, targetResourceId, accountId)
+        if !sLoad.flag("ok") { return sLoad }
+        natFields := nLoad.get("resource").get("fields")
+        subFields := sLoad.get("resource").get("fields")
+        region := fieldStr(natFields, "region")
+        routerName := fieldStr(natFields, "router")
+        natName := fieldStr(natFields, "name")
+        subnetRegion := fieldStr(subFields, "region")
+        subnetName := fieldStr(subFields, "name")
+        if region == "" || routerName == "" || natName == "" || subnetName == "" {
+            return Json { ok: false, error: "Cannot determine NAT or subnet identifiers" }
+        }
+        if region != subnetRegion {
+            return Json {
+                ok: false,
+                error: "NAT region " + region + " does not match subnet region " + subnetRegion + ". Cloud NAT only applies to subnets in its own region."
+            }
+        }
+        subnetSelfLink := "https://www.googleapis.com/compute/v1/projects/" + p + "/regions/" + subnetRegion + "/subnetworks/" + subnetName
+        routerUrl := COMPUTE + "/projects/" + p + "/regions/" + region + "/routers/" + routerName
+        rRes := gcpGet(ctx, httpService, routerUrl)
+        if !rRes.flag("ok") {
+            return Json { ok: false, error: rRes.text("error") }
+        }
+        rawNats := rRes.get("data").rows("nats")
+        var foundIdx = -1
+        var idx = 0
+        for n in rawNats {
+            if n.text("name") == natName {
+                foundIdx = idx
+                break
+            }
+            idx = idx + 1
+        }
+        if foundIdx < 0 {
+            return Json { ok: false, error: "Cloud NAT \"" + natName + "\" not found on router \"" + routerName + "\"" }
+        }
+        var target = rawNats[foundIdx]
+        var existing: Json[] = []
+        for s in target.rows("subnetworks") {
+            if s.text("name") == subnetSelfLink {
+                return Json { ok: true }
+            }
+            existing.push(s)
+        }
+        existing.push(Json {
+            name: subnetSelfLink,
+            sourceIpRangesToNat: ["ALL_IP_RANGES"]
+        })
+        target = target.set("sourceSubnetworkIpRangesToNat", jsonValue("LIST_OF_SUBNETWORKS"))
+        target = target.set("subnetworks", jsonValue(existing))
+
+        var updatedNats: Json[] = []
+        var j = 0
+        for n in rawNats {
+            updatedNats.push(j == foundIdx ? target : n)
+            j = j + 1
+        }
+        pRes := gcpPatch(ctx, httpService, routerUrl, Json { nats: updatedNats })
+        if !pRes.flag("ok") { return apiLabelErr("GCP Compute API", pRes) }
+        return Json { ok: true }
+    }
+
+    return Json {
+        ok: false,
+        error: "GCP plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSL Policy Handlers (ssl-policy-handlers.ts)
+// ---------------------------------------------------------------------------
+
+export func sslPolicyGetCreateConfig(
+    ctx: Json,
+    httpService: HttpHostServices,
+    parentResourceId: string
+) Json {
+    var scopeOptions: Json[] = [Json { id: GLOBAL_SCOPE, label: "Global" }]
+    for r in gcpRegions() {
+        rId := r.text("id")
+        rLoc := r.text("location")
+        scopeOptions.push(Json {
+            id: rId,
+            label: rLoc != "" ? (rId + " (" + rLoc + ")") : rId
+        })
+    }
+    return Json {
+        ok: true,
+        config: Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Policy Name",
+                    kind: "text",
+                    required: true,
+                    description: "Lowercase letters, numbers and hyphens, starting with a letter"
+                },
+                Json {
+                    key: "scope",
+                    label: "Scope",
+                    kind: "select",
+                    required: true,
+                    description: "Global policies attach to global and classic load balancers, regional ones to regional load balancers in that region",
+                    options: scopeOptions,
+                    defaultValue: GLOBAL_SCOPE
+                },
+                Json {
+                    key: "profile",
+                    label: "Profile",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "COMPATIBLE", label: "Compatible (widest client support)" },
+                        Json { id: "MODERN", label: "Modern" },
+                        Json { id: "RESTRICTED", label: "Restricted (strictest)" },
+                        Json { id: "FIPS_202205", label: "FIPS 202205" }
+                    ],
+                    defaultValue: "MODERN"
+                },
+                Json {
+                    key: "minTlsVersion",
+                    label: "Minimum TLS Version",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "TLS_1_0", label: "TLS 1.0" },
+                        Json { id: "TLS_1_1", label: "TLS 1.1" },
+                        Json { id: "TLS_1_2", label: "TLS 1.2" },
+                        Json { id: "TLS_1_3", label: "TLS 1.3 (needs the Restricted profile)" }
+                    ],
+                    defaultValue: "TLS_1_2"
+                },
+                Json {
+                    key: "postQuantumKeyExchange",
+                    label: "Post-Quantum Key Exchange",
+                    kind: "select",
+                    required: false,
+                    description: "Whether the load balancer negotiates the hybrid X25519MLKEM768 key exchange with clients that support it",
+                    options: [
+                        Json { id: "DEFAULT", label: "Default (hybrid key exchange on)" },
+                        Json { id: "ENABLED", label: "Enabled" },
+                        Json { id: "DEFERRED", label: "Deferred (off until October 2027)" }
+                    ],
+                    defaultValue: "DEFAULT"
+                },
+                Json {
+                    key: "description",
+                    label: "Description",
+                    kind: "text",
+                    required: false
+                }
+            ]
+        }
+    }
+}
+
+export func sslPolicyCreateResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+    name := trim(fieldStr(fields, "name"))
+    if name == "" {
+        return Json { ok: false, error: "An SSL policy needs a name" }
+    }
+    rawScope := trim(fieldStr(fields, "scope"))
+    scope := rawScope != "" ? rawScope : GLOBAL_SCOPE
+    if scope != GLOBAL_SCOPE {
+        var regionFound = false
+        for r in gcpRegions() {
+            if r.text("id") == scope {
+                regionFound = true
+                break
+            }
+        }
+        if !regionFound {
+            return Json { ok: false, error: "Unknown region \"" + scope + "\"" }
+        }
+    }
+    rawProfile := fieldStr(fields, "profile")
+    profCheck := oneOf(SSL_POLICY_CREATE_PROFILES, rawProfile != "" ? rawProfile : "MODERN", "Profile")
+    if !profCheck.flag("ok") { return profCheck }
+
+    rawMinTls := fieldStr(fields, "minTlsVersion")
+    tlsCheck := oneOf(SSL_POLICY_MIN_TLS_VERSIONS, rawMinTls != "" ? rawMinTls : "TLS_1_2", "Minimum TLS version")
+    if !tlsCheck.flag("ok") { return tlsCheck }
+
+    rawPq := fieldStr(fields, "postQuantumKeyExchange")
+    pqCheck := oneOf(SSL_POLICY_PQ_KEY_EXCHANGE, rawPq != "" ? rawPq : "DEFAULT", "Post-quantum key exchange")
+    if !pqCheck.flag("ok") { return pqCheck }
+
+    var body = Json {
+        name,
+        profile: profCheck.text("value"),
+        minTlsVersion: tlsCheck.text("value"),
+        postQuantumKeyExchange: pqCheck.text("value")
+    }
+    description := trim(fieldStr(fields, "description"))
+    if description != "" {
+        body = body.set("description", jsonValue(description))
+    }
+
+    collection := scope == GLOBAL_SCOPE ? "global/sslPolicies" : ("regions/" + scope + "/sslPolicies")
+    res := gcpPost(ctx, httpService, COMPUTE + "/projects/" + p + "/" + collection, body)
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 0 {
+            return Json { ok: false, error: res.text("error") }
+        }
+        return Json { ok: false, error: "SSL policy create failed: " + st + ": " + res.text("rawBody") }
+    }
+    policyObj := scope == GLOBAL_SCOPE ? body : body.set("region", jsonValue(scope))
+    return Json { ok: true, resource: sslPolicyInstance(accountId, policyObj) }
+}
+
+export func updateSslPolicy(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    path := resource.text("externalId")
+    if !testPattern("^(global|regions/[^/]+)/sslPolicies/[^/]+$", "", path) {
+        return Json { ok: false, error: "Cannot determine the SSL policy to update" }
+    }
+    curFields := resource.get("fields")
+    var body = Json {}
+
+    nextProfile := trim(fieldStr(fields, "profile"))
+    if nextProfile != "" && nextProfile != fieldStr(curFields, "profile") {
+        pChk := oneOf(SSL_POLICY_PROFILES, nextProfile, "Profile")
+        if !pChk.flag("ok") { return pChk }
+        body = body.set("profile", jsonValue(pChk.text("value")))
+    }
+
+    nextMinTls := trim(fieldStr(fields, "minTlsVersion"))
+    if nextMinTls != "" && nextMinTls != fieldStr(curFields, "minTlsVersion") {
+        tChk := oneOf(SSL_POLICY_MIN_TLS_VERSIONS, nextMinTls, "Minimum TLS version")
+        if !tChk.flag("ok") { return tChk }
+        body = body.set("minTlsVersion", jsonValue(tChk.text("value")))
+    }
+
+    nextPq := trim(fieldStr(fields, "postQuantumKeyExchange"))
+    if nextPq != "" && nextPq != fieldStr(curFields, "postQuantumKeyExchange") {
+        qChk := oneOf(SSL_POLICY_PQ_KEY_EXCHANGE, nextPq, "Post-quantum key exchange")
+        if !qChk.flag("ok") { return qChk }
+        body = body.set("postQuantumKeyExchange", jsonValue(qChk.text("value")))
+    }
+
+    if body.text("profile") == "CUSTOM" {
+        return Json {
+            ok: false,
+            error: "A CUSTOM profile needs its list of cipher suites, which is set in the Google Cloud console"
+        }
+    }
+
+    if fields.get("description").present() {
+        desc := fieldStr(fields, "description")
+        if desc != fieldStr(curFields, "description") {
+            body = body.set("description", jsonValue(desc))
+        }
+    }
+
+    if body.keys().length == 0 {
+        return Json { ok: true }
+    }
+
+    if body.get("profile").present() && fieldStr(curFields, "profile") == "CUSTOM" {
+        body = body.set("customFeatures", jsonValue([]))
+    }
+
+    url := COMPUTE + "/projects/" + p + "/" + path
+    curRes := gcpGet(ctx, httpService, url)
+    if !curRes.flag("ok") {
+        return Json { ok: false, error: curRes.text("error") }
+    }
+    fp := curRes.get("data").get("fingerprint")
+    if fp.present() {
+        body = body.set("fingerprint", fp)
+    }
+    patchRes := gcpPatch(ctx, httpService, url, body)
+    if !patchRes.flag("ok") { return apiLabelErr("GCP Compute API", patchRes) }
+    return Json { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Run Jobs & Memorystore Valkey Handlers (cloud-run-job-handlers.ts)
+// ---------------------------------------------------------------------------
+
+func executionStatus(e: Json) string {
+    failed := numOrZero(e, "failedCount")
+    cancelled := numOrZero(e, "cancelledCount")
+    if e.text("completionTime") == "" {
+        return numOrZero(e, "runningCount") > 0 ? "Running" : "Pending"
+    }
+    if cancelled > 0 { return "Cancelled" }
+    if failed > 0 { return "Failed" }
+    return "Succeeded"
+}
+
+export func listCloudRunJobExecutions(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    fullName := resource.text("externalId")
+    if fullName == "" { return Json { ok: true, items: [] } }
+    limit := 20
+    res := gcpGet(ctx, httpService, RUN_API + "/" + fullName + "/executions?pageSize=" + limit)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    var items: Json[] = []
+    for e in res.get("data").rows("executions") {
+        if items.length >= limit { break }
+        taskCount := numOrZero(e, "taskCount")
+        succeeded := numOrZero(e, "succeededCount")
+        items.push(Json {
+            name: lastSegment(e.text("name")),
+            status: executionStatus(e),
+            createTime: e.text("createTime"),
+            completionTime: e.text("completionTime"),
+            tasks: "" + succeeded + "/" + taskCount,
+            logUri: e.text("logUri")
+        })
+    }
+    return Json { ok: true, items }
+}
+
+export func runCloudRunJob(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fullName := resource.text("externalId")
+    if fullName == "" {
+        return Json { ok: false, error: "Cannot determine the Cloud Run job name" }
+    }
+    res := gcpPost(ctx, httpService, RUN_API + "/" + fullName + ":run", Json {})
+    if !res.flag("ok") {
+        return formattedErr("Run Cloud Run job", res, p)
+    }
+    return Json { ok: true }
+}
+
+export func cancelLatestCloudRunJobExecution(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    p := ctx.text("project")
+    fullName := resource.text("externalId")
+    execution := fieldStr(resource.get("fields"), "lastExecution")
+    if fullName == "" || execution == "" {
+        return Json { ok: false, error: "This job has no execution to cancel" }
+    }
+    res := gcpPost(ctx, httpService, RUN_API + "/" + fullName + "/executions/" + execution + ":cancel", Json {})
+    if !res.flag("ok") {
+        return formattedErr("Cancel Cloud Run job execution", res, p)
+    }
+    return Json { ok: true }
+}
+
+export func updateCloudRunJob(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    fullName := resource.text("externalId")
+    if fullName == "" {
+        return Json { ok: false, error: "Cannot determine the Cloud Run job name" }
+    }
+    getRes := gcpGet(ctx, httpService, RUN_API + "/" + fullName)
+    if !getRes.flag("ok") {
+        return Json { ok: false, error: getRes.text("error") }
+    }
+    var job = getRes.get("data")
+    var execTemplate = job.get("template").kind() == "object" ? job.get("template") : Json {}
+    var taskTemplate = execTemplate.get("template").kind() == "object" ? execTemplate.get("template") : Json {}
+    var containers: Json[] = []
+    for c in taskTemplate.rows("containers") {
+        containers.push(c)
+    }
+
+    image := trim(fieldStr(fields, "image"))
+    if image != "" {
+        if containers.length == 0 {
+            containers.push(Json { image })
+        } else {
+            containers[0] = containers[0].set("image", jsonValue(image))
+        }
+    }
+
+    tcRes := intField(fields, "taskCount")
+    if !tcRes.flag("ok") { return tcRes }
+    if tcRes.flag("has") {
+        if tcRes.num("value") < 1 {
+            return Json { ok: false, error: "A job needs at least one task" }
+        }
+        execTemplate = execTemplate.set("taskCount", jsonValue(tcRes.num("value")))
+    }
+
+    parRes := intField(fields, "parallelism")
+    if !parRes.flag("ok") { return parRes }
+    if parRes.flag("has") {
+        execTemplate = execTemplate.set("parallelism", jsonValue(parRes.num("value")))
+    }
+
+    mrRes := intField(fields, "maxRetries")
+    if !mrRes.flag("ok") { return mrRes }
+    if mrRes.flag("has") {
+        taskTemplate = taskTemplate.set("maxRetries", jsonValue(mrRes.num("value")))
+    }
+
+    toRes := intField(fields, "timeoutSeconds")
+    if !toRes.flag("ok") { return toRes }
+    if toRes.flag("has") && toRes.num("value") > 0 {
+        taskTemplate = taskTemplate.set("timeout", jsonValue("" + toRes.num("value") + "s"))
+    }
+
+    taskTemplate = taskTemplate.set("containers", jsonValue(containers))
+    execTemplate = execTemplate.set("template", taskTemplate)
+    job = job.set("template", execTemplate)
+
+    res := gcpPatch(ctx, httpService, RUN_API + "/" + fullName, job)
+    if !res.flag("ok") {
+        return formattedErr("Update Cloud Run job", res, p)
+    }
+    return Json { ok: true }
+}
+
+export func updateMemorystoreValkey(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    fullName := resource.text("externalId")
+    if fullName == "" {
+        return Json { ok: false, error: "Cannot determine the Valkey instance name" }
+    }
+    current := resource.get("fields")
+    var body = Json {}
+    var mask: string[] = []
+
+    nextNodeType := trim(fieldStr(fields, "nodeType"))
+    if nextNodeType != "" && nextNodeType != fieldStr(current, "nodeType") {
+        body = body.set("nodeType", jsonValue(nextNodeType))
+        mask.push("node_type")
+    }
+
+    nextEngineVersion := trim(fieldStr(fields, "engineVersion"))
+    if nextEngineVersion != "" && nextEngineVersion != fieldStr(current, "engineVersion") {
+        body = body.set("engineVersion", jsonValue(nextEngineVersion))
+        mask.push("engine_version")
+    }
+
+    shardRes := intField(fields, "shardCount")
+    if !shardRes.flag("ok") { return shardRes }
+    if shardRes.flag("has") && shardRes.num("value") != numOrZero(current, "shardCount") {
+        if fieldStr(current, "mode") == "CLUSTER_DISABLED" {
+            return Json { ok: false, error: "Cluster-mode-disabled Valkey instances always have exactly one shard" }
+        }
+        if shardRes.num("value") < 1 {
+            return Json { ok: false, error: "A Valkey instance needs at least one shard" }
+        }
+        body = body.set("shardCount", jsonValue(shardRes.num("value")))
+        mask.push("shard_count")
+    }
+
+    repRes := intField(fields, "replicaCount")
+    if !repRes.flag("ok") { return repRes }
+    if repRes.flag("has") && repRes.num("value") != numOrZero(current, "replicaCount") {
+        if repRes.num("value") > 5 {
+            return Json { ok: false, error: "Valkey supports at most 5 replicas per shard" }
+        }
+        body = body.set("replicaCount", jsonValue(repRes.num("value")))
+        mask.push("replica_count")
+    }
+
+    protection := fieldStr(fields, "deletionProtectionEnabled")
+    if protection != "" {
+        nextProt := protection == "true"
+        curProt := current.get("deletionProtectionEnabled").kind() == "boolean" && current.flag("deletionProtectionEnabled")
+        if nextProt != curProt {
+            body = body.set("deletionProtectionEnabled", jsonValue(nextProt))
+            mask.push("deletion_protection_enabled")
+        }
+    }
+
+    if mask.length == 0 {
+        return Json { ok: true }
+    }
+
+    res := gcpPatch(
+        ctx,
+        httpService,
+        MEMORYSTORE_API + "/" + fullName + "?updateMask=" + join(mask, ","),
+        body
+    )
+    if !res.flag("ok") {
+        return formattedErr("Update Memorystore Valkey instance", res, p)
+    }
+    return Json { ok: true }
+}

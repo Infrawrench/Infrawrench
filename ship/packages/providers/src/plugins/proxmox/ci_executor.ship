@@ -1,0 +1,444 @@
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    trim, split, join, len, substring, startsWith, toLower, replace
+} from "std/str"
+import { floor, ceil, round, max, finite, parseNumber } from "std/math"
+import { now, sleep } from "std/time"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    ciTag,
+    ciJobTag,
+    ciComputeKey,
+    ciShellQuote,
+    parseCiContainerSize
+} from "@infrawrench/ship-plugin-base"
+import { pveGet, pvePost, pvePut, pveDelete, pveWaitForTask } from "./api"
+import { truthy } from "./mappers"
+import { seg } from "./constants"
+
+func defaultMachine() string { return "2vcpu-4gb" }
+export func pveCiTag() string { return "infrawrench-ci" }
+func tagsPrefix() string { return "infrawrench-ci-tags: " }
+func cloneTimeoutMs() number { return 600000 }
+func agentTimeoutMs() number { return 300000 }
+
+func ciPrivileges() Json[] {
+    return [
+        Json { permission: "VM.Clone", label: "Clone the template" },
+        Json { permission: "VM.Allocate", label: "Create the job's VM and destroy it after" },
+        Json { permission: "VM.Config.CPU", label: "Size its CPUs" },
+        Json { permission: "VM.Config.Memory", label: "Size its memory" },
+        Json { permission: "VM.Config.Options", label: "Tag it as a CI job's" },
+        Json { permission: "VM.PowerMgmt", label: "Start and stop it" },
+        Json { permission: "VM.Audit", label: "Follow it and find leftovers" },
+        Json { permission: "Datastore.AllocateSpace", label: "Give it a disk" },
+        Json { permission: "SDN.Use", label: "Attach it to the template's network bridge" }
+    ]
+}
+
+func agentPrivilege() Json {
+    return Json {
+        permission: "VM.GuestAgent.Unrestricted",
+        label: "Run the job through the guest agent (VM.Monitor on Proxmox VE 8)"
+    }
+}
+
+func requireVmKind(kind: string) Json {
+    if kind != "vm" {
+        return Json {
+            ok: false,
+            error: "Proxmox VE runs CI jobs of kind `vm` only: its API cannot run a command in a container, so `" + kind + "` is not offered."
+        }
+    }
+    return Json { ok: true }
+}
+
+export func parseMachine(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if size.kind() != "object" { return jsonValue(null) }
+    vcpus := size.num("vcpus")
+    if floor(vcpus) != vcpus { return jsonValue(null) }
+    return Json { cores: vcpus, memory: round(size.num("memoryGb") * 1024) }
+}
+
+export func vmName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func describeTags(tags: Json) string {
+    encoded := tags.kind() == "object" ? tags.encode() : "{}"
+    return "Infrawrench CI job. Destroyed when the job ends.\n" + tagsPrefix() + encoded
+}
+
+export func tagsOf(description: string) Json {
+    if description == "" { return Json {} }
+    for line in split(description, "\n") {
+        if startsWith(line, tagsPrefix()) {
+            raw := substring(line, len(tagsPrefix()), len(line))
+            parsed := readJson(raw)
+            if parsed.kind() == "object" {
+                var out = Json {}
+                for k in parsed.keys() {
+                    if parsed.get(k).kind() == "string" {
+                        out = out.set(k, parsed.get(k))
+                    }
+                }
+                return out
+            }
+        }
+    }
+    return Json {}
+}
+
+export func agentCommand(maxSeconds: number) string[] {
+    minutes := max(1, ceil(maxSeconds / 60))
+    run := join([
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "sh /run/iwci-bootstrap.sh",
+        "shutdown -h now"
+    ], "; ")
+    return [
+        "/bin/sh",
+        "-c",
+        "umask 077; cat > /run/iwci-bootstrap.sh && (setsid sh -c " + ciShellQuote(run) + " > /var/log/iwci-bootstrap.log 2>&1 < /dev/null &)"
+    ]
+}
+
+func hasCiTag(r: Json) bool {
+    raw := replace(replace(r.text("tags"), ";", " "), ",", " ")
+    for t in split(raw, " ") {
+        if toLower(trim(t)) == pveCiTag() { return true }
+    }
+    return false
+}
+
+func loadQemuGuests(cfg: Json, http: HttpHostServices) Json {
+    res := pveGet(cfg, http, "/cluster/resources", Json { "type": "vm" })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    if res.get("data").kind() == "array" {
+        for r in res.get("data").list() {
+            if r.text("type") == "qemu" { out.push(r) }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func findTemplate(all: Json[], image: string) Json {
+    wanted := trim(image)
+    var templates: Json[] = []
+    for r in all {
+        if truthy(r.get("template")) { templates.push(r) }
+    }
+    var byId: Json[] = []
+    for t in templates {
+        if t.text("vmid") == wanted { byId.push(t) }
+    }
+    var matched: Json[] = []
+    if byId.length > 0 {
+        matched = byId
+    } else {
+        for t in templates {
+            if t.text("name") == wanted { matched.push(t) }
+        }
+    }
+    if matched.length == 1 && matched[0].get("vmid").present() && matched[0].text("node") != "" {
+        return Json { ok: true, template: matched[0] }
+    }
+    if matched.length > 1 {
+        var ids: string[] = []
+        for t in matched { ids.push(t.text("vmid")) }
+        return Json {
+            ok: false,
+            error: "More than one template is named " + wanted + "; name it by VMID in `cloud.image` (" + join(ids, ", ") + ")."
+        }
+    }
+    var names: string[] = []
+    var i = 0
+    for i < templates.length && i < 10 {
+        t := templates[i]
+        tname := t.text("name")
+        names.push(t.text("vmid") + (tname != "" ? " (" + tname + ")" : ""))
+        i = i + 1
+    }
+    suffix := names.length > 0 ? " Templates: " + join(names, ", ") + "." : ""
+    return Json { ok: false, error: "No VM template " + wanted + " on this cluster." + suffix }
+}
+
+func handleOf(node: string, vmid: number, name: string) Json {
+    vmidStr := "" + vmid
+    return Json {
+        id: vmidStr,
+        region: node,
+        label: "proxmox vm " + vmidStr + " " + name + " on " + node,
+        data: Json { node, vmid: vmidStr, name }
+    }
+}
+
+func isGoneResult(res: Json) bool {
+    if res.num("status") == 404 { return true }
+    return testPattern("does not exist|no such VM|not found", "i", res.text("error"))
+}
+
+export func pveCiPreflight(cfg: Json, http: HttpHostServices, kind: string) Json {
+    kRes := requireVmKind(kind)
+    if !kRes.flag("ok") { return kRes }
+    var missing: Json[] = []
+    var problems: string[] = []
+    pRes := pveGet(cfg, http, "/access/permissions", Json {})
+    if !pRes.flag("ok") {
+        problems.push("Proxmox VE did not say what this token may do: " + pRes.text("error"))
+    } else {
+        perms := pRes.get("data")
+        var held: string[] = []
+        if perms.kind() == "object" {
+            for path in perms.keys() {
+                if !testPattern("^/($|vms|pool|storage|sdn)", "", path) { continue }
+                privs := perms.get(path)
+                if privs.kind() != "object" { continue }
+                for priv in privs.keys() {
+                    val := privs.get(priv)
+                    isOff := val.kind() == "number" && val.asNum() == 0
+                    if !isOff && !includes(held, priv) { held.push(priv) }
+                }
+            }
+        }
+        for p in ciPrivileges() {
+            if !includes(held, p.text("permission")) { missing.push(p) }
+        }
+        if !includes(held, "VM.GuestAgent.Unrestricted") && !includes(held, "VM.Monitor") {
+            missing.push(agentPrivilege())
+        }
+    }
+    gRes := loadQemuGuests(cfg, http)
+    if gRes.flag("ok") {
+        var hasTmpl = false
+        for r in gRes.rows("items") {
+            if truthy(r.get("template")) {
+                hasTmpl = true
+                break
+            }
+        }
+        if !hasTmpl {
+            problems.push("There is no VM template on this cluster. Make one with the QEMU guest agent installed and enabled (Options, QEMU Guest Agent), then name it in `cloud.image`.")
+        }
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems
+        }
+    }
+}
+
+export func pveCiTeardown(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    node := handle.get("data").text("node") != "" ? handle.get("data").text("node") : handle.text("region")
+    vmid := handle.get("data").text("vmid") != "" ? handle.get("data").text("vmid") : handle.text("id")
+    vm := "/nodes/" + seg(node) + "/qemu/" + seg(vmid)
+    curRes := pveGet(cfg, http, vm + "/status/current", Json {})
+    if !curRes.flag("ok") {
+        if isGoneResult(curRes) { return Json { ok: true } }
+        return curRes
+    }
+    if curRes.get("data").text("status") == "running" {
+        stopRes := pvePost(cfg, http, vm + "/status/stop", Json { timeout: 30 })
+        if !stopRes.flag("ok") {
+            if isGoneResult(stopRes) { return Json { ok: true } }
+            return stopRes
+        }
+        stopUpid := stopRes.get("data").asText()
+        if stopUpid != "" {
+            wStop := pveWaitForTask(cfg, http, node, stopUpid, 120000, 2000)
+            if !wStop.flag("ok") {
+                if isGoneResult(wStop) { return Json { ok: true } }
+                return wStop
+            }
+        }
+    }
+    delRes := pveDelete(cfg, http, vm, Json { purge: 1, "destroy-unreferenced-disks": 1 })
+    if !delRes.flag("ok") {
+        if isGoneResult(delRes) { return Json { ok: true } }
+        return delRes
+    }
+    delUpid := delRes.get("data").asText()
+    if delUpid != "" {
+        wDel := pveWaitForTask(cfg, http, node, delUpid, 300000, 2000)
+        if !wDel.flag("ok") && !isGoneResult(wDel) { return wDel }
+    }
+    return Json { ok: true }
+}
+
+export func pveCiStart(cfg: Json, http: HttpHostServices, spec: Json) Json {
+    kRes := requireVmKind(spec.text("kind"))
+    if !kRes.flag("ok") { return kRes }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "A Proxmox VE CI job gets the template's devices; `cloud.gpu` is not offered." }
+    }
+    image := spec.text("image")
+    if image == "" {
+        return Json { ok: false, error: "Name the VM template to clone in `cloud.image` (its VMID or its name)." }
+    }
+    machine := spec.text("machine") != "" ? spec.text("machine") : defaultMachine()
+    size := parseMachine(machine)
+    if !size.present() {
+        return Json {
+            ok: false,
+            error: "`cloud.machine` for a Proxmox VE job is whole vCPUs and memory, like " + defaultMachine() + ", not " + machine + "."
+        }
+    }
+    name := vmName(spec)
+    gRes := loadQemuGuests(cfg, http)
+    if !gRes.flag("ok") { return gRes }
+    all := gRes.rows("items")
+
+    for r in all {
+        if r.text("name") == name && hasCiTag(r) && r.get("vmid").present() && r.text("node") != "" {
+            cfgRes := pveGet(cfg, http, "/nodes/" + seg(r.text("node")) + "/qemu/" + r.num("vmid") + "/config", Json {})
+            if !cfgRes.flag("ok") { return cfgRes }
+            descTags := tagsOf(cfgRes.get("data").text("description"))
+            if descTags.text(ciJobTag()) == spec.get("tags").text(ciJobTag()) {
+                return Json { ok: true, handle: handleOf(r.text("node"), r.num("vmid"), name) }
+            }
+        }
+    }
+
+    tmplRes := findTemplate(all, image)
+    if !tmplRes.flag("ok") { return tmplRes }
+    template := tmplRes.get("template")
+    tmplNode := template.text("node")
+    tmplVmid := template.num("vmid")
+    node := spec.text("region") != "" ? spec.text("region") : tmplNode
+
+    idRes := pveGet(cfg, http, "/cluster/nextid", Json {})
+    if !idRes.flag("ok") { return idRes }
+    newid := idRes.get("data").kind() == "number" ? idRes.get("data").asNum() : parseNumber(idRes.get("data").asText())
+    if !finite(newid) {
+        return Json { ok: false, error: "Proxmox VE returned invalid nextid" }
+    }
+
+    var cloneParams = Json {
+        newid,
+        name,
+        description: describeTags(spec.get("tags"))
+    }
+    if node != tmplNode { cloneParams = cloneParams.set("target", jsonValue(node)) }
+    cloneRes := pvePost(cfg, http, "/nodes/" + seg(tmplNode) + "/qemu/" + tmplVmid + "/clone", cloneParams)
+    if !cloneRes.flag("ok") { return cloneRes }
+    upid := cloneRes.get("data").asText()
+    handle := handleOf(node, newid, name)
+
+    wClone := pveWaitForTask(cfg, http, tmplNode, upid, cloneTimeoutMs(), 2000)
+    if !wClone.flag("ok") {
+        pveCiTeardown(cfg, http, handle)
+        return wClone
+    }
+    if !wClone.flag("finished") {
+        pveCiTeardown(cfg, http, handle)
+        return Json { ok: false, error: "Cloning template " + tmplVmid + " did not finish in 10 minutes." }
+    }
+
+    vm := "/nodes/" + seg(node) + "/qemu/" + newid
+    putRes := pvePut(cfg, http, vm + "/config", Json {
+        cores: size.num("cores"),
+        memory: size.num("memory"),
+        agent: "1",
+        tags: pveCiTag(),
+        description: describeTags(spec.get("tags"))
+    })
+    if !putRes.flag("ok") {
+        pveCiTeardown(cfg, http, handle)
+        return putRes
+    }
+
+    startRes := pvePost(cfg, http, vm + "/status/start", Json {})
+    if !startRes.flag("ok") {
+        pveCiTeardown(cfg, http, handle)
+        return startRes
+    }
+    startUpid := startRes.get("data").asText()
+    if startUpid != "" {
+        wStart := pveWaitForTask(cfg, http, node, startUpid, 120000, 2000)
+        if !wStart.flag("ok") {
+            pveCiTeardown(cfg, http, handle)
+            return wStart
+        }
+    }
+
+    deadline := now() + agentTimeoutMs()
+    for {
+        pingRes := pvePost(cfg, http, vm + "/agent/ping", Json {})
+        if pingRes.flag("ok") { break }
+        if now() >= deadline {
+            pveCiTeardown(cfg, http, handle)
+            return Json {
+                ok: false,
+                error: "The VM's QEMU guest agent did not answer in 5 minutes. Install and enable qemu-guest-agent in template " + tmplVmid + "."
+            }
+        }
+        sleep(5000)
+    }
+
+    execRes := pvePost(cfg, http, vm + "/agent/exec", Json {
+        command: agentCommand(spec.num("maxSeconds")),
+        "input-data": spec.text("bootstrap")
+    })
+    if !execRes.flag("ok") {
+        pveCiTeardown(cfg, http, handle)
+        return execRes
+    }
+
+    return Json { ok: true, handle }
+}
+
+export func pveCiStatus(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    node := handle.get("data").text("node") != "" ? handle.get("data").text("node") : handle.text("region")
+    vmid := handle.get("data").text("vmid") != "" ? handle.get("data").text("vmid") : handle.text("id")
+    res := pveGet(cfg, http, "/nodes/" + seg(node) + "/qemu/" + seg(vmid) + "/status/current", Json {})
+    if !res.flag("ok") {
+        if isGoneResult(res) { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    cur := res.get("data")
+    lk := cur.text("lock")
+    if lk == "clone" || lk == "create" {
+        return Json { ok: true, status: Json { state: "starting" } }
+    }
+    if cur.text("status") == "running" {
+        return Json { ok: true, status: Json { state: "running" } }
+    }
+    qmp := cur.text("qmpstatus")
+    var st = Json { state: "stopped" }
+    if qmp != "" { st = st.set("detail", jsonValue(qmp)) }
+    return Json { ok: true, status: st }
+}
+
+export func pveCiListTagged(cfg: Json, http: HttpHostServices, tagKey: string) Json {
+    if tagKey != ciTag() && toLower(tagKey) != pveCiTag() {
+        return Json { ok: true, items: [] }
+    }
+    gRes := loadQemuGuests(cfg, http)
+    if !gRes.flag("ok") { return gRes }
+    var out: Json[] = []
+    for r in gRes.rows("items") {
+        if !hasCiTag(r) || !r.get("vmid").present() || r.text("node") == "" || truthy(r.get("template")) {
+            continue
+        }
+        cfgRes := pveGet(cfg, http, "/nodes/" + seg(r.text("node")) + "/qemu/" + r.num("vmid") + "/config", Json {})
+        tags := cfgRes.flag("ok") ? tagsOf(cfgRes.get("data").text("description")) : Json {}
+        var finalTags = tags
+        if finalTags.keys().length == 0 {
+            finalTags = finalTags.set(ciTag(), jsonValue(""))
+        }
+        rname := r.text("name") != "" ? r.text("name") : r.text("vmid")
+        out.push(Json {
+            handle: handleOf(r.text("node"), r.num("vmid"), rname),
+            tags: finalTags,
+            live: r.text("status") == "running" || r.text("lock") == "clone"
+        })
+    }
+    return Json { ok: true, items: out }
+}

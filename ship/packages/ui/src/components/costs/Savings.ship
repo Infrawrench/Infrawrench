@@ -1,0 +1,258 @@
+import { costAmount } from "../charts/values"
+import { ResourceName, SavingResources } from "./SavingResources"
+import { Seats } from "./Seats"
+import { Remediation, RemediateToggle } from "./Remediation"
+import { dateLabel } from "../records"
+import { IdleRules } from "./IdleRules"
+import { RealizedSavings } from "./RealizedSavings"
+import { saveRecord, removeRecord } from "./feeds"
+import { Heading, secondary, Empty } from "./Labels"
+
+func ScheduleRow(schedule: Json, save: (job: Json) => void) {
+    var showing = ""
+    info := schedule.get("remediation")
+    target := schedule.text("id") + ":" + info.encode()
+    open := showing == target
+    return (
+        <div class="rounded-xl border border-border p-3 flex flex-col gap-2 text-xs">
+            <div class="flex gap-2 items-center">
+                <div class="flex flex-1 min-w-0 flex-col gap-1">
+                    <ResourceName item={schedule} save={save} />
+                    <span class="text-on-surface-faint">{schedule.text("accountName") + " · " +
+                        (schedule.flag("paused") ? "Paused" : schedule.text("nextTransitionAction") + " " + dateLabel(schedule.text("nextTransitionAt"),"short"))}</span>
+                    {schedule.text("lastRunError") != "" ? <span class="text-danger">{schedule.text("lastRunError")}</span> : null}
+                </div>
+                {schedule.get("projectedMonthlySaving").present() ? <span>{costAmount(schedule.num("projectedMonthlySaving"),schedule.text("currency")) + "/mo"}</span> : null}
+                <RemediateToggle info={info} open={open} toggle={() => { showing = open ? "" : target }} />
+                <button class="underline" onClick={() => { save(saveRecord("/schedules",schedule.text("id"),Json { paused: !schedule.flag("paused") })) }}>
+                    {schedule.flag("paused") ? "Resume" : "Pause"}
+                </button>
+                <button class="underline hover:text-danger" onClick={() => { save(removeRecord("/schedules",schedule,"Delete this sleep schedule?")) }}>Delete</button>
+            </div>
+            {open ? <Remediation info={info} oneClickLabel="" /> : null}
+        </div>
+    )
+}
+
+func SleepSchedules(data: Json, save: (job: Json) => void) {
+    return (
+        <div class="flex flex-col gap-2">
+            {data.rows("schedules").length == 0 ? <Empty text="No schedules yet. Add one from a stoppable resource's Schedule tab." /> : null}
+            {data.rows("schedules").map((schedule) => (<ScheduleRow schedule={schedule} save={save} />))}
+        </div>
+    )
+}
+
+export func Savings(org: string, token: string, trackers: Json, topic: string, data: Json, save: (job: Json) => void, reload: (path: string) => void) {
+    var rules = false
+    if topic == "realized" { return <RealizedSavings org={org} token={token} data={data} save={save} reload={reload} /> }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between gap-3">
+                <Heading title={topic == "orphans" ? "Potential savings" : topic == "rightsizing" ? "Oversized" : topic == "support" ? "Extended support" : topic == "seats" ? "Seats" : "Sleep schedules"} summary={topic == "orphans" ? "Resources that look orphaned or idle, based on the state your accounts last synced." :
+                    topic == "rightsizing" ? "Machines well under their size at p95 over the last " + data.text("windowDays") + " days, with the smallest size that still fits." :
+                    topic == "seats" ? "Paid SaaS seats nobody used in " + data.text("inactiveDays") + " days, people paying for two tools that do the same job, and seats on a dearer tier than their usage needs." :
+                    topic == "support" ? "Clusters and databases on paid extended-support or soon-forced-upgrade versions, with the monthly saving from upgrading. Looks " + data.text("leadDays") + " days ahead." : "Resources that stop and start on a schedule."} />
+                {topic == "orphans" && org != "" ? <button class={secondary()} ariaExpanded={rules} onClick={() => { rules = !rules }}>Idle rules</button> : null}
+                <button class={secondary()} onClick={() => {
+                    if topic == "seats" { save(Json { method: "POST", path: "/seats/refresh" }) }
+                    else { reload(topic == "rightsizing" ? "/rightsizing?refresh=true" : topic == "support" ? "/extended-support?refresh=true" : "") }
+                }}>Refresh</button>
+            </div>
+            {rules && topic == "orphans" ? <IdleRules org={org} token={token} save={save} close={() => { rules = false }} /> : null}
+            {topic == "schedules" ? <SleepSchedules data={data} save={save} /> :
+                topic == "seats" ? <Seats data={data} save={save} /> :
+                <SavingResources data={data} topic={topic} trackers={trackers} save={save} />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, assertJsonEq, fail, renderHtml, controlClick } from "std/testing"
+    import { changeRoute } from "../changes/model"
+    import { resourceJob, resizeRequest, seatRequest, seatSettings, savingIssue } from "./savingsActions"
+
+    [test]
+    func schedule_row_disclosure_toggles_remediation_without_submitting() {
+        supplied := Json {
+            iac: Json {
+                address: "example_machine.small",
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ],
+                attributeChanges: []
+            },
+            placeholders: [],
+            commands: []
+        }
+        schedule := Json { id: "one", paused: true, remediation: supplied }
+        rejectSave := (_job: Json) => { fail("Unexpected save during schedule disclosure") }
+        rejectReload := (_path: string) => { fail("Unexpected reload during schedule disclosure") }
+
+        row := ScheduleRow(schedule, rejectSave)
+        assert(!contains(renderHtml(row), "fixture:review"))
+        controlClick(row, "Remediate")
+        openHtml := renderHtml(row)
+        assertContains(openHtml, "aria-expanded=\"true\"")
+        assertContains(openHtml, "fixture:review")
+        assertContains(openHtml, "Ready-to-run commands")
+        controlClick(row, "Hide commands")
+        assert(!contains(renderHtml(row), "fixture:review"))
+
+        pageHtml := renderHtml(Savings("", "", Json {}, "schedules", Json { schedules: [schedule] }, rejectSave, rejectReload))
+        assertContains(pageHtml, "Sleep schedules")
+        assertContains(pageHtml, ">Remediate<")
+    }
+
+    [test]
+    func detector_rows_link_to_detail_route_and_require_resize_confirmation() {
+        resource := Json {
+            id: "worker/2",
+            displayName: "Worker",
+            pluginId: "sample",
+            resourceTypeId: "server",
+            sizeFieldKey: "size",
+            currentSize: Json { id: "large", label: "Large", vcpus: 8, memoryMb: 8192 },
+            recommendedSize: Json { id: "medium", label: "Medium", vcpus: 4, memoryMb: 4096 },
+            cpuP95: 12,
+            projectedCpuP95: 24,
+            memoryMeasured: false,
+            monthlySaving: 15,
+            monthlyKgCo2eSaving: 2,
+            currency: "USD",
+            resizeNote: "An interruption is possible",
+        }
+        candidate := resource.set("accountId", "cloud/test").set("resourceId", "worker/2")
+        target := resourceJob(candidate)
+        assertEq(changeRoute(target.encode()), "/resource/cloud%2Ftest/worker%2F2?plugin=sample&type=server")
+        assertEq(resourceJob(candidate.set("idle", Json { hasResource: false })).text("action"), "")
+
+        resize := resizeRequest(resource, "cloud/test")
+        assertEq(resize.text("path"), "/resources/update")
+        assertEq(resize.text("method"), "POST")
+        assertEq(resize.text("confirm"), "Apply resize")
+        assertJsonEq(resize.get("body"), Json {
+            accountId: "cloud/test",
+            resourceId: "worker/2",
+            pluginId: "sample",
+            resourceTypeId: "server",
+            fields: Json { size: "medium" },
+        })
+        for info in [
+            "Worker",
+            "Large",
+            "Medium",
+            "12%",
+            "24%",
+            "isn't measured",
+            "An interruption is possible",
+        ] {
+            assertContains(resize.text("prompt"), info)
+        }
+        for badPatch in [
+            Json { sizeFieldKey: "" },
+            Json { recommendedSize: Json {} },
+            Json { recommendedSize: resource.get("currentSize") },
+            Json { id: ".." },
+        ] {
+            assert(resizeRequest(resource.merge(badPatch), "cloud/test").text("error") != "")
+        }
+
+        issue := savingIssue(candidate, "oversized")
+        assertEq(issue.text("sourceKind"), "oversized")
+        assertEq(issue.text("sourceId"), "worker/2")
+        assertEq(issue.text("resourceId"), "worker/2")
+        assertEq(savingIssue(candidate.set("releaseId", "2026"), "extended_support").text("sourceId"), "worker/2#2026")
+
+        rejectSave := (_job: Json) => { fail("Unexpected mutation") }
+        rejectReload := (_path: string) => { fail("Unexpected reload") }
+        screen := renderHtml(Savings(
+            "",
+            "",
+            Json { jira: Json { available: true } },
+            "rightsizing",
+            Json { accounts: [Json { accountId: "cloud/test", accountName: "Demo", resources: [resource] }] },
+            rejectSave,
+            rejectReload,
+        ))
+        for label in ["Worker", "Apply resize", "File in Jira", "projected 24%"] {
+            assertContains(screen, label)
+        }
+    }
+
+    [test]
+    func seat_removal_applies_only_to_matching_removable_inactive_or_duplicate_seats() {
+        seat := Json {
+            id: "qa/1",
+            accountName: "Demo",
+            name: "Sample holder",
+            removable: true,
+            product: "Editor",
+            seatType: "Pro",
+            removalNote: "Effective at end of cycle",
+        }
+        finding := Json { seatId: "qa/1", kind: "inactive", monthlySaving: 9, currency: "USD" }
+
+        removal := seatRequest(seat, finding)
+        assertEq(removal.text("path"), "/seats/qa%2F1/remove")
+        assertEq(removal.text("method"), "POST")
+        assertEq(removal.text("confirm"), "Remove seat")
+        for key in ["Sample holder", "Editor", "Demo", "Effective at end of cycle"] {
+            assertContains(removal.text("prompt"), key)
+        }
+        for badSeat in [
+            seat.set("removable", false),
+            seat.set("pendingRemovalOn", "2026-12-31"),
+            seat.set("id", "other"),
+        ] {
+            assert(seatRequest(badSeat, finding).text("error") != "")
+        }
+        assert(seatRequest(seat, finding.set("kind", "downgrade")).text("error") != "")
+
+        for days in [7, 30, 365] {
+            assertJsonEq(seatSettings("" + days), Json {
+                method: "PUT",
+                path: "/seats/settings",
+                body: Json { inactiveDays: days },
+            })
+        }
+        for badDays in ["0", "6", "366", "15.5"] {
+            assert(seatSettings(badDays).text("error") != "")
+        }
+
+        rejectSave := (_job: Json) => { fail("Unexpected mutation") }
+        rejectReload := (_path: string) => { fail("Unexpected reload") }
+        screen := renderHtml(Savings(
+            "",
+            "",
+            Json { jira: Json { available: true } },
+            "seats",
+            Json { seats: [seat], findings: [finding], inactiveDays: 30 },
+            rejectSave,
+            rejectReload,
+        ))
+        for label in ["Sample holder", "Remove seat", "30+ days", "Show all 1 seats"] {
+            assertContains(screen, label)
+        }
+    }
+
+    [test]
+    func orphaned_resources_expose_idle_rules_only_when_connected_to_org() {
+        noopSave := (_job: Json) => {}
+        noopReload := (_path: string) => {}
+        connected := renderHtml(Savings("test-org", "", Json {}, "orphans", Json { accounts: [] }, noopSave, noopReload))
+        assertContains(connected, "Idle rules")
+        assertContains(connected, "Refresh")
+
+        local := renderHtml(Savings("", "", Json {}, "orphans", Json { accounts: [] }, noopSave, noopReload))
+        assertContains(local, "Refresh")
+        assert(!contains(local, "Idle rules"))
+    }
+}

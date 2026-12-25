@@ -1,0 +1,122 @@
+import { jsonSubArray, jsonField } from "std/json"
+import { parseNumber } from "std/math"
+import { trim, toLower, containsText } from "std/str"
+import { ResourceInput, dateFieldValue, dateFieldInput, resourceOptions } from "./form"
+import { DiskSlider } from "./DiskSlider"
+import { SelectPicker } from "./SelectPicker"
+import { ResourcePicker } from "./ResourcePicker"
+import { HostnameField } from "./fields/HostnameField"
+import { KeyPicker } from "./fields/KeyPicker"
+import { PolicyPicker } from "./fields/PolicyPicker"
+import { RowsField } from "./fields/RowsField"
+
+func chips(options: string[]) bool {
+    if options.length > 4 { return false }
+    for item in options {
+        label := jsonField(item,"label")
+        if jsonField(item,"description") != "" || label.length >= 28 { return false }
+    }
+    return true
+}
+
+func offered(option: string, filter: string) bool {
+    choices := jsonSubArray(option,"availableFor")
+    if filter == "" || choices.length == 0 { return true }
+    for c in choices {
+        if jsonField("{\"choice\":" + c + "}","choice") == filter { return true }
+    }
+    return false
+}
+
+func searchOptions(options: string[], term: string, filter: string) string[] {
+    var results: string[] = []
+    for row in options {
+        title := jsonField(row,"label") + " " + jsonField(row,"id") + " " + jsonField(row,"description") + " " + jsonField(row,"location")
+        if offered(row,filter) && containsText(toLower(title),toLower(trim(term))) { results.push(row) }
+    }
+    return results
+}
+
+export func ProviderField(instance: string, org: string, token: string, account: string, input: ResourceInput, region: string, prices: string, filter: string, locked: bool, edit: (key: string, value: string) => void) {
+    var last = ""
+    var term = ""
+    if last != instance + "/" + input.key { last = instance + "/" + input.key; term = "" }
+    field := input.field
+    kind := jsonField(field,"kind")
+    label := jsonField(field,"label")
+    value := input.value
+    id := "resource-field-" + input.key
+    required := jsonField(field,"required") == "true"
+    placeholder := jsonField(field,"placeholder")
+    description := jsonField(field,"description")
+    mode := jsonField(field,"datetimeMode")
+    options := resourceOptions(field)
+    matches := searchOptions(options,term,filter)
+    control := "w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface focus:border-accent-subtle"
+    return (
+        <div class={kind == "code" ? "flex flex-col flex-1 min-h-0 min-w-0" : "flex flex-col gap-2 shrink-0"}>
+            <div class={kind == "code" ? "flex items-center gap-1 px-4 py-2 border-b border-border" : "flex items-center gap-1"}>
+                <span class="text-xs font-medium text-on-surface-tertiary">{label}</span>
+                {required ? (<span class="text-xs text-danger">*</span>) : null}
+            </div>
+            {kind == "code" ? (
+                <textarea codeEditor id={id} ariaLabel={label} value={value} readOnly={locked} spellCheck="false" class="bg-surface-sunken flex-1 min-h-0 text-xs font-mono px-3 py-2" onInput={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "disk-slider" ? (
+                <DiskSlider id={id} field={field} value={value} locked={locked} change={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "resource-picker" ? (
+                <ResourcePicker instance={instance} org={org} token={token} account={account} field={field} region={region} value={value} locked={locked} pick={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "policy-picker" ? (
+                <PolicyPicker owner={last} raw={field} value={value} locked={locked} edit={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "string-list" || kind == "json-schema" || (kind == "key-value-list" && jsonSubArray(field,"entryValueOptions").length > 0) ? (
+                <RowsField owner={last} raw={field} value={value} locked={locked} edit={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "ssh-key-picker" ? (
+                <KeyPicker owner={last} org={org} token={token} value={value} locked={locked} edit={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "hostname" && jsonField(field,"hostnameSuffix") != "" ? (
+                <HostnameField raw={field} value={value} locked={locked} edit={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "select" && chips(options) ? (
+                <div class="flex gap-2 flex-wrap" role="group" ariaLabel={label}>
+                    {options.map((option) => (
+                        <button disabled={locked} ariaPressed={value == jsonField(option,"id")}
+                            class={value == jsonField(option,"id") ? "px-4 py-2 rounded-lg border text-sm border-accent bg-accent-muted text-accent-on-muted" : "px-4 py-2 rounded-lg border text-sm border-border-strong bg-surface-overlay/50 text-on-surface-tertiary hover:border-border-strong"}
+                            onClick={() => { edit(input.key,jsonField(option,"id")) }}>{jsonField(option,"label")}</button>
+                    ))}
+                </div>
+            ) : kind == "select" ? (
+                <SelectPicker instance={instance} id={id} options={options} value={value} locked={locked} choose={(next: string) => { edit(input.key,next) }} />
+            ) : options.length > 0 ? (
+                <div class="flex flex-col gap-2">
+                    <input id={id} ariaLabel={"Search " + label} value={term} disabled={locked} placeholder="Search…" class={control} onInput={(v: string) => { term = v }} />
+                    <div class="flex flex-col gap-1.5 max-h-52 overflow-y-auto">
+                        {matches.map((option) => (
+                            <button ariaLabel={jsonField(option,"label")} ariaPressed={value == jsonField(option,"id")} disabled={locked}
+                                class={value == jsonField(option,"id") ? "flex flex-col items-start p-2 rounded-lg border border-accent bg-accent-muted" : "flex flex-col items-start p-2 rounded-lg border border-border hover:border-border-strong"}
+                                onClick={() => { edit(input.key,jsonField(option,"id")) }}>
+                                <span class="text-sm text-on-surface-secondary">{jsonField(option,"label")}</span>
+                                {kind == "size-picker" ? (
+                                    <div class="flex items-center gap-2 text-xs text-on-surface-muted">
+                                        <span>{jsonField(option,"vcpus") + " vCPU · " + (parseNumber(jsonField(option,"memoryMb")) / 1024) + " GB"}</span>
+                                        <span class="text-success">{jsonField(prices,jsonField(option,"id"))}</span>
+                                    </div>
+                                ) : null}
+                                {kind == "region-picker" && jsonField(option,"location") != "" ? (<span class="text-xs text-on-surface-muted">{jsonField(option,"location")}</span>) : null}
+                                {kind == "disk-picker" ? (<span class="text-xs text-on-surface-muted">{jsonField(option,"sizeGb") + " GB · " + jsonField(option,"zone")}</span>) : null}
+                                {jsonField(option,"description") != "" ? (<span class="text-xs text-on-surface-muted whitespace-normal">{jsonField(option,"description")}</span>) : null}
+                                {jsonField(option,"id") != jsonField(option,"label") ? (<span class="text-xs text-on-surface-muted font-mono">{jsonField(option,"id")}</span>) : null}
+                            </button>
+                        ))}
+                        {matches.length == 0 ? (<span class="text-xs text-on-surface-muted">No matches</span>) : null}
+                    </div>
+                </div>
+            ) : kind == "password" ? (
+                <input type="password" autoComplete="new-password" spellCheck="false" ariaLabel={label} id={id} disabled={locked} value={value} class={control} placeholder={placeholder} onInput={(v: string) => { edit(input.key,v) }} />
+            ) : kind == "datetime" ? (
+                <input type={mode == "date" ? "date" : "datetime-local"} id={id} ariaLabel={label} disabled={locked} class={control} value={dateFieldValue(mode,value)} onInput={(v: string) => { edit(input.key,dateFieldInput(mode,v)) }} />
+            ) : jsonField(field,"multiline") == "true" ? (
+                <textarea id={id} ariaLabel={label} readOnly={locked} value={value} placeholder={placeholder} class={control + " h-28 font-mono"} onInput={(v: string) => { edit(input.key,v) }} />
+            ) : (
+                <input type={kind == "number" ? "number" : "text"} ariaLabel={label} id={id} disabled={locked} value={value} placeholder={placeholder} class={control} onInput={(v: string) => { edit(input.key,v) }} />
+            )}
+            {description != "" ? (<span class="text-xs text-on-surface-muted whitespace-normal">{description}</span>) : null}
+        </div>
+    )
+}

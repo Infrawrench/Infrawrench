@@ -1,0 +1,150 @@
+import { trim, toUpper } from "std/str"
+import { nullable, dateLabel } from "../../records"
+import { primary } from "../styles"
+import { compactInput, Alert } from "./controls"
+import { SourceDetail } from "./SourceDetail"
+
+func sourceSummary(row: Json) string {
+    last := dateLabel(row.text("lastUploadAt"),"instant")
+    currency := row.text("defaultCurrency")
+    return "" + row.num("uploadCount") + " upload(s)" + (last == "" ? "" : " · last " + last) +
+        (currency == "" ? "" : " · default currency " + currency)
+}
+
+func SourceForm(row: Json, page: Json, cancel: () => void, onAction: (job: Json) => void) {
+    id := row.text("id")
+    scope := page.text("scope") + "/" + id
+    var owner = ""
+    var name = ""
+    var currency = ""
+    var description = ""
+    var done = ""
+    saved := page.get("saved")
+    if owner != scope {
+        owner = scope; done = saved.text("ticket")
+        name = row.text("name"); currency = row.text("defaultCurrency"); description = row.text("description")
+    }
+    if done != saved.text("ticket") {
+        done = saved.text("ticket")
+        if id == "" && saved.text("action") == "add" { name = ""; description = ""; currency = "" }
+    }
+    busy := page.text("pending") != ""
+    submit := () => {
+        if busy || trim(name) == "" { return }
+        body := Json { name: trim(name), description: nullable(trim(description)), defaultCurrency: nullable(toUpper(trim(currency))) }
+        onAction(Json { action: id == "" ? "add" : "update", id, body })
+    }
+    return (
+        <div class="flex flex-col p-4 gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+                <input id={"cost-source-name-" + id} ariaLabel="Source name" placeholder="e.g. Colo invoices" maxLength={80}
+                    value={name} class={compactInput() + " w-56"} disabled={busy} onInput={(v) => { name = v }} />
+                <input id={"cost-source-currency-" + id} ariaLabel="Default currency" title="Used for files with no currency column"
+                    placeholder="Default currency (optional)" maxLength={3} value={currency} class={compactInput() + " w-52"}
+                    disabled={busy} onInput={(v) => { currency = v }} />
+            </div>
+            <input id={"cost-source-description-" + id} ariaLabel="Description" placeholder="Description (optional)" maxLength={500}
+                value={description} class={compactInput() + " w-full"} disabled={busy} onInput={(v) => { description = v }} />
+            <div class="flex gap-2">
+                <button class={primary()} disabled={busy || trim(name) == ""} onClick={submit}>{id == "" ? "Add" : "Save"}</button>
+                {id != "" ? <button class="px-3 py-1.5 text-sm text-on-surface-muted hover:text-on-surface-secondary" disabled={busy} onClick={cancel}>Cancel</button> : null}
+            </div>
+        </div>
+    )
+}
+
+export func CustomSources(org: string, token: string, page: Json, onAction: (job: Json) => void) {
+    var owner = ""
+    var opened = ""
+    var editing = ""
+    var done = ""
+    if owner != page.text("scope") {
+        owner = page.text("scope"); opened = ""; editing = ""; done = ""
+    }
+    saved := page.get("saved")
+    if done != saved.text("ticket") {
+        done = saved.text("ticket")
+        if saved.text("action") == "update" { editing = "" }
+        if saved.text("removed") != "" && saved.text("upload") == "" {
+            if opened == saved.text("removed") { opened = "" }
+            if editing == saved.text("removed") { editing = "" }
+        }
+    }
+    write := page.flag("write")
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <div class="flex flex-col">
+                <h1 class="text-xl font-semibold">Custom Cost Sources</h1>
+                <p class="text-sm text-on-surface-muted mt-1 whitespace-normal">Spend with no integration, like a colo bill or SaaS invoice. Upload a CSV or FinOps FOCUS file into a named source, which then appears as its own provider in cost reports and budgets.</p>
+            </div>
+            <Alert page={page} onAction={onAction} />
+            {page.flag("loaded") ? (
+                <div class="flex flex-col gap-4">
+                    {page.rows("items").length == 0 ? (
+                        <p class="text-sm text-on-surface-muted whitespace-normal">No custom cost sources yet. Add one below, then upload a file into it.</p>
+                    ) : null}
+                    {page.rows("items").map((row) => (
+                        <div class="flex flex-col border border-border rounded-xl">
+                            {editing == row.text("id") && write ? (
+                                <SourceForm row={row} page={page} cancel={() => { editing = "" }} onAction={onAction} />
+                            ) : (
+                                <div class="flex items-start gap-3 px-4 py-3">
+                                    <div class="flex flex-col flex-1 min-w-0">
+                                        <span class="text-sm font-medium text-on-surface-secondary">{row.text("name")}</span>
+                                        {row.text("description") != "" ? <span class="text-xs text-on-surface-muted mt-0.5 whitespace-normal">{row.text("description")}</span> : null}
+                                        <span class="text-xs text-on-surface-faint mt-1 whitespace-normal">{sourceSummary(row)}</span>
+                                    </div>
+                                    <div class="flex items-center gap-3 shrink-0 text-xs">
+                                        <button class="text-info hover:text-info-strong" onClick={() => { opened = opened == row.text("id") ? "" : row.text("id") }}>
+                                            {opened == row.text("id") ? "Close" : write ? "Upload & history" : "History"}
+                                        </button>
+                                        {write ? <button class="text-on-surface-muted hover:text-on-surface-secondary" onClick={() => { editing = row.text("id") }}>Edit</button> : null}
+                                        {write ? <button class="text-danger hover:text-danger-strong" onClick={() => {
+                                            onAction(Json { action: "delete", row, question: "Delete \"" + row.text("name") + "\" and all of its spend? Its " + row.num("uploadCount") + " upload(s) are removed from every cost report, budget and export. This cannot be undone." })
+                                        }}>Delete</button> : null}
+                                    </div>
+                                </div>
+                            )}
+                            {opened == row.text("id") ? <SourceDetail org={org} token={token} source={row} page={page} onAction={onAction} /> : null}
+                        </div>
+                    ))}
+                    {write ? (
+                        <div class="flex flex-col border border-border rounded-xl bg-surface-raised/50">
+                            <h2 class="text-sm font-semibold px-4 pt-4">Add a custom cost source</h2>
+                            <SourceForm row={Json {}} page={page} cancel={() => {}} onAction={onAction} />
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, controlHtml, controlClick, controlInput } from "std/testing"
+
+    [test]
+    func custom_source_fields_submit_trimmed_name_optional_description_and_uppercase_currency() {
+        var jobs: Json[] = []
+        page := Json { scope: "fixture", loaded: true, write: true, items: [] }
+        view := SourceForm(Json {}, page, () => {}, (job: Json) => { jobs.push(job) })
+
+        assertContains(controlHtml(view, "Add"), " disabled")
+        controlInput(view, "Source name", "  Colo  ")
+        controlInput(view, "Description", " ")
+        controlInput(view, "Default currency", "gbp")
+        addHtml := controlHtml(view, "Add")
+        assert(!contains(addHtml, " disabled>") && !contains(addHtml, " disabled "))
+        controlClick(view, "Add")
+
+        assertEq(jobs.length, 1)
+        assertEq(jobs[0].text("action"), "add")
+        assertEq(jobs[0].text("id"), "")
+        body := jobs[0].get("body")
+        assertEq(body.text("name"), "Colo")
+        assert(!body.get("description").present())
+        assertEq(body.text("defaultCurrency"), "GBP")
+    }
+}

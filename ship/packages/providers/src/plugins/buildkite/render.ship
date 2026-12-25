@@ -1,0 +1,1000 @@
+import { readJson, jsonValue } from "std/json"
+import { trim, split, len, substring, replace } from "std/str"
+import { floor, round, fixed, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { pluginId, jobLabel, secondsBetween } from "./mappers"
+import { defaultMetricsWindowMs } from "./metrics"
+
+const DETAIL_BUILDS = "__builds__"
+const DETAIL_JOBS = "__jobs__"
+const DETAIL_ANNOTATIONS = "__annotations__"
+const DETAIL_ARTIFACTS = "__artifacts__"
+const DETAIL_CLUSTERS = "__clusters__"
+const DETAIL_BUSY_PIPELINES = "__busyPipelines__"
+const DETAIL_QUEUES = "__queues__"
+
+func fmtNum(val: Json, digits: number) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    return numberText(val.asNum(), "en-US", "", -1, digits)
+}
+
+export func formatDuration(secsVal: Json) string {
+    if secsVal.kind() != "number" || !finite(secsVal.asNum()) { return "" }
+    s := round(secsVal.asNum())
+    h := floor(s / 3600)
+    m := floor((s % 3600) / 60)
+    rest := s % 60
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + rest + "s" }
+    return "" + rest + "s"
+}
+
+func formatBytesShort(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    units := ["B", "KB", "MB", "GB"]
+    var v = val.asNum()
+    var i = 0
+    for v >= 1024 && i < units.length - 1 {
+        v = v / 1024
+        i = i + 1
+    }
+    return fixed(v, i == 0 ? 0 : 1) + " " + units[i]
+}
+
+func stripHtml(html: string) string {
+    var out = html
+    for m in findMatches("<br\\s*/?>", "i", out).list() {
+        parts := m.list()
+        if parts.length > 0 { out = replace(out, parts[0].asText(), "\n") }
+    }
+    for m in findMatches("</(p|div|li|h[0-9])>", "i", out).list() {
+        parts := m.list()
+        if parts.length > 0 { out = replace(out, parts[0].asText(), "\n") }
+    }
+    for m in findMatches("<[^>]+>", "", out).list() {
+        parts := m.list()
+        if parts.length > 0 { out = replace(out, parts[0].asText(), "") }
+    }
+    out = replace(out, "&amp;", "&")
+    out = replace(out, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&#39;", "'")
+    for m in findMatches("\n{3,}", "", out).list() {
+        parts := m.list()
+        if parts.length > 0 { out = replace(out, parts[0].asText(), "\n\n") }
+    }
+    trimmed := trim(out)
+    return len(trimmed) > 2000 ? substring(trimmed, 0, 2000) : trimmed
+}
+
+func kvPush(items: Json[], key: string, val: Json, copyable: bool) void {
+    if !val.present() || val.kind() == "null" { return }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return }
+    var entry = Json { key, value: text }
+    if copyable { entry = entry.set("copyable", jsonValue(true)) }
+    items.push(entry)
+}
+
+func kvPushText(items: Json[], key: string, text: string, copyable: bool) void {
+    if text == "" { return }
+    var entry = Json { key, value: text }
+    if copyable { entry = entry.set("copyable", jsonValue(true)) }
+    items.push(entry)
+}
+
+func kvNode(items: Json[]) Json {
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label: "Open in Buildkite", action: Json { "type": "open-url", url } }]
+}
+
+func pluginAction(label: string, actionId: string, successMessage: string, confirmMessage: string, variant: string, destructive: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" { act = act.set("confirmMessage", jsonValue(confirmMessage)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func navigateNode(label: string, typeId: string, resourceId: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json {
+            "type": "navigate-to-resource",
+            pluginId: pluginId(),
+            resourceTypeId: typeId,
+            resourceId
+        }
+    }
+}
+
+export func runStatus(state: string) string {
+    if state == "passed" { return "healthy" }
+    if includes([
+        "running", "scheduled", "creating", "waiting", "assigned", "accepted",
+        "pending", "canceling", "timing_out", "limiting", "limited", "reserved",
+        "platform_limiting", "platform_limited"
+    ], state) {
+        return "provisioning"
+    }
+    if includes([
+        "blocked", "unblocked", "canceled", "skipped", "not_run",
+        "waiting_failed", "blocked_failed"
+    ], state) {
+        return "degraded"
+    }
+    if includes([
+        "failed", "failing", "timed_out", "broken", "expired", "unblocked_failed"
+    ], state) {
+        return "error"
+    }
+    return "unknown"
+}
+
+func isRunningBuild(state: string) bool {
+    return includes(["running", "scheduled", "creating", "blocked", "failing", "canceling"], state)
+}
+
+func isRetryableJob(state: string) bool {
+    return includes(["failed", "timed_out", "canceled", "expired", "broken"], state)
+}
+
+func buildRowsTable(builds: Json[], accountId: string) Json {
+    var rows: Json[] = []
+    for b in builds {
+        pObj := b.get("pipeline")
+        slug := pObj.kind() == "object" ? pObj.text("slug") : ""
+        msgLines := split(b.text("message"), "\n")
+        firstMsg := msgLines.length > 0 ? msgLines[0] : ""
+        numStr := "" + b.num("number")
+        openCell := slug != "" ? navigateNode("Open", "build", accountId + ":build:" + slug + "/" + numStr) : jsonValue("")
+        rows.push(Json {
+            cells: Json {
+                number: numStr,
+                message: firstMsg,
+                branch: b.text("branch"),
+                state: b.text("state"),
+                duration: formatDuration(secondsBetween(b.text("started_at"), b.text("finished_at"))),
+                created: b.text("created_at"),
+                open: openCell
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "number", label: "#", width: "narrow" },
+            Json { key: "message", label: "Message", width: "wide" },
+            Json { key: "branch", label: "Branch" },
+            Json { key: "state", label: "State" },
+            Json { key: "duration", label: "Duration" },
+            Json { key: "created", label: "Created" },
+            Json { key: "open", label: "" }
+        ],
+        rows
+    }
+}
+
+func simpleDetail(r: Json, subtitle: string, items: Json[], extra: Json[], status: string, statusLabel: string, extraActions: Json[]) Json {
+    var headerActions = openInActions(r.get("resolvedOutputs").text("url"))
+    for a in extraActions { headerActions.push(a) }
+    var children: Json[] = [kvNode(items)]
+    for e in extra { children.push(e) }
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status, label: statusLabel },
+        sections: [sectionNode(subtitle, children)]
+    }
+    if headerActions.length > 0 {
+        schema = schema.set("headerActions", jsonValue(headerActions))
+    }
+    return schema
+}
+
+func renderOrganization(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    busy := readJson(outputs.text(DETAIL_BUSY_PIPELINES)).list()
+
+    var nowItems: Json[] = []
+    kvPushText(nowItems, "Running builds", fmtNum(fields.get("runningBuilds"), 0), false)
+    kvPushText(nowItems, "Scheduled builds", fmtNum(fields.get("scheduledBuilds"), 0), false)
+    kvPushText(nowItems, "Jobs waiting for agents", fmtNum(fields.get("waitingJobs"), 0), false)
+    kvPushText(nowItems, "Connected agents", fmtNum(fields.get("agentCount"), 0), false)
+    kvPushText(nowItems, "Busy agents", fmtNum(fields.get("busyAgents"), 0), false)
+
+    var orgItems: Json[] = []
+    kvPush(orgItems, "Name", fields.get("name"), false)
+    kvPush(orgItems, "Slug", fields.get("slug"), true)
+    kvPushText(orgItems, "Monthly active users", fmtNum(fields.get("activeUsers"), 0), false)
+    kvPushText(orgItems, "Pipelines", fmtNum(fields.get("pipelineCount"), 0), false)
+    kvPushText(orgItems, "Clusters", fmtNum(fields.get("clusterCount"), 0), false)
+    if fields.get("rateLimit").kind() == "number" {
+        kvPushText(orgItems, "REST API rate limit", fmtNum(fields.get("rateLimitUsed"), 0) + " of " + fmtNum(fields.get("rateLimit"), 0) + " requests this minute", false)
+    }
+    kvPush(orgItems, "Organization ID", fields.get("organizationId"), true)
+    kvPush(orgItems, "GraphQL ID", fields.get("graphqlId"), true)
+
+    var sections: Json[] = [
+        sectionNode("Right now", [kvNode(nowItems)]),
+        sectionNode("Organization", [
+            kvNode(orgItems),
+            mutedNode("Monthly active users is the figure on Buildkite's Usage page, which is what user-based plans bill on. Buildkite has no billing API, so this account has no cost graphs.")
+        ])
+    ]
+
+    if busy.length > 0 {
+        var rows: Json[] = []
+        for p in busy {
+            rows.push(Json {
+                cells: Json {
+                    name: p.text("name"),
+                    running: fmtNum(p.get("running"), 0),
+                    scheduled: fmtNum(p.get("scheduled"), 0),
+                    waiting: fmtNum(p.get("waiting"), 0),
+                    open: navigateNode("Open", "pipeline", r.text("accountId") + ":pipeline:" + p.text("slug"))
+                }
+            })
+        }
+        sections.push(sectionNode("Busiest pipelines", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Pipeline", width: "wide" },
+                    Json { key: "running", label: "Running" },
+                    Json { key: "scheduled", label: "Scheduled" },
+                    Json { key: "waiting", label: "Jobs waiting" },
+                    Json { key: "open", label: "" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    waiting := fields.get("waitingJobs").kind() == "number" ? fields.num("waitingJobs") : 0
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Organization",
+        status: Json {
+            kind: "status-dot",
+            status: waiting > 0 ? "degraded" : "healthy",
+            label: waiting > 0 ? "" + waiting + " jobs waiting" : "Organization"
+        },
+        sections,
+        headerActions: openInActions(outputs.text("url"))
+    }
+}
+
+func renderPipeline(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    buildsParsed := readJson(outputs.text(DETAIL_BUILDS))
+    builds := buildsParsed.kind() == "array" ? buildsParsed.list() : []
+    clusters := readJson(outputs.text(DETAIL_CLUSTERS)).list()
+    archived := fields.flag("archived")
+
+    var nowItems: Json[] = []
+    kvPushText(nowItems, "Running builds", fmtNum(fields.get("runningBuilds"), 0), false)
+    kvPushText(nowItems, "Scheduled builds", fmtNum(fields.get("scheduledBuilds"), 0), false)
+    kvPushText(nowItems, "Running jobs", fmtNum(fields.get("runningJobs"), 0), false)
+    kvPushText(nowItems, "Jobs waiting for agents", fmtNum(fields.get("waitingJobs"), 0), false)
+
+    var pItems: Json[] = []
+    kvPush(pItems, "Repository", fields.get("repository"), true)
+    kvPush(pItems, "Default branch", fields.get("defaultBranch"), false)
+    kvPush(pItems, "Branch filter", fields.get("branchConfiguration"), false)
+    clusterDisplay := fields.text("clusterName") != "" ? fields.text("clusterName") : fields.text("clusterId")
+    kvPushText(pItems, "Cluster", clusterDisplay, false)
+    kvPush(pItems, "Visibility", fields.get("visibility"), false)
+    kvPush(pItems, "Skip queued builds", fields.get("skipQueuedBranchBuilds"), false)
+    kvPush(pItems, "Cancel running builds", fields.get("cancelRunningBranchBuilds"), false)
+    kvPush(pItems, "Allow rebuilds", fields.get("allowRebuilds"), false)
+    if fields.get("defaultTimeoutMinutes").kind() == "number" && fields.num("defaultTimeoutMinutes") > 0 {
+        kvPushText(pItems, "Default step timeout", "" + fields.num("defaultTimeoutMinutes") + " min", false)
+    }
+    if fields.get("maximumTimeoutMinutes").kind() == "number" && fields.num("maximumTimeoutMinutes") > 0 {
+        kvPushText(pItems, "Maximum step timeout", "" + fields.num("maximumTimeoutMinutes") + " min", false)
+    }
+    kvPush(pItems, "Tags", fields.get("tags"), false)
+    kvPush(pItems, "Source", fields.get("provider"), false)
+    kvPush(pItems, "Slug", fields.get("slug"), true)
+    kvPush(pItems, "GraphQL ID", fields.get("graphqlId"), true)
+
+    var pChildren: Json[] = [kvNode(pItems)]
+    isVisual := fields.get("yamlSteps").kind() == "boolean" && !fields.flag("yamlSteps")
+    if isVisual {
+        pChildren.push(mutedNode("This pipeline still uses visual steps. Its steps can be read but not edited here; convert it to YAML steps in Buildkite to edit them in the Steps tab."))
+    }
+
+    var sections: Json[] = [
+        sectionNode("Right now", [kvNode(nowItems)]),
+        sectionNode("Pipeline", pChildren)
+    ]
+    if builds.length > 0 {
+        sections.push(sectionNode("Recent builds", [buildRowsTable(builds, r.text("accountId"))]))
+    }
+
+    var headerActions = openInActions(outputs.text("url"))
+    if clusters.length > 0 {
+        var clusterOpts: Json[] = []
+        for c in clusters {
+            clusterOpts.push(Json { id: c.text("id"), label: c.text("name") })
+        }
+        defCluster := fields.text("clusterId") != "" ? fields.text("clusterId") : clusters[0].text("id")
+        headerActions.push(Json {
+            kind: "action",
+            label: "Move to cluster",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "moveToCluster",
+                title: "Move to cluster",
+                description: "Builds of this pipeline then run on the chosen cluster's queues. Steps that target a queue the new cluster does not have will wait for an agent.",
+                fields: [
+                    Json {
+                        key: "clusterId",
+                        label: "Cluster",
+                        kind: "select",
+                        required: true,
+                        defaultValue: defCluster,
+                        options: clusterOpts
+                    }
+                ],
+                submitLabel: "Move"
+            }
+        })
+    }
+    headerActions.push(pluginAction(
+        "Add GitHub webhook",
+        "add-webhook",
+        "Webhook created.",
+        "Create a webhook on the GitHub repository so pushes start builds? This needs the Buildkite GitHub App.",
+        "ghost",
+        false
+    ))
+    if archived {
+        headerActions.push(pluginAction("Unarchive", "unarchive", "Pipeline unarchived.", "", "", false))
+    } else {
+        headerActions.push(pluginAction(
+            "Archive",
+            "archive",
+            "Pipeline archived.",
+            "Archive this pipeline? It becomes read-only and runs no builds; history is kept.",
+            "danger",
+            false
+        ))
+    }
+
+    var statusNode = Json { kind: "status-dot", status: "unknown", label: "Pipeline" }
+    if archived {
+        statusNode = Json { kind: "status-dot", status: "info", label: "Archived" }
+    } else if builds.length > 0 {
+        statusNode = Json { kind: "status-dot", status: runStatus(builds[0].text("state")), label: "Last build " + builds[0].text("state") }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Pipeline", fields.text("clusterName")]),
+        status: statusNode,
+        sections,
+        headerActions,
+        manifestEditor: Json { language: "yaml", resourceKind: "Steps", readOnly: isVisual }
+    }
+}
+
+func renderBuild(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    jobs := readJson(outputs.text(DETAIL_JOBS)).list()
+    annotations := readJson(outputs.text(DETAIL_ANNOTATIONS)).list()
+    artifacts := readJson(outputs.text(DETAIL_ARTIFACTS)).list()
+    state := fields.text("state")
+    slug := fields.text("pipelineSlug")
+    numStr := fields.text("number")
+
+    var items: Json[] = []
+    kvPush(items, "Pipeline", fields.get("pipelineName"), false)
+    kvPushText(items, "State", state, false)
+    kvPush(items, "Branch", fields.get("branch"), false)
+    kvPush(items, "Commit", fields.get("commit"), true)
+    kvPush(items, "Message", fields.get("message"), false)
+    kvPush(items, "Source", fields.get("source"), false)
+    kvPush(items, "Created by", fields.get("creator"), false)
+    kvPush(items, "Pull request", fields.get("pullRequest"), false)
+    if fields.get("rebuiltFrom").present() && fields.text("rebuiltFrom") != "" {
+        kvPushText(items, "Rebuilt from", "#" + fields.text("rebuiltFrom"), false)
+    }
+    kvPush(items, "Cancel reason", fields.get("cancelReason"), false)
+    kvPushText(items, "Duration", formatDuration(fields.get("durationSecs")), false)
+    kvPushText(items, "Longest wait for an agent", formatDuration(fields.get("waitSecs")), false)
+    kvPush(items, "Created", fields.get("createdAt"), false)
+    kvPush(items, "Finished", fields.get("finishedAt"), false)
+
+    var sections: Json[] = [sectionNode("Build", [kvNode(items)])]
+
+    var visibleJobs: Json[] = []
+    for j in jobs {
+        if j.text("type") != "waiter" { visibleJobs.push(j) }
+    }
+    if visibleJobs.length > 0 {
+        var rows: Json[] = []
+        for j in visibleJobs {
+            jId := j.text("id")
+            jType := j.text("type")
+            jState := j.text("state")
+            jobResId := r.text("accountId") + ":job:" + slug + "/" + numStr + "/" + jId
+            var actCell = jsonValue("")
+            if jType == "manual" && (jState == "blocked" || j.flag("unblockable")) {
+                actCell = pluginAction("Unblock", "unblock-job:" + jId, "Step unblocked.", "Unblock \"" + jobLabel(j) + "\" and let the build continue?", "", false)
+            } else if jType == "script" && isRetryableJob(jState) && !j.flag("retried") {
+                actCell = pluginAction("Retry", "retry-job:" + jId, "Job retry started.", "", "", false)
+            }
+            agentObj := j.get("agent")
+            exitText := j.get("exit_status").kind() == "number" ? "" + j.num("exit_status") : ""
+            rows.push(Json {
+                cells: Json {
+                    name: jobLabel(j),
+                    state: jState,
+                    exit: exitText,
+                    agent: agentObj.kind() == "object" ? agentObj.text("name") : "",
+                    wait: formatDuration(secondsBetween(j.text("runnable_at"), j.text("started_at"))),
+                    duration: formatDuration(secondsBetween(j.text("started_at"), j.text("finished_at"))),
+                    logs: jType == "script" ? navigateNode("Logs", "job", jobResId) : jsonValue(""),
+                    act: actCell
+                }
+            })
+        }
+        sections.push(sectionNode("Jobs", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Job", width: "wide" },
+                    Json { key: "state", label: "State" },
+                    Json { key: "exit", label: "Exit" },
+                    Json { key: "agent", label: "Agent" },
+                    Json { key: "wait", label: "Waited" },
+                    Json { key: "duration", label: "Duration" },
+                    Json { key: "logs", label: "" },
+                    Json { key: "act", label: "" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    if annotations.length > 0 {
+        var annChildren: Json[] = []
+        for a in annotations {
+            prefix := a.text("style") != "" ? "[" + a.text("style") + "] " : ""
+            annChildren.push(Json {
+                kind: "text",
+                variant: "body",
+                content: prefix + stripHtml(a.text("body_html"))
+            })
+        }
+        sections.push(sectionNode("Annotations", annChildren))
+    }
+
+    if artifacts.length > 0 {
+        var artRows: Json[] = []
+        var idx = 0
+        for idx < artifacts.length && idx < 100 {
+            a := artifacts[idx]
+            artRows.push(Json {
+                cells: Json {
+                    path: a.text("path"),
+                    size: formatBytesShort(a.get("file_size")),
+                    state: a.text("state")
+                }
+            })
+            idx = idx + 1
+        }
+        sections.push(sectionNode("Artifacts", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "path", label: "Path", width: "wide", mono: true },
+                    Json { key: "size", label: "Size" },
+                    Json { key: "state", label: "State" }
+                ],
+                rows: artRows
+            }
+        ]))
+    }
+
+    var headerActions = openInActions(outputs.text("url"))
+    if isRunningBuild(state) {
+        headerActions.push(pluginAction("Cancel", "cancel", "Build cancelled.", "Cancel this build and its running jobs?", "danger", false))
+    } else {
+        headerActions.push(pluginAction("Rebuild", "rebuild", "Rebuild started.", "", "", false))
+        if state == "failed" || state == "canceled" {
+            headerActions.push(pluginAction("Retry failed jobs", "retry-failed", "Failed jobs retried.", "", "", false))
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Build", fields.text("branch")]),
+        status: Json { kind: "status-dot", status: runStatus(state), label: state != "" ? state : "Build" },
+        sections,
+        headerActions,
+        hiddenChildTypeIds: ["job"]
+    }
+}
+
+func renderJob(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    state := fields.text("state")
+    jType := fields.text("type")
+
+    var headerActions = openInActions(outputs.text("url"))
+    if jType == "manual" && state == "blocked" {
+        headerActions.push(pluginAction("Unblock", "unblock", "Step unblocked.", "Unblock this step?", "", false))
+    }
+    if jType == "script" && isRetryableJob(state) && !fields.flag("retried") {
+        headerActions.push(pluginAction("Retry", "retry", "Job retry started.", "", "", false))
+    }
+    if includes(["scheduled", "waiting", "assigned", "pending"], state) {
+        prioDefault := fields.get("priority").present() ? fields.text("priority") : "0"
+        headerActions.push(Json {
+            kind: "action",
+            label: "Change priority",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "reprioritize",
+                title: "Change job priority",
+                description: "Higher numbers are dispatched to agents first.",
+                fields: [
+                    Json {
+                        key: "priority",
+                        label: "Priority",
+                        kind: "number",
+                        required: true,
+                        defaultValue: prioDefault
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        })
+    }
+
+    var items: Json[] = []
+    kvPushText(items, "State", state, false)
+    kvPush(items, "Type", fields.get("type"), false)
+    kvPush(items, "Command", fields.get("command"), true)
+    kvPush(items, "Exit status", fields.get("exitStatus"), false)
+    kvPush(items, "Soft failed", fields.get("softFailed"), false)
+    kvPush(items, "Agent", fields.get("agentName"), false)
+    kvPush(items, "Agent targeting", fields.get("agentQueryRules"), false)
+    kvPush(items, "Priority", fields.get("priority"), false)
+    kvPushText(items, "Waited for an agent", formatDuration(fields.get("waitSecs")), false)
+    kvPushText(items, "Duration", formatDuration(fields.get("durationSecs")), false)
+    kvPush(items, "Retries", fields.get("retriesCount"), false)
+    kvPush(items, "Started", fields.get("startedAt"), false)
+    kvPush(items, "Finished", fields.get("finishedAt"), false)
+    kvPush(items, "Job ID", fields.get("jobId"), true)
+
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Job", fields.text("pipelineSlug") + " #" + fields.text("buildNumber")]),
+        status: Json { kind: "status-dot", status: runStatus(state), label: state != "" ? state : "Job" },
+        sections: [sectionNode("Job", [kvNode(items)])],
+        headerActions
+    }
+    if jType == "script" {
+        schema = schema.set("logs", Json { defaultTailLines: 500 })
+    }
+    return schema
+}
+
+func renderAgent(r: Json) Json {
+    fields := r.get("fields")
+    conn := fields.text("connectionState")
+    connected := conn == "connected"
+    busy := fields.flag("busy")
+
+    var actions: Json[] = []
+    if connected {
+        actions.push(Json {
+            kind: "action",
+            label: "Pause",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "pauseAgent",
+                title: "Pause agent",
+                description: "The agent finishes its current job, then takes no new ones until resumed or the timeout passes.",
+                fields: [
+                    Json {
+                        key: "note",
+                        label: "Note",
+                        kind: "text",
+                        required: false,
+                        placeholder: "Investigating disk space"
+                    },
+                    Json {
+                        key: "timeoutMinutes",
+                        label: "Resume automatically after (minutes)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "60",
+                        minValue: 1,
+                        maxValue: 10080
+                    }
+                ],
+                submitLabel: "Pause"
+            }
+        })
+        actions.push(pluginAction("Resume", "resume", "Agent resumed.", "", "ghost", false))
+        actions.push(pluginAction("Stop", "stop", "Agent stopping after its current job.", "Stop this agent once its current job finishes? It shuts itself down.", "", false))
+        if busy {
+            actions.push(pluginAction("Stop now", "stop-force", "Agent stopped.", "Stop this agent now? Its running job and build are cancelled.", "danger", true))
+        }
+    }
+
+    var items: Json[] = []
+    kvPushText(items, "Connection", conn, false)
+    kvPush(items, "Current job", fields.get("currentJob"), false)
+    kvPush(items, "Hostname", fields.get("hostname"), true)
+    kvPush(items, "IP address", fields.get("ipAddress"), true)
+    kvPush(items, "Version", fields.get("version"), false)
+    kvPush(items, "OS", fields.get("os"), false)
+    kvPush(items, "Architecture", fields.get("arch"), false)
+    kvPush(items, "Queue", fields.get("queue"), false)
+    kvPush(items, "Priority", fields.get("priority"), false)
+    kvPush(items, "Tags", fields.get("tags"), false)
+    kvPush(items, "Connected", fields.get("connectedAt"), false)
+    kvPush(items, "Last job finished", fields.get("lastJobFinishedAt"), false)
+    kvPush(items, "Agent ID", fields.get("agentId"), true)
+
+    st := !connected ? "degraded" : busy ? "provisioning" : "healthy"
+    stLabel := !connected ? (conn != "" ? conn : "Disconnected") : busy ? "Busy" : "Idle"
+    return simpleDetail(r, "Agent", items, [], st, stLabel, actions)
+}
+
+func renderCluster(r: Json) Json {
+    fields := r.get("fields")
+    queues := readJson(r.get("resolvedOutputs").text(DETAIL_QUEUES)).list()
+    var actions: Json[] = []
+    if queues.length > 0 {
+        var qOpts: Json[] = []
+        for q in queues {
+            qOpts.push(Json { id: q.text("id"), label: q.text("key") })
+        }
+        defQ := fields.text("defaultQueueId") != "" ? fields.text("defaultQueueId") : queues[0].text("id")
+        actions.push(Json {
+            kind: "action",
+            label: "Default queue",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "setDefaultQueue",
+                title: "Default queue",
+                description: "Agents that connect to this cluster without naming a queue take jobs from the default queue.",
+                fields: [
+                    Json {
+                        key: "queueId",
+                        label: "Queue",
+                        kind: "select",
+                        required: true,
+                        defaultValue: defQ,
+                        options: qOpts
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        })
+    }
+    var items: Json[] = []
+    kvPush(items, "Description", fields.get("description"), false)
+    kvPush(items, "Default queue", fields.get("defaultQueue"), false)
+    kvPushText(items, "Queues", fmtNum(fields.get("queueCount"), 0), false)
+    kvPushText(items, "Connected agents", fmtNum(fields.get("agentCount"), 0), false)
+    kvPush(items, "Hosted git mirror", fields.get("hostedGitMirror"), false)
+    kvPush(items, "Hosted container cache", fields.get("hostedContainerCache"), false)
+    kvPush(items, "Cluster ID", fields.get("clusterId"), true)
+    kvPush(items, "GraphQL ID", fields.get("graphqlId"), true)
+
+    return simpleDetail(
+        r,
+        "Cluster",
+        items,
+        [mutedNode("Use Get credentials to mint an agent token for registering agents with this cluster.")],
+        "healthy",
+        "Cluster",
+        actions
+    )
+}
+
+func renderQueue(r: Json) Json {
+    fields := r.get("fields")
+    paused := fields.flag("dispatchPaused")
+    hosted := fields.flag("hosted")
+    hasAgents := fields.get("agentCount").kind() == "number"
+    agents := hasAgents ? fields.num("agentCount") : -1
+
+    var actions: Json[] = []
+    if paused {
+        actions.push(pluginAction("Resume dispatch", "resume-dispatch", "Dispatch resumed.", "", "", false))
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Pause dispatch",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "pauseQueue",
+                title: "Pause dispatch",
+                description: "Jobs for this queue wait instead of going to agents. Running jobs carry on. The note shows on the queue and on affected builds.",
+                fields: [
+                    Json {
+                        key: "note",
+                        label: "Note",
+                        kind: "text",
+                        required: false,
+                        placeholder: "Paused while we investigate a security issue"
+                    }
+                ],
+                submitLabel: "Pause",
+                danger: true
+            }
+        })
+    }
+    actions.push(pluginAction("Make default", "make-default", "Default queue changed.", "", "ghost", false))
+
+    var items: Json[] = []
+    kvPush(items, "Key", fields.get("key"), true)
+    kvPush(items, "Description", fields.get("description"), false)
+    kvPush(items, "Cluster", fields.get("clusterName"), false)
+    kvPush(items, "Instance shape", fields.get("instanceShape"), false)
+    kvPush(items, "vCPUs", fields.get("vcpus"), false)
+    if fields.get("memoryGb").kind() == "number" && fields.num("memoryGb") > 0 {
+        kvPushText(items, "Memory", "" + fields.num("memoryGb") + " GB", false)
+    }
+    kvPushText(items, "Connected agents", fmtNum(fields.get("agentCount"), 0), false)
+    kvPush(items, "Retry affinity", fields.get("retryAgentAffinity"), false)
+    kvPush(items, "Dispatch paused", jsonValue(paused), false)
+    kvPush(items, "Pause note", fields.get("pausedNote"), false)
+    kvPush(items, "Paused at", fields.get("pausedAt"), false)
+    kvPush(items, "Queue ID", fields.get("queueId"), true)
+
+    extra := hosted ? [mutedNode("Hosted agents are billed by the minute for the instance shape; change it with Edit.")] : []
+    st := paused ? "degraded" : (hasAgents && agents == 0 && !hosted ? "info" : "healthy")
+    stLabel := paused ? "Paused" : (hasAgents && agents == 0 && !hosted ? "No agents" : "Dispatching")
+    return simpleDetail(r, hosted ? "Hosted Queue" : "Queue", items, extra, st, stLabel, actions)
+}
+
+func renderSchedule(r: Json) Json {
+    fields := r.get("fields")
+    enabled := fields.get("enabled").kind() == "boolean" ? fields.flag("enabled") : true
+    failed := fields.text("failedMessage") != ""
+
+    var items: Json[] = []
+    kvPush(items, "Schedule", fields.get("cronline"), true)
+    kvPush(items, "Branch", fields.get("branch"), false)
+    kvPush(items, "Commit", fields.get("commit"), false)
+    kvPush(items, "Build message", fields.get("message"), false)
+    kvPush(items, "Environment", fields.get("env"), false)
+    kvPush(items, "Next build", fields.get("nextBuildAt"), false)
+    kvPush(items, "Last failure", fields.get("failedMessage"), false)
+    kvPush(items, "Failed at", fields.get("failedAt"), false)
+    kvPush(items, "Pipeline", fields.get("pipelineSlug"), false)
+
+    st := !enabled ? "info" : failed ? "error" : "healthy"
+    stLabel := !enabled ? "Disabled" : failed ? "Failing" : "Enabled"
+    act := enabled ? pluginAction("Disable", "disable", "Schedule disabled.", "Stop this schedule from starting builds?", "", false) : pluginAction("Enable", "enable", "Schedule enabled.", "", "", false)
+    return simpleDetail(r, "Schedule", items, [], st, stLabel, [act])
+}
+
+func renderSuite(r: Json) Json {
+    fields := r.get("fields")
+    hasFlaky := fields.get("flakyTests").kind() == "number"
+    flaky := hasFlaky ? fields.num("flakyTests") : 0
+
+    var items: Json[] = []
+    kvPush(items, "Default branch", fields.get("defaultBranch"), false)
+    kvPush(items, "Application", fields.get("applicationName"), false)
+    kvPushText(items, "Flaky tests", fmtNum(fields.get("flakyTests"), 0), false)
+    kvPush(items, "Slug", fields.get("slug"), true)
+    kvPush(items, "Suite ID", fields.get("suiteId"), true)
+
+    st := hasFlaky && flaky > 0 ? "degraded" : "healthy"
+    stLabel := hasFlaky && flaky > 0 ? "" + flaky + " flaky" : "Test Suite"
+    return simpleDetail(
+        r,
+        "Test Suite",
+        items,
+        [mutedNode("The suite API token (BUILDKITE_ANALYTICS_TOKEN) is an output: reference it from a secret export instead of copying it.")],
+        st,
+        stLabel,
+        []
+    )
+}
+
+func renderTest(r: Json) Json {
+    fields := r.get("fields")
+    state := fields.text("state") != "" ? fields.text("state") : "enabled"
+
+    var actions: Json[] = []
+    if state != "muted" {
+        actions.push(pluginAction("Mute", "mute", "Test muted.", "Mute this test? Its failures stop failing builds.", "", false))
+    }
+    if state != "skipped" {
+        actions.push(pluginAction("Skip", "skip", "Test skipped.", "Skip this test? It stops running.", "", false))
+    }
+    if state != "enabled" {
+        actions.push(pluginAction("Enable", "enable", "Test enabled.", "", "", false))
+    }
+
+    var items: Json[] = []
+    kvPush(items, "Name", fields.get("name"), false)
+    kvPush(items, "Scope", fields.get("scope"), false)
+    kvPush(items, "Location", fields.get("location"), true)
+    kvPushText(items, "State", state, false)
+    kvPush(items, "Labels", fields.get("labels"), false)
+    if fields.get("reliability").present() {
+        kvPushText(items, "Reliability", fields.text("reliability") + "%", false)
+    }
+    kvPushText(items, "Executions", fmtNum(fields.get("executions"), 0), false)
+    kvPushText(items, "Failed", fmtNum(fields.get("failed"), 0), false)
+    kvPushText(items, "Passed", fmtNum(fields.get("passed"), 0), false)
+    kvPushText(items, "Average duration", formatDuration(fields.get("durationAvgSecs")), false)
+    kvPushText(items, "Longest", formatDuration(fields.get("durationMaxSecs")), false)
+
+    st := state == "enabled" ? "degraded" : "info"
+    stLabel := state == "enabled" ? "Flaky" : state
+    return simpleDetail(
+        r,
+        "Flaky Test",
+        items,
+        [mutedNode("Muting and skipping need test state management enabled on the suite (Pro and Enterprise plans).")],
+        st,
+        stLabel,
+        actions
+    )
+}
+
+export func renderBuildkiteDetail(r: Json, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    var schema = Json { title: r.text("displayName"), sections: [] }
+
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+    } else if rtId == "pipeline" {
+        schema = renderPipeline(r)
+    } else if rtId == "build" {
+        schema = renderBuild(r)
+    } else if rtId == "job" {
+        schema = renderJob(r)
+    } else if rtId == "agent" {
+        schema = renderAgent(r)
+    } else if rtId == "cluster" {
+        schema = renderCluster(r)
+    } else if rtId == "queue" {
+        schema = renderQueue(r)
+    } else if rtId == "agent-token" {
+        expires := fields.text("expiresAt")
+        expMs := expires != "" ? isoMillis(expires) : 0
+        expired := expires != "" && finite(expMs) && expMs < now()
+        var items: Json[] = []
+        kvPush(items, "Description", fields.get("description"), false)
+        kvPush(items, "Cluster", fields.get("clusterName"), false)
+        ipVal := fields.text("allowedIpAddresses") != "" ? fields.text("allowedIpAddresses") : "Any"
+        kvPushText(items, "Allowed IP ranges", ipVal, false)
+        kvPushText(items, "Expires", expires != "" ? expires : "Never", false)
+        kvPush(items, "Created by", fields.get("createdBy"), false)
+        kvPush(items, "Created", fields.get("createdAt"), false)
+        kvPush(items, "Token ID", fields.get("tokenId"), true)
+        schema = simpleDetail(
+            r,
+            "Agent Token",
+            items,
+            [mutedNode("Buildkite only shows a token's value when it is created. Tokens created from Infrawrench keep it as the token output; for any other token, mint a new one with Get credentials on the cluster.")],
+            expired ? "error" : "healthy",
+            expired ? "Expired" : "Active",
+            []
+        )
+    } else if rtId == "cluster-secret" {
+        var items: Json[] = []
+        kvPush(items, "Key", fields.get("key"), true)
+        kvPush(items, "Description", fields.get("description"), false)
+        kvPush(items, "Access policy", fields.get("policy"), false)
+        kvPush(items, "Cluster", fields.get("clusterName"), false)
+        lastRead := fields.text("lastReadAt") != "" ? fields.text("lastReadAt") : "Never"
+        kvPushText(items, "Last read by a build", lastRead, false)
+        kvPush(items, "Updated", fields.get("updatedAt"), false)
+        kvPush(items, "Created", fields.get("createdAt"), false)
+        schema = simpleDetail(
+            r,
+            "Cluster Secret",
+            items,
+            [mutedNode("Buildkite never returns the value. Type a new one under Edit to replace it.")],
+            "healthy",
+            "Cluster Secret",
+            []
+        )
+    } else if rtId == "schedule" {
+        schema = renderSchedule(r)
+    } else if rtId == "pipeline-template" {
+        var items: Json[] = []
+        kvPush(items, "Description", fields.get("description"), false)
+        kvPush(items, "Available to non-admins", fields.get("available"), false)
+        kvPushText(items, "Steps", fmtNum(fields.get("stepCount"), 0), false)
+        kvPush(items, "Updated", fields.get("updatedAt"), false)
+        kvPush(items, "UUID", fields.get("templateUuid"), true)
+        schema = simpleDetail(r, "Pipeline Template", items, [], "healthy", "Pipeline Template", []).set(
+            "manifestEditor",
+            Json { language: "yaml", resourceKind: "Steps" }
+        )
+    } else if rtId == "test-suite" {
+        schema = renderSuite(r)
+    } else if rtId == "test" {
+        schema = renderTest(r)
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricsWindowMs())
+}
+
+export func renderBuildkiteSidebar(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    id := r.text("id")
+    label := r.text("displayName")
+
+    if rtId == "build" || rtId == "job" {
+        return Json { id, label, status: Json { kind: "status-dot", status: runStatus(fields.text("state")) } }
+    }
+    if rtId == "agent" {
+        var st = "healthy"
+        if fields.text("connectionState") != "connected" {
+            st = "degraded"
+        } else if fields.flag("busy") {
+            st = "provisioning"
+        }
+        return Json { id, label, status: Json { kind: "status-dot", status: st } }
+    }
+    if rtId == "queue" {
+        st := fields.flag("dispatchPaused") ? "degraded" : "healthy"
+        return Json { id, label, status: Json { kind: "status-dot", status: st } }
+    }
+    if rtId == "pipeline" {
+        if fields.flag("archived") {
+            return Json { id, label, status: Json { kind: "status-dot", status: "info" } }
+        }
+        return Json { id, label }
+    }
+    if rtId == "schedule" {
+        enabled := fields.get("enabled").kind() == "boolean" ? fields.flag("enabled") : true
+        st := !enabled ? "info" : fields.text("failedMessage") != "" ? "error" : "healthy"
+        return Json { id, label, status: Json { kind: "status-dot", status: st } }
+    }
+    return Json { id, label }
+}

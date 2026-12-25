@@ -1,0 +1,189 @@
+import { orgGrade } from "./gradeData"
+import { orgRequest } from "../organization"
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { ServiceFailure } from "./Common"
+
+struct PillarRow {
+    items: string[]
+}
+
+func gradeRows(data: string, columns: number) PillarRow[] {
+    var result: PillarRow[] = []
+    var current: string[] = []
+    for item in jsonSubArray(data,"pillars") {
+        current.push(item)
+        if current.length == columns {
+            result.push(PillarRow { items: current })
+            current = []
+        }
+    }
+    if current.length > 0 {
+        if current.length < columns { current.push("") }
+        if current.length < columns { current.push("") }
+        result.push(PillarRow { items: current })
+    }
+    return result
+}
+
+func barColor(score: number) string {
+    if score >= 80 { return "#00bc7db3" }
+    if score >= 65 { return "#fe9a00b3" }
+    if score >= 50 { return "#ff6900b3" }
+    return "#fb2c36b3"
+}
+
+func gradeClass(letter: string) string {
+    base := "text-4xl font-semibold tabular-nums "
+    if letter == "A" || letter == "B" { return base + "text-success" }
+    if letter == "C" { return base + "text-warning" }
+    if letter == "D" { return base + "text-severe" }
+    return base + "text-danger"
+}
+
+func Pillar(item: string, resetJump: () => void, open: (path: string, title: string) => void) {
+    label := jsonField(item,"label")
+    path := jsonField(item,"path")
+    score := jsonField(item,"score")
+    note := jsonField(item,"unassessedReason")
+    next := jsonField(item,"nextStep")
+    facts := jsonSubArray(item,"facts")
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised shadow-card p-3 flex flex-col min-w-0 flex-1">
+            <div class="flex items-baseline justify-between gap-3">
+                {path != "" ? (
+                    <button class="text-sm font-medium text-on-surface hover:underline"
+                        onHover={(entered: bool) => { if entered && path == "#matrix" { resetJump() } }}
+                        onFocus={() => { if path == "#matrix" { resetJump() } }}
+                        onClick={() => { open(path,jsonField(item,"title")) }}>{label}</button>
+                ) : (<span class="text-sm font-medium text-on-surface">{label}</span>)}
+                {score == "" ? (
+                    <span class="text-xs text-on-surface-faint leading-6">Not assessed</span>
+                ) : (<span class="text-base font-semibold tabular-nums text-on-surface">{score}</span>)}
+            </div>
+            <span class="mt-0.5 text-xs text-on-surface-tertiary whitespace-normal">{jsonField(item,"description")}</span>
+            {score != "" ? (
+                <div class="mt-2 h-1.5 shrink-0 overflow-hidden rounded-full bg-surface-overlay" role="presentation">
+                    <div class="h-full" percentWidth={parseNumber(score)} backgroundColor={barColor(parseNumber(score))} />
+                </div>
+            ) : null}
+            <span class="mt-2 text-xs text-on-surface-secondary whitespace-normal">{jsonField(item,"headline")}</span>
+            {note != "" ? (<span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{note}</span>) : null}
+            {facts.length > 0 ? (
+                <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+                    {facts.map((fact) => (
+                        <div class="flex items-baseline gap-1">
+                            <span class="text-on-surface-faint">{jsonField(fact,"label")}</span>
+                            <span class={jsonField(fact,"bad") == "true" ? "tabular-nums text-danger" : "tabular-nums text-on-surface-secondary"}>{jsonField(fact,"value")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            {next != "" ? (<span class="mt-2 text-xs text-on-surface-tertiary whitespace-normal">{"Next: " + next}</span>) : null}
+            <span class="mt-2 text-xs text-on-surface-faint">{"Weight " + jsonField(item,"weight")}</span>
+        </div>
+    )
+}
+
+func Overall(data: string) {
+    grade := jsonField(data,"grade")
+    delta := jsonField(data,"delta")
+    drag := jsonField(data,"drag")
+    svg := jsonField(data,"svg")
+    return (
+        <div class="mb-3 flex flex-wrap shrink-0 items-center gap-6 rounded-xl border border-border bg-surface-raised shadow-card p-4">
+            <div class="flex flex-col shrink-0">
+                <span class="text-xs text-on-surface-faint">Overall</span>
+                {grade == "" ? (
+                    <span class="mt-1 max-w-md text-xs text-on-surface-tertiary whitespace-normal">Nothing could be assessed yet. Connect an account and let it sync; a grade before there is anything to grade would only be a guess.</span>
+                ) : (
+                    <div class="mt-1 flex items-baseline gap-3">
+                        <span class={gradeClass(grade)}>{grade}</span>
+                        <span class="text-xl font-semibold tabular-nums text-on-surface">{jsonField(data,"score")}</span>
+                        {delta != "" ? (
+                            <div class="flex gap-1 text-xs tabular-nums">
+                                <span class={parseNumber(delta) > 0 ? "text-success" : "text-danger"}>{delta}</span>
+                                <span class="text-on-surface-faint">{"since " + jsonField(data,"since")}</span>
+                            </div>
+                        ) : null}
+                    </div>
+                )}
+            </div>
+            <div class="flex flex-col min-w-60 flex-1">
+                <span class="mb-1 text-xs text-on-surface-faint">Last 90 days</span>
+                {svg == "" ? (
+                    <span class="text-xs text-on-surface-faint whitespace-normal">The trend appears once a second daily reading has been recorded.</span>
+                ) : (
+                    <icon role="img" ariaLabel={"Grade over the last " + jsonField(data,"readings") + " readings"} svg={svg} class="w-60 h-10 text-accent" />
+                )}
+            </div>
+            {drag != "" ? (
+                <div class="flex flex-col max-w-xs">
+                    <span class="text-xs text-on-surface-faint">Biggest drag</span>
+                    <span class="mt-1 text-sm font-medium text-on-surface">{jsonField(drag,"label")}</span>
+                    {jsonField(drag,"nextStep") != "" ? (
+                        <span class="mt-0.5 text-xs text-on-surface-tertiary whitespace-normal">{jsonField(drag,"nextStep")}</span>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func OrgGrade(org: string, token: string, scope: string, refresh: number, resetJump: () => void, open: (path: string, title: string) => void) {
+    var loaded = ""
+    var previous = ""
+    var data = ""
+    var issue = ""
+    var attempt = 0
+    var columns = 3
+    key := scope + "/" + refresh + "/" + attempt
+    if loaded != key {
+        loaded = key
+        issue = ""
+        if previous != scope { previous = scope; data = "" }
+        oid := org
+        tok := token
+        spawn (() => {
+            response := orgRequest(oid,tok,"GET","/scorecards/org","")
+            if loaded != key { return }
+            next := orgGrade(response)
+            if loaded != key { return }
+            issue = jsonField(next,"error")
+            if issue == "" { data = next }
+        })()
+    }
+    failed := jsonField(data,"failed")
+    rows := gradeRows(data,columns)
+    return (
+        <section class="w-full max-w-5xl mx-auto flex flex-col shrink-0 px-6" onResize={(w: number, h: number) => {
+            if w > 0 { columns = w >= 960 ? 3 : (w >= 520 ? 2 : 1) }
+        }}>
+            <span class="text-base font-semibold text-on-surface">Org grade</span>
+            <span class="text-xs text-on-surface-faint mb-3 whitespace-normal">One reading over checks you already have: posture, backups, the service scorecards below, deadlines, cloud access, quota headroom and ownership. Every number is the one its own page shows.</span>
+            {issue != "" ? (
+                <ServiceFailure message={data == "" ? issue : "Couldn't refresh the org grade, showing the last one loaded. " + issue} retry={() => { attempt = attempt + 1 }} />
+            ) : data == "" ? (
+                <span role="status" class="text-sm text-on-surface-faint">Reading the org grade…</span>
+            ) : null}
+            {data != "" ? (
+                <div class="flex flex-col shrink-0">
+                    {failed != "0" ? (
+                        <span role="alert" class="mb-3 text-xs text-warning whitespace-normal">{failed + " checks could not be read and are excluded from the grade, not counted against it."}</span>
+                    ) : null}
+                    <Overall data={data} />
+                    <div class="flex flex-col gap-2">
+                        {rows.map((group) => (
+                            <div class="flex items-stretch gap-2">
+                                {group.items.map((pillar) => (
+                                    pillar == "" ? (<div class="flex-1 p-3 border border-transparent" />) : (<Pillar item={pillar} resetJump={resetJump} open={open} />)
+                                ))}
+                            </div>
+                        ))}
+                    </div>
+                    <span class="mt-3 text-xs text-on-surface-faint whitespace-normal">A check with nothing to measure is left out of the grade rather than counted as a failure, and the weights are shared out over whatever was measured, so connecting a new provider can never look like a drop. The weights are fixed: posture 25, recoverability 20, service standards 15, deadlines 15, access 10, headroom 10, ownership 5.</span>
+                </div>
+            ) : null}
+        </section>
+    )
+}

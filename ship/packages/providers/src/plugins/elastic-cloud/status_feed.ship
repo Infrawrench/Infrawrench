@@ -1,0 +1,56 @@
+import { jsonValue } from "std/json"
+import { trim, split, toLower, startsWith } from "std/str"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusFeedUrl() string {
+    return "https://status.elastic.co/api/v2/incidents/unresolved.json"
+}
+
+export func statusPageUrl() string {
+    return "https://status.elastic.co"
+}
+
+export func regionIdsForComponent(name: string) string[] {
+    trimmed := trim(name)
+    if trimmed == "" { return [] }
+    rawTokens := split(trimmed, " ")
+    var last = ""
+    for tok in rawTokens {
+        t := trim(tok)
+        if t != "" { last = t }
+    }
+    lastLower := toLower(last)
+    if lastLower == "" || !testPattern("^[a-z0-9-]+$", "", lastLower) || !testPattern("[0-9-]", "", lastLower) {
+        return []
+    }
+    lower := toLower(name)
+    if startsWith(lastLower, "azure-") {
+        return [lastLower]
+    }
+    if testPattern("\\bazure\\b", "", lower) {
+        return ["azure-" + lastLower]
+    }
+    if testPattern("\\bgcp\\b", "", lower) {
+        return ["gcp-" + lastLower]
+    }
+    if testPattern("\\baws\\b|\\bs3\\b|\\bec2\\b", "", lower) {
+        return ["aws-" + lastLower, lastLower]
+    }
+    return [lastLower]
+}
+
+func mapComponent(name: string) Json {
+    regions := regionIdsForComponent(name)
+    if regions.length > 0 {
+        return Json { regions }
+    }
+    if testPattern("console|global|api|billing|connect", "i", name) {
+        return Json { providerWide: true }
+    }
+    return jsonValue(null)
+}
+
+export func parseElasticStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+}

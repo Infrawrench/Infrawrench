@@ -1,0 +1,436 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    split, join, trim, toLower, contains, startsWith, substring, len, indexOf
+} from "std/str"
+import { max, ceil, round, floor, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { includes, slice } from "std/collections"
+import { ciComputeKey, ciJobTag, parseCiContainerSize } from "@infrawrench/ship-plugin-base"
+import { k8sFetch } from "./shared"
+
+export func tagsAnnotation() string { return "infrawrench.com/ci-tags" }
+func defaultMachine() string { return "2vcpu-4gb" }
+func defaultImage() string { return "buildpack-deps:noble-curl" }
+func finishedTtlSeconds() number { return 600 }
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return "" }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func statusOf(msg: string) number {
+    matches := findMatches("K8s API error (\\d{3})", "", msg).list()
+    if matches.length == 0 { return 0 }
+    g := matches[0].list()
+    if g.length < 2 { return 0 }
+    n := parseNumber(g[1].asText())
+    return finite(n) ? n : 0
+}
+
+func isAlnum(ch: string) bool {
+    return testPattern("^[A-Za-z0-9]$", "", ch)
+}
+
+func isLabelBodyChar(ch: string) bool {
+    return testPattern("^[A-Za-z0-9._-]$", "", ch)
+}
+
+func trimNonAlnum(s: string) string {
+    var start = 0
+    var end = len(s)
+    for start < end && !isAlnum(substring(s, start, start + 1)) {
+        start = start + 1
+    }
+    for end > start && !isAlnum(substring(s, end - 1, end)) {
+        end = end - 1
+    }
+    return substring(s, start, end)
+}
+
+export func labelValue(value: string) string {
+    var cleaned = ""
+    var inInvalid = false
+    n := len(value)
+    var i = 0
+    for i < n {
+        ch := substring(value, i, i + 1)
+        if isLabelBodyChar(ch) {
+            cleaned = cleaned + ch
+            inInvalid = false
+        } else if !inInvalid {
+            cleaned = cleaned + "-"
+            inInvalid = true
+        }
+        i = i + 1
+    }
+    t1 := trimNonAlnum(cleaned)
+    clipped := len(t1) > 63 ? substring(t1, 0, 63) : t1
+    return trimNonAlnum(clipped)
+}
+
+export func labelKey(key: string) string {
+    v := labelValue(key)
+    return v != "" ? v : "infrawrench-ci"
+}
+
+export func jobName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func parseMachine(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if !size.present() || size.kind() != "object" { return jsonValue(null) }
+    vcpus := size.num("vcpus")
+    memGb := size.num("memoryGb")
+    cpu := floor(vcpus) == vcpus ? "" + vcpus : "" + round(vcpus * 1000) + "m"
+    memory := floor(memGb) == memGb ? "" + memGb + "Gi" : "" + round(memGb * 1024) + "Mi"
+    return Json { cpu, memory }
+}
+
+export func gpuResource(gpu: string) Json {
+    parts := split(gpu, ":")
+    rawType := parts.length > 0 ? parts[0] : ""
+    count := parts.length > 1 ? parts[1] : "1"
+    if !testPattern("^\\d+$", "", count) || count == "0" {
+        return Json { ok: false, error: "`cloud.gpu` wants a GPU count after the colon, not " + count + "." }
+    }
+    t := toLower(trim(rawType))
+    resource := contains(t, "/") ? trim(rawType) : (t == "amd" ? "amd.com/gpu" : (t == "intel" ? "gpu.intel.com/i915" : "nvidia.com/gpu"))
+    return Json { ok: true, resource, count }
+}
+
+export func jobManifest(spec: Json, namespace: string) Json {
+    name := jobName(spec)
+    machine := spec.text("machine") != "" ? spec.text("machine") : defaultMachine()
+    size := parseMachine(machine)
+    if !size.present() {
+        return Json {
+            ok: false,
+            error: "`cloud.machine` for a Kubernetes job is CPUs and memory, like " + defaultMachine() + " or 0.5vcpu-1gb, not " + machine + "."
+        }
+    }
+    var limits = Json { cpu: size.text("cpu"), memory: size.text("memory") }
+    if spec.text("gpu") != "" {
+        gpuRes := gpuResource(spec.text("gpu"))
+        if !gpuRes.flag("ok") { return gpuRes }
+        limits = limits.set(gpuRes.text("resource"), jsonValue(gpuRes.text("count")))
+    }
+
+    var labels = Json {}
+    labels = labels.set("app.kubernetes.io/managed-by", jsonValue("infrawrench"))
+    tags := spec.get("tags")
+    if tags.kind() == "object" {
+        for key in tags.keys() {
+            labels = labels.set(labelKey(key), jsonValue(labelValue(tags.text(key))))
+        }
+    }
+
+    seconds := max(60, ceil(spec.num("maxSeconds")))
+    specName := spec.text("name")
+    ciName := len(specName) > 253 ? substring(specName, 0, 253) : specName
+    var annotations = Json {}
+    annotations = annotations.set(tagsAnnotation(), jsonValue(tags.kind() == "object" ? tags.encode() : "{}"))
+    annotations = annotations.set("infrawrench.com/ci-name", jsonValue(ciName))
+
+    image := spec.text("image") != "" ? spec.text("image") : defaultImage()
+    cmd := ciContainerCommand(ciBootstrapWithTools(spec.text("bootstrap")), seconds)
+
+    manifest := Json {
+        apiVersion: "batch/v1",
+        kind: "Job",
+        metadata: Json { name, namespace, labels, annotations },
+        spec: Json {
+            backoffLimit: 0,
+            activeDeadlineSeconds: seconds,
+            ttlSecondsAfterFinished: finishedTtlSeconds(),
+            template: Json {
+                metadata: Json { labels },
+                spec: Json {
+                    restartPolicy: "Never",
+                    automountServiceAccountToken: false,
+                    enableServiceLinks: false,
+                    terminationGracePeriodSeconds: 10,
+                    containers: [Json {
+                        name: "job",
+                        image,
+                        command: cmd,
+                        resources: Json {
+                            requests: Json { cpu: size.text("cpu"), memory: size.text("memory") },
+                            limits
+                        }
+                    }]
+                }
+            }
+        }
+    }
+    return Json { ok: true, manifest }
+}
+
+func jobsPath(namespace: string, name: string) string {
+    base := "/apis/batch/v1/namespaces/" + encodeUrlComponent(namespace) + "/jobs"
+    return name != "" ? base + "/" + encodeUrlComponent(name) : base
+}
+
+func handleOf(namespace: string, name: string) Json {
+    return Json {
+        id: namespace + "/" + name,
+        region: namespace,
+        label: "kubernetes job " + namespace + "/" + name,
+        data: Json { namespace, name }
+    }
+}
+
+func whereOf(handle: Json) Json {
+    data := handle.get("data")
+    idParts := split(handle.text("id"), "/")
+    var ns = data.kind() == "object" ? data.text("namespace") : ""
+    if ns == "" { ns = handle.text("region") }
+    if ns == "" && idParts.length > 0 { ns = idParts[0] }
+    var name = data.kind() == "object" ? data.text("name") : ""
+    if name == "" && idParts.length > 1 { name = join(slice(idParts, 1, idParts.length), "/") }
+    return Json { namespace: ns, name }
+}
+
+func tagsOf(job: Json) Json {
+    meta := job.get("metadata")
+    raw := meta.get("annotations").text(tagsAnnotation())
+    if raw != "" {
+        parsed := readJson(raw)
+        if parsed.present() && parsed.kind() == "object" {
+            var out = Json {}
+            for k in parsed.keys() {
+                if parsed.get(k).kind() == "string" {
+                    out = out.set(k, parsed.get(k))
+                }
+            }
+            return out
+        }
+    }
+    lbls := meta.get("labels")
+    return lbls.kind() == "object" ? lbls : Json {}
+}
+
+func finishedCondition(job: Json) Json {
+    for c in job.get("status").rows("conditions") {
+        cType := c.text("type")
+        if (cType == "Complete" || cType == "Failed") && c.text("status") == "True" {
+            var out = Json { found: true, type: cType }
+            if c.text("reason") != "" { out = out.set("reason", jsonValue(c.text("reason"))) }
+            if c.text("message") != "" { out = out.set("message", jsonValue(c.text("message"))) }
+            return out
+        }
+    }
+    return Json { found: false }
+}
+
+func ciCall(parsed: Json, services: HostServices, path: string, method: string, body: Json) Json {
+    var hdrs = Json {}
+    hdrs = hdrs.set("Content-Type", jsonValue("application/json"))
+    hdrs = hdrs.set("Accept", jsonValue("application/json"))
+    var opts = Json { method, headers: hdrs }
+    if body.present() {
+        opts = opts.set("body", jsonValue(body.encode()))
+    }
+    return k8sFetch(parsed, services, path, opts)
+}
+
+export func ciPreflight(parsed: Json, services: HostServices, homeNamespace: string, kind: string, region: string) Json {
+    if kind != "cluster" {
+        return Json { ok: false, error: "Kubernetes runs CI jobs of kind `cluster` (a Job), not `" + kind + "`." }
+    }
+    namespace := region != "" ? region : homeNamespace
+    verbs := [
+        Json { verb: "create", label: "Start the job's Job" },
+        Json { verb: "get", label: "Follow it" },
+        Json { verb: "list", label: "Find leftovers" },
+        Json { verb: "delete", label: "Remove it when the job ends" }
+    ]
+    var missing: Json[] = []
+    var problems: string[] = []
+    for entry in verbs {
+        verb := entry.text("verb")
+        label := entry.text("label")
+        body := Json {
+            apiVersion: "authorization.k8s.io/v1",
+            kind: "SelfSubjectAccessReview",
+            spec: Json {
+                resourceAttributes: Json { namespace, verb, group: "batch", resource: "jobs" }
+            }
+        }
+        res := ciCall(parsed, services, "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "POST", body)
+        if !res.flag("ok") {
+            problems.push("The cluster did not answer whether this connection may " + verb + " Jobs in " + namespace + ": " + res.text("error"))
+            break
+        }
+        if !res.get("data").get("status").flag("allowed") {
+            missing.push(Json { permission: verb + " jobs.batch in namespace " + namespace, label })
+        }
+    }
+    nsRes := ciCall(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace), "GET", jsonValue(null))
+    if !nsRes.flag("ok") && (nsRes.num("status") == 404 || statusOf(nsRes.text("error")) == 404) {
+        problems.push("There is no namespace " + namespace + " on this cluster. Create it (kubectl create namespace " + namespace + ") or name another in `cloud.region`.")
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: namespace
+        }
+    }
+}
+
+export func ciStart(parsed: Json, services: HostServices, homeNamespace: string, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "cluster" {
+        return Json { ok: false, error: "Kubernetes runs CI jobs of kind `cluster` (a Job), not `" + kind + "`." }
+    }
+    namespace := spec.text("region") != "" ? spec.text("region") : homeNamespace
+    mRes := jobManifest(spec, namespace)
+    if !mRes.flag("ok") { return mRes }
+    name := jobName(spec)
+    postRes := ciCall(parsed, services, jobsPath(namespace, ""), "POST", mRes.get("manifest"))
+    if !postRes.flag("ok") {
+        if postRes.num("status") != 409 && statusOf(postRes.text("error")) != 409 {
+            return postRes
+        }
+        existingRes := ciCall(parsed, services, jobsPath(namespace, name), "GET", jsonValue(null))
+        if !existingRes.flag("ok") { return existingRes }
+        jobTag := ciJobTag()
+        mine := tagsOf(existingRes.get("data")).text(jobTag)
+        want := spec.get("tags").text(jobTag)
+        if mine == "" || mine != want {
+            return Json {
+                ok: false,
+                error: "A Job named " + name + " already exists in " + namespace + " and is not this CI job's."
+            }
+        }
+    }
+    return Json { ok: true, handle: handleOf(namespace, name) }
+}
+
+export func ciStatus(parsed: Json, services: HostServices, handle: Json) Json {
+    w := whereOf(handle)
+    res := ciCall(parsed, services, jobsPath(w.text("namespace"), w.text("name")), "GET", jsonValue(null))
+    if !res.flag("ok") {
+        if res.num("status") == 404 || statusOf(res.text("error")) == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    job := res.get("data")
+    done := finishedCondition(job)
+    if done.flag("found") {
+        var parts: string[] = []
+        if done.text("reason") != "" { parts.push(done.text("reason")) }
+        if done.text("message") != "" { parts.push(done.text("message")) }
+        detail := join(parts, ": ")
+        var st = Json { state: "stopped" }
+        if detail != "" { st = st.set("detail", jsonValue(detail)) }
+        return Json { ok: true, status: st }
+    }
+    statusObj := job.get("status")
+    active := statusObj.num("active")
+    if active == 0 {
+        return Json { ok: true, status: Json { state: "starting" } }
+    }
+    readyVal := statusObj.get("ready")
+    state := (readyVal.kind() != "number" || readyVal.asNum() > 0) ? "running" : "starting"
+    return Json { ok: true, status: Json { state } }
+}
+
+export func ciTeardown(parsed: Json, services: HostServices, handle: Json) Json {
+    w := whereOf(handle)
+    body := Json { apiVersion: "v1", kind: "DeleteOptions", propagationPolicy: "Background" }
+    res := ciCall(parsed, services, jobsPath(w.text("namespace"), w.text("name")) + "?propagationPolicy=Background", "DELETE", body)
+    if !res.flag("ok") && res.num("status") != 404 && statusOf(res.text("error")) != 404 {
+        return res
+    }
+    return Json { ok: true }
+}
+
+export func ciListTagged(parsed: Json, services: HostServices, homeNamespace: string, tagKey: string, regions: string[]) Json {
+    selector := "labelSelector=" + encodeUrlComponent(labelKey(tagKey))
+    var jobs: Json[] = []
+    if regions.length == 0 {
+        allRes := ciCall(parsed, services, "/apis/batch/v1/jobs?" + selector, "GET", jsonValue(null))
+        if allRes.flag("ok") {
+            for j in allRes.get("data").rows("items") { jobs.push(j) }
+        } else if allRes.num("status") == 403 || statusOf(allRes.text("error")) == 403 {
+            ownRes := ciCall(parsed, services, jobsPath(homeNamespace, "") + "?" + selector, "GET", jsonValue(null))
+            if !ownRes.flag("ok") { return ownRes }
+            for j in ownRes.get("data").rows("items") { jobs.push(j) }
+        } else {
+            return allRes
+        }
+    } else {
+        var seenNs: string[] = []
+        for ns in regions {
+            if includes(seenNs, ns) { continue }
+            seenNs.push(ns)
+            res := ciCall(parsed, services, jobsPath(ns, "") + "?" + selector, "GET", jsonValue(null))
+            if !res.flag("ok") { return res }
+            for j in res.get("data").rows("items") { jobs.push(j) }
+        }
+    }
+
+    var out: Json[] = []
+    for job in jobs {
+        meta := job.get("metadata")
+        name := meta.text("name")
+        ns := meta.text("namespace")
+        if name == "" || ns == "" { continue }
+        var entry = Json {
+            handle: handleOf(ns, name),
+            tags: tagsOf(job),
+            live: !finishedCondition(job).flag("found")
+        }
+        created := meta.text("creationTimestamp")
+        if created != "" { entry = entry.set("createdAt", jsonValue(created)) }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}

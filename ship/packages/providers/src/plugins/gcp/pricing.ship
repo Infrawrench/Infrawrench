@@ -1,0 +1,462 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, contains, toLower, toUpper
+} from "std/str"
+import { min, round, fixed, finite } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, sorted, compareText } from "std/collections"
+import { gcpGet, lastSegment, parseNumOr, stripZoneLetter } from "./api"
+
+const COMPUTE_BILLING_SERVICE_ID = "6F81-5844-456A"
+export const HOURS_PER_MONTH = 730
+export const GCP_PRICE_CATALOG_SERVICE = "compute-engine"
+export const GKE_NODEPOOL_LABEL = "cloud.google.com/gke-nodepool"
+const MAX_MACHINE_TYPE_PAGES = 5
+
+export func regionFromZone(zone: string) string {
+    return stripZoneLetter(zone)
+}
+
+export func geoFromRegion(region: string) string {
+    if startsWith(region, "us-") || startsWith(region, "northamerica-") || startsWith(region, "southamerica-") {
+        return "Americas"
+    }
+    if startsWith(region, "asia-") || startsWith(region, "australia-") {
+        return "APAC"
+    }
+    return "EMEA"
+}
+
+export func unitPriceToUsd(unitPrice: Json) number {
+    if unitPrice.kind() != "object" { return 0 }
+    units := parseNumOr(unitPrice.text("units"), 0)
+    nanos := unitPrice.get("nanos").kind() == "number" ? unitPrice.num("nanos") : 0
+    return units + nanos / 1000000000
+}
+
+export func familyFromMachineType(machineType: string) string {
+    lowered := toLower(machineType)
+    if startsWith(lowered, "n2d-") { return "n2d" }
+    parts := split(lowered, "-")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+export func gpuSkuKey(text: string) string {
+    lowered := toLower(text)
+    ri := indexOf(lowered, "running in")
+    trimmed := ri >= 0 ? substring(lowered, 0, ri) : lowered
+    matches := findMatches("[a-z0-9]+", "", trimmed).list()
+    var tokens: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        tok := parts[0].asText()
+        if tok != "" && tok != "nvidia" && tok != "gpu" && tok != "gpus" {
+            tokens.push(tok)
+        }
+    }
+    return join(sorted(tokens, compareText), "-")
+}
+
+export func fetchComputeSkus(ctx: Json, httpService: HttpHostServices) Json {
+    var pageToken = ""
+    var allSkus: Json[] = []
+    for true {
+        var url = "https://cloudbilling.googleapis.com/v1/services/" + COMPUTE_BILLING_SERVICE_ID + "/skus?currencyCode=USD&pageSize=5000"
+        if pageToken != "" {
+            url = url + "&pageToken=" + encodeUrlComponent(pageToken)
+        }
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") { return res }
+        page := res.get("data")
+        for s in page.rows("skus") {
+            allSkus.push(s)
+        }
+        pageToken = page.text("nextPageToken")
+        if pageToken == "" { break }
+    }
+    return Json { ok: true, skus: allSkus }
+}
+
+func geoPrefixes(geo: string) string[] {
+    if geo == "Americas" { return ["us-", "northamerica-", "southamerica-"] }
+    if geo == "APAC" { return ["asia-", "australia-"] }
+    return ["europe-", "me-", "africa-"]
+}
+
+export func extractPricingRatesForGeo(allSkus: Json[], geo: string) Json {
+    var machineRates = Json {}
+    var diskGbMonthUsd = Json {}
+    var gpuHourlyUsd = Json {}
+    prefixes := geoPrefixes(geo)
+
+    for sku in allSkus {
+        cat := sku.get("category")
+        family := cat.text("resourceFamily")
+        usageType := cat.text("usageType")
+        desc := sku.text("description")
+        if usageType != "OnDemand" { continue }
+
+        pricingInfo := sku.rows("pricingInfo")
+        var unitPrice = Json {}
+        if pricingInfo.length > 0 {
+            tiers := pricingInfo[0].get("pricingExpression").rows("tieredRates")
+            if tiers.length > 0 {
+                unitPrice = tiers[0].get("unitPrice")
+            }
+        }
+
+        if family == "Storage" && !contains(desc, "Regional") {
+            var diskType = ""
+            if contains(desc, "Balanced PD Capacity") && !diskGbMonthUsd.get("pd-balanced").exists() {
+                diskType = "pd-balanced"
+            } else if contains(desc, "SSD backed PD Capacity") && !diskGbMonthUsd.get("pd-ssd").exists() {
+                diskType = "pd-ssd"
+            } else if contains(desc, "Storage PD Capacity") && !diskGbMonthUsd.get("pd-standard").exists() {
+                diskType = "pd-standard"
+            }
+            if diskType != "" {
+                var matchesGeo = false
+                for r in sku.rows("serviceRegions") {
+                    reg := r.asText()
+                    for p in prefixes {
+                        if startsWith(reg, p) { matchesGeo = true }
+                    }
+                }
+                if matchesGeo {
+                    rate := unitPriceToUsd(unitPrice)
+                    if rate > 0 {
+                        diskGbMonthUsd = diskGbMonthUsd.set(diskType, jsonValue(rate))
+                    }
+                }
+            }
+        }
+
+        inTargetGeo := contains(desc, "running in " + geo) || contains(desc, "in " + geo)
+        if !inTargetGeo || family != "Compute" { continue }
+
+        isGpu := cat.text("resourceGroup") == "GPU" || testPattern("\\bGPU running in\\b", "", desc)
+        if isGpu && contains(desc, "running in " + geo) && !testPattern("commit|reserv|calendar|dws|flex", "i", desc) {
+            rate := unitPriceToUsd(unitPrice)
+            key := gpuSkuKey(desc)
+            if rate > 0 && key != "" && !gpuHourlyUsd.get(key).exists() {
+                gpuHourlyUsd = gpuHourlyUsd.set(key, jsonValue(rate))
+            }
+            continue
+        }
+
+        isCoreSku := contains(desc, "Instance Core")
+        isRamSku := contains(desc, "Instance Ram")
+        if !isCoreSku && !isRamSku { continue }
+
+        fm := findMatches("^([A-Z0-9]+)\\b", "", desc).list()
+        if fm.length == 0 || fm[0].list().length < 2 { continue }
+        mFam := toLower(fm[0].list()[1].asText())
+        if mFam == "" { continue }
+
+        hourly := unitPriceToUsd(unitPrice)
+        if hourly == 0 { continue }
+
+        var cur = machineRates.get(mFam).kind() == "object"
+            ? machineRates.get(mFam)
+            : Json { corePerHourUsd: 0, ramPerGiBHourUsd: 0 }
+        if isCoreSku { cur = cur.set("corePerHourUsd", jsonValue(hourly)) }
+        if isRamSku { cur = cur.set("ramPerGiBHourUsd", jsonValue(hourly)) }
+        machineRates = machineRates.set(mFam, cur)
+    }
+
+    return Json { machineRates, diskGbMonthUsd, gpuHourlyUsd }
+}
+
+export func fetchPricingRatesForGeo(ctx: Json, httpService: HttpHostServices, geo: string) Json {
+    skusRes := fetchComputeSkus(ctx, httpService)
+    if !skusRes.flag("ok") { return skusRes }
+    rates := extractPricingRatesForGeo(skusRes.rows("skus"), geo)
+    return Json { ok: true, rates }
+}
+
+export func estimateMachineTypeMonthlyPrices(machineTypes: Json[], rates: Json) Json {
+    ratesByFamily := rates.get("machineRates")
+    var estimated = Json {}
+    for m in machineTypes {
+        mId := m.text("id")
+        family := familyFromMachineType(mId)
+        fRates := ratesByFamily.get(family)
+        if fRates.kind() != "object" { continue }
+        memGiB := m.num("memoryMb") / 1024
+        hourly := m.num("vcpus") * fRates.num("corePerHourUsd") + memGiB * fRates.num("ramPerGiBHourUsd")
+        if hourly == 0 { continue }
+        monthly := readJson(fixed(hourly * HOURS_PER_MONTH, 2)).asNum()
+        estimated = estimated.set(mId, jsonValue(monthly))
+    }
+    return estimated
+}
+
+// ---------------------------------------------------------------------------
+// Price Catalog (Compute Engine predefined machine types)
+// ---------------------------------------------------------------------------
+
+func rateKindOf(usageType: string) Json {
+    if usageType == "OnDemand" { return Json { rateType: "on-demand", term: "" } }
+    if usageType == "Preemptible" { return Json { rateType: "spot", term: "" } }
+    if usageType == "Commit1Yr" { return Json { rateType: "reserved", term: "1yr" } }
+    if usageType == "Commit3Yr" { return Json { rateType: "reserved", term: "3yr" } }
+    return jsonValue(null)
+}
+
+export func parseComputeSkuDescription(description: string) Json {
+    if testPattern("Custom|Sole Tenancy|Extended|GPU|License|Premium", "i", description) {
+        return jsonValue(null)
+    }
+    var stripped = description
+    prefixes := ["^Spot Preemptible\\s+", "^Preemptible\\s+", "^Commitment v1:?\\s+", "^Commitment\\s+"]
+    for pat in prefixes {
+        m := findMatches(pat, "i", stripped).list()
+        if m.length > 0 && m[0].list().length > 0 {
+            matched := m[0].list()[0].asText()
+            stripped = substring(stripped, len(matched), len(stripped))
+        }
+    }
+    m := findMatches("^([A-Z][A-Z0-9]*)\\s+(?:AMD\\s+|Arm\\s+)?(?:Instance\\s+)?(Core|Cpu|Ram)\\b", "", stripped).list()
+    if m.length == 0 || m[0].list().length < 3 { return jsonValue(null) }
+    family := toLower(m[0].list()[1].asText())
+    part := m[0].list()[2].asText() == "Ram" ? "ram" : "core"
+    return Json { family, part }
+}
+
+export func familyRatesForRegion(skus: Json[], region: string) Dict<Json> {
+    var rates: Dict<Json> = dict<Json>()
+    for sku in skus {
+        cat := sku.get("category")
+        if cat.text("resourceFamily") != "Compute" { continue }
+        var hasReg = false
+        for r in sku.rows("serviceRegions") {
+            if r.asText() == region { hasReg = true }
+        }
+        if !hasReg { continue }
+        rk := rateKindOf(cat.text("usageType"))
+        if rk.kind() != "object" { continue }
+        parsed := parseComputeSkuDescription(sku.text("description"))
+        if parsed.kind() != "object" { continue }
+        pInfo := sku.rows("pricingInfo")
+        if pInfo.length == 0 { continue }
+        tiers := pInfo[0].get("pricingExpression").rows("tieredRates")
+        if tiers.length == 0 { continue }
+        rate := unitPriceToUsd(tiers[tiers.length - 1].get("unitPrice"))
+        if !(rate > 0) { continue }
+        key := parsed.text("family") + "|" + rk.text("rateType") + "|" + rk.text("term")
+        part := parsed.text("part")
+        var entry = rates.getOr(key, Json {})
+        if entry.get(part).kind() == "number" {
+            entry = entry.set(part, jsonValue(min(entry.num(part), rate)))
+        } else {
+            entry = entry.set(part, jsonValue(rate))
+        }
+        rates.put(key, entry)
+    }
+    return rates
+}
+
+export func machineTypesToProducts(machineTypes: Json[], rates: Dict<Json>, region: string, zone: string) Json[] {
+    kinds := [
+        Json { rateType: "on-demand", term: "" },
+        Json { rateType: "spot", term: "" },
+        Json { rateType: "reserved", term: "1yr" },
+        Json { rateType: "reserved", term: "3yr" }
+    ]
+    var products: Json[] = []
+    for mt in machineTypes {
+        mtName := mt.text("name")
+        if contains(mtName, "custom") { continue }
+        if mt.flag("isSharedCpu") { continue }
+        if mt.rows("accelerators").length > 0 { continue }
+        depState := mt.get("deprecated").text("state")
+        if depState != "" && depState != "ACTIVE" { continue }
+
+        family := familyFromMachineType(mtName)
+        vcpus := mt.num("guestCpus")
+        memoryGb := mt.num("memoryMb") / 1024
+        var prices: Json[] = []
+        for k in kinds {
+            rt := k.text("rateType")
+            term := k.text("term")
+            key := family + "|" + rt + "|" + term
+            if !rates.has(key) { continue }
+            entry := rates.getOr(key, Json {})
+            if entry.get("core").kind() != "number" || entry.get("ram").kind() != "number" { continue }
+            var p = Json {
+                region,
+                rateType: rt,
+                unit: "hour",
+                amount: vcpus * entry.num("core") + memoryGb * entry.num("ram"),
+                currency: "USD"
+            }
+            if term != "" { p = p.set("term", jsonValue(term)) }
+            prices.push(p)
+        }
+        if prices.length == 0 { continue }
+        arch := testPattern("^(t2a|c4a)$", "", family) ? "arm64" : "x86_64"
+        products.push(Json {
+            sku: mtName,
+            name: mtName,
+            serviceId: GCP_PRICE_CATALOG_SERVICE,
+            family: "compute",
+            series: toUpper(family),
+            specs: Json {
+                vcpus,
+                memoryGb: round(memoryGb * 100) / 100,
+                architecture: arch
+            },
+            prices,
+            estimate: Json {
+                resourceTypeId: "gce-instance",
+                fields: Json { zone, machineType: mtName }
+            }
+        })
+    }
+    return products
+}
+
+export func fetchGcpPriceCatalog(ctx: Json, httpService: HttpHostServices, request: Json) Json {
+    if request.text("serviceId") != GCP_PRICE_CATALOG_SERVICE {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    region := request.text("region") != "" ? request.text("region") : "us-central1"
+    if !testPattern("^[a-z0-9-]+$", "", region) {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    project := ctx.text("project")
+    base := "https://compute.googleapis.com/compute/v1/projects/" + project
+    regRes := gcpGet(ctx, httpService, base + "/regions/" + region)
+    if !regRes.flag("ok") { return regRes }
+
+    var zoneNames: string[] = []
+    for z in regRes.get("data").rows("zones") {
+        zoneNames.push(lastSegment(z.asText()))
+    }
+    zoneNames = sorted(zoneNames, compareText)
+    if zoneNames.length == 0 {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    zone := zoneNames[0]
+
+    var machineTypes: Json[] = []
+    var pageToken = ""
+    var truncated = false
+    var page = 0
+    for true {
+        if page >= MAX_MACHINE_TYPE_PAGES {
+            truncated = true
+            break
+        }
+        var url = base + "/zones/" + zone + "/machineTypes?maxResults=500"
+        if pageToken != "" {
+            url = url + "&pageToken=" + encodeUrlComponent(pageToken)
+        }
+        mtRes := gcpGet(ctx, httpService, url)
+        if !mtRes.flag("ok") { return mtRes }
+        data := mtRes.get("data")
+        for item in data.rows("items") {
+            machineTypes.push(item)
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        page = page + 1
+    }
+
+    skusRes := fetchComputeSkus(ctx, httpService)
+    if !skusRes.flag("ok") { return skusRes }
+    rates := familyRatesForRegion(skusRes.rows("skus"), region)
+    products := machineTypesToProducts(machineTypes, rates, region, zone)
+    var out = Json { products }
+    if truncated { out = out.set("truncated", jsonValue(true)) }
+    return Json { ok: true, result: out }
+}
+
+// ---------------------------------------------------------------------------
+// GKE Node Hourly Rates
+// ---------------------------------------------------------------------------
+
+export func poolZone(cluster: Json, pool: Json) string {
+    locs := pool.rows("locations")
+    if locs.length > 0 && locs[0].asText() != "" {
+        return locs[0].asText()
+    }
+    loc := cluster.text("location")
+    return testPattern("-[a-z]$", "", loc) ? loc : ""
+}
+
+export func buildGkeNodeRates(cluster: Json, specs: Dict<Json>, rates: Json) string {
+    if cluster.get("autopilot").flag("enabled") { return "" }
+    var byPool = Json {}
+    var gpuHourly = Json {}
+    gpuRates := rates.get("gpuHourlyUsd")
+    machineRates := rates.get("machineRates")
+
+    for pool in cluster.rows("nodePools") {
+        name := pool.text("name")
+        cfg := pool.get("config")
+        machineType := cfg.text("machineType")
+        if name == "" || machineType == "" { continue }
+        if cfg.flag("spot") || cfg.flag("preemptible") { continue }
+        if !specs.has(machineType) { continue }
+        spec := specs.getOr(machineType, Json {})
+        family := machineRates.get(familyFromMachineType(machineType))
+        if family.kind() != "object" { continue }
+
+        var hourly = spec.num("guestCpus") * family.num("corePerHourUsd") +
+            (spec.num("memoryMb") / 1024) * family.num("ramPerGiBHourUsd")
+
+        poolAccels := cfg.rows("accelerators")
+        var attached: Json[] = []
+        if poolAccels.length > 0 {
+            for a in poolAccels {
+                attached.push(Json {
+                    accelType: a.text("acceleratorType"),
+                    count: parseNumOr(a.text("acceleratorCount"), a.get("acceleratorCount").kind() == "number" ? a.num("acceleratorCount") : 0)
+                })
+            }
+        } else {
+            for a in spec.rows("accelerators") {
+                attached.push(Json {
+                    accelType: a.text("guestAcceleratorType"),
+                    count: a.get("guestAcceleratorCount").kind() == "number" ? a.num("guestAcceleratorCount") : 0
+                })
+            }
+        }
+
+        var unpricedGpu = false
+        for accel in attached {
+            aType := accel.text("accelType")
+            cnt := accel.num("count")
+            if aType == "" || !(cnt > 0) { continue }
+            priceVal := gpuRates.get(gpuSkuKey(aType))
+            if priceVal.kind() != "number" {
+                unpricedGpu = true
+                continue
+            }
+            hourly = hourly + priceVal.asNum() * cnt
+            gpuHourly = gpuHourly.set(aType, priceVal)
+        }
+        if unpricedGpu || !(hourly > 0) { continue }
+        byPool = byPool.set(name, jsonValue(hourly))
+    }
+
+    if byPool.keys().length == 0 { return "" }
+    var byNodeLabel = Json {}
+    byNodeLabel = byNodeLabel.set(GKE_NODEPOOL_LABEL, byPool)
+    var payload = Json {
+        currency: "USD",
+        source: "list-price",
+        byInstanceType: Json {},
+        byNodeName: Json {},
+        byNodeLabel
+    }
+    if gpuHourly.keys().length > 0 {
+        payload = payload.set("gpuHourly", gpuHourly)
+    }
+    return payload.encode()
+}

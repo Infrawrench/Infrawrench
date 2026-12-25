@@ -1,0 +1,117 @@
+import { jsonField, jsonSubArray, jsonSet, jsonRemove, jsonArrayItems, jsonFieldKind } from "std/json"
+import { hasChoice, toggleChoice, setText } from "../services/form"
+
+export func policyField() string {
+    return "rounded border border-border bg-surface px-2 py-1.5 text-sm text-on-surface placeholder:text-on-surface-faint"
+}
+
+export func heading() string {
+    return "text-xs font-semibold tracking-wide text-on-surface-tertiary"
+}
+
+export func optional(data: string, name: string, value: string) string {
+    return value == "" ? jsonRemove(data,name) : setText(data,name,value)
+}
+
+export func obj(data: string, key: string) string {
+    return jsonFieldKind(data,key) == "object" ? jsonField(data,key) : "{}"
+}
+
+export func Check(id: string, label: string, detail: string, checked: bool, disabled: bool, toggle: (next: bool) => void) {
+    return (
+        <label htmlFor={id} class={detail == "" ? "flex items-center gap-2 text-sm text-on-surface-secondary" : "flex items-start gap-2 text-sm text-on-surface-secondary"}>
+            <input type="checkbox" id={id} ariaLabel={label} checked={checked} disabled={disabled} onChange={toggle} />
+            <div class="flex flex-col min-w-0 flex-1">
+                <span>{label}</span>
+                {detail != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{detail}</span>) : null}
+            </div>
+        </label>
+    )
+}
+
+export func Organization(form: string, change: (next: string) => void) {
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <h3 class={heading()}>ORGANIZATION</h3>
+            <div class="flex flex-col gap-1 mt-1">
+                <label htmlFor="policy-organization" class="text-xs font-medium text-on-surface-secondary">Name shown to users</label>
+                <input id="policy-organization" ariaLabel="Name shown to users" placeholder="Example Corp" class={policyField() + " w-full"}
+                    value={jsonField(form,"organization")} onInput={(v: string) => { change(setText(form,"organization",v)) }} />
+                <span class="text-xs text-on-surface-faint">{"Settings shows \"Managed by\" this name beside every locked control."}</span>
+            </div>
+            <div class="flex flex-col gap-1 mt-1">
+                <label htmlFor="policy-support" class="text-xs font-medium text-on-surface-secondary">Support link (optional)</label>
+                <input id="policy-support" ariaLabel="Support link (optional)" placeholder="https://it.example.com/t3" class={policyField() + " w-full"}
+                    value={jsonField(form,"supportUrl")} onInput={(v: string) => { change(setText(form,"supportUrl",v)) }} />
+            </div>
+        </div>
+    )
+}
+
+export func Permissions(limits: string, catalog: string, change: (next: string) => void) {
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <h3 class={heading()}>PERMISSIONS</h3>
+            <div class="flex flex-col gap-1 mt-1">
+                <label htmlFor="policy-mode" class="text-xs font-medium text-on-surface-secondary">Broadest permission mode</label>
+                <select id="policy-mode" ariaLabel="Broadest permission mode" class={policyField() + " w-full"} value={jsonField(limits,"maxRuntimeMode")}
+                    onChange={(v: string) => { change(optional(limits,"maxRuntimeMode",v)) }}>
+                    <option value="">No limit</option>
+                    {jsonSubArray(catalog,"modes").map((mode) => (
+                        <option value={jsonField(mode,"id")}>{jsonField(mode,"label")}</option>
+                    ))}
+                </select>
+                <span class="text-xs text-on-surface-faint whitespace-normal">Covers threads users, agents and scheduled tasks start. With a limit, provider launch settings and environment variables come only from this policy.</span>
+            </div>
+        </div>
+    )
+}
+
+export func Access(limits: string, tailscale: bool, change: (next: string) => void) {
+    clients := jsonField(limits,"clients")
+    allowed := jsonArrayItems(clients == "" ? "[\"desktop\",\"local-browser\",\"remote\"]" : clients)
+    connect := jsonField(limits,"connect") != "false"
+    toggleClient := (id: string) => {
+        selected := toggleChoice(allowed,id)
+        next := hasChoice(jsonArrayItems(selected),"remote") ? selected : toggleChoice(jsonArrayItems(selected),"remote")
+        change(jsonArrayItems(next).length == 3 ? jsonRemove(limits,"clients") : jsonSet(limits,"clients",next))
+    }
+    toggle := (key: string, on: bool) => { change(on ? jsonRemove(limits,key) : jsonSet(limits,key,"false")) }
+    return (
+        <div class="flex flex-col gap-5 shrink-0">
+            <div class="flex flex-col gap-2">
+                <h3 class={heading()}>ACCESS</h3>
+                <Check id="policy-remote" label="Phones, other computers and app.t3.codes" detail="Always allowed: an agent VM can only be reached remotely." checked={true} disabled={true} toggle={(v: bool) => {}} />
+                <Check id="policy-browser" label="Browsers on the server itself" detail="" checked={hasChoice(allowed,"local-browser")} disabled={false} toggle={(v: bool) => { toggleClient("local-browser") }} />
+                <Check id="policy-desktop" label="The T3 Code desktop app's own server" detail="" checked={hasChoice(allowed,"desktop")} disabled={false} toggle={(v: bool) => { toggleClient("desktop") }} />
+                <Check id="policy-connect" label="T3 Connect" detail={tailscale ? "" : "Required while T3 Code access is T3 Connect."} checked={connect} disabled={!tailscale && connect} toggle={(v: bool) => { toggle("connect",v) }} />
+            </div>
+            <div class="flex flex-col gap-2">
+                <h3 class={heading()}>CAPABILITIES</h3>
+                <Check id="policy-webhookTasks" label="Webhook triggers for scheduled tasks" detail="" checked={jsonField(limits,"webhookTasks") != "false"} disabled={false} toggle={(v: bool) => { toggle("webhookTasks",v) }} />
+                <Check id="policy-browserCookieImport" label="Importing cookies from another browser" detail="" checked={jsonField(limits,"browserCookieImport") != "false"} disabled={false} toggle={(v: bool) => { toggle("browserCookieImport",v) }} />
+                <Check id="policy-telemetry" label="Product usage data and relay traces" detail="" checked={jsonField(limits,"telemetry") != "false"} disabled={false} toggle={(v: bool) => { toggle("telemetry",v) }} />
+            </div>
+        </div>
+    )
+}
+
+export func Updates(limits: string, change: (next: string) => void) {
+    updates := obj(limits,"updates")
+    mode := jsonField(updates,"mode")
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <h3 class={heading()}>UPDATES</h3>
+            <select id="policy-updates" ariaLabel="Updates" class={policyField() + " w-full"} value={mode}
+                onChange={(v: string) => { change(v == "" ? jsonRemove(limits,"updates") : jsonSet(limits,"updates",setText(updates,"mode",v))) }}>
+                <option value="">{"T3 Code's default"}</option>
+                <option value="auto">Check for updates</option>
+                <option value="off">Never check for updates</option>
+            </select>
+            {mode != "" ? (
+                <Check id="policy-nightly" label="Allow the nightly channel" detail="" checked={jsonField(updates,"allowNightly") != "false"} disabled={false}
+                    toggle={(v: bool) => { change(jsonSet(limits,"updates",v ? jsonRemove(updates,"allowNightly") : jsonSet(updates,"allowNightly","false"))) }} />
+            ) : null}
+        </div>
+    )
+}

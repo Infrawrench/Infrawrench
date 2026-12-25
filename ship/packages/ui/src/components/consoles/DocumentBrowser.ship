@@ -1,0 +1,237 @@
+import { includes } from "std/collections"
+import { focusControl } from "std/app"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { countLabel, strings } from "../records"
+import { askResource } from "../resources/tabs/ask"
+import { CollectionEntry, DocumentEntry, indexedDocs } from "./MongoBrowser"
+import { documentId, documentPath } from "./documentPaths"
+import { Answer, Target, pageSize, pagesIn, parsedObject } from "./model"
+
+const FIELD = "bg-surface-raised border border-border-strong rounded px-2 py-1 text-xs text-on-surface-secondary font-mono"
+
+// Documents a provider serves itself: Firestore's, and the items of a
+// DynamoDB table, which is a single collection.
+export func DocumentBrowser(target: Target, scope: string, database: string, single: bool) {
+    var current = ""
+    var turn = 0
+    var collections: string[] = []
+    var listing = false
+    var active = ""
+    var naming = false
+    var newName = ""
+    var dropping = ""
+    var page = 0
+    var total = -1
+    var more = false
+    var docs: Json[] = []
+    var loading = false
+    var opened: string[] = []
+    var inserting = false
+    var draft = ""
+    var insertProblem = ""
+    var problem = ""
+
+    send := (command: string, args: Json[]) => {
+        said := askResource(target, "nosql", Json { command, args })
+        return Answer { value: said.value.get("result"), problem: said.problem }
+    }
+    // A reply that arrives after another collection was chosen is dropped.
+    load := (name: string, at: number) => {
+        turn = turn + 1
+        ticket := turn
+        loading = true
+        problem = ""
+        opened = []
+        spawn (() => {
+            found := send("find", [jsonValue(name), jsonValue(at * pageSize()), jsonValue(pageSize())])
+            if ticket != turn { return }
+            loading = false
+            problem = found.problem
+            docs = found.value.rows("documents")
+            more = found.value.flag("hasMore")
+        })()
+        spawn (() => {
+            counted := send("countDocuments", [jsonValue(name)])
+            if ticket == turn { total = counted.problem == "" && counted.value.get("count").kind() == "number" ? counted.value.num("count") : -1 }
+        })()
+    }
+    choose := (name: string) => {
+        active = name
+        page = 0
+        docs = []
+        more = false
+        total = -1
+        inserting = false
+        load(name, 0)
+    }
+    clear := () => {
+        turn = turn + 1
+        active = ""
+        docs = []
+        more = false
+        total = -1
+        loading = false
+        inserting = false
+    }
+    list := () => {
+        listing = true
+        ticket := current
+        spawn (() => {
+            reply := send("listCollections", [])
+            if ticket != current { return }
+            listing = false
+            if reply.problem != "" { problem = reply.problem; return }
+            collections = strings(reply.value.rows("collections"))
+            // A collection with nothing in it yet is not listed.
+            if active == "" && collections.length > 0 { choose(collections[0]) }
+        })()
+    }
+    if current != scope {
+        current = scope
+        collections = []
+        problem = ""
+        naming = false
+        dropping = ""
+        clear()
+        list()
+    }
+    write := () => {
+        draft = "{\n  \n}"
+        insertProblem = ""
+        inserting = true
+    }
+    // Firestore makes a collection with its first document.
+    add := () => {
+        name := trim(newName)
+        if name == "" { return }
+        newName = ""
+        naming = false
+        choose(name)
+        write()
+    }
+    drop := (name: string) => {
+        dropping = ""
+        problem = ""
+        ticket := current
+        spawn (() => {
+            reply := send("deleteCollection", [jsonValue(name)])
+            if ticket != current { return }
+            if reply.problem != "" { problem = reply.problem; return }
+            if active == name { clear() }
+            list()
+        })()
+    }
+    insert := () => {
+        parsed := parsedObject(draft)
+        if !parsed.present() { insertProblem = "Invalid JSON"; return }
+        insertProblem = ""
+        name := active
+        ticket := current
+        spawn (() => {
+            reply := send("insertDocument", [jsonValue(name), jsonValue(parsed.encode())])
+            if ticket != current || active != name { return }
+            insertProblem = reply.problem
+            if reply.problem != "" { return }
+            inserting = false
+            if !single { list() }
+            load(name, page)
+        })()
+    }
+    remove := (doc: Json) => {
+        path := documentPath(doc, single)
+        if path == "" { problem = "Cannot determine document path"; return }
+        name := active
+        ticket := current
+        spawn (() => {
+            reply := send("deleteDocument", [jsonValue(path)])
+            if ticket != current || active != name { return }
+            if reply.problem != "" { problem = reply.problem; return }
+            if docs.length == 1 && page > 0 { page = page - 1 }
+            load(name, page)
+        })()
+    }
+    pages := total >= 0 ? pagesIn(total) : page + (more ? 2 : 1)
+    small := "px-2 py-0.5 rounded text-xs text-on-surface-tertiary hover:text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-30"
+    return (
+        <div class="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+            {!single ? (
+                <div class="w-64 border-r border-border flex flex-col min-h-0 overflow-hidden shrink-0 bg-surface">
+                    <div class="px-3 py-2 border-b border-border/60 flex items-center justify-between shrink-0">
+                        <span class="text-xs font-semibold text-on-surface-tertiary tracking-wide">COLLECTIONS</span>
+                        <div class="flex items-center gap-1.5">
+                            <button title="Refresh" ariaLabel="Refresh collections" class="text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { list() }}><icon name="refresh" class="size-3" /></button>
+                            <button title="Add collection" ariaLabel="Add collection" class="text-on-surface-faint hover:text-on-surface-secondary text-sm" onClick={() => { naming = !naming; if naming { focusControl("documents-new-collection") } }}>+</button>
+                        </div>
+                    </div>
+                    {naming ? (
+                        <div class="p-2 border-b border-border/60 flex gap-1 shrink-0">
+                            <input id="documents-new-collection" listNavigation ariaLabel="New collection name" placeholder="collection name" value={newName} class={FIELD + " flex-1 min-w-0"}
+                                onInput={(v: string) => { newName = v }} onSubmit={() => { add() }} onKeyDown={(key: string) => { if key == "escape" { naming = false } }} />
+                            <button class="px-2 py-1 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover shrink-0" onClick={() => { add() }}>Add</button>
+                        </div>
+                    ) : null}
+                    <div class="flex-1 min-h-0 overflow-y-auto py-1 flex flex-col">
+                        {collections.length == 0 ? <p class="px-3 py-2 text-xs text-on-surface-faint whitespace-normal">{listing ? "Loading…" : "No collections. Use + to start one."}</p> : null}
+                        {collections.map((name) => (
+                            <CollectionEntry name={name} verb="Delete" active={name == active} asking={name == dropping} choose={() => { choose(name) }} ask={() => { dropping = name }} drop={() => { drop(name) }} cancel={() => { dropping = "" }} />
+                        ))}
+                    </div>
+                    <div class="px-3 py-2 border-t border-border/60 text-xs text-on-surface-faint truncate shrink-0" title={database}>{database}</div>
+                </div>
+            ) : null}
+            <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+                <div class="flex items-center gap-2 px-3 py-2 border-b border-border/60 bg-surface shrink-0">
+                    <span class="text-xs text-on-surface-muted truncate flex-1 min-w-0">{active != "" ? (single ? "Table: " : "Collection: ") + active : single && listing ? "Loading…" : single ? "" : "Select a collection"}</span>
+                    <button class="px-2 py-1 rounded text-xs text-on-surface-muted hover:text-on-surface-secondary" onClick={() => { if active == "" { problem = ""; list() } else { load(active, page) } }}>Refresh</button>
+                    {active != "" ? <button class="px-2.5 py-1 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover whitespace-nowrap" onClick={() => { if inserting { inserting = false } else { write() } }}>+ Insert</button> : null}
+                </div>
+                {inserting && active != "" ? (
+                    <div class="p-3 border-b border-border/60 bg-surface flex flex-col gap-2 shrink-0">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs text-on-surface-tertiary font-medium">{"Insert Document into " + active}</span>
+                            <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { inserting = false }}>Cancel</button>
+                        </div>
+                        <textarea id="documents-insert" ariaLabel="Document JSON to insert" rows={6} spellCheck="false" placeholder={"{ \"key\": \"value\" }"} value={draft} class={FIELD + " w-full h-28 resize-y"} onInput={(v: string) => { draft = v }} />
+                        {insertProblem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{insertProblem}</span> : null}
+                        <div class="flex justify-end"><button class="px-3 py-1.5 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover" onClick={() => { insert() }}>Insert Document</button></div>
+                    </div>
+                ) : null}
+                {problem != "" ? <p role="alert" class="px-3 py-2 bg-danger/10 border-b border-danger/20 text-xs text-danger whitespace-normal shrink-0">{problem}</p> : null}
+                <div class="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                    {active == "" || loading || docs.length == 0 ? (
+                        <div class="flex flex-1 items-center justify-center text-on-surface-faint text-sm">{loading || (active == "" && listing) ? "Loading…" : problem != "" ? "" : active == "" ? "Select a collection" : "No documents"}</div>
+                    ) : indexedDocs(docs).map((entry) => (
+                        <DocumentEntry doc={entry.get("doc")} key="_name" label={documentId(entry.get("doc"), single)} at={page * pageSize() + entry.num("at")} opened={includes(opened, entry.text("at"))}
+                            toggle={() => {
+                                var next: string[] = []
+                                for item in opened { if item != entry.text("at") { next.push(item) } }
+                                if next.length == opened.length { next.push(entry.text("at")) }
+                                opened = next
+                            }}
+                            remove={() => { remove(entry.get("doc")) }}
+                            save={(text: string) => {
+                                path := documentPath(entry.get("doc"), single)
+                                if path == "" { return "Cannot determine document path" }
+                                name := active
+                                reply := send("updateDocument", [jsonValue(path), jsonValue(text)])
+                                if reply.problem != "" { return reply.problem }
+                                if active == name { load(name, page) }
+                                return ""
+                            }} />
+                    ))}
+                </div>
+                {active != "" && (docs.length > 0 || page > 0) ? (
+                    <div class="flex items-center justify-between px-3 py-2 border-t border-border/60 bg-surface shrink-0">
+                        <span class="text-xs text-on-surface-muted">{total == 1 ? "1 document" : total >= 0 ? countLabel(total) + " documents" : "Page " + (page + 1)}</span>
+                        <div class="flex items-center gap-1.5">
+                            <button disabled={page == 0 || loading} class={small} onClick={() => { page = page - 1; load(active, page) }}>Prev</button>
+                            <span class="text-xs text-on-surface-muted">{"" + (page + 1) + " / " + pages}</span>
+                            <button disabled={!more || loading} class={small} onClick={() => { page = page + 1; load(active, page) }}>Next</button>
+                        </div>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}

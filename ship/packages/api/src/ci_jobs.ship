@@ -1,0 +1,276 @@
+import { includes } from "std/collections"
+import { sha256 } from "std/crypto"
+import { jsonValue } from "std/json"
+import { floor, round } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, indexOf, join, replace, split, substring } from "std/str"
+import { isoAt } from "./auth"
+import { ignoredNotes, readNotes } from "./ci_notes"
+
+// A runner's report, read as the jobs Infrawrench shows and the checks it
+// writes back to where the code lives.
+
+export func cachedReason() string { return "Cached: nothing it reads changed since a run that passed" }
+
+func reasonWithNotes(reason: string, ran: Json) string {
+    if !contains(ran.text("stdout"), "::") && !contains(ran.text("stderr"), "::") { return reason }
+    ignored := ignoredNotes(readNotes(ran.text("stdout"), ran.text("stderr"), 100))
+    if ignored == "" { return reason }
+    if reason == "" { return ignored + "." }
+    return reason + (testPattern("[.!?]$", "", reason) ? "" : ".") + " " + ignored + "."
+}
+
+func namesIn(value: Json) Json[] {
+    var out: Json[] = []
+    if value.kind() == "array" {
+        for one in value.list() { if one.kind() == "string" { out.push(one) } }
+    } else {
+        if value.kind() == "object" { for key in value.keys() { out.push(jsonValue(key)) } }
+    }
+    return out
+}
+
+func accessOf(access: Json) Json {
+    var out = Json {}
+    for pair in [["connections", "connections"], ["ssh-keys", "sshKeys"], ["resources", "resources"], ["env-from", "envFrom"]] {
+        found := namesIn(access.get(pair[0]))
+        if found.length > 0 { out = out.set(pair[1], jsonValue(found)) }
+    }
+    return out
+}
+
+func cloudOf(cloud: Json) Json {
+    var out = Json {}
+    if cloud.get("provider").kind() != "string" || cloud.get("kind").kind() != "string" { return out }
+    for key in ["provider", "kind", "machine", "region", "executor"] {
+        if cloud.get(key).kind() == "string" { out = out.set(key, cloud.get(key)) }
+    }
+    return out
+}
+
+func downloadOf(d: Json) Json {
+    if d.get("path").kind() != "string" || d.get("size").kind() != "number" || d.get("expires_at").kind() != "number" || d.get("key").kind() != "string" { return jsonValue(null) }
+    return Json {
+        path: d.text("path"),
+        size: d.num("size"),
+        sha256: d.text("sha256"),
+        contentType: d.get("content_type").kind() == "string" ? d.text("content_type") : "application/octet-stream",
+        expiresAt: isoAt(d.num("expires_at")),
+        masked: d.flag("masked")
+    }
+}
+
+func firstText(items: Json[], otherwise: string) string {
+    for item in items { if item.kind() == "string" { return item.asText() } }
+    return otherwise
+}
+
+func reportJob(pipeline: Json, job: Json, withOutput: bool) Json {
+    said := job.text("status")
+    ran := job.get("execution")
+    given := firstText([job.get("reason"), job.get("message")], job.flag("cached") ? cachedReason() : "")
+    reason := reasonWithNotes(given, ran)
+    var out = Json {
+        pipeline: firstText([pipeline.get("report").get("pipeline"), pipeline.get("name")], ""),
+        id: job.text("id"),
+        name: firstText([job.get("name"), job.get("id")], ""),
+        status: includes(["passed", "failed", "skipped", "cancelled"], said) ? said : "error",
+        reason: reason != "" ? jsonValue(reason) : jsonValue(null),
+        durationMs: job.get("duration_ms").kind() == "number" ? job.get("duration_ms") : jsonValue(null)
+    }
+    needs := job.get("needs")
+    if needs.kind() == "array" && namesIn(needs).length == needs.list().length { out = out.set("needs", needs) }
+    access := accessOf(job.get("access"))
+    if access.keys().length > 0 { out = out.set("access", access) }
+    cloud := cloudOf(job.get("cloud"))
+    if cloud.keys().length > 0 { out = out.set("cloud", cloud) }
+    if !withOutput { return out }
+    out = out.set("stdout", jsonValue(ran.text("stdout"))).set("stderr", jsonValue(ran.text("stderr")))
+    var downloads: Json[] = []
+    for d in job.rows("downloads") {
+        shown := downloadOf(d)
+        if shown.present() { downloads.push(shown) }
+    }
+    return downloads.length > 0 ? out.set("downloads", jsonValue(downloads)) : out
+}
+
+export func jobsOf(run: Json, withOutput: bool) Json[] {
+    var out: Json[] = []
+    for pipeline in run.get("result").rows("pipelines") {
+        outcome := pipeline.text("outcome")
+        file := firstText([pipeline.get("file")], "pipeline")
+        if outcome == "invalid" {
+            var errors: string[] = []
+            for one in pipeline.rows("errors") { errors.push(one.asText()) }
+            reason := errors.length > 0 && join(errors, "; ") != "" ? join(errors, "; ") : "The pipeline file is not valid."
+            summary := Json { pipeline: file, id: file, name: "Pipeline file", status: "error", reason, durationMs: jsonValue(null) }
+            out.push(withOutput ? summary.merge(Json { stdout: "", stderr: reason }) : summary)
+        } else {
+            if outcome == "cancelled" {
+                summary := Json { pipeline: firstText([pipeline.get("name")], file), id: file, name: "Pipeline", status: "cancelled", reason: "Cancelled before it started.", durationMs: jsonValue(null) }
+                out.push(withOutput ? summary.merge(Json { stdout: "", stderr: "" }) : summary)
+            } else {
+                for job in pipeline.get("report").rows("jobs") { out.push(reportJob(pipeline, job, withOutput)) }
+            }
+        }
+    }
+    return out
+}
+
+func cell(text: string) string {
+    var words: string[] = []
+    for word in split(replace(replace(replace(replace(text, "|", "\\|"), "\n", " "), "\r", " "), "\t", " "), " ") { if word != "" { words.push(word) } }
+    return join(words, " ")
+}
+
+func mark(status: string) string {
+    return match status { "passed" => "✅", "skipped" => "⏭️", "cancelled" => "⏹️", "pending" => "⏳", "running" => "🔄", _ => "❌" }
+}
+
+func rank(status: string) number { return match status { "passed" => 2, "skipped" => 1, "cancelled" => 1, _ => 0 } }
+
+// The table a finished check shows, what failed first.
+export func checkSummary(jobs: Json[]) string {
+    if jobs.length == 0 { return "No pipeline ran for this event." }
+    var rows = ["| | Pipeline | Job | |", "|---|---|---|---|"]
+    for level in [0, 1, 2] {
+        for job in jobs {
+            if rank(job.text("status")) == level {
+                reason := job.text("reason") == cachedReason() ? "cached" : substring(cell(job.text("reason")), 0, 200)
+                rows.push("| " + mark(job.text("status")) + " | " + cell(job.text("pipeline")) + " | " + cell(job.text("name")) + " | " + reason + " |")
+            }
+        }
+    }
+    return join(rows, "\n")
+}
+
+// The jobs one check stands for: a matrix is one group.
+export struct Group {
+    pipeline: string
+    key: string
+    name: string
+    entries: Json[]
+}
+
+func baseKey(id: string) string {
+    at := indexOf(id, "[")
+    return at < 0 ? id : substring(id, 0, at)
+}
+
+export func groupKey(g: Group) string { return jsonValue([g.pipeline, g.key]).encode() }
+
+func addTo(groups: Group[], pipeline: string, key: string, name: string, entry: Json) void {
+    for g in groups {
+        if g.pipeline == pipeline && g.key == key {
+            g.entries.push(entry)
+            g.name = key
+            return
+        }
+    }
+    groups.push(Group { pipeline, key, name, entries: [entry] })
+}
+
+func entryStatus(state: Json) string {
+    if state.get("status").kind() != "string" { return "pending" }
+    return includes(["running", "passed", "failed", "skipped", "error", "cancelled"], state.text("status")) ? state.text("status") : "error"
+}
+
+export func groupsFromProgress(progress: Json) Group[] {
+    var groups: Group[] = []
+    for pipeline in progress.rows("pipelines") {
+        states := pipeline.get("states")
+        for job in pipeline.rows("jobs") {
+            whole := job.text("key")
+            if whole != "" {
+                key := baseKey(whole)
+                var ids: string[] = []
+                if job.get("ids").kind() == "array" {
+                    for id in job.rows("ids") { ids.push(id.asText()) }
+                } else {
+                    for id in states.keys() { if baseKey(id) == key && id != whole { ids.push(id) } }
+                }
+                if ids.length == 0 { ids.push(whole) }
+                for id in ids {
+                    state := states.get(id).kind() == "object" ? states.get(id) : states.get(whole)
+                    name := ids.length == 1 ? firstText([job.get("name")], id) : id
+                    addTo(groups, pipeline.text("name"), key, name, Json { name, status: entryStatus(state), durationMs: state.get("duration_ms").kind() == "number" ? state.get("duration_ms") : jsonValue(null), cached: state.flag("cached") })
+                }
+            }
+        }
+    }
+    return groups
+}
+
+export func groupsFromJobs(jobs: Json[]) Group[] {
+    var groups: Group[] = []
+    for job in jobs {
+        addTo(groups, job.text("pipeline"), baseKey(job.text("id")), job.text("name"), Json { name: job.text("name"), status: job.text("status"), durationMs: job.get("durationMs"), cached: job.text("reason") == cachedReason() })
+    }
+    return groups
+}
+
+func lasted(entry: Json) string {
+    if entry.get("durationMs").kind() != "number" { return "" }
+    s := round(entry.num("durationMs") / 1000)
+    return s < 60 ? s + "s" : floor(s / 60) + "m " + (s % 60) + "s"
+}
+
+func countOf(g: Group, status: string) number {
+    var n = 0
+    for entry in g.entries { if entry.text("status") == status { n = n + 1 } }
+    return n
+}
+
+func onlyTitle(entry: Json) string {
+    status := entry.text("status")
+    if status == "pending" { return "Waiting" }
+    if status == "running" { return "Running" }
+    if status == "skipped" { return "Skipped" }
+    if status == "cancelled" { return "Cancelled" }
+    if entry.flag("cached") { return "Passed (from the task cache)" }
+    return (status == "passed" ? "Passed in " : "Failed after ") + lasted(entry)
+}
+
+// {status, conclusion, title, summary, sent}: `sent` changes when the rest does.
+export func groupState(g: Group) Json {
+    total := g.entries.length
+    failed := countOf(g, "failed") + countOf(g, "error")
+    passed := countOf(g, "passed")
+    skipped := countOf(g, "skipped")
+    cancelled := countOf(g, "cancelled")
+    status := passed + failed + skipped + cancelled == total ? "completed" : countOf(g, "pending") == total ? "queued" : "in_progress"
+    conclusion := status != "completed" ? "" : failed > 0 ? "failure" : cancelled > 0 ? "cancelled" : skipped == total ? "skipped" : "success"
+    var parts = [passed + " of " + total + " passed"]
+    if failed > 0 { parts.push(failed + " failed") }
+    if countOf(g, "running") > 0 { parts.push(countOf(g, "running") + " running") }
+    if skipped > 0 { parts.push(skipped + " skipped") }
+    if cancelled > 0 { parts.push(cancelled + " cancelled") }
+    title := total == 1 ? onlyTitle(g.entries[0]) : join(parts, ", ")
+    var rows = ["| | Job | Time |", "|---|---|---|"]
+    for entry in g.entries { rows.push("| " + mark(entry.text("status")) + " | " + replace(entry.text("name"), "|", "\\|") + " | " + lasted(entry) + (entry.flag("cached") ? " (cached)" : "") + " |") }
+    summary := join(rows, "\n")
+    return Json { status, conclusion, title, summary, sent: status + ":" + substring(sha256(status + "|" + conclusion + "|" + title + "|" + summary), 0, 16) }
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func a_report_becomes_jobs_and_one_check_per_matrix() {
+        run := readJson(`{"result":{"pipelines":[{"outcome":"invalid","file":"bad.yml","errors":["no jobs"]},{"name":"test","report":{"pipeline":"Test","jobs":[{"id":"unit[1]","name":"unit 1","status":"passed","duration_ms":61000,"needs":["build"]},{"id":"unit[2]","status":"odd","message":"broke | here"},{"id":"lint","status":"passed","cached":true,"access":{"connections":{"aws":1}}}]}}]}}`)
+        jobs := jobsOf(run, false)
+        assertEq(jobs.length, 4)
+        assertEq(jobs[0].text("reason") + " " + jobs[2].text("status") + " " + jobs[2].text("name"), "no jobs error unit[2]")
+        assertEq(jobs[3].get("access").encode(), "{\"connections\":[\"aws\"]}")
+        assertContains(checkSummary(jobs), "| ❌ | Test | unit[2] | broke \\| here |\n| ✅ | Test | unit 1 |")
+        groups := groupsFromJobs(jobs)
+        assertEq(groups.length, 3)
+        state := groupState(groups[1])
+        assertEq(state.text("conclusion") + ": " + state.text("title"), "failure: 1 of 2 passed, 1 failed")
+        assertEq(groupState(groups[2]).text("title"), "Passed (from the task cache)")
+        going := groupsFromProgress(readJson(`{"pipelines":[{"name":"Test","jobs":[{"key":"unit","name":"Unit"}],"states":{"unit":{"status":"running"}}}]}`))
+        assert(groupState(going[0]).text("status") == "in_progress" && groupState(going[0]).text("title") == "Running")
+    }
+}

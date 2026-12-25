@@ -1,0 +1,315 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, contains
+} from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+export func civoApiBase() string {
+    return "https://api.civo.com/v2"
+}
+
+func perPage() number { return 100 }
+func maxPages() number { return 1000 }
+
+export func parseCivoError(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" {
+            msg := errObj.text("message")
+            st := errObj.text("status")
+            var detailReason = ""
+            for d in errObj.rows("details") {
+                r := d.text("reason")
+                if r != "" {
+                    detailReason = r
+                    break
+                }
+            }
+            code := detailReason != "" ? detailReason : st
+            snippet := len(body) > 500 ? substring(body, 0, 500) : body
+            finalMsg := msg != "" ? msg : (code != "" ? code : snippet)
+            return Json { message: finalMsg, code }
+        }
+        reason := parsed.text("reason")
+        code := parsed.text("code")
+        details := parsed.text("details")
+        if reason != "" || code != "" {
+            head := reason != "" ? reason : code
+            finalMsg := details != "" ? head + ": " + details : head
+            return Json { message: finalMsg, code }
+        }
+    }
+    snippet := len(body) > 500 ? substring(body, 0, 500) : body
+    return Json { message: snippet, code: "" }
+}
+
+export func civoErrorEverywhere(errRes: Json, where: string) Json {
+    status := errRes.num("status")
+    path := errRes.text("path")
+    rawBody := errRes.text("rawBody")
+    code := errRes.text("code")
+    nextPath := path + " " + where
+    parsed := parseCivoError(rawBody)
+    msg := parsed.text("message")
+    return Json {
+        ok: false,
+        status,
+        code: code != "" ? code : parsed.text("code"),
+        path: nextPath,
+        rawBody,
+        error: "Civo API error " + status + " for " + nextPath + ": " + msg
+    }
+}
+
+export func isAccessRefusal(errRes: Json) bool {
+    if errRes.flag("ok") { return false }
+    status := errRes.num("status")
+    if status <= 0 || status >= 500 { return false }
+    if status == 401 || status == 408 || status == 429 { return false }
+    code := errRes.text("code")
+    notOffered := ["region_unavailable", "disabled_service", "REGION_UNAVAILABLE", "REGION_FEATURE_UNAVAILABLE"]
+    if code != "" && includes(notOffered, code) { return true }
+    keyRejected := ["authentication_failed", "authentication_invalid_key"]
+    return status == 403 && !(code != "" && includes(keyRejected, code))
+}
+
+export func isMissing(errRes: Json) bool {
+    return !errRes.flag("ok") && errRes.num("status") == 404
+}
+
+export func civoBuildUrl(base: string, path: string, query: Json) string {
+    url := base + path
+    if query.kind() != "object" { return url }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.asText()
+        if text == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(text))
+    }
+    if parts.length == 0 { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + join(parts, "&")
+}
+
+func civoRequest(cfg: Json, http: HttpHostServices, method: string, url: string, path: string, bodyJson: Json, hasBody: bool) Json {
+    apiKey := cfg.text("apiKey")
+    caCert := cfg.text("caCert")
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "bearer " + apiKey
+    }
+    var opts = Json {
+        vendor: "Civo",
+        url,
+        errorPath: path,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "text",
+        caCert
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(bodyJson.encode()))
+    }
+    res := typedRestRequest(opts, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        errStr := res.text("error")
+        if status == 0 {
+            return Json {
+                ok: false,
+                status: 0,
+                code: "",
+                path,
+                rawBody: "",
+                error: errStr
+            }
+        }
+        marker := "for " + path + ": "
+        at := indexOf(errStr, marker)
+        rawBody := at >= 0 ? substring(errStr, at + len(marker), len(errStr)) : errStr
+        parsed := parseCivoError(rawBody)
+        return Json {
+            ok: false,
+            status,
+            code: parsed.text("code"),
+            path,
+            rawBody,
+            error: "Civo API error " + status + " for " + path + ": " + parsed.text("message")
+        }
+    }
+    status := res.num("status")
+    rawText := res.text("body")
+    if status == 204 || rawText == "" {
+        return Json { ok: true, status, body: Json {} }
+    }
+    return Json { ok: true, status, body: readJson(rawText) }
+}
+
+export func civoGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    base := cfg.text("baseUrl") != "" ? cfg.text("baseUrl") : civoApiBase()
+    return civoRequest(cfg, http, "GET", civoBuildUrl(base, path, query), path, jsonValue(null), false)
+}
+
+export func civoSend(cfg: Json, http: HttpHostServices, method: string, path: string, region: string, body: Json) Json {
+    base := cfg.text("baseUrl") != "" ? cfg.text("baseUrl") : civoApiBase()
+    query := region != "" ? Json { region } : Json {}
+    url := civoBuildUrl(base, path, query)
+    if method == "DELETE" {
+        return civoRequest(cfg, http, method, url, path, jsonValue(null), false)
+    }
+    var payload = body.kind() == "object" ? body : Json {}
+    if region != "" {
+        payload = payload.set("region", jsonValue(region))
+    }
+    return civoRequest(cfg, http, method, url, path, payload, true)
+}
+
+func numPagesOf(body: Json) number {
+    if body.kind() != "object" { return 0 }
+    pVal := body.get("pages")
+    if pVal.kind() == "number" {
+        n := pVal.asNum()
+        return finite(n) ? n : 0
+    }
+    if pVal.kind() == "string" {
+        n := parseNumber(pVal.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func civoList(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    baseQuery := query.kind() == "object" ? query : Json {}
+    firstQuery := baseQuery.merge(Json { page: 1, per_page: perPage() })
+    firstRes := civoGet(cfg, http, path, firstQuery)
+    if !firstRes.flag("ok") { return firstRes }
+    first := firstRes.get("body")
+    if first.kind() == "array" {
+        arr := first.list()
+        if arr.length < perPage() {
+            return Json { ok: true, items: arr }
+        }
+        wholeRes := civoGet(cfg, http, path, baseQuery)
+        if !wholeRes.flag("ok") { return wholeRes }
+        checked := requireListPage(wholeRes.get("body"), "Civo", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, code: "", path, rawBody: "", error: checked.text("error") }
+        }
+        return Json { ok: true, items: checked.rows("items") }
+    }
+
+    var out: Json[] = []
+    var body = first
+    var page = 1
+    for page <= maxPages() {
+        if page > 1 {
+            pageRes := civoGet(cfg, http, path, baseQuery.merge(Json { page, per_page: perPage() }))
+            if !pageRes.flag("ok") { return pageRes }
+            body = pageRes.get("body")
+        }
+        checked := requireListPage(body, "Civo", path, "items")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, code: "", path, rawBody: "", error: checked.text("error") }
+        }
+        rows := checked.rows("items")
+        for r in rows { out.push(r) }
+        pages := numPagesOf(body)
+        if pages > maxPages() {
+            trunc := listTruncatedError("Civo", path, out.length, maxPages(), 0)
+            return Json { ok: false, status: 0, code: "", path, rawBody: "", error: trunc.errorMessage() }
+        }
+        if pages >= 1 ? page >= pages : rows.length < perPage() {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    trunc := listTruncatedError("Civo", path, out.length, maxPages(), 0)
+    return Json { ok: false, status: 0, code: "", path, rawBody: "", error: trunc.errorMessage() }
+}
+
+export func trailingId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    var rest: string[] = []
+    var i = 2
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    return join(rest, ":")
+}
+
+export func regional(resourceId: string) Json {
+    ext := trailingId(resourceId)
+    i := indexOf(ext, "/")
+    if i < 0 {
+        return Json { region: "", id: ext }
+    }
+    return Json { region: substring(ext, 0, i), id: substring(ext, i + 1, len(ext)) }
+}
+
+export func splitRef(refVal: string) Json {
+    v := trim(refVal)
+    i := indexOf(v, "/")
+    if i < 0 {
+        return Json { region: "", id: v }
+    }
+    return Json { region: substring(v, 0, i), id: substring(v, i + 1, len(v)) }
+}
+
+export func formBool(val: string) Json {
+    if val == "true" { return jsonValue(true) }
+    if val == "false" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+export func listValue(v: string) string[] {
+    t := trim(v)
+    if t == "" { return [] }
+    var out: string[] = []
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" && !includes(out, s) { out.push(s) }
+            }
+            return out
+        }
+    }
+    for line in split(t, "\n") {
+        for part in split(line, ",") {
+            s := trim(part)
+            if s != "" && !includes(out, s) { out.push(s) }
+        }
+    }
+    return out
+}
+
+export func intOrDefault(v: string, fallback: number) number {
+    t := trim(v)
+    if t == "" { return fallback }
+    n := parseNumber(t)
+    if !finite(n) { return fallback }
+    return floor(n)
+}
+
+export func intOrNull(v: string) Json {
+    t := trim(v)
+    if t == "" { return jsonValue(null) }
+    n := parseNumber(t)
+    if !finite(n) { return jsonValue(null) }
+    return jsonValue(floor(n))
+}

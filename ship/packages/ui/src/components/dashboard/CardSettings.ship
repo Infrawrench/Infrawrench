@@ -1,0 +1,209 @@
+import { jsonQuote, jsonField, jsonSubArray, jsonSet } from "std/json"
+import { trim } from "std/str"
+import { systemLocale } from "std/intl"
+import { sleep } from "std/time"
+import { orgRequest } from "../organization"
+import { kpiEditor } from "./kpi/editor"
+import { savingsView } from "./kpi/savings"
+import { KpiCard } from "./InfoCards"
+import { ChartRows } from "./CostGraphFields"
+import { saveWidget } from "./WidgetApi"
+
+func kpiSources(org: string, token: string) string {
+    reports := orgRequest(org,token,"GET","/cost-reports","")
+    if jsonField(reports,"error") != "" { return reports }
+    budgets := orgRequest(org,token,"GET","/budgets","")
+    if jsonField(budgets,"error") != "" { return budgets }
+    usage := orgRequest(org,token,"GET","/business-metrics/usage-units","")
+    units := jsonField(usage,"units")
+    return "{\"reports\":" + reports + ",\"budgets\":" + budgets + ",\"units\":" + (units == "" ? "[]" : units) + "}"
+}
+
+func nextSetting(field: string, value: string) string {
+    return "{\"key\":" + jsonQuote(field) + ",\"value\":" + jsonQuote(value) + "}"
+}
+
+func editorPage(kind: string, config: string, sources: string, change: string) string {
+    if kind == "realized_savings" {
+        var next = config
+        if change != "" {
+            key := jsonField(change,"key")
+            value := jsonField(change,"value")
+            next = jsonSet(config,key,key == "months" ? value : jsonQuote(value))
+        }
+        return savingsView(next,"",systemLocale())
+    }
+    return kpiEditor(config,sources,change)
+}
+
+func textTab(active: bool) string {
+    return active ? "rounded-md px-2 py-0.5 text-xs text-on-surface bg-surface-sunken" : "rounded-md px-2 py-0.5 text-xs text-on-surface-faint hover:text-on-surface-secondary"
+}
+
+export func CardSettings(
+    org: string, token: string, dashboard: string, instance: string, widget: string, kind: string, initialTitle: string, initial: string,
+    close: () => void, saved: () => void,
+) {
+    var loaded = ""
+    var title = ""
+    var notes = ""
+    var reading = false
+    var issue = ""
+    var busy = false
+    var saving = false
+    var data = ""
+    var view = ""
+    var pending = ""
+    var preview = ""
+    var requested = ""
+    kpi := kind == "kpi"
+    textCard := kind == "text"
+    if loaded != instance {
+        loaded = instance
+        title = initialTitle
+        notes = jsonField(initial,"markdown")
+        reading = false
+        issue = ""
+        view = ""
+        preview = ""
+        data = ""
+        pending = ""
+        requested = ""
+        busy = !textCard
+        saving = false
+        if !textCard {
+            spawn (() => {
+                sources := kpi ? kpiSources(org,token) : "{}"
+                if loaded != instance { return }
+                data = sources
+                if jsonField(sources,"error") != "" {
+                    issue = jsonField(sources,"error")
+                } else {
+                    next := editorPage(kind,initial,sources,"")
+                    if loaded != instance { return }
+                    view = next
+                    issue = jsonField(next,"error")
+                }
+                busy = false
+            })()
+        }
+    }
+    config := jsonField(view,"config")
+    if !busy && !saving && pending != "" {
+        busy = true
+        change := pending
+        pending = ""
+        values := config
+        source := data
+        spawn (() => {
+            next := editorPage(kind,values,source,change)
+            if loaded == instance {
+                issue = jsonField(next,"error")
+                if issue == "" { view = next }
+                busy = false
+            }
+        })()
+    }
+    complete := jsonField(view,"complete") == "true"
+    if kpi && config != requested {
+        requested = config
+        if !complete { preview = "" } else {
+            target := config
+            spawn (() => {
+                sleep(400)
+                if loaded == instance && requested == target { preview = target }
+            })()
+        }
+    }
+    disabled := saving || busy || pending != ""
+    tooLong := notes.length > 20000
+    canSave := !disabled && (textCard ? !tooLong : config != "" && (!kpi || complete))
+    heading := kpi ? "KPI card" : textCard ? "Text card" : "Realized savings card"
+    size := kpi ? "w-[620px]" : textCard ? "w-[560px]" : "w-[400px]"
+    label := kpi || textCard ? "Title (optional)" : "Title"
+    return (
+        <div role="dialog" ariaLabel={heading} ariaModal class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !saving { close() } }} />
+            <div class={"relative bg-surface-raised border border-border-strong rounded-xl shadow-2xl max-w-full max-h-9/10 overflow-y-auto " + size}>
+                <div class={"flex flex-col p-6 shrink-0 w-full " + (kpi ? "gap-4" : "gap-3")}>
+                    <span role="heading" class="text-base font-semibold text-on-surface">{heading}</span>
+                    <div class="flex flex-col gap-3">
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="card-title" class="text-xs font-medium text-on-surface-secondary">{label}</label>
+                            <input ariaLabel={label} id="card-title" class="w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface" value={title} disabled={saving} onInput={(value) => { title = value }} />
+                        </div>
+                        {textCard ? (
+                            <div class="flex flex-col gap-1">
+                                <div class="flex items-center justify-between">
+                                    <span class="text-xs font-medium text-on-surface-secondary mb-1">Text</span>
+                                    <div role="tablist" ariaLabel="Editor view" class="flex gap-1">
+                                        <button role="tab" ariaSelected={!reading} class={textTab(!reading)} onClick={() => { reading = false }}>Write</button>
+                                        <button role="tab" ariaSelected={reading} class={textTab(reading)} onClick={() => { reading = true }}>Preview</button>
+                                    </div>
+                                </div>
+                                {reading ? (
+                                    <div role="tabpanel" class="flex flex-col min-h-56 max-h-96 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2">
+                                        {trim(notes) == "" ? (<span class="text-sm text-on-surface-faint">Nothing to preview yet.</span>) : (<markdown key={instance} text={notes} />)}
+                                    </div>
+                                ) : (
+                                    <textarea ariaLabel="Text" id="card-text" ariaDescribedBy="card-syntax" value={notes} rows={12} disabled={saving}
+                                        class="w-full h-[248px] rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 font-mono text-xs leading-[19.5px] text-on-surface resize-y"
+                                        onInput={(value) => { notes = value }} />
+                                )}
+                                <span id="card-syntax" class="text-[11px] text-on-surface-faint whitespace-normal">{"Markdown: # headings, **bold**, - lists, [links](https://example.com) and `code`. Raw HTML is not rendered."}</span>
+                                <span class={tooLong ? "text-[11px] text-danger" : "text-[11px] text-on-surface-faint"}>{"" + notes.length + " of 20000 characters"}</span>
+                            </div>
+                        ) : config == "" ? (
+                            <span role="status" class="text-sm text-on-surface-faint">{busy ? "Loading…" : ""}</span>
+                        ) : (
+                            <div class="flex flex-col gap-3">
+                                <ChartRows rows={jsonSubArray(view,"grid")} busy={disabled} change={(key: string, value: string) => { pending = nextSetting(key,value) }} />
+                                {jsonField(view,"hint") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(view,"hint")}</span>) : null}
+                                {jsonField(view,"warning") != "" ? (<span class="text-[11px] text-warning whitespace-normal">{jsonField(view,"warning")}</span>) : null}
+                                {jsonSubArray(view,"last").length > 0 ? (
+                                    <ChartRows rows={jsonSubArray(view,"last")} busy={disabled} change={(key: string, value: string) => { pending = nextSetting(key,value) }} />
+                                ) : null}
+                                {kpi ? (
+                                    <label class="flex items-center gap-2 text-sm text-on-surface">
+                                        <input type="checkbox" id="card-compare" ariaLabel="Compare with the previous period" disabled={disabled} checked={jsonField(config,"comparePreviousPeriod") == "true"}
+                                            onChange={(checked: bool) => { pending = nextSetting("comparePreviousPeriod",checked ? "true" : "false") }} />
+                                        <span>Compare with the previous period</span>
+                                    </label>
+                                ) : null}
+                            </div>
+                        )}
+                    </div>
+                    {jsonField(view,"problem") != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{jsonField(view,"problem")}</span>) : null}
+                    {kpi && preview != "" ? (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-xs font-medium text-on-surface-secondary">Preview</span>
+                            <div class="w-64 max-w-full flex flex-col">
+                                <KpiCard org={org} token={token} scope={instance} title={trim(title)} config={preview} preview={true} edit={() => {}} remove={() => {}} />
+                            </div>
+                        </div>
+                    ) : null}
+                    {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                    <div class="flex gap-2 justify-end">
+                        <button class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface" disabled={saving} onClick={close}>Cancel</button>
+                        <button class="rounded-lg bg-accent px-3 py-1.5 text-sm text-on-accent disabled:opacity-50" disabled={!canSave}
+                            onClick={() => {
+                                if !canSave { return }
+                                saving = true
+                                issue = ""
+                                body := textCard ? "{\"version\":1,\"markdown\":" + jsonQuote(notes) + "}" : config
+                                name := kind == "realized_savings" && trim(title) == "" ? "Realized savings" : trim(title)
+                                spawn (() => {
+                                    problem := saveWidget(org,token,dashboard,widget,kind,name,body)
+                                    if loaded == instance {
+                                        saving = false
+                                        issue = problem
+                                        if problem == "" { saved() }
+                                    }
+                                })()
+                            }}>Save</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

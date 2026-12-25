@@ -1,0 +1,999 @@
+import { dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim, split, join, replace } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { externalIdOf, pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { orgPath, tursoFetch } from "./api"
+import { tursoLocations, formatLocation, formatCount, formatTursoBytes } from "./locations"
+import { fetchTursoCostData } from "./cost_data"
+import { fetchDatabaseUsageSeries } from "./metrics"
+import { fetchTursoQuotas } from "./quotas"
+import { renderTursoDetail, renderTursoSidebarItem } from "./render"
+
+func isTrue(value: string) bool {
+    return value == "true" || value == "1" || value == "on"
+}
+
+func splitList(value: string) string[] {
+    normalized := replace(value, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func joinStringArray(items: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, ", ")
+}
+
+func mapDatabase(accountId: string, db: Json, config: Json, nowIso: string) Json {
+    name := db.text("Name")
+    hasConfig := config.kind() == "object"
+    deleteProtection := hasConfig && config.get("delete_protection").kind() == "boolean"
+        ? config.flag("delete_protection")
+        : db.flag("delete_protection")
+    blockReads := hasConfig && config.get("block_reads").kind() == "boolean"
+        ? config.flag("block_reads")
+        : db.flag("block_reads")
+    blockWrites := hasConfig && config.get("block_writes").kind() == "boolean"
+        ? config.flag("block_writes")
+        : db.flag("block_writes")
+    rawSizeLimit := hasConfig ? config.text("size_limit") : ""
+    sizeLimit := rawSizeLimit != "" && rawSizeLimit != "0" ? rawSizeLimit : ""
+    allowedIps := hasConfig ? joinStringArray(config.rows("allowed_ips")) : ""
+    allowedAwsVpcIds := hasConfig ? joinStringArray(config.rows("allowed_aws_vpc_ids")) : ""
+    parentObj := db.get("parent")
+    parentName := parentObj.kind() == "object" ? parentObj.text("name") : ""
+    branchedAt := parentObj.kind() == "object" ? parentObj.text("branched_at") : ""
+
+    return Json {
+        id: accountId + ":turso-database:" + name,
+        pluginId: "turso",
+        resourceTypeId: "turso-database",
+        accountId,
+        displayName: name,
+        externalId: name,
+        fields: Json {
+            name,
+            dbId: db.text("DbId"),
+            hostname: db.text("Hostname"),
+            group: db.text("group"),
+            primaryRegion: db.text("primaryRegion"),
+            regions: joinStringArray(db.rows("regions")),
+            version: db.text("version"),
+            isSchema: db.flag("is_schema"),
+            schema: db.text("schema"),
+            parent: parentName,
+            branchedAt,
+            sleeping: db.flag("sleeping"),
+            archived: db.flag("archived"),
+            deleteProtection,
+            blockReads,
+            blockWrites,
+            sizeLimit,
+            allowedIps,
+            allowedAwsVpcIds
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapGroup(accountId: string, g: Json, nowIso: string) Json {
+    name := g.text("name")
+    return Json {
+        id: accountId + ":turso-group:" + name,
+        pluginId: "turso",
+        resourceTypeId: "turso-group",
+        accountId,
+        displayName: name,
+        externalId: name,
+        fields: Json {
+            name,
+            uuid: g.text("uuid"),
+            primaryLocation: g.text("primary"),
+            locations: joinStringArray(g.rows("locations")),
+            version: g.text("version"),
+            archived: g.flag("archived"),
+            deleteProtection: g.flag("delete_protection")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapDatabaseInstance(accountId: string, database: string, instance: Json, nowIso: string) Json {
+    instName := instance.text("name")
+    return Json {
+        id: accountId + ":turso-database-instance:" + database + ":" + instName,
+        pluginId: "turso",
+        resourceTypeId: "turso-database-instance",
+        accountId,
+        displayName: database + "/" + instName,
+        externalId: database + ":" + instName,
+        fields: Json {
+            database,
+            name: instName,
+            uuid: instance.text("uuid"),
+            type: instance.text("type"),
+            region: instance.text("region"),
+            hostname: instance.text("hostname")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapLocation(accountId: string, location: Json, nowIso: string) Json {
+    code := location.text("code")
+    desc := location.text("description")
+    return Json {
+        id: accountId + ":turso-location:" + code,
+        pluginId: "turso",
+        resourceTypeId: "turso-location",
+        accountId,
+        displayName: desc,
+        externalId: code,
+        fields: Json {
+            code,
+            description: desc
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapApiToken(accountId: string, tokenItem: Json, nowIso: string) Json {
+    id := tokenItem.text("id")
+    name := tokenItem.text("name")
+    owner := tokenItem.get("owner")
+    createdAt := tokenItem.text("created_at")
+    return Json {
+        id: accountId + ":turso-api-token:" + id,
+        pluginId: "turso",
+        resourceTypeId: "turso-api-token",
+        accountId,
+        displayName: name,
+        externalId: id,
+        fields: Json {
+            id,
+            name,
+            group: tokenItem.text("group"),
+            scopes: joinStringArray(tokenItem.rows("scopes")),
+            ownerUsername: owner.kind() == "object" ? owner.text("username") : "",
+            ownerEmail: owner.kind() == "object" ? owner.text("email") : "",
+            createdAt
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapOrganizationMember(accountId: string, member: Json, nowIso: string) Json {
+    username := member.text("username")
+    return Json {
+        id: accountId + ":turso-organization-member:" + username,
+        pluginId: "turso",
+        resourceTypeId: "turso-organization-member",
+        accountId,
+        displayName: username,
+        externalId: username,
+        fields: Json {
+            username,
+            email: member.text("email"),
+            role: member.text("role")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapOrganizationInvite(accountId: string, invite: Json, nowIso: string) Json {
+    email := invite.text("email")
+    createdAt := invite.text("created_at")
+    return Json {
+        id: accountId + ":turso-organization-invite:" + email,
+        pluginId: "turso",
+        resourceTypeId: "turso-organization-invite",
+        accountId,
+        displayName: email,
+        externalId: email,
+        fields: Json {
+            email,
+            role: invite.text("role"),
+            createdAt
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func fetchDatabasesRaw(token: string, httpService: HttpHostServices, orgName: string) Json {
+    res := tursoFetch(token, httpService, "GET", orgPath(orgName) + "/databases", "")
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+    return Json { ok: true, items: res.get("body").rows("databases") }
+}
+
+func fetchGroupsRaw(token: string, httpService: HttpHostServices, orgName: string) Json {
+    res := tursoFetch(token, httpService, "GET", orgPath(orgName) + "/groups", "")
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+    return Json { ok: true, items: res.get("body").rows("groups") }
+}
+
+func fetchLocationsRaw(token: string, httpService: HttpHostServices) Json {
+    path := "/v1/locations"
+    res := tursoFetch(token, httpService, "GET", path, "")
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+    body := res.get("body")
+    locVal := body.get("locations")
+    if locVal.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    if locVal.kind() != "object" {
+        page := requireListPage(body, "Turso", path, "locations")
+        if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+        return Json { ok: false, status: 0, error: "Turso answered " + path + " with a page that is not a list: its \"locations\" was an array. Refusing to read that as the end of the list." }
+    }
+    var out: Json[] = []
+    for code in locVal.keys() {
+        out.push(Json { code, description: locVal.text(code) })
+    }
+    return Json { ok: true, items: out }
+}
+
+func fetchDatabaseUsage(token: string, httpService: HttpHostServices, orgName: string, name: string) Json {
+    if name == "" { return jsonValue(null) }
+    res := tursoFetch(token, httpService, "GET", orgPath(orgName) + "/databases/" + pathEncode(name) + "/usage", "")
+    if !res.flag("ok") { return jsonValue(null) }
+    total := res.get("body").get("database").get("total")
+    return total.kind() == "object" ? total : jsonValue(null)
+}
+
+func listResourcesImpl(token: string, httpService: HttpHostServices, orgName: string, typeId: string, accountId: string) Json {
+    nowIso := isoFromMillis(now())
+    base := orgPath(orgName)
+
+    if typeId == "turso-database" {
+        dbsRes := fetchDatabasesRaw(token, httpService, orgName)
+        if !dbsRes.flag("ok") { return dbsRes }
+        var out: Json[] = []
+        for db in dbsRes.rows("items") {
+            dbName := db.text("Name")
+            cfgRes := tursoFetch(token, httpService, "GET", base + "/databases/" + pathEncode(dbName) + "/configuration", "")
+            cfg := cfgRes.flag("ok") ? cfgRes.get("body") : jsonValue(null)
+            out.push(mapDatabase(accountId, db, cfg, nowIso))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "turso-group" {
+        groupsRes := fetchGroupsRaw(token, httpService, orgName)
+        if !groupsRes.flag("ok") { return groupsRes }
+        var out: Json[] = []
+        for g in groupsRes.rows("items") {
+            out.push(mapGroup(accountId, g, nowIso))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "turso-database-instance" {
+        dbsRes := fetchDatabasesRaw(token, httpService, orgName)
+        if !dbsRes.flag("ok") { return dbsRes }
+        var out: Json[] = []
+        for db in dbsRes.rows("items") {
+            dbName := db.text("Name")
+            path := base + "/databases/" + pathEncode(dbName) + "/instances"
+            res := tursoFetch(token, httpService, "GET", path, "")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            page := requireListPage(res.get("body"), "Turso", path, "instances")
+            if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+            for inst in page.rows("items") {
+                out.push(mapDatabaseInstance(accountId, dbName, inst, nowIso))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "turso-location" {
+        locsRes := fetchLocationsRaw(token, httpService)
+        if !locsRes.flag("ok") { return locsRes }
+        var out: Json[] = []
+        for loc in locsRes.rows("items") {
+            out.push(mapLocation(accountId, loc, nowIso))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "turso-api-token" {
+        res := tursoFetch(token, httpService, "GET", base + "/api-tokens", "")
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+        var out: Json[] = []
+        for tok in res.get("body").rows("tokens") {
+            out.push(mapApiToken(accountId, tok, nowIso))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "turso-organization-member" {
+        path := base + "/members"
+        res := tursoFetch(token, httpService, "GET", path, "")
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+        page := requireListPage(res.get("body"), "Turso", path, "members")
+        if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+        var out: Json[] = []
+        for m in page.rows("items") {
+            out.push(mapOrganizationMember(accountId, m, nowIso))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "turso-organization-invite" {
+        res := tursoFetch(token, httpService, "GET", "/v2/organizations/" + pathEncode(orgName) + "/invites", "")
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+        var out: Json[] = []
+        for inv in res.get("body").rows("invites") {
+            out.push(mapOrganizationInvite(accountId, inv, nowIso))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    return Json { ok: false, status: 0, error: "Turso plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceImpl(token: string, httpService: HttpHostServices, orgName: string, typeId: string, resId: string, accountId: string) Json {
+    res := listResourcesImpl(token, httpService, orgName, typeId, accountId)
+    if !res.flag("ok") { return res }
+    for item in res.rows("items") {
+        if item.text("id") == resId {
+            return Json { ok: true, item }
+        }
+    }
+    return Json { ok: false, status: 404, error: "Turso plugin: resource " + typeId + "/" + resId + " not found" }
+}
+
+func updateDatabaseConfiguration(token: string, httpService: HttpHostServices, orgName: string, name: string, fields: Json) Json {
+    path := orgPath(orgName) + "/databases/" + pathEncode(name) + "/configuration"
+    curRes := tursoFetch(token, httpService, "GET", path, "")
+    if !curRes.flag("ok") { return Json { ok: false, status: curRes.num("status"), error: curRes.text("error") } }
+    current := curRes.get("body")
+    var body = Json {}
+
+    flagPairs := [
+        Json { key: "deleteProtection", apiKey: "delete_protection" },
+        Json { key: "blockReads", apiKey: "block_reads" },
+        Json { key: "blockWrites", apiKey: "block_writes" }
+    ]
+    for pair in flagPairs {
+        key := pair.text("key")
+        apiKey := pair.text("apiKey")
+        if !fields.get(key).exists() { continue }
+        next := isTrue(fields.text(key))
+        if next != current.flag(apiKey) {
+            body = body.set(apiKey, jsonValue(next))
+        }
+    }
+
+    if fields.get("sizeLimit").exists() {
+        trimmed := trim(fields.text("sizeLimit"))
+        if trimmed != current.text("size_limit") {
+            body = body.set("size_limit", jsonValue(trimmed != "" ? trimmed : "0"))
+        }
+    }
+
+    listPairs := [
+        Json { key: "allowedIps", apiKey: "allowed_ips" },
+        Json { key: "allowedAwsVpcIds", apiKey: "allowed_aws_vpc_ids" }
+    ]
+    for pair in listPairs {
+        key := pair.text("key")
+        apiKey := pair.text("apiKey")
+        if !fields.get(key).exists() { continue }
+        next := splitList(fields.text(key))
+        var curItems: string[] = []
+        for item in current.rows(apiKey) {
+            curItems.push(item.asText())
+        }
+        if join(next, ",") != join(curItems, ",") {
+            body = body.set(apiKey, jsonValue(next))
+        }
+    }
+
+    if body.keys().length == 0 {
+        return Json { ok: true }
+    }
+    patchRes := tursoFetch(token, httpService, "PATCH", path, body.encode())
+    if !patchRes.flag("ok") { return Json { ok: false, status: patchRes.num("status"), error: patchRes.text("error") } }
+    return Json { ok: true }
+}
+
+export func createTursoClient(credentials: Json, services: HostServices) PluginClient | null {
+    token := credentials.text("apiToken")
+    if token == "" { return null }
+    orgName := credentials.text("organizationName")
+    if orgName == "" { return null }
+    httpService := httpOf(services)
+    base := orgPath(orgName)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("invalidateDatabaseAuthTokens", (args: Json[]) => {
+        resId := args.length > 0 ? args[0].asText() : ""
+        dbName := externalIdOf(resId)
+        res := tursoFetch(token, httpService, "POST", base + "/databases/" + pathEncode(dbName) + "/auth/rotate", "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+    capabilities.put("invalidateGroupAuthTokens", (args: Json[]) => {
+        resId := args.length > 0 ? args[0].asText() : ""
+        groupName := externalIdOf(resId)
+        res := tursoFetch(token, httpService, "POST", base + "/groups/" + pathEncode(groupName) + "/auth/rotate", "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(token, httpService, orgName, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resId: string, accountId: string) => {
+            res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resId: string, outputKey: string, accountId: string) => {
+            if typeId == "turso-database" {
+                if outputKey == "connectionString" {
+                    dbName := externalIdOf(resId)
+                    tokenRes := tursoFetch(
+                        token,
+                        httpService,
+                        "POST",
+                        base + "/databases/" + pathEncode(dbName) + "/auth/tokens",
+                        Json { permissions: Json { read_attach: Json { databases: [] } } }.encode()
+                    )
+                    if !tokenRes.flag("ok") { return ClientReply.Err(tokenRes.text("error"), tokenRes.num("status")) }
+                    jwt := tokenRes.get("body").text("jwt")
+                    hostname := dbName + "-" + orgName + ".turso.io"
+                    return ClientReply.Ok(jsonValue("libsql://" + hostname + "?authToken=" + pathEncode(jwt)))
+                }
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "hostname" { return ClientReply.Ok(jsonValue(f.text("hostname"))) }
+                if outputKey == "dbName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+            }
+
+            if typeId == "turso-group" {
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "groupName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "primaryLocation" { return ClientReply.Ok(jsonValue(f.text("primaryLocation"))) }
+            }
+
+            if typeId == "turso-database-instance" {
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "hostname" { return ClientReply.Ok(jsonValue(f.text("hostname"))) }
+                if outputKey == "instanceName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+            }
+
+            if typeId == "turso-location" {
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "locationCode" { return ClientReply.Ok(jsonValue(f.text("code"))) }
+            }
+
+            if typeId == "turso-api-token" {
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "tokenName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+            }
+
+            if typeId == "turso-organization-member" {
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "username" { return ClientReply.Ok(jsonValue(f.text("username"))) }
+                if outputKey == "email" { return ClientReply.Ok(jsonValue(f.text("email"))) }
+            }
+
+            if typeId == "turso-organization-invite" {
+                res := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("item").get("fields")
+                if outputKey == "email" { return ClientReply.Ok(jsonValue(f.text("email"))) }
+            }
+
+            return ClientReply.Err("Turso plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var rtId = opts.text("resourceTypeId")
+            if rtId == "" { rtId = opts.text("typeId") }
+            if rtId == "" { rtId = resObj.text("resourceTypeId") }
+            var resId = opts.text("resourceId")
+            if resId == "" { resId = opts.text("id") }
+            if resId == "" { resId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+
+            res := getResourceImpl(token, httpService, orgName, rtId, resId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("item").get("fields")
+
+            if rtId == "turso-database" {
+                sleeping := f.flag("sleeping") || f.text("sleeping") == "true"
+                var stats: Json[] = [
+                    Json { label: "Group", value: f.text("group") },
+                    Json { label: "Region", value: formatLocation(f.text("primaryRegion")) }
+                ]
+                usage := fetchDatabaseUsage(token, httpService, orgName, f.text("name"))
+                if usage.kind() == "object" {
+                    stats.push(Json { label: "Rows Read", value: formatCount(usage.num("rows_read")) })
+                    stats.push(Json { label: "Rows Written", value: formatCount(usage.num("rows_written")) })
+                    stats.push(Json { label: "Storage", value: formatTursoBytes(usage.num("storage_bytes")) })
+                }
+                if sleeping {
+                    stats.push(Json { label: "Status", value: "sleeping", variant: "status-degraded" })
+                }
+                if f.flag("blockWrites") {
+                    stats.push(Json { label: "Writes", value: "blocked", variant: "status-error" })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            if rtId == "turso-group" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Primary", value: formatLocation(f.text("primaryLocation")) },
+                    Json { label: "Locations", value: f.text("locations") },
+                    Json { label: "Version", value: f.text("version") }
+                ]))
+            }
+
+            if rtId == "turso-database-instance" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Database", value: f.text("database") },
+                    Json { label: "Type", value: f.text("type") },
+                    Json { label: "Region", value: formatLocation(f.text("region")) }
+                ]))
+            }
+
+            if rtId == "turso-organization-member" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Role", value: f.text("role") },
+                    Json { label: "Email", value: f.text("email") }
+                ]))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "turso-database" { return ClientReply.Ok(resource) }
+            name := resource.get("fields").text("name")
+            if name == "" { return ClientReply.Ok(resource) }
+
+            usage := fetchDatabaseUsage(token, httpService, orgName, name)
+            statsRes := tursoFetch(token, httpService, "GET", base + "/databases/" + pathEncode(name) + "/stats", "")
+            var fields = resource.get("fields")
+            if usage.kind() == "object" {
+                fields = fields.set("usageRowsRead", jsonValue(usage.num("rows_read")))
+                fields = fields.set("usageRowsWritten", jsonValue(usage.num("rows_written")))
+                fields = fields.set("usageStorageBytes", jsonValue(usage.num("storage_bytes")))
+                fields = fields.set("usageBytesSynced", jsonValue(usage.num("bytes_synced")))
+            }
+            if statsRes.flag("ok") && statsRes.get("body").get("top_queries").kind() == "array" {
+                fields = fields.set("topQueries", jsonValue(statsRes.get("body").get("top_queries").encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var rtId = opts.text("resourceTypeId")
+            if rtId == "" { rtId = opts.text("typeId") }
+            if rtId == "" { rtId = resObj.text("resourceTypeId") }
+            var resId = opts.text("resourceId")
+            if resId == "" { resId = opts.text("id") }
+            if resId == "" { resId = resObj.text("id") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if rtId != "turso-database" { return ClientReply.Ok(jsonValue([])) }
+            name := externalIdOf(resId)
+            if name == "" { return ClientReply.Ok(jsonValue([])) }
+            series := fetchDatabaseUsageSeries(token, httpService, base + "/databases/" + pathEncode(name), timeRange)
+            return ClientReply.Ok(jsonValue(series))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := fetchTursoQuotas(token, httpService, orgName)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderTursoDetail(resource)),
+        renderSidebarItem: (resource: Json) => renderTursoSidebarItem(resource),
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "turso-database" {
+                groupsRes := fetchGroupsRaw(token, httpService, orgName)
+                if !groupsRes.flag("ok") { return ClientReply.Err(groupsRes.text("error"), groupsRes.num("status")) }
+                dbsRes := fetchDatabasesRaw(token, httpService, orgName)
+                var groupOptions: Json[] = []
+                for g in groupsRes.rows("items") {
+                    var opt = Json { id: g.text("name"), label: g.text("name") }
+                    if g.text("primary") != "" {
+                        opt = opt.set("description", jsonValue(formatLocation(g.text("primary"))))
+                    }
+                    groupOptions.push(opt)
+                }
+                var sourceOptions: Json[] = [Json { id: "", label: "Empty database" }]
+                if dbsRes.flag("ok") {
+                    for db in dbsRes.rows("items") {
+                        var opt = Json { id: db.text("Name"), label: db.text("Name") }
+                        if db.text("group") != "" {
+                            opt = opt.set("description", jsonValue(db.text("group")))
+                        }
+                        sourceOptions.push(opt)
+                    }
+                }
+                var groupField = Json {
+                    key: "group",
+                    label: "Group",
+                    kind: "select",
+                    required: true,
+                    options: groupOptions
+                }
+                if groupOptions.length > 0 {
+                    groupField = groupField.set("defaultValue", jsonValue(groupOptions[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Database Name", kind: "text", required: true },
+                        groupField,
+                        Json {
+                            key: "seedDatabase",
+                            label: "Copy From",
+                            kind: "select",
+                            required: false,
+                            description: "Branch an existing database instead of starting empty. The copy lands in the group above.",
+                            options: sourceOptions,
+                            defaultValue: ""
+                        },
+                        Json {
+                            key: "seedTimestamp",
+                            label: "Point in Time",
+                            kind: "datetime",
+                            required: false,
+                            description: "Restore the copy as of this moment (point-in-time recovery). Leave blank for the latest data. The window depends on your plan.",
+                            showWhen: Json { fieldKey: "seedDatabase", fieldValuesNot: [""] }
+                        },
+                        Json {
+                            key: "sizeLimit",
+                            label: "Size Limit",
+                            kind: "text",
+                            required: false,
+                            placeholder: "1gb",
+                            description: "Optional maximum size, in bytes or with a unit (256mb, 1gb)."
+                        },
+                        Json {
+                            key: "isSchema",
+                            label: "Schema Database",
+                            kind: "select",
+                            required: false,
+                            description: "Multi-DB schemas are only available to existing paid organizations; Turso rejects this for new ones.",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes, use as a multi-tenant schema" }
+                            ],
+                            defaultValue: "false",
+                            showWhen: Json { fieldKey: "seedDatabase", fieldValue: "" }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "turso-group" {
+                liveRes := fetchLocationsRaw(token, httpService)
+                staticLocs := tursoLocations()
+                var codes: Json[] = []
+                if liveRes.flag("ok") && liveRes.rows("items").length > 0 {
+                    for l in liveRes.rows("items") {
+                        codes.push(Json { id: l.text("code"), description: l.text("description") })
+                    }
+                } else {
+                    for id in staticLocs.keys() {
+                        codes.push(Json { id, description: staticLocs.get(id).text("location") })
+                    }
+                }
+
+                var locationOptions: Json[] = []
+                var defaultLocation = ""
+                for entry in codes {
+                    id := entry.text("id")
+                    info := staticLocs.get(id)
+                    loc := info.kind() == "object" ? info.text("location") : entry.text("description")
+                    var opt = Json { id, label: id, location: loc }
+                    if info.kind() == "object" {
+                        opt = opt.set("flag", jsonValue(info.text("flag")))
+                    }
+                    locationOptions.push(opt)
+                    if id == "aws-us-east-1" { defaultLocation = id }
+                }
+                if defaultLocation == "" && locationOptions.length > 0 {
+                    defaultLocation = locationOptions[0].text("id")
+                }
+
+                var locField = Json {
+                    key: "location",
+                    label: "Primary Location",
+                    kind: "region-picker",
+                    required: true,
+                    regions: locationOptions
+                }
+                if defaultLocation != "" {
+                    locField = locField.set("defaultValue", jsonValue(defaultLocation))
+                }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Group Name", kind: "text", required: true },
+                        locField,
+                        Json {
+                            key: "extensions",
+                            label: "SQLite Extensions",
+                            kind: "select",
+                            required: false,
+                            description: "Enable Turso's bundled SQLite extensions (vector, crypto, fuzzy...).",
+                            options: [
+                                Json { id: "", label: "None" },
+                                Json { id: "all", label: "All bundled extensions" }
+                            ],
+                            defaultValue: ""
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "turso-organization-invite" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "email", label: "Email", kind: "text", required: true },
+                        Json {
+                            key: "role",
+                            label: "Role",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "member", label: "member" },
+                                Json { id: "viewer", label: "viewer" },
+                                Json { id: "admin", label: "admin" }
+                            ],
+                            defaultValue: "member"
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Turso plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "turso-database" {
+                name := fields.text("name")
+                if name == "" { return ClientReply.Err("Turso plugin: missing database name", 0) }
+                group := fields.text("group")
+                seedDatabase := fields.text("seedDatabase")
+                seedTimestamp := fields.text("seedTimestamp")
+                sizeLimit := trim(fields.text("sizeLimit"))
+
+                var body = Json { name }
+                if group != "" { body = body.set("group", jsonValue(group)) }
+                if sizeLimit != "" { body = body.set("size_limit", jsonValue(sizeLimit)) }
+                if seedDatabase != "" {
+                    var seed = Json { type: "database", name: seedDatabase }
+                    if seedTimestamp != "" { seed = seed.set("timestamp", jsonValue(seedTimestamp)) }
+                    body = body.set("seed", seed)
+                } else if fields.text("isSchema") == "true" {
+                    body = body.set("is_schema", jsonValue(true))
+                }
+
+                res := tursoFetch(token, httpService, "POST", base + "/databases", body.encode())
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body").get("database")
+                var record = Json {
+                    Name: created.text("Name"),
+                    is_schema: seedDatabase == "" && fields.text("isSchema") == "true"
+                }
+                if created.text("DbId") != "" { record = record.set("DbId", jsonValue(created.text("DbId"))) }
+                if created.text("Hostname") != "" { record = record.set("Hostname", jsonValue(created.text("Hostname"))) }
+                if group != "" { record = record.set("group", jsonValue(group)) }
+                if seedDatabase != "" { record = record.set("parent", Json { name: seedDatabase }) }
+                cfg := sizeLimit != "" ? Json { size_limit: sizeLimit } : jsonValue(null)
+                return ClientReply.Ok(mapDatabase(accountId, record, cfg, isoFromMillis(now())))
+            }
+
+            if typeId == "turso-group" {
+                name := fields.text("name")
+                location := fields.text("location")
+                if name == "" { return ClientReply.Err("Turso plugin: missing group name", 0) }
+                if location == "" { return ClientReply.Err("Turso plugin: missing group location", 0) }
+                var body = Json { name, location }
+                if fields.text("extensions") == "all" {
+                    body = body.set("extensions", jsonValue("all"))
+                }
+                res := tursoFetch(token, httpService, "POST", base + "/groups", body.encode())
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapGroup(accountId, res.get("body").get("group"), isoFromMillis(now())))
+            }
+
+            if typeId == "turso-organization-invite" {
+                email := fields.text("email")
+                role := fields.text("role") != "" ? fields.text("role") : "member"
+                if email == "" { return ClientReply.Err("Turso plugin: missing invite email", 0) }
+                res := tursoFetch(
+                    token,
+                    httpService,
+                    "POST",
+                    "/v2/organizations/" + pathEncode(orgName) + "/invites",
+                    Json { email, role }.encode()
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invited := res.get("body").get("invited")
+                var invRecord = invited.kind() == "object" ? invited : Json {}
+                if invRecord.text("email") == "" {
+                    invRecord = invRecord.set("email", jsonValue(email))
+                }
+                return ClientReply.Ok(mapOrganizationInvite(accountId, invRecord, isoFromMillis(now())))
+            }
+
+            return ClientReply.Err("Turso plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resId: string, accountId: string, fields: Json) => {
+            if typeId == "turso-organization-member" {
+                username := externalIdOf(resId)
+                role := fields.text("role")
+                if username == "" { return ClientReply.Err("Turso plugin: missing member username", 0) }
+                if role == "" { return ClientReply.Err("Turso plugin: missing member role", 0) }
+                if role == "owner" { return ClientReply.Err("Turso plugin: ownership can't be granted through the API", 0) }
+                res := tursoFetch(
+                    token,
+                    httpService,
+                    "PATCH",
+                    base + "/members/" + pathEncode(username),
+                    Json { role }.encode()
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapOrganizationMember(accountId, res.get("body").get("member"), isoFromMillis(now())))
+            }
+
+            if typeId == "turso-database" {
+                name := externalIdOf(resId)
+                if name == "" { return ClientReply.Err("Turso plugin: missing database name", 0) }
+                upd := updateDatabaseConfiguration(token, httpService, orgName, name, fields)
+                if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+                refreshed := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+                return ClientReply.Ok(refreshed.get("item"))
+            }
+
+            if typeId == "turso-group" {
+                name := externalIdOf(resId)
+                if name == "" { return ClientReply.Err("Turso plugin: missing group name", 0) }
+                if fields.get("deleteProtection").exists() {
+                    patchRes := tursoFetch(
+                        token,
+                        httpService,
+                        "PATCH",
+                        base + "/groups/" + pathEncode(name) + "/configuration",
+                        Json { delete_protection: isTrue(fields.text("deleteProtection")) }.encode()
+                    )
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                }
+                refreshed := getResourceImpl(token, httpService, orgName, typeId, resId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+                return ClientReply.Ok(refreshed.get("item"))
+            }
+
+            return ClientReply.Err("Turso plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resId: string, _accountId: string) => {
+            extId := externalIdOf(resId)
+
+            if typeId == "turso-database" {
+                res := tursoFetch(token, httpService, "DELETE", base + "/databases/" + pathEncode(extId), "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "turso-group" {
+                res := tursoFetch(token, httpService, "DELETE", base + "/groups/" + pathEncode(extId), "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "turso-api-token" {
+                res := tursoFetch(token, httpService, "DELETE", base + "/api-tokens/" + pathEncode(extId), "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "turso-organization-member" {
+                res := tursoFetch(token, httpService, "DELETE", base + "/members/" + pathEncode(extId), "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "turso-organization-invite" {
+                res := tursoFetch(
+                    token,
+                    httpService,
+                    "DELETE",
+                    "/v2/organizations/" + pathEncode(orgName) + "/invites/" + pathEncode(extId),
+                    ""
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Turso plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resId = resource.text("id")
+            if resId == "" { resId = resource.text("resourceId") }
+            var extId = resource.text("externalId")
+            if extId == "" { extId = externalIdOf(resId) }
+
+            if typeId == "turso-database" && actionId == "rotate-tokens" {
+                res := tursoFetch(token, httpService, "POST", base + "/databases/" + pathEncode(extId) + "/auth/rotate", "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "turso-group" {
+                name := pathEncode(extId)
+                if actionId == "rotate-tokens" {
+                    res := tursoFetch(token, httpService, "POST", base + "/groups/" + name + "/auth/rotate", "")
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "unarchive" {
+                    res := tursoFetch(token, httpService, "POST", base + "/groups/" + name + "/unarchive", "")
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "update-version" {
+                    res := tursoFetch(token, httpService, "POST", base + "/groups/" + name + "/update", "")
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            return ClientReply.Err("Turso plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchTursoCostData(token, httpService, orgName, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        capabilities
+    }
+}

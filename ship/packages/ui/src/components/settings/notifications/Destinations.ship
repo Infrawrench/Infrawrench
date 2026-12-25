@@ -1,0 +1,219 @@
+import { includes, concat } from "std/collections"
+import { indexBy } from "std/json"
+import { testPattern } from "std/regex"
+import { trim, toLower, split, join, len } from "std/str"
+import { strings, textOr } from "../../records"
+import { destinationKey, hasDestination, chooseDestination } from "./rules"
+import { RuleToggle, ruleInput } from "./RuleControls"
+
+func choice(label: string, value: Json) Json {
+    return Json { id: destinationKey(value), label, value }
+}
+
+export func channelChoices(data: Json) Json[] {
+    var result = [choice("Mobile push",Json { kind: "push" })]
+    for row in data.rows("slackChannels") { result.push(choice("#" + row.text("name"),Json { kind: "slack", channelId: row.text("id") })) }
+    for row in data.rows("msTeamsWebhooks") { result.push(choice(row.text("label"),Json { kind: "msteams", webhookId: row.text("id") })) }
+    for row in data.rows("onCallSchedules") { result.push(choice("On call: " + row.text("name"),Json { kind: "on-call", scheduleId: row.text("id") })) }
+    result.push(choice("GitHub issues (one per finding)",Json { kind: "github-issues" }))
+    return result
+}
+
+export func providerChoices(data: Json) Json[] {
+    var options: Json[] = []
+    for account in data.rows("paging") {
+        id := account.text("accountId")
+        for target in account.rows("targets") {
+            options.push(choice(account.text("displayName") + ": " + target.text("name"),
+                Json { kind: "paging-provider", accountId: id, targetId: target.text("id") }))
+        }
+        for source in account.rows("onCallSources") {
+            options.push(choice("On call in " + account.text("displayName") + ": " + source.text("name"),
+                Json { kind: "provider-on-call", accountId: id, sourceId: source.text("id") }))
+        }
+    }
+    return options
+}
+
+export func emailDestination(data: Json, input: string) Json {
+    address := toLower(trim(input))
+    if len(address) > 320 || !testPattern("^[^\\s@,;<>\"]+@[^\\s@,;<>\".]+(\\.[^\\s@,;<>\".]+)+$","",address) {
+        return Json { "error": "That doesn't look like an email address." }
+    }
+    policy := data.get("emailSettings")
+    domains := concat(strings(data.rows("memberDomains")),strings(policy.rows("allowedDomains")))
+    if policy.text("externalPolicy") != "any" && !includes(domains,split(address,"@")[1]) {
+        return Json { "error": "This organization only allows alert email to its own domains. An admin can allow another domain in Settings → Notifications → Email." }
+    }
+    for member in data.rows("members") {
+        if toLower(member.text("email")) == address { return Json { kind: "email-member", userId: member.text("userId") } }
+    }
+    return Json { kind: "email-address", address }
+}
+
+func extraLabels(values: Json[], catalog: Json, choices: Json[], email: bool) Json[] {
+    members := indexBy(catalog.rows("members"),"userId")
+    labels := indexBy(choices,"id")
+    var result: Json[] = []
+    for value in values {
+        kind := value.text("kind")
+        var label = labels.get(destinationKey(value)).text("label")
+        if email {
+            if kind == "email-member" {
+                member := members.get(value.text("userId"))
+                label = textOr(member.text("name"),textOr(member.text("email"),"Former member"))
+            } else if kind == "email-address" { label = value.text("address") } else { label = "" }
+        } else if kind == "paging-provider" {
+            label = textOr(label,"Paging provider: " + value.text("targetId"))
+        } else if kind == "provider-on-call" {
+            label = textOr(label,"On call: " + value.text("sourceId"))
+        } else { label = "" }
+        if label != "" { result.push(choice(label,value)) }
+    }
+    return result
+}
+
+func ChosenDestinations(items: Json[], values: Json[], busy: bool, change: (next: Json[]) => void) {
+    return (
+        <div class="flex flex-wrap items-center gap-2">
+            {items.map((item) => (
+                <div class="inline-flex items-center gap-1.5 border border-border rounded-lg px-2 py-1 text-xs text-on-surface-secondary">
+                    <span>{item.text("label")}</span>
+                    <button class="text-on-surface-tertiary hover:text-danger" ariaLabel={"Remove " + item.text("label")} disabled={busy}
+                        onClick={() => { change(chooseDestination(values,item.get("value"),false)) }}>×</button>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func Providers(field: string, data: Json, choices: Json[], selected: Json[], values: Json[], busy: bool, change: (next: Json[]) => void) {
+    var key = ""
+    current := indexBy(choices,"id").get(key).get("value")
+    add := current.present() && !hasDestination(values,current)
+    return (
+        <div class="flex flex-col gap-2">
+            {selected.length > 0 ? <ChosenDestinations items={selected} values={values} busy={busy} change={change} /> : null}
+            {choices.length > 0 ? (
+                <div class="flex items-center gap-2">
+                    <select id={field + "-provider"} ariaLabel="Paging provider destination" disabled={busy} value={key} class={ruleInput()}
+                        onChange={(v: string) => { key = v }}>
+                        <option value="">Send to a paging provider…</option>
+                        {choices.map((entry) => (<option value={entry.text("id")}>{entry.text("label")}</option>))}
+                    </select>
+                    <button class="text-xs text-info disabled:opacity-50" disabled={busy || !add}
+                        onClick={() => { if add { change(chooseDestination(values,current,true)); key = "" } }}>Add</button>
+                </div>
+            ) : null}
+            {data.rows("paging").map((account) => (
+                account.text("error") != "" ? <p class="text-xs text-danger whitespace-normal">{"Couldn't list " + account.text("displayName") + ": " + account.text("error")}</p> : null
+            ))}
+        </div>
+    )
+}
+
+func EmailDestinations(field: string, data: Json, values: Json[], busy: bool, change: (next: Json[]) => void) {
+    var address = ""
+    var problem = ""
+    var available: Json[] = []
+    for row in data.rows("members") {
+        if !hasDestination(values,Json { kind: "email-member", userId: row.text("userId") }) { available.push(row) }
+    }
+    policy := data.get("emailSettings")
+    domains := concat(strings(data.rows("memberDomains")),strings(policy.rows("allowedDomains")))
+    var empty: Json[] = []
+    selected := extraLabels(values,data,empty,true)
+    add := () => {
+        if busy || trim(address) == "" { return }
+        entry := emailDestination(data,address)
+        problem = entry.text("error")
+        if problem != "" { return }
+        if !hasDestination(values,entry) { change(chooseDestination(values,entry,true)) }
+        address = ""
+    }
+    return (
+        <div class="flex flex-col gap-2 text-xs text-on-surface-tertiary">
+            <h4 class="font-medium text-on-surface-secondary">Email recipients</h4>
+            <p class="whitespace-normal">An HTML and plain-text email with a link back to Infrawrench and an unsubscribe link. Email has no acknowledge button.</p>
+            {!data.flag("emailAvailable") ? <p class="text-warning whitespace-normal">This deployment has no mail provider configured, so email recipients will not receive anything.</p> : null}
+            {selected.length > 0 ? <ChosenDestinations items={selected} values={values} busy={busy} change={change} /> : <p class="text-on-surface-faint">Nobody is emailed.</p>}
+            <div class="flex flex-wrap items-center gap-2">
+                <select class={ruleInput()} ariaLabel="Add a member" id={field + "-member"} value="" disabled={busy || available.length == 0} onChange={(v: string) => {
+                    if v != "" && indexBy(available,"userId").get(v).present() { change(chooseDestination(values,Json { kind: "email-member", userId: v },true)) }
+                }}>
+                    <option value="">{available.length == 0 ? "Every member is added" : "Add a member…"}</option>
+                    {available.map((m) => (<option value={m.text("userId")}>{textOr(m.text("name"),m.text("email"))}</option>))}
+                </select>
+                <input class={ruleInput() + " flex-1 min-w-40"} id={field + "-address"} ariaLabel="Add an email address" placeholder="Another address"
+                    value={address} disabled={busy} onInput={(v: string) => { address = v; problem = "" }} onSubmit={add} />
+                <button class="rounded-lg border border-border px-2.5 py-1.5 text-xs text-on-surface-secondary disabled:opacity-50" disabled={busy || trim(address) == ""}
+                    ariaLabel="Add email address" onClick={add}>Add</button>
+            </div>
+            {problem != "" ? <p role="alert" class="text-danger whitespace-normal">{problem}</p> : null}
+            {policy.text("externalPolicy") == "member-domains" && domains.length > 0 ? <p class="text-on-surface-faint whitespace-normal">{"Allowed domains: " + join(domains,", ")}</p> : null}
+        </div>
+    )
+}
+
+export func Destinations(field: string, data: Json, values: Json[], escalation: bool, busy: bool, change: (next: Json[]) => void) {
+    choices := providerChoices(data)
+    selected := extraLabels(values,data,choices,false)
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+                {channelChoices(data).map((item) => (
+                    <RuleToggle field={field + "-" + item.text("id")} label={item.text("label")} busy={busy}
+                        value={hasDestination(values,item.get("value"))} change={(v: bool) => { change(chooseDestination(values,item.get("value"),v)) }} />
+                ))}
+            </div>
+            {data.rows("slackChannels").length == 0 && data.rows("msTeamsWebhooks").length == 0 ? (
+                <p class="text-xs text-on-surface-faint whitespace-normal">{escalation ? "Connect a Slack or Teams channel to escalate to." : "Connect a Slack or Teams channel below to route alerts to it."}</p>
+            ) : null}
+            {selected.length > 0 || data.rows("paging").length > 0 ? <Providers field={field} data={data} choices={choices} selected={selected} values={values} busy={busy} change={change} /> : null}
+            {data.get("members").present() && data.get("emailSettings").present() ? <EmailDestinations field={field} data={data} values={values} busy={busy} change={change} /> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { map } from "std/collections"
+
+    [test]
+    func destination_keys_provider_targets_member_resolution_and_exact_domain_policy() {
+        catalog := Json {
+            emailSettings: Json { externalPolicy: "member-domains", allowedDomains: ["partner.example"] },
+            members: [Json { userId: "u", email: "user@office.example" }],
+            memberDomains: ["office.example"],
+            paging: [
+                Json {
+                    accountId: "ops",
+                    displayName: "Ops",
+                    targets: [Json { id: "t", name: "Alerts" }],
+                    onCallSources: [Json { id: "s", name: "Support" }]
+                }
+            ]
+        }
+        targets := providerChoices(catalog)
+        targetIds := map(targets, (item: Json) => item.text("id"))
+        assertEq(targetIds, ["paging-provider:ops:t", "provider-on-call:ops:s"])
+
+        assertEq(destinationKey(Json { kind: "push" }), "push")
+        assertEq(destinationKey(Json { kind: "slack", channelId: "a" }), "slack:a")
+        assertEq(destinationKey(Json { kind: "msteams", webhookId: "b" }), "msteams:b")
+        assertEq(destinationKey(Json { kind: "github-issues" }), "github-issues")
+        assertEq(destinationKey(Json { kind: "on-call", scheduleId: "c" }), "on-call:c")
+        assertEq(destinationKey(Json { kind: "email-member", userId: "u" }), "email-member:u")
+        assertEq(destinationKey(Json { kind: "email-address", address: "A@B.EXAMPLE" }), "email-address:a@b.example")
+        assertEq(destinationKey(targets[0].get("value")), "paging-provider:ops:t")
+        assertEq(destinationKey(targets[1].get("value")), "provider-on-call:ops:s")
+
+        assert(emailDestination(catalog, " User@Office.example ").equivalent(Json { kind: "email-member", userId: "u" }))
+        assert(emailDestination(catalog, "OTHER@PARTNER.EXAMPLE").equivalent(Json { kind: "email-address", address: "other@partner.example" }))
+
+        for bad in ["@office.example", "broken@", "a,b@office.example", "a@sub.partner.example", "bad domain@office.example"] {
+            assert(emailDestination(catalog, bad).text("error") != "")
+        }
+    }
+}

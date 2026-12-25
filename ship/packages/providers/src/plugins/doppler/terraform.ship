@@ -1,0 +1,115 @@
+import { jsonValue } from "std/json"
+import { fieldBool, fieldString, tfStr, tfBool, tfRef } from "@infrawrench/ship-plugin-base"
+
+export func mapDopplerTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "doppler-project" {
+        slug := fieldString(fields, "slug")
+        name := slug != "" ? slug : fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "doppler_project",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    if rtId == "doppler-environment" {
+        proj := fieldString(fields, "project")
+        slug := fieldString(fields, "slug")
+        if proj == "" || slug == "" { return jsonValue(null) }
+        envName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : slug
+        return Json {
+            resource: Json {
+                "type": "doppler_environment",
+                name: proj + "_" + slug,
+                attributes: Json {
+                    project: tfStr(proj),
+                    slug: tfStr(slug),
+                    name: tfStr(envName)
+                },
+                importId: proj + "." + slug
+            }
+        }
+    }
+
+    if rtId == "doppler-config" {
+        proj := fieldString(fields, "project")
+        cfgName := fieldString(fields, "name")
+        env := fieldString(fields, "environment")
+        if proj == "" || cfgName == "" || env == "" || fieldBool(fields, "root") {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            project: tfStr(proj),
+            environment: tfStr(env),
+            name: tfStr(cfgName)
+        }
+        if fields.get("inheritable").exists() {
+            attributes = attributes.set("inheritable", tfBool(fieldBool(fields, "inheritable")))
+        }
+        return Json {
+            resource: Json {
+                "type": "doppler_config",
+                name: proj + "_" + cfgName,
+                attributes,
+                importId: proj + "." + env + "." + cfgName
+            }
+        }
+    }
+
+    if rtId == "doppler-group" {
+        grpName := fieldString(fields, "name")
+        extId := resource.text("externalId")
+        if grpName == "" || extId == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(grpName) }
+        role := fieldString(fields, "defaultProjectRole")
+        if role != "" {
+            attributes = attributes.set("default_project_role", tfStr(role))
+        }
+        return Json {
+            resource: Json {
+                "type": "doppler_group",
+                name: grpName,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func dopplerTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "doppler",
+            source: "DopplerHQ/doppler",
+            version: "~> 1.21"
+        },
+        providerConfig: Json {
+            doppler_token: tfRef("var.doppler_token")
+        },
+        variables: [
+            Json {
+                name: "doppler_token",
+                description: "Doppler personal or service account token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "doppler-project",
+            "doppler-environment",
+            "doppler-config",
+            "doppler-group"
+        ]
+    }
+}

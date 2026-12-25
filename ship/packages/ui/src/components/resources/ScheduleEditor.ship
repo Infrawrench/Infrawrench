@@ -1,0 +1,128 @@
+import { jsonField, jsonStrings, jsonSubArray } from "std/json"
+import { sleep } from "std/time"
+import { setText, indexed } from "../services/form"
+import { timingOptions } from "./timing"
+import { scheduleQuote, changeSchedule, scheduled, toggleDay } from "./schedule"
+
+func TimingFields(draft: string, options: string, quote: string, locked: bool, change: (value: string) => void) {
+    field := "w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+    label := "text-xs font-medium text-on-surface-secondary mb-1"
+    zones := jsonStrings(jsonField(options,"zones"))
+    failure := jsonField(quote,"error")
+    days := jsonStrings(jsonField(options,"days"))
+    return (
+        <div class="mt-4 flex flex-col gap-3">
+            <div class="flex flex-col">
+                <span class={label}>Days of week</span>
+                <div class="flex gap-1" role="group" ariaLabel="Days of week">
+                    {indexed(jsonSubArray(options,"days")).map((day) => (
+                        <button disabled={locked} ariaPressed={scheduled(draft,day.index + 1)} onClick={() => { change(toggleDay(draft,day.index + 1)) }}
+                            class={scheduled(draft,day.index + 1) ? "flex-1 rounded-lg border px-1 py-1.5 text-xs border-accent bg-accent/15 text-on-surface" : "flex-1 rounded-lg border px-1 py-1.5 text-xs border-border bg-surface-raised text-on-surface-muted hover:border-border-strong"}>{days[day.index]}</button>
+                    ))}
+                </div>
+            </div>
+            <div class="flex gap-3">
+                <div class="flex-1 flex flex-col">
+                    <span class={label}>Off at</span>
+                    <input id="schedule-off" ariaLabel="Off at" type="time" disabled={locked} class={field} value={jsonField(draft,"stopTime")} onInput={(v: string) => { change(setText(draft,"stopTime",v)) }} />
+                </div>
+                <div class="flex-1 flex flex-col">
+                    <span class={label}>On at</span>
+                    <input id="schedule-on" ariaLabel="On at" type="time" disabled={locked} class={field} value={jsonField(draft,"startTime")} onInput={(v: string) => { change(setText(draft,"startTime",v)) }} />
+                </div>
+            </div>
+            <div class="flex flex-col">
+                <span class={label}>Timezone</span>
+                <select id="schedule-timezone" ariaLabel="Timezone" class={field} disabled={locked} value={jsonField(draft,"timezone")} onChange={(v: string) => { change(setText(draft,"timezone",v)) }}>
+                    {zones.map((zone) => (<option value={zone}>{zone}</option>))}
+                </select>
+            </div>
+            {failure != "" ? (<span role="alert" class="text-xs text-danger">{failure}</span>) : (
+                <div class="rounded-lg bg-surface-sunken border border-border p-3 text-xs text-on-surface-secondary flex flex-col gap-1">
+                    <span>{quote == "" ? "Loading…" : jsonField(quote,"summary")}</span>
+                    {jsonField(quote,"noSpend") == "true" ? (<span class="whitespace-normal">No billing data for this resource yet, so no savings figure. The schedule still works.</span>) : null}
+                    {jsonField(quote,"next") != "" ? (<span class="text-on-surface-faint whitespace-normal">{"Next: " + jsonField(quote,"next")}</span>) : null}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func ScheduleEditor(org: string, token: string, instance: string, target: string, write: bool, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var draft = ""
+    var options = ""
+    var generation = 0
+    var applied = ""
+    var quote = ""
+    var saving = false
+    var issue = ""
+    deleting := jsonField(target,"action") == "delete"
+    existing := jsonField(target,"row")
+    name := jsonField(target,"resourceName")
+    title := deleting ? "Delete sleep schedule" : existing == "" ? "New sleep schedule" : "Edit sleep schedule"
+    if current != instance {
+        current = instance
+        issue = ""
+        saving = false
+        options = ""
+        quote = ""
+        draft = ""
+        applied = ""
+        generation = generation + 1
+        if !deleting {
+            spawn (() => {
+                result := timingOptions(existing)
+                if current != instance { return }
+                options = result
+                draft = jsonField(result,"timing")
+                issue = jsonField(result,"error")
+            })()
+        }
+    }
+    if draft != "" && applied != draft {
+        applied = draft
+        quote = ""
+        issue = ""
+        generation = generation + 1
+        ticket := generation
+        sample := draft
+        spawn (() => {
+            sleep(180)
+            if ticket != generation || current != instance { return }
+            preview := scheduleQuote(org,token,target,sample,(data: string) => { if generation == ticket && current == instance { quote = data } })
+            if ticket == generation && current == instance { quote = preview }
+        })()
+    }
+    disabled := !write || saving || (!deleting && (draft == "" || applied != draft || quote == "" || jsonField(quote,"error") != ""))
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish(false) } }} />
+            <div class="w-[448px] max-w-90/100 max-h-94/100 overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl flex flex-col">
+                <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{deleting ? "Delete the sleep schedule for " + name + "? The resource stays in whatever state it is in." : name + " stops at the off time and starts at the on time on each selected day, in the chosen timezone. Weekends between selected days stay off."}</span>
+                {draft != "" ? (<TimingFields draft={draft} options={options} quote={quote} locked={saving} change={(v: string) => { draft = v }} />) : null}
+                {issue != "" ? (<span class="mt-3 text-xs text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                <div class="flex justify-end gap-2 mt-4">
+                    <button class="rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50" disabled={saving} onClick={() => { finish(false) }}>Cancel</button>
+                    <button class={deleting ? "rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50" : "rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"}
+                        disabled={disabled} onClick={() => {
+                            if saving || disabled || !write { return }
+                            saving = true
+                            issue = ""
+                            changeBusy(true)
+                            values := draft
+                            spawn (() => {
+                                response := changeSchedule(org,token,target,values)
+                                if current != instance { return }
+                                changeBusy(false)
+                                saving = false
+                                issue = jsonField(response,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{saving ? "Saving…" : deleting ? "Delete" : existing == "" ? "Create schedule" : "Save changes"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

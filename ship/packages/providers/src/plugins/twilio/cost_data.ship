@@ -1,0 +1,405 @@
+import { jsonValue } from "std/json"
+import { round } from "std/math"
+import { toUpper, join } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiHost, accountPath, isAccessDeniedStatus, twilioGetAll } from "./api"
+import { totalCategory, productOf, selectLeafCategories } from "./categories"
+import { parseNumVal } from "./mappers"
+
+export func maxSubaccountScopes() number {
+    return 100
+}
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+func rangeQuery(rangeVal: Json, includeSubaccounts: bool) Json {
+    return Json {
+        StartDate: rangeVal.text("fromDate"),
+        EndDate: rangeVal.text("toDate"),
+        IncludeSubaccounts: includeSubaccounts
+    }
+}
+
+func fetchDailyByCategory(
+    ctx: Json,
+    http: HttpHostServices,
+    accountSid: string,
+    includeSubaccounts: bool,
+    category: string,
+    rangeVal: Json
+) Json {
+    query := rangeQuery(rangeVal, includeSubaccounts).set("Category", jsonValue(category))
+    res := twilioGetAll(
+        ctx,
+        http,
+        apiHost(),
+        accountPath(accountSid) + "/Usage/Records/Daily.json",
+        "usage_records",
+        query,
+        "next_page_uri",
+        false
+    )
+    if !res.flag("ok") { return res }
+    fromDate := rangeVal.text("fromDate")
+    toDate := rangeVal.text("toDate")
+    var byDate = Json {}
+    for r in res.rows("items") {
+        date := r.text("start_date")
+        if date == "" || date < fromDate || date > toDate { continue }
+        byDate = byDate.set(date, r)
+    }
+    return Json { ok: true, records: byDate }
+}
+
+func collectScope(ctx: Json, http: HttpHostServices, scope: Json, rangeVal: Json) Json {
+    accountSid := scope.text("accountSid")
+    includeSubaccounts := scope.flag("includeSubaccounts")
+    resourceId := scope.text("resourceId")
+    label := scope.text("label")
+
+    summaryRes := twilioGetAll(
+        ctx,
+        http,
+        apiHost(),
+        accountPath(accountSid) + "/Usage/Records.json",
+        "usage_records",
+        rangeQuery(rangeVal, includeSubaccounts),
+        "next_page_uri",
+        false
+    )
+    if !summaryRes.flag("ok") { return summaryRes }
+
+    var priced = Json {}
+    var currency = "USD"
+    for r in summaryRes.rows("items") {
+        cat := r.text("category")
+        priceJson := parseNumVal(r.get("price"))
+        if cat == "" || priceJson.kind() != "number" || priceJson.asNum() == 0 { continue }
+        priced = priced.set(cat, priceJson)
+        if r.text("price_unit") != "" {
+            currency = toUpper(r.text("price_unit"))
+        }
+    }
+
+    totalVal := priced.get(totalCategory())
+    if totalVal.kind() != "number" || totalVal.asNum() == 0 {
+        return Json { ok: true, rows: [], totals: Json {}, currency }
+    }
+
+    leaves := selectLeafCategories(priced)
+    totalDailyRes := fetchDailyByCategory(ctx, http, accountSid, includeSubaccounts, totalCategory(), rangeVal)
+    if !totalDailyRes.flag("ok") { return totalDailyRes }
+    totalDaily := totalDailyRes.get("records")
+
+    var totals = Json {}
+    for date in totalDaily.keys() {
+        rec := totalDaily.get(date)
+        pJson := parseNumVal(rec.get("price"))
+        p := pJson.kind() == "number" ? pJson.asNum() : 0
+        if p != 0 {
+            totals = totals.set(date, jsonValue(p))
+        }
+        if rec.text("price_unit") != "" {
+            currency = toUpper(rec.text("price_unit"))
+        }
+    }
+
+    byDate := dict<Json[]>()
+    dateSet := dict<bool>()
+    for date in totals.keys() {
+        dateSet.put(date, true)
+    }
+
+    for category in leaves {
+        leafRes := fetchDailyByCategory(ctx, http, accountSid, includeSubaccounts, category, rangeVal)
+        if !leafRes.flag("ok") { return leafRes }
+        leafRecords := leafRes.get("records")
+        for date in leafRecords.keys() {
+            rec := leafRecords.get(date)
+            amtJson := parseNumVal(rec.get("price"))
+            amt := amtJson.kind() == "number" ? amtJson.asNum() : 0
+            if amt == 0 { continue }
+            byDate.append(date, Json { category, record: rec, amount: amt })
+            dateSet.put(date, true)
+        }
+    }
+
+    var rows: Json[] = []
+    sortedDates := sorted(dateSet.keys(), (a: string, b: string) => compareText(a, b))
+    epsilon := 0.005
+
+    for date in sortedDates {
+        items := byDate.getOr(date, [])
+        var leafSum = 0
+        for item in items {
+            leafSum = leafSum + item.num("amount")
+        }
+        billed := totals.get(date).kind() == "number" ? totals.num(date) : leafSum
+        scale := (leafSum > billed + epsilon && leafSum > 0) ? billed / leafSum : 1
+
+        for item in items {
+            category := item.text("category")
+            rec := item.get("record")
+            amt := item.num("amount")
+            usageJson := parseNumVal(rec.get("usage"))
+            var tags = Json { category }
+            if label != "" { tags = tags.set("subaccount", jsonValue(label)) }
+            var row = Json {
+                date,
+                service: productOf(category),
+                currency,
+                amount: round6(amt * scale),
+                tags
+            }
+            if resourceId != "" {
+                row = row.set("resourceId", jsonValue(resourceId))
+            }
+            if usageJson.kind() == "number" {
+                row = row.set("usageAmount", usageJson)
+                if rec.text("usage_unit") != "" {
+                    row = row.set("usageUnit", jsonValue(rec.text("usage_unit")))
+                }
+            }
+            rows.push(row)
+        }
+
+        residual := billed - leafSum
+        if residual > epsilon {
+            var resTags = Json { category: "unattributed" }
+            if label != "" { resTags = resTags.set("subaccount", jsonValue(label)) }
+            var resRow = Json {
+                date,
+                service: "Other",
+                currency,
+                amount: round6(residual),
+                tags: resTags
+            }
+            if resourceId != "" {
+                resRow = resRow.set("resourceId", jsonValue(resourceId))
+            }
+            rows.push(resRow)
+        }
+    }
+
+    return Json { ok: true, rows, totals, currency }
+}
+
+func aggregateRows(rows: Json[]) Json[] {
+    seen := dict<Json>()
+    var order: string[] = []
+    for row in rows {
+        tags := row.get("tags")
+        var tagText = ""
+        if tags.kind() == "object" {
+            tKeys := sorted(tags.keys(), (a: string, b: string) => compareText(a, b))
+            var parts: string[] = []
+            for k in tKeys {
+                parts.push(k + "=" + tags.text(k))
+            }
+            tagText = join(parts, "&")
+        }
+        key := join([row.text("date"), row.text("service"), row.text("resourceId"), row.text("currency"), tagText], "|")
+        if !seen.has(key) {
+            seen.put(key, row)
+            order.push(key)
+        } else {
+            existing := seen.getOr(key, Json {})
+            var merged = existing.set("amount", jsonValue(round6(existing.num("amount") + row.num("amount"))))
+            if row.get("usageAmount").kind() == "number" {
+                prevUsage := existing.get("usageAmount").kind() == "number" ? existing.num("usageAmount") : 0
+                merged = merged.set("usageAmount", jsonValue(prevUsage + row.num("usageAmount")))
+            }
+            seen.put(key, merged)
+        }
+    }
+    var out: Json[] = []
+    for key in order {
+        out.push(seen.getOr(key, Json {}))
+    }
+    return out
+}
+
+export func fetchTwilioCostData(ctx: Json, http: HttpHostServices, rangeVal: Json, subaccounts: Json) Json {
+    var subs: Json[] = []
+    if subaccounts.kind() == "array" {
+        subs = subaccounts.list()
+    }
+    accountSid := ctx.text("accountSid")
+    splitMode := ctx.text("authMode") == "auth-token" && subs.length > 0
+
+    if !splitMode {
+        var scope = Json {
+            accountSid,
+            includeSubaccounts: true
+        }
+        if subs.length == 0 {
+            scope = scope.set("resourceId", jsonValue(accountSid))
+        }
+        whole := collectScope(ctx, http, scope, rangeVal)
+        if !whole.flag("ok") { return whole }
+        return Json { ok: true, rows: aggregateRows(whole.rows("rows")) }
+    }
+
+    var scopes: Json[] = [
+        Json {
+            accountSid,
+            includeSubaccounts: false,
+            resourceId: accountSid,
+            label: "(main account)"
+        }
+    ]
+    var i = 0
+    cap := maxSubaccountScopes()
+    for i < subs.length && i < cap {
+        s := subs[i]
+        sid := s.text("sid")
+        sname := s.text("name")
+        scopes.push(Json {
+            accountSid: sid,
+            includeSubaccounts: false,
+            resourceId: sid,
+            label: sname != "" ? sname : sid
+        })
+        i = i + 1
+    }
+
+    var results: Json[] = []
+    var allRows: Json[] = []
+    var currency = "USD"
+    var foundCurrency = false
+
+    for scope in scopes {
+        res := collectScope(ctx, http, scope, rangeVal)
+        if !res.flag("ok") {
+            if scope.text("accountSid") != accountSid && isAccessDeniedStatus(res.num("status")) {
+                continue
+            }
+            return res
+        }
+        results.push(res)
+        scopeRows := res.rows("rows")
+        if !foundCurrency && scopeRows.length > 0 && res.text("currency") != "" {
+            currency = res.text("currency")
+            foundCurrency = true
+        }
+        for row in scopeRows {
+            allRows.push(row)
+        }
+    }
+
+    parentRes := fetchDailyByCategory(ctx, http, accountSid, true, totalCategory(), rangeVal)
+    if !parentRes.flag("ok") { return parentRes }
+    parent := parentRes.get("records")
+    epsilon := 0.005
+
+    for date in parent.keys() {
+        rec := parent.get(date)
+        billedJson := parseNumVal(rec.get("price"))
+        billed := billedJson.kind() == "number" ? billedJson.asNum() : 0
+        var collected = 0
+        for res in results {
+            t := res.get("totals").get(date)
+            if t.kind() == "number" {
+                collected = collected + t.asNum()
+            }
+        }
+        residual := billed - collected
+        if residual > epsilon {
+            pu := rec.text("price_unit")
+            rowCurr := pu != "" ? toUpper(pu) : currency
+            allRows.push(Json {
+                date,
+                service: "Other",
+                currency: rowCurr,
+                amount: round6(residual),
+                tags: Json { category: "unattributed", subaccount: "Other subaccounts" }
+            })
+        }
+    }
+
+    return Json { ok: true, rows: aggregateRows(allRows) }
+}
+
+export func fetchPeriodSpend(
+    ctx: Json,
+    http: HttpHostServices,
+    accountSid: string,
+    period: string,
+    includeSubaccounts: bool
+) Json {
+    res := twilioGetAll(
+        ctx,
+        http,
+        apiHost(),
+        accountPath(accountSid) + "/Usage/Records/" + period + ".json",
+        "usage_records",
+        Json { IncludeSubaccounts: includeSubaccounts },
+        "next_page_uri",
+        false
+    )
+    if !res.flag("ok") { return res }
+
+    var priced = Json {}
+    byCategory := dict<Json>()
+    var currency = "USD"
+    for r in res.rows("items") {
+        cat := r.text("category")
+        if cat == "" { continue }
+        byCategory.put(cat, r)
+        priceJson := parseNumVal(r.get("price"))
+        if priceJson.kind() == "number" && priceJson.asNum() != 0 {
+            priced = priced.set(cat, priceJson)
+        }
+        if r.text("price_unit") != "" {
+            currency = toUpper(r.text("price_unit"))
+        }
+    }
+
+    totalVal := priced.get(totalCategory())
+    total := totalVal.kind() == "number" ? totalVal.asNum() : 0
+    leaves := selectLeafCategories(priced)
+
+    var rawCats: Json[] = []
+    prodTotals := dict<number>()
+    for category in leaves {
+        rec := byCategory.getOr(category, Json {})
+        price := priced.get(category).kind() == "number" ? priced.num(category) : 0
+        prod := productOf(category)
+        prodTotals.put(prod, prodTotals.getOr(prod, 0) + price)
+
+        var item = Json {
+            category,
+            description: rec.text("description") != "" ? rec.text("description") : category,
+            product: prod,
+            price
+        }
+        usageJson := parseNumVal(rec.get("usage"))
+        if usageJson.kind() == "number" { item = item.set("usage", usageJson) }
+        if rec.text("usage_unit") != "" { item = item.set("usageUnit", jsonValue(rec.text("usage_unit"))) }
+        countJson := parseNumVal(rec.get("count"))
+        if countJson.kind() == "number" { item = item.set("count", countJson) }
+        if rec.text("count_unit") != "" { item = item.set("countUnit", jsonValue(rec.text("count_unit"))) }
+        rawCats.push(item)
+    }
+
+    categories := sorted(rawCats, (a: Json, b: Json) => b.num("price") - a.num("price"))
+
+    var rawProds: Json[] = []
+    for prod in prodTotals.keys() {
+        rawProds.push(Json { product: prod, price: round6(prodTotals.getOr(prod, 0)) })
+    }
+    products := sorted(rawProds, (a: Json, b: Json) => b.num("price") - a.num("price"))
+
+    return Json {
+        ok: true,
+        spend: Json {
+            total,
+            currency,
+            categories,
+            products
+        }
+    }
+}

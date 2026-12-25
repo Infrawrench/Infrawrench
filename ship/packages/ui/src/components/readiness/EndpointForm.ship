@@ -1,0 +1,67 @@
+import { testPattern } from "std/regex"
+import { trim } from "std/str"
+import { parseNumber } from "std/math"
+import { inputStyle, labelStyle, primary, secondary } from "../settings/styles"
+
+export func endpointInput(name: string, protocol: string, port: string) Json {
+    hostname := trim(name)
+    value := trim(port)
+    if value != "" && (!testPattern("^[0-9]+$","",value) || parseNumber(value) < 1 || parseNumber(value) > 65535) {
+        return Json { error: "The port is a number from 1 to 65535." }
+    }
+    if (protocol != "ssh" && protocol != "tls") || !testPattern("^(https://)?([a-zA-Z0-9._-]+|\\[[0-9A-Fa-f:]+\\])(:[0-9]{1,5})?(/[^\\s]*)?$","",hostname) {
+        return Json { error: "Enter one hostname, a host and port, or an https:// address. Wildcards are not probed." }
+    }
+    input := Json { host: hostname, protocol }
+    return value == "" ? input : input.set("port",parseNumber(value))
+}
+
+export func EndpointForm(item: Json, busy: bool, failure: string, save: (patch: Json) => void, close: () => void) {
+    var previous = ""
+    var name = ""
+    var port = ""
+    var protocol = "tls"
+    var validation = ""
+    id := item.text("id")
+    if previous != item.encode() {
+        previous = item.encode()
+        name = item.text("host")
+        port = item.text("port")
+        protocol = item.text("protocol") == "ssh" ? "ssh" : "tls"
+        validation = ""
+    }
+    submit := () => {
+        if busy { return }
+        patch := endpointInput(name,protocol,port)
+        validation = patch.text("error")
+        if validation == "" { save(patch) }
+    }
+    return (
+        <div class="mb-3 flex flex-col gap-3 rounded-xl border border-border p-4 shrink-0">
+            <div class="flex flex-wrap items-end gap-3">
+                <label class="flex flex-col min-w-64 flex-1">
+                    <span class={labelStyle()}>Host</span>
+                    <input class={inputStyle()} id="readiness-host" ariaLabel="Host" placeholder="api.example.com"
+                        value={name} onInput={(next: string) => { name = next }} onSubmit={submit} />
+                </label>
+                <label class="flex flex-col w-24">
+                    <span class={labelStyle()}>Protocol</span>
+                    <select class={inputStyle()} id="readiness-protocol" ariaLabel="Protocol" value={protocol} onChange={(next: string) => { protocol = next }}>
+                        <option value="tls">TLS</option>
+                        <option value="ssh">SSH</option>
+                    </select>
+                </label>
+                <label class="flex flex-col w-28">
+                    <span class={labelStyle()}>Port</span>
+                    <input class={inputStyle()} id="readiness-port" ariaLabel="Port" value={port} placeholder={protocol == "ssh" ? "22" : "443"}
+                        onInput={(next: string) => { port = next }} onSubmit={submit} />
+                </label>
+                <div class="flex items-center gap-2">
+                    <button class={primary()} disabled={busy} onClick={submit}>{busy ? "Saving…" : id == "" ? "Add" : "Save"}</button>
+                    <button class={secondary()} disabled={busy} onClick={close}>Cancel</button>
+                </div>
+            </div>
+            {validation != "" || failure != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{validation != "" ? validation : failure}</p> : null}
+        </div>
+    )
+}

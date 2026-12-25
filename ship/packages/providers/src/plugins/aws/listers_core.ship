@@ -1,0 +1,1502 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, endsWith, replace, toLower
+} from "std/str"
+import { max, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import { sha256, hmacSha256Raw, hmacSha256Hex } from "std/crypto"
+import { utf8 } from "std/bytes"
+import { uriEncodeRfc3986 } from "@infrawrench/ship-plugin-base"
+import { xmlList } from "./xml"
+import { classifyAwsFailure, isRowUnreadable, reportTypeUnread, listOk } from "./errors"
+import {
+    makeId, ec2Call, ec2QueryCall, jsonCall, jsonGetCall, xmlGetCall,
+    collectPages, withTokenParam, queryString
+} from "./transport"
+import { ec2SshWorldOpen, ec2SshUsernameFromImageName } from "./constants"
+
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+export func nowIso() string {
+    return isoFromMillis(now())
+}
+
+export func regionOf(creds: Json) string {
+    r := creds.text("region")
+    return r != "" ? r : "us-east-1"
+}
+
+export func toStr(val: Json) string {
+    if !val.exists() || !val.present() { return "" }
+    return val.asText()
+}
+
+export func strOf(obj: Json, key: string) string {
+    if obj.kind() != "object" { return "" }
+    return toStr(obj.get(key))
+}
+
+export func numOf(obj: Json, key: string, fallback: number) number {
+    if obj.kind() != "object" { return fallback }
+    val := obj.get(key)
+    if !val.exists() || !val.present() { return fallback }
+    k := val.kind()
+    if k == "number" {
+        n := val.asNum()
+        return finite(n) ? n : fallback
+    }
+    if k == "string" {
+        t := trim(val.asText())
+        if t == "" { return fallback }
+        parsed := readJson(t)
+        if parsed.kind() == "number" {
+            n := parsed.asNum()
+            return finite(n) ? n : fallback
+        }
+    }
+    return fallback
+}
+
+export func boolOf(obj: Json, key: string) bool {
+    if obj.kind() != "object" { return false }
+    val := obj.get(key)
+    if !val.exists() || !val.present() { return false }
+    if val.kind() == "boolean" { return val.asBool() }
+    return val.asText() == "true"
+}
+
+// Flatten a provider id list into the comma-joined form the dependency graph
+// splits back apart (one edge per element). Blank entries are dropped.
+export func joinIds(values: string[]) string {
+    var kept: string[] = []
+    for v in values {
+        t := trim(v)
+        if len(t) > 0 { kept.push(t) }
+    }
+    return join(kept, ", ")
+}
+
+export func joinJsonIds(values: Json[]) string {
+    var kept: string[] = []
+    for v in values {
+        t := trim(toStr(v))
+        if len(t) > 0 { kept.push(t) }
+    }
+    return join(kept, ", ")
+}
+
+// The sg-... ids inside an RDS-family VpcSecurityGroups container.
+export func rdsSecurityGroupIds(entity: Json) string {
+    members := xmlList(entity, "VpcSecurityGroups", "VpcSecurityGroupMembership")
+    var ids: string[] = []
+    for m in members {
+        ids.push(strOf(m, "VpcSecurityGroupId"))
+    }
+    return joinIds(ids)
+}
+
+// Every <item> of an EC2 Describe action's <setKey>, across all pages.
+export func describeEc2Items(
+    creds: Json,
+    http: HttpHostServices,
+    action: string,
+    setKey: string,
+    maxResults: number
+) Json {
+    return collectPages(action, (nextToken: string) => {
+        params := withTokenParam(Json { MaxResults: "" + maxResults }, "NextToken", nextToken)
+        res := ec2Call(creds, http, action, params)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        items := xmlList(data, setKey, "item")
+        return Json {
+            ok: true,
+            items: jsonValue(items),
+            next: strOf(data, "nextToken")
+        }
+    })
+}
+
+func tagNameFromSet(entity: Json) string {
+    tags := xmlList(entity, "tagSet", "item")
+    for tag in tags {
+        if strOf(tag, "key") == "Name" {
+            return strOf(tag, "value")
+        }
+    }
+    return ""
+}
+
+// vCPUs for an RDS instance class (e.g. db.r6g.2xlarge -> 8), or 0 if unknown.
+export func rdsInstanceClassVcpus(instanceClass: string) number {
+    matches := findMatches("^db\\.([a-z0-9-]+)\\.([a-z0-9]+)$", "i", trim(instanceClass)).list()
+    if matches.length == 0 || matches[0].list().length < 3 { return 0 }
+    parts := matches[0].list()
+    family := toLower(parts[1].asText())
+    size := toLower(parts[2].asText())
+    if size == "micro" || size == "small" {
+        return startsWith(family, "t2") ? 1 : 2
+    }
+    if size == "medium" {
+        return startsWith(family, "t") ? 2 : 1
+    }
+    if size == "large" { return 2 }
+    if size == "xlarge" { return 4 }
+    mult := findMatches("^(\\d+)xlarge$", "", size).list()
+    if mult.length > 0 && mult[0].list().length > 1 {
+        parsed := readJson(mult[0].list()[1].asText())
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed.asNum() * 4
+        }
+    }
+    return 0
+}
+
+// Storage autoscaling ceiling or allocated size for non-Aurora RDS instances.
+export func rdsStorageLimit(engine: string, db: Json) Json {
+    if startsWith(engine, "aurora") { return Json {} }
+    maxAlloc := numOf(db, "MaxAllocatedStorage", 0)
+    allocated := numOf(db, "AllocatedStorage", 0)
+    limit := max(maxAlloc, allocated)
+    return limit > 0 ? Json { storageLimitGb: limit } : Json {}
+}
+
+func buildRdsConnectionString(engine: string, username: string, host: string, port: string) string {
+    userPart := username != "" ? username + "@" : ""
+    portPart := port != "" ? ":" + port : ""
+    if startsWith(engine, "postgres") || engine == "aurora-postgresql" {
+        return "postgresql://" + userPart + host + portPart
+    }
+    if engine == "mysql" || engine == "mariadb" || engine == "aurora-mysql" {
+        return "mysql://" + userPart + host + portPart
+    }
+    if startsWith(engine, "sqlserver") {
+        return "sqlserver://" + userPart + host + portPart
+    }
+    return host + portPart
+}
+
+func isoToAmzDate(iso: string) string {
+    var clean = trim(iso)
+    if clean == "" { return "" }
+    dot := indexOf(clean, ".")
+    if dot >= 0 {
+        clean = substring(clean, 0, dot) + "Z"
+    }
+    clean = replace(clean, "-", "")
+    clean = replace(clean, ":", "")
+    return clean
+}
+
+// Generate an EKS auth token by presigning an STS GetCallerIdentity request
+// with an x-k8s-aws-id header.
+func generateEksToken(creds: Json, clusterName: string, region: string) string {
+    accessKey := creds.text("accessKeyId")
+    secretKey := creds.text("secretAccessKey")
+    sessionToken := creds.text("sessionToken")
+    host := "sts." + region + ".amazonaws.com"
+    amzDate := isoToAmzDate(isoFromMillis(now()))
+    dateStamp := substring(amzDate, 0, 8)
+    credentialScope := dateStamp + "/" + region + "/sts/aws4_request"
+    signedHeaders := "host;x-k8s-aws-id"
+
+    var qParts: string[] = [
+        "Action=GetCallerIdentity",
+        "Version=2011-06-15",
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        "X-Amz-Credential=" + uriEncodeRfc3986(accessKey + "/" + credentialScope),
+        "X-Amz-Date=" + amzDate,
+        "X-Amz-Expires=60"
+    ]
+    if sessionToken != "" {
+        qParts.push("X-Amz-Security-Token=" + uriEncodeRfc3986(sessionToken))
+    }
+    qParts.push("X-Amz-SignedHeaders=" + uriEncodeRfc3986(signedHeaders))
+    canonQuery := join(qParts, "&")
+
+    canonicalHeaders := "host:" + host + "\nx-k8s-aws-id:" + clusterName + "\n"
+    canonicalRequest := "GET\n/\n" + canonQuery + "\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + EMPTY_SHA256
+    stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + credentialScope + "\n" + sha256(canonicalRequest)
+
+    kDate := hmacSha256Raw(utf8("AWS4" + secretKey), utf8(dateStamp))
+    kRegion := hmacSha256Raw(kDate, utf8(region))
+    kService := hmacSha256Raw(kRegion, utf8("sts"))
+    kSigning := hmacSha256Raw(kService, utf8("aws4_request"))
+    signature := hmacSha256Hex(kSigning, utf8(stringToSign))
+
+    fullUrl := "https://" + host + "/?" + canonQuery + "&X-Amz-Signature=" + signature
+    b64 := utf8(fullUrl).base64()
+    b64url := replace(replace(replace(b64, "+", "-"), "/", "_"), "=", "")
+    return "k8s-aws-v1." + b64url
+}
+
+func buildEksKubeconfig(clusterName: string, endpoint: string, caData: string, region: string, creds: Json) string {
+    token := generateEksToken(creds, clusterName, region)
+    lines := [
+        "apiVersion: v1",
+        "kind: Config",
+        "clusters:",
+        "- name: " + clusterName,
+        "  cluster:",
+        "    server: " + endpoint,
+        "    certificate-authority-data: " + caData,
+        "contexts:",
+        "- name: " + clusterName,
+        "  context:",
+        "    cluster: " + clusterName,
+        "    user: " + clusterName,
+        "current-context: " + clusterName,
+        "users:",
+        "- name: " + clusterName,
+        "  user:",
+        "    token: " + token
+    ]
+    return join(lines, "\n")
+}
+
+func normalizeBucketRegion(raw: string) string {
+    t := trim(raw)
+    if t == "" { return "us-east-1" }
+    if t == "EU" { return "eu-west-1" }
+    return t
+}
+
+export func listEC2Instances(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    resvRes := describeEc2Items(creds, http, "DescribeInstances", "reservationSet", 1000)
+    if !resvRes.flag("ok") { return resvRes }
+    reservations := resvRes.rows("items")
+
+    // Batch-resolve AMI names to derive SSH usernames from vendor conventions.
+    imageIdSeen := dict<bool>()
+    var imageIds: string[] = []
+    for reservation in reservations {
+        for inst in xmlList(reservation, "instancesSet", "item") {
+            imageId := strOf(inst, "imageId")
+            if imageId != "" && !imageIdSeen.has(imageId) {
+                imageIdSeen.put(imageId, true)
+                imageIds.push(imageId)
+            }
+        }
+    }
+
+    amiNameByImageId := dict<string>()
+    if imageIds.length > 0 {
+        var start = 0
+        for start < imageIds.length {
+            var params = Json {}
+            var idx = 0
+            for start + idx < imageIds.length && idx < 1000 {
+                params = params.set("ImageId." + (idx + 1), jsonValue(imageIds[start + idx]))
+                idx = idx + 1
+            }
+            imgRes := ec2Call(creds, http, "DescribeImages", params)
+            if !imgRes.flag("ok") {
+                if imgRes.flag("incompleteList") { return imgRes }
+                break
+            }
+            for img in xmlList(imgRes.get("data"), "imagesSet", "item") {
+                imgId := strOf(img, "imageId")
+                imgName := strOf(img, "name") != "" ? strOf(img, "name") : strOf(img, "description")
+                if imgId != "" { amiNameByImageId.put(imgId, imgName) }
+            }
+            start = start + 1000
+        }
+    }
+
+    // Cross-reference security groups so we can flag whether SSH (TCP/22) is reachable.
+    sshCidrsByGroupId := dict<Json>()
+    sgRes := describeEc2Items(creds, http, "DescribeSecurityGroups", "securityGroupInfo", 1000)
+    if !sgRes.flag("ok") {
+        if sgRes.flag("incompleteList") { return sgRes }
+    } else {
+        for sg in sgRes.rows("items") {
+            gid := strOf(sg, "groupId")
+            if gid == "" { continue }
+            var cidrs: Json[] = []
+            for rule in xmlList(sg, "ipPermissions", "item") {
+                proto := strOf(rule, "ipProtocol")
+                fromPort := numOf(rule, "fromPort", -1)
+                toPort := numOf(rule, "toPort", -1)
+                allPorts := proto == "-1"
+                tcp22 := proto == "tcp" && fromPort <= 22 && toPort >= 22
+                if !allPorts && !tcp22 { continue }
+                for r in xmlList(rule, "ipRanges", "item") {
+                    cidr := strOf(r, "cidrIp")
+                    if cidr != "" { cidrs.push(jsonValue(cidr)) }
+                }
+                for r6 in xmlList(rule, "ipv6Ranges", "item") {
+                    cidr6 := strOf(r6, "cidrIpv6")
+                    if cidr6 != "" { cidrs.push(jsonValue(cidr6)) }
+                }
+            }
+            sshCidrsByGroupId.put(gid, jsonValue(cidrs))
+        }
+    }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for reservation in reservations {
+        for inst in xmlList(reservation, "instancesSet", "item") {
+            instanceId := strOf(inst, "instanceId")
+            state := strOf(inst.get("instanceState"), "name")
+            name := tagNameFromSet(inst)
+            publicIp := strOf(inst, "ipAddress")
+            privateIp := strOf(inst, "privateIpAddress")
+            publicDns := strOf(inst, "dnsName")
+
+            var sgIds: string[] = []
+            for g in xmlList(inst, "groupSet", "item") {
+                gid := strOf(g, "groupId")
+                if gid != "" { sgIds.push(gid) }
+            }
+
+            sshSeen := dict<bool>()
+            var sshCidrList: string[] = []
+            for sgId in sgIds {
+                for cidrJson in sshCidrsByGroupId.getOr(sgId, jsonValue([])).list() {
+                    c := cidrJson.asText()
+                    if c != "" && !sshSeen.has(c) {
+                        sshSeen.put(c, true)
+                        sshCidrList.push(c)
+                    }
+                }
+            }
+
+            var sshAccess = ""
+            if sshCidrList.length == 0 {
+                sshAccess = "⚠ Port 22 not exposed by any attached security group, so SSH will time out. Add an inbound rule for TCP/22."
+            } else if includes(sshCidrList, "0.0.0.0/0") || includes(sshCidrList, "::/0") {
+                sshAccess = ec2SshWorldOpen()
+            } else {
+                var head: string[] = []
+                var ci = 0
+                for ci < sshCidrList.length && ci < 4 {
+                    head.push(sshCidrList[ci])
+                    ci = ci + 1
+                }
+                extra := sshCidrList.length > 4 ? " (+" + (sshCidrList.length - 4) + " more)" : ""
+                sshAccess = "Port 22 open from " + join(head, ", ") + extra + "."
+            }
+
+            imageId := strOf(inst, "imageId")
+            launchTime := strOf(inst, "launchTime")
+            results.push(Json {
+                id: makeId(accountId, "ec2-instance", instanceId),
+                pluginId: "aws",
+                resourceTypeId: "ec2-instance",
+                accountId,
+                displayName: name != "" ? name : instanceId,
+                fields: Json {
+                    name,
+                    instanceId,
+                    region,
+                    instanceType: strOf(inst, "instanceType"),
+                    availabilityZone: strOf(inst.get("placement"), "availabilityZone"),
+                    state,
+                    imageId,
+                    vpcId: strOf(inst, "vpcId"),
+                    subnetId: strOf(inst, "subnetId"),
+                    securityGroupIds: join(sgIds, ", "),
+                    sshAccess,
+                    sshUsername: ec2SshUsernameFromImageName(amiNameByImageId.getOr(imageId, ""))
+                },
+                resolvedOutputs: Json { publicIp, privateIp, publicDns },
+                secretStates: [],
+                externalId: instanceId,
+                createdAt: launchTime != "" ? launchTime : nowTs,
+                updatedAt: nowTs
+            })
+        }
+    }
+    return listOk(results)
+}
+
+export func listEBSVolumes(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    volRes := describeEc2Items(creds, http, "DescribeVolumes", "volumeSet", 500)
+    if !volRes.flag("ok") { return volRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for vol in volRes.rows("items") {
+        volumeId := strOf(vol, "volumeId")
+        attachments := xmlList(vol, "attachmentSet", "item")
+        attachedTo := attachments.length > 0 ? strOf(attachments[0], "instanceId") : ""
+        name := tagNameFromSet(vol)
+        createTime := strOf(vol, "createTime")
+
+        results.push(Json {
+            id: makeId(accountId, "ebs-volume", volumeId),
+            pluginId: "aws",
+            resourceTypeId: "ebs-volume",
+            accountId,
+            displayName: name != "" ? name : volumeId,
+            fields: Json {
+                volumeId,
+                region,
+                availabilityZone: strOf(vol, "availabilityZone"),
+                sizeGb: numOf(vol, "size", 0),
+                volumeType: strOf(vol, "volumeType"),
+                state: strOf(vol, "status"),
+                encrypted: boolOf(vol, "encrypted"),
+                attachedTo
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: volumeId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listVPCs(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    vpcRes := describeEc2Items(creds, http, "DescribeVpcs", "vpcSet", 1000)
+    if !vpcRes.flag("ok") { return vpcRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for vpc in vpcRes.rows("items") {
+        vpcId := strOf(vpc, "vpcId")
+        name := tagNameFromSet(vpc)
+
+        results.push(Json {
+            id: makeId(accountId, "vpc", vpcId),
+            pluginId: "aws",
+            resourceTypeId: "vpc",
+            accountId,
+            displayName: name != "" ? name : vpcId,
+            fields: Json {
+                vpcId,
+                name,
+                region,
+                cidrBlock: strOf(vpc, "cidrBlock"),
+                state: strOf(vpc, "state"),
+                isDefault: boolOf(vpc, "isDefault"),
+                tenancy: strOf(vpc, "instanceTenancy")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: vpcId,
+            createdAt: nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listEKSClusters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("/clusters", (nextToken: string) => {
+        path := "/clusters" + queryString(Json { maxResults: "100", nextToken })
+        res := jsonGetCall(creds, http, "eks", path)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("clusters")),
+            next: strOf(data, "nextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    clusterNames := listRes.rows("items")
+    nowTs := nowIso()
+    var results: Json[] = []
+    var refusals = 0
+    var lastRefusal = Json {}
+
+    for nameJson in clusterNames {
+        name := nameJson.asText()
+        detailRes := jsonGetCall(creds, http, "eks", "/clusters/" + encodeUrlComponent(name))
+        if !detailRes.flag("ok") {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            if classifyAwsFailure(detailRes) == "refused" {
+                refusals = refusals + 1
+                lastRefusal = detailRes
+            }
+            continue
+        }
+
+        c := detailRes.get("data").get("cluster")
+        endpoint := strOf(c, "endpoint")
+        caData := strOf(c.get("certificateAuthority"), "data")
+        vpcConfig := c.get("resourcesVpcConfig")
+
+        var nodeGroupCount = 0
+        var totalNodeCount = 0
+        var maxNodeCount = 0
+        var instanceTypesList: string[] = []
+        instTypeSeen := dict<bool>()
+        var diskSizeGb = 0
+
+        ngListRes := collectPages("/clusters/" + name + "/node-groups", (nextToken: string) => {
+            path := "/clusters/" + encodeUrlComponent(name) + "/node-groups" + queryString(Json { maxResults: "100", nextToken })
+            res := jsonGetCall(creds, http, "eks", path)
+            if !res.flag("ok") { return res }
+            data := res.get("data")
+            return Json {
+                ok: true,
+                items: jsonValue(data.rows("nodegroups")),
+                next: strOf(data, "nextToken")
+            }
+        })
+        if !ngListRes.flag("ok") {
+            if !isRowUnreadable(ngListRes) { return ngListRes }
+        } else {
+            ngNames := ngListRes.rows("items")
+            nodeGroupCount = ngNames.length
+            for ngNameJson in ngNames {
+                ngName := ngNameJson.asText()
+                ngRes := jsonGetCall(
+                    creds,
+                    http,
+                    "eks",
+                    "/clusters/" + encodeUrlComponent(name) + "/node-groups/" + encodeUrlComponent(ngName)
+                )
+                if !ngRes.flag("ok") {
+                    if !isRowUnreadable(ngRes) { return ngRes }
+                    continue
+                }
+                ng := ngRes.get("data").get("nodegroup")
+                scaling := ng.get("scalingConfig")
+                totalNodeCount = totalNodeCount + numOf(scaling, "desiredSize", 0)
+                maxNodeCount = maxNodeCount + numOf(scaling, "maxSize", 0)
+                for itJson in ng.rows("instanceTypes") {
+                    it := itJson.asText()
+                    if it != "" && !instTypeSeen.has(it) {
+                        instTypeSeen.put(it, true)
+                        instanceTypesList.push(it)
+                    }
+                }
+                if diskSizeGb == 0 {
+                    diskSizeGb = numOf(ng, "diskSize", 0)
+                }
+            }
+        }
+
+        kubeconfig := buildEksKubeconfig(name, endpoint, caData, region, creds)
+        tierVal := strOf(c.get("controlPlaneScalingConfig"), "tier")
+        var fields = Json {
+            name,
+            region,
+            version: strOf(c, "version"),
+            status: strOf(c, "status"),
+            platformVersion: strOf(c, "platformVersion"),
+            supportType: strOf(c.get("upgradePolicy"), "supportType"),
+            roleArn: strOf(c, "roleArn"),
+            nodeGroupCount,
+            nodeCount: totalNodeCount,
+            controlPlaneTier: tierVal != "" ? tierVal : "standard",
+            instanceTypes: join(instanceTypesList, ", "),
+            diskSizeGb,
+            vpcId: strOf(vpcConfig, "vpcId"),
+            subnetIds: joinJsonIds(vpcConfig.rows("subnetIds")),
+            securityGroupIds: joinJsonIds(vpcConfig.rows("securityGroupIds")),
+            clusterSecurityGroupId: strOf(vpcConfig, "clusterSecurityGroupId")
+        }
+        if maxNodeCount > 0 {
+            fields = fields.set("maxNodeCount", jsonValue(maxNodeCount))
+        }
+
+        createdAtVal := strOf(c, "createdAt")
+        results.push(Json {
+            id: makeId(accountId, "eks-cluster", name),
+            pluginId: "aws",
+            resourceTypeId: "eks-cluster",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json {
+                endpoint,
+                certificateAuthority: caData,
+                kubeconfig
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: createdAtVal != "" ? createdAtVal : nowTs,
+            updatedAt: nowTs
+        })
+    }
+
+    if clusterNames.length > 0 && refusals == clusterNames.length {
+        if !reportTypeUnread(lastRefusal) { return lastRefusal }
+        return listOk([])
+    }
+    return listOk(results)
+}
+
+export func listRDSInstances(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("DescribeDBInstances", (marker: string) => {
+        params := withTokenParam(Json { MaxRecords: "100" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "rds", "DescribeDBInstances", "2014-10-31", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeDBInstancesResult")
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(result, "DBInstances", "DBInstance")),
+            next: strOf(result, "Marker")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for db in listRes.rows("items") {
+        dbId := strOf(db, "DBInstanceIdentifier")
+        endpoint := db.get("Endpoint")
+        engine := strOf(db, "Engine")
+        host := strOf(endpoint, "Address")
+        port := strOf(endpoint, "Port")
+        masterUsername := strOf(db, "MasterUsername")
+        subnetGroup := db.get("DBSubnetGroup")
+        var subnetIdList: string[] = []
+        for s in xmlList(subnetGroup, "Subnets", "Subnet") {
+            subnetIdList.push(strOf(s, "SubnetIdentifier"))
+        }
+        instanceClass := strOf(db, "DBInstanceClass")
+        createTime := strOf(db, "InstanceCreateTime")
+
+        var fields = Json {
+            dbInstanceId: dbId,
+            region,
+            engine,
+            engineVersion: strOf(db, "EngineVersion"),
+            instanceClass,
+            vcpus: rdsInstanceClassVcpus(instanceClass),
+            engineLifecycleSupport: strOf(db, "EngineLifecycleSupport"),
+            status: strOf(db, "DBInstanceStatus"),
+            allocatedStorage: numOf(db, "AllocatedStorage", 0),
+            availabilityZone: strOf(db, "AvailabilityZone"),
+            multiAZ: boolOf(db, "MultiAZ"),
+            vpcId: strOf(subnetGroup, "VpcId"),
+            subnetIds: joinIds(subnetIdList),
+            securityGroupIds: rdsSecurityGroupIds(db),
+            dbClusterIdentifier: strOf(db, "DBClusterIdentifier"),
+            createdTime: createTime
+        }
+        storageLimit := rdsStorageLimit(engine, db)
+        if storageLimit.get("storageLimitGb").exists() {
+            fields = fields.set("storageLimitGb", storageLimit.get("storageLimitGb"))
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "rds-instance", dbId),
+            pluginId: "aws",
+            resourceTypeId: "rds-instance",
+            accountId,
+            displayName: dbId,
+            fields,
+            resolvedOutputs: Json {
+                endpoint: host,
+                port,
+                masterUsername,
+                connectionString: host != "" ? buildRdsConnectionString(engine, masterUsername, host, port) : ""
+            },
+            secretStates: [],
+            externalId: dbId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listS3Buckets(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("ListBuckets", (continuationToken: string) => {
+        path := "/" + queryString(Json {
+            "max-buckets": "10000",
+            "continuation-token": continuationToken
+        })
+        res := xmlGetCall(creds, http, "s3", path)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(data, "Buckets", "Bucket")),
+            next: strOf(data, "ContinuationToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for b in listRes.rows("items") {
+        name := strOf(b, "Name")
+        creationDate := strOf(b, "CreationDate")
+
+        var bucketRegion = region
+        if b.get("BucketRegion").exists() {
+            bucketRegion = normalizeBucketRegion(b.text("BucketRegion"))
+        } else if b.get("LocationConstraint").exists() {
+            bucketRegion = normalizeBucketRegion(b.text("LocationConstraint"))
+        } else if name != "" {
+            locRes := xmlGetCall(creds, http, "s3", "/" + encodeUrlComponent(name) + "?location")
+            if locRes.flag("ok") {
+                locData := locRes.get("data")
+                hdrRegion := trim(strOf(locRes.get("headers"), "x-amz-bucket-region"))
+                if locData.get("LocationConstraint").exists() {
+                    bucketRegion = normalizeBucketRegion(locData.text("LocationConstraint"))
+                } else if hdrRegion != "" {
+                    bucketRegion = normalizeBucketRegion(hdrRegion)
+                }
+            }
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "s3-bucket", name),
+            pluginId: "aws",
+            resourceTypeId: "s3-bucket",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: bucketRegion,
+                creationDate
+            },
+            resolvedOutputs: Json {
+                bucketArn: "arn:aws:s3:::" + name,
+                endpoint: "https://" + name + ".s3." + bucketRegion + ".amazonaws.com"
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: creationDate != "" ? creationDate : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listLambdaFunctions(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("/2015-03-31/functions in " + region, (marker: string) => {
+        path := marker != "" ? "/2015-03-31/functions?MaxItems=50&Marker=" + encodeUrlComponent(marker) : "/2015-03-31/functions?MaxItems=50"
+        res := jsonGetCall(creds, http, "lambda", path)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("Functions")),
+            next: strOf(data, "NextMarker")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for fn in listRes.rows("items") {
+        name := strOf(fn, "FunctionName")
+        vpcConfig := fn.get("VpcConfig")
+        logging := fn.get("LoggingConfig")
+        snapStart := fn.get("SnapStart")
+        ephemeral := fn.get("EphemeralStorage")
+        capacityProvider := fn.get("CapacityProviderConfig").get("LambdaManagedInstancesCapacityProviderConfig")
+        architectures := fn.rows("Architectures")
+        arch := architectures.length > 0 && toStr(architectures[0]) != "" ? toStr(architectures[0]) : "x86_64"
+        packageType := strOf(fn, "PackageType")
+        logFormat := strOf(logging, "LogFormat")
+        logGroup := strOf(logging, "LogGroup")
+        snapStartApply := strOf(snapStart, "ApplyOn")
+        durableCfg := fn.get("DurableConfig")
+        durableExecution := durableCfg.exists() && durableCfg.present() && (durableCfg.kind() != "boolean" || durableCfg.asBool())
+        fnState := strOf(fn, "State")
+        if fnState == "" { fnState = strOf(fn, "LastUpdateStatus") }
+        if fnState == "" { fnState = "Active" }
+        lastModified := strOf(fn, "LastModified")
+
+        results.push(Json {
+            id: makeId(accountId, "lambda-function", name),
+            pluginId: "aws",
+            resourceTypeId: "lambda-function",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                runtime: strOf(fn, "Runtime"),
+                handler: strOf(fn, "Handler"),
+                architecture: arch,
+                packageType: packageType != "" ? packageType : "Zip",
+                codeSize: numOf(fn, "CodeSize", 0),
+                memorySize: numOf(fn, "MemorySize", 0),
+                timeout: numOf(fn, "Timeout", 0),
+                ephemeralStorageMb: numOf(ephemeral, "Size", 512),
+                logFormat: logFormat != "" ? logFormat : "Text",
+                applicationLogLevel: strOf(logging, "ApplicationLogLevel"),
+                systemLogLevel: strOf(logging, "SystemLogLevel"),
+                logGroup: logGroup != "" ? logGroup : "/aws/lambda/" + name,
+                snapStart: snapStartApply != "" ? snapStartApply : "None",
+                capacityProviderArn: strOf(capacityProvider, "CapacityProviderArn"),
+                durableExecution,
+                state: fnState,
+                lastModified,
+                roleArn: strOf(fn, "Role"),
+                vpcId: strOf(vpcConfig, "VpcId"),
+                subnetIds: joinJsonIds(vpcConfig.rows("SubnetIds")),
+                securityGroupIds: joinJsonIds(vpcConfig.rows("SecurityGroupIds"))
+            },
+            resolvedOutputs: Json {
+                functionArn: strOf(fn, "FunctionArn")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: lastModified != "" ? lastModified : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listECSServices(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    clusterRes := collectPages("ECS.ListClusters", (nextToken: string) => {
+        body := withTokenParam(Json { maxResults: 100 }, "nextToken", nextToken)
+        res := jsonCall(creds, http, "ecs", "AmazonEC2ContainerServiceV20141113.ListClusters", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("clusterArns")),
+            next: strOf(data, "nextToken")
+        }
+    })
+    if !clusterRes.flag("ok") { return clusterRes }
+
+    clusterArns := clusterRes.rows("items")
+    nowTs := nowIso()
+    var results: Json[] = []
+    var refusals = 0
+    var lastRefusal = Json {}
+
+    for clusterArnJson in clusterArns {
+        clusterArn := clusterArnJson.asText()
+        arnParts := split(clusterArn, "/")
+        clusterName := arnParts.length > 0 && arnParts[arnParts.length - 1] != "" ? arnParts[arnParts.length - 1] : clusterArn
+
+        svcArnRes := collectPages("ECS.ListServices", (nextToken: string) => {
+            body := withTokenParam(Json { cluster: clusterArn, maxResults: 100 }, "nextToken", nextToken)
+            res := jsonCall(creds, http, "ecs", "AmazonEC2ContainerServiceV20141113.ListServices", body)
+            if !res.flag("ok") { return res }
+            data := res.get("data")
+            return Json {
+                ok: true,
+                items: jsonValue(data.rows("serviceArns")),
+                next: strOf(data, "nextToken")
+            }
+        })
+        if !svcArnRes.flag("ok") {
+            if !isRowUnreadable(svcArnRes) { return svcArnRes }
+            if classifyAwsFailure(svcArnRes) == "refused" {
+                refusals = refusals + 1
+                lastRefusal = svcArnRes
+            }
+            continue
+        }
+
+        serviceArns := svcArnRes.rows("items")
+        if serviceArns.length == 0 { continue }
+
+        var services: Json[] = []
+        var clusterFailed = false
+        var i = 0
+        for i < serviceArns.length {
+            var batch: Json[] = []
+            var j = i
+            for j < serviceArns.length && j < i + 10 {
+                batch.push(serviceArns[j])
+                j = j + 1
+            }
+            descRes := jsonCall(
+                creds,
+                http,
+                "ecs",
+                "AmazonEC2ContainerServiceV20141113.DescribeServices",
+                Json { cluster: clusterArn, services: jsonValue(batch) }
+            )
+            if !descRes.flag("ok") {
+                if !isRowUnreadable(descRes) { return descRes }
+                if classifyAwsFailure(descRes) == "refused" {
+                    refusals = refusals + 1
+                    lastRefusal = descRes
+                }
+                clusterFailed = true
+                break
+            }
+            for svc in descRes.get("data").rows("services") {
+                services.push(svc)
+            }
+            i = i + 10
+        }
+        if clusterFailed { continue }
+
+        for svc in services {
+            serviceName := strOf(svc, "serviceName")
+            serviceArn := strOf(svc, "serviceArn")
+            tdParts := split(strOf(svc, "taskDefinition"), "/")
+            taskDef := tdParts.length > 0 ? tdParts[tdParts.length - 1] : ""
+            extId := clusterName + "/" + serviceName
+            createdAtVal := strOf(svc, "createdAt")
+
+            results.push(Json {
+                id: makeId(accountId, "ecs-service", extId),
+                pluginId: "aws",
+                resourceTypeId: "ecs-service",
+                accountId,
+                displayName: serviceName,
+                fields: Json {
+                    serviceName,
+                    clusterName,
+                    region,
+                    status: strOf(svc, "status"),
+                    launchType: strOf(svc, "launchType"),
+                    desiredCount: numOf(svc, "desiredCount", 0),
+                    runningCount: numOf(svc, "runningCount", 0),
+                    taskDefinition: taskDef
+                },
+                resolvedOutputs: Json { serviceArn },
+                secretStates: [],
+                externalId: extId,
+                createdAt: createdAtVal != "" ? createdAtVal : nowTs,
+                updatedAt: nowTs
+            })
+        }
+    }
+
+    if clusterArns.length > 0 && refusals == clusterArns.length {
+        if !reportTypeUnread(lastRefusal) { return lastRefusal }
+        return listOk([])
+    }
+    return listOk(results)
+}
+
+export func listDynamoDBTables(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("DynamoDB.ListTables", (startName: string) => {
+        body := withTokenParam(Json { Limit: 100 }, "ExclusiveStartTableName", startName)
+        res := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.ListTables", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("TableNames")),
+            next: strOf(data, "LastEvaluatedTableName")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    tableNames := listRes.rows("items")
+    nowTs := nowIso()
+    var results: Json[] = []
+    var refusals = 0
+    var lastRefusal = Json {}
+
+    for tableNameJson in tableNames {
+        tableName := tableNameJson.asText()
+        detailRes := jsonCall(
+            creds,
+            http,
+            "dynamodb",
+            "DynamoDB_20120810.DescribeTable",
+            Json { TableName: tableName }
+        )
+        if !detailRes.flag("ok") {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            if classifyAwsFailure(detailRes) == "refused" {
+                refusals = refusals + 1
+                lastRefusal = detailRes
+            }
+            continue
+        }
+
+        t := detailRes.get("data").get("Table")
+        keySchema := t.rows("KeySchema")
+        var partitionKey = ""
+        var sortKey = ""
+        for ks in keySchema {
+            kt := strOf(ks, "KeyType")
+            if kt == "HASH" && partitionKey == "" {
+                partitionKey = strOf(ks, "AttributeName")
+            } else if kt == "RANGE" && sortKey == "" {
+                sortKey = strOf(ks, "AttributeName")
+            }
+        }
+        billingVal := strOf(t.get("BillingModeSummary"), "BillingMode")
+        billingMode := billingVal != "" ? billingVal : "PROVISIONED"
+        throughput := t.get("ProvisionedThroughput")
+        indexesPayload := Json {
+            attributeDefinitions: jsonValue(t.rows("AttributeDefinitions")),
+            keySchema: jsonValue(keySchema),
+            globalSecondaryIndexes: jsonValue(t.rows("GlobalSecondaryIndexes")),
+            localSecondaryIndexes: jsonValue(t.rows("LocalSecondaryIndexes"))
+        }
+        createdTime := strOf(t, "CreationDateTime")
+
+        var fields = Json {
+            tableName,
+            region,
+            status: strOf(t, "TableStatus"),
+            itemCount: numOf(t, "ItemCount", 0),
+            sizeBytes: numOf(t, "TableSizeBytes", 0),
+            billingMode,
+            provisionedReadCapacityUnits: numOf(throughput, "ReadCapacityUnits", 0),
+            provisionedWriteCapacityUnits: numOf(throughput, "WriteCapacityUnits", 0),
+            createdTime,
+            partitionKey,
+            _indexesJson: indexesPayload.encode()
+        }
+        if sortKey != "" {
+            fields = fields.set("sortKey", jsonValue(sortKey))
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "dynamodb-table", tableName),
+            pluginId: "aws",
+            resourceTypeId: "dynamodb-table",
+            accountId,
+            displayName: tableName,
+            fields,
+            resolvedOutputs: Json {
+                tableArn: strOf(t, "TableArn")
+            },
+            secretStates: [],
+            externalId: tableName,
+            createdAt: createdTime != "" ? createdTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+
+    if tableNames.length > 0 && refusals == tableNames.length {
+        if !reportTypeUnread(lastRefusal) { return lastRefusal }
+        return listOk([])
+    }
+    return listOk(results)
+}
+
+export func listElastiCacheClusters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("DescribeCacheClusters", (marker: string) => {
+        params := withTokenParam(Json { ShowCacheNodeInfo: "true", MaxRecords: "100" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "elasticache", "DescribeCacheClusters", "2015-02-02", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeCacheClustersResult")
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(result, "CacheClusters", "CacheCluster")),
+            next: strOf(result, "Marker")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for c in listRes.rows("items") {
+        clusterId := strOf(c, "CacheClusterId")
+        nodes := xmlList(c, "CacheNodes", "CacheNode")
+        endpoint := nodes.length > 0 ? nodes[0].get("Endpoint") : Json {}
+        var sgIds: string[] = []
+        for g in xmlList(c, "SecurityGroups", "member") {
+            sgIds.push(strOf(g, "SecurityGroupId"))
+        }
+        engine := strOf(c, "Engine")
+        epAddr := strOf(endpoint, "Address")
+        epPort := strOf(endpoint, "Port")
+        scheme := engine == "valkey" ? "redis" : (engine != "" ? engine : "redis")
+        connStr := epAddr != "" ? scheme + "://" + epAddr + ":" + (epPort != "" ? epPort : "6379") : ""
+        createTime := strOf(c, "CacheClusterCreateTime")
+
+        results.push(Json {
+            id: makeId(accountId, "elasticache-cluster", clusterId),
+            pluginId: "aws",
+            resourceTypeId: "elasticache-cluster",
+            accountId,
+            displayName: clusterId,
+            fields: Json {
+                clusterId,
+                region,
+                engine,
+                engineVersion: strOf(c, "EngineVersion"),
+                nodeType: strOf(c, "CacheNodeType"),
+                numNodes: numOf(c, "NumCacheNodes", 0),
+                status: strOf(c, "CacheClusterStatus"),
+                availabilityZone: strOf(c, "PreferredAvailabilityZone"),
+                securityGroupIds: joinIds(sgIds),
+                replicationGroupId: strOf(c, "ReplicationGroupId"),
+                createdTime: createTime
+            },
+            resolvedOutputs: Json {
+                endpoint: epAddr,
+                port: epPort,
+                connectionString: connStr
+            },
+            secretStates: [],
+            externalId: clusterId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listSQSQueues(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("SQS.ListQueues", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 1000 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "sqs", "AmazonSQS.ListQueues", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("QueueUrls")),
+            next: strOf(data, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    queueUrls := listRes.rows("items")
+    nowTs := nowIso()
+    var results: Json[] = []
+    var refusals = 0
+    var lastRefusal = Json {}
+
+    for queueUrlJson in queueUrls {
+        queueUrl := queueUrlJson.asText()
+        attrRes := jsonCall(
+            creds,
+            http,
+            "sqs",
+            "AmazonSQS.GetQueueAttributes",
+            Json { QueueUrl: queueUrl, AttributeNames: ["All"] }
+        )
+        if !attrRes.flag("ok") {
+            if !isRowUnreadable(attrRes) { return attrRes }
+            if classifyAwsFailure(attrRes) == "refused" {
+                refusals = refusals + 1
+                lastRefusal = attrRes
+            }
+            continue
+        }
+
+        a := attrRes.get("data").get("Attributes")
+        urlParts := split(queueUrl, "/")
+        queueName := urlParts.length > 0 && urlParts[urlParts.length - 1] != "" ? urlParts[urlParts.length - 1] : queueUrl
+        createdSec := numOf(a, "CreatedTimestamp", 0)
+        createdAtVal := strOf(a, "CreatedTimestamp") != "" && createdSec > 0 ? isoFromMillis(createdSec * 1000) : nowTs
+
+        results.push(Json {
+            id: makeId(accountId, "sqs-queue", queueName),
+            pluginId: "aws",
+            resourceTypeId: "sqs-queue",
+            accountId,
+            displayName: queueName,
+            fields: Json {
+                queueName,
+                queueUrl,
+                region,
+                approximateMessages: numOf(a, "ApproximateNumberOfMessages", 0),
+                approximateMessagesDelayed: numOf(a, "ApproximateNumberOfMessagesDelayed", 0),
+                approximateMessagesNotVisible: numOf(a, "ApproximateNumberOfMessagesNotVisible", 0),
+                isFifo: endsWith(queueName, ".fifo")
+            },
+            resolvedOutputs: Json {
+                queueArn: strOf(a, "QueueArn")
+            },
+            secretStates: [],
+            externalId: queueName,
+            createdAt: createdAtVal,
+            updatedAt: nowTs
+        })
+    }
+
+    if queueUrls.length > 0 && refusals == queueUrls.length {
+        if !reportTypeUnread(lastRefusal) { return lastRefusal }
+        return listOk([])
+    }
+    return listOk(results)
+}
+
+export func listSNSTopics(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("SNS.ListTopics", (nextToken: string) => {
+        params := withTokenParam(Json {}, "NextToken", nextToken)
+        res := ec2QueryCall(creds, http, "sns", "ListTopics", "2010-03-31", params)
+        if !res.flag("ok") { return res }
+        listResult := res.get("data").get("ListTopicsResult")
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(listResult, "Topics", "member")),
+            next: strOf(listResult, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for topic in listRes.rows("items") {
+        topicArn := strOf(topic, "TopicArn")
+        arnParts := split(topicArn, ":")
+        topicName := arnParts.length > 0 && arnParts[arnParts.length - 1] != "" ? arnParts[arnParts.length - 1] : topicArn
+
+        var subscriptionCount = 0
+        attrRes := ec2QueryCall(creds, http, "sns", "GetTopicAttributes", "2010-03-31", Json { TopicArn: topicArn })
+        if !attrRes.flag("ok") {
+            if !isRowUnreadable(attrRes) { return attrRes }
+        } else {
+            attrResult := attrRes.get("data").get("GetTopicAttributesResult")
+            for entry in xmlList(attrResult, "Attributes", "entry") {
+                if strOf(entry, "key") == "SubscriptionsConfirmed" {
+                    subscriptionCount = numOf(entry, "value", 0)
+                }
+            }
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "sns-topic", topicName),
+            pluginId: "aws",
+            resourceTypeId: "sns-topic",
+            accountId,
+            displayName: topicName,
+            fields: Json {
+                topicName,
+                topicArn,
+                region,
+                subscriptionCount,
+                isFifo: endsWith(topicName, ".fifo")
+            },
+            resolvedOutputs: Json { topicArn },
+            secretStates: [],
+            externalId: topicName,
+            createdAt: nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listECRRepositories(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("ECR.DescribeRepositories", (nextToken: string) => {
+        body := withTokenParam(Json { maxResults: 1000 }, "nextToken", nextToken)
+        res := jsonCall(creds, http, "ecr", "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("repositories")),
+            next: strOf(data, "nextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for repo in listRes.rows("items") {
+        name := strOf(repo, "repositoryName")
+        repositoryUri := strOf(repo, "repositoryUri")
+        uriParts := split(repositoryUri, "/")
+        serverUrl := uriParts.length > 0 ? uriParts[0] : ""
+        encType := strOf(repo.get("encryptionConfiguration"), "encryptionType")
+        createdAtVal := strOf(repo, "createdAt")
+
+        results.push(Json {
+            id: makeId(accountId, "ecr-repository", name),
+            pluginId: "aws",
+            resourceTypeId: "ecr-repository",
+            accountId,
+            displayName: name,
+            fields: Json {
+                repositoryName: name,
+                region,
+                registryId: strOf(repo, "registryId"),
+                imageCount: 0,
+                imageScanOnPush: boolOf(repo.get("imageScanningConfiguration"), "scanOnPush"),
+                encryptionType: encType != "" ? encType : "AES256"
+            },
+            resolvedOutputs: Json {
+                repositoryUri,
+                repositoryArn: strOf(repo, "repositoryArn"),
+                serverUrl
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: createdAtVal != "" ? createdAtVal : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listSecretsManagerSecrets(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("SecretsManager.ListSecrets", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 100 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "secretsmanager", "secretsmanager.ListSecrets", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("SecretList")),
+            next: strOf(data, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for s in listRes.rows("items") {
+        name := strOf(s, "Name")
+        createdDate := strOf(s, "CreatedDate")
+
+        results.push(Json {
+            id: makeId(accountId, "secrets-manager-secret", name),
+            pluginId: "aws",
+            resourceTypeId: "secrets-manager-secret",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                description: strOf(s, "Description"),
+                lastAccessedDate: strOf(s, "LastAccessedDate"),
+                lastChangedDate: strOf(s, "LastChangedDate"),
+                lastRotatedDate: strOf(s, "LastRotatedDate"),
+                createdDate,
+                rotationEnabled: boolOf(s, "RotationEnabled")
+            },
+            resolvedOutputs: Json {
+                secretArn: strOf(s, "ARN")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: createdDate != "" ? createdDate : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listCloudFrontDistributions(creds: Json, http: HttpHostServices, accountId: string) Json {
+    listRes := collectPages("/2020-05-31/distribution", (marker: string) => {
+        path := "/2020-05-31/distribution" + queryString(Json { MaxItems: "100", Marker: marker })
+        res := xmlGetCall(creds, http, "cloudfront", path)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        nextMarker := strOf(data, "IsTruncated") == "true" ? strOf(data, "NextMarker") : ""
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(data, "Items", "DistributionSummary")),
+            next: nextMarker
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for dist in listRes.rows("items") {
+        distId := strOf(dist, "Id")
+        origins := xmlList(dist.get("Origins"), "Items", "Origin")
+        var originDomains: string[] = []
+        var originBucketNames: string[] = []
+        for origin in origins {
+            domain := strOf(origin, "DomainName")
+            originDomains.push(domain)
+            if endsWith(domain, ".amazonaws.com") {
+                markerIdx := indexOf(domain, ".s3")
+                if markerIdx > 0 {
+                    originBucketNames.push(substring(domain, 0, markerIdx))
+                }
+            }
+        }
+        var aliases: string[] = []
+        for cname in xmlList(dist.get("Aliases"), "Items", "CNAME") {
+            aliases.push(toStr(cname))
+        }
+        minimumProtocolVersion := strOf(dist.get("ViewerCertificate"), "MinimumProtocolVersion")
+        comment := strOf(dist, "Comment")
+        lastModified := strOf(dist, "LastModifiedTime")
+
+        results.push(Json {
+            id: makeId(accountId, "cloudfront-distribution", distId),
+            pluginId: "aws",
+            resourceTypeId: "cloudfront-distribution",
+            accountId,
+            displayName: comment != "" ? comment : distId,
+            fields: Json {
+                distributionId: distId,
+                domainName: strOf(dist, "DomainName"),
+                status: strOf(dist, "Status"),
+                enabled: boolOf(dist, "Enabled"),
+                comment,
+                priceClass: strOf(dist, "PriceClass"),
+                httpVersion: strOf(dist, "HttpVersion"),
+                originDomains: joinIds(originDomains),
+                originBucketNames: joinIds(originBucketNames),
+                aliases: joinIds(aliases),
+                minimumProtocolVersion
+            },
+            resolvedOutputs: Json {
+                distributionArn: strOf(dist, "ARN")
+            },
+            secretStates: [],
+            externalId: distId,
+            createdAt: lastModified != "" ? lastModified : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listIAMUsers(creds: Json, http: HttpHostServices, accountId: string) Json {
+    listRes := collectPages("IAM.ListUsers", (marker: string) => {
+        params := withTokenParam(Json { MaxItems: "1000" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "iam", "ListUsers", "2010-05-08", params)
+        if !res.flag("ok") { return res }
+        listResult := res.get("data").get("ListUsersResult")
+        nextMarker := strOf(listResult, "IsTruncated") == "true" ? strOf(listResult, "Marker") : ""
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(listResult, "Users", "member")),
+            next: nextMarker
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for u in listRes.rows("items") {
+        userName := strOf(u, "UserName")
+        pathVal := strOf(u, "Path")
+        createDate := strOf(u, "CreateDate")
+
+        results.push(Json {
+            id: makeId(accountId, "iam-user", userName),
+            pluginId: "aws",
+            resourceTypeId: "iam-user",
+            accountId,
+            displayName: userName,
+            fields: Json {
+                userName,
+                userId: strOf(u, "UserId"),
+                path: pathVal != "" ? pathVal : "/",
+                createDate,
+                passwordLastUsed: strOf(u, "PasswordLastUsed")
+            },
+            resolvedOutputs: Json {
+                userArn: strOf(u, "Arn")
+            },
+            secretStates: [],
+            externalId: userName,
+            createdAt: createDate != "" ? createDate : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}

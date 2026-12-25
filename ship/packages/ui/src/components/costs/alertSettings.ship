@@ -1,0 +1,202 @@
+import { split, trim, len, endsWith } from "std/str"
+import { sorted, includes } from "std/collections"
+import { dateDaysAgo, isoMillis } from "std/time"
+import { finite, round, parseNumber } from "std/math"
+import { validDay } from "../dates"
+import { alertToolPath } from "./alerts"
+import { saveRecord } from "./feeds"
+
+export func tuningDraft(settings: Json) Json {
+    var draft = settings.dropKey("smsConfigured")
+    for key in settings.keys() {
+        if endsWith(key,"Cents") { draft = draft.set(key,"" + settings.num(key)/100) }
+    }
+    return draft
+}
+
+export func tuningInput(mode: string, draft: Json, horizonText: string) Json {
+    efficiency := mode == "Tune alerts"
+    limits := efficiency ? Json {
+        commitmentIdleThresholdPercent: [1,99], commitmentIdleWindowDays: [7,90], commitmentIdleMinMeasuredDays: [3,90],
+        commitmentIdleMinWasteCents: [100,100000000], unitCostThresholdPercent: [1,1000], unitCostWindowDays: [7,90],
+        unitCostMinReportedDays: [5,90], unitCostMinSpendCents: [100,100000000] } :
+        Json { sigmas: [1,10], minDeltaCents: [100,10000000], newSourceMinCents: [100,10000000] }
+    var body = draft.dropKey("smsConfigured")
+    for key in limits.keys() {
+        raw := trim(draft.text(key))
+        number := parseNumber(raw)
+        cents := endsWith(key,"Cents")
+        amount := cents ? round(number*100) : number
+        low := parseNumber(limits.get(key).at(0).asText())
+        high := parseNumber(limits.get(key).at(1).asText())
+        if raw == "" || !finite(amount) || amount < low || amount > high || (key != "sigmas" && round(amount) != amount) {
+            return Json { error: cents ? "Use a dollar amount between " + low/100 + " and " + high/100 + "." :
+                "Check the thresholds. This value must be between " + low + " and " + high + "." }
+        }
+        body = body.set(key,amount)
+    }
+    if efficiency {
+        var horizons: number[] = []
+        for part in split(horizonText,",") {
+            if trim(part) == "" { continue }
+            days := parseNumber(trim(part))
+            if !finite(days) || days < 1 || days > 730 || round(days) != days { return Json { error: "Each horizon must be between 1 and 730 days." } }
+            if !includes(horizons,days) { horizons.push(days) }
+        }
+        if horizons.length == 0 || horizons.length > 6 { return Json { error: "Give between one and six expiry horizons." } }
+        body = body.set("commitmentExpiryHorizonDays",sorted(horizons,(a: number,b: number) => b-a))
+        if body.num("commitmentIdleMinMeasuredDays") > body.num("commitmentIdleWindowDays") {
+            return Json { error: "Minimum measured days cannot exceed the utilization window." }
+        }
+        if body.num("unitCostMinReportedDays") > body.num("unitCostWindowDays") {
+            return Json { error: "Minimum reported days cannot exceed the unit cost window." }
+        }
+    }
+    return Json { method: "PUT", path: alertToolPath(mode), body }
+}
+
+export func suppressionScopes() Json {
+    return Json { provider: "Provider", service: "Service", account: "Account", tag: "Tag", cost_centre: "Cost centre" }
+}
+
+export func recurrences() Json {
+    return Json { one_off: "One-off", weekly: "Weekly", monthly: "Monthly", seasonal: "Seasonal" }
+}
+
+export func reasons() Json {
+    return Json { planned_launch: "Planned launch", migration: "Migration", seasonal: "Seasonal", pricing_change: "Pricing change", data_issue: "Data issue", other: "Other" }
+}
+
+export func suppressionDraft(original: Json) Json {
+    if original.text("id") != "" { return original }
+    today := dateDaysAgo(0)
+    return Json { scope: "service", scopeKey: "", recurrence: "one_off", anchorDay: today, startsOn: today, expiresOn: dateDaysAgo(-7) }
+}
+
+export func suppressionInput(draft: Json) Json {
+    scope := draft.text("scope")
+    scopeKey := trim(draft.text("scopeKey"))
+    recurrence := draft.text("recurrence")
+    tag := trim(draft.text("tagKey"))
+    start := draft.text("startsOn")
+    expiry := draft.text("expiresOn")
+    anchor := draft.text("anchorDay")
+    if suppressionScopes().text(scope) == "" || scopeKey == "" || len(scopeKey) > 256 { return Json { error: "Choose what the suppression covers." } }
+    if scope == "tag" && tag == "" { return Json { error: "A tag suppression needs a tag key." } }
+    if recurrences().text(recurrence) == "" { return Json { error: "Choose how the suppression repeats." } }
+    if !validDay(start) || !validDay(expiry) || !validDay(anchor) { return Json { error: "Choose valid anchor, start and expiry dates." } }
+    days := (isoMillis(expiry)-isoMillis(start))/86400000
+    if days < 0 || days > 1096 { return Json { error: "The expiry must be on or after the start and at most three years later." } }
+    note := trim(draft.text("note"))
+    if len(note) > 500 { return Json { error: "Use up to 500 characters for the note." } }
+    var body = Json { scope, scopeKey, recurrence, anchorDay: anchor, startsOn: start, expiresOn: expiry, reason: null, note: null }
+    if scope == "tag" { body = body.set("tagKey",tag) }
+    if note != "" { body = body.set("note",note) }
+    if draft.text("reason") != "" { body = body.set("reason",draft.text("reason")) }
+    return saveRecord("/costs/anomaly-suppressions",draft.text("id"),body)
+}
+
+[cfg(test)]
+mod tests {
+    import { padStart } from "std/str"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func tuning_converts_dollars_exactly_and_rejects_inconsistent_windows() {
+        emailRecipients := Json { userIds: ["one"], addresses: [] }
+        initial := Json {
+            sigmas: 3,
+            minDeltaCents: 1000,
+            newSourceMinCents: 2500,
+            smsAlerts: "off",
+            feedbackTuning: true,
+            emailRecipients,
+        }
+        draft := tuningDraft(initial.set("smsConfigured", true))
+        assertEq(draft.text("minDeltaCents"), "10")
+        assert(!draft.get("smsConfigured").exists())
+
+        result := tuningInput("Tune detection", draft.set("minDeltaCents", "17.25"), "")
+        assertEq(result.text("method"), "PUT")
+        assertEq(result.text("path"), "/costs/anomaly-settings")
+        body := result.get("body")
+        assertEq(body.num("sigmas"), 3)
+        assertEq(body.num("minDeltaCents"), 1725)
+        assertEq(body.num("newSourceMinCents"), 2500)
+        assertEq(body.text("smsAlerts"), "off")
+        assertEq(body.flag("feedbackTuning"), true)
+        assertJsonEq(body.get("emailRecipients"), emailRecipients)
+        assert(!body.get("smsConfigured").exists())
+
+        for bad in [
+            Json { minDeltaCents: "0.8" },
+            Json { sigmas: 0 },
+            Json { sigmas: 11 },
+            Json { newSourceMinCents: "100001" },
+        ] {
+            assert(tuningInput("Tune detection", draft.merge(bad), "").text("error") != "")
+        }
+
+        defaults := Json {
+            commitmentExpiryEnabled: true,
+            commitmentExpiryHorizonDays: [60, 30, 7],
+            commitmentExpiryAlertOnExpired: true,
+            commitmentIdleEnabled: true,
+            commitmentIdleThresholdPercent: 70,
+            commitmentIdleWindowDays: 30,
+            commitmentIdleMinMeasuredDays: 14,
+            commitmentIdleMinWasteCents: 5000,
+            unitCostRegressionEnabled: true,
+            unitCostThresholdPercent: 20,
+            unitCostWindowDays: 14,
+            unitCostMinReportedDays: 10,
+            unitCostMinSpendCents: 10000,
+        }
+        settings := tuningDraft(defaults)
+        eff := tuningInput("Tune alerts", settings, "30,7,60,30")
+        assertEq(eff.text("method"), "PUT")
+        assertEq(eff.text("path"), "/costs/efficiency-alert-settings")
+        effBody := eff.get("body")
+        assertEq(effBody.num("commitmentIdleMinWasteCents"), 5000)
+        assertEq(effBody.num("unitCostMinSpendCents"), 10000)
+        assertEq(effBody.rows("commitmentExpiryHorizonDays").length, 3)
+        assertEq(effBody.rows("commitmentExpiryHorizonDays")[0].asNum(), 60)
+        assertEq(effBody.rows("commitmentExpiryHorizonDays")[1].asNum(), 30)
+        assertEq(effBody.rows("commitmentExpiryHorizonDays")[2].asNum(), 7)
+
+        for horizons in ["", "1,2,3,4,5,6,7", "20,731", "25,-1"] {
+            assert(tuningInput("Tune alerts", settings, horizons).text("error") != "")
+        }
+        assert(tuningInput("Tune alerts", settings.set("unitCostMinReportedDays", 20), "30").text("error") != "")
+        assert(tuningInput("Tune alerts", settings.set("commitmentIdleMinMeasuredDays", 34), "30").text("error") != "")
+    }
+
+    [test]
+    func suppression_dates_required_tag_keys_and_reason_fields_validate_cleanly() {
+        original := suppressionDraft(Json {}).set("scope", "tag").set("scopeKey", "QA")
+        assert(suppressionInput(original).text("error") != "")
+
+        draft := original.set("tagKey", "environment").set("reason", "migration").set("note", " Cutover ")
+        submit := suppressionInput(draft)
+        assertEq(submit.text("error"), "")
+        assertEq(submit.text("path"), "/costs/anomaly-suppressions")
+        assertEq(submit.text("method"), "POST")
+        assertEq(submit.get("body").text("note"), "Cutover")
+        assertEq(submit.get("body").text("tagKey"), "environment")
+        assertEq(submit.get("body").text("reason"), "migration")
+
+        edited := suppressionInput(draft.set("id", "s/1").set("scope", "provider"))
+        assertEq(edited.text("path"), "/costs/anomaly-suppressions/s%2F1")
+        assertEq(edited.text("method"), "PUT")
+        assert(!edited.get("body").get("tagKey").exists())
+
+        for changed in [
+            Json { startsOn: "2026-02-29" },
+            Json { startsOn: "2024-01-01", expiresOn: "2028-01-01" },
+            Json { note: padStart("", 501, "x") },
+            Json { scopeKey: "" },
+        ] {
+            assert(suppressionInput(draft.merge(changed)).text("error") != "")
+        }
+    }
+}

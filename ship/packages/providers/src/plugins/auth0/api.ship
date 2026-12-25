@@ -1,0 +1,514 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, len, substring, indexOf, startsWith, toLower } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { findMatches } from "std/regex"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+func maxPagesDefault() number { return 500 }
+
+export func normalizeDomain(raw: string) Json {
+    var host = trim(raw)
+    if startsWith(toLower(host), "https://") {
+        host = substring(host, 8, len(host))
+    } else if startsWith(toLower(host), "http://") {
+        host = substring(host, 7, len(host))
+    }
+    slash := indexOf(host, "/")
+    if slash >= 0 {
+        host = substring(host, 0, slash)
+    }
+    host = toLower(host)
+    if host == "" {
+        return Json { "ok": false, "error": "Auth0 plugin: missing domain credential" }
+    }
+    return Json { "ok": true, domain: host }
+}
+
+export func readCredentials(credentials: Json) Json {
+    clientId := trim(credentials.text("clientId"))
+    clientSecret := trim(credentials.text("clientSecret"))
+    if clientId == "" {
+        return Json { "ok": false, "error": "Auth0 plugin: missing clientId credential" }
+    }
+    if clientSecret == "" {
+        return Json { "ok": false, "error": "Auth0 plugin: missing clientSecret credential" }
+    }
+    domRes := normalizeDomain(credentials.text("domain"))
+    if !domRes.flag("ok") {
+        return domRes
+    }
+    return Json {
+        "ok": true,
+        creds: Json {
+            domain: domRes.text("domain"),
+            clientId,
+            clientSecret,
+            caCert: credentials.text("caCert")
+        }
+    }
+}
+
+export func regionOfDomain(domain: string) string {
+    matches := findMatches("^[^.]+\\.(?:([a-z]{2})\\.)?auth0\\.com$", "", domain).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length > 1 && parts[1].kind() == "string" && parts[1].asText() != "" {
+        return parts[1].asText()
+    }
+    return "us"
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+export func formatApiError(status: number, path: string, body: string) string {
+    var detail = len(body) > 500 ? substring(body, 0, 500) : body
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        msgVal := parsed.get("message")
+        descVal := parsed.get("error_description")
+        errVal := parsed.get("error")
+        codeVal := parsed.get("errorCode")
+        message := msgVal.kind() == "string" ? msgVal.asText() : (descVal.kind() == "string" ? descVal.asText() : "")
+        errText := errVal.kind() == "string" ? errVal.asText() : ""
+        code := codeVal.kind() == "string" && codeVal.asText() != "" ? " (" + codeVal.asText() + ")" : ""
+        if message != "" || errText != "" {
+            var parts: string[] = []
+            if errText != "" { parts.push(errText) }
+            if message != "" { parts.push(message) }
+            detail = join(parts, ": ") + code
+        }
+    }
+    return "Auth0 API error " + status + " for " + path + ": " + detail
+}
+
+// Low-level request sending via host HTTP service or std/host fetchOnce.
+// Returns Json { ok, status, headers, body, bodyBase64, error }
+export func sendRaw(req: Json, httpService: HttpHostServices, caCert: string) Json {
+    url := req.text("url")
+    method := req.text("method") != "" ? req.text("method") : "GET"
+    headers := req.get("headers").kind() == "object" ? req.get("headers") : Json {}
+    hasBody := req.get("body").kind() == "string"
+    bodyText := hasBody ? req.text("body") : ""
+
+    if httpService.request != null {
+        var httpReq = Json { url, method, headers }
+        if hasBody { httpReq = httpReq.set("body", jsonValue(bodyText)) }
+        if req.flag("binary") { httpReq = httpReq.set("responseEncoding", jsonValue("binary")) }
+        if caCert != "" { httpReq = httpReq.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(httpReq)
+        if !res.present() {
+            return Json { "ok": false, status: 0, headers: Json {}, body: "", "error": "Auth0 HTTP request failed" }
+        }
+        return Json {
+            "ok": true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            body: res.text("body"),
+            bodyBase64: res.text("bodyBase64")
+        }
+    }
+
+    if caCert != "" {
+        return Json {
+            "ok": false,
+            status: 0,
+            headers: Json {},
+            body: "",
+            "error": "Auth0 plugin: a custom CA certificate needs the host HTTP service, which is not available here"
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 33554432, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            "ok": false,
+            status: 0,
+            headers: Json {},
+            body: "",
+            "error": "Auth0 network error for " + url
+        }
+    }
+    rawB64 := res.text("bodyBase64")
+    decoded := fromBase64(rawB64)
+    textBody := decoded.present() ? decoded.text() : ""
+    return Json {
+        "ok": true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        body: textBody,
+        bodyBase64: rawB64
+    }
+}
+
+export func createTokenState() Json {
+    return Json {
+        token: "",
+        expiresAt: 0,
+        rateLimit: null
+    }
+}
+
+export func fetchAccessToken(creds: Json, httpService: HttpHostServices, state: Json, force: bool) Json {
+    if !force && state.text("token") != "" && state.num("expiresAt") - 60000 > now() {
+        return Json { "ok": true, token: state.text("token"), state }
+    }
+    domain := creds.text("domain")
+    reqBody := Json {
+        grant_type: "client_credentials",
+        client_id: creds.text("clientId"),
+        client_secret: creds.text("clientSecret"),
+        audience: "https://" + domain + "/api/v2/"
+    }.encode()
+    res := sendRaw(Json {
+        url: "https://" + domain + "/oauth/token",
+        method: "POST",
+        headers: Json {
+            "Content-Type": "application/json",
+            Accept: "application/json"
+        },
+        body: reqBody
+    }, httpService, creds.text("caCert"))
+    if !res.flag("ok") {
+        return Json { "ok": false, status: res.num("status"), "error": res.text("error"), state }
+    }
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status < 200 || status >= 300 {
+        return Json {
+            "ok": false,
+            status,
+            "error": formatApiError(status, "/oauth/token", rawBody),
+            state
+        }
+    }
+    parsed := readJson(rawBody)
+    token := parsed.text("access_token")
+    if token == "" {
+        return Json {
+            "ok": false,
+            status: 502,
+            "error": "Auth0 plugin: no access token returned",
+            state
+        }
+    }
+    expiresIn := parsed.get("expires_in").kind() == "number" ? parsed.num("expires_in") : 86400
+    nextState := state
+        .set("token", jsonValue(token))
+        .set("expiresAt", jsonValue(now() + expiresIn * 1000))
+    return Json { "ok": true, token, state: nextState }
+}
+
+func updateRateLimit(state: Json, headers: Json) Json {
+    limStr := headers.text("x-ratelimit-limit")
+    remStr := headers.text("x-ratelimit-remaining")
+    if limStr == "" || remStr == "" { return state }
+    limit := parseNumber(limStr)
+    remaining := parseNumber(remStr)
+    if !finite(limit) || !finite(remaining) || limit <= 0 { return state }
+    resetStr := headers.text("x-ratelimit-reset")
+    resetVal := resetStr != "" ? parseNumber(resetStr) : 0
+    resetAt := resetStr != "" && finite(resetVal) ? resetVal * 1000 : now()
+    return state.set("rateLimit", Json { limit, remaining, resetAt })
+}
+
+// Perform one authenticated Auth0 Management API v2 request (with 401 refresh retry).
+// Returns Json { ok, status, headers, body, state, error }
+export func auth0ApiRequest(
+    creds: Json,
+    httpService: HttpHostServices,
+    state: Json,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    url := "https://" + creds.text("domain") + "/api/v2" + fullPath
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+
+    tokRes := fetchAccessToken(creds, httpService, state, false)
+    if !tokRes.flag("ok") {
+        return Json {
+            "ok": false,
+            status: tokRes.num("status"),
+            headers: Json {},
+            body: null,
+            state: tokRes.get("state"),
+            "error": tokRes.text("error")
+        }
+    }
+    var curState = tokRes.get("state")
+    var reqHeaders = Json {
+        Authorization: "Bearer " + tokRes.text("token"),
+        Accept: "application/json"
+    }
+    if hasBody {
+        reqHeaders = reqHeaders.set("Content-Type", jsonValue("application/json"))
+    }
+    var rawReq = Json { url, method, headers: reqHeaders }
+    if hasBody { rawReq = rawReq.set("body", jsonValue(encodedBody)) }
+
+    var res = sendRaw(rawReq, httpService, creds.text("caCert"))
+    if !res.flag("ok") {
+        return Json {
+            "ok": false,
+            status: res.num("status"),
+            headers: Json {},
+            body: null,
+            state: curState,
+            "error": res.text("error")
+        }
+    }
+    curState = updateRateLimit(curState, res.get("headers"))
+
+    if res.num("status") == 401 {
+        cleared := curState.set("token", jsonValue("")).set("expiresAt", jsonValue(0))
+        retryTok := fetchAccessToken(creds, httpService, cleared, true)
+        if !retryTok.flag("ok") {
+            return Json {
+                "ok": false,
+                status: retryTok.num("status"),
+                headers: Json {},
+                body: null,
+                state: retryTok.get("state"),
+                "error": retryTok.text("error")
+            }
+        }
+        curState = retryTok.get("state")
+        var retryHeaders = Json {
+            Authorization: "Bearer " + retryTok.text("token"),
+            Accept: "application/json"
+        }
+        if hasBody {
+            retryHeaders = retryHeaders.set("Content-Type", jsonValue("application/json"))
+        }
+        var retryReq = Json { url, method, headers: retryHeaders }
+        if hasBody { retryReq = retryReq.set("body", jsonValue(encodedBody)) }
+        res = sendRaw(retryReq, httpService, creds.text("caCert"))
+        if !res.flag("ok") {
+            return Json {
+                "ok": false,
+                status: res.num("status"),
+                headers: Json {},
+                body: null,
+                state: curState,
+                "error": res.text("error")
+            }
+        }
+        curState = updateRateLimit(curState, res.get("headers"))
+    }
+
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status < 200 || status >= 300 {
+        return Json {
+            "ok": false,
+            status,
+            headers: res.get("headers"),
+            body: null,
+            state: curState,
+            "error": formatApiError(status, path, rawBody)
+        }
+    }
+    if status == 204 || rawBody == "" {
+        return Json {
+            "ok": true,
+            status,
+            headers: res.get("headers"),
+            body: null,
+            state: curState
+        }
+    }
+    return Json {
+        "ok": true,
+        status,
+        headers: res.get("headers"),
+        body: readJson(rawBody),
+        state: curState
+    }
+}
+
+// Offset-paginated walk (`page`/`per_page` with `include_totals=true`).
+// Returns Json { ok, rows, cut, error, status, incompleteList }
+export func walkPages(
+    path: string,
+    key: string,
+    fetchPage: (page: number, perPage: number) => Json,
+    opts: Json
+) Json {
+    maxPages := opts.num("maxPages") > 0 ? opts.num("maxPages") : maxPagesDefault()
+    perPage := opts.num("perPage") > 0 ? opts.num("perPage") : 100
+    totalIsEstimate := opts.flag("totalIsEstimate")
+
+    var rows: Json[] = []
+    var page = 0
+    for page < maxPages {
+        res := fetchPage(page, perPage)
+        if !res.flag("ok") {
+            if page > 0 && res.num("status") == 400 {
+                return Json { "ok": true, rows, cut: "depth" }
+            }
+            return Json {
+                "ok": false,
+                rows: [],
+                cut: "",
+                "error": res.text("error"),
+                status: res.num("status"),
+                incompleteList: res.flag("incompleteList")
+            }
+        }
+        body := res.get("body")
+        var read: Json[] = []
+        var hasTotal = false
+        var totalVal = 0
+        if body.kind() == "array" {
+            read = body.list()
+        } else {
+            totField := body.get("total")
+            if totField.kind() == "number" {
+                hasTotal = true
+                totalVal = totField.asNum()
+            }
+            if hasTotal && totalVal == 0 && !body.get(key).exists() {
+                read = []
+            } else {
+                checked := requireListPage(body, "Auth0", path, key)
+                if !checked.flag("ok") {
+                    return Json {
+                        "ok": false,
+                        rows: [],
+                        cut: "",
+                        "error": checked.text("error"),
+                        status: 0,
+                        incompleteList: true
+                    }
+                }
+                read = checked.rows("items")
+            }
+        }
+        for item in read {
+            rows.push(item)
+        }
+        if read.length == 0 {
+            return Json { "ok": true, rows, cut: "" }
+        }
+        if hasTotal && !totalIsEstimate {
+            if rows.length >= totalVal {
+                return Json { "ok": true, rows, cut: "" }
+            }
+        } else if read.length < perPage {
+            return Json { "ok": true, rows, cut: "" }
+        }
+        page = page + 1
+    }
+    return Json { "ok": true, rows, cut: "cap" }
+}
+
+export func readAllPages(
+    path: string,
+    key: string,
+    fetchPage: (page: number, perPage: number) => Json,
+    opts: Json
+) Json {
+    walked := walkPages(path, key, fetchPage, opts)
+    if !walked.flag("ok") { return walked }
+    cut := walked.text("cut")
+    if cut == "" || opts.flag("partial") {
+        return Json { "ok": true, items: walked.rows("rows") }
+    }
+    rows := walked.rows("rows")
+    maxPages := opts.num("maxPages") > 0 ? opts.num("maxPages") : maxPagesDefault()
+    errVal := cut == "depth"
+        ? listTruncatedError("Auth0", path, rows.length, 0, rows.length)
+        : listTruncatedError("Auth0", path, rows.length, maxPages, 0)
+    return Json {
+        "ok": false,
+        items: [],
+        "error": errVal.errorMessage(),
+        incompleteList: true
+    }
+}
+
+// Checkpoint pagination (`from`/`take`, ended by `next` going away).
+export func readCheckpoints(
+    path: string,
+    key: string,
+    fetchPage: (take: number, fromCursor: string) => Json,
+    opts: Json
+) Json {
+    take := opts.num("take") > 0 ? opts.num("take") : 100
+    maxPages := opts.num("maxPages") > 0 ? opts.num("maxPages") : maxPagesDefault()
+    var out: Json[] = []
+    var fromCursor = ""
+    var page = 0
+    for page < maxPages {
+        res := fetchPage(take, fromCursor)
+        if !res.flag("ok") {
+            return Json {
+                "ok": false,
+                items: [],
+                "error": res.text("error"),
+                status: res.num("status"),
+                incompleteList: res.flag("incompleteList")
+            }
+        }
+        body := res.get("body")
+        if body.kind() == "array" {
+            items := body.list()
+            for item in items { out.push(item) }
+            if items.length < take {
+                return Json { "ok": true, items: out }
+            }
+            errVal := listTruncatedError("Auth0", path, out.length, 0, take)
+            return Json {
+                "ok": false,
+                items: [],
+                "error": errVal.errorMessage(),
+                incompleteList: true
+            }
+        }
+        checked := requireListPage(body, "Auth0", path, key)
+        if !checked.flag("ok") {
+            return Json {
+                "ok": false,
+                items: [],
+                "error": checked.text("error"),
+                incompleteList: true
+            }
+        }
+        for item in checked.rows("items") { out.push(item) }
+        nextVal := body.text("next")
+        if nextVal == "" {
+            return Json { "ok": true, items: out }
+        }
+        fromCursor = nextVal
+        page = page + 1
+    }
+    errVal := listTruncatedError("Auth0", path, out.length, maxPages, 0)
+    return Json {
+        "ok": false,
+        items: [],
+        "error": errVal.errorMessage(),
+        incompleteList: true
+    }
+}

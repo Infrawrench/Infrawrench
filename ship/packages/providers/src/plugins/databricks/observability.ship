@@ -1,0 +1,398 @@
+import { jsonValue } from "std/json"
+import {
+    trim, trimEnd, split, join, len, substring, startsWith, replace, indexOf
+} from "std/str"
+import { floor, ceil, max, round, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, sorted, includes } from "std/collections"
+
+func round2(v: number) number {
+    return round(v * 100) / 100
+}
+
+func padRight(text: string, width: number) string {
+    var out = text
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+func unescapePromLabel(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            out = out + substring(raw, i + 1, i + 2)
+            i = i + 2
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+export func parsePrometheusText(body: string) Json[] {
+    var samples: Json[] = []
+    for rawLine in split(body, "\n") {
+        line := trim(rawLine)
+        if line == "" || startsWith(line, "#") { continue }
+        matches := findMatches("^([a-zA-Z_:][a-zA-Z0-9_:]*)(\\{(.*)\\})?\\s+(\\S+)(\\s+\\S+)?$", "", line).list()
+        if matches.length == 0 { continue }
+        parts := matches[0].list()
+        if parts.length < 5 { continue }
+        valNum := parseNumber(parts[4].asText())
+        if !finite(valNum) { continue }
+        var labels = Json {}
+        rawLabels := parts[3].asText()
+        if rawLabels != "" {
+            for pairMatch in findMatches("([a-zA-Z_][a-zA-Z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\"", "", rawLabels).list() {
+                pParts := pairMatch.list()
+                if pParts.length >= 3 {
+                    labels = labels.set(pParts[1].asText(), jsonValue(unescapePromLabel(pParts[2].asText())))
+                }
+            }
+        }
+        samples.push(Json {
+            name: parts[1].asText(),
+            labels,
+            value: valNum
+        })
+    }
+    return samples
+}
+
+export func servingEndpointSeries(body: string, timestamp: number) Json[] {
+    samples := parsePrometheusText(body)
+    valuesOf := (metricName: string) => {
+        var vals: number[] = []
+        for s in samples {
+            if s.text("name") == metricName { vals.push(s.num("value")) }
+        }
+        return vals
+    }
+    sumOf := (vals: number[]) => {
+        var total = 0
+        for v in vals { total = total + v }
+        return total
+    }
+
+    var out: Json[] = []
+    addPoint := (label: string, val: number, unit: string) => {
+        var s = Json { label, points: [Json { timestamp, value: round2(val) }] }
+        if unit != "" { s = s.set("unit", jsonValue(unit)) }
+        out.push(s)
+    }
+
+    utilPairs := [
+        ["cpu_usage_percentage", "CPU usage"],
+        ["mem_usage_percentage", "Memory usage"]
+    ]
+    for pair in utilPairs {
+        vals := valuesOf(pair[0])
+        if vals.length > 0 { addPoint(pair[1], sumOf(vals) / vals.length, "%") }
+    }
+
+    countPairs := [
+        ["request_count_total", "Requests"],
+        ["request_4xx_count_total", "4xx errors"],
+        ["request_5xx_count_total", "5xx errors"],
+        ["provisioned_concurrent_requests_total", "Provisioned concurrency"]
+    ]
+    for pair in countPairs {
+        vals := valuesOf(pair[0])
+        if vals.length > 0 { addPoint(pair[1], sumOf(vals), "") }
+    }
+
+    latPairs := [
+        ["request_latency_ms", "Avg request latency"],
+        ["model_prediction_latency_ms", "Avg model inference latency"],
+        ["model_queue_time_ms", "Avg request queue time"]
+    ]
+    for pair in latPairs {
+        sVal := sumOf(valuesOf(pair[0] + "_sum"))
+        cVal := sumOf(valuesOf(pair[0] + "_count"))
+        if cVal > 0 { addPoint(pair[1], sVal / cVal, "ms") }
+    }
+
+    return out
+}
+
+export func servedEntityNames(config: Json) string[] {
+    var names: string[] = []
+    for e in config.rows("served_entities") {
+        n := e.text("name")
+        if n != "" && !includes(names, n) { names.push(n) }
+    }
+    for e in config.rows("served_models") {
+        n := e.text("name")
+        if n != "" && !includes(names, n) { names.push(n) }
+    }
+    return names
+}
+
+func isoSeconds(ms: number) string {
+    iso := isoFromMillis(ms)
+    return replace(substring(iso, 0, 19), "T", " ")
+}
+
+export func clusterEventLines(events: Json[]) string {
+    ordered := sorted(events, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var out = ""
+    for e in ordered {
+        d := e.get("details")
+        var parts: string[] = []
+        if d.kind() == "object" {
+            if d.get("current_num_workers").kind() == "number" {
+                parts.push("workers=" + d.num("current_num_workers"))
+            }
+            if d.get("target_num_workers").kind() == "number" {
+                parts.push("target=" + d.num("target_num_workers"))
+            }
+            if d.text("cause") != "" { parts.push("cause=" + d.text("cause")) }
+            reason := d.get("reason")
+            if reason.kind() == "object" && reason.text("code") != "" {
+                parts.push("reason=" + reason.text("code"))
+            }
+            if d.text("user") != "" { parts.push("user=" + d.text("user")) }
+            if d.text("job_run_name") != "" { parts.push("run=" + d.text("job_run_name")) }
+            if d.text("driver_state_message") != "" { parts.push(d.text("driver_state_message")) }
+        }
+        tsText := e.get("timestamp").kind() == "number" && e.num("timestamp") > 0 ? isoSeconds(e.num("timestamp")) : "?"
+        evType := e.text("type") != "" ? e.text("type") : "UNKNOWN"
+        line := tsText + "  " + padRight(evType, 22) + "  " + join(parts, "  ")
+        out = out + trimEnd(line) + "\n"
+    }
+    return out
+}
+
+export func clusterWorkerSeries(events: Json[]) Json[] {
+    var valid: Json[] = []
+    for e in events {
+        if e.get("timestamp").kind() == "number" { valid.push(e) }
+    }
+    ordered := sorted(valid, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var currentPts: Json[] = []
+    var targetPts: Json[] = []
+    for e in ordered {
+        tVal := e.num("timestamp")
+        d := e.get("details")
+        if d.kind() != "object" { continue }
+        if d.get("current_num_workers").kind() == "number" {
+            currentPts.push(Json { timestamp: tVal, value: d.num("current_num_workers") })
+        }
+        if d.get("target_num_workers").kind() == "number" {
+            targetPts.push(Json { timestamp: tVal, value: d.num("target_num_workers") })
+        }
+    }
+    var out: Json[] = []
+    if currentPts.length > 0 { out.push(Json { label: "Workers", points: currentPts }) }
+    if targetPts.length > 0 { out.push(Json { label: "Target workers", points: targetPts }) }
+    return out
+}
+
+export func isValidClusterId(clusterId: string) bool {
+    return testPattern("^[A-Za-z0-9-]+$", "", clusterId)
+}
+
+export func bucketSeconds(startMs: number, endMs: number) number {
+    return max(60, ceil((endMs - startMs) / 1000 / 300 / 60) * 60)
+}
+
+export func nodeTimelineSql(clusterId: string, startMs: number, endMs: number, bucket: number) string {
+    fromSec := floor(startMs / 1000)
+    toSec := ceil(endMs / 1000)
+    return "\n    SELECT\n      FLOOR(UNIX_TIMESTAMP(start_time) / " + bucket + ") * " + bucket + " AS bucket,\n      AVG(cpu_user_percent + cpu_system_percent) AS cpu,\n      AVG(cpu_wait_percent) AS cpu_wait,\n      AVG(mem_used_percent) AS mem,\n      SUM(network_sent_bytes) / " + bucket + " AS net_out,\n      SUM(network_received_bytes) / " + bucket + " AS net_in\n    FROM system.compute.node_timeline\n    WHERE cluster_id = '" + clusterId + "'\n      AND start_time >= FROM_UNIXTIME(" + fromSec + ")\n      AND start_time < FROM_UNIXTIME(" + toSec + ")\n    GROUP BY 1\n    ORDER BY 1"
+}
+
+export func nodeTimelineSeries(columns: string[], rows: Json[]) Json[] {
+    colIdx := dict<number>()
+    var idx = 0
+    for idx < columns.length {
+        colIdx.put(columns[idx], idx)
+        idx = idx + 1
+    }
+    pickNum := (row: Json[], key: string) => {
+        if !colIdx.has(key) { return jsonValue(null) }
+        i := colIdx.getOr(key, -1)
+        if i < 0 || i >= row.length { return jsonValue(null) }
+        cell := row[i]
+        if !cell.present() || cell.kind() == "null" { return jsonValue(null) }
+        if cell.kind() == "number" {
+            return finite(cell.asNum()) ? cell : jsonValue(null)
+        }
+        n := parseNumber(cell.asText())
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+
+    defs := [
+        ["cpu", "CPU usage", "%"],
+        ["cpu_wait", "CPU I/O wait", "%"],
+        ["mem", "Memory used", "%"],
+        ["net_in", "Network in", "bytes/s"],
+        ["net_out", "Network out", "bytes/s"]
+    ]
+    var out: Json[] = []
+    for def in defs {
+        var pts: Json[] = []
+        for rawRow in rows {
+            rowList := rawRow.list()
+            bVal := pickNum(rowList, "bucket")
+            vVal := pickNum(rowList, def[0])
+            if bVal.kind() != "number" || vVal.kind() != "number" { continue }
+            pts.push(Json { timestamp: bVal.asNum() * 1000, value: round2(vVal.asNum()) })
+        }
+        if pts.length > 0 {
+            out.push(Json { label: def[1], unit: def[2], points: pts })
+        }
+    }
+    return out
+}
+
+export func warehouseQuerySeries(queries: Json[], startMs: number, endMs: number) Json[] {
+    width := bucketSeconds(startMs, endMs) * 1000
+    first := floor(startMs / width) * width
+    buckets := dict<Json>()
+    var timestamps: number[] = []
+    var t = first
+    for t < endMs {
+        key := "" + t
+        buckets.put(key, Json { count: 0, failed: 0, durSum: 0, durN: 0, read: 0 })
+        timestamps.push(t)
+        t = t + width
+    }
+    for q in queries {
+        if q.get("query_start_time_ms").kind() != "number" { continue }
+        start := q.num("query_start_time_ms")
+        if start < startMs || start >= endMs { continue }
+        bKey := "" + (floor(start / width) * width)
+        if !buckets.has(bKey) { continue }
+        b := buckets.getOr(bKey, Json {})
+        var count = b.num("count") + 1
+        var failed = b.num("failed")
+        var durSum = b.num("durSum")
+        var durN = b.num("durN")
+        var readBytes = b.num("read")
+        st := q.text("status")
+        if st == "FAILED" { failed = failed + 1 }
+        if st == "FINISHED" && q.get("duration").kind() == "number" {
+            durSum = durSum + q.num("duration")
+            durN = durN + 1
+        }
+        metricsObj := q.get("metrics")
+        if metricsObj.kind() == "object" && metricsObj.get("read_bytes").kind() == "number" {
+            readBytes = readBytes + metricsObj.num("read_bytes")
+        }
+        buckets.put(bKey, Json { count, failed, durSum, durN, read: readBytes })
+    }
+
+    var countPts: Json[] = []
+    var failedPts: Json[] = []
+    var avgDurPts: Json[] = []
+    var readPts: Json[] = []
+    for timestamp in timestamps {
+        b := buckets.getOr("" + timestamp, Json {})
+        countPts.push(Json { timestamp, value: b.num("count") })
+        failedPts.push(Json { timestamp, value: b.num("failed") })
+        if b.num("durN") > 0 {
+            avgDurPts.push(Json { timestamp, value: round(b.num("durSum") / b.num("durN")) })
+        }
+        readPts.push(Json { timestamp, value: b.num("read") })
+    }
+    return [
+        Json { label: "Queries", points: countPts },
+        Json { label: "Failed queries", points: failedPts },
+        Json { label: "Avg query duration", unit: "ms", points: avgDurPts },
+        Json { label: "Data read", unit: "bytes", points: readPts }
+    ]
+}
+
+export func jobRunSeries(runs: Json[]) Json[] {
+    var valid: Json[] = []
+    for r in runs {
+        if r.get("start_time").kind() == "number" && r.num("start_time") > 0 {
+            valid.push(r)
+        }
+    }
+    ordered := sorted(valid, (a: Json, b: Json) => a.num("start_time") - b.num("start_time"))
+    var durPts: Json[] = []
+    var queuePts: Json[] = []
+    var failedPts: Json[] = []
+    for r in ordered {
+        tVal := r.num("start_time")
+        runDur := r.num("run_duration")
+        endTime := r.num("end_time")
+        ms := runDur > 0 ? runDur : (endTime > tVal ? endTime - tVal : 0)
+        if ms > 0 {
+            durPts.push(Json { timestamp: tVal, value: round2(ms / 1000) })
+        }
+        if r.get("queue_duration").kind() == "number" {
+            queuePts.push(Json { timestamp: tVal, value: round2(r.num("queue_duration") / 1000) })
+        }
+        stateObj := r.get("state")
+        statusObj := r.get("status")
+        termObj := statusObj.kind() == "object" ? statusObj.get("termination_details") : Json {}
+        resultState := stateObj.kind() == "object" ? stateObj.text("result_state") : ""
+        termType := termObj.kind() == "object" ? termObj.text("type") : ""
+        if resultState != "" || termType != "" {
+            var bad = false
+            if resultState != "" {
+                bad = resultState == "FAILED" || resultState == "TIMEDOUT" || resultState == "UPSTREAM_FAILED"
+            } else {
+                bad = termType != "SUCCESS"
+            }
+            failedPts.push(Json { timestamp: tVal, value: bad ? 1 : 0 })
+        }
+    }
+    var out: Json[] = []
+    if durPts.length > 0 { out.push(Json { label: "Run duration", unit: "s", points: durPts }) }
+    if queuePts.length > 0 { out.push(Json { label: "Queue time", unit: "s", points: queuePts }) }
+    if failedPts.length > 0 { out.push(Json { label: "Failed runs", points: failedPts }) }
+    return out
+}
+
+func formatPipelineTimestamp(raw: string) string {
+    if raw == "" { return "?" }
+    var out = replace(raw, "T", " ")
+    dot := indexOf(out, ".")
+    if dot >= 0 {
+        out = substring(out, 0, dot)
+    }
+    if len(out) > 0 && substring(out, len(out) - 1, len(out)) == "Z" {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func pipelineEventLines(events: Json[]) string {
+    ordered := sorted(events, (a: Json, b: Json) => {
+        sa := a.text("timestamp")
+        sb := b.text("timestamp")
+        return sa < sb ? -1 : sa > sb ? 1 : 0
+    })
+    var out = ""
+    for e in ordered {
+        tsStr := formatPipelineTimestamp(e.text("timestamp"))
+        lvl := e.text("level") != "" ? e.text("level") : "INFO"
+        origin := e.get("origin")
+        flowName := origin.kind() == "object" ? origin.text("flow_name") : ""
+        flow := flowName != "" ? " [" + flowName + "]" : ""
+        var line = tsStr + "  " + padRight(lvl, 7) + "  " + e.text("event_type") + flow + "  " + e.text("message")
+        errObj := e.get("error")
+        if errObj.kind() == "object" {
+            for ex in errObj.rows("exceptions") {
+                msg := ex.text("message")
+                if msg != "" {
+                    cls := ex.text("class_name")
+                    line = line + "\n    " + (cls != "" ? cls + ": " : "") + msg
+                }
+            }
+        }
+        out = out + trimEnd(line) + "\n"
+    }
+    return out
+}

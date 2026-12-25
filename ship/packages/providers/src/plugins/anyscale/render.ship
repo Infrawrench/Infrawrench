@@ -1,0 +1,677 @@
+import { jsonValue, readJson } from "std/json"
+import { join } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { consoleUrlHome } from "./mappers"
+import { defaultMetricsWindowMs, spendMetricsWindowMs } from "./metrics"
+
+export func breakdownKey() string {
+    return "__usageBreakdown__"
+}
+
+export func creditsKey() string {
+    return "__credits__"
+}
+
+export func spendKey() string {
+    return "__spend__"
+}
+
+func usdText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" && val.asText() == "" { return "" }
+    n := val.kind() == "number" ? val.asNum() : parseNumber(val.asText())
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", 2, 2)
+}
+
+func numText(val: number) string {
+    return numberText(val, "en-US", "", -1, 1)
+}
+
+func kvPush(items: Json[], key: string, val: Json, copyable: bool) Json[] {
+    if !val.present() || val.kind() == "null" { return items }
+    var text = ""
+    if val.kind() == "boolean" {
+        text = val.asBool() ? "Yes" : "No"
+    } else {
+        text = val.asText()
+    }
+    if text == "" { return items }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    items.push(item)
+    return items
+}
+
+func kvPushStr(items: Json[], key: string, text: string, copyable: bool) Json[] {
+    if text == "" { return items }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    items.push(item)
+    return items
+}
+
+func kvNode(items: Json[]) Json {
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInConsole(url: string) Json[] {
+    if url == "" { return [] }
+    return [
+        Json {
+            kind: "action",
+            label: "Open in Anyscale",
+            action: Json { "type": "open-url", url }
+        }
+    ]
+}
+
+func parseJsonObj(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+export func workspaceStatus(state: string) string {
+    if state == "Running" { return "healthy" }
+    if testPattern("Errored$", "", state) { return "error" }
+    if includes(["StartingUp", "AwaitingStartup", "AwaitingFileMounts", "Updating"], state) {
+        return "provisioning"
+    }
+    if includes(["Stopping", "Terminating"], state) { return "info" }
+    return "unknown"
+}
+
+export func jobStatus(state: string) string {
+    if state == "RUNNING" { return "healthy" }
+    if state == "SUCCESS" { return "info" }
+    if includes(["ERRORED", "BROKEN", "OUT_OF_RETRIES"], state) { return "error" }
+    if state == "RESTARTING" { return "degraded" }
+    if includes(["PENDING", "AWAITING_CLUSTER_START", "UPDATING"], state) { return "provisioning" }
+    return "unknown"
+}
+
+export func serviceStatus(state: string) string {
+    if state == "RUNNING" { return "healthy" }
+    if state == "UNHEALTHY" { return "degraded" }
+    if state == "SYSTEM_FAILURE" || state == "USER_ERROR_FAILURE" { return "error" }
+    if includes(["STARTING", "UPDATING", "ROLLING_OUT", "ROLLING_BACK"], state) { return "provisioning" }
+    return "unknown"
+}
+
+func pushBreakdownTable(children: Json[], title: string, lines: Json[]) Json[] {
+    if lines.length == 0 { return children }
+    children.push(mutedNode(title))
+    var rows: Json[] = []
+    var i = 0
+    for i < lines.length && i < 25 {
+        l := lines[i]
+        rows.push(Json {
+            cells: Json {
+                label: l.text("label"),
+                usd: usdText(l.get("dollars")),
+                credits: numText(l.num("credits"))
+            }
+        })
+        i = i + 1
+    }
+    children.push(Json {
+        kind: "table",
+        columns: [
+            Json { key: "label", label: "Name", width: "wide" },
+            Json { key: "usd", label: "Spend" },
+            Json { key: "credits", label: "Credits" }
+        ],
+        rows
+    })
+    return children
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    breakdown := parseJsonObj(outputs.text(breakdownKey()))
+    credits := parseJsonObj(outputs.text(creditsKey()))
+
+    var orgItems: Json[] = []
+    orgName := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    orgItems = kvPushStr(orgItems, "Name", orgName, false)
+    orgItems = kvPush(orgItems, "Organization ID", f.get("organizationId"), true)
+    orgItems = kvPush(orgItems, "Your role", f.get("permissionLevel"), false)
+    orgItems = kvPush(orgItems, "SSO", f.get("ssoMode"), false)
+
+    var spendItems: Json[] = []
+    spendItems = kvPushStr(spendItems, "Month to date", usdText(f.get("monthToDate")), false)
+    var spendChildren: Json[] = [
+        kvNode(spendItems),
+        mutedNode("Anyscale's own charges at your contracted rate, as estimated by its usage dashboard. On a customer-hosted cloud this is the platform fee only; the machines are billed under your cloud provider account.")
+    ]
+    if breakdown.kind() == "object" {
+        spendChildren = pushBreakdownTable(spendChildren, "By workload type", breakdown.rows("byType"))
+        spendChildren = pushBreakdownTable(spendChildren, "By project", breakdown.rows("byProject"))
+        spendChildren = pushBreakdownTable(spendChildren, "By user", breakdown.rows("byUser"))
+    } else if !f.get("monthToDate").present() {
+        spendChildren.push(mutedNode("Usage and cost are visible to organization owners only."))
+    }
+
+    var sections: Json[] = [
+        sectionNode("Organization", [kvNode(orgItems)]),
+        sectionNode("Spend this month", spendChildren)
+    ]
+
+    if credits.kind() == "object" {
+        var cItems: Json[] = []
+        cItems = kvPushStr(cItems, "Current balance", usdText(credits.get("balance")), false)
+        cItems = kvPushStr(cItems, "Spent", usdText(credits.get("spent")), false)
+        cItems = kvPushStr(cItems, "Granted", usdText(credits.get("granted")), false)
+        var cChildren: Json[] = [kvNode(cItems)]
+        lines := credits.rows("lines")
+        if lines.length > 0 {
+            var rows: Json[] = []
+            for l in lines {
+                var periodParts: string[] = []
+                if l.text("start") != "" { periodParts.push(l.text("start")) }
+                if l.text("end") != "" { periodParts.push(l.text("end")) }
+                rows.push(Json {
+                    cells: Json {
+                        name: l.text("name"),
+                        kind: l.text("kind"),
+                        status: l.text("status"),
+                        balance: usdText(l.get("balance")),
+                        granted: usdText(l.get("granted")),
+                        period: join(periodParts, " to ")
+                    }
+                })
+            }
+            cChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Grant", width: "wide" },
+                    Json { key: "kind", label: "Type" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "balance", label: "Balance" },
+                    Json { key: "granted", label: "Granted" },
+                    Json { key: "period", label: "Valid" }
+                ],
+                rows
+            })
+        } else {
+            cChildren.push(mutedNode("No credit grants or prepaid commits: this organization pays as it goes."))
+        }
+        sections.push(sectionNode("Credits", cChildren))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Organization",
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions: openInConsole(consoleUrlHome())
+    }
+}
+
+func renderCloud(r: Json) Json {
+    f := r.get("fields")
+    hosted := f.text("hosting") == "Anyscale-hosted"
+    state := f.text("state")
+    st := state == "ACTIVE" ? "healthy" : (state != "" ? "degraded" : "unknown")
+    var items: Json[] = []
+    items = kvPush(items, "Name", f.get("name"), false)
+    items = kvPush(items, "Cloud ID", f.get("cloudId"), true)
+    items = kvPush(items, "Hosting", f.get("hosting"), false)
+    items = kvPush(items, "Provider", f.get("provider"), false)
+    items = kvPush(items, "Compute stack", f.get("computeStack"), false)
+    items = kvPush(items, "Region", f.get("region"), false)
+    items = kvPush(items, "State", f.get("state"), false)
+    items = kvPush(items, "Default cloud", f.get("isDefault"), false)
+    items = kvPush(items, "Running clusters", f.get("runningClusters"), false)
+    items = kvPush(items, "Created by", f.get("creator"), false)
+    items = kvPush(items, "Created", f.get("createdAt"), false)
+
+    note := hosted ? "Anyscale-hosted: Anyscale runs the machines, and its charges include the compute." : "Customer cloud: the machines run in your own account and are billed by that provider. Anyscale's charges for this cloud are its platform fee only."
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Cloud", f.text("provider"), f.text("region")]),
+        status: Json { kind: "status-dot", status: st, label: state != "" ? state : "Cloud" },
+        sections: [
+            sectionNode("Cloud", [kvNode(items), mutedNode(note)])
+        ],
+        headerActions: openInConsole(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderProject(r: Json) Json {
+    f := r.get("fields")
+    var items: Json[] = []
+    items = kvPush(items, "Name", f.get("name"), false)
+    items = kvPush(items, "Description", f.get("description"), false)
+    cloudLabel := f.text("cloudName") != "" ? f.text("cloudName") : f.text("cloudId")
+    items = kvPushStr(items, "Cloud", cloudLabel, false)
+    items = kvPush(items, "Default project", f.get("isDefault"), false)
+    items = kvPush(items, "Owners", f.get("owners"), false)
+    items = kvPush(items, "Project ID", f.get("projectId"), true)
+    items = kvPush(items, "Created", f.get("createdAt"), false)
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Project", f.text("cloudName")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Project" },
+        sections: [sectionNode("Project", [kvNode(items)])],
+        headerActions: openInConsole(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func pushSpendSection(sections: Json[], r: Json) Json[] {
+    spend := parseJsonObj(r.get("resolvedOutputs").text(spendKey()))
+    if spend.kind() != "object" { return sections }
+    var items: Json[] = []
+    items = kvPushStr(items, "Spend", usdText(spend.get("dollars")), false)
+    items = kvPushStr(items, "Credits", numText(spend.num("credits")), false)
+    sections.push(sectionNode("Anyscale spend since " + spend.text("fromDate"), [kvNode(items)]))
+    return sections
+}
+
+func renderWorkspace(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    running := includes(["Running", "Updating"], state)
+    startable := includes(["Terminated", "Stopped", "StartupErrored", "TerminatingErrored"], state)
+
+    var actions: Json[] = []
+    if startable {
+        actions.push(Json {
+            kind: "action",
+            label: "Start",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "start",
+                confirmMessage: "Start this workspace? Its cluster launches and begins accruing Anyscale and cloud charges.",
+                successMessage: "Workspace starting."
+            }
+        })
+    }
+    if running || includes(["StartingUp", "AwaitingStartup", "AwaitingFileMounts"], state) {
+        actions.push(Json {
+            kind: "action",
+            label: "Terminate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "terminate",
+                confirmMessage: "Terminate this workspace's cluster? Running processes and anything not saved to persistent storage stop. You can start the workspace again later.",
+                successMessage: "Workspace terminating."
+            }
+        })
+    }
+    for openAct in openInConsole(r.get("resolvedOutputs").text("url")) {
+        actions.push(openAct)
+    }
+
+    var items: Json[] = []
+    items = kvPushStr(items, "State", state, false)
+    items = kvPush(items, "Activity", f.get("activity"), false)
+    items = kvPush(items, "Idle since", f.get("idleSince"), false)
+    idleMin := f.get("idleTerminationMinutes")
+    if idleMin.present() && idleMin.asText() != "" && idleMin.asText() != "0" {
+        items = kvPushStr(items, "Idle termination", idleMin.asText() + " min", false)
+    }
+    projLabel := f.text("projectName") != "" ? f.text("projectName") : f.text("projectId")
+    items = kvPushStr(items, "Project", projLabel, false)
+    items = kvPush(items, "Compute config", f.get("computeConfigId"), true)
+    items = kvPush(items, "Ray version", f.get("rayVersion"), false)
+    items = kvPush(items, "Created by", f.get("creator"), false)
+    items = kvPush(items, "Last started", f.get("lastStartedAt"), false)
+    items = kvPush(items, "Created", f.get("createdAt"), false)
+    items = kvPush(items, "Workspace ID", f.get("workspaceId"), true)
+
+    var sections: Json[] = [sectionNode("Workspace", [kvNode(items)])]
+    sections = pushSpendSection(sections, r)
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Workspace", f.text("projectName")]),
+        status: Json { kind: "status-dot", status: workspaceStatus(state), label: state != "" ? state : "Workspace" },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderJob(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    var items: Json[] = []
+    items = kvPushStr(items, "State", state, false)
+    items = kvPush(items, "Goal state", f.get("goalState"), false)
+    items = kvPush(items, "Last run", f.get("lastRunStatus"), false)
+    items = kvPush(items, "Error", f.get("error"), false)
+    projLabel := f.text("projectName") != "" ? f.text("projectName") : f.text("projectId")
+    items = kvPushStr(items, "Project", projLabel, false)
+    items = kvPush(items, "Entrypoint", f.get("entrypoint"), true)
+    items = kvPush(items, "Image", f.get("image"), true)
+    items = kvPush(items, "Compute config", f.get("computeConfigId"), true)
+    items = kvPush(items, "Max retries", f.get("maxRetries"), false)
+    timeoutVal := f.get("timeoutSeconds")
+    if timeoutVal.present() && timeoutVal.asText() != "" && timeoutVal.asText() != "0" {
+        items = kvPushStr(items, "Timeout", timeoutVal.asText() + " s", false)
+    }
+    items = kvPush(items, "Schedule", f.get("schedule"), false)
+    items = kvPush(items, "Job queue", f.get("jobQueue"), false)
+    items = kvPush(items, "Created by", f.get("creator"), false)
+    items = kvPush(items, "Created", f.get("createdAt"), false)
+    items = kvPush(items, "Updated", f.get("updatedAt"), false)
+    items = kvPush(items, "Job ID", f.get("jobId"), true)
+
+    var sections: Json[] = [sectionNode("Job", [kvNode(items)])]
+    sections = pushSpendSection(sections, r)
+
+    var actions: Json[] = []
+    if includes(["PENDING", "AWAITING_CLUSTER_START", "UPDATING", "RUNNING", "RESTARTING"], state) {
+        actions.push(Json {
+            kind: "action",
+            label: "Terminate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "terminate",
+                confirmMessage: "Terminate this job? The current run stops and is not retried.",
+                successMessage: "Job terminating."
+            }
+        })
+    }
+    for openAct in openInConsole(r.get("resolvedOutputs").text("url")) {
+        actions.push(openAct)
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Job", f.text("projectName")]),
+        status: Json { kind: "status-dot", status: jobStatus(state), label: state != "" ? state : "Job" },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderService(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    var actions: Json[] = []
+    if state == "ROLLING_OUT" {
+        actions.push(Json {
+            kind: "action",
+            label: "Roll back",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "rollback",
+                confirmMessage: "Roll back this rollout? Traffic moves back to the primary version and the canary is torn down.",
+                successMessage: "Rollback started."
+            }
+        })
+    }
+    if state != "TERMINATED" && state != "TERMINATING" {
+        actions.push(Json {
+            kind: "action",
+            label: "Terminate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "terminate",
+                confirmMessage: "Terminate this service? Its endpoint stops answering requests and every version's cluster shuts down.",
+                successMessage: "Service terminating."
+            }
+        })
+    }
+    for openAct in openInConsole(r.get("resolvedOutputs").text("url")) {
+        actions.push(openAct)
+    }
+
+    var svcItems: Json[] = []
+    svcItems = kvPushStr(svcItems, "State", state, false)
+    svcItems = kvPush(svcItems, "Goal state", f.get("goalState"), false)
+    svcItems = kvPush(svcItems, "Error", f.get("error"), false)
+    svcItems = kvPush(svcItems, "Endpoint", f.get("baseUrl"), true)
+    svcItems = kvPush(svcItems, "Auto rollout", f.get("autoRollout"), false)
+    svcItems = kvPush(svcItems, "Compute config", f.get("computeConfigId"), true)
+    svcItems = kvPush(svcItems, "Created by", f.get("creator"), false)
+    svcItems = kvPush(svcItems, "Created", f.get("createdAt"), false)
+    svcItems = kvPush(svcItems, "Service ID", f.get("serviceId"), true)
+
+    var rollItems: Json[] = []
+    rollItems = kvPush(rollItems, "Status", f.get("rollout"), false)
+    rollItems = kvPush(rollItems, "Primary version", f.get("primaryVersion"), false)
+    if f.get("primaryWeight").present() {
+        rollItems = kvPushStr(rollItems, "Primary traffic", f.get("primaryWeight").asText() + "%", false)
+    }
+    rollItems = kvPush(rollItems, "Canary version", f.get("canaryVersion"), false)
+    if f.get("canaryWeight").present() {
+        rollItems = kvPushStr(rollItems, "Canary traffic", f.get("canaryWeight").asText() + "%", false)
+    }
+
+    var sections: Json[] = [
+        sectionNode("Service", [kvNode(svcItems)]),
+        sectionNode("Rollout", [kvNode(rollItems)])
+    ]
+    sections = pushSpendSection(sections, r)
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Service", f.text("primaryVersion")]),
+        status: Json { kind: "status-dot", status: serviceStatus(state), label: state != "" ? state : "Service" },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderComputeConfig(r: Json) Json {
+    f := r.get("fields")
+    ver := f.text("version")
+    var nodeItems: Json[] = []
+    nodeItems = kvPush(nodeItems, "Head node", f.get("headNodeType"), false)
+    nodeItems = kvPush(nodeItems, "Worker nodes", f.get("workerNodeTypes"), false)
+    nodeItems = kvPush(nodeItems, "Max workers", f.get("maxWorkers"), false)
+    nodeItems = kvPush(nodeItems, "Uses spot", f.get("usesSpot"), false)
+    nodeItems = kvPush(nodeItems, "Region", f.get("region"), false)
+
+    idleMin := f.get("idleTerminationMinutes")
+    idleText := idleMin.present() && idleMin.asText() != "" && idleMin.asText() != "0" ? idleMin.asText() + " min" : "Off"
+    maxUp := f.get("maximumUptimeMinutes")
+    maxUpText := maxUp.present() && maxUp.asText() != "" && maxUp.asText() != "0" ? maxUp.asText() + " min" : "Unlimited"
+
+    var termItems: Json[] = []
+    termItems = kvPushStr(termItems, "Idle termination", idleText, false)
+    termItems = kvPushStr(termItems, "Maximum uptime", maxUpText, false)
+    termItems = kvPush(termItems, "Created by", f.get("creator"), false)
+    termItems = kvPush(termItems, "Created", f.get("createdAt"), false)
+    termItems = kvPush(termItems, "Compute config ID", f.get("computeConfigId"), true)
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Compute config", ver != "" ? "v" + ver : ""]),
+        status: Json { kind: "status-dot", status: "info", label: "Compute config" },
+        sections: [
+            sectionNode("Nodes", [kvNode(nodeItems)]),
+            sectionNode("Termination", [kvNode(termItems)])
+        ],
+        headerActions: openInConsole(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderBudget(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+    pctField := f.get("percentUsed")
+    hasPct := pctField.kind() == "number"
+    pct := hasPct ? pctField.asNum() : 0
+    unit := f.text("budgetUnit") == "DOLLARS" ? "USD" : "credits"
+
+    st := !enabled ? "unknown" : (hasPct && pct >= 100 ? "error" : "healthy")
+    stLabel := !enabled ? "Disabled" : (hasPct ? "" + pct + "% used" : "Enabled")
+
+    var items: Json[] = []
+    items = kvPush(items, "Scope", f.get("scope"), false)
+    items = kvPush(items, "Period", f.get("evaluationPeriod"), false)
+    if f.get("budgetAmount").present() {
+        items = kvPushStr(items, "Amount", f.get("budgetAmount").asText() + " " + unit, false)
+    }
+    if f.get("currentUsage").present() {
+        items = kvPushStr(items, "Current usage", f.get("currentUsage").asText() + " " + unit, false)
+    }
+    if hasPct {
+        items = kvPushStr(items, "Used", "" + pct + "%", false)
+    }
+    items = kvPush(items, "Enabled", jsonValue(enabled), false)
+    items = kvPush(items, "Last alerted", f.get("lastNotifiedAt"), false)
+    items = kvPush(items, "Created by", f.get("creator"), false)
+    items = kvPush(items, "Created", f.get("createdAt"), false)
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Budget", f.text("scope")]),
+        status: Json { kind: "status-dot", status: st, label: stLabel },
+        sections: [
+            sectionNode("Budget", [
+                kvNode(items),
+                mutedNode("A soft limit: Anyscale alerts when spend crosses it but never stops clusters. Only the amount, unit and period can be changed; to change the scope, create a new budget.")
+            ])
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: enabled ? "Disable" : "Enable",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: enabled ? "disable" : "enable",
+                    successMessage: enabled ? "Budget disabled." : "Budget enabled."
+                }
+            }
+        ]
+    }
+}
+
+export func renderAnyscaleDetail(r: Json, types: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    var windowMs = defaultMetricsWindowMs()
+
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+        windowMs = spendMetricsWindowMs()
+    } else if rtId == "cloud" {
+        schema = renderCloud(r)
+    } else if rtId == "project" {
+        schema = renderProject(r)
+    } else if rtId == "workspace" {
+        schema = renderWorkspace(r)
+    } else if rtId == "job" {
+        schema = renderJob(r)
+    } else if rtId == "service" {
+        schema = renderService(r)
+    } else if rtId == "compute-config" {
+        schema = renderComputeConfig(r)
+    } else if rtId == "budget" {
+        schema = renderBudget(r)
+    } else {
+        fields := r.get("fields")
+        var items: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                items = kvPush(items, k, fields.get(k), false)
+            }
+        }
+        title := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+        schema = Json {
+            title,
+            sections: [sectionNode("Details", [kvNode(items)])]
+        }
+        windowMs = 0
+    }
+    return withDetailMetricsCapability(schema, types, rtId, windowMs)
+}
+
+export func renderAnyscaleSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    rid := r.text("id")
+    label := r.text("displayName") != "" ? r.text("displayName") : rid
+    state := f.text("state")
+
+    if rtId == "workspace" {
+        isIdle := f.text("idle") == "yes"
+        return Json {
+            id: rid,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: isIdle ? "degraded" : workspaceStatus(state),
+                label: isIdle ? "Idle" : (state != "" ? state : "Workspace")
+            }
+        }
+    }
+    if rtId == "job" {
+        return Json {
+            id: rid,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: jobStatus(state),
+                label: state != "" ? state : "Job"
+            }
+        }
+    }
+    if rtId == "service" {
+        return Json {
+            id: rid,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: serviceStatus(state),
+                label: state != "" ? state : "Service"
+            }
+        }
+    }
+    if rtId == "budget" {
+        enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+        if !enabled {
+            return Json {
+                id: rid,
+                label,
+                status: Json { kind: "status-dot", status: "unknown", label: "Disabled" }
+            }
+        }
+        pctField := f.get("percentUsed")
+        hasPct := pctField.kind() == "number"
+        pct := hasPct ? pctField.asNum() : 0
+        return Json {
+            id: rid,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: hasPct && pct >= 100 ? "error" : "healthy",
+                label: hasPct ? "" + pct + "%" : "Enabled"
+            }
+        }
+    }
+    if rtId == "cloud" {
+        return Json {
+            id: rid,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: state == "ACTIVE" ? "healthy" : "unknown",
+                label: state != "" ? state : "Cloud"
+            }
+        }
+    }
+    return Json { id: rid, label }
+}

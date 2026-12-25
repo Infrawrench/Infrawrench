@@ -1,0 +1,67 @@
+import { jsonValue } from "std/json"
+import { dict } from "std/collections"
+
+export func namespacedKey(namespace: string, name: string) string {
+    return namespace + "/" + name
+}
+
+export func selectorMatches(selector: Json, labels: Json) bool {
+    if selector.kind() != "object" { return false }
+    keys := selector.keys()
+    if keys.length == 0 { return false }
+    if labels.kind() != "object" { return false }
+    for key in keys {
+        if !labels.get(key).present() || labels.text(key) != selector.text(key) {
+            return false
+        }
+    }
+    return true
+}
+
+export func resolveVolumeMounts(pods: Json[]) Json {
+    byClaim := dict<Json>()
+    for pod in pods {
+        ns := pod.text("namespace")
+        workload := pod.text("workload")
+        workloadKind := pod.text("workloadKind")
+        targetKey := workloadKind + "/" + workload
+        targetVal := Json { workload, workloadKind }
+        for claim in pod.rows("claimNames") {
+            claimName := claim.asText()
+            if claimName == "" { continue }
+            key := namespacedKey(ns, claimName)
+            existing := byClaim.getOr(key, Json {})
+            byClaim.put(key, existing.set(targetKey, targetVal))
+        }
+    }
+    var out = Json {}
+    for key in byClaim.keys() {
+        targetMap := byClaim.getOr(key, Json {})
+        var arr: Json[] = []
+        for tk in targetMap.keys() {
+            arr.push(targetMap.get(tk))
+        }
+        out = out.set(key, jsonValue(arr))
+    }
+    return out
+}
+
+export func resolveLoadBalancerTarget(namespace: string, selector: Json, pods: Json[]) Json {
+    if selector.kind() != "object" || selector.keys().length == 0 {
+        return jsonValue(null)
+    }
+    matched := dict<Json>()
+    for pod in pods {
+        if pod.text("namespace") != namespace { continue }
+        if !selectorMatches(selector, pod.get("labels")) { continue }
+        workload := pod.text("workload")
+        workloadKind := pod.text("workloadKind")
+        matched.put(workloadKind + "/" + workload, Json { workload, workloadKind })
+        if matched.keys().length > 1 { return jsonValue(null) }
+    }
+    mKeys := matched.keys()
+    if mKeys.length == 1 {
+        return matched.getOr(mKeys[0], jsonValue(null))
+    }
+    return jsonValue(null)
+}

@@ -1,0 +1,217 @@
+import { readJson } from "std/json"
+import { trim, replace } from "std/str"
+import { openExternalUrl } from "std/app"
+import { badge, trackerLabel, trackerPath } from "../../issues/links"
+import { orgRequest } from "../../organization"
+import { dateLabel, externalLink, textOr } from "../../records"
+import { secondary } from "../styles"
+import { card, input, ConfirmChange } from "./Common"
+import { syncAction } from "./connection"
+
+func LinkRow(provider: string, row: Json) {
+    github := provider == "github"
+    info := badge(provider,row)
+    url := info.text("url")
+    pull := externalLink(row.text("pullRequestUrl"))
+    return (
+        <div class={github ? "flex flex-wrap items-center gap-2 text-sm" : "flex items-center gap-3 px-4 py-2 text-sm border-b border-border/50"}>
+            <button class="text-info hover:text-info-strong font-medium" disabled={url == ""} onClick={() => { if url != "" { openExternalUrl(url) } }}>
+                {(github ? row.text("repo") : "") + info.text("label")}
+            </button>
+            {info.text("status") != "" ? (
+                <div class="flex items-center gap-1 text-[11px] text-on-surface-muted" title={info.text("hint")}>
+                    <span class={"size-1.5 rounded-full " + info.text("tone")} />
+                    <span>{info.text("status")}</span>
+                </div>
+            ) : null}
+            {github ? (
+                <div class="flex items-center gap-2 text-xs">
+                    {row.flag("autoFiled") ? <span class="text-on-surface-muted">filed by a routing rule</span> : null}
+                    {pull != "" ? (
+                        <button class="text-info hover:text-info-strong" onClick={() => { openExternalUrl(pull) }}>{"PR #" + row.num("pullRequestNumber")}</button>
+                    ) : null}
+                </div>
+            ) : (
+                <div class="flex items-center gap-3 text-xs text-on-surface-muted flex-1 min-w-0">
+                    <span>{replace(row.text("sourceKind"),"_"," ")}</span>
+                    <span class="flex-1 truncate text-on-surface-tertiary">{row.text("sourceId")}</span>
+                    <span class="shrink-0">{dateLabel(row.text("createdAt"),"date")}</span>
+                </div>
+            )}
+        </div>
+    )
+}
+
+func visibleLinks(rows: Json[], github: bool) Json[] {
+    if !github || rows.length <= 50 { return rows }
+    var result: Json[] = []
+    for result.length < 50 { result.push(rows[result.length]) }
+    return result
+}
+
+func FiledIssues(provider: string, connected: bool, rows: Json[], problem: string, retry: () => void) {
+    github := provider == "github"
+    empty := github ? "Nothing has been filed yet." : !connected ? "Connect " + trackerLabel(provider) + " to start filing findings."
+        : provider == "jira" ? "Nothing filed yet. The “File a Jira issue” button appears on cost anomalies, savings findings, and posture findings."
+        : "Nothing filed yet. The file button appears on cost anomalies, savings findings, and posture findings."
+    return (
+        <div class={github ? card() : "flex flex-col gap-3 shrink-0"}>
+            <h2 class="text-sm font-semibold">Filed issues</h2>
+            {problem != "" ? (
+                <div class="flex items-center gap-2 text-xs text-danger">
+                    <span role="alert" class="whitespace-normal">{problem}</span>
+                    <button class="underline" onClick={retry}>Retry</button>
+                </div>
+            ) : rows.length == 0 ? <p class={github ? "text-xs text-on-surface-muted" : "text-sm text-on-surface-muted whitespace-normal"}>{empty}</p> : null}
+            {rows.length > 0 ? (
+                <div class={github ? "flex flex-col gap-1" : "flex flex-col border border-border rounded-xl"}>
+                    {visibleLinks(rows,github).map((row) => (
+                        <LinkRow provider={provider} row={row} />
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func WebhookDetails(provider: string, webhook: Json, configured: bool, githubUrl: string) {
+    github := provider == "github"
+    title := trackerLabel(provider)
+    last := webhook.text("lastDeliveryAt")
+    added := webhook.text("mode") == "registered" ? "Created in " + title + " by Infrawrench." : "Added by hand in " + title + "."
+    detail := configured ? "The GitHub App's webhook is set up on this server, so issue changes arrive as they happen."
+        : "Whoever runs this Infrawrench server can make GitHub statuses live: on the GitHub App, turn the webhook on with the URL " + textOr(githubUrl,"/api/issue-webhooks/github") + ", subscribe it to Issues events, and set the same secret as GITHUB_APP_WEBHOOK_SECRET."
+    return (
+        <div class="flex flex-col gap-1 text-xs text-on-surface-tertiary">
+            {github ? <p class="whitespace-normal">{detail}</p> : (
+                <p class="whitespace-normal">{added + (last == "" ? " No delivery yet." : " Last delivery " + dateLabel(last,"instant") + ".")}</p>
+            )}
+            {!github && webhook.text("url") != "" ? <p class="break-all whitespace-normal">{"URL: "}<code>{webhook.text("url")}</code></p> : null}
+        </div>
+    )
+}
+
+// Keep the one-time secret local to the active settings section. The connection
+// form and any uncommitted project/team edits stay mounted throughout setup.
+export func WebhookSetup(org: string, token: string, provider: string, scope: string, connected: bool, status: Json, canEdit: bool, locked: bool,
+    changed: () => void) {
+    var current = ""
+    var webhook = Json {}
+    var manual = Json {}
+    var signing = ""
+    var busy = ""
+    var confirming = false
+    var failure = ""
+    var notice = ""
+    var links = Json {}
+    var linksError = ""
+    var refresh = 0
+    var requested = ""
+    var sequence = 0
+    github := provider == "github"
+    jira := provider == "jira"
+    context := scope + (connected ? "/connected" : "/off") + (canEdit ? "/write" : "/read")
+    if current != context {
+        current = context
+        webhook = status.get("webhook")
+        manual = Json {}
+        signing = ""
+        busy = ""
+        confirming = false
+        failure = ""
+        notice = ""
+        links = Json {}
+        linksError = ""
+        requested = ""
+    }
+    request := context + "/" + refresh
+    if (connected || github) && requested != request {
+        ticket := request
+        requested = ticket
+        spawn (() => {
+            rows := readJson(orgRequest(org,token,"GET",trackerPath(provider) + "/links",""))
+            if requested != ticket { return }
+            linksError = rows.text("error")
+            if linksError == "" { links = rows }
+        })()
+    }
+    live := github ? status.flag("webhookConfigured") : webhook.text("mode") != ""
+    blocked := locked || busy != ""
+    run := (action: string) => {
+        if current != context || !connected || blocked || busy != "" { return }
+        if action != "refresh" && (!canEdit || github) { return }
+        if action == "remove" && (!confirming || !live) { return }
+        if action == "save" && (manual.text("url") == "" || trim(signing) == "") { return }
+        confirming = false
+        busy = action
+        sequence = sequence + 1
+        ticket := sequence
+        failure = ""
+        notice = ""
+        secret := signing
+        spawn (() => {
+            result := syncAction(org,token,provider,action,secret)
+            if current != context || sequence != ticket { return }
+            busy = ""
+            failure = result.text("error")
+            if failure != "" { return }
+            notice = result.text("notice")
+            if action == "refresh" {
+                refresh = refresh + 1
+                changed()
+                return
+            }
+            if action != "url" { webhook = result.get("webhook") }
+            signing = ""
+            manual = result.text("secret") != "" || action == "url" ? result : Json {}
+        })()
+    }
+    url := jira ? webhook.text("url") : manual.text("url")
+    show := canEdit && !github && url != "" && (!jira || manual.text("secret") != "")
+    return (
+        <div class="flex flex-col gap-8 shrink-0">
+            {connected ? (
+                <div class={card()}>
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h2 class="text-sm font-semibold">Live status</h2>
+                        <span class={live ? "text-xs text-success" : "text-xs text-on-surface-muted"}>{live ? "Webhook on" : "Polling every 30 minutes"}</span>
+                    </div>
+                    <p class="text-xs text-on-surface-muted whitespace-normal">{"Every filed issue shows its current status and assignee next to its link. A webhook updates them within seconds; without one they refresh every half hour."}</p>
+                    {failure != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{failure}</p> : null}
+                    {notice != "" ? <p role="status" class="text-xs text-success whitespace-normal">{notice}</p> : null}
+                    {github || live ? <WebhookDetails provider={provider} webhook={webhook} configured={live} githubUrl={status.text("webhookUrl")} /> : null}
+                    {show ? (
+                        <div class={"flex flex-col gap-2 rounded-lg border p-3 text-xs " + (jira ? "border-warning/40 bg-warning/10" : "border-border")}>
+                            {manual.text("fallbackReason") != "" ? <p class="text-warning whitespace-normal">{manual.text("fallbackReason")}</p> : null}
+                            <p class="text-on-surface-secondary whitespace-normal">{jira ? "In Jira, go to Settings > System > Webhooks, create a webhook for issue updated and issue deleted events, and paste these. The secret is shown only now." : "In Linear, go to Settings > API > Webhooks, create a webhook for Issues with this URL, then paste the signing secret Linear shows."}</p>
+                            <label class="text-on-surface-tertiary" htmlFor="issue-webhook-url">URL</label>
+                            <input id="issue-webhook-url" ariaLabel="URL" readOnly selectOnFocus={true} value={url} class={input()} />
+                            <label class="text-on-surface-tertiary" htmlFor="issue-webhook-secret">{jira ? "Secret" : "Signing secret"}</label>
+                            {jira ? (
+                                <input id="issue-webhook-secret" ariaLabel="Secret" readOnly selectOnFocus={true} autoComplete="off" value={manual.text("secret")} class={input()} />
+                            ) : (
+                                <input id="issue-webhook-secret" ariaLabel="Signing secret" type="password" autoComplete="off" disabled={blocked} value={signing} onInput={(v: string) => { signing = v }} class={input()} />
+                            )}
+                            <div class="flex gap-2">
+                                {!jira ? <button class={secondary()} disabled={blocked || trim(signing) == ""} onClick={() => { run("save") }}>Save webhook</button> : null}
+                                <button class={secondary()} disabled={blocked} onClick={() => { manual = Json {}; signing = "" }}>{jira ? "Done" : "Cancel"}</button>
+                            </div>
+                        </div>
+                    ) : null}
+                    {confirming ? (
+                        <ConfirmChange question="Remove the status webhook? Statuses keep refreshing every half hour." action="Remove webhook"
+                            cancel={() => { confirming = false }} confirm={() => { run("remove") }} />
+                    ) : (
+                        <div class="flex flex-wrap items-center gap-2">
+                            {canEdit && !github ? <button class={secondary()} disabled={blocked} onClick={() => { run("auto") }}>{busy == "auto" || busy == "manual" || busy == "save" ? "Setting up…" : live ? "Recreate webhook" : "Set up webhook"}</button> : null}
+                            {canEdit && !github && !live ? <button class={secondary()} disabled={blocked} onClick={() => { run(jira ? "manual" : "url") }}>Add it by hand</button> : null}
+                            {canEdit && !github && live ? <button class="px-3 py-1.5 text-sm font-medium text-danger hover:text-danger-strong disabled:opacity-50" disabled={blocked} onClick={() => { confirming = true }}>Remove webhook</button> : null}
+                            <button class={secondary()} disabled={blocked} onClick={() => { run("refresh") }}>{busy == "refresh" ? "Refreshing…" : "Refresh statuses"}</button>
+                        </div>
+                    )}
+                </div>
+            ) : null}
+            <FiledIssues provider={provider} connected={connected} rows={links.list()} problem={linksError} retry={() => { refresh = refresh + 1 }} />
+        </div>
+    )
+}

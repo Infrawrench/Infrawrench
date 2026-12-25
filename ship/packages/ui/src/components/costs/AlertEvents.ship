@@ -1,0 +1,66 @@
+import { floor } from "std/math"
+import { join, toLower } from "std/str"
+import { includes } from "std/collections"
+import { amount, dateLabel } from "../records"
+import { dimensions, dimensionLabel, keyed } from "../dashboard/query/dimensions"
+import { bucketLabel } from "../dashboard/periods"
+import { systemLocale } from "std/intl"
+
+export func alertSummary(item: Json) string {
+    var conditions: string[] = []
+    if item.get("thresholdPercent").present() { conditions.push("≥ " + item.text("thresholdPercent") + "%") }
+    if item.get("thresholdAmountCents").present() { conditions.push("≥ " + amount(item.num("thresholdAmountCents")/100,"USD")) }
+    direction := item.text("direction")
+    threshold := join(conditions," and ") + (direction == "both" ? " either way" : direction == "increase" ? " up" : " down")
+    group := item.text("groupBy")
+    label := toLower(includes(dimensions(),group) ? dimensionLabel(group) : group)
+    tag := item.text("groupByTagKey")
+    scope := group == "" ? "one total" : "each " + label + (keyed(group) && tag != "" ? " (" + tag + ")" : "")
+    count := item.rows("filters").length
+    cadence := Json { daily: "yesterday vs the same day last week", weekly: "last 7 complete days vs the prior 7",
+        monthly: "month to date vs the same number of days last month" }
+    delivery := item.get("emailRecipients")
+    recipients := delivery.rows("addresses").length+delivery.rows("userIds").length
+    return threshold + " · " + scope + " · " + (count == 0 ? "all spend" : "" + count + (count == 1 ? " filter" : " filters")) +
+        " · " + cadence.text(item.text("cadence")) + (recipients == 0 ? "" : " · emails " + recipients)
+}
+
+export func firingChange(item: Json) string {
+    if !item.get("changePercent").present() { return "new" }
+    percent := floor(item.num("changePercent")+0.5)
+    return (percent > 0 ? "+" : "") + percent + "%"
+}
+
+func firingWindow(item: Json) string {
+    start := item.text("windowFrom")
+    end := item.text("windowTo")
+    first := bucketLabel(start,"daily",systemLocale())
+    return start == end ? first : first + "–" + bucketLabel(end,"daily",systemLocale())
+}
+
+export func RecentFirings(data: Json) {
+    return (
+        <div class="flex flex-col rounded-xl border border-border text-sm">
+            <div class="flex gap-2 px-3 py-2 text-xs text-on-surface-faint font-medium">
+                <span class="w-32">When</span>
+                <span class="flex-1 min-w-0">Alert</span>
+                <span class="w-32">Window</span>
+                <span class="w-56 text-right">Previous → current</span>
+                <span class="w-16 text-right">Change</span>
+            </div>
+            {data.rows("items").map((item) => (
+                <div class="flex items-center gap-2 px-3 py-2 text-on-surface-secondary border-t border-border">
+                    <span class="w-32 text-xs">{dateLabel(item.text("firedAt"),"short")}</span>
+                    <div class="flex flex-1 min-w-0 items-center gap-1">
+                        <span class="truncate text-on-surface">{item.text("alertName")}</span>
+                        {item.text("groupKey") != "" ? <span class="truncate text-xs text-on-surface-faint">{"· " + item.text("groupKey")}</span> : null}
+                    </div>
+                    <span class="w-32 text-xs">{firingWindow(item)}</span>
+                    <span class="w-56 text-right">{amount(item.num("previousAmountCents")/100,item.text("currency")) + " → " +
+                        amount(item.num("currentAmountCents")/100,item.text("currency"))}</span>
+                    <span class={"w-16 text-right " + (item.text("direction") == "increase" ? "text-danger" : "text-success")}>{firingChange(item)}</span>
+                </div>
+            ))}
+        </div>
+    )
+}

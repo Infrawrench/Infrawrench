@@ -1,0 +1,1145 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { finite, round, parseNumber } from "std/math"
+import { trim, toUpper, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { externalIdOf, pathEncode, withinListCap } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    apiHost,
+    messagingHost,
+    verifyHost,
+    pricingHost,
+    accountPath,
+    isAccessDeniedStatus,
+    twilioGet,
+    twilioPostForm,
+    twilioDelete,
+    twilioGetAll
+} from "./api"
+import { commonTriggerCategories, totalCategory } from "./categories"
+import { fetchPeriodSpend, fetchTwilioCostData } from "./cost_data"
+import {
+    mapAccount,
+    mapSubaccount,
+    mapPhoneNumber,
+    mapMessagingService,
+    mapVerifyService,
+    mapApplication,
+    mapUsageTrigger,
+    mapKey,
+    parseNumVal
+} from "./mappers"
+import { rangeOrDefault, usageSeries } from "./metrics"
+import { countryOfNumber, normalizeNumberType, parseCountryPrices } from "./pricing"
+import {
+    spendThisMonthKey,
+    spendLastMonthKey,
+    verifySummaryKey,
+    money,
+    renderTwilioDetail,
+    renderTwilioSidebar,
+    triggerProgress
+} from "./render"
+
+func cacheTtlMs() number { return 60000 }
+func maxMessagingServices() number { return 1000 }
+func maxInventorySubaccounts() number { return 1000 }
+
+func setTextField(form: Json, formKey: string, fields: Json, fieldKey: string) Json {
+    if !fields.get(fieldKey).exists() { return form }
+    return form.set(formKey, jsonValue(trim(fields.text(fieldKey))))
+}
+
+func setFlagField(form: Json, formKey: string, fields: Json, fieldKey: string) Json {
+    if !fields.get(fieldKey).exists() { return form }
+    raw := trim(fields.text(fieldKey))
+    if raw == "" { return form }
+    return form.set(formKey, jsonValue(raw == "true"))
+}
+
+func setUnlessBlankField(form: Json, formKey: string, fields: Json, fieldKey: string) Json {
+    if !fields.get(fieldKey).exists() { return form }
+    raw := trim(fields.text(fieldKey))
+    if raw == "" { return form }
+    return form.set(formKey, jsonValue(raw))
+}
+
+func callHandlersForm(fields: Json) Json {
+    var form = Json {}
+    form = setTextField(form, "FriendlyName", fields, "friendlyName")
+    form = setTextField(form, "VoiceUrl", fields, "voiceUrl")
+    form = setTextField(form, "VoiceMethod", fields, "voiceMethod")
+    form = setTextField(form, "VoiceFallbackUrl", fields, "voiceFallbackUrl")
+    form = setTextField(form, "SmsUrl", fields, "smsUrl")
+    form = setTextField(form, "SmsMethod", fields, "smsMethod")
+    form = setTextField(form, "SmsFallbackUrl", fields, "smsFallbackUrl")
+    form = setTextField(form, "StatusCallback", fields, "statusCallback")
+    return form
+}
+
+func appForm(fields: Json) Json {
+    return setTextField(callHandlersForm(fields), "SmsStatusCallback", fields, "smsStatusCallback")
+}
+
+func messagingForm(fields: Json) Json {
+    var form = Json {}
+    form = setTextField(form, "FriendlyName", fields, "friendlyName")
+    form = setTextField(form, "Usecase", fields, "usecase")
+    form = setTextField(form, "InboundRequestUrl", fields, "inboundRequestUrl")
+    form = setTextField(form, "FallbackUrl", fields, "fallbackUrl")
+    form = setTextField(form, "StatusCallback", fields, "statusCallback")
+    form = setFlagField(form, "StickySender", fields, "stickySender")
+    form = setFlagField(form, "SmartEncoding", fields, "smartEncoding")
+    form = setFlagField(form, "MmsConverter", fields, "mmsConverter")
+    form = setFlagField(form, "FallbackToLongCode", fields, "fallbackToLongCode")
+    form = setFlagField(form, "AreaCodeGeomatch", fields, "areaCodeGeomatch")
+    form = setUnlessBlankField(form, "ValidityPeriod", fields, "validityPeriod")
+    form = setFlagField(form, "UseInboundWebhookOnNumber", fields, "useInboundWebhookOnNumber")
+    return form
+}
+
+func verifyForm(fields: Json) Json {
+    var form = Json {}
+    form = setTextField(form, "FriendlyName", fields, "friendlyName")
+    form = setUnlessBlankField(form, "CodeLength", fields, "codeLength")
+    form = setFlagField(form, "LookupEnabled", fields, "lookupEnabled")
+    form = setFlagField(form, "SkipSmsToLandlines", fields, "skipSmsToLandlines")
+    form = setFlagField(form, "DtmfInputRequired", fields, "dtmfInputRequired")
+    form = setFlagField(form, "DoNotShareWarningEnabled", fields, "doNotShareWarningEnabled")
+    form = setFlagField(form, "CustomCodeEnabled", fields, "customCodeEnabled")
+    form = setFlagField(form, "Psd2Enabled", fields, "psd2Enabled")
+    return form
+}
+
+export func usageTriggerForm(fields: Json) Json {
+    var form = Json {}
+    form = setTextField(form, "FriendlyName", fields, "friendlyName")
+    form = setTextField(form, "CallbackUrl", fields, "callbackUrl")
+    form = setTextField(form, "CallbackMethod", fields, "callbackMethod")
+    return form
+}
+
+func withSpend(r: Json, thisMonth: Json, lastMonth: Json) Json {
+    var outputs = r.get("resolvedOutputs")
+    if outputs.kind() != "object" { outputs = Json {} }
+    if thisMonth.kind() == "object" {
+        outputs = outputs.set(spendThisMonthKey(), jsonValue(thisMonth.encode()))
+    }
+    if lastMonth.kind() == "object" {
+        outputs = outputs.set(spendLastMonthKey(), jsonValue(lastMonth.encode()))
+    }
+    return r.set("resolvedOutputs", outputs)
+}
+
+func isoSec(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 19 ? substring(iso, 0, 19) + "Z" : iso
+}
+
+export func createTwilioClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    accountSid := trim(credentials.text("accountSid"))
+    apiKeySid := trim(credentials.text("apiKeySid"))
+    apiKeySecret := trim(credentials.text("apiKeySecret"))
+    authToken := trim(credentials.text("authToken"))
+    caCert := credentials.text("caCert")
+
+    if accountSid == "" {
+        return null
+    }
+    if !testPattern("^AC[0-9a-fA-F]{32}$", "", accountSid) {
+        return null
+    }
+
+    var username = ""
+    var password = ""
+    var authMode = ""
+    if apiKeySid != "" || apiKeySecret != "" {
+        if apiKeySid == "" || apiKeySecret == "" {
+            return null
+        }
+        if !testPattern("^SK[0-9a-fA-F]{32}$", "", apiKeySid) {
+            return null
+        }
+        username = apiKeySid
+        password = apiKeySecret
+        authMode = "api-key"
+    } else if authToken != "" {
+        username = accountSid
+        password = authToken
+        authMode = "auth-token"
+    } else {
+        return null
+    }
+
+    ctx := Json {
+        accountSid,
+        username,
+        password,
+        authMode,
+        caCert
+    }
+    http := httpOf(services)
+    mainPath := accountPath(accountSid)
+
+    var subCacheAt = 0
+    var subCacheValid = false
+    var subCacheDenied = false
+    var subCacheItems: Json[] = []
+
+    var memCacheAt = 0
+    var memCacheValid = false
+    var memCacheOf = Json {}
+    var memCacheComplete = true
+
+    priceCache := dict<Json>()
+
+    subaccounts := () => {
+        nowMs := now()
+        if subCacheValid && nowMs - subCacheAt < cacheTtlMs() {
+            return Json { ok: true, denied: subCacheDenied, items: subCacheItems }
+        }
+        res := twilioGetAll(ctx, http, apiHost(), "/2010-04-01/Accounts.json", "accounts", Json {}, "next_page_uri", false)
+        if !res.flag("ok") {
+            if isAccessDeniedStatus(res.num("status")) {
+                subCacheAt = nowMs
+                subCacheValid = true
+                subCacheDenied = true
+                subCacheItems = []
+                return Json { ok: true, denied: true, items: [] }
+            }
+            return res
+        }
+        var subs: Json[] = []
+        for a in res.rows("items") {
+            sid := a.text("sid")
+            if sid != "" && sid != accountSid {
+                subs.push(a)
+            }
+        }
+        subCacheAt = nowMs
+        subCacheValid = true
+        subCacheDenied = false
+        subCacheItems = subs
+        return Json { ok: true, denied: false, items: subs }
+    }
+
+    readableSubaccounts := () => {
+        if authMode != "auth-token" {
+            return Json { ok: true, items: [] }
+        }
+        subRes := subaccounts()
+        if !subRes.flag("ok") { return subRes }
+        if subRes.flag("denied") { return Json { ok: true, items: [] } }
+        var openSubs: Json[] = []
+        for s in subRes.rows("items") {
+            if s.text("status") != "closed" {
+                openSubs.push(s)
+            }
+        }
+        return withinListCap(openSubs, maxInventorySubaccounts(), "Twilio", "/2010-04-01/Accounts.json")
+    }
+
+    fetchMessagingServices := () => {
+        return twilioGetAll(ctx, http, messagingHost(), "/v1/Services", "services", Json {}, "meta.next_page_url", false)
+    }
+
+    messagingMembership := () => {
+        nowMs := now()
+        if memCacheValid && nowMs - memCacheAt < cacheTtlMs() {
+            return Json { ok: true, of: memCacheOf, complete: memCacheComplete }
+        }
+        var ofMap = Json {}
+        var complete = true
+        svcRes := fetchMessagingServices()
+        var servicesList: Json[] = []
+        if !svcRes.flag("ok") {
+            if !isAccessDeniedStatus(svcRes.num("status")) {
+                return svcRes
+            }
+            complete = false
+        } else {
+            servicesList = svcRes.rows("items")
+        }
+        capped := withinListCap(servicesList, maxMessagingServices(), "Twilio", "/v1/Services")
+        if !capped.flag("ok") { return capped }
+
+        for s in capped.rows("items") {
+            sid := s.text("sid")
+            if sid == "" { continue }
+            sname := s.text("friendly_name") != "" ? s.text("friendly_name") : sid
+            numRes := twilioGetAll(ctx, http, messagingHost(), "/v1/Services/" + pathEncode(sid) + "/PhoneNumbers", "phone_numbers", Json {}, "meta.next_page_url", false)
+            if !numRes.flag("ok") {
+                st := numRes.num("status")
+                if st == 404 {
+                    ofMap = ofMap.set("service:" + sid, Json { sid, name: sname, count: 0 })
+                    continue
+                }
+                if isAccessDeniedStatus(st) {
+                    complete = false
+                    continue
+                }
+                return numRes
+            }
+            nums := numRes.rows("items")
+            entry := Json { sid, name: sname, count: nums.length }
+            ofMap = ofMap.set("service:" + sid, entry)
+            for n in nums {
+                nsid := n.text("sid")
+                if nsid != "" {
+                    ofMap = ofMap.set(nsid, entry)
+                }
+            }
+        }
+        memCacheAt = nowMs
+        memCacheValid = true
+        memCacheOf = ofMap
+        memCacheComplete = complete
+        return Json { ok: true, of: ofMap, complete }
+    }
+
+    countryPrices := (iso: string) => {
+        if priceCache.has(iso) {
+            return priceCache.getOr(iso, jsonValue(null))
+        }
+        res := twilioGet(ctx, http, pricingHost(), "/v1/PhoneNumbers/Countries/" + pathEncode(iso), Json {})
+        if !res.flag("ok") {
+            priceCache.put(iso, jsonValue(null))
+            return jsonValue(null)
+        }
+        parsed := parseCountryPrices(res.get("body"))
+        priceCache.put(iso, parsed)
+        return parsed
+    }
+
+    totalFor := (period: string) => {
+        res := twilioGetAll(
+            ctx,
+            http,
+            apiHost(),
+            mainPath + "/Usage/Records/" + period + ".json",
+            "usage_records",
+            Json { Category: totalCategory(), IncludeSubaccounts: true },
+            "next_page_uri",
+            false
+        )
+        if !res.flag("ok") {
+            if res.flag("incompleteList") { return res }
+            return Json { ok: true, present: false }
+        }
+        items := res.rows("items")
+        if items.length == 0 {
+            return Json { ok: true, present: false }
+        }
+        r := items[0]
+        pJson := parseNumVal(r.get("price"))
+        price := pJson.kind() == "number" ? pJson.asNum() : 0
+        unit := toUpper(r.text("price_unit") != "" ? r.text("price_unit") : "usd")
+        return Json { ok: true, present: true, price, unit }
+    }
+
+    loadAccount := (accountId: string) => {
+        accRes := twilioGet(ctx, http, apiHost(), mainPath + ".json", Json {})
+        var accBody = Json { sid: accountSid }
+        if !accRes.flag("ok") {
+            if !isAccessDeniedStatus(accRes.num("status")) {
+                return accRes
+            }
+        } else {
+            accBody = accRes.get("body")
+        }
+
+        balRes := twilioGet(ctx, http, apiHost(), mainPath + "/Balance.json", Json {})
+        balBody := balRes.flag("ok") ? balRes.get("body") : jsonValue(null)
+
+        tmRes := totalFor("ThisMonth")
+        if !tmRes.flag("ok") { return tmRes }
+        lmRes := totalFor("LastMonth")
+        if !lmRes.flag("ok") { return lmRes }
+
+        subRes := subaccounts()
+        if !subRes.flag("ok") && subRes.flag("incompleteList") {
+            return subRes
+        }
+
+        var summary = Json {}
+        if balBody.kind() == "object" {
+            balVal := parseNumVal(balBody.get("balance"))
+            if balVal.kind() == "number" { summary = summary.set("balance", balVal) }
+            if balBody.text("currency") != "" { summary = summary.set("currency", jsonValue(toUpper(balBody.text("currency")))) }
+        }
+        if tmRes.flag("present") {
+            summary = summary.set("monthToDate", jsonValue(tmRes.num("price")))
+            summary = summary.set("priceUnit", jsonValue(tmRes.text("unit")))
+        }
+        if lmRes.flag("present") {
+            summary = summary.set("lastMonth", jsonValue(lmRes.num("price")))
+            summary = summary.set("priceUnit", jsonValue(lmRes.text("unit")))
+        }
+        if subRes.flag("ok") && !subRes.flag("denied") {
+            var activeCount = 0
+            for s in subRes.rows("items") {
+                if s.text("status") != "closed" { activeCount = activeCount + 1 }
+            }
+            summary = summary.set("subaccountCount", jsonValue(activeCount))
+        }
+        return Json { ok: true, item: mapAccount(accountId, accBody, summary, authMode) }
+    }
+
+    listPhoneNumbers := (accountId: string) => {
+        readableRes := readableSubaccounts()
+        if !readableRes.flag("ok") { return readableRes }
+
+        var owners: Json[] = [Json { sid: accountSid, name: "" }]
+        var subNames = Json {}
+        for s in readableRes.rows("items") {
+            sid := s.text("sid")
+            sname := s.text("friendly_name")
+            owners.push(Json { sid, name: sname })
+            subNames = subNames.set(sid, jsonValue(sname != "" ? sname : sid))
+        }
+
+        memRes := messagingMembership()
+        if !memRes.flag("ok") { return memRes }
+
+        var numbers: Json[] = []
+        for owner in owners {
+            osid := owner.text("sid")
+            numRes := twilioGetAll(ctx, http, apiHost(), accountPath(osid) + "/IncomingPhoneNumbers.json", "incoming_phone_numbers", Json {}, "next_page_uri", false)
+            if !numRes.flag("ok") {
+                if osid != accountSid && isAccessDeniedStatus(numRes.num("status")) { continue }
+                return numRes
+            }
+            for n in numRes.rows("items") {
+                numbers.push(n)
+            }
+        }
+
+        countriesSeen := dict<bool>()
+        pricesByIso := dict<Json>()
+        for n in numbers {
+            iso := countryOfNumber(n.text("phone_number"))
+            if iso != "" && !countriesSeen.has(iso) {
+                countriesSeen.put(iso, true)
+                pricesByIso.put(iso, countryPrices(iso))
+            }
+        }
+
+        var out: Json[] = []
+        for n in numbers {
+            iso := countryOfNumber(n.text("phone_number"))
+            table := iso != "" ? pricesByIso.getOr(iso, jsonValue(null)) : jsonValue(null)
+            var phoneCtx = Json {
+                mainAccountSid: accountSid,
+                subaccountNames: subNames,
+                messagingServiceOf: memRes.get("of"),
+                membershipComplete: memRes.flag("complete")
+            }
+            if iso != "" {
+                phoneCtx = phoneCtx.set("isoCountry", jsonValue(iso))
+            }
+            if table.kind() == "object" {
+                normType := normalizeNumberType(n.text("type"))
+                priceVal := table.get("prices").get(normType)
+                if priceVal.kind() == "number" {
+                    phoneCtx = phoneCtx.set("monthlyPrice", priceVal)
+                    pu := table.text("priceUnit") != "" ? table.text("priceUnit") : "USD"
+                    phoneCtx = phoneCtx.set("priceUnit", jsonValue(pu))
+                }
+            }
+            out.push(mapPhoneNumber(accountId, n, phoneCtx))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "account" {
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return accRes }
+            return Json { ok: true, items: [accRes.get("item")] }
+        }
+        if typeId == "subaccount" {
+            subRes := subaccounts()
+            if !subRes.flag("ok") { return subRes }
+            if subRes.flag("denied") { return Json { ok: true, items: [] } }
+            var out: Json[] = []
+            for s in subRes.rows("items") {
+                if s.text("status") != "closed" {
+                    out.push(mapSubaccount(accountId, s))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "phone-number" {
+            return listPhoneNumbers(accountId)
+        }
+        if typeId == "messaging-service" {
+            svcRes := fetchMessagingServices()
+            if !svcRes.flag("ok") {
+                if isAccessDeniedStatus(svcRes.num("status")) { return Json { ok: true, items: [] } }
+                return svcRes
+            }
+            memRes := messagingMembership()
+            if !memRes.flag("ok") {
+                if isAccessDeniedStatus(memRes.num("status")) { return Json { ok: true, items: [] } }
+                return memRes
+            }
+            ofMap := memRes.get("of")
+            var out: Json[] = []
+            for s in svcRes.rows("items") {
+                entry := ofMap.get("service:" + s.text("sid"))
+                cnt := entry.kind() == "object" ? entry.get("count") : jsonValue(null)
+                out.push(mapMessagingService(accountId, s, cnt))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "verify-service" {
+            res := twilioGetAll(ctx, http, verifyHost(), "/v2/Services", "services", Json {}, "meta.next_page_url", false)
+            if !res.flag("ok") {
+                if isAccessDeniedStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapVerifyService(accountId, s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "twiml-app" {
+            res := twilioGetAll(ctx, http, apiHost(), mainPath + "/Applications.json", "applications", Json {}, "next_page_uri", false)
+            if !res.flag("ok") {
+                if isAccessDeniedStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for a in res.rows("items") { out.push(mapApplication(accountId, a)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "usage-trigger" {
+            res := twilioGetAll(ctx, http, apiHost(), mainPath + "/Usage/Triggers.json", "usage_triggers", Json {}, "next_page_uri", false)
+            if !res.flag("ok") {
+                if isAccessDeniedStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapUsageTrigger(accountId, t)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "api-key" {
+            res := twilioGetAll(ctx, http, apiHost(), mainPath + "/Keys.json", "keys", Json {}, "next_page_uri", false)
+            if !res.flag("ok") {
+                if isAccessDeniedStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapKey(accountId, k, username)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, status: 0, error: "Twilio plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    verifySummary := (serviceSid: string) => {
+        endMs := now()
+        startMs := endMs - 30 * 24 * 3600000
+        res := twilioGet(
+            ctx,
+            http,
+            verifyHost(),
+            "/v2/Attempts/Summary",
+            Json {
+                VerifyServiceSid: serviceSid,
+                DateCreatedAfter: isoSec(startMs),
+                DateCreatedBefore: isoSec(endMs)
+            }
+        )
+        if !res.flag("ok") { return jsonValue(null) }
+        body := res.get("body")
+        var out = Json {
+            totalAttempts: body.num("total_attempts"),
+            totalConverted: body.num("total_converted"),
+            totalUnconverted: body.num("total_unconverted")
+        }
+        if body.text("conversion_rate_percentage") != "" {
+            out = out.set("conversionRate", jsonValue(body.text("conversion_rate_percentage")))
+        }
+        return out
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "account" {
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return accRes }
+            tmRes := fetchPeriodSpend(ctx, http, accountSid, "ThisMonth", true)
+            lmRes := fetchPeriodSpend(ctx, http, accountSid, "LastMonth", true)
+            tm := tmRes.flag("ok") ? tmRes.get("spend") : jsonValue(null)
+            lm := lmRes.flag("ok") ? lmRes.get("spend") : jsonValue(null)
+            return Json { ok: true, item: withSpend(accRes.get("item"), tm, lm) }
+        }
+        if typeId == "subaccount" {
+            res := twilioGet(ctx, http, apiHost(), accountPath(id) + ".json", Json {})
+            if !res.flag("ok") { return res }
+            var spend = jsonValue(null)
+            if authMode == "auth-token" {
+                spRes := fetchPeriodSpend(ctx, http, id, "ThisMonth", false)
+                if spRes.flag("ok") { spend = spRes.get("spend") }
+            }
+            return Json { ok: true, item: withSpend(mapSubaccount(accountId, res.get("body")), spend, jsonValue(null)) }
+        }
+        if typeId == "verify-service" {
+            res := twilioGet(ctx, http, verifyHost(), "/v2/Services/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            r := mapVerifyService(accountId, res.get("body"))
+            summary := verifySummary(id)
+            if summary.kind() == "object" {
+                outputs := r.get("resolvedOutputs").set(verifySummaryKey(), jsonValue(summary.encode()))
+                return Json { ok: true, item: r.set("resolvedOutputs", outputs) }
+            }
+            return Json { ok: true, item: r }
+        }
+        if typeId == "messaging-service" {
+            res := twilioGet(ctx, http, messagingHost(), "/v1/Services/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            memRes := messagingMembership()
+            if !memRes.flag("ok") { return memRes }
+            entry := memRes.get("of").get("service:" + id)
+            cnt := entry.kind() == "object" ? entry.get("count") : jsonValue(null)
+            return Json { ok: true, item: mapMessagingService(accountId, res.get("body"), cnt) }
+        }
+        if typeId == "twiml-app" {
+            res := twilioGet(ctx, http, apiHost(), mainPath + "/Applications/" + pathEncode(id) + ".json", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapApplication(accountId, res.get("body")) }
+        }
+        if typeId == "usage-trigger" {
+            res := twilioGet(ctx, http, apiHost(), mainPath + "/Usage/Triggers/" + pathEncode(id) + ".json", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapUsageTrigger(accountId, res.get("body")) }
+        }
+        if typeId == "api-key" {
+            res := twilioGet(ctx, http, apiHost(), mainPath + "/Keys/" + pathEncode(id) + ".json", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapKey(accountId, res.get("body"), username) }
+        }
+
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Twilio plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    updateResourceInternal := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := pathEncode(externalIdOf(resourceId))
+        if typeId == "subaccount" {
+            hasStatus := fields.get("status").exists()
+            statusVal := hasStatus ? trim(fields.text("status")) : ""
+            if hasStatus && statusVal != "active" && statusVal != "suspended" {
+                return Json { ok: false, status: 400, error: "Twilio plugin: a subaccount's status can be active or suspended; delete it to close it" }
+            }
+            var form = setTextField(Json {}, "FriendlyName", fields, "friendlyName")
+            if hasStatus { form = form.set("Status", jsonValue(statusVal)) }
+            res := twilioPostForm(ctx, http, apiHost(), "/2010-04-01/Accounts/" + id + ".json", form)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapSubaccount(accountId, res.get("body")) }
+        }
+        if typeId == "phone-number" {
+            curRes := getResourceInternal(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return curRes }
+            owner := curRes.get("item").get("fields").text("ownerAccountSid")
+            ownerSid := owner != "" ? owner : accountSid
+            res := twilioPostForm(ctx, http, apiHost(), accountPath(ownerSid) + "/IncomingPhoneNumbers/" + id + ".json", callHandlersForm(fields))
+            if !res.flag("ok") { return res }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+        if typeId == "messaging-service" {
+            res := twilioPostForm(ctx, http, messagingHost(), "/v1/Services/" + id, messagingForm(fields))
+            if !res.flag("ok") { return res }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+        if typeId == "verify-service" {
+            res := twilioPostForm(ctx, http, verifyHost(), "/v2/Services/" + id, verifyForm(fields))
+            if !res.flag("ok") { return res }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+        if typeId == "twiml-app" {
+            res := twilioPostForm(ctx, http, apiHost(), mainPath + "/Applications/" + id + ".json", appForm(fields))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapApplication(accountId, res.get("body")) }
+        }
+        if typeId == "usage-trigger" {
+            res := twilioPostForm(ctx, http, apiHost(), mainPath + "/Usage/Triggers/" + id + ".json", usageTriggerForm(fields))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapUsageTrigger(accountId, res.get("body")) }
+        }
+        if typeId == "api-key" {
+            form := setTextField(Json {}, "FriendlyName", fields, "friendlyName")
+            res := twilioPostForm(ctx, http, apiHost(), mainPath + "/Keys/" + id + ".json", form)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapKey(accountId, res.get("body"), username) }
+        }
+        return Json { ok: false, status: 400, error: "Twilio plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            resolved := item.get("resolvedOutputs").get(outputKey)
+            if resolved.present() { return ClientReply.Ok(jsonValue(resolved.asText())) }
+            field := item.get("fields").get(outputKey)
+            if field.present() { return ClientReply.Ok(jsonValue(field.asText())) }
+            return ClientReply.Err("Twilio plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := typeId == "account" ? loadAccount(accountId) : getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fields := res.get("item").get("fields")
+            if typeId == "account" {
+                curr := fields.text("currency") != "" ? fields.text("currency") : "USD"
+                unit := fields.text("priceUnit") != "" ? fields.text("priceUnit") : "USD"
+                bal := money(fields.get("balance"), curr)
+                mtd := money(fields.get("monthToDate"), unit)
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Balance", value: bal != "" ? bal : "—" },
+                    Json { label: "This month", value: mtd != "" ? mtd : "—" }
+                ]))
+            }
+            if typeId == "phone-number" {
+                unit := fields.text("priceUnit") != "" ? fields.text("priceUnit") : "USD"
+                mp := money(fields.get("monthlyPrice"), unit)
+                t := fields.text("type")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Type", value: t != "" ? t : "—" },
+                    Json { label: "Monthly", value: mp != "" ? mp : "—" }
+                ]))
+            }
+            if typeId == "usage-trigger" {
+                prog := triggerProgress(fields)
+                hasProg := prog.kind() == "number"
+                p := hasProg ? prog.asNum() : 0
+                variant := !hasProg ? "default" : p >= 1 ? "status-error" : p >= 0.8 ? "status-degraded" : "status-healthy"
+                rep := fields.text("recurring")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Of threshold",
+                        value: hasProg ? "" + round(p * 100) + "%" : "—",
+                        variant
+                    },
+                    Json { label: "Repeats", value: rep != "" ? rep : "—" }
+                ]))
+            }
+            if typeId == "subaccount" {
+                st := fields.text("status")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: st != "" ? st : "—" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            rangeVal := rangeOrDefault(timeRange)
+            if typeId == "account" {
+                res := usageSeries(ctx, http, accountSid, true, rangeVal)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("items"))
+            }
+            if typeId == "subaccount" {
+                if authMode != "auth-token" { return ClientReply.Ok(jsonValue([])) }
+                res := usageSeries(ctx, http, externalIdOf(resourceId), false, rangeVal)
+                if !res.flag("ok") {
+                    if isAccessDeniedStatus(res.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                return ClientReply.Ok(res.get("items"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCostData: (opts: Json) => {
+            rangeVal := opts.get("range").kind() == "object" ? opts.get("range") : opts
+            subRes := subaccounts()
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            var refs: Json = jsonValue(null)
+            if !subRes.flag("denied") {
+                var arr: Json[] = []
+                for s in subRes.rows("items") {
+                    sid := s.text("sid")
+                    sname := s.text("friendly_name")
+                    arr.push(Json { sid, name: sname != "" ? sname : sid })
+                }
+                refs = jsonValue(arr)
+            }
+            costRes := fetchTwilioCostData(ctx, http, rangeVal, refs)
+            if !costRes.flag("ok") { return ClientReply.Err(costRes.text("error"), costRes.num("status")) }
+            return ClientReply.Ok(costRes.get("rows"))
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            res := twilioGet(ctx, http, apiHost(), mainPath + "/Balance.json", Json {})
+            if !res.flag("ok") {
+                if isAccessDeniedStatus(res.num("status")) {
+                    return ClientReply.Err("This Twilio credential cannot read the account balance. Use the auth token or a Main API key.", res.num("status"))
+                }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            body := res.get("body")
+            remaining := parseNumVal(body.get("balance"))
+            if remaining.kind() != "number" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            currency := toUpper(body.text("currency") != "" ? body.text("currency") : "USD")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    key: currency,
+                    label: "Account balance (" + currency + ")",
+                    remaining: remaining.asNum(),
+                    currency
+                }
+            ]))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            methodOptions := [
+                Json { id: "POST", label: "POST" },
+                Json { id: "GET", label: "GET" }
+            ]
+            toggleField := (key: string, label: string, description: string) => {
+                var cfg = Json {
+                    key,
+                    label,
+                    kind: "select",
+                    required: false,
+                    defaultValue: "",
+                    options: [
+                        Json { id: "", label: "Twilio default" },
+                        Json { id: "true", label: "On" },
+                        Json { id: "false", label: "Off" }
+                    ]
+                }
+                if description != "" { cfg = cfg.set("description", jsonValue(description)) }
+                return cfg
+            }
+
+            if typeId == "usage-trigger" {
+                recRes := twilioGetAll(ctx, http, apiHost(), mainPath + "/Usage/Records/ThisMonth.json", "usage_records", Json {}, "next_page_uri", true)
+                var records: Json[] = recRes.flag("ok") ? recRes.rows("items") : []
+                commonList := commonTriggerCategories()
+                var commonIds: string[] = []
+                for c in commonList { commonIds.push(c.text("id")) }
+
+                var extraRecs: Json[] = []
+                for r in records {
+                    cat := r.text("category")
+                    if cat != "" && !includes(commonIds, cat) {
+                        extraRecs.push(r)
+                    }
+                }
+                sortedExtra := sorted(extraRecs, (a: Json, b: Json) => compareText(a.text("category"), b.text("category")))
+                var options: Json[] = []
+                for c in commonList { options.push(c) }
+                for r in sortedExtra {
+                    cat := r.text("category")
+                    desc := r.text("description")
+                    var opt = Json {
+                        id: cat,
+                        label: desc != "" ? desc + " (" + cat + ")" : cat
+                    }
+                    pJson := parseNumVal(r.get("price"))
+                    if pJson.kind() == "number" && pJson.asNum() != 0 {
+                        pu := r.text("price_unit") != "" ? r.text("price_unit") : "USD"
+                        opt = opt.set("description", jsonValue("This month: " + money(pJson, pu)))
+                    }
+                    options.push(opt)
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "usageCategory",
+                            label: "Usage category",
+                            kind: "select",
+                            required: true,
+                            defaultValue: totalCategory(),
+                            description: "What to watch. Total spend with Price and Monthly makes a monthly budget alert.",
+                            options
+                        },
+                        Json {
+                            key: "triggerBy",
+                            label: "Measure",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "price",
+                            options: [
+                                Json { id: "price", label: "Price", description: "Money billed, in the account's currency." },
+                                Json { id: "count", label: "Count", description: "Number of events: messages, calls, lookups." },
+                                Json { id: "usage", label: "Usage", description: "Billable units: minutes for calls, messages for SMS." }
+                            ]
+                        },
+                        Json {
+                            key: "triggerValue",
+                            label: "Threshold",
+                            kind: "number",
+                            required: true,
+                            minValue: 0,
+                            description: "Fire when the measure reaches this value within the period."
+                        },
+                        Json {
+                            key: "recurring",
+                            label: "Repeats",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "monthly",
+                            options: [
+                                Json { id: "daily", label: "Every day" },
+                                Json { id: "monthly", label: "Every month" },
+                                Json { id: "yearly", label: "Every year" },
+                                Json { id: "", label: "Once (all-time usage)" }
+                            ]
+                        },
+                        Json {
+                            key: "callbackUrl",
+                            label: "Webhook URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://example.com/twilio-usage",
+                            description: "Twilio calls this when the trigger fires. An Infrawrench workflow's webhook URL works, and lets the workflow alert through Slack, Teams or paging."
+                        },
+                        Json {
+                            key: "callbackMethod",
+                            label: "Webhook method",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "POST",
+                            options: methodOptions
+                        },
+                        Json {
+                            key: "friendlyName",
+                            label: "Name",
+                            kind: "text",
+                            required: false,
+                            description: "Up to 64 characters."
+                        }
+                    ]
+                })
+            }
+            if typeId == "subaccount" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "friendlyName",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            description: "Up to 64 characters. Needs the auth token or a Main API key."
+                        }
+                    ]
+                })
+            }
+            if typeId == "messaging-service" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "friendlyName", label: "Name", kind: "text", required: true, description: "Up to 64 characters." },
+                        Json {
+                            key: "usecase",
+                            label: "Use case",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "undeclared",
+                            options: [
+                                Json { id: "notifications", label: "Notifications" },
+                                Json { id: "marketing", label: "Marketing" },
+                                Json { id: "verification", label: "Verification" },
+                                Json { id: "discussion", label: "Discussion" },
+                                Json { id: "poll", label: "Poll" },
+                                Json { id: "undeclared", label: "Undeclared" }
+                            ]
+                        },
+                        Json { key: "inboundRequestUrl", label: "Inbound webhook URL", kind: "text", required: false, placeholder: "https://example.com/sms" },
+                        Json { key: "statusCallback", label: "Delivery status callback URL", kind: "text", required: false },
+                        toggleField("stickySender", "Sticky sender", "Keep sending to a recipient from the same number."),
+                        toggleField("smartEncoding", "Smart encoding", "Keep messages in cheaper GSM-7 segments."),
+                        toggleField("areaCodeGeomatch", "Area code geomatch", "")
+                    ]
+                })
+            }
+            if typeId == "verify-service" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "friendlyName", label: "Name", kind: "text", required: true, description: "Shown in the verification message. Up to 30 characters." },
+                        Json { key: "codeLength", label: "Code length", kind: "number", required: false, defaultValue: "6", minValue: 4, maxValue: 10 },
+                        toggleField("lookupEnabled", "Look up numbers first", ""),
+                        toggleField("skipSmsToLandlines", "Skip SMS to landlines", ""),
+                        toggleField("doNotShareWarningEnabled", "Do-not-share warning", "")
+                    ]
+                })
+            }
+            if typeId == "twiml-app" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "friendlyName", label: "Name", kind: "text", required: true, description: "Up to 64 characters." },
+                        Json { key: "voiceUrl", label: "Voice URL", kind: "text", required: false, placeholder: "https://example.com/voice" },
+                        Json { key: "voiceMethod", label: "Voice method", kind: "select", required: false, defaultValue: "POST", options: methodOptions },
+                        Json { key: "smsUrl", label: "Messaging URL", kind: "text", required: false, placeholder: "https://example.com/sms" },
+                        Json { key: "smsMethod", label: "Messaging method", kind: "select", required: false, defaultValue: "POST", options: methodOptions },
+                        Json { key: "statusCallback", label: "Call status callback URL", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "api-key" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "friendlyName",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            description: "Creates a Standard API key on the main account. The secret is shown once, in the key's outputs."
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Twilio plugin: \"" + typeId + "\" cannot be created from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            name := trim(fields.text("friendlyName"))
+
+            if typeId == "usage-trigger" {
+                value := trim(fields.text("triggerValue"))
+                parsedVal := parseNumber(value)
+                if value == "" || !finite(parsedVal) || parsedVal < 0 {
+                    return ClientReply.Err("Twilio plugin: the threshold must be a number of zero or more", 0)
+                }
+                callback := trim(fields.text("callbackUrl"))
+                if !testPattern("^https?://", "i", callback) {
+                    return ClientReply.Err("Twilio plugin: the webhook URL must start with https:// or http://", 0)
+                }
+                usageCat := trim(fields.text("usageCategory"))
+                triggerBy := trim(fields.text("triggerBy"))
+                callbackMethod := trim(fields.text("callbackMethod"))
+                recurring := trim(fields.text("recurring"))
+                var form = Json {
+                    UsageCategory: usageCat != "" ? usageCat : totalCategory(),
+                    TriggerBy: triggerBy != "" ? triggerBy : "price",
+                    TriggerValue: value,
+                    CallbackUrl: callback,
+                    CallbackMethod: callbackMethod != "" ? callbackMethod : "POST"
+                }
+                if recurring != "" { form = form.set("Recurring", jsonValue(recurring)) }
+                if name != "" { form = form.set("FriendlyName", jsonValue(name)) }
+                res := twilioPostForm(ctx, http, apiHost(), mainPath + "/Usage/Triggers.json", form)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapUsageTrigger(accountId, res.get("body")))
+            }
+            if typeId == "subaccount" {
+                res := twilioPostForm(ctx, http, apiHost(), "/2010-04-01/Accounts.json", Json { FriendlyName: name })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSubaccount(accountId, res.get("body")))
+            }
+            if typeId == "messaging-service" {
+                res := twilioPostForm(ctx, http, messagingHost(), "/v1/Services", messagingForm(fields))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMessagingService(accountId, res.get("body"), jsonValue(0)))
+            }
+            if typeId == "verify-service" {
+                res := twilioPostForm(ctx, http, verifyHost(), "/v2/Services", verifyForm(fields))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVerifyService(accountId, res.get("body")))
+            }
+            if typeId == "twiml-app" {
+                res := twilioPostForm(ctx, http, apiHost(), mainPath + "/Applications.json", appForm(fields))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapApplication(accountId, res.get("body")))
+            }
+            if typeId == "api-key" {
+                res := twilioPostForm(ctx, http, apiHost(), mainPath + "/Keys.json", Json { FriendlyName: name })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapKey(accountId, res.get("body"), username))
+            }
+            return ClientReply.Err("Twilio plugin: \"" + typeId + "\" cannot be created from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateResourceInternal(typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            raw := externalIdOf(resourceId)
+            id := pathEncode(raw)
+
+            if typeId == "subaccount" {
+                res := twilioPostForm(ctx, http, apiHost(), "/2010-04-01/Accounts/" + id + ".json", Json { Status: "closed" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "phone-number" {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                owner := curRes.get("item").get("fields").text("ownerAccountSid")
+                ownerSid := owner != "" ? owner : accountSid
+                res := twilioDelete(ctx, http, apiHost(), accountPath(ownerSid) + "/IncomingPhoneNumbers/" + id + ".json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "messaging-service" {
+                res := twilioDelete(ctx, http, messagingHost(), "/v1/Services/" + id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "verify-service" {
+                res := twilioDelete(ctx, http, verifyHost(), "/v2/Services/" + id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "twiml-app" {
+                res := twilioDelete(ctx, http, apiHost(), mainPath + "/Applications/" + id + ".json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "usage-trigger" {
+                res := twilioDelete(ctx, http, apiHost(), mainPath + "/Usage/Triggers/" + id + ".json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "api-key" {
+                if raw == username {
+                    return ClientReply.Err("This is the API key this connection signs in with. Change the account's credentials first, then delete it.", 0)
+                }
+                res := twilioDelete(ctx, http, apiHost(), mainPath + "/Keys/" + id + ".json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Twilio plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("externalId")
+            accountId := resource.text("accountId")
+            if typeId == "subaccount" && (actionId == "suspend" || actionId == "reactivate") {
+                res := updateResourceInternal(typeId, resourceId, accountId, Json {
+                    status: actionId == "suspend" ? "suspended" : "active"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Twilio plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderTwilioDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderTwilioSidebar(resource)
+    }
+}

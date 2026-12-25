@@ -1,0 +1,177 @@
+import { jsonValue } from "std/json"
+import { join, trim } from "std/str"
+import { floor, ceil, round, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { slice } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { promFetch } from "./api"
+
+export func metricsWindowMs() number { return 21600000 }
+func maxSeries() number { return 20 }
+// Prometheus refuses range queries over 11,000 points per series.
+func maxPoints() number { return 11000 }
+
+export func seriesLabel(metric: Json, fallback: string) string {
+    if metric.kind() != "object" { return fallback }
+    name := metric.text("__name__")
+    var parts: string[] = []
+    for k in metric.keys() {
+        if k == "__name__" { continue }
+        parts.push(k + "=\"" + metric.text(k) + "\"")
+    }
+    combined := name + (parts.length > 0 ? "{" + join(parts, ", ") + "}" : "")
+    return combined != "" ? combined : fallback
+}
+
+// About 120 points per chart, in whole seconds.
+export func stepFor(windowMs: number) number {
+    return max(15, round(windowMs / 1000 / 120))
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" {
+        startVal := timeRange.get("startMs")
+        endVal := timeRange.get("endMs")
+        if startVal.kind() == "number" && endVal.kind() == "number" && endVal.asNum() > startVal.asNum() {
+            return Json { startMs: startVal.asNum(), endMs: endVal.asNum() }
+        }
+    }
+    endMs := now()
+    w := windowMs > 0 ? windowMs : metricsWindowMs()
+    return Json { startMs: endMs - w, endMs }
+}
+
+export func queryRangeRaw(ctx: Json, http: HttpHostServices, query: string, startS: number, endS: number, stepS: number) Json {
+    res := promFetch(ctx, http, "/api/v1/query_range", Json {
+        method: "POST",
+        form: true,
+        query: Json { query, start: startS, end: endS, step: stepS }
+    })
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    result := data.kind() == "object" ? data.get("result") : jsonValue(null)
+    if result.kind() != "array" {
+        return Json { ok: true, result: [] }
+    }
+    items := result.list()
+    if items.length > 0 && items[0].kind() == "number" {
+        return Json { ok: true, result: [] }
+    }
+    return Json { ok: true, result: items }
+}
+
+// A range query charted as up to MAX_SERIES series. `label` names a single-series result.
+export func queryRange(ctx: Json, http: HttpHostServices, query: string, timeRange: Json, label: string, unit: string) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    windowMs := endMs - startMs
+    step := max(stepFor(windowMs), ceil(windowMs / 1000 / maxPoints()))
+    res := queryRangeRaw(ctx, http, query, floor(startMs / 1000), floor(endMs / 1000), step)
+    if !res.flag("ok") { return res }
+    rawList := res.rows("result")
+    capped := rawList.length > maxSeries() ? slice(rawList, 0, maxSeries()) : rawList
+    var out: Json[] = []
+    for r in capped {
+        var seriesName = ""
+        if label != "" && rawList.length == 1 {
+            seriesName = label
+        } else if label != "" {
+            seriesName = trim(label + " " + seriesLabel(r.get("metric"), ""))
+        } else {
+            seriesName = seriesLabel(r.get("metric"), "value")
+        }
+        var pts: Json[] = []
+        for pair in r.rows("values") {
+            items := pair.list()
+            if items.length < 2 { continue }
+            tVal := items[0].kind() == "number" ? items[0].asNum() : parseNumber(items[0].asText())
+            vVal := items[1].kind() == "number" ? items[1].asNum() : parseNumber(items[1].asText())
+            if finite(tVal) && finite(vVal) {
+                pts.push(Json { timestamp: tVal * 1000, value: vVal })
+            }
+        }
+        var s = Json { label: seriesName, points: pts }
+        if unit != "" { s = s.set("unit", jsonValue(unit)) }
+        out.push(s)
+    }
+    return Json { ok: true, series: out }
+}
+
+// Instant query, flattened into table rows for the PromQL Editor tab.
+export func instantQuery(ctx: Json, http: HttpHostServices, query: string, timeVal: Json) Json {
+    var q = Json { query }
+    if timeVal.kind() == "number" {
+        q = q.set("time", timeVal)
+    }
+    res := promFetch(ctx, http, "/api/v1/query", Json {
+        method: "POST",
+        form: true,
+        query: q
+    })
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    resultType := data.kind() == "object" ? data.text("resultType") : ""
+    if resultType == "scalar" || resultType == "string" {
+        v := data.rows("result")
+        tSec := v.length > 0 ? (v[0].kind() == "number" ? v[0].asNum() : parseNumber(v[0].asText())) : 0
+        val := v.length > 1 ? v[1] : jsonValue(null)
+        return Json {
+            ok: true,
+            rows: [Json {
+                timestamp: isoFromMillis((finite(tSec) ? tSec : 0) * 1000),
+                value: val
+            }]
+        }
+    }
+    rawRows := data.kind() == "object" ? data.rows("result") : []
+    if resultType == "matrix" {
+        capped := rawRows.length > 200 ? slice(rawRows, 0, 200) : rawRows
+        var out: Json[] = []
+        for r in capped {
+            vals := r.rows("values")
+            tail := vals.length > 50 ? slice(vals, vals.length - 50, vals.length) : vals
+            metric := r.get("metric")
+            for pair in tail {
+                items := pair.list()
+                if items.length < 2 { continue }
+                tSec := items[0].kind() == "number" ? items[0].asNum() : parseNumber(items[0].asText())
+                vNum := items[1].kind() == "number" ? items[1].asNum() : parseNumber(items[1].asText())
+                var row = Json {}
+                if metric.kind() == "object" {
+                    for k in metric.keys() {
+                        row = row.set(k, jsonValue(metric.text(k)))
+                    }
+                }
+                row = row.set("value", finite(vNum) ? jsonValue(vNum) : jsonValue(null))
+                row = row.set("timestamp", jsonValue(isoFromMillis((finite(tSec) ? tSec : 0) * 1000)))
+                out.push(row)
+            }
+        }
+        return Json { ok: true, rows: out }
+    }
+
+    capped := rawRows.length > 5000 ? slice(rawRows, 0, 5000) : rawRows
+    var rows: Json[] = []
+    for r in capped {
+        var row = Json {}
+        metric := r.get("metric")
+        if metric.kind() == "object" {
+            for k in metric.keys() {
+                row = row.set(k, jsonValue(metric.text(k)))
+            }
+        }
+        sample := r.get("value")
+        if sample.kind() == "array" && sample.list().length >= 2 {
+            items := sample.list()
+            tSec := items[0].kind() == "number" ? items[0].asNum() : parseNumber(items[0].asText())
+            vNum := items[1].kind() == "number" ? items[1].asNum() : parseNumber(items[1].asText())
+            row = row.set("value", finite(vNum) ? jsonValue(vNum) : jsonValue(null))
+            row = row.set("timestamp", jsonValue(isoFromMillis((finite(tSec) ? tSec : 0) * 1000)))
+        } else {
+            row = row.set("value", jsonValue(null))
+            row = row.set("timestamp", jsonValue(null))
+        }
+        rows.push(row)
+    }
+    return Json { ok: true, rows }
+}

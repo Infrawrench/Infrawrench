@@ -1,0 +1,54 @@
+import { toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.flyio.net"
+}
+
+export func mapComponent(name: string) Json {
+    regionMatches := findMatches("^([A-Z]{3}) - ", "", name).list()
+    if regionMatches.length > 0 && regionMatches[0].list().length > 1 {
+        code := regionMatches[0].list()[1].asText()
+        if code != "" {
+            return Json { regions: [toLower(code)] }
+        }
+    }
+    planeMatches := findMatches("^Management Plane - ([A-Z]{3})$", "", name).list()
+    if planeMatches.length > 0 && planeMatches[0].list().length > 1 {
+        code := planeMatches[0].list()[1].asText()
+        if code != "" {
+            return Json { regions: [toLower(code)], services: ["Management Plane"] }
+        }
+    }
+    if name == "Machines API" || name == "Machines" {
+        return Json { services: [name], resourceTypes: ["machine"] }
+    }
+    if name == "Volumes" || name == "Persistent Storage (Volumes)" {
+        return Json { services: [name], resourceTypes: ["volume"] }
+    }
+    if name == "Customer Applications" {
+        return Json { services: [name], resourceTypes: ["app", "machine"] }
+    }
+    if name == "Certificates" {
+        return Json { services: [name], resourceTypes: ["certificate"] }
+    }
+    if name == "Anycast Proxy" {
+        return Json { services: [name], resourceTypes: ["app", "ip-allocation"] }
+    }
+    if name == "API" || name == "GraphQL API" || name == "Fly.io Platform" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    parsed := parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+    var active: Json[] = []
+    for inc in parsed {
+        if inc.text("state") == "resolved" { continue }
+        if inc.get("resolvedAt").present() && inc.text("resolvedAt") != "" { continue }
+        active.push(inc)
+    }
+    return active
+}

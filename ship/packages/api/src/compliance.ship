@@ -1,0 +1,408 @@
+import { includes } from "std/collections"
+import { uuid } from "std/crypto"
+import { HttpReply, httpBytes, httpJson, httpReply } from "std/http"
+import { jsonValue } from "std/json"
+import { trunc } from "std/math"
+import { testPattern } from "std/regex"
+import { len, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { currentMillis, currentUnixSec, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { definitions } from "./compliance_evidence"
+import { Period, frameworkOf, frameworkSummary, packOf, packParcel, readPeriod, settingWire, standingOf } from "./compliance_pack"
+import { emailConfigured, slackReady } from "./deliver"
+import { Outcome, broken, done, findRow, findRows, refusal, refused } from "./found"
+import { nextSendIso, sendProblem, sendScheduled, sentWire } from "./parcels"
+import { knownZone } from "./pdf_report"
+import { isTrue } from "./team"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+
+// Compliance: where each control stands, who owns it, and the evidence packs
+// people download or have sent to them.
+
+const SCHEDULES_PER_FRAMEWORK = 10
+const SCHEDULE_COLUMNS = "id, compliance_framework_id, cadence, send_day_of_month, hour, timezone, slack_channel_ids, teams_webhook_ids, email_recipients, enabled, next_send_at, last_sent_at, last_status, last_error, created_by_user_id, created_at, updated_at"
+
+func sorry(what: string, problem: string) HttpReply { return refusal(broken("[compliance] " + what, problem)) }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func bodyProblem(ctx: RouteContext) string {
+    if ctx.bodyJson.kind() == "object" { return "" }
+    return ctx.bodyJson.present() || trim(ctx.req.text()) == "null" ? "Request body must be an object" : "Invalid JSON body"
+}
+
+// ---------------------------------------------------------------------------
+// Status and packs
+// ---------------------------------------------------------------------------
+
+struct Wanted {
+    framework: Json
+    period: Period
+    status: number
+    problem: string
+}
+
+func wantedBy(ctx: RouteContext) Wanted {
+    period := readPeriod(ctx.req.queryParam("from"), ctx.req.queryParam("to"), currentMillis(ctx.services))
+    id := ctx.req.queryParam("framework")
+    fw := frameworkOf(id)
+    if period.problem != "" { return Wanted { framework: fw, period, status: 400, problem: period.problem } }
+    if id == "" { return Wanted { framework: fw, period, status: 400, problem: "framework is required" } }
+    return Wanted { framework: fw, period, status: 404, problem: fw.get("id").present() ? "" : "Unknown framework: " + id }
+}
+
+func showStatus(ctx: RouteContext) HttpReply {
+    wanted := wantedBy(ctx)
+    if wanted.problem != "" { return jsonError(wanted.status, wanted.problem) }
+    held := standingOf(ctx, paramOf(ctx, "orgId"), wanted.framework, wanted.period, false)
+    return held.problem != "" ? sorry("status", held.problem) : httpJson(200, held.status, Json {})
+}
+
+func downloadPack(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    wanted := wantedBy(ctx)
+    if wanted.problem != "" { return jsonError(wanted.status, wanted.problem) }
+    held := standingOf(ctx, orgId, wanted.framework, wanted.period, false)
+    if held.problem != "" { return sorry("pack", held.problem) }
+    pack := packOf(ctx, orgId, held, ctx.principal.email != "" ? ctx.principal.email : "A member", "")
+    if pack.problem != "" { return sorry("pack", pack.problem) }
+    // It discloses the audit log, who holds access and every open risk.
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "compliance.pack_exported", "organization", orgId, Json { framework: wanted.framework.text("id"), "from": wanted.period.first, to: wanted.period.last, files: pack.files })
+    return httpBytes(200, Json {
+        "content-type": "application/zip", "content-disposition": "attachment; filename=\"" + pack.name + "\"; filename*=UTF-8''" + pack.name, "content-length": "" + pack.content.size(), "cache-control": "private, no-store"
+    }, pack.content)
+}
+
+// ---------------------------------------------------------------------------
+// What was decided about a control
+// ---------------------------------------------------------------------------
+
+func controlProblem(frameworkId: string, controlId: string) string {
+    fw := frameworkOf(frameworkId)
+    if !fw.get("id").present() { return "Unknown framework: " + frameworkId }
+    for c in fw.rows("controls") { if c.text("id") == controlId { return "" } }
+    return "Unknown control " + controlId + " in " + fw.text("name")
+}
+
+func listControls(ctx: RouteContext) HttpReply {
+    wanted := ctx.req.queryParam("framework")
+    if wanted != "" && !frameworkOf(wanted).get("id").present() { return jsonError(404, "Unknown framework: " + wanted) }
+    found := findRows(
+        ctx.db, "SELECT * FROM compliance_control_settings WHERE organization_id = $1" + (wanted != "" ? " AND framework_id = $2" : ""),
+        wanted != "" ? [jsonValue(paramOf(ctx, "orgId")), jsonValue(wanted)] : [jsonValue(paramOf(ctx, "orgId"))]
+    )
+    if found.problem != "" { return sorry("controls", found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(settingWire(row)) }
+    return httpJson(200, Json { settings: jsonValue(out) }, Json {})
+}
+
+func controlKey(ctx: RouteContext) Json[] { return [jsonValue(paramOf(ctx, "orgId")), jsonValue(paramOf(ctx, "frameworkId")), jsonValue(paramOf(ctx, "controlId"))] }
+
+func showControl(ctx: RouteContext) HttpReply {
+    problem := controlProblem(paramOf(ctx, "frameworkId"), paramOf(ctx, "controlId"))
+    if problem != "" { return jsonError(404, problem) }
+    found := findRow(ctx.db, "SELECT * FROM compliance_control_settings WHERE organization_id = $1 AND framework_id = $2 AND control_id = $3", controlKey(ctx))
+    if found.problem != "" { return sorry("control", found.problem) }
+    return found.row.present() ? httpJson(200, settingWire(found.row), Json {}) : jsonError(404, "No decision is stored for this control")
+}
+
+func decisionProblem(body: Json) string {
+    reason := trim(body.text("justification"))
+    if !body.flag("applicable") && reason == "" { return "A control marked not applicable needs a justification." }
+    if len(reason) > 2000 { return "The justification can be at most 2000 characters." }
+    if len(trim(body.text("notes"))) > 2000 { return "Notes can be at most 2000 characters." }
+    if len(trim(body.text("ownerLabel"))) > 200 { return "The owner label can be at most 200 characters." }
+    return body.text("ownerUserId") != "" && trim(body.text("ownerLabel")) != "" ? "Pick a member or type an owner label, not both." : ""
+}
+
+func decideControl(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    unread := bodyProblem(ctx)
+    if unread != "" { return jsonError(400, unread) }
+    if body.get("applicable").kind() != "boolean" { return jsonError(400, "applicable must be a boolean") }
+    for key in ["justification", "ownerUserId", "ownerLabel", "notes"] {
+        if body.get(key).present() && body.get(key).kind() != "string" { return jsonError(400, key + " must be a string or null") }
+    }
+    unknown := controlProblem(paramOf(ctx, "frameworkId"), paramOf(ctx, "controlId"))
+    if unknown != "" { return jsonError(404, unknown) }
+    problem := decisionProblem(body)
+    if problem != "" { return jsonError(400, problem) }
+    owner := trim(body.text("ownerUserId"))
+    if owner != "" {
+        member := findRow(ctx.db, "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [jsonValue(orgId), jsonValue(owner)])
+        if member.problem != "" { return sorry("owner", member.problem) }
+        if !member.row.present() { return jsonError(400, "The owner must be a member of this organization") }
+    }
+    key := controlKey(ctx)
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO compliance_control_settings (organization_id, framework_id, control_id, applicable, justification, owner_user_id, owner_label, notes, updated_by_user_id, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) " +
+            "ON CONFLICT (organization_id, framework_id, control_id) DO UPDATE SET applicable = excluded.applicable, justification = excluded.justification, owner_user_id = excluded.owner_user_id, owner_label = excluded.owner_label, " +
+            "notes = excluded.notes, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at RETURNING *",
+        [
+            key[0], key[1], key[2], jsonValue(body.flag("applicable")), orNull(trim(body.text("justification"))), orNull(owner), orNull(trim(body.text("ownerLabel"))), orNull(trim(body.text("notes"))), orNull(ctx.principal.userId),
+            jsonValue(isoFromMillis(currentMillis(ctx.services)))
+        ]
+    )
+    if saved.problem != "" { return sorry("control", saved.problem) }
+    setting := settingWire(saved.row)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "compliance.control.updated", "compliance_control", paramOf(ctx, "frameworkId") + "/" + paramOf(ctx, "controlId"), Json {
+        applicable: setting.get("applicable"), ownerUserId: setting.get("ownerUserId"), ownerLabel: setting.get("ownerLabel")
+    })
+    return httpJson(200, setting, Json {})
+}
+
+func forgetControl(ctx: RouteContext) HttpReply {
+    problem := controlProblem(paramOf(ctx, "frameworkId"), paramOf(ctx, "controlId"))
+    if problem != "" { return jsonError(404, problem) }
+    gone := findRow(ctx.db, "DELETE FROM compliance_control_settings WHERE organization_id = $1 AND framework_id = $2 AND control_id = $3 RETURNING control_id", controlKey(ctx))
+    if gone.problem != "" { return sorry("control", gone.problem) }
+    if !gone.row.present() { return jsonError(404, "No decision is stored for this control") }
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "compliance.control.reset", "compliance_control", paramOf(ctx, "frameworkId") + "/" + paramOf(ctx, "controlId"), Json {})
+    return httpReply(204, Json {}, "")
+}
+
+// ---------------------------------------------------------------------------
+// Packs on a schedule
+// ---------------------------------------------------------------------------
+
+func scheduleWire(row: Json) Json {
+    list := (column: string) => jsonValue(stringsOf(jsonColumn(row, column)))
+    return Json {
+        id: row.get("id"), frameworkId: row.get("compliance_framework_id"), cadence: row.get("cadence"), sendDayOfMonth: row.get("send_day_of_month"), hour: row.get("hour"), timezone: row.get("timezone"),
+        slackChannelIds: list("slack_channel_ids"), teamsWebhookIds: list("teams_webhook_ids"), emailRecipients: list("email_recipients"), enabled: isTrue(row, "enabled"), nextSendAt: timeOrNull(row, "next_send_at"),
+        lastSentAt: timeOrNull(row, "last_sent_at"), lastStatus: row.get("last_status"), lastError: row.get("last_error"), createdByUserId: row.get("created_by_user_id"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func areTexts(value: Json) bool {
+    if value.kind() != "array" { return false }
+    for item in value.list() { if item.kind() != "string" { return false } }
+    return true
+}
+
+func shapeProblem(body: Json) string {
+    if body.get("frameworkId").kind() != "string" { return "frameworkId is required" }
+    if body.text("cadence") != "monthly" && body.text("cadence") != "quarterly" { return "cadence must be \"monthly\" or \"quarterly\"" }
+    if body.get("hour").kind() != "number" { return "hour must be a number" }
+    if body.get("timezone").kind() != "string" { return "timezone is required" }
+    if body.get("enabled").kind() != "boolean" { return "enabled must be a boolean" }
+    if body.get("sendDayOfMonth").exists() && body.get("sendDayOfMonth").kind() != "number" { return "sendDayOfMonth must be a number" }
+    for key in ["emailRecipients", "slackChannelIds", "teamsWebhookIds"] {
+        if body.get(key).exists() && !areTexts(body.get(key)) { return key + " must be an array of strings" }
+    }
+    return ""
+}
+
+func within(n: number, low: number, high: number) bool { return trunc(n) == n && n >= low && n <= high }
+
+func distinct(items: string[]) string[] {
+    var out: string[] = []
+    for item in items { if !includes(out, item) { out.push(item) } }
+    return out
+}
+
+// How many of these the organization is connected to.
+func connected(ctx: RouteContext, sql: string, ids: string[]) Outcome {
+    known := findRows(ctx.db, sql, [jsonValue(paramOf(ctx, "orgId"))])
+    if known.problem != "" { return broken("[compliance] destinations", known.problem) }
+    var have: string[] = []
+    for row in known.rows { have.push(row.text("id")) }
+    for id in ids { if !includes(have, id) { return refused(400, "") } }
+    return done(Json {})
+}
+
+const LIVE_CHANNELS = "SELECT c.id, c.channel_name FROM slack_channels c JOIN slack_installations i ON i.id = c.installation_id WHERE c.organization_id = $1 AND i.deleted_at IS NULL ORDER BY c.channel_name"
+const LIVE_WEBHOOKS = "SELECT id, label FROM msteams_webhooks WHERE organization_id = $1 ORDER BY label"
+
+func readSchedule(ctx: RouteContext) Outcome {
+    body := ctx.bodyJson
+    wrong := (problem: string) => refused(400, problem)
+    fw := body.text("frameworkId")
+    if fw == "" { return wrong("framework is required") }
+    if !frameworkOf(fw).get("id").present() { return refused(404, "Unknown framework: " + fw) }
+    day := body.get("sendDayOfMonth").exists() ? body.num("sendDayOfMonth") : 1
+    if !within(day, 1, 31) { return wrong("sendDayOfMonth must be 1 through 31 (31 clamps to the month's last day)") }
+    if !within(body.num("hour"), 0, 23) { return wrong("hour must be an integer from 0 to 23") }
+    zone := body.text("timezone")
+    if knownZone(zone) == "" { return wrong("Unknown time zone: " + zone) }
+    var emails: string[] = []
+    for raw in stringsOf(body.get("emailRecipients")) {
+        address := toLower(trim(raw))
+        if address == "" { return wrong("Email address is required") }
+        if len(address) > 320 { return wrong("That email address is too long") }
+        if !testPattern("^[^\\s@,;]+@[^\\s@,;.]+(\\.[^\\s@,;.]+)+$", "", address) { return wrong("That doesn't look like an email address") }
+        emails.push(address)
+    }
+    emails = distinct(emails)
+    if emails.length > 20 { return wrong("At most 20 email recipients per schedule") }
+    channels := distinct(stringsOf(body.get("slackChannelIds")))
+    if channels.length > 20 { return wrong("At most 20 Slack channels per schedule") }
+    slack := connected(ctx, LIVE_CHANNELS, channels)
+    if slack.status == 500 { return slack }
+    if slack.status != 200 { return wrong("One or more Slack channels are unknown or their workspace was disconnected") }
+    webhooks := distinct(stringsOf(body.get("teamsWebhookIds")))
+    if webhooks.length > 20 { return wrong("At most 20 Teams webhooks per schedule") }
+    teams := connected(ctx, LIVE_WEBHOOKS, webhooks)
+    if teams.status == 500 { return teams }
+    if teams.status != 200 { return wrong("One or more Teams webhooks are unknown") }
+    if emails.length + channels.length + webhooks.length == 0 { return wrong("A schedule needs at least one destination; a Slack channel, a Teams webhook, or an email address") }
+    return done(Json {
+        frameworkId: fw, cadence: body.text("cadence"), sendDay: 1, sendDayOfMonth: day, hour: body.num("hour"), timezone: zone, enabled: body.flag("enabled"),
+        slackChannelIds: jsonValue(channels), teamsWebhookIds: jsonValue(webhooks), emailRecipients: jsonValue(emails)
+    })
+}
+
+// The columns a create and an update both write, from $3 on.
+func scheduleValues(ctx: RouteContext, given: Json) Json[] {
+    now := currentUnixSec(ctx.services)
+    return [
+        given.get("frameworkId"), given.get("cadence"), given.get("sendDayOfMonth"), given.get("hour"), given.get("timezone"), jsonValue(given.get("slackChannelIds").encode()), jsonValue(given.get("teamsWebhookIds").encode()),
+        jsonValue(given.get("emailRecipients").encode()), given.get("enabled"), orNull(nextSendIso(given, now)), jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    ]
+}
+
+func listSchedules(ctx: RouteContext) HttpReply {
+    wanted := ctx.req.queryParam("framework")
+    found := findRows(
+        ctx.db, "SELECT " + SCHEDULE_COLUMNS + " FROM report_notifications WHERE organization_id = $1 AND " + (wanted != "" ? "compliance_framework_id = $2" : "compliance_framework_id IS NOT NULL") + " ORDER BY created_at, id",
+        wanted != "" ? [jsonValue(paramOf(ctx, "orgId")), jsonValue(wanted)] : [jsonValue(paramOf(ctx, "orgId"))]
+    )
+    if found.problem != "" { return sorry("schedules", found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(scheduleWire(row)) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func listTargets(ctx: RouteContext) HttpReply {
+    org := [jsonValue(paramOf(ctx, "orgId"))]
+    channels := findRows(ctx.db, LIVE_CHANNELS, org)
+    webhooks := findRows(ctx.db, LIVE_WEBHOOKS, org)
+    problem := channels.problem != "" ? channels.problem : webhooks.problem
+    if problem != "" { return sorry("targets", problem) }
+    var slack: Json[] = []
+    if slackReady() { for c in channels.rows { slack.push(Json { id: c.get("id"), label: "#" + c.text("channel_name") }) } }
+    var teams: Json[] = []
+    for w in webhooks.rows { teams.push(Json { id: w.get("id"), label: w.get("label") }) }
+    return httpJson(200, Json { slackChannels: jsonValue(slack), teamsWebhooks: jsonValue(teams), emailAvailable: emailConfigured() }, Json {})
+}
+
+func scheduleOf(ctx: RouteContext) Outcome {
+    found := findRow(
+        ctx.db, "SELECT " + SCHEDULE_COLUMNS + " FROM report_notifications WHERE id = $1 AND organization_id = $2 AND compliance_framework_id IS NOT NULL", [jsonValue(paramOf(ctx, "id")), jsonValue(paramOf(ctx, "orgId"))]
+    )
+    if found.problem != "" { return broken("[compliance] schedule", found.problem) }
+    return found.row.present() ? done(scheduleWire(found.row)) : refused(404, "Schedule not found")
+}
+
+func showSchedule(ctx: RouteContext) HttpReply {
+    held := scheduleOf(ctx)
+    return held.problem != "" ? refusal(held) : httpJson(200, held.value, Json {})
+}
+
+func createSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    problem := bodyProblem(ctx) != "" ? bodyProblem(ctx) : shapeProblem(ctx.bodyJson)
+    if problem != "" { return jsonError(400, problem) }
+    given := readSchedule(ctx)
+    if given.problem != "" { return refusal(given) }
+    held := findRow(ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM report_notifications WHERE organization_id = $1 AND compliance_framework_id = $2", [jsonValue(orgId), given.value.get("frameworkId")])
+    if held.problem != "" { return sorry("schedules", held.problem) }
+    if held.row.num("n") >= SCHEDULES_PER_FRAMEWORK { return jsonError(400, "A framework can have at most " + SCHEDULES_PER_FRAMEWORK + " pack schedules") }
+    var args: Json[] = [jsonValue(uuid()), jsonValue(orgId)]
+    for value in scheduleValues(ctx, given.value) { args.push(value) }
+    args.push(orNull(ctx.principal.userId))
+    args.push(args[12])
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO report_notifications (id, organization_id, compliance_framework_id, cadence, send_day_of_month, hour, timezone, slack_channel_ids, teams_webhook_ids, email_recipients, enabled, next_send_at, updated_at, created_by_user_id, created_at, send_day, attach_pdf) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, TRUE) RETURNING " + SCHEDULE_COLUMNS,
+        args
+    )
+    if saved.problem != "" { return sorry("schedule", saved.problem) }
+    created := scheduleWire(saved.row)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "compliance.schedule.create", "compliance_pack_schedule", created.text("id"), Json { frameworkId: created.get("frameworkId"), cadence: created.get("cadence"), recipients: created.rows("emailRecipients").length })
+    return httpJson(201, created, Json {})
+}
+
+// Everything is replaced, and what went wrong before is forgotten.
+func updateSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    problem := bodyProblem(ctx) != "" ? bodyProblem(ctx) : shapeProblem(ctx.bodyJson)
+    if problem != "" { return jsonError(400, problem) }
+    held := scheduleOf(ctx)
+    if held.problem != "" { return refusal(held) }
+    given := readSchedule(ctx)
+    if given.problem != "" { return refusal(given) }
+    var args: Json[] = [jsonValue(paramOf(ctx, "id")), jsonValue(orgId)]
+    for value in scheduleValues(ctx, given.value) { args.push(value) }
+    saved := findRow(
+        ctx.db,
+        "UPDATE report_notifications SET compliance_framework_id = $3, cadence = $4, send_day_of_month = $5, hour = $6, timezone = $7, slack_channel_ids = $8, teams_webhook_ids = $9, email_recipients = $10, enabled = $11, next_send_at = $12, updated_at = $13, " +
+            "send_day = 1, attempt_count = 0, last_status = NULL, last_error = NULL WHERE id = $1 AND organization_id = $2 RETURNING " + SCHEDULE_COLUMNS,
+        args
+    )
+    if saved.problem != "" { return sorry("schedule", saved.problem) }
+    if !saved.row.present() { return jsonError(404, "Schedule not found") }
+    updated := scheduleWire(saved.row)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "compliance.schedule.update", "compliance_pack_schedule", updated.text("id"), Json { frameworkId: updated.get("frameworkId"), cadence: updated.get("cadence"), enabled: updated.get("enabled") })
+    return httpJson(200, updated, Json {})
+}
+
+func deleteSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    gone := findRow(ctx.db, "DELETE FROM report_notifications WHERE id = $1 AND organization_id = $2 AND compliance_framework_id IS NOT NULL RETURNING id", [jsonValue(paramOf(ctx, "id")), jsonValue(orgId)])
+    if gone.problem != "" { return sorry("schedule", gone.problem) }
+    if !gone.row.present() { return jsonError(404, "Schedule not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "compliance.schedule.delete", "compliance_pack_schedule", paramOf(ctx, "id"), Json {})
+    return httpReply(204, Json {}, "")
+}
+
+// The pack the next delivery would carry, sent now.
+func sendNow(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    held := scheduleOf(ctx)
+    if held.problem != "" { return refusal(held) }
+    fw := held.value.text("frameworkId")
+    if !frameworkOf(fw).get("id").present() { return jsonError(404, "Unknown framework: " + fw) }
+    parcel := packParcel(ctx, orgId, held.value)
+    if parcel.problem != "" { return sorry("pack", parcel.problem) }
+    sent := sendScheduled(ctx.services, orgId, paramOf(ctx, "id"), parcel, true)
+    routed := sent.outcome.routed
+    if routed.attempted == 0 { return jsonError(400, "This schedule has no live destinations. Add an email recipient or pick a Slack channel.") }
+    if routed.succeeded == 0 {
+        onlyMail := routed.attempted == routed.email.attempted && !emailConfigured()
+        return jsonError(400, onlyMail ? sendProblem(sent) : "The evidence pack could not be delivered to any of its " + routed.attempted + " destination(s).")
+    }
+    return httpJson(200, sentWire(sent).merge(Json { pdfAttached: true, slackFilesUploaded: sent.slackFiles }), Json {})
+}
+
+func listFrameworks(_ctx: RouteContext) HttpReply {
+    var out: Json[] = []
+    for fw in definitions().rows("frameworks") { out.push(frameworkSummary(fw)) }
+    return httpJson(200, Json { frameworks: jsonValue(out) }, Json {})
+}
+
+export func complianceRoutes() Route[] {
+    base := "/api/org/:orgId/compliance"
+    one := base + "/controls/:frameworkId/:controlId"
+    route := (method: string, pattern: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern, auth: "org", permission, handler }
+    return [
+        route("GET", base + "/frameworks", "audit:read", listFrameworks),
+        route("GET", base, "audit:read", showStatus),
+        route("GET", base + "/pack", "audit:read", downloadPack),
+        route("GET", base + "/controls", "audit:read", listControls),
+        route("GET", one, "audit:read", showControl),
+        route("PUT", one, "org:settings:write", decideControl),
+        route("DELETE", one, "org:settings:write", forgetControl),
+        route("GET", base + "/schedules", "audit:read", listSchedules),
+        route("GET", base + "/schedules/targets", "org:settings:write", listTargets),
+        route("POST", base + "/schedules", "org:settings:write", createSchedule),
+        route("GET", base + "/schedules/:id", "audit:read", showSchedule),
+        route("PUT", base + "/schedules/:id", "org:settings:write", updateSchedule),
+        route("DELETE", base + "/schedules/:id", "org:settings:write", deleteSchedule),
+        route("POST", base + "/schedules/:id/send", "org:settings:write", sendNow)
+    ]
+}

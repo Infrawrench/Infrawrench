@@ -1,0 +1,212 @@
+import { len, trim, toLower, toUpper } from "std/str"
+import { testPattern } from "std/regex"
+import { round, finite, abs, parseNumber } from "std/math"
+import { dateDaysAgo } from "std/time"
+import { uuid } from "std/crypto"
+import { compareText, map } from "std/collections"
+import { validDay } from "../dates"
+import { saveRecord } from "./feeds"
+import { metricRules } from "./metricRuleModel"
+
+export func allocationInfo(topic: string) Json {
+    if topic == "filters" {
+        return Json { root: "/saved-cost-filters", noun: "saved filter", create: "New filter",
+            summary: "Named filters used by graphs, reports and budgets. Editing one updates everything using it.",
+            empty: "No saved filters yet. Build filter rows in any cost editor and choose “Save these rows as a filter”, or create one here." }
+    }
+    if topic == "scenarios" {
+        return Json { root: "/cost-scenarios", noun: "scenario model", create: "New scenario",
+            summary: "Known future costs the trend can’t see, like a purchase or a migration. Drawn beside the forecast; recorded spend is never changed.",
+            empty: "No scenario models yet. Create one for spend you know is coming, like a new team next quarter." }
+    }
+    return Json { root: "/business-metrics", noun: "business metric", create: "New metric",
+        summary: "Report a business number daily (customers, requests, GB) and any cost graph can divide spend by it." }
+}
+
+export func adjustmentDraft() Json {
+    return Json { id: uuid(), label: "", kind: "one_off", startDate: dateDaysAgo(0), endDate: "", period: "monthly", value: "", scope: [] }
+}
+
+export func allocationDraft(topic: string, original: Json) Json {
+    if original.text("id") == "" {
+        return Json { name: "", key: "", description: "", unit: "", kind: "count", currency: "USD", filters: [], costScope: [], adjustments: [] }
+    }
+    if topic != "scenarios" { return original }
+    return original.set("adjustments",map(original.rows("adjustments"),(entry: Json) =>
+        entry.set("value",entry.text("kind") == "rate_change" ? entry.text("percent") : "" + entry.num("amountCents")/100)))
+}
+
+export func changeAdjustment(draft: Json, item: Json, action: string) Json {
+    var rows: Json[] = []
+    for previous in draft.rows("adjustments") {
+        if previous.text("id") != item.text("id") { rows.push(previous) }
+        else if action == "update" { rows.push(item) }
+    }
+    if action == "add" { rows.push(item) }
+    return draft.set("adjustments",rows)
+}
+
+func adjustment(item: Json, code: string) Json {
+    label := trim(item.text("label"))
+    kind := item.text("kind")
+    first := item.text("startDate")
+    end := item.text("endDate")
+    value := parseNumber(item.text("value"))
+    if label == "" || len(label) > 120 { return Json { error: "Every adjustment needs a label of up to 120 characters." } }
+    if item.flag("invalid") || item.rows("scope").length > 20 { return Json { error: "Check the adjustment’s scope and use at most 20 terms." } }
+    if !validDay(first) { return Json { error: "Every adjustment needs a valid start date." } }
+    if !finite(value) || value == 0 { return Json { error: "Enter a non-zero adjustment." } }
+    var output = Json { id: item.text("id"), label, kind, startDate: first, endDate: null, amountCents: null, currency: null, period: null, percent: null, scope: item.rows("scope") }
+    if kind != "one_off" && end != "" {
+        if !validDay(end) || compareText(first,end) > 0 { return Json { error: "Check the adjustment’s end date." } }
+        output = output.set("endDate",end)
+    }
+    if kind == "rate_change" {
+        if value < -100 || value > 1000 { return Json { error: "Enter a change from -100% to 1000%." } }
+        return output.set("percent",value)
+    }
+    if round(value*100) == 0 || abs(value) > 1e9 { return Json { error: "Check the adjustment amount." } }
+    output = output.set("amountCents",round(value*100)).set("currency",code)
+    if kind == "recurring" { output = output.set("period",item.text("period") == "daily" ? "daily" : "monthly") }
+    return output
+}
+
+export func allocationSave(topic: string, input: Json) Json {
+    name := trim(input.text("name"))
+    detail := trim(input.text("description"))
+    code := toUpper(trim(input.text("currency")))
+    if name == "" || len(name) > 120 { return Json { error: "Enter a name of up to 120 characters." } }
+    if len(detail) > 2000 { return Json { error: "Keep the description under 2,000 characters." } }
+    if input.flag("invalid") { return Json { error: "Fix the filter query before saving." } }
+    var body = Json { name }
+    if detail != "" { body = body.set("description",detail) }
+    if topic == "filters" {
+        if input.rows("filters").length == 0 { return Json { error: "Add at least one filter row." } }
+        if input.rows("filters").length > 50 { return Json { error: "Use at most 50 filters." } }
+        body = body.set("filters",input.rows("filters"))
+    } else if topic == "metrics" {
+        key := toLower(trim(input.text("key")))
+        unit := trim(input.text("unit"))
+        if !testPattern("^[a-z0-9][a-z0-9_.-]*$","",key) || len(key) > 64 { return Json { error: "Enter a valid metric key of up to 64 characters." } }
+        if unit == "" || len(unit) > 32 { return Json { error: "Enter a unit of up to 32 characters." } }
+        body = body.set("key",key).set("unit",unit).set("kind",input.text("kind")).set("costScope",input.rows("costScope"))
+        if input.text("kind") == "currency" {
+            if !testPattern("^[A-Z]{3}$","",code) { return Json { error: "Enter a three-letter currency code." } }
+            body = body.set("currency",code)
+        }
+        if input.text("kind") != "count" && input.text("kind") != "currency" { return Json { error: "Choose a metric kind." } }
+        if input.rows("costScope").length > 50 { return Json { error: "Use at most 50 cost scope filters." } }
+        rules := metricRules(input)
+        if rules.text("error") != "" { return rules }
+        body = body.set("labelMappings",rules.rows("labelMappings"))
+        if input.get("thresholds").present() { body = body.set("thresholds",rules.rows("thresholds")) }
+        if input.get("savedFilterId").present() { body = body.set("savedFilterId",input.get("savedFilterId")) }
+    } else if topic == "scenarios" {
+        if !testPattern("^[A-Z]{3}$","",code) { return Json { error: "Currency must be a three-letter code, e.g. USD." } }
+        if input.rows("adjustments").length == 0 || input.rows("adjustments").length > 50 {
+            return Json { error: "A scenario model needs between 1 and 50 adjustments." }
+        }
+        var entries: Json[] = []
+        for item in input.rows("adjustments") {
+            row := adjustment(item,code)
+            if row.text("error") != "" { return row }
+            entries.push(row)
+        }
+        body = body.set("currency",code).set("adjustments",entries)
+    } else { return Json { error: "Invalid cost object." } }
+    return saveRecord(allocationInfo(topic).text("root"),input.text("id"),body)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func business_metrics_and_saved_filters_retain_labels_scope_and_thresholds_through_edits() {
+        f := Json { dimension: "provider", op: "in", values: ["aws"] }
+        original := Json {
+            name: "Customers",
+            key: "customer_count",
+            kind: "count",
+            unit: "customer",
+            costScope: [f],
+            savedFilterId: "stored",
+            labelMappings: [],
+            thresholds: []
+        }
+        edit := allocationDraft("metrics", original.merge(Json { id: "active", key: "CUSTOMER_COUNT" }))
+        assert(allocationSave("metrics", edit).equivalent(Json {
+            method: "PUT",
+            path: "/business-metrics/active",
+            body: original
+        }))
+
+        badPatches := [
+            Json { name: "" },
+            Json { unit: " " },
+            Json { key: " has spaces " },
+            Json { kind: "currency", currency: "US" },
+            Json { invalid: true }
+        ]
+        for patch in badPatches {
+            assert(allocationSave("metrics", original.merge(patch)).text("error") != "")
+        }
+
+        saved := allocationDraft("filters", Json {}).set("name", "AWS")
+        assert(allocationSave("filters", saved).text("error") != "")
+        assert(allocationSave("filters", saved.set("filters", [f])).equivalent(Json {
+            method: "POST",
+            path: "/saved-cost-filters",
+            body: Json { name: "AWS", filters: [f] }
+        }))
+    }
+
+    [test]
+    func scenario_changes_preserve_stable_ids_and_build_valid_adjustments() {
+        draft := allocationDraft("scenarios", Json {}).set("name", "Migration").set("currency", "gbp")
+        first := adjustmentDraft()
+            .set("startDate", "2026-07-08")
+            .set("label", "Migration")
+            .set("value", "1400.12")
+        next := adjustmentDraft()
+            .set("startDate", "2026-08-01")
+            .set("label", "Support")
+            .set("kind", "recurring")
+            .set("value", "-125")
+        last := adjustmentDraft()
+            .set("startDate", "2026-09-01")
+            .set("label", "Discount")
+            .set("kind", "rate_change")
+            .set("value", "-10")
+
+        var updated = draft
+        for row in [first, next, last] {
+            updated = changeAdjustment(updated, row, "add")
+        }
+        submit := allocationSave("scenarios", updated)
+        assertEq(submit.text("error"), "")
+        assertEq(submit.text("method"), "POST")
+        assertEq(submit.text("path"), "/cost-scenarios")
+        adjs := submit.get("body").rows("adjustments")
+        assertEq(adjs.length, 3)
+        assertEq(adjs[0].num("amountCents"), 140012)
+        assertEq(adjs[1].num("amountCents"), -12500)
+        assertEq(adjs[2].get("amountCents").kind(), "null")
+        assertEq(adjs[2].num("percent"), -10)
+        assertEq(adjs[1].text("period"), "monthly")
+
+        roundTrip := allocationSave("scenarios", allocationDraft("scenarios", submit.get("body").set("id", "M")))
+        assert(roundTrip.get("body").equivalent(submit.get("body")))
+        assertEq(changeAdjustment(updated, last, "delete").rows("adjustments").length, 2)
+
+        invalids := [
+            last.set("value", "-101"),
+            first.set("value", "0"),
+            next.set("endDate", "2026-01-01"),
+            next.set("invalid", true)
+        ]
+        for bad in invalids {
+            assert(allocationSave("scenarios", changeAdjustment(updated, bad, "update")).text("error") != "")
+        }
+    }
+}

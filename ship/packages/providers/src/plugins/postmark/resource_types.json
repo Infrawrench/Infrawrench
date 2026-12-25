@@ -1,0 +1,818 @@
+[
+  {
+    "id": "postmark-server",
+    "description": "A Postmark server: a project with its own API tokens, message streams, webhooks, templates and sending stats. Edit tracking, inbound and SMTP settings, or create and delete servers with an account token.",
+    "secretExportTemplates": [
+      {
+        "id": "server-token",
+        "displayName": "Server API token",
+        "description": "The server token your app sends mail with",
+        "entries": [
+          {
+            "envKey": "POSTMARK_SERVER_TOKEN",
+            "outputKey": "serverToken"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "displayName": "Server",
+    "pluralDisplayName": "Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serverId",
+        "label": "Server ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "color",
+        "label": "Color",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Purple", "Blue", "Turquoise", "Green", "Red", "Yellow", "Grey", "Orange"]
+      },
+      {
+        "key": "deliveryType",
+        "label": "Delivery Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Live", "Sandbox"],
+        "editable": false,
+        "description": "Sandbox servers accept mail but never deliver it. Fixed at creation."
+      },
+      {
+        "key": "smtpApiActivated",
+        "label": "SMTP Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "rawEmailEnabled",
+        "label": "Raw Email in Inbound Webhooks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "trackOpens",
+        "label": "Track Opens",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "trackLinks",
+        "label": "Track Links",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["None", "HtmlAndText", "HtmlOnly", "TextOnly"]
+      },
+      {
+        "key": "inboundHookUrl",
+        "label": "Inbound Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "Postmark posts each inbound message on this server here as JSON."
+      },
+      {
+        "key": "inboundDomain",
+        "label": "Inbound Domain",
+        "kind": "string",
+        "required": false,
+        "description": "A domain whose MX records point at inbound.postmarkapp.com."
+      },
+      {
+        "key": "inboundSpamThreshold",
+        "label": "Inbound Spam Threshold",
+        "kind": "number",
+        "required": false,
+        "description": "SpamAssassin score above which inbound mail is blocked. 0 turns filtering off."
+      },
+      {
+        "key": "inboundAddress",
+        "label": "Inbound Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "postFirstOpenOnly",
+        "label": "Only Post the First Open",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "includeBounceContentInHook",
+        "label": "Include Bounce Content in Webhooks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enableSmtpApiErrorHooks",
+        "label": "SMTP API Error Webhooks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "serverLink",
+        "label": "Server Link",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serverId",
+        "label": "Server ID",
+        "sensitive": false
+      },
+      {
+        "key": "serverToken",
+        "label": "Server API Token",
+        "sensitive": true,
+        "description": "Sends mail and reads this server's data. Use it as POSTMARK_SERVER_TOKEN."
+      },
+      {
+        "key": "inboundAddress",
+        "label": "Inbound Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "postmark-message-stream",
+    "description": "A message stream on a server: transactional, broadcast or inbound. Edit its name, description and unsubscribe handling, see its suppression list and daily volume, and archive or restore it.",
+    "parentTypeId": "postmark-server",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "postmark-server",
+        "label": "on server"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "stream",
+    "displayName": "Message Stream",
+    "pluralDisplayName": "Message Streams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "streamId",
+        "label": "Stream ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverName",
+        "label": "Server Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messageStreamType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Transactional", "Broadcasts", "Inbound"],
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "unsubscribeHandlingType",
+        "label": "Unsubscribe Handling",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "Postmark", "Custom"],
+        "description": "Postmark: Postmark adds and handles the unsubscribe link. Custom: you handle unsubscribes. none: no unsubscribe link (transactional streams only)."
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "archivedAt",
+        "label": "Archived At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expectedPurgeDate",
+        "label": "Purged On",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "streamId",
+        "label": "Stream ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "postmark-domain",
+    "description": "A domain verified for sending, with the DKIM and Return-Path DNS records Postmark checks. Verify DKIM and Return-Path, rotate the DKIM key, and set a custom Return-Path.",
+    "postureChecks": [
+      {
+        "id": "postmark-domain-dkim-unverified",
+        "title": "Postmark sending domain without verified DKIM",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "dkimVerified",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Mail from this domain is not DKIM-signed with your domain, so it fails DMARC alignment and is more likely to land in spam."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "globe",
+    "displayName": "Sending Domain",
+    "pluralDisplayName": "Sending Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dkimVerified",
+        "label": "DKIM Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "weakDkim",
+        "label": "Weak DKIM Key",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dkimHost",
+        "label": "DKIM Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dkimUpdateStatus",
+        "label": "DKIM Update Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dkimPendingHost",
+        "label": "Pending DKIM Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "safeToRemoveRevokedKey",
+        "label": "Revoked DKIM Key Safe to Remove",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "returnPathDomain",
+        "label": "Return-Path Domain",
+        "kind": "string",
+        "required": false,
+        "description": "A subdomain such as pm-bounces.example.com, with a CNAME to pm.mtasv.net. Aligns SPF with your domain for DMARC."
+      },
+      {
+        "key": "returnPathDomainVerified",
+        "label": "Return-Path Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spfVerified",
+        "label": "SPF Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Domain",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "postmark-dns-record",
+    "description": "A DNS record Postmark needs at your DNS provider for a sending domain: the DKIM TXT key and the Return-Path CNAME, with whether Postmark has verified it.",
+    "parentTypeId": "postmark-domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainId",
+        "targetTypeId": "postmark-domain",
+        "label": "for domain"
+      }
+    ],
+    "dnsRole": {
+      "role": "record"
+    },
+    "supportsDelete": false,
+    "iconKey": "dns-record",
+    "displayName": "Required DNS Record",
+    "pluralDisplayName": "Required DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Host",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "verified",
+        "label": "Verified",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "postmark-sender-signature",
+    "description": "A confirmed From address. Edit its name, Reply-To and Return-Path, resend the confirmation email, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "domain",
+        "targetTypeId": "postmark-domain",
+        "targetKey": "name",
+        "label": "on domain"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "mail",
+    "displayName": "Sender Signature",
+    "pluralDisplayName": "Sender Signatures",
+    "fields": [
+      {
+        "key": "emailAddress",
+        "label": "From Address",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "From Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "replyToEmailAddress",
+        "label": "Reply-To",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "returnPathDomain",
+        "label": "Return-Path Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "confirmed",
+        "label": "Confirmed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "signatureId",
+        "label": "Signature ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "emailAddress",
+        "label": "From Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "postmark-webhook",
+    "apiDocsUrl": "https://postmarkapp.com/developer/api/webhooks-api#create-a-webhook",
+    "description": "A webhook on a message stream: which events Postmark posts (deliveries, bounces, spam complaints, opens, clicks, subscription changes), where, and with what auth. Shows the last 24 hours of delivery attempts.",
+    "parentTypeId": "postmark-server",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "postmark-server",
+        "label": "on server"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hook",
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serverId",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverName",
+        "label": "Server Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messageStream",
+        "label": "Message Stream",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "delivery",
+        "label": "Delivery",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "bounce",
+        "label": "Bounce",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "bounceIncludeContent",
+        "label": "Include Bounce Content",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "spamComplaint",
+        "label": "Spam Complaint",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "spamIncludeContent",
+        "label": "Include Spam Complaint Content",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "open",
+        "label": "Open",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "postFirstOpenOnly",
+        "label": "Only the First Open",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "click",
+        "label": "Click",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "subscriptionChange",
+        "label": "Subscription Change",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "httpAuthUsername",
+        "label": "Basic Auth Username",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "httpAuthPassword",
+        "label": "Basic Auth Password",
+        "kind": "password",
+        "required": false,
+        "description": "Leave blank to keep the current password."
+      },
+      {
+        "key": "headerCount",
+        "label": "Custom Headers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "postmark-template",
+    "description": "An email template or layout on a server. Edit its name, alias, subject and bodies, or create and delete templates.",
+    "parentTypeId": "postmark-server",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "postmark-server",
+        "label": "on server"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "file",
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "alias",
+        "label": "Alias",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "templateType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Standard", "Layout"],
+        "editable": false
+      },
+      {
+        "key": "layoutTemplate",
+        "label": "Layout",
+        "kind": "string",
+        "required": false,
+        "description": "Alias of the layout this template renders inside. Blank for none."
+      },
+      {
+        "key": "subject",
+        "label": "Subject",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "htmlBody",
+        "label": "HTML Body",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "textBody",
+        "label": "Text Body",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverName",
+        "label": "Server Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "sensitive": false
+      },
+      {
+        "key": "alias",
+        "label": "Alias",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "postmark-inbound-rule",
+    "description": "A block rule for inbound mail on a server: an address or a whole domain whose messages Postmark drops.",
+    "parentTypeId": "postmark-server",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "postmark-server",
+        "label": "on server"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "shield",
+    "displayName": "Inbound Rule",
+    "pluralDisplayName": "Inbound Rules",
+    "fields": [
+      {
+        "key": "rule",
+        "label": "Blocked Address or Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverName",
+        "label": "Server Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

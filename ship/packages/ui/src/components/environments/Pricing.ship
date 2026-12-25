@@ -1,0 +1,49 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { prorated, durationProblem } from "./model"
+
+export func Duration(settings: string, hours: string, busy: bool, change: (value: string) => void) {
+    maximum := jsonField(settings,"maxTtlHours")
+    problem := durationProblem(hours,maximum)
+    return (
+        <div class="mt-4 flex flex-col gap-1">
+            <span class="text-xs text-on-surface-secondary h-6 flex items-center">{"Time to live (required, at most " + maximum + "h)"}</span>
+            <div class="flex flex-wrap items-center gap-2">
+                {jsonSubArray(settings,"presets").map((preset) => (
+                    <button class={"rounded-lg px-2.5 py-1 text-xs " + (jsonField(preset,"hours") == hours ? "bg-accent text-on-accent" : "bg-surface-sunken text-on-surface-secondary hover:bg-surface")}
+                        disabled={busy} onClick={() => { change(jsonField(preset,"hours")) }}>{jsonField(preset,"label")}</button>
+                ))}
+                <input id="environment-ttl" ariaLabel="Time to live in hours" type="number" min={1} max={parseNumber(maximum)} disabled={busy}
+                    class="w-20 rounded-lg border border-border bg-surface px-2 py-1 text-xs" value={hours} onInput={change} />
+                <span class="text-xs text-on-surface-faint">hours</span>
+            </div>
+            {problem != "" ? (<p role="alert" class="text-xs text-danger">{problem}</p>) : null}
+        </div>
+    )
+}
+
+export func Pricing(estimate: string, hours: string) {
+    detail := prorated(estimate,hours)
+    return (
+        <div class="mt-4 rounded-lg border border-border bg-surface px-3 py-2 flex flex-col shrink-0" role="status">
+            <span class="text-xs text-on-surface-secondary h-6 flex items-center">Estimated cost</span>
+            {estimate == "" ? (<p class="text-sm text-on-surface-faint">Pricing this environment…</p>) : jsonField(estimate,"label") == "" ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">{"This environment could not be priced. That doesn't mean it's free."}</p>
+            ) : (
+                <div class="flex flex-col">
+                    <div class="flex text-sm">
+                        <span>{jsonField(estimate,"label")}</span>
+                        <span class="text-on-surface-faint">{jsonField(estimate,"missing")}</span>
+                    </div>
+                    {jsonField(estimate,"carbon") != "" ? (
+                        <div class="flex text-xs text-on-surface-tertiary" title="Estimated, not measured">
+                            <span>{jsonField(estimate,"carbon")}</span>
+                            <span class="text-on-surface-faint">{jsonField(estimate,"uncarboned")}</span>
+                        </div>
+                    ) : null}
+                    {detail != "" ? (<p class="text-xs text-on-surface-faint whitespace-normal">{detail}</p>) : null}
+                </div>
+            )}
+        </div>
+    )
+}

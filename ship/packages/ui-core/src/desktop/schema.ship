@@ -1,0 +1,86 @@
+import { concat } from "std/collections"
+import { sql, transact } from "std/sqlite"
+import { agentTables } from "@infrawrench/ship-storage/agentSchema"
+import { accessTables } from "@infrawrench/ship-storage/schema/access"
+import { Dashboard, dashboardTables } from "@infrawrench/ship-storage/schema/dashboards"
+import { monitoringTables } from "@infrawrench/ship-storage/schema/monitoring"
+import { resourceTables } from "@infrawrench/ship-storage/schema/resources"
+import { workflowTables } from "@infrawrench/ship-storage/schema/workflows"
+
+// Fresh installations only. Existing files belong to the desktop migration runner.
+export func initializeDesktop(path: string) bool {
+    var steps = concat(resourceTables(), accessTables())
+    steps = concat(steps, workflowTables())
+    steps = concat(steps, dashboardTables())
+    steps = concat(steps, monitoringTables())
+    steps = concat(steps, agentTables())
+    steps.push(sql`INSERT INTO ${Dashboard}(id, name, is_default) VALUES ('dashboard-home', 'Home', 1)`)
+    return transact(path, "create", steps).text("error") == ""
+}
+
+[cfg(test)]
+mod tests {
+    import { fileInfo, tempFolder } from "std/fs"
+    import { readRows, writeRows } from "std/sqlite"
+    import { Resource } from "@infrawrench/ship-storage/schema/resources"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func initialize_desktop_creates_complete_schema_and_default_dashboard() {
+        folder := tempFolder("ship-schema-")
+        path := folder.path() + "/desktop.db"
+        assertEq(initializeDesktop(path), true)
+        assertEq(fileInfo(path).kind, "file")
+        assertEq(initializeDesktop(path), false)
+
+        tablesRes := readRows(path, sql`SELECT name FROM sqlite_schema
+            WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+        var tableNames: string[] = []
+        for row in tablesRes.rows("rows") {
+            tableNames.push(row.text("name"))
+        }
+        expected := [
+            "accounts",
+            "agent_sessions",
+            "agent_settings",
+            "associations",
+            "cloud_sync_state",
+            "crypto_dismissals",
+            "dashboard_pins",
+            "dashboard_workflow_pins",
+            "dashboards",
+            "metric_pings",
+            "plugin_installations",
+            "posture_dismissals",
+            "resources",
+            "secret_field_states",
+            "ssh_host_keys",
+            "ssh_keys",
+            "ssh_tunnel_configs",
+            "workflow_metrics",
+            "workflow_pages",
+            "workflow_runs",
+            "workflow_secrets",
+            "workflows"
+        ]
+        assertEq(tableNames, expected)
+
+        dashRows := readRows(path, sql`SELECT id, name, is_default FROM ${Dashboard}`).rows("rows")
+        assertEq(dashRows.length, 1)
+        assertEq(dashRows[0].text("id"), "dashboard-home")
+        assertEq(dashRows[0].text("name"), "Home")
+        assertEq(dashRows[0].num("is_default"), 1)
+
+        // Foreign keys must be enforced on initialized desktop databases.
+        fkCheck := writeRows(path, sql`INSERT INTO ${Resource}(id, plugin_id, resource_type_id, account_id, display_name)
+            VALUES ('orphan', 'p', 't', 'missing-account', 'Orphan')`)
+        assert(fkCheck.text("error") != "")
+
+        folder.close()
+    }
+
+    [test]
+    func initialize_desktop_rejects_empty_path() {
+        assertEq(initializeDesktop(""), false)
+    }
+}

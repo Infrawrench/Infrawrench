@@ -1,0 +1,196 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, split, stripPrefix, stripSuffix, indexOf, substring, len } from "std/str"
+import { appendQuery, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func normalizeOrg(raw: string) string {
+    var r = toLower(trim(raw))
+    r = stripPrefix(r, "https://")
+    r = stripPrefix(r, "http://")
+    parts := split(r, "/")
+    r = parts.length > 0 ? parts[0] : ""
+    return stripSuffix(r, ".chronosphere.io")
+}
+
+export func friendlyError(status: number, rawMessage: string) string {
+    sep := indexOf(rawMessage, ": ")
+    if sep >= 0 {
+        body := substring(rawMessage, sep + 2, len(rawMessage))
+        parsed := readJson(body)
+        if parsed.kind() == "object" && parsed.text("message") != "" {
+            return "Chronosphere API error " + status + ": " + parsed.text("message")
+        }
+    }
+    return rawMessage
+}
+
+export func chronoRequest(ctx: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Chronosphere",
+        url: ctx.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            "API-Token": ctx.text("token")
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        caCert: ctx.text("caCert")
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return res.set("error", jsonValue(friendlyError(status, res.text("error"))))
+    }
+    return res
+}
+
+export func configSpec(typeId: string) Json {
+    if typeId == "monitor" {
+        return Json { path: "/api/v1/config/monitors", listKey: "monitors", singular: "monitor", canDelete: true }
+    }
+    if typeId == "notification-policy" {
+        return Json { path: "/api/v1/config/notification-policies", listKey: "notification_policies", singular: "notification_policy", canDelete: true }
+    }
+    if typeId == "notifier" {
+        return Json { path: "/api/v1/config/notifiers", listKey: "notifiers", singular: "notifier", canDelete: true }
+    }
+    if typeId == "collection" {
+        return Json { path: "/api/v1/config/collections", listKey: "collections", singular: "collection", canDelete: true }
+    }
+    if typeId == "bucket" {
+        return Json { path: "/api/v1/config/buckets", listKey: "buckets", singular: "bucket", canDelete: true }
+    }
+    if typeId == "team" {
+        return Json { path: "/api/v1/config/teams", listKey: "teams", singular: "team", canDelete: true }
+    }
+    if typeId == "dashboard" {
+        return Json { path: "/api/v1/config/dashboards", listKey: "dashboards", singular: "dashboard", canDelete: true }
+    }
+    if typeId == "slo" {
+        return Json { path: "/api/v1/config/slos", listKey: "slos", singular: "slo", canDelete: true }
+    }
+    if typeId == "rollup-rule" {
+        return Json { path: "/api/v1/config/rollup-rules", listKey: "rollup_rules", singular: "rollup_rule", canDelete: true }
+    }
+    if typeId == "drop-rule" {
+        return Json { path: "/api/v1/config/drop-rules", listKey: "drop_rules", singular: "drop_rule", canDelete: true }
+    }
+    if typeId == "recording-rule" {
+        return Json { path: "/api/v1/config/recording-rules", listKey: "recording_rules", singular: "recording_rule", canDelete: true }
+    }
+    if typeId == "muting-rule" {
+        return Json { path: "/api/v1/config/muting-rules", listKey: "muting_rules", singular: "muting_rule", canDelete: true }
+    }
+    if typeId == "service-account" {
+        return Json { path: "/api/v1/config/service-accounts", listKey: "service_accounts", singular: "service_account", canDelete: true }
+    }
+    if typeId == "service" {
+        return Json { path: "/api/v1/config/services", listKey: "services", singular: "service", canDelete: false }
+    }
+    return jsonValue(null)
+}
+
+export func isConfigType(typeId: string) bool {
+    return configSpec(typeId).kind() == "object"
+}
+
+export func listConfig(ctx: Json, http: HttpHostServices, typeId: string, partial: bool) Json {
+    spec := configSpec(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, status: 0, items: [], error: "Chronosphere plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    path := spec.text("path")
+    listKey := spec.text("listKey")
+    maxPages := 100
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = Json { "page.max_size": 500 }
+        if cursor != "" { q = q.set("page.token", jsonValue(cursor)) }
+        res := chronoRequest(ctx, http, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        listField := body.get(listKey)
+        if listField.present() && listField.kind() != "null" && listField.kind() != "array" {
+            return Json { ok: false, status: 0, items: [], incomplete: true, error: "Chronosphere returned a non-list response for " + path }
+        }
+        for row in body.rows(listKey) { all.push(row) }
+        nextToken := body.get("page").text("next_token")
+        if nextToken == "" {
+            return Json { ok: true, items: all }
+        }
+        if nextToken == cursor {
+            return Json { ok: false, status: 0, items: [], incomplete: true, error: "Chronosphere pagination stuck for " + path }
+        }
+        cursor = nextToken
+        pages = pages + 1
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: "Chronosphere list for " + path + " exceeded " + maxPages + " pages (" + all.length + " items)"
+    }
+}
+
+export func readConfig(ctx: Json, http: HttpHostServices, typeId: string, slug: string) Json {
+    spec := configSpec(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, status: 0, error: "Chronosphere plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    path := spec.text("path") + "/" + pathEncode(slug)
+    res := chronoRequest(ctx, http, "GET", path, Json {}, jsonValue(null))
+    if !res.flag("ok") { return res }
+    obj := res.get("body").get(spec.text("singular"))
+    return Json { ok: true, item: obj.kind() == "object" ? obj : Json {} }
+}
+
+export func createConfig(ctx: Json, http: HttpHostServices, typeId: string, payload: Json) Json {
+    spec := configSpec(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, status: 0, error: "Chronosphere plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    singular := spec.text("singular")
+    wrapped := Json {}.set(singular, payload)
+    res := chronoRequest(ctx, http, "POST", spec.text("path"), Json {}, wrapped)
+    if !res.flag("ok") { return res }
+    obj := res.get("body").get(singular)
+    return Json { ok: true, item: obj.kind() == "object" ? obj : payload }
+}
+
+export func updateConfig(ctx: Json, http: HttpHostServices, typeId: string, slug: string, payload: Json) Json {
+    spec := configSpec(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, status: 0, error: "Chronosphere plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    singular := spec.text("singular")
+    wrapped := Json {}.set(singular, payload)
+    path := spec.text("path") + "/" + pathEncode(slug)
+    res := chronoRequest(ctx, http, "PUT", path, Json {}, wrapped)
+    if !res.flag("ok") { return res }
+    obj := res.get("body").get(singular)
+    return Json { ok: true, item: obj.kind() == "object" ? obj : payload }
+}
+
+export func deleteConfig(ctx: Json, http: HttpHostServices, typeId: string, slug: string) Json {
+    spec := configSpec(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, status: 0, error: "Chronosphere plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    if !spec.flag("canDelete") {
+        return Json { ok: true }
+    }
+    path := spec.text("path") + "/" + pathEncode(slug)
+    return chronoRequest(ctx, http, "DELETE", path, Json {}, jsonValue(null))
+}

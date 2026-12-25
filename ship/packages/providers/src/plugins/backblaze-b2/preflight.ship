@@ -1,0 +1,162 @@
+import { join } from "std/str"
+import { Dict, includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { b2GetSession } from "./api"
+import { reportsBucketName } from "./usage"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+export func preflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "resources",
+            label: "Buckets and keys",
+            description: "List buckets with their rules, and the account's application keys.",
+            essential: true,
+            requiredPermissions: [
+                perm("listBuckets", "List buckets"),
+                perm("readBuckets", "Read bucket settings"),
+                perm("listKeys", "List application keys"),
+                perm("readBucketNotifications", "Read event notifications"),
+                perm("readBucketEncryption", "Read bucket encryption"),
+                perm("readBucketRetentions", "Read Object Lock settings")
+            ]
+        },
+        Json {
+            id: "manage",
+            label: "Manage buckets and rules",
+            description: "Create, change and delete buckets and their lifecycle, CORS, replication and notification rules.",
+            requiredPermissions: [
+                perm("writeBuckets", "Create and change buckets"),
+                perm("deleteBuckets", "Delete buckets"),
+                perm("writeBucketEncryption", "Change bucket encryption"),
+                perm("writeBucketRetentions", "Change Object Lock settings"),
+                perm("writeBucketNotifications", "Change event notifications")
+            ]
+        },
+        Json {
+            id: "keys",
+            label: "Create application keys",
+            description: "Mint bucket-scoped keys from Get credentials, set up replication, and create or delete keys.",
+            requiredPermissions: [
+                perm("writeKeys", "Create application keys"),
+                perm("deleteKeys", "Delete application keys")
+            ]
+        },
+        Json {
+            id: "storage",
+            label: "File browser",
+            description: "List, upload and delete files.",
+            requiredPermissions: [
+                perm("listFiles", "List files"),
+                perm("readFiles", "Download files"),
+                perm("writeFiles", "Upload files"),
+                perm("deleteFiles", "Delete files")
+            ]
+        },
+        Json {
+            id: "costs",
+            label: "Usage and costs",
+            description: "Read the daily usage reports Backblaze writes to the b2-reports-<account id> bucket (Backblaze support enables them).",
+            requiredPermissions: [
+                perm("listFiles", "List files"),
+                perm("readFiles", "Download files")
+            ]
+        }
+    ]
+}
+
+export func verifyB2Credentials(state: Dict<Json>, ctx: Json, httpService: HttpHostServices) Json {
+    caps := preflightCapabilities()
+    sRes := b2GetSession(state, ctx, httpService)
+    if !sRes.flag("ok") {
+        msg := sRes.text("error")
+        var unknownChecks: Json[] = []
+        for c in caps {
+            unknownChecks.push(Json {
+                capabilityId: c.text("id"),
+                status: "unknown",
+                message: msg
+            })
+        }
+        return Json { checks: unknownChecks }
+    }
+    session := sRes.get("session")
+    var have: string[] = []
+    for cap in session.rows("capabilities") {
+        have.push(cap.asText())
+    }
+    allowedBucketsVal := session.get("allowedBuckets")
+    hasRestricted := allowedBucketsVal.kind() == "array"
+    reports := reportsBucketName(session.text("accountId"))
+    helpLink := Json { label: "Application keys", url: "https://secure.backblaze.com/app_keys.htm" }
+
+    var checks: Json[] = []
+    for c in caps {
+        capId := c.text("id")
+        var missing: Json[] = []
+        for p in c.rows("requiredPermissions") {
+            if !includes(have, p.text("id")) {
+                missing.push(p)
+            }
+        }
+        if missing.length == 0 {
+            if capId == "costs" && hasRestricted {
+                var includesReports = false
+                for b in allowedBucketsVal.list() {
+                    if b.text("name") == reports {
+                        includesReports = true
+                        break
+                    }
+                }
+                if !includesReports {
+                    checks.push(Json {
+                        capabilityId: capId,
+                        status: "missing",
+                        missingPermissions: [],
+                        message: "This key is limited to specific buckets and does not include " + reports + ".",
+                        helpLink
+                    })
+                    continue
+                }
+            }
+            checks.push(Json { capabilityId: capId, status: "ok" })
+        } else {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "missing",
+                missingPermissions: missing,
+                helpLink
+            })
+        }
+    }
+    return Json {
+        checks,
+        identity: "Account " + session.text("accountId")
+    }
+}
+
+export func b2PolicyTemplate(capabilityIds: string[]) Json {
+    var caps: string[] = []
+    for c in preflightCapabilities() {
+        if !includes(capabilityIds, c.text("id")) { continue }
+        for p in c.rows("requiredPermissions") {
+            pId := p.text("id")
+            if !includes(caps, pId) { caps.push(pId) }
+        }
+    }
+    doc := join([
+        "b2 key create infrawrench " + join(caps, ","),
+        "",
+        "Capabilities: " + join(caps, ", ")
+    ], "\n")
+    return Json {
+        formatLabel: "B2 application key capabilities",
+        language: "text",
+        document: doc,
+        instructions: "The web console only creates all-access or single-bucket keys with fixed capability sets. For exactly these capabilities, run the B2 command-line tool line above with a master key, or pick \"Read and Write\" access to all buckets in the console.",
+        helpLink: Json { label: "Application keys", url: "https://secure.backblaze.com/app_keys.htm" }
+    }
+}

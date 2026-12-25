@@ -1,0 +1,215 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { substring } from "std/str"
+import { floor, ceil, min, max } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { fromMinor, stripeGetAll } from "./api"
+import { dailyVolume, daysBetween, transactionsForDay } from "./balance"
+
+const MAX_METRIC_DAYS = 90
+const METRIC_PAGES_PER_DAY = 20
+const MAX_METER_CUSTOMERS = 10
+
+func dayMs(day: string) number {
+    return isoMillis(day + "T00:00:00Z")
+}
+
+export func accountMetrics(ctx: Json, httpService: HttpHostServices, startMs: number, endMs: number) Json {
+    toDay := substring(isoFromMillis(min(endMs, now())), 0, 10)
+    earliest := max(startMs, endMs - MAX_METRIC_DAYS * 86400000)
+    fromDay := substring(isoFromMillis(earliest), 0, 10)
+    days := daysBetween(fromDay, toDay)
+
+    var allTx: Json[] = []
+    for day in days {
+        res := transactionsForDay(ctx, httpService, day, METRIC_PAGES_PER_DAY, true)
+        if !res.flag("ok") { return res }
+        for tx in res.rows("items") { allTx.push(tx) }
+    }
+    volume := dailyVolume(allTx)
+
+    byCurrency := dict<Json[]>()
+    for v in volume {
+        cur := v.text("currency")
+        var list = byCurrency.getOr(cur, [])
+        list.push(v)
+        byCurrency.put(cur, list)
+    }
+
+    var series: Json[] = []
+    for currency in byCurrency.keys() {
+        rows := byCurrency.getOr(currency, [])
+        byDay := dict<Json>()
+        for r in rows { byDay.put(r.text("date"), r) }
+
+        var grossPts: Json[] = []
+        var feePts: Json[] = []
+        var refundPts: Json[] = []
+        var payPts: Json[] = []
+        var ratePts: Json[] = []
+
+        for day in days {
+            tsMs := dayMs(day)
+            if byDay.has(day) {
+                r := byDay.getOr(day, Json {})
+                gm := r.num("grossMinor")
+                fm := r.num("feesMinor")
+                rm := r.num("refundsMinor")
+                grossPts.push(Json { timestamp: tsMs, value: fromMinor(gm, currency) })
+                feePts.push(Json { timestamp: tsMs, value: fromMinor(fm, currency) })
+                refundPts.push(Json { timestamp: tsMs, value: fromMinor(rm, currency) })
+                payPts.push(Json { timestamp: tsMs, value: r.num("payments") })
+                ratePts.push(Json { timestamp: tsMs, value: gm > 0 ? (100 * fm) / gm : 0 })
+            } else {
+                grossPts.push(Json { timestamp: tsMs, value: 0 })
+                feePts.push(Json { timestamp: tsMs, value: 0 })
+                refundPts.push(Json { timestamp: tsMs, value: 0 })
+                payPts.push(Json { timestamp: tsMs, value: 0 })
+                ratePts.push(Json { timestamp: tsMs, value: 0 })
+            }
+        }
+
+        series.push(Json { label: "Gross volume (" + currency + ")", unit: currency, points: grossPts })
+        series.push(Json { label: "Stripe fees (" + currency + ")", unit: currency, points: feePts })
+        series.push(Json { label: "Refunds (" + currency + ")", unit: currency, points: refundPts })
+        series.push(Json { label: "Payments (" + currency + ")", unit: "count", points: payPts })
+        series.push(Json { label: "Effective fee rate (" + currency + ")", unit: "%", points: ratePts })
+    }
+    return Json { ok: true, series }
+}
+
+export func meterMetrics(
+    ctx: Json,
+    httpService: HttpHostServices,
+    meterId: string,
+    startMs: number,
+    endMs: number
+) Json {
+    pricesRes := stripeGetAll(
+        ctx,
+        httpService,
+        "/v1/prices",
+        Json { active: true, "type": "recurring" },
+        10,
+        true
+    )
+    if !pricesRes.flag("ok") { return pricesRes }
+
+    var meterPriceIds: string[] = []
+    for p in pricesRes.rows("items") {
+        rec := p.get("recurring")
+        if rec.kind() == "object" && rec.text("meter") == meterId && p.text("id") != "" {
+            meterPriceIds.push(p.text("id"))
+        }
+    }
+
+    customers := dict<string>()
+    var customerOrder: string[] = []
+    for priceId in meterPriceIds {
+        if customerOrder.length >= MAX_METER_CUSTOMERS { break }
+        var subQuery = Json { price: priceId, status: "active" }
+        subQuery = subQuery.set("expand[]", jsonValue("data.customer"))
+        subsRes := stripeGetAll(ctx, httpService, "/v1/subscriptions", subQuery, 1, true)
+        if !subsRes.flag("ok") { return subsRes }
+        for sub in subsRes.rows("items") {
+            c := sub.get("customer")
+            if c.kind() == "object" && c.flag("deleted") { continue }
+            cId := c.kind() == "string" ? c.asText() : (c.kind() == "object" ? c.text("id") : "")
+            if cId == "" || customers.has(cId) { continue }
+            var label = cId
+            if c.kind() == "object" {
+                if c.text("name") != "" {
+                    label = c.text("name")
+                } else if c.text("email") != "" {
+                    label = c.text("email")
+                }
+            }
+            customers.put(cId, label)
+            customerOrder.push(cId)
+            if customerOrder.length >= MAX_METER_CUSTOMERS { break }
+        }
+    }
+    if customerOrder.length == 0 {
+        return Json { ok: true, series: [] }
+    }
+
+    hourly := endMs - startMs < 2 * 86400000
+    unitMs := hourly ? 3600000 : 86400000
+    startBound := floor(startMs / unitMs) * unitMs
+    endBound := ceil(min(endMs, now()) / unitMs) * unitMs
+
+    var series: Json[] = []
+    for cId in customerOrder {
+        label := customers.getOr(cId, cId)
+        sumRes := stripeGetAll(
+            ctx,
+            httpService,
+            "/v1/billing/meters/" + pathEncode(meterId) + "/event_summaries",
+            Json {
+                customer: cId,
+                start_time: floor(startBound / 1000),
+                end_time: floor(endBound / 1000),
+                value_grouping_window: hourly ? "hour" : "day"
+            },
+            5,
+            true
+        )
+        var summaries: Json[] = []
+        if !sumRes.flag("ok") {
+            if sumRes.text("errorCode") == "resource_missing" {
+                summaries = []
+            } else {
+                return sumRes
+            }
+        } else {
+            summaries = sumRes.rows("items")
+        }
+
+        var pts: Json[] = []
+        for s in summaries {
+            stVal := s.get("start_time")
+            if stVal.kind() != "number" { continue }
+            val := s.get("aggregated_value").kind() == "number" ? s.num("aggregated_value") : 0
+            pts.push(Json { timestamp: stVal.asNum() * 1000, value: val })
+        }
+        pts = sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        if pts.length > 0 {
+            series.push(Json { label: "Usage: " + label, unit: "units", points: pts })
+        }
+    }
+
+    if series.length > 1 {
+        totals := dict<number>()
+        var tsList: number[] = []
+        for s in series {
+            for pt in s.rows("points") {
+                tVal := pt.num("timestamp")
+                key := "" + tVal
+                if !totals.has(key) {
+                    tsList.push(tVal)
+                    totals.put(key, pt.num("value"))
+                } else {
+                    totals.put(key, totals.getOr(key, 0) + pt.num("value"))
+                }
+            }
+        }
+        tsList = sorted(tsList, (a: number, b: number) => a - b)
+        var combinedPts: Json[] = []
+        for tVal in tsList {
+            combinedPts.push(Json { timestamp: tVal, value: totals.getOr("" + tVal, 0) })
+        }
+        var withCombined: Json[] = [
+            Json {
+                label: "Usage: charted customers combined",
+                unit: "units",
+                points: combinedPts
+            }
+        ]
+        for s in series { withCombined.push(s) }
+        series = withCombined
+    }
+
+    return Json { ok: true, series }
+}

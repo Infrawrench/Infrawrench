@@ -1,0 +1,195 @@
+// The public-key cryptography a pull request adds: what is new in the files it
+// changes, and how that is told.
+import { dict, compareText, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { join, substring } from "std/str"
+import { algorithmLabel, cryptoTimeline } from "./crypto_algorithms"
+import { assetKey } from "./crypto_inventory"
+import { FileScan, pathSkipped, ruleTitle, scanText } from "./crypto_scan"
+import { SourceFile } from "./pull_diff"
+import { cellText, plural } from "./pull_text"
+
+const MOST_FINDINGS = 100
+const MOST_FILES = 100
+const MOST_ROWS = 40
+
+export func mostCryptoFiles() number { return MOST_FILES }
+
+export func readableForCrypto(path: string) bool { return pathSkipped(path) == "" }
+
+func usageName(usage: string) string {
+    known := Json { "key-exchange": "key exchange", "stored-key": "stored key", "ssh-host-key": "SSH host key", "ssh-user-key": "SSH user key", library: "library dependency" }.text(usage)
+    return known != "" ? known : usage
+}
+
+func rank(severity: string) number { return severity == "must-fix" ? 0 : (severity == "should-fix" ? 1 : 2) }
+
+// "" when there is nothing to say about it.
+func severityOf(asset: Json, configured: string) string {
+    if asset.get("detail").flag("leakedPrivateKey") { return configured == "note" ? "should-fix" : configured }
+    status := asset.text("status")
+    if status == "hybrid" || status == "pq" || status == "not-affected" { return "" }
+    return status == "unknown" || asset.text("usage") == "library" ? "note" : configured
+}
+
+func findingOf(asset: Json, severity: string) Json {
+    place := asset.get("location")
+    algorithm := algorithmLabel(asset)
+    leaked := asset.get("detail").flag("leakedPrivateKey")
+    known := ruleTitle(asset.text("ruleId"))
+    title := leaked ? "Private key committed (" + algorithm + ")" : (known != "" ? known : algorithm + " (" + usageName(asset.text("usage")) + ")")
+    return Json {
+        assetKey: assetKey(asset), path: place.text("path"), line: place.num("line"), algorithm,
+        usage: asset.text("usage"), status: asset.text("status"), ruleId: asset.text("ruleId"), title, severity, leakedPrivateKey: leaked
+    }
+}
+
+func scanned(path: string, text: string | null) FileScan {
+    return match text {
+        given: string => scanText(path, given),
+        _ => FileScan { assets: [], skipped: "", bytes: 0 },
+    }
+}
+
+func byPlace(a: Json, b: Json) number {
+    if a.text("severity") != b.text("severity") { return rank(a.text("severity")) - rank(b.text("severity")) }
+    if a.text("path") != b.text("path") { return a.text("path") < b.text("path") ? -1 : 1 }
+    return a.num("line") - b.num("line")
+}
+
+// `unread`: { reason: how many files }. `capped`: the limits already reached.
+export func analyzeCrypto(files: SourceFile[], severity: string, unread: Json, capped: string[]) Json {
+    var skipped = unread
+    caps := dict<bool>()
+    for cap in capped { caps.put(cap, true) }
+    var findings: Json[] = []
+    var filesScanned = 0
+    for f in files {
+        if f.after == null { continue }
+        head := scanned(f.path, f.after)
+        if head.skipped != "" {
+            skipped = skipped.set(head.skipped, jsonValue(skipped.num(head.skipped) + 1))
+            if head.skipped == "too-large" { caps.put("file-size", true) }
+            if head.skipped == "asset-cap" { caps.put("assets-per-file", true) }
+            if head.skipped != "asset-cap" { continue }
+        }
+        filesScanned = filesScanned + 1
+        known := dict<bool>()
+        for asset in scanned(f.previous != "" ? f.previous : f.path, f.before).assets {
+            // A file that moved holds what it held.
+            known.put(assetKey(asset.set("location", asset.get("location").set("path", jsonValue(f.path)))), true)
+        }
+        for asset in head.assets {
+            how := severityOf(asset, severity)
+            if how != "" && !known.has(assetKey(asset)) { findings.push(findingOf(asset, how)) }
+        }
+    }
+    var introduced: Json[] = []
+    for f in sorted(findings, byPlace) { if introduced.length < MOST_FINDINGS { introduced.push(f) } }
+    if findings.length > MOST_FINDINGS { caps.put("findings", true) }
+    return Json { severity, introduced, introducedCount: findings.length, filesScanned, capsHit: sorted(caps.keys(), compareText), skippedCounts: skipped }
+}
+
+func timelineText(between: string) string {
+    t := cryptoTimeline().get("nist")
+    return t.get("source").text("name") + between + t.num("deprecatedAfter") + " and disallows it after " + t.num("disallowedAfter") + "."
+}
+
+// "" when there is nothing to report.
+export func cryptoMarkdown(section: Json) string {
+    reasons := Json {
+        changes: "the pull request changes more files than the check lists",
+        "file-count": "only the first " + MOST_FILES + " changed files were read",
+        "file-size": "a changed file is too large to read",
+        "assets-per-file": "a changed file holds more uses than are kept from one file",
+        findings: "only the first " + MOST_FINDINGS + " are kept"
+    }
+    var notes: string[] = []
+    for cap in section.get("capsHit").list() { if reasons.text(cap.asText()) != "" { notes.push(reasons.text(cap.asText())) } }
+    unread := section.get("skippedCounts").num("unread")
+    if unread > 0 { notes.push(plural(unread, "changed file", "changed files") + " could not be read") }
+    count := section.num("introducedCount")
+    if count == 0 && notes.length == 0 { return "" }
+    var lines = ["### Cryptography", ""]
+    if count == 0 { lines.push("No new RSA or elliptic-curve cryptography was found in the files that were read.") } else {
+        var keys = 0
+        for f in section.rows("introduced") { if f.flag("leakedPrivateKey") { keys = keys + 1 } }
+        them := keys == 1 ? "it" : "them"
+        told := keys > 0 ? " " + plural(keys, "private key is", "private keys are") + " committed in it: replace " + them + " and take " + them + " out of the repository's history." : ""
+        lines.push("This pull request introduces **" + plural(count, "use", "uses") + "** of public-key cryptography that a quantum computer breaks, or that could not be read." + told)
+        lines.push("")
+        lines.push("| File | Line | Algorithm | Usage | Severity |")
+        lines.push("| --- | ---: | --- | --- | --- |")
+        for f in rowsOf(section) {
+            severity := f.text("severity")
+            lines.push("| `" + cellText(f.text("path")) + "` | " + f.num("line") + " | " + cellText(f.text("algorithm") + (f.flag("leakedPrivateKey") ? " private key" : "")) + " | " + usageName(f.text("usage")) + " | " + (severity == "must-fix" ? "must fix" : (severity == "should-fix" ? "should fix" : "note")) + " |")
+        }
+        if count > MOST_ROWS {
+            lines.push("")
+            lines.push("…and " + (count - MOST_ROWS) + " more.")
+        }
+    }
+    lines.push("")
+    if notes.length > 0 {
+        lines.push("Not everything was read: " + join(notes, "; ") + ".")
+        lines.push("")
+    }
+    lines.push("<sub>Static analysis of the files this pull request changes; only what it introduces is listed. " + timelineText(" deprecates quantum-vulnerable public-key cryptography after ") + "</sub>")
+    return join(lines, "\n")
+}
+
+func rowsOf(section: Json) Json[] {
+    var out: Json[] = []
+    for f in section.rows("introduced") { if out.length < MOST_ROWS { out.push(f) } }
+    return out
+}
+
+export func cryptoAnnotations(section: Json) Json[] {
+    var out: Json[] = []
+    for f in section.rows("introduced") {
+        severity := f.text("severity")
+        what := f.text("algorithm") + " (" + usageName(f.text("usage")) + ")"
+        var message = what + " is quantum-vulnerable. " + timelineText(" deprecates it after ")
+        if f.text("usage") == "library" { message = f.text("algorithm") + ": a dependency that implements quantum-vulnerable public-key cryptography." }
+        if f.text("status") == "unknown" { message = what + ": the algorithm could not be read, so it is not counted as safe." }
+        if f.flag("leakedPrivateKey") { message = "A private key is committed here. Only its type and its place are recorded. Replace the key and take it out of the repository's history." }
+        out.push(Json {
+            path: f.text("path"), start_line: f.num("line"), end_line: f.num("line"),
+            annotation_level: severity == "must-fix" ? "failure" : (severity == "should-fix" ? "warning" : "notice"),
+            title: substring(f.text("title"), 0, 255), message
+        })
+    }
+    return out
+}
+
+export func cryptoConclusion(section: Json) string {
+    for f in section.rows("introduced") { if f.text("severity") == "must-fix" { return "failure" } }
+    return "success"
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    func changed(path: string, before: string | null, after: string | null) SourceFile { return SourceFile { path, previous: "", before, after } }
+
+    [test]
+    func only_what_a_change_adds_is_reported() {
+        old := "import { generateKeyPairSync } from \"node:crypto\";\nconst a = generateKeyPairSync(\"ed25519\");\n"
+        added := old + "const b = generateKeyPairSync(\"rsa\", { modulusLength: 2048 });\n"
+        section := analyzeCrypto([changed("src/keys.ts", old, added)], "must-fix", Json {}, [])
+        assertEq(section.num("introducedCount"), 1)
+        assertEq(section.rows("introduced")[0].num("line"), 3)
+        assertEq(cryptoConclusion(section), "failure")
+        assertContains(cryptoMarkdown(section), "| `src/keys.ts` | 3 |")
+        assertEq(cryptoMarkdown(analyzeCrypto([changed("src/keys.ts", added, added)], "must-fix", Json {}, [])), "")
+    }
+
+    [test]
+    func a_file_that_only_moved_adds_nothing() {
+        text := "import { createECDH } from \"node:crypto\";\nconst a = createECDH(\"prime256v1\");\n"
+        moved := SourceFile { path: "b.ts", previous: "a.ts", before: text, after: text }
+        assertEq(analyzeCrypto([moved], "note", Json {}, []).num("introducedCount"), 0)
+        assertEq(analyzeCrypto([changed("b.ts", null, text)], "note", Json {}, []).num("introducedCount"), 1)
+    }
+}

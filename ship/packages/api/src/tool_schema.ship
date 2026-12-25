@@ -1,0 +1,156 @@
+import { includes } from "std/collections"
+import { trunc } from "std/math"
+import { testPattern } from "std/regex"
+import { len } from "std/str"
+
+// Checks a call's input against the tool's JSON Schema. The wording is what
+// MCP clients already know from the usual validators.
+
+func typeFits(value: Json, wanted: string) bool {
+    kind := value.kind()
+    if wanted == "integer" { return kind == "number" && trunc(value.asNum()) == value.asNum() }
+    if wanted == "boolean" { return kind == "boolean" || kind == "bool" }
+    return kind == wanted
+}
+
+func typesOf(schema: Json) string[] {
+    given := schema.get("type")
+    if given.kind() == "string" { return [given.asText()] }
+    var out: string[] = []
+    if given.kind() == "array" { for one in given.list() { out.push(one.asText()) } }
+    return out
+}
+
+func inText(value: Json, schema: Json, at: string) string[] {
+    var out: string[] = []
+    size := len(value.asText())
+    if schema.get("maxLength").present() && size > schema.num("maxLength") { out.push(at + " must NOT have more than " + schema.num("maxLength") + " characters") }
+    if schema.get("minLength").present() && size < schema.num("minLength") { out.push(at + " must NOT have fewer than " + schema.num("minLength") + " characters") }
+    if schema.text("pattern") != "" && !testPattern(schema.text("pattern"), "", value.asText()) { out.push(at + " must match pattern \"" + schema.text("pattern") + "\"") }
+    return out
+}
+
+func inNumber(value: Json, schema: Json, at: string) string[] {
+    var out: string[] = []
+    given := value.asNum()
+    if schema.get("maximum").present() && given > schema.num("maximum") { out.push(at + " must be <= " + schema.num("maximum")) }
+    if schema.get("minimum").present() && given < schema.num("minimum") { out.push(at + " must be >= " + schema.num("minimum")) }
+    if schema.get("exclusiveMaximum").present() && given >= schema.num("exclusiveMaximum") { out.push(at + " must be < " + schema.num("exclusiveMaximum")) }
+    if schema.get("exclusiveMinimum").present() && given <= schema.num("exclusiveMinimum") { out.push(at + " must be > " + schema.num("exclusiveMinimum")) }
+    return out
+}
+
+func inList(value: Json, schema: Json, at: string) string[] {
+    var out: string[] = []
+    items := value.list()
+    if schema.get("maxItems").present() && items.length > schema.num("maxItems") { out.push(at + " must NOT have more than " + schema.num("maxItems") + " items") }
+    if schema.get("minItems").present() && items.length < schema.num("minItems") { out.push(at + " must NOT have fewer than " + schema.num("minItems") + " items") }
+    if schema.get("items").kind() == "object" {
+        for i, item := range items {
+            for problem in problemsWith(schema.get("items"), item, at + "/" + i) { out.push(problem) }
+        }
+    }
+    return out
+}
+
+func inObject(value: Json, schema: Json, at: string) string[] {
+    var out: string[] = []
+    if schema.get("required").kind() == "array" {
+        for key in schema.get("required").list() {
+            if !value.get(key.asText()).exists() { out.push(at + " must have required property '" + key.asText() + "'") }
+        }
+    }
+    known := schema.get("properties")
+    others := schema.get("additionalProperties")
+    for key in value.keys() {
+        if known.get(key).exists() { continue }
+        if others.kind() == "object" {
+            for problem in problemsWith(others, value.get(key), at + "/" + key) { out.push(problem) }
+        } else if others.exists() && !schema.flag("additionalProperties") {
+            out.push(at + " must NOT have additional properties")
+        }
+    }
+    for key in known.keys() {
+        if value.get(key).exists() {
+            for problem in problemsWith(known.get(key), value.get(key), at + "/" + key) { out.push(problem) }
+        }
+    }
+    return out
+}
+
+// Everything wrong with a value, or nothing.
+export func problemsWith(schema: Json, value: Json, at: string) string[] {
+    var out: string[] = []
+    types := typesOf(schema)
+    if types.length > 0 {
+        var fits = false
+        for wanted in types { if typeFits(value, wanted) { fits = true } }
+        if !fits {
+            var shown = ""
+            for wanted in types { shown = shown == "" ? wanted : shown + "," + wanted }
+            out.push(at + " must be " + shown)
+        }
+    }
+    if out.length == 0 {
+        kind := value.kind()
+        if kind == "string" { for problem in inText(value, schema, at) { out.push(problem) } }
+        if kind == "number" { for problem in inNumber(value, schema, at) { out.push(problem) } }
+        if kind == "array" { for problem in inList(value, schema, at) { out.push(problem) } }
+        if kind == "object" { for problem in inObject(value, schema, at) { out.push(problem) } }
+    }
+    if schema.get("const").exists() && !schema.get("const").equivalent(value) { out.push(at + " must be equal to constant") }
+    if schema.get("enum").kind() == "array" {
+        var found = false
+        for one in schema.get("enum").list() { if one.equivalent(value) { found = true } }
+        if !found { out.push(at + " must be equal to one of the allowed values") }
+    }
+    if schema.get("anyOf").kind() == "array" {
+        var tried: string[] = []
+        var fits = false
+        for choice in schema.get("anyOf").list() {
+            problems := problemsWith(choice, value, at)
+            if problems.length == 0 { fits = true }
+            for problem in problems { if !includes(tried, problem) { tried.push(problem) } }
+        }
+        if !fits {
+            for problem in tried { out.push(problem) }
+            out.push(at + " must match a schema in anyOf")
+        }
+    }
+    if schema.get("allOf").kind() == "array" {
+        for part in schema.get("allOf").list() { for problem in problemsWith(part, value, at) { out.push(problem) } }
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { join } from "std/str"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func each_problem_is_named() {
+        schema := Json {
+            type: "object",
+            properties: Json {
+                id: Json { type: "string" }, day: Json { type: "string", pattern: "^\\d{4}$" }, n: Json { type: "integer", minimum: 1 },
+                by: Json { type: "string", "enum": ["a", "b"] }, tags: Json { type: "array", items: Json { type: "string" } }
+            },
+            required: ["id"]
+        }
+        assertEq(problemsWith(schema, Json { id: "x", day: "2026", n: 2, by: "a", tags: ["t"] }, "data").length, 0)
+        assertEq(join(problemsWith(schema, Json {}, "data"), ", "), "data must have required property 'id'")
+        assertEq(
+            join(problemsWith(schema, Json { id: 4, day: "x", n: 0, by: "c", tags: ["t", 1] }, "data"), ", "),
+            "data/id must be string, data/day must match pattern \"^\\d{4}$\", data/n must be >= 1, data/by must be equal to one of the allowed values, data/tags/1 must be string"
+        )
+        assertEq(join(problemsWith(schema, Json { id: "x", n: 1.5 }, "data"), ", "), "data/n must be integer")
+    }
+
+    [test]
+    func one_fitting_choice_is_enough() {
+        either := Json { anyOf: [Json { type: "number" }, Json { type: "string" }] }
+        assertEq(problemsWith(either, Json { v: "x" }.get("v"), "data").length, 0)
+        assertEq(join(problemsWith(either, Json { v: true }.get("v"), "data"), ", "), "data must be number, data must be string, data must match a schema in anyOf")
+    }
+}

@@ -1,0 +1,1483 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, trimEnd, split, join, indexOf, lastIndexOf, substring, len, contains } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite, min, max, parseNumber } from "std/math"
+import { dict, includes, sorted } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    dnsContentField
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    vercelGet,
+    vercelPost,
+    vercelPatch,
+    vercelDelete,
+    vercelGetAll
+} from "./api"
+import {
+    frameworkOptions,
+    functionRegions,
+    dnsRecordTypes,
+    webhookEvents
+} from "./catalog"
+import { lendVercelToken } from "./ci_credential"
+import { fetchVercelCostData } from "./cost_data"
+import {
+    webAnalyticsDefaultRangeMs,
+    renderVercelDetail,
+    renderVercelSidebar
+} from "./render"
+
+func webAnalyticsLimit() number {
+    return 100
+}
+
+export func webAnalyticsBucket(rangeMs: number) string {
+    day := 86400000
+    if rangeMs <= 3 * day { return "hour" }
+    if rangeMs <= webAnalyticsLimit() * day { return "day" }
+    if rangeMs <= webAnalyticsLimit() * 7 * day { return "week" }
+    return "month"
+}
+
+func formatTimestamp(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "—" }
+    if val.kind() == "number" {
+        ms := val.asNum()
+        return finite(ms) ? isoFromMillis(ms) : "—"
+    }
+    return val.asText() != "" ? val.asText() : "—"
+}
+
+func targetLabel(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "—" }
+    if val.kind() == "array" {
+        var parts: string[] = []
+        for item in val.list() { parts.push(item.asText()) }
+        return join(parts, ", ")
+    }
+    s := val.asText()
+    return s != "" ? s : "—"
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for key in raw.keys() {
+        val := raw.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+func gitRepoOf(link: Json) string {
+    if link.kind() != "object" { return "" }
+    var owner = link.text("org")
+    if owner == "" { owner = link.text("owner") }
+    if owner == "" { owner = link.text("projectNamespace") }
+    var repo = link.text("repo")
+    if repo == "" { repo = link.text("slug") }
+    if repo == "" { repo = link.text("name") }
+    if repo == "" { repo = link.text("projectName") }
+    if owner != "" && repo != "" { return owner + "/" + repo }
+    if owner != "" { return owner }
+    return repo
+}
+
+func extractExternalId(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return "" }
+    rest := substring(resourceId, first + 1, len(resourceId))
+    second := indexOf(rest, ":")
+    if second < 0 { return "" }
+    return substring(rest, second + 1, len(rest))
+}
+
+func requireExternalId(resourceId: string) Json {
+    extId := extractExternalId(resourceId)
+    if extId == "" {
+        return Json { ok: false, error: "Vercel plugin: resource id \"" + resourceId + "\" names no resource" }
+    }
+    return Json { ok: true, id: extId }
+}
+
+func splitRecordId(extId: string) Json {
+    slash := lastIndexOf(extId, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "Vercel plugin: cannot parse DNS record id \"" + extId + "\"" }
+    }
+    return Json {
+        ok: true,
+        domain: substring(extId, 0, slash),
+        recordId: substring(extId, slash + 1, len(extId))
+    }
+}
+
+func envVarId(projectId: string, rawId: string, key: string) string {
+    return rawId != "" ? rawId : projectId + "/" + key
+}
+
+func splitEnvId(compound: string) Json {
+    slash := indexOf(compound, "/")
+    projectId := slash < 0 ? "" : substring(compound, 0, slash)
+    envId := slash < 0 ? "" : substring(compound, slash + 1, len(compound))
+    if projectId == "" || envId == "" {
+        return Json { ok: false, error: "Invalid env var resource ID" }
+    }
+    if contains(envId, "/") {
+        return Json { ok: false, error: "Vercel did not give this variable an id, so it cannot be changed from here" }
+    }
+    return Json { ok: true, projectId, envId }
+}
+
+func parseJsonIds(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func joinStringRows(arr: Json) string {
+    var parts: string[] = []
+    for item in arr.list() {
+        parts.push(item.asText())
+    }
+    return join(parts, ", ")
+}
+
+func mapProject(p: Json, accountId: string) Json {
+    var productionAlias = ""
+    for a in p.rows("alias") {
+        if a.text("domain") != "" { productionAlias = a.text("domain"); break }
+    }
+    var productionUrl = ""
+    if productionAlias != "" {
+        productionUrl = "https://" + productionAlias
+    } else {
+        latest := p.rows("latestDeployments")
+        if latest.length > 0 && latest[0].text("url") != "" {
+            productionUrl = "https://" + latest[0].text("url")
+        }
+    }
+
+    var region = p.text("serverlessFunctionRegion")
+    if region == "" {
+        rc := p.get("resourceConfig")
+        if rc.kind() == "object" {
+            regs := rc.rows("functionDefaultRegions")
+            if regs.length > 0 { region = regs[0].asText() }
+        }
+    }
+
+    gitRepo := gitRepoOf(p.get("link"))
+    createdStr := formatTimestamp(p.get("createdAt"))
+    updatedStr := formatTimestamp(p.get("updatedAt"))
+    sec := p.get("security")
+
+    var rawFields = Json {
+        name: p.text("name"),
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+    if p.get("framework").present() && p.get("framework").kind() != "null" { rawFields = rawFields.set("framework", p.get("framework")) }
+    if p.get("nodeVersion").present() && p.get("nodeVersion").kind() != "null" { rawFields = rawFields.set("nodeVersion", p.get("nodeVersion")) }
+    if region != "" { rawFields = rawFields.set("serverlessFunctionRegion", jsonValue(region)) }
+    if p.get("rootDirectory").present() && p.get("rootDirectory").kind() != "null" { rawFields = rawFields.set("rootDirectory", p.get("rootDirectory")) }
+    if p.get("buildCommand").present() && p.get("buildCommand").kind() != "null" { rawFields = rawFields.set("buildCommand", p.get("buildCommand")) }
+    if p.get("outputDirectory").present() && p.get("outputDirectory").kind() != "null" { rawFields = rawFields.set("outputDirectory", p.get("outputDirectory")) }
+    if productionUrl != "" { rawFields = rawFields.set("productionUrl", jsonValue(productionUrl)) }
+    if gitRepo != "" { rawFields = rawFields.set("gitRepo", jsonValue(gitRepo)) }
+    if p.get("accountId").present() && p.get("accountId").kind() != "null" { rawFields = rawFields.set("ownerId", p.get("accountId")) }
+    if p.get("installCommand").present() && p.get("installCommand").kind() != "null" { rawFields = rawFields.set("installCommand", p.get("installCommand")) }
+    if p.get("devCommand").present() && p.get("devCommand").kind() != "null" { rawFields = rawFields.set("devCommand", p.get("devCommand")) }
+    if p.get("live").present() && p.get("live").kind() != "null" { rawFields = rawFields.set("live", p.get("live")) }
+    if p.get("paused").present() && p.get("paused").kind() != "null" { rawFields = rawFields.set("paused", p.get("paused")) }
+    if sec.kind() == "object" && sec.get("attackModeEnabled").present() && sec.get("attackModeEnabled").kind() != "null" {
+        rawFields = rawFields.set("attackModeEnabled", sec.get("attackModeEnabled"))
+    }
+
+    pid := p.text("id")
+    return Json {
+        id: accountId + ":vercel-project:" + pid,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-project",
+        accountId,
+        displayName: p.text("name"),
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: pid,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+}
+
+func mapDeployment(d: Json, accountId: string) Json {
+    uid := d.text("uid") != "" ? d.text("uid") : d.text("id")
+    meta := d.get("meta")
+    var state = d.text("readyState")
+    if state == "" { state = d.text("state") }
+    if state == "" { state = "UNKNOWN" }
+
+    createdVal := d.get("created").present() && d.get("created").kind() != "null" ? d.get("created") : d.get("createdAt")
+    readyVal := d.get("ready")
+    updatedVal := readyVal.present() && readyVal.kind() != "null" ? readyVal : createdVal
+    createdStr := formatTimestamp(createdVal)
+    readyStr := formatTimestamp(readyVal)
+    updatedStr := formatTimestamp(updatedVal)
+
+    dUrl := d.text("url")
+    dName := d.text("name")
+    displayName := dUrl != "" ? dUrl : (dName != "" ? dName : uid)
+
+    creator := d.get("creator")
+    var creatorEmail = ""
+    if creator.kind() == "object" {
+        creatorEmail = creator.text("email") != "" ? creator.text("email") : creator.text("username")
+    }
+    var gitBranch = ""
+    var gitSha = ""
+    var gitMsg = ""
+    if meta.kind() == "object" {
+        gitBranch = meta.text("githubCommitRef") != "" ? meta.text("githubCommitRef") : meta.text("gitlabCommitRef")
+        gitSha = meta.text("githubCommitSha") != "" ? meta.text("githubCommitSha") : meta.text("gitlabCommitSha")
+        gitMsg = meta.text("githubCommitMessage") != "" ? meta.text("githubCommitMessage") : meta.text("gitlabCommitMessage")
+    }
+    ps := d.get("projectSettings")
+    fw := ps.kind() == "object" ? ps.text("framework") : ""
+
+    var rawFields = Json {
+        state,
+        createdAt: createdStr,
+        readyAt: readyStr
+    }
+    if dName != "" { rawFields = rawFields.set("name", jsonValue(dName)) }
+    if dUrl != "" { rawFields = rawFields.set("url", jsonValue("https://" + dUrl)) }
+    if d.get("target").present() && d.get("target").kind() != "null" { rawFields = rawFields.set("target", d.get("target")) }
+    if d.get("source").present() && d.get("source").kind() != "null" { rawFields = rawFields.set("source", d.get("source")) }
+    if d.get("projectId").present() && d.get("projectId").kind() != "null" { rawFields = rawFields.set("projectId", d.get("projectId")) }
+    if creatorEmail != "" { rawFields = rawFields.set("creatorEmail", jsonValue(creatorEmail)) }
+    if gitBranch != "" { rawFields = rawFields.set("gitBranch", jsonValue(gitBranch)) }
+    if gitSha != "" { rawFields = rawFields.set("gitCommitSha", jsonValue(gitSha)) }
+    if gitMsg != "" { rawFields = rawFields.set("gitCommitMessage", jsonValue(gitMsg)) }
+    if d.get("inspectorUrl").present() && d.get("inspectorUrl").kind() != "null" { rawFields = rawFields.set("inspectorUrl", d.get("inspectorUrl")) }
+    if fw != "" { rawFields = rawFields.set("framework", jsonValue(fw)) }
+    if d.text("errorMessage") != "" { rawFields = rawFields.set("errorMessage", jsonValue(d.text("errorMessage"))) }
+    if d.get("isRollbackCandidate").present() && d.get("isRollbackCandidate").kind() != "null" {
+        rawFields = rawFields.set("rollbackCandidate", d.get("isRollbackCandidate"))
+    }
+
+    return Json {
+        id: accountId + ":vercel-deployment:" + uid,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-deployment",
+        accountId,
+        displayName,
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: uid,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+}
+
+func mapDomain(d: Json, accountId: string) Json {
+    name := d.text("name")
+    createdStr := formatTimestamp(d.get("createdAt"))
+    var rawFields = Json {
+        name,
+        verified: d.flag("verified") ? "true" : "false",
+        nameservers: joinStringRows(d.get("nameservers")),
+        intendedNameservers: joinStringRows(d.get("intendedNameservers")),
+        expiresAt: formatTimestamp(d.get("expiresAt")),
+        boughtAt: formatTimestamp(d.get("boughtAt")),
+        createdAt: createdStr
+    }
+    if d.get("serviceType").present() && d.get("serviceType").kind() != "null" {
+        rawFields = rawFields.set("serviceType", d.get("serviceType"))
+    }
+    if d.get("renew").present() && d.get("renew").kind() != "null" {
+        rawFields = rawFields.set("renew", jsonValue(d.flag("renew") ? "true" : "false"))
+    }
+    if d.get("teamId").present() && d.get("teamId").kind() != "null" {
+        rawFields = rawFields.set("teamId", d.get("teamId"))
+    }
+    return Json {
+        id: accountId + ":vercel-domain:" + name,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-domain",
+        accountId,
+        displayName: name,
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: name,
+        createdAt: createdStr,
+        updatedAt: createdStr
+    }
+}
+
+func mapEnvVar(env: Json, project: Json, accountId: string) Json {
+    pid := project.text("id")
+    pName := project.text("name")
+    envKey := env.text("key")
+    eid := envVarId(pid, env.text("id"), envKey)
+    createdStr := formatTimestamp(env.get("createdAt"))
+    updatedStr := formatTimestamp(env.get("updatedAt"))
+    var rawFields = Json {
+        key: envKey,
+        target: targetLabel(env.get("target")),
+        projectName: pName,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+    if env.get("value").present() && env.get("value").kind() != "null" { rawFields = rawFields.set("value", env.get("value")) }
+    if env.get("type").present() && env.get("type").kind() != "null" { rawFields = rawFields.set("type", env.get("type")) }
+    if env.get("gitBranch").present() && env.get("gitBranch").kind() != "null" { rawFields = rawFields.set("gitBranch", env.get("gitBranch")) }
+    if env.text("comment") != "" { rawFields = rawFields.set("comment", jsonValue(env.text("comment"))) }
+
+    return Json {
+        id: accountId + ":vercel-env-var:" + pid + "/" + eid,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-env-var",
+        accountId,
+        displayName: envKey + " (" + pName + ")",
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: eid,
+        parentResourceId: accountId + ":vercel-project:" + pid,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+}
+
+func mapTeam(t: Json, accountId: string) Json {
+    tid := t.text("id")
+    tName := t.text("name")
+    slug := t.text("slug")
+    createdStr := formatTimestamp(t.get("createdAt"))
+    updatedStr := formatTimestamp(t.get("updatedAt"))
+    var rawFields = Json {
+        slug,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+    if t.get("name").present() && t.get("name").kind() != "null" {
+        rawFields = rawFields.set("name", t.get("name"))
+    }
+    return Json {
+        id: accountId + ":vercel-team:" + tid,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-team",
+        accountId,
+        displayName: tName != "" ? tName : slug,
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: tid,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+}
+
+func mapDnsRecord(r: Json, domain: string, accountId: string) Json {
+    recId := r.text("id")
+    rName := r.text("name")
+    rType := r.text("type")
+    createdVal := r.get("createdAt")
+    updatedVal := r.get("updatedAt").present() && r.get("updatedAt").kind() != "null" ? r.get("updatedAt") : createdVal
+    created := formatTimestamp(createdVal)
+    updated := formatTimestamp(updatedVal)
+    prioVal := r.get("mxPriority").present() && r.get("mxPriority").kind() != "null" ? r.get("mxPriority") : r.get("priority")
+    fqdn := rName != "" ? rName + "." + domain : domain
+    displayName := trim(rType + " " + fqdn)
+
+    var rawFields = Json {
+        name: rName,
+        content: r.text("value"),
+        domain
+    }
+    if rType != "" { rawFields = rawFields.set("type", jsonValue(rType)) }
+    if r.get("ttl").present() && r.get("ttl").kind() != "null" { rawFields = rawFields.set("ttl", r.get("ttl")) }
+    if prioVal.present() && prioVal.kind() != "null" { rawFields = rawFields.set("priority", prioVal) }
+    if r.text("comment") != "" { rawFields = rawFields.set("comment", jsonValue(r.text("comment"))) }
+    if r.get("creator").present() && r.get("creator").kind() != "null" { rawFields = rawFields.set("creator", r.get("creator")) }
+    if createdVal.present() && createdVal.kind() != "null" && (createdVal.kind() != "number" || createdVal.asNum() != 0) {
+        rawFields = rawFields.set("createdAt", jsonValue(created))
+    }
+
+    return Json {
+        id: accountId + ":vercel-dns-record:" + domain + "/" + recId,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-dns-record",
+        accountId,
+        displayName,
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: domain + "/" + recId,
+        parentResourceId: accountId + ":vercel-domain:" + domain,
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+func mapWebhook(h: Json, accountId: string) Json {
+    hid := h.text("id")
+    url := h.text("url")
+    createdVal := h.get("createdAt")
+    updatedVal := h.get("updatedAt").present() && h.get("updatedAt").kind() != "null" ? h.get("updatedAt") : createdVal
+    createdStr := formatTimestamp(createdVal)
+    updatedStr := formatTimestamp(updatedVal)
+    projsStr := joinStringRows(h.get("projectIds"))
+
+    var rawFields = Json {
+        url,
+        events: joinStringRows(h.get("events"))
+    }
+    if projsStr != "" { rawFields = rawFields.set("projects", jsonValue(projsStr)) }
+    if createdVal.present() && createdVal.kind() != "null" && (createdVal.kind() != "number" || createdVal.asNum() != 0) {
+        rawFields = rawFields.set("createdAt", jsonValue(createdStr))
+    }
+    if h.get("updatedAt").present() && h.get("updatedAt").kind() != "null" && (h.get("updatedAt").kind() != "number" || h.get("updatedAt").asNum() != 0) {
+        rawFields = rawFields.set("updatedAt", jsonValue(updatedStr))
+    }
+
+    return Json {
+        id: accountId + ":vercel-webhook:" + hid,
+        pluginId: "vercel",
+        resourceTypeId: "vercel-webhook",
+        accountId,
+        displayName: url,
+        fields: cleanFields(rawFields),
+        resolvedOutputs: Json { webhookId: hid },
+        secretStates: [],
+        externalId: hid,
+        createdAt: createdStr,
+        updatedAt: updatedStr
+    }
+}
+
+func listRawProjects(ctx: Json, http: HttpHostServices) Json {
+    return vercelGetAll(ctx, http, true, "/v10/projects", "projects", "from", 100)
+}
+
+func listRawTeams(ctx: Json, http: HttpHostServices) Json {
+    res := vercelGetAll(ctx, http, false, "/v2/teams", "teams", "until", 20)
+    if !res.flag("ok") && ctx.text("teamId") != "" && res.num("status") == 403 {
+        return vercelGetAll(ctx, http, true, "/v2/teams", "teams", "until", 20)
+    }
+    return res
+}
+
+func listDnsRecordsForDomain(ctx: Json, http: HttpHostServices, domain: string, accountId: string) Json {
+    res := vercelGetAll(ctx, http, true, "/v5/domains/" + pathEncode(domain) + "/records", "records", "until", 100)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.rows("items") {
+        out.push(mapDnsRecord(r, domain, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+func listVercelResources(ctx: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "vercel-project" {
+        res := listRawProjects(ctx, http)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapProject(p, accountId)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "vercel-deployment" {
+        res := vercelGetAll(ctx, http, true, "/v7/deployments", "deployments", "until", 50)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for d in res.rows("items") { out.push(mapDeployment(d, accountId)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "vercel-domain" {
+        res := vercelGetAll(ctx, http, true, "/v5/domains", "domains", "until", 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for d in res.rows("items") { out.push(mapDomain(d, accountId)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "vercel-env-var" {
+        projsRes := listRawProjects(ctx, http)
+        if !projsRes.flag("ok") { return projsRes }
+        var out: Json[] = []
+        for p in projsRes.rows("items") {
+            envRes := vercelGetAll(ctx, http, true, "/v10/projects/" + pathEncode(p.text("id")) + "/env", "envs", "until", 0)
+            if !envRes.flag("ok") {
+                st := envRes.num("status")
+                if st == 403 || st == 404 { continue }
+                return envRes
+            }
+            for env in envRes.rows("items") {
+                out.push(mapEnvVar(env, p, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "vercel-team" {
+        res := listRawTeams(ctx, http)
+        if !res.flag("ok") {
+            if res.num("status") == 403 { return Json { ok: true, items: [] } }
+            return res
+        }
+        var out: Json[] = []
+        for t in res.rows("items") { out.push(mapTeam(t, accountId)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "vercel-dns-record" {
+        domsRes := vercelGetAll(ctx, http, true, "/v5/domains", "domains", "until", 100)
+        if !domsRes.flag("ok") { return domsRes }
+        var out: Json[] = []
+        for d in domsRes.rows("items") {
+            recRes := listDnsRecordsForDomain(ctx, http, d.text("name"), accountId)
+            if !recRes.flag("ok") {
+                st := recRes.num("status")
+                if st == 400 || st == 403 || st == 404 { continue }
+                return recRes
+            }
+            for r in recRes.rows("items") { out.push(r) }
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "vercel-webhook" {
+        res := vercelGet(ctx, http, "/v1/webhooks", Json {})
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        rawList := body.kind() == "array" ? body : body.get("webhooks")
+        checked := requireListPage(rawList, "Vercel", "/v1/webhooks", "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, incomplete: true, error: checked.text("error") }
+        }
+        var out: Json[] = []
+        for h in checked.rows("items") { out.push(mapWebhook(h, accountId)) }
+        return Json { ok: true, items: out }
+    }
+    return Json { ok: false, error: "Vercel plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getVercelResource(ctx: Json, http: HttpHostServices, typeId: string, resourceId: string, accountId: string) Json {
+    extId := extractExternalId(resourceId)
+    if typeId == "vercel-project" {
+        res := vercelGet(ctx, http, "/v9/projects/" + pathEncode(extId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapProject(res.get("body"), accountId) }
+    }
+    if typeId == "vercel-deployment" {
+        res := vercelGet(ctx, http, "/v13/deployments/" + pathEncode(extId), Json {})
+        if !res.flag("ok") { return res }
+        dep := res.get("body")
+        var uid = dep.text("uid")
+        if uid == "" { uid = dep.text("id") }
+        if uid == "" { uid = extId }
+        return Json { ok: true, resource: mapDeployment(dep.set("uid", jsonValue(uid)), accountId) }
+    }
+    if typeId == "vercel-dns-record" {
+        sp := splitRecordId(extId)
+        if !sp.flag("ok") { return sp }
+        recRes := listDnsRecordsForDomain(ctx, http, sp.text("domain"), accountId)
+        if !recRes.flag("ok") { return recRes }
+        for r in recRes.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, resource: r } }
+        }
+        return Json { ok: false, error: "Vercel plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+    if typeId == "vercel-webhook" {
+        res := vercelGet(ctx, http, "/v1/webhooks/" + pathEncode(extId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapWebhook(res.get("body"), accountId) }
+    }
+    allRes := listVercelResources(ctx, http, typeId, accountId)
+    if !allRes.flag("ok") { return allRes }
+    for r in allRes.rows("items") {
+        if r.text("id") == resourceId { return Json { ok: true, resource: r } }
+    }
+    return Json { ok: false, error: "Vercel plugin: resource " + typeId + "/" + resourceId + " not found" }
+}
+
+func buildAnalyticsSeries(rows: Json[], key: string, label: string, unit: string) Json {
+    var rawPts: Json[] = []
+    for r in rows {
+        ms := isoMillis(r.text("timestamp"))
+        valObj := r.get(key)
+        var numVal = 0
+        var validNum = false
+        if valObj.kind() == "number" && finite(valObj.asNum()) {
+            numVal = valObj.asNum()
+            validNum = true
+        } else if valObj.kind() == "string" && trim(valObj.asText()) != "" {
+            parsed := parseNumber(trim(valObj.asText()))
+            if finite(parsed) { numVal = parsed; validNum = true }
+        }
+        if finite(ms) && validNum {
+            rawPts.push(Json { timestamp: ms, value: numVal })
+        }
+    }
+    if rawPts.length == 0 { return jsonValue(null) }
+    pts := sorted(rawPts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json { label, unit, points: pts }
+}
+
+func resolveCreatedEnv(data: Json, key: string) Json {
+    createdField := data.get("created")
+    var rows: Json[] = []
+    if createdField.kind() == "array" {
+        rows = createdField.list()
+    } else if createdField.kind() == "object" {
+        rows = [createdField]
+    }
+    if rows.length == 0 {
+        failedRows := data.rows("failed")
+        if failedRows.length > 0 {
+            errObj := failedRows[0].get("error")
+            if errObj.kind() == "object" && errObj.text("message") != "" {
+                return Json { ok: false, error: "Vercel refused the variable: " + errObj.text("message") }
+            }
+        }
+        return Json { ok: true, id: data.text("id") }
+    }
+    for row in rows {
+        if row.text("key") == key {
+            return Json { ok: true, id: row.text("id") }
+        }
+    }
+    return Json { ok: true, id: rows[0].text("id") }
+}
+
+export func createVercelClient(creds: Json, services: HostServices) PluginClient | null {
+    accessToken := creds.text("accessToken")
+    if accessToken == "" {
+        return null
+    }
+    teamId := creds.text("teamId")
+    ctx := Json {
+        accessToken,
+        teamId,
+        caCert: creds.text("caCert")
+    }
+    http := httpOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("lendCiCredential", (_args: Json[]) => {
+        res := lendVercelToken(accessToken)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("material"))
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "vercel-domain" && targetTypeId == "vercel-project" {
+            domRes := getVercelResource(ctx, http, sourceTypeId, sourceResourceId, accountId)
+            if !domRes.flag("ok") { return ClientReply.Err(domRes.text("error"), domRes.num("status")) }
+            projRes := getVercelResource(ctx, http, targetTypeId, targetResourceId, accountId)
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            dom := domRes.get("resource")
+            proj := projRes.get("resource")
+            domainName := dom.get("fields").text("name") != "" ? dom.get("fields").text("name") : dom.text("externalId")
+            projIdOrName := proj.text("externalId") != "" ? proj.text("externalId") : proj.get("fields").text("name")
+            if domainName == "" || projIdOrName == "" {
+                return ClientReply.Err("Cannot determine Vercel domain or project identity for attachment", 0)
+            }
+            res := vercelPost(ctx, http, "/v10/projects/" + pathEncode(projIdOrName) + "/domains", Json {}, Json { name: domainName })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if sourceTypeId == "vercel-deployment" && targetTypeId == "vercel-project" {
+            depRes := getVercelResource(ctx, http, sourceTypeId, sourceResourceId, accountId)
+            if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), depRes.num("status")) }
+            projRes := getVercelResource(ctx, http, targetTypeId, targetResourceId, accountId)
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            dep := depRes.get("resource")
+            proj := projRes.get("resource")
+            depUrl := dep.get("fields").text("url")
+            projIdOrName := proj.text("externalId") != "" ? proj.text("externalId") : proj.get("fields").text("name")
+            if depUrl == "" || projIdOrName == "" {
+                return ClientReply.Err("Cannot determine Vercel deployment URL or project identity for env import", 0)
+            }
+            res := vercelPost(ctx, http, "/v10/projects/" + pathEncode(projIdOrName) + "/env", Json {}, Json {
+                key: "VERCEL_DEPLOYMENT_URL",
+                value: depUrl,
+                "type": "plain",
+                target: ["production"]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Vercel plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listVercelResources(ctx, http, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("items")))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getVercelResource(ctx, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getVercelResource(ctx, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("resource")
+            f := resource.get("fields")
+
+            if typeId == "vercel-project" {
+                if outputKey == "projectId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "projectName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "productionUrl" { return ClientReply.Ok(jsonValue(f.text("productionUrl"))) }
+            }
+            if typeId == "vercel-deployment" {
+                if outputKey == "deploymentId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(f.text("url"))) }
+                if outputKey == "inspectorUrl" { return ClientReply.Ok(jsonValue(f.text("inspectorUrl"))) }
+            }
+            if typeId == "vercel-domain" {
+                if outputKey == "domainName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "nameservers" { return ClientReply.Ok(jsonValue(f.text("nameservers"))) }
+            }
+            if typeId == "vercel-env-var" {
+                if outputKey == "envKey" { return ClientReply.Ok(jsonValue(f.text("key"))) }
+                if outputKey == "envValue" { return ClientReply.Ok(jsonValue(f.text("value"))) }
+            }
+            if typeId == "vercel-team" {
+                if outputKey == "teamId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "teamSlug" { return ClientReply.Ok(jsonValue(f.text("slug"))) }
+            }
+            if typeId == "vercel-dns-record" {
+                if outputKey == "recordId" {
+                    sp := splitRecordId(resource.text("externalId"))
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                    return ClientReply.Ok(jsonValue(sp.text("recordId")))
+                }
+                if outputKey == "fqdn" {
+                    name := f.text("name")
+                    domain := f.text("domain")
+                    return ClientReply.Ok(jsonValue(name != "" ? name + "." + domain : domain))
+                }
+            }
+            if typeId == "vercel-webhook" {
+                if outputKey == "webhookId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "secret" { return ClientReply.Ok(jsonValue(resource.get("resolvedOutputs").text("secret"))) }
+            }
+            return ClientReply.Err("Vercel plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getVercelResource(ctx, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+
+            if typeId == "vercel-project" {
+                var stats: Json[] = []
+                if f.text("framework") != "" { stats.push(Json { label: "Framework", value: f.text("framework") }) }
+                if f.text("serverlessFunctionRegion") != "" { stats.push(Json { label: "Region", value: f.text("serverlessFunctionRegion") }) }
+                if f.text("nodeVersion") != "" { stats.push(Json { label: "Node.js", value: f.text("nodeVersion") }) }
+                isLive := f.flag("live") || f.text("live") == "true"
+                stats.push(Json {
+                    label: "Live",
+                    value: isLive ? "Yes" : "No",
+                    variant: isLive ? "status-healthy" : "status-degraded"
+                })
+                if f.flag("paused") {
+                    stats.push(Json { label: "Paused", value: "Yes", variant: "status-error" })
+                }
+                if f.flag("attackModeEnabled") {
+                    stats.push(Json { label: "Attack Mode", value: "On", variant: "status-degraded" })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == "vercel-deployment" {
+                state := f.text("state") != "" ? f.text("state") : "unknown"
+                var variant = "default"
+                if state == "READY" {
+                    variant = "status-healthy"
+                } else if state == "BUILDING" || state == "QUEUED" {
+                    variant = "status-degraded"
+                } else if state == "ERROR" || state == "CANCELED" {
+                    variant = "status-error"
+                }
+                var stats: Json[] = [Json { label: "State", value: state, variant }]
+                if f.text("target") != "" { stats.push(Json { label: "Target", value: f.text("target") }) }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == "vercel-domain" {
+                verified := f.flag("verified") || f.text("verified") == "true"
+                svc := f.text("serviceType") != "" ? f.text("serviceType") : "—"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Verified", value: verified ? "Yes" : "No", variant: verified ? "status-healthy" : "status-error" },
+                    Json { label: "Service", value: svc }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "vercel-project" { return ClientReply.Ok(jsonValue([])) }
+            projectId := extractExternalId(resourceId)
+            if projectId == "" { return ClientReply.Ok(jsonValue([])) }
+
+            endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - webAnalyticsDefaultRangeMs()
+            bucket := webAnalyticsBucket(endMs - startMs)
+            q := Json {
+                projectId,
+                by: [bucket],
+                since: startMs,
+                until: endMs,
+                limit: webAnalyticsLimit()
+            }
+
+            visitsRes := vercelGet(ctx, http, "/v1/query/web-analytics/visits/aggregate", q)
+            eventsRes := vercelGet(ctx, http, "/v1/query/web-analytics/events/aggregate", q)
+            var visits: Json[] = []
+            if visitsRes.flag("ok") && visitsRes.get("body").get("data").kind() == "array" {
+                visits = visitsRes.get("body").rows("data")
+            }
+            var events: Json[] = []
+            if eventsRes.flag("ok") && eventsRes.get("body").get("data").kind() == "array" {
+                events = eventsRes.get("body").rows("data")
+            }
+
+            var out: Json[] = []
+            s1 := buildAnalyticsSeries(visits, "pageviews", "Page Views", "views")
+            if s1.present() { out.push(s1) }
+            s2 := buildAnalyticsSeries(visits, "visitors", "Visitors", "visitors")
+            if s2.present() { out.push(s2) }
+            s3 := buildAnalyticsSeries(events, "count", "Custom Events", "events")
+            if s3.present() { out.push(s3) }
+            s4 := buildAnalyticsSeries(events, "visitors", "Event Visitors", "visitors")
+            if s4.present() { out.push(s4) }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchVercelCostData(ctx, http, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("rows")))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderVercelDetail(resource, teamId)),
+
+        renderSidebarItem: (resource: Json) => renderVercelSidebar(resource),
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            if typeId == "vercel-project" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Project Name", kind: "text", required: true },
+                        Json { key: "framework", label: "Framework", kind: "select", required: false, options: frameworkOptions() },
+                        Json {
+                            key: "serverlessFunctionRegion",
+                            label: "Function Region",
+                            kind: "region-picker",
+                            required: false,
+                            defaultValue: "iad1",
+                            regions: functionRegions()
+                        },
+                        Json { key: "buildCommand", label: "Build Command", kind: "text", required: false },
+                        Json { key: "installCommand", label: "Install Command", kind: "text", required: false },
+                        Json { key: "outputDirectory", label: "Output Directory", kind: "text", required: false },
+                        Json { key: "rootDirectory", label: "Root Directory", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "vercel-domain" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Domain Name",
+                            kind: "text",
+                            required: true,
+                            description: "e.g. example.com or sub.example.com"
+                        }
+                    ]
+                })
+            }
+            if typeId == "vercel-env-var" {
+                projsRes := listRawProjects(ctx, http)
+                if !projsRes.flag("ok") { return ClientReply.Err(projsRes.text("error"), projsRes.num("status")) }
+                var projOpts: Json[] = []
+                for p in projsRes.rows("items") {
+                    projOpts.push(Json { id: p.text("id"), label: p.text("name") })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "projectId", label: "Project", kind: "select", required: true, options: projOpts },
+                        Json { key: "key", label: "Key", kind: "text", required: true },
+                        Json { key: "value", label: "Value", kind: "text", required: true },
+                        Json {
+                            key: "type",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "encrypted", label: "Encrypted" },
+                                Json { id: "sensitive", label: "Sensitive (write-only)" },
+                                Json { id: "plain", label: "Plain" }
+                            ],
+                            defaultValue: "encrypted"
+                        },
+                        Json {
+                            key: "target",
+                            label: "Target",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "production", label: "Production" },
+                                Json { id: "preview", label: "Preview" },
+                                Json { id: "development", label: "Development" }
+                            ],
+                            defaultValue: "production"
+                        }
+                    ]
+                })
+            }
+            if typeId == "vercel-dns-record" {
+                var fields: Json[] = []
+                if parentStr == "" {
+                    domsRes := vercelGetAll(ctx, http, true, "/v5/domains", "domains", "until", 100)
+                    if !domsRes.flag("ok") { return ClientReply.Err(domsRes.text("error"), domsRes.num("status")) }
+                    var domOpts: Json[] = []
+                    for d in domsRes.rows("items") {
+                        domOpts.push(Json { id: d.text("name"), label: d.text("name") })
+                    }
+                    fields.push(Json { key: "domain", label: "Domain", kind: "select", required: true, options: domOpts })
+                }
+                var recTypeOpts: Json[] = []
+                for t in dnsRecordTypes() { recTypeOpts.push(Json { id: t, label: t }) }
+                fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "A", options: recTypeOpts })
+                fields.push(Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: false,
+                    description: "Subdomain, e.g. www. Leave blank for the apex."
+                })
+                for cf in dnsContentField(Json { key: "value", label: "Value", placeholder: "e.g. 76.76.21.21" }) {
+                    fields.push(cf)
+                }
+                fields.push(Json {
+                    key: "mxPriority",
+                    label: "MX Priority",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "10",
+                    showWhen: Json { fieldKey: "type", fieldValues: ["MX"] }
+                })
+                fields.push(Json {
+                    key: "ttl",
+                    label: "TTL (seconds)",
+                    kind: "number",
+                    required: false,
+                    description: "Leave blank for Vercel's default (60)"
+                })
+                fields.push(Json { key: "comment", label: "Comment", kind: "text", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "vercel-webhook" {
+                projsRes := listRawProjects(ctx, http)
+                var projPolicies: Json[] = []
+                if projsRes.flag("ok") {
+                    for p in projsRes.rows("items") {
+                        projPolicies.push(Json { id: p.text("id"), label: p.text("name") })
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "url",
+                            label: "Endpoint URL",
+                            kind: "text",
+                            required: true,
+                            description: "HTTPS URL Vercel POSTs events to"
+                        },
+                        Json {
+                            key: "events",
+                            label: "Events",
+                            kind: "policy-picker",
+                            required: true,
+                            policies: webhookEvents()
+                        },
+                        Json {
+                            key: "projectIds",
+                            label: "Projects",
+                            kind: "policy-picker",
+                            required: false,
+                            description: "Limit the webhook to these projects. Leave empty for every project.",
+                            policies: projPolicies
+                        }
+                    ]
+                })
+            }
+            if typeId == "vercel-team" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Team Name", kind: "text", required: true },
+                        Json {
+                            key: "slug",
+                            label: "Slug",
+                            kind: "text",
+                            required: true,
+                            description: "URL-friendly identifier (e.g. my-team)"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Vercel plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            if typeId == "vercel-dns-record" {
+                domain := fields.text("domain") != "" ? fields.text("domain") : (parentStr != "" ? extractExternalId(parentStr) : "")
+                if domain == "" { return ClientReply.Err("Vercel plugin: a domain is required to create a DNS record", 0) }
+                recType := fields.text("type") != "" ? fields.text("type") : "A"
+                var body = Json {
+                    "type": recType,
+                    name: fields.text("name"),
+                    value: fields.text("value")
+                }
+                hasTtl := fields.text("ttl") != ""
+                ttlNum := hasTtl ? parseNumber(fields.text("ttl")) : 0
+                if hasTtl { body = body.set("ttl", jsonValue(ttlNum)) }
+                isMx := recType == "MX"
+                mxNum := isMx ? (fields.text("mxPriority") != "" ? parseNumber(fields.text("mxPriority")) : 10) : 0
+                if isMx { body = body.set("mxPriority", jsonValue(mxNum)) }
+                if fields.text("comment") != "" { body = body.set("comment", jsonValue(fields.text("comment"))) }
+
+                res := vercelPost(ctx, http, "/v2/domains/" + pathEncode(domain) + "/records", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var recObj = Json {
+                    id: res.get("body").text("uid"),
+                    name: fields.text("name"),
+                    "type": recType,
+                    value: fields.text("value"),
+                    createdAt: now()
+                }
+                if hasTtl { recObj = recObj.set("ttl", jsonValue(ttlNum)) }
+                if isMx { recObj = recObj.set("mxPriority", jsonValue(mxNum)) }
+                if fields.text("comment") != "" { recObj = recObj.set("comment", jsonValue(fields.text("comment"))) }
+                return ClientReply.Ok(mapDnsRecord(recObj, domain, accountId))
+            }
+
+            if typeId == "vercel-webhook" {
+                events := parseJsonIds(fields.text("events"))
+                if events.length == 0 { return ClientReply.Err("Vercel plugin: pick at least one webhook event", 0) }
+                projectIds := parseJsonIds(fields.text("projectIds"))
+                var body = Json { url: fields.text("url"), events }
+                if projectIds.length > 0 { body = body.set("projectIds", jsonValue(projectIds)) }
+                res := vercelPost(ctx, http, "/v1/webhooks", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hook := res.get("body")
+                var mapped = mapWebhook(hook, accountId)
+                sec := hook.text("secret")
+                if sec != "" {
+                    outputs := mapped.get("resolvedOutputs").set("secret", jsonValue(sec))
+                    mapped = mapped.set("resolvedOutputs", outputs)
+                }
+                return ClientReply.Ok(mapped)
+            }
+
+            if typeId == "vercel-project" {
+                var body = Json { name: fields.text("name") }
+                if fields.text("framework") != "" { body = body.set("framework", jsonValue(fields.text("framework"))) }
+                if fields.text("buildCommand") != "" { body = body.set("buildCommand", jsonValue(fields.text("buildCommand"))) }
+                if fields.text("outputDirectory") != "" { body = body.set("outputDirectory", jsonValue(fields.text("outputDirectory"))) }
+                if fields.text("rootDirectory") != "" { body = body.set("rootDirectory", jsonValue(fields.text("rootDirectory"))) }
+                if fields.text("installCommand") != "" { body = body.set("installCommand", jsonValue(fields.text("installCommand"))) }
+                if fields.text("serverlessFunctionRegion") != "" {
+                    body = body.set("serverlessFunctionRegion", jsonValue(fields.text("serverlessFunctionRegion")))
+                }
+                res := vercelPost(ctx, http, "/v11/projects", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProject(res.get("body"), accountId))
+            }
+
+            if typeId == "vercel-domain" {
+                res := vercelPost(ctx, http, "/v7/domains", Json {}, Json { name: fields.text("name"), method: "add" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                data := res.get("body")
+                dom := data.get("domain").kind() == "object" ? data.get("domain") : data
+                name := dom.text("name") != "" ? dom.text("name") : fields.text("name")
+                ns := joinStringRows(dom.get("nameservers"))
+                ins := joinStringRows(dom.get("intendedNameservers"))
+                nowIso := isoFromMillis(now())
+                createdStr := dom.text("createdAt") != "" ? dom.text("createdAt") : nowIso
+                return ClientReply.Ok(Json {
+                    id: accountId + ":vercel-domain:" + name,
+                    pluginId: "vercel",
+                    resourceTypeId: "vercel-domain",
+                    accountId,
+                    displayName: name,
+                    fields: Json {
+                        name,
+                        verified: dom.flag("verified") ? "true" : "false",
+                        serviceType: dom.text("serviceType"),
+                        nameservers: ns,
+                        intendedNameservers: ins,
+                        renew: dom.flag("renew") ? "true" : "false",
+                        expiresAt: dom.text("expiresAt"),
+                        boughtAt: dom.text("boughtAt"),
+                        createdAt: createdStr
+                    },
+                    resolvedOutputs: Json { domainName: name, nameservers: ns },
+                    secretStates: [],
+                    externalId: name,
+                    createdAt: createdStr,
+                    updatedAt: nowIso
+                })
+            }
+
+            if typeId == "vercel-env-var" {
+                projectId := fields.text("projectId")
+                if projectId == "" { return ClientReply.Err("Vercel plugin: a project is required to create a variable", 0) }
+                key := fields.text("key")
+                envType := fields.text("type") != "" ? fields.text("type") : "encrypted"
+                target := fields.text("target") != "" ? fields.text("target") : "production"
+                res := vercelPost(ctx, http, "/v10/projects/" + pathEncode(projectId) + "/env", Json {}, Json {
+                    key,
+                    value: fields.text("value"),
+                    "type": envType,
+                    target: [target]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                createdRes := resolveCreatedEnv(res.get("body"), key)
+                if !createdRes.flag("ok") { return ClientReply.Err(createdRes.text("error"), 0) }
+                eid := envVarId(projectId, createdRes.text("id"), key)
+                nowIso := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":vercel-env-var:" + projectId + "/" + eid,
+                    pluginId: "vercel",
+                    resourceTypeId: "vercel-env-var",
+                    accountId,
+                    displayName: key,
+                    fields: Json {
+                        key,
+                        value: fields.text("value"),
+                        "type": envType,
+                        target,
+                        projectName: "",
+                        gitBranch: "",
+                        createdAt: nowIso,
+                        updatedAt: nowIso
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    externalId: eid,
+                    parentResourceId: accountId + ":vercel-project:" + projectId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso
+                })
+            }
+
+            if typeId == "vercel-team" {
+                name := fields.text("name")
+                slug := fields.text("slug")
+                res := vercelPost(ctx, http, "/v1/teams", Json {}, Json { slug, name })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                tid := body.text("id")
+                resSlug := body.text("slug") != "" ? body.text("slug") : slug
+                nowIso := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":vercel-team:" + tid,
+                    pluginId: "vercel",
+                    resourceTypeId: "vercel-team",
+                    accountId,
+                    displayName: name,
+                    fields: Json { name, slug: resSlug, createdAt: nowIso, updatedAt: nowIso },
+                    resolvedOutputs: Json { teamId: tid, teamSlug: resSlug },
+                    secretStates: [],
+                    externalId: tid,
+                    createdAt: nowIso,
+                    updatedAt: nowIso
+                })
+            }
+
+            return ClientReply.Err("Vercel plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extRes := requireExternalId(resourceId)
+            if !extRes.flag("ok") { return ClientReply.Err(extRes.text("error"), 0) }
+            extId := extRes.text("id")
+
+            if typeId == "vercel-project" {
+                res := vercelDelete(ctx, http, "/v9/projects/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "vercel-deployment" {
+                res := vercelDelete(ctx, http, "/v13/deployments/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "vercel-domain" {
+                res := vercelDelete(ctx, http, "/v6/domains/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "vercel-dns-record" {
+                sp := splitRecordId(extId)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := vercelDelete(ctx, http, "/v2/domains/" + pathEncode(sp.text("domain")) + "/records/" + pathEncode(sp.text("recordId")), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "vercel-webhook" {
+                res := vercelDelete(ctx, http, "/v1/webhooks/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "vercel-env-var" {
+                sp := splitEnvId(extId)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := vercelDelete(ctx, http, "/v9/projects/" + pathEncode(sp.text("projectId")) + "/env/" + pathEncode(sp.text("envId")), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Vercel plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extRes := requireExternalId(resourceId)
+            if !extRes.flag("ok") { return ClientReply.Err(extRes.text("error"), 0) }
+            extId := extRes.text("id")
+
+            if typeId == "vercel-project" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", fields.get("name")) }
+                var clearedNodeVersion = false
+                for key in [
+                    "framework",
+                    "nodeVersion",
+                    "serverlessFunctionRegion",
+                    "buildCommand",
+                    "installCommand",
+                    "devCommand",
+                    "outputDirectory",
+                    "rootDirectory"
+                ] {
+                    if !fields.get(key).exists() { continue }
+                    val := fields.text(key)
+                    if val == "" {
+                        body = body.set(key, jsonValue(null))
+                        if key == "nodeVersion" { clearedNodeVersion = true }
+                    } else {
+                        body = body.set(key, jsonValue(val))
+                    }
+                }
+                path := "/v9/projects/" + pathEncode(extId)
+                var res = vercelPatch(ctx, http, path, Json {}, body)
+                if !res.flag("ok") && clearedNodeVersion && res.num("status") == 400 {
+                    res = vercelPatch(ctx, http, path, Json {}, body.dropKey("nodeVersion"))
+                }
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProject(res.get("body"), accountId))
+            }
+
+            if typeId == "vercel-env-var" {
+                sp := splitEnvId(extId)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                var body = Json {}
+                if fields.text("newValue") != "" { body = body.set("value", jsonValue(fields.text("newValue"))) }
+                if fields.text("type") != "" { body = body.set("type", jsonValue(fields.text("type"))) }
+                if fields.get("target").exists() {
+                    var targets: string[] = []
+                    for part in split(fields.text("target"), ",") {
+                        t := trim(part)
+                        if t != "" { targets.push(t) }
+                    }
+                    body = body.set("target", jsonValue(targets))
+                }
+                if fields.get("gitBranch").exists() { body = body.set("gitBranch", fields.get("gitBranch")) }
+                if fields.get("comment").exists() { body = body.set("comment", fields.get("comment")) }
+                res := vercelPatch(ctx, http, "/v9/projects/" + pathEncode(sp.text("projectId")) + "/env/" + pathEncode(sp.text("envId")), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getVercelResource(ctx, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "vercel-domain" {
+                if fields.get("renew").exists() {
+                    res := vercelPatch(ctx, http, "/v1/registrar/domains/" + pathEncode(extId) + "/auto-renew", Json {}, Json {
+                        autoRenew: fields.text("renew") == "true"
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getVercelResource(ctx, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "vercel-dns-record" {
+                sp := splitRecordId(extId)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", fields.get("name")) }
+                if fields.get("content").exists() { body = body.set("value", fields.get("content")) }
+                if fields.text("ttl") != "" { body = body.set("ttl", jsonValue(parseNumber(fields.text("ttl")))) }
+                if fields.text("priority") != "" { body = body.set("mxPriority", jsonValue(parseNumber(fields.text("priority")))) }
+                if fields.get("comment").exists() { body = body.set("comment", fields.get("comment")) }
+                res := vercelPatch(ctx, http, "/v1/domains/records/" + pathEncode(sp.text("recordId")), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getVercelResource(ctx, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            return ClientReply.Err("Vercel plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId")
+            extRes := requireExternalId(resourceId)
+            if !extRes.flag("ok") { return ClientReply.Err(extRes.text("error"), 0) }
+            extId := extRes.text("id")
+
+            if typeId == "vercel-deployment" && includes(["cancel", "redeploy", "promote", "rollback"], actionId) {
+                idEnc := pathEncode(extId)
+                if actionId == "cancel" {
+                    res := vercelPatch(ctx, http, "/v12/deployments/" + idEnc + "/cancel", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                got := getVercelResource(ctx, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                df := got.get("resource").get("fields")
+                projectId := df.text("projectId")
+                if actionId == "redeploy" {
+                    var body = Json { name: df.text("name"), deploymentId: extId }
+                    if projectId != "" { body = body.set("project", jsonValue(projectId)) }
+                    if df.text("target") == "production" { body = body.set("target", jsonValue("production")) }
+                    res := vercelPost(ctx, http, "/v13/deployments", Json {}, body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if projectId == "" { return ClientReply.Err("Vercel plugin: deployment has no project", 0) }
+                pEnc := pathEncode(projectId)
+                if actionId == "promote" {
+                    res := vercelPost(ctx, http, "/v10/projects/" + pEnc + "/promote/" + idEnc, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                res := vercelPost(ctx, http, "/v1/projects/" + pEnc + "/rollback/" + idEnc, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "vercel-project" && includes(["pause", "unpause", "attack-mode-on", "attack-mode-off"], actionId) {
+                if actionId == "pause" || actionId == "unpause" {
+                    res := vercelPost(ctx, http, "/v1/projects/" + pathEncode(extId) + "/" + actionId, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                res := vercelPost(ctx, http, "/v1/security/attack-mode", Json {}, Json {
+                    projectId: extId,
+                    attackModeEnabled: actionId == "attack-mode-on"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Vercel plugin: invokeAction \"" + actionId + "\" not supported for \"" + typeId + "\"", 0)
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            if typeId != "vercel-deployment" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            extId := extractExternalId(resourceId)
+            rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 500
+            limit := min(max(rawTail, 1), 2000)
+            res := vercelGet(ctx, http, "/v3/deployments/" + pathEncode(extId) + "/events", Json {
+                builds: 1,
+                direction: "backward",
+                limit
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            events := res.get("body").list()
+            var entries: Json[] = []
+            for e in events {
+                if e.kind() != "object" { continue }
+                evType := e.text("type")
+                if !includes(["stdout", "stderr", "command", "fatal"], evType) { continue }
+                payload := e.get("payload")
+                at := e.get("created").kind() == "number" ? e.num("created") : (payload.kind() == "object" ? payload.num("date") : 0)
+                txt := e.get("text").kind() == "string" ? e.text("text") : (payload.kind() == "object" ? payload.text("text") : "")
+                entries.push(Json { at, text: txt })
+            }
+            ordered := sorted(entries, (a: Json, b: Json) => a.num("at") - b.num("at"))
+            var lines: string[] = []
+            for entry in ordered {
+                at := entry.num("at")
+                prefix := at > 0 ? isoFromMillis(at) : ""
+                lines.push(trimEnd(prefix + "  " + entry.text("text")))
+            }
+            text := lines.length > 0 ? join(lines, "\n") + "\n" : "No build output for this deployment.\n"
+            return ClientReply.Ok(Json { text, containers: ["build"], activeContainer: "build" })
+        },
+
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "vercel-domain" { return ClientReply.Ok(resource) }
+            res := vercelGet(ctx, http, "/v6/domains/" + pathEncode(resource.text("externalId")) + "/config", Json {})
+            if !res.flag("ok") { return ClientReply.Ok(resource) }
+            cfg := res.get("body")
+            var fields = resource.get("fields")
+            fields = fields.set("__misconfigured__", jsonValue(cfg.flag("misconfigured")))
+            fields = fields.set("__configuredBy__", jsonValue(cfg.text("configuredBy")))
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+
+        capabilities
+    }
+}

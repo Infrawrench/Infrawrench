@@ -1,0 +1,368 @@
+import { jsonValue } from "std/json"
+import { split, join, stripPrefix, stripSuffix, toUpper, substring, len } from "std/str"
+import { floor, ceil, round, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { basetenGet } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 6 * 3600000
+}
+
+func maxMetricsWindowMs() number {
+    return 7 * 86400000
+}
+
+export func deploymentMetrics() string[] {
+    return [
+        "baseten_replicas_active",
+        "baseten_replicas_desired",
+        "baseten_replicas_starting",
+        "baseten_inference_requests_total",
+        "baseten_end_to_end_response_time_seconds",
+        "baseten_time_to_first_byte_seconds",
+        "baseten_concurrent_requests",
+        "baseten_async_queue_size",
+        "baseten_gpu_utilization",
+        "baseten_gpu_memory_used",
+        "baseten_container_cpu_usage_seconds_total",
+        "baseten_container_cpu_memory_working_set_bytes",
+        "baseten_container_restarts_total",
+        "baseten_llm_input_tokens_total",
+        "baseten_llm_output_tokens_total"
+    ]
+}
+
+func metricMeta(name: string) Json {
+    if name == "baseten_replicas_active" { return Json { label: "Active Replicas", unit: "replicas", scale: 1 } }
+    if name == "baseten_replicas_desired" { return Json { label: "Desired Replicas", unit: "replicas", scale: 1 } }
+    if name == "baseten_replicas_starting" { return Json { label: "Starting Replicas", unit: "replicas", scale: 1 } }
+    if name == "baseten_inference_requests_total" { return Json { label: "Inference Requests", unit: "requests", scale: 1 } }
+    if name == "baseten_end_to_end_response_time_seconds" { return Json { label: "Latency", unit: "ms", scale: 1000 } }
+    if name == "baseten_time_to_first_byte_seconds" { return Json { label: "Time to First Byte", unit: "ms", scale: 1000 } }
+    if name == "baseten_concurrent_requests" { return Json { label: "Concurrent Requests", unit: "requests", scale: 1 } }
+    if name == "baseten_async_queue_size" { return Json { label: "Async Queue Size", unit: "requests", scale: 1 } }
+    if name == "baseten_gpu_utilization" { return Json { label: "GPU Utilization", unit: "%", scale: 100 } }
+    if name == "baseten_gpu_memory_used" { return Json { label: "GPU Memory Used", unit: "MiB", scale: 1 } }
+    if name == "baseten_container_cpu_usage_seconds_total" { return Json { label: "CPU Usage", unit: "core-seconds", scale: 1 } }
+    if name == "baseten_container_cpu_memory_working_set_bytes" { return Json { label: "Memory Used", unit: "bytes", scale: 1 } }
+    if name == "baseten_container_restarts_total" { return Json { label: "Container Restarts", unit: "restarts", scale: 1 } }
+    if name == "baseten_llm_input_tokens_total" { return Json { label: "Input Tokens", unit: "tokens", scale: 1 } }
+    if name == "baseten_llm_output_tokens_total" { return Json { label: "Output Tokens", unit: "tokens", scale: 1 } }
+    return jsonValue(null)
+}
+
+func unitFromHint(hint: string) string {
+    if hint == "PER_SECOND" { return "/s" }
+    if hint == "SECONDS" { return "s" }
+    if hint == "BYTES" { return "bytes" }
+    if hint == "MEBIBYTES" { return "MiB" }
+    if hint == "RATIO" { return "ratio" }
+    return ""
+}
+
+func titleFromName(name: string) string {
+    var trimmed = stripPrefix(name, "baseten_")
+    trimmed = stripSuffix(trimmed, "_total")
+    var words: string[] = []
+    for w in split(trimmed, "_") {
+        if len(w) > 0 {
+            words.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+        } else {
+            words.push(w)
+        }
+    }
+    return join(words, " ")
+}
+
+func quantileLabel(q: string) string {
+    n := parseNumber(q)
+    return finite(n) ? "p" + round(n * 100) : q
+}
+
+func labelValuesText(ls: Json) string {
+    if ls.kind() != "object" { return "" }
+    var vals: string[] = []
+    for k in ls.keys() {
+        vals.push(ls.text(k))
+    }
+    return join(vals, " ")
+}
+
+func pointsForColumn(steps: Json[], metricIdx: number, colIdx: number, sumRow: bool, scale: number) Json[] {
+    var pts: Json[] = []
+    for step in steps {
+        vals := step.rows("values")
+        if metricIdx >= vals.length { continue }
+        row := vals[metricIdx]
+        if row.kind() != "array" { continue }
+        rowItems := row.list()
+        var hasVal = false
+        var valNum = 0
+        if sumRow {
+            var sumVal = 0
+            var countNums = 0
+            for x in rowItems {
+                if x.kind() == "number" && finite(x.asNum()) {
+                    sumVal = sumVal + x.asNum()
+                    countNums = countNums + 1
+                }
+            }
+            if countNums > 0 {
+                hasVal = true
+                valNum = sumVal
+            }
+        } else if colIdx < rowItems.length {
+            raw := rowItems[colIdx]
+            if raw.kind() == "number" && finite(raw.asNum()) {
+                hasVal = true
+                valNum = raw.asNum()
+            }
+        }
+        if !hasVal || !finite(valNum) { continue }
+        pts.push(Json {
+            timestamp: step.num("start_epoch_millis"),
+            value: valNum * scale
+        })
+    }
+    return pts
+}
+
+export func parseMetricsResponse(res: Json) Json[] {
+    if res.kind() != "object" { return [] }
+    descriptors := res.rows("metric_descriptors")
+    steps := res.rows("metric_values")
+    var out: Json[] = []
+    var i = 0
+    for i < descriptors.length {
+        d := descriptors[i]
+        mName := d.text("name")
+        known := metricMeta(mName)
+        label := known.kind() == "object" ? known.text("label") : titleFromName(mName)
+        unit := known.kind() == "object" ? known.text("unit") : unitFromHint(d.text("unit_hint"))
+        scale := known.kind() == "object" ? known.num("scale") : 1
+        rawLabelSets := d.rows("label_sets")
+        var labelSets: Json[] = rawLabelSets.length > 0 ? rawLabelSets : [Json {}]
+
+        if labelSets.length == 1 {
+            pts := pointsForColumn(steps, i, 0, false, scale)
+            if pts.length > 0 {
+                var s = Json { label, points: pts }
+                if unit != "" { s = s.set("unit", jsonValue(unit)) }
+                out.push(s)
+            }
+        } else {
+            var isHistogram = false
+            for ls in labelSets {
+                if ls.kind() == "object" && (ls.get("quantile").exists() || ls.get("stat").exists()) {
+                    isHistogram = true
+                    break
+                }
+            }
+            if isHistogram {
+                var j = 0
+                for j < labelSets.length {
+                    ls := labelSets[j]
+                    suffix := ls.get("quantile").exists()
+                        ? quantileLabel(ls.text("quantile"))
+                        : (ls.text("stat") == "avg" ? "avg" : labelValuesText(ls))
+                    pts := pointsForColumn(steps, i, j, false, scale)
+                    if pts.length > 0 {
+                        var s = Json { label: label + " " + suffix, points: pts }
+                        if unit != "" { s = s.set("unit", jsonValue(unit)) }
+                        out.push(s)
+                    }
+                    j = j + 1
+                }
+            } else {
+                totalPts := pointsForColumn(steps, i, 0, true, scale)
+                if totalPts.length > 0 {
+                    var s = Json { label, points: totalPts }
+                    if unit != "" { s = s.set("unit", jsonValue(unit)) }
+                    out.push(s)
+                }
+                var j = 0
+                for j < labelSets.length {
+                    ls := labelSets[j]
+                    suffix := labelValuesText(ls)
+                    if suffix != "" {
+                        pts := pointsForColumn(steps, i, j, false, scale)
+                        if pts.length > 0 {
+                            var s = Json { label: label + " (" + suffix + ")", points: pts }
+                            if unit != "" { s = s.set("unit", jsonValue(unit)) }
+                            out.push(s)
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func clampWindow(timeRange: Json) Json {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number"
+        ? timeRange.num("endMs")
+        : now()
+    var startMs = timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number"
+        ? timeRange.num("startMs")
+        : endMs - defaultMetricsWindowMs()
+    if endMs - startMs > maxMetricsWindowMs() {
+        startMs = endMs - maxMetricsWindowMs()
+    }
+    return Json { startMs, endMs }
+}
+
+export func fetchModelMetrics(cfg: Json, httpService: HttpHostServices, path: string, timeRange: Json) Json {
+    win := clampWindow(timeRange)
+    base := Json {
+        mode: "SERIES",
+        start_epoch_millis: floor(win.num("startMs")),
+        end_epoch_millis: floor(win.num("endMs"))
+    }
+    fullQuery := base.set("metrics", jsonValue(deploymentMetrics()))
+    res := basetenGet(cfg, httpService, path, fullQuery)
+    if res.flag("ok") {
+        return Json { ok: true, series: parseMetricsResponse(res.get("body")) }
+    }
+    st := res.num("status")
+    if st != 400 && st != 422 {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    fallbackRes := basetenGet(cfg, httpService, path, base)
+    if !fallbackRes.flag("ok") {
+        return Json { ok: false, series: [], error: fallbackRes.text("error") }
+    }
+    return Json { ok: true, series: parseMetricsResponse(fallbackRes.get("body")) }
+}
+
+export func fetchModelApiMetrics(cfg: Json, httpService: HttpHostServices, model: string, timeRange: Json) Json {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number"
+        ? timeRange.num("endMs")
+        : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number"
+        ? timeRange.num("startMs")
+        : endMs - 7 * 86400000
+    spanH := (endMs - startMs) / 3600000
+    bucket := spanH <= 168 ? "1h" : "1d"
+    limit := bucket == "1h" ? min(168, max(1, ceil(spanH))) : 31
+
+    var inputPts: Json[] = []
+    var cachedPts: Json[] = []
+    var outputPts: Json[] = []
+    var reqPts: Json[] = []
+
+    var cursor = ""
+    var page = 0
+    for page < 10 {
+        query := cursor != ""
+            ? Json { cursor }
+            : Json {
+                start_time: isoFromMillis(startMs),
+                end_time: isoFromMillis(endMs),
+                bucket_width: bucket,
+                group_by: ["model"],
+                models: [model],
+                limit
+            }
+        res := basetenGet(cfg, httpService, "/v1/model_apis/usage", query)
+        if !res.flag("ok") {
+            return Json { ok: false, series: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        for b in body.rows("items") {
+            tsMs := isoMillis(b.text("start_time"))
+            if !finite(tsMs) { continue }
+            var matched = Json {}
+            for r in b.rows("results") {
+                if r.text("model") == "" || r.text("model") == model {
+                    matched = r
+                    break
+                }
+            }
+            inVal := matched.get("input_tokens").kind() == "number" ? matched.num("input_tokens") : 0
+            cVal := matched.get("cached_input_tokens").kind() == "number" ? matched.num("cached_input_tokens") : 0
+            outVal := matched.get("output_tokens").kind() == "number" ? matched.num("output_tokens") : 0
+            reqVal := matched.get("request_count").kind() == "number" ? matched.num("request_count") : 0
+            inputPts.push(Json { timestamp: tsMs, value: inVal })
+            cachedPts.push(Json { timestamp: tsMs, value: cVal })
+            outputPts.push(Json { timestamp: tsMs, value: outVal })
+            reqPts.push(Json { timestamp: tsMs, value: reqVal })
+        }
+        pag := body.get("pagination")
+        if pag.kind() != "object" || !pag.flag("has_more") || pag.text("cursor") == "" {
+            break
+        }
+        cursor = pag.text("cursor")
+        page = page + 1
+    }
+
+    var out: Json[] = []
+    if inputPts.length > 0 { out.push(Json { label: "Input Tokens", unit: "tokens", points: inputPts }) }
+    if cachedPts.length > 0 { out.push(Json { label: "Cached Input Tokens", unit: "tokens", points: cachedPts }) }
+    if outputPts.length > 0 { out.push(Json { label: "Output Tokens", unit: "tokens", points: outputPts }) }
+    if reqPts.length > 0 { out.push(Json { label: "Requests", unit: "requests", points: reqPts }) }
+    return Json { ok: true, series: out }
+}
+
+func toTrainingPoints(list: Json[], scale: number) Json[] {
+    var pts: Json[] = []
+    for p in list {
+        tsMs := isoMillis(p.text("timestamp"))
+        if !finite(tsMs) { continue }
+        if p.get("value").kind() != "number" { continue }
+        v := p.num("value") * scale
+        if !finite(v) { continue }
+        pts.push(Json { timestamp: tsMs, value: v })
+    }
+    return pts
+}
+
+export func fetchTrainingJobMetrics(cfg: Json, httpService: HttpHostServices, projectId: string, jobId: string, timeRange: Json) Json {
+    hasRange := timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number"
+    query := hasRange
+        ? Json {
+            start_epoch_millis: floor(timeRange.num("startMs")),
+            end_epoch_millis: floor(timeRange.num("endMs"))
+        }
+        : Json {}
+    path := "/v1/training_projects/" + pathEncode(projectId) + "/jobs/" + pathEncode(jobId) + "/metrics"
+    res := basetenGet(cfg, httpService, path, query)
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    body := res.get("body")
+    var out: Json[] = []
+    gpuUtil := body.get("gpu_utilization")
+    if gpuUtil.kind() == "object" {
+        for rank in gpuUtil.keys() {
+            pts := toTrainingPoints(gpuUtil.rows(rank), 100)
+            if pts.length > 0 {
+                out.push(Json { label: "GPU " + rank + " Utilization", unit: "%", points: pts })
+            }
+        }
+    }
+    gpuMem := body.get("gpu_memory_usage_bytes")
+    if gpuMem.kind() == "object" {
+        for rank in gpuMem.keys() {
+            pts := toTrainingPoints(gpuMem.rows(rank), 1)
+            if pts.length > 0 {
+                out.push(Json { label: "GPU " + rank + " Memory Used", unit: "bytes", points: pts })
+            }
+        }
+    }
+    cpuPts := toTrainingPoints(body.rows("cpu_usage"), 1)
+    if cpuPts.length > 0 {
+        out.push(Json { label: "CPU Usage", points: cpuPts })
+    }
+    memPts := toTrainingPoints(body.rows("cpu_memory_usage_bytes"), 1)
+    if memPts.length > 0 {
+        out.push(Json { label: "Memory Used", unit: "bytes", points: memPts })
+    }
+    return Json { ok: true, series: out }
+}

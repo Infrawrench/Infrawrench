@@ -1,0 +1,367 @@
+import { split, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { azureArmSpecs } from "./http"
+
+const SUB = "--subscription \"$AZURE_SUBSCRIPTION_ID\""
+
+func subPlaceholder() Json {
+    return Json {
+        name: "AZURE_SUBSCRIPTION_ID",
+        description: "The Azure subscription ID this resource lives in"
+    }
+}
+
+func returnPlaceholders() Json[] {
+    return [
+        Json { name: "RETURN_QUANTITY", description: "How many of the reservation's instances to return" },
+        Json { name: "REFUND_SESSION_ID", description: "The sessionId printed by the calculate-refund command" }
+    ]
+}
+
+func targetOf(resource: Json) Json {
+    parts := split(resource.text("externalId"), "/")
+    hasTwo := parts.length == 2 && parts[0] != "" && parts[1] != ""
+    fields := resource.get("fields")
+    rg := remediationField(fields, "resourceGroup")
+    if rg == "" && hasTwo { rg = parts[0] }
+    name := remediationField(fields, "name")
+    if name == "" && hasTwo { name = parts[1] }
+    if rg == "" || name == "" { return Json { ok: false } }
+    return Json {
+        ok: true,
+        args: "--resource-group " + shellQuote(rg) + " --name " + shellQuote(name),
+        name,
+        resourceGroup: rg
+    }
+}
+
+func azCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "az",
+        command,
+        description,
+        destructive,
+        placeholders: [subPlaceholder()]
+    }
+}
+
+func azTenantCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "az",
+        command,
+        description,
+        destructive
+    }
+}
+
+func vmResize(resource: Json, targetSize: string) Json[] {
+    t := targetOf(resource)
+    if !t.flag("ok") || targetSize == "" { return [] }
+    return [
+        azCmd(
+            "az vm list-vm-resize-options " + t.text("args") + " " + SUB + " --output table",
+            "Check that " + targetSize + " is offered on the VM's current hardware cluster.",
+            false
+        ),
+        azCmd(
+            "az vm resize " + t.text("args") + " --size " + shellQuote(targetSize) + " " + SUB,
+            "Resize the VM to " + targetSize + " in place; Azure restarts it, which causes downtime.",
+            false
+        )
+    ]
+}
+
+func containerAppSleep(resource: Json) Json[] {
+    t := targetOf(resource)
+    if !t.flag("ok") { return [] }
+    spec := azureArmSpecs().get("azure-container-app")
+    if spec.kind() != "object" { return [] }
+    rg := t.text("resourceGroup")
+    name := t.text("name")
+    provider := spec.text("provider")
+    apiVersion := spec.text("apiVersion")
+    stopUrl := "\"https://management.azure.com/subscriptions/$AZURE_SUBSCRIPTION_ID/resourceGroups/\"" +
+        shellQuote(encodeUrlComponent(rg)) +
+        "\"/providers/" + provider + "/\"" +
+        shellQuote(encodeUrlComponent(name)) +
+        "\"/stop?api-version=" + apiVersion + "\""
+    startUrl := "\"https://management.azure.com/subscriptions/$AZURE_SUBSCRIPTION_ID/resourceGroups/\"" +
+        shellQuote(encodeUrlComponent(rg)) +
+        "\"/providers/" + provider + "/\"" +
+        shellQuote(encodeUrlComponent(name)) +
+        "\"/start?api-version=" + apiVersion + "\""
+    return [
+        azCmd(
+            "az rest --method post --url " + stopUrl,
+            "Stop the container app so its replicas scale to zero and stop billing.",
+            false
+        ),
+        azCmd(
+            "az rest --method post --url " + startUrl,
+            "Start the container app again.",
+            false
+        )
+    ]
+}
+
+func sleepSpec(typeId: string) Json {
+    if typeId == "azure-vm" {
+        return Json {
+            group: "vm",
+            stop: "deallocate",
+            stopNote: "Deallocate the VM so compute billing stops; disks and public IPs keep billing."
+        }
+    }
+    if typeId == "azure-app-service" {
+        return Json {
+            group: "webapp",
+            stop: "stop",
+            stopNote: "Stop the web app; the App Service plan it runs on keeps billing."
+        }
+    }
+    if typeId == "azure-function-app" {
+        return Json {
+            group: "functionapp",
+            stop: "stop",
+            stopNote: "Stop the function app; a dedicated App Service plan keeps billing."
+        }
+    }
+    if typeId == "azure-container-instance" {
+        return Json {
+            group: "container",
+            stop: "stop",
+            stopNote: "Stop all containers in the group so its compute is deallocated and billing stops."
+        }
+    }
+    if typeId == "azure-aks-cluster" {
+        return Json {
+            group: "aks",
+            stop: "stop",
+            stopNote: "Stop the cluster's control plane and node pools so compute billing stops."
+        }
+    }
+    if typeId == "azure-app-gateway" {
+        return Json {
+            group: "network application-gateway",
+            stop: "stop",
+            stopNote: "Stop the application gateway so its instance billing stops."
+        }
+    }
+    if typeId == "azure-mysql-flexible" {
+        return Json {
+            group: "mysql flexible-server",
+            stop: "stop",
+            stopNote: "Stop the server so compute billing stops; storage keeps billing and Azure restarts it after 30 days."
+        }
+    }
+    if typeId == "azure-postgres-flexible" {
+        return Json {
+            group: "postgres flexible-server",
+            stop: "stop",
+            stopNote: "Stop the server so compute billing stops; storage keeps billing and Azure restarts it after 7 days."
+        }
+    }
+    return Json {}
+}
+
+func sleepCommands(resource: Json) Json[] {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "azure-container-app" { return containerAppSleep(resource) }
+    spec := sleepSpec(rtId)
+    t := targetOf(resource)
+    if spec.text("group") == "" || !t.flag("ok") { return [] }
+    return [
+        azCmd("az " + spec.text("group") + " " + spec.text("stop") + " " + t.text("args") + " " + SUB, spec.text("stopNote"), false),
+        azCmd("az " + spec.text("group") + " start " + t.text("args") + " " + SUB, "Start it again.", false)
+    ]
+}
+
+func appServicePlanDelete(resource: Json) Json[] {
+    t := targetOf(resource)
+    if !t.flag("ok") { return [] }
+    return [
+        azCmd(
+            "az appservice plan delete " + t.text("args") + " " + SUB,
+            "Delete the empty App Service plan so its reserved instances stop billing.",
+            true
+        )
+    ]
+}
+
+func parseCommitmentId(id: string) Json {
+    resMatches := findMatches("/providers/microsoft\\.capacity/reservationorders/([^/]+)/reservations/([^/]+)$", "i", id).list()
+    if resMatches.length > 0 && resMatches[0].list().length >= 3 {
+        return Json {
+            ok: true,
+            kind: "reservation",
+            order: resMatches[0].list()[1].asText(),
+            child: resMatches[0].list()[2].asText()
+        }
+    }
+    spMatches := findMatches("/providers/microsoft\\.billingbenefits/savingsplanorders/([^/]+)/savingsplans/([^/]+)$", "i", id).list()
+    if spMatches.length > 0 && spMatches[0].list().length >= 3 {
+        return Json {
+            ok: true,
+            kind: "savings_plan",
+            order: spMatches[0].list()[1].asText(),
+            child: spMatches[0].list()[2].asText()
+        }
+    }
+    return Json { ok: false }
+}
+
+func reservationCommands(order: string, child: string, fullId: string, scope: string) Json[] {
+    ids := "--reservation-order-id " + shellQuote(order) + " --reservation-id " + shellQuote(child)
+    orderPath := "/providers/microsoft.capacity/reservationOrders/" + order
+    var out: Json[] = [
+        azTenantCmd(
+            "az reservations reservation show " + ids,
+            "Show the reservation's SKU, quantity, scope and utilization.",
+            false
+        )
+    ]
+    if scope != "Shared" {
+        out.push(
+            azTenantCmd(
+                "az reservations reservation update " + ids + " --applied-scope-type Shared",
+                "Widen the scope to Shared so matching usage in every subscription of the billing account can use it.",
+                false
+            )
+        )
+    }
+    out.push(
+        azTenantCmd(
+            "az reservations reservation update " + ids + " --renew false",
+            "Turn off auto-renewal so the reservation ends with its current term.",
+            false
+        )
+    )
+    out.push(
+        Json {
+            tool: "az",
+            command: "az reservations reservation-order calculate-refund --reservation-order-id " + shellQuote(order) +
+                " --id " + shellQuote(orderPath) +
+                " --scope Reservation --reservation-id " + shellQuote(fullId) +
+                " --quantity \"$RETURN_QUANTITY\"",
+            description: "Quote the refund for returning instances and print the sessionId the return needs; to swap for another SKU instead, use az reservations calculate-exchange.",
+            destructive: false,
+            placeholders: returnPlaceholders()
+        }
+    )
+    out.push(
+        Json {
+            tool: "az",
+            command: "az reservations reservation-order return --reservation-order-id " + shellQuote(order) +
+                " --scope Reservation --reservation-id " + shellQuote(fullId) +
+                " --quantity \"$RETURN_QUANTITY\" --session-id \"$REFUND_SESSION_ID\" --return-reason Underutilized",
+            description: "Return the instances for a prorated refund; the discount ends immediately and returns count against the yearly refund limit.",
+            destructive: true,
+            placeholders: returnPlaceholders()
+        }
+    )
+    return out
+}
+
+func savingsPlanCommands(order: string, child: string, scope: string) Json[] {
+    ids := "--savings-plan-order-id " + shellQuote(order) + " --savings-plan-id " + shellQuote(child)
+    var out: Json[] = [
+        azTenantCmd(
+            "az billing-benefits savings-plan-order savings-plan show " + ids,
+            "Show the savings plan's commitment, scope and utilization; savings plans cannot be cancelled or refunded.",
+            false
+        )
+    ]
+    if scope != "Shared" {
+        out.push(
+            azTenantCmd(
+                "az billing-benefits savings-plan-order savings-plan update " + ids + " --applied-scope-type Shared",
+                "Widen the scope to Shared so eligible usage across the billing account counts against it.",
+                false
+            )
+        )
+    }
+    out.push(
+        azTenantCmd(
+            "az billing-benefits savings-plan-order savings-plan update " + ids + " --renew false",
+            "Turn off auto-renewal so the plan ends with its current term.",
+            false
+        )
+    )
+    return out
+}
+
+func idleCommands(ruleId: string, resource: Json) Json[] {
+    t := targetOf(resource)
+    if !t.flag("ok") { return [] }
+    if ruleId == "load-balancer" {
+        return [
+            azCmd(
+                "az network lb delete " + t.text("args") + " " + SUB,
+                "Deletes the load balancer and its rules. Backend VMs and public IPs are left in place.",
+                true
+            )
+        ]
+    }
+    if ruleId == "nat-gateway" {
+        return [
+            azCmd(
+                "az network nat gateway delete " + t.text("args") + " " + SUB,
+                "Deletes the NAT gateway. Detach it from any subnet first; its public IPs keep billing until deleted.",
+                true
+            )
+        ]
+    }
+    if ruleId == "app-gateway" {
+        return [
+            azCmd(
+                "az network application-gateway stop " + t.text("args") + " " + SUB,
+                "Stops the gateway, which stops its billing and keeps its configuration.",
+                false
+            ),
+            azCmd(
+                "az network application-gateway delete " + t.text("args") + " " + SUB,
+                "Deletes the gateway outright once nothing needs it.",
+                true
+            )
+        ]
+    }
+    return []
+}
+
+export func azureRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    if kind == "oversized" {
+        if resource.text("resourceTypeId") == "azure-vm" {
+            return vmResize(resource, finding.text("targetSize"))
+        }
+        return []
+    }
+    if kind == "sleep-schedule" {
+        return sleepCommands(resource)
+    }
+    if kind == "orphan" {
+        idleRuleId := finding.text("idleRuleId")
+        if idleRuleId != "" {
+            return idleCommands(idleRuleId, resource)
+        }
+        if resource.text("resourceTypeId") == "azure-app-service-plan" {
+            return appServicePlanDelete(resource)
+        }
+        return []
+    }
+    if kind == "idle-commitment" {
+        commitment := finding.get("commitment")
+        fullId := trim(commitment.text("id"))
+        parsed := parseCommitmentId(fullId)
+        if !parsed.flag("ok") { return [] }
+        scope := commitment.text("scope")
+        if parsed.text("kind") == "reservation" {
+            return reservationCommands(parsed.text("order"), parsed.text("child"), fullId, scope)
+        }
+        return savingsPlanCommands(parsed.text("order"), parsed.text("child"), scope)
+    }
+    return []
+}

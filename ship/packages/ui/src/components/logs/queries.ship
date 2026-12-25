@@ -1,0 +1,96 @@
+import { readJson, indexBy } from "std/json"
+import { compareLabels } from "std/intl"
+import { trim, len, split, join } from "std/str"
+import { map, filter, sorted, slice, includes } from "std/collections"
+import { dateLabel, invalid, textOr } from "../records"
+import { logSearch, limits } from "./search"
+
+func optionId(selector: Json) string {
+    return selector.text("accountId") + ":" + selector.text("parentResourceId") + ":" + selector.text("resourceId")
+}
+
+export func streamKey(selector: Json) string {
+    return optionId(selector) + ":" + selector.text("container")
+}
+
+export func directory(raw: string) string {
+    var options: Json[] = []
+    for resource in readJson(raw).list() {
+        var selector = Json {
+            resourceId: resource.text("resourceId"), accountId: resource.text("accountId"),
+            pluginId: resource.text("pluginId"), resourceTypeId: resource.text("resourceTypeId")
+        }
+        if resource.text("parentResourceId") != "" { selector = selector.set("parentResourceId",resource.get("parentResourceId")) }
+        id := optionId(selector)
+        parts := [resource.text("displayName"),resource.text("parentDisplayName"),resource.text("accountName")]
+        label := join(filter(parts,(item: string) => item != "")," · ")
+        stream := Json { id, source: id, label: resource.text("displayName"), selector, color: 0 }
+        options.push(Json { id, label, stream })
+    }
+    return Json { options, limits: limits() }.encode()
+}
+
+func alertStatus(query: Json) string {
+    if !query.flag("alertEnabled") { return "" }
+    if query.text("lastEvalError") != "" { return "Alert error: " + query.text("lastEvalError") }
+    if query.text("lastMatchAt") != "" { return "Last match " + dateLabel(query.text("lastMatchAt"),"instant") }
+    return query.text("lastEvalAt") == "" ? "Alert pending first evaluation" : "No matches yet"
+}
+
+func savedRow(query: Json, directory: Json) Json {
+    var streams: Json[] = []
+    for i, selector := range query.rows("resources") {
+        source := optionId(selector)
+        name := directory.get(source).get("stream").text("label")
+        resource := selector.text("resourceId")
+        parts := split(resource,":")
+        fallback := textOr(join(slice(parts,2,parts.length),":"),resource)
+        streams.push(Json { id: "" + i + "/" + source, source, label: textOr(name,fallback), selector, color: i%8 })
+    }
+    return Json {
+        id: query.text("id"), name: query.text("name"), alert: query.flag("alertEnabled"),
+        search: query.text("search"), status: alertStatus(query), streams
+    }
+}
+
+func ordered(rows: Json[]) string {
+    queries := sorted(rows,(a: Json,b: Json) => compareLabels(a.text("name"),b.text("name")))
+    return Json { queries }.encode()
+}
+
+export func logQueries(queries: string, options: string) string {
+    choices := indexBy(readJson(options).list(),"id")
+    return ordered(map(readJson(queries).list(),(row: Json) => savedRow(row,choices)))
+}
+
+export func updateLogQueries(saved: string, remove: bool, id: string, raw: string) string {
+    row := readJson(raw)
+    key := remove ? id : row.text("id")
+    var rows = filter(readJson(saved).rows("queries"),(item: Json) => item.text("id") != key)
+    if !remove { rows.push(row) }
+    return ordered(rows)
+}
+
+export func queryInput(raw: string, title: string, search: string, alertEnabled: bool) string {
+    name := trim(title)
+    cap := limits()
+    if name == "" { return invalid("Name is required") }
+    if len(name) > cap.num("maxNameLength") { return invalid("Name must be at most " + cap.num("maxNameLength") + " characters") }
+    resources := map(readJson(raw).list(),(stream: Json) => stream.get("selector"))
+    if resources.length == 0 { return invalid("Add at least one resource to tail") }
+    if resources.length > cap.num("maxResourcesPerQuery") { return invalid("A query can tail at most " + cap.num("maxResourcesPerQuery") + " resources") }
+    var keys: string[] = []
+    for item in resources {
+        if item.text("resourceId") == "" || item.text("accountId") == "" || item.text("pluginId") == "" || item.text("resourceTypeId") == "" {
+            return invalid("Each resource needs resourceId, accountId, pluginId and resourceTypeId")
+        }
+        key := streamKey(item)
+        if includes(keys,key) { return invalid("The same resource/container is listed twice") }
+        keys.push(key)
+    }
+    if len(search) > cap.num("maxSearchLength") { return invalid("Search expression must be at most " + cap.num("maxSearchLength") + " characters") }
+    issue := logSearch(search).text("error")
+    if issue != "" { return invalid(issue) }
+    if alertEnabled && trim(search) == "" { return invalid("Add a search before enabling alerts.") }
+    return Json { body: Json { name, resources, search, alertEnabled } }.encode()
+}

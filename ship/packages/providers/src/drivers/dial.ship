@@ -1,0 +1,112 @@
+import { checkEgressHost, classifyIp, lookupHost } from "std/net"
+import { get as envGet } from "std/env"
+import { replace, split, toLower, trim } from "std/str"
+import { dict } from "std/collections"
+import { bytesToHex, randomBytes } from "std/crypto"
+
+export struct Dial {
+    // The address to connect to, so that a second lookup cannot change it.
+    address: string
+    problem: string
+}
+
+func blockedRanges() string[] {
+    var out: string[] = []
+    for item in split(envGet("EGRESS_BLOCKED_CIDRS"), ",") {
+        if trim(item) != "" { out.push(trim(item)) }
+    }
+    return out
+}
+
+func privateAllowed() bool {
+    setting := toLower(trim(envGet("EGRESS_ALLOW_PRIVATE_NETWORKS")))
+    return setting == "true" || setting == "1"
+}
+
+struct Looked {
+    addresses: string[]
+    problem: string
+}
+
+func addressesOf(name: string) Looked {
+    var none: string[] = []
+    return match lookupHost(name) {
+        ok(addresses) => Looked { addresses, problem: "" },
+        err(e) => Looked { addresses: none, problem: e.message },
+    }
+}
+
+// Ports of this machine that lead somewhere else, by a name made up for each.
+const lent = dict<number>()
+
+export func lendPort(port: number) string {
+    name := "t" + bytesToHex(randomBytes(24)) + ".tunnel.internal"
+    lent.put(name, port)
+    return name
+}
+
+export func returnPort(name: string) void { lent.remove(name) }
+
+// A message that may quote such a name, in words for the customer.
+export func withoutLentNames(text: string) string {
+    var out = text
+    for name in lent.keys() {
+        port := lent.getOr(name, 0)
+        out = replace(replace(out, name + ":" + port, "the SSH tunnel"), name, "the SSH tunnel")
+    }
+    return out
+}
+
+// The same as dialAddress for something with a port, which may also be a port
+// that was lent out. Its name is no good for any other port.
+export func dialEndpoint(label: string, host: string, port: number) Dial {
+    if port > 0 && lent.getOr(toLower(host), 0) == port { return Dial { address: "127.0.0.1", problem: "" } }
+    return dialAddress(label, host)
+}
+
+// Looks a host up and refuses it when any of its addresses is off limits.
+export func dialAddress(label: string, host: string) Dial {
+    name := trim(host)
+    if name == "" { return Dial { address: "", problem: label + " is required" } }
+    policy := Json { allowPrivate: privateAllowed(), blockedCidrs: blockedRanges() }
+    var problem = match checkEgressHost(name, policy) {
+        ok(_) => "",
+        err(_) => label + " " + name + " resolves to a blocked address range",
+    }
+    if problem != "" { return Dial { address: "", problem } }
+    looked := addressesOf(name)
+    problem = looked.problem != "" ? "Failed to resolve " + label + " " + name + ": " + looked.problem : ""
+    for address in looked.addresses {
+        if problem != "" { break }
+        problem = match checkEgressHost(address, policy) {
+            ok(_) => "",
+            err(_) => label + " " + name + " resolves to a blocked address (" + address + ")" + (classifyIp(address) == "private" ? "; a private address is reachable from the cloud only through an SSH tunnel on the account, or from the desktop app" : ""),
+        }
+    }
+    return Dial { address: problem == "" ? looked.addresses[0] : "", problem }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func only_public_addresses_are_dialled() {
+        assertEq(dialAddress("SSH host", "8.8.8.8").address, "8.8.8.8")
+        for host in ["127.0.0.1", "169.254.169.254", "10.0.0.4", "::1", "localhost", "", "::ffff:127.0.0.1"] {
+            blocked := dialAddress("SSH host", host)
+            assert(blocked.problem != "")
+            assertEq(blocked.address, "")
+        }
+    }
+
+    [test]
+    func a_lent_port_is_reached_by_its_name_only() {
+        name := lendPort(4321)
+        assertEq(dialEndpoint("Host", name, 4321).address, "127.0.0.1")
+        assert(dialEndpoint("Host", name, 4322).problem != "", "another port")
+        assert(dialEndpoint("Host", "127.0.0.1", 4321).problem != "", "the address")
+        assertEq(withoutLentNames("No answer from " + name + ":4321."), "No answer from the SSH tunnel.")
+        returnPort(name)
+        assert(dialEndpoint("Host", name, 4321).problem != "", "returned")
+    }
+}

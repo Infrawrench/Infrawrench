@@ -1,0 +1,164 @@
+import { graphSnapshot } from "@infrawrench/ship-ui-core/desktop/inventory"
+import { jsonValue, readJson, indexBy } from "std/json"
+import { concat, dict } from "std/collections"
+import { dependencyRules, pluginInfo } from "@infrawrench/ship-plugins/catalog"
+import { findPlugin } from "@infrawrench/ship-plugins"
+import { inferEdges } from "./inference"
+
+func references(resources: Json, rows: Json[]) Json[] {
+    var edges: Json[] = []
+    seen := dict<bool>()
+    for row in rows {
+        fromId := row.text("consumer_resource_id")
+        toId := row.text("provider_resource_id")
+        field := row.text("consumer_field_key")
+        output := row.text("provider_output_key")
+        if toId == "" || output == "" || fromId == toId { continue }
+        if !resources.get(fromId).present() || !resources.get(toId).present() { continue }
+        key := jsonValue([fromId,field,toId]).encode()
+        if seen.has(key) { continue }
+        seen.put(key,true)
+        edges.push(Json { consumerResourceId: fromId, providerResourceId: toId, consumerFieldKey: field, providerOutputKey: output, kind: "output-ref" })
+    }
+    return edges
+}
+
+func resourceInfo(rows: Json[]) Json[] {
+    var items: Json[] = []
+    for row in rows {
+        items.push(Json {
+            id: row.text("id"), accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"),
+            externalId: row.get("external_id"), parentResourceId: row.get("parent_resource_id"),
+            fields: readJson(row.text("fields_json")), outputs: readJson(row.text("outputs_json"))
+        })
+    }
+    return items
+}
+
+func visibleNodes(edges: Json[], resources: Json, accounts: Json) Json[] {
+    connected := dict<bool>()
+    for edge in edges {
+        connected.put(edge.text("consumerResourceId"),true)
+        connected.put(edge.text("providerResourceId"),true)
+    }
+    plugins := dict<string>()
+    types := dict<Json>()
+    var nodes: Json[] = []
+    for id in connected.keys() {
+        row := resources.get(id)
+        pluginId := row.text("plugin_id")
+        kind := row.text("resource_type_id")
+        if !plugins.has(pluginId) {
+            plugins.put(pluginId,findPlugin(pluginId).displayName)
+            types.put(pluginId,indexBy(pluginInfo(pluginId).rows("types"),"id"))
+        }
+        label := types.getOr(pluginId,Json {}).get(kind).text("displayName")
+        accountId := row.text("account_id")
+        nodes.push(Json {
+            id, displayName: row.text("display_name"), pluginId, pluginDisplayName: plugins.getOr(pluginId,pluginId),
+            resourceTypeId: kind, resourceTypeLabel: label != "" ? label : kind,
+            accountId, accountName: accounts.get(accountId).text("display_name")
+        })
+    }
+    return nodes
+}
+
+// Keep fields and outputs in this process. The canvas gets only labels,
+// identifiers and relationships, read consistently from a single snapshot.
+export func localDependencyGraph(path: string) string {
+    result := graphSnapshot(path)
+    if result.text("error") != "" { return "" }
+    sets := result.get("results")
+    rows := sets.at(0).rows("rows")
+    resources := indexBy(rows,"id")
+    explicit := references(resources,concat(sets.at(1).rows("rows"),sets.at(2).rows("rows")))
+    derived := inferEdges(resourceInfo(rows),dependencyRules(),explicit,"",4000)
+    edges := concat(explicit,derived.rows("edges"))
+    accounts := indexBy(sets.at(3).rows("rows"),"id")
+    return Json { nodes: visibleNodes(edges,resources,accounts), edges, truncated: derived.flag("truncated") }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { sql, writeRows } from "std/sqlite"
+    import { sorted, compareText } from "std/collections"
+    import { contains } from "std/str"
+    import { initializeDesktop } from "@infrawrench/ship-ui-core/desktop/schema"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func local_graph_deduplicates_references_infers_containment_and_omits_deleted_and_field_contents() {
+        folder := tempFolder("ship-graph-")
+        path := folder.path() + "/fixture.db"
+        assertEq(initializeDesktop(path), true)
+
+        accIns := writeRows(
+            path,
+            sql`INSERT INTO accounts(id,plugin_id,display_name,encrypted_credentials,credentials_iv)
+                VALUES ('account','sample','Sandbox','','')`
+        )
+        assertEq(accIns.text("error"), "")
+
+        fieldsPayload := Json { private: "only-in-db" }.encode()
+        for id in ["root", "api", "listener", "gone"] {
+            resIns := writeRows(
+                path,
+                sql`INSERT INTO resources(id,plugin_id,resource_type_id,account_id,display_name,fields_json)
+                    VALUES (${id},'sample','kind','account',${id},${fieldsPayload})`
+            )
+            assertEq(resIns.text("error"), "")
+        }
+
+        parentUpd := writeRows(
+            path,
+            sql`UPDATE resources SET parent_resource_id='root' WHERE id IN ('listener','gone')`
+        )
+        assertEq(parentUpd.text("error"), "")
+
+        delUpd := writeRows(
+            path,
+            sql`UPDATE resources SET deleted_at=datetime('now') WHERE id='gone'`
+        )
+        assertEq(delUpd.text("error"), "")
+
+        assocIns := writeRows(
+            path,
+            sql`INSERT INTO associations(id,consumer_resource_id,consumer_field_key,provider_resource_id,provider_output_key)
+                VALUES ('r','api','target','root','id')`
+        )
+        assertEq(assocIns.text("error"), "")
+
+        secretIns := writeRows(
+            path,
+            sql`INSERT INTO secret_field_states(id,resource_id,field_key,resolution_kind,source_resource_id,source_output_key)
+                VALUES ('s','api','target','output-ref','root','id'),('other','listener','upstream','output-ref','api','id')`
+        )
+        assertEq(secretIns.text("error"), "")
+
+        encoded := localDependencyGraph(path)
+        assert(encoded != "")
+        assert(!contains(encoded, "only-in-db"))
+
+        parsed := readJson(encoded)
+        var nodeIds: string[] = []
+        for node in parsed.rows("nodes") {
+            nodeIds.push(node.text("id"))
+        }
+        assertEq(sorted(nodeIds, (a: string, b: string) => compareText(a, b)), ["api", "listener", "root"])
+
+        var outputRefCount = 0
+        var containmentCount = 0
+        for edge in parsed.rows("edges") {
+            if edge.text("kind") == "output-ref" {
+                outputRefCount = outputRefCount + 1
+            } else if edge.text("kind") == "containment" {
+                containmentCount = containmentCount + 1
+            }
+        }
+        assertEq(outputRefCount, 2)
+        assertEq(containmentCount, 1)
+
+        folder.close()
+    }
+}

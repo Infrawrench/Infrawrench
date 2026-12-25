@@ -1,0 +1,96 @@
+import { jsonValue } from "std/json"
+import { endsWith, len, substring } from "std/str"
+import { round } from "std/math"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+
+const GB = 1024
+
+export func tierSpecs() Json {
+    return Json {
+        M10: Json { vcpus: 2, memoryMb: 2 * GB, diskGb: 10 },
+        M20: Json { vcpus: 2, memoryMb: 4 * GB, diskGb: 20 },
+        M30: Json { vcpus: 2, memoryMb: 8 * GB, diskGb: 40 },
+        M40: Json { vcpus: 4, memoryMb: 16 * GB, diskGb: 80 },
+        M50: Json { vcpus: 8, memoryMb: 32 * GB, diskGb: 160 },
+        M60: Json { vcpus: 16, memoryMb: 64 * GB, diskGb: 320 },
+        M80: Json { vcpus: 32, memoryMb: 128 * GB, diskGb: 750 },
+        M140: Json { vcpus: 48, memoryMb: 192 * GB, diskGb: 1000 },
+        M200: Json { vcpus: 64, memoryMb: 256 * GB, diskGb: 1500 },
+        M300: Json { vcpus: 96, memoryMb: 384 * GB, diskGb: 2000 },
+        R40: Json { vcpus: 2, memoryMb: 16 * GB, diskGb: 80 },
+        R50: Json { vcpus: 4, memoryMb: 32 * GB, diskGb: 160 },
+        R60: Json { vcpus: 8, memoryMb: 64 * GB, diskGb: 320 },
+        R80: Json { vcpus: 16, memoryMb: 128 * GB, diskGb: 750 },
+        R200: Json { vcpus: 32, memoryMb: 256 * GB, diskGb: 1500 },
+        R300: Json { vcpus: 48, memoryMb: 384 * GB, diskGb: 2000 },
+        R400: Json { vcpus: 64, memoryMb: 512 * GB, diskGb: 3000 },
+        R700: Json { vcpus: 96, memoryMb: 768 * GB, diskGb: 4000 },
+        M40_NVME: Json { vcpus: 2, memoryMb: 16 * GB, diskGb: 380 },
+        M50_NVME: Json { vcpus: 4, memoryMb: 32 * GB, diskGb: 760 },
+        M60_NVME: Json { vcpus: 8, memoryMb: 64 * GB, diskGb: 1600 },
+        M80_NVME: Json { vcpus: 16, memoryMb: 128 * GB, diskGb: 1600 },
+        M200_NVME: Json { vcpus: 32, memoryMb: 256 * GB, diskGb: 3100 },
+        M400_NVME: Json { vcpus: 64, memoryMb: 512 * GB, diskGb: 4000 }
+    }
+}
+
+export func tierSpec(tier: string) Json {
+    specs := tierSpecs()
+    direct := specs.get(tier)
+    if direct.present() { return direct }
+    if endsWith(tier, "_GEN_2") {
+        stripped := substring(tier, 0, len(tier) - 6)
+        alt := specs.get(stripped)
+        if alt.present() { return alt }
+    }
+    return jsonValue(null)
+}
+
+export func tiersByProvider(provider: string) string[] {
+    if provider == "AWS" {
+        return [
+            "M10", "M20", "M30", "M40", "M50", "M60", "M80", "M100", "M140",
+            "M200", "M300", "R40", "R50", "R60", "R80", "R200", "R300", "R400",
+            "R700", "M40_NVME", "M50_NVME", "M60_NVME", "M80_NVME", "M200_NVME",
+            "M400_NVME"
+        ]
+    }
+    if provider == "AZURE" {
+        return [
+            "M10", "M20", "M30", "M40", "M50", "M60", "M80", "M90", "M200",
+            "R40", "R50", "R60", "R80", "R200", "R300", "R400",
+            "M60_NVME", "M80_NVME", "M200_NVME", "M300_NVME", "M400_NVME", "M600_NVME"
+        ]
+    }
+    if provider == "GCP" {
+        return [
+            "M10", "M20", "M30", "M40", "M50", "M60", "M80", "M140", "M200",
+            "M250", "M300", "M400", "R40", "R50", "R60", "R80", "R200", "R300",
+            "R400", "R600"
+        ]
+    }
+    return []
+}
+
+export func allDedicatedTiers() string[] {
+    var out: string[] = []
+    for p in ["AWS", "AZURE", "GCP"] {
+        for t in tiersByProvider(p) {
+            if !includes(out, t) { out.push(t) }
+        }
+    }
+    return out
+}
+
+export func isDedicatedTier(tier: string) bool {
+    if !testPattern("^(M|R)\\d", "", tier) { return false }
+    return !includes(["M0", "M2", "M5"], tier)
+}
+
+export func tierLabel(tier: string) string {
+    spec := tierSpec(tier)
+    if !spec.present() { return tier }
+    gb := round(spec.num("memoryMb") / GB)
+    return tier + " (" + spec.num("vcpus") + " vCPU, " + gb + " GB RAM)"
+}

@@ -1,0 +1,139 @@
+import { trim, toUpper } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func clusterRef(resource: Json) Json {
+    fields := resource.get("fields")
+    cName := remediationField(fields, "name") != "" ? remediationField(fields, "name") : trim(resource.text("displayName"))
+    project := remediationField(fields, "groupId")
+    if cName == "" || project == "" { return Json { ok: false, name: "", project: "" } }
+    return Json { ok: true, name: cName, project }
+}
+
+func resizeCluster(resource: Json, targetSize: string) Json[] {
+    ref := clusterRef(resource)
+    if !ref.flag("ok") || targetSize == "" { return [] }
+    return [Json {
+        tool: "atlas",
+        command: "atlas clusters update " + shellQuote(ref.text("name")) + " --projectId " + shellQuote(ref.text("project")) + " --tier " + shellQuote(targetSize),
+        description: "Change the cluster tier to " + targetSize + "; Atlas resizes one node at a time with no downtime.",
+        destructive: false
+    }]
+}
+
+func sleepCluster(resource: Json) Json[] {
+    ref := clusterRef(resource)
+    if !ref.flag("ok") { return [] }
+    args := shellQuote(ref.text("name")) + " --projectId " + shellQuote(ref.text("project"))
+    return [
+        Json {
+            tool: "atlas",
+            command: "atlas clusters pause " + args,
+            description: "Pause the cluster; compute stops billing but storage and backups still bill, and Atlas resumes it after 30 days.",
+            destructive: false
+        },
+        Json {
+            tool: "atlas",
+            command: "atlas clusters start " + args,
+            description: "Resume the paused cluster.",
+            destructive: false
+        }
+    ]
+}
+
+func deletePausedCluster(resource: Json) Json[] {
+    ref := clusterRef(resource)
+    if !ref.flag("ok") { return [] }
+    qName := shellQuote(ref.text("name"))
+    qProj := shellQuote(ref.text("project"))
+    var commands: Json[] = [
+        Json {
+            tool: "atlas",
+            command: "atlas backups snapshots list " + qName + " --projectId " + qProj,
+            description: "Confirm a recent snapshot exists; it is the only copy of the data once the cluster is gone.",
+            destructive: false
+        }
+    ]
+    if resource.get("fields").flag("terminationProtectionEnabled") {
+        commands.push(Json {
+            tool: "atlas",
+            command: "atlas clusters start " + qName + " --projectId " + qProj,
+            description: "Resume the cluster; Atlas does not change a paused cluster's settings.",
+            destructive: false
+        })
+        commands.push(Json {
+            tool: "atlas",
+            command: "atlas clusters watch " + qName + " --projectId " + qProj,
+            description: "Wait until the resumed cluster is available.",
+            destructive: false
+        })
+        commands.push(Json {
+            tool: "atlas",
+            command: "atlas clusters update " + qName + " --projectId " + qProj + " --disableTerminationProtection",
+            description: "Turn off termination protection, which otherwise blocks the delete.",
+            destructive: false
+        })
+    }
+    commands.push(Json {
+        tool: "atlas",
+        command: "atlas api clusters deleteCluster --groupId " + qProj + " --clusterName " + qName + " --retainBackups",
+        description: "Delete the paused cluster, keeping its existing backup snapshots so it can be restored into a new cluster.",
+        destructive: true
+    })
+    return commands
+}
+
+func deleteOnlineArchive(resource: Json) Json[] {
+    fields := resource.get("fields")
+    id := remediationField(fields, "archiveId")
+    cluster := remediationField(fields, "clusterName")
+    project := remediationField(fields, "groupId")
+    if id == "" || cluster == "" || project == "" { return [] }
+    return [Json {
+        tool: "atlas",
+        command: "atlas clusters onlineArchives delete " + shellQuote(id) + " --clusterName " + shellQuote(cluster) + " --projectId " + shellQuote(project) + " --force",
+        description: "Delete the orphaned online archive and the archived documents it still stores.",
+        destructive: true
+    }]
+}
+
+func endpointProviderSlug(raw: string) string {
+    u := toUpper(raw)
+    if u == "AWS" { return "aws" }
+    if u == "AZURE" { return "azure" }
+    if u == "GCP" { return "gcp" }
+    return ""
+}
+
+func deleteEndpointService(resource: Json) Json[] {
+    fields := resource.get("fields")
+    id := remediationField(fields, "serviceId")
+    project := remediationField(fields, "groupId")
+    provider := endpointProviderSlug(remediationField(fields, "cloudProvider"))
+    if id == "" || project == "" || provider == "" { return [] }
+    return [Json {
+        tool: "atlas",
+        command: "atlas privateEndpoints " + provider + " delete " + shellQuote(id) + " --projectId " + shellQuote(project) + " --force",
+        description: "Delete the private endpoint service, which has no endpoint connected to it.",
+        destructive: true
+    }]
+}
+
+export func mongodbAtlasRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        if rtId != "cluster" { return [] }
+        return resizeCluster(resource, finding.text("targetSize"))
+    }
+    if kind == "sleep-schedule" {
+        if rtId != "cluster" { return [] }
+        return sleepCluster(resource)
+    }
+    if rtId == "cluster" { return deletePausedCluster(resource) }
+    if rtId == "online-archive" { return deleteOnlineArchive(resource) }
+    if rtId == "private-endpoint-service" { return deleteEndpointService(resource) }
+    return []
+}

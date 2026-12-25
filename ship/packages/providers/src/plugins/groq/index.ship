@@ -1,0 +1,110 @@
+import { caCertCredentialField } from "@infrawrench/ship-plugin-base"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { statusFeedDeclaration, parseStatusFeed } from "./status_feed"
+import { groqResourceTypes } from "./resources"
+import { createGroqClient } from "./client"
+
+func logoSvg() string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#F43E01\"/>\n    <g transform=\"translate(-1.69,-1.22) scale(3.125)\" fill=\"#FFFFFF\">\n      <path d=\"m18.445 4.406-9.468 13.74 7.341.665-1.69 9.578 9.469-13.74-7.342-.664 1.69-9.579Z\"/>\n    </g>\n  </svg>"
+}
+
+export func manifest() Json {
+    return Json {
+        id: "groq",
+        egressHosts: ["api.groq.com"],
+        displayName: "Groq",
+        logoSvg: logoSvg(),
+        tokenFormats: [
+            Json {
+                id: "api-key",
+                label: "Groq API key",
+                scannerTypes: ["groq_api_key"],
+                prefixes: ["gsk_"],
+                credentialFields: ["apiKey"],
+                manageUrl: "https://console.groq.com/keys"
+            }
+        ],
+        credentialFields: [
+            Json {
+                key: "apiKey",
+                label: "API Key",
+                description: "A GroqCloud API key (starts with gsk_), created under API Keys in the Groq console. Groq has one key type and no billing or key-management API, so spend stays in the console. On Enterprise the key also reads per-model metrics.",
+                sensitive: true,
+                placeholder: "gsk_...",
+                helpLink: Json { label: "Create an API key", url: "https://console.groq.com/keys" }
+            },
+            caCertCredentialField()
+        ],
+        statusFeed: statusFeedDeclaration()
+    }
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: groqResourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createGroqClient(creds, services),
+        testCredentials: Json { apiKey: "gsk_test_groq_key" },
+        parseStatusFeed: (body: string) => parseStatusFeed(body)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "groq")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected groq resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"data\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listed := unwrapReply(client.listResources(firstTypeId, "acc_1"))
+                assertEq(listed.kind(), "array")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":res-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "llama-3",
+                    displayName: "llama-3",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => { fail("expected PluginClient for groq") },
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "expected parseStatusFeed")
+        if parseFeed != null {
+            assertEq(parseFeed("{\"incidents\":[]}").length, 0)
+            assertEq(parseFeed("").length, 0)
+        }
+    }
+}

@@ -1,0 +1,1733 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, contains, len, substring, indexOf } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    withDetailMetricsCapability,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    controlRequest,
+    controlGetAll,
+    assistantRequest,
+    assistantGetAll,
+    adminRequest,
+    adminGetAll,
+    listAssistantFiles,
+    chatCompletion
+} from "./api"
+import {
+    apiKeyRoles,
+    apiKeyRoleLabel,
+    podTypes,
+    serverlessRegions,
+    externalOf,
+    mapIndex,
+    mapCollection,
+    mapBackup,
+    mapBackupSchedule,
+    mapRestoreJob,
+    mapAssistant,
+    mapProject,
+    mapApiKey,
+    mapServiceAccount,
+    parseTags,
+    tagPatch
+} from "./mappers"
+import {
+    fetchIndexStats,
+    prometheusSeries,
+    scrapeProject,
+    statsSeries
+} from "./metrics"
+import {
+    enrichNamespaces,
+    enrichBackups,
+    enrichSchedules,
+    enrichFiles,
+    enrichHistory,
+    formatSize,
+    renderPineconeDetail,
+    renderPineconeSidebarItem
+} from "./render"
+
+export func apiKeyValueField() string { return "apiKeyValue" }
+export func clientSecretField() string { return "clientSecret" }
+
+func indexTtlMs() number { return 30000 }
+func catalogTtlMs() number { return 600000 }
+
+func trimField(fields: Json, key: string) string {
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func intField(fields: Json, key: string, label: string, minVal: number) Json {
+    if fields.kind() != "object" { return Json { ok: true, present: false, value: 0, error: "" } }
+    val := fields.get(key)
+    if !val.present() { return Json { ok: true, present: false, value: 0, error: "" } }
+    raw := trim(val.asText())
+    if raw == "" { return Json { ok: true, present: false, value: 0, error: "" } }
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n || n < minVal {
+        return Json {
+            ok: false,
+            present: false,
+            value: 0,
+            error: label + " must be a whole number of at least " + minVal + "."
+        }
+    }
+    return Json { ok: true, present: true, value: n, error: "" }
+}
+
+func checkName(name: string, what: string) string {
+    if !testPattern("^[a-z0-9]([a-z0-9-]{0,43}[a-z0-9])?$", "", name) {
+        return what + " names are 1 to 45 lowercase letters, digits or hyphens, starting and ending with a letter or digit."
+    }
+    return ""
+}
+
+func checkAssistantName(name: string) string {
+    if !testPattern("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", "", name) {
+        return "Assistant names are 1 to 63 lowercase letters, digits or hyphens, starting and ending with a letter or digit."
+    }
+    return ""
+}
+
+export func parseRoles(raw: string) Json {
+    t := trim(raw)
+    var items: string[] = []
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() != "array" {
+            return Json { ok: false, roles: [], error: "Roles could not be read." }
+        }
+        for el in parsed.list() {
+            s := trim(el.asText())
+            if s != "" && !includes(items, s) { items.push(s) }
+        }
+    } else if t != "" {
+        for part in split(t, ",") {
+            s := trim(part)
+            if s != "" && !includes(items, s) { items.push(s) }
+        }
+    }
+    known := apiKeyRoles()
+    var bad: string[] = []
+    for r in items {
+        if !includes(known, r) { bad.push(r) }
+    }
+    if bad.length > 0 {
+        return Json {
+            ok: false,
+            roles: [],
+            error: "Unknown role " + join(bad, ", ") + ". Use any of: " + join(known, ", ") + "."
+        }
+    }
+    return Json { ok: true, roles: items, error: "" }
+}
+
+export func parseMetadata(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, value: null, error: "" } }
+    parsed := readJson(t)
+    if parsed.kind() != "object" {
+        return Json { ok: false, value: null, error: "Metadata must be a JSON object, e.g. {\"team\": \"support\"}." }
+    }
+    return Json { ok: true, value: parsed, error: "" }
+}
+
+func readCapacityBody(fields: Json) Json {
+    mode := trimField(fields, "readCapacityMode")
+    if mode != "Dedicated" {
+        if mode == "OnDemand" {
+            return Json { ok: true, present: true, body: Json { mode: "OnDemand" }, error: "" }
+        }
+        return Json { ok: true, present: false, body: null, error: "" }
+    }
+    repRes := intField(fields, "replicas", "Replicas", 0)
+    if !repRes.flag("ok") { return Json { ok: false, present: false, body: null, error: repRes.text("error") } }
+    shRes := intField(fields, "shards", "Shards", 1)
+    if !shRes.flag("ok") { return Json { ok: false, present: false, body: null, error: shRes.text("error") } }
+    nodeType := trimField(fields, "nodeType")
+    if nodeType == "" { nodeType = "b1" }
+    replicas := repRes.flag("present") ? repRes.num("value") : 1
+    shards := shRes.flag("present") ? shRes.num("value") : 1
+    return Json {
+        ok: true,
+        present: true,
+        body: Json {
+            mode: "Dedicated",
+            dedicated: Json {
+                node_type: nodeType,
+                scaling: "Manual",
+                manual: Json { replicas, shards }
+            }
+        },
+        error: ""
+    }
+}
+
+export func buildConfigurePatch(current: Json, fields: Json) Json {
+    var body = Json {}
+    curDep := current.get("deployment").kind() == "object" ? current.get("deployment") : Json {}
+    isPod := curDep.text("deployment_type") == "pod"
+
+    delProt := fields.text("deletionProtection")
+    if delProt != "" && delProt != current.text("deletion_protection") {
+        body = body.set("deletion_protection", jsonValue(delProt))
+    }
+
+    if fields.get("tags").present() {
+        tagsRes := parseTags(fields.text("tags"))
+        if !tagsRes.flag("ok") {
+            return Json { ok: false, body: Json {}, error: tagsRes.text("error") }
+        }
+        patch := tagPatch(current.get("tags"), tagsRes.get("tags"))
+        if patch.keys().length > 0 {
+            body = body.set("tags", patch)
+        }
+    }
+
+    if isPod {
+        var depPatch = Json {}
+        repRes := intField(fields, "replicas", "Replicas", 1)
+        if !repRes.flag("ok") {
+            return Json { ok: false, body: Json {}, error: repRes.text("error") }
+        }
+        curRep := curDep.get("replicas")
+        if repRes.flag("present") && (curRep.kind() != "number" || repRes.num("value") != curRep.asNum()) {
+            depPatch = depPatch.set("replicas", jsonValue(repRes.num("value")))
+        }
+        podType := trimField(fields, "podType")
+        if podType != "" && podType != curDep.text("pod_type") {
+            if !includes(podTypes(), podType) {
+                return Json { ok: false, body: Json {}, error: "Pod type must be one of " + join(podTypes(), ", ") + "." }
+            }
+            depPatch = depPatch.set("pod_type", jsonValue(podType))
+        }
+        shRaw := fields.get("shards")
+        if shRaw.present() && shRaw.asText() != "" {
+            curShards := curDep.get("shards").kind() == "number" ? curDep.num("shards") : 1
+            parsedSh := parseNumber(shRaw.asText())
+            if !finite(parsedSh) || parsedSh != curShards {
+                return Json { ok: false, body: Json {}, error: "Shards of a pod-based index are fixed at creation." }
+            }
+        }
+        if depPatch.keys().length > 0 {
+            body = body.set("deployment", depPatch)
+        }
+        return Json { ok: true, body, error: "" }
+    }
+
+    touched := (fields.get("readCapacityMode").present() && fields.text("readCapacityMode") != "") ||
+        (fields.get("nodeType").present() && fields.text("nodeType") != "") ||
+        (fields.get("replicas").present() && fields.text("replicas") != "") ||
+        (fields.get("shards").present() && fields.text("shards") != "")
+    if !touched {
+        return Json { ok: true, body, error: "" }
+    }
+
+    curRc := current.get("read_capacity").kind() == "object" ? current.get("read_capacity") : Json {}
+    curMode := curRc.text("mode") != "" ? curRc.text("mode") : "OnDemand"
+    mode := trimField(fields, "readCapacityMode")
+    if mode == "" { mode = curMode }
+    if mode == "OnDemand" {
+        if curMode != "OnDemand" {
+            body = body.set("read_capacity", Json { mode: "OnDemand" })
+        }
+        return Json { ok: true, body, error: "" }
+    }
+
+    curDed := curRc.get("dedicated").kind() == "object" ? curRc.get("dedicated") : Json {}
+    curMan := curDed.get("manual").kind() == "object" ? curDed.get("manual") : Json {}
+    var nodeType = trimField(fields, "nodeType")
+    if nodeType == "" { nodeType = curDed.text("node_type") }
+    if nodeType == "" { nodeType = "b1" }
+    if nodeType != "b1" && nodeType != "t1" {
+        return Json { ok: false, body: Json {}, error: "Read node type must be b1 or t1." }
+    }
+    repRes := intField(fields, "replicas", "Replicas", 0)
+    if !repRes.flag("ok") { return Json { ok: false, body: Json {}, error: repRes.text("error") } }
+    shRes := intField(fields, "shards", "Shards", 1)
+    if !shRes.flag("ok") { return Json { ok: false, body: Json {}, error: shRes.text("error") } }
+    replicas := repRes.flag("present") ? repRes.num("value") : (curMan.get("replicas").kind() == "number" ? curMan.num("replicas") : 1)
+    shards := shRes.flag("present") ? shRes.num("value") : (curMan.get("shards").kind() == "number" ? curMan.num("shards") : 1)
+    body = body.set("read_capacity", Json {
+        mode: "Dedicated",
+        dedicated: Json {
+            node_type: nodeType,
+            scaling: "Manual",
+            manual: Json { replicas, shards }
+        }
+    })
+    return Json { ok: true, body, error: "" }
+}
+
+export func createPineconeClient(rawCreds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createPineconeClientWithServices(rawCreds, resourceTypes, services, secretsOf(services))
+}
+
+export func createPineconeClientWithServices(
+    rawCreds: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    apiKey := trimField(rawCreds, "apiKey")
+    if apiKey == "" {
+        return null
+    }
+    clientId := trimField(rawCreds, "clientId")
+    clientSecret := trimField(rawCreds, "clientSecret")
+    projectId := trimField(rawCreds, "projectId")
+    caCert := rawCreds.text("caCert")
+    hasAdmin := clientId != "" && clientSecret != ""
+
+    creds := Json { apiKey, clientId, clientSecret, caCert }
+    http := httpOf(services)
+
+    tokenCache := dict<Json>()
+    indexCache := dict<Json>()
+    modelCache := dict<Json>()
+    projectCache := dict<Json>()
+
+    invalidateIndexes := () => {
+        indexCache.remove("list")
+    }
+
+    invalidateProjects := () => {
+        projectCache.remove("list")
+    }
+
+    fetchIndexes := () => {
+        if indexCache.has("list") {
+            entry := indexCache.getOr("list", Json {})
+            if now() - entry.num("at") < indexTtlMs() {
+                return Json { ok: true, items: entry.rows("items"), error: "" }
+            }
+        }
+        res := controlRequest(creds, http, "GET", "/indexes", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), "Pinecone", "/indexes", "indexes")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+        }
+        items := checked.rows("items")
+        indexCache.put("list", Json { at: now(), items })
+        return Json { ok: true, status: 200, items, error: "" }
+    }
+
+    fetchModels := () => {
+        if modelCache.has("list") {
+            entry := modelCache.getOr("list", Json {})
+            if now() - entry.num("at") < catalogTtlMs() {
+                return Json { ok: true, items: entry.rows("items"), error: "" }
+            }
+        }
+        res := controlRequest(creds, http, "GET", "/models", Json { "type": "embed" }, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        items := body.kind() == "object" ? body.rows("models") : []
+        modelCache.put("list", Json { at: now(), items })
+        return Json { ok: true, items, error: "" }
+    }
+
+    fetchProjects := () => {
+        if projectCache.has("list") {
+            entry := projectCache.getOr("list", Json {})
+            if now() - entry.num("at") < catalogTtlMs() {
+                return Json { ok: true, items: entry.rows("items"), error: "" }
+            }
+        }
+        res := adminRequest(creds, tokenCache, http, "GET", "/admin/projects", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), "Pinecone", "/admin/projects", "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+        }
+        items := checked.rows("items")
+        projectCache.put("list", Json { at: now(), items })
+        return Json { ok: true, status: 200, items, error: "" }
+    }
+
+    describeIndex := (name: string) => {
+        return controlRequest(creds, http, "GET", "/indexes/" + pathEncode(name), Json {}, jsonValue(null))
+    }
+
+    listBackups := (partial: bool) => {
+        return controlGetAll(creds, http, "/backups", "data", true, 100, partial)
+    }
+
+    listSchedules := (indexName: string) => {
+        return controlGetAll(creds, http, "/indexes/" + pathEncode(indexName) + "/backup-schedules", "data", false, 100, false)
+    }
+
+    listAssistants := () => {
+        return assistantGetAll(creds, http, "/assistants", "assistants")
+    }
+
+    listServiceAccounts := () => {
+        return adminGetAll(creds, tokenCache, http, "/admin/service-accounts", "data")
+    }
+
+    projectApiKeys := (projId: string) => {
+        path := "/admin/projects/" + pathEncode(projId) + "/api-keys"
+        res := adminRequest(creds, tokenCache, http, "GET", path, Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), "Pinecone", path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+        }
+        return Json { ok: true, status: 200, items: checked.rows("items"), error: "" }
+    }
+
+    indexNameForId := (indexId: string, indexes: Json[]) => {
+        if indexId == "" { return Json { ok: true, name: "", error: "" } }
+        for idx in indexes {
+            dep := idx.get("deployment")
+            if dep.kind() == "object" && dep.text("deployment_type") == "pod" { continue }
+            idxName := idx.text("name")
+            sRes := listSchedules(idxName)
+            if !sRes.flag("ok") {
+                st := sRes.num("status")
+                if st == 400 || st == 403 || st == 404 { continue }
+                return Json { ok: false, name: "", error: sRes.text("error") }
+            }
+            for s in sRes.rows("items") {
+                if s.text("index_id") == indexId {
+                    return Json { ok: true, name: idxName, error: "" }
+                }
+            }
+        }
+        return Json { ok: true, name: "", error: "" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "index" {
+            res := describeIndex(id)
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapIndex(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "collection" {
+            res := controlRequest(creds, http, "GET", "/collections/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapCollection(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "backup" {
+            res := controlRequest(creds, http, "GET", "/backups/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapBackup(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "backup-schedule" {
+            sRes := controlRequest(creds, http, "GET", "/backup-schedules/" + pathEncode(id), Json {}, jsonValue(null))
+            if !sRes.flag("ok") { return Json { ok: false, item: null, error: sRes.text("error") } }
+            idxRes := fetchIndexes()
+            if !idxRes.flag("ok") { return Json { ok: false, item: null, error: idxRes.text("error") } }
+            sched := sRes.get("body")
+            nameRes := indexNameForId(sched.text("index_id"), idxRes.rows("items"))
+            if !nameRes.flag("ok") { return Json { ok: false, item: null, error: nameRes.text("error") } }
+            return Json { ok: true, item: mapBackupSchedule(sched, nameRes.text("name"), accountId), error: "" }
+        }
+        if typeId == "restore-job" {
+            res := controlRequest(creds, http, "GET", "/restore-jobs/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapRestoreJob(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "assistant" {
+            res := assistantRequest(creds, http, "GET", "/assistants/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapAssistant(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "project" {
+            res := adminRequest(creds, tokenCache, http, "GET", "/admin/projects/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapProject(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "api-key" {
+            res := adminRequest(creds, tokenCache, http, "GET", "/admin/api-keys/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            keyObj := res.get("body")
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return Json { ok: false, item: null, error: pRes.text("error") } }
+            var projName = ""
+            for p in pRes.rows("items") {
+                if p.text("id") == keyObj.text("project_id") {
+                    projName = p.text("name")
+                    break
+                }
+            }
+            return Json { ok: true, item: mapApiKey(keyObj, projName, accountId), error: "" }
+        }
+        if typeId == "service-account" {
+            res := adminRequest(creds, tokenCache, http, "GET", "/admin/service-accounts/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapServiceAccount(res.get("body"), accountId), error: "" }
+        }
+        return Json { ok: false, item: null, error: "Pinecone plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    createBackupImpl := (indexName: string, fields: Json) => {
+        name := trimField(fields, "name")
+        if name != "" {
+            nameErr := checkName(name, "Backup")
+            if nameErr != "" { return Json { ok: false, body: null, error: nameErr } }
+        }
+        desc := trimField(fields, "description")
+        var body = Json {}
+        if name != "" { body = body.set("name", jsonValue(name)) }
+        if desc != "" { body = body.set("description", jsonValue(desc)) }
+        return controlRequest(creds, http, "POST", "/indexes/" + pathEncode(indexName) + "/backups", Json {}, body)
+    }
+
+    indexOptions := (onlyPod: bool) => {
+        var opts: Json[] = []
+        idxRes := fetchIndexes()
+        if !idxRes.flag("ok") { return opts }
+        for idx in idxRes.rows("items") {
+            dep := idx.get("deployment").kind() == "object" ? idx.get("deployment") : Json {}
+            isPod := dep.text("deployment_type") == "pod"
+            if onlyPod && !isPod { continue }
+            if !onlyPod && isPod { continue }
+            desc := isPod
+                ? "pod, " + dep.text("environment")
+                : trim(dep.text("cloud") + " " + dep.text("region"))
+            opts.push(Json { id: idx.text("name"), label: idx.text("name"), description: desc })
+        }
+        return opts
+    }
+
+    projectOptions := () => {
+        var opts: Json[] = []
+        pRes := fetchProjects()
+        if !pRes.flag("ok") { return opts }
+        for p in pRes.rows("items") {
+            opts.push(Json { id: p.text("id"), label: p.text("name"), description: p.text("id") })
+        }
+        return opts
+    }
+
+    // ── Listing ──────────────────────────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "index" {
+            res := fetchIndexes()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for idx in res.rows("items") { out.push(mapIndex(idx, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "collection" {
+            res := controlRequest(creds, http, "GET", "/collections", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            checked := requireListPage(res.get("body"), "Pinecone", "/collections", "collections")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for c in checked.rows("items") { out.push(mapCollection(c, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "backup" {
+            res := listBackups(false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for b in res.rows("items") { out.push(mapBackup(b, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "backup-schedule" {
+            idxRes := fetchIndexes()
+            if !idxRes.flag("ok") { return ClientReply.Err(idxRes.text("error"), idxRes.num("status")) }
+            var out: Json[] = []
+            for idx in idxRes.rows("items") {
+                dep := idx.get("deployment")
+                if dep.kind() == "object" && dep.text("deployment_type") == "pod" { continue }
+                idxName := idx.text("name")
+                sRes := listSchedules(idxName)
+                if !sRes.flag("ok") {
+                    st := sRes.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return ClientReply.Err(sRes.text("error"), st)
+                }
+                for s in sRes.rows("items") {
+                    out.push(mapBackupSchedule(s, idxName, accountId))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "restore-job" {
+            res := controlGetAll(creds, http, "/restore-jobs", "data", false, 100, false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for j in res.rows("items") { out.push(mapRestoreJob(j, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "assistant" {
+            res := listAssistants()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for a in res.rows("items") { out.push(mapAssistant(a, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "project" {
+            if !hasAdmin { return ClientReply.Ok(jsonValue([])) }
+            res := fetchProjects()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapProject(p, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "api-key" {
+            if !hasAdmin { return ClientReply.Ok(jsonValue([])) }
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                kRes := projectApiKeys(p.text("id"))
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                for k in kRes.rows("items") {
+                    out.push(mapApiKey(k, p.text("name"), accountId))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "service-account" {
+            if !hasAdmin { return ClientReply.Ok(jsonValue([])) }
+            res := listServiceAccounts()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapServiceAccount(s, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Err("Pinecone plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "index" && outputKey == "apiKey" {
+            return ClientReply.Ok(jsonValue(apiKey))
+        }
+        if typeId == "api-key" && outputKey == "apiKey" {
+            kept := readKept(secretsService, resourceId, apiKeyValueField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            v := kept.text("value")
+            if v == "" {
+                return ClientReply.Err("Pinecone only shows an API key's value when it is created. Create a new key from Infrawrench to keep its value here.", 0)
+            }
+            return ClientReply.Ok(jsonValue(v))
+        }
+        if typeId == "service-account" && outputKey == "clientSecret" {
+            kept := readKept(secretsService, resourceId, clientSecretField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            v := kept.text("value")
+            if v == "" {
+                return ClientReply.Err("Pinecone only shows a client secret when it is created or rotated. Rotate it from Infrawrench to keep the new secret here.", 0)
+            }
+            return ClientReply.Ok(jsonValue(v))
+        }
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        outputs := res.get("item").get("resolvedOutputs")
+        return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+    }
+
+    // ── Detail ───────────────────────────────────────────────────────────
+
+    enrichDetailFn := (resource: Json) => {
+        var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        typeId := resource.text("resourceTypeId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+
+        if typeId == "index" {
+            host := fields.text("host")
+            isPod := fields.text("deploymentType") == "pod"
+            if host != "" && fields.text("status") == "Ready" {
+                stRes := fetchIndexStats(creds, http, host)
+                if stRes.flag("ok") && stRes.get("body").kind() == "object" {
+                    stats := stRes.get("body")
+                    nsObj := stats.get("namespaces")
+                    var nsRows: Json[] = []
+                    if nsObj.kind() == "object" {
+                        for nsName in nsObj.keys() {
+                            nsVal := nsObj.get(nsName)
+                            nsRows.push(Json { name: nsName, records: nsVal.num("vectorCount") })
+                        }
+                    }
+                    nsSorted := sorted(nsRows, (a: Json, b: Json) => b.num("records") - a.num("records"))
+                    var topNs: Json[] = []
+                    var ni = 0
+                    for ni < nsSorted.length && ni < 200 {
+                        topNs.push(nsSorted[ni])
+                        ni = ni + 1
+                    }
+                    fields = fields.set("recordCount", jsonValue(stats.num("totalVectorCount")))
+                    fields = fields.set("namespaceCount", jsonValue(nsRows.length))
+                    if topNs.length > 0 {
+                        fields = fields.set(enrichNamespaces(), jsonValue(jsonValue(topNs).encode()))
+                    }
+                }
+            }
+            if !isPod {
+                sRes := listSchedules(id)
+                if sRes.flag("ok") {
+                    schedItems := sRes.rows("items")
+                    if schedItems.length > 0 {
+                        var sRows: Json[] = []
+                        for s in schedItems {
+                            sName := s.text("name") != "" ? s.text("name") : s.text("schedule_id")
+                            retVal := s.get("retention_expire_after_days")
+                            retStr := retVal.kind() == "number" ? ("" + retVal.asNum()) : ""
+                            enabledVal := s.get("enabled")
+                            nextStr := (enabledVal.kind() == "boolean" && !enabledVal.asBool()) ? "Disabled" : s.text("next_scheduled_run")
+                            sRows.push(Json {
+                                name: sName,
+                                frequency: s.text("frequency"),
+                                retention: retStr,
+                                next: nextStr
+                            })
+                        }
+                        fields = fields.set(enrichSchedules(), jsonValue(jsonValue(sRows).encode()))
+                    }
+                }
+                bRes := listBackups(true)
+                if bRes.flag("ok") {
+                    var bRows: Json[] = []
+                    for b in bRes.rows("items") {
+                        if b.text("source_index_name") != id { continue }
+                        if bRows.length >= 50 { break }
+                        bName := b.text("name") != "" ? b.text("name") : b.text("backup_id")
+                        recVal := b.get("record_count")
+                        recStr := recVal.kind() == "number" ? ("" + recVal.asNum()) : ""
+                        bRows.push(Json {
+                            name: bName,
+                            status: b.text("status"),
+                            records: recStr,
+                            created: b.text("created_at")
+                        })
+                    }
+                    if bRows.length > 0 {
+                        fields = fields.set(enrichBackups(), jsonValue(jsonValue(bRows).encode()))
+                    }
+                }
+            }
+        } else if typeId == "backup-schedule" {
+            hRes := controlGetAll(creds, http, "/backup-schedules/" + pathEncode(id) + "/history", "data", false, 3, true)
+            if hRes.flag("ok") {
+                hItems := hRes.rows("items")
+                if hItems.length > 0 {
+                    var hRows: Json[] = []
+                    var hi = 0
+                    for hi < hItems.length && hi < 50 {
+                        b := hItems[hi]
+                        bName := b.text("name") != "" ? b.text("name") : b.text("backup_id")
+                        st := b.text("status")
+                        created := st == "Scheduled" ? b.text("scheduled_execution_at") : b.text("created_at")
+                        hRows.push(Json {
+                            name: bName,
+                            status: st,
+                            size: formatSize(b.get("size_bytes")),
+                            created
+                        })
+                        hi = hi + 1
+                    }
+                    fields = fields.set(enrichHistory(), jsonValue(jsonValue(hRows).encode()))
+                }
+            }
+        } else if typeId == "assistant" {
+            host := fields.text("host")
+            if host != "" {
+                fRes := listAssistantFiles(creds, http, host, id)
+                if fRes.flag("ok") {
+                    fileItems := fRes.rows("items")
+                    fields = fields.set("fileCount", jsonValue(fileItems.length))
+                    var fRows: Json[] = []
+                    var fi = 0
+                    for fi < fileItems.length && fi < 200 {
+                        fl := fileItems[fi]
+                        fName := fl.text("name") != "" ? fl.text("name") : fl.text("id")
+                        fRows.push(Json {
+                            name: fName,
+                            status: fl.text("status"),
+                            size: formatSize(fl.get("size")),
+                            created: fl.text("created_on")
+                        })
+                        fi = fi + 1
+                    }
+                    fields = fields.set(enrichFiles(), jsonValue(jsonValue(fRows).encode()))
+                }
+            }
+        }
+
+        return ClientReply.Ok(resource.set("fields", fields))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderPineconeDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 0))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderPineconeSidebarItem(resource)
+    }
+
+    // ── Create config ────────────────────────────────────────────────────
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+
+        if typeId == "index" {
+            mRes := fetchModels()
+            models := mRes.flag("ok") ? mRes.rows("items") : []
+            var kindOpts: Json[] = []
+            if models.length > 0 {
+                kindOpts.push(Json {
+                    id: "integrated",
+                    label: "Integrated embedding",
+                    description: "Pinecone embeds your text with a hosted model"
+                })
+            }
+            kindOpts.push(Json { id: "dense", label: "Dense vectors", description: "You bring the embeddings" })
+            kindOpts.push(Json { id: "sparse", label: "Sparse vectors", description: "Keyword-style sparse vectors, dotproduct similarity" })
+
+            var modelOpts: Json[] = []
+            for m in models {
+                var descParts: string[] = []
+                if m.text("vector_type") != "" { descParts.push(m.text("vector_type")) }
+                if m.get("default_dimension").kind() == "number" && m.num("default_dimension") > 0 {
+                    descParts.push("" + m.num("default_dimension") + " dims")
+                }
+                if m.text("short_description") != "" { descParts.push(m.text("short_description")) }
+                fullDesc := join(descParts, " · ")
+                shortDesc := len(fullDesc) > 160 ? substring(fullDesc, 0, 160) : fullDesc
+                modelOpts.push(Json {
+                    id: m.text("model"),
+                    label: m.text("model"),
+                    description: shortDesc
+                })
+            }
+            var modelField = Json {
+                key: "model",
+                label: "Embedding model",
+                kind: "select",
+                required: true,
+                showWhen: Json { fieldKey: "kind", fieldValue: "integrated" },
+                options: modelOpts
+            }
+            if models.length > 0 {
+                modelField = modelField.set("defaultValue", jsonValue(models[0].text("model")))
+            }
+
+            var regionOpts: Json[] = []
+            for r in serverlessRegions() {
+                regionOpts.push(Json {
+                    id: r.text("cloud") + "/" + r.text("region"),
+                    label: r.text("label")
+                })
+            }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "products",
+                        description: "Lowercase letters, digits and hyphens, up to 45 characters"
+                    },
+                    Json {
+                        key: "kind",
+                        label: "Index kind",
+                        kind: "select",
+                        required: true,
+                        defaultValue: models.length > 0 ? "integrated" : "dense",
+                        options: kindOpts
+                    },
+                    modelField,
+                    Json {
+                        key: "textField",
+                        label: "Text field to embed",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "text",
+                        showWhen: Json { fieldKey: "kind", fieldValue: "integrated" },
+                        description: "The record field Pinecone embeds at upsert and query time"
+                    },
+                    Json {
+                        key: "dimension",
+                        label: "Dimension",
+                        kind: "number",
+                        required: true,
+                        minValue: 1,
+                        maxValue: 20000,
+                        defaultValue: "1536",
+                        showWhen: Json { fieldKey: "kind", fieldValue: "dense" },
+                        description: "Must match the embedding model you write vectors from"
+                    },
+                    Json {
+                        key: "metric",
+                        label: "Metric",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "cosine",
+                        showWhen: Json { fieldKey: "kind", fieldValue: "dense" },
+                        options: [
+                            Json { id: "cosine", label: "Cosine" },
+                            Json { id: "dotproduct", label: "Dot product" },
+                            Json { id: "euclidean", label: "Euclidean" }
+                        ]
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        defaultValue: "aws/us-east-1",
+                        regions: regionOpts,
+                        description: "Starter-plan projects can only use AWS us-east-1"
+                    },
+                    Json {
+                        key: "readCapacityMode",
+                        label: "Read capacity",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "OnDemand",
+                        options: [
+                            Json { id: "OnDemand", label: "On-demand", description: "Billed per read unit" },
+                            Json { id: "Dedicated", label: "Dedicated read nodes", description: "Fixed hourly price, predictable latency" }
+                        ]
+                    },
+                    Json {
+                        key: "nodeType",
+                        label: "Read node type",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "b1",
+                        showWhen: Json { fieldKey: "readCapacityMode", fieldValue: "Dedicated" },
+                        options: [
+                            Json { id: "b1", label: "b1" },
+                            Json { id: "t1", label: "t1 (more CPU and memory)" }
+                        ]
+                    },
+                    Json {
+                        key: "replicas",
+                        label: "Read replicas",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: "1",
+                        showWhen: Json { fieldKey: "readCapacityMode", fieldValue: "Dedicated" }
+                    },
+                    Json {
+                        key: "shards",
+                        label: "Read shards",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: "1",
+                        showWhen: Json { fieldKey: "readCapacityMode", fieldValue: "Dedicated" },
+                        description: "250 GB of storage each"
+                    },
+                    Json {
+                        key: "deletionProtection",
+                        label: "Deletion protection",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "disabled",
+                        options: [
+                            Json { id: "disabled", label: "Disabled" },
+                            Json { id: "enabled", label: "Enabled" }
+                        ]
+                    },
+                    Json {
+                        key: "tags",
+                        label: "Tags",
+                        kind: "text",
+                        required: false,
+                        placeholder: "env=prod, team=search"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "collection" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "source",
+                        label: "Source index",
+                        kind: "select",
+                        required: true,
+                        description: "Only pod-based indexes can be saved as collections",
+                        options: indexOptions(true)
+                    }
+                ]
+            })
+        }
+
+        if typeId == "backup" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "indexName",
+                        label: "Index",
+                        kind: "select",
+                        required: true,
+                        options: indexOptions(false)
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: false },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "backup-schedule" {
+            var fields: Json[] = []
+            if !contains(parentResourceId, ":index:") {
+                fields.push(Json {
+                    key: "indexName",
+                    label: "Index",
+                    kind: "select",
+                    required: true,
+                    options: indexOptions(false)
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "nightly" })
+            fields.push(Json {
+                key: "frequency",
+                label: "Frequency",
+                kind: "select",
+                required: true,
+                defaultValue: "daily",
+                options: [
+                    Json { id: "daily", label: "Daily" },
+                    Json { id: "weekly", label: "Weekly" },
+                    Json { id: "monthly", label: "Monthly" }
+                ]
+            })
+            fields.push(Json {
+                key: "retentionDays",
+                label: "Keep each backup for (days)",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                defaultValue: "7"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "assistant" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Lowercase letters, digits and hyphens, up to 63 characters"
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "us",
+                        options: [
+                            Json { id: "us", label: "United States" },
+                            Json { id: "eu", label: "Europe" }
+                        ]
+                    },
+                    Json {
+                        key: "instructions",
+                        label: "Instructions",
+                        kind: "text",
+                        multiline: true,
+                        required: false,
+                        placeholder: "Answer in a friendly tone and cite the document you used."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "project" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "maxPods",
+                        label: "Max pods",
+                        kind: "number",
+                        required: false,
+                        minValue: 0,
+                        defaultValue: "0",
+                        description: "0 keeps the project serverless only"
+                    },
+                    Json {
+                        key: "forceEncryptionWithCmek",
+                        label: "Require CMEK encryption",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes (cannot be turned off later)" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "api-key" {
+            var fields: Json[] = []
+            if !contains(parentResourceId, ":project:") {
+                fields.push(Json {
+                    key: "projectId",
+                    label: "Project",
+                    kind: "select",
+                    required: true,
+                    options: projectOptions()
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            var policies: Json[] = []
+            for r in apiKeyRoles() {
+                policies.push(Json { id: r, label: r, description: apiKeyRoleLabel(r) })
+            }
+            fields.push(Json {
+                key: "roles",
+                label: "Roles",
+                kind: "policy-picker",
+                required: false,
+                description: "Leave empty for ProjectEditor, Pinecone's default",
+                policies
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "service-account" {
+            return ClientReply.Ok(Json {
+                fields: [Json { key: "name", label: "Name", kind: "text", required: true }]
+            })
+        }
+
+        return ClientReply.Err("Pinecone plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    // ── Create ───────────────────────────────────────────────────────────
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+
+        if typeId == "index" {
+            name := trimField(fields, "name")
+            nameErr := checkName(name, "Index")
+            if nameErr != "" { return ClientReply.Err(nameErr, 0) }
+            regRaw := trimField(fields, "region")
+            if regRaw == "" { regRaw = "aws/us-east-1" }
+            slash := indexOf(regRaw, "/")
+            if slash <= 0 || slash >= len(regRaw) - 1 {
+                return ClientReply.Err("Choose a region.", 0)
+            }
+            cloud := substring(regRaw, 0, slash)
+            region := substring(regRaw, slash + 1, len(regRaw))
+            kind := trimField(fields, "kind")
+            if kind == "" { kind = "dense" }
+            tagsRes := parseTags(fields.text("tags"))
+            if !tagsRes.flag("ok") { return ClientReply.Err(tagsRes.text("error"), 0) }
+            tagsObj := tagsRes.get("tags")
+            protection := trimField(fields, "deletionProtection")
+            if protection == "" { protection = "disabled" }
+            rcRes := readCapacityBody(fields)
+            if !rcRes.flag("ok") { return ClientReply.Err(rcRes.text("error"), 0) }
+
+            var body = Json { name, deletion_protection: protection }
+            if tagsObj.keys().length > 0 { body = body.set("tags", tagsObj) }
+            if rcRes.flag("present") { body = body.set("read_capacity", rcRes.get("body")) }
+
+            var createdRes = Json {}
+            if kind == "integrated" {
+                model := trimField(fields, "model")
+                if model == "" { return ClientReply.Err("Choose an embedding model.", 0) }
+                textField := trimField(fields, "textField")
+                if textField == "" { textField = "text" }
+                body = body.set("cloud", jsonValue(cloud))
+                body = body.set("region", jsonValue(region))
+                body = body.set("embed", Json {
+                    model,
+                    field_map: Json { text: textField }
+                })
+                createdRes = controlRequest(creds, http, "POST", "/indexes/create-for-model", Json {}, body)
+            } else {
+                var schemaFields = Json {}
+                if kind == "sparse" {
+                    schemaFields = Json { _sparse_values: Json { "type": "sparse_vector" } }
+                } else {
+                    dimRes := intField(fields, "dimension", "Dimension", 1)
+                    if !dimRes.flag("ok") { return ClientReply.Err(dimRes.text("error"), 0) }
+                    dimVal := dimRes.flag("present") ? dimRes.num("value") : 1536
+                    metric := trimField(fields, "metric")
+                    if metric == "" { metric = "cosine" }
+                    schemaFields = Json {
+                        _values: Json {
+                            "type": "dense_vector",
+                            dimension: dimVal,
+                            metric
+                        }
+                    }
+                }
+                body = body.set("deployment", Json { deployment_type: "managed", cloud, region })
+                body = body.set("schema", Json { fields: schemaFields })
+                createdRes = controlRequest(creds, http, "POST", "/indexes", Json {}, body)
+            }
+            if !createdRes.flag("ok") { return ClientReply.Err(createdRes.text("error"), createdRes.num("status")) }
+            invalidateIndexes()
+            createdBody := createdRes.get("body").kind() == "object"
+                ? createdRes.get("body")
+                : Json { name, status: Json { state: "Initializing" } }
+            return ClientReply.Ok(mapIndex(createdBody, accountId))
+        }
+
+        if typeId == "collection" {
+            name := trimField(fields, "name")
+            nameErr := checkName(name, "Collection")
+            if nameErr != "" { return ClientReply.Err(nameErr, 0) }
+            source := trimField(fields, "source")
+            if source == "" { return ClientReply.Err("Choose the pod-based index to copy.", 0) }
+            res := controlRequest(creds, http, "POST", "/collections", Json {}, Json { name, source })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            cBody := res.get("body").kind() == "object" ? res.get("body") : Json { name, status: "Initializing" }
+            inst := mapCollection(cBody, accountId)
+            instFields := inst.get("fields").set("sourceIndex", jsonValue(source))
+            return ClientReply.Ok(inst.set("fields", instFields))
+        }
+
+        if typeId == "backup" {
+            indexName := trimField(fields, "indexName")
+            if indexName == "" { return ClientReply.Err("Choose the index to back up.", 0) }
+            res := createBackupImpl(indexName, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBackup(res.get("body"), accountId))
+        }
+
+        if typeId == "backup-schedule" {
+            indexName := contains(parentResourceId, ":index:")
+                ? externalOf(parentResourceId)
+                : trimField(fields, "indexName")
+            if indexName == "" { return ClientReply.Err("Choose the index to back up.", 0) }
+            name := trimField(fields, "name")
+            if name == "" { return ClientReply.Err("Enter a name for the schedule.", 0) }
+            freq := trimField(fields, "frequency")
+            if freq == "" { freq = "daily" }
+            daysRes := intField(fields, "retentionDays", "Retention", 1)
+            if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+            days := daysRes.flag("present") ? daysRes.num("value") : 7
+            res := controlRequest(
+                creds,
+                http,
+                "POST",
+                "/indexes/" + pathEncode(indexName) + "/backup-schedules",
+                Json {},
+                Json {
+                    name,
+                    schedule: Json { "type": "time-based", frequency: freq },
+                    retention: Json { expire_after_days: days }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBackupSchedule(res.get("body"), indexName, accountId))
+        }
+
+        if typeId == "assistant" {
+            name := trimField(fields, "name")
+            nameErr := checkAssistantName(name)
+            if nameErr != "" { return ClientReply.Err(nameErr, 0) }
+            reg := trimField(fields, "region")
+            if reg == "" { reg = "us" }
+            instr := fields.text("instructions")
+            var body = Json { name, region: reg }
+            if trim(instr) != "" { body = body.set("instructions", jsonValue(instr)) }
+            res := assistantRequest(creds, http, "POST", "/assistants", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            aBody := res.get("body").kind() == "object" ? res.get("body") : Json { name, status: "Initializing" }
+            return ClientReply.Ok(mapAssistant(aBody, accountId))
+        }
+
+        if typeId == "project" {
+            name := trimField(fields, "name")
+            if name == "" { return ClientReply.Err("Enter a project name.", 0) }
+            maxRes := intField(fields, "maxPods", "Max pods", 0)
+            if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+            var body = Json { name }
+            if maxRes.flag("present") { body = body.set("max_pods", jsonValue(maxRes.num("value"))) }
+            if fields.text("forceEncryptionWithCmek") == "true" {
+                body = body.set("force_encryption_with_cmek", jsonValue(true))
+            }
+            res := adminRequest(creds, tokenCache, http, "POST", "/admin/projects", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateProjects()
+            return ClientReply.Ok(mapProject(res.get("body"), accountId))
+        }
+
+        if typeId == "api-key" {
+            projId := contains(parentResourceId, ":project:")
+                ? externalOf(parentResourceId)
+                : trimField(fields, "projectId")
+            if projId == "" { return ClientReply.Err("Choose a project.", 0) }
+            name := trimField(fields, "name")
+            if name == "" || len(name) > 80 {
+                return ClientReply.Err("API key names are 1 to 80 characters.", 0)
+            }
+            rRes := parseRoles(fields.text("roles"))
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            var body = Json { name }
+            if rRes.rows("roles").length > 0 { body = body.set("roles", rRes.get("roles")) }
+            res := adminRequest(creds, tokenCache, http, "POST", "/admin/projects/" + pathEncode(projId) + "/api-keys", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resBody := res.get("body")
+            var projName = ""
+            pRes := fetchProjects()
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    if p.text("id") == projId {
+                        projName = p.text("name")
+                        break
+                    }
+                }
+            }
+            inst := mapApiKey(resBody.get("key"), projName, accountId)
+            keyVal := resBody.text("value")
+            if keyVal != "" {
+                kept := keepIfAble(secretsService, inst.text("id"), apiKeyValueField(), keyVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(inst)
+        }
+
+        if typeId == "service-account" {
+            name := trimField(fields, "name")
+            if name == "" || len(name) > 80 {
+                return ClientReply.Err("Service account names are 1 to 80 characters.", 0)
+            }
+            res := adminRequest(creds, tokenCache, http, "POST", "/admin/service-accounts", Json {}, Json { name })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resBody := res.get("body")
+            inst := mapServiceAccount(resBody.get("service_account"), accountId)
+            secVal := resBody.text("client_secret")
+            if secVal != "" {
+                kept := keepIfAble(secretsService, inst.text("id"), clientSecretField(), secVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(inst)
+        }
+
+        return ClientReply.Err("Pinecone plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    // ── Update ───────────────────────────────────────────────────────────
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalOf(resourceId)
+
+        if typeId == "index" {
+            curRes := describeIndex(id)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            patchRes := buildConfigurePatch(curRes.get("body"), fields)
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), 0) }
+            patchBody := patchRes.get("body")
+            if patchBody.keys().length > 0 {
+                pRes := controlRequest(creds, http, "PATCH", "/indexes/" + pathEncode(id), Json {}, patchBody)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                invalidateIndexes()
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "backup-schedule" {
+            var body = Json {}
+            freq := trimField(fields, "frequency")
+            if freq != "" { body = body.set("frequency", jsonValue(freq)) }
+            daysRes := intField(fields, "retentionDays", "Retention", 1)
+            if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+            if daysRes.flag("present") {
+                body = body.set("retention", Json { expire_after_days: daysRes.num("value") })
+            }
+            enRaw := fields.get("enabled")
+            if enRaw.present() && enRaw.asText() != "" {
+                body = body.set("enabled", jsonValue(enRaw.asText() == "true"))
+            }
+            if body.keys().length > 0 {
+                pRes := controlRequest(creds, http, "PATCH", "/backup-schedules/" + pathEncode(id), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "assistant" {
+            var body = Json {}
+            if fields.get("instructions").present() {
+                body = body.set("instructions", jsonValue(fields.text("instructions")))
+            }
+            if fields.get("metadata").present() {
+                mRes := parseMetadata(fields.text("metadata"))
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                body = body.set("metadata", mRes.get("value"))
+            }
+            if body.keys().length > 0 {
+                pRes := assistantRequest(creds, http, "PATCH", "/assistants/" + pathEncode(id), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "project" {
+            var body = Json {}
+            name := trimField(fields, "name")
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            maxRes := intField(fields, "maxPods", "Max pods", 0)
+            if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+            if maxRes.flag("present") { body = body.set("max_pods", jsonValue(maxRes.num("value"))) }
+            cmekStr := fields.text("forceEncryptionWithCmek")
+            if cmekStr == "true" {
+                body = body.set("force_encryption_with_cmek", jsonValue(true))
+            } else if cmekStr == "false" {
+                curRes := adminRequest(creds, tokenCache, http, "GET", "/admin/projects/" + pathEncode(id), Json {}, jsonValue(null))
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                if curRes.get("body").flag("force_encryption_with_cmek") {
+                    return ClientReply.Err("Pinecone does not allow turning CMEK enforcement off once it is on.", 0)
+                }
+            }
+            if body.keys().length > 0 {
+                pRes := adminRequest(creds, tokenCache, http, "PATCH", "/admin/projects/" + pathEncode(id), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                invalidateProjects()
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "api-key" {
+            var body = Json {}
+            name := trimField(fields, "name")
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            if fields.get("roles").present() {
+                rRes := parseRoles(fields.text("roles"))
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                if rRes.rows("roles").length == 0 {
+                    return ClientReply.Err("An API key needs at least one role.", 0)
+                }
+                body = body.set("roles", rRes.get("roles"))
+            }
+            if body.keys().length > 0 {
+                pRes := adminRequest(creds, tokenCache, http, "PATCH", "/admin/api-keys/" + pathEncode(id), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "service-account" {
+            name := trimField(fields, "name")
+            if name != "" {
+                pRes := adminRequest(creds, tokenCache, http, "PATCH", "/admin/service-accounts/" + pathEncode(id), Json {}, Json { name })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        return ClientReply.Err("Pinecone plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    // ── Delete ───────────────────────────────────────────────────────────
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalOf(resourceId)
+        encId := pathEncode(id)
+
+        var res = Json {}
+        if typeId == "index" {
+            res = controlRequest(creds, http, "DELETE", "/indexes/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "collection" {
+            res = controlRequest(creds, http, "DELETE", "/collections/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "backup" {
+            res = controlRequest(creds, http, "DELETE", "/backups/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "backup-schedule" {
+            res = controlRequest(creds, http, "DELETE", "/backup-schedules/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "assistant" {
+            res = assistantRequest(creds, http, "DELETE", "/assistants/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "project" {
+            res = adminRequest(creds, tokenCache, http, "DELETE", "/admin/projects/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "api-key" {
+            res = adminRequest(creds, tokenCache, http, "DELETE", "/admin/api-keys/" + encId, Json {}, jsonValue(null))
+        } else if typeId == "service-account" {
+            res = adminRequest(creds, tokenCache, http, "DELETE", "/admin/service-accounts/" + encId, Json {}, jsonValue(null))
+        } else {
+            return ClientReply.Err("Pinecone plugin: cannot delete \"" + typeId + "\"", 0)
+        }
+
+        if !res.flag("ok") {
+            st := res.num("status")
+            if typeId == "index" && (st == 403 || st == 412) {
+                return ClientReply.Err(res.text("error") + ". If deletion protection is on, disable it on the index first.", st)
+            }
+            return ClientReply.Err(res.text("error"), st)
+        }
+        if typeId == "index" { invalidateIndexes() }
+        if typeId == "project" { invalidateProjects() }
+        return ClientReply.Void
+    }
+
+    // ── Actions & commands ───────────────────────────────────────────────
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resourceId)
+
+        if typeId == "index" {
+            var patch = jsonValue(null)
+            if actionId == "enable-deletion-protection" {
+                patch = Json { deletion_protection: "enabled" }
+            } else if actionId == "disable-deletion-protection" {
+                patch = Json { deletion_protection: "disabled" }
+            } else if actionId == "read-capacity-on-demand" {
+                patch = Json { read_capacity: Json { mode: "OnDemand" } }
+            }
+            if patch.present() {
+                res := controlRequest(creds, http, "PATCH", "/indexes/" + pathEncode(id), Json {}, patch)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidateIndexes()
+                return ClientReply.Void
+            }
+        }
+        if typeId == "service-account" && actionId == "rotate-secret" {
+            res := adminRequest(creds, tokenCache, http, "POST", "/admin/service-accounts/" + pathEncode(id) + "/rotate-secret", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            secVal := res.get("body").text("client_secret")
+            if secVal != "" {
+                kept := keepIfAble(secretsService, resourceId, clientSecretField(), secVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Pinecone plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    // ── Chat (assistants) ────────────────────────────────────────────────
+
+    runChatEvents := (typeId: string, resourceId: string, accountId: string, messages: Json[], options: Json) => {
+        if typeId != "assistant" {
+            return [Json { kind: "error", message: "Only assistants can chat." }]
+        }
+        got := getResourceImpl(typeId, resourceId, accountId)
+        if !got.flag("ok") {
+            return [Json { kind: "error", message: got.text("error") }]
+        }
+        assistant := got.get("item")
+        host := assistant.get("fields").text("host")
+        name := assistant.text("externalId") != "" ? assistant.text("externalId") : externalOf(resourceId)
+        var chatMsgs: Json[] = []
+        for m in messages {
+            role := m.text("role")
+            if role == "system" { continue }
+            chatMsgs.push(Json { role, content: m.text("content") })
+        }
+        var reqBody = Json { messages: chatMsgs, stream: false }
+        model := options.kind() == "object" ? options.text("model") : ""
+        if model != "" { reqBody = reqBody.set("model", jsonValue(model)) }
+        res := chatCompletion(creds, http, host, name, reqBody)
+        if !res.flag("ok") {
+            return [Json { kind: "error", message: res.text("error") }]
+        }
+        body := res.get("body")
+        choices := body.kind() == "object" ? body.rows("choices") : []
+        text := choices.length > 0 ? choices[0].get("message").text("content") : ""
+        var events: Json[] = []
+        if text != "" {
+            events.push(Json { kind: "delta", text })
+        }
+        var doneEvent = Json {
+            kind: "done",
+            message: Json { role: "assistant", content: text }
+        }
+        usageObj := body.kind() == "object" ? body.get("usage") : jsonValue(null)
+        if usageObj.kind() == "object" {
+            var usage = Json {}
+            if usageObj.get("prompt_tokens").kind() == "number" {
+                usage = usage.set("inputTokens", usageObj.get("prompt_tokens"))
+            }
+            if usageObj.get("completion_tokens").kind() == "number" {
+                usage = usage.set("outputTokens", usageObj.get("completion_tokens"))
+            }
+            if usageObj.get("total_tokens").kind() == "number" {
+                usage = usage.set("totalTokens", usageObj.get("total_tokens"))
+            }
+            if usage.keys().length > 0 {
+                doneEvent = doneEvent.set("usage", usage)
+            }
+        }
+        events.push(doneEvent)
+        return events
+    }
+
+    // ── Metrics and quotas ───────────────────────────────────────────────
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if resourceTypeId != "index" { return ClientReply.Ok(jsonValue([])) }
+        name := externalOf(resourceId)
+        got := getResourceImpl("index", resourceId, accountId)
+        if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+        idx := got.get("item")
+        host := idx.get("fields").text("host")
+        nowMs := now()
+        var out: Json[] = []
+        if host != "" {
+            stRes := fetchIndexStats(creds, http, host)
+            if stRes.flag("ok") {
+                for s in statsSeries(stRes.get("body"), nowMs) { out.push(s) }
+            }
+        }
+        if projectId != "" && idx.get("fields").text("deploymentType") != "pod" {
+            samples := scrapeProject(creds, http, projectId)
+            for s in prometheusSeries(samples, name, nowMs) { out.push(s) }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        if !hasAdmin || projectId == "" {
+            return ClientReply.Err("Pod quotas need a service account and the project ID on this account.", 0)
+        }
+        pRes := adminRequest(creds, tokenCache, http, "GET", "/admin/projects/" + pathEncode(projectId), Json {}, jsonValue(null))
+        if !pRes.flag("ok") {
+            st := pRes.num("status")
+            if st == 401 || st == 403 || st == 404 {
+                return ClientReply.Err("Pinecone refused the project lookup: " + pRes.text("error"), st)
+            }
+            return ClientReply.Err(pRes.text("error"), st)
+        }
+        proj := pRes.get("body")
+        maxPods := proj.num("max_pods")
+        if maxPods <= 0 { return ClientReply.Ok(jsonValue([])) }
+        idxRes := fetchIndexes()
+        if !idxRes.flag("ok") { return ClientReply.Err(idxRes.text("error"), idxRes.num("status")) }
+        var used = 0
+        for idx in idxRes.rows("items") {
+            dep := idx.get("deployment")
+            if dep.kind() == "object" && dep.text("deployment_type") == "pod" {
+                reps := dep.get("replicas").kind() == "number" ? dep.num("replicas") : 1
+                sh := dep.get("shards").kind() == "number" ? dep.num("shards") : 1
+                used = used + reps * sh
+            }
+        }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                id: "pods/" + proj.text("id"),
+                service: "Pod-based indexes",
+                name: "Pods in project " + proj.text("name"),
+                limit: maxPods,
+                used,
+                unit: "pods",
+                adjustable: true
+            }
+        ]))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : Json {}
+        vals := decodePromptArgs(rawCmdArgs)
+        id := externalOf(resourceId)
+
+        if typeId == "index" && command == "createBackup" {
+            res := createBackupImpl(id, vals)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if typeId == "index" && command == "createCollection" {
+            name := trimField(vals, "name")
+            nameErr := checkName(name, "Collection")
+            if nameErr != "" { return ClientReply.Err(nameErr, 0) }
+            res := controlRequest(creds, http, "POST", "/collections", Json {}, Json { name, source: id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if typeId == "backup" && command == "restoreBackup" {
+            name := trimField(vals, "name")
+            nameErr := checkName(name, "Index")
+            if nameErr != "" { return ClientReply.Err(nameErr, 0) }
+            prot := trimField(vals, "deletionProtection")
+            if prot == "" { prot = "disabled" }
+            res := controlRequest(creds, http, "POST", "/backups/" + pathEncode(id) + "/create-index", Json {}, Json {
+                name,
+                deletion_protection: prot
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateIndexes()
+            return ClientReply.Ok(res.get("body"))
+        }
+        return ClientReply.Err("Pinecone plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        options := args.length > 4 ? args[4] : Json {}
+        return ClientReply.Ok(jsonValue(runChatEvents(typeId, resourceId, accountId, messages, options)))
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchQuotas: fetchQuotasFn,
+        capabilities
+    }
+}

@@ -1,0 +1,261 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, startsWith, endsWith, contains, len, substring } from "std/str"
+import { max, min } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { jsonCall } from "./transport"
+import { makeAwsError } from "./errors"
+
+const LOOKBACK_MS = 86400000
+const DEFAULT_TAIL = 200
+const MAX_TAIL = 1000
+const MAX_STREAM_CHOICES = 20
+const ALL_STREAMS = "all streams"
+const EKS_ALL = "all components"
+
+const AWS_LOG_TYPE_LIST = [
+    "cloudwatch-log-group",
+    "lambda-function",
+    "apprunner-service",
+    "codebuild-project",
+    "eks-cluster"
+]
+
+export func isAwsLogType(typeId: string) bool {
+    return includes(AWS_LOG_TYPE_LIST, typeId)
+}
+
+func eksStreamPrefix(component: string) string {
+    if component == "api" { return "kube-apiserver-" }
+    if component == "audit" { return "kube-apiserver-audit-" }
+    if component == "authenticator" { return "authenticator-" }
+    if component == "controllerManager" { return "kube-controller-manager-" }
+    if component == "scheduler" { return "kube-scheduler-" }
+    return ""
+}
+
+func stripTrailingNewline(msg: string) string {
+    if endsWith(msg, "\r\n") {
+        return substring(msg, 0, len(msg) - 2)
+    }
+    if endsWith(msg, "\n") {
+        return substring(msg, 0, len(msg) - 1)
+    }
+    return msg
+}
+
+// Format a CloudWatch Logs event as: `2026-10-03T12:00:00.000Z [stream] message`
+export func formatLogEvent(ev: Json) string {
+    tVal := ev.get("timestamp")
+    timeStr := tVal.kind() == "number" ? isoFromMillis(tVal.asNum()) : ""
+    streamName := ev.text("logStreamName")
+    streamPart := streamName != "" ? " [" + streamName + "]" : ""
+    message := stripTrailingNewline(ev.text("message"))
+    return timeStr + streamPart + " " + message
+}
+
+func recentStreams(creds: Json, http: HttpHostServices, logGroupName: string) string[] {
+    res := jsonCall(creds, http, "logs", "Logs_20140328.DescribeLogStreams", Json {
+        logGroupName,
+        orderBy: "LastEventTime",
+        descending: true,
+        limit: MAX_STREAM_CHOICES
+    })
+    if !res.flag("ok") { return [] }
+    var out: string[] = []
+    for s in res.get("data").rows("logStreams") {
+        name := s.text("logStreamName")
+        if name != "" { out.push(name) }
+    }
+    return out
+}
+
+func resolveLogTarget(creds: Json, http: HttpHostServices, resource: Json, typeId: string, params: Json) Json {
+    fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+    extId := resource.text("externalId")
+    requested := params.kind() == "object" ? params.text("container") : ""
+
+    if typeId == "cloudwatch-log-group" {
+        logGroupName := fields.text("logGroupName") != "" ? fields.text("logGroupName") : extId
+        if logGroupName == "" {
+            return makeAwsError(0, "", "Log group is missing a name")
+        }
+        streams := recentStreams(creds, http, logGroupName)
+        var containers: string[] = [ALL_STREAMS]
+        for s in streams { containers.push(s) }
+        active := requested != "" && includes(containers, requested) ? requested : ALL_STREAMS
+        var target = Json {
+            logGroupName,
+            missingHint: "Log group " + logGroupName + " no longer exists."
+        }
+        if active != ALL_STREAMS {
+            target = target.set("logStreamNames", jsonValue([active]))
+        }
+        return Json {
+            ok: true,
+            containers: jsonValue(containers),
+            active,
+            target
+        }
+    }
+
+    if typeId == "lambda-function" {
+        fnName := fields.text("name") != "" ? fields.text("name") : extId
+        logGroupName := fields.text("logGroup") != "" ? fields.text("logGroup") : "/aws/lambda/" + fnName
+        return Json {
+            ok: true,
+            containers: ["function"],
+            active: "function",
+            target: Json {
+                logGroupName,
+                missingHint: "No logs yet: " + logGroupName + " is created the first time the function writes a log line."
+            }
+        }
+    }
+
+    if typeId == "apprunner-service" {
+        svcName := fields.text("serviceName") != "" ? fields.text("serviceName") : extId
+        serviceId := fields.text("serviceId")
+        if svcName == "" || serviceId == "" {
+            return makeAwsError(0, "", "App Runner service is missing its name or id")
+        }
+        active := requested == "service" ? "service" : "application"
+        logGroupName := "/aws/apprunner/" + svcName + "/" + serviceId + "/" + active
+        return Json {
+            ok: true,
+            containers: ["application", "service"],
+            active,
+            target: Json {
+                logGroupName,
+                missingHint: "No " + active + " logs yet: " + logGroupName + " does not exist."
+            }
+        }
+    }
+
+    if typeId == "codebuild-project" {
+        projName := fields.text("name") != "" ? fields.text("name") : extId
+        logGroupName := fields.text("_logGroupName") != "" ? fields.text("_logGroupName") : "/aws/codebuild/" + projName
+        prefix := fields.text("_logStreamPrefix")
+        var target = Json {
+            logGroupName,
+            missingHint: "No build logs in " + logGroupName + ". CloudWatch logging may be disabled for this project, or it has not built yet."
+        }
+        if prefix != "" {
+            target = target.set("logStreamNamePrefix", jsonValue(prefix))
+        }
+        return Json {
+            ok: true,
+            containers: ["builds"],
+            active: "builds",
+            target
+        }
+    }
+
+    if typeId == "eks-cluster" {
+        clusterName := fields.text("name") != "" ? fields.text("name") : extId
+        logGroupName := "/aws/eks/" + clusterName + "/cluster"
+        containers := [EKS_ALL, "api", "audit", "authenticator", "controllerManager", "scheduler"]
+        active := requested != "" && includes(containers, requested) ? requested : EKS_ALL
+        prefix := active == EKS_ALL ? "" : eksStreamPrefix(active)
+        var target = Json {
+            logGroupName,
+            missingHint: "Control plane logging is off for this cluster. Turn on the log types you need in the EKS console (Observability, Control plane logging) and they arrive in a few minutes."
+        }
+        if prefix != "" {
+            target = target.set("logStreamNamePrefix", jsonValue(prefix))
+        }
+        if active == "api" {
+            target = target.set("excludeStreamPrefix", jsonValue(eksStreamPrefix("audit")))
+        }
+        return Json {
+            ok: true,
+            containers: jsonValue(containers),
+            active,
+            target
+        }
+    }
+
+    return makeAwsError(0, "", "AWS plugin: getLogs is not supported for " + typeId)
+}
+
+// Fetch the most recent tailLines events for a resource's log group.
+export func getAwsLogs(
+    creds: Json,
+    http: HttpHostServices,
+    resource: Json,
+    typeId: string,
+    params: Json
+) Json {
+    resolved := resolveLogTarget(creds, http, resource, typeId, params)
+    if !resolved.flag("ok") { return resolved }
+
+    containers := resolved.get("containers")
+    active := resolved.text("active")
+    target := resolved.get("target")
+
+    rawTail := params.kind() == "object" && params.get("tailLines").kind() == "number" ?
+        params.num("tailLines") :
+        DEFAULT_TAIL
+    tail := max(1, min(rawTail, MAX_TAIL))
+    nowMs := now()
+
+    var body = Json {
+        logGroupName: target.text("logGroupName"),
+        startTime: nowMs - LOOKBACK_MS,
+        endTime: nowMs,
+        startFromHead: false,
+        limit: tail
+    }
+    if target.text("logStreamNamePrefix") != "" {
+        body = body.set("logStreamNamePrefix", jsonValue(target.text("logStreamNamePrefix")))
+    }
+    streamNames := target.rows("logStreamNames")
+    if streamNames.length > 0 {
+        body = body.set("logStreamNames", jsonValue(streamNames))
+    }
+
+    res := jsonCall(creds, http, "logs", "Logs_20140328.FilterLogEvents", body)
+    if !res.flag("ok") {
+        if res.text("code") == "ResourceNotFoundException" ||
+            contains(res.text("error"), "ResourceNotFoundException") {
+            return Json {
+                ok: true,
+                result: Json {
+                    text: target.text("missingHint"),
+                    containers,
+                    activeContainer: active
+                }
+            }
+        }
+        return res
+    }
+
+    events := res.get("data").rows("events")
+    exclude := target.text("excludeStreamPrefix")
+    var kept: Json[] = []
+    for ev in events {
+        if exclude != "" && startsWith(ev.text("logStreamName"), exclude) {
+            continue
+        }
+        kept.push(ev)
+    }
+
+    // Newest first from API; flip to oldest first.
+    var lines: string[] = []
+    var i = kept.length - 1
+    for i >= 0 {
+        lines.push(formatLogEvent(kept[i]))
+        i = i - 1
+    }
+
+    text := lines.length > 0 ? join(lines, "\n") : "No log events in the last 24 hours."
+    return Json {
+        ok: true,
+        result: Json {
+            text,
+            containers,
+            activeContainer: active
+        }
+    }
+}

@@ -1,0 +1,84 @@
+import { jsonValue, readJson } from "std/json"
+import { orgRequest } from "../../organization"
+import { trim } from "std/str"
+import { textOr } from "../../records"
+
+// Buttons beside a field that make its value, such as "Create a new network".
+// `target` names the account and the resource type, `values` is the form so far.
+export func FieldActions(owner: string, org: string, token: string, target: string, raw: string, values: string, locked: bool, done: (result: string) => void) {
+    var held = ""
+    var open = ""
+    var answers = Json {}
+    var busy = false
+    var problem = ""
+    if held != owner { held = owner; open = ""; answers = Json {}; busy = false; problem = "" }
+    field := readJson(raw)
+    actions := field.rows("actions")
+    run := (action: Json, given: Json) => {
+        if busy || locked { return }
+        busy = true
+        problem = ""
+        mine := owner
+        about := readJson(target)
+        var body = Json { accountId: about.get("accountId"), pluginId: about.get("pluginId"), resourceTypeId: about.get("resourceTypeId"), fieldKey: field.get("key"), actionId: action.get("id"), fields: readJson(values) }
+        if given.keys().length > 0 { body = body.set("actionFields", given) }
+        if about.text("parentResourceId") != "" { body = body.set("parentResourceId", about.get("parentResourceId")) }
+        spawn (() => {
+            answer := orgRequest(org, token, "POST", "/resources/field-action", body.encode())
+            if held != mine { return }
+            busy = false
+            problem = readJson(answer).text("error")
+            if problem != "" { return }
+            open = ""
+            answers = Json {}
+            done(answer)
+        })()
+    }
+    if org == "" || actions.length == 0 { return <div class="hidden" /> }
+    style := "self-start px-3 py-1.5 rounded-md text-xs font-medium border border-border-strong bg-surface-overlay/50 hover:border-accent text-on-surface-tertiary disabled:opacity-50"
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-2">
+                {actions.map((action) => (
+                    <button class={style} title={action.text("description")} disabled={locked || busy} ariaExpanded={open == action.text("id")} onClick={() => {
+                        if action.rows("formFields").length == 0 { run(action, Json {}); return }
+                        var first = Json {}
+                        for one in action.rows("formFields") { first = first.set(one.text("key"), one.text("defaultValue")) }
+                        answers = first
+                        open = open == action.text("id") ? "" : action.text("id")
+                    }}>{busy ? "Working…" : action.text("label")}</button>
+                ))}
+            </div>
+            {actions.map((action) => (
+                open != "" && open == action.text("id") ? (
+                    <div role="group" ariaLabel={action.text("label")} class="rounded-lg border border-border-strong bg-surface-overlay/30 p-3 flex flex-col gap-3">
+                        {action.rows("formFields").map((one) => (
+                            <div class="flex flex-col gap-1">
+                                <span class="text-xs text-on-surface-tertiary">{one.text("label") + (one.flag("required") ? " *" : "")}</span>
+                                {one.rows("options").length > 0 ? (
+                                    <select ariaLabel={one.text("label")} disabled={busy} value={answers.text(one.text("key"))} class="w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface" onChange={(v: string) => { answers = answers.set(one.text("key"), jsonValue(v)) }}>
+                                        {one.rows("options").map((option) => (<option value={option.text("id")}>{option.text("label")}</option>))}
+                                    </select>
+                                ) : (
+                                    <input type={one.text("kind") == "password" ? "password" : one.text("kind") == "number" ? "number" : "text"} ariaLabel={one.text("label")} disabled={busy} placeholder={textOr(one.text("placeholder"), one.text("label"))} value={answers.text(one.text("key"))}
+                                        class="w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface" onInput={(v: string) => { answers = answers.set(one.text("key"), jsonValue(v)) }} />
+                                )}
+                                {one.text("description") != "" ? <span class="text-xs text-on-surface-faint whitespace-normal">{one.text("description")}</span> : null}
+                            </div>
+                        ))}
+                        <div class="flex justify-end gap-2">
+                            <button class="px-3 py-1.5 text-xs text-on-surface-muted" disabled={busy} onClick={() => { open = "" }}>Cancel</button>
+                            <button class="px-3 py-1.5 rounded-md text-xs font-medium bg-accent text-on-accent disabled:opacity-50" disabled={busy || missing(action.rows("formFields"), answers)} onClick={() => { run(action, answers) }}>{busy ? "Working…" : textOr(action.text("submitLabel"), "Create")}</button>
+                        </div>
+                    </div>
+                ) : null
+            ))}
+            {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+        </div>
+    )
+}
+
+func missing(fields: Json[], answers: Json) bool {
+    for one in fields { if one.flag("required") && trim(answers.text(one.text("key"))) == "" { return true } }
+    return false
+}

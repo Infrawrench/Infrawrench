@@ -1,0 +1,197 @@
+import { ProbeHistory, ProbeSpark } from "./Probe"
+import { jsonField, jsonSubArray, jsonSet, jsonFieldKind } from "std/json"
+import { loadMonitors, loadHistory, loadSuggestions, monitorTarget, watchTarget, updateMonitor } from "./model"
+import { PingInstructions, PingHistory, monitorButton } from "./Instructions"
+
+func LoadError(message: string, retry: () => void) {
+    return (
+        <div class="flex gap-1 text-sm text-danger" role="alert">
+            <span class="whitespace-normal">{message}</span>
+            <button class="underline" onClick={retry}>Retry</button>
+        </div>
+    )
+}
+
+export func ResourceWatch(org: string, token: string, scope: string, view: string, write: bool, modal: (kind: string, data: string) => void, open: (dest: string, title: string) => void) {
+    var current = ""
+    var list = ""
+    var suggestion = ""
+    var issue = ""
+    if current != scope {
+        current = scope
+        issue = ""
+        list = ""
+        suggestion = ""
+        spawn (() => {
+            rid := jsonField(view,"resourceId")
+            data := loadMonitors(false,org,token,rid)
+            if current != scope { return }
+            if jsonField(data,"error") != "" { issue = jsonField(data,"error"); return }
+            options := loadSuggestions(false,org,token,rid)
+            if current != scope { return }
+            if jsonField(options,"error") != "" { issue = jsonField(options,"error"); return }
+            list = data
+            jobs := jsonSubArray(options,"options")
+            if jobs.length > 0 { suggestion = jobs[0] }
+        })()
+    }
+    rows := jsonSubArray(list,"rows")
+    return (
+        <div class="p-4 flex flex-col gap-4">
+            {issue != "" ? (<LoadError message={issue} retry={() => { current = "" }} />) : null}
+            {list == "" && issue == "" ? (<span class="text-sm text-on-surface-faint">Loading heartbeats…</span>) : null}
+            {suggestion != "" ? (<span class="text-xs text-on-surface-secondary">{"Schedule: " + jsonField(suggestion,"schedule")}</span>) : null}
+            {list != "" && rows.length == 0 ? (<span class="text-sm text-on-surface-faint">No heartbeat watches this job.</span>) : null}
+            {rows.map((row) => (
+                <div class="flex flex-col gap-3 rounded-xl border border-border bg-surface-raised px-4 py-3">
+                    <div class="flex items-center gap-2">
+                        <span class="text-sm font-medium text-on-surface">{jsonField(row,"name")}</span>
+                        <span class="text-xs text-on-surface-secondary">{jsonField(row,"status")}</span>
+                    </div>
+                    <span class="text-xs text-on-surface-secondary">{jsonField(row,"watch")}</span>
+                    <PingInstructions data={jsonField(row,"instructions")} write={false} busy={false} replace={() => {}} />
+                </div>
+            ))}
+            <div class="flex gap-2">
+                {write && suggestion != "" ? (
+                    <button class="px-3 py-1.5 rounded-lg text-sm bg-accent hover:bg-accent-hover text-on-accent" onClick={() => { modal("heartbeat",watchTarget(view,suggestion)) }}>Watch with a heartbeat</button>
+                ) : null}
+                <button class="px-3 py-1.5 rounded-lg text-sm border border-border text-on-surface hover:border-border-strong" onClick={() => { open("/heartbeats","Heartbeats") }}>All heartbeats</button>
+            </div>
+        </div>
+    )
+}
+
+func MonitorRow(probes: bool, spark: string, row: string, expanded: bool, history: string, busy: bool, write: bool, declare: bool, act: (action: string) => void) {
+    down := jsonField(row,"down") == "true"
+    enabled := jsonField(row,"enabled") == "true"
+    status := jsonField(row,"status")
+    tone := down || (probes && status != "") ? "text-danger" : jsonField(row,"up") == "true" ? "text-success" : "text-on-surface-faint"
+    return (
+        <div class="flex flex-col rounded-xl border border-border bg-surface-raised px-4 py-3">
+            <div class="flex items-center gap-3">
+                <button class="flex flex-col items-start flex-1 min-w-0 text-left" ariaExpanded={expanded} onClick={() => { act("expand") }}>
+                    <div class="flex items-center gap-2 max-w-full">
+                        {down ? (<icon name="triangle-alert" class="size-3.5 text-danger" />) : null}
+                        <span class="text-sm font-medium text-on-surface truncate">{jsonField(row,"name")}</span>
+                        {status != "" ? (<span class={"text-xs truncate " + tone}>{status}</span>) : null}
+                        {probes && !enabled ? (<span class="text-xs text-on-surface-faint">disabled</span>) : null}
+                    </div>
+                    <span class="text-xs text-on-surface-secondary truncate max-w-full">{jsonField(row,"headline")}</span>
+                </button>
+                {probes && !expanded && jsonField(spark,"svg") != "" ? (<ProbeSpark name={jsonField(row,"name")} spark={spark} />) : null}
+                {down && declare ? (<button disabled={busy} class={monitorButton(true)} onClick={() => { act("declare") }}>Declare incident</button>) : null}
+                {write ? (
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <button disabled={busy} class={monitorButton(false)} onClick={() => { act(enabled ? "pause" : "resume") }}>{enabled ? (probes ? "Disable" : "Pause") : (probes ? "Enable" : "Resume")}</button>
+                        <button disabled={busy} class={monitorButton(false)} onClick={() => { act("edit") }}>Edit</button>
+                        <button disabled={busy} class={monitorButton(true)} onClick={() => { act("delete") }}>Delete</button>
+                    </div>
+                ) : null}
+            </div>
+            {expanded ? (
+                <div class="mt-3 flex flex-col gap-4 border-t border-border pt-3">
+                    {probes ? (<ProbeHistory history={history} />) : (
+                        <div class="flex flex-col gap-4">
+                            <PingInstructions data={jsonField(row,"instructions")} write={write} busy={busy} replace={() => { act("rotate") }} />
+                            <PingHistory history={history} retry={() => { act("retry") }} />
+                        </div>
+                    )}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func MonitorsPanel(probes: bool, org: string, token: string, workspace: number, revision: number, write: bool, declare: bool, modal: (kind: string, data: string) => void) {
+    var scope = ""
+    var loaded = -1
+    var busy = false
+    var issue = ""
+    var list = ""
+    var expanded = ""
+    var history = ""
+    var ticket = 0
+    var sparks = "{}"
+    kind := probes ? "probe" : "heartbeat"
+    context := kind + "/" + workspace + "/" + org
+    if scope != context {
+        scope = context
+        list = ""
+        expanded = ""
+        history = ""
+        loaded = -1
+        sparks = "{}"
+        ticket = ticket + 1
+    }
+    if org == "" || token == "" { return <div class="flex-1 p-6 text-sm text-on-surface-faint">{probes ? "Synthetic probes require cloud mode: sign in to sync." : "Heartbeats require cloud mode: sign in to sync."}</div> }
+    if revision != loaded {
+        loaded = revision
+        busy = true
+        issue = ""
+        spawn (() => {
+            response := loadMonitors(probes,org,token,"")
+            if scope != context || revision != loaded { return }
+            busy = false
+            issue = jsonField(response,"error")
+            if issue == "" { list = response }
+        })()
+    }
+    rows := jsonSubArray(list,"rows")
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col items-center">
+            <div class="w-full max-w-[896px] p-6 flex flex-col gap-2">
+                <div class="flex items-center justify-between">
+                    <div class="flex-1 min-w-0 flex flex-col">
+                        <h2 class="text-base font-semibold text-on-surface">{probes ? "Synthetic probes" : "Heartbeats"}</h2>
+                        {probes ? (<span class="text-xs text-on-surface-faint whitespace-normal">Uptime and latency checks from outside your infrastructure, as your users see it. Alerts fire after consecutive failures.</span>) : null}
+                    </div>
+                    {write ? (
+                        <button class="px-3 py-1.5 rounded-lg text-sm bg-accent hover:bg-accent-hover text-on-accent" disabled={busy}
+                            onClick={() => { modal(kind,monitorTarget("new","")) }}>{probes ? "New probe" : "New heartbeat"}</button>
+                    ) : null}
+                </div>
+                {issue != "" ? (<LoadError message={issue} retry={() => { loaded = -1 }} />) : null}
+                {list == "" && issue == "" ? (<span role="status" class="text-sm text-on-surface-faint">{probes ? "Loading probes…" : "Loading heartbeats…"}</span>) : null}
+                {list != "" && rows.length == 0 ? (<span class="text-sm text-on-surface-faint">{probes ? "No probes yet. Create one to watch an endpoint; the editor suggests URLs from your resources." : "No heartbeats yet."}</span>) : null}
+                {rows.map((row) => (
+                    <MonitorRow probes={probes} spark={jsonField(sparks,jsonField(row,"id"))} row={row} expanded={jsonField(row,"id") == expanded} history={history} busy={busy} write={write} declare={declare}
+                        act={(action: string) => {
+                            id := jsonField(row,"id")
+                            if action == "expand" || action == "retry" {
+                                ticket = ticket + 1
+                                generation := ticket
+                                history = ""
+                                expanded = action == "expand" && expanded == id ? "" : id
+                                if expanded == "" { return }
+                                spawn (() => {
+                                    pings := loadHistory(probes,org,token,id)
+                                    if ticket == generation && scope == context && expanded == id {
+                                        history = pings
+                                        if probes && jsonFieldKind(pings,"spark") == "object" { sparks = jsonSet(sparks,id,jsonField(pings,"spark")) }
+                                    }
+                                })()
+                                return
+                            }
+                            if busy { return }
+                            if action == "declare" && declare { modal("declare-incident",jsonField(row,"incident")); return }
+                            if !write { return }
+                            if action == "pause" || action == "resume" {
+                                busy = true
+                                issue = ""
+                                spawn (() => {
+                                    result := updateMonitor(probes,org,token,action,id,"")
+                                    if scope != context || loaded != revision { return }
+                                    busy = false
+                                    issue = jsonField(result,"error")
+                                    if issue == "" { loaded = -1 }
+                                })()
+                                return
+                            }
+                            modal(kind,monitorTarget(action,row))
+                        }} />
+                ))}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,44 @@
+import { jsonField, jsonQuote } from "std/json"
+import { orgRequest } from "../organization"
+import { resourceIdentity } from "../resources/actions"
+
+export func RevokePrincipal(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var issue = ""
+    var busy = false
+    if current != instance {
+        current = instance
+        issue = ""
+        busy = false
+    }
+    action := jsonField(target,"revokeActionId")
+    return (
+        <div role="dialog" ariaLabel="Revoke access" ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish(false) } }} />
+            <div class="flex flex-col gap-4 p-5 w-[448px] max-w-90/100 rounded-2xl bg-surface border border-border shadow-xl">
+                <h2 class="text-sm font-semibold">{"Revoke " + jsonField(target,"displayName") + "?"}</h2>
+                <p class="text-sm text-on-surface-secondary whitespace-normal">{"This runs the provider's revoke action, and anything using this principal stops working."}</p>
+                {issue != "" ? (<p class="text-sm text-danger whitespace-normal" role="alert">{issue}</p>) : null}
+                <div class="flex justify-end gap-2">
+                    <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface" disabled={busy} onClick={() => { finish(false) }}>Cancel</button>
+                    <button class="rounded-lg px-3 py-1.5 text-sm text-white bg-red-600 disabled:opacity-50" disabled={busy || action == ""}
+                        onClick={() => {
+                            if busy || action == "" { return }
+                            payload := "{" + resourceIdentity("",target) + ",\"actionId\":" + jsonQuote(action) + "}"
+                            busy = true
+                            issue = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                reply := orgRequest(org,token,"POST","/resources/invoke-action",payload)
+                                if current != instance { return }
+                                busy = false
+                                changeBusy(false)
+                                issue = jsonField(reply,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{busy ? "Revoking…" : "Revoke"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

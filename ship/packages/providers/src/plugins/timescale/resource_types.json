@@ -1,0 +1,1034 @@
+[
+  {
+    "id": "ts-project",
+    "description": "A Tiger Cloud project: the services, VPCs, exporters and IP allow lists a client credential can see",
+    "iconKey": "folder",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planType",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ts-service",
+    "description": "A Tiger Cloud database service: PostgreSQL, optionally with TimescaleDB, with HA replicas, read replicas, a connection pooler and tiered storage",
+    "parentTypeId": "ts-project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "ts-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "ts-vpc",
+        "matchTemplate": "{projectId}/{vpcId}",
+        "label": "attached to"
+      },
+      {
+        "fieldKey": "forkedFrom",
+        "targetTypeId": "ts-service",
+        "matchTemplate": "{projectId}/{forkedFrom}",
+        "label": "forked from"
+      },
+      {
+        "fieldKey": "metricExporterId",
+        "targetTypeId": "ts-exporter",
+        "matchTemplate": "{projectId}/{metricExporterId}",
+        "label": "metrics to"
+      },
+      {
+        "fieldKey": "logExporterId",
+        "targetTypeId": "ts-exporter",
+        "matchTemplate": "{projectId}/{logExporterId}",
+        "label": "logs to"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "credentialSetupAction": {
+          "label": "Set tsdbadmin password",
+          "command": "set-password",
+          "title": "Set the tsdbadmin password",
+          "description": "Tiger Cloud does not return a service's password once it has been created. Set a new one here and Infrawrench keeps it, so the PostgreSQL tab and the connection string outputs work. Leave the field blank to generate a strong password. Clients using the old password stop connecting.",
+          "submitLabel": "Set password",
+          "fields": [
+            {
+              "key": "password",
+              "label": "New password (optional)",
+              "kind": "password",
+              "required": false,
+              "placeholder": "Leave blank to generate one"
+            }
+          ]
+        },
+        "unreachableWhen": {
+          "fieldsEmpty": ["host"],
+          "title": "This service has no endpoint yet.",
+          "suggestions": [
+            "Wait for the service to finish provisioning, or resume it if it is paused."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "database-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for tsdbadmin on the tsdb database",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      },
+      {
+        "id": "pg-env",
+        "displayName": "libpq environment",
+        "description": "PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD",
+        "entries": [
+          {
+            "envKey": "PGHOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "PGPORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "PGDATABASE",
+            "outputKey": "database"
+          },
+          {
+            "envKey": "PGUSER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "PGPASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "status",
+      "runningValues": ["READY", "CONFIGURING", "UNSTABLE"],
+      "stoppedValues": ["PAUSED", "PAUSING"]
+    },
+    "backupPolicy": {
+      "protectedBy": ["ts-backup"],
+      "automatedBackupFieldKey": "automatedBackups",
+      "retentionDaysFieldKey": "backupRetentionDays"
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "grid": "auto",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "postureChecks": [
+      {
+        "id": "timescale-prod-without-ha",
+        "title": "Production service without an HA replica",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "environment",
+            "when": "equals",
+            "value": "PROD"
+          },
+          {
+            "fieldKey": "haReplicas",
+            "when": "equals",
+            "value": "0"
+          }
+        ],
+        "reason": "A PROD service with no HA replica is down for the length of every maintenance restart and every node failure. One HA replica turns those into a switchover of a few seconds."
+      }
+    ],
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "computeSize",
+        "label": "Compute",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["500/2", "1000/4", "2000/8", "4000/16", "8000/32", "16000/64", "32000/128"],
+        "description": "CPU millicores / memory GB. Changing it resizes the service, which restarts it (a few seconds of downtime, none with an HA replica)."
+      },
+      {
+        "key": "cpuMillis",
+        "label": "CPU (millicores)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["DEV", "PROD"],
+        "description": "PROD services get new TimescaleDB versions three weeks after DEV ones and are flagged when they run without an HA replica."
+      },
+      {
+        "key": "haReplicas",
+        "label": "HA Replicas",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["0", "1", "2"],
+        "description": "0 for none, 1 for high availability, 2 for highest availability."
+      },
+      {
+        "key": "syncReplicas",
+        "label": "Synchronous Replicas",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["0", "1"],
+        "description": "1 makes one of two HA replicas synchronous (high data integrity). Needs HA replicas set to 2."
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolerEnabled",
+        "label": "Connection Pooler",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dataTiering",
+        "label": "Tiered Storage",
+        "kind": "boolean",
+        "required": false,
+        "description": "Moves older chunks to low-cost object storage. Can be turned on here; turning it off needs Tiger Data support."
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "How many days of backups to keep. Shortening it deletes older backups."
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolerHost",
+        "label": "Pooler Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolerPort",
+        "label": "Pooler Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcHost",
+        "label": "VPC Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "forkedFrom",
+        "label": "Forked From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metricExporterId",
+        "label": "Metric Exporter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logExporterId",
+        "label": "Log Exporter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryUsedMb",
+        "label": "Memory Used (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageUsedMb",
+        "label": "Storage Used (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuUsedMillis",
+        "label": "CPU Used (millicores)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readReplicaSets",
+        "label": "Read Replica Sets",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "automatedBackups",
+        "label": "Automated Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true,
+        "description": "The tsdbadmin password Infrawrench holds for this service"
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "postgresql:// URI for tsdbadmin on the direct endpoint, sslmode=require"
+      },
+      {
+        "key": "poolerConnectionString",
+        "label": "Pooled Connection String",
+        "sensitive": true,
+        "description": "The same URI through the connection pooler, when it is enabled"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ts-read-replica",
+    "description": "A set of read-only nodes that follow a service, with their own endpoint and optional pooler",
+    "parentTypeId": "ts-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "ts-service",
+        "matchTemplate": "{projectId}/{serviceId}",
+        "label": "replicates"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "carbon": {
+      "regionFieldKey": "region",
+      "grid": "auto",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      },
+      "countFieldKey": "nodes"
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "displayName": "Read Replica Set",
+    "pluralDisplayName": "Read Replica Sets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Primary Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "computeSize",
+        "label": "Compute",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["500/2", "1000/4", "2000/8", "4000/16", "8000/32", "16000/64", "32000/128"],
+        "description": "CPU millicores / memory GB per node."
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["DEV", "PROD"]
+      },
+      {
+        "key": "poolerEnabled",
+        "label": "Connection Pooler",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolerHost",
+        "label": "Pooler Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Read-only URI using the primary service's tsdbadmin password"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ts-vpc",
+    "description": "A Tiger Cloud VPC that services attach to and that peers with your AWS VPCs",
+    "parentTypeId": "ts-project",
+    "showInSidebar": true,
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ts-vpc-peering",
+    "description": "A peering connection between a Tiger Cloud VPC and a VPC in your AWS account",
+    "parentTypeId": "ts-vpc",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "ts-vpc",
+        "matchTemplate": "{projectId}/{vpcId}",
+        "label": "peers"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "VPC Peering",
+    "pluralDisplayName": "VPC Peerings",
+    "fields": [
+      {
+        "key": "peerAccountId",
+        "label": "Peer AWS Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "peerVpcId",
+        "label": "Peer VPC",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "peerRegion",
+        "label": "Peer Region",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "Tiger VPC",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "provisionedId",
+        "label": "Peering Connection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ts-exporter",
+    "description": "Sends service metrics or logs to Datadog, CloudWatch, Azure Monitor or a Prometheus scrape endpoint (preview API)",
+    "parentTypeId": "ts-project",
+    "showInSidebar": true,
+    "iconKey": "chart",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedServices",
+          "when": "empty"
+        }
+      ],
+      "reason": "No service sends data through this exporter."
+    },
+    "displayName": "Exporter",
+    "pluralDisplayName": "Exporters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "exporterType",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "includePgMetrics",
+        "label": "Include PostgreSQL Metrics",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "datadogSite",
+        "label": "Datadog Site",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logGroup",
+        "label": "Log Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logStream",
+        "label": "Log Stream",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsRegion",
+        "label": "AWS Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "CloudWatch Namespace",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "awsAuth",
+        "label": "AWS Authentication",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prometheusUser",
+        "label": "Prometheus Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prometheusEndpoint",
+        "label": "Scrape Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachedServices",
+        "label": "Attached Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "prometheusEndpoint",
+        "label": "Prometheus Scrape Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ts-allow-list",
+    "description": "The public IP ranges allowed to reach the services it is attached to (preview API)",
+    "parentTypeId": "ts-project",
+    "showInSidebar": true,
+    "iconKey": "shield",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "IP Allow List",
+    "pluralDisplayName": "IP Allow Lists",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "cidrBlocks",
+        "label": "CIDR Blocks",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated public ranges, each /17 or smaller, e.g. 203.0.113.0/24."
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ts-backup",
+    "description": "A full or incremental backup Tiger Cloud took automatically (preview API)",
+    "parentTypeId": "ts-service",
+    "iconKey": "backup",
+    "supportsDelete": false,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "sourceKey",
+      "sizeKey": "sizeBytes",
+      "sizeUnit": "bytes"
+    },
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "backupType",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "sourceKey",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationSeconds",
+        "label": "Duration (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Copies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,128 @@
+import { jsonField, jsonSet, jsonArrayItems, jsonSubArray, jsonStrings, jsonQuote } from "std/json"
+import { parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { indexed, hasChoice, toggleChoice } from "../services/form"
+import { secondary, inputClass } from "../migration/Common"
+import { sortedReport } from "./model"
+
+func everyRow(rows: string[], selection: string[]) bool {
+    for row in rows {
+        if !hasChoice(selection,jsonField(row,"id")) { return false }
+    }
+    return rows.length > 0
+}
+
+func changePageSelection(rows: string[], selection: string[], checked: bool) string {
+    var quoted: string[] = []
+    for item in selection { quoted.push(jsonQuote(item)) }
+    var page = "{}"
+    var result = "["
+    for row in rows {
+        id := jsonField(row,"id")
+        page = jsonSet(page,id,"true")
+        if checked && !hasChoice(quoted,id) { result = result + (result == "[" ? "" : ",") + jsonQuote(id) }
+    }
+    for id in selection {
+        if checked || jsonField(page,id) == "" { result = result + (result == "[" ? "" : ",") + jsonQuote(id) }
+    }
+    return result + "]"
+}
+
+func ReportRow(row: string, headers: string[], selection: string[], change: (next: string) => void, open: (path: string, title: string) => void) {
+    id := jsonField(row,"id")
+    name := jsonField(row,"name")
+    cells := jsonStrings(jsonField(row,"cells"))
+    return (
+        <div role="row" class="flex items-center shrink-0 border-t border-border hover:bg-surface-sunken/60">
+            <div role="cell" class="w-[38px] shrink-0 px-3 py-1.5">
+                <input id={"report-row-" + id} type="checkbox" ariaLabel={"Select " + name} checked={hasChoice(selection,id)}
+                    onChange={(checked: bool) => { change(toggleChoice(selection,id)) }} />
+            </div>
+            <div class="flex flex-1 min-w-0 items-center">
+                {indexed(headers).map((header) => (
+                    <div role="cell" percentWidth={parseNumber(jsonField(header.data,"share"))}
+                        class={"px-3 py-1.5 min-w-0 flex text-sm shrink-0 text-on-surface" + (jsonField(header.data,"cost") == "true" ? " justify-end tabular-nums" : "")}>
+                        {header.index == 0 && jsonField(header.data,"cost") != "true" ? (
+                            <button class="truncate text-left text-sm font-medium hover:underline" title={cells[header.index]}
+                                onClick={() => {
+                                    path := "/resource/" + encodeUrlComponent(jsonField(row,"accountId")) + "/" + encodeUrlComponent(id)
+                                    open(path + "?plugin=" + encodeUrlComponent(jsonField(row,"pluginId")) + "&type=" + encodeUrlComponent(jsonField(row,"resourceTypeId")),name)
+                                }}>{cells[header.index]}</button>
+                        ) : (<span class="truncate" title={cells[header.index]}>{cells[header.index]}</span>)}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func ReportHeader(column: string, view: string, configure: (config: string) => void) {
+    sort := jsonField(view,"sort")
+    id := jsonField(column,"id")
+    cost := jsonField(column,"cost") == "true"
+    active := jsonField(sort,"column") == id
+    asc := jsonField(sort,"direction") == "asc"
+    return (
+        <div role="columnheader" ariaSort={active ? (asc ? "ascending" : "descending") : "none"} percentWidth={parseNumber(jsonField(column,"share"))}
+            class={"flex shrink-0 px-3 py-2 min-w-0" + (cost ? " justify-end" : "")}>
+            <button class="text-sm font-medium text-on-surface-secondary hover:text-on-surface truncate"
+                onClick={() => { configure(sortedReport(view,id,cost)) }}>{jsonField(column,"label") + (active ? (asc ? " ▲" : " ▼") : "")}</button>
+        </div>
+    )
+}
+
+export func ReportTable(view: string, result: string, selection: string, running: bool,
+    configure: (config: string) => void, change: (next: string) => void, open: (path: string, title: string) => void) {
+    var width = 0
+    rows := jsonSubArray(result,"rows")
+    headers := jsonSubArray(result,"columns")
+    minWidth := parseNumber(jsonField(result,"minWidth")) + 38
+    selected := jsonArrayItems(selection)
+    if result == "" {
+        return (
+            <div class="rounded-xl border border-border p-6 text-sm text-on-surface-faint">{running ? "Running report…" : "Nothing to show yet."}</div>
+        )
+    }
+    return (
+        <div role="table" ariaBusy={running} id="report-table"
+            class={"w-full shrink-0 overflow-x-auto rounded-xl border border-border" + (running ? " opacity-60" : "")}
+            onResize={(w: number,h: number) => { if w > 0 && width != w { width = w } }}>
+            <div class="flex flex-col shrink-0" pixelWidth={width < minWidth ? minWidth : width}>
+                <div role="row" class="flex items-center shrink-0 bg-surface-sunken">
+                    <div class="w-[38px] shrink-0 px-3 py-2">
+                        <input id="report-select-page" type="checkbox" ariaLabel="Select every row on this page" checked={everyRow(rows,selected)}
+                            onChange={(checked: bool) => { change(changePageSelection(rows,jsonStrings(selection),checked)) }} />
+                    </div>
+                    <div class="flex flex-1 min-w-0 items-center">
+                        {headers.map((col) => (<ReportHeader column={col} view={view} configure={configure} />))}
+                    </div>
+                </div>
+                {rows.map((row) => (
+                    <ReportRow row={row} headers={headers} selection={selected} change={change} open={open} />
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func PageControls(view: string, result: string, offset: number, running: bool,
+    configure: (config: string) => void, go: (position: number) => void) {
+    total := parseNumber(jsonField(result,"total"))
+    config := jsonField(view,"config")
+    limit := parseNumber(jsonField(config,"pageSize"))
+    return (
+        <div class="mt-3 flex flex-wrap items-center gap-3 text-sm text-on-surface-secondary">
+            <span>{total == 0 ? "No matching resources" : jsonField(result,"range")}</span>
+            <button class={secondary()} disabled={offset == 0 || running} onClick={() => { go(offset > limit ? offset - limit : 0) }}>Previous</button>
+            <button class={secondary()} disabled={offset + limit >= total || running} onClick={() => { go(offset + limit) }}>Next</button>
+            <div class="flex-1" />
+            <div class="flex items-center gap-2">
+                <label htmlFor="report-size">Rows per page</label>
+                <select id="report-size" class={inputClass() + " w-[68px]"} ariaLabel="Rows per page" value={jsonField(config,"pageSize")}
+                    onChange={(v: string) => { configure(jsonSet(config,"pageSize",v)) }}>
+                    {jsonStrings(jsonField(view,"sizes")).map((size) => (<option value={size}>{size}</option>))}
+                </select>
+            </div>
+        </div>
+    )
+}

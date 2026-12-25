@@ -1,0 +1,44 @@
+import { includes } from "std/collections"
+
+export func algoliaAcls() string[] {
+    return [
+        "search",
+        "browse",
+        "addObject",
+        "deleteObject",
+        "deleteIndex",
+        "listIndexes",
+        "settings",
+        "editSettings",
+        "analytics",
+        "recommendation",
+        "usage",
+        "logs",
+        "seeUnretrievableAttributes",
+        "personalization",
+        "inference"
+    ]
+}
+
+export func algoliaAclLabel(acl: string) string {
+    if acl == "search" { return "Search the indices" }
+    if acl == "browse" { return "Browse every record" }
+    if acl == "addObject" { return "Add and update records" }
+    if acl == "deleteObject" { return "Delete records" }
+    if acl == "deleteIndex" { return "Delete and clear indices" }
+    if acl == "listIndexes" { return "List indices" }
+    if acl == "settings" { return "Read index settings" }
+    if acl == "editSettings" { return "Change index settings" }
+    if acl == "analytics" { return "Read analytics" }
+    if acl == "recommendation" { return "Recommend models" }
+    if acl == "usage" { return "Read usage" }
+    if acl == "logs" { return "Read API logs" }
+    if acl == "seeUnretrievableAttributes" { return "See unretrievable attributes" }
+    if acl == "personalization" { return "Personalization" }
+    if acl == "inference" { return "Inference" }
+    return ""
+}
+
+export func isValidAcl(value: string) bool {
+    return includes(algoliaAcls(), value)
+}

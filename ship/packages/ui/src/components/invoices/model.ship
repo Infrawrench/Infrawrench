@@ -1,0 +1,113 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonSet } from "std/json"
+import { systemLocale } from "std/intl"
+import { downloadData, downloadPdf } from "std/dialog"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { invoiceData } from "./data"
+import { setText } from "../services/form"
+
+export func invoiceRoute(id: string) string {
+    return id == "" ? "/invoices" : "/invoices?invoice=" + encodeUrlComponent(id)
+}
+
+export func invoicePath(base: string, id: string) string {
+    return id == "" ? base : base + "/" + encodeUrlComponent(id)
+}
+
+export func invoiceModel(kind: string, input: string) string {
+    return invoiceData(kind,input,systemLocale())
+}
+
+export func invoiceButton() string {
+    return "rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50"
+}
+
+export func invoiceField() string {
+    return "rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+export func invoiceLabel() string {
+    return "text-xs text-on-surface-faint"
+}
+
+export func modalData(action: string, item: string) string {
+    return setText(jsonSet("{}","item",item == "" ? "{}" : item),"action",action)
+}
+
+func lookup(org: string, token: string, path: string) string {
+    rows := orgRequest(org,token,"GET",path,"")
+    if jsonField(rows,"error") != "" { return "[]" }
+    values := jsonField(rows,"values")
+    return values == "" ? rows : values
+}
+
+// Permission to view invoices is independent of the optional scope pickers.
+export func invoiceList(org: string, token: string) string {
+    customers := orgRequest(org,token,"GET","/managed-accounts","")
+    if jsonField(customers,"error") != "" { return customers }
+    invoices := orgRequest(org,token,"GET","/invoices","")
+    if jsonField(invoices,"error") != "" { return invoices }
+    var data = jsonSet(jsonSet("{}","customers",customers),"invoices",invoices)
+    data = jsonSet(data,"centres",lookup(org,token,"/cost-centres"))
+    data = jsonSet(data,"accounts",lookup(org,token,"/accounts"))
+    data = jsonSet(data,"providers",lookup(org,token,"/costs/dimensions?dimension=provider"))
+    data = jsonSet(data,"services",lookup(org,token,"/costs/dimensions?dimension=service"))
+    data = jsonSet(data,"profiles",lookup(org,token,"/billing-profiles"))
+    spend := orgRequest(org,token,"GET","/managed-accounts/unassigned","")
+    if jsonField(spend,"error") == "" { data = jsonSet(data,"unassigned",spend) }
+    return invoiceModel("list",data)
+}
+
+export func readInvoice(org: string, token: string, id: string) string {
+    row := orgRequest(org,token,"GET",invoicePath("/invoices",id),"")
+    if jsonField(row,"error") != "" { return row }
+    if jsonField(row,"id") != id { return "{\"error\":\"This invoice could not be loaded.\"}" }
+    data := jsonSet("{}","invoice",row)
+    view := invoiceModel("detail",data)
+    if jsonField(view,"error") != "" { return view }
+    return jsonSet(view,"invoice",row)
+}
+
+export func unassignedSpend(org: string, token: string, first: string, last: string) string {
+    path := "/managed-accounts/unassigned?from=" + encodeUrlComponent(first) + "&to=" + encodeUrlComponent(last)
+    result := orgRequest(org,token,"GET",path,"")
+    if jsonField(result,"error") != "" { return result }
+    return invoiceModel("unassigned",jsonSet("{}","result",result))
+}
+
+export func invoiceCommand(org: string, token: string, item: string, action: string, reason: string, supersede: bool) string {
+    id := jsonField(item,"id")
+    path := invoicePath("/invoices",id)
+    if action == "csv" || action == "pdf" {
+        url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + path + (action == "csv" ? "/export" : "/pdf")
+        filename := jsonField(item,"filename") + "." + action
+        downloaded := action == "pdf" ? downloadPdf(url,token,filename) : downloadData("GET",url,token,"",filename)
+        if !downloaded {
+            return "{\"error\":\"The invoice download failed.\"}"
+        }
+        return "{\"ok\":true}"
+    }
+    var data = setText(jsonSet("{}","invoice",jsonField(item,"invoice")),"action",action)
+    data = jsonSet(setText(data,"reason",reason),"supersede",supersede ? "true" : "false")
+    prepared := invoiceModel("action",data)
+    if jsonField(prepared,"error") != "" { return prepared }
+    if action == "delete" { return orgRequest(org,token,"DELETE",path,"") }
+    return orgRequest(org,token,"POST",path + "/" + (action == "resend" ? "send" : action),jsonField(prepared,"body"))
+}
+
+export func saveInvoiceForm(org: string, token: string, action: string, item: string, draft: string) string {
+    id := jsonField(item,"id")
+    if action == "retire" || action == "remove-profile" {
+        return orgRequest(org,token,"DELETE",invoicePath(action == "retire" ? "/managed-accounts" : "/billing-profiles",id),"")
+    }
+    var data = setText(jsonSet("{}","draft",draft),"id",id)
+    if action == "profile" { data = setText(data,"original",jsonField(jsonField(item,"draft"),"logo")) }
+    prepared := invoiceModel(action,data)
+    if jsonField(prepared,"error") != "" { return prepared }
+    body := jsonField(prepared,"body")
+    if action == "raise" { return orgRequest(org,token,"POST","/invoices",body) }
+    if action == "assign" { return orgRequest(org,token,"POST","/managed-accounts/assignments",body) }
+    path := invoicePath(action == "profile" ? "/billing-profiles" : "/managed-accounts",id)
+    return orgRequest(org,token,id == "" ? "POST" : "PUT",path,body)
+}

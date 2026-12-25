@@ -1,0 +1,628 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, len, substring, join } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { alertMetricsWindowMs, policyMetricsWindowMs, teamMetricsWindowMs } from "./metrics"
+
+export func teamSummaryKey() string {
+    return "__teamSummary__"
+}
+
+func numVal(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return val
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        n := parseNumber(val.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+func usd(val: Json) string {
+    n := numVal(val)
+    if n.kind() != "number" { return "" }
+    return "$" + numberText(n.asNum(), "en-US", "", 2, 2)
+}
+
+func amount(val: Json, digits: number) string {
+    n := numVal(val)
+    if n.kind() != "number" { return "" }
+    return numberText(n.asNum(), "en-US", "", 0, digits)
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func kv(entries: Json[]) Json {
+    var items: Json[] = []
+    for entry in entries {
+        val := entry.get("value")
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key: entry.text("key"), value: text }
+        if entry.flag("copyable") {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func section(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func muted(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func actionNode(label: string, actionId: string, successMessage: string, confirmMessage: string, destructive: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    if destructive {
+        act = act.set("destructive", jsonValue(true))
+    }
+    return Json {
+        kind: "action",
+        label,
+        action: act
+    }
+}
+
+func capitalize(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+func enableToggle(enabled: bool, noun: string, extraDisable: string) Json {
+    if enabled {
+        confirm := "Disable this " + noun + "?" + (extraDisable != "" ? " " + extraDisable : "")
+        return actionNode("Disable " + noun, "disable", capitalize(noun) + " disabled.", confirm, false)
+    }
+    return actionNode("Enable " + noun, "enable", capitalize(noun) + " enabled.", "", false)
+}
+
+func breakdownTable(first: string, rows: Json[]) Json {
+    var tableRows: Json[] = []
+    for r in rows {
+        gb := r.num("gb")
+        tableRows.push(Json {
+            cells: Json {
+                label: r.text("label"),
+                units: amount(r.get("units"), 2),
+                gb: gb > 0 ? amount(r.get("gb"), 2) : "",
+                cost: usd(r.get("cost"))
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "label", label: first, width: "wide" },
+            Json { key: "units", label: "Units" },
+            Json { key: "gb", label: "GB" },
+            Json { key: "cost", label: "Estimated cost" }
+        ],
+        rows: tableRows
+    }
+}
+
+func joinDots(parts: string[]) string {
+    var kept: string[] = []
+    for p in parts {
+        if p != "" { kept.push(p) }
+    }
+    return join(kept, " · ")
+}
+
+func renderTeam(r: Json) Json {
+    f := r.get("fields")
+    summaryRaw := r.get("resolvedOutputs").text(teamSummaryKey())
+    s := summaryRaw != "" ? readJson(summaryRaw) : jsonValue(null)
+    hasSummary := s.kind() == "object"
+
+    var hasQuota = false
+    var quota = 0
+    if hasSummary && s.get("dailyQuota").kind() == "number" {
+        hasQuota = true
+        quota = s.num("dailyQuota")
+    } else if f.get("dailyQuota").kind() == "number" {
+        hasQuota = true
+        quota = f.num("dailyQuota")
+    }
+
+    var hasTodayUnits = false
+    var todayUnits = 0
+    if hasSummary && s.get("today").kind() == "object" && s.get("today").get("units").kind() == "number" {
+        hasTodayUnits = true
+        todayUnits = s.get("today").num("units")
+    } else if f.get("todayUnits").kind() == "number" {
+        hasTodayUnits = true
+        todayUnits = f.num("todayUnits")
+    }
+
+    quotaUse := hasQuota && quota > 0 && hasTodayUnits ? (amount(jsonValue((todayUnits / quota) * 100), 1) + "%") : ""
+
+    nameVal := f.get("name").present() && f.text("name") != "" ? f.get("name") : jsonValue(r.text("displayName"))
+    var quotaChildren: Json[] = [
+        kv([
+            kvEntry("Daily quota", hasQuota ? jsonValue(amount(jsonValue(quota), 2) + " units") : jsonValue(""), false),
+            kvEntry("Used today", hasTodayUnits ? jsonValue(amount(jsonValue(todayUnits), 2) + " units") : jsonValue(""), false),
+            kvEntry("Share of quota used today", jsonValue(quotaUse), false)
+        ])
+    ]
+    if !hasQuota {
+        quotaChildren.push(muted("The daily quota is read from Coralogix's team list, which an API key may not be allowed to see. Usage still appears below."))
+    }
+
+    var sections: Json[] = [
+        section("Team", [
+            kv([
+                kvEntry("Name", nameVal, false),
+                kvEntry("Region", f.get("region"), false),
+                kvEntry("Team ID", f.get("teamId"), true),
+                kvEntry("Retention (days)", f.get("retentionDays"), false)
+            ])
+        ]),
+        section("Daily quota", quotaChildren)
+    ]
+
+    if hasSummary {
+        totals := s.get("totals")
+        var usageChildren: Json[] = [
+            kv([
+                kvEntry("Units", jsonValue(amount(totals.get("units"), 2)), false),
+                kvEntry("GB processed", jsonValue(amount(totals.get("gb"), 2)), false),
+                kvEntry("Estimated cost", jsonValue(usd(totals.get("cost"))), false),
+                kvEntry("Price per unit", jsonValue(usd(s.get("unitPrice"))), false)
+            ])
+        ]
+        byPillar := s.rows("byPillar")
+        if byPillar.length > 0 {
+            usageChildren.push(breakdownTable("Pillar", byPillar))
+        }
+        byPriority := s.rows("byPriority")
+        if byPriority.length > 0 {
+            usageChildren.push(breakdownTable("TCO priority", byPriority))
+        }
+        usageChildren.push(muted("Cost is units multiplied by the account's price per unit, which defaults to Coralogix's published $1.50. Edit the account to enter your plan's rate. Moving data to a lower TCO priority lowers the units each GB costs."))
+        sections.push(section("Usage this month (" + s.text("from") + " to " + s.text("through") + ")", usageChildren))
+
+        limits := s.rows("limits")
+        if limits.length > 0 {
+            var limitRows: Json[] = []
+            for l in limits {
+                limitRows.push(Json {
+                    cells: Json {
+                        name: l.text("name"),
+                        used: amount(l.get("used"), 0),
+                        limit: amount(l.get("limit"), 0)
+                    }
+                })
+            }
+            sections.push(section("Limits", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Limit", width: "wide" },
+                        Json { key: "used", label: "Used" },
+                        Json { key: "limit", label: "Limit" }
+                    ],
+                    rows: limitRows
+                }
+            ]))
+        }
+    } else {
+        sections.push(section("Usage this month", [
+            muted("Usage could not be read. Check that the API key has the DataUsage preset under Check credentials.")
+        ]))
+    }
+
+    exportVal := hasSummary && s.get("usageMetricsExport").kind() == "boolean" ? s.get("usageMetricsExport") : f.get("usageMetricsExport")
+    var headerActions: Json[] = []
+    if exportVal.kind() == "boolean" {
+        if exportVal.asBool() {
+            headerActions.push(actionNode(
+                "Turn off data usage metrics",
+                "disable-usage-metrics",
+                "Data usage metrics turned off.",
+                "Stop sending data usage metrics into this team? Dashboards and alerts built on them stop receiving data.",
+                false
+            ))
+        } else {
+            headerActions.push(actionNode(
+                "Turn on data usage metrics",
+                "enable-usage-metrics",
+                "Data usage metrics turned on. They appear in the team's metrics within a few minutes.",
+                "",
+                false
+            ))
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("region"),
+        sections,
+        headerActions
+    }
+}
+
+func renderAlert(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinDots([f.text("type"), f.text("priority")]),
+        sections: [
+            section("Alert", [
+                kv([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Priority", f.get("priority"), false),
+                    kvEntry("Enabled", f.get("enabled"), false),
+                    kvEntry("Type", f.get("type"), false),
+                    kvEntry("Status", f.get("status"), false),
+                    kvEntry("Group by", f.get("groupBy"), false),
+                    kvEntry("Labels", f.get("labels"), false),
+                    kvEntry("Last triggered", f.get("lastTriggeredAt"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false),
+                    kvEntry("Alert ID", jsonValue(r.text("externalId")), true)
+                ])
+            ])
+        ],
+        headerActions: [
+            enableToggle(enabled, "alert", "It stops evaluating until it is enabled again.")
+        ]
+    }
+}
+
+func renderDashboard(r: Json) Json {
+    f := r.get("fields")
+    pinned := f.flag("pinned")
+    var headerActions: Json[] = [
+        pinned ?
+            actionNode("Unpin", "unpin", "Dashboard unpinned.", "", false) :
+            actionNode("Pin", "pin", "Dashboard pinned.", "", false)
+    ]
+    if !f.flag("isDefault") {
+        headerActions.push(actionNode(
+            "Make default",
+            "make-default",
+            "Dashboard set as the team's default.",
+            "Make this the dashboard everyone in the team opens by default?",
+            false
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("folder"),
+        sections: [
+            section("Dashboard", [
+                kv([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Folder", f.get("folder"), false),
+                    kvEntry("Pinned", f.get("pinned"), false),
+                    kvEntry("Team default", f.get("isDefault"), false),
+                    kvEntry("Locked", f.get("locked"), false),
+                    kvEntry("Slug", f.get("slug"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false),
+                    kvEntry("Dashboard ID", jsonValue(r.text("externalId")), true)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderPolicy(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinDots([f.text("source"), f.text("priorityLabel")]),
+        sections: [
+            section("Policy", [
+                kv([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Priority", f.get("priorityLabel"), false),
+                    kvEntry("Current priority (quota override)", f.get("currentPriority"), false),
+                    kvEntry("Enabled", f.get("enabled"), false),
+                    kvEntry("Source", f.get("source"), false),
+                    kvEntry("Order", f.get("order"), false),
+                    kvEntry("Archive retention", f.get("archiveRetentionId"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false)
+                ])
+            ]),
+            section("Matches", [
+                kv([
+                    kvEntry("Applications", f.get("applications"), false),
+                    kvEntry("Subsystems", f.get("subsystems"), false),
+                    kvEntry("Severities", f.get("severities"), false),
+                    kvEntry("Services", f.get("services"), false),
+                    kvEntry("Actions", f.get("actions"), false)
+                ]),
+                muted("The Metrics tab charts the volume these rules matched over the last week. Edit the policy to move that volume to a cheaper priority.")
+            ])
+        ],
+        headerActions: [
+            enableToggle(enabled, "policy", "Matching data falls through to the next policy, or to High priority if none matches.")
+        ]
+    }
+}
+
+func renderRuleGroup(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("ruleKinds"),
+        sections: [
+            section("Rule group", [
+                kv([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Enabled", f.get("enabled"), false),
+                    kvEntry("Order", f.get("order"), false),
+                    kvEntry("Rules", f.get("ruleCount"), false),
+                    kvEntry("Rule types", f.get("ruleKinds"), false),
+                    kvEntry("Applications", f.get("applications"), false),
+                    kvEntry("Subsystems", f.get("subsystems"), false),
+                    kvEntry("Severities", f.get("severities"), false),
+                    kvEntry("Created by", f.get("creator"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            enableToggle(enabled, "rule group", "Incoming logs are no longer parsed by it.")
+        ]
+    }
+}
+
+func renderEnrichment(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("kind"),
+        sections: [
+            section("Enrichment", [
+                kv([
+                    kvEntry("Type", f.get("kind"), false),
+                    kvEntry("Field", f.get("fieldName"), false),
+                    kvEntry("Enriched field", f.get("enrichedFieldName"), false),
+                    kvEntry("Custom enrichment", f.get("customEnrichment"), false),
+                    kvEntry("AWS resource type", f.get("awsResourceType"), false),
+                    kvEntry("Columns", f.get("selectedColumns"), false),
+                    kvEntry("Datasets", f.get("datasets"), false)
+                ])
+            ])
+        ],
+        headerActions: []
+    }
+}
+
+func renderCustomEnrichment(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        sections: [
+            section("Custom enrichment", [
+                kv([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("File", f.get("fileName"), false),
+                    kvEntry("File size (bytes)", f.get("fileSize"), false),
+                    kvEntry("Version", f.get("version"), false),
+                    kvEntry("Query only", f.get("queryOnly"), false),
+                    kvEntry("ID", jsonValue(r.text("externalId")), true)
+                ]),
+                muted("Upload a new version of the file in Coralogix under Data Flow, Data Enrichment.")
+            ])
+        ],
+        headerActions: []
+    }
+}
+
+func renderWebhook(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("type"),
+        sections: [
+            section("Outbound webhook", [
+                kv([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Type", f.get("type"), false),
+                    kvEntry("URL", f.get("url"), true),
+                    kvEntry("External ID", f.get("externalId"), true),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            actionNode("Send test", "test", "Test notification sent.", "", false)
+        ]
+    }
+}
+
+func renderQuotaRule(r: Json) Json {
+    f := r.get("fields")
+    var children: Json[] = [
+        kv([
+            kvEntry("Entity type", f.get("entityType"), false),
+            kvEntry("Allocation", f.get("allocationText"), false),
+            kvEntry("Allocation type", f.get("allocationType"), false),
+            kvEntry("Can overflow", f.get("canOverflow"), false),
+            kvEntry("Enabled", f.get("enabled"), false),
+            kvEntry("Managed by Coralogix", f.get("cxManaged"), false)
+        ])
+    ]
+    if f.flag("cxManaged") {
+        children.push(muted("Coralogix manages this rule; changes may be reset by Coralogix."))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("allocationText"),
+        sections: [section("Quota rule", children)],
+        headerActions: []
+    }
+}
+
+func renderE2M(r: Json) Json {
+    f := r.get("fields")
+    var children: Json[] = [
+        kv([
+            kvEntry("Name", f.get("name"), false),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Source", f.get("source"), false),
+            kvEntry("Query", f.get("query"), false),
+            kvEntry("Applications", f.get("applications"), false),
+            kvEntry("Subsystems", f.get("subsystems"), false),
+            kvEntry("Severities", f.get("severities"), false),
+            kvEntry("Metrics", f.get("metrics"), false),
+            kvEntry("Labels", f.get("labels"), false),
+            kvEntry("Permutations limit", f.get("permutationsLimit"), false),
+            kvEntry("Limit exceeded", f.get("limitExceeded"), false),
+            kvEntry("Created", f.get("createdAt"), false),
+            kvEntry("Updated", f.get("updatedAt"), false)
+        ])
+    ]
+    if f.flag("limitExceeded") {
+        children.push(muted("This rule has more label permutations than its limit allows; series beyond the limit are dropped. Remove a high-cardinality label or raise the limit in Coralogix."))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: f.text("source"),
+        sections: [section("Events2Metrics rule", children)],
+        headerActions: []
+    }
+}
+
+export func renderCoralogixDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    var windowMs = 0
+    if typeId == "team" {
+        schema = renderTeam(r)
+        windowMs = teamMetricsWindowMs()
+    } else if typeId == "alert" {
+        schema = renderAlert(r)
+        windowMs = alertMetricsWindowMs()
+    } else if typeId == "dashboard" {
+        schema = renderDashboard(r)
+    } else if typeId == "tco-policy" {
+        schema = renderPolicy(r)
+        windowMs = policyMetricsWindowMs()
+    } else if typeId == "parsing-rule-group" {
+        schema = renderRuleGroup(r)
+    } else if typeId == "enrichment" {
+        schema = renderEnrichment(r)
+    } else if typeId == "custom-enrichment" {
+        schema = renderCustomEnrichment(r)
+    } else if typeId == "outgoing-webhook" {
+        schema = renderWebhook(r)
+    } else if typeId == "quota-rule" {
+        schema = renderQuotaRule(r)
+    } else if typeId == "events2metrics" {
+        schema = renderE2M(r)
+    } else {
+        f := r.get("fields")
+        var entries: Json[] = []
+        if f.kind() == "object" {
+            for k in f.keys() {
+                entries.push(kvEntry(k, f.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [section("Details", [kv(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, windowMs)
+}
+
+export func alertStatus(status: string) string {
+    if status == "OK" { return "healthy" }
+    if status == "Alerting" { return "error" }
+    if status == "No data" { return "unknown" }
+    return "info"
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    display := r.text("displayName")
+    return Json {
+        id: r.text("id"),
+        label: display != "" ? display : r.text("id"),
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderCoralogixSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    f := r.get("fields")
+    disabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+
+    if typeId == "team" {
+        lbl := f.get("monthToDateCost").kind() == "number" ? usd(f.get("monthToDateCost")) : "Team"
+        return sidebarItem(r, "healthy", lbl)
+    }
+    if typeId == "alert" {
+        if disabled { return sidebarItem(r, "unknown", "Disabled") }
+        st := f.text("status")
+        lbl := st != "" ? st : (f.text("priority") != "" ? f.text("priority") : "Alert")
+        return sidebarItem(r, alertStatus(st), lbl)
+    }
+    if typeId == "tco-policy" {
+        if disabled { return sidebarItem(r, "unknown", "Disabled") }
+        lbl := f.text("priority") != "" ? f.text("priority") : "Policy"
+        return sidebarItem(r, "info", lbl)
+    }
+    if typeId == "parsing-rule-group" {
+        if disabled { return sidebarItem(r, "unknown", "Disabled") }
+        lbl := f.text("ruleKinds") != "" ? f.text("ruleKinds") : "Rules"
+        return sidebarItem(r, "healthy", lbl)
+    }
+    if typeId == "quota-rule" {
+        if disabled { return sidebarItem(r, "unknown", "Disabled") }
+        lbl := f.text("allocationText") != "" ? f.text("allocationText") : "Rule"
+        return sidebarItem(r, "info", lbl)
+    }
+    if typeId == "events2metrics" {
+        if f.flag("limitExceeded") { return sidebarItem(r, "degraded", "Limit exceeded") }
+        lbl := f.text("source") != "" ? f.text("source") : "Rule"
+        return sidebarItem(r, "healthy", lbl)
+    }
+    if typeId == "dashboard" {
+        lbl := f.flag("pinned") ? "Pinned" : (f.text("folder") != "" ? f.text("folder") : "Dashboard")
+        return sidebarItem(r, "info", lbl)
+    }
+    if typeId == "outgoing-webhook" {
+        lbl := f.text("type") != "" ? f.text("type") : "Webhook"
+        return sidebarItem(r, "info", lbl)
+    }
+    if typeId == "enrichment" {
+        lbl := f.text("kind") != "" ? f.text("kind") : "Enrichment"
+        return sidebarItem(r, "info", lbl)
+    }
+    if typeId == "custom-enrichment" {
+        lbl := f.get("version").present() && f.get("version").kind() != "null" ? ("v" + f.text("version")) : "Lookup"
+        return sidebarItem(r, "info", lbl)
+    }
+    return sidebarItem(r, "info", typeId)
+}

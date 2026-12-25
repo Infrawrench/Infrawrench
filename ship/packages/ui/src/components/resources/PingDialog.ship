@@ -1,0 +1,136 @@
+import { jsonValue, readJson } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { trim } from "std/str"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { metricSeries } from "@infrawrench/ship-providers/live/pings"
+import { addPing, dropPing, pingRange, resourcePings } from "@infrawrench/ship-ui-core/pings"
+import { primary, secondary, serviceInput } from "../services/form"
+
+export struct Range {
+    low: Json
+    high: Json
+    problem: string
+}
+
+export func rangeOf(low: string, high: string) Range {
+    none := jsonValue(null)
+    refuse := (problem: string) => Range { low: none, high: none, problem }
+    if trim(low) == "" && trim(high) == "" { return refuse("Set at least one of min or max") }
+    if trim(low) != "" && !finite(parseNumber(trim(low))) { return refuse("Min must be a number") }
+    if trim(high) != "" && !finite(parseNumber(trim(high))) { return refuse("Max must be a number") }
+    return Range { low: trim(low) == "" ? none : jsonValue(parseNumber(trim(low))), high: trim(high) == "" ? none : jsonValue(parseNumber(trim(high))), problem: "" }
+}
+
+// Ranges of a local account's resource to be told about on this computer.
+// `target` is {accountId, resourceId, pluginId, resourceTypeId, name}.
+export func PingDialog(instance: string, target: string, changed: () => void, close: () => void) {
+    var current = ""
+    var series: Json[] = []
+    var pings: Json[] = []
+    var loading = false
+    var unread = ""
+    var label = ""
+    var low = ""
+    var high = ""
+    var problem = ""
+    resource := readJson(target)
+    title := "Ping when out of range: " + resource.text("name")
+    if current != instance {
+        current = instance
+        series = []
+        pings = resourcePings(resource.text("resourceId"))
+        loading = true
+        unread = ""
+        label = ""
+        low = ""
+        high = ""
+        problem = ""
+        mine := instance
+        spawn (() => {
+            found := metricSeries(resource.set("path", localAccountDbPath()))
+            if current != mine { return }
+            loading = false
+            unread = found.present() ? found.text("error") : "Could not read this resource's metrics."
+            series = found.rows("series")
+            if series.length > 0 { label = series[0].text("label") }
+        })()
+    }
+    var chosen = Json {}
+    for one in series { if one.text("label") == label { chosen = one } }
+    save := () => {
+        if label == "" { problem = "Pick a metric"; return }
+        range_ := rangeOf(low, high)
+        problem = range_.problem
+        if problem != "" { return }
+        if !addPing(resource.merge(Json { label, min: range_.low, max: range_.high })) { problem = "Could not save this ping."; return }
+        pings = resourcePings(resource.text("resourceId"))
+        low = ""
+        high = ""
+        changed()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
+            <div class="w-full max-w-md max-h-full overflow-y-auto rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-3">
+                <h2 class="text-sm font-semibold text-on-surface whitespace-normal">{title}</h2>
+                {pings.length > 0 ? (
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs text-on-surface-muted">Active pings</span>
+                        {pings.map((ping) => (
+                            <div class="flex items-center justify-between gap-2 bg-surface-sunken border border-border rounded px-2 py-1.5 text-sm">
+                                <span class="text-on-surface truncate">{ping.text("label") + " (" + pingRange(ping) + ")"}</span>
+                                <button ariaLabel={"Remove " + ping.text("label") + " ping"} class="text-xs text-danger px-2 py-0.5 rounded hover:bg-surface-overlay" onClick={() => {
+                                    if !dropPing(ping.text("id")) { problem = "Could not remove this ping." }
+                                    pings = resourcePings(resource.text("resourceId"))
+                                    changed()
+                                }}>Remove</button>
+                            </div>
+                        ))}
+                    </div>
+                ) : null}
+                {loading ? <span role="status" class="text-sm text-on-surface-muted">Loading metrics…</span> : null}
+                {unread != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{unread}</span> : null}
+                {!loading && unread == "" && series.length == 0 ? <span class="text-sm text-on-surface-muted">No metrics available for this resource.</span> : null}
+                {series.length > 0 ? (
+                    <div class="flex flex-col gap-3">
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="ping-metric" class="text-xs text-on-surface-muted">Metric</label>
+                            <select id="ping-metric" class={serviceInput()} value={label} onChange={(v: string) => { label = v }}>
+                                {series.map((one) => (<option value={one.text("label")}>{one.text("label") + (one.text("unit") == "" ? "" : " (" + one.text("unit") + ")")}</option>))}
+                            </select>
+                        </div>
+                        {chosen.get("latest").present() ? <span class="text-xs text-on-surface-faint">{"Latest value: " + chosen.num("latest") + (chosen.text("unit") == "" ? "" : " " + chosen.text("unit"))}</span> : null}
+                        <div class="flex gap-2">
+                            <div class="flex-1 min-w-0 flex flex-col gap-1">
+                                <label htmlFor="ping-min" class="text-xs text-on-surface-muted">Min (alert when below)</label>
+                                <input id="ping-min" class={serviceInput()} placeholder="—" value={low} onInput={(v: string) => { low = v }} />
+                            </div>
+                            <div class="flex-1 min-w-0 flex flex-col gap-1">
+                                <label htmlFor="ping-max" class="text-xs text-on-surface-muted">Max (alert when above)</label>
+                                <input id="ping-max" class={serviceInput()} placeholder="—" value={high} onInput={(v: string) => { high = v }} />
+                            </div>
+                        </div>
+                    </div>
+                ) : null}
+                {problem != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{problem}</span> : null}
+                <div class="flex justify-end gap-2">
+                    <button class={secondary()} onClick={() => { close() }}>Cancel</button>
+                    {series.length > 0 ? <button class={primary()} onClick={() => { save() }}>Save ping</button> : null}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_range_needs_a_number() {
+        assertEq(rangeOf(" ", "").problem, "Set at least one of min or max")
+        assertEq(rangeOf("x", "1").problem, "Min must be a number")
+        assertEq(rangeOf("1", "1x").problem, "Max must be a number")
+        half := rangeOf("0", "")
+        assertEq(half.problem + half.low.encode() + half.high.encode(), "0null")
+    }
+}

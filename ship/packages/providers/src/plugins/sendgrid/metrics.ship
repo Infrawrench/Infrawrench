@@ -1,0 +1,130 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sendgridFetch } from "./api"
+
+export func metricsWindowMs() number {
+    return 2592000000
+}
+
+export func rangeOrDefault(timeRange: Json) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json {
+        startMs: endMs - metricsWindowMs(),
+        endMs
+    }
+}
+
+func dayStr(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+func seriesSpecs() Json[] {
+    return [
+        Json { label: "Requests", keys: ["requests"], unit: "emails" },
+        Json { label: "Delivered", keys: ["delivered"], unit: "emails" },
+        Json { label: "Deferred", keys: ["deferred"], unit: "emails" },
+        Json { label: "Bounces", keys: ["bounces"], unit: "emails" },
+        Json { label: "Blocks", keys: ["blocks"], unit: "emails" },
+        Json {
+            label: "Dropped",
+            keys: ["bounce_drops", "spam_report_drops", "unsubscribe_drops", "invalid_emails"],
+            unit: "emails"
+        },
+        Json { label: "Spam reports", keys: ["spam_reports"], unit: "emails" },
+        Json { label: "Unsubscribes", keys: ["unsubscribes"], unit: "emails" },
+        Json { label: "Unique opens", keys: ["unique_opens"], unit: "opens" },
+        Json { label: "Unique clicks", keys: ["unique_clicks"], unit: "clicks" }
+    ]
+}
+
+export func dayTotals(d: Json) Json {
+    var out = Json {}
+    for s in d.rows("stats") {
+        metrics := s.get("metrics")
+        if metrics.kind() != "object" { continue }
+        for k in metrics.keys() {
+            val := metrics.get(k)
+            if val.kind() != "number" || !finite(val.asNum()) { continue }
+            prev := out.get(k).kind() == "number" ? out.num(k) : 0
+            out = out.set(k, jsonValue(prev + val.asNum()))
+        }
+    }
+    return out
+}
+
+export func seriesFromDays(days: Json[]) Json[] {
+    var rows: Json[] = []
+    for d in days {
+        rawDate := d.text("date")
+        if rawDate == "" { continue }
+        timestamp := isoMillis(rawDate + "T00:00:00Z")
+        if !finite(timestamp) { continue }
+        rows.push(Json { timestamp, metrics: dayTotals(d) })
+    }
+    if rows.length == 0 { return [] }
+    ordered := sorted(rows, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var out: Json[] = []
+    for spec in seriesSpecs() {
+        var points: Json[] = []
+        for r in ordered {
+            m := r.get("metrics")
+            var total = 0
+            for k in spec.rows("keys") {
+                keyName := k.asText()
+                if m.get(keyName).kind() == "number" {
+                    total = total + m.num(keyName)
+                }
+            }
+            points.push(Json { timestamp: r.num("timestamp"), value: total })
+        }
+        out.push(Json {
+            label: spec.text("label"),
+            unit: spec.text("unit"),
+            points
+        })
+    }
+    return out
+}
+
+export func statDays(ctx: Json, http: HttpHostServices, timeRange: Json, subuser: string) Json {
+    var query = Json {
+        start_date: dayStr(timeRange.num("startMs")),
+        end_date: dayStr(timeRange.num("endMs")),
+        aggregated_by: "day"
+    }
+    if subuser != "" {
+        query = query.set("subusers", jsonValue(subuser))
+        res := sendgridFetch(ctx, http, true, "GET", "/v3/subusers/stats", query, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        return Json { ok: true, days: body.kind() == "array" ? body : jsonValue([]) }
+    }
+    res := sendgridFetch(ctx, http, false, "GET", "/v3/stats", query, jsonValue(null))
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    return Json { ok: true, days: body.kind() == "array" ? body : jsonValue([]) }
+}
+
+export func sumDays(days: Json[]) Json {
+    var out = Json {}
+    for d in days {
+        totals := dayTotals(d)
+        for k in totals.keys() {
+            val := totals.get(k)
+            if val.kind() != "number" || !finite(val.asNum()) { continue }
+            prev := out.get(k).kind() == "number" ? out.num(k) : 0
+            out = out.set(k, jsonValue(prev + val.asNum()))
+        }
+    }
+    return out
+}

@@ -1,0 +1,401 @@
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { compareLabels, numberText } from "std/intl"
+import { dict, includes, sorted } from "std/collections"
+import { abs, fixed, round } from "std/math"
+import { startsWith, substring } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findRows, rowsOrLog } from "./found"
+import { jsonColumn } from "./auth"
+
+// Why a day cost more than usual: which resource, account, region and so on
+// carried the rise, and what people were changing around then.
+
+const BASELINE = 28
+const PER_FACET = 3
+const MOST_TAGS = 3
+const MOST_HINTS = 3
+// Less than half a cent is rounding, not a rise.
+const LEAST = 0.005
+const LEAST_SHARE = 0.05
+const DRIVES = 0.2
+const FACETS = ["resource", "account", "region", "usage_unit", "charge_type", "tag"]
+
+export struct Rise {
+    orgId: string
+    day: string
+    // "provider" or "service"
+    dimension: string
+    key: string
+    currency: string
+}
+
+export struct Causes {
+    rows: Json[]
+    problem: string
+}
+
+// Whole units from ten up, two places below.
+export func amountText(amount: number, currency: string, size: number) string {
+    shown := numberText(amount, "en-US", currency, -1, size < 10 ? 2 : 0)
+    return shown != "" ? shown : fixed(amount, 2) + " " + currency
+}
+
+func centsText(cents: number, currency: string) string { return amountText(cents / 100, currency, abs(cents / 100)) }
+
+func daysBefore(day: string, days: number) string { return substring(isoFromMillis(isoMillis(day + "T00:00:00.000Z") - days * 86400000), 0, 10) }
+
+struct Slice {
+    facet: string
+    key: string
+    tagKey: string
+}
+
+func partsOf(row: Json) Slice[] {
+    var out = [
+        Slice { facet: "total", key: "", tagKey: "" },
+        Slice { facet: "resource", key: row.text("resource_id"), tagKey: "" },
+        Slice { facet: "account", key: row.text("account_id"), tagKey: "" },
+        Slice { facet: "region", key: row.text("region"), tagKey: "" },
+        Slice { facet: "usage_unit", key: row.text("usage_unit"), tagKey: "" },
+        Slice { facet: "charge_type", key: row.text("charge_type"), tagKey: "" }
+    ]
+    tags := jsonColumn(row, "tags")
+    if tags.kind() == "object" {
+        for name in tags.keys() { out.push(Slice { facet: "tag", key: tags.text(name), tagKey: name }) }
+    }
+    return out
+}
+
+// Biggest rise first. Each row is a day-long slice of cost: `actual` on the day
+// and `before` over the whole baseline.
+export func rankCauses(rows: Json[]) Json[] {
+    actual := dict<number>()
+    before := dict<number>()
+    account := dict<string>()
+    plugin := dict<string>()
+    var slices: Slice[] = []
+    for row in rows {
+        for part in partsOf(row) {
+            at := part.facet + "\t" + part.tagKey + "\t" + part.key
+            if !actual.has(at) {
+                slices.push(part)
+                account.put(at, row.text("account_id"))
+                plugin.put(at, row.text("plugin_id"))
+            }
+            actual.put(at, actual.getOr(at, 0) + row.num("actual"))
+            before.put(at, before.getOr(at, 0) + row.num("before"))
+            // Only said when it is the same for all of it.
+            if account.getOr(at, "") != row.text("account_id") { account.put(at, "") }
+            if plugin.getOr(at, "") != row.text("plugin_id") { plugin.put(at, "") }
+        }
+    }
+    whole := actual.getOr("total\t\t", 0) - before.getOr("total\t\t", 0) / BASELINE
+    var found: Json[] = []
+    for part in slices {
+        if part.facet == "total" { continue }
+        if (part.facet == "resource" || part.facet == "tag") && part.key == "" { continue }
+        at := part.facet + "\t" + part.tagKey + "\t" + part.key
+        usual := before.getOr(at, 0) / BASELINE
+        delta := actual.getOr(at, 0) - usual
+        if delta <= LEAST { continue }
+        share := whole > LEAST ? delta / whole : -1
+        if share >= 0 && share < LEAST_SHARE { continue }
+        found.push(Json {
+            facet: part.facet, key: part.key, tagKey: part.tagKey, accountId: account.getOr(at, ""), pluginId: plugin.getOr(at, ""),
+            actual: actual.getOr(at, 0), usual, delta, share
+        })
+    }
+    ordered := sorted(found, (a: Json, b: Json) => {
+        more := b.num("delta") - a.num("delta")
+        return more != 0 ? more : compareLabels(a.text("key"), b.text("key"))
+    })
+    var out: Json[] = []
+    for facet in FACETS {
+        most := facet == "tag" ? MOST_TAGS : PER_FACET
+        var named: string[] = []
+        var kept = 0
+        for one in ordered {
+            if one.text("facet") != facet || kept >= most { continue }
+            // One value per tag, or a single tag would fill the list.
+            if facet == "tag" {
+                if includes(named, one.text("tagKey")) { continue }
+                named.push(one.text("tagKey"))
+            }
+            out.push(one)
+            kept = kept + 1
+        }
+    }
+    return out
+}
+
+func emptyLabel(facet: string) string {
+    if facet == "region" { return "(no region)" }
+    return facet == "usage_unit" ? "(no unit)" : "(none)"
+}
+
+func textOrNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func placeholders(start: number, count: number) string {
+    var out = ""
+    var n = 0
+    for n < count {
+        out = out + (n > 0 ? ", " : "") + "$" + (start + n)
+        n = n + 1
+    }
+    return out
+}
+
+// What carried this rise, as it is kept with the anomaly and shown on the page.
+export func causesOf(db: SqlDb, rise: Rise) Causes {
+    var none: Json[] = []
+    column := rise.dimension == "provider" ? "plugin_id" : "service"
+    read := findRows(
+        db,
+        "SELECT account_id, plugin_id, region, resource_id, usage_unit, charge_type, tags, SUM(CASE WHEN day = $3 THEN amount ELSE 0 END) AS actual, SUM(CASE WHEN day < $3 THEN amount ELSE 0 END) AS before FROM cost_daily WHERE organization_id = $1 AND day >= $2 AND day <= $3 AND " + column + " = $4 AND currency = $5 GROUP BY account_id, plugin_id, region, resource_id, usage_unit, charge_type, tags",
+        [jsonValue(rise.orgId), jsonValue(daysBefore(rise.day, BASELINE)), jsonValue(rise.day), jsonValue(rise.key), jsonValue(rise.currency)]
+    )
+    if read.problem != "" { return Causes { rows: none, problem: read.problem } }
+    ranked := rankCauses(read.rows)
+
+    var resourceArgs = [jsonValue(rise.orgId)]
+    var accountArgs = [jsonValue(rise.orgId)]
+    for one in ranked {
+        if one.text("facet") == "resource" { resourceArgs.push(one.get("key")) }
+        if one.text("facet") == "account" && one.text("key") != "" { accountArgs.push(one.get("key")) }
+    }
+    resources := dict<Json>()
+    if resourceArgs.length > 1 {
+        found := findRows(db, "SELECT id, account_id, plugin_id, resource_type_id, display_name, external_id FROM resources WHERE organization_id = $1 AND external_id IN (" + placeholders(2, resourceArgs.length - 1) + ")", resourceArgs)
+        if found.problem != "" { return Causes { rows: none, problem: found.problem } }
+        for row in found.rows {
+            if row.text("account_id") == "" { continue }
+            resource := Json { id: row.text("id"), accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), name: row.text("display_name") }
+            resources.put(row.text("account_id") + "\t" + row.text("external_id"), resource)
+            if !resources.has(row.text("external_id")) { resources.put(row.text("external_id"), resource) }
+        }
+    }
+    accounts := dict<string>()
+    if accountArgs.length > 1 {
+        found := findRows(db, "SELECT id, display_name FROM accounts WHERE organization_id = $1 AND id IN (" + placeholders(2, accountArgs.length - 1) + ")", accountArgs)
+        if found.problem != "" { return Causes { rows: none, problem: found.problem } }
+        for row in found.rows { accounts.put(row.text("id"), row.text("display_name")) }
+    }
+
+    var out: Json[] = []
+    for one in ranked {
+        facet := one.text("facet")
+        key := one.text("key")
+        var label = key != "" ? key : emptyLabel(facet)
+        var resource = jsonValue(null)
+        if facet == "resource" {
+            resource = resources.getOr(one.text("accountId") + "\t" + key, resources.getOr(key, jsonValue(null)))
+            if resource.present() { label = resource.text("name") }
+        }
+        if facet == "account" { label = accounts.getOr(key, label) }
+        out.push(Json {
+            facet, key, tagKey: textOrNull(one.text("tagKey")), label, accountId: textOrNull(one.text("accountId")), resource,
+            actualCents: round(one.num("actual") * 100), baselineCents: round(one.num("usual") * 100), deltaCents: round(one.num("delta") * 100),
+            share: one.num("share") < 0 ? jsonValue(null) : jsonValue(round(one.num("share") * 10000) / 10000)
+        })
+    }
+    return Causes { rows: out, problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Saying it
+// ---------------------------------------------------------------------------
+
+func biggest(causes: Json[], facet: string) Json {
+    var best = jsonValue(null)
+    for one in causes {
+        if one.text("facet") != facet || one.num("deltaCents") <= 0 || one.get("share").kind() != "number" || one.num("share") < DRIVES { continue }
+        if !best.present() || one.num("deltaCents") > best.num("deltaCents") { best = one }
+    }
+    return best
+}
+
+// The one resource behind it, if there is one.
+export func driverOf(causes: Json[]) Json { return biggest(causes, "resource") }
+
+export func leadOf(causes: Json[]) Json {
+    for facet in FACETS {
+        best := biggest(causes, facet)
+        if best.present() { return best }
+    }
+    return jsonValue(null)
+}
+
+export func shareText(cause: Json) string {
+    if cause.get("share").kind() != "number" || cause.num("share") <= 0 { return "" }
+    percent := round(cause.num("share") * 100)
+    return percent >= 1 ? percent + "%" : "<1%"
+}
+
+export func causeName(cause: Json) string {
+    facet := cause.text("facet")
+    key := cause.text("key")
+    label := cause.text("label")
+    if facet == "tag" { return "tag " + cause.text("tagKey") + "=" + (key != "" ? key : "(untagged)") }
+    noun := facet == "usage_unit" ? "usage unit" : (facet == "charge_type" ? "charge type" : facet)
+    if label != "" && key != "" && label != key { return noun + " " + label + " (" + key + ")" }
+    return noun + " " + (label != "" ? label : (key != "" ? key : "(none)"))
+}
+
+export func causeText(cause: Json, currency: string) string {
+    share := shareText(cause)
+    against := cause.num("baselineCents") == 0 ? " from nothing" : " vs a " + centsText(cause.num("baselineCents"), currency) + "/day baseline"
+    return causeName(cause) + ": " + (cause.num("deltaCents") >= 0 ? "+" : "-") + centsText(abs(cause.num("deltaCents")), currency) + against + (share != "" ? ", " + share + " of the rise" : "")
+}
+
+// The lead, then the biggest of other kinds: three ways of looking at one rise.
+export func headlines(causes: Json[], currency: string) string[] {
+    var out: string[] = []
+    lead := leadOf(causes)
+    if !lead.present() { return out }
+    out.push(causeText(lead, currency))
+    for facet in FACETS {
+        if out.length >= 3 { break }
+        if facet == lead.text("facet") { continue }
+        best := biggest(causes, facet)
+        if best.present() { out.push(causeText(best, currency)) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// What was going on
+// ---------------------------------------------------------------------------
+
+struct Hint {
+    score: number
+    text: string
+}
+
+func counted(count: number, noun: string) string { return count + " " + noun + (count == 1 ? "" : "s") }
+
+func changeHint(kind: string, thing: string, n: number) Hint {
+    several := n + " " + thing + " resources "
+    if kind == "created" { return Hint { score: 400 + n, text: n == 1 ? "a " + thing + " resource appeared" : several + "appeared" } }
+    if kind == "deleted" { return Hint { score: 250 + n, text: n == 1 ? "a " + thing + " resource was removed" : several + "were removed" } }
+    if kind == "updated" { return Hint { score: 100 + n, text: n == 1 ? "a " + thing + " resource changed" : several + "changed" } }
+    return Hint { score: 0, text: "" }
+}
+
+func actionHint(action: string, actor: string, name: string, n: number) Hint {
+    freeze := name != "" ? "change freeze \"" + name + "\"" : "a change freeze"
+    if action == "change_freeze.end" { return Hint { score: 380, text: actor + " lifted " + freeze + " early" } }
+    if action == "change_freeze.delete" { return Hint { score: 380, text: actor + " deleted " + freeze } }
+    if action == "change_freeze.override" { return Hint { score: 370, text: actor + " overrode a change freeze" } }
+    if action == "workflow.run" { return Hint { score: 350 + n, text: actor + " ran " + (name != "" ? "workflow \"" + name + "\"" : "a workflow") + (n > 1 ? " " + n + " times" : "") } }
+    if action == "resource.create" { return Hint { score: 200 + n, text: actor + " created " + (n == 1 ? "a resource" : n + " resources") + " from Infrawrench" } }
+    if action == "resource.apply_manifest" { return Hint { score: 200 + n, text: actor + " applied " + counted(n, "manifest") } }
+    if action == "resource.attach" { return Hint { score: 180 + n, text: actor + " attached " + counted(n, "resource") } }
+    if action == "resource.invoke_action" { return Hint { score: 170 + n, text: actor + " invoked " + n + " resource action" + (n == 1 ? "" : "s") } }
+    if startsWith(action, "resource_schedule") { return Hint { score: 150 + n, text: actor + " changed a sleep/wake schedule" } }
+    if action == "sync.push" { return Hint { score: 120 + n, text: actor + " pushed a desktop state sync" } }
+    return Hint { score: 0, text: "" }
+}
+
+const TOLD = "'workflow.run', 'change_freeze.end', 'change_freeze.delete', 'change_freeze.override', 'resource.create', 'resource.apply_manifest', 'resource.attach', 'resource.invoke_action', 'resource_schedule.create', 'resource_schedule.update', 'resource_schedule.delete', 'sync.push'"
+
+func leadHint(db: SqlDb, rise: Rise, lead: Json, since: string, until: string) string {
+    grew := centsText(lead.num("deltaCents"), rise.currency)
+    share := shareText(lead)
+    said := causeName(lead) + (share != "" ? " carried " + share + " of the rise (+" + grew + ")" : " rose by " + grew)
+    if !lead.get("resource").present() { return said }
+    var kinds: string[] = []
+    for row in rowsOrLog(db, "Anomaly hints", "SELECT DISTINCT change_kind FROM resource_changes WHERE organization_id = $1 AND created_at >= $2 AND created_at < $3 AND resource_id = $4", [jsonValue(rise.orgId), jsonValue(since), jsonValue(until), lead.get("resource").get("id")]) { kinds.push(row.text("change_kind")) }
+    if includes(kinds, "created") { return said + ", and appeared in the window" }
+    return includes(kinds, "updated") ? said + ", and changed in the window" : said
+}
+
+// Up to three things from the day and the day before. What led the rise, if
+// anything did, comes first.
+export func hintsFor(db: SqlDb, rise: Rise, lead: Json) string[] {
+    since := isoFromMillis(isoMillis(rise.day + "T00:00:00.000Z") - 86400000)
+    until := isoFromMillis(isoMillis(rise.day + "T00:00:00.000Z") + 86400000)
+    var hints: Hint[] = []
+
+    byProvider := rise.dimension == "provider"
+    var args = [jsonValue(rise.orgId), jsonValue(since), jsonValue(until)]
+    if byProvider { args.push(jsonValue(rise.key)) }
+    for row in rowsOrLog(db, "Anomaly hints", "SELECT change_kind, resource_type_id, COUNT(*) AS n FROM resource_changes WHERE organization_id = $1 AND created_at >= $2 AND created_at < $3" + (byProvider ? " AND plugin_id = $4" : "") + " GROUP BY change_kind, resource_type_id", args) {
+        hints.push(changeHint(row.text("change_kind"), row.text("resource_type_id"), row.num("n")))
+    }
+
+    counts := dict<number>()
+    first := dict<Json>()
+    var groups: string[] = []
+    for row in rowsOrLog(db, "Anomaly hints", "SELECT a.action, a.metadata, u.display_name, u.email, w.name AS workflow_name FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id LEFT JOIN workflows w ON w.id = a.entity_id AND a.action = 'workflow.run' WHERE a.organization_id = $1 AND a.created_at >= $2 AND a.created_at < $3 AND a.action IN (" + TOLD + ") ORDER BY a.created_at DESC LIMIT 200", [jsonValue(rise.orgId), jsonValue(since), jsonValue(until)]) {
+        action := startsWith(row.text("action"), "resource_schedule.") ? "resource_schedule" : row.text("action")
+        actor := row.text("display_name") != "" ? row.text("display_name") : (row.text("email") != "" ? row.text("email") : "an API key")
+        given := jsonColumn(row, "metadata").get("name")
+        name := action == "workflow.run" ? row.text("workflow_name") : (given.kind() == "string" ? given.asText() : "")
+        group := action + "\t" + actor + "\t" + name
+        if !counts.has(group) {
+            groups.push(group)
+            first.put(group, Json { action, actor, name })
+        }
+        counts.put(group, counts.getOr(group, 0) + 1)
+    }
+    for group in groups {
+        one := first.getOr(group, Json {})
+        hints.push(actionHint(one.text("action"), one.text("actor"), one.text("name"), counts.getOr(group, 0)))
+    }
+
+    var out: string[] = []
+    if lead.present() { out.push(leadHint(db, rise, lead, since, until)) }
+    for hint in sorted(hints, (a: Hint, b: Hint) => b.score - a.score) {
+        if out.length >= MOST_HINTS { break }
+        if hint.text != "" && !includes(out, hint.text) { out.push(hint.text) }
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { join } from "std/str"
+
+    func cost(resource: string, region: string, tags: Json, actual: number, before: number) Json {
+        return Json { account_id: "a", plugin_id: "aws", resource_id: resource, region, usage_unit: "", charge_type: "usage", tags, actual, before }
+    }
+
+    func names(causes: Json[]) string {
+        var out: string[] = []
+        for one in causes { out.push(one.text("facet") + ":" + one.text("key")) }
+        return join(out, " ")
+    }
+
+    [test]
+    func what_rose_most_comes_first_and_small_parts_are_left_out() {
+        ranked := rankCauses([
+            cost("i-1", "eu", Json { team: "web" }, 90, 280),
+            cost("i-2", "us", Json { team: "data" }, 30, 280),
+            cost("i-3", "us", Json {}, 11, 280),
+            cost("", "us", Json {}, 5, 0)
+        ])
+        // 80 + 20 + 1 + 5 = 106: i-3 is below a twentieth, and "no resource" is never named.
+        assertEq(names(ranked), "resource:i-1 resource:i-2 account:a region:eu region:us usage_unit: charge_type:usage tag:web")
+        assertEq(ranked[0].num("delta"), 80)
+    }
+
+    [test]
+    func a_rise_is_described_by_what_carried_it() {
+        causes := [
+            Json { facet: "account", key: "a", tagKey: jsonValue(null), label: "Main", deltaCents: 9000, baselineCents: 1000, share: 1, resource: jsonValue(null) },
+            Json { facet: "resource", key: "i-1", tagKey: jsonValue(null), label: "web", deltaCents: 5000, baselineCents: 0, share: 0.556, resource: jsonValue(null) }
+        ]
+        assertEq(driverOf(causes).text("key"), "i-1")
+        assertEq(join(headlines(causes, "USD"), "|"), "resource web (i-1): +$50 from nothing, 56% of the rise|account Main (a): +$90 vs a $10/day baseline, 100% of the rise")
+        assertEq(leadOf([]).present(), false)
+    }
+
+    [test]
+    func the_loudest_events_win() {
+        assertEq(changeHint("created", "ec2", 2).text, "2 ec2 resources appeared")
+        assertEq(actionHint("workflow.run", "Ada", "Scale up", 3).text, "Ada ran workflow \"Scale up\" 3 times")
+        assertEq(actionHint("resource.apply_manifest", "an API key", "", 1).text, "an API key applied 1 manifest")
+    }
+}

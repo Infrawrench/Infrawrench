@@ -1,0 +1,897 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { round, finite } from "std/math"
+import { join, split } from "std/str"
+import { includes } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import {
+    upcloudGet,
+    upcloudPaged,
+    unwrap,
+    unwrapList,
+    bareList,
+    labelsText,
+    strVal,
+    numVal,
+    yesVal
+} from "./api"
+
+export func pluginId() string {
+    return "upcloud"
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdRaw: string
+) Json {
+    nowIso := isoFromMillis(now())
+    created := createdRaw != "" && finite(isoMillis(createdRaw)) ? createdRaw : nowIso
+    resOutputs := outputs.kind() == "object" ? outputs : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: resOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: created
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+func isParentRefusal(status: number) bool {
+    return includes([400, 403, 405, 409, 422], status)
+}
+
+func handleChildrenResult(parentResourceId: string, res: Json) Json {
+    if res.flag("ok") { return res }
+    if res.flag("incompleteList") { return res }
+    status := res.num("status")
+    if status == 404 {
+        return Json { ok: true, items: [] }
+    }
+    if status == 0 || !isParentRefusal(status) {
+        return res
+    }
+    if !reportUnreadListPart(Json { parentResourceIds: [parentResourceId] }) {
+        return res
+    }
+    return Json { ok: true, items: [] }
+}
+
+func epochIso(v: Json) string {
+    if v.kind() == "number" && v.asNum() > 100000000 {
+        return isoFromMillis(v.asNum() * 1000)
+    }
+    return strVal(v)
+}
+
+// --- Servers ---
+
+export func serverAddresses(s: Json) Json {
+    ips := unwrap(s, "ip_addresses", "ip_address")
+    var ipv4 = ""
+    var utility = ""
+    var ipv6 = ""
+    for ip in ips {
+        acc := strVal(ip.get("access"))
+        fam := strVal(ip.get("family"))
+        addr := strVal(ip.get("address"))
+        if ipv4 == "" && acc == "public" && fam == "IPv4" { ipv4 = addr }
+        if utility == "" && acc == "utility" && fam == "IPv4" { utility = addr }
+        if ipv6 == "" && acc == "public" && fam == "IPv6" { ipv6 = addr }
+    }
+    return Json { ipv4, utility, ipv6 }
+}
+
+export func mapServer(s: Json, accountId: string) Json {
+    addr := serverAddresses(s)
+    storages := unwrap(s, "storage_devices", "storage_device")
+    var storageDescs: string[] = []
+    for d in storages {
+        storageDescs.push(strVal(d.get("storage_title")) + " (" + strVal(d.get("storage_size")) + " GB)")
+    }
+    backup := strVal(s.get("simple_backup"))
+    var plan = ""
+    if backup != "" && backup != "no" {
+        bParts := split(backup, ",")
+        if bParts.length > 1 { plan = bParts[1] }
+    }
+    created := epochIso(s.get("created"))
+    uuid := strVal(s.get("uuid"))
+    title := strVal(s.get("title"))
+    hostname := strVal(s.get("hostname"))
+    return makeInstance(
+        accountId,
+        "server",
+        uuid,
+        title != "" ? title : hostname,
+        Json {
+            title,
+            hostname,
+            state: strVal(s.get("state")),
+            plan: strVal(s.get("plan")),
+            region: strVal(s.get("zone")),
+            cores: numVal(s.get("core_number")),
+            memoryMb: numVal(s.get("memory_amount")),
+            firewall: yesVal(s.get("firewall")),
+            simpleBackup: plan != "" ? plan : "no",
+            backupsOn: plan != "",
+            storages: join(storageDescs, ", "),
+            serverGroup: strVal(s.get("server_group")),
+            metadata: yesVal(s.get("metadata")),
+            labels: labelsText(s.get("labels")),
+            created
+        },
+        Json {
+            ipv4: addr.text("ipv4"),
+            ipv4Private: addr.text("utility"),
+            ipv6: addr.text("ipv6"),
+            serverId: uuid
+        },
+        "",
+        created
+    )
+}
+
+export func listServers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudGet(cfg, http, "/server")
+    if !res.flag("ok") { return res }
+    unwrapped := unwrapList(res.get("body"), "servers", "server", "/server")
+    if !unwrapped.flag("ok") { return unwrapped }
+    var out: Json[] = []
+    for s in unwrapped.rows("items") {
+        uuid := strVal(s.get("uuid"))
+        fullRes := upcloudGet(cfg, http, "/server/" + uuid)
+        if fullRes.flag("ok") && fullRes.get("body").get("server").kind() == "object" {
+            out.push(mapServer(fullRes.get("body").get("server"), accountId))
+        } else {
+            out.push(mapServer(s, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Storage ---
+
+export func backupRuleText(rule: Json) string {
+    if rule.kind() != "object" { return "" }
+    interval := strVal(rule.get("interval"))
+    if interval == "" { return "" }
+    return interval + "," + strVal(rule.get("time")) + "," + strVal(rule.get("retention"))
+}
+
+export func mapStorage(s: Json, accountId: string) Json {
+    servers := unwrap(s, "servers", "server")
+    var serverIds: string[] = []
+    for sv in servers {
+        txt := strVal(sv)
+        if txt != "" { serverIds.push(txt) }
+    }
+    backups := unwrap(s, "backups", "backup")
+    uuid := strVal(s.get("uuid"))
+    created := strVal(s.get("created"))
+    return makeInstance(
+        accountId,
+        "storage",
+        uuid,
+        strVal(s.get("title")),
+        Json {
+            title: strVal(s.get("title")),
+            sizeGb: numVal(s.get("size")),
+            tier: strVal(s.get("tier")),
+            region: strVal(s.get("zone")),
+            state: strVal(s.get("state")),
+            serverIds: join(serverIds, ", "),
+            encrypted: yesVal(s.get("encrypted")),
+            backupRule: backupRuleText(s.get("backup_rule")),
+            backupCount: backups.length,
+            labels: labelsText(s.get("labels")),
+            created
+        },
+        Json { storageId: uuid },
+        "",
+        created
+    )
+}
+
+export func mapBackup(s: Json, accountId: string) Json {
+    created := strVal(s.get("created"))
+    return makeInstance(
+        accountId,
+        "backup",
+        strVal(s.get("uuid")),
+        strVal(s.get("title")),
+        Json {
+            title: strVal(s.get("title")),
+            origin: strVal(s.get("origin")),
+            sizeGb: numVal(s.get("size")),
+            state: strVal(s.get("state")),
+            region: strVal(s.get("zone")),
+            createdAt: created
+        },
+        Json {},
+        "",
+        created
+    )
+}
+
+export func mapTemplate(s: Json, accountId: string) Json {
+    uuid := strVal(s.get("uuid"))
+    return makeInstance(
+        accountId,
+        "template",
+        uuid,
+        strVal(s.get("title")),
+        Json {
+            title: strVal(s.get("title")),
+            sizeGb: numVal(s.get("size")),
+            state: strVal(s.get("state")),
+            region: strVal(s.get("zone")),
+            templateType: strVal(s.get("template_type")),
+            created: strVal(s.get("created"))
+        },
+        Json { templateId: uuid },
+        "",
+        ""
+    )
+}
+
+func privateStorages(cfg: Json, http: HttpHostServices, kind: string) Json {
+    path := "/storage/private"
+    res := upcloudGet(cfg, http, path)
+    if !res.flag("ok") { return res }
+    unwrapped := unwrapList(res.get("body"), "storages", "storage", path)
+    if !unwrapped.flag("ok") { return unwrapped }
+    var out: Json[] = []
+    for s in unwrapped.rows("items") {
+        if strVal(s.get("type")) == kind {
+            out.push(s)
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listStorages(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    listRes := privateStorages(cfg, http, "normal")
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for s in listRes.rows("items") {
+        uuid := strVal(s.get("uuid"))
+        fullRes := upcloudGet(cfg, http, "/storage/" + uuid)
+        if fullRes.flag("ok") && fullRes.get("body").get("storage").kind() == "object" {
+            out.push(mapStorage(fullRes.get("body").get("storage"), accountId))
+        } else {
+            out.push(mapStorage(s, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBackups(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    listRes := privateStorages(cfg, http, "backup")
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for s in listRes.rows("items") { out.push(mapBackup(s, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func listTemplates(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    listRes := privateStorages(cfg, http, "template")
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for s in listRes.rows("items") { out.push(mapTemplate(s, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+// --- Networking ---
+
+export func mapNetwork(n: Json, accountId: string) Json {
+    nets := unwrap(n, "ip_networks", "ip_network")
+    var v4 = nets.length > 0 ? nets[0] : Json {}
+    for x in nets {
+        if strVal(x.get("family")) == "IPv4" {
+            v4 = x
+            break
+        }
+    }
+    servers := unwrap(n, "servers", "server")
+    uuid := strVal(n.get("uuid"))
+    return makeInstance(
+        accountId,
+        "network",
+        uuid,
+        strVal(n.get("name")),
+        Json {
+            name: strVal(n.get("name")),
+            region: strVal(n.get("zone")),
+            cidr: strVal(v4.get("address")),
+            dhcp: yesVal(v4.get("dhcp")),
+            router: strVal(n.get("router")),
+            serverCount: servers.length,
+            labels: labelsText(n.get("labels"))
+        },
+        Json { networkId: uuid },
+        "",
+        ""
+    )
+}
+
+export func listNetworks(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudGet(cfg, http, "/network")
+    if !res.flag("ok") { return res }
+    unwrapped := unwrapList(res.get("body"), "networks", "network", "/network")
+    if !unwrapped.flag("ok") { return unwrapped }
+    var out: Json[] = []
+    for n in unwrapped.rows("items") {
+        if strVal(n.get("type")) == "private" {
+            out.push(mapNetwork(n, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapRouter(r: Json, accountId: string) Json {
+    networks := unwrap(r, "attached_networks", "network")
+    routes := r.rows("static_routes")
+    var routeParts: string[] = []
+    for x in routes {
+        routeParts.push(strVal(x.get("route")) + " via " + strVal(x.get("nexthop")))
+    }
+    uuid := strVal(r.get("uuid"))
+    return makeInstance(
+        accountId,
+        "router",
+        uuid,
+        strVal(r.get("name")),
+        Json {
+            name: strVal(r.get("name")),
+            networkCount: networks.length,
+            staticRoutes: join(routeParts, ", "),
+            labels: labelsText(r.get("labels"))
+        },
+        Json { routerId: uuid },
+        "",
+        ""
+    )
+}
+
+export func listRouters(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudGet(cfg, http, "/router")
+    if !res.flag("ok") { return res }
+    unwrapped := unwrapList(res.get("body"), "routers", "router", "/router")
+    if !unwrapped.flag("ok") { return unwrapped }
+    var out: Json[] = []
+    for r in unwrapped.rows("items") { out.push(mapRouter(r, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func mapFloatingIp(ip: Json, accountId: string) Json {
+    address := strVal(ip.get("address"))
+    return makeInstance(
+        accountId,
+        "floating-ip",
+        address,
+        address,
+        Json {
+            address,
+            family: strVal(ip.get("family")),
+            region: strVal(ip.get("zone")),
+            serverId: strVal(ip.get("server")),
+            ptrRecord: strVal(ip.get("ptr_record"))
+        },
+        Json { ip: address },
+        "",
+        ""
+    )
+}
+
+export func listFloatingIps(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    path := "/ip_address"
+    res := upcloudGet(cfg, http, path)
+    if !res.flag("ok") { return res }
+    unwrapped := unwrapList(res.get("body"), "ip_addresses", "ip_address", path)
+    if !unwrapped.flag("ok") { return unwrapped }
+    var out: Json[] = []
+    for ip in unwrapped.rows("items") {
+        if yesVal(ip.get("floating")) {
+            out.push(mapFloatingIp(ip, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Kubernetes ---
+
+export func mapCluster(c: Json, accountId: string) Json {
+    groups := c.rows("node_groups")
+    var biggest = Json {}
+    var biggestCount = -1
+    var totalNodes = 0
+    for g in groups {
+        cnt := numVal(g.get("count"))
+        totalNodes = totalNodes + cnt
+        if cnt > biggestCount {
+            biggestCount = cnt
+            biggest = g
+        }
+    }
+    var cpFilter: string[] = []
+    for item in c.rows("control_plane_ip_filter") {
+        cpFilter.push(strVal(item))
+    }
+    uuid := strVal(c.get("uuid"))
+    return makeInstance(
+        accountId,
+        "kubernetes-cluster",
+        uuid,
+        strVal(c.get("name")),
+        Json {
+            name: strVal(c.get("name")),
+            region: strVal(c.get("zone")),
+            version: strVal(c.get("version")),
+            plan: strVal(c.get("plan")),
+            state: strVal(c.get("state")),
+            network: strVal(c.get("network")),
+            networkCidr: strVal(c.get("network_cidr")),
+            privateNodeGroups: c.flag("private_node_groups"),
+            controlPlaneIpFilter: join(cpFilter, ", "),
+            nodeGroupCount: groups.length,
+            nodeCount: totalNodes,
+            nodePlan: strVal(biggest.get("plan")),
+            labels: labelsText(c.get("labels"))
+        },
+        Json { clusterId: uuid },
+        "",
+        ""
+    )
+}
+
+export func mapNodeGroup(g: Json, cluster: Json, accountId: string) Json {
+    clusterId := strVal(cluster.get("uuid"))
+    name := strVal(g.get("name"))
+    return makeInstance(
+        accountId,
+        "node-group",
+        clusterId + "/" + name,
+        name,
+        Json {
+            name,
+            plan: strVal(g.get("plan")),
+            count: numVal(g.get("count")),
+            state: strVal(g.get("state")),
+            antiAffinity: g.flag("anti_affinity"),
+            clusterId,
+            region: strVal(cluster.get("zone"))
+        },
+        Json {},
+        accountId + ":kubernetes-cluster:" + clusterId,
+        ""
+    )
+}
+
+export func listKubernetes(cfg: Json, http: HttpHostServices) Json {
+    res := upcloudGet(cfg, http, "/kubernetes")
+    if !res.flag("ok") { return res }
+    return bareList(res.get("body"), "/kubernetes")
+}
+
+export func listClusters(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    kRes := listKubernetes(cfg, http)
+    if !kRes.flag("ok") { return kRes }
+    var out: Json[] = []
+    for c in kRes.rows("items") { out.push(mapCluster(c, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func listNodeGroups(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    kRes := listKubernetes(cfg, http)
+    if !kRes.flag("ok") { return kRes }
+    var out: Json[] = []
+    for c in kRes.rows("items") {
+        path := "/kubernetes/" + strVal(c.get("uuid")) + "/node-groups"
+        gRes := upcloudGet(cfg, http, path)
+        if gRes.flag("ok") {
+            checked := bareList(gRes.get("body"), path)
+            if !checked.flag("ok") { return checked }
+            for g in checked.rows("items") {
+                out.push(mapNodeGroup(g, c, accountId))
+            }
+        } else {
+            if gRes.flag("incompleteList") { return gRes }
+            if gRes.num("status") == 404 { continue }
+            embedded := c.get("node_groups")
+            if embedded.kind() != "array" { return gRes }
+            for g in embedded.list() {
+                out.push(mapNodeGroup(g, c, accountId))
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Databases ---
+
+export func mapDatabase(d: Json, accountId: string) Json {
+    props := d.get("properties").kind() == "object" ? d.get("properties") : Json {}
+    params := d.get("service_uri_params").kind() == "object" ? d.get("service_uri_params") : Json {}
+    maintenance := d.get("maintenance").kind() == "object" ? d.get("maintenance") : Json {}
+    backups := d.rows("backups")
+    meta := d.get("metadata").kind() == "object" ? d.get("metadata") : Json {}
+
+    var version = strVal(meta.get("pg_version"))
+    if version == "" { version = strVal(meta.get("mysql_version")) }
+    if version == "" { version = strVal(meta.get("valkey_version")) }
+    if version == "" { version = strVal(meta.get("opensearch_version")) }
+    if version == "" { version = strVal(props.get("version")) }
+
+    var ipFilter: string[] = []
+    for item in props.rows("ip_filter") { ipFilter.push(strVal(item)) }
+
+    uuid := strVal(d.get("uuid"))
+    title := strVal(d.get("title"))
+    name := strVal(d.get("name"))
+    created := strVal(d.get("create_time"))
+    host := strVal(params.get("host"))
+    port := strVal(params.get("port"))
+    return makeInstance(
+        accountId,
+        "database",
+        uuid,
+        title != "" ? title : name,
+        Json {
+            title,
+            "type": strVal(d.get("type")),
+            version,
+            region: strVal(d.get("zone")),
+            state: strVal(d.get("state")),
+            powered: d.flag("powered"),
+            plan: strVal(d.get("plan")),
+            nodeCount: numVal(d.get("node_count")),
+            host,
+            port,
+            publicAccess: props.flag("public_access"),
+            ipFilter: join(ipFilter, ", "),
+            maintenanceDow: strVal(maintenance.get("dow")),
+            maintenanceTime: strVal(maintenance.get("time")),
+            terminationProtection: d.flag("termination_protection"),
+            backupCount: backups.length,
+            labels: labelsText(d.get("labels")),
+            created
+        },
+        Json {
+            host,
+            port,
+            username: strVal(params.get("user")),
+            database: strVal(params.get("dbname"))
+        },
+        "",
+        created
+    )
+}
+
+export func listDatabases(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudPaged(cfg, http, "/database")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.rows("items") { out.push(mapDatabase(d, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func mapDatabaseUser(u: Json, databaseId: string, accountId: string) Json {
+    username := strVal(u.get("username"))
+    return makeInstance(
+        accountId,
+        "database-user",
+        databaseId + "/" + username,
+        username,
+        Json {
+            username,
+            "type": strVal(u.get("type")),
+            databaseId
+        },
+        Json {},
+        accountId + ":database:" + databaseId,
+        ""
+    )
+}
+
+export func mapLogicalDb(d: Json, databaseId: string, accountId: string) Json {
+    name := strVal(d.get("name"))
+    return makeInstance(
+        accountId,
+        "database-db",
+        databaseId + "/" + name,
+        name,
+        Json { name, databaseId },
+        Json {},
+        accountId + ":database:" + databaseId,
+        ""
+    )
+}
+
+export func listDatabaseUsers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dbsRes := upcloudPaged(cfg, http, "/database")
+    if !dbsRes.flag("ok") { return dbsRes }
+    var out: Json[] = []
+    for d in dbsRes.rows("items") {
+        dbId := strVal(d.get("uuid"))
+        parentId := accountId + ":database:" + dbId
+        path := "/database/" + dbId + "/users"
+        rawRes := upcloudGet(cfg, http, path)
+        var stepRes = rawRes
+        if rawRes.flag("ok") {
+            stepRes = bareList(rawRes.get("body"), path)
+        }
+        handled := handleChildrenResult(parentId, stepRes)
+        if !handled.flag("ok") { return handled }
+        for u in handled.rows("items") {
+            out.push(mapDatabaseUser(u, dbId, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listLogicalDbs(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dbsRes := upcloudPaged(cfg, http, "/database")
+    if !dbsRes.flag("ok") { return dbsRes }
+    var out: Json[] = []
+    for d in dbsRes.rows("items") {
+        dbType := strVal(d.get("type"))
+        if dbType != "pg" && dbType != "mysql" { continue }
+        dbId := strVal(d.get("uuid"))
+        parentId := accountId + ":database:" + dbId
+        path := "/database/" + dbId + "/databases"
+        rawRes := upcloudGet(cfg, http, path)
+        var stepRes = rawRes
+        if rawRes.flag("ok") {
+            stepRes = bareList(rawRes.get("body"), path)
+        }
+        handled := handleChildrenResult(parentId, stepRes)
+        if !handled.flag("ok") { return handled }
+        for x in handled.rows("items") {
+            out.push(mapLogicalDb(x, dbId, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Load balancers ---
+
+export func mapLoadBalancer(lb: Json, accountId: string) Json {
+    networks := lb.rows("networks")
+    var pub = Json {}
+    var priv = Json {}
+    for n in networks {
+        t := strVal(n.get("type"))
+        if !pub.present() && t == "public" { pub = n }
+        if !priv.present() && t == "private" { priv = n }
+    }
+    backends := lb.rows("backends")
+    var memberCount = 0
+    for b in backends {
+        memberCount = memberCount + b.rows("members").length
+    }
+    dnsName := strVal(pub.get("dns_name")) != "" ? strVal(pub.get("dns_name")) : strVal(lb.get("dns_name"))
+    netId := strVal(priv.get("uuid")) != "" ? strVal(priv.get("uuid")) : strVal(lb.get("network_uuid"))
+    created := strVal(lb.get("created_at"))
+    return makeInstance(
+        accountId,
+        "load-balancer",
+        strVal(lb.get("uuid")),
+        strVal(lb.get("name")),
+        Json {
+            name: strVal(lb.get("name")),
+            region: strVal(lb.get("zone")),
+            plan: strVal(lb.get("plan")),
+            configuredStatus: strVal(lb.get("configured_status")),
+            operationalState: strVal(lb.get("operational_state")),
+            dnsName,
+            frontendCount: lb.rows("frontends").length,
+            backendCount: backends.length,
+            memberCount,
+            network: netId,
+            maintenanceDow: strVal(lb.get("maintenance_dow")),
+            labels: labelsText(lb.get("labels"))
+        },
+        Json { hostname: dnsName },
+        "",
+        created
+    )
+}
+
+export func listLoadBalancers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudPaged(cfg, http, "/load-balancer")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for lb in res.rows("items") { out.push(mapLoadBalancer(lb, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+// --- Managed Object Storage ---
+
+export func publicEndpoint(s: Json) string {
+    eps := s.rows("endpoints")
+    var chosen = eps.length > 0 ? eps[0] : Json {}
+    for e in eps {
+        if strVal(e.get("type")) == "public" {
+            chosen = e
+            break
+        }
+    }
+    host := strVal(chosen.get("domain_name"))
+    return host != "" ? "https://" + host : ""
+}
+
+export func mapObjectStorage(s: Json, accountId: string, metrics: Json) Json {
+    ep := publicEndpoint(s)
+    var fields = Json {
+        name: strVal(s.get("name")),
+        region: strVal(s.get("region")),
+        configuredStatus: strVal(s.get("configured_status")),
+        operationalState: strVal(s.get("operational_state")),
+        endpoint: ep,
+        labels: labelsText(s.get("labels"))
+    }
+    if metrics.kind() == "object" {
+        fields = fields.set("totalObjects", jsonValue(numVal(metrics.get("total_objects"))))
+        gb := round((numVal(metrics.get("total_size_bytes")) / 1000000000) * 100) / 100
+        fields = fields.set("totalSizeGb", jsonValue(gb))
+    }
+    return makeInstance(
+        accountId,
+        "object-storage",
+        strVal(s.get("uuid")),
+        strVal(s.get("name")),
+        fields,
+        Json { endpoint: ep },
+        "",
+        strVal(s.get("created_at"))
+    )
+}
+
+export func listObjectStorages(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudPaged(cfg, http, "/object-storage-2")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        mRes := upcloudGet(cfg, http, "/object-storage-2/" + strVal(s.get("uuid")) + "/metrics")
+        metrics := mRes.flag("ok") ? mRes.get("body") : jsonValue(null)
+        out.push(mapObjectStorage(s, accountId, metrics))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapBucket(b: Json, serviceId: string, accountId: string) Json {
+    name := strVal(b.get("name"))
+    return makeInstance(
+        accountId,
+        "bucket",
+        serviceId + "/" + name,
+        name,
+        Json {
+            name,
+            serviceId,
+            totalObjects: numVal(b.get("total_objects")),
+            totalSizeBytes: numVal(b.get("total_size_bytes"))
+        },
+        Json {},
+        accountId + ":object-storage:" + serviceId,
+        ""
+    )
+}
+
+export func mapOsUser(u: Json, serviceId: string, accountId: string) Json {
+    username := strVal(u.get("username"))
+    var policyNames: string[] = []
+    for p in u.rows("policies") {
+        pn := strVal(p.get("name"))
+        if pn != "" { policyNames.push(pn) }
+    }
+    return makeInstance(
+        accountId,
+        "object-storage-user",
+        serviceId + "/" + username,
+        username,
+        Json {
+            username,
+            policies: join(policyNames, ", "),
+            accessKeyCount: u.rows("access_keys").length,
+            serviceId
+        },
+        Json {},
+        accountId + ":object-storage:" + serviceId,
+        ""
+    )
+}
+
+export func listBuckets(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudPaged(cfg, http, "/object-storage-2")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        serviceId := strVal(s.get("uuid"))
+        parentId := accountId + ":object-storage:" + serviceId
+        bRes := handleChildrenResult(parentId, upcloudPaged(cfg, http, "/object-storage-2/" + serviceId + "/buckets"))
+        if !bRes.flag("ok") { return bRes }
+        for b in bRes.rows("items") {
+            out.push(mapBucket(b, serviceId, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listOsUsers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudPaged(cfg, http, "/object-storage-2")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        serviceId := strVal(s.get("uuid"))
+        parentId := accountId + ":object-storage:" + serviceId
+        uRes := handleChildrenResult(parentId, upcloudPaged(cfg, http, "/object-storage-2/" + serviceId + "/users"))
+        if !uRes.flag("ok") { return uRes }
+        for u in uRes.rows("items") {
+            out.push(mapOsUser(u, serviceId, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Account ---
+
+export func mapAccount(a: Json, accountId: string, currency: string) Json {
+    limits := a.get("resource_limits")
+    var limitParts: string[] = []
+    if limits.kind() == "object" {
+        for k in limits.keys() {
+            limitParts.push(k + ": " + strVal(limits.get(k)))
+        }
+    }
+    username := strVal(a.get("username"))
+    return makeInstance(
+        accountId,
+        "account",
+        "account",
+        username != "" ? username : "UpCloud account",
+        Json {
+            username,
+            credits: round(numVal(a.get("credits"))) / 100,
+            currency,
+            limits: join(limitParts, ", ")
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func accountCurrency(cfg: Json, http: HttpHostServices, username: string) string {
+    res := upcloudGet(cfg, http, "/account/details/" + encodeUrlComponent(username))
+    if !res.flag("ok") { return "EUR" }
+    acc := res.get("body").get("account")
+    curr := acc.kind() == "object" ? strVal(acc.get("currency")) : ""
+    return curr != "" ? curr : "EUR"
+}
+
+export func listAccount(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := upcloudGet(cfg, http, "/account")
+    if !res.flag("ok") { return res }
+    a := res.get("body").get("account").kind() == "object" ? res.get("body").get("account") : Json {}
+    curr := accountCurrency(cfg, http, strVal(a.get("username")))
+    return Json { ok: true, items: [mapAccount(a, accountId, curr)] }
+}

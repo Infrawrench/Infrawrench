@@ -1,0 +1,71 @@
+import { jsonValue } from "std/json"
+import { fieldString, fieldBool, tfStr, tfBool, tfRef, tfMap } from "@infrawrench/ship-plugin-base"
+import { parseLabels } from "./mappers"
+
+export func mapGrafanaTerraformResource(resource: Json) Json {
+    if resource.text("resourceTypeId") != "stack" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    slug := fieldString(fields, "slug") != "" ? fieldString(fields, "slug") : resource.text("externalId")
+    if slug == "" {
+        return jsonValue(null)
+    }
+    stackName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : (resource.text("displayName") != "" ? resource.text("displayName") : slug)
+    var attributes = Json {
+        name: tfStr(stackName),
+        slug: tfStr(slug)
+    }
+    region := fieldString(fields, "region")
+    if region != "" {
+        attributes = attributes.set("region_slug", tfStr(region))
+    }
+    description := fieldString(fields, "description")
+    if description != "" {
+        attributes = attributes.set("description", tfStr(description))
+    }
+    parsed := parseLabels(fieldString(fields, "labels"))
+    if parsed.flag("ok") {
+        lbls := parsed.get("labels")
+        if lbls.kind() == "object" && lbls.keys().length > 0 {
+            var tfEntries = Json {}
+            for k in lbls.keys() {
+                tfEntries = tfEntries.set(k, tfStr(lbls.text(k)))
+            }
+            attributes = attributes.set("labels", tfMap(tfEntries))
+        }
+    }
+    attributes = attributes.set("delete_protection", tfBool(fieldBool(fields, "deleteProtection")))
+    return Json {
+        resource: Json {
+            "type": "grafana_cloud_stack",
+            name: slug,
+            attributes,
+            importId: slug,
+            comments: [
+                "Changing region_slug destroys and recreates the stack. Import before applying."
+            ]
+        }
+    }
+}
+
+export func grafanaCloudTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "grafana",
+            source: "grafana/grafana",
+            version: "~> 4.0"
+        },
+        providerConfig: Json {
+            cloud_access_policy_token: tfRef("var.grafana_cloud_access_policy_token")
+        },
+        variables: [
+            Json {
+                name: "grafana_cloud_access_policy_token",
+                description: "Grafana Cloud access policy token with the stacks scopes",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["stack"]
+    }
+}

@@ -1,0 +1,153 @@
+import { slice } from "std/collections"
+import { round } from "std/math"
+import { amount } from "../../records"
+import { primary, secondary } from "../styles"
+import { Alert } from "./controls"
+import { describeTagRule } from "./tagModel"
+
+export func StatsSummary(stats: Json, preview: bool) {
+    if stats.rows("currencies").length == 0 {
+        return <p class="mt-2 text-xs text-on-surface-muted">No spend in the evaluated range yet.</p>
+    }
+    return (
+        <div class="mt-3 flex flex-col gap-2 text-xs">
+            {stats.text("from") != "" && stats.text("to") != "" ? (
+                <p class="text-on-surface-muted">{"Evaluated over " + stats.text("from") + " to " + stats.text("to") + ". " + stats.num("distinctValues") + " distinct values."}</p>
+            ) : null}
+            {stats.rows("currencies").map((c) => (
+                <div class="flex flex-col gap-1">
+                    <span class="text-on-surface-secondary whitespace-normal">
+                        {"" + (c.num("total") == 0 ? 0 : round((c.num("total")-c.num("unmatched")) / c.num("total")*1000)/10) + "% of " + amount(c.num("total"),c.text("currency")) + " matched a rule. " + amount(c.num("unmatched"),c.text("currency")) + " did not."}
+                    </span>
+                    {preview ? c.rows("byRule").map((value,i) => (
+                        <span class="text-on-surface-muted">{"Rule " + (i+1) + ": " + amount(value.asNum(),c.text("currency"))}</span>
+                    )) : null}
+                    <div class="flex flex-wrap gap-1.5">
+                        {slice(c.rows("topValues"),0,preview ? 10 : 5).map((value) => (
+                            <span class="rounded bg-surface-overlay px-2 py-0.5 text-on-surface-secondary">{value.text("value") + " · " + amount(value.num("amount"),c.text("currency"))}</span>
+                        ))}
+                    </div>
+                </div>
+            ))}
+            {stats.num("metricFallbackDays") > 0 ? (
+                <p class="text-warning whitespace-normal">{"" + stats.num("metricFallbackDays") + " days had no complete business metric values, so their split carried the last good weights forward (or split evenly)."}</p>
+            ) : null}
+        </div>
+    )
+}
+
+func processing(tags: Json[]) bool {
+    for tag in tags {
+        state := tag.get("status").text("state")
+        if state == "pending" || state == "processing" { return true }
+    }
+    return false
+}
+
+func TagCard(row: Json, page: Json, onAction: (job: Json) => void) {
+    status := row.get("status")
+    state := status.text("state")
+    busy := page.text("pending") != ""
+    return (
+        <div class="flex flex-col border border-border rounded-xl p-4">
+            <div class="flex items-start justify-between gap-3">
+                <div class="flex flex-col min-w-0">
+                    <div class="flex items-center gap-2">
+                        <span class="font-medium truncate">{row.text("name")}</span>
+                        <code class="text-xs text-on-surface-muted">{"virtual_tag['" + row.text("key") + "']"}</code>
+                        <span class={"px-2 py-0.5 text-[11px] rounded-md border " + (state == "ready" ? "text-success border-success/40" : state == "failed" ? "text-danger border-danger/40" : "text-on-surface-muted border-border")}>
+                            {state == "ready" ? "Ready" : state == "failed" ? "Failed" : state == "processing" ? "Processing" : "Queued"}
+                        </span>
+                    </div>
+                    {row.text("description") != "" ? <p class="text-xs mt-1 text-on-surface-muted whitespace-normal">{row.text("description")}</p> : null}
+                </div>
+                {page.flag("write") ? (
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button class={secondary()} disabled={busy} onClick={() => { onAction(Json { action: "edit", row }) }}>Edit</button>
+                        <button class="text-xs text-on-surface-secondary hover:text-on-surface underline" disabled={busy} onClick={() => { onAction(Json { action: "reprocess", row }) }}>Reprocess</button>
+                        <button class="text-xs text-danger hover:text-danger-strong" disabled={busy} onClick={() => {
+                            onAction(Json { action: "delete", row, question: "Delete the virtual tag \"" + row.text("name") + "\"?" })
+                        }}>Delete</button>
+                    </div>
+                ) : null}
+            </div>
+            <div class="mt-3 flex flex-col gap-1 text-xs text-on-surface-secondary">
+                {row.rows("rules").map((rule,i) => <span class="truncate">{"" + (i+1) + ". " + describeTagRule(rule,page.rows("metrics"))}</span>)}
+                {row.text("defaultValue") != "" ? <span class="text-on-surface-muted">{"Everything else: " + row.text("defaultValue")}</span> : null}
+            </div>
+            {state == "failed" && status.text("error") != "" ? <p role="alert" class="mt-2 text-xs text-danger whitespace-normal">{status.text("error")}</p> : null}
+            {status.get("stats").present() ? <StatsSummary stats={status.get("stats")} preview={false} /> : null}
+        </div>
+    )
+}
+
+export func VirtualTags(page: Json, loading: bool, onAction: (job: Json) => void) {
+    tags := page.rows("items")
+    return (
+        <div class="flex flex-col gap-4 max-w-3xl w-full shrink-0" intervalMs={processing(tags) ? 5000 : 0}
+            onTick={() => { if !loading && page.text("pending") == "" { onAction(Json { action: "refresh" }) } }}>
+            <div class="flex flex-col gap-1">
+                <div class="flex items-center justify-between gap-3">
+                    <h2 class="text-base font-semibold text-on-surface">Virtual tags</h2>
+                    {page.flag("write") ? <button class={primary()} disabled={page.text("pending") != ""} onClick={() => { onAction(Json { action: "edit" }) }}>New virtual tag</button> : null}
+                </div>
+                <p class="text-sm text-on-surface-secondary whitespace-normal">Tags computed from your own rules: merge spellings like env and ENV, assign values by cost filter, or split shared costs by percentage or business metric. The first matching rule wins.</p>
+                <p class="text-sm text-on-surface-muted whitespace-normal">{"Use a virtual tag anywhere a tag works, including in another virtual tag's rules (for example a business unit built from team). It is computed at report time and never changes collected spend or totals."}</p>
+            </div>
+            <Alert page={page} onAction={onAction} />
+            {page.flag("loaded") && tags.length == 0 ? <p class="text-sm text-on-surface-muted">No virtual tags yet.</p> : null}
+            {tags.map((row) => <TagCard row={row} page={page} onAction={onAction} />)}
+            {page.flag("loaded") && !page.flag("write") ? <p class="text-xs text-on-surface-muted">Changing these needs the costs:write permission.</p> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains, assertJsonEq, renderHtml, controlClick } from "std/testing"
+
+    [test]
+    func failed_virtual_tag_retains_coverage_and_dispatches_reprocess_and_delete() {
+        var jobs: Json[] = []
+        tag := Json {
+            id: "tag-team",
+            name: "Team",
+            key: "team",
+            rules: [],
+            status: Json {
+                state: "failed",
+                error: "A referenced metric was removed",
+                stats: Json {
+                    currencies: [
+                        Json {
+                            currency: "USD",
+                            total: 40,
+                            unmatched: 10,
+                            topValues: [Json { value: "Support", amount: 30 }],
+                        },
+                    ],
+                    metricFallbackDays: 2,
+                },
+            },
+        }
+        view := VirtualTags(
+            Json { scope: "fixture", loaded: true, write: true, items: [tag] },
+            false,
+            (job: Json) => { jobs.push(job) },
+        )
+        markup := renderHtml(view)
+        assertContains(markup, "A referenced metric was removed")
+        assertContains(markup, "75% of")
+        assertContains(markup, "Support")
+        assertContains(markup, "2 days had no complete business metric values")
+
+        controlClick(view, "Reprocess")
+        controlClick(view, "Delete")
+        assertEq(jobs.length, 2)
+        assertEq(jobs[0].text("action"), "reprocess")
+        assertJsonEq(jobs[0].get("row"), tag)
+        assertEq(jobs[1].text("action"), "delete")
+        assertJsonEq(jobs[1].get("row"), tag)
+        assertEq(jobs[1].text("question"), "Delete the virtual tag \"Team\"?")
+    }
+}

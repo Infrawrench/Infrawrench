@@ -1,0 +1,145 @@
+import { concatBytes, utf8 } from "std/bytes"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, floor, parseNumber } from "std/math"
+import { TcpConn, tcpReadExact, tcpReadLine, tcpWrite } from "std/net"
+import { join, len, split, startsWith, stripPrefix, substring, toUpper, trim } from "std/str"
+import { ClientReply, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { hostAndPort, onEndpoint } from "@infrawrench/ship-providers/drivers/endpoints"
+
+// One Memcached command, in its text protocol.
+
+const LARGEST_VALUE = 134217728
+
+func bad(message: string) ClientReply { return ClientReply.Err(message, 400) }
+func said(text: string) ClientReply { return ClientReply.Ok(jsonValue(text)) }
+
+func line(conn: TcpConn) ClientReply {
+    return match tcpReadLine(conn, 65536) {
+        ok(b) => {
+            text := b.text()
+            for failure in ["ERROR", "CLIENT_ERROR", "SERVER_ERROR"] { if text == failure || startsWith(text, failure + " ") { return bad("Memcached: " + text) } }
+            return said(text)
+        },
+        err(e) => ClientReply.Err(e.message, 502),
+    }
+}
+
+func ask(conn: TcpConn, command: string) ClientReply {
+    return match tcpWrite(conn, utf8(command + "\r\n")) { ok(_) => line(conn), err(e) => ClientReply.Err(e.message, 502), }
+}
+
+// A key that could not be mistaken for the rest of the command.
+func plainKey(key: string) bool {
+    bytes := utf8(key)
+    if bytes.size() == 0 || bytes.size() > 250 { return false }
+    var i = 0
+    for i < bytes.size() {
+        if bytes.at(i) <= 32 || bytes.at(i) == 127 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func read(conn: TcpConn, key: string) ClientReply {
+    first := ask(conn, "get " + key)
+    if !replyOk(first) { return first }
+    words := split(replyJson(first).asText(), " ")
+    if words[0] == "END" { return ClientReply.Ok(jsonValue(null)) }
+    size := words.length >= 4 ? parseNumber(words[3]) : -1
+    if words[0] != "VALUE" || !finite(size) || size < 0 || size > LARGEST_VALUE { return ClientReply.Err("Memcached answered with something unexpected", 502) }
+    return match tcpReadExact(conn, size + 2) {
+        ok(body) => {
+            value := body.slice(0, size)
+            return said(value.validUtf8() ? value.text() : "(binary, " + size + " bytes) " + value.base64())
+        },
+        err(e) => ClientReply.Err(e.message, 502),
+    }
+}
+
+func write(conn: TcpConn, key: string, value: string, expires: string) ClientReply {
+    age := expires == "" ? 0 : parseNumber(expires)
+    if !finite(age) || floor(age) != age { return bad("The expiry must be a whole number of seconds") }
+    body := utf8(value)
+    message := concatBytes([utf8("set " + key + " 0 " + age + " " + body.size() + "\r\n"), body, utf8("\r\n")])
+    reply := match tcpWrite(conn, message) { ok(_) => line(conn), err(e) => ClientReply.Err(e.message, 502), }
+    return replyOk(reply) ? said(replyJson(reply).asText() == "STORED" ? "STORED" : "NOT STORED") : reply
+}
+
+func stats(conn: TcpConn) ClientReply {
+    var out = Json {}
+    var next = ask(conn, "stats")
+    for replyOk(next) {
+        text := replyJson(next).asText()
+        if text == "END" { return ClientReply.Ok(out) }
+        words := split(text, " ")
+        if words.length < 3 || words[0] != "STAT" { return ClientReply.Err("Memcached answered with something unexpected", 502) }
+        out = out.set(words[1], substring(text, len("STAT " + words[1] + " "), len(text)))
+        next = line(conn)
+    }
+    return next
+}
+
+func perform(conn: TcpConn, name: string, server: string, args: string[]) ClientReply {
+    key := args.length > 0 ? args[0] : ""
+    if name == "GET" { return read(conn, key) }
+    if name == "SET" { return write(conn, key, args.length > 1 ? args[1] : "", args.length > 2 ? args[2] : "") }
+    if name == "DELETE" || name == "DEL" {
+        reply := ask(conn, "delete " + key)
+        return replyOk(reply) ? said(replyJson(reply).asText() == "DELETED" ? "DELETED" : "NOT FOUND") : reply
+    }
+    if name == "FLUSH" || name == "FLUSH_ALL" { return ask(conn, "flush_all") }
+    reply := stats(conn)
+    if !replyOk(reply) { return reply }
+    all := replyJson(reply)
+    if name == "VERSION" { return said(server + ": " + (all.text("version") != "" ? all.text("version") : "?")) }
+    var lines: string[] = ["# " + server]
+    for k in all.keys() { lines.push(k + ": " + all.text(k)) }
+    return said(join(lines, "\n"))
+}
+
+const KEYED = ["GET", "SET", "DELETE", "DEL"]
+const EVERYWHERE = ["STATS", "VERSION", "FLUSH", "FLUSH_ALL"]
+
+// `servers` is a list with commas, with or without memcached://
+export func memcachedCommand(servers: string, args: Json[]) ClientReply {
+    var words: string[] = []
+    for arg in args { words.push(arg.kind() == "string" ? arg.asText() : arg.encode()) }
+    name := words.length > 0 ? toUpper(trim(words[0])) : ""
+    if !includes(KEYED, name) && !includes(EVERYWHERE, name) { return bad("Unknown Memcached command: " + name) }
+    var rest: string[] = []
+    for i, word := range words { if i > 0 { rest.push(word) } }
+    if includes(KEYED, name) && !plainKey(rest.length > 0 ? rest[0] : "") { return bad("A Memcached key is 1 to 250 bytes, without spaces or control characters") }
+    var hosts: string[] = []
+    for item in split(stripPrefix(stripPrefix(trim(servers), "memcacheds://"), "memcached://"), ",") { if trim(item) != "" { hosts.push(trim(item)) } }
+    if hosts.length == 0 { return bad("The connection string names no host") }
+    // Which server holds a key depends on how the application that wrote it
+    // spreads them, which a guess here could get wrong without saying so.
+    if hosts.length > 1 && includes(KEYED, name) { return bad("This account lists " + hosts.length + " Memcached servers. Connect the one that holds the key to read or change it.") }
+    var out: string[] = []
+    for host in hosts {
+        reply := onServer(host, name, rest)
+        if !replyOk(reply) || hosts.length == 1 { return reply }
+        out.push(replyJson(reply).asText())
+    }
+    return said(name == "FLUSH" || name == "FLUSH_ALL" ? "OK" : join(out, name == "STATS" ? "\n\n" : "\n"))
+}
+
+func onServer(host: string, name: string, args: string[]) ClientReply {
+    if len(host) > 0 && split(host, "@").length > 1 { return bad("Memcached logins are not supported by this server yet.") }
+    return onEndpoint("Memcached host", hostAndPort(host, 11211), Json { timeoutMs: 5000 }, (message: string) => message, (conn: TcpConn) => perform(conn, name, host, args))
+}
+
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func a_key_cannot_carry_a_command() {
+        assert(plainKey("user:1"))
+        assert(plainKey("é"))
+        for bad in ["", "a b", "a\r\nflush_all", "a\tb"] { assert(!plainKey(bad)) }
+        assert(!replyOk(memcachedCommand("1.1.1.1", [jsonValue("get"), jsonValue("a\r\nflush_all")])))
+        assert(!replyOk(memcachedCommand("a,b", [jsonValue("get"), jsonValue("k")])))
+        assert(!replyOk(memcachedCommand("127.0.0.1", [jsonValue("stats")])))
+    }
+}

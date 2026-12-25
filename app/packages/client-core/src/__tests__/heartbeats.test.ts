@@ -122,6 +122,18 @@ describe("presentation", () => {
     );
   });
 
+  it("quotes each ping URL as one POSIX shell argument", () => {
+    const url = "https://example.test/ping/it's-$HOME&more";
+    const lines = heartbeatCurlSnippet(url)
+      .split("\n")
+      .filter((line) => line.includes("curl "));
+    expect(lines).toHaveLength(3);
+    for (const line of lines) {
+      expect(line).toContain("-- 'https://example.test/ping/it'\\''s-$HOME&more");
+      expect(line.endsWith("'")).toBe(true);
+    }
+  });
+
   it("builds the three ping URLs and the snippet from them", () => {
     const urls = heartbeatPingUrls("https://app.example.test/api/ping/abc/");
     expect(urls).toEqual({

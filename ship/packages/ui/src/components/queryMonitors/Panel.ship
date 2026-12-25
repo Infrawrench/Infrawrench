@@ -1,0 +1,156 @@
+import { jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { QueryEditor } from "./Editor"
+import { queryMonitors, submitQuery, queryBadge, queryPrimary } from "./model"
+
+func QueryCard(row: string, write: bool, busy: bool, edit: () => void, remove: () => void) {
+    return (
+        <div class="flex flex-col rounded-xl border border-border p-4">
+            <div class="flex flex-wrap items-center gap-3">
+                <span class="text-sm font-medium text-on-surface">{jsonField(row,"name")}</span>
+                <span class={queryBadge(jsonField(row,"state"))}>{jsonField(row,"label")}</span>
+                {jsonField(row,"enabled") != "true" ? (<span class="rounded-md bg-surface-overlay px-2 py-0.5 text-xs text-on-surface-faint">Paused</span>) : null}
+                <span class="text-xs text-on-surface-tertiary">{jsonField(row,"condition")}</span>
+                <span class="text-xs text-on-surface-faint">{jsonField(row,"last")}</span>
+                <div class="flex-1" />
+                {write ? (
+                    <div class="flex gap-2 items-center">
+                        <button class="rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary" disabled={busy} onClick={edit}>Edit</button>
+                        <button class="text-xs text-danger underline disabled:opacity-50" disabled={busy} onClick={remove}>Delete</button>
+                    </div>
+                ) : null}
+            </div>
+            {jsonField(row,"description") != "" ? (<span class="mt-1 text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"description")}</span>) : null}
+            {jsonField(row,"error") != "" ? (<span class="mt-1 text-xs text-warning whitespace-normal">{jsonField(row,"error")}</span>) : null}
+            <pre class="mt-2 whitespace-pre-wrap font-mono text-xs text-on-surface-faint">{jsonField(row,"sql")}</pre>
+        </div>
+    )
+}
+
+export func QueryMonitorsPanel(org: string, token: string, workspace: number, write: bool) {
+    var scope = ""
+    var view = ""
+    var loaded = false
+    var busy = false
+    var request = 0
+    var issue = ""
+    var editing = ""
+    var draft = ""
+    var sample = ""
+    var action = ""
+    var removal = ""
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        loaded = false
+        view = ""
+        editing = ""
+        draft = ""
+        sample = ""
+        action = ""
+    }
+    if org != "" && token != "" && !loaded {
+        loaded = true
+        busy = true
+        issue = ""
+        request = request + 1
+        ticket := request
+        spawn (() => {
+            data := queryMonitors(org,token)
+            if ticket != request || scope != context { return }
+            busy = false
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    if action != "" && !busy && write {
+        busy = true
+        issue = ""
+        sample = ""
+        request = request + 1
+        seq := request
+        id := action == "delete" ? removal : jsonField(editing,"id")
+        removal = ""
+        saved := draft
+        operation := action
+        action = ""
+        spawn (() => {
+            response := submitQuery(org,token,operation,id,saved)
+            if seq != request || context != scope { return }
+            busy = false
+            issue = jsonField(response,"error")
+            if issue == "" {
+                if operation == "test" {
+                    sample = response
+                } else {
+                    loaded = false
+                    draft = ""
+                    editing = ""
+                }
+            }
+        })()
+    }
+    local := org == "" || token == ""
+    rows := jsonSubArray(view,"rows")
+    canCreate := jsonFieldKind(view,"draft") == "object"
+    return (
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto p-6">
+            <h1 class="text-xl font-semibold mb-1 text-on-surface">Query monitors</h1>
+            <span class="text-sm text-on-surface-muted mb-6 whitespace-normal">{local ? "Query monitors run on a cloud schedule. Sign in to an organization to use them." : "Watch what your data says, like a table that stopped growing or a filling dead-letter queue. One read-only query, on a schedule, with a threshold."}</span>
+            {issue != "" && view == "" ? (
+                <div role="alert" class="flex gap-2 text-sm text-danger">
+                    <span class="whitespace-normal">{"Couldn't load the monitors: " + issue}</span>
+                    <button class="underline" disabled={busy} onClick={() => { loaded = false }}>Retry</button>
+                </div>
+            ) : null}
+            {view == "" && busy ? (<span role="status" class="text-sm text-on-surface-faint">Loading monitors…</span>) : null}
+            {issue != "" && view != "" ? (<span class="mb-4 text-xs text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+            {view != "" && write && draft == "" ? (
+                <div class="flex mb-4">
+                    <button disabled={busy || !canCreate} class={queryPrimary()} onClick={() => {
+                        draft = jsonField(view,"draft")
+                        editing = ""
+                        sample = ""
+                        issue = ""
+                    }}>{canCreate ? "New monitor" : "Connect a database account first"}</button>
+                </div>
+            ) : null}
+            {draft != "" && write ? (
+                <QueryEditor view={view} row={editing} draft={draft} result={sample} busy={busy}
+                    change={(next: string) => { draft = next; sample = ""; issue = "" }}
+                    act={(kind: string) => {
+                        if kind == "cancel" {
+                            draft = ""
+                            editing = ""
+                            sample = ""
+                            issue = ""
+                            if busy {
+                                request = request + 1
+                                loaded = false
+                            }
+                        } else if !busy {
+                            action = kind
+                        }
+                    }} />
+            ) : null}
+            {view != "" && rows.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No monitors yet. A good first one is the query you run by hand every morning.</span>
+            ) : null}
+            <div class="flex flex-col gap-2">
+                {rows.map((row) => (
+                    <QueryCard row={row} write={write} busy={busy}
+                        edit={() => {
+                            editing = row
+                            draft = jsonField(row,"draft")
+                            sample = ""
+                            issue = ""
+                        }}
+                        remove={() => {
+                            if busy || !write { return }
+                            removal = jsonField(row,"id")
+                            action = "delete"
+                        }} />
+                ))}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,118 @@
+import { jsonValue } from "std/json"
+import { appendQuery, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func machinesApiUrl() string {
+    return "https://api.machines.dev"
+}
+
+export func vendorName() string {
+    return "Fly"
+}
+
+export func flyContext(token: string, caCert: string) Json {
+    return Json {
+        token,
+        caCert,
+        headers: Json {
+            Authorization: "Bearer " + token
+        }
+    }
+}
+
+export func flyRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: vendorName(),
+        url: machinesApiUrl() + fullPath,
+        errorPath: path,
+        method,
+        headers: ctx.get("headers"),
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+export func flyGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return flyRequest(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func flyPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return flyRequest(ctx, httpService, "POST", path, query, body)
+}
+
+export func flyPut(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return flyRequest(ctx, httpService, "PUT", path, query, body)
+}
+
+export func flyDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return flyRequest(ctx, httpService, "DELETE", path, query, jsonValue(null))
+}
+
+export func flyRest(ctx: Json, httpService: HttpHostServices, url: string, errorPath: string) Json {
+    return typedRestRequest(Json {
+        vendor: vendorName(),
+        url,
+        errorPath,
+        method: "GET",
+        headers: ctx.get("headers"),
+        caCert: ctx.text("caCert"),
+        responseAs: "json"
+    }, httpService)
+}
+
+func isFalsyJson(val: Json) bool {
+    if !val.present() { return true }
+    k := val.kind()
+    if k == "null" || k == "missing" { return true }
+    if k == "boolean" { return !val.asBool() }
+    if k == "number" { return val.asNum() == 0 }
+    if k == "string" { return val.asText() == "" }
+    return false
+}
+
+export func flyList(body: Json, path: string, key: string) Json {
+    if key == "" {
+        if body.kind() == "null" {
+            return Json { ok: true, items: [] }
+        }
+        return requireListPage(body, vendorName(), path, "")
+    }
+    if body.kind() == "object" {
+        val := body.get(key)
+        if val.kind() == "null" {
+            return Json { ok: true, items: [] }
+        }
+        if !val.exists() {
+            var allFalsy = true
+            for k in body.keys() {
+                if !isFalsyJson(body.get(k)) {
+                    allFalsy = false
+                    break
+                }
+            }
+            if allFalsy {
+                return Json { ok: true, items: [] }
+            }
+        }
+    }
+    return requireListPage(body, vendorName(), path, key)
+}
+
+export func platformRegions(data: Json) Json {
+    if data.kind() != "object" { return jsonValue(null) }
+    if data.get("Regions").kind() == "array" { return data.get("Regions") }
+    if data.get("regions").kind() == "array" { return data.get("regions") }
+    return jsonValue(null)
+}

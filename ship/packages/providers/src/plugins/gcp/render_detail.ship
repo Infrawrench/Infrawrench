@@ -1,0 +1,1699 @@
+import { jsonValue } from "std/json"
+import { split, len, substring, toLower, toUpper } from "std/str"
+import { finite } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    labeledFieldItems, dnsRecordBadgeColor, formatDnsTtl,
+    fieldString, fieldNumber
+} from "@infrawrench/ship-plugin-base"
+import { gcpStatus, makeResourceId } from "./api"
+import {
+    renderCloudRunService,
+    renderCloudFunction,
+    renderFirestoreDatabase,
+    bigQuerySchemaToRows,
+    formatRelativeTime,
+    formatLocaleNumber,
+    parseJsonObj,
+    parseJsonArr,
+    concatJson
+} from "./render_detail_services"
+
+func objOrEmpty(parent: Json, key: string) Json {
+    val := parent.get(key)
+    return val.kind() == "object" ? val : Json {}
+}
+
+func jsonTruthy(val: Json) bool {
+    if !val.present() { return false }
+    k := val.kind()
+    if k == "boolean" { return val.asBool() }
+    if k == "number" { return val.asNum() != 0 }
+    if k == "string" { return val.asText() != "" }
+    return true
+}
+
+func numOr(obj: Json, key: string, fallback: number) number {
+    n := fieldNumber(obj, key)
+    return n.kind() == "number" ? n.asNum() : fallback
+}
+
+func makeStatusDot(status: string, label: string) Json {
+    var dot = Json { kind: "status-dot", status }
+    if label != "" {
+        dot = dot.set("label", jsonValue(label))
+    }
+    return dot
+}
+
+func isGcpLogType(typeId: string) bool {
+    return includes([
+        "cloud-tasks-queue",
+        "cloud-run-service",
+        "cloud-function",
+        "cloud-run-job",
+        "cloud-armor-policy",
+        "gce-instance",
+        "gke-cluster",
+        "cloudsql-instance",
+        "cloud-scheduler-job",
+        "workflow",
+        "dataflow-job",
+        "app-engine-service",
+        "composer-environment"
+    ], typeId)
+}
+
+// ---------------------------------------------------------------------------
+// BigQuery detail renderers (from bigquery-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func renderBigQueryDataset(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    datasetId := fieldString(fields, "name")
+    friendlyName := fieldString(fields, "friendlyName")
+    location := fieldString(fields, "location")
+    description := fieldString(fields, "description")
+    labels := fieldString(fields, "labels")
+    defaultCollation := fieldString(fields, "defaultCollation")
+    defaultRoundingMode := fieldString(fields, "defaultRoundingMode")
+    storageBillingModel := fieldString(fields, "storageBillingModel")
+    maxTimeTravelHours := numOr(fields, "maxTimeTravelHours", 0)
+    defaultTableExpirationMs := numOr(fields, "defaultTableExpirationMs", 0)
+    defaultPartitionExpirationMs := numOr(fields, "defaultPartitionExpirationMs", 0)
+    isCaseInsensitive := jsonTruthy(fields.get("isCaseInsensitive"))
+    creationTime := fieldString(fields, "creationTime")
+    lastModifiedTime := fieldString(fields, "lastModifiedTime")
+
+    var infoItems: Json[] = [Json { key: "Dataset ID", value: datasetId, copyable: true }]
+    if friendlyName != "" { infoItems.push(Json { key: "Friendly Name", value: friendlyName }) }
+    if location != "" { infoItems.push(Json { key: "Location", value: location }) }
+    if description != "" { infoItems.push(Json { key: "Description", value: description }) }
+    if labels != "" { infoItems.push(Json { key: "Labels", value: labels }) }
+    if creationTime != "" { infoItems.push(Json { key: "Created", value: creationTime }) }
+    if lastModifiedTime != "" { infoItems.push(Json { key: "Last modified", value: lastModifiedTime }) }
+
+    var settingsItems: Json[] = []
+    if defaultTableExpirationMs > 0 {
+        settingsItems.push(Json { key: "Default table expiration", value: "" + defaultTableExpirationMs + " ms" })
+    } else {
+        settingsItems.push(Json { key: "Default table expiration", value: "Never" })
+    }
+    if defaultPartitionExpirationMs > 0 {
+        settingsItems.push(Json { key: "Default partition expiration", value: "" + defaultPartitionExpirationMs + " ms" })
+    }
+    if defaultCollation != "" {
+        settingsItems.push(Json { key: "Default collation", value: defaultCollation })
+    }
+    if defaultRoundingMode != "" {
+        settingsItems.push(Json { key: "Default rounding mode", value: defaultRoundingMode })
+    }
+    settingsItems.push(Json { key: "Case insensitive", value: isCaseInsensitive ? "Yes" : "No" })
+    if storageBillingModel != "" {
+        settingsItems.push(Json { key: "Storage billing model", value: storageBillingModel })
+    }
+    if maxTimeTravelHours > 0 {
+        settingsItems.push(Json { key: "Max time travel", value: "" + maxTimeTravelHours + " hours" })
+    }
+
+    tables := parseJsonArr(ro.get("__tables__"))
+
+    var out = base
+    out = out.set("subtitle", jsonValue(location != "" ? ("BigQuery · " + location) : "BigQuery Dataset"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("sections", jsonValue([
+        Json {
+            kind: "section",
+            title: "Dataset Info",
+            children: [Json { kind: "key-value-list", items: jsonValue(infoItems) }]
+        },
+        Json {
+            kind: "section",
+            title: "Default Settings",
+            children: [Json { kind: "key-value-list", items: jsonValue(settingsItems) }]
+        }
+    ]))
+    out = out.set("sqlEditor", Json {
+        connectionStringOutputKey: "__bigquery__",
+        defaultQuery: "SELECT * FROM `" + datasetId + ".INFORMATION_SCHEMA.TABLES` LIMIT 20",
+        tables: jsonValue(tables),
+        supportsQueryCost: true
+    })
+    return out
+}
+
+func renderBigQueryTable(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    tableId := fieldString(fields, "name")
+    friendlyName := fieldString(fields, "friendlyName")
+    bqTypeRaw := fieldString(fields, "type")
+    bqType := bqTypeRaw != "" ? bqTypeRaw : "TABLE"
+    location := fieldString(fields, "location")
+    description := fieldString(fields, "description")
+    labels := fieldString(fields, "labels")
+    creationTime := fieldString(fields, "creationTime")
+    lastModifiedTime := fieldString(fields, "lastModifiedTime")
+    expRaw := fieldString(fields, "expirationTime")
+    expirationTime := expRaw != "" ? expRaw : "NEVER"
+    primaryKeys := fieldString(fields, "primaryKeys")
+    partitioning := fieldString(fields, "partitioning")
+    clusteringFields := fieldString(fields, "clusteringFields")
+    defaultCollation := fieldString(fields, "defaultCollation")
+    defaultRoundingMode := fieldString(fields, "defaultRoundingMode")
+    caseInsensitive := jsonTruthy(fields.get("caseInsensitive"))
+
+    var detailItems: Json[] = [Json { key: "Table ID", value: tableId, copyable: true }]
+    if friendlyName != "" { detailItems.push(Json { key: "Friendly Name", value: friendlyName }) }
+    detailItems.push(Json { key: "Type", value: bqType })
+    if location != "" { detailItems.push(Json { key: "Data location", value: location }) }
+    if creationTime != "" { detailItems.push(Json { key: "Created", value: creationTime }) }
+    if lastModifiedTime != "" { detailItems.push(Json { key: "Last modified", value: lastModifiedTime }) }
+    detailItems.push(Json { key: "Table expiration", value: expirationTime })
+    if description != "" { detailItems.push(Json { key: "Description", value: description }) }
+    if labels != "" { detailItems.push(Json { key: "Labels", value: labels }) }
+    if primaryKeys != "" { detailItems.push(Json { key: "Primary key(s)", value: primaryKeys }) }
+    if partitioning != "" { detailItems.push(Json { key: "Partitioning", value: partitioning }) }
+    if clusteringFields != "" { detailItems.push(Json { key: "Clustering", value: clusteringFields }) }
+    if defaultCollation != "" { detailItems.push(Json { key: "Default collation", value: defaultCollation }) }
+    if defaultRoundingMode != "" { detailItems.push(Json { key: "Default rounding mode", value: defaultRoundingMode }) }
+    detailItems.push(Json { key: "Case insensitive", value: caseInsensitive ? "Yes" : "No" })
+
+    numRowsVal := fieldString(fields, "numRows")
+    numBytesVal := fieldString(fields, "numBytes")
+    activeLogVal := fieldString(fields, "numActiveLogicalBytes")
+    longLogVal := fieldString(fields, "numLongTermLogicalBytes")
+    curPhysVal := fieldString(fields, "numCurrentPhysicalBytes")
+    totPhysVal := fieldString(fields, "numTotalPhysicalBytes")
+    actPhysVal := fieldString(fields, "numActivePhysicalBytes")
+    longPhysVal := fieldString(fields, "numLongTermPhysicalBytes")
+    ttPhysVal := fieldString(fields, "numTimeTravelPhysicalBytes")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Table Details",
+            children: [Json { kind: "key-value-list", items: jsonValue(detailItems) }]
+        },
+        Json {
+            kind: "section",
+            title: "Storage Info",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Number of rows", value: numRowsVal != "" ? numRowsVal : "0" },
+                        Json { key: "Total logical bytes", value: numBytesVal != "" ? numBytesVal : "0 B" },
+                        Json { key: "Active logical bytes", value: activeLogVal != "" ? activeLogVal : "0 B" },
+                        Json { key: "Long term logical bytes", value: longLogVal != "" ? longLogVal : "0 B" },
+                        Json { key: "Current physical bytes", value: curPhysVal != "" ? curPhysVal : "0 B" },
+                        Json { key: "Total physical bytes", value: totPhysVal != "" ? totPhysVal : "0 B" },
+                        Json { key: "Active physical bytes", value: actPhysVal != "" ? actPhysVal : "0 B" },
+                        Json { key: "Long term physical bytes", value: longPhysVal != "" ? longPhysVal : "0 B" },
+                        Json { key: "Time travel physical bytes", value: ttPhysVal != "" ? ttPhysVal : "0 B" }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    schemaJson := fieldString(fields, "schemaJson")
+    if schemaJson != "" {
+        schemaRows := bigQuerySchemaToRows(schemaJson)
+        if schemaRows.length > 0 {
+            sections.push(Json {
+                kind: "section",
+                title: "Schema",
+                children: [
+                    Json {
+                        kind: "table",
+                        emphasizeFirstColumn: true,
+                        columns: [
+                            Json { key: "name", label: "Field name", mono: true },
+                            Json { key: "type", label: "Type", width: "narrow" },
+                            Json { key: "mode", label: "Mode", width: "narrow" },
+                            Json { key: "description", label: "Description" }
+                        ],
+                        rows: jsonValue(schemaRows)
+                    }
+                ]
+            })
+        } else {
+            sections.push(Json {
+                kind: "section",
+                title: "Schema",
+                children: [Json { kind: "text", content: schemaJson, variant: "mono" }]
+            })
+        }
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue(bqType != "" ? ("BigQuery " + toLower(bqType)) : "BigQuery Table"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: bqType })
+    out = out.set("sections", jsonValue(sections))
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Armor policy renderer (from cloud-armor-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func armorActionLabel(action: string) string {
+    if action == "allow" { return "Allow" }
+    matches := findMatches("^deny\\((\\d+)\\)$", "", action).list()
+    if matches.length > 0 {
+        groups := matches[0].list()
+        if groups.length > 1 {
+            return "Deny (" + groups[1].asText() + ")"
+        }
+    }
+    return action != "" ? action : "—"
+}
+
+func renderCloudArmorPolicy(resource: Json, base: Json) Json {
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    policyData := parseJsonObj(ro.get("cloudArmorPolicyFull"))
+    targetsData := parseJsonObj(ro.get("cloudArmorTargets"))
+    rules := policyData.rows("rules")
+    targets := targetsData.rows("targets")
+
+    addRuleAction := Json {
+        "type": "prompt-nosql-command",
+        command: "addRule",
+        title: "Add rule",
+        description: "Rules tell your security policy what to do. When the condition is met, the action will occur.",
+        fields: [
+            Json {
+                key: "description",
+                label: "Description",
+                kind: "text",
+                required: false,
+                multiline: true
+            },
+            Json {
+                key: "mode",
+                label: "Mode",
+                kind: "select",
+                required: true,
+                defaultValue: "basic",
+                options: [
+                    Json { id: "basic", label: "Basic mode (IP addresses/ranges only)" },
+                    Json { id: "advanced", label: "Advanced mode" }
+                ]
+            },
+            Json {
+                key: "match",
+                label: "Match",
+                kind: "text",
+                required: true,
+                multiline: true,
+                placeholder: "1.1.1.0/24, 1.2.0.0",
+                description: "Up to 10 IP addresses or ranges, comma-separated. Use * to match all IPs. Advanced mode accepts a CEL expression."
+            },
+            Json {
+                key: "action",
+                label: "Action",
+                kind: "select",
+                required: true,
+                defaultValue: "deny",
+                options: [
+                    Json { id: "allow", label: "Allow" },
+                    Json { id: "deny", label: "Deny" }
+                ]
+            },
+            Json {
+                key: "responseCode",
+                label: "Response code",
+                kind: "select",
+                required: false,
+                defaultValue: "403",
+                showWhen: Json { fieldKey: "action", fieldValue: "deny" },
+                options: [
+                    Json { id: "403", label: "403 (Forbidden)" },
+                    Json { id: "404", label: "404 (Not Found)" },
+                    Json { id: "502", label: "502 (Bad Gateway)" }
+                ]
+            },
+            Json {
+                key: "preview",
+                label: "Enable preview only",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "Off" },
+                    Json { id: "true", label: "On (log only, don't enforce)" }
+                ]
+            },
+            Json {
+                key: "priority",
+                label: "Priority",
+                kind: "number",
+                required: true,
+                defaultValue: "1000",
+                minValue: 0,
+                maxValue: 2147483647,
+                description: "Priority is evaluated from 0 (highest) to 2,147,483,647 (lowest)."
+            }
+        ],
+        submitLabel: "Add"
+    }
+
+    policyErr := fieldString(policyData, "error")
+    var rulesChildren: Json[] = []
+    if policyErr != "" {
+        rulesChildren.push(Json {
+            kind: "text",
+            content: "Could not load rules: " + policyErr,
+            variant: "muted"
+        })
+    } else if rules.length == 0 {
+        rulesChildren.push(Json {
+            kind: "text",
+            content: "No rules defined yet.",
+            variant: "muted"
+        })
+    } else {
+        var ruleRows: Json[] = []
+        for r in rules {
+            prioStr := r.get("priority").present() ? r.get("priority").asText() : "0"
+            desc := fieldString(r, "description")
+            rMode := fieldString(r, "mode")
+            rMatch := fieldString(r, "match")
+            rAction := fieldString(r, "action")
+            rPreview := r.flag("preview")
+            ruleRows.push(Json {
+                cells: Json {
+                    priority: prioStr,
+                    description: desc != "" ? desc : "—",
+                    mode: rMode == "basic" ? "Basic" : "Advanced",
+                    "match": rMatch != "" ? rMatch : "—",
+                    action: armorActionLabel(rAction),
+                    preview: rPreview ? "Yes" : "—",
+                    "delete": Json {
+                        kind: "action",
+                        label: "Delete",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "deleteRule",
+                            title: "Delete rule with priority " + prioStr + "?",
+                            description: desc != "" ? ("\"" + desc + "\" will be removed from the policy.") : "This rule will be removed from the policy.",
+                            fields: [
+                                Json {
+                                    key: "priority",
+                                    label: "Priority",
+                                    kind: "number",
+                                    required: true,
+                                    defaultValue: prioStr,
+                                    hidden: true
+                                }
+                            ],
+                            submitLabel: "Delete",
+                            danger: true
+                        }
+                    }
+                }
+            })
+        }
+        rulesChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "priority", label: "Priority", width: "narrow" },
+                Json { key: "description", label: "Description" },
+                Json { key: "mode", label: "Mode", width: "narrow" },
+                Json { key: "match", label: "Match", mono: true, width: "wide" },
+                Json { key: "action", label: "Action", width: "narrow" },
+                Json { key: "preview", label: "Preview", width: "narrow" },
+                Json { key: "delete", label: "", width: "narrow" }
+            ],
+            rows: jsonValue(ruleRows)
+        })
+    }
+    rulesChildren.push(Json { kind: "action", label: "Add rule", action: addRuleAction })
+    rulesSection := Json { kind: "section", title: "Rules", children: jsonValue(rulesChildren) }
+
+    addTargetAction := Json {
+        "type": "prompt-nosql-command",
+        command: "addTarget",
+        title: "Apply policy to new target",
+        description: "Targets are Google Cloud resources that you want to control access to. Use external load balancer backend services as targets.",
+        fields: [
+            Json {
+                key: "backendService",
+                label: "Backend service",
+                kind: "resource-picker",
+                required: true,
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "backend-service", outputKey: "name" }
+                ]
+            }
+        ],
+        submitLabel: "Add"
+    }
+
+    targetsErr := fieldString(targetsData, "error")
+    var targetsChildren: Json[] = []
+    if targetsErr != "" {
+        targetsChildren.push(Json {
+            kind: "text",
+            content: "Could not load targets: " + targetsErr,
+            variant: "muted"
+        })
+    } else if targets.length == 0 {
+        targetsChildren.push(Json {
+            kind: "text",
+            content: "No backend services use this policy yet.",
+            variant: "muted"
+        })
+    } else {
+        var targetRows: Json[] = []
+        for tgt in targets {
+            tName := fieldString(tgt, "name")
+            tRegion := fieldString(tgt, "region")
+            targetRows.push(Json {
+                cells: Json {
+                    name: tName,
+                    region: tRegion != "" ? tRegion : "global",
+                    remove: Json {
+                        kind: "action",
+                        label: "Detach",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "removeTarget",
+                            title: "Detach " + tName + " from this policy?",
+                            description: "The backend service will no longer be protected by this policy.",
+                            fields: [
+                                Json {
+                                    key: "backendService",
+                                    label: "Backend service",
+                                    kind: "text",
+                                    required: true,
+                                    defaultValue: tName,
+                                    hidden: true
+                                },
+                                Json {
+                                    key: "region",
+                                    label: "Region",
+                                    kind: "text",
+                                    required: false,
+                                    defaultValue: tRegion,
+                                    hidden: true
+                                }
+                            ],
+                            submitLabel: "Detach",
+                            danger: true
+                        }
+                    }
+                }
+            })
+        }
+        targetsChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Backend service", mono: true },
+                Json { key: "region", label: "Region", width: "narrow" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ],
+            rows: jsonValue(targetRows)
+        })
+    }
+    targetsChildren.push(Json { kind: "action", label: "Add target", action: addTargetAction })
+    targetsSection := Json { kind: "section", title: "Targets", children: jsonValue(targetsChildren) }
+
+    var out = base
+    out = out.set("subtitle", jsonValue("Cloud Armor security policy"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("logs", Json { defaultTailLines: 200 })
+    out = out.set("sections", jsonValue(concatJson(out.rows("sections"), [rulesSection, targetsSection])))
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Run job & Memorystore Valkey renderers (from cloud-run-job-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func renderCloudRunJob(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    lastStatus := fieldString(fields, "lastExecutionStatus")
+    dispName := resource.text("displayName")
+
+    var actions: Json[] = [
+        Json {
+            kind: "action",
+            label: "Execute",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "execute",
+                confirmMessage: "Start a new execution of " + dispName + "?",
+                successMessage: "Execution started."
+            }
+        }
+    ]
+    if includes(["EXECUTION_RUNNING", "EXECUTION_PENDING"], lastStatus) {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel execution",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel-latest",
+                confirmMessage: "Cancel execution " + fieldString(fields, "lastExecution") + "? Running tasks are stopped.",
+                successMessage: "Cancellation requested."
+            }
+        })
+    }
+
+    data := parseJsonObj(ro.get("executions"))
+    execErr := fieldString(data, "error")
+    execItems := data.rows("items")
+    var rows: Json[] = []
+    for ex in execItems {
+        cTime := fieldString(ex, "createTime")
+        finTime := fieldString(ex, "completionTime")
+        rows.push(Json {
+            cells: Json {
+                name: fieldString(ex, "name"),
+                status: fieldString(ex, "status"),
+                tasks: fieldString(ex, "tasks"),
+                started: cTime != "" ? formatRelativeTime(cTime) : "-",
+                finished: finTime != "" ? formatRelativeTime(finTime) : "-"
+            }
+        })
+    }
+
+    var secTitle = "Executions"
+    var secChildren: Json[] = []
+    if execErr != "" {
+        secTitle = "Executions (failed to load)"
+        secChildren = [Json { kind: "text", content: execErr }]
+    } else if rows.length == 0 {
+        secTitle = "Executions"
+        secChildren = [
+            Json {
+                kind: "text",
+                content: "This job has not been executed yet. Use Execute to start a run."
+            }
+        ]
+    } else {
+        secTitle = "Executions (latest " + rows.length + ")"
+        secChildren = [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Execution", mono: true, width: "wide" },
+                    Json { key: "status", label: "Status", width: "narrow" },
+                    Json { key: "tasks", label: "Tasks succeeded", width: "narrow" },
+                    Json { key: "started", label: "Started" },
+                    Json { key: "finished", label: "Finished" }
+                ],
+                rows: jsonValue(rows)
+            }
+        ]
+    }
+
+    tab := Json {
+        id: "executions",
+        label: "Executions",
+        sections: [
+            Json {
+                kind: "section",
+                title: secTitle,
+                children: jsonValue(secChildren)
+            }
+        ]
+    }
+
+    var out = base
+    out = out.set("headerActions", jsonValue(concatJson(actions, out.rows("headerActions"))))
+    out = out.set("logs", Json { defaultTailLines: 200 })
+    out = out.set("customTabs", jsonValue(concatJson(out.rows("customTabs"), [tab])))
+    return out
+}
+
+func renderMemorystoreValkey(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    state := fieldString(fields, "state")
+
+    var out = base
+    out = out.set("status", makeStatusDot("info", state))
+
+    host := fieldString(ro, "host")
+    if host == "" { return out }
+    portRaw := fieldString(ro, "port")
+    port := portRaw != "" ? portRaw : "6379"
+    var items: Json[] = [
+        Json { key: "Endpoint", value: host + ":" + port, copyable: true }
+    ]
+    reader := fieldString(ro, "readerHost")
+    if reader != "" {
+        items.push(Json { key: "Reader endpoint", value: reader, copyable: true })
+    }
+    modeStr := fieldString(fields, "mode")
+    var connHelp = "Connect from inside the VPC network with any Valkey or Redis client."
+    if modeStr == "CLUSTER" {
+        connHelp = "Cluster mode: connect with a cluster-aware Valkey or Redis client from inside the VPC; it discovers the shards from this endpoint."
+    }
+
+    connSec := Json {
+        kind: "section",
+        title: "Connection",
+        children: [
+            Json { kind: "key-value-list", items: jsonValue(items) },
+            Json { kind: "text", variant: "muted", content: connHelp }
+        ]
+    }
+    out = out.set("sections", jsonValue(concatJson(out.rows("sections"), [connSec])))
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Tasks queue renderer (from cloud-tasks-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func formatTaskRate(fields: Json, key: string) string {
+    n := fieldNumber(fields, key)
+    if n.kind() != "number" { return "—" }
+    v := n.asNum()
+    return finite(v) && v > 0 ? ("" + v + "/s") : "—"
+}
+
+func formatTaskCount(fields: Json, key: string) string {
+    n := fieldNumber(fields, key)
+    if n.kind() != "number" { return "—" }
+    v := n.asNum()
+    return finite(v) && v > 0 ? formatLocaleNumber(v) : "—"
+}
+
+func formatTaskDuration(fields: Json, key: string) string {
+    s := fieldString(fields, key)
+    if s == "" { return "—" }
+    if s == "0s" { return "Unlimited" }
+    return s
+}
+
+func formatTaskMaxAttempts(fields: Json, key: string) string {
+    n := fieldNumber(fields, key)
+    if n.kind() != "number" { return "Unlimited" }
+    v := n.asNum()
+    if !finite(v) || v < 0 { return "Unlimited" }
+    if v == 0 { return "—" }
+    return formatLocaleNumber(v)
+}
+
+func renderCloudTasksQueue(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    state := fieldString(fields, "state")
+
+    var statusKind = gcpStatus(state)
+    if state == "RUNNING" {
+        statusKind = "healthy"
+    } else if state == "PAUSED" {
+        statusKind = "info"
+    }
+
+    regionStr := fieldString(fields, "region")
+    sections := [
+        Json {
+            kind: "section",
+            title: "Configuration",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [Json { key: "Location", value: regionStr != "" ? regionStr : "—" }]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Rate limits",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Max rate", value: formatTaskRate(fields, "maxDispatchesPerSecond") },
+                        Json { key: "Max concurrent", value: formatTaskCount(fields, "maxConcurrentDispatches") },
+                        Json { key: "Max burst size", value: formatTaskCount(fields, "maxBurstSize") }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Retry parameters",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Max attempts", value: formatTaskMaxAttempts(fields, "maxAttempts") },
+                        Json { key: "Min interval", value: formatTaskDuration(fields, "minBackoff") },
+                        Json { key: "Max interval", value: formatTaskDuration(fields, "maxBackoff") },
+                        Json { key: "Max doublings", value: formatTaskCount(fields, "maxDoublings") },
+                        Json { key: "Max retry duration", value: formatTaskDuration(fields, "maxRetryDuration") }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    tasksData := parseJsonObj(ro.get("cloudTasksQueueTasks"))
+    tasksErr := fieldString(tasksData, "error")
+    var taskRows: Json[] = []
+    for item in tasksData.rows("items") {
+        method := fieldString(item, "method")
+        urlStr := fieldString(item, "url")
+        schedTime := fieldString(item, "scheduleTime")
+        dispatchStr := item.get("dispatchCount").present() ? item.get("dispatchCount").asText() : "0"
+        taskRows.push(Json {
+            cells: Json {
+                name: fieldString(item, "shortName"),
+                method: method != "" ? method : "—",
+                url: urlStr != "" ? urlStr : "—",
+                scheduleTime: schedTime != "" ? formatRelativeTime(schedTime) : "—",
+                dispatchCount: dispatchStr
+            }
+        })
+    }
+
+    var tasksTitle = "Tasks (queue is empty)"
+    var tasksChildren: Json[] = []
+    if tasksErr != "" {
+        tasksTitle = "Tasks (failed to load)"
+        tasksChildren = [Json { kind: "text", content: tasksErr }]
+    } else if taskRows.length == 0 {
+        tasksTitle = "Tasks (queue is empty)"
+        tasksChildren = [
+            Json {
+                kind: "text",
+                content: "No pending tasks in this queue. Tasks appear here while they wait to be dispatched."
+            }
+        ]
+    } else {
+        tasksTitle = "Tasks (showing " + taskRows.length + ")"
+        tasksChildren = [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Task ID", mono: true, width: "wide" },
+                    Json { key: "method", label: "Method", width: "narrow" },
+                    Json { key: "url", label: "Target URL", mono: true, width: "wide" },
+                    Json { key: "scheduleTime", label: "Scheduled" },
+                    Json { key: "dispatchCount", label: "Dispatches", width: "narrow" }
+                ],
+                rows: jsonValue(taskRows)
+            }
+        ]
+    }
+
+    tasksTab := Json {
+        id: "tasks",
+        label: "Tasks",
+        sections: [
+            Json {
+                kind: "section",
+                title: tasksTitle,
+                children: jsonValue(tasksChildren)
+            }
+        ]
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue("Cloud Tasks Queue"))
+    out = out.set("status", makeStatusDot(statusKind, state))
+    out = out.set("sections", jsonValue(sections))
+    out = out.set("metricsCapability", Json { defaultTimeRangeMs: 3600000 })
+    out = out.set("logs", Json { defaultTailLines: 200 })
+    out = out.set("customTabs", jsonValue(concatJson(out.rows("customTabs"), [tasksTab])))
+    out = out.set("publishPanel", Json {
+        tabLabel: "Create task",
+        subtitle: "Enqueue an HTTP task on " + resource.text("displayName"),
+        bodyFormat: "text",
+        defaultBody: "{\"hello\":\"world\"}",
+        helpText: "Creates a task whose target is the URL below. The body is sent as the HTTP request payload (Cloud Tasks base64-encodes it on the wire).",
+        submitLabel: "Create task",
+        extraFields: [
+            Json {
+                key: "url",
+                label: "Target URL",
+                kind: "text",
+                placeholder: "https://example.com/handler",
+                helpText: "Required. Cloud Tasks will POST/PUT the body to this URL."
+            },
+            Json {
+                key: "method",
+                label: "HTTP method",
+                kind: "select",
+                defaultValue: "POST",
+                options: [
+                    Json { value: "POST", label: "POST" },
+                    Json { value: "PUT", label: "PUT" },
+                    Json { value: "PATCH", label: "PATCH" },
+                    Json { value: "DELETE", label: "DELETE" },
+                    Json { value: "GET", label: "GET" },
+                    Json { value: "HEAD", label: "HEAD" }
+                ]
+            },
+            Json {
+                key: "headers",
+                label: "Headers",
+                kind: "key-value-list",
+                helpText: "HTTP headers Cloud Tasks should set on the dispatch."
+            }
+        ]
+    })
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Cloud DNS detail renderers (from dns-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func renderCloudDnsZone(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    dnsName := fieldString(fields, "dnsName")
+    nameservers := fieldString(fields, "nameservers")
+    var nsList: string[] = []
+    if nameservers != "" {
+        for part in split(nameservers, ", ") {
+            if part != "" { nsList.push(part) }
+        }
+    }
+    visRaw := fieldString(fields, "visibility")
+    visibility := visRaw != "" ? visRaw : "public"
+    dnssecRaw := fieldString(fields, "dnssecState")
+    dnssec := dnssecRaw != "" ? dnssecRaw : "off"
+    desc := fieldString(fields, "description")
+
+    var zoneItems: Json[] = [
+        Json { key: "DNS Name", value: dnsName, copyable: true },
+        Json { key: "Zone Name", value: fieldString(fields, "name") },
+        Json { key: "Visibility", value: visibility },
+        Json { key: "DNSSEC", value: dnssec }
+    ]
+    if desc != "" {
+        zoneItems.push(Json { key: "Description", value: desc })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Zone Info",
+            children: [Json { kind: "key-value-list", items: jsonValue(zoneItems) }]
+        }
+    ]
+    if nsList.length > 0 {
+        var nsItems: Json[] = []
+        var idx = 0
+        for ns in nsList {
+            nsItems.push(Json { key: "NS " + (idx + 1), value: ns, copyable: true })
+            idx = idx + 1
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Nameservers",
+            children: [
+                Json { kind: "key-value-list", items: jsonValue(nsItems) },
+                Json {
+                    kind: "text",
+                    content: "Point your domain registrar to these nameservers to use Google Cloud DNS.",
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue("Cloud DNS · " + visibility))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("sections", jsonValue(sections))
+    return out
+}
+
+func renderCloudDnsRecordSet(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    recType := fieldString(fields, "type")
+    recName := fieldString(fields, "name")
+    rrdatas := fieldString(fields, "rrdatas")
+    ttl := numOr(fields, "ttl", 300)
+    zoneName := fieldString(fields, "zoneName")
+
+    shortData := len(rrdatas) > 50 ? (substring(rrdatas, 0, 47) + "...") : rrdatas
+    var items: Json[] = [
+        Json { key: "Type", value: recType },
+        Json { key: "Name", value: recName, copyable: true },
+        Json { key: "Data", value: rrdatas, copyable: true },
+        Json { key: "TTL", value: formatDnsTtl(ttl) }
+    ]
+    if zoneName != "" {
+        items.push(Json { key: "Zone", value: zoneName })
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue(recType + " → " + shortData))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy" })
+    out = out.set("sections", jsonValue([
+        Json {
+            kind: "section",
+            title: "Record Details",
+            children: [
+                Json { kind: "badge", label: recType, color: dnsRecordBadgeColor(recType) },
+                Json { kind: "key-value-list", items: jsonValue(items) }
+            ]
+        }
+    ]))
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// VPC networking renderers (from network-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func routerPolicyTypeLabel(raw: string) string {
+    if raw == "ROUTE_POLICY_TYPE_IMPORT" { return "Import" }
+    if raw == "ROUTE_POLICY_TYPE_EXPORT" { return "Export" }
+    return raw != "" ? raw : "—"
+}
+
+func jsonArrayIncludesText(arr: Json[], target: string) bool {
+    for item in arr {
+        if item.asText() == target { return true }
+    }
+    return false
+}
+
+func countSessionsForPolicy(peers: Json[], policyName: string) string {
+    var count = 0
+    for peer in peers {
+        if jsonArrayIncludesText(peer.rows("importPolicies"), policyName) ||
+            jsonArrayIncludesText(peer.rows("exportPolicies"), policyName) {
+            count = count + 1
+        }
+    }
+    return count > 0 ? ("" + count) : "—"
+}
+
+func renderCloudRouter(resource: Json, base: Json) Json {
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    full := parseJsonObj(ro.get("cloudRouterFull"))
+    policiesData := parseJsonObj(ro.get("cloudRouterPolicies"))
+
+    bgp := objOrEmpty(full, "bgp")
+    advModeRaw := fieldString(bgp, "advertiseMode")
+    advertiseMode := advModeRaw != "" ? advModeRaw : "DEFAULT"
+    advertisedGroups := bgp.rows("advertisedGroups")
+    advertisedRanges := bgp.rows("advertisedIpRanges")
+    advertisesAllSubnets := advertiseMode == "DEFAULT" || jsonArrayIncludesText(advertisedGroups, "ALL_SUBNETS")
+
+    var advertisedRangeRows: Json[] = []
+    for rng in advertisedRanges {
+        if rng.get("range").kind() == "string" && rng.text("range") != "" {
+            advertisedRangeRows.push(Json {
+                cells: Json {
+                    "range": rng.text("range"),
+                    description: fieldString(rng, "description")
+                }
+            })
+        }
+    }
+
+    peers := full.rows("bgpPeers")
+    policies := policiesData.rows("result")
+
+    var natRows: Json[] = []
+    for nat in full.rows("nats") {
+        if nat.get("name").kind() == "string" && nat.text("name") != "" {
+            natRows.push(Json {
+                cells: Json { name: nat.text("name"), status: "Active" }
+            })
+        }
+    }
+
+    asnVal := bgp.get("asn")
+    asnStr := jsonTruthy(asnVal) ? asnVal.asText() : "—"
+    bgpDetailItems := [
+        Json { key: "BGP ASN", value: asnStr },
+        Json { key: "Advertise mode", value: advertiseMode },
+        Json { key: "Advertise all available subnets", value: advertisesAllSubnets ? "Yes" : "No" }
+    ]
+
+    var advChildren: Json[] = [Json { kind: "key-value-list", items: jsonValue(bgpDetailItems) }]
+    if advertisedRangeRows.length > 0 {
+        advChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "range", label: "Custom IP range", mono: true, width: "narrow" },
+                Json { key: "description", label: "Description" }
+            ],
+            rows: jsonValue(advertisedRangeRows)
+        })
+    } else {
+        advChildren.push(Json {
+            kind: "text",
+            content: "This router does not advertise any custom IP ranges."
+        })
+    }
+    advertisementsSection := Json {
+        kind: "section",
+        title: "BGP advertisements",
+        children: jsonValue(advChildren)
+    }
+
+    polErr := fieldString(policiesData, "error")
+    var polChildren: Json[] = []
+    if polErr != "" {
+        polChildren.push(Json {
+            kind: "text",
+            content: "Could not load route policies: " + polErr
+        })
+    } else if policies.length == 0 {
+        polChildren.push(Json { kind: "text", content: "No BGP route policies." })
+    } else {
+        var polRows: Json[] = []
+        for pol in policies {
+            pName := fieldString(pol, "name")
+            pType := fieldString(pol, "type")
+            terms := pol.rows("terms")
+            polRows.push(Json {
+                cells: Json {
+                    name: pName,
+                    "type": routerPolicyTypeLabel(pType),
+                    termCount: "" + terms.length,
+                    bgpSessions: countSessionsForPolicy(peers, pName)
+                }
+            })
+        }
+        polChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Name", mono: true },
+                Json { key: "type", label: "Type", width: "narrow" },
+                Json { key: "termCount", label: "Term count", width: "narrow" },
+                Json { key: "bgpSessions", label: "BGP sessions", width: "narrow" }
+            ],
+            rows: jsonValue(polRows)
+        })
+    }
+    policiesSection := Json {
+        kind: "section",
+        title: "BGP route policies",
+        children: jsonValue(polChildren)
+    }
+
+    var natChildren: Json[] = []
+    if natRows.length == 0 {
+        natChildren.push(Json { kind: "text", content: "No Cloud NAT gateways." })
+    } else {
+        natChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Gateway name", mono: true },
+                Json { key: "status", label: "Status", width: "narrow" }
+            ],
+            rows: jsonValue(natRows)
+        })
+    }
+    natSection := Json {
+        kind: "section",
+        title: "Cloud NAT gateways",
+        children: jsonValue(natChildren)
+    }
+
+    var addedSections: Json[] = [advertisementsSection, policiesSection, natSection]
+    fullErr := fieldString(full, "error")
+    if fullErr != "" {
+        addedSections.push(Json {
+            kind: "section",
+            title: "Router details",
+            children: [Json { kind: "text", content: "Could not load router details: " + fullErr }]
+        })
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue("Cloud Router"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("sections", jsonValue(concatJson(out.rows("sections"), addedSections)))
+    return out
+}
+
+func findByName(items: Json[], targetName: string) Json {
+    for item in items {
+        if item.kind() == "object" && fieldString(item, "name") == targetName {
+            return item
+        }
+    }
+    return Json {}
+}
+
+func renderCloudNat(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+
+    router := parseJsonObj(ro.get("cloudNatRouter"))
+    statusDoc := parseJsonObj(ro.get("cloudNatStatus"))
+    natName := fieldString(fields, "name")
+    natConfig := findByName(router.rows("nats"), natName)
+    statusResult := objOrEmpty(statusDoc, "result")
+    natStatus := findByName(statusResult.rows("natStatus"), natName)
+
+    allocRaw := fieldString(natConfig, "natIpAllocateOption")
+    allocField := fieldString(fields, "natIpAllocateOption")
+    allocationOption := allocRaw != "" ? allocRaw : (allocField != "" ? allocField : "AUTO_ONLY")
+
+    autoIps := natStatus.rows("autoAllocatedNatIps")
+    userIps := natStatus.rows("userAllocatedNatIps")
+    ipv4Count := autoIps.length + userIps.length
+    minExtraNeeded := numOr(natStatus, "minExtraNatIpsNeeded", 0)
+    vmEndpoints := numOr(natStatus, "numVmEndpointsWithNatMappings", 0)
+
+    var allocItems: Json[] = [
+        Json { key: "Allocated external IPv4 addresses", value: "" + ipv4Count },
+        Json { key: "IP allocation", value: allocationOption == "AUTO_ONLY" ? "Automatic" : "Manual" },
+        Json { key: "VM endpoints with NAT mappings", value: "" + vmEndpoints }
+    ]
+    if minExtraNeeded > 0 {
+        allocItems.push(Json { key: "Min extra NAT IPs needed", value: "" + minExtraNeeded })
+    }
+
+    var allocChildren: Json[] = [Json { kind: "key-value-list", items: jsonValue(allocItems) }]
+    if ipv4Count > 0 {
+        var ipRows: Json[] = []
+        for ip in autoIps {
+            ipRows.push(Json { cells: Json { address: ip.asText(), "type": "Auto" } })
+        }
+        for ip in userIps {
+            ipRows.push(Json { cells: Json { address: ip.asText(), "type": "Manual" } })
+        }
+        allocChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "address", label: "External IPv4 address", mono: true },
+                Json { key: "type", label: "Type", width: "narrow" }
+            ],
+            rows: jsonValue(ipRows)
+        })
+    }
+    allocatedSection := Json {
+        kind: "section",
+        title: "Allocated external IP addresses",
+        children: jsonValue(allocChildren)
+    }
+
+    dynamic := natConfig.get("enableDynamicPortAllocation").kind() == "boolean" && natConfig.flag("enableDynamicPortAllocation")
+    eim := natConfig.get("enableEndpointIndependentMapping").kind() == "boolean" && natConfig.flag("enableEndpointIndependentMapping")
+    minPorts := numOr(natConfig, "minPortsPerVm", 64)
+    maxPortsVal := natConfig.get("maxPortsPerVm")
+
+    var portItems: Json[] = [
+        Json { key: "Dynamic port allocation", value: dynamic ? "Enabled" : "Disabled" },
+        Json { key: "Minimum ports per VM instance", value: "" + minPorts }
+    ]
+    if dynamic && maxPortsVal.kind() == "number" {
+        portItems.push(Json { key: "Maximum ports per VM instance", value: "" + maxPortsVal.asNum() })
+    }
+    portItems.push(Json { key: "Endpoint-Independent Mapping", value: eim ? "Enabled" : "Disabled" })
+
+    portAllocationSection := Json {
+        kind: "section",
+        title: "Port allocation",
+        children: [Json { kind: "key-value-list", items: jsonValue(portItems) }]
+    }
+
+    timeoutSection := Json {
+        kind: "section",
+        title: "Timeout for protocol connections",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "UDP", value: "" + numOr(natConfig, "udpIdleTimeoutSec", 30) + " seconds" },
+                    Json { key: "TCP established", value: "" + numOr(natConfig, "tcpEstablishedIdleTimeoutSec", 1200) + " seconds" },
+                    Json { key: "TCP transitory", value: "" + numOr(natConfig, "tcpTransitoryIdleTimeoutSec", 30) + " seconds" },
+                    Json { key: "ICMP", value: "" + numOr(natConfig, "icmpIdleTimeoutSec", 30) + " seconds" },
+                    Json { key: "TCP time wait", value: "" + numOr(natConfig, "tcpTimeWaitTimeoutSec", 120) + " seconds" }
+                ]
+            }
+        ]
+    }
+
+    logCfg := objOrEmpty(natConfig, "logConfig")
+    logEnable := logCfg.get("enable").kind() == "boolean" && logCfg.flag("enable")
+    logFilter := fieldString(logCfg, "filter")
+    var logFilterLabel = "—"
+    if logFilter == "ALL" {
+        logFilterLabel = "Translations and errors"
+    } else if logFilter == "TRANSLATIONS_ONLY" {
+        logFilterLabel = "Translations only"
+    } else if logFilter == "ERRORS_ONLY" {
+        logFilterLabel = "Errors only"
+    } else if logFilter != "" {
+        logFilterLabel = logFilter
+    }
+    var logItems: Json[] = [Json { key: "Logging", value: logEnable ? "Enabled" : "No logging" }]
+    if logEnable {
+        logItems.push(Json { key: "Filter", value: logFilterLabel })
+    }
+    loggingSection := Json {
+        kind: "section",
+        title: "Logging",
+        children: [Json { kind: "key-value-list", items: jsonValue(logItems) }]
+    }
+
+    var addedSections: Json[] = [allocatedSection, portAllocationSection, timeoutSection, loggingSection]
+    routerErr := fieldString(router, "error")
+    if routerErr != "" {
+        addedSections.push(Json {
+            kind: "section",
+            title: "Router config",
+            children: [Json { kind: "text", content: "Could not load router config: " + routerErr }]
+        })
+    }
+    statusErr := fieldString(statusDoc, "error")
+    if statusErr != "" {
+        addedSections.push(Json {
+            kind: "section",
+            title: "Router status",
+            children: [Json { kind: "text", content: "Could not load router status: " + statusErr }]
+        })
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue("Cloud NAT"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("metricsCapability", Json { defaultTimeRangeMs: 3600000 })
+    out = out.set("sections", jsonValue(concatJson(out.rows("sections"), addedSections)))
+    return out
+}
+
+func renderBackendService(resource: Json, base: Json) Json {
+    f := objOrEmpty(resource, "fields")
+    scheme := fieldString(f, "loadBalancingScheme")
+    protocol := fieldString(f, "protocol")
+
+    var schemeLabel = "—"
+    if scheme == "EXTERNAL_MANAGED" {
+        schemeLabel = "External (managed)"
+    } else if scheme == "INTERNAL_MANAGED" {
+        schemeLabel = "Internal (managed)"
+    } else if scheme == "INTERNAL_SELF_MANAGED" {
+        schemeLabel = "Internal Self-Managed"
+    } else if scheme == "INTERNAL" {
+        schemeLabel = "Internal"
+    } else if scheme == "EXTERNAL" {
+        schemeLabel = "External (classic)"
+    } else if scheme != "" {
+        schemeLabel = scheme
+    }
+
+    portName := fieldString(f, "portName")
+    timeoutVal := f.get("timeoutSec")
+    drainingVal := f.get("connectionDrainingTimeoutSec")
+    affinity := fieldString(f, "sessionAffinity")
+    cdnEnabled := f.get("enableCDN").kind() == "boolean" && f.flag("enableCDN")
+    backendCountStr := f.get("backendCount").present() ? f.get("backendCount").asText() : "0"
+    healthCountStr := f.get("healthCheckCount").present() ? f.get("healthCheckCount").asText() : "0"
+
+    cfgItems := [
+        Json { key: "Protocol", value: protocol != "" ? protocol : "—" },
+        Json { key: "Load balancing scheme", value: schemeLabel },
+        Json { key: "Port name", value: portName != "" ? portName : "—" },
+        Json { key: "Backend timeout", value: jsonTruthy(timeoutVal) ? (timeoutVal.asText() + " seconds") : "—" },
+        Json { key: "Connection draining", value: drainingVal.present() ? (drainingVal.asText() + " seconds") : "—" },
+        Json { key: "Session affinity", value: affinity != "" ? affinity : "NONE" },
+        Json { key: "Cloud CDN", value: cdnEnabled ? "Enabled" : "Disabled" },
+        Json { key: "Backends", value: backendCountStr },
+        Json { key: "Health checks", value: healthCountStr }
+    ]
+
+    var addedSections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Configuration",
+            children: [Json { kind: "key-value-list", items: jsonValue(cfgItems) }]
+        }
+    ]
+    if numOr(f, "healthCheckCount", 0) == 0 {
+        addedSections.push(Json {
+            kind: "section",
+            title: "Health checks",
+            children: [
+                Json {
+                    kind: "text",
+                    content: "No health check attached. Required for instance-group and zonal NEG backends; optional for Internet and Serverless NEGs."
+                }
+            ]
+        })
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue("Backend Service · " + schemeLabel + (protocol != "" ? (" · " + protocol) : "")))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("sections", jsonValue(concatJson(out.rows("sections"), addedSections)))
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Pub/Sub detail renderers (from pubsub-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+func renderPubsubTopic(resource: Json, base: Json) Json {
+    var out = base
+    out = out.set("subtitle", jsonValue("Pub/Sub Topic"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    out = out.set("publishPanel", Json {
+        tabLabel: "Publish",
+        subtitle: "Publish to " + resource.text("displayName"),
+        bodyFormat: "json",
+        defaultBody: "{\n  \"hello\": \"world\"\n}",
+        helpText: "Posted via Pub/Sub publish. The body is base64-encoded and sent as a single PubsubMessage.",
+        submitLabel: "Publish",
+        extraFields: [
+            Json {
+                key: "orderingKey",
+                label: "Ordering key",
+                kind: "text",
+                optional: true,
+                helpText: "Required when the topic has message ordering enabled. Messages with the same key are delivered in order."
+            },
+            Json {
+                key: "attributes",
+                label: "Attributes",
+                kind: "key-value-list",
+                helpText: "Key/value attributes attached to the message."
+            }
+        ]
+    })
+    return out
+}
+
+func renderPubsubSubscription(project: string, resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    var out = base
+    out = out.set("subtitle", jsonValue("Pub/Sub Subscription"))
+    out = out.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+
+    parentId := fieldString(resource, "parentResourceId")
+    topicField := fieldString(fields, "topic")
+    var topicResourceId = ""
+    if parentId != "" {
+        topicResourceId = parentId
+    } else if topicField != "" {
+        topicResourceId = makeResourceId(
+            resource.text("accountId"),
+            "pubsub-topic",
+            "projects/" + project + "/topics/" + topicField
+        )
+    }
+    if topicResourceId != "" {
+        viewTopicAction := Json {
+            kind: "action",
+            label: "View topic: " + topicField,
+            action: Json {
+                "type": "navigate-to-resource",
+                pluginId: "gcp",
+                resourceTypeId: "pubsub-topic",
+                resourceId: topicResourceId
+            }
+        }
+        out = out.set("headerActions", jsonValue(concatJson([viewTopicAction], out.rows("headerActions"))))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Main GCP detail-view dispatcher (from detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+export func gcpRenderDetail(project: string, resourceTypes: Json[], resource: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    typeId := resource.text("resourceTypeId")
+    dispName := resource.text("displayName")
+
+    var statusVal = ""
+    if fields.get("status").present() {
+        statusVal = fields.get("status").asText()
+    } else if fields.get("state").present() {
+        statusVal = fields.get("state").asText()
+    }
+
+    var subtitle = typeId
+    if fields.get("region").present() {
+        subtitle = fields.get("region").asText()
+    } else if fields.get("location").present() {
+        subtitle = fields.get("location").asText()
+    } else if fields.get("zone").present() {
+        subtitle = fields.get("zone").asText()
+    }
+
+    var base = Json {
+        title: dispName,
+        subtitle,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: jsonValue(labeledFieldItems(fields, resourceTypes, typeId))
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Refresh",
+                action: Json { "type": "refresh-resource" }
+            }
+        ]
+    }
+    if typeId != "gcs-bucket" {
+        base = base.set("status", makeStatusDot(gcpStatus(statusVal), statusVal))
+    }
+
+    if typeId == "gcs-bucket" {
+        extId := fieldString(resource, "externalId")
+        base = base.set("storageBrowser", Json { bucketName: extId != "" ? extId : dispName })
+    }
+
+    if typeId == "cloudsql-instance" {
+        connSec := Json {
+            kind: "section",
+            title: "Connection",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "body",
+                    content: "Reset the root password to push a new value to Cloud SQL and store it for future tabs to use."
+                },
+                Json {
+                    kind: "action",
+                    label: "Reset Root Password",
+                    action: Json { "type": "reroll-secret", fieldKey: "rootPassword" }
+                }
+            ]
+        }
+        base = base.set("sections", jsonValue(concatJson(base.rows("sections"), [connSec])))
+    }
+
+    if typeId == "memorystore-redis" {
+        base = base.set("status", makeStatusDot("info", statusVal))
+    }
+
+    if typeId == "memorystore-valkey" {
+        base = renderMemorystoreValkey(resource, base)
+    }
+
+    if typeId == "cloud-run-job" {
+        base = renderCloudRunJob(resource, base)
+    }
+
+    if typeId == "secret-manager-secret" {
+        base = base.set("secretVersions", Json {
+            supportsFileUpload: true,
+            helpText: "Versions hold the actual secret material. Adding a version becomes the new 'latest' value; destroyed versions cannot be recovered."
+        })
+        base = base.set("status", Json { kind: "status-dot", status: "healthy" })
+    }
+
+    if typeId == "kms-key" {
+        base = base.set("secretVersions", Json {
+            supportsReveal: false,
+            valuelessAdd: true,
+            helpText: "Versions hold the key material, which never leaves Google Cloud. Adding a version rotates the key. Destroying one schedules deletion after 24 hours."
+        })
+    }
+
+    if typeId == "artifact-registry-repo" {
+        fmt := toUpper(fieldString(fields, "format"))
+        base = base.set("artifactRegistry", Json {
+            format: fmt != "" ? toLower(fmt) : "generic",
+            supportsTags: fmt == "DOCKER"
+        })
+        base = base.set("status", Json { kind: "status-dot", status: "healthy", label: "Active" })
+    }
+
+    if typeId == "bigquery-dataset" {
+        base = renderBigQueryDataset(resource, base)
+    }
+
+    if typeId == "bigquery-table" {
+        base = renderBigQueryTable(resource, base)
+    }
+
+    if typeId == "spanner-database" {
+        dialectRaw := fieldString(fields, "dialect")
+        dialect := dialectRaw != "" ? dialectRaw : "GOOGLE_STANDARD_SQL"
+        tables := parseJsonArr(ro.get("__tables__"))
+        var defaultQuery = "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' LIMIT 20"
+        if dialect == "POSTGRESQL" {
+            defaultQuery = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' LIMIT 20"
+        }
+        base = base.set("sqlEditor", Json {
+            connectionStringOutputKey: "__spanner__",
+            defaultQuery,
+            tables: jsonValue(tables)
+        })
+    }
+
+    if typeId == "cloud-dns-zone" {
+        base = renderCloudDnsZone(resource, base)
+    }
+
+    if typeId == "cloud-dns-record-set" {
+        base = renderCloudDnsRecordSet(resource, base)
+    }
+
+    if typeId == "pubsub-topic" {
+        base = renderPubsubTopic(resource, base)
+    }
+
+    if typeId == "log-sink" {
+        disabled := fields.get("disabled").kind() == "boolean" && fields.flag("disabled")
+        base = base.set("status", makeStatusDot("info", disabled ? "Disabled" : ""))
+    }
+
+    if typeId == "cloud-tasks-queue" {
+        base = renderCloudTasksQueue(resource, base)
+    }
+
+    if typeId == "firestore-database" {
+        base = renderFirestoreDatabase(resource, base)
+    }
+
+    if typeId == "cloud-run-service" {
+        base = renderCloudRunService(resource, base)
+    }
+
+    if typeId == "cloud-function" {
+        base = renderCloudFunction(resource, base)
+    }
+
+    if typeId == "gce-instance" {
+        vmStatus := toUpper(fieldString(fields, "status"))
+        if vmStatus == "RUNNING" {
+            stopAction := Json {
+                kind: "action",
+                label: "Stop",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "stop",
+                    confirmMessage: "Stop this VM instance? Compute billing stops while it is terminated; attached disks and static IPs keep billing.",
+                    successMessage: "Stop requested."
+                },
+                variant: "danger"
+            }
+            base = base.set("headerActions", jsonValue(concatJson([stopAction], base.rows("headerActions"))))
+        } else if vmStatus == "TERMINATED" {
+            startAction := Json {
+                kind: "action",
+                label: "Start",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "start",
+                    successMessage: "Start requested."
+                }
+            }
+            base = base.set("headerActions", jsonValue(concatJson([startAction], base.rows("headerActions"))))
+        }
+    }
+
+    if typeId == "instance-group" {
+        base = base.set("subtitle", jsonValue("Managed Instance Group"))
+        managed := parseJsonArr(ro.get("managedInstances"))
+        if managed.length > 0 {
+            var childCards: Json[] = []
+            for m in managed {
+                mStatus := fieldString(m, "status")
+                mAction := fieldString(m, "currentAction")
+                dotStatus := (mAction != "" && mAction != "NONE") ? "provisioning" : gcpStatus(mStatus)
+                var dotLabel = ""
+                if mStatus != "" || mAction != "" {
+                    dotLabel = mAction != "NONE" ? mAction : mStatus
+                }
+                childCards.push(Json {
+                    pluginId: "gcp",
+                    resourceTypeId: "gce-instance",
+                    resourceId: fieldString(m, "resourceId"),
+                    displayName: fieldString(m, "name"),
+                    status: makeStatusDot(dotStatus, dotLabel),
+                    badges: [Json { kind: "badge", label: fieldString(m, "zone"), color: "gray" }]
+                })
+            }
+            base = base.set("children", jsonValue(childCards))
+        }
+        restartAction := Json {
+            kind: "action",
+            label: "Restart/replace VMs",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "restart-replace",
+                confirmMessage: "Restart or replace the VMs in this instance group? VMs restart in place where possible, otherwise they are replaced from the current template.",
+                successMessage: "Restart/replace requested."
+            }
+        }
+        base = base.set("headerActions", jsonValue(concatJson([restartAction], base.rows("headerActions"))))
+    }
+
+    if typeId == "cloud-router" {
+        base = renderCloudRouter(resource, base)
+    }
+
+    if typeId == "cloud-nat" {
+        base = renderCloudNat(resource, base)
+    }
+
+    if typeId == "backend-service" {
+        base = renderBackendService(resource, base)
+    }
+
+    if typeId == "cloud-armor-policy" {
+        base = renderCloudArmorPolicy(resource, base)
+    }
+
+    if typeId == "pubsub-subscription" {
+        base = renderPubsubSubscription(project, resource, base)
+    }
+
+    if typeId == "vertex-gemini-model" {
+        modelIdField := fieldString(fields, "modelId")
+        modelId := modelIdField != "" ? modelIdField : dispName
+        base = base.set("chatPanel", Json {
+            tabLabel: "Playground",
+            subtitle: "Chat with " + modelId,
+            greeting: "Hi! This streams from Vertex AI's OpenAI-compatible Gemini endpoint. Send a prompt. The full conversation history is included on each turn.",
+            inputPlaceholder: "Send a message…"
+        })
+    }
+
+    if !base.get("logs").present() && isGcpLogType(typeId) {
+        base = base.set("logs", Json { defaultTailLines: 200 })
+    }
+
+    return base
+}

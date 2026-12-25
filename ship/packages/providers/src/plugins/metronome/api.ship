@@ -1,0 +1,238 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, stripSuffix } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { finite } from "std/math"
+import { now, withTimeout } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func metronomeBaseUrl() string { return "https://api.metronome.com" }
+export func pageLimit() number { return 100 }
+export func maxPages() number { return 500 }
+export func usdCentsCreditTypeId() string { return "2714e483-4ff1-48e4-9e25-ac732e8f24f2" }
+
+export func creditTypeDivisor(name: string) number {
+    if name != "" && testPattern("\\(cents\\)\\s*$", "i", name) { return 100 }
+    return 1
+}
+
+export func creditTypeUnit(name: string) string {
+    if name == "" { return "" }
+    matches := findMatches("\\s*\\(cents\\)\\s*$", "i", name).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 0 {
+            return trim(stripSuffix(name, parts[0].asText()))
+        }
+    }
+    return trim(name)
+}
+
+export func formatCreditAmount(amount: Json, creditTypeName: string) string {
+    if !amount.present() || amount.kind() != "number" { return "" }
+    raw := amount.asNum()
+    if !finite(raw) { return "" }
+    val := raw / creditTypeDivisor(creditTypeName)
+    unit := creditTypeUnit(creditTypeName)
+    formatted := numberText(val, "en-US", "", 2, 2)
+    return unit != "" ? formatted + " " + unit : formatted
+}
+
+func errorPathOf(path: string) string {
+    parts := split(path, "?")
+    return parts.length > 0 ? parts[0] : path
+}
+
+export func metronomeRequest(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    path: string,
+    method: string,
+    body: string,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    if signal.present() && signal.flag("aborted") {
+        return Json { ok: false, status: 0, error: "The run was cancelled." }
+    }
+    errPath := errorPathOf(path)
+    url := metronomeBaseUrl() + path
+    headers := Json {
+        Authorization: "Bearer " + token,
+        Accept: "application/json"
+    }
+    opts := Json {
+        vendor: "Metronome",
+        url,
+        errorPath: errPath,
+        method,
+        headers,
+        body,
+        caCert
+    }
+    if deadlineMs > 0 {
+        remaining := deadlineMs - now()
+        if remaining <= 0 {
+            return Json { ok: false, status: 0, error: "The source did not answer within " + timeoutSec + "s." }
+        }
+        res: Json = withTimeout(
+            remaining,
+            () => typedRestRequest(opts, http),
+            Json { ok: false, status: 0, timedOut: true }
+        )
+        if res.flag("timedOut") {
+            if signal.present() && signal.flag("aborted") {
+                return Json { ok: false, status: 0, error: "The run was cancelled." }
+            }
+            if now() >= deadlineMs {
+                return Json { ok: false, status: 0, error: "The source did not answer within " + timeoutSec + "s." }
+            }
+            return Json { ok: false, status: 0, error: "Metronome network error for " + errPath }
+        }
+        return res
+    }
+    return typedRestRequest(opts, http)
+}
+
+func buildQuery(pairs: Json[], cursor: string) string {
+    var parts: string[] = []
+    for pair in pairs {
+        parts.push(encodeUrlComponent(pair.text("k")) + "=" + encodeUrlComponent(pair.text("v")))
+    }
+    if cursor != "" {
+        parts.push("next_page=" + encodeUrlComponent(cursor))
+    }
+    return join(parts, "&")
+}
+
+export func metronomePaginate(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    path: string,
+    queryPairs: Json[],
+    method: string,
+    body: string,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json,
+    baseCount: number,
+    rowCap: number,
+    capMessage: string
+) Json {
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages() {
+        qs := buildQuery(queryPairs, cursor)
+        fullPath := qs != "" ? path + "?" + qs : path
+        res := metronomeRequest(token, caCert, http, fullPath, method, body, deadlineMs, timeoutSec, signal)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error") }
+        }
+        if signal.present() && signal.flag("aborted") {
+            return Json { ok: false, error: "The run was cancelled." }
+        }
+        resBody := res.get("body")
+        rows := resBody.rows("data")
+        for row in rows { out.push(row) }
+        if rowCap > 0 && baseCount + out.length > rowCap {
+            return Json { ok: false, error: capMessage }
+        }
+        next := resBody.text("next_page")
+        if next == "" || next == cursor {
+            return Json { ok: true, rows: out }
+        }
+        cursor = next
+        page = page + 1
+    }
+    return Json {
+        ok: false,
+        error: "Metronome returned more than " + maxPages() + " pages for " + path + "; stopping rather than returning a partial answer."
+    }
+}
+
+export func listCustomers(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    archived: bool,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    var query: Json[] = [Json { k: "limit", v: "" + pageLimit() }]
+    if archived { query.push(Json { k: "only_archived", v: "true" }) }
+    return metronomePaginate(token, caCert, http, "/v1/customers", query, "GET", "", deadlineMs, timeoutSec, signal, 0, 0, "")
+}
+
+export func getCustomer(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    id: string,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    res := metronomeRequest(token, caCert, http, "/v1/customers/" + encodeUrlComponent(id), "GET", "", deadlineMs, timeoutSec, signal)
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+    return Json { ok: true, data: res.get("body").get("data") }
+}
+
+export func listBillableMetrics(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    includeArchived: bool,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    var query: Json[] = [Json { k: "limit", v: "" + pageLimit() }]
+    if includeArchived { query.push(Json { k: "include_archived", v: "true" }) }
+    return metronomePaginate(token, caCert, http, "/v1/billable-metrics", query, "GET", "", deadlineMs, timeoutSec, signal, 0, 0, "")
+}
+
+export func getBillableMetric(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    id: string,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    res := metronomeRequest(token, caCert, http, "/v1/billable-metrics/" + encodeUrlComponent(id), "GET", "", deadlineMs, timeoutSec, signal)
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+    return Json { ok: true, data: res.get("body").get("data") }
+}
+
+export func listCreditTypes(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    query := [Json { k: "limit", v: "" + pageLimit() }]
+    return metronomePaginate(token, caCert, http, "/v1/credit-types/list", query, "GET", "", deadlineMs, timeoutSec, signal, 0, 0, "")
+}
+
+export func listRecentInvoices(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    customerId: string,
+    limit: number
+) Json {
+    path := "/v1/customers/" + encodeUrlComponent(customerId) + "/invoices?limit=" + limit + "&sort=date_desc"
+    res := metronomeRequest(token, caCert, http, path, "GET", "", 0, 0, jsonValue(null))
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+    return Json { ok: true, rows: res.get("body").rows("data") }
+}

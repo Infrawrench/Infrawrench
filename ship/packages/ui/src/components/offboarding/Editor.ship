@@ -1,0 +1,40 @@
+import { jsonField } from "std/json"
+import { secondary } from "../settings/styles"
+import { confirmChange } from "./model"
+
+export func OffboardingDialog(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, finish: (response: string) => void) {
+    var current = ""
+    var busy = false
+    var issue = ""
+    if current != instance { current = instance; issue = ""; busy = false }
+    cancel := jsonField(target,"action") == "cancel"
+    title := cancel ? "Cancel offboarding" : "Confirm action"
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("") } }} />
+            <div class="flex flex-col gap-4 p-5 w-[448px] max-w-90/100 rounded-2xl bg-surface border border-border shadow-xl">
+                <h2 class="text-sm font-semibold">{title}</h2>
+                <p class="text-sm text-on-surface-secondary whitespace-normal">{jsonField(target,"message")}</p>
+                {issue != "" ? (<p class="text-sm text-danger whitespace-normal" role="alert">{issue}</p>) : null}
+                <div class="flex justify-end gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { finish("") }}>{cancel ? "Keep open" : "Cancel"}</button>
+                    <button class="rounded-lg bg-red-600 text-white px-3 py-1.5 text-sm disabled:opacity-50" disabled={busy}
+                        onClick={() => {
+                            if busy { return }
+                            busy = true
+                            issue = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                reply := confirmChange(org,token,target,instance)
+                                if current != instance { return }
+                                busy = false
+                                changeBusy(false)
+                                issue = jsonField(reply,"error")
+                                if issue == "" { finish(reply) }
+                            })()
+                        }}>{busy ? "Working…" : cancel ? "Cancel offboarding" : "Confirm"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

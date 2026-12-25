@@ -1,0 +1,17 @@
+[package]
+name = "@infrawrench/ship-web"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.ship"
+target = "ts"
+platform = "web"
+
+[web]
+title = "Infrawrench"
+base = "/"
+public = "public"
+
+[dependencies]
+"@infrawrench/ship-ui" = { workspace = true }
+"@infrawrench/ship-ui-core" = { workspace = true }
+"@infrawrench/ship-plugins" = { workspace = true }

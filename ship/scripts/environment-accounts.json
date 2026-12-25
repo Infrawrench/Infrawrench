@@ -1,0 +1,12 @@
+[
+  {
+    "id": "20000000-0000-4000-8000-000000000034",
+    "displayName": "Staging",
+    "pluginId": "gcp"
+  },
+  {
+    "id": "20000000-0000-4000-8000-000000000033",
+    "displayName": "Production",
+    "pluginId": "aws"
+  }
+]

@@ -1,0 +1,25 @@
+import { jsonValue } from "std/json"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedJsonRestFetch } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func orgPath(orgName: string) string {
+    return "/v1/organizations/" + pathEncode(orgName)
+}
+
+export func tursoFetch(token: string, httpService: HttpHostServices, method: string, path: string, body: string) Json {
+    var opts = Json {
+        vendor: "Turso",
+        url: "https://api.turso.tech" + path,
+        errorPath: path,
+        method,
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/json"
+        }
+    }
+    if body != "" {
+        opts = opts.set("body", jsonValue(body))
+    }
+    return typedJsonRestFetch(opts, httpService)
+}

@@ -1,0 +1,356 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, split, join, startsWith, endsWith, substring, len, indexOf, replace } from "std/str"
+import { min, max, finite } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func defaultHostname() string {
+    return "app.terraform.io"
+}
+
+export func vendorName() string {
+    return "HCP Terraform"
+}
+
+export func maxListPages() number {
+    return 1000
+}
+
+export func normaliseHostname(raw: string) Json {
+    var h = toLower(trim(raw))
+    if h == "" {
+        return Json { ok: true, hostname: defaultHostname() }
+    }
+    if startsWith(h, "https://") {
+        h = substring(h, 8, len(h))
+    } else if startsWith(h, "http://") {
+        h = substring(h, 7, len(h))
+    }
+    slashIdx := indexOf(h, "/")
+    if slashIdx >= 0 {
+        h = substring(h, 0, slashIdx)
+    }
+    if !testPattern("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:\\d{1,5})?$", "", h) {
+        return Json {
+            ok: false,
+            error: "HCP Terraform plugin: \"" + raw + "\" is not a hostname. Use app.terraform.io, app.eu.terraform.io or your Terraform Enterprise host, e.g. tfe.example.com."
+        }
+    }
+    return Json { ok: true, hostname: h }
+}
+
+export func unsafeServerHostname(hostname: string) string {
+    colonIdx := indexOf(hostname, ":")
+    h := colonIdx >= 0 ? substring(hostname, 0, colonIdx) : hostname
+    if testPattern("^\\d+\\.\\d+\\.\\d+\\.\\d+$", "", h) {
+        return "an IP address"
+    }
+    if h == "localhost" || endsWith(h, ".localhost") || endsWith(h, ".local") || endsWith(h, ".internal") {
+        return "a local name"
+    }
+    return ""
+}
+
+export func makeTfContext(token: string, hostname: string, caCert: string) Json {
+    return Json { token, hostname, caCert }
+}
+
+export func apiBase(ctx: Json) string {
+    return "https://" + ctx.text("hostname") + "/api/v2"
+}
+
+export func appUrl(ctx: Json, path: string) string {
+    cleanPath := startsWith(path, "/") ? substring(path, 1, len(path)) : path
+    return "https://" + ctx.text("hostname") + "/app/" + cleanPath
+}
+
+export func buildTfQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        v := query.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        valStr := v.kind() == "number" ? "" + v.asNum() : (v.kind() == "boolean" ? (v.asBool() ? "true" : "false") : v.asText())
+        if valStr == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(valStr))
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+export func errorDetail(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        errs := parsed.get("errors")
+        if errs.kind() == "array" && errs.list().length > 0 {
+            var msgs: string[] = []
+            for e in errs.list() {
+                if e.kind() == "string" {
+                    if e.asText() != "" { msgs.push(e.asText()) }
+                } else if e.kind() == "object" {
+                    title := e.text("title")
+                    detail := e.text("detail")
+                    if title != "" && detail != "" {
+                        msgs.push(title + ": " + detail)
+                    } else if title != "" {
+                        msgs.push(title)
+                    } else if detail != "" {
+                        msgs.push(detail)
+                    }
+                }
+            }
+            if msgs.length > 0 {
+                return join(msgs, "; ")
+            }
+        }
+        if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+            return parsed.text("message")
+        }
+    }
+    return len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+}
+
+func extractRawErrorBody(res: Json, errorPath: string) string {
+    rawErr := res.text("error")
+    prefix := vendorName() + " API error " + res.num("status") + " for " + errorPath + ": "
+    if startsWith(rawErr, prefix) {
+        return substring(rawErr, len(prefix), len(rawErr))
+    }
+    return rawErr
+}
+
+export func tfRaw(ctx: Json, httpService: HttpHostServices, pathOrUrl: string, opts: Json) Json {
+    base := apiBase(ctx)
+    isFullUrl := startsWith(pathOrUrl, "https://")
+    url := isFullUrl ? pathOrUrl : base + pathOrUrl + buildTfQuery(opts.get("query"))
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    anonymous := opts.flag("anonymous")
+    var headers = Json {}
+    if !anonymous {
+        headers = Json {
+            Accept: "application/vnd.api+json",
+            Authorization: "Bearer " + ctx.text("token")
+        }
+    }
+    hasBody := opts.get("body").exists() && opts.get("body").kind() != "missing"
+    encodedBody := hasBody ? opts.get("body").encode() : ""
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/vnd.api+json"))
+    }
+    var label = "blob download"
+    if startsWith(url, base) {
+        rel := substring(url, len(base), len(url))
+        qIdx := indexOf(rel, "?")
+        label = qIdx >= 0 ? substring(rel, 0, qIdx) : rel
+    }
+
+    reqOpts := Json {
+        vendor: vendorName(),
+        url,
+        errorPath: label,
+        method,
+        headers,
+        body: encodedBody,
+        bodyType: "application/vnd.api+json",
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }
+
+    var res = typedRestRequest(reqOpts, httpService)
+    if !res.flag("ok") && res.num("status") == 429 {
+        resetStr := res.get("headers").text("x-ratelimit-reset")
+        parsedReset := resetStr != "" ? readJson(trim(resetStr)) : jsonValue(1)
+        resetSecs := parsedReset.kind() == "number" && finite(parsedReset.asNum()) ? parsedReset.asNum() : 1
+        waitMs := min(10000, max(1, resetSecs) * 1000)
+        sleep(waitMs)
+        res = typedRestRequest(reqOpts, httpService)
+    }
+
+    if !res.flag("ok") {
+        bodyText := extractRawErrorBody(res, label)
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: vendorName() + " API error " + res.num("status") + " for " + label + ": " + errorDetail(bodyText)
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        text: res.text("body")
+    }
+}
+
+export func relId(d: Json, name: string) string {
+    if d.kind() != "object" { return "" }
+    rel := d.get("relationships").get(name).get("data")
+    if rel.kind() == "object" {
+        return rel.text("id")
+    }
+    return ""
+}
+
+export func relIds(d: Json, name: string) string[] {
+    if d.kind() != "object" { return [] }
+    rel := d.get("relationships").get(name).get("data")
+    if rel.kind() != "array" { return [] }
+    var out: string[] = []
+    for item in rel.list() {
+        id := item.text("id")
+        if id != "" { out.push(id) }
+    }
+    return out
+}
+
+export func tfGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    res := tfRaw(ctx, httpService, path, Json { query })
+    if !res.flag("ok") { return res }
+    parsed := readJson(res.text("text"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        data: parsed.get("data"),
+        included: parsed.get("included").kind() == "array" ? parsed.get("included") : jsonValue([]),
+        meta: parsed.get("meta")
+    }
+}
+
+export func tfWrite(ctx: Json, httpService: HttpHostServices, method: string, path: string, body: Json) Json {
+    var opts = Json { method }
+    if body.present() && body.kind() != "null" {
+        opts = opts.set("body", body)
+    }
+    res := tfRaw(ctx, httpService, path, opts)
+    if !res.flag("ok") { return res }
+    rawText := res.text("text")
+    if rawText == "" {
+        return Json { ok: true, status: res.num("status"), data: null }
+    }
+    parsed := readJson(rawText)
+    return Json { ok: true, status: res.num("status"), data: parsed.get("data") }
+}
+
+export func tfList(ctx: Json, httpService: HttpHostServices, path: string, query: Json, maxPagesVal: number, partial: bool) Json {
+    limit := maxPagesVal > 0 ? maxPagesVal : maxListPages()
+    var allData: Json[] = []
+    var allIncluded: Json[] = []
+    var page = 1
+    var hasTotal = false
+    var total = 0
+    var i = 0
+
+    for i < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        if !q.get("page[size]").present() {
+            q = q.set("page[size]", jsonValue(100))
+        }
+        q = q.set("page[number]", jsonValue(page))
+        res := tfRaw(ctx, httpService, path, Json { query: q })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), incompleteList: false }
+        }
+        parsed := readJson(res.text("text"))
+        checked := requireListPage(parsed, vendorName(), path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), incompleteList: true }
+        }
+        for row in checked.rows("items") { allData.push(row) }
+        for inc in parsed.rows("included") { allIncluded.push(inc) }
+        pag := parsed.get("meta").get("pagination")
+        if pag.kind() == "object" && pag.get("total-count").kind() == "number" {
+            hasTotal = true
+            total = pag.num("total-count")
+        }
+        nextPage := pag.kind() == "object" && pag.get("next-page").kind() == "number" ? pag.num("next-page") : 0
+        if nextPage <= 0 {
+            var out = Json { ok: true, data: allData, included: allIncluded }
+            if hasTotal { out = out.set("total", jsonValue(total)) }
+            return out
+        }
+        page = nextPage
+        i = i + 1
+    }
+
+    if !partial {
+        truncErr := listTruncatedError(vendorName(), path, allData.length, limit, 0)
+        return Json { ok: false, status: 0, error: truncErr.errorMessage(), incompleteList: true }
+    }
+    var out = Json { ok: true, data: allData, included: allIncluded }
+    if hasTotal { out = out.set("total", jsonValue(total)) }
+    return out
+}
+
+export func tfCount(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    var q = query.kind() == "object" ? query : Json {}
+    q = q.set("page[size]", jsonValue(1))
+    res := tfRaw(ctx, httpService, path, Json { query: q })
+    if !res.flag("ok") { return res }
+    parsed := readJson(res.text("text"))
+    pag := parsed.get("meta").get("pagination")
+    if pag.kind() == "object" && pag.get("total-count").kind() == "number" {
+        return Json { ok: true, hasCount: true, count: pag.num("total-count") }
+    }
+    if parsed.get("data").kind() == "array" {
+        return Json { ok: true, hasCount: true, count: parsed.rows("data").length }
+    }
+    return Json { ok: true, hasCount: false, count: 0 }
+}
+
+export func jsonApiDoc(docType: string, attributes: Json, relationships: Json, id: string) Json {
+    var data = Json {
+        "type": docType,
+        attributes: attributes.kind() == "object" ? attributes : Json {}
+    }
+    if id != "" {
+        data = data.set("id", jsonValue(id))
+    }
+    if relationships.kind() == "object" && relationships.keys().length > 0 {
+        data = data.set("relationships", relationships)
+    }
+    return Json { data }
+}
+
+export func cleanTerraformLog(raw: string) string {
+    normalized := replace(raw, "\r\n", "\n")
+    var out: string[] = []
+    for line in split(normalized, "\n") {
+        t := trim(line)
+        if startsWith(t, "{") && endsWith(t, "}") {
+            parsed := readJson(t)
+            if parsed.kind() == "object" && parsed.get("@message").kind() == "string" {
+                level := parsed.text("@level")
+                msg := parsed.text("@message")
+                if level != "" && level != "info" {
+                    out.push("[" + level + "] " + msg)
+                } else {
+                    out.push(msg)
+                }
+                continue
+            }
+        }
+        var cleaned = line
+        ansiMatches := findMatches("\\x1b\\[[0-9;?]*[A-Za-z]", "", cleaned).list()
+        for m in ansiMatches {
+            parts := m.list()
+            if parts.length > 0 {
+                cleaned = replace(cleaned, parts[0].asText(), "")
+            }
+        }
+        ctrlMatches := findMatches("[\\x02\\x03]", "", cleaned).list()
+        for m in ctrlMatches {
+            parts := m.list()
+            if parts.length > 0 {
+                cleaned = replace(cleaned, parts[0].asText(), "")
+            }
+        }
+        out.push(cleaned)
+    }
+    return join(out, "\n")
+}

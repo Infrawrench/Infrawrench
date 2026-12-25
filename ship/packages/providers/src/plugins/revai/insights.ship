@@ -1,0 +1,64 @@
+import { jsonValue } from "std/json"
+
+export func insightApi(typeId: string) Json {
+    if typeId == "language-id-job" {
+        return Json {
+            typeId: "language-id-job",
+            prefix: "/languageid/v1",
+            label: "language identification job",
+            usOnly: false,
+            resultPath: "result",
+            resultAccept: "application/json"
+        }
+    }
+    if typeId == "sentiment-job" {
+        return Json {
+            typeId: "sentiment-job",
+            prefix: "/sentiment_analysis/v1",
+            label: "sentiment analysis job",
+            usOnly: true,
+            resultPath: "result",
+            resultAccept: "application/vnd.rev.sentiment.v1.0+json"
+        }
+    }
+    if typeId == "topic-job" {
+        return Json {
+            typeId: "topic-job",
+            prefix: "/topic_extraction/v1",
+            label: "topic extraction job",
+            usOnly: true,
+            resultPath: "result",
+            resultAccept: "application/vnd.rev.topic.v1.0+json"
+        }
+    }
+    if typeId == "alignment-job" {
+        return Json {
+            typeId: "alignment-job",
+            prefix: "/alignment/v1",
+            label: "forced alignment job",
+            usOnly: true,
+            resultPath: "transcript",
+            resultAccept: "application/vnd.rev.transcript.v1.0+json"
+        }
+    }
+    return jsonValue(null)
+}
+
+export func isInsightType(typeId: string) bool {
+    return insightApi(typeId).kind() == "object"
+}
+
+export func alignmentLanguages() Json[] {
+    return [
+        Json { id: "en", label: "English" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" }
+    ]
+}
+
+export func insightStatusDot(status: string) string {
+    if status == "completed" { return "healthy" }
+    if status == "failed" { return "error" }
+    if status == "in_progress" { return "provisioning" }
+    return "info"
+}

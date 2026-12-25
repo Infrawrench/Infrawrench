@@ -1,0 +1,63 @@
+import { startsWith } from "std/str"
+import { readJson } from "std/json"
+import { SettingsRequest, currentRequest } from "./Request"
+import { Workspace } from "../../../state/Workspace"
+import { orgRequest } from "../../organization"
+
+export func aiQuery(app: Workspace, path: string) {
+    oid := app.session.orgId
+    tok := app.session.token
+    workspace := app.session.revision
+    revision := app.settings.revision
+    // A user can change accounts twice before the first location list
+    // arrives. Keep an independent latest-request marker for each panel.
+    app.ai.request = app.ai.request + 1
+    marker := "" + app.ai.request
+    if startsWith(path,"/ai-attribution/locations?") {
+        app.ai.locationPath = marker
+        app.ai.locations = ""
+    } else if startsWith(path,"/ai-attribution/stats?") {
+        app.ai.statsPath = marker
+    } else if startsWith(path,"/ai-attribution/spend?") {
+        app.ai.spendPath = marker
+        app.ai.spend = ""
+    } else { return }
+    spawn (() => {
+        data := orgRequest(oid,tok,"GET",path,"")
+        if revision == app.settings.revision && workspace == app.session.revision && oid == app.session.orgId && tok == app.session.token {
+            if app.ai.statsPath == marker { app.ai.stats = data }
+            if app.ai.locationPath == marker { app.ai.locations = data }
+            if app.ai.spendPath == marker { app.ai.spend = data }
+        }
+    })()
+}
+
+// Completing one form must not unmount the other form or reset its draft.
+// Refresh only the changed collection. Keep writes serialized through the
+// follow-up read and discard an answer from an earlier organization or visit.
+export func finishAttribution(app: Workspace, job: SettingsRequest, response: string) {
+    if !currentRequest(app,job) || app.ai.pending != job.path { return }
+    result := readJson(response)
+    if result.text("error") != "" || result.kind() != "object" {
+        app.ai.pending = ""
+        app.ai.problem = result.text("error") == "" ? "Couldn’t confirm the AI attribution change." : result.text("error")
+        return
+    }
+    source := startsWith(job.path,"/ai-attribution/sources")
+    field := source ? "sources" : "dimensions"
+    path := "/ai-attribution/" + field
+    if job.method == "PUT" || (job.method == "POST" && job.path == path) {
+        if source { app.ai.sourceSaved = app.ai.sourceSaved + 1 }
+        else { app.ai.dimensionSaved = app.ai.dimensionSaved + 1 }
+    }
+    raw := orgRequest(job.orgId,job.token,"GET",path,"")
+    if !currentRequest(app,job) || app.ai.pending != job.path { return }
+    app.ai.pending = ""
+    fresh := readJson(raw)
+    if fresh.text("error") != "" || fresh.get(field).kind() != "array" {
+        app.ai.problem = fresh.text("error") == "" ? "Couldn’t refresh AI attribution settings." : fresh.text("error")
+        return
+    }
+    if source { app.settings.rawJson = raw } else { app.ai.dimensions = raw }
+    app.ai.refreshed = app.ai.refreshed + 1
+}

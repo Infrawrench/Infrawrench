@@ -1,0 +1,95 @@
+import { jsonValue, readJson } from "std/json"
+import { split, trim } from "std/str"
+import { finite } from "std/math"
+import {
+    fieldString, tfStr, tfNum, tfRef, tfList, tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func thresholdsBlock(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    keys := ["critical", "critical_recovery", "warning", "warning_recovery", "ok", "unknown"]
+    var attrs = Json {}
+    for k in keys {
+        val := parsed.get(k)
+        if val.kind() == "number" && finite(val.asNum()) {
+            attrs = attrs.set(k, tfNum(val.asNum()))
+        }
+    }
+    if attrs.keys().length == 0 { return jsonValue(null) }
+    return tfBlock(attrs)
+}
+
+export func mapDatadogTerraformResource(resource: Json) Json {
+    if resource.text("resourceTypeId") != "monitor" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    mType := fieldString(fields, "type")
+    query := fieldString(fields, "query")
+    if name == "" || mType == "" || query == "" {
+        return jsonValue(null)
+    }
+    var attributes = Json {
+        name: tfStr(name),
+        "type": tfStr(mType),
+        query: tfStr(query),
+        message: tfStr(fieldString(fields, "message"))
+    }
+    priority := fieldString(fields, "priority")
+    if priority != "" {
+        attributes = attributes.set("priority", tfStr(priority))
+    }
+    rawTags := fieldString(fields, "tags")
+    var tagVals: Json[] = []
+    for t in split(rawTags, ",") {
+        tt := trim(t)
+        if tt != "" { tagVals.push(tfStr(tt)) }
+    }
+    if tagVals.length > 0 {
+        attributes = attributes.set("tags", tfList(tagVals))
+    }
+    th := thresholdsBlock(fieldString(fields, "thresholdsJson"))
+    if th.present() {
+        attributes = attributes.set("monitor_thresholds", th)
+    }
+    return Json {
+        resource: Json {
+            "type": "datadog_monitor",
+            name,
+            attributes,
+            importId: resource.text("externalId"),
+            comments: [
+                "Notification options other than thresholds (renotify, no-data, evaluation delay)",
+                "are not carried over. Import first and review `terraform plan` before applying."
+            ]
+        }
+    }
+}
+
+export func datadogTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "datadog",
+            source: "datadog/datadog",
+            version: "~> 4.0"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.datadog_api_key"),
+            app_key: tfRef("var.datadog_app_key"),
+            api_url: tfRef("var.datadog_api_url")
+        },
+        variables: [
+            Json { name: "datadog_api_key", description: "Datadog API key", sensitive: true },
+            Json { name: "datadog_app_key", description: "Datadog application key", sensitive: true },
+            Json {
+                name: "datadog_api_url",
+                description: "API URL for your Datadog site, e.g. https://api.datadoghq.eu/"
+            }
+        ],
+        supportedResourceTypeIds: ["monitor"]
+    }
+}

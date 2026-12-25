@@ -1,0 +1,163 @@
+import { tarGzip } from "std/archive"
+import { Bytes, noBytes } from "std/bytes"
+import { fileInfo } from "std/fs"
+import { split, toLower, contains } from "std/str"
+import { unique } from "std/collections"
+import { AgentContext } from "./context"
+import { approved, gitBytes, readLocal, safePath } from "./paths"
+
+export struct Snapshot {
+    files: Bytes = noBytes()
+    bundle: Bytes = noBytes()
+    count: number = 0
+    skipped: number = 0
+    error: string = ""
+}
+
+// Git supplies the working set and a separate HEAD bundle. Copying .git
+// would also send credentials, hooks, unrelated refs and worktree paths.
+export func snapshot(ctx: AgentContext, root: string) Snapshot {
+    limit := 268435456
+    invalid := Snapshot { error: "Could not read the approved repository." }
+    oversized := Snapshot { error: "Project transfer exceeds 256 MiB. Use a smaller repository or a Git URL." }
+    raw := gitBytes(ctx, root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    if !raw.present() { return invalid }
+    if !raw.validUtf8() { return Snapshot { error: "Project file names must be UTF-8." } }
+
+    archive := tarGzip(limit)
+    var count = 0
+    var skipped = 0
+    for path in unique(split(raw.text(), "\u0000")) {
+        if path == "" { continue }
+        if !safePath(path) || contains("/" + toLower(path) + "/", "/.git/") {
+            return Snapshot { error: "The repository contains an unsupported path." }
+        }
+        if !approved(ctx, root) { return invalid }
+        stat := fileInfo(root + "/" + path)
+        if stat.kind == "error" { return invalid }
+        // Preserve tracked deletions and skip links, submodules and special files.
+        if stat.kind == "missing" { continue }
+        if stat.kind != "file" { skipped = skipped + 1; continue }
+        if stat.size + archive.size() > limit { return oversized }
+        data := readLocal(root, path, limit - archive.size())
+        if !data.present() { return invalid }
+        if !archive.add(path, data, stat.executable ? 448 : 384) { return oversized }
+        count = count + 1
+    }
+
+    var bundle = noBytes()
+    if gitBytes(ctx, root, ["rev-parse", "--verify", "HEAD"]).present() {
+        bundle = gitBytes(ctx, root, ["bundle", "create", "-", "HEAD"])
+        if !bundle.present() {
+            return Snapshot { error: "Could not export the current Git history within the transfer limit." }
+        }
+        if archive.size() + bundle.size() > limit { return oversized }
+    }
+    if !approved(ctx, root) { return invalid }
+    files := archive.finish()
+    if !files.present() { return invalid }
+    return Snapshot { files, bundle, count, skipped }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { tempFolder, realPath, createFile, readBytes } from "std/fs"
+    import { utf8, utf8Decoder } from "std/bytes"
+    import { trim } from "std/str"
+    import { folder } from "./paths"
+    import { makeAgentFixture, runGit, runCmd } from "./test_fixture"
+
+    [test]
+    func git_history_travels_independently_of_local_hooks_credentials_and_files() {
+        f := makeAgentFixture()
+        defer f.close()
+        temp := tempFolder("iw-agent-transfer-")
+        defer temp.close()
+
+        root := realPath(temp.path())
+        repo := root + "/demo"
+        runGit(root, ["init", "-q", repo])
+
+        ctx := f.context(true)
+        assert(snapshot(ctx, repo).error != "")
+
+        assert(createFile(repo + "/.gitignore", utf8(".env\n"), false))
+        assert(createFile(repo + "/tracked", utf8("first"), false))
+        assert(createFile(repo + "/deleted", utf8("old"), false))
+        runGit(root, ["-C", repo, "add", "."])
+        runGit(root, ["-C", repo, "commit", "-qm", "first"])
+        runGit(root, ["-C", repo, "remote", "add", "origin", "https://unshared.invalid/private"])
+
+        assert(runCmd(root, "/bin/rm", ["-f", repo + "/tracked", repo + "/deleted"]).present())
+        assert(createFile(repo + "/tracked", utf8("new"), false))
+        assert(createFile(repo + "/.env", utf8("ignored"), false))
+        assert(createFile(root + "/outside", utf8("external"), false))
+        assert(runCmd(root, "/bin/ln", ["-s", root + "/outside", repo + "/link"]).present())
+
+        var repeated = ""
+        for i := 0; i < 32; i++ { repeated = repeated + "long" }
+        longName := "脚本-" + repeated
+        assert(createFile(repo + "/" + longName, utf8("echo test\n"), true))
+
+        assertEq(folder(ctx, repo, "").text("root"), repo)
+        output := snapshot(ctx, repo)
+        assertEq(output.error, "")
+        assertEq(output.count, 3)
+        assertEq(output.skipped, 1)
+        assert(output.bundle.present())
+        assert(output.files.present())
+
+        bundlePath := root + "/history.bundle"
+        tarPath := root + "/files.tar.gz"
+        assert(createFile(bundlePath, output.bundle, false))
+        assert(createFile(tarPath, output.files, false))
+
+        copyDir := root + "/copy"
+        assert(runCmd(root, "/bin/mkdir", [copyDir]).present())
+        assert(runCmd(root, "tar", ["-xzf", tarPath, "-C", copyDir]).present())
+
+        assertEq(readBytes(copyDir + "/" + longName, 1024).text(), "echo test\n")
+        assert(fileInfo(copyDir + "/" + longName).executable)
+        modeBytes := runCmd(
+            root,
+            "/bin/sh",
+            ["-c", "stat -f '%Lp' \"$1\" 2>/dev/null || stat -c '%a' \"$1\"", "_", copyDir + "/" + longName]
+        )
+        assert(modeBytes.present())
+        assertEq(trim(modeBytes.text()), "700")
+
+        assertEq(readBytes(copyDir + "/tracked", 1024).text(), "new")
+        for skippedItem in [".git", ".env", "deleted", "link"] {
+            assertEq(fileInfo(copyDir + "/" + skippedItem).kind, "missing")
+        }
+
+        head := runGit(root, ["-C", repo, "rev-parse", "HEAD"])
+        assertEq(runGit(root, ["bundle", "list-heads", bundlePath]), head + " HEAD")
+
+        bundleRaw := readBytes(bundlePath, 16777216)
+        dec := utf8Decoder()
+        bundleText := dec.decode(bundleRaw) + dec.finish()
+        assert(!contains(bundleText, "unshared.invalid"))
+    }
+
+    [test]
+    func unborn_head_repository_needs_no_bundle() {
+        f := makeAgentFixture()
+        defer f.close()
+        temp := tempFolder("iw-agent-unborn-")
+        defer temp.close()
+
+        root := realPath(temp.path())
+        repo := root + "/demo"
+        runGit(root, ["init", "-q", repo])
+
+        ctx := f.context(true)
+        assertEq(folder(ctx, repo, "").text("root"), repo)
+        assert(createFile(repo + "/new", utf8("a"), false))
+
+        output := snapshot(ctx, repo)
+        assert(output.files.present())
+        assert(!output.bundle.present())
+    }
+}

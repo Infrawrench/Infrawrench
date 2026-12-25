@@ -1,0 +1,92 @@
+import { keyTable } from "./rows"
+import { grantLimits } from "../../pipelineNames"
+import { jsonField, jsonSet, jsonQuote, jsonSubArray, jsonArrayItems } from "std/json"
+import { containsText, toLower, trim } from "std/str"
+import { systemLocale } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../../organization"
+import { setText } from "../../services/form"
+
+func issue(text: string) string { return setText("{}","error",text) }
+
+export func loadAccessKeys(org: string, token: string, section: string) string {
+    raw := orgRequest(org,token,"GET","/" + section,"")
+    if jsonField(raw,"error") != "" { return raw }
+    var access = ""
+    if section == "ssh-keys" { access = orgRequest(org,token,"GET","/ci/access","") }
+    return keyTable(section,raw,access,systemLocale())
+}
+
+export func keyDialog(mode: string, row: string) string {
+    return setText(jsonSet("{}","row",row),"mode",mode)
+}
+
+export func keyTitle(mode: string) string {
+    if mode == "generate" { return "Generate SSH Key" }
+    if mode == "import" { return "Import SSH Key" }
+    if mode == "lend" { return "Use in CI jobs" }
+    if mode == "create" { return "Create API Key" }
+    if mode == "delete" { return "Delete SSH key" }
+    if mode == "stop" { return "Stop using in CI jobs" }
+    if mode == "rotate" { return "Rotate API key" }
+    return "Revoke API key"
+}
+
+export func keyButton(mode: string, busy: bool) string {
+    if mode == "generate" { return busy ? "Generating..." : "Generate key" }
+    if mode == "import" { return busy ? "Importing..." : "Import key" }
+    if mode == "create" { return busy ? "Creating..." : "Create key" }
+    return keyTitle(mode)
+}
+
+export func visibleScopes(items: string[], filter: string) string[] {
+    needle := toLower(trim(filter))
+    var out: string[] = []
+    for item in items {
+        if needle == "" || containsText(toLower(jsonField(item,"label")),needle) || containsText(toLower(jsonField(item,"value")),needle) { out.push(item) }
+    }
+    return out
+}
+
+export func groupMatches(group: string, query: string) bool {
+    return trim(query) == "" || containsText(toLower(jsonField(group,"title")),toLower(trim(query)))
+}
+
+export func scopeMatches(groups: string[], query: string) bool {
+    for group in groups {
+        if groupMatches(group,query) || visibleScopes(jsonSubArray(group,"scopes"),query).length > 0 { return true }
+    }
+    return false
+}
+
+export func immediate(mode: string) bool {
+    return mode == "stop" || mode == "rotate" || mode == "revoke" || mode == "delete"
+}
+
+export func changeKey(org: string, token: string, mode: string, id: string, name: string, text: string, branches: string, choices: string) string {
+    if mode == "create" || mode == "generate" || mode == "import" {
+        if trim(name) == "" { return issue("Name is required") }
+        payload := setText("{}","name",trim(name))
+        if mode == "create" {
+            if jsonArrayItems(choices).length == 0 { return issue("Select at least one scope") }
+            return orgRequest(org,token,"POST","/api-keys",jsonSet(payload,"scopes",choices))
+        }
+        if mode == "generate" { return orgRequest(org,token,"POST","/ssh-keys",payload) }
+        if trim(text) == "" { return issue("Public key is required") }
+        if containsText(toLower(text),"private key") { return issue("Paste only the public key.") }
+        return orgRequest(org,token,"POST","/ssh-keys/import",setText(payload,"publicKey",trim(text)))
+    }
+    if id == "" || id == "." || id == ".." { return issue("Invalid key.") }
+    key := encodeUrlComponent(id)
+    if mode == "delete" { return orgRequest(org,token,"DELETE","/ssh-keys/" + key,"") }
+    if mode == "rotate" || mode == "revoke" { return orgRequest(org,token,"POST","/api-keys/" + key + "/" + mode,"") }
+    if mode == "lend" || mode == "stop" {
+        var body = "{\"enabled\":false,\"ciName\":\"\",\"repos\":null,\"branchPattern\":null}"
+        if mode == "lend" {
+            body = grantLimits(name,text,branches)
+            if jsonField(body,"error") != "" { return body }
+        }
+        return orgRequest(org,token,"PUT","/ci/access/ssh-keys/" + key,body)
+    }
+    return issue("Unknown key operation.")
+}

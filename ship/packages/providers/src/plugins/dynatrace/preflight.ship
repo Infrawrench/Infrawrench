@@ -1,0 +1,160 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { envFetch } from "./api"
+
+func perm(id: string) Json {
+    return Json { id, label: id }
+}
+
+export func preflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "entities",
+            label: "Monitored entities",
+            description: "List hosts, process groups, services, applications and Kubernetes clusters.",
+            requiredPermissions: [perm("entities.read")],
+            essential: true
+        },
+        Json {
+            id: "problems",
+            label: "Problems",
+            description: "List problems; comment on and close them.",
+            requiredPermissions: [perm("problems.read"), perm("problems.write")]
+        },
+        Json {
+            id: "metrics",
+            label: "Metrics",
+            description: "Chart host, service, application and synthetic metrics.",
+            requiredPermissions: [perm("metrics.read")]
+        },
+        Json {
+            id: "slo",
+            product: "observability",
+            label: "Service-level objectives",
+            description: "List, create, edit and delete SLOs.",
+            requiredPermissions: [perm("slo.read"), perm("slo.write")]
+        },
+        Json {
+            id: "synthetic",
+            product: "observability",
+            label: "Synthetic monitors",
+            description: "List, create, turn off and on, and delete synthetic monitors.",
+            requiredPermissions: [perm("ExternalSyntheticIntegration")]
+        },
+        Json {
+            id: "settings",
+            label: "Alerting profiles and maintenance windows",
+            description: "Read and change Settings 2.0 objects.",
+            requiredPermissions: [perm("settings.read"), perm("settings.write")]
+        },
+        Json {
+            id: "tokens",
+            label: "Access tokens",
+            description: "List, rename, turn off and revoke access tokens.",
+            requiredPermissions: [perm("apiTokens.read"), perm("apiTokens.write")]
+        },
+        Json {
+            id: "logs",
+            label: "Logs",
+            description: "Read a host's or service's logs (without a platform token).",
+            requiredPermissions: [perm("logs.read")]
+        }
+    ]
+}
+
+export func dynatracePolicyTemplate(capabilityIds: string[]) Json {
+    caps := preflightCapabilities()
+    var scopes: string[] = []
+    for cap in caps {
+        capId := cap.text("id")
+        if capabilityIds.length == 0 || includes(capabilityIds, capId) || cap.flag("essential") {
+            for p in cap.rows("requiredPermissions") {
+                pid := p.text("id")
+                if pid != "" && !includes(scopes, pid) {
+                    scopes.push(pid)
+                }
+            }
+        }
+    }
+    return Json {
+        formatLabel: "Access token scopes",
+        language: "text",
+        document: join(scopes, "\n"),
+        instructions: "In Dynatrace, open Access Tokens, select Generate new token, and tick each of these scopes. Copy the dt0c01 token into Infrawrench.",
+        helpLink: Json {
+            label: "Dynatrace access tokens",
+            url: "https://docs.dynatrace.com/docs/manage/identity-access-management/access-tokens-and-oauth-clients/access-tokens"
+        }
+    }
+}
+
+export func lookupToken(ctx: Json, httpService: HttpHostServices) Json {
+    return envFetch(
+        ctx,
+        httpService,
+        "/api/v2/apiTokens/lookup",
+        "POST",
+        Json {},
+        Json { token: ctx.text("apiToken") }
+    )
+}
+
+export func verifyDynatraceCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    caps := preflightCapabilities()
+    res := lookupToken(ctx, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        msg := status == 401
+            ? "Dynatrace rejected the access token: it is mistyped, revoked, expired or for another environment."
+            : "Could not reach Dynatrace: " + res.text("error")
+        var unknownChecks: Json[] = []
+        for cap in caps {
+            unknownChecks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "unknown",
+                message: msg
+            })
+        }
+        return Json { checks: unknownChecks }
+    }
+    token := res.get("body")
+    var held: string[] = []
+    for s in token.rows("scopes") {
+        v := s.asText()
+        if v != "" { held.push(v) }
+    }
+    var idParts: string[] = []
+    tName := token.text("name")
+    tOwner := token.text("owner")
+    if tName != "" { idParts.push(tName) }
+    if tOwner != "" { idParts.push(tOwner) }
+    identity := join(idParts, " · ")
+
+    var checks: Json[] = []
+    for cap in caps {
+        var missing: Json[] = []
+        var missingIds: string[] = []
+        for p in cap.rows("requiredPermissions") {
+            pid := p.text("id")
+            if !includes(held, pid) {
+                missing.push(p)
+                missingIds.push(pid)
+            }
+        }
+        if missing.length == 0 {
+            checks.push(Json { capabilityId: cap.text("id"), status: "ok" })
+        } else {
+            checks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "missing",
+                missingPermissions: missing,
+                message: "Add " + join(missingIds, ", ") + " to the access token."
+            })
+        }
+    }
+    var out = Json { checks }
+    if identity != "" { out = out.set("identity", jsonValue(identity)) }
+    return out
+}

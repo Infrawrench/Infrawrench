@@ -1,0 +1,237 @@
+import { buildAad } from "std/crypto"
+import { includes, slice } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { contains, join, substring, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { findRow, openSecret } from "./found"
+import { Reading, linearReading } from "./issue_readings"
+import { ask } from "./outbound"
+import { isTrue } from "./team"
+import { Answer, connectionOf, forgetWebhook, freshSecret, hintOf, keepWebhook, linearTracker, noAddress, notConnected, orNull, ourFault, refusedBy, removeConnection, said, sealFor, webhookState, webhookUrl } from "./trackers"
+
+// Linear, with a person's API key. The key opens all that person can see, so
+// it is stored sealed and never leaves here.
+
+const BAD_KEY = "Linear rejected the API key. Create a fresh personal API key under Linear → Settings → Security & access, and re-enter it here."
+const ISSUE = "id identifier url updatedAt state { name type } assignee { name displayName }"
+
+// Talking to it --------------------------------------------------------------
+
+func describe(errors: Json[]) string {
+    var codes: string[] = []
+    var messages: string[] = []
+    for e in errors {
+        codes.push(e.get("extensions").text("code"))
+        if e.text("message") != "" { messages.push(e.text("message")) }
+    }
+    if includes(codes, "RATELIMITED") { return "Linear is rate limiting this API key (5,000 requests/hour). Try again in a while." }
+    if includes(codes, "AUTHENTICATION_ERROR") { return BAD_KEY }
+    return messages.length > 0 ? "Linear returned an error: " + substring(join(messages, "; "), 0, 300) : "Linear returned an error"
+}
+
+func describeStatus(status: number, body: string) string {
+    if status == 401 || status == 403 { return BAD_KEY }
+    if status == 429 { return "Linear is rate limiting this API key. Try again in a while." }
+    reason := substring(trim(body), 0, 200)
+    return (status >= 500 ? "Linear is unavailable (HTTP " + status + ")" : "Linear returned HTTP " + status) + (reason != "" ? ": " + reason : "")
+}
+
+func call(services: ApiServices, key: Answer, query: string, variables: Json) Answer {
+    if key.problem != "" { return key }
+    // The key goes as it is. "Bearer" is only for OAuth tokens.
+    reply := ask(services, Json { method: "POST", url: "https://api.linear.app/graphql", headers: Json { authorization: key.value, "content-type": "application/json" }, body: Json { query, variables }.encode(), timeoutMs: 15000 })
+    status := reply.num("status")
+    if status == 0 { return refusedBy(0, "Could not reach Linear: " + reply.text("error")) }
+    given := readJson(reply.text("body"))
+    // Linear explains itself in the body, sometimes with a status of 200.
+    if given.rows("errors").length > 0 { return refusedBy(status, describe(given.rows("errors"))) }
+    if status < 200 || status > 299 { return refusedBy(status, describeStatus(status, reply.text("body"))) }
+    return given.get("data").present() ? said(given.get("data")) : refusedBy(status, "Linear returned an empty response")
+}
+
+// The connection -------------------------------------------------------------
+
+export func linearJson(services: ApiServices, row: Json) Json {
+    return Json { keyHint: row.text("key_hint"), defaultTeamId: orNull(row.text("default_team_id")), acknowledgeOnDone: isTrue(row, "acknowledge_on_done"), webhook: webhookState(services, linearTracker(), row), updatedAt: timeOrNull(row, "updated_at") }
+}
+
+func keyOf(services: ApiServices, orgId: string) Answer {
+    found := connectionOf(services, linearTracker(), orgId)
+    if found.problem != "" { return found }
+    if !found.value.present() { return notConnected(linearTracker()) }
+    opened := openSecret(found.value.text("encrypted_api_key"), found.value.text("api_key_iv"), services.encryptionKey, buildAad("linear", orgId, "apiKey"))
+    if opened.problem != "" {
+        eprintln("[linear] the API key of " + orgId + ": " + opened.problem)
+        return refusedBy(0, "The stored Linear API key could not be read. Re-enter it in Settings → Linear.")
+    }
+    return said(jsonValue(opened.text))
+}
+
+// Without a key the stored one is kept.
+export func connectLinear(services: ApiServices, orgId: string, userId: string, given: Json) Answer {
+    key := trim(given.text("apiKey"))
+    prior := connectionOf(services, linearTracker(), orgId)
+    if prior.problem != "" { return prior }
+    if key == "" && !prior.value.present() { return refusedBy(0, "An API key is required to connect Linear") }
+    sealed := sealFor(services, linearTracker(), orgId, "apiKey", key)
+    if sealed.problem != "" { return ourFault(sealed.problem) }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    var changes = "default_team_id = excluded.default_team_id, updated_at = excluded.updated_at"
+    if key != "" { changes = changes + ", encrypted_api_key = excluded.encrypted_api_key, api_key_iv = excluded.api_key_iv, key_hint = excluded.key_hint" }
+    if given.get("acknowledgeOnDone").present() { changes = changes + ", acknowledge_on_done = excluded.acknowledge_on_done" }
+    found := findRow(services.db, "INSERT INTO linear_integrations (organization_id, encrypted_api_key, api_key_iv, key_hint, default_team_id, acknowledge_on_done, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (organization_id) DO UPDATE SET " + changes + " RETURNING *", [
+        jsonValue(orgId), jsonValue(key != "" ? sealed.text : prior.value.text("encrypted_api_key")), jsonValue(key != "" ? sealed.iv : prior.value.text("api_key_iv")), jsonValue(key != "" ? hintOf(key) : prior.value.text("key_hint")),
+        orNull(trim(given.text("defaultTeamId"))), jsonValue(given.flag("acknowledgeOnDone")), orNull(userId), now, now
+    ])
+    return found.problem != "" ? ourFault(found.problem) : said(linearJson(services, found.row))
+}
+
+// Whether there was one. The webhook is taken away first, if Linear lets us.
+export func disconnectLinear(services: ApiServices, orgId: string) Answer {
+    without := removeLinearWebhook(services, orgId)
+    if without.problem != "" { eprintln("[linear] could not remove the status webhook while disconnecting: " + without.problem) }
+    return removeConnection(services, linearTracker(), orgId)
+}
+
+// The person behind a key, or behind the stored one.
+export func checkLinear(services: ApiServices, orgId: string, given: string) Answer {
+    if given != "" && trim(given) == "" { return refusedBy(0, "An API key is required") }
+    me := call(services, given != "" ? said(jsonValue(trim(given))) : keyOf(services, orgId), "query Me { viewer { id name email } }", Json {})
+    if me.problem != "" { return me }
+    viewer := me.value.get("viewer")
+    return said(Json { "ok": true, id: viewer.text("id"), name: viewer.text("name"), email: viewer.get("email").present() ? viewer.get("email") : jsonValue(null) })
+}
+
+// Filing ---------------------------------------------------------------------
+
+export func linearTeams(services: ApiServices, orgId: string) Answer {
+    found := call(services, keyOf(services, orgId), "query Teams($first: Int!) { teams(first: $first) { nodes { id key name } } }", Json { first: 100 })
+    if found.problem != "" { return found }
+    var out: Json[] = []
+    for t in found.value.get("teams").rows("nodes") { if t.text("id") != "" && t.text("key") != "" && t.text("name") != "" { out.push(Json { id: t.get("id"), key: t.get("key"), name: t.get("name") }) } }
+    return said(jsonValue(out))
+}
+
+// { id, identifier, url }. The description is markdown, which Linear reads.
+export func fileInLinear(services: ApiServices, orgId: string, given: Json) Answer {
+    title := substring(trim(given.text("title")), 0, 255)
+    if title == "" { return refusedBy(0, "A title is required") }
+    if trim(given.text("teamId")) == "" { return refusedBy(0, "A team is required") }
+    var input = Json { teamId: trim(given.text("teamId")), title }
+    if given.text("description") != "" { input = input.set("description", jsonValue(substring(given.text("description"), 0, 30000))) }
+    var labels: Json[] = []
+    for id in given.rows("labelIds") { if trim(id.asText()) != "" { labels.push(id) } }
+    if labels.length > 0 { input = input.set("labelIds", jsonValue(labels)) }
+    if trim(given.text("projectId")) != "" { input = input.set("projectId", jsonValue(trim(given.text("projectId")))) }
+    made := call(services, keyOf(services, orgId), "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url } } }", Json { input })
+    if made.problem != "" { return made }
+    issue := made.value.get("issueCreate").get("issue")
+    if !made.value.get("issueCreate").flag("success") || issue.text("identifier") == "" || issue.text("url") == "" { return refusedBy(0, "Linear accepted the request but returned no issue") }
+    return said(Json { id: issue.text("id"), identifier: issue.get("identifier"), url: issue.get("url") })
+}
+
+// Live status ----------------------------------------------------------------
+
+// `id` is empty for a link from before ids were kept.
+export struct LinearRef {
+    id: string
+    identifier: string
+}
+
+export struct LinearReadings {
+    readings: Reading[]
+    answer: Answer
+}
+
+// Issues whose id is known are read a hundred at a time, others one by one.
+// What Linear cannot find is left out.
+export func readLinear(services: ApiServices, orgId: string, refs: LinearRef[]) LinearReadings {
+    var readings: Reading[] = []
+    key := keyOf(services, orgId)
+    if key.problem != "" { return LinearReadings { readings, answer: key } }
+    var ids: string[] = []
+    for r in refs { if r.id != "" && !includes(ids, r.id) { ids.push(r.id) } }
+    var at = 0
+    for at < ids.length {
+        page := slice(ids, at, at + 100)
+        found := call(services, key, "query IssueStatuses($ids: [ID!], $first: Int) { issues(filter: { id: { in: $ids } }, first: $first, includeArchived: true) { nodes { " + ISSUE + " } } }", Json { ids: page, first: page.length })
+        if found.problem != "" { return LinearReadings { readings, answer: found } }
+        for issue in found.value.get("issues").rows("nodes") {
+            reading := linearReading(issue)
+            if reading.handle != "" { readings.push(reading) }
+        }
+        at = at + 100
+    }
+    for r in refs {
+        if r.id != "" { continue }
+        found := call(services, key, "query IssueStatus($id: String!) { issue(id: $id) { " + ISSUE + " } }", Json { id: r.identifier })
+        // A deleted issue is an error too, and only that issue's. A refused key
+        // or no answer is everybody's.
+        if found.problem != "" && (found.status == 0 || found.status == 401 || found.status == 403) { return LinearReadings { readings, answer: found } }
+        reading := linearReading(found.value.get("issue"))
+        if reading.handle != "" { readings.push(reading) }
+    }
+    return LinearReadings { readings, answer: said(jsonValue(null)) }
+}
+
+// The connection's row. For "manual", `secret` is the one Linear showed.
+export func setUpLinearWebhook(services: ApiServices, orgId: string, mode: string, given: string) Answer {
+    key := keyOf(services, orgId)
+    if key.problem != "" { return key }
+    found := connectionOf(services, linearTracker(), orgId)
+    if found.problem != "" { return found }
+    active := found.value.text("webhook_mode") != ""
+    // The address a person was given and has pasted into Linear by now.
+    promised := !active && mode == "manual" ? found.value.text("webhook_token") : ""
+    token := promised != "" ? promised : freshSecret()
+    url := webhookUrl(services, linearTracker(), token)
+    if url == "" { return noAddress(linearTracker()) }
+    if active {
+        before := removeLinearWebhook(services, orgId)
+        if before.problem != "" { eprintln("[linear] could not remove the previous status webhook: " + before.problem) }
+    }
+    if mode == "manual" {
+        if trim(given) == "" { return refusedBy(0, "Paste the signing secret Linear shows for the webhook.") }
+        return keepWebhook(services, linearTracker(), orgId, token, trim(given), "")
+    }
+    secret := freshSecret()
+    made := call(services, key, "mutation WebhookCreate($input: WebhookCreateInput!) { webhookCreate(input: $input) { success webhook { id } } }", Json { input: Json { url, label: "Infrawrench issue status", resourceTypes: ["Issue"], allPublicTeams: true, secret } })
+    if made.problem != "" {
+        if made.status <= 0 { return made }
+        return refusedBy(made.status, made.problem + ". Linear lets only workspace admins create webhooks: an admin can create one under Settings > API > Webhooks with the URL below, then paste its signing secret here.")
+    }
+    remoteId := made.value.get("webhookCreate").get("webhook").text("id")
+    if !made.value.get("webhookCreate").flag("success") || remoteId == "" { return refusedBy(0, "Linear did not create the webhook") }
+    return keepWebhook(services, linearTracker(), orgId, token, secret, remoteId)
+}
+
+// Linear shows a webhook's secret only once it exists, so its address is
+// promised first and stays unused until the secret is known.
+export func promiseLinearUrl(services: ApiServices, orgId: string) Answer {
+    found := connectionOf(services, linearTracker(), orgId)
+    if found.problem != "" { return found }
+    if !found.value.present() { return notConnected(linearTracker()) }
+    promised := found.value.text("webhook_mode") == "" ? found.value.text("webhook_token") : ""
+    token := promised != "" ? promised : freshSecret()
+    if promised == "" {
+        kept := findRow(services.db, "UPDATE linear_integrations SET webhook_token = $2 WHERE organization_id = $1 RETURNING organization_id", [jsonValue(orgId), jsonValue(token)])
+        if kept.problem != "" { return ourFault(kept.problem) }
+    }
+    url := webhookUrl(services, linearTracker(), token)
+    return url != "" ? said(jsonValue(url)) : noAddress(linearTracker())
+}
+
+// Whether there was one. Already gone in Linear is as good as removed.
+export func removeLinearWebhook(services: ApiServices, orgId: string) Answer {
+    found := connectionOf(services, linearTracker(), orgId)
+    if found.problem != "" { return found }
+    if found.value.text("webhook_mode") == "" { return said(jsonValue(false)) }
+    if found.value.text("webhook_mode") == "registered" && found.value.text("webhook_remote_id") != "" {
+        gone := call(services, keyOf(services, orgId), "mutation WebhookDelete($id: String!) { webhookDelete(id: $id) { success } }", Json { id: found.value.get("webhook_remote_id") })
+        if gone.problem != "" && !contains(toLower(gone.problem), "not found") { return gone }
+    }
+    return forgetWebhook(services, linearTracker(), orgId)
+}

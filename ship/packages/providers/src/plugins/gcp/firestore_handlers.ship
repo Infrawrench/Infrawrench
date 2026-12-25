@@ -1,0 +1,1416 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, endsWith
+} from "std/str"
+import { floor, round, min, max, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import {
+    gcpGet, gcpPost, gcpPatch, gcpDelete,
+    formatGcpError, parseFormArg, lastSegment, parseNumOr
+} from "./api"
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+func googleApiErrorMessage(body: string) string {
+    if body == "" { return "" }
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" && errObj.get("message").kind() == "string" {
+            msg := errObj.text("message")
+            if msg != "" { return msg }
+        }
+    }
+    return len(body) > 200 ? (substring(body, 0, 200) + "…") : body
+}
+
+func isFirestoreIamRole(role: string) bool {
+    return startsWith(role, "roles/datastore.") ||
+        startsWith(role, "roles/firestore.") ||
+        startsWith(role, "roles/firebaserules.")
+}
+
+func httpErrMsg(prefix: string, res: Json) string {
+    if res.num("status") == 0 {
+        return res.text("error")
+    }
+    return prefix + " " + res.num("status") + ": " + res.text("rawBody")
+}
+
+func googleOrHttpErr(res: Json) string {
+    msg := googleApiErrorMessage(res.text("rawBody"))
+    if msg != "" { return msg }
+    if res.num("status") == 0 { return res.text("error") }
+    return "HTTP " + res.num("status")
+}
+
+func findSegmentAfter(parts: string[], marker: string) string {
+    var i = 0
+    for i < parts.length {
+        if parts[i] == marker && i + 1 < parts.length {
+            return parts[i + 1]
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+func argText(cmdArgs: Json[], idx: number) string {
+    if idx >= cmdArgs.length { return "" }
+    return cmdArgs[idx].asText()
+}
+
+func argNum(cmdArgs: Json[], idx: number, fallback: number) number {
+    if idx >= cmdArgs.length { return fallback }
+    v := cmdArgs[idx]
+    if !v.present() { return fallback }
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v.asNum() : fallback
+    }
+    return parseNumOr(v.asText(), fallback)
+}
+
+func formArg0(cmdArgs: Json[]) Json {
+    if cmdArgs.length == 0 { return Json {} }
+    return parseFormArg(cmdArgs[0])
+}
+
+// ---------------------------------------------------------------------------
+// Read / list handlers
+// ---------------------------------------------------------------------------
+
+export func listFirestoreCollections(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    dbId := fields.text("name")
+    if dbId == "" {
+        return Json { ok: true, items: [] }
+    }
+    isEnterprise := fields.text("databaseEdition") == "ENTERPRISE"
+    url := "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + dbId + "/documents:listCollectionIds"
+
+    var collected: Json[] = []
+    var pageToken = ""
+    var i = 0
+    for i < 20 {
+        var body = isEnterprise ? Json {} : Json { pageSize: 100 }
+        if pageToken != "" && !isEnterprise {
+            body = body.set("pageToken", jsonValue(pageToken))
+        }
+        res := gcpPost(ctx, httpService, url, body)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 400 || st == 404 {
+                return Json { ok: true, items: collected }
+            }
+            return Json { ok: false, error: httpErrMsg("Firestore listCollectionIds", res) }
+        }
+        data := res.get("data")
+        for cid in data.rows("collectionIds") {
+            collected.push(cid)
+        }
+        nextTok := data.text("nextPageToken")
+        if isEnterprise || nextTok == "" { break }
+        pageToken = nextTok
+        i = i + 1
+    }
+
+    return Json { ok: true, items: collected }
+}
+
+func listFirestoreIndexesForGroup(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collectionGroup: string,
+    isEnterprise: bool
+) Json {
+    url := base + "/collectionGroups/" + encodeUrlComponent(collectionGroup) + "/indexes"
+    var collected: Json[] = []
+    var pageToken = ""
+    var i = 0
+    for i < 20 {
+        var qsParts: string[] = []
+        if !isEnterprise {
+            qsParts.push("pageSize=100")
+            if pageToken != "" {
+                qsParts.push("pageToken=" + encodeUrlComponent(pageToken))
+            }
+        }
+        fullUrl := qsParts.length > 0 ? (url + "?" + join(qsParts, "&")) : url
+        res := gcpGet(ctx, httpService, fullUrl)
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, items: collected }
+            }
+            return Json { ok: false, error: httpErrMsg("Firestore list indexes", res) }
+        }
+        data := res.get("data")
+        for idx in data.rows("indexes") {
+            fullName := idx.text("name")
+            parts := split(fullName, "/")
+            cg := findSegmentAfter(parts, "collectionGroups")
+            var fieldDescs: string[] = []
+            for f in idx.rows("fields") {
+                ac := f.text("arrayConfig")
+                ord := f.text("order")
+                suffix := ac != "" ? (" " + ac) : (ord != "" ? (" " + ord) : "")
+                fieldDescs.push(f.text("fieldPath") + suffix)
+            }
+            shortName := parts.length > 0 && parts[parts.length - 1] != "" ? parts[parts.length - 1] : fullName
+            collected.push(Json {
+                name: shortName,
+                fullName,
+                collectionGroup: cg,
+                queryScope: idx.text("queryScope"),
+                state: idx.text("state"),
+                fieldsDesc: join(fieldDescs, ", ")
+            })
+        }
+        nextTok := data.text("nextPageToken")
+        if isEnterprise || nextTok == "" { break }
+        pageToken = nextTok
+        i = i + 1
+    }
+    return Json { ok: true, items: collected }
+}
+
+export func listFirestoreIndexes(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    dbId := fields.text("name")
+    if dbId == "" {
+        return Json { ok: true, items: [] }
+    }
+    isEnterprise := fields.text("databaseEdition") == "ENTERPRISE"
+    base := "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + dbId
+
+    var seen: Dict<bool> = dict<bool>()
+    var out: Json[] = []
+
+    wildRes := listFirestoreIndexesForGroup(ctx, httpService, base, "-", isEnterprise)
+    if wildRes.flag("ok") {
+        for item in wildRes.rows("items") {
+            fn := item.text("fullName")
+            if !seen.has(fn) {
+                seen.put(fn, true)
+                out.push(item)
+            }
+        }
+    }
+
+    if out.length == 0 {
+        colRes := listFirestoreCollections(ctx, httpService, resource)
+        if colRes.flag("ok") {
+            for colVal in colRes.rows("items") {
+                grpRes := listFirestoreIndexesForGroup(ctx, httpService, base, colVal.asText(), isEnterprise)
+                if grpRes.flag("ok") {
+                    for item in grpRes.rows("items") {
+                        fn := item.text("fullName")
+                        if !seen.has(fn) {
+                            seen.put(fn, true)
+                            out.push(item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return Json { ok: true, items: out }
+}
+
+export func listFirestoreBackupSchedules(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    dbId := resource.get("fields").text("name")
+    if dbId == "" {
+        return Json { ok: true, items: [] }
+    }
+    url := "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + dbId + "/backupSchedules"
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, items: [] }
+        }
+        return Json { ok: false, error: httpErrMsg("Firestore list backup schedules", res) }
+    }
+    var out: Json[] = []
+    for s in res.get("data").rows("backupSchedules") {
+        fullName := s.text("name")
+        daily := s.get("dailyRecurrence").present()
+        weekly := s.get("weeklyRecurrence")
+        var recurrence = "—"
+        if daily {
+            recurrence = "Daily"
+        } else if weekly.present() {
+            day := weekly.text("day")
+            recurrence = "Weekly (" + (day != "" ? day : "?") + ")"
+        }
+        out.push(Json {
+            name: lastSegment(fullName),
+            fullName,
+            retention: s.text("retention"),
+            recurrence
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func fetchTtlConfigsForGroup(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collectionGroup: string,
+    isEnterprise: bool
+) Json[] {
+    qs := "filter=" + encodeUrlComponent("ttlConfig:*") + (!isEnterprise ? "&pageSize=100" : "")
+    url := base + "/collectionGroups/" + encodeUrlComponent(collectionGroup) + "/fields?" + qs
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for f in res.get("data").rows("fields") {
+        fullName := f.text("name")
+        if fullName == "" { continue }
+        parts := split(fullName, "/")
+        cg := findSegmentAfter(parts, "collectionGroups")
+        fieldPath := parts.length > 0 ? parts[parts.length - 1] : ""
+        out.push(Json {
+            fullName,
+            collectionGroup: cg,
+            fieldPath,
+            state: f.get("ttlConfig").text("state")
+        })
+    }
+    return out
+}
+
+export func listFirestoreTtlConfigs(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    dbId := fields.text("name")
+    if dbId == "" {
+        return Json { ok: true, items: [] }
+    }
+    isEnterprise := fields.text("databaseEdition") == "ENTERPRISE"
+    base := "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + dbId
+
+    var seen: Dict<bool> = dict<bool>()
+    var out: Json[] = []
+
+    for item in fetchTtlConfigsForGroup(ctx, httpService, base, "-", isEnterprise) {
+        fn := item.text("fullName")
+        if !seen.has(fn) {
+            seen.put(fn, true)
+            out.push(item)
+        }
+    }
+
+    if out.length == 0 {
+        colRes := listFirestoreCollections(ctx, httpService, resource)
+        if colRes.flag("ok") {
+            for colVal in colRes.rows("items") {
+                for item in fetchTtlConfigsForGroup(ctx, httpService, base, colVal.asText(), isEnterprise) {
+                    fn := item.text("fullName")
+                    if !seen.has(fn) {
+                        seen.put(fn, true)
+                        out.push(item)
+                    }
+                }
+            }
+        }
+    }
+
+    return Json { ok: true, items: out }
+}
+
+export func listFirestoreOperations(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    dbId := resource.get("fields").text("name")
+    if dbId == "" {
+        return Json { ok: true, items: [] }
+    }
+    url := "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + dbId + "/operations"
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        return Json { ok: true, items: [] }
+    }
+    ops := res.get("data").rows("operations")
+    var out: Json[] = []
+    var idx = 0
+    for idx < ops.length && idx < 10 {
+        op := ops[idx]
+        fullName := op.text("name")
+        parts := split(fullName, "/")
+        id := parts.length > 0 && parts[parts.length - 1] != "" ? parts[parts.length - 1] : fullName
+        meta := op.get("metadata")
+        km := findMatches("(\\w+Metadata)$", "", meta.text("@type")).list()
+        kind := km.length > 0 && km[0].list().length > 1 ? km[0].list()[1].asText() : ""
+        opState := meta.get("operationState").present()
+            ? meta.text("operationState")
+            : (op.flag("done") ? "DONE" : "RUNNING")
+        out.push(Json {
+            id,
+            fullName,
+            kind,
+            state: opState,
+            error: op.get("error").text("message")
+        })
+        idx = idx + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+export func fetchFirestoreRules(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    dbId := resource.get("fields").text("name")
+    empty := Json { rulesetName: "", content: "", updateTime: "", error: "" }
+    if dbId == "" { return empty }
+
+    releaseName := dbId == "(default)"
+        ? "cloud.firestore"
+        : ("cloud.firestore/" + encodeUrlComponent(dbId))
+    relRes := gcpGet(
+        ctx,
+        httpService,
+        "https://firebaserules.googleapis.com/v1/projects/" + p + "/releases/" + releaseName
+    )
+    if !relRes.flag("ok") {
+        if relRes.num("status") == 404 { return empty }
+        return Json {
+            rulesetName: "",
+            content: "",
+            updateTime: "",
+            error: googleOrHttpErr(relRes)
+        }
+    }
+    rel := relRes.get("data")
+    rulesetName := rel.text("rulesetName")
+    if rulesetName == "" { return empty }
+
+    rsRes := gcpGet(
+        ctx,
+        httpService,
+        "https://firebaserules.googleapis.com/v1/" + rulesetName
+    )
+    if !rsRes.flag("ok") {
+        return Json {
+            rulesetName,
+            content: "",
+            updateTime: "",
+            error: googleOrHttpErr(rsRes)
+        }
+    }
+    files := rsRes.get("data").get("source").rows("files")
+    content := files.length > 0 ? files[0].text("content") : ""
+    return Json {
+        rulesetName,
+        content,
+        updateTime: rel.text("updateTime"),
+        error: ""
+    }
+}
+
+export func listFirestoreBackups(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    dbId := resource.get("fields").text("name")
+    if dbId == "" {
+        return Json { ok: true, items: [] }
+    }
+    res := gcpGet(
+        ctx,
+        httpService,
+        "https://firestore.googleapis.com/v1/projects/" + p + "/locations/-/backups"
+    )
+    if !res.flag("ok") {
+        return Json { ok: true, items: [] }
+    }
+    dbPath := "projects/" + p + "/databases/" + dbId
+    var out: Json[] = []
+    for b in res.get("data").rows("backups") {
+        if !endsWith(b.text("database"), dbPath) { continue }
+        fullName := b.text("name")
+        out.push(Json {
+            name: lastSegment(fullName),
+            fullName,
+            snapshotTime: b.text("snapshotTime"),
+            expireTime: b.text("expireTime"),
+            state: b.text("state"),
+            sizeBytes: b.get("stats").text("sizeBytes")
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func fetchFirestoreDatabaseExtras(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    dbId := resource.get("fields").text("name")
+    empty := Json {
+        earliestVersionTime: "",
+        versionRetentionPeriod: "",
+        pointInTimeRecoveryEnablement: ""
+    }
+    if dbId == "" { return empty }
+    res := gcpGet(
+        ctx,
+        httpService,
+        "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + encodeUrlComponent(dbId)
+    )
+    if !res.flag("ok") { return empty }
+    data := res.get("data")
+    return Json {
+        earliestVersionTime: data.text("earliestVersionTime"),
+        versionRetentionPeriod: data.text("versionRetentionPeriod"),
+        pointInTimeRecoveryEnablement: data.text("pointInTimeRecoveryEnablement")
+    }
+}
+
+func fetchMonitoringMetricSum(
+    ctx: Json,
+    httpService: HttpHostServices,
+    project: string,
+    dbId: string,
+    resourceType: string,
+    startIso: string,
+    endIso: string,
+    metricType: string,
+    aligner: string
+) Json {
+    filterExpr := "metric.type=\"" + metricType + "\" AND resource.type=\"" + resourceType +
+        "\" AND resource.labels.database_id=\"" + dbId + "\""
+    url := "https://monitoring.googleapis.com/v3/projects/" + project + "/timeSeries" +
+        "?interval.startTime=" + encodeUrlComponent(startIso) +
+        "&interval.endTime=" + encodeUrlComponent(endIso) +
+        "&filter=" + encodeUrlComponent(filterExpr) +
+        "&aggregation.alignmentPeriod=86400s" +
+        "&aggregation.perSeriesAligner=" + encodeUrlComponent(aligner) +
+        "&aggregation.crossSeriesReducer=REDUCE_SUM"
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        if res.num("status") == 0 {
+            return Json { ok: false, value: 0, error: res.text("error") }
+        }
+        body := res.text("rawBody")
+        detail := googleApiErrorMessage(body)
+        if detail == "" {
+            detail = len(body) > 200 ? substring(body, 0, 200) : body
+        }
+        return Json { ok: false, value: 0, error: "" + res.num("status") + ": " + detail }
+    }
+    var total = 0
+    for series in res.get("data").rows("timeSeries") {
+        for pt in series.rows("points") {
+            val := pt.get("value")
+            if val.text("int64Value") != "" {
+                total = total + parseNumOr(val.text("int64Value"), 0)
+            } else if val.get("doubleValue").kind() == "number" {
+                total = total + val.num("doubleValue")
+            }
+        }
+    }
+    return Json { ok: true, value: total, error: "" }
+}
+
+export func fetchFirestoreUsageMetrics(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    fields := resource.get("fields")
+    dbId := fields.text("name")
+    isEnterprise := fields.text("databaseEdition") == "ENTERPRISE"
+    if dbId == "" {
+        return Json {
+            reads24h: 0,
+            writes24h: 0,
+            deletes24h: 0,
+            storageBytes: 0,
+            available: false,
+            error: "no database id"
+        }
+    }
+    nowMs := now()
+    dayAgoMs := nowMs - 24 * 60 * 60 * 1000
+    startIso := isoFromMillis(dayAgoMs)
+    endIso := isoFromMillis(nowMs)
+
+    resourceType := isEnterprise ? "firestore.googleapis.com/Database" : "firestore_instance"
+    readMetric := isEnterprise
+        ? "firestore.googleapis.com/document/read_ops_count"
+        : "firestore.googleapis.com/document/read_count"
+    writeMetric := isEnterprise
+        ? "firestore.googleapis.com/document/write_ops_count"
+        : "firestore.googleapis.com/document/write_count"
+    deleteMetric := isEnterprise
+        ? "firestore.googleapis.com/document/delete_ops_count"
+        : "firestore.googleapis.com/document/delete_count"
+
+    readsR := fetchMonitoringMetricSum(ctx, httpService, p, dbId, resourceType, startIso, endIso, readMetric, "ALIGN_SUM")
+    writesR := fetchMonitoringMetricSum(ctx, httpService, p, dbId, resourceType, startIso, endIso, writeMetric, "ALIGN_SUM")
+    deletesR := fetchMonitoringMetricSum(ctx, httpService, p, dbId, resourceType, startIso, endIso, deleteMetric, "ALIGN_SUM")
+
+    var storageR = Json { ok: true, value: 0, error: "" }
+    if !isEnterprise {
+        s1 := fetchMonitoringMetricSum(ctx, httpService, p, dbId, resourceType, startIso, endIso, "firestore.googleapis.com/database/stored_bytes", "ALIGN_MEAN")
+        if s1.flag("ok") {
+            storageR = s1
+        } else {
+            storageR = fetchMonitoringMetricSum(ctx, httpService, p, dbId, resourceType, startIso, endIso, "firestore.googleapis.com/document/entity_size", "ALIGN_MEAN")
+        }
+    }
+
+    allFailed := !readsR.flag("ok") && !writesR.flag("ok") && !deletesR.flag("ok") && !storageR.flag("ok")
+    if allFailed {
+        var firstErr = readsR.text("error")
+        if firstErr == "" { firstErr = writesR.text("error") }
+        if firstErr == "" { firstErr = deletesR.text("error") }
+        if firstErr == "" { firstErr = storageR.text("error") }
+        return Json {
+            reads24h: 0,
+            writes24h: 0,
+            deletes24h: 0,
+            storageBytes: 0,
+            available: false,
+            error: firstErr
+        }
+    }
+
+    return Json {
+        reads24h: readsR.flag("ok") ? round(readsR.num("value")) : 0,
+        writes24h: writesR.flag("ok") ? round(writesR.num("value")) : 0,
+        deletes24h: deletesR.flag("ok") ? round(deletesR.num("value")) : 0,
+        storageBytes: storageR.flag("ok") ? round(storageR.num("value")) : 0,
+        available: true,
+        error: ""
+    }
+}
+
+export func fetchFirestoreIamBindings(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    p := ctx.text("project")
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://cloudresourcemanager.googleapis.com/v1/projects/" + p + ":getIamPolicy",
+        Json { options: Json { requestedPolicyVersion: 3 } }
+    )
+    if !res.flag("ok") {
+        return Json {
+            bindings: [],
+            etag: "",
+            error: googleOrHttpErr(res)
+        }
+    }
+    policy := res.get("data")
+    var outBindings: Json[] = []
+    for b in policy.rows("bindings") {
+        role := b.text("role")
+        if !isFirestoreIamRole(role) { continue }
+        var members: string[] = []
+        for m in b.rows("members") {
+            members.push(m.asText())
+        }
+        outBindings.push(Json {
+            role,
+            members: sorted(members, compareText)
+        })
+    }
+    return Json {
+        bindings: outBindings,
+        etag: policy.text("etag"),
+        error: ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firestore value conversion helpers
+// ---------------------------------------------------------------------------
+
+func firestoreValueToPlain(v: Json) Json {
+    if v.kind() != "object" { return v }
+    if v.get("nullValue").exists() { return jsonValue(null) }
+    if v.get("booleanValue").exists() { return v.get("booleanValue") }
+    if v.get("integerValue").exists() { return jsonValue(parseNumOr(v.text("integerValue"), 0)) }
+    if v.get("doubleValue").exists() { return v.get("doubleValue") }
+    if v.get("stringValue").exists() { return v.get("stringValue") }
+    if v.get("timestampValue").exists() { return v.get("timestampValue") }
+    if v.get("bytesValue").exists() { return Json { "$bytes": v.get("bytesValue") } }
+    if v.get("referenceValue").exists() { return Json { "$ref": v.get("referenceValue") } }
+    if v.get("geoPointValue").exists() { return Json { "$geo": v.get("geoPointValue") } }
+    if v.get("arrayValue").exists() {
+        var outArr: Json[] = []
+        for x in v.get("arrayValue").rows("values") {
+            outArr.push(firestoreValueToPlain(x))
+        }
+        return jsonValue(outArr)
+    }
+    if v.get("mapValue").exists() {
+        m := v.get("mapValue").get("fields")
+        var outObj = Json {}
+        if m.kind() == "object" {
+            for k in m.keys() {
+                outObj = outObj.set(k, firestoreValueToPlain(m.get(k)))
+            }
+        }
+        return outObj
+    }
+    return v
+}
+
+func firestoreDocToPlain(doc: Json) Json {
+    var out = Json {}
+    docName := doc.text("name")
+    if docName != "" {
+        out = out.set("_name", jsonValue(docName))
+    }
+    fieldsObj := doc.get("fields")
+    if fieldsObj.kind() == "object" {
+        for k in fieldsObj.keys() {
+            out = out.set(k, firestoreValueToPlain(fieldsObj.get(k)))
+        }
+    }
+    return out
+}
+
+func plainToFirestoreValue(v: Json) Json {
+    k := v.kind()
+    if k == "null" || k == "missing" {
+        return Json { nullValue: jsonValue(null) }
+    }
+    if k == "boolean" {
+        return Json { booleanValue: v.asBool() }
+    }
+    if k == "number" {
+        n := v.asNum()
+        if finite(n) && floor(n) == n {
+            return Json { integerValue: "" + n }
+        }
+        return Json { doubleValue: n }
+    }
+    if k == "string" {
+        return Json { stringValue: v.asText() }
+    }
+    if k == "array" {
+        var vals: Json[] = []
+        for x in v.list() {
+            vals.push(plainToFirestoreValue(x))
+        }
+        return Json { arrayValue: Json { values: vals } }
+    }
+    if k == "object" {
+        var fieldsObj = Json {}
+        for fk in v.keys() {
+            fieldsObj = fieldsObj.set(fk, plainToFirestoreValue(v.get(fk)))
+        }
+        return Json { mapValue: Json { fields: fieldsObj } }
+    }
+    return Json { stringValue: v.asText() }
+}
+
+func plainToFirestoreFields(obj: Json) Json {
+    var fieldsObj = Json {}
+    if obj.kind() != "object" { return fieldsObj }
+    for k in obj.keys() {
+        if k == "_name" { continue }
+        fieldsObj = fieldsObj.set(k, plainToFirestoreValue(obj.get(k)))
+    }
+    return fieldsObj
+}
+
+// ---------------------------------------------------------------------------
+// Command implementations
+// ---------------------------------------------------------------------------
+
+func firestoreCmdListCollections(ctx: Json, httpService: HttpHostServices, base: string) Json {
+    var collected: string[] = []
+    var pageToken = ""
+    var i = 0
+    for i < 20 {
+        var body = Json { pageSize: 100 }
+        if pageToken != "" {
+            body = body.set("pageToken", jsonValue(pageToken))
+        }
+        res := gcpPost(ctx, httpService, base + "/documents:listCollectionIds", body)
+        if !res.flag("ok") {
+            return Json { ok: false, error: httpErrMsg("Firestore listCollectionIds", res) }
+        }
+        data := res.get("data")
+        for cid in data.rows("collectionIds") {
+            collected.push(cid.asText())
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        i = i + 1
+    }
+    return Json { ok: true, data: Json { collections: sorted(collected, compareText) } }
+}
+
+func firestoreCmdFind(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collection: string,
+    skip: number,
+    limit: number
+) Json {
+    if collection == "" {
+        return Json { ok: true, data: Json { documents: [], hasMore: false } }
+    }
+    want := skip + limit
+    var docs: Json[] = []
+    var pageToken = ""
+    var i = 0
+    for i < 20 && docs.length < want + 1 {
+        pageSize := min(300, want - docs.length + 1)
+        var url = base + "/documents/" + encodeUrlComponent(collection) + "?pageSize=" + pageSize
+        if pageToken != "" {
+            url = url + "&pageToken=" + encodeUrlComponent(pageToken)
+        }
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            return Json { ok: false, error: httpErrMsg("Firestore list docs", res) }
+        }
+        data := res.get("data")
+        for d in data.rows("documents") {
+            docs.push(d)
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        i = i + 1
+    }
+
+    var pageDocs: Json[] = []
+    var idx = skip
+    endIdx := skip + limit
+    for idx < docs.length && idx < endIdx {
+        if idx >= 0 {
+            pageDocs.push(firestoreDocToPlain(docs[idx]))
+        }
+        idx = idx + 1
+    }
+    return Json {
+        ok: true,
+        data: Json { documents: pageDocs, hasMore: docs.length > skip + limit }
+    }
+}
+
+func firestoreCmdCount(ctx: Json, httpService: HttpHostServices, base: string, collection: string) Json {
+    if collection == "" {
+        return Json { ok: true, data: Json { count: 0 } }
+    }
+    body := Json {
+        structuredAggregationQuery: Json {
+            structuredQuery: Json {
+                "from": [Json { collectionId: collection }]
+            },
+            aggregations: [Json { alias: "c", count: Json {} }]
+        }
+    }
+    res := gcpPost(ctx, httpService, base + "/documents:runAggregationQuery", body)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore count", res) }
+    }
+    first := res.get("data").at(0)
+    valStr := first.get("result").get("aggregateFields").get("c").text("integerValue")
+    cnt := valStr != "" ? parseNumOr(valStr, 0) : 0
+    return Json { ok: true, data: Json { count: cnt } }
+}
+
+func firestoreCmdGetDocument(ctx: Json, httpService: HttpHostServices, base: string, docPath: string) Json {
+    res := gcpGet(ctx, httpService, base + "/documents/" + docPath)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore get doc", res) }
+    }
+    return Json { ok: true, data: firestoreDocToPlain(res.get("data")) }
+}
+
+func firestoreCmdInsertDocument(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collection: string,
+    docJson: string
+) Json {
+    if collection == "" {
+        return Json { ok: false, error: "insertDocument requires a collection" }
+    }
+    parsed := readJson(docJson)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Invalid JSON document" }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        base + "/documents/" + encodeUrlComponent(collection),
+        Json { fields: plainToFirestoreFields(parsed) }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore insert", res) }
+    }
+    return Json { ok: true, data: firestoreDocToPlain(res.get("data")) }
+}
+
+func firestoreCmdUpdateDocument(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    docPath: string,
+    docJson: string
+) Json {
+    parsed := readJson(docJson)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Invalid JSON document" }
+    }
+    res := gcpPatch(
+        ctx,
+        httpService,
+        base + "/documents/" + docPath,
+        Json { fields: plainToFirestoreFields(parsed) }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore update", res) }
+    }
+    return Json { ok: true, data: firestoreDocToPlain(res.get("data")) }
+}
+
+func firestoreCmdDeleteDocument(ctx: Json, httpService: HttpHostServices, base: string, docPath: string) Json {
+    res := gcpDelete(ctx, httpService, base + "/documents/" + docPath)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore delete", res) }
+    }
+    return Json { ok: true, data: Json { ok: true } }
+}
+
+func firestoreCmdDeleteCollection(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collection: string
+) Json {
+    if collection == "" {
+        return Json { ok: false, error: "deleteCollection requires a collection name" }
+    }
+    var deletedCount = 0
+    var page = 0
+    for page < 200 {
+        findRes := firestoreCmdFind(ctx, httpService, base, collection, page * 100, 100)
+        if !findRes.flag("ok") { return findRes }
+        docs := findRes.get("data").rows("documents")
+        if docs.length == 0 { break }
+        for doc in docs {
+            fullName := doc.text("_name")
+            marker := "/documents/"
+            mIdx := indexOf(fullName, marker)
+            docPath := mIdx >= 0 ? substring(fullName, mIdx + len(marker), len(fullName)) : ""
+            if docPath != "" {
+                delRes := firestoreCmdDeleteDocument(ctx, httpService, base, docPath)
+                if !delRes.flag("ok") { return delRes }
+            }
+        }
+        deletedCount = deletedCount + docs.length
+        if docs.length < 100 { break }
+        page = page + 1
+    }
+    return Json { ok: true, data: Json { deletedCount } }
+}
+
+func firestoreCmdCreateIndex(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collectionGroup: string,
+    fieldsJson: string,
+    queryScope: string
+) Json {
+    if collectionGroup == "" {
+        return Json { ok: false, error: "createIndex requires a collectionGroup" }
+    }
+    parsed := readJson(fieldsJson)
+    if parsed.kind() != "array" {
+        return Json { ok: false, error: "Invalid index fields JSON" }
+    }
+    var mappedFields: Json[] = []
+    for f in parsed.list() {
+        var entry = Json { fieldPath: f.text("fieldPath") }
+        ac := f.text("arrayConfig")
+        ord := f.text("order")
+        if ac == "CONTAINS" || ord == "CONTAINS" {
+            entry = entry.set("arrayConfig", jsonValue("CONTAINS"))
+        } else {
+            entry = entry.set("order", jsonValue(ord != "" ? ord : "ASCENDING"))
+        }
+        mappedFields.push(entry)
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        base + "/collectionGroups/" + encodeUrlComponent(collectionGroup) + "/indexes",
+        Json {
+            queryScope: queryScope != "" ? queryScope : "COLLECTION",
+            fields: mappedFields
+        }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore create index", res) }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+func firestoreCmdDeleteIndex(ctx: Json, httpService: HttpHostServices, indexFullName: string) Json {
+    if indexFullName == "" {
+        return Json { ok: false, error: "deleteIndex requires the index name" }
+    }
+    res := gcpDelete(ctx, httpService, "https://firestore.googleapis.com/v1/" + indexFullName)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore delete index", res) }
+    }
+    return Json { ok: true, data: Json { ok: true } }
+}
+
+func firestoreCmdCreateBackupSchedule(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    recurrence: string,
+    retentionSeconds: number,
+    weekDay: string
+) Json {
+    secs := max(1, floor(retentionSeconds))
+    var body = Json { retention: "" + secs + "s" }
+    if recurrence == "weekly" {
+        body = body.set("weeklyRecurrence", Json { day: weekDay != "" ? weekDay : "MONDAY" })
+    } else {
+        body = body.set("dailyRecurrence", Json {})
+    }
+    res := gcpPost(ctx, httpService, base + "/backupSchedules", body)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore create schedule", res) }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+func firestoreCmdDeleteBackupSchedule(ctx: Json, httpService: HttpHostServices, scheduleFullName: string) Json {
+    if scheduleFullName == "" {
+        return Json { ok: false, error: "deleteBackupSchedule requires the schedule name" }
+    }
+    res := gcpDelete(ctx, httpService, "https://firestore.googleapis.com/v1/" + scheduleFullName)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore delete schedule", res) }
+    }
+    return Json { ok: true, data: Json { ok: true } }
+}
+
+func firestoreCmdSetTtl(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    collectionGroup: string,
+    fieldPath: string
+) Json {
+    if collectionGroup == "" || fieldPath == "" {
+        return Json { ok: false, error: "setTtl requires collectionGroup and fieldPath" }
+    }
+    url := base + "/collectionGroups/" + encodeUrlComponent(collectionGroup) +
+        "/fields/" + encodeUrlComponent(fieldPath) + "?updateMask=ttlConfig"
+    res := gcpPatch(ctx, httpService, url, Json { ttlConfig: Json {} })
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore set TTL", res) }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+func firestoreCmdUnsetTtl(ctx: Json, httpService: HttpHostServices, fieldFullName: string) Json {
+    if fieldFullName == "" {
+        return Json { ok: false, error: "unsetTtl requires the field resource name" }
+    }
+    url := "https://firestore.googleapis.com/v1/" + fieldFullName + "?updateMask=ttlConfig"
+    res := gcpPatch(ctx, httpService, url, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore unset TTL", res) }
+    }
+    return Json { ok: true, data: Json { ok: true } }
+}
+
+func splitNonEmptyCsv(csv: string) string[] {
+    var out: string[] = []
+    for part in split(csv, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func firestoreCmdExportDocuments(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    outputUriPrefix: string,
+    collectionIdsCsv: string
+) Json {
+    if outputUriPrefix == "" {
+        return Json { ok: false, error: "exportDocuments requires an outputUri" }
+    }
+    ids := splitNonEmptyCsv(collectionIdsCsv)
+    var body = Json { outputUriPrefix }
+    if ids.length > 0 {
+        body = body.set("collectionIds", jsonValue(ids))
+    }
+    res := gcpPost(ctx, httpService, base + ":exportDocuments", body)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore export", res) }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+func firestoreCmdImportDocuments(
+    ctx: Json,
+    httpService: HttpHostServices,
+    base: string,
+    inputUriPrefix: string,
+    collectionIdsCsv: string
+) Json {
+    if inputUriPrefix == "" {
+        return Json { ok: false, error: "importDocuments requires an inputUri" }
+    }
+    ids := splitNonEmptyCsv(collectionIdsCsv)
+    var body = Json { inputUriPrefix }
+    if ids.length > 0 {
+        body = body.set("collectionIds", jsonValue(ids))
+    }
+    res := gcpPost(ctx, httpService, base + ":importDocuments", body)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Firestore import", res) }
+    }
+    return Json { ok: true, data: res.get("data") }
+}
+
+func firestoreCmdDeployRules(
+    ctx: Json,
+    httpService: HttpHostServices,
+    dbId: string,
+    source: string
+) Json {
+    if trim(source) == "" {
+        return Json { ok: false, error: "Rules source is empty" }
+    }
+    p := ctx.text("project")
+    createRes := gcpPost(
+        ctx,
+        httpService,
+        "https://firebaserules.googleapis.com/v1/projects/" + p + "/rulesets",
+        Json {
+            source: Json {
+                files: [Json { name: "firestore.rules", content: source }]
+            }
+        }
+    )
+    if !createRes.flag("ok") {
+        return Json { ok: false, error: "Create ruleset: " + googleOrHttpErr(createRes) }
+    }
+    rulesetName := createRes.get("data").text("name")
+    if rulesetName == "" {
+        return Json { ok: false, error: "Create ruleset returned no name" }
+    }
+
+    releaseShort := dbId == "(default)"
+        ? "cloud.firestore"
+        : ("cloud.firestore/" + encodeUrlComponent(dbId))
+    releaseFull := "projects/" + p + "/releases/" + releaseShort
+
+    patchRes := gcpPatch(
+        ctx,
+        httpService,
+        "https://firebaserules.googleapis.com/v1/" + releaseFull,
+        Json {
+            release: Json { name: releaseFull, rulesetName }
+        }
+    )
+    if patchRes.flag("ok") {
+        return Json { ok: true, data: Json { rulesetName, releaseName: releaseFull } }
+    }
+    if patchRes.num("status") != 404 {
+        return Json { ok: false, error: "Update release: " + googleOrHttpErr(patchRes) }
+    }
+
+    postRes := gcpPost(
+        ctx,
+        httpService,
+        "https://firebaserules.googleapis.com/v1/projects/" + p + "/releases",
+        Json { name: releaseFull, rulesetName }
+    )
+    if !postRes.flag("ok") {
+        return Json { ok: false, error: "Create release: " + googleOrHttpErr(postRes) }
+    }
+    return Json { ok: true, data: Json { rulesetName, releaseName: releaseFull } }
+}
+
+func firestoreCmdGrantIamRole(
+    ctx: Json,
+    httpService: HttpHostServices,
+    role: string,
+    member: string
+) Json {
+    if role == "" || member == "" {
+        return Json { ok: false, error: "Role and member are required" }
+    }
+    if !isFirestoreIamRole(role) {
+        return Json { ok: false, error: "Role " + role + " is not a Firestore-related role" }
+    }
+    p := ctx.text("project")
+    crmBase := "https://cloudresourcemanager.googleapis.com/v1/projects/" + p
+    getRes := gcpPost(
+        ctx,
+        httpService,
+        crmBase + ":getIamPolicy",
+        Json { options: Json { requestedPolicyVersion: 3 } }
+    )
+    if !getRes.flag("ok") {
+        errMsg := getRes.num("status") == 0
+            ? getRes.text("error")
+            : formatGcpError("Read project IAM policy", getRes.num("status"), getRes.text("rawBody"), p)
+        return Json { ok: false, error: errMsg }
+    }
+    policy := getRes.get("data")
+    var bindings: Json[] = []
+    var found = false
+    for b in policy.rows("bindings") {
+        bRole := b.text("role")
+        hasCond := b.get("condition").present()
+        if bRole == role && !hasCond && !found {
+            found = true
+            var members: string[] = []
+            for m in b.rows("members") { members.push(m.asText()) }
+            if !includes(members, member) { members.push(member) }
+            bindings.push(b.set("members", jsonValue(members)))
+        } else {
+            bindings.push(b)
+        }
+    }
+    if !found {
+        bindings.push(Json { role, members: [member] })
+    }
+    updatedPolicy := policy.set("bindings", jsonValue(bindings))
+    setRes := gcpPost(ctx, httpService, crmBase + ":setIamPolicy", Json { policy: updatedPolicy })
+    if !setRes.flag("ok") {
+        errMsg := setRes.num("status") == 0
+            ? setRes.text("error")
+            : formatGcpError("Grant IAM role", setRes.num("status"), setRes.text("rawBody"), p)
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func firestoreCmdRevokeIamMember(
+    ctx: Json,
+    httpService: HttpHostServices,
+    role: string,
+    member: string
+) Json {
+    if role == "" || member == "" {
+        return Json { ok: false, error: "Role and member are required" }
+    }
+    p := ctx.text("project")
+    crmBase := "https://cloudresourcemanager.googleapis.com/v1/projects/" + p
+    getRes := gcpPost(
+        ctx,
+        httpService,
+        crmBase + ":getIamPolicy",
+        Json { options: Json { requestedPolicyVersion: 3 } }
+    )
+    if !getRes.flag("ok") {
+        errMsg := getRes.num("status") == 0
+            ? getRes.text("error")
+            : formatGcpError("Read project IAM policy", getRes.num("status"), getRes.text("rawBody"), p)
+        return Json { ok: false, error: errMsg }
+    }
+    policy := getRes.get("data")
+    var bindings: Json[] = []
+    for b in policy.rows("bindings") {
+        bRole := b.text("role")
+        hasCond := b.get("condition").present()
+        if bRole == role && !hasCond {
+            var members: string[] = []
+            for m in b.rows("members") {
+                mText := m.asText()
+                if mText != member { members.push(mText) }
+            }
+            if members.length > 0 {
+                bindings.push(b.set("members", jsonValue(members)))
+            }
+        } else {
+            if b.rows("members").length > 0 || hasCond {
+                bindings.push(b)
+            }
+        }
+    }
+    updatedPolicy := policy.set("bindings", jsonValue(bindings))
+    setRes := gcpPost(ctx, httpService, crmBase + ":setIamPolicy", Json { policy: updatedPolicy })
+    if !setRes.flag("ok") {
+        errMsg := setRes.num("status") == 0
+            ? setRes.text("error")
+            : formatGcpError("Revoke IAM member", setRes.num("status"), setRes.text("rawBody"), p)
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatcher
+// ---------------------------------------------------------------------------
+
+export func executeFirestoreCommand(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resourceId: string,
+    accountId: string,
+    command: string,
+    cmdArgs: Json[]
+) Json {
+    marker := ":firestore-database:"
+    markerIdx := indexOf(resourceId, marker)
+    if markerIdx < 0 {
+        return Json { ok: false, error: "Invalid Firestore resource ID" }
+    }
+    externalId := substring(resourceId, markerIdx + len(marker), len(resourceId))
+    slashIdx := indexOf(externalId, "/")
+    if slashIdx < 0 {
+        return Json { ok: false, error: "Malformed Firestore resource ID" }
+    }
+    projectId := substring(externalId, 0, slashIdx)
+    dbId := substring(externalId, slashIdx + 1, len(externalId))
+    if dbId == "" {
+        return Json { ok: false, error: "Firestore database id is empty" }
+    }
+    base := "https://firestore.googleapis.com/v1/projects/" + projectId +
+        "/databases/" + encodeUrlComponent(dbId)
+
+    if command == "listCollections" {
+        return firestoreCmdListCollections(ctx, httpService, base)
+    }
+    if command == "find" {
+        collection := argText(cmdArgs, 0)
+        skip := argNum(cmdArgs, 1, 0)
+        limit := argNum(cmdArgs, 2, 25)
+        return firestoreCmdFind(ctx, httpService, base, collection, skip, limit)
+    }
+    if command == "countDocuments" {
+        return firestoreCmdCount(ctx, httpService, base, argText(cmdArgs, 0))
+    }
+    if command == "getDocument" {
+        return firestoreCmdGetDocument(ctx, httpService, base, argText(cmdArgs, 0))
+    }
+    if command == "insertDocument" {
+        collection := argText(cmdArgs, 0)
+        docJson := cmdArgs.length > 1 && cmdArgs[1].present() ? cmdArgs[1].asText() : "{}"
+        return firestoreCmdInsertDocument(ctx, httpService, base, collection, docJson)
+    }
+    if command == "updateDocument" {
+        docPath := argText(cmdArgs, 0)
+        docJson := cmdArgs.length > 1 && cmdArgs[1].present() ? cmdArgs[1].asText() : "{}"
+        return firestoreCmdUpdateDocument(ctx, httpService, base, docPath, docJson)
+    }
+    if command == "deleteDocument" {
+        return firestoreCmdDeleteDocument(ctx, httpService, base, argText(cmdArgs, 0))
+    }
+    if command == "deleteCollection" {
+        return firestoreCmdDeleteCollection(ctx, httpService, base, argText(cmdArgs, 0))
+    }
+    if command == "createIndex" {
+        vals := formArg0(cmdArgs)
+        fieldsJson := vals.get("fields").exists() ? vals.text("fields") : "[]"
+        queryScope := vals.get("queryScope").exists() ? vals.text("queryScope") : "COLLECTION"
+        return firestoreCmdCreateIndex(ctx, httpService, base, vals.text("collection"), fieldsJson, queryScope)
+    }
+    if command == "deleteIndex" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdDeleteIndex(ctx, httpService, vals.text("indexName"))
+    }
+    if command == "createBackupSchedule" {
+        vals := formArg0(cmdArgs)
+        recurrence := vals.get("recurrence").exists() ? vals.text("recurrence") : "daily"
+        retSecs := vals.get("retentionSeconds").exists()
+            ? parseNumOr(vals.text("retentionSeconds"), 604800)
+            : 604800
+        weekDay := vals.get("weekDay").exists() ? vals.text("weekDay") : "MONDAY"
+        return firestoreCmdCreateBackupSchedule(ctx, httpService, base, recurrence, retSecs, weekDay)
+    }
+    if command == "deleteBackupSchedule" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdDeleteBackupSchedule(ctx, httpService, vals.text("scheduleName"))
+    }
+    if command == "setTtl" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdSetTtl(ctx, httpService, base, vals.text("collectionGroup"), vals.text("fieldPath"))
+    }
+    if command == "unsetTtl" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdUnsetTtl(ctx, httpService, vals.text("fieldFullName"))
+    }
+    if command == "exportDocuments" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdExportDocuments(ctx, httpService, base, vals.text("outputUri"), vals.text("collectionIds"))
+    }
+    if command == "importDocuments" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdImportDocuments(ctx, httpService, base, vals.text("inputUri"), vals.text("collectionIds"))
+    }
+    if command == "deployRules" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdDeployRules(ctx, httpService, dbId, vals.text("source"))
+    }
+    if command == "grantIamRole" {
+        vals := formArg0(cmdArgs)
+        return firestoreCmdGrantIamRole(ctx, httpService, vals.text("role"), vals.text("member"))
+    }
+    if command == "revokeIamMember" {
+        vals := formArg0(cmdArgs)
+        binding := vals.text("binding")
+        sep := indexOf(binding, "|")
+        role := sep > 0 ? substring(binding, 0, sep) : vals.text("role")
+        member := sep > 0 ? substring(binding, sep + 1, len(binding)) : vals.text("member")
+        return firestoreCmdRevokeIamMember(ctx, httpService, role, member)
+    }
+    return Json { ok: false, error: "Firestore: unknown command \"" + command + "\"" }
+}

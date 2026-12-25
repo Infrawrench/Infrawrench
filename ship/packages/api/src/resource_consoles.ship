@@ -1,0 +1,232 @@
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { ClientReply, Plugin, PluginClient, SqlHostServices, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { sqlHost } from "./hosts"
+import { accountPlugin, peerReachable, peerShown, withLinkedCredentials } from "./provider_call"
+
+// What a resource's page needs to offer a query console, a document browser,
+// or what another provider sees inside the resource.
+
+func has(client: PluginClient, name: string) bool {
+    if client.capabilities == null { return false }
+    table := client.capabilities
+    return table.has(name)
+}
+
+func ask(client: PluginClient, name: string, args: Json[]) ClientReply {
+    missing := ClientReply.Err("This provider does not support " + name + ".", 400)
+    if client.capabilities == null { return missing }
+    table := client.capabilities
+    call := table.getOr(name, (_args: Json[]) => missing)
+    return call(args)
+}
+
+func kindOf(plugin: Plugin, typeId: string) Json {
+    for t in plugin.resourceTypes { if t.text("id") == typeId { return t } }
+    return Json {}
+}
+
+func withOutput(resource: Json, key: string, value: Json) Json {
+    return resource.set("resolvedOutputs", resource.get("resolvedOutputs").set(key, value))
+}
+
+const TABLES = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
+const COLUMNS = "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position"
+const KEYS = "SELECT tc.table_name, kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public'"
+
+export func tablesFrom(tables: Json[], columns: Json[], keys: Json[]) Json[] {
+    var out: Json[] = []
+    for t in tables {
+        name := t.text("table_name")
+        var cols: Json[] = []
+        for c in columns { if c.text("table_name") == name { cols.push(Json { name: c.text("column_name"), type: c.text("data_type") }) } }
+        var pks: Json[] = []
+        for k in keys { if k.text("table_name") == name { pks.push(k.get("column_name")) } }
+        table := Json { name, columns: cols }
+        out.push(pks.length > 0 ? table.set("pkColumns", jsonValue(pks)) : table)
+    }
+    return out
+}
+
+func tablesOf(host: SqlHostServices) ClientReply {
+    if host.query == null { return ClientReply.Err("No SQL driver available", 400) }
+    read := host.query
+    tables := read(TABLES, [])
+    if !replyOk(tables) { return tables }
+    columns := read(COLUMNS, [])
+    if !replyOk(columns) { return columns }
+    keys := read(KEYS, [])
+    if !replyOk(keys) { return keys }
+    return ClientReply.Ok(jsonValue(tablesFrom(replyJson(tables).list(), replyJson(columns).list(), replyJson(keys).list())))
+}
+
+// A resource with the tables its editor lists, and whether it can be queried.
+export struct Queried {
+    resource: Json
+    ready: bool
+}
+
+export func queried(services: ApiServices, plugin: Plugin, client: PluginClient, typeId: string, resourceId: string, accountId: string, given: Json) Queried {
+    resource := given.get("resolvedOutputs").kind() == "object" ? given : given.set("resolvedOutputs", Json {})
+    if plugin.manifest.get("sqlDriver").present() || has(client, "executeQuery") {
+        var tables = jsonValue(null)
+        var ready = true
+        for name in ["introspectResource", "introspect"] {
+            if !ready || tables.present() || !has(client, name) { continue }
+            reply := ask(client, name, name == "introspect" ? [] : [jsonValue(resourceId), jsonValue(accountId)])
+            ready = replyOk(reply)
+            if ready { tables = replyJson(reply) }
+        }
+        if ready { return Queried { resource: withOutput(resource, "__tables__", jsonValue(tables.present() ? tables.encode() : "[]")), ready } }
+    }
+    own := kindOf(plugin, typeId).get("resourceSqlDriver")
+    if !own.present() || client.resolveOutput == null { return Queried { resource, ready: false } }
+    resolve := client.resolveOutput
+    key := own.text("connectionStringOutputKey")
+    reply := resolve(typeId, resourceId, key, accountId)
+    value := replyOk(reply) ? replyJson(reply) : jsonValue(null)
+    connection := value.kind() == "object" ? value.text("value") : value.asText()
+    if connection == "" { return Queried { resource, ready: false } }
+    shown := withOutput(resource, key, jsonValue(connection))
+    if !includes(["postgres", "mysql"], own.text("driver")) { return Queried { resource: shown, ready: false } }
+    found := tablesOf(sqlHost(services, accountId, own.text("driver"), connection, ""))
+    return Queried { resource: replyOk(found) ? withOutput(shown, "__tables__", jsonValue(replyJson(found).encode())) : shown, ready: true }
+}
+
+// A database the provider's own page says nothing about still gets an editor.
+export func withEditor(schema: Json, plugin: Plugin, typeId: string, seen: Queried) Json {
+    own := kindOf(plugin, typeId).get("resourceSqlDriver")
+    if !own.present() || !seen.ready || schema.get("sqlEditor").present() { return schema }
+    editor := Json {
+        connectionStringOutputKey: own.text("connectionStringOutputKey"),
+        defaultQuery: "SELECT * FROM information_schema.tables WHERE table_schema = 'public' LIMIT 20;"
+    }
+    tables := seen.resource.get("resolvedOutputs").text("__tables__")
+    return schema.set("sqlEditor", tables != "" ? editor.set("tables", readJson(tables)) : editor)
+}
+
+// The consoles a resource's page may open.
+export func consoleFlags(plugin: Plugin, client: PluginClient, typeId: string, schema: Json, fields: Json) Json {
+    kv := plugin.manifest.get("kvDriver")
+    driver := plugin.manifest.get("sqlDriver")
+    database := fields.get("database")
+    return Json {
+        hasSqlEditor: schema.get("sqlEditor").present() || driver.present() || kindOf(plugin, typeId).get("resourceSqlDriver").present() || has(client, "executeQuery"),
+        hasKvBrowser: schema.get("kvBrowser").present() && has(client, "listKvKeys"),
+        hasKvConsole: kv.present(),
+        isMongoDb: kv.text("browser") == "documents",
+        databaseName: database.present() ? database.asText() : "test"
+    }.merge(kv.present() ? Json { kvDriverName: kv.text("driver") } : Json {}).merge(driver.present() ? Json { sqlDriverName: driver.text("driver") } : Json {})
+}
+
+// The links to other providers this resource shows as tabs.
+export func shownLinks(plugin: Plugin, typeId: string, fields: Json) Json[] {
+    var out: Json[] = []
+    for link in kindOf(plugin, typeId).rows("peerIntegrations") { if peerShown(link, fields) { out.push(link) } }
+    return out
+}
+
+export func peerStubs(services: ApiServices, links: Json[]) Json[] {
+    var out: Json[] = []
+    for link in links {
+        match accountPlugin(services, link.text("pluginId")) {
+            peer: Plugin => { out.push(Json { tabLabel: link.text("tabLabel"), pluginLogoSvg: peer.manifest.text("logoSvg"), peerPluginId: link.text("pluginId") }) },
+            _ => {},
+        }
+    }
+    return out
+}
+
+func peerSchema(services: ApiServices, client: PluginClient, parentPlugin: string, typeId: string, resourceId: string, accountId: string, link: Json, fields: Json) Json {
+    none := jsonValue([])
+    if !peerReachable(link, fields) {
+        rule := link.get("unreachableWhen")
+        return Json { resourceGroups: none, guidance: Json { title: rule.text("title"), suggestions: rule.get("suggestions") } }
+    }
+    var imports = false
+    var draws = true
+    reply := withLinkedCredentials(services, client, accountId, typeId, resourceId, link, (_plugin: Plugin, peer: PluginClient, _credentials: Json) => {
+        imports = has(peer, "importYaml")
+        draws = has(peer, "renderPeerPane")
+        if !draws { return ClientReply.Void }
+        return ask(peer, "renderPeerPane", [Json { tabLabel: link.text("tabLabel"), parentPluginId: parentPlugin, parentResourceTypeId: typeId, parentResourceId: resourceId, accountId }])
+    })
+    if !draws { return jsonValue(null) }
+    if replyOk(reply) { return replyJson(reply).set("supportsYamlImport", jsonValue(imports)) }
+    problem := replyError(reply) != "" ? replyError(reply) : "Failed to load workloads"
+    // A declared fix goes next to the reason it is needed.
+    setup := link.get("credentialSetupAction")
+    if setup.present() { return Json { resourceGroups: none, guidance: Json { title: problem, suggestions: none, action: setup } } }
+    return Json { status: Json { kind: "status-dot", status: "error", label: problem }, resourceGroups: none }
+}
+
+// What each linked provider shows inside a resource. One that fails says so in
+// its own tab.
+export func peerPanes(services: ApiServices, plugin: Plugin, client: PluginClient, typeId: string, resourceId: string, accountId: string, links: Json[], fields: Json) Json[] {
+    var work: Task<Json>[] = []
+    parent := plugin.manifest.text("id")
+    for link in links { work.push(spawn peerSchema(services, client, parent, typeId, resourceId, accountId, link, fields)) }
+    var out: Json[] = []
+    for i, link := range links {
+        schema := work[i].result()
+        // Nothing for a provider that is not installed.
+        for stub in peerStubs(services, [link]) { if schema.present() { out.push(stub.set("schema", schema)) } }
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { openSql, sqlClose } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func tables_keep_their_columns_and_keys() {
+        found := tablesFrom([Json { table_name: "a" }, Json { table_name: "b" }], [Json { table_name: "a", column_name: "id", data_type: "int" }, Json { table_name: "a", column_name: "n", data_type: "text" }], [Json { table_name: "a", column_name: "id" }])
+        assertEq(jsonValue(found).encode(), "[{\"name\":\"a\",\"columns\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"n\",\"type\":\"text\"}],\"pkColumns\":[\"id\"]},{\"name\":\"b\",\"columns\":[]}]")
+    }
+
+    [test]
+    func every_linked_provider_answers_in_its_own_tab() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        client := PluginClient {
+            listResources: (_t: string, _a: string) => ClientReply.Void, getResource: (_t: string, _r: string, _a: string) => ClientReply.Void, renderDetail: (_r: Json) => ClientReply.Void,
+            resolveOutput: (_t: string, _id: string, output: string, _a: string) => output == "secret" ? ClientReply.Err("No password was kept", 0) : ClientReply.Ok(jsonValue(output))
+        }
+        inner := (id: string) => Plugin { manifest: Json { id, logoSvg: "<svg/>" }, resourceTypes: [], createClient: (c: Json, _s: HostServices) => {
+            table := dict<async (args: Json[]) => ClientReply>()
+            table.put("renderPeerPane", (args: Json[]) => ClientReply.Ok(Json { resourceGroups: [Json { title: c.text("url") + " in " + args[0].text("parentResourceId"), items: jsonValue([]) }] }))
+            return PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void, getResource: (_t: string, _r: string, _a: string) => ClientReply.Void, renderDetail: (_r: Json) => ClientReply.Void,
+                capabilities: table
+            }
+        } }
+        plugins := dict<Plugin>()
+        for id in ["one", "two", "three"] { plugins.put(id, inner(id)) }
+        services := ApiServices { db, production: false, encryptionKey: generateKey(), sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => 1766656800 }
+        maps := (key: string) => jsonValue([Json { outputKey: key, credentialKey: "url" }])
+        parent := Plugin { manifest: Json { id: "cloud" }, resourceTypes: [Json { id: "db", peerIntegrations: [
+            Json { pluginId: "one", tabLabel: "One", credentialMappings: maps("address") },
+            Json { pluginId: "two", tabLabel: "Two", credentialMappings: maps("secret"), credentialSetupAction: Json { label: "Make a user" } },
+            Json { pluginId: "three", tabLabel: "Three", credentialMappings: maps("secret") },
+            Json { pluginId: "one", tabLabel: "Hidden", credentialMappings: maps("address"), showWhen: Json { fieldKey: "engine", equals: "other" } },
+            Json { pluginId: "not-installed", tabLabel: "Gone", credentialMappings: maps("address") }
+        ] }], createClient: (_c: Json, _s: HostServices) => client }
+        fields := Json { engine: "pg" }
+        links := shownLinks(parent, "db", fields)
+        assertEq(peerStubs(services, links).length, 3)
+        panes := peerPanes(services, parent, client, "db", "r1", "a", links, fields)
+        assertEq(panes.length, 3)
+        assertEq(panes[0].get("schema").rows("resourceGroups")[0].text("title"), "address in r1")
+        assertEq(panes[1].get("schema").get("guidance").text("title"), "No password was kept")
+        assertEq(panes[1].get("schema").get("guidance").get("action").text("label"), "Make a user")
+        assertEq(panes[2].get("schema").get("status").text("label"), "No password was kept")
+    }
+}

@@ -1,0 +1,111 @@
+import { jsonValue } from "std/json"
+import { split, join, startsWith } from "std/str"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage,
+    followableLink
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func truncatedListMessage(path: string, items: number, maxPages: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    capStr := "" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + read + ")"
+    return vendor() + ": " + path + " has more than Infrawrench reads. It stopped at " + capStr + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func apiBase() string {
+    return "https://api.replicate.com/v1"
+}
+
+export func vendor() string {
+    return "Replicate"
+}
+
+export func encodePath(ref: string) string {
+    var parts: string[] = []
+    for seg in split(ref, "/") {
+        parts.push(pathEncode(seg))
+    }
+    return join(parts, "/")
+}
+
+export func replicateRequest(
+    conn: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    responseAs: string,
+    acceptHeader: string
+) Json {
+    isFullUrl := startsWith(path, "http://") || startsWith(path, "https://")
+    url := isFullUrl ? path : apiBase() + appendQuery(path, query)
+    errorPath := path
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    accept := acceptHeader != "" ? acceptHeader : "application/json"
+    return typedRestRequest(Json {
+        vendor: vendor(),
+        url,
+        errorPath,
+        method,
+        headers: Json {
+            Authorization: "Bearer " + conn.text("apiToken"),
+            Accept: accept
+        },
+        body: encodedBody,
+        caCert: conn.text("caCert"),
+        contentType: "with-body",
+        responseAs: responseAs != "" ? responseAs : "json"
+    }, httpService)
+}
+
+export func replicateGetPages(
+    conn: Json,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    limit := maxPages > 0 ? maxPages : 500
+    var currentUrl = apiBase() + appendQuery(path, query)
+    var pageCount = 0
+    var all: Json[] = []
+    for pageCount < limit {
+        res := replicateRequest(conn, httpService, "GET", currentUrl, Json {}, jsonValue(null), "json", "application/json")
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendor(), path, "results")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        for item in checked.rows("items") {
+            all.push(item)
+        }
+        nextVal := body.get("next")
+        nextLink := nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextLink == "" {
+            return Json { ok: true, items: all, truncated: false }
+        }
+        pageCount = pageCount + 1
+        if pageCount >= limit {
+            if partial {
+                return Json { ok: true, items: all, truncated: true }
+            }
+            return Json { ok: false, status: 0, error: truncatedListMessage(path, all.length, limit) }
+        }
+        linkCheck := followableLink(nextLink, currentUrl, vendor(), path, [])
+        if !linkCheck.flag("ok") {
+            return Json { ok: false, status: 0, error: linkCheck.text("error") }
+        }
+        currentUrl = linkCheck.text("url")
+    }
+    return Json { ok: true, items: all, truncated: false }
+}
+
+export func deleteVersionRequest(conn: Json, httpService: HttpHostServices, path: string) Json {
+    return replicateRequest(conn, httpService, "DELETE", path, Json {}, jsonValue(null), "text", "text/plain, */*")
+}

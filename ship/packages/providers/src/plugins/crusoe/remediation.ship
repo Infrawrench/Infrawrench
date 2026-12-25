@@ -1,0 +1,70 @@
+import { trim, indexOf, substring } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func namedTarget(resource: Json) Json {
+    fields := resource.get("fields")
+    name := remediationField(fields, "name")
+    ext := trim(resource.text("externalId"))
+    var projectId = remediationField(fields, "projectId")
+    if projectId == "" {
+        slash := indexOf(ext, "/")
+        if slash > 0 {
+            projectId = substring(ext, 0, slash)
+        }
+    }
+    if name == "" || projectId == "" {
+        return Json { "ok": false }
+    }
+    return Json { "ok": true, name, projectId }
+}
+
+export func crusoeRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" { return [] }
+    resource := finding.get("resource")
+    target := namedTarget(resource)
+    if !target.flag("ok") { return [] }
+    name := shellQuote(target.text("name"))
+    project := "--project-id " + shellQuote(target.text("projectId"))
+    typeId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if typeId != "vm" { return [] }
+        return [
+            Json {
+                tool: "crusoe",
+                command: "crusoe compute vms stop " + name + " " + project + " --yes",
+                description: "Stop the VM, which stops compute billing (its disks keep billing).",
+                destructive: false
+            },
+            Json {
+                tool: "crusoe",
+                command: "crusoe compute vms start " + name + " " + project,
+                description: "Start the VM again.",
+                destructive: false
+            }
+        ]
+    }
+
+    if typeId == "vm" {
+        return [
+            Json {
+                tool: "crusoe",
+                command: "crusoe compute vms delete " + name + " " + project + " --yes",
+                description: "Delete the stopped VM; the CLI cannot snapshot disks, so take any snapshot you need in the console first.",
+                destructive: true
+            }
+        ]
+    }
+    if typeId == "disk" {
+        return [
+            Json {
+                tool: "crusoe",
+                command: "crusoe storage disks delete " + name + " " + project,
+                description: "Delete the detached disk and all of its data; the CLI cannot snapshot it, so take any snapshot you need in the console first.",
+                destructive: true
+            }
+        ]
+    }
+    return []
+}

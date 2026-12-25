@@ -1,0 +1,44 @@
+import { jsonField, jsonSubArray } from "std/json"
+
+export func ChartSelect(item: string, busy: bool, change: (key: string, value: string) => void) {
+    label := jsonField(item,"label")
+    key := jsonField(item,"key")
+    return (
+        <div class="flex flex-col gap-1 flex-1 min-w-0">
+            <span class="text-xs text-on-surface-secondary font-medium">{label}</span>
+            <select id={"chart-" + key} ariaLabel={label} value={jsonField(item,"value")} disabled={busy || jsonField(item,"disabled") == "true"}
+                class="w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+                onChange={(next: string) => { change(key,next) }}>
+                {jsonSubArray(item,"items").map((option) => (
+                    <option value={jsonField(option,"value")} disabled={jsonField(option,"disabled") == "true"}>{jsonField(option,"label")}</option>
+                ))}
+            </select>
+            {jsonField(item,"hint") != "" ? (<span class={key == "costBasis" ? "text-xs text-on-surface-faint whitespace-normal" : "text-[11px] text-on-surface-faint whitespace-normal"}>{jsonField(item,"hint")}</span>) : null}
+        </div>
+    )
+}
+
+export func ChartRows(rows: string[], busy: bool, change: (key: string, value: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            {rows.map((row) => (
+                <div class="flex gap-3 items-start">
+                    {jsonSubArray(row,"cells").map((cell) => (
+                        <ChartSelect item={cell} busy={busy} change={change} />
+                    ))}
+                    {jsonSubArray(row,"cells").length == 1 && jsonField(row,"wide") != "true" ? (<div class="flex-1" />) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func ChartToggle(label: string, field: string, disabled: bool, config: string, change: (key: string, value: string) => void) {
+    return (
+        <label class="flex gap-2 items-center text-xs text-on-surface-secondary">
+            <input id={"chart-" + field} type="checkbox" disabled={disabled} checked={jsonField(config,field) == "true"} ariaLabel={label}
+                onChange={(v: bool) => { change(field,v ? "true" : "false") }} />
+            <span class="whitespace-normal">{label}</span>
+        </label>
+    )
+}

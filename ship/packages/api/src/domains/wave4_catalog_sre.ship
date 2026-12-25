@@ -1,0 +1,1686 @@
+import { wallboardRoute } from "../wallboard"
+import { mintLiveToken } from "../live"
+import { liveSignal, liveTicketReply, realtimeOn } from "../live_signals"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { SqlDb, sqlQuery, sqlQueryOne } from "std/sql"
+import { dict, Dict, includes, slice } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { trim, toLower, toUpper, startsWith, endsWith, contains, split, join, len, substring, asciiSlug } from "std/str"
+import { finite, trunc, max, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { ApiServices, Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { createdIso, updatedIso, nowUnix, newId, listDomainRecords, listNewestRecords, getDomainRecord, upsertDomainRecord, deleteDomainRecord } from "../store"
+import { currentMillis, hasPermission, recordAuditEvent, timeOrNull } from "../auth"
+import { Outcome, done, refusal, refused, rowsOrLog } from "../found"
+import { appUrl } from "../deliver"
+import { Event, publishEvent } from "../events"
+import { ownersOf } from "../owners"
+import { DoraAnalysis, DoraLoaded, doraDimensionProblem, doraReport, doraRows, doraSettings, loadDora, normalizeDoraPatterns, scopeDora, summarizeDora } from "../dora"
+import { recordSentDeploy } from "../deploy_events"
+import { Entry, Rates, Signals, defaultScorecardChecks, defaultScorecardLevels, ensureDefaultScorecard, gradeServices, keepGrade, memberFindings, orgGrade } from "../scorecards"
+import { readScorecard, scorecardProblem, tidyScorecard } from "../scorecard_input"
+import { Membership, addMembers, membersOf, removeMember, restoreMember, servicesByResource } from "../service_members"
+import { computeOrphansList } from "./wave3_finops_optimization"
+import { onCallAt } from "./wave4_incidents_oncall"
+import { deriveSloStatus } from "./wave4_monitors_slos"
+import { postureFeed, vulnerabilityFeed } from "./wave5_security_posture"
+import { costRows, viewOf } from "../cost_rows"
+import { dayOf, dayPlus } from "../ranges"
+
+// ============================================================================
+// Domain Keys & Constants
+// ============================================================================
+
+const DOMAIN_SERVICES = "services"
+const DOMAIN_SCORECARDS = "scorecards"
+const DOMAIN_SCORECARD_SETTINGS = "scorecard_settings"
+const DOMAIN_SCORECARD_RESULTS = "scorecard_results"
+const DOMAIN_SCORECARD_HISTORY = "scorecard_history"
+const DOMAIN_ORG_SCORECARD_SNAPSHOTS = "org_scorecard_snapshots"
+const DOMAIN_DORA_SETTINGS = "dora_settings"
+
+const DOMAIN_SLOS = "slos"
+const DOMAIN_RUNBOOKS = "runbooks"
+const DOMAIN_ON_CALL_SCHEDULES = "on_call_schedules"
+const DOMAIN_RESOURCE_CHANGES = "resource_changes"
+
+const DAY_MS = 86400000
+
+const SERVICE_NAME_MAX = 120
+const SERVICE_SLUG_MAX = 64
+const SERVICE_DESC_MAX = 1000
+const SERVICE_OWNER_TEAM_MAX = 120
+const SERVICE_MAX_OWNERS = 20
+const SERVICE_MAX_LINKS = 20
+const SERVICE_LINK_LABEL_MAX = 80
+const SERVICE_MAX_RULES = 20
+const SERVICE_RULE_VAL_MAX = 256
+const SERVICE_MAX_SLOS = 50
+const SERVICE_MAX_RUNBOOKS = 50
+const SERVICE_MAX_MEMBERS_REQ = 500
+const SERVICE_CHANGE_WINDOW_DAYS = 7
+const SERVICE_CHANGE_LIMIT = 25
+const SERVICE_POSTURE_LIMIT = 25
+const SERVICE_COST_WINDOW_DAYS = 30
+const SUMMARY_DRILL_DAYS = 90
+
+const SCORECARD_HISTORY_DAYS = 90
+const ORG_SCORECARD_TREND_DAYS = 90
+const ORG_SCORECARD_RETENTION_DAYS = 400
+
+const DORA_MIN_FAILURE_HOURS = 1
+const DORA_MAX_FAILURE_HOURS = 720
+const DORA_MAX_PATTERNS = 50
+const DORA_MAX_PATTERN_LEN = 100
+const DORA_MAX_RANGE_DAYS = 366
+const DORA_DRILL_LIMIT = 500
+
+
+
+
+// ============================================================================
+// Shared Pure Helpers
+// ============================================================================
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func utcDayFromMs(msVal: number) string {
+    return substring(isoFromMillis(msVal), 0, 10)
+}
+
+func parseIsoStrict(raw: string) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return -1 }
+    msVal := isoMillis(cleaned)
+    if !finite(msVal) { return -1 }
+    return msVal
+}
+
+func parseStrictInt(raw: string) number {
+    cleaned := trim(raw)
+    if !testPattern("^-?[0-9]+$", "", cleaned) { return -999999 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n { return -999999 }
+    return n
+}
+
+func isHttpUrl(raw: string) bool { return len(raw) <= 2000 && testPattern("^https?://[^/?#\\s]", "i", raw) }
+
+func isValidServiceSlug(slug: string) bool {
+    if slug == "" || len(slug) > SERVICE_SLUG_MAX { return false }
+    return testPattern("^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$", "", slug)
+}
+
+func isServiceTierNum(val: number) bool {
+    return val == 1 || val == 2 || val == 3 || val == 4
+}
+
+func jsonStringArray(val: Json) string[] {
+    var out: string[] = []
+    if val.kind() != "array" { return out }
+    for item in val.list() {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        }
+    }
+    return out
+}
+
+func isJsonStringArray(val: Json) bool {
+    if val.kind() != "array" { return false }
+    for item in val.list() {
+        if item.kind() != "string" { return false }
+    }
+    return true
+}
+
+func sortJsonByTextAsc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curKey := toLower(cur.text(field))
+        var j = i - 1
+        for j >= 0 && toLower(out[j].text(field)) > curKey {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByNumDesc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.num(field)
+        var j = i - 1
+        for j >= 0 && out[j].num(field) < curVal {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func loadOrgUsersMap(db: SqlDb, orgId: string) Dict<Json> {
+    out := dict<Json>()
+    match sqlQuery(
+        db,
+        "SELECT u.id, u.email, COALESCE(u.display_name, '') AS name FROM users u INNER JOIN organization_members m ON m.user_id = u.id WHERE m.organization_id = $1",
+        [jsonValue(orgId)]
+    ) {
+        err(_) => {},
+        ok(rows) => {
+            for row in rows {
+                uid := row.text("id")
+                nameVal := row.text("name") != "" ? jsonValue(row.text("name")) : jsonValue(null)
+                emailVal := row.text("email") != "" ? jsonValue(row.text("email")) : jsonValue(null)
+                out.put(uid, Json { userId: uid, name: nameVal, email: emailVal })
+            }
+        },
+    }
+    return out
+}
+
+// ============================================================================
+// Services Catalog Helpers
+// ============================================================================
+
+func normalizeServiceRuleJson(raw: Json) Json {
+    rawKind := raw.text("kind")
+    kind := (rawKind == "tag" || rawKind == "virtual_tag" || rawKind == "name") ? rawKind : "tag"
+    keyTrim := trim(raw.text("key"))
+    valTrim := trim(raw.text("value"))
+    rawMatch := raw.text("nameMatch")
+    nmValid := rawMatch == "contains" || rawMatch == "prefix" || rawMatch == "suffix" || rawMatch == "exact"
+    nameMatchVal := kind == "name" ? jsonValue(nmValid ? rawMatch : "contains") : jsonValue(null)
+    keyVal := (kind == "name" || keyTrim == "") ? jsonValue(null) : jsonValue(keyTrim)
+    valJson := valTrim == "" ? jsonValue(null) : jsonValue(valTrim)
+    plugTrim := trim(raw.text("pluginId"))
+    accTrim := trim(raw.text("accountId"))
+    return Json {
+        kind,
+        key: keyVal,
+        value: valJson,
+        nameMatch: nameMatchVal,
+        pluginId: plugTrim == "" ? jsonValue(null) : jsonValue(plugTrim),
+        accountId: accTrim == "" ? jsonValue(null) : jsonValue(accTrim)
+    }
+}
+
+func validateServiceData(data: Json) string {
+    name := trim(data.text("name"))
+    if name == "" { return "Give the service a name." }
+    if len(name) > SERVICE_NAME_MAX { return "Names are at most " + SERVICE_NAME_MAX + " characters." }
+    if !isValidServiceSlug(data.text("slug")) { return "The slug may contain lower-case letters, digits and dashes, and cannot start or end with a dash." }
+    if len(data.text("description")) > SERVICE_DESC_MAX { return "Descriptions are at most " + SERVICE_DESC_MAX + " characters." }
+    if data.get("tier").present() && !isServiceTierNum(data.num("tier")) { return "The tier must be 1, 2, 3 or 4." }
+    if len(data.text("ownerTeam")) > SERVICE_OWNER_TEAM_MAX { return "Team names are at most " + SERVICE_OWNER_TEAM_MAX + " characters." }
+    if data.rows("ownerUserIds").length > SERVICE_MAX_OWNERS { return "A service can have at most " + SERVICE_MAX_OWNERS + " owners." }
+    if data.rows("links").length > SERVICE_MAX_LINKS { return "A service can have at most " + SERVICE_MAX_LINKS + " links." }
+    for link in data.rows("links") {
+        if link.text("label") == "" { return "Every link needs a label." }
+        if len(link.text("label")) > SERVICE_LINK_LABEL_MAX { return "A link label is too long." }
+        if !isHttpUrl(link.text("url")) { return "\"" + link.text("label") + "\" is not an http or https URL." }
+    }
+    if data.rows("sloIds").length > SERVICE_MAX_SLOS { return "A service can link at most " + SERVICE_MAX_SLOS + " SLOs." }
+    if data.rows("runbookIds").length > SERVICE_MAX_RUNBOOKS { return "A service can link at most " + SERVICE_MAX_RUNBOOKS + " runbooks." }
+    if data.rows("rules").length > SERVICE_MAX_RULES { return "A service can have at most " + SERVICE_MAX_RULES + " membership rules." }
+    for i, rule := range data.rows("rules") {
+        said := "Rule " + (i + 1) + ": "
+        kind := rule.text("kind")
+        if kind != "name" && rule.text("key") == "" { return said + "choose a tag key." }
+        if kind == "virtual_tag" && rule.text("value") == "" { return said + "choose a virtual tag value." }
+        if kind == "name" && rule.text("value") == "" { return said + "enter the name to match." }
+        if len(rule.text("value")) > SERVICE_RULE_VAL_MAX { return said + "the value is too long." }
+        if len(rule.text("key")) > SERVICE_RULE_VAL_MAX { return said + "the key is too long." }
+    }
+    if data.get("monthlyBudget").present() {
+        if !finite(data.num("monthlyBudget")) || data.num("monthlyBudget") < 0 { return "The monthly budget must be zero or more." }
+        if !testPattern("^[A-Z]{3}$", "", data.text("budgetCurrency")) { return "Choose the budget's currency." }
+    }
+    return ""
+}
+
+// Everything a service names has to be this organization's when it is saved.
+func serviceReferences(db: SqlDb, orgId: string, data: Json) Outcome {
+    if countIn(db, "organization_members", "user_id", orgId, data.rows("ownerUserIds")) < data.rows("ownerUserIds").length { return refused(400, "Every owner must be a member of this organization") }
+    if data.text("onCallScheduleId") != "" && countIn(db, "on_call_schedules", "id", orgId, [data.get("onCallScheduleId")]) == 0 { return refused(404, "On-call schedule not found") }
+    if countIn(db, "slos", "id", orgId, data.rows("sloIds")) < data.rows("sloIds").length { return refused(404, "SLO not found") }
+    if countIn(db, "runbooks", "id", orgId, data.rows("runbookIds")) < data.rows("runbookIds").length { return refused(404, "Runbook not found") }
+    return done(jsonValue(true))
+}
+
+func countIn(db: SqlDb, table: string, column: string, orgId: string, ids: Json[]) number {
+    if ids.length == 0 { return 0 }
+    var args: Json[] = [jsonValue(orgId)]
+    var marks = ""
+    for id in ids {
+        args.push(id)
+        marks = marks + (marks == "" ? "$" : ", $") + args.length
+    }
+    return rowsOrLog(db, "[services]", "SELECT " + column + " FROM " + table + " WHERE organization_id = $1 AND " + column + " IN (" + marks + ")", args).length
+}
+
+func serviceNameTaken(db: SqlDb, orgId: string, id: string, data: Json) bool {
+    return rowsOrLog(db, "[services]", "SELECT id FROM services WHERE organization_id = $1 AND id <> $2 AND (name = $3 OR slug = $4)", [jsonValue(orgId), jsonValue(id), data.get("name"), data.get("slug")]).length > 0
+}
+
+// The value is the service as it was saved.
+func saveService(ctx: RouteContext, orgId: string, id: string, given: Json, stamp: number) Outcome {
+    slug := given.text("slug")
+    problem := validateServiceData(slug == "" ? given.set("slug", jsonValue("x")) : given)
+    if problem != "" { return refused(400, problem) }
+    if slug == "" { return refused(400, "Give the service a name with at least one letter or digit.") }
+    known := serviceReferences(ctx.db, orgId, given)
+    if known.problem != "" { return known }
+    taken := refused(409, "A service with that name or slug already exists")
+    if serviceNameTaken(ctx.db, orgId, id, given) { return taken }
+    saved := upsertDomainRecord(ctx.db, DOMAIN_SERVICES, orgId, id, given.get("monthlyBudget").present() ? given : given.set("budgetCurrency", jsonValue(null)), stamp)
+    if saved.text("id") != "" { return done(saved) }
+    // Somebody else may have taken the name meanwhile.
+    return serviceNameTaken(ctx.db, orgId, id, given) ? taken : refused(500, "Service operation failed")
+}
+
+struct ServiceBodyPick {
+    errMsg: string
+    patch: Json
+}
+
+func textOrNull(raw: string) Json { return raw != "" ? jsonValue(raw) : jsonValue(null) }
+
+func eachOnce(values: Json) Json {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for value in values.list() {
+        if !seen.has(value.asText()) { out.push(value) }
+        seen.put(value.asText(), true)
+    }
+    return jsonValue(out)
+}
+
+// The fields a request gives, checked. What it does not know is left out.
+func pickServiceBody(body: Json) ServiceBodyPick {
+    refuse := (why: string) => ServiceBodyPick { errMsg: why, patch: Json {} }
+    if body.kind() != "object" { return refuse("Request body must be an object") }
+    var out = Json {}
+    if body.get("name").kind() == "string" { out = out.set("name", jsonValue(trim(body.text("name")))) }
+    if body.get("slug").kind() == "string" { out = out.set("slug", body.get("slug")) }
+    clear := (key: string) => body.get(key).exists() && (body.get(key).kind() == "null" || body.get(key).kind() == "string")
+    if clear("description") { out = out.set("description", textOrNull(trim(body.text("description")))) }
+    if body.get("tier").exists() {
+        tier := body.get("tier")
+        if tier.kind() != "null" && !(tier.kind() == "number" && isServiceTierNum(tier.asNum())) { return refuse("tier must be 1, 2, 3, 4 or null") }
+        out = out.set("tier", tier)
+    }
+    if clear("ownerTeam") { out = out.set("ownerTeam", textOrNull(trim(body.text("ownerTeam")))) }
+    if body.get("ownerUserIds").exists() {
+        if !isJsonStringArray(body.get("ownerUserIds")) { return refuse("ownerUserIds must be an array of user ids") }
+        out = out.set("ownerUserIds", eachOnce(body.get("ownerUserIds")))
+    }
+    if body.get("links").exists() {
+        if body.get("links").kind() != "array" { return refuse("links must be an array of { label, url }") }
+        var links: Json[] = []
+        for link in body.get("links").list() {
+            if link.get("label").kind() != "string" || link.get("url").kind() != "string" { return refuse("links must be an array of { label, url }") }
+            links.push(Json { label: trim(link.text("label")), url: trim(link.text("url")) })
+        }
+        out = out.set("links", jsonValue(links))
+    }
+    if clear("onCallScheduleId") { out = out.set("onCallScheduleId", textOrNull(body.text("onCallScheduleId"))) }
+    if body.get("sloIds").exists() {
+        if !isJsonStringArray(body.get("sloIds")) { return refuse("sloIds must be an array of SLO ids") }
+        out = out.set("sloIds", eachOnce(body.get("sloIds")))
+    }
+    if body.get("runbookIds").exists() {
+        if !isJsonStringArray(body.get("runbookIds")) { return refuse("runbookIds must be an array of runbook ids") }
+        out = out.set("runbookIds", eachOnce(body.get("runbookIds")))
+    }
+    if body.get("rules").exists() {
+        if body.get("rules").kind() != "array" { return refuse("rules must be an array of rule objects") }
+        var rules: Json[] = []
+        for rule in body.get("rules").list() {
+            if rule.kind() != "object" { return refuse("rules must be an array of rule objects") }
+            rules.push(normalizeServiceRuleJson(rule))
+        }
+        out = out.set("rules", jsonValue(rules))
+    }
+    if body.get("monthlyBudget").exists() {
+        budget := body.get("monthlyBudget")
+        if budget.kind() != "null" && !(budget.kind() == "number" && finite(budget.asNum())) { return refuse("monthlyBudget must be a number or null") }
+        out = out.set("monthlyBudget", budget)
+    }
+    if clear("budgetCurrency") { out = out.set("budgetCurrency", textOrNull(toUpper(body.text("budgetCurrency")))) }
+    return ServiceBodyPick { errMsg: "", patch: out }
+}
+
+func defaultServiceRecord() Json {
+    var emptyArr: Json[] = []
+    return Json {
+        name: "",
+        slug: "",
+        description: jsonValue(null),
+        tier: jsonValue(null),
+        ownerTeam: jsonValue(null),
+        ownerUserIds: jsonValue(emptyArr),
+        links: jsonValue(emptyArr),
+        onCallScheduleId: jsonValue(null),
+        sloIds: jsonValue(emptyArr),
+        runbookIds: jsonValue(emptyArr),
+        rules: jsonValue(emptyArr),
+        monthlyBudget: jsonValue(null),
+        budgetCurrency: jsonValue(null)
+    }
+}
+
+func findServiceByIdOrSlug(db: SqlDb, orgId: string, idOrSlug: string) Json {
+    all := listDomainRecords(db, DOMAIN_SERVICES, orgId)
+    for rec in all {
+        if rec.text("id") == idOrSlug || rec.text("slug") == idOrSlug {
+            return rec
+        }
+    }
+    return Json {}
+}
+
+func loadScheduleNamesMap(db: SqlDb, orgId: string) Dict<string> {
+    out := dict<string>()
+    rows := listDomainRecords(db, DOMAIN_ON_CALL_SCHEDULES, orgId)
+    for r in rows {
+        out.put(r.text("id"), r.text("name"))
+    }
+    return out
+}
+
+func loadScoreBadgesByService(db: SqlDb, orgId: string) Dict<Json[]> {
+    cards := listDomainRecords(db, DOMAIN_SCORECARDS, orgId)
+    cardById := dict<Json>()
+    for c in cards {
+        if c.flag("enabled") {
+            cardById.put(c.text("id"), c)
+        }
+    }
+    results := listDomainRecords(db, DOMAIN_SCORECARD_RESULTS, orgId)
+    out := dict<Json[]>()
+    for res in results {
+        cid := res.text("scorecardId")
+        if !cardById.has(cid) { continue }
+        card := cardById.getOr(cid, Json {})
+        sid := res.text("serviceId")
+        lvlKey := res.text("level")
+        var lvlName: Json = jsonValue(null)
+        if lvlKey != "" {
+            for lv in card.rows("levels") {
+                if lv.text("key") == lvlKey {
+                    lvlName = jsonValue(lv.text("name"))
+                    break
+                }
+            }
+        }
+        badge := Json {
+            scorecardId: cid,
+            scorecardName: card.text("name"),
+            score: res.get("score").present() ? res.get("score") : jsonValue(null),
+            level: lvlKey != "" ? jsonValue(lvlKey) : jsonValue(null),
+            levelName: lvlName
+        }
+        var emptyBadgesList: Json[] = []
+        var existing: Json[] = out.has(sid) ? out.getOr(sid, emptyBadgesList) : emptyBadgesList
+        existing.push(badge)
+        out.put(sid, existing)
+    }
+    return out
+}
+
+// Every write is its own change, so nothing keys one to another.
+func tellOfService(services: ApiServices, orgId: string, service: Json, action: string, changedFields: string[]) void {
+    _queued := publishEvent(services, orgId, Event {
+        kind: "service.changed", severity: "info", title: "Service " + service.text("name") + " " + action,
+        url: action == "deleted" ? "" : appUrl(services, "/org/" + orgId + "/services/" + service.text("id")), accountId: "", environment: "", key: "",
+        data: Json { action, serviceId: service.text("id"), slug: service.text("slug"), name: service.text("name"), tier: service.get("tier"), ownerTeam: service.get("ownerTeam"), changedFields }
+    })
+}
+
+func serviceToWire(
+    rec: Json,
+    memberCount: number,
+    usersMap: Dict<Json>,
+    scheduleNames: Dict<string>,
+    badgesMap: Dict<Json[]>
+) Json {
+    sid := rec.text("id")
+    ownerIds := jsonStringArray(rec.get("ownerUserIds"))
+    var ownersList: Json[] = []
+    for uid in ownerIds {
+        if usersMap.has(uid) {
+            ownersList.push(usersMap.getOr(uid, Json { userId: uid, name: jsonValue(null), email: jsonValue(null) }))
+        } else {
+            ownersList.push(Json { userId: uid, name: jsonValue(null), email: jsonValue(null) })
+        }
+    }
+    ocId := rec.text("onCallScheduleId")
+    ocName := ocId != "" && scheduleNames.has(ocId) ? jsonValue(scheduleNames.getOr(ocId, "")) : jsonValue(null)
+    var emptyBadges: Json[] = []
+    rawBadges := badgesMap.has(sid) ? badgesMap.getOr(sid, emptyBadges) : emptyBadges
+    sortedBadges := sortJsonByTextAsc(rawBadges, "scorecardName")
+    return Json {
+        id: sid,
+        name: rec.text("name"),
+        slug: rec.text("slug"),
+        description: rec.get("description").present() ? rec.get("description") : jsonValue(null),
+        tier: rec.get("tier").present() ? rec.get("tier") : jsonValue(null),
+        ownerTeam: rec.get("ownerTeam").present() ? rec.get("ownerTeam") : jsonValue(null),
+        ownerUserIds: rec.get("ownerUserIds").kind() == "array" ? rec.get("ownerUserIds") : jsonValue(emptyBadges),
+        owners: jsonValue(ownersList),
+        links: rec.get("links").kind() == "array" ? rec.get("links") : jsonValue(emptyBadges),
+        onCallScheduleId: ocId != "" ? jsonValue(ocId) : jsonValue(null),
+        onCallScheduleName: ocName,
+        sloIds: rec.get("sloIds").kind() == "array" ? rec.get("sloIds") : jsonValue(emptyBadges),
+        runbookIds: rec.get("runbookIds").kind() == "array" ? rec.get("runbookIds") : jsonValue(emptyBadges),
+        rules: rec.get("rules").kind() == "array" ? rec.get("rules") : jsonValue(emptyBadges),
+        monthlyBudget: rec.get("monthlyBudget").present() ? rec.get("monthlyBudget") : jsonValue(null),
+        budgetCurrency: rec.get("budgetCurrency").present() ? rec.get("budgetCurrency") : jsonValue(null),
+        memberCount,
+        scores: jsonValue(sortedBadges),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func buildServiceDetailWire(db: SqlDb, orgId: string, serviceRec: Json, nowMs: number) Json {
+    held := membersOf(db, orgId, [serviceRec], ownersOf(db, orgId), nowMs).getOr(serviceRec.text("id"), Membership { members: [], excluded: [] })
+    wire := serviceToWire(serviceRec, held.members.length, loadOrgUsersMap(db, orgId), loadScheduleNamesMap(db, orgId), loadScoreBadgesByService(db, orgId))
+    return Json { service: wire, members: held.members, excluded: held.excluded }
+}
+
+// Every service as the API sends it, with the members that still exist.
+func gradedEntries(services: ApiServices, orgId: string) Entry[] {
+    db := services.db
+    rows := sortJsonByTextAsc(listDomainRecords(db, DOMAIN_SERVICES, orgId), "name")
+    held := membersOf(db, orgId, rows, dict<Json>(), currentMillis(services))
+    users := loadOrgUsersMap(db, orgId)
+    schedules := loadScheduleNamesMap(db, orgId)
+    var out: Entry[] = []
+    for row in rows {
+        var members: Json[] = []
+        for m in held.getOr(row.text("id"), Membership { members: [], excluded: [] }).members { if !m.flag("missing") { members.push(m) } }
+        out.push(Entry { service: serviceToWire(row, members.length, users, schedules, dict<Json[]>()), members })
+    }
+    return out
+}
+
+func deliveryByService(db: SqlDb, orgId: string, nowMs: number, days: number) Dict<Json> {
+    out := dict<Json>()
+    fromMs := nowMs - days * DAY_MS
+    loaded := loadDora(db, orgId, fromMs, nowMs, nowMs)
+    if loaded.problem != "" { eprintln("[scorecards] delivery: " + loaded.problem) }
+    for c in loaded.analysis.changes {
+        id := c.get("scope").get("service").text("key")
+        if id == "" || out.has(id) || c.num("_ms") < fromMs || c.num("_ms") >= nowMs { continue }
+        out.put(id, summarizeDora(scopeDora(loaded.analysis, "service", id), fromMs, nowMs))
+    }
+    return out
+}
+
+func signalsFor(services: ApiServices, orgId: string) Signals {
+    nowMs := currentMillis(services)
+    return Signals {
+        services, orgId, now: nowMs, held: dict<Json>(), deliveries: dict<Rates>(),
+        posture: () => postureFeed(services, orgId),
+        orphans: () => computeOrphansList(services, orgId, dict<Json>()),
+        vulnerabilities: () => vulnerabilityFeed(services, orgId, "", []),
+        delivery: (days: number) => deliveryByService(services.db, orgId, nowMs, days)
+    }
+}
+
+// Daily costs of the last 30 days that name a resource, by account and provider id.
+func recentSpendRows(ctx: RouteContext, orgId: string, nowMs: number) Dict<Json[]> {
+    out := dict<Json[]>()
+    for row in costRows(viewOf(ctx, orgId), dayPlus(dayOf(nowMs), 1 - SERVICE_COST_WINDOW_DAYS), dayOf(nowMs)) {
+        if row.text("resourceId") == "" || row.text("currency") == "" { continue }
+        key := row.text("accountId") + " " + row.text("resourceId")
+        var list = out.getOr(key, [])
+        list.push(row)
+        out.put(key, list)
+    }
+    return out
+}
+
+// Grades an organization's services against its scorecards, or just one of them.
+export func gradeOrganization(services: ApiServices, orgId: string, onlyCard: string) void {
+    var cards: Json[] = []
+    for c in sortJsonByTextAsc(listDomainRecords(services.db, DOMAIN_SCORECARDS, orgId), "name") { if onlyCard == "" || c.text("id") == onlyCard { cards.push(scorecardToWire(c)) } }
+    gradeServices(signalsFor(services, orgId), cards, gradedEntries(services, orgId))
+}
+
+export func snapshotOrganization(services: ApiServices, orgId: string) void {
+    signals := signalsFor(services, orgId)
+    keepGrade(signals, orgGrade(signals, buildScorecardOverviewWire(services.db, orgId)))
+}
+
+// ============================================================================
+// Scorecards Helpers & Evaluators
+// ============================================================================
+
+func markScorecardsDue(db: SqlDb, orgId: string, stamp: number) void {
+    existing := getDomainRecord(db, DOMAIN_SCORECARD_SETTINGS, orgId, "settings")
+    base := existing.text("id") != "" ? existing : Json { defaultSeededAt: jsonValue(null) }
+    updated := base.set("nextEvalAt", jsonValue(null))
+    _saved := upsertDomainRecord(db, DOMAIN_SCORECARD_SETTINGS, orgId, "settings", updated, stamp)
+}
+
+func scorecardToWire(rec: Json) Json {
+    var emptyArr: Json[] = []
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: rec.get("description").present() ? rec.get("description") : jsonValue(null),
+        checks: rec.get("checks").kind() == "array" ? rec.get("checks") : jsonValue(emptyArr),
+        levels: rec.get("levels").kind() == "array" ? rec.get("levels") : jsonValue(emptyArr),
+        applicableTiers: rec.get("applicableTiers").kind() == "array" ? rec.get("applicableTiers") : jsonValue(emptyArr),
+        alertOnLevelDrop: rec.get("alertOnLevelDrop").kind() == "boolean" ? rec.flag("alertOnLevelDrop") : true,
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        isDefault: rec.flag("isDefault"),
+        lastEvaluatedAt: rec.get("lastEvaluatedAt").present() ? rec.get("lastEvaluatedAt") : jsonValue(null),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func listScorecardResultsWire(db: SqlDb, orgId: string, filterServiceId: string) Json[] {
+    cards := listDomainRecords(db, DOMAIN_SCORECARDS, orgId)
+    cardById := dict<Json>()
+    for c in cards {
+        if c.flag("enabled") { cardById.put(c.text("id"), c) }
+    }
+    raw := listDomainRecords(db, DOMAIN_SCORECARD_RESULTS, orgId)
+    var out: Json[] = []
+    for r in raw {
+        cid := r.text("scorecardId")
+        if !cardById.has(cid) { continue }
+        sid := r.text("serviceId")
+        if filterServiceId != "" && sid != filterServiceId { continue }
+        card := cardById.getOr(cid, Json {})
+        lvlKey := r.text("level")
+        var lvlName: Json = jsonValue(null)
+        if lvlKey != "" {
+            for lv in card.rows("levels") {
+                if lv.text("key") == lvlKey {
+                    lvlName = jsonValue(lv.text("name"))
+                    break
+                }
+            }
+        }
+        var emptyChecks: Json[] = []
+        out.push(Json {
+            scorecardId: cid,
+            scorecardName: card.text("name"),
+            serviceId: sid,
+            score: r.get("score").present() ? r.get("score") : jsonValue(null),
+            level: lvlKey != "" ? jsonValue(lvlKey) : jsonValue(null),
+            levelName: lvlName,
+            checks: r.get("checks").kind() == "array" ? r.get("checks") : jsonValue(emptyChecks),
+            evaluatedAt: r.text("evaluatedAt") != "" ? r.text("evaluatedAt") : isoFromSec(r.num("updatedAt"))
+        })
+    }
+    return out
+}
+
+func listServiceScorecardHistoryWire(db: SqlDb, orgId: string, serviceId: string, nowMs: number) Json {
+    sinceDay := utcDayFromMs(nowMs - SCORECARD_HISTORY_DAYS * DAY_MS)
+    rows := listDomainRecords(db, DOMAIN_SCORECARD_HISTORY, orgId)
+    grouped := dict<Json[]>()
+    for r in rows {
+        if r.text("serviceId") != serviceId { continue }
+        dayStr := r.text("day")
+        if dayStr < sinceDay { continue }
+        cid := r.text("scorecardId")
+        var emptyHistList: Json[] = []
+        var list: Json[] = grouped.has(cid) ? grouped.getOr(cid, emptyHistList) : emptyHistList
+        list.push(Json {
+            day: dayStr,
+            score: r.get("score").present() ? r.get("score") : jsonValue(null),
+            level: r.get("level").present() ? r.get("level") : jsonValue(null)
+        })
+        grouped.put(cid, list)
+    }
+    var out = Json {}
+    for cid in grouped.keys() {
+        var emptyPts: Json[] = []
+        pts := sortJsonByTextAsc(grouped.getOr(cid, emptyPts), "day")
+        out = out.set(cid, jsonValue(pts))
+    }
+    return out
+}
+
+func buildScorecardOverviewWire(db: SqlDb, orgId: string) Json {
+    cards := sortJsonByTextAsc(listDomainRecords(db, DOMAIN_SCORECARDS, orgId), "name")
+    var cardWires: Json[] = []
+    for c in cards { cardWires.push(scorecardToWire(c)) }
+
+    svcs := sortJsonByTextAsc(listDomainRecords(db, DOMAIN_SERVICES, orgId), "name")
+    var svcWires: Json[] = []
+    for s in svcs {
+        svcWires.push(Json {
+            id: s.text("id"),
+            name: s.text("name"),
+            slug: s.text("slug"),
+            tier: s.get("tier").present() ? s.get("tier") : jsonValue(null),
+            ownerTeam: s.get("ownerTeam").present() ? s.get("ownerTeam") : jsonValue(null)
+        })
+    }
+    results := listScorecardResultsWire(db, orgId, "")
+    return Json {
+        scorecards: jsonValue(cardWires),
+        services: jsonValue(svcWires),
+        results: jsonValue(results)
+    }
+}
+
+// ============================================================================
+// Org Grade (7 Pillars + Trend Snapshots)
+// ============================================================================
+
+func listOrgScorecardTrendWire(db: SqlDb, orgId: string, days: number, nowMs: number) Json[] {
+    sinceDay := utcDayFromMs(nowMs - days * DAY_MS)
+    rows := listDomainRecords(db, DOMAIN_ORG_SCORECARD_SNAPSHOTS, orgId)
+    var filtered: Json[] = []
+    for r in rows {
+        dayStr := r.text("day")
+        if dayStr == "" || dayStr < sinceDay { continue }
+        filtered.push(Json {
+            day: dayStr,
+            score: r.num("score"),
+            grade: r.text("grade"),
+            pillars: r.get("pillars").kind() == "object" ? r.get("pillars") : Json {}
+        })
+    }
+    return sortJsonByTextAsc(filtered, "day")
+}
+
+// ============================================================================
+// DORA Helpers
+// ============================================================================
+
+struct ParsedDoraWindow {
+    valid: bool
+    errMsg: string
+    fromMs: number
+    toMs: number
+}
+
+func parseDoraWindowParams(ctx: RouteContext) ParsedDoraWindow {
+    nowMs := currentMillis(ctx.services)
+    toRaw := trim(ctx.req.queryParam("to"))
+    fromRaw := trim(ctx.req.queryParam("from"))
+    toMs := toRaw != "" ? parseIsoStrict(toRaw) : nowMs
+    if toMs < 0 {
+        return ParsedDoraWindow { valid: false, errMsg: "to must be an ISO 8601 timestamp", fromMs: 0, toMs: 0 }
+    }
+    fromMs := fromRaw != "" ? parseIsoStrict(fromRaw) : (toMs - 30 * DAY_MS)
+    if fromMs < 0 {
+        return ParsedDoraWindow { valid: false, errMsg: "from must be an ISO 8601 timestamp", fromMs: 0, toMs: 0 }
+    }
+    span := toMs - fromMs
+    if span <= 0 {
+        return ParsedDoraWindow { valid: false, errMsg: "from must be before to", fromMs: 0, toMs: 0 }
+    }
+    if span > DORA_MAX_RANGE_DAYS * DAY_MS {
+        return ParsedDoraWindow { valid: false, errMsg: "The range is at most " + DORA_MAX_RANGE_DAYS + " days", fromMs: 0, toMs: 0 }
+    }
+    return ParsedDoraWindow { valid: true, errMsg: "", fromMs, toMs }
+}
+
+struct DoraAsked {
+    refusal: HttpReply | null
+    loaded: DoraLoaded
+    // What the query narrows it to.
+    scoped: DoraAnalysis
+}
+
+func readDora(ctx: RouteContext, win: ParsedDoraWindow, groupBy: string) DoraAsked {
+    dim := ctx.req.queryParam("dimension")
+    nothing := DoraAnalysis { changes: [], restores: [] }
+    empty := DoraLoaded { analysis: nothing, settings: Json {}, eventTimes: [], problem: "" }
+    for id in [dim, groupBy] { if id != "" && doraDimensionProblem(id) != "" { return DoraAsked { refusal: jsonError(400, doraDimensionProblem(id)), loaded: empty, scoped: nothing } } }
+    loaded := loadDora(ctx.db, paramOf(ctx, "orgId"), win.fromMs, win.toMs, currentMillis(ctx.services))
+    if loaded.problem != "" { return DoraAsked { refusal: doraFailed(loaded.problem), loaded, scoped: nothing } }
+    return DoraAsked { refusal: null, loaded, scoped: scopeDora(loaded.analysis, dim, ctx.req.queryParam("value")) }
+}
+
+func doraFailed(problem: string) HttpReply {
+    eprintln("[dora] unexpected route failure: " + problem)
+    return jsonError(500, "Delivery metrics failed")
+}
+
+// ============================================================================
+// Operations Calendar Helpers
+// ============================================================================
+
+// ============================================================================
+// Live Updates Helpers
+// ============================================================================
+
+struct LiveTopicMeta {
+    found: bool
+    permission: string
+    needsAccountId: bool
+    needsResourceId: bool
+}
+
+func lookupLiveTopic(topic: string) LiveTopicMeta {
+    if topic == "jit-requests" || topic == "access-requests" {
+        return LiveTopicMeta { found: true, permission: "access:read", needsAccountId: false, needsResourceId: false }
+    }
+    if topic == "workflow-approvals" {
+        return LiveTopicMeta { found: true, permission: "workflows:read", needsAccountId: false, needsResourceId: false }
+    }
+    if topic == "change-freezes" {
+        return LiveTopicMeta { found: true, permission: "freezes:read", needsAccountId: false, needsResourceId: false }
+    }
+    if topic == "account-resources" {
+        return LiveTopicMeta { found: true, permission: "resources:read", needsAccountId: true, needsResourceId: false }
+    }
+    if topic == "resource" {
+        return LiveTopicMeta { found: true, permission: "resources:read", needsAccountId: false, needsResourceId: true }
+    }
+    if topic == "ci-runs" {
+        return LiveTopicMeta { found: true, permission: "ci:read", needsAccountId: false, needsResourceId: false }
+    }
+    return LiveTopicMeta { found: false, permission: "", needsAccountId: false, needsResourceId: false }
+}
+
+func accountBelongsToOrg(db: SqlDb, orgId: string, accountId: string) bool {
+    return match sqlQueryOne(
+        db,
+        "SELECT id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+        [jsonValue(accountId), jsonValue(orgId)]
+    ) {
+        err(_) => false,
+        ok(row) => row.present() && row.text("id") != "",
+    }
+}
+
+func resourceBelongsToOrg(db: SqlDb, orgId: string, resourceId: string) bool {
+    return match sqlQueryOne(
+        db,
+        "SELECT id FROM resources WHERE id = $1 AND organization_id = $2",
+        [jsonValue(resourceId), jsonValue(orgId)]
+    ) {
+        err(_) => false,
+        ok(row) => row.present() && row.text("id") != "",
+    }
+}
+
+// ============================================================================
+// Domain Export — 32 Routes
+// ============================================================================
+
+export func wave4_catalog_sreDomain() Domain {
+    routes := [
+        // --------------------------------------------------------------------
+        // Services (10 routes)
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/services",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                svcs := sortJsonByTextAsc(listDomainRecords(ctx.db, DOMAIN_SERVICES, orgId), "name")
+                held := membersOf(ctx.db, orgId, svcs, dict<Json>(), nowUnix(ctx) * 1000)
+                usersMap := loadOrgUsersMap(ctx.db, orgId)
+                scheduleNames := loadScheduleNamesMap(ctx.db, orgId)
+                badgesMap := loadScoreBadgesByService(ctx.db, orgId)
+
+                var wires: Json[] = []
+                for svc in svcs {
+                    wires.push(serviceToWire(svc, held.getOr(svc.text("id"), Membership { members: [], excluded: [] }).members.length, usersMap, scheduleNames, badgesMap))
+                }
+                return httpJson(200, Json { services: jsonValue(wires) }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/services",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                picked := pickServiceBody(ctx.bodyJson)
+                if picked.errMsg != "" { return jsonError(400, picked.errMsg) }
+                var merged = defaultServiceRecord().merge(picked.patch)
+                if !picked.patch.get("slug").exists() { merged = merged.set("slug", jsonValue(asciiSlug(merged.text("name"), SERVICE_SLUG_MAX))) }
+
+                stamp := nowUnix(ctx)
+                sid := newId("svc")
+                kept := saveService(ctx, orgId, sid, merged.set("createdByUserId", jsonValue(ctx.principal.userId)), stamp)
+                if kept.problem != "" { return refusal(kept) }
+                saved := kept.value
+
+                ensureDefaultScorecard(ctx.services, orgId)
+                markScorecardsDue(ctx.db, orgId, stamp)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "service.create", "service", sid, Json {
+                    name: saved.text("name"),
+                    slug: saved.text("slug"),
+                    tier: saved.get("tier")
+                })
+                tellOfService(ctx.services, orgId, saved, "created", [])
+
+                detail := buildServiceDetailWire(ctx.db, orgId, saved, nowUnix(ctx) * 1000)
+                return httpJson(201, detail.get("service"), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/services/for-resources",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                idsRaw := ctx.req.queryParam("ids")
+                var wantedIds: string[] = []
+                wantedSet := dict<bool>()
+                for part in split(idsRaw, ",") {
+                    cleaned := trim(part)
+                    if cleaned != "" && !wantedSet.has(cleaned) {
+                        wantedSet.put(cleaned, true)
+                        wantedIds.push(cleaned)
+                    }
+                }
+                if wantedIds.length > SERVICE_MAX_MEMBERS_REQ {
+                    return jsonError(400, "Ask about at most " + SERVICE_MAX_MEMBERS_REQ + " resources at a time")
+                }
+
+                var resultMap = Json {}
+                if wantedIds.length > 0 {
+                    all := servicesByResource(ctx.db, orgId, nowUnix(ctx) * 1000)
+                    for rid in wantedIds { if all.has(rid) { resultMap = resultMap.set(rid, jsonValue(all.getOr(rid, []))) } }
+                }
+                return httpJson(200, Json { services: resultMap }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/services/:serviceId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                rec := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if rec.text("id") == "" { return jsonError(404, "Service not found") }
+                detail := buildServiceDetailWire(ctx.db, orgId, rec, nowUnix(ctx) * 1000)
+                return httpJson(200, detail, Json {})
+            }
+        },
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/services/:serviceId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                picked := pickServiceBody(ctx.bodyJson)
+                if picked.errMsg != "" { return jsonError(400, picked.errMsg) }
+                if picked.patch.keys().length == 0 { return jsonError(400, "No changes supplied") }
+                current := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if current.text("id") == "" { return jsonError(404, "Service not found") }
+
+                stamp := nowUnix(ctx)
+                kept := saveService(ctx, orgId, current.text("id"), current.merge(picked.patch), stamp)
+                if kept.problem != "" { return refusal(kept) }
+                saved := kept.value
+
+                markScorecardsDue(ctx.db, orgId, stamp)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "service.update", "service", saved.text("id"), Json {
+                    name: saved.text("name"),
+                    fields: jsonValue(picked.patch.keys())
+                })
+                tellOfService(ctx.services, orgId, saved, "updated", picked.patch.keys())
+
+                detail := buildServiceDetailWire(ctx.db, orgId, saved, nowUnix(ctx) * 1000)
+                return httpJson(200, detail.get("service"), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/services/:serviceId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                current := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if current.text("id") == "" { return jsonError(404, "Service not found") }
+                sid := current.text("id")
+
+                _delSvc := deleteDomainRecord(ctx.db, DOMAIN_SERVICES, orgId, sid)
+                for r in listDomainRecords(ctx.db, DOMAIN_SCORECARD_RESULTS, orgId) {
+                    if r.text("serviceId") == sid {
+                        _dr := deleteDomainRecord(ctx.db, DOMAIN_SCORECARD_RESULTS, orgId, r.text("id"))
+                    }
+                }
+                for h in listDomainRecords(ctx.db, DOMAIN_SCORECARD_HISTORY, orgId) {
+                    if h.text("serviceId") == sid {
+                        _dh := deleteDomainRecord(ctx.db, DOMAIN_SCORECARD_HISTORY, orgId, h.text("id"))
+                    }
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "service.delete", "service", sid, Json {
+                    name: current.text("name")
+                })
+                tellOfService(ctx.services, orgId, current, "deleted", [])
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/services/:serviceId/members",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                current := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if current.text("id") == "" { return jsonError(404, "Service not found") }
+                if ctx.bodyJson.kind() != "object" || !isJsonStringArray(ctx.bodyJson.get("resourceIds")) {
+                    return jsonError(400, "resourceIds must be an array of resource ids")
+                }
+                rawIds := jsonStringArray(ctx.bodyJson.get("resourceIds"))
+                sid := current.text("id")
+                stamp := nowUnix(ctx)
+                added := addMembers(ctx.db, orgId, sid, rawIds, ctx.principal.userId, isoFromMillis(currentMillis(ctx.services)))
+                if added.problem != "" { return refusal(added) }
+
+                markScorecardsDue(ctx.db, orgId, stamp)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "service.members.add", "service", sid, Json {
+                    name: current.text("name"),
+                    count: added.value,
+                    resourceIds: jsonValue(slice(rawIds, 0, 50))
+                })
+                tellOfService(ctx.services, orgId, current, "updated", ["members"])
+                detail := buildServiceDetailWire(ctx.db, orgId, current, nowUnix(ctx) * 1000)
+                return httpJson(200, detail, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/services/:serviceId/members/:resourceId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                resourceId := paramOf(ctx, "resourceId")
+                current := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if current.text("id") == "" { return jsonError(404, "Service not found") }
+
+                sid := current.text("id")
+                stamp := nowUnix(ctx)
+                changed := ctx.req.queryParam("restore") == "1"
+                    ? restoreMember(ctx.db, sid, resourceId)
+                    : removeMember(ctx.db, orgId, current, resourceId, ctx.principal.userId, currentMillis(ctx.services))
+                if changed.problem != "" { return refusal(changed) }
+
+                markScorecardsDue(ctx.db, orgId, stamp)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "service.members." + changed.value.asText(), "service", sid, Json {
+                    name: current.text("name"),
+                    resourceId
+                })
+                tellOfService(ctx.services, orgId, current, "updated", ["members"])
+                detail := buildServiceDetailWire(ctx.db, orgId, current, nowUnix(ctx) * 1000)
+                return httpJson(200, detail, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/services/:serviceId/scorecards",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                current := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if current.text("id") == "" { return jsonError(404, "Service not found") }
+                sid := current.text("id")
+                nowMs := nowUnix(ctx) * 1000
+                results := listScorecardResultsWire(ctx.db, orgId, sid)
+                history := listServiceScorecardHistoryWire(ctx.db, orgId, sid, nowMs)
+                return httpJson(200, Json {
+                    results: jsonValue(results),
+                    history
+                }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/services/:serviceId/summary",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := paramOf(ctx, "serviceId")
+                current := findServiceByIdOrSlug(ctx.db, orgId, serviceId)
+                if current.text("id") == "" { return jsonError(404, "Service not found") }
+
+                sid := current.text("id")
+                nowMs := nowUnix(ctx) * 1000
+                detail := buildServiceDetailWire(ctx.db, orgId, current, nowUnix(ctx) * 1000)
+                serviceWire := detail.get("service")
+                var presentMembers: Json[] = []
+                memberSet := dict<bool>()
+                memberNames := dict<string>()
+                for m in detail.rows("members") {
+                    if m.flag("missing") { continue }
+                    presentMembers.push(m)
+                    rid := m.text("resourceId")
+                    memberSet.put(rid, true)
+                    memberNames.put(rid, m.text("resourceName"))
+                }
+
+                spend := recentSpendRows(ctx, orgId, nowMs)
+                totals := dict<number>()
+                byProvider := dict<Json>()
+                var costed = 0
+                for m in presentMembers {
+                    rows := m.text("externalId") != "" ? spend.getOr(m.text("accountId") + " " + m.text("externalId"), []) : []
+                    if rows.length > 0 { costed = costed + 1 }
+                    for row in rows {
+                        currency := row.text("currency")
+                        totals.put(currency, totals.getOr(currency, 0) + row.num("amount"))
+                        key := m.text("pluginId") + " " + currency
+                        byProvider.put(key, Json { pluginId: m.text("pluginId"), currency, amount: byProvider.getOr(key, Json {}).num("amount") + row.num("amount") })
+                    }
+                }
+                var totalsList: Json[] = []
+                for currency in totals.keys() { totalsList.push(Json { currency, amount: totals.getOr(currency, 0) }) }
+                costSummary := Json {
+                    windowDays: SERVICE_COST_WINDOW_DAYS,
+                    available: true,
+                    totals: jsonValue(sortJsonByNumDesc(totalsList, "amount")),
+                    byProvider: jsonValue(sortJsonByNumDesc(byProvider.values(), "amount")),
+                    costedMembers: costed
+                }
+
+                // Linked SLOs
+                sloIds := jsonStringArray(serviceWire.get("sloIds"))
+                var slosOut: Json[] = []
+                for slo in listDomainRecords(ctx.db, DOMAIN_SLOS, orgId) {
+                    if !includes(sloIds, slo.text("id")) { continue }
+                    slosOut.push(Json {
+                        id: slo.text("id"),
+                        name: slo.text("name"),
+                        status: deriveSloStatus(slo),
+                        targetPercent: slo.num("targetPercent"),
+                        budgetRemaining: slo.get("budgetRemaining").present() ? slo.get("budgetRemaining") : jsonValue(null)
+                    })
+                }
+
+                // Linked runbooks
+                rbIds := jsonStringArray(serviceWire.get("runbookIds"))
+                var runbooksOut: Json[] = []
+                for rb in listDomainRecords(ctx.db, DOMAIN_RUNBOOKS, orgId) {
+                    if !includes(rbIds, rb.text("id")) { continue }
+                    runbooksOut.push(Json {
+                        id: rb.text("id"),
+                        name: rb.text("name"),
+                        enabled: rb.get("enabled").kind() == "boolean" ? rb.flag("enabled") : true
+                    })
+                }
+
+                // On-call schedule
+                var onCallOut: Json = jsonValue(null)
+                ocId := serviceWire.text("onCallScheduleId")
+                if ocId != "" {
+                    rota := onCallAt(ctx.db, orgId, ocId, nowMs)
+                    sched := rota.get("schedule")
+                    if sched.text("id") != "" {
+                        shift := sched.flag("enabled") ? rota.get("shift") : jsonValue(null)
+                        next := rota.get("next")
+                        onCallOut = Json {
+                            scheduleId: ocId,
+                            scheduleName: sched.text("name"),
+                            enabled: sched.flag("enabled"),
+                            current: shift.present() ? Json { userId: shift.get("userId"), name: shift.get("name"), email: shift.get("email"), endsAt: shift.get("endsAt") } : jsonValue(null),
+                            next: next.present() ? Json { userId: next.get("userId"), name: next.get("name"), email: next.get("email") } : jsonValue(null)
+                        }
+                    }
+                }
+
+                findingsOut := memberFindings(signalsFor(ctx.services, orgId), presentMembers, SUMMARY_DRILL_DAYS, SERVICE_POSTURE_LIMIT)
+
+                // Recent changes (last 7 days, max 25)
+                sinceMs := nowMs - SERVICE_CHANGE_WINDOW_DAYS * DAY_MS
+                var recentChanges: Json[] = []
+                var wanted: Json[] = [jsonValue(isoFromMillis(sinceMs))]
+                var marks: string[] = []
+                for rid in memberSet.keys() {
+                    if marks.length >= 2000 { break }
+                    wanted.push(jsonValue(rid))
+                    marks.push("$" + (wanted.length + 1))
+                }
+                var newest: Json[] = []
+                if marks.length > 0 {
+                    newest = listNewestRecords(ctx.db, DOMAIN_RESOURCE_CHANGES, orgId, "t.created_at >= $2 AND t.resource_id IN (" + join(marks, ", ") + ")", wanted, "created_at", SERVICE_CHANGE_LIMIT)
+                }
+                for rc in newest {
+                    rid := rc.text("resourceId")
+                    rcMs := rc.text("at") != "" ? parseIsoStrict(rc.text("at")) : (rc.num("createdAt") * 1000)
+                    var fieldsArr: string[] = []
+                    for d in rc.rows("diff") {
+                        if d.text("field") != "" { fieldsArr.push(d.text("field")) }
+                    }
+                    recentChanges.push(Json {
+                        id: rc.text("id"),
+                        resourceId: rid,
+                        resourceName: rc.text("displayName"),
+                        pluginId: rc.text("pluginId"),
+                        changeKind: rc.text("changeKind") != "" ? rc.text("changeKind") : "updated",
+                        fields: jsonValue(fieldsArr),
+                        at: isoFromMillis(rcMs)
+                    })
+                }
+
+                scorecardsOut := listScorecardResultsWire(ctx.db, orgId, sid)
+                return httpJson(200, Json {
+                    service: serviceWire,
+                    memberCount: presentMembers.length,
+                    cost: costSummary,
+                    slos: jsonValue(slosOut),
+                    runbooks: jsonValue(runbooksOut),
+                    onCall: onCallOut,
+                    findings: findingsOut,
+                    recentChanges: jsonValue(recentChanges),
+                    scorecards: jsonValue(scorecardsOut),
+                    generatedAt: isoFromMillis(nowMs)
+                }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // Scorecards (9 routes)
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/scorecards",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                ensureDefaultScorecard(ctx.services, orgId)
+                rows := sortJsonByTextAsc(listDomainRecords(ctx.db, DOMAIN_SCORECARDS, orgId), "name")
+                var wires: Json[] = []
+                for r in rows { wires.push(scorecardToWire(r)) }
+                return httpJson(200, Json { scorecards: jsonValue(wires) }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/scorecards",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                picked := readScorecard(ctx.bodyJson)
+                if picked.problem != "" { return refusal(picked) }
+
+                var emptyTiers: number[] = []
+                base := Json {
+                    name: "",
+                    description: jsonValue(null),
+                    checks: jsonValue(defaultScorecardChecks()),
+                    levels: jsonValue(defaultScorecardLevels()),
+                    applicableTiers: jsonValue(emptyTiers),
+                    alertOnLevelDrop: true,
+                    enabled: true,
+                    isDefault: false,
+                    lastEvaluatedAt: jsonValue(null)
+                }
+                given := base.merge(picked.value)
+                valErr := scorecardProblem(given)
+                if valErr != "" { return jsonError(400, valErr) }
+                merged := tidyScorecard(given)
+                for existing in listDomainRecords(ctx.db, DOMAIN_SCORECARDS, orgId) {
+                    if existing.text("name") == merged.text("name") {
+                        return jsonError(409, "A scorecard with that name already exists")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                cid := newId("sc")
+                saved := upsertDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, cid, merged.set("createdByUserId", jsonValue(ctx.principal.userId)), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create scorecard") }
+                markScorecardsDue(ctx.db, orgId, stamp)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "scorecard.create", "scorecard", cid, Json {
+                    name: saved.text("name"),
+                    checks: saved.rows("checks").length
+                })
+                return httpJson(201, scorecardToWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/scorecards/org",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                grade := orgGrade(signalsFor(ctx.services, orgId), buildScorecardOverviewWire(ctx.db, orgId))
+                trend := listOrgScorecardTrendWire(ctx.db, orgId, ORG_SCORECARD_TREND_DAYS, nowUnix(ctx) * 1000)
+                return httpJson(200, grade.set("trend", jsonValue(trend)), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/scorecards/org/history",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                daysRaw := trim(ctx.req.queryParam("days"))
+                var days = ORG_SCORECARD_TREND_DAYS
+                if daysRaw != "" {
+                    parsed := parseStrictInt(daysRaw)
+                    if parsed < 1 || parsed > ORG_SCORECARD_RETENTION_DAYS {
+                        return jsonError(400, "days must be a whole number between 1 and " + ORG_SCORECARD_RETENTION_DAYS)
+                    }
+                    days = parsed
+                }
+                nowMs := nowUnix(ctx) * 1000
+                trend := listOrgScorecardTrendWire(ctx.db, orgId, days, nowMs)
+                return httpJson(200, Json { trend: jsonValue(trend) }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/scorecards/overview",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                ensureDefaultScorecard(ctx.services, orgId)
+                matrix := buildScorecardOverviewWire(ctx.db, orgId)
+                return httpJson(200, matrix, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/scorecards/:scorecardId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                scorecardId := paramOf(ctx, "scorecardId")
+                rec := getDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, scorecardId)
+                if rec.text("id") == "" { return jsonError(404, "Scorecard not found") }
+                return httpJson(200, scorecardToWire(rec), Json {})
+            }
+        },
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/scorecards/:scorecardId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                scorecardId := paramOf(ctx, "scorecardId")
+                picked := readScorecard(ctx.bodyJson)
+                if picked.problem != "" { return refusal(picked) }
+                if picked.value.keys().length == 0 { return jsonError(400, "No changes supplied") }
+                current := getDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, scorecardId)
+                if current.text("id") == "" { return jsonError(404, "Scorecard not found") }
+
+                given := current.merge(picked.value)
+                valErr := scorecardProblem(given)
+                if valErr != "" { return jsonError(400, valErr) }
+                merged := tidyScorecard(given)
+                for other in listDomainRecords(ctx.db, DOMAIN_SCORECARDS, orgId) {
+                    if other.text("id") != scorecardId && other.text("name") == merged.text("name") {
+                        return jsonError(409, "A scorecard with that name already exists")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, scorecardId, merged, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to update scorecard") }
+                markScorecardsDue(ctx.db, orgId, stamp)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "scorecard.update", "scorecard", scorecardId, Json {
+                    name: saved.text("name"),
+                    fields: jsonValue(picked.value.keys())
+                })
+                return httpJson(200, scorecardToWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/scorecards/:scorecardId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                scorecardId := paramOf(ctx, "scorecardId")
+                current := getDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, scorecardId)
+                if current.text("id") == "" { return jsonError(404, "Scorecard not found") }
+
+                _delCard := deleteDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, scorecardId)
+                for r in listDomainRecords(ctx.db, DOMAIN_SCORECARD_RESULTS, orgId) {
+                    if r.text("scorecardId") == scorecardId {
+                        _dr := deleteDomainRecord(ctx.db, DOMAIN_SCORECARD_RESULTS, orgId, r.text("id"))
+                    }
+                }
+                for h in listDomainRecords(ctx.db, DOMAIN_SCORECARD_HISTORY, orgId) {
+                    if h.text("scorecardId") == scorecardId {
+                        _dh := deleteDomainRecord(ctx.db, DOMAIN_SCORECARD_HISTORY, orgId, h.text("id"))
+                    }
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "scorecard.delete", "scorecard", scorecardId, Json {
+                    name: current.text("name")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/scorecards/:scorecardId/evaluate",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                scorecardId := paramOf(ctx, "scorecardId")
+                card := getDomainRecord(ctx.db, DOMAIN_SCORECARDS, orgId, scorecardId)
+                if card.text("id") == "" { return jsonError(404, "Scorecard not found") }
+
+                gradeOrganization(ctx.services, orgId, scorecardId)
+                matrix := buildScorecardOverviewWire(ctx.db, orgId)
+                return httpJson(200, matrix, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // DORA (6 routes)
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dora",
+            auth: "org",
+            permission: "deployments:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                win := parseDoraWindowParams(ctx)
+                if !win.valid { return jsonError(400, win.errMsg) }
+
+                bucketRaw := trim(ctx.req.queryParam("bucket"))
+                if bucketRaw != "" && bucketRaw != "day" && bucketRaw != "week" {
+                    return jsonError(400, "bucket must be day or week")
+                }
+                span := win.toMs - win.fromMs
+                bucket := bucketRaw != "" ? bucketRaw : (span > 45 * DAY_MS ? "week" : "day")
+
+                groupBy := ctx.req.queryParam("groupBy") != "" ? ctx.req.queryParam("groupBy") : "environment"
+                asked := readDora(ctx, win, groupBy)
+                return match asked.refusal {
+                    no: HttpReply => no,
+                    _ => httpJson(200, doraReport(asked.loaded.analysis, asked.loaded.eventTimes, asked.loaded.settings, win.fromMs, win.toMs, bucket, ctx.req.queryParam("dimension"), ctx.req.queryParam("value"), groupBy), Json {}),
+                }
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dora/changes",
+            auth: "org",
+            permission: "deployments:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                win := parseDoraWindowParams(ctx)
+                if !win.valid { return jsonError(400, win.errMsg) }
+
+                asked := readDora(ctx, win, "")
+                var found: Json[] = []
+                for c in doraRows(asked.scoped.changes, win.fromMs, win.toMs) { if ctx.req.queryParam("failedOnly") != "true" || c.get("failure").present() { found.push(c) } }
+                return match asked.refusal {
+                    no: HttpReply => no,
+                    _ => httpJson(200, Json { changes: slice(found, 0, DORA_DRILL_LIMIT), truncated: found.length > DORA_DRILL_LIMIT }, Json {}),
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dora/deployments",
+            auth: "org",
+            permission: "deployments:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+
+                saved := recordSentDeploy(ctx.services, orgId, body)
+                if saved.problem != "" { return saved.status == 500 ? jsonError(500, "Delivery metrics failed") : refusal(saved) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "dora.deployment.record", "deploy_event", saved.value.text("id"), Json { externalId: body.get("externalId"), environment: body.get("environment") })
+                return httpJson(201, saved.value, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dora/restores",
+            auth: "org",
+            permission: "deployments:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                win := parseDoraWindowParams(ctx)
+                if !win.valid { return jsonError(400, win.errMsg) }
+
+                asked := readDora(ctx, win, "")
+                return match asked.refusal {
+                    no: HttpReply => no,
+                    _ => httpJson(200, Json { restores: slice(doraRows(asked.scoped.restores, win.fromMs, win.toMs), 0, DORA_DRILL_LIMIT) }, Json {}),
+                }
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dora/settings",
+            auth: "org",
+            permission: "deployments:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := doraSettings(ctx.db, orgId)
+                return settings.problem != "" ? doraFailed(settings.problem) : httpJson(200, settings.value, Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/dora/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+
+                before := doraSettings(ctx.db, orgId)
+                if before.problem != "" { return doraFailed(before.problem) }
+                current := before.value
+                var failureHours = current.num("failureWindowHours")
+                var prodEnvs = jsonStringArray(current.get("productionEnvironments"))
+                var pipePats = jsonStringArray(current.get("pipelinePatterns"))
+                var countFailed = current.flag("countFailedDeploys")
+                var includeRc = current.flag("includeResourceChanges")
+                var digestEn = current.flag("digestEnabled")
+                var changedFields: string[] = []
+
+                if body.get("failureWindowHours").exists() {
+                    hv := body.get("failureWindowHours")
+                    if hv.kind() != "number" {
+                        return jsonError(400, "failureWindowHours must be a number")
+                    }
+                    h := hv.asNum()
+                    if !finite(h) || trunc(h) != h || h < DORA_MIN_FAILURE_HOURS || h > DORA_MAX_FAILURE_HOURS {
+                        return jsonError(400, "failureWindowHours must be a whole number from 1 to 720")
+                    }
+                    failureHours = h
+                    changedFields.push("failureWindowHours")
+                }
+                if body.get("productionEnvironments").exists() {
+                    if !isJsonStringArray(body.get("productionEnvironments")) {
+                        return jsonError(400, "productionEnvironments must be a list of strings")
+                    }
+                    rawList := jsonStringArray(body.get("productionEnvironments"))
+                    if rawList.length > DORA_MAX_PATTERNS {
+                        return jsonError(400, "productionEnvironments holds at most " + DORA_MAX_PATTERNS + " patterns")
+                    }
+                    for p in rawList {
+                        if trim(p) == "" { return jsonError(400, "productionEnvironments cannot contain an empty pattern") }
+                        if len(p) > DORA_MAX_PATTERN_LEN { return jsonError(400, "productionEnvironments patterns are at most 100 characters") }
+                    }
+                    prodEnvs = normalizeDoraPatterns(rawList)
+                    if prodEnvs.length == 0 {
+                        return jsonError(400, "productionEnvironments needs at least one pattern")
+                    }
+                    changedFields.push("productionEnvironments")
+                }
+                if body.get("pipelinePatterns").exists() {
+                    if !isJsonStringArray(body.get("pipelinePatterns")) {
+                        return jsonError(400, "pipelinePatterns must be a list of strings")
+                    }
+                    rawList := jsonStringArray(body.get("pipelinePatterns"))
+                    if rawList.length > DORA_MAX_PATTERNS {
+                        return jsonError(400, "pipelinePatterns holds at most " + DORA_MAX_PATTERNS + " patterns")
+                    }
+                    for p in rawList {
+                        if trim(p) == "" { return jsonError(400, "pipelinePatterns cannot contain an empty pattern") }
+                        if len(p) > DORA_MAX_PATTERN_LEN { return jsonError(400, "pipelinePatterns patterns are at most 100 characters") }
+                    }
+                    pipePats = normalizeDoraPatterns(rawList)
+                    changedFields.push("pipelinePatterns")
+                }
+                if body.get("countFailedDeploys").exists() {
+                    if body.get("countFailedDeploys").kind() != "boolean" {
+                        return jsonError(400, "countFailedDeploys must be a boolean")
+                    }
+                    countFailed = body.flag("countFailedDeploys")
+                    changedFields.push("countFailedDeploys")
+                }
+                if body.get("includeResourceChanges").exists() {
+                    if body.get("includeResourceChanges").kind() != "boolean" {
+                        return jsonError(400, "includeResourceChanges must be a boolean")
+                    }
+                    includeRc = body.flag("includeResourceChanges")
+                    changedFields.push("includeResourceChanges")
+                }
+                if body.get("digestEnabled").exists() {
+                    if body.get("digestEnabled").kind() != "boolean" {
+                        return jsonError(400, "digestEnabled must be a boolean")
+                    }
+                    digestEn = body.flag("digestEnabled")
+                    changedFields.push("digestEnabled")
+                }
+
+                stamp := nowUnix(ctx)
+                nextRec := Json {
+                    failureWindowHours: failureHours,
+                    productionEnvironments: jsonValue(prodEnvs),
+                    pipelinePatterns: jsonValue(pipePats),
+                    countFailedDeploys: countFailed,
+                    includeResourceChanges: includeRc,
+                    digestEnabled: digestEn,
+                    updatedByUserId: ctx.principal.userId
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_DORA_SETTINGS, orgId, "settings", nextRec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to save DORA settings") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "dora.settings.update", "dora_settings", orgId, Json {
+                    fields: jsonValue(changedFields)
+                })
+                return httpJson(200, doraSettings(ctx.db, orgId).value, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // Wallboard (1 route)
+        // --------------------------------------------------------------------
+        wallboardRoute(),
+
+        // --------------------------------------------------------------------
+        // Operations Calendar (4 routes)
+        // --------------------------------------------------------------------
+        // --------------------------------------------------------------------
+        // Live Updates (1 route)
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/live/tickets",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+                topic := trim(body.text("topic"))
+                meta := lookupLiveTopic(topic)
+                if !meta.found {
+                    return jsonError(400, "Unknown topic: " + topic)
+                }
+                if !hasPermission(ctx.principal, meta.permission) {
+                    return jsonError(403, "Insufficient permissions")
+                }
+
+                accountId := trim(body.text("accountId"))
+                resourceId := trim(body.text("resourceId"))
+                workflowId := trim(body.text("workflowId"))
+
+                var missing: string[] = []
+                if meta.needsAccountId && accountId == "" { missing.push("accountId") }
+                if meta.needsResourceId && resourceId == "" { missing.push("resourceId") }
+                if missing.length > 0 {
+                    return jsonError(400, topic + " needs " + join(missing, " and "))
+                }
+
+                // Polling watches nothing, so there is nothing to check.
+                if !realtimeOn() { return httpJson(200, Json { driver: "poll" }, Json { "cache-control": "no-store" }) }
+
+                if meta.needsAccountId && !accountBelongsToOrg(ctx.db, orgId, accountId) {
+                    return jsonError(404, "Not found")
+                }
+                if meta.needsResourceId && !resourceBelongsToOrg(ctx.db, orgId, resourceId) {
+                    return jsonError(404, "Not found")
+                }
+
+                return liveTicketReply(ctx.services, liveSignal(topic, orgId, accountId, resourceId, workflowId))
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // WebSocket Token (1 route)
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ws-token",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                token := mintLiveToken(ctx.services, paramOf(ctx, "orgId"), ctx.principal)
+                if token == "" { return jsonError(500, "Failed to create a token") }
+                return httpJson(200, Json { token }, Json { "cache-control": "no-store" })
+            }
+        }
+    ]
+    return Domain { name: "wave4_catalog_sre", routes }
+}

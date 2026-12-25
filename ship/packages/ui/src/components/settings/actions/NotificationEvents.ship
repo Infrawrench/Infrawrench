@@ -1,0 +1,118 @@
+import { readJson } from "std/json"
+import { endsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { notificationRequest } from "@infrawrench/ship-ui-core/settings-api"
+import { Workspace } from "../../../state/Workspace"
+import { textOr } from "../../records"
+import { deliveriesPath, subscriptionPath } from "../notifications/eventModel"
+import { SettingsRequest } from "./Request"
+
+// The visible list is the authority for record actions. In particular a
+// delivery can only be retried from its own subscription's expanded log.
+export func currentEventTarget(data: Json, method: string, path: string) bool {
+    if path == "/event-subscriptions" { return method == "POST" }
+    if endsWith(path,"/redeliver") {
+        for delivery in data.get("history").rows("deliveries") {
+            if delivery.text("id") != "" && path == "/event-subscriptions/deliveries/" + encodeUrlComponent(delivery.text("id")) + "/redeliver" { return true }
+        }
+        return false
+    }
+    for row in data.get("/event-subscriptions").rows("subscriptions") {
+        id := row.text("id")
+        if id == "" { continue }
+        base := subscriptionPath(id)
+        if path == base || path == deliveriesPath(id) || path == base + "/test" { return true }
+        if path == base + "/reroll-secret" && row.get("destination").text("kind") == "webhook" { return true }
+    }
+    return false
+}
+
+export func sentEvent(job: SettingsRequest, response: string) string {
+    var result = readJson(response)
+    if result.text("error") != "" || !result.present() || job.method == "GET" { return response }
+    var id = ""
+    if endsWith(job.path,"/redeliver") || endsWith(job.path,"/test") {
+        id = job.notice
+    } else {
+        fresh := readJson(notificationRequest(job.orgId,job.token,"GET","/event-subscriptions",""))
+        result = result.set("list",fresh)
+        if job.path == "/event-subscriptions" { id = result.get("subscription").text("id") }
+    }
+    if id != "" {
+        history := readJson(notificationRequest(job.orgId,job.token,"GET",deliveriesPath(id),""))
+        result = result.set("history",history).set("owner",id)
+    }
+    return result.encode()
+}
+
+func eventTest(delivery: Json, id: string) Json {
+    if delivery.text("state") == "succeeded" {
+        code := delivery.text("responseStatus")
+        return Json { owner: id, notice: code == "" ? "Test delivered." : "Test delivered (HTTP " + code + ")." }
+    }
+    if delivery.text("state") == "pending" { return Json { owner: id, notice: "Test queued; it goes out within a minute." } }
+    return Json { owner: id, "error": textOr(delivery.text("error"),"Test failed") }
+}
+
+export func finishEvent(app: Workspace, job: SettingsRequest, data: Json, result: Json) {
+    var next = data
+    view := "Event subscriptions"
+    draft := app.settings.notificationDrafts.get(view)
+    if draft.text("collapsed") != "" { app.settings.notificationDrafts = app.settings.notificationDrafts.set(view,draft.dropKey("collapsed")) }
+    if job.method == "GET" {
+        next = next.set("history",result).set("owner",job.notice)
+    } else {
+        if result.get("history").present() { next = next.set("history",result.get("history")).set("owner",result.text("owner")) }
+        if endsWith(job.path,"/test") {
+            app.settings.notificationFeedback = eventTest(result.get("delivery"),job.notice)
+        } else if endsWith(job.path,"/redeliver") {
+            app.settings.notificationFeedback = Json { owner: job.notice, notice: "Queued. It goes out within a minute." }
+        } else {
+            list := result.get("list")
+            if list.get("subscriptions").kind() == "array" {
+                next = next.set("/event-subscriptions",list)
+            } else {
+                app.settings.notificationFeedback = Json { "error": textOr(list.text("error"),"Failed to load subscriptions") }
+            }
+            if job.method == "DELETE" && data.text("owner") == job.notice { next = next.dropKey("owner").dropKey("history") }
+            if result.text("secret") != "" { next = next.set("secret",result.text("secret")) }
+            app.settings.notificationDrafts = app.settings.notificationDrafts.set("Event subscriptions",Json {})
+        }
+    }
+    app.settings.rawJson = next.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { eventOperation } from "../notifications/eventModel"
+    import { notificationAllowed } from "../notifications/model"
+
+    [test]
+    func event_reads_and_writes_are_restricted_to_encoded_ids_in_the_visible_subscription_or_delivery_list() {
+        model := Json {
+            "/event-subscriptions": Json {
+                subscriptions: [
+                    Json { id: "sub/one", destination: Json { kind: "webhook" } },
+                    Json { id: "pub", destination: Json { kind: "publish" } }
+                ]
+            },
+            history: Json { deliveries: [Json { id: "d/one" }] }
+        }
+        delivery := deliveriesPath("sub/one")
+        assertEq(delivery, "/event-subscriptions/deliveries?subscriptionId=sub%2Fone&limit=50")
+        assertEq(eventOperation("GET", delivery), true)
+        assertEq(eventOperation("GET", delivery + "&other=true"), false)
+        assertEq(eventOperation("POST", "/event-subscriptions/../test"), false)
+        assertEq(eventOperation("GET", "/event-subscriptions/deliveries?subscriptionId=&limit=50"), false)
+
+        assertEq(currentEventTarget(model, "GET", delivery), true)
+        assertEq(currentEventTarget(model, "POST", "/event-subscriptions/pub/reroll-secret"), false)
+        assertEq(currentEventTarget(model, "POST", "/event-subscriptions/sub%2Fone/reroll-secret"), true)
+        assertEq(currentEventTarget(model, "POST", "/event-subscriptions/deliveries/d%2Fone/redeliver"), true)
+        assertEq(currentEventTarget(model, "POST", "/event-subscriptions/deliveries/stale/redeliver"), false)
+
+        var noGrants: string[] = []
+        assertEq(notificationAllowed(noGrants, "Event subscriptions", "GET", delivery), false)
+    }
+}

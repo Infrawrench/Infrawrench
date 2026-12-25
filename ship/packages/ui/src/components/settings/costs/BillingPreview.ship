@@ -1,0 +1,66 @@
+import { substring } from "std/str"
+import { now } from "std/time"
+import { readJson } from "std/json"
+import { systemLocale } from "std/intl"
+import { uuid } from "std/crypto"
+import { previousPeriod } from "../../dates"
+import { orgRequest } from "../../organization"
+import { invoiceButton } from "../../invoices/model"
+import { pricingPreview } from "../../invoices/amounts"
+import { Results } from "../../invoices/Preview"
+import { compactInput } from "./controls"
+import { pricingRequest } from "./billing"
+
+export func BillingPreview(org: string, token: string, instance: string, input: Json, customers: Json[], kind: string) {
+    var owner = ""
+    var month = ""
+    var customer = ""
+    var sample = ""
+    var pending = ""
+    var failure = ""
+    var quote = ""
+    if owner != instance {
+        owner = instance
+        month = substring(previousPeriod(now(),1).text("from"),0,7)
+        customer = ""
+        sample = ""
+    }
+    request := pricingRequest(input,month,customer)
+    if sample != request.encode() {
+        sample = request.encode()
+        quote = ""; failure = ""; pending = ""
+    }
+    preview := () => {
+        if pending != "" || request.text("error") != "" { return }
+        ticket := uuid()
+        pending = ticket
+        failure = ""; quote = ""
+        spawn (() => {
+            response := readJson(orgRequest(org,token,"POST","/billing-rules/preview",request.get("body").encode()))
+            if pending != ticket || owner != instance { return }
+            pending = ""
+            failure = response.text("error")
+            if failure == "" { quote = pricingPreview(response,systemLocale()).encode() }
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-2 rounded-lg border border-border p-3">
+            <span class="text-xs font-medium text-on-surface">Preview against real spend</span>
+            <div class="flex flex-wrap items-center gap-2">
+                <input ariaLabel="Preview month" type="month" class={compactInput() + " w-[169px]"} value={month} onInput={(v) => { month = v }} />
+                {customers.length > 0 ? (
+                    <select ariaLabel="Preview customer" class={compactInput() + " w-48"} value={customer} onChange={(v) => { customer = v }}>
+                        <option value="">Whole organisation</option>
+                        {customers.map((row) => <option value={row.text("id")}>{row.text("name")}</option>)}
+                    </select>
+                ) : null}
+                <button class={invoiceButton()} disabled={pending != "" || request.text("error") != ""} onClick={preview}>{pending != "" ? "Pricing…" : "Preview"}</button>
+            </div>
+            {kind == "fixed" || kind == "reallocation" ? (
+                <p class="text-xs text-on-surface-muted whitespace-normal">Reallocation and fixed-amount rules do not change line prices, so the preview shows the other rules only.</p>
+            ) : null}
+            {failure != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{failure}</span> : null}
+            {quote != "" ? <Results data={quote} /> : null}
+        </div>
+    )
+}

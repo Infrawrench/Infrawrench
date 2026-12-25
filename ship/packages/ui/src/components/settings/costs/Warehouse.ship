@@ -1,0 +1,125 @@
+import { readJson } from "std/json"
+import { map, includes } from "std/collections"
+import { toLower } from "std/str"
+import { copyText } from "std/app"
+import { sleep } from "std/time"
+import { orgRequest } from "../../organization"
+import { strings, textOr } from "../../records"
+import { inputStyle, labelStyle, secondary } from "../styles"
+import { warehouseLookup, warehouseTarget } from "./exportModel"
+
+func TargetField(org: string, token: string, instance: string, account: string, field: Json, target: Json, change: (value: string) => void) {
+    var request = ""
+    var response = Json {}
+    var loading = false
+    body := warehouseLookup(account,field,target)
+    key := instance + "/" + field.text("key") + "/" + body.encode()
+    ready := body.get("field").present()
+    if request != key {
+        request = key
+        response = Json {}
+        loading = ready
+        if ready {
+            spawn (() => {
+                data := readJson(orgRequest(org,token,"POST","/cost-exports/warehouse-options",body.encode()))
+                if request != key { return }
+                response = data
+                loading = false
+            })()
+        }
+    }
+    label := field.text("label")
+    value := target.text(field.text("key"))
+    options := response.rows("options")
+    ids := map(options,(opt: Json) => opt.text("id"))
+    return (
+        <div class="flex flex-col min-w-0">
+            <span class={labelStyle()}>{label}</span>
+            {response.get("options").kind() == "array" && !field.flag("allowCustom") ? (
+                <select class={inputStyle()} ariaLabel={label} value={value} onChange={change}>
+                    <option value="">{textOr(field.text("emptyLabel"),"Choose " + toLower(label) + "…")}</option>
+                    {value != "" && !includes(ids,value) ? <option value={value}>{value}</option> : null}
+                    {options.map((opt) => (
+                        <option value={opt.text("id")}>{opt.text("label") + (opt.text("description") == "" ? "" : " (" + opt.text("description") + ")")}</option>
+                    ))}
+                </select>
+            ) : (
+                <input class={inputStyle()} ariaLabel={label} value={value} suggestions={ids} disabled={!ready}
+                    placeholder={ready ? field.text("placeholder") : "Choose the fields above first"} onInput={change} />
+            )}
+            {loading ? <span class="mt-1 text-xs text-on-surface-faint">Loading…</span> : null}
+            {response.text("error") != "" ? (
+                <span class="mt-1 text-xs text-warning whitespace-normal">{"Could not list options (" + response.text("error") + "). Type the name instead."}</span>
+            ) : field.text("description") != "" ? <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{field.text("description")}</span> : null}
+        </div>
+    )
+}
+
+func WarehouseSetup(org: string, token: string, instance: string, account: string, target: Json) {
+    var request = ""
+    var response = Json {}
+    var loading = false
+    var copied = false
+    body := Json { accountId: account, target }.encode()
+    key := instance + "/" + body
+    if request != key { request = key; response = Json {}; loading = false; copied = false }
+    sql := response.text("sql")
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex items-center gap-2">
+                <button class={secondary()} disabled={loading} onClick={() => {
+                    loading = true
+                    spawn (() => {
+                        result := readJson(orgRequest(org,token,"POST","/cost-exports/warehouse-setup",body))
+                        if key != request { return }
+                        response = result
+                        loading = false
+                    })()
+                }}>{loading ? "Loading…" : sql == "" ? "Show least-privilege setup" : "Refresh setup statements"}</button>
+                {sql != "" ? (
+                    <button class={secondary()} onClick={() => {
+                        copied = copyText(sql)
+                        spawn (() => { sleep(1500); if request == key { copied = false } })()
+                    }}>{copied ? "Copied" : "Copy"}</button>
+                ) : null}
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">The connected account loads rows with its own credentials. Run these minimal grants once as an administrator.</p>
+            {response.text("error") != "" ? <span class="text-xs text-danger whitespace-normal">{response.text("error")}</span> : null}
+            {sql != "" ? <textarea ariaLabel="Setup statements" readOnly value={sql} class="h-28 font-mono text-xs bg-surface-overlay rounded-lg p-3" /> : null}
+            {strings(response.rows("notes")).map((note) => <span class="text-xs text-on-surface-muted whitespace-normal">{"• " + note}</span>)}
+        </div>
+    )
+}
+
+export func Warehouse(org: string, token: string, instance: string, sink: Json, destination: Json, change: (next: Json) => void) {
+    if !sink.present() { return <p class="text-xs text-on-surface-muted">Loading…</p> }
+    if sink.rows("accounts").length == 0 {
+        return <p class="text-xs text-warning whitespace-normal">{"No " + sink.text("displayName") + " account is connected yet. Add one under Accounts, then come back to pick its table."}</p>
+    }
+    account := destination.text("accountId")
+    fields := sink.rows("targetFields")
+    target := destination.get("target")
+    return (
+        <div class="flex flex-col gap-3">
+            {sink.text("description") != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{sink.text("description")}</p> : null}
+            <div class="flex flex-col">
+                <span class={labelStyle()}>Account</span>
+                <select ariaLabel="Account" value={account} class={inputStyle()} onChange={(v: string) => { change(destination.set("accountId",v).set("target",Json {})) }}>
+                    <option value="">Choose an account…</option>
+                    {sink.rows("accounts").map((item) => <option value={item.text("id")}>{item.text("name")}</option>)}
+                </select>
+            </div>
+            {account != "" ? (
+                <div class="flex flex-col gap-3">
+                    <div class="grid grid-cols-2 gap-3">
+                        {fields.map((field) => (
+                            <TargetField org={org} token={token} instance={instance} account={account} field={field} target={target}
+                                change={(v: string) => { change(destination.set("target",warehouseTarget(fields,target,field.text("key"),v))) }} />
+                        ))}
+                    </div>
+                    <WarehouseSetup org={org} token={token} instance={instance} account={account} target={target} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

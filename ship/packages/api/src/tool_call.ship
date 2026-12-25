@@ -1,0 +1,68 @@
+import { jsonValue, readJson } from "std/json"
+import { substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { currentMillis, hasPermission } from "./auth"
+import { Principal, RouteContext } from "./types"
+
+// What the assistant and MCP clients can do. Every tool goes through the app's
+// own routes or the same code, so it can do nothing its caller could not.
+
+export struct Caller {
+    ctx: RouteContext
+    // Its `orgId` is the organization the call acts in.
+    who: Principal
+    // "chat", "api" or "mcp"
+    source: string
+    conversationId: string
+    messageId: string
+}
+
+export struct ToolAnswer {
+    text: string
+    failed: bool
+    images: Json[]
+}
+
+export func said(text: string) ToolAnswer {
+    var images: Json[] = []
+    return ToolAnswer { text, failed: false, images }
+}
+
+export func gave(value: Json) ToolAnswer { return said(value.pretty()) }
+
+export func wrong(text: string) ToolAnswer {
+    var images: Json[] = []
+    return ToolAnswer { text, failed: true, images }
+}
+
+export type ToolHandler = async (call: Caller, tool: Json, input: Json) => ToolAnswer
+
+export struct Sent {
+    status: number
+    body: Json
+    text: string
+}
+
+// A caller limited to some providers was checked against this call already, so
+// the route sees the plain permission for this one request.
+func allowedFor(who: Principal, permission: string) Principal {
+    if permission == "" || hasPermission(who, permission) { return who }
+    var permissions: string[] = [permission]
+    for entry in who.permissions { permissions.push(entry) }
+    return Principal {
+        authenticated: who.authenticated, kind: who.kind, userId: who.userId, email: who.email, sessionId: who.sessionId, orgId: who.orgId, role: who.role,
+        permissions, apiKeyId: who.apiKeyId, agentId: who.agentId, scopes: who.scopes, refreshedSessionCookie: ""
+    }
+}
+
+export func ask(call: Caller, tool: Json, method: string, path: string, body: Json) Sent {
+    if call.ctx.act == null { return Sent { status: 503, body: Json {}, text: "This cannot be done on this server." } }
+    act := call.ctx.act
+    reply := act(allowedFor(call.who, tool.text("permission")), method, "/api/org/" + call.who.orgId + path, body)
+    text := reply.bodyText()
+    return Sent { status: reply.status(), body: readJson(text), text }
+}
+
+export func dayAgo(call: Caller, days: number) string {
+    return substring(isoFromMillis(currentMillis(call.ctx.services) - days * 86400000), 0, 10)
+}

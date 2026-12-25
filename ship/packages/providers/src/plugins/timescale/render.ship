@@ -1,0 +1,745 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, startsWith, toLower, toUpper } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import { formatBytes, joinSubtitle } from "@infrawrench/ship-plugin-base"
+import {
+    regions, sizeOptions, sizeLabel,
+    tProject, tService, tReplica, tVpc, tPeering, tExporter, tAllowList, tBackup
+} from "./catalog"
+
+export func enrichVpcsKey() string { return "__vpcs" }
+export func enrichExportersKey() string { return "__exporters" }
+export func enrichAllowListsKey() string { return "__allowLists" }
+export func enrichBackupRegionsKey() string { return "__backupRegions" }
+export func enrichPeeringsKey() string { return "__peerings" }
+export func consoleUrl() string { return "https://console.cloud.tigerdata.com" }
+
+func readEnriched(resource: Json, key: string) Json {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+func fStr(resource: Json, key: string) string {
+    return resource.get("fields").text(key)
+}
+
+func fNum(resource: Json, key: string) Json {
+    val := resource.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        n := parseNumber(val.asText())
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+func fBool(resource: Json, key: string) Json {
+    val := resource.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    if val.kind() == "string" && val.asText() != "" {
+        return jsonValue(val.asText() == "true")
+    }
+    return jsonValue(null)
+}
+
+export func statusOf(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if s == "ready" || s == "active" { return "healthy" }
+    if testPattern("queued|configuring|resuming|creating|resizing|upgrading|optimizing|pending|initiat|provision", "", s) {
+        return "provisioning"
+    }
+    if testPattern("error|failed|unstable", "", s) { return "error" }
+    if testPattern("paused|pausing|deleting|deleted", "", s) { return "degraded" }
+    return "info"
+}
+
+func kvEntry(label: string, val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    return Json { key: label, value: text }
+}
+
+func kvNode(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.kind() == "object" { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, act: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func promptNode(label: string, command: string, opts: Json) Json {
+    title := opts.text("title") != "" ? opts.text("title") : label
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields: opts.get("fields")
+    }
+    blockedReason := opts.text("blockedReason")
+    if blockedReason != "" {
+        act = act.set("description", jsonValue(blockedReason))
+        act = act.set("descriptionVariant", jsonValue("error"))
+        act = act.set("blocked", jsonValue(true))
+    } else if opts.text("description") != "" {
+        act = act.set("description", jsonValue(opts.text("description")))
+    }
+    if opts.text("submitLabel") != "" {
+        act = act.set("submitLabel", jsonValue(opts.text("submitLabel")))
+    }
+    if opts.flag("danger") {
+        act = act.set("danger", jsonValue(true))
+    }
+    return actionNode(label, act, opts.flag("danger") ? "danger" : "")
+}
+
+func computeLabel(resource: Json) string {
+    raw := fStr(resource, "computeSize")
+    m := findMatches("^(\\d+)/(\\d+)$", "", raw).list()
+    if m.length > 0 && m[0].list().length >= 3 {
+        return sizeLabel(parseNumber(m[0].list()[1].asText()), parseNumber(m[0].list()[2].asText()))
+    }
+    return fStr(resource, "cpuMillis") != "" ? "" : "Shared"
+}
+
+func regionLabel(id: string) string {
+    for r in regions() {
+        if r.text("id") == id {
+            return r.text("id") + " (" + r.text("location") + ")"
+        }
+    }
+    return id
+}
+
+func serviceActions(resource: Json) Json[] {
+    status := toUpper(fStr(resource, "status"))
+    region := fStr(resource, "region")
+    var headerActions: Json[] = [
+        actionNode("Refresh", Json { "type": "refresh-resource" }, "")
+    ]
+    if status == "PAUSED" || status == "PAUSING" {
+        headerActions.push(actionNode("Resume", Json {
+            "type": "plugin-action",
+            actionId: "resume",
+            successMessage: "Resume requested."
+        }, ""))
+    } else {
+        headerActions.push(actionNode("Pause", Json {
+            "type": "plugin-action",
+            actionId: "pause",
+            confirmMessage: "Pause this service? It stops accepting connections and compute billing stops until you resume it. Storage is still billed.",
+            successMessage: "Pause requested."
+        }, ""))
+    }
+    headerActions.push(promptNode("Set password", "set-password", Json {
+        title: "Set the tsdbadmin password",
+        description: "Sets a new password for tsdbadmin and keeps it for the PostgreSQL tab and the connection string outputs. Leave blank to generate one. Clients using the old password stop connecting.",
+        fields: [
+            Json {
+                key: "password",
+                label: "New password (optional)",
+                kind: "password",
+                required: false,
+                placeholder: "Leave blank to generate one"
+            }
+        ],
+        submitLabel: "Set password"
+    }))
+
+    var forkSizeOpts: Json[] = [Json { id: "", label: "Same as this service" }]
+    for opt in sizeOptions() { forkSizeOpts.push(opt) }
+
+    headerActions.push(promptNode("Fork", "fork", Json {
+        title: "Fork this service",
+        description: "Creates an independent copy of this service from a snapshot. Region, type and storage are inherited; the fork starts without HA replicas.",
+        fields: [
+            Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: false,
+                placeholder: "Defaults to standard-fork-<name>"
+            },
+            Json {
+                key: "strategy",
+                label: "Data as of",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "NOW", label: "Now (takes a fresh snapshot)" },
+                    Json { id: "LAST_SNAPSHOT", label: "Last snapshot (fastest)" },
+                    Json { id: "PITR", label: "A point in time (recovery fork)" }
+                ],
+                defaultValue: "NOW"
+            },
+            Json {
+                key: "targetTime",
+                label: "Point in time (UTC)",
+                kind: "datetime",
+                required: true,
+                showWhen: Json { fieldKey: "strategy", fieldValue: "PITR" }
+            },
+            Json {
+                key: "computeSize",
+                label: "Compute",
+                kind: "select",
+                required: false,
+                options: forkSizeOpts,
+                defaultValue: ""
+            },
+            Json {
+                key: "environment",
+                label: "Environment",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "DEV", label: "Development" },
+                    Json { id: "PROD", label: "Production" }
+                ],
+                defaultValue: "DEV"
+            }
+        ],
+        submitLabel: "Fork"
+    }))
+
+    vpcsVal := readEnriched(resource, enrichVpcsKey())
+    vpcId := fStr(resource, "vpcId")
+    if vpcId != "" {
+        headerActions.push(actionNode("Detach from VPC", Json {
+            "type": "plugin-action",
+            actionId: "detach-vpc",
+            confirmMessage: "Detach this service from its VPC? Clients that reach it over VPC peering lose access.",
+            successMessage: "Detach requested."
+        }, ""))
+    } else if !startsWith(region, "az-") {
+        var vpcOpts: Json[] = []
+        if vpcsVal.kind() == "array" {
+            for v in vpcsVal.list() {
+                vReg := v.text("region")
+                if vReg == "" || vReg == region {
+                    vpcOpts.push(Json { id: v.text("id"), label: v.text("label") })
+                }
+            }
+        }
+        var attachVpcOpts = Json {
+            description: "Moves the service into a Tiger Cloud VPC so peered AWS VPCs can reach it privately. Only VPCs in the service's region are listed.",
+            fields: [
+                Json {
+                    key: "vpcId",
+                    label: "VPC",
+                    kind: "select",
+                    required: true,
+                    options: vpcOpts
+                }
+            ],
+            submitLabel: "Attach"
+        }
+        if vpcOpts.length == 0 {
+            attachVpcOpts = attachVpcOpts.set("blockedReason", jsonValue("There is no Tiger Cloud VPC in " + (region != "" ? region : "this region") + " yet. Create one under the project first."))
+        }
+        headerActions.push(promptNode("Attach to VPC", "attach-vpc", attachVpcOpts))
+    }
+
+    exportersVal := readEnriched(resource, enrichExportersKey())
+    if exportersVal.kind() == "array" {
+        exporters := exportersVal.list()
+        var attached: string[] = []
+        mExp := fStr(resource, "metricExporterId")
+        lExp := fStr(resource, "logExporterId")
+        if mExp != "" { attached.push(mExp) }
+        if lExp != "" { attached.push(lExp) }
+
+        var attachableOpts: Json[] = []
+        for e in exporters {
+            eReg := e.text("region")
+            eid := e.text("id")
+            if (eReg == "" || eReg == region) && !includes(attached, eid) {
+                var opt = Json { id: eid, label: e.text("label") }
+                if e.text("type") != "" { opt = opt.set("description", jsonValue(e.text("type"))) }
+                attachableOpts.push(opt)
+            }
+        }
+        var attachExpOpts = Json {
+            description: "Starts sending this service's metrics or logs to an exporter. A service sends to one metric exporter and one log exporter at a time. The first log exporter restarts the service once.",
+            fields: [
+                Json {
+                    key: "exporterId",
+                    label: "Exporter",
+                    kind: "select",
+                    required: true,
+                    options: attachableOpts
+                }
+            ],
+            submitLabel: "Attach"
+        }
+        if attachableOpts.length == 0 {
+            attachExpOpts = attachExpOpts.set("blockedReason", jsonValue("No unattached exporter in this service's region. Create one under the project first."))
+        }
+        headerActions.push(promptNode("Attach exporter", "attach-exporter", attachExpOpts))
+
+        if attached.length > 0 {
+            var detachOpts: Json[] = []
+            for aid in attached {
+                var lbl = aid
+                for e in exporters {
+                    if e.text("id") == aid {
+                        lbl = e.text("label")
+                        break
+                    }
+                }
+                detachOpts.push(Json { id: aid, label: lbl })
+            }
+            headerActions.push(promptNode("Detach exporter", "detach-exporter", Json {
+                description: "Stops sending data to the exporter. The exporter itself is kept.",
+                fields: [
+                    Json {
+                        key: "exporterId",
+                        label: "Exporter",
+                        kind: "select",
+                        required: true,
+                        options: detachOpts
+                    }
+                ],
+                submitLabel: "Detach"
+            }))
+        }
+    }
+
+    allowListsVal := readEnriched(resource, enrichAllowListsKey())
+    if allowListsVal.kind() == "array" {
+        var alOpts: Json[] = [Json { id: "", label: "None (any address)" }]
+        for a in allowListsVal.list() {
+            alOpts.push(Json { id: a.text("id"), label: a.text("label") })
+        }
+        headerActions.push(promptNode("IP allow list", "set-allow-list", Json {
+            description: "Restricts which public IP ranges can connect. A service has at most one IP allow list; picking one replaces whichever is attached, and picking none removes the restriction. The API does not report which list is attached, so the current one is not preselected.",
+            fields: [
+                Json {
+                    key: "allowListId",
+                    label: "IP allow list",
+                    kind: "select",
+                    required: false,
+                    options: alOpts,
+                    defaultValue: ""
+                }
+            ],
+            submitLabel: "Save"
+        }))
+    }
+
+    backupRegsVal := readEnriched(resource, enrichBackupRegionsKey())
+    if backupRegsVal.kind() == "array" {
+        var curRegs: string[] = []
+        for r in backupRegsVal.list() { curRegs.push(r.asText()) }
+        var addOpts: Json[] = [Json { id: "", label: "No change" }]
+        for r in regions() {
+            rid := r.text("id")
+            if rid != region && !includes(curRegs, rid) {
+                addOpts.push(Json { id: rid, label: regionLabel(rid) })
+            }
+        }
+        var remOpts: Json[] = [Json { id: "", label: "No change" }]
+        for rid in curRegs {
+            remOpts.push(Json { id: rid, label: regionLabel(rid) })
+        }
+        headerActions.push(promptNode("Cross-region backups", "backup-regions", Json {
+            description: "Copies this service's backups to other regions. Removing a region deletes the copies stored there.",
+            fields: [
+                Json {
+                    key: "add",
+                    label: "Start copying to",
+                    kind: "select",
+                    required: false,
+                    options: addOpts,
+                    defaultValue: ""
+                },
+                Json {
+                    key: "remove",
+                    label: "Stop copying to",
+                    kind: "select",
+                    required: false,
+                    options: remOpts,
+                    defaultValue: ""
+                }
+            ],
+            submitLabel: "Apply"
+        }))
+    }
+
+    dtVal := fBool(resource, "dataTiering")
+    if dtVal.kind() == "boolean" && !dtVal.asBool() {
+        headerActions.push(actionNode("Enable tiered storage", Json {
+            "type": "plugin-action",
+            actionId: "enable-tiering",
+            confirmMessage: "Turn on tiered storage? Tiering policies can then move older chunks to low-cost object storage, where they stay queryable but read-only. Turning it off later needs Tiger Data support.",
+            successMessage: "Tiered storage enabled."
+        }, ""))
+    }
+    headerActions.push(actionNode("Open Tiger Console", Json { "type": "open-url", url: consoleUrl() }, ""))
+    return headerActions
+}
+
+func renderService(resource: Json) Json {
+    ha := fStr(resource, "haReplicas")
+    syncVal := fStr(resource, "syncReplicas")
+    haLabel := ha == "0" ? "None" : (ha == "1" ? "1 replica (high availability)" : (ha == "2" ? "2 replicas" + (syncVal == "1" ? ", 1 synchronous" : "") : ha))
+    storage := fNum(resource, "storageUsedMb")
+    memUsed := fNum(resource, "memoryUsedMb")
+    cpuUsed := fNum(resource, "cpuUsedMillis")
+    retDays := fNum(resource, "backupRetentionDays")
+    poolerHost := fStr(resource, "poolerHost")
+    poolerEnabled := fBool(resource, "poolerEnabled")
+    poolerText := poolerHost != "" ? poolerHost + ":" + fStr(resource, "poolerPort") : (poolerEnabled.kind() == "boolean" && !poolerEnabled.asBool() ? "Off" : "")
+
+    var sections: Json[] = [
+        sectionNode("Service", [
+            kvNode([
+                kvEntry("Service ID", jsonValue(fStr(resource, "serviceId"))),
+                kvEntry("Type", jsonValue(fStr(resource, "serviceType"))),
+                kvEntry("Status", jsonValue(fStr(resource, "status"))),
+                kvEntry("Region", jsonValue(regionLabel(fStr(resource, "region")))),
+                kvEntry("Environment", jsonValue(fStr(resource, "environment"))),
+                kvEntry("Created", jsonValue(fStr(resource, "createdAt"))),
+                kvEntry("Forked from", jsonValue(fStr(resource, "forkedFrom")))
+            ])
+        ]),
+        sectionNode("Compute and storage", [
+            kvNode([
+                kvEntry("Compute", jsonValue(computeLabel(resource))),
+                kvEntry("HA replicas", jsonValue(haLabel)),
+                kvEntry("Read replica sets", fNum(resource, "readReplicaSets")),
+                kvEntry("CPU in use", cpuUsed.kind() == "number" ? jsonValue("" + cpuUsed.asNum() + " millicores") : jsonValue(null)),
+                kvEntry("Memory in use", memUsed.kind() == "number" ? jsonValue(formatBytes(memUsed.asNum() * 1048576)) : jsonValue(null)),
+                kvEntry("Storage used", storage.kind() == "number" ? jsonValue(formatBytes(storage.asNum() * 1048576)) : jsonValue(null)),
+                kvEntry("Tiered storage", fBool(resource, "dataTiering")),
+                kvEntry("Backup retention", retDays.kind() == "number" ? jsonValue("" + retDays.asNum() + " days") : jsonValue(null))
+            ])
+        ]),
+        sectionNode("Connectivity", [
+            kvNode([
+                kvEntry("Host", jsonValue(fStr(resource, "host"))),
+                kvEntry("Port", fNum(resource, "port")),
+                kvEntry("Database", jsonValue("tsdb")),
+                kvEntry("User", jsonValue("tsdbadmin")),
+                kvEntry("Connection pooler", jsonValue(poolerText)),
+                kvEntry("VPC", jsonValue(fStr(resource, "vpcId"))),
+                kvEntry("VPC host", jsonValue(fStr(resource, "vpcHost"))),
+                kvEntry("Metric exporter", jsonValue(fStr(resource, "metricExporterId"))),
+                kvEntry("Log exporter", jsonValue(fStr(resource, "logExporterId")))
+            ])
+        ])
+    ]
+    if fStr(resource, "environment") == "PROD" && ha == "0" {
+        sections.push(sectionNode("Availability", [
+            Json {
+                kind: "text",
+                variant: "body",
+                content: "This production service has no HA replica, so maintenance restarts and node failures take it offline. Edit the service and set HA replicas to 1 to make those a switchover of a few seconds."
+            }
+        ]))
+    }
+    svcLabel := fStr(resource, "serviceType") == "TIMESCALEDB" ? "TimescaleDB service" : "PostgreSQL service"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([svcLabel, fStr(resource, "region")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(fStr(resource, "status")),
+            label: fStr(resource, "status")
+        },
+        sections,
+        headerActions: serviceActions(resource),
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderReplica(resource: Json) Json {
+    poolerHost := fStr(resource, "poolerHost")
+    poolerEnabled := fBool(resource, "poolerEnabled")
+    poolerText := poolerHost != "" ? poolerHost : (poolerEnabled.kind() == "boolean" && !poolerEnabled.asBool() ? "Off" : "")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Read replica set", fStr(resource, "region")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(fStr(resource, "status")),
+            label: fStr(resource, "status")
+        },
+        sections: [
+            sectionNode("Read replica set", [
+                kvNode([
+                    kvEntry("Primary service", jsonValue(fStr(resource, "serviceId"))),
+                    kvEntry("Status", jsonValue(fStr(resource, "status"))),
+                    kvEntry("Nodes", fNum(resource, "nodes")),
+                    kvEntry("Compute per node", jsonValue(computeLabel(resource))),
+                    kvEntry("Environment", jsonValue(fStr(resource, "environment"))),
+                    kvEntry("Host", jsonValue(fStr(resource, "host"))),
+                    kvEntry("Port", fNum(resource, "port")),
+                    kvEntry("Connection pooler", jsonValue(poolerText))
+                ])
+            ])
+        ],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderProject(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Tiger Cloud project",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Project", [
+                kvNode([
+                    kvEntry("Project ID", jsonValue(fStr(resource, "projectId"))),
+                    kvEntry("Services", fNum(resource, "services")),
+                    kvEntry("Plan", jsonValue(fStr(resource, "planType")))
+                ])
+            ])
+        ],
+        headerActions: [
+            actionNode("Refresh", Json { "type": "refresh-resource" }, ""),
+            actionNode("Open Tiger Console", Json { "type": "open-url", url: consoleUrl() }, "")
+        ]
+    }
+}
+
+func renderVpc(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["VPC", fStr(resource, "region")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("VPC", [
+                kvNode([
+                    kvEntry("VPC ID", jsonValue(fStr(resource, "vpcId"))),
+                    kvEntry("CIDR", jsonValue(fStr(resource, "cidr"))),
+                    kvEntry("Region", jsonValue(regionLabel(fStr(resource, "region"))))
+                ])
+            ]),
+            sectionNode("Peering", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "After creating a peering here, accept the peering connection request in your AWS account and add a route to this VPC's CIDR in your route tables."
+                }
+            ])
+        ],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderPeering(resource: Json) Json {
+    errMsg := fStr(resource, "errorMessage")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["VPC peering", fStr(resource, "peerRegion")]),
+        status: Json {
+            kind: "status-dot",
+            status: errMsg != "" ? "error" : statusOf(fStr(resource, "status")),
+            label: fStr(resource, "status")
+        },
+        sections: [
+            sectionNode("Peering", [
+                kvNode([
+                    kvEntry("Peer AWS account", jsonValue(fStr(resource, "peerAccountId"))),
+                    kvEntry("Peer VPC", jsonValue(fStr(resource, "peerVpcId"))),
+                    kvEntry("Peer region", jsonValue(fStr(resource, "peerRegion"))),
+                    kvEntry("Tiger VPC", jsonValue(fStr(resource, "vpcId"))),
+                    kvEntry("Peering connection", jsonValue(fStr(resource, "provisionedId"))),
+                    kvEntry("Status", jsonValue(fStr(resource, "status"))),
+                    kvEntry("Error", jsonValue(errMsg))
+                ])
+            ])
+        ],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderExporter(resource: Json) Json {
+    eType := fStr(resource, "exporterType")
+    var fields: Json[] = []
+    if eType == "DATADOG_METRICS" {
+        fields.push(Json { key: "apiKey", label: "New Datadog API key", kind: "password", required: true })
+    } else if eType == "PROMETHEUS_METRICS" {
+        fields.push(Json { key: "password", label: "New scrape password", kind: "password", required: true })
+    } else if eType == "AZURE_MONITOR_METRICS" {
+        fields.push(Json { key: "connectionString", label: "New Azure Monitor connection string", kind: "password", required: true })
+    } else if startsWith(eType, "CLOUDWATCH") {
+        fields.push(Json {
+            key: "awsAuth",
+            label: "Authenticate with",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "IAM_ROLE", label: "An IAM role Tiger Cloud assumes" },
+                Json { id: "ACCESS_KEY", label: "An access key pair" }
+            ],
+            defaultValue: "IAM_ROLE"
+        })
+        fields.push(Json {
+            key: "roleArn",
+            label: "IAM role ARN",
+            kind: "text",
+            required: true,
+            placeholder: "arn:aws:iam::123456789012:role/tiger-exporter",
+            showWhen: Json { fieldKey: "awsAuth", fieldValue: "IAM_ROLE" }
+        })
+        fields.push(Json {
+            key: "accessKey",
+            label: "Access key ID",
+            kind: "text",
+            required: true,
+            showWhen: Json { fieldKey: "awsAuth", fieldValue: "ACCESS_KEY" }
+        })
+        fields.push(Json {
+            key: "secretKey",
+            label: "Secret access key",
+            kind: "password",
+            required: true,
+            showWhen: Json { fieldKey: "awsAuth", fieldValue: "ACCESS_KEY" }
+        })
+    }
+    var headerActions: Json[] = [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    if fields.length > 0 {
+        headerActions.push(promptNode("Rotate credentials", "rotate-exporter-secret", Json {
+            description: "Replaces the secret this exporter uses at its destination. Attached services pick it up without a restart.",
+            fields,
+            submitLabel: "Save"
+        }))
+    }
+    attached := fStr(resource, "attachedServices")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Exporter", eType, fStr(resource, "region")]),
+        status: Json { kind: "status-dot", status: attached != "" ? "healthy" : "info" },
+        sections: [
+            sectionNode("Exporter", [
+                kvNode([
+                    kvEntry("Destination", jsonValue(eType)),
+                    kvEntry("Region", jsonValue(fStr(resource, "region"))),
+                    kvEntry("Includes PostgreSQL metrics", fBool(resource, "includePgMetrics")),
+                    kvEntry("Datadog site", jsonValue(fStr(resource, "datadogSite"))),
+                    kvEntry("CloudWatch namespace", jsonValue(fStr(resource, "namespace"))),
+                    kvEntry("Log group", jsonValue(fStr(resource, "logGroup"))),
+                    kvEntry("Log stream", jsonValue(fStr(resource, "logStream"))),
+                    kvEntry("AWS region", jsonValue(fStr(resource, "awsRegion"))),
+                    kvEntry("AWS authentication", jsonValue(fStr(resource, "awsAuth"))),
+                    kvEntry("Prometheus username", jsonValue(fStr(resource, "prometheusUser"))),
+                    kvEntry("Scrape endpoint", jsonValue(fStr(resource, "prometheusEndpoint"))),
+                    kvEntry("Attached services", jsonValue(attached != "" ? attached : "None")),
+                    kvEntry("Created", jsonValue(fStr(resource, "createdAt")))
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderAllowList(resource: Json) Json {
+    var rows: Json[] = []
+    for part in split(fStr(resource, "cidrBlocks"), ",") {
+        cidr := trim(part)
+        if cidr != "" {
+            rows.push(Json { cells: Json { cidr } })
+        }
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "IP allow list",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Allowed ranges", [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "cidr", label: "CIDR block", mono: true }],
+                    rows
+                }
+            ]),
+            sectionNode("Details", [
+                kvNode([kvEntry("Created", jsonValue(fStr(resource, "createdAt")))])
+            ])
+        ],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderBackup(resource: Json) Json {
+    size := fNum(resource, "sizeBytes")
+    dur := fNum(resource, "durationSeconds")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Backup", fStr(resource, "backupType")]),
+        status: Json {
+            kind: "status-dot",
+            status: fStr(resource, "finishedAt") != "" ? "healthy" : "provisioning"
+        },
+        sections: [
+            sectionNode("Backup", [
+                kvNode([
+                    kvEntry("Label", jsonValue(fStr(resource, "label"))),
+                    kvEntry("Type", jsonValue(fStr(resource, "backupType"))),
+                    kvEntry("Started", jsonValue(fStr(resource, "createdAt"))),
+                    kvEntry("Finished", jsonValue(fStr(resource, "finishedAt"))),
+                    kvEntry("Duration", dur.kind() == "number" ? jsonValue("" + dur.asNum() + " s") : jsonValue(null)),
+                    kvEntry("Size", size.kind() == "number" ? jsonValue(formatBytes(size.asNum())) : jsonValue(null)),
+                    kvEntry("Copies", jsonValue(fStr(resource, "regions")))
+                ])
+            ]),
+            sectionNode("Restoring", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Backups cannot be restored in place. Use Fork on the service with \"A point in time\" to create a recovery fork from any moment inside the retention window."
+                }
+            ])
+        ]
+    }
+}
+
+export func renderTimescaleDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == tProject() { return renderProject(resource) }
+    if rtId == tService() { return renderService(resource) }
+    if rtId == tReplica() { return renderReplica(resource) }
+    if rtId == tVpc() { return renderVpc(resource) }
+    if rtId == tPeering() { return renderPeering(resource) }
+    if rtId == tExporter() { return renderExporter(resource) }
+    if rtId == tAllowList() { return renderAllowList(resource) }
+    if rtId == tBackup() { return renderBackup(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        sections: [sectionNode("Details", [kvNode([])])]
+    }
+}
+
+export func renderTimescaleSidebar(resource: Json) Json {
+    st := fStr(resource, "status")
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id"),
+        status: Json {
+            kind: "status-dot",
+            status: st != "" ? statusOf(st) : "healthy"
+        }
+    }
+}

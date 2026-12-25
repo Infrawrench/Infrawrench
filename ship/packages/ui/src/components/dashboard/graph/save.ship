@@ -1,0 +1,120 @@
+import { readJson } from "std/json"
+import { trim } from "std/str"
+import { compareText, filter } from "std/collections"
+import { floor } from "std/math"
+import { textOr, invalid } from "../../records"
+import { validDay } from "../../dates"
+import { totalsChart } from "../drill"
+import { keyed } from "../query/dimensions"
+
+func clean(input: Json) Json {
+    filters := filter(input.rows("filters"),(f: Json) => f.text("op") == "is_set" || f.text("op") == "is_not_set" || f.rows("values").length > 0)
+    labels := filter(input.rows("unitCostLabelFilters"),(f: Json) => f.rows("values").length > 0)
+    var config = input.set("filters",filters)
+    config = labels.length > 0 ? config.set("unitCostLabelFilters",labels) : config.dropKey("unitCostLabelFilters")
+    if !config.flag("cumulative") { config = config.dropKey("cumulative") }
+    if config.text("xAxis") == "" || !config.flag("segmentByDate") { config = config.dropKey("segmentByDate") }
+    if !config.flag("comparePreviousPeriod") || config.text("comparisonStyle") != "bars" { config = config.dropKey("comparisonStyle") }
+    return config
+}
+
+func axisError(c: Json, unit: bool, cumulative: bool) string {
+    axis := c.text("xAxis")
+    if axis == "" { return "" }
+    if keyed(axis) && trim(c.text("xAxisTagKey")) == "" { return "Pick which key's values go on the X axis." }
+    if totalsChart(c.text("chartType")) { return "Pie and donut charts have no X axis; pick a bar, line, area or table chart." }
+    if axis == c.text("groupBy") && c.text("xAxisTagKey") == c.text("groupByTagKey") {
+        return "Segment the bars by a different dimension from the one on the X axis."
+    }
+    if c.flag("segmentByDate") && c.text("groupBy") != "none" { return "Segment the bars by a dimension or by date bin, not both." }
+    if cumulative { return "Running totals accumulate over time, so they need the date X axis." }
+    if c.flag("forecast") || c.flag("showForecast") { return "Forecasts project over time, so they need the date X axis." }
+    if c.text("measure") == "count" { return "Count is drawn per date bin, so it needs the date X axis." }
+    if unit { return "Unit costs are drawn per date bin, so they need the date X axis." }
+    return ""
+}
+
+export func displayError(c: Json) string {
+    unit := c.text("unitCostMetricId") != "" || c.text("unitCostMode") == "usage_unit_cost"
+    cumulative := c.text("binning") == "cumulative" || c.flag("cumulative")
+    issue := axisError(c,unit,cumulative)
+    if issue != "" { return issue }
+    measure := textOr(c.text("measure"),"cost")
+    if measure != "usage" && c.text("usageUnit") != "" { return "A usage unit only applies to the usage measure." }
+    if measure == "cost" {
+        if unit && c.flag("cumulative") { return "Unit costs are a ratio per bin, so the cumulative toggle does not apply to them." }
+        return ""
+    }
+    if measure == "usage" && trim(c.text("usageUnit")) == "" {
+        return "Pick a usage unit: quantities in different units (hours, gigabytes, requests) cannot be added together."
+    }
+    if measure == "count" && c.text("groupBy") == "none" {
+        return "Count needs a group-by: it counts the distinct values of that dimension with nonzero cost in each bin."
+    }
+    if measure == "count" && cumulative { return "Count cannot be cumulative: adding up per-bin counts would count the same value once per bin." }
+    if c.flag("forecast") || c.flag("showForecast") { return "Forecasts project spend, so they only apply to the cost measure." }
+    if c.text("scenarioModelId") != "" { return "Scenarios adjust a spend forecast, so they only apply to the cost measure." }
+    if c.flag("adjusted") { return "Billing rules adjust money, so they only apply to the cost measure." }
+    if unit { return "Unit costs divide spend, so they only apply to the cost measure." }
+    return ""
+}
+
+export func saveGraph(raw: string, name: string) string {
+    input := readJson(raw)
+    if !input.present() { return invalid("Missing configuration.") }
+    config := clean(input)
+    issue := displayError(config)
+    if issue != "" { return invalid(issue) }
+    group := config.text("groupBy")
+    if keyed(group) && trim(config.text("groupByTagKey")) == "" {
+        return invalid(group == "tag" ? "Choose a tag key to group by" : "Choose a virtual tag to group by")
+    }
+    dates := config.get("dateRange")
+    if dates.text("kind") == "absolute" {
+        first := dates.text("from")
+        last := dates.text("to")
+        if !validDay(first) || !validDay(last) || compareText(first,last) > 0 { return invalid("Choose a valid date range.") }
+    }
+    if config.text("unitCostMode") == "usage_unit_cost" && config.text("unitCostUsageUnit") == "" { return invalid("Choose a usage unit.") }
+    groups := config.num("topN")
+    if groups < 1 || groups > 15 || floor(groups) != groups { return invalid("Choose between 1 and 15 groups.") }
+    return Json { config, title: textOr(trim(name),"Costs") }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { graphEditor } from "./editor"
+
+    [test]
+    func changing_axes_discards_incompatible_forecast_settings_and_validates_before_saving() {
+        baseConfig := readJson(
+            "{\"version\":1,\"chartType\":\"stacked_bar\",\"binning\":\"daily\",\"dateRange\":{\"kind\":\"absolute\",\"to\":\"2026-12-07\",\"from\":\"2026-12-01\"},\"groupBy\":\"provider\",\"filters\":[],\"topN\":5,\"comparePreviousPeriod\":true,\"showForecast\":false}",
+        )
+        input := baseConfig
+            .set("cumulative", true)
+            .set("showForecast", true)
+            .set("scenarioModelId", "model")
+        view := readJson(graphEditor(
+            input.encode(),
+            "{}",
+            Json { key: "xAxis", value: "region" }.encode(),
+        ))
+        assertEq(view.get("config").text("xAxis"), "region")
+
+        saved := readJson(saveGraph(view.get("config").encode(), "  Regional costs  "))
+        assertEq(saved.text("title"), "Regional costs")
+        assertEq(saved.get("config").flag("showForecast"), false)
+        assert(!saved.get("config").get("scenarioModelId").exists())
+        assertEq(saved.get("config").flag("cumulative"), false)
+
+        tooManyGroups := readJson(saveGraph(baseConfig.set("topN", 25).encode(), ""))
+        assert(tooManyGroups.text("error") != "")
+
+        invertedDates := readJson(saveGraph(
+            baseConfig.set("dateRange", Json { kind: "absolute", from: "2026-12-02", to: "2026-12-01" }).encode(),
+            "",
+        ))
+        assert(invertedDates.text("error") != "")
+    }
+}

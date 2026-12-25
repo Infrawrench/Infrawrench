@@ -1,0 +1,232 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { max, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { sorted, compareText } from "std/collections"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func psMetricsCapability() Json {
+    return Json { defaultTimeRangeMs: 43200000 }
+}
+
+func metricMetaMap() Json {
+    return Json {
+        queries: Json { label: "Queries" },
+        query_errors: Json { label: "Query Errors" },
+        rows_read: Json { label: "Rows Read" },
+        rows_written: Json { label: "Rows Written" },
+        rows_returned: Json { label: "Rows Returned" },
+        latency_p50: Json { label: "Latency p50", unit: "ms" },
+        latency_p95: Json { label: "Latency p95", unit: "ms" },
+        latency_p99: Json { label: "Latency p99", unit: "ms" },
+        connections: Json { label: "Connections" },
+        ingress_bytes: Json { label: "Ingress", unit: "bytes" },
+        egress_bytes: Json { label: "Egress", unit: "bytes" },
+        traffic_control_throttled: Json { label: "Traffic Control Throttled" },
+        traffic_control_warnings: Json { label: "Traffic Control Warnings" },
+        planetscale_pods_cpu_util_percentages: Json { label: "CPU", unit: "%" },
+        planetscale_pods_mem_util_percentages: Json { label: "Memory", unit: "%" },
+        planetscale_pods_iops_total: Json { label: "IOPS" },
+        planetscale_pods_container_restarts: Json { label: "Container Restarts" },
+        planetscale_pods_container_ooms: Json { label: "Out-of-Memory Kills" },
+        planetscale_storage_usage_bytes: Json { label: "Storage", unit: "bytes" },
+        planetscale_volume_usage_percentages: Json { label: "Disk Used", unit: "%" },
+        planetscale_volume_disk_usage_bytes: Json { label: "Volume Used", unit: "bytes" },
+        planetscale_volume_capacity_bytes: Json { label: "Volume Capacity", unit: "bytes" },
+        planetscale_replica_lag_seconds: Json { label: "Replica Lag", unit: "s" },
+        planetscale_pgbouncer_current_connections: Json { label: "PgBouncer Connections" },
+        planetscale_pgbouncer_current_client_connections: Json { label: "PgBouncer Client Connections" },
+        planetscale_pgbouncer_settings_max_client_conn: Json { label: "PgBouncer Max Client Connections" },
+        planetscale_wal_size_bytes: Json { label: "WAL Size", unit: "bytes" },
+        planetscale_wal_archiver_lag_bytes: Json { label: "WAL Archive Lag", unit: "bytes" },
+        planetscale_settings_max_slot_wal_keep_size_bytes: Json { label: "Max Slot WAL Keep Size", unit: "bytes" },
+        planetscale_replication_slot_max_wal_retained_bytes: Json { label: "Replication Slot WAL Retained", unit: "bytes" },
+        planetscale_edge_bytes_received_rate: Json { label: "Edge Received", unit: "bytes/s" },
+        planetscale_edge_bytes_sent_rate: Json { label: "Edge Sent", unit: "bytes/s" }
+    }
+}
+
+export func capacityRatios() Json[] {
+    return [
+        Json {
+            used: "planetscale_volume_disk_usage_bytes",
+            limit: "planetscale_volume_capacity_bytes",
+            label: "Volume Used (highest)"
+        },
+        Json {
+            used: "planetscale_pgbouncer_current_client_connections",
+            limit: "planetscale_pgbouncer_settings_max_client_conn",
+            label: "PgBouncer Client Connections Used"
+        },
+        Json {
+            used: "planetscale_replication_slot_max_wal_retained_bytes",
+            limit: "planetscale_settings_max_slot_wal_keep_size_bytes",
+            label: "Replication Slot WAL Used"
+        }
+    ]
+}
+
+func labelKey(labels: Json) string {
+    if labels.kind() != "object" { return "[]" }
+    var kept: string[] = []
+    for k in labels.keys() {
+        if k != "__name__" && k != "metric" {
+            kept.push(k)
+        }
+    }
+    ordered := sorted(kept, compareText)
+    var pairs: Json[] = []
+    for k in ordered {
+        pairs.push(jsonValue([jsonValue(k), labels.get(k)]))
+    }
+    return jsonValue(pairs).encode()
+}
+
+func pointsOf(series: Json) Json {
+    var out = Json {}
+    for p in series.rows("points") {
+        if p.kind() != "array" { continue }
+        tVal := p.at(0)
+        vVal := p.at(1)
+        if tVal.kind() != "number" || vVal.kind() != "number" { continue }
+        tNum := tVal.asNum()
+        vNum := vVal.asNum()
+        if !finite(tNum) || !finite(vNum) { continue }
+        timestamp := tNum > 1000000000000 ? tNum : tNum * 1000
+        out = out.set("" + timestamp, jsonValue(vNum))
+    }
+    return out
+}
+
+export func highestShare(seriesList: Json[], used: string, limit: string, label: string) Json {
+    var limits: Json[] = []
+    for s in seriesList {
+        if s.text("metric") == limit {
+            limits.push(s)
+        }
+    }
+    if limits.length == 0 { return jsonValue(null) }
+
+    var byKey = Json {}
+    for s in limits {
+        byKey = byKey.set(labelKey(s.get("labels")), pointsOf(s))
+    }
+    only := limits.length == 1 ? pointsOf(limits[0]) : jsonValue(null)
+
+    var highest = Json {}
+    for s in seriesList {
+        if s.text("metric") != used { continue }
+        lk := labelKey(s.get("labels"))
+        caps := byKey.get(lk).kind() == "object" ? byKey.get(lk) : only
+        if caps.kind() != "object" { continue }
+        pts := pointsOf(s)
+        for tsKey in pts.keys() {
+            capVal := caps.get(tsKey)
+            if capVal.kind() != "number" { continue }
+            cap := capVal.asNum()
+            if !(cap > 0) { continue }
+            share := (pts.num(tsKey) / cap) * 100
+            prev := highest.get(tsKey)
+            next := prev.kind() == "number" ? max(prev.asNum(), share) : share
+            highest = highest.set(tsKey, jsonValue(next))
+        }
+    }
+
+    tsKeys := highest.keys()
+    if tsKeys.length == 0 { return jsonValue(null) }
+
+    var rawPoints: Json[] = []
+    for tsKey in tsKeys {
+        timestamp := parseNumber(tsKey)
+        if finite(timestamp) {
+            rawPoints.push(Json { timestamp, value: highest.num(tsKey) })
+        }
+    }
+    orderedPoints := sorted(rawPoints, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json {
+        label,
+        unit: "%",
+        points: orderedPoints
+    }
+}
+
+func seriesQualifier(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    for k in ["role", "tablet_type", "keyspace", "shard", "pod"] {
+        v := labels.get(k)
+        if v.kind() == "string" && v.asText() != "" {
+            return v.asText()
+        }
+    }
+    return ""
+}
+
+export func fetchBranchMetrics(cfg: Json, httpService: HttpHostServices, branchPath: string, timeRange: Json) Json[] {
+    metaMap := metricMetaMap()
+    var query = Json {
+        metrics: join(metaMap.keys(), ",")
+    }
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        query = query.set("from", jsonValue(isoFromMillis(timeRange.num("startMs"))))
+        query = query.set("to", jsonValue(isoFromMillis(timeRange.num("endMs"))))
+    }
+
+    path := appendQuery(branchPath + "/metrics", query)
+    res := typedRestRequest(Json {
+        vendor: "PlanetScale",
+        url: cfg.text("baseUrl") + path,
+        errorPath: path,
+        method: "GET",
+        headers: cfg.get("headers"),
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return []
+    }
+
+    body := res.get("body")
+    all := body.kind() == "object" ? body.rows("series") : []
+    var out: Json[] = []
+
+    for series in all {
+        metricName := series.text("metric")
+        meta := metaMap.get(metricName)
+        var points: Json[] = []
+        for p in series.rows("points") {
+            if p.kind() != "array" { continue }
+            tVal := p.at(0)
+            vVal := p.at(1)
+            if tVal.kind() != "number" || vVal.kind() != "number" { continue }
+            tNum := tVal.asNum()
+            vNum := vVal.asNum()
+            if !finite(tNum) || !finite(vNum) { continue }
+            timestamp := tNum > 1000000000000 ? tNum : tNum * 1000
+            points.push(Json { timestamp, value: vNum })
+        }
+        if points.length == 0 { continue }
+        base := meta.kind() == "object" && meta.text("label") != "" ? meta.text("label") :
+            series.text("label") != "" ? series.text("label") :
+            metricName
+        qualifier := seriesQualifier(series.get("labels"))
+        label := qualifier != "" ? (base + " (" + qualifier + ")") : base
+        var item = Json { label, points }
+        if meta.kind() == "object" && meta.text("unit") != "" {
+            item = item.set("unit", jsonValue(meta.text("unit")))
+        }
+        out.push(item)
+    }
+
+    for ratio in capacityRatios() {
+        derived := highestShare(all, ratio.text("used"), ratio.text("limit"), ratio.text("label"))
+        if derived.present() && derived.kind() == "object" {
+            out.push(derived)
+        }
+    }
+    return out
+}

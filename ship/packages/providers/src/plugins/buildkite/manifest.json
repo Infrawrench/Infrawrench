@@ -1,0 +1,190 @@
+{
+  "id": "buildkite",
+  "egressHosts": ["api.buildkite.com"],
+  "displayName": "Buildkite",
+  "description": "CI/CD on your own or Buildkite hosted agents. Manage pipelines and their YAML steps, start, cancel and rebuild builds, read job logs, stop and pause agents, and manage clusters, queues, agent tokens, secrets, schedules, pipeline templates and Test Engine flaky tests.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#14CC80\"/><g transform=\"translate(16,16) scale(2.8333)\" fill=\"#ffffff\"><path d=\"M23.613 8.143l-7.668-3.856v7.712l7.668-3.855zM8.166 15.857V8.143L.387 4.287V12l7.78 3.857zM.183 3.958a.382.382 0 01.377-.017l7.606 3.771 7.607-3.771a.386.386 0 01.346 0l7.668 3.857a.386.386 0 01.213.345v7.71a.388.388 0 01-.213.346l-7.668 3.86a.389.389 0 01-.562-.345v-7.09l-7.219 3.58a.392.392 0 01-.344 0L.215 12.346A.387.387 0 010 12V4.287a.385.385 0 01.183-.329z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Access Token",
+      "description": "Create one under Personal Settings, API Access Tokens, New API Access Token, and give it access to the organization you are connecting. Read scopes: read_organizations, read_pipelines, read_builds, read_build_logs, read_artifacts, read_agents, read_clusters, read_secrets_details, read_pipeline_templates, read_suites, read_teams. To manage things too, add write_pipelines, write_builds, write_agents, write_clusters, write_secrets, write_pipeline_templates and write_suites. The link opens the form with all of them ticked.",
+      "sensitive": true,
+      "placeholder": "bkua_...",
+      "helpLink": {
+        "label": "Create a token with these scopes",
+        "url": "https://buildkite.com/user/api-access-tokens/new?description=Infrawrench&scopes%5B%5D=read_organizations&scopes%5B%5D=read_pipelines&scopes%5B%5D=read_builds&scopes%5B%5D=write_pipelines&scopes%5B%5D=write_builds&scopes%5B%5D=read_build_logs&scopes%5B%5D=read_artifacts&scopes%5B%5D=read_agents&scopes%5B%5D=write_agents&scopes%5B%5D=read_clusters&scopes%5B%5D=write_clusters&scopes%5B%5D=read_secrets_details&scopes%5B%5D=write_secrets&scopes%5B%5D=read_pipeline_templates&scopes%5B%5D=write_pipeline_templates&scopes%5B%5D=read_suites&scopes%5B%5D=write_suites&scopes%5B%5D=read_teams"
+      }
+    },
+    {
+      "key": "organization",
+      "label": "Organization",
+      "description": "The Buildkite organization to manage. The list shows every organization the token can access.",
+      "sensitive": false,
+      "providerOptions": {
+        "dependsOn": ["apiToken"]
+      },
+      "placeholder": "my-org"
+    }
+  ],
+  "statusFeed": {
+    "url": "https://www.buildkitestatus.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.buildkitestatus.com"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Organization, pipelines and builds",
+        "description": "List the organization, pipelines, builds and jobs.",
+        "essential": true,
+        "requiredPermissions": [
+          {
+            "id": "read_organizations",
+            "label": "Read organizations"
+          },
+          {
+            "id": "read_pipelines",
+            "label": "Read pipelines"
+          },
+          {
+            "id": "read_builds",
+            "label": "Read builds"
+          }
+        ]
+      },
+      {
+        "id": "manage-pipelines",
+        "label": "Edit pipelines and schedules",
+        "description": "Create, edit, archive and delete pipelines and their schedules.",
+        "requiredPermissions": [
+          {
+            "id": "write_pipelines",
+            "label": "Modify pipelines"
+          }
+        ]
+      },
+      {
+        "id": "run-builds",
+        "label": "Start, cancel and retry builds",
+        "requiredPermissions": [
+          {
+            "id": "write_builds",
+            "label": "Modify builds"
+          }
+        ]
+      },
+      {
+        "id": "logs",
+        "label": "Job logs",
+        "requiredPermissions": [
+          {
+            "id": "read_build_logs",
+            "label": "Read build logs"
+          }
+        ]
+      },
+      {
+        "id": "artifacts",
+        "label": "Build artifacts",
+        "requiredPermissions": [
+          {
+            "id": "read_artifacts",
+            "label": "Read artifacts"
+          }
+        ]
+      },
+      {
+        "id": "agents",
+        "label": "Agents",
+        "description": "List agents, and stop, pause or resume them.",
+        "requiredPermissions": [
+          {
+            "id": "read_agents",
+            "label": "Read agents"
+          },
+          {
+            "id": "write_agents",
+            "label": "Modify agents"
+          }
+        ]
+      },
+      {
+        "id": "clusters",
+        "label": "Clusters, queues and agent tokens",
+        "requiredPermissions": [
+          {
+            "id": "read_clusters",
+            "label": "Read clusters"
+          },
+          {
+            "id": "write_clusters",
+            "label": "Modify clusters"
+          }
+        ]
+      },
+      {
+        "id": "secrets",
+        "label": "Cluster secrets",
+        "requiredPermissions": [
+          {
+            "id": "read_secrets_details",
+            "label": "Read secret details"
+          },
+          {
+            "id": "write_secrets",
+            "label": "Modify secrets"
+          }
+        ]
+      },
+      {
+        "id": "templates",
+        "label": "Pipeline templates (Enterprise)",
+        "requiredPermissions": [
+          {
+            "id": "read_pipeline_templates",
+            "label": "Read pipeline templates"
+          },
+          {
+            "id": "write_pipeline_templates",
+            "label": "Modify pipeline templates"
+          }
+        ]
+      },
+      {
+        "id": "test-engine",
+        "label": "Test Engine suites and flaky tests",
+        "requiredPermissions": [
+          {
+            "id": "read_suites",
+            "label": "Read suites"
+          },
+          {
+            "id": "write_suites",
+            "label": "Modify suites"
+          }
+        ]
+      },
+      {
+        "id": "teams",
+        "label": "Team pickers",
+        "description": "Offer teams when creating pipelines and suites.",
+        "requiredPermissions": [
+          {
+            "id": "read_teams",
+            "label": "Read teams"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Buildkite API token scopes",
+      "language": "text"
+    }
+  },
+  "rateLimit": {
+    "capacity": 8,
+    "refillPerSecond": 0.6
+  }
+}

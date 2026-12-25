@@ -1,0 +1,244 @@
+import { jsonValue } from "std/json"
+import { min, max, abs } from "std/math"
+import { containsOnly, join, contains } from "std/str"
+import { map, concat } from "std/collections"
+import { PlotPoint, num, curve } from "./geometry"
+import { Frame, x, y, pivot, frame, ordinates, abscissas, grid } from "./scales"
+import { byLabel, color, svg, filledArea, barPath, stroke } from "./paint"
+import { valueLabel, axisText, money } from "./values"
+
+func columns(series: Json[], cost: Json) Json[] {
+    var out: Json[] = []
+    for i, s := range series {
+        label := s.get("label").present() ? s.text("label") : s.text("key")
+        pick := cost.flag("dimension") ? jsonValue(0) : cost.get("drills").at(i)
+        out.push(Json { label, color: color(i,s.text("color")), pick })
+    }
+    return out
+}
+
+func spendLines(unit: Json, series: Json[]) Json[] {
+    var lines: Json[] = []
+    for i, item := range unit.rows("series") {
+        if !item.get("spend").present() || i >= series.length { continue }
+        lines.push(Json { currency: item.get("currency"), label: series[i].text("label") + " spend",
+            values: item.get("spend"), color: unit.flag("shared") ? "#62626a" : series[i].text("color"),
+            dash: "4 3", spend: true })
+    }
+    return lines
+}
+
+func legendItems(cost: Json, series: Json[], overlays: Json[]) Json[] {
+    if cost.get("unit").present() || cost.flag("externalLegend") || (series.length <= 1 && !cost.get("forecastSelection").exists()) {
+        return []
+    }
+    if overlays.length == 0 { return series }
+    keys := map(overlays,(o: Json) => Json { label: o.get("label"), color: color(0,o.text("color")), pick: 0 })
+    return byLabel(concat(series,keys))
+}
+
+func barLeft(f: Frame, i: number, column: number) number {
+    slot := f.stacked ? (f.stacks.present() ? f.stacks.at(column).asNum() : 0) : column
+    position := (f.paired ? 1 : 0)+slot
+    return x(f,i)-f.group/2+position*(f.width+f.gap)
+}
+
+func samples(f: Frame, rows: Json[], series: Json[], axis: Json, cost: Json, overlays: Json[], spend: Json[], locale: string) Json[] {
+    unit := cost.get("unit").get("series")
+    percent := cost.get("percentLine")
+    currencies := cost.get("seriesCurrencies")
+    var points: Json[] = []
+    for i, row := range rows {
+        var hits: Json[] = []
+        var values: Json[] = []
+        pick := cost.get("rowDrills").at(i)
+        label := cost.get("labels").at(i)
+        text := label.present() ? label.asText() : axisText(row.text("x"),locale)
+        for j, s := range series {
+            key := "" + j
+            if row.get(key).kind() != "number" { continue }
+            n := row.num(key)
+            labelValue := currencies.present() ? money(n,currencies.at(j).asText(),locale) : valueLabel(n,axis,cost,locale)
+            value := labelValue + unit.at(j).get("details").at(i).asText()
+            values.push(Json { label: s.text("label"), color: s.text("color"), value })
+            target := cost.flag("dimension") ? pick.asNum() : s.num("pick")
+            if f.bar && n != 0 && target != 0 {
+                low := row.num("base"+key)
+                a := y(f,low+n,false)
+                b := y(f,low,false)
+                left := barLeft(f,i,j)
+                hits.push(Json { left, right: left+f.width, top: min(a,b), bottom: max(a,b), pick: target })
+            }
+        }
+        for line in overlays {
+            sample := line.get("values").at(i)
+            if sample.kind() == "number" {
+                values.push(Json { label: line.text("label"), color: color(0,line.text("color")), value: valueLabel(sample.asNum(),axis,cost,locale) })
+            }
+        }
+        for item in spend {
+            sample := item.get("values").at(i)
+            if sample.kind() == "number" {
+                values.push(Json { label: item.text("label"), color: item.text("color"), value: money(sample.asNum(),item.text("currency"),locale) })
+            }
+        }
+        ratio := percent.get("values").at(i)
+        if ratio.kind() == "number" {
+            values.push(Json { label: percent.text("label"), color: "#b4b4bd", value: ratio.asText()+"%" })
+        }
+        bounds := cost.get("band").at(i)
+        if bounds.present() {
+            rangeText := valueLabel(bounds.at(0).asNum(),axis,cost,locale) + " – " + valueLabel(bounds.at(1).asNum(),axis,cost,locale)
+            values.push(Json { label: cost.get("bandLabel").present() ? cost.text("bandLabel") : "Forecast range", color: "#a1a1aa", value: rangeText })
+        }
+        points.push(Json { x: num(x(f,i)), pick, text, note: cost.get("rateNotes").at(i).asText(), hits, values })
+    }
+    return points
+}
+
+func segment(line: PlotPoint[], base: PlotPoint[], area: bool, fill: string, selected: Json, index: number) string {
+    if line.length < 2 { return "" }
+    paint := area ? filledArea(line,base,fill) : ""
+    width := !selected.exists() ? 2 : selected.asNum() == index ? 2.5 : 1.5
+    dash := selected.exists() && index == 0 ? "5 5" : ""
+    return paint + stroke(curve(line),fill,width,dash)
+}
+
+func seriesPaths(f: Frame, rows: Json[], column: number, fill: string, cost: Json) string {
+    partial := cost.get("unit").get("series").at(column).get("partial")
+    selected := cost.get("forecastSelection")
+    var paths: string[] = []
+    var line: PlotPoint[] = []
+    var base: PlotPoint[] = []
+    key := "" + column
+    for i, row := range rows {
+        if row.get(key).kind() != "number" {
+            if line.length > 1 { paths.push(segment(line,base,f.stacked,fill,selected,column)) }
+            line = []
+            base = []
+            continue
+        }
+        low := row.num("base"+key)
+        n := row.num(key)
+        a := y(f,low+n,false)
+        b := y(f,low,false)
+        if partial.at(i).asBool() {
+            paths.push("<circle fill=\"none\" stroke=\"" + fill + "\" stroke-width=\"2\" r=\"4\" cx=\"" + num(x(f,i)) + "\" cy=\"" + num(a) + "\"/>")
+        }
+        if !f.bar {
+            if cost.flag("pointMarkers") {
+                paths.push("<circle fill=\"" + fill + "\" r=\"3\" cx=\"" + num(x(f,i)) + "\" cy=\"" + num(a) + "\"/>")
+            }
+            line.push(PlotPoint { x: x(f,i), y: a })
+            base.push(PlotPoint { x: x(f,i), y: b })
+        } else if n != 0 {
+            paths.push(barPath(fill,barLeft(f,i,column),f.width,a,b,f.stacked))
+        }
+    }
+    if line.length > 1 { paths.push(segment(line,base,f.stacked,fill,selected,column)) }
+    return join(paths,"")
+}
+
+func forecast(f: Frame, series: Json[], cost: Json) string {
+    var paths: string[] = []
+    var upper: PlotPoint[] = []
+    var lower: PlotPoint[] = []
+    selected := cost.get("forecastSelection")
+    index := selected.asNum()
+    paint := !selected.exists() ? "#94a3b8" : index >= 0 && index < series.length ? series[index].text("color") : color(0,"")
+    for i, bounds := range cost.rows("band") {
+        if !bounds.present() {
+            if upper.length > 1 { paths.push(filledArea(upper,lower,paint)) }
+            upper = []
+            lower = []
+            continue
+        }
+        upper.push(PlotPoint { x: x(f,i), y: y(f,bounds.at(1).asNum(),false) })
+        lower.push(PlotPoint { x: x(f,i), y: y(f,bounds.at(0).asNum(),false) })
+    }
+    if upper.length > 1 { paths.push(filledArea(upper,lower,paint)) }
+    return join(paths,"")
+}
+
+func overlayPath(f: Frame, overlay: Json, spend: bool) string {
+    fill := color(0,overlay.text("color"))
+    raw := overlay.text("dash")
+    dash := containsOnly(raw,"0123456789 ") ? raw : ""
+    var paths: string[] = []
+    var line: PlotPoint[] = []
+    width := spend ? 1.5 : 2
+    for i, point := range overlay.rows("values") {
+        if point.kind() != "number" {
+            if line.length > 1 { paths.push(stroke(curve(line),fill,width,dash)) }
+            line = []
+            continue
+        }
+        dy := y(f,point.asNum(),spend)
+        if f.paired && overlay.text("key") == "__previous__" {
+            zero := y(f,0,false)
+            paths.push("<rect fill=\"" + fill + "\" fill-opacity=\".3\" rx=\"3\" x=\"" + num(x(f,i)-f.group/2) +
+                "\" y=\"" + num(min(zero,dy)) + "\" width=\"" + num(f.width) + "\" height=\"" + num(abs(dy-zero)) + "\"/>")
+        } else {
+            line.push(PlotPoint { x: x(f,i), y: dy })
+        }
+    }
+    if line.length > 1 { paths.push(stroke(curve(line),fill,width,dash)) }
+    return join(paths,"")
+}
+
+func percentage(f: Frame, percent: Json) string {
+    var commands: string[] = []
+    var connected = false
+    for i, v := range percent.rows("values") {
+        if v.kind() != "number" {
+            connected = false
+            continue
+        }
+        commands.push((connected ? "L" : "M") + num(x(f,i)) + " " + num(y(f,v.asNum(),true)))
+        connected = true
+    }
+    path := join(commands,"")
+    return contains(path,"L") ? stroke(path,"#b4b4bd",2,"") : ""
+}
+
+export func seriesPlot(chart: Json, cost: Json, w: number, h: number, locale: string) Json {
+    kind := chart.text("type")
+    source := chart.rows("series")
+    rows := pivot(source,kind == "area" || kind == "stacked_bar",cost.get("stacks"))
+    if rows.length == 0 { return Json { empty: "No data" } }
+    series := columns(source,cost)
+    overlays := cost.rows("overlays")
+    spend := spendLines(cost.get("unit"),series)
+    legend := legendItems(cost,series,overlays)
+    var paired = false
+    if cost.flag("paired") && (kind == "stacked_bar" || kind == "multi_bar") {
+        for o in overlays {
+            if o.text("key") == "__previous__" { paired = true }
+        }
+    }
+    f := frame(w,h,rows,kind,series.length,cost,spend,paired,legend.length > 0)
+    points := samples(f,rows,series,chart.get("yAxis"),cost,overlays,spend,locale)
+    vertical := ordinates(f,chart,cost,spend,locale)
+    axis := abscissas(points,w,cost.flag("dimension"))
+    var paths = grid(f,vertical,axis)
+    var markers: Json[] = []
+    for marker in cost.rows("markers") {
+        start := marker.num("at")
+        end := marker.num("end")
+        if start < 0 || start >= f.count { continue }
+        at := num(x(f,start))
+        if end > start && end < f.count {
+            paths.push("<rect fill=\"#a1a1aa\" fill-opacity=\".1\" x=\"" + at + "\" y=\"4\" width=\"" + num(x(f,end)-at) + "\" height=\"" + (f.bottom-4) + "\"/>")
+        }
+        paths.push("<path stroke=\"#a1a1aa\" stroke-dasharray=\"3 3\" d=\"M" + at + " 4V" + f.bottom + "\"/>")
+        markers.push(Json { x: at, index: marker.get("index"), label: marker.text("title") })
+    }
+    for i, item := range series { paths.push(seriesPaths(f,rows,i,item.text("color"),cost)) }
+    paths.push(forecast(f,series,cost))
+    for line in overlays { paths.push(overlayPath(f,line,false)) }
+    for line in spend { paths.push(overlayPath(f,line,true)) }
+    paths.push(percentage(f,cost.get("percentLine")))
+    plot := Json { svg: svg(w,h,paths), left: f.left, right: f.right, top: 4, bottom: f.bottom, axis, points, legend, bar: f.bar, dx: f.dx, markers }
+    if !cost.present() { return plot.merge(vertical) }
+    return plot.merge(vertical).set("annotate",!cost.flag("dimension") && !cost.get("unit").present() && !cost.get("percentLine").present())
+}

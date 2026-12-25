@@ -1,0 +1,263 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, startsWith, substring, len } from "std/str"
+import { max, ceil, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    ciComputeKey,
+    ciTag,
+    ciRunTag,
+    ciJobTag,
+    ciTagStrings,
+    ciTagsFromStrings,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { vultrGet, vultrAll, vultrSend, encodeBase64 } from "./api"
+
+export func ciDefaultMachine() string { return "vc2-2c-4gb" }
+export func ciDefaultImage() string { return "Ubuntu 24.04" }
+export func ubuntu2404OsId() number { return 2284 }
+export func ciDefaultRegion() string { return "ewr" }
+
+export func vultrCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func ciTagMarker(key: string) string {
+    if key == ciTag() { return "iwci" }
+    if key == ciRunTag() { return "iwci-run" }
+    if key == ciJobTag() { return "iwci-job" }
+    var obj = Json {}
+    obj = obj.set(key, jsonValue(""))
+    strs := ciTagStrings(obj)
+    return strs.length > 0 ? strs[0] : key
+}
+
+func handleOf(instanceId: string, region: string) Json {
+    return Json {
+        id: instanceId,
+        region,
+        label: "vultr instance " + instanceId + " (" + region + ")"
+    }
+}
+
+func addImageField(body: Json, image: string) Json {
+    if image == "" || image == ciDefaultImage() {
+        return body.set("os_id", jsonValue(ubuntu2404OsId()))
+    }
+    if testPattern("^\\d+$", "", image) {
+        return body.set("os_id", jsonValue(parseNumber(image)))
+    }
+    return body.set("image_id", jsonValue(image))
+}
+
+export func instanceBody(spec: Json) Json {
+    name := vultrCiMachineName(spec)
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    plan := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    base := Json {
+        region,
+        plan,
+        label: name,
+        hostname: name,
+        user_data: encodeBase64(ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds"))),
+        tags: ciTagStrings(spec.get("tags")),
+        backups: "disabled",
+        enable_ipv6: false,
+        activation_email: false
+    }
+    return addImageField(base, spec.text("image"))
+}
+
+export func vultrCiPreflight(cfg: Json, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "Vultr runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    provisioningAcl := Json { permission: "provisioning", label: "Deploy the job's instance" }
+    subscriptionsAcl := Json { permission: "subscriptions", label: "Follow and destroy it" }
+
+    var missing: Json[] = []
+    var missingPerms: string[] = []
+    var problems: string[] = []
+
+    acctRes := vultrGet(cfg, http, "/account", Json {})
+    if acctRes.flag("ok") {
+        acct := acctRes.get("body").get("account")
+        var acls: string[] = []
+        if acct.kind() == "object" {
+            for a in acct.rows("acls") {
+                if a.asText() != "" { acls.push(a.asText()) }
+            }
+        }
+        if acls.length > 0 && !includes(acls, "manage_users") {
+            if !includes(acls, "provisioning") {
+                missing.push(provisioningAcl)
+                missingPerms.push("provisioning")
+            }
+            if !includes(acls, "subscriptions") {
+                missing.push(subscriptionsAcl)
+                missingPerms.push("subscriptions")
+            }
+        }
+    } else if acctRes.num("status") != 403 {
+        problems.push("Vultr refused a read of the account: " + acctRes.text("error"))
+    }
+
+    instRes := vultrGet(cfg, http, "/instances", Json { per_page: 1 })
+    if !instRes.flag("ok") {
+        st := instRes.num("status")
+        if st == 403 || st == 401 {
+            if !includes(missingPerms, "subscriptions") {
+                missing.push(subscriptionsAcl)
+                missingPerms.push("subscriptions")
+            }
+        } else {
+            problems.push("Vultr refused a list of instances: " + instRes.text("error"))
+        }
+    }
+
+    regRes := vultrGet(cfg, http, "/regions", Json { per_page: 500 })
+    if regRes.flag("ok") {
+        regsVal := regRes.get("body").get("regions")
+        if regsVal.kind() == "array" {
+            var foundRegion = false
+            for r in regsVal.list() {
+                if r.text("id") == where {
+                    foundRegion = true
+                    break
+                }
+            }
+            if !foundRegion {
+                problems.push("Vultr has no region `" + where + "`. Name one such as ewr, ord, ams, fra or sgp.")
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+export func vultrCiStart(cfg: Json, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "Vultr runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On Vultr a GPU comes with the plan: name a Cloud GPU plan in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    label := vultrCiMachineName(spec)
+
+    listRes := vultrAll(cfg, http, "/instances", "instances", Json { label })
+    if !listRes.flag("ok") { return listRes }
+    for inst in listRes.rows("items") {
+        if inst.text("label") == label {
+            instRegion := inst.text("region") != "" ? inst.text("region") : region
+            return Json { ok: true, handle: handleOf(inst.text("id"), instRegion) }
+        }
+    }
+
+    createRes := vultrSend(cfg, http, "POST", "/instances", instanceBody(spec), true)
+    if !createRes.flag("ok") { return createRes }
+    inst := createRes.get("body").get("instance")
+    createdId := inst.kind() == "object" ? inst.text("id") : ""
+    if createdId == "" {
+        return Json { ok: false, error: "Vultr deployed no instance" }
+    }
+    instRegion := inst.text("region") != "" ? inst.text("region") : region
+    return Json { ok: true, handle: handleOf(createdId, instRegion) }
+}
+
+export func vultrCiStatus(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := vultrGet(cfg, http, "/instances/" + pathEncode(handle.text("id")), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    inst := res.get("body").get("instance")
+    if inst.kind() != "object" || inst.text("id") == "" {
+        return Json { ok: true, status: Json { state: "gone" } }
+    }
+    status := inst.text("status")
+    powerStatus := inst.text("power_status")
+    serverStatus := inst.text("server_status")
+    var detailParts: string[] = []
+    if status != "" { detailParts.push(status) }
+    if powerStatus != "" { detailParts.push(powerStatus) }
+    if serverStatus != "" { detailParts.push(serverStatus) }
+    detail := join(detailParts, " / ")
+
+    var state = "running"
+    if powerStatus == "stopped" || status == "suspended" {
+        state = "stopped"
+    } else if status == "pending" || serverStatus == "installingbooting" {
+        state = "starting"
+    }
+    return Json { ok: true, status: Json { state, detail } }
+}
+
+export func vultrCiTeardown(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := vultrSend(cfg, http, "DELETE", "/instances/" + pathEncode(handle.text("id")), jsonValue(null), false)
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+export func vultrCiListTagged(cfg: Json, http: HttpHostServices, tagKey: string) Json {
+    res := vultrAll(cfg, http, "/instances", "instances", Json { tag: ciTagMarker(tagKey) })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for inst in res.rows("items") {
+        var rawTags: string[] = []
+        for t in inst.rows("tags") {
+            if t.asText() != "" { rawTags.push(t.asText()) }
+        }
+        tags := ciTagsFromStrings(rawTags)
+        if !tags.get(tagKey).exists() { continue }
+        live := inst.text("power_status") != "stopped" && inst.text("status") != "suspended"
+        var entry = Json {
+            handle: handleOf(inst.text("id"), inst.text("region")),
+            tags,
+            live
+        }
+        if inst.text("date_created") != "" {
+            entry = entry.set("createdAt", jsonValue(inst.text("date_created")))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}

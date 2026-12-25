@@ -1,0 +1,116 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { max } from "std/math"
+import { upcloudGet, upcloudPaged, unwrapList, numVal, strVal } from "./api"
+import { accountCurrency, listKubernetes } from "./listers"
+
+export func fetchCredits(cfg: Json, http: HttpHostServices) Json {
+    res := upcloudGet(cfg, http, "/account")
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                status: st,
+                error: "This UpCloud user cannot read the account balance."
+            }
+        }
+        return res
+    }
+    a := res.get("body").get("account").kind() == "object" ? res.get("body").get("account") : Json {}
+    currency := accountCurrency(cfg, http, strVal(a.get("username")))
+    return Json {
+        ok: true,
+        items: [
+            Json {
+                key: "credits",
+                label: "Prepaid credits",
+                remaining: max(0, numVal(a.get("credits"))) / 100,
+                currency
+            }
+        ]
+    }
+}
+
+export func fetchQuotas(cfg: Json, http: HttpHostServices) Json {
+    accRes := upcloudGet(cfg, http, "/account")
+    if !accRes.flag("ok") {
+        st := accRes.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                status: st,
+                error: "This UpCloud user cannot read the account limits."
+            }
+        }
+        return accRes
+    }
+    account := accRes.get("body").get("account").kind() == "object" ? accRes.get("body").get("account") : Json {}
+    limits := account.get("resource_limits").kind() == "object" ? account.get("resource_limits") : Json {}
+
+    srvRes := upcloudGet(cfg, http, "/server")
+    if !srvRes.flag("ok") { return srvRes }
+    srvList := unwrapList(srvRes.get("body"), "servers", "server", "/server")
+    if !srvList.flag("ok") { return srvList }
+    servers := srvList.rows("items")
+
+    netRes := upcloudGet(cfg, http, "/network")
+    if !netRes.flag("ok") { return netRes }
+    netList := unwrapList(netRes.get("body"), "networks", "network", "/network")
+    if !netList.flag("ok") { return netList }
+    var privNetCount = 0
+    for n in netList.rows("items") {
+        if strVal(n.get("type")) == "private" { privNetCount = privNetCount + 1 }
+    }
+
+    rtrRes := upcloudGet(cfg, http, "/router")
+    if !rtrRes.flag("ok") { return rtrRes }
+    rtrList := unwrapList(rtrRes.get("body"), "routers", "router", "/router")
+    if !rtrList.flag("ok") { return rtrList }
+
+    lbRes := upcloudPaged(cfg, http, "/load-balancer")
+    if !lbRes.flag("ok") { return lbRes }
+    dbRes := upcloudPaged(cfg, http, "/database")
+    if !dbRes.flag("ok") { return dbRes }
+    k8sRes := listKubernetes(cfg, http)
+    if !k8sRes.flag("ok") { return k8sRes }
+    ossRes := upcloudPaged(cfg, http, "/object-storage-2")
+    if !ossRes.flag("ok") { return ossRes }
+
+    var coresUsed = 0
+    var memUsed = 0
+    for s in servers {
+        coresUsed = coresUsed + numVal(s.get("core_number"))
+        memUsed = memUsed + numVal(s.get("memory_amount"))
+    }
+
+    specs := [
+        Json { id: "cores", service: "Compute", name: "CPU cores", used: coresUsed, unit: "" },
+        Json { id: "memory", service: "Compute", name: "Memory", used: memUsed, unit: "MiB" },
+        Json { id: "networks", service: "Networking", name: "Private networks", used: privNetCount, unit: "" },
+        Json { id: "routers", service: "Networking", name: "Routers", used: rtrList.rows("items").length, unit: "" },
+        Json { id: "load_balancers", service: "Load Balancers", name: "Load balancers", used: lbRes.rows("items").length, unit: "" },
+        Json { id: "managed_databases", service: "Databases", name: "Managed databases", used: dbRes.rows("items").length, unit: "" },
+        Json { id: "managed_kubernetes", service: "Kubernetes", name: "Kubernetes clusters", used: k8sRes.rows("items").length, unit: "" },
+        Json { id: "managed_object_storages", service: "Object Storage", name: "Object Storage services", used: ossRes.rows("items").length, unit: "" }
+    ]
+
+    var out: Json[] = []
+    for sp in specs {
+        key := sp.text("id")
+        limit := numVal(limits.get(key))
+        if limit <= 0 { continue }
+        var row = Json {
+            id: key,
+            service: sp.text("service"),
+            name: sp.text("name"),
+            limit,
+            used: sp.num("used"),
+            adjustable: true
+        }
+        unit := sp.text("unit")
+        if unit != "" { row = row.set("unit", jsonValue(unit)) }
+        out.push(row)
+    }
+    return Json { ok: true, items: out }
+}

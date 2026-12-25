@@ -1,0 +1,81 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { toUpper } from "std/str"
+import { parseNumber } from "std/math"
+import { reportLinkStyle } from "./model"
+
+export func ReportPlacement(row: string, act: (action: string, row: string) => void) {
+    placements := jsonSubArray(row,"placements")
+    if placements.length == 1 {
+        return <button class={reportLinkStyle() + " truncate text-left"} onClick={() => { act("dashboard",placements[0]) }}>{jsonField(row,"placement")}</button>
+    }
+    return <span class="text-xs text-on-surface-faint truncate">{jsonField(row,"placement")}</span>
+}
+
+export func RowActions(row: string, folder: bool, act: (action: string, row: string) => void) {
+    link := reportLinkStyle()
+    return (
+        <div class="flex items-center gap-2 shrink-0">
+            {folder && jsonField(row,"count") != "empty" ? (
+                <button class={link} onClick={() => { act("contents",row) }}>{jsonField(row,"all") == "true" ? "Deselect contents" : "Select contents"}</button>
+            ) : null}
+            <button class={link} onClick={() => { act(folder ? "share-folder" : "share",row) }}>Share</button>
+            {!folder ? (
+                <button class={link} onClick={() => { act("place",row) }}>Dashboards</button>
+            ) : jsonField(row,"create") == "true" ? (
+                <button class={link} onClick={() => { act("new-folder",row) }}>New subfolder</button>
+            ) : null}
+            <button class={link} onClick={() => { act("rename",row) }}>Rename</button>
+            <button class={link} onClick={() => { act("move",row) }}>Move</button>
+            {!folder ? (<button class={link} onClick={() => { act("duplicate",row) }}>Duplicate</button>) : null}
+            <button class={link + " hover:text-danger"} onClick={() => { act("delete",row) }}>Delete</button>
+        </div>
+    )
+}
+
+func SelectItem(row: string, folder: bool, act: (action: string, row: string) => void) {
+    return (
+        <input type="checkbox" id={"select-" + jsonField(row,"key")} class="size-3.5 shrink-0" checked={jsonField(row,"checked") == "true"}
+            ariaLabel={(folder ? "Select folder " : "Select ") + jsonField(row,"name")} listNavigation onKeyDown={(key: string) => { act("key",key) }}
+            onChange={(value: bool, shift: bool) => { act(shift ? "range" : "toggle",row) }} />
+    )
+}
+
+export func SavedRows(group: string, act: (action: string, row: string) => void) {
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            {jsonSubArray(group,"rows").map((row) => (
+                <div class={"flex flex-col gap-1 rounded-xl border bg-surface-raised shadow-card px-4 py-3 hover:border-border-strong " + (jsonField(row,"checked") == "true" ? "border-accent/60" : "border-border")}
+                    dragId={jsonField(row,"key")}>
+                    <div class="flex items-start gap-3 pb-1.5">
+                        <div class="pt-1 shrink-0"><SelectItem row={row} folder={false} act={act} /></div>
+                        <button class="flex flex-col items-start text-left gap-0.5 min-w-0 flex-1" title={"Open " + jsonField(row,"name")} onClick={() => { act("open",row) }}>
+                            <span class="text-sm font-medium text-on-surface truncate">{jsonField(row,"name")}</span>
+                            {jsonField(row,"description") != "" ? (<span class="text-xs text-on-surface-faint truncate">{jsonField(row,"description")}</span>) : null}
+                        </button>
+                        <RowActions row={row} folder={false} act={act} />
+                    </div>
+                    <div class="flex"><ReportPlacement row={row} act={act} /></div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func FolderRows(section: string, act: (action: string, row: string) => void, drop: (item: string, target: string) => void) {
+    return (
+        <div class="flex shrink-0" onDrop={(item: string) => { drop(item,jsonField(section,"id")) }}>
+            <div pixelWidth={20 * parseNumber(jsonField(section,"depth"))} class="shrink-0" />
+            <div class="flex flex-col min-w-0 flex-1 gap-2">
+                <div dragId={jsonField(section,"key")} class="flex items-center gap-3 mt-1">
+                    <div class="flex flex-1 min-w-0 items-center gap-2">
+                        <SelectItem row={section} folder={true} act={act} />
+                        <span role="heading" class="truncate text-xs font-semibold tracking-wide text-on-surface-secondary">{toUpper(jsonField(section,"name"))}</span>
+                        <span class="ml-2 text-xs text-on-surface-faint">{jsonField(section,"count")}</span>
+                    </div>
+                    <RowActions row={section} folder={true} act={act} />
+                </div>
+                {jsonField(section,"count") != "empty" ? (<SavedRows group={section} act={act} />) : null}
+            </div>
+        </div>
+    )
+}

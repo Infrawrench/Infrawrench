@@ -1,0 +1,24 @@
+import { prepareService } from "./validation"
+import { orgRequest } from "../organization"
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { servicePath } from "./api"
+import { applyChanges } from "./membership"
+
+export func saveService(org: string, token: string, mode: string, id: string, draft: string, pending: string) string {
+    if mode == "service-delete" { return orgRequest(org,token,"DELETE",servicePath(id),"") }
+    if mode == "service-add" { return applyChanges(org,token,id,pending) }
+    form := prepareService(draft)
+    if jsonField(form,"error") != "" { return form }
+    path := id == "" ? "/services" : servicePath(id)
+    data := orgRequest(org,token,id == "" ? "POST" : "PATCH",path,jsonField(form,"input"))
+    if jsonField(data,"error") != "" { return data }
+    saved := jsonField(data,"id") == "" ? id : jsonField(data,"id")
+    if saved == "" { return "{\"error\":\"The saved service did not include an ID.\"}" }
+    result := jsonSet(applyChanges(org,token,saved,pending),"saved",data)
+    if jsonField(result,"error") == "" { return result }
+    // Hold on to the created id even if the follow-up read fails. Retrying
+    // must patch the same service and apply only the outstanding writes.
+    refreshed := orgRequest(org,token,"GET",servicePath(saved),"")
+    if jsonField(refreshed,"service") == "" { return result }
+    return jsonSet(result,"detail",refreshed)
+}

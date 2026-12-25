@@ -1,0 +1,560 @@
+import { compareText, dict, includes, sorted } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { eprintln, println } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, pow } from "std/math"
+import { SqlDb, sqlExec } from "std/sql"
+import { join, split, startsWith, substring } from "std/str"
+import { createTickLoop } from "std/sync"
+import { uuid } from "std/crypto"
+import { isoFromMillis, withTimeout, isoMillis } from "std/time"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { connectedFor, marks, pluginsWith, scatter } from "./account_poll"
+import { CostView, fnv, seesWhole, viewOf } from "./cost_rows"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { accountPlugin, withAccount } from "./provider_call"
+import { Batch, changeIn, together } from "./trials"
+import { ApiServices, RouteContext, jsonError } from "./types"
+import { isTrue } from "./team"
+
+// Who talks to whom, by the day, from the flow logs of accounts whose
+// organization turned this on. Reading them can cost the customer money, so no
+// two servers may read one account at a time and nothing is read twice.
+
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+const LEASE_MS = 1800000
+const BEAT_MS = 600000
+const RUNTIME_MS = 1500000
+const RESERVE_MS = 60000
+const DAYS_AT_ONCE = 3
+const MOST_PAIRS = 500
+const BILLED_GB = 1000000000
+const REST = "infrawrench:truncated"
+const REST_LABEL = "Flows outside the stored top pairs"
+const ENDS = ["ref", "label", "zone", "region", "service", "resourceTypeId", "network"]
+
+func isoOf(ms: number) Json { return jsonValue(isoFromMillis(ms)) }
+
+func dayAfter(day: string, by: number) string { return substring(isoFromMillis(isoMillis(day + "T00:00:00Z") + by * DAY_MS), 0, 10) }
+
+// Adding a day up -----------------------------------------------------------------
+
+func above(value: Json) number { return value.kind() == "number" && finite(value.asNum()) && value.asNum() > 0 ? value.asNum() : 0 }
+
+func weaker(a: string, b: string) string {
+    if a == "" { return b }
+    if b == "" { return a }
+    // Listed from exact to estimated.
+    for method in ["counter_estimate", "in_cluster_flows"] { if a == method || b == method { return method } }
+    return a
+}
+
+// The two ends of a pair, without what only describes them.
+func pairHash(row: Json) string {
+    src := row.get("source")
+    dst := row.get("destination")
+    return fnv(join([src.text("ref"), dst.text("ref"), src.text("zone"), dst.text("zone"), src.text("service"), dst.text("service")], "\u0000"))
+}
+
+func priced(row: Json, rates: Json) Json {
+    region := row.get("source").text("region") != "" ? row.get("source").text("region") : row.get("destination").text("region")
+    scope := row.text("scope")
+    local := region != "" ? rates.get("perRegion").get(region).get(scope) : jsonValue(null)
+    rate := local.present() ? local.asNum() : rates.get("perGb").num(scope)
+    return row.set("ratePerGb", jsonValue(rate)).set("currency", rates.get("currency")).set("estimatedCost", jsonValue(row.num("bytes") / BILLED_GB * rate))
+}
+
+func fullEnd(given: Json) Json {
+    var out = Json {}
+    for key in ENDS { out = out.set(key, jsonValue(given.text(key))) }
+    return out
+}
+
+export struct FlowDay {
+    rows: Json[]
+    dropped: number
+}
+
+// The busiest pairs of a day, and one row for each kind of traffic that says
+// how much was left out.
+export func addUp(day: string, answer: Json, rates: Json, most: number) FlowDay {
+    folded := dict<Json>()
+    for flow in answer.rows("flows") {
+        bytes := above(flow.get("bytes"))
+        if flow.text("date") != day || bytes == 0 { continue }
+        row := Json {
+            day, scope: flow.text("scope"), direction: flow.text("direction"), attribution: flow.text("attribution"), source: fullEnd(flow.get("source")), destination: fullEnd(flow.get("destination")),
+            bytes, packets: above(flow.get("packets")), method: flow.text("method")
+        }
+        hash := pairHash(row)
+        key := join([row.text("scope"), row.text("direction"), row.text("attribution"), hash], "\u0000")
+        if !folded.has(key) {
+            folded.put(key, row.set("pairHash", jsonValue(hash)))
+            continue
+        }
+        held := folded.getOr(key, row)
+        var next = held.set("bytes", jsonValue(held.num("bytes") + bytes)).set("packets", jsonValue(held.num("packets") + row.num("packets"))).set("method", jsonValue(weaker(held.text("method"), row.text("method"))))
+        for side in ["source", "destination"] {
+            if next.get(side).text("network") == "" { next = next.set(side, next.get(side).set("network", row.get(side).get("network"))) }
+        }
+        folded.put(key, next)
+    }
+    ranked := sorted(folded.keys(), (a: string, b: string) => {
+        more := folded.getOr(b, Json {}).num("bytes") - folded.getOr(a, Json {}).num("bytes")
+        return more != 0 ? more : compareText(a, b)
+    })
+    var rows: Json[] = []
+    kept := dict<number>()
+    rest := dict<Json>()
+    kindOf := (row: Json) => row.text("scope") + "\u0000" + row.text("direction")
+    counted := answer.get("totals").kind() == "array"
+    for i, key := range ranked {
+        row := folded.getOr(key, Json {})
+        kind := kindOf(row)
+        if i < most {
+            kept.put(kind, kept.getOr(kind, 0) + row.num("bytes"))
+            rows.push(priced(row, rates))
+        } else if !counted {
+            held := rest.getOr(kind, Json { scope: row.get("scope"), direction: row.get("direction"), bytes: 0 })
+            rest.put(kind, held.set("bytes", jsonValue(held.num("bytes") + row.num("bytes"))))
+        }
+    }
+    // The provider's own totals also cover what it never listed.
+    for total in answer.rows("totals") {
+        if total.text("date") != day { continue }
+        left := total.num("bytes") - kept.getOr(kindOf(total), 0)
+        if left > 0 { rest.put(kindOf(total), Json { scope: total.get("scope"), direction: total.get("direction"), bytes: left }) }
+    }
+    for left in sorted(rest.values(), (a: Json, b: Json) => b.num("bytes") - a.num("bytes")) {
+        end := fullEnd(Json { ref: REST, label: REST_LABEL })
+        row := Json { day, scope: left.get("scope"), direction: left.get("direction"), attribution: "truncated", source: end, destination: end, bytes: left.get("bytes"), packets: 0, method: "" }
+        rows.push(priced(row.set("pairHash", jsonValue(pairHash(row))), rates))
+    }
+    return FlowDay { rows, dropped: max(0, ranked.length - most) }
+}
+
+// A cluster is charged what its cloud charges, unless somebody said otherwise.
+func ratesFor(services: ApiServices, declared: Json, answer: Json) Json {
+    var card = declared.get("rates")
+    if answer.text("ratesFromPlugin") != "" {
+        other := match accountPlugin(services, answer.text("ratesFromPlugin")) {
+            plugin: Plugin => plugin.manifest.get("transferRates").present() ? plugin.manifest.get("transferRates") : plugin.manifest.get("networkFlows").get("rates"),
+            _ => jsonValue(null),
+        }
+        if other.kind() == "object" { card = other }
+    }
+    own := answer.get("rateOverrides")
+    if own.kind() != "object" { return card }
+    for scope in own.keys() {
+        rate := own.get(scope)
+        if rate.kind() != "number" || !finite(rate.asNum()) || rate.asNum() < 0 { continue }
+        card = card.set("perGb", card.get("perGb").set(scope, rate))
+        if card.get("perRegion").kind() != "object" { continue }
+        var regions = card.get("perRegion")
+        for region in regions.keys() { regions = regions.set(region, regions.get(region).dropKey(scope)) }
+        card = card.set("perRegion", regions)
+    }
+    return card
+}
+
+const COLUMNS = "organization_id, account_id, plugin_id, day, scope, direction, attribution, pair_hash, src_ref, src_label, src_zone, src_region, src_service, src_resource_type_id, src_network, dst_ref, dst_label, dst_zone, dst_region, dst_service, dst_resource_type_id, dst_network, bytes, packets, currency, rate_per_gb, estimated_cost, method, ingested_at"
+const KEY = "organization_id, account_id, day, scope, direction, attribution, pair_hash"
+
+func keep(services: ApiServices, due: Claimed, rows: Json[]) string {
+    var sets: string[] = []
+    for column in split(COLUMNS, ", ") { if !includes(split(KEY, ", "), column) { sets.push(column + " = excluded." + column) } }
+    stamp := isoOf(currentMillis(services))
+    return together(services.db, (batch: Batch) => {
+        for start := 0; start < rows.length; start = start + 200 {
+            var args: Json[] = []
+            var groups: string[] = []
+            for i := start; i < min(rows.length, start + 200); i++ {
+                row := rows[i]
+                var values = [jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), row.get("day"), row.get("scope"), row.get("direction"), row.get("attribution"), row.get("pairHash")]
+                for side in ["source", "destination"] { for key in ENDS { values.push(row.get(side).get(key)) } }
+                for value in [jsonValue(floor(row.num("bytes"))), jsonValue(floor(row.num("packets"))), row.get("currency"), row.get("ratePerGb"), row.get("estimatedCost"), row.get("method"), stamp] { values.push(value) }
+                var places: string[] = []
+                for value in values {
+                    args.push(value)
+                    places.push("$" + args.length)
+                }
+                groups.push("(" + join(places, ", ") + ")")
+            }
+            changeIn(batch, "INSERT INTO network_flow_daily (" + COLUMNS + ") VALUES " + join(groups, ", ") + " ON CONFLICT (" + KEY + ") DO UPDATE SET " + join(sets, ", ") + " WHERE network_flow_daily.ingested_at <= excluded.ingested_at", args)
+        }
+    })
+}
+
+// Holding an account --------------------------------------------------------------
+
+struct Claimed {
+    id: string
+    orgId: string
+    pluginId: string
+    owner: string
+    failures: number
+    // Nobody else can have it before then.
+    until: number
+    lost: bool
+}
+
+func write(services: ApiServices, sql: string, args: Json[]) void {
+    match sqlExec(services.db, sql, args) {
+        ok(_) => {},
+        err(e) => { eprintln("[network-flow] " + e.message) },
+    }
+}
+
+func renew(services: ApiServices, due: Claimed) void {
+    asked := currentMillis(services)
+    found := findRows(services.db, "UPDATE account_network_flow_polls SET next_poll_at = $3 WHERE account_id = $1 AND lease_owner = $2 RETURNING account_id", [jsonValue(due.id), jsonValue(due.owner), isoOf(asked + LEASE_MS)])
+    // No answer is not a no: it is still ours until the time we last heard.
+    if found.problem != "" {
+        eprintln("[network-flow] account " + due.id + ": lease renewal unconfirmed: " + found.problem)
+        return
+    }
+    if found.rows.length == 0 { due.lost = true } else { due.until = asked + LEASE_MS }
+}
+
+func claimDue(services: ApiServices, limit: number) Claimed[] {
+    now := currentMillis(services)
+    var out: Claimed[] = []
+    args := [isoOf(now)]
+    capable := pluginsWith(services, "networkFlows")
+    if capable.length == 0 { return out }
+    rows := rowsOrLog(
+        services.db, "[network-flow]",
+        "SELECT a.id, a.organization_id, a.plugin_id, a.products, p.failure_count FROM accounts a JOIN org_network_flow_settings s ON s.organization_id = a.organization_id LEFT JOIN account_network_flow_polls p ON p.account_id = a.id WHERE a.deleted_at IS NULL AND a.requires_gateway = FALSE AND s.enabled = TRUE AND a.plugin_id IN (" + marks(capable, args) + ") AND (p.next_poll_at IS NULL OR p.next_poll_at <= $1) ORDER BY CASE WHEN p.last_polled_at IS NULL THEN 0 ELSE 1 END, p.last_polled_at, a.id",
+        args
+    )
+    for row in rows {
+        if out.length == limit { break }
+        if !connectedFor(services, row.text("plugin_id"), jsonColumn(row, "products"), "costs") { continue }
+        owner := uuid()
+        won := rowsOrLog(
+            services.db, "[network-flow] claim",
+            "INSERT INTO account_network_flow_polls (account_id, organization_id, next_poll_at, lease_owner) VALUES ($1, $2, $3, $4) ON CONFLICT (account_id) DO UPDATE SET next_poll_at = excluded.next_poll_at, lease_owner = excluded.lease_owner WHERE account_network_flow_polls.next_poll_at IS NULL OR account_network_flow_polls.next_poll_at <= $5 RETURNING account_id",
+            [row.get("id"), row.get("organization_id"), isoOf(now + LEASE_MS), jsonValue(owner), isoOf(now)]
+        )
+        if won.length > 0 { out.push(Claimed { id: row.text("id"), orgId: row.text("organization_id"), pluginId: row.text("plugin_id"), owner, failures: row.num("failure_count"), until: now + LEASE_MS, lost: false }) }
+    }
+    return out
+}
+
+// Collecting ----------------------------------------------------------------------
+
+struct Collected {
+    days: number
+    rows: number
+    scanned: number
+    dropped: number
+    degraded: bool
+    sources: Json
+    problem: string
+    // Something the customer has to set up, and where it says how.
+    setup: bool
+    help: string
+}
+
+func stopped(got: Collected, problem: string, setup: bool, help: string) Collected {
+    got.problem = problem != "" ? problem : "The provider gave no reason"
+    got.setup = setup
+    got.help = help
+    return got
+}
+
+func observed(services: ApiServices, due: Claimed, day: string) Json {
+    // A cluster takes over what its cloud account saw leave its machines.
+    rows := rowsOrLog(
+        services.db, "[network-flow] observed",
+        "SELECT src_ref AS ref, scope, CAST(SUM(bytes) AS DOUBLE PRECISION) AS bytes FROM network_flow_daily WHERE organization_id = $1 AND day = $2 AND direction = 'egress' AND account_id <> $3 AND attribution <> 'truncated' GROUP BY src_ref, scope",
+        [jsonValue(due.orgId), jsonValue(day), jsonValue(due.id)]
+    )
+    var out: Json[] = []
+    for row in rows { out.push(Json { ref: row.get("ref"), scope: row.get("scope"), bytes: row.num("bytes") }) }
+    return jsonValue(out)
+}
+
+func read(services: ApiServices, due: Claimed, day: string) ClientReply {
+    asked := Json { day, observedEgress: observed(services, due, day) }
+    return withAccount(services, due.orgId, due.id, (plugin: Plugin, client: PluginClient) => {
+        missing := Json { setupError: true, "error": "Plugin \"" + plugin.manifest.text("id") + "\" does not support network flow collection" }
+        if client.capabilities == null { return ClientReply.Ok(missing) }
+        abilities := client.capabilities
+        call := abilities.getOr("fetchNetworkFlows", (_a: Json[]) => ClientReply.Ok(missing))
+        return call([jsonValue(due.id), asked])
+    })
+}
+
+func collect(services: ApiServices, due: Claimed) Collected {
+    var none: Json[] = []
+    got := Collected { days: 0, rows: 0, scanned: 0, dropped: 0, degraded: false, sources: jsonValue(none), problem: "", setup: false, help: "" }
+    began := currentMillis(services)
+    declared := match accountPlugin(services, due.pluginId) { plugin: Plugin => plugin.manifest.get("networkFlows"), _ => Json {}, }
+    settings := findRow(services.db, "SELECT s.enabled, s.initial_lookback_days, CAST(p.collected_through AS TEXT) AS through FROM org_network_flow_settings s JOIN account_network_flow_polls p ON p.organization_id = s.organization_id WHERE p.account_id = $1", [jsonValue(due.id)])
+    if settings.problem != "" { return stopped(got, settings.problem, false, "") }
+    if !isTrue(settings.row, "enabled") { return got }
+    yesterday := dayAfter(substring(isoFromMillis(began), 0, 10), 0 - 1)
+    horizon := dayAfter(yesterday, 1 - declared.num("maxHistoryDays"))
+    through := settings.row.text("through")
+    var day = through != "" ? dayAfter(substring(through, 0, 10), 1) : dayAfter(yesterday, 1 - settings.row.num("initial_lookback_days"))
+    if day < horizon { day = horizon }
+    for got.days < DAYS_AT_ONCE && day <= yesterday {
+        renew(services, due)
+        now := currentMillis(services)
+        if due.lost { return got }
+        if now >= began + RUNTIME_MS || due.until - RESERVE_MS - now < RESERVE_MS {
+            println("[network-flow] account " + due.id + ": out of time after " + got.days + " day(s); the rest is for next time")
+            return got
+        }
+        today := day
+        late := ClientReply.Ok(Json { late: true })
+        reply := withTimeout(RUNTIME_MS, () => read(services, due, today), late)
+        if !replyOk(reply) { return stopped(got, replyError(reply), false, "") }
+        answer := replyJson(reply)
+        if answer.flag("late") {
+            eprintln("[network-flow] account " + due.id + ": " + day + " took too long and was given up")
+            return got
+        }
+        if answer.flag("setupError") { return stopped(got, answer.text("error"), true, answer.text("helpUrl")) }
+        // Somebody else may have it by now, and theirs is then the one that counts.
+        renew(services, due)
+        if due.lost || due.until - RESERVE_MS <= currentMillis(services) { return got }
+        whole := answer.kind() == "array" ? Json { flows: answer } : answer
+        got.sources = whole.get("sources").kind() == "array" ? whole.get("sources") : jsonValue(none)
+        got.degraded = got.degraded || whole.flag("degraded")
+        got.scanned = got.scanned + whole.num("queryBytesScanned")
+        added := addUp(day, whole, ratesFor(services, declared, whole), min(MOST_PAIRS, declared.num("maxPairsPerDay")))
+        got.dropped = got.dropped + added.dropped
+        problem := added.rows.length > 0 ? keep(services, due, added.rows) : ""
+        if problem != "" { return stopped(got, problem, false, "") }
+        got.rows = got.rows + added.rows.length
+        write(services, "UPDATE account_network_flow_polls SET collected_through = $2 WHERE account_id = $1 AND lease_owner = $3", [jsonValue(due.id), jsonValue(day), jsonValue(due.owner)])
+        got.days = got.days + 1
+        day = dayAfter(day, 1)
+    }
+    return got
+}
+
+func runOne(services: ApiServices, due: Claimed) void {
+    beat := createTickLoop("network flow lease", BEAT_MS, () => renew(services, due))
+    beat.start()
+    got := collect(services, due)
+    beat.stop(5000)
+    // It is somebody else's now, and what they write must stand.
+    if due.lost {
+        eprintln("[network-flow] Lost the network-flow lease for account " + due.id + " mid-collection")
+        return
+    }
+    now := currentMillis(services)
+    spread := floor(scatter(due.id) * HOUR_MS)
+    if got.problem != "" {
+        failures := due.failures + 1
+        wait := got.setup ? 12 * HOUR_MS : min(HOUR_MS * pow(2, min(failures - 1, 10)), DAY_MS)
+        write(
+            services,
+            "UPDATE account_network_flow_polls SET last_polled_at = $3, next_poll_at = $4, lease_owner = NULL, failure_count = $5, last_error = $6, last_error_help_url = $7 WHERE account_id = $1 AND lease_owner = $2",
+            [jsonValue(due.id), jsonValue(due.owner), isoOf(now), isoOf(now + wait + spread), jsonValue(failures), jsonValue(substring(got.problem, 0, 1000)), got.help != "" ? jsonValue(got.help) : jsonValue(null)]
+        )
+        eprintln("[network-flow] account " + due.id + " failed: " + got.problem)
+        return
+    }
+    write(
+        services,
+        "UPDATE account_network_flow_polls SET last_polled_at = $3, next_poll_at = $4, lease_owner = NULL, failure_count = 0, last_error = NULL, last_error_help_url = NULL, last_sources = $5, last_query_bytes_scanned = $6 WHERE account_id = $1 AND lease_owner = $2",
+        [jsonValue(due.id), jsonValue(due.owner), isoOf(now), isoOf(now + DAY_MS + spread), jsonValue(got.sources.encode()), jsonValue(min(got.scanned, 2147483647))]
+    )
+    if got.days > 0 { println("[network-flow] account " + due.id + ": " + got.days + " day(s), " + got.rows + " row(s), " + got.dropped + " pair(s) below the cap" + (got.degraded ? " (degraded)" : "")) }
+}
+
+export func collectFlows(services: ApiServices) void {
+    // Taken one by one: the second would otherwise wait on its own lease.
+    for i := 0; i < 2; i++ { for due in claimDue(services, 1) { runOne(services, due) } }
+}
+
+// Showing -------------------------------------------------------------------------
+
+export func flowsOf(pluginId: string) Json {
+    return match installedPlugin(pluginId) { plugin: Plugin => plugin.manifest.get("networkFlows"), _ => jsonValue(null), }
+}
+
+export func hasFlows(pluginId: string) bool { return flowsOf(pluginId).kind() == "object" }
+
+// Its flows are another account's traffic, seen from inside a cluster.
+export func isRecut(pluginId: string) bool { return flowsOf(pluginId).flag("recut") }
+
+export func sideOf(row: Json, at: string) Json {
+    ref := row.text(at + "_ref")
+    return Json { ref, label: row.text(at + "_label") != "" ? row.text(at + "_label") : ref, zone: row.get(at + "_zone"), region: row.get(at + "_region"), service: row.get(at + "_service"), resourceTypeId: row.get(at + "_resource_type_id") }
+}
+
+// The stored rows of a window, for the reports.
+export func accountStates(db: SqlDb, view: CostView, orgId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(db, "[network-flow] accounts", "SELECT a.id, a.plugin_id, a.display_name, CAST(p.collected_through AS TEXT) AS through, p.last_polled_at, p.failure_count, p.last_error, p.last_error_help_url, p.last_sources, p.last_query_bytes_scanned FROM accounts a LEFT JOIN account_network_flow_polls p ON p.account_id = a.id WHERE a.organization_id = $1 AND a.deleted_at IS NULL", [jsonValue(orgId)]) {
+        if !seesWhole(view, row.text("id")) { continue }
+        var sources: Json[] = []
+        for s in jsonColumn(row, "last_sources").list() {
+            var one = Json { id: s.get("id"), target: s.get("target"), destinationType: s.get("destinationType"), usable: s.get("usable") }
+            for key in ["region", "unusableReason", "helpUrl"] { one = one.set(key, s.text(key) != "" ? s.get(key) : jsonValue(null)) }
+            sources.push(one)
+        }
+        out.push(Json {
+            accountId: row.get("id"), pluginId: row.get("plugin_id"), displayName: row.get("display_name"), supportsFlows: hasFlows(row.text("plugin_id")), recut: isRecut(row.text("plugin_id")),
+            collectedThrough: row.text("through") != "" ? jsonValue(substring(row.text("through"), 0, 10)) : jsonValue(null), lastPolledAt: timeOrNull(row, "last_polled_at"), failureCount: row.num("failure_count"),
+            lastError: row.text("last_error") != "" ? row.get("last_error") : jsonValue(null), lastErrorHelpUrl: row.text("last_error_help_url") != "" ? row.get("last_error_help_url") : jsonValue(null),
+            sources, lastQueryBytesScanned: row.get("last_query_bytes_scanned").present() ? jsonValue(row.num("last_query_bytes_scanned")) : jsonValue(null)
+        })
+    }
+    return out
+}
+
+func boundaries(scope: string) Json {
+    return Json { crossedZone: scope == "cross_zone" || scope == "cross_region", crossedRegion: scope == "cross_region", leftCloud: includes(["internet_egress", "internet_ingress", "private_interconnect"], scope) }
+}
+
+func byMoney(a: Json, b: Json) number {
+    more := b.num("estimatedCost") - a.num("estimatedCost")
+    return more != 0 ? more : b.num("bytes") - a.num("bytes")
+}
+
+export func flowFeed(ctx: RouteContext, orgId: string, settings: Json, first: string, last: string, scope: string, accountId: string, limit: number) HttpReply {
+    view := viewOf(ctx, orgId)
+    accounts := accountStates(ctx.db, view, orgId)
+    args := [jsonValue(orgId), jsonValue(first), jsonValue(last)]
+    // Somebody who may see only some accounts gets only their traffic.
+    held := findRows(ctx.db, "SELECT DISTINCT account_id, plugin_id FROM network_flow_daily WHERE organization_id = $1", [jsonValue(orgId)])
+    if held.problem != "" { return jsonError(500, "Internal server error") }
+    var ids: string[] = []
+    for row in held.rows {
+        // A cluster's flows are in its cloud account's already.
+        wanted := accountId != "" ? row.text("account_id") == accountId : !isRecut(row.text("plugin_id"))
+        if wanted && seesWhole(view, row.text("account_id")) { ids.push(row.text("account_id")) }
+    }
+    var filter = "organization_id = $1 AND day >= $2 AND day <= $3 AND " + (ids.length > 0 ? "account_id IN (" + marks(ids, args) + ")" : "1 = 0")
+    if scope != "" {
+        args.push(jsonValue(scope))
+        filter = filter + " AND scope = $" + args.length
+    }
+    sums := "CAST(SUM(bytes) AS DOUBLE PRECISION) AS bytes, CAST(SUM(packets) AS DOUBLE PRECISION) AS packets, SUM(estimated_cost) AS cost, MAX(currency) AS currency"
+    totals := findRows(ctx.db, "SELECT scope, direction, attribution, " + sums + " FROM network_flow_daily WHERE " + filter + " GROUP BY scope, direction, attribution ORDER BY SUM(estimated_cost) DESC, SUM(bytes) DESC", args)
+    var ends: string[] = []
+    for side in ["src", "dst"] { for part in ["ref", "label", "zone", "region", "service", "resource_type_id"] { ends.push("MAX(" + side + "_" + part + ") AS " + side + "_" + part) } }
+    pairs := findRows(ctx.db, "SELECT scope, direction, " + join(ends, ", ") + ", MAX(attribution) AS attribution, MAX(account_id) AS account_id, MAX(plugin_id) AS plugin_id, CAST(COUNT(DISTINCT day) AS INTEGER) AS days, " + sums + " FROM network_flow_daily WHERE " + filter + " AND attribution <> 'truncated' GROUP BY scope, direction, pair_hash ORDER BY SUM(estimated_cost) DESC, SUM(bytes) DESC LIMIT " + limit, args)
+    if totals.problem != "" || pairs.problem != "" { return jsonError(500, "Internal server error") }
+    byKind := dict<Json>()
+    var whole = Json { bytes: 0, estimatedCost: 0, currency: "", unattributedBytes: 0, truncatedBytes: 0 }
+    for row in totals.rows {
+        kind := row.text("scope") + " " + row.text("direction")
+        var one = byKind.getOr(kind, Json { scope: row.get("scope"), direction: row.get("direction"), bytes: 0, estimatedCost: 0, currency: row.text("currency") != "" ? row.text("currency") : "USD" }.merge(boundaries(row.text("scope"))).merge(Json { unattributedBytes: 0, truncatedBytes: 0 }))
+        for key in ["bytes", row.text("attribution") + "Bytes"] { if one.get(key).present() { one = one.set(key, jsonValue(one.num(key) + row.num("bytes"))) } }
+        byKind.put(kind, one.set("estimatedCost", jsonValue(one.num("estimatedCost") + row.num("cost"))))
+    }
+    scopes := sorted(byKind.values(), byMoney)
+    for one in scopes {
+        for key in ["bytes", "estimatedCost", "unattributedBytes", "truncatedBytes"] { whole = whole.set(key, jsonValue(whole.num(key) + one.num(key))) }
+        if whole.text("currency") == "" { whole = whole.set("currency", one.get("currency")) }
+    }
+    var topFlows: Json[] = []
+    for row in pairs.rows {
+        topFlows.push(Json {
+            source: sideOf(row, "src"), destination: sideOf(row, "dst"), scope: row.get("scope"), direction: row.get("direction"), attribution: row.text("attribution") == "unattributed" ? "unattributed" : "resolved",
+            bytes: row.num("bytes"), packets: row.num("packets"), estimatedCost: row.num("cost"), currency: row.text("currency") != "" ? row.text("currency") : "USD", accountId: row.get("account_id"), pluginId: row.get("plugin_id"), days: row.num("days")
+        })
+    }
+    var rateCards: Json[] = []
+    shown := dict<bool>()
+    for account in accounts {
+        id := account.text("pluginId")
+        card := flowsOf(id)
+        if shown.has(id) || card.kind() != "object" || card.flag("recut") { continue }
+        shown.put(id, true)
+        rates := card.get("rates")
+        rateCards.push(Json { pluginId: id, currency: rates.get("currency"), asOf: rates.get("asOf"), perGb: rates.get("perGb"), queriesBillable: card.flag("queriesBillable"), sampled: card.flag("sampled") })
+    }
+    if whole.text("currency") == "" { whole = whole.set("currency", jsonValue(rateCards.length > 0 ? rateCards[0].text("currency") : "USD")) }
+    return httpJson(200, Json { enabled: settings.get("enabled"), initialLookbackDays: settings.get("initialLookbackDays"), estimated: true, "range": Json { "from": first, to: last }, scopes, topFlows, accounts, rateCards, totals: whole }, Json {})
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    func flow(ref: string, to: string, bytes: number, method: string) Json {
+        return Json { date: "2026-06-09", scope: "cross_zone", direction: "egress", attribution: "resolved", source: Json { ref, region: "eu-1" }, destination: Json { ref: to }, bytes, method }
+    }
+
+    [test]
+    func a_day_keeps_its_busiest_pairs_and_owns_up_to_the_rest() {
+        rates := Json { currency: "USD", perGb: Json { cross_zone: 0.01 }, perRegion: Json { "eu-1": Json { cross_zone: 0.02 } } }
+        flows := [flow("a", "b", 1000000000, "flow_log"), flow("a", "b", 1000000000, "counter_estimate"), flow("a", "c", 500, ""), flow("a", "d", 700, ""), flow("a", "d", 0, ""), flow("z", "z", 9, "").set("date", "2026-06-08")]
+        day := addUp("2026-06-09", Json { flows }, rates, 2)
+        assertEq(day.rows.length, 3)
+        assertEq(day.dropped, 1)
+        assertEq(day.rows[0].text("method") + " " + day.rows[0].num("bytes") + " " + day.rows[0].num("estimatedCost"), "counter_estimate 2000000000 0.04")
+        assertEq(day.rows[2].text("attribution") + " " + day.rows[2].num("bytes"), "truncated 500")
+        // The provider counted more than it listed.
+        counted := addUp("2026-06-09", Json { flows, totals: [Json { date: "2026-06-09", scope: "cross_zone", direction: "egress", bytes: 2000009000 }, Json { date: "2026-06-09", scope: "unknown", direction: "egress", bytes: 5 }] }, rates, 2)
+        assertEq(counted.rows[2].num("bytes") + " " + counted.rows[3].num("bytes"), "8300 5")
+        // From production, so that a day read by both is one row.
+        assertEq(pairHash(Json { source: Json { ref: "a" }, destination: Json { ref: "b" } }), "12993067695619760850")
+    }
+
+    [test]
+    func an_account_is_read_by_one_server_and_nothing_twice() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        run := (sql: string, args: Json[]) => { assertEq(findRow(db, sql, args).problem, "") }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        run("INSERT INTO org_network_flow_settings (organization_id, enabled, initial_lookback_days) VALUES ('o', TRUE, 5)", [])
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        var asked: string[] = []
+        var taken = false
+        var broken = Json {}
+        abilities := dict<async (args: Json[]) => ClientReply>()
+        abilities.put("fetchNetworkFlows", (args: Json[]) => {
+            day := args[1].text("day")
+            asked.push(day)
+            if taken { run("UPDATE account_network_flow_polls SET lease_owner = 'another'", []) }
+            return ClientReply.Ok(broken.flag("setupError") ? broken : jsonValue([flow("a", "b", 5, "").set("date", jsonValue(day))]))
+        })
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake", networkFlows: Json { rates: Json { currency: "USD", perGb: Json {} }, maxPairsPerDay: 10, maxHistoryDays: 4 } },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void, getResource: (_t: string, _r: string, _a: string) => ClientReply.Void, renderDetail: (_r: Json) => ClientReply.Void, capabilities: abilities
+            }
+        })
+        clock := [isoMillis("2026-06-10T09:00:00Z") / 1000]
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => clock[0] }
+        poll := () => findRow(db, "SELECT * FROM account_network_flow_polls", []).row
+        stored := () => findRow(db, "SELECT CAST(COUNT(*) AS INTEGER) AS n FROM network_flow_daily", []).row.num("n")
+        collectFlows(services)
+        // Five days back is further than the provider remembers.
+        assertEq(join(asked, " "), "2026-06-06 2026-06-07 2026-06-08")
+        assertEq(poll().text("collected_through") + " " + stored(), "2026-06-08 3")
+        clock[0] = clock[0] + 26 * 3600
+        broken = Json { setupError: true, "error": "No flow logs", helpUrl: "https://help.test" }
+        collectFlows(services)
+        assertEq(poll().text("last_error") + " " + poll().text("last_error_help_url") + " " + poll().num("failure_count"), "No flow logs https://help.test 1")
+        // Half a day later another server takes it while we read: ours is not kept.
+        broken = Json {}
+        taken = true
+        clock[0] = clock[0] + 14 * 3600
+        collectFlows(services)
+        assertEq(poll().text("collected_through") + " " + stored() + " " + poll().text("lease_owner"), "2026-06-08 3 another")
+        assertEq(asked.length, 5)
+    }
+}

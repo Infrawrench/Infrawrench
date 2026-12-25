@@ -1,0 +1,712 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { signRs256 } from "std/crypto"
+import { readJson, jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    trim, split, join, len, substring, indexOf, lastIndexOf,
+    startsWith, endsWith, contains, replace, toLower, toUpper,
+    stripPrefix, toBase64
+} from "std/str"
+import { floor, finite } from "std/math"
+import { now, isoFromMillis, utcMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, includes } from "std/collections"
+import {
+    reportUnreadListPart, listPageError, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+const GCP_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+const MAX_LIST_PAGES = 1000
+const MAX_LIST_ROWS = 100000
+
+// Process-wide OAuth token cache keyed by client_email:private_key_id
+var tokenCache: Dict<Json> = dict<Json>()
+
+export func nowIso() string {
+    return isoFromMillis(now())
+}
+
+export func makeResourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func base64urlEncode(text: string) string {
+    b64 := toBase64(text)
+    s1 := replace(b64, "+", "-")
+    s2 := replace(s1, "/", "_")
+    return replace(s2, "=", "")
+}
+
+export func decodeServiceAccountKey(rawJson: string) Json {
+    if trim(rawJson) == "" {
+        return Json { ok: false, error: "GCP plugin: missing serviceAccountJson credential" }
+    }
+    parsed := readJson(rawJson)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "GCP plugin: invalid serviceAccountJson credential" }
+    }
+    required := ["type", "project_id", "private_key_id", "private_key", "client_email", "client_id", "auth_uri", "token_uri"]
+    for field in required {
+        if parsed.get(field).kind() != "string" {
+            return Json { ok: false, error: "GCP plugin: serviceAccountJson missing required field \"" + field + "\"" }
+        }
+    }
+    return Json { ok: true, key: parsed }
+}
+
+func makeJwt(key: Json, scope: string) Json {
+    nowSec := floor(now() / 1000)
+    header := base64urlEncode(Json { alg: "RS256", typ: "JWT" }.encode())
+    payload := base64urlEncode(Json {
+        iss: key.text("client_email"),
+        scope,
+        aud: "https://oauth2.googleapis.com/token",
+        iat: nowSec,
+        exp: nowSec + 3600
+    }.encode())
+    unsigned := header + "." + payload
+    sig := signRs256(key.text("private_key"), unsigned)
+    if sig == "" {
+        return Json { ok: false, error: "GCP auth error: failed to sign service account JWT" }
+    }
+    return Json { ok: true, jwt: unsigned + "." + sig }
+}
+
+func tokenCacheKey(key: Json) string {
+    return key.text("client_email") + ":" + key.text("private_key_id")
+}
+
+export func invalidateAccessToken(key: Json) void {
+    tokenCache.remove(tokenCacheKey(key))
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for k in headers.keys() {
+        out = out.set(toLower(k), jsonValue(headers.text(k)))
+    }
+    return out
+}
+
+// Raw HTTP call returning Json { ok, status, rawBody, headers, error }
+export func gcpRawHttp(
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    headers: Json,
+    bodyStr: string,
+    hasBody: bool
+) Json {
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody {
+            req = req.set("body", jsonValue(bodyStr))
+        }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, rawBody: "", headers: Json {}, error: "GCP network error for " + url }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        return Json {
+            ok: status >= 200 && status < 300,
+            status,
+            rawBody,
+            headers: lowerHeaders(res.get("headers")),
+            error: ""
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, rawBody: "", headers: Json {}, error: "GCP network error for " + url }
+    }
+    status := res.num("status")
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: status >= 200 && status < 300,
+        status,
+        rawBody,
+        headers: lowerHeaders(res.get("headers")),
+        error: ""
+    }
+}
+
+export func fetchAccessTokenRaw(key: Json, httpService: HttpHostServices, scope: string) Json {
+    useScope := scope != "" ? scope : GCP_SCOPE
+    jwtRes := makeJwt(key, useScope)
+    if !jwtRes.flag("ok") {
+        return jwtRes
+    }
+    formBody := "grant_type=" + encodeUrlComponent("urn:ietf:params:oauth:grant-type:jwt-bearer") +
+        "&assertion=" + encodeUrlComponent(jwtRes.text("jwt"))
+    res := gcpRawHttp(
+        httpService,
+        "POST",
+        "https://oauth2.googleapis.com/token",
+        Json { "Content-Type": "application/x-www-form-urlencoded" },
+        formBody,
+        true
+    )
+    if !res.flag("ok") {
+        if res.num("status") == 0 {
+            return Json { ok: false, error: "GCP auth error: " + res.text("error") }
+        }
+        return Json { ok: false, error: "GCP auth error " + res.num("status") + ": " + res.text("rawBody") }
+    }
+    data := readJson(res.text("rawBody"))
+    accessToken := data.text("access_token")
+    if accessToken == "" {
+        return Json { ok: false, error: "GCP auth error: missing access_token in response" }
+    }
+    expSec := data.get("expires_in").kind() == "number" && finite(data.num("expires_in")) ? data.num("expires_in") : 3600
+    return Json { ok: true, token: accessToken, expiresInSec: expSec }
+}
+
+export func fetchAccessToken(key: Json, httpService: HttpHostServices) Json {
+    ck := tokenCacheKey(key)
+    curNow := now()
+    if tokenCache.has(ck) {
+        cached := tokenCache.getOr(ck, Json {})
+        if cached.num("expiresAt") > curNow + 60000 {
+            return Json { ok: true, token: cached.text("token") }
+        }
+    }
+    fresh := fetchAccessTokenRaw(key, httpService, GCP_SCOPE)
+    if !fresh.flag("ok") { return fresh }
+    tok := fresh.text("token")
+    expSec := fresh.num("expiresInSec")
+    tokenCache.put(ck, Json { token: tok, expiresAt: now() + expSec * 1000 })
+    return Json { ok: true, token: tok }
+}
+
+// ---------------------------------------------------------------------------
+// API Error formatting & disabled-API classification
+// ---------------------------------------------------------------------------
+
+export func isDisabledApiAnswer(status: number, body: string) bool {
+    if status != 403 { return false }
+    parsed := readJson(body)
+    if parsed.kind() != "object" { return false }
+    errObj := parsed.get("error")
+    if errObj.kind() != "object" { return false }
+    for d in errObj.rows("details") {
+        if d.text("reason") == "SERVICE_DISABLED" { return true }
+    }
+    for e in errObj.rows("errors") {
+        if e.text("reason") == "accessNotConfigured" { return true }
+    }
+    return false
+}
+
+func apiDisplayName(message: string, service: string) string {
+    cut := indexOf(message, " has not been used")
+    if cut > 0 {
+        name := trim(substring(message, 0, cut))
+        if name != "" { return name }
+    }
+    return service
+}
+
+export func describeDisabledApi(status: number, body: string, project: string) string {
+    if status != 403 { return "" }
+    parsed := readJson(body)
+    if parsed.kind() != "object" { return "" }
+    errObj := parsed.get("error")
+    if errObj.kind() != "object" { return "" }
+    var service = ""
+    var consumer = ""
+    for d in errObj.rows("details") {
+        if d.text("reason") == "SERVICE_DISABLED" {
+            meta := d.get("metadata")
+            service = meta.text("service")
+            consumer = stripPrefix(meta.text("consumer"), "projects/")
+            break
+        }
+    }
+    if service == "" { return "" }
+    target := project != "" ? project : consumer
+    name := apiDisplayName(errObj.text("message"), service)
+    where := target != "" ? " for project " + target : ""
+    link := target != ""
+        ? " Enable it at https://console.cloud.google.com/apis/library/" + service + "?project=" + encodeUrlComponent(target)
+        : " Enable it in the API library: https://console.cloud.google.com/apis/library/" + service
+    return "The " + name + " (" + service + ") is not enabled" + where + "." + link + ". It can take a few minutes to take effect."
+}
+
+export func makeGcpApiError(status: number, url: string, body: string, project: string) Json {
+    disabled := describeDisabledApi(status, body, project)
+    msg := disabled != "" ? disabled : ("GCP API " + status + " for " + url + ": " + body)
+    return Json {
+        ok: false,
+        status,
+        apiDisabled: isDisabledApiAnswer(status, body),
+        error: msg,
+        rawBody: body
+    }
+}
+
+export func formatGcpError(operation: string, status: number, body: string, project: string) string {
+    disabled := describeDisabledApi(status, body, project)
+    if disabled != "" { return disabled }
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" && errObj.get("message").kind() == "string" {
+            message := errObj.text("message")
+            st := errObj.get("status").kind() == "string" ? errObj.text("status") : ""
+            prefix := st != "" ? st : (operation + " failed (" + status + ")")
+            return prefix + ": " + message
+        }
+    }
+    truncated := len(body) > 400 ? substring(body, 0, 400) + "…" : body
+    return operation + " failed (" + status + "): " + truncated
+}
+
+export func parseFormArg(raw: Json) Json {
+    if raw.kind() == "object" {
+        var out = Json {}
+        for k in raw.keys() {
+            out = out.set(k, jsonValue(raw.text(k)))
+        }
+        return out
+    }
+    if raw.kind() != "string" { return Json {} }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        val := parsed.get(k)
+        out = out.set(k, jsonValue(val.present() ? val.asText() : ""))
+    }
+    return out
+}
+
+export func gcpStatus(s: string) string {
+    u := toUpper(s)
+    if includes(["RUNNING", "ACTIVE", "READY", "SERVING", "DEPLOYED", "SUCCEEDED", "ENABLED"], u) {
+        return "healthy"
+    }
+    if includes(["SUSPENDED", "MAINTENANCE", "FAILED_TO_START", "DEGRADED", "DISABLED", "DESTROY_SCHEDULED"], u) {
+        return "degraded"
+    }
+    if includes(["FAILED", "STOPPING", "TERMINATED", "DELETED", "DESTROYED"], u) {
+        return "error"
+    }
+    if includes(["CREATING", "UPDATING", "DEPLOYING", "PROVISIONING", "PENDING", "STAGING"], u) {
+        return "provisioning"
+    }
+    return "info"
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated GCP HTTP helpers
+// ---------------------------------------------------------------------------
+
+export func gcpAuthRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    bodyStr: string,
+    hasBody: bool,
+    extraHeaders: Json
+) Json {
+    key := ctx.get("key")
+    project := ctx.text("project")
+    tokRes := fetchAccessToken(key, httpService)
+    if !tokRes.flag("ok") {
+        return Json { ok: false, status: 0, apiDisabled: false, error: tokRes.text("error"), rawBody: "" }
+    }
+    var hdrs = Json { Authorization: "Bearer " + tokRes.text("token") }
+    if hasBody {
+        hdrs = hdrs.set("Content-Type", jsonValue("application/json"))
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            hdrs = hdrs.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    res := gcpRawHttp(httpService, method, url, hdrs, bodyStr, hasBody)
+    if res.num("status") == 401 {
+        invalidateAccessToken(key)
+        tokRes2 := fetchAccessToken(key, httpService)
+        if !tokRes2.flag("ok") {
+            return Json { ok: false, status: 401, apiDisabled: false, error: tokRes2.text("error"), rawBody: "" }
+        }
+        hdrs = hdrs.set("Authorization", jsonValue("Bearer " + tokRes2.text("token")))
+        res = gcpRawHttp(httpService, method, url, hdrs, bodyStr, hasBody)
+    }
+    if !res.flag("ok") {
+        if res.num("status") == 0 {
+            return Json { ok: false, status: 0, apiDisabled: false, error: res.text("error"), rawBody: "" }
+        }
+        return makeGcpApiError(res.num("status"), url, res.text("rawBody"), project)
+    }
+    raw := res.text("rawBody")
+    data := trim(raw) != "" ? readJson(raw) : Json {}
+    return Json { ok: true, status: res.num("status"), data, rawBody: raw, headers: res.get("headers") }
+}
+
+export func gcpGet(ctx: Json, httpService: HttpHostServices, url: string) Json {
+    return gcpAuthRequest(ctx, httpService, "GET", url, "", false, Json {})
+}
+
+export func gcpPost(ctx: Json, httpService: HttpHostServices, url: string, body: Json) Json {
+    return gcpAuthRequest(ctx, httpService, "POST", url, body.encode(), true, Json {})
+}
+
+export func gcpPut(ctx: Json, httpService: HttpHostServices, url: string, body: Json) Json {
+    return gcpAuthRequest(ctx, httpService, "PUT", url, body.encode(), true, Json {})
+}
+
+export func gcpPatch(ctx: Json, httpService: HttpHostServices, url: string, body: Json) Json {
+    return gcpAuthRequest(ctx, httpService, "PATCH", url, body.encode(), true, Json {})
+}
+
+export func gcpDelete(ctx: Json, httpService: HttpHostServices, url: string) Json {
+    return gcpAuthRequest(ctx, httpService, "DELETE", url, "", false, Json {})
+}
+
+export func gcpFetchRaw(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    bodyStr: string,
+    hasBody: bool,
+    extraHeaders: Json
+) Json {
+    key := ctx.get("key")
+    tokRes := fetchAccessToken(key, httpService)
+    if !tokRes.flag("ok") {
+        return Json { ok: false, status: 0, rawBody: "", headers: Json {}, error: tokRes.text("error") }
+    }
+    var hdrs = Json {
+        Authorization: "Bearer " + tokRes.text("token"),
+        "Content-Type": "application/json"
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            hdrs = hdrs.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    return gcpRawHttp(httpService, method, url, hdrs, bodyStr, hasBody)
+}
+
+// ---------------------------------------------------------------------------
+// Pagination, list-error handling, and lister shared helpers
+// ---------------------------------------------------------------------------
+
+export func lastSegment(value: string) string {
+    if value == "" { return "" }
+    parts := split(value, "/")
+    return trim(parts[parts.length - 1])
+}
+
+export func joinRefs(values: string[]) string {
+    var seen: Dict<bool> = dict<bool>()
+    var out: string[] = []
+    for v in values {
+        if v != "" && !seen.has(v) {
+            seen.put(v, true)
+            out.push(v)
+        }
+    }
+    return join(out, ", ")
+}
+
+func appendQueryParams(baseUrl: string, params: Json, pageToken: string) string {
+    var parts: string[] = []
+    if params.kind() == "object" {
+        for k in params.keys() {
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(params.text(k)))
+        }
+    }
+    if pageToken != "" {
+        parts.push("pageToken=" + encodeUrlComponent(pageToken))
+    }
+    if parts.length == 0 { return baseUrl }
+    sep := contains(baseUrl, "?") ? "&" : "?"
+    return baseUrl + sep + join(parts, "&")
+}
+
+func urlPathname(rawUrl: string) string {
+    schemeIdx := indexOf(rawUrl, "://")
+    afterScheme := schemeIdx >= 0 ? substring(rawUrl, schemeIdx + 3, len(rawUrl)) : rawUrl
+    slashIdx := indexOf(afterScheme, "/")
+    if slashIdx < 0 { return "/" }
+    rest := substring(afterScheme, slashIdx, len(afterScheme))
+    qIdx := indexOf(rest, "?")
+    return qIdx >= 0 ? substring(rest, 0, qIdx) : rest
+}
+
+export func isLocationPlaceholder(row: Json) bool {
+    return row.kind() == "object" && endsWith(row.text("name"), "/instances/-")
+}
+
+func warnsUnreachable(val: Json) bool {
+    if val.kind() != "object" { return false }
+    w := val.get("warning")
+    return w.kind() == "object" && w.text("code") == "UNREACHABLE"
+}
+
+export func saysPartWentUnread(body: Json) bool {
+    if body.kind() != "object" { return false }
+    fields := ["unreachable", "unreachables", "failedLocations", "failedLocation", "missingZones"]
+    for field in fields {
+        val := body.get(field)
+        if val.kind() == "array" && val.list().length > 0 {
+            return true
+        }
+    }
+    if warnsUnreachable(body) { return true }
+    items := body.get("items")
+    if items.kind() == "object" {
+        for k in items.keys() {
+            if warnsUnreachable(items.get(k)) { return true }
+        }
+    }
+    insts := body.get("instances")
+    if insts.kind() == "array" {
+        for row in insts.list() {
+            if isLocationPlaceholder(row) { return true }
+        }
+    }
+    return false
+}
+
+export func listerGet(ctx: Json, httpService: HttpHostServices, accountId: string, typeId: string, url: string) Json {
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    if saysPartWentUnread(data) {
+        kept := reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, typeId, "")] })
+        if !kept {
+            return Json {
+                ok: false,
+                status: 200,
+                apiDisabled: false,
+                error: "GCP answered part of this list, naming locations it could not reach: " + url
+            }
+        }
+    }
+    return res
+}
+
+export func gcpPaginate(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    typeId: string,
+    baseUrl: string,
+    listKey: string,
+    params: Json
+) Json {
+    path := urlPathname(baseUrl)
+    var results: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_LIST_PAGES {
+        url := appendQueryParams(baseUrl, params, pageToken)
+        res := listerGet(ctx, httpService, accountId, typeId, url)
+        if !res.flag("ok") { return res }
+        body := res.get("data")
+        if body.kind() != "object" {
+            return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list error at " + path + ": expected object for " + listKey }
+        }
+        items := body.get(listKey)
+        if items.present() {
+            if items.kind() != "array" {
+                return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list error at " + path + ": expected array for " + listKey }
+            }
+            for row in items.list() {
+                results.push(row)
+            }
+        }
+        next := body.text("nextPageToken")
+        if next == "" {
+            return Json { ok: true, items: results }
+        }
+        if results.length >= MAX_LIST_ROWS {
+            return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list truncated at " + path + " after " + results.length + " items" }
+        }
+        pageToken = next
+        page = page + 1
+    }
+    return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list truncated at " + path + " after " + MAX_LIST_PAGES + " pages" }
+}
+
+export func gcpPaginatePlain(
+    ctx: Json,
+    httpService: HttpHostServices,
+    baseUrl: string,
+    listKey: string,
+    params: Json
+) Json {
+    path := urlPathname(baseUrl)
+    var results: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_LIST_PAGES {
+        url := appendQueryParams(baseUrl, params, pageToken)
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") { return res }
+        body := res.get("data")
+        if body.kind() != "object" {
+            return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list error at " + path + ": expected object" }
+        }
+        items := body.get(listKey)
+        if items.present() {
+            if items.kind() != "array" {
+                return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list error at " + path + ": expected array for " + listKey }
+            }
+            for row in items.list() {
+                results.push(row)
+            }
+        }
+        next := body.text("nextPageToken")
+        if next == "" {
+            return Json { ok: true, items: results }
+        }
+        if results.length >= MAX_LIST_ROWS {
+            return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list truncated at " + path }
+        }
+        pageToken = next
+        page = page + 1
+    }
+    return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud list truncated at " + path }
+}
+
+export func gcpPaginateAggregated(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    typeId: string,
+    baseUrl: string,
+    innerKey: string
+) Json {
+    path := urlPathname(baseUrl)
+    var results: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_LIST_PAGES {
+        url := appendQueryParams(baseUrl, Json {}, pageToken)
+        res := listerGet(ctx, httpService, accountId, typeId, url)
+        if !res.flag("ok") { return res }
+        body := res.get("data")
+        itemsObj := body.get("items")
+        if itemsObj.present() && itemsObj.kind() != "object" {
+            return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud aggregated list error at " + path + ": expected object for items" }
+        }
+        if itemsObj.kind() == "object" {
+            for scopeKey in itemsObj.keys() {
+                scopeData := itemsObj.get(scopeKey)
+                scopeItems := scopeData.get(innerKey)
+                if scopeItems.kind() == "array" {
+                    for row in scopeItems.list() {
+                        results.push(row)
+                    }
+                }
+            }
+        }
+        next := body.text("nextPageToken")
+        if next == "" {
+            return Json { ok: true, items: results }
+        }
+        if results.length >= MAX_LIST_ROWS {
+            return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud aggregated list truncated at " + path }
+        }
+        pageToken = next
+        page = page + 1
+    }
+    return Json { ok: false, status: 200, apiDisabled: false, error: "Google Cloud aggregated list truncated at " + path }
+}
+
+export func isApiDisabledRes(res: Json) bool {
+    return res.flag("apiDisabled")
+}
+
+export func isPermissionRefusalRes(res: Json) bool {
+    if res.num("status") != 403 { return false }
+    return !testPattern("limit.?exceeded|quota.?exceeded|RESOURCE_EXHAUSTED", "i", res.text("error"))
+}
+
+export func isWholeTypeRefusalRes(res: Json) bool {
+    return isPermissionRefusalRes(res) && !isApiDisabledRes(res)
+}
+
+export func isRegionRefusalRes(res: Json) bool {
+    st := res.num("status")
+    if st == 400 || st == 404 || st == 501 { return true }
+    return isPermissionRefusalRes(res)
+}
+
+export func isParentGoneRes(res: Json) bool {
+    return res.num("status") == 404
+}
+
+// Parse an ISO-8601 UTC timestamp like "2026-05-01T12:34:56.789Z" or "2026-05-01" to epoch ms.
+export func parseIsoMillis(raw: string) number {
+    t := trim(raw)
+    if t == "" { return -1 }
+    m := findMatches("^(\\d{4})-(\\d{2})-(\\d{2})(?:[T ](\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d+))?(?:Z|([+-])(\\d{2}):?(\\d{2}))?)?", "", t).list()
+    if m.length == 0 { return -1 }
+    g := m[0].list()
+    if g.length < 4 { return -1 }
+    yr := readJson(g[1].asText()).asNum()
+    mo := readJson(g[2].asText()).asNum()
+    dy := readJson(g[3].asText()).asNum()
+    var baseMs = utcMillis(yr, mo, dy)
+    if g.length >= 7 && g[4].kind() == "string" && g[4].asText() != "" {
+        hr := readJson(g[4].asText()).asNum()
+        mn := readJson(g[5].asText()).asNum()
+        sc := readJson(g[6].asText()).asNum()
+        var fracMs = 0
+        if g.length >= 8 && g[7].kind() == "string" && g[7].asText() != "" {
+            fStr := g[7].asText()
+            if len(fStr) >= 3 {
+                fracMs = readJson(substring(fStr, 0, 3)).asNum()
+            } else if len(fStr) == 2 {
+                fracMs = readJson(fStr).asNum() * 10
+            } else if len(fStr) == 1 {
+                fracMs = readJson(fStr).asNum() * 100
+            }
+        }
+        baseMs = baseMs + ((hr * 60 + mn) * 60 + sc) * 1000 + fracMs
+        if g.length >= 11 && g[8].kind() == "string" && g[8].asText() != "" {
+            sign := g[8].asText() == "+" ? -1 : 1
+            offH := readJson(g[9].asText()).asNum()
+            offM := readJson(g[10].asText()).asNum()
+            baseMs = baseMs + sign * (offH * 60 + offM) * 60 * 1000
+        }
+    }
+    return baseMs
+}
+
+// Parse a decimal string into a finite number, or return fallback.
+export func parseNumOr(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    p := readJson(t)
+    if p.kind() == "number" && finite(p.asNum()) {
+        return p.asNum()
+    }
+    return fallback
+}
+
+// Strip trailing single-letter zone suffix like "-a" from a zone name.
+export func stripZoneLetter(zone: string) string {
+    if len(zone) > 2 && testPattern("-[a-z]$", "", zone) {
+        return substring(zone, 0, len(zone) - 2)
+    }
+    return zone
+}

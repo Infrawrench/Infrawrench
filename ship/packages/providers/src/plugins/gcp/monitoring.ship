@@ -1,0 +1,1079 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { contains, join, split, toLower } from "std/str"
+import { ceil, finite, max, min } from "std/math"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { gcpFetchRaw, gcpGet, parseNumOr } from "./api"
+
+const PERCENT = 100
+
+func jsonStr(val: Json, fallback: string) string {
+    if !val.present() || val.kind() == "null" { return fallback }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "boolean" { return val.asBool() ? "true" : "false" }
+    return val.encode()
+}
+
+func jsonTruthy(val: Json) bool {
+    if !val.present() || val.kind() == "null" { return false }
+    if val.kind() == "string" { return val.asText() != "" }
+    if val.kind() == "number" { return val.asNum() != 0 }
+    if val.kind() == "boolean" { return val.asBool() }
+    return true
+}
+
+func firstNonNull(obj: Json, fieldKeys: string[]) Json {
+    if obj.kind() != "object" { return jsonValue(null) }
+    for k in fieldKeys {
+        v := obj.get(k)
+        if v.present() && v.kind() != "null" { return v }
+    }
+    return jsonValue(null)
+}
+
+func containsAny(haystack: string, needles: string[]) bool {
+    for n in needles {
+        if contains(haystack, n) { return true }
+    }
+    return false
+}
+
+export func fetchDashboardStats(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    resourceTypeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    resObj := loadOne(resourceTypeId, resourceId, accountId)
+    if !resObj.flag("ok") {
+        return Json { ok: false, error: resObj.text("error") }
+    }
+    resource := resObj.get("resource")
+    f := resource.get("fields")
+    ro := resource.get("resolvedOutputs")
+
+    if resourceTypeId == "gce-instance" {
+        status := jsonStr(f.get("status"), "unknown")
+        variant := status == "RUNNING" ? "status-healthy" : (status == "TERMINATED" ? "status-error" : "status-degraded")
+        var stats: Json[] = [
+            Json { label: "Status", value: status, variant },
+            Json { label: "Machine Type", value: jsonStr(f.get("machineType"), "") },
+            Json { label: "Zone", value: jsonStr(f.get("zone"), "") }
+        ]
+        if jsonTruthy(ro.get("publicIp")) {
+            stats.push(Json { label: "Public IP", value: jsonStr(ro.get("publicIp"), "") })
+        }
+        return Json { ok: true, stats }
+    }
+
+    if resourceTypeId == "cloud-sql-instance" {
+        state := jsonStr(f.get("state"), "unknown")
+        variant := state == "RUNNABLE" ? "status-healthy" : (state == "STOPPED" ? "status-error" : "status-degraded")
+        stats := [
+            Json { label: "State", value: state, variant },
+            Json { label: "Engine", value: jsonStr(f.get("databaseVersion"), "") },
+            Json { label: "Tier", value: jsonStr(f.get("tier"), "") },
+            Json { label: "Region", value: jsonStr(f.get("region"), "") }
+        ]
+        return Json { ok: true, stats }
+    }
+
+    if resourceTypeId == "cloud-run-service" {
+        var stats: Json[] = [Json { label: "Region", value: jsonStr(f.get("region"), "") }]
+        if jsonTruthy(f.get("url")) {
+            stats.push(Json { label: "URL", value: jsonStr(f.get("url"), "") })
+        }
+        return Json { ok: true, stats }
+    }
+
+    if resourceTypeId == "gke-cluster" {
+        status := jsonStr(f.get("status"), "unknown")
+        variant := status == "RUNNING" ? "status-healthy" : "status-degraded"
+        stats := [
+            Json { label: "Status", value: status, variant },
+            Json { label: "Location", value: jsonStr(f.get("location"), "") },
+            Json { label: "Nodes", value: jsonStr(f.get("nodeCount"), "0") }
+        ]
+        return Json { ok: true, stats }
+    }
+
+    if resourceTypeId == "backend-service" {
+        stats := [
+            Json { label: "Protocol", value: jsonStr(f.get("protocol"), "—") },
+            Json { label: "Scheme", value: jsonStr(f.get("loadBalancingScheme"), "—") },
+            Json { label: "Backends", value: jsonStr(f.get("backendCount"), "0") },
+            Json { label: "Health checks", value: jsonStr(f.get("healthCheckCount"), "0") }
+        ]
+        return Json { ok: true, stats }
+    }
+
+    // Generic fallback: show key fields from the resource
+    var stats: Json[] = []
+    statusVal := firstNonNull(f, ["status", "state", "phase"])
+    if statusVal.present() && statusVal.kind() != "null" {
+        rawStatus := jsonStr(statusVal, "")
+        s := toLower(rawStatus)
+        var variant = "default"
+        if containsAny(s, ["running", "active", "available", "ready", "enabled", "healthy", "succeeded", "runnable"]) {
+            variant = "status-healthy"
+        } else if containsAny(s, ["error", "failed", "terminated", "deleted", "unhealthy"]) {
+            variant = "status-error"
+        } else if containsAny(s, ["pending", "creating", "updating", "stopping", "degraded", "warning"]) {
+            variant = "status-degraded"
+        }
+        stats.push(Json { label: "Status", value: rawStatus, variant })
+    }
+    typeVal := firstNonNull(f, ["type", "kind", "engine", "instanceType", "tier", "machineType", "size", "databaseVersion"])
+    if typeVal.present() && typeVal.kind() != "null" {
+        stats.push(Json { label: "Type", value: jsonStr(typeVal, "") })
+    }
+    regionVal := firstNonNull(f, ["region", "location", "zone"])
+    if regionVal.present() && regionVal.kind() != "null" {
+        stats.push(Json { label: "Region", value: jsonStr(regionVal, "") })
+    }
+    return Json { ok: true, stats }
+}
+
+// Alignment period scaled to the window so long ranges stay around 300
+// points per series instead of one per minute.
+export func alignmentPeriodSeconds(startMs: number, endMs: number) number {
+    rangeSec := max(0, (endMs - startMs) / 1000)
+    return max(60, ceil(rangeSec / 300 / 60) * 60)
+}
+
+func specRate(metric: string, label: string, unit: string, filter: string) Json {
+    return Json {
+        metric,
+        label,
+        unit,
+        aligner: "ALIGN_RATE",
+        reducer: "REDUCE_SUM",
+        scale: 1,
+        filter,
+        perMetric: "",
+        perReducer: ""
+    }
+}
+
+func specP95(metric: string, label: string, unit: string, scale: number, filter: string) Json {
+    return Json {
+        metric,
+        label,
+        unit,
+        aligner: "ALIGN_DELTA",
+        reducer: "REDUCE_PERCENTILE_95",
+        scale,
+        filter,
+        perMetric: "",
+        perReducer: ""
+    }
+}
+
+func specGauge(metric: string, label: string, unit: string, reducer: string, scale: number, filter: string) Json {
+    return Json {
+        metric,
+        label,
+        unit,
+        aligner: "ALIGN_MEAN",
+        reducer: reducer != "" ? reducer : "REDUCE_SUM",
+        scale,
+        filter,
+        perMetric: "",
+        perReducer: ""
+    }
+}
+
+func specDelta(metric: string, label: string, unit: string, reducer: string, filter: string) Json {
+    return Json {
+        metric,
+        label,
+        unit,
+        aligner: "ALIGN_DELTA",
+        reducer,
+        scale: 1,
+        filter,
+        perMetric: "",
+        perReducer: ""
+    }
+}
+
+func specPercentOf(metric: string, limitMetric: string, label: string) Json {
+    return Json {
+        metric,
+        label,
+        unit: "%",
+        aligner: "ALIGN_MEAN",
+        reducer: "REDUCE_SUM",
+        scale: PERCENT,
+        filter: "",
+        perMetric: limitMetric,
+        perReducer: "REDUCE_MAX"
+    }
+}
+
+func labelEq(key: string, value: string) string {
+    return "resource.labels." + key + "=\"" + value + "\""
+}
+
+func resTypeEq(t: string) string {
+    return "resource.type=\"" + t + "\""
+}
+
+func metricPlan(resourceTypeId: string, fields: Json, project: string) Json {
+    name := jsonStr(fields.get("name"), "")
+    region := jsonStr(fields.get("region"), "")
+    location := jsonStr(fields.get("location"), "")
+
+    if resourceTypeId == "gce-instance" {
+        numericId := jsonStr(fields.get("numericId"), "")
+        if numericId == "" { return Json { found: false } }
+        p := "compute.googleapis.com/instance/"
+        diskFilter := join([
+            "metric.labels.state=\"used\"",
+            "metric.labels.device!=starts_with(\"/dev/loop\")",
+            "metric.labels.device!=starts_with(\"loop\")"
+        ], " AND ")
+        return Json {
+            found: true,
+            scope: [resTypeEq("gce_instance"), labelEq("instance_id", numericId)],
+            series: [
+                specGauge(p + "cpu/utilization", "CPU Utilization", "%", "REDUCE_SUM", PERCENT, ""),
+                specRate(p + "network/received_bytes_count", "Network Received", "bytes/s", ""),
+                specRate(p + "network/sent_bytes_count", "Network Sent", "bytes/s", ""),
+                specRate(p + "disk/read_bytes_count", "Disk Read", "bytes/s", ""),
+                specRate(p + "disk/write_bytes_count", "Disk Write", "bytes/s", ""),
+                specRate(p + "disk/read_ops_count", "Disk Read Ops", "ops/s", ""),
+                specRate(p + "disk/write_ops_count", "Disk Write Ops", "ops/s", ""),
+                specGauge(p + "memory/balloon/ram_used", "Memory Used", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge("agent.googleapis.com/disk/percent_used", "Disk Used (fullest volume)", "%", "REDUCE_MAX", 1, diskFilter)
+            ]
+        }
+    }
+
+    if resourceTypeId == "cloud-run-service" || resourceTypeId == "cloud-function" {
+        if name == "" { return Json { found: false } }
+        p := "run.googleapis.com/"
+        var scope: string[] = [resTypeEq("cloud_run_revision"), labelEq("service_name", name)]
+        if region != "" { scope.push(labelEq("location", region)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specRate(p + "request_count", "Request Rate", "req/s", ""),
+                specRate(p + "request_count", "5xx Responses", "req/s", "metric.labels.response_code_class=\"5xx\""),
+                specP95(p + "request_latencies", "Request Latency (p95)", "ms", 1, ""),
+                specGauge(p + "container/instance_count", "Container Instances", "instances", "REDUCE_SUM", 1, ""),
+                specP95(p + "container/cpu/utilizations", "CPU Utilization (p95)", "%", PERCENT, ""),
+                specP95(p + "container/memory/utilizations", "Memory Utilization (p95)", "%", PERCENT, ""),
+                specRate(p + "container/network/received_bytes_count", "Network Received", "bytes/s", ""),
+                specRate(p + "container/network/sent_bytes_count", "Network Sent", "bytes/s", ""),
+                specP95(p + "container/startup_latencies", "Startup Latency (p95)", "ms", 1, ""),
+                specRate(p + "container/billable_instance_time", "Billable Instance Time", "instance-s/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "cloud-run-job" {
+        if name == "" { return Json { found: false } }
+        p := "run.googleapis.com/"
+        var scope: string[] = [resTypeEq("cloud_run_job"), labelEq("job_name", name)]
+        if region != "" { scope.push(labelEq("location", region)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specRate(p + "job/completed_execution_count", "Completed Executions", "executions/s", ""),
+                specGauge(p + "job/running_executions", "Running Executions", "executions", "REDUCE_SUM", 1, ""),
+                specRate(p + "job/completed_task_attempt_count", "Completed Task Attempts", "attempts/s", ""),
+                specGauge(p + "job/running_task_attempts", "Running Task Attempts", "attempts", "REDUCE_SUM", 1, ""),
+                specP95(p + "container/cpu/utilizations", "CPU Utilization (p95)", "%", PERCENT, ""),
+                specP95(p + "container/memory/utilizations", "Memory Utilization (p95)", "%", PERCENT, ""),
+                specRate(p + "container/billable_instance_time", "Billable Instance Time", "instance-s/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "cloud-tasks-queue" {
+        if name == "" { return Json { found: false } }
+        p := "cloudtasks.googleapis.com/"
+        var scope: string[] = [resTypeEq("cloud_tasks_queue"), labelEq("queue_id", name)]
+        if region != "" { scope.push(labelEq("location", region)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specGauge(p + "queue/depth", "Queue Depth", "tasks", "REDUCE_SUM", 1, ""),
+                specRate(p + "queue/task_attempt_count", "Task Attempts", "attempts/s", ""),
+                specP95(p + "queue/task_attempt_delays", "Attempt Delay (p95)", "ms", 1, ""),
+                specRate(p + "api/request_count", "API Requests", "req/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "backend-service" {
+        if name == "" { return Json { found: false } }
+        p := "loadbalancing.googleapis.com/https/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("https_lb_rule"), labelEq("backend_target_name", name)],
+            series: [
+                specRate(p + "backend_request_count", "Backend requests", "req/s", ""),
+                specRate(p + "backend_request_count", "Backend 5xx", "req/s", "metric.labels.response_code_class=500"),
+                specP95(p + "backend_latencies", "Backend latency (p95)", "ms", 1, ""),
+                specP95(p + "total_latencies", "Total latency (p95)", "ms", 1, ""),
+                specRate(p + "backend_request_bytes_count", "Request bytes", "bytes/s", ""),
+                specRate(p + "backend_response_bytes_count", "Response bytes", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "cloud-nat" {
+        if name == "" { return Json { found: false } }
+        p := "router.googleapis.com/nat/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("nat_gateway"), labelEq("gateway_name", name)],
+            series: [
+                specGauge(p + "port_usage", "Port usage (max per VM)", "ports", "REDUCE_MAX", 1, ""),
+                specGauge(p + "open_connections", "Open connections", "connections", "REDUCE_SUM", 1, ""),
+                specRate(p + "new_connections_count", "New connections", "connections/s", ""),
+                specRate(p + "sent_bytes_count", "Sent bytes", "bytes/s", ""),
+                specRate(p + "received_bytes_count", "Received bytes", "bytes/s", ""),
+                specRate(p + "sent_packets_count", "Sent packets", "packets/s", ""),
+                specRate(p + "dropped_sent_packets_count", "Dropped sent packets", "packets/s", ""),
+                specRate(p + "dropped_received_packets_count", "Dropped received packets", "packets/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "cloudsql-instance" {
+        if name == "" { return Json { found: false } }
+        p := "cloudsql.googleapis.com/database/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("cloudsql_database"), labelEq("database_id", project + ":" + name)],
+            series: [
+                specGauge(p + "cpu/utilization", "CPU Utilization", "%", "REDUCE_SUM", PERCENT, ""),
+                specGauge(p + "memory/utilization", "Memory Utilization", "%", "REDUCE_SUM", PERCENT, ""),
+                specGauge(p + "disk/utilization", "Disk Utilization", "%", "REDUCE_SUM", PERCENT, ""),
+                specGauge(p + "disk/bytes_used", "Disk Used", "bytes", "REDUCE_SUM", 1, ""),
+                specPercentOf(p + "disk/bytes_used", p + "disk/storage_auto_increase_limit", "Disk Used of Auto-Increase Limit"),
+                specGauge(p + "network/connections", "Connections", "connections", "REDUCE_SUM", 1, ""),
+                specGauge(p + "postgresql/num_backends", "PostgreSQL Connections", "connections", "REDUCE_SUM", 1, ""),
+                specPercentOf(p + "network/connections", p + "mysql/max_connections", "MySQL Connections Used"),
+                specRate(p + "disk/read_ops_count", "Disk Read IO", "ops/s", ""),
+                specRate(p + "disk/write_ops_count", "Disk Write IO", "ops/s", ""),
+                specRate(p + "network/received_bytes_count", "Network Received", "bytes/s", ""),
+                specRate(p + "network/sent_bytes_count", "Network Sent", "bytes/s", ""),
+                specRate(p + "mysql/queries", "MySQL Queries", "queries/s", ""),
+                specRate(p + "postgresql/transaction_count", "PostgreSQL Transactions", "tx/s", ""),
+                specGauge(p + "replication/replica_lag", "Replica Lag", "s", "REDUCE_MAX", 1, "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "pubsub-topic" {
+        if name == "" { return Json { found: false } }
+        p := "pubsub.googleapis.com/topic/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("pubsub_topic"), labelEq("topic_id", name)],
+            series: [
+                specRate(p + "send_request_count", "Publish Requests", "req/s", ""),
+                specP95(p + "send_request_latencies", "Publish Latency (p95)", "ms", 0.001, ""),
+                specRate(p + "byte_cost", "Byte Cost", "bytes/s", ""),
+                specGauge(p + "num_retained_messages", "Retained Messages", "messages", "REDUCE_SUM", 1, ""),
+                specGauge(p + "retained_bytes", "Retained Bytes", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "oldest_retained_message_age", "Oldest Retained Age", "s", "REDUCE_MAX", 1, "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "pubsub-subscription" {
+        if name == "" { return Json { found: false } }
+        p := "pubsub.googleapis.com/subscription/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("pubsub_subscription"), labelEq("subscription_id", name)],
+            series: [
+                specGauge(p + "num_undelivered_messages", "Undelivered Messages", "messages", "REDUCE_SUM", 1, ""),
+                specGauge(p + "backlog_bytes", "Backlog Size", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "oldest_unacked_message_age", "Oldest Unacked Age", "s", "REDUCE_MAX", 1, ""),
+                specRate(p + "sent_message_count", "Sent Messages", "msg/s", ""),
+                specRate(p + "ack_message_count", "Acked Messages", "msg/s", ""),
+                specP95(p + "ack_latencies", "Ack Latency (p95)", "ms", 1, ""),
+                specRate(p + "pull_request_count", "Pull Requests", "req/s", ""),
+                specRate(p + "push_request_count", "Push Requests", "req/s", ""),
+                specRate(p + "dead_letter_message_count", "Dead-Lettered Messages", "msg/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "alloydb-instance" {
+        if name == "" { return Json { found: false } }
+        p := "alloydb.googleapis.com/instance/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("alloydb.googleapis.com/Instance"), labelEq("instance_id", name)],
+            series: [
+                specGauge(p + "cpu/average_utilization", "CPU Utilization", "%", "REDUCE_MEAN", 1, ""),
+                specGauge(p + "memory/min_available_memory", "Available Memory", "bytes", "REDUCE_MIN", 1, ""),
+                specGauge(p + "postgres/total_connections", "Connections", "connections", "REDUCE_SUM", 1, ""),
+                specPercentOf(p + "postgres/average_connections", p + "postgres/connections_limit", "Connections Used (per node)"),
+                specRate(p + "postgresql/new_connections_count", "New Connections", "connections/s", ""),
+                specRate(p + "postgres/transaction_count", "Transactions", "tx/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "memorystore-redis" {
+        if name == "" || region == "" { return Json { found: false } }
+        p := "redis.googleapis.com/"
+        instLabel := "projects/" + project + "/locations/" + region + "/instances/" + name
+        return Json {
+            found: true,
+            scope: [resTypeEq("redis_instance"), labelEq("instance_id", instLabel)],
+            series: [
+                specRate(p + "stats/cpu_utilization", "CPU Usage", "vCPU", ""),
+                specGauge(p + "stats/memory/usage_ratio", "Memory Usage", "%", "REDUCE_MAX", PERCENT, ""),
+                specGauge(p + "clients/connected", "Connected Clients", "clients", "REDUCE_SUM", 1, ""),
+                specRate(p + "commands/calls", "Commands", "ops/s", ""),
+                specGauge(p + "stats/cache_hit_ratio", "Cache Hit Ratio", "%", "REDUCE_MEAN", PERCENT, ""),
+                specGauge(p + "keyspace/keys", "Keys", "keys", "REDUCE_MAX", 1, ""),
+                specRate(p + "stats/evicted_keys", "Evicted Keys", "keys/s", ""),
+                specRate(p + "stats/network_traffic", "Network Traffic", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "memorystore-valkey" {
+        if name == "" { return Json { found: false } }
+        p := "memorystore.googleapis.com/instance/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("memorystore.googleapis.com/Instance"), labelEq("instance_id", name)],
+            series: [
+                specGauge(p + "cpu/average_utilization", "CPU Utilization", "%", "REDUCE_MEAN", PERCENT, ""),
+                specGauge(p + "memory/average_utilization", "Memory Utilization", "%", "REDUCE_MEAN", PERCENT, ""),
+                specGauge(p + "memory/maximum_utilization", "Memory Utilization (busiest node)", "%", "REDUCE_MAX", PERCENT, ""),
+                specGauge(p + "memory/total_used_memory", "Used Memory", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "clients/total_connected_clients", "Connected Clients", "clients", "REDUCE_SUM", 1, ""),
+                specRate(p + "commandstats/total_calls_count", "Commands", "ops/s", ""),
+                specGauge(p + "keyspace/total_keys", "Keys", "keys", "REDUCE_SUM", 1, ""),
+                specRate(p + "stats/total_keyspace_hits_count", "Keyspace Hits", "hits/s", ""),
+                specRate(p + "stats/total_keyspace_misses_count", "Keyspace Misses", "misses/s", ""),
+                specRate(p + "stats/total_evicted_keys_count", "Evicted Keys", "keys/s", ""),
+                specRate(p + "stats/total_net_input_bytes_count", "Network In", "bytes/s", ""),
+                specRate(p + "stats/total_net_output_bytes_count", "Network Out", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "memorystore-memcached" {
+        if name == "" { return Json { found: false } }
+        p := "memcache.googleapis.com/node/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("memcache_node"), labelEq("instance_id", name)],
+            series: [
+                specGauge(p + "cpu/utilization", "CPU Utilization", "%", "REDUCE_MEAN", PERCENT, ""),
+                specGauge(p + "hit_ratio", "Hit Ratio", "%", "REDUCE_MEAN", PERCENT, ""),
+                specGauge(p + "items", "Items", "items", "REDUCE_SUM", 1, ""),
+                specGauge(p + "active_connections", "Active Connections", "connections", "REDUCE_SUM", 1, ""),
+                specRate(p + "operation_count", "Operations", "ops/s", ""),
+                specRate(p + "eviction_count", "Evictions", "items/s", ""),
+                specRate(p + "received_bytes_count", "Received", "bytes/s", ""),
+                specRate(p + "sent_bytes_count", "Sent", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "gke-cluster" {
+        if name == "" { return Json { found: false } }
+        p := "kubernetes.io/"
+        var nodeClauses: string[] = [resTypeEq("k8s_node"), labelEq("cluster_name", name)]
+        var contClauses: string[] = [resTypeEq("k8s_container"), labelEq("cluster_name", name)]
+        if location != "" {
+            nodeClauses.push(labelEq("location", location))
+            contClauses.push(labelEq("location", location))
+        }
+        nodeFilter := join(nodeClauses, " AND ")
+        contFilter := join(contClauses, " AND ")
+        return Json {
+            found: true,
+            scope: [],
+            series: [
+                specGauge(p + "node/cpu/allocatable_utilization", "Node Count", "nodes", "REDUCE_COUNT", 1, nodeFilter),
+                specGauge(p + "node/cpu/allocatable_utilization", "Node CPU (allocatable)", "%", "REDUCE_MEAN", PERCENT, nodeFilter),
+                specRate(p + "node/cpu/core_usage_time", "CPU Usage", "cores", nodeFilter),
+                specGauge(p + "node/memory/used_bytes", "Memory Used", "bytes", "REDUCE_SUM", 1, nodeFilter),
+                specRate(p + "node/network/received_bytes_count", "Network Received", "bytes/s", nodeFilter),
+                specRate(p + "node/network/sent_bytes_count", "Network Sent", "bytes/s", nodeFilter),
+                specDelta(p + "container/restart_count", "Container Restarts", "restarts", "REDUCE_SUM", contFilter)
+            ]
+        }
+    }
+
+    if resourceTypeId == "gcs-bucket" {
+        if name == "" { return Json { found: false } }
+        p := "storage.googleapis.com/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("gcs_bucket"), labelEq("bucket_name", name)],
+            series: [
+                specGauge(p + "storage/v2/total_bytes", "Total Bytes", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "storage/v2/total_count", "Object Count", "objects", "REDUCE_SUM", 1, ""),
+                specRate(p + "api/request_count", "API Requests", "req/s", ""),
+                specRate(p + "network/sent_bytes_count", "Sent", "bytes/s", ""),
+                specRate(p + "network/received_bytes_count", "Received", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "bigquery-dataset" {
+        if name == "" { return Json { found: false } }
+        p := "bigquery.googleapis.com/storage/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("bigquery_dataset"), labelEq("dataset_id", name)],
+            series: [
+                specGauge(p + "stored_bytes", "Stored Bytes", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "table_count", "Tables", "tables", "REDUCE_SUM", 1, ""),
+                specRate(p + "uploaded_bytes", "Uploaded", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "spanner-instance" {
+        if name == "" { return Json { found: false } }
+        p := "spanner.googleapis.com/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("spanner_instance"), labelEq("instance_id", name)],
+            series: [
+                specGauge(p + "instance/cpu/utilization", "CPU Utilization", "%", "REDUCE_SUM", PERCENT, ""),
+                specGauge(p + "instance/storage/used_bytes", "Storage Used", "bytes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "instance/storage/utilization", "Storage Utilization", "%", "REDUCE_MAX", PERCENT, ""),
+                specGauge(p + "instance/node_count", "Nodes", "nodes", "REDUCE_SUM", 1, ""),
+                specGauge(p + "instance/processing_units", "Processing Units", "PU", "REDUCE_SUM", 1, ""),
+                specGauge(p + "instance/session_count", "Sessions", "sessions", "REDUCE_SUM", 1, ""),
+                specGauge(p + "api/request_count", "API Requests", "req/s", "REDUCE_SUM", 1, ""),
+                specP95(p + "api/request_latencies", "Request Latency (p95)", "ms", 1000, "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "bigtable-instance" {
+        if name == "" { return Json { found: false } }
+        p := "bigtable.googleapis.com/"
+        clusterFilter := join([resTypeEq("bigtable_cluster"), labelEq("instance", name)], " AND ")
+        tableFilter := join([resTypeEq("bigtable_table"), labelEq("instance", name)], " AND ")
+        return Json {
+            found: true,
+            scope: [],
+            series: [
+                specGauge(p + "cluster/cpu_load", "CPU Load (busiest cluster)", "%", "REDUCE_MAX", PERCENT, clusterFilter),
+                specGauge(p + "cluster/storage_utilization", "Storage Utilization", "%", "REDUCE_MAX", PERCENT, clusterFilter),
+                specGauge(p + "cluster/node_count", "Nodes", "nodes", "REDUCE_SUM", 1, clusterFilter),
+                specGauge(p + "table/bytes_used", "Data Stored", "bytes", "REDUCE_SUM", 1, tableFilter),
+                specRate(p + "server/request_count", "Requests", "req/s", tableFilter),
+                specRate(p + "server/error_count", "Errors", "req/s", tableFilter),
+                specP95(p + "server/latencies", "Server Latency (p95)", "ms", 1, tableFilter),
+                specRate(p + "server/received_bytes_count", "Received", "bytes/s", tableFilter),
+                specRate(p + "server/sent_bytes_count", "Sent", "bytes/s", tableFilter)
+            ]
+        }
+    }
+
+    if resourceTypeId == "filestore-instance" {
+        if name == "" { return Json { found: false } }
+        p := "file.googleapis.com/nfs/server/"
+        var scope: string[] = [resTypeEq("filestore_instance"), labelEq("instance_name", name)]
+        if location != "" { scope.push(labelEq("location", location)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specGauge(p + "used_bytes_percent", "Used Space", "%", "REDUCE_MAX", 1, ""),
+                specGauge(p + "free_bytes", "Free Space", "bytes", "REDUCE_SUM", 1, ""),
+                specRate(p + "read_ops_count", "Read Ops", "ops/s", ""),
+                specRate(p + "write_ops_count", "Write Ops", "ops/s", ""),
+                specRate(p + "read_bytes_count", "Read", "bytes/s", ""),
+                specRate(p + "write_bytes_count", "Write", "bytes/s", ""),
+                specGauge(p + "average_read_latency", "Read Latency", "ms", "REDUCE_MEAN", 1, ""),
+                specGauge(p + "average_write_latency", "Write Latency", "ms", "REDUCE_MEAN", 1, "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "vertex-ai-endpoint" {
+        parts := split(name, "/")
+        endpointId := parts.length > 0 ? parts[parts.length - 1] : ""
+        if endpointId == "" { return Json { found: false } }
+        p := "aiplatform.googleapis.com/prediction/online/"
+        var scope: string[] = [resTypeEq("aiplatform.googleapis.com/Endpoint"), labelEq("endpoint_id", endpointId)]
+        if region != "" { scope.push(labelEq("location", region)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specRate(p + "prediction_count", "Predictions", "predictions/s", ""),
+                specRate(p + "error_count", "Errors", "errors/s", ""),
+                specP95(p + "prediction_latencies", "Prediction Latency (p95)", "ms", 1, "metric.labels.latency_type=\"total\""),
+                specGauge(p + "replicas", "Replicas", "replicas", "REDUCE_SUM", 1, ""),
+                specGauge(p + "cpu/utilization", "CPU Utilization", "%", "REDUCE_MEAN", PERCENT, "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "workflow" {
+        if name == "" { return Json { found: false } }
+        p := "workflows.googleapis.com/"
+        var scope: string[] = [resTypeEq("workflows.googleapis.com/Workflow"), labelEq("workflow_id", name)]
+        if region != "" { scope.push(labelEq("location", region)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specRate(p + "started_execution_count", "Started Executions", "executions/s", ""),
+                specRate(p + "finished_execution_count", "Finished Executions", "executions/s", ""),
+                specP95(p + "execution_times", "Execution Time (p95)", "s", 1, ""),
+                specGauge(p + "execution_backlog_size", "Execution Backlog", "executions", "REDUCE_SUM", 1, ""),
+                specRate(p + "internal_execution_error_count", "Internal Errors", "executions/s", ""),
+                specRate(p + "io_step_count", "I/O Steps", "steps/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "dataflow-job" {
+        if name == "" { return Json { found: false } }
+        p := "dataflow.googleapis.com/job/"
+        var scope: string[] = [resTypeEq("dataflow_job"), labelEq("job_name", name)]
+        if region != "" { scope.push(labelEq("region", region)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specGauge(p + "current_num_vcpus", "vCPUs in Use", "vCPU", "REDUCE_SUM", 1, ""),
+                specGauge(p + "system_lag", "System Lag", "s", "REDUCE_MAX", 1, ""),
+                specGauge(p + "data_watermark_age", "Data Watermark Lag", "s", "REDUCE_MAX", 1, ""),
+                specGauge(p + "backlog_bytes", "Backlog", "bytes", "REDUCE_SUM", 1, ""),
+                specRate(p + "elements_produced_count", "Elements Produced", "elements/s", ""),
+                specGauge(p + "total_vcpu_time", "Total vCPU Time", "vCPU-s", "REDUCE_SUM", 1, ""),
+                specGauge(p + "total_memory_usage_time", "Total Memory Time", "GB-s", "REDUCE_SUM", 1, "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "app-engine-service" {
+        if name == "" { return Json { found: false } }
+        p := "appengine.googleapis.com/"
+        return Json {
+            found: true,
+            scope: [resTypeEq("gae_app"), labelEq("module_id", name)],
+            series: [
+                specRate(p + "http/server/response_count", "Responses", "req/s", ""),
+                specP95(p + "http/server/response_latencies", "Response Latency (p95)", "ms", 1, ""),
+                specGauge(p + "system/instance_count", "Instances", "instances", "REDUCE_SUM", 1, ""),
+                specGauge(p + "system/billed_instance_estimate_count", "Billed Instances (est.)", "instances", "REDUCE_SUM", 1, ""),
+                specGauge(p + "system/memory/usage", "Memory Used", "bytes", "REDUCE_SUM", 1, ""),
+                specRate(p + "system/network/received_bytes_count", "Received", "bytes/s", ""),
+                specRate(p + "system/network/sent_bytes_count", "Sent", "bytes/s", "")
+            ]
+        }
+    }
+
+    if resourceTypeId == "composer-environment" {
+        if name == "" { return Json { found: false } }
+        p := "composer.googleapis.com/environment/"
+        var scope: string[] = [resTypeEq("cloud_composer_environment"), labelEq("environment_name", name)]
+        if location != "" { scope.push(labelEq("location", location)) }
+        return Json {
+            found: true,
+            scope,
+            series: [
+                specGauge(p + "num_celery_workers", "Celery Workers", "workers", "REDUCE_SUM", 1, ""),
+                specGauge(p + "unfinished_task_instances", "Unfinished Tasks", "tasks", "REDUCE_SUM", 1, ""),
+                specRate(p + "finished_task_instance_count", "Finished Tasks", "tasks/s", ""),
+                specGauge(p + "dagbag_size", "DAG Bag Size", "DAGs", "REDUCE_SUM", 1, ""),
+                specGauge(p + "dag_processing/total_parse_time", "DAG Parse Time", "s", "REDUCE_MAX", 1, ""),
+                specRate(p + "scheduler_heartbeat_count", "Scheduler Heartbeats", "beats/s", ""),
+                specGauge(p + "database/cpu/utilization", "Database CPU", "%", "REDUCE_MEAN", PERCENT, ""),
+                specGauge(p + "database/disk/utilization", "Database Disk Utilization", "%", "REDUCE_MAX", PERCENT, ""),
+                specPercentOf(p + "database/network/connections", p + "database/network/max_connections", "Database Connections Used")
+            ]
+        }
+    }
+
+    return Json { found: false }
+}
+
+func comparePointsByTimestamp(a: Json, b: Json) number {
+    at := a.num("timestamp")
+    bt := b.num("timestamp")
+    if at < bt { return -1 }
+    if at > bt { return 1 }
+    return 0
+}
+
+func queryMonitoringSeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    project: string,
+    scopeClauses: string[],
+    startTime: string,
+    endTime: string,
+    period: string,
+    metric: string,
+    aligner: string,
+    reducer: string,
+    extraFilter: string
+) Json {
+    var clauses: string[] = ["metric.type=\"" + metric + "\""]
+    for s in scopeClauses {
+        clauses.push(s)
+    }
+    if extraFilter != "" {
+        clauses.push(extraFilter)
+    }
+    url := "https://monitoring.googleapis.com/v3/projects/" + project + "/timeSeries" +
+        "?filter=" + encodeUrlComponent(join(clauses, " AND ")) +
+        "&interval.startTime=" + encodeUrlComponent(startTime) +
+        "&interval.endTime=" + encodeUrlComponent(endTime) +
+        "&aggregation.alignmentPeriod=" + encodeUrlComponent(period) +
+        "&aggregation.perSeriesAligner=" + encodeUrlComponent(aligner) +
+        "&aggregation.crossSeriesReducer=" + encodeUrlComponent(reducer)
+
+    resp := gcpGet(ctx, httpService, url)
+    if !resp.flag("ok") {
+        return Json { ok: false, points: [] }
+    }
+    tsList := resp.get("data").rows("timeSeries")
+    if tsList.length == 0 {
+        return Json { ok: true, points: [] }
+    }
+    var rawPts: Json[] = []
+    for p in tsList[0].rows("points") {
+        endStr := p.get("interval").text("endTime")
+        ptMillis := isoMillis(endStr)
+        valObj := p.get("value")
+        var ptVal = 0
+        if valObj.get("doubleValue").kind() == "number" {
+            ptVal = valObj.num("doubleValue")
+        } else if valObj.get("int64Value").kind() == "number" {
+            ptVal = valObj.num("int64Value")
+        } else {
+            ptVal = parseNumOr(valObj.text("int64Value"), 0)
+        }
+        rawPts.push(Json { timestamp: ptMillis, value: ptVal })
+    }
+    ordered := sorted(rawPts, (a: Json, b: Json) => comparePointsByTimestamp(a, b))
+    return Json { ok: true, points: ordered }
+}
+
+export func fetchMetricSeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    resourceTypeId: string,
+    resourceId: string,
+    accountId: string,
+    timeRange: Json
+) Json {
+    curNow := now()
+    hasStart := timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        finite(timeRange.num("startMs"))
+    hasEnd := timeRange.kind() == "object" &&
+        timeRange.get("endMs").kind() == "number" &&
+        finite(timeRange.num("endMs"))
+    startMs := hasStart ? timeRange.num("startMs") : curNow - 3600000
+    endMs := hasEnd ? timeRange.num("endMs") : curNow
+    startTime := isoFromMillis(startMs)
+    endTime := isoFromMillis(endMs)
+    period := "" + alignmentPeriodSeconds(startMs, endMs) + "s"
+
+    resObj := loadOne(resourceTypeId, resourceId, accountId)
+    if !resObj.flag("ok") {
+        return Json { ok: false, error: resObj.text("error") }
+    }
+    resource := resObj.get("resource")
+    project := ctx.text("project")
+    plan := metricPlan(resourceTypeId, resource.get("fields"), project)
+    if !plan.flag("found") {
+        return Json { ok: true, series: [] }
+    }
+
+    var scopeClauses: string[] = []
+    for s in plan.rows("scope") {
+        scopeClauses.push(s.asText())
+    }
+
+    var outSeries: Json[] = []
+    for spec in plan.rows("series") {
+        scale := spec.get("scale").kind() == "number" ? spec.num("scale") : 1
+        aligner := spec.text("aligner") != "" ? spec.text("aligner") : "ALIGN_MEAN"
+        reducer := spec.text("reducer") != "" ? spec.text("reducer") : "REDUCE_SUM"
+        extraFilter := spec.text("filter")
+        perMetric := spec.text("perMetric")
+
+        var points: Json[] = []
+        if perMetric != "" {
+            perReducer := spec.text("perReducer") != "" ? spec.text("perReducer") : "REDUCE_MAX"
+            usedRes := queryMonitoringSeries(
+                ctx, httpService, project, scopeClauses, startTime, endTime, period,
+                spec.text("metric"), aligner, reducer, extraFilter
+            )
+            limitRes := queryMonitoringSeries(
+                ctx, httpService, project, scopeClauses, startTime, endTime, period,
+                perMetric, "ALIGN_MEAN", perReducer, ""
+            )
+            if !usedRes.flag("ok") || !limitRes.flag("ok") {
+                continue
+            }
+            var limitAt: Dict<number> = dict<number>()
+            for lp in limitRes.rows("points") {
+                limitAt.put("" + lp.num("timestamp"), lp.num("value"))
+            }
+            for up in usedRes.rows("points") {
+                tsKey := "" + up.num("timestamp")
+                if limitAt.has(tsKey) {
+                    maxVal := limitAt.getOr(tsKey, 0)
+                    if maxVal > 0 {
+                        points.push(Json {
+                            timestamp: up.num("timestamp"),
+                            value: (up.num("value") / maxVal) * scale
+                        })
+                    }
+                }
+            }
+        } else {
+            qRes := queryMonitoringSeries(
+                ctx, httpService, project, scopeClauses, startTime, endTime, period,
+                spec.text("metric"), aligner, reducer, extraFilter
+            )
+            if !qRes.flag("ok") {
+                continue
+            }
+            for pt in qRes.rows("points") {
+                points.push(Json {
+                    timestamp: pt.num("timestamp"),
+                    value: pt.num("value") * scale
+                })
+            }
+        }
+
+        if points.length > 0 {
+            outSeries.push(Json {
+                label: spec.text("label"),
+                unit: spec.text("unit"),
+                points
+            })
+        }
+    }
+
+    return Json { ok: true, series: outSeries }
+}
+
+func makeLogScope(container: string, clauses: string[]) Json {
+    return Json { found: true, filter: join(clauses, " AND "), container }
+}
+
+func logScope(typeId: string, fields: Json, externalId: string, project: string) Json {
+    name := jsonStr(fields.get("name"), "")
+    region := jsonStr(fields.get("region"), "")
+    location := jsonStr(fields.get("location"), "")
+
+    if typeId == "cloud-run-job" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [resTypeEq("cloud_run_job"), labelEq("job_name", name)]
+        if region != "" { clauses.push(labelEq("location", region)) }
+        return makeLogScope("job", clauses)
+    }
+
+    if typeId == "cloud-run-service" || typeId == "cloud-function" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [resTypeEq("cloud_run_revision"), labelEq("service_name", name)]
+        if region != "" { clauses.push(labelEq("location", region)) }
+        return makeLogScope("service", clauses)
+    }
+
+    if typeId == "cloud-armor-policy" {
+        if name == "" { return Json { found: false } }
+        return makeLogScope("policy", [
+            "(resource.type=\"http_load_balancer\" OR resource.type=\"tcp_ssl_proxy_rule\" OR resource.type=\"l4_proxy_rule\")",
+            "jsonPayload.enforcedSecurityPolicy.name=\"" + name + "\""
+        ])
+    }
+
+    if typeId == "cloud-tasks-queue" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [resTypeEq("cloud_tasks_queue"), labelEq("queue_id", name)]
+        if region != "" { clauses.push(labelEq("location", region)) }
+        return makeLogScope("queue", clauses)
+    }
+
+    if typeId == "gce-instance" {
+        numericId := jsonStr(fields.get("numericId"), "")
+        if numericId == "" { return Json { found: false } }
+        return makeLogScope("instance", [resTypeEq("gce_instance"), labelEq("instance_id", numericId)])
+    }
+
+    if typeId == "gke-cluster" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [
+            "(resource.type=\"k8s_container\" OR resource.type=\"k8s_pod\" OR resource.type=\"k8s_node\" OR resource.type=\"k8s_cluster\")",
+            labelEq("cluster_name", name)
+        ]
+        if location != "" { clauses.push(labelEq("location", location)) }
+        return makeLogScope("cluster", clauses)
+    }
+
+    if typeId == "cloudsql-instance" {
+        if name == "" { return Json { found: false } }
+        return makeLogScope("database", [resTypeEq("cloudsql_database"), labelEq("database_id", project + ":" + name)])
+    }
+
+    if typeId == "cloud-scheduler-job" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [resTypeEq("cloud_scheduler_job"), labelEq("job_id", name)]
+        if region != "" { clauses.push(labelEq("location", region)) }
+        return makeLogScope("job", clauses)
+    }
+
+    if typeId == "workflow" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [resTypeEq("workflows.googleapis.com/Workflow"), labelEq("workflow_id", name)]
+        if region != "" { clauses.push(labelEq("location", region)) }
+        return makeLogScope("workflow", clauses)
+    }
+
+    if typeId == "dataflow-job" {
+        if externalId == "" { return Json { found: false } }
+        return makeLogScope("job", [resTypeEq("dataflow_step"), labelEq("job_id", externalId)])
+    }
+
+    if typeId == "app-engine-service" {
+        if name == "" { return Json { found: false } }
+        return makeLogScope("service", [resTypeEq("gae_app"), labelEq("module_id", name)])
+    }
+
+    if typeId == "composer-environment" {
+        if name == "" { return Json { found: false } }
+        var clauses: string[] = [resTypeEq("cloud_composer_environment"), labelEq("environment_name", name)]
+        if location != "" { clauses.push(labelEq("location", location)) }
+        return makeLogScope("environment", clauses)
+    }
+
+    return Json { found: false }
+}
+
+export func gcpLogTypes() string[] {
+    return [
+        "cloud-tasks-queue",
+        "cloud-run-service",
+        "cloud-function",
+        "cloud-run-job",
+        "cloud-armor-policy",
+        "gce-instance",
+        "gke-cluster",
+        "cloudsql-instance",
+        "cloud-scheduler-job",
+        "workflow",
+        "dataflow-job",
+        "app-engine-service",
+        "composer-environment"
+    ]
+}
+
+export func isGcpLogType(typeId: string) bool {
+    return includes(gcpLogTypes(), typeId)
+}
+
+export func getLogs(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    params: Json
+) Json {
+    if !isGcpLogType(typeId) {
+        return Json { ok: false, error: "GCP plugin: getLogs is not supported for " + typeId }
+    }
+    resObj := loadOne(typeId, resourceId, accountId)
+    if !resObj.flag("ok") {
+        return Json { ok: false, error: resObj.text("error") }
+    }
+    resource := resObj.get("resource")
+    project := ctx.text("project")
+    scopeRes := logScope(typeId, resource.get("fields"), resource.text("externalId"), project)
+    if !scopeRes.flag("found") {
+        return Json { ok: false, error: typeId + " is missing the identifier its logs are keyed by" }
+    }
+    filter := scopeRes.text("filter")
+    containerLabel := scopeRes.text("container")
+
+    rawTail := params.kind() == "object" &&
+        params.get("tailLines").kind() == "number" &&
+        finite(params.num("tailLines")) ? params.num("tailLines") : 200
+    tail := max(1, min(rawTail, 1000))
+
+    reqBody := Json {
+        resourceNames: ["projects/" + project],
+        filter,
+        orderBy: "timestamp desc",
+        pageSize: tail
+    }
+    res := gcpFetchRaw(
+        ctx,
+        httpService,
+        "POST",
+        "https://logging.googleapis.com/v2/entries:list",
+        reqBody.encode(),
+        true,
+        Json {}
+    )
+    if !res.flag("ok") {
+        if res.num("status") == 0 && res.text("error") != "" {
+            return Json { ok: false, error: res.text("error") }
+        }
+        return Json { ok: false, error: "Cloud Logging API " + res.num("status") + ": " + res.text("rawBody") }
+    }
+
+    data := readJson(res.text("rawBody"))
+    entries := data.rows("entries")
+    var lineArr: string[] = []
+    var idx = entries.length - 1
+    for idx >= 0 {
+        e := entries[idx]
+        timestamp := e.text("timestamp")
+        sev := e.text("severity") != "" ? e.text("severity") : "DEFAULT"
+        var payloadText = ""
+        if e.get("textPayload").kind() == "string" {
+            payloadText = e.text("textPayload")
+        } else if e.get("jsonPayload").present() && e.get("jsonPayload").kind() != "null" {
+            payloadText = e.get("jsonPayload").encode()
+        } else if e.get("protoPayload").present() && e.get("protoPayload").kind() != "null" {
+            payloadText = e.get("protoPayload").encode()
+        }
+        lineArr.push(timestamp + " [" + sev + "] " + payloadText)
+        idx = idx - 1
+    }
+    joined := join(lineArr, "\n")
+    textVal := joined != "" ? joined : "No log entries in the selected window."
+    return Json {
+        ok: true,
+        result: Json {
+            text: textVal,
+            containers: [containerLabel],
+            activeContainer: containerLabel
+        }
+    }
+}

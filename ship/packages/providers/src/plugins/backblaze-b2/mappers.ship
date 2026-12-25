@@ -1,0 +1,331 @@
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, toLower
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { Dict, includes } from "std/collections"
+import { truthy, unwrapReplication } from "./types"
+
+const PLUGIN_ID = "backblaze-b2"
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: PLUGIN_ID,
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func splitChildId(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx < 0 { return Json { bucketId: externalId, key: "" } }
+    return Json {
+        bucketId: substring(externalId, 0, idx),
+        key: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func retentionDays(period: Json) Json {
+    if !period.present() || period.kind() != "object" { return jsonValue(null) }
+    durVal := period.get("duration")
+    if durVal.kind() != "number" || durVal.asNum() == 0 { return jsonValue(null) }
+    dur := durVal.asNum()
+    return period.text("unit") == "years" ? jsonValue(dur * 365) : jsonValue(dur)
+}
+
+export func bucketFields(b: Json, ctx: Json) Json {
+    lockWrap := b.get("fileLockConfiguration")
+    lock := lockWrap.kind() == "object" ? lockWrap.get("value") : jsonValue(null)
+    lockReadableVal := lockWrap.kind() == "object" ? lockWrap.get("isClientAuthorizedToRead") : jsonValue(null)
+
+    sseWrap := b.get("defaultServerSideEncryption")
+    sse := sseWrap.kind() == "object" ? sseWrap.get("value") : jsonValue(null)
+    sseReadableVal := sseWrap.kind() == "object" ? sseWrap.get("isClientAuthorizedToRead") : jsonValue(null)
+
+    repl := unwrapReplication(b.get("replicationConfiguration"))
+    replSrc := repl.get("asReplicationSource")
+    replRules := replSrc.kind() == "object" ? replSrc.rows("replicationRules") : []
+    replDst := repl.get("asReplicationDestination")
+    replMap := replDst.kind() == "object" ? replDst.get("sourceToDestinationKeyMapping") : Json {}
+    isReplDest := replMap.kind() == "object" && replMap.keys().length > 0
+
+    rawInfo := b.get("bucketInfo")
+    info := rawInfo.kind() == "object" ? rawInfo : Json {}
+    var cacheControl = ""
+    for k in info.keys() {
+        if toLower(k) == "cache-control" {
+            cacheControl = info.text(k)
+            break
+        }
+    }
+
+    var optList: string[] = []
+    for o in b.rows("options") { optList.push(o.asText()) }
+
+    lifecycleRules := b.get("lifecycleRules").kind() == "array" ? b.get("lifecycleRules") : jsonValue([])
+    corsRules := b.get("corsRules").kind() == "array" ? b.get("corsRules") : jsonValue([])
+
+    var fields = Json {
+        name: b.text("bucketName"),
+        bucketId: b.text("bucketId"),
+        bucketType: b.text("bucketType"),
+        region: ctx.text("region"),
+        s3Region: ctx.text("s3Region"),
+        lifecycleRuleCount: lifecycleRules.list().length,
+        corsRuleCount: corsRules.list().length,
+        replicationRuleCount: replRules.length,
+        isReplicationDestination: isReplDest,
+        options: join(optList, ", "),
+        bucketInfo: info.encode(),
+        lifecycleRulesJson: lifecycleRules.encode(),
+        corsRulesJson: corsRules.encode(),
+        cacheControl
+    }
+
+    revVal := b.get("revision")
+    if revVal.present() {
+        revNum := revVal.kind() == "number" ? revVal.asNum() : parseNumber(revVal.asText())
+        if finite(revNum) {
+            fields = fields.set("revision", jsonValue(revNum))
+        }
+    }
+
+    if !sseReadableVal.exists() || truthy(sseReadableVal) {
+        sseMode := sse.kind() == "object" ? sse.text("mode") : ""
+        fields = fields.set("encryption", jsonValue(sseMode != "" ? sseMode : "none"))
+    }
+
+    if !lockReadableVal.exists() || truthy(lockReadableVal) {
+        isLocked := lock.kind() == "object" && truthy(lock.get("isFileLockEnabled"))
+        fields = fields.set("objectLock", jsonValue(isLocked))
+        defRet := lock.kind() == "object" ? lock.get("defaultRetention") : jsonValue(null)
+        retMode := defRet.kind() == "object" ? defRet.text("mode") : ""
+        fields = fields.set("retentionMode", jsonValue(retMode != "" ? retMode : "none"))
+        days := defRet.kind() == "object" ? retentionDays(defRet.get("period")) : jsonValue(null)
+        if days.kind() == "number" {
+            fields = fields.set("retentionDays", days)
+        }
+    }
+
+    return fields
+}
+
+export func bucketInstance(accountId: string, b: Json, ctx: Json) Json {
+    return makeInstance(accountId, "bucket", b.text("bucketId"), b.text("bucketName"), bucketFields(b, ctx), "", "")
+}
+
+export func lifecycleKey(rule: Json) string {
+    return rule.text("fileNamePrefix")
+}
+
+export func lifecycleInstance(accountId: string, b: Json, rule: Json) Json {
+    prefix := lifecycleKey(rule)
+    bId := b.text("bucketId")
+    bName := b.text("bucketName")
+    var fields = Json {
+        bucketId: bId,
+        bucketName: bName,
+        fileNamePrefix: prefix
+    }
+    dayKeys := [
+        "daysFromUploadingToHiding",
+        "daysFromHidingToDeleting",
+        "daysFromStartingToCancelingUnfinishedLargeFiles"
+    ]
+    for k in dayKeys {
+        v := rule.get(k)
+        if v.kind() == "number" {
+            fields = fields.set(k, v)
+        }
+    }
+    disp := prefix != "" ? bName + "/" + prefix + "*" : bName + " (all files)"
+    return makeInstance(accountId, "lifecycle-rule", bId + "/" + prefix, disp, fields, "bucket", bId)
+}
+
+func joinStrings(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+export func corsInstance(accountId: string, b: Json, rule: Json) Json {
+    bId := b.text("bucketId")
+    bName := b.text("bucketName")
+    ruleName := rule.text("corsRuleName")
+    fields := Json {
+        bucketId: bId,
+        bucketName: bName,
+        corsRuleName: ruleName,
+        allowedOrigins: joinStrings(rule.get("allowedOrigins")),
+        allowedOperations: joinStrings(rule.get("allowedOperations")),
+        allowedHeaders: joinStrings(rule.get("allowedHeaders")),
+        exposeHeaders: joinStrings(rule.get("exposeHeaders")),
+        maxAgeSeconds: rule.get("maxAgeSeconds").kind() == "number" ? rule.num("maxAgeSeconds") : 0
+    }
+    return makeInstance(accountId, "cors-rule", bId + "/" + ruleName, ruleName, fields, "bucket", bId)
+}
+
+export func replicationInstance(accountId: string, b: Json, rule: Json, bucketNames: Dict<string>) Json {
+    bId := b.text("bucketId")
+    bName := b.text("bucketName")
+    ruleName := rule.text("replicationRuleName")
+    destId := rule.text("destinationBucketId")
+    isEnabled := rule.get("isEnabled").kind() == "boolean" ? rule.flag("isEnabled") : true
+    prio := rule.get("priority").kind() == "number" ? rule.num("priority") : 1
+    fields := Json {
+        bucketId: bId,
+        bucketName: bName,
+        replicationRuleName: ruleName,
+        destinationBucketId: destId,
+        destinationBucketName: bucketNames.getOr(destId, ""),
+        fileNamePrefix: rule.text("fileNamePrefix"),
+        priority: prio,
+        isEnabled,
+        includeExistingFiles: rule.get("includeExistingFiles").kind() == "boolean" && rule.flag("includeExistingFiles")
+    }
+    return makeInstance(accountId, "replication-rule", bId + "/" + ruleName, ruleName, fields, "bucket", bId)
+}
+
+export func headersToString(h: Json) string {
+    if h.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in h.list() {
+        parts.push(item.text("name") + "=" + item.text("value"))
+    }
+    return join(parts, ", ")
+}
+
+export func parseHeaders(raw: string) Json {
+    var out: Json[] = []
+    for part in split(raw, ",") {
+        p := trim(part)
+        if p == "" { continue }
+        eq := indexOf(p, "=")
+        if eq <= 0 {
+            return Json { ok: false, headers: [], error: "\"" + p + "\" is not a Name=Value header." }
+        }
+        out.push(Json {
+            name: trim(substring(p, 0, eq)),
+            value: trim(substring(p, eq + 1, len(p)))
+        })
+    }
+    return Json { ok: true, headers: out, error: "" }
+}
+
+export func notificationInstance(accountId: string, bucketId: string, bucketName: string, rule: Json) Json {
+    ruleName := rule.text("name")
+    target := rule.get("targetConfiguration")
+    isEnabled := rule.get("isEnabled").kind() == "boolean" ? rule.flag("isEnabled") : true
+    maxBatch := rule.get("maxEventsPerBatch").kind() == "number" ? rule.num("maxEventsPerBatch") : 1
+    fields := Json {
+        bucketId,
+        bucketName,
+        name: ruleName,
+        url: target.kind() == "object" ? target.text("url") : "",
+        eventTypes: joinStrings(rule.get("eventTypes")),
+        objectNamePrefix: rule.text("objectNamePrefix"),
+        isEnabled,
+        maxEventsPerBatch: maxBatch,
+        customHeaders: target.kind() == "object" ? headersToString(target.get("customHeaders")) : "",
+        isSuspended: rule.get("isSuspended").kind() == "boolean" && rule.flag("isSuspended"),
+        suspensionReason: rule.text("suspensionReason")
+    }
+    return makeInstance(accountId, "notification-rule", bucketId + "/" + ruleName, ruleName, fields, "bucket", bucketId)
+}
+
+export func keyInstance(accountId: string, k: Json, bucketNames: Dict<string>) Json {
+    adminCaps := ["writeKeys", "deleteKeys", "deleteBuckets", "bypassGovernance"]
+    var bucketIds: string[] = []
+    if k.get("bucketIds").kind() == "array" {
+        for bid in k.rows("bucketIds") {
+            s := bid.asText()
+            if s != "" { bucketIds.push(s) }
+        }
+    } else if k.text("bucketId") != "" {
+        bucketIds.push(k.text("bucketId"))
+    }
+    var bNames: string[] = []
+    for bid in bucketIds {
+        bNames.push(bucketNames.getOr(bid, bid))
+    }
+    var caps: string[] = []
+    var isAdmin = false
+    for c in k.rows("capabilities") {
+        cs := c.asText()
+        caps.push(cs)
+        if includes(adminCaps, cs) { isAdmin = true }
+    }
+    expVal := k.get("expirationTimestamp")
+    expIso := expVal.kind() == "number" && expVal.asNum() > 0 ? isoFromMillis(expVal.asNum()) : ""
+    keyId := k.text("applicationKeyId")
+    keyName := k.text("keyName")
+    fields := Json {
+        keyName,
+        applicationKeyId: keyId,
+        capabilities: join(caps, ", "),
+        bucketIds: join(bucketIds, ", "),
+        bucketNames: join(bNames, ", "),
+        namePrefix: k.text("namePrefix"),
+        expiresAt: expIso,
+        isAdmin,
+        options: joinStrings(k.get("options"))
+    }
+    return makeInstance(accountId, "application-key", keyId, keyName != "" ? keyName : keyId, fields, "", "")
+}
+
+export func splitList(raw: string) string[] {
+    var out: string[] = []
+    tokens := findMatches("[^\\s,]+", "", raw).list()
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length == 0 { continue }
+        s := trim(parts[0].asText())
+        if s != "" && !includes(out, s) {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+export func parsePicked(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitList(t)
+}

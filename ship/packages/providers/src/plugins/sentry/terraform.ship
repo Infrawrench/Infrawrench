@@ -1,0 +1,108 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+
+export func mapSentryTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    orgSlug := fieldString(fields, "organization")
+    if orgSlug == "" { return jsonValue(null) }
+    orgAttr := tfStr(orgSlug)
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "team" {
+        slug := fieldString(fields, "slug") != "" ? fieldString(fields, "slug") : resource.text("externalId")
+        if slug == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : slug
+        return Json {
+            resource: Json {
+                "type": "sentry_team",
+                name: slug,
+                attributes: Json {
+                    organization: orgAttr,
+                    name: tfStr(name),
+                    slug: tfStr(slug)
+                },
+                importId: orgSlug + "/" + slug
+            }
+        }
+    }
+
+    if rtId == "project" {
+        slug := fieldString(fields, "slug") != "" ? fieldString(fields, "slug") : resource.text("externalId")
+        var teams: Json[] = []
+        for part in split(fieldString(fields, "teams"), ",") {
+            t := trim(part)
+            if t != "" { teams.push(tfStr(t)) }
+        }
+        if slug == "" || teams.length == 0 { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : slug
+        platform := fieldString(fields, "platform") != "" ? fieldString(fields, "platform") : "other"
+        return Json {
+            resource: Json {
+                "type": "sentry_project",
+                name: slug,
+                attributes: Json {
+                    organization: orgAttr,
+                    name: tfStr(name),
+                    slug: tfStr(slug),
+                    teams: tfList(teams),
+                    platform: tfStr(platform)
+                },
+                importId: orgSlug + "/" + slug
+            }
+        }
+    }
+
+    if rtId == "client-key" {
+        project := fieldString(fields, "projectSlug")
+        keyId := fieldString(fields, "keyId")
+        if project == "" || keyId == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attrs = Json {
+            organization: orgAttr,
+            project: tfStr(project),
+            name: tfStr(name)
+        }
+        countVal := fieldNumber(fields, "rateLimitCount")
+        winVal := fieldNumber(fields, "rateLimitWindow")
+        if countVal.kind() == "number" && winVal.kind() == "number" && countVal.asNum() > 0 && winVal.asNum() > 0 {
+            attrs = attrs.set("rate_limit_count", tfNum(countVal.asNum()))
+            attrs = attrs.set("rate_limit_window", tfNum(winVal.asNum()))
+        }
+        return Json {
+            resource: Json {
+                "type": "sentry_key",
+                name: project + "_" + keyId,
+                attributes: attrs,
+                importId: orgSlug + "/" + project + "/" + keyId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func sentryTerraformExport() Json {
+    return Json {
+        provider: Json { name: "sentry", source: "jianyuan/sentry", version: "~> 0.15" },
+        providerConfig: Json {
+            token: tfRef("var.sentry_token"),
+            base_url: tfRef("var.sentry_base_url")
+        },
+        variables: [
+            Json { name: "sentry_token", description: "Sentry auth token", sensitive: true },
+            Json {
+                name: "sentry_base_url",
+                description: "Sentry API base URL, e.g. https://sentry.io/api/ or https://sentry.example.com/api/"
+            }
+        ],
+        supportedResourceTypeIds: ["team", "project", "client-key"]
+    }
+}

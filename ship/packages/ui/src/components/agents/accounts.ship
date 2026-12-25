@@ -1,0 +1,99 @@
+import { indexBy, jsonValue } from "std/json"
+import { sorted, includes, map } from "std/collections"
+import { words, toLower, toUpper, len, substring, join, contains, replace } from "std/str"
+import { compareBase } from "std/intl"
+import { testPattern } from "std/regex"
+import { finite, parseNumber } from "std/math"
+
+export func accountKey(row: Json) string {
+    return row.text("accountId") + ":" + row.text("pluginId") + ":" + row.text("resourceTypeId")
+}
+
+export func accountName(row: Json) string {
+    return row.text("accountName") + " (" + row.text("pluginName") + ")"
+}
+
+func initials(name: string) string {
+    if name == "" { return "--" }
+    var mark = ""
+    for part in words(name) {
+        mark = mark + substring(part,0,1)
+        if len(mark) >= 2 { break }
+    }
+    return toUpper(mark)
+}
+
+func heading(key: string) string {
+    var spaced = ""
+    for i := 0; i < len(key); i++ {
+        char := substring(key,i,i+1)
+        if i > 0 && toLower(char) != char && contains("abcdefghijklmnopqrstuvwxyz0123456789",substring(key,i-1,i)) {
+            spaced = spaced + " "
+        }
+        spaced = spaced + char
+    }
+    var labels: string[] = []
+    for word in words(replace(replace(spaced,"_"," "),"-"," ")) {
+        labels.push(toLower(word) == "gb" ? "GB" : word)
+    }
+    label := join(labels," ")
+    return toUpper(substring(label,0,1)) + substring(label,1,len(label))
+}
+
+func formField(key: string, defaults: Json, labels: Json, fields: Json) Json {
+    field := fields.get(key)
+    name := labels.get(key)
+    label := name.present() ? name.asText() : field.present() ? field.text("label") : heading(key)
+    gb := testPattern("disk.*gb","i",key)
+    info := Json { key, label, required: false, gb }
+    if field.present() { return field.dropKey("showWhen").merge(info) }
+    value := defaults.text(key)
+    if gb {
+        size := parseNumber(value)
+        return info.merge(Json { kind: "disk-slider", minGb: 10, maxGb: 2000, stepGb: 10, defaultGb: finite(size) && size != 0 ? size : 40 })
+    }
+    if testPattern("gb$","i",key) || testPattern("^[0-9]+$","",value) {
+        return info.merge(Json { kind: "number", minValue: 0, stepValue: 1 })
+    }
+    return info.merge(Json { kind: "text", placeholder: label })
+}
+
+func accountOption(row: Json) Json {
+    identity := Json {
+        accountId: row.text("accountId"), resourceTypeId: row.text("resourceTypeId"), pluginId: row.text("pluginId")
+    }
+    values := row.get("defaultFields")
+    defaults := identity.merge(Json { tool: "codex", surface: "terminal", fields: values })
+    create := indexBy(row.rows("createFields"),"key")
+    hidden := map(row.rows("hiddenFieldKeys"),(item: Json) => item.asText())
+    var fields: Json[] = []
+    for key in values.keys() {
+        if includes(hidden,key) { continue }
+        fields.push(formField(key,values,row.get("defaultFieldLabels"),create))
+    }
+    return identity.merge(Json {
+        id: accountKey(row), label: accountName(row), mark: initials(row.text("pluginName")),
+        accountName: row.text("accountName"), pluginName: row.text("pluginName"),
+        logo: row.get("pluginLogoSvg"), defaults, fields
+    })
+}
+
+export func accounts(rows: Json[]) Json[] {
+    options := map(rows,(row: Json) => accountOption(row))
+    return sorted(options,(a: Json,b: Json) => compareBase(a.text("label"),b.text("label")))
+}
+
+export func reconcile(options: Json[], saved: Json) Json {
+    if options.length == 0 { return jsonValue(null) }
+    for row in options {
+        if row.text("id") != accountKey(saved) { continue }
+        defaults := row.get("defaults").get("fields")
+        var fields = Json {}
+        for key in defaults.keys() {
+            current := saved.get("fields").get(key)
+            fields = fields.set(key,current.present() ? current : defaults.get(key))
+        }
+        return saved.set("fields",fields)
+    }
+    return options[0].get("defaults")
+}

@@ -1,0 +1,348 @@
+import { gunzip, gzip } from "std/archive"
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { dict, includes } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor, max, min } from "std/math"
+import { join, split, startsWith, substring, toLower } from "std/str"
+import { SqlDb } from "std/sql"
+import { testPattern } from "std/regex"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { ApiServices, Principal, emptyPrincipal } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Stamp, cellText, focusFile, nativeColumns, nativeRows, typeOfFile, watermarkOf } from "./cost_files"
+import { costRows, rowMatchesAll, viewFor, withTags, wholeOrg } from "./cost_rows"
+import { findRow, rowsOrLog } from "./found"
+import { dayPlus, daySpan } from "./ranges"
+import { HttpReply } from "std/http"
+import { tagKeys as virtualTagsIn } from "./virtual_tags"
+
+// Cost exports a person asked for and comes back to download. The file is
+// kept in pieces in the database for a day.
+
+const LEASE_MS = 180000
+const PIECE_CHARS = 2097152
+const MOST_BYTES = 268435456
+const KEPT_MS = 86400000
+const FAILED = "The export failed. Try again; if it keeps failing, narrow the range."
+const UNIT_COLUMNS = ["unit_cost_metric", "unit_cost_mode", "unit_cost_scope_cost", "unit_cost_metric_value", "unit_cost_value", "unit_cost_gap"]
+
+export type AskAs = async (who: Principal, method: string, path: string, body: Json) => HttpReply
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func at(services: ApiServices, ahead: number) Json { return jsonValue(isoFromMillis(currentMillis(services) + ahead)) }
+
+export func jobJson(row: Json) Json {
+    source := jsonColumn(row, "source")
+    done := row.text("status") == "succeeded"
+    return Json {
+        id: row.text("id"), status: row.text("status"), format: row.text("format"), focusVersion: orNull(row.text("focus_version")), "from": row.text("from_day"), to: row.text("to_day"),
+        source: Json { kind: source.text("kind"), reportId: orNull(source.text("reportId")), reportName: orNull(source.text("reportName")), unitCostMetric: orNull(source.get("unitCost").text("metricName")) },
+        progress: done ? 1 : row.num("progress"), rowCount: row.num("row_count"), byteCount: row.num("byte_count"), error: orNull(row.text("error")), fileName: row.text("file_name"), contentType: row.text("content_type"),
+        createdAt: timeOrNull(row, "created_at"), startedAt: timeOrNull(row, "started_at"), finishedAt: timeOrNull(row, "finished_at"), expiresAt: timeOrNull(row, "expires_at"),
+        downloadUrl: done ? jsonValue("/api/org/" + row.text("organization_id") + "/costs/exports/jobs/" + row.text("id") + "/download") : jsonValue(null)
+    }
+}
+
+export func ownJob(db: SqlDb, orgId: string, userId: string, id: string) Json { return findRow(db, "SELECT * FROM cost_export_jobs WHERE id = $1 AND organization_id = $2 AND created_by_user_id = $3", [jsonValue(id), jsonValue(orgId), jsonValue(userId)]).row }
+
+export func ownJobs(db: SqlDb, orgId: string, userId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(db, "cost export", "SELECT * FROM cost_export_jobs WHERE organization_id = $1 AND created_by_user_id = $2 ORDER BY created_at DESC LIMIT 20", [jsonValue(orgId), jsonValue(userId)]) { out.push(jobJson(row)) }
+    return out
+}
+
+export func fileNameOf(format: string, name: string, first: string, last: string) string {
+    var slug = ""
+    for c in split(toLower(name), "") { slug = slug + (testPattern("^[a-z0-9]$", "", c) ? c : " ") }
+    var words: string[] = []
+    for w in split(slug, " ") { if w != "" { words.push(w) } }
+    named := substring(join(words, "-"), 0, 60)
+    return (format == "focus" ? "focus-" : "costs-") + (named != "" ? named + "-" : "") + first + "-to-" + last + (format == "ndjson" ? ".ndjson" : ".csv")
+}
+
+export struct Queued {
+    row: Json
+    problem: string
+    status: number
+}
+
+export func queueJob(services: ApiServices, orgId: string, who: Principal, source: Json, format: string, version: string, first: string, last: string) Queued {
+    span := daySpan(first, last)
+    if span > 731 { return Queued { row: Json {}, problem: "An export job spans at most 731 days; this one spans " + span + ". Split the range, or set up a scheduled export, which writes one file per period.", status: 400 } }
+    going := findRow(services.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM cost_export_jobs WHERE organization_id = $1 AND created_by_user_id = $2 AND status IN ('queued', 'running')", [jsonValue(orgId), jsonValue(who.userId)])
+    if going.row.num("n") >= 3 { return Queued { row: Json {}, problem: "You already have 3 exports running. Wait for one to finish, or cancel one.", status: 409 } }
+    principal := Json { userId: who.userId, apiKeyId: orNull(who.kind == "api_key" ? who.apiKeyId : ""), agentRegistrationId: orNull(who.agentId) }
+    now := at(services, 0)
+    made := findRow(services.db, "INSERT INTO cost_export_jobs (id, organization_id, created_by_user_id, principal, source, format, focus_version, from_day, to_day, file_name, content_type, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) RETURNING *", [
+        jsonValue(uuid()), jsonValue(orgId), jsonValue(who.userId), jsonValue(principal.encode()), jsonValue(source.encode()), jsonValue(format), orNull(version), jsonValue(first), jsonValue(last),
+        jsonValue(fileNameOf(format, source.text("reportName"), first, last)), jsonValue(typeOfFile(format)), now
+    ])
+    return Queued { row: made.row, problem: made.problem != "" ? "The export could not be saved." : "", status: made.problem != "" ? 500 : 202 }
+}
+
+func dropPieces(db: SqlDb, id: string) void { _gone := rowsOrLog(db, "cost export", "DELETE FROM cost_export_job_chunks WHERE job_id = $1", [jsonValue(id)]) }
+
+// Stops a job that is going, or lets go of a finished one's file.
+export func cancelJob(services: ApiServices, row: Json) Json {
+    status := row.text("status")
+    next := status == "queued" || status == "running" ? "cancelled" : status == "succeeded" ? "expired" : status
+    now := at(services, 0)
+    done := findRow(services.db, "UPDATE cost_export_jobs SET status = $1, lease_until = NULL, finished_at = COALESCE(finished_at, $2), updated_at = $2 WHERE id = $3 RETURNING *", [jsonValue(next), now, row.get("id")])
+    dropPieces(services.db, row.text("id"))
+    return done.row
+}
+
+// One piece of a finished file. A missing one is not `present`.
+export func pieceOf(db: SqlDb, id: string, n: number) Bytes {
+    return gunzip(fromBase64(findRow(db, "SELECT payload FROM cost_export_job_chunks WHERE job_id = $1 AND seq = $2", [jsonValue(id), jsonValue(n)]).row.text("payload")), MOST_BYTES)
+}
+
+struct Writer {
+    job: Json
+    parts: string[]
+    waiting: number
+    pieces: number
+    rows: number
+    bytes: number
+    progress: number
+    // Why it stops, or "". `gone` when somebody else ended the job.
+    problem: string
+    gone: bool
+}
+
+func keepPiece(services: ApiServices, w: Writer) void {
+    if w.parts.length > 0 {
+        data := utf8(join(w.parts, ""))
+        var none: string[] = []
+        w.parts = none
+        w.waiting = 0
+        w.bytes = w.bytes + data.size()
+        if w.bytes > MOST_BYTES {
+            w.problem = "The file passed 256 MB. Narrow the range or the filters, or set up a scheduled export to a bucket, which has no size limit."
+            return
+        }
+        kept := findRow(services.db, "INSERT INTO cost_export_job_chunks (id, job_id, organization_id, seq, payload, byte_length) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id", [jsonValue(uuid()), w.job.get("id"), w.job.get("organization_id"), jsonValue(w.pieces), jsonValue(gzip(data).base64()), jsonValue(data.size())])
+        if kept.problem != "" {
+            w.problem = FAILED
+            return
+        }
+        w.pieces = w.pieces + 1
+    }
+    stillGoing(services, w)
+}
+
+// Says so, and hears whether it was cancelled.
+func stillGoing(services: ApiServices, w: Writer) void {
+    alive := findRow(services.db, "UPDATE cost_export_jobs SET progress = $1, row_count = $2, byte_count = $3, chunk_count = $4, lease_until = $5, updated_at = $6 WHERE id = $7 AND status = 'running' RETURNING id", [jsonValue(w.progress), jsonValue(w.rows), jsonValue(w.bytes), jsonValue(w.pieces), at(services, LEASE_MS), at(services, 0), w.job.get("id")])
+    w.gone = alive.problem == "" && alive.row.text("id") == ""
+}
+
+func write(services: ApiServices, w: Writer, text: string) void {
+    if w.problem != "" || w.gone { return }
+    w.parts.push(text)
+    w.waiting = w.waiting + text.length
+    if w.waiting >= PIECE_CHARS { keepPiece(services, w) }
+}
+
+struct UnitCosts {
+    wanted: bool
+    metric: string
+    failed: bool
+    byDay: Dict<Json>
+}
+
+func unitCosts(orgId: string, job: Json, source: Json, act: AskAs, who: Principal) UnitCosts {
+    unit := source.get("unitCost")
+    byDay := dict<Json>()
+    if unit.kind() != "object" { return UnitCosts { wanted: false, metric: "", failed: false, byDay } }
+    byUsage := unit.text("mode") == "usage_unit_cost"
+    var body = Json { "from": job.text("from_day"), to: job.text("to_day"), binning: "daily", mode: unit.text("mode"), filters: source.get("filters") }
+    for key in ["costBasis", "chargeTypes"] { if source.get(key).present() { body = body.set(key, source.get(key)) } }
+    for key in ["scale", "usageUnit"] { if unit.get(key).present() { body = body.set(key, unit.get(key)) } }
+    reply := act(who, "POST", "/api/org/" + orgId + "/business-metrics/" + (byUsage ? "usage-unit-costs" : unit.text("metricId") + "/unit-costs"), body)
+    if reply.status() != 200 { eprintln("[cost export] unit cost columns failed for job " + job.text("id") + " (" + reply.status() + ")") } else {
+        answer := readJson(reply.bodyText())
+        for series in answer.rows("series") {
+            if series.text("label") == "" {
+                for p in series.rows("points") {
+                    byDay.put(p.text("bucket") + "|" + series.text("currency"), Json {
+                        unit_cost_metric: unit.get("metricName"), unit_cost_mode: answer.get("mode"), unit_cost_scope_cost: p.get("cost"), unit_cost_metric_value: p.get("metricValue"), unit_cost_value: p.get("value"), unit_cost_gap: p.get("gap")
+                    })
+                }
+            }
+        }
+    }
+    return UnitCosts { wanted: true, metric: unit.text("metricName"), failed: reply.status() != 200, byDay }
+}
+
+func nativeLine(row: Json, columns: string[], unit: UnitCosts, format: string) string {
+    var full = row
+    if unit.wanted {
+        nothing := Json { unit_cost_metric: unit.metric, unit_cost_gap: unit.failed ? "unavailable" : "no_unit_cost" }
+        full = row.merge(unit.byDay.getOr(row.text("day") + "|" + row.text("currency"), nothing))
+    }
+    var cells: string[] = []
+    for name in columns {
+        value := full.get(name).present() ? full.get(name) : jsonValue(null)
+        cells.push(format == "ndjson" ? jsonValue(name).encode() + ":" + value.encode() : cellText(value))
+    }
+    return format == "ndjson" ? "{" + join(cells, ",") + "}\n" : join(cells, ",") + "\n"
+}
+
+// Who asked, as they stand today: what they may see may have changed.
+func askerOf(job: Json) Principal {
+    held := jsonColumn(job, "principal")
+    who := emptyPrincipal()
+    who.authenticated = true
+    who.userId = held.text("userId")
+    who.orgId = job.text("organization_id")
+    who.apiKeyId = held.text("apiKeyId")
+    who.agentId = held.text("agentRegistrationId")
+    who.kind = who.apiKeyId != "" ? "api_key" : "session"
+    who.permissions = ["costs:read"]
+    return who
+}
+
+func lastOfMonth(day: string) string {
+    next := dayPlus(substring(day, 0, 8) + "01", 31)
+    return dayPlus(substring(next, 0, 8) + "01", -1)
+}
+
+func writeJob(services: ApiServices, w: Writer, act: AskAs) void {
+    job := w.job
+    orgId := job.text("organization_id")
+    source := jsonColumn(job, "source")
+    format := job.text("format")
+    focus := format == "focus"
+    who := askerOf(job)
+    var userId = who.userId
+    if who.agentId != "" {
+        // An agent sees what the person who claimed it sees.
+        agent := findRow(services.db, "SELECT claimed_by_user_id FROM agent_auth_registrations WHERE id = $1", [jsonValue(who.agentId)])
+        if agent.problem != "" || agent.row.text("id") == "" && !agent.row.present() {
+            w.problem = FAILED
+            return
+        }
+        userId = agent.row.text("claimed_by_user_id")
+    }
+    view := who.agentId != "" && userId == "" ? wholeOrg(services.db, orgId) : viewFor(services.db, orgId, userId, who.apiKeyId)
+    filters := source.rows("filters")
+    charges := stringsOf(source.get("chargeTypes"))
+    dimensions := stringsOf(source.get("dimensions"))
+    tagKeys := stringsOf(source.get("tagKeys"))
+    virtualKeys := stringsOf(source.get("virtualTagKeys"))
+    var needed: string[] = []
+    if !focus { for key in virtualKeys { if !includes(needed, key) { needed.push(key) } } }
+    for key in virtualTagsIn(filters, "", "") { if !includes(needed, key) { needed.push(key) } }
+    if focus && needed.length > 0 {
+        w.problem = "FOCUS exports cannot filter by a virtual tag yet. Use Infrawrench columns, or filter by the tags it is built from."
+        return
+    }
+    stamp := Stamp { exportedAt: at(services, 0).asText(), watermark: watermarkOf(services.db, orgId) }
+    unit := unitCosts(orgId, job, focus ? Json {} : source, act, who)
+    columns := nativeColumns(dimensions, tagKeys, virtualKeys)
+    if unit.wanted { for name in UNIT_COLUMNS { columns.push(name) } }
+    if format == "csv" { write(services, w, join(columns, ",") + "\n") }
+    last := job.text("to_day")
+    span := daySpan(job.text("from_day"), last)
+    var first = job.text("from_day")
+    var opened = false
+    // A month at a time, so a long range is never all in memory.
+    for first <= last && w.problem == "" && !w.gone {
+        end := lastOfMonth(first) < last ? lastOfMonth(first) : last
+        ready := withTags(view, costRows(view, first, end), needed, first, end)
+        if ready.problem != "" {
+            w.problem = ready.problem
+            return
+        }
+        var rows: Json[] = []
+        for row in ready.rows { if rowMatchesAll(row, filters, charges) { rows.push(row) } }
+        if focus {
+            text := focusFile(services, orgId, "csv", rows, stamp, job.text("focus_version"))
+            head := split(text, "\n")[0].length + 1
+            write(services, w, opened ? substring(text, head, text.length) : text)
+            opened = true
+            w.rows = w.rows + rows.length
+        } else {
+            for row in nativeRows(rows, dimensions, tagKeys, virtualKeys, source.text("costBasis"), stamp) {
+                write(services, w, nativeLine(row, columns, unit, format))
+                w.rows = w.rows + 1
+            }
+        }
+        w.progress = min(0.99, max(0, (daySpan(job.text("from_day"), end) - 1) / span))
+        if w.problem == "" && !w.gone { stillGoing(services, w) }
+        first = dayPlus(end, 1)
+    }
+    if w.problem == "" && !w.gone && w.parts.length > 0 { keepPiece(services, w) }
+}
+
+func runJob(services: ApiServices, job: Json, act: AskAs) void {
+    var parts: string[] = []
+    w := Writer { job, parts, waiting: 0, pieces: 0, rows: 0, bytes: 0, progress: 0, problem: "", gone: false }
+    // What an attempt that was cut short left behind.
+    dropPieces(services.db, job.text("id"))
+    if job.num("attempts") > 3 { w.problem = "The export stopped several times before finishing. Try a shorter range." } else { writeJob(services, w, act) }
+    if w.problem == "" && !w.gone {
+        done := findRow(services.db, "UPDATE cost_export_jobs SET status = 'succeeded', progress = 1, row_count = $1, byte_count = $2, chunk_count = $3, lease_until = NULL, error = NULL, finished_at = $4, expires_at = $5, updated_at = $4 WHERE id = $6 AND status = 'running' RETURNING id", [jsonValue(w.rows), jsonValue(w.bytes), jsonValue(w.pieces), at(services, 0), at(services, KEPT_MS), job.get("id")])
+        if done.problem == "" && done.row.text("id") != "" { return }
+    }
+    if w.problem != "" { _failed := findRow(services.db, "UPDATE cost_export_jobs SET status = 'failed', error = $1, lease_until = NULL, finished_at = $2, updated_at = $2 WHERE id = $3 AND status = 'running' RETURNING id", [jsonValue(w.problem), at(services, 0), job.get("id")]) }
+    dropPieces(services.db, job.text("id"))
+}
+
+// Writes the files that are waiting, two at a time.
+export func runExportJobs(services: ApiServices, act: AskAs) void {
+    now := at(services, 0)
+    due := "(status = 'queued' OR (status = 'running' AND lease_until < $1))"
+    var work: Task<void>[] = []
+    for waiting in rowsOrLog(services.db, "cost export", "SELECT id FROM cost_export_jobs WHERE " + due + " ORDER BY created_at, id LIMIT 2", [now]) {
+        for job in rowsOrLog(services.db, "cost export", "UPDATE cost_export_jobs SET status = 'running', lease_until = $2, attempts = attempts + 1, started_at = COALESCE(started_at, $1), updated_at = $1 WHERE id = $3 AND " + due + " RETURNING *", [now, at(services, LEASE_MS), waiting.get("id")]) { work.push(spawn runJob(services, job, act)) }
+    }
+    for one in work { one.result() }
+}
+
+export func tidyExportJobs(services: ApiServices) void {
+    now := at(services, 0)
+    for row in rowsOrLog(services.db, "cost export", "UPDATE cost_export_jobs SET status = 'expired', updated_at = $1 WHERE status = 'succeeded' AND expires_at < $1 RETURNING id", [now]) { dropPieces(services.db, row.text("id")) }
+    _old := rowsOrLog(services.db, "cost export", "DELETE FROM cost_export_jobs WHERE created_at < $1 AND (status IN ('succeeded', 'failed', 'cancelled', 'expired') OR updated_at < $1)", [at(services, -7 * 86400000)])
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql } from "std/sql"
+    import { httpJson } from "std/http"
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { writeCosts } from "./cost_rows"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_job_is_written_in_pieces_and_let_go() {
+        services := ApiServices { db: openSql(":memory:", Json {}), baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => 1800000000 }
+        assert(initCoreSchema(services.db) && addUser(services, "u", "u@app.test", "") && addOrganization(services, "org", "Org", 0) && addMember(services, "org", "u", "owner"))
+        assertEq(findRow(services.db, "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'org', 'aws', 'Main', 'x', 'y')", []).problem, "")
+        cost := (day: string, amount: number) => Json { accountId: "a", pluginId: "aws", date: day, service: "EC2", region: "us-east-1", resourceId: "", currency: "USD", amount, usageAmount: 0, usageUnit: "", chargeType: "usage", tags: Json {} }
+        assertEq(writeCosts(services.db, "org", [cost("2026-01-31", 5), cost("2026-02-01", 7), cost("2026-02-02", 1)]), "")
+        who := emptyPrincipal()
+        who.userId = "u"
+        source := Json { kind: "query", filters: [], dimensions: ["service"], tagKeys: [], unitCost: Json { metricId: "m", metricName: "orders", mode: "unit_cost" } }
+        queued := queueJob(services, "org", who, source, "csv", "", "2026-01-31", "2026-02-01")
+        assertEq(queued.problem, "")
+        act := (_who: Principal, _method: string, _path: string, _body: Json) => httpJson(200, Json { mode: "unit_cost", series: [Json { currency: "USD", points: [Json { bucket: "2026-02-01", cost: 7, metricValue: 2, value: 3.5 }] }] }, Json {})
+        runExportJobs(services, act)
+        done := ownJob(services.db, "org", "u", queued.row.text("id"))
+        assertEq(done.text("status"), "succeeded")
+        assertEq(done.num("row_count"), 2)
+        assertEq(done.num("chunk_count"), 1)
+        assertContains(pieceOf(services.db, done.text("id"), 0).text(), "day,service,currency")
+        assertContains(pieceOf(services.db, done.text("id"), 0).text(), "orders,unit_cost,7,2,3.5,\n")
+        assertEq(ownJob(services.db, "org", "someone", done.text("id")).text("id"), "")
+        assertEq(cancelJob(services, done).text("status"), "expired")
+        assert(!pieceOf(services.db, done.text("id"), 0).present())
+        assertEq(fileNameOf("csv", " Team A / 2026! ", "a", "b"), "costs-team-a-2026-a-to-b.csv")
+    }
+}

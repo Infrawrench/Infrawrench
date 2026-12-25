@@ -1,0 +1,78 @@
+import { trim, indexOf, substring, len, startsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { parseRunnerId } from "./mappers"
+
+const API = "https://api.bitbucket.org/2.0"
+
+func placeholders() Json[] {
+    return [
+        Json { name: "BITBUCKET_WORKSPACE", description: "The Bitbucket workspace slug this account is for" },
+        Json { name: "ATLASSIAN_EMAIL", description: "The email you sign in to Atlassian with" },
+        Json { name: "BITBUCKET_API_TOKEN", description: "An Atlassian API token with Bitbucket admin scopes for this workspace" }
+    ]
+}
+
+func encUuidLocal(uuid: string) string {
+    v := trim(uuid)
+    braced := startsWith(v, "{") ? v : "{" + v + "}"
+    return encodeUrlComponent(braced)
+}
+
+func delCmd(prefix: string, rest: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X DELETE \"" + API + prefix + "$BITBUCKET_WORKSPACE\"" + shellQuote(rest) + " -u \"$ATLASSIAN_EMAIL:$BITBUCKET_API_TOKEN\"",
+        description,
+        destructive: true,
+        placeholders: placeholders()
+    }
+}
+
+export func bitbucketRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    externalId := trim(resource.text("externalId"))
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "deploy-key" {
+        slash := indexOf(externalId, "/")
+        keyId := slash < 0 ? "" : substring(externalId, slash + 1, len(externalId))
+        fieldRepo := remediationField(fields, "repository")
+        slug := fieldRepo != "" ? fieldRepo : (slash < 0 ? "" : substring(externalId, 0, slash))
+        if slug == "" || keyId == "" { return [] }
+        return [
+            delCmd(
+                "/repositories/",
+                "/" + encodeUrlComponent(slug) + "/deploy-keys/" + encodeUrlComponent(keyId),
+                "Remove the deploy key from the repository; anything still using it loses read access."
+            )
+        ]
+    }
+
+    if typeId == "runner" {
+        if externalId == "" { return [] }
+        parsed := parseRunnerId(externalId)
+        uuid := trim(parsed.text("uuid"))
+        hasSlug := parsed.flag("hasSlug")
+        slug := parsed.text("slug")
+        if uuid == "" || (hasSlug && slug == "") { return [] }
+        path := "/pipelines-config/runners/" + encUuidLocal(uuid)
+        if hasSlug {
+            return [
+                delCmd(
+                    "/repositories/",
+                    "/" + encodeUrlComponent(slug) + path,
+                    "Delete the never-started repository runner."
+                )
+            ]
+        }
+        return [
+            delCmd("/workspaces/", path, "Delete the never-started workspace runner.")
+        ]
+    }
+
+    return []
+}

@@ -1,0 +1,348 @@
+import { jsonValue } from "std/json"
+import { endsWith, join, len, substring } from "std/str"
+import { slice } from "std/collections"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfBlock,
+    tfBool,
+    tfList,
+    tfNum,
+    tfRef,
+    tfStr
+} from "@infrawrench/ship-plugin-base"
+import {
+    rtContainer,
+    rtDnsRecordset,
+    rtDnsZone,
+    rtFloatingIp,
+    rtKeypair,
+    rtLoadBalancer,
+    rtNetwork,
+    rtRouter,
+    rtSecurityGroup,
+    rtServer,
+    rtSgRule,
+    rtSubnet,
+    rtVolume
+} from "./constants"
+import { splitCsv } from "./mappers"
+
+func tfStrList(raw: string) Json {
+    var items: Json[] = []
+    for item in splitCsv(raw) {
+        items.push(tfStr(item))
+    }
+    return tfList(items)
+}
+
+func withDesc(attrs: Json, desc: string) Json {
+    if desc != "" { return attrs.set("description", tfStr(desc)) }
+    return attrs
+}
+
+export func mapOpenStackTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    id := r.text("externalId")
+    disp := r.text("displayName")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+    desc := fieldString(fields, "description")
+
+    if rtId == rtServer() {
+        flavor := fieldString(fields, "flavor")
+        if flavor == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            flavor_name: tfStr(flavor)
+        }
+        image := fieldString(fields, "imageId")
+        if image != "" { attrs = attrs.set("image_id", tfStr(image)) }
+        key := fieldString(fields, "keyName")
+        if key != "" { attrs = attrs.set("key_pair", tfStr(key)) }
+        az := fieldString(fields, "availabilityZone")
+        if az != "" { attrs = attrs.set("availability_zone", tfStr(az)) }
+        sgs := fieldString(fields, "securityGroups")
+        if sgs != "" { attrs = attrs.set("security_groups", tfStrList(sgs)) }
+        nets := splitCsv(fieldString(fields, "networkIds"))
+        if nets.length > 0 {
+            attrs = attrs.set("network", tfBlock(Json { uuid: tfStr(nets[0]) }))
+        }
+        var resObj = Json {
+            "type": "openstack_compute_instance_v2",
+            name,
+            attributes: attrs,
+            importId: id
+        }
+        if nets.length > 1 {
+            restNets := slice(nets, 1, nets.length)
+            resObj = resObj.set("comments", jsonValue([
+                "Also attached to networks " + join(restNets, ", ") + ": add a network block for each."
+            ]))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == rtKeypair() {
+        pub := r.get("resolvedOutputs").text("publicKey")
+        var attrs = Json { name: tfStr(name) }
+        if pub != "" { attrs = attrs.set("public_key", tfStr(pub)) }
+        return Json {
+            resource: Json {
+                "type": "openstack_compute_keypair_v2",
+                name,
+                attributes: attrs,
+                importId: name
+            }
+        }
+    }
+
+    if rtId == rtVolume() {
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if sizeVal.kind() != "number" || sizeVal.asNum() == 0 { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            size: tfNum(sizeVal.asNum())
+        }
+        volType := fieldString(fields, "volumeType")
+        if volType != "" { attrs = attrs.set("volume_type", tfStr(volType)) }
+        az := fieldString(fields, "availabilityZone")
+        if az != "" { attrs = attrs.set("availability_zone", tfStr(az)) }
+        return Json {
+            resource: Json {
+                "type": "openstack_blockstorage_volume_v3",
+                name,
+                attributes: withDesc(attrs, desc),
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtNetwork() {
+        if !fieldBool(fields, "owned") { return jsonValue(null) }
+        adminUp := fields.get("adminStateUp").exists() ? fieldBool(fields, "adminStateUp") : true
+        var attrs = Json {
+            name: tfStr(name),
+            admin_state_up: tfBool(adminUp)
+        }
+        mtuVal := fieldNumber(fields, "mtu")
+        if mtuVal.kind() == "number" && mtuVal.asNum() != 0 {
+            attrs = attrs.set("mtu", tfNum(mtuVal.asNum()))
+        }
+        return Json {
+            resource: Json {
+                "type": "openstack_networking_network_v2",
+                name,
+                attributes: withDesc(attrs, desc),
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtSubnet() {
+        ipVerVal := fieldNumber(fields, "ipVersion")
+        ipVer := ipVerVal.kind() == "number" ? ipVerVal.asNum() : 4
+        dhcp := fields.get("enableDhcp").exists() ? fieldBool(fields, "enableDhcp") : true
+        var attrs = Json {
+            name: tfStr(name),
+            network_id: tfStr(fieldString(fields, "networkId")),
+            cidr: tfStr(fieldString(fields, "cidr")),
+            ip_version: tfNum(ipVer),
+            enable_dhcp: tfBool(dhcp)
+        }
+        gw := fieldString(fields, "gatewayIp")
+        if gw != "" { attrs = attrs.set("gateway_ip", tfStr(gw)) }
+        dns := fieldString(fields, "dnsNameservers")
+        if dns != "" { attrs = attrs.set("dns_nameservers", tfStrList(dns)) }
+        return Json {
+            resource: Json {
+                "type": "openstack_networking_subnet_v2",
+                name,
+                attributes: withDesc(attrs, desc),
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtRouter() {
+        adminUp := fields.get("adminStateUp").exists() ? fieldBool(fields, "adminStateUp") : true
+        var attrs = Json {
+            name: tfStr(name),
+            admin_state_up: tfBool(adminUp)
+        }
+        extNet := fieldString(fields, "externalNetworkId")
+        if extNet != "" { attrs = attrs.set("external_network_id", tfStr(extNet)) }
+        return Json {
+            resource: Json {
+                "type": "openstack_networking_router_v2",
+                name,
+                attributes: withDesc(attrs, desc),
+                importId: id,
+                comments: [
+                    "Router interfaces are separate openstack_networking_router_interface_v2 resources."
+                ]
+            }
+        }
+    }
+
+    if rtId == rtFloatingIp() {
+        fipName := fieldString(fields, "ip") != "" ? fieldString(fields, "ip") : name
+        return Json {
+            resource: Json {
+                "type": "openstack_networking_floatingip_v2",
+                name: fipName,
+                attributes: withDesc(Json { pool: tfStr(fieldString(fields, "networkId")) }, desc),
+                importId: id,
+                comments: [
+                    "pool takes the external network name; replace the network id with its name."
+                ]
+            }
+        }
+    }
+
+    if rtId == rtSecurityGroup() {
+        return Json {
+            resource: Json {
+                "type": "openstack_networking_secgroup_v2",
+                name,
+                attributes: withDesc(Json { name: tfStr(name) }, desc),
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtSgRule() {
+        var attrs = Json {
+            direction: tfStr(fieldString(fields, "direction")),
+            ethertype: tfStr(fieldString(fields, "ethertype")),
+            security_group_id: tfStr(fieldString(fields, "securityGroupId"))
+        }
+        proto := fieldString(fields, "protocol")
+        if proto != "" { attrs = attrs.set("protocol", tfStr(proto)) }
+        minVal := fieldNumber(fields, "portRangeMin")
+        maxVal := fieldNumber(fields, "portRangeMax")
+        if minVal.kind() == "number" { attrs = attrs.set("port_range_min", tfNum(minVal.asNum())) }
+        if maxVal.kind() == "number" { attrs = attrs.set("port_range_max", tfNum(maxVal.asNum())) }
+        cidr := fieldString(fields, "remoteIpPrefix")
+        if cidr != "" { attrs = attrs.set("remote_ip_prefix", tfStr(cidr)) }
+        rg := fieldString(fields, "remoteGroupId")
+        if rg != "" { attrs = attrs.set("remote_group_id", tfStr(rg)) }
+        return Json {
+            resource: Json {
+                "type": "openstack_networking_secgroup_rule_v2",
+                name: disp,
+                attributes: attrs,
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtLoadBalancer() {
+        subnet := fieldString(fields, "vipSubnetId")
+        if subnet == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "openstack_lb_loadbalancer_v2",
+                name,
+                attributes: withDesc(Json { name: tfStr(name), vip_subnet_id: tfStr(subnet) }, desc),
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtContainer() {
+        var attrs = Json { name: tfStr(name) }
+        if fieldBool(fields, "publicRead") {
+            attrs = attrs.set("container_read", tfStr(".r:*,.rlistings"))
+        }
+        return Json {
+            resource: Json {
+                "type": "openstack_objectstorage_container_v1",
+                name,
+                attributes: attrs,
+                importId: name
+            }
+        }
+    }
+
+    if rtId == rtDnsZone() {
+        cleanName := endsWith(name, ".") ? substring(name, 0, len(name) - 1) : name
+        ttlVal := fieldNumber(fields, "ttl")
+        ttlNum := ttlVal.kind() == "number" ? ttlVal.asNum() : 3600
+        return Json {
+            resource: Json {
+                "type": "openstack_dns_zone_v2",
+                name: cleanName,
+                attributes: withDesc(Json {
+                    name: tfStr(name),
+                    email: tfStr(fieldString(fields, "email")),
+                    ttl: tfNum(ttlNum)
+                }, desc),
+                importId: id
+            }
+        }
+    }
+
+    if rtId == rtDnsRecordset() {
+        recType := fieldString(fields, "type")
+        if recType == "SOA" || recType == "NS" { return jsonValue(null) }
+        ttlVal := fieldNumber(fields, "ttl")
+        ttlNum := ttlVal.kind() == "number" ? ttlVal.asNum() : 3600
+        return Json {
+            resource: Json {
+                "type": "openstack_dns_recordset_v2",
+                name: name + "-" + recType,
+                attributes: Json {
+                    zone_id: tfStr(fieldString(fields, "zoneId")),
+                    name: tfStr(name),
+                    "type": tfStr(recType),
+                    records: tfStrList(fieldString(fields, "content")),
+                    ttl: tfNum(ttlNum)
+                },
+                importId: id
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func openstackTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "openstack",
+            source: "terraform-provider-openstack/openstack",
+            version: "~> 3.4"
+        },
+        providerConfig: Json {
+            auth_url: tfRef("var.openstack_auth_url"),
+            region: tfRef("var.openstack_region")
+        },
+        variables: [
+            Json {
+                name: "openstack_auth_url",
+                description: "Keystone v3 URL. Credentials come from OS_* environment variables or clouds.yaml"
+            },
+            Json {
+                name: "openstack_region",
+                description: "OpenStack region"
+            }
+        ],
+        supportedResourceTypeIds: [
+            rtServer(),
+            rtKeypair(),
+            rtVolume(),
+            rtNetwork(),
+            rtSubnet(),
+            rtRouter(),
+            rtFloatingIp(),
+            rtSecurityGroup(),
+            rtSgRule(),
+            rtLoadBalancer(),
+            rtContainer(),
+            rtDnsZone(),
+            rtDnsRecordset()
+        ]
+    }
+}

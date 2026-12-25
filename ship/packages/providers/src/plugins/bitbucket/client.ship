@@ -1,0 +1,1918 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, contains, replace, toLower, toUpper, stripPrefix
+} from "std/str"
+import { finite } from "std/math"
+import { isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    withinListCap,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    pickerPages,
+    bbGet,
+    bbGetText,
+    bbPost,
+    bbPostUnread,
+    bbPut,
+    bbDelete,
+    bbListAll,
+    encUuid,
+    isAbsentStatus,
+    isPermissionStatus,
+    splitScoped
+} from "./api"
+import {
+    restrictionKinds,
+    mapBranchRestriction,
+    mapCache,
+    mapDeployKey,
+    mapEnvironment,
+    mapPipeline,
+    mapProject,
+    mapProjectDeployKey,
+    mapRepository,
+    mapRunner,
+    mapSchedule,
+    mapVariable,
+    mapWebhook,
+    mapWorkspace,
+    parseRunnerId,
+    slugOf
+} from "./mappers"
+import { deploymentSeries, pipelineSeries, rangeOrDefault } from "./metrics"
+import { emailFor, isOAuthConnected } from "./oauth"
+import {
+    detailKeyPipelines,
+    detailKeySteps,
+    detailKeyDeployments,
+    detailKeyExecutions,
+    renderBitbucketDetail,
+    renderBitbucketSidebar
+} from "./render"
+
+export func fanoutLimit() number { return 30 }
+const PROJECT_FANOUT_LIMIT = 1000
+const PIPELINES_PER_REPO = 10
+const PIPELINE_LIMIT = 200
+const METRIC_PAGES = 5
+const LOG_TAIL_BYTES = 262144
+const LOG_ACCEPT = "text/plain, */*"
+
+export func webhookEvents() string[] {
+    return [
+        "repo:push",
+        "repo:fork",
+        "repo:updated",
+        "repo:commit_comment_created",
+        "repo:commit_status_created",
+        "repo:commit_status_updated",
+        "repo:imported",
+        "repo:transfer",
+        "repo:created",
+        "repo:deleted",
+        "pullrequest:created",
+        "pullrequest:updated",
+        "pullrequest:approved",
+        "pullrequest:unapproved",
+        "pullrequest:fulfilled",
+        "pullrequest:rejected",
+        "pullrequest:changes_request_created",
+        "pullrequest:changes_request_removed",
+        "pullrequest:comment_created",
+        "pullrequest:comment_updated",
+        "pullrequest:comment_deleted",
+        "pullrequest:comment_resolved",
+        "pullrequest:comment_reopened",
+        "pullrequest:push",
+        "issue:created",
+        "issue:updated",
+        "issue:comment_created",
+        "project:updated",
+        "pipeline:span_created"
+    ]
+}
+
+export func runnerPlatforms() string[] {
+    return ["linux", "linux.arm64", "linux.shell", "windows", "macos"]
+}
+
+export func stash(resource: Json, data: Json) Json {
+    outs := resource.get("resolvedOutputs")
+    var merged = outs.kind() == "object" ? outs : Json {}
+    if data.kind() == "object" {
+        for k in data.keys() {
+            v := data.get(k)
+            if v.present() {
+                merged = merged.set(k, jsonValue(v.encode()))
+            }
+        }
+    }
+    return resource.set("resolvedOutputs", merged)
+}
+
+export func truthy(v: string) bool {
+    s := toLower(trim(v))
+    return s == "true" || s == "1" || s == "yes" || s == "on"
+}
+
+export func parseListish(raw: string) string[] {
+    v := trim(raw)
+    if v == "" { return [] }
+    if startsWith(v, "[") {
+        parsed := readJson(v)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                t := trim(item.asText())
+                if t != "" { out.push(t) }
+            }
+            return out
+        }
+    }
+    normalized := replace(replace(v, "\r\n", "\n"), "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+// KEY=value lines for a pipeline run. Returns { ok, variables, error }.
+export func parseVariableLines(raw: string) Json {
+    var out: Json[] = []
+    if raw == "" { return Json { ok: true, variables: out, error: "" } }
+    normalized := replace(raw, "\r\n", "\n")
+    for line in split(normalized, "\n") {
+        t := trim(line)
+        if t == "" || startsWith(t, "#") { continue }
+        eq := indexOf(t, "=")
+        if eq <= 0 {
+            return Json {
+                ok: false,
+                variables: [],
+                error: "Bitbucket plugin: pipeline variables are KEY=value, one per line (got \"" + t + "\")"
+            }
+        }
+        key := trim(substring(t, 0, eq))
+        if !testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) {
+            return Json {
+                ok: false,
+                variables: [],
+                error: "Bitbucket plugin: \"" + key + "\" is not a valid variable name"
+            }
+        }
+        out.push(Json { key, value: substring(t, eq + 1, len(t)), secured: false })
+    }
+    return Json { ok: true, variables: out, error: "" }
+}
+
+// Runner labels: self.hosted plus exactly one platform label.
+// Returns { ok, labels, error }.
+export func runnerLabels(platform: string, extra: string[]) Json {
+    platforms := runnerPlatforms()
+    var labels: string[] = []
+    for raw in extra {
+        t := trim(raw)
+        if t != "" && !includes(labels, t) { labels.push(t) }
+    }
+    if !includes(labels, "self.hosted") { labels.push("self.hosted") }
+    if platform != "" {
+        var filtered: string[] = []
+        for l in labels {
+            if !includes(platforms, l) { filtered.push(l) }
+        }
+        labels = filtered
+        if !includes(labels, platform) { labels.push(platform) }
+    }
+    var foundPlatforms = 0
+    for l in labels {
+        if includes(platforms, l) { foundPlatforms = foundPlatforms + 1 }
+    }
+    if foundPlatforms != 1 {
+        return Json {
+            ok: false,
+            labels: [],
+            error: "Bitbucket plugin: a runner needs exactly one platform label: " + join(platforms, ", ")
+        }
+    }
+    return Json { ok: true, labels, error: "" }
+}
+
+// Strip ANSI escapes from a step log.
+export func cleanLog(text: string) string {
+    var out = replace(text, "\r\n", "\n")
+    matches := findMatches("\\x1b\\[[0-9;?]*[A-Za-z]", "", out).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            out = replace(out, parts[0].asText(), "")
+        }
+    }
+    return replace(out, "\r", "\n")
+}
+
+// Options for the workspace picker: GET /user/workspaces.
+export func listBitbucketCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "workspace" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return ClientReply.Err("Enter an API token first.", 0)
+    }
+    email := emailFor(credentials)
+    ctx := Json { email, token, workspace: "" }
+    httpService := httpOf(services)
+
+    res := bbListAll(ctx, httpService, "/user/workspaces", Json {
+        maxPages: pickerPages(),
+        partial: true
+    })
+    if !res.flag("ok") {
+        if isPermissionStatus(res.num("status")) {
+            if isOAuthConnected(credentials) {
+                return ClientReply.Err(
+                    "Bitbucket rejected the connection. Reconnect with Bitbucket, or type the workspace slug from the workspace's URL.",
+                    res.num("status")
+                )
+            }
+            if email != "" {
+                return ClientReply.Err(
+                    "Bitbucket rejected the email and token. Use your Atlassian account email (not your Bitbucket username) and an API token with the read:workspace scope.",
+                    res.num("status")
+                )
+            }
+            return ClientReply.Err(
+                "Access tokens cannot list workspaces. Type the workspace slug from the workspace's URL.",
+                res.num("status")
+            )
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+
+    var opts: Json[] = []
+    for a in res.rows("items") {
+        ws := a.get("workspace")
+        if ws.kind() != "object" || ws.text("slug") == "" { continue }
+        slug := ws.text("slug")
+        label := ws.text("name") != "" ? ws.text("name") : slug
+        desc := slug + (a.flag("administrator") ? " (admin)" : "")
+        opts.push(Json { id: slug, label, description: desc })
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+func yesNoField(key: string, label: string, defaultBool: bool, yesLabel: string, noLabel: string) Json {
+    return Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: defaultBool ? "true" : "false",
+        options: [
+            Json { id: "true", label: yesLabel },
+            Json { id: "false", label: noLabel }
+        ]
+    }
+}
+
+func variableCreateFields() Json[] {
+    return [
+        Json { key: "key", label: "Name", kind: "text", required: true, placeholder: "AWS_ACCESS_KEY_ID" },
+        Json { key: "value", label: "Value", kind: "password", required: true },
+        yesNoField("secured", "Secured", true, "Secured (hidden, cannot be read back)", "Visible")
+    ]
+}
+
+func parseNumOpt(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    parsed := readJson(t)
+    if parsed.kind() == "number" && finite(parsed.asNum()) { return parsed }
+    return jsonValue(null)
+}
+
+func restrictionBody(kind: string, fields: Json, current: Json) Json {
+    hasCurrent := current.kind() == "object"
+    matchKind := fields.text("matchKind") != "" ? fields.text("matchKind") :
+        (hasCurrent && current.text("branch_match_kind") != "" ? current.text("branch_match_kind") : "glob")
+    kinds := restrictionKinds()
+    spec := kinds.get(kind)
+
+    var body = Json {
+        kind,
+        branch_match_kind: matchKind
+    }
+    if matchKind == "branching_model" {
+        bt := fields.text("branchType") != "" ? fields.text("branchType") :
+            (hasCurrent && current.text("branch_type") != "" ? current.text("branch_type") : "production")
+        body = body.set("branch_type", jsonValue(bt))
+    } else {
+        pat := trim(fields.text("pattern"))
+        if pat == "" && hasCurrent { pat = current.text("pattern") }
+        if pat == "" {
+            return Json { ok: false, body: null, error: "Bitbucket plugin: \"Branch pattern\" is required" }
+        }
+        body = body.set("pattern", jsonValue(pat))
+    }
+
+    if spec.kind() == "object" && spec.flag("takesValue") {
+        valNum := parseNumOpt(fields.text("value"))
+        if valNum.kind() == "number" {
+            body = body.set("value", valNum)
+        } else if hasCurrent && current.get("value").kind() == "number" {
+            body = body.set("value", current.get("value"))
+        } else {
+            body = body.set("value", jsonValue(1))
+        }
+    }
+
+    if spec.kind() == "object" && spec.flag("takesExemptions") {
+        var users: Json[] = []
+        var groups: Json[] = []
+        if hasCurrent {
+            for u in current.rows("users") {
+                users.push(Json { uuid: u.text("uuid") })
+            }
+            for g in current.rows("groups") {
+                groups.push(Json { slug: g.text("slug") })
+            }
+        }
+        body = body.set("users", jsonValue(users)).set("groups", jsonValue(groups))
+    }
+
+    return Json { ok: true, body, error: "" }
+}
+
+export func createBitbucketClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createBitbucketClientWithSecrets(credentials, resourceTypes, services, secretsOf(services))
+}
+
+export func createBitbucketClientWithSecrets(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    workspace := trim(credentials.text("workspace"))
+    if workspace == "" {
+        return null
+    }
+    email := emailFor(credentials)
+    ctx := Json { email, token, workspace }
+    httpService := httpOf(services)
+    ws := pathEncode(workspace)
+
+    var reposCached: Json[] = []
+    var hasReposCache = false
+
+    repoPath := (slug: string) => {
+        return "/repositories/" + ws + "/" + pathEncode(slug)
+    }
+
+    runnerPath := (hasSlug: bool, slug: string, uuid: string) => {
+        if hasSlug && slug != "" {
+            return repoPath(slug) + "/pipelines-config/runners/" + encUuid(uuid)
+        }
+        return "/workspaces/" + ws + "/pipelines-config/runners/" + encUuid(uuid)
+    }
+
+    getRepos := () => {
+        if hasReposCache {
+            return Json { ok: true, items: reposCached, error: "" }
+        }
+        res := bbListAll(ctx, httpService, "/repositories/" + ws, Json {
+            query: Json { sort: "-updated_on" }
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        reposCached = res.rows("items")
+        hasReposCache = true
+        return Json { ok: true, items: reposCached, error: "" }
+    }
+
+    pickerRepos := () => {
+        var empty: Json[] = []
+        res := bbListAll(ctx, httpService, "/repositories/" + ws, Json {
+            query: Json { sort: "-updated_on" },
+            maxPages: pickerPages(),
+            partial: true
+        })
+        return res.flag("ok") ? res.rows("items") : empty
+    }
+
+    projectOptions := () => {
+        res := bbListAll(ctx, httpService, "/workspaces/" + ws + "/projects", Json {
+            maxPages: pickerPages(),
+            partial: true
+        })
+        var out: Json[] = []
+        if res.flag("ok") {
+            for p in res.rows("items") {
+                k := p.text("key")
+                out.push(Json {
+                    id: k,
+                    label: p.text("name") != "" ? p.text("name") : k,
+                    description: k
+                })
+            }
+        }
+        return out
+    }
+
+    perRepo := (accountId: string, fn: (slug: string) => Json) => {
+        rRes := getRepos()
+        if !rRes.flag("ok") {
+            return Json { ok: false, items: [], error: rRes.text("error") }
+        }
+        var slugs: string[] = []
+        for r in rRes.rows("items") { slugs.push(slugOf(r)) }
+
+        var limit = slugs.length
+        if slugs.length > fanoutLimit() {
+            var pastIds: string[] = []
+            var idx = fanoutLimit()
+            for idx < slugs.length {
+                pastIds.push(accountId + ":repository:" + slugs[idx])
+                idx = idx + 1
+            }
+            tracked := reportUnreadListPart(Json { parentResourceIds: pastIds })
+            if tracked { limit = fanoutLimit() }
+        }
+
+        var out: Json[] = []
+        var i = 0
+        for i < limit {
+            slug := slugs[i]
+            sub := fn(slug)
+            if !sub.flag("ok") {
+                if !isAbsentStatus(sub.num("status")) {
+                    return Json { ok: false, items: [], error: sub.text("error") }
+                }
+            } else {
+                for item in sub.rows("items") { out.push(item) }
+            }
+            i = i + 1
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    fetchWorkspace := (accountId: string) => {
+        wRes := bbGet(ctx, httpService, "/workspaces/" + ws, Json {})
+        if !wRes.flag("ok") {
+            return Json { ok: false, item: null, error: wRes.text("error") }
+        }
+        mRes := bbListAll(ctx, httpService, "/workspaces/" + ws + "/members", Json {})
+        if !mRes.flag("ok") && !isAbsentStatus(mRes.num("status")) {
+            return Json { ok: false, item: null, error: mRes.text("error") }
+        }
+        extra := mRes.flag("ok") ? Json { members: mRes.rows("items").length } : Json {}
+        return Json { ok: true, item: mapWorkspace(accountId, wRes.get("body"), extra), error: "" }
+    }
+
+    deploymentsFor := (slug: string, envUuid: string, pages: number) => {
+        res := bbListAll(ctx, httpService, repoPath(slug) + "/deployments", Json {
+            maxPages: pages,
+            partial: true
+        })
+        if !res.flag("ok") {
+            if isAbsentStatus(res.num("status")) {
+                return Json { ok: true, items: [], error: "" }
+            }
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        var filtered: Json[] = []
+        for d in res.rows("items") {
+            env := d.get("environment")
+            if env.kind() == "object" && env.text("uuid") == envUuid {
+                filtered.push(d)
+            }
+        }
+        ordered := sorted(filtered, (a: Json, b: Json) => {
+            stA := a.get("state")
+            atA := stA.kind() == "object" ? (stA.text("completion_date") != "" ? stA.text("completion_date") : stA.text("start_date")) : ""
+            if atA == "" { atA = a.text("last_update_time") }
+            msA := atA != "" ? isoMillis(atA) : 0
+            if !finite(msA) { msA = 0 }
+
+            stB := b.get("state")
+            atB := stB.kind() == "object" ? (stB.text("completion_date") != "" ? stB.text("completion_date") : stB.text("start_date")) : ""
+            if atB == "" { atB = b.text("last_update_time") }
+            msB := atB != "" ? isoMillis(atB) : 0
+            if !finite(msB) { msB = 0 }
+            return msB - msA
+        })
+        return Json { ok: true, items: ordered, error: "" }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "workspace" {
+            wRes := fetchWorkspace(accountId)
+            if !wRes.flag("ok") { return Json { ok: false, items: [], error: wRes.text("error") } }
+            return Json { ok: true, items: [wRes.get("item")], error: "" }
+        }
+        if typeId == "project" {
+            res := bbListAll(ctx, httpService, "/workspaces/" + ws + "/projects", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapProject(accountId, workspace, p)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "repository" {
+            hasReposCache = false
+            res := getRepos()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapRepository(accountId, r, Json {})) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "pipeline" {
+            res := perRepo(accountId, (slug: string) => {
+                pRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines", Json {
+                    query: Json { sort: "-created_on" },
+                    pageSize: PIPELINES_PER_REPO,
+                    maxPages: 1,
+                    partial: true
+                })
+                if !pRes.flag("ok") { return pRes }
+                var out: Json[] = []
+                for p in pRes.rows("items") { out.push(mapPipeline(accountId, workspace, slug, p)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+            if !res.flag("ok") { return res }
+            ordered := sorted(res.rows("items"), (a: Json, b: Json) => compareText(b.get("fields").text("createdAt"), a.get("fields").text("createdAt")))
+            var limited: Json[] = []
+            var i = 0
+            for i < ordered.length && i < PIPELINE_LIMIT {
+                limited.push(ordered[i])
+                i = i + 1
+            }
+            return Json { ok: true, items: limited, error: "" }
+        }
+        if typeId == "repository-variable" {
+            return perRepo(accountId, (slug: string) => {
+                vRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines_config/variables", Json {})
+                if !vRes.flag("ok") { return vRes }
+                var out: Json[] = []
+                for v in vRes.rows("items") { out.push(mapVariable(accountId, Json { kind: "repository", slug }, v)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "workspace-variable" {
+            vRes := bbListAll(ctx, httpService, "/workspaces/" + ws + "/pipelines-config/variables", Json {})
+            if !vRes.flag("ok") { return Json { ok: false, items: [], error: vRes.text("error") } }
+            var out: Json[] = []
+            for v in vRes.rows("items") { out.push(mapVariable(accountId, Json { kind: "workspace" }, v)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "environment" {
+            return perRepo(accountId, (slug: string) => {
+                eRes := bbListAll(ctx, httpService, repoPath(slug) + "/environments", Json {})
+                if !eRes.flag("ok") { return eRes }
+                var out: Json[] = []
+                for e in eRes.rows("items") { out.push(mapEnvironment(accountId, slug, e, jsonValue(null))) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "deployment-variable" {
+            return perRepo(accountId, (slug: string) => {
+                eRes := bbListAll(ctx, httpService, repoPath(slug) + "/environments", Json {})
+                if !eRes.flag("ok") { return eRes }
+                var out: Json[] = []
+                for e in eRes.rows("items") {
+                    envUuid := e.text("uuid")
+                    envName := e.text("name")
+                    vRes := bbListAll(ctx, httpService, repoPath(slug) + "/deployments_config/environments/" + encUuid(envUuid) + "/variables", Json {})
+                    if !vRes.flag("ok") {
+                        if !isAbsentStatus(vRes.num("status")) { return vRes }
+                        continue
+                    }
+                    for v in vRes.rows("items") {
+                        out.push(mapVariable(accountId, Json { kind: "deployment", slug, envUuid, envName }, v))
+                    }
+                }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "branch-restriction" {
+            return perRepo(accountId, (slug: string) => {
+                bRes := bbListAll(ctx, httpService, repoPath(slug) + "/branch-restrictions", Json {})
+                if !bRes.flag("ok") { return bRes }
+                var out: Json[] = []
+                for b in bRes.rows("items") { out.push(mapBranchRestriction(accountId, slug, b)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "repository-webhook" {
+            return perRepo(accountId, (slug: string) => {
+                hRes := bbListAll(ctx, httpService, repoPath(slug) + "/hooks", Json {})
+                if !hRes.flag("ok") { return hRes }
+                var out: Json[] = []
+                for h in hRes.rows("items") { out.push(mapWebhook(accountId, slug, h)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "workspace-webhook" {
+            hRes := bbListAll(ctx, httpService, "/workspaces/" + ws + "/hooks", Json {})
+            if !hRes.flag("ok") { return Json { ok: false, items: [], error: hRes.text("error") } }
+            var out: Json[] = []
+            for h in hRes.rows("items") { out.push(mapWebhook(accountId, "", h)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "deploy-key" {
+            return perRepo(accountId, (slug: string) => {
+                kRes := bbListAll(ctx, httpService, repoPath(slug) + "/deploy-keys", Json {})
+                if !kRes.flag("ok") { return kRes }
+                var out: Json[] = []
+                for k in kRes.rows("items") { out.push(mapDeployKey(accountId, slug, k)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "project-deploy-key" {
+            projPath := "/workspaces/" + ws + "/projects"
+            pRes := bbListAll(ctx, httpService, projPath, Json {})
+            if !pRes.flag("ok") { return Json { ok: false, items: [], error: pRes.text("error") } }
+            capped := withinListCap(pRes.rows("items"), PROJECT_FANOUT_LIMIT, "Bitbucket", projPath)
+            if !capped.flag("ok") { return Json { ok: false, items: [], error: capped.text("error") } }
+            var out: Json[] = []
+            for p in capped.rows("items") {
+                pkey := p.text("key")
+                kRes := bbListAll(ctx, httpService, "/workspaces/" + ws + "/projects/" + pathEncode(pkey) + "/deploy-keys", Json {})
+                if !kRes.flag("ok") {
+                    if !isAbsentStatus(kRes.num("status")) { return Json { ok: false, items: [], error: kRes.text("error") } }
+                    continue
+                }
+                for k in kRes.rows("items") { out.push(mapProjectDeployKey(accountId, pkey, k)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "runner" {
+            var out: Json[] = []
+            wsRes := bbListAll(ctx, httpService, "/workspaces/" + ws + "/pipelines-config/runners", Json {})
+            if !wsRes.flag("ok") && !isAbsentStatus(wsRes.num("status")) {
+                return Json { ok: false, items: [], error: wsRes.text("error") }
+            }
+            if wsRes.flag("ok") {
+                for r in wsRes.rows("items") { out.push(mapRunner(accountId, "", r)) }
+            }
+            repoRes := perRepo(accountId, (slug: string) => {
+                rRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines-config/runners", Json {})
+                if !rRes.flag("ok") { return rRes }
+                var items: Json[] = []
+                for r in rRes.rows("items") { items.push(mapRunner(accountId, slug, r)) }
+                return Json { ok: true, items, error: "" }
+            })
+            if !repoRes.flag("ok") { return repoRes }
+            for item in repoRes.rows("items") { out.push(item) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "pipeline-schedule" {
+            return perRepo(accountId, (slug: string) => {
+                sRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines_config/schedules", Json {})
+                if !sRes.flag("ok") { return sRes }
+                var out: Json[] = []
+                for s in sRes.rows("items") { out.push(mapSchedule(accountId, slug, s)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        if typeId == "pipeline-cache" {
+            return perRepo(accountId, (slug: string) => {
+                cRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines-config/caches", Json {})
+                if !cRes.flag("ok") { return cRes }
+                var out: Json[] = []
+                for c in cRes.rows("items") { out.push(mapCache(accountId, slug, c)) }
+                return Json { ok: true, items: out, error: "" }
+            })
+        }
+        return Json { ok: false, items: [], error: "Bitbucket plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        sp := splitScoped(id)
+        slug := sp.text("scope")
+        rest := sp.text("rest")
+
+        if typeId == "workspace" { return fetchWorkspace(accountId) }
+        if typeId == "project" {
+            res := bbGet(ctx, httpService, "/workspaces/" + ws + "/projects/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapProject(accountId, workspace, res.get("body")), error: "" }
+        }
+        if typeId == "repository" {
+            rRes := bbGet(ctx, httpService, repoPath(id), Json {})
+            if !rRes.flag("ok") { return Json { ok: false, item: null, error: rRes.text("error") } }
+            cfgRes := bbGet(ctx, httpService, repoPath(id) + "/pipelines_config", Json {})
+            if !cfgRes.flag("ok") && !isAbsentStatus(cfgRes.num("status")) {
+                return Json { ok: false, item: null, error: cfgRes.text("error") }
+            }
+            pRes := bbGet(ctx, httpService, repoPath(id) + "/pipelines", Json { sort: "-created_on", pagelen: 10 })
+            if !pRes.flag("ok") && !isAbsentStatus(pRes.num("status")) {
+                return Json { ok: false, item: null, error: pRes.text("error") }
+            }
+            var extra = Json {}
+            if cfgRes.flag("ok") && cfgRes.get("body").kind() == "object" && cfgRes.get("body").get("enabled").kind() == "boolean" {
+                extra = extra.set("pipelinesEnabled", cfgRes.get("body").get("enabled"))
+            }
+            mapped := mapRepository(accountId, rRes.get("body"), extra)
+            if pRes.flag("ok") && pRes.get("body").kind() == "object" && pRes.get("body").get("values").kind() == "array" {
+                var st = Json {}
+                st = st.set(detailKeyPipelines(), pRes.get("body").get("values"))
+                mapped = stash(mapped, st)
+            }
+            return Json { ok: true, item: mapped, error: "" }
+        }
+        if typeId == "pipeline" {
+            pRes := bbGet(ctx, httpService, repoPath(slug) + "/pipelines/" + encUuid(rest), Json {})
+            if !pRes.flag("ok") { return Json { ok: false, item: null, error: pRes.text("error") } }
+            stRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines/" + encUuid(rest) + "/steps", Json {
+                maxPages: 2,
+                partial: true
+            })
+            if !stRes.flag("ok") && !isAbsentStatus(stRes.num("status")) {
+                return Json { ok: false, item: null, error: stRes.text("error") }
+            }
+            mapped := mapPipeline(accountId, workspace, slug, pRes.get("body"))
+            if stRes.flag("ok") {
+                var st = Json {}
+                st = st.set(detailKeySteps(), stRes.get("items"))
+                mapped = stash(mapped, st)
+            }
+            return Json { ok: true, item: mapped, error: "" }
+        }
+        if typeId == "repository-variable" {
+            res := bbGet(ctx, httpService, repoPath(slug) + "/pipelines_config/variables/" + encUuid(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapVariable(accountId, Json { kind: "repository", slug }, res.get("body")), error: "" }
+        }
+        if typeId == "workspace-variable" {
+            res := bbGet(ctx, httpService, "/workspaces/" + ws + "/pipelines-config/variables/" + encUuid(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapVariable(accountId, Json { kind: "workspace" }, res.get("body")), error: "" }
+        }
+        if typeId == "deployment-variable" {
+            sp2 := splitScoped(rest)
+            envUuid := sp2.text("scope")
+            varUuid := sp2.text("rest")
+            envRes := bbGet(ctx, httpService, repoPath(slug) + "/environments/" + encUuid(envUuid), Json {})
+            if !envRes.flag("ok") && !isAbsentStatus(envRes.num("status")) {
+                return Json { ok: false, item: null, error: envRes.text("error") }
+            }
+            vRes := bbListAll(ctx, httpService, repoPath(slug) + "/deployments_config/environments/" + encUuid(envUuid) + "/variables", Json {})
+            if !vRes.flag("ok") { return Json { ok: false, item: null, error: vRes.text("error") } }
+            var found = jsonValue(null)
+            for v in vRes.rows("items") {
+                if v.text("uuid") == varUuid {
+                    found = v
+                    break
+                }
+            }
+            if !found.present() {
+                return Json { ok: false, item: null, error: "Bitbucket plugin: deployment variable not found" }
+            }
+            var owner = Json { kind: "deployment", slug, envUuid }
+            if envRes.flag("ok") && envRes.get("body").kind() == "object" && envRes.get("body").text("name") != "" {
+                owner = owner.set("envName", jsonValue(envRes.get("body").text("name")))
+            }
+            return Json { ok: true, item: mapVariable(accountId, owner, found), error: "" }
+        }
+        if typeId == "environment" {
+            eRes := bbGet(ctx, httpService, repoPath(slug) + "/environments/" + encUuid(rest), Json {})
+            if !eRes.flag("ok") { return Json { ok: false, item: null, error: eRes.text("error") } }
+            dRes := deploymentsFor(slug, rest, 3)
+            if !dRes.flag("ok") { return Json { ok: false, item: null, error: dRes.text("error") } }
+            deps := dRes.rows("items")
+            last := deps.length > 0 ? deps[0] : jsonValue(null)
+            var top15: Json[] = []
+            var i = 0
+            for i < deps.length && i < 15 {
+                top15.push(deps[i])
+                i = i + 1
+            }
+            var st = Json {}
+            st = st.set(detailKeyDeployments(), jsonValue(top15))
+            return Json { ok: true, item: stash(mapEnvironment(accountId, slug, eRes.get("body"), last), st), error: "" }
+        }
+        if typeId == "branch-restriction" {
+            res := bbGet(ctx, httpService, repoPath(slug) + "/branch-restrictions/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapBranchRestriction(accountId, slug, res.get("body")), error: "" }
+        }
+        if typeId == "repository-webhook" {
+            res := bbGet(ctx, httpService, repoPath(slug) + "/hooks/" + encUuid(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapWebhook(accountId, slug, res.get("body")), error: "" }
+        }
+        if typeId == "workspace-webhook" {
+            res := bbGet(ctx, httpService, "/workspaces/" + ws + "/hooks/" + encUuid(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapWebhook(accountId, "", res.get("body")), error: "" }
+        }
+        if typeId == "deploy-key" {
+            res := bbGet(ctx, httpService, repoPath(slug) + "/deploy-keys/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapDeployKey(accountId, slug, res.get("body")), error: "" }
+        }
+        if typeId == "project-deploy-key" {
+            res := bbGet(ctx, httpService, "/workspaces/" + ws + "/projects/" + pathEncode(slug) + "/deploy-keys/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapProjectDeployKey(accountId, slug, res.get("body")), error: "" }
+        }
+        if typeId == "runner" {
+            pr := parseRunnerId(id)
+            hasSlug := pr.flag("hasSlug")
+            rSlug := pr.text("slug")
+            res := bbGet(ctx, httpService, runnerPath(hasSlug, rSlug, pr.text("uuid")), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapRunner(accountId, hasSlug ? rSlug : "", res.get("body")), error: "" }
+        }
+        if typeId == "pipeline-schedule" {
+            sRes := bbGet(ctx, httpService, repoPath(slug) + "/pipelines_config/schedules/" + encUuid(rest), Json {})
+            if !sRes.flag("ok") { return Json { ok: false, item: null, error: sRes.text("error") } }
+            rRes := bbGet(ctx, httpService, repoPath(slug) + "/pipelines_config/schedules/" + encUuid(rest) + "/executions", Json { pagelen: 10 })
+            if !rRes.flag("ok") && !isAbsentStatus(rRes.num("status")) {
+                return Json { ok: false, item: null, error: rRes.text("error") }
+            }
+            mapped := mapSchedule(accountId, slug, sRes.get("body"))
+            if rRes.flag("ok") && rRes.get("body").kind() == "object" && rRes.get("body").get("values").kind() == "array" {
+                var st = Json {}
+                st = st.set(detailKeyExecutions(), rRes.get("body").get("values"))
+                mapped = stash(mapped, st)
+            }
+            return Json { ok: true, item: mapped, error: "" }
+        }
+        if typeId == "pipeline-cache" {
+            cRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines-config/caches", Json {})
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            for c in cRes.rows("items") {
+                if c.text("uuid") == rest {
+                    return Json { ok: true, item: mapCache(accountId, slug, c), error: "" }
+                }
+            }
+            return Json { ok: false, item: null, error: "Bitbucket plugin: cache not found (Bitbucket expires caches after a week)" }
+        }
+        return Json { ok: false, item: null, error: "Bitbucket plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    repoField := (parentResourceId: string) => {
+        var empty: Json[] = []
+        if parentResourceId != "" { return empty }
+        repos := pickerRepos()
+        var opts: Json[] = []
+        for r in repos {
+            opts.push(Json { id: slugOf(r), label: r.text("name"), description: r.text("full_name") })
+        }
+        var field = Json {
+            key: "repository",
+            label: "Repository",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 { field = field.set("defaultValue", jsonValue(opts[0].text("id"))) }
+        return [field]
+    }
+
+    branchField := (slug: string, key: string, label: string) => {
+        if slug == "" {
+            return Json { key, label, kind: "text", required: true, placeholder: "main" }
+        }
+        repoRes := bbGet(ctx, httpService, repoPath(slug), Json {})
+        brRes := bbGet(ctx, httpService, repoPath(slug) + "/refs/branches", Json { pagelen: 100, sort: "-target.date" })
+        var opts: Json[] = []
+        if brRes.flag("ok") && brRes.get("body").kind() == "object" {
+            for b in brRes.get("body").rows("values") {
+                bname := b.text("name")
+                if bname != "" { opts.push(Json { id: bname, label: bname }) }
+            }
+        }
+        if opts.length == 0 {
+            return Json { key, label, kind: "text", required: true, placeholder: "main" }
+        }
+        var def = opts[0].text("id")
+        if repoRes.flag("ok") && repoRes.get("body").kind() == "object" {
+            mb := repoRes.get("body").get("mainbranch")
+            if mb.kind() == "object" && mb.text("name") != "" { def = mb.text("name") }
+        }
+        return Json {
+            key,
+            label,
+            kind: "select",
+            required: true,
+            options: opts,
+            defaultValue: def
+        }
+    }
+
+    updateResourceInternal := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        sp := splitScoped(id)
+        slug := sp.text("scope")
+        rest := sp.text("rest")
+
+        if typeId == "project" {
+            path := "/workspaces/" + ws + "/projects/" + pathEncode(id)
+            curRes := bbGet(ctx, httpService, path, Json {})
+            if !curRes.flag("ok") { return Json { ok: false, item: null, error: curRes.text("error") } }
+            cur := curRes.get("body")
+            putRes := bbPut(ctx, httpService, path, Json {
+                key: cur.text("key"),
+                name: fields.get("name").exists() ? fields.text("name") : cur.text("name"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                is_private: fields.get("private").exists() ? truthy(fields.text("private")) : cur.flag("is_private")
+            })
+            if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "repository" {
+            var body = Json {}
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.get("private").exists() { body = body.set("is_private", jsonValue(truthy(fields.text("private")))) }
+            if fields.get("forkPolicy").exists() { body = body.set("fork_policy", jsonValue(fields.text("forkPolicy"))) }
+            if fields.get("project").exists() && fields.text("project") != "" {
+                body = body.set("project", Json { key: fields.text("project") })
+            }
+            if body.keys().length > 0 {
+                putRes := bbPut(ctx, httpService, repoPath(id), body)
+                if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "repository-variable" || typeId == "workspace-variable" || typeId == "deployment-variable" {
+            var cur = jsonValue(null)
+            var putPath = ""
+            if typeId == "repository-variable" {
+                putPath = repoPath(slug) + "/pipelines_config/variables/" + encUuid(rest)
+                cRes := bbGet(ctx, httpService, putPath, Json {})
+                if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+                cur = cRes.get("body")
+            } else if typeId == "workspace-variable" {
+                putPath = "/workspaces/" + ws + "/pipelines-config/variables/" + encUuid(id)
+                cRes := bbGet(ctx, httpService, putPath, Json {})
+                if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+                cur = cRes.get("body")
+            } else {
+                sp2 := splitScoped(rest)
+                envUuid := sp2.text("scope")
+                varUuid := sp2.text("rest")
+                base := repoPath(slug) + "/deployments_config/environments/" + encUuid(envUuid) + "/variables"
+                lRes := bbListAll(ctx, httpService, base, Json {})
+                if !lRes.flag("ok") { return Json { ok: false, item: null, error: lRes.text("error") } }
+                for v in lRes.rows("items") {
+                    if v.text("uuid") == varUuid {
+                        cur = v
+                        break
+                    }
+                }
+                if !cur.present() {
+                    return Json { ok: false, item: null, error: "Bitbucket plugin: deployment variable not found" }
+                }
+                putPath = base + "/" + encUuid(varUuid)
+            }
+            val := fields.text("value") != "" ? fields.text("value") : (cur.get("value").kind() == "string" ? cur.text("value") : "")
+            hasVal := fields.text("value") != "" || cur.get("value").kind() == "string"
+            if !hasVal {
+                return Json {
+                    ok: false,
+                    item: null,
+                    error: "Bitbucket plugin: this variable is secured, so Bitbucket will not return its value. Type the value to change it."
+                }
+            }
+            putRes := bbPut(ctx, httpService, putPath, Json {
+                key: cur.text("key"),
+                value: val,
+                secured: fields.get("secured").exists() ? truthy(fields.text("secured")) : cur.flag("secured")
+            })
+            if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "environment" {
+            var change = Json {}
+            if fields.get("name").exists() && fields.text("name") != "" {
+                change = change.set("name", jsonValue(fields.text("name")))
+            }
+            if fields.get("adminOnly").exists() {
+                change = change.set("restrictions", Json { admin_only: truthy(fields.text("adminOnly")) })
+            }
+            if change.keys().length > 0 {
+                body := Json { change }
+                pRes := bbPostUnread(ctx, httpService, repoPath(slug) + "/environments/" + encUuid(rest) + "/changes", body)
+                if !pRes.flag("ok") {
+                    if pRes.num("status") == 404 {
+                        pRes2 := bbPostUnread(ctx, httpService, repoPath(slug) + "/deployments_config/environments/" + encUuid(rest) + "/changes", body)
+                        if !pRes2.flag("ok") { return Json { ok: false, item: null, error: pRes2.text("error") } }
+                    } else {
+                        return Json { ok: false, item: null, error: pRes.text("error") }
+                    }
+                }
+            }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "branch-restriction" {
+            path := repoPath(slug) + "/branch-restrictions/" + pathEncode(rest)
+            cRes := bbGet(ctx, httpService, path, Json {})
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            cur := cRes.get("body")
+            bRes := restrictionBody(cur.text("kind"), fields, cur)
+            if !bRes.flag("ok") { return Json { ok: false, item: null, error: bRes.text("error") } }
+            putRes := bbPut(ctx, httpService, path, bRes.get("body"))
+            if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "repository-webhook" || typeId == "workspace-webhook" {
+            path := typeId == "repository-webhook" ?
+                repoPath(slug) + "/hooks/" + encUuid(rest) :
+                "/workspaces/" + ws + "/hooks/" + encUuid(id)
+            cRes := bbGet(ctx, httpService, path, Json {})
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            cur := cRes.get("body")
+            var body = Json {
+                url: fields.get("url").exists() && fields.text("url") != "" ? fields.text("url") : cur.text("url"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                active: fields.get("active").exists() ? truthy(fields.text("active")) : cur.flag("active"),
+                events: fields.get("events").exists() ? jsonValue(parseListish(fields.text("events"))) : cur.get("events")
+            }
+            if fields.text("secret") != "" {
+                body = body.set("secret", jsonValue(fields.text("secret")))
+            }
+            putRes := bbPut(ctx, httpService, path, body)
+            if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "deploy-key" {
+            path := repoPath(slug) + "/deploy-keys/" + pathEncode(rest)
+            cRes := bbGet(ctx, httpService, path, Json {})
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            cur := cRes.get("body")
+            putRes := bbPut(ctx, httpService, path, Json {
+                key: cur.text("key"),
+                label: fields.get("label").exists() ? fields.text("label") : cur.text("label")
+            })
+            if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "runner" {
+            pr := parseRunnerId(id)
+            path := runnerPath(pr.flag("hasSlug"), pr.text("slug"), pr.text("uuid"))
+            cRes := bbGet(ctx, httpService, path, Json {})
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            cur := cRes.get("body")
+            var labelsVal = cur.get("labels")
+            if fields.get("labels").exists() {
+                lRes := runnerLabels("", parseListish(fields.text("labels")))
+                if !lRes.flag("ok") { return Json { ok: false, item: null, error: lRes.text("error") } }
+                labelsVal = lRes.get("labels")
+            }
+            putRes := bbPut(ctx, httpService, path, Json {
+                name: fields.get("name").exists() && fields.text("name") != "" ? fields.text("name") : cur.text("name"),
+                labels: labelsVal
+            })
+            if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        if typeId == "pipeline-schedule" {
+            if fields.get("enabled").exists() {
+                putRes := bbPut(ctx, httpService, repoPath(slug) + "/pipelines_config/schedules/" + encUuid(rest), Json {
+                    enabled: truthy(fields.text("enabled"))
+                })
+                if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            }
+            return getResourceInternal(typeId, resourceId, accountId)
+        }
+
+        return Json { ok: false, item: null, error: "Bitbucket plugin: cannot edit \"" + typeId + "\" from Infrawrench" }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "runner" && (outputKey == "oauthClientId" || outputKey == "oauthClientSecret") {
+                kept := readKept(secretsService, resourceId, outputKey)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+                return ClientReply.Err("Bitbucket plugin: Bitbucket shows a runner's OAuth credentials once, and this runner was not created from Infrawrench. Create a new runner here to have them kept.", 0)
+            }
+
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            item := res.get("item")
+            outs := item.get("resolvedOutputs")
+            if outs.kind() == "object" && outs.get(outputKey).present() {
+                return ClientReply.Ok(jsonValue(outs.text(outputKey)))
+            }
+            fields := item.get("fields")
+            if fields.kind() == "object" && fields.get(outputKey).present() {
+                return ClientReply.Ok(jsonValue(fields.get(outputKey).asText()))
+            }
+            return ClientReply.Err("Bitbucket plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("item").get("fields")
+
+            if typeId == "pipeline" {
+                r := f.text("result")
+                variant := r == "SUCCESSFUL" ? "status-healthy" : (r == "FAILED" ? "status-error" : "default")
+                return ClientReply.Ok(jsonValue([Json { label: "Result", value: r != "" ? r : "—", variant }]))
+            }
+            if typeId == "runner" {
+                st := f.text("status")
+                variant := st == "ONLINE" ? "status-healthy" : "status-degraded"
+                return ClientReply.Ok(jsonValue([Json { label: "Status", value: st != "" ? st : "—", variant }]))
+            }
+            if typeId == "environment" {
+                last := f.text("lastDeploymentStatus")
+                return ClientReply.Ok(jsonValue([Json { label: "Last deployment", value: last != "" ? last : "—" }]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            rawRange := opts.get("timeRange").kind() == "object"
+                ? opts.get("timeRange")
+                : (opts.get("startMs").present() || opts.get("endMs").present() ? opts : jsonValue(null))
+            id := externalIdOf(resourceId)
+            timeRange := rangeOrDefault(rawRange)
+
+            if typeId == "repository" {
+                pRes := bbListAll(ctx, httpService, repoPath(id) + "/pipelines", Json {
+                    query: Json { sort: "-created_on" },
+                    maxPages: METRIC_PAGES,
+                    partial: true,
+                    stopBeforeMs: timeRange.num("startMs")
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(jsonValue(pipelineSeries(pRes.rows("items"), timeRange)))
+            }
+            if typeId == "environment" {
+                sp := splitScoped(id)
+                dRes := deploymentsFor(sp.text("scope"), sp.text("rest"), METRIC_PAGES)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(deploymentSeries(dRes.rows("items"), timeRange)))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+            parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            parentRepo := parent != "" && contains(parentResourceId, ":repository:") ? parent : ""
+
+            if typeId == "project" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Platform" },
+                        Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "PLAT", description: "Short uppercase identifier, unique in the workspace." },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        yesNoField("private", "Visibility", true, "Private", "Public")
+                    ]
+                })
+            }
+
+            if typeId == "repository" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "slug", label: "Name", kind: "text", required: true, placeholder: "my-service", description: "Lowercase letters, digits, dashes, dots and underscores." },
+                        Json { key: "project", label: "Project", kind: "select", required: true, options: projectOptions() },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        yesNoField("private", "Visibility", true, "Private", "Public")
+                    ]
+                })
+            }
+
+            if typeId == "pipeline" {
+                var fields = repoField(parentResourceId)
+                fields.push(branchField(parentRepo, "branch", "Branch"))
+                fields.push(Json {
+                    key: "pipeline",
+                    label: "Custom pipeline",
+                    kind: "text",
+                    required: false,
+                    placeholder: "deploy-to-production",
+                    description: "Name of a pipeline under custom: in bitbucket-pipelines.yml. Leave empty to run the branch's default pipeline."
+                })
+                fields.push(Json {
+                    key: "variables",
+                    label: "Variables",
+                    kind: "text",
+                    multiline: true,
+                    required: false,
+                    placeholder: "ENVIRONMENT=staging",
+                    description: "One KEY=value per line, for custom pipelines that declare variables."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "repository-variable" {
+                var fields = repoField(parentResourceId)
+                for vf in variableCreateFields() { fields.push(vf) }
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "workspace-variable" {
+                return ClientReply.Ok(Json { fields: variableCreateFields() })
+            }
+
+            if typeId == "deployment-variable" {
+                if parentResourceId != "" {
+                    return ClientReply.Ok(Json { fields: variableCreateFields() })
+                }
+                envRes := listResourcesInternal("environment", "x")
+                var envOpts: Json[] = []
+                if envRes.flag("ok") {
+                    for e in envRes.rows("items") {
+                        ef := e.get("fields")
+                        envOpts.push(Json {
+                            id: e.text("externalId"),
+                            label: ef.text("name") != "" ? ef.text("name") : e.text("displayName"),
+                            description: ef.text("repository")
+                        })
+                    }
+                }
+                var fields: Json[] = [
+                    Json { key: "environment", label: "Environment", kind: "select", required: true, options: envOpts }
+                ]
+                for vf in variableCreateFields() { fields.push(vf) }
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "environment" {
+                var fields = repoField(parentResourceId)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Staging" })
+                fields.push(Json {
+                    key: "environmentType",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "Staging",
+                    options: [
+                        Json { id: "Test", label: "Test" },
+                        Json { id: "Staging", label: "Staging" },
+                        Json { id: "Production", label: "Production" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "branch-restriction" {
+                kinds := restrictionKinds()
+                var kindOpts: Json[] = []
+                var valueKinds: string[] = []
+                for k in kinds.keys() {
+                    info := kinds.get(k)
+                    kindOpts.push(Json { id: k, label: info.text("label"), description: k })
+                    if info.flag("takesValue") { valueKinds.push(k) }
+                }
+                var fields = repoField(parentResourceId)
+                fields.push(Json {
+                    key: "kind",
+                    label: "Rule",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "require_approvals_to_merge",
+                    options: kindOpts
+                })
+                fields.push(Json {
+                    key: "matchKind",
+                    label: "Applies to",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "glob",
+                    options: [
+                        Json { id: "glob", label: "Branch name or pattern" },
+                        Json { id: "branching_model", label: "Branch type (branching model)" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "pattern",
+                    label: "Branch pattern",
+                    kind: "text",
+                    required: false,
+                    placeholder: "main or release/*",
+                    showWhen: Json { fieldKey: "matchKind", fieldValue: "glob" }
+                })
+                fields.push(Json {
+                    key: "branchType",
+                    label: "Branch type",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "production",
+                    options: [
+                        Json { id: "production", label: "production" },
+                        Json { id: "development", label: "development" },
+                        Json { id: "release", label: "release" },
+                        Json { id: "feature", label: "feature" },
+                        Json { id: "bugfix", label: "bugfix" },
+                        Json { id: "hotfix", label: "hotfix" }
+                    ],
+                    showWhen: Json { fieldKey: "matchKind", fieldValue: "branching_model" }
+                })
+                fields.push(Json {
+                    key: "value",
+                    label: "Required count",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    defaultValue: "1",
+                    showWhen: Json { fieldKey: "kind", fieldValues: valueKinds }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "repository-webhook" || typeId == "workspace-webhook" {
+                var policies: Json[] = []
+                for e in webhookEvents() {
+                    colon := indexOf(e, ":")
+                    cat := colon >= 0 ? substring(e, 0, colon) : e
+                    policies.push(Json { id: e, label: e, category: cat })
+                }
+                var fields: Json[] = []
+                if typeId == "repository-webhook" {
+                    fields = repoField(parentResourceId)
+                }
+                fields.push(Json { key: "url", label: "URL", kind: "text", required: true, placeholder: "https://hooks.example.com/bitbucket" })
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "Deploy bot" })
+                fields.push(Json { key: "events", label: "Events", kind: "policy-picker", required: true, policies })
+                fields.push(Json { key: "secret", label: "Secret", kind: "password", required: false })
+                fields.push(yesNoField("active", "Active", true, "Yes", "No"))
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "deploy-key" || typeId == "project-deploy-key" {
+                var fields: Json[] = []
+                if typeId == "deploy-key" {
+                    fields = repoField(parentResourceId)
+                } else if parentResourceId == "" {
+                    fields.push(Json { key: "project", label: "Project", kind: "select", required: true, options: projectOptions() })
+                }
+                fields.push(Json { key: "label", label: "Label", kind: "text", required: true, placeholder: "ci-deployer" })
+                fields.push(Json { key: "key", label: "Public key", kind: "ssh-key-picker", required: true })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "runner" {
+                var scopeOpts: Json[] = [
+                    Json { id: "workspace", label: "Workspace", description: "Any repository can use it." }
+                ]
+                for r in pickerRepos() {
+                    scopeOpts.push(Json { id: "repo:" + slugOf(r), label: r.text("name"), description: "Repository runner" })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "scope", label: "Register to", kind: "select", required: true, defaultValue: "workspace", options: scopeOpts },
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "build-01" },
+                        Json {
+                            key: "platform",
+                            label: "Platform",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "linux",
+                            options: [
+                                Json { id: "linux", label: "Linux Docker (x86)" },
+                                Json { id: "linux.arm64", label: "Linux Docker (ARM)" },
+                                Json { id: "linux.shell", label: "Linux Shell" },
+                                Json { id: "windows", label: "Windows" },
+                                Json { id: "macos", label: "macOS" }
+                            ]
+                        },
+                        Json {
+                            key: "labels",
+                            label: "Extra labels",
+                            kind: "string-list",
+                            required: false,
+                            description: "Steps with runs-on these labels run here. self.hosted is added for you."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "pipeline-schedule" {
+                var fields = repoField(parentResourceId)
+                fields.push(branchField(parentRepo, "branch", "Branch"))
+                fields.push(Json {
+                    key: "selectorType",
+                    label: "Pipeline to run",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "branches",
+                    options: [
+                        Json { id: "branches", label: "The branch's pipeline", description: "Under branches: for this branch." },
+                        Json { id: "default", label: "The default pipeline", description: "Under default:." },
+                        Json { id: "custom", label: "A custom pipeline", description: "Under custom:, by name." }
+                    ]
+                })
+                fields.push(Json {
+                    key: "pipeline",
+                    label: "Custom pipeline name",
+                    kind: "text",
+                    required: false,
+                    placeholder: "nightly",
+                    showWhen: Json { fieldKey: "selectorType", fieldValue: "custom" }
+                })
+                fields.push(Json {
+                    key: "cron",
+                    label: "Cron schedule (UTC)",
+                    kind: "text",
+                    required: true,
+                    placeholder: "0 0 3 ? * MON-FRI *",
+                    description: "Seven-field Quartz cron with seconds: second, minute, hour, day of month, month, day of week, year. 0 0 12 * * ? * runs at noon UTC daily."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("Bitbucket plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+            parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+            if typeId == "project" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Bitbucket plugin: \"Name\" is required", 0) }
+                key := toUpper(trim(fields.text("key")))
+                if key == "" { return ClientReply.Err("Bitbucket plugin: \"Key\" is required", 0) }
+                var body = Json {
+                    name,
+                    key,
+                    is_private: fields.get("private").exists() ? truthy(fields.text("private")) : true
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                res := bbPost(ctx, httpService, "/workspaces/" + ws + "/projects", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProject(accountId, workspace, res.get("body")))
+            }
+
+            if typeId == "repository" {
+                slug := toLower(trim(fields.text("slug")))
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: \"Name\" is required", 0) }
+                if !testPattern("^[a-z0-9._-]+$", "", slug) {
+                    return ClientReply.Err("Bitbucket plugin: a repository name may only use lowercase letters, digits, . _ and -", 0)
+                }
+                var body = Json {
+                    scm: "git",
+                    is_private: fields.get("private").exists() ? truthy(fields.text("private")) : true
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                if fields.text("project") != "" { body = body.set("project", Json { key: fields.text("project") }) }
+                res := bbPost(ctx, httpService, repoPath(slug), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRepository(accountId, res.get("body"), Json {}))
+            }
+
+            if typeId == "pipeline" {
+                slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                branch := trim(fields.text("branch"))
+                if branch == "" { return ClientReply.Err("Bitbucket plugin: \"Branch\" is required", 0) }
+                custom := trim(fields.text("pipeline"))
+                varRes := parseVariableLines(fields.text("variables"))
+                if !varRes.flag("ok") { return ClientReply.Err(varRes.text("error"), 0) }
+
+                var target = Json {
+                    "type": "pipeline_ref_target",
+                    ref_type: "branch",
+                    ref_name: branch
+                }
+                if custom != "" {
+                    target = target.set("selector", Json { "type": "custom", pattern: custom })
+                }
+                var body = Json { target }
+                if varRes.rows("variables").length > 0 {
+                    body = body.set("variables", varRes.get("variables"))
+                }
+                res := bbPost(ctx, httpService, repoPath(slug) + "/pipelines", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapPipeline(accountId, workspace, slug, res.get("body")))
+            }
+
+            if typeId == "repository-variable" || typeId == "workspace-variable" || typeId == "deployment-variable" {
+                key := trim(fields.text("key"))
+                if key == "" { return ClientReply.Err("Bitbucket plugin: \"Name\" is required", 0) }
+                val := fields.text("value")
+                if val == "" { return ClientReply.Err("Bitbucket plugin: \"Value\" is required", 0) }
+                body := Json {
+                    key,
+                    value: val,
+                    secured: fields.get("secured").exists() ? truthy(fields.text("secured")) : true
+                }
+                if typeId == "repository-variable" {
+                    slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                    if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                    res := bbPost(ctx, httpService, repoPath(slug) + "/pipelines_config/variables", body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(mapVariable(accountId, Json { kind: "repository", slug }, res.get("body")))
+                }
+                if typeId == "workspace-variable" {
+                    res := bbPost(ctx, httpService, "/workspaces/" + ws + "/pipelines-config/variables", body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(mapVariable(accountId, Json { kind: "workspace" }, res.get("body")))
+                }
+                envId := trim(fields.text("environment")) != "" ? trim(fields.text("environment")) : parent
+                sp := splitScoped(envId)
+                slug := sp.text("scope")
+                envUuid := sp.text("rest")
+                if slug == "" || envUuid == "" { return ClientReply.Err("Bitbucket plugin: pick an environment", 0) }
+                res := bbPost(ctx, httpService, repoPath(slug) + "/deployments_config/environments/" + encUuid(envUuid) + "/variables", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVariable(accountId, Json { kind: "deployment", slug, envUuid }, res.get("body")))
+            }
+
+            if typeId == "environment" {
+                slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Bitbucket plugin: \"Name\" is required", 0) }
+                envType := fields.text("environmentType") != "" ? fields.text("environmentType") : "Staging"
+                res := bbPost(ctx, httpService, repoPath(slug) + "/environments", Json {
+                    name,
+                    environment_type: Json { name: envType }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapEnvironment(accountId, slug, res.get("body"), jsonValue(null)))
+            }
+
+            if typeId == "branch-restriction" {
+                slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                kind := trim(fields.text("kind"))
+                if kind == "" { return ClientReply.Err("Bitbucket plugin: \"Rule\" is required", 0) }
+                if !restrictionKinds().get(kind).exists() {
+                    return ClientReply.Err("Bitbucket plugin: \"" + kind + "\" is not a branch restriction", 0)
+                }
+                bRes := restrictionBody(kind, fields, jsonValue(null))
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                res := bbPost(ctx, httpService, repoPath(slug) + "/branch-restrictions", bRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBranchRestriction(accountId, slug, res.get("body")))
+            }
+
+            if typeId == "repository-webhook" || typeId == "workspace-webhook" {
+                events := parseListish(fields.text("events"))
+                if events.length == 0 { return ClientReply.Err("Bitbucket plugin: pick at least one event", 0) }
+                url := trim(fields.text("url"))
+                if url == "" { return ClientReply.Err("Bitbucket plugin: \"URL\" is required", 0) }
+                desc := trim(fields.text("description"))
+                if desc == "" { return ClientReply.Err("Bitbucket plugin: \"Description\" is required", 0) }
+                var body = Json {
+                    url,
+                    description: desc,
+                    active: fields.get("active").exists() ? truthy(fields.text("active")) : true,
+                    events
+                }
+                if fields.text("secret") != "" { body = body.set("secret", jsonValue(fields.text("secret"))) }
+                if typeId == "workspace-webhook" {
+                    res := bbPost(ctx, httpService, "/workspaces/" + ws + "/hooks", body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(mapWebhook(accountId, "", res.get("body")))
+                }
+                slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                res := bbPost(ctx, httpService, repoPath(slug) + "/hooks", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapWebhook(accountId, slug, res.get("body")))
+            }
+
+            if typeId == "deploy-key" {
+                slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                key := trim(fields.text("key"))
+                if key == "" { return ClientReply.Err("Bitbucket plugin: \"Public key\" is required", 0) }
+                label := trim(fields.text("label"))
+                if label == "" { return ClientReply.Err("Bitbucket plugin: \"Label\" is required", 0) }
+                res := bbPost(ctx, httpService, repoPath(slug) + "/deploy-keys", Json { key, label })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDeployKey(accountId, slug, res.get("body")))
+            }
+
+            if typeId == "project-deploy-key" {
+                pkey := trim(fields.text("project")) != "" ? trim(fields.text("project")) : parent
+                if pkey == "" { return ClientReply.Err("Bitbucket plugin: pick a project", 0) }
+                key := trim(fields.text("key"))
+                if key == "" { return ClientReply.Err("Bitbucket plugin: \"Public key\" is required", 0) }
+                label := trim(fields.text("label"))
+                if label == "" { return ClientReply.Err("Bitbucket plugin: \"Label\" is required", 0) }
+                res := bbPost(ctx, httpService, "/workspaces/" + ws + "/projects/" + pathEncode(pkey) + "/deploy-keys", Json { key, label })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProjectDeployKey(accountId, pkey, res.get("body")))
+            }
+
+            if typeId == "runner" {
+                scope := fields.text("scope") != "" ? fields.text("scope") : "workspace"
+                slug := startsWith(scope, "repo:") ? stripPrefix(scope, "repo:") : ""
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Bitbucket plugin: \"Name\" is required", 0) }
+                platform := fields.text("platform") != "" ? fields.text("platform") : "linux"
+                lRes := runnerLabels(platform, parseListish(fields.text("labels")))
+                if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), 0) }
+                body := Json { name, labels: lRes.get("labels") }
+                path := slug != "" ? repoPath(slug) + "/pipelines-config/runners" : "/workspaces/" + ws + "/pipelines-config/runners"
+                res := bbPost(ctx, httpService, path, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                rBody := res.get("body")
+                resource := mapRunner(accountId, slug, rBody)
+                oauthClient := rBody.get("oauth_client")
+                cid := oauthClient.kind() == "object" ? oauthClient.text("id") : ""
+                csec := oauthClient.kind() == "object" ? oauthClient.text("secret") : ""
+                if cid != "" && csec != "" {
+                    if canKeep(secretsService) {
+                        for pair in [["oauthClientId", cid], ["oauthClientSecret", csec]] {
+                            kept := keepValue(secretsService, resource.text("id"), pair[0], pair[1])
+                            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                        }
+                    } else {
+                        return ClientReply.Ok(Json {
+                            resource,
+                            warnings: [
+                                Json {
+                                    code: "runner-credentials-not-kept",
+                                    message: "Runner created, but this host cannot store secrets, so its OAuth client credentials were not kept. Delete it and create it from a host that can, or from Bitbucket."
+                                }
+                            ]
+                        })
+                    }
+                }
+                return ClientReply.Ok(resource)
+            }
+
+            if typeId == "pipeline-schedule" {
+                slug := trim(fields.text("repository")) != "" ? trim(fields.text("repository")) : parent
+                if slug == "" { return ClientReply.Err("Bitbucket plugin: pick a repository", 0) }
+                cron := trim(fields.text("cron"))
+                if cron == "" { return ClientReply.Err("Bitbucket plugin: \"Cron schedule\" is required", 0) }
+                cronFields := findMatches("\\S+", "", cron).list()
+                if cronFields.length != 7 {
+                    return ClientReply.Err("Bitbucket plugin: Bitbucket schedules use seven-field Quartz cron with seconds first, e.g. \"0 0 12 * * ? *\"", 0)
+                }
+                branch := trim(fields.text("branch"))
+                if branch == "" { return ClientReply.Err("Bitbucket plugin: \"Branch\" is required", 0) }
+                selectorType := fields.text("selectorType") != "" ? fields.text("selectorType") : "branches"
+                var selector = Json { "type": "branches", pattern: branch }
+                if selectorType == "custom" {
+                    customName := trim(fields.text("pipeline"))
+                    if customName == "" { return ClientReply.Err("Bitbucket plugin: \"Custom pipeline name\" is required", 0) }
+                    selector = Json { "type": "custom", pattern: customName }
+                } else if selectorType == "default" {
+                    selector = Json { "type": "default" }
+                }
+                res := bbPost(ctx, httpService, repoPath(slug) + "/pipelines_config/schedules", Json {
+                    "type": "pipeline_schedule",
+                    enabled: true,
+                    cron_pattern: cron,
+                    target: Json {
+                        "type": "pipeline_ref_target",
+                        ref_type: "branch",
+                        ref_name: branch,
+                        selector
+                    }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSchedule(accountId, slug, res.get("body")))
+            }
+
+            return ClientReply.Err("Bitbucket plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateResourceInternal(typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+            sp := splitScoped(id)
+            slug := sp.text("scope")
+            rest := sp.text("rest")
+
+            var path = ""
+            if typeId == "project" {
+                path = "/workspaces/" + ws + "/projects/" + pathEncode(id)
+            } else if typeId == "repository-variable" {
+                path = repoPath(slug) + "/pipelines_config/variables/" + encUuid(rest)
+            } else if typeId == "workspace-variable" {
+                path = "/workspaces/" + ws + "/pipelines-config/variables/" + encUuid(id)
+            } else if typeId == "deployment-variable" {
+                sp2 := splitScoped(rest)
+                path = repoPath(slug) + "/deployments_config/environments/" + encUuid(sp2.text("scope")) + "/variables/" + encUuid(sp2.text("rest"))
+            } else if typeId == "environment" {
+                path = repoPath(slug) + "/environments/" + encUuid(rest)
+            } else if typeId == "branch-restriction" {
+                path = repoPath(slug) + "/branch-restrictions/" + pathEncode(rest)
+            } else if typeId == "repository-webhook" {
+                path = repoPath(slug) + "/hooks/" + encUuid(rest)
+            } else if typeId == "workspace-webhook" {
+                path = "/workspaces/" + ws + "/hooks/" + encUuid(id)
+            } else if typeId == "deploy-key" {
+                path = repoPath(slug) + "/deploy-keys/" + pathEncode(rest)
+            } else if typeId == "project-deploy-key" {
+                path = "/workspaces/" + ws + "/projects/" + pathEncode(slug) + "/deploy-keys/" + pathEncode(rest)
+            } else if typeId == "runner" {
+                pr := parseRunnerId(id)
+                path = runnerPath(pr.flag("hasSlug"), pr.text("slug"), pr.text("uuid"))
+            } else if typeId == "pipeline-schedule" {
+                path = repoPath(slug) + "/pipelines_config/schedules/" + encUuid(rest)
+            } else if typeId == "pipeline-cache" {
+                path = repoPath(slug) + "/pipelines-config/caches/" + encUuid(rest)
+            } else {
+                return ClientReply.Err("Bitbucket plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+            }
+
+            res := bbDelete(ctx, httpService, path)
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+            sp := splitScoped(id)
+            slug := sp.text("scope")
+            rest := sp.text("rest")
+
+            if typeId == "pipeline" && actionId == "stop" {
+                res := bbPostUnread(ctx, httpService, repoPath(slug) + "/pipelines/" + encUuid(rest) + "/stopPipeline", jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "repository" && (actionId == "enable-pipelines" || actionId == "disable-pipelines") {
+                res := bbPut(ctx, httpService, repoPath(id) + "/pipelines_config", Json { enabled: actionId == "enable-pipelines" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "repository" && actionId == "clear-caches" {
+                cRes := bbListAll(ctx, httpService, repoPath(id) + "/pipelines-config/caches", Json {})
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                for c in cRes.rows("items") {
+                    dRes := bbDelete(ctx, httpService, repoPath(id) + "/pipelines-config/caches/" + encUuid(c.text("uuid")))
+                    if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                }
+                return ClientReply.Void
+            }
+            if (typeId == "repository-webhook" || typeId == "workspace-webhook") && (actionId == "activate" || actionId == "deactivate") {
+                uRes := updateResourceInternal(typeId, resourceId, accountId, Json { active: actionId == "activate" ? "true" : "false" })
+                return uRes.flag("ok") ? ClientReply.Void : ClientReply.Err(uRes.text("error"), 0)
+            }
+            if typeId == "pipeline-schedule" && (actionId == "enable" || actionId == "disable") {
+                res := bbPut(ctx, httpService, repoPath(slug) + "/pipelines_config/schedules/" + encUuid(rest), Json { enabled: actionId == "enable" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "runner" && (actionId == "enable" || actionId == "disable") {
+                pr := parseRunnerId(id)
+                path := runnerPath(pr.flag("hasSlug"), pr.text("slug"), pr.text("uuid"))
+                cRes := bbGet(ctx, httpService, path, Json {})
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                cur := cRes.get("body")
+                putRes := bbPut(ctx, httpService, path, Json {
+                    name: cur.text("name"),
+                    labels: cur.get("labels"),
+                    state: Json { status: actionId == "enable" ? "ENABLED" : "DISABLED" }
+                })
+                return putRes.flag("ok") ? ClientReply.Void : ClientReply.Err(putRes.text("error"), putRes.num("status"))
+            }
+
+            return ClientReply.Err("Bitbucket plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            if typeId != "pipeline" {
+                return ClientReply.Err("Bitbucket plugin: \"" + typeId + "\" has no logs", 0)
+            }
+            sp := splitScoped(externalIdOf(resourceId))
+            slug := sp.text("scope")
+            rest := sp.text("rest")
+
+            sRes := bbListAll(ctx, httpService, repoPath(slug) + "/pipelines/" + encUuid(rest) + "/steps", Json {
+                maxPages: 2,
+                partial: true
+            })
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            steps := sRes.rows("items")
+            if steps.length == 0 {
+                return ClientReply.Ok(Json {
+                    text: "This pipeline has no steps yet.\n",
+                    containers: [],
+                    activeContainer: ""
+                })
+            }
+
+            var containers: string[] = []
+            var pickIdx = -1
+            wanted := params.text("container")
+
+            var i = 0
+            for i < steps.length {
+                s := steps[i]
+                sName := s.text("name") != "" ? s.text("name") : "Step"
+                label := "" + (i + 1) + ". " + sName
+                containers.push(label)
+                if wanted != "" && label == wanted && pickIdx < 0 {
+                    pickIdx = i
+                }
+                i = i + 1
+            }
+            if pickIdx < 0 {
+                var j = 0
+                for j < steps.length {
+                    st := steps[j].get("state")
+                    resObj := st.kind() == "object" ? st.get("result") : jsonValue(null)
+                    w := resObj.kind() == "object" && resObj.text("name") != "" ? resObj.text("name") : (st.kind() == "object" ? st.text("name") : "")
+                    if w == "FAILED" || w == "ERROR" {
+                        pickIdx = j
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if pickIdx < 0 {
+                var k = 0
+                for k < steps.length {
+                    st := steps[k].get("state")
+                    resObj := st.kind() == "object" ? st.get("result") : jsonValue(null)
+                    w := resObj.kind() == "object" && resObj.text("name") != "" ? resObj.text("name") : (st.kind() == "object" ? st.text("name") : "")
+                    if w == "IN_PROGRESS" {
+                        pickIdx = k
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            if pickIdx < 0 {
+                pickIdx = steps.length - 1
+            }
+
+            pickedStep := steps[pickIdx]
+            pickedLabel := containers[pickIdx]
+            logPath := repoPath(slug) + "/pipelines/" + encUuid(rest) + "/steps/" + encUuid(pickedStep.text("uuid")) + "/log"
+
+            var rawText = ""
+            logRes := bbGetText(ctx, httpService, logPath, Json {
+                Accept: LOG_ACCEPT,
+                Range: "bytes=-" + LOG_TAIL_BYTES
+            })
+            if logRes.flag("ok") {
+                rawText = logRes.text("body")
+            } else if logRes.num("status") == 416 {
+                retryRes := bbGetText(ctx, httpService, logPath, Json { Accept: LOG_ACCEPT })
+                if !retryRes.flag("ok") { return ClientReply.Err(retryRes.text("error"), retryRes.num("status")) }
+                rawText = retryRes.text("body")
+            } else if logRes.num("status") == 404 {
+                stepDisp := pickedStep.text("name") != "" ? pickedStep.text("name") : "this step"
+                rawText = "No log for " + stepDisp + " yet.\n"
+            } else {
+                return ClientReply.Err(logRes.text("error"), logRes.num("status"))
+            }
+
+            lines := split(cleanLog(rawText), "\n")
+            tailLines := params.num("tailLines")
+            var tail = lines
+            if tailLines > 0 && lines.length > tailLines {
+                var sliced: string[] = []
+                var start = lines.length - tailLines
+                for start < lines.length {
+                    sliced.push(lines[start])
+                    start = start + 1
+                }
+                tail = sliced
+            }
+
+            return ClientReply.Ok(Json {
+                text: join(tail, "\n") + "\n",
+                containers,
+                activeContainer: pickedLabel
+            })
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderBitbucketDetail(resource, workspace, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderBitbucketSidebar(resource)
+    }
+}

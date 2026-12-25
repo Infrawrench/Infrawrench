@@ -1,0 +1,553 @@
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { jsonValue } from "std/json"
+import { trim, split, len, substring, endsWith, toLower, toUpper, replace } from "std/str"
+import { min, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { HttpHostServices } from "./types"
+import { signAwsV4, virtualHostedS3Url, pathStyleS3Url } from "./sigv4"
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+func decodeXmlEntities(raw: string) string {
+    var s = replace(raw, "&lt;", "<")
+    s = replace(s, "&gt;", ">")
+    s = replace(s, "&quot;", "\"")
+    s = replace(s, "&apos;", "'")
+    s = replace(s, "&#39;", "'")
+    s = replace(s, "&amp;", "&")
+    return s
+}
+
+func extractAll(xml: string, tag: string) string[] {
+    pat := "<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">"
+    var out: string[] = []
+    for m in findMatches(pat, "", xml).list() {
+        parts := m.list()
+        if parts.length > 1 {
+            out.push(parts[1].asText())
+        } else {
+            out.push("")
+        }
+    }
+    return out
+}
+
+func extractFirst(xml: string, tag: string) string {
+    all := extractAll(xml, tag)
+    return all.length > 0 ? all[0] : ""
+}
+
+func parseNonNegInt(raw: string) number {
+    n := parseNumber(trim(raw))
+    return n == n && n >= 0 ? n : 0
+}
+
+func formatS3Error(label: string, res: Json) string {
+    if res.text("error") != "" { return label + ": " + res.text("error") }
+    return label + " failed (" + res.num("status") + ")"
+}
+
+export func typedSignedS3Fetch(opts: Json, httpService: HttpHostServices) Json {
+    signed := signAwsV4(opts)
+    if signed.text("error") != "" {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            bodyText: "",
+            bodyBase64: "",
+            error: signed.text("error")
+        }
+    }
+
+    url := signed.text("url")
+    headers := signed.get("headers")
+    method := opts.text("method") != "" ? toUpper(opts.text("method")) : "GET"
+    caCert := opts.text("caCert")
+    canSendBody := method != "GET" && method != "HEAD"
+    hasBodyBase64 := canSendBody && opts.get("bodyBase64").kind() == "string"
+    hasBodyText := canSendBody && !hasBodyBase64 && opts.get("body").kind() == "string"
+
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        if opts.flag("binaryResponse") { req = req.set("responseEncoding", jsonValue("binary")) }
+        var res = Json {}
+        if hasBodyBase64 && httpService.requestBytes != null {
+            rawB64 := opts.text("bodyBase64")
+            bodyBytes := rawB64 != "" ? fromBase64(rawB64) : utf8("")
+            res = httpService.requestBytes(req, bodyBytes.present() ? bodyBytes : utf8(""))
+        } else if httpService.request != null {
+            if hasBodyBase64 {
+                req = req.set("bodyBase64", jsonValue(opts.text("bodyBase64")))
+            } else if hasBodyText {
+                req = req.set("body", jsonValue(opts.text("body")))
+            }
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                headers: Json {},
+                bodyText: "",
+                bodyBase64: "",
+                error: "S3 HTTP request failed for " + url
+            }
+        }
+        status := res.num("status")
+        resHeaders := lowerHeaders(res.get("headers"))
+        var bodyText = ""
+        var bodyB64 = ""
+        if res.text("bodyBase64") != "" {
+            bodyB64 = res.text("bodyBase64")
+            decoded := fromBase64(bodyB64)
+            bodyText = decoded.present() && decoded.validUtf8() ? decoded.text() : ""
+        } else {
+            bodyText = res.text("body")
+            bodyB64 = bodyText != "" ? utf8(bodyText).base64() : ""
+        }
+        isOk := status >= 200 && status < 300
+        errStr := isOk ? "" : "S3 request failed: " + status + " " + substring(bodyText, 0, min(len(bodyText), 200))
+        return Json {
+            ok: isOk,
+            status,
+            headers: resHeaders,
+            bodyText,
+            bodyBase64: bodyB64,
+            error: errStr
+        }
+    }
+
+    maxBytes := opts.num("maxBytes") > 0 ? opts.num("maxBytes") : 16777216
+    timeoutMs := opts.num("timeoutMs") > 0 ? opts.num("timeoutMs") : 60000
+    var reqInput = Json { url, method, headers, maxBytes, timeoutMs }
+    if hasBodyBase64 {
+        reqInput = reqInput.set("bodyBase64", jsonValue(opts.text("bodyBase64")))
+    } else if hasBodyText {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(opts.text("body")).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            bodyText: "",
+            bodyBase64: "",
+            error: "S3 network error for " + url
+        }
+    }
+    status := res.num("status")
+    resHeaders := lowerHeaders(res.get("headers"))
+    bodyB64 := res.text("bodyBase64")
+    decoded := bodyB64 != "" ? fromBase64(bodyB64) : utf8("")
+    bodyText := decoded.present() && decoded.validUtf8() ? decoded.text() : ""
+    isOk := status >= 200 && status < 300
+    errStr := isOk ? "" : "S3 request failed: " + status + " " + substring(bodyText, 0, min(len(bodyText), 200))
+    return Json {
+        ok: isOk,
+        status,
+        headers: resHeaders,
+        bodyText,
+        bodyBase64: bodyB64,
+        error: errStr
+    }
+}
+
+func buildS3RequestUrlTyped(cfg: Json, bucket: string, key: string, query: Json) string {
+    var host = cfg.text("endpoint")
+    if host == "" { host = cfg.text("host") }
+    if host == "" { host = cfg.text("baseHost") }
+    if host == "" {
+        region := cfg.text("region") != "" ? cfg.text("region") : "us-east-1"
+        host = "s3." + region + ".amazonaws.com"
+    }
+    style := toLower(cfg.text("style"))
+    usePathStyle := cfg.flag("pathStyle") || cfg.flag("forcePathStyle") || style == "path" || style == "path-style"
+    if usePathStyle {
+        return pathStyleS3Url(host, bucket, key, query)
+    }
+    return virtualHostedS3Url(host, bucket, key, query)
+}
+
+func s3FetchTyped(
+    cfg: Json,
+    method: string,
+    bucket: string,
+    key: string,
+    query: Json,
+    bodyText: string,
+    bodyBase64: string,
+    sendTextBody: bool,
+    sendBase64Body: bool,
+    extraHeaders: Json,
+    httpService: HttpHostServices
+) Json {
+    url := buildS3RequestUrlTyped(cfg, bucket, key, query)
+    var headers = Json {}
+    if extraHeaders.present() && extraHeaders.kind() == "object" {
+        for hk in extraHeaders.keys() {
+            headers = headers.set(hk, jsonValue(extraHeaders.text(hk)))
+        }
+    }
+    sessionToken := cfg.text("sessionToken")
+    if sessionToken != "" {
+        headers = headers.set("x-amz-security-token", jsonValue(sessionToken))
+    }
+    var opts = Json {
+        url,
+        method,
+        region: cfg.text("region") != "" ? cfg.text("region") : "us-east-1",
+        service: cfg.text("service") != "" ? cfg.text("service") : "s3",
+        accessKey: cfg.text("accessKey"),
+        secretKey: cfg.text("secretKey"),
+        headers
+    }
+    if cfg.text("caCert") != "" { opts = opts.set("caCert", jsonValue(cfg.text("caCert"))) }
+    if sendBase64Body { opts = opts.set("bodyBase64", jsonValue(bodyBase64)) }
+    else if sendTextBody { opts = opts.set("body", jsonValue(bodyText)) }
+    return typedSignedS3Fetch(opts, httpService)
+}
+
+func s3DeleteSingleTyped(cfg: Json, bucket: string, key: string, httpService: HttpHostServices) Json {
+    res := s3FetchTyped(cfg, "DELETE", bucket, key, Json {}, "", "", false, false, Json {}, httpService)
+    if !res.flag("ok") && res.num("status") != 404 {
+        return Json { ok: false, status: res.num("status"), error: formatS3Error("S3 DELETE object", res) }
+    }
+    return Json { ok: true, status: res.num("status") }
+}
+
+export func typedListS3Objects(cfg: Json, bucket: string, prefix: string, httpService: HttpHostServices) Json {
+    var results: Json[] = []
+    var continuationToken = ""
+    var page = 0
+    for page < 1000 {
+        page = page + 1
+        var query = Json { "list-type": "2", delimiter: "/", "max-keys": "1000" }
+        if prefix != "" { query = query.set("prefix", jsonValue(prefix)) }
+        if continuationToken != "" { query = query.set("continuation-token", jsonValue(continuationToken)) }
+        res := s3FetchTyped(cfg, "GET", bucket, "", query, "", "", false, false, Json {}, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, objects: [], status: res.num("status"), error: formatS3Error("S3 ListObjectsV2", res) }
+        }
+        xml := res.text("bodyText")
+        for block in extractAll(xml, "CommonPrefixes") {
+            dirKey := decodeXmlEntities(extractFirst(block, "Prefix"))
+            if dirKey == "" { continue }
+            stripped := substring(dirKey, len(prefix), len(dirKey))
+            name := endsWith(stripped, "/") ? substring(stripped, 0, len(stripped) - 1) : stripped
+            results.push(Json { key: dirKey, name, size: 0, lastModified: "", isDirectory: true })
+        }
+        for block in extractAll(xml, "Contents") {
+            key := decodeXmlEntities(extractFirst(block, "Key"))
+            if key == "" || key == prefix { continue }
+            name := substring(key, len(prefix), len(key))
+            results.push(Json {
+                key, name, size: parseNonNegInt(extractFirst(block, "Size")),
+                lastModified: extractFirst(block, "LastModified"), isDirectory: false
+            })
+        }
+        truncated := extractFirst(xml, "IsTruncated") == "true"
+        nextToken := truncated ? decodeXmlEntities(extractFirst(xml, "NextContinuationToken")) : ""
+        if nextToken == "" || nextToken == continuationToken { break }
+        continuationToken = nextToken
+    }
+    return Json { ok: true, objects: results }
+}
+
+export func typedUploadS3Object(cfg: Json, bucket: string, key: string, bodyBase64: string, contentType: string, httpService: HttpHostServices) Json {
+    ct := contentType != "" ? contentType : "application/octet-stream"
+    var byteLen = 0
+    if bodyBase64 != "" {
+        decoded := fromBase64(bodyBase64)
+        if !decoded.present() {
+            return Json { ok: false, status: 0, error: "S3 PUT object failed: invalid base64 body" }
+        }
+        byteLen = decoded.size()
+    }
+    extra := Json { "content-type": ct, "content-length": "" + byteLen }
+    res := s3FetchTyped(cfg, "PUT", bucket, key, Json {}, "", bodyBase64, false, true, extra, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: formatS3Error("S3 PUT object", res) }
+    }
+    return Json { ok: true, status: res.num("status"), key }
+}
+
+export func typedMakeS3Folder(cfg: Json, bucket: string, key: string, httpService: HttpHostServices) Json {
+    folderKey := endsWith(key, "/") ? key : key + "/"
+    extra := Json { "content-type": "application/x-directory", "content-length": "0" }
+    res := s3FetchTyped(cfg, "PUT", bucket, folderKey, Json {}, "", "", false, true, extra, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: formatS3Error("S3 PUT folder marker", res) }
+    }
+    return Json { ok: true, status: res.num("status"), key: folderKey }
+}
+
+export func typedDeleteS3Object(cfg: Json, bucket: string, key: string, httpService: HttpHostServices) Json {
+    if !endsWith(key, "/") {
+        return s3DeleteSingleTyped(cfg, bucket, key, httpService)
+    }
+    var allKeys: string[] = []
+    var continuationToken = ""
+    var page = 0
+    for page < 1000 {
+        page = page + 1
+        var query = Json { "list-type": "2", "max-keys": "1000", prefix: key }
+        if continuationToken != "" { query = query.set("continuation-token", jsonValue(continuationToken)) }
+        res := s3FetchTyped(cfg, "GET", bucket, "", query, "", "", false, false, Json {}, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: formatS3Error("S3 ListObjectsV2", res) }
+        }
+        xml := res.text("bodyText")
+        for block in extractAll(xml, "Contents") {
+            k := decodeXmlEntities(extractFirst(block, "Key"))
+            if k != "" { allKeys.push(k) }
+        }
+        truncated := extractFirst(xml, "IsTruncated") == "true"
+        nextToken := truncated ? decodeXmlEntities(extractFirst(xml, "NextContinuationToken")) : ""
+        if nextToken == "" || nextToken == continuationToken { break }
+        continuationToken = nextToken
+    }
+    var deleted = 0
+    for k in allKeys {
+        del := s3DeleteSingleTyped(cfg, bucket, k, httpService)
+        if !del.flag("ok") { return del }
+        deleted = deleted + 1
+    }
+    if !includes(allKeys, key) {
+        del := s3DeleteSingleTyped(cfg, bucket, key, httpService)
+        if !del.flag("ok") { return del }
+        deleted = deleted + 1
+    }
+    return Json { ok: true, deleted }
+}
+
+export func typedGetS3BucketPolicy(cfg: Json, bucket: string, httpService: HttpHostServices) Json {
+    res := s3FetchTyped(cfg, "GET", bucket, "", Json { policy: "" }, "", "", false, false, Json {}, httpService)
+    status := res.num("status")
+    if status == 404 { return Json { ok: true, policy: "", status: 404 } }
+    if !res.flag("ok") {
+        bodyText := res.text("bodyText")
+        if testPattern("NoSuchBucketPolicy", "i", bodyText) {
+            return Json { ok: true, policy: "", status }
+        }
+        return Json { ok: false, policy: "", status, error: formatS3Error("GetBucketPolicy", res) }
+    }
+    return Json { ok: true, policy: res.text("bodyText"), status }
+}
+
+export func typedPutS3BucketPolicy(cfg: Json, bucket: string, policy: string, httpService: HttpHostServices) Json {
+    body := trim(policy)
+    if body == "" {
+        res := s3FetchTyped(cfg, "DELETE", bucket, "", Json { policy: "" }, "", "", false, false, Json {}, httpService)
+        if !res.flag("ok") && res.num("status") != 404 {
+            return Json { ok: false, status: res.num("status"), error: formatS3Error("DeleteBucketPolicy", res) }
+        }
+        return Json { ok: true, status: res.num("status") }
+    }
+    res := s3FetchTyped(cfg, "PUT", bucket, "", Json { policy: "" }, body, "", true, false, Json { "content-type": "application/json" }, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: formatS3Error("PutBucketPolicy", res) }
+    }
+    return Json { ok: true, status: res.num("status") }
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { Bytes } from "std/bytes"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func s3TestConfig() Json {
+        return Json {
+            endpoint: "s3.example.test",
+            region: "us-east-1",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLE",
+            pathStyle: true
+        }
+    }
+
+    [test]
+    func typed_signed_s3_fetch_handles_success_errors_and_invalid_url() {
+        badUrl := typedSignedS3Fetch(Json {
+            url: "not a valid url",
+            method: "GET",
+            region: "us-east-1",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLE"
+        }, HttpHostServices {})
+        assert(!badUrl.flag("ok"), "invalid URL must fail")
+        assertContains(badUrl.text("error"), "Invalid URL")
+
+        okHttp := HttpHostServices {
+            request: (req: Json) => {
+                auth := req.get("headers").text("Authorization")
+                assertContains(auth, "AWS4-HMAC-SHA256")
+                assertContains(auth, "Credential=AKIAEXAMPLE/")
+                return Json {
+                    status: 200,
+                    headers: Json { "X-Custom": "yes" },
+                    body: "hello s3"
+                }
+            }
+        }
+        res := typedSignedS3Fetch(Json {
+            url: "https://s3.example.test/my-bucket/file.txt",
+            method: "GET",
+            region: "us-east-1",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLE",
+            amzDate: "20261201T000000Z"
+        }, okHttp)
+        assert(res.flag("ok"), "signed GET should succeed")
+        assertEq(res.num("status"), 200)
+        assertEq(res.text("bodyText"), "hello s3")
+        assertEq(res.get("headers").text("x-custom"), "yes")
+
+        bytesHttp := HttpHostServices {
+            requestBytes: (req: Json, body: Bytes) => {
+                assertEq(req.text("method"), "PUT")
+                assertEq(body.text(), "binary-data")
+                return Json { status: 200, headers: Json {}, body: "" }
+            }
+        }
+        putRes := typedSignedS3Fetch(Json {
+            url: "https://s3.example.test/my-bucket/bin.dat",
+            method: "PUT",
+            region: "us-east-1",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLE",
+            bodyBase64: utf8("binary-data").base64(),
+            amzDate: "20261201T000000Z"
+        }, bytesHttp)
+        assert(putRes.flag("ok"), "signed PUT via requestBytes should succeed")
+
+        errHttp := HttpHostServices {
+            request: (_req: Json) => Json { status: 403, headers: Json {}, body: "AccessDenied" }
+        }
+        denied := typedSignedS3Fetch(Json {
+            url: "https://s3.example.test/my-bucket/secret.txt",
+            method: "GET",
+            region: "us-east-1",
+            accessKey: "AKIAEXAMPLE",
+            secretKey: "SECRETEXAMPLE",
+            amzDate: "20261201T000000Z"
+        }, errHttp)
+        assert(!denied.flag("ok"), "403 must return ok: false")
+        assertEq(denied.num("status"), 403)
+        assertContains(denied.text("error"), "AccessDenied")
+    }
+
+    [test]
+    func typed_list_s3_objects_paginates_and_decodes_xml() {
+        listHttp := HttpHostServices {
+            request: (req: Json) => {
+                url := req.text("url")
+                if !contains(url, "continuation-token=") {
+                    return Json {
+                        status: 200,
+                        headers: Json {},
+                        body: "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken><CommonPrefixes><Prefix>logs/2026/</Prefix></CommonPrefixes><Contents><Key>logs/a&amp;b.txt</Key><Size>42</Size><LastModified>2026-12-01T00:00:00Z</LastModified></Contents></ListBucketResult>"
+                    }
+                }
+                return Json {
+                    status: 200,
+                    headers: Json {},
+                    body: "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>logs/c.txt</Key><Size>7</Size><LastModified>2026-12-02T00:00:00Z</LastModified></Contents></ListBucketResult>"
+                }
+            }
+        }
+        listed := typedListS3Objects(s3TestConfig(), "my-bucket", "logs/", listHttp)
+        assert(listed.flag("ok"), "list S3 objects should succeed")
+        objs := listed.rows("objects")
+        assertEq(objs.length, 3)
+        assert(objs[0].flag("isDirectory"), "CommonPrefixes entry should be directory")
+        assertEq(objs[0].text("name"), "2026")
+        assertEq(objs[1].text("key"), "logs/a&b.txt")
+        assertEq(objs[1].text("name"), "a&b.txt")
+        assertEq(objs[1].num("size"), 42)
+        assertEq(objs[2].text("name"), "c.txt")
+    }
+
+    [test]
+    func typed_upload_make_folder_and_delete_s3_object() {
+        putHttp := HttpHostServices {
+            request: (req: Json) => {
+                assertEq(req.text("method"), "PUT")
+                return Json { status: 200, headers: Json {}, body: "" }
+            }
+        }
+        uploaded := typedUploadS3Object(s3TestConfig(), "my-bucket", "dir/hello.txt", utf8("hi").base64(), "text/plain", putHttp)
+        assert(uploaded.flag("ok"), "upload should succeed")
+        assertEq(uploaded.text("key"), "dir/hello.txt")
+
+        badUpload := typedUploadS3Object(s3TestConfig(), "my-bucket", "dir/bad.bin", "!!!not-base64!!!", "", putHttp)
+        assert(!badUpload.flag("ok"), "invalid base64 must fail upload")
+
+        folder := typedMakeS3Folder(s3TestConfig(), "my-bucket", "reports", putHttp)
+        assert(folder.flag("ok"), "make folder should succeed")
+        assertEq(folder.text("key"), "reports/")
+
+        delHttp := HttpHostServices {
+            request: (req: Json) => {
+                if req.text("method") == "GET" {
+                    return Json {
+                        status: 200,
+                        headers: Json {},
+                        body: "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>tmp/one.txt</Key></Contents><Contents><Key>tmp/two.txt</Key></Contents></ListBucketResult>"
+                    }
+                }
+                return Json { status: 204, headers: Json {}, body: "" }
+            }
+        }
+        delSingle := typedDeleteS3Object(s3TestConfig(), "my-bucket", "tmp/one.txt", delHttp)
+        assert(delSingle.flag("ok"), "single delete should succeed")
+
+        delFolder := typedDeleteS3Object(s3TestConfig(), "my-bucket", "tmp/", delHttp)
+        assert(delFolder.flag("ok"), "folder delete should succeed")
+        assertEq(delFolder.num("deleted"), 3)
+    }
+
+    [test]
+    func typed_s3_bucket_policy_get_and_put() {
+        policyHttp := HttpHostServices {
+            request: (req: Json) => {
+                method := req.text("method")
+                if method == "GET" {
+                    return Json { status: 200, headers: Json {}, body: "{\"Version\":\"2012-10-17\"}" }
+                }
+                if method == "DELETE" {
+                    return Json { status: 204, headers: Json {}, body: "" }
+                }
+                return Json { status: 204, headers: Json {}, body: "" }
+            }
+        }
+        got := typedGetS3BucketPolicy(s3TestConfig(), "my-bucket", policyHttp)
+        assert(got.flag("ok"), "get policy should succeed")
+        assertContains(got.text("policy"), "2012-10-17")
+
+        notFoundHttp := HttpHostServices {
+            request: (_req: Json) => Json { status: 404, headers: Json {}, body: "<Error><Code>NoSuchBucketPolicy</Code></Error>" }
+        }
+        emptyPolicy := typedGetS3BucketPolicy(s3TestConfig(), "my-bucket", notFoundHttp)
+        assert(emptyPolicy.flag("ok"), "404 policy should succeed with empty policy")
+        assertEq(emptyPolicy.text("policy"), "")
+
+        putRes := typedPutS3BucketPolicy(s3TestConfig(), "my-bucket", "{\"Version\":\"2012-10-17\"}", policyHttp)
+        assert(putRes.flag("ok"), "put policy should succeed")
+
+        clearRes := typedPutS3BucketPolicy(s3TestConfig(), "my-bucket", "   ", policyHttp)
+        assert(clearRes.flag("ok"), "blank policy should delete policy cleanly")
+    }
+}

@@ -1,0 +1,235 @@
+import { httpJson } from "std/http"
+import { SqlDb } from "std/sql"
+import { compareText, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, finite, floor } from "std/math"
+import { len, toLower, toUpper, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, recordBareEvent, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, refusal, refused, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { realDay } from "./metric_values"
+
+// What somebody expects to change about spending: one-off costs, costs that
+// repeat, and changes to the trend. Forecasts and budgets can take one in.
+
+const MOST_MODELS = 200
+const MOST_ADJUSTMENTS = 50
+const MOST_SCOPE_TERMS = 20
+const MOST_CENTS = 100000000000
+const COLUMNS = "id, name, description, currency, adjustments, created_by_user_id, created_at, updated_at"
+
+func nothing() Json { return jsonValue(null) }
+func nullable(text: string) Json { return text != "" ? jsonValue(text) : nothing() }
+
+func wire(row: Json) Json {
+    return Json {
+        id: row.text("id"), name: row.text("name"), description: nullable(row.text("description")), currency: row.text("currency"), adjustments: jsonValue(jsonColumn(row, "adjustments").list()),
+        createdByUserId: row.get("created_by_user_id"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a model may hold
+// ---------------------------------------------------------------------------
+
+func scopeProblem(where: string, scope: Json[]) string {
+    if scope.length > MOST_SCOPE_TERMS { return where + ": a scope of more than " + MOST_SCOPE_TERMS + " terms is a query, not a scope." }
+    for term in scope {
+        dimension := term.text("dimension")
+        if (dimension == "tag" || dimension == "virtual_tag") && trim(term.text("tagKey")) == "" { return where + (dimension == "tag" ? ": a tag scope needs a tag key." : ": a virtual tag scope needs a virtual tag key.") }
+        if term.rows("values").length == 0 { return where + ": a scope term with no values matches nothing." }
+    }
+    return ""
+}
+
+func adjustmentProblem(a: Json, currency: string) string {
+    if a.text("label") == "" { return "Every adjustment needs a label; it is what the chart names when the scenario moves a number." }
+    where := "Adjustment \"" + a.text("label") + "\""
+    kind := a.text("kind")
+    if !includes(["one_off", "recurring", "rate_change"], kind) { return where + " has an unknown kind." }
+    if !realDay(a.text("startDate")) { return where + " needs a valid start date (YYYY-MM-DD)." }
+    if a.text("endDate") != "" {
+        if kind == "one_off" { return where + " is a one-off, which happens on one day. Remove its end date, or make it recurring." }
+        if !realDay(a.text("endDate")) { return where + " needs a valid end date (YYYY-MM-DD), or none at all." }
+        if a.text("endDate") < a.text("startDate") { return where + " ends before it starts." }
+    }
+    if kind == "rate_change" {
+        percent := a.num("percent")
+        if a.get("percent").kind() != "number" || !finite(percent) { return where + " needs a percent." }
+        if percent == 0 { return where + " changes the rate by 0%, which is not a change." }
+        if percent < -100 || percent > 1000 { return where + ": percent must be between -100 and 1000." }
+        return scopeProblem(where, a.rows("scope"))
+    }
+    amount := a.num("amountCents")
+    if a.get("amountCents").kind() != "number" || !finite(amount) || floor(amount) != amount { return where + " needs an amount, in whole " + currency + " cents." }
+    if amount == 0 { return where + " is for nothing." }
+    if abs(amount) > MOST_CENTS { return where + ": amount is implausibly large." }
+    if a.text("currency") != currency { return where + " is in " + a.text("currency") + ", but this model is in " + currency + ". A model holds one currency. Split the other amounts into their own model rather than summing two kinds of money into one projection." }
+    if kind == "recurring" && !includes(["daily", "monthly"], a.text("period")) { return where + " needs a period: per day or per month." }
+    return scopeProblem(where, a.rows("scope"))
+}
+
+// Fields that mean nothing for a kind are dropped.
+func tidy(a: Json, currency: string) Json {
+    rate := a.text("kind") == "rate_change"
+    held := (key: string) => a.get(key).present() ? a.get(key) : nothing()
+    said := toUpper(trim(a.text("currency")))
+    return Json {
+        id: trim(a.text("id")) != "" ? trim(a.text("id")) : uuid(), label: trim(a.text("label")), kind: a.text("kind"), startDate: a.text("startDate"), endDate: held("endDate"),
+        amountCents: rate ? nothing() : held("amountCents"), currency: rate ? nothing() : jsonValue(said != "" ? said : currency), period: a.text("kind") == "recurring" ? held("period") : nothing(),
+        percent: rate ? held("percent") : nothing(), scope: jsonValue(a.rows("scope"))
+    }
+}
+
+export func meantScenario(body: Json) Outcome {
+    name := trim(body.text("name"))
+    currency := toUpper(trim(body.text("currency")))
+    if name == "" { return refused(400, "A scenario model needs a name.") }
+    if len(name) > 120 { return refused(400, "Name must be 120 characters or fewer.") }
+    if len(trim(body.text("description"))) > 2000 { return refused(400, "Description must be 2000 characters or fewer.") }
+    if !testPattern("^[A-Z]{3}$", "", currency) { return refused(400, "Currency must be a three-letter code, e.g. USD.") }
+    given := body.rows("adjustments")
+    if given.length == 0 { return refused(400, "A scenario model needs at least one adjustment; an empty model changes nothing, which is the same as applying no scenario at all.") }
+    if given.length > MOST_ADJUSTMENTS { return refused(400, "A model can hold at most " + MOST_ADJUSTMENTS + " adjustments.") }
+    var adjustments: Json[] = []
+    var seen: string[] = []
+    for raw in given {
+        a := tidy(raw, currency)
+        if includes(seen, a.text("id")) { return refused(400, "Two adjustments share the id \"" + a.text("id") + "\".") }
+        seen.push(a.text("id"))
+        problem := adjustmentProblem(a, currency)
+        if problem != "" { return refused(400, problem) }
+        adjustments.push(a)
+    }
+    return done(Json { name, description: nullable(trim(body.text("description"))), currency, adjustments })
+}
+
+// ---------------------------------------------------------------------------
+// Keeping them
+// ---------------------------------------------------------------------------
+
+func nameTaken(name: string) Outcome { return refused(409, "A scenario model named \"" + name + "\" already exists. The name is what a chart prints under its scenario line and what the CLI addresses, so it has to be unambiguous.") }
+
+// Creates one, or replaces `id`. Names and the limit are checked in the same
+// turn as the write, so two at once cannot both pass.
+func keep(ctx: RouteContext, orgId: string, id: string, body: Json) Outcome {
+    meant := meantScenario(body)
+    if meant.problem != "" { return meant }
+    m := meant.value
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    var out = refused(404, "Not found")
+    failed := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "scenarios:" + orgId)
+        held := rowsIn(batch, "SELECT id, name FROM cost_scenario_models WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+        for row in held {
+            if row.text("id") != id && toLower(row.text("name")) == toLower(m.text("name")) {
+                out = nameTaken(m.text("name"))
+                return
+            }
+        }
+        if id == "" && held.length >= MOST_MODELS {
+            out = refused(400, "An organization can hold at most " + MOST_MODELS + " scenario models.")
+            return
+        }
+        values := [jsonValue(id != "" ? id : uuid()), jsonValue(orgId), m.get("name"), m.get("description"), m.get("currency"), jsonValue(m.get("adjustments").encode()), now]
+        if id == "" { values.push(nullable(ctx.principal.userId)) }
+        rows := rowsIn(batch, id == ""
+            ? "INSERT INTO cost_scenario_models (id, organization_id, name, description, currency, adjustments, created_at, updated_at, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8) RETURNING " + COLUMNS
+            : "UPDATE cost_scenario_models SET name = $3, description = $4, currency = $5, adjustments = $6, updated_at = $7 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING " + COLUMNS, values)
+        if rows.length > 0 { out = done(wire(rows[0])) }
+    })
+    if alreadyThere(failed) { return nameTaken(m.text("name")) }
+    return failed != "" ? broken("Scenario", failed) : out
+}
+
+func found(ctx: RouteContext) Outcome {
+    read := findRow(ctx.db, "SELECT " + COLUMNS + " FROM cost_scenario_models WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(paramOf(ctx, "id")), jsonValue(paramOf(ctx, "orgId"))])
+    if read.problem != "" { return broken("Scenario", read.problem) }
+    return read.row.text("id") != "" ? done(wire(read.row)) : refused(404, "Not found")
+}
+
+// Budgets first: they page people.
+export func scenarioReferents(db: SqlDb, orgId: string, id: string) Json[] {
+    var out: Json[] = []
+    org := jsonValue(orgId)
+    for b in rowsOrLog(db, "Scenario budgets", "SELECT id, name FROM budgets WHERE organization_id = $1 AND deleted_at IS NULL AND scenario_model_id = $2 ORDER BY name", [org, jsonValue(id)]) { out.push(Json { kind: "budget", id: b.text("id"), name: b.text("name") }) }
+    for r in rowsOrLog(db, "Scenario reports", "SELECT id, name, config FROM cost_reports WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [org]) {
+        if jsonColumn(r, "config").text("scenarioModelId") == id { out.push(Json { kind: "cost_report", id: r.text("id"), name: r.text("name") }) }
+    }
+    for w in rowsOrLog(db, "Scenario graphs", "SELECT w.id, w.title, w.config, w.dashboard_id, d.name AS dashboard_name FROM dashboard_widgets w JOIN dashboards d ON d.id = w.dashboard_id WHERE w.organization_id = $1 AND w.kind = 'cost_graph' AND w.deleted_at IS NULL AND d.deleted_at IS NULL ORDER BY d.name", [org]) {
+        if jsonColumn(w, "config").text("scenarioModelId") == id { out.push(Json { kind: "cost_graph_widget", id: w.text("id"), name: w.text("title"), dashboardId: w.text("dashboard_id"), dashboardName: w.text("dashboard_name") }) }
+    }
+    var plans: Json[] = []
+    for f in rowsOrLog(db, "Scenario forecasts", "SELECT f.id, f.name, f.scenario_model_ids, r.name AS report_name FROM cost_report_forecasts f JOIN cost_reports r ON r.id = f.cost_report_id WHERE f.organization_id = $1 AND r.deleted_at IS NULL", [org]) {
+        if includes(stringsOf(jsonColumn(f, "scenario_model_ids")), id) { plans.push(Json { kind: "cost_forecast", id: f.text("id"), name: f.text("report_name") + ": " + f.text("name") }) }
+    }
+    for f in sorted(plans, (a: Json, b: Json) => compareText(a.text("name"), b.text("name"))) { out.push(f) }
+    return out
+}
+
+export func scenarioRoutes() Route[] {
+    base := "/api/org/:orgId/cost-scenarios"
+    return [
+        Route { method: "GET", pattern: base, auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => {
+            var models: Json[] = []
+            for row in rowsOrLog(ctx.db, "Scenarios", "SELECT " + COLUMNS + " FROM cost_scenario_models WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(paramOf(ctx, "orgId"))]) { models.push(wire(row)) }
+            return httpJson(200, Json { models }, Json {})
+        } },
+        Route { method: "POST", pattern: base, auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            made := keep(ctx, orgId, "", ctx.bodyJson)
+            if made.problem != "" { return refusal(made) }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_scenario.create", "cost_scenario", made.value.text("id"), Json { name: made.value.text("name"), adjustments: made.value.rows("adjustments").length })
+            return httpJson(200, made.value, Json {})
+        } },
+        Route { method: "GET", pattern: base + "/:id", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => {
+            one := found(ctx)
+            return one.problem != "" ? refusal(one) : httpJson(200, one.value, Json {})
+        } },
+        Route { method: "PUT", pattern: base + "/:id", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            saved := keep(ctx, orgId, paramOf(ctx, "id"), ctx.bodyJson)
+            if saved.problem != "" { return refusal(saved) }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_scenario.update", "cost_scenario", saved.value.text("id"), Json { name: saved.value.text("name"), currency: saved.value.text("currency"), adjustments: saved.value.rows("adjustments").length })
+            return httpJson(200, saved.value, Json {})
+        } },
+        Route { method: "DELETE", pattern: base + "/:id", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            id := paramOf(ctx, "id")
+            one := found(ctx)
+            if one.problem != "" { return refusal(one) }
+            referents := scenarioReferents(ctx.db, orgId, id)
+            if referents.length > 0 { return httpJson(409, Json { error: "This scenario model is still referenced. Detach it from the projections and budgets using it first.", referents }, Json {}) }
+            gone := findRow(ctx.db, "UPDATE cost_scenario_models SET deleted_at = $3, updated_at = $3 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+            if gone.problem != "" { return refusal(broken("Scenario", gone.problem)) }
+            if gone.row.text("id") == "" { return jsonError(404, "Not found") }
+            recordBareEvent(ctx.services, orgId, ctx.principal, "cost_scenario.delete", "cost_scenario", id)
+            return httpJson(200, Json { ok: true }, Json {})
+        } },
+        Route { method: "GET", pattern: base + "/:id/referents", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => {
+            one := found(ctx)
+            return one.problem != "" ? refusal(one) : httpJson(200, Json { referents: scenarioReferents(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "id")) }, Json {})
+        } }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func each_kind_of_change_carries_its_own_figure() {
+        one := Json { id: "a", label: " Launch ", kind: "one_off", startDate: "2026-03-01", amountCents: 500, percent: 9, period: "daily" }
+        said := (a: Json) => meantScenario(Json { name: "n", currency: "usd", adjustments: [a] })
+        kept := said(one).value.rows("adjustments")[0]
+        assertEq(kept.text("label") + kept.text("currency") + kept.get("percent").encode() + kept.get("period").encode(), "LaunchUSDnullnull")
+        assertEq(said(one.set("amountCents", jsonValue(0))).problem, "Adjustment \"Launch\" is for nothing.")
+        assertEq(said(one.set("endDate", jsonValue("2026-04-01"))).status, 400)
+        assertEq(said(one.set("kind", jsonValue("rate_change"))).value.rows("adjustments")[0].get("amountCents").encode(), "null")
+        assertEq(said(one.set("scope", jsonValue([Json { dimension: "tag", op: "in", values: ["x"] }]))).problem, "Adjustment \"Launch\": a tag scope needs a tag key.")
+    }
+}

@@ -1,0 +1,198 @@
+import { jsonValue } from "std/json"
+import { Bytes, utf8 } from "std/bytes"
+import { split, join, len, substring, endsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict } from "std/collections"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    allBucketTypes,
+    vendorName,
+    b2GetSession,
+    b2Call,
+    b2RawPostBytes
+} from "./api"
+
+const FOLDER_PLACEHOLDER = ".bzEmpty"
+const MAX_VERSION_PAGES = 200
+
+export func encodeFileName(name: string) string {
+    var parts: string[] = []
+    for seg in split(name, "/") {
+        parts.push(encodeUrlComponent(seg))
+    }
+    return join(parts, "/")
+}
+
+export func storageBucketId(state: Dict<Json>, ctx: Json, bucketIds: Dict<string>, bucketName: string, httpService: HttpHostServices) Json {
+    if bucketIds.has(bucketName) {
+        return Json { ok: true, bucketId: bucketIds.getOr(bucketName, "") }
+    }
+    sRes := b2GetSession(state, ctx, httpService)
+    if !sRes.flag("ok") { return sRes }
+    s := sRes.get("session")
+    res := b2Call(state, ctx, "b2_list_buckets", "POST", Json {
+        accountId: s.text("accountId"),
+        bucketTypes: allBucketTypes(),
+        bucketName
+    }, Json {}, httpService)
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    buckets := data.kind() == "object" ? data.rows("buckets") : []
+    for b in buckets {
+        if b.text("bucketName") == bucketName {
+            bId := b.text("bucketId")
+            bucketIds.put(bucketName, bId)
+            return Json { ok: true, bucketId: bId }
+        }
+    }
+    return Json {
+        ok: false,
+        status: 404,
+        code: "not_found",
+        error: "Backblaze B2: bucket \"" + bucketName + "\" not found"
+    }
+}
+
+export func storageList(state: Dict<Json>, ctx: Json, bucketIds: Dict<string>, bucketName: string, prefix: string, httpService: HttpHostServices) Json {
+    bRes := storageBucketId(state, ctx, bucketIds, bucketName, httpService)
+    if !bRes.flag("ok") { return bRes }
+    bucketId := bRes.text("bucketId")
+
+    var out: Json[] = []
+    var start = ""
+    var page = 0
+    for page < 50 {
+        var reqBody = Json {
+            bucketId,
+            prefix,
+            delimiter: "/",
+            maxFileCount: 1000
+        }
+        if start != "" {
+            reqBody = reqBody.set("startFileName", jsonValue(start))
+        }
+        res := b2Call(state, ctx, "b2_list_file_names", "POST", reqBody, Json {}, httpService)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        checked := requireListPage(data, vendorName(), "b2_list_file_names", "files")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        for file in checked.rows("items") {
+            fileName := file.text("fileName")
+            name := substring(fileName, len(prefix), len(fileName))
+            if file.text("action") == "folder" {
+                cleanName := endsWith(name, "/") ? substring(name, 0, len(name) - 1) : name
+                out.push(Json {
+                    key: fileName,
+                    name: cleanName,
+                    size: 0,
+                    lastModified: "",
+                    isDirectory: true
+                })
+                continue
+            }
+            if name == "" || name == FOLDER_PLACEHOLDER { continue }
+            upTs := file.get("uploadTimestamp")
+            lastMod := upTs.kind() == "number" && upTs.asNum() > 0 ? isoFromMillis(upTs.asNum()) : ""
+            sizeVal := file.get("contentLength").kind() == "number" ? file.num("contentLength") : 0
+            var item = Json {
+                key: fileName,
+                name,
+                size: sizeVal,
+                lastModified: lastMod,
+                isDirectory: false
+            }
+            ct := file.text("contentType")
+            if ct != "" { item = item.set("contentType", jsonValue(ct)) }
+            out.push(item)
+        }
+        nextName := data.kind() == "object" ? data.text("nextFileName") : ""
+        if nextName == "" { break }
+        start = nextName
+        page = page + 1
+    }
+    return Json { ok: true, objects: out }
+}
+
+export func storageUpload(state: Dict<Json>, ctx: Json, bucketIds: Dict<string>, bucketName: string, key: string, bodyBytes: Bytes, contentType: string, httpService: HttpHostServices) Json {
+    bRes := storageBucketId(state, ctx, bucketIds, bucketName, httpService)
+    if !bRes.flag("ok") { return bRes }
+    bucketId := bRes.text("bucketId")
+
+    uRes := b2Call(state, ctx, "b2_get_upload_url", "GET", Json {}, Json { bucketId }, httpService)
+    if !uRes.flag("ok") { return uRes }
+    target := uRes.get("data")
+    ct := contentType != "" ? contentType : "b2/x-auto"
+    byteLen := bodyBytes.present() ? bodyBytes.size() : 0
+    headers := Json {
+        Authorization: target.text("authorizationToken"),
+        "X-Bz-File-Name": encodeFileName(key),
+        "Content-Type": ct,
+        "Content-Length": "" + byteLen,
+        "X-Bz-Content-Sha1": "do_not_verify"
+    }
+    return b2RawPostBytes(ctx, target.text("uploadUrl"), headers, bodyBytes, "b2_upload_file", httpService)
+}
+
+export func storageMakeFolder(state: Dict<Json>, ctx: Json, bucketIds: Dict<string>, bucketName: string, key: string, httpService: HttpHostServices) Json {
+    folder := endsWith(key, "/") ? key : key + "/"
+    return storageUpload(state, ctx, bucketIds, bucketName, folder + FOLDER_PLACEHOLDER, utf8(""), "application/octet-stream", httpService)
+}
+
+func listVersions(state: Dict<Json>, ctx: Json, bucketId: string, prefix: string, exact: bool, httpService: HttpHostServices) Json {
+    var out: Json[] = []
+    var startName = ""
+    var startId = ""
+    var page = 0
+    for page < MAX_VERSION_PAGES {
+        var reqBody = Json {
+            bucketId,
+            prefix,
+            maxFileCount: 1000
+        }
+        if startName != "" { reqBody = reqBody.set("startFileName", jsonValue(startName)) }
+        if startId != "" { reqBody = reqBody.set("startFileId", jsonValue(startId)) }
+        res := b2Call(state, ctx, "b2_list_file_versions", "POST", reqBody, Json {}, httpService)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        checked := requireListPage(data, vendorName(), "b2_list_file_versions", "files")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        for fItem in checked.rows("items") {
+            fId := fItem.text("fileId")
+            fName := fItem.text("fileName")
+            if fId == "" { continue }
+            if exact && fName != prefix { continue }
+            out.push(Json { fileName: fName, fileId: fId })
+        }
+        startName = data.kind() == "object" ? data.text("nextFileName") : ""
+        startId = data.kind() == "object" ? data.text("nextFileId") : ""
+        if startName == "" || (exact && startName != prefix) {
+            return Json { ok: true, versions: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), "b2_list_file_versions", out.length, MAX_VERSION_PAGES, 0)
+    return Json { ok: false, error: truncErr.errorMessage() }
+}
+
+export func storageDelete(state: Dict<Json>, ctx: Json, bucketIds: Dict<string>, bucketName: string, key: string, httpService: HttpHostServices) Json {
+    bRes := storageBucketId(state, ctx, bucketIds, bucketName, httpService)
+    if !bRes.flag("ok") { return bRes }
+    bucketId := bRes.text("bucketId")
+
+    vRes := listVersions(state, ctx, bucketId, key, !endsWith(key, "/"), httpService)
+    if !vRes.flag("ok") { return vRes }
+    for v in vRes.rows("versions") {
+        delRes := b2Call(state, ctx, "b2_delete_file_version", "POST", Json {
+            fileName: v.text("fileName"),
+            fileId: v.text("fileId")
+        }, Json {}, httpService)
+        if !delRes.flag("ok") { return delRes }
+    }
+    return Json { ok: true }
+}

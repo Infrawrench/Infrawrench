@@ -1,0 +1,62 @@
+{
+  "id": "xai",
+  "egressHosts": ["api.x.ai", "management-api.x.ai"],
+  "displayName": "xAI",
+  "description": "Grok models, files, batches, skills, voices and speech on api.x.ai, plus collections, team keys, audit logs, invoices, spending limits and prepaid credit on management-api.x.ai",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/>\n    <g transform=\"translate(23,23) scale(2.2917)\" fill=\"#FFFFFF\" fill-rule=\"evenodd\">\n      <path d=\"M6.469 8.776L16.512 23h-4.464L2.005 8.776H6.47zm-.004 7.9l2.233 3.164L6.467 23H2l4.465-6.324zM22 2.582V23h-3.659V7.764L22 2.582zM22 1l-9.952 14.095-2.233-3.163L17.533 1H22z\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "Inference API key (starts with `xai-`), created at console.x.ai → API Keys. Used for models, files, batches, voices and Speech.",
+      "sensitive": true,
+      "placeholder": "xai-…",
+      "helpLink": {
+        "label": "Create an API key",
+        "url": "https://console.x.ai"
+      }
+    },
+    {
+      "key": "managementKey",
+      "label": "Management Key (optional)",
+      "description": "A separate key for https://management-api.x.ai, created at console.x.ai → Settings → Management Keys (needs Management Keys read + write). Without it, billing, invoices, spending limit, prepaid credit, collections, team API-key management and the audit log are unavailable.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "xai-…",
+      "helpLink": {
+        "label": "Create a management key",
+        "url": "https://console.x.ai/team/default/settings"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "AI and Machine Learning",
+        "subcategory": "Generative AI"
+      }
+    },
+    "dimensions": ["service"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "credits": {
+    "label": "Prepaid credits",
+    "topUpUrl": "https://console.x.ai/team/default/billing",
+    "requiresElevatedCredential": true
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 4
+  }
+}

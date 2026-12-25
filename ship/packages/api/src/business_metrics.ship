@@ -1,0 +1,414 @@
+import { HttpReply, httpJson } from "std/http"
+import { sqlExec } from "std/sql"
+import { compareText, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { compareLabels } from "std/intl"
+import { finite, floor, parseNumber } from "std/math"
+import { len, replace, substring, toLower, toUpper, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { getDomainRecord } from "./store"
+import { refusedBody } from "./cost_bodies"
+import { readOnly, viewOf } from "./cost_rows"
+import { labelsOf, unitCostReply } from "./unit_costs"
+import { importerSummary } from "./metric_imports"
+import { keepValues, metricBodyProblems, metricNamed, realDay } from "./metric_values"
+import { dayOf, dayPlus } from "./ranges"
+
+// The numbers a business counts itself by, such as customers or orders, the
+// values reported for each day, and the values planned for days to come.
+
+const MOST_METRICS = 200
+const MOST_VALUES = 5000
+const MOST_LISTED = 500
+
+func nullable(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func wire(ctx: RouteContext, orgId: string, row: Json) Json {
+    id := row.text("id")
+    held := findRow(ctx.db, "SELECT CAST(MIN(day) AS TEXT) AS first_day, CAST(MAX(day) AS TEXT) AS last_day, COUNT(DISTINCT day) AS days FROM business_metric_values WHERE metric_id = $1", [jsonValue(id)]).row
+    return Json {
+        id, key: row.text("key"), name: row.text("name"), unit: row.text("unit"), description: row.get("description"), kind: row.text("kind") == "currency" ? "currency" : "count", currency: row.get("currency"),
+        costScope: jsonValue(jsonColumn(row, "cost_scope").list()), savedFilterId: row.get("saved_filter_id"), labelMappings: jsonValue(jsonColumn(row, "label_mappings").list()), thresholds: jsonValue(jsonColumn(row, "thresholds").list()),
+        createdByUserId: row.get("created_by_user_id"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at"),
+        coverage: held.text("first_day") != "" ? Json { firstDay: substring(held.text("first_day"), 0, 10), lastDay: substring(held.text("last_day"), 0, 10), reportedDays: held.num("days") } : jsonValue(null),
+        importer: importerSummary(ctx.db, orgId, id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a metric is
+// ---------------------------------------------------------------------------
+
+struct Meant {
+    metric: Json
+    problem: string
+}
+
+func no(problem: string) Meant { return Meant { metric: Json {}, problem } }
+
+func slug(text: string) string { return toLower(trim(text)) }
+
+func keyedDimension(dimension: string) bool { return dimension == "tag" || dimension == "virtual_tag" }
+
+// A body whose shape is right already.
+func meant(body: Json) Meant {
+    key := slug(body.text("key"))
+    if includes(["importer-sources", "importer-options", "importer-preview", "usage-units", "usage-unit-costs"], key) { return no("\"" + key + "\" is reserved: it is the path of a route beside the metrics, so a metric with that key could never be addressed by it.") }
+    money := body.text("kind") == "currency"
+    currency := toUpper(trim(body.text("currency")))
+    if money && currency == "" { return no("A revenue metric must state its currency.") }
+    if !money && currency != "" { return no("Only a revenue metric carries a currency. A count metric's numbers are a quantity, and labelling them with a currency would make a later reader take them for money.") }
+
+    var mappings: Json[] = []
+    var mapped: string[] = []
+    for m in body.rows("labelMappings") {
+        label := slug(m.text("label"))
+        if includes(mapped, label) { return no("The label \"" + label + "\" is mapped twice. A label's values live in one place on the cost side.") }
+        mapped.push(label)
+        target := m.get("target")
+        if target.text("kind") == "cost_centre" {
+            mappings.push(Json { label, target: Json { kind: "cost_centre" } })
+            continue
+        }
+        dimension := target.text("dimension")
+        tagKey := trim(target.text("tagKey"))
+        if keyedDimension(dimension) && tagKey == "" { return no("The label \"" + label + "\" maps to a " + replace(dimension, "_", " ") + ", which needs a key.") }
+        place := Json { kind: "dimension", dimension }
+        mappings.push(Json { label, target: keyedDimension(dimension) ? place.set("tagKey", jsonValue(tagKey)) : place })
+    }
+
+    var limits: Json[] = []
+    for t in body.rows("thresholds") {
+        if t.text("mode") == "margin" && !money { return no("A margin threshold needs a revenue metric: margin against a count means nothing.") }
+        var limit = Json { mode: t.get("mode"), direction: t.get("direction"), value: t.get("value") }
+        if t.get("scale").present() && t.num("scale") != 1 { limit = limit.set("scale", t.get("scale")) }
+        per := slug(t.text("groupByLabel"))
+        if per != "" { limit = limit.set("groupByLabel", jsonValue(per)) }
+        limits.push(limit.set("windowDays", t.get("windowDays").present() ? t.get("windowDays") : jsonValue(7)))
+    }
+    for limit in limits {
+        per := limit.text("groupByLabel")
+        if per != "" && !includes(mapped, per) { return no("A threshold per \"" + per + "\" needs that label mapped to a cost dimension, so each value's spend can be divided by its own volume.") }
+    }
+    return Meant {
+        problem: "",
+        metric: Json {
+            key, name: trim(body.text("name")), unit: trim(body.text("unit")), description: nullable(trim(body.text("description"))), kind: money ? "currency" : "count", currency: nullable(currency),
+            costScope: jsonValue(body.rows("costScope")), savedFilterId: nullable(trim(body.text("savedFilterId"))), labelMappings: mappings, thresholds: limits
+        }
+    }
+}
+
+func save(ctx: RouteContext, orgId: string, id: string) Outcome {
+    said := meant(ctx.bodyJson)
+    if said.problem != "" { return refused(400, said.problem) }
+    m := said.metric
+    fresh := id == ""
+    metricId := fresh ? uuid() : id
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    args := [
+        jsonValue(metricId), jsonValue(orgId), m.get("key"), m.get("name"), m.get("unit"), m.get("description"), m.get("kind"), m.get("currency"), jsonValue(m.get("costScope").encode()), m.get("savedFilterId"),
+        jsonValue(m.get("labelMappings").encode()), jsonValue(m.get("thresholds").encode()), now
+    ]
+    taken := "A business metric with the key \"" + m.text("key") + "\" already exists. Keys are how workflows and the CLI address a metric, so they must be unambiguous per organization."
+    var refusedWith = refused(200, "")
+    failed := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "business-metrics:" + orgId)
+        live := rowsIn(batch, "SELECT id, key FROM business_metrics WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+        for other in live { if other.text("key") == m.text("key") && other.text("id") != metricId { refusedWith = refused(409, taken) } }
+        if refusedWith.problem != "" { return }
+        if fresh && live.length >= MOST_METRICS {
+            refusedWith = refused(400, "An organization can hold " + MOST_METRICS + " business metrics. Past that, what you have is a data feed rather than a set of denominators.")
+            return
+        }
+        if fresh {
+            args.push(nullable(ctx.principal.userId))
+            changeIn(batch, "INSERT INTO business_metrics (id, organization_id, key, name, unit, description, kind, currency, cost_scope, saved_filter_id, label_mappings, thresholds, created_at, updated_at, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14)", args)
+        } else {
+            changeIn(batch, "UPDATE business_metrics SET key = $3, name = $4, unit = $5, description = $6, kind = $7, currency = $8, cost_scope = $9, saved_filter_id = $10, label_mappings = $11, thresholds = $12, updated_at = $13 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", args)
+        }
+    })
+    if refusedWith.problem != "" { return refusedWith }
+    if alreadyThere(failed) { return refused(409, taken) }
+    return failed != "" ? broken("[business-metrics] save", failed) : done(Json { id: metricId })
+}
+
+func savedReply(ctx: RouteContext, orgId: string, outcome: Outcome, action: string) HttpReply {
+    if outcome.problem != "" { return refusal(outcome) }
+    row := metricNamed(ctx.db, orgId, outcome.value.text("id"))
+    if !row.present() { return jsonError(404, "Not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric." + action, "business_metric", row.text("id"), Json { key: row.get("key"), kind: row.get("kind"), unit: row.get("unit") })
+    return httpJson(200, wire(ctx, orgId, row), Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Values and plans
+// ---------------------------------------------------------------------------
+
+func values(ctx: RouteContext, metric: Json) HttpReply {
+    asked := ctx.req.queryParam("limit")
+    limit := asked != "" ? parseNumber(asked) : 90
+    if !finite(limit) || floor(limit) != limit || limit < 1 || limit > 1000 { return jsonError(400, "limit must be an integer between 1 and 1000") }
+    found := findRows(ctx.db, "SELECT CAST(day AS TEXT) AS day, CAST(value AS DOUBLE PRECISION) AS value, label, labels, source, CAST(updated_at AS TEXT) AS updated_at FROM business_metric_values WHERE metric_id = $1 ORDER BY business_metric_values.day DESC, label LIMIT " + limit, [metric.get("id")])
+    if found.problem != "" { return refusal(broken("[business-metrics] values", found.problem)) }
+    var out: Json[] = []
+    for v in found.rows {
+        labels := labelsOf(v)
+        source := v.text("source")
+        out.push(Json { day: substring(v.text("day"), 0, 10), value: v.num("value"), label: labels.get("label").present() ? labels.get("label") : jsonValue(null), labels, source: source == "workflow" || source == "import" ? source : "api", updatedAt: timeOrNull(v, "updated_at") })
+    }
+    return httpJson(200, Json { values: out }, Json {})
+}
+
+func reportValues(ctx: RouteContext, orgId: string, metric: Json) HttpReply {
+    issues := metricBodyProblems("values", ctx.bodyJson)
+    if issues.length > 0 { return refusedBody("Invalid values", issues) }
+    kept := keepValues(ctx.services, ctx.db, orgId, metric.text("id"), ctx.bodyJson.get("values"), "business-metrics/values", "api", ctx.principal.userId, MOST_VALUES)
+    if kept.problem != "" { return jsonError(400, kept.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.values.write", "business_metric", metric.text("id"), Json { key: metric.get("key"), days: kept.written })
+    return httpJson(200, Json { written: kept.written }, Json {})
+}
+
+// Days to look at, either end of which may be left open.
+struct Days {
+    range: Json
+    clause: string
+    args: Json[]
+    problem: string
+}
+
+func daysAsked(ctx: RouteContext, metric: Json) Days {
+    out := Days { range: Json {}, clause: "metric_id = $1", args: [metric.get("id")], problem: "" }
+    first := ctx.req.queryParam("from")
+    last := ctx.req.queryParam("to")
+    for end in ["from", "to"] {
+        day := end == "from" ? first : last
+        if day == "" { continue }
+        if !realDay(day) {
+            out.problem = end + " must be YYYY-MM-DD"
+            return out
+        }
+        out.args.push(jsonValue(day))
+        out.clause = out.clause + " AND day " + (end == "from" ? ">=" : "<=") + " $" + out.args.length
+        out.range = out.range.set(end, jsonValue(day))
+    }
+    if first != "" && last != "" && first > last { out.problem = "from must not be after to" }
+    return out
+}
+
+func plans(ctx: RouteContext, metric: Json) HttpReply {
+    asked := daysAsked(ctx, metric)
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    found := findRows(ctx.db, "SELECT CAST(day AS TEXT) AS day, value, CAST(updated_at AS TEXT) AS updated_at FROM business_metric_forecast_values WHERE " + asked.clause + " ORDER BY business_metric_forecast_values.day LIMIT 1000", asked.args)
+    if found.problem != "" { return refusal(broken("[business-metrics] plans", found.problem)) }
+    var out: Json[] = []
+    for v in found.rows { out.push(Json { day: substring(v.text("day"), 0, 10), value: v.num("value"), updatedAt: timeOrNull(v, "updated_at") }) }
+    return httpJson(200, Json { values: out }, Json {})
+}
+
+func planProblem(list: Json[]) string {
+    seen := dict<bool>()
+    for v in list {
+        day := v.text("date")
+        if !realDay(day) { return "\"" + day + "\" is not a real day." }
+        if seen.has(day) { return day + " appears twice in one batch." }
+        seen.put(day, true)
+    }
+    return ""
+}
+
+func plan(ctx: RouteContext, orgId: string, metric: Json) HttpReply {
+    issues := metricBodyProblems("forecast", ctx.bodyJson)
+    if issues.length > 0 { return refusedBody("Invalid values", issues) }
+    list := ctx.bodyJson.rows("values")
+    wrong := planProblem(list)
+    if wrong != "" { return jsonError(400, wrong) }
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    // All of a plan or none of it.
+    failed := together(ctx.db, (batch: Batch) => {
+        for v in list {
+            changeIn(
+                batch,
+                "INSERT INTO business_metric_forecast_values (id, organization_id, metric_id, day, value, updated_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7) ON CONFLICT (metric_id, day) DO UPDATE SET value = excluded.value, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at",
+                [jsonValue(uuid()), jsonValue(orgId), metric.get("id"), v.get("date"), v.get("value"), nullable(ctx.principal.userId), now]
+            )
+        }
+    })
+    if failed != "" { return refusal(broken("[business-metrics] plan", failed)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.forecast_values.write", "business_metric", metric.text("id"), Json { key: metric.get("key"), days: list.length })
+    return httpJson(200, Json { written: list.length }, Json {})
+}
+
+func unplan(ctx: RouteContext, orgId: string, metric: Json) HttpReply {
+    asked := daysAsked(ctx, metric)
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    gone := findRows(ctx.db, "DELETE FROM business_metric_forecast_values WHERE " + asked.clause + " RETURNING id", asked.args)
+    if gone.problem != "" { return refusal(broken("[business-metrics] unplan", gone.problem)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.forecast_values.delete", "business_metric", metric.text("id"), Json { key: metric.get("key"), days: gone.rows.length }.merge(asked.range))
+    return httpJson(200, Json { deleted: gone.rows.length }, Json {})
+}
+
+func labelList(ctx: RouteContext, metric: Json) HttpReply {
+    found := findRows(ctx.db, "SELECT DISTINCT label, CAST(labels AS TEXT) AS labels FROM business_metric_values WHERE metric_id = $1 AND label <> ''", [metric.get("id")])
+    if found.problem != "" { return refusal(broken("[business-metrics] labels", found.problem)) }
+    targets := dict<Json>()
+    byKey := dict<Json>()
+    for m in jsonColumn(metric, "label_mappings").list() {
+        targets.put(m.text("label"), m.get("target"))
+        byKey.put(m.text("label"), Json {})
+    }
+    for row in found.rows {
+        labels := labelsOf(row)
+        for key in labels.keys() { byKey.put(key, byKey.getOr(key, Json {}).set(labels.text(key), jsonValue(true))) }
+    }
+    var out: Json[] = []
+    for key in sorted(byKey.keys(), compareText) {
+        all := sorted(byKey.getOr(key, Json {}).keys(), compareText)
+        var shown: string[] = []
+        for value in all { if shown.length < MOST_LISTED { shown.push(value) } }
+        out.push(Json { key, values: shown, truncated: all.length > MOST_LISTED, mapping: targets.getOr(key, jsonValue(null)) })
+    }
+    return httpJson(200, Json { labels: out }, Json {})
+}
+
+struct Unit {
+    name: string
+    usage: number
+    spent: number
+    services: string[]
+}
+
+// The units providers bill in, most money first.
+func usageUnits(ctx: RouteContext, orgId: string) HttpReply {
+    today := dayOf(currentMillis(ctx.services))
+    read := readOnly(viewOf(ctx, orgId), ["service", "usage_unit"], dayPlus(today, -90), today, "", [])
+    if read.problem != "" { return refusal(broken("[business-metrics] usage units", read.problem)) }
+    units := dict<Unit>()
+    var all: Unit[] = []
+    for row in read.rows {
+        name := row.text("usageUnit")
+        if name == "" { continue }
+        if !units.has(name) {
+            all.push(Unit { name, usage: 0, spent: 0, services: [] })
+            units.put(name, all[all.length - 1])
+        }
+        unit := units.getOr(name, all[0])
+        unit.usage = unit.usage + row.num("usageAmount")
+        unit.spent = unit.spent + row.num("amount")
+        if !includes(unit.services, row.text("service")) { unit.services.push(row.text("service")) }
+    }
+    var out: Json[] = []
+    for unit in sorted(all, (a: Unit, b: Unit) => b.spent - a.spent) {
+        var services: string[] = []
+        for s in sorted(unit.services, compareLabels) { if services.length < 5 { services.push(s) } }
+        if unit.usage > 0 && out.length < 200 { out.push(Json { unit: unit.name, usage: unit.usage, services }) }
+    }
+    return httpJson(200, Json { units: out }, Json {})
+}
+
+func unitCosts(ctx: RouteContext, orgId: string, asFile: bool) HttpReply {
+    named := paramOf(ctx, "id")
+    row := metricNamed(ctx.db, orgId, named)
+    if !row.present() { return jsonError(404, "No business metric \"" + named + "\" in this organization.") }
+    return unitCostReply(ctx, viewOf(ctx, orgId), getDomainRecord(ctx.db, "business_metrics", orgId, row.text("id")), asFile)
+}
+
+// For the routes about one metric, by id or by key.
+func about(ctx: RouteContext, work: async (orgId: string, metric: Json) => HttpReply) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    metric := metricNamed(ctx.db, orgId, paramOf(ctx, "id"))
+    return metric.present() ? work(orgId, metric) : jsonError(404, "Not found")
+}
+
+export func businessMetricRoutes() Route[] {
+    base := "/api/org/:orgId/business-metrics"
+    return [
+        Route {
+            method: "GET", pattern: base, auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                found := findRows(ctx.db, "SELECT * FROM business_metrics WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY key", [jsonValue(orgId)])
+                if found.problem != "" { return refusal(broken("[business-metrics] list", found.problem)) }
+                var metrics: Json[] = []
+                for row in found.rows { metrics.push(wire(ctx, orgId, row)) }
+                return httpJson(200, Json { metrics }, Json {})
+            }
+        },
+        Route { method: "POST", pattern: base, auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => savedReply(ctx, paramOf(ctx, "orgId"), save(ctx, paramOf(ctx, "orgId"), ""), "create") },
+        Route { method: "GET", pattern: base + "/usage-units", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => usageUnits(ctx, paramOf(ctx, "orgId")) },
+        Route { method: "POST", pattern: base + "/usage-unit-costs", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => unitCostReply(ctx, viewOf(ctx, paramOf(ctx, "orgId")), Json {}, false) },
+        Route { method: "POST", pattern: base + "/usage-unit-costs/export", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => unitCostReply(ctx, viewOf(ctx, paramOf(ctx, "orgId")), Json {}, true) },
+        Route { method: "GET", pattern: base + "/:id", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => httpJson(200, wire(ctx, orgId, metric), Json {})) },
+        // A metric is changed by its id. Its key may be what changes.
+        Route {
+            method: "PUT", pattern: base + "/:id", auth: "org", permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                said := meant(ctx.bodyJson)
+                if said.problem != "" { return jsonError(400, said.problem) }
+                metric := metricNamed(ctx.db, orgId, id)
+                return metric.present() ? savedReply(ctx, orgId, save(ctx, orgId, metric.text("id")), "update") : jsonError(404, "Not found")
+            }
+        },
+        Route {
+            method: "DELETE", pattern: base + "/:id", auth: "org", permission: "costs:write",
+            handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => {
+                now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+                return match sqlExec(ctx.db, "UPDATE business_metrics SET deleted_at = $2, updated_at = $2 WHERE id = $1 AND deleted_at IS NULL", [metric.get("id"), now]) {
+                    err(e) => refusal(broken("[business-metrics] delete", e.message)),
+                    ok(_) => {
+                        recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.delete", "business_metric", metric.text("id"), Json { key: metric.get("key") })
+                        return httpJson(200, Json { "ok": true }, Json {})
+                    },
+                }
+            })
+        },
+        Route { method: "GET", pattern: base + "/:id/values", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => values(ctx, metric)) },
+        Route { method: "POST", pattern: base + "/:id/values", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => reportValues(ctx, orgId, metric)) },
+        Route { method: "GET", pattern: base + "/:id/forecast-values", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => plans(ctx, metric)) },
+        Route { method: "POST", pattern: base + "/:id/forecast-values", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => plan(ctx, orgId, metric)) },
+        Route { method: "DELETE", pattern: base + "/:id/forecast-values", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => unplan(ctx, orgId, metric)) },
+        Route { method: "GET", pattern: base + "/:id/labels", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => about(ctx, (orgId: string, metric: Json) => labelList(ctx, metric)) },
+        Route { method: "POST", pattern: base + "/:id/unit-costs", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => unitCosts(ctx, paramOf(ctx, "orgId"), false) },
+        Route { method: "POST", pattern: base + "/:id/unit-costs/export", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => unitCosts(ctx, paramOf(ctx, "orgId"), true) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_metric_is_money_or_it_is_not() {
+        base := Json { key: " Active ", name: " Active ", unit: "customer", kind: "count" }
+        assertEq(meant(base).metric.text("key"), "active")
+        assertEq(meant(base.set("currency", jsonValue("USD"))).problem != "", true)
+        assertEq(meant(base.set("kind", jsonValue("currency"))).problem, "A revenue metric must state its currency.")
+        assertEq(meant(base.set("key", jsonValue("usage-units"))).problem != "", true)
+    }
+
+    [test]
+    func a_limit_per_label_needs_the_label_mapped() {
+        limit := Json { mode: "unit_cost", direction: "above", value: 1, scale: 1, groupByLabel: "Customer" }
+        body := Json { key: "a", name: "A", unit: "u", kind: "count", thresholds: [limit] }
+        assertEq(meant(body).problem != "", true)
+        mapped := meant(body.set("labelMappings", jsonValue([Json { label: "customer", target: Json { kind: "dimension", dimension: "service", tagKey: "x" } }])))
+        assertEq(mapped.problem, "")
+        assertEq(mapped.metric.rows("thresholds")[0].encode(), "{\"mode\":\"unit_cost\",\"direction\":\"above\",\"value\":1,\"groupByLabel\":\"customer\",\"windowDays\":7}")
+        assertEq(mapped.metric.rows("labelMappings")[0].get("target").encode(), "{\"kind\":\"dimension\",\"dimension\":\"service\"}")
+    }
+
+    [test]
+    func every_wrong_field_is_named() {
+        issues := metricBodyProblems("values", Json { values: [Json { date: "1", value: 1 }, Json { date: "2026-01-01" }] })
+        assertEq(issues.length, 2)
+        assertEq(issues[0].encode(), "{\"path\":[\"values\",0,\"date\"],\"message\":\"expected YYYY-MM-DD\"}")
+    }
+}

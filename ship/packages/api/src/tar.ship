@@ -1,0 +1,196 @@
+// Reads a tar as it arrives, keeping only the files asked for. The files come
+// from someone else's repository, so every length is checked before it is used.
+
+import { Bytes, concatBytes, noBytes, utf8Decoder } from "std/bytes"
+import { ceil, min, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { indexOf, substring, trim } from "std/str"
+
+const BLOCK = 512
+const LONGEST_META = 65536
+
+export struct Tar {
+    wants: (path: string) => bool
+    found: async (path: string, content: Bytes) => void
+    // "header", "path" (what follows names the next file), "file" or "skip".
+    reading: string
+    kind: string
+    path: string
+    nextPath: string
+    size: number
+    held: Bytes[]
+    have: number
+    need: number
+    ended: bool
+    problem: string
+}
+
+export func readTar(wants: (path: string) => bool, found: async (path: string, content: Bytes) => void) Tar {
+    return Tar { wants, found, reading: "header", kind: "", path: "", nextPath: "", size: 0, held: [], have: 0, need: BLOCK, ended: false, problem: "" }
+}
+
+// As text, whatever the bytes are.
+export func lossy(data: Bytes) string {
+    d := utf8Decoder()
+    return d.decode(data) + d.finish()
+}
+
+func field(block: Bytes, start: number, length: number) string {
+    var end = start
+    for end < start + length && end < block.size() && block.at(end) != 0 { end = end + 1 }
+    return lossy(block.slice(start, end))
+}
+
+// -1 when it cannot be read.
+func sizeOf(block: Bytes) number {
+    var value = 0
+    if block.at(124) >= 128 {
+        for i in [125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135] {
+            value = value * 256 + block.at(i)
+            if value > 9007199254740991 { return -1 }
+        }
+        return value
+    }
+    text := trim(field(block, 124, 12))
+    if !testPattern("^[0-7]*$", "", text) { return -1 }
+    var i = 0
+    for i < text.length {
+        value = value * 8 + parseNumber(text.slice(i, i + 1))
+        i = i + 1
+    }
+    return value
+}
+
+func blank(block: Bytes) bool {
+    var i = 0
+    for i < block.size() {
+        if block.at(i) != 0 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Records are "<length> <key>=<value>\n", the length counting all of it.
+func paxPath(data: Bytes) string {
+    var at = 0
+    var path = ""
+    for at < data.size() {
+        var space = at
+        for space < data.size() && data.at(space) != 32 { space = space + 1 }
+        digits := lossy(data.slice(at, space))
+        length := testPattern("^[0-9]{1,9}$", "", digits) ? parseNumber(digits) : 0
+        if length <= space - at + 1 || at + length > data.size() { break }
+        record := lossy(data.slice(space + 1, at + length - 1))
+        eq := indexOf(record, "=")
+        if eq > 0 && substring(record, 0, eq) == "path" { path = record.slice(eq + 1) }
+        at = at + length
+    }
+    return path
+}
+
+func expect(tar: Tar, reading: string, need: number) void {
+    tar.reading = reading
+    tar.need = need
+    tar.have = 0
+    tar.held = []
+}
+
+func header(tar: Tar, block: Bytes) void {
+    if blank(block) {
+        tar.ended = true
+        return
+    }
+    tar.size = sizeOf(block)
+    if tar.size < 0 {
+        tar.problem = "A file's size is not readable"
+        return
+    }
+    padded := ceil(tar.size / BLOCK) * BLOCK
+    kind := block.at(156)
+    // "x" and "L": a path too long for the header.
+    if kind == 120 || kind == 76 {
+        if tar.size > LONGEST_META {
+            tar.problem = "A path in the archive is too long"
+            return
+        }
+        tar.kind = kind == 120 ? "x" : "L"
+        return expect(tar, "path", padded)
+    }
+    name := field(block, 0, 100)
+    prefix := field(block, 257, 5) == "ustar" ? field(block, 345, 155) : ""
+    tar.path = tar.nextPath != "" ? tar.nextPath : (prefix != "" ? prefix + "/" + name : name)
+    tar.nextPath = ""
+    plain := kind == 48 || kind == 0
+    wants := tar.wants
+    expect(tar, plain && wants(tar.path) ? "file" : "skip", padded)
+}
+
+func whole(tar: Tar) void {
+    data := tar.held.length > 0 ? concatBytes(tar.held) : noBytes()
+    if tar.reading == "header" { return header(tar, data) }
+    if tar.reading == "path" {
+        named := tar.size == 0 ? "" : (tar.kind == "x" ? paxPath(data.slice(0, tar.size)) : field(data, 0, tar.size))
+        if named != "" { tar.nextPath = named }
+    }
+    if tar.reading == "file" {
+        found := tar.found
+        found(tar.path, tar.size == 0 ? concatBytes([]) : data.slice(0, tar.size))
+    }
+    expect(tar, "header", BLOCK)
+}
+
+// The next part, already unpacked. False once nothing more is wanted.
+export func feedTar(tar: Tar, part: Bytes) bool {
+    var at = 0
+    for !tar.ended && tar.problem == "" {
+        if tar.have == tar.need {
+            whole(tar)
+            continue
+        }
+        if at >= part.size() { return true }
+        take := min(tar.need - tar.have, part.size() - at)
+        if tar.reading != "skip" { tar.held.push(part.slice(at, at + take)) }
+        tar.have = tar.have + take
+        at = at + take
+    }
+    return false
+}
+
+// Why the archive could not be read to its end, or "".
+export func endTar(tar: Tar) string {
+    if tar.problem != "" { return tar.problem }
+    if tar.ended || tar.reading == "header" { return "" }
+    if tar.reading == "path" { return "The archive ended inside a header" }
+    return tar.reading == "file" ? "The archive ended inside a file" : "The archive ended early"
+}
+
+[cfg(test)]
+mod tests {
+    import { gunzip, tarGzip } from "std/archive"
+    import { utf8 } from "std/bytes"
+    import { padStart } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    func reads(data: Bytes, step: number) string {
+        var seen = ""
+        tar := readTar((path: string) => path != "skip.me", (path: string, content: Bytes) => { seen = seen + path + "=" + content.text() + ";" })
+        var at = 0
+        for at < data.size() && feedTar(tar, data.slice(at, min(at + step, data.size()))) { at = at + step }
+        return seen + endTar(tar)
+    }
+
+    [test]
+    func files_come_out_whatever_size_the_parts_are() {
+        pack := tarGzip(1000000)
+        long := "deep/" + padStart("", 180, "d") + "/é.txt"
+        assert(pack.add("a.txt", utf8("one"), 420))
+        assert(pack.add("skip.me", utf8(padStart("", 3000, "x")), 420))
+        assert(pack.add("empty", utf8(""), 420))
+        assert(pack.add(long, utf8(padStart("", 513, "y")), 420))
+        data := gunzip(pack.finish(), 1000000)
+        wanted := "a.txt=one;empty=;" + long + "=" + padStart("", 513, "y") + ";"
+        for step in [1, 7, 512, 100000] { assertEq(reads(data, step), wanted) }
+        assertEq(reads(data.slice(0, 514), 100), "The archive ended inside a file")
+        assertEq(reads(utf8(padStart("", 512, "z")), 512), "A file's size is not readable")
+    }
+}

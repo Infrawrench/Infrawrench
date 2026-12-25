@@ -1,9 +1,14 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDesktopCostApi } from "../cost-api";
 import { createDesktopCostsClient } from "../costs-client";
 import { createDesktopCostReportsClient } from "../cost-reports-client";
+
+vi.mock("gt-react", async (original) => ({
+  ...(await original<typeof import("gt-react")>()),
+  t: (message: string) => message,
+}));
 
 /**
  * The optional `CostApi` members the shared cost components gate their pickers
@@ -26,6 +31,17 @@ const PICKER_LOADERS = [
 ] as const;
 
 describe("desktop cost clients", () => {
+  it.each([
+    "listBillingRules",
+    "getTagCompliance",
+    "getUntaggedSpend",
+    "getShowback",
+    "getAlertEmailOptions",
+  ] as const)("rejects %s as a promise so the local view can show its fallback", async (method) => {
+    const client = createDesktopCostsClient();
+    await expect(client[method]!()).rejects.toThrow(/Costs require cloud mode/);
+  });
+
   it.each(PICKER_LOADERS)("the dashboard's cost API wires %s", (method) => {
     expect(typeof (createDesktopCostApi() as unknown as Record<string, unknown>)[method]).toBe(
       "function",

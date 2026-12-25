@@ -1,0 +1,222 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { systemLocale } from "std/intl"
+import { round, floor, min, max, atan2, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { chartLayout } from "../charts/layout"
+
+func fieldNum(record: string, key: string) number {
+    return parseNumber(jsonField(record,key))
+}
+
+func hoveredPoint(plot: string, points: string[], x: number, y: number) number {
+    px := x * fieldNum(plot,"width")
+    py := y * fieldNum(plot,"height")
+    if jsonField(plot,"type") == "pie" {
+        dx := px - fieldNum(plot,"cx")
+        dy := fieldNum(plot,"cy") - py
+        d := dx * dx + dy * dy
+        outer := fieldNum(plot,"outer")
+        inner := fieldNum(plot,"inner")
+        if d < inner * inner || d > outer * outer { return -1 }
+        value := atan2(dy,dx) * 180 / 3.141592653589793
+        angle := value < 0 ? value + 360 : value
+        var i = 0
+        for point in points {
+            if angle >= fieldNum(point,"start") && angle <= fieldNum(point,"end") { return i }
+            i = i + 1
+        }
+        return -1
+    }
+    left := fieldNum(plot,"left")
+    if px < left || px > fieldNum(plot,"right") || py < fieldNum(plot,"top") || py > fieldNum(plot,"bottom") { return -1 }
+    offset := (px - left) / max(0.01,fieldNum(plot,"dx"))
+    return max(0,min(points.length - 1,jsonField(plot,"bar") == "true" ? floor(offset) : round(offset)))
+}
+
+func TablePlot(plot: string) {
+    rows := jsonSubArray(plot,"rows")
+    return (
+        <div role="table" class="flex flex-col size-full px-2 pb-2 text-xs">
+            <div role="row" class="flex w-full shrink-0 text-on-surface-faint font-medium border-b border-border">
+                {jsonSubArray(plot,"head").map((cell) => (
+                    <span role="columnheader" class="px-2 py-1.5 truncate" percentWidth={fieldNum(cell,"width")}>{jsonField(cell,"text")}</span>
+                ))}
+            </div>
+            <div class="flex flex-col flex-1 min-h-0 overflow-y-auto text-on-surface-secondary">
+                {rows.map((row) => (
+                    <div role="row" class="flex w-full border-b border-border/50">
+                        {jsonSubArray(row,"cells").map((cell) => (
+                            <span role="cell" class="px-2 py-1 whitespace-normal" percentWidth={fieldNum(cell,"width")}>{jsonField(cell,"text")}</span>
+                        ))}
+                    </div>
+                ))}
+                {rows.length == 0 ? (<span class="text-sm text-on-surface-faint text-center py-6">No rows</span>) : null}
+            </div>
+        </div>
+    )
+}
+
+func chartPick(plot: string, point: string, x: number, y: number) number {
+    pick := fieldNum(point,"pick")
+    if jsonField(plot,"bar") != "true" { return pick }
+    px := x * fieldNum(plot,"width")
+    py := y * fieldNum(plot,"height")
+    for hit in jsonSubArray(point,"hits") {
+        if px >= fieldNum(hit,"left") && px <= fieldNum(hit,"right") && py >= fieldNum(hit,"top") && py <= fieldNum(hit,"bottom") {
+            return fieldNum(hit,"pick")
+        }
+    }
+    return 0
+}
+
+func Diagram(plot: string, title: string, action: (kind: string, index: number) => void) {
+    var picked = 0
+    var active = -1
+    points := jsonSubArray(plot,"points")
+    legend := jsonSubArray(plot,"legend")
+    chart := jsonField(plot,"type")
+    pie := chart == "pie"
+    bar := jsonField(plot,"bar") == "true"
+    size := fieldNum(plot,"width")
+    selected := active >= 0 && active < points.length ? points[active] : ""
+    tick := fieldNum(selected,"x")
+    tipWidth := min(178,size - 8)
+    return (
+        <div class="size-full relative" tabIndex={0} role="img" ariaLabel={title + " " + chart + " chart"}
+            onHover={(inside: bool) => { if !inside { active = -1; picked = 0 } }}
+            onHoverPos={(x: number, y: number) => {
+                if points.length > 0 {
+                    hit := hoveredPoint(plot,points,x,y)
+                    active = hit
+                    picked = hit >= 0 && hit < points.length ? chartPick(plot,points[hit],x,y) : 0
+                }
+            }}
+            onClick={() => {
+                if picked > 0 { action("drill",picked) } else if active >= 0 && jsonField(plot,"annotate") == "true" { action("date",active) }
+            }}
+            onBlur={() => { active = -1 }}
+            onKeyDown={(key: string) => {
+                if points.length > 0 {
+                    if key == "home" { active = 0 }
+                    if key == "end" { active = points.length - 1 }
+                    if key == "left" { active = active < 0 ? points.length - 1 : max(0,active - 1) }
+                    if key == "right" { active = min(points.length - 1,active + 1) }
+                    if key == "escape" { active = -1 }
+                    if (key == "enter" || key == "space") && selected != "" {
+                        pick := fieldNum(selected,"pick")
+                        if pick > 0 { action("drill",pick) } else if jsonField(plot,"annotate") == "true" { action("date",active) }
+                    }
+                }
+            }}>
+            <icon svg={jsonField(plot,"svg")} class="size-full" />
+            {jsonField(plot,"center") != "" ? (
+                <div class="absolute inset-x-0 flex justify-center" pixelTop={fieldNum(plot,"cy") - 10}>
+                    <span class="text-sm font-semibold text-on-surface-secondary">{jsonField(plot,"center")}</span>
+                </div>
+            ) : null}
+            {jsonSubArray(plot,"markers").map((m) => (
+                <div class="absolute top-0 rounded-full flex size-4 items-center justify-center bg-surface-sunken text-[9px] text-on-surface-secondary" title={jsonField(m,"label")} pixelLeft={fieldNum(m,"x") - 8}>{jsonField(m,"index")}</div>
+            ))}
+            {jsonSubArray(plot,"labels").map((label) => (
+                <div class="absolute left-0 flex justify-end" pixelTop={fieldNum(label,"y") - 7} pixelWidth={fieldNum(plot,"left") - 8}>
+                    <span class="text-[11px] text-on-surface-tertiary">{jsonField(label,"text")}</span>
+                </div>
+            ))}
+            {jsonSubArray(plot,"rightLabels").map((label) => (
+                <div class="absolute flex" pixelTop={fieldNum(label,"y") - 7} pixelLeft={fieldNum(plot,"right") + 8}>
+                    <span class="text-[11px] text-on-surface-tertiary">{jsonField(label,"text")}</span>
+                </div>
+            ))}
+            {jsonSubArray(plot,"axis").map((label) => (
+                <div class="absolute flex justify-center" pixelTop={fieldNum(plot,"bottom") + 6}
+                    pixelLeft={fieldNum(label,"x") - fieldNum(label,"width") / 2} pixelWidth={fieldNum(label,"width")}>
+                    <span class="text-[11px] text-on-surface-tertiary truncate">{jsonField(label,"text")}</span>
+                </div>
+            ))}
+            {legend.length > 0 ? (
+                <div class="absolute bottom-0 left-0 right-0 flex justify-center items-center gap-2.5">
+                    {legend.map((series) => (
+                        <div class={fieldNum(series,"pick") > 0 ? "flex items-center gap-1 min-w-0 cursor-pointer" : "flex items-center gap-1 min-w-0"}
+                            onClick={() => { if fieldNum(series,"pick") > 0 { action("drill",fieldNum(series,"pick")) } }}>
+                            {chart == "line" ? (
+                                <div class="relative flex items-center justify-center w-3.5 h-2.5">
+                                    <div class="w-full h-0.5" backgroundColor={jsonField(series,"color")} />
+                                    <div class="absolute size-1.5 rounded-full border-2 bg-surface-raised" borderColor={jsonField(series,"color")} />
+                                </div>
+                            ) : (<div class="w-3.5 h-2.5" backgroundColor={jsonField(series,"color")} />)}
+                            <span class="text-[11px] text-on-surface-tertiary truncate">{jsonField(series,"label")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            {selected != "" && jsonSubArray(selected,"values").length > 0 ? (
+                <div class="absolute inset-0">
+                    {!pie ? (
+                        <div class={bar ? "absolute top-1 bg-white/10" : "absolute top-1 bg-on-surface-muted"} pixelLeft={tick - (bar ? fieldNum(plot,"dx") / 2 : 0)}
+                            pixelHeight={fieldNum(plot,"bottom") - 4} pixelWidth={bar ? fieldNum(plot,"dx") : 1} />
+                    ) : null}
+                    <div class="absolute top-5 flex flex-col rounded-lg bg-surface-inset border border-border-strong p-2 gap-1.5 text-xs shadow-lg"
+                        role="status" pixelLeft={max(0,min(size - tipWidth,tick > size - tipWidth - 12 ? tick - tipWidth - 12 : tick + 12))} pixelWidth={tipWidth}>
+                        {!pie ? (<span class="text-on-surface whitespace-normal">{jsonField(selected,"text") + (jsonField(selected,"note") == "" ? "" : " · " + jsonField(selected,"note"))}</span>) : null}
+                        {jsonSubArray(selected,"values").map((series) => (
+                            <div class="flex items-center gap-1.5">
+                                <div class="size-2 rounded-full shrink-0" backgroundColor={jsonField(series,"color")} />
+                                <span class="text-on-surface whitespace-normal">{jsonField(series,"label") + " : " + jsonField(series,"value")}</span>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func GraphPlot(result: string, title: string) {
+    return <InteractivePlot result={result} title={title} action={(kind: string, index: number) => {}} />
+}
+
+export func InteractivePlot(result: string, title: string, action: (kind: string, index: number) => void) {
+    var plot = ""
+    var context = ""
+    var width = 0
+    var height = 0
+    var generation = 0
+    key := "" + width + "/" + height + "/" + result
+    if context != key && width > 0 && height > 0 && result != "" {
+        if plot != "" && (result == "" || jsonField(result,"type") != jsonField(plot,"type")) { plot = "" }
+        context = key
+        generation = generation + 1
+        current := generation
+        data := result
+        w := width
+        h := height
+        spawn (() => {
+            sleep(60)
+            if generation != current { return }
+            layout := chartLayout(data,w,h,systemLocale())
+            if generation == current { plot = layout }
+        })()
+    }
+    kind := jsonField(plot,"type")
+    caption := jsonField(plot,"caption")
+    issue := jsonField(plot,"error")
+    return (
+        <div class="relative flex-1 flex flex-col min-h-0 w-full" onResize={(w: number, h: number) => {
+            if w > 0 && width != round(w) { width = round(w) }
+            if h > 0 && height != round(h) { height = round(h) }
+        }}>
+            <div class="absolute inset-0 flex flex-col">
+                {issue != "" ? (
+                    <span role="alert" class="m-auto text-sm text-danger">{issue}</span>
+                ) : kind == "table" ? (<TablePlot plot={plot} />) : kind == "stat" ? (
+                    <div class="flex-1 flex flex-col items-center justify-center gap-1 py-4">
+                        <span class="text-3xl font-semibold text-on-surface">{jsonField(plot,"value")}</span>
+                        {caption != "" ? (<span class="text-xs text-on-surface-faint">{caption}</span>) : null}
+                    </div>
+                ) : jsonField(plot,"svg") != "" ? (<Diagram plot={plot} title={title} action={action} />) : (
+                    <div class="flex-1 flex justify-center items-center text-sm text-on-surface-faint">{plot == "" ? "Running graph…" : "No data"}</div>
+                )}
+            </div>
+        </div>
+    )
+}

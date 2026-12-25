@@ -1,0 +1,164 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, substring, len } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string { return "https://status.qdrant.io" }
+
+export func scopeFor(name: string) Json {
+    n := trim(name)
+    regMatches := findMatches("^(AWS|GCP|Azure)\\s+([a-z0-9-]+)$", "i", n).list()
+    if regMatches.length > 0 && regMatches[0].list().length >= 3 {
+        return Json {
+            regions: [regMatches[0].list()[2].asText()],
+            services: ["Database Clusters"],
+            resourceTypes: ["cluster", "backup", "collection"],
+            providerWide: false
+        }
+    }
+    if testPattern("hybrid", "i", n) {
+        return Json {
+            regions: [],
+            services: [n],
+            resourceTypes: ["hybrid-environment"],
+            providerWide: false
+        }
+    }
+    if testPattern("website|documentation", "i", n) {
+        return Json {
+            regions: [],
+            services: [],
+            resourceTypes: [],
+            providerWide: false
+        }
+    }
+    return Json {
+        regions: [],
+        services: [n],
+        resourceTypes: [],
+        providerWide: true
+    }
+}
+
+func impactOf(reportType: string, state: string) string {
+    if reportType == "maintenance" || state == "maintenance" { return "maintenance" }
+    if state == "downtime" { return "major" }
+    return "minor"
+}
+
+func stateOf(state: string) string {
+    if state == "resolved" { return "resolved" }
+    return "investigating"
+}
+
+func uniqueStrings(items: string[]) string[] {
+    var out: string[] = []
+    for item in items {
+        if item != "" && !includes(out, item) { out.push(item) }
+    }
+    return out
+}
+
+export func parseQdrantStatusFeed(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("included").kind() != "array" {
+        return Json { ok: false, incidents: [], error: "Qdrant status feed: no `included` array" }
+    }
+    included := doc.rows("included")
+    resources := dict<string>()
+    updates := dict<Json>()
+    for row in included {
+        rowType := row.text("type")
+        rowId := row.text("id")
+        attrs := row.get("attributes")
+        if rowType == "status_page_resource" {
+            resources.put(rowId, attrs.text("public_name"))
+        } else if rowType == "status_update" {
+            updates.put(rowId, Json {
+                message: attrs.text("message"),
+                at: attrs.text("published_at")
+            })
+        }
+    }
+
+    var out: Json[] = []
+    for row in included {
+        if row.text("type") != "status_report" { continue }
+        rowId := row.text("id")
+        attrs := row.get("attributes")
+        aggregate := attrs.text("aggregate_state")
+        reportType := attrs.text("report_type")
+        affected := attrs.rows("affected_resources")
+
+        var regions: string[] = []
+        var services: string[] = []
+        var resourceTypes: string[] = []
+        var providerWide = false
+        for r in affected {
+            rId := r.text("status_page_resource_id")
+            rName := resources.getOr(rId, "")
+            if rName == "" { continue }
+            sc := scopeFor(rName)
+            for reg in sc.rows("regions") { regions.push(reg.asText()) }
+            for svc in sc.rows("services") { services.push(svc.asText()) }
+            for rt in sc.rows("resourceTypes") { resourceTypes.push(rt.asText()) }
+            if sc.flag("providerWide") { providerWide = true }
+        }
+        if affected.length == 0 { providerWide = true }
+
+        rels := row.get("relationships")
+        suRel := rels.kind() == "object" ? rels.get("status_updates") : jsonValue(null)
+        suData := suRel.kind() == "object" ? suRel.rows("data") : []
+        var ups: Json[] = []
+        for d in suData {
+            dId := d.text("id")
+            if updates.has(dId) {
+                ups.push(updates.getOr(dId, Json {}))
+            }
+        }
+        orderedUps := sorted(ups, (x: Json, y: Json) => compareText(x.text("at"), y.text("at")))
+        hasLast := orderedUps.length > 0
+        lastUp := hasLast ? orderedUps[orderedUps.length - 1] : Json {}
+
+        var startedAt = attrs.text("starts_at")
+        if startedAt == "" && hasLast { startedAt = lastUp.text("at") }
+        if startedAt == "" { startedAt = "1970-01-01T00:00:00.000Z" }
+        endsAt := attrs.text("ends_at")
+        state := stateOf(aggregate)
+        title := attrs.text("title") != "" ? attrs.text("title") : "Qdrant Cloud incident"
+        urlSeg := reportType == "maintenance" ? "maintenance" : "incident"
+
+        var inc = Json {
+            externalId: rowId,
+            title,
+            state,
+            impact: impactOf(reportType, aggregate),
+            url: statusPageUrl() + "/" + urlSeg + "/" + rowId,
+            startedAt,
+            regions: uniqueStrings(regions),
+            services: uniqueStrings(services)
+        }
+        if state == "resolved" && endsAt != "" {
+            inc = inc.set("resolvedAt", jsonValue(endsAt))
+        }
+        if hasLast && lastUp.text("at") != "" {
+            inc = inc.set("lastUpdateAt", jsonValue(lastUp.text("at")))
+        }
+        if hasLast && lastUp.text("message") != "" {
+            cleaned := stripStatusHtml(lastUp.text("message"))
+            trimmedMsg := len(cleaned) > 2000 ? substring(cleaned, 0, 2000) : cleaned
+            inc = inc.set("lastUpdateText", jsonValue(trimmedMsg))
+        }
+        uniqTypes := uniqueStrings(resourceTypes)
+        if uniqTypes.length > 0 {
+            inc = inc.set("resourceTypes", jsonValue(uniqTypes))
+        }
+        if providerWide {
+            inc = inc.set("providerWide", jsonValue(true))
+        }
+        out.push(inc)
+    }
+
+    return Json { ok: true, incidents: out, error: "" }
+}

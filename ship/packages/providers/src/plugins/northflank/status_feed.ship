@@ -1,0 +1,164 @@
+import {
+    trim, split, len, substring, indexOf, lastIndexOf, startsWith, replace, toLower
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+import { tService, tJob, tAddon, tDomain, tSubdomain } from "./types"
+
+const MAX_RESOLVED_AGE_MS = 3 * 24 * 60 * 60 * 1000
+
+func componentTypes(key: string) string[] {
+    if key == "builds" { return [tService(), tJob()] }
+    if key == "services" { return [tService()] }
+    if key == "jobs" { return [tJob()] }
+    if key == "addons" { return [tAddon()] }
+    if key == "certificates" { return [tDomain(), tSubdomain()] }
+    if key == "logs and metrics" { return [tService(), tJob(), tAddon()] }
+    return []
+}
+
+func isProviderWideComponent(key: string) bool {
+    return includes(["northflank api", "northflank app", "networking", "northflank platform"], key)
+}
+
+func isIgnoredComponent(key: string) bool {
+    return includes(["marketing site", "documentation"], key)
+}
+
+func stateOf(word: string) string {
+    w := toLower(word)
+    if startsWith(w, "resolved") || startsWith(w, "completed") { return "resolved" }
+    if startsWith(w, "monitoring") { return "monitoring" }
+    if startsWith(w, "identified") { return "identified" }
+    return "investigating"
+}
+
+func parseMarkerDate(raw: string, startMs: number) number {
+    startIso := isoFromMillis(startMs)
+    if len(startIso) < 4 { return startMs }
+    year := parseNumber(substring(startIso, 0, 4))
+    if !finite(year) { return startMs }
+    first := isoMillis(replace(raw, ",", " " + year) + " UTC")
+    if !finite(first) { return startMs }
+    if first < startMs - 24 * 60 * 60 * 1000 {
+        nextYear := isoMillis(replace(raw, ",", " " + (year + 1)) + " UTC")
+        if finite(nextYear) { return nextYear }
+    }
+    return first
+}
+
+func extractAffectedComponents(text: string) string[] {
+    lblMatches := findMatches("Affected Components:", "i", text).list()
+    if lblMatches.length == 0 { return [] }
+    lbl := lblMatches[0].list()[0].asText()
+    idx := indexOf(text, lbl)
+    if idx < 0 { return [] }
+    rest := substring(text, idx + len(lbl), len(text))
+
+    var cut = len(rest)
+    dateMatches := findMatches("\\s+[A-Z][a-z]{2} \\d{1,2}, \\d{2}:\\d{2}", "", rest).list()
+    if dateMatches.length > 0 && dateMatches[0].list().length > 0 {
+        pos := indexOf(rest, dateMatches[0].list()[0].asText())
+        if pos >= 0 && pos < cut { cut = pos }
+    }
+    typeMatches := findMatches("\\s+Type:", "i", rest).list()
+    if typeMatches.length > 0 && typeMatches[0].list().length > 0 {
+        pos := indexOf(rest, typeMatches[0].list()[0].asText())
+        if pos >= 0 && pos < cut { cut = pos }
+    }
+
+    rawList := trim(substring(rest, 0, cut))
+    if rawList == "" { return [] }
+    var out: string[] = []
+    for part in split(rawList, ",") {
+        c := trim(part)
+        if c != "" { out.push(c) }
+    }
+    return out
+}
+
+export func parseStatusFeedAt(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, error: "Northflank status feed: not an RSS document" }
+    }
+    markerPattern := "([A-Z][a-z]{2} \\d{1,2}, \\d{2}:\\d{2}:\\d{2}) GMT\\+0 - (Investigating|Identified|Monitoring|Resolved|Update|Updated|Scheduled|In progress|Inprogress|Verifying|Completed|Notstartedyet|Not started yet)\\b[^-]*- "
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        text := item.text("description")
+        isMaintenance := testPattern("Type:\\s*Maintenance", "i", text)
+        markers := findMatches(markerPattern, "", text).list()
+        hasLast := markers.length > 0
+        lastParts := hasLast ? markers[markers.length - 1].list() : []
+        lastFull := hasLast && lastParts.length > 0 ? lastParts[0].asText() : ""
+        lastDateRaw := hasLast && lastParts.length > 1 ? lastParts[1].asText() : ""
+        lastStateRaw := hasLast && lastParts.length > 2 ? lastParts[2].asText() : ""
+
+        var lastText = ""
+        if hasLast && lastFull != "" {
+            pos := lastIndexOf(text, lastFull)
+            if pos >= 0 {
+                lastText = trim(substring(text, pos + len(lastFull), len(text)))
+            }
+        }
+
+        state := hasLast ? stateOf(lastStateRaw) : "investigating"
+        pubRaw := item.text("publishedAt")
+        if pubRaw == "" { continue }
+        startedMs := isoMillis(pubRaw)
+        if !finite(startedMs) { continue }
+        lastUpdateMs := hasLast && lastDateRaw != "" ? parseMarkerDate(lastDateRaw, startedMs) : startedMs
+        if state == "resolved" && nowMs - lastUpdateMs > MAX_RESOLVED_AGE_MS { continue }
+        if isMaintenance && testPattern("Scheduled|Not ?started", "i", lastStateRaw) {
+            if startedMs > nowMs { continue }
+        }
+
+        components := extractAffectedComponents(text)
+        var services: string[] = []
+        var resourceTypes: string[] = []
+        var providerWide = components.length == 0
+        for c in components {
+            key := toLower(c)
+            if isIgnoredComponent(key) { continue }
+            services.push(c)
+            if isProviderWideComponent(key) { providerWide = true }
+            mappedTypes := componentTypes(key)
+            for rtId in mappedTypes {
+                if !includes(resourceTypes, rtId) { resourceTypes.push(rtId) }
+            }
+            if mappedTypes.length == 0 && !isProviderWideComponent(key) {
+                providerWide = true
+            }
+        }
+        if components.length > 0 && services.length == 0 { continue }
+
+        impact := isMaintenance ? "maintenance" : (providerWide ? "major" : "minor")
+        startedIso := isoFromMillis(startedMs)
+        lastUpdateIso := isoFromMillis(lastUpdateMs)
+
+        var incident = Json {
+            externalId: item.text("guid"),
+            title: item.text("title"),
+            state,
+            impact,
+            startedAt: startedIso,
+            lastUpdateAt: lastUpdateIso,
+            regions: [],
+            services,
+            resourceTypes,
+            providerWide
+        }
+        if item.text("link") != "" { incident = incident.set("url", jsonValue(item.text("link"))) }
+        if state == "resolved" { incident = incident.set("resolvedAt", jsonValue(lastUpdateIso)) }
+        if lastText != "" { incident = incident.set("lastUpdateText", jsonValue(lastText)) }
+        out.push(incident)
+    }
+    return Json { ok: true, incidents: out }
+}
+
+export func parseStatusFeed(body: string) Json {
+    return parseStatusFeedAt(body, now())
+}

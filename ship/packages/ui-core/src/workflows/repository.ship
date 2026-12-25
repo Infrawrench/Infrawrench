@@ -1,0 +1,404 @@
+import { Workflow, WorkflowMetric } from "@infrawrench/ship-storage/schema/workflows"
+import { readJson, jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { session } from "std/session"
+import { sql, readRows, writeRows } from "std/sqlite"
+import { encodeUrlComponent } from "std/url"
+import { httpPostWithTimeout } from "std/http"
+import { trim } from "std/str"
+import { uuid } from "std/crypto"
+import { now } from "std/time"
+import { launchWorkflow } from "@infrawrench/ship-providers/workflows/run"
+import { manageSecrets } from "@infrawrench/ship-storage/workflow"
+import { localAccountDbPath } from "../accounts"
+import { isPinnedWorkflow } from "../desktop/dashboard"
+import { cloudBaseUrl, infrawrenchDbPath } from "../index"
+import { WorkflowRow } from "../models"
+import { settingsApiDelete, settingsApiPost, settingsApiPut } from "../settings-api"
+import { claimScheduledRun, saveWorkflow } from "./settings"
+
+func saveWorkflowLocal(id: string, draft: string) string {
+    result := saveWorkflow(infrawrenchDbPath(),id,draft,now())
+    return result == "ok" ? result : "Save failed. " + result
+}
+
+export func tickWorkflowSchedule() bool {
+    request := claimScheduledRun(infrawrenchDbPath(),now())
+    if request.text("id") == "" { return false }
+    var ran = false
+    failure := launchWorkflow(request.set("accountsPath",localAccountDbPath()),session((line: string) => {
+        if readJson(line).text("status") != "" { ran = true }
+        return true
+    },() => ""))
+    return ran && failure == ""
+}
+
+func deleteWorkflowLocal(workflowId: string) string {
+    remove := sql`UPDATE ${Workflow} SET deleted_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ${workflowId} AND deleted_at IS NULL`
+    result := writeRows(infrawrenchDbPath(), remove)
+    return result.num("changes") == 1 ? "ok" : "Workflow not found."
+}
+
+export func runPinnedWorkflow(org: string, token: string, dashboardId: string, id: string) string {
+    if id == "" || dashboardId == "" { return "Invalid workflow pin." }
+    var status = ""
+    if org == "" {
+        path := infrawrenchDbPath()
+        if !isPinnedWorkflow(path,dashboardId,id) { return "Workflow pin not found." }
+        problem := launchWorkflow(Json { path, id, accountsPath: localAccountDbPath() },session((line: string) => {
+            outcome := readJson(line).text("status")
+            if outcome != "" { status = outcome }
+            return true
+        },() => ""))
+        if problem != "" { return "Could not start this workflow." }
+    } else {
+        result := runCloudWorkflow(org,token,id)
+        status = jsonField(jsonField(result,"result"),"status")
+    }
+    if status == "success" { return "ok" }
+    if status == "failure" { return "Workflow failed. Open the workflow for run history." }
+    return "Could not confirm the workflow outcome. Check run history before retrying."
+}
+
+export func cloudWorkflowRows(raw: string) WorkflowRow[] {
+    var rows: WorkflowRow[] = []
+    for item in jsonArrayItems(raw) {
+        rows.push(WorkflowRow {
+            id: jsonField(item,"id"),
+            name: jsonField(item,"name"),
+            description: jsonField(item,"description"),
+            source: jsonField(item,"source"),
+            enabled: jsonField(item,"enabled") == "true",
+            lastRunAt: jsonField(item,"lastRunAt"),
+            triggerKind: jsonField(jsonField(item,"trigger"),"kind"),
+            hasWebhookSecret: jsonField(item,"hasWebhookSecret") == "true",
+            trigger: jsonField(item,"trigger"),
+            metricDefs: jsonField(item,"metricDefs"),
+            nextRunAt: jsonField(item,"nextRunAt"),
+            metrics: "",
+        })
+    }
+    return rows
+}
+
+export func localSecretRequest(workflow: string, action: string, id: string, name: string, value: string) string {
+    return manageSecrets(infrawrenchDbPath(),workflow,action,id,name,value)
+}
+
+export func assignedSecretNames(items: string[], ids: string) string {
+    var names = "["
+    for item in items {
+        for id in jsonArrayItems(ids) {
+            if id == jsonQuote(jsonField(item,"id")) {
+                if names != "[" { names = names + "," }
+                names = names + jsonQuote(jsonField(item,"name"))
+            }
+        }
+    }
+    return names + "]"
+}
+
+// Never return a server error body to the editor. It may echo a request.
+export func writeWorkflowSecret(org: string, token: string, action: string, id: string, name: string, value: string) string {
+    path := "/workflow-secrets"
+    if action == "delete" && id != "" {
+        deleted := settingsApiDelete(org,token,path + "/" + encodeUrlComponent(id))
+        return jsonField(deleted,"ok") == "true" ? id : ""
+    }
+    if value == "" { return "" }
+    var target = id
+    if action == "create" {
+        created := settingsApiPost(org,token,path,"{\"name\":" + jsonQuote(name) + "}")
+        target = jsonField(created,"id")
+    } else if action != "rotate" { return "" }
+    if target == "" || target == "." || target == ".." { return "" }
+    result := settingsApiPut(org,token,path + "/" + encodeUrlComponent(target) + "/value","{\"value\":" + jsonQuote(value) + "}")
+    if jsonField(result,"id") == target && jsonField(result,"hasValue") == "true" { return target }
+    return ""
+}
+
+func workflowPayload(name: string, source: string, enabled: bool, trigger: string, metrics: string, assignments: string, signing: string) string {
+    // Empty means unchanged. Only an explicit removal encodes JSON null.
+    webhook := signing == "" ? "" : ",\"webhookSecret\":" + signing
+    secrets := assignments == "" ? "" : ",\"secretIds\":" + assignments
+    schedule := trigger == "" ? "" : ",\"trigger\":" + trigger
+    return "{\"name\":" + jsonQuote(trim(name)) + ",\"source\":" + jsonQuote(source) + ",\"enabled\":" + (enabled ? "true" : "false") + webhook + secrets + schedule + ",\"metrics\":" + metrics + "}"
+}
+
+// Run saves only the source. Enabling a schedule requires an explicit Save.
+export func changeWorkflow(oid: string, tok: string, action: string, id: string, name: string, source: string, enabled: bool, trigger: string, metrics: string, assignments: string, signing: string) string {
+    if action != "new" && (id == "" || id == "." || id == "..") { return "Select a workflow first." }
+    if action == "save" && trim(name) == "" { return "Enter a workflow name." }
+    if action == "run" && trim(source) == "" { return "Enter workflow source first." }
+    if oid == "" {
+        if action == "new" { return createWorkflowRow("Untitled workflow") }
+        if action == "delete" { return deleteWorkflowLocal(id) }
+        if action == "run" { return "ok" }
+        return saveWorkflowLocal(id,workflowPayload(name,source,enabled,trigger,metrics,assignments,""))
+    }
+    var result = ""
+    if action == "new" {
+        result = settingsApiPost(oid,tok,"/workflows",workflowPayload("Untitled workflow",workflowStarter(),true,"{\"kind\":\"manual\"}","[]","[]",""))
+        if jsonField(result,"id") != "" { return "{\"createdId\":" + jsonQuote(jsonField(result,"id")) + "}" }
+    } else if action == "delete" {
+        result = settingsApiDelete(oid,tok,"/workflows/" + encodeUrlComponent(id))
+        if jsonField(result,"ok") == "true" { return "ok" }
+    } else {
+        payload := action == "run" ?  "{\"source\":" + jsonQuote(source) + "}" : workflowPayload(name,source,enabled,trigger,metrics,assignments,signing)
+        result = settingsApiPut(oid,tok,"/workflows/" + encodeUrlComponent(id),payload)
+        if jsonField(result,"id") == id { return "ok" }
+    }
+    if signing != "" { return "Could not save the signing secret. Check your permissions and try again." }
+    return "Workflow change failed. " + jsonField(result,"message")
+}
+
+export func runCloudWorkflow(oid: string, token: string, id: string) string {
+    if oid == "" || token == "" || id == "" || id == "." || id == ".." { return "" }
+    return httpPostWithTimeout(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(oid) + "/workflows/" + encodeUrlComponent(id) + "/run",token,"{}",330)
+}
+
+func workflowStarter() string {
+    return "// Workflow: runs in a sandboxed isolate with a typed `infra` object.\n// Example: read a JSON file from R2 and log a value.\n//\n// const cf = infra.accounts.cloudflare.getByName(\"production\");\n// const bucket = await cf.r2Buckets.get(\"configs\");\n// const cfg = (await bucket.get(\"app.json\")).json<{ replicas: number }>();\n// await infra.output({ replicas: cfg.replicas });\n\ninfra.log(\"hello from your workflow\");\n"
+}
+
+export func loadWorkflows() WorkflowRow[] {
+    query := sql`SELECT id,name,description,source,enabled,last_run_at,trigger,metric_defs,next_run_at,
+        (SELECT json_group_array(json_object('key',key,'value',json(CASE WHEN json_valid(value) THEN value ELSE 'null' END)))
+            FROM ${WorkflowMetric} WHERE workflow_id = w.id AND deleted_at IS NULL) AS metrics
+        FROM ${Workflow} w WHERE deleted_at IS NULL ORDER BY julianday(updated_at) DESC,rowid DESC`
+    var out: WorkflowRow[] = []
+    for row in readRows(infrawrenchDbPath(), query).rows("rows") {
+        trigger := row.text("trigger")
+        out.push(WorkflowRow {
+            id: row.text("id"), name: row.text("name"), description: row.text("description"), source: row.text("source"),
+            enabled: row.num("enabled") == 1, lastRunAt: row.text("last_run_at"), triggerKind: readJson(trigger).text("kind"),
+            hasWebhookSecret: false, metrics: row.text("metrics"), trigger, metricDefs: row.text("metric_defs"), nextRunAt: row.text("next_run_at"),
+        })
+    }
+    return out
+}
+
+func createWorkflowRow(name: string) string {
+    trimmed := trim(name)
+    if trimmed == "" {
+        return "error: workflow name required"
+    }
+    newId := uuid()
+    insert := sql`INSERT INTO ${Workflow}(id, name, description, source, enabled)
+        VALUES (${newId}, ${trimmed}, '', ${workflowStarter()}, 1)`
+    result := writeRows(infrawrenchDbPath(), insert)
+    if result.num("changes") == 1 { return Json { createdId: newId }.encode() }
+    return "Could not create the workflow."
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { jsonValue } from "std/json"
+    import { toLower, contains } from "std/str"
+    import { isoMillis } from "std/time"
+    import { WorkflowRun } from "@infrawrench/ship-storage/schema/workflows"
+    import { initializeDesktop } from "../desktop/schema"
+    import { assert, assertEq } from "std/testing"
+
+    func seedWorkflowDb(path: string) {
+        assertEq(initializeDesktop(path), true)
+        res := writeRows(path, sql`INSERT INTO ${Workflow}(id, name) VALUES ('one', 'test'), ('two', 'other')`)
+        assertEq(res.text("error"), "")
+    }
+
+    func runLocal(path: string, req: Json) Json {
+        var logs: Json[] = []
+        var status = ""
+        var errMsg = ""
+        var output = ""
+        problem := launchWorkflow(req.set("path", path).set("accountsPath", ""), session((line: string) => {
+            if line == "" { return true }
+            frame := readJson(line)
+            if frame.text("log") != "" { logs.push(jsonValue(frame.text("log"))) }
+            if frame.text("status") != "" {
+                status = frame.text("status")
+                errMsg = frame.text("error")
+                output = frame.text("output")
+            }
+            return true
+        }, () => ""))
+        return Json { problem, status, errMsg, output, logs }
+    }
+
+    func runInteractive(path: string, req: Json, respond: (frame: Json) => string) Json {
+        var status = ""
+        var errMsg = ""
+        var output = ""
+        var pending = ""
+        problem := launchWorkflow(req.set("path", path).set("accountsPath", ""), session((line: string) => {
+            if line == "" { return true }
+            frame := readJson(line)
+            if frame.num("paused") > 0 || frame.get("question").present() {
+                pending = respond(frame)
+            }
+            if frame.text("status") != "" {
+                status = frame.text("status")
+                errMsg = frame.text("error")
+                output = frame.text("output")
+            }
+            return true
+        }, () => {
+            reply := pending
+            pending = ""
+            return reply
+        }))
+        return Json { problem, status, errMsg, output }
+    }
+
+    [test]
+    func execute_typescript_logs_output_and_per_workflow_metrics() {
+        folder := tempFolder("ship-wf-exec-")
+        path := folder.path() + "/fixture.db"
+        seedWorkflowDb(path)
+
+        script := "infra.log(\"hello from your workflow\");\nconst n:number = 42;\ninfra.metrics.count=n;\nawait infra.output({kind:infra.event.kind,n});"
+        res := runLocal(path, Json { id: "one", source: script })
+        assertEq(res.text("problem"), "")
+        assertEq(res.text("status"), "success")
+        assertEq(res.text("errMsg"), "")
+        out := readJson(res.text("output"))
+        assertEq(out.text("kind"), "manual")
+        assertEq(out.num("n"), 42)
+        assertEq(res.rows("logs")[0].asText(), "hello from your workflow")
+
+        readOne := runLocal(path, Json { id: "one", source: "await infra.output(infra.metrics.count)" })
+        assertEq(readJson(readOne.text("output")).asNum(), 42)
+
+        readTwo := runLocal(path, Json { id: "two", source: "await infra.output(infra.metrics.count)" })
+        assert(!readJson(readTwo.text("output")).present())
+
+        firstRun := readRows(path, sql`SELECT status, output FROM ${WorkflowRun} ORDER BY rowid LIMIT 1`).get("rows").at(0)
+        assertEq(firstRun.text("status"), "success")
+        savedOut := readJson(firstRun.text("output"))
+        assertEq(savedOut.text("kind"), "manual")
+        assertEq(savedOut.num("n"), 42)
+
+        folder.close()
+    }
+
+    [test]
+    func errors_persist_unavailable_capabilities_fail_and_metrics_rollback() {
+        folder := tempFolder("ship-wf-err-")
+        path := folder.path() + "/fixture.db"
+        seedWorkflowDb(path)
+
+        badScripts := [
+            "throw Error(\"bad input\")",
+            "const x: =",
+            "await infra.ai(\"hello\")"
+        ]
+        for script in badScripts {
+            res := runLocal(path, Json { id: "one", source: script })
+            assertEq(res.text("status"), "failure")
+            assert(res.text("errMsg") != "")
+        }
+
+        failedCount := readRows(path, sql`SELECT COUNT(*) AS n FROM ${WorkflowRun} WHERE status = 'failure' AND error IS NOT NULL`).get("rows").at(0).num("n")
+        assertEq(failedCount, 3)
+
+        rollbackRes := runLocal(path, Json { id: "one", source: "infra.metrics.count=9; throw Error('bad input');" })
+        assertEq(rollbackRes.text("status"), "failure")
+        metricRows := readRows(path, sql`SELECT key FROM ${WorkflowMetric}`).rows("rows")
+        assertEq(metricRows.length, 0)
+
+        folder.close()
+    }
+
+    [test]
+    func run_persists_exact_source_and_leaves_disabled_workflow_disabled() {
+        folder := tempFolder("ship-wf-disabled-")
+        path := folder.path() + "/fixture.db"
+        seedWorkflowDb(path)
+
+        disableRes := writeRows(path, sql`UPDATE ${Workflow} SET enabled = 0 WHERE id = 'one'`)
+        assertEq(disableRes.num("changes"), 1)
+
+        source := "\tinfra.log('error: example text');\nawait infra.output(false);\n"
+        res := runLocal(path, Json { id: "one", source, runId: "manual-run" })
+        assertEq(res.text("status"), "success")
+
+        wfRow := readRows(path, sql`SELECT source, enabled FROM ${Workflow} WHERE id = 'one'`).get("rows").at(0)
+        assertEq(wfRow.text("source"), source)
+        assertEq(wfRow.num("enabled"), 0)
+
+        runRow := readRows(path, sql`SELECT id, output FROM ${WorkflowRun}`).get("rows").at(0)
+        assertEq(runRow.text("id"), "manual-run")
+        assertEq(runRow.text("output"), "false")
+
+        folder.close()
+    }
+
+    [test]
+    func pause_step_debugger_manual_prompts_and_non_interactive_cron_rejection() {
+        folder := tempFolder("ship-wf-interactive-")
+        path := folder.path() + "/fixture.db"
+        seedWorkflowDb(path)
+
+        // Pause and step keep guest state and apply updated breakpoints.
+        var pausedLines: number[] = []
+        dbgRes := runInteractive(
+            path,
+            Json { id: "one", source: "let n:number=2;\nn++;\nn*=3;\nn--;\nawait infra.output(n);", runId: "debug", marks: ",2," },
+            (frame: Json) => {
+                line := frame.num("paused")
+                pausedLines.push(line)
+                return line == 2 ? "step:" : "resume:,5,"
+            }
+        )
+        assertEq(dbgRes.text("status"), "success")
+        assertEq(dbgRes.text("errMsg"), "")
+        assertEq(pausedLines, [2, 3, 5])
+        assertEq(readJson(dbgRes.text("output")).asNum(), 8)
+
+        // Manual workflow prompts preserve answer types and cancellation.
+        answers := ["\"7\"", "false", "\"eu\"", "null"]
+        var ansIdx = 0
+        promptScript := "const count = await infra.prompt({kind:'number', message:'Count'});\n" +
+            "const ready = await infra.prompt({kind:'boolean',message:'Ready?'});\n" +
+            "const region = await infra.prompt({kind:'select',message:'Region',options:[{label:'Europe',value:'eu'}]});\n" +
+            "const optional = await infra.prompt('Notes');\n" +
+            "await infra.output({count,ready,region,optional});"
+        promptRes := runInteractive(
+            path,
+            Json { id: "one", source: promptScript, runId: "question-run" },
+            (_frame: Json) => {
+                val := answers[ansIdx]
+                ansIdx = ansIdx + 1
+                return val
+            }
+        )
+        assertEq(promptRes.text("status"), "success")
+        assertEq(promptRes.text("errMsg"), "")
+        assertEq(ansIdx, 4)
+        promptOut := readJson(promptRes.text("output"))
+        assertEq(promptOut.num("count"), 7)
+        assertEq(promptOut.get("ready").kind(), "boolean")
+        assertEq(promptOut.flag("ready"), false)
+        assertEq(promptOut.text("region"), "eu")
+        assert(!promptOut.get("optional").present())
+
+        // Scheduled cron runs cannot prompt interactively.
+        cronDraft := Json {
+            name: "Scheduled",
+            source: "await infra.prompt('Notes')",
+            enabled: true,
+            trigger: Json { kind: "cron", expression: "0 8 * * *" },
+            metrics: []
+        }
+        assertEq(saveWorkflow(path, "two", cronDraft.encode(), isoMillis("2026-07-01T07:00:00Z")), "ok")
+        claimed := claimScheduledRun(path, isoMillis("2026-07-01T08:00:00Z"))
+        assertEq(claimed.text("id"), "two")
+        cronRes := runLocal(path, claimed)
+        assertEq(cronRes.text("status"), "failure")
+        errLower := toLower(cronRes.text("errMsg"))
+        assert(contains(errLower, "prompt") || contains(errLower, "interactive"))
+
+        folder.close()
+    }
+}

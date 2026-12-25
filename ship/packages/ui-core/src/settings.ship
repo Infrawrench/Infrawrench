@@ -1,0 +1,176 @@
+import { readJson, jsonArrayItems, jsonField, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { hasOrgPermission } from "./access"
+import { SettingsItemRow, SettingsSectionInfo } from "./models"
+import { settingsGroupProductId } from "./navigation"
+import { isProductDisabled } from "./products"
+
+export func allSettingsSections() SettingsSectionInfo[] {
+    return [
+        SettingsSectionInfo { key: "", group: "Organization", label: "General", apiPath: "/api/profile" },
+        SettingsSectionInfo { key: "apps", group: "Organization", label: "Apps", apiPath: "/products" },
+        SettingsSectionInfo { key: "team", group: "Organization", label: "Team", apiPath: "/team/members" },
+        SettingsSectionInfo { key: "roles", group: "Organization", label: "Roles", apiPath: "/team/roles" },
+        SettingsSectionInfo { key: "cost-visibility", group: "Costs", label: "Cost Visibility", apiPath: "/cost-visibility" },
+        SettingsSectionInfo { key: "access-requests", group: "Security", label: "Break-glass Access", apiPath: "/access-requests" },
+        SettingsSectionInfo { key: "jit-access", group: "Security", label: "Just-in-time Access", apiPath: "/jit-access/policies" },
+        SettingsSectionInfo { key: "ssh-keys", group: "Infrastructure", label: "SSH Keys", apiPath: "/ssh-keys" },
+        SettingsSectionInfo { key: "ssh-host-keys", group: "Infrastructure", label: "Trusted SSH Hosts", apiPath: "/ssh-host-keys" },
+        SettingsSectionInfo { key: "session-recordings", group: "Security", label: "Session Recordings", apiPath: "/session-recordings" },
+        SettingsSectionInfo { key: "bastions", group: "Infrastructure", label: "Bastions", apiPath: "/bastions" },
+        SettingsSectionInfo { key: "api-keys", group: "Organization", label: "API Keys", apiPath: "/api-keys" },
+        SettingsSectionInfo { key: "agents", group: "Organization", label: "Agent Credentials", apiPath: "/agent-registrations" },
+        SettingsSectionInfo { key: "credential-hygiene", group: "Security", label: "Credential Hygiene", apiPath: "/credential-hygiene" },
+        SettingsSectionInfo { key: "freezes", group: "Delivery", label: "Change Freezes", apiPath: "/change-freezes" },
+        SettingsSectionInfo { key: "tag-policy", group: "Infrastructure", label: "Tag Policy", apiPath: "/tag-policy" },
+        SettingsSectionInfo { key: "tag-keys", group: "Infrastructure", label: "Tag Keys", apiPath: "/tag-keys" },
+        SettingsSectionInfo { key: "cost-centres", group: "Costs", label: "Cost Centres", apiPath: "/cost-centres" },
+        SettingsSectionInfo { key: "virtual-tags", group: "Costs", label: "Virtual Tags", apiPath: "/virtual-tags" },
+        SettingsSectionInfo { key: "billing-rules", group: "Costs", label: "Billing Rules", apiPath: "/billing-rules" },
+        SettingsSectionInfo { key: "config", group: "Organization", label: "Config as Code", apiPath: "/config/export" },
+        SettingsSectionInfo { key: "currency", group: "Costs", label: "Currency", apiPath: "/currency" },
+        SettingsSectionInfo { key: "cost-exports", group: "Costs", label: "Cost Exports", apiPath: "/cost-exports" },
+        SettingsSectionInfo { key: "ai-attribution", group: "Costs", label: "AI Attribution", apiPath: "/ai-attribution/sources" },
+        SettingsSectionInfo { key: "custom-cost-sources", group: "Costs", label: "Custom Cost Sources", apiPath: "/custom-cost-sources" },
+        SettingsSectionInfo { key: "approvals", group: "Automation", label: "Approvals", apiPath: "/workflow-approvals" },
+        SettingsSectionInfo { key: "on-call", group: "Incidents", label: "On-call", apiPath: "/on-call/schedules" },
+        SettingsSectionInfo { key: "paging", group: "Organization", label: "Notifications", apiPath: "/twilio" },
+        SettingsSectionInfo { key: "jira", group: "Organization", label: "Jira", apiPath: "/jira" },
+        SettingsSectionInfo { key: "linear", group: "Organization", label: "Linear", apiPath: "/linear" },
+        SettingsSectionInfo { key: "github-issues", group: "Organization", label: "GitHub Issues", apiPath: "/github-issues" },
+        SettingsSectionInfo { key: "pr-checks", group: "Delivery", label: "Pull Request Checks", apiPath: "/pr-checks" },
+        SettingsSectionInfo { key: "git", group: "Organization", label: "Git", apiPath: "/git" },
+        SettingsSectionInfo { key: "hosting", group: "Organization", label: "Hosting", apiPath: "/hosting/settings" },
+        SettingsSectionInfo { key: "billing", group: "Organization", label: "Billing", apiPath: "/billing/status" },
+        SettingsSectionInfo { key: "audit-log", group: "Organization", label: "Audit Log", apiPath: "/audit-logs" },
+    ]
+}
+
+func sectionPermission(key: string) string {
+    if key == "cost-visibility" { return "team:read" }
+    if key == "access-requests" { return "access:read" }
+    if key == "jit-access" { return "access:read" }
+    if key == "session-recordings" { return "session-recordings:read" }
+    if key == "agents" { return "team:read" }
+    if key == "credential-hygiene" { return "audit:read" }
+    if key == "tag-keys" { return "resources:read" }
+    if key == "cost-centres" { return "costs:read" }
+    if key == "virtual-tags" { return "costs:read" }
+    if key == "billing-rules" { return "costs:read" }
+    if key == "config" { return "config:read" }
+    if key == "cost-exports" { return "costs:read" }
+    if key == "ai-attribution" { return "costs:read" }
+    if key == "custom-cost-sources" { return "costs:read" }
+    if key == "approvals" { return "workflows:read" }
+    if key == "on-call" { return "team:read" }
+    if key == "jira" { return "jira:read" }
+    if key == "linear" { return "linear:read" }
+    if key == "github-issues" { return "github-issues:read" }
+    if key == "pr-checks" { return "iac:read" }
+    if key == "git" { return "git:read" }
+    if key == "hosting" { return "git:read" }
+    return ""
+}
+
+export func visibleSettings(disabled: string[], grants: string[]) SettingsSectionInfo[] {
+    var out: SettingsSectionInfo[] = []
+    for section in allSettingsSections() {
+        if !isProductDisabled(disabled, settingsGroupProductId(section.group)) && hasOrgPermission(grants, sectionPermission(section.key)) {
+            out.push(section)
+        }
+    }
+    return out
+}
+
+export func settingsGroups(disabled: string[], grants: string[]) string[] {
+    var out: string[] = []
+    groups := ["Organization", "Infrastructure", "Costs", "Incidents", "Security", "Delivery", "Automation"]
+    for group in groups {
+        if !isProductDisabled(disabled, settingsGroupProductId(group)) && settingsSectionsForGroup(group, grants).length > 0 {
+            out.push(group)
+        }
+    }
+    return out
+}
+
+export func settingsSectionsForGroup(group: string, grants: string[]) SettingsSectionInfo[] {
+    var out: SettingsSectionInfo[] = []
+    for s in allSettingsSections() {
+        if s.group == group && hasOrgPermission(grants, sectionPermission(s.key)) {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+export func findSettingsSection(sectionKey: string) SettingsSectionInfo {
+    for s in allSettingsSections() {
+        if s.key == sectionKey {
+            return s
+        }
+    }
+    return allSettingsSections()[0]
+}
+
+export func settingsPath(key: string) string {
+    return key == "" ? "/settings" : "/settings?section=" + key
+}
+
+export func settingsSectionItems(raw: string, sectionKey: string) SettingsItemRow[] {
+    sec := findSettingsSection(sectionKey)
+    var out: SettingsItemRow[] = []
+    var items = jsonArrayItems(raw)
+    if items.length == 0 {
+        for arrKey in ["members", "roles", "keys", "items", "accounts", "logs", "events", "providers", "pins", "policies", "rules", "sources", "schedules", "requests", "recordings", "freezes", "checks", "approvals", "centres", "tags", "exports", "rates", "bastions"] {
+            if items.length == 0 {
+                items = jsonSubArray(raw, arrKey)
+            }
+        }
+    }
+    for item in items {
+        var t = jsonField(item, "name")
+        if t == "" { t = jsonField(item, "displayName") }
+        if t == "" { t = jsonField(item, "action") }
+        if t == "" { t = jsonField(item, "hostname") }
+        if t == "" { t = jsonField(item, "key") }
+        if t == "" { t = jsonField(item, "email") }
+        if t == "" { t = jsonField(item, "provider") }
+        if t == "" { t = jsonField(item, "id") }
+        var sub = jsonField(item, "email")
+        if sub == "" || sub == t { sub = jsonField(item, "description") }
+        if sub == "" { sub = jsonField(item, "fingerprint") }
+        if sub == "" { sub = jsonField(item, "actorEmail") }
+        if sub == "" { sub = jsonField(item, "createdAt") }
+        var b = jsonField(item, "role")
+        if sectionKey == "roles" { b = jsonField(item, "systemKey") }
+        if b == "" { b = jsonField(item, "status") }
+        if b == "" { b = jsonField(item, "kind") }
+        if b == "" { b = jsonField(item, "provider") }
+        if t != "" {
+            out.push(SettingsItemRow { id: jsonField(item, "id"), title: t, subtitle: sub, badge: b })
+        }
+    }
+    if out.length == 0 && trim(raw) != "" && trim(raw) != "[]" && trim(raw) != "{}" {
+        errMsg := jsonField(raw, "error")
+        if errMsg != "" {
+            out.push(SettingsItemRow { id: "", title: sec.label, subtitle: errMsg, badge: "info" })
+        } else {
+            doc := readJson(raw)
+            for key in doc.keys() {
+                value := doc.get(key)
+                label := value.kind() == "object" || value.kind() == "array" ? value.encode() : value.asText()
+                if key != "" && label != "[]" && label != "{}" {
+                    out.push(SettingsItemRow { id: "", title: key, subtitle: label, badge: "" })
+                }
+            }
+        }
+    }
+    return out
+}
+
+export func firstAppSetting(product: string) string {
+    for section in allSettingsSections() {
+        if settingsGroupProductId(section.group) == product { return section.key }
+    }
+    return ""
+}

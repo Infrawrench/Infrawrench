@@ -1,0 +1,909 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, endsWith, stripSuffix
+} from "std/str"
+import { round, finite } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    externalIdOf, requireListPage, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply, HostServices, PluginClient, httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociRequest, ociPutObject, isAuthorizationGap } from "./api"
+import { createInventory, invHomeRegion, invRegionOfOcid } from "./inventory"
+import {
+    getBucket, getInstance, listAlertRules, listAutonomousDatabases, listBlockVolumes,
+    listBootVolumes, listBudgets, listBuckets, listCompartments, listInstances,
+    listLoadBalancers, listNodePools, listOkeClusters, listReservedIps,
+    listSecurityLists, listSubnets, listTenancy, listVcns, objectStorageNamespace,
+    parseBucketExternalId, parseSizeId
+} from "./listers"
+import {
+    createResource as doCreateResource,
+    getCreateConfig as doGetCreateConfig,
+    listShapes
+} from "./create"
+import { fetchCarbonReport, fetchCommitmentBalances, fetchServiceLimits } from "./billing"
+import { fetchOciCostData, monthToDateWithForecast } from "./cost_data"
+import { dimensionFilter, fetchSeries, metricSpecs } from "./metrics"
+import { estimateFor, priceRates } from "./pricing"
+import { ociPriceCatalogService, shapesToProducts } from "./price_catalog"
+import { defaultRegion } from "./regions"
+import {
+    renderDetail as doRenderDetail,
+    renderSidebarItem as doRenderSidebarItem
+} from "./render"
+import {
+    oracleCiListTagged, oracleCiPreflight, oracleCiStart, oracleCiStatus, oracleCiTeardown
+} from "./ci_executor"
+
+func parseNumVal(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    p := readJson(t)
+    if p.kind() == "number" && finite(p.asNum()) { return p }
+    return jsonValue(null)
+}
+
+func recipientsOf(raw: string) string {
+    matches := findMatches("[^,;\\s]+", "", raw).list()
+    var out: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && trim(parts[0].asText()) != "" {
+            out.push(trim(parts[0].asText()))
+        }
+    }
+    return join(out, ", ")
+}
+
+func isRegionalType(typeId: string) bool {
+    return includes([
+        "instance",
+        "boot-volume",
+        "block-volume",
+        "vcn",
+        "subnet",
+        "security-list",
+        "reserved-ip",
+        "load-balancer",
+        "autonomous-database",
+        "oke-cluster",
+        "node-pool"
+    ], typeId)
+}
+
+export func createOracleCloudClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    tenancyOcid := trim(credentials.text("tenancyOcid"))
+    userOcid := trim(credentials.text("userOcid"))
+    fingerprint := trim(credentials.text("fingerprint"))
+    privateKeyPem := credentials.text("privateKey")
+    if tenancyOcid == "" || userOcid == "" || fingerprint == "" || privateKeyPem == "" {
+        return null
+    }
+
+    homeRegion := trim(credentials.text("region")) != "" ? trim(credentials.text("region")) : defaultRegion()
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    apiCfg := Json {
+        tenancyOcid,
+        userOcid,
+        fingerprint,
+        privateKeyPem,
+        caCert
+    }
+    inv := createInventory(homeRegion)
+
+    listByType := (typeId: string, accountId: string, regionHint: string) => {
+        if typeId == "tenancy" { return listTenancy(apiCfg, inv, http, accountId) }
+        if typeId == "compartment" { return listCompartments(apiCfg, inv, http, accountId) }
+        if typeId == "instance" { return listInstances(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "boot-volume" { return listBootVolumes(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "block-volume" { return listBlockVolumes(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "vcn" { return listVcns(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "subnet" { return listSubnets(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "security-list" { return listSecurityLists(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "reserved-ip" { return listReservedIps(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "load-balancer" { return listLoadBalancers(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "bucket" { return listBuckets(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "autonomous-database" { return listAutonomousDatabases(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "oke-cluster" { return listOkeClusters(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "node-pool" { return listNodePools(apiCfg, inv, http, accountId, regionHint) }
+        if typeId == "budget" { return listBudgets(apiCfg, inv, http, accountId) }
+        if typeId == "budget-alert-rule" { return listAlertRules(apiCfg, inv, http, accountId) }
+        return Json { ok: false, items: [], error: "Oracle Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getByType := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "instance" {
+            return getInstance(apiCfg, inv, http, accountId, extId)
+        }
+        if typeId == "bucket" {
+            parsed := parseBucketExternalId(extId)
+            return getBucket(apiCfg, inv, http, accountId, parsed.text("region"), parsed.text("name"), dict<string>(), false)
+        }
+        var hint = ""
+        if isRegionalType(typeId) {
+            hint = invRegionOfOcid(apiCfg, inv, http, extId)
+        }
+        allRes := listByType(typeId, accountId, hint)
+        if !allRes.flag("ok") {
+            return Json { ok: false, resource: null, error: allRes.text("error") }
+        }
+        for r in allRes.rows("items") {
+            if r.text("externalId") == extId {
+                return Json { ok: true, resource: r, error: "" }
+            }
+        }
+        return Json { ok: false, resource: null, error: "Oracle Cloud plugin: resource " + typeId + "/" + extId + " not found" }
+    }
+
+    objectPathOf := (bucket: string, suffix: string) => {
+        parsed := parseBucketExternalId(bucket)
+        region := parsed.text("region")
+        name := parsed.text("name")
+        nsRes := objectStorageNamespace(apiCfg, inv, http, region)
+        if !nsRes.flag("ok") {
+            return Json { ok: false, region: "", path: "", error: nsRes.text("error") }
+        }
+        ns := nsRes.text("namespace")
+        return Json {
+            ok: true,
+            region,
+            path: "/n/" + encodeUrlComponent(ns) + "/b/" + encodeUrlComponent(name) + "/o" + suffix,
+            error: ""
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Listing / Get / Outputs / Enrichment / Renderers
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listByType(typeId, accountId, "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getByType(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "id" && typeId != "bucket" {
+            return ClientReply.Ok(jsonValue(externalIdOf(resourceId)))
+        }
+        res := getByType(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        outputs := res.get("resource").get("resolvedOutputs")
+        if !outputs.get(outputKey).exists() {
+            return ClientReply.Err("Oracle Cloud plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        }
+        return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        if resource.text("resourceTypeId") != "tenancy" {
+            return ClientReply.Ok(resource)
+        }
+        home := invHomeRegion(inv)
+        var fields = resource.get("fields")
+        mtd := monthToDateWithForecast(apiCfg, http, home, 0)
+        if mtd.flag("ok") {
+            var mtdClean = Json { currency: mtd.text("currency"), spent: mtd.num("spent") }
+            if mtd.get("forecast").kind() == "number" {
+                mtdClean = mtdClean.set("forecast", mtd.get("forecast"))
+            }
+            fields = fields.set("_mtd", jsonValue(mtdClean.encode()))
+        }
+        carbon := fetchCarbonReport(apiCfg, http, home, 0)
+        if carbon.flag("ok") {
+            carbonClean := Json { method: carbon.text("method"), rows: carbon.rows("rows") }
+            fields = fields.set("_carbon", jsonValue(carbonClean.encode()))
+        }
+        comm := fetchCommitmentBalances(apiCfg, http, home)
+        if comm.flag("ok") {
+            fields = fields.set("_commitments", jsonValue(jsonValue(comm.rows("balances")).encode()))
+        }
+        return ClientReply.Ok(resource.set("fields", fields))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(doRenderDetail(resource, resourceTypes))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return doRenderSidebarItem(resource)
+    }
+
+    // -----------------------------------------------------------------------
+    // Create / Update / Delete / Actions
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+        res := doGetCreateConfig(apiCfg, inv, http, typeId, parentStr)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+        res := doCreateResource(apiCfg, inv, http, typeId, accountId, fields, parentStr)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        home := invHomeRegion(inv)
+        region := invRegionOfOcid(apiCfg, inv, http, id)
+        name := fields.text("name")
+
+        if typeId == "compartment" {
+            var body = Json {}
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            if fields.get("description").exists() {
+                body = body.set("description", jsonValue(fields.text("description")))
+            }
+            r := ociRequest(apiCfg, http, Json { service: "identity", region: home, method: "PUT", path: "/20160918/compartments/" + id, body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "instance" {
+            var body = Json {}
+            if name != "" { body = body.set("displayName", jsonValue(name)) }
+            if fields.text("size") != "" {
+                parsed := parseSizeId(fields.text("size"))
+                body = body.set("shape", jsonValue(parsed.text("shape")))
+                if parsed.get("ocpus").kind() == "number" && parsed.get("memoryGb").kind() == "number" {
+                    body = body.set("shapeConfig", Json {
+                        ocpus: parsed.num("ocpus"),
+                        memoryInGBs: parsed.num("memoryGb")
+                    })
+                }
+            }
+            r := ociRequest(apiCfg, http, Json { service: "iaas", region, method: "PUT", path: "/20160918/instances/" + id, body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "boot-volume" || typeId == "block-volume" {
+            var body = Json {}
+            if name != "" { body = body.set("displayName", jsonValue(name)) }
+            sizeVal := parseNumVal(fields.text("sizeGb"))
+            if sizeVal.kind() == "number" { body = body.set("sizeInGBs", sizeVal) }
+            if fields.text("vpusPerGb") != "" {
+                vpuVal := parseNumVal(fields.text("vpusPerGb"))
+                if vpuVal.kind() == "number" { body = body.set("vpusPerGB", vpuVal) }
+            }
+            coll := typeId == "boot-volume" ? "bootVolumes" : "volumes"
+            r := ociRequest(apiCfg, http, Json { service: "iaas", region, method: "PUT", path: "/20160918/" + coll + "/" + id, body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "vcn" || typeId == "subnet" || typeId == "security-list" || typeId == "reserved-ip" {
+            var coll = "publicIps"
+            if typeId == "vcn" { coll = "vcns" }
+            if typeId == "subnet" { coll = "subnets" }
+            if typeId == "security-list" { coll = "securityLists" }
+            if name != "" {
+                r := ociRequest(apiCfg, http, Json {
+                    service: "iaas",
+                    region,
+                    method: "PUT",
+                    path: "/20160918/" + coll + "/" + id,
+                    body: Json { displayName: name }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "load-balancer" {
+            if name != "" {
+                r := ociRequest(apiCfg, http, Json {
+                    service: "iaas",
+                    region,
+                    method: "PUT",
+                    path: "/20170115/loadBalancers/" + id,
+                    body: Json { displayName: name }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if fields.text("minBandwidthMbps") != "" || fields.text("maxBandwidthMbps") != "" {
+                curRes := getByType(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curFields := curRes.get("resource").get("fields")
+                minV := parseNumVal(fields.text("minBandwidthMbps"))
+                maxV := parseNumVal(fields.text("maxBandwidthMbps"))
+                minBw := minV.kind() == "number" ? minV.asNum() : (curFields.get("minBandwidthMbps").kind() == "number" ? curFields.num("minBandwidthMbps") : 10)
+                maxBw := maxV.kind() == "number" ? maxV.asNum() : (curFields.get("maxBandwidthMbps").kind() == "number" ? curFields.num("maxBandwidthMbps") : 100)
+                r2 := ociRequest(apiCfg, http, Json {
+                    service: "iaas",
+                    region,
+                    method: "PUT",
+                    path: "/20170115/loadBalancers/" + id + "/updateShape",
+                    body: Json {
+                        shapeName: "flexible",
+                        shapeDetails: Json {
+                            minimumBandwidthInMbps: minBw,
+                            maximumBandwidthInMbps: maxBw
+                        }
+                    }
+                })
+                if !r2.flag("ok") { return ClientReply.Err(r2.text("error"), r2.num("status")) }
+            }
+        } else if typeId == "bucket" {
+            parsed := parseBucketExternalId(id)
+            bRegion := parsed.text("region")
+            bName := parsed.text("name")
+            nsRes := objectStorageNamespace(apiCfg, inv, http, bRegion)
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+            var body = Json {}
+            for k in ["publicAccessType", "versioning", "autoTiering"] {
+                if fields.text(k) != "" { body = body.set(k, jsonValue(fields.text(k))) }
+            }
+            r := ociRequest(apiCfg, http, Json {
+                service: "objectstorage",
+                region: bRegion,
+                method: "POST",
+                path: "/n/" + encodeUrlComponent(ns) + "/b/" + encodeUrlComponent(bName),
+                body
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            bRes := getBucket(apiCfg, inv, http, accountId, bRegion, bName, dict<string>(), false)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            return ClientReply.Ok(bRes.get("resource"))
+        } else if typeId == "autonomous-database" {
+            if name != "" {
+                r := ociRequest(apiCfg, http, Json {
+                    service: "database",
+                    region,
+                    method: "PUT",
+                    path: "/20160918/autonomousDatabases/" + id,
+                    body: Json { displayName: name }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            var scale = Json {}
+            ccVal := parseNumVal(fields.text("computeCount"))
+            if ccVal.kind() == "number" { scale = scale.set("computeCount", ccVal) }
+            stVal := parseNumVal(fields.text("storageTb"))
+            if stVal.kind() == "number" { scale = scale.set("dataStorageSizeInTBs", stVal) }
+            if fields.text("autoScaling") != "" {
+                scale = scale.set("isAutoScalingEnabled", jsonValue(fields.text("autoScaling") == "true"))
+            }
+            if scale.keys().length > 0 {
+                r2 := ociRequest(apiCfg, http, Json {
+                    service: "database",
+                    region,
+                    method: "PUT",
+                    path: "/20160918/autonomousDatabases/" + id,
+                    body: scale
+                })
+                if !r2.flag("ok") { return ClientReply.Err(r2.text("error"), r2.num("status")) }
+            }
+        } else if typeId == "oke-cluster" {
+            var body = Json {}
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            if fields.text("kubernetesVersion") != "" {
+                body = body.set("kubernetesVersion", jsonValue(fields.text("kubernetesVersion")))
+            }
+            if fields.text("clusterType") != "" {
+                body = body.set("type", jsonValue(fields.text("clusterType")))
+            }
+            r := ociRequest(apiCfg, http, Json { service: "containerengine", region, method: "PUT", path: "/20180222/clusters/" + id, body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "node-pool" {
+            var body = Json {}
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            ncVal := parseNumVal(fields.text("nodeCount"))
+            if ncVal.kind() == "number" {
+                body = body.set("nodeConfigDetails", Json { size: ncVal.asNum() })
+            }
+            r := ociRequest(apiCfg, http, Json { service: "containerengine", region, method: "PUT", path: "/20180222/nodePools/" + id, body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "budget" {
+            var body = Json {}
+            if name != "" { body = body.set("displayName", jsonValue(name)) }
+            if fields.get("description").exists() {
+                body = body.set("description", jsonValue(fields.text("description")))
+            }
+            amtVal := parseNumVal(fields.text("amount"))
+            if amtVal.kind() == "number" {
+                body = body.set("amount", jsonValue(round(amtVal.asNum())))
+            }
+            r := ociRequest(apiCfg, http, Json { service: "usage", region: home, method: "PUT", path: "/20190111/budgets/" + id, body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "budget-alert-rule" {
+            parts := split(id, "/")
+            budgetId := parts.length > 0 ? parts[0] : ""
+            ruleId := parts.length > 1 ? parts[1] : ""
+            var body = Json {}
+            if name != "" { body = body.set("displayName", jsonValue(name)) }
+            for k in ["type", "thresholdType", "message"] {
+                if fields.get(k).exists() { body = body.set(k, jsonValue(fields.text(k))) }
+            }
+            thVal := parseNumVal(fields.text("threshold"))
+            if thVal.kind() == "number" { body = body.set("threshold", thVal) }
+            if fields.get("recipients").exists() {
+                body = body.set("recipients", jsonValue(recipientsOf(fields.text("recipients"))))
+            }
+            r := ociRequest(apiCfg, http, Json {
+                service: "usage",
+                region: home,
+                method: "PUT",
+                path: "/20190111/budgets/" + budgetId + "/alertRules/" + ruleId,
+                body
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else {
+            return ClientReply.Err("Oracle Cloud plugin: \"" + typeId + "\" cannot be edited", 0)
+        }
+
+        refreshed := getByType(typeId, resourceId, accountId)
+        if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+        return ClientReply.Ok(refreshed.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+        home := invHomeRegion(inv)
+        region := invRegionOfOcid(apiCfg, inv, http, id)
+
+        var res = Json { ok: false, error: "Oracle Cloud plugin: \"" + typeId + "\" cannot be deleted" }
+        if typeId == "compartment" {
+            res = ociRequest(apiCfg, http, Json { service: "identity", region: home, method: "DELETE", path: "/20160918/compartments/" + id })
+        } else if typeId == "instance" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/instances/" + id, query: Json { preserveBootVolume: false } })
+        } else if typeId == "boot-volume" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/bootVolumes/" + id })
+        } else if typeId == "block-volume" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/volumes/" + id })
+        } else if typeId == "vcn" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/vcns/" + id })
+        } else if typeId == "subnet" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/subnets/" + id })
+        } else if typeId == "security-list" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/securityLists/" + id })
+        } else if typeId == "reserved-ip" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20160918/publicIps/" + id })
+        } else if typeId == "load-balancer" {
+            res = ociRequest(apiCfg, http, Json { service: "iaas", region, method: "DELETE", path: "/20170115/loadBalancers/" + id })
+        } else if typeId == "bucket" {
+            parsed := parseBucketExternalId(id)
+            bRegion := parsed.text("region")
+            bName := parsed.text("name")
+            nsRes := objectStorageNamespace(apiCfg, inv, http, bRegion)
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            res = ociRequest(apiCfg, http, Json {
+                service: "objectstorage",
+                region: bRegion,
+                method: "DELETE",
+                path: "/n/" + encodeUrlComponent(nsRes.text("namespace")) + "/b/" + encodeUrlComponent(bName)
+            })
+        } else if typeId == "autonomous-database" {
+            res = ociRequest(apiCfg, http, Json { service: "database", region, method: "DELETE", path: "/20160918/autonomousDatabases/" + id })
+        } else if typeId == "oke-cluster" {
+            res = ociRequest(apiCfg, http, Json { service: "containerengine", region, method: "DELETE", path: "/20180222/clusters/" + id })
+        } else if typeId == "node-pool" {
+            res = ociRequest(apiCfg, http, Json { service: "containerengine", region, method: "DELETE", path: "/20180222/nodePools/" + id })
+        } else if typeId == "budget" {
+            res = ociRequest(apiCfg, http, Json { service: "usage", region: home, method: "DELETE", path: "/20190111/budgets/" + id })
+        } else if typeId == "budget-alert-rule" {
+            parts := split(id, "/")
+            budgetId := parts.length > 0 ? parts[0] : ""
+            ruleId := parts.length > 1 ? parts[1] : ""
+            res = ociRequest(apiCfg, http, Json { service: "usage", region: home, method: "DELETE", path: "/20190111/budgets/" + budgetId + "/alertRules/" + ruleId })
+        }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        id := externalIdOf(resourceId)
+        region := invRegionOfOcid(apiCfg, inv, http, id)
+        if typeId == "instance" && includes(["START", "STOP", "SOFTSTOP", "RESET", "SOFTRESET"], actionId) {
+            r := ociRequest(apiCfg, http, Json {
+                service: "iaas",
+                region,
+                method: "POST",
+                path: "/20160918/instances/" + id,
+                query: Json { action: actionId }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "autonomous-database" && includes(["start", "stop", "restart"], actionId) {
+            r := ociRequest(apiCfg, http, Json {
+                service: "database",
+                region,
+                method: "POST",
+                path: "/20160918/autonomousDatabases/" + id + "/actions/" + actionId
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Oracle Cloud plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Metrics, cost, credits, quotas, estimates
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        spec := metricSpecs(rtId)
+        if spec.kind() != "object" { return ClientReply.Ok(jsonValue([])) }
+        extId := externalIdOf(resourceId)
+
+        var target = jsonValue(null)
+        if rtId == "bucket" {
+            parsed := parseBucketExternalId(extId)
+            bRegion := parsed.text("region")
+            bName := parsed.text("name")
+            nsRes := objectStorageNamespace(apiCfg, inv, http, bRegion)
+            if !nsRes.flag("ok") {
+                if isAuthorizationGap(nsRes) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(nsRes.text("error"), nsRes.num("status"))
+            }
+            bRes := ociGet(
+                apiCfg,
+                http,
+                "objectstorage",
+                bRegion,
+                "/n/" + encodeUrlComponent(nsRes.text("namespace")) + "/b/" + encodeUrlComponent(bName),
+                Json {}
+            )
+            if !bRes.flag("ok") {
+                if isAuthorizationGap(bRes) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(bRes.text("error"), bRes.num("status"))
+            }
+            target = Json {
+                region: bRegion,
+                compartmentId: bRes.get("data").text("compartmentId"),
+                namespace: spec.text("namespace"),
+                filter: dimensionFilter("resourceDisplayName", bName),
+                specs: spec.rows("specs")
+            }
+        } else {
+            region := invRegionOfOcid(apiCfg, inv, http, extId)
+            var svc = "iaas"
+            if rtId == "autonomous-database" { svc = "database" }
+            if rtId == "oke-cluster" { svc = "containerengine" }
+            var path = "/20180222/clusters/" + extId
+            if rtId == "instance" { path = "/20160918/instances/" + extId }
+            if rtId == "block-volume" { path = "/20160918/volumes/" + extId }
+            if rtId == "load-balancer" { path = "/20170115/loadBalancers/" + extId }
+            if rtId == "autonomous-database" { path = "/20160918/autonomousDatabases/" + extId }
+            r := ociGet(apiCfg, http, svc, region, path, Json {})
+            if !r.flag("ok") {
+                if isAuthorizationGap(r) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            dimKey := rtId == "oke-cluster" ? "clusterId" : "resourceId"
+            var tgt = Json {
+                region,
+                compartmentId: r.get("data").text("compartmentId"),
+                namespace: spec.text("namespace"),
+                filter: dimensionFilter(dimKey, extId),
+                specs: spec.rows("specs")
+            }
+            if rtId == "autonomous-database" {
+                tgt = tgt.set("fallbackFilter", jsonValue(dimensionFilter("RESOURCEID", extId)))
+            }
+            target = tgt
+        }
+        return ClientReply.Ok(jsonValue(fetchSeries(apiCfg, http, target, timeRange)))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        dateRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchOciCostData(apiCfg, http, invHomeRegion(inv), dateRange.text("fromDate"), dateRange.text("toDate"))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := fetchCommitmentBalances(apiCfg, http, invHomeRegion(inv))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("balances")))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := fetchServiceLimits(apiCfg, http, invHomeRegion(inv))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("quotas")))
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        rates := priceRates(inv, http)
+        return ClientReply.Ok(estimateFor(rates, typeId, fields))
+    }
+
+    // -----------------------------------------------------------------------
+    // Object Storage browser
+
+    listStorageObjectsFn := (bucket: string, prefixVal: Json) => {
+        prefix := prefixVal.present() && prefixVal.kind() == "string" ? prefixVal.asText() : ""
+        pRes := objectPathOf(bucket, "")
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        region := pRes.text("region")
+        path := pRes.text("path")
+        var out: Json[] = []
+        var startToken = ""
+        var page = 0
+        for page < 20 {
+            var q = Json {
+                prefix,
+                delimiter: "/",
+                fields: "name,size,timeModified,timeCreated",
+                limit: 1000
+            }
+            if startToken != "" { q = q.set("start", jsonValue(startToken)) }
+            r := ociGet(apiCfg, http, "objectstorage", region, path, q)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            data := r.get("data")
+            for pVal in data.rows("prefixes") {
+                p := pVal.asText()
+                sub := len(p) >= len(prefix) ? substring(p, len(prefix), len(p)) : p
+                out.push(Json {
+                    key: p,
+                    name: stripSuffix(sub, "/"),
+                    size: 0,
+                    lastModified: "",
+                    isDirectory: true
+                })
+            }
+            for o in data.rows("objects") {
+                oName := o.text("name")
+                if oName == prefix { continue }
+                sub := len(oName) >= len(prefix) ? substring(oName, len(prefix), len(oName)) : oName
+                lm := o.text("timeModified") != "" ? o.text("timeModified") : o.text("timeCreated")
+                out.push(Json {
+                    key: oName,
+                    name: sub,
+                    size: o.get("size").kind() == "number" ? o.num("size") : 0,
+                    lastModified: lm,
+                    isDirectory: false
+                })
+            }
+            startToken = data.text("nextStartWith")
+            if startToken == "" { break }
+            page = page + 1
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    // -----------------------------------------------------------------------
+    // Domain-specific capabilities
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchPriceCatalog", (args: Json[]) => {
+        request := args.length > 0 ? args[0] : Json {}
+        if request.text("serviceId") != ociPriceCatalogService() {
+            return ClientReply.Ok(Json { products: [] })
+        }
+        shRes := listShapes(apiCfg, inv, http)
+        if !shRes.flag("ok") { return ClientReply.Err(shRes.text("error"), shRes.num("status")) }
+        rates := priceRates(inv, http)
+        products := shapesToProducts(shRes.rows("items"), rates)
+        return ClientReply.Ok(Json { products })
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        if sourceTypeId != "block-volume" || targetTypeId != "instance" {
+            return ClientReply.Err("Oracle Cloud plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        volumeId := externalIdOf(sourceResourceId)
+        instanceId := externalIdOf(targetResourceId)
+        region := invRegionOfOcid(apiCfg, inv, http, instanceId)
+        r := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/volumeAttachments",
+            body: Json { "type": "paravirtualized", instanceId, volumeId }
+        })
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "oke-cluster" || formatId != "kubeconfig" {
+            return ClientReply.Err("Oracle Cloud plugin: no \"" + formatId + "\" credential for \"" + typeId + "\"", 0)
+        }
+        id := externalIdOf(resourceId)
+        region := invRegionOfOcid(apiCfg, inv, http, id)
+        r := ociRequest(apiCfg, http, Json {
+            service: "containerengine",
+            region,
+            method: "POST",
+            path: "/20180222/clusters/" + id + "/kubeconfig/content",
+            body: Json { tokenVersion: "2.0.0", endpoint: "PUBLIC_ENDPOINT" },
+            rawResponse: true
+        })
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        tail := len(id) > 12 ? substring(id, len(id) - 12, len(id)) : id
+        return ClientReply.Ok(Json {
+            content: r.get("data").asText(),
+            filename: "kubeconfig-" + tail + ".yaml",
+            mimeType: "application/yaml",
+            warning: "This kubeconfig runs `oci ce cluster generate-token` for every request, so the machine using it needs the OCI CLI installed and configured for a user allowed to use the cluster."
+        })
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := oracleCiPreflight(apiCfg, inv, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := oracleCiStart(apiCfg, inv, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := oracleCiStatus(apiCfg, inv, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := oracleCiTeardown(apiCfg, inv, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        rawRegions := args.length > 1 ? args[1] : jsonValue([])
+        var regions: string[] = []
+        if rawRegions.kind() == "array" {
+            for r in rawRegions.list() { regions.push(r.asText()) }
+        }
+        res := oracleCiListTagged(apiCfg, inv, http, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        pRes := objectPathOf(bucket, "/" + encodeUrlComponent(key))
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        var bodyBytes = utf8("")
+        var ct = "application/octet-stream"
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                dec := fromBase64(file.text("bodyBase64"))
+                if !dec.present() { return ClientReply.Err("Oracle Cloud plugin: invalid base64 file content", 0) }
+                bodyBytes = dec
+            } else if file.text("contentBase64") != "" {
+                dec := fromBase64(file.text("contentBase64"))
+                if !dec.present() { return ClientReply.Err("Oracle Cloud plugin: invalid base64 file content", 0) }
+                bodyBytes = dec
+            } else if file.get("body").kind() == "string" {
+                bodyBytes = utf8(file.text("body"))
+            }
+            if file.text("contentType") != "" { ct = file.text("contentType") }
+            else if file.text("type") != "" { ct = file.text("type") }
+        } else if file.kind() == "string" {
+            dec := fromBase64(file.asText())
+            bodyBytes = dec.present() ? dec : utf8(file.asText())
+        }
+        r := ociPutObject(apiCfg, http, pRes.text("region"), pRes.text("path"), bodyBytes, ct)
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        folder := endsWith(key, "/") ? key : key + "/"
+        pRes := objectPathOf(bucket, "/" + encodeUrlComponent(folder))
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        r := ociPutObject(apiCfg, http, pRes.text("region"), pRes.text("path"), utf8(""), "application/octet-stream")
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        var keys: string[] = []
+        if endsWith(key, "/") {
+            pRes := objectPathOf(bucket, "")
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            region := pRes.text("region")
+            path := pRes.text("path")
+            var startToken = ""
+            var page = 0
+            var complete = false
+            for page < 100 && !complete {
+                var q = Json { prefix: key, limit: 1000 }
+                if startToken != "" { q = q.set("start", jsonValue(startToken)) }
+                r := ociGet(apiCfg, http, "objectstorage", region, path, q)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                checked := requireListPage(r.get("data"), "Oracle Cloud", path, "objects")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                for o in checked.rows("items") {
+                    oName := o.text("name")
+                    if oName != "" && oName != key { keys.push(oName) }
+                }
+                startToken = r.get("data").text("nextStartWith")
+                if startToken == "" { complete = true }
+                page = page + 1
+            }
+            if !complete {
+                truncErr := listTruncatedError("Oracle Cloud", path, keys.length, 100, 0)
+                return ClientReply.Err(truncErr.errorMessage(), 0)
+            }
+            keys.push(key)
+        } else {
+            keys.push(key)
+        }
+        for k in keys {
+            pRes := objectPathOf(bucket, "/" + encodeUrlComponent(k))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            r := ociRequest(apiCfg, http, Json {
+                service: "objectstorage",
+                region: pRes.text("region"),
+                method: "DELETE",
+                path: pRes.text("path")
+            })
+            if !r.flag("ok") {
+                if k == key && endsWith(key, "/") { continue }
+                return ClientReply.Err(r.text("error"), r.num("status"))
+            }
+        }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}

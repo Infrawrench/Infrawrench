@@ -1,0 +1,401 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { floor, min, max, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { dict, includes, slice } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { telemetryPost } from "./api"
+
+export func retentionMs() number { return 7 * 24 * 60 * 60 * 1000 }
+export func defaultMetricsWindowMs() number { return 24 * 60 * 60 * 1000 }
+func latencyMs() number { return 3 * 60 * 1000 }
+func maxGroups() number { return 1000 }
+func topicMaxPages() number { return 100 }
+
+func granularitySeconds(g: string) number {
+    if g == "PT1M" { return 60 }
+    if g == "PT5M" { return 300 }
+    if g == "PT15M" { return 900 }
+    if g == "PT30M" { return 1800 }
+    if g == "PT1H" { return 3600 }
+    if g == "P1D" { return 86400 }
+    return 60
+}
+
+export func rangeOrDefault(timeRange: Json, nowMs: number) Json {
+    hasRange := timeRange.kind() == "object"
+    rawEnd := hasRange && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    endMs := min(rawEnd, nowMs - latencyMs())
+    rawStart := hasRange && timeRange.get("startMs").kind() == "number" ?
+        timeRange.num("startMs") :
+        endMs - defaultMetricsWindowMs()
+    startMs := max(rawStart, nowMs - retentionMs() + 60000)
+    return Json { startMs: min(startMs, endMs - 60000), endMs }
+}
+
+export func granularityFor(timeRange: Json) string {
+    hours := (timeRange.num("endMs") - timeRange.num("startMs")) / 3600000
+    if hours <= 6 { return "PT1M" }
+    if hours <= 24 { return "PT5M" }
+    if hours <= 96 { return "PT15M" }
+    if hours <= 168 { return "PT30M" }
+    return "PT1H"
+}
+
+func isoMinute(ms: number) string {
+    aligned := floor(ms / 60000) * 60000
+    iso := isoFromMillis(aligned)
+    if iso == "" { return "" }
+    return substring(iso, 0, 19) + "Z"
+}
+
+export func anyOf(field: string, values: string[]) Json {
+    var uniqueVals: string[] = []
+    for v in values {
+        if v != "" && !includes(uniqueVals, v) { uniqueVals.push(v) }
+    }
+    if uniqueVals.length == 1 {
+        return Json { op: "EQ", field, value: uniqueVals[0] }
+    }
+    var filters: Json[] = []
+    for v in uniqueVals {
+        filters.push(Json { op: "EQ", field, value: v })
+    }
+    return Json { op: "OR", filters }
+}
+
+func queryPage(ctx: Json, httpService: HttpHostServices, req: Json, pageToken: string) Json {
+    var aggObj = Json { metric: req.text("metric") }
+    if req.text("agg") != "" { aggObj = aggObj.set("agg", jsonValue(req.text("agg"))) }
+    tr := req.get("timeRange")
+    interval := isoMinute(tr.num("startMs")) + "/" + isoMinute(tr.num("endMs"))
+    var body = Json {
+        aggregations: [aggObj],
+        filter: req.get("filter"),
+        granularity: req.text("granularity"),
+        intervals: [interval],
+        format: "FLAT"
+    }
+    if req.get("groupBy").kind() == "array" && req.rows("groupBy").length > 0 {
+        body = body.set("group_by", req.get("groupBy"))
+    }
+    if req.get("limit").kind() == "number" && req.num("limit") > 0 {
+        body = body.set("limit", req.get("limit"))
+    }
+    query := pageToken != "" ? Json { page_token: pageToken } : Json {}
+    res := telemetryPost(ctx, httpService, "/v2/metrics/" + pathEncode("cloud") + "/query", query, body)
+    if !res.flag("ok") {
+        return Json { ok: false, rows: [], next: "", error: res.text("error") }
+    }
+    resBody := res.get("body")
+    dataVal := resBody.kind() == "object" ? resBody.get("data") : jsonValue(null)
+    if dataVal.kind() != "null" && dataVal.kind() != "array" {
+        return Json { ok: false, rows: [], next: "", error: req.text("metric") + ": the Metrics API answered with no data." }
+    }
+    var rows: Json[] = []
+    if dataVal.kind() == "array" {
+        for row in dataVal.list() {
+            pts := row.get("points")
+            if pts.kind() == "array" {
+                baseLabels := row.dropKey("points")
+                for pt in pts.list() {
+                    rows.push(baseLabels.merge(pt))
+                }
+            } else {
+                rows.push(row)
+            }
+        }
+    }
+    nextTok := resBody.kind() == "object" ? resBody.get("meta").get("pagination").text("next_page_token") : ""
+    return Json { ok: true, rows, next: nextTok, error: "" }
+}
+
+export func queryMetric(ctx: Json, httpService: HttpHostServices, req: Json) Json {
+    return queryPage(ctx, httpService, req, "")
+}
+
+func sortPointsAsc(pts: Json[]) Json[] {
+    var out: Json[] = []
+    for p in pts {
+        t := p.num("timestamp")
+        var inserted = false
+        var next: Json[] = []
+        for ex in out {
+            if !inserted && t < ex.num("timestamp") {
+                next.push(p)
+                inserted = true
+            }
+            next.push(ex)
+        }
+        if !inserted { next.push(p) }
+        out = next
+    }
+    return out
+}
+
+export func seriesFor(ctx: Json, httpService: HttpHostServices, filterField: string, resourceIdValue: string, specs: Json[], timeRange: Json) Json[] {
+    gran := granularityFor(timeRange)
+    bucketSeconds := granularitySeconds(gran)
+    var out: Json[] = []
+    for spec in specs {
+        qRes := queryMetric(ctx, httpService, Json {
+            metric: spec.text("metric"),
+            agg: spec.text("agg"),
+            filter: Json { op: "EQ", field: filterField, value: resourceIdValue },
+            granularity: gran,
+            timeRange
+        })
+        if !qRes.flag("ok") { continue }
+        perSec := spec.flag("perSecond")
+        scale := spec.get("scale").kind() == "number" ? spec.num("scale") : 0
+        var pts: Json[] = []
+        for r in qRes.rows("rows") {
+            valJ := r.get("value")
+            tsStr := r.text("timestamp")
+            if valJ.kind() != "number" || !finite(valJ.asNum()) || tsStr == "" { continue }
+            tMs := isoMillis(tsStr)
+            if !finite(tMs) { continue }
+            var v = valJ.asNum()
+            if perSec { v = v / bucketSeconds }
+            if scale != 0 { v = v * scale }
+            pts.push(Json { timestamp: tMs, value: v })
+        }
+        if pts.length == 0 { continue }
+        var series = Json {
+            label: spec.text("label"),
+            points: sortPointsAsc(pts)
+        }
+        if spec.text("unit") != "" {
+            series = series.set("unit", jsonValue(spec.text("unit")))
+        }
+        out.push(series)
+    }
+    return out
+}
+
+export func clusterSeriesSpecs(clusterType: string) Json[] {
+    var out: Json[] = [
+        Json { label: "Bytes in", metric: "io.confluent.kafka.server/received_bytes", agg: "SUM", unit: "B/s", perSecond: true },
+        Json { label: "Bytes out", metric: "io.confluent.kafka.server/sent_bytes", agg: "SUM", unit: "B/s", perSecond: true },
+        Json { label: "Records in", metric: "io.confluent.kafka.server/received_records", agg: "SUM", unit: "records/s", perSecond: true },
+        Json { label: "Records out", metric: "io.confluent.kafka.server/sent_records", agg: "SUM", unit: "records/s", perSecond: true },
+        Json { label: "Requests", metric: "io.confluent.kafka.server/request_count", agg: "SUM", unit: "req/s", perSecond: true },
+        Json { label: "Retained bytes", metric: "io.confluent.kafka.server/retained_bytes", agg: "SUM", unit: "B" },
+        Json { label: "Partitions", metric: "io.confluent.kafka.server/partition_count", agg: "SUM" },
+        Json { label: "Active connections", metric: "io.confluent.kafka.server/active_connection_count", agg: "SUM" },
+        Json { label: "Max consumer lag", metric: "io.confluent.kafka.server/consumer_lag_offsets", agg: "MAX", unit: "offsets" }
+    ]
+    if clusterType == "Dedicated" {
+        out.push(Json { label: "CKU utilization", metric: "io.confluent.kafka.server/cluster_load_percent", agg: "MAX", unit: "%", scale: 100 })
+        out.push(Json { label: "CKUs", metric: "io.confluent.kafka.server/dedicated_cku_count", agg: "MAX" })
+    } else if clusterType != "" {
+        out.push(Json { label: "eCKUs", metric: "io.confluent.kafka.server/elastic_cku_count", agg: "MAX" })
+    }
+    return out
+}
+
+export func connectorSeriesSpecs() Json[] {
+    return [
+        Json { label: "Records sent", metric: "io.confluent.kafka.connect/sent_records", agg: "SUM", unit: "records/s", perSecond: true },
+        Json { label: "Records received", metric: "io.confluent.kafka.connect/received_records", agg: "SUM", unit: "records/s", perSecond: true },
+        Json { label: "Bytes sent", metric: "io.confluent.kafka.connect/sent_bytes", agg: "SUM", unit: "B/s", perSecond: true },
+        Json { label: "Bytes received", metric: "io.confluent.kafka.connect/received_bytes", agg: "SUM", unit: "B/s", perSecond: true },
+        Json { label: "Dead letter queue records", metric: "io.confluent.kafka.connect/dead_letter_queue_records", agg: "SUM" },
+        Json { label: "Max records lag", metric: "io.confluent.kafka.connect/records_lag_max", agg: "MAX" }
+    ]
+}
+
+export func computePoolSeriesSpecs() Json[] {
+    return [
+        Json { label: "Current CFUs", metric: "io.confluent.flink/compute_pool_utilization/current_cfus", agg: "MAX" },
+        Json { label: "CFU limit", metric: "io.confluent.flink/compute_pool_utilization/cfu_limit", agg: "MAX" },
+        Json { label: "CFU minutes consumed", metric: "io.confluent.flink/compute_pool_utilization/cfu_minutes_consumed", agg: "SUM" }
+    ]
+}
+
+export func ksqlSeriesSpecs() Json[] {
+    return [
+        Json { label: "CSUs", metric: "io.confluent.kafka.ksql/streaming_unit_count", agg: "MAX" },
+        Json { label: "Max query saturation", metric: "io.confluent.kafka.ksql/query_saturation", agg: "MAX", unit: "%", scale: 100 },
+        Json { label: "Storage utilization", metric: "io.confluent.kafka.ksql/storage_utilization", agg: "MAX", unit: "%", scale: 100 },
+        Json { label: "Processing errors", metric: "io.confluent.kafka.ksql/processing_errors_total", agg: "SUM" },
+        Json { label: "Bytes consumed", metric: "io.confluent.kafka.ksql/consumed_total_bytes", agg: "SUM", unit: "B/s", perSecond: true }
+    ]
+}
+
+export func schemaRegistrySeriesSpecs() Json[] {
+    return [
+        Json { label: "Schemas", metric: "io.confluent.kafka.schema_registry/schema_count", agg: "MAX" },
+        Json { label: "Requests", metric: "io.confluent.kafka.schema_registry/request_count", agg: "SUM", unit: "req/s", perSecond: true }
+    ]
+}
+
+func totalsBy(ctx: Json, httpService: HttpHostServices, metric: string, agg: string, field: string, ids: string[], timeRange: Json) Json {
+    var uniqueIds: string[] = []
+    for id in ids {
+        if id != "" && !includes(uniqueIds, id) { uniqueIds.push(id) }
+    }
+    var allRows: Json[] = []
+    var idx = 0
+    for idx < uniqueIds.length {
+        end := min(idx + maxGroups(), uniqueIds.length)
+        batch := slice(uniqueIds, idx, end)
+        qRes := queryMetric(ctx, httpService, Json {
+            metric,
+            agg,
+            filter: anyOf(field, batch),
+            groupBy: [field],
+            granularity: "ALL",
+            timeRange,
+            limit: maxGroups()
+        })
+        if !qRes.flag("ok") { return Json { ok: false, rows: [] } }
+        for row in qRes.rows("rows") { allRows.push(row) }
+        idx = end
+    }
+    return Json { ok: true, rows: allRows }
+}
+
+func topicsByCluster(ctx: Json, httpService: HttpHostServices, field: string, clusterIds: string[], timeRange: Json) Json {
+    topicSeen := dict<bool>()
+    topicCounts := dict<number>()
+    var pageToken = ""
+    var page = 0
+    for page < topicMaxPages() {
+        pRes := queryPage(ctx, httpService, Json {
+            metric: "io.confluent.kafka.server/retained_bytes",
+            agg: "MAX",
+            filter: anyOf(field, clusterIds),
+            groupBy: [field, "metric.topic"],
+            granularity: "PT1H",
+            timeRange,
+            limit: maxGroups()
+        }, pageToken)
+        if !pRes.flag("ok") { return Json { ok: false, counts: Json {} } }
+        groups := dict<bool>()
+        for r in pRes.rows("rows") {
+            cluster := r.text(field)
+            topic := r.text("metric.topic")
+            if cluster == "" || topic == "" { continue }
+            groups.put(cluster + "/" + topic, true)
+            pairKey := cluster + "\u0000" + topic
+            if !topicSeen.has(pairKey) {
+                topicSeen.put(pairKey, true)
+                topicCounts.put(cluster, topicCounts.getOr(cluster, 0) + 1)
+            }
+        }
+        nextTok := pRes.text("next")
+        if nextTok == "" {
+            if groups.keys().length >= maxGroups() {
+                return Json { ok: false, counts: Json {} }
+            }
+            var counts = Json {}
+            for id in clusterIds {
+                counts = counts.set(id, jsonValue(topicCounts.getOr(id, 0)))
+            }
+            return Json { ok: true, counts }
+        }
+        pageToken = nextTok
+        page = page + 1
+    }
+    return Json { ok: false, counts: Json {} }
+}
+
+func sumByLabel(rows: Json[], label: string) Json {
+    totals := dict<number>()
+    for r in rows {
+        k := r.text(label)
+        v := r.get("value")
+        if k == "" || v.kind() != "number" { continue }
+        totals.put(k, totals.getOr(k, 0) + v.asNum())
+    }
+    var out = Json {}
+    for k in totals.keys() {
+        out = out.set(k, jsonValue(totals.getOr(k, 0)))
+    }
+    return out
+}
+
+export func usageOfCluster(usage: Json, id: string) Json {
+    if usage.kind() != "object" { return Json {} }
+    var out = Json {}
+    topics := usage.get("topics")
+    if topics.kind() == "object" && topics.get(id).kind() == "number" {
+        out = out.set("topics", topics.get(id))
+    }
+    if usage.flag("partitionsKnown") {
+        p := usage.get("partitions").get(id)
+        out = out.set("partitions", p.kind() == "number" ? p : jsonValue(0))
+    }
+    if usage.flag("retainedKnown") {
+        r := usage.get("retainedBytes").get(id)
+        out = out.set("retainedBytes", r.kind() == "number" ? r : jsonValue(0))
+    }
+    if usage.flag("throughputKnown") {
+        bIn := usage.get("bytesIn").get(id)
+        bOut := usage.get("bytesOut").get(id)
+        out = out.set("bytesIn7d", bIn.kind() == "number" ? bIn : jsonValue(0))
+        out = out.set("bytesOut7d", bOut.kind() == "number" ? bOut : jsonValue(0))
+    }
+    return out
+}
+
+export func fetchClusterUsage(ctx: Json, httpService: HttpHostServices, clusterIds: string[], nowMs: number) Json {
+    var empty = Json {
+        topics: Json {},
+        partitions: Json {},
+        retainedBytes: Json {},
+        bytesIn: Json {},
+        bytesOut: Json {},
+        partitionsKnown: false,
+        retainedKnown: false,
+        throughputKnown: false
+    }
+    if clusterIds.length == 0 { return empty }
+    field := "resource.kafka.id"
+    end := nowMs - latencyMs()
+    lastHour := Json { startMs: end - 3600000, endMs: end }
+    week := Json { startMs: nowMs - retentionMs() + 3600000, endMs: end }
+
+    topicsRes := topicsByCluster(ctx, httpService, field, clusterIds, lastHour)
+    partRes := totalsBy(ctx, httpService, "io.confluent.kafka.server/partition_count", "MAX", field, clusterIds, lastHour)
+    retRes := totalsBy(ctx, httpService, "io.confluent.kafka.server/retained_bytes", "MAX", field, clusterIds, lastHour)
+    inRes := totalsBy(ctx, httpService, "io.confluent.kafka.server/received_bytes", "SUM", field, clusterIds, week)
+    outRes := totalsBy(ctx, httpService, "io.confluent.kafka.server/sent_bytes", "SUM", field, clusterIds, week)
+
+    var out = empty
+    if topicsRes.flag("ok") {
+        out = out.set("topics", topicsRes.get("counts"))
+    }
+    if partRes.flag("ok") {
+        out = out.set("partitions", sumByLabel(partRes.rows("rows"), field))
+        out = out.set("partitionsKnown", jsonValue(true))
+    }
+    if retRes.flag("ok") {
+        out = out.set("retainedBytes", sumByLabel(retRes.rows("rows"), field))
+        out = out.set("retainedKnown", jsonValue(true))
+    }
+    if inRes.flag("ok") && outRes.flag("ok") {
+        out = out.set("bytesIn", sumByLabel(inRes.rows("rows"), field))
+        out = out.set("bytesOut", sumByLabel(outRes.rows("rows"), field))
+        out = out.set("throughputKnown", jsonValue(true))
+    }
+    return out
+}
+
+export func fetchConnectorUsage(ctx: Json, httpService: HttpHostServices, connectorIds: string[], nowMs: number) Json {
+    empty := Json { recordsIn: Json {}, recordsOut: Json {}, known: false }
+    if connectorIds.length == 0 { return empty }
+    field := "resource.connector.id"
+    week := Json { startMs: nowMs - retentionMs() + 3600000, endMs: nowMs - latencyMs() }
+    recRes := totalsBy(ctx, httpService, "io.confluent.kafka.connect/received_records", "SUM", field, connectorIds, week)
+    if !recRes.flag("ok") { return empty }
+    sentRes := totalsBy(ctx, httpService, "io.confluent.kafka.connect/sent_records", "SUM", field, connectorIds, week)
+    if !sentRes.flag("ok") { return empty }
+    return Json {
+        recordsIn: sumByLabel(recRes.rows("rows"), field),
+        recordsOut: sumByLabel(sentRes.rows("rows"), field),
+        known: true
+    }
+}

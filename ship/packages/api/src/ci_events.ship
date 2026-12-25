@@ -1,0 +1,232 @@
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { join, split, startsWith, stripPrefix, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { recordSystemEvent } from "./ci_audit"
+import { accountOwnerKey, repoKey } from "./ci_base"
+import { announceAwaitingApproval, dispatchRun, insertRetry, retryRefusal } from "./ci_runs"
+import { noteRepository } from "./ci_schedules"
+import { findRow, rowsOrLog } from "./found"
+import { githubRaw } from "./github"
+
+// What GitHub tells the app: a push, a pull request, and "Re-run" on a check.
+
+func positive(value: Json) number { return value.kind() == "number" && value.asNum() > 0 && floor(value.asNum()) == value.asNum() ? value.asNum() : 0 }
+
+func fullName(name: string) bool { return testPattern("^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$", "", name) }
+
+func commit(sha: string) bool { return testPattern("^[0-9a-f]{40}$", "", sha) }
+
+// The run an event asks for, as columns, or an empty object for none.
+export func eventRun(event: string, body: Json) Json {
+    installation := positive(body.get("installation").get("id"))
+    repo := body.get("repository").text("full_name")
+    if installation == 0 || !fullName(repo) { return Json {} }
+    named := body.get("repository").text("default_branch")
+    base := Json { installation_id: installation, repo_full_name: repo, default_branch: named != "" ? named : "main", actor_login: body.get("sender").text("login") }
+    if event == "push" {
+        ref := body.text("ref")
+        sha := body.text("after")
+        if body.flag("deleted") || !startsWith(ref, "refs/heads/") || ref == "refs/heads/" || !commit(sha) { return Json {} }
+        before := body.text("before")
+        comparable := commit(before) && !testPattern("^0+$", "", before) && !body.flag("created") && !body.flag("forced")
+        branch := stripPrefix(ref, "refs/heads/")
+        return base.merge(Json { event: "push", branch, head_ref: branch, sha, base_sha: comparable ? before : "", from_fork: false, dedupe_key: "push:" + installation + ":" + toLower(repo) + ":" + branch + ":" + sha })
+    }
+    action := body.text("action")
+    if event != "pull_request" || action != "opened" && action != "synchronize" && action != "reopened" { return Json {} }
+    pull := body.get("pull_request")
+    number := positive(pull.get("number"))
+    sha := pull.get("head").text("sha")
+    if number == 0 || !commit(sha) || pull.get("head").text("ref") == "" || pull.get("base").text("sha") == "" { return Json {} }
+    source := pull.get("head").get("repo").text("full_name")
+    target := pull.get("base").get("repo").text("full_name")
+    return base.merge(Json {
+        event: "pull-request", branch: "pull/" + number, head_ref: pull.get("head").text("ref"), sha, base_sha: pull.get("base").text("sha"), pull_number: number, head_repo_full_name: source,
+        from_fork: source == "" || toLower(source) != toLower(target != "" ? target : repo), dedupe_key: "pr:" + installation + ":" + toLower(repo) + ":" + number + ":" + sha
+    })
+}
+
+func ciOrganization(services: ApiServices, installationId: number) string {
+    return findRow(services.db, "SELECT c.organization_id FROM ci_accounts c JOIN github_installations g ON g.installation_id = c.installation_id AND g.organization_id = c.organization_id AND g.deleted_at IS NULL WHERE c.installation_id = $1 LIMIT 1", [jsonValue(installationId)]).row.text("organization_id")
+}
+
+// A GitHub copy of a repository whose CI already runs on the organization's
+// own Git hosting would only run everything twice.
+func mirrorsForge(services: ApiServices, orgId: string, repo: string) bool {
+    base := "https://github.com/" + toLower(repo)
+    pushed := findRow(services.db, "SELECT m.id FROM git_push_mirrors m JOIN ci_git_repositories c ON c.git_repository_id = m.repository_id AND c.organization_id = $1 AND c.ci_enabled = TRUE WHERE m.enabled = TRUE AND lower(m.url) IN ($2, $3, $4, $5) LIMIT 1", [jsonValue(orgId), jsonValue(base), jsonValue(base + "/"), jsonValue(base + ".git"), jsonValue(base + ".git/")])
+    if pushed.row.text("id") != "" { return true }
+    return findRow(services.db, "SELECT l.id FROM git_github_links l JOIN ci_git_repositories c ON c.git_repository_id = l.repository_id AND c.organization_id = $1 AND c.ci_enabled = TRUE WHERE l.enabled = TRUE AND l.sync_code = TRUE AND lower(l.github_owner || '/' || l.github_name) = $2 LIMIT 1", [jsonValue(orgId), jsonValue(toLower(repo))]).row.text("id") != ""
+}
+
+func follow(services: ApiServices, id: string, status: string) void {
+    if status == "queued" { dispatchRun(services, id) } else { announceAwaitingApproval(services, id) }
+}
+
+// Records the run a push or pull request asks for, then starts it behind the
+// answer. False when it could not be recorded, so GitHub sends it again.
+export func acceptEvent(services: ApiServices, event: string, body: Json) bool {
+    run := eventRun(event, body)
+    if run.text("sha") == "" { return true }
+    orgId := ciOrganization(services, run.num("installation_id"))
+    repo := run.text("repo_full_name")
+    if orgId == "" || mirrorsForge(services, orgId, repo) { return true }
+    pull := event == "pull_request"
+    noteRepository(services, orgId, run.num("installation_id"), "", repo, run.text("default_branch"), !pull && run.text("branch") == run.text("default_branch"))
+    status := run.flag("from_fork") ? "awaiting_approval" : "queued"
+    columns := ["id", "organization_id", "owner_key", "repo_key", "status"]
+    values := [jsonValue(uuid()), jsonValue(orgId), jsonValue(accountOwnerKey(split(repo, "/")[0])), jsonValue(repoKey(repo)), jsonValue(status)]
+    for column in run.keys() {
+        if run.get(column).kind() != "string" || run.text(column) != "" {
+            columns.push(column)
+            values.push(run.get(column))
+        }
+    }
+    var marks: string[] = []
+    for i, _column := range columns { marks.push("$" + (i + 1)) }
+    made := findRow(services.db, "INSERT INTO ci_runs (" + join(columns, ", ") + ") VALUES (" + join(marks, ", ") + ") ON CONFLICT DO NOTHING RETURNING id", values)
+    if made.problem != "" {
+        eprintln("[ci] webhook failed: " + made.problem)
+        return false
+    }
+    id := made.row.text("id")
+    if id == "" { return true }
+    if pull {
+        _older := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET status = 'rejected', status_reason = 'A newer commit was pushed to the pull request.', updated_at = $1 WHERE organization_id = $2 AND installation_id = $3 AND repo_full_name = $4 AND pull_number = $5 AND status = 'awaiting_approval' AND id <> $6", [jsonValue(isoFromMillis(currentMillis(services))), jsonValue(orgId), run.get("installation_id"), jsonValue(repo), run.get("pull_number"), jsonValue(id)])
+    }
+    _following := spawn follow(services, id, status)
+    return true
+}
+
+// Why a run is not run again from GitHub: "" to do it, "ignore" to say nothing.
+func rerunRefusal(row: Json, retried: bool) string {
+    if retried { return "ignore" }
+    if row.text("event") == "schedule" || row.text("event") == "manual" { return "A " + (row.text("event") == "schedule" ? "scheduled" : "manual") + " run is started again from Infrawrench, not from GitHub: retry it from the CI tab." }
+    return match row.text("status") {
+        "queued" => "This run has not finished yet. Re-run it once it has.",
+        "pending" => "This run has not finished yet. Re-run it once it has.",
+        "running" => "This run has not finished yet. Re-run it once it has.",
+        "awaiting_approval" => "This commit from a fork is waiting for a maintainer to approve it in Infrawrench.",
+        "rejected" => "A maintainer chose not to run CI for this commit; a re-run does not change that.",
+        "skipped" => "No pipeline in `.infrawrench/ci` runs on this commit, so there is nothing to re-run.",
+        _ => retryRefusal(row.text("status")),
+    }
+}
+
+func noteOnCheck(services: ApiServices, installationId: number, repo: string, checkId: number, note: string) void {
+    var parts: string[] = []
+    for part in split(repo, "/") { parts.push(encodeUrlComponent(part)) }
+    path := "/repos/" + join(parts, "/") + "/check-runs/" + checkId
+    read := githubRaw(services, installationId, "GET", path, jsonValue(null))
+    if read.num("status") != 200 { return }
+    check := readJson(read.text("body"))
+    title := check.get("output").text("title") != "" ? check.get("output").text("title") : "Infrawrench CI"
+    summary := check.get("output").text("summary") != "" ? check.get("output").text("summary") : note
+    body := Json { output: Json { title, summary, text: note } }
+    _said := githubRaw(services, installationId, "PATCH", path, check.text("status") == "completed" && check.text("conclusion") != "" ? body.merge(Json { status: "completed", conclusion: check.text("conclusion") }) : body)
+}
+
+func holdsCheck(row: Json, checkId: number) bool {
+    if row.num("check_id") == checkId { return true }
+    held := jsonColumn(row, "job_checks")
+    if held.kind() == "object" { for key in held.keys() { if held.get(key).num("id") == checkId { return true } } }
+    return false
+}
+
+func rerun(services: ApiServices, orgId: string, installationId: number, repo: string, targets: Json[], checkId: number, by: string) void {
+    for target in targets {
+        row := target.get("row")
+        refusal := rerunRefusal(row, target.flag("retried"))
+        if refusal == "" {
+            made := insertRetry(services, row, "", false, true)
+            if made.value.text("id") != "" {
+                recordSystemEvent(services, orgId, "ci.run.retry", "ci_run", made.value.text("id"), Json { retryOf: row.text("id"), repo, source: "github", githubLogin: by != "" ? jsonValue(by) : jsonValue(null), noTaskCache: false, rerequested: checkId > 0 ? "check_run" : "check_suite" })
+                follow(services, made.value.text("id"), made.value.text("status"))
+            }
+        } else {
+            on := checkId > 0 ? checkId : row.text("status") != "queued" && row.text("status") != "pending" && row.text("status") != "running" ? row.num("check_id") : 0
+            if refusal != "ignore" && on > 0 { noteOnCheck(services, installationId, repo, on, refusal) }
+        }
+    }
+}
+
+// "Re-run" on one check, or "Re-run all checks" on a commit.
+export func acceptRerun(services: ApiServices, event: string, body: Json) bool {
+    installation := positive(body.get("installation").get("id"))
+    repo := body.get("repository").text("full_name")
+    asked := body.get(event)
+    if body.text("action") != "rerequested" || installation == 0 || !fullName(repo) || !commit(asked.text("head_sha")) { return true }
+    app := envGet("GITHUB_APP_ID")
+    if app == null || positive(asked.get("app").get("id")) != parseNumber(trim(app)) { return true }
+    checkId := event == "check_run" ? positive(asked.get("id")) : 0
+    if event == "check_run" && checkId == 0 { return true }
+    orgId := ciOrganization(services, installation)
+    if orgId == "" { return true }
+    rows := rowsOrLog(services.db, "ci", "SELECT r.*, CAST(r.check_run_id AS double precision) AS check_id FROM ci_runs r WHERE r.organization_id = $1 AND r.installation_id = $2 AND lower(r.repo_full_name) = $3 AND r.sha = $4 ORDER BY r.created_at LIMIT 200", [jsonValue(orgId), jsonValue(installation), jsonValue(toLower(repo)), asked.get("head_sha")])
+    var targets: Json[] = []
+    // The check says which run it is; an older one is found by its id.
+    named := toLower(split(asked.text("external_id"), ":")[0])
+    branch := asked.text("head_branch")
+    for pass in ["named", "held"] {
+        for row in rows {
+            var retried = false
+            for other in rows { if other.text("retry_of_run_id") == row.text("id") { retried = true } }
+            if checkId > 0 {
+                if targets.length == 0 && (pass == "named" ? row.text("id") == named : holdsCheck(row, checkId)) { targets.push(Json { row, retried }) }
+            } else {
+                pushed := row.text("event") == "push" || row.text("event") == "pull-request"
+                if pass == "named" && pushed && !retried && targets.length < 10 && (branch == "" || row.text("head_ref") == branch) { targets.push(Json { row, retried }) }
+            }
+        }
+    }
+    login := body.get("sender").text("login")
+    _going := spawn rerun(services, orgId, installation, repo, targets, checkId, login == "ghost" ? "" : login)
+    return true
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql } from "std/sql"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { listRuns, approveRun, rejectRun } from "./ci_runs"
+    import { addOrganization, addUser } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    const SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    func pull(action: string, sha: string, fork: string) Json {
+        return Json {
+            action, installation: Json { id: 7 }, repository: Json { full_name: "Acme/App", default_branch: "main" }, sender: Json { login: "sam" },
+            pull_request: Json { number: 3, head: Json { sha, "ref": "fix", repo: Json { full_name: fork } }, base: Json { sha: SHA, repo: Json { full_name: "acme/app" } } }
+        }
+    }
+
+    [test]
+    func a_forks_pull_request_waits_and_a_newer_commit_replaces_it() {
+        services := ApiServices { db: openSql(":memory:", Json {}), baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => 1800000000 }
+        assert(initCoreSchema(services.db) && addUser(services, "u", "u@app.test", "") && addOrganization(services, "org", "Org", 0))
+        for sql in ["INSERT INTO github_installations (id, organization_id, installation_id, account_login) VALUES ('g', 'org', 7, 'Acme')", "INSERT INTO ci_accounts (id, organization_id, installation_id, account_login) VALUES ('c', 'org', 7, 'Acme')"] { assertEq(findRow(services.db, sql, []).problem, "") }
+        next := "1123456789abcdef0123456789abcdef01234567"
+        assert(acceptEvent(services, "pull_request", pull("opened", SHA, "sam/app")))
+        assert(acceptEvent(services, "pull_request", pull("synchronize", next, "sam/app")))
+        assert(acceptEvent(services, "pull_request", pull("closed", next, "sam/app")))
+        runs := listRuns(services, "org", Json { limit: 10 }).value.list()
+        assertEq(runs.length, 2)
+        for run in runs { assertEq(run.text("status"), run.text("sha") == next ? "awaiting_approval" : "rejected") }
+        waiting := runs[0].text("sha") == next ? runs[0].text("id") : runs[1].text("id")
+        assertEq(rejectRun(services, "other", waiting, "u").status, 409)
+        assertEq(rejectRun(services, "org", waiting, "u").problem, "")
+        assertEq(approveRun(services, "org", waiting, "u").status, 409)
+        assert(!eventRun("pull_request", pull("opened", SHA, "acme/app")).flag("from_fork"))
+        assertEq(eventRun("push", Json { installation: Json { id: 7 }, repository: Json { full_name: "a/b" }, "ref": "refs/tags/v1", after: SHA }).keys().length, 0)
+    }
+}

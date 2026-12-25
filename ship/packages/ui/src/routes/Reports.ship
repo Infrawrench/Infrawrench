@@ -1,0 +1,108 @@
+import { matchPath, pushPath, replacePath } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { routeTitleForPath } from "@infrawrench/ship-ui-core/routes"
+import { GraphPanel } from "../components/GraphPanel"
+import { MigrationEstimatesPanel } from "../components/MigrationEstimatesPanel"
+import { ResourceReportsPanel } from "../components/ResourceReportsPanel"
+import { ServicesPanel } from "../components/ServicesPanel"
+import { SshFanoutPanel } from "../components/SshFanoutPanel"
+import { MomentPanel } from "../components/changes/Moment"
+import { Workspace } from "../state/Workspace"
+
+export func ResourceReportsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <ResourceReportsPanel update={app.tools.reportUpdate} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route}
+            open={(dest: string, title: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+            }}
+            modal={(kind: string, data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = kind
+            }} />
+    )
+}
+
+export func MigrationRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <MigrationEstimatesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route}
+            open={(dest: string, title: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+            }}
+            modal={(kind: string, data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = kind
+            }} />
+    )
+}
+
+export func ServicesRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <ServicesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route} stars={app.stars.items}
+            star={(id: string, name: string) => {
+                if !app.stars.saving && app.stars.ready {
+                    app.stars.kind = "service"
+                    app.stars.name = name
+                    app.stars.request = id
+                }
+            }}
+            open={(dest: string, title: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+            }}
+            modal={(kind: string, data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = kind
+            }} />
+    )
+}
+
+export func SshFanoutRoute(app: Workspace) {
+    return (
+        <SshFanoutPanel org={app.session.orgId} token={app.session.token} desktop={app.desktop} workspace={app.session.revision} revision={app.tools.reload} />
+    )
+}
+
+export func GraphRoute(app: Workspace) {
+    return (
+        <GraphPanel
+            org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} desktop={app.desktop}
+            onOpenResource={(aid: string, rid: string, title: string, plugin: string, kind: string) => {
+                dest := "/resource/" + encodeUrlComponent(aid) + "/" + encodeUrlComponent(rid) + "?plugin=" + encodeUrlComponent(plugin) + "&type=" + encodeUrlComponent(kind)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, title)
+            }}
+        />
+    )
+}
+
+export func MomentRoute(app: Workspace) {
+    return (
+        <MomentPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} route={app.nav.route}
+            update={(path: string) => {
+                if matchPath("/moment",app.nav.route) && app.nav.route != path { app.nav.route = replacePath(path) }
+            }}
+            open={(dest: string, title: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title == "" ? routeTitleForPath(dest,app.dashboard.rows,app.account.rows) : title)
+            }} />
+    )
+}
+
+export func LocalMomentRoute(app: Workspace) {
+    return (
+        <div class="flex-1 flex flex-col p-6">
+            <h1 class="text-xl font-semibold mb-1">Investigate a moment</h1>
+            <p class="text-sm text-on-surface-muted whitespace-normal">The moment view merges feeds recorded by Infrawrench Cloud, such as changes, incidents, cost anomalies and workflow runs. Sign in to an organization to use it.</p>
+        </div>
+    )
+}

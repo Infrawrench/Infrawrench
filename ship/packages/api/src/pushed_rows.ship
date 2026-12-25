@@ -1,0 +1,39 @@
+// The checks every cost row sent to us must pass, whoever sent it.
+import { compareText, concat, includes } from "std/collections"
+import { finite } from "std/math"
+import { testPattern } from "std/regex"
+import { len, startsWith } from "std/str"
+import { realDay } from "./config_rules"
+
+const CHARGE_TYPES = ["usage", "commitment_covered_usage", "commitment_fee", "commitment_discount", "credit", "tax", "refund", "adjustment", "support", "other"]
+
+// Why a pushed row is refused, without its number, or "". An empty range allows any
+// day. Only some callers may say what kind of charge a row is; from the rest it is ignored.
+export func rowProblem(row: Json, fromDate: string, toDate: string, attributed: bool) string {
+    if row.kind() != "object" { return "is not an object." }
+    date := row.text("date")
+    if !realDay(date) { return "has an invalid date \"" + date + "\" (expected YYYY-MM-DD)." }
+    if !testPattern("^[A-Za-z]{3}$", "", row.text("currency")) { return "has an invalid currency \"" + row.text("currency") + "\" (expected a 3-letter ISO code)." }
+    if row.get("amount").kind() != "number" || !finite(row.num("amount")) { return "has a non-finite amount." }
+    if row.get("usageAmount").exists() && (row.get("usageAmount").kind() != "number" || !finite(row.num("usageAmount"))) { return "has a non-finite usageAmount." }
+    if fromDate != "" && (compareText(date, fromDate) < 0 || compareText(date, toDate) > 0) { return "has date " + date + " outside the upload's range " + fromDate + " to " + toDate + "." }
+    if attributed && row.get("chargeType").present() && !includes(CHARGE_TYPES, row.text("chargeType")) { return "has an unknown chargeType \"" + row.text("chargeType") + "\"." }
+    if attributed && row.get("amortizedAmount").present() && (row.get("amortizedAmount").kind() != "number" || !finite(row.num("amortizedAmount"))) { return "has a non-finite amortizedAmount." }
+    tags := row.get("tags")
+    if tags.present() {
+        if tags.kind() != "object" { return "has non-object tags." }
+        if tags.keys().length > 32 { return "has more than 32 tags." }
+        for key in tags.keys() {
+            if startsWith(key, "infrawrench:") { return "uses the reserved tag key \"" + key + "\" (the \"infrawrench:\" prefix is ours)." }
+            if len(key) > 256 { return "has a tag key longer than 256 characters." }
+            if tags.get(key).present() && tags.get(key).kind() != "string" { return "has a non-string tag \"" + key + "\"." }
+            if len(tags.text(key)) > 256 { return "has a tag \"" + key + "\" longer than 256 characters." }
+        }
+    }
+    plain := ["service", "region", "resourceId", "usageUnit"]
+    for field in attributed ? concat(["commitmentId", "subAccount"], plain) : plain {
+        if row.get(field).present() && row.get(field).kind() != "string" { return "has a non-string " + field + "." }
+        if len(row.text(field)) > 256 { return "has a " + field + " longer than 256 characters." }
+    }
+    return ""
+}

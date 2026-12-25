@@ -1,0 +1,11 @@
+[package]
+name = "@infrawrench/ship-ui-core"
+version = "0.1.0"
+kind = "lib"
+entry = "src/index.ship"
+target = "both"
+
+[dependencies]
+"@infrawrench/ship-plugins" = { workspace = true }
+"@infrawrench/ship-storage" = { workspace = true }
+"@infrawrench/ship-providers" = { workspace = true }

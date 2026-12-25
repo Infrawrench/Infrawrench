@@ -1,0 +1,90 @@
+import { fromBase64 } from "std/bytes"
+import { sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue, readJson } from "std/json"
+import { Session, readReply, sendEvent } from "std/session"
+import { SftpClient, sftpList, sftpMakeDir, sftpRemoveDir, sftpRename, sftpSetMode, sftpUnlink, sftpWriteFile } from "std/ssh"
+import { endsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { directory } from "../metadata"
+import { accountPlugins } from "../registry"
+import { readRemote, withFiles } from "./files"
+import { terminalEndpoint } from "./local"
+import { HostReview, validEndpoint } from "./trust"
+
+// The files of a host this computer reaches itself.
+
+const DEEPEST = 100
+const LARGEST = 268435456
+
+func within(folder: string, name: string) string { return endsWith(folder, "/") ? folder + name : folder + "/" + name }
+
+func refused(problem: string) Json { return Json { "error": problem == "" ? "The host refused" : problem } }
+
+func plain(entry: Json, folder: string) Json {
+    return Json {
+        key: within(folder, entry.text("name")), name: entry.get("name"), size: entry.get("size"), mode: entry.get("mode"),
+        lastModified: isoFromMillis(entry.num("modified")), isDirectory: entry.get("isDirectory")
+    }
+}
+
+func look(sftp: SftpClient, path: string) Json {
+    return match sftpList(sftp, path) {
+        ok(all) => {
+            var entries: Json[] = []
+            for entry in all { entries.push(plain(entry, path)) }
+            return Json { entries: sorted(entries, (a: Json, b: Json) => a.flag("isDirectory") != b.flag("isDirectory") ? (a.flag("isDirectory") ? -1 : 1) : compareLabels(a.text("name"), b.text("name"))) }
+        },
+        err(e) => refused(e.message),
+    }
+}
+
+// A link to a folder is removed, not followed.
+func remove(sftp: SftpClient, path: string, folder: bool, depth: number) string {
+    if !folder { return sftpUnlink(sftp, path) ? "" : "Could not delete " + path }
+    if depth > DEEPEST { return "The folder is nested too deeply" }
+    found := look(sftp, path)
+    if found.text("error") != "" { return found.text("error") }
+    for entry in found.rows("entries") {
+        problem := remove(sftp, entry.text("key"), entry.flag("isDirectory"), depth + 1)
+        if problem != "" { return problem }
+    }
+    return match sftpRemoveDir(sftp, path) { ok(_) => "", err(e) => e.message }
+}
+
+func did(problem: string) Json { return problem == "" ? Json { "ok": true } : refused(problem) }
+
+export func fileAction(sftp: SftpClient, input: Json) Json {
+    path := input.text("remote")
+    action := input.text("action")
+    if path == "" { return refused("Enter a path") }
+    if action == "list" { return look(sftp, path) }
+    if action == "mkdir" { return did(match sftpMakeDir(sftp, path) { ok(_) => "", err(e) => e.message }) }
+    if action == "delete" { return did(remove(sftp, path, input.flag("isDir"), 0)) }
+    if action == "rename" { return did(input.text("to") != "" && sftpRename(sftp, path, input.text("to")) ? "" : "Could not rename " + path) }
+    if action == "chmod" { return did(match sftpSetMode(sftp, path, input.num("mode")) { ok(_) => "", err(e) => e.message }) }
+    if action == "upload" { return did(match sftpWriteFile(sftp, path, fromBase64(input.text("bodyBase64"))) { ok(_) => "", err(e) => e.message }) }
+    if action == "download" {
+        file := readRemote(sftp, path, LARGEST)
+        return file.ok ? Json { data: file.bytes.base64() } : refused(file.error)
+    }
+    return refused("Unknown action")
+}
+
+// Answers with one {"type":"result"} event; may first ask about a host key.
+[channel]
+export func localFiles(input: Json, port: Session) string {
+    path := input.text("path")
+    config := terminalEndpoint(directory(path, accountPlugins(path)), input.dropKey("command").dropKey("cwd"))
+    if config.text("error") != "" { return config.text("error") }
+    if !validEndpoint(config) { return "Invalid SSH endpoint." }
+    review := HostReview { ask: (question: Json) => {
+        if !sendEvent(port, Json { type: "review", question }) { return "" }
+        reply := readJson(readReply(port))
+        return reply.text("id") == question.text("id") ? reply.text("ticket") : ""
+    } }
+    result := withFiles(path, config, review, (sftp: SftpClient) => fileAction(sftp, input))
+    if result.text("error") != "" { return result.text("error") }
+    _told := sendEvent(port, Json { type: "result", result })
+    return ""
+}

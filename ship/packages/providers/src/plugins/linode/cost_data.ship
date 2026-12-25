@@ -1,0 +1,571 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { substring, toLower } from "std/str"
+import { abs, floor, round, min, max, finite } from "std/math"
+import { testPattern } from "std/regex"
+import { Dict, dict } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { linodeGet, linodeGetAll, xFilter, parseIntOr, parseNum } from "./api"
+import {
+    parseInvoiceItemLabel,
+    svcLinodes,
+    svcBackups,
+    svcBlockStorage,
+    svcNodeBalancers,
+    svcKubernetes,
+    svcDatabases,
+    svcObjectStorage,
+    svcReservedIps
+} from "./invoice_label"
+import {
+    backupsPrice,
+    databasePrice,
+    findLinodeType,
+    regionalPrice,
+    simpleType
+} from "./pricing"
+
+const DAY_MS = 86400000
+const CURRENCY = "USD"
+
+export func otherUninvoiced() string {
+    return "Other uninvoiced charges"
+}
+
+export func uninvoicedAdjustments() string {
+    return "Uninvoiced credits and adjustments"
+}
+
+export func isoDay(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func parseLinodeTime(s: string) Json {
+    if s == "" { return jsonValue(null) }
+    withZone := testPattern("([zZ]|[+-]\\d\\d:?\\d\\d)$", "", s) ? s : s + "Z"
+    ms := isoMillis(withZone)
+    return finite(ms) ? jsonValue(ms) : jsonValue(null)
+}
+
+func dayStart(ms: number) number {
+    return floor(ms / DAY_MS) * DAY_MS
+}
+
+export func daysBetween(fromDay: string, toDay: string) string[] {
+    var out: string[] = []
+    start := isoMillis(fromDay + "T00:00:00Z")
+    end := isoMillis(toDay + "T00:00:00Z")
+    if !finite(start) || !finite(end) { return out }
+    var t = start
+    for t <= end && out.length < 1000 {
+        out.push(isoDay(t))
+        t = t + DAY_MS
+    }
+    return out
+}
+
+func inRange(day: string, costRange: Json) bool {
+    return day >= costRange.text("fromDate") && day <= costRange.text("toDate")
+}
+
+func addRow(
+    rowMap: Dict<Json>,
+    rowKeys: string[],
+    date: string,
+    service: string,
+    region: string,
+    resourceId: string,
+    chargeType: string,
+    amount: number,
+    usageAmt: number,
+    usageUnit: string
+) void {
+    if !finite(amount) || amount == 0 { return }
+    k := date + "|" + service + "|" + region + "|" + resourceId + "|" + chargeType
+    if rowMap.has(k) {
+        existing := rowMap.getOr(k, Json {})
+        var updated = existing.set("amount", jsonValue(existing.num("amount") + amount))
+        if usageUnit != "" && existing.text("usageUnit") == usageUnit {
+            prevUsage := existing.get("usageAmount").kind() == "number" ? existing.num("usageAmount") : 0
+            updated = updated.set("usageAmount", jsonValue(prevUsage + usageAmt))
+        }
+        rowMap.put(k, updated)
+        return
+    }
+    var row = Json {
+        date,
+        service,
+        currency: CURRENCY,
+        amount
+    }
+    if region != "" { row = row.set("region", jsonValue(region)) }
+    if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+    if chargeType != "usage" { row = row.set("chargeType", jsonValue(chargeType)) }
+    if usageUnit != "" {
+        row = row.set("usageAmount", jsonValue(usageAmt)).set("usageUnit", jsonValue(usageUnit))
+    }
+    rowMap.put(k, row)
+    rowKeys.push(k)
+}
+
+func buildRows(rowMap: Dict<Json>, rowKeys: string[]) Json[] {
+    var out: Json[] = []
+    for k in rowKeys {
+        r := rowMap.getOr(k, Json {})
+        rounded := round(r.num("amount") * 1000000) / 1000000
+        if rounded != 0 {
+            out.push(r.set("amount", jsonValue(rounded)))
+        }
+    }
+    return out
+}
+
+func chargeTypeFor(item: Json) string {
+    amount := item.get("amount").kind() == "number" ? item.num("amount") : 0
+    label := toLower(item.text("label"))
+    if amount < 0 {
+        return testPattern("refund", "", label) ? "refund" : "credit"
+    }
+    if testPattern("promo|credit", "", label) { return "credit" }
+    return "usage"
+}
+
+export func invoiceFallbackSpan(invoiceDate: string, nowMs: number) Json {
+    parsed := parseLinodeTime(invoiceDate)
+    ms := parsed.kind() == "number" ? parsed.asNum() : nowMs
+    dayIso := isoFromMillis(ms)
+    year := parseIntOr(substring(dayIso, 0, 4), 2026)
+    month := parseIntOr(substring(dayIso, 5, 7), 1)
+    dayNum := parseIntOr(substring(dayIso, 8, 10), 1)
+    monthOffset := dayNum <= 5 ? -1 : 0
+    fromMs := utcMillis(year, month + monthOffset, 1)
+    toMs := utcMillis(year, month + monthOffset + 1, 1) - 1000
+    return Json { fromMs, toMs }
+}
+
+func addInvoiceItems(
+    rowMap: Dict<Json>,
+    rowKeys: string[],
+    items: Json[],
+    costRange: Json,
+    fallbackSpan: Json
+) void {
+    for item in items {
+        amtVal := item.get("amount")
+        taxVal := item.get("tax")
+        amount := amtVal.kind() == "number" ? amtVal.asNum() : 0
+        tax := taxVal.kind() == "number" ? taxVal.asNum() : 0
+        if amount == 0 && tax == 0 { continue }
+
+        parsedFrom := parseLinodeTime(item.text("from"))
+        fromMs := parsedFrom.kind() == "number" ? parsedFrom.asNum() : fallbackSpan.num("fromMs")
+        parsedTo := parseLinodeTime(item.text("to"))
+        var toMs = parsedTo.kind() == "number" ? parsedTo.asNum() : fallbackSpan.num("toMs")
+        if toMs < fromMs { toMs = fromMs }
+
+        days := daysBetween(isoDay(fromMs), isoDay(toMs))
+        if days.length == 0 { continue }
+
+        parsed := parseInvoiceItemLabel(item.text("label"))
+        service := parsed.text("service")
+        region := item.text("region")
+        resourceId := parsed.text("resourceId")
+        cType := chargeTypeFor(item)
+        qtyVal := item.get("quantity")
+        hours := item.text("type") == "hourly" && qtyVal.kind() == "number" ? qtyVal.asNum() : 0
+        share := 1 / days.length
+
+        for day in days {
+            if !inRange(day, costRange) { continue }
+            addRow(
+                rowMap,
+                rowKeys,
+                day,
+                service,
+                region,
+                resourceId,
+                cType,
+                amount * share,
+                hours > 0 ? hours * share : 0,
+                hours > 0 ? "Hours" : ""
+            )
+            if tax != 0 {
+                addRow(rowMap, rowKeys, day, service, region, resourceId, "tax", tax * share, 0, "")
+            }
+        }
+    }
+}
+
+func accruingItems(inv: Json, catalog: Json) Json[] {
+    var out: Json[] = []
+
+    for l in inv.rows("linodes") {
+        lType := findLinodeType(catalog, l.text("type"))
+        region := l.text("region")
+        since := parseLinodeTime(l.text("created"))
+        lid := l.text("id")
+        out.push(Json {
+            service: svcLinodes(),
+            region,
+            resourceId: lid,
+            price: regionalPrice(lType, region),
+            quantity: 1,
+            since
+        })
+        backups := l.get("backups")
+        if backups.kind() == "object" && backups.flag("enabled") {
+            out.push(Json {
+                service: svcBackups(),
+                region,
+                resourceId: lid,
+                price: backupsPrice(lType, region),
+                quantity: 1,
+                since
+            })
+        }
+    }
+
+    volType := simpleType(catalog.rows("volumeTypes"), "volume")
+    for v in inv.rows("volumes") {
+        region := v.text("region")
+        out.push(Json {
+            service: svcBlockStorage(),
+            region,
+            resourceId: v.text("id"),
+            price: regionalPrice(volType, region),
+            quantity: v.get("size").kind() == "number" ? v.num("size") : 0,
+            since: parseLinodeTime(v.text("created"))
+        })
+    }
+
+    nbTypes := catalog.rows("nodeBalancerTypes")
+    for nb in inv.rows("nodeBalancers") {
+        region := nb.text("region")
+        var nbT = jsonValue(null)
+        if nb.text("type") == "premium" {
+            for x in nbTypes {
+                lbl := x.text("label") != "" ? x.text("label") : x.text("id")
+                if testPattern("premium", "i", lbl) {
+                    nbT = x
+                    break
+                }
+            }
+        } else {
+            nbT = simpleType(nbTypes, "nodebalancer")
+        }
+        out.push(Json {
+            service: svcNodeBalancers(),
+            region,
+            resourceId: nb.text("id"),
+            price: regionalPrice(nbT, region),
+            quantity: 1,
+            since: parseLinodeTime(nb.text("created"))
+        })
+    }
+
+    lkeTypes := catalog.rows("lkeTypes")
+    for c in inv.rows("lkeClusters") {
+        region := c.text("region")
+        cp := c.get("control_plane")
+        var lkeTypeId = ""
+        if c.text("tier") == "enterprise" {
+            lkeTypeId = "lke-e"
+        } else if cp.kind() == "object" && cp.flag("high_availability") {
+            lkeTypeId = "lke-ha"
+        }
+        if lkeTypeId == "" { continue }
+        out.push(Json {
+            service: svcKubernetes(),
+            region,
+            resourceId: c.text("id"),
+            price: regionalPrice(simpleType(lkeTypes, lkeTypeId), region),
+            quantity: 1,
+            since: parseLinodeTime(c.text("created"))
+        })
+    }
+
+    for d in inv.rows("databases") {
+        cSize := d.get("cluster_size").kind() == "number" ? d.num("cluster_size") : 1
+        out.push(Json {
+            service: svcDatabases(),
+            region: d.text("region"),
+            resourceId: d.text("id"),
+            price: databasePrice(catalog, d.text("type"), d.text("engine"), cSize),
+            quantity: 1,
+            since: parseLinodeTime(d.text("created"))
+        })
+    }
+
+    buckets := inv.rows("buckets")
+    if buckets.length > 0 {
+        var hasEarliest = false
+        var earliest = 0
+        for b in buckets {
+            parsed := parseLinodeTime(b.text("created"))
+            if parsed.kind() == "number" {
+                ms := parsed.asNum()
+                if !hasEarliest || ms < earliest {
+                    earliest = ms
+                    hasEarliest = true
+                }
+            }
+        }
+        out.push(Json {
+            service: svcObjectStorage(),
+            region: "",
+            resourceId: "",
+            price: regionalPrice(simpleType(catalog.rows("objectStorageTypes"), "objectstorage"), ""),
+            quantity: 1,
+            since: hasEarliest ? jsonValue(earliest) : jsonValue(null)
+        })
+    }
+
+    resType := simpleType(catalog.rows("reservedIpTypes"), "reserved-ipv4")
+    for ip in inv.rows("reservedIps") {
+        out.push(Json {
+            service: svcReservedIps(),
+            region: ip.text("region"),
+            resourceId: ip.text("address"),
+            price: regionalPrice(resType, ip.text("region")),
+            quantity: 1,
+            since: null
+        })
+    }
+
+    return out
+}
+
+func addUninvoicedPeriod(
+    rowMap: Dict<Json>,
+    rowKeys: string[],
+    inventory: Json,
+    catalog: Json,
+    balanceUninvoiced: number,
+    periodStart: number,
+    nowMs: number,
+    costRange: Json
+) void {
+    if nowMs <= periodStart { return }
+    periodDays := daysBetween(isoDay(periodStart), isoDay(nowMs))
+    var estimated = 0
+
+    for item in accruingItems(inventory, catalog) {
+        p := item.get("price")
+        hVal := p.get("hourly")
+        if hVal.kind() != "number" { continue }
+        hourly := hVal.asNum()
+        sinceVal := item.get("since")
+        start := sinceVal.kind() == "number" ? max(periodStart, sinceVal.asNum()) : periodStart
+        if start >= nowMs { continue }
+
+        qty := item.num("quantity")
+        mVal := p.get("monthly")
+        hasCap := mVal.kind() == "number"
+        capPerMonth := hasCap ? mVal.asNum() * qty : 0
+
+        spentInMonth := dict<number>()
+        var t = dayStart(start)
+        for t < nowMs {
+            segStart := max(t, start)
+            segEnd := min(t + DAY_MS, nowMs)
+            if segEnd > segStart {
+                hours := (segEnd - segStart) / 3600000
+                day := isoDay(t)
+                monthKey := substring(day, 0, 7)
+                spent := spentInMonth.getOr(monthKey, 0)
+                rawCost := hourly * qty * hours
+                cost := hasCap ? min(rawCost, max(0, capPerMonth - spent)) : rawCost
+                spentInMonth.put(monthKey, spent + cost)
+                estimated = estimated + cost
+                if inRange(day, costRange) {
+                    addRow(
+                        rowMap,
+                        rowKeys,
+                        day,
+                        item.text("service"),
+                        item.text("region"),
+                        item.text("resourceId"),
+                        "usage",
+                        cost,
+                        0,
+                        ""
+                    )
+                }
+            }
+            t = t + DAY_MS
+        }
+    }
+
+    residual := balanceUninvoiced - estimated
+    if abs(residual) < 0.01 || periodDays.length == 0 { return }
+    perDay := residual / periodDays.length
+    svc := residual > 0 ? otherUninvoiced() : uninvoicedAdjustments()
+    cType := residual > 0 ? "usage" : "adjustment"
+    for day in periodDays {
+        if !inRange(day, costRange) { continue }
+        addRow(rowMap, rowKeys, day, svc, "", "", cType, perDay, 0, "")
+    }
+}
+
+export func openPeriodStart(newestItems: Json[], newestInvoice: Json, nowMs: number) number {
+    nowIso := isoFromMillis(nowMs)
+    year := parseIntOr(substring(nowIso, 0, 4), 2026)
+    month := parseIntOr(substring(nowIso, 5, 7), 1)
+    firstOfMonth := utcMillis(year, month, 1)
+
+    var hasCovered = false
+    var lastCovered = 0
+    for it in newestItems {
+        parsedTo := parseLinodeTime(it.text("to"))
+        if parsedTo.kind() == "number" {
+            toMs := parsedTo.asNum()
+            if !hasCovered || toMs > lastCovered {
+                lastCovered = toMs
+                hasCovered = true
+            }
+        }
+    }
+    if !hasCovered && newestInvoice.present() && newestInvoice.kind() == "object" {
+        lastCovered = invoiceFallbackSpan(newestInvoice.text("date"), nowMs).num("toMs")
+        hasCovered = true
+    }
+    if !hasCovered { return firstOfMonth }
+    nextMs := dayStart(lastCovered) + DAY_MS
+    floorMs := utcMillis(year, month - 1, 1)
+    return min(max(nextMs, floorMs), nowMs)
+}
+
+func safeList(cfg: Json, http: HttpHostServices, path: string) Json {
+    res := linodeGetAll(cfg, http, path, "data", Json {}, Json {}, false)
+    if res.flag("ok") { return res }
+    st := res.num("status")
+    if !res.flag("incompleteList") && (st == 401 || st == 403 || st == 404) {
+        return Json { ok: true, items: [] }
+    }
+    return res
+}
+
+func loadInventory(cfg: Json, http: HttpHostServices) Json {
+    linRes := linodeGetAll(cfg, http, "/linode/instances", "data", Json {}, Json {}, false)
+    if !linRes.flag("ok") { return linRes }
+    volRes := safeList(cfg, http, "/volumes")
+    if !volRes.flag("ok") { return volRes }
+    nbRes := safeList(cfg, http, "/nodebalancers")
+    if !nbRes.flag("ok") { return nbRes }
+    lkeRes := safeList(cfg, http, "/lke/clusters")
+    if !lkeRes.flag("ok") { return lkeRes }
+    dbRes := safeList(cfg, http, "/databases/instances")
+    if !dbRes.flag("ok") { return dbRes }
+    bktRes := safeList(cfg, http, "/object-storage/buckets")
+    if !bktRes.flag("ok") { return bktRes }
+    ipRes := safeList(cfg, http, "/networking/reserved/ips")
+    if !ipRes.flag("ok") { return ipRes }
+
+    return Json {
+        ok: true,
+        inventory: Json {
+            linodes: linRes.rows("items"),
+            volumes: volRes.rows("items"),
+            nodeBalancers: nbRes.rows("items"),
+            lkeClusters: lkeRes.rows("items"),
+            databases: dbRes.rows("items"),
+            buckets: bktRes.rows("items"),
+            reservedIps: ipRes.rows("items")
+        }
+    }
+}
+
+export func fetchLinodeCostData(
+    cfg: Json,
+    http: HttpHostServices,
+    getCatalog: () => Json,
+    costRange: Json,
+    nowMsOpt: number
+) Json {
+    nowMs := nowMsOpt > 0 ? nowMsOpt : now()
+    rowMap := dict<Json>()
+    var rowKeys: string[] = []
+
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    toMs := isoMillis(toDate + "T00:00:00Z") + 40 * DAY_MS
+    toFilterIso := substring(isoFromMillis(toMs), 0, 19)
+
+    invFilter := xFilter(Json {
+        "+and": [
+            Json { date: Json { "+gte": fromDate + "T00:00:00" } },
+            Json { date: Json { "+lte": toFilterIso } }
+        ]
+    })
+    invRes := linodeGetAll(cfg, http, "/account/invoices", "data", Json {}, invFilter, false)
+    if !invRes.flag("ok") { return invRes }
+
+    itemsById := dict<Json[]>()
+    for inv in invRes.rows("items") {
+        invId := inv.text("id")
+        itRes := linodeGetAll(cfg, http, "/account/invoices/" + invId + "/items", "data", Json {}, Json {}, false)
+        if !itRes.flag("ok") { return itRes }
+        items := itRes.rows("items")
+        itemsById.put(invId, items)
+        addInvoiceItems(rowMap, rowKeys, items, costRange, invoiceFallbackSpan(inv.text("date"), nowMs))
+    }
+
+    newestRes := linodeGet(
+        cfg,
+        http,
+        "/account/invoices",
+        Json { page: 1, page_size: 25 },
+        xFilter(Json { "+order_by": "date", "+order": "desc" })
+    )
+    if !newestRes.flag("ok") { return newestRes }
+    checkedNewest := requireListPage(newestRes.get("body"), "Linode", "/account/invoices", "data")
+    if !checkedNewest.flag("ok") {
+        return Json { ok: false, error: checkedNewest.text("error"), incompleteList: true }
+    }
+    newestRows := checkedNewest.rows("items")
+    newest := newestRows.length > 0 ? newestRows[0] : jsonValue(null)
+    var newestItems: Json[] = []
+    if newest.present() {
+        nid := newest.text("id")
+        if itemsById.has(nid) {
+            newestItems = itemsById.getOr(nid, [])
+        } else {
+            niRes := linodeGetAll(cfg, http, "/account/invoices/" + nid + "/items", "data", Json {}, Json {}, false)
+            if !niRes.flag("ok") { return niRes }
+            newestItems = niRes.rows("items")
+        }
+    }
+
+    periodStart := openPeriodStart(newestItems, newest, nowMs)
+    if toDate >= isoDay(periodStart) && fromDate <= isoDay(nowMs) {
+        accRes := linodeGet(cfg, http, "/account", Json {}, Json {})
+        if !accRes.flag("ok") { return accRes }
+        invDataRes := loadInventory(cfg, http)
+        if !invDataRes.flag("ok") { return invDataRes }
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return catRes }
+
+        accBody := accRes.get("body")
+        uninvField := accBody.get("balance_uninvoiced")
+        var balUninvoiced = 0
+        if uninvField.kind() == "number" && finite(uninvField.asNum()) {
+            balUninvoiced = uninvField.asNum()
+        } else if uninvField.kind() == "string" {
+            p := parseNum(uninvField.asText())
+            if p.kind() == "number" { balUninvoiced = p.asNum() }
+        }
+        addUninvoicedPeriod(
+            rowMap,
+            rowKeys,
+            invDataRes.get("inventory"),
+            catRes.get("catalog"),
+            balUninvoiced,
+            periodStart,
+            nowMs,
+            costRange
+        )
+    }
+
+    return Json { ok: true, rows: buildRows(rowMap, rowKeys) }
+}

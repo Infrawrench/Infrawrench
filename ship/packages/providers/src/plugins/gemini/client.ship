@@ -1,0 +1,1574 @@
+import { jsonValue } from "std/json"
+import { fromBase64 } from "std/bytes"
+import { trim, split, join, startsWith, contains, toLower, len } from "std/str"
+import { trunc, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes, dict } from "std/collections"
+import { externalIdOf, formatBytes, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    geminiBaseUrl,
+    geminiApiConfig,
+    geminiPickerMaxPages,
+    geminiRequest,
+    walkGeminiPages,
+    modelSegment,
+    modelPath
+} from "./api"
+import {
+    geminiPcmSampleRate,
+    geminiPcmChannels,
+    geminiPcmBitsPerSample,
+    padBase64,
+    pcmToWavBase64,
+    geminiPcmDurationSeconds
+} from "./audio"
+import {
+    defaultVoice,
+    ttsModels,
+    defaultTtsModel,
+    defaultSttModel,
+    ttsLanguages,
+    maxInlineAudioBytes,
+    audioTokensPerSecond,
+    webhookEvents
+} from "./speech_catalog"
+import {
+    shortName,
+    parseEvents,
+    formatTokens,
+    prettyBatchState,
+    renderGeminiDetail,
+    renderGeminiSidebarItem
+} from "./render"
+
+func numOrZero(val: Json) number {
+    if val.kind() == "number" && finite(val.asNum()) { return val.asNum() }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        parsed := parseNumber(val.asText())
+        if finite(parsed) { return parsed }
+    }
+    return 0
+}
+
+func transcriptionPrompt(language: string) string {
+    base := "Transcribe this audio verbatim. Reply with the transcript only, with no preamble, commentary or formatting."
+    if language == "" { return base }
+    return base + " The audio is in " + language + "; transcribe it in that language and do not translate it."
+}
+
+func isContainerMime(mimeType: string) bool {
+    containers := [
+        "audio/wav",
+        "audio/mp3",
+        "audio/mpeg",
+        "audio/aac",
+        "audio/ogg",
+        "audio/flac",
+        "audio/m4a",
+        "audio/opus"
+    ]
+    return includes(containers, mimeType)
+}
+
+func extensionForContainer(mimeType: string) string {
+    if mimeType == "audio/mpeg" || mimeType == "audio/mp3" { return "mp3" }
+    if mimeType == "audio/m4a" { return "m4a" }
+    parts := split(mimeType, "/")
+    return parts.length > 1 && parts[1] != "" ? parts[1] : "audio"
+}
+
+func ttsModelFor(modelId: string) string {
+    if modelId != "" && contains(modelId, "-tts") { return modelId }
+    return defaultTtsModel()
+}
+
+func sttModelFor(modelId: string) string {
+    if modelId != "" && !contains(modelId, "-tts") { return modelId }
+    return defaultSttModel()
+}
+
+func summariseSynthesis(
+    model: string,
+    voice: string,
+    textLen: number,
+    usage: Json,
+    sampleRate: number,
+    channels: number,
+    hasDuration: bool,
+    durationSeconds: number
+) string {
+    chLabel := channels == 1 ? "mono" : ("" + channels + "ch")
+    var parts: string[] = [
+        voice + " · " + model,
+        "" + textLen + " characters",
+        "" + sampleRate + " Hz " + chLabel
+    ]
+    if hasDuration {
+        parts.push(fixed(durationSeconds, 1) + "s")
+    }
+    totalTokens := usage.kind() == "object" ? usage.num("total_tokens") : 0
+    if totalTokens > 0 {
+        parts.push("" + totalTokens + " tokens")
+    }
+    return join(parts, " · ")
+}
+
+func enrichTranscriptionError(message: string, mimeType: string) string {
+    undocumented := startsWith(mimeType, "audio/webm") || startsWith(mimeType, "audio/mp4")
+    if undocumented && testPattern("400|INVALID_ARGUMENT|unsupported", "i", message) {
+        return message + "\n\nGemini rejected " + mimeType + ". Google documents WAV, MP3, AIFF, AAC, OGG and " +
+            "FLAC as accepted audio input, and that is what your browser's recorder does not produce " +
+            "(WebM on Chrome, Edge and Firefox; MP4 on Safari). Upload a file in one of the six " +
+            "documented formats instead."
+    }
+    return message
+}
+
+func joinStringArray(items: Json[], sep: string) string {
+    var out: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, sep)
+}
+
+func mapModel(accountId: string, model: Json, timestamp: string) Json {
+    name := model.text("name")
+    shortId := shortName(name)
+    display := model.text("displayName") != "" ? model.text("displayName") : shortId
+    return Json {
+        id: accountId + ":model:" + shortId,
+        pluginId: "gemini",
+        resourceTypeId: "model",
+        accountId,
+        displayName: display,
+        fields: Json {
+            name,
+            baseModelId: model.text("baseModelId"),
+            displayName: model.text("displayName"),
+            version: model.text("version"),
+            descriptionText: model.text("description"),
+            inputTokenLimit: numOrZero(model.get("inputTokenLimit")),
+            outputTokenLimit: numOrZero(model.get("outputTokenLimit")),
+            supportedGenerationMethods: joinStringArray(model.rows("supportedGenerationMethods"), ", "),
+            thinking: model.flag("thinking"),
+            temperature: numOrZero(model.get("temperature")),
+            maxTemperature: numOrZero(model.get("maxTemperature")),
+            topP: numOrZero(model.get("topP")),
+            topK: numOrZero(model.get("topK"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: shortId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapTunedModel(accountId: string, model: Json, timestamp: string) Json {
+    name := model.text("name")
+    shortId := shortName(name)
+    display := model.text("displayName") != "" ? model.text("displayName") : shortId
+    src := model.get("tunedModelSource")
+    baseModel := model.text("baseModel") != "" ? model.text("baseModel") : src.text("baseModel")
+    task := model.get("tuningTask")
+    hyper := task.get("hyperparameters")
+    createdAt := model.text("createTime") != "" ? model.text("createTime") : timestamp
+    updatedAt := model.text("updateTime") != "" ? model.text("updateTime") : timestamp
+    return Json {
+        id: accountId + ":tuned-model:" + shortId,
+        pluginId: "gemini",
+        resourceTypeId: "tuned-model",
+        accountId,
+        displayName: display,
+        fields: Json {
+            name,
+            displayName: model.text("displayName"),
+            state: model.text("state"),
+            baseModel,
+            sourceTunedModel: src.text("tunedModel"),
+            descriptionText: model.text("description"),
+            createTime: model.text("createTime"),
+            updateTime: model.text("updateTime"),
+            temperature: numOrZero(model.get("temperature")),
+            topP: numOrZero(model.get("topP")),
+            topK: numOrZero(model.get("topK")),
+            epochCount: numOrZero(hyper.get("epochCount")),
+            batchSize: numOrZero(hyper.get("batchSize")),
+            learningRate: numOrZero(hyper.get("learningRate")),
+            tuningStartTime: task.text("startTime"),
+            tuningCompleteTime: task.text("completeTime")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: shortId,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapFile(accountId: string, file: Json, timestamp: string) Json {
+    name := file.text("name")
+    shortId := shortName(name)
+    display := file.text("displayName") != "" ? file.text("displayName") : shortId
+    sizeStr := file.text("sizeBytes") != "" ? file.text("sizeBytes") : "0"
+    createdAt := file.text("createTime") != "" ? file.text("createTime") : timestamp
+    updatedAt := file.text("updateTime") != "" ? file.text("updateTime") : timestamp
+    return Json {
+        id: accountId + ":file:" + shortId,
+        pluginId: "gemini",
+        resourceTypeId: "file",
+        accountId,
+        displayName: display,
+        fields: Json {
+            name,
+            displayName: file.text("displayName"),
+            mimeType: file.text("mimeType"),
+            sizeBytes: sizeStr,
+            state: file.text("state"),
+            source: file.text("source"),
+            createTime: file.text("createTime"),
+            updateTime: file.text("updateTime"),
+            expirationTime: file.text("expirationTime"),
+            sha256Hash: file.text("sha256Hash"),
+            uri: file.text("uri"),
+            downloadUri: file.text("downloadUri"),
+            errorMessage: file.get("error").text("message")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: shortId,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapCachedContent(accountId: string, cache: Json, timestamp: string) Json {
+    name := cache.text("name")
+    shortId := shortName(name)
+    display := cache.text("displayName") != "" ? cache.text("displayName") : shortId
+    createdAt := cache.text("createTime") != "" ? cache.text("createTime") : timestamp
+    updatedAt := cache.text("updateTime") != "" ? cache.text("updateTime") : timestamp
+    return Json {
+        id: accountId + ":cached-content:" + shortId,
+        pluginId: "gemini",
+        resourceTypeId: "cached-content",
+        accountId,
+        displayName: display,
+        fields: Json {
+            name,
+            displayName: cache.text("displayName"),
+            model: cache.text("model"),
+            totalTokenCount: numOrZero(cache.get("usageMetadata").get("totalTokenCount")),
+            ttl: cache.text("ttl"),
+            expireTime: cache.text("expireTime"),
+            createTime: cache.text("createTime"),
+            updateTime: cache.text("updateTime")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: shortId,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapBatch(accountId: string, operation: Json, timestamp: string) Json {
+    name := operation.text("name")
+    shortId := shortName(name)
+    batch := operation.get("metadata")
+    stats := batch.get("batchStats")
+    display := batch.text("displayName") != "" ? batch.text("displayName") : shortId
+    createdAt := batch.text("createTime") != "" ? batch.text("createTime") : timestamp
+    updatedAt := batch.text("updateTime") != "" ? batch.text("updateTime") : timestamp
+    return Json {
+        id: accountId + ":batch:" + shortId,
+        pluginId: "gemini",
+        resourceTypeId: "batch",
+        accountId,
+        displayName: display,
+        fields: Json {
+            name,
+            displayName: batch.text("displayName"),
+            priority: numOrZero(batch.get("priority")),
+            model: batch.text("model"),
+            state: batch.text("state"),
+            done: operation.flag("done"),
+            createTime: batch.text("createTime"),
+            updateTime: batch.text("updateTime"),
+            endTime: batch.text("endTime"),
+            requestCount: numOrZero(stats.get("requestCount")),
+            pendingRequestCount: numOrZero(stats.get("pendingRequestCount")),
+            successfulRequestCount: numOrZero(stats.get("successfulRequestCount")),
+            failedRequestCount: numOrZero(stats.get("failedRequestCount")),
+            inputFileName: batch.get("inputConfig").text("fileName"),
+            outputFileName: batch.get("output").text("responsesFile"),
+            errorMessage: operation.get("error").text("message")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: shortId,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapFileSearchStore(accountId: string, store: Json, timestamp: string) Json {
+    name := store.text("name")
+    shortId := shortName(name)
+    display := store.text("displayName") != "" ? store.text("displayName") : shortId
+    sizeStr := store.text("sizeBytes") != "" ? store.text("sizeBytes") : "0"
+    createdAt := store.text("createTime") != "" ? store.text("createTime") : timestamp
+    updatedAt := store.text("updateTime") != "" ? store.text("updateTime") : timestamp
+    return Json {
+        id: accountId + ":file-search-store:" + shortId,
+        pluginId: "gemini",
+        resourceTypeId: "file-search-store",
+        accountId,
+        displayName: display,
+        fields: Json {
+            name,
+            displayName: store.text("displayName"),
+            embeddingModel: store.text("embeddingModel"),
+            createTime: store.text("createTime"),
+            updateTime: store.text("updateTime"),
+            activeDocumentsCount: numOrZero(store.get("activeDocumentsCount")),
+            pendingDocumentsCount: numOrZero(store.get("pendingDocumentsCount")),
+            failedDocumentsCount: numOrZero(store.get("failedDocumentsCount")),
+            sizeBytes: sizeStr
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: shortId,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapFileSearchDocument(accountId: string, storeName: string, doc: Json, timestamp: string) Json {
+    name := doc.text("name")
+    display := doc.text("displayName") != "" ? doc.text("displayName") : shortName(name)
+    sizeStr := doc.text("sizeBytes") != "" ? doc.text("sizeBytes") : "0"
+    metaVal := doc.get("customMetadata")
+    metaStr := metaVal.kind() == "array" && metaVal.list().length > 0 ? metaVal.encode() : ""
+    createdAt := doc.text("createTime") != "" ? doc.text("createTime") : timestamp
+    updatedAt := doc.text("updateTime") != "" ? doc.text("updateTime") : timestamp
+    return Json {
+        id: accountId + ":file-search-document:" + name,
+        pluginId: "gemini",
+        resourceTypeId: "file-search-document",
+        accountId,
+        displayName: display,
+        parentResourceId: accountId + ":file-search-store:" + shortName(storeName),
+        fields: Json {
+            name,
+            displayName: doc.text("displayName"),
+            storeName,
+            mimeType: doc.text("mimeType"),
+            state: doc.text("state"),
+            sizeBytes: sizeStr,
+            createTime: doc.text("createTime"),
+            updateTime: doc.text("updateTime"),
+            customMetadata: metaStr
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: name,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapWebhook(accountId: string, hook: Json, timestamp: string) Json {
+    id := hook.text("id")
+    display := hook.text("name") != "" ? hook.text("name") : (hook.text("uri") != "" ? hook.text("uri") : id)
+    var secretParts: string[] = []
+    for sec in hook.rows("signing_secrets") {
+        truncSec := sec.text("truncated_secret") != "" ? sec.text("truncated_secret") : "?"
+        exp := sec.text("expire_time")
+        secretParts.push(exp != "" ? truncSec + " (expires " + exp + ")" : truncSec)
+    }
+    createdAt := hook.text("create_time") != "" ? hook.text("create_time") : timestamp
+    updatedAt := hook.text("update_time") != "" ? hook.text("update_time") : timestamp
+    return Json {
+        id: accountId + ":webhook:" + id,
+        pluginId: "gemini",
+        resourceTypeId: "webhook",
+        accountId,
+        displayName: display,
+        fields: Json {
+            displayName: hook.text("name"),
+            uri: hook.text("uri"),
+            subscribedEvents: joinStringArray(hook.rows("subscribed_events"), ", "),
+            state: hook.text("state"),
+            signingSecrets: join(secretParts, ", "),
+            createTime: hook.text("create_time"),
+            updateTime: hook.text("update_time")
+        },
+        resolvedOutputs: Json { webhookId: id, uri: hook.text("uri") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapVoice(accountId: string, voice: Json, timestamp: string) Json {
+    id := voice.text("id")
+    display := voice.text("display_name") != "" ? voice.text("display_name") : id
+    return Json {
+        id: accountId + ":voice:" + id,
+        pluginId: "gemini",
+        resourceTypeId: "voice",
+        accountId,
+        displayName: display,
+        fields: Json {
+            displayName: voice.text("display_name"),
+            voiceId: id,
+            type: voice.text("type"),
+            model: voice.text("model"),
+            prompt: voice.get("prompted").text("input"),
+            languageCode: voice.text("language_code"),
+            gender: voice.text("gender"),
+            accent: voice.text("accent"),
+            persona: voice.text("persona"),
+            pitch: voice.text("pitch"),
+            description: voice.text("description"),
+            expireTime: voice.text("expire_time")
+        },
+        resolvedOutputs: Json { voiceId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func createGeminiClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    cfg := geminiApiConfig(apiKey, caCert)
+
+    fetchModels := (pickerOnly: bool) => {
+        maxPages := pickerOnly ? geminiPickerMaxPages() : 0
+        return walkGeminiPages(cfg, http, "/models", "models", 1000, maxPages, pickerOnly, false, Json {})
+    }
+
+    fetchTunedModels := () => {
+        return walkGeminiPages(cfg, http, "/tunedModels", "tunedModels", 1000, 0, false, false, Json {})
+    }
+
+    fetchFiles := (pickerOnly: bool) => {
+        maxPages := pickerOnly ? geminiPickerMaxPages() : 0
+        return walkGeminiPages(cfg, http, "/files", "files", 100, maxPages, pickerOnly, false, Json {})
+    }
+
+    fetchCachedContents := () => {
+        return walkGeminiPages(cfg, http, "/cachedContents", "cachedContents", 1000, 0, false, false, Json {})
+    }
+
+    fetchBatches := () => {
+        return walkGeminiPages(cfg, http, "/batches", "operations", 100, 0, false, false, Json {})
+    }
+
+    fetchFileSearchStores := (pickerOnly: bool) => {
+        maxPages := pickerOnly ? geminiPickerMaxPages() : 0
+        return walkGeminiPages(cfg, http, "/fileSearchStores", "fileSearchStores", 20, maxPages, pickerOnly, false, Json {})
+    }
+
+    fetchFileSearchDocuments := (storeName: string) => {
+        return walkGeminiPages(cfg, http, "/" + storeName + "/documents", "documents", 20, 0, false, false, Json {})
+    }
+
+    fetchWebhooks := () => {
+        return walkGeminiPages(cfg, http, "/webhooks", "webhooks", 1000, 0, false, true, Json {})
+    }
+
+    fetchCustomVoices := (pickerOnly: bool) => {
+        maxPages := pickerOnly ? geminiPickerMaxPages() : 0
+        return walkGeminiPages(cfg, http, "/voices", "voices", 1000, maxPages, pickerOnly, true, Json {
+            type: ["prompted", "replicated"]
+        })
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        timestamp := isoFromMillis(now())
+        if typeId == "model" {
+            res := fetchModels(false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") {
+                if m.text("name") != "" { out.push(mapModel(accountId, m, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "tuned-model" {
+            res := fetchTunedModels()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") {
+                if m.text("name") != "" { out.push(mapTunedModel(accountId, m, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "file" {
+            res := fetchFiles(false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for f in res.rows("items") {
+                if f.text("name") != "" { out.push(mapFile(accountId, f, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "cached-content" {
+            res := fetchCachedContents()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.rows("items") {
+                if c.text("name") != "" { out.push(mapCachedContent(accountId, c, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "batch" {
+            res := fetchBatches()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for op in res.rows("items") {
+                if op.text("name") != "" { out.push(mapBatch(accountId, op, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "file-search-store" {
+            res := fetchFileSearchStores(false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for st in res.rows("items") {
+                if st.text("name") != "" { out.push(mapFileSearchStore(accountId, st, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "file-search-document" {
+            storesRes := fetchFileSearchStores(false)
+            if !storesRes.flag("ok") { return storesRes }
+            var out: Json[] = []
+            for st in storesRes.rows("items") {
+                storeName := st.text("name")
+                if storeName == "" { continue }
+                docsRes := fetchFileSearchDocuments(storeName)
+                if !docsRes.flag("ok") {
+                    if docsRes.num("status") == 404 || startsWith(docsRes.text("error"), "Gemini API error 404 ") {
+                        continue
+                    }
+                    return docsRes
+                }
+                for doc in docsRes.rows("items") {
+                    if doc.text("name") != "" {
+                        out.push(mapFileSearchDocument(accountId, storeName, doc, timestamp))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "webhook" {
+            res := fetchWebhooks()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for h in res.rows("items") {
+                if h.text("id") != "" { out.push(mapWebhook(accountId, h, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "voice" {
+            res := fetchCustomVoices(false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for v in res.rows("items") {
+                if v.text("id") != "" && v.text("type") != "prebuilt" {
+                    out.push(mapVoice(accountId, v, timestamp))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, items: [], error: "Gemini plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    findResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        for item in res.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, error: "Gemini plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    fetchAudioCapableModelOptions := () => {
+        var out: Json[] = []
+        res := fetchModels(true)
+        if !res.flag("ok") { return out }
+        for m in res.rows("items") {
+            name := m.text("name")
+            if name == "" { continue }
+            var hasGen = false
+            for meth in m.rows("supportedGenerationMethods") {
+                if meth.asText() == "generateContent" { hasGen = true }
+            }
+            if !hasGen { continue }
+            id := shortName(name)
+            if contains(id, "-tts") || contains(id, "embedding") || contains(id, "aqa") { continue }
+            out.push(Json {
+                id,
+                label: m.text("displayName") != "" ? m.text("displayName") : id,
+                description: "Transcription"
+            })
+        }
+        return out
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        found := findResourceInternal(typeId, resourceId, accountId)
+        if !found.flag("ok") { return found }
+        resource := found.get("resource")
+        if typeId == "model" {
+            sttModels := fetchAudioCapableModelOptions()
+            voicesRes := fetchCustomVoices(true)
+            var voiceOptions: Json[] = []
+            if voicesRes.flag("ok") {
+                for v in voicesRes.rows("items") {
+                    vid := v.text("id")
+                    if vid == "" { continue }
+                    vtype := v.text("type") != "" ? v.text("type") : "voice"
+                    lang := v.text("language_code")
+                    desc := "Custom " + vtype + (lang != "" ? " · " + lang : "")
+                    voiceOptions.push(Json {
+                        id: vid,
+                        label: v.text("display_name") != "" ? v.text("display_name") : vid,
+                        description: desc
+                    })
+                }
+            }
+            var outputs = resource.get("resolvedOutputs")
+            if outputs.kind() != "object" { outputs = Json {} }
+            outputs = outputs.set("__sttModels__", jsonValue(jsonValue(sttModels).encode()))
+            outputs = outputs.set("__customVoices__", jsonValue(jsonValue(voiceOptions).encode()))
+            return Json { ok: true, resource: resource.set("resolvedOutputs", outputs) }
+        }
+        return Json { ok: true, resource }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+
+        if typeId != "webhook" || formatId != "signing-secret" {
+            return ClientReply.Err("Gemini plugin: no credential format \"" + formatId + "\" for type \"" + typeId + "\"", 0)
+        }
+        id := externalIdOf(resourceId)
+        res := geminiRequest(
+            cfg,
+            http,
+            "POST",
+            "/webhooks/" + encodeUrlComponent(id) + ":rotateSigningSecret",
+            Json {},
+            Json { revocation_behavior: "revoke_previous_secrets_after_h24" }
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        secret := res.get("body").text("secret")
+        if secret == "" {
+            return ClientReply.Err("Gemini plugin: the rotation returned no secret", 0)
+        }
+        return ClientReply.Ok(Json {
+            content: secret,
+            filename: "gemini-" + id + "-webhook-secret.txt",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Webhook ID", value: id },
+                Json { label: "Signing Secret", value: secret, sensitive: true, hint: "Only shown once" }
+            ],
+            warning: "Save this secret now; Gemini only ever shows a truncated version again. Previous secrets stop working in 24 hours."
+        })
+    })
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        text := trim(payload.text("text"))
+        if text == "" {
+            return ClientReply.Err("Gemini plugin: nothing to synthesize", 0)
+        }
+        model := ttsModelFor(payload.text("modelId"))
+        voice := payload.text("voiceId") != "" ? payload.text("voiceId") : defaultVoice()
+
+        res := geminiRequest(cfg, http, "POST", "/interactions", Json {}, Json {
+            model,
+            input: text,
+            response_format: Json { type: "audio" },
+            generation_config: Json {
+                speech_config: [Json { voice }]
+            }
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+
+        interaction := res.get("body").get("interaction")
+        audio := interaction.get("output_audio")
+        b64 := audio.text("data")
+        if b64 == "" {
+            var ids: string[] = []
+            for tm in ttsModels() { ids.push(tm.text("id")) }
+            return ClientReply.Err(
+                "Gemini plugin: " + model + " returned no audio. TTS is only available on the *-tts models; " +
+                "pick one of " + join(ids, ", ") + ".",
+                0
+            )
+        }
+
+        reportedMime := toLower(audio.text("mime_type"))
+        sampleRate := audio.get("sample_rate").kind() == "number" ? audio.num("sample_rate") : geminiPcmSampleRate()
+        channels := audio.get("channels").kind() == "number" ? audio.num("channels") : geminiPcmChannels()
+        usage := interaction.get("usage")
+        reqId := interaction.text("id")
+
+        if isContainerMime(reportedMime) {
+            var out = Json {
+                audioBase64: b64,
+                mimeType: reportedMime,
+                fileName: "gemini-" + toLower(voice) + "." + extensionForContainer(reportedMime),
+                summary: summariseSynthesis(model, voice, len(text), usage, sampleRate, channels, false, 0),
+                characters: len(text)
+            }
+            if reqId != "" { out = out.set("requestId", jsonValue(reqId)) }
+            return ClientReply.Ok(out)
+        }
+
+        wavRes := pcmToWavBase64(b64, sampleRate, channels, geminiPcmBitsPerSample())
+        if !wavRes.flag("ok") { return ClientReply.Err(wavRes.text("error"), 0) }
+
+        hasDur := sampleRate == geminiPcmSampleRate() && channels == geminiPcmChannels()
+        durSec := hasDur ? geminiPcmDurationSeconds(wavRes.num("pcmByteLength")) : 0
+        var out = Json {
+            audioBase64: wavRes.text("wavBase64"),
+            mimeType: "audio/wav",
+            fileName: "gemini-" + toLower(voice) + ".wav",
+            summary: summariseSynthesis(model, voice, len(text), usage, sampleRate, channels, hasDur, durSec),
+            characters: len(text)
+        }
+        if reqId != "" { out = out.set("requestId", jsonValue(reqId)) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        audioB64 := payload.text("audioBase64")
+        decoded := fromBase64(padBase64(audioB64))
+        byteLength := decoded.present() ? decoded.size() : 0
+        if byteLength == 0 {
+            return ClientReply.Err("Gemini plugin: the audio clip was empty", 0)
+        }
+        if byteLength > maxInlineAudioBytes() {
+            return ClientReply.Err(
+                "Gemini plugin: the clip is " + formatBytes(byteLength) + ". Inline requests are capped " +
+                "at 20 MB including base64 overhead, so upload larger audio through the Files API and " +
+                "reference it with file_data instead.",
+                0
+            )
+        }
+
+        model := sttModelFor(payload.text("modelId"))
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "audio/wav"
+
+        res := geminiRequest(
+            cfg,
+            http,
+            "POST",
+            "/models/" + pathEncode(model) + ":generateContent",
+            Json {},
+            Json {
+                contents: [
+                    Json {
+                        role: "user",
+                        parts: [
+                            Json { text: transcriptionPrompt(payload.text("language")) },
+                            Json {
+                                inline_data: Json {
+                                    mime_type: mimeType,
+                                    data: audioB64
+                                }
+                            }
+                        ]
+                    }
+                ],
+                generationConfig: Json { temperature: 0 }
+            }
+        )
+        if !res.flag("ok") {
+            return ClientReply.Err(enrichTranscriptionError(res.text("error"), mimeType), res.num("status"))
+        }
+
+        body := res.get("body")
+        var textChunks: string[] = []
+        for cand in body.rows("candidates") {
+            for part in cand.get("content").rows("parts") {
+                if part.text("text") != "" {
+                    textChunks.push(part.text("text"))
+                }
+            }
+        }
+        transcript := trim(join(textChunks, ""))
+
+        usage := body.get("usageMetadata")
+        promptTokens := usage.num("promptTokenCount")
+        var summaryParts: string[] = ["Model " + model, formatBytes(byteLength), mimeType]
+        if promptTokens > 0 {
+            summaryParts.push("" + promptTokens + " input tokens")
+            secs := promptTokens / audioTokensPerSecond()
+            if secs >= 1 {
+                summaryParts.push("~" + fixed(secs, 1) + "s of audio")
+            }
+        }
+
+        var out = Json {
+            text: transcript,
+            summary: join(summaryParts, " · ")
+        }
+        if body.text("responseId") != "" {
+            out = out.set("requestId", jsonValue(body.text("responseId")))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "model" && outputKey == "endpoint" {
+                return ClientReply.Ok(jsonValue(geminiBaseUrl()))
+            }
+
+            found := findResourceInternal(typeId, resourceId, accountId)
+            if !found.flag("ok") { return ClientReply.Err(found.text("error"), found.num("status")) }
+            resource := found.get("resource")
+            fields := resource.get("fields")
+
+            if typeId == "model" {
+                if outputKey == "modelId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "modelName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "inputTokenLimit" { return ClientReply.Ok(jsonValue(fields.text("inputTokenLimit"))) }
+                if outputKey == "outputTokenLimit" { return ClientReply.Ok(jsonValue(fields.text("outputTokenLimit"))) }
+            }
+            if typeId == "tuned-model" {
+                if outputKey == "tunedModelId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "tunedModelName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "state" { return ClientReply.Ok(jsonValue(fields.text("state"))) }
+            }
+            if typeId == "file" {
+                if outputKey == "fileUri" { return ClientReply.Ok(jsonValue(fields.text("uri"))) }
+                if outputKey == "fileName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "mimeType" { return ClientReply.Ok(jsonValue(fields.text("mimeType"))) }
+                if outputKey == "state" { return ClientReply.Ok(jsonValue(fields.text("state"))) }
+            }
+            if typeId == "cached-content" {
+                if outputKey == "cachedContentName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "model" { return ClientReply.Ok(jsonValue(fields.text("model"))) }
+                if outputKey == "totalTokenCount" { return ClientReply.Ok(jsonValue(fields.text("totalTokenCount"))) }
+            }
+            if typeId == "batch" {
+                if outputKey == "batchName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "state" { return ClientReply.Ok(jsonValue(fields.text("state"))) }
+                if outputKey == "outputFileName" { return ClientReply.Ok(jsonValue(fields.text("outputFileName"))) }
+            }
+            if typeId == "file-search-store" {
+                if outputKey == "fileSearchStoreName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "activeDocumentsCount" { return ClientReply.Ok(jsonValue(fields.text("activeDocumentsCount"))) }
+            }
+            if typeId == "file-search-document" {
+                if outputKey == "documentName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "state" { return ClientReply.Ok(jsonValue(fields.text("state"))) }
+            }
+            if typeId == "webhook" {
+                if outputKey == "webhookId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "uri" { return ClientReply.Ok(jsonValue(fields.text("uri"))) }
+            }
+            if typeId == "voice" && outputKey == "voiceId" {
+                return ClientReply.Ok(jsonValue(resource.text("externalId")))
+            }
+            return ClientReply.Err("Gemini plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+
+            if typeId == "file-search-store" {
+                modelsRes := fetchModels(true)
+                var embedOpts: Json[] = [Json { id: "", label: "Service default" }]
+                if modelsRes.flag("ok") {
+                    for m in modelsRes.rows("items") {
+                        name := m.text("name")
+                        if name == "" { continue }
+                        var hasEmbed = false
+                        for meth in m.rows("supportedGenerationMethods") {
+                            if meth.asText() == "embedContent" { hasEmbed = true }
+                        }
+                        if hasEmbed {
+                            embedOpts.push(Json {
+                                id: name,
+                                label: m.text("displayName") != "" ? m.text("displayName") : shortName(name)
+                            })
+                        }
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "displayName",
+                            label: "Display Name",
+                            kind: "text",
+                            required: true,
+                            description: "Shown in Infrawrench and AI Studio. The resource name is generated."
+                        },
+                        Json {
+                            key: "embeddingModel",
+                            label: "Embedding Model",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: embedOpts,
+                            description: "The model that embeds every document in this store. Fixed once created."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "file-search-document" {
+                storesRes := fetchFileSearchStores(true)
+                if !storesRes.flag("ok") { return ClientReply.Err(storesRes.text("error"), storesRes.num("status")) }
+                filesRes := fetchFiles(true)
+                if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), filesRes.num("status")) }
+
+                parentStore := parentId != "" ? "fileSearchStores/" + externalIdOf(parentId) : ""
+                var storeOpts: Json[] = []
+                for st in storesRes.rows("items") {
+                    sname := st.text("name")
+                    if sname == "" { continue }
+                    storeOpts.push(Json {
+                        id: sname,
+                        label: st.text("displayName") != "" ? st.text("displayName") : shortName(sname)
+                    })
+                }
+                var fileOpts: Json[] = []
+                for fl in filesRes.rows("items") {
+                    fname := fl.text("name")
+                    if fname == "" || fl.text("state") == "FAILED" { continue }
+                    var descParts: string[] = []
+                    if fl.text("mimeType") != "" { descParts.push(fl.text("mimeType")) }
+                    if fl.text("sizeBytes") != "" { descParts.push(formatBytes(numOrZero(fl.get("sizeBytes")))) }
+                    fileOpts.push(Json {
+                        id: fname,
+                        label: fl.text("displayName") != "" ? fl.text("displayName") : shortName(fname),
+                        description: join(descParts, " · ")
+                    })
+                }
+
+                storeField := parentStore != "" ?
+                    Json {
+                        key: "storeName",
+                        label: "Store",
+                        kind: "text",
+                        required: true,
+                        hidden: true,
+                        defaultValue: parentStore
+                    } :
+                    Json {
+                        key: "storeName",
+                        label: "Store",
+                        kind: "select",
+                        required: true,
+                        options: storeOpts
+                    }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        storeField,
+                        Json {
+                            key: "fileName",
+                            label: "File",
+                            kind: "select",
+                            required: true,
+                            options: fileOpts,
+                            description: "A file already uploaded to the Files API. Files expire after 48 hours, but the imported document stays in the store."
+                        },
+                        Json {
+                            key: "maxTokensPerChunk",
+                            label: "Max Tokens per Chunk",
+                            kind: "number",
+                            required: false,
+                            minValue: 1,
+                            description: "Leave blank for the service's default chunking."
+                        },
+                        Json {
+                            key: "maxOverlapTokens",
+                            label: "Overlap Tokens",
+                            kind: "number",
+                            required: false,
+                            minValue: 0,
+                            showWhen: Json { fieldKey: "maxTokensPerChunk", fieldValuesNot: [""] }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "batch" {
+                modelsRes := fetchModels(true)
+                if !modelsRes.flag("ok") { return ClientReply.Err(modelsRes.text("error"), modelsRes.num("status")) }
+                filesRes := fetchFiles(true)
+                if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), filesRes.num("status")) }
+
+                var batchModels: Json[] = []
+                for m in modelsRes.rows("items") {
+                    mname := m.text("name")
+                    if mname == "" { continue }
+                    var hasBatch = false
+                    for meth in m.rows("supportedGenerationMethods") {
+                        if meth.asText() == "batchGenerateContent" { hasBatch = true }
+                    }
+                    if hasBatch {
+                        batchModels.push(Json {
+                            id: mname,
+                            label: m.text("displayName") != "" ? m.text("displayName") : shortName(mname)
+                        })
+                    }
+                }
+                var jsonlFiles: Json[] = []
+                for fl in filesRes.rows("items") {
+                    fname := fl.text("name")
+                    if fname == "" || fl.text("state") == "FAILED" { continue }
+                    mime := fl.text("mimeType")
+                    if mime != "" && !testPattern("jsonl|json|text/plain", "", mime) { continue }
+                    jsonlFiles.push(Json {
+                        id: fname,
+                        label: fl.text("displayName") != "" ? fl.text("displayName") : shortName(fname),
+                        description: fl.text("sizeBytes") != "" ? formatBytes(numOrZero(fl.get("sizeBytes"))) : ""
+                    })
+                }
+
+                var modelField = Json {
+                    key: "model",
+                    label: "Model",
+                    kind: "select",
+                    required: true,
+                    options: batchModels
+                }
+                if batchModels.length > 0 {
+                    modelField = modelField.set("defaultValue", jsonValue(batchModels[0].text("id")))
+                }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "displayName",
+                            label: "Display Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "nightly-eval"
+                        },
+                        modelField,
+                        Json {
+                            key: "inputFileName",
+                            label: "Input File",
+                            kind: "select",
+                            required: true,
+                            options: jsonlFiles,
+                            description: "A JSONL file uploaded to the Files API, one GenerateContentRequest per line with a `key`. Up to 2 GB."
+                        },
+                        Json {
+                            key: "priority",
+                            label: "Priority",
+                            kind: "number",
+                            required: false,
+                            description: "Higher-priority batches run first. Leave blank for 0."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "webhook" {
+                var policies: Json[] = []
+                for ev in webhookEvents() {
+                    evId := ev.text("id")
+                    parts := split(evId, ".")
+                    cat := parts.length > 0 ? parts[0] : evId
+                    policies.push(Json {
+                        id: evId,
+                        label: ev.text("label"),
+                        category: cat
+                    })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "displayName",
+                            label: "Name",
+                            kind: "text",
+                            required: false,
+                            placeholder: "batch-notifications"
+                        },
+                        Json {
+                            key: "uri",
+                            label: "Endpoint URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://example.com/gemini-webhook",
+                            description: "Receives a signed POST for each subscribed event and must answer 2xx."
+                        },
+                        Json {
+                            key: "subscribedEvents",
+                            label: "Events",
+                            kind: "policy-picker",
+                            required: true,
+                            policies,
+                            description: "The signing secret is not shown here. Use Get credentials on the new webhook to rotate one and copy it."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "voice" {
+                var langOpts: Json[] = [Json { id: "", label: "Unspecified" }]
+                for lang in ttsLanguages() {
+                    if lang.text("id") != "" {
+                        langOpts.push(Json { id: lang.text("id"), label: lang.text("label") })
+                    }
+                }
+                var modelOpts: Json[] = [Json { id: "", label: "Latest voice design model" }]
+                for tm in ttsModels() {
+                    if startsWith(tm.text("id"), "gemini-3.8") {
+                        modelOpts.push(Json { id: tm.text("id"), label: tm.text("label") })
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "displayName",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "Warm British Astronomer"
+                        },
+                        Json {
+                            key: "prompt",
+                            label: "Voice Description",
+                            kind: "text",
+                            multiline: true,
+                            required: true,
+                            placeholder: "A warm, thoughtful astronomer in his late 60s with a gentle British accent, speaking with quiet wonder.",
+                            description: "Describe permanent traits: age, timbre, accent, personality. Keep situational emotion for the per-request style instead."
+                        },
+                        Json {
+                            key: "gender",
+                            label: "Gender",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: [
+                                Json { id: "", label: "Unspecified" },
+                                Json { id: "female", label: "Female" },
+                                Json { id: "male", label: "Male" },
+                                Json { id: "neutral", label: "Neutral" }
+                            ]
+                        },
+                        Json {
+                            key: "languageCode",
+                            label: "Language",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: langOpts
+                        },
+                        Json {
+                            key: "model",
+                            label: "Design Model",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: modelOpts,
+                            description: "The finished voice works with every Gemini TTS model."
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Gemini plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            timestamp := isoFromMillis(now())
+
+            if typeId == "file-search-store" {
+                displayName := fields.text("displayName")
+                if displayName == "" {
+                    return ClientReply.Err("Gemini plugin: a display name is required", 0)
+                }
+                var body = Json { displayName }
+                if fields.text("embeddingModel") != "" {
+                    body = body.set("embeddingModel", jsonValue(fields.text("embeddingModel")))
+                }
+                res := geminiRequest(cfg, http, "POST", "/fileSearchStores", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapFileSearchStore(accountId, res.get("body"), timestamp))
+            }
+
+            if typeId == "file-search-document" {
+                storeName := fields.text("storeName")
+                fileName := fields.text("fileName")
+                if storeName == "" || fileName == "" {
+                    return ClientReply.Err("Gemini plugin: pick a store and a file", 0)
+                }
+                var body = Json { fileName }
+                maxTokRaw := trim(fields.text("maxTokensPerChunk"))
+                if maxTokRaw != "" {
+                    maxTok := parseNumber(maxTokRaw)
+                    if finite(maxTok) && maxTok > 0 {
+                        var ws = Json { maxTokensPerChunk: trunc(maxTok) }
+                        ovRaw := trim(fields.text("maxOverlapTokens"))
+                        if ovRaw != "" {
+                            ov := parseNumber(ovRaw)
+                            if finite(ov) && ov >= 0 {
+                                ws = ws.set("maxOverlapTokens", jsonValue(trunc(ov)))
+                            }
+                        }
+                        body = body.set("chunkingConfig", Json { whiteSpaceConfig: ws })
+                    }
+                }
+                opRes := geminiRequest(cfg, http, "POST", "/" + storeName + ":importFile", Json {}, body)
+                if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), opRes.num("status")) }
+                operation := opRes.get("body")
+                docName := operation.get("response").text("documentName")
+                if operation.flag("done") && docName != "" {
+                    docRes := geminiRequest(cfg, http, "GET", "/" + docName, Json {}, jsonValue(null))
+                    if !docRes.flag("ok") { return ClientReply.Err(docRes.text("error"), docRes.num("status")) }
+                    return ClientReply.Ok(mapFileSearchDocument(accountId, storeName, docRes.get("body"), timestamp))
+                }
+                opErr := operation.get("error").text("message")
+                if opErr != "" {
+                    return ClientReply.Err("Gemini plugin: import failed: " + opErr, 0)
+                }
+                fallbackName := operation.text("name") != "" ? operation.text("name") : storeName + "/documents/pending-" + shortName(fileName)
+                return ClientReply.Ok(mapFileSearchDocument(accountId, storeName, Json {
+                    name: fallbackName,
+                    displayName: shortName(fileName),
+                    state: "STATE_PENDING"
+                }, timestamp))
+            }
+
+            if typeId == "batch" {
+                model := fields.text("model")
+                fileName := fields.text("inputFileName")
+                if model == "" || fileName == "" {
+                    return ClientReply.Err("Gemini plugin: pick a model and an input file", 0)
+                }
+                priorityStr := trim(fields.text("priority"))
+                var batchBody = Json {
+                    displayName: fields.text("displayName") != "" ? fields.text("displayName") : shortName(fileName),
+                    model: modelPath(model),
+                    inputConfig: Json { fileName }
+                }
+                if priorityStr != "" {
+                    p := parseNumber(priorityStr)
+                    if finite(p) {
+                        batchBody = batchBody.set("priority", jsonValue("" + trunc(p)))
+                    }
+                }
+                res := geminiRequest(
+                    cfg,
+                    http,
+                    "POST",
+                    "/models/" + modelSegment(model) + ":batchGenerateContent",
+                    Json {},
+                    Json { batch: batchBody }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBatch(accountId, res.get("body"), timestamp))
+            }
+
+            if typeId == "webhook" {
+                uri := trim(fields.text("uri"))
+                if uri == "" { return ClientReply.Err("Gemini plugin: a webhook needs an endpoint URL", 0) }
+                events := parseEvents(fields.text("subscribedEvents"))
+                if events.length == 0 {
+                    return ClientReply.Err("Gemini plugin: subscribe to at least one event", 0)
+                }
+                var body = Json { uri, subscribed_events: events }
+                if fields.text("displayName") != "" {
+                    body = body.set("name", jsonValue(fields.text("displayName")))
+                }
+                res := geminiRequest(cfg, http, "POST", "/webhooks", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapWebhook(accountId, res.get("body"), timestamp))
+            }
+
+            if typeId == "voice" {
+                prompt := trim(fields.text("prompt"))
+                if prompt == "" { return ClientReply.Err("Gemini plugin: describe the voice you want", 0) }
+                var voiceObj = Json {
+                    type: "prompted",
+                    prompted: Json { input: prompt }
+                }
+                if fields.text("displayName") != "" { voiceObj = voiceObj.set("display_name", jsonValue(fields.text("displayName"))) }
+                if fields.text("gender") != "" { voiceObj = voiceObj.set("gender", jsonValue(fields.text("gender"))) }
+                if fields.text("languageCode") != "" { voiceObj = voiceObj.set("language_code", jsonValue(fields.text("languageCode"))) }
+                if fields.text("model") != "" { voiceObj = voiceObj.set("model", jsonValue(fields.text("model"))) }
+                res := geminiRequest(cfg, http, "POST", "/voices", Json {}, Json {
+                    store: true,
+                    voice: voiceObj
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVoice(accountId, res.get("body"), timestamp))
+            }
+
+            return ClientReply.Err("Gemini plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            externalId := externalIdOf(resourceId)
+            timestamp := isoFromMillis(now())
+
+            if typeId == "cached-content" {
+                ttl := fields.text("ttl")
+                if ttl == "" {
+                    return ClientReply.Err("Gemini plugin: only a cache's ttl is updatable; supply a duration such as \"3600s\"", 0)
+                }
+                res := geminiRequest(
+                    cfg,
+                    http,
+                    "PATCH",
+                    "/cachedContents/" + pathEncode(externalId),
+                    Json { updateMask: "ttl" },
+                    Json { ttl }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCachedContent(accountId, res.get("body"), timestamp))
+            }
+
+            if typeId == "batch" {
+                var body = Json {}
+                var mask: string[] = []
+                if fields.get("displayName").exists() && fields.text("displayName") != "" {
+                    body = body.set("displayName", jsonValue(fields.text("displayName")))
+                    mask.push("displayName")
+                }
+                if fields.get("priority").exists() && trim(fields.text("priority")) != "" {
+                    p := parseNumber(trim(fields.text("priority")))
+                    if !finite(p) || trunc(p) != p {
+                        return ClientReply.Err("Gemini plugin: priority must be a whole number", 0)
+                    }
+                    body = body.set("priority", jsonValue("" + trunc(p)))
+                    mask.push("priority")
+                }
+                if mask.length == 0 {
+                    got := getResourceInternal(typeId, resourceId, accountId)
+                    if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                    return ClientReply.Ok(got.get("resource"))
+                }
+                res := geminiRequest(
+                    cfg,
+                    http,
+                    "PATCH",
+                    "/batches/" + pathEncode(externalId) + ":updateGenerateContentBatch",
+                    Json { updateMask: join(mask, ",") },
+                    body
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "webhook" {
+                var body = Json {}
+                var mask: string[] = []
+                if fields.get("displayName").exists() {
+                    body = body.set("name", jsonValue(fields.text("displayName")))
+                    mask.push("name")
+                }
+                if trim(fields.text("uri")) != "" {
+                    body = body.set("uri", jsonValue(trim(fields.text("uri"))))
+                    mask.push("uri")
+                }
+                if fields.get("subscribedEvents").exists() {
+                    events := parseEvents(fields.text("subscribedEvents"))
+                    var knownIds: string[] = []
+                    for we in webhookEvents() { knownIds.push(we.text("id")) }
+                    var unknown: string[] = []
+                    for ev in events {
+                        if !includes(knownIds, ev) { unknown.push(ev) }
+                    }
+                    if unknown.length > 0 {
+                        return ClientReply.Err("Gemini plugin: unknown webhook event(s): " + join(unknown, ", "), 0)
+                    }
+                    if events.length == 0 {
+                        return ClientReply.Err("Gemini plugin: subscribe to at least one event", 0)
+                    }
+                    body = body.set("subscribed_events", jsonValue(events))
+                    mask.push("subscribed_events")
+                }
+                st := fields.text("state")
+                if st == "enabled" || st == "disabled" {
+                    body = body.set("state", jsonValue(st))
+                    mask.push("state")
+                }
+                res := geminiRequest(
+                    cfg,
+                    http,
+                    "PATCH",
+                    "/webhooks/" + encodeUrlComponent(externalId) + "?update_mask=" + join(mask, ","),
+                    Json {},
+                    body
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapWebhook(accountId, res.get("body"), timestamp))
+            }
+
+            return ClientReply.Err("Gemini plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            externalId := externalIdOf(resourceId)
+
+            if typeId == "file" {
+                res := geminiRequest(cfg, http, "DELETE", "/files/" + pathEncode(externalId), Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "cached-content" {
+                res := geminiRequest(cfg, http, "DELETE", "/cachedContents/" + pathEncode(externalId), Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "tuned-model" {
+                res := geminiRequest(cfg, http, "DELETE", "/tunedModels/" + pathEncode(externalId), Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "batch" {
+                res := geminiRequest(cfg, http, "DELETE", "/batches/" + pathEncode(externalId), Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "file-search-store" {
+                res := geminiRequest(cfg, http, "DELETE", "/fileSearchStores/" + pathEncode(externalId), Json { force: true }, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "file-search-document" {
+                res := geminiRequest(cfg, http, "DELETE", "/" + externalId + "?force=true", Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "webhook" {
+                res := geminiRequest(cfg, http, "DELETE", "/webhooks/" + encodeUrlComponent(externalId), Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "voice" {
+                res := geminiRequest(cfg, http, "DELETE", "/voices/" + encodeUrlComponent(externalId), Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Gemini plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+
+            if typeId == "batch" && actionId == "cancel" {
+                res := geminiRequest(cfg, http, "POST", "/batches/" + pathEncode(externalIdOf(resourceId)) + ":cancel", Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "webhook" && actionId == "ping-webhook" {
+                res := geminiRequest(cfg, http, "POST", "/webhooks/" + encodeUrlComponent(externalIdOf(resourceId)) + ":ping", Json {}, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Gemini plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            found := findResourceInternal(typeId, resourceId, accountId)
+            if !found.flag("ok") { return ClientReply.Err(found.text("error"), found.num("status")) }
+            fields := found.get("resource").get("fields")
+
+            if typeId == "model" {
+                var stats: Json[] = [
+                    Json { label: "Input", value: formatTokens(fields.num("inputTokenLimit")) },
+                    Json { label: "Output", value: formatTokens(fields.num("outputTokenLimit")) }
+                ]
+                if fields.flag("thinking") {
+                    stats.push(Json { label: "Thinking", value: "yes" })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == "tuned-model" {
+                baseShort := shortName(fields.text("baseModel"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: fields.text("state") != "" ? fields.text("state") : "—" },
+                    Json { label: "Base", value: baseShort != "" ? baseShort : "—" }
+                ]))
+            }
+            if typeId == "file" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Type", value: fields.text("mimeType") != "" ? fields.text("mimeType") : "—" },
+                    Json { label: "Size", value: formatBytes(numOrZero(fields.get("sizeBytes"))) },
+                    Json { label: "State", value: fields.text("state") != "" ? fields.text("state") : "—" }
+                ]))
+            }
+            if typeId == "cached-content" {
+                modelShort := shortName(fields.text("model"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Cached", value: formatTokens(fields.num("totalTokenCount")) },
+                    Json { label: "Model", value: modelShort != "" ? modelShort : "—" },
+                    Json { label: "Expires", value: fields.text("expireTime") != "" ? fields.text("expireTime") : "—" }
+                ]))
+            }
+            if typeId == "batch" {
+                var stats: Json[] = [
+                    Json { label: "State", value: prettyBatchState(fields.text("state")) },
+                    Json { label: "Requests", value: "" + fields.num("successfulRequestCount") + "/" + fields.num("requestCount") }
+                ]
+                failedCount := fields.num("failedRequestCount")
+                if failedCount > 0 {
+                    stats.push(Json {
+                        label: "Failed",
+                        value: "" + failedCount,
+                        variant: "status-degraded"
+                    })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == "webhook" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: fields.text("state") != "" ? fields.text("state") : "—" },
+                    Json { label: "Events", value: "" + parseEvents(fields.text("subscribedEvents")).length }
+                ]))
+            }
+            if typeId == "file-search-store" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Documents", value: "" + fields.num("activeDocumentsCount") },
+                    Json { label: "Pending", value: "" + fields.num("pendingDocumentsCount") },
+                    Json { label: "Size", value: formatBytes(numOrZero(fields.get("sizeBytes"))) }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderGeminiDetail(resource)),
+        renderSidebarItem: (resource: Json) => renderGeminiSidebarItem(resource),
+        capabilities
+    }
+}

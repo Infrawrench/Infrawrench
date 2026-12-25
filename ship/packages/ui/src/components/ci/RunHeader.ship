@@ -1,0 +1,71 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { link } from "./Common"
+import { currentRun, openLink } from "./model"
+import { Actions, Badge, Source } from "./Actions"
+
+func Inputs(view: string, actor: string) {
+    inputs := jsonSubArray(view,"inputs")
+    return (
+        <div class="flex flex-col text-xs text-on-surface-muted">
+            {inputs.length == 0 ? <p>Started with every input at its default.</p> : null}
+            {inputs.map((item) => (
+                <div class="flex gap-3 mb-0.5">
+                    <span class="font-mono text-on-surface-faint">{jsonField(item,"name")}</span>
+                    <span class="font-mono whitespace-pre-wrap text-on-surface">{jsonField(item,"value")}</span>
+                </div>
+            ))}
+            {actor != "" ? <p class="mt-0.5">{"Started by " + actor}</p> : null}
+        </div>
+    )
+}
+
+export func RunHeader(view: string, allowed: bool, busy: bool, confirming: bool, issue: string,
+    open: (id: string) => void, command: (action: string) => void) {
+    run := jsonField(view,"run")
+    status := jsonField(run,"status")
+    forge := jsonField(run,"source") == "git"
+    retry := jsonField(view,"retry")
+    retried := jsonField(view,"retried")
+    noCache := jsonField(run,"noTaskCache") == "true"
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <div class="flex flex-wrap items-center gap-3">
+                <h3 class="text-sm font-semibold text-on-surface">{jsonField(run,"repoFullName")}</h3>
+                <Badge status={status} />
+                <span class="font-mono text-xs text-on-surface-muted">{jsonField(view,"shortSha")}</span>
+                <button class={link()} onClick={() => { openLink(jsonField(run,"url")) }}>{forge ? "Open on " + jsonField(run,"host") : "Open on GitHub"}</button>
+                {allowed && (jsonField(run,"retryable") == "true" || currentRun(status)) ? (
+                    <div class="ml-auto">
+                        <Actions run={run} compact={false} allowed={allowed} cancel={allowed} confirming={confirming} busy={busy} issue={issue} command={command} />
+                    </div>
+                ) : null}
+            </div>
+            {retry != "" || retried != "" || noCache ? (
+                <div class="flex flex-wrap gap-3 text-xs text-on-surface-muted">
+                    {retry != "" ? <button class={link()} onClick={() => { open(jsonField(run,"retryOfRunId")) }}>{"Retry of run " + retry}</button> : null}
+                    {noCache ? <span>Without the task cache</span> : null}
+                    {retried != "" ? <button class={link()} onClick={() => { open(jsonField(run,"retriedAsRunId")) }}>{"Retried as run " + retried}</button> : null}
+                </div>
+            ) : null}
+            {jsonField(view,"groups") != "" ? (
+                <div class="flex gap-1 text-xs text-on-surface-muted">
+                    <span>Concurrency groups:</span>
+                    <span class="font-mono">{jsonField(view,"groups")}</span>
+                </div>
+            ) : null}
+            <div class="flex flex-wrap gap-2">
+                <Source run={run} />
+                {jsonField(run,"statusReason") != "" ? <span class="text-xs text-on-surface-muted whitespace-normal">{jsonField(run,"statusReason")}</span> : null}
+            </div>
+            {jsonField(run,"event") == "manual" ? <Inputs view={view} actor={jsonField(run,"actorLogin")} /> : null}
+            {status == "awaiting_approval" ? (
+                <div role="status" class="flex flex-col gap-2 rounded border px-3 py-2 text-xs border-warning/40 bg-warning/10 text-on-surface">
+                    <p class="whitespace-normal">{(forge ? "This branch" : "This pull request") + " comes from a fork. CI runs only once a maintainer approves this commit, and it runs without your secrets."}</p>
+                    {allowed ? (
+                        <Actions run={run} compact={false} allowed={allowed} cancel={allowed} confirming={confirming} busy={busy} issue={issue} command={command} />
+                    ) : <p>Someone with permission to approve CI runs can approve it.</p>}
+                </div>
+            ) : null}
+        </div>
+    )
+}

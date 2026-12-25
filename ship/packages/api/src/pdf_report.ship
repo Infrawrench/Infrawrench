@@ -1,0 +1,659 @@
+import { Bytes } from "std/bytes"
+import { compactText, dateText, numberText } from "std/intl"
+import { abs, ceil, cos, finite, fixed, floor, log10, max, min, pow, round, sin, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { replace, startsWith, substring } from "std/str"
+import { slice } from "std/collections"
+import { Pdf, PdfPage, Point, Shape, addLink, addPage, drawLine, drawPath, drawPolygon, drawRect, drawText, filled, hexPair, newPdf, outlined, pageHeight, pageWidth, pdfBytes, textWidth, truncateText, wrapText } from "./pdf"
+
+// Lays out a report on paper: a heading, then a section for each card. A report
+// is Json: `title`, `subtitle`, `orgName`, `url`, `notes`, `timezone` and
+// `sections`, each a `title`, a `subtitle` and `blocks`. A block is one of
+//   chart: chartType, categories, series [{label, values, color, dashed, overlay, paired}], format
+//   pie: slices [{label, value, color}], format
+//   stats: items [{label, value, caption, tone}]
+//   table: columns, rows, align
+//   progress: label, value, max, projected, markers [{at, label}], caption, format
+//   text: text, tone
+// and a format is a `currency` or a `unit`.
+
+const MARGIN = 40
+const PI = 3.141592653589793
+const INK = "#111827"
+const MUTED = "#6b7280"
+const FAINT = "#9ca3af"
+const GRID = "#e5e7eb"
+const AXIS = "#d1d5db"
+const DANGER = "#dc2626"
+const GOOD = "#059669"
+const LINK = "#2563eb"
+const PANEL = "#f9fafb"
+const CHART_HEIGHT = 190
+const PIE_HEIGHT = 170
+
+export func otherColor() string { return "#6b7280" }
+
+func roomAcross() number { return pageWidth() - MARGIN * 2 }
+// Below this is the footer.
+func lowest() number { return pageHeight() - MARGIN - 28 }
+
+// ---------------------------------------------------------------------------
+// Figures
+// ---------------------------------------------------------------------------
+
+export func figureText(value: number, format: Json, compact: bool) string {
+    if !finite(value) { return "-" }
+    places := abs(value) >= 100 ? 0 : 2
+    currency := format.text("currency")
+    if currency != "" {
+        zero := numberText(0, "en-US", currency, 0, 0)
+        // Not a currency code: a provider's own credits, say.
+        if zero == "" { return numberText(value, "en-US", "", -1, 2) + " " + currency }
+        if !compact { return numberText(value, "en-US", currency, -1, places) }
+        short := compactText(value, "en-US", 1)
+        sign := substring(zero, 0, zero.length - 1)
+        return startsWith(short, "-") ? "-" + sign + substring(short, 1, short.length) : sign + short
+    }
+    n := compact ? compactText(value, "en-US", places) : numberText(value, "en-US", "", -1, places)
+    unit := format.text("unit")
+    return unit == "" ? n : (unit == "%" ? n + "%" : n + " " + unit)
+}
+
+// Round steps from the lowest value to the highest.
+func ticksFor(low: number, high: number) number[] {
+    if !finite(low) || !finite(high) { return [0, 1] }
+    if high == low { return high == 0 ? [0, 1] : (high > 0 ? [0, high] : [high, 0]) }
+    raw := (high - low) / 5
+    size := pow(10, floor(log10(raw)))
+    share := raw / size
+    step := (share <= 1 ? 1 : (share <= 2 ? 2 : (share <= 2.5 ? 2.5 : (share <= 5 ? 5 : 10)))) * size
+    last := ceil(high / step) * step
+    var out: number[] = []
+    var v = floor(low / step) * step
+    for v <= last + step / 2 {
+        out.push(parseNumber(fixed(v, 10)))
+        v = v + step
+    }
+    return out
+}
+
+func seriesColor(index: number, label: string, chosen: string) string {
+    if chosen != "" { return chosen }
+    if label == "Other" { return otherColor() }
+    rotation := ["#60a5fa", "#34d399", "#fbbf24", "#f87171", "#a78bfa", "#fb923c"]
+    return rotation[index % rotation.length]
+}
+
+func hexText(value: number) string {
+    digits := "0123456789abcdef"
+    return substring(digits, floor(value / 16), floor(value / 16) + 1) + substring(digits, value % 16, value % 16 + 1)
+}
+
+// A colour mixed toward white: 0 leaves it, 1 is white.
+func paler(color: string, amount: number) string {
+    hex := replace(color, "#", "")
+    var out = "#"
+    for at in [0, 2, 4] {
+        value := hexPair(substring(hex, at, at + 2))
+        // Not a colour: production writes this too, and it stays dark.
+        out = out + (value < 0 ? "NaN" : hexText(round(value + (255 - value) * amount)))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The page being filled
+// ---------------------------------------------------------------------------
+
+struct Sheet {
+    doc: Pdf
+    page: PdfPage
+    y: number
+}
+
+func turn(s: Sheet) void {
+    s.page = addPage(s.doc)
+    s.y = MARGIN
+}
+
+// A new page, unless this much still fits on this one.
+func ensure(s: Sheet, height: number) void { if s.y + height > lowest() && s.y > MARGIN + 1 { turn(s) } }
+
+func putLines(s: Sheet, lines: string[], x: number, size: number, bold: bool, color: string, gap: number) void {
+    for line in lines {
+        ensure(s, size * gap)
+        drawText(s.page, x, s.y, line, size, bold, color)
+        s.y = s.y + size * gap
+    }
+}
+
+func paragraph(s: Sheet, text: string, size: number, color: string) void { putLines(s, wrapText(text, roomAcross(), size, false), MARGIN, size, false, color, 1.35) }
+
+func putText(s: Sheet, text: string, tone: string) void {
+    paragraph(s, text, 9, tone == "danger" ? DANGER : (tone == "muted" ? MUTED : INK))
+    s.y = s.y + 4
+}
+
+func dashed(color: string, lineWidth: number, dash: number[]) Shape { return Shape { fill: "", stroke: color, lineWidth, dash } }
+
+// ---------------------------------------------------------------------------
+// Charts
+// ---------------------------------------------------------------------------
+
+func chartHeight(series: Json[]) number {
+    var rows = 1
+    var x = 0
+    for s in series {
+        w := 14 + min(textWidth(s.text("label"), 7.5, false), 150) + 12
+        if x + w > roomAcross() && x > 0 {
+            rows = rows + 1
+            x = 0
+        }
+        x = x + w
+    }
+    return CHART_HEIGHT + 20 + rows * 12
+}
+
+func drawLegend(page: PdfPage, top: number, series: Json[], colors: string[]) void {
+    var x = MARGIN
+    var y = top
+    for i, s := range series {
+        label := truncateText(s.text("label"), 150, 7.5, false)
+        w := 14 + textWidth(label, 7.5, false) + 12
+        if x + w > MARGIN + roomAcross() && x > MARGIN {
+            x = MARGIN
+            y = y + 12
+        }
+        if s.flag("dashed") {
+            drawLine(page, x, y + 4, x + 10, y + 4, dashed(colors[i], 1.5, [2, 1.5]))
+        } else {
+            drawRect(page, x, y, 8, 8, filled(colors[i]))
+        }
+        drawText(page, x + 14, y, label, 7.5, false, MUTED)
+        x = x + w
+    }
+}
+
+// Where a chart's columns and values fall on the page.
+struct Plot {
+    page: PdfPage
+    count: number
+    left: number
+    slot: number
+    top: number
+    height: number
+    low: number
+    high: number
+}
+
+func centre(p: Plot, i: number) number { return p.left + p.slot * i + p.slot / 2 }
+
+func heightOf(p: Plot, value: number) number {
+    span := p.high - p.low
+    return p.top + p.height - (value - p.low) / (span == 0 ? 1 : span) * p.height
+}
+
+func drawTrend(p: Plot, values: Json[], isDashed: bool, color: string) void {
+    var run: Point[] = []
+    var i = 0
+    // One past the end, to finish the last stretch. A gap stays a gap.
+    for i <= p.count {
+        if i < p.count && i < values.length && values[i].present() {
+            run.push(Point { x: centre(p, i), y: heightOf(p, values[i].asNum()) })
+        } else {
+            if run.length == 1 { drawRect(p.page, run[0].x - 1.2, run[0].y - 1.2, 2.4, 2.4, filled(color)) }
+            if run.length > 1 { drawPath(p.page, run, isDashed ? dashed(color, 1.5, [3, 2]) : outlined(color, 1.5)) }
+            var next: Point[] = []
+            run = next
+        }
+        i = i + 1
+    }
+}
+
+func drawBar(p: Plot, x: number, width: number, value: number, color: string) void {
+    top := heightOf(p, max(0, value))
+    drawRect(p.page, x, top, max(width - 0.5, 0.3), max(heightOf(p, min(0, value)) - top, 0.3), filled(color))
+}
+
+struct Line {
+    values: Json[]
+    color: string
+    dashed: bool
+}
+
+func at(line: Line, i: number) number { return i < line.values.length && line.values[i].present() ? line.values[i].asNum() : 0 }
+
+func drawBars(p: Plot, base: Line[], beside: Line[], stacked: bool) void {
+    gap := min(p.slot * 0.2, 6)
+    var i = 0
+    for i < p.count {
+        var x = p.left + p.slot * i + gap / 2
+        var w = p.slot - gap
+        if stacked {
+            // The period before stands left of the stack, so a pair reads "then, now".
+            if beside.length > 0 {
+                w = w / (beside.length + 1)
+                for k, line := range beside { if at(line, i) != 0 { drawBar(p, x + w * k, w, at(line, i), line.color) } }
+                x = x + w * beside.length
+            }
+            var above = 0
+            var below = 0
+            for line in base {
+                value := at(line, i)
+                if value == 0 { continue }
+                start := value >= 0 ? above : below
+                if value >= 0 { above = start + value } else { below = start + value }
+                top := heightOf(p, max(start, start + value))
+                drawRect(p.page, x, top, w, max(heightOf(p, min(start, start + value)) - top, 0.3), filled(line.color))
+            }
+        } else {
+            w = w / max(1, beside.length + base.length)
+            for k, line := range beside { if at(line, i) != 0 { drawBar(p, x + w * k, w, at(line, i), line.color) } }
+            for k, line := range base { if at(line, i) != 0 { drawBar(p, x + w * (beside.length + k), w, at(line, i), line.color) } }
+        }
+        i = i + 1
+    }
+}
+
+func drawAreas(p: Plot, base: Line[]) void {
+    var lower: number[] = []
+    var i = 0
+    for i < p.count {
+        lower.push(0)
+        i = i + 1
+    }
+    for line in base {
+        var upper: number[] = []
+        var edge: Point[] = []
+        var outline: Point[] = []
+        for k, under := range lower {
+            upper.push(under + at(line, k))
+            edge.push(Point { x: centre(p, k), y: heightOf(p, upper[k]) })
+            outline.push(edge[k])
+        }
+        var back = p.count - 1
+        for back >= 0 {
+            outline.push(Point { x: centre(p, back), y: heightOf(p, lower[back]) })
+            back = back - 1
+        }
+        drawPolygon(p.page, outline, filled(paler(line.color, 0.55)))
+        drawPath(p.page, edge, outlined(line.color, 1))
+        lower = upper
+    }
+}
+
+func drawChart(s: Sheet, block: Json) void {
+    categories := block.rows("categories")
+    series := block.rows("series")
+    count := categories.length
+    if count == 0 || series.length == 0 {
+        putText(s, "No data in this window.", "muted")
+        return
+    }
+    kind := block.text("chartType")
+    stacked := kind == "stacked_bar" || kind == "area"
+    bars := kind == "stacked_bar" || kind == "multi_bar"
+    var colors: string[] = []
+    var base: Line[] = []
+    var beside: Line[] = []
+    var over: Line[] = []
+    for i, one := range series {
+        colors.push(seriesColor(i, one.text("label"), one.text("color")))
+        line := Line { values: one.rows("values"), color: colors[i], dashed: one.flag("dashed") }
+        // Off a bar chart there is no bar to stand beside, so it is a line.
+        if one.flag("overlay") || one.flag("paired") && !bars { over.push(line) } else if one.flag("paired") { beside.push(line) } else { base.push(line) }
+    }
+
+    var high = 0
+    var low = 0
+    var i = 0
+    for i < count {
+        var above = 0
+        var below = 0
+        for line in base {
+            value := at(line, i)
+            if stacked {
+                if value >= 0 { above = above + value } else { below = below + value }
+            } else {
+                above = max(above, value)
+                below = min(below, value)
+            }
+        }
+        for group in [over, beside] {
+            for line in group {
+                above = max(above, at(line, i))
+                below = min(below, at(line, i))
+            }
+        }
+        high = max(high, above)
+        low = min(low, below)
+        i = i + 1
+    }
+    ticks := ticksFor(low, high)
+    var labels: string[] = []
+    var widest = 0
+    for t in ticks {
+        label := figureText(t, block.get("format"), true)
+        labels.push(label)
+        widest = max(widest, textWidth(label, 7, false))
+    }
+    left := MARGIN + widest + 6
+    across := roomAcross() - (widest + 6)
+    p := Plot { page: s.page, count, left, slot: across / count, top: s.y + 4, height: CHART_HEIGHT - 22, low: ticks[0], high: ticks[ticks.length - 1] }
+    for k, t := range ticks {
+        y := heightOf(p, t)
+        drawLine(p.page, left, y, left + across, y, outlined(t == 0 ? AXIS : GRID, 0.5))
+        drawText(p.page, left - 4 - textWidth(labels[k], 7, false), y - 3.5, labels[k], 7, false, FAINT)
+    }
+
+    // About ten labels along the bottom, always with the last.
+    every := max(1, ceil(count / 10))
+    for k, category := range categories {
+        final := k == count - 1
+        if !final && (k % every != 0 || count - 1 - k < every && count > every) { continue }
+        label := truncateText(category.asText(), max(p.slot * every - 4, 24), 7, false)
+        w := textWidth(label, 7, false)
+        drawText(p.page, min(max(centre(p, k) - w / 2, left), left + across - w), p.top + p.height + 5, label, 7, false, FAINT)
+    }
+
+    if bars { drawBars(p, base, beside, stacked) } else if kind == "area" { drawAreas(p, base) } else {
+        for line in base { drawTrend(p, line.values, line.dashed, line.color) }
+    }
+    for line in over { drawTrend(p, line.values, line.dashed, line.color) }
+    drawLegend(p.page, s.y + CHART_HEIGHT, series, colors)
+    s.y = s.y + chartHeight(series)
+}
+
+func drawPie(s: Sheet, block: Json) void {
+    var slices: Json[] = []
+    var total = 0
+    for one in block.rows("slices") {
+        if one.num("value") > 0 {
+            slices.push(one)
+            total = total + one.num("value")
+        }
+    }
+    if total <= 0 {
+        putText(s, "No data in this window.", "muted")
+        return
+    }
+    radius := 70
+    cx := MARGIN + radius + 10
+    cy := s.y + PIE_HEIGHT / 2
+    var angle = -PI / 2
+    for i, one := range slices {
+        sweep := one.num("value") / total * PI * 2
+        steps := max(2, ceil(sweep / (PI / 90)))
+        var points: Point[] = [Point { x: cx, y: cy }]
+        var k = 0
+        for k <= steps {
+            a := angle + sweep * k / steps
+            points.push(Point { x: cx + cos(a) * radius, y: cy + sin(a) * radius })
+            k = k + 1
+        }
+        drawPolygon(s.page, points, Shape { fill: seriesColor(i, one.text("label"), one.text("color")), stroke: "#ffffff", lineWidth: 0.75, dash: [] })
+        angle = angle + sweep
+    }
+    x := cx + radius + 30
+    var y = s.y + 10
+    most := floor((PIE_HEIGHT - 10) / 13)
+    for i, one := range slices {
+        if i == most { break }
+        drawRect(s.page, x, y + 1, 8, 8, filled(seriesColor(i, one.text("label"), one.text("color"))))
+        value := figureText(one.num("value"), block.get("format"), false) + "  " + fixed(one.num("value") / total * 100, 1) + "%"
+        w := textWidth(value, 8, false)
+        drawText(s.page, x + 14, y, truncateText(one.text("label"), roomAcross() - (x - MARGIN) - w - 30, 8, false), 8, false, INK)
+        drawText(s.page, MARGIN + roomAcross() - w, y, value, 8, false, MUTED)
+        y = y + 13
+    }
+    if slices.length > most { drawText(s.page, x + 14, y, "+ " + (slices.length - most) + " more", 8, false, FAINT) }
+    s.y = s.y + PIE_HEIGHT + 6
+}
+
+// ---------------------------------------------------------------------------
+// Tiles, tables and bars
+// ---------------------------------------------------------------------------
+
+func drawStats(s: Sheet, items: Json[]) void {
+    across := min(3, max(1, items.length))
+    w := (roomAcross() - 8 * (across - 1)) / across
+    var i = 0
+    for i < items.length {
+        ensure(s, 64)
+        for k, item := range slice(items, i, i + across) {
+            x := MARGIN + k * (w + 8)
+            drawRect(s.page, x, s.y, w, 56, Shape { fill: PANEL, stroke: GRID, lineWidth: 0.5, dash: [] })
+            drawText(s.page, x + 10, s.y + 8, truncateText(item.text("label"), w - 20, 8, false), 8, false, MUTED)
+            tone := item.text("tone")
+            drawText(s.page, x + 10, s.y + 21, truncateText(item.text("value"), w - 20, 16, true), 16, true, tone == "bad" ? DANGER : (tone == "good" ? GOOD : INK))
+            if item.text("caption") != "" { drawText(s.page, x + 10, s.y + 42, truncateText(item.text("caption"), w - 20, 7.5, false), 7.5, false, FAINT) }
+        }
+        s.y = s.y + 64
+        i = i + across
+    }
+}
+
+func drawTable(s: Sheet, block: Json) void {
+    columns := block.rows("columns")
+    rows := block.rows("rows")
+    align := block.rows("align")
+    rightward := (c: number) => c < align.length && align[c].asText() == "right"
+    cell := (row: Json, c: number) => row.at(c).present() ? row.at(c).asText() : ""
+
+    // Each column takes its share by its longest cell.
+    var widths: number[] = []
+    var sum = 0
+    for c, column := range columns {
+        var widest = textWidth(column.asText(), 8, true)
+        for row in rows { widest = max(widest, textWidth(cell(row, c), 8, false)) }
+        widths.push(min(260, widest + 12))
+        sum = sum + widths[c]
+    }
+    room := (c: number) => widths[c] / (sum == 0 ? 1 : sum) * roomAcross()
+    putRow := (texts: string[], bold: bool, color: string) => {
+        var x = MARGIN
+        for c, text := range texts {
+            w := room(c)
+            shown := truncateText(text, w - 8, 8, bold)
+            drawText(s.page, rightward(c) ? x + w - 4 - textWidth(shown, 8, bold) : x + 4, s.y + 3.5, shown, 8, bold, color)
+            x = x + w
+        }
+    }
+    var names: string[] = []
+    for column in columns { names.push(column.asText()) }
+    header := () => {
+        drawRect(s.page, MARGIN, s.y, roomAcross(), 15, filled(PANEL))
+        putRow(names, true, MUTED)
+        s.y = s.y + 15
+    }
+    ensure(s, 30)
+    header()
+    for row in rows {
+        if s.y + 15 > lowest() {
+            turn(s)
+            header()
+        }
+        var texts: string[] = []
+        for c, _ := range columns { texts.push(cell(row, c)) }
+        putRow(texts, false, INK)
+        drawLine(s.page, MARGIN, s.y + 15, MARGIN + roomAcross(), s.y + 15, outlined(GRID, 0.5))
+        s.y = s.y + 15
+    }
+    if rows.length == 0 { putLines(s, ["No rows."], MARGIN + 4, 8, false, FAINT, 1.35) }
+    s.y = s.y + 6
+}
+
+func drawProgress(s: Sheet, block: Json) void {
+    value := block.num("value")
+    limit := block.num("max") > 0 ? block.num("max") : 1
+    markers := block.rows("markers")
+    var longest = max(max(limit, value), block.num("projected"))
+    for m in markers { longest = max(longest, m.num("at")) }
+    top := s.y + 18
+    xOf := (v: number) => MARGIN + max(0, v) / longest * roomAcross()
+    over := value > limit
+    color := over ? DANGER : (value / limit >= 0.8 ? "#d97706" : GOOD)
+
+    drawText(s.page, MARGIN, s.y, truncateText(block.text("label"), roomAcross() - 140, 9, true), 9, true, INK)
+    said := figureText(value, block.get("format"), false) + " of " + figureText(block.num("max"), block.get("format"), false) + " (" + fixed(value / limit * 100, 0) + "%)"
+    drawText(s.page, MARGIN + roomAcross() - textWidth(said, 9, false), s.y, said, 9, false, over ? DANGER : INK)
+    drawRect(s.page, MARGIN, top, roomAcross(), 12, filled("#f3f4f6"))
+    if block.get("projected").present() && block.num("projected") > value { drawRect(s.page, xOf(value), top, xOf(block.num("projected")) - xOf(value), 12, filled(paler(color, 0.7))) }
+    drawRect(s.page, MARGIN, top, xOf(value) - MARGIN, 12, filled(color))
+    // The amount itself, when the bar runs past it.
+    if longest > limit { drawLine(s.page, xOf(limit), top - 3, xOf(limit), top + 15, outlined(INK, 1)) }
+    for m in markers {
+        x := xOf(m.num("at"))
+        drawLine(s.page, x, top - 2, x, top + 14, dashed(MUTED, 0.5, [1.5, 1]))
+        w := textWidth(m.text("label"), 6.5, false)
+        drawText(s.page, min(max(x - w / 2, MARGIN), MARGIN + roomAcross() - w), top + 16, m.text("label"), 6.5, false, FAINT)
+    }
+    s.y = top + 28
+    if block.text("caption") != "" { paragraph(s, block.text("caption"), 8, MUTED) }
+    s.y = s.y + 4
+}
+
+// What a block needs to stay in one piece. A table runs on to the next page.
+func blockHeight(block: Json) number {
+    return match block.text("kind") {
+        "chart" => chartHeight(block.rows("series")),
+        "pie" => PIE_HEIGHT + 6,
+        "stats" => 64,
+        "table" => 15 * min(4, block.rows("rows").length + 1),
+        "progress" => 54 + (block.text("caption") != "" ? 12 : 0),
+        _ => 16,
+    }
+}
+
+func drawBlock(s: Sheet, block: Json) void {
+    ensure(s, blockHeight(block))
+    match block.text("kind") {
+        "chart" => { drawChart(s, block) },
+        "pie" => { drawPie(s, block) },
+        "stats" => { drawStats(s, block.rows("items")) },
+        "table" => { drawTable(s, block) },
+        "progress" => { drawProgress(s, block) },
+        _ => { putText(s, block.text("text"), block.text("tone")) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The document
+// ---------------------------------------------------------------------------
+
+// A time zone the caller asked for, or "" if there is no such place.
+export func knownZone(zone: string) string { return zone != "" && dateText(0, "short", "en-US", zone) != "" ? zone : "" }
+
+func madeAt(nowMs: number, asked: string) string {
+    zone := asked != "" ? asked : "UTC"
+    // Newer locale data puts " at " between the day and the time.
+    said := replace(dateText(nowMs, "short-instant", "en-US", zone), " at ", ", ")
+    if said == "" { return replace(substring(isoFromMillis(nowMs), 0, 16), "T", " ") + " UTC" }
+    // "Jan 5, 2026, 8:05 AM", but with both digits of the hour.
+    colon := said.indexOf(":")
+    return (substring(said, colon - 2, colon - 1) == " " ? substring(said, 0, colon - 1) + "0" + substring(said, colon - 1, said.length) : said) + " " + zone
+}
+
+func laidOut(report: Json, nowMs: number) Pdf {
+    title := report.text("title")
+    orgName := report.text("orgName")
+    doc := newPdf(title, orgName, "Infrawrench export")
+    s := Sheet { doc, page: addPage(doc), y: MARGIN }
+    across := roomAcross()
+
+    putLines(s, wrapText(title, across, 18, true), MARGIN, 18, true, INK, 1.25)
+    if report.text("subtitle") != "" { paragraph(s, report.text("subtitle"), 10, MUTED) }
+    putLines(s, [(orgName != "" ? orgName + " · " : "") + "Generated " + madeAt(nowMs, report.text("timezone"))], MARGIN, 8, false, FAINT, 1.35)
+    if report.text("url") != "" {
+        label := "Open in Infrawrench"
+        drawText(s.page, MARGIN, s.y, label, 8, false, LINK)
+        addLink(s.page, MARGIN, s.y - 1, textWidth(label, 8, false) + 2, 11, report.text("url"))
+        s.y = s.y + 12
+    }
+    for note in report.rows("notes") { paragraph(s, note.asText(), 8, MUTED) }
+    s.y = s.y + 6
+    drawLine(s.page, MARGIN, s.y, MARGIN + across, s.y, outlined(GRID, 1))
+    s.y = s.y + 14
+
+    sections := report.rows("sections")
+    if sections.length == 0 { putText(s, "This dashboard has no cards yet.", "muted") }
+    for section in sections {
+        blocks := section.rows("blocks")
+        // A heading never sits alone at the bottom of a page.
+        ensure(s, 30 + (blocks.length > 0 ? min(blockHeight(blocks[0]), 220) : 0))
+        putLines(s, wrapText(section.text("title") != "" ? section.text("title") : "Untitled", across, 12, true), MARGIN, 12, true, INK, 1.35)
+        if section.text("subtitle") != "" { paragraph(s, section.text("subtitle"), 8, MUTED) }
+        s.y = s.y + 4
+        for block in blocks { drawBlock(s, block) }
+        s.y = s.y + 14
+    }
+
+    for i, page := range doc.pages {
+        y := pageHeight() - MARGIN + 6
+        drawLine(page, MARGIN, y - 8, MARGIN + across, y - 8, outlined(GRID, 0.5))
+        drawText(page, MARGIN, y, truncateText("Infrawrench · " + title, across - 80, 7, false), 7, false, FAINT)
+        label := "Page " + (i + 1) + " of " + doc.pages.length
+        drawText(page, MARGIN + across - textWidth(label, 7, false), y, label, 7, false, FAINT)
+    }
+    return doc
+}
+
+export func reportPdf(report: Json, nowMs: number) Bytes { return pdfBytes(laidOut(report, nowMs), nowMs) }
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { join } from "std/str"
+    import { hexString } from "./pdf"
+
+    const NOW = 1766241300000
+
+    func report(blocks: Json[]) Json { return Json { title: "Spend", timezone: "Asia/Tokyo", sections: [Json { title: "Costs", blocks }] } }
+
+    func ink(doc: Pdf) string {
+        var pages: string[] = []
+        for page in doc.pages { pages.push(join(page.ops, "\n")) }
+        return join(pages, "\n")
+    }
+
+    func shows(doc: Pdf, text: string) bool { return ink(doc).indexOf(hexString(text)) >= 0 }
+
+    [test]
+    func a_long_table_goes_on_with_its_headings() {
+        var rows: string[][] = []
+        for rows.length < 100 { rows.push(["Row " + rows.length, "-$" + rows.length]) }
+        doc := laidOut(report([Json { kind: "table", columns: ["Service", "Amount"], rows, align: ["left", "right"] }]), NOW)
+        assertEq(doc.pages.length, 3)
+        for i, page := range doc.pages {
+            drawn := join(page.ops, "\n")
+            assert(drawn.indexOf(hexString("Service")) >= 0, "headings on every page")
+            assert(drawn.indexOf(hexString("Page " + (i + 1) + " of 3")) >= 0)
+        }
+        assert(shows(doc, "Row 0") && shows(doc, "-$99"))
+    }
+
+    [test]
+    func says_so_when_there_is_nothing() {
+        doc := laidOut(Json { title: "Home", sections: [] }, NOW)
+        assert(shows(doc, "This dashboard has no cards yet."))
+        assert(shows(doc, "Generated Dec 20, 2025, 02:35 PM UTC"))
+        assert(shows(laidOut(report([Json { kind: "table", columns: ["A"], rows: [] }]), NOW), "No rows."))
+    }
+
+    [test]
+    func draws_below_nothing_and_what_the_font_lacks() {
+        for kind in ["stacked_bar", "multi_bar", "line", "area"] {
+            series := [Json { key: "a", label: "Größe 支出", values: [-20, 35] }]
+            doc := laidOut(report([Json { kind: "chart", chartType: kind, categories: ["Jan 1", "Jan 2"], series, format: Json { currency: "EUR" } }]), NOW)
+            assert(shows(doc, "Größe ??"), kind)
+            assert(shows(doc, "-") && shows(doc, "Jan 2"), kind + " goes below nothing")
+        }
+        assertEq(figureText(-1234.5, Json { currency: "USD" }, false), "-$1,235")
+    }
+
+    [test]
+    func only_real_time_zones_count() {
+        assertEq(knownZone("Mars/Olympus") + knownZone(""), "")
+        assertEq(madeAt(NOW, knownZone("Asia/Tokyo")), "Dec 20, 2025, 11:35 PM Asia/Tokyo")
+    }
+}

@@ -1,0 +1,315 @@
+import { jsonValue } from "std/json"
+import { split, startsWith, endsWith, substring, indexOf, len, toUpper, contains } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted, unique } from "std/collections"
+import { compareLabels } from "std/intl"
+
+func encodedChars() string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()%"
+}
+
+export func analyticsMetrics() string[] {
+    return [
+        "request_count",
+        "success_count",
+        "user_error_count",
+        "error_count",
+        "p50_duration",
+        "p90_duration",
+        "p99_duration",
+        "p50_prepare_duration",
+        "p90_prepare_duration",
+        "cold_boot_count"
+    ]
+}
+
+export func dayOf(bucket: string) string {
+    parsed := isoMillis(bucket)
+    if finite(parsed) {
+        return substring(isoFromMillis(parsed), 0, 10)
+    }
+    return substring(bucket, 0, 10)
+}
+
+export func modelUsageRows(pages: Json[], costRange: Json) Json[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    var rows: Json[] = []
+    for page in pages {
+        for bucket in page.rows("time_series") {
+            date := dayOf(bucket.text("bucket"))
+            if date < fromDate || date > toDate { continue }
+            for r in bucket.rows("results") {
+                costTotal := r.num("cost_total")
+                quantity := r.num("quantity")
+                if costTotal == 0 && quantity == 0 { continue }
+                var tags = Json {}
+                authMethod := r.text("auth_method")
+                if authMethod != "" { tags = tags.set("auth", jsonValue(authMethod)) }
+                rawCurrency := r.text("currency")
+                currency := toUpper(rawCurrency != "" ? rawCurrency : "USD")
+                var row = Json {
+                    date,
+                    service: "Model APIs",
+                    tags,
+                    currency,
+                    amount: costTotal,
+                    usageAmount: quantity
+                }
+                endpointId := r.text("endpoint_id")
+                if endpointId != "" { row = row.set("resourceId", jsonValue(endpointId)) }
+                unit := r.text("unit")
+                if unit != "" { row = row.set("usageUnit", jsonValue(unit)) }
+                rows.push(row)
+            }
+        }
+    }
+    return rows
+}
+
+func matchUsageLine(line: string, apps: Json[]) Json {
+    for app in apps {
+        name := app.text("name")
+        endpointId := app.text("endpoint_id")
+        if name == line || endpointId == line {
+            key := app.text("key")
+            return Json { key: key != "" ? key : endpointId, suffixed: false }
+        }
+    }
+    var best = jsonValue(null)
+    var bestLen = -1
+    for app in apps {
+        name := app.text("name")
+        if name == "" || !startsWith(line, name + "-") { continue }
+        if len(name) > bestLen {
+            best = app
+            bestLen = len(name)
+        }
+    }
+    if !best.present() { return jsonValue(null) }
+    key := best.text("key")
+    return Json { key: key != "" ? key : best.text("endpoint_id"), suffixed: true }
+}
+
+func appOfUsageLine(line: string, environment: string, apps: Json[]) Json {
+    if environment != "" {
+        var deployedThere: Json[] = []
+        for app in apps {
+            if app.text("environment") == environment { deployedThere.push(app) }
+        }
+        hit := matchUsageLine(line, deployedThere)
+        if hit.present() { return hit }
+    }
+    hitAll := matchUsageLine(line, apps)
+    if hitAll.present() { return hitAll }
+    return Json { key: line, suffixed: false }
+}
+
+export func environmentsOfUsage(pages: Json[]) string[] {
+    seen := dict<bool>()
+    var out: string[] = []
+    for page in pages {
+        for bucket in page.rows("time_series") {
+            for r in bucket.rows("results") {
+                env := r.text("environment")
+                if env != "" && env != "main" && !seen.has(env) {
+                    seen.put(env, true)
+                    out.push(env)
+                }
+            }
+        }
+    }
+    return out
+}
+
+export func appInEnvironment(app: Json, environment: string) Json {
+    suffix := "--" + environment
+    rawId := app.text("endpoint_id")
+    endpointId := endsWith(rawId, suffix) ? rawId : rawId + suffix
+    key := "@" + encodeUrlComponent(environment) + "/" + endpointId
+    return app.merge(Json {
+        environment,
+        endpoint_id: endpointId,
+        key
+    })
+}
+
+export func endpointOfApp(externalId: string) string {
+    slash := indexOf(externalId, "/")
+    if startsWith(externalId, "@") && slash > 0 {
+        return substring(externalId, slash + 1, len(externalId))
+    }
+    return externalId
+}
+
+func walkPrefixes(base: string, at: string, rest: string[], chars: string[]) string[] {
+    if rest.length == 0 {
+        return [base + "@" + at]
+    }
+    if includes(rest, "") { return [] }
+    var out: string[] = []
+    for c in chars {
+        var under: string[] = []
+        for word in rest {
+            if startsWith(word, c) {
+                under.push(substring(word, 1, len(word)))
+            }
+        }
+        if under.length > 0 {
+            sub := walkPrefixes(base, at + c, under, chars)
+            for item in sub { out.push(item) }
+        } else {
+            out.push(base + "@" + at + c)
+        }
+    }
+    return out
+}
+
+export func unreadEnvironmentPrefixes(base: string, read: string[]) string[] {
+    var encoded: string[] = []
+    for env in unique(read) {
+        encoded.push(encodeUrlComponent(env) + "/")
+    }
+    chars := split(encodedChars() + "/", "")
+    return walkPrefixes(base, "", encoded, chars)
+}
+
+export func serverlessUsageRows(pages: Json[], costRange: Json, apps: Json[]) Json[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    var rows: Json[] = []
+    for page in pages {
+        for bucket in page.rows("time_series") {
+            date := dayOf(bucket.text("bucket"))
+            if date < fromDate || date > toDate { continue }
+            for r in bucket.rows("results") {
+                costTotal := r.num("cost_total")
+                quantity := r.num("quantity")
+                if costTotal == 0 && quantity == 0 { continue }
+                var tags = Json {}
+                machineType := r.text("machine_type")
+                if machineType != "" { tags = tags.set("machineType", jsonValue(machineType)) }
+                env := r.text("environment")
+                if env != "" { tags = tags.set("environment", jsonValue(env)) }
+                if r.flag("is_surge") { tags = tags.set("surge", jsonValue("true")) }
+                appName := r.text("app")
+                var resourceId = ""
+                if appName != "" {
+                    matched := appOfUsageLine(appName, env, apps)
+                    resourceId = matched.text("key")
+                    if matched.flag("suffixed") { tags = tags.set("app", jsonValue(appName)) }
+                }
+                rawCurrency := r.text("currency")
+                currency := toUpper(rawCurrency != "" ? rawCurrency : "USD")
+                var row = Json {
+                    date,
+                    service: "Serverless",
+                    tags,
+                    currency,
+                    amount: costTotal,
+                    usageAmount: quantity
+                }
+                if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+                unit := r.text("unit")
+                if unit != "" { row = row.set("usageUnit", jsonValue(unit)) }
+                rows.push(row)
+            }
+        }
+    }
+    return rows
+}
+
+export func keyAccess(key: Json) string {
+    preset := key.text("preset")
+    if preset != "" { return preset + " preset" }
+    mode := key.text("mode")
+    if mode == "custom" { return "Custom permissions" }
+    scope := key.text("scope")
+    if scope != "" { return "Legacy " + scope + " scope" }
+    return mode == "legacy" ? "Legacy scope" : ""
+}
+
+export func sameAccess(key: Json) Json {
+    preset := key.text("preset")
+    if preset != "" { return Json { preset } }
+    perms := key.rows("permissions")
+    if perms.length > 0 { return Json { permissions: perms } }
+    if key.text("scope") == "ADMIN" { return Json { preset: "FULL" } }
+    return Json {}
+}
+
+func metricLabel(metric: string) string {
+    if metric == "p50_prepare_duration" { return "Queue time p50" }
+    if metric == "p90_prepare_duration" { return "Queue time p90" }
+    if metric == "p50_duration" { return "Execution time p50" }
+    if metric == "p90_duration" { return "Execution time p90" }
+    if metric == "p99_duration" { return "Execution time p99" }
+    if metric == "request_count" { return "Request" }
+    if metric == "success_count" { return "Success" }
+    if metric == "user_error_count" { return "User error" }
+    if metric == "error_count" { return "Error" }
+    if metric == "cold_boot_count" { return "Cold boot" }
+    return metric
+}
+
+export func analyticsSeries(pages: Json[], endpointId: string) Json[] {
+    metrics := analyticsMetrics()
+    var metricOrder: string[] = []
+    seenMetrics := dict<bool>()
+    routesByMetric := dict<string[]>()
+    pointsByKey := dict<Json[]>()
+    seenRouteKey := dict<bool>()
+
+    for page in pages {
+        for bucket in page.rows("time_series") {
+            bucketMs := isoMillis(bucket.text("bucket"))
+            if !finite(bucketMs) { continue }
+            for row in bucket.rows("results") {
+                id := row.text("endpoint_id")
+                var route = ""
+                if id != "" && id != endpointId {
+                    if startsWith(id, endpointId + "/") {
+                        route = substring(id, len(endpointId) + 1, len(id))
+                    } else {
+                        route = id
+                    }
+                }
+                for metric in metrics {
+                    rawVal := row.get(metric)
+                    if !rawVal.present() || rawVal.kind() != "number" { continue }
+                    v := rawVal.asNum()
+                    if !finite(v) { continue }
+                    if !seenMetrics.has(metric) {
+                        seenMetrics.put(metric, true)
+                        metricOrder.push(metric)
+                    }
+                    compositeKey := metric + "\u0000" + route
+                    if !seenRouteKey.has(compositeKey) {
+                        seenRouteKey.put(compositeKey, true)
+                        routesByMetric.append(metric, route)
+                    }
+                    pointsByKey.append(compositeKey, Json { timestamp: bucketMs, value: v })
+                }
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for metric in metricOrder {
+        routes := sorted(routesByMetric.getOr(metric, []), (a: string, b: string) => compareLabels(a, b))
+        lbl := metricLabel(metric)
+        unit := contains(metric, "duration") ? "s" : "requests"
+        for route in routes {
+            compositeKey := metric + "\u0000" + route
+            pts := sorted(pointsByKey.getOr(compositeKey, []), (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+            out.push(Json {
+                label: route != "" ? lbl + " · " + route : lbl,
+                unit,
+                points: pts
+            })
+        }
+    }
+    return out
+}

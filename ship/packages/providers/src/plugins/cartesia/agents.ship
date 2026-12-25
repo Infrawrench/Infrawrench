@@ -1,0 +1,240 @@
+import { jsonValue, readJson } from "std/json"
+import { join, substring, len } from "std/str"
+import { now, isoFromMillis } from "std/time"
+
+func valStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "string" { return v.asText() }
+    if v.kind() == "number" { return "" + v.asNum() }
+    if v.kind() == "boolean" { return v.asBool() ? "true" : "false" }
+    return ""
+}
+
+func kv(key: string, value: Json) Json {
+    s := valStr(value)
+    return Json { key, value: s != "" ? s : "-" }
+}
+
+export func mapAgent(accountId: string, agent: Json) Json {
+    timestamp := isoFromMillis(now())
+    id := agent.text("id")
+    createdAt := agent.text("created_at") != "" ? agent.text("created_at") : timestamp
+    updatedAt := agent.text("updated_at")
+    repo := agent.get("git_repository")
+    var repoStr = ""
+    if repo.kind() == "object" && repo.text("name") != "" {
+        var rParts: string[] = []
+        if repo.text("provider") != "" { rParts.push(repo.text("provider")) }
+        if repo.text("account") != "" { rParts.push(repo.text("account")) }
+        rParts.push(repo.text("name"))
+        repoStr = join(rParts, "/")
+    }
+    var phoneNumbers: string[] = []
+    for phone in agent.rows("phone_numbers") {
+        n := phone.text("number")
+        if n != "" { phoneNumbers.push(n) }
+    }
+    depCountVal := agent.get("deployment_count")
+    deploymentCount := depCountVal.kind() == "number" ? depCountVal.asNum() : 0
+    name := agent.text("name")
+
+    var fields = Json {
+        name,
+        agentId: id,
+        description: agent.text("description"),
+        ttsVoice: agent.text("tts_voice"),
+        ttsLanguage: agent.text("tts_language"),
+        webhookId: agent.text("webhook_id"),
+        phoneNumbers: join(phoneNumbers, ", "),
+        deploymentCount,
+        gitRepository: repoStr,
+        gitDeployBranch: agent.text("git_deploy_branch"),
+        selfHostedUrl: agent.text("self_hosted_deployment_url"),
+        createdAt,
+        updatedAt
+    }
+    nsl := agent.get("noise_suppression_level")
+    if nsl.kind() == "number" {
+        fields = fields.set("noiseSuppressionLevel", nsl)
+    }
+
+    return Json {
+        id: accountId + ":agent:" + id,
+        pluginId: "cartesia",
+        resourceTypeId: "agent",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields,
+        resolvedOutputs: Json { agentId: id },
+        secretStates: [],
+        createdAt,
+        updatedAt: updatedAt != "" ? updatedAt : timestamp
+    }
+}
+
+export func mapPhoneNumber(accountId: string, phone: Json) Json {
+    timestamp := isoFromMillis(now())
+    id := phone.text("id")
+    createdAt := phone.text("created_at") != "" ? phone.text("created_at") : timestamp
+    updatedAt := phone.text("updated_at")
+    number := phone.text("number") != "" ? phone.text("number") : id
+    label := phone.text("label")
+    agent := phone.get("agent")
+    provider := phone.get("provider")
+
+    return Json {
+        id: accountId + ":phone-number:" + id,
+        pluginId: "cartesia",
+        resourceTypeId: "phone-number",
+        accountId,
+        displayName: label != "" ? label + " (" + number + ")" : number,
+        externalId: id,
+        fields: Json {
+            number,
+            label,
+            phoneNumberId: id,
+            agentId: agent.text("id"),
+            agentName: agent.text("name"),
+            providerType: provider.text("type"),
+            providerLabel: provider.text("label"),
+            region: provider.text("region"),
+            createdAt
+        },
+        resolvedOutputs: Json { phoneNumber: number, phoneNumberId: id },
+        secretStates: [],
+        createdAt,
+        updatedAt: updatedAt != "" ? updatedAt : timestamp
+    }
+}
+
+export func renderAgentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    rawDeps := resource.get("resolvedOutputs").text("__deployments__")
+    parsedDeps := rawDeps != "" ? readJson(rawDeps) : jsonValue([])
+    deployments := parsedDeps.kind() == "array" ? parsedDeps.list() : []
+    var hasLive = false
+    for dep in deployments {
+        if dep.flag("is_live") { hasLive = true }
+    }
+
+    agentId := f.text("agentId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Agent",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Agent ID", value: agentId != "" ? agentId : "-", copyable: true },
+                    kv("Description", f.get("description")),
+                    kv("Voice", f.get("ttsVoice")),
+                    kv("Language", f.get("ttsLanguage")),
+                    kv("Noise Suppression", f.get("noiseSuppressionLevel")),
+                    kv("Phone Numbers", f.get("phoneNumbers")),
+                    kv("Webhook", f.get("webhookId")),
+                    kv("Created", f.get("createdAt")),
+                    kv("Updated", f.get("updatedAt"))
+                ]
+            }]
+        },
+        Json {
+            kind: "section",
+            title: "Code",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    kv("Git Repository", f.get("gitRepository")),
+                    kv("Deploy Branch", f.get("gitDeployBranch")),
+                    kv("Self-Hosted URL", f.get("selfHostedUrl")),
+                    kv("Deployments", f.get("deploymentCount"))
+                ]
+            }]
+        }
+    ]
+
+    if deployments.length > 0 {
+        var rows: Json[] = []
+        for dep in deployments {
+            commitHash := dep.text("git_commit_hash")
+            shortCommit := commitHash != "" ? (len(commitHash) > 8 ? substring(commitHash, 0, 8) : commitHash) : "-"
+            errMsg := dep.text("build_error") != "" ? dep.text("build_error") : dep.text("deployment_error")
+            liveText := dep.flag("is_live") ? "Yes" : (dep.flag("is_pinned") ? "Pinned" : "No")
+            rows.push(Json {
+                cells: Json {
+                    created: dep.text("created_at") != "" ? dep.text("created_at") : "-",
+                    status: dep.text("status") != "" ? dep.text("status") : "-",
+                    live: liveText,
+                    commit: shortCommit,
+                    region: dep.text("region") != "" ? dep.text("region") : "-",
+                    error: errMsg != "" ? errMsg : "-"
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Deployments",
+            children: [Json {
+                kind: "table",
+                columns: [
+                    Json { key: "created", label: "Created", mono: true },
+                    Json { key: "status", label: "Status", width: "narrow" },
+                    Json { key: "live", label: "Live", width: "narrow" },
+                    Json { key: "commit", label: "Commit", mono: true, width: "narrow" },
+                    Json { key: "region", label: "Region", width: "narrow" },
+                    Json { key: "error", label: "Error", width: "wide" }
+                ],
+                rows
+            }]
+        })
+    }
+
+    title := f.text("name") != "" ? f.text("name") : resource.text("displayName")
+    lang := f.text("ttsLanguage") != "" ? f.text("ttsLanguage") : "unknown language"
+    statusObj := hasLive
+        ? Json { kind: "status-dot", status: "healthy", label: "Live" }
+        : Json { kind: "status-dot", status: "info", label: "Not deployed" }
+
+    return Json {
+        title,
+        subtitle: "Cartesia Agent · " + lang,
+        status: statusObj,
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+export func renderPhoneNumberDetail(resource: Json) Json {
+    f := resource.get("fields")
+    assigned := f.text("agentId") != ""
+    numStr := f.text("number")
+    agentLabel := f.text("agentName") != "" ? f.text("agentName") : (f.text("agentId") != "" ? f.text("agentId") : "Unassigned")
+    providerType := f.text("providerType") != "" ? f.text("providerType") : "unknown provider"
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cartesia Phone Number · " + providerType,
+        status: Json {
+            kind: "status-dot",
+            status: assigned ? "healthy" : "info",
+            label: assigned ? "Assigned" : "Unassigned"
+        },
+        sections: [Json {
+            kind: "section",
+            title: "Phone Number",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Number", value: numStr != "" ? numStr : "-", copyable: true },
+                    kv("Label", f.get("label")),
+                    kv("Agent", jsonValue(agentLabel)),
+                    kv("Provider", f.get("providerType")),
+                    kv("Provider Account", f.get("providerLabel")),
+                    kv("Region", f.get("region")),
+                    kv("Created", f.get("createdAt"))
+                ]
+            }]
+        }],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}

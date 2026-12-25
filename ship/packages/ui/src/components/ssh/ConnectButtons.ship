@@ -1,0 +1,40 @@
+import { queryParam } from "std/router"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+
+const LOOK = "px-3 py-1.5 text-xs text-on-surface-muted hover:text-on-surface-secondary border border-border hover:border-border-strong rounded-lg"
+
+// The ways into a resource, above its details.
+export func ConnectButtons(org: string, path: string, view: Json, terminal: () => void, files: () => void, apps: () => void, modal: (kind: string, data: string) => void) {
+    host := view.text("sshHost")
+    name := view.text("resourceDisplayName")
+    cluster := queryParam(path, "parent")
+    fields := view.get("resourceFields")
+    namespace := fields.text("namespace") == "" ? "default" : fields.text("namespace")
+    return (
+        <div class="flex gap-2">
+            {view.get("detailSchema").flag("execConsole") && cluster != "" ? (
+                <button class={LOOK} onClick={() => {
+                    modal("kube-console", Json {
+                        kind: "k8s:exec", title: "Console: " + name, accountId: view.text("accountId"), resourceId: cluster, peerPluginId: view.text("pluginId"), namespace, podName: name,
+                        containerName: fields.text("containerName"), label: name, greeting: "Connecting to " + name + " in " + namespace + "…", ending: "Session closed", path: org == "" ? localAccountDbPath() : ""
+                    }.encode())
+                }}>Console</button>
+            ) : null}
+            {view.flag("hasSftpBrowser") ? <button class={LOOK} onClick={() => { files() }}>Open SFTP tab</button> : null}
+            {view.flag("hasSshTerminal") || host != "" ? <button class={LOOK} onClick={() => { terminal() }}>Open SSH tab</button> : null}
+            {org != "" && host != "" ? <button class={LOOK} onClick={() => { apps() }}>Open Apps tab</button> : null}
+            {host != "" ? <button class={LOOK} onClick={() => { modal("ssh-tunnel", Json { host, username: view.text("defaultSshUsername") }.encode()) }}>Connect service via SSH</button> : null}
+            {host != "" ? <button class={LOOK} onClick={() => { modal("docker-setup", Json { host, username: view.text("defaultSshUsername") }.encode()) }}>Setup Docker</button> : null}
+            {org == "" && view.flag("supportsMetrics") ? (
+                <button class={LOOK} onClick={() => {
+                    modal("metric-ping", Json { name, accountId: view.text("accountId"), pluginId: view.text("pluginId"), resourceTypeId: view.text("resourceTypeId"), resourceId: view.text("resourceId") }.encode())
+                }}>Metric pings</button>
+            ) : null}
+            {org != "" && view.flag("supportsSshInstall") ? (
+                <button class={LOOK} onClick={() => {
+                    modal("ssh-install", Json { name, native: host == "", username: view.text("defaultSshUsername"), accountId: view.text("accountId"), resourceTypeId: view.text("resourceTypeId"), resourceId: view.text("resourceId") }.encode())
+                }}>Install service…</button>
+            ) : null}
+        </div>
+    )
+}

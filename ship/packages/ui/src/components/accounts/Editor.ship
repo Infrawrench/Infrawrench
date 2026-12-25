@@ -1,0 +1,242 @@
+import { jsonField, jsonQuote } from "std/json"
+import { trim } from "std/str"
+import { focusControl } from "std/app"
+import { deleteAccountSmart } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { getPluginPreflight, getPluginCredFields, findPlugin, pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { ConnectProvider } from "./Connection"
+import { connectionPayload } from "./oauth"
+import { applyIdentity, CredentialDraft, CredentialField, credentialValue, editCredential, credentialGroup } from "../AddAccountModal"
+import { AccountChecks } from "../AccountChecks"
+import { AccountProducts, offeredApps, chosenIds } from "../AccountProducts"
+import { orgRequest } from "../organization"
+import { accountCredentialsRequest, accountPath } from "./credentials"
+import { scopeByApps, selectedApps } from "./preflight"
+
+func editableFields(plugin: string, fields: string) CredentialDraft[] {
+    var out: CredentialDraft[] = []
+    for field in getPluginCredFields(plugin) {
+        out.push(CredentialDraft { key: field.key, value: field.sensitive ? "" : jsonField(fields,field.key), revision: 0 })
+    }
+    return out
+}
+
+func credentialEdits(draft: CredentialDraft[]) string {
+    var data = "{"
+    for field in draft {
+        data = data + (data == "{" ? "" : ",") + jsonQuote(field.key) + ":" + jsonQuote(field.value)
+    }
+    return data + "}"
+}
+
+func saveAccount(mode: string, org: string, token: string, account: AccountRow, payload: string, products: string) string {
+    if mode == "apps" && org != "" {
+        response := orgRequest(org,token,"PATCH",accountPath(account.id),"{\"products\":" + products + "}")
+        if jsonField(response,"id") == account.id { return "" }
+        return "Could not update apps. Check your organization permissions."
+    }
+    if mode == "credentials" {
+        result := accountCredentialsRequest("save",org,token,account.id,account.pluginId,"",payload)
+        if jsonField(result,"ok") == "true" { return "" }
+        if jsonField(result,"error") != "" { return jsonField(result,"error") }
+    }
+    return "Could not save account changes."
+}
+
+export func AccountEditor(
+    connection: Json, request: (action: string) => void,
+    mode: string, account: AccountRow, accounts: AccountRow[], instance: string, org: string, token: string,
+    desktop: bool, busy: (value: bool) => void, finish: (action: string) => void,
+) {
+    var current = ""
+    var loading = false
+    var ready = false
+    var saving = false
+    var advanced = false
+    var draft: CredentialDraft[] = []
+    var issue = ""
+    var chosen: string[] = []
+    var applied = ""
+    plugin := account.pluginId
+    checks := getPluginPreflight(plugin)
+    offered := offeredApps(checks,[])
+    fields := getPluginCredFields(plugin)
+    extra := credentialGroup(fields,true)
+    editing := mode == "credentials"
+    if current != instance {
+        current = instance
+        issue = ""
+        saving = false
+        loading = editing
+        ready = !editing
+        advanced = false
+        draft = []
+        applied = ""
+        chosen = selectedApps(offered,account.products)
+        if editing {
+            spawn (() => {
+                data := accountCredentialsRequest("edit",org,token,account.id,plugin,"","")
+                if current != instance { return }
+                loading = false
+                if jsonField(data,"fields") == "" {
+                    issue = jsonField(data,"error")
+                    return
+                }
+                values := editableFields(plugin,jsonField(data,"fields"))
+                for field in extra {
+                    if trim(credentialValue(values,field.key)) != "" { advanced = true }
+                }
+                draft = values
+                ready = true
+            })()
+        }
+    }
+    title := (editing ? "Update credentials: " : mode == "apps" ? "Apps for " : "Check credentials: ") + account.displayName
+    if editing && ready && applied != connection.text("revision") {
+        applied = connection.text("revision")
+        issue = ""
+        draft = applyIdentity(draft,plugin,connection.get("credentials"),connection.text("key"))
+    }
+    fieldsText := credentialEdits(draft)
+    payload := connectionPayload(fieldsText,connection,false)
+    needsToken := connection.flag("manual") && connection.flag("wired") && trim(credentialValue(draft,connection.text("key"))) == ""
+    valid := ready && !saving && ((editing && !needsToken && connection.text("pending") == "") || (mode == "apps" && org != "" && chosen.length > 0))
+    choice := chosen.length == offered.length ? "null" : chosenIds(chosen)
+    close := () => {
+        if saving { return }
+        current = ""
+        draft = []
+        finish("")
+    }
+    edit := (key: string, value: string) => {
+        if current == instance && !saving && ready {
+            issue = ""
+            draft = editCredential(draft,key,value)
+        }
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={mode == "check" ? "Check credentials for " + account.displayName : title} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-8">
+            <div class="absolute inset-0" onClick={close} />
+            <div class="relative w-full max-w-md max-h-full bg-surface-raised border border-border-strong rounded-xl shadow-2xl flex flex-col overflow-hidden">
+                <div class="flex items-center justify-between px-5 py-4 border-b border-border shrink-0">
+                    <div class="flex items-center gap-2 min-w-0">
+                        {editing ? <icon svg={pluginLogoSvg(plugin)} class="size-5 shrink-0" /> : null}
+                        <h2 class="text-sm font-semibold text-on-surface-secondary truncate">{title}</h2>
+                    </div>
+                    <button ariaLabel="Close" class="h-4.5 flex items-center text-lg leading-none text-on-surface-faint hover:text-on-surface-tertiary" disabled={saving} onClick={close}>×</button>
+                </div>
+                <div class="flex flex-col min-h-0 overflow-y-auto p-5 gap-4">
+                    {loading ? <span class="text-sm text-on-surface-muted">Loading credentials…</span> : null}
+                    {ready && editing ? (
+                        <div class="flex flex-col gap-4 shrink-0">
+                            <span class="text-xs text-on-surface-faint whitespace-normal">{"Rotate the credentials this account uses to talk to " + findPlugin(plugin).displayName + ". Leave sensitive fields blank to keep their current value."}</span>
+                            {connection.flag("available") && !connection.flag("connected") ? (
+                                <ConnectProvider plugin={plugin} connection={connection} saving={saving} request={request} />
+                            ) : null}
+                            {credentialGroup(fields,false).map((field) => (
+                                <CredentialField connection={connection} request={request} scope={instance} accountId={account.id} plugin={plugin} desktop={desktop} org={org} token={token}
+                                    accounts={accounts} drafts={draft} payload={payload} field={field} value={credentialValue(draft,field.key)} saving={saving} edit={edit} />
+                            ))}
+                            {extra.length > 0 ? (
+                                <div class="flex flex-col gap-3 shrink-0">
+                                    <button ariaExpanded={advanced} class="flex items-center gap-1 text-xs text-on-surface-tertiary hover:text-on-surface-secondary"
+                                        onClick={() => { advanced = !advanced }}>
+                                        <icon name={advanced ? "chevron-down" : "chevron-right"} class="size-3" />
+                                        <span>Advanced options</span>
+                                    </button>
+                                    {advanced ? (
+                                        <div class="flex flex-col gap-3 shrink-0">
+                                            {extra.map((field) => (
+                                                <CredentialField connection={connection} request={request} scope={instance} accountId={account.id} plugin={plugin} desktop={desktop} org={org} token={token}
+                                                    accounts={accounts} drafts={draft} payload={payload} field={field} value={credentialValue(draft,field.key)} saving={saving} edit={edit} />
+                                            ))}
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
+                    {mode == "apps" ? (
+                        <div class="flex flex-col gap-4 shrink-0">
+                            <AccountProducts offered={offered} chosen={chosen} locked={saving} change={(ids: string[]) => { chosen = ids }} />
+                            <span class="text-xs text-on-surface-faint whitespace-normal">Adding an app starts collecting for it right away. Check that the credential has its permissions first.</span>
+                        </div>
+                    ) : null}
+                    {!editing && checks != "" ? (
+                        <AccountChecks scope={instance} editRevision={0} desktop={desktop} org={org} token={token} plugin={plugin}
+                            accountId={account.id} declaration={checks} byProduct={scopeByApps(mode,account.products)} chosen={chosen} credentials="" canCheck={!saving} />
+                    ) : null}
+                    {issue != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{issue}</span> : null}
+                    {mode != "check" && !loading ? (
+                        <div class="flex gap-2 pt-1 shrink-0">
+                            <button disabled={saving} class="flex-1 px-3 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary border border-border-strong rounded-lg" onClick={close}>Cancel</button>
+                            <button disabled={!valid} class="flex-1 px-3 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
+                                onClick={() => {
+                                    if !valid || saving { return }
+                                    busy(true)
+                                    issue = ""
+                                    saving = true
+                                    spawn (() => {
+                                        problem := saveAccount(mode,org,token,account,connectionPayload(fieldsText,connection,true),choice)
+                                        if current != instance { return }
+                                        saving = false
+                                        busy(false)
+                                        if problem != "" { issue = problem; return }
+                                        draft = []
+                                        finish(mode)
+                                    })()
+                                }}>{saving ? "Saving…" : editing ? "Save credentials" : "Save"}</button>
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func RemoveAccount(account: AccountRow, instance: string, org: string, token: string, busy: (value: bool) => void, finish: (action: string) => void) {
+    var current = ""
+    var typed = ""
+    var saving = false
+    var issue = ""
+    if current != instance {
+        current = instance
+        saving = false
+        issue = ""
+        typed = ""
+        focusControl("confirm-delete-account-input")
+    }
+    valid := account.displayName != "" && account.displayName == typed && !saving
+    remove := () => {
+        if !valid || saving { return }
+        busy(true)
+        saving = true
+        issue = ""
+        spawn (() => {
+            status := deleteAccountSmart(org,token,account.id)
+            if current != instance { return }
+            saving = false
+            busy(false)
+            if status != "ok" { issue = status; return }
+            finish("removed")
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Delete account" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish("") } }} />
+            <div class="relative w-[420px] max-w-full rounded-xl border border-border-strong bg-surface-raised shadow-2xl p-6 flex flex-col">
+                <h2 class="text-sm font-semibold text-on-surface mb-1">Delete account</h2>
+                <span class="text-xs text-on-surface-tertiary mb-4 whitespace-normal">{"This action cannot be undone. To confirm, type " + account.displayName + " below."}</span>
+                <input id="confirm-delete-account-input" ariaLabel={"Type " + account.displayName + " to confirm"} value={typed} placeholder={account.displayName}
+                    onInput={(v: string) => { typed = v }} disabled={saving} onSubmit={remove}
+                    class="w-full px-3 py-2 text-sm bg-surface-overlay border border-border-strong rounded-lg text-on-surface placeholder:text-on-surface-faint focus:border-red-500/60 focus:ring-1 focus:ring-red-500/30" spellCheck={false} />
+                {issue != "" ? <span role="alert" class="mt-2 text-xs text-danger whitespace-normal">{issue}</span> : null}
+                <div class="flex justify-end gap-2 mt-4">
+                    <button disabled={saving} class="px-3 py-1.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary rounded-lg" onClick={() => { finish("") }}>Cancel</button>
+                    <button disabled={!valid} class={valid ? "px-3 py-1.5 text-xs bg-red-600 hover:bg-red-500 text-white rounded-lg" : "px-3 py-1.5 text-xs bg-red-600 opacity-40 text-white rounded-lg"}
+                        onClick={remove}>{saving ? "Deleting…" : "Delete account"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

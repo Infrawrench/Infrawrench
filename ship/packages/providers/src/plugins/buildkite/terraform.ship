@@ -1,0 +1,284 @@
+import { jsonValue } from "std/json"
+import { trim, toUpper, toLower, split, indexOf, substring, len } from "std/str"
+import {
+    fieldBool, fieldNumber, fieldString, sanitizeTerraformName,
+    tfStr, tfNum, tfBool, tfRef, tfList, tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func optStr(attrs: Json, key: string, val: string) Json {
+    if val == "" { return attrs }
+    return attrs.set(key, tfStr(val))
+}
+
+func optNum(attrs: Json, key: string, val: Json) Json {
+    if val.kind() != "number" { return attrs }
+    return attrs.set(key, tfNum(val.asNum()))
+}
+
+func mapPipeline(r: Json) Json {
+    fields := r.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : r.text("displayName")
+    repository := fieldString(fields, "repository")
+    if name == "" || repository == "" { return jsonValue(null) }
+
+    var attrs = Json {
+        name: tfStr(name),
+        repository: tfStr(repository)
+    }
+    attrs = optStr(attrs, "slug", fieldString(fields, "slug"))
+    attrs = optStr(attrs, "description", fieldString(fields, "description"))
+    attrs = optStr(attrs, "cluster_id", fieldString(fields, "clusterGraphqlId"))
+    attrs = optStr(attrs, "default_branch", fieldString(fields, "defaultBranch"))
+    attrs = optStr(attrs, "branch_configuration", fieldString(fields, "branchConfiguration"))
+    attrs = attrs.set("skip_intermediate_builds", tfBool(fieldBool(fields, "skipQueuedBranchBuilds")))
+    attrs = optStr(attrs, "skip_intermediate_builds_branch_filter", fieldString(fields, "skipQueuedBranchBuildsFilter"))
+    attrs = attrs.set("cancel_intermediate_builds", tfBool(fieldBool(fields, "cancelRunningBranchBuilds")))
+    attrs = optStr(attrs, "cancel_intermediate_builds_branch_filter", fieldString(fields, "cancelRunningBranchBuildsFilter"))
+    if fields.get("allowRebuilds").present() {
+        attrs = attrs.set("allow_rebuilds", tfBool(fieldBool(fields, "allowRebuilds")))
+    }
+    visibility := fieldString(fields, "visibility")
+    if visibility != "" {
+        attrs = attrs.set("visibility", tfStr(toUpper(visibility)))
+    }
+    attrs = optNum(attrs, "default_timeout_in_minutes", fieldNumber(fields, "defaultTimeoutMinutes"))
+    attrs = optNum(attrs, "maximum_timeout_in_minutes", fieldNumber(fields, "maximumTimeoutMinutes"))
+    attrs = optStr(attrs, "emoji", fieldString(fields, "emoji"))
+    attrs = optStr(attrs, "color", fieldString(fields, "color"))
+
+    var tags: Json[] = []
+    for rawTag in split(fieldString(fields, "tags"), ",") {
+        t := trim(rawTag)
+        if t != "" { tags.push(tfStr(t)) }
+    }
+    if tags.length > 0 {
+        attrs = attrs.set("tags", tfList(tags))
+    }
+
+    steps := fieldString(fields, "configuration")
+    if steps != "" {
+        attrs = attrs.set("steps", tfStr(steps))
+    }
+    if fieldBool(fields, "archived") {
+        attrs = attrs.set("archived", tfBool(true))
+    }
+
+    gid := fieldString(fields, "graphqlId")
+    importId := gid != "" ? gid : r.text("externalId")
+    var res = Json {
+        "type": "buildkite_pipeline",
+        name,
+        attributes: attrs,
+        importId
+    }
+    if steps == "" {
+        res = res.set("comments", jsonValue([
+            "Steps were not synced for this pipeline; the provider defaults to `buildkite-agent pipeline upload`."
+        ]))
+    }
+    return Json { resource: res }
+}
+
+func mapCluster(r: Json) Json {
+    fields := r.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : r.text("displayName")
+    if name == "" { return jsonValue(null) }
+    var attrs = Json { name: tfStr(name) }
+    attrs = optStr(attrs, "description", fieldString(fields, "description"))
+    attrs = optStr(attrs, "emoji", fieldString(fields, "emoji"))
+    attrs = optStr(attrs, "color", fieldString(fields, "color"))
+    var res = Json {
+        "type": "buildkite_cluster",
+        name,
+        attributes: attrs
+    }
+    importId := fieldString(fields, "graphqlId")
+    if importId != "" {
+        res = res.set("importId", jsonValue(importId))
+    }
+    return Json { resource: res }
+}
+
+func mapQueue(r: Json) Json {
+    fields := r.get("fields")
+    clusterGid := fieldString(fields, "clusterGraphqlId")
+    key := fieldString(fields, "key")
+    if clusterGid == "" || key == "" { return jsonValue(null) }
+    var attrs = Json {
+        cluster_id: tfStr(clusterGid),
+        key: tfStr(key)
+    }
+    attrs = optStr(attrs, "description", fieldString(fields, "description"))
+    attrs = optStr(attrs, "retry_agent_affinity", fieldString(fields, "retryAgentAffinity"))
+    if fieldBool(fields, "dispatchPaused") {
+        attrs = attrs.set("dispatch_paused", tfBool(true))
+    }
+    shape := fieldString(fields, "instanceShape")
+    if shape != "" {
+        attrs = attrs.set("hosted_agents", tfMap(Json { instance_shape: tfStr(shape) }))
+    }
+    clusterName := fieldString(fields, "clusterName")
+    cPrefix := clusterName != "" ? clusterName : "cluster"
+    var res = Json {
+        "type": "buildkite_cluster_queue",
+        name: cPrefix + "_" + key,
+        attributes: attrs
+    }
+    clusterId := fieldString(fields, "clusterId")
+    if clusterId != "" {
+        res = res.set("importId", jsonValue(clusterId + "/" + key))
+    }
+    return Json { resource: res }
+}
+
+func mapSchedule(r: Json) Json {
+    fields := r.get("fields")
+    pipelineGid := fieldString(fields, "pipelineGraphqlId")
+    cronline := fieldString(fields, "cronline")
+    branch := fieldString(fields, "branch")
+    fLabel := fieldString(fields, "label")
+    label := fLabel != "" ? fLabel : r.text("displayName")
+    if pipelineGid == "" || cronline == "" || branch == "" || label == "" {
+        return jsonValue(null)
+    }
+    var attrs = Json {
+        pipeline_id: tfStr(pipelineGid),
+        label: tfStr(label),
+        cronline: tfStr(cronline),
+        branch: tfStr(branch)
+    }
+    attrs = optStr(attrs, "commit", fieldString(fields, "commit"))
+    attrs = optStr(attrs, "message", fieldString(fields, "message"))
+    if fields.get("enabled").present() {
+        attrs = attrs.set("enabled", tfBool(fieldBool(fields, "enabled")))
+    }
+    var envMap = Json {}
+    for line in split(fieldString(fields, "env"), "\n") {
+        eq := indexOf(line, "=")
+        if eq > 0 {
+            k := trim(substring(line, 0, eq))
+            v := substring(line, eq + 1, len(line))
+            envMap = envMap.set(k, tfStr(v))
+        }
+    }
+    if envMap.keys().length > 0 {
+        attrs = attrs.set("env", tfMap(envMap))
+    }
+    slug := fieldString(fields, "pipelineSlug")
+    schedId := fieldString(fields, "scheduleId")
+    var res = Json {
+        "type": "buildkite_pipeline_schedule",
+        name: slug + "_" + label,
+        attributes: attrs
+    }
+    if slug != "" && schedId != "" {
+        res = res.set("importId", jsonValue(slug + "/" + schedId))
+    }
+    return Json { resource: res }
+}
+
+func mapTemplate(r: Json) Json {
+    fields := r.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : r.text("displayName")
+    configuration := fieldString(fields, "configuration")
+    if name == "" || configuration == "" { return jsonValue(null) }
+    var attrs = Json {
+        name: tfStr(name),
+        configuration: tfStr(configuration)
+    }
+    attrs = optStr(attrs, "description", fieldString(fields, "description"))
+    attrs = attrs.set("available", tfBool(fieldBool(fields, "available")))
+    var res = Json {
+        "type": "buildkite_pipeline_template",
+        name,
+        attributes: attrs
+    }
+    importId := fieldString(fields, "graphqlId")
+    if importId != "" {
+        res = res.set("importId", jsonValue(importId))
+    }
+    return Json { resource: res }
+}
+
+func mapSecret(r: Json) Json {
+    fields := r.get("fields")
+    clusterId := fieldString(fields, "clusterId")
+    key := fieldString(fields, "key")
+    if clusterId == "" || key == "" { return jsonValue(null) }
+    varName := "buildkite_secret_" + toLower(sanitizeTerraformName(key))
+    var attrs = Json {
+        cluster_id: tfStr(clusterId),
+        key: tfStr(key),
+        value_wo: tfRef("var." + varName),
+        value_wo_version: tfStr("1")
+    }
+    attrs = optStr(attrs, "description", fieldString(fields, "description"))
+    attrs = optStr(attrs, "policy", fieldString(fields, "policy"))
+    var res = Json {
+        "type": "buildkite_cluster_secret",
+        name: key,
+        attributes: attrs,
+        comments: ["Buildkite never returns secret values: supply it through the variable."]
+    }
+    secId := fieldString(fields, "secretId")
+    if secId != "" {
+        res = res.set("importId", jsonValue(clusterId + "/" + secId))
+    }
+    return Json {
+        resource: res,
+        variables: [
+            Json {
+                name: varName,
+                description: "Value of the " + key + " cluster secret",
+                sensitive: true
+            }
+        ]
+    }
+}
+
+export func mapBuildkiteTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "pipeline" { return mapPipeline(resource) }
+    if rtId == "cluster" { return mapCluster(resource) }
+    if rtId == "queue" { return mapQueue(resource) }
+    if rtId == "schedule" { return mapSchedule(resource) }
+    if rtId == "pipeline-template" { return mapTemplate(resource) }
+    if rtId == "cluster-secret" { return mapSecret(resource) }
+    return jsonValue(null)
+}
+
+export func buildkiteTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "buildkite",
+            source: "buildkite/buildkite",
+            version: "~> 1.40"
+        },
+        providerConfig: Json {
+            api_token: tfRef("var.buildkite_api_token"),
+            organization: tfRef("var.buildkite_organization")
+        },
+        variables: [
+            Json {
+                name: "buildkite_api_token",
+                description: "Buildkite API access token with GraphQL access and write_pipelines, write_suites",
+                sensitive: true
+            },
+            Json {
+                name: "buildkite_organization",
+                description: "Buildkite organization slug"
+            }
+        ],
+        supportedResourceTypeIds: [
+            "pipeline",
+            "cluster",
+            "queue",
+            "schedule",
+            "pipeline-template",
+            "cluster-secret"
+        ]
+    }
+}

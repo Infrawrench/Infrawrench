@@ -1,0 +1,140 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { toLower } from "std/str"
+import { severityTone, statusTone, incidentButton, incidentList, providerAction } from "./model"
+
+func PagerCard(row: string, write: bool, busy: bool, act: (action: string) => void) {
+    url := jsonField(row,"url")
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised px-4 py-3 flex flex-col gap-1">
+            <div class="flex flex-wrap items-center gap-2">
+                {jsonField(row,"reference") != "" ? (
+                    <span class="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-surface-sunken text-on-surface-secondary">{jsonField(row,"reference")}</span>
+                ) : null}
+                <span class="text-sm font-medium text-on-surface truncate">{jsonField(row,"title")}</span>
+                <span class={"text-xs " + statusTone(jsonField(row,"status"))}>{jsonField(row,"statusLabel")}</span>
+                {jsonField(row,"fromInfrawrench") == "true" ? (<span class="text-[11px] text-on-surface-faint">opened by an Infrawrench alert</span>) : null}
+            </div>
+            <span class="text-xs text-on-surface-secondary truncate">{jsonField(row,"subtitle")}</span>
+            <div class="flex flex-wrap items-center gap-3 text-xs">
+                {write && jsonField(row,"canAcknowledge") == "true" ? (
+                    <button disabled={busy} class="text-info hover:text-info-strong disabled:opacity-50" onClick={() => { act("acknowledge") }}>Acknowledge</button>
+                ) : null}
+                {write && jsonField(row,"canResolve") == "true" ? (
+                    <button disabled={busy} class="text-success hover:underline disabled:opacity-50" onClick={() => { act("resolve") }}>Resolve</button>
+                ) : null}
+                {write && jsonField(row,"status") != "resolved" ? (
+                    <button class="text-on-surface-secondary hover:text-on-surface" onClick={() => { act("declare") }}>Declare incident</button>
+                ) : null}
+                {url != "" ? (<button class="text-on-surface-secondary hover:text-on-surface underline" onClick={() => { openExternalUrl(url) }}>{"Open in " + jsonField(row,"accountName")}</button>) : null}
+            </div>
+        </div>
+    )
+}
+
+func IncidentCard(row: string, choose: () => void) {
+    return (
+        <button class="w-full flex flex-col items-start text-left rounded-xl border border-border bg-surface-raised px-4 py-3 hover:border-accent/50" onClick={choose}>
+            <div class="flex items-center gap-2 max-w-full">
+                <span class={"px-1.5 py-0.5 rounded text-[11px] font-semibold " + severityTone(jsonField(row,"severity"))}>{jsonField(row,"severityLabel")}</span>
+                <span class="text-sm font-medium text-on-surface truncate">{jsonField(row,"title")}</span>
+                <span class={"text-xs " + statusTone(jsonField(row,"status"))}>{jsonField(row,"statusLabel")}</span>
+                {jsonField(row,"attention") != "" ? (<span class="text-xs text-danger">{jsonField(row,"attention")}</span>) : null}
+            </div>
+            <span class="text-xs text-on-surface-secondary truncate max-w-full">{jsonField(row,"subtitle")}</span>
+        </button>
+    )
+}
+
+export func IncidentList(org: string, token: string, context: string, filter: string, write: bool, changeFilter: (value: string) => void, show: (id: string) => void, declare: (seed: string) => void) {
+    var current = ""
+    var generation = 0
+    var list = ""
+    var pager = ""
+    var issue = ""
+    var providerIssue = ""
+    var busy = false
+    scope := context + "/" + filter
+    if current != scope {
+        current = scope
+        generation = generation + 1
+        request := generation
+        list = ""
+        pager = ""
+        busy = false
+        issue = ""
+        providerIssue = ""
+        spawn (() => {
+            response := incidentList(org,token,filter,false)
+            if generation != request { return }
+            issue = jsonField(response,"error")
+            list = response
+        })()
+        spawn (() => {
+            data := incidentList(org,token,filter,true)
+            if generation == request { pager = data }
+        })()
+    }
+    ticket := generation
+    rows := jsonSubArray(list,"rows")
+    providers := jsonSubArray(pager,"rows")
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="flex items-start justify-between gap-3">
+                <div class="flex-1 min-w-0 flex flex-col">
+                    <h2 class="text-base font-semibold text-on-surface">Incidents</h2>
+                    <span class="text-xs text-on-surface-faint whitespace-normal">Incidents you declared (provider outages are under Changes). Declaring can also freeze changes, pin the moment and notify your org and the public.</span>
+                </div>
+                {write ? (
+                    <button class="shrink-0 px-3 py-1.5 rounded-lg text-sm bg-red-600 hover:bg-red-500 text-white" onClick={() => { declare("{}") }}>Declare incident</button>
+                ) : null}
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+                {["All","Open","Mitigated","Resolved"].map((name) => (
+                    <button class={incidentButton(filter == toLower(name)) + " px-2.5 py-1"} ariaPressed={filter == toLower(name)} onClick={() => { changeFilter(toLower(name)) }}>{name}</button>
+                ))}
+            </div>
+            {issue != "" ? (
+                <div class="flex gap-1 text-sm text-danger" role="alert">
+                    <span class="whitespace-normal">{issue}</span><button class="underline" onClick={() => { current = "" }}>Retry</button>
+                </div>
+            ) : null}
+            {providers.length > 0 ? (
+                <div class="flex flex-col gap-2" ariaLabel="Paging provider incidents">
+                    <h3 class="text-xs font-semibold text-on-surface-tertiary tracking-wide">FROM YOUR PAGING PROVIDERS</h3>
+                    {providerIssue != "" ? (<span class="text-xs text-danger" role="alert">{providerIssue}</span>) : null}
+                    {providers.map((provider) => (
+                        <PagerCard row={provider} write={write} busy={busy} act={(action: string) => {
+                            if !write { return }
+                            if action == "declare" { declare(jsonField(provider,"seed")); return }
+                            if busy { return }
+                            busy = true
+                            providerIssue = ""
+                            spawn (() => {
+                                result := providerAction(org,token,provider,action)
+                                if generation != ticket { return }
+                                if jsonField(result,"error") != "" {
+                                    providerIssue = jsonField(result,"error")
+                                    busy = false
+                                    return
+                                }
+                                next := incidentList(org,token,filter,true)
+                                if generation != ticket { return }
+                                busy = false
+                                providerIssue = jsonField(next,"error")
+                                if providerIssue == "" { pager = next }
+                            })()
+                        }} />
+                    ))}
+                </div>
+            ) : null}
+            {list == "" ? (<span role="status" class="text-sm text-on-surface-faint">Loading incidents…</span>) : rows.length == 0 && issue == "" ? (
+                <span class="text-sm text-on-surface-faint">{"No incidents" + (filter == "all" ? "" : " with status " + filter) + ". Long may it last."}</span>
+            ) : rows.length > 0 ? (
+                <div class="flex flex-col gap-2">
+                    {rows.map((row) => (<IncidentCard row={row} choose={() => { show(jsonField(row,"id")) }} />))}
+                </div>
+            ) : null}
+        </div>
+    )
+}

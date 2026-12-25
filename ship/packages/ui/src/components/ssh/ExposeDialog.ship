@@ -1,0 +1,155 @@
+import { jsonValue, readJson } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { primary, secondary, serviceInput } from "../services/form"
+import { KeyChoices, keysOf } from "./HostForm"
+import { hostRequest } from "./transfer"
+
+func usualPort(service: string) string {
+    return service == "http" ? "80" : service == "https" ? "443" : service == "ssh" ? "22" : ""
+}
+
+const PREVIEW = "# On the host (run via SSH):\ncurl -fsSL -o cloudflared … (arch-detected .deb or binary)\nsudo dpkg -i cloudflared.deb   # or install the binary\nsudo cloudflared service install <TUNNEL_TOKEN>"
+
+func Results(answer: Json) {
+    command := answer.text("connectCommand")
+    return (
+        <div role="status" class="flex flex-col gap-3">
+            {answer.rows("steps").map((step) => (
+                <div class="flex items-start gap-2 text-sm">
+                    <span class={step.flag("ok") ? "text-success" : "text-danger"}>{step.flag("ok") ? "✓" : "✗"}</span>
+                    <div class="flex flex-col min-w-0">
+                        <span class="text-on-surface-secondary whitespace-normal">{step.text("label")}</span>
+                        {step.text("detail") != "" ? <span class="text-xs text-on-surface-faint font-mono break-words whitespace-pre-wrap">{step.text("detail")}</span> : null}
+                    </div>
+                </div>
+            ))}
+            {command != "" ? (
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-on-surface-secondary">Connect with</span>
+                    <span class="text-xs font-mono bg-surface-overlay border border-border rounded p-2 text-accent break-all whitespace-normal">{command}</span>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+// Give a service on a host a public address through a Cloudflare tunnel.
+// `target` is {tunnel, host, tunnelName, hostName, username}.
+export func ExposeDialog(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, close: () => void) {
+    var current = ""
+    var zones: Json[] = []
+    var keys: Json[] = []
+    var zone = ""
+    var key = ""
+    var hostname = ""
+    var service = "ssh"
+    var port = "22"
+    var username = ""
+    var loading = false
+    var busy = false
+    var problem = ""
+    var done = jsonValue(null)
+    asked := readJson(target)
+    if current != instance {
+        current = instance
+        zones = []
+        keys = []
+        zone = ""
+        key = ""
+        hostname = ""
+        service = "ssh"
+        port = "22"
+        username = asked.text("username")
+        busy = false
+        problem = ""
+        done = jsonValue(null)
+        loading = true
+        mine := instance
+        spawn (() => {
+            config := readJson(orgRequest(org, token, "POST", "/resources/create-config", Json { accountId: asked.get("tunnel").get("accountId"), resourceTypeId: "dns-record", pluginId: "cloudflare" }.encode()))
+            held := keysOf(org, token)
+            if current != mine { return }
+            loading = false
+            for field in config.rows("fields") { if field.text("key") == "zoneId" { zones = field.rows("options") } }
+            zone = zones.length > 0 ? zones[0].text("id") : ""
+            keys = held.rows("keys")
+            key = keys.length > 0 ? keys[0].text("id") : ""
+            failed := config.text("error") != "" ? config.text("error") : held.text("error")
+            if failed != "" { problem = "Couldn't start SSH tunnel setup: " + failed }
+        })()
+    }
+    ready := !loading && trim(hostname) != "" && zone != "" && trim(port) != "" && trim(username) != "" && key != ""
+    run := () => {
+        if busy || !ready { return }
+        busy = true
+        changeBusy(true)
+        problem = ""
+        mine := instance
+        body := Json { tunnel: asked.get("tunnel"), host: asked.get("host"), hostname: trim(hostname), zoneId: zone, serviceType: service, port: trim(port), sshUsername: trim(username), sshKeyId: key }
+        spawn (() => {
+            // It installs a package on the host, so give it minutes.
+            answer := hostRequest(org, token, "POST", "/resources/tunnel-ssh-attach", body, 600)
+            if current != mine { return }
+            busy = false
+            changeBusy(false)
+            problem = answer.text("error")
+            if problem == "" { done = answer.get("data") }
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Expose over Cloudflare Tunnel" class="absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
+            <div class="w-full max-w-lg max-h-full overflow-y-auto rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-4">
+                <div class="flex flex-col gap-1">
+                    <h2 class="text-base font-semibold text-on-surface">Expose over Cloudflare Tunnel</h2>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">{"Routes a public hostname through tunnel " + asked.text("tunnelName") + " to a service on " + asked.text("hostName") + ". The host must currently be SSH-reachable (we connect to install cloudflared) and the SSH user needs sudo. Linux only."}</span>
+                </div>
+                {done.present() ? <Results answer={done} /> : (
+                    <div class="flex flex-col gap-4">
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="expose-hostname" class="text-xs text-on-surface-muted">Public hostname</label>
+                            <input id="expose-hostname" placeholder="ssh.example.com" spellCheck={false} disabled={busy} class={serviceInput()} value={hostname} onInput={(v: string) => { hostname = v }} />
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="expose-zone" class="text-xs text-on-surface-muted">Zone</label>
+                            <select id="expose-zone" disabled={busy || loading} class={serviceInput()} value={zone} onChange={(v: string) => { zone = v }}>
+                                {zones.length == 0 ? <option value="">{loading ? "Loading…" : "No zones found"}</option> : null}
+                                {zones.map((one) => (<option value={one.text("id")}>{one.text("label")}</option>))}
+                            </select>
+                        </div>
+                        <div class="flex gap-3">
+                            <div class="flex-1 flex flex-col gap-1">
+                                <label htmlFor="expose-service" class="text-xs text-on-surface-muted">Service</label>
+                                <select id="expose-service" disabled={busy} class={serviceInput()} value={service} onChange={(v: string) => { service = v; port = usualPort(v) }}>
+                                    <option value="http">HTTP</option>
+                                    <option value="https">HTTPS</option>
+                                    <option value="ssh">SSH</option>
+                                    <option value="tcp">TCP</option>
+                                </select>
+                            </div>
+                            <div class="w-28 flex flex-col gap-1">
+                                <label htmlFor="expose-port" class="text-xs text-on-surface-muted">Local port</label>
+                                <input id="expose-port" placeholder="8080" disabled={busy} class={serviceInput()} value={port} onInput={(v: string) => { port = v }} />
+                            </div>
+                        </div>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">{"Exposes " + service + "://localhost:" + (port == "" ? "?" : port) + " on the host. HTTP/HTTPS are reachable directly in a browser; SSH/TCP use a cloudflared access client."}</span>
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="expose-username" class="text-xs text-on-surface-muted">SSH username (to install cloudflared)</label>
+                            <input id="expose-username" placeholder="ubuntu" spellCheck={false} disabled={busy} class={serviceInput()} value={username} onInput={(v: string) => { username = v }} />
+                        </div>
+                        <KeyChoices keys={keys} loading={loading} selected={key} disabled={busy} local={false} pick={(id: string) => { key = id }} />
+                        <div class="flex flex-col gap-1">
+                            <span class="text-xs text-on-surface-muted">Runs on the host</span>
+                            <span class="text-[11px] font-mono bg-surface-overlay border border-border rounded p-2 text-on-surface-faint whitespace-pre-wrap">{PREVIEW}</span>
+                        </div>
+                    </div>
+                )}
+                {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                <div class="flex justify-end gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { close() }}>{done.present() ? "Close" : "Cancel"}</button>
+                    {done.present() ? null : <button class={primary()} disabled={busy || !ready} onClick={() => { run() }}>{busy ? "Setting up…" : "Run"}</button>}
+                </div>
+            </div>
+        </div>
+    )
+}

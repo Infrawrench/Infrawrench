@@ -1,0 +1,234 @@
+import { concat } from "std/collections"
+import { focusControl } from "std/app"
+import { sleep, isoFromMillis } from "std/time"
+import { trim } from "std/str"
+import { Target } from "../../consoles/model"
+import { dateLabel } from "../../records"
+import { askResource } from "./ask"
+import { looksBinary } from "./keyValue"
+import { Trouble, Waiting, danger, field, panel, quiet, scrim, strong } from "./look"
+
+const BUTTON = "px-3 py-1.5 text-xs font-medium rounded-md bg-surface-overlay hover:bg-surface-sunken text-on-surface-secondary border border-border disabled:opacity-50"
+
+// The keys of a namespace, and the value of one of them.
+export func Keys(target: Target, scope: string, capability: Json) {
+    var current = ""
+    var turn = 0
+    var prefix = ""
+    var filtered = ""
+    var items: Json[] = []
+    var cursor = ""
+    var loading = false
+    var more = false
+    var problem = ""
+    var chosen = ""
+    var opening = 0
+    var held = ""
+    var value = ""
+    var reading = false
+    var valueProblem = ""
+    var saving = false
+    var saved = false
+    var adding = false
+    var newKey = ""
+    var newValue = ""
+    var newProblem = ""
+    var busy = false
+    var removing = ""
+    load := (page: string) => {
+        turn = turn + 1
+        ticket := turn
+        if page == "" { loading = true; more = false; filtered = prefix } else { more = true }
+        problem = ""
+        var body = Json {}
+        if filtered != "" { body = body.set("prefix", filtered) }
+        if page != "" { body = body.set("cursor", page) }
+        if capability.num("defaultPageSize") > 0 { body = body.set("limit", capability.get("defaultPageSize")) }
+        spawn (() => {
+            answer := askResource(target, "kv-list", body)
+            if ticket != turn { return }
+            loading = false
+            more = false
+            problem = answer.problem
+            if answer.problem != "" { return }
+            items = page == "" ? answer.value.rows("items") : concat(items, answer.value.rows("items"))
+            cursor = answer.value.text("nextCursor")
+        })()
+    }
+    show := (key: string, text: string) => {
+        chosen = key
+        held = text
+        value = text
+        valueProblem = ""
+        saved = false
+        reading = false
+        opening = opening + 1
+    }
+    if current != scope {
+        current = scope
+        prefix = ""
+        items = []
+        cursor = ""
+        adding = false
+        removing = ""
+        busy = false
+        saving = false
+        show("", "")
+        load("")
+    }
+    openKey := (key: string) => {
+        if chosen == key && valueProblem == "" { return }
+        show(key, "")
+        reading = true
+        ticket := opening
+        spawn (() => {
+            answer := askResource(target, "kv-get", Json { key })
+            if ticket != opening { return }
+            reading = false
+            valueProblem = answer.problem
+            held = answer.value.text("value")
+            value = held
+        })()
+    }
+    binary := looksBinary(value)
+    dirty := value != held
+    save := () => {
+        if chosen == "" || !dirty || saving || reading || binary { return }
+        saving = true
+        valueProblem = ""
+        saved = false
+        ticket := opening
+        key := chosen
+        sent := value
+        spawn (() => {
+            answer := askResource(target, "kv-put", Json { key, value: sent })
+            saving = false
+            if ticket != opening { return }
+            valueProblem = answer.problem
+            if answer.problem != "" { return }
+            held = sent
+            saved = true
+            sleep(2500)
+            if ticket == opening { saved = false }
+        })()
+    }
+    add := () => {
+        if busy { return }
+        if trim(newKey) == "" { newProblem = "Key name is required."; return }
+        busy = true
+        newProblem = ""
+        mine := scope
+        key := newKey
+        sent := newValue
+        spawn (() => {
+            answer := askResource(target, "kv-put", Json { key, value: sent })
+            if current != mine { return }
+            busy = false
+            newProblem = answer.problem
+            if answer.problem != "" { return }
+            adding = false
+            load("")
+            show(key, sent)
+        })()
+    }
+    remove := () => {
+        if busy { return }
+        busy = true
+        mine := scope
+        key := removing
+        spawn (() => {
+            answer := askResource(target, "kv-delete", Json { key })
+            if current != mine { return }
+            busy = false
+            removing = ""
+            if answer.problem != "" { problem = answer.problem; return }
+            if chosen == key { show("", "") }
+            load("")
+        })()
+    }
+    return (
+        <div class="relative flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class="shrink-0 px-4 py-3 border-b border-border flex gap-2 items-center">
+                {capability.text("namespaceLabel") != "" ? <span class="text-sm text-on-surface-secondary truncate max-w-[240px]" title={capability.text("namespaceLabel")}>{capability.text("namespaceLabel")}</span> : null}
+                <input id="kv-prefix" ariaLabel="Filter keys by prefix" placeholder="Filter by prefix…" value={prefix} class={field() + " flex-1 min-w-0"} onInput={(v: string) => { prefix = v }} onSubmit={() => { load("") }} />
+                <button class={BUTTON} disabled={loading} onClick={() => { load("") }}>{loading ? "Loading…" : "Reload"}</button>
+                <button class="px-3 py-1.5 text-xs font-medium rounded-md bg-accent hover:bg-accent-hover text-on-accent" onClick={() => { adding = true; newKey = ""; newValue = ""; newProblem = ""; focusControl("kv-new-key") }}>+ Add key</button>
+            </div>
+            {capability.text("helpText") != "" ? <div class="shrink-0 px-4 py-2 border-b border-border text-xs text-on-surface-tertiary whitespace-normal">{capability.text("helpText")}</div> : null}
+            {problem != "" ? <Trouble text={problem} /> : null}
+            <div class="flex-1 flex overflow-hidden min-h-0">
+                <div class="w-72 shrink-0 border-r border-border flex flex-col overflow-hidden">
+                    <div class="flex-1 min-h-0 overflow-y-auto">
+                        {loading && items.length == 0 ? <Waiting text="Loading keys…" /> : items.length == 0 ? (
+                            <div class="flex flex-col items-center justify-center py-16 px-4 text-on-surface-faint text-sm text-center gap-2">
+                                <p>No keys found.</p>
+                                <p class="text-xs">Use "+ Add key" to create one.</p>
+                            </div>
+                        ) : (
+                            <div role="listbox" ariaLabel="KV keys" class="py-1 flex flex-col">
+                                {items.map((item) => (
+                                    <button role="option" ariaSelected={chosen == item.text("name")} title={item.text("name")} onClick={() => { openKey(item.text("name")) }}
+                                        class={"w-full flex items-center gap-2 text-left px-3 py-1.5 text-xs font-mono hover:bg-surface-raised/40 shrink-0 " + (chosen == item.text("name") ? "bg-surface-raised text-on-surface" : "text-on-surface-secondary")}>
+                                        <span class="truncate min-w-0">{item.text("name")}</span>
+                                        {item.num("expiration") > 0 ? <span class="shrink-0 text-on-surface-faint text-[10px]">{"exp " + dateLabel(isoFromMillis(item.num("expiration") * 1000), "date")}</span> : null}
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    {cursor != "" ? <div class="shrink-0 px-3 py-2 border-t border-border flex flex-col"><button class={BUTTON} disabled={more || loading} onClick={() => { load(cursor) }}>{more ? "Loading…" : "Load more"}</button></div> : null}
+                </div>
+                <div class="flex-1 min-w-0 flex flex-col overflow-hidden min-h-0">
+                    {chosen == "" ? <Waiting text="Pick a key on the left to view or edit its value." /> : (
+                        <div class="flex flex-col flex-1 min-h-0">
+                            <div class="shrink-0 px-4 py-2 border-b border-border flex items-center gap-3">
+                                <span class="font-mono text-sm text-on-surface truncate flex-1 min-w-0" title={chosen}>{chosen}</span>
+                                {saved ? <span role="status" class="text-xs text-success">Saved</span> : null}
+                                <button class={strong()} disabled={!dirty || saving || reading || binary} onClick={() => { save() }}>{saving ? "Saving…" : "Save"}</button>
+                                <button class="px-3 py-1 text-xs font-medium rounded-md bg-surface-overlay hover:bg-danger/10 text-danger border border-border" onClick={() => { removing = chosen }}>Delete</button>
+                            </div>
+                            {valueProblem != "" ? <Trouble text={valueProblem} /> : null}
+                            {binary && !reading ? <div class="shrink-0 px-4 py-2 border-b border-border bg-yellow-500/10 text-warning text-xs whitespace-normal">This value looks binary, editing has been disabled to avoid corrupting it. Delete the key if you need to replace it.</div> : null}
+                            {reading ? <Waiting text="Loading value…" /> : (
+                                <textarea id="kv-value" ariaLabel={"Value for " + chosen} spellCheck="false" readOnly={binary || valueProblem != ""} value={value} class="flex-1 min-h-0 w-full px-4 py-3 bg-surface-sunken text-on-surface font-mono text-xs resize-none"
+                                    onInput={(v: string) => { value = v }} onKeyDown={(key: string) => { if key == "cmd+s" || key == "ctrl+s" { save() } }} />
+                            )}
+                        </div>
+                    )}
+                </div>
+            </div>
+            {adding ? (
+                <div role="dialog" ariaModal ariaLabel="Add KV pair" class={scrim()} onKeyDown={(key: string) => { if key == "escape" && !busy { adding = false } }}>
+                    <div class={panel("w-[480px]")}>
+                        <h2 class="text-base font-semibold text-on-surface">Add KV pair</h2>
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="kv-new-key" class="text-xs font-medium text-on-surface-muted">Key</label>
+                            <input id="kv-new-key" ariaLabel="Key" autoFocus spellCheck={false} value={newKey} class={field() + " w-full font-mono"} onInput={(v: string) => { newKey = v }} />
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="kv-new-value" class="text-xs font-medium text-on-surface-muted">Value</label>
+                            <textarea id="kv-new-value" ariaLabel="Value" rows={8} spellCheck="false" value={newValue} class={field() + " w-full h-40 font-mono text-xs"} onInput={(v: string) => { newValue = v }} />
+                        </div>
+                        {newProblem != "" ? <span role="alert" class="text-xs text-danger font-mono whitespace-pre-wrap">{newProblem}</span> : null}
+                        <div class="flex justify-end gap-2">
+                            <button class={quiet()} disabled={busy} onClick={() => { adding = false }}>Cancel</button>
+                            <button class={strong()} disabled={busy} onClick={() => { add() }}>{busy ? "Saving…" : "Save"}</button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+            {removing != "" ? (
+                <div role="dialog" ariaModal ariaLabel="Delete key" class={scrim()} onKeyDown={(key: string) => { if key == "escape" && !busy { removing = "" } }}>
+                    <div class={panel("w-[420px]")}>
+                        <h2 class="text-base font-semibold text-on-surface">Delete key?</h2>
+                        <p class="text-sm text-on-surface-secondary whitespace-normal">{removing + " will be permanently removed from the namespace."}</p>
+                        <div class="flex justify-end gap-2">
+                            <button class={quiet()} disabled={busy} autoFocus onClick={() => { removing = "" }}>Cancel</button>
+                            <button class={danger()} disabled={busy} onClick={() => { remove() }}>{busy ? "Deleting…" : "Delete"}</button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

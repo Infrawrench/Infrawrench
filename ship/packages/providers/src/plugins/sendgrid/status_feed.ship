@@ -1,0 +1,77 @@
+import { readJson, jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func sendgridStatusPageUrl() string {
+    return "https://status.twilio.com"
+}
+
+func childComponentMapping(name: string) Json {
+    if name == "SMTP" {
+        return Json { services: ["Mail sending (SMTP)"], providerWide: true }
+    }
+    if name == "API v2" {
+        return Json { services: ["SendGrid API v2"], providerWide: true }
+    }
+    if name == "API v3" {
+        return Json { services: ["SendGrid API v3"], providerWide: true }
+    }
+    if name == "Event Webhooks" {
+        return Json { services: ["Event Webhooks"], resourceTypes: ["sendgrid-event-webhook"] }
+    }
+    if name == "Parse API" {
+        return Json { services: ["Inbound Parse"], resourceTypes: ["sendgrid-inbound-parse"] }
+    }
+    if name == "Dedicated IP Address" {
+        return Json { services: ["Dedicated IPs"], resourceTypes: ["sendgrid-ip"] }
+    }
+    return jsonValue(null)
+}
+
+func isSendGridComponent(name: string) bool {
+    if childComponentMapping(name).present() { return true }
+    return testPattern("^sendgrid\\b", "i", name)
+}
+
+export func mapSendGridComponent(name: string) Json {
+    child := childComponentMapping(name)
+    if child.present() { return child }
+    if !testPattern("^sendgrid\\b", "i", name) { return jsonValue(null) }
+    if testPattern("mail sending|api$", "i", name) {
+        return Json { services: [name], providerWide: true }
+    }
+    if testPattern("webhooks", "i", name) {
+        return Json {
+            services: [name],
+            resourceTypes: ["sendgrid-event-webhook", "sendgrid-inbound-parse"]
+        }
+    }
+    return Json { services: [name], resourceTypes: ["sendgrid-account"] }
+}
+
+func isSendGridIncident(inc: Json) bool {
+    for comp in inc.rows("components") {
+        if isSendGridComponent(comp.text("name")) { return true }
+    }
+    return testPattern("sendgrid", "i", inc.text("name"))
+}
+
+export func parseSendGridStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if !parsed.exists() || parsed.kind() != "object" || parsed.get("incidents").kind() != "array" {
+        return Json {
+            ok: false,
+            items: [],
+            error: "SendGrid status feed: expected a Statuspage incidents document"
+        }
+    }
+    var kept: Json[] = []
+    for inc in parsed.rows("incidents") {
+        if isSendGridIncident(inc) {
+            kept.push(inc)
+        }
+    }
+    filtered := parsed.set("incidents", jsonValue(kept))
+    items := parseStatuspageIncidents(filtered.encode(), sendgridStatusPageUrl(), mapSendGridComponent)
+    return Json { ok: true, items }
+}

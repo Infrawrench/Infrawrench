@@ -1,0 +1,176 @@
+import { round } from "std/math"
+import { filter } from "std/collections"
+import { now } from "std/time"
+import { credit, BalanceHeading } from "./Credits"
+import { Subheading } from "./Labels"
+import { CommitmentHolding } from "./CommitmentHolding"
+
+func percent(fraction: number) string {
+    return "" + round(fraction*100) + "%"
+}
+
+export func coverageLabel(line: Json) string {
+    if !line.get("broadRatio").present() || !line.get("narrowRatio").present() { return "—" }
+    low := line.num("broadRatio")
+    high := line.num("narrowRatio")
+    return percent(low) + (low == high ? "" : "–" + percent(high))
+}
+
+func Coverage(coverage: Json, days: number) {
+    excluded := coverage.rows("excludedAccountIds").length
+    if !coverage.flag("available") {
+        if excluded == 0 { return <div class="hidden" /> }
+        return <p class="text-xs text-on-surface-muted whitespace-normal">Coverage unavailable: no connected account’s provider distinguishes covered from uncovered usage.</p>
+    }
+    lines := filter(coverage.rows("currencies"),(line: Json) => line.get("broadRatio").present())
+    if lines.length == 0 { return <div class="hidden" /> }
+    return (
+        <div class="flex flex-col gap-0.5">
+            {lines.map((line) => (
+                <div class="flex flex-wrap gap-1 text-xs items-baseline">
+                    <span class="text-on-surface-secondary font-medium">{coverageLabel(line)}</span>
+                    <span class="text-on-surface-muted">{"of " + line.text("currency") + " usage spend covered by commitments over the last " + days + " days"}</span>
+                </div>
+            ))}
+            {excluded > 0 ? <p class="text-xs text-on-surface-muted">{"" + excluded +
+                (excluded == 1 ? " account" : " accounts") + " excluded (provider cannot distinguish charge types)."}</p> : null}
+        </div>
+    )
+}
+
+func Recommendation(item: Json) {
+    currency := item.text("currency")
+    estimate := item.text("savingBasis") == "range" && item.get("estimatedAnnualSavingMin").present() ?
+        credit(item.num("estimatedAnnualSavingMin"),currency)+"–" : "up to "
+    return (
+        <div class="p-3 flex flex-col gap-0.5">
+            <div class="flex items-baseline gap-1 text-sm flex-wrap">
+                <span class="font-medium text-on-surface-secondary">{item.text("pluginId") + " · " + item.text("service") +
+                    (item.text("region") == "" ? "" : " · " + item.text("region"))}</span>
+                <span class="text-on-surface-muted whitespace-normal">{"· commit " + credit(item.num("recommendedHourlyCommitment"),currency) +
+                    "/hour, save " + estimate + credit(item.num("estimatedAnnualSavingMax"),currency) + "/yr"}</span>
+            </div>
+            <span class="text-xs text-on-surface-muted whitespace-normal">{"Break-even at " + percent(item.num("breakEvenUtilization")) +
+                " utilization: usage can drop " + percent(item.num("discountRateMax")) + " before the commitment loses money." +
+                (item.num("annualLossIfUsageHalves") > 0 ? " If usage halves: up to " + credit(item.num("annualLossIfUsageHalves"),currency) + "/yr lost." : "")}</span>
+        </div>
+    )
+}
+
+export func Commitments(data: Json) {
+    coverage := data.get("coverage")
+    planner := data.get("planner")
+    pending := data.rows("pendingAccountIds").length
+    current := now()
+    return (
+        <div class="flex flex-col gap-3">
+            <BalanceHeading title="Commitments" summary="Reserved instances, savings plans and committed-use discounts. Utilization counts only days with collected cost data." />
+            <Coverage coverage={coverage} days={data.num("utilizationWindowDays")} />
+            {data.rows("holdings").length > 0 ? (
+                <div class="border border-border rounded-xl flex flex-col overflow-hidden">
+                    {data.rows("holdings").map((item) => (
+                        <CommitmentHolding item={item} current={current} />
+                    ))}
+                </div>
+            ) : null}
+            {planner.rows("recommendations").length > 0 ? (
+                <div class="flex flex-col gap-2">
+                    <Subheading title={"Savings planner: commit at the floor of " + data.text("plannerWindowDays") + "-day uncovered spend"} />
+                    <div class="border border-border rounded-xl flex flex-col overflow-hidden">
+                        {planner.rows("recommendations").map((entry) => (<Recommendation item={entry} />))}
+                    </div>
+                    <p class="text-xs text-on-surface-muted whitespace-normal">Recommendations only; nothing is bought automatically. Savings use the provider’s published “up to” rates.</p>
+                </div>
+            ) : null}
+            {data.rows("failures").map((failure) => (
+                <span role="alert" class="text-xs text-warning">{failure.text("accountName") + ": " + failure.text("message")}</span>
+            ))}
+            {pending > 0 ? <span class="text-xs text-on-surface-muted">{"" + pending + (pending == 1 ? " account" : " accounts") + " awaiting first commitment collection."}</span> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, renderHtml } from "std/testing"
+
+    [test]
+    func commitments_coverage_excludes_unmeasured_currencies_and_names_excluded_accounts() {
+        common := Json {
+            accountName: "Demo",
+            state: "active",
+            description: "Shared capacity",
+            region: null,
+            currency: "USD",
+            utilization: Json { utilization: null, reason: "no_data_days" },
+        }
+        renderCov := (currencies: Json[], excluded: string[], available: bool) => renderHtml(
+            <Commitments data={Json {
+                coverage: Json { available, currencies, excludedAccountIds: excluded },
+                utilizationWindowDays: 30,
+                holdings: [common],
+            }} />,
+        )
+
+        unknown := Json { currency: "GBP", broadRatio: null, narrowRatio: null }
+        measured := Json { currency: "EUR", broadRatio: 0, narrowRatio: 0.25 }
+        var noCurrencies: Json[] = []
+        var noExcluded: string[] = []
+
+        shown := renderCov([unknown, measured], ["one"], true)
+        assertContains(shown, "0%–25%")
+        assertContains(shown, "of EUR usage spend covered by commitments over the last 30 days")
+        assert(!contains(shown, "GBP"))
+        assertContains(shown, "1 account excluded")
+        assertContains(renderCov([measured], ["a", "b"], true), "2 accounts excluded")
+        assert(!contains(renderCov([unknown], ["a"], true), "excluded"))
+        assertContains(renderCov(noCurrencies, ["a"], false), "Coverage unavailable")
+        assert(!contains(renderCov(noCurrencies, noExcluded, false), "Coverage unavailable"))
+    }
+
+    [test]
+    func commitment_coverage_labels_and_planner_keep_unavailable_separate_from_zero() {
+        assertEq(coverageLabel(Json { broadRatio: 0, narrowRatio: 0 }), "0%")
+        assertEq(coverageLabel(Json { broadRatio: null, narrowRatio: 0 }), "—")
+        assertEq(coverageLabel(Json { broadRatio: 0.5, narrowRatio: 0.63 }), "50%–63%")
+
+        html := renderHtml(<Commitments data={Json {
+            holdings: [],
+            coverage: Json {
+                available: true,
+                currencies: [Json {
+                    currency: "USD",
+                    coveredAmount: 125,
+                    uncoveredAmount: 125,
+                    uncoveredEligibleAmount: 75,
+                    broadRatio: 0.5,
+                    narrowRatio: 0.625
+                }],
+                excludedAccountIds: []
+            },
+            planner: Json {
+                available: true,
+                windowDayCount: 30,
+                recommendations: [Json {
+                    pluginId: "aws",
+                    service: "Compute",
+                    region: "eu-west-1",
+                    currency: "USD",
+                    recommendedHourlyCommitment: 0.75,
+                    savingBasis: "range",
+                    discountRateMax: 0.25,
+                    estimatedAnnualSavingMin: 657,
+                    estimatedAnnualSavingMax: 1642.5,
+                    breakEvenUtilization: 0.75,
+                    annualLossIfUsageHalves: 1642.5
+                }]
+            },
+            utilizationWindowDays: 30,
+            plannerWindowDays: 30
+        }} />)
+        for detail in ["Savings planner", "Compute", "eu-west-1", "50%–63%", "75% utilization"] {
+            assertContains(html, detail)
+        }
+    }
+}

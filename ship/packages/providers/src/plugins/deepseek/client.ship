@@ -1,0 +1,724 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, stripSuffix } from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { formatBytes, joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func baseUrl() string { return "https://api.deepseek.com" }
+func maxFilePages() number { return 20 }
+func filesStorageQuotaBytes() number { return 26843545600 }
+func filesCountQuota() number { return 10000 }
+
+func peakHoursNote() string {
+    return "Peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday, excluding Chinese public holidays. Every other hour bills at half the peak rate."
+}
+
+func concurrencyLimitFor(modelId: string) number {
+    if modelId == "deepseek-flash" { return 2500 }
+    if modelId == "deepseek-v4-pro" { return 500 }
+    if modelId == "deepseek-v4-flash" { return 2500 }
+    if modelId == "deepseek-v4-flash-vision-exp" { return 2500 }
+    return 0
+}
+
+func legacyAliasesFor(modelId: string) string {
+    if modelId == "deepseek-flash" {
+        return "deepseek-v4-flash, deepseek-v4-flash-vision-exp"
+    }
+    return ""
+}
+
+func peakPriceFor(modelId: string) Json {
+    if modelId == "deepseek-flash" {
+        return Json { inputCacheHit: 0.006, inputCacheMiss: 0.3, output: 1.2 }
+    }
+    if modelId == "deepseek-v4-pro" {
+        return Json { inputCacheHit: 0.044, inputCacheMiss: 1.32, output: 3.96 }
+    }
+    return jsonValue(null)
+}
+
+func money(raw: Json) number {
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? n : 0
+    }
+    if raw.kind() == "string" {
+        n := parseNumber(raw.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+func epochToIso(raw: Json) string {
+    if raw.kind() != "number" { return "" }
+    seconds := raw.asNum()
+    if !finite(seconds) || seconds <= 0 { return "" }
+    return isoFromMillis(seconds * 1000)
+}
+
+func formatTokens(value: number) string {
+    if !finite(value) || value <= 0 { return "" }
+    if value >= 1048576 && value % 1048576 == 0 {
+        return "" + (value / 1048576) + "M"
+    }
+    if value >= 1024 && value % 1024 == 0 {
+        return "" + (value / 1024) + "K"
+    }
+    return numberText(value, "en-US")
+}
+
+func formatMoney(amount: number, currency: string) string {
+    return trim(fixed(amount, 2) + " " + currency)
+}
+
+func formatUsd(value: number) string {
+    return "$" + stripSuffix(fixed(value, 3), "0")
+}
+
+func extractExternalId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+func joinStringList(arr: Json) string {
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+}
+
+func mapModel(accountId: string, model: Json, timestamp: string) Json {
+    id := model.text("id")
+    limit := concurrencyLimitFor(id)
+    aliases := legacyAliasesFor(id)
+    contextWindow := money(model.get("context_window"))
+    maxOutput := money(model.get("max_output_tokens"))
+    effort := model.get("effort")
+    anthropicUpdate := model.get("api_capabilities").get("anthropic_messages").text("system_prompt_update")
+
+    var fields = Json {
+        modelId: id,
+        name: model.text("name"),
+        ownedBy: model.text("owned_by"),
+        inputModalities: joinStringList(model.get("input_modalities")),
+        outputModalities: joinStringList(model.get("output_modalities")),
+        effortLevels: joinStringList(effort.get("supported_levels")),
+        defaultEffort: effort.text("default_level"),
+        anthropicSystemPromptUpdate: anthropicUpdate,
+        legacyAliases: aliases
+    }
+    if contextWindow > 0 {
+        fields = fields.set("contextWindow", jsonValue(contextWindow))
+    }
+    if maxOutput > 0 {
+        fields = fields.set("maxOutputTokens", jsonValue(maxOutput))
+    }
+    if limit > 0 {
+        fields = fields.set("concurrencyLimit", jsonValue(limit))
+    }
+
+    var outputs = Json { modelId: id }
+    if contextWindow > 0 {
+        outputs = outputs.set("contextWindow", jsonValue("" + contextWindow))
+    }
+
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: "deepseek",
+        resourceTypeId: "model",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapBalance(accountId: string, info: Json, isAvailable: bool, timestamp: string) Json {
+    currency := info.text("currency") != "" ? info.text("currency") : "USD"
+    total := money(info.get("total_balance"))
+    granted := money(info.get("granted_balance"))
+    toppedUp := money(info.get("topped_up_balance"))
+    return Json {
+        id: accountId + ":balance:" + currency,
+        pluginId: "deepseek",
+        resourceTypeId: "balance",
+        accountId,
+        displayName: currency + " balance",
+        externalId: currency,
+        fields: Json {
+            currency,
+            totalBalance: total,
+            grantedBalance: granted,
+            toppedUpBalance: toppedUp,
+            isAvailable
+        },
+        resolvedOutputs: Json {
+            currency,
+            totalBalance: fixed(total, 2),
+            isAvailable: isAvailable ? "true" : "false"
+        },
+        secretStates: [],
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapFile(accountId: string, file: Json, timestamp: string) Json {
+    id := file.text("id")
+    filename := file.text("filename")
+    created := epochToIso(file.get("created_at"))
+    expires := epochToIso(file.get("expires_at"))
+    sizeBytes := money(file.get("bytes"))
+    return Json {
+        id: accountId + ":file:" + id,
+        pluginId: "deepseek",
+        resourceTypeId: "file",
+        accountId,
+        displayName: filename != "" ? filename : id,
+        externalId: id,
+        fields: Json {
+            fileId: id,
+            filename,
+            bytes: sizeBytes,
+            purpose: file.text("purpose"),
+            createdAt: created,
+            expiresAt: expires
+        },
+        resolvedOutputs: Json { fileId: id, filename },
+        secretStates: [],
+        createdAt: created != "" ? created : timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    modelId := fields.text("modelId")
+    name := fields.text("name")
+    ownedBy := fields.text("ownedBy") != "" ? fields.text("ownedBy") : "deepseek"
+    limit := money(fields.get("concurrencyLimit"))
+    contextWindow := money(fields.get("contextWindow"))
+    maxOutput := money(fields.get("maxOutputTokens"))
+    effortLevels := fields.text("effortLevels")
+    defaultEffort := fields.text("defaultEffort")
+    anthropicUpdate := fields.text("anthropicSystemPromptUpdate")
+    aliases := fields.text("legacyAliases")
+    price := peakPriceFor(modelId)
+
+    var modelItems: Json[] = [
+        Json { key: "Model ID", value: modelId, copyable: true }
+    ]
+    if name != "" {
+        modelItems.push(Json { key: "Name", value: name })
+    }
+    modelItems.push(Json { key: "Owned By", value: ownedBy })
+    modelItems.push(Json {
+        key: "Context Window",
+        value: contextWindow > 0
+            ? numberText(contextWindow, "en-US") + " tokens (" + formatTokens(contextWindow) + ")"
+            : "not reported"
+    })
+    modelItems.push(Json {
+        key: "Max Output",
+        value: maxOutput > 0
+            ? numberText(maxOutput, "en-US") + " tokens (" + formatTokens(maxOutput) + ")"
+            : "not reported"
+    })
+    modelItems.push(Json {
+        key: "Input Modalities",
+        value: fields.text("inputModalities") != "" ? fields.text("inputModalities") : "text"
+    })
+    modelItems.push(Json {
+        key: "Output Modalities",
+        value: fields.text("outputModalities") != "" ? fields.text("outputModalities") : "text"
+    })
+    modelItems.push(Json {
+        key: "Concurrency Limit",
+        value: limit > 0 ? "" + limit + " concurrent requests" : "not published for this model"
+    })
+    if aliases != "" {
+        modelItems.push(Json { key: "Legacy Aliases", value: aliases })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [
+                Json { kind: "key-value-list", items: modelItems },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "DeepSeek has no RPM or TPM limit. Each request holds one concurrent slot until it completes, and exceeding the per-account cap returns HTTP 429. Capacity increases are free to request."
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Call this model at https://api.deepseek.com/chat/completions or, in the OpenAI Responses format, /responses. Paths have no /v1 segment (a /v1 prefix works for OpenAI SDK compatibility), and an Anthropic-compatible alias is at https://api.deepseek.com/anthropic."
+                }
+            ]
+        }
+    ]
+
+    if effortLevels != "" || anthropicUpdate != "" {
+        var thinkingItems: Json[] = []
+        if effortLevels != "" {
+            thinkingItems.push(Json { key: "Effort Levels", value: effortLevels })
+        }
+        if defaultEffort != "" {
+            thinkingItems.push(Json { key: "Default Effort", value: defaultEffort })
+        }
+        if anthropicUpdate != "" {
+            thinkingItems.push(Json { key: "Anthropic System Prompt Updates", value: anthropicUpdate })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Thinking",
+            children: [Json { kind: "key-value-list", items: thinkingItems }]
+        })
+    }
+
+    if price.present() && price.kind() == "object" {
+        cacheHit := price.num("inputCacheHit")
+        cacheMiss := price.num("inputCacheMiss")
+        outPrice := price.num("output")
+        sections.push(Json {
+            kind: "section",
+            title: "Pricing",
+            children: [
+                Json {
+                    kind: "table",
+                    emphasizeFirstColumn: true,
+                    columns: [
+                        Json { key: "category", label: "Per 1M tokens" },
+                        Json { key: "peak", label: "Peak" },
+                        Json { key: "offPeak", label: "Off-peak" }
+                    ],
+                    rows: [
+                        Json {
+                            cells: Json {
+                                category: "Input (cache hit)",
+                                peak: formatUsd(cacheHit),
+                                offPeak: formatUsd(cacheHit / 2)
+                            }
+                        },
+                        Json {
+                            cells: Json {
+                                category: "Input (cache miss)",
+                                peak: formatUsd(cacheMiss),
+                                offPeak: formatUsd(cacheMiss / 2)
+                            }
+                        },
+                        Json {
+                            cells: Json {
+                                category: "Output",
+                                peak: formatUsd(outPrice),
+                                offPeak: formatUsd(outPrice / 2)
+                            }
+                        }
+                    ]
+                },
+                Json { kind: "text", variant: "muted", content: peakHoursNote() },
+                Json {
+                    kind: "link",
+                    label: "DeepSeek pricing",
+                    url: "https://api-docs.deepseek.com/quick_start/pricing"
+                }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: name != "" ? name : "DeepSeek model",
+        status: Json { kind: "status-dot", status: "healthy", label: "Available" },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    sizeBytes := money(fields.get("bytes"))
+    expires := fields.text("expiresAt")
+    filename := fields.text("filename") != "" ? fields.text("filename") : "unnamed"
+    purpose := fields.text("purpose") != "" ? fields.text("purpose") : "user_data"
+    created := fields.text("createdAt") != "" ? fields.text("createdAt") : "unknown"
+    sizeText := sizeBytes > 0 ? formatBytes(sizeBytes) : "unknown"
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["DeepSeek file", sizeBytes > 0 ? formatBytes(sizeBytes) : ""]),
+        status: Json { kind: "status-dot", status: "healthy", label: expires != "" ? "Expiring" : "Stored" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "File",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "File ID", value: fields.text("fileId"), copyable: true },
+                            Json { key: "Filename", value: filename },
+                            Json { key: "Size", value: sizeText },
+                            Json { key: "Purpose", value: purpose },
+                            Json { key: "Created", value: created },
+                            Json { key: "Expires", value: expires != "" ? expires : "Never (kept until deleted)" }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Reference this image by file_id in a \"file\" content block on POST /chat/completions instead of re-sending it base64-encoded. An account can store up to " + numberText(filesCountQuota(), "en-US") + " files and " + formatBytes(filesStorageQuotaBytes()) + " in total; uploads are capped at 64 MiB each."
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderBalanceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    currency := fields.text("currency")
+    available := fields.flag("isAvailable")
+    total := money(fields.get("totalBalance"))
+    granted := money(fields.get("grantedBalance"))
+    toppedUp := money(fields.get("toppedUpBalance"))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: formatMoney(total, currency) + " remaining",
+        status: Json {
+            kind: "status-dot",
+            status: available ? "healthy" : "error",
+            label: available ? "Available" : "Insufficient"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Balance",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Currency", value: currency },
+                        Json { key: "Total Balance", value: formatMoney(total, currency) },
+                        Json { key: "Granted Balance", value: formatMoney(granted, currency) },
+                        Json { key: "Topped-up Balance", value: formatMoney(toppedUp, currency) },
+                        Json {
+                            key: "Sufficient for API Calls",
+                            value: available ? "Yes" : "No (top up to keep calling the API)"
+                        }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Billing",
+                children: [
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "This snapshot is DeepSeek's entire billing surface: there is no usage time series, no invoice list, and no per-day spend endpoint, so Infrawrench cannot chart DeepSeek costs. Top up and review invoices in the DeepSeek platform console."
+                    },
+                    Json {
+                        kind: "link",
+                        label: "Open DeepSeek billing console",
+                        url: "https://platform.deepseek.com/usage"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func createDeepSeekClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json { Authorization: "Bearer " + apiKey, Accept: "application/json" }
+
+    fetchPath := (path: string, method: string) => {
+        return typedRestRequest(Json {
+            vendor: "DeepSeek",
+            url: baseUrl() + path,
+            errorPath: path,
+            method,
+            headers,
+            caCert
+        }, http)
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "model" {
+            res := fetchPath("/models", "GET")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+            timestamp := isoFromMillis(now())
+            var items: Json[] = []
+            for m in res.get("body").rows("data") {
+                items.push(mapModel(accountId, m, timestamp))
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "balance" {
+            res := fetchPath("/user/balance", "GET")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+            body := res.get("body")
+            timestamp := isoFromMillis(now())
+            isAvailable := body.flag("is_available")
+            var items: Json[] = []
+            for info in body.rows("balance_infos") {
+                items.push(mapBalance(accountId, info, isAvailable, timestamp))
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "file" {
+            var collected: Json[] = []
+            var after = ""
+            var page = 0
+            for page < maxFilePages() {
+                query := "?limit=1000&order=desc" + (after != "" ? "&after=" + encodeUrlComponent(after) : "")
+                res := fetchPath("/files" + query, "GET")
+                if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+                body := res.get("body")
+                if body.get("data").kind() != "array" {
+                    return Json { ok: false, error: "DeepSeek /files response \"data\" is not a list", status: 0 }
+                }
+                pageRows := body.rows("data")
+                for row in pageRows {
+                    collected.push(row)
+                }
+                if !body.flag("has_more") {
+                    timestamp := isoFromMillis(now())
+                    var mapped: Json[] = []
+                    for file in collected {
+                        if file.text("id") != "" {
+                            mapped.push(mapFile(accountId, file, timestamp))
+                        }
+                    }
+                    return Json { ok: true, items: mapped }
+                }
+                lastRowId := pageRows.length > 0 ? pageRows[pageRows.length - 1].text("id") : ""
+                next := body.text("last_id") != "" ? body.text("last_id") : lastRowId
+                if next == "" || next == after {
+                    reason := pageRows.length == 0 ? "no rows" : "no cursor"
+                    return Json { ok: false, error: "DeepSeek /files response \"data\" says there is more, with " + reason, status: 0 }
+                }
+                after = next
+                page = page + 1
+            }
+            return Json {
+                ok: false,
+                error: "DeepSeek /files has more than Infrawrench reads (" + collected.length + " items across " + maxFilePages() + " pages)",
+                status: 0
+            }
+        }
+        return Json { ok: false, error: "DeepSeek plugin: unknown resource type \"" + typeId + "\"", status: 0 }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        listed := listResourcesInternal(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        for item in listed.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, error: "DeepSeek plugin: resource " + typeId + "/" + resourceId + " not found", status: 0 }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if (typeId == "model" && outputKey == "modelId") || (typeId == "file" && outputKey == "fileId") {
+                return ClientReply.Ok(jsonValue(extractExternalId(resourceId)))
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            val := res.get("item").get("resolvedOutputs").get(outputKey)
+            if val.exists() {
+                return ClientReply.Ok(jsonValue(val.asText()))
+            }
+            return ClientReply.Err("DeepSeek plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId != "file" {
+                return ClientReply.Err("DeepSeek plugin: " + typeId + " cannot be deleted", 0)
+            }
+            fileId := extractExternalId(resourceId)
+            if fileId == "" {
+                return ClientReply.Err("DeepSeek plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+            }
+            res := fetchPath("/files/" + encodeUrlComponent(fileId), "DELETE")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            deletedVal := res.get("body").get("deleted")
+            if deletedVal.kind() == "boolean" && !deletedVal.asBool() {
+                return ClientReply.Err("DeepSeek plugin: file " + fileId + " was not deleted", 0)
+            }
+            return ClientReply.Void
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            res := fetchPath("/user/balance", "GET")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var balances: Json[] = []
+            for info in res.get("body").rows("balance_infos") {
+                currency := info.text("currency") != "" ? info.text("currency") : "USD"
+                balances.push(Json {
+                    key: currency,
+                    label: currency + " balance",
+                    remaining: money(info.get("total_balance")),
+                    currency
+                })
+            }
+            return ClientReply.Ok(jsonValue(balances))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            var resourceTypeId = ""
+            var resourceId = ""
+            var accountId = ""
+            if opts.kind() == "array" {
+                args := opts.list()
+                if args.length > 0 { resourceTypeId = args[0].asText() }
+                if args.length > 1 { resourceId = args[1].asText() }
+                if args.length > 2 { accountId = args[2].asText() }
+            } else {
+                resourceTypeId = opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+                resourceId = opts.text("resourceId")
+                accountId = opts.text("accountId")
+            }
+            res := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fields := res.get("item").get("fields")
+
+            if resourceTypeId == "balance" {
+                currency := fields.text("currency")
+                total := money(fields.get("totalBalance"))
+                granted := money(fields.get("grantedBalance"))
+                toppedUp := money(fields.get("toppedUpBalance"))
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Balance",
+                        value: formatMoney(total, currency),
+                        variant: fields.flag("isAvailable") ? "status-healthy" : "status-error"
+                    },
+                    Json { label: "Granted", value: formatMoney(granted, currency) },
+                    Json { label: "Topped up", value: formatMoney(toppedUp, currency) }
+                ]))
+            }
+
+            if resourceTypeId == "model" {
+                limit := money(fields.get("concurrencyLimit"))
+                contextWindow := money(fields.get("contextWindow"))
+                maxOutput := money(fields.get("maxOutputTokens"))
+                var stats: Json[] = [
+                    Json { label: "Model", value: fields.text("modelId") }
+                ]
+                if contextWindow > 0 {
+                    stats.push(Json { label: "Context", value: formatTokens(contextWindow) })
+                }
+                if maxOutput > 0 {
+                    stats.push(Json { label: "Max output", value: formatTokens(maxOutput) })
+                }
+                stats.push(Json { label: "Concurrency", value: limit > 0 ? "" + limit : "see docs" })
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            if resourceTypeId == "file" {
+                sizeBytes := money(fields.get("bytes"))
+                expires := fields.text("expiresAt")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Size", value: sizeBytes > 0 ? formatBytes(sizeBytes) : "unknown" },
+                    Json { label: "Expires", value: expires != "" ? expires : "never" }
+                ]))
+            }
+
+            var empty: Json[] = []
+            return ClientReply.Ok(jsonValue(empty))
+        },
+        renderSidebarItem: (resource: Json) => {
+            fields := resource.get("fields")
+            typeId := resource.text("resourceTypeId")
+
+            if typeId == "balance" {
+                available := fields.flag("isAvailable")
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json {
+                        kind: "status-dot",
+                        status: available ? "healthy" : "error",
+                        label: formatMoney(money(fields.get("totalBalance")), fields.text("currency"))
+                    }
+                }
+            }
+
+            if typeId == "file" {
+                sizeBytes := money(fields.get("bytes"))
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json {
+                        kind: "status-dot",
+                        status: "healthy",
+                        label: sizeBytes > 0 ? formatBytes(sizeBytes) : "file"
+                    }
+                }
+            }
+
+            label := fields.text("name") != ""
+                ? fields.text("name")
+                : fields.text("ownedBy") != ""
+                    ? fields.text("ownedBy")
+                    : "model"
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: "healthy", label }
+            }
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "balance" {
+                return ClientReply.Ok(renderBalanceDetail(resource))
+            }
+            if typeId == "file" {
+                return ClientReply.Ok(renderFileDetail(resource))
+            }
+            return ClientReply.Ok(renderModelDetail(resource))
+        }
+    }
+}

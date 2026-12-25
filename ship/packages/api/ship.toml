@@ -1,0 +1,13 @@
+[package]
+name = "@infrawrench/ship-api"
+version = "0.1.0"
+kind = "host"
+entry = "src/index.ship"
+
+[dependencies]
+"@infrawrench/ship-agents" = { workspace = true }
+"@infrawrench/ship-appstream" = { workspace = true }
+"@infrawrench/ship-plugin-base" = { workspace = true }
+"@infrawrench/ship-plugins" = { workspace = true }
+"@infrawrench/ship-providers" = { workspace = true }
+"@infrawrench/ship-storage" = { workspace = true }

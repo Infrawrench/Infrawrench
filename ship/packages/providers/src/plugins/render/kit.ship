@@ -1,0 +1,191 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, indexOf, substring, len, join, contains } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+
+export func pluginId() string { return "render" }
+
+export func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+export func makeInstance(opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    rawFields := opts.get("fields")
+    var fields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            v := rawFields.get(k)
+            if v.present() && v.kind() != "null" {
+                fields = fields.set(k, v)
+            }
+        }
+    }
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    externalId := opts.text("externalId")
+    displayName := opts.text("displayName") != "" ? opts.text("displayName") : externalId
+    outputs := opts.get("outputs").kind() == "object" ? opts.get("outputs") : Json {}
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    updatedAt := opts.text("updatedAt") != "" ? opts.text("updatedAt") : createdAt
+
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt,
+        lastSyncedAt: nowIso
+    }
+    pType := opts.text("parentTypeId")
+    pExt := opts.text("parentExternalId")
+    if pType != "" && pExt != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + pType + ":" + pExt))
+    }
+    return inst
+}
+
+export func externalOf(resourceId: string) string {
+    if contains(resourceId, ":") {
+        return externalIdOf(resourceId)
+    }
+    return resourceId
+}
+
+export func parseScopedId(resourceIdOrExternal: string) Json {
+    ext := externalOf(resourceIdOrExternal)
+    slash := indexOf(ext, "/")
+    if slash <= 0 || slash == len(ext) - 1 {
+        return Json { ok: false, error: "Render plugin: cannot parse resource id \"" + resourceIdOrExternal + "\"" }
+    }
+    return Json {
+        ok: true,
+        scope: substring(ext, 0, slash),
+        id: substring(ext, slash + 1, len(ext))
+    }
+}
+
+export func parseFormArg(raw: Json) Json {
+    if raw.kind() == "object" {
+        var out = Json {}
+        for k in raw.keys() {
+            out = out.set(k, jsonValue(raw.text(k)))
+        }
+        return out
+    }
+    if raw.kind() != "string" { return Json {} }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        out = out.set(k, jsonValue(parsed.text(k)))
+    }
+    return out
+}
+
+export func parseJsonField(v: Json, fallback: Json) Json {
+    if v.kind() != "string" || v.asText() == "" { return fallback }
+    parsed := readJson(v.asText())
+    return parsed.present() ? parsed : fallback
+}
+
+export func pluginAction(label: string, actionId: string, opts: Json) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: opts.text("success")
+    }
+    if opts.text("confirm") != "" {
+        act = act.set("confirmMessage", jsonValue(opts.text("confirm")))
+    }
+    if opts.flag("destructive") {
+        act = act.set("destructive", jsonValue(true))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if opts.flag("danger") {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+export func fieldItems(resource: Json, resourceTypes: Json[], skip: string[]) Json[] {
+    typeId := resource.text("resourceTypeId")
+    var typeDef = jsonValue(null)
+    for t in resourceTypes {
+        if t.text("id") == typeId { typeDef = t }
+    }
+    if typeDef.kind() != "object" { return [] }
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for def in typeDef.rows("fields") {
+        key := def.text("key")
+        if def.text("kind") == "password" || includes(skip, key) { continue }
+        v := fields.get(key)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        valText := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        var item = Json {
+            key: def.text("label"),
+            value: valText
+        }
+        if testPattern("id$|url$|command$|path$", "i", key) {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return items
+}
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+            return parsed.text("message")
+        }
+        if parsed.get("error").kind() == "string" && parsed.text("error") != "" {
+            return parsed.text("error")
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func isStatus(res: Json, statuses: number[]) bool {
+    if res.get("status").kind() != "number" { return false }
+    st := res.num("status")
+    for s in statuses {
+        if st == s { return true }
+    }
+    return false
+}
+
+export func buildRenderQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(item.asText()))
+            }
+        } else {
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(val.asText()))
+        }
+    }
+    return join(parts, "&")
+}

@@ -1,0 +1,1313 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, indexOf, stripPrefix, trimEndChars, toUpper } from "std/str"
+import { min, max, trunc, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, reversed } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    parseOpenAiSseChunks
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { defaultMetricsWindowMs } from "./constants"
+import {
+    hubBase,
+    endpointsBase,
+    routerBase,
+    catalogBase,
+    encRepo,
+    appendRepoQuery,
+    hfRequest,
+    hfJson,
+    hfLinkGetAll,
+    hfEndpointsGetAll
+} from "./http"
+import {
+    hfExternalIdOf,
+    mapEndpoint,
+    mapJob,
+    mapMemberToken,
+    mapProviderModel,
+    mapRepo,
+    mapScheduledJob,
+    mapServiceAccount,
+    mapSpace,
+    mapWebhook,
+    pickableComputes
+} from "./mappers"
+import { buildCreateConfig } from "./create_config"
+import { renderHfDetail, renderHfSidebarItem } from "./render"
+import { endpointMetricSeries } from "./metrics"
+import { inferenceUsageRows, jobsUsageRows } from "./cost"
+
+func cacheTtlMs() number { return 300000 }
+
+func modelExpand() string[] {
+    return [
+        "private", "gated", "disabled", "downloads", "likes",
+        "pipeline_tag", "library_name", "lastModified", "createdAt", "usedStorage"
+    ]
+}
+
+func datasetExpand() string[] {
+    return [
+        "private", "gated", "disabled", "downloads", "likes",
+        "lastModified", "createdAt", "usedStorage"
+    ]
+}
+
+func spaceExpand() string[] {
+    return [
+        "private", "sdk", "likes", "lastModified", "createdAt",
+        "usedStorage", "runtime", "subdomain", "cardData"
+    ]
+}
+
+func parseForm(raw: Json) Json {
+    if raw.kind() == "object" { return raw }
+    if raw.kind() != "string" { return Json {} }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+    }
+    return out
+}
+
+func intOrNull(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" { return jsonValue(null) }
+    n := parseNumber(trimmed)
+    return finite(n) ? jsonValue(trunc(n)) : jsonValue(null)
+}
+
+func splitCommaList(value: string) string[] {
+    var out: string[] = []
+    if value == "" { return out }
+    for part in split(value, ",") {
+        p := trim(part)
+        if p != "" { out.push(p) }
+    }
+    return out
+}
+
+func oldestFirst(entries: Json[]) Json[] {
+    if entries.length < 2 { return entries }
+    first := isoMillis(entries[0].text("timestamp"))
+    last := isoMillis(entries[entries.length - 1].text("timestamp"))
+    if finite(first) && finite(last) && first > last {
+        return reversed(entries)
+    }
+    return entries
+}
+
+export func jobSpecFrom(fields: Json) Json {
+    image := trim(fields.text("image"))
+    spaceRaw := fields.text("spaceId")
+    space := spaceRaw != "" && spaceRaw != "__none__" ? spaceRaw : ""
+    if image == "" && space == "" {
+        return Json { ok: false, error: "Hugging Face plugin: pick a Docker image or a Space" }
+    }
+    command := trim(fields.text("command"))
+    var env = Json {}
+    envRaw := fields.text("environment")
+    if envRaw != "" {
+        for line in split(envRaw, "\n") {
+            at := indexOf(line, "=")
+            if at > 0 {
+                k := trim(substring(line, 0, at))
+                v := trim(substring(line, at + 1, len(line)))
+                env = env.set(k, jsonValue(v))
+            }
+        }
+    }
+    flavor := fields.text("flavor") != "" ? fields.text("flavor") : "cpu-basic"
+    var spec = Json {
+        flavor,
+        environment: env
+    }
+    if space != "" {
+        spec = spec.set("spaceId", jsonValue(space))
+    } else {
+        spec = spec.set("dockerImage", jsonValue(image))
+    }
+    if command != "" {
+        spec = spec.set("command", jsonValue(["/bin/sh", "-c", command]))
+    }
+    timeoutVal := intOrNull(fields.text("timeoutSeconds"))
+    if timeoutVal.kind() == "number" && timeoutVal.asNum() > 0 {
+        spec = spec.set("timeoutSeconds", timeoutVal)
+    }
+    return Json { ok: true, spec }
+}
+
+func addRepoExtras(body: Json, fields: Json) Json {
+    var out = body
+    if fields.text("license") != "" { out = out.set("license", jsonValue(fields.text("license"))) }
+    if fields.text("region") != "" { out = out.set("region", jsonValue(fields.text("region"))) }
+    return out
+}
+
+export func createHuggingFaceClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    configuredNamespace := trim(credentials.text("namespace"))
+    http := httpOf(services)
+    ctx := Json { token, caCert }
+
+    var whoamiAt = 0
+    var whoamiLoaded = false
+    var whoamiVal = Json {}
+    var vendorsAt = 0
+    var vendorsLoaded = false
+    var vendorsVal = Json {}
+
+    hubGet := (path: string, query: Json) => {
+        return hfRequest(ctx, http, "GET", appendRepoQuery(hubBase() + path, query), jsonValue(null))
+    }
+    hubPost := (path: string, query: Json, body: Json) => {
+        return hfRequest(ctx, http, "POST", appendRepoQuery(hubBase() + path, query), body)
+    }
+    hubPut := (path: string, body: Json) => {
+        return hfRequest(ctx, http, "PUT", hubBase() + path, body)
+    }
+    hubDelete := (path: string, body: Json) => {
+        return hfRequest(ctx, http, "DELETE", hubBase() + path, body)
+    }
+    epGet := (path: string, query: Json) => {
+        return hfRequest(ctx, http, "GET", appendRepoQuery(endpointsBase() + path, query), jsonValue(null))
+    }
+    epPost := (path: string, body: Json) => {
+        return hfRequest(ctx, http, "POST", endpointsBase() + path, body)
+    }
+    epPut := (path: string, body: Json) => {
+        return hfRequest(ctx, http, "PUT", endpointsBase() + path, body)
+    }
+    epDelete := (path: string) => {
+        return hfRequest(ctx, http, "DELETE", endpointsBase() + path, jsonValue(null))
+    }
+
+    whoamiImpl := () => {
+        nowMs := now()
+        if whoamiLoaded && nowMs - whoamiAt < cacheTtlMs() {
+            return Json { ok: true, value: whoamiVal }
+        }
+        res := hubGet("/api/whoami-v2", Json {})
+        if !res.flag("ok") { return res }
+        whoamiVal = res.get("body")
+        whoamiAt = nowMs
+        whoamiLoaded = true
+        return Json { ok: true, value: whoamiVal }
+    }
+
+    namespaceImpl := () => {
+        if configuredNamespace != "" { return Json { ok: true, namespace: configuredNamespace } }
+        res := whoamiImpl()
+        if !res.flag("ok") { return res }
+        name := res.get("value").text("name")
+        if name == "" {
+            return Json { ok: false, error: "Hugging Face plugin: could not resolve the token's user" }
+        }
+        return Json { ok: true, namespace: name }
+    }
+
+    isOrgNamespaceImpl := () => {
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        meRes := whoamiImpl()
+        if !meRes.flag("ok") { return meRes }
+        me := meRes.get("value")
+        if me.text("name") == ns { return Json { ok: true, isOrg: false } }
+        for o in me.rows("orgs") {
+            if o.text("name") == ns { return Json { ok: true, isOrg: true } }
+        }
+        return Json { ok: true, isOrg: configuredNamespace != "" }
+    }
+
+    vendorsImpl := () => {
+        nowMs := now()
+        if vendorsLoaded && nowMs - vendorsAt < cacheTtlMs() {
+            return Json { ok: true, value: vendorsVal }
+        }
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        res := epGet("/v2/provider/" + pathEncode(ns), Json {})
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st != 401 && st != 403 { return res }
+            res = epGet("/v2/provider", Json {})
+            if !res.flag("ok") { return res }
+        }
+        vendorsVal = res.get("body")
+        vendorsAt = nowMs
+        vendorsLoaded = true
+        return Json { ok: true, value: vendorsVal }
+    }
+
+    confirmTokenIfRejected := (status: number) => {
+        if status == 401 {
+            return hubGet("/api/whoami-v2", Json {})
+        }
+        return Json { ok: true }
+    }
+
+    listEndpoints := (accountId: string) => {
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        res := hfEndpointsGetAll(ctx, http, "/v2/endpoint/" + pathEncode(ns), "items")
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st != 401 && st != 403 { return res }
+            chk := confirmTokenIfRejected(st)
+            if !chk.flag("ok") { return chk }
+            return Json { ok: true, items: [] }
+        }
+        vRes := vendorsImpl()
+        vendors := vRes.flag("ok") ? vRes.get("value") : jsonValue(null)
+        var out: Json[] = []
+        for e in res.rows("items") {
+            if e.text("name") != "" {
+                out.push(mapEndpoint(accountId, e, vendors, ns))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listRepos := (accountId: string, kind: string) => {
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        path := kind == "model" ? "/api/models" : "/api/datasets"
+        expand := kind == "model" ? modelExpand() : datasetExpand()
+        url := appendRepoQuery(hubBase() + path, Json { author: ns, limit: 1000, "expand[]": expand })
+        res := hfLinkGetAll(ctx, http, url, path, 20)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") {
+            if r.text("id") != "" { out.push(mapRepo(accountId, kind, r)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listSpaces := (accountId: string) => {
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        url := appendRepoQuery(hubBase() + "/api/spaces", Json { author: ns, limit: 1000, "expand[]": spaceExpand() })
+        res := hfLinkGetAll(ctx, http, url, "/api/spaces", 20)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") {
+            if r.text("id") != "" { out.push(mapSpace(accountId, r)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listJobs := (accountId: string) => {
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        path := "/api/jobs/" + pathEncode(ns)
+        res := hfLinkGetAll(ctx, http, hubBase() + path, path, 500)
+        if !res.flag("ok") {
+            if res.num("status") == 403 { return Json { ok: true, items: [] } }
+            return res
+        }
+        var out: Json[] = []
+        for j in res.rows("items") {
+            if j.text("id") != "" { out.push(mapJob(accountId, j)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listScheduledJobs := (accountId: string) => {
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        path := "/api/scheduled-jobs/" + pathEncode(ns)
+        res := hfLinkGetAll(ctx, http, hubBase() + path, path, 20)
+        if !res.flag("ok") {
+            if res.num("status") == 403 { return Json { ok: true, items: [] } }
+            return res
+        }
+        var out: Json[] = []
+        for j in res.rows("items") {
+            if j.text("id") != "" { out.push(mapScheduledJob(accountId, j, ns)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listProviderModels := (accountId: string) => {
+        res := hfJson(ctx, http, routerBase() + "/models", "GET", jsonValue(null))
+        if !res.flag("ok") { return res }
+        check := requireListPage(res.get("body"), "Hugging Face", "/v1/models", "data")
+        if !check.flag("ok") { return check }
+        var out: Json[] = []
+        for m in check.rows("items") {
+            if m.text("id") != "" { out.push(mapProviderModel(accountId, m)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listServiceAccounts := (accountId: string) => {
+        orgRes := isOrgNamespaceImpl()
+        if !orgRes.flag("ok") { return orgRes }
+        if !orgRes.flag("isOrg") { return Json { ok: true, items: [] } }
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        path := "/api/organizations/" + pathEncode(ns) + "/service-accounts"
+        res := hfLinkGetAll(ctx, http, hubBase() + path, path, 20)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st != 401 && st != 402 && st != 403 && st != 404 { return res }
+            chk := confirmTokenIfRejected(st)
+            if !chk.flag("ok") { return chk }
+            return Json { ok: true, items: [] }
+        }
+        var out: Json[] = []
+        for s in res.rows("items") {
+            if s.text("_id") != "" { out.push(mapServiceAccount(accountId, s)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listMemberTokens := (accountId: string) => {
+        orgRes := isOrgNamespaceImpl()
+        if !orgRes.flag("ok") { return orgRes }
+        if !orgRes.flag("isOrg") { return Json { ok: true, items: [] } }
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        path := "/api/organizations/" + pathEncode(ns) + "/settings/tokens"
+        url := appendRepoQuery(hubBase() + path, Json { limit: 100 })
+        res := hfLinkGetAll(ctx, http, url, path, 100)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st != 401 && st != 402 && st != 403 && st != 404 { return res }
+            chk := confirmTokenIfRejected(st)
+            if !chk.flag("ok") { return chk }
+            return Json { ok: true, items: [] }
+        }
+        var out: Json[] = []
+        for t in res.rows("items") {
+            if t.text("_id") != "" { out.push(mapMemberToken(accountId, t)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listWebhooks := (accountId: string) => {
+        path := "/api/settings/webhooks"
+        res := hfLinkGetAll(ctx, http, hubBase() + path, path, 20)
+        if !res.flag("ok") {
+            if res.num("status") == 403 { return Json { ok: true, items: [] } }
+            return res
+        }
+        var out: Json[] = []
+        for w in res.rows("items") {
+            if w.text("id") != "" { out.push(mapWebhook(accountId, w)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "hf-inference-endpoint" { return listEndpoints(accountId) }
+        if typeId == "hf-model" { return listRepos(accountId, "model") }
+        if typeId == "hf-dataset" { return listRepos(accountId, "dataset") }
+        if typeId == "hf-space" { return listSpaces(accountId) }
+        if typeId == "hf-job" { return listJobs(accountId) }
+        if typeId == "hf-scheduled-job" { return listScheduledJobs(accountId) }
+        if typeId == "hf-provider-model" { return listProviderModels(accountId) }
+        if typeId == "hf-service-account" { return listServiceAccounts(accountId) }
+        if typeId == "hf-member-token" { return listMemberTokens(accountId) }
+        if typeId == "hf-webhook" { return listWebhooks(accountId) }
+        return Json { ok: false, error: "Hugging Face plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := hfExternalIdOf(resourceId, accountId, typeId)
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+
+        if typeId == "hf-inference-endpoint" {
+            res := epGet("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            vRes := vendorsImpl()
+            vendors := vRes.flag("ok") ? vRes.get("value") : jsonValue(null)
+            return Json { ok: true, item: mapEndpoint(accountId, res.get("body"), vendors, ns) }
+        }
+        if typeId == "hf-model" || typeId == "hf-dataset" {
+            kind := typeId == "hf-model" ? "model" : "dataset"
+            path := kind == "model" ? "/api/models/" + encRepo(id) : "/api/datasets/" + encRepo(id)
+            expand := kind == "model" ? modelExpand() : datasetExpand()
+            res := hubGet(path, Json { "expand[]": expand })
+            if !res.flag("ok") { return res }
+            repo := res.get("body")
+            if repo.text("id") == "" { repo = repo.set("id", jsonValue(id)) }
+            return Json { ok: true, item: mapRepo(accountId, kind, repo) }
+        }
+        if typeId == "hf-space" {
+            res := hubGet("/api/spaces/" + encRepo(id), Json { "expand[]": spaceExpand() })
+            if !res.flag("ok") { return res }
+            repo := res.get("body")
+            if repo.text("id") == "" { repo = repo.set("id", jsonValue(id)) }
+            return Json { ok: true, item: mapSpace(accountId, repo) }
+        }
+        if typeId == "hf-job" {
+            res := hubGet("/api/jobs/" + pathEncode(ns) + "/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapJob(accountId, res.get("body")) }
+        }
+        if typeId == "hf-scheduled-job" {
+            res := hubGet("/api/scheduled-jobs/" + pathEncode(ns) + "/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapScheduledJob(accountId, res.get("body"), ns) }
+        }
+        if typeId == "hf-service-account" {
+            res := hubGet("/api/organizations/" + pathEncode(ns) + "/service-accounts/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            sa := res.get("body")
+            var mapped = mapServiceAccount(accountId, sa)
+            tokJson := sa.get("accessTokens").kind() == "array" ? sa.get("accessTokens").encode() : "[]"
+            mapped = mapped.set("resolvedOutputs", mapped.get("resolvedOutputs").set("__tokens__", jsonValue(tokJson)))
+            return Json { ok: true, item: mapped }
+        }
+        listRes := listResourcesImpl(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("externalId") == id || item.text("id") == resourceId {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Hugging Face plugin: resource " + typeId + "/" + id + " not found" }
+    }
+
+    spaceHardwareImpl := () => {
+        res := hubGet("/api/spaces/hardware", Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, items: res.get("body").kind() == "array" ? res.get("body") : jsonValue([]) }
+    }
+
+    jobHardwareImpl := () => {
+        res := hubGet("/api/jobs/hardware", Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, items: res.get("body").kind() == "array" ? res.get("body") : jsonValue([]) }
+    }
+
+    // ── PluginClient capabilities & methods ──────────────────────────────
+
+    runChatEvents := (typeId: string, resourceId: string, accountId: string, messages: Json[], options: Json) => {
+        var url = ""
+        var model = ""
+        if typeId == "hf-provider-model" {
+            url = routerBase() + "/chat/completions"
+            model = options.text("model") != "" ? options.text("model") : hfExternalIdOf(resourceId, accountId, typeId)
+        } else if typeId == "hf-inference-endpoint" {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") {
+                return [Json { kind: "error", message: res.text("error") }]
+            }
+            f := res.get("item").get("fields")
+            base := trimEndChars(f.text("url"), "/")
+            if base == "" {
+                return [Json { kind: "error", message: "This endpoint has no URL yet. Wait until it is running." }]
+            }
+            url = base + "/v1/chat/completions"
+            model = f.text("repository") != "" ? f.text("repository") : "tgi"
+        } else {
+            return [Json { kind: "error", message: "Hugging Face plugin: no playground for " + typeId }]
+        }
+
+        var wireMsgs: Json[] = []
+        for m in messages {
+            wireMsgs.push(Json { role: m.text("role"), content: m.text("content") })
+        }
+        res := typedRestRequest(Json {
+            vendor: "Hugging Face",
+            url,
+            errorPath: url,
+            method: "POST",
+            headers: Json {
+                Authorization: "Bearer " + token,
+                Accept: "text/event-stream"
+            },
+            body: Json { model, messages: wireMsgs, stream: true }.encode(),
+            caCert,
+            contentType: "with-body",
+            responseAs: "text"
+        }, http)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return [Json {
+                    kind: "error",
+                    message: "Hugging Face rejected the token for inference. Fine-grained tokens need \"Make calls to Inference Providers\" (or access to this endpoint's namespace)."
+                }]
+            }
+            if st == 402 {
+                return [Json {
+                    kind: "error",
+                    message: "Inference Providers credits are exhausted for this account. Add credits or a payment method on huggingface.co."
+                }]
+            }
+            rawErr := res.text("error")
+            idx := indexOf(rawErr, ": ")
+            detail := idx >= 0 ? substring(rawErr, idx + 2, len(rawErr)) : rawErr
+            shortDetail := len(detail) > 500 ? substring(detail, 0, 500) : detail
+            return [Json { kind: "error", message: "Chat request failed (" + st + "): " + shortDetail }]
+        }
+        return parseOpenAiSseChunks(res.text("body"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("whoami", (_args: Json[]) => {
+        res := whoamiImpl()
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("value"))
+    })
+
+    capabilities.put("namespace", (_args: Json[]) => {
+        res := namespaceImpl()
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("namespace")))
+    })
+
+    capabilities.put("isOrgNamespace", (_args: Json[]) => {
+        res := isOrgNamespaceImpl()
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.flag("isOrg")))
+    })
+
+    capabilities.put("spaceHardware", (_args: Json[]) => {
+        res := spaceHardwareImpl()
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("jobHardware", (_args: Json[]) => {
+        res := jobHardwareImpl()
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        firstArg := rawArgs.kind() == "array" ? rawArgs.at(0) : rawArgs
+        form := parseForm(firstArg)
+        id := hfExternalIdOf(resourceId, accountId, typeId)
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+        ns := nsRes.text("namespace")
+
+        if typeId == "hf-inference-endpoint" && command == "changeHardware" {
+            vRes := vendorsImpl()
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            targetId := form.text("compute")
+            var chosen = jsonValue(null)
+            for v in vRes.get("value").rows("vendors") {
+                for r in v.rows("regions") {
+                    for c in r.rows("computes") {
+                        if !chosen.present() && c.text("id") == targetId {
+                            chosen = c
+                        }
+                    }
+                }
+            }
+            if !chosen.present() { return ClientReply.Err("Hugging Face plugin: pick the new hardware", 0) }
+            putRes := epPut("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id), Json {
+                compute: Json {
+                    accelerator: chosen.text("accelerator"),
+                    instanceType: chosen.text("instanceType"),
+                    instanceSize: chosen.text("instanceSize")
+                }
+            })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if typeId == "hf-space" {
+            repo := encRepo(id)
+            if command == "changeHardware" {
+                flavor := form.text("flavor")
+                if flavor == "" { return ClientReply.Err("Hugging Face plugin: pick the hardware", 0) }
+                var body = Json { flavor }
+                sleepVal := intOrNull(form.text("sleepTimeSeconds"))
+                if sleepVal.kind() == "number" && flavor != "cpu-basic" {
+                    body = body.set("sleepTimeSeconds", sleepVal)
+                }
+                res := hubPost("/api/spaces/" + repo + "/hardware", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+            if command == "setSleepTime" {
+                secs := intOrNull(form.text("seconds"))
+                if secs.kind() != "number" { return ClientReply.Err("Hugging Face plugin: pick a sleep time", 0) }
+                res := hubPost("/api/spaces/" + repo + "/sleeptime", Json {}, Json { seconds: secs })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+            if command == "addSecret" || command == "addVariable" {
+                keyVal := trim(form.text("key"))
+                if keyVal == "" { return ClientReply.Err("Hugging Face plugin: a key is required", 0) }
+                var body = Json { key: keyVal, value: form.text("value") }
+                if form.text("description") != "" {
+                    body = body.set("description", jsonValue(form.text("description")))
+                }
+                path := command == "addSecret" ? "/api/spaces/" + repo + "/secrets" : "/api/spaces/" + repo + "/variables"
+                res := hubPost(path, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+        }
+        return ClientReply.Err("Hugging Face plugin: unknown command \"" + command + "\" for " + typeId, 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "hf-service-account" {
+            return ClientReply.Err("Hugging Face plugin: " + typeId + " has no credentials to export", 0)
+        }
+        id := hfExternalIdOf(resourceId, accountId, typeId)
+        nsRes := namespaceImpl()
+        if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+        ns := nsRes.text("namespace")
+
+        var chosen: string[] = []
+        if formatId == "read-token" {
+            chosen = ["org.read", "repo.content.read"]
+        } else if formatId == "write-token" {
+            chosen = ["org.read", "repo.write"]
+        } else if formatId == "inference-token" {
+            chosen = ["inference.serverless.write", "inference.endpoints.infer.write"]
+        } else {
+            return ClientReply.Err("Hugging Face plugin: unknown token format \"" + formatId + "\"", 0)
+        }
+
+        today := substring(isoFromMillis(now()), 0, 10)
+        res := hubPost("/api/organizations/" + pathEncode(ns) + "/service-accounts/" + pathEncode(id) + "/tokens", Json {}, Json {
+            displayName: "infrawrench-" + formatId + "-" + today,
+            permissions: chosen
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        created := res.get("body")
+        tok := created.text("token")
+        if tok == "" {
+            return ClientReply.Err("Hugging Face plugin: the token was created but not returned", 0)
+        }
+        return ClientReply.Ok(Json {
+            content: tok,
+            filename: id + "-" + formatId + ".txt",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Token", value: tok, sensitive: true },
+                Json { label: "Name", value: created.get("tokenInfo").text("displayName") },
+                Json { label: "Permissions", value: join(chosen, ", ") }
+            ],
+            warning: "Save this token now: Hugging Face never shows it again."
+        })
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        options := args.length > 4 ? args[4] : Json {}
+        return ClientReply.Ok(jsonValue(runChatEvents(typeId, resourceId, accountId, messages, options)))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if outputKey == "baseUrl" { return ClientReply.Ok(jsonValue(routerBase())) }
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := item.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Ok(jsonValue(""))
+        },
+        enrichDetail: (resource: Json) => {
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+            rtId := resource.text("resourceTypeId")
+            var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+            if rtId == "hf-inference-endpoint" {
+                f := resource.get("fields")
+                name := f.text("name") != "" ? f.text("name") : resource.text("externalId")
+                vRes := vendorsImpl()
+                vendors := vRes.flag("ok") ? vRes.get("value") : jsonValue(null)
+                rRes := epGet("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(name) + "/replica", Json {})
+                repItems := rRes.flag("ok") && rRes.get("body").get("items").kind() == "array" ? rRes.get("body").get("items") : jsonValue([])
+                computes := pickableComputes(vendors, f.text("vendor"), f.text("region"))
+                outputs = outputs.set("__computes__", jsonValue(jsonValue(computes).encode()))
+                outputs = outputs.set("__replicas__", jsonValue(repItems.encode()))
+            } else if rtId == "hf-space" {
+                repo := resource.text("externalId")
+                secRes := hubGet("/api/spaces/" + encRepo(repo) + "/secrets", Json {})
+                varRes := hubGet("/api/spaces/" + encRepo(repo) + "/variables", Json {})
+                hwRes := spaceHardwareImpl()
+                var secList: Json[] = []
+                if secRes.flag("ok") && secRes.get("body").kind() == "object" {
+                    sb := secRes.get("body")
+                    for k in sb.keys() { secList.push(sb.get(k)) }
+                }
+                var varList: Json[] = []
+                if varRes.flag("ok") && varRes.get("body").kind() == "object" {
+                    vb := varRes.get("body")
+                    for k in vb.keys() { varList.push(vb.get(k)) }
+                }
+                hwJson := hwRes.flag("ok") ? hwRes.get("items") : jsonValue([])
+                outputs = outputs.set("__secrets__", jsonValue(jsonValue(secList).encode()))
+                outputs = outputs.set("__variables__", jsonValue(jsonValue(varList).encode()))
+                outputs = outputs.set("__hardware__", jsonValue(hwJson.encode()))
+            } else if rtId == "hf-service-account" && outputs.text("__tokens__") == "" {
+                saRes := hubGet("/api/organizations/" + pathEncode(ns) + "/service-accounts/" + pathEncode(resource.text("externalId")), Json {})
+                if !saRes.flag("ok") { return ClientReply.Err(saRes.text("error"), saRes.num("status")) }
+                toks := saRes.get("body").get("accessTokens").kind() == "array" ? saRes.get("body").get("accessTokens") : jsonValue([])
+                outputs = outputs.set("__tokens__", jsonValue(toks.encode()))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+
+            if typeId == "hf-inference-endpoint" {
+                vRes := vendorsImpl()
+                cRes := hfJson(ctx, http, catalogBase() + "/list", "GET", jsonValue(null))
+                ownRes := hubGet("/api/models", Json { author: ns, limit: 200, "expand[]": ["pipeline_tag"] })
+                trRes := hubGet("/api/models", Json { sort: "trendingScore", limit: 50, "expand[]": ["pipeline_tag"] })
+                return ClientReply.Ok(buildCreateConfig("hf-inference-endpoint", Json {
+                    vendors: vRes.flag("ok") ? vRes.get("value") : Json { vendors: [] },
+                    catalog: cRes.flag("ok") ? cRes.get("body") : Json { items: [] },
+                    ownModels: ownRes.flag("ok") && ownRes.get("body").kind() == "array" ? ownRes.get("body") : jsonValue([]),
+                    trending: trRes.flag("ok") && trRes.get("body").kind() == "array" ? trRes.get("body") : jsonValue([])
+                }))
+            }
+            if typeId == "hf-space" {
+                hwRes := spaceHardwareImpl()
+                return ClientReply.Ok(buildCreateConfig("hf-space", Json {
+                    spaceHardware: hwRes.flag("ok") ? hwRes.get("items") : jsonValue([]),
+                    namespace: ns
+                }))
+            }
+            if typeId == "hf-job" || typeId == "hf-scheduled-job" {
+                hwRes := jobHardwareImpl()
+                spRes := hubGet("/api/spaces", Json { author: ns, limit: 200 })
+                return ClientReply.Ok(buildCreateConfig(typeId, Json {
+                    jobHardware: hwRes.flag("ok") ? hwRes.get("items") : jsonValue([]),
+                    ownSpaces: spRes.flag("ok") && spRes.get("body").kind() == "array" ? spRes.get("body") : jsonValue([])
+                }))
+            }
+            if typeId == "hf-model" || typeId == "hf-dataset" || typeId == "hf-service-account" {
+                return ClientReply.Ok(buildCreateConfig(typeId, Json { namespace: ns }))
+            }
+            return ClientReply.Err("Hugging Face plugin: " + typeId + " cannot be created", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+            orgRes := isOrgNamespaceImpl()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            isOrg := orgRes.flag("isOrg")
+
+            if typeId == "hf-inference-endpoint" {
+                name := trim(fields.text("name"))
+                if !testPattern("^[a-z0-9-]{1,32}$", "", name) {
+                    return ClientReply.Err("Hugging Face plugin: endpoint names are 1 to 32 lowercase letters, digits or hyphens", 0)
+                }
+                source := fields.text("source") != "" ? fields.text("source") : "catalog"
+                if source == "catalog" {
+                    recipe := fields.text("recipe")
+                    if recipe == "" { return ClientReply.Err("Hugging Face plugin: pick a model from the catalog", 0) }
+                    cRes := hfJson(ctx, http, catalogBase() + "/recipe/" + pathEncode(recipe) + "/deploy", "POST", Json {
+                        namespace: ns,
+                        config: Json { name }
+                    })
+                    if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                    epObj := cRes.get("body").get("endpoint").kind() == "object" ? cRes.get("body").get("endpoint") : Json { name }
+                    return ClientReply.Ok(mapEndpoint(accountId, epObj, jsonValue(null), ns))
+                }
+                repoRaw := fields.text("repository") == "__other__" ? fields.text("repositoryOther") : fields.text("repository")
+                repository := trim(repoRaw)
+                if repository == "" { return ClientReply.Err("Hugging Face plugin: pick the model to serve", 0) }
+                vRes := vendorsImpl()
+                if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                vendors := vRes.get("value")
+                computeId := fields.text("compute")
+                var chosenVendor = ""
+                var chosenRegion = ""
+                var chosenCompute = jsonValue(null)
+                for v in vendors.rows("vendors") {
+                    for r in v.rows("regions") {
+                        for c in r.rows("computes") {
+                            if c.text("id") == computeId {
+                                chosenVendor = v.text("name")
+                                chosenRegion = r.text("name")
+                                chosenCompute = c
+                            }
+                        }
+                    }
+                }
+                if !chosenCompute.present() { return ClientReply.Err("Hugging Face plugin: pick the hardware to run on", 0) }
+
+                containerImg := trim(fields.text("containerImage"))
+                image := containerImg != "" ? Json { custom: Json { url: containerImg } } : Json { huggingface: Json {} }
+                minRepVal := intOrNull(fields.text("minReplica"))
+                minReplica := minRepVal.kind() == "number" ? minRepVal.asNum() : 0
+                maxRepVal := intOrNull(fields.text("maxReplica"))
+                maxReplica := max(maxRepVal.kind() == "number" ? maxRepVal.asNum() : 1, 1)
+                var scaling = Json { minReplica, maxReplica }
+                if minReplica == 0 {
+                    stzVal := intOrNull(fields.text("scaleToZeroTimeout"))
+                    scaling = scaling.set("scaleToZeroTimeout", jsonValue(stzVal.kind() == "number" ? stzVal.asNum() : 15))
+                }
+                var modelObj = Json { repository, framework: "pytorch", image }
+                if fields.text("task") != "" { modelObj = modelObj.set("task", jsonValue(fields.text("task"))) }
+                if trim(fields.text("revision")) != "" { modelObj = modelObj.set("revision", jsonValue(trim(fields.text("revision")))) }
+                var body = Json {
+                    name,
+                    "type": fields.text("type") != "" ? fields.text("type") : "authenticated",
+                    provider: Json { vendor: chosenVendor, region: chosenRegion },
+                    compute: Json {
+                        accelerator: chosenCompute.text("accelerator"),
+                        instanceType: chosenCompute.text("instanceType"),
+                        instanceSize: chosenCompute.text("instanceSize"),
+                        scaling
+                    },
+                    model: modelObj
+                }
+                if trim(fields.text("tags")) != "" {
+                    body = body.set("tags", jsonValue(splitCommaList(fields.text("tags"))))
+                }
+                createdRes := epPost("/v2/endpoint/" + pathEncode(ns), body)
+                if !createdRes.flag("ok") { return ClientReply.Err(createdRes.text("error"), createdRes.num("status")) }
+                return ClientReply.Ok(mapEndpoint(accountId, createdRes.get("body"), vendors, ns))
+            }
+
+            if typeId == "hf-model" || typeId == "hf-dataset" || typeId == "hf-space" {
+                kind := typeId == "hf-model" ? "model" : (typeId == "hf-dataset" ? "dataset" : "space")
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Hugging Face plugin: a repository name is required", 0) }
+                visibility := fields.text("visibility") != "" ? fields.text("visibility") : "public"
+                var body = Json { name, "type": kind }
+                if isOrg { body = body.set("organization", jsonValue(ns)) }
+                if kind == "space" {
+                    body = body.set("visibility", jsonValue(visibility))
+                    body = body.set("sdk", jsonValue(fields.text("sdk") != "" ? fields.text("sdk") : "gradio"))
+                    if fields.text("hardware") != "" { body = body.set("hardware", jsonValue(fields.text("hardware"))) }
+                    if fields.text("shortDescription") != "" { body = body.set("short_description", jsonValue(fields.text("shortDescription"))) }
+                    sleepVal := intOrNull(fields.text("sleepTimeSeconds"))
+                    if sleepVal.kind() == "number" && fields.text("hardware") != "" && fields.text("hardware") != "cpu-basic" {
+                        body = body.set("sleepTimeSeconds", sleepVal)
+                    }
+                } else {
+                    body = body.set("private", jsonValue(visibility == "private"))
+                }
+                body = addRepoExtras(body, fields)
+                cRes := hubPost("/api/repos/create", Json {}, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                repoId := ns + "/" + name
+                getRes := getResourceImpl(typeId, accountId + ":" + typeId + ":" + repoId, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                return ClientReply.Ok(getRes.get("item"))
+            }
+
+            if typeId == "hf-job" {
+                specRes := jobSpecFrom(fields)
+                if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), 0) }
+                res := hubPost("/api/jobs/" + pathEncode(ns), Json {}, specRes.get("spec"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapJob(accountId, res.get("body")))
+            }
+
+            if typeId == "hf-scheduled-job" {
+                scheduleVal := trim(fields.text("schedule"))
+                if scheduleVal == "" { return ClientReply.Err("Hugging Face plugin: a schedule is required", 0) }
+                specRes := jobSpecFrom(fields)
+                if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), 0) }
+                res := hubPost("/api/scheduled-jobs/" + pathEncode(ns), Json {}, Json {
+                    jobSpec: specRes.get("spec"),
+                    schedule: scheduleVal,
+                    suspend: false,
+                    concurrency: fields.text("concurrency") == "true"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapScheduledJob(accountId, res.get("body"), ns))
+            }
+
+            if typeId == "hf-service-account" {
+                if !isOrg {
+                    return ClientReply.Err("Hugging Face plugin: service accounts belong to organizations. Point this account at an organization namespace.", 0)
+                }
+                var body = Json { name: trim(fields.text("name")) }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                res := hubPost("/api/organizations/" + pathEncode(ns) + "/service-accounts", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                saName := created.text("name") != "" ? created.text("name") : (created.text("fullname") != "" ? created.text("fullname") : fields.text("name"))
+                return ClientReply.Ok(mapServiceAccount(accountId, created.set("name", jsonValue(saName))))
+            }
+
+            return ClientReply.Err("Hugging Face plugin: " + typeId + " cannot be created", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := hfExternalIdOf(resourceId, accountId, typeId)
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+
+            if typeId == "hf-inference-endpoint" {
+                var scaling = Json {}
+                minVal := intOrNull(fields.text("minReplica"))
+                maxVal := intOrNull(fields.text("maxReplica"))
+                tVal := intOrNull(fields.text("scaleToZeroTimeout"))
+                if minVal.kind() == "number" { scaling = scaling.set("minReplica", minVal) }
+                if maxVal.kind() == "number" { scaling = scaling.set("maxReplica", maxVal) }
+                if tVal.kind() == "number" { scaling = scaling.set("scaleToZeroTimeout", tVal) }
+                var body = Json {}
+                if scaling.keys().length > 0 { body = body.set("compute", Json { scaling }) }
+                if fields.text("type") != "" { body = body.set("type", jsonValue(fields.text("type"))) }
+                if fields.get("tags").exists() { body = body.set("tags", jsonValue(splitCommaList(fields.text("tags")))) }
+                var model = Json {}
+                if fields.text("repository") != "" { model = model.set("repository", jsonValue(fields.text("repository"))) }
+                if fields.get("revision").exists() {
+                    rev := fields.text("revision")
+                    model = model.set("revision", rev != "" ? jsonValue(rev) : jsonValue(null))
+                }
+                if model.keys().length > 0 { body = body.set("model", model) }
+                res := epPut("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                vRes := vendorsImpl()
+                vendors := vRes.flag("ok") ? vRes.get("value") : jsonValue(null)
+                return ClientReply.Ok(mapEndpoint(accountId, res.get("body"), vendors, ns))
+            }
+
+            if typeId == "hf-model" || typeId == "hf-dataset" || typeId == "hf-space" {
+                kind := typeId == "hf-model" ? "models" : (typeId == "hf-dataset" ? "datasets" : "spaces")
+                var body = Json {}
+                if fields.text("visibility") != "" {
+                    if kind == "spaces" {
+                        body = body.set("visibility", jsonValue(fields.text("visibility")))
+                    } else {
+                        body = body.set("private", jsonValue(fields.text("visibility") == "private"))
+                    }
+                }
+                if fields.get("gated").exists() && kind != "spaces" {
+                    g := fields.text("gated")
+                    body = body.set("gated", (g == "auto" || g == "manual") ? jsonValue(g) : jsonValue(false))
+                }
+                if fields.get("discussionsDisabled").exists() {
+                    body = body.set("discussionsDisabled", jsonValue(fields.text("discussionsDisabled") == "true"))
+                }
+                putRes := hubPut("/api/" + kind + "/" + encRepo(id) + "/settings", body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                getRes := getResourceImpl(typeId, resourceId, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                var fresh = getRes.get("item")
+                if fields.get("discussionsDisabled").exists() {
+                    fresh = fresh.set("fields", fresh.get("fields").set("discussionsDisabled", jsonValue(fields.text("discussionsDisabled") == "true")))
+                }
+                return ClientReply.Ok(fresh)
+            }
+
+            if typeId == "hf-scheduled-job" {
+                if fields.text("schedule") != "" {
+                    res := hubPost("/api/scheduled-jobs/" + pathEncode(ns) + "/" + pathEncode(id) + "/schedule", Json {}, Json {
+                        schedule: trim(fields.text("schedule"))
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(mapScheduledJob(accountId, res.get("body"), ns))
+                }
+                getRes := getResourceImpl(typeId, resourceId, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                return ClientReply.Ok(getRes.get("item"))
+            }
+
+            return ClientReply.Err("Hugging Face plugin: " + typeId + " cannot be edited", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            id := hfExternalIdOf(resourceId, accountId, typeId)
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+
+            if typeId == "hf-inference-endpoint" {
+                res := epDelete("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "hf-model" || typeId == "hf-dataset" || typeId == "hf-space" {
+                slash := indexOf(id, "/")
+                owner := slash >= 0 ? substring(id, 0, slash) : id
+                name := slash >= 0 ? substring(id, slash + 1, len(id)) : ""
+                repoType := typeId == "hf-model" ? "model" : (typeId == "hf-dataset" ? "dataset" : "space")
+                res := hubDelete("/api/repos/delete", Json { name, organization: owner, "type": repoType })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "hf-scheduled-job" {
+                res := hubDelete("/api/scheduled-jobs/" + pathEncode(ns) + "/" + pathEncode(id), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "hf-service-account" {
+                res := hubDelete("/api/organizations/" + pathEncode(ns) + "/service-accounts/" + pathEncode(id), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "hf-webhook" {
+                res := hubDelete("/api/settings/webhooks/" + pathEncode(id), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Hugging Face plugin: " + typeId + " cannot be deleted", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId")
+            id := hfExternalIdOf(resourceId, accountId, typeId)
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+
+            if typeId == "hf-inference-endpoint" {
+                if actionId == "pause" || actionId == "resume" || actionId == "scale-to-zero" {
+                    res := epPost("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id) + "/" + actionId, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            } else if typeId == "hf-space" {
+                repo := encRepo(id)
+                if actionId == "restart" {
+                    res := hubPost("/api/spaces/" + repo + "/restart", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "factory-reboot" {
+                    res := hubPost("/api/spaces/" + repo + "/restart", Json { factory: true }, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "pause" {
+                    res := hubPost("/api/spaces/" + repo + "/pause", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if startsWith(actionId, "delete-secret:") {
+                    res := hubDelete("/api/spaces/" + repo + "/secrets", Json { key: stripPrefix(actionId, "delete-secret:") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if startsWith(actionId, "delete-variable:") {
+                    res := hubDelete("/api/spaces/" + repo + "/variables", Json { key: stripPrefix(actionId, "delete-variable:") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            } else if typeId == "hf-job" && actionId == "cancel" {
+                res := hubPost("/api/jobs/" + pathEncode(ns) + "/" + pathEncode(id) + "/cancel", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            } else if typeId == "hf-scheduled-job" {
+                if actionId == "suspend" || actionId == "resume" || actionId == "run" {
+                    res := hubPost("/api/scheduled-jobs/" + pathEncode(ns) + "/" + pathEncode(id) + "/" + actionId, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            } else if typeId == "hf-member-token" && actionId == "revoke" {
+                res := hubPost("/api/organizations/" + pathEncode(ns) + "/settings/tokens/" + pathEncode(id) + "/revoke", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            } else if typeId == "hf-webhook" && (actionId == "enable" || actionId == "disable") {
+                res := hubPost("/api/settings/webhooks/" + pathEncode(id) + "/" + pathEncode(actionId), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            } else if typeId == "hf-service-account" && startsWith(actionId, "delete-token:") {
+                tokenId := stripPrefix(actionId, "delete-token:")
+                res := hubDelete("/api/organizations/" + pathEncode(ns) + "/service-accounts/" + pathEncode(id) + "/tokens/" + pathEncode(tokenId), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Hugging Face plugin: unknown action \"" + actionId + "\" for " + typeId, 0)
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "hf-inference-endpoint" { return ClientReply.Ok(jsonValue([])) }
+            id := hfExternalIdOf(resourceId, accountId, resourceTypeId)
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+            res := epPost("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id) + "/metrics", Json {
+                start: isoFromMillis(startMs),
+                stop: isoFromMillis(endMs)
+            })
+            if !res.flag("ok") {
+                if res.num("status") == 404 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(jsonValue(endpointMetricSeries(res.get("body"))))
+        },
+        getLogs: (typeId: string, resourceId: string, accountId: string, params: Json) => {
+            if typeId != "hf-inference-endpoint" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            id := hfExternalIdOf(resourceId, accountId, typeId)
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+
+            repRes := epGet("/v2/endpoint/" + pathEncode(ns) + "/" + pathEncode(id) + "/replica", Json {})
+            var containers: string[] = ["All replicas"]
+            if repRes.flag("ok") {
+                for r in repRes.get("body").rows("items") {
+                    rid := r.text("id")
+                    if rid != "" { containers.push(rid) }
+                }
+            }
+            reqContainer := params.text("container")
+            active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "All replicas"
+            tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 500
+            limit := min(max(tailLines, 1), 5000)
+            var q = Json { limit, order: "desc" }
+            if active != "All replicas" { q = q.set("replica", jsonValue(active)) }
+            logsRes := epGet("/v3/endpoint/" + pathEncode(ns) + "/" + pathEncode(id) + "/logs", q)
+            if !logsRes.flag("ok") { return ClientReply.Err(logsRes.text("error"), logsRes.num("status")) }
+            entries := logsRes.get("body").kind() == "array" ? oldestFirst(logsRes.get("body").list()) : []
+            var lines: string[] = []
+            for e in entries {
+                repId := e.text("replica_id")
+                repPrefix := active == "All replicas" && repId != "" ? " [" + repId + "]" : ""
+                lines.push(e.text("timestamp") + repPrefix + " " + e.text("line") + "\n")
+            }
+            return ClientReply.Ok(Json {
+                text: join(lines, ""),
+                containers,
+                activeContainer: active
+            })
+        },
+        fetchQuotas: (_opts: Json) => {
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+            var out: Json[] = []
+            qRes := epGet("/v2/provider/quotas/" + pathEncode(ns), Json {})
+            if qRes.flag("ok") {
+                for vendor in qRes.get("body").rows("vendors") {
+                    vName := vendor.text("name")
+                    for q in vendor.rows("quotas") {
+                        instType := q.text("instanceType")
+                        maxAcc := q.num("maxAccelerators")
+                        if instType == "" || maxAcc <= 0 { continue }
+                        arch := q.text("architecture") != "" ? q.text("architecture") : instType
+                        out.push(Json {
+                            id: "endpoints/" + vName + "/" + instType,
+                            service: "inference-endpoints",
+                            name: arch + " accelerators on " + toUpper(vName),
+                            limit: maxAcc,
+                            used: q.num("usedAccelerators"),
+                            unit: "accelerators",
+                            adjustable: true,
+                            docsUrl: "https://huggingface.co/docs/inference-endpoints/en/support"
+                        })
+                    }
+                }
+            }
+            orgRes := isOrgNamespaceImpl()
+            if orgRes.flag("ok") && !orgRes.flag("isOrg") {
+                zRes := hubGet("/api/spaces/zero-gpu/quota", Json {})
+                if zRes.flag("ok") {
+                    zero := zRes.get("body")
+                    if zero.get("base").kind() == "number" && zero.num("base") > 0 {
+                        baseVal := zero.num("base")
+                        currVal := zero.get("current").kind() == "number" ? zero.num("current") : baseVal
+                        out.push(Json {
+                            id: "spaces/zero-gpu",
+                            service: "spaces",
+                            name: "ZeroGPU daily quota",
+                            limit: baseVal,
+                            used: max(0, baseVal - currVal),
+                            unit: "GPU-seconds",
+                            adjustable: false,
+                            docsUrl: "https://huggingface.co/docs/hub/spaces-zerogpu"
+                        })
+                    }
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object" ? opts.get("dateRange") : opts
+            nsRes := namespaceImpl()
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.text("namespace")
+            orgRes := isOrgNamespaceImpl()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            if orgRes.flag("isOrg") {
+                floorDate := substring(isoFromMillis(now() - 364 * 86400000), 0, 10)
+                fromDate := dateRange.text("fromDate") < floorDate ? floorDate : dateRange.text("fromDate")
+                toDate := dateRange.text("toDate")
+                if fromDate > toDate { return ClientReply.Ok(jsonValue([])) }
+                path := "/api/organizations/" + pathEncode(ns) + "/billing/usage/inference"
+                url := appendRepoQuery(hubBase() + path, Json {
+                    startDate: fromDate + "T00:00:00.000Z",
+                    endDate: toDate + "T23:59:59.999Z",
+                    limit: 31
+                })
+                pRes := hfLinkGetAll(ctx, http, url, path, 30)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                rowsRes := inferenceUsageRows(pRes.rows("items"), dateRange)
+                if !rowsRes.flag("ok") { return ClientReply.Err(rowsRes.text("error"), 0) }
+                return ClientReply.Ok(rowsRes.get("rows"))
+            }
+            uRes := hubGet("/api/settings/billing/usage/jobs", Json {})
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            rowsRes := jobsUsageRows(uRes.get("body"), dateRange)
+            if !rowsRes.flag("ok") { return ClientReply.Err(rowsRes.text("error"), 0) }
+            return ClientReply.Ok(rowsRes.get("rows"))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderHfDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderHfSidebarItem(resource),
+        capabilities
+    }
+}

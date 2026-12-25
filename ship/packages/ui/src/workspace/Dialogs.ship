@@ -1,0 +1,26 @@
+import { watch } from "std/signal"
+import { Workspace } from "../state/Workspace"
+
+export func watchDialogs(app: Workspace) {
+    watch(() => {
+        dialogScopeKey := "" + app.session.revision + "/" + app.nav.route
+        if app.dialog.scope != dialogScopeKey {
+            app.dialog.scope = dialogScopeKey
+            app.tools.agentReply = ""
+            app.tools.ciResult = ""
+            app.tools.fileSecret = ""
+            app.tools.fileReply = ""
+            app.tools.checklistUpdate = ""
+            app.tools.reportUpdate = ""
+            app.tools.reportExport = ""
+            app.tools.resourceSource = ""
+            app.dialog.kind = ""
+            app.dialog.payload = ""
+            app.dialog.instance = ""
+            app.dialog.busy = false
+        }
+    })
+    watch(() => {
+        if app.dialog.kind != "access-key" && app.dialog.keyReveal != "" { app.dialog.keyReveal = "" }
+    })
+}

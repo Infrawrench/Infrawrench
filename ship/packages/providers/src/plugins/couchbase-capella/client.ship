@@ -1,0 +1,2409 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, startsWith, endsWith, replace, indexOf, substring, len, toLower
+} from "std/str"
+import { floor, round, min, max, finite, parseNumber } from "std/math"
+import { now, utcMillis, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { randomBytesHex } from "std/crypto"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, compareText, reversed } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    capellaGet,
+    capellaPost,
+    capellaPut,
+    capellaPatch,
+    capellaDelete,
+    capellaList,
+    rowsAt,
+    isUnavailableStatus,
+    joinId,
+    splitId,
+    decodeUrlComponent
+} from "./api"
+import {
+    rtProject,
+    rtCluster,
+    rtAppService,
+    rtBucket,
+    rtScope,
+    rtCollection,
+    rtCredential,
+    rtCidr,
+    rtBackup,
+    rtReplication,
+    rtNetworkPeer,
+    rtPrivateEndpoint,
+    rtUser,
+    rtApiKey,
+    regions,
+    computeOptions,
+    parseCompute,
+    appServiceCompute,
+    defaultDisk,
+    servicesList,
+    orgRoles,
+    projectRoles,
+    billingCategoryName
+} from "./catalog"
+import {
+    compact,
+    makeInstance,
+    isFreeTier,
+    mapProject,
+    mapCluster,
+    mapAppService,
+    mapBucket,
+    mapCredential,
+    mapCidr,
+    mapBackup,
+    mapUser,
+    mapApiKey
+} from "./mappers"
+import {
+    enrichScheduleKey,
+    enrichAuditLogKey,
+    enrichClustersKey,
+    enrichProjectsKey,
+    enrichBackupScheduleKey,
+    renderCapellaDetail,
+    renderCapellaSidebar
+} from "./render"
+
+func cacheMs() number { return 20000 }
+export func passwordSecretKey() string { return "capellaCredentialPassword" }
+
+func csvList(raw: string) string[] {
+    text := trim(raw)
+    if text == "" { return [] }
+    if startsWith(text, "[") {
+        parsed := readJson(text)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := trim(item.asText())
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    var out: string[] = []
+    for line in split(text, "\n") {
+        for part in split(line, ",") {
+            s := trim(part)
+            if s != "" { out.push(s) }
+        }
+    }
+    return out
+}
+
+func boolishVal(fields: Json, key: string) Json {
+    if fields.kind() != "object" || !fields.get(key).exists() { return jsonValue(null) }
+    raw := fields.text(key)
+    if raw == "" { return jsonValue(null) }
+    return jsonValue(raw == "true" || raw == "1" || raw == "yes")
+}
+
+func intRange(raw: string, label: string, minVal: number, maxVal: number) Json {
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n || n < minVal || n > maxVal {
+        return Json {
+            ok: false,
+            value: 0,
+            error: label + " must be a whole number from " + minVal + " to " + maxVal + "."
+        }
+    }
+    return Json { ok: true, value: n, error: "" }
+}
+
+func hexNibble(ch: string) number {
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+export func generatePassword() string {
+    sets := ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!#%+-_@"]
+    hex := randomBytesHex(20)
+    var out = ""
+    var i = 0
+    for i < 20 {
+        hi := hexNibble(substring(hex, i * 2, i * 2 + 1))
+        lo := hexNibble(substring(hex, i * 2 + 1, i * 2 + 2))
+        b := (hi >= 0 ? hi : 0) * 16 + (lo >= 0 ? lo : 0)
+        setIdx := i < 4 ? i : b % 3
+        s := sets[setIdx]
+        pos := b % len(s)
+        out = out + substring(s, pos, pos + 1)
+        i = i + 1
+    }
+    return out
+}
+
+func parseIntPart(raw: string) number {
+    var i = 0
+    n := len(raw)
+    for i < n - 1 && substring(raw, i, i + 1) == "0" {
+        i = i + 1
+    }
+    parsed := readJson(substring(raw, i, n))
+    return parsed.kind() == "number" ? parsed.asNum() : 0
+}
+
+func parseDateParts(isoDay: string) Json {
+    parts := split(isoDay, "-")
+    if parts.length < 3 { return Json { y: 1970, m: 1, d: 1 } }
+    return Json {
+        y: parseIntPart(parts[0]),
+        m: parseIntPart(parts[1]),
+        d: parseIntPart(parts[2])
+    }
+}
+
+export func billingChunks(fromDate: string, toDate: string) Json[] {
+    var out: Json[] = []
+    fP := parseDateParts(fromDate)
+    tP := parseDateParts(toDate)
+    var curMs = utcMillis(fP.num("y"), fP.num("m"), fP.num("d"))
+    lastMs := utcMillis(tP.num("y"), tP.num("m"), tP.num("d"))
+    for curMs <= lastMs {
+        curIso := substring(isoFromMillis(curMs), 0, 10)
+        cP := parseDateParts(curIso)
+        y := cP.num("y")
+        m := cP.num("m")
+        stopMs := utcMillis(y, m, 15)
+        boundaryMs := curMs <= stopMs ? stopMs : utcMillis(y, m + 1, 0)
+        endMs := boundaryMs < lastMs ? boundaryMs : lastMs
+        out.push(Json {
+            start: curIso,
+            end: substring(isoFromMillis(endMs), 0, 10)
+        })
+        curMs = endMs + 86400000
+    }
+    return out
+}
+
+func billingDay(period: Json) Json {
+    s := period.text("startDate")
+    e := period.text("endDate")
+    if s == "" || e != s {
+        return Json {
+            ok: false,
+            date: "",
+            error: "Capella answered with a billing period from " + s + " to " + e + " where it should give one day at a time, and leaving it out would read as no spend."
+        }
+    }
+    return Json { ok: true, date: s, error: "" }
+}
+
+func peerDetails(config: Json) string {
+    if config.kind() != "object" { return "" }
+    var inner = config
+    for k in config.keys() {
+        v := config.get(k)
+        if v.kind() == "object" {
+            inner = v
+            break
+        }
+    }
+    var parts: string[] = []
+    for k in inner.keys() {
+        v := inner.get(k)
+        if v.kind() == "string" || v.kind() == "number" {
+            parts.push(k + "=" + v.asText())
+        }
+    }
+    return join(parts, ", ")
+}
+
+func stripCouchbaseScheme(raw: string) string {
+    if startsWith(raw, "couchbases://") { return substring(raw, 13, len(raw)) }
+    if startsWith(raw, "couchbase://") { return substring(raw, 12, len(raw)) }
+    return raw
+}
+
+func padRight(text: string, width: number) string {
+    var out = text
+    for len(out) < width { out = out + " " }
+    return out
+}
+
+func formatEventTimestamp(raw: string) string {
+    var out = replace(raw, "T", " ")
+    matches := findMatches("(\\.\\d+)?Z$", "", out).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        tail := matches[0].list()[0].asText()
+        if tail != "" && endsWith(out, tail) {
+            out = substring(out, 0, len(out) - len(tail))
+        }
+    }
+    return out
+}
+
+export func createCapellaClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createCapellaClientWithServices(creds, resourceTypes, services, secretsOf(services))
+}
+
+export func createCapellaClientWithServices(
+    creds: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    apiKey := trim(creds.text("apiKey"))
+    organizationId := trim(creds.text("organizationId"))
+    if apiKey == "" || organizationId == "" { return null }
+    ctx := Json { apiKey, organizationId }
+    httpService := httpOf(services)
+
+    orgPath := "/v4/organizations/" + pathEncode(organizationId)
+    projectCache := dict<Json>()
+    clusterCache := dict<Json>()
+    bucketCache := dict<Json>()
+    appServiceCache := dict<Json>()
+    freeTierMap := dict<bool>()
+
+    invalidate := () => {
+        for k in projectCache.keys() { projectCache.remove(k) }
+        for k in clusterCache.keys() { clusterCache.remove(k) }
+        for k in bucketCache.keys() { bucketCache.remove(k) }
+        for k in appServiceCache.keys() { appServiceCache.remove(k) }
+    }
+
+    projectPath := (p: string) => { return orgPath + "/projects/" + pathEncode(p) }
+    subPath := (p: string, c: string) => { return projectPath(p) + "/clusters/" + pathEncode(c) }
+    clusterPath := (p: string, c: string) => {
+        if freeTierMap.getOr(c, false) {
+            return projectPath(p) + "/clusters/freeTier/" + pathEncode(c)
+        }
+        return subPath(p, c)
+    }
+
+    loadProjects := () => {
+        if projectCache.has("projects") {
+            entry := projectCache.getOr("projects", Json {})
+            if now() - entry.num("at") < cacheMs() {
+                return Json { ok: true, items: entry.rows("items") }
+            }
+        }
+        res := capellaList(ctx, httpService, orgPath + "/projects")
+        if !res.flag("ok") { return res }
+        projectCache.put("projects", Json { at: now(), items: res.rows("items") })
+        return res
+    }
+
+    loadProjectNames := () => {
+        pRes := loadProjects()
+        if !pRes.flag("ok") { return pRes }
+        names := dict<string>()
+        for p in pRes.rows("items") {
+            id := p.text("id")
+            names.put(id, p.text("name") != "" ? p.text("name") : id)
+        }
+        var namesJson = Json {}
+        for k in names.keys() { namesJson = namesJson.set(k, jsonValue(names.getOr(k, ""))) }
+        return Json { ok: true, names: namesJson }
+    }
+
+    jsonToDict := (obj: Json) => {
+        d := dict<string>()
+        if obj.kind() == "object" {
+            for k in obj.keys() { d.put(k, obj.text(k)) }
+        }
+        return d
+    }
+
+    loadClustersOf := (projectId: string) => {
+        key := "clusters-" + projectId
+        if clusterCache.has(key) {
+            entry := clusterCache.getOr(key, Json {})
+            if now() - entry.num("at") < cacheMs() {
+                return Json { ok: true, items: entry.rows("items") }
+            }
+        }
+        res := capellaList(ctx, httpService, projectPath(projectId) + "/clusters")
+        var items: Json[] = []
+        if res.flag("ok") {
+            items = res.rows("items")
+        } else if isUnavailableStatus(res.num("status")) {
+            items = []
+        } else {
+            return res
+        }
+        for c in items {
+            freeTierMap.put(c.text("id"), isFreeTier(c))
+        }
+        clusterCache.put(key, Json { at: now(), items })
+        return Json { ok: true, items }
+    }
+
+    loadClusterRefs := () => {
+        pRes := loadProjects()
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for p in pRes.rows("items") {
+            pid := p.text("id")
+            cRes := loadClustersOf(pid)
+            if !cRes.flag("ok") { return cRes }
+            for c in cRes.rows("items") {
+                cp := c.get("cloudProvider")
+                var ref = Json {
+                    projectId: pid,
+                    clusterId: c.text("id"),
+                    free: isFreeTier(c)
+                }
+                if c.text("name") != "" { ref = ref.set("name", jsonValue(c.text("name"))) }
+                if cp.kind() == "object" && cp.text("region") != "" {
+                    ref = ref.set("region", jsonValue(cp.text("region")))
+                }
+                out.push(ref)
+            }
+        }
+        return Json { ok: true, refs: out }
+    }
+
+    loadBucketsOf := (projectId: string, clusterId: string, free: bool) => {
+        key := "buckets-" + clusterId
+        if bucketCache.has(key) {
+            entry := bucketCache.getOr(key, Json {})
+            if now() - entry.num("at") < cacheMs() {
+                return Json { ok: true, items: entry.rows("items") }
+            }
+        }
+        path := free ? subPath(projectId, clusterId) + "/buckets/freeTier" : subPath(projectId, clusterId) + "/buckets"
+        res := capellaGet(ctx, httpService, path, Json {})
+        var items: Json[] = []
+        if res.flag("ok") {
+            checked := rowsAt(path, "data", res.get("body"))
+            if !checked.flag("ok") { return checked }
+            items = checked.rows("items")
+        } else if isUnavailableStatus(res.num("status")) {
+            items = []
+        } else {
+            return res
+        }
+        bucketCache.put(key, Json { at: now(), items })
+        return Json { ok: true, items }
+    }
+
+    loadAppServices := () => {
+        if appServiceCache.has("app-services") {
+            entry := appServiceCache.getOr("app-services", Json {})
+            if now() - entry.num("at") < cacheMs() {
+                return Json { ok: true, items: entry.rows("items") }
+            }
+        }
+        res := capellaList(ctx, httpService, orgPath + "/appservices")
+        var items: Json[] = []
+        if res.flag("ok") {
+            items = res.rows("items")
+        } else if isUnavailableStatus(res.num("status")) {
+            items = []
+        } else {
+            return res
+        }
+        appServiceCache.put("app-services", Json { at: now(), items })
+        return Json { ok: true, items }
+    }
+
+    parentClusterOf := (fields: Json, parentResourceId: string) => {
+        ext := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("cluster")
+        parts := split(ext, "/")
+        if parts.length < 2 {
+            return Json { ok: false, error: "Pick a cluster." }
+        }
+        p := decodeUrlComponent(parts[0])
+        c := decodeUrlComponent(parts[1])
+        if p == "" || c == "" {
+            return Json { ok: false, error: "Pick a cluster." }
+        }
+        return Json { ok: true, projectId: p, clusterId: c }
+    }
+
+    doListRaw := (typeId: string, accountId: string) => {
+        if typeId == rtProject() {
+            pRes := loadProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapProject(accountId, p)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtCluster() {
+            pRes := loadProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                cRes := loadClustersOf(pid)
+                if !cRes.flag("ok") { return cRes }
+                for c in cRes.rows("items") { out.push(mapCluster(accountId, pid, c, jsonValue(null))) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtAppService() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            projectOf := dict<string>()
+            for ref in rRes.rows("refs") {
+                projectOf.put(ref.text("clusterId"), ref.text("projectId"))
+            }
+            aRes := loadAppServices()
+            if !aRes.flag("ok") { return aRes }
+            var out: Json[] = []
+            for a in aRes.rows("items") {
+                cid := a.text("clusterId")
+                if cid != "" && projectOf.has(cid) {
+                    out.push(mapAppService(accountId, projectOf.getOr(cid, ""), a))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtBucket() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                bRes := loadBucketsOf(ref.text("projectId"), ref.text("clusterId"), ref.flag("free"))
+                if !bRes.flag("ok") {
+                    if bRes.num("status") == 401 { return bRes }
+                    if isUnavailableStatus(bRes.num("status")) { continue }
+                    return bRes
+                }
+                for b in bRes.rows("items") {
+                    out.push(mapBucket(accountId, ref.text("projectId"), ref.text("clusterId"), b))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtScope() || typeId == rtCollection() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                bRes := loadBucketsOf(pid, cid, false)
+                if !bRes.flag("ok") {
+                    if bRes.num("status") == 401 { return bRes }
+                    if isUnavailableStatus(bRes.num("status")) { continue }
+                    return bRes
+                }
+                for b in bRes.rows("items") {
+                    bid := b.text("id")
+                    bName := b.text("name")
+                    path := subPath(pid, cid) + "/buckets/" + pathEncode(bid) + "/scopes"
+                    sRes := capellaGet(ctx, httpService, path, Json {})
+                    var scopes: Json[] = []
+                    if sRes.flag("ok") {
+                        checked := rowsAt(path, "scopes", sRes.get("body"))
+                        if !checked.flag("ok") { return checked }
+                        scopes = checked.rows("items")
+                    } else if isUnavailableStatus(sRes.num("status")) {
+                        continue
+                    } else {
+                        return sRes
+                    }
+                    for s in scopes {
+                        sName := s.text("name")
+                        if sName == "" { continue }
+                        bucketExt := joinId([pid, cid, bid])
+                        scopeExt := joinId([pid, cid, bid, sName])
+                        bLabel := bName != "" ? bName : bid
+                        if typeId == rtScope() {
+                            out.push(makeInstance(
+                                accountId,
+                                rtScope(),
+                                scopeExt,
+                                bLabel + "." + sName,
+                                compact(Json {
+                                    name: sName,
+                                    bucketName: bName,
+                                    collections: s.rows("collections").length
+                                }),
+                                rtBucket(),
+                                bucketExt
+                            ))
+                        } else {
+                            for col in s.rows("collections") {
+                                cName := col.text("name")
+                                if cName == "" { continue }
+                                out.push(makeInstance(
+                                    accountId,
+                                    rtCollection(),
+                                    joinId([pid, cid, bid, sName, cName]),
+                                    bLabel + "." + sName + "." + cName,
+                                    compact(Json {
+                                        name: cName,
+                                        scope: sName,
+                                        bucketName: bName,
+                                        maxTTL: col.get("maxTTL")
+                                    }),
+                                    rtScope(),
+                                    scopeExt
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtCredential() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                res := capellaList(ctx, httpService, subPath(pid, cid) + "/users")
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return res }
+                    if isUnavailableStatus(res.num("status")) { continue }
+                    return res
+                }
+                for c in res.rows("items") { out.push(mapCredential(accountId, pid, cid, c)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtCidr() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                res := capellaList(ctx, httpService, subPath(pid, cid) + "/allowedcidrs")
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return res }
+                    if isUnavailableStatus(res.num("status")) { continue }
+                    return res
+                }
+                for c in res.rows("items") { out.push(mapCidr(accountId, pid, cid, c)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtBackup() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                path := subPath(pid, cid) + "/backups"
+                res := capellaGet(ctx, httpService, path, Json {})
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return res }
+                    if isUnavailableStatus(res.num("status")) { continue }
+                    return res
+                }
+                checked := rowsAt(path, "data", res.get("body"))
+                if !checked.flag("ok") { return checked }
+                ordered := sorted(checked.rows("items"), (a: Json, b: Json) => compareText(b.text("date"), a.text("date")))
+                for b in ordered { out.push(mapBackup(accountId, pid, cid, b)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtReplication() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                res := capellaList(ctx, httpService, subPath(pid, cid) + "/replications")
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return res }
+                    if isUnavailableStatus(res.num("status")) { continue }
+                    return res
+                }
+                for x in res.rows("items") {
+                    src := x.text("sourceCluster") != "" ? x.text("sourceCluster") : ref.text("name")
+                    tgt := x.text("targetCluster")
+                    audit := x.get("audit")
+                    out.push(makeInstance(
+                        accountId,
+                        rtReplication(),
+                        joinId([pid, cid, x.text("id")]),
+                        src + " → " + tgt,
+                        compact(Json {
+                            replicationId: x.text("id"),
+                            sourceCluster: x.text("sourceCluster"),
+                            targetCluster: tgt,
+                            status: x.text("status"),
+                            direction: x.text("direction"),
+                            createdAt: audit.kind() == "object" ? audit.text("createdAt") : "",
+                            createdBy: audit.kind() == "object" ? audit.text("createdBy") : ""
+                        }),
+                        rtCluster(),
+                        joinId([pid, cid])
+                    ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtNetworkPeer() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                res := capellaList(ctx, httpService, subPath(pid, cid) + "/networkPeers")
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return res }
+                    if isUnavailableStatus(res.num("status")) { continue }
+                    return res
+                }
+                for x in res.rows("items") {
+                    st := x.get("status")
+                    audit := x.get("audit")
+                    xName := x.text("name")
+                    xId := x.text("id")
+                    out.push(makeInstance(
+                        accountId,
+                        rtNetworkPeer(),
+                        joinId([pid, cid, xId]),
+                        xName != "" ? xName : xId,
+                        compact(Json {
+                            name: xName,
+                            state: st.kind() == "object" ? st.text("state") : "",
+                            reasoning: st.kind() == "object" ? st.text("reasoning") : "",
+                            peerDetails: peerDetails(x.get("providerConfig")),
+                            createdAt: audit.kind() == "object" ? audit.text("createdAt") : "",
+                            createdBy: audit.kind() == "object" ? audit.text("createdBy") : ""
+                        }),
+                        rtCluster(),
+                        joinId([pid, cid])
+                    ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtPrivateEndpoint() {
+            rRes := loadClusterRefs()
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for ref in rRes.rows("refs") {
+                if ref.flag("free") { continue }
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                path := subPath(pid, cid) + "/privateEndpointService/endpoints"
+                res := capellaGet(ctx, httpService, path, Json {})
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return res }
+                    if isUnavailableStatus(res.num("status")) { continue }
+                    return res
+                }
+                body := res.get("body")
+                checked := rowsAt(path, "endpoints", body)
+                if !checked.flag("ok") { return checked }
+                dns := body.kind() == "object" ? body.text("privateEndpointDNS") : ""
+                for e in checked.rows("items") {
+                    eid := e.text("id")
+                    out.push(makeInstance(
+                        accountId,
+                        rtPrivateEndpoint(),
+                        joinId([pid, cid, eid]),
+                        eid,
+                        compact(Json {
+                            endpointId: eid,
+                            serviceName: e.text("serviceName"),
+                            status: e.text("status"),
+                            dns
+                        }),
+                        rtCluster(),
+                        joinId([pid, cid])
+                    ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtUser() {
+            nRes := loadProjectNames()
+            if !nRes.flag("ok") { return nRes }
+            names := jsonToDict(nRes.get("names"))
+            res := capellaList(ctx, httpService, orgPath + "/users")
+            var items: Json[] = []
+            if res.flag("ok") {
+                items = res.rows("items")
+            } else if !isUnavailableStatus(res.num("status")) {
+                return res
+            }
+            var out: Json[] = []
+            for u in items { out.push(mapUser(accountId, u, names)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == rtApiKey() {
+            nRes := loadProjectNames()
+            if !nRes.flag("ok") { return nRes }
+            names := jsonToDict(nRes.get("names"))
+            res := capellaList(ctx, httpService, orgPath + "/apikeys")
+            var items: Json[] = []
+            if res.flag("ok") {
+                items = res.rows("items")
+            } else if !isUnavailableStatus(res.num("status")) {
+                return res
+            }
+            var out: Json[] = []
+            for k in items { out.push(mapApiKey(accountId, k, names)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Capella plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    doListResources := (typeId: string, accountId: string) => {
+        res := doListRaw(typeId, accountId)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") {
+            f := r.get("fields").set("organizationId", jsonValue(organizationId))
+            out.push(r.set("fields", f))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    doGetResource := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == rtCluster() {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return sp }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return cListRes }
+            cRes := capellaGet(ctx, httpService, clusterPath(p, c), Json {})
+            if !cRes.flag("ok") { return cRes }
+            var stats = jsonValue(null)
+            if !freeTierMap.getOr(c, false) {
+                sRes := capellaGet(ctx, httpService, subPath(p, c) + "/stats", Json {})
+                if sRes.flag("ok") { stats = sRes.get("body") }
+            }
+            mapped := mapCluster(accountId, p, cRes.get("body"), stats)
+            f := mapped.get("fields").set("organizationId", jsonValue(organizationId))
+            return Json { ok: true, value: mapped.set("fields", f) }
+        }
+        lRes := doListResources(typeId, accountId)
+        if !lRes.flag("ok") { return lRes }
+        for r in lRes.rows("items") {
+            if r.text("externalId") == ext {
+                return Json { ok: true, value: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Capella plugin: " + typeId + " " + ext + " not found" }
+    }
+
+    doResetPassword := (resourceId: string, requested: string) => {
+        sp := splitId(externalIdOf(resourceId), 3)
+        if !sp.flag("ok") { return sp }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        id := sp.rows("parts")[2].asText()
+        pw := trim(requested) != "" ? trim(requested) : generatePassword()
+        res := capellaPut(ctx, httpService, subPath(p, c) + "/users/" + pathEncode(id), Json { password: pw })
+        if !res.flag("ok") { return res }
+        kept := keepIfAble(secretsService, resourceId, passwordSecretKey(), pw)
+        if !kept.flag("ok") { return kept }
+        return Json { ok: true, value: Json { ok: true, message: "Password reset. The connection string output uses the new one." } }
+    }
+
+    doDeleteResource := (typeId: string, resourceId: string) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+        if typeId == rtProject() {
+            return capellaDelete(ctx, httpService, projectPath(ext))
+        }
+        if typeId == rtCluster() {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return sp }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return cListRes }
+            return capellaDelete(ctx, httpService, clusterPath(p, c))
+        }
+        if typeId == rtAppService() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/appservices/" + pathEncode(sp.rows("parts")[2].asText()))
+        }
+        if typeId == rtBucket() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            b := sp.rows("parts")[2].asText()
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return cListRes }
+            path := freeTierMap.getOr(c, false)
+                ? subPath(p, c) + "/buckets/freeTier/" + pathEncode(b)
+                : subPath(p, c) + "/buckets/" + pathEncode(b)
+            return capellaDelete(ctx, httpService, path)
+        }
+        if typeId == rtScope() {
+            sp := splitId(ext, 4)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(
+                ctx,
+                httpService,
+                subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/buckets/" + pathEncode(sp.rows("parts")[2].asText()) + "/scopes/" + pathEncode(sp.rows("parts")[3].asText())
+            )
+        }
+        if typeId == rtCollection() {
+            sp := splitId(ext, 5)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(
+                ctx,
+                httpService,
+                subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/buckets/" + pathEncode(sp.rows("parts")[2].asText()) + "/scopes/" + pathEncode(sp.rows("parts")[3].asText()) + "/collections/" + pathEncode(sp.rows("parts")[4].asText())
+            )
+        }
+        if typeId == rtCredential() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/users/" + pathEncode(sp.rows("parts")[2].asText()))
+        }
+        if typeId == rtCidr() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/allowedcidrs/" + pathEncode(sp.rows("parts")[2].asText()))
+        }
+        if typeId == rtBackup() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/backups/" + pathEncode(sp.rows("parts")[2].asText()))
+        }
+        if typeId == rtReplication() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/replications/" + pathEncode(sp.rows("parts")[2].asText()))
+        }
+        if typeId == rtNetworkPeer() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return sp }
+            return capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/networkPeers/" + pathEncode(sp.rows("parts")[2].asText()))
+        }
+        if typeId == rtUser() {
+            return capellaDelete(ctx, httpService, orgPath + "/users/" + pathEncode(ext))
+        }
+        if typeId == rtApiKey() {
+            return capellaDelete(ctx, httpService, orgPath + "/apikeys/" + pathEncode(ext))
+        }
+        return Json { ok: false, error: "Capella plugin: deleting \"" + typeId + "\" is not supported" }
+    }
+
+    // -----------------------------------------------------------------------
+    // Exported client methods
+    // -----------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := doListResources(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := doGetResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("value"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+
+        if typeId == rtCluster() {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            if outputKey == "connectionString" {
+                cListRes := loadClustersOf(p)
+                if !cListRes.flag("ok") { return ClientReply.Err(cListRes.text("error"), cListRes.num("status")) }
+                cRes := capellaGet(ctx, httpService, clusterPath(p, c), Json {})
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                body := cRes.get("body")
+                return ClientReply.Ok(jsonValue(body.kind() == "object" ? body.text("connectionString") : ""))
+            }
+            if outputKey == "certificate" {
+                cRes := capellaGet(ctx, httpService, subPath(p, c) + "/certificates", Json {})
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                body := cRes.get("body")
+                return ClientReply.Ok(jsonValue(body.kind() == "object" ? body.text("certificate") : ""))
+            }
+        }
+        if typeId == rtCredential() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            credRes := doGetResource(typeId, resourceId, accountId)
+            if !credRes.flag("ok") { return ClientReply.Err(credRes.text("error"), credRes.num("status")) }
+            username := credRes.get("value").get("fields").text("name")
+            if outputKey == "username" { return ClientReply.Ok(jsonValue(username)) }
+            kept := readKept(secretsService, resourceId, passwordSecretKey())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            pw := kept.text("value")
+            if pw == "" {
+                return ClientReply.Err("Capella shows a credential's password only when it is set. Use Reset password and Infrawrench keeps the new one.", 0)
+            }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue(pw)) }
+            if outputKey == "connectionString" {
+                cListRes := loadClustersOf(p)
+                if !cListRes.flag("ok") { return ClientReply.Err(cListRes.text("error"), cListRes.num("status")) }
+                cRes := capellaGet(ctx, httpService, clusterPath(p, c), Json {})
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                body := cRes.get("body")
+                host := stripCouchbaseScheme(body.kind() == "object" ? body.text("connectionString") : "")
+                return ClientReply.Ok(jsonValue("couchbases://" + encodeUrlComponent(username) + ":" + encodeUrlComponent(pw) + "@" + host))
+            }
+        }
+        return ClientReply.Err("Capella plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        typeId := resource.text("resourceTypeId")
+
+        if typeId == rtCluster() {
+            if !resource.get("fields").flag("freeTier") {
+                sp := splitId(ext, 2)
+                if sp.flag("ok") {
+                    p := sp.rows("parts")[0].asText()
+                    c := sp.rows("parts")[1].asText()
+                    sRes := capellaGet(ctx, httpService, subPath(p, c) + "/onOffSchedule", Json {})
+                    if sRes.flag("ok") && sRes.get("body").present() {
+                        outputs = outputs.set(enrichScheduleKey(), jsonValue(sRes.get("body").encode()))
+                    }
+                    aRes := capellaGet(ctx, httpService, subPath(p, c) + "/auditLog", Json {})
+                    if aRes.flag("ok") && aRes.get("body").present() {
+                        outputs = outputs.set(enrichAuditLogKey(), jsonValue(aRes.get("body").encode()))
+                    }
+                }
+            }
+        } else if typeId == rtBucket() {
+            sp := splitId(ext, 3)
+            if sp.flag("ok") {
+                p := sp.rows("parts")[0].asText()
+                c := sp.rows("parts")[1].asText()
+                b := sp.rows("parts")[2].asText()
+                bRes := capellaGet(ctx, httpService, subPath(p, c) + "/buckets/" + pathEncode(b) + "/backup/schedules", Json {})
+                if bRes.flag("ok") && bRes.get("body").present() {
+                    outputs = outputs.set(enrichBackupScheduleKey(), jsonValue(bRes.get("body").encode()))
+                }
+            }
+        } else if typeId == rtBackup() {
+            rRes := loadClusterRefs()
+            var picks: Json[] = []
+            if rRes.flag("ok") {
+                for ref in rRes.rows("refs") {
+                    if ref.flag("free") { continue }
+                    picks.push(Json {
+                        id: joinId([ref.text("projectId"), ref.text("clusterId")]),
+                        label: ref.text("name") != "" ? ref.text("name") : ref.text("clusterId"),
+                        description: ref.text("region")
+                    })
+                }
+            }
+            outputs = outputs.set(enrichClustersKey(), jsonValue(jsonValue(picks).encode()))
+        } else if typeId == rtUser() {
+            pRes := loadProjects()
+            var picks: Json[] = []
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    picks.push(Json {
+                        id: p.text("id"),
+                        label: p.text("name") != "" ? p.text("name") : p.text("id")
+                    })
+                }
+            }
+            outputs = outputs.set(enrichProjectsKey(), jsonValue(jsonValue(picks).encode()))
+        }
+        return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+    }
+
+    renderDetailFn := (resource: Json) => ClientReply.Ok(renderCapellaDetail(resource, resourceTypes))
+
+    renderSidebarItemFn := (resource: Json) => renderCapellaSidebar(resource)
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() ? parentResourceIdArg.asText() : ""
+
+        if typeId == rtProject() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+        if typeId == rtCluster() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                pRes := loadProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                var pOpts: Json[] = []
+                for p in pRes.rows("items") {
+                    pOpts.push(Json { id: p.text("id"), label: p.text("name") != "" ? p.text("name") : p.text("id") })
+                }
+                fields.push(Json { key: "projectId", label: "Project", kind: "select", required: true, options: pOpts })
+            }
+            var svcPolicies: Json[] = []
+            for s in servicesList() { svcPolicies.push(Json { id: s, label: s }) }
+            var tzOpts: Json[] = []
+            for t in ["ET", "GMT", "IST", "PT"] { tzOpts.push(Json { id: t, label: t }) }
+
+            extra := [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                Json {
+                    key: "tier",
+                    label: "Tier",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "paid", label: "Provisioned", description: "Choose node size, count and services" },
+                        Json { id: "free", label: "Free tier", description: "One small single-node cluster per organization" }
+                    ],
+                    defaultValue: "paid"
+                },
+                Json {
+                    key: "cloud",
+                    label: "Cloud",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "aws", label: "AWS" },
+                        Json { id: "gcp", label: "Google Cloud" },
+                        Json { id: "azure", label: "Azure" }
+                    ],
+                    defaultValue: "aws"
+                },
+                Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: regions(),
+                    filterByFieldKey: "cloud"
+                },
+                Json {
+                    key: "cidr",
+                    label: "CIDR",
+                    kind: "text",
+                    required: false,
+                    placeholder: "10.0.30.0/23",
+                    description: "Private range for the cluster's network; must not overlap networks you will peer with. Blank picks one."
+                },
+                Json {
+                    key: "compute",
+                    label: "Node size",
+                    kind: "select",
+                    required: true,
+                    options: computeOptions(""),
+                    defaultValue: "4/16",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "nodes",
+                    label: "Nodes",
+                    kind: "number",
+                    required: true,
+                    minValue: 1,
+                    maxValue: 27,
+                    defaultValue: "3",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "storage",
+                    label: "Disk per node (GB)",
+                    kind: "number",
+                    required: true,
+                    minValue: 50,
+                    defaultValue: "50",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "services",
+                    label: "Services",
+                    kind: "policy-picker",
+                    required: true,
+                    policies: svcPolicies,
+                    defaultValue: jsonValue(["data", "query", "index", "search"]).encode(),
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "availability",
+                    label: "Availability",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "multi", label: "Multiple availability zones" },
+                        Json { id: "single", label: "Single availability zone" }
+                    ],
+                    defaultValue: "multi",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "supportPlan",
+                    label: "Support plan",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "basic", label: "Basic" },
+                        Json { id: "developer pro", label: "Developer Pro" },
+                        Json { id: "enterprise", label: "Enterprise" }
+                    ],
+                    defaultValue: "developer pro",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "timezone",
+                    label: "Support timezone",
+                    kind: "select",
+                    required: false,
+                    options: tzOpts,
+                    defaultValue: "ET",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                },
+                Json {
+                    key: "version",
+                    label: "Couchbase Server version (optional)",
+                    kind: "text",
+                    required: false,
+                    placeholder: "Latest",
+                    showWhen: Json { fieldKey: "tier", fieldValue: "paid" }
+                }
+            ]
+            for f in extra { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == rtAppService() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                rRes := loadClusterRefs()
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                var opts: Json[] = []
+                for r in rRes.rows("refs") {
+                    if r.flag("free") { continue }
+                    opts.push(Json {
+                        id: joinId([r.text("projectId"), r.text("clusterId")]),
+                        label: r.text("name") != "" ? r.text("name") : r.text("clusterId"),
+                        description: r.text("region")
+                    })
+                }
+                fields.push(Json { key: "cluster", label: "Cluster", kind: "select", required: true, options: opts })
+            }
+            for f in [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                Json { key: "description", label: "Description", kind: "text", required: false },
+                Json { key: "nodes", label: "Nodes", kind: "number", required: true, minValue: 2, maxValue: 12, defaultValue: "2" },
+                Json { key: "compute", label: "Node size", kind: "select", required: true, options: appServiceCompute(), defaultValue: "2/4" }
+            ] { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == rtBucket() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                rRes := loadClusterRefs()
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                var opts: Json[] = []
+                for r in rRes.rows("refs") {
+                    opts.push(Json {
+                        id: joinId([r.text("projectId"), r.text("clusterId")]),
+                        label: r.text("name") != "" ? r.text("name") : r.text("clusterId"),
+                        description: r.text("region")
+                    })
+                }
+                fields.push(Json { key: "cluster", label: "Cluster", kind: "select", required: true, options: opts })
+            }
+            var repOpts: Json[] = []
+            for r in ["1", "2", "3"] { repOpts.push(Json { id: r, label: r }) }
+            var durOpts: Json[] = []
+            for d in ["none", "majority", "majorityAndPersistActive", "persistToMajority"] {
+                durOpts.push(Json { id: d, label: d })
+            }
+            for f in [
+                Json { key: "name", label: "Name", kind: "text", required: true, description: "Up to 100 letters, digits, periods, underscores, percent signs and hyphens." },
+                Json {
+                    key: "type",
+                    label: "Type",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "couchbase", label: "Couchbase (persistent)" },
+                        Json { id: "ephemeral", label: "Ephemeral (memory only)" }
+                    ],
+                    defaultValue: "couchbase"
+                },
+                Json {
+                    key: "storageBackend",
+                    label: "Storage backend",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "couchstore", label: "Couchstore" },
+                        Json { id: "magma", label: "Magma" }
+                    ],
+                    defaultValue: "couchstore",
+                    showWhen: Json { fieldKey: "type", fieldValue: "couchbase" }
+                },
+                Json { key: "memoryAllocationInMb", label: "Memory quota (MB)", kind: "number", required: true, minValue: 100, defaultValue: "100" },
+                Json { key: "replicas", label: "Replicas", kind: "select", required: false, options: repOpts, defaultValue: "1" },
+                Json { key: "durabilityLevel", label: "Minimum durability", kind: "select", required: false, options: durOpts, defaultValue: "none" },
+                Json { key: "timeToLiveInSeconds", label: "Max TTL (seconds, 0 for none)", kind: "number", required: false, minValue: 0, defaultValue: "0" },
+                Json {
+                    key: "flushEnabled",
+                    label: "Allow flush",
+                    kind: "select",
+                    required: false,
+                    options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }],
+                    defaultValue: "false"
+                }
+            ] { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == rtScope() {
+            return ClientReply.Ok(Json { fields: [Json { key: "name", label: "Name", kind: "text", required: true }] })
+        }
+        if typeId == rtCollection() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "maxTTL",
+                        label: "Max TTL (seconds)",
+                        kind: "number",
+                        required: false,
+                        minValue: -1,
+                        defaultValue: "0",
+                        description: "0 inherits the bucket's TTL; -1 never expires."
+                    }
+                ]
+            })
+        }
+        if typeId == rtCredential() {
+            var buckets: Json[] = []
+            if parentResourceId != "" {
+                pc := parentClusterOf(Json {}, parentResourceId)
+                if !pc.flag("ok") { return ClientReply.Err(pc.text("error"), 0) }
+                p := pc.text("projectId")
+                c := pc.text("clusterId")
+                bRes := loadBucketsOf(p, c, freeTierMap.getOr(c, false))
+                if bRes.flag("ok") {
+                    for b in bRes.rows("items") {
+                        bn := b.text("name") != "" ? b.text("name") : b.text("id")
+                        buckets.push(Json { id: bn, label: bn })
+                    }
+                }
+            }
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                rRes := loadClusterRefs()
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                var opts: Json[] = []
+                for r in rRes.rows("refs") {
+                    if r.flag("free") { continue }
+                    opts.push(Json {
+                        id: joinId([r.text("projectId"), r.text("clusterId")]),
+                        label: r.text("name") != "" ? r.text("name") : r.text("clusterId"),
+                        description: r.text("region")
+                    })
+                }
+                fields.push(Json { key: "cluster", label: "Cluster", kind: "select", required: true, options: opts })
+            }
+            fields.push(Json { key: "name", label: "Username", kind: "text", required: true })
+            fields.push(Json {
+                key: "access",
+                label: "Access",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "read", label: "Read" },
+                    Json { id: "write", label: "Read and write" }
+                ],
+                defaultValue: "write"
+            })
+            if buckets.length > 0 {
+                fields.push(Json {
+                    key: "buckets",
+                    label: "Buckets",
+                    kind: "policy-picker",
+                    required: false,
+                    policies: buckets,
+                    description: "Leave empty for every bucket."
+                })
+            } else {
+                fields.push(Json {
+                    key: "buckets",
+                    label: "Buckets",
+                    kind: "string-list",
+                    required: false,
+                    description: "Leave empty for every bucket."
+                })
+            }
+            fields.push(Json {
+                key: "password",
+                label: "Password (optional)",
+                kind: "password",
+                required: false,
+                description: "Blank generates one; Infrawrench keeps it either way."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == rtCidr() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                rRes := loadClusterRefs()
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                var opts: Json[] = []
+                for r in rRes.rows("refs") {
+                    if r.flag("free") { continue }
+                    opts.push(Json {
+                        id: joinId([r.text("projectId"), r.text("clusterId")]),
+                        label: r.text("name") != "" ? r.text("name") : r.text("clusterId"),
+                        description: r.text("region")
+                    })
+                }
+                fields.push(Json { key: "cluster", label: "Cluster", kind: "select", required: true, options: opts })
+            }
+            fields.push(Json { key: "cidr", label: "CIDR", kind: "text", required: true, placeholder: "203.0.113.0/24" })
+            fields.push(Json { key: "comment", label: "Comment", kind: "text", required: false })
+            fields.push(Json { key: "expiresAt", label: "Expires (optional)", kind: "datetime", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == rtUser() || typeId == rtApiKey() {
+            pRes := loadProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            var projOpts: Json[] = [Json { id: "", label: "None" }]
+            for p in pRes.rows("items") {
+                projOpts.push(Json { id: p.text("id"), label: p.text("name") != "" ? p.text("name") : p.text("id") })
+            }
+            var orgPolicies: Json[] = []
+            for r in orgRoles() { orgPolicies.push(Json { id: r, label: r }) }
+            var projPolicies: Json[] = []
+            for r in projectRoles() { projPolicies.push(Json { id: r, label: r }) }
+
+            if typeId == rtUser() {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "email", label: "Email", kind: "text", required: true },
+                        Json { key: "name", label: "Name", kind: "text", required: false },
+                        Json { key: "organizationRoles", label: "Organization roles", kind: "policy-picker", required: true, policies: orgPolicies, defaultValue: jsonValue(["organizationMember"]).encode() },
+                        Json { key: "projectId", label: "Project (optional)", kind: "select", required: false, options: projOpts, defaultValue: "" },
+                        Json { key: "projectRoles", label: "Project roles", kind: "policy-picker", required: false, policies: projPolicies }
+                    ]
+                })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "organizationRoles", label: "Organization roles", kind: "policy-picker", required: true, policies: orgPolicies, defaultValue: jsonValue(["organizationMember"]).encode() },
+                    Json { key: "projectId", label: "Project (optional)", kind: "select", required: false, options: projOpts, defaultValue: "" },
+                    Json { key: "projectRoles", label: "Project roles", kind: "policy-picker", required: false, policies: projPolicies },
+                    Json { key: "allowedCidrs", label: "Allowed CIDRs", kind: "string-list", required: true, defaultValue: "0.0.0.0/0", description: "Where the key may be used from." },
+                    Json { key: "expiry", label: "Expires after (days)", kind: "number", required: false, minValue: 1, maxValue: 365, defaultValue: "180" }
+                ]
+            })
+        }
+        return ClientReply.Err("Capella plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() ? parentResourceIdArg.asText() : ""
+        invalidate()
+
+        if typeId == rtProject() {
+            var body = Json { name: trim(fields.text("name")) }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := capellaPost(ctx, httpService, orgPath + "/projects", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapProject(accountId, Json {
+                id: res.get("body").text("id"),
+                name: fields.text("name"),
+                description: fields.text("description")
+            }))
+        }
+        if typeId == rtCluster() {
+            projectId := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("projectId")
+            if projectId == "" { return ClientReply.Err("Pick a project.", 0) }
+            cloud := fields.text("cloud") != "" ? fields.text("cloud") : "aws"
+            var cloudProvider = Json { "type": cloud, region: fields.text("region") }
+            if fields.text("cidr") != "" { cloudProvider = cloudProvider.set("cidr", jsonValue(trim(fields.text("cidr")))) }
+            name := trim(fields.text("name"))
+            if fields.text("tier") == "free" {
+                res := capellaPost(ctx, httpService, projectPath(projectId) + "/clusters/freeTier", Json { name, cloudProvider })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCluster(accountId, projectId, Json {
+                    id: res.get("body").text("id"),
+                    name,
+                    currentState: "deploying",
+                    cloudProvider,
+                    support: Json { plan: "free" }
+                }, jsonValue(null)))
+            }
+            comp := parseCompute(fields.text("compute"))
+            if !comp.present() { return ClientReply.Err("Pick a node size.", 0) }
+            svcs := csvList(fields.text("services"))
+            if !includes(svcs, "data") { return ClientReply.Err("A cluster needs the data service.", 0) }
+            diskRes := intRange(fields.text("storage") != "" ? fields.text("storage") : "50", "Disk", 50, 9007199254740991)
+            if !diskRes.flag("ok") { return ClientReply.Err(diskRes.text("error"), 0) }
+            nodesRes := intRange(fields.text("nodes"), "Nodes", 1, 27)
+            if !nodesRes.flag("ok") { return ClientReply.Err(nodesRes.text("error"), 0) }
+            group := Json {
+                node: Json { compute: comp, disk: defaultDisk(cloud, diskRes.num("value")) },
+                numOfNodes: nodesRes.num("value"),
+                services: svcs
+            }
+            var sup = Json { plan: fields.text("supportPlan") != "" ? fields.text("supportPlan") : "developer pro" }
+            if fields.text("timezone") != "" { sup = sup.set("timezone", jsonValue(fields.text("timezone"))) }
+            var body = Json {
+                name,
+                cloudProvider,
+                serviceGroups: [group],
+                availability: Json { "type": fields.text("availability") != "" ? fields.text("availability") : "multi" },
+                support: sup
+            }
+            if fields.text("version") != "" {
+                body = body.set("couchbaseServer", Json { version: trim(fields.text("version")) })
+            }
+            res := capellaPost(ctx, httpService, projectPath(projectId) + "/clusters", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapCluster(accountId, projectId, Json {
+                id: res.get("body").text("id"),
+                name,
+                currentState: "deploying",
+                cloudProvider,
+                serviceGroups: [group]
+            }, jsonValue(null)))
+        }
+        if typeId == rtAppService() {
+            pc := parentClusterOf(fields, parentResourceId)
+            if !pc.flag("ok") { return ClientReply.Err(pc.text("error"), 0) }
+            p := pc.text("projectId")
+            c := pc.text("clusterId")
+            nodesRes := intRange(fields.text("nodes") != "" ? fields.text("nodes") : "2", "Nodes", 2, 12)
+            if !nodesRes.flag("ok") { return ClientReply.Err(nodesRes.text("error"), 0) }
+            comp := parseCompute(fields.text("compute") != "" ? fields.text("compute") : "2/4")
+            var body = Json {
+                name: trim(fields.text("name")),
+                nodes: nodesRes.num("value")
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            if comp.present() { body = body.set("compute", comp) }
+            res := capellaPost(ctx, httpService, subPath(p, c) + "/appservices", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapAppService(accountId, p, Json {
+                id: res.get("body").text("id"),
+                name: fields.text("name"),
+                clusterId: c,
+                currentState: "deploying"
+            }))
+        }
+        if typeId == rtBucket() {
+            pc := parentClusterOf(fields, parentResourceId)
+            if !pc.flag("ok") { return ClientReply.Err(pc.text("error"), 0) }
+            p := pc.text("projectId")
+            c := pc.text("clusterId")
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return ClientReply.Err(cListRes.text("error"), cListRes.num("status")) }
+            free := freeTierMap.getOr(c, false)
+            name := trim(fields.text("name"))
+            memRes := intRange(fields.text("memoryAllocationInMb") != "" ? fields.text("memoryAllocationInMb") : "100", "Memory quota", 100, 9007199254740991)
+            if !memRes.flag("ok") { return ClientReply.Err(memRes.text("error"), 0) }
+            mem := memRes.num("value")
+            if free {
+                res := capellaPost(ctx, httpService, subPath(p, c) + "/buckets/freeTier", Json { name, memoryAllocationInMb: mem })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBucket(accountId, p, c, Json { id: res.get("body").text("id"), name }))
+            }
+            var body = Json { name, memoryAllocationInMb: mem }
+            if fields.text("type") != "" { body = body.set("type", jsonValue(fields.text("type"))) }
+            if fields.text("storageBackend") != "" && fields.text("type") != "ephemeral" {
+                body = body.set("storageBackend", jsonValue(fields.text("storageBackend")))
+            }
+            if fields.text("replicas") != "" { body = body.set("replicas", jsonValue(parseNumber(fields.text("replicas")))) }
+            if fields.text("durabilityLevel") != "" { body = body.set("durabilityLevel", jsonValue(fields.text("durabilityLevel"))) }
+            if fields.text("timeToLiveInSeconds") != "" {
+                body = body.set("timeToLiveInSeconds", jsonValue(parseNumber(fields.text("timeToLiveInSeconds"))))
+            }
+            fl := boolishVal(fields, "flushEnabled")
+            if fl.kind() == "boolean" { body = body.set("flushEnabled", fl) }
+            res := capellaPost(ctx, httpService, subPath(p, c) + "/buckets", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBucket(accountId, p, c, Json { id: res.get("body").text("id"), name }))
+        }
+        if typeId == rtScope() {
+            if parentResourceId == "" { return ClientReply.Err("Create scopes from a bucket's page.", 0) }
+            sp := splitId(externalIdOf(parentResourceId), 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            b := sp.rows("parts")[2].asText()
+            name := trim(fields.text("name"))
+            res := capellaPost(ctx, httpService, subPath(p, c) + "/buckets/" + pathEncode(b) + "/scopes", Json { name })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(makeInstance(
+                accountId,
+                rtScope(),
+                joinId([p, c, b, name]),
+                name,
+                compact(Json { name, collections: 0 }),
+                rtBucket(),
+                joinId([p, c, b])
+            ))
+        }
+        if typeId == rtCollection() {
+            if parentResourceId == "" { return ClientReply.Err("Create collections from a scope's page.", 0) }
+            sp := splitId(externalIdOf(parentResourceId), 4)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            b := sp.rows("parts")[2].asText()
+            s := sp.rows("parts")[3].asText()
+            name := trim(fields.text("name"))
+            var body = Json { name }
+            if fields.text("maxTTL") != "" { body = body.set("maxTTL", jsonValue(parseNumber(fields.text("maxTTL")))) }
+            res := capellaPost(ctx, httpService, subPath(p, c) + "/buckets/" + pathEncode(b) + "/scopes/" + pathEncode(s) + "/collections", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(makeInstance(
+                accountId,
+                rtCollection(),
+                joinId([p, c, b, s, name]),
+                name,
+                compact(Json { name, scope: s, maxTTL: fields.text("maxTTL") }),
+                rtScope(),
+                joinId([p, c, b, s])
+            ))
+        }
+        if typeId == rtCredential() {
+            pc := parentClusterOf(fields, parentResourceId)
+            if !pc.flag("ok") { return ClientReply.Err(pc.text("error"), 0) }
+            p := pc.text("projectId")
+            c := pc.text("clusterId")
+            buckets := csvList(fields.text("buckets"))
+            pw := trim(fields.text("password")) != "" ? trim(fields.text("password")) : generatePassword()
+            privs := fields.text("access") == "read" ? ["data_reader"] : ["data_reader", "data_writer"]
+            var accEntry = Json { privileges: privs }
+            if buckets.length > 0 {
+                var bObjs: Json[] = []
+                for bn in buckets { bObjs.push(Json { name: bn }) }
+                accEntry = accEntry.set("resources", Json { buckets: bObjs })
+            }
+            res := capellaPost(ctx, httpService, subPath(p, c) + "/users", Json {
+                name: trim(fields.text("name")),
+                password: pw,
+                credentialType: "basic",
+                access: [accEntry]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            r := mapCredential(accountId, p, c, Json { id: body.text("id"), name: fields.text("name") })
+            finalPw := body.text("password") != "" ? body.text("password") : pw
+            kept := keepIfAble(secretsService, r.text("id"), passwordSecretKey(), finalPw)
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            return ClientReply.Ok(r)
+        }
+        if typeId == rtCidr() {
+            pc := parentClusterOf(fields, parentResourceId)
+            if !pc.flag("ok") { return ClientReply.Err(pc.text("error"), 0) }
+            p := pc.text("projectId")
+            c := pc.text("clusterId")
+            cidr := trim(fields.text("cidr"))
+            var body = Json { cidr }
+            if fields.text("comment") != "" { body = body.set("comment", jsonValue(fields.text("comment"))) }
+            if fields.text("expiresAt") != "" { body = body.set("expiresAt", jsonValue(fields.text("expiresAt"))) }
+            res := capellaPost(ctx, httpService, subPath(p, c) + "/allowedcidrs", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapCidr(accountId, p, c, Json {
+                id: res.get("body").text("id"),
+                cidr,
+                comment: fields.text("comment"),
+                status: "active"
+            }))
+        }
+        if typeId == rtUser() {
+            email := trim(fields.text("email"))
+            roles := csvList(fields.text("organizationRoles"))
+            pRoles := csvList(fields.text("projectRoles"))
+            var body = Json {
+                email,
+                organizationRoles: roles.length > 0 ? roles : ["organizationMember"]
+            }
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("projectId") != "" && pRoles.length > 0 {
+                body = body.set("resources", jsonValue([Json { "type": "project", id: fields.text("projectId"), roles: pRoles }]))
+            }
+            res := capellaPost(ctx, httpService, orgPath + "/users", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            nRes := loadProjectNames()
+            names := nRes.flag("ok") ? jsonToDict(nRes.get("names")) : dict<string>()
+            uid := res.get("body").kind() == "object" && res.get("body").text("id") != "" ? res.get("body").text("id") : email
+            return ClientReply.Ok(mapUser(accountId, Json { id: uid, email, status: "not-verified", organizationRoles: roles }, names))
+        }
+        if typeId == rtApiKey() {
+            roles := csvList(fields.text("organizationRoles"))
+            pRoles := csvList(fields.text("projectRoles"))
+            cidrs := csvList(fields.text("allowedCidrs"))
+            var body = Json {
+                name: trim(fields.text("name")),
+                organizationRoles: roles.length > 0 ? roles : ["organizationMember"],
+                allowedCIDRs: cidrs.length > 0 ? cidrs : ["0.0.0.0/0"]
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.text("projectId") != "" && pRoles.length > 0 {
+                body = body.set("resources", jsonValue([Json { "type": "project", id: fields.text("projectId"), roles: pRoles }]))
+            }
+            if fields.text("expiry") != "" { body = body.set("expiry", jsonValue(parseNumber(fields.text("expiry")))) }
+            res := capellaPost(ctx, httpService, orgPath + "/apikeys", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            nRes := loadProjectNames()
+            names := nRes.flag("ok") ? jsonToDict(nRes.get("names")) : dict<string>()
+            resBody := res.get("body")
+            mapped := mapApiKey(accountId, Json { id: resBody.text("id"), name: fields.text("name"), organizationRoles: roles }, names)
+            outputs := mapped.get("resolvedOutputs").set("token", jsonValue(resBody.text("token")))
+            return ClientReply.Ok(Json {
+                resource: mapped.set("resolvedOutputs", outputs),
+                warnings: [Json {
+                    code: "token-shown-once",
+                    message: "Copy the API key's token from its outputs now: Capella will not show it again."
+                }]
+            })
+        }
+        return ClientReply.Err("Capella plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == rtProject() {
+            curRes := doGetResource(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            curFields := curRes.get("value").get("fields")
+            pRes := capellaPut(ctx, httpService, projectPath(ext), Json {
+                name: fields.get("name").exists() ? fields.text("name") : curFields.text("name"),
+                description: fields.get("description").exists() ? fields.text("description") : curFields.text("description")
+            })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        } else if typeId == rtCluster() {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return ClientReply.Err(cListRes.text("error"), cListRes.num("status")) }
+            cRes := capellaGet(ctx, httpService, clusterPath(p, c), Json {})
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("body")
+            if fields.get("deletionProtection").exists() {
+                dp := boolishVal(fields, "deletionProtection")
+                dpRes := capellaPut(ctx, httpService, subPath(p, c) + "/deletionProtection", Json {
+                    deletionProtection: dp.kind() == "boolean" ? dp.asBool() : false
+                })
+                if !dpRes.flag("ok") { return ClientReply.Err(dpRes.text("error"), dpRes.num("status")) }
+            }
+            var touched = false
+            for k in ["name", "description", "supportPlan", "supportTimezone", "nodes", "compute"] {
+                if fields.get(k).exists() { touched = true }
+            }
+            if touched {
+                if isFreeTier(cluster) {
+                    uRes := capellaPut(ctx, httpService, clusterPath(p, c), Json {
+                        name: fields.get("name").exists() ? fields.text("name") : cluster.text("name"),
+                        description: fields.get("description").exists() ? fields.text("description") : cluster.text("description")
+                    })
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                } else {
+                    rawGroups := cluster.rows("serviceGroups")
+                    var idx = 0
+                    var gi = 0
+                    for gi < rawGroups.length {
+                        var svcs: string[] = []
+                        for s in rawGroups[gi].rows("services") { svcs.push(s.asText()) }
+                        if includes(svcs, "data") {
+                            idx = gi
+                            break
+                        }
+                        gi = gi + 1
+                    }
+                    var updatedGroups: Json[] = []
+                    var gj = 0
+                    for gj < rawGroups.length {
+                        var g = rawGroups[gj]
+                        if gj == idx && (fields.get("nodes").exists() || fields.get("compute").exists()) {
+                            if fields.text("nodes") != "" {
+                                nRes := intRange(fields.text("nodes"), "Nodes", 1, 27)
+                                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                                g = g.set("numOfNodes", jsonValue(nRes.num("value")))
+                            }
+                            if fields.text("compute") != "" {
+                                comp := parseCompute(fields.text("compute"))
+                                if !comp.present() { return ClientReply.Err("Pick a node size from the list.", 0) }
+                                nodeObj := g.get("node").kind() == "object" ? g.get("node") : Json {}
+                                g = g.set("node", nodeObj.set("compute", comp))
+                            }
+                        }
+                        updatedGroups.push(g)
+                        gj = gj + 1
+                    }
+                    curSup := cluster.get("support")
+                    plan := fields.get("supportPlan").exists() ? fields.text("supportPlan") : (curSup.kind() == "object" ? curSup.text("plan") : "")
+                    tz := fields.get("supportTimezone").exists() ? fields.text("supportTimezone") : (curSup.kind() == "object" ? curSup.text("timezone") : "")
+                    var supObj = Json { plan }
+                    if tz != "" { supObj = supObj.set("timezone", jsonValue(tz)) }
+                    uRes := capellaPut(ctx, httpService, clusterPath(p, c), Json {
+                        name: fields.get("name").exists() ? fields.text("name") : cluster.text("name"),
+                        description: fields.get("description").exists() ? fields.text("description") : cluster.text("description"),
+                        support: supObj,
+                        serviceGroups: updatedGroups
+                    })
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                }
+            }
+        } else if typeId == rtAppService() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            a := sp.rows("parts")[2].asText()
+            aRes := loadAppServices()
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            var current = jsonValue(null)
+            for x in aRes.rows("items") {
+                if x.text("id") == a {
+                    current = x
+                    break
+                }
+            }
+            if !current.present() { return ClientReply.Err("Capella plugin: App Service " + a + " not found", 404) }
+            var nodesVal = current.get("nodes")
+            if fields.text("nodes") != "" {
+                nRes := intRange(fields.text("nodes"), "Nodes", 2, 12)
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                nodesVal = jsonValue(nRes.num("value"))
+            }
+            comp := fields.text("compute") != "" ? parseCompute(fields.text("compute")) : current.get("compute")
+            uRes := capellaPut(ctx, httpService, subPath(p, c) + "/appservices/" + pathEncode(a), Json {
+                nodes: nodesVal,
+                compute: comp
+            })
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == rtBucket() {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            b := sp.rows("parts")[2].asText()
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return ClientReply.Err(cListRes.text("error"), cListRes.num("status")) }
+            free := freeTierMap.getOr(c, false)
+            bRes := loadBucketsOf(p, c, free)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            var current = jsonValue(null)
+            for x in bRes.rows("items") {
+                if x.text("id") == b {
+                    current = x
+                    break
+                }
+            }
+            if !current.present() { return ClientReply.Err("Capella plugin: bucket " + b + " not found", 404) }
+            if free {
+                mem := fields.text("memoryAllocationInMb") != "" ? jsonValue(parseNumber(fields.text("memoryAllocationInMb"))) : current.get("memoryAllocationInMb")
+                uRes := capellaPut(ctx, httpService, subPath(p, c) + "/buckets/freeTier/" + pathEncode(b), Json { memoryAllocationInMb: mem })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            } else {
+                var mem = current.get("memoryAllocationInMb")
+                if fields.text("memoryAllocationInMb") != "" {
+                    mRes := intRange(fields.text("memoryAllocationInMb"), "Memory quota", 100, 9007199254740991)
+                    if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                    mem = jsonValue(mRes.num("value"))
+                }
+                curFlush := current.get("flushEnabled").present() ? current.flag("flushEnabled") : current.flag("flush")
+                flVal := boolishVal(fields, "flushEnabled")
+                ttlVal := fields.get("timeToLiveInSeconds").exists() && fields.text("timeToLiveInSeconds") != ""
+                    ? parseNumber(fields.text("timeToLiveInSeconds"))
+                    : current.num("timeToLiveInSeconds")
+                uRes := capellaPut(ctx, httpService, subPath(p, c) + "/buckets/" + pathEncode(b), Json {
+                    memoryAllocationInMb: mem,
+                    durabilityLevel: fields.get("durabilityLevel").exists() ? fields.text("durabilityLevel") : current.text("durabilityLevel"),
+                    replicas: fields.text("replicas") != "" ? jsonValue(parseNumber(fields.text("replicas"))) : current.get("replicas"),
+                    timeToLiveInSeconds: ttlVal,
+                    flushEnabled: flVal.kind() == "boolean" ? flVal.asBool() : curFlush
+                })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == rtCollection() {
+            sp := splitId(ext, 5)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            if fields.get("maxTTL").exists() && fields.text("maxTTL") != "" {
+                p := sp.rows("parts")[0].asText()
+                c := sp.rows("parts")[1].asText()
+                b := sp.rows("parts")[2].asText()
+                s := sp.rows("parts")[3].asText()
+                name := sp.rows("parts")[4].asText()
+                uRes := capellaPut(
+                    ctx,
+                    httpService,
+                    subPath(p, c) + "/buckets/" + pathEncode(b) + "/scopes/" + pathEncode(s) + "/collections/" + pathEncode(name),
+                    Json { maxTTL: parseNumber(fields.text("maxTTL")) }
+                )
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == rtCredential() {
+            if fields.text("password") != "" {
+                rpRes := doResetPassword(resourceId, fields.text("password"))
+                if !rpRes.flag("ok") { return ClientReply.Err(rpRes.text("error"), rpRes.num("status")) }
+            }
+        } else {
+            return ClientReply.Err("Capella plugin: updating \"" + typeId + "\" is not supported", 0)
+        }
+
+        invalidate()
+        finalRes := doGetResource(typeId, resourceId, accountId)
+        if !finalRes.flag("ok") { return ClientReply.Err(finalRes.text("error"), finalRes.num("status")) }
+        return ClientReply.Ok(finalRes.get("value"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        res := doDeleteResource(typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == rtCluster() && (actionId == "turn-on" || actionId == "turn-off") {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            cListRes := loadClustersOf(p)
+            if !cListRes.flag("ok") { return ClientReply.Err(cListRes.text("error"), cListRes.num("status")) }
+            path := clusterPath(p, c) + "/activationState"
+            res := actionId == "turn-on"
+                ? capellaPost(ctx, httpService, path, freeTierMap.getOr(c, false) ? jsonValue(null) : Json { turnOnLinkedAppService: true })
+                : capellaDelete(ctx, httpService, path)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == rtCluster() && actionId == "remove-schedule" {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := capellaDelete(ctx, httpService, subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/onOffSchedule")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == rtAppService() && (actionId == "turn-on" || actionId == "turn-off") {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            path := subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/appservices/" + pathEncode(sp.rows("parts")[2].asText()) + "/activationState"
+            res := actionId == "turn-on" ? capellaPost(ctx, httpService, path, jsonValue(null)) : capellaDelete(ctx, httpService, path)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == rtBucket() && (actionId == "flush" || actionId == "backup") {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            base := subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/buckets/" + pathEncode(sp.rows("parts")[2].asText())
+            res := actionId == "flush" ? capellaPut(ctx, httpService, base + "/flush", jsonValue(null)) : capellaPost(ctx, httpService, base + "/backups", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == rtReplication() && (actionId == "pause" || actionId == "resume") {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            path := subPath(sp.rows("parts")[0].asText(), sp.rows("parts")[1].asText()) + "/replications/" + pathEncode(sp.rows("parts")[2].asText()) + "/activationStatus"
+            res := actionId == "resume" ? capellaPost(ctx, httpService, path, jsonValue(null)) : capellaDelete(ctx, httpService, path)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if actionId == "revoke" && (typeId == rtUser() || typeId == rtApiKey()) {
+            res := doDeleteResource(typeId, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Capella plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        nowMs := now()
+        var out: Json[] = []
+
+        if typeId == rtCluster() {
+            rRes := doGetResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            f := rRes.get("value").get("fields")
+            used := f.get("memoryUsedMb")
+            total := f.get("memoryTotalMb")
+            if used.kind() == "number" && finite(used.asNum()) {
+                out.push(Json { label: "Bucket memory allocated", unit: "MB", points: [Json { timestamp: nowMs, value: used.asNum() }] })
+            }
+            if total.kind() == "number" && finite(total.asNum()) {
+                out.push(Json { label: "Bucket memory available", unit: "MB", points: [Json { timestamp: nowMs, value: total.asNum() }] })
+            }
+            if used.kind() == "number" && total.kind() == "number" && total.asNum() > 0 {
+                pct := round((used.asNum() / total.asNum()) * 1000) / 10
+                out.push(Json { label: "Bucket memory allocated (%)", unit: "%", points: [Json { timestamp: nowMs, value: pct }] })
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == rtBucket() {
+            rRes := doGetResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            f := rRes.get("value").get("fields")
+            defs := [
+                Json { label: "Items", unit: "items", key: "itemCount" },
+                Json { label: "Ops/sec", unit: "ops/s", key: "opsPerSecond" },
+                Json { label: "Disk used", unit: "MiB", key: "diskUsedMib" },
+                Json { label: "Memory used", unit: "MiB", key: "memoryUsedMib" }
+            ]
+            for d in defs {
+                v := f.get(d.text("key"))
+                if v.kind() == "number" && finite(v.asNum()) {
+                    out.push(Json { label: d.text("label"), unit: d.text("unit"), points: [Json { timestamp: nowMs, value: v.asNum() }] })
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        rRes := doGetResource(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        f := rRes.get("value").get("fields")
+        s := f.text("state") != "" ? f.text("state") : f.text("status")
+        var variant = "default"
+        if s == "healthy" {
+            variant = "status-healthy"
+        } else if testPattern("failed|offline", "", s) {
+            variant = "status-error"
+        } else if s != "" {
+            variant = "status-degraded"
+        }
+
+        if typeId == rtCluster() {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: s, variant },
+                Json { label: "Nodes", value: f.text("totalNodes") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Version", value: f.text("version") }
+            ]))
+        }
+        if typeId == rtBucket() {
+            mUsed := f.get("memoryUsedMib").present() ? f.text("memoryUsedMib") : "?"
+            mAlloc := f.get("memoryAllocationInMb").present() ? f.text("memoryAllocationInMb") : "?"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Items", value: f.text("itemCount") },
+                Json { label: "Ops/sec", value: f.text("opsPerSecond") },
+                Json { label: "Memory", value: mUsed + " / " + mAlloc + " MB" }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([Json { label: "Status", value: s != "" ? s : "Active", variant }]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        containers := ["All events", "Warnings and critical"]
+        reqContainer := params.text("container")
+        active := includes(containers, reqContainer) ? reqContainer : "All events"
+        ext := externalIdOf(resourceId)
+        tail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+        perPageVal := min(max(tail, 1), 100)
+
+        var query = Json {
+            sortBy: ["timestamp"],
+            sortDirection: "desc",
+            perPage: perPageVal,
+            page: 1
+        }
+        if typeId == rtCluster() {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            query = query.set("clusterIds", jsonValue([sp.rows("parts")[1].asText()]))
+        } else if typeId == rtProject() && ext != "" {
+            query = query.set("projectIds", jsonValue([ext]))
+        }
+        if active != "All events" {
+            query = query.set("severityLevels", jsonValue(["warning", "critical"]))
+        }
+
+        res := capellaGet(ctx, httpService, orgPath + "/events", query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        body := res.get("body")
+        evRows := body.kind() == "object" ? body.rows("data") : []
+        var lines: string[] = []
+        for e in reversed(evRows) {
+            tsFmt := formatEventTimestamp(e.text("timestamp"))
+            sev := padRight(e.text("severity"), 8)
+            line := tsFmt + "  " + sev + "  " + e.text("key")
+            if e.text("summary") != "" { line = line + "  " + e.text("summary") }
+            if e.text("userEmail") != "" { line = line + "  [" + e.text("userEmail") + "]" }
+            lines.push(line + "\n")
+        }
+        text := join(lines, "")
+        return ClientReply.Ok(Json {
+            text: text != "" ? text : "No events.\n",
+            containers,
+            activeContainer: active
+        })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        fromDate := costRange.text("fromDate")
+        toDate := costRange.text("toDate")
+        rRes := loadClusterRefs()
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        var paidRefs: Json[] = []
+        for ref in rRes.rows("refs") {
+            if !ref.flag("free") { paidRefs.push(ref) }
+        }
+
+        var rows: Json[] = []
+        for chunk in billingChunks(fromDate, toDate) {
+            reqBody := Json { startDate: chunk.text("start"), endDate: chunk.text("end") }
+            clusterTotals := dict<number>()
+            for ref in paidRefs {
+                pid := ref.text("projectId")
+                cid := ref.text("clusterId")
+                path := subPath(pid, cid) + "/billing"
+                cRes := capellaPost(ctx, httpService, path, reqBody)
+                if !cRes.flag("ok") {
+                    if isUnavailableStatus(cRes.num("status")) { continue }
+                    return ClientReply.Err(cRes.text("error"), cRes.num("status"))
+                }
+                data := cRes.get("body").kind() == "object" ? cRes.get("body").get("data") : jsonValue(null)
+                currency := data.kind() == "object" && data.text("billingCurrency") != "" ? data.text("billingCurrency") : "USD"
+                pChecked := rowsAt(path, "periods", data)
+                if !pChecked.flag("ok") { return ClientReply.Err(pChecked.text("error"), 0) }
+                for period in pChecked.rows("items") {
+                    dayRes := billingDay(period)
+                    if !dayRes.flag("ok") { return ClientReply.Err(dayRes.text("error"), 0) }
+                    date := dayRes.text("date")
+                    for cat in period.rows("categories") {
+                        var amt = 0
+                        if cat.get("currencySpend").kind() == "number" {
+                            amt = cat.num("currencySpend")
+                        } else if cat.get("creditSpend").kind() == "number" {
+                            amt = cat.num("creditSpend")
+                        }
+                        catName := cat.text("category")
+                        if amt == 0 || catName == "" { continue }
+                        key := date + "|" + catName
+                        clusterTotals.put(key, clusterTotals.getOr(key, 0) + amt)
+                        var tags = Json { project: pid }
+                        if ref.text("name") != "" { tags = tags.set("cluster", jsonValue(ref.text("name"))) }
+                        var row = Json {
+                            date,
+                            service: billingCategoryName(catName),
+                            resourceId: cid,
+                            tags,
+                            currency,
+                            amount: amt
+                        }
+                        if ref.text("region") != "" { row = row.set("region", jsonValue(ref.text("region"))) }
+                        rows.push(row)
+                    }
+                }
+            }
+
+            orgBillPath := orgPath + "/billing"
+            orgRes := capellaPost(ctx, httpService, orgBillPath, reqBody)
+            if !orgRes.flag("ok") {
+                if orgRes.num("status") == 403 {
+                    return ClientReply.Err("Capella cost data needs an API key with the Organization Owner role.", 403)
+                }
+                return ClientReply.Err(orgRes.text("error"), orgRes.num("status"))
+            }
+            orgData := orgRes.get("body").kind() == "object" ? orgRes.get("body").get("data") : jsonValue(null)
+            orgCurrency := orgData.kind() == "object" && orgData.text("billingCurrency") != "" ? orgData.text("billingCurrency") : "USD"
+            orgPeriods := rowsAt(orgBillPath, "periods", orgData)
+            if !orgPeriods.flag("ok") { return ClientReply.Err(orgPeriods.text("error"), 0) }
+            for period in orgPeriods.rows("items") {
+                dayRes := billingDay(period)
+                if !dayRes.flag("ok") { return ClientReply.Err(dayRes.text("error"), 0) }
+                date := dayRes.text("date")
+                for cat in period.rows("categories") {
+                    catName := cat.text("category")
+                    if catName == "" { continue }
+                    var amt = 0
+                    if cat.get("currencySpend").kind() == "number" {
+                        amt = cat.num("currencySpend")
+                    } else if cat.get("creditSpend").kind() == "number" {
+                        amt = cat.num("creditSpend")
+                    }
+                    rest := amt - clusterTotals.getOr(date + "|" + catName, 0)
+                    if rest <= 0.005 { continue }
+                    rows.push(Json {
+                        date,
+                        service: billingCategoryName(catName),
+                        currency: orgCurrency,
+                        amount: round(rest * 10000) / 10000
+                    })
+                }
+            }
+        }
+
+        var filtered: Json[] = []
+        for r in rows {
+            d := r.text("date")
+            if d >= fromDate && d <= toDate { filtered.push(r) }
+        }
+        return ClientReply.Ok(jsonValue(filtered))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := capellaList(ctx, httpService, orgPath + "/billing/prePaidCredits")
+        if !res.flag("ok") {
+            if res.num("status") == 403 {
+                return ClientReply.Err("Reading prepaid credits needs an API key with the Organization Owner role.", 403)
+            }
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        var out: Json[] = []
+        for c in res.rows("items") {
+            var item = Json {
+                key: c.text("id"),
+                label: c.text("creditName") != "" ? c.text("creditName") : "Prepaid credits",
+                remaining: c.get("remaining").kind() == "number" ? c.num("remaining") : 0,
+                currency: "USD"
+            }
+            if c.get("total").kind() == "number" { item = item.set("granted", c.get("total")) }
+            if c.text("expirationDate") != "" { item = item.set("expiresAt", jsonValue(c.text("expirationDate"))) }
+            out.push(item)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        form := decodePromptArgs(cmdArgs)
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == rtCluster() {
+            sp := splitId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            if command == "set-schedule" {
+                onDays := csvList(form.text("days"))
+                fromRes := intRange(form.text("fromHour"), "Start hour", 0, 23)
+                if !fromRes.flag("ok") { return ClientReply.Err(fromRes.text("error"), 0) }
+                toRes := intRange(form.text("toHour"), "End hour", 1, 24)
+                if !toRes.flag("ok") { return ClientReply.Err(toRes.text("error"), 0) }
+                fromH := fromRes.num("value")
+                toH := toRes.num("value")
+                if toH <= fromH { return ClientReply.Err("The off hour must be after the on hour.", 0) }
+                allDay := fromH == 0 && toH == 24
+                week := ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+                var days: Json[] = []
+                for day in week {
+                    if !includes(onDays, day) {
+                        days.push(Json { day, state: "off" })
+                    } else if allDay {
+                        days.push(Json { day, state: "on" })
+                    } else {
+                        days.push(Json {
+                            day,
+                            state: "custom",
+                            "from": Json { hour: fromH, minute: 0 },
+                            to: Json { hour: toH == 24 ? 0 : toH, minute: 0 }
+                        })
+                    }
+                }
+                body := Json {
+                    timezone: form.text("timezone") != "" ? form.text("timezone") : "US/Eastern",
+                    days
+                }
+                path := subPath(p, c) + "/onOffSchedule"
+                putRes := capellaPut(ctx, httpService, path, body)
+                if !putRes.flag("ok") {
+                    if putRes.num("status") != 404 { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                    postRes := capellaPost(ctx, httpService, path, body)
+                    if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                }
+                return ClientReply.Ok(Json { ok: true, message: "Schedule saved." })
+            }
+            if command == "set-audit" {
+                curRes := capellaGet(ctx, httpService, subPath(p, c) + "/auditLog", Json {})
+                cur := curRes.flag("ok") && curRes.get("body").kind() == "object" ? curRes.get("body") : Json {}
+                putRes := capellaPut(ctx, httpService, subPath(p, c) + "/auditLog", Json {
+                    auditEnabled: form.text("enabled") == "true",
+                    disabledUsers: cur.get("disabledUsers").kind() == "array" ? cur.get("disabledUsers") : jsonValue([]),
+                    enabledEventIDs: cur.get("enabledEventIDs").kind() == "array" ? cur.get("enabledEventIDs") : jsonValue([])
+                })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Audit logging updated." })
+            }
+            if command == "load-sample" {
+                sampleName := form.text("name") != "" ? form.text("name") : "travel-sample"
+                postRes := capellaPost(ctx, httpService, subPath(p, c) + "/sampleBuckets", Json { name: sampleName })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Sample bucket is loading." })
+            }
+        }
+        if typeId == rtBucket() && command == "set-backup-schedule" {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            b := sp.rows("parts")[2].asText()
+            stRes := intRange(form.text("startAt") != "" ? form.text("startAt") : "0", "Start hour", 0, 23)
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), 0) }
+            incEvery := form.text("incrementalEvery") != "" ? parseNumber(form.text("incrementalEvery")) : 24
+            body := Json {
+                "type": "weekly",
+                weeklySchedule: Json {
+                    dayOfWeek: form.text("dayOfWeek") != "" ? form.text("dayOfWeek") : "sunday",
+                    startAt: stRes.num("value"),
+                    incrementalEvery: incEvery,
+                    retentionTime: form.text("retentionTime") != "" ? form.text("retentionTime") : "30days",
+                    costOptimizedRetention: form.text("costOptimizedRetention") == "true"
+                }
+            }
+            path := subPath(p, c) + "/buckets/" + pathEncode(b) + "/backup/schedules"
+            putRes := capellaPut(ctx, httpService, path, body)
+            if !putRes.flag("ok") {
+                if putRes.num("status") != 404 { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                postRes := capellaPost(ctx, httpService, path, body)
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, message: "Backup schedule saved." })
+        }
+        if typeId == rtBackup() && command == "restore" {
+            sp := splitId(ext, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            p := sp.rows("parts")[0].asText()
+            c := sp.rows("parts")[1].asText()
+            id := sp.rows("parts")[2].asText()
+            tsp := splitId(form.text("targetClusterId"), 2)
+            if !tsp.flag("ok") { return ClientReply.Err(tsp.text("error"), 0) }
+            target := tsp.rows("parts")[1].asText()
+            svcs := csvList(form.text("services"))
+            postRes := capellaPost(ctx, httpService, subPath(p, c) + "/backups/" + pathEncode(id) + "/restore", Json {
+                targetClusterID: target,
+                sourceClusterID: c,
+                backupID: id,
+                services: svcs.length > 0 ? svcs : ["data"],
+                forceUpdates: form.text("forceUpdates") == "true"
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Restore started." })
+        }
+        if typeId == rtCredential() && command == "reset-password" {
+            rpRes := doResetPassword(resourceId, form.text("password"))
+            if !rpRes.flag("ok") { return ClientReply.Err(rpRes.text("error"), rpRes.num("status")) }
+            return ClientReply.Ok(rpRes.get("value"))
+        }
+        if typeId == rtApiKey() && command == "rotate" {
+            rRes := capellaPost(ctx, httpService, orgPath + "/apikeys/" + pathEncode(ext) + "/rotate", Json {})
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            tok := rRes.get("body").kind() == "object" ? rRes.get("body").text("token") : ""
+            return ClientReply.Ok(Json { ok: true, message: "New token (shown once): " + tok })
+        }
+        if typeId == rtUser() && command == "set-roles" {
+            uListRes := capellaList(ctx, httpService, orgPath + "/users")
+            if !uListRes.flag("ok") { return ClientReply.Err(uListRes.text("error"), uListRes.num("status")) }
+            var user = jsonValue(null)
+            for u in uListRes.rows("items") {
+                if u.text("id") == ext {
+                    user = u
+                    break
+                }
+            }
+            if !user.present() { return ClientReply.Err("Capella plugin: user " + ext + " not found", 404) }
+            wanted := csvList(form.text("organizationRoles"))
+            var current: string[] = []
+            for r in user.rows("organizationRoles") { current.push(r.asText()) }
+            var ops: Json[] = []
+            var addRoles: string[] = []
+            for r in wanted {
+                if !includes(current, r) { addRoles.push(r) }
+            }
+            var removeRoles: string[] = []
+            for r in current {
+                if !includes(wanted, r) { removeRoles.push(r) }
+            }
+            if addRoles.length > 0 {
+                ops.push(Json { op: "add", path: "/organizationRoles", value: addRoles })
+            }
+            if removeRoles.length > 0 {
+                ops.push(Json { op: "remove", path: "/organizationRoles", value: removeRoles })
+            }
+            pid := form.text("projectId")
+            if pid != "" {
+                pRoles := csvList(form.text("projectRoles"))
+                var hasProj = false
+                for r in user.rows("resources") {
+                    if r.text("id") == pid { hasProj = true }
+                }
+                if pRoles.length == 0 {
+                    if hasProj { ops.push(Json { op: "remove", path: "/resources/" + pid }) }
+                } else {
+                    if hasProj { ops.push(Json { op: "remove", path: "/resources/" + pid }) }
+                    ops.push(Json {
+                        op: "add",
+                        path: "/resources/" + pid,
+                        value: Json { id: pid, "type": "project", roles: pRoles }
+                    })
+                }
+            }
+            if ops.length == 0 { return ClientReply.Ok(Json { ok: true, message: "Nothing changed." }) }
+            patchRes := capellaPatch(ctx, httpService, orgPath + "/users/" + pathEncode(ext), jsonValue(ops))
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Roles updated." })
+        }
+        return ClientReply.Err("Capella plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        getLogs: getLogsFn,
+        fetchCostData: fetchCostDataFn,
+        fetchCreditBalance: fetchCreditBalanceFn,
+        capabilities
+    }
+}

@@ -1,0 +1,75 @@
+import { matchPath, routeParam } from "std/router"
+import { watch } from "std/signal"
+import { pluginInfo } from "@infrawrench/ship-plugins/catalog"
+import { findAccount, managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { accountResourceList } from "@infrawrench/ship-ui-core/resources"
+import { accountRootId } from "../components/accounts/categories"
+import { isAppWindow, isApps } from "../components/apps/model"
+import { inventoryDetail } from "../components/accounts/summary"
+import { isTerminal } from "../components/terminal/model"
+import { Workspace } from "../state/Workspace"
+
+export func watchInventory(app: Workspace) {
+    watch(() => {
+        // Route changes can originate from history, tab switches, pins, search
+        // or deep links. All of them must invalidate an earlier request.
+        accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+        liveDetail := app.session.orgId == "" && managedAccount(accountId) && matchPath("/resource/:accountId/:resourceId",app.nav.route)
+        inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
+        resourceKey := accountId == "" || liveDetail ? "" : "" + app.session.revision + "/" + accountId + (inventoryRoute ? "/inventory" : "")
+        if app.account.routeKey != resourceKey {
+            app.account.routeKey = resourceKey
+            app.account.resourceRequest = app.account.resourceRequest + 1
+            app.account.resources = []
+            app.account.rootId = ""
+            app.account.metadata = Json {}
+            app.account.loadFailed = false
+            app.account.loading = resourceKey != ""
+            if app.account.loading {
+                oid := app.session.orgId
+                tok := app.session.token
+                generation := app.account.resourceRequest
+                aid := accountId
+                spawn (() => {
+                    if oid != "" && inventoryRoute {
+                        metadata := inventoryDetail(oid,tok,aid)
+                        if generation != app.account.resourceRequest { return }
+                        if metadata.text("id") == "" {
+                            app.account.loadFailed = true
+                            app.account.loading = false
+                            return
+                        }
+                        app.account.metadata = metadata
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,metadata.text("displayName"))
+                    }
+                    // The organization endpoint serves top-level rows. A local
+                    // inventory lists every declared type, including children.
+                    result := accountResourceList(oid,tok,aid,inventoryRoute && oid != "")
+                    if generation != app.account.resourceRequest { return }
+                    loaded := result.rows
+                    var root = ""
+                    if inventoryRoute && loaded.length > 0 {
+                        owner := oid != "" ? app.account.metadata.text("pluginId") : findAccount(app.account.rows,aid).pluginId
+                        plugin := owner == "" ? loaded[0].pluginId : owner
+                        root = accountRootId(pluginInfo(plugin).rows("types"),aid,plugin,loaded)
+                    }
+                    if generation == app.account.resourceRequest {
+                        app.account.rootId = root
+                        app.account.loadFailed = result.failed
+                        app.account.resources = loaded
+                        if matchPath("/resource/:accountId/:resourceId",app.nav.route) && !isTerminal(app.nav.route) && !isApps(app.nav.route) && !isAppWindow(app.nav.route) {
+                            rid := routeParam("/resource/:accountId/:resourceId",app.nav.route,"resourceId")
+                            for resource in loaded {
+                                if resource.accountId == aid && resource.id == rid {
+                                    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,resource.displayName)
+                                }
+                            }
+                        }
+                        app.account.loading = false
+                    }
+                })()
+            }
+        }
+    })
+}

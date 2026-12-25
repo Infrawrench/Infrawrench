@@ -1,0 +1,332 @@
+import { unique, concat, map, includes } from "std/collections"
+import { readJson, indexBy } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim, len, join } from "std/str"
+import { orgRequest } from "../organization"
+import { strings, textOr, externalLink } from "../records"
+import { trackerPath } from "./links"
+
+func get(org: string, token: string, path: string) Json {
+    return readJson(orgRequest(org,token,"GET",path,""))
+}
+
+export func repoKey(repo: Json) string {
+    if repo.text("fullName") == "" { return "" }
+    return repo.text("installationId") + ":" + repo.text("fullName")
+}
+
+export func repoOption(repo: Json) Json {
+    return Json { installationId: repo.get("installationId"), fullName: repo.text("fullName") }
+}
+
+export func repositories(org: string, token: string) Json {
+    response := get(org,token,"/github/repos")
+    rows := map(response.rows("repos"),(row: Json) => repoOption(row).set("id",repoKey(row)))
+    return Json { rows, byId: indexBy(rows,"id"), "error": response.get("error") }
+}
+
+export func trackerOptions(org: string, token: string, tracker: string, draft: Json) Json {
+    if tracker == "github" {
+        suffix := draft.text("resourceId") == "" ? "" : "?resourceId=" + encodeUrlComponent(draft.text("resourceId"))
+        route := get(org,token,"/github-issues/route" + suffix)
+        labels := unique(concat(strings(route.rows("labels")),strings(draft.rows("labels"))))
+        return Json { repo: route.get("repo"), labels, assignees: route.rows("assignees"), "error": route.get("error") }
+    }
+    path := tracker == "jira" ? "/jira/projects" : "/linear/teams"
+    response := get(org,token,path)
+    rows := response.list()
+    return Json { rows, byId: indexBy(rows,tracker == "jira" ? "key" : "id"), "error": response.get("error") }
+}
+
+export func issueTypes(org: string, token: string, project: string) Json {
+    choices := get(org,token,"/jira/projects/" + encodeUrlComponent(project) + "/issue-types")
+    return Json { rows: choices.list(), byId: indexBy(choices.list(),"id"), "error": choices.get("error") }
+}
+
+export func repoValues(org: string, token: string, repo: Json, field: string) Json {
+    if field != "labels" && field != "assignees" { return Json {} }
+    path := "/github-issues/" + field + "?installationId=" + encodeUrlComponent(repo.text("installationId")) + "&repo=" + encodeUrlComponent(repo.text("fullName"))
+    response := get(org,token,path)
+    var rows: Json[] = []
+    for item in response.list() {
+        value := item.text(field == "labels" ? "name" : "login")
+        if value != "" { rows.push(Json { id: value, label: value }) }
+    }
+    return Json { rows, "error": response.get("error") }
+}
+
+export func permissionPrompt(state: Json, repo: Json, failure: Json) Json {
+    var info = failure
+    if failure.text("code") != "github_permission_required" {
+        for item in state.get("github").get("status").rows("installations") {
+            if item.text("installationId") == repo.text("installationId") && item.flag("checked") && !includes(["write","admin"],item.text("issues")) {
+                info = item.set("permissions",["issues"])
+            }
+        }
+    }
+    if info.rows("permissions").length == 0 { return Json {} }
+    account := textOr(info.text("accountLogin"),"this GitHub account")
+    access := join(strings(info.rows("permissions")),", ")
+    return Json {
+        message: "The Infrawrench GitHub App on " + account + " has not been granted " + access + " write access yet. An owner of that GitHub account needs to accept the app's updated permissions.",
+        account, access, url: externalLink(info.text("manageUrl")),
+    }
+}
+
+// A route can finish after the user selected a different repository. Keep
+// their selection and refresh route defaults just as the other pickers do.
+export func routedForm(form: Json, route: Json) Json {
+    if route.text("error") != "" { return form }
+    repo := form.get("repo")
+    current := repoKey(repo) == "" ? route.get("repo") : repo
+    return form.merge(Json { repo: current, labels: route.rows("labels"), assignees: route.rows("assignees") })
+}
+
+export func pickerRows(options: Json, selected: Json) Json[] {
+    rows := options.rows("rows")
+    indexed := indexBy(rows,"id")
+    for value in unique(strings(selected.list())) {
+        if value != "" && !indexed.get(value).present() { rows.push(Json { id: value, label: value }) }
+    }
+    return rows
+}
+
+export func issuePayload(draft: Json, form: Json, tracker: string) Json {
+    source := Json { sourceKind: draft.text("sourceKind"), sourceId: draft.text("sourceId") }
+    title := form.text("summary")
+    if trim(title) == "" || len(title) > 255 || source.text("sourceKind") == "" || source.text("sourceId") == "" { return Json {} }
+    if tracker == "jira" && form.text("project") != "" && form.text("type") != "" {
+        return source.merge(Json {
+            projectKey: form.text("project"), issueTypeId: form.text("type"),
+            summary: title, description: form.text("description"), labels: draft.get("labels"),
+        })
+    }
+    if tracker == "linear" && form.text("team") != "" {
+        return source.merge(Json { teamId: form.text("team"), title, description: form.text("description") })
+    }
+    if tracker == "github" && repoKey(form.get("repo")) != "" && form.get("repo").num("installationId") > 0 {
+        var body = source.merge(Json {
+            title, details: draft.rows("details"), repo: repoOption(form.get("repo")),
+            labels: form.rows("labels"), assignees: form.rows("assignees"),
+        })
+        if trim(form.text("note")) != "" { body = body.set("note",form.text("note")) }
+        if draft.text("resourceId") != "" { body = body.set("resourceId",draft.text("resourceId")) }
+        if draft.get("monthlyCost").present() { body = body.set("monthlyCost",draft.get("monthlyCost")) }
+        if draft.rows("remediation").length > 0 { body = body.set("remediation",draft.get("remediation")) }
+        if draft.text("appUrl") != "" { body = body.set("appUrl",draft.text("appUrl")) }
+        return body
+    }
+    return Json {}
+}
+
+export func issueResult(tracker: string, body: Json, result: Json) Json {
+    if result.text("error") != "" { return result }
+    link := result.get("link")
+    reference := tracker == "github" ? link.num("issueNumber") > 0 : tracker == "jira" ? link.text("issueKey") != "" : tracker == "linear" && link.text("issueIdentifier") != ""
+    if !reference || link.text("sourceId") != body.text("sourceId") || link.text("sourceKind") != body.text("sourceKind") || externalLink(link.text("issueUrl")) == "" {
+        return Json { "error": "The tracker did not return a link for this finding." }
+    }
+    return result
+}
+
+export func fileIssue(org: string, token: string, tracker: string, body: Json) Json {
+    path := trackerPath(tracker)
+    if path == "" || body.text("sourceId") == "" { return Json { "error": "Check the destination for this issue." } }
+    result := readJson(orgRequest(org,token,"POST",path + "/issues",body.encode()))
+    return issueResult(tracker,body,result)
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { trackerState, filingOptions } from "./links"
+    import { issueDraft, postureIssue } from "./draft"
+
+    func sampleSource() Json {
+        return Json { sourceId: "bucket-1:public", sourceKind: "posture_finding" }
+    }
+
+    func sampleFinding() Json {
+        return postureIssue(Json {
+            resourceId: "bucket-1",
+            ruleId: "public",
+            title: "Public bucket",
+            displayName: "Assets",
+            reason: "Public read",
+            label: "Critical",
+            category: "public-exposure",
+            externalId: null
+        })
+    }
+
+    func sampleGithubConfig() Json {
+        return Json {
+            settings: Json { enabled: true, pullRequestsEnabled: false },
+            installations: [
+                Json { installationId: 17, accountLogin: "example", issues: "write", checked: true },
+                Json {
+                    installationId: 18,
+                    accountLogin: "review",
+                    issues: "read",
+                    checked: true,
+                    manageUrl: "https://example.invalid/permissions"
+                }
+            ]
+        }
+    }
+
+    func sampleGithubLink() Json {
+        return sampleSource().merge(Json {
+            id: "github-link",
+            fingerprint: "finding",
+            installationId: 17,
+            autoFiled: false,
+            pullRequestNumber: null,
+            pullRequestUrl: null,
+            createdByUserId: null,
+            createdAt: "2026-01-01T00:00:00Z",
+            resolvedAt: null,
+            issueUrl: "https://example.invalid/issues/72",
+            issueNumber: 72,
+            repo: "example/checkout",
+            state: "open"
+        })
+    }
+
+    [test]
+    func permission_errors_from_github_override_cached_installation_access() {
+        var noLinks: Json[] = []
+        repo := Json { installationId: 17 }
+        state := Json { github: trackerState("github", true, sampleGithubConfig(), noLinks) }
+        assert(permissionPrompt(state, repo, Json {}).equivalent(Json {}))
+
+        denied := Json {
+            code: "github_permission_required",
+            permissions: ["issues"],
+            accountLogin: "team",
+            manageUrl: "https://example.invalid/manage"
+        }
+        prompt := permissionPrompt(state, repo, denied)
+        assertEq(prompt.text("account"), "team")
+        assertEq(prompt.text("access"), "issues")
+        assertEq(prompt.text("url"), "https://example.invalid/manage")
+    }
+
+    [test]
+    func github_routing_preserves_explicit_repository_and_unlisted_defaults() {
+        route := Json {
+            repo: Json { installationId: 17, fullName: "example/checkout" },
+            labels: ["operations", "infrawrench"],
+            assignees: ["demo"]
+        }
+        chosen := Json { installationId: 32, fullName: "org/other" }
+        original := Json { summary: "My issue", description: "The finding", repo: chosen }
+
+        assert(routedForm(original, route).equivalent(original.merge(Json {
+            labels: route.get("labels"),
+            assignees: route.get("assignees")
+        })))
+        assert(routedForm(Json { repo: null }, route).equivalent(route))
+        assert(routedForm(original, Json { error: "Unavailable" }).equivalent(original))
+
+        choices := pickerRows(
+            Json { rows: [Json { id: "operations", label: "operations" }] },
+            jsonValue(["operations", "missing", "missing"])
+        )
+        expectedChoices := jsonValue([
+            Json { id: "operations", label: "operations" },
+            Json { id: "missing", label: "missing" }
+        ])
+        assert(jsonValue(choices).equivalent(expectedChoices))
+    }
+
+    [test]
+    func each_provider_must_return_matching_actionable_link_before_closing() {
+        source := sampleSource()
+        base := source.set("issueUrl", "https://example.invalid/1")
+        cases := [
+            Json { provider: "jira", row: base.set("issueKey", "OPS-1") },
+            Json { provider: "linear", row: base.set("issueIdentifier", "ENG-1") },
+            Json { provider: "github", row: base.set("issueNumber", 1) }
+        ]
+        for entry in cases {
+            provider := entry.text("provider")
+            row := entry.get("row")
+            assert(issueResult(provider, source, Json { link: row }).equivalent(Json { link: row }))
+            invalidRows := [
+                base,
+                row.set("sourceId", "other"),
+                row.set("sourceKind", "probe"),
+                row.set("issueUrl", "file:///unreachable")
+            ]
+            for badRow in invalidRows {
+                assertContains(issueResult(provider, source, Json { link: badRow }).text("error"), "did not return a link")
+            }
+        }
+
+        denied := issueResult("github", source, Json { error: "Denied", code: "github_permission_required" })
+        assertEq(denied.text("error"), "Denied")
+        assertEq(denied.text("code"), "github_permission_required")
+    }
+
+    [test]
+    func never_opens_untrusted_protocol_from_tracker_or_permission_prompt() {
+        state := Json {
+            github: trackerState("github", true, sampleGithubConfig(), [sampleGithubLink().set("issueUrl", "file:///secret")])
+        }
+        assertEq(filingOptions(state, sampleFinding()).rows("badges")[0].text("url"), "")
+
+        repo := Json { installationId: 18 }
+        assertContains(permissionPrompt(state, repo, Json {}).text("message"), "write access")
+
+        refusal := Json {
+            code: "github_permission_required",
+            permissions: ["issues"],
+            manageUrl: "javascript:void(0)"
+        }
+        assertEq(permissionPrompt(state, repo, refusal).text("url"), "")
+    }
+
+    [test]
+    func issue_payload_keeps_source_identity_and_only_includes_supported_fields() {
+        source := sampleSource()
+        draft := issueDraft(sampleFinding())
+        form := Json {
+            summary: "Finding",
+            team: "team-1",
+            description: "Review",
+            note: "Flag",
+            labels: ["service"],
+            assignees: ["demo"],
+            repo: Json { installationId: 17, fullName: "example/checkout", unused: true }
+        }
+
+        assert(issuePayload(draft, form, "linear").equivalent(source.merge(Json {
+            teamId: "team-1",
+            title: "Finding",
+            description: "Review"
+        })))
+        assert(issuePayload(draft, form, "github").equivalent(source.merge(Json {
+            title: "Finding",
+            note: "Flag",
+            labels: ["service"],
+            assignees: ["demo"],
+            repo: Json { installationId: 17, fullName: "example/checkout" },
+            details: draft.get("details")
+        })))
+        assert(issuePayload(draft, form, "jira").equivalent(Json {}))
+        assert(issuePayload(draft, form, "other").equivalent(Json {}))
+        assert(issuePayload(draft, form.set("repo", Json { fullName: "org/repo" }), "github").equivalent(Json {}))
+
+        var longSummary = ""
+        var i = 0
+        for i < 256 {
+            longSummary = longSummary + "x"
+            i = i + 1
+        }
+        for badSummary in ["", "  ", longSummary] {
+            assert(issuePayload(draft, form.set("summary", badSummary), "linear").equivalent(Json {}))
+        }
+    }
+}

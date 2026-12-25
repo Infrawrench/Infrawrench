@@ -1,0 +1,13 @@
+
+export struct PaletteState {
+    open: bool = false
+    query: string = ""
+    index: number = 0
+    local: string[] = []
+    remote: string[] = []
+    loading: bool = false
+    error: string = ""
+    generation: number = 0
+    scope: string = ""
+    term: string = ""
+}

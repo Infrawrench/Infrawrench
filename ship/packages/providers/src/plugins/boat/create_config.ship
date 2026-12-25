@@ -1,0 +1,234 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { round } from "std/math"
+import { includes, sorted, compareText } from "std/collections"
+import { webhookEvents } from "./mappers"
+import { hoursPerMonth, sandboxSizes, hourlyPrice, unavailableReason } from "./sizes"
+
+export func noneSentinel() string { return "none" }
+export func defaultTtlSeconds() number { return 3600 }
+
+export func autoStopOptions() Json[] {
+    return [
+        Json { id: "900", label: "15 minutes" },
+        Json { id: "3600", label: "1 hour" },
+        Json { id: "14400", label: "4 hours" },
+        Json { id: "28800", label: "8 hours" },
+        Json { id: "86400", label: "1 day" },
+        Json { id: "604800", label: "7 days" },
+        Json { id: "2592000", label: "30 days" },
+        Json { id: noneSentinel(), label: "Never", description: "Runs, and bills, until someone stops it" }
+    ]
+}
+
+export func sizeOptions(limits: Json) Json[] {
+    var out: Json[] = []
+    for s in sandboxSizes() {
+        id := s.text("id")
+        blocked := unavailableReason(id, limits)
+        label := blocked != "" ? id + " (" + blocked + ")" : id
+        monthly := round(hourlyPrice(s, limits) * hoursPerMonth() * 100) / 100
+        out.push(Json {
+            id,
+            label,
+            vcpus: s.num("vcpus"),
+            memoryMb: s.num("memoryGb") * 1024,
+            diskGb: s.num("diskGb"),
+            priceMonthly: monthly,
+            category: "Sandbox"
+        })
+    }
+    return out
+}
+
+export func environmentOptions(environments: Json[]) Json[] {
+    ordered := sorted(environments, (a: Json, b: Json) => a.flag("isDefault") == b.flag("isDefault") ? compareText(a.text("name"), b.text("name")) : (b.flag("isDefault") ? 1 : -1))
+    var out: Json[] = []
+    for e in ordered {
+        name := e.text("name")
+        var opt = Json {
+            id: name,
+            label: e.flag("isDefault") ? name + " (default)" : name
+        }
+        if e.flag("safeForThirdParties") {
+            opt = opt.set("description", jsonValue("None of your own logins pass in"))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+export func snapshotOptions(snapshots: Json[]) Json[] {
+    var out: Json[] = [Json { id: noneSentinel(), label: "A fresh machine" }]
+    for s in snapshots {
+        if s.text("status") != "ready" { continue }
+        stype := s.text("type")
+        desc := "Saved from " + s.text("sourceSandboxId") + (stype != "" ? " on " + stype : "")
+        out.push(Json {
+            id: s.text("name"),
+            label: s.text("name"),
+            description: desc
+        })
+    }
+    return out
+}
+
+export func sandboxOptions(sandboxes: Json[]) Json[] {
+    var out: Json[] = []
+    for s in sandboxes {
+        state := s.text("state")
+        if !s.flag("snapshotAvailable") && !includes(["ready", "idle", "running"], state) {
+            continue
+        }
+        id := s.text("id")
+        out.push(Json {
+            id,
+            label: s.text("name") != "" ? s.text("name") : id,
+            description: id + ", " + state
+        })
+    }
+    return out
+}
+
+func textField(key: string, label: string, opts: Json) Json {
+    base := Json { key, label, kind: "text", required: true }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func selectField(key: string, label: string, options: Json[], opts: Json) Json {
+    var base = Json { key, label, kind: "select", required: true, options }
+    if options.length > 0 {
+        base = base.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+export func autoStopField(defaultValue: string) Json {
+    def := defaultValue != "" ? defaultValue : "" + defaultTtlSeconds()
+    return selectField("ttlSeconds", "Auto-stop", autoStopOptions(), Json {
+        defaultValue: def,
+        description: "Stops the sandbox after this long without activity; a working agent resets it"
+    })
+}
+
+export func sizeField(limits: Json, required: bool) Json {
+    return Json {
+        key: "size",
+        label: "Size",
+        kind: "size-picker",
+        required,
+        defaultValue: "default",
+        description: "Billed per second while running, nothing while stopped",
+        sizes: sizeOptions(limits)
+    }
+}
+
+export func buildCreateConfig(
+    typeId: string,
+    limits: Json,
+    environments: Json[],
+    snapshots: Json[],
+    sandboxes: Json[]
+) Json {
+    if typeId == "sandbox" {
+        envs := environmentOptions(environments)
+        var envOpts: Json[] = [Json { id: noneSentinel(), label: "None" }]
+        for e in envs { envOpts.push(e) }
+        var envExtra = Json {
+            required: false,
+            description: "Env vars, secret files, repositories and logins the sandbox starts with. None starts it with nothing of yours"
+        }
+        if envs.length > 0 {
+            envExtra = envExtra.set("defaultValue", jsonValue(envs[0].text("id")))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json { required: false, placeholder: "agent-run-42" }),
+                    sizeField(limits, true),
+                    selectField("from", "Start From", snapshotOptions(snapshots), Json {
+                        required: false,
+                        description: "A saved snapshot to restore, or a fresh Ubuntu machine"
+                    }),
+                    selectField("environment", "Environment", envOpts, envExtra),
+                    autoStopField(""),
+                    selectField("visibility", "Visibility", [
+                        Json { id: noneSentinel(), label: "Organization default" },
+                        Json { id: "shared", label: "Shared", description: "Every member can use it" },
+                        Json { id: "private", label: "Private", description: "Only you can use it" }
+                    ], Json { required: false, description: "Organization sandboxes only" }),
+                    textField("labels", "Labels", Json { required: false, placeholder: "team=ml, run=nightly" }),
+                    textField("env", "Env Vars", Json {
+                        required: false,
+                        multiline: true,
+                        placeholder: "API_URL=https://example.com\nDEBUG=1",
+                        description: "One KEY=value per line, on top of the environment's"
+                    }),
+                    Json {
+                        key: "setupScript",
+                        label: "Setup Script",
+                        kind: "code",
+                        codeLanguage: "shell",
+                        required: false,
+                        description: "Runs once in the background after the sandbox starts"
+                    },
+                    textField("hostedPorts", "Hosted Ports", Json {
+                        required: false,
+                        placeholder: "3000, 8080",
+                        description: "Ports to serve at https://<subdomain>-<port>.on.boat.dev. Private URLs carry an access token"
+                    })
+                ]
+            }
+        }
+    }
+    if typeId == "saved-snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {
+                        placeholder: "golden-image",
+                        description: "Lowercase letters, digits and dashes; up to 63"
+                    }),
+                    selectField("sandboxId", "Sandbox", sandboxOptions(sandboxes), Json {
+                        description: "The sandbox whose current state to freeze"
+                    })
+                ]
+            }
+        }
+    }
+    if typeId == "environment" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {
+                        placeholder: "customer-demos",
+                        description: "Letters, numbers, dot, dash and underscore; up to 64"
+                    })
+                ]
+            }
+        }
+    }
+    if typeId == "webhook" {
+        evs := join(webhookEvents(), ", ")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json { required: false, placeholder: "Production automation" }),
+                    textField("url", "URL", Json {
+                        placeholder: "https://example.com/hooks/boat",
+                        description: "Public HTTPS on port 443"
+                    }),
+                    textField("events", "Events", Json {
+                        defaultValue: evs,
+                        description: "Comma-separated, any of " + evs
+                    })
+                ]
+            }
+        }
+    }
+    return Json { ok: false, error: "boat plugin: \"" + typeId + "\" cannot be created" }
+}

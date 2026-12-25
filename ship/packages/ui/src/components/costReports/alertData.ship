@@ -1,0 +1,132 @@
+import { isoMillis } from "std/time"
+import { indexBy } from "std/json"
+import { numberText, dateText } from "std/intl"
+import { finite, round, parseNumber } from "std/math"
+import { toLower } from "std/str"
+import { slice } from "std/collections"
+import { textOr } from "../records"
+import { money } from "../charts/values"
+
+export func reportAlert(input: Json, locale: string) Json {
+    alert := indexBy(input.rows("alerts"),"reportId").get(input.text("id"))
+    if !alert.present() { return Json { sigmas: 3, floor: 10, enabled: true } }
+    sigmas := alert.num("sigmas")
+    minimum := alert.num("minDeltaCents") / 100
+    summary := " · " + sigmas + " standard deviations, and at least " + numberText(minimum,locale,"",0,3) +
+        " a day over the baseline · " + alert.rows("destinations").length + " destinations"
+    last := alert.text("lastEvaluatedAt")
+    checked := last != "" ? "No anomalies found so far. Last checked " + dateText(isoMillis(last),"instant",locale,"") + "." :
+        "Not checked yet: it runs after the next cost collection."
+    var recent: Json[] = []
+    for finding in slice(alert.rows("recent"),0,5) {
+        actual := money(finding.num("actual"),finding.text("currency"),locale)
+        baseline := money(finding.num("baseline"),finding.text("currency"),locale)
+        recent.push(Json {
+            day: finding.get("day"), description: actual + " against " + baseline + " a day",
+            sent: finding.text("notifiedAt") != "" ? "sent" : "not sent (cooldown or no destination reached)"
+        })
+    }
+    return Json { sigmas, floor: minimum, enabled: alert.flag("enabled"), alert, summary, checked, recent }
+}
+
+func destinationKey(d: Json) string {
+    kind := d.text("kind")
+    if kind == "slack" { return kind + ":" + d.text("channelId") }
+    if kind == "msteams" { return kind + ":" + d.text("webhookId") }
+    if kind == "on-call" { return kind + ":" + d.text("scheduleId") }
+    if kind == "email-member" { return kind + ":" + d.text("userId") }
+    if kind == "email-address" { return kind + ":" + toLower(d.text("address")) }
+    if kind == "paging-provider" { return kind + ":" + d.text("accountId") + ":" + d.text("targetId") }
+    if kind == "provider-on-call" { return kind + ":" + d.text("accountId") + ":" + d.text("sourceId") }
+    return kind
+}
+
+func add(options: Json, value: Json, label: string) Json {
+    key := destinationKey(value)
+    paging := value.text("kind") == "paging-provider" || value.text("kind") == "provider-on-call"
+    return options.set(key,Json { key, value, label, paging })
+}
+
+export func alertChoices(input: Json) Json {
+    catalog := input.get("catalog")
+    var options = add(Json {},Json { kind: "push" },"Mobile push")
+    for channel in catalog.rows("slackChannels") {
+        options = add(options,Json { kind: "slack", channelId: channel.get("id") },"#" + channel.text("name"))
+    }
+    for webhook in catalog.rows("msTeamsWebhooks") {
+        options = add(options,Json { kind: "msteams", webhookId: webhook.get("id") },webhook.text("label"))
+    }
+    for schedule in catalog.rows("onCallSchedules") {
+        options = add(options,Json { kind: "on-call", scheduleId: schedule.get("id") },"On call: " + schedule.text("name"))
+    }
+    options = add(options,Json { kind: "github-issues" },"GitHub issues (one per finding)")
+    var errors: string[] = []
+    for account in catalog.rows("paging") {
+        prefix := account.text("displayName") + ": "
+        accountId := account.get("accountId")
+        for target in account.rows("targets") {
+            options = add(options,Json { kind: "paging-provider", accountId, targetId: target.get("id") },prefix + target.text("name"))
+        }
+        for source in account.rows("onCallSources") {
+            label := prefix + "push whoever is on call · " + source.text("name")
+            options = add(options,Json { kind: "provider-on-call", accountId, sourceId: source.get("id") },label)
+        }
+        if account.text("error") != "" { errors.push(prefix + account.text("error")) }
+    }
+    members := indexBy(catalog.rows("members"),"userId")
+    var recipients: Json[] = []
+    var selected: string[] = []
+    for d in input.rows("destinations") {
+        if d.text("kind") == "email-member" {
+            member := members.get(d.text("userId"))
+            label := textOr(member.text("name"),textOr(member.text("email"),"(former member)"))
+            recipients.push(Json { id: d.get("userId"), label, kind: "member" })
+        } else if d.text("kind") == "email-address" {
+            recipients.push(Json { id: d.get("address"), label: d.get("address"), kind: "address" })
+        } else {
+            key := destinationKey(d)
+            if !options.get(key).present() { options = add(options,d,"Unavailable · " + key) }
+            selected.push(key)
+        }
+    }
+    var choices: Json[] = []
+    for key in options.keys() { choices.push(options.get(key)) }
+    empty := catalog.rows("slackChannels").length == 0 && catalog.rows("msTeamsWebhooks").length == 0
+    model := Json { choices, empty, errors, selected, recipients }
+    if !catalog.get("members").present() || !catalog.get("emailSettings").present() { return model }
+    return model.set("email",Json {
+        members: catalog.rows("members"), settings: catalog.get("emailSettings"),
+        memberDomains: catalog.rows("memberDomains"), emailAvailable: catalog.flag("emailAvailable")
+    })
+}
+
+export func alertSave(input: Json) Json {
+    choices := indexBy(input.rows("choices"),"key")
+    var destinations: Json[] = []
+    for key in input.rows("selected") {
+        choice := choices.get(key.asText())
+        if !choice.present() { return Json { error: "One of the destinations is no longer available." } }
+        destinations.push(choice.get("value"))
+    }
+    for recipient in input.rows("recipients") {
+        id := recipient.get("id")
+        if recipient.text("kind") == "member" {
+            destinations.push(Json { kind: "email-member", userId: id })
+        } else {
+            destinations.push(Json { kind: "email-address", address: id })
+        }
+    }
+    sigmas := parseNumber(input.text("sigmas"))
+    minDeltaCents := round(parseNumber(input.text("floor")) * 100)
+    if !finite(sigmas) || sigmas < 1 || sigmas > 10 {
+        return Json { problem: "Sensitivity must be between 1 and 10 standard deviations." }
+    }
+    if !finite(minDeltaCents) || minDeltaCents < 100 || minDeltaCents > 10000000 {
+        return Json { problem: "The minimum rise must be between 1 and 100000 a day." }
+    }
+    if destinations.length > 20 { return Json { problem: "At most 20 destinations." } }
+    if input.flag("enabled") && destinations.length == 0 {
+        return Json { problem: "Pick at least one destination, or turn the alert off." }
+    }
+    return Json { body: Json { enabled: input.flag("enabled"), sigmas, minDeltaCents, destinations } }
+}

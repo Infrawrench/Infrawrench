@@ -1,0 +1,223 @@
+{
+  "id": "stripe",
+  "egressHosts": ["api.stripe.com"],
+  "displayName": "Stripe",
+  "description": "Stripe as infrastructure: webhook endpoints and event destinations with an event picker and kept signing secrets, products, prices and billing meters, Connect accounts, payouts, balance, a subscriptions overview, Reporting and Sigma runs, failing webhook deliveries, and Stripe's own fees as cost.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#635BFF\"/><g transform=\"translate(20,20) scale(2.5)\" fill=\"#ffffff\"><path d=\"M13.976 9.15c-2.172-.806-3.356-1.426-3.356-2.409 0-.831.683-1.305 1.901-1.305 2.227 0 4.515.858 6.09 1.631l.89-5.494C18.252.975 15.697 0 12.165 0 9.667 0 7.589.654 6.104 1.872 4.56 3.147 3.757 4.992 3.757 7.218c0 4.039 2.467 5.76 6.476 7.219 2.585.92 3.445 1.574 3.445 2.583 0 .98-.84 1.545-2.354 1.545-1.875 0-4.965-.921-6.99-2.109l-.9 5.555C5.175 22.99 8.385 24 11.714 24c2.641 0 4.843-.624 6.328-1.813 1.664-1.305 2.525-3.236 2.525-5.732 0-4.128-2.524-5.851-6.594-7.305h.003z\"/></g></svg>",
+  "tokenFormats": [
+    {
+      "id": "secret-key",
+      "label": "Stripe secret or restricted key",
+      "scannerTypes": [
+        "stripe_api_key",
+        "stripe_live_restricted_key",
+        "stripe_test_restricted_key",
+        "StripeLiveSecretKey",
+        "StripeLiveRestrictedKey",
+        "StripeTestSecretKey"
+      ],
+      "prefixes": ["sk_live_", "rk_live_", "sk_test_", "rk_test_"],
+      "credentialFields": ["apiKey"],
+      "manageUrl": "https://dashboard.stripe.com/apikeys"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A restricted key (rk_…) is recommended: Developers, API keys, Create restricted key in the Stripe Dashboard. Give it Write on Webhook Endpoints, Event Destinations, Products, Prices, Billing Meters and Payouts, and Read on Account, Balance, Balance Transaction Sources, Events, Subscriptions, Connect Accounts, Report Runs, Files and Sigma; the account's preflight check lists anything missing. A secret key (sk_…) also works. Use a test-mode key to manage the sandbox.",
+      "sensitive": true,
+      "placeholder": "rk_live_…",
+      "helpLink": {
+        "label": "Create a restricted key",
+        "url": "https://dashboard.stripe.com/apikeys"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3,
+    "chargeTypes": true
+  },
+  "statusFeed": {
+    "url": "https://www.stripestatus.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.stripestatus.com"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "account",
+        "label": "Account",
+        "description": "Read the account's details, capabilities and verification requirements.",
+        "requiredPermissions": [
+          {
+            "id": "account:read",
+            "label": "Account: Read"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "balance",
+        "label": "Balance",
+        "description": "Show available and pending balance.",
+        "requiredPermissions": [
+          {
+            "id": "balance:read",
+            "label": "Balance: Read"
+          }
+        ]
+      },
+      {
+        "id": "fees",
+        "product": "costs",
+        "label": "Stripe fees (cost)",
+        "description": "Read balance transactions to report Stripe's fees as cost, and volume metrics.",
+        "requiredPermissions": [
+          {
+            "id": "balance_transactions:read",
+            "label": "Balance Transaction Sources: Read"
+          }
+        ]
+      },
+      {
+        "id": "webhooks",
+        "label": "Webhook endpoints",
+        "description": "List, create, edit, disable and delete webhook endpoints.",
+        "requiredPermissions": [
+          {
+            "id": "webhook_endpoints:write",
+            "label": "Webhook Endpoints: Write"
+          }
+        ]
+      },
+      {
+        "id": "event-destinations",
+        "label": "Event destinations",
+        "description": "List and manage v2 event destinations (webhooks, EventBridge, Event Grid).",
+        "requiredPermissions": [
+          {
+            "id": "event_destinations:write",
+            "label": "Event Destinations: Write"
+          }
+        ]
+      },
+      {
+        "id": "events",
+        "label": "Events",
+        "description": "Show the event stream and failing webhook deliveries.",
+        "requiredPermissions": [
+          {
+            "id": "events:read",
+            "label": "Events: Read"
+          }
+        ]
+      },
+      {
+        "id": "products",
+        "label": "Products and prices",
+        "description": "List, create, edit and archive products and prices.",
+        "requiredPermissions": [
+          {
+            "id": "products:write",
+            "label": "Products: Write"
+          },
+          {
+            "id": "prices:write",
+            "label": "Prices: Write"
+          }
+        ]
+      },
+      {
+        "id": "meters",
+        "label": "Billing meters",
+        "description": "List, create and deactivate billing meters, and chart their usage.",
+        "requiredPermissions": [
+          {
+            "id": "billing_meters:write",
+            "label": "Billing Meters: Write"
+          }
+        ]
+      },
+      {
+        "id": "subscriptions",
+        "label": "Subscriptions overview",
+        "description": "Count subscriptions by status and compute monthly recurring revenue.",
+        "requiredPermissions": [
+          {
+            "id": "subscriptions:read",
+            "label": "Subscriptions: Read"
+          }
+        ]
+      },
+      {
+        "id": "payouts",
+        "label": "Payouts",
+        "description": "List payouts and cancel a pending manual one.",
+        "requiredPermissions": [
+          {
+            "id": "payouts:write",
+            "label": "Payouts: Write"
+          }
+        ]
+      },
+      {
+        "id": "connect",
+        "label": "Connected accounts",
+        "description": "List, reject and delete Connect accounts. Platforms only.",
+        "requiredPermissions": [
+          {
+            "id": "connect_accounts:write",
+            "label": "Connect Accounts: Write"
+          }
+        ]
+      },
+      {
+        "id": "reporting",
+        "label": "Financial reports",
+        "description": "List and start Reporting API report runs.",
+        "requiredPermissions": [
+          {
+            "id": "report_runs:write",
+            "label": "Report Runs and Report Types: Write"
+          },
+          {
+            "id": "files:read",
+            "label": "Files: Read"
+          }
+        ]
+      },
+      {
+        "id": "sigma",
+        "label": "Sigma scheduled queries",
+        "description": "List scheduled Sigma query runs. Needs Stripe Sigma.",
+        "requiredPermissions": [
+          {
+            "id": "sigma:read",
+            "label": "Sigma Scheduled Query Runs: Read"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Restricted key permissions",
+      "language": "text"
+    }
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

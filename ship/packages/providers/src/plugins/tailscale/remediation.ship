@@ -1,0 +1,43 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+
+func tailscaleApiUrl() string {
+    return "https://api.tailscale.com/api/v2"
+}
+
+func apiKeyPlaceholder() Json {
+    return Json {
+        name: "TAILSCALE_API_KEY",
+        description: "A Tailscale API access token, or an OAuth access token with the users scope"
+    }
+}
+
+export func tailscaleSeatRemediationCommands(finding: Json) Json[] {
+    if finding.text("reason") == "downgrade" { return [] }
+    seat := finding.get("seat")
+    if seat.kind() != "object" { return [] }
+    id := trim(seat.text("memberId"))
+    if !testPattern("^[A-Za-z0-9_-]+$", "", id) { return [] }
+    var who = seat.text("login")
+    if who == "" { who = seat.text("email") }
+    if who == "" { who = id }
+    api := tailscaleApiUrl()
+    placeholder := apiKeyPlaceholder()
+
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS --fail-with-body " + api + "/users/" + id + " -H \"Authorization: Bearer $TAILSCALE_API_KEY\"",
+            description: "Show " + who + "'s status, last seen time and device count before suspending.",
+            destructive: false,
+            placeholders: [placeholder]
+        },
+        Json {
+            tool: "curl",
+            command: "curl -sS --fail-with-body -X POST " + api + "/users/" + id + "/suspend -H \"Authorization: Bearer $TAILSCALE_API_KEY\"",
+            description: "Suspend the user to free the seat; their devices stay but cannot exchange traffic, and Restore undoes it. Then lower the seat count in billing, or Tailscale keeps charging for the empty seat.",
+            destructive: false,
+            placeholders: [placeholder]
+        }
+    ]
+}

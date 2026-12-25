@@ -1,0 +1,1004 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { round, finite } from "std/math"
+import { join, toUpper } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    defaultZone,
+    exoGet,
+    liveZones,
+    meansNothingThere,
+    strVal,
+    numVal,
+    labelsText
+} from "./api"
+
+export func pluginId() string {
+    return "exoscale"
+}
+
+export func sosEndpoint(zone: string) string {
+    return "https://sos-" + zone + ".exo.io"
+}
+
+export func dbaasPath(dbType: string) string {
+    return dbType == "pg" ? "postgres" : dbType
+}
+
+func idList(arrVal: Json) string {
+    if arrVal.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arrVal.list() {
+        id := strVal(item.get("id"))
+        if id != "" { out.push(id) }
+    }
+    return join(out, ", ")
+}
+
+func stringList(arrVal: Json) string {
+    if arrVal.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arrVal.list() {
+        s := strVal(item)
+        if s != "" { out.push(s) }
+    }
+    return join(out, ", ")
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    created: string
+) Json {
+    nowStr := isoFromMillis(now())
+    createdStr := created != "" && finite(isoMillis(created)) ? created : nowStr
+    disp := displayName != "" ? displayName : externalId
+    resOutputs := outputs.kind() == "object" ? outputs : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: disp,
+        fields,
+        resolvedOutputs: resOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: createdStr,
+        updatedAt: createdStr
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+// Instance types by id (Json object mapping id -> { name, cpus, memory }).
+export func loadTypeIndex(cfg: Json, http: HttpHostServices) Json {
+    res := exoGet(cfg, http, defaultZone(), "/instance-type")
+    if !res.flag("ok") { return Json {} }
+    var index = Json {}
+    for t in res.get("body").rows("instance-types") {
+        tid := strVal(t.get("id"))
+        if tid == "" { continue }
+        index = index.set(tid, Json {
+            name: strVal(t.get("family")) + "." + strVal(t.get("size")),
+            cpus: numVal(t.get("cpus")),
+            memory: numVal(t.get("memory"))
+        })
+    }
+    return index
+}
+
+// --- Instances ---------------------------------------------------------------
+
+export func mapInstance(i: Json, zone: string, accountId: string, types: Json) Json {
+    instType := i.get("instance-type").kind() == "object" ? i.get("instance-type") : Json {}
+    typeId := strVal(instType.get("id"))
+    known := types.kind() == "object" && typeId != "" ? types.get(typeId) : jsonValue(null)
+    family := strVal(instType.get("family"))
+    typeName := family != "" ?
+        family + "." + strVal(instType.get("size")) :
+        (known.kind() == "object" && known.text("name") != "" ? known.text("name") : typeId)
+
+    tpl := i.get("template").kind() == "object" ? i.get("template") : Json {}
+    mgr := i.get("manager").kind() == "object" ? i.get("manager") : Json {}
+    id := strVal(i.get("id"))
+    cpusVal := numVal(instType.get("cpus"))
+    cpus := cpusVal != 0 ? cpusVal : (known.kind() == "object" ? known.num("cpus") : 0)
+    memRaw := numVal(instType.get("memory"))
+    memBytes := memRaw != 0 ? memRaw : (known.kind() == "object" ? known.num("memory") : 0)
+    memoryMb := round(memBytes / 1048576)
+    tplName := strVal(tpl.get("name")) != "" ? strVal(tpl.get("name")) : strVal(tpl.get("id"))
+    mgrType := strVal(mgr.get("type"))
+    managedBy := mgrType != "" ? mgrType + " " + strVal(mgr.get("id")) : ""
+    created := strVal(i.get("created-at"))
+
+    fields := Json {
+        name: strVal(i.get("name")),
+        region: zone,
+        state: strVal(i.get("state")),
+        instanceType: typeName,
+        cpus,
+        memoryMb,
+        diskGb: numVal(i.get("disk-size")),
+        template: tplName,
+        defaultUser: strVal(tpl.get("default-user")),
+        securityGroupIds: idList(i.get("security-groups")),
+        privateNetworkIds: idList(i.get("private-networks")),
+        elasticIpIds: idList(i.get("elastic-ips")),
+        managedBy,
+        snapshotCount: i.rows("snapshots").length,
+        diskEncrypted: i.get("disk-encrypted").kind() == "boolean" && i.flag("disk-encrypted"),
+        labels: labelsText(i.get("labels")),
+        created
+    }
+    outputs := Json {
+        ipv4: strVal(i.get("public-ip")),
+        ipv6: strVal(i.get("ipv6-address")),
+        instanceId: id,
+        instanceRef: zone + "/" + id
+    }
+    return makeInstance(accountId, "instance", zone + "/" + id, strVal(i.get("name")), fields, outputs, "", created)
+}
+
+func mapUnreadInstance(row: Json, zone: string, accountId: string, types: Json) Json {
+    mapped := mapInstance(row, zone, accountId, types)
+    var fields = mapped.get("fields")
+    fields = fields.dropKey("diskGb")
+    fields = fields.dropKey("elasticIpIds")
+    fields = fields.dropKey("snapshotCount")
+    fields = fields.dropKey("diskEncrypted")
+    return mapped.set("fields", fields)
+}
+
+// Read each instance in full (dropping 404s, keeping row-only on other failures).
+func readInstancesInZone(cfg: Json, http: HttpHostServices, zone: string) Json {
+    res := exoGet(cfg, http, zone, "/instance")
+    if !res.flag("ok") { return res }
+    var reads: Json[] = []
+    for row in res.get("body").rows("instances") {
+        rid := strVal(row.get("id"))
+        if rid == "" {
+            reads.push(Json { row, hasFull: false })
+            continue
+        }
+        fullRes := exoGet(cfg, http, zone, "/instance/" + rid)
+        if fullRes.flag("ok") {
+            reads.push(Json { row, hasFull: true, full: fullRes.get("body") })
+        } else if fullRes.num("status") == 404 {
+            continue
+        } else {
+            reads.push(Json { row, hasFull: false })
+        }
+    }
+    return Json { ok: true, reads }
+}
+
+export func listInstances(cfg: Json, http: HttpHostServices, accountId: string, types: Json) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        rRes := readInstancesInZone(cfg, http, zone)
+        if !rRes.flag("ok") {
+            if meansNothingThere(rRes.num("status")) { continue }
+            return rRes
+        }
+        for item in rRes.rows("reads") {
+            row := item.get("row")
+            if item.flag("hasFull") {
+                merged := row.merge(item.get("full"))
+                out.push(mapInstance(merged, zone, accountId, types))
+            } else {
+                out.push(mapUnreadInstance(row, zone, accountId, types))
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Block storage and snapshots ---------------------------------------------
+
+export func mapVolume(v: Json, zone: string, accountId: string) Json {
+    id := strVal(v.get("id"))
+    instObj := v.get("instance").kind() == "object" ? v.get("instance") : Json {}
+    created := strVal(v.get("created-at"))
+    fields := Json {
+        name: strVal(v.get("name")),
+        region: zone,
+        sizeGb: numVal(v.get("size")),
+        state: strVal(v.get("state")),
+        instanceId: strVal(instObj.get("id")),
+        encrypted: v.get("encrypted").kind() == "boolean" && v.flag("encrypted"),
+        snapshotCount: v.rows("block-storage-snapshots").length,
+        labels: labelsText(v.get("labels")),
+        created
+    }
+    outputs := Json { volumeId: id, volumeRef: zone + "/" + id }
+    return makeInstance(accountId, "block-storage", zone + "/" + id, strVal(v.get("name")), fields, outputs, "", created)
+}
+
+export func listVolumes(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/block-storage")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for v in res.get("body").rows("block-storage-volumes") {
+            out.push(mapVolume(v, zone, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapVolumeSnapshot(s: Json, zone: string, accountId: string) Json {
+    volObj := s.get("block-storage-volume").kind() == "object" ? s.get("block-storage-volume") : Json {}
+    vol := strVal(volObj.get("id"))
+    id := strVal(s.get("id"))
+    created := strVal(s.get("created-at"))
+    fields := Json {
+        name: strVal(s.get("name")),
+        region: zone,
+        state: strVal(s.get("state")),
+        sizeGb: numVal(s.get("size")),
+        sourceRef: vol != "" ? zone + "/" + vol : "",
+        createdAt: created
+    }
+    return makeInstance(accountId, "block-storage-snapshot", zone + "/" + id, strVal(s.get("name")), fields, Json { snapshotId: id }, "", created)
+}
+
+export func listVolumeSnapshots(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/block-storage-snapshot")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for s in res.get("body").rows("block-storage-snapshots") {
+            out.push(mapVolumeSnapshot(s, zone, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapSnapshot(s: Json, zone: string, accountId: string) Json {
+    instObj := s.get("instance").kind() == "object" ? s.get("instance") : Json {}
+    inst := strVal(instObj.get("id"))
+    id := strVal(s.get("id"))
+    created := strVal(s.get("created-at"))
+    fields := Json {
+        name: strVal(s.get("name")),
+        region: zone,
+        state: strVal(s.get("state")),
+        sizeGb: numVal(s.get("size")),
+        sourceRef: inst != "" ? zone + "/" + inst : "",
+        createdAt: created
+    }
+    return makeInstance(accountId, "snapshot", zone + "/" + id, strVal(s.get("name")), fields, Json {}, "", created)
+}
+
+export func listSnapshots(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/snapshot")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for s in res.get("body").rows("snapshots") {
+            out.push(mapSnapshot(s, zone, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapTemplate(t: Json, zone: string, accountId: string) Json {
+    id := strVal(t.get("id"))
+    rawSize := numVal(t.get("size"))
+    gb := round(rawSize / 1073741824)
+    sizeGb := gb != 0 ? gb : rawSize
+    fields := Json {
+        name: strVal(t.get("name")),
+        region: zone,
+        description: strVal(t.get("description")),
+        family: strVal(t.get("family")),
+        defaultUser: strVal(t.get("default-user")),
+        sizeGb,
+        bootMode: strVal(t.get("boot-mode")),
+        created: strVal(t.get("created-at"))
+    }
+    return makeInstance(accountId, "template", zone + "/" + id, strVal(t.get("name")), fields, Json { templateId: id }, "", "")
+}
+
+export func listTemplates(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/template?visibility=private")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for t in res.get("body").rows("templates") {
+            out.push(mapTemplate(t, zone, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Networking --------------------------------------------------------------
+
+export func mapPrivateNetwork(n: Json, zone: string, accountId: string) Json {
+    id := strVal(n.get("id"))
+    start := strVal(n.get("start-ip"))
+    addrRange := start != "" ? start + " - " + strVal(n.get("end-ip")) + " / " + strVal(n.get("netmask")) : ""
+    fields := Json {
+        name: strVal(n.get("name")),
+        region: zone,
+        description: strVal(n.get("description")),
+        managed: start != "",
+        "range": addrRange,
+        leaseCount: n.rows("leases").length,
+        labels: labelsText(n.get("labels"))
+    }
+    return makeInstance(accountId, "private-network", zone + "/" + id, strVal(n.get("name")), fields, Json { networkId: id }, "", "")
+}
+
+export func listPrivateNetworks(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/private-network")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for n in res.get("body").rows("private-networks") {
+            out.push(mapPrivateNetwork(n, zone, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func openToWorld(rules: Json[]) string {
+    var open: string[] = []
+    for r in rules {
+        if strVal(r.get("flow-direction")) != "ingress" { continue }
+        net := strVal(r.get("network"))
+        if net != "0.0.0.0/0" && net != "::/0" { continue }
+        proto := strVal(r.get("protocol"))
+        if proto == "icmp" || proto == "icmpv6" { continue }
+        start := strVal(r.get("start-port"))
+        end := strVal(r.get("end-port"))
+        ports := start != "" ? (end != "" && end != start ? start + "-" + end : start) : "all"
+        if proto == "tcp" && (ports == "80" || ports == "443") { continue }
+        entry := proto + "/" + ports
+        if !includes(open, entry) { open.push(entry) }
+    }
+    return join(sorted(open, (a: string, b: string) => compareText(a, b)), ", ")
+}
+
+export func mapSecurityGroup(g: Json, accountId: string) Json {
+    rules := g.rows("rules")
+    id := strVal(g.get("id"))
+    fields := Json {
+        name: strVal(g.get("name")),
+        description: strVal(g.get("description")),
+        ruleCount: rules.length,
+        externalSources: stringList(g.get("external-sources")),
+        openToWorld: openToWorld(rules)
+    }
+    return makeInstance(accountId, "security-group", id, strVal(g.get("name")), fields, Json { securityGroupId: id }, "", "")
+}
+
+export func listSecurityGroups(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/security-group")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for g in res.get("body").rows("security-groups") {
+        gid := strVal(g.get("id"))
+        fullRes := exoGet(cfg, http, defaultZone(), "/security-group/" + gid)
+        full := fullRes.flag("ok") ? fullRes.get("body") : g
+        out.push(mapSecurityGroup(full, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func healthcheckText(h: Json) string {
+    if h.kind() != "object" { return "" }
+    mode := strVal(h.get("mode"))
+    if mode == "" { return "" }
+    uri := strVal(h.get("uri"))
+    return toUpper(mode) + ":" + strVal(h.get("port")) + uri + " every " + strVal(h.get("interval")) + "s"
+}
+
+export func mapElasticIp(e: Json, zone: string, accountId: string, attached: Json) Json {
+    hc := e.get("healthcheck").kind() == "object" ? e.get("healthcheck") : Json {}
+    id := strVal(e.get("id"))
+    ip := strVal(e.get("ip"))
+    var fields = Json {
+        ip,
+        region: zone,
+        description: strVal(e.get("description")),
+        family: strVal(e.get("addressfamily")),
+        managed: strVal(hc.get("mode")) != "",
+        healthcheck: healthcheckText(hc),
+        labels: labelsText(e.get("labels"))
+    }
+    if attached.kind() == "array" {
+        var ids: string[] = []
+        for a in attached.list() { ids.push(a.asText()) }
+        fields = fields.set("instanceIds", jsonValue(join(ids, ", ")))
+    }
+    return makeInstance(accountId, "elastic-ip", zone + "/" + id, ip, fields, Json { ip }, "", "")
+}
+
+export func listElasticIps(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/elastic-ip")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        eips := res.get("body").rows("elastic-ips")
+        if eips.length == 0 { continue }
+
+        instRes := readInstancesInZone(cfg, http, zone)
+        var reads: Json[] = []
+        var allRead = false
+        if instRes.flag("ok") {
+            reads = instRes.rows("reads")
+            allRead = true
+            for r in reads {
+                if !r.flag("hasFull") {
+                    allRead = false
+                    break
+                }
+            }
+        }
+
+        for e in eips {
+            eid := strVal(e.get("id"))
+            var holders: string[] = []
+            for r in reads {
+                if !r.flag("hasFull") { continue }
+                var hasEip = false
+                for x in r.get("full").rows("elastic-ips") {
+                    if strVal(x.get("id")) == eid {
+                        hasEip = true
+                        break
+                    }
+                }
+                if hasEip {
+                    holders.push(strVal(r.get("row").get("id")))
+                }
+            }
+            attached := (holders.length > 0 || allRead) ? jsonValue(holders) : jsonValue(null)
+            out.push(mapElasticIp(e, zone, accountId, attached))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- SKS ---------------------------------------------------------------------
+
+export func mapCluster(c: Json, zone: string, accountId: string) Json {
+    pools := c.rows("nodepools")
+    id := strVal(c.get("id"))
+    created := strVal(c.get("created-at"))
+    var nodeCount = 0
+    for p in pools { nodeCount = nodeCount + numVal(p.get("size")) }
+    fields := Json {
+        name: strVal(c.get("name")),
+        region: zone,
+        description: strVal(c.get("description")),
+        version: strVal(c.get("version")),
+        level: strVal(c.get("level")),
+        state: strVal(c.get("state")),
+        cni: strVal(c.get("cni")),
+        autoUpgrade: c.get("auto-upgrade").kind() == "boolean" && c.flag("auto-upgrade"),
+        addons: stringList(c.get("addons")),
+        endpoint: strVal(c.get("endpoint")),
+        allowedNetworks: stringList(c.get("allowed-networks")),
+        nodepoolCount: pools.length,
+        nodeCount,
+        labels: labelsText(c.get("labels")),
+        created
+    }
+    outputs := Json {
+        apiEndpoint: strVal(c.get("endpoint")),
+        clusterId: id,
+        clusterRef: zone + "/" + id
+    }
+    return makeInstance(accountId, "sks-cluster", zone + "/" + id, strVal(c.get("name")), fields, outputs, "", created)
+}
+
+export func mapNodepool(p: Json, cluster: Json, zone: string, accountId: string, types: Json) Json {
+    clusterId := strVal(cluster.get("id"))
+    instTypeObj := p.get("instance-type").kind() == "object" ? p.get("instance-type") : Json {}
+    typeId := strVal(instTypeObj.get("id"))
+    known := types.kind() == "object" && typeId != "" ? types.get(typeId) : jsonValue(null)
+    typeName := known.kind() == "object" && known.text("name") != "" ? known.text("name") : typeId
+    fields := Json {
+        name: strVal(p.get("name")),
+        description: strVal(p.get("description")),
+        instanceType: typeName,
+        size: numVal(p.get("size")),
+        diskGb: numVal(p.get("disk-size")),
+        state: strVal(p.get("state")),
+        clusterId,
+        region: zone,
+        labels: labelsText(p.get("labels"))
+    }
+    return makeInstance(
+        accountId,
+        "sks-nodepool",
+        zone + "/" + clusterId + "/" + strVal(p.get("id")),
+        strVal(p.get("name")),
+        fields,
+        Json {},
+        accountId + ":sks-cluster:" + zone + "/" + clusterId,
+        ""
+    )
+}
+
+func fetchAllClusters(cfg: Json, http: HttpHostServices) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var rows: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/sks-cluster")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for c in res.get("body").rows("sks-clusters") {
+            rows.push(Json { zone, item: c })
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func listClusters(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    cRes := fetchAllClusters(cfg, http)
+    if !cRes.flag("ok") { return cRes }
+    var out: Json[] = []
+    for row in cRes.rows("rows") {
+        out.push(mapCluster(row.get("item"), row.text("zone"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listNodepools(cfg: Json, http: HttpHostServices, accountId: string, types: Json) Json {
+    cRes := fetchAllClusters(cfg, http)
+    if !cRes.flag("ok") { return cRes }
+    var out: Json[] = []
+    for row in cRes.rows("rows") {
+        c := row.get("item")
+        zone := row.text("zone")
+        for p in c.rows("nodepools") {
+            out.push(mapNodepool(p, c, zone, accountId, types))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- NLB and instance pools --------------------------------------------------
+
+export func mapNlb(lb: Json, zone: string, accountId: string) Json {
+    id := strVal(lb.get("id"))
+    created := strVal(lb.get("created-at"))
+    fields := Json {
+        name: strVal(lb.get("name")),
+        region: zone,
+        description: strVal(lb.get("description")),
+        ip: strVal(lb.get("ip")),
+        state: strVal(lb.get("state")),
+        serviceCount: lb.rows("services").length,
+        labels: labelsText(lb.get("labels")),
+        created
+    }
+    return makeInstance(accountId, "nlb", zone + "/" + id, strVal(lb.get("name")), fields, Json { ipv4: strVal(lb.get("ip")) }, "", created)
+}
+
+export func listNlbs(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/load-balancer")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for lb in res.get("body").rows("load-balancers") {
+            out.push(mapNlb(lb, zone, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapInstancePool(p: Json, zone: string, accountId: string, types: Json) Json {
+    id := strVal(p.get("id"))
+    mgr := p.get("manager").kind() == "object" ? p.get("manager") : Json {}
+    instTypeObj := p.get("instance-type").kind() == "object" ? p.get("instance-type") : Json {}
+    typeId := strVal(instTypeObj.get("id"))
+    known := types.kind() == "object" && typeId != "" ? types.get(typeId) : jsonValue(null)
+    typeName := known.kind() == "object" && known.text("name") != "" ? known.text("name") : typeId
+    fields := Json {
+        name: strVal(p.get("name")),
+        region: zone,
+        description: strVal(p.get("description")),
+        size: numVal(p.get("size")),
+        instanceType: typeName,
+        state: strVal(p.get("state")),
+        managedBy: strVal(mgr.get("type")),
+        labels: labelsText(p.get("labels"))
+    }
+    return makeInstance(accountId, "instance-pool", zone + "/" + id, strVal(p.get("name")), fields, Json { poolId: id }, "", "")
+}
+
+export func listInstancePools(cfg: Json, http: HttpHostServices, accountId: string, types: Json) Json {
+    zRes := liveZones(cfg, http)
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    for zItem in zRes.rows("zones") {
+        zone := zItem.asText()
+        res := exoGet(cfg, http, zone, "/instance-pool")
+        if !res.flag("ok") {
+            if meansNothingThere(res.num("status")) { continue }
+            return res
+        }
+        for p in res.get("body").rows("instance-pools") {
+            out.push(mapInstancePool(p, zone, accountId, types))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- DBaaS -------------------------------------------------------------------
+
+export func mapDbaas(s: Json, accountId: string) Json {
+    rawZone := strVal(s.get("zone"))
+    zone := rawZone != "" ? rawZone : defaultZone()
+    maint := s.get("maintenance").kind() == "object" ? s.get("maintenance") : Json {}
+    name := strVal(s.get("name"))
+    created := strVal(s.get("created-at"))
+    fields := Json {
+        name,
+        "type": strVal(s.get("type")),
+        region: zone,
+        plan: strVal(s.get("plan")),
+        state: strVal(s.get("state")),
+        version: strVal(s.get("version")),
+        nodeCount: numVal(s.get("node-count")),
+        nodeCpus: numVal(s.get("node-cpu-count")),
+        nodeMemoryMb: round(numVal(s.get("node-memory")) / 1048576),
+        diskGb: round(numVal(s.get("disk-size")) / 1073741824),
+        ipFilter: stringList(s.get("ip-filter")),
+        terminationProtection: s.get("termination-protection").kind() == "boolean" && s.flag("termination-protection"),
+        maintenanceDow: strVal(maint.get("dow")),
+        maintenanceTime: strVal(maint.get("time")),
+        backupCount: s.rows("backups").length,
+        created
+    }
+    return makeInstance(accountId, "dbaas", zone + "/" + name, name, fields, Json {}, "", created)
+}
+
+export func listDbaas(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/dbaas-service")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.get("body").rows("dbaas-services") {
+        rawZone := strVal(s.get("zone"))
+        zone := rawZone != "" ? rawZone : defaultZone()
+        fullRes := exoGet(cfg, http, zone, "/dbaas-" + dbaasPath(strVal(s.get("type"))) + "/" + strVal(s.get("name")))
+        merged := fullRes.flag("ok") ? s.merge(fullRes.get("body")) : s
+        out.push(mapDbaas(merged, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapDbaasUser(u: Json, svc: Json, accountId: string) Json {
+    rawZone := strVal(svc.get("zone"))
+    zone := rawZone != "" ? rawZone : defaultZone()
+    svcName := strVal(svc.get("name"))
+    username := strVal(u.get("username"))
+    fields := Json {
+        username,
+        "type": strVal(u.get("type")),
+        service: svcName
+    }
+    return makeInstance(
+        accountId,
+        "dbaas-user",
+        zone + "/" + svcName + "/" + username,
+        username,
+        fields,
+        Json {},
+        accountId + ":dbaas:" + zone + "/" + svcName,
+        ""
+    )
+}
+
+export func mapDbaasDatabase(db: string, svc: Json, accountId: string) Json {
+    rawZone := strVal(svc.get("zone"))
+    zone := rawZone != "" ? rawZone : defaultZone()
+    svcName := strVal(svc.get("name"))
+    fields := Json { name: db, service: svcName }
+    return makeInstance(
+        accountId,
+        "dbaas-database",
+        zone + "/" + svcName + "/" + db,
+        db,
+        fields,
+        Json {},
+        accountId + ":dbaas:" + zone + "/" + svcName,
+        ""
+    )
+}
+
+func dbaasDetails(cfg: Json, http: HttpHostServices, allowedTypes: string[]) Json {
+    res := exoGet(cfg, http, defaultZone(), "/dbaas-service")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.get("body").rows("dbaas-services") {
+        dbType := strVal(s.get("type"))
+        if !includes(allowedTypes, dbType) { continue }
+        rawZone := strVal(s.get("zone"))
+        zone := rawZone != "" ? rawZone : defaultZone()
+        fullRes := exoGet(cfg, http, zone, "/dbaas-" + dbaasPath(dbType) + "/" + strVal(s.get("name")))
+        if !fullRes.flag("ok") {
+            if meansNothingThere(fullRes.num("status")) {
+                out.push(s)
+                continue
+            }
+            return fullRes
+        }
+        out.push(s.merge(fullRes.get("body")))
+    }
+    return Json { ok: true, services: out }
+}
+
+export func listDbaasUsers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dRes := dbaasDetails(cfg, http, ["pg", "mysql", "valkey", "kafka", "opensearch"])
+    if !dRes.flag("ok") { return dRes }
+    var out: Json[] = []
+    for s in dRes.rows("services") {
+        for u in s.rows("users") {
+            out.push(mapDbaasUser(u, s, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDbaasDatabases(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dRes := dbaasDetails(cfg, http, ["pg", "mysql"])
+    if !dRes.flag("ok") { return dRes }
+    var out: Json[] = []
+    for s in dRes.rows("services") {
+        for db in s.rows("databases") {
+            out.push(mapDbaasDatabase(strVal(db), s, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- DNS ---------------------------------------------------------------------
+
+export func mapDomain(d: Json, accountId: string, hasCount: bool, recordCount: number) Json {
+    var fields = Json {
+        name: strVal(d.get("unicode-name")),
+        created: strVal(d.get("created-at"))
+    }
+    if hasCount {
+        fields = fields.set("recordCount", jsonValue(recordCount))
+    }
+    return makeInstance(accountId, "dns-domain", strVal(d.get("id")), strVal(d.get("unicode-name")), fields, Json {}, "", "")
+}
+
+export func mapRecord(r: Json, domain: Json, accountId: string) Json {
+    domainId := strVal(domain.get("id"))
+    rName := strVal(r.get("name"))
+    rType := strVal(r.get("type"))
+    disp := (rName != "" ? rName : "@") + " " + rType
+    fields := Json {
+        "type": rType,
+        name: rName,
+        content: strVal(r.get("content")),
+        ttl: numVal(r.get("ttl")),
+        priority: numVal(r.get("priority")),
+        domainName: strVal(domain.get("unicode-name"))
+    }
+    return makeInstance(
+        accountId,
+        "dns-record",
+        domainId + "/" + strVal(r.get("id")),
+        disp,
+        fields,
+        Json {},
+        accountId + ":dns-domain:" + domainId,
+        ""
+    )
+}
+
+func fetchDomainRecords(cfg: Json, http: HttpHostServices, domainId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/dns-domain/" + domainId + "/record")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.get("body").rows("dns-domain-records") {
+        if r.get("system-record").kind() == "boolean" && r.flag("system-record") { continue }
+        out.push(r)
+    }
+    return Json { ok: true, records: out }
+}
+
+export func listDomains(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/dns-domain")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.get("body").rows("dns-domains") {
+        rRes := fetchDomainRecords(cfg, http, strVal(d.get("id")))
+        if rRes.flag("ok") {
+            out.push(mapDomain(d, accountId, true, rRes.rows("records").length))
+        } else {
+            out.push(mapDomain(d, accountId, false, 0))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listRecords(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/dns-domain")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.get("body").rows("dns-domains") {
+        rRes := fetchDomainRecords(cfg, http, strVal(d.get("id")))
+        if !rRes.flag("ok") {
+            if meansNothingThere(rRes.num("status")) { continue }
+            return rRes
+        }
+        for r in rRes.rows("records") {
+            out.push(mapRecord(r, d, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Object storage, keys, groups, organization ------------------------------
+
+export func mapBucket(b: Json, accountId: string) Json {
+    rawZone := strVal(b.get("zone-name"))
+    zone := rawZone != "" ? rawZone : defaultZone()
+    name := strVal(b.get("name"))
+    ep := sosEndpoint(zone)
+    created := strVal(b.get("created-at"))
+    fields := Json {
+        name,
+        region: zone,
+        sizeGb: round((numVal(b.get("size")) / 1000000000) * 100) / 100,
+        endpoint: ep,
+        created
+    }
+    return makeInstance(
+        accountId,
+        "bucket",
+        zone + "/" + name,
+        name,
+        fields,
+        Json { url: ep + "/" + name, endpoint: ep },
+        "",
+        created
+    )
+}
+
+export func listBuckets(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/sos-buckets-usage")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for b in res.get("body").rows("sos-buckets-usage") {
+        out.push(mapBucket(b, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSshKeys(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/ssh-key")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for k in res.get("body").rows("ssh-keys") {
+        kName := strVal(k.get("name"))
+        out.push(makeInstance(accountId, "ssh-key", kName, kName, Json {
+            name: kName,
+            fingerprint: strVal(k.get("fingerprint"))
+        }, Json {}, "", ""))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listAntiAffinityGroups(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/anti-affinity-group")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for g in res.get("body").rows("anti-affinity-groups") {
+        gid := strVal(g.get("id"))
+        out.push(makeInstance(accountId, "anti-affinity-group", gid, strVal(g.get("name")), Json {
+            name: strVal(g.get("name")),
+            description: strVal(g.get("description")),
+            instanceCount: g.rows("instances").length
+        }, Json { groupId: gid }, "", ""))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func liveBalance(answer: Json) Json {
+    if answer.kind() != "object" { return Json {} }
+    if answer.get("balance").exists() || answer.get("currency").exists() {
+        return answer
+    }
+    wrapped := answer.get("live-balance")
+    return wrapped.kind() == "object" ? wrapped : Json {}
+}
+
+export func listOrganization(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    orgRes := exoGet(cfg, http, defaultZone(), "/organization")
+    org := orgRes.flag("ok") ? orgRes.get("body") : Json {}
+    balRes := exoGet(cfg, http, defaultZone(), "/live-balance")
+    bal := balRes.flag("ok") ? balRes.get("body") : Json {}
+    lb := liveBalance(bal)
+
+    curr := strVal(lb.get("currency")) != "" ? strVal(lb.get("currency")) : strVal(org.get("currency"))
+    var fields = Json {
+        name: strVal(org.get("name")),
+        currency: curr
+    }
+    if lb.get("balance").exists() && lb.get("balance").kind() != "null" {
+        fields = fields.set("balance", jsonValue(numVal(lb.get("balance"))))
+    }
+    orgName := strVal(org.get("name"))
+    return Json {
+        ok: true,
+        items: [
+            makeInstance(
+                accountId,
+                "organization",
+                "organization",
+                orgName != "" ? orgName : "Exoscale organization",
+                fields,
+                Json {},
+                "",
+                ""
+            )
+        ]
+    }
+}

@@ -1,0 +1,300 @@
+import { jsonValue, readJson } from "std/json"
+import { round, abs, min } from "std/math"
+import { now, utcMillis, isoFromMillis, isoMillis } from "std/time"
+import { split, join, trim, toLower, toUpper, substring, len, contains } from "std/str"
+import { findMatches } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { billingReport, billingSummary } from "./api"
+import {
+    grpcCancelled,
+    grpcUnknown,
+    grpcDeadlineExceeded,
+    grpcPermissionDenied,
+    grpcResourceExhausted,
+    grpcFailedPrecondition,
+    grpcUnimplemented,
+    grpcInternal,
+    grpcUnavailable,
+    grpcUnauthenticated
+} from "./grpc"
+
+func dayMs() number { return 86400000 }
+
+export func objectKind(objectId: string) string {
+    parts := split(objectId, "-")
+    prefix := parts.length > 0 ? parts[0] : ""
+    if prefix == "ap" { return "App" }
+    if prefix == "sb" { return "Sandbox" }
+    if prefix == "vo" { return "Volume" }
+    if prefix == "fu" { return "Function" }
+    if prefix == "nb" { return "Notebook" }
+    if prefix == "ta" { return "Container" }
+    if prefix == "im" { return "Image" }
+    if prefix == "sv" { return "Shared volume" }
+    return "Other"
+}
+
+func isoDate(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func dayStartMs(isoDay: string) number {
+    return isoMillis(isoDay + "T00:00:00Z")
+}
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+func isPlanRefusal(res: Json) bool {
+    if !res.flag("hasCode") { return false }
+    code := res.num("code")
+    return code == grpcPermissionDenied() ||
+        code == grpcFailedPrecondition() ||
+        code == grpcUnimplemented()
+}
+
+func isPassingFailure(res: Json) bool {
+    if !res.flag("hasCode") { return true }
+    code := res.num("code")
+    return code == grpcCancelled() ||
+        code == grpcUnknown() ||
+        code == grpcDeadlineExceeded() ||
+        code == grpcResourceExhausted() ||
+        code == grpcInternal() ||
+        code == grpcUnavailable()
+}
+
+func planErrorMessage(detail: string) string {
+    return "Modal did not return a billing report for this workspace (" + detail + "). Modal offers its billing report API on the Team and Enterprise plans; on the Starter plan, spend is visible only in the Modal dashboard."
+}
+
+func canonicalTagKey(tags: Json) string {
+    if tags.kind() != "object" { return "[]" }
+    orderedKeys := sorted(tags.keys(), (a: string, b: string) => compareText(a, b))
+    var pairs: Json[] = []
+    for k in orderedKeys {
+        pairs.push(jsonValue([k, tags.text(k)]))
+    }
+    return jsonValue(pairs).encode()
+}
+
+export func reportToRows(items: Json[]) Json[] {
+    merged := dict<Json>()
+    var order: string[] = []
+
+    for item in items {
+        intervalStart := item.num("intervalStartMs")
+        if intervalStart == 0 { continue }
+        date := isoDate(intervalStart)
+        var tags = item.get("tags").kind() == "object" ? item.get("tags") : Json {}
+        env := item.text("environment")
+        if env != "" { tags = tags.set("environment", jsonValue(env)) }
+        objId := item.text("objectId")
+        desc := item.text("description")
+        tags = tags.set("object", jsonValue(desc != "" ? desc : objId))
+        tags = tags.set("objectType", jsonValue(objectKind(objId)))
+
+        tagKey := canonicalTagKey(tags)
+        byRes := item.get("costByResource")
+        var splitSum = 0
+        if byRes.kind() == "object" {
+            for resKey in byRes.keys() {
+                amt := byRes.num(resKey)
+                if amt == 0 { continue }
+                splitSum = splitSum + amt
+                svc := trim(resKey) != "" ? trim(resKey) : "Other"
+                rowKey := date + "|" + svc + "|" + objId + "|" + tagKey
+                if merged.has(rowKey) {
+                    ex := merged.getOr(rowKey, Json {})
+                    merged.put(rowKey, ex.set("amount", jsonValue(round6(ex.num("amount") + amt))))
+                } else {
+                    var row = Json {
+                        date,
+                        service: svc,
+                        tags,
+                        currency: "USD",
+                        amount: round6(amt)
+                    }
+                    if objId != "" { row = row.set("resourceId", jsonValue(objId)) }
+                    merged.put(rowKey, row)
+                    order.push(rowKey)
+                }
+            }
+        }
+        remainder := round6(item.num("cost") - splitSum)
+        if abs(remainder) >= 0.000001 {
+            svc := "Other"
+            rowKey := date + "|" + svc + "|" + objId + "|" + tagKey
+            if merged.has(rowKey) {
+                ex := merged.getOr(rowKey, Json {})
+                merged.put(rowKey, ex.set("amount", jsonValue(round6(ex.num("amount") + remainder))))
+            } else {
+                var row = Json {
+                    date,
+                    service: svc,
+                    tags,
+                    currency: "USD",
+                    amount: round6(remainder)
+                }
+                if objId != "" { row = row.set("resourceId", jsonValue(objId)) }
+                merged.put(rowKey, row)
+                order.push(rowKey)
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for k in order {
+        out.push(merged.getOr(k, Json {}))
+    }
+    return out
+}
+
+export func titleCase(key: string) string {
+    words := findMatches("[A-Za-z0-9]+", "", key).list()
+    var parts: string[] = []
+    for w in words {
+        items := w.list()
+        if items.length == 0 { continue }
+        word := items[0].asText()
+        if word == "" { continue }
+        parts.push(toUpper(substring(word, 0, 1)) + substring(word, 1, len(word)))
+    }
+    return join(parts, " ")
+}
+
+func chargeTypeFor(key: string, amount: number) string {
+    k := toLower(key)
+    if contains(k, "credit") { return "credit" }
+    if contains(k, "reservation") {
+        return amount < 0 ? "commitment_discount" : "commitment_fee"
+    }
+    return "adjustment"
+}
+
+export func adjustmentRows(summary: Json, cycleDate: string) Json[] {
+    if summary.get("billed").kind() != "number" { return [] }
+    diff := round6(summary.num("billed") - summary.num("metered"))
+    adjObj := summary.get("adjustments")
+    var keys: string[] = []
+    var total = 0
+    if adjObj.kind() == "object" {
+        for k in adjObj.keys() {
+            v := adjObj.num(k)
+            if v != 0 {
+                keys.push(k)
+                total = total + v
+            }
+        }
+    }
+    total = round6(total)
+    var sign = 0
+    if keys.length > 0 && abs(total - diff) <= 0.01 {
+        sign = 1
+    } else if keys.length > 0 && abs(-total - diff) <= 0.01 {
+        sign = -1
+    }
+    if sign != 0 {
+        var out: Json[] = []
+        for k in keys {
+            amount := round6(sign * adjObj.num(k))
+            out.push(Json {
+                date: cycleDate,
+                service: titleCase(k),
+                tags: Json { adjustment: k },
+                currency: "USD",
+                amount,
+                chargeType: chargeTypeFor(k, amount)
+            })
+        }
+        return out
+    }
+    if abs(diff) < 0.01 { return [] }
+    return [Json {
+        date: cycleDate,
+        service: "Adjustments",
+        tags: Json { adjustment: "unattributed" },
+        currency: "USD",
+        amount: diff,
+        chargeType: diff < 0 ? "credit" : "adjustment"
+    }]
+}
+
+func parseIntPart(raw: string) number {
+    // Strip leading zeros so readJson parses decimal
+    var i = 0
+    n := len(raw)
+    for i < n - 1 && substring(raw, i, i + 1) == "0" {
+        i = i + 1
+    }
+    parsed := readJson(substring(raw, i, n))
+    return parsed.kind() == "number" ? parsed.asNum() : 0
+}
+
+export func cycleStartsIn(costRange: Json, nowMs: number) string[] {
+    var out: string[] = []
+    fromStr := costRange.text("fromDate")
+    toStr := costRange.text("toDate")
+    parts := split(fromStr, "-")
+    if parts.length < 3 { return out }
+    var y = parseIntPart(parts[0])
+    var m = parseIntPart(parts[1])
+    d := parseIntPart(parts[2])
+    if d != 1 {
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    toLimit := min(dayStartMs(toStr), nowMs)
+    for true {
+        ms := utcMillis(y, m, 1)
+        if ms > toLimit { break }
+        out.push(isoDate(ms))
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    return out
+}
+
+export func fetchModalCostData(ctx: Json, httpService: HttpHostServices, costRange: Json) Json {
+    startMs := dayStartMs(costRange.text("fromDate"))
+    endMs := dayStartMs(costRange.text("toDate")) + dayMs()
+    repRes := billingReport(ctx, httpService, Json {
+        startMs,
+        endMs,
+        resolution: "d",
+        allTags: true
+    })
+    if !repRes.flag("ok") {
+        if isPlanRefusal(repRes) {
+            return Json {
+                ok: false,
+                isCostSetupError: true,
+                error: planErrorMessage(repRes.text("error"))
+            }
+        }
+        return repRes
+    }
+    var rows = reportToRows(repRes.rows("value"))
+    for cycle in cycleStartsIn(costRange, now()) {
+        sumRes := billingSummary(ctx, httpService, dayStartMs(cycle))
+        if sumRes.flag("ok") {
+            for adjRow in adjustmentRows(sumRes.get("value"), cycle) {
+                rows.push(adjRow)
+            }
+        } else {
+            isUnauth := sumRes.flag("hasCode") && sumRes.num("code") == grpcUnauthenticated()
+            if isUnauth || isPassingFailure(sumRes) {
+                return sumRes
+            }
+        }
+    }
+    return Json { ok: true, value: rows }
+}

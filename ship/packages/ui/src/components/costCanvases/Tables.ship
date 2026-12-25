@@ -1,0 +1,139 @@
+import { jsonStrings, jsonField, jsonSubArray } from "std/json"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { BudgetCard } from "../dashboard/BudgetCard"
+
+export func blockStyle() string {
+    return "rounded-2xl border border-border bg-surface-raised shadow-card p-4"
+}
+
+func SpendLine(label: string, columns: string[], total: string, header: bool) {
+    return (
+        <div class={"flex items-center py-1 text-xs tabular-nums " + (header ? "text-on-surface-faint" : "border-t border-border text-on-surface-secondary")}>
+            <span class="flex-1 min-w-[91px] pr-3 truncate" title={label}>{label}</span>
+            {columns.map((value) => (<span class="flex-1 min-w-[56px] px-2 text-right whitespace-nowrap">{value}</span>))}
+            <span class={"flex-1 min-w-[61px] pl-2 text-right whitespace-nowrap " + (header ? "" : "font-medium text-on-surface")}>{total}</span>
+        </div>
+    )
+}
+
+export func CanvasTable(item: string) {
+    rows := jsonSubArray(item,"rows")
+    columns := jsonStrings(jsonField(item,"columns"))
+    return (
+        <div class={blockStyle() + " flex flex-col overflow-x-auto"}>
+            <div class="flex items-baseline justify-between gap-3 mb-2">
+                <span class="text-sm font-medium text-on-surface">{jsonField(item,"title")}</span>
+                <span class="text-[11px] text-on-surface-faint">{jsonField(item,"range")}</span>
+            </div>
+            {rows.length == 0 ? (<span class="text-sm text-on-surface-faint">No spend in this window.</span>) : (
+                <div class="flex flex-col shrink-0" pixelMinWidth={152 + columns.length * 56}>
+                    <SpendLine header={true} label={jsonField(item,"label")} columns={columns} total="Total" />
+                    {rows.map((row) => (
+                        <SpendLine header={false} label={jsonField(row,"label")} columns={jsonStrings(jsonField(row,"values"))} total={jsonField(row,"total")} />
+                    ))}
+                </div>
+            )}
+            {jsonField(item,"other") != "" ? (<span class="mt-2 text-[11px] text-on-surface-faint">{"Spend in " + jsonField(item,"other") + " is not included in this table."}</span>) : null}
+        </div>
+    )
+}
+
+export func CanvasAnomalies(item: string) {
+    rows := jsonSubArray(item,"anomalies")
+    return (
+        <div class={blockStyle() + " flex flex-col"}>
+            <span class="text-sm font-medium text-on-surface mb-2">{jsonField(item,"title")}</span>
+            {jsonField(item,"withheld") == "true" ? (
+                <span class="text-sm text-on-surface-faint whitespace-normal">{"Anomalies cover all of the organization's spend, so they are hidden from viewers with a limited cost scope."}</span>
+            ) : rows.length == 0 ? (<span class="text-sm text-on-surface-faint">No anomalies in this window.</span>) : (
+                <div class="flex flex-col">
+                    {rows.map((row) => (
+                        <div class="flex items-center gap-2 py-1.5 text-xs">
+                            <span class="text-on-surface-secondary truncate flex-1">{jsonField(row,"label")}</span>
+                            <span class="tabular-nums text-on-surface">{jsonField(row,"value")}</span>
+                            {jsonField(row,"baseline") == "" ? (<span class="text-warning">New source</span>) : (
+                                <span class="text-on-surface-faint">{"usually " + jsonField(row,"baseline")}</span>
+                            )}
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+func CanvasBudget(trackers: Json, onFile: (finding: Json) => void, row: string) {
+    card := DashboardCardItem { id: jsonField(row,"id"), kind: "canvas_budget", title: jsonField(row,"name"), subtitle: "", detail: row, accountId: "",
+        resourceId: "", gridX: 0, gridW: 1, gridH: 1, config: "", pluginId: "", graphId: "" }
+    return (
+        <div class="flex flex-col shrink-0"><BudgetCard trackers={trackers} onFile={onFile} card={card} onEdit={() => {}} onRemove={() => {}} /></div>
+    )
+}
+
+export func CanvasBudgets(trackers: Json, onFile: (finding: Json) => void, item: string) {
+    rows := jsonSubArray(item,"budgets")
+    return (
+        <div class="flex flex-col gap-2">
+            <span class="text-sm font-medium text-on-surface px-1">{jsonField(item,"title")}</span>
+            {rows.length == 0 ? (
+                <span class={blockStyle() + " text-sm text-on-surface-faint"}>No budgets to show.</span>
+            ) : (
+                <div class="flex flex-col gap-3">{rows.map((row) => (<CanvasBudget trackers={trackers} onFile={onFile} row={row} />))}</div>
+            )}
+            {jsonField(item,"missing") != "0" ? (<span class="text-[11px] text-on-surface-faint px-1">{jsonField(item,"missing") + " budget(s) on this canvas were deleted or are not visible to you."}</span>) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, controlClick } from "std/testing"
+    import { readJson } from "std/json"
+    import { contains } from "std/str"
+    import { budgetList } from "@infrawrench/ship-ui-core/costs"
+    import { BudgetRow } from "../dashboard/BudgetCard"
+
+    [test]
+    func budget_cards_open_same_draft_across_overview_dashboard_and_canvas_and_retain_filed_badges() {
+        alert := Json {
+            id: "event/1",
+            thresholdType: "forecast",
+            thresholdPercent: 90,
+            triggeredAt: "2026-12-12T23:59:00Z",
+        }
+        row := readJson(
+            "{\"id\":\"b-api\",\"name\":\"Application services\",\"amountCents\":100000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"month\":\"2026-12\",\"actualCents\":84200,\"forecastCents\":92400,\"placements\":[],\"measure\":\"cost\",\"periodStart\":\"2026-12-01\",\"periodEnd\":\"2026-12-31\",\"periodLimit\":100000,\"rolledUp\":false,\"childCount\":0,\"hierarchyWarnings\":[]}",
+        ).set("currentMonthEvents", [alert])
+        card := budgetList(Json { items: [row] }.get("items").encode()).cards[0]
+        trackers := Json { jira: Json { available: true } }
+
+        var opened: Json[] = []
+        onFile := (value: Json) => { opened.push(value) }
+        cardView := BudgetCard(card, trackers, onFile, () => {}, () => {})
+        rowView := BudgetRow(card, trackers, onFile, () => {}, (id: string) => {})
+        canvasView := CanvasBudgets(trackers, onFile, Json { budgets: [row], missing: 0 }.encode())
+
+        assertContains(renderHtml(cardView), "Forecast 90% on")
+        controlClick(cardView, "File in Jira")
+        assertContains(renderHtml(rowView), "Forecast 90% on")
+        controlClick(rowView, "File in Jira")
+        assertContains(renderHtml(canvasView), "Forecast 90% on")
+        controlClick(canvasView, "File in Jira")
+
+        assertEq(opened.length, 3)
+        assertEq(opened[0].text("sourceKind"), "budget_alert")
+        assertEq(opened[0].text("sourceId"), "event/1")
+        assert(opened[1].equivalent(opened[0]))
+        assert(opened[2].equivalent(opened[0]))
+
+        filed := Json {
+            jira: Json {
+                available: true,
+                links: Json { "budget_alert:event/1": Json { active: true, label: "DEMO-11" } },
+            },
+        }
+        linked := renderHtml(BudgetCard(card, filed, onFile, () => {}, () => {}))
+        assertContains(linked, "DEMO-11")
+        assert(!contains(linked, "File in Jira"))
+    }
+}

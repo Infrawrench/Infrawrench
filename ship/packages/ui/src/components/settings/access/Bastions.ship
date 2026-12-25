@@ -1,0 +1,93 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { SettingsHost, readSettings } from "../operations"
+import { dateLabel, textOr } from "../../records"
+import { primary } from "../styles"
+import { Feedback } from "../trackers/Common"
+import { bastionStatus } from "./bastionData"
+
+func BastionTable(rows: Json[], write: bool, revoke: (row: Json) => void) {
+    return (
+        <div role="table" ariaLabel="Bastions" class="border border-border rounded-xl overflow-x-auto flex flex-col">
+            <div role="row" class="flex items-center min-w-[780px] text-xs font-medium text-on-surface-muted border-b border-border">
+                <span class="flex-1 px-4 py-2">Name</span>
+                <span class="w-36 px-4 py-2">Status</span>
+                <span class="w-24 px-4 py-2">Accounts</span>
+                <span class="w-24 px-4 py-2">Agent</span>
+                <span class="w-36 px-4 py-2">Last seen</span>
+                <span class="w-32 px-4 py-2">Token</span>
+                {write ? <span class="w-20 px-4 py-2 text-right">Actions</span> : null}
+            </div>
+            {rows.map((row) => (
+                <div role="row" class="flex items-center min-w-[780px] text-xs text-on-surface-tertiary border-b border-border/50 hover:bg-surface-raised/50">
+                    <span class="flex-1 min-w-0 px-4 py-2 text-sm text-on-surface-secondary whitespace-normal break-words">{row.text("name")}</span>
+                    <div class="w-36 px-4 py-2 flex items-center gap-1.5">
+                        {bastionStatus(row) == "Offline" ? (
+                            <span title="The bastion agent hasn't checked in recently." class="size-2 rounded-full bg-red-500 shrink-0" />
+                        ) : null}
+                        <span class={row.flag("connected") ? "text-on-surface-secondary" : "text-on-surface-tertiary whitespace-normal"}>{bastionStatus(row)}</span>
+                    </div>
+                    <span class="w-24 px-4 py-2">{row.text("accountCount")}</span>
+                    <span class="w-24 px-4 py-2 font-mono whitespace-normal break-words">{textOr(row.text("agentVersion"),"—")}</span>
+                    <span class="w-36 px-4 py-2 text-on-surface-muted whitespace-normal">{textOr(dateLabel(row.text("lastSeenAt"),"instant"),"never")}</span>
+                    <span class="w-32 px-4 py-2 font-mono">{row.text("tokenPrefix") + "…"}</span>
+                    {write ? (
+                        <div class="w-20 px-4 py-2 flex justify-end">
+                            <button class="text-xs text-danger hover:text-danger-strong" disabled={row.text("id") == ""} onClick={() => { revoke(row) }}>Revoke</button>
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func BastionsSettingsSection(host: SettingsHost, edit: (request: Json) => void) {
+    read := hasOrgPermission(host.grants,"bastions:read")
+    write := hasOrgPermission(host.grants,"bastions:write")
+    var scope = ""
+    var data = Json {}
+    var loading = false
+    var version = 0
+    var requested = -1
+    var failure = ""
+    context := host.scope
+    if scope != context {
+        scope = context
+        data = Json {}
+        version = version + 1
+        failure = ""
+    }
+    if read && requested != version {
+        requested = version
+        ticket := version
+        loading = true
+        spawn (() => {
+            response := readSettings(host,"/bastions")
+            if ticket != version { return }
+            loading = false
+            if response.kind() != "array" { failure = textOr(response.text("error"),"Could not load bastions."); return }
+            data = response
+            failure = ""
+        })()
+    }
+    return (
+        <div class="flex flex-col shrink-0" intervalMs={read ? 10000 : 0}
+            onTick={() => { if read && !loading { version = version + 1 } }}>
+            <div class="flex items-center justify-between gap-4 mb-6">
+                <div class="flex flex-1 min-w-0 flex-col">
+                    <h1 class="text-xl font-semibold">Bastions</h1>
+                    <p class="text-sm text-on-surface-muted mt-1 whitespace-normal">Outbound proxy agents you run on your own infrastructure. Bind an account to a bastion to make its cloud-API traffic exit from your IP, for source-IP allowlists or private networks.</p>
+                </div>
+                {read && write ? <button class={primary() + " shrink-0"} onClick={() => { edit(Json { create: true }) }}>New Bastion</button> : null}
+            </div>
+            {failure != "" ? <Feedback problem={failure} notice="" retry={!loading} onRetry={() => { version = version + 1 }} /> : null}
+            {!read ? <p class="text-sm text-on-surface-muted">Viewing bastions needs bastions:read.</p>
+                : data.kind() != "array" ? (loading ? <p class="text-sm text-on-surface-faint">Loading…</p> : null)
+                : data.list().length == 0 ? (
+                    <p class="text-sm text-on-surface-muted whitespace-normal">{write ? "No bastions registered. Click New Bastion to create one and get a docker run command to start the agent." : "No bastions registered."}</p>
+                ) : (
+                    <BastionTable rows={data.list()} write={write} revoke={(row: Json) => { edit(Json { row }) }} />
+                )}
+        </div>
+    )
+}

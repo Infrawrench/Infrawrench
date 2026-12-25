@@ -1,0 +1,46 @@
+import { split, join, trim, startsWith, substring, len, replace } from "std/str"
+import { testPattern } from "std/regex"
+
+func shellQuote(path: string) string {
+    if path == "~" { return "~" }
+    if startsWith(path,"~/") {
+        // Expand only the leading home shortcut.
+        var rest = substring(path,2,len(path))
+        for char in ["\\","\"","$","`"] { rest = replace(rest,char,"\\" + char) }
+        return "~/\"" + rest + "\""
+    }
+    return "'" + replace(path,"'","'\\''") + "'"
+}
+
+export func initialCommand(input: Json) string {
+    command := trim(input.text("command"))
+    cwd := trim(input.text("cwd"))
+    if command == "" || cwd == "" { return command }
+    return "cd " + shellQuote(cwd) + " && " + command
+}
+
+export func printable(text: string) string {
+    short := substring(text,0,512)
+    if !testPattern("[\\x00-\\x1f\\x7f-\\x9f]","",short) { return short }
+    var chars: string[] = []
+    for char in split(short,"") {
+        chars.push(testPattern("[\\x00-\\x1f\\x7f-\\x9f]","",char) ? " " : char)
+    }
+    return join(chars,"")
+}
+
+export func terminalOptions(input: Json) Json {
+    host := input.text("sshHost")
+    user := input.text("sshUsername")
+    target := host == "" ? "" : ", " + (user == "" ? "" : user + "@") + host
+    theme := Json {
+        background: "#0d0d0d", foreground: "#d4d4d4", cursor: "#d4d4d4", cursorAccent: "#0d0d0d", selectionBackground: "#4a4a51",
+        black: "#1e1e1e", red: "#f44747", green: "#4ec9b0", yellow: "#dcdcaa", blue: "#569cd6",
+        magenta: "#c586c0", cyan: "#9cdcfe", white: "#d4d4d4", brightBlack: "#808080", brightRed: "#f44747",
+        brightGreen: "#4ec9b0", brightYellow: "#dcdcaa", brightBlue: "#569cd6", brightMagenta: "#c586c0", brightCyan: "#9cdcfe", brightWhite: "#ffffff"
+    }
+    return Json { label: input.text("label") != "" ? printable(input.text("label")) : "SSH terminal" + printable(target), theme, fontSize: 13, lineHeight: 1.2,
+        fontFamily: "\"JetBrains Mono\", \"Fira Code\", \"Cascadia Code\", Menlo, Monaco, monospace",
+        cursorBlink: true, cursorStyle: "block", allowTransparency: true, convertEol: false,
+        scrollback: input.flag("agent") ? 0 : 10000, screenReaderMode: true }
+}

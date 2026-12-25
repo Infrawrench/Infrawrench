@@ -1,0 +1,79 @@
+import { readJson } from "std/json"
+import { isoMillis } from "std/time"
+import { map, range, chunk } from "std/collections"
+import { min, max } from "std/math"
+import { toUpper, join } from "std/str"
+import { dateLabel, strings } from "./records"
+
+func rows(items: Json[], width: number) Json[] {
+    var out: Json[] = []
+    for tiles in chunk(items,width) {
+        empty := map(range(0,width-tiles.length),(i: number) => "" + i)
+        out.push(Json { tiles, empty })
+    }
+    return out
+}
+
+export func wallboard(raw: string) string {
+    data := readJson(raw)
+    tiles := data.rows("tiles")
+    incidents := map(data.rows("incidents"),(row: Json) => row.set("severity",toUpper(row.text("severity"))))
+    failures := data.rows("failures")
+    var panels = ["overview"]
+    if incidents.length > 0 { panels.push("incidents") }
+    if failures.length > 0 { panels.push("failures") }
+    generatedAt := data.text("generatedAt")
+    return Json {
+        status: data.get("status"), incidents, failures, panels,
+        failed: join(strings(data.rows("failedSources")),", "),
+        wide: rows(tiles,min(4,max(1,tiles.length))), compact: rows(tiles,2),
+        generated: isoMillis(generatedAt), time: dateLabel(generatedAt,"clock"), refresh: 60000, rotate: 20000
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func wallboard_rotation_omits_empty_groups_and_preserves_tile_order_in_compact_rows() {
+        tiles := [
+            Json { id: "health", label: "Probes down", value: "1", detail: "of 18", status: "down" },
+            Json { id: "incidents", label: "Open incidents", value: "2", detail: "1 severe", status: "degraded" },
+            Json { id: "monitors", label: "Query monitors", value: "0", detail: "breaching", status: "ok" },
+            Json { id: "sources", label: "Accounts", value: "12", detail: "in sync", status: "ok" }
+        ]
+        board := Json {
+            status: "down",
+            tiles,
+            incidents: [
+                Json { id: "api", title: "Checkout unavailable", severity: "sev1", startedAt: "2026-12-15T09:35:00Z", status: "open" },
+                Json { id: "site", title: "Delayed settlement", severity: "sev3", startedAt: "2026-12-15T08:10:00Z", status: "mitigated" }
+            ],
+            failures: [
+                Json { id: "edge", label: "Ingress", detail: "HTTP 503", since: "2026-12-15T09:34:00Z" }
+            ],
+            failedSources: ["backups"],
+            generatedAt: "2026-12-15T10:00:00Z"
+        }
+
+        live := readJson(wallboard(board.encode()))
+        assert(live.get("panels").equivalent(jsonValue(["overview", "incidents", "failures"])))
+
+        var flattened: Json[] = []
+        for row in live.rows("compact") {
+            for tile in row.rows("tiles") { flattened.push(tile) }
+        }
+        assertEq(flattened.length, tiles.length)
+        var i = 0
+        for i < tiles.length {
+            assert(flattened[i].equivalent(tiles[i]))
+            i = i + 1
+        }
+
+        var emptyArr: Json[] = []
+        quiet := readJson(wallboard(board.set("incidents", emptyArr).set("failures", emptyArr).encode()))
+        assert(quiet.get("panels").equivalent(jsonValue(["overview"])))
+    }
+}

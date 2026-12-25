@@ -1,0 +1,705 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, toLower, toUpper, startsWith } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { joinSubtitle, fieldNumber } from "@infrawrench/ship-plugin-base"
+import {
+    tDatabase,
+    tRegion,
+    tKeyspace,
+    tCollection,
+    tAccessEntry,
+    tCdc,
+    tPrivateEndpoint,
+    tSnapshot,
+    tPcuGroup,
+    tTenant,
+    tRole,
+    tUser,
+    tToken
+} from "./constants"
+
+export func enrichDatabasesKey() string { return "__databases" }
+export func enrichPcuGroupsKey() string { return "__pcuGroups" }
+export func enrichRolesKey() string { return "__roles" }
+export func portalUrl() string { return "https://astra.datastax.com" }
+
+export func policyActions() string[] {
+    return [
+        "db-all-keyspace-create",
+        "db-all-keyspace-describe",
+        "db-cql",
+        "db-graphql",
+        "db-keyspace-alter",
+        "db-keyspace-authorize",
+        "db-keyspace-create",
+        "db-keyspace-describe",
+        "db-keyspace-drop",
+        "db-keyspace-grant",
+        "db-keyspace-modify",
+        "db-rest",
+        "db-table-alter",
+        "db-table-authorize",
+        "db-table-create",
+        "db-table-describe",
+        "db-table-drop",
+        "db-table-grant",
+        "db-table-modify",
+        "db-table-select",
+        "org-audits-read",
+        "org-billing-read",
+        "org-billing-write",
+        "org-db-addpeering",
+        "org-db-create",
+        "org-db-expand",
+        "org-db-managemigratorproxy",
+        "org-db-passwordreset",
+        "org-db-suspend",
+        "org-db-terminate",
+        "org-db-view",
+        "org-external-auth-read",
+        "org-external-auth-write",
+        "org-notification-write",
+        "org-read",
+        "org-role-delete",
+        "org-role-read",
+        "org-role-write",
+        "org-token-read",
+        "org-token-write",
+        "org-user-read",
+        "org-user-write",
+        "org-write"
+    ]
+}
+
+export func policyOptions() Json[] {
+    var out: Json[] = []
+    for a in policyActions() {
+        cat := startsWith(a, "org-") ? "Organization" : (startsWith(a, "db-table") ? "Tables" : "Databases and keyspaces")
+        out.push(Json { id: a, label: a, category: cat })
+    }
+    return out
+}
+
+func enrichedList(resource: Json, key: string) Json[] {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func fStr(resource: Json, key: string) string {
+    val := resource.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return val.asText()
+}
+
+func fNum(resource: Json, key: string) Json {
+    return fieldNumber(resource.get("fields"), key)
+}
+
+func fBoolOpt(resource: Json, key: string) Json {
+    val := resource.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    if val.kind() == "string" {
+        s := val.asText()
+        if s == "" { return jsonValue(null) }
+        return jsonValue(s == "true")
+    }
+    return jsonValue(false)
+}
+
+export func statusOf(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if includes(["active", "accepted", "created", "running"], s) { return "healthy" }
+    if testPattern("pending|preparing|prepared|initializing|resuming|unparking|resizing|placing|creating", "", s) {
+        return "provisioning"
+    }
+    if testPattern("error|failed|rejected|unknown", "", s) { return "error" }
+    if testPattern("hibernat|park|terminat|suspend|maintenance", "", s) { return "degraded" }
+    return "info"
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for pair in pairs {
+        k := pair.text("k")
+        v := pair.get("v")
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        textVal := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        items.push(Json { key: k, value: textVal })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvItem(k: string, v: Json) Json {
+    return Json { k, v }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, act: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func promptNode(label: string, command: string, opts: Json) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title: label,
+        fields: opts.rows("fields")
+    }
+    blockedReason := opts.text("blockedReason")
+    if blockedReason != "" {
+        act = act
+            .set("description", jsonValue(blockedReason))
+            .set("descriptionVariant", jsonValue("error"))
+            .set("blocked", jsonValue(true))
+    } else if opts.text("description") != "" {
+        act = act.set("description", jsonValue(opts.text("description")))
+    }
+    if opts.text("submitLabel") != "" {
+        act = act.set("submitLabel", jsonValue(opts.text("submitLabel")))
+    }
+    isDanger := opts.flag("danger")
+    if isDanger {
+        act = act.set("danger", jsonValue(true))
+    }
+    return actionNode(label, act, isDanger ? "danger" : "")
+}
+
+func refreshAction() Json {
+    return actionNode("Refresh", Json { "type": "refresh-resource" }, "")
+}
+
+func statusDot(resource: Json) Json {
+    s := fStr(resource, "status")
+    var dot = Json { kind: "status-dot", status: statusOf(s) }
+    if s != "" { dot = dot.set("label", jsonValue(s)) }
+    return dot
+}
+
+func portalAction(resource: Json, path: string) Json {
+    org := fStr(resource, "orgId")
+    url := org != "" ? portalUrl() + "/org/" + org + path : portalUrl()
+    return actionNode("Open Astra Portal", Json { "type": "open-url", url }, "")
+}
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func renderDatabase(resource: Json) Json {
+    statusValue := toUpper(fStr(resource, "status"))
+    var headerActions: Json[] = [refreshAction()]
+    if statusValue == "HIBERNATED" {
+        headerActions.push(actionNode("Resume", Json {
+            "type": "plugin-action",
+            actionId: "resume",
+            successMessage: "Resume requested; the database is active again in a few minutes."
+        }, ""))
+    }
+    if statusValue == "PARKED" {
+        headerActions.push(actionNode("Unpark", Json {
+            "type": "plugin-action",
+            actionId: "unpark",
+            successMessage: "Unpark requested."
+        }, ""))
+    }
+    headerActions.push(promptNode("Secure connect bundle", "secure-bundle", Json {
+        description: "Generates download links for the secure connect bundle CQL drivers use. The links expire after about five minutes.",
+        fields: [
+            Json {
+                key: "all",
+                label: "Regions",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "false", label: "Primary region" },
+                    Json { id: "true", label: "Every region" }
+                ],
+                defaultValue: "false"
+            }
+        ],
+        submitLabel: "Generate links"
+    }))
+    headerActions.push(portalAction(resource, "/database/" + resource.text("externalId")))
+
+    used := fNum(resource, "usedStorageGb")
+    total := fNum(resource, "totalStorageGb")
+    var storageText = ""
+    if used.kind() == "number" {
+        if total.kind() == "number" && total.asNum() != 0 {
+            storageText = "" + used.asNum() + " GB of " + total.asNum() + " GB"
+        } else {
+            storageText = "" + used.asNum() + " GB"
+        }
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            fStr(resource, "dbType") == "vector" ? "Vector database" : "Serverless database",
+            fStr(resource, "cloud"),
+            fStr(resource, "region")
+        ]),
+        status: statusDot(resource),
+        sections: [
+            sectionNode("Database", [
+                kvNode([
+                    kvItem("Database ID", jsonValue(fStr(resource, "databaseId"))),
+                    kvItem("Status", jsonValue(fStr(resource, "status"))),
+                    kvItem("Type", jsonValue(fStr(resource, "dbType"))),
+                    kvItem("Tier", jsonValue(fStr(resource, "tier"))),
+                    kvItem("Cloud", jsonValue(fStr(resource, "cloud"))),
+                    kvItem("Regions", jsonValue(fStr(resource, "regions"))),
+                    kvItem("Default keyspace", jsonValue(fStr(resource, "keyspace"))),
+                    kvItem("Keyspaces", jsonValue(fStr(resource, "keyspaces"))),
+                    kvItem("Created", jsonValue(fStr(resource, "createdAt"))),
+                    kvItem("Message", jsonValue(fStr(resource, "message")))
+                ])
+            ]),
+            sectionNode("Capacity", [
+                kvNode([
+                    kvItem("Storage used", jsonValue(storageText)),
+                    kvItem("Nodes", fNum(resource, "nodeCount")),
+                    kvItem("Replication factor", fNum(resource, "replicationFactor")),
+                    kvItem("PCU groups", jsonValue(fStr(resource, "pcuGroupIds")))
+                ])
+            ]),
+            sectionNode("Connectivity", [
+                kvNode([
+                    kvItem("API endpoint", jsonValue(fStr(resource, "dataEndpointUrl"))),
+                    kvItem("Access list enforced", fBoolOpt(resource, "accessListEnabled")),
+                    kvItem("Access list entries", fNum(resource, "accessListEntries")),
+                    kvItem("CQL console", jsonValue(fStr(resource, "cqlshUrl"))),
+                    kvItem("Grafana", jsonValue(fStr(resource, "grafanaUrl")))
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderRegion(resource: Json) Json {
+    groups := enrichedList(resource, enrichPcuGroupsKey())
+    current := fStr(resource, "pcuGroupId")
+    var otherGroups: Json[] = []
+    for g in groups {
+        if g.text("id") != current { otherGroups.push(g) }
+    }
+
+    var headerActions: Json[] = [refreshAction()]
+    var assignOpts = Json {
+        description: current != "" ? "Moves this region onto another PCU group in the same cloud region." : "Runs this region on provisioned capacity from a PCU group in the same cloud region.",
+        fields: [
+            Json {
+                key: "pcuGroupId",
+                label: "PCU group",
+                kind: "select",
+                required: true,
+                options: otherGroups
+            }
+        ],
+        submitLabel: current != "" ? "Move" : "Assign"
+    }
+    if otherGroups.length == 0 {
+        assignOpts = assignOpts.set("blockedReason", jsonValue("There is no other PCU group in this cloud region. Create one first."))
+    }
+    headerActions.push(promptNode(current != "" ? "Move to another PCU group" : "Assign PCU group", "assign-pcu", assignOpts))
+
+    if current != "" {
+        headerActions.push(actionNode("Remove from PCU group", Json {
+            "type": "plugin-action",
+            actionId: "unassign-pcu",
+            confirmMessage: "Return this region to on-demand serverless capacity?",
+            successMessage: "Removed from the PCU group."
+        }, ""))
+    }
+
+    var principalsField = Json {
+        key: "principals",
+        label: "Allowed principals",
+        kind: "string-list",
+        required: true,
+        placeholder: "arn:aws:iam::123456789012:root"
+    }
+    allowedP := fStr(resource, "allowedPrincipals")
+    if allowedP != "" {
+        principalsField = principalsField.set("defaultValue", jsonValue(allowedP))
+    }
+    headerActions.push(promptNode("Private link principals", "allow-principals", Json {
+        description: "The cloud principals (for AWS, IAM ARNs) allowed to create private endpoints into this region. Saving creates the private link service if there is none yet.",
+        fields: [principalsField],
+        submitLabel: "Save"
+    }))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Region", fStr(resource, "cloud"), fStr(resource, "region")]),
+        status: statusDot(resource),
+        sections: [
+            sectionNode("Region", [
+                kvNode([
+                    kvItem("Region", jsonValue(fStr(resource, "region"))),
+                    kvItem("Cloud", jsonValue(fStr(resource, "cloud"))),
+                    kvItem("Status", jsonValue(fStr(resource, "status"))),
+                    kvItem("Datacenter ID", jsonValue(fStr(resource, "datacenterId"))),
+                    kvItem("Tier", jsonValue(fStr(resource, "tier"))),
+                    kvItem("Classification", jsonValue(fStr(resource, "classification"))),
+                    kvItem("PCU group", jsonValue(current)),
+                    kvItem("API endpoint", jsonValue(fStr(resource, "dataEndpointUrl"))),
+                    kvItem("Private link service", jsonValue(fStr(resource, "privateLinkService"))),
+                    kvItem("Private link principals", jsonValue(allowedP))
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderSimple(resource: Json, subtitle: string, pairs: string[][]) Json {
+    var kvPairs: Json[] = []
+    for p in pairs {
+        kvPairs.push(kvItem(p[0], jsonValue(fStr(resource, p[1]))))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: statusDot(resource),
+        sections: [sectionNode(subtitle, [kvNode(kvPairs)])],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderSnapshot(resource: Json) Json {
+    dbId := fStr(resource, "databaseId")
+    var dbs: Json[] = []
+    for d in enrichedList(resource, enrichDatabasesKey()) {
+        if d.text("id") != dbId { dbs.push(d) }
+    }
+    var cloneOpts = Json {
+        description: "Replaces the data in another database with this snapshot. Everything currently in the target database is overwritten.",
+        fields: [
+            Json {
+                key: "targetDatabaseId",
+                label: "Target database",
+                kind: "select",
+                required: true,
+                options: dbs
+            }
+        ],
+        submitLabel: "Clone",
+        danger: true
+    }
+    if dbs.length == 0 {
+        cloneOpts = cloneOpts.set("blockedReason", jsonValue("There is no other database to clone into."))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Snapshot",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Snapshot", [
+                kvNode([
+                    kvItem("Snapshot ID", jsonValue(fStr(resource, "snapshotId"))),
+                    kvItem("Database", jsonValue(dbId)),
+                    kvItem("Taken", jsonValue(fStr(resource, "createdAt")))
+                ])
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            promptNode("Clone into a database", "clone", cloneOpts)
+        ]
+    }
+}
+
+func renderPcuGroup(resource: Json) Json {
+    s := toUpper(fStr(resource, "status"))
+    var headerActions: Json[] = [refreshAction()]
+    if s == "PARKED" {
+        headerActions.push(actionNode("Unpark", Json {
+            "type": "plugin-action",
+            actionId: "unpark",
+            successMessage: "Unpark requested."
+        }, ""))
+    } else {
+        headerActions.push(actionNode("Park", Json {
+            "type": "plugin-action",
+            actionId: "park",
+            confirmMessage: "Park this PCU group? Its databases stop serving requests until it is unparked, and burst capacity stops billing.",
+            successMessage: "Park requested."
+        }, ""))
+    }
+    dcs := fStr(resource, "datacenters")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PCU group", fStr(resource, "cloud"), fStr(resource, "region")]),
+        status: statusDot(resource),
+        sections: [
+            sectionNode("Capacity", [
+                kvNode([
+                    kvItem("Status", jsonValue(fStr(resource, "status"))),
+                    kvItem("Instance type", jsonValue(fStr(resource, "instanceType"))),
+                    kvItem("Provision type", jsonValue(fStr(resource, "provisionType"))),
+                    kvItem("Reserved PCUs", fNum(resource, "reserved")),
+                    kvItem("Minimum PCUs", fNum(resource, "min")),
+                    kvItem("Maximum PCUs", fNum(resource, "max")),
+                    kvItem("Databases", jsonValue(dcs != "" ? dcs : "None")),
+                    kvItem("Description", jsonValue(fStr(resource, "description"))),
+                    kvItem("Created", jsonValue(fStr(resource, "createdAt")))
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func rolePickerField(resource: Json, key: string, current: string) Json {
+    roles := enrichedList(resource, enrichRolesKey())
+    return Json {
+        key,
+        label: "Roles",
+        kind: "policy-picker",
+        required: true,
+        policies: roles,
+        defaultValue: jsonValue(csvList(current)).encode()
+    }
+}
+
+func renderUser(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Organization user",
+        status: statusDot(resource),
+        sections: [
+            sectionNode("User", [
+                kvNode([
+                    kvItem("Email", jsonValue(fStr(resource, "email"))),
+                    kvItem("User ID", jsonValue(fStr(resource, "userId"))),
+                    kvItem("Status", jsonValue(fStr(resource, "status"))),
+                    kvItem("Roles", jsonValue(fStr(resource, "roles"))),
+                    kvItem("Organization administrator", fBoolOpt(resource, "isAdmin"))
+                ])
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            promptNode("Change roles", "set-roles", Json {
+                description: "Replaces the user's organization roles.",
+                fields: [rolePickerField(resource, "roles", fStr(resource, "roleIds"))],
+                submitLabel: "Save"
+            }),
+            actionNode("Remove from organization", Json {
+                "type": "plugin-action",
+                actionId: "revoke",
+                confirmMessage: "Remove this user from the organization?",
+                successMessage: "User removed.",
+                destructive: true
+            }, "danger")
+        ]
+    }
+}
+
+func renderRole(resource: Json) Json {
+    customOpt := fBoolOpt(resource, "custom")
+    custom := customOpt.kind() == "boolean" && customOpt.asBool()
+    perms := csvList(fStr(resource, "permissions"))
+    resources := csvList(fStr(resource, "resources"))
+
+    var headerActions: Json[] = [refreshAction()]
+    if custom {
+        headerActions.push(promptNode("Edit permissions", "set-permissions", Json {
+            description: "Replaces the role's permissions and the resources they apply to.",
+            fields: [
+                Json {
+                    key: "permissions",
+                    label: "Permissions",
+                    kind: "policy-picker",
+                    required: true,
+                    policies: policyOptions(),
+                    defaultValue: jsonValue(perms).encode()
+                },
+                Json {
+                    key: "resources",
+                    label: "Resources",
+                    kind: "string-list",
+                    required: true,
+                    defaultValue: fStr(resource, "resources"),
+                    description: "drn:astra:org:<org id>, optionally narrowed, e.g. drn:astra:org:<org id>:db:<db id>."
+                }
+            ],
+            submitLabel: "Save"
+        }))
+    }
+
+    var permRows: Json[] = []
+    for p in perms { permRows.push(Json { cells: Json { perm: p } }) }
+    var resRows: Json[] = []
+    for d in resources { resRows.push(Json { cells: Json { drn: d } }) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: custom ? "Custom role" : "Default role",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Role", [
+                kvNode([
+                    kvItem("Role ID", jsonValue(fStr(resource, "roleId"))),
+                    kvItem("Description", jsonValue(fStr(resource, "description"))),
+                    kvItem("Last updated", jsonValue(fStr(resource, "updatedAt")))
+                ])
+            ]),
+            sectionNode("Permissions", [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "perm", label: "Permission", mono: true }],
+                    rows: permRows
+                }
+            ]),
+            sectionNode("Resources", [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "drn", label: "Resource", mono: true }],
+                    rows: resRows
+                }
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderToken(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Application token",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Token", [
+                kvNode([
+                    kvItem("Client ID", jsonValue(fStr(resource, "clientId"))),
+                    kvItem("Roles", jsonValue(fStr(resource, "roles"))),
+                    kvItem("Generated", jsonValue(fStr(resource, "createdAt"))),
+                    kvItem("Organization administrator", fBoolOpt(resource, "isAdmin"))
+                ])
+            ]),
+            sectionNode("Secret", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Astra shows a token's secret only when it is generated. Revoke and generate a new one to rotate it."
+                }
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            actionNode("Revoke", Json {
+                "type": "plugin-action",
+                actionId: "revoke",
+                confirmMessage: "Revoke this token? Anything using it stops working immediately.",
+                successMessage: "Token revoked.",
+                destructive: true
+            }, "danger")
+        ]
+    }
+}
+
+export func renderAstraDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == tDatabase() { return renderDatabase(resource) }
+    if typeId == tRegion() { return renderRegion(resource) }
+    if typeId == tKeyspace() {
+        return renderSimple(resource, "Keyspace", [
+            ["Database", "databaseId"],
+            ["Default keyspace", "isDefault"]
+        ])
+    }
+    if typeId == tCollection() {
+        base := renderSimple(resource, "Collection", [
+            ["Keyspace", "keyspace"],
+            ["Vector dimension", "vectorDimension"],
+            ["Similarity metric", "vectorMetric"],
+            ["Embedding provider", "vectorize"],
+            ["Lexical search", "lexical"],
+            ["Reranking", "rerank"],
+            ["Default ID type", "defaultIdType"],
+            ["Documents (estimated)", "documentCount"]
+        ])
+        return base.set("status", Json { kind: "status-dot", status: "healthy" })
+    }
+    if typeId == tAccessEntry() {
+        base := renderSimple(resource, "Access list entry", [
+            ["Address", "address"],
+            ["Enabled", "enabled"],
+            ["Description", "description"],
+            ["Last updated", "updatedAt"]
+        ])
+        enOpt := fBoolOpt(resource, "enabled")
+        isOff := enOpt.kind() == "boolean" && !enOpt.asBool()
+        return base.set("status", Json { kind: "status-dot", status: isOff ? "degraded" : "healthy" })
+    }
+    if typeId == tCdc() {
+        base := renderSimple(resource, "CDC table", [
+            ["Keyspace", "keyspace"],
+            ["Table", "table"],
+            ["Streaming tenants", "tenants"],
+            ["Regions", "regions"]
+        ])
+        return base.set("status", Json { kind: "status-dot", status: "healthy" })
+    }
+    if typeId == tPrivateEndpoint() {
+        return renderSimple(resource, "Private endpoint", [
+            ["Endpoint ID", "endpointId"],
+            ["Description", "description"],
+            ["Status", "status"],
+            ["Link ID", "linkId"],
+            ["Created", "createdAt"]
+        ])
+    }
+    if typeId == tSnapshot() { return renderSnapshot(resource) }
+    if typeId == tPcuGroup() { return renderPcuGroup(resource) }
+    if typeId == tTenant() {
+        return renderSimple(resource, "Streaming tenant", [
+            ["Cluster", "clusterName"],
+            ["Cloud", "cloud"],
+            ["Region", "region"],
+            ["Plan", "plan"],
+            ["Status", "status"],
+            ["Pulsar version", "pulsarVersion"],
+            ["Broker URL", "brokerServiceUrl"],
+            ["Admin URL", "webServiceUrl"],
+            ["WebSocket URL", "websocketUrl"],
+            ["Metrics URL", "userMetricsUrl"]
+        ])
+    }
+    if typeId == tRole() { return renderRole(resource) }
+    if typeId == tUser() { return renderUser(resource) }
+    if typeId == tToken() { return renderToken(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        sections: [sectionNode("Details", [kvNode([])])]
+    }
+}
+
+export func renderAstraSidebar(resource: Json) Json {
+    s := fStr(resource, "status")
+    lbl := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    return Json {
+        id: resource.text("id"),
+        label: lbl,
+        status: Json { kind: "status-dot", status: s != "" ? statusOf(s) : "healthy" }
+    }
+}

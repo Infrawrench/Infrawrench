@@ -1,0 +1,109 @@
+import { slice, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { urgency } from "./model"
+
+func increment(buckets: Json, key: string) Json {
+    return buckets.set(key,jsonValue(buckets.num(key) + 1))
+}
+
+export func localSummary(inventory: Json) Json {
+    if inventory.text("error") != "" { return inventory }
+    var byStatus = Json { vulnerable: 0, hybrid: 0, pq: 0, "not-affected": 0, unknown: 0 }
+    var byPriority = Json { "1": 0, "2": 0, "3": 0, "4": 0 }
+    var bySource = Json { infrastructure: 0, endpoint: 0, "held-key": 0 }
+    var dismissedCount = 0
+    var total = 0
+    for asset in inventory.rows("assets") {
+        if asset.get("dismissal").present() { dismissedCount = dismissedCount + 1; continue }
+        total = total + 1
+        byStatus = increment(byStatus,asset.text("status"))
+        byPriority = increment(byPriority,asset.text("priority"))
+        bySource = increment(bySource,asset.text("source"))
+    }
+    counts := Json { total, byStatus, byPriority, bySource }
+    return Json { counts, dismissedCount, probingEnabled: false, generatedAt: inventory.text("generatedAt"),
+        timeline: embed<Json>("./timeline.json"), endpoints: Json { total: 0, discoveredOmitted: 0 } }
+}
+
+export func localAssets(inventory: Json, held: bool, filters: Json) Json {
+    if inventory.text("error") != "" { return inventory }
+    source := held ? "held-key" : "infrastructure"
+    var rows: Json[] = []
+    for asset in inventory.rows("assets") {
+        if asset.text("source") != source { continue }
+        if asset.get("dismissal").present() != filters.flag("dismissed") { continue }
+        if filters.text("status") != "" && asset.text("status") != filters.text("status") { continue }
+        if filters.text("priority") != "" && asset.text("priority") != filters.text("priority") { continue }
+        if filters.text("accountId") != "" && asset.get("location").text("accountId") != filters.text("accountId") { continue }
+        rows.push(asset)
+    }
+    ordered := sorted(rows,(a: Json,b: Json) => urgency(a,b))
+    return Json { assets: slice(ordered,0,1000), totalCount: ordered.length }
+}
+
+[cfg(test)]
+mod tests {
+    import { workspaceAssets } from "@infrawrench/ship-ui-core/inventory/workspace"
+    import { assert, assertEq, assertNe } from "std/testing"
+
+    func buildLocalWorkspace(dismissals: Json[]) Json {
+        return workspaceAssets(Json {
+            accounts: [Json { id: "acc", displayName: "Example" }],
+            resources: [
+                Json {
+                    id: "r",
+                    pluginId: "hetzner",
+                    resourceTypeId: "ssh-key",
+                    accountId: "acc",
+                    displayName: "Demo",
+                    fields: Json { privateKey: "secret-resource" }.encode(),
+                    outputs: Json { publicKey: "ssh-ed25519 discarded-body", hidden: "secret-output" }.encode()
+                }
+            ],
+            held: [
+                Json { store: "ssh-keys", id: "agent", label: "Example key" },
+                Json { store: "trusted-ssh-hosts", id: "host", label: "example.invalid:22", fingerprint: "example-fingerprint" }
+            ],
+            dismissals: dismissals
+        })
+    }
+
+    [test]
+    func local_summary_and_assets_filter_and_track_dismissals() {
+        state := buildLocalWorkspace([])
+        summary := localSummary(state)
+        assertEq(summary.get("counts").num("total"), 3)
+        assertEq(summary.get("counts").get("byPriority").num("3"), 2)
+        assertEq(summary.num("dismissedCount"), 0)
+
+        filtered := localAssets(state, false, Json { accountId: "acc", priority: "3" })
+        assertEq(filtered.num("totalCount"), 1)
+        row := filtered.rows("assets")[0]
+        assertEq(row.get("location").text("displayName"), "Demo")
+        assertEq(row.get("detail").text("accountName"), "Example")
+        assertNe(row.text("algorithm"), "unknown")
+
+        assertEq(localAssets(state, true, Json {}).num("totalCount"), 2)
+
+        dismissedState := buildLocalWorkspace([
+            Json { assetKey: row.text("key"), reason: "reason", dismissedAt: "2026-12-01T00:00:00Z" }
+        ])
+        assertEq(localSummary(dismissedState).num("dismissedCount"), 1)
+        assertEq(localSummary(dismissedState).get("counts").num("total"), 2)
+        assertEq(localAssets(dismissedState, false, Json {}).rows("assets").length, 0)
+
+        dismissedRows := localAssets(dismissedState, false, Json { dismissed: true }).rows("assets")
+        assertEq(dismissedRows.length, 1)
+        assertEq(dismissedRows[0].get("dismissal").text("reason"), "reason")
+
+        updatedState := buildLocalWorkspace([
+            Json { assetKey: row.text("key"), reason: "updated", dismissedAt: "2026-12-02T00:00:00Z" }
+        ])
+        updatedRows := localAssets(updatedState, false, Json { dismissed: true }).rows("assets")
+        assertEq(updatedRows.length, 1)
+        assertEq(updatedRows[0].get("dismissal").text("reason"), "updated")
+
+        assert(localSummary(Json { error: "failed" }).text("error") == "failed")
+    }
+}

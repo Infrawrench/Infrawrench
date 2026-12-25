@@ -1,0 +1,33 @@
+import { jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func mapComponent(name: string) Json {
+    if startsWith(name, "Dashboard") {
+        return jsonValue(null)
+    }
+    core := [
+        "Authentication & User",
+        "Session management",
+        "Platform API",
+        "Multi-tenant authentication",
+        "Machine authentication"
+    ]
+    if includes(core, name) {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseClerkStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, "https://status.clerk.com", mapComponent)
+    var out: Json[] = []
+    for inc in incidents {
+        if inc.text("state") == "resolved" || inc.text("resolvedAt") != "" {
+            continue
+        }
+        out.push(inc)
+    }
+    return out
+}

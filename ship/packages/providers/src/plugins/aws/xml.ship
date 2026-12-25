@@ -1,0 +1,235 @@
+import {
+    trim, len, substring, indexOf, startsWith, contains, replace
+} from "std/str"
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+
+export func decodeXmlEntities(s: string) string {
+    if !contains(s, "&") { return s }
+    var out = replace(s, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&apos;", "'")
+    out = replace(out, "&#39;", "'")
+    out = replace(out, "&#10;", "\n")
+    out = replace(out, "&#13;", "\r")
+    out = replace(out, "&#xA;", "\n")
+    out = replace(out, "&#xD;", "\r")
+    out = replace(out, "&amp;", "&")
+    return out
+}
+
+export func xmlEscape(s: string) string {
+    var out = replace(s, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    out = replace(out, "'", "&apos;")
+    return out
+}
+
+func isSpaceChar(ch: string) bool {
+    return ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+}
+
+func findTagEnd(xml: string, startPos: number) number {
+    n := len(xml)
+    var i = startPos
+    var quote = ""
+    for i < n {
+        ch := substring(xml, i, i + 1)
+        if quote != "" {
+            if ch == quote { quote = "" }
+        } else {
+            if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch == ">" {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+func extractTagName(inner: string) string {
+    trimmed := trim(inner)
+    n := len(trimmed)
+    var i = 0
+    for i < n {
+        ch := substring(trimmed, i, i + 1)
+        if isSpaceChar(ch) || ch == "/" || ch == ">" {
+            break
+        }
+        i = i + 1
+    }
+    return substring(trimmed, 0, i)
+}
+
+func addChildField(obj: Json, tagName: string, childVal: Json) Json {
+    alwaysArr := tagName == "item" || tagName == "member"
+    existing := obj.get(tagName)
+    if !existing.exists() {
+        if alwaysArr {
+            return obj.set(tagName, jsonValue([childVal]))
+        }
+        return obj.set(tagName, childVal)
+    }
+    if existing.kind() == "array" {
+        var next = existing.list()
+        next.push(childVal)
+        return obj.set(tagName, jsonValue(next))
+    }
+    return obj.set(tagName, jsonValue([existing, childVal]))
+}
+
+func parseChildren(xml: string, startPos: number, endTag: string, depth: number) Json {
+    n := len(xml)
+    var pos = startPos
+    var obj = Json {}
+    var hasChild = false
+    var textBuf = ""
+
+    if depth > 64 {
+        return Json { value: jsonValue(""), nextPos: n }
+    }
+
+    for pos < n {
+        lt := indexOf(substring(xml, pos, n), "<")
+        if lt < 0 {
+            textBuf = textBuf + decodeXmlEntities(substring(xml, pos, n))
+            pos = n
+            break
+        }
+        if lt > 0 {
+            textBuf = textBuf + decodeXmlEntities(substring(xml, pos, pos + lt))
+            pos = pos + lt
+        }
+        rest := substring(xml, pos, n)
+        // Comment <!-- ... -->
+        if startsWith(rest, "<!--") {
+            endComment := indexOf(substring(xml, pos + 4, n), "-->")
+            if endComment < 0 {
+                pos = n
+                break
+            }
+            pos = pos + 4 + endComment + 3
+            continue
+        }
+        // CDATA <![CDATA[ ... ]]>
+        if startsWith(rest, "<![CDATA[") {
+            endCdata := indexOf(substring(xml, pos + 9, n), "]]>")
+            if endCdata < 0 {
+                textBuf = textBuf + substring(xml, pos + 9, n)
+                pos = n
+                break
+            }
+            textBuf = textBuf + substring(xml, pos + 9, pos + 9 + endCdata)
+            pos = pos + 9 + endCdata + 3
+            continue
+        }
+        // Processing instruction <? ... ?>
+        if startsWith(rest, "<?") {
+            endPi := indexOf(substring(xml, pos + 2, n), "?>")
+            if endPi < 0 {
+                pos = n
+                break
+            }
+            pos = pos + 2 + endPi + 2
+            continue
+        }
+        // DOCTYPE or other <! ... >
+        if startsWith(rest, "<!") {
+            endDecl := findTagEnd(xml, pos + 2)
+            if endDecl < 0 {
+                pos = n
+                break
+            }
+            pos = endDecl + 1
+            continue
+        }
+        // Closing tag </Tag>
+        if startsWith(rest, "</") {
+            endClose := findTagEnd(xml, pos + 2)
+            if endClose < 0 {
+                pos = n
+                break
+            }
+            closeName := extractTagName(substring(xml, pos + 2, endClose))
+            pos = endClose + 1
+            if endTag != "" && closeName == endTag {
+                break
+            }
+            if endTag != "" {
+                break
+            }
+            continue
+        }
+        // Opening or self-closing tag <Tag ...>
+        endOpen := findTagEnd(xml, pos + 1)
+        if endOpen < 0 {
+            pos = n
+            break
+        }
+        tagContent := substring(xml, pos + 1, endOpen)
+        trimmedTag := trim(tagContent)
+        selfClosing := len(trimmedTag) > 0 && substring(trimmedTag, len(trimmedTag) - 1, len(trimmedTag)) == "/"
+        tagName := extractTagName(trimmedTag)
+        pos = endOpen + 1
+        if tagName == "" {
+            continue
+        }
+        hasChild = true
+        if selfClosing {
+            obj = addChildField(obj, tagName, jsonValue(""))
+        } else {
+            sub := parseChildren(xml, pos, tagName, depth + 1)
+            obj = addChildField(obj, tagName, sub.get("value"))
+            pos = sub.num("nextPos")
+        }
+    }
+
+    if hasChild {
+        return Json { value: obj, nextPos: pos }
+    }
+    return Json { value: jsonValue(trim(textBuf)), nextPos: pos }
+}
+
+// Parse an AWS Query/REST-XML response, unwrapping the single root element.
+// Repeated <item> and <member> elements always collapse into arrays.
+export func parseXml(xml: string) Json {
+    if trim(xml) == "" { return Json {} }
+    res := parseChildren(xml, 0, "", 0)
+    parsed := res.get("value")
+    if parsed.kind() != "object" { return Json {} }
+    keys := parsed.keys()
+    if keys.length != 1 { return parsed }
+    inner := parsed.get(keys[0])
+    if inner.kind() != "object" { return parsed }
+    return inner
+}
+
+// Normalize a value that may be absent, a single element, or an array into Json[].
+export func ensureArray(val: Json) Json[] {
+    if !val.exists() || !val.present() { return [] }
+    if val.kind() == "array" { return val.list() }
+    return [val]
+}
+
+// Extract nested container/item array from a parsed XML node.
+export func xmlList(node: Json, containerKey: string, itemKey: string) Json[] {
+    if node.kind() != "object" { return [] }
+    container := node.get(containerKey)
+    if container.kind() != "object" {
+        if container.kind() == "string" && trim(container.asText()) == "" {
+            return []
+        }
+        return ensureArray(container)
+    }
+    return ensureArray(container.get(itemKey))
+}
+
+// Check if a string is included in a list (convenience re-export helper).
+export func hasText(items: string[], target: string) bool {
+    return includes(items, target)
+}

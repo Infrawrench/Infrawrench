@@ -1,0 +1,505 @@
+import { jsonValue } from "std/json"
+import { split, join, len, substring, startsWith } from "std/str"
+import { max, ceil } from "std/math"
+import { sleep } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    ciTag,
+    ciRunTag,
+    ciJobTag,
+    ciTagStrings,
+    ciTagsFromStrings,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { scwGet, scwPost, scwPatchText, scwDelete } from "./api"
+import { scwZones } from "./locations"
+import {
+    scwCiMachineName,
+    projectOf,
+    grantedSets,
+    lackingPermissions,
+    jobsDefaultRegion,
+    jobsPreflight,
+    jobsStart,
+    jobsStatus,
+    jobsTeardown,
+    jobsListTagged
+} from "./ci_jobs"
+
+export func vmDefaultMachine() string { return "PLAY2-NANO" }
+export func vmDefaultImage() string { return "ubuntu_noble" }
+export func vmDefaultRegion() string { return "fr-par-1" }
+
+const ROOT_BYTES = 20000000000
+
+func vmPermissions() Json[] {
+    return [
+        Json {
+            permission: "InstancesFullAccess",
+            label: "Create, follow and delete the job's Instance"
+        },
+        Json {
+            permission: "BlockStorageFullAccess",
+            label: "Delete its root volume afterwards"
+        }
+    ]
+}
+
+func unsupportedKind(kind: string) Json {
+    return Json {
+        ok: false,
+        error: "Scaleway runs CI jobs of kind `vm` and `container`, not `" + kind + "`."
+    }
+}
+
+func ciTagMarker(key: string) string {
+    if key == ciTag() { return "iwci" }
+    if key == ciRunTag() { return "iwci-run" }
+    if key == ciJobTag() { return "iwci-job" }
+    // Encode custom tag keys via ciTagStrings's marker entry (first element)
+    var obj = Json {}
+    obj = obj.set(key, jsonValue(""))
+    strs := ciTagStrings(obj)
+    return strs.length > 0 ? strs[0] : key
+}
+
+func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+func imageFor(secretKey: string, http: HttpHostServices, zone: string, image: string, machine: string) Json {
+    if testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", image) {
+        return Json { ok: true, id: image }
+    }
+    res := scwGet(
+        secretKey,
+        http,
+        "/marketplace/v2/local-images?image_label=" + pathEncode(image) + "&zone=" + zone + "&type=instance_sbs&page_size=100"
+    )
+    if !res.flag("ok") { return res }
+    images := res.get("body").rows("local_images")
+    var x86Fallback = ""
+    for img in images {
+        imgId := img.text("id")
+        if x86Fallback == "" && img.text("arch") == "x86_64" {
+            x86Fallback = imgId
+        }
+        for compat in img.rows("compatible_commercial_types") {
+            if compat.asText() == machine {
+                return Json { ok: true, id: imgId }
+            }
+        }
+    }
+    return Json { ok: true, id: x86Fallback }
+}
+
+func sbsVolumes(server: Json) string[] {
+    var out: string[] = []
+    vols := server.get("volumes")
+    if vols.kind() != "object" { return out }
+    for k in vols.keys() {
+        v := vols.get(k)
+        if v.kind() == "object" && v.text("id") != "" && v.text("volume_type") == "sbs_volume" {
+            out.push(v.text("id"))
+        }
+    }
+    return out
+}
+
+func vmHandle(server: Json, zone: string) Json {
+    id := server.text("id")
+    vols := sbsVolumes(server)
+    var data = Json { kind: "vm" }
+    if vols.length > 0 {
+        data = data.set("volumes", jsonValue(join(vols, ",")))
+    }
+    return Json {
+        id,
+        region: zone,
+        label: "scaleway instance " + id + " (" + zone + ")",
+        data
+    }
+}
+
+export func serverBody(spec: Json, image: string, project: string) Json {
+    return Json {
+        name: scwCiMachineName(spec),
+        commercial_type: spec.text("machine") != "" ? spec.text("machine") : vmDefaultMachine(),
+        image,
+        project,
+        tags: ciTagStrings(spec.get("tags")),
+        dynamic_ip_required: true,
+        boot_type: "local",
+        volumes: Json {
+            "0": Json { boot: true, volume_type: "sbs_volume", size: ROOT_BYTES }
+        }
+    }
+}
+
+func serverIn(secretKey: string, http: HttpHostServices, zone: string, id: string) Json {
+    res := scwGet(secretKey, http, "/instance/v1/zones/" + zone + "/servers/" + pathEncode(id))
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, found: false, server: jsonValue(null) }
+        }
+        return res
+    }
+    srv := res.get("body").get("server")
+    return Json { ok: true, found: srv.kind() == "object", server: srv }
+}
+
+func bootServer(secretKey: string, http: HttpHostServices, zone: string, id: string, spec: Json) Json {
+    base := "/instance/v1/zones/" + zone + "/servers/" + pathEncode(id)
+    udRes := scwPatchText(
+        secretKey,
+        http,
+        base + "/user_data/cloud-init",
+        ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds"))
+    )
+    if !udRes.flag("ok") { return udRes }
+    return scwPost(secretKey, http, base + "/action", Json { action: "poweron" })
+}
+
+func vmPreflight(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    zone: string
+) Json {
+    perms := vmPermissions()
+    var missing = lackingPermissions(grantedSets(secretKey, accessKey, http), perms)
+    var problems: string[] = []
+
+    listRes := scwGet(secretKey, http, "/instance/v1/zones/" + zone + "/servers?per_page=1")
+    if !listRes.flag("ok") {
+        if listRes.num("status") == 403 {
+            var hasInst = false
+            for m in missing {
+                if m.text("permission") == "InstancesFullAccess" { hasInst = true }
+            }
+            if !hasInst { missing.push(perms[0]) }
+        } else {
+            problems.push("Scaleway refused a list of Instances in " + zone + ": " + listRes.text("error"))
+        }
+    }
+
+    pRes := projectOf(secretKey, projectId, accessKey, http)
+    if !pRes.flag("ok") {
+        problems.push(pRes.text("error"))
+    }
+
+    imgRes := imageFor(secretKey, http, zone, vmDefaultImage(), vmDefaultMachine())
+    if imgRes.flag("ok") && imgRes.text("id") == "" {
+        problems.push("Scaleway offers no Ubuntu 24.04 image for " + vmDefaultMachine() + " in " + zone + ".")
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: zone
+        }
+    }
+}
+
+func vmStart(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    spec: Json
+) Json {
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On Scaleway a GPU comes with the Instance type: name a GPU type in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    zone := spec.text("region") != "" ? spec.text("region") : vmDefaultRegion()
+    name := scwCiMachineName(spec)
+    listRes := scwGet(
+        secretKey,
+        http,
+        "/instance/v1/zones/" + zone + "/servers?name=" + pathEncode(name) + "&per_page=100"
+    )
+    if !listRes.flag("ok") { return listRes }
+    for srv in listRes.get("body").rows("servers") {
+        if srv.text("name") == name && srv.text("id") != "" {
+            if srv.text("state") == "stopped" {
+                bRes := bootServer(secretKey, http, zone, srv.text("id"), spec)
+                if !bRes.flag("ok") { return bRes }
+            }
+            return Json { ok: true, handle: vmHandle(srv, zone) }
+        }
+    }
+
+    machine := spec.text("machine") != "" ? spec.text("machine") : vmDefaultMachine()
+    imageName := spec.text("image") != "" ? spec.text("image") : vmDefaultImage()
+    imgRes := imageFor(secretKey, http, zone, imageName, machine)
+    if !imgRes.flag("ok") { return imgRes }
+    imageId := imgRes.text("id")
+    if imageId == "" {
+        return Json {
+            ok: false,
+            error: "Scaleway has no image `" + imageName + "` for " + machine + " in " + zone + "."
+        }
+    }
+
+    pRes := projectOf(secretKey, projectId, accessKey, http)
+    if !pRes.flag("ok") { return pRes }
+    project := pRes.text("projectId")
+
+    cRes := scwPost(
+        secretKey,
+        http,
+        "/instance/v1/zones/" + zone + "/servers",
+        serverBody(spec, imageId, project)
+    )
+    if !cRes.flag("ok") { return cRes }
+    created := cRes.get("body").get("server")
+    if created.kind() != "object" || created.text("id") == "" {
+        return Json { ok: false, error: "Scaleway created no Instance" }
+    }
+    bRes := bootServer(secretKey, http, zone, created.text("id"), spec)
+    if !bRes.flag("ok") { return bRes }
+    return Json { ok: true, handle: vmHandle(created, zone) }
+}
+
+func vmStatus(secretKey: string, http: HttpHostServices, handle: Json) Json {
+    zone := handle.text("region") != "" ? handle.text("region") : vmDefaultRegion()
+    sRes := serverIn(secretKey, http, zone, handle.text("id"))
+    if !sRes.flag("ok") { return sRes }
+    if !sRes.flag("found") {
+        return Json { ok: true, status: Json { state: "gone" } }
+    }
+    status := sRes.get("server").text("state")
+    var state = "stopped"
+    if status == "starting" {
+        state = "starting"
+    } else if status == "running" {
+        state = "running"
+    }
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+func vmTeardown(secretKey: string, http: HttpHostServices, delayMs: number, handle: Json) Json {
+    zone := handle.text("region") != "" ? handle.text("region") : vmDefaultRegion()
+    id := handle.text("id")
+    base := "/instance/v1/zones/" + zone + "/servers/" + pathEncode(id)
+
+    var volumes: string[] = []
+    data := handle.get("data")
+    if data.kind() == "object" && data.text("volumes") != "" {
+        for v in split(data.text("volumes"), ",") {
+            if v != "" && !includes(volumes, v) { volumes.push(v) }
+        }
+    }
+
+    sRes := serverIn(secretKey, http, zone, id)
+    if !sRes.flag("ok") { return sRes }
+    var serverFound = sRes.flag("found")
+    var server = sRes.get("server")
+
+    if serverFound {
+        for vid in sbsVolumes(server) {
+            if !includes(volumes, vid) { volumes.push(vid) }
+        }
+        st := server.text("state")
+        if st == "stopped" {
+            dRes := scwDelete(secretKey, http, base)
+            if !dRes.flag("ok") && dRes.num("status") != 404 { return dRes }
+        } else if st != "stopping" {
+            tRes := scwPost(secretKey, http, base + "/action", Json { action: "terminate" })
+            if !tRes.flag("ok") && tRes.num("status") != 404 { return tRes }
+        }
+
+        var attempt = 0
+        for attempt < 12 && serverFound {
+            if delayMs > 0 { sleep(delayMs) }
+            nextRes := serverIn(secretKey, http, zone, id)
+            if !nextRes.flag("ok") { return nextRes }
+            serverFound = nextRes.flag("found")
+            server = nextRes.get("server")
+            attempt = attempt + 1
+        }
+        if serverFound {
+            curState := server.text("state") != "" ? server.text("state") : "going"
+            return Json {
+                ok: false,
+                error: "Scaleway Instance " + id + " is still " + curState + "; its volume goes once it has."
+            }
+        }
+    }
+
+    for vid in volumes {
+        vRes := scwDelete(secretKey, http, "/block/v1/zones/" + zone + "/volumes/" + pathEncode(vid))
+        if !vRes.flag("ok") && vRes.num("status") != 404 { return vRes }
+    }
+    return Json { ok: true }
+}
+
+func vmListTagged(secretKey: string, http: HttpHostServices, tagKey: string, zones: string[]) Json {
+    var out: Json[] = []
+    marker := ciTagMarker(tagKey)
+    for zone in zones {
+        var page = 1
+        for page <= 100 {
+            res := scwGet(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + zone + "/servers?tags=" + pathEncode(marker) + "&per_page=100&page=" + page
+            )
+            if !res.flag("ok") { return res }
+            servers := res.get("body").rows("servers")
+            for srv in servers {
+                var rawTags: string[] = []
+                for t in srv.rows("tags") { rawTags.push(t.asText()) }
+                tags := ciTagsFromStrings(rawTags)
+                if srv.text("id") == "" || !tags.get(tagKey).exists() { continue }
+                st := srv.text("state")
+                var item = Json {
+                    handle: vmHandle(srv, zone),
+                    tags,
+                    live: st == "running" || st == "starting"
+                }
+                if srv.text("creation_date") != "" {
+                    item = item.set("createdAt", jsonValue(srv.text("creation_date")))
+                }
+                out.push(item)
+            }
+            if servers.length < 100 { break }
+            page = page + 1
+        }
+    }
+    return Json { ok: true, status: 200, items: out }
+}
+
+func isJobHandle(handle: Json) bool {
+    data := handle.get("data")
+    return data.kind() == "object" && data.text("kind") == "container"
+}
+
+export func scalewayCiPreflight(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    kind: string,
+    region: string
+) Json {
+    if kind == "vm" {
+        return vmPreflight(secretKey, projectId, accessKey, http, region != "" ? region : vmDefaultRegion())
+    }
+    if kind == "container" {
+        return jobsPreflight(secretKey, projectId, accessKey, http, region != "" ? region : jobsDefaultRegion())
+    }
+    return unsupportedKind(kind)
+}
+
+export func scalewayCiStart(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    spec: Json
+) Json {
+    kind := spec.text("kind")
+    if kind == "vm" {
+        return vmStart(secretKey, projectId, accessKey, http, spec)
+    }
+    if kind == "container" {
+        return jobsStart(secretKey, projectId, accessKey, http, spec)
+    }
+    return unsupportedKind(kind)
+}
+
+export func scalewayCiStatus(secretKey: string, http: HttpHostServices, handle: Json) Json {
+    if isJobHandle(handle) {
+        return jobsStatus(secretKey, http, handle)
+    }
+    return vmStatus(secretKey, http, handle)
+}
+
+export func scalewayCiTeardownWithDelay(
+    secretKey: string,
+    http: HttpHostServices,
+    handle: Json,
+    delayMs: number
+) Json {
+    if isJobHandle(handle) {
+        return jobsTeardown(secretKey, http, handle)
+    }
+    return vmTeardown(secretKey, http, delayMs, handle)
+}
+
+export func scalewayCiTeardown(
+    secretKey: string,
+    http: HttpHostServices,
+    handle: Json
+) Json {
+    return scalewayCiTeardownWithDelay(secretKey, http, handle, 5000)
+}
+
+export func scalewayCiListTagged(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    tagKey: string,
+    regions: string[]
+) Json {
+    allZones := scwZones()
+    var zones: string[] = []
+    var jobRegions: string[] = []
+    if regions.length > 0 {
+        for r in regions {
+            if includes(allZones, r) {
+                if !includes(zones, r) { zones.push(r) }
+            } else {
+                if !includes(jobRegions, r) { jobRegions.push(r) }
+            }
+        }
+    } else {
+        zones = allZones
+        jobRegions = ["fr-par", "nl-ams", "pl-waw"]
+    }
+
+    var out: Json[] = []
+    vmRes := vmListTagged(secretKey, http, tagKey, zones)
+    if vmRes.flag("ok") {
+        for item in vmRes.rows("items") { out.push(item) }
+    } else if vmRes.num("status") != 403 {
+        return vmRes
+    }
+
+    jobRes := jobsListTagged(secretKey, projectId, accessKey, http, tagKey, jobRegions)
+    if jobRes.flag("ok") {
+        for item in jobRes.rows("items") { out.push(item) }
+    } else if jobRes.num("status") != 403 {
+        return jobRes
+    }
+
+    return Json { ok: true, items: out }
+}

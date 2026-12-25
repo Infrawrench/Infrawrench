@@ -1,0 +1,39 @@
+import { ServiceNav } from "./services/Nav"
+import { Scorecards } from "./services/Scorecards"
+import { ServiceDetail } from "./services/Detail"
+import { queryParam } from "std/router"
+import { ServiceList } from "./services/List"
+
+export func ServicesPanel(org: string, token: string, route: string, workspace: number, revision: number, stars: string[],
+    star: (id: string, name: string) => void,
+    open: (path: string, title: string) => void,
+    modal: (kind: string, data: string) => void) {
+    var previous = ""
+    var visit = 0
+    owner := "" + workspace + "/" + org + "/" + route + "/" + revision
+    if previous != owner {
+        previous = owner
+        visit = visit + 1
+    }
+    scope := owner + "/" + visit
+    id := queryParam(route,"service")
+    scorecards := id == "" && queryParam(route,"view") == "scorecards"
+    if org == "" {
+        return (<div class="p-6 text-sm text-on-surface-faint">Services require cloud mode: sign in to sync.</div>)
+    }
+    if scorecards {
+        return (<Scorecards org={org} token={token} scope={scope} open={open} modal={modal} />)
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-y-auto" id={"services-page-" + scope}>
+            <div class="flex flex-col w-full p-6 max-w-5xl mx-auto shrink-0 gap-5">
+                <ServiceNav scorecards={false} open={open} />
+                {id != "" ? (
+                    <ServiceDetail org={org} token={token} id={id} scope={scope} stars={stars} star={star} modal={modal} open={open} />
+                ) : (
+                    <ServiceList org={org} token={token} scope={scope} navigate={(dest: string) => { open(dest,"Services") }} create={() => { modal("service-edit","") }} />
+                )}
+            </div>
+        </div>
+    )
+}

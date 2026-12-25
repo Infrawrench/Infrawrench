@@ -1,0 +1,121 @@
+import { max, min, parseNumber } from "std/math"
+import { now } from "std/time"
+import { jsonField } from "std/json"
+import { terminalRead, terminalWrite } from "std/terminal"
+import { secondary } from "../styles"
+import { playbackClock } from "./format"
+import { castFrame, sendPackets } from "./cast"
+
+func playerOptions(cast: Json) string {
+    size := cast.get("size")
+    return Json {
+        label: "Session playback", disableStdin: true, cols: size.num("cols"), rows: size.num("rows"),
+        fontSize: 13, lineHeight: 1.2, fontFamily: "Menlo, Monaco, monospace",
+        theme: Json { background: "#0d0d0d", foreground: "#d4d4d4" }
+    }.encode()
+}
+
+export func RecordingPlayer(viewer: string, cast: Json) {
+    var scope = ""
+    id := viewer
+    var ready = false
+    var playing = false
+    var position = 0
+    var speed = 1
+    var index = 0
+    var last = 0
+    var failure = ""
+    var pending = Json {}
+    var offset = 0
+    var stalled = 0
+    if scope != viewer {
+        scope = viewer
+        ready = false
+        playing = false
+        position = 0
+        speed = 1
+        index = 0
+        last = now()
+        failure = ""
+        pending = Json {}
+        offset = 0
+        stalled = 0
+    }
+    duration := cast.num("duration")
+    atEnd := position >= duration && duration > 0
+    flush := (packets: Json, start: number) => {
+        resume := sendPackets(packets,start,(packet: string) => terminalWrite(id,packet))
+        if !packets.at(resume).present() {
+            pending = Json {}
+            return
+        }
+        pending = packets
+        offset = resume
+        if resume > start || stalled == 0 { stalled = now() }
+        if now() - stalled > 10000 {
+            failure = "Could not display the recording. Download the cast to play it with asciinema play."
+            playing = false
+            pending = Json {}
+        }
+    }
+    // Send due events as a batch. The only transport here is a sandboxed
+    // read-only surface. There is no connection back to the recorded host.
+    advance := (target: number, seek: bool) => {
+        next := min(duration,max(0,target))
+        frame := castFrame(cast,index,next,seek)
+        stalled = 0
+        flush(frame.get("packets"),0)
+        position = next
+        index = frame.num("next")
+        if next >= duration { playing = false }
+    }
+    tick := () => {
+        time := now()
+        if !ready {
+            event := jsonField(terminalRead(id),"type")
+            if event == "ready" {
+                ready = true
+                advance(0,true)
+            } else if time - last > 10000 || event == "error" {
+                failure = "Playback is not available on this surface. Download the cast and play it with asciinema play."
+            }
+        } else if pending.at(offset).present() {
+            flush(pending,offset)
+            last = time
+        } else if playing {
+            advance(position + max(0,time-last)/1000*speed,false)
+            last = time
+        }
+    }
+    return (
+        <div class="flex flex-col gap-2 shrink-0" intervalMs={failure == "" && (!ready || playing || pending.at(offset).present()) ? 50 : 0} onTick={tick}>
+            {failure != "" ? <p role="alert" class="text-sm text-on-surface-muted whitespace-normal">{failure}</p> : (
+                <div class="flex flex-col gap-2 shrink-0">
+                    <div class="relative flex rounded-lg overflow-hidden bg-black p-2 shrink-0" pixelHeight={max(80,min(600,cast.get("size").num("rows")*16+32))}>
+                        <terminal id={id} options={playerOptions(cast)} class="absolute top-2 left-2 right-2 bottom-2" active={true} />
+                    </div>
+                    <div class="flex items-center gap-3">
+                        <button class={secondary() + " min-w-[88px]"} disabled={!ready || duration <= 0} onClick={() => {
+                            if !ready || duration <= 0 { return }
+                            if atEnd { advance(0,true) }
+                            last = now()
+                            playing = !playing
+                        }}>{playing ? "Pause" : atEnd ? "Replay" : "Play"}</button>
+                        <input type="range" ariaLabel="Playback position" id="recording-position" min={0} max={max(duration,0.001)} step={0.01}
+                            value={"" + position} disabled={!ready || duration <= 0} class="flex-1 h-6 cursor-pointer" onInput={(v: string) => {
+                                if ready { playing = false; advance(parseNumber(v),true) }
+                            }} />
+                        <span class="text-xs text-on-surface-muted tabular-nums">{playbackClock(position) + " / " + playbackClock(duration)}</span>
+                        <div class="flex items-center gap-1" role="group" ariaLabel="Playback speed">
+                            {[0.5,1,2,4].map((value) => (
+                                <button ariaPressed={speed == value}
+                                    class={speed == value ? "px-2 py-1 text-xs rounded-md bg-surface-overlay text-on-surface" : "px-2 py-1 text-xs rounded-md text-on-surface-tertiary hover:text-on-surface-secondary"}
+                                    onClick={() => { if playing { tick() } speed = value }}>{"" + value + "×"}</button>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

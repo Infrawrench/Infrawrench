@@ -1,0 +1,194 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { replace, substring, len } from "std/str"
+import { linodeGet, linodeGetAll, trailingId } from "./api"
+import { linodeSizeOptions } from "./create"
+
+export func enrichDetail(cfg: Json, http: HttpHostServices, getCatalog: () => Json, resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    id := trailingId(resource.text("id"))
+    if id == "" { return resource }
+
+    existingOutputs := resource.get("resolvedOutputs")
+    var outputs = existingOutputs.kind() == "object" ? existingOutputs : Json {}
+
+    if rtId == "linode" {
+        catRes := getCatalog()
+        if catRes.flag("ok") {
+            catalog := catRes.get("catalog")
+            region := resource.get("fields").text("region")
+            var plans: Json[] = []
+            for s in linodeSizeOptions(catalog, false) {
+                var plan = s
+                sid := s.text("id")
+                for lt in catalog.rows("linodeTypes") {
+                    if lt.text("id") == sid {
+                        for rp in lt.rows("region_prices") {
+                            if rp.text("id") == region && rp.get("monthly").kind() == "number" {
+                                plan = plan.set("priceMonthly", rp.get("monthly"))
+                                break
+                            }
+                        }
+                        break
+                    }
+                }
+                plans.push(plan)
+            }
+            outputs = outputs.set("__plans__", jsonValue(jsonValue(plans).encode()))
+        }
+
+        imgRes := linodeGetAll(cfg, http, "/images", "data", Json {}, Json {}, true)
+        if imgRes.flag("ok") {
+            var opts: Json[] = []
+            for img in imgRes.rows("items") {
+                if img.text("status") != "available" || img.flag("deprecated") { continue }
+                isPub := img.flag("is_public")
+                imgId := img.text("id")
+                opts.push(Json {
+                    id: imgId,
+                    label: img.text("label") != "" ? img.text("label") : imgId,
+                    category: isPub ? (img.text("vendor") != "" ? img.text("vendor") : "Other") : "My Images",
+                    isOwned: !isPub
+                })
+            }
+            outputs = outputs.set("__images__", jsonValue(jsonValue(opts).encode()))
+        }
+
+        if resource.get("fields").get("backupsEnabled").kind() == "boolean" && resource.get("fields").flag("backupsEnabled") {
+            bRes := linodeGet(cfg, http, "/linode/instances/" + id + "/backups", Json {}, Json {})
+            if bRes.flag("ok") {
+                bBody := bRes.get("body")
+                var rawBackups: Json[] = []
+                snap := bBody.get("snapshot")
+                if snap.kind() == "object" && snap.get("current").kind() == "object" {
+                    rawBackups.push(snap.get("current"))
+                }
+                for ab in bBody.rows("automatic") { rawBackups.push(ab) }
+                var list: Json[] = []
+                for b in rawBackups {
+                    avail := b.get("available")
+                    if avail.kind() == "boolean" && !avail.asBool() { continue }
+                    lbl := b.text("label") != "" ? b.text("label") : "Automatic backup"
+                    cRaw := b.text("created")
+                    cShort := len(cRaw) >= 16 ? replace(substring(cRaw, 0, 16), "T", " ") : replace(cRaw, "T", " ")
+                    list.push(Json {
+                        id: b.num("id"),
+                        label: lbl + " (" + cShort + ")"
+                    })
+                }
+                outputs = outputs.set("__backups__", jsonValue(jsonValue(list).encode()))
+            }
+        }
+
+        trRes := linodeGet(cfg, http, "/linode/instances/" + id + "/transfer", Json {}, Json {})
+        if trRes.flag("ok") {
+            outputs = outputs.set("__transfer__", jsonValue(trRes.get("body").encode()))
+        }
+        return resource.set("resolvedOutputs", outputs)
+    }
+
+    if rtId == "nodebalancer" {
+        cfgRes := linodeGetAll(cfg, http, "/nodebalancers/" + id + "/configs", "data", Json {}, Json {}, false)
+        if cfgRes.flag("ok") {
+            var withNodes: Json[] = []
+            for c in cfgRes.rows("items") {
+                cid := c.text("id")
+                nRes := linodeGetAll(cfg, http, "/nodebalancers/" + id + "/configs/" + cid + "/nodes", "data", Json {}, Json {}, false)
+                var nodes: Json[] = []
+                if nRes.flag("ok") {
+                    for n in nRes.rows("items") {
+                        nodes.push(Json {
+                            id: n.num("id"),
+                            label: n.text("label"),
+                            address: n.text("address"),
+                            status: n.text("status"),
+                            weight: n.num("weight"),
+                            mode: n.text("mode")
+                        })
+                    }
+                }
+                withNodes.push(Json {
+                    id: c.num("id"),
+                    port: c.num("port"),
+                    protocol: c.text("protocol"),
+                    algorithm: c.text("algorithm"),
+                    check: c.text("check"),
+                    nodes
+                })
+            }
+            outputs = outputs.set("__configs__", jsonValue(jsonValue(withNodes).encode()))
+        }
+        return resource.set("resolvedOutputs", outputs)
+    }
+
+    if rtId == "firewall" {
+        fwRes := linodeGet(cfg, http, "/networking/firewalls/" + id, Json {}, Json {})
+        if fwRes.flag("ok") {
+            rules := fwRes.get("body").get("rules")
+            if rules.kind() == "object" {
+                outputs = outputs.set("__rules__", jsonValue(Json {
+                    inbound: rules.rows("inbound"),
+                    outbound: rules.rows("outbound")
+                }.encode()))
+            }
+        }
+        devRes := linodeGetAll(cfg, http, "/networking/firewalls/" + id + "/devices", "data", Json {}, Json {}, false)
+        if devRes.flag("ok") {
+            var devs: Json[] = []
+            for d in devRes.rows("items") {
+                ent := d.get("entity")
+                hasEnt := ent.kind() == "object"
+                entId := hasEnt ? ent.num("id") : 0
+                entLbl := hasEnt && ent.text("label") != "" ? ent.text("label") :
+                    (hasEnt && ent.get("id").present() ? ent.text("id") : d.text("id"))
+                devs.push(Json {
+                    deviceId: d.num("id"),
+                    id: entId,
+                    label: entLbl,
+                    "type": hasEnt ? ent.text("type") : ""
+                })
+            }
+            outputs = outputs.set("__devices__", jsonValue(jsonValue(devs).encode()))
+        }
+        return resource.set("resolvedOutputs", outputs)
+    }
+
+    if rtId == "vpc" {
+        vRes := linodeGet(cfg, http, "/vpcs/" + id, Json {}, Json {})
+        if vRes.flag("ok") {
+            var subs: Json[] = []
+            for s in vRes.get("body").rows("subnets") {
+                subs.push(Json {
+                    id: s.num("id"),
+                    label: s.text("label"),
+                    ipv4: s.text("ipv4"),
+                    linodes: s.rows("linodes").length
+                })
+            }
+            outputs = outputs.set("__subnets__", jsonValue(jsonValue(subs).encode()))
+        }
+        return resource.set("resolvedOutputs", outputs)
+    }
+
+    if rtId == "account" {
+        accRes := linodeGet(cfg, http, "/account", Json {}, Json {})
+        if accRes.flag("ok") {
+            outputs = outputs.set("__promotions__", jsonValue(jsonValue(accRes.get("body").rows("active_promotions")).encode()))
+        }
+        trRes := linodeGet(cfg, http, "/account/transfer", Json {}, Json {})
+        if trRes.flag("ok") {
+            outputs = outputs.set("__regionTransfers__", jsonValue(jsonValue(trRes.get("body").rows("region_transfers")).encode()))
+        }
+        return resource.set("resolvedOutputs", outputs)
+    }
+
+    if rtId == "invoice" {
+        itRes := linodeGetAll(cfg, http, "/account/invoices/" + id + "/items", "data", Json {}, Json {}, false)
+        if itRes.flag("ok") {
+            outputs = outputs.set("__items__", jsonValue(jsonValue(itRes.rows("items")).encode()))
+        }
+        return resource.set("resolvedOutputs", outputs)
+    }
+
+    return resource
+}

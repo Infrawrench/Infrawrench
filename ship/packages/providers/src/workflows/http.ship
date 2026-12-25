@@ -1,0 +1,272 @@
+import { fromBase64 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { len, split } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { min } from "std/math"
+import { resolveUrl } from "std/url"
+import { HostReply, Interaction, masked, review } from "./interaction"
+
+export struct HttpTransport {
+    send?: async (req: Json) => Json
+}
+
+func preview(request: Json, url: Json, secrets: string[]) Json {
+    if !includes(["https","http"],url.text("scheme")) || url.flag("credentials") {
+        return Json { "error": "Unsupported network destination." }
+    }
+    address := split(url.text("href"),"#")[0]
+    if address != masked(address,secrets) {
+        return Json { "error": "Put credentials in a header, outside the URL." }
+    }
+    source := request.get("headers")
+    var headers = Json {}
+    var confidential = secrets.length > 0
+    for name in source.keys() {
+        sensitive := testPattern("authorization|token|cookie|api[-_]key|secret","i",name)
+        if sensitive { confidential = true }
+        headers = headers.set(name,sensitive ? "[hidden]" : masked(source.text(name),secrets))
+    }
+    if confidential && url.text("scheme") == "http" {
+        return Json { "error": "Use HTTPS for credentialed requests." }
+    }
+    var details = Json { url: address, headers }
+    if request.text("bodyBase64") != "" {
+        bytes := fromBase64(request.text("bodyBase64"))
+        body := bytes.text()
+        if len(body) > 4096 || !bytes.validUtf8() {
+            return Json { "error": "Request body cannot be displayed for review." }
+        }
+        details = details.set("body",masked(body,secrets))
+    }
+    method := request.text("method")
+    return Json { network: true, operation: method, provider: "HTTP", account: url.text("origin"),
+        accountId: "", resourceType: "Network request", details: details.pretty(), writing: !includes(["HEAD","GET"],method) }
+}
+
+func redirect(request: Json, url: Json, location: string, status: number) Json {
+    next := resolveUrl(location,url.text("href"))
+    if url.text("scheme") == "https" && next.text("scheme") != "https" {
+        return Json { "error": "Refusing to redirect to an insecure connection." }
+    }
+    var outgoing = request.set("url",next.text("href"))
+    method := request.text("method")
+    if (status == 303 && method != "HEAD") || ((status == 301 || status == 302) && method == "POST") {
+        outgoing = outgoing.set("method","GET").dropKey("bodyBase64").set("headers",request.get("headers").dropKey("content-type"))
+    }
+    if next.text("origin") != url.text("origin") {
+        if outgoing.text("bodyBase64") != "" {
+            return Json { "error": "Refusing to redirect a request body to another origin." }
+        }
+        outgoing = outgoing.set("headers",Json {})
+    }
+    return outgoing
+}
+
+export func reviewedFetch(ui: Interaction, transport: HttpTransport) async (input: Json) => HostReply {
+    var requests = 0
+    return (input: Json) => {
+        if !ui.interactive { return HostReply.Err("Network requests require an interactive run.") }
+        var request = input.merge(Json { redirect: "manual", timeoutMs: min(input.num("timeoutMs"),30000), maxBytes: min(input.num("maxBytes"),4194304) })
+        for hop := 0; hop <= 5; hop++ {
+            requests += 1
+            if requests > 50 { return HostReply.Err("Network request limit reached.") }
+            url := resolveUrl(request.text("url"),"")
+            details := preview(request,url,ui.secrets)
+            if details.text("error") != "" { return HostReply.Err(details.text("error")) }
+            if !review(ui,details) { return HostReply.Err("Network request declined.") }
+            outgoing := request.set("url",split(url.text("href"),"#")[0])
+            var response = Json {}
+            if transport.send != null {
+                response = transport.send(outgoing)
+            } else {
+                response = fetchOnce(outgoing)
+            }
+            if !response.present() { return HostReply.Err("Network request failed.") }
+            location := response.get("headers").text("location")
+            status := response.num("status")
+            if location == "" || input.text("redirect") == "manual" || !includes([301,302,303,307,308],status) {
+                return HostReply.Ok(response.set("redirected",hop > 0))
+            }
+            request = redirect(request,url,location,status)
+            if request.text("error") != "" { return HostReply.Err(request.text("error")) }
+        }
+        return HostReply.Err("Too many network redirects.")
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, fail } from "std/testing"
+    import { utf8 } from "std/bytes"
+    import { jsonValue, readJson } from "std/json"
+    import { Session, session } from "std/session"
+    import { contains, endsWith } from "std/str"
+    import { interaction } from "./interaction"
+
+    func makeFetchReq(url: string, method: string, headers: Json, timeoutMs: number, bodyBase64: string) Json {
+        var req = Json {
+            url,
+            method,
+            headers,
+            timeoutMs,
+            maxBytes: 1048576,
+            redirect: "follow"
+        }
+        if bodyBase64 != "" {
+            req = req.set("bodyBase64", jsonValue(bodyBase64))
+        }
+        return req
+    }
+
+    func reviewSession(allow: bool, reviews: Json[]) Session {
+        var pending = jsonValue(null)
+        return session(
+            (line: string) => {
+                frame := readJson(line)
+                if frame.get("question").present() {
+                    pending = frame.get("question")
+                }
+                return true
+            },
+            () => {
+                question := pending
+                pending = jsonValue(null)
+                reviews.push(question)
+                if allow {
+                    return jsonValue(question.text("id")).encode()
+                }
+                return "null"
+            }
+        )
+    }
+
+    func syntheticTransport(sent: Json[], redirectStatus: number) HttpTransport {
+        return HttpTransport {
+            send: (req: Json) => {
+                sent.push(req)
+                isRedir := endsWith(req.text("url"), "/redirect")
+                hdrs := isRedir ? Json { location: "https://cdn.example.org/content" } : Json {}
+                return Json {
+                    status: isRedir ? redirectStatus : 200,
+                    statusText: "ok",
+                    url: req.text("url"),
+                    redirected: false,
+                    headers: hdrs,
+                    bodyBase64: utf8("synthetic response").base64()
+                }
+            }
+        }
+    }
+
+    func unwrapHttpOk(reply: HostReply) Json {
+        var out = jsonValue(null)
+        match reply {
+            HostReply.Ok(val) => { out = val },
+            HostReply.Void => fail("expected HostReply.Ok, got Void"),
+            HostReply.Err(msg) => fail("expected HostReply.Ok, got Err: " + msg),
+        }
+        return out
+    }
+
+    func unwrapHttpErr(reply: HostReply) string {
+        var out = ""
+        match reply {
+            HostReply.Err(msg) => { out = msg },
+            HostReply.Ok(val) => fail("expected HostReply.Err, got Ok: " + val.encode()),
+            HostReply.Void => fail("expected HostReply.Err, got Void"),
+        }
+        return out
+    }
+
+    [test]
+    func reviewed_fetch_enforces_bodies_credentials_redirect_boundaries_and_timeouts() {
+        var reviews: Json[] = []
+        var sent: Json[] = []
+        port := reviewSession(true, reviews)
+        send := reviewedFetch(interaction(port, true, Json { key: "fake-token" }), syntheticTransport(sent, 302))
+
+        for badUrl in [
+            "http://example.org",
+            "https://example.org/fake-token",
+            "https://u:pwd@example.org"
+        ] {
+            errMsg := unwrapHttpErr(send(makeFetchReq(badUrl, "GET", Json {}, 15000, "")))
+            assert(errMsg != "")
+        }
+        assertEq(sent.length, 0)
+
+        postReq := makeFetchReq(
+            "https://example.org/",
+            "POST",
+            Json { "x-trace": "fake-token" },
+            60000,
+            utf8("fake-token").base64()
+        )
+        postRes := unwrapHttpOk(send(postReq))
+        assertEq(postRes.num("status"), 200)
+        assertEq(reviews.length, 1)
+        assertEq(reviews[0].flag("writing"), true)
+        assertContains(reviews[0].text("details"), "[assigned secret]")
+        assert(!contains(reviews[0].encode(), "fake-token"))
+        assert(sent[0].num("timeoutMs") <= 30000)
+
+        redirPort := reviewSession(true, reviews)
+        redirected := reviewedFetch(interaction(redirPort, true, Json {}), syntheticTransport(sent, 307))
+        redirErr := unwrapHttpErr(
+            redirected(makeFetchReq("https://example.org/redirect", "POST", Json { "x-trace": "t" }, 15000, "YWJj"))
+        )
+        assertContains(redirErr, "body")
+        assertEq(sent.length, 2)
+    }
+
+    [test]
+    func reviewed_fetch_reviews_each_redirect_hop_and_strips_cross_origin_headers() {
+        var reviews: Json[] = []
+        var sent: Json[] = []
+        port := reviewSession(true, reviews)
+        send := reviewedFetch(interaction(port, true, Json {}), syntheticTransport(sent, 302))
+
+        res := unwrapHttpOk(
+            send(
+                makeFetchReq(
+                    "https://api.example.org/redirect",
+                    "GET",
+                    Json { authorization: "Bearer fixture", "x-trace": "internal" },
+                    15000,
+                    ""
+                )
+            )
+        )
+        assertEq(res.num("status"), 200)
+        assertEq(res.flag("redirected"), true)
+        assertEq(fromBase64(res.text("bodyBase64")).text(), "synthetic response")
+
+        assertEq(reviews.length, 2)
+        assertEq(reviews[0].text("account"), "https://api.example.org")
+        assertEq(reviews[1].text("account"), "https://cdn.example.org")
+        assert(!contains(reviews[0].encode(), "Bearer fixture"))
+        assert(!contains(reviews[1].encode(), "Bearer fixture"))
+
+        assertEq(sent.length, 2)
+        assertEq(sent[0].text("redirect"), "manual")
+        assertEq(sent[1].text("redirect"), "manual")
+        assertEq(sent[1].get("headers").keys().length, 0)
+    }
+
+    [test]
+    func reviewed_fetch_rejects_denied_unreviewable_and_unattended_requests_without_transport() {
+        var reviews: Json[] = []
+        var sent: Json[] = []
+        denyPort := reviewSession(false, reviews)
+        interactiveSend := reviewedFetch(interaction(denyPort, true, Json {}), syntheticTransport(sent, 302))
+        unattendedSend := reviewedFetch(interaction(denyPort, false, Json {}), syntheticTransport(sent, 302))
+
+        assert(unwrapHttpErr(interactiveSend(makeFetchReq("https://example.org", "GET", Json {}, 15000, ""))) != "")
+        assert(unwrapHttpErr(interactiveSend(makeFetchReq("file:///tmp/foo", "GET", Json {}, 15000, ""))) != "")
+        assert(unwrapHttpErr(unattendedSend(makeFetchReq("https://example.org", "GET", Json {}, 15000, ""))) != "")
+
+        assertEq(reviews.length, 1)
+        assertEq(sent.length, 0)
+    }
+}

@@ -1,0 +1,28 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.depot.dev"
+}
+
+func mapComponent(name: string) Json {
+    if name == "Dashboard" { return jsonValue(null) }
+    if name == "us-east-1" || name == "eu-central-1" {
+        return Json { regions: [name], services: ["Container builds"] }
+    }
+    if name == "API" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    all := parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+    var unresolved: Json[] = []
+    for inc in all {
+        if inc.text("state") != "resolved" && inc.text("resolvedAt") == "" {
+            unresolved.push(inc)
+        }
+    }
+    return unresolved
+}

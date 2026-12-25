@@ -1,0 +1,561 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8, fromBase64 } from "std/bytes"
+import { randomBytesHex } from "std/crypto"
+import { fetchOnce } from "std/host"
+import {
+    trim, split, join, len, substring, startsWith, contains, toLower
+} from "std/str"
+import { floor, min } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { Dict, includes, sorted, compareText } from "std/collections"
+import {
+    pathEncode, requireListPage, listTruncatedError, followableLink
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { md5Hex } from "./md5"
+
+const DEFAULT_BASE_URL = "https://cloud.mongodb.com"
+const DEFAULT_API_VERSION = "2023-01-01"
+const API_PREFIX = "/api/atlas/v2"
+const VENDOR = "MongoDB Atlas"
+const SERVICE_ACCOUNT_PREFIX = "mdb_sa_id_"
+const PAGE_SIZE = 500
+const MAX_PAGES = 100
+const HEX_CHARS = "0123456789abcdef"
+
+export func defaultBaseUrl() string { return DEFAULT_BASE_URL }
+export func defaultApiVersion() string { return DEFAULT_API_VERSION }
+export func vendorName() string { return VENDOR }
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func atlasVersion(version: string) Json {
+    return Json { Accept: "application/vnd.atlas." + version + "+json" }
+}
+
+export func authFromCredentials(credentials: Json) Json {
+    id := trim(credentials.text("clientId"))
+    secret := trim(credentials.text("clientSecret"))
+    if id == "" || secret == "" {
+        return Json {
+            ok: false,
+            auth: null,
+            error: "MongoDB Atlas plugin: enter a service account client ID and secret, or an API key's public and private key"
+        }
+    }
+    if startsWith(id, SERVICE_ACCOUNT_PREFIX) {
+        return Json {
+            ok: true,
+            auth: Json { kind: "service-account", clientId: id, clientSecret: secret },
+            error: ""
+        }
+    }
+    return Json {
+        ok: true,
+        auth: Json { kind: "api-key", publicKey: id, privateKey: secret },
+        error: ""
+    }
+}
+
+export func contextFromCredentials(credentials: Json) Json {
+    aRes := authFromCredentials(credentials)
+    if !aRes.flag("ok") {
+        return Json { ok: false, ctx: null, error: aRes.text("error") }
+    }
+    return Json {
+        ok: true,
+        ctx: Json {
+            auth: aRes.get("auth"),
+            baseUrl: DEFAULT_BASE_URL,
+            caCert: credentials.text("caCert")
+        },
+        error: ""
+    }
+}
+
+func headerLookup(headers: Json, wanted: string) string {
+    if headers.kind() != "object" { return "" }
+    low := toLower(wanted)
+    for k in headers.keys() {
+        if toLower(k) == low { return headers.text(k) }
+    }
+    return ""
+}
+
+func sendRaw(ctx: Json, req: Json, httpService: HttpHostServices) Json {
+    url := req.text("url")
+    method := req.text("method")
+    headers := req.get("headers")
+    hasBody := req.get("body").kind() == "string"
+    caCert := ctx.text("caCert")
+
+    if httpService.request != null {
+        var payload = Json { url, method, headers }
+        if hasBody { payload = payload.set("body", req.get("body")) }
+        if caCert != "" { payload = payload.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(payload)
+        if !res.present() {
+            return Json { status: 0, headers: Json {}, body: "Network error for " + url }
+        }
+        return Json {
+            status: res.num("status"),
+            headers: res.get("headers").kind() == "object" ? res.get("headers") : Json {},
+            body: res.text("body")
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(req.text("body")).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { status: 0, headers: Json {}, body: "Network error for " + url }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    bodyText := bytes.present() ? bytes.text() : ""
+    return Json {
+        status: res.num("status"),
+        headers: res.get("headers").kind() == "object" ? res.get("headers") : Json {},
+        body: bodyText
+    }
+}
+
+func describeError(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        var msg = parsed.text("detail")
+        if msg == "" { msg = parsed.text("error_description") }
+        if msg == "" { msg = parsed.text("reason") }
+        if msg == "" { msg = parsed.text("errorCode") }
+        if msg != "" {
+            return len(msg) > 500 ? substring(msg, 0, 500) : msg
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func errorCodeOf(body: string) string {
+    parsed := readJson(body)
+    return parsed.kind() == "object" ? parsed.text("errorCode") : ""
+}
+
+func hexPad8(n: number) string {
+    var val = floor(n)
+    var out = ""
+    var i = 0
+    for i < 8 {
+        d := val % 16
+        out = substring(HEX_CHARS, d, d + 1) + out
+        val = floor(val / 16)
+        i = i + 1
+    }
+    return out
+}
+
+export func parseDigestChallenge(value: string) Json {
+    top := findMatches("^\\s*Digest\\s+(.*)$", "i", value).list()
+    if top.length == 0 || top[0].list().length < 2 {
+        return Json { ok: false, challenge: null }
+    }
+    rest := top[0].list()[1].asText()
+    matches := findMatches("([a-zA-Z]+)\\s*=\\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\"|([^,\\s]*))", "", rest).list()
+    var params = Json {}
+    for m in matches {
+        parts := m.list()
+        if parts.length < 2 { continue }
+        k := toLower(parts[1].asText())
+        v := (parts.length > 2 && parts[2].present() && parts[2].kind() == "string") ? parts[2].asText() : (parts.length > 3 ? parts[3].asText() : "")
+        params = params.set(k, jsonValue(v))
+    }
+    nonce := params.text("nonce")
+    if nonce == "" { return Json { ok: false, challenge: null } }
+    var qops: string[] = []
+    for q in split(params.text("qop"), ",") {
+        t := trim(q)
+        if t != "" { qops.push(t) }
+    }
+    qop := includes(qops, "auth") ? "auth" : (qops.length > 0 ? qops[0] : "")
+    alg := params.text("algorithm") != "" ? params.text("algorithm") : "MD5"
+    var ch = Json {
+        realm: params.text("realm"),
+        nonce,
+        qop,
+        algorithm: alg,
+        nc: 0
+    }
+    if params.text("opaque") != "" {
+        ch = ch.set("opaque", jsonValue(params.text("opaque")))
+    }
+    return Json { ok: true, challenge: ch }
+}
+
+export func digestAuthorization(
+    challenge: Json,
+    user: string,
+    password: string,
+    method: string,
+    uri: string,
+    cnonceArg: string
+) Json {
+    nextNc := challenge.num("nc") + 1
+    nc := hexPad8(nextNc)
+    cnonce := cnonceArg != "" ? cnonceArg : randomBytesHex(8)
+    realm := challenge.text("realm")
+    nonce := challenge.text("nonce")
+    qop := challenge.text("qop")
+    alg := challenge.text("algorithm") != "" ? challenge.text("algorithm") : "MD5"
+
+    ha1 := md5Hex(user + ":" + realm + ":" + password)
+    ha2 := md5Hex(method + ":" + uri)
+    resp := qop != "" ? md5Hex(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":" + qop + ":" + ha2) : md5Hex(ha1 + ":" + nonce + ":" + ha2)
+
+    var parts: string[] = [
+        "username=\"" + user + "\"",
+        "realm=\"" + realm + "\"",
+        "nonce=\"" + nonce + "\"",
+        "uri=\"" + uri + "\"",
+        "algorithm=" + alg,
+        "response=\"" + resp + "\""
+    ]
+    if qop != "" {
+        parts.push("qop=" + qop)
+        parts.push("nc=" + nc)
+        parts.push("cnonce=\"" + cnonce + "\"")
+    }
+    opaque := challenge.text("opaque")
+    if opaque != "" {
+        parts.push("opaque=\"" + opaque + "\"")
+    }
+    return Json {
+        header: "Digest " + join(parts, ", "),
+        challenge: challenge.set("nc", jsonValue(nextNc))
+    }
+}
+
+func serviceAccountToken(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    forceRefresh: bool,
+    httpService: HttpHostServices
+) Json {
+    auth := ctx.get("auth")
+    clientId := auth.text("clientId")
+    clientSecret := auth.text("clientSecret")
+    baseUrl := ctx.text("baseUrl")
+    key := baseUrl + "|" + clientId + "|" + md5Hex(clientSecret)
+    if !forceRefresh && tokenCache.has(key) {
+        cached := tokenCache.getOr(key, Json {})
+        if cached.num("expiresAt") - 60000 > now() {
+            return Json { ok: true, status: 200, token: cached.text("token"), error: "", errorCode: "" }
+        }
+    }
+    basic := utf8(clientId + ":" + clientSecret).base64()
+    res := sendRaw(ctx, Json {
+        url: baseUrl + "/api/oauth/token",
+        method: "POST",
+        headers: Json {
+            Authorization: "Basic " + basic,
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json"
+        },
+        body: "grant_type=client_credentials"
+    }, httpService)
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        mappedStatus := status == 400 ? 401 : status
+        return Json {
+            ok: false,
+            status: mappedStatus,
+            token: "",
+            error: "MongoDB Atlas rejected the service account (HTTP " + status + "): " + describeError(res.text("body")),
+            errorCode: "SERVICE_ACCOUNT_TOKEN"
+        }
+    }
+    parsed := readJson(res.text("body"))
+    accessToken := parsed.text("access_token")
+    if accessToken == "" {
+        return Json { ok: false, status: 0, token: "", error: "MongoDB Atlas returned no access token", errorCode: "" }
+    }
+    expiresIn := parsed.num("expires_in") > 0 ? parsed.num("expires_in") : 3600
+    tokenCache.put(key, Json {
+        token: accessToken,
+        expiresAt: now() + expiresIn * 1000
+    })
+    return Json { ok: true, status: 200, token: accessToken, error: "", errorCode: "" }
+}
+
+func buildAtlasQuery(query: Json) string {
+    if !query.present() || query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                if item.present() && item.asText() != "" {
+                    parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(item.asText()))
+                }
+            }
+        } else {
+            s := val.asText()
+            if s != "" {
+                parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+            }
+        }
+    }
+    return parts.length > 0 ? join(parts, "&") : ""
+}
+
+func authorizedSend(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    url: string,
+    method: string,
+    askedHeaders: Json,
+    bodyStr: string,
+    hasBody: bool,
+    httpService: HttpHostServices
+) Json {
+    var headers = askedHeaders.kind() == "object" ? askedHeaders : Json {}
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue(headers.text("Accept")))
+    }
+    auth := ctx.get("auth")
+
+    if auth.text("kind") == "service-account" {
+        tRes := serviceAccountToken(ctx, tokenCache, false, httpService)
+        if !tRes.flag("ok") {
+            return Json { ok: false, status: tRes.num("status"), headers: Json {}, body: "", error: tRes.text("error"), errorCode: tRes.text("errorCode") }
+        }
+        headers = headers.set("Authorization", jsonValue("Bearer " + tRes.text("token")))
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyStr)) }
+        res := sendRaw(ctx, req, httpService)
+        if res.num("status") != 401 {
+            return Json { ok: true, status: res.num("status"), headers: res.get("headers"), body: res.text("body"), error: "", errorCode: "" }
+        }
+        tRes2 := serviceAccountToken(ctx, tokenCache, true, httpService)
+        if !tRes2.flag("ok") {
+            return Json { ok: false, status: tRes2.num("status"), headers: Json {}, body: "", error: tRes2.text("error"), errorCode: tRes2.text("errorCode") }
+        }
+        headers = headers.set("Authorization", jsonValue("Bearer " + tRes2.text("token")))
+        req = req.set("headers", headers)
+        res2 := sendRaw(ctx, req, httpService)
+        return Json { ok: true, status: res2.num("status"), headers: res2.get("headers"), body: res2.text("body"), error: "", errorCode: "" }
+    }
+
+    publicKey := auth.text("publicKey")
+    privateKey := auth.text("privateKey")
+    baseUrl := ctx.text("baseUrl")
+    uri := startsWith(url, baseUrl) ? substring(url, len(baseUrl), len(url)) : url
+    cacheKey := baseUrl + "|" + publicKey
+
+    if digestCache.has(cacheKey) {
+        cached := digestCache.getOr(cacheKey, Json {})
+        d := digestAuthorization(cached, publicKey, privateKey, method, uri, "")
+        digestCache.put(cacheKey, d.get("challenge"))
+        headers = headers.set("Authorization", jsonValue(d.text("header")))
+    }
+    var req = Json { url, method, headers }
+    if hasBody { req = req.set("body", jsonValue(bodyStr)) }
+    res := sendRaw(ctx, req, httpService)
+    if res.num("status") != 401 {
+        return Json { ok: true, status: res.num("status"), headers: res.get("headers"), body: res.text("body"), error: "", errorCode: "" }
+    }
+    wwwAuth := headerLookup(res.get("headers"), "www-authenticate")
+    chRes := parseDigestChallenge(wwwAuth)
+    if !chRes.flag("ok") {
+        return Json { ok: true, status: res.num("status"), headers: res.get("headers"), body: res.text("body"), error: "", errorCode: "" }
+    }
+    d2 := digestAuthorization(chRes.get("challenge"), publicKey, privateKey, method, uri, "")
+    digestCache.put(cacheKey, d2.get("challenge"))
+    headers = headers.set("Authorization", jsonValue(d2.text("header")))
+    req = req.set("headers", headers)
+    res2 := sendRaw(ctx, req, httpService)
+    return Json { ok: true, status: res2.num("status"), headers: res2.get("headers"), body: res2.text("body"), error: "", errorCode: "" }
+}
+
+export func atlasRequest(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    method: string,
+    pathOrUrl: string,
+    opts: Json,
+    httpService: HttpHostServices
+) Json {
+    isFullUrl := startsWith(pathOrUrl, "http://") || startsWith(pathOrUrl, "https://")
+    basePath := isFullUrl ? pathOrUrl : ctx.text("baseUrl") + API_PREFIX + pathOrUrl
+    qs := buildAtlasQuery(opts.get("query"))
+    url := qs != "" ? (basePath + (contains(basePath, "?") ? "&" : "?") + qs) : basePath
+    errorPath := isFullUrl ? pathOrUrl : API_PREFIX + pathOrUrl
+
+    var headers = atlasVersion(DEFAULT_API_VERSION)
+    extraHeaders := opts.get("headers")
+    if extraHeaders.kind() == "object" {
+        for hk in extraHeaders.keys() {
+            headers = headers.set(hk, jsonValue(extraHeaders.text(hk)))
+        }
+    }
+    hasBody := opts.get("body").exists() && opts.get("body").present()
+    bodyStr := hasBody ? (opts.get("body").kind() == "string" ? opts.text("body") : opts.get("body").encode()) : ""
+
+    sent := authorizedSend(ctx, tokenCache, digestCache, url, method, headers, bodyStr, hasBody, httpService)
+    if !sent.flag("ok") {
+        return Json { ok: false, status: sent.num("status"), body: null, error: sent.text("error"), errorCode: sent.text("errorCode") }
+    }
+    status := sent.num("status")
+    rawBody := sent.text("body")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            error: "MongoDB Atlas API error " + status + " for " + method + " " + errorPath + ": " + describeError(rawBody),
+            errorCode: errorCodeOf(rawBody)
+        }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, body: null, error: "", errorCode: "" }
+    }
+    return Json { ok: true, status, body: readJson(rawBody), error: "", errorCode: "" }
+}
+
+export func atlasGet(ctx: Json, tokenCache: Dict<Json>, digestCache: Dict<Json>, path: string, opts: Json, httpService: HttpHostServices) Json {
+    return atlasRequest(ctx, tokenCache, digestCache, "GET", path, opts, httpService)
+}
+
+export func atlasPost(ctx: Json, tokenCache: Dict<Json>, digestCache: Dict<Json>, path: string, opts: Json, httpService: HttpHostServices) Json {
+    return atlasRequest(ctx, tokenCache, digestCache, "POST", path, opts, httpService)
+}
+
+export func atlasPatch(ctx: Json, tokenCache: Dict<Json>, digestCache: Dict<Json>, path: string, opts: Json, httpService: HttpHostServices) Json {
+    return atlasRequest(ctx, tokenCache, digestCache, "PATCH", path, opts, httpService)
+}
+
+export func atlasDelete(ctx: Json, tokenCache: Dict<Json>, digestCache: Dict<Json>, path: string, opts: Json, httpService: HttpHostServices) Json {
+    return atlasRequest(ctx, tokenCache, digestCache, "DELETE", path, opts, httpService)
+}
+
+export func atlasGetAll(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    path: string,
+    listKey: string,
+    opts: Json,
+    httpService: HttpHostServices
+) Json {
+    var out: Json[] = []
+    baseQuery := opts.get("query").kind() == "object" ? opts.get("query") : Json {}
+    stopBeforeEndDate := opts.text("stopBeforeEndDate")
+    var pageNum = 1
+    for pageNum <= MAX_PAGES {
+        q := baseQuery.merge(Json { pageNum, itemsPerPage: PAGE_SIZE })
+        reqOpts := opts.kind() == "object" ? opts.set("query", q) : Json { query: q }
+        res := atlasGet(ctx, tokenCache, digestCache, path, reqOpts, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), errorCode: res.text("errorCode") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, VENDOR, path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error"), errorCode: "" }
+        }
+        batch := checked.rows("items")
+        for item in batch {
+            out.push(item)
+        }
+        if stopBeforeEndDate != "" && batch.length > 0 {
+            lastEnd := batch[batch.length - 1].text("endDate")
+            lastDay := len(lastEnd) >= 10 ? substring(lastEnd, 0, 10) : lastEnd
+            if lastDay != "" && lastDay < stopBeforeEndDate {
+                return Json { ok: true, status: 200, items: out, error: "", errorCode: "" }
+            }
+        }
+        totalVal := body.get("totalCount")
+        if totalVal.kind() == "number" && out.length >= totalVal.asNum() {
+            return Json { ok: true, status: 200, items: out, error: "", errorCode: "" }
+        }
+        if batch.length < PAGE_SIZE {
+            return Json { ok: true, status: 200, items: out, error: "", errorCode: "" }
+        }
+        pageNum = pageNum + 1
+    }
+    errRes := listTruncatedError(VENDOR, path, out.length, MAX_PAGES, 0)
+    return Json { ok: false, status: 0, items: [], error: errRes.errorMessage(), errorCode: "" }
+}
+
+export func listShardedSnapshots(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    groupId: string,
+    clusterName: string,
+    httpService: HttpHostServices
+) Json {
+    relPath := "/groups/" + pathEncode(groupId) + "/clusters/" + pathEncode(clusterName) + "/backup/snapshots/shardedClusters"
+    var currentUrl = ctx.text("baseUrl") + API_PREFIX + relPath
+    var out: Json[] = []
+    var page = 0
+    for page < MAX_PAGES {
+        res := atlasGet(ctx, tokenCache, digestCache, currentUrl, Json {}, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), errorCode: res.text("errorCode") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, VENDOR, relPath, "results")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error"), errorCode: "" }
+        }
+        batch := checked.rows("items")
+        for item in batch {
+            out.push(item)
+        }
+        var nextHref = ""
+        for link in body.rows("links") {
+            if link.text("rel") == "next" && link.text("href") != "" {
+                nextHref = link.text("href")
+                break
+            }
+        }
+        if nextHref == "" {
+            totalVal := body.get("totalCount")
+            if page == 0 && totalVal.kind() == "number" && totalVal.asNum() > batch.length {
+                errRes := listTruncatedError(VENDOR, "/groups/{groupId}/clusters/{clusterName}/backup/snapshots/shardedClusters", batch.length, 0, 0)
+                return Json { ok: false, status: 0, items: [], error: errRes.errorMessage(), errorCode: "" }
+            }
+            return Json { ok: true, status: 200, items: out, error: "", errorCode: "" }
+        }
+        linkCheck := followableLink(nextHref, currentUrl, VENDOR, relPath, [])
+        if !linkCheck.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: linkCheck.text("error"), errorCode: "" }
+        }
+        currentUrl = linkCheck.text("url")
+        page = page + 1
+    }
+    errRes := listTruncatedError(VENDOR, relPath, out.length, MAX_PAGES, 0)
+    return Json { ok: false, status: 0, items: [], error: errRes.errorMessage(), errorCode: "" }
+}
+
+export func listOrgs(ctx: Json, tokenCache: Dict<Json>, digestCache: Dict<Json>, httpService: HttpHostServices) Json {
+    res := atlasGetAll(ctx, tokenCache, digestCache, "/orgs", "results", Json {}, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), orgs: [], error: res.text("error") }
+    }
+    var orgs: Json[] = []
+    for o in res.rows("items") {
+        id := o.text("id")
+        if id == "" || o.flag("isDeleted") { continue }
+        oName := o.text("name") != "" ? o.text("name") : id
+        orgs.push(Json { id, name: oName })
+    }
+    sortedOrgs := sorted(orgs, (a: Json, b: Json) => compareText(a.text("name"), b.text("name")))
+    return Json { ok: true, status: 200, orgs: sortedOrgs, error: "" }
+}

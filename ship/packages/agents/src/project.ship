@@ -1,0 +1,106 @@
+import { trim, replace, split, len, toLower, endsWith, substring, startsWith, indexOf } from "std/str"
+import { testPattern } from "std/regex"
+
+export func cloneable(value: string) bool {
+    repo := trim(value)
+    return testPattern("^(https?|ssh|git)://","i",repo) || testPattern("^git@[^:]+:.+","",repo)
+}
+
+export func workspace(repo: string) string {
+    var source = trim(repo)
+    if startsWith(source,"git@") && indexOf(source,":") > 0 {
+        source = substring(source,indexOf(source,":")+1,len(source))
+    }
+    var name = ""
+    for part in split(replace(source,"\\","/"),"/") {
+        if part != "" { name = part }
+    }
+    if endsWith(toLower(name),".git") { name = substring(name,0,len(name)-4) }
+    return name == "" || name == "." || name == ".." ? "project" : name
+}
+
+export func validWorkspace(name: string) bool {
+    return len(name) <= 180 && testPattern("^[a-zA-Z0-9_][a-zA-Z0-9_. -]*$","",name)
+}
+
+export func validProject(name: string, dir: string, repo: string, terminal: bool) string {
+    invalid := "Choose a project and a valid repository."
+    if trim(name) == "" || len(name) > 200 || !validWorkspace(dir) || (terminal && trim(repo) == "") { return invalid }
+    if testPattern("[\\x00-\\x1f\\x7f\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",name + repo) { return invalid }
+    if cloneable(repo) {
+        if testPattern("^[a-z]+://[^/]*:[^/]*@","i",repo) || testPattern("^https?://[^/]+@","i",repo) {
+            return "Use a Git URL without embedded credentials."
+        }
+        if testPattern("[\\s?#]","",repo) { return invalid }
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { padStart } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func cloneable_detects_supported_git_urls() {
+        assert(cloneable("https://example.org/alpha.git"))
+        assert(cloneable("  HTTPS://github.com/acme/repo  "))
+        assert(cloneable("http://example.org/repo.git"))
+        assert(cloneable("ssh://git@example.org/repo.git"))
+        assert(cloneable("git://example.org/repo.git"))
+        assert(cloneable("git@github.com:acme/app.git"))
+        assert(!cloneable(""))
+        assert(!cloneable("file:///tmp/repo"))
+        assert(!cloneable("/local/path/repo"))
+        assert(!cloneable("git@github.com:"))
+    }
+
+    [test]
+    func workspace_derives_directory_name_from_repo() {
+        assertEq(workspace("https://example.org/alpha.git"), "alpha")
+        assertEq(workspace("  https://example.org/org/Alpha.GIT/  "), "Alpha")
+        assertEq(workspace("git@example.invalid:demo.git"), "demo")
+        assertEq(workspace("git@github.com:org/sub/service.git"), "service")
+        assertEq(workspace("C:\\repos\\my-app\\"), "my-app")
+        assertEq(workspace(""), "project")
+        assertEq(workspace("///"), "project")
+        assertEq(workspace("."), "project")
+        assertEq(workspace(".."), "project")
+        assertEq(workspace(".git"), "project")
+    }
+
+    [test]
+    func valid_workspace_enforces_characters_and_length() {
+        assert(validWorkspace("alpha"))
+        assert(validWorkspace("Team_project-1.2 3"))
+        assert(validWorkspace("_hidden"))
+        assert(!validWorkspace(""))
+        assert(!validWorkspace(".hidden"))
+        assert(!validWorkspace("-dash"))
+        assert(!validWorkspace("a/b"))
+        assert(!validWorkspace("bad$name"))
+        assert(validWorkspace(padStart("", 180, "a")))
+        assert(!validWorkspace(padStart("", 181, "a")))
+    }
+
+    [test]
+    func valid_project_rejects_missing_control_chars_and_embedded_credentials() {
+        invalid := "Choose a project and a valid repository."
+        creds := "Use a Git URL without embedded credentials."
+        assertEq(validProject("Console", "alpha", "https://example.org/alpha.git", true), "")
+        assertEq(validProject("Console", "projects", "", false), "")
+        assertEq(validProject("Console", "alpha", "ssh://git@example.org/alpha.git", true), "")
+        assertEq(validProject("Console", "alpha", "", true), invalid)
+        assertEq(validProject("   ", "alpha", "https://example.org/alpha.git", true), invalid)
+        assertEq(validProject("Console", "../escape", "https://example.org/alpha.git", true), invalid)
+        assertEq(validProject("Console", "alpha", "https://user:pass@example.org/alpha.git", true), creds)
+        assertEq(validProject("Console", "alpha", "https://token@example.org/alpha.git", true), creds)
+        assertEq(validProject("Console", "alpha", "ssh://user:pass@example.org/alpha.git", true), creds)
+        assertEq(validProject("Console", "alpha", "https://example.org/alpha.git?token=1", true), invalid)
+        assertEq(validProject("Console", "alpha", "https://example.org/alpha.git#main", true), invalid)
+        assertEq(validProject("Console", "alpha", "https://example.org/alpha repo.git", true), invalid)
+        assertEq(validProject("Bad\nName", "alpha", "https://example.org/alpha.git", true), invalid)
+        assertEq(validProject("Console", "alpha", "/tmp/bad\tdir", false), invalid)
+        assertEq(validProject(padStart("", 201, "x"), "alpha", "https://example.org/alpha.git", true), invalid)
+    }
+}

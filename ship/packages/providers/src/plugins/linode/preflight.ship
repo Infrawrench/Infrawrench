@@ -1,0 +1,163 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { linodeGet } from "./api"
+
+func tokensHelp() Json {
+    return Json {
+        label: "Manage access tokens",
+        url: "https://cloud.linode.com/profile/tokens"
+    }
+}
+
+func scopeObj(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func probeSpecs() Json[] {
+    return [
+        Json {
+            id: "costs",
+            path: "/account/invoices",
+            perms: [scopeObj("account:read_only", "Account: Read Only")]
+        },
+        Json {
+            id: "linodes",
+            path: "/linode/instances",
+            perms: [scopeObj("linodes:read_write", "Linodes: Read/Write")]
+        },
+        Json {
+            id: "volumes",
+            path: "/volumes",
+            perms: [scopeObj("volumes:read_write", "Volumes: Read/Write")]
+        },
+        Json {
+            id: "nodebalancers",
+            path: "/nodebalancers",
+            perms: [scopeObj("nodebalancers:read_write", "NodeBalancers: Read/Write")]
+        },
+        Json {
+            id: "lke",
+            path: "/lke/clusters",
+            perms: [scopeObj("lke:read_write", "Kubernetes: Read/Write")]
+        },
+        Json {
+            id: "object-storage",
+            path: "/object-storage/buckets",
+            perms: [scopeObj("object_storage:read_write", "Object Storage: Read/Write")]
+        },
+        Json {
+            id: "databases",
+            path: "/databases/instances",
+            perms: [scopeObj("databases:read_write", "Databases: Read/Write")]
+        },
+        Json {
+            id: "firewalls",
+            path: "/networking/firewalls",
+            perms: [scopeObj("firewall:read_write", "Firewalls: Read/Write")]
+        },
+        Json {
+            id: "domains",
+            path: "/domains",
+            perms: [scopeObj("domains:read_write", "Domains: Read/Write")]
+        },
+        Json {
+            id: "vpcs",
+            path: "/vpcs",
+            perms: [scopeObj("vpc:read_write", "VPCs: Read/Write")]
+        },
+        Json {
+            id: "ips",
+            path: "/networking/reserved/ips",
+            perms: [scopeObj("ips:read_write", "IPs: Read/Write")]
+        },
+        Json {
+            id: "images",
+            path: "/images",
+            perms: [
+                scopeObj("images:read_write", "Images: Read/Write"),
+                scopeObj("stackscripts:read_write", "StackScripts: Read/Write")
+            ]
+        },
+        Json {
+            id: "monitor",
+            path: "/monitor/services",
+            perms: [scopeObj("monitor:read_only", "Monitor: Read Only")]
+        }
+    ]
+}
+
+export func verifyLinodeCredentials(cfg: Json, http: HttpHostServices) Json {
+    specs := probeSpecs()
+    var identity = ""
+    profRes := linodeGet(cfg, http, "/profile", Json {}, Json {})
+    if profRes.flag("ok") {
+        body := profRes.get("body")
+        identity = body.text("username") != "" ? body.text("username") : body.text("email")
+    } else if profRes.num("status") == 401 {
+        var failedChecks: Json[] = []
+        for s in specs {
+            failedChecks.push(Json {
+                capabilityId: s.text("id"),
+                status: "unknown",
+                message: "Linode rejected the token. Check that it was copied whole and has not expired or been revoked."
+            })
+        }
+        return Json { checks: failedChecks }
+    }
+
+    var checks: Json[] = []
+    probeQuery := Json { page_size: 25 }
+    for s in specs {
+        res := linodeGet(cfg, http, s.text("path"), probeQuery, Json {})
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: s.text("id"), status: "ok" })
+        } else {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                checks.push(Json {
+                    capabilityId: s.text("id"),
+                    status: "missing",
+                    missingPermissions: s.get("perms"),
+                    message: "The token does not have this scope.",
+                    helpLink: tokensHelp()
+                })
+            } else {
+                checks.push(Json {
+                    capabilityId: s.text("id"),
+                    status: "unknown",
+                    message: res.text("error")
+                })
+            }
+        }
+    }
+
+    var out = Json { checks }
+    if identity != "" {
+        out = out.set("identity", jsonValue(identity))
+    }
+    return out
+}
+
+export func linodePolicyTemplate(capabilityIds: string[]) Json {
+    var scopes: string[] = []
+    for s in probeSpecs() {
+        if capabilityIds.length == 0 || includes(capabilityIds, s.text("id")) {
+            for perm in s.rows("perms") {
+                pid := perm.text("id")
+                if pid != "" && !includes(scopes, pid) {
+                    scopes.push(pid)
+                }
+            }
+        }
+    }
+    ordered := sorted(scopes, (a: string, b: string) => compareText(a, b))
+    return Json {
+        formatLabel: "Token scopes",
+        language: "text",
+        document: join(ordered, "\n"),
+        instructions: "In Cloud Manager open your profile, then API Tokens, and create a personal access token. Set each listed area to the access shown and leave the rest at No Access. Choose Read Only everywhere for a read-only account.",
+        helpLink: tokensHelp()
+    }
+}

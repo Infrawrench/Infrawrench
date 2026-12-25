@@ -1,0 +1,137 @@
+import { trim, toLower, indexOf, substring, len, contains, replace } from "std/str"
+import { min } from "std/math"
+import { findMatches } from "std/regex"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func ibmCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "ibmcloud",
+        command,
+        description,
+        destructive
+    }
+}
+
+func snapshotName(volumeId: string, stamp: string) string {
+    lower := toLower(volumeId)
+    tokens := findMatches("[a-z0-9-]+", "", lower).list()
+    var slug = ""
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length == 0 { continue }
+        part := parts[0].asText()
+        if part == "" { continue }
+        slug = slug == "" ? part : slug + "-" + part
+    }
+    for len(slug) > 0 && substring(slug, 0, 1) == "-" {
+        slug = substring(slug, 1, len(slug))
+    }
+    for len(slug) > 0 && substring(slug, len(slug) - 1, len(slug)) == "-" {
+        slug = substring(slug, 0, len(slug) - 1)
+    }
+    slug = replace(slug, "--", "-")
+    slug = substring(slug, 0, min(len(slug), 40))
+    return "iw-" + slug + "-" + stamp
+}
+
+func regionalRef(resource: Json) Json {
+    ext := trim(resource.text("externalId"))
+    slash := indexOf(ext, "/")
+    id := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+    fields := resource.get("fields")
+    region := (slash >= 0 ? substring(ext, 0, slash) : "")
+    if region == "" { region = remediationField(fields, "region") }
+    if id == "" || region == "" || contains(id, "/") {
+        return Json { ok: false }
+    }
+    return Json { ok: true, region, id }
+}
+
+export func ibmRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" { return [] }
+    resource := finding.get("resource")
+    ref := regionalRef(resource)
+    if !ref.flag("ok") { return [] }
+    region := ref.text("region")
+    rawId := ref.text("id")
+    id := shellQuote(rawId)
+    target := ibmCmd(
+        "ibmcloud target -r " + shellQuote(region),
+        "Target the " + region + " region, where the resource lives.",
+        false
+    )
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if rtId != "instance" { return [] }
+        return [
+            target,
+            ibmCmd(
+                "ibmcloud is instance-stop " + id + " -f",
+                "Stop the server; most profiles stop billing vCPU and memory, its volumes keep billing.",
+                false
+            ),
+            ibmCmd("ibmcloud is instance-start " + id, "Start the server again.", false)
+        ]
+    }
+
+    stamp := remediationDateStamp()
+    if rtId == "instance" {
+        boot := remediationField(resource.get("fields"), "bootVolumeId")
+        var cmds: Json[] = [target]
+        if boot != "" {
+            cmds.push(ibmCmd(
+                "ibmcloud is snapshot-create --source-volume " + shellQuote(boot) + " --name " + shellQuote(snapshotName(boot, stamp)),
+                "Snapshot the boot volume so the server can be recreated from it.",
+                false
+            ))
+        }
+        cmds.push(ibmCmd(
+            "ibmcloud is instance-delete " + id + " -f",
+            "Delete the stopped server; its boot volume, and any data volume set to delete with it, go too.",
+            true
+        ))
+        return cmds
+    }
+    if rtId == "volume" {
+        return [
+            target,
+            ibmCmd(
+                "ibmcloud is snapshot-create --source-volume " + id + " --name " + shellQuote(snapshotName(rawId, stamp)),
+                "Snapshot the volume before deleting it.",
+                false
+            ),
+            ibmCmd(
+                "ibmcloud is volume-delete " + id + " -f",
+                "Delete the unattached volume and all of its data.",
+                true
+            )
+        ]
+    }
+    if rtId == "floating-ip" {
+        return [
+            target,
+            ibmCmd(
+                "ibmcloud is floating-ip-release " + id + " -f",
+                "Release the unbound floating IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+    if rtId == "load-balancer" {
+        return [
+            target,
+            ibmCmd(
+                "ibmcloud is load-balancer-delete " + id + " -f",
+                "Delete the load balancer that has no pools; its hostname stops resolving.",
+                true
+            )
+        ]
+    }
+    return []
+}

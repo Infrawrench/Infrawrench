@@ -1,0 +1,72 @@
+import { jsonValue } from "std/json"
+import { contains, join } from "std/str"
+import { stringsOf } from "./auth"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { withResource } from "./provider_call"
+import { Caller, Sent, ToolAnswer, wrong } from "./tool_call"
+
+// What the assistant's tools share.
+
+export func refused(sent: Sent) ToolAnswer {
+    return wrong(sent.body.text("error") != "" ? sent.body.text("error") : "The request failed (HTTP " + sent.status + ").")
+}
+
+export func fine(sent: Sent) bool { return sent.status >= 200 && sent.status < 300 }
+
+export func onlyRows(rows: Json[], keep: (row: Json) => bool) Json[] {
+    var out: Json[] = []
+    for row in rows { if keep(row) { out.push(row) } }
+    return out
+}
+
+// Copies the named fields, leaving out the ones that aren't there.
+export func picked(source: Json, keys: string[]) Json {
+    var out = Json {}
+    for key in keys { out = out.set(key, source.get(key)) }
+    return out
+}
+
+export func pickedRows(rows: Json[], keys: string[]) Json {
+    var out: Json[] = []
+    for row in rows { out.push(picked(row, keys)) }
+    return jsonValue(out)
+}
+
+// Runs with the client the resource is reached through.
+export func reached(call: Caller, input: Json, notFound: string, run: async (plugin: Plugin, client: PluginClient) => ToolAnswer) ToolAnswer {
+    var answer = wrong(notFound)
+    pluginId := input.text("pluginId")
+    reply := withResource(call.ctx.services, call.who.orgId, input.text("accountId"), pluginId, input.text("parentResourceId"), (plugin: Plugin, client: PluginClient) => {
+        if plugin.manifest.text("id") == pluginId { answer = run(plugin, client) }
+        return ClientReply.Void
+    })
+    if replyOk(reply) || contains(replyError(reply), "no longer") { return answer }
+    return wrong(replyError(reply))
+}
+
+export func shown(reply: ClientReply, otherwise: string, show: (value: Json) => ToolAnswer) ToolAnswer {
+    if replyOk(reply) { return show(replyJson(reply)) }
+    return wrong(replyError(reply) != "" ? replyError(reply) : otherwise)
+}
+
+export func capable(client: PluginClient, name: string, missing: string, args: Json[]) ClientReply {
+    none := ClientReply.Err(missing, 400)
+    if client.capabilities == null { return none }
+    table := client.capabilities
+    if !table.has(name) { return none }
+    run := table.getOr(name, (_args: Json[]) => none)
+    return run(args)
+}
+
+// What a refused request got wrong, one problem after another.
+export func issuesText(body: Json) string {
+    var parts: string[] = []
+    for issue in body.rows("issues") {
+        if parts.length == 12 { break }
+        path := issue.get("path").kind() == "array" ? join(stringsOf(issue.get("path")), ".") : issue.text("path")
+        parts.push(path != "" ? path + ": " + issue.text("message") : issue.text("message"))
+    }
+    return join(parts, "; ")
+}
+
+export func issuesOf(sent: Sent) string { return issuesText(sent.body) }

@@ -1,0 +1,18 @@
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.openai.com"
+}
+
+export func parseOpenAiStatusFeed(body: string) Json[] {
+    parsed := parseStatuspageIncidents(body, statusPageUrl(), (name: string) => {
+        return Json { services: [name] }
+    })
+    var active: Json[] = []
+    for inc in parsed {
+        if inc.text("state") != "resolved" && inc.text("resolvedAt") == "" {
+            active.push(inc)
+        }
+    }
+    return active
+}

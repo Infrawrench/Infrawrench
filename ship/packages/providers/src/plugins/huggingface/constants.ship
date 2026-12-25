@@ -1,0 +1,4 @@
+// Window the Metrics tab shows when the host passes no range (3 hours).
+export func defaultMetricsWindowMs() number {
+    return 10800000
+}

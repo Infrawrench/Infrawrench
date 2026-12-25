@@ -1,0 +1,47 @@
+import { jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { downloadText } from "std/dialog"
+import { dateDaysAgo } from "std/time"
+import { reviewTable } from "./rows"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func loadReview(org: string, token: string, days: string) string {
+    reply := orgRequest(org,token,"GET","/access-review?staleDays=" + encodeUrlComponent(days),"")
+    if jsonField(reply,"error") != "" { return reply }
+    return reviewTable(reply)
+}
+
+export func changeFinding(org: string, token: string, row: string, restore: bool, reason: string) string {
+    resource := jsonField(row,"resourceId")
+    rule := jsonField(row,"ruleId")
+    path := "/access-review/dismissals"
+    if restore {
+        url := path + "?resourceId=" + encodeUrlComponent(resource) + "&ruleId=" + encodeUrlComponent(rule)
+        return orgRequest(org,token,"DELETE",url,"")
+    }
+    payload := setText(setText("{}","resourceId",resource),"ruleId",rule)
+    return orgRequest(org,token,"POST",path,setText(payload,"reason",reason))
+}
+
+export func exportReview(org: string, token: string, days: string, format: string) string {
+    if format != "csv" && format != "json" { return "Unknown export format." }
+    path := "/access-review/export?format=" + format + "&staleDays=" + encodeUrlComponent(days)
+    response := orgRequest(org,token,"GET",path,"")
+    if jsonField(response,"error") != "" { return jsonField(response,"error") }
+    name := "access-review-" + dateDaysAgo(0) + "." + format
+    return downloadText(name,response) ? "" : "Failed to export the access review"
+}
+
+export func activity(item: string) string {
+    state := jsonField(item,"activity")
+    return state == "active" ? "text-success" : state == "stale" ? "text-warning" : "text-on-surface-faint"
+}
+
+export func badge(severity: string) string {
+    if severity == "critical" { return "bg-red-500/10 text-danger" }
+    if severity == "high" { return "bg-orange-500/10 text-severe" }
+    if severity == "medium" { return "bg-amber-500/10 text-warning" }
+    if severity == "low" { return "bg-surface-overlay text-on-surface-tertiary" }
+    return "border border-border " + (severity == "principals" ? "text-on-surface-secondary" : "text-on-surface-tertiary")
+}

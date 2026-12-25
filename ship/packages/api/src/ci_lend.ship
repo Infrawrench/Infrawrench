@@ -1,0 +1,384 @@
+import { utf8 } from "std/bytes"
+import { filter, includes, sorted } from "std/collections"
+import { buildAad } from "std/crypto"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { endsWith, join, split } from "std/str"
+import { isoMillis } from "std/time"
+import { Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { recordAllowedEvent, recordSystemEvent } from "./ci_audit"
+import { lendEnvFiles } from "./ci_env_files"
+import { Lending, argsWith, branchColumn, first, grantedResource, holders, lendResources, lendingRows, mostEntries, refusedLend, valueProblem, whoAllowed } from "./ci_lend_values"
+import { Reached, accountClient, can, peerClient, perform, tunnelRefusal } from "./ci_peers"
+import { Aliases, aliasFor, newAliases, scopeRefusal } from "./ci_scope"
+import { lendSecretFiles } from "./ci_secret_files"
+import { jsonColumn } from "./auth"
+import { openSecret } from "./found"
+import { githubJobToken, githubPermissions } from "./github"
+import { accountPlugin } from "./provider_call"
+import { isTrue } from "./team"
+import { ApiServices } from "./types"
+
+// What a run's jobs are lent: connections, SSH keys, resources, environment
+// and secret files, and GitHub tokens. Each name is checked against what the
+// organization allows for the run's repository and branch; one that is not
+// allowed is sent as the reason, which the job that names it fails with. A
+// fork's run is never lent anything.
+
+export struct Lent {
+    // The proxy's `lent`, or null.
+    value: Json
+    // Why the run cannot be sent yet, or "".
+    wait: string
+}
+
+func apiName(name: string) string {
+    return match name {
+        "actions" => "actions", "checks" => "checks", "contents" => "contents", "deployments" => "deployments", "discussions" => "discussions",
+        "issues" => "issues", "packages" => "packages", "pages" => "pages", "pull-requests" => "pull_requests", "statuses" => "statuses", _ => "",
+    }
+}
+
+func level(name: string) number { return match name { "read" => 1, "write" => 2, "admin" => 3, _ => 0 } }
+
+func requestKey(wanted: Json) string {
+    var parts: string[] = []
+    for name in sorted(wanted.keys(), (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0) { parts.push(name + "=" + wanted.text(name)) }
+    return join(parts, ",")
+}
+
+func tokenEntry(repo: string, token: string, expiresAt: string) Json {
+    basic := utf8("x-access-token:" + token).base64()
+    var config: Json[] = []
+    for url in ["https://github.com/" + repo, "https://github.com/" + repo + ".git"] {
+        config.push(Json { text: "[http \"" + url + "\"]\n\textraheader = AUTHORIZATION: basic " })
+        config.push(Json { secret: basic })
+        config.push(Json { text: "\n" })
+    }
+    return Json {
+        env: Json { GH_TOKEN: token, GITHUB_TOKEN: token, GH_REPO: [Json { text: repo }], GIT_CONFIG_GLOBAL: [Json { text: "/root/.gitconfig" }], GIT_TERMINAL_PROMPT: [Json { text: "0" }] },
+        files: [Json { path: "/root/.gitconfig", mode: "600", content: config }],
+        "expires-at": floor(isoMillis(expiresAt) / 1000)
+    }
+}
+
+func tokenFor(services: ApiServices, run: Json, wanted: Json, granted: Json) Json {
+    repo := run.text("repo_full_name")
+    if run.text("git_repository_id") != "" { return refusedLend(repo + " is on ombud.io, so there is no GitHub token to lend it; `github-token:` is for repositories on GitHub") }
+    var unknown: string[] = []
+    var missing: string[] = []
+    var permissions = Json {}
+    for name in wanted.keys() {
+        asked := wanted.text(name)
+        if apiName(name) == "" || asked != "read" && asked != "write" { unknown.push(name + ": " + asked) }
+        if level(granted.text(apiName(name))) < level(asked) { missing.push(name + ": " + asked) }
+        permissions = permissions.set(apiName(name), jsonValue(asked))
+    }
+    if unknown.length > 0 { return refusedLend("a job's GitHub token cannot have " + join(unknown, ", ")) }
+    parts := split(repo, "/")
+    if parts.length < 2 { return refusedLend(repo + " is not a repository name") }
+    if granted.kind() == "object" && missing.length > 0 {
+        return refusedLend("the Infrawrench GitHub App's installation on " + parts[0] + " does not have " + join(missing, ", ") + ", so it cannot lend a token with it; an owner of " + parts[0] + " can grant it from the installation's settings on GitHub")
+    }
+    minted := githubJobToken(services, run.num("installation_id"), parts[1], permissions)
+    return minted.text("token") != "" ? tokenEntry(repo, minted.text("token"), minted.text("expiresAt")) : refusedLend("GitHub would not mint a token for " + repo + ": " + minted.text("error"))
+}
+
+// Lent credentials work this long: a run's jobs may start well after it is sent.
+const LEND_SECONDS = 25200
+const MOST_FILES = 16
+const MOST_BODY = 1048576
+
+const COLUMNS = "a.id, a.display_name, a.plugin_id, c.lend_enabled, c.lend_repos, c.lend_branch_pattern, c.updated_by_user_id FROM accounts a LEFT JOIN ci_connection_access c ON c.account_id = a.id WHERE a.organization_id = $1"
+
+// What a connection lends, and what the ones it goes through do.
+struct Materials {
+    given: Json[]
+    problem: string
+}
+
+func stopped(problem: string) Materials {
+    var none: Json[] = []
+    return Materials { given: none, problem }
+}
+
+func because(got: Reached, gone: string) string { return got.failure != "" ? got.failure : gone }
+
+func lendWith(got: Reached, name: string, namespace: Json, aliases: Aliases, references: Json) Materials {
+    if !got.plugins[0].manifest.get("ciCredential").present() || !can(got, "lendCiCredential") { return stopped(got.plugins[0].manifest.text("displayName") + " connections cannot be lent to jobs") }
+    asked := Json { name, alias: aliasFor(aliases, name), ttlSeconds: LEND_SECONDS, references }
+    reply := perform(got, "lendCiCredential", [namespace.kind() == "string" && namespace.asText() != "" ? asked.set("namespace", namespace) : asked])
+    return replyOk(reply) ? Materials { given: [replyJson(reply)], problem: "" } : stopped(replyError(reply))
+}
+
+func jumpHost(services: ApiServices, pluginId: string) bool { return match accountPlugin(services, pluginId) { plugin: Plugin => plugin.manifest.flag("jumpHost"), _ => false, } }
+
+// Lends one connection, and every jump host it goes through, each checked like
+// the first.
+func lendAccount(lending: Lending, account: Json, namespace: Json, aliases: Aliases, chain: string[]) Materials {
+    name := account.text("display_name")
+    what := "connection `" + name + "`"
+    if includes(chain, account.text("id")) { return stopped(what + " goes through itself") }
+    chain.push(account.text("id"))
+    linked := lending.linked.get(account.text("id")).exists()
+    if !linked && !isTrue(account, "lend_enabled") { return stopped(what + " is not lent to CI") }
+    scope := linked ? "" : scopeRefusal(what, lending.run, lending.personal, jsonColumn(account, "lend_repos"), branchColumn(account, "lend_branch_pattern"))
+    if scope != "" { return stopped(scope) }
+    got := accountClient(lending.services, lending.orgId, account.text("id"))
+    if got.clients.length == 0 { return stopped(because(got, what + " is no longer connected")) }
+    tunnelled := tunnelRefusal(lending.services, account.text("id"), got)
+    if tunnelled != "" { return stopped(what + " cannot be lent: " + tunnelled) }
+    manifest := got.plugins[0].manifest
+    if !manifest.get("ciCredential").present() || !can(got, "lendCiCredential") { return stopped(manifest.text("displayName") + " connections cannot be lent to jobs") }
+    var given: Json[] = []
+    var references = Json {}
+    for field in manifest.rows("credentialFields") {
+        through := field.get("accountReference").present() ? got.credentials.text(field.text("key")) : ""
+        if through == "" { continue }
+        rows := lendingRows(lending, "SELECT " + COLUMNS + " AND a.id = $2", [jsonValue(lending.orgId), jsonValue(through)])
+        if rows.length == 0 { return stopped(what + " goes through a connection that no longer exists") }
+        // Any other reference is the provider's own business.
+        if !jumpHost(lending.services, rows[0].text("plugin_id")) { continue }
+        before := lendAccount(lending, rows[0], jsonValue(null), aliases, chain)
+        if before.problem != "" { return before }
+        for m in before.given { given.push(m) }
+        references = references.set(field.text("key"), jsonValue(aliasFor(aliases, rows[0].text("display_name"))))
+    }
+    own := lendWith(got, name, namespace, aliases, references)
+    if own.problem != "" { return own }
+    given.push(own.given[0])
+    lending.records.push(Json { kind: "connection", name, entityId: account.get("id"), allowedBy: linked ? lending.linked.get(account.text("id")) : account.get("updated_by_user_id"), summary: own.given[0].get("summary") })
+    return Materials { given, problem: "" }
+}
+
+// Lends a resource granted as its peer: what a connection of the peer would.
+func lendPeer(lending: Lending, grant: Json, namespace: Json, aliases: Aliases) Materials {
+    name := grant.text("ci_name")
+    what := "resource `" + name + "`"
+    peerId := grant.text("peer_plugin_id")
+    // Running jobs on it is a switch of its own, and lends nothing.
+    if peerId == "" || !isTrue(grant, "peer_lend_enabled") { return stopped(what + " is not lent to CI as a connection") }
+    scope := scopeRefusal(what, lending.run, lending.personal, jsonColumn(grant, "repos"), branchColumn(grant, "branch_pattern"))
+    if scope != "" { return stopped(scope) }
+    resource := grantedResource(lending, grant.text("resource_id"))
+    if !resource.present() { return stopped("the resource " + name + " is granted for no longer exists") }
+    if resource.num("incarnation") != grant.num("resource_incarnation") { return stopped("the resource " + name + " was granted for was deleted, and the one there now has not been granted; grant it again") }
+    got := peerClient(lending.services, lending.orgId, Json { id: resource.get("id"), accountId: resource.get("account_id"), typeId: resource.get("resource_type_id") }, peerId, "lend")
+    if got.refused != "" { return stopped(what + " cannot be lent as a `" + peerId + "` connection: " + got.refused) }
+    if got.clients.length == 0 { return stopped(because(got, what + " can no longer be reached as a `" + peerId + "` connection")) }
+    own := lendWith(got, name, namespace, aliases, Json {})
+    if own.problem == "" {
+        lending.records.push(Json { kind: "peer", name, entityId: grant.get("id"), allowedBy: whoAllowed(grant), summary: resource.text("display_name") + " as " + got.plugins[0].manifest.text("displayName") + ": " + own.given[0].text("summary") })
+    }
+    return own
+}
+
+func partsOf(value: Json) Json[] { return value.kind() == "string" ? [Json { secret: value }] : value.list() }
+
+// Several materials as one entry. Files with one path become one file.
+func merged(materials: Json[]) Json {
+    var env = Json {}
+    var files: Json[] = []
+    for m in materials {
+        env = env.merge(m.get("env").kind() == "object" ? m.get("env") : Json {})
+        for f in m.rows("files") {
+            var known = -1
+            for i, one := range files { if one.text("path") == f.text("path") { known = i } }
+            if known < 0 {
+                entry := Json { path: f.get("path") }
+                files.push((f.text("mode") != "" ? entry.set("mode", f.get("mode")) : entry).set("content", f.get("content")))
+                continue
+            }
+            var content = partsOf(files[known].get("content"))
+            content.push(Json { text: "\n" })
+            for part in partsOf(f.get("content")) { content.push(part) }
+            files[known] = files[known].set("content", jsonValue(content))
+        }
+    }
+    var out = Json {}
+    if env.keys().length > 0 { out = out.set("env", env) }
+    return files.length > 0 ? out.set("files", jsonValue(files)) : out
+}
+
+// An entry the runners would accept, or a refusal saying why they would not.
+func checked(name: string, entry: Json) Json {
+    files := entry.rows("files")
+    if files.length > MOST_FILES { return refusedLend(name + " would write more than " + MOST_FILES + " files") }
+    for f in files {
+        problem := valueProblem(f.get("content"))
+        if problem != "" { return refusedLend(f.text("path") + " of " + name + " " + problem) }
+    }
+    for key in entry.get("env").keys() {
+        problem := valueProblem(entry.get("env").get(key))
+        if problem != "" { return refusedLend(key + " of " + name + " " + problem) }
+    }
+    return entry
+}
+
+const RENAME = "rename one so a pipeline can tell them apart"
+
+func lendConnection(lending: Lending, name: string, namespaces: Json[], accounts: Json[], grants: Json[], aliases: Aliases) Json {
+    var named: Json[] = []
+    for a in accounts { if a.text("display_name") == name { named.push(a) } }
+    // A workspace that links one of several means that one.
+    chosen := filter(named, (a: Json) => lending.linked.get(a.text("id")).exists())
+    if chosen.length > 0 { named = chosen }
+    var peer = jsonValue(null)
+    for g in grants { if chosen.length == 0 && g.text("ci_name") == name && !peer.present() { peer = g } }
+    if peer.present() && named.length > 0 { return refusedLend("a connection and a resource granted as one are both called `" + name + "`; " + RENAME) }
+    if !peer.present() && named.length == 0 { return refusedLend("no connection is called `" + name + "`") }
+    if named.length > 1 { return refusedLend(named.length + " connections are called `" + name + "`; " + RENAME) }
+    // The runners keep what is lent by name, so one run has one namespace for
+    // each; the first of several would point a job at one it did not ask for.
+    if namespaces.length > 1 {
+        var said: string[] = []
+        for n in namespaces { said.push(n.kind() == "string" ? n.asText() : "its default") }
+        return refusedLend("`" + name + "` is used in more than one namespace in this run (" + join(said, ", ") + "); a run lends a connection in one namespace, so use the same one in every job")
+    }
+    var chain: string[] = []
+    made := peer.present() ? lendPeer(lending, peer, namespaces[0], aliases) : lendAccount(lending, named[0], namespaces[0], aliases, chain)
+    return made.problem != "" ? refusedLend(made.problem) : checked(name, merged(made.given))
+}
+
+// `wanted` is the namespaces each connection is asked for in, by its name.
+func lendConnections(lending: Lending, wanted: Json) Json {
+    names := first(wanted.keys(), mostEntries())
+    some := "IN (" + holders(2, names.length) + ")"
+    args := argsWith(lending.orgId, names)
+    accounts := lendingRows(lending, "SELECT " + COLUMNS + " AND a.display_name " + some, args)
+    grants := lendingRows(lending, "SELECT * FROM ci_resource_grants WHERE organization_id = $1 AND ci_name " + some + " AND peer_plugin_id IS NOT NULL", args)
+    aliases := newAliases(names)
+    var out = Json {}
+    for name in names { out = out.set(name, lendConnection(lending, name, wanted.get(name).list(), accounts, grants, aliases)) }
+    return out
+}
+
+func lendSshKey(lending: Lending, name: string, rows: Json[], aliases: Aliases) Json {
+    what := "SSH key `" + name + "`"
+    var row = jsonValue(null)
+    for r in rows { if r.text("ci_name") == name && !row.present() { row = r } }
+    if !row.present() { return refusedLend(what + " is not lent to CI") }
+    if row.text("member") == "" { return refusedLend(what + " belongs to someone who is no longer a member") }
+    scope := scopeRefusal(what, lending.run, lending.personal, jsonColumn(row, "repos"), branchColumn(row, "branch_pattern"))
+    if scope != "" { return refusedLend(scope) }
+    if row.text("sealed") == "" || row.text("iv") == "" { return refusedLend("Infrawrench holds only the public half of " + what) }
+    opened := openSecret(row.text("sealed"), row.text("iv"), lending.services.encryptionKey, buildAad("sshKey", row.text("ssh_key_id"), "privateKey"))
+    if opened.problem != "" { return refusedLend(what + " could not be read: " + opened.problem) }
+    path := "/root/.ssh/id_" + aliasFor(aliases, name)
+    entry := checked(name, Json { files: [
+        // OpenSSH refuses a key file that does not end with a line feed.
+        Json { path, mode: "600", content: endsWith(opened.text, "\n") ? opened.text : opened.text + "\n" },
+        Json { path: "/root/.ssh/config", mode: "600", content: [Json { text: "Host *\n  IdentityFile " + path + "\n" }] }
+    ] })
+    if entry.text("refused") == "" { lending.records.push(Json { kind: "ssh-key", name, entityId: row.get("ssh_key_id"), allowedBy: row.get("enabled_by_user_id"), summary: "the SSH key's private key" }) }
+    return entry
+}
+
+func lendSshKeys(lending: Lending, wanted: string[]) Json {
+    names := first(wanted, mostEntries())
+    // The owner's membership: a key whose owner has left lends nothing.
+    rows := lendingRows(lending, "SELECT c.*, k.encrypted_private_key AS sealed, k.private_key_iv AS iv, (SELECT m.user_id FROM organization_members m WHERE m.user_id = k.user_id AND m.organization_id = c.organization_id LIMIT 1) AS member FROM ci_ssh_key_access c JOIN ssh_keys k ON k.id = c.ssh_key_id WHERE c.organization_id = $1 AND c.ci_name IN (" + holders(2, names.length) + ")", argsWith(lending.orgId, names))
+    aliases := newAliases(names)
+    var out = Json {}
+    for name in names { out = out.set(name, lendSshKey(lending, name, rows, aliases)) }
+    return out
+}
+
+func lendTokens(services: ApiServices, run: Json, access: Json[]) Json {
+    var tokens = Json {}
+    var granted = Json {}
+    for job in access {
+        wanted := job.get("githubToken")
+        key := wanted.keys().length > 0 ? requestKey(wanted) : ""
+        if key == "" || tokens.keys().length >= mostEntries() || tokens.get(key).present() { continue }
+        if granted.keys().length == 0 && run.text("git_repository_id") == "" { granted = githubPermissions(services, run.num("installation_id")) }
+        entry := tokenFor(services, run, wanted, granted)
+        tokens = tokens.set(key, entry)
+        if entry.text("refused") == "" {
+            recordSystemEvent(services, run.text("organization_id"), "ci.lend", "github_installation", "" + run.num("installation_id"), Json { runId: run.text("id"), repo: run.text("repo_full_name"), branch: run.text("head_ref"), kind: "github-token", name: key, lent: "a GitHub token for " + run.text("repo_full_name") + " with " + key })
+        }
+    }
+    return tokens
+}
+
+func add(into: string[], value: Json) void {
+    if value.kind() != "array" { return }
+    for one in value.list() { if !includes(into, one.asText()) { into.push(one.asText()) } }
+}
+
+func auditLends(lending: Lending) void {
+    run := lending.run
+    for r in lending.records {
+        target := match r.text("kind") { "connection" => "account", "ssh-key" => "ssh_key", "env-file" => "ci_env_file", "secret-files" => "git_repository", _ => "ci_resource_grant" }
+        recordAllowedEvent(lending.services, lending.orgId, r.text("allowedBy"), "ci.lend", target, r.text("entityId"), Json { runId: run.text("id"), repo: run.text("repo_full_name"), branch: run.text("head_ref"), kind: r.get("kind"), name: r.get("name"), lent: r.get("summary") })
+    }
+}
+
+func sizeOf(value: Json) number { return utf8(value.encode()).size() }
+
+// Keeps the request within what the runners take, 1 MiB: while it is larger,
+// the largest thing lent is refused instead, so that one fails its own jobs
+// and not the run. `base` is the size of the request without it.
+func fitted(lent: Json, base: number) Json {
+    var out = lent
+    for base + sizeOf(out) + 16 > MOST_BODY {
+        var kind = ""
+        var name = ""
+        var most = 0
+        for k in out.keys() {
+            for n in out.get(k).keys() {
+                entry := out.get(k).get(n)
+                if entry.get("refused").exists() || sizeOf(entry) <= most { continue }
+                kind = k
+                name = n
+                most = sizeOf(entry)
+            }
+        }
+        if kind == "" { return out }
+        out = out.set(kind, out.get(kind).set(name, refusedLend(name + " is too large to send with the run (requests are at most 1 MiB)")))
+    }
+    return out
+}
+
+// `body` is the request the run is sent with, without what is lent.
+export func lendTo(services: ApiServices, run: Json, access: Json[], fromFork: bool, personal: bool, linked: Json, body: Json) Lent {
+    if fromFork { return Lent { value: jsonValue(null), wait: "" } }
+    var records: Json[] = []
+    lending := Lending { services, run, orgId: run.text("organization_id"), personal, linked, records, problem: "" }
+    var connections = Json {}
+    var resources = Json {}
+    var keys: string[] = []
+    var envFrom: string[] = []
+    for job in access {
+        for c in job.rows("connections") {
+            namespace := c.get("namespace").kind() == "string" ? c.get("namespace") : jsonValue(null)
+            var asked: Json[] = connections.get(c.text("name")).kind() == "array" ? connections.get(c.text("name")).list() : []
+            var known = false
+            for one in asked { if one.encode() == namespace.encode() { known = true } }
+            if !known { asked.push(namespace) }
+            connections = connections.set(c.text("name"), jsonValue(asked))
+        }
+        add(keys, job.get("sshKeys"))
+        add(envFrom, job.get("envFrom"))
+        for name in job.get("resources").keys() {
+            var outputs: string[] = []
+            add(outputs, resources.get(name))
+            add(outputs, job.get("resources").get(name))
+            resources = resources.set(name, jsonValue(outputs))
+        }
+    }
+    var lent = Json {}
+    if connections.keys().length > 0 { lent = lent.set("connections", lendConnections(lending, connections)) }
+    if keys.length > 0 { lent = lent.set("ssh-keys", lendSshKeys(lending, keys)) }
+    if resources.keys().length > 0 || envFrom.length > 0 { lent = lent.set("resources", lendResources(lending, resources, envFrom)) }
+    files := lendEnvFiles(lending, access)
+    if files.keys().length > 0 { lent = lent.set("env-files", files) }
+    secretFiles := lendSecretFiles(lending, access)
+    if secretFiles.keys().length > 0 { lent = lent.set("secret-files", secretFiles) }
+    // Recorded as soon as it is read or minted, whatever becomes of the run.
+    auditLends(lending)
+    if lending.problem != "" { return Lent { value: jsonValue(null), wait: lending.problem } }
+    tokens := lendTokens(services, run, access)
+    if tokens.keys().length > 0 { lent = lent.set("github-token", tokens) }
+    return Lent { value: lent.keys().length > 0 ? fitted(lent, sizeOf(body)) : jsonValue(null), wait: "" }
+}

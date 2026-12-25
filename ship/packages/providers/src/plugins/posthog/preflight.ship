@@ -1,0 +1,175 @@
+import { join } from "std/str"
+import { includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { posthogGet, posthogPost } from "./api"
+
+func perm(id: string) Json {
+    return Json { id, label: id }
+}
+
+func probeDefs() Json[] {
+    return [
+        Json {
+            id: "org",
+            essential: true,
+            needsProject: false,
+            requiredPermissions: [perm("organization:read"), perm("project:read")]
+        },
+        Json {
+            id: "flags",
+            essential: false,
+            needsProject: true,
+            requiredPermissions: [perm("feature_flag:read"), perm("feature_flag:write")]
+        },
+        Json {
+            id: "experiments",
+            essential: false,
+            needsProject: true,
+            requiredPermissions: [perm("experiment:read"), perm("experiment:write")]
+        },
+        Json {
+            id: "content",
+            essential: false,
+            needsProject: true,
+            requiredPermissions: [
+                perm("dashboard:read"),
+                perm("dashboard:write"),
+                perm("insight:read"),
+                perm("insight:write"),
+                perm("cohort:read"),
+                perm("cohort:write"),
+                perm("action:read"),
+                perm("action:write"),
+                perm("annotation:read"),
+                perm("annotation:write")
+            ]
+        },
+        Json {
+            id: "pipeline",
+            essential: false,
+            needsProject: true,
+            requiredPermissions: [
+                perm("hog_function:read"),
+                perm("hog_function:write"),
+                perm("batch_export:read"),
+                perm("batch_export:write")
+            ]
+        },
+        Json {
+            id: "query",
+            essential: false,
+            needsProject: true,
+            requiredPermissions: [perm("query:read")]
+        },
+        Json {
+            id: "members",
+            essential: false,
+            needsProject: false,
+            requiredPermissions: [perm("organization_member:read"), perm("organization_member:write")]
+        },
+        Json {
+            id: "billing",
+            essential: false,
+            needsProject: false,
+            requiredPermissions: [perm("billing:read")]
+        }
+    ]
+}
+
+export func posthogPolicyTemplate(capabilityIds: string[]) Json {
+    var scopes: string[] = []
+    for def in probeDefs() {
+        id := def.text("id")
+        if capabilityIds.length == 0 || includes(capabilityIds, id) || def.flag("essential") {
+            for p in def.rows("requiredPermissions") {
+                pid := p.text("id")
+                if pid != "" && !includes(scopes, pid) {
+                    scopes.push(pid)
+                }
+            }
+        }
+    }
+    return Json {
+        formatLabel: "Personal API key scopes",
+        language: "text",
+        document: join(scopes, "\n"),
+        instructions: "In PostHog open Settings, Personal API keys, Create personal API key. Limit it to your organization, and pick these scopes.",
+        helpLink: Json {
+            label: "PostHog personal API keys",
+            url: "https://posthog.com/docs/api"
+        }
+    }
+}
+
+func runSingleProbe(cfg: Json, httpService: HttpHostServices, id: string, encOrg: string, encProject: string) Json {
+    one := Json { limit: 1 }
+    if id == "org" {
+        return posthogGet(cfg, httpService, "/api/organizations/" + encOrg + "/projects/", one)
+    }
+    if id == "flags" {
+        return posthogGet(cfg, httpService, "/api/projects/" + encProject + "/feature_flags/", one)
+    }
+    if id == "experiments" {
+        return posthogGet(cfg, httpService, "/api/projects/" + encProject + "/experiments/", one)
+    }
+    if id == "content" {
+        return posthogGet(cfg, httpService, "/api/projects/" + encProject + "/dashboards/", one)
+    }
+    if id == "pipeline" {
+        return posthogGet(cfg, httpService, "/api/projects/" + encProject + "/batch_exports/", one)
+    }
+    if id == "query" {
+        return posthogPost(cfg, httpService, "/api/projects/" + encProject + "/query/", Json {}, Json {
+            query: Json { kind: "HogQLQuery", query: "SELECT 1" }
+        })
+    }
+    if id == "members" {
+        return posthogGet(cfg, httpService, "/api/organizations/" + encOrg + "/members/", one)
+    }
+    if id == "billing" {
+        return posthogGet(cfg, httpService, "/api/billing/", one)
+    }
+    return Json { ok: false, status: 0, error: "Unknown probe" }
+}
+
+export func verifyPostHogCredentials(cfg: Json, httpService: HttpHostServices, orgId: string, firstProject: string) Json {
+    encOrg := pathEncode(orgId != "" ? orgId : "@current")
+    encProject := firstProject != "" ? pathEncode(firstProject) : ""
+    var checks: Json[] = []
+    for def in probeDefs() {
+        id := def.text("id")
+        if def.flag("needsProject") && firstProject == "" {
+            checks.push(Json {
+                capabilityId: id,
+                status: "unknown",
+                message: "No project to test against."
+            })
+            continue
+        }
+        res := runSingleProbe(cfg, httpService, id, encOrg, encProject)
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: id, status: "ok" })
+            continue
+        }
+        status := res.num("status")
+        if status == 403 {
+            checks.push(Json {
+                capabilityId: id,
+                status: "missing",
+                missingPermissions: def.get("requiredPermissions")
+            })
+            continue
+        }
+        var msg = res.text("error")
+        if status == 401 {
+            msg = "PostHog rejected the key: it is wrong, revoked, or for another region."
+        }
+        checks.push(Json {
+            capabilityId: id,
+            status: "unknown",
+            message: msg
+        })
+    }
+    return Json { checks }
+}

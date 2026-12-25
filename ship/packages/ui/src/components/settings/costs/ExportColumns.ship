@@ -1,0 +1,80 @@
+import { includes, concat, map, filter } from "std/collections"
+import { trim } from "std/str"
+import { dimensions, dimensionLabel, keyed } from "../../dashboard/query/dimensions"
+import { strings } from "../../records"
+import { inputStyle, labelStyle, secondary } from "../styles"
+import { virtualOptions, layoutLabel } from "./exportModel"
+import { toggleItem } from "./form"
+
+func chip(selected: bool) string {
+    return "px-2.5 py-1 text-xs rounded-lg border " + (selected ? "border-accent bg-accent/20 text-on-surface" : "border-border text-on-surface-muted hover:bg-surface-overlay")
+}
+
+export func ExportColumns(instance: string, layout: string, query: Json, options: Json, change: (next: Json) => void) {
+    var adding = ""
+    var owner = ""
+    if owner != instance { owner = instance; adding = "" }
+    if layout == "focus-1.4" || layout == "focus-1.3" {
+        return (
+            <div class="flex flex-col gap-2">
+                <h3 class="text-sm font-semibold">{layoutLabel(layout) + " columns"}</h3>
+                <p class="text-xs text-on-surface-muted whitespace-normal">{"Objects follow " + layoutLabel(layout) + ", with billed and effective cost side by side and tags as one JSON column. Infrawrench extras come last, prefixed x_. The export's filters and charge types still apply."}</p>
+                {layout == "focus-1.3" ? <p class="text-xs text-on-surface-muted whitespace-normal">FOCUS 1.4 is current. It only drops the deprecated ProviderName and PublisherName columns, so switch unless your tool needs this version.</p> : null}
+            </div>
+        )
+    }
+    available := filter(dimensions(),(name: string) => !keyed(name))
+    selected := strings(query.rows("dimensions"))
+    tags := strings(query.rows("tagKeys"))
+    virtual := strings(query.rows("virtualTagKeys"))
+    choices := virtualOptions(options.rows("virtual"),virtual)
+    hints := filter(map(options.rows("keys"),(choice: Json) => choice.text("value")),(tag: string) => !includes(tags,tag))
+    add := () => {
+        key := trim(adding)
+        if key != "" && !includes(tags,key) {
+            change(query.set("tagKeys",concat(tags,[key])))
+            adding = ""
+        }
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            <h3 class="text-sm font-semibold">Columns</h3>
+            <p class="text-xs text-on-surface-muted whitespace-normal">Columns to include. Leaving one out aggregates over it. Day, currency, amount and usage are always included.</p>
+            <div class="flex flex-wrap gap-2">
+                {available.map((dim) => <button class={chip(includes(selected,dim))} ariaPressed={includes(selected,dim)}
+                    onClick={() => { change(query.set("dimensions",toggleItem(selected,dim))) }}>{dimensionLabel(dim)}</button>)}
+            </div>
+            <div class="flex flex-col pt-2">
+                <span class={labelStyle()}>Tag columns</span>
+                <div class="flex flex-wrap gap-2 mb-2">
+                    {tags.map((tag) => (
+                        <div class="flex gap-1.5 items-center px-2 py-0.5 text-xs rounded bg-surface-overlay text-on-surface-secondary">
+                            <span>{tag}</span>
+                            <button class="text-on-surface-faint hover:text-danger" ariaLabel={"Remove tag column " + tag}
+                                onClick={() => { change(query.set("tagKeys",toggleItem(tags,tag))) }}><icon name="x" class="size-3" /></button>
+                        </div>
+                    ))}
+                </div>
+                <div class="flex items-end gap-2">
+                    <div class="flex flex-1 flex-col">
+                        <span class={labelStyle()}>Tag key</span>
+                        <input class={inputStyle()} ariaLabel="Tag key" placeholder="team" suggestions={hints} value={adding} onInput={(v) => { adding = v }} onSubmit={add} />
+                    </div>
+                    <button class={secondary()} onClick={add}>Add</button>
+                </div>
+            </div>
+            {choices.length > 0 ? (
+                <div class="pt-2 flex flex-col">
+                    <span class={labelStyle()}>Virtual tag columns</span>
+                    <p class="text-xs text-on-surface-muted mb-2 whitespace-normal">One column per virtual tag. Split rows are written once per share, so totals still add up.</p>
+                    <div class="flex flex-wrap gap-2">
+                        {choices.map((option) => <button class={chip(includes(virtual,option.text("value")))} ariaPressed={includes(virtual,option.text("value"))} onClick={() => {
+                            next := toggleItem(virtual,option.text("value"))
+                            change(next.length == 0 ? query.dropKey("virtualTagKeys") : query.set("virtualTagKeys",next))
+                        }}>{option.text("label")}</button>)}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

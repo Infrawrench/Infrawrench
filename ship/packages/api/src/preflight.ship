@@ -1,0 +1,103 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { len, startsWith, substring, trim } from "std/str"
+import { Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+
+// What an account's credentials can do, one answer for each thing its provider
+// says it needs. Only the provider's own answer makes one "ok".
+
+const LONGEST = 600
+
+func clamped(raw: Json) Json {
+    text := raw.kind() == "string" ? trim(raw.asText()) : ""
+    if text == "" { return jsonValue(null) }
+    return jsonValue(len(text) > LONGEST ? substring(text, 0, LONGEST - 1) + "…" : text)
+}
+
+func check(id: string, status: string, missing: Json[], message: Json, helpLink: Json) Json {
+    return Json { capabilityId: id, status, missingPermissions: missing, message, helpLink }
+}
+
+func unknown(id: string, message: Json) Json {
+    var none: Json[] = []
+    return check(id, "unknown", none, message, jsonValue(null))
+}
+
+func safeLink(raw: Json) Json {
+    good := raw.get("label").kind() == "string" && raw.get("url").kind() == "string" && startsWith(raw.text("url"), "https://")
+    return good ? Json { label: raw.text("label"), url: raw.text("url") } : jsonValue(null)
+}
+
+func answered(id: string, given: Json) Json {
+    var missing: Json[] = []
+    if given.text("status") == "ok" { return check(id, "ok", missing, jsonValue(null), jsonValue(null)) }
+    if given.text("status") != "missing" { return unknown(id, clamped(given.get("message"))) }
+    for p in given.rows("missingPermissions") {
+        if p.get("id").kind() == "string" && p.get("label").kind() == "string" { missing.push(Json { id: p.text("id"), label: p.text("label") }) }
+    }
+    return check(id, "missing", missing, clamped(given.get("message")), safeLink(given.get("helpLink")))
+}
+
+// `result` is what the provider's client said, and `problem` why it said nothing.
+func reported(manifest: Json, result: Json, problem: string) Json {
+    var ids: string[] = []
+    for c in manifest.get("preflight").rows("capabilities") { ids.push(c.text("id")) }
+    var checks: Json[] = []
+    for id in ids {
+        if problem != "" {
+            checks.push(unknown(id, clamped(jsonValue(problem))))
+            continue
+        }
+        var found = unknown(id, jsonValue("The probe returned no verdict for this capability."))
+        for given in result.rows("checks") {
+            if given.text("capabilityId") == id {
+                found = answered(id, given)
+                break
+            }
+        }
+        checks.push(found)
+    }
+    return Json { pluginId: manifest.text("id"), supported: true, identity: problem == "" ? clamped(result.get("identity")) : jsonValue(null), checks }
+}
+
+export func preflightReport(plugin: Plugin, client: PluginClient) Json {
+    var none: Json[] = []
+    if plugin.manifest.get("preflight").kind() != "object" { return Json { pluginId: plugin.manifest.text("id"), supported: false, identity: jsonValue(null), checks: none } }
+    if client.verifyCredentials == null { return reported(plugin.manifest, Json {}, "This plugin does not implement a credential probe yet.") }
+    verify := client.verifyCredentials
+    said := verify()
+    if !replyOk(said) { return reported(plugin.manifest, Json {}, replyError(said) != "" ? replyError(said) : "Credential probe failed") }
+    return reported(plugin.manifest, replyJson(said), "")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func manifest() Json { return Json { id: "x", preflight: Json { capabilities: [Json { id: "read" }, Json { id: "write" }, Json { id: "bill" }] } } }
+
+    [test]
+    func only_what_the_provider_confirmed_is_ok() {
+        report := reported(manifest(), Json { identity: " me ", checks: [
+            Json { capabilityId: "read", status: "ok", message: "ignored" },
+            Json { capabilityId: "write", status: "missing", message: "No", missingPermissions: [Json { id: "w", label: "W", more: 1 }, Json { id: 3 }], helpLink: Json { label: "Fix", url: "javascript:x" } },
+            Json { capabilityId: "write", status: "ok" }, Json { capabilityId: "else", status: "ok" }
+        ] }, "")
+        checks := report.rows("checks")
+        assertEq(report.text("identity"), "me")
+        assertEq(checks.length, 3)
+        assertEq(checks[0].text("status"), "ok")
+        assertEq(checks[1].text("status"), "missing")
+        assertEq(checks[1].rows("missingPermissions").length, 1)
+        assert(!checks[1].get("helpLink").present(), "an unsafe link")
+        assertEq(checks[2].text("status"), "unknown")
+    }
+
+    [test]
+    func a_provider_that_did_not_answer_confirms_nothing() {
+        for c in reported(manifest(), Json {}, "offline").rows("checks") {
+            assertEq(c.text("status"), "unknown")
+            assertEq(c.text("message"), "offline")
+        }
+    }
+}

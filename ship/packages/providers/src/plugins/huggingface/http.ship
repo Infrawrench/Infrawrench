@@ -1,0 +1,205 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, indexOf, contains } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import {
+    pathEncode,
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func hubBase() string { return "https://huggingface.co" }
+export func endpointsBase() string { return "https://api.endpoints.huggingface.cloud" }
+export func routerBase() string { return "https://router.huggingface.co/v1" }
+export func catalogBase() string { return "https://endpoints.huggingface.co/api/v1/catalog" }
+
+export func labelFor(url: string) string {
+    parsed := resolveUrl(url, "")
+    if parsed.kind() == "object" && parsed.text("path") != "" {
+        return parsed.text("path")
+    }
+    return url
+}
+
+export func encRepo(repoId: string) string {
+    var encoded: string[] = []
+    for part in split(repoId, "/") {
+        encoded.push(pathEncode(part))
+    }
+    return join(encoded, "/")
+}
+
+// Names as written so `expand[]` keeps its brackets, values encoded with encodeUrlComponent.
+export func repoQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.kind() == "number" ? "" + item.asNum() : item.kind() == "boolean" ? (item.asBool() ? "true" : "false") : item.asText()
+                parts.push(key + "=" + encodeUrlComponent(s))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+            parts.push(key + "=" + encodeUrlComponent(s))
+        }
+    }
+    return join(parts, "&")
+}
+
+export func appendRepoQuery(url: string, query: Json) string {
+    qs := repoQuery(query)
+    if qs == "" { return url }
+    return contains(url, "?") ? url + "&" + qs : url + "?" + qs
+}
+
+func extractErrorMessage(rawBody: string) string {
+    trimmed := trim(rawBody)
+    if trimmed == "" { return "" }
+    parsed := readJson(trimmed)
+    if parsed.kind() == "object" {
+        errVal := parsed.get("error")
+        if errVal.kind() == "string" && errVal.asText() != "" { return errVal.asText() }
+        msgVal := parsed.get("message")
+        if msgVal.kind() == "string" && msgVal.asText() != "" { return msgVal.asText() }
+    }
+    return len(trimmed) > 500 ? substring(trimmed, 0, 500) : trimmed
+}
+
+export func hfError(status: number, label: string, rawBody: string) Json {
+    detail := extractErrorMessage(rawBody)
+    var hint = ""
+    if status == 401 {
+        hint = " The access token was rejected: check it has not been revoked."
+    } else if status == 403 {
+        hint = " The access token lacks a permission this call needs (fine-grained tokens must be granted it explicitly; an account connected with Hugging Face reaches only the organizations granted at sign-in, and cannot read usage, service accounts or member tokens)."
+    }
+    msg := "Hugging Face API error " + status + " for " + label + (detail != "" ? ": " + detail : "") + hint
+    return Json { ok: false, status, error: msg }
+}
+
+func parseNextLinkHeader(linkHeader: string) string {
+    if trim(linkHeader) == "" { return "" }
+    for part in split(linkHeader, ",") {
+        if !testPattern(";\\s*rel\\s*=\\s*\"?next\"?(?:\\s*;|$)", "i", part) { continue }
+        matches := findMatches("<([^>]+)>", "", part).list()
+        if matches.length > 0 {
+            caps := matches[0].list()
+            if caps.length >= 2 { return trim(caps[1].asText()) }
+        }
+    }
+    return ""
+}
+
+export func hfRequest(ctx: Json, httpService: HttpHostServices, method: string, url: string, body: Json) Json {
+    hasBody := body.present() && body.kind() != "null"
+    var opts = Json {
+        vendor: "Hugging Face",
+        url,
+        errorPath: labelFor(url),
+        method: method != "" ? method : "GET",
+        headers: Json {
+            Authorization: "Bearer " + ctx.text("token"),
+            Accept: "application/json"
+        },
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(body.encode()))
+    }
+    res := typedRestRequest(opts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        idx := indexOf(rawErr, ": ")
+        rawBody := idx >= 0 ? substring(rawErr, idx + 2, len(rawErr)) : rawErr
+        return hfError(status, labelFor(url), rawBody)
+    }
+    rawText := res.text("body")
+    var parsedBody = jsonValue(null)
+    if trim(rawText) != "" {
+        p := readJson(rawText)
+        parsedBody = p.exists() ? p : jsonValue(rawText)
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: res.get("headers"),
+        body: parsedBody
+    }
+}
+
+export func hfJson(ctx: Json, httpService: HttpHostServices, url: string, method: string, body: Json) Json {
+    return hfRequest(ctx, httpService, method, url, body)
+}
+
+export func hfLinkGetAll(ctx: Json, httpService: HttpHostServices, initialUrl: string, pathLabel: string, maxPages: number) Json {
+    limit := maxPages > 0 ? maxPages : 20
+    var all: Json[] = []
+    var currentUrl = initialUrl
+    var pages = 0
+    for currentUrl != "" {
+        if pages >= limit {
+            errRes := listTruncatedError("Hugging Face", pathLabel, all.length, limit, 0)
+            return Json { ok: false, status: 0, error: errRes.errorMessage() }
+        }
+        res := hfRequest(ctx, httpService, "GET", currentUrl, jsonValue(null))
+        if !res.flag("ok") { return res }
+        pageCheck := requireListPage(res.get("body"), "Hugging Face", pathLabel, "")
+        if !pageCheck.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: pageCheck.text("error") }
+        }
+        for item in pageCheck.rows("items") {
+            all.push(item)
+        }
+        pages = pages + 1
+        nextLink := parseNextLinkHeader(res.get("headers").text("link"))
+        if nextLink == "" {
+            return Json { ok: true, items: all }
+        }
+        fl := followableLink(nextLink, currentUrl, "Hugging Face", pathLabel, [])
+        if !fl.flag("ok") {
+            return Json { ok: false, status: 0, error: fl.text("error") }
+        }
+        currentUrl = fl.text("url")
+    }
+    return Json { ok: true, items: all }
+}
+
+export func hfEndpointsGetAll(ctx: Json, httpService: HttpHostServices, path: string, listKey: string) Json {
+    maxPages := 100
+    pageSize := 100
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = Json { limit: pageSize }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        url := appendRepoQuery(endpointsBase() + path, q)
+        res := hfRequest(ctx, httpService, "GET", url, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        pageCheck := requireListPage(body, "Hugging Face", path, listKey)
+        if !pageCheck.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: pageCheck.text("error") }
+        }
+        for item in pageCheck.rows("items") {
+            all.push(item)
+        }
+        pages = pages + 1
+        nextCursor := body.get("nextCursor").kind() == "string" ? body.text("nextCursor") : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+    }
+    errRes := listTruncatedError("Hugging Face", path, all.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: errRes.errorMessage() }
+}

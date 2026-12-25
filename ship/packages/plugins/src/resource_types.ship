@@ -1,0 +1,118 @@
+import { jsonArrayItems, jsonField } from "std/json"
+import { resourceDeclarations } from "./catalog"
+
+func resourceLabel(pluginId: string, typeId: string, key: string) string {
+    for row in jsonArrayItems(resourceDeclarations(pluginId)) {
+        if jsonField(row,"id") == typeId {
+            label := jsonField(row,key)
+            if label != "" { return label }
+        }
+    }
+    return typeId
+}
+
+export func resourceTypePluralName(pluginId: string, typeId: string) string {
+    return resourceLabel(pluginId,typeId,"pluralDisplayName")
+}
+
+export func resourceTypeDisplayName(pluginId: string, typeId: string) string {
+    return resourceLabel(pluginId,typeId,"displayName")
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { assert, assertEq, assertNe } from "std/testing"
+    import { pluginCatalog } from "./catalog"
+
+    [test]
+    func aws_resource_type_singular_and_plural_names() {
+        assertEq(resourceTypeDisplayName("aws", "ec2-instance"), "EC2 Instance")
+        assertEq(resourceTypePluralName("aws", "ec2-instance"), "EC2 Instances")
+
+        assertEq(resourceTypeDisplayName("aws", "lambda-function"), "Lambda Function")
+        assertEq(resourceTypePluralName("aws", "lambda-function"), "Lambda Functions")
+
+        assertEq(resourceTypeDisplayName("aws", "eks-cluster"), "EKS Cluster")
+        assertEq(resourceTypePluralName("aws", "eks-cluster"), "EKS Clusters")
+
+        assertEq(resourceTypeDisplayName("aws", "rds-instance"), "RDS Instance")
+        assertEq(resourceTypePluralName("aws", "rds-instance"), "RDS Instances")
+    }
+
+    [test]
+    func cross_provider_resource_type_names_and_invariants() {
+        assertEq(resourceTypeDisplayName("gcp", "gce-instance"), "VM Instance")
+        assertEq(resourceTypePluralName("gcp", "gce-instance"), "VM Instances")
+        assertEq(resourceTypeDisplayName("gcp", "gke-cluster"), "GKE Cluster")
+        assertEq(resourceTypePluralName("gcp", "gke-cluster"), "GKE Clusters")
+
+        assertEq(resourceTypeDisplayName("cloudflare", "zone"), "Zone")
+        assertEq(resourceTypePluralName("cloudflare", "zone"), "Zones")
+        assertEq(resourceTypeDisplayName("cloudflare", "r2-bucket"), "R2 Bucket")
+        assertEq(resourceTypePluralName("cloudflare", "r2-bucket"), "R2 Buckets")
+
+        assertEq(resourceTypeDisplayName("github", "copilot-seat"), "Copilot Seat")
+        assertEq(resourceTypePluralName("github", "copilot-seat"), "Copilot Seats")
+        assertEq(resourceTypeDisplayName("github", "codespace"), "Codespace")
+        assertEq(resourceTypePluralName("github", "codespace"), "Codespaces")
+
+        // Singular and plural labels may legitimately match for uncountable/singleton types
+        assertEq(resourceTypeDisplayName("assemblyai", "account"), "Account")
+        assertEq(resourceTypePluralName("assemblyai", "account"), "Account")
+    }
+
+    [test]
+    func unknown_plugin_or_resource_type_falls_back_to_type_id() {
+        assertEq(resourceTypeDisplayName("aws", "nonexistent-type"), "nonexistent-type")
+        assertEq(resourceTypePluralName("aws", "nonexistent-type"), "nonexistent-type")
+
+        assertEq(resourceTypeDisplayName("nonexistent-plugin", "ec2-instance"), "ec2-instance")
+        assertEq(resourceTypePluralName("nonexistent-plugin", "ec2-instance"), "ec2-instance")
+
+        // Types are scoped per plugin and do not leak across providers
+        assertEq(resourceTypeDisplayName("gcp", "ec2-instance"), "ec2-instance")
+        assertEq(resourceTypePluralName("gcp", "ec2-instance"), "ec2-instance")
+
+        assertEq(resourceTypeDisplayName("", ""), "")
+        assertEq(resourceTypePluralName("", "custom-id"), "custom-id")
+    }
+
+    [test]
+    func private_resource_label_reads_custom_keys_and_handles_missing_key() {
+        assertEq(resourceLabel("aws", "ec2-instance", "iconKey"), "cpu")
+        assertEq(resourceLabel("aws", "lambda-function", "iconKey"), "function")
+        assertEq(resourceLabel("aws", "eks-cluster", "iconKey"), "kubernetes")
+
+        // Missing or empty field falls back to typeId
+        assertEq(resourceLabel("aws", "ec2-instance", "nonexistentField"), "ec2-instance")
+        assertEq(resourceLabel("aws", "missing-id", "displayName"), "missing-id")
+    }
+
+    [test]
+    func every_declared_resource_type_across_all_plugins_resolves_names() {
+        var totalTypes = 0
+        for entry in pluginCatalog() {
+            rows := jsonArrayItems(resourceDeclarations(entry.id))
+            assertEq(rows.length, entry.resourceTypeCount, "type count mismatch for " + entry.id)
+
+            seenTypes := dict<string>()
+            for row in rows {
+                typeId := jsonField(row, "id")
+                assertNe(typeId, "", "empty resource type id in " + entry.id)
+                assert(!seenTypes.has(typeId), "duplicate resource type " + typeId + " in " + entry.id)
+                seenTypes.put(typeId, "1")
+
+                expectedDisplay := jsonField(row, "displayName")
+                expectedPlural := jsonField(row, "pluralDisplayName")
+                assertNe(expectedDisplay, "", "empty displayName for " + entry.id + ":" + typeId)
+                assertNe(expectedPlural, "", "empty pluralDisplayName for " + entry.id + ":" + typeId)
+
+                assertEq(resourceTypeDisplayName(entry.id, typeId), expectedDisplay)
+                assertEq(resourceTypePluralName(entry.id, typeId), expectedPlural)
+                totalTypes = totalTypes + 1
+            }
+        }
+        assert(totalTypes > 1000, "expected over 1000 declared resource types across all plugins")
+    }
+}

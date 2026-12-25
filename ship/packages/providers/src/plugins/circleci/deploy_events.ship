@@ -1,0 +1,61 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, split } from "std/str"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func readOutput(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return "" }
+    val := outputs.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+export func circleciDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["pipeline"]
+    }
+}
+
+export func circleciToDeployEvent(resource: Json) Json {
+    fields := resource.get("fields")
+    at := deployTime(fields.get("createdAt"))
+    if at == "" { return jsonValue(null) }
+
+    slug := readField(resource, "projectSlug")
+    var repository = slug
+    if slug != "" {
+        parts := split(slug, "/")
+        if parts.length == 3 && (parts[0] == "gh" || parts[0] == "github") {
+            repository = parts[1] + "/" + parts[2]
+        }
+    }
+
+    state := toLower(readField(resource, "state"))
+    status := state == "created" ? "success" : state == "errored" ? "failure" : "in_progress"
+    revision := readField(resource, "revision")
+    urlVal := readOutput(resource, "url")
+    name := slug != "" ? slug : resource.text("displayName")
+
+    return Json {
+        kind: "pipeline",
+        name,
+        environment: null,
+        repository: repository != "" ? jsonValue(repository) : jsonValue(null),
+        commitSha: revision != "" ? jsonValue(revision) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status,
+        isRollback: false,
+        url: urlVal != "" ? jsonValue(urlVal) : jsonValue(null)
+    }
+}

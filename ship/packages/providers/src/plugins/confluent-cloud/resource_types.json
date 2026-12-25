@@ -1,0 +1,1263 @@
+[
+  {
+    "id": "environment",
+    "description": "A Confluent Cloud environment: the container for Kafka clusters, connectors, Flink compute pools, ksqlDB clusters and Schema Registry. Create, rename or delete one and change its Stream Governance package.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "project",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Display name shown in Confluent Cloud."
+      },
+      {
+        "key": "streamGovernance",
+        "label": "Stream Governance Package",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ESSENTIALS", "ADVANCED"],
+        "description": "ESSENTIALS includes Schema Registry and basic governance; ADVANCED adds the stream catalog, lineage and data quality rules and is billed per hour. A package can be upgraded but not downgraded."
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kafka-cluster",
+    "description": "A Confluent Cloud Kafka cluster with capacity, throughput, consumer lag and CKU utilization. Resize it and browse topics and consumer groups through the Kafka tab.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "eCKUs",
+        "limit": {
+          "field": "maxEcku"
+        },
+        "unit": "eCKUs"
+      },
+      {
+        "seriesLabel": "CKU utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Cluster load"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kafka",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Kafka",
+        "requiresFields": ["bootstrapEndpoint"],
+        "credentialSetupAction": {
+          "label": "+ Create Kafka API key",
+          "command": "create-kafka-api-key",
+          "title": "Create a Kafka API key",
+          "description": "Confluent shows a cluster API key's secret only once. Infrawrench creates the key and stores the secret with this account to browse topics and produce records.",
+          "submitLabel": "Create key",
+          "fields": [
+            {
+              "key": "owner",
+              "label": "Owner",
+              "kind": "resource-picker",
+              "required": false,
+              "associationSources": [
+                {
+                  "pluginId": "confluent-cloud",
+                  "resourceTypeId": "service-account",
+                  "outputKey": "serviceAccountId"
+                }
+              ],
+              "description": "Leave empty to create the key for the owner of this account's Cloud API key, who already has their own access to the cluster. Pick a service account to create the key for it instead."
+            },
+            {
+              "key": "grantRole",
+              "label": "Grant the service account",
+              "kind": "select",
+              "required": false,
+              "defaultValue": "CloudClusterAdmin",
+              "showWhen": {
+                "fieldKey": "owner",
+                "fieldValuesNot": [""]
+              },
+              "options": [
+                {
+                  "id": "CloudClusterAdmin",
+                  "label": "CloudClusterAdmin on this cluster (browse, create and delete topics, produce)"
+                },
+                {
+                  "id": "",
+                  "label": "Nothing: it already has a role binding or ACLs"
+                }
+              ],
+              "description": "A service account has no access until it is granted some. Creating the role binding needs the account's Cloud API key to belong to an OrganizationAdmin, EnvironmentAdmin or CloudClusterAdmin."
+            }
+          ]
+        }
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "idle",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "No bytes produced or consumed in the last 7 days; the cluster still bills for its capacity and storage"
+    },
+    "rightsizing": {
+      "sizeFieldKey": "cku",
+      "regionFieldKey": "placement",
+      "cpuMetric": {
+        "seriesLabel": "CKU utilization",
+        "scale": "percent"
+      },
+      "resizeNote": "Dedicated clusters resize online. Billing follows the new CKU count from the next hour, and Confluent can refuse a shrink while partitions, connections or throughput need the current capacity."
+    },
+    "iconKey": "cluster",
+    "displayName": "Kafka Cluster",
+    "pluralDisplayName": "Kafka Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Display name shown in Confluent Cloud."
+      },
+      {
+        "key": "cku",
+        "label": "CKUs",
+        "kind": "number",
+        "required": false,
+        "description": "Confluent Kafka Units for a Dedicated cluster. Multi-zone clusters need at least 2. Billing follows the new size from the next hour; a shrink can be refused while the cluster's load needs the current capacity."
+      },
+      {
+        "key": "maxEcku",
+        "label": "Max eCKUs",
+        "kind": "number",
+        "required": false,
+        "description": "The elastic ceiling for a Basic, Standard, Enterprise or Freight cluster: it scales up to this many eCKUs and bills only for what it uses each hour."
+      },
+      {
+        "key": "clusterType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availability",
+        "label": "Availability",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "placement",
+        "label": "Placement",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Cloud, region and availability together; what CKU pricing depends on."
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkId",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bootstrapEndpoint",
+        "label": "Bootstrap Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restEndpoint",
+        "label": "REST Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "topics",
+        "label": "Topics",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "partitions",
+        "label": "Partitions",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "partitionLimit"
+          },
+          "unit": "partitions"
+        }
+      },
+      {
+        "key": "partitionLimit",
+        "label": "Partition Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retainedBytes",
+        "label": "Retained Bytes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytesIn7d",
+        "label": "Bytes In (7 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytesOut7d",
+        "label": "Bytes Out (7 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idle",
+        "label": "No Traffic for 7 Days",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deletionProtection",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "bootstrapServers",
+        "label": "Bootstrap Servers",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "restEndpoint",
+        "label": "REST Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Kafka Connection URL",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "connector",
+    "description": "A fully managed Kafka Connect connector. Pause, resume or restart it, see its tasks and records in and out, and delete it.",
+    "parentTypeId": "kafka-cluster",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "kafka-cluster",
+        "label": "runs on"
+      }
+    ],
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "idle",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "No records moved in the last 7 days; task hours keep billing whether or not data flows (a paused connector bills too)"
+    },
+    "iconKey": "pipeline",
+    "displayName": "Connector",
+    "pluralDisplayName": "Connectors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "connectorClass",
+        "label": "Connector",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectorType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tasks",
+        "label": "Tasks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failedTasks",
+        "label": "Failed Tasks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trace",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectorId",
+        "label": "Connector ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Kafka Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recordsIn7d",
+        "label": "Records In (7 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recordsOut7d",
+        "label": "Records Out (7 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idle",
+        "label": "No Records for 7 Days",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectorId",
+        "label": "Connector ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "flink-compute-pool",
+    "description": "A Confluent Cloud for Apache Flink compute pool. Create one in any Flink region, change its CFU ceiling, chart current CFUs against the limit, and delete it.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "compute",
+    "displayName": "Flink Compute Pool",
+    "pluralDisplayName": "Flink Compute Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "maxCfu",
+        "label": "Max CFUs",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["5", "10", "20", "30", "40", "50"],
+        "description": "The most Confluent Flink Units the pool may scale to. Statements are billed per CFU-minute actually used, up to this ceiling."
+      },
+      {
+        "key": "currentCfu",
+        "label": "Current CFUs",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "maxCfu"
+          },
+          "unit": "CFUs",
+          "label": "Compute"
+        }
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "defaultPool",
+        "label": "Default Pool",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolId",
+        "label": "Compute Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "poolId",
+        "label": "Compute Pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ksqldb-cluster",
+    "description": "A fully managed ksqlDB cluster with its CSUs, the Kafka cluster it runs against, query saturation, storage utilization and processing errors.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "kafkaClusterId",
+        "targetTypeId": "kafka-cluster",
+        "label": "reads from"
+      }
+    ],
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Storage utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "iconKey": "stream",
+    "displayName": "ksqlDB Cluster",
+    "pluralDisplayName": "ksqlDB Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "csu",
+        "label": "CSUs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kafkaClusterId",
+        "label": "Kafka Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageGb",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "topicPrefix",
+        "label": "Topic Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ksqlId",
+        "label": "ksqlDB Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ksqlId",
+        "label": "ksqlDB Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "schema-registry",
+    "description": "An environment's Schema Registry: its Stream Governance package, cloud and region, endpoints, and charts of registered schemas and requests.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Schemas",
+        "limit": {
+          "plan": {
+            "field": "package",
+            "allowances": {
+              "ADVANCED": 20000
+            }
+          }
+        },
+        "unit": "schemas"
+      }
+    ],
+    "iconKey": "layers",
+    "displayName": "Schema Registry",
+    "pluralDisplayName": "Schema Registries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "package",
+        "label": "Package",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateEndpoint",
+        "label": "Private Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "registryId",
+        "label": "Schema Registry ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "registryId",
+        "label": "Schema Registry ID",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service-account",
+    "description": "A Confluent Cloud service account: the identity applications and connectors authenticate as. Create one, edit its description, see the API keys it owns, and delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "principalRole": {
+      "role": "service-account",
+      "createdKey": "createdAt"
+    },
+    "iconKey": "user",
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Unique within the organization and cannot be changed after creation."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "A Confluent Cloud API key: Cloud keys for the management and Metrics APIs, and cluster keys for one Kafka cluster, Schema Registry, ksqlDB or Flink region. Listed with owner and scope; edit the name and description, or delete a key to revoke it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "parentKey": "owner"
+    },
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerKind",
+        "label": "Owner Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopeKind",
+        "label": "Scope Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyId",
+        "label": "Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "network",
+    "description": "A Confluent Cloud network for Dedicated and Enterprise clusters: cloud, region, CIDR, the connection types it supports (private link, peering, transit gateway) and its DNS domain.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "idleSince",
+          "when": "notEquals",
+          "value": ""
+        }
+      ],
+      "reason": "Confluent reports this network as idle: no cluster or connection uses it"
+    },
+    "iconKey": "network",
+    "displayName": "Network",
+    "pluralDisplayName": "Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "connectionTypes",
+        "label": "Connection Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "zones",
+        "label": "Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dnsDomain",
+        "label": "DNS Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleSince",
+        "label": "Idle Since",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false
+      },
+      {
+        "key": "dnsDomain",
+        "label": "DNS Domain",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "network-connection",
+    "description": "A private connection into Confluent Cloud: a VPC or VNet peering, a transit gateway attachment, a private link access for a network, or a private link attachment for serverless clusters.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "targetTypeId": "network",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "network",
+    "displayName": "Private Network Connection",
+    "pluralDisplayName": "Private Network Connections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "connectionKind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkId",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionId",
+        "label": "Connection ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionId",
+        "label": "Connection ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "encryption-key",
+    "description": "A self-managed encryption key (bring your own key) registered with Confluent Cloud to encrypt Dedicated and Enterprise cluster storage: provider, key reference, state and validation.",
+    "iconKey": "key",
+    "displayName": "Encryption Key",
+    "pluralDisplayName": "Encryption Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "keyReference",
+        "label": "Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "validation",
+        "label": "Validation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "validationRegion",
+        "label": "Validation Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

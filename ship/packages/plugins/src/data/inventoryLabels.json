@@ -1,0 +1,822 @@
+[
+  {
+    "name": "RSA",
+    "aliases": [
+      "rsaencryption",
+      "sshrsa",
+      "rsakey",
+      "rsasha1",
+      "rsasha256",
+      "rsasha384",
+      "rsasha512",
+      "rsasha2256",
+      "rsasha2512",
+      "rsassapkcs1v15",
+      "rsaespkcs1v15",
+      "rsa15",
+      "rsapkcs1",
+      "rs256",
+      "rs384",
+      "rs512",
+      "sha1withrsa",
+      "sha224withrsa",
+      "sha256withrsa",
+      "sha384withrsa",
+      "sha512withrsa",
+      "sha1withrsaencryption",
+      "sha256withrsaencryption",
+      "sha384withrsaencryption",
+      "sha512withrsaencryption",
+      "md5withrsa"
+    ],
+    "status": "vulnerable",
+    "family": "rsa",
+    "oid": "1.2.840.113549.1.1.1"
+  },
+  {
+    "name": "RSA-PSS",
+    "aliases": ["rsassapss", "ps256", "ps384", "ps512", "rsapsspss", "rsapssrsae"],
+    "status": "vulnerable",
+    "family": "rsa",
+    "cbomFamily": "RSASSA-PSS",
+    "primitive": "signature",
+    "oid": "1.2.840.113549.1.1.10"
+  },
+  {
+    "name": "RSA-OAEP",
+    "aliases": ["rsaesoaep", "rsaoaep256", "rsaoaep384", "rsaoaep512", "rsaoaepsha256"],
+    "status": "vulnerable",
+    "family": "rsa",
+    "cbomFamily": "RSAES-OAEP",
+    "primitive": "pke",
+    "oid": "1.2.840.113549.1.1.7"
+  },
+  {
+    "name": "DSA",
+    "aliases": ["dss", "sshdss", "sha1withdsa", "sha256withdsa", "dsakey", "dsskey"],
+    "status": "vulnerable",
+    "family": "dsa",
+    "cbomFamily": "DSA",
+    "primitive": "signature",
+    "oid": "1.2.840.10040.4.1"
+  },
+  {
+    "name": "DH",
+    "aliases": ["diffiehellman", "dhe", "edh", "ffdh", "ffdhe", "dhkeyagreement", "dhpublicnumber"],
+    "status": "vulnerable",
+    "family": "dh",
+    "cbomFamily": "FFDH",
+    "primitive": "key-agree",
+    "oid": "1.2.840.113549.1.3.1"
+  },
+  {
+    "name": "ECDSA",
+    "aliases": ["ecdsakey", "sha1withecdsa", "sha224withecdsa", "ecdsawithsha1"],
+    "status": "vulnerable",
+    "family": "ecdsa",
+    "cbomFamily": "ECDSA",
+    "primitive": "signature"
+  },
+  {
+    "name": "ECDH",
+    "aliases": ["ecdhe", "ecdhes", "ecdiffiehellman", "ecmqv"],
+    "status": "vulnerable",
+    "family": "ecdh",
+    "cbomFamily": "ECDH",
+    "primitive": "key-agree"
+  },
+  {
+    "name": "EC",
+    "aliases": ["ecc", "ecpublickey", "idecpublickey", "ellipticcurve", "ecies", "sm2", "eckey"],
+    "status": "vulnerable",
+    "family": "ec",
+    "oid": "1.2.840.10045.2.1"
+  },
+  {
+    "name": "Ed25519",
+    "aliases": ["sshed25519", "ed25519ph", "ed25519ctx", "ed25519key", "sksshed25519"],
+    "status": "vulnerable",
+    "family": "eddsa",
+    "cbomFamily": "EdDSA",
+    "primitive": "signature",
+    "oid": "1.3.101.112",
+    "curve": "Ed25519",
+    "keySize": 256,
+    "cbomCurve": "other/Ed25519",
+    "classicalSecurityBits": 128
+  },
+  {
+    "name": "Ed448",
+    "aliases": ["ed448ph"],
+    "status": "vulnerable",
+    "family": "eddsa",
+    "cbomFamily": "EdDSA",
+    "primitive": "signature",
+    "oid": "1.3.101.113",
+    "curve": "Ed448",
+    "keySize": 448,
+    "cbomCurve": "other/Ed448",
+    "classicalSecurityBits": 224
+  },
+  {
+    "name": "EdDSA",
+    "aliases": ["edwardscurve", "okp"],
+    "status": "vulnerable",
+    "family": "eddsa",
+    "cbomFamily": "EdDSA",
+    "primitive": "signature"
+  },
+  {
+    "name": "X25519",
+    "aliases": ["curve25519", "curve25519sha256", "xdh", "ecdhx25519"],
+    "status": "vulnerable",
+    "family": "xdh",
+    "cbomFamily": "ECDH",
+    "primitive": "key-agree",
+    "oid": "1.3.101.110",
+    "curve": "Curve25519",
+    "keySize": 256,
+    "cbomCurve": "other/Curve25519",
+    "classicalSecurityBits": 128
+  },
+  {
+    "name": "X448",
+    "aliases": ["curve448", "curve448sha512"],
+    "status": "vulnerable",
+    "family": "xdh",
+    "cbomFamily": "ECDH",
+    "primitive": "key-agree",
+    "oid": "1.3.101.111",
+    "curve": "Curve448",
+    "keySize": 448,
+    "cbomCurve": "other/Curve448",
+    "classicalSecurityBits": 224
+  },
+  {
+    "name": "ElGamal",
+    "aliases": [],
+    "status": "vulnerable",
+    "family": "classical",
+    "cbomFamily": "ElGamal",
+    "primitive": "pke"
+  },
+  {
+    "name": "Classical public key",
+    "aliases": ["classicalasymmetric", "classicalpublickey"],
+    "status": "vulnerable",
+    "family": "classical",
+    "note": "The key type is chosen at run time. Every key type this API accepts is quantum-vulnerable."
+  },
+  {
+    "name": "X25519MLKEM768",
+    "aliases": ["x25519mlkem768"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SecP256r1MLKEM768",
+    "aliases": ["secp256r1mlkem768", "p256mlkem768"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SecP384r1MLKEM1024",
+    "aliases": ["secp384r1mlkem1024", "p384mlkem1024"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "SecP256r1MLKEM512",
+    "aliases": ["secp256r1mlkem512"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "MLKEM512X25519",
+    "aliases": ["mlkem512x25519"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "MLKEM1024X448",
+    "aliases": ["mlkem1024x448"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "curveSM2MLKEM768",
+    "aliases": ["curvesm2mlkem768"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "X25519Kyber768Draft00",
+    "aliases": ["x25519kyber768draft00", "x25519kyber768"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "note": "An obsolete pre-standard hybrid built on Kyber, replaced by the ML-KEM groups of RFC 10024.",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SecP256r1Kyber768Draft00",
+    "aliases": ["secp256r1kyber768draft00", "p256kyber768draft00"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "note": "An obsolete pre-standard hybrid built on Kyber, replaced by the ML-KEM groups of RFC 10024.",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "mlkem768x25519-sha256",
+    "aliases": ["mlkem768x25519sha256"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "note": "A hybrid SSH key exchange: a post-quantum KEM combined with ECDH.",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "mlkem768nistp256-sha256",
+    "aliases": ["mlkem768nistp256sha256"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "note": "A hybrid SSH key exchange: a post-quantum KEM combined with ECDH.",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "mlkem1024nistp384-sha384",
+    "aliases": ["mlkem1024nistp384sha384"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "note": "A hybrid SSH key exchange: a post-quantum KEM combined with ECDH.",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "sntrup761x25519-sha512",
+    "aliases": ["sntrup761x25519sha512"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "note": "A hybrid SSH key exchange built on Streamlined NTRU Prime, which is post-quantum but not a NIST standard.",
+    "nistQuantumSecurityLevel": 0
+  },
+  {
+    "name": "X-Wing",
+    "aliases": ["xwing", "xwingmlkem768x25519", "kemxwing"],
+    "status": "hybrid",
+    "family": "hybrid-kem",
+    "primitive": "combiner",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "Hybrid signature",
+    "aliases": ["hybridsignature", "hybridsig"],
+    "status": "hybrid",
+    "family": "hybrid-signature",
+    "primitive": "signature",
+    "note": "A post-quantum signature combined with a classical one."
+  },
+  {
+    "name": "Composite ML-DSA",
+    "aliases": ["compositemldsa", "compositesignature"],
+    "status": "hybrid",
+    "family": "hybrid-signature",
+    "cbomFamily": "Composite-ML-DSA",
+    "primitive": "signature"
+  },
+  {
+    "name": "ML-KEM",
+    "aliases": ["mlkem", "kyber", "fips203"],
+    "status": "pq",
+    "family": "ml-kem",
+    "cbomFamily": "ML-KEM",
+    "primitive": "kem"
+  },
+  {
+    "name": "ML-KEM-512",
+    "aliases": ["mlkem512", "kyber512", "idalgmlkem512", "idmlkem512"],
+    "status": "pq",
+    "family": "ml-kem",
+    "cbomFamily": "ML-KEM",
+    "primitive": "kem",
+    "oid": "2.16.840.1.101.3.4.4.1",
+    "parameterSet": "512",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "ML-KEM-768",
+    "aliases": ["mlkem768", "kyber768", "idalgmlkem768", "idmlkem768"],
+    "status": "pq",
+    "family": "ml-kem",
+    "cbomFamily": "ML-KEM",
+    "primitive": "kem",
+    "oid": "2.16.840.1.101.3.4.4.2",
+    "parameterSet": "768",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "ML-KEM-1024",
+    "aliases": ["mlkem1024", "kyber1024", "idalgmlkem1024", "idmlkem1024"],
+    "status": "pq",
+    "family": "ml-kem",
+    "cbomFamily": "ML-KEM",
+    "primitive": "kem",
+    "oid": "2.16.840.1.101.3.4.4.3",
+    "parameterSet": "1024",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "ML-DSA",
+    "aliases": ["mldsa", "dilithium", "fips204"],
+    "status": "pq",
+    "family": "ml-dsa",
+    "cbomFamily": "ML-DSA",
+    "primitive": "signature"
+  },
+  {
+    "name": "ML-DSA-44",
+    "aliases": ["mldsa44", "idmldsa44", "dilithium2"],
+    "status": "pq",
+    "family": "ml-dsa",
+    "cbomFamily": "ML-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.17",
+    "parameterSet": "44",
+    "nistQuantumSecurityLevel": 2
+  },
+  {
+    "name": "ML-DSA-65",
+    "aliases": ["mldsa65", "idmldsa65", "dilithium3"],
+    "status": "pq",
+    "family": "ml-dsa",
+    "cbomFamily": "ML-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.18",
+    "parameterSet": "65",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "ML-DSA-87",
+    "aliases": ["mldsa87", "idmldsa87", "dilithium5"],
+    "status": "pq",
+    "family": "ml-dsa",
+    "cbomFamily": "ML-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.19",
+    "parameterSet": "87",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "SLH-DSA",
+    "aliases": ["slhdsa", "sphincs", "sphincsplus", "fips205"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature"
+  },
+  {
+    "name": "SLH-DSA-SHA2-128s",
+    "aliases": ["slhdsasha2128s", "idslhdsasha2128s"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.20",
+    "parameterSet": "SHA2-128s",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "SLH-DSA-SHA2-128f",
+    "aliases": ["slhdsasha2128f", "idslhdsasha2128f"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.21",
+    "parameterSet": "SHA2-128f",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "SLH-DSA-SHA2-192s",
+    "aliases": ["slhdsasha2192s", "idslhdsasha2192s"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.22",
+    "parameterSet": "SHA2-192s",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SLH-DSA-SHA2-192f",
+    "aliases": ["slhdsasha2192f", "idslhdsasha2192f"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.23",
+    "parameterSet": "SHA2-192f",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SLH-DSA-SHA2-256s",
+    "aliases": ["slhdsasha2256s", "idslhdsasha2256s"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.24",
+    "parameterSet": "SHA2-256s",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "SLH-DSA-SHA2-256f",
+    "aliases": ["slhdsasha2256f", "idslhdsasha2256f"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.25",
+    "parameterSet": "SHA2-256f",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "SLH-DSA-SHAKE-128s",
+    "aliases": ["slhdsashake128s", "idslhdsashake128s"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.26",
+    "parameterSet": "SHAKE-128s",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "SLH-DSA-SHAKE-128f",
+    "aliases": ["slhdsashake128f", "idslhdsashake128f"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.27",
+    "parameterSet": "SHAKE-128f",
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "SLH-DSA-SHAKE-192s",
+    "aliases": ["slhdsashake192s", "idslhdsashake192s"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.28",
+    "parameterSet": "SHAKE-192s",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SLH-DSA-SHAKE-192f",
+    "aliases": ["slhdsashake192f", "idslhdsashake192f"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.29",
+    "parameterSet": "SHAKE-192f",
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "SLH-DSA-SHAKE-256s",
+    "aliases": ["slhdsashake256s", "idslhdsashake256s"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.30",
+    "parameterSet": "SHAKE-256s",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "SLH-DSA-SHAKE-256f",
+    "aliases": ["slhdsashake256f", "idslhdsashake256f"],
+    "status": "pq",
+    "family": "slh-dsa",
+    "cbomFamily": "SLH-DSA",
+    "primitive": "signature",
+    "oid": "2.16.840.1.101.3.4.3.31",
+    "parameterSet": "SHAKE-256f",
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "LMS",
+    "aliases": ["hss", "hsslms", "lmshss", "idalghsslmshashsig"],
+    "status": "pq",
+    "family": "stateful-hash-signature",
+    "cbomFamily": "LMS",
+    "primitive": "signature",
+    "oid": "1.2.840.113549.1.9.16.3.17"
+  },
+  {
+    "name": "XMSS",
+    "aliases": ["xmssmt", "xmsshashsig"],
+    "status": "pq",
+    "family": "stateful-hash-signature",
+    "cbomFamily": "XMSS",
+    "primitive": "signature"
+  },
+  {
+    "name": "FN-DSA",
+    "aliases": ["fndsa", "falcon", "falcon512", "falcon1024", "fips206"],
+    "status": "pq",
+    "family": "other-pq",
+    "primitive": "signature",
+    "note": "Post-quantum. FIPS 206 was still a draft when this table was written."
+  },
+  {
+    "name": "HQC",
+    "aliases": ["hqc128", "hqc192", "hqc256"],
+    "status": "pq",
+    "family": "other-pq",
+    "primitive": "kem",
+    "note": "Post-quantum. NIST selected HQC in 2025; its standard was not final when this table was written."
+  },
+  {
+    "name": "FrodoKEM",
+    "aliases": ["frodo", "frodokem640", "frodokem976", "frodokem1344"],
+    "status": "pq",
+    "family": "other-pq",
+    "primitive": "kem",
+    "note": "Post-quantum, but not a NIST standard."
+  },
+  {
+    "name": "Classic McEliece",
+    "aliases": ["classicmceliece", "mceliece"],
+    "status": "pq",
+    "family": "other-pq",
+    "primitive": "kem",
+    "note": "Post-quantum, but not a NIST standard."
+  },
+  {
+    "name": "sntrup761",
+    "aliases": ["ntruprime", "sntrup"],
+    "status": "pq",
+    "family": "other-pq",
+    "primitive": "kem",
+    "note": "Post-quantum, but not a NIST standard."
+  },
+  {
+    "name": "AES-128",
+    "aliases": ["aes128", "aes128gcm", "aes128cbc", "aes128ctr", "aes128ccm", "a128gcm", "a128kw"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "AES",
+    "primitive": "block-cipher",
+    "parameterSet": "128",
+    "keySize": 128,
+    "note": "AES-128 is not a finding. NIST IR 8547 places every approved symmetric primitive with at least 128 bits of classical security in post-quantum category 1 or above. CNSA 2.0 asks for AES-256 on national security systems.",
+    "classicalSecurityBits": 128,
+    "nistQuantumSecurityLevel": 1
+  },
+  {
+    "name": "AES-192",
+    "aliases": ["aes192", "aes192gcm", "aes192cbc", "a192gcm", "a192kw"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "AES",
+    "primitive": "block-cipher",
+    "parameterSet": "192",
+    "keySize": 192,
+    "classicalSecurityBits": 192,
+    "nistQuantumSecurityLevel": 3
+  },
+  {
+    "name": "AES-256",
+    "aliases": ["aes256", "aes256gcm", "aes256cbc", "aes256ctr", "aes256ccm", "a256gcm", "a256kw"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "AES",
+    "primitive": "block-cipher",
+    "parameterSet": "256",
+    "keySize": 256,
+    "classicalSecurityBits": 256,
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "AES",
+    "aliases": ["rijndael", "aesgcm", "aescbc", "aesctr", "aesccm", "aeskw"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "AES",
+    "primitive": "block-cipher"
+  },
+  {
+    "name": "ChaCha20-Poly1305",
+    "aliases": ["chacha20poly1305", "xchacha20poly1305", "chachapoly"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "ChaCha20",
+    "primitive": "ae",
+    "keySize": 256,
+    "classicalSecurityBits": 256,
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "ChaCha20",
+    "aliases": ["chacha", "xchacha20", "salsa20", "xsalsa20"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "ChaCha20",
+    "primitive": "stream-cipher",
+    "keySize": 256,
+    "classicalSecurityBits": 256
+  },
+  {
+    "name": "3DES",
+    "aliases": ["tripledes", "desede", "tdea", "des3", "desede3", "des"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "cbomFamily": "3DES",
+    "primitive": "block-cipher",
+    "note": "Not a quantum finding, but weak against classical attack and disallowed by NIST."
+  },
+  {
+    "name": "Camellia",
+    "aliases": ["camellia128", "camellia256", "aria", "sm4", "blowfish", "twofish", "rc4"],
+    "status": "not-affected",
+    "family": "symmetric",
+    "primitive": "block-cipher"
+  },
+  {
+    "name": "SHA-1",
+    "aliases": ["sha1", "sha"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-1",
+    "primitive": "hash",
+    "note": "Not a quantum finding, but broken for collisions under classical attack."
+  },
+  {
+    "name": "SHA-224",
+    "aliases": ["sha224", "sha2224"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-2",
+    "primitive": "hash"
+  },
+  {
+    "name": "SHA-256",
+    "aliases": ["sha256", "sha2256", "sha2"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-2",
+    "primitive": "hash",
+    "oid": "2.16.840.1.101.3.4.2.1",
+    "parameterSet": "256",
+    "classicalSecurityBits": 128,
+    "nistQuantumSecurityLevel": 2
+  },
+  {
+    "name": "SHA-384",
+    "aliases": ["sha384", "sha2384"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-2",
+    "primitive": "hash",
+    "oid": "2.16.840.1.101.3.4.2.2",
+    "parameterSet": "384",
+    "classicalSecurityBits": 192,
+    "nistQuantumSecurityLevel": 4
+  },
+  {
+    "name": "SHA-512",
+    "aliases": ["sha512", "sha2512", "sha512256", "sha512224"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-2",
+    "primitive": "hash",
+    "oid": "2.16.840.1.101.3.4.2.3",
+    "parameterSet": "512",
+    "classicalSecurityBits": 256,
+    "nistQuantumSecurityLevel": 5
+  },
+  {
+    "name": "SHA-3",
+    "aliases": ["sha3", "sha3224", "sha3256", "sha3384", "sha3512", "keccak", "keccak256"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-3",
+    "primitive": "hash"
+  },
+  {
+    "name": "SHAKE",
+    "aliases": ["shake128", "shake256", "cshake128", "cshake256"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "SHA-3",
+    "primitive": "xof"
+  },
+  {
+    "name": "MD5",
+    "aliases": ["md5", "md4", "md2"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "MD5",
+    "primitive": "hash",
+    "note": "Not a quantum finding, but broken under classical attack."
+  },
+  {
+    "name": "BLAKE2",
+    "aliases": ["blake2b", "blake2s", "blake2b512", "blake2s256"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "BLAKE2",
+    "primitive": "hash"
+  },
+  {
+    "name": "BLAKE3",
+    "aliases": [],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "BLAKE3",
+    "primitive": "hash"
+  },
+  {
+    "name": "RIPEMD-160",
+    "aliases": ["ripemd160", "ripemd", "sm3", "whirlpool"],
+    "status": "not-affected",
+    "family": "hash",
+    "cbomFamily": "RIPEMD",
+    "primitive": "hash"
+  },
+  {
+    "name": "HMAC",
+    "aliases": ["hmacsha1", "hmacsha256", "hmacsha384", "hmacsha512", "hs256", "hs384", "hs512"],
+    "status": "not-affected",
+    "family": "mac",
+    "cbomFamily": "HMAC",
+    "primitive": "mac"
+  },
+  {
+    "name": "Poly1305",
+    "aliases": ["cmac", "gmac", "kmac", "kmac128", "kmac256", "siphash", "umac"],
+    "status": "not-affected",
+    "family": "mac",
+    "primitive": "mac"
+  },
+  {
+    "name": "HKDF",
+    "aliases": ["hkdfsha256", "hkdfsha384", "hkdfsha512"],
+    "status": "not-affected",
+    "family": "kdf",
+    "cbomFamily": "HKDF",
+    "primitive": "kdf"
+  },
+  {
+    "name": "PBKDF2",
+    "aliases": ["pbkdf2hmacsha256", "pbkdf2withhmacsha256", "pbkdf2withhmacsha1", "pbkdf2hmac"],
+    "status": "not-affected",
+    "family": "kdf",
+    "cbomFamily": "PBKDF2",
+    "primitive": "kdf"
+  },
+  {
+    "name": "Argon2",
+    "aliases": ["argon2id", "argon2i", "argon2d"],
+    "status": "not-affected",
+    "family": "kdf",
+    "cbomFamily": "Argon2",
+    "primitive": "kdf"
+  },
+  {
+    "name": "scrypt",
+    "aliases": [],
+    "status": "not-affected",
+    "family": "kdf",
+    "cbomFamily": "scrypt",
+    "primitive": "kdf"
+  },
+  {
+    "name": "bcrypt",
+    "aliases": [],
+    "status": "not-affected",
+    "family": "kdf",
+    "cbomFamily": "bcrypt",
+    "primitive": "kdf"
+  }
+]

@@ -1,0 +1,282 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith } from "std/str"
+import { floor, min, round, pow, finite } from "std/math"
+import { isoMillis } from "std/time"
+import { dict, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { instanceSpec } from "./catalog"
+import { dayOf, fetchFocusRows, quantityOf, toApiTime } from "./focus"
+import { normalisePlan, rateForUsage } from "./rates"
+
+const FOCUS_HISTORY_START = "2026-01-01"
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+
+export func focusHistoryStart() string { return FOCUS_HISTORY_START }
+
+func roundDigits(n: number, digits: number) number {
+    f := pow(10, digits)
+    return round(n * f) / f
+}
+
+export func exportWindow(range: Json, nowMs: number) Json {
+    fromDate := range.text("fromDate")
+    toDate := range.text("toDate")
+    startDay := fromDate < FOCUS_HISTORY_START ? FOCUS_HISTORY_START : fromDate
+    start := isoMillis(startDay + "T00:00:00Z")
+    reqEnd := isoMillis(toDate + "T00:00:00Z") + DAY_MS
+    topOfHour := floor(nowMs / HOUR_MS) * HOUR_MS
+    end := min(reqEnd, topOfHour)
+    if !finite(start) || !finite(end) || end <= start {
+        return Json { ok: false }
+    }
+    return Json { ok: true, start: toApiTime(start), end: toApiTime(end) }
+}
+
+func aggregateLocation(rows: Json[]) Json[] {
+    byKey := dict<Json>()
+    var keyOrder: string[] = []
+    for r in rows {
+        date := dayOf(r)
+        sku := trim(r.text("SkuId"))
+        quantity := quantityOf(r)
+        if date == "" || sku == "" || quantity == 0 { continue }
+        clusterId := trim(r.text("x_ClusterId"))
+        clusterName := trim(r.text("x_ClusterName"))
+        zone := trim(r.text("RegionId"))
+        unit := trim(r.text("PricingUnit"))
+        family := trim(r.text("x_ProductFamily"))
+        svcName := trim(r.text("ServiceName"))
+        service := svcName != "" ? svcName : (family != "" ? family : "CoreWeave")
+        key := date + "|" + clusterId + "|" + zone + "|" + sku + "|" + unit + "|" + service
+        if byKey.has(key) {
+            existing := byKey.getOr(key, Json {})
+            byKey.put(key, existing.set("quantity", jsonValue(existing.num("quantity") + quantity)))
+        } else {
+            keyOrder.push(key)
+            byKey.put(key, Json {
+                date,
+                clusterId,
+                clusterName,
+                zone,
+                sku,
+                unit,
+                service,
+                family,
+                quantity
+            })
+        }
+    }
+    var out: Json[] = []
+    for k in keyOrder {
+        out.push(byKey.getOr(k, Json {}))
+    }
+    return out
+}
+
+func aggregatePlans(rows: Json[]) Json {
+    var out = Json {}
+    for r in rows {
+        date := dayOf(r)
+        sku := trim(r.text("SkuId"))
+        quantity := quantityOf(r)
+        if date == "" || sku == "" || quantity == 0 { continue }
+        rawPlan := r.text("x_CapacityPlan") != "" ? r.text("x_CapacityPlan") : r.text("PricingCategory")
+        norm := normalisePlan(rawPlan)
+        plan := norm != "" ? norm : "other"
+        key := date + "|" + sku
+        var plans = out.get(key).kind() == "object" ? out.get(key) : Json {}
+        prev := plans.get(plan).kind() == "number" ? plans.num(plan) : 0
+        plans = plans.set(plan, jsonValue(prev + quantity))
+        out = out.set(key, plans)
+    }
+    return out
+}
+
+export func buildCostRows(locationRows: Json[], planRows: Json[], rates: Json) Json[] {
+    plans := aggregatePlans(planRows)
+    var out: Json[] = []
+    for agg in aggregateLocation(locationRows) {
+        mixKey := agg.text("date") + "|" + agg.text("sku")
+        mix := plans.get(mixKey)
+        var total = 0
+        if mix.kind() == "object" {
+            for pk in mix.keys() {
+                total = total + mix.num(pk)
+            }
+        }
+        var parts: Json[] = []
+        if mix.kind() == "object" && total > 0 {
+            for pk in mix.keys() {
+                q := mix.num(pk)
+                parts.push(Json {
+                    plan: pk == "other" ? "" : pk,
+                    quantity: (agg.num("quantity") * q) / total
+                })
+            }
+        } else {
+            parts.push(Json { plan: "", quantity: agg.num("quantity") })
+        }
+        sku := agg.text("sku")
+        unit := agg.text("unit")
+        service := agg.text("service")
+        zone := agg.text("zone")
+        clusterId := agg.text("clusterId")
+        clusterName := agg.text("clusterName")
+        family := agg.text("family")
+        spec := instanceSpec(sku)
+        gpuModel := spec.present() ? spec.text("gpuModel") : ""
+
+        for part in parts {
+            q := part.num("quantity")
+            if q == 0 { continue }
+            plan := part.text("plan")
+            priced := rateForUsage(rates, Json { sku, unit, service, plan })
+            var tags = Json {
+                sku,
+                capacityPlan: plan != "" ? plan : "unattributed",
+                pricing: priced.text("source")
+            }
+            if clusterName != "" { tags = tags.set("cluster", jsonValue(clusterName)) }
+            if family != "" { tags = tags.set("productFamily", jsonValue(family)) }
+            if gpuModel != "" { tags = tags.set("gpuModel", jsonValue(gpuModel)) }
+            var row = Json {
+                date: agg.text("date"),
+                service,
+                tags,
+                currency: "USD",
+                amount: roundDigits(q * priced.num("rate"), 6),
+                usageAmount: roundDigits(q, 6)
+            }
+            if zone != "" { row = row.set("region", jsonValue(zone)) }
+            if clusterId != "" { row = row.set("resourceId", jsonValue(clusterId)) }
+            if unit != "" { row = row.set("usageUnit", jsonValue(unit)) }
+            out.push(row)
+        }
+    }
+    return out
+}
+
+export func fetchPlanRows(ctx: Json, win: Json, httpService: HttpHostServices) Json {
+    res := fetchFocusRows(ctx, Json {
+        startTime: win.text("start"),
+        endTime: win.text("end"),
+        groupBy: "capacity_plan"
+    }, httpService)
+    if !res.flag("ok") {
+        if res.num("status") == 403 {
+            return Json { ok: true, status: 200, rows: [], error: "" }
+        }
+        return res
+    }
+    return res
+}
+
+export func fetchCoreWeaveCostData(ctx: Json, rates: Json, range: Json, nowMs: number, httpService: HttpHostServices) Json {
+    win := exportWindow(range, nowMs)
+    if !win.flag("ok") {
+        return Json { ok: true, rows: [], error: "" }
+    }
+    locRes := fetchFocusRows(ctx, Json {
+        startTime: win.text("start"),
+        endTime: win.text("end"),
+        groupBy: "location"
+    }, httpService)
+    if !locRes.flag("ok") {
+        return Json { ok: false, status: locRes.num("status"), rows: [], error: locRes.text("error") }
+    }
+    location := locRes.rows("rows")
+    if location.length == 0 {
+        return Json { ok: true, rows: [], error: "" }
+    }
+    planRes := fetchPlanRows(ctx, win, httpService)
+    if !planRes.flag("ok") {
+        return Json { ok: false, status: planRes.num("status"), rows: [], error: planRes.text("error") }
+    }
+    return Json { ok: true, rows: buildCostRows(location, planRes.rows("rows"), rates), error: "" }
+}
+
+export func gpuHoursOf(row: Json) number {
+    q := quantityOf(row)
+    unit := toLower(trim(row.text("PricingUnit")))
+    if startsWith(unit, "gpu") { return q }
+    if startsWith(unit, "instance") {
+        spec := instanceSpec(trim(row.text("SkuId")))
+        gpus := spec.present() ? spec.num("gpuCount") : 0
+        return q * gpus
+    }
+    return 0
+}
+
+export func summarise(rows: Json[], locationRows: Json[], win: Json) Json {
+    bySkuMap := dict<Json>()
+    byClusterMap := dict<Json>()
+    byPlanMap := dict<number>()
+    unpricedMap := dict<bool>()
+    var total = 0
+
+    for r in rows {
+        tags := r.get("tags")
+        sku := tags.text("sku")
+        pricing := tags.text("pricing") != "" ? tags.text("pricing") : "list"
+        if pricing == "unpriced" && sku != "" {
+            unpricedMap.put(sku, true)
+        }
+        unit := r.text("usageUnit")
+        skuKey := sku + "|" + unit
+        var sEntry = bySkuMap.has(skuKey) ? bySkuMap.getOr(skuKey, Json {}) : Json { sku, unit, quantity: 0, usd: 0, pricing }
+        sEntry = sEntry.set("quantity", jsonValue(sEntry.num("quantity") + r.num("usageAmount")))
+        sEntry = sEntry.set("usd", jsonValue(sEntry.num("usd") + r.num("amount")))
+        if pricing == "negotiated" {
+            sEntry = sEntry.set("pricing", jsonValue("negotiated"))
+        }
+        bySkuMap.put(skuKey, sEntry)
+
+        clusterTag := tags.text("cluster")
+        cluster := clusterTag != "" ? clusterTag : (r.text("resourceId") != "" ? r.text("resourceId") : "Unattributed")
+        var cEntry = byClusterMap.has(cluster) ? byClusterMap.getOr(cluster, Json {}) : Json { cluster, usd: 0, gpuHours: 0 }
+        cEntry = cEntry.set("usd", jsonValue(cEntry.num("usd") + r.num("amount")))
+        byClusterMap.put(cluster, cEntry)
+
+        plan := tags.text("capacityPlan") != "" ? tags.text("capacityPlan") : "unattributed"
+        byPlanMap.put(plan, byPlanMap.getOr(plan, 0) + r.num("amount"))
+        total = total + r.num("amount")
+    }
+
+    var gpuHours = 0
+    for row in locationRows {
+        h := gpuHoursOf(row)
+        gpuHours = gpuHours + h
+        cName := trim(row.text("x_ClusterName"))
+        cId := trim(row.text("x_ClusterId"))
+        cluster := cName != "" ? cName : (cId != "" ? cId : "Unattributed")
+        if byClusterMap.has(cluster) {
+            cEntry := byClusterMap.getOr(cluster, Json {})
+            byClusterMap.put(cluster, cEntry.set("gpuHours", jsonValue(cEntry.num("gpuHours") + h)))
+        }
+    }
+
+    unpricedSkus := sorted(unpricedMap.keys(), (a: string, b: string) => compareText(a, b))
+    bySku := sorted(bySkuMap.values(), (a: Json, b: Json) => {
+        diff := b.num("usd") - a.num("usd")
+        if diff != 0 { return diff }
+        return b.num("quantity") - a.num("quantity")
+    })
+    byCluster := sorted(byClusterMap.values(), (a: Json, b: Json) => b.num("usd") - a.num("usd"))
+    var planList: Json[] = []
+    for pk in byPlanMap.keys() {
+        planList.push(Json { plan: pk, usd: byPlanMap.getOr(pk, 0) })
+    }
+    byPlan := sorted(planList, (a: Json, b: Json) => b.num("usd") - a.num("usd"))
+
+    return Json {
+        start: win.text("start"),
+        end: win.text("end"),
+        gpuHours: roundDigits(gpuHours, 2),
+        estimatedUsd: roundDigits(total, 2),
+        unpricedSkus,
+        bySku,
+        byCluster,
+        byPlan
+    }
+}

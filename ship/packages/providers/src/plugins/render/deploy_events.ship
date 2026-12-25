@@ -1,0 +1,57 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { includes } from "std/collections"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func mapRenderDeployStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if includes(["live", "deactivated"], s) { return "success" }
+    if includes(["build_failed", "update_failed", "pre_deploy_failed"], s) { return "failure" }
+    if s == "canceled" { return "canceled" }
+    return "in_progress"
+}
+
+export func toRenderDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+
+    var at = deployTime(fields.get("finishedAt"))
+    if at == "" { at = deployTime(fields.get("startedAt")) }
+    if at == "" { at = deployTime(fields.get("createdAt")) }
+    if at == "" { return jsonValue(null) }
+
+    var name = readField(resource, "serviceName")
+    if name == "" && target.kind() == "object" { name = target.text("displayName") }
+    if name == "" { name = resource.text("displayName") }
+
+    repo := target.kind() == "object" ? readField(target, "repo") : ""
+    commitSha := readField(resource, "commitId")
+    commitAt := deployTime(fields.get("commitCreatedAt"))
+
+    return Json {
+        kind: "deployment",
+        name,
+        environment: "production",
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: commitSha != "" ? jsonValue(commitSha) : jsonValue(null),
+        commitAt: commitAt != "" ? jsonValue(commitAt) : jsonValue(null),
+        deployedAt: at,
+        status: mapRenderDeployStatus(readField(resource, "status")),
+        isRollback: readField(resource, "trigger") == "rollback",
+        url: null
+    }
+}
+
+export func renderDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["deploy"]
+    }
+}

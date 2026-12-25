@@ -1,0 +1,50 @@
+import { floor, max } from "std/math"
+import { sorted, groupBy } from "std/collections"
+
+func day(item: Json) number {
+    return floor(item.num("startMs")/86400000)*86400000
+}
+
+// SLI points are weighted by observations. Missing days leave a gap, and
+// budget can fall below zero if more bad events occurred than were allowed.
+export func history(buckets: Json[], target: number, days: number) Json[] {
+    ordered := sorted(buckets,(a: Json,b: Json) => a.num("startMs") - b.num("startMs"))
+    var charts: Json[] = []
+    var daily: Json[] = []
+    var targets: Json[] = []
+    var total = 0
+    for rows in groupBy(ordered,(row: Json) => "" + day(row)) {
+        var good = 0
+        var count = 0
+        for row in rows {
+            good = good + row.num("good")
+            count = count + row.num("total")
+        }
+        total = total + count
+        if count > 0 {
+            timestamp := day(rows[0])
+            daily.push(Json { timestamp, value: good/count*100 })
+            targets.push(Json { timestamp, value: target })
+        }
+    }
+    if daily.length > 0 {
+        charts.push(Json {
+            kind: "metric-chart", title: "SLI per day", timeRangeLabel: "Last " + days + " days",
+            series: [Json { label: "Daily SLI", unit: "%", points: daily },Json { label: "Target", unit: "%", points: targets }]
+        })
+    }
+    allowed := max(0,1 - target/100)*total
+    if total > 0 && allowed > 0 {
+        var used = 0
+        var points: Json[] = []
+        for row in ordered {
+            used = used + max(0,row.num("total") - row.num("good"))
+            points.push(Json { timestamp: row.num("startMs"), value: (1 - used/allowed)*100 })
+        }
+        charts.push(Json {
+            kind: "metric-chart", title: "Error budget burndown", timeRangeLabel: "Share of the window's budget left after each hour",
+            series: [Json { label: "Budget remaining", unit: "%", points }]
+        })
+    }
+    return charts
+}

@@ -1,0 +1,55 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { deployTime, deployStatusFrom } from "@infrawrench/ship-plugin-base"
+
+func deployFieldText(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func deployOutputText(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return "" }
+    val := outputs.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+export func toPulumiDeployEvent(resource: Json) Json {
+    op := toLower(deployFieldText(resource, "operation"))
+    if op != "update" { return jsonValue(null) }
+    fields := resource.get("fields")
+    at := deployTime(fields.get("created"))
+    if at == "" { return jsonValue(null) }
+    project := deployFieldText(resource, "project")
+    stack := deployFieldText(resource, "stack")
+    urlVal := deployOutputText(resource, "url")
+    statusRaw := toLower(deployFieldText(resource, "status"))
+    status := statusRaw == "succeeded" ? "success" :
+        statusRaw == "failed" ? "failure" :
+        statusRaw == "skipped" ? "canceled" :
+        deployStatusFrom(statusRaw)
+    return Json {
+        kind: "deployment",
+        name: project != "" ? project : resource.text("displayName"),
+        environment: stack != "" ? jsonValue(stack) : jsonValue(null),
+        repository: null,
+        commitSha: null,
+        commitAt: null,
+        deployedAt: at,
+        status,
+        isRollback: false,
+        url: urlVal != "" ? jsonValue(urlVal) : jsonValue(null)
+    }
+}
+
+export func pulumiDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["deployment"]
+    }
+}

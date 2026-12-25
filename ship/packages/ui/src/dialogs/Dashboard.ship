@@ -1,0 +1,36 @@
+import { matchPath, routeParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { routeTitleForPath } from "@infrawrench/ship-ui-core/routes"
+import { ShareDialog } from "../components/ShareDialog"
+import { GraphEditor } from "../components/dashboard/GraphEditor"
+import { GraphPicker } from "../components/dashboard/GraphPicker"
+import { DeliveryDialog } from "../components/delivery/DeliveryDialog"
+import { Workspace } from "../state/Workspace"
+
+export func DashboardDialogs(app: Workspace) {
+    dashboardRoute := matchPath("/dashboard/:dashboardId",app.nav.route) ? routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") : ""
+    return (
+        app.dashboard.dialog == "graph-editor" && dashboardRoute != "" && app.session.orgId != "" ? (
+                        <GraphEditor instance={app.dashboard.dialogId} org={app.session.orgId} token={app.session.token} graphId={app.dashboard.graphId} desktop={app.desktop}
+                            saved={() => { app.dashboard.graphRefresh = app.dashboard.graphRefresh + 1 }}
+                            close={() => { app.dashboard.dialog = ""; app.dashboard.dialogId = "" }} />
+                    ) : app.dashboard.dialog == "graph-picker" && dashboardRoute != "" && app.session.orgId != "" ? (
+                        <GraphPicker instance={app.dashboard.dialogId} org={app.session.orgId} token={app.session.token} dashboard={dashboardRoute}
+                            reload={() => { app.dashboard.refresh = app.dashboard.refresh + 1 }}
+                            edit={(id: string) => { app.dashboard.graphId = id; app.dashboard.dialogId = uuid(); app.dashboard.dialog = "graph-editor" }}
+                            close={() => { app.dashboard.dialog = ""; app.dashboard.dialogId = "" }} />
+                    ) : app.dashboard.dialog == "share" && dashboardRoute != "" && app.session.orgId != "" ? (
+                        <ShareDialog instance={app.dashboard.dialogId} org={app.session.orgId} token={app.session.token} kind="dashboard" objectId={dashboardRoute}
+                            name={(app.dashboard.title != "" && dashboardRoute != "" ? app.dashboard.title : routeTitleForPath(app.nav.route,app.dashboard.rows,app.account.rows))}
+                            onClose={() => { app.dashboard.dialog = ""; app.dashboard.dialogId = "" }} />
+                    ) : app.dashboard.dialog == "delivery" && dashboardRoute != "" && app.session.orgId != "" ? (
+                        <DeliveryDialog instance={app.dashboard.dialogId} org={app.session.orgId} token={app.session.token}
+                            path={"/dashboards/" + encodeUrlComponent(dashboardRoute) + "/notifications"}
+                            name={(app.dashboard.title != "" && dashboardRoute != "" ? app.dashboard.title : routeTitleForPath(app.nav.route,app.dashboard.rows,app.account.rows))} canManage={hasOrgPermission(app.session.grants,"org:settings:write")}
+                            detail={app.dashboard.deliveryDetail} setDetail={(value: string) => { app.dashboard.deliveryDetail = value }}
+                            onClose={() => { app.dashboard.dialog = ""; app.dashboard.dialogId = ""; app.dashboard.deliveryDetail = "" }} />
+                    ) : <div class="hidden" />
+    )
+}

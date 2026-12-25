@@ -1,0 +1,1290 @@
+[
+  {
+    "id": "nats-server",
+    "accountRoot": true,
+    "description": "The nats-server behind this monitoring endpoint: version, cluster, connections and subscriptions, traffic, slow consumers, routes, gateways and leaf nodes, JetStream usage against its limits, and health. The Metrics tab records connections, memory, CPU and JetStream storage. With a server URL on the account, messages can be published to any subject and requests sent.",
+    "expiryFields": [
+      {
+        "fieldKey": "tlsCertNotAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Server TLS certificate expires"
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Server",
+    "pluralDisplayName": "Servers",
+    "fields": [
+      {
+        "key": "serverName",
+        "label": "Server Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Server ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "goVersion",
+        "label": "Go",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clientUrl",
+        "label": "Client Listener",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "uptime",
+        "label": "Uptime",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "start",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connections",
+        "label": "Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxConnections",
+        "label": "Max Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalConnections",
+        "label": "Connections Since Start",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptions",
+        "label": "Subscriptions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slowConsumers",
+        "label": "Slow Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inMsgs",
+        "label": "Messages In",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outMsgs",
+        "label": "Messages Out",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inBytes",
+        "label": "Bytes In",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outBytes",
+        "label": "Bytes Out",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memory",
+        "label": "Memory (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpu",
+        "label": "CPU (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cores",
+        "label": "Cores",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "maxPayload",
+        "label": "Max Payload (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "routes",
+        "label": "Routes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gateways",
+        "label": "Gateways",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leafnodes",
+        "label": "Leaf Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tlsRequired",
+        "label": "TLS Required",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "authRequired",
+        "label": "Auth Required",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tlsCertNotAfter",
+        "label": "TLS Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jetstream",
+        "label": "JetStream",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsStorage",
+        "label": "JetStream Storage Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsMaxStorage",
+        "label": "JetStream Max Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsMemory",
+        "label": "JetStream Memory Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsMaxMemory",
+        "label": "JetStream Max Memory (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsStreams",
+        "label": "Streams",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsConsumers",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsApiErrors",
+        "label": "JetStream API Errors",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configLoadTime",
+        "label": "Config Loaded",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clientUrl",
+        "label": "Client URL (nats://)",
+        "sensitive": false
+      },
+      {
+        "key": "monitoringUrl",
+        "label": "Monitoring URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nats-peer",
+    "description": "A route to another server in the cluster, a gateway to another cluster, or a leaf node connection: remote name, address, round trip time, traffic and subscriptions.",
+    "iconKey": "link",
+    "displayName": "Peer",
+    "pluralDisplayName": "Peers",
+    "fields": [
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Remote",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "account",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rtt",
+        "label": "RTT",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inMsgs",
+        "label": "Messages In",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outMsgs",
+        "label": "Messages Out",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptions",
+        "label": "Subscriptions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "solicited",
+        "label": "Outbound",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nats-account",
+    "description": "A NATS account: connections, leaf nodes, subscriptions, messages sent and received, slow consumers, and its JetStream storage, memory, streams and consumers.",
+    "supportsMetrics": true,
+    "iconKey": "users",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "system",
+        "label": "System Account",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connections",
+        "label": "Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalConnections",
+        "label": "Total Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leafnodes",
+        "label": "Leaf Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptions",
+        "label": "Subscriptions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sentMsgs",
+        "label": "Messages Sent",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "receivedMsgs",
+        "label": "Messages Received",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sentBytes",
+        "label": "Bytes Sent",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "receivedBytes",
+        "label": "Bytes Received",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slowConsumers",
+        "label": "Slow Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsStorage",
+        "label": "JetStream Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsMemory",
+        "label": "JetStream Memory (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "streams",
+        "label": "Streams",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumers",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nats-stream",
+    "parentTypeId": "nats-account",
+    "showInSidebar": true,
+    "description": "A JetStream stream (or a key-value bucket or object store, which are streams underneath): subjects, retention, storage, replicas and limits, messages, bytes, sequence range, and its cluster leader. With a server URL on the account it can be created, edited, purged and deleted, its messages read and deleted by sequence, and messages published to it.",
+    "postureChecks": [
+      {
+        "id": "nats-stream-single-replica",
+        "title": "Stream has a single replica",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "replicas",
+            "when": "equals",
+            "value": "1"
+          }
+        ],
+        "reason": "A stream with one replica loses its messages if that server's storage is lost."
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "Stream",
+    "pluralDisplayName": "Streams",
+    "fields": [
+      {
+        "key": "account",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subjects",
+        "label": "Subjects",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; * matches one token, > the rest."
+      },
+      {
+        "key": "retention",
+        "label": "Retention",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storage",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["1", "2", "3", "4", "5"]
+      },
+      {
+        "key": "discard",
+        "label": "Discard",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["old", "new"]
+      },
+      {
+        "key": "maxMsgs",
+        "label": "Max Messages",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for no limit."
+      },
+      {
+        "key": "maxBytes",
+        "label": "Max Bytes",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for no limit."
+      },
+      {
+        "key": "maxAgeSeconds",
+        "label": "Max Age (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Blank to keep messages forever."
+      },
+      {
+        "key": "maxMsgsPerSubject",
+        "label": "Max Per Subject",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for no limit."
+      },
+      {
+        "key": "maxMsgSize",
+        "label": "Max Message Size",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for the server's max payload."
+      },
+      {
+        "key": "duplicateWindowSeconds",
+        "label": "Duplicate Window (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "compression",
+        "label": "Compression",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "s2"]
+      },
+      {
+        "key": "sealed",
+        "label": "Sealed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "denyDelete",
+        "label": "Deny Delete",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "denyPurge",
+        "label": "Deny Purge",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messages",
+        "label": "Messages",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytes",
+        "label": "Bytes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "firstSeq",
+        "label": "First Sequence",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeq",
+        "label": "Last Sequence",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastTs",
+        "label": "Last Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subjectCount",
+        "label": "Subjects In Use",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumers",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leader",
+        "label": "Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Stream name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nats-consumer",
+    "parentTypeId": "nats-stream",
+    "showInSidebar": true,
+    "description": "A JetStream consumer: push or pull, deliver and ack policies, filter subjects, and its progress (pending, waiting for ack, redelivered, delivered and acknowledged sequences). With a server URL on the account it can be created, edited, paused, resumed and deleted.",
+    "supportsMetrics": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "inbox",
+    "displayName": "Consumer",
+    "pluralDisplayName": "Consumers",
+    "fields": [
+      {
+        "key": "account",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stream",
+        "label": "Stream",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "durable",
+        "label": "Durable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "deliverPolicy",
+        "label": "Deliver Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackPolicy",
+        "label": "Ack Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackWaitSeconds",
+        "label": "Ack Wait (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxDeliver",
+        "label": "Max Deliver",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for unlimited redeliveries."
+      },
+      {
+        "key": "maxAckPending",
+        "label": "Max Ack Pending",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "filterSubjects",
+        "label": "Filter Subjects",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; blank for the whole stream."
+      },
+      {
+        "key": "deliverSubject",
+        "label": "Deliver Subject",
+        "kind": "string",
+        "required": false,
+        "description": "Push consumers only."
+      },
+      {
+        "key": "replayPolicy",
+        "label": "Replay Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pending",
+        "label": "Pending",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackPending",
+        "label": "Waiting For Ack",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "redelivered",
+        "label": "Redelivered",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "waiting",
+        "label": "Waiting Pulls",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deliveredStreamSeq",
+        "label": "Delivered (stream seq)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackFloorStreamSeq",
+        "label": "Ack Floor (stream seq)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastActive",
+        "label": "Last Active",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pushBound",
+        "label": "Push Bound",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pausedUntil",
+        "label": "Paused Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nats-kv-bucket",
+    "parentTypeId": "nats-account",
+    "showInSidebar": true,
+    "description": "A JetStream key-value bucket: history depth, expiry, size limits, storage and replicas, with a key browser to read, write and delete keys and the bucket's recent revisions. Needs a server URL on the account for anything beyond its settings.",
+    "supportsMetrics": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Key-Value Bucket",
+    "pluralDisplayName": "Key-Value Buckets",
+    "fields": [
+      {
+        "key": "account",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucket",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "history",
+        "label": "History",
+        "kind": "number",
+        "required": false,
+        "description": "Revisions kept per key (1 to 64)."
+      },
+      {
+        "key": "ttlSeconds",
+        "label": "Expire After (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Blank to keep entries forever."
+      },
+      {
+        "key": "maxBytes",
+        "label": "Max Bytes",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for no limit."
+      },
+      {
+        "key": "maxValueSize",
+        "label": "Max Value Size",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for the server's max payload."
+      },
+      {
+        "key": "storage",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["1", "2", "3", "4", "5"]
+      },
+      {
+        "key": "compression",
+        "label": "Compression",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "values",
+        "label": "Values (all revisions)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keys",
+        "label": "Keys",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytes",
+        "label": "Bytes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "leader",
+        "label": "Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucket",
+        "label": "Bucket name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nats-object-store",
+    "parentTypeId": "nats-account",
+    "showInSidebar": true,
+    "description": "A JetStream object store: its objects (name, size, chunks, digest, modified time) in a file browser that can upload and delete them, and the store's expiry, size limit, storage and replicas. Needs a server URL on the account.",
+    "supportsMetrics": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsStorageBrowser": true,
+    "iconKey": "bucket",
+    "displayName": "Object Store",
+    "pluralDisplayName": "Object Stores",
+    "fields": [
+      {
+        "key": "account",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucket",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ttlSeconds",
+        "label": "Expire After (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Blank to keep objects forever."
+      },
+      {
+        "key": "maxBytes",
+        "label": "Max Bytes",
+        "kind": "number",
+        "required": false,
+        "description": "Blank for no limit."
+      },
+      {
+        "key": "storage",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["1", "2", "3", "4", "5"]
+      },
+      {
+        "key": "compression",
+        "label": "Compression",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sealed",
+        "label": "Sealed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytes",
+        "label": "Bytes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "chunks",
+        "label": "Chunks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leader",
+        "label": "Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucket",
+        "label": "Bucket name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nats-connection",
+    "description": "An open client connection: name, address, account and user, client library and version, uptime, idle time, round trip, subscriptions, traffic and bytes pending.",
+    "dependsOn": [
+      {
+        "fieldKey": "account",
+        "targetTypeId": "nats-account",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "iconKey": "plug",
+    "displayName": "Connection",
+    "pluralDisplayName": "Connections",
+    "fields": [
+      {
+        "key": "cid",
+        "label": "Connection ID",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "address",
+        "label": "Client Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "account",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "client",
+        "label": "Client",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "uptime",
+        "label": "Uptime",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idle",
+        "label": "Idle",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rtt",
+        "label": "RTT",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptions",
+        "label": "Subscriptions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inMsgs",
+        "label": "Messages In",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outMsgs",
+        "label": "Messages Out",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingBytes",
+        "label": "Bytes Pending",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tls",
+        "label": "TLS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

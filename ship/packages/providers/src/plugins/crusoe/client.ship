@@ -1,0 +1,1060 @@
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, contains, replace
+} from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, sleep, isoFromMillis, isoMillis } from "std/time"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { crusoeRequest, listAll, pageItems, requireId, seg } from "./api"
+import {
+    externalOf,
+    mapCluster,
+    mapDisk,
+    mapFirewallRule,
+    mapLoadBalancer,
+    mapNetwork,
+    mapNodePool,
+    mapProject,
+    mapReservation,
+    mapSnapshot,
+    mapSshKey,
+    mapSubnet,
+    mapVm,
+    parseFirewallTargets,
+    parseScopedId,
+    scopedId,
+    splitList
+} from "./mappers"
+import { fetchVmMetrics } from "./metrics"
+import { renderCrusoeDetail, renderCrusoeSidebarItem } from "./render"
+import { fetchCrusoeCostData } from "./cost_data"
+import { buildCrusoeCreateConfig } from "./create_config"
+import {
+    crusoeCiPreflight,
+    crusoeCiStart,
+    crusoeCiStatus,
+    crusoeCiTeardown,
+    crusoeCiListTagged
+} from "./ci_executor"
+
+func cacheTtlMs() number { return 60000 }
+func operationPollMs() number { return 2000 }
+func operationTimeoutMs() number { return 120000 }
+
+func collectionForType(typeId: string) string {
+    if typeId == "vm" { return "compute/vms/instances" }
+    if typeId == "disk" { return "storage/disks" }
+    if typeId == "snapshot" { return "storage/snapshots" }
+    if typeId == "vpc-network" { return "networking/vpc-networks" }
+    if typeId == "vpc-subnet" { return "networking/vpc-subnets" }
+    if typeId == "firewall-rule" { return "networking/vpc-firewall-rules" }
+    if typeId == "kubernetes-cluster" { return "kubernetes/clusters" }
+    if typeId == "node-pool" { return "kubernetes/nodepools" }
+    if typeId == "load-balancer" { return "networking/load-balancers" }
+    return ""
+}
+
+func vmActionValue(actionId: string) string {
+    if actionId == "start" { return "START" }
+    if actionId == "stop" { return "STOP" }
+    if actionId == "reset" { return "RESET" }
+    return ""
+}
+
+func trimField(fields: Json, key: string) string {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func hasField(fields: Json, key: string) bool {
+    val := fields.get(key)
+    return val.exists() && val.kind() != "null"
+}
+
+export func createCrusoeClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    accessKeyId := trimField(credentials, "accessKeyId")
+    secretKey := trimField(credentials, "secretKey")
+    if accessKeyId == "" || secretKey == "" {
+        return null
+    }
+    creds := Json {
+        accessKeyId,
+        secretKey,
+        monitoringToken: trimField(credentials, "monitoringToken"),
+        caCert: credentials.text("caCert")
+    }
+    httpService := httpOf(services)
+
+    var orgsCacheAt = 0
+    var orgsCacheItems: Json[] = []
+    var orgsCacheValid = false
+    var projectsCacheAt = 0
+    var projectsCacheItems: Json[] = []
+    var projectsCacheValid = false
+    vmTypesCache := dict<Json[]>()
+
+    invalidateProjects := () => {
+        projectsCacheValid = false
+        projectsCacheAt = 0
+        projectsCacheItems = []
+    }
+
+    apiGet := (path: string, query: Json) => crusoeRequest(creds, httpService, "GET", path, query, jsonValue(null), "json", false)
+    apiPost := (path: string, query: Json, body: Json) => crusoeRequest(creds, httpService, "POST", path, query, body, "json", false)
+    apiPut := (path: string, query: Json, body: Json) => crusoeRequest(creds, httpService, "PUT", path, query, body, "json", false)
+    apiPatch := (path: string, query: Json, body: Json) => crusoeRequest(creds, httpService, "PATCH", path, query, body, "json", false)
+    apiDelete := (path: string, query: Json) => crusoeRequest(creds, httpService, "DELETE", path, query, jsonValue(null), "json", false)
+
+    fetchOrganizations := () => {
+        if orgsCacheValid && now() - orgsCacheAt <= cacheTtlMs() {
+            return Json { "ok": true, items: orgsCacheItems }
+        }
+        res := apiGet("/organizations/entities", Json {})
+        if !res.flag("ok") {
+            return Json { "ok": false, items: [], status: res.num("status"), "error": res.text("error") }
+        }
+        pRes := pageItems(res.get("body"), "/organizations/entities")
+        if !pRes.flag("ok") { return pRes }
+        orgsCacheItems = pRes.rows("items")
+        orgsCacheAt = now()
+        orgsCacheValid = true
+        return Json { "ok": true, items: orgsCacheItems }
+    }
+
+    fetchProjects := () => {
+        if projectsCacheValid && now() - projectsCacheAt <= cacheTtlMs() {
+            return Json { "ok": true, items: projectsCacheItems }
+        }
+        res := apiGet("/organizations/projects", Json {})
+        if !res.flag("ok") {
+            return Json { "ok": false, items: [], status: res.num("status"), "error": res.text("error") }
+        }
+        pRes := pageItems(res.get("body"), "/organizations/projects")
+        if !pRes.flag("ok") { return pRes }
+        projectsCacheItems = pRes.rows("items")
+        projectsCacheAt = now()
+        projectsCacheValid = true
+        return Json { "ok": true, items: projectsCacheItems }
+    }
+
+    fetchVmTypes := (projectId: string) => {
+        if vmTypesCache.has(projectId) {
+            return vmTypesCache.getOr(projectId, [])
+        }
+        res := apiGet("/projects/" + seg(projectId) + "/compute/vms/types", Json {})
+        if !res.flag("ok") {
+            var empty: Json[] = []
+            return empty
+        }
+        items := res.get("body").rows("items")
+        vmTypesCache.put(projectId, items)
+        return items
+    }
+
+    fetchLocations := () => {
+        var out: string[] = []
+        res := apiGet("/locations", Json {})
+        if !res.flag("ok") { return out }
+        for item in res.get("body").rows("items") {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+
+    awaitOperation := (projectId: string, typeId: string, response: Json) => {
+        var op = response.get("operation")
+        coll := collectionForType(typeId)
+        if op.kind() != "object" || op.text("operation_id") == "" || coll == "" {
+            return Json { "ok": true, operation: op }
+        }
+        deadline := now() + operationTimeoutMs()
+        for op.text("state") == "IN_PROGRESS" && now() < deadline {
+            sleep(operationPollMs())
+            pollRes := apiGet("/projects/" + seg(projectId) + "/" + coll + "/operations/" + seg(op.text("operation_id")), Json {})
+            if !pollRes.flag("ok") {
+                return Json { "ok": false, "error": pollRes.text("error") }
+            }
+            op = pollRes.get("body")
+        }
+        if op.text("state") == "FAILED" {
+            msg := op.get("result").text("message")
+            return Json {
+                "ok": false,
+                "error": "Crusoe operation failed: " + (msg != "" ? msg : "no reason given")
+            }
+        }
+        return Json { "ok": true, operation: op }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "project" {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return pRes }
+            oRes := fetchOrganizations()
+            if !oRes.flag("ok") && oRes.flag("incompleteList") {
+                return oRes
+            }
+            orgsById := dict<Json>()
+            if oRes.flag("ok") {
+                for o in oRes.rows("items") { orgsById.put(o.text("id"), o) }
+            }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapProject(p, accountId, orgsById)) }
+            return Json { "ok": true, items: out }
+        }
+
+        if typeId == "ssh-key" {
+            res := apiGet("/users/ssh-keys", Json {})
+            if !res.flag("ok") { return Json { "ok": false, items: [], "error": res.text("error") } }
+            pRes := pageItems(res.get("body"), "/users/ssh-keys")
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for k in pRes.rows("items") { out.push(mapSshKey(k, accountId)) }
+            return Json { "ok": true, items: out }
+        }
+
+        if typeId == "reservation" {
+            oRes := fetchOrganizations()
+            if !oRes.flag("ok") { return oRes }
+            var out: Json[] = []
+            for org in oRes.rows("items") {
+                oid := org.text("id")
+                res := apiGet("/organizations/" + seg(oid) + "/reservations", Json {})
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return Json { "ok": false, items: [], "error": res.text("error") }
+                }
+                pRes := pageItems(res.get("body"), "/organizations/{organization_id}/reservations")
+                if !pRes.flag("ok") { return pRes }
+                for r in pRes.rows("items") { out.push(mapReservation(r, oid, accountId)) }
+            }
+            return Json { "ok": true, items: out }
+        }
+
+        coll := collectionForType(typeId)
+        if coll == "" {
+            return Json { "ok": false, items: [], "error": "Crusoe plugin: unknown resource type \"" + typeId + "\"" }
+        }
+
+        pRes := fetchProjects()
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for proj in pRes.rows("items") {
+            pid := proj.text("id")
+            errPath := "/projects/{project_id}/" + coll
+            reqPath := "/projects/" + seg(pid) + "/" + coll
+            res := listAll(creds, httpService, errPath, reqPath)
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 403 || st == 404 { continue }
+                return Json { "ok": false, items: [], "error": res.text("error") }
+            }
+            rows := res.rows("items")
+            if typeId == "vm" {
+                types := fetchVmTypes(pid)
+                byName := dict<Json>()
+                for t in types { byName.put(t.text("product_name"), t) }
+                for vm in rows { out.push(mapVm(vm, pid, accountId, byName)) }
+            } else if typeId == "disk" {
+                for d in rows { out.push(mapDisk(d, pid, accountId)) }
+            } else if typeId == "snapshot" {
+                for s in rows { out.push(mapSnapshot(s, pid, accountId)) }
+            } else if typeId == "vpc-network" {
+                for n in rows { out.push(mapNetwork(n, pid, accountId)) }
+            } else if typeId == "vpc-subnet" {
+                for s in rows { out.push(mapSubnet(s, pid, accountId)) }
+            } else if typeId == "firewall-rule" {
+                for r in rows { out.push(mapFirewallRule(r, pid, accountId)) }
+            } else if typeId == "kubernetes-cluster" {
+                for c in rows { out.push(mapCluster(c, pid, accountId)) }
+            } else if typeId == "node-pool" {
+                for np in rows { out.push(mapNodePool(np, pid, accountId)) }
+            } else if typeId == "load-balancer" {
+                for lb in rows { out.push(mapLoadBalancer(lb, pid, accountId)) }
+            }
+        }
+        return Json { "ok": true, items: out }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return res }
+        ext := externalOf(resourceId)
+        for item in res.rows("items") {
+            if item.text("id") == resourceId || item.text("externalId") == ext {
+                return Json { "ok": true, resource: item }
+            }
+        }
+        return Json { "ok": false, "error": "Crusoe plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    resolveCreated := (typeId: string, accountId: string, projectId: string, op: Json, name: string) => {
+        resultId := op.kind() == "object" ? op.get("result").text("id") : ""
+        listRes := listResourcesImpl(typeId, accountId)
+        if listRes.flag("ok") {
+            all := listRes.rows("items")
+            if resultId != "" {
+                wantExt := scopedId(projectId, resultId)
+                for r in all {
+                    if r.text("externalId") == wantExt { return r }
+                }
+            }
+            for r in all {
+                if r.get("fields").text("projectId") == projectId && r.get("fields").text("name") == name {
+                    return r
+                }
+            }
+        }
+        nowIso := isoFromMillis(now())
+        extId := scopedId(projectId, resultId != "" ? resultId : name)
+        var fields = Json { name, projectId }
+        if typeId == "vm" { fields = fields.set("state", jsonValue("provisioning")) }
+        return Json {
+            id: accountId + ":" + typeId + ":" + extId,
+            pluginId: "crusoe",
+            resourceTypeId: typeId,
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: nowIso,
+            updatedAt: nowIso
+        }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "kubernetes-cluster" && outputKey == "kubeconfig" {
+            parsed := parseScopedId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := apiPost(
+                "/projects/" + seg(parsed.text("projectId")) + "/kubernetes/clusters/" + seg(parsed.text("id")) + "/get-credentials",
+                Json { auth_type: "admin_cert" },
+                jsonValue(null)
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.get("body").text("kube_config")))
+        }
+        rRes := getResourceImpl(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        return ClientReply.Ok(jsonValue(rRes.get("resource").get("resolvedOutputs").text(outputKey)))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+        res := buildCrusoeCreateConfig(
+            typeId,
+            parentResourceId,
+            () => {
+                var empty: Json[] = []
+                oRes := fetchOrganizations()
+                return oRes.flag("ok") ? oRes.rows("items") : empty
+            },
+            () => {
+                var empty: Json[] = []
+                pRes := fetchProjects()
+                return pRes.flag("ok") ? pRes.rows("items") : empty
+            },
+            fetchLocations,
+            fetchVmTypes,
+            () => {
+                var empty: Json[] = []
+                iRes := apiGet("/compute/images", Json {})
+                return iRes.flag("ok") ? iRes.get("body").rows("items") : empty
+            },
+            (pid: string) => {
+                vRes := apiGet("/projects/" + seg(pid) + "/kubernetes/versions", Json {})
+                return vRes.flag("ok") ? vRes.get("body") : Json {}
+            },
+            (resTypeId: string) => {
+                var empty: Json[] = []
+                lRes := listResourcesImpl(resTypeId, "picker")
+                return lRes.flag("ok") ? lRes.rows("items") : empty
+            }
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+        name := trimField(fields, "name")
+        parentExternal := parentResourceId != "" ? externalOf(parentResourceId) : ""
+        projectFromParent := contains(parentResourceId, ":project:") ? parentExternal : ""
+
+        if typeId == "project" {
+            oRes := fetchOrganizations()
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+            orgs := oRes.rows("items")
+            orgId := trimField(fields, "organizationId")
+            if orgId == "" && orgs.length > 0 { orgId = orgs[0].text("id") }
+            if orgId == "" { return ClientReply.Err("Crusoe plugin: no organization to create the project in", 0) }
+            res := apiPost("/organizations/projects", Json {}, Json { name, organization_id: orgId })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateProjects()
+            proj := res.get("body").get("project")
+            if proj.kind() != "object" { return ClientReply.Err("Crusoe plugin: project create returned no project", 0) }
+            orgsById := dict<Json>()
+            for o in orgs { orgsById.put(o.text("id"), o) }
+            return ClientReply.Ok(mapProject(proj, accountId, orgsById))
+        }
+
+        if typeId == "ssh-key" {
+            res := apiPost("/users/ssh-keys", Json {}, Json { name, public_key: trimField(fields, "publicKey") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            sshKey := res.get("body").get("ssh_key")
+            if sshKey.kind() != "object" { return ClientReply.Err("Crusoe plugin: SSH key create returned no key", 0) }
+            return ClientReply.Ok(mapSshKey(sshKey, accountId))
+        }
+
+        if typeId == "snapshot" {
+            parsed := parseScopedId(trimField(fields, "diskId"))
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            pid := parsed.text("projectId")
+            diskId := parsed.text("id")
+            postRes := apiPost("/projects/" + seg(pid) + "/storage/snapshots", Json {}, Json { name, disk_id: diskId })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            opRes := awaitOperation(pid, typeId, postRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, pid, opRes.get("operation"), name))
+        }
+
+        if typeId == "vpc-subnet" {
+            parsed := parseScopedId(trimField(fields, "networkId"))
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            pid := parsed.text("projectId")
+            netId := parsed.text("id")
+            postRes := apiPost("/projects/" + seg(pid) + "/networking/vpc-subnets", Json {}, Json {
+                name,
+                cidr: trimField(fields, "cidr"),
+                location: trimField(fields, "location"),
+                vpc_network_id: netId,
+                nat_gateway_enabled: fields.text("natGateway") == "true"
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            sub := postRes.get("body").get("subnet")
+            if sub.kind() == "object" { return ClientReply.Ok(mapSubnet(sub, pid, accountId)) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, pid, jsonValue(null), name))
+        }
+
+        if typeId == "firewall-rule" {
+            parsed := parseScopedId(trimField(fields, "networkId"))
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            pid := parsed.text("projectId")
+            netId := parsed.text("id")
+            destStr := trimField(fields, "destinations")
+            dests := destStr != "" ? parseFirewallTargets(destStr) : [Json { resource_id: netId }]
+            dir := trimField(fields, "direction") != "" ? trimField(fields, "direction") : "ingress"
+            act := trimField(fields, "action") != "" ? trimField(fields, "action") : "allow"
+            protos := fields.text("protocols") != "" ? fields.text("protocols") : "tcp"
+            srcs := trimField(fields, "sources") != "" ? trimField(fields, "sources") : "0.0.0.0/0"
+            sPorts := fields.text("sourcePorts") != "" ? fields.text("sourcePorts") : "1-65535"
+            dPorts := fields.text("destinationPorts") != "" ? fields.text("destinationPorts") : "1-65535"
+            postRes := apiPost("/projects/" + seg(pid) + "/networking/vpc-firewall-rules", Json {}, Json {
+                name,
+                vpc_network_id: netId,
+                direction: dir,
+                action: act,
+                protocols: splitList(protos),
+                sources: parseFirewallTargets(srcs),
+                source_ports: splitList(sPorts),
+                destinations: dests,
+                destination_ports: splitList(dPorts)
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            opRes := awaitOperation(pid, typeId, postRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, pid, opRes.get("operation"), name))
+        }
+
+        if typeId == "node-pool" {
+            clusterRef := contains(parentResourceId, ":kubernetes-cluster:") ? parentExternal : trimField(fields, "clusterId")
+            parsed := parseScopedId(clusterRef)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            pid := parsed.text("projectId")
+            clusterId := parsed.text("id")
+            rawCnt := fields.text("count") != "" ? fields.text("count") : "1"
+            cnt := parseNumber(rawCnt)
+            var body = Json {
+                name,
+                cluster_id: clusterId,
+                product_name: trimField(fields, "type"),
+                count: finite(cnt) ? cnt : 1,
+                ssh_public_key: trimField(fields, "sshPublicKey")
+            }
+            ver := trimField(fields, "version")
+            if ver != "" { body = body.set("node_pool_version", jsonValue(ver)) }
+            postRes := apiPost("/projects/" + seg(pid) + "/kubernetes/nodepools", Json {}, body)
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            opRes := awaitOperation(pid, typeId, postRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, pid, opRes.get("operation"), name))
+        }
+
+        projectId := projectFromParent != "" ? projectFromParent : trimField(fields, "projectId")
+        if projectId == "" { return ClientReply.Err("Crusoe plugin: choose a project", 0) }
+
+        if typeId == "vm" {
+            startup := fields.text("startupScript")
+            strat := trimField(fields, "reservationStrategy")
+            var body = Json {
+                name,
+                "type": trimField(fields, "type"),
+                location: trimField(fields, "location"),
+                image: trimField(fields, "image"),
+                ssh_public_key: trimField(fields, "sshPublicKey"),
+                reservation_specification: Json {
+                    selection_strategy: strat != "" ? strat : "lowest_cost"
+                }
+            }
+            if trim(startup) != "" { body = body.set("startup_script", jsonValue(startup)) }
+            postRes := apiPost("/projects/" + seg(projectId) + "/compute/vms/instances", Json {}, body)
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            opRes := awaitOperation(projectId, typeId, postRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, projectId, opRes.get("operation"), name))
+        }
+
+        if typeId == "disk" {
+            size := parseNumber(fields.text("sizeGib"))
+            if !finite(size) || size <= 0 { return ClientReply.Err("Crusoe plugin: enter a disk size", 0) }
+            dType := trimField(fields, "type")
+            postRes := apiPost("/projects/" + seg(projectId) + "/storage/disks", Json {}, Json {
+                name,
+                location: trimField(fields, "location"),
+                size: "" + round(size) + "GiB",
+                "type": dType != "" ? dType : "persistent-ssd"
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            opRes := awaitOperation(projectId, typeId, postRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, projectId, opRes.get("operation"), name))
+        }
+
+        if typeId == "vpc-network" {
+            postRes := apiPost("/projects/" + seg(projectId) + "/networking/vpc-networks", Json {}, Json {
+                name,
+                cidr: trimField(fields, "cidr")
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            net := postRes.get("body").get("network")
+            if net.kind() == "object" { return ClientReply.Ok(mapNetwork(net, projectId, accountId)) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, projectId, jsonValue(null), name))
+        }
+
+        if typeId == "kubernetes-cluster" {
+            var body = Json {
+                name,
+                location: trimField(fields, "location"),
+                version: trimField(fields, "version"),
+                private: fields.text("private") == "true"
+            }
+            subnet := trimField(fields, "subnetId")
+            if subnet != "" { body = body.set("subnet_id", jsonValue(subnet)) }
+            postRes := apiPost("/projects/" + seg(projectId) + "/kubernetes/clusters", Json {}, body)
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            opRes := awaitOperation(projectId, typeId, postRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Ok(resolveCreated(typeId, accountId, projectId, opRes.get("operation"), name))
+        }
+
+        return ClientReply.Err("Crusoe plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        if typeId == "project" {
+            if !hasField(fields, "name") {
+                rRes := getResourceImpl(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                return ClientReply.Ok(rRes.get("resource"))
+            }
+            idCheck := requireId(externalOf(resourceId))
+            if !idCheck.flag("ok") { return ClientReply.Err(idCheck.text("error"), 0) }
+            putRes := apiPut("/organizations/projects", Json { project_id: idCheck.text("id") }, Json { name: trimField(fields, "name") })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            invalidateProjects()
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(rRes.get("resource"))
+        }
+
+        parsed := parseScopedId(resourceId)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        if collectionForType(typeId) == "" {
+            return ClientReply.Err("Crusoe plugin: cannot update \"" + typeId + "\"", 0)
+        }
+        pid := parsed.text("projectId")
+        rid := parsed.text("id")
+        projectSeg := seg(pid)
+        itemSeg := seg(rid)
+
+        settlePatch := (patchRes: Json) => {
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            opRes := awaitOperation(pid, typeId, patchRes.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            curRes := getResourceImpl(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            return ClientReply.Ok(curRes.get("resource"))
+        }
+
+        if typeId == "vm" {
+            if trimField(fields, "type") == "" {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                return ClientReply.Ok(curRes.get("resource"))
+            }
+            return settlePatch(apiPatch("/projects/" + projectSeg + "/compute/vms/instances/" + itemSeg, Json {}, Json {
+                action: "UPDATE",
+                "type": trimField(fields, "type")
+            }))
+        }
+
+        if typeId == "disk" {
+            size := parseNumber(fields.text("sizeGib"))
+            if !finite(size) || size <= 0 {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                return ClientReply.Ok(curRes.get("resource"))
+            }
+            return settlePatch(apiPatch("/projects/" + projectSeg + "/storage/disks/" + itemSeg, Json {}, Json {
+                size: "" + round(size) + "GiB"
+            }))
+        }
+
+        if typeId == "vpc-network" {
+            if !hasField(fields, "name") {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                return ClientReply.Ok(curRes.get("resource"))
+            }
+            return settlePatch(apiPatch("/projects/" + projectSeg + "/networking/vpc-networks/" + itemSeg, Json {}, Json {
+                name: trimField(fields, "name")
+            }))
+        }
+
+        if typeId == "vpc-subnet" {
+            var body = Json {}
+            if hasField(fields, "name") { body = body.set("name", jsonValue(trimField(fields, "name"))) }
+            if hasField(fields, "natGateway") {
+                body = body.set("nat_gateway_action", jsonValue(fields.text("natGateway") == "true" ? "enable" : "disable"))
+            }
+            if body.keys().length == 0 {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                return ClientReply.Ok(curRes.get("resource"))
+            }
+            if !body.get("name").exists() {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curName := trim(curRes.get("resource").get("fields").text("name"))
+                if curName != "" { body = body.set("name", jsonValue(curName)) }
+            }
+            return settlePatch(apiPatch("/projects/" + projectSeg + "/networking/vpc-subnets/" + itemSeg, Json {}, body))
+        }
+
+        if typeId == "firewall-rule" {
+            var body = Json {}
+            if hasField(fields, "name") { body = body.set("name", jsonValue(trimField(fields, "name"))) }
+            if hasField(fields, "protocols") { body = body.set("protocols", jsonValue(splitList(fields.text("protocols")))) }
+            if hasField(fields, "sources") { body = body.set("sources", jsonValue(parseFirewallTargets(fields.text("sources")))) }
+            if hasField(fields, "sourcePorts") { body = body.set("source_ports", jsonValue(splitList(fields.text("sourcePorts")))) }
+            if hasField(fields, "destinations") { body = body.set("destinations", jsonValue(parseFirewallTargets(fields.text("destinations")))) }
+            if hasField(fields, "destinationPorts") { body = body.set("destination_ports", jsonValue(splitList(fields.text("destinationPorts")))) }
+            if body.keys().length == 0 {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                return ClientReply.Ok(curRes.get("resource"))
+            }
+            return settlePatch(apiPatch("/projects/" + projectSeg + "/networking/vpc-firewall-rules/" + itemSeg, Json {}, body))
+        }
+
+        if typeId == "node-pool" {
+            curRes := getResourceImpl(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            poolFields := curRes.get("resource").get("fields")
+            touchesAuto := hasField(fields, "autoscaling") || hasField(fields, "minNodes") || hasField(fields, "maxNodes")
+            var body = Json {}
+            if hasField(fields, "count") {
+                cnt := parseNumber(fields.text("count"))
+                if finite(cnt) { body = body.set("count", jsonValue(cnt)) }
+            }
+            if touchesAuto {
+                autoStr := hasField(fields, "autoscaling") ? fields.text("autoscaling") : poolFields.text("autoscaling")
+                minStr := hasField(fields, "minNodes") ? fields.text("minNodes") : poolFields.text("minNodes")
+                maxStr := hasField(fields, "maxNodes") ? fields.text("maxNodes") : poolFields.text("maxNodes")
+                minN := parseNumber(minStr)
+                maxN := parseNumber(maxStr)
+                body = body.set("autoscaling_config", Json {
+                    enabled: autoStr == "true",
+                    min_node_size: finite(minN) ? minN : 0,
+                    max_node_size: finite(maxN) ? maxN : 0
+                })
+            }
+            if body.keys().length == 0 {
+                return ClientReply.Ok(curRes.get("resource"))
+            }
+            return settlePatch(apiPatch("/projects/" + projectSeg + "/kubernetes/nodepools/" + itemSeg, Json {}, body))
+        }
+
+        return ClientReply.Err("Crusoe plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        if typeId == "project" {
+            idCheck := requireId(externalOf(resourceId))
+            if !idCheck.flag("ok") { return ClientReply.Err(idCheck.text("error"), 0) }
+            res := apiDelete("/organizations/projects/" + seg(idCheck.text("id")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateProjects()
+            return ClientReply.Void
+        }
+        if typeId == "ssh-key" {
+            idCheck := requireId(externalOf(resourceId))
+            if !idCheck.flag("ok") { return ClientReply.Err(idCheck.text("error"), 0) }
+            res := apiDelete("/users/ssh-keys", Json { id: idCheck.text("id") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        coll := collectionForType(typeId)
+        if coll == "" { return ClientReply.Err("Crusoe plugin: cannot delete \"" + typeId + "\"", 0) }
+        parsed := parseScopedId(resourceId)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        pid := parsed.text("projectId")
+        rid := parsed.text("id")
+        res := apiDelete("/projects/" + seg(pid) + "/" + coll + "/" + seg(rid), Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        opRes := awaitOperation(pid, typeId, res.get("body"))
+        if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+
+        parsed := parseScopedId(resourceId)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        pid := parsed.text("projectId")
+        rid := parsed.text("id")
+
+        if typeId == "vm" && vmActionValue(actionId) != "" {
+            res := apiPatch(
+                "/projects/" + seg(pid) + "/compute/vms/instances/" + seg(rid),
+                Json {},
+                Json { action: vmActionValue(actionId) }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            opRes := awaitOperation(pid, typeId, res.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+
+        if typeId == "disk" && actionId == "detach" {
+            dRes := getResourceImpl(typeId, resourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            vmIds := splitList(dRes.get("resource").get("fields").text("attachedVmIds"))
+            for vmId in vmIds {
+                res := apiPost(
+                    "/projects/" + seg(pid) + "/compute/vms/instances/" + seg(vmId) + "/detach-disks",
+                    Json {},
+                    Json { detach_disks: [rid] }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                opRes := awaitOperation(pid, "vm", res.get("body"))
+                if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            }
+            return ClientReply.Void
+        }
+
+        if typeId == "disk" && actionId == "snapshot" {
+            dRes := getResourceImpl(typeId, resourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            diskName := dRes.get("resource").get("fields").text("name")
+            baseName := diskName != "" ? diskName : rid
+            iso := isoFromMillis(now())
+            stamp := replace(replace(substring(iso, 0, 16), ":", "-"), "T", "-")
+            full := baseName + "-" + stamp
+            snapName := len(full) > 63 ? substring(full, 0, 63) : full
+            res := apiPost(
+                "/projects/" + seg(pid) + "/storage/snapshots",
+                Json {},
+                Json { disk_id: rid, name: snapName }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            opRes := awaitOperation(pid, "snapshot", res.get("body"))
+            if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Crusoe plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if resourceTypeId != "vm" { return ClientReply.Ok(jsonValue([])) }
+        parsed := parseScopedId(resourceId)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        series := fetchVmMetrics(creds, httpService, parsed.text("projectId"), parsed.text("id"), timeRange)
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        oRes := fetchOrganizations()
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        pRes := fetchProjects()
+        if !pRes.flag("ok") && pRes.flag("incompleteList") {
+            return ClientReply.Err(pRes.text("error"), pRes.num("status"))
+        }
+        names := dict<string>()
+        if pRes.flag("ok") {
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                pname := p.text("name")
+                names.put(pid, pname != "" ? pname : pid)
+            }
+        }
+        res := fetchCrusoeCostData(creds, httpService, oRes.rows("items"), names, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        oRes := fetchOrganizations()
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        orgs := oRes.rows("items")
+        var balances: Json[] = []
+        var denied = 0
+        for org in orgs {
+            oid := org.text("id")
+            oname := org.text("name")
+            res := apiGet("/organizations/" + seg(oid) + "/billing/credit-balance", Json {})
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    denied = denied + 1
+                    continue
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            balVal := res.get("body").get("total_balance")
+            rawBal := balVal.present() ? balVal.asText() : "0"
+            remaining := balVal.kind() == "number" ? balVal.asNum() : parseNumber(rawBal)
+            if !finite(remaining) { continue }
+            lbl := orgs.length > 1 ? (oname != "" ? oname : oid) + " credits" : "Credit balance"
+            balances.push(Json {
+                key: oid,
+                label: lbl,
+                remaining,
+                currency: "USD"
+            })
+        }
+        if orgs.length > 0 && denied == orgs.length {
+            return ClientReply.Err("Crusoe refused the credit balance. It needs an access key from a user with the organization's admin or billing role.", 403)
+        }
+        return ClientReply.Ok(jsonValue(balances))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        oRes := fetchOrganizations()
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        orgs := oRes.rows("items")
+        var out: Json[] = []
+        var denied = 0
+        for org in orgs {
+            oid := org.text("id")
+            res := apiGet("/organizations/" + seg(oid) + "/quotas", Json {})
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    denied = denied + 1
+                    continue
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            for q in res.get("body").rows("quotas") {
+                maxVal := q.get("max")
+                progName := q.text("programmatic_name")
+                if maxVal.kind() != "number" || maxVal.asNum() <= 0 || progName == "" { continue }
+                cat := q.text("category")
+                desc := q.text("description")
+                out.push(Json {
+                    id: oid + "/" + progName,
+                    service: cat != "" ? cat : "Crusoe Cloud",
+                    name: desc != "" ? desc : progName,
+                    limit: maxVal.asNum(),
+                    used: q.num("used"),
+                    adjustable: true
+                })
+            }
+        }
+        if orgs.length > 0 && denied == orgs.length {
+            return ClientReply.Err("Crusoe refused the organization quota list for this access key.", 403)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+
+        if sourceTypeId != "disk" || targetTypeId != "vm" {
+            return ClientReply.Err("Crusoe plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        disk := parseScopedId(sourceResourceId)
+        if !disk.flag("ok") { return ClientReply.Err(disk.text("error"), 0) }
+        vm := parseScopedId(targetResourceId)
+        if !vm.flag("ok") { return ClientReply.Err(vm.text("error"), 0) }
+        if disk.text("projectId") != vm.text("projectId") {
+            return ClientReply.Err("Crusoe plugin: a disk can only be attached to a VM in the same project", 0)
+        }
+        pid := vm.text("projectId")
+        res := apiPost(
+            "/projects/" + seg(pid) + "/compute/vms/instances/" + seg(vm.text("id")) + "/attach-disks",
+            Json {},
+            Json {
+                attach_disks: [
+                    Json { disk_id: disk.text("id"), attachment_type: "data", mode: "read-write" }
+                ]
+            }
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        opRes := awaitOperation(pid, "vm", res.get("body"))
+        if !opRes.flag("ok") { return ClientReply.Err(opRes.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := crusoeCiPreflight(creds, httpService, fetchProjects, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := crusoeCiStart(creds, httpService, fetchProjects, awaitOperation, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := crusoeCiStatus(creds, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := crusoeCiTeardown(creds, httpService, awaitOperation, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := crusoeCiListTagged(creds, httpService, fetchProjects, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    capabilities.put("fetchCommitments", (_args: Json[]) => {
+        oRes := fetchOrganizations()
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        var records: Json[] = []
+        nowMs := now()
+        for org in oRes.rows("items") {
+            oid := org.text("id")
+            oname := org.text("name")
+            res := apiGet("/organizations/" + seg(oid) + "/reservations", Json {})
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 403 || st == 404 { continue }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            pRes := pageItems(res.get("body"), "/organizations/{organization_id}/reservations")
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            for r in pRes.rows("items") {
+                startDate := r.text("contract_start_date") != "" ? r.text("contract_start_date") : r.text("date_delivered")
+                if startDate == "" { continue }
+                startMs := isoMillis(startDate)
+                endDate := r.text("contract_end_date")
+                endMs := endDate != "" ? isoMillis(endDate) : parseNumber("")
+                var state = "active"
+                if finite(startMs) && startMs > nowMs {
+                    state = "queued"
+                } else if finite(endMs) && endMs < nowMs {
+                    state = "expired"
+                }
+                prodLine := r.text("product_line")
+                qty := r.num("quantity")
+                var rec = Json {
+                    id: r.text("id"),
+                    kind: "reservation",
+                    description: (prodLine != "" ? prodLine : "Reserved capacity") + " × " + qty,
+                    scope: oname != "" ? oname : oid,
+                    startDate,
+                    state
+                }
+                var locs: string[] = []
+                for l in r.rows("locations") { if l.asText() != "" { locs.push(l.asText()) } }
+                if locs.length > 0 { rec = rec.set("region", jsonValue(join(locs, ", "))) }
+                if endDate != "" { rec = rec.set("endDate", jsonValue(endDate)) }
+                if qty != 0 {
+                    rec = rec.set("unitCommitments", jsonValue([
+                        Json { unit: prodLine != "" ? prodLine : "instances", amount: qty }
+                    ]))
+                }
+                records.push(rec)
+            }
+        }
+        return ClientReply.Ok(jsonValue(records))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCrusoeDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderCrusoeSidebarItem(resource),
+        capabilities
+    }
+}

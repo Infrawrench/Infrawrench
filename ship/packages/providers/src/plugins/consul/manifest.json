@@ -1,0 +1,129 @@
+{
+  "id": "consul",
+  "egressHosts": [],
+  "displayName": "HashiCorp Consul",
+  "description": "Self-hosted Consul: catalog services and nodes with health checks, a KV browser with editing, intentions, config entries, ACL policies, roles and tokens, sessions, cluster peering, and Enterprise namespaces and admin partitions.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#F24C53\"/>\n  <g transform=\"translate(20,20) scale(2.5)\">\n    <path fill=\"#FFFFFF\" d=\"M14.0754 12.0285a2.5059 2.5059 0 0 0-2.506-2.506 2.5059 2.5059 0 0 0-2.5058 2.506 2.5059 2.5059 0 0 0 2.5059 2.5059 2.5059 2.5059 0 0 0 2.5059-2.506zm3.5317.0003a1.1559 1.1556 0 0 0-1.1558-1.1556 1.1559 1.1556 0 0 0-1.1559 1.1556 1.1559 1.1556 0 0 0 1.1559 1.1555 1.1559 1.1556 0 0 0 1.1558-1.1555zm4.7917 5.5103a1.1576 1.1564 0 0 0-1.1577-1.1564 1.1576 1.1564 0 0 0-1.1576 1.1564 1.1576 1.1564 0 0 0 1.1576 1.1564 1.1576 1.1564 0 0 0 1.1577-1.1564zM20.748 13.888a1.1534 1.157 0 0 0-1.1533-1.157 1.1534 1.157 0 0 0-1.1534 1.157 1.1534 1.157 0 0 0 1.1534 1.1571 1.1534 1.157 0 0 0 1.1533-1.157zm3.2512.0619a1.1542 1.1538 0 0 0-1.1542-1.1538 1.1542 1.1538 0 0 0-1.1542 1.1538 1.1542 1.1538 0 0 0 1.1542 1.1538 1.1542 1.1538 0 0 0 1.1542-1.1538zm-3.279-3.883a1.1561 1.1535 0 0 0-1.156-1.1535 1.1561 1.1535 0 0 0-1.1562 1.1535 1.1561 1.1535 0 0 0 1.1561 1.1535 1.1561 1.1535 0 0 0 1.1562-1.1535zm3.2798.045a1.1614 1.157 0 0 0-1.1614-1.157 1.1614 1.157 0 0 0-1.1613 1.157 1.1614 1.157 0 0 0 1.1613 1.1572A1.1614 1.157 0 0 0 24 10.1119zm-1.626-3.631a1.1575 1.1601 0 0 0-1.1575-1.16 1.1575 1.1601 0 0 0-1.1575 1.16 1.1575 1.1601 0 0 0 1.1575 1.1602A1.1575 1.1601 0 0 0 22.374 6.481zM11.6171.3832c-3.1098 0-6.029 1.2063-8.2197 3.3974C1.206 5.9822 0 8.9007 0 11.9998c0 3.109 1.2067 6.0279 3.3974 8.2193 2.2028 2.1922 5.1213 3.3978 8.2197 3.3978 2.578 0 5.0176-.8252 7.055-2.386l-1.4196-1.8524c-1.6263 1.246-3.5748 1.9048-5.6354 1.9048-2.4776 0-4.8112-.9641-6.5717-2.7154-1.748-1.7488-2.7118-4.0828-2.7118-6.568 0-2.4784.9645-4.812 2.7158-6.5703 1.7484-1.7488 4.0817-2.713 6.5677-2.713 2.058 0 4.0069.659 5.6365 1.9057l1.4179-1.854C16.6314 1.2083 14.1922.3831 11.617.3831Z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "address",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Consul Address",
+      "description": "Any agent's HTTP(S) address with its port, the same value as CONSUL_HTTP_ADDR: http://consul.internal:8500 or https://consul.example.com:8501. For a cluster on a private network, add an SSH tunnel to this account.",
+      "sensitive": false,
+      "placeholder": "https://consul.example.com:8501"
+    },
+    {
+      "key": "token",
+      "label": "ACL Token",
+      "description": "The secret ID of an ACL token (CONSUL_HTTP_TOKEN). A token with the global-management policy manages everything; create a narrower one with consul acl token create -policy-name=<policy>. Leave empty if ACLs are disabled.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "e95b599e-166e-7d80-08ad-aee76e7ddf19",
+      "helpLink": {
+        "label": "Consul ACL tokens",
+        "url": "https://developer.hashicorp.com/consul/docs/secure/acl/token"
+      }
+    },
+    {
+      "key": "datacenter",
+      "label": "Datacenter",
+      "description": "Only to manage a datacenter other than the agent's own (WAN-federated clusters).",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "dc2"
+    },
+    {
+      "key": "namespace",
+      "label": "Namespace",
+      "description": "Consul Enterprise only: the namespace to work in. Leave empty on Community Edition.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true
+    },
+    {
+      "key": "partition",
+      "label": "Admin Partition",
+      "description": "Consul Enterprise only: the admin partition to work in.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "catalog",
+        "label": "Catalog and health",
+        "description": "Read nodes, services and health checks.",
+        "requiredPermissions": [
+          {
+            "id": "node_prefix \"\" { policy = \"read\" }  service_prefix \"\" { policy = \"read\" }",
+            "label": "node and service read"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "kv",
+        "label": "Key/value store",
+        "description": "Browse, read and write keys.",
+        "requiredPermissions": [
+          {
+            "id": "key_prefix \"\" { policy = \"write\" }",
+            "label": "key write"
+          }
+        ]
+      },
+      {
+        "id": "mesh",
+        "label": "Intentions and config entries",
+        "description": "Read and write intentions and configuration entries.",
+        "requiredPermissions": [
+          {
+            "id": "mesh = \"write\"  service_prefix \"\" { policy = \"write\" intentions = \"write\" }",
+            "label": "mesh and intentions write"
+          }
+        ]
+      },
+      {
+        "id": "acl",
+        "label": "ACL policies, roles and tokens",
+        "description": "Manage ACLs.",
+        "requiredPermissions": [
+          {
+            "id": "acl = \"write\"",
+            "label": "acl write"
+          }
+        ]
+      },
+      {
+        "id": "operator",
+        "label": "Operator (Raft, autopilot, peerings)",
+        "description": "Raft configuration, autopilot health and cluster peering.",
+        "requiredPermissions": [
+          {
+            "id": "operator = \"write\"  peering = \"write\"",
+            "label": "operator and peering write"
+          }
+        ]
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

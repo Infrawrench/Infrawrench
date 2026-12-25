@@ -1,0 +1,492 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { fromBase64 } from "std/bytes"
+import {
+    trim, split, join, toUpper, contains, startsWith, endsWith
+} from "std/str"
+import { max, min, round, fixed, finite } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, dict } from "std/collections"
+import { buildCostEstimate } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { parseSizeId } from "./listers"
+
+export func priceListUrl() string {
+    return "https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?currencyCode=USD"
+}
+
+export func hoursPerMonth() number {
+    return 744
+}
+
+export func fallbackRates() Json {
+    return Json {
+        B92306: 0.025,
+        B92307: 0.0015,
+        B93113: 0.025,
+        B93114: 0.0015,
+        B97384: 0.03,
+        B97385: 0.002,
+        B111129: 0.03,
+        B111130: 0.002,
+        B90425: 0.03,
+        B94176: 0.04,
+        B94177: 0.0015,
+        B93311: 0.054,
+        B93312: 0.0015,
+        B93297: 0.01,
+        B93298: 0.0015,
+        B109529: 0.014,
+        B109530: 0.002,
+        B112145: 0.0138,
+        B112146: 0.0027,
+        B88514: 0.0638,
+        B91961: 0.0255,
+        B91962: 0.0017,
+        B91628: 0.0255,
+        B93000: 0.01,
+        B91633: 0.0026,
+        B93030: 0.0113,
+        B93031: 0.0001,
+        B95702: 0.336,
+        B95704: 0.0807,
+        B95701: 0.336,
+        B95703: 0.0807,
+        B99708: 0.0807,
+        B95754: 0.0299,
+        B95706: 0.1953,
+        B96545: 0.1
+    }
+}
+
+export func paidRate(item: Json) Json {
+    var usdPrices: Json[] = []
+    for loc in item.rows("currencyCodeLocalizations") {
+        if loc.text("currencyCode") == "USD" {
+            usdPrices = loc.rows("prices")
+            break
+        }
+    }
+    if usdPrices.length == 0 { return jsonValue(null) }
+    var hasBest = false
+    var bestRangeMin = -1
+    var bestVal = 0
+    for p in usdPrices {
+        model := p.text("model")
+        if model != "" && model != "PAY_AS_YOU_GO" { continue }
+        val := p.get("value")
+        if val.kind() != "number" || !finite(val.asNum()) { continue }
+        rMin := p.get("rangeMin").kind() == "number" ? p.num("rangeMin") : 0
+        if !hasBest || rMin > bestRangeMin {
+            hasBest = true
+            bestRangeMin = rMin
+            bestVal = val.asNum()
+        }
+    }
+    return hasBest ? jsonValue(bestVal) : jsonValue(null)
+}
+
+export func priceRates(inv: Dict<Json>, http: HttpHostServices) Json {
+    cacheMs := 6 * 3600000
+    if inv.has("priceRates") {
+        entry := inv.getOr("priceRates", Json {})
+        if now() - entry.num("at") < cacheMs {
+            return entry.get("rates")
+        }
+    }
+    var rawBody = ""
+    var fetched = false
+    if http.request != null {
+        res := http.request(Json { url: priceListUrl(), method: "GET", headers: Json {} })
+        if res.present() && res.num("status") >= 200 && res.num("status") < 300 {
+            rawBody = res.text("body")
+            fetched = true
+        }
+    } else {
+        res := fetchOnce(Json { url: priceListUrl(), method: "GET", headers: Json {}, maxBytes: 16777216, timeoutMs: 30000 })
+        if res.present() && res.num("status") >= 200 && res.num("status") < 300 {
+            b := fromBase64(res.text("bodyBase64"))
+            if b.present() {
+                rawBody = b.text()
+                fetched = true
+            }
+        }
+    }
+    var rates = fallbackRates()
+    if fetched && rawBody != "" {
+        parsed := readJson(rawBody)
+        if parsed.kind() == "object" {
+            for item in parsed.rows("items") {
+                pn := item.text("partNumber")
+                r := paidRate(item)
+                if pn != "" && r.kind() == "number" {
+                    rates = rates.set(pn, r)
+                }
+            }
+            inv.put("priceRates", Json { at: now(), rates })
+            return rates
+        }
+    }
+    inv.put("priceRates", Json { at: now() - cacheMs + 600000, rates })
+    return rates
+}
+
+export func shapeParts(shape: string) Json {
+    s := toUpper(shape)
+    if contains(s, "E2.1.MICRO") { return jsonValue(null) }
+    if (contains(s, ".E6.") && !contains(s, ".E6.AX")) || endsWith(s, ".E6.FLEX") {
+        return Json { ocpu: "B111129", memory: "B111130", vcpusPerOcpu: 2 }
+    }
+    if contains(s, ".E5.") { return Json { ocpu: "B97384", memory: "B97385", vcpusPerOcpu: 2 } }
+    if contains(s, ".E4.") { return Json { ocpu: "B93113", memory: "B93114", vcpusPerOcpu: 2 } }
+    if contains(s, ".E3.") { return Json { ocpu: "B92306", memory: "B92307", vcpusPerOcpu: 2 } }
+    if testPattern("\\.E2\\.\\d", "", s) { return Json { ocpu: "B90425", memory: "", vcpusPerOcpu: 2 } }
+    if contains(s, ".A1.") { return Json { ocpu: "B93297", memory: "B93298", vcpusPerOcpu: 1 } }
+    if contains(s, ".A2.") { return Json { ocpu: "B109529", memory: "B109530", vcpusPerOcpu: 2 } }
+    if (contains(s, ".A4.") && !contains(s, ".A4.AX")) || endsWith(s, ".A4.FLEX") {
+        return Json { ocpu: "B112145", memory: "B112146", vcpusPerOcpu: 2 }
+    }
+    if startsWith(s, "VM.STANDARD3.") { return Json { ocpu: "B94176", memory: "B94177", vcpusPerOcpu: 2 } }
+    if startsWith(s, "VM.OPTIMIZED3.") { return Json { ocpu: "B93311", memory: "B93312", vcpusPerOcpu: 2 } }
+    if startsWith(s, "VM.STANDARD2.") || startsWith(s, "BM.STANDARD2.") {
+        return Json { ocpu: "B88514", memory: "", vcpusPerOcpu: 2 }
+    }
+    return jsonValue(null)
+}
+
+export func vcpusPerOcpu(shape: string) number {
+    parts := shapeParts(shape)
+    if parts.kind() == "object" { return parts.num("vcpusPerOcpu") }
+    return contains(toUpper(shape), ".A1.") ? 1 : 2
+}
+
+export func instanceMonthly(rates: Json, shape: string, ocpus: number, memoryGb: number) Json {
+    parts := shapeParts(shape)
+    if parts.kind() != "object" { return jsonValue(null) }
+    ocpuKey := parts.text("ocpu")
+    ocpuRateVal := rates.get(ocpuKey)
+    if ocpuRateVal.kind() != "number" { return jsonValue(null) }
+    ocpuRate := ocpuRateVal.asNum()
+    hpm := hoursPerMonth()
+    var items: Json[] = [
+        Json {
+            label: "Compute (" + shape + ")",
+            monthlyAmount: ocpus * ocpuRate * hpm,
+            detail: "" + ocpus + " OCPU × " + hpm + " h × $" + ocpuRate + "/OCPU-h",
+            quantity: ocpus,
+            unit: "OCPU"
+        }
+    ]
+    var total = ocpus * ocpuRate * hpm
+    memKey := parts.text("memory")
+    if memKey != "" {
+        memRateVal := rates.get(memKey)
+        if memRateVal.kind() != "number" { return jsonValue(null) }
+        memRate := memRateVal.asNum()
+        memAmt := memoryGb * memRate * hpm
+        items.push(Json {
+            label: "Memory",
+            monthlyAmount: memAmt,
+            detail: "" + memoryGb + " GB × " + hpm + " h × $" + memRate + "/GB-h",
+            quantity: memoryGb,
+            unit: "GB"
+        })
+        total = total + memAmt
+    }
+    return Json { amount: total, items }
+}
+
+func makeSizeOpt(rates: Json, shape: string, category: string, perOcpu: number, id: string, label: string, ocpus: number, memoryGb: number) Json {
+    price := instanceMonthly(rates, shape, ocpus, memoryGb)
+    var opt = Json {
+        id,
+        label,
+        vcpus: max(1, round(ocpus * perOcpu)),
+        memoryMb: round(memoryGb * 1024),
+        category
+    }
+    if price.kind() == "object" {
+        pNum := readJson(fixed(price.num("amount"), 2))
+        if pNum.kind() == "number" {
+            opt = opt.set("priceMonthly", pNum)
+        }
+    }
+    return opt
+}
+
+export func sizeOptionsFromShapes(shapes: Json[], rates: Json) Json[] {
+    flexSteps := [1, 2, 4, 8, 16, 32, 64]
+    var out: Json[] = []
+    seen := dict<bool>()
+    for sh in shapes {
+        shName := sh.text("shape")
+        if !startsWith(shName, "VM.") { continue }
+        if seen.has(shName) { continue }
+        seen.put(shName, true)
+        parts := split(shName, ".")
+        var fallbackCat = shName
+        if parts.length >= 3 {
+            fallbackCat = join([parts[0], parts[1], parts[2]], ".")
+        }
+        category := sh.text("processorDescription") != "" ? sh.text("processorDescription") : fallbackCat
+        perOcpu := vcpusPerOcpu(shName)
+        if sh.flag("isFlexible") {
+            oOpts := sh.get("ocpuOptions")
+            mOpts := sh.get("memoryOptions")
+            minOcpu := oOpts.get("min").kind() == "number" ? oOpts.num("min") : 1
+            maxOcpu := oOpts.get("max").kind() == "number" ? oOpts.num("max") : 64
+            perGb := mOpts.get("defaultPerOcpuInGBs").kind() == "number" ? mOpts.num("defaultPerOcpuInGBs") : 16
+            for ocpus in flexSteps {
+                if ocpus < minOcpu || ocpus > maxOcpu { continue }
+                var mem = ocpus * perGb
+                if mOpts.get("maxInGBs").kind() == "number" { mem = min(mem, mOpts.num("maxInGBs")) }
+                if mOpts.get("minInGBs").kind() == "number" { mem = max(mem, mOpts.num("minInGBs")) }
+                id := shName + "/" + ocpus + "/" + mem
+                label := shName + " · " + ocpus + " OCPU · " + mem + " GB"
+                out.push(makeSizeOpt(rates, shName, category, perOcpu, id, label, ocpus, mem))
+            }
+        } else if sh.get("ocpus").kind() == "number" && sh.get("memoryInGBs").kind() == "number" {
+            out.push(makeSizeOpt(rates, shName, category, perOcpu, shName, shName, sh.num("ocpus"), sh.num("memoryInGBs")))
+        }
+    }
+    return out
+}
+
+func numField(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if val.kind() == "number" && finite(val.asNum()) { return val }
+    if val.kind() == "string" {
+        trimmed := trim(val.asText())
+        if trimmed == "" { return jsonValue(null) }
+        parsed := readJson(trimmed)
+        if parsed.kind() == "number" && finite(parsed.asNum()) { return parsed }
+    }
+    return jsonValue(null)
+}
+
+func blockVolumeItems(rates: Json, label: string, sizeGb: number, vpus: number) Json[] {
+    storage := rates.get("B91961").kind() == "number" ? rates.num("B91961") : 0
+    vpu := rates.get("B91962").kind() == "number" ? rates.num("B91962") : 0
+    var items: Json[] = [
+        Json {
+            label,
+            monthlyAmount: sizeGb * storage,
+            detail: "" + sizeGb + " GB × $" + storage + "/GB-month",
+            quantity: sizeGb,
+            unit: "GB"
+        }
+    ]
+    if vpus > 0 {
+        items.push(Json {
+            label: label + " performance",
+            monthlyAmount: sizeGb * vpus * vpu,
+            detail: "" + sizeGb + " GB × " + vpus + " VPU × $" + vpu + "/VPU-GB-month"
+        })
+    }
+    return items
+}
+
+func finishEstimate(items: Json[], notes: string[]) Json {
+    est := buildCostEstimate(items, "USD", "")
+    if !est.present() { return jsonValue(null) }
+    if notes.length > 0 {
+        return est.set("notes", jsonValue(notes))
+    }
+    return est
+}
+
+export func estimateFor(rates: Json, typeId: string, fields: Json) Json {
+    listNote := "Pay-as-you-go list price in USD; Always Free allowances and negotiated rates not applied."
+    hpm := hoursPerMonth()
+
+    if typeId == "instance" {
+        var shape = fields.text("shape")
+        var ocpusVal = numField(fields, "ocpus")
+        var memVal = numField(fields, "memoryGb")
+        if fields.text("size") != "" {
+            parsed := parseSizeId(fields.text("size"))
+            shape = parsed.text("shape")
+            if parsed.get("ocpus").kind() == "number" { ocpusVal = parsed.get("ocpus") }
+            if parsed.get("memoryGb").kind() == "number" { memVal = parsed.get("memoryGb") }
+        }
+        if shape == "" || ocpusVal.kind() != "number" || memVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        compute := instanceMonthly(rates, shape, ocpusVal.asNum(), memVal.asNum())
+        if compute.kind() != "object" { return jsonValue(null) }
+        var items: Json[] = []
+        for it in compute.rows("items") { items.push(it) }
+        bootVal := numField(fields, "bootVolumeSizeGb")
+        hasBoot := bootVal.kind() == "number" && bootVal.asNum() > 0
+        if hasBoot {
+            for bItem in blockVolumeItems(rates, "Boot volume", bootVal.asNum(), 10) {
+                items.push(bItem)
+            }
+        }
+        var notes: string[] = [listNote]
+        if !hasBoot { notes.push("Boot volume billed separately as a Boot Volume.") }
+        notes.push("Excludes outbound data transfer beyond the free 10 TB per month.")
+        return finishEstimate(items, notes)
+    }
+
+    if typeId == "block-volume" || typeId == "boot-volume" {
+        sizeVal := numField(fields, "sizeGb")
+        if sizeVal.kind() != "number" || sizeVal.asNum() <= 0 { return jsonValue(null) }
+        vpuVal := numField(fields, "vpusPerGb")
+        vpus := vpuVal.kind() == "number" ? vpuVal.asNum() : 10
+        label := typeId == "boot-volume" ? "Boot volume" : "Block volume"
+        return finishEstimate(blockVolumeItems(rates, label, sizeVal.asNum(), vpus), [listNote])
+    }
+
+    if typeId == "load-balancer" {
+        baseVal := rates.get("B93030")
+        bwVal := rates.get("B93031")
+        if baseVal.kind() != "number" || bwVal.kind() != "number" { return jsonValue(null) }
+        base := baseVal.asNum()
+        bw := bwVal.asNum()
+        minVal := numField(fields, "minBandwidthMbps")
+        minMbps := minVal.kind() == "number" ? minVal.asNum() : 10
+        return finishEstimate(
+            [
+                Json {
+                    label: "Load balancer base",
+                    monthlyAmount: base * hpm,
+                    detail: "" + hpm + " h × $" + base + "/h"
+                },
+                Json {
+                    label: "Minimum bandwidth",
+                    monthlyAmount: minMbps * bw * hpm,
+                    detail: "" + minMbps + " Mbps × " + hpm + " h × $" + bw + "/Mbps-h"
+                }
+            ],
+            [
+                listNote,
+                "Bandwidth above the minimum is billed by use; the first load balancer at 10 Mbps is Always Free."
+            ]
+        )
+    }
+
+    if typeId == "autonomous-database" {
+        if fields.text("freeTier") == "true" || fields.flag("freeTier") { return jsonValue(null) }
+        workload := toUpper(fields.text("workload") != "" ? fields.text("workload") : "OLTP")
+        byol := toUpper(fields.text("licenseModel")) == "BRING_YOUR_OWN_LICENSE"
+        computeModel := toUpper(fields.text("computeModel") != "" ? fields.text("computeModel") : "ECPU")
+        if computeModel != "ECPU" { return jsonValue(null) }
+        var part = "B95702"
+        if workload == "AJD" {
+            part = "B99708"
+        } else if workload == "DW" || workload == "LH" {
+            part = byol ? "B95703" : "B95701"
+        } else {
+            part = byol ? "B95704" : "B95702"
+        }
+        rateVal := rates.get(part)
+        ecpuVal := numField(fields, "computeCount")
+        if rateVal.kind() != "number" || ecpuVal.kind() != "number" || ecpuVal.asNum() <= 0 {
+            return jsonValue(null)
+        }
+        rate := rateVal.asNum()
+        ecpus := ecpuVal.asNum()
+        var items: Json[] = [
+            Json {
+                label: "Compute",
+                monthlyAmount: ecpus * rate * hpm,
+                detail: "" + ecpus + " ECPU × " + hpm + " h × $" + rate + "/ECPU-h",
+                quantity: ecpus,
+                unit: "ECPU"
+            }
+        ]
+        stVal := numField(fields, "storageTb")
+        stPart := (workload == "DW" || workload == "LH") ? "B95754" : "B95706"
+        stRateVal := rates.get(stPart)
+        if stVal.kind() == "number" && stVal.asNum() > 0 && stRateVal.kind() == "number" {
+            gb := stVal.asNum() * 1024
+            stRate := stRateVal.asNum()
+            items.push(Json {
+                label: "Storage",
+                monthlyAmount: gb * stRate,
+                detail: "" + gb + " GB × $" + stRate + "/GB-month",
+                quantity: gb,
+                unit: "GB"
+            })
+        }
+        return finishEstimate(
+            items,
+            [
+                listNote,
+                "Compute stops billing while the database is stopped; storage does not. Auto scaling can bill up to 3× the base ECPUs while busy."
+            ]
+        )
+    }
+
+    if typeId == "bucket" {
+        sizeVal := numField(fields, "approximateSizeGb")
+        if sizeVal.kind() != "number" || sizeVal.asNum() <= 0 { return jsonValue(null) }
+        archive := fields.text("storageTier") == "Archive"
+        rateVal := rates.get(archive ? "B91633" : "B91628")
+        if rateVal.kind() != "number" { return jsonValue(null) }
+        sizeGb := sizeVal.asNum()
+        rate := rateVal.asNum()
+        return finishEstimate(
+            [
+                Json {
+                    label: archive ? "Archive storage" : "Standard storage",
+                    monthlyAmount: sizeGb * rate,
+                    detail: "" + sizeGb + " GB × $" + rate + "/GB-month",
+                    quantity: sizeGb,
+                    unit: "GB"
+                }
+            ],
+            [
+                listNote,
+                "Excludes requests and retrieval; objects auto-tiered to Infrequent Access cost less."
+            ]
+        )
+    }
+
+    if typeId == "oke-cluster" {
+        if fields.text("clusterType") != "ENHANCED_CLUSTER" { return jsonValue(null) }
+        rateVal := rates.get("B96545")
+        if rateVal.kind() != "number" { return jsonValue(null) }
+        rate := rateVal.asNum()
+        return finishEstimate(
+            [
+                Json {
+                    label: "Enhanced cluster",
+                    monthlyAmount: rate * hpm,
+                    detail: "" + hpm + " h × $" + rate + "/cluster-h"
+                }
+            ],
+            [listNote, "Worker nodes are billed as Compute instances."]
+        )
+    }
+
+    if typeId == "node-pool" {
+        shape := fields.text("nodeShape")
+        ocpusVal := numField(fields, "ocpus")
+        memVal := numField(fields, "memoryGb")
+        countVal := numField(fields, "nodeCount")
+        if shape == "" || ocpusVal.kind() != "number" || memVal.kind() != "number" || countVal.kind() != "number" || countVal.asNum() <= 0 {
+            return jsonValue(null)
+        }
+        node := instanceMonthly(rates, shape, ocpusVal.asNum(), memVal.asNum())
+        if node.kind() != "object" { return jsonValue(null) }
+        count := countVal.asNum()
+        nodeAmt := node.num("amount")
+        return finishEstimate(
+            [
+                Json {
+                    label: "" + count + " × " + shape + " nodes",
+                    monthlyAmount: nodeAmt * count,
+                    detail: "" + count + " nodes × $" + fixed(nodeAmt, 2),
+                    quantity: count,
+                    unit: "nodes"
+                }
+            ],
+            [listNote, "Node boot volumes are billed separately."]
+        )
+    }
+
+    return jsonValue(null)
+}

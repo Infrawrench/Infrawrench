@@ -1,0 +1,869 @@
+[
+  {
+    "id": "tailnet",
+    "description": "Tailnet-wide settings, DNS, contacts, log streaming, and the configuration audit log.",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Tailnet",
+    "pluralDisplayName": "Tailnets",
+    "fields": [
+      {
+        "key": "devicesApprovalOn",
+        "label": "Device approval",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "devicesAutoUpdatesOn",
+        "label": "Auto-update clients",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "devicesKeyDurationDays",
+        "label": "Key expiry (days)",
+        "kind": "number",
+        "required": false,
+        "description": "How long new node keys last before devices must reauthenticate (1 to 180)."
+      },
+      {
+        "key": "usersApprovalOn",
+        "label": "User approval",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "usersRoleAllowedToJoinExternalTailnets",
+        "label": "Who can join other tailnets",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "admin", "member"]
+      },
+      {
+        "key": "networkFlowLoggingOn",
+        "label": "Network flow logs",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "regionalRoutingOn",
+        "label": "Regional routing",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "postureIdentityCollectionOn",
+        "label": "Collect device identifiers",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "httpsEnabled",
+        "label": "HTTPS certificates",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "aclsExternallyManagedOn",
+        "label": "Policy managed externally",
+        "kind": "boolean",
+        "required": false,
+        "description": "Locks the policy editor in the admin console (for GitOps or Terraform)."
+      },
+      {
+        "key": "aclsExternalLink",
+        "label": "External policy link",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "magicDNS",
+        "label": "MagicDNS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "overrideLocalDNS",
+        "label": "Override local DNS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "nameservers",
+        "label": "Global nameservers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated resolver IPs."
+      },
+      {
+        "key": "searchPaths",
+        "label": "Search domains",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "splitDNS",
+        "label": "Split DNS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountContact",
+        "label": "Account contact",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "securityContact",
+        "label": "Security contact",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "supportContact",
+        "label": "Support contact",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dnsName",
+        "label": "MagicDNS suffix",
+        "sensitive": false,
+        "description": "e.g. tail1234.ts.net"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "device",
+    "iconKey": "server",
+    "description": "A device connected to your Tailscale network.",
+    "expiryFields": [
+      {
+        "fieldKey": "expires",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Node key expires"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ip",
+      "defaultUsername": "root"
+    },
+    "displayName": "Device",
+    "pluralDisplayName": "Devices",
+    "fields": [
+      {
+        "key": "name",
+        "label": "DNS name",
+        "kind": "string",
+        "required": true,
+        "editable": true
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "os",
+        "label": "Operating system",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "distro",
+        "label": "Distribution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "Owner",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "addresses",
+        "label": "Addresses",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ipv4",
+        "label": "Tailscale IPv4",
+        "kind": "string",
+        "required": false,
+        "description": "The device's 100.x.y.z address. Changing it breaks existing connections to the old address."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated ACL tags, e.g. tag:server. Tagging a device removes its user ownership; tags must be defined in tagOwners."
+      },
+      {
+        "key": "authorized",
+        "label": "Approved",
+        "kind": "boolean",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "connected",
+        "label": "Connected",
+        "kind": "boolean",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clientVersion",
+        "label": "Client version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updateAvailable",
+        "label": "Update available",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last seen",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Added",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expires",
+        "label": "Key expires",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Empty when key expiry is disabled for this device."
+      },
+      {
+        "key": "keyExpiryDisabled",
+        "label": "Key expiry disabled",
+        "kind": "boolean",
+        "required": true,
+        "description": "Turn on to stop this device's node key from expiring."
+      },
+      {
+        "key": "advertisedRoutes",
+        "label": "Advertised routes",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Subnet routes and exit-node routes the device offers."
+      },
+      {
+        "key": "enabledRoutes",
+        "label": "Approved routes",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated routes approved for this device. Only routes it advertises take effect; 0.0.0.0/0 and ::/0 together make it an exit node."
+      },
+      {
+        "key": "isEphemeral",
+        "label": "Ephemeral",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshEnabled",
+        "label": "Tailscale SSH",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "blocksIncomingConnections",
+        "label": "Shields up",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "multipleConnections",
+        "label": "Duplicate node key",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Several machines are connected with the same node key."
+      },
+      {
+        "key": "tailnetLockError",
+        "label": "Tailnet Lock error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "Tailscale IP",
+        "sensitive": false
+      },
+      {
+        "key": "dnsName",
+        "label": "DNS name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "A person who belongs to the tailnet or has a device shared into it.",
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastSeen",
+      "createdKey": "created",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner", "admin", "it-admin", "network-admin"],
+      "revokeActionId": "suspend"
+    },
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "loginName",
+        "label": "Login name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "owner",
+          "admin",
+          "it-admin",
+          "network-admin",
+          "billing-admin",
+          "auditor",
+          "member"
+        ],
+        "description": "Only the tailnet owner can grant or take away the owner role."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["active", "idle", "suspended", "needs-approval", "over-billing-limit"]
+      },
+      {
+        "key": "type",
+        "label": "Membership",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["member", "shared"]
+      },
+      {
+        "key": "deviceCount",
+        "label": "Devices",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "currentlyConnected",
+        "label": "Connected",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "loginName",
+        "label": "Login name",
+        "sensitive": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user-invite",
+    "description": "An open invitation for someone to join the tailnet with a preassigned role.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "invite",
+    "displayName": "User invite",
+    "pluralDisplayName": "User invites",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["admin", "it-admin", "network-admin", "billing-admin", "auditor", "member"]
+      },
+      {
+        "key": "lastEmailSentAt",
+        "label": "Last emailed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "inviteUrl",
+        "label": "Invite link",
+        "sensitive": true,
+        "description": "Anyone with this link can join the tailnet with the invite's role."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "key",
+    "description": "An auth key, API access token, OAuth client, or federated identity. Auth keys and OAuth clients can be created here; deleting a key revokes it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expires",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "created",
+      "adminIndicatorKey": "scopes",
+      "adminValues": ["all"]
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Key",
+    "pluralDisplayName": "Keys",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyType",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "editable": false,
+        "enumValues": ["auth", "client", "api", "federated"]
+      },
+      {
+        "key": "reusable",
+        "label": "Reusable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ephemeral",
+        "label": "Ephemeral",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "preauthorized",
+        "label": "Pre-approved",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuer",
+        "label": "OIDC issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subject",
+        "label": "OIDC subject",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "Created by",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expires",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revoked",
+        "label": "Revoked",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "invalid",
+        "label": "Invalid",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": true,
+        "description": "The secret, returned only when the key is created here. Tailscale never shows it again."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "webhook",
+    "description": "An endpoint Tailscale posts tailnet events to.",
+    "credentialFormats": [
+      {
+        "id": "rotate-secret",
+        "label": "Rotate signing secret",
+        "description": "Issues a new signing secret and shows it once. The previous secret stops verifying immediately.",
+        "mediaType": "text",
+        "filenameTemplate": "tailscale-webhook-{resource}.secret"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "endpointUrl",
+        "label": "Endpoint URL",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "providerType",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptions",
+        "label": "Events",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated event names: nodeCreated, nodeNeedsApproval, nodeApproved, nodeKeyExpiringInOneDay, nodeKeyExpired, nodeDeleted, nodeSigned, nodeNeedsSignature, policyUpdate, userCreated, userNeedsApproval, userSuspended, userRestored, userDeleted, userApproved, userRoleUpdated, subnetIPForwardingNotEnabled, exitNodeIPForwardingNotEnabled."
+      },
+      {
+        "key": "creatorLoginName",
+        "label": "Created by",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "sensitive": false
+      },
+      {
+        "key": "secret",
+        "label": "Signing secret",
+        "sensitive": true,
+        "description": "Returned only when the webhook is created here; rotate it to see a new one."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service",
+    "description": "A Tailscale Service: a stable virtual IP and MagicDNS name served by one or more hosting devices.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "service",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Always starts with svc:."
+      },
+      {
+        "key": "displayName",
+        "label": "Display name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ports",
+        "label": "Ports",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated protocol:port pairs, e.g. tcp:443. Only TCP is supported."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tags. ACL grants and auto-approvers match on these."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "addresses",
+        "label": "Addresses",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "Service IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "posture-integration",
+    "description": "A device posture provider (CrowdStrike Falcon, Intune, Jamf Pro, Kandji, Kolide, SentinelOne) that feeds attributes into access rules.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Posture integration",
+    "pluralDisplayName": "Posture integrations",
+    "fields": [
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["falcon", "intune", "jamfpro", "kandji", "kolide", "sentinelone"]
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tenantId",
+        "label": "Tenant ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clientSecret",
+        "label": "Client secret",
+        "kind": "password",
+        "required": false,
+        "description": "Leave blank to keep the current secret."
+      },
+      {
+        "key": "lastSync",
+        "label": "Last sync",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "syncError",
+        "label": "Sync error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "providerHostCount",
+        "label": "Devices at provider",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "matchedCount",
+        "label": "Matched devices",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "configUpdated",
+        "label": "Configuration updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

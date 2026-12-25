@@ -1,0 +1,264 @@
+import { SqlDb } from "std/sql"
+import { dict, includes, sorted } from "std/collections"
+import { numberText } from "std/intl"
+import { jsonValue } from "std/json"
+import { abs, finite, max, min, round } from "std/math"
+import { join, substring } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, secondsOf } from "./auth"
+import { CostView, readCosts, rowAmountForBasis } from "./cost_rows"
+import { Outcome, broken, done, findRow, findRows, refused } from "./found"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { dayMillis, dayOf, dayPlus } from "./ranges"
+import { round6 } from "./msp_pricing"
+
+// What a resource cost per day before and after something about it changed.
+
+export func impactDays(asked: Json) number {
+    days := asked.asNum()
+    return asked.kind() == "number" && finite(days) ? min(max(round(days), 2), 30) : 7
+}
+
+// "" when it is none of the three.
+export func impactBasis(asked: Json) string {
+    if !asked.present() || asked.asText() == "" && asked.kind() == "string" { return "cash" }
+    return includes(["cash", "amortized", "blended"], asked.asText()) ? asked.asText() : ""
+}
+
+func later(a: string, b: string) string { return a > b ? a : b }
+
+func earlier(a: string, b: string) string { return a < b ? a : b }
+
+func daysIn(first: string, last: string) number { return last < first ? 0 : round((dayMillis(last) - dayMillis(first)) / 86400000) + 1 }
+
+struct Subject {
+    day: string
+    today: string
+    basis: string
+    days: number
+    // {first, last} of the account's costs, if it has any.
+    coverage: Json
+    // currency → day → amount
+    spend: Json
+    byPeriod: bool
+    billable: bool
+    overlapping: number
+}
+
+func unknown(s: Subject, reasons: string[]) Json {
+    none := jsonValue(null)
+    var series: Json[] = []
+    return Json {
+        status: "unknown", costBasis: s.basis, windowDays: s.days, effectiveWindowDays: 0, eventDay: s.day, before: none, after: none, series,
+        confidence: "none", reasons, overlappingChanges: s.overlapping
+    }
+}
+
+func measured(s: Subject) Json {
+    if !s.billable { return unknown(s, ["no_cost_identity"]) }
+    if s.byPeriod { return unknown(s, ["period_native_provider"]) }
+    if s.coverage.text("first") == "" { return unknown(s, ["no_cost_data"]) }
+    // Today is still being billed.
+    last := earlier(dayPlus(s.today, -1), s.coverage.text("last"))
+    first := s.coverage.text("first")
+    had := daysIn(later(dayPlus(s.day, -s.days), first), earlier(dayPlus(s.day, -1), last))
+    if had <= 0 { return unknown(s, ["no_coverage_before"]) }
+    since := daysIn(later(dayPlus(s.day, 1), first), earlier(dayPlus(s.day, s.days), last))
+    if since <= 0 { return unknown(s, ["no_coverage_after"]) }
+    days := min(s.days, min(had, since))
+    before := Json { "from": dayPlus(s.day, -days), to: dayPlus(s.day, -1) }
+    after := Json { "from": dayPlus(s.day, 1), to: dayPlus(s.day, days) }
+    var reasons: string[] = []
+    if days < s.days { reasons.push("window_clamped") }
+    if days < 2 {
+        reasons.push("short_window")
+        return unknown(s, reasons).merge(Json { status: "insufficient_data", effectiveWindowDays: days, before, after })
+    }
+    total := (points: Json, window: Json) => {
+        var sum = 0
+        for day in points.keys() { if day >= window.text("from") && day <= window.text("to") { sum = sum + points.num(day) } }
+        return round6(sum)
+    }
+    var series: Json[] = []
+    var spent = false
+    for currency in s.spend.keys() {
+        was := total(s.spend.get(currency), before)
+        now := total(s.spend.get(currency), after)
+        if was != 0 || now != 0 { spent = true }
+        wasDaily := round6(was / days)
+        nowDaily := round6(now / days)
+        series.push(Json {
+            currency, beforePerDay: wasDaily, afterPerDay: nowDaily, deltaPerDay: round6(nowDaily - wasDaily),
+            deltaPercent: was == 0 ? jsonValue(null) : jsonValue(round((now - was) / was * 100)), beforeTotal: was, afterTotal: now
+        })
+    }
+    if !spent {
+        reasons.push("no_cost_data")
+        return unknown(s, reasons)
+    }
+    // Another change nearby makes it one step less certain.
+    levels := ["high", "medium", "low", "none"]
+    var level = days >= 7 ? 0 : (days >= 4 ? 1 : 2)
+    if s.overlapping > 0 {
+        reasons.push("overlapping_changes")
+        level = level + 1
+    }
+    return Json {
+        status: "measured", costBasis: s.basis, windowDays: s.days, effectiveWindowDays: days, eventDay: s.day, before, after,
+        series: sorted(series, (a: Json, b: Json) => abs(b.num("deltaPerDay")) - abs(a.num("deltaPerDay"))),
+        confidence: levels[level], reasons, overlappingChanges: s.overlapping
+    }
+}
+
+func listOf(count: number, after: number) string {
+    var out: string[] = []
+    var i = 0
+    for i < count {
+        i = i + 1
+        out.push("$" + (after + i))
+    }
+    return "(" + join(out, ", ") + ")"
+}
+
+export func chargesByPeriod(pluginId: string) bool {
+    return match installedPlugin(pluginId) {
+        plugin: Plugin => plugin.manifest.get("costs").flag("periodNative"),
+        _ => false,
+    }
+}
+
+// Gives [{changeId, resourceId, impact}] for the changes that exist, from the
+// costs the view may see.
+export func costImpacts(services: ApiServices, view: CostView, given: string[], days: number, basis: string) Outcome {
+    db := services.db
+    orgId := view.orgId
+    var out: Json[] = []
+    var ids: string[] = []
+    for id in given { if !includes(ids, id) { ids.push(id) } }
+    if ids.length == 0 { return done(jsonValue(out)) }
+    var args = [jsonValue(orgId)]
+    for id in ids { args.push(jsonValue(id)) }
+    changes := findRows(db,
+        "SELECT c.id, c.resource_id, c.account_id, c.plugin_id, c.created_at, r.external_id, r.account_id AS holder, r.plugin_id AS provider FROM resource_changes c LEFT JOIN resources r ON r.id = c.resource_id AND r.organization_id = c.organization_id WHERE c.organization_id = $1 AND c.id IN " + listOf(ids.length, 1), args)
+    if changes.problem != "" { return broken("Cost impact", changes.problem) }
+    if changes.rows.length == 0 { return done(jsonValue(out)) }
+
+    var first = ""
+    var last = ""
+    var resources: string[] = []
+    var accounts: string[] = []
+    var billed: string[] = []
+    for c in changes.rows {
+        day := dayOf(secondsOf(c, "created_at") * 1000)
+        if first == "" || day < first { first = day }
+        if day > last { last = day }
+        if !includes(resources, c.text("resource_id")) { resources.push(c.text("resource_id")) }
+        if !includes(accounts, c.text("account_id")) { accounts.push(c.text("account_id")) }
+        if c.text("external_id") != "" && !includes(billed, c.text("external_id")) { billed.push(c.text("external_id")) }
+    }
+    first = dayPlus(first, -days)
+    last = dayPlus(last, days)
+
+    coverage := dict<Json>()
+    covered := findRows(db, "SELECT account_id, CAST(MIN(day) AS TEXT) AS first, CAST(MAX(day) AS TEXT) AS last FROM cost_daily WHERE organization_id = $1 GROUP BY account_id", [jsonValue(orgId)])
+    for row in covered.rows { coverage.put(row.text("account_id"), Json { first: substring(row.text("first"), 0, 10), last: substring(row.text("last"), 0, 10) }) }
+
+    var near = [jsonValue(orgId), jsonValue(isoFromMillis(dayMillis(first))), jsonValue(isoFromMillis(dayMillis(dayPlus(last, 1))))]
+    for id in resources { near.push(jsonValue(id)) }
+    others := findRows(db, "SELECT id, resource_id, created_at FROM resource_changes WHERE organization_id = $1 AND created_at >= $2 AND created_at <= $3 AND resource_id IN " + listOf(resources.length, 3), near)
+
+    spend := dict<Json>()
+    read := readCosts(view, first, last, true)
+    if covered.problem + others.problem + read.problem != "" { return broken("Cost impact", covered.problem + others.problem + read.problem) }
+    for row in read.rows {
+        id := row.text("resourceId")
+        if id == "" || !includes(billed, id) || !includes(accounts, row.text("accountId")) { continue }
+        so := spend.getOr(id, Json {})
+        points := so.get(row.text("currency")).exists() ? so.get(row.text("currency")) : Json {}
+        spend.put(id, so.set(row.text("currency"), points.set(row.text("date"), jsonValue(points.num(row.text("date")) + rowAmountForBasis(row, basis)))))
+    }
+
+    for c in changes.rows {
+        day := dayOf(secondsOf(c, "created_at") * 1000)
+        var overlapping = 0
+        for other in others.rows {
+            when := dayOf(secondsOf(other, "created_at") * 1000)
+            if other.text("resource_id") == c.text("resource_id") && other.text("id") != c.text("id") && when >= dayPlus(day, -days) && when <= dayPlus(day, days) { overlapping = overlapping + 1 }
+        }
+        external := c.text("external_id")
+        out.push(Json {
+            changeId: c.text("id"), resourceId: c.text("resource_id"),
+            impact: measured(Subject {
+                day, today: dayOf(currentMillis(services)), basis, days, coverage: coverage.getOr(c.text("holder") != "" ? c.text("holder") : c.text("account_id"), Json {}),
+                spend: spend.getOr(external, Json {}), byPeriod: chargesByPeriod(c.text("provider") != "" ? c.text("provider") : c.text("plugin_id")), billable: external != "", overlapping
+            })
+        })
+    }
+    return done(jsonValue(out))
+}
+
+// ---------------------------------------------------------------------------
+// Writing one down as a note on the cost charts
+// ---------------------------------------------------------------------------
+
+func amountText(amount: number, currency: string) string {
+    places := amount % 1 == 0 ? 0 : 2
+    return numberText(amount, "en-US", currency, places, places)
+}
+
+func noteText(label: string, impact: Json) string {
+    if impact.text("status") != "measured" || impact.rows("series").length == 0 { return "" }
+    var parts: string[] = []
+    for s in impact.rows("series") {
+        by := s.num("deltaPerDay")
+        percent := s.num("deltaPercent")
+        money := (by > 0 ? "+" : (by < 0 ? "−" : "")) + amountText(abs(by), s.text("currency")) + "/day"
+        parts.push(s.get("deltaPercent").present() ? money + " (" + (percent > 0 ? "+" : "") + percent + "%)" : money)
+    }
+    also := impact.num("overlappingChanges") > 0 ? " (other changes overlapped)" : ""
+    return "Change " + label + ": " + join(parts, ", ") + " · " + impact.text("costBasis") + " basis, " + impact.num("effectiveWindowDays") + "d before/after" + also
+}
+
+func noteOf(db: SqlDb, orgId: string, linkId: string) string {
+    return findRow(db, "SELECT a.id FROM change_cost_impact_annotations l JOIN cost_annotations a ON a.id = l.cost_annotation_id AND a.organization_id = l.organization_id WHERE l.id = $1 AND l.organization_id = $2", [jsonValue(linkId), jsonValue(orgId)]).row.text("id")
+}
+
+// One note per change: writing it again rewords the one there is.
+// Gives {annotationId, text, impact}.
+export func noteImpact(services: ApiServices, view: CostView, changeId: string, days: number, basis: string, userId: string) Outcome {
+    db := services.db
+    orgId := view.orgId
+    found := costImpacts(services, view, [changeId], days, basis)
+    if found.problem != "" { return found }
+    if found.value.list().length == 0 { return refused(404, "Not found") }
+    impact := found.value.at(0).get("impact")
+    change := findRow(db, "SELECT display_name, change_kind FROM resource_changes WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(changeId)]).row
+    text := noteText(change.text("display_name") + " " + change.text("change_kind"), impact)
+    if text == "" { return refused(400, "There is no measured cost impact to annotate yet; cost data may still be arriving.") }
+    if text.length > 500 { return refused(400, "An annotation is at most 500 characters.") }
+
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    claimed := findRow(db, "INSERT INTO change_cost_impact_annotations (id, organization_id, subject_kind, subject_id, created_at, updated_at) VALUES ($1, $2, 'change', $3, $4, $4) ON CONFLICT DO NOTHING RETURNING id", [jsonValue(uuid()), jsonValue(orgId), jsonValue(changeId), now])
+    link := findRow(db, "SELECT id FROM change_cost_impact_annotations WHERE organization_id = $1 AND subject_kind = 'change' AND subject_id = $2", [jsonValue(orgId), jsonValue(changeId)])
+    if claimed.problem + link.problem != "" { return broken("Cost impact note", claimed.problem + link.problem) }
+    linkId := link.row.text("id")
+
+    var noteId = noteOf(db, orgId, linkId)
+    if noteId == "" {
+        id := uuid()
+        made := findRow(db, "INSERT INTO cost_annotations (id, organization_id, start_date, text, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id", [jsonValue(id), jsonValue(orgId), impact.get("eventDay"), jsonValue(text), userId != "" ? jsonValue(userId) : jsonValue(null), now])
+        if made.problem != "" { return broken("Cost impact note", made.problem) }
+        // A deleted note leaves its link empty, or pointing at nothing.
+        won := findRow(db, "UPDATE change_cost_impact_annotations SET cost_annotation_id = $2, updated_at = $3 WHERE id = $1 AND (cost_annotation_id IS NULL OR NOT EXISTS (SELECT 1 FROM cost_annotations a WHERE a.id = cost_annotation_id)) RETURNING id", [jsonValue(linkId), jsonValue(id), now])
+        if won.row.text("id") != "" { return done(Json { annotationId: id, text, impact }) }
+        _gone := findRow(db, "DELETE FROM cost_annotations WHERE id = $1 RETURNING id", [jsonValue(id)])
+        if won.problem != "" { return broken("Cost impact note", won.problem) }
+        noteId = noteOf(db, orgId, linkId)
+    }
+    kept := findRow(db, "UPDATE cost_annotations SET text = $2, end_date = NULL, cost_report_id = NULL, updated_at = $3 WHERE id = $1 RETURNING id", [jsonValue(noteId), jsonValue(text), now])
+    if kept.problem != "" { return broken("Cost impact note", kept.problem) }
+    return kept.row.text("id") != "" ? done(Json { annotationId: noteId, text, impact }) : refused(400, "This finding was being annotated concurrently; try again.")
+}

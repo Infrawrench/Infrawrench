@@ -1,0 +1,32 @@
+import { includes } from "std/collections"
+import { strings } from "../records"
+
+export func defaultFieldValue(field: Json) string {
+    declared := field.text("defaultValue")
+    if declared != "" || field.text("kind") != "disk-slider" { return declared }
+    if field.get("defaultGb").present() { return field.text("defaultGb") }
+    if field.get("minGb").present() { return field.text("minGb") }
+    return "20"
+}
+
+func matches(rule: Json, values: Json) bool {
+    value := values.text(rule.text("fieldKey"))
+    if includes(strings(rule.rows("fieldValuesNot")),value) { return false }
+    allowed := strings(rule.rows("fieldValues"))
+    if allowed.length > 0 { return includes(allowed,value) }
+    return !rule.get("fieldValue").exists() || rule.text("fieldValue") == value
+}
+
+export func shown(field: Json, values: Json) bool {
+    rule := field.get("showWhen")
+    if !rule.present() { return true }
+    if rule.get("allOf").exists() {
+        for item in rule.rows("allOf") { if !matches(item,values) { return false } }
+        return true
+    }
+    if rule.get("anyOf").exists() {
+        for item in rule.rows("anyOf") { if matches(item,values) { return true } }
+        return false
+    }
+    return matches(rule,values)
+}

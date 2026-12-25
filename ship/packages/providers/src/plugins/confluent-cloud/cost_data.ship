@@ -1,0 +1,296 @@
+import { jsonValue } from "std/json"
+import {
+    join, len, substring, startsWith, toLower, toUpper
+} from "std/str"
+import { min, round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ccList } from "./api"
+
+func windowDays() number { return 28 }
+func dayMs() number { return 86400000 }
+func costPageSize() number { return 5000 }
+func costMaxPages() number { return 1000 }
+
+func titleCase(raw: string) string {
+    matches := findMatches("[^_\\s]+", "", toLower(raw)).list()
+    var wordsOut: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        w := parts[0].asText()
+        if w == "" { continue }
+        wordsOut.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+    }
+    return join(wordsOut, " ")
+}
+
+export func productLabel(product: string, lineType: string) string {
+    if lineType == "PROMO_CREDIT" { return "Credits" }
+    if lineType == "SUPPORT" { return "Support" }
+    if product == "" { return "Other" }
+    if product == "STREAM_GOVERNANCE" && lineType == "SCHEMA_REGISTRY" { return "Schema Registry" }
+    if product == "KAFKA" { return "Kafka" }
+    if product == "CONNECT" { return "Connect" }
+    if product == "CUSTOM_CONNECT" { return "Custom Connectors" }
+    if product == "KSQL" { return "ksqlDB" }
+    if product == "FLINK" { return "Flink" }
+    if product == "STREAM_GOVERNANCE" { return "Stream Governance" }
+    if product == "CLUSTER_LINK" { return "Cluster Linking" }
+    if product == "AUDIT_LOG" { return "Audit Log" }
+    if product == "TABLEFLOW" { return "Tableflow" }
+    if product == "USM" { return "Unified Stream Manager" }
+    if product == "SUPPORT_CLOUD_BASIC" || product == "SUPPORT_CLOUD_DEVELOPER" ||
+        product == "SUPPORT_CLOUD_BUSINESS" || product == "SUPPORT_CLOUD_PREMIER" {
+        return "Support"
+    }
+    return titleCase(product)
+}
+
+export func lineTypeLabel(lineType: string) string {
+    if lineType == "" { return "" }
+    if lineType == "KAFKA_NUM_CKUS" { return "CKUs" }
+    if lineType == "KAFKA_BASE" { return "Cluster base" }
+    if lineType == "KAFKA_PARTITION" { return "Partitions" }
+    if lineType == "KAFKA_STORAGE" { return "Storage" }
+    if lineType == "KAFKA_NETWORK_READ" { return "Egress" }
+    if lineType == "KAFKA_NETWORK_WRITE" { return "Ingress" }
+    if lineType == "KAFKA_REST_PRODUCE" { return "REST produce" }
+    if lineType == "KSQL_NUM_CSUS" { return "CSUs" }
+    if lineType == "CONNECT_CAPACITY" { return "Connect capacity" }
+    if lineType == "CONNECT_NUM_TASKS" { return "Connector tasks" }
+    if lineType == "CONNECT_THROUGHPUT" { return "Connector throughput" }
+    if lineType == "CONNECT_NUM_RECORDS" { return "Connector records" }
+    if lineType == "CUSTOM_CONNECT_NUM_TASKS" { return "Custom connector tasks" }
+    if lineType == "CUSTOM_CONNECT_THROUGHPUT" { return "Custom connector throughput" }
+    if lineType == "SUPPORT" { return "Support plan" }
+    if lineType == "CLUSTER_LINKING_PER_LINK" { return "Cluster links" }
+    if lineType == "CLUSTER_LINKING_WRITE" { return "Cluster link ingress" }
+    if lineType == "CLUSTER_LINKING_READ" { return "Cluster link egress" }
+    if lineType == "AUDIT_LOG_READ" { return "Audit log reads" }
+    if lineType == "GOVERNANCE_BASE" { return "Governance base" }
+    if lineType == "SCHEMA_REGISTRY" { return "Schemas" }
+    if lineType == "NUM_RULES" { return "Data quality rules" }
+    if lineType == "PROMO_CREDIT" { return "Promotional credit" }
+    if lineType == "FLINK_NUM_CFUS" { return "CFUs" }
+    if lineType == "TABLEFLOW_DATA_PROCESSED" { return "Tableflow data processed" }
+    if lineType == "TABLEFLOW_NUM_TOPICS" { return "Tableflow topics" }
+    if lineType == "TABLEFLOW_STORAGE" { return "Tableflow storage" }
+    if lineType == "USM_CONNECTED_NODE" { return "Connected nodes" }
+    if lineType == "KAFKA_STREAMS" { return "Kafka Streams" }
+    return titleCase(lineType)
+}
+
+func networkLabel(raw: string) string {
+    if raw == "INTERNET" { return "Internet" }
+    if raw == "TRANSIT_GATEWAY" { return "Transit gateway" }
+    if raw == "PRIVATE_LINK" { return "Private link" }
+    if raw == "PEERED_VPC" { return "VPC peering" }
+    if raw == "PNI" { return "Private network interface" }
+    if raw == "MULTI" { return "Multiple" }
+    return titleCase(raw)
+}
+
+export func chargeTypeFor(lineType: string, product: string) string {
+    if lineType == "PROMO_CREDIT" { return "credit" }
+    if lineType == "SUPPORT" || startsWith(product, "SUPPORT_") { return "support" }
+    return "usage"
+}
+
+export func netAmount(c: Json) Json {
+    amt := c.get("amount")
+    if amt.kind() == "number" && finite(amt.asNum()) {
+        return amt
+    }
+    orig := c.get("original_amount")
+    if orig.kind() == "number" && finite(orig.asNum()) {
+        disc := c.get("discount_amount")
+        d := disc.kind() == "number" && finite(disc.asNum()) ? disc.asNum() : 0
+        return jsonValue(orig.asNum() - d)
+    }
+    qty := c.get("quantity")
+    price := c.get("price")
+    if qty.kind() == "number" && finite(qty.asNum()) && price.kind() == "number" && finite(price.asNum()) {
+        return jsonValue(qty.asNum() * price.asNum())
+    }
+    return jsonValue(null)
+}
+
+func environmentOf(c: Json) string {
+    resEnv := c.get("resource").get("environment")
+    if resEnv.kind() == "object" && resEnv.text("id") != "" {
+        return resEnv.text("id")
+    }
+    return c.get("environment").text("id")
+}
+
+func isoDay(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func costWindows(rangeVal: Json) Json[] {
+    fromMs := isoMillis(rangeVal.text("fromDate") + "T00:00:00Z")
+    toExclusive := isoMillis(rangeVal.text("toDate") + "T00:00:00Z") + dayMs()
+    if !finite(fromMs) || !finite(toExclusive) || toExclusive <= fromMs { return [] }
+    var out: Json[] = []
+    var cursor = fromMs
+    step := windowDays() * dayMs()
+    for cursor < toExclusive {
+        end := min(cursor + step, toExclusive)
+        out.push(Json { start: isoDay(cursor), end: isoDay(end) })
+        cursor = cursor + step
+    }
+    return out
+}
+
+export func fetchCostLines(ctx: Json, httpService: HttpHostServices, rangeVal: Json) Json {
+    var lines: Json[] = []
+    for w in costWindows(rangeVal) {
+        res := ccList(ctx, httpService, "/billing/v1/costs", Json {
+            start_date: w.text("start"),
+            end_date: w.text("end"),
+            page_size: costPageSize()
+        }, costMaxPages())
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return Json {
+                    ok: false,
+                    status: st,
+                    isSetupError: true,
+                    lines: [],
+                    error: "Confluent Cloud refused the Billing Costs API. The Cloud API key's owner needs the OrganizationAdmin or BillingAdmin role."
+                }
+            }
+            return Json { ok: false, status: st, isSetupError: false, lines: [], error: res.text("error") }
+        }
+        for item in res.rows("items") {
+            lines.push(item)
+        }
+    }
+    return Json { ok: true, status: 200, isSetupError: false, lines, error: "" }
+}
+
+export func normalizeCosts(lines: Json[], context: Json) Json[] {
+    locations := context.kind() == "object" ? context.get("locations") : Json {}
+    environments := context.kind() == "object" ? context.get("environments") : Json {}
+
+    rowMap := dict<Json>()
+    var order: string[] = []
+
+    for c in lines {
+        rawDate := c.text("start_date")
+        date := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : rawDate
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", date) { continue }
+        amtJ := netAmount(c)
+        if amtJ.kind() != "number" { continue }
+        amount := amtJ.asNum()
+
+        resourceId := c.get("resource").text("id")
+        env := environmentOf(c)
+        location := resourceId != "" && locations.kind() == "object" ? locations.get(resourceId) : Json {}
+        product := c.text("product")
+        rawLineType := c.text("line_type")
+        service := productLabel(product, rawLineType)
+        chargeType := chargeTypeFor(rawLineType, product)
+
+        var tags = Json {}
+        if env != "" {
+            envLabel := environments.kind() == "object" && environments.text(env) != "" ? environments.text(env) : env
+            tags = tags.set("environment", jsonValue(envLabel))
+        }
+        lt := lineTypeLabel(rawLineType)
+        if lt != "" { tags = tags.set("lineType", jsonValue(lt)) }
+        netType := c.text("network_access_type")
+        if netType != "" { tags = tags.set("network", jsonValue(networkLabel(netType))) }
+        if location.kind() == "object" && location.text("cloud") != "" {
+            tags = tags.set("cloud", jsonValue(toUpper(location.text("cloud"))))
+        }
+        region := location.kind() == "object" ? location.text("region") : ""
+
+        key := date + "|" + service + "|" + region + "|" + resourceId + "|" + chargeType + "|" + tags.encode()
+        unit := c.text("unit")
+        qtyJ := c.get("quantity")
+        hasQty := qtyJ.kind() == "number" && finite(qtyJ.asNum())
+
+        if rowMap.has(key) {
+            var existing = rowMap.getOr(key, Json {})
+            existing = existing.set("amount", jsonValue(existing.num("amount") + amount))
+            if existing.text("usageUnit") == unit && hasQty && existing.get("usageAmount").kind() == "number" {
+                existing = existing.set("usageAmount", jsonValue(existing.num("usageAmount") + qtyJ.asNum()))
+            } else {
+                existing = existing.dropKey("usageAmount").dropKey("usageUnit")
+            }
+            rowMap.put(key, existing)
+            continue
+        }
+
+        var row = Json {
+            date,
+            service,
+            currency: "USD",
+            amount
+        }
+        if region != "" { row = row.set("region", jsonValue(region)) }
+        if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+        if tags.keys().length > 0 { row = row.set("tags", tags) }
+        if hasQty && unit != "" {
+            row = row.set("usageAmount", qtyJ).set("usageUnit", jsonValue(unit))
+        }
+        if chargeType != "usage" {
+            row = row.set("chargeType", jsonValue(chargeType))
+        }
+        rowMap.put(key, row)
+        order.push(key)
+    }
+
+    var out: Json[] = []
+    for key in order {
+        row := rowMap.getOr(key, Json {})
+        rounded := round(row.num("amount") * 1000000) / 1000000
+        out.push(row.set("amount", jsonValue(rounded)))
+    }
+    return out
+}
+
+export func fetchConfluentCostData(ctx: Json, httpService: HttpHostServices, rangeVal: Json, context: Json) Json {
+    res := fetchCostLines(ctx, httpService, rangeVal)
+    if !res.flag("ok") { return res }
+    rows := normalizeCosts(res.rows("lines"), context)
+    return Json { ok: true, status: 200, rows, error: "" }
+}
+
+export func ckuHourlyRates(ctx: Json, httpService: HttpHostServices, placements: Dict<string>, nowMs: number) Json {
+    toDate := isoDay(nowMs - 4 * dayMs())
+    fromDate := isoDay(nowMs - 34 * dayMs())
+    res := fetchCostLines(ctx, httpService, Json { fromDate, toDate })
+    if !res.flag("ok") { return Json { ok: false, rates: Json {}, error: res.text("error") } }
+
+    amounts := dict<number>()
+    hours := dict<number>()
+    for c in res.rows("lines") {
+        if c.text("line_type") != "KAFKA_NUM_CKUS" { continue }
+        resId := c.get("resource").text("id")
+        if resId == "" || !placements.has(resId) { continue }
+        placement := placements.getOr(resId, "")
+        amtJ := netAmount(c)
+        qtyJ := c.get("quantity")
+        if placement == "" || amtJ.kind() != "number" || qtyJ.kind() != "number" || !finite(qtyJ.asNum()) || qtyJ.asNum() <= 0 {
+            continue
+        }
+        amounts.put(placement, amounts.getOr(placement, 0) + amtJ.asNum())
+        hours.put(placement, hours.getOr(placement, 0) + qtyJ.asNum())
+    }
+
+    var rates = Json {}
+    for p in amounts.keys() {
+        a := amounts.getOr(p, 0)
+        h := hours.getOr(p, 0)
+        if h > 0 && a > 0 {
+            rates = rates.set(p, jsonValue(a / h))
+        }
+    }
+    return Json { ok: true, rates, error: "" }
+}

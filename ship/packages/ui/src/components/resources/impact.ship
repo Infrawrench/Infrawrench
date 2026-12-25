@@ -1,0 +1,38 @@
+import { readJson } from "std/json"
+import { map, filter, groupBy, slice } from "std/collections"
+import { join, replace } from "std/str"
+import { round, finite, fixed } from "std/math"
+
+export func flowBytes(bytes: number) string {
+    if !finite(bytes) || bytes <= 0 { return "0 B" }
+    units := ["B","kB","MB","GB","TB","PB"]
+    var value = bytes
+    var unit = 0
+    for value >= 1000 && unit < units.length - 1 {
+        unit = unit + 1
+        value = value / 1000
+    }
+    return (value >= 100 || unit == 0 ? "" + round(value) : fixed(value,1)) + " " + units[unit]
+}
+
+export func impactSummary(raw: string) string {
+    report := readJson(raw)
+    dependants := report.rows("dependants")
+    count := dependants.length
+    names := map(slice(dependants,0,3),(item: Json) => item.get("node").text("displayName"))
+    named := join(names,", ") + (count > 3 ? " and " + (count-3) + " more" : "")
+    refs := report.rows("references")
+    publicRefs := filter(refs,(item: Json) => item.flag("userFacing"))
+    exposed := join(map(publicRefs,(item: Json) => item.text("name")),", ")
+    var labels: string[] = []
+    for group in groupBy(refs,(ref: Json) => ref.text("kind")) {
+        labels.push("" + group.length + " " + replace(group[0].text("kind"),"-"," ") + (group.length == 1 ? "" : "s"))
+    }
+    peers := report.rows("flowPeers").length
+    bytes := report.get("flowTotals").num("bytes")
+    flow := bytes > 0 ? flowBytes(bytes) + " of measured traffic with " + peers + (peers == 1 ? " peer" : " peers") + " in the last 14 days." : ""
+    return Json {
+        headline: report.get("headline"), severity: report.get("severity"), named, exposed, flow,
+        references: join(labels,", "), gaps: join(map(report.rows("unchecked"),(g: Json) => g.text("reason"))," ")
+    }.encode()
+}

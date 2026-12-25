@@ -1,0 +1,171 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { trim, len, substring, join, toLower, trimEndChars, stripSuffix, startsWith, endsWith } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { resolveUrl } from "std/url"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func clusterHostsLabel() string {
+    return "Self-Hosted Cluster Hosts"
+}
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errVal := parsed.get("error")
+        if errVal.kind() == "array" {
+            var msgs: string[] = []
+            for item in errVal.list() {
+                if item.kind() == "object" {
+                    m := item.text("message")
+                    if m != "" { msgs.push(m) }
+                } else if item.kind() == "string" && item.asText() != "" {
+                    msgs.push(item.asText())
+                }
+            }
+            if msgs.length > 0 { return join(msgs, "; ") }
+        }
+        msgVal := parsed.get("message")
+        if msgVal.kind() == "string" && msgVal.asText() != "" {
+            return msgVal.asText()
+        }
+        if errVal.kind() == "string" && errVal.asText() != "" {
+            return errVal.asText()
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func normalizeEndpoint(raw: string) string {
+    var url = trim(raw)
+    if url == "" { return "" }
+    if !testPattern("^https?://", "i", url) {
+        url = "https://" + url
+    }
+    url = trimEndChars(url, "/")
+    if endsWith(url, "/v1") {
+        url = stripSuffix(url, "/v1")
+    }
+    return url
+}
+
+export func parseCloudHost(endpoint: string) Json {
+    norm := normalizeEndpoint(endpoint)
+    if norm == "" { return jsonValue(null) }
+    parsed := resolveUrl(norm, "")
+    if parsed.kind() != "object" { return jsonValue(null) }
+    host := parsed.text("hostname")
+    matches := findMatches("^[^.]+\\.c\\d+\\.([a-z0-9-]+)\\.([a-z]+)\\.weaviate\\.(cloud|network)$", "i", host).list()
+    if matches.length == 0 { return jsonValue(null) }
+    caps := matches[0].list()
+    if caps.length < 3 { return jsonValue(null) }
+    return Json {
+        region: toLower(caps[1].asText()),
+        cloud: toLower(caps[2].asText())
+    }
+}
+
+export func clusterKeyOf(endpoint: string) string {
+    norm := normalizeEndpoint(endpoint)
+    if norm == "" { return "" }
+    parsed := resolveUrl(norm, "")
+    if parsed.kind() != "object" { return "" }
+    host := toLower(parsed.text("hostname"))
+    if host == "" { return "" }
+    port := parsed.text("port")
+    return port != "" ? host + ":" + port : host
+}
+
+export func endpointHost(endpoint: string) string {
+    norm := normalizeEndpoint(endpoint)
+    if norm == "" { return "" }
+    parsed := resolveUrl(norm, "")
+    if parsed.kind() != "object" { return "" }
+    var host = parsed.text("hostname")
+    if startsWith(host, "[") && endsWith(host, "]") && len(host) >= 2 {
+        host = substring(host, 1, len(host) - 1)
+    }
+    host = stripSuffix(host, ".")
+    return toLower(host)
+}
+
+export func isWeaviateCloudHost(host: string) bool {
+    cleaned := stripSuffix(toLower(host), ".")
+    return testPattern("(^|\\.)weaviate\\.(cloud|network)$", "", cleaned)
+}
+
+func isBastionRefusal(msg: string) bool {
+    return msg != "" && testPattern("not allowed for this account|not allowlisted", "", msg)
+}
+
+export func weaviateRequest(endpoint: string, apiKey: string, caCert: string, httpService: HttpHostServices, path: string, method: string, query: Json, body: Json) Json {
+    norm := normalizeEndpoint(endpoint)
+    reqMethod := method != "" ? method : "GET"
+    fullPath := appendQuery(path, query)
+    url := norm + "/v1" + fullPath
+
+    var headers = Json { Accept: "application/json" }
+    if apiKey != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + apiKey))
+    }
+    hasBody := body.exists() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+
+    var status = 0
+    var rawBody = ""
+
+    if httpService.request != null {
+        var req = Json { url, method: reqMethod, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: "", error: "Weaviate network error for " + path }
+        }
+        errMsg := res.text("error")
+        if errMsg != "" && res.num("status") == 0 {
+            host := endpointHost(url)
+            if isBastionRefusal(errMsg) && host != "" && !isWeaviateCloudHost(host) {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    body: "",
+                    error: "The bastion refused Weaviate cluster " + host + ": " + errMsg + ". A bastion lets through Weaviate Cloud's own hosts, the REST Endpoint's host and the hosts picked under " + clusterHostsLabel() + " (Advanced options on the account), so pick " + host + " there."
+                }
+            }
+            return Json { ok: false, status: 0, body: "", error: errMsg }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        var reqInput = Json { url, method: reqMethod, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: "", error: "Weaviate network error for " + path }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawBody = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            body: rawBody,
+            error: "Weaviate API error " + status + " for " + path + ": " + summarizeBody(rawBody)
+        }
+    }
+    if rawBody == "" {
+        return Json { ok: true, status, body: null, hasBody: false, error: "" }
+    }
+    return Json { ok: true, status, body: readJson(rawBody), hasBody: true, error: "" }
+}

@@ -1,0 +1,192 @@
+import { whyRefused } from "./credential_text"
+import { jsonValue, readJson } from "std/json"
+import { buildAad, decrypt } from "std/crypto"
+import { eprintln } from "std/io"
+import { startsWith } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { findRow } from "./found"
+import { withoutLentNames } from "@infrawrench/ship-providers/drivers/dial"
+import { clientWith } from "./hosts"
+import { freshCredentials } from "./provider_oauth"
+import { throughTunnel } from "./tunnels"
+import { ApiServices } from "./types"
+
+// Calling a connected account's provider. Everything that acts on a customer's
+// cloud goes through here, and every reason it could not is an error the caller
+// has to deal with, so that nothing is recorded as done when it was not.
+
+export func accountPlugin(services: ApiServices, pluginId: string) Plugin | null {
+    if services.plugins != null {
+        given := services.plugins
+        if given.has(pluginId) { return given.getOr(pluginId, null) }
+    }
+    return installedPlugin(pluginId)
+}
+
+func accountCredentials(services: ApiServices, account: Json) Json {
+    aad := buildAad("account", account.text("id"), "credentials")
+    return match decrypt(account.text("encrypted_credentials"), account.text("credentials_iv"), services.encryptionKey, aad) {
+        ok(plain) => readJson(plain),
+        err(e) => {
+            eprintln("Could not read the credentials of account " + account.text("id") + ": " + e.message)
+            return jsonValue(null)
+        },
+    }
+}
+
+func explained(reply: ClientReply) ClientReply {
+    return match reply {
+        ClientReply.Err(message, status) => ClientReply.Err(withoutLentNames(message), status),
+        _ => reply,
+    }
+}
+
+// Run something with an account's client.
+export func withAccount(services: ApiServices, orgId: string, accountId: string, run: async (plugin: Plugin, client: PluginClient) => ClientReply) ClientReply {
+    return withCredentials(services, orgId, accountId, (plugin: Plugin, client: PluginClient, _credentials: Json) => run(plugin, client))
+}
+
+// The same, for what also needs the credentials themselves.
+export func withCredentials(services: ApiServices, orgId: string, accountId: string, run: async (plugin: Plugin, client: PluginClient, credentials: Json) => ClientReply) ClientReply {
+    return reaching(services, orgId, accountId, false, run)
+}
+
+// `gone` also reaches an account that was disconnected here.
+func reaching(services: ApiServices, orgId: string, accountId: string, gone: bool, run: async (plugin: Plugin, client: PluginClient, credentials: Json) => ClientReply) ClientReply {
+    found := findRow(
+        services.db,
+        "SELECT id, plugin_id, encrypted_credentials, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2" + (gone ? "" : " AND deleted_at IS NULL"),
+        [jsonValue(accountId), jsonValue(orgId)]
+    )
+    if found.problem != "" { return ClientReply.Err("Could not read the account: " + found.problem, 500) }
+    account := found.row
+    if !account.present() || account.text("id") == "" {
+        return ClientReply.Err("The account this belongs to is no longer connected.", 404)
+    }
+    credentials := accountCredentials(services, account)
+    if !credentials.present() { return ClientReply.Err("The account's credentials could not be read.", 500) }
+    return match accountPlugin(services, account.text("plugin_id")) {
+        plugin: Plugin => {
+            held := freshCredentials(services, orgId, accountId, plugin.manifest, credentials)
+            if held.problem != "" { return ClientReply.Err(held.problem, 400) }
+            ready := throughTunnel(services, accountId, plugin.manifest, held.credentials, false)
+            return match clientWith(services, accountId, plugin, ready) {
+                client: PluginClient => explained(run(plugin, client, ready)),
+                _ => ClientReply.Err(whyRefused(plugin.manifest, ready), 400),
+            }
+        },
+        _ => ClientReply.Err("This provider is not installed.", 404),
+    }
+}
+
+// Call something only some providers can do.
+export func callProvider(services: ApiServices, orgId: string, accountId: string, name: string, args: Json[]) ClientReply {
+    return calling(services, orgId, accountId, false, name, args)
+}
+
+// The same for what has to be undone at the provider even after the account
+// was disconnected here.
+export func callEvenIfGone(services: ApiServices, orgId: string, accountId: string, name: string, args: Json[]) ClientReply {
+    return calling(services, orgId, accountId, true, name, args)
+}
+
+func calling(services: ApiServices, orgId: string, accountId: string, gone: bool, name: string, args: Json[]) ClientReply {
+    return reaching(services, orgId, accountId, gone, (plugin: Plugin, client: PluginClient, _credentials: Json) => {
+        missing := ClientReply.Err(plugin.manifest.text("displayName") + " does not support this.", 400)
+        if client.capabilities == null { return missing }
+        capabilities := client.capabilities
+        if !capabilities.has(name) { return missing }
+        call := capabilities.getOr(name, (_args: Json[]) => missing)
+        return call(args)
+    })
+}
+
+// A managed cluster or database is driven by another provider's client, with
+// credentials the resource itself hands out.
+
+func blank(value: Json) bool { return !value.present() || (value.kind() == "string" && value.asText() == "") }
+
+func plainText(value: Json) string { return value.kind() == "string" ? value.asText() : value.encode() }
+
+// Whether a resource with these fields offers what `link` describes.
+export func peerShown(link: Json, fields: Json) bool {
+    for key in link.rows("requiresFields") { if blank(fields.get(key.asText())) { return false } }
+    rule := link.get("showWhen")
+    if !rule.present() { return true }
+    value := fields.get(rule.text("fieldKey"))
+    if blank(value) { return false }
+    if rule.get("equals").present() { return plainText(value) == rule.text("equals") }
+    if rule.get("prefix").present() { return startsWith(plainText(value), rule.text("prefix")) }
+    return value.kind() != "boolean" || value.asBool()
+}
+
+// And whether it can be reached from here.
+export func peerReachable(link: Json, fields: Json) bool {
+    empty := link.get("unreachableWhen").rows("fieldsEmpty")
+    if empty.length == 0 { return true }
+    for key in empty { if !blank(fields.get(key.asText())) { return true } }
+    return false
+}
+
+// Run something with the client of what `link` describes on a resource.
+export func withLinked(services: ApiServices, client: PluginClient, accountId: string, typeId: string, resourceId: string, link: Json, run: async (plugin: Plugin, client: PluginClient) => ClientReply) ClientReply {
+    return withLinkedCredentials(services, client, accountId, typeId, resourceId, link, (plugin: Plugin, peer: PluginClient, _credentials: Json) => run(plugin, peer))
+}
+
+export func withLinkedCredentials(services: ApiServices, client: PluginClient, accountId: string, typeId: string, resourceId: string, link: Json, run: async (plugin: Plugin, client: PluginClient, credentials: Json) => ClientReply) ClientReply {
+    missing := ClientReply.Err("This provider is not installed.", 404)
+    if client.resolveOutput == null { return ClientReply.Err("This resource does not hand out credentials.", 400) }
+    resolve := client.resolveOutput
+    var credentials = Json {}
+    for m in link.rows("credentialMappings") {
+        reply := resolve(typeId, resourceId, m.text("outputKey"), accountId)
+        if !replyOk(reply) { return reply }
+        value := replyJson(reply)
+        credentials = credentials.set(m.text("credentialKey"), value.kind() == "object" ? value.get("value") : value)
+    }
+    return match accountPlugin(services, link.text("pluginId")) {
+        plugin: Plugin => {
+            ready := throughTunnel(services, accountId, plugin.manifest, credentials, true)
+            return match clientWith(services, accountId, plugin, ready) {
+                peer: PluginClient => explained(run(plugin, peer, ready)),
+                _ => ClientReply.Err(whyRefused(plugin.manifest, ready), 400),
+            }
+        },
+        _ => missing,
+    }
+}
+
+func linkTo(plugin: Plugin, typeId: string, pluginId: string) Json {
+    for t in plugin.resourceTypes {
+        if t.text("id") != typeId { continue }
+        for link in t.rows("peerIntegrations") { if link.text("pluginId") == pluginId { return link } }
+    }
+    return Json {}
+}
+
+export func withResource(services: ApiServices, orgId: string, accountId: string, pluginId: string, parentId: string, run: async (plugin: Plugin, client: PluginClient) => ClientReply) ClientReply {
+    return withResourceCredentials(services, orgId, accountId, pluginId, parentId, (plugin: Plugin, client: PluginClient, _credentials: Json) => run(plugin, client))
+}
+
+// Run something with the client a resource is reached through: its account's,
+// or, for one inside another resource, the one that resource leads to.
+export func withResourceCredentials(services: ApiServices, orgId: string, accountId: string, pluginId: string, parentId: string, run: async (plugin: Plugin, client: PluginClient, credentials: Json) => ClientReply) ClientReply {
+    return withCredentials(services, orgId, accountId, (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        if parentId == "" || plugin.manifest.text("id") == pluginId { return run(plugin, client, credentials) }
+        gone := ClientReply.Err("The parent resource no longer exposes " + pluginId + ".", 404)
+        parent := findRow(services.db, "SELECT resource_type_id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(parentId), jsonValue(orgId)])
+        if parent.row.present() {
+            link := linkTo(plugin, parent.row.text("resource_type_id"), pluginId)
+            return link.present() && link.text("pluginId") != "" ? withLinkedCredentials(services, client, accountId, parent.row.text("resource_type_id"), parentId, link, run) : gone
+        }
+        // One that is listed but never stored: ask each kind that could lead there.
+        for t in plugin.resourceTypes {
+            link := linkTo(plugin, t.text("id"), pluginId)
+            if link.text("pluginId") == "" { continue }
+            get := client.getResource
+            if replyOk(get(t.text("id"), parentId, accountId)) { return withLinkedCredentials(services, client, accountId, t.text("id"), parentId, link, run) }
+        }
+        return gone
+    })
+}

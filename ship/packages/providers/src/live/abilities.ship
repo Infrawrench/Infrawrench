@@ -1,0 +1,225 @@
+import { filter, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { withTimeout } from "std/time"
+import { ClientReply, PluginClient, emptyPlugin, httpOf, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { accountCredentials } from "@infrawrench/ship-storage"
+import { openClient, resolveClient } from "../clients"
+import { Directory, directory } from "../metadata"
+import { readObject } from "../objects"
+import { accountPlugins } from "../registry"
+import { currentResource } from "../resource"
+import { callCapability } from "./connect"
+import { accountServices } from "./tunnels"
+
+// What the page of a local account's resource can ask of its provider. Each
+// answer has the shape the server gives for the same question.
+
+const WAIT_MS = 60000
+// A model, and a file, may take longer.
+const LONG_MS = 180000
+
+func failed(problem: string) Json { return Json { "error": problem } }
+
+func no(problem: string) ClientReply { return ClientReply.Err(problem, 400) }
+
+func textAnswer(reply: ClientReply, key: string) ClientReply {
+    if !replyOk(reply) { return reply }
+    value := replyJson(reply)
+    return ClientReply.Ok(Json {}.set(key, value.kind() == "string" ? value : value.get(key).kind() == "string" ? value.get(key) : jsonValue(value.pretty())))
+}
+
+func under(reply: ClientReply, key: string) ClientReply { return replyOk(reply) ? ClientReply.Ok(Json {}.set(key, replyJson(reply))) : reply }
+
+func logs(client: PluginClient, of: Json[], body: Json) ClientReply {
+    if client.getLogs == null { return no("Plugin does not support logs") }
+    read := client.getLogs
+    var options = Json { tailLines: body.num("tailLines"), previous: body.flag("previous") }
+    if body.text("container") != "" { options = options.set("container", body.get("container")) }
+    said := read(of[0].asText(), of[1].asText(), of[2].asText(), options)
+    if !replyOk(said) || replyJson(said).kind() == "object" { return said }
+    var none: Json[] = []
+    return ClientReply.Ok(Json { text: replyJson(said), containers: none, activeContainer: "" })
+}
+
+func metrics(client: PluginClient, of: Json[]) ClientReply {
+    if client.fetchMetricSeries == null { return no("This plugin does not expose metric series") }
+    fetch := client.fetchMetricSeries
+    said := fetch(Json { resourceTypeId: of[0], resourceId: of[1], accountId: of[2] })
+    return replyOk(said) && replyJson(said).kind() == "object" ? said : under(said, "series")
+}
+
+func change(client: PluginClient, of: Json[], what: string, body: Json) ClientReply {
+    if what == "update" {
+        if client.updateResource == null { return no("Plugin does not support updates") }
+        update := client.updateResource
+        return update(of[0].asText(), of[1].asText(), of[2].asText(), body.get("fields"))
+    }
+    if client.deleteResource == null { return no("Plugin does not support deletion") }
+    remove := client.deleteResource
+    return remove(of[0].asText(), of[1].asText(), of[2].asText())
+}
+
+func bucket(client: PluginClient, what: string, body: Json) ClientReply {
+    if what == "storage-list" {
+        if client.listStorageObjects == null { return no("Plugin does not support storage listing") }
+        list := client.listStorageObjects
+        return list(body.text("bucket"), body.get("prefix"))
+    }
+    if what == "storage-upload" { return callCapability(client, "uploadStorageObject", [body.get("bucket"), body.get("key"), body.get("file")]) }
+    return callCapability(client, what == "storage-mkdir" ? "makeStorageFolder" : "deleteStorageObject", [body.get("bucket"), body.get("key")])
+}
+
+// `of` is the resource's type and id, and its account.
+func perform(client: PluginClient, of: Json[], what: string, body: Json) ClientReply {
+    asked := (name: string, rest: Json[]) => {
+        var args = [of[0], of[1], of[2]]
+        for one in rest { args.push(one) }
+        return callCapability(client, name, args)
+    }
+    if startsWith(what, "storage-") { return bucket(client, what, body) }
+    return match what {
+        "describe" => textAnswer(asked("describeResource", []), "text"),
+        "manifest" => textAnswer(callCapability(client, "getManifest", [of[1], of[2]]), "manifest"),
+        "manifest-apply" => callCapability(client, "applyManifest", [of[1], of[2], body.get("manifest")]),
+        "logs" => logs(client, of, body),
+        "metrics" => metrics(client, of),
+        "artifacts" => asked("listArtifacts", [body]),
+        "versions" => under(asked("listSecretVersions", []), "versions"),
+        "version-access" => under(asked("accessSecretVersion", [body.get("versionId")]), "value"),
+        "version-add" => under(asked("addSecretVersion", [body.get("value")]), "version"),
+        "version-modify" => under(asked("modifySecretVersion", [body.get("versionId"), body.get("action")]), "version"),
+        "kv-list" => asked("listKvKeys", [body]),
+        "kv-get" => under(asked("getKvValue", [body.get("key")]), "value"),
+        "kv-put" => asked("putKvValue", [body.get("key"), body.get("value")]),
+        "kv-delete" => asked("deleteKvKey", [body.get("key")]),
+        "nosql" => under(asked("executeNoSqlCommand", [body.get("command"), body.get("args")]), "result"),
+        "publish" => under(asked("publishMessage", [body]), "result"),
+        "synthesize" => under(asked("synthesizeSpeech", [body]), "result"),
+        "transcribe" => under(asked("transcribeAudio", [body]), "result"),
+        "chat" => under(asked("streamChatMessage", [body.get("messages"), body.text("model") != "" ? Json { model: body.get("model") } : Json {}]), "events"),
+        "credential" => asked("exportCredential", [body.get("formatId")]),
+        "update" => change(client, of, what, body),
+        "delete" => change(client, of, what, body),
+        _ => no("This account does not support that."),
+    }
+}
+
+func act(catalog: Directory, input: Json) ClientReply {
+    found := currentResource(catalog, input)
+    if !found.row.present() { return no("Resource not found") }
+    if found.client.invokeAction == null { return no("Plugin does not support custom actions") }
+    run := found.client.invokeAction
+    return run(input.get("body").text("actionId"), found.row, Json {})
+}
+
+// {answer} or {error}.
+func abilityOf(catalog: Directory, input: Json) Json {
+    accountId := input.text("accountId")
+    owner := catalog.accounts.getOr(accountId, Json {}).text("pluginId")
+    if owner == "" { return failed("Account not found") }
+    what := input.text("ability")
+    pluginId := input.text("pluginId") == "" ? owner : input.text("pluginId")
+    slow := includes(["chat", "synthesize", "transcribe", "storage-upload"], what)
+    late := ClientReply.Err("The provider did not answer in time.", 504)
+    said := withTimeout(slow ? LONG_MS : WAIT_MS, () => {
+        if what == "action" { return act(catalog, input) }
+        // A child of the account's own provider uses the account's connection.
+        through := pluginId == owner ? "" : input.text("parentId")
+        return match resolveClient(catalog, accountId, pluginId, input.text("resourceTypeId"), input.text("resourceId"), through) {
+            client: PluginClient => perform(client, [input.get("resourceTypeId"), input.get("resourceId"), input.get("accountId")], what, input.get("body")),
+            null => no("Could not read this account's credentials."),
+        }
+    }, late)
+    if !replyOk(said) { return failed(replyError(said) != "" ? replyError(said) : "The provider did not answer") }
+    return Json { answer: replyJson(said) }
+}
+
+[host]
+export func localAbility(input: Json) Json {
+    path := input.text("path")
+    return abilityOf(directory(path, accountPlugins(path)), input)
+}
+
+// One object of a bucket as {data} in base64, or {error}.
+[host]
+export func localObject(input: Json) Json {
+    path := input.text("path")
+    accountId := input.text("accountId")
+    catalog := directory(path, accountPlugins(path))
+    return match openClient(catalog, accountId) {
+        client: PluginClient => {
+            pluginId := catalog.accounts.getOr(accountId, Json {}).text("pluginId")
+            if client.getStorageAccessToken == null || !includes(["gcp", "uploadthing"], pluginId) { return failed("Files of this provider cannot be downloaded here.") }
+            ask := client.getStorageAccessToken
+            token := ask()
+            if !replyOk(token) { return failed(replyError(token)) }
+            manifest := catalog.plugins.getOr(pluginId, emptyPlugin()).manifest
+            http := httpOf(accountServices(path, accountId, manifest, accountCredentials(path, catalog.accounts.getOr(accountId, Json {}))))
+            read := readObject(http, http, pluginId, input.text("bucket"), input.text("key"), replyJson(token).asText())
+            return read.problem != "" ? failed(read.problem) : Json { data: read.data.base64() }
+        },
+        null => failed("Could not read this account's credentials."),
+    }
+}
+
+// Tabs and buttons a resource's page may show, as the server says them.
+export func offered(client: PluginClient, kind: Json, schema: Json) Json {
+    has := (name: string) => {
+        if client.capabilities == null { return false }
+        all := client.capabilities
+        return all.has(name)
+    }
+    canEdit := client.updateResource != null && kind.flag("supportsUpdate")
+    var none: Json[] = []
+    locked := (field: Json) => (field.get("editable").kind() == "boolean" && !field.flag("editable")) || includes(["secret", "association"], field.text("kind"))
+    return Json {
+        hasManifestEditor: schema.get("manifestEditor").present() && has("getManifest"),
+        hasSecretVersions: schema.get("secretVersions").present() && has("listSecretVersions") && has("accessSecretVersion") && has("addSecretVersion") && has("modifySecretVersion"),
+        hasArtifactRegistry: schema.get("artifactRegistry").present() && has("listArtifacts"),
+        hasKvBrowser: schema.get("kvBrowser").present() && has("listKvKeys"),
+        hasStorageBrowser: schema.get("storageBrowser").present(),
+        storageBucketName: schema.get("storageBrowser").text("bucketName"),
+        credentialFormats: has("exportCredential") ? kind.rows("credentialFormats") : none,
+        canEdit, canDelete: client.deleteResource != null && !(kind.get("supportsDelete").kind() == "boolean" && !kind.flag("supportsDelete")),
+        editableFields: canEdit ? filter(kind.rows("fields"), (field: Json) => !locked(field)) : none
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { tempFolder } from "std/fs"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices, Plugin, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+
+    [test]
+    func a_page_asks_the_accounts_own_provider_in_the_servers_words() {
+        testVaultReset()
+        folder := tempFolder("iw-ability-")
+        var seen: string[] = []
+        abilities := dict<async (args: Json[]) => ClientReply>()
+        abilities.put("describeResource", (args: Json[]) => { seen.push(jsonValue(args).encode()); return ClientReply.Ok(jsonValue("Name: a")) })
+        abilities.put("getKvValue", (args: Json[]) => ClientReply.Ok(args[3]))
+        abilities.put("deleteKvKey", (_args: Json[]) => ClientReply.Err("Not allowed", 403))
+        client := PluginClient { listResources: emptyClient().listResources, getResource: emptyClient().getResource, renderDetail: emptyClient().renderDetail, capabilities: abilities }
+        plugins := dict<Plugin>()
+        plugins.put("kv", Plugin { manifest: Json { id: "kv" }, resourceTypes: [Json { id: "space" }], createClient: (_c: Json, _s: HostServices) => client })
+        path := folder.path() + "/data.db"
+        accountId := manageAccount(path, "create", Json { pluginId: "kv", displayName: "kv", credentials: Json { token: "t" } }.encode())
+        catalog := directory(path, plugins)
+        target := Json { accountId, resourceTypeId: "space", resourceId: accountId + ":space:1" }
+        asked := (ability: string, body: Json) => abilityOf(catalog, target.merge(Json { ability, body }))
+        assertEq(asked("describe", Json {}).encode(), "{\"answer\":{\"text\":\"Name: a\"}}")
+        assertEq(seen[0], jsonValue(["space", accountId + ":space:1", accountId]).encode())
+        assertEq(asked("kv-get", Json { key: "k" }).get("answer").text("value"), "k")
+        assertEq(asked("kv-delete", Json { key: "k" }).text("error"), "Not allowed")
+        assertEq(asked("logs", Json {}).text("error"), "Plugin does not support logs")
+        // Another account's resource is not this one's.
+        assert(abilityOf(catalog, target.merge(Json { ability: "describe", resourceId: "other:space:1", body: Json {} })).text("error") != "")
+        folder.close()
+        testVaultReset()
+    }
+}

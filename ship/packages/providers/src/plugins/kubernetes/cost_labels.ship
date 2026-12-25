@@ -1,0 +1,254 @@
+import { trim, toLower, toUpper, split, replace, join } from "std/str"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import { jsonValue } from "std/json"
+
+export func nodeLabelTagPrefix() string { return "k8s_node_label:" }
+export func pvcLabelTagPrefix() string { return "k8s_pvc_label:" }
+export func podLabelTagPrefix() string { return "k8s_pod_label:" }
+export func maxLabelKeys() number { return 20 }
+
+export func defaultNodeLabelKeys() string[] {
+    return [
+        "node.kubernetes.io/instance-type",
+        "topology.kubernetes.io/zone",
+        "topology.kubernetes.io/region",
+        "kubernetes.io/arch",
+        "kubernetes.io/os",
+        "team",
+        "owner",
+        "environment",
+        "cost-center"
+    ]
+}
+
+export func defaultPvcLabelKeys() string[] {
+    return [
+        "app.kubernetes.io/name",
+        "app.kubernetes.io/instance",
+        "app.kubernetes.io/component",
+        "app.kubernetes.io/part-of",
+        "team",
+        "owner",
+        "environment",
+        "cost-center"
+    ]
+}
+
+export func defaultPodLabelKeys() string[] {
+    return [
+        "app.kubernetes.io/name",
+        "app.kubernetes.io/instance",
+        "app.kubernetes.io/component",
+        "app.kubernetes.io/part-of",
+        "app",
+        "team",
+        "owner",
+        "environment",
+        "cost-center"
+    ]
+}
+
+export func isPerPodLabelKey(key: string) bool {
+    fixed := [
+        "pod-template-hash",
+        "controller-revision-hash",
+        "pod-template-generation",
+        "statefulset.kubernetes.io/pod-name",
+        "apps.kubernetes.io/pod-index",
+        "batch.kubernetes.io/job-completion-index",
+        "batch.kubernetes.io/controller-uid",
+        "controller-uid",
+        "job-name",
+        "batch.kubernetes.io/job-name"
+    ]
+    return includes(fixed, key) || testPattern("(^|[/.-])(pod-name|pod-index|revision-hash|uid)$", "i", key)
+}
+
+export func isPerNodeLabelKey(key: string) bool {
+    fixed := [
+        "kubernetes.io/hostname",
+        "doks.digitalocean.com/node-id",
+        "k8s.scaleway.com/node-id",
+        "node.kubernetes.io/instance-id",
+        "alpha.eksctl.io/instance-id",
+        "kubernetes.azure.com/node-image-version",
+        "cloud.google.com/gke-boot-disk",
+        "csi.volume.kubernetes.io/nodeid"
+    ]
+    return includes(fixed, key) || testPattern("(^|[/.-])(node|instance|machine)-?id$", "i", key)
+}
+
+export func parseLabelKeySetting(raw: string, defaults: string[], kind: string) string[] {
+    text := trim(raw)
+    if text == "" { return defaults }
+    if toLower(text) == "none" { return [] }
+    var seen: string[] = []
+    normalized := replace(replace(text, "\r\n", ","), "\n", ",")
+    for part in split(normalized, ",") {
+        key := trim(part)
+        if key == "" || includes(seen, key) || toLower(key) == "none" { continue }
+        if kind == "node" && isPerNodeLabelKey(key) { continue }
+        if kind == "pod" && isPerPodLabelKey(key) { continue }
+        seen.push(key)
+        if seen.length >= maxLabelKeys() { break }
+    }
+    return seen
+}
+
+func firstLabel(labels: Json, keys: string[]) string {
+    if labels.kind() != "object" { return "" }
+    for key in keys {
+        v := labels.text(key)
+        if v != "" { return v }
+    }
+    return ""
+}
+
+func capacityTypeOf(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    karpenter := toLower(labels.text("karpenter.sh/capacity-type"))
+    if karpenter == "spot" || karpenter == "on-demand" || karpenter == "reserved" {
+        return karpenter
+    }
+    eks := toUpper(labels.text("eks.amazonaws.com/capacityType"))
+    if eks == "SPOT" { return "spot" }
+    if eks == "ON_DEMAND" { return "on-demand" }
+    if labels.text("cloud.google.com/gke-spot") == "true" ||
+        labels.text("cloud.google.com/gke-preemptible") == "true" ||
+        toLower(labels.text("cloud.google.com/gke-provisioning")) == "spot" {
+        return "spot"
+    }
+    azure := toLower(labels.text("kubernetes.azure.com/scalesetpriority"))
+    if azure == "spot" { return "spot" }
+    if azure == "regular" { return "on-demand" }
+    if labels.text("cloud.google.com/gke-nodepool") != "" ||
+        labels.text("kubernetes.azure.com/agentpool") != "" ||
+        labels.text("eks.amazonaws.com/nodegroup") != "" {
+        return "on-demand"
+    }
+    return ""
+}
+
+export func nodeAttributes(labels: Json) Json {
+    poolKeys := [
+        "karpenter.sh/nodepool",
+        "eks.amazonaws.com/nodegroup",
+        "alpha.eksctl.io/nodegroup-name",
+        "cloud.google.com/gke-nodepool",
+        "kubernetes.azure.com/agentpool",
+        "agentpool",
+        "doks.digitalocean.com/node-pool",
+        "k8s.scaleway.com/pool-name",
+        "lke.linode.com/pool-id",
+        "nodepool"
+    ]
+    return Json {
+        instanceType: firstLabel(labels, [
+            "node.kubernetes.io/instance-type",
+            "beta.kubernetes.io/instance-type"
+        ]),
+        zone: firstLabel(labels, [
+            "topology.kubernetes.io/zone",
+            "failure-domain.beta.kubernetes.io/zone"
+        ]),
+        region: firstLabel(labels, [
+            "topology.kubernetes.io/region",
+            "failure-domain.beta.kubernetes.io/region"
+        ]),
+        nodePool: firstLabel(labels, poolKeys),
+        capacityType: capacityTypeOf(labels)
+    }
+}
+
+export func nodeCostTags(labels: Json, keys: string[]) Json {
+    attrs := nodeAttributes(labels)
+    var tags = Json {}
+    if attrs.text("instanceType") != "" { tags = tags.set("instance_type", jsonValue(attrs.text("instanceType"))) }
+    if attrs.text("zone") != "" { tags = tags.set("zone", jsonValue(attrs.text("zone"))) }
+    if attrs.text("nodePool") != "" { tags = tags.set("node_pool", jsonValue(attrs.text("nodePool"))) }
+    if attrs.text("capacityType") != "" { tags = tags.set("capacity_type", jsonValue(attrs.text("capacityType"))) }
+    if labels.kind() == "object" {
+        for key in keys {
+            v := labels.text(key)
+            if v != "" {
+                tags = tags.set(nodeLabelTagPrefix() + key, jsonValue(v))
+            }
+        }
+    }
+    return tags
+}
+
+export func pvcCostTags(labels: Json, storageClass: string, keys: string[]) Json {
+    var tags = Json {}
+    if storageClass != "" { tags = tags.set("storage_class", jsonValue(storageClass)) }
+    if labels.kind() == "object" {
+        for key in keys {
+            v := labels.text(key)
+            if v != "" {
+                tags = tags.set(pvcLabelTagPrefix() + key, jsonValue(v))
+            }
+        }
+    }
+    return tags
+}
+
+export func podCostTags(labels: Json, keys: string[]) Json {
+    var tags = Json {}
+    if labels.kind() != "object" { return tags }
+    for key in keys {
+        if isPerPodLabelKey(key) { continue }
+        v := labels.text(key)
+        if v != "" {
+            tags = tags.set(podLabelTagPrefix() + key, jsonValue(v))
+        }
+    }
+    return tags
+}
+
+export func discoverLabelKeys(items: Json[], kind: string) Json[] {
+    counts := dict<number>()
+    valuesMap := dict<string[]>()
+    for item in items {
+        labels := item.get("metadata").get("labels")
+        if labels.kind() != "object" { continue }
+        for key in labels.keys() {
+            if kind == "node" && isPerNodeLabelKey(key) { continue }
+            if kind == "pod" && isPerPodLabelKey(key) { continue }
+            counts.put(key, counts.getOr(key, 0) + 1)
+            val := labels.text(key)
+            var vals = valuesMap.getOr(key, [])
+            if val != "" && !includes(vals, val) {
+                vals.push(val)
+                valuesMap.put(key, vals)
+            }
+        }
+    }
+
+    noun := kind == "node" ? "node" : (kind == "pod" ? "pod" : "claim")
+    var entries: Json[] = []
+    for key in counts.keys() {
+        entries.push(Json { key, count: counts.getOr(key, 0) })
+    }
+    ordered := sorted(entries, (a: Json, b: Json) => {
+        diff := b.num("count") - a.num("count")
+        if diff != 0 { return diff }
+        return compareText(a.text("key"), b.text("key"))
+    })
+
+    var out: Json[] = []
+    for entry in ordered {
+        key := entry.text("key")
+        cnt := entry.num("count")
+        vals := sorted(valuesMap.getOr(key, []), (a: string, b: string) => compareText(a, b))
+        distinct := vals.length
+        sample := slice(vals, 0, 3)
+        var desc = "" + cnt + " of " + items.length + " " + noun + (items.length == 1 ? "" : "s") +
+            " · " + distinct + " value" + (distinct == 1 ? "" : "s")
+        if sample.length > 0 {
+            desc = desc + " (" + join(sample, ", ") + (distinct > sample.length ? ", …" : "") + ")"
+        }
+        out.push(Json { id: key, label: key, description: desc })
+    }
+    return out
+}

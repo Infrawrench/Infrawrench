@@ -1,0 +1,345 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, toUpper
+} from "std/str"
+import { round, finite, pow, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { includes, sorted, compareText } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+
+func gibBytes() number { return pow(1024, 3) }
+
+export func bytesToGib(bytes: number) number {
+    if !finite(bytes) || bytes <= 0 { return 0 }
+    return round((bytes / gibBytes()) * 10) / 10
+}
+
+export func truthy(val: Json) bool {
+    if !val.present() { return false }
+    k := val.kind()
+    if k == "boolean" { return val.asBool() }
+    if k == "number" { return val.asNum() == 1 }
+    if k == "string" {
+        s := val.asText()
+        return s == "1" || s == "true"
+    }
+    return false
+}
+
+export func parsePropertyString(value: string) Json {
+    var out = Json {}
+    for part in split(value, ",") {
+        trimmed := trim(part)
+        if trimmed == "" { continue }
+        eq := indexOf(trimmed, "=")
+        if eq < 0 {
+            if !out.get("").exists() {
+                out = out.set("", jsonValue(trimmed))
+            }
+            continue
+        }
+        k := substring(trimmed, 0, eq)
+        v := substring(trimmed, eq + 1, len(trimmed))
+        out = out.set(k, jsonValue(v))
+    }
+    return out
+}
+
+export func sizeToGib(size: string) number {
+    trimmed := trim(size)
+    if trimmed == "" { return 0 }
+    matches := findMatches("^(\\d+(?:\\.\\d+)?)([KMGT]?)$", "i", trimmed).list()
+    if matches.length == 0 { return 0 }
+    parts := matches[0].list()
+    if parts.length < 2 { return 0 }
+    n := parseNumber(parts[1].asText())
+    if !finite(n) { return 0 }
+    unit := parts.length > 2 ? toUpper(parts[2].asText()) : ""
+    if unit == "K" { return round((n / 1024 / 1024) * 100) / 100 }
+    if unit == "M" { return round((n / 1024) * 100) / 100 }
+    if unit == "T" { return n * 1024 }
+    return n
+}
+
+export func resizableVmDisks(config: Json) string[] {
+    if config.kind() != "object" { return [] }
+    var keys: string[] = []
+    for k in config.keys() {
+        if !testPattern("^(scsi|virtio|sata|ide)\\d+$", "", k) { continue }
+        v := config.text(k)
+        if testPattern("media=cdrom", "", v) || v == "none" { continue }
+        keys.push(k)
+    }
+    return sorted(keys, (a: string, b: string) => compareText(a, b))
+}
+
+export func summarizeVmDisks(config: Json) string {
+    if config.kind() != "object" { return "" }
+    var keys: string[] = []
+    for k in config.keys() {
+        if testPattern("^(scsi|virtio|sata|ide|efidisk|tpmstate)\\d+$", "", k) {
+            keys.push(k)
+        }
+    }
+    ordered := sorted(keys, (a: string, b: string) => compareText(a, b))
+    var parts: string[] = []
+    for k in ordered {
+        props := parsePropertyString(config.text(k))
+        if props.text("media") == "cdrom" {
+            iso := props.text("") != "" ? props.text("") : "none"
+            parts.push(k + "=cdrom " + (iso == "none" ? "(empty)" : iso))
+        } else {
+            vol := props.text("")
+            volParts := split(vol, ":")
+            storage := volParts.length > 0 ? volParts[0] : ""
+            sz := props.text("size")
+            parts.push(k + "=" + storage + (sz != "" ? " " + sz : ""))
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func summarizeNetworks(config: Json) string {
+    if config.kind() != "object" { return "" }
+    var keys: string[] = []
+    for k in config.keys() {
+        if testPattern("^net\\d+$", "", k) { keys.push(k) }
+    }
+    ordered := sorted(keys, (a: string, b: string) => compareText(a, b))
+    models := ["virtio", "e1000", "e1000e", "rtl8139", "vmxnet3", "veth"]
+    var parts: string[] = []
+    for k in ordered {
+        props := parsePropertyString(config.text(k))
+        var model = ""
+        for pk in props.keys() {
+            if includes(models, pk) {
+                model = pk
+                break
+            }
+        }
+        var mac = model != "" ? props.text(model) : ""
+        if mac == "" { mac = props.text("hwaddr") }
+        if mac == "" { mac = props.text("macaddr") }
+        bridge := props.text("bridge")
+        ip := props.text("ip") != "" ? " ip=" + props.text("ip") : ""
+        tag := props.text("tag") != "" ? " vlan " + props.text("tag") : ""
+        var label = props.text("name")
+        if label == "" { label = model }
+        if label == "" { label = props.text("type") }
+        var headParts: string[] = []
+        if label != "" { headParts.push(label) }
+        if bridge != "" { headParts.push(bridge) }
+        head := join(headParts, " ")
+        parts.push(k + "=" + head + tag + ip + (mac != "" ? " (" + mac + ")" : ""))
+    }
+    return join(parts, ", ")
+}
+
+export func memoryMb(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" { return val }
+    raw := val.asText()
+    if raw == "" { return jsonValue(null) }
+    props := parsePropertyString(raw)
+    v := props.text("current") != "" ? props.text("current") : props.text("")
+    if v == "" { return jsonValue(null) }
+    n := parseNumber(v)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+export func cpuType(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    props := parsePropertyString(val.asText())
+    return props.text("cputype") != "" ? props.text("cputype") : props.text("")
+}
+
+export func vmStatus(r: Json) string {
+    qmp := r.text("qmpstatus")
+    if qmp == "paused" || qmp == "suspended" { return "paused" }
+    st := r.text("status")
+    if st == "running" || st == "stopped" { return st }
+    return "unknown"
+}
+
+export func backupGuest(volid: string, vmidVal: Json) Json {
+    fileMatch := findMatches("vzdump-(qemu|lxc|openvz)-(\\d+)-", "", volid).list()
+    if fileMatch.length > 0 && fileMatch[0].list().length >= 3 {
+        kind := fileMatch[0].list()[1].asText()
+        vid := fileMatch[0].list()[2].asText()
+        return Json {
+            guestType: kind == "qemu" ? "qemu" : "lxc",
+            vmid: vid != "" ? vid : vmidVal.asText()
+        }
+    }
+    pbsMatch := findMatches("backup/(vm|ct)/(\\d+)/", "", volid).list()
+    if pbsMatch.length > 0 && pbsMatch[0].list().length >= 3 {
+        kind := pbsMatch[0].list()[1].asText()
+        vid := pbsMatch[0].list()[2].asText()
+        return Json {
+            guestType: kind == "vm" ? "qemu" : "lxc",
+            vmid: vid
+        }
+    }
+    return Json {
+        guestType: "",
+        vmid: vmidVal.present() ? vmidVal.asText() : ""
+    }
+}
+
+export func backupExternalId(node: string, volid: string, shared: bool) string {
+    return shared ? volid : node + "/" + volid
+}
+
+export func parseBackupExternalId(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    colon := indexOf(externalId, ":")
+    if slash > 0 && (colon < 0 || slash < colon) {
+        volid := substring(externalId, slash + 1, len(externalId))
+        vParts := split(volid, ":")
+        storage := vParts.length > 0 ? vParts[0] : ""
+        return Json {
+            ok: true,
+            node: substring(externalId, 0, slash),
+            volid,
+            storage
+        }
+    }
+    if colon <= 0 {
+        return Json { ok: false, error: "Proxmox plugin: malformed backup id \"" + externalId + "\"" }
+    }
+    return Json {
+        ok: true,
+        node: "",
+        volid: externalId,
+        storage: substring(externalId, 0, colon)
+    }
+}
+
+export func parseStorageExternalId(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "Proxmox plugin: malformed storage id \"" + externalId + "\"" }
+    }
+    return Json {
+        ok: true,
+        node: substring(externalId, 0, slash),
+        storage: substring(externalId, slash + 1, len(externalId))
+    }
+}
+
+export func pickAgentAddresses(result: Json[]) Json {
+    var ipv4 = ""
+    var ipv6 = ""
+    for iface in result {
+        name := iface.text("name")
+        if name == "" || name == "lo" || testPattern("^(docker|br-|veth|virbr|cni|flannel|cali)", "", name) {
+            continue
+        }
+        for a in iface.rows("ip-addresses") {
+            ip := a.text("ip-address")
+            ipType := a.text("ip-address-type")
+            if ipType == "ipv4" && ipv4 == "" && ip != "" && !startsWith(ip, "127.") && !startsWith(ip, "169.254.") {
+                ipv4 = ip
+            }
+            if ipType == "ipv6" && ipv6 == "" && ip != "" && ip != "::1" && !testPattern("^fe80:", "i", ip) {
+                ipv6 = ip
+            }
+        }
+    }
+    return Json { ipv4, ipv6 }
+}
+
+export func pickCtAddresses(result: Json[]) Json {
+    var ipv4 = ""
+    var ipv6 = ""
+    for iface in result {
+        name := iface.text("name")
+        if name == "" || name == "lo" { continue }
+        inetParts := split(iface.text("inet"), "/")
+        inet6Parts := split(iface.text("inet6"), "/")
+        v4 := inetParts.length > 0 ? inetParts[0] : ""
+        v6 := inet6Parts.length > 0 ? inet6Parts[0] : ""
+        if ipv4 == "" && v4 != "" && !startsWith(v4, "127.") { ipv4 = v4 }
+        if ipv6 == "" && v6 != "" && v6 != "::1" && !testPattern("^fe80:", "i", v6) { ipv6 = v6 }
+    }
+    return Json { ipv4, ipv6 }
+}
+
+export func rrdTimeframe(rangeMs: number) string {
+    h := 3600000
+    if rangeMs <= h * 1.05 { return "hour" }
+    if rangeMs <= 24 * h * 1.05 { return "day" }
+    if rangeMs <= 7 * 24 * h * 1.05 { return "week" }
+    if rangeMs <= 31 * 24 * h * 1.05 { return "month" }
+    return "year"
+}
+
+export func epochIso(secondsVal: Json) string {
+    if secondsVal.kind() != "number" { return "" }
+    s := secondsVal.asNum()
+    if !finite(s) || s <= 0 { return "" }
+    return isoFromMillis(s * 1000)
+}
+
+func buildSeries(rows: Json[], label: string, unit: string, pick: (r: Json) => Json) Json {
+    var points: Json[] = []
+    for r in rows {
+        v := pick(r)
+        if v.kind() == "number" && finite(v.asNum()) {
+            points.push(Json {
+                timestamp: r.num("time") * 1000,
+                value: v.asNum()
+            })
+        }
+    }
+    if points.length == 0 { return jsonValue(null) }
+    return Json { label, unit, points }
+}
+
+func pctVal(r: Json, numKey: string, denKey: string) Json {
+    a := r.get(numKey)
+    b := r.get(denKey)
+    if a.kind() == "number" && b.kind() == "number" && b.asNum() != 0 {
+        return jsonValue((a.asNum() / b.asNum()) * 100)
+    }
+    return jsonValue(null)
+}
+
+func pushIfPresent(list: Json[], item: Json) Json[] {
+    if item.present() { list.push(item) }
+    return list
+}
+
+export func rrdToSeries(kind: string, rows: Json[]) Json[] {
+    var out: Json[] = []
+    if kind == "storage" {
+        out = pushIfPresent(out, buildSeries(rows, "Used", "GiB", (r: Json) => r.get("used").kind() == "number" ? jsonValue(bytesToGib(r.num("used"))) : jsonValue(null)))
+        out = pushIfPresent(out, buildSeries(rows, "Total", "GiB", (r: Json) => r.get("total").kind() == "number" ? jsonValue(bytesToGib(r.num("total"))) : jsonValue(null)))
+        out = pushIfPresent(out, buildSeries(rows, "Usage", "%", (r: Json) => pctVal(r, "used", "total")))
+        return out
+    }
+    if kind == "node" {
+        out = pushIfPresent(out, buildSeries(rows, "CPU Utilization", "%", (r: Json) => r.get("cpu").kind() == "number" ? jsonValue(r.num("cpu") * 100) : jsonValue(null)))
+        out = pushIfPresent(out, buildSeries(rows, "IO Wait", "%", (r: Json) => r.get("iowait").kind() == "number" ? jsonValue(r.num("iowait") * 100) : jsonValue(null)))
+        out = pushIfPresent(out, buildSeries(rows, "Load Average", "", (r: Json) => r.get("loadavg")))
+        out = pushIfPresent(out, buildSeries(rows, "Memory Used", "%", (r: Json) => pctVal(r, "memused", "memtotal")))
+        out = pushIfPresent(out, buildSeries(rows, "Swap Used", "%", (r: Json) => pctVal(r, "swapused", "swaptotal")))
+        out = pushIfPresent(out, buildSeries(rows, "Root Disk Used", "%", (r: Json) => pctVal(r, "rootused", "roottotal")))
+        out = pushIfPresent(out, buildSeries(rows, "Network In", "bytes/s", (r: Json) => r.get("netin")))
+        out = pushIfPresent(out, buildSeries(rows, "Network Out", "bytes/s", (r: Json) => r.get("netout")))
+        out = pushIfPresent(out, buildSeries(rows, "CPU Pressure", "%", (r: Json) => r.get("pressurecpusome")))
+        out = pushIfPresent(out, buildSeries(rows, "IO Pressure", "%", (r: Json) => r.get("pressureiosome")))
+        out = pushIfPresent(out, buildSeries(rows, "Memory Pressure", "%", (r: Json) => r.get("pressurememorysome")))
+        return out
+    }
+    out = pushIfPresent(out, buildSeries(rows, "CPU Utilization", "%", (r: Json) => r.get("cpu").kind() == "number" ? jsonValue(r.num("cpu") * 100) : jsonValue(null)))
+    out = pushIfPresent(out, buildSeries(rows, "Memory Used", "%", (r: Json) => pctVal(r, "mem", "maxmem")))
+    out = pushIfPresent(out, buildSeries(rows, "Memory Used (bytes)", "bytes", (r: Json) => r.get("mem")))
+    out = pushIfPresent(out, buildSeries(rows, "Network In", "bytes/s", (r: Json) => r.get("netin")))
+    out = pushIfPresent(out, buildSeries(rows, "Network Out", "bytes/s", (r: Json) => r.get("netout")))
+    out = pushIfPresent(out, buildSeries(rows, "Disk Read", "bytes/s", (r: Json) => r.get("diskread")))
+    out = pushIfPresent(out, buildSeries(rows, "Disk Write", "bytes/s", (r: Json) => r.get("diskwrite")))
+    out = pushIfPresent(out, buildSeries(rows, "CPU Pressure", "%", (r: Json) => r.get("pressurecpusome")))
+    out = pushIfPresent(out, buildSeries(rows, "IO Pressure", "%", (r: Json) => r.get("pressureiosome")))
+    return out
+}

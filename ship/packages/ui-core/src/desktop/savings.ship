@@ -1,0 +1,105 @@
+import { Resource, Account } from "@infrawrench/ship-storage/schema/resources"
+import { inventoryDefinitions } from "@infrawrench/ship-plugins/catalog"
+import { sql, transact } from "std/sqlite"
+import { readJson } from "std/json"
+
+// Only keys approved by the catalog generator may leave SQLite. Never return
+// the original fields bag, nested objects, outputs or account credentials.
+export func readLocalSavings(path: string, topic: string) Json {
+    if topic != "orphans" && topic != "support" {
+        return Json { "error": "This scan is not available in the local workspace." }
+    }
+    column := topic == "orphans" ? "orphanFields" : "supportFields"
+    var plans: Json[] = []
+    var plugins: Json[] = []
+    for plugin in inventoryDefinitions().list() {
+        var kinds: Json[] = []
+        for kind in plugin.rows("resourceTypes") {
+            if !kind.get(column).present() { continue }
+            kinds.push(kind)
+            plans.push(Json { plugin: plugin.text("id"), kind: kind.text("id"), fields: kind.get(column) })
+        }
+        if kinds.length > 0 { plugins.push(plugin.set("resourceTypes",kinds)) }
+    }
+    // json_extract returns 1/0 for JSON booleans. Preserve true and false
+    // because the orphan rules compare their textual representations.
+    projection := Json { plans }.encode()
+    result := transact(path,"read",[
+        sql`SELECT r.id, r.plugin_id AS pluginId, r.resource_type_id AS resourceTypeId,
+                r.account_id AS accountId, r.display_name AS displayName, r.external_id AS externalId,
+                r.last_synced_at AS lastSyncedAt,
+                (SELECT json_group_object(k.value, json(CASE WHEN json_valid(r.fields_json) THEN
+                    CASE json_type(r.fields_json,'$.' || k.value)
+                        WHEN 'true' THEN 'true' WHEN 'false' THEN 'false'
+                        WHEN 'array' THEN '[]' WHEN 'object' THEN '{}'
+                        ELSE json_quote(json_extract(r.fields_json,'$.' || k.value)) END END))
+                 FROM json_each(p.value,'$.fields') AS k) AS fields
+            FROM json_each(${projection},'$.plans') AS p
+            JOIN ${Resource} AS r ON r.plugin_id = json_extract(p.value,'$.plugin')
+                AND r.resource_type_id = json_extract(p.value,'$.kind')
+            JOIN ${Account} AS a ON a.id = r.account_id AND a.plugin_id = r.plugin_id
+            WHERE a.deleted_at IS NULL AND r.deleted_at IS NULL`,
+        sql`SELECT id, display_name AS displayName, plugin_id AS pluginId FROM ${Account} WHERE deleted_at IS NULL`
+    ])
+    if result.text("error") != "" { return Json { "error": "Could not read the local inventory." } }
+    rows := result.get("results")
+    var resources: Json[] = []
+    for row in rows.at(0).rows("rows") {
+        resources.push(row.set("fields",readJson(row.text("fields"))))
+    }
+    return Json { plugins, accounts: rows.at(1).get("rows"), resources }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { contains } from "std/str"
+
+    [test]
+    func read_local_savings_restricts_both_scans_to_live_rows_and_declared_public_fields() {
+        folder := tempFolder("ship-savings-core-")
+        path := folder.path() + "/local.db"
+        available := Json {
+            state: "available",
+            "private": "omitted-private",
+            region: "omitted-private"
+        }.encode()
+        nested := Json { state: Json { key: "omitted-private" } }.encode()
+        reservedIp := Json { locked: false, dropletId: "", token: "omitted-private" }.encode()
+        cluster := Json { version: "1.25.1", region: "test", credentials: "omitted-private" }.encode()
+
+        created := transact(path, "create", [
+            sql`CREATE TABLE accounts(id, display_name, plugin_id, deleted_at, credentials)`,
+            sql`CREATE TABLE resources(id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json, last_synced_at, deleted_at, outputs_json)`,
+            sql`INSERT INTO accounts VALUES ('aws','Lab','aws',null,'omitted-private'), ('other','Unrelated','gcp',null,null), ('gone','Deleted','aws',1,null), ('do','DO','digitalocean',null,null)`,
+            sql`INSERT INTO resources VALUES ('disk', 'aws', 'ebs-volume', 'aws', 'disk', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('bad', 'aws', 'ebs-volume', 'aws', 'bad', null, '{', '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('nested', 'aws', 'ebs-volume', 'aws', 'nested', null, ${nested}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('retired', 'aws', 'ebs-volume', 'aws', 'retired', null, ${available}, '2026-12-01', 1, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('other', 'aws', 'ebs-volume', 'other', 'other', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('gone', 'aws', 'ebs-volume', 'gone', 'gone', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('missing', 'aws', 'ebs-volume', 'missing', 'missing', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('ip', 'digitalocean', 'reserved-ip', 'do', 'ip', null, ${reservedIp}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('cluster', 'aws', 'eks-cluster', 'aws', 'cluster', null, ${cluster}, '2026-12-01', null, 'omitted-private')`
+        ])
+        assertEq(created.text("error"), "")
+
+        orphans := readLocalSavings(path, "orphans")
+        assert(!contains(orphans.encode(), "omitted-private"))
+        assertEq(orphans.text("error"), "")
+        assertEq(orphans.rows("resources").length, 4)
+
+        support := readLocalSavings(path, "support")
+        assert(!contains(support.encode(), "omitted-private"))
+        assertEq(support.text("error"), "")
+        assertEq(support.rows("resources").length, 1)
+        assertEq(support.rows("resources")[0].text("id"), "cluster")
+        assertEq(support.rows("resources")[0].get("fields").text("version"), "1.25.1")
+        assertEq(support.rows("resources")[0].get("fields").text("region"), "test")
+
+        assert(readLocalSavings(path, "unsupported").text("error") != "")
+        assert(readLocalSavings(folder.path() + "/missing.db", "support").text("error") != "")
+        folder.close()
+    }
+}

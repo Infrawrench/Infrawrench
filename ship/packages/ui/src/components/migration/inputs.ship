@@ -1,0 +1,162 @@
+import { readJson, jsonValue } from "std/json"
+import { findMatches } from "std/regex"
+import { trim, substring, join } from "std/str"
+import { parseNumber } from "std/math"
+import { dateText } from "std/intl"
+import { utcMillis, now, isoMillis } from "std/time"
+import { textOr, invalid } from "../records"
+import { areaNames } from "../catalog/search"
+import { utcDate } from "../dates"
+
+export func editedInput(raw: string, edit: string) string {
+    saved := readJson(raw)
+    change := readJson(edit)
+    field := change.text("field")
+    value := change.text("value")
+    var overrides = saved.get("overrides")
+    input := Json {
+        name: saved.get("name"), source: saved.get("source"), targetPluginId: saved.get("targetPluginId"),
+        targetRegion: saved.get("targetRegion"), overrides
+    }
+    if field == "name" { return input.set("name",trim(value)).encode() }
+    if field == "targetRegion" { return input.set(field,value == "" ? jsonValue(null) : jsonValue(value)).encode() }
+    if field == "targetPluginId" {
+        return input.merge(Json { targetPluginId: value, targetRegion: null, overrides: Json {} }).encode()
+    }
+    if field != "sizeId" && field != "resourceTypeId" { return invalid("Invalid estimate edit.") }
+    id := change.text("resourceId")
+    if id == "" { return invalid("Choose a resource first.") }
+    var row = overrides.get(id).present() ? overrides.get(id) : Json {}
+    if field == "resourceTypeId" { row = row.dropKey("sizeId") }
+    row = value == "" ? row.dropKey(field) : row.set(field,value)
+    overrides = row.keys().length == 0 ? overrides.dropKey(id) : overrides.set(id,row)
+    return input.set("overrides",overrides).encode()
+}
+
+export func withArea(label: string, area: string) string {
+    name := areaNames().text(area)
+    return name == "" ? label : label + " (" + name + ")"
+}
+
+export func targetOptions(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    var providers: Json[] = []
+    for target in data.rows("providers") {
+        var regions: Json[] = []
+        for region in target.rows("regions") {
+            regions.push(region.set("display",withArea(region.text("label"),region.text("area"))))
+        }
+        providers.push(target.set("regions",regions))
+    }
+    return Json { providers, maxName: 120 }.encode()
+}
+
+export func estimateList(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    var estimates: Json[] = []
+    for item in data.list() {
+        spec := item.get("source")
+        service := item.get("sourceName")
+        source := spec.text("kind") == "service" ? (service.present() ? service.asText() : "Deleted service") : "" + spec.rows("resourceIds").length + " resources"
+        estimates.push(Json {
+            id: item.get("id"), name: item.get("name"), region: item.get("targetRegion"), provider: item.get("targetPluginId"),
+            source, updated: dateText(isoMillis(item.text("updatedAt")),"date","en-GB","")
+        })
+    }
+    return Json { estimates }.encode()
+}
+
+export func nextMonth(time: number) string {
+    day := utcDate(time)
+    year := parseNumber(substring(day,0,4))
+    month := parseNumber(substring(day,5,7))
+    return utcDate(utcMillis(year,month+1,1))
+}
+
+export func downloadOptions(saved: string) string {
+    name := textOr(readJson(saved).text("name"),"migration")
+    var parts: string[] = []
+    for item in findMatches("([a-zA-Z0-9_-]+)|[^a-zA-Z0-9_-]+","",name).list() {
+        parts.push(textOr(item.at(1).asText(),"-"))
+    }
+    return Json { startDate: nextMonth(now()), filename: join(parts,"") + ".tf" }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { includes } from "std/collections"
+
+    [test]
+    func migration_input_drops_response_metadata_and_scopes_choice_resets() {
+        estimate := Json {
+            id: "move",
+            name: "Checkout in London",
+            source: Json { kind: "service", serviceId: "payments" },
+            sourceName: "Checkout API",
+            targetPluginId: "gcp",
+            targetRegion: jsonValue(null),
+            overrides: Json {},
+            createdByUserId: "fixture",
+            createdAt: "2026-12-12T12:00:00Z",
+            updatedAt: "2026-12-14T15:00:00Z",
+        }
+        saved := estimate.merge(Json {
+            targetRegion: "london",
+            overrides: Json {
+                api: Json { sizeId: "x", resourceTypeId: "vm" },
+                worker: Json { sizeId: "y" },
+            },
+        })
+        savedRaw := saved.encode()
+
+        changedPlugin := readJson(editedInput(savedRaw, Json { field: "targetPluginId", value: "next" }.encode()))
+        assert(changedPlugin.equivalent(Json {
+            name: "Checkout in London",
+            source: Json { kind: "service", serviceId: "payments" },
+            targetPluginId: "next",
+            targetRegion: jsonValue(null),
+            overrides: Json {},
+        }))
+
+        clearedRegion := readJson(editedInput(savedRaw, Json { field: "targetRegion", value: "" }.encode()))
+        assert(clearedRegion.get("overrides").equivalent(saved.get("overrides")))
+
+        changedType := readJson(editedInput(
+            savedRaw,
+            Json { field: "resourceTypeId", value: "new", resourceId: "api" }.encode(),
+        ))
+        assert(changedType.get("overrides").equivalent(Json {
+            api: Json { resourceTypeId: "new" },
+            worker: Json { sizeId: "y" },
+        }))
+
+        clearedSize := readJson(editedInput(
+            savedRaw,
+            Json { field: "sizeId", value: "", resourceId: "worker" }.encode(),
+        ))
+        assert(clearedSize.get("overrides").equivalent(Json {
+            api: Json { sizeId: "x", resourceTypeId: "vm" },
+        }))
+
+        renamed := readJson(editedInput(savedRaw, Json { field: "name", value: " x " }.encode()))
+        assertEq(renamed.text("name"), "x")
+        assertEq(saved.get("overrides").get("api").text("sizeId"), "x")
+
+        untrusted := readJson(editedInput(
+            savedRaw,
+            Json { field: "sizeId", value: "x", resourceId: "__proto__" }.encode(),
+        ))
+        assert(includes(untrusted.get("overrides").keys(), "__proto__"))
+        assertEq(untrusted.get("overrides").get("__proto__").text("sizeId"), "x")
+    }
+
+    [test]
+    func next_month_is_utc_and_terraform_downloads_omit_path_components() {
+        assertEq(nextMonth(isoMillis("2026-12-31T23:30:00Z")), "2027-01-01")
+        parsed := readJson(downloadOptions(Json { name: "../Directory/file:name" }.encode()))
+        assertEq(parsed.text("filename"), "-Directory-file-name.tf")
+    }
+}

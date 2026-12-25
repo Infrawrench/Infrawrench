@@ -1,0 +1,50 @@
+import { filter } from "std/collections"
+import { openExternalUrl } from "std/app"
+import { split, startsWith, stripPrefix, trim } from "std/str"
+
+const PRIMARY = "px-4 py-2.5 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg"
+
+func headingOf(markdown: string) string {
+    for line in split(markdown, "\n") {
+        var rest = line
+        for i := 0; i < 6; i++ { rest = stripPrefix(rest, "#") }
+        if rest != line && startsWith(rest, " ") { return trim(rest) }
+    }
+    return "Message from Infrawrench"
+}
+
+// One announcement at a time, over the whole window. It is left by its own
+// buttons, so Escape is not read as "never show this again".
+export func CallToAction(queue: Json[], signedIn: bool, finish: (id: string) => void, signIn: () => void) {
+    // One asking to sign in no longer applies once somebody has.
+    waiting := filter(queue, (one: Json) => !(one.get("action").text("type") == "sign-in" && signedIn))
+    if waiting.length == 0 { return <div class="hidden" /> }
+    call := waiting[0]
+    action := call.get("action")
+    act := () => {
+        finish(call.text("id"))
+        if action.text("type") == "sign-in" { signIn() } else { _opened := openExternalUrl(action.text("url")) }
+    }
+    label := call.text("actionLabel") != "" ? call.text("actionLabel") : action.text("type") == "sign-in" ? "Sign in to Infrawrench Cloud" : "Learn more"
+    leave := call.text("dismissLabel") != "" ? call.text("dismissLabel") : "Not now"
+    return (
+        <div role="dialog" ariaModal ariaLabel={headingOf(call.text("markdown"))} class="absolute inset-0 z-50 bg-surface flex flex-col">
+            <div class="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-6 py-8">
+                <div class="w-full max-w-lg flex flex-col gap-7">
+                    <markdown key={call.text("id")} text={call.text("markdown")} />
+                    {call.text("layout") == "side-by-side" ? (
+                        <div class="flex gap-2">
+                            <button class="flex-1 justify-center px-4 py-2.5 text-sm font-medium rounded-lg border border-border-strong text-on-surface-secondary hover:bg-surface-overlay" onClick={() => { finish(call.text("id")) }}>{leave}</button>
+                            <button autoFocus class={"flex-1 justify-center " + PRIMARY} onClick={() => { act() }}>{label}</button>
+                        </div>
+                    ) : (
+                        <div class="flex flex-col gap-2">
+                            <button autoFocus class={"w-full justify-center " + PRIMARY} onClick={() => { act() }}>{label}</button>
+                            <button class="w-full justify-center px-4 py-2 rounded-lg text-xs text-on-surface-muted hover:text-on-surface-secondary hover:bg-surface-overlay" onClick={() => { finish(call.text("id")) }}>{leave}</button>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    )
+}

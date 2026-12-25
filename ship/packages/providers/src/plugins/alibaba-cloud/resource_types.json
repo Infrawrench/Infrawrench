@@ -1,0 +1,2312 @@
+[
+  {
+    "id": "account",
+    "description": "The Alibaba Cloud account the AccessKey belongs to: the identity in use, the regions being scanned, the account balance and month-to-date spend",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "identity",
+        "label": "Signed In As",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "identityType",
+        "label": "Identity Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "homeRegion",
+        "label": "Default Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions Scanned",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ecs-instance",
+    "description": "An Elastic Compute Service virtual machine",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "vswitchId",
+        "targetTypeId": "vswitch",
+        "matchTemplate": "{region}/{vswitchId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "securityGroupIds",
+        "targetTypeId": "security-group",
+        "matchTemplate": "{region}/{securityGroupIds}",
+        "label": "protected by"
+      }
+    ],
+    "iconKey": "instance",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["Running", "Starting"],
+      "stoppedValues": ["Stopped", "Stopping"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "Running"
+      },
+      "defaultUsername": "root",
+      "usernameFieldKey": "sshUsername"
+    },
+    "rightsizing": {
+      "sizeFieldKey": "instanceType",
+      "regionFieldKey": "region",
+      "createSizeFieldKey": "instanceType",
+      "cpuMetric": {
+        "seriesLabel": "CPU Utilization"
+      },
+      "memoryMetric": {
+        "seriesLabel": "Memory Utilization",
+        "interpretation": "percent"
+      },
+      "sizeFamilyPattern": "^(ecs\\.[a-z0-9-]+)\\.",
+      "resizeNote": "Pay-as-you-go instances must be stopped to change most instance types; ECS restarts nothing on its own, so start the instance again afterwards."
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      }
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "Stopped"
+        },
+        {
+          "fieldKey": "stoppedMode",
+          "when": "notEquals",
+          "value": "StopCharging"
+        }
+      ],
+      "reason": "Instance is stopped but still billed for compute (subscription, or stopped in KeepCharging mode), and its disks keep billing either way."
+    },
+    "displayName": "ECS Instance",
+    "pluralDisplayName": "ECS Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Changing it resizes the instance (ModifyInstanceSpec for pay-as-you-go, ModifyPrepayInstanceSpec for subscription). Most types need the instance stopped first."
+      },
+      {
+        "key": "instanceTypeFamily",
+        "label": "Type Family",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "memory-gb"
+      },
+      {
+        "key": "gpus",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "gpu-count"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["Pending", "Running", "Starting", "Stopping", "Stopped"]
+      },
+      {
+        "key": "stoppedMode",
+        "label": "Stopped Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "StopCharging releases vCPUs and memory while stopped (pay-as-you-go in a VPC); KeepCharging keeps billing compute"
+      },
+      {
+        "key": "osName",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageId",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vswitchId",
+        "label": "vSwitch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "securityGroupIds",
+        "label": "Security Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyPairName",
+        "label": "Key Pair",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargeType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "PostPaid is pay-as-you-go, PrePaid is subscription"
+      },
+      {
+        "key": "internetMaxBandwidthOut",
+        "label": "Public Bandwidth (Mbps)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiredTime",
+        "label": "Subscription Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshUsername",
+        "label": "SSH Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Instance ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "disk",
+    "description": "An ECS block storage disk (cloud disk or ESSD)",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceId",
+        "targetTypeId": "ecs-instance",
+        "matchTemplate": "{region}/{instanceId}",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "alibaba-cloud",
+        "resourceTypeId": "ecs-instance",
+        "matchField": "zoneId",
+        "verb": "Attach"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "Available"
+        }
+      ],
+      "reason": "Disk is not attached to any instance and keeps billing per GB"
+    },
+    "displayName": "Disk",
+    "pluralDisplayName": "Disks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "sizing": "disk-gb",
+        "showcase": true,
+        "description": "Disks can only grow. A disk attached to a running instance is resized online."
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "performanceLevel",
+        "label": "Performance Level",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskType",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["system", "data"],
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["In_use", "Available", "Attaching", "Detaching", "Creating", "ReIniting"]
+      },
+      {
+        "key": "instanceId",
+        "label": "Attached Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deleteWithInstance",
+        "label": "Delete With Instance",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "encrypted",
+        "label": "Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargeType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Disk ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snapshot",
+    "description": "A point-in-time snapshot of an ECS disk",
+    "dependsOn": [
+      {
+        "fieldKey": "sourceDiskId",
+        "targetTypeId": "disk",
+        "matchTemplate": "{region}/{sourceDiskId}",
+        "label": "of"
+      }
+    ],
+    "iconKey": "snapshot",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceTemplate": "{region}/{sourceDiskId}"
+    },
+    "displayName": "Snapshot",
+    "pluralDisplayName": "Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sourceDiskId",
+        "label": "Source Disk",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Source Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "progress",
+        "label": "Progress",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Days to keep the snapshot before Alibaba deletes it. Empty keeps it forever."
+      },
+      {
+        "key": "snapshotType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Snapshot ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc",
+    "description": "A Virtual Private Cloud",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "cidrBlock",
+        "label": "CIDR Block",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default VPC",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vswitchCount",
+        "label": "vSwitches",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "VPC ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vswitch",
+    "description": "A zonal subnet inside a VPC",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "vSwitch",
+    "pluralDisplayName": "vSwitchs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cidrBlock",
+        "label": "CIDR Block",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "availableIps",
+        "label": "Free IPs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "vSwitch ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "security-group",
+    "description": "A stateful firewall for ECS instances",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "postureChecks": [
+      {
+        "id": "alibaba-security-group-admin-ports-open",
+        "title": "SSH or RDP open to the internet",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "adminPortsOpen",
+            "when": "truthy"
+          }
+        ],
+        "reason": "An inbound accept rule lets 0.0.0.0/0 reach SSH (22) or RDP (3389) on every instance in this group."
+      }
+    ],
+    "displayName": "Security Group",
+    "pluralDisplayName": "Security Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ingressRules",
+        "label": "Ingress Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceCount",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "internetOpenPorts",
+        "label": "Ports Open to the Internet",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Ports an accept rule opens to 0.0.0.0/0 (all when a rule allows every port or protocol)"
+      },
+      {
+        "key": "adminPortsOpen",
+        "label": "SSH/RDP Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Security Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "eip",
+    "description": "An Elastic IP Address",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceId",
+        "targetTypeId": "ecs-instance",
+        "matchTemplate": "{region}/{instanceId}",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "alibaba-cloud",
+        "resourceTypeId": "ecs-instance",
+        "matchField": "region",
+        "verb": "Associate"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "Available"
+        }
+      ],
+      "reason": "Elastic IP is not associated with anything and keeps billing an idle-address fee"
+    },
+    "displayName": "Elastic IP",
+    "pluralDisplayName": "Elastic IPs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "bandwidthMbps",
+        "label": "Bandwidth (Mbps)",
+        "kind": "number",
+        "required": true,
+        "description": "Peak bandwidth"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "Available means allocated but not associated with anything"
+      },
+      {
+        "key": "instanceId",
+        "label": "Associated With",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Associated Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "internetChargeType",
+        "label": "Metering",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargeType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "id",
+        "label": "Allocation ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "slb",
+    "description": "A Server Load Balancer (CLB) instance",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "vswitchId",
+        "targetTypeId": "vswitch",
+        "matchTemplate": "{region}/{vswitchId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "activate",
+      "stopActionId": "deactivate",
+      "statusFieldKey": "status",
+      "runningValues": ["active"],
+      "stoppedValues": ["inactive"]
+    },
+    "displayName": "Classic Load Balancer",
+    "pluralDisplayName": "Classic Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "addressType",
+        "label": "Address Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["internet", "intranet"],
+        "editable": false
+      },
+      {
+        "key": "spec",
+        "label": "Specification",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive", "locked"],
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vswitchId",
+        "label": "vSwitch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bandwidthMbps",
+        "label": "Bandwidth (Mbps)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "internetChargeType",
+        "label": "Metering",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargeType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "masterZoneId",
+        "label": "Primary Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Load Balancer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alb",
+    "description": "An Application Load Balancer (ALB) instance",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Application Load Balancer",
+    "pluralDisplayName": "Application Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "dnsName",
+        "label": "DNS Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "addressType",
+        "label": "Address Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "edition",
+        "label": "Edition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "businessStatus",
+        "label": "Business Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "payType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dnsName",
+        "label": "DNS Name",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "id",
+        "label": "Load Balancer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rds-instance",
+    "description": "A managed MySQL, PostgreSQL, SQL Server or MariaDB instance",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["PostgreSQL"]
+        },
+        "createFields": {
+          "engine": "PostgreSQL|17.0"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["MySQL", "MariaDB"]
+        },
+        "createFields": {
+          "engine": "MySQL|8.0"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "vswitchId",
+        "targetTypeId": "vswitch",
+        "matchTemplate": "{region}/{vswitchId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      },
+      {
+        "seriesLabel": "Connection Utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Connections"
+      }
+    ],
+    "displayName": "ApsaraDB RDS Instance",
+    "pluralDisplayName": "ApsaraDB RDS Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "engineVersion",
+        "label": "Engine Version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "instanceClass",
+        "label": "Instance Class",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Changing it scales the instance; RDS switches over once the new spec is ready"
+      },
+      {
+        "key": "storageGb",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "storageType",
+        "label": "Storage Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "category",
+        "label": "Edition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "payType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vswitchId",
+        "label": "vSwitch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Subscription Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Instance ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "redis-instance",
+    "description": "An ApsaraDB for Redis / Tair (Redis OSS-compatible) instance",
+    "equivalence": "managed-redis",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "vswitchId",
+        "targetTypeId": "vswitch",
+        "matchTemplate": "{region}/{vswitchId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "cache",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Tair (Redis) Instance",
+    "pluralDisplayName": "Tair (Redis) Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceClass",
+        "label": "Instance Class",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Changing it scales the instance online (a brief switchover at the end)"
+      },
+      {
+        "key": "capacityMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "engineVersion",
+        "label": "Engine Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "architecture",
+        "label": "Architecture",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Engine",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "chargeType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vswitchId",
+        "label": "vSwitch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Instance ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "oss-bucket",
+    "description": "An Object Storage Service bucket",
+    "equivalence": "object-storage",
+    "iconKey": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "supportsStorageBrowser": true,
+    "postureChecks": [
+      {
+        "id": "alibaba-oss-bucket-public",
+        "title": "Bucket allows public access",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "acl",
+            "when": "notEquals",
+            "value": "private"
+          }
+        ],
+        "reason": "The bucket ACL lets anyone on the internet read objects (and, with public-read-write, write them)."
+      }
+    ],
+    "displayName": "OSS Bucket",
+    "pluralDisplayName": "OSS Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "storageClass",
+        "label": "Storage Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acl",
+        "label": "Access",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["private", "public-read", "public-read-write"],
+        "description": "Bucket ACL. public-read lets anyone read objects; public-read-write lets anyone write"
+      },
+      {
+        "key": "versioning",
+        "label": "Versioning",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Enabled", "Suspended", "Disabled"]
+      },
+      {
+        "key": "redundancyType",
+        "label": "Redundancy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectCount",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageGb",
+        "label": "Stored (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ack-cluster",
+    "description": "A Container Service for Kubernetes (ACK) cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsUpdate": true,
+    "credentialFormats": [
+      {
+        "id": "kubeconfig",
+        "label": "Kubeconfig",
+        "description": "A kubeconfig for kubectl, valid for three days",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-kubeconfig.yaml"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          }
+        ],
+        "tabLabel": "Kubernetes"
+      }
+    ],
+    "displayName": "ACK Cluster",
+    "pluralDisplayName": "ACK Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "clusterType",
+        "label": "Cluster Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterSpec",
+        "label": "Edition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kubernetesVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Pick a newer version to upgrade the control plane"
+      },
+      {
+        "key": "nextVersion",
+        "label": "Next Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deletionProtection",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Kubeconfig YAML for this cluster (a client certificate, no exec plugin)"
+      },
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Cluster ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ack-node-pool",
+    "description": "A pool of worker nodes in an ACK cluster",
+    "parentTypeId": "ack-cluster",
+    "equivalence": "kubernetes-node-pool",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "ack-cluster",
+        "matchTemplate": "{region}/{clusterId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsUpdate": true,
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "desiredSize",
+        "label": "Desired Nodes",
+        "kind": "number",
+        "required": true,
+        "sizing": "node-count",
+        "description": "Scale the pool by changing the desired node count"
+      },
+      {
+        "key": "totalNodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "healthyNodes",
+        "label": "Healthy Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceTypes",
+        "label": "Instance Types",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "autoScaling",
+        "label": "Auto Scaling",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Node Pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "fc-function",
+    "description": "A Function Compute 3.0 function",
+    "equivalence": "serverless-function",
+    "iconKey": "function",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Function",
+    "pluralDisplayName": "Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "handler",
+        "label": "Handler",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "memory-mb",
+        "description": "64 to 32768 MB, a multiple of 64"
+      },
+      {
+        "key": "cpu",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "sizing": "vcpus",
+        "description": "0.05 to 16 vCPUs; memory must be 1 to 4 times the vCPUs in GB"
+      },
+      {
+        "key": "timeoutSeconds",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "httpUrl",
+        "label": "HTTP URL",
+        "sensitive": false
+      },
+      {
+        "key": "arn",
+        "label": "Function ARN",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-domain",
+    "description": "A domain hosted on Alibaba Cloud DNS",
+    "equivalence": "dns-zone",
+    "iconKey": "dns",
+    "supportsCreate": true,
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "recordCountKey": "recordCount"
+    },
+    "displayName": "DNS Domain",
+    "pluralDisplayName": "DNS Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "edition",
+        "label": "Edition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "remark",
+        "label": "Remark",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Domain ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A record in an Alibaba Cloud DNS domain",
+    "parentTypeId": "dns-domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domain",
+        "targetTypeId": "dns-domain",
+        "label": "in domain"
+      }
+    ],
+    "dnsRole": {
+      "role": "record",
+      "zoneKey": "domain",
+      "priorityKey": "priority"
+    },
+    "iconKey": "dns-record",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Host",
+        "kind": "string",
+        "required": true,
+        "description": "Relative to the domain; @ is the apex"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"]
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Seconds (600 by default)"
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "MX only, 1 to 50"
+      },
+      {
+        "key": "line",
+        "label": "Line",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["ENABLE", "DISABLE"],
+        "editable": false
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ram-user",
+    "description": "A Resource Access Management user",
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastLoginAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "isAdmin"
+    },
+    "displayName": "RAM User",
+    "pluralDisplayName": "RAM Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "User Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comments",
+        "label": "Comments",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accessKeys",
+        "label": "Access Keys",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeKeyCount",
+        "label": "Active Keys",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isAdmin",
+        "label": "Administrator",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Has the AdministratorAccess system policy attached directly"
+      },
+      {
+        "key": "lastLoginAt",
+        "label": "Last Console Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

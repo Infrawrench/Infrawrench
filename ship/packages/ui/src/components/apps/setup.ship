@@ -1,0 +1,80 @@
+[cfg(target = "ts")]
+import { JsValue, call, construct, jsGlobal, jsObject, jsValue, sync } from "std/js"
+import { httpResponse } from "std/http"
+import { readJson } from "std/json"
+import { indexOf, len, split, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+
+func silent() string { return "The host stopped responding during the install." }
+
+// Installing takes minutes, so the server sends what the host prints line by
+// line: {line}, and at the end {outcome} or {error}.
+struct Progress {
+    print: (line: string) => void
+    outcome: Json
+    problem: string
+}
+
+func hear(progress: Progress, text: string) void {
+    if trim(text) == "" { return }
+    event := readJson(text)
+    if event.get("line").present() { progress.print(event.text("line")) }
+    if event.text("error") != "" && progress.problem == "" { progress.problem = event.text("error") }
+    if event.get("outcome").present() { progress.outcome = event.get("outcome") }
+}
+
+func ended(progress: Progress) Json {
+    if progress.problem != "" { return Json { "error": progress.problem } }
+    return progress.outcome.present() ? progress.outcome : Json { "error": silent() }
+}
+
+func refused(status: number, body: string) Json {
+    said := readJson(body).text("error")
+    return Json { "error": said == "" ? "Install failed (" + status + ")" : said }
+}
+
+func address(org: string) string { return cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/apps/setup" }
+
+// Gives {preflight, log, failed} or {error}.
+export func installOn(org: string, token: string, target: Json, needs: string[], print: (line: string) => void) Json {
+    return send(org, token, target.merge(Json { requirements: needs }), Progress { print, outcome: Json {}.get("outcome"), problem: "" })
+}
+
+func whole(org: string, token: string, body: Json, progress: Progress) Json {
+    answer := readJson(httpResponse("POST", address(org), token, body.encode(), "{}", 1800))
+    if answer.text("error") != "" { return Json { "error": answer.text("error") } }
+    status := answer.num("status")
+    if status < 200 || status >= 300 { return refused(status, answer.text("body")) }
+    for line in split(answer.text("body"), "\n") { hear(progress, line) }
+    return ended(progress)
+}
+
+[cfg(not(target = "ts"))]
+func send(org: string, token: string, body: Json, progress: Progress) Json { return whole(org, token, body, progress) }
+
+[cfg(target = "ts")]
+func send(org: string, token: string, body: Json, progress: Progress) Json {
+    if !jsGlobal("document").present() { return whole(org, token, body, progress) }
+    fetch := jsGlobal("fetch")
+    options := jsObject(["method", "credentials", "headers", "body"], [jsValue("POST"), jsValue("same-origin"), jsValue(Json { "Content-Type": "application/json" }), jsValue(body.encode())])
+    response := call(fetch(address(org), options))
+    if response.failed() { return Json { "error": silent() } }
+    if !response.flag("ok") { return refused(response.num("status"), call(response.text()).asText()) }
+    reader := sync(response.get("body").getReader())
+    decoder := construct(jsGlobal("TextDecoder")())
+    more := jsObject(["stream"], [jsValue(true)])
+    var rest = ""
+    for true {
+        part := call(reader.read())
+        if part.failed() || part.flag("done") { break }
+        rest = rest + sync(decoder.decode(part.get("value"), more)).asText()
+        for indexOf(rest, "\n") >= 0 {
+            at := indexOf(rest, "\n")
+            hear(progress, substring(rest, 0, at))
+            rest = substring(rest, at + 1, len(rest))
+        }
+    }
+    hear(progress, rest)
+    return ended(progress)
+}

@@ -1,0 +1,124 @@
+import { isoMillis } from "std/time"
+import { dateText } from "std/intl"
+import { filter } from "std/collections"
+import { len, replace, endsWith, stripSuffix, lastIndexOf, indexOf, substring, join } from "std/str"
+import { textOr, strings } from "../records"
+import { bytes } from "./runData"
+import { entry } from "./layout"
+
+// Completed stdout and stderr share one text block. Without a line break
+// stderr starts on the final line of stdout, in the error colour.
+export func finishedLog(stdout: string, stderr: string) Json[] {
+    output := replace(replace(stdout,"\r\n","\n"),"\r","\n")
+    errors := replace(replace(stderr,"\r\n","\n"),"\r","\n")
+    var blocks: Json[] = []
+    if output == "" || errors == "" || endsWith(output,"\n") {
+        if output != "" { blocks.push(Json { stream: "stdout", line: stripSuffix(output,"\n") }) }
+        if errors != "" { blocks.push(Json { stream: "stderr", line: stripSuffix(errors,"\n") }) }
+        return blocks
+    }
+    last := lastIndexOf(output,"\n") + 1
+    next := indexOf(errors,"\n")
+    if last > 0 { blocks.push(Json { stream: "stdout", line: substring(output,0,last - 1) }) }
+    suffix := next < 0 ? errors : substring(errors,0,next)
+    blocks.push(Json { stream: "stdout", line: substring(output,last,len(output)), errorSuffix: suffix })
+    if next >= 0 && next + 1 < len(errors) { blocks.push(Json { stream: "stderr", line: stripSuffix(substring(errors,next + 1,len(errors)),"\n") }) }
+    return blocks
+}
+
+func liveLog(parts: Json[]) Json[] {
+    var blocks: Json[] = []
+    var stream = ""
+    var lines: string[] = []
+    var length = 0
+    for part in parts {
+        if lines.length > 0 && (part.text("stream") != stream || length >= 16384) {
+            blocks.push(Json { stream, line: join(lines,"\n") })
+            lines = []
+            length = 0
+        }
+        stream = part.text("stream")
+        if lines.length > 0 { length = length + 1 }
+        length = length + len(part.text("line"))
+        lines.push(part.text("line"))
+    }
+    if lines.length > 0 { blocks.push(Json { stream, line: join(lines,"\n") }) }
+    return blocks
+}
+
+func lent(access: Json) Json[] {
+    labels := Json { connections: "Connections", sshKeys: "SSH keys", resources: "Resources", envFrom: "Environment from" }
+    var rows: Json[] = []
+    for key in ["connections","sshKeys","resources","envFrom"] {
+        items := strings(access.rows(key))
+        if items.length > 0 { rows.push(Json { label: labels.text(key), names: join(items,", ") }) }
+    }
+    return rows
+}
+
+func machine(cloud: Json, report: Json) Json {
+    states := Json { claiming: "Claiming", starting: "Starting machine", running: "Running on its machine", tearing_down: "Tearing down", done: "Torn down" }
+    account := textOr(cloud.text("accountName"),textOr(report.text("provider"),cloud.text("pluginId")))
+    parts := [account,textOr(cloud.text("kind"),report.text("kind")),textOr(cloud.text("machine"),report.text("machine")),textOr(cloud.text("region"),report.text("region"))]
+    return Json {
+        label: join(filter(parts,(part: string) => part != "")," · "),
+        state: cloud.keys().length > 0 ? states.text(cloud.text("state")) : "",
+        executor: cloud.get("label").present() ? cloud.get("label") : report.get("executor"), reason: cloud.get("reason")
+    }
+}
+
+export func jobOutput(job: Json, report: Json, live: Json, machines: Json[], current: number, locale: string) Json {
+    var kept: Json[] = []
+    for file in report.rows("downloads") {
+        expires := isoMillis(file.text("expiresAt"))
+        kept.push(Json {
+            jobId: job.text("id"), jobName: job.text("name"), path: file.text("path"), masked: file.get("masked"),
+            size: bytes(file.num("size")), expired: expires <= current, when: dateText(expires,"date",locale,"")
+        })
+    }
+    lines := live.present() ? liveLog(live.rows("lines")) : finishedLog(report.text("stdout"),report.text("stderr"))
+    var row = entry(job,current).merge(Json { kept, lines, reason: report.get("reason"), lent: lent(report.get("access")) })
+    var cloud = Json {}
+    for item in machines {
+        if item.text("jobId") == job.text("id") {
+            if item.text("pipeline") == job.text("pipeline") {
+                cloud = item
+                break
+            }
+            if cloud.keys().length == 0 { cloud = item }
+        }
+    }
+    if cloud.keys().length > 0 || report.get("cloud").present() {
+        row = row.set("machine",machine(cloud,report.get("cloud")))
+    }
+    return row
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func completed_output_respects_own_line_endings_at_stderr_boundary() {
+        splitLines := finishedLog("first\r\n", "second\n")
+        assertEq(splitLines.length, 2)
+        assertEq(splitLines[0].text("stream"), "stdout")
+        assertEq(splitLines[0].text("line"), "first")
+        assert(!splitLines[0].get("errorSuffix").exists())
+        assertEq(splitLines[1].text("stream"), "stderr")
+        assertEq(splitLines[1].text("line"), "second")
+
+        joined := finishedLog("first\n\nprefix: ", "failed\nbody\n")
+        assertEq(joined.length, 3)
+        assertEq(joined[0].text("stream"), "stdout")
+        assertEq(joined[0].text("line"), "first\n")
+        assertEq(joined[1].text("stream"), "stdout")
+        assertEq(joined[1].text("line"), "prefix: ")
+        assertEq(joined[1].text("errorSuffix"), "failed")
+        assertEq(joined[2].text("stream"), "stderr")
+        assertEq(joined[2].text("line"), "body")
+
+        empty := finishedLog("", "")
+        assertEq(empty.length, 0)
+    }
+}

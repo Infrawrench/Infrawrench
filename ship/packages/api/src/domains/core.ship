@@ -1,0 +1,161 @@
+import { isoMillis } from "std/time"
+import { broken, refusal } from "../found"
+import { issueApiKey } from "../identity"
+import { createOrganization } from "../organizations"
+import { httpJson, httpText } from "std/http"
+import { sqlQuery } from "std/sql"
+import { uuid } from "std/crypto"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "../auth"
+
+// 1. Health & Discovery Domain
+export func healthAndDiscoveryDomain() Domain {
+    routes := [
+        Route {
+            method: "GET",
+            pattern: "/healthz",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => httpText(200, "ok", Json {})
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/health",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                plugins := installedPlugins()
+                return httpJson(200, Json { ok: true, status: "ok", plugins: plugins.keys().length }, Json {})
+            }
+        }
+    ]
+    return Domain { name: "health-and-discovery", routes }
+}
+
+// 3. Auth, Whoami & Profile Domain
+export func authAndProfileDomain() Domain {
+    routes := [
+        Route {
+            method: "GET",
+            pattern: "/api/v1/whoami",
+            auth: "bearer",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                p := ctx.principal
+                return httpJson(200, Json {
+                    userId: p.userId,
+                    organizationId: p.orgId != "" ? jsonValue(p.orgId) : jsonValue(null),
+                    principal: p.agentId != "" ? "agent" : (p.apiKeyId != "" ? "api_key" : "user")
+                }, Json {})
+            }
+        },
+    ]
+    return Domain { name: "auth-and-profile", routes }
+}
+
+// 4. Organizations & Team Domain
+export func orgsDomain() Domain {
+    routes := [
+        Route {
+            method: "GET",
+            pattern: "/api/orgs",
+            auth: "session",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                return match sqlQuery(
+                    ctx.db,
+                    "SELECT o.id, COALESCE(o.display_name, '') AS name, o.created_at, m.role FROM organizations o INNER JOIN organization_members m ON m.organization_id = o.id WHERE m.user_id = $1 ORDER BY o.created_at DESC",
+                    [jsonValue(ctx.principal.userId)]
+                ) {
+                    err(e) => refusal(broken("[orgs]", e.message)),
+                    ok(rows) => httpJson(200, Json { organizations: rows }, Json {}),
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/orgs",
+            auth: "session",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                asked := ctx.bodyJson.get("displayName")
+                displayName := asked.kind() == "string" ? trim(asked.asText()) : ""
+                if displayName == "" { return jsonError(400, "Organization name is required") }
+                id := uuid()
+                made := createOrganization(ctx.services, id, displayName, ctx.principal.userId)
+                if made.problem != "" || made.taken { return refusal(broken("[orgs]", made.taken ? "A new organization id was taken" : made.problem)) }
+                return httpJson(200, Json { id, displayName }, Json {})
+            }
+        },
+    ]
+    return Domain { name: "orgs-and-team", routes }
+}
+
+// 5. Accounts, Resources & API Keys Domain
+export func accountsAndResourcesDomain() Domain {
+    routes := [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/api-keys",
+            auth: "org",
+            permission: "apikeys:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                // Everyone sees their own keys. Seeing the others takes managing them.
+                all := hasPermission(ctx.principal, "apikeys:write")
+                var params: Json[] = [jsonValue(orgId)]
+                if !all { params.push(jsonValue(ctx.principal.userId)) }
+                sql := "SELECT id, name, prefix, scopes, last_used_at, expires_at, revoked_at, legacy_hash_sunset_at, created_at FROM api_keys WHERE organization_id = $1" + (all ? "" : " AND user_id = $2")
+                return match sqlQuery(ctx.db, sql, params) {
+                    err(e) => refusal(broken("[orgs]", e.message)),
+                    ok(rows) => {
+                        var keys: Json[] = []
+                        for row in rows {
+                            sunset := timeOrNull(row, "legacy_hash_sunset_at")
+                            keys.push(Json {
+                                id: row.text("id"),
+                                name: row.text("name"),
+                                prefix: row.text("prefix"),
+                                scopes: stringsOf(jsonColumn(row, "scopes")),
+                                lastUsedAt: timeOrNull(row, "last_used_at"),
+                                expiresAt: timeOrNull(row, "expires_at"),
+                                revokedAt: timeOrNull(row, "revoked_at"),
+                                legacyHashSunsetAt: sunset,
+                                createdAt: timeOrNull(row, "created_at"),
+                                needsRotation: sunset.present()
+                            })
+                        }
+                        return httpJson(200, jsonValue(keys), Json {})
+                    },
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/api-keys",
+            auth: "org",
+            permission: "apikeys:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := ctx.bodyJson.text("name")
+                if ctx.bodyJson.get("name").kind() != "string" || ctx.bodyJson.get("scopes").kind() != "array" {
+                    return jsonError(400, "Invalid API key")
+                }
+                // Scopes above the owner's role grant nothing: each use is held to both.
+                scopes := stringsOf(ctx.bodyJson.get("scopes"))
+                expiry := ctx.bodyJson.text("expiresAt")
+                expiresAt := expiry != "" ? isoMillis(expiry) / 1000 : 0
+                // A date that can't be read must not become a key that never expires.
+                if expiry != "" && !(expiresAt > 0) { return jsonError(400, "Invalid API key") }
+                issued := issueApiKey(ctx.services, orgId, ctx.principal.userId, name, scopes, expiresAt)
+                if issued.id == "" { return jsonError(500, "Failed to create API key") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "api_key.create", "api_key", issued.id, Json { name, scopes })
+                return httpJson(200, Json { id: issued.id, key: issued.token }, Json {})
+            }
+        }
+    ]
+    return Domain { name: "accounts-and-resources", routes }
+}

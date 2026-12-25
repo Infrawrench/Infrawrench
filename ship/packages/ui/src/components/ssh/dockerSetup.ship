@@ -1,0 +1,129 @@
+import { contains, substring, trim } from "std/str"
+
+// Puts Docker on a host and has it listen where only the host itself can
+// reach it. Every command runs on the host, through `run`.
+
+export struct Setup {
+    // {stdout, stderr, code}, or {error} when the host could not be asked.
+    run: async (command: string) => Json
+    root: bool
+    host: string
+    log: (line: string) => void
+    step: (name: string) => void
+}
+
+struct Ran {
+    ok: bool
+    said: string
+    problem: string
+}
+
+func on(setup: Setup, command: string) Ran {
+    call := setup.run
+    answer := call(command)
+    good := answer.text("error") == "" && answer.num("code") == 0
+    said := answer.text("stderr") == "" ? answer.text("stdout") : answer.text("stderr")
+    return Ran { ok: good, said: good ? answer.text("stdout") : said, problem: answer.text("error") }
+}
+
+func why(title: string, ran: Ran) string { return ran.problem != "" ? ran.problem : title + substring(trim(ran.said), 0, 500) }
+
+// Returns {version}, or {error}.
+export func setUpDocker(setup: Setup) Json {
+    root := (command: string) => (setup.root ? "" : "sudo ") + command
+    failed := (problem: string) => Json { "error": problem }
+    setup.step("checking")
+    setup.log("Connecting to " + setup.host + "...")
+    found := on(setup, "docker --version 2>/dev/null")
+    if found.problem != "" { return failed(found.problem) }
+    var version = trim(found.said)
+    if found.ok && contains(version, "Docker") { setup.log("Docker found: " + version) } else {
+        setup.log("Docker not found. Installing...")
+        setup.step("installing")
+        installed := on(setup, "curl -fsSL https://get.docker.com | " + root("sh") + " 2>&1")
+        if !installed.ok { return failed(why("Docker installation failed:\n", installed)) }
+        setup.log("Docker installed successfully.")
+        checked := on(setup, "docker --version")
+        if !checked.ok { return failed(why("Docker installed but not accessible: ", checked)) }
+        version = trim(checked.said)
+        setup.log("Verified: " + version)
+    }
+    setup.log("Ensuring Docker service is running...")
+    _started := on(setup, root("systemctl start docker 2>/dev/null") + " || " + root("service docker start 2>/dev/null"))
+    setup.step("configuring")
+    setup.log("Checking Docker TCP configuration...")
+    listening := on(setup, "curl -s --max-time 2 http://127.0.0.1:2375/version 2>/dev/null")
+    if listening.ok && contains(listening.said, "ApiVersion") {
+        setup.log("Docker already listening on TCP 127.0.0.1:2375.")
+        return Json { version }
+    }
+    setup.log("Configuring Docker to listen on TCP 127.0.0.1:2375...")
+    folder := "/etc/systemd/system/docker.service.d"
+    configured := on(setup, root("mkdir -p " + folder) +
+        " && printf '[Service]\\nExecStart=\\nExecStart=/usr/bin/dockerd -H fd:// -H tcp://127.0.0.1:2375\\n' | " + root("tee " + folder + "/tcp.conf > /dev/null") +
+        " && " + root("systemctl daemon-reload") + " && " + root("systemctl restart docker"))
+    if !configured.ok { return failed(why("Failed to configure Docker TCP:\n", configured)) }
+    setup.log("Docker TCP listener configured on 127.0.0.1:2375.")
+    _waited := on(setup, "sleep 2")
+    answered := on(setup, "curl -s --max-time 5 http://127.0.0.1:2375/version")
+    if !answered.ok || !contains(answered.said, "ApiVersion") { return failed(answered.problem != "" ? answered.problem : "Docker TCP listener not responding after configuration") }
+    setup.log("TCP listener verified.")
+    return Json { version }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { startsWith } from "std/str"
+
+    func done(text: string) Json { return Json { stdout: text, stderr: "", code: 0 } }
+
+    [test]
+    func a_host_with_docker_listening_is_left_as_it_is() {
+        ran: string[] = []
+        result := setUpDocker(Setup {
+            root: true, host: "h", log: (_line: string) => {}, step: (_name: string) => {},
+            run: (command: string) => {
+                ran.push(command)
+                return done(contains(command, "curl") ? "{\"ApiVersion\":\"1.47\"}" : "Docker version 27.0")
+            }
+        })
+        assertEq(result.text("version"), "Docker version 27.0")
+        for command in ran { assert(!contains(command, "get.docker.com") && !contains(command, "tcp.conf") && !contains(command, "sudo")) }
+    }
+
+    [test]
+    func a_missing_docker_is_installed_and_told_to_listen() {
+        ran: string[] = []
+        steps: string[] = []
+        var there = false
+        var open = false
+        result := setUpDocker(Setup {
+            root: false, host: "h", log: (_line: string) => {}, step: (name: string) => { steps.push(name) },
+            run: (command: string) => {
+                ran.push(command)
+                if contains(command, "get.docker.com") { there = true }
+                if contains(command, "tcp.conf") { open = true }
+                if startsWith(command, "docker --version") { return there ? done("Docker version 28.1\n") : Json { stdout: "", stderr: "", code: 127 } }
+                if contains(command, "2375/version") { return open ? done("{\"ApiVersion\":\"1.47\"}") : Json { stdout: "", stderr: "", code: 7 } }
+                return done("")
+            }
+        })
+        assertEq(result.encode(), "{\"version\":\"Docker version 28.1\"}")
+        assertEq(steps, ["checking", "installing", "configuring"])
+        var piped = false
+        for command in ran { if contains(command, "| sudo sh") { piped = true } }
+        assert(piped)
+    }
+
+    [test]
+    func what_the_installer_said_is_shown() {
+        result := setUpDocker(Setup {
+            root: true, host: "h", log: (_line: string) => {}, step: (_name: string) => {},
+            run: (command: string) => Json { stdout: "no space left", stderr: "", code: 1 }
+        })
+        assertEq(result.text("error"), "Docker installation failed:\nno space left")
+        lost := setUpDocker(Setup { root: true, host: "h", log: (_line: string) => {}, step: (_name: string) => {}, run: (_command: string) => Json { "error": "Host key was not trusted" } })
+        assertEq(lost.text("error"), "Host key was not trusted")
+    }
+}

@@ -1,0 +1,99 @@
+import { dict, includes } from "std/collections"
+import { readJson } from "std/json"
+import { indexOf, len, split, startsWith, substring, toLower, trim } from "std/str"
+
+// Tags as providers report them: a map, a list of pairs, or text.
+
+func tagText(value: Json) string {
+    if value.kind() == "string" { return value.asText() }
+    if value.kind() == "number" { return "" + value.asNum() }
+    if value.kind() == "boolean" { return value.asBool() ? "true" : "false" }
+    return ""
+}
+
+func plain(value: Json) bool { return includes(["string", "number", "boolean"], value.kind()) }
+
+func firstOf(item: Json, names: string[]) Json {
+    for name in names {
+        if item.get(name).present() { return item.get(name) }
+    }
+    return item.get(names[0])
+}
+
+// `a=b` or `a:b`, split at whichever comes first. A bare word has no value.
+func addEntry(entry: string, out: Dict<string>) {
+    text := trim(entry)
+    if text == "" { return }
+    equals := indexOf(text, "=")
+    colon := indexOf(text, ":")
+    var at = equals
+    if at < 0 || (colon >= 0 && colon < at) { at = colon }
+    if at < 0 {
+        out.put(text, "")
+        return
+    }
+    key := trim(substring(text, 0, at))
+    if key != "" { out.put(key, trim(substring(text, at + 1, len(text)))) }
+}
+
+func addTags(value: Json, out: Dict<string>) {
+    if value.kind() == "array" {
+        for item in value.list() {
+            if item.kind() == "string" {
+                addEntry(item.asText(), out)
+            } else if item.kind() == "object" {
+                key := tagText(firstOf(item, ["key", "Key", "name"]))
+                if key != "" { out.put(key, tagText(firstOf(item, ["value", "Value"]))) }
+            }
+        }
+    } else if value.kind() == "object" {
+        for key in value.keys() {
+            if plain(value.get(key)) { out.put(key, tagText(value.get(key))) }
+        }
+    } else if value.kind() == "string" {
+        text := trim(value.asText())
+        if startsWith(text, "{") || startsWith(text, "[") {
+            parsed := readJson(text)
+            if parsed.kind() != "string" { addTags(parsed, out) }
+            return
+        }
+        for entry in split(text, ",") { addEntry(entry, out) }
+    }
+}
+
+// Every tag in a resource's fields, from any field called tags or labels.
+export func tagsOf(record: Json) Dict<string> {
+    out := dict<string>()
+    if record.kind() != "object" { return out }
+    for field in record.keys() {
+        if includes(["tags", "labels"], toLower(field)) { addTags(record.get(field), out) }
+    }
+    return out
+}
+
+// Whether a resource can have tags at all, even if it has none.
+export func carriesTags(record: Json) bool {
+    for field in record.keys() { if includes(["tags", "labels"], toLower(field)) { return true } }
+    return false
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func every_shape_of_tags_is_read() {
+        found := tagsOf(Json {
+            Tags: [Json { Key: "env", Value: "prod" }, "url=https://a.test", "note:a=b", "bare"],
+            labels: Json { tier: 2, spot: true, nested: Json {} },
+            name: "not a tag"
+        })
+        assertEq(found.getOr("env", "?"), "prod")
+        assertEq(found.getOr("url", "?"), "https://a.test")
+        assertEq(found.getOr("note", "?"), "a=b")
+        assertEq(found.getOr("bare", "?"), "")
+        assertEq(found.getOr("tier", "?"), "2")
+        assertEq(found.getOr("spot", "?"), "true")
+        assertEq(found.keys().length, 6)
+        assertEq(tagsOf(Json { tags: "a=1, b" }).keys().length, 2)
+    }
+}

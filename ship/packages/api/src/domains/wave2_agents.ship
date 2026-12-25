@@ -1,0 +1,9 @@
+import { Domain } from "../types"
+import { agentIdentityRoutes } from "../agents"
+import { agentSessionRoutes } from "../agent_sessions"
+
+export func wave2_agentsDomain() Domain {
+    routes := agentSessionRoutes()
+    for one in agentIdentityRoutes() { routes.push(one) }
+    return Domain { name: "wave2_agents", routes }
+}

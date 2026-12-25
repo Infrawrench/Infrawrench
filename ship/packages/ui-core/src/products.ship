@@ -1,0 +1,254 @@
+import { jsonSubArray } from "std/json"
+import { containsText, trim } from "std/str"
+import { ProductInfo, ToolInfo } from "./models"
+
+export func isProductDisabled(disabled: string[], productId: string) bool {
+    if productId == "infrastructure" { return false }
+    for id in disabled {
+        if id == productId { return true }
+    }
+    return false
+}
+
+export func visibleProducts(disabled: string[]) ProductInfo[] {
+    var out: ProductInfo[] = []
+    for product in allProducts() {
+        if !isProductDisabled(disabled, product.id) { out.push(product) }
+    }
+    return out
+}
+
+export func configurableProducts() ProductInfo[] {
+    var out: ProductInfo[] = []
+    for product in allProducts() {
+        if product.id != "infrastructure" { out.push(product) }
+    }
+    return out
+}
+
+export func parseDisabledProducts(raw: string) string[] {
+    var out: string[] = []
+    ids := jsonSubArray(raw, "disabled")
+    for product in configurableProducts() {
+        for item in ids {
+            if item == "\"" + product.id + "\"" && !isProductDisabled(out, product.id) {
+                out.push(product.id)
+            }
+        }
+    }
+    return out
+}
+
+export func allProducts() ProductInfo[] {
+    return [
+        ProductInfo { id: "infrastructure", name: "Infrastructure", tagline: "Accounts, resources and how they connect.", tintClass: "text-series-1", seriesIndex: 1 },
+        ProductInfo { id: "costs", name: "Costs", tagline: "Spend, budgets, reports and invoices.", tintClass: "text-series-2", seriesIndex: 2 },
+        ProductInfo { id: "observability", name: "Observability", tagline: "Logs, alerts, probes and SLOs.", tintClass: "text-series-3", seriesIndex: 3 },
+        ProductInfo { id: "incidents", name: "Incident response", tagline: "Incidents, status pages, runbooks and the calendar.", tintClass: "text-series-4", seriesIndex: 4 },
+        ProductInfo { id: "security", name: "Security", tagline: "Posture, vulnerabilities, compliance and access.", tintClass: "text-series-5", seriesIndex: 5 },
+        ProductInfo { id: "delivery", name: "Delivery", tagline: "CI, environments and delivery metrics.", tintClass: "text-series-6", seriesIndex: 6 },
+        ProductInfo { id: "automation", name: "Automation", tagline: "Agents and workflows.", tintClass: "text-series-7", seriesIndex: 7 },
+    ]
+}
+
+export func findProduct(productId: string) ProductInfo {
+    for p in allProducts() {
+        if p.id == productId {
+            return p
+        }
+    }
+    return allProducts()[0]
+}
+
+export func showsInfrastructureSidebar(kind: string, targetId: string) bool {
+    if kind == "account" || kind == "resource" {
+        return true
+    }
+    if kind == "product" && targetId == "infrastructure" {
+        return true
+    }
+    if kind == "tool" && targetId == "infrastructure" {
+        return true
+    }
+    return false
+}
+
+export func allToolsForProduct(productId: string) ToolInfo[] {
+    if productId == "infrastructure" {
+        return [
+            ToolInfo { key: "graph", productId: "infrastructure", label: "Graph", description: "How your resources are wired together, and what depends on what.", cloudOnly: false },
+            ToolInfo { key: "services", productId: "infrastructure", label: "Services", description: "Resources grouped into the services you run, graded against your own bar.", cloudOnly: true },
+            ToolInfo { key: "changes", productId: "infrastructure", label: "Changes", description: "Every resource that appeared, changed or disappeared.", cloudOnly: true },
+            ToolInfo { key: "iac", productId: "infrastructure", label: "IaC", description: "What Terraform manages, what drifted and what it does not know about.", cloudOnly: true },
+            ToolInfo { key: "resource-reports", productId: "infrastructure", label: "Resource reports", description: "Saved tables of resources with the columns you choose.", cloudOnly: true },
+            ToolInfo { key: "dns", productId: "infrastructure", label: "Domains", description: "Every DNS zone and record, with takeover risks flagged.", cloudOnly: false },
+            ToolInfo { key: "quotas", productId: "infrastructure", label: "Quotas", description: "How close each account is to its provider limits.", cloudOnly: true },
+            ToolInfo { key: "ssh-fanout", productId: "infrastructure", label: "Fan-out", description: "One command across many hosts, with the odd one out diffed.", cloudOnly: false },
+        ]
+    }
+    if productId == "costs" {
+        return [
+            ToolInfo { key: "costs", productId: "costs", label: "Costs", description: "Graphs, budgets and savings for your cloud spend.", cloudOnly: true },
+            ToolInfo { key: "cost-reports", productId: "costs", label: "Reports", description: "Cost graphs saved by name.", cloudOnly: true },
+            ToolInfo { key: "cost-canvases", productId: "costs", label: "Canvases", description: "Cost reports the assistant builds from a description.", cloudOnly: true },
+            ToolInfo { key: "k8s-efficiency", productId: "costs", label: "Kubernetes efficiency", description: "How much of your clusters' cost bought capacity you used.", cloudOnly: true },
+            ToolInfo { key: "invoices", productId: "costs", label: "Invoices", description: "Invoices for the cloud spend you bill on to customers.", cloudOnly: true },
+            ToolInfo { key: "price-catalog", productId: "costs", label: "Price catalog", description: "Instance types and list prices compared across providers.", cloudOnly: true },
+            ToolInfo { key: "migration-estimates", productId: "costs", label: "Migration estimates", description: "What your services would cost on another provider.", cloudOnly: true },
+        ]
+    }
+    if productId == "observability" {
+        return [
+            ToolInfo { key: "logs", productId: "observability", label: "Logs", description: "Logs from several resources in one searchable pane.", cloudOnly: false },
+            ToolInfo { key: "metric-alerts", productId: "observability", label: "Alerts", description: "Threshold rules on the metrics we collect.", cloudOnly: true },
+            ToolInfo { key: "probes", productId: "observability", label: "Probes", description: "Uptime and latency checks from outside your infrastructure.", cloudOnly: true },
+            ToolInfo { key: "heartbeats", productId: "observability", label: "Heartbeats", description: "Alerts when a scheduled job stops checking in.", cloudOnly: true },
+            ToolInfo { key: "slos", productId: "observability", label: "SLOs", description: "Objectives, error budgets and burn-rate alerts.", cloudOnly: true },
+            ToolInfo { key: "query-monitors", productId: "observability", label: "Query monitors", description: "Scheduled SQL queries with a threshold and an alert.", cloudOnly: false },
+            ToolInfo { key: "wallboard", productId: "observability", label: "Wallboard", description: "Everything that is wrong right now, readable from across the room.", cloudOnly: false },
+        ]
+    }
+    if productId == "incidents" {
+        return [
+            ToolInfo { key: "incidents", productId: "incidents", label: "Incidents", description: "Declare an incident, follow its timeline and write the postmortem.", cloudOnly: true },
+            ToolInfo { key: "status-pages", productId: "incidents", label: "Status pages", description: "Public pages that show the state of your probes.", cloudOnly: true },
+            ToolInfo { key: "runbooks", productId: "incidents", label: "Runbooks", description: "Checklists you run step by step.", cloudOnly: false },
+            ToolInfo { key: "calendar", productId: "incidents", label: "Calendar", description: "Freezes, expiries, scheduled runs and incidents on one calendar.", cloudOnly: false },
+        ]
+    }
+    if productId == "security" {
+        return [
+            ToolInfo { key: "posture", productId: "security", label: "Posture", description: "Security checks across your accounts, ranked by severity.", cloudOnly: false },
+            ToolInfo { key: "crypto", productId: "security", label: "Quantum readiness", description: "Where RSA and elliptic-curve cryptography is used, most urgent first.", cloudOnly: false },
+            ToolInfo { key: "vulnerabilities", productId: "security", label: "Vulnerabilities", description: "Known vulnerabilities, next to what is running them.", cloudOnly: false },
+            ToolInfo { key: "compliance", productId: "security", label: "Compliance", description: "Controls, the evidence for them and the gaps.", cloudOnly: false },
+            ToolInfo { key: "access-review", productId: "security", label: "Access review", description: "Who has access to what, with stale and unowned access flagged.", cloudOnly: true },
+            ToolInfo { key: "jit-access", productId: "security", label: "Just-in-time access", description: "Roles granted for a set time, with an approver.", cloudOnly: true },
+            ToolInfo { key: "offboarding", productId: "security", label: "Offboarding", description: "Everything tied to someone who is leaving, with a way to revoke each.", cloudOnly: true },
+            ToolInfo { key: "expiring", productId: "security", label: "Expiring", description: "Certificates, domains, tokens and passwords that are running out.", cloudOnly: false },
+            ToolInfo { key: "backups", productId: "security", label: "Backups", description: "What is recoverable, and how old the newest backup is.", cloudOnly: false },
+        ]
+    }
+    if productId == "delivery" {
+        return [
+            ToolInfo { key: "ci", productId: "delivery", label: "CI", description: "Pipelines on every push and pull request.", cloudOnly: true },
+            ToolInfo { key: "git", productId: "delivery", label: "Git", description: "Hosted Git repositories, mirror remotes and CI hooks.", cloudOnly: true },
+            ToolInfo { key: "delivery", productId: "delivery", label: "Delivery", description: "How often, how fast and how safely you ship.", cloudOnly: true },
+            ToolInfo { key: "environments", productId: "delivery", label: "Environments", description: "Short-lived copies of an environment, made from a template.", cloudOnly: true },
+            ToolInfo { key: "env-files", productId: "delivery", label: "Environment files", description: "Each project's environment variables, committed as references.", cloudOnly: true },
+            ToolInfo { key: "environment-diff", productId: "delivery", label: "Env diff", description: "Two accounts compared side by side.", cloudOnly: false },
+        ]
+    }
+    return [
+        ToolInfo { key: "agents", productId: "automation", label: "Agents", description: "Coding agents running on cloud machines.", cloudOnly: false },
+        ToolInfo { key: "workflows", productId: "automation", label: "Workflows", description: "Scripts that act across all your accounts.", cloudOnly: false },
+    ]
+}
+
+export func toolsForProductMode(productId: string, hasCloudOrg: bool, showGit: bool) ToolInfo[] {
+    var out: ToolInfo[] = []
+    for t in allToolsForProduct(productId) {
+        if (hasCloudOrg || !t.cloudOnly) && (t.key != "git" || showGit) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+export func productSummaryForMode(productId: string, hasCloudOrg: bool, showGit: bool) string {
+    tools := toolsForProductMode(productId, hasCloudOrg, showGit)
+    if tools.length == 0 {
+        return "Needs a cloud organization"
+    }
+    var out = ""
+    var first = true
+    for t in tools {
+        if !first {
+            out = out + " · "
+        }
+        out = "" + out + t.label
+        first = false
+    }
+    return out
+}
+
+export func filterProductsForQuery(query: string, hasCloudOrg: bool, showGit: bool, disabled: string[]) ProductInfo[] {
+    q := trim(query)
+    var out: ProductInfo[] = []
+    for p in visibleProducts(disabled) {
+        if q == "" {
+            out.push(p)
+        } else {
+            var matched = containsText(p.name, q)
+            for t in toolsForProductMode(p.id, hasCloudOrg, showGit) {
+                if containsText(t.label, q) {
+                    matched = true
+                }
+            }
+            if matched {
+                out.push(p)
+            }
+        }
+    }
+    return out
+}
+
+export func filterMatchingTools(query: string, hasCloudOrg: bool, showGit: bool, disabled: string[]) ToolInfo[] {
+    q := trim(query)
+    if q == "" {
+        return []
+    }
+    var out: ToolInfo[] = []
+    for p in visibleProducts(disabled) {
+        for t in toolsForProductMode(p.id, hasCloudOrg, showGit) {
+            if containsText(t.label, q) {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+export func findTool(productId: string, toolKey: string) ToolInfo {
+    for t in allToolsForProduct(productId) {
+        if t.key == toolKey {
+            return t
+        }
+    }
+    return allToolsForProduct(productId)[0]
+}
+
+export func isCloudOnlyView(toolKey: string) bool {
+    return toolKey == "vulnerabilities" ||
+        toolKey == "compliance" ||
+        toolKey == "backups" ||
+        toolKey == "wallboard" ||
+        toolKey == "calendar" ||
+        toolKey == "runbooks" ||
+        toolKey == "query-monitors" ||
+        toolKey == "costs" ||
+        toolKey == "cost-reports" ||
+        toolKey == "cost-canvases" ||
+        toolKey == "k8s-efficiency" ||
+        toolKey == "invoices" ||
+        toolKey == "price-catalog" ||
+        toolKey == "migration-estimates" ||
+        toolKey == "metric-alerts" ||
+        toolKey == "probes" ||
+        toolKey == "heartbeats" ||
+        toolKey == "slos" ||
+        toolKey == "incidents" ||
+        toolKey == "status-pages" ||
+        toolKey == "services" ||
+        toolKey == "changes" ||
+        toolKey == "iac" ||
+        toolKey == "resource-reports" ||
+        toolKey == "quotas" ||
+        toolKey == "access-review" ||
+        toolKey == "jit-access" ||
+        toolKey == "offboarding" ||
+        toolKey == "ci" ||
+        toolKey == "delivery" ||
+        toolKey == "environments" ||
+        toolKey == "env-files"
+}

@@ -1,0 +1,379 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { toLower, len, substring, contains } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { listAll } from "./api"
+
+export func noneSentinel() string {
+    return "none"
+}
+
+export func regions() Json[] {
+    return [
+        Json { id: "ny2", label: "NY2", location: "New York, USA" },
+        Json { id: "ca1", label: "CA1", location: "Santa Clara, USA" },
+        Json { id: "ams1", label: "AMS1", location: "Amsterdam, Netherlands" }
+    ]
+}
+
+export func diskSizes() number[] {
+    return [50, 100, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000]
+}
+
+func isDigit(ch: string) bool {
+    return len(ch) == 1 && contains("0123456789", ch)
+}
+
+func tokenizeNatural(s: string) string[] {
+    var tokens: string[] = []
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        digitMode := isDigit(ch)
+        var j = i + 1
+        for j < n && isDigit(substring(s, j, j + 1)) == digitMode {
+            j = j + 1
+        }
+        tokens.push(substring(s, i, j))
+        i = j
+    }
+    return tokens
+}
+
+func compareNatural(a: string, b: string) number {
+    ta := tokenizeNatural(toLower(a))
+    tb := tokenizeNatural(toLower(b))
+    var i = 0
+    for i < ta.length && i < tb.length {
+        pa := ta[i]
+        pb := tb[i]
+        if pa != pb {
+            if isDigit(substring(pa, 0, 1)) && isDigit(substring(pb, 0, 1)) {
+                na := parseNumber(pa)
+                nb := parseNumber(pb)
+                if na != nb { return na < nb ? -1 : 1 }
+            }
+            cmp := compareText(pa, pb)
+            if cmp != 0 { return cmp }
+        }
+        i = i + 1
+    }
+    if ta.length != tb.length { return ta.length < tb.length ? -1 : 1 }
+    return compareText(a, b)
+}
+
+export func imageOption(t: Json, custom: bool) Json {
+    id := t.text("id")
+    name := t.text("name")
+    osLabel := t.text("operatingSystemLabel")
+    rawFamily := toLower(osLabel != "" ? osLabel : name)
+    familyMatches := findMatches("[^\\s]+", "", rawFamily).list()
+    family := familyMatches.length > 0 && familyMatches[0].list().length > 0 ? familyMatches[0].list()[0].asText() : ""
+    category := custom ? "My Templates" : (t.text("agentType") == "WindowsDesktop" ? "Windows" : "Linux")
+    var opt = Json {
+        id,
+        label: name != "" ? name : id,
+        family,
+        category
+    }
+    if osLabel != "" {
+        opt = opt.set("description", jsonValue(osLabel))
+    }
+    if custom {
+        opt = opt.set("isOwned", jsonValue(true))
+    }
+    return opt
+}
+
+export func machineTypeOptions(templates: Json[]) Json[] {
+    counts := dict<number>()
+    var keys: string[] = []
+    for t in templates {
+        for mt in t.rows("availableMachineTypes") {
+            availFlag := mt.get("isAvailable")
+            if availFlag.kind() == "boolean" && !availFlag.asBool() { continue }
+            lbl := mt.text("machineTypeLabel")
+            if lbl == "" { continue }
+            if !counts.has(lbl) {
+                keys.push(lbl)
+                counts.put(lbl, 1)
+            } else {
+                counts.put(lbl, counts.getOr(lbl, 0) + 1)
+            }
+        }
+    }
+    ordered := sorted(keys, compareNatural)
+    var out: Json[] = []
+    for id in ordered {
+        n := counts.getOr(id, 0)
+        suffix := n == 1 ? "" : "s"
+        out.push(Json {
+            id,
+            label: id,
+            description: "" + n + " template" + suffix
+        })
+    }
+    return out
+}
+
+func textField(key: string, label: string, extra: Json) Json {
+    base := Json { key, label, kind: "text", required: true }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+func selectField(key: string, label: string, options: Json[], extra: Json) Json {
+    var base = Json {
+        key,
+        label,
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        base = base.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+func yesNoOptions() Json[] {
+    return [
+        Json { id: "true", label: "Yes" },
+        Json { id: "false", label: "No" }
+    ]
+}
+
+func safeList(apiKey: string, caCert: string, httpService: HttpHostServices, path: string) Json[] {
+    res := listAll(apiKey, caCert, httpService, path, Json {}, true)
+    return res.flag("ok") ? res.rows("items") : []
+}
+
+export func buildCreateConfig(apiKey: string, caCert: string, httpService: HttpHostServices, typeId: string) Json {
+    regionField := Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: regions()
+    }
+
+    if typeId == "project" {
+        return Json {
+            ok: true,
+            config: Json { fields: [textField("name", "Name", Json {})] }
+        }
+    }
+
+    if typeId == "machine" {
+        osTemplates := safeList(apiKey, caCert, httpService, "/os-templates")
+        customTemplates := safeList(apiKey, caCert, httpService, "/custom-templates")
+        networks := safeList(apiKey, caCert, httpService, "/private-networks")
+        scripts := safeList(apiKey, caCert, httpService, "/startup-scripts")
+
+        var images: Json[] = []
+        var allTemplates: Json[] = []
+        for t in customTemplates {
+            images.push(imageOption(t, true))
+            allTemplates.push(t)
+        }
+        for t in osTemplates {
+            images.push(imageOption(t, false))
+            allTemplates.push(t)
+        }
+
+        var diskOpts: Json[] = []
+        for s in diskSizes() {
+            lbl := s >= 1000 ? "" + (s / 1000) + " TB" : "" + s + " GB"
+            diskOpts.push(Json { id: "" + s, label: lbl })
+        }
+
+        var netOpts: Json[] = [Json { id: noneSentinel(), label: "Default network" }]
+        for n in networks {
+            nid := n.text("id")
+            nname := n.text("name")
+            nreg := n.text("region") != "" ? n.text("region") : "?"
+            netOpts.push(Json {
+                id: nid,
+                label: nname != "" ? nname : nid,
+                description: nreg + ": must match the machine's region"
+            })
+        }
+
+        var scriptOpts: Json[] = [Json { id: noneSentinel(), label: "None" }]
+        for sc in scripts {
+            sid := sc.text("id")
+            sname := sc.text("name")
+            scriptOpts.push(Json { id: sid, label: sname != "" ? sname : sid })
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    regionField,
+                    Json {
+                        key: "templateId",
+                        label: "Template",
+                        kind: "image-picker",
+                        required: true,
+                        images
+                    },
+                    selectField("machineType", "Machine Type", machineTypeOptions(allTemplates), Json {
+                        description: "The template must support it; Paperspace also checks regional capacity"
+                    }),
+                    selectField("diskSize", "Disk (GB)", diskOpts, Json { defaultValue: "100" }),
+                    selectField("publicIpType", "Public IP", [
+                        Json { id: "dynamic", label: "Dynamic", description: "Changes when the machine restarts" },
+                        Json { id: "static", label: "Static", description: "Claimed for this machine; billed monthly" },
+                        Json { id: "none", label: "None" }
+                    ], Json {}),
+                    selectField("networkId", "Private Network", netOpts, Json { required: false }),
+                    selectField("startupScriptId", "Startup Script", scriptOpts, Json { required: false }),
+                    selectField("autoShutdownEnabled", "Auto Shutdown", yesNoOptions(), Json {}),
+                    Json {
+                        key: "autoShutdownTimeout",
+                        label: "Auto Shutdown After (hours)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "8",
+                        minValue: 1,
+                        showWhen: Json { fieldKey: "autoShutdownEnabled", fieldValue: "true" }
+                    },
+                    selectField("startOnCreate", "Start After Creating", yesNoOptions(), Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "shared-drive" {
+        networks := safeList(apiKey, caCert, httpService, "/private-networks")
+        var netOpts: Json[] = []
+        for n in networks {
+            nid := n.text("id")
+            nname := n.text("name")
+            netOpts.push(Json {
+                id: nid,
+                label: nname != "" ? nname : nid,
+                description: n.text("region")
+            })
+        }
+        driveSizes := [100, 250, 500, 1000, 2000, 5000, 10000]
+        var sizeOpts: Json[] = []
+        for s in driveSizes {
+            lbl := s >= 1000 ? "" + (s / 1000) + " TB" : "" + s + " GB"
+            sizeOpts.push(Json { id: "" + s, label: lbl })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    selectField("networkId", "Private Network", netOpts, Json {
+                        description: "Shared drives live on a private network; create one first if this is empty"
+                    }),
+                    selectField("size", "Size", sizeOpts, Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "snapshot" || typeId == "custom-template" {
+        machines := safeList(apiKey, caCert, httpService, "/machines")
+        var mOpts: Json[] = []
+        for m in machines {
+            mid := m.text("id")
+            mname := m.text("name")
+            mOpts.push(Json {
+                id: mid,
+                label: mname != "" ? mname : mid,
+                description: m.text("machineType") + " · " + m.text("region")
+            })
+        }
+        extra := typeId == "custom-template"
+            ? Json { description: "Paperspace needs the machine to be off to make a template" }
+            : Json {}
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    selectField("machineId", "Machine", mOpts, extra),
+                    textField("name", "Name", Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "private-network" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    regionField,
+                    selectField("migrateMachines", "Move Existing Machines Into It", [
+                        Json { id: "false", label: "No" },
+                        Json {
+                            id: "true",
+                            label: "Yes",
+                            description: "Every machine in the region not on a private network"
+                        }
+                    ], Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "public-ip" {
+        return Json {
+            ok: true,
+            config: Json { fields: [regionField] }
+        }
+    }
+
+    if typeId == "startup-script" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    textField("script", "Script", Json { multiline: true, placeholder: "#!/bin/bash\napt-get update" }),
+                    selectField("runOnce", "Run", [
+                        Json { id: "false", label: "On every boot" },
+                        Json { id: "true", label: "Only on first boot" }
+                    ], Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "container-registry" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    selectField("kind", "Registry", [
+                        Json { id: "dockerhub", label: "Docker Hub" },
+                        Json { id: "ghcr", label: "GitHub Container Registry" },
+                        Json { id: "gcr", label: "Google Container Registry" },
+                        Json { id: "digitalocean", label: "DigitalOcean Container Registry" },
+                        Json { id: "azure", label: "Azure Container Registry" },
+                        Json { id: "other", label: "Other" }
+                    ], Json {}),
+                    textField("url", "URL", Json { placeholder: "https://index.docker.io/v1/" }),
+                    textField("namespace", "Namespace", Json { placeholder: "my-org" }),
+                    textField("username", "Username", Json {}),
+                    Json { key: "password", label: "Password or Token", kind: "password", required: true }
+                ]
+            }
+        }
+    }
+
+    return Json {
+        ok: false,
+        error: "Paperspace plugin: \"" + typeId + "\" cannot be created"
+    }
+}

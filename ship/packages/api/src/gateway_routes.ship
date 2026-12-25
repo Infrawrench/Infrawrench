@@ -1,0 +1,155 @@
+import { includes } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { startsWith, toLower, toUpper } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { jsonValue } from "std/json"
+
+const ORG_PREFIX = "^/api/org/[^/]+"
+
+func sessionRoutePatterns() string[] {
+    return [
+        "^/api/(ws|apps)$",
+        "^/api/bastions/agent$",
+        "^/api/agent(/|$)",
+        "^/api/agent-links/requests(/|$)",
+        "^/api/internal(/|$)",
+        ORG_PREFIX + "/chat(/|$)",
+        ORG_PREFIX + "/costs/exports/jobs(/[^/]+/download)?$",
+        ORG_PREFIX + "/ci/runs/[^/]+/logs$",
+        ORG_PREFIX + "/(bastions|shared-consoles|apps|agents|ssh-tunnels|storage|v1/storage|v1/sftp)(/|$)"
+    ]
+}
+
+func isMcpSessionRoute(pathname: string) bool {
+    if pathname == "/api/mcp/server-card" { return false }
+    return pathname == "/api/mcp" || startsWith(pathname, "/api/mcp/")
+}
+
+func nodeRoutePatterns() string[] {
+    return [
+        "^/api/paging-webhooks/",
+        "^/api/slack/(commands|interactions)$",
+        "^/api/provider-oauth/[^/]+/callback$",
+        "^/api/ci-jobs/",
+        ORG_PREFIX + "/ci/access/(connections/[^/]+/preflight|resource-outputs|grants(/[^/]+)?)$",
+        ORG_PREFIX + "/scorecards/org$",
+        ORG_PREFIX + "/migration-estimates/(preview|[^/]+/(result|terraform|scenario))$",
+        ORG_PREFIX + "/crypto/endpoints/[^/]+/probe$",
+        ORG_PREFIX + "/env-files/resolve$",
+        ORG_PREFIX + "/(ssh-fanout|connect|session-recordings|ssh-host-keys|provider-oauth|sql|kv|kv-browser|docker)(/|$)"
+    ]
+}
+
+func mutationGatewayPatterns() string[] {
+    return [
+        "^/api/workflows/git/",
+        ORG_PREFIX + "/(workflows|accounts|ssh-keys|resources)(/|$)",
+        ORG_PREFIX + "/seats/[^/]+/remove$",
+        ORG_PREFIX + "/(paging-providers|paging-incidents)(/|$)",
+        ORG_PREFIX + "/jit-access(/|$)",
+        ORG_PREFIX + "/offboardings(/|$)",
+        ORG_PREFIX + "/event-subscriptions(/|$)",
+        ORG_PREFIX + "/leaked-secrets/(scan|[^/]+/(rotate|mark-rotated|dismiss|reopen))$",
+        ORG_PREFIX + "/associations/literal$",
+        ORG_PREFIX + "/pr-checks/preview$",
+        ORG_PREFIX + "/scorecards/[^/]+/evaluate$"
+    ]
+}
+
+export func isApiPath(pathname: string) bool {
+    return startsWith(pathname, "/api/") ||
+        pathname == "/api" ||
+        pathname == "/healthz" ||
+        startsWith(pathname, "/callback") ||
+        startsWith(pathname, "/.well-known/") ||
+        pathname == "/auth.md" ||
+        pathname == "/openapi.json" ||
+        pathname == "/docs"
+}
+
+export func isSafeMethod(method: string) bool {
+    m := toUpper(method)
+    return m == "GET" || m == "HEAD" || m == "OPTIONS"
+}
+
+func accountInPath(pathname: string) string {
+    matches := findMatches(ORG_PREFIX + "/accounts/([^/]+)", "", pathname).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    raw := parts[1].asText()
+    if raw == "" || includes(["plugins", "preflight", "credential-options"], raw) {
+        return ""
+    }
+    return decodeUrlComponent(raw)
+}
+
+// Exact port of web/src/edge/gateway-routes.ts routeRequest.
+// Returns Json { target: "edge" | "gateway", tier?: "session" | "node", reason?: string, accountId?: string }.
+export func routeRequest(method: string, pathname: string, upgrade: string) Json {
+    if toLower(upgrade) == "websocket" {
+        return Json { target: "gateway", tier: "session", reason: "websocket" }
+    }
+    if isMcpSessionRoute(pathname) {
+        return Json { target: "gateway", tier: "session", reason: "route" }
+    }
+    for pat in sessionRoutePatterns() {
+        if testPattern(pat, "", pathname) {
+            return Json { target: "gateway", tier: "session", reason: "route" }
+        }
+    }
+    accountId := accountInPath(pathname)
+    for pat in nodeRoutePatterns() {
+        if testPattern(pat, "", pathname) {
+            var out = Json { target: "gateway", tier: "node", reason: "route" }
+            if accountId != "" { out = out.set("accountId", jsonValue(accountId)) }
+            return out
+        }
+    }
+    if !isSafeMethod(method) {
+        for pat in mutationGatewayPatterns() {
+            if testPattern(pat, "", pathname) {
+                var out = Json { target: "gateway", tier: "node", reason: "mutation" }
+                if accountId != "" { out = out.set("accountId", jsonValue(accountId)) }
+                return out
+            }
+        }
+    }
+    var edgeOut = Json { target: "edge" }
+    if accountId != "" { edgeOut = edgeOut.set("accountId", jsonValue(accountId)) }
+    return edgeOut
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func classifies_api_and_safe_methods() {
+        assert(isApiPath("/api/plugins"))
+        assert(isApiPath("/healthz"))
+        assert(isApiPath("/.well-known/oauth-protected-resource"))
+        assert(isApiPath("/openapi.json"))
+        assert(!isApiPath("/dashboard"))
+
+        assert(isSafeMethod("GET"))
+        assert(isSafeMethod("head"))
+        assert(isSafeMethod("OPTIONS"))
+        assert(!isSafeMethod("POST"))
+        assert(!isSafeMethod("DELETE"))
+    }
+
+    [test]
+    func routes_tiers_for_edge_node_and_session() {
+        assertEq(routeRequest("GET", "/api/ws", "websocket").text("tier"), "session")
+        assertEq(routeRequest("GET", "/api/org/o1/chat/stream", "").text("tier"), "session")
+        assertEq(routeRequest("GET", "/api/mcp/server-card", "").text("target"), "edge")
+        assertEq(routeRequest("POST", "/api/mcp", "").text("tier"), "session")
+        assertEq(routeRequest("GET", "/api/org/o1/connect", "").text("tier"), "node")
+        assertEq(routeRequest("POST", "/api/org/o1/accounts/acc_1/sync", "").text("tier"), "node")
+        assertEq(routeRequest("POST", "/api/org/o1/accounts/acc_1/sync", "").text("accountId"), "acc_1")
+        assertEq(routeRequest("GET", "/api/org/o1/accounts/acc_1", "").text("target"), "edge")
+        assertEq(routeRequest("GET", "/api/org/o1/accounts/acc_1", "").text("accountId"), "acc_1")
+        assertEq(routeRequest("GET", "/api/org/o1/accounts/plugins", "").text("accountId"), "")
+    }
+}

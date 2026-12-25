@@ -1,0 +1,214 @@
+import { jsonValue, readJson } from "std/json"
+import { externalSource } from "std/signal"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { copyText } from "std/app"
+import { localTunnelServices } from "@infrawrench/ship-providers/live/tunnels"
+import { TrustPrompt } from "../fanout/Hosts"
+import { orgRequest } from "../organization"
+import { primary, secondary, serviceInput } from "../services/form"
+import { acceptHost, terminalReply } from "../terminal/model"
+import { KeyChoices, LoginFields, keysOf, portNumber } from "./HostForm"
+import { PortEvents, openPort } from "./port"
+import { Asking, localTask } from "./onHost"
+import { hostRequest } from "./transfer"
+import { isPort, loginFor, pickKey, rowWith, tunnelCredentials, tunnelPresets } from "./tunnels"
+
+// Reach a service through an SSH host. `target` is
+// {host, username, service?}, and `service` is the one to offer first.
+export func TunnelDialog(org: string, token: string, desktop: bool, instance: string, target: string, changeBusy: (busy: bool) => void, connected: (accountId: string, name: string) => void, close: () => void) {
+    channel := externalSource()
+    var current = ""
+    var username = ""
+    var typedName = false
+    var port = "22"
+    var presets: Json[] = []
+    var choice = ""
+    var remote = "22222"
+    var cloudKeys = Json {}
+    var localKeys = Json {}
+    var cloudKey = ""
+    var localKey = ""
+    var loading = false
+    var busy = false
+    var problem = ""
+    var question = jsonValue(null)
+    var decision = ""
+    var opened = 0
+    var say: ((reply: Json) => void) | null = null
+    host := readJson(target).text("host")
+    known := readJson(target).text("username")
+    if current != instance {
+        current = instance
+        username = known == "" ? "root" : known
+        typedName = known != ""
+        port = "22"
+        presets = []
+        choice = ""
+        problem = ""
+        question = jsonValue(null)
+        opened = 0
+        busy = false
+        loading = true
+        mine := instance
+        spawn (() => {
+            catalog := org == "" ? localTunnelServices(Json {}) : readJson(orgRequest(org, token, "GET", "/accounts/plugins", ""))
+            mineKeys := org == "" ? Json {} : keysOf(org, token)
+            hereKeys := desktop ? keysOf("", "") : Json {}
+            if current != mine { return }
+            loading = false
+            presets = tunnelPresets(catalog.list(), desktop)
+            if catalog.text("error") != "" { problem = "Failed to load services: " + catalog.text("error") }
+            wanted := rowWith(presets, "key", readJson(target).text("service")).text("key")
+            choice = wanted != "" ? wanted : presets.length > 0 ? presets[0].text("key") : ""
+            cloudKeys = mineKeys
+            localKeys = hereKeys
+            if mineKeys.text("error") != "" { problem = mineKeys.text("error") }
+            cloudKey = pickKey(mineKeys.rows("keys"), username, "")
+            localKey = pickKey(hereKeys.rows("keys"), username, "")
+            login := loginFor(mineKeys.rows("keys"), cloudKey)
+            if !typedName && login != "" { username = login }
+        })()
+    }
+    preset := rowWith(presets, "key", choice)
+    custom := choice == "custom"
+    trusted := (asked: Json) => {
+        mine := instance
+        decision = ""
+        question = asked
+        for decision == "" && channel.active() && current == mine { sleep(100) }
+        question = jsonValue(null)
+        return current == mine && decision == asked.text("id")
+    }
+    service := () => {
+        key := org == "" ? localKey : cloudKey
+        if key == "" { problem = "Select an SSH key first"; return }
+        if preset.text("pluginId") == "" { problem = "Select a service type"; return }
+        if !isPort(portNumber(port)) || trim(username) == "" { problem = "Enter an SSH username and a port from 1 to 65535"; return }
+        busy = true
+        changeBusy(true)
+        problem = ""
+        mine := instance
+        name := preset.text("label") + " on " + host
+        body := Json {
+            sshHost: host, sshPort: portNumber(port), sshUser: trim(username), sshKeyId: key, remoteHost: "127.0.0.1", remotePort: preset.num("port"),
+            pluginId: preset.text("pluginId"), displayName: name, credentials: tunnelCredentials(preset)
+        }
+        spawn (() => {
+            if org == "" {
+                made := localTask("tunnel", body, Asking { ask: (asked: Json) => trusted(asked), alive: () => channel.active() && current == mine })
+                if current != mine { return }
+                busy = false
+                changeBusy(false)
+                if made.text("error") != "" { problem = made.text("error"); return }
+                connected(made.text("accountId"), name)
+                return
+            }
+            answer := hostRequest(org, token, "POST", "/ssh-tunnels/create-account", body, 90)
+            if current != mine { return }
+            busy = false
+            changeBusy(false)
+            if answer.get("question").present() { question = answer.get("question"); return }
+            if answer.text("error") != "" { problem = answer.text("error"); return }
+            connected(answer.get("data").text("accountId"), name)
+        })()
+    }
+    plain := () => {
+        if localKey == "" { problem = "Select an SSH key first"; return }
+        if !isPort(portNumber(remote)) { problem = "Enter a remote port from 1 to 65535"; return }
+        busy = true
+        problem = ""
+        mine := instance
+        say = openPort("", "", Json { through: "ssh", sshHost: host, sshPort: portNumber(port), sshUsername: trim(username), sshKeyId: localKey, remoteHost: "127.0.0.1", remotePort: portNumber(remote) }, PortEvents {
+            alive: () => channel.active() && current == mine,
+            opened: (number: number) => { busy = false; opened = number },
+            question: (review: string) => { question = readJson(review) },
+            problem: (text: string) => { problem = text },
+            ended: (text: string) => { busy = false; opened = 0; question = jsonValue(null); problem = text == "" ? "The tunnel closed." : text }
+        })
+    }
+    answered := (chosen: string) => {
+        if org == "" && !custom { decision = chosen; return }
+        asked := question
+        question = jsonValue(null)
+        if custom {
+            tell := say
+            if tell != null { tell(readJson(terminalReply(asked.encode(), chosen == "reject" ? "" : asked.text("id")))) }
+            return
+        }
+        if chosen == "reject" { problem = "Host key was not trusted"; return }
+        busy = true
+        mine := instance
+        spawn (() => {
+            trusted := readJson(acceptHost(org, token, asked.encode()))
+            if current != mine { return }
+            busy = false
+            if trusted.text("error") != "" { problem = trusted.text("error"); return }
+            service()
+        })()
+    }
+    finish := () => {
+        tell := say
+        if tell != null { tell(Json { type: "stop" }) }
+        close()
+    }
+    address := "127.0.0.1:" + opened
+    return (
+        <div role="dialog" ariaModal ariaLabel={opened > 0 ? "SSH tunnel open" : "Connect to service via SSH"} class="absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
+            {opened > 0 ? (
+                <div class="w-full max-w-lg rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-4">
+                    <h2 class="text-base font-semibold text-on-surface">SSH tunnel open</h2>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">{"Forwarding to port " + remote + " on " + host + ". Point a local tool at this address. The tunnel closes with this window."}</span>
+                    <input readOnly={true} ariaLabel="Local tunnel address" value={address} class={serviceInput() + " font-mono"} />
+                    {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                    <div class="flex justify-end gap-2">
+                        <button class={secondary()} onClick={() => { if !copyText(address) { problem = "Couldn't reach the clipboard." } }}>Copy address</button>
+                        <button class={primary()} onClick={() => { finish() }}>Close tunnel</button>
+                    </div>
+                </div>
+            ) : (
+                <div class="w-full max-w-lg max-h-full overflow-y-auto rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-4">
+                    <div class="flex flex-col gap-1">
+                        <h2 class="text-base font-semibold text-on-surface">Connect to service via SSH</h2>
+                        <span class="text-xs text-on-surface-muted">{"SSH host: " + host}</span>
+                    </div>
+                    <div class="flex flex-col gap-2">
+                        <span class="text-xs text-on-surface-muted">Target Service</span>
+                        {loading ? <span class="text-xs text-on-surface-faint">Loading…</span> : null}
+                        <div class="grid grid-cols-3 gap-2" role="group" ariaLabel="Target Service">
+                            {presets.map((one) => (
+                                <button disabled={busy} ariaPressed={choice == one.text("key")} class={choice == one.text("key") ? "px-3 py-2 rounded-lg text-xs border border-accent bg-accent-muted text-accent-on-muted" : "px-3 py-2 rounded-lg text-xs border border-border-strong bg-surface-overlay text-on-surface-tertiary"} onClick={() => { choice = one.text("key"); problem = "" }}>
+                                    {one.text("label") + (one.num("port") > 0 ? " :" + one.num("port") : "")}
+                                </button>
+                            ))}
+                        </div>
+                        {org == "" && !loading ? <span class="text-[11px] text-on-surface-faint whitespace-normal">Only Docker can be added as an account from here. For anything else, open a port and connect to it.</span> : null}
+                        {!desktop ? <span class="text-[11px] text-on-surface-faint whitespace-normal">A tunnel to any other port opens on your own computer, so it needs the desktop app.</span> : null}
+                    </div>
+                    {custom ? (
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="tunnel-remote" class="text-xs text-on-surface-muted">Remote Port</label>
+                            <input id="tunnel-remote" type="number" disabled={busy} class={serviceInput() + " w-28"} value={remote} onInput={(v: string) => { remote = v }} />
+                            {org != "" ? <span class="text-[11px] text-on-surface-faint whitespace-normal">A custom tunnel runs on this computer, and an organization key stays on the server. Pick a key stored here.</span> : null}
+                        </div>
+                    ) : null}
+                    <KeyChoices keys={custom || org == "" ? localKeys.rows("keys") : cloudKeys.rows("keys")} loading={loading} selected={custom || org == "" ? localKey : cloudKey} disabled={busy} local={custom || org == ""}
+                        pick={(id: string) => {
+                            if custom || org == "" { localKey = id } else {
+                                cloudKey = id
+                                login := loginFor(cloudKeys.rows("keys"), id)
+                                if !typedName && login != "" { username = login }
+                            }
+                        }} />
+                    <LoginFields username={username} port={port} disabled={busy} named={(v: string) => { username = v; typedName = true }} ported={(v: string) => { port = v }} />
+                    {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                    {question.present() ? <TrustPrompt question={question.encode()} answer={(chosen: string) => { answered(chosen) }} /> : null}
+                    <div class="flex justify-end gap-2">
+                        <button class={secondary()} disabled={busy && !custom} onClick={() => { finish() }}>Cancel</button>
+                        <button class={primary()} disabled={busy || loading || question.present() || choice == ""} onClick={() => { custom ? plain() : service() }}>{busy ? "Connecting..." : "Connect"}</button>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

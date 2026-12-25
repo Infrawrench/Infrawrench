@@ -1,0 +1,748 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, endsWith,
+    contains, replace, toLower, toUpper, stripPrefix, padStart
+} from "std/str"
+import { floor, finite, fixed, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+
+export func profileSeparator() string { return "|" }
+export func weightFieldPrefix() string { return "weight_" }
+export func sttModel() string { return "openai/whisper-large-v3" }
+export func defaultTtsModel() string { return "hexgrad/Kokoro-82M" }
+export func defaultTtsVoice() string { return "af_heart" }
+export func maxAudioBytes() number { return 25 * 1024 * 1024 }
+export func replicasReversedMsg() string {
+    return "Together plugin: minimum replicas can't be more than the maximum replicas"
+}
+
+export func ttsModels() Json[] {
+    return [
+        Json {
+            id: "cartesia/sonic",
+            label: "Cartesia Sonic",
+            description: "Text-to-speech · voice cloning catalogue"
+        },
+        Json {
+            id: "hexgrad/Kokoro-82M",
+            label: "Kokoro 82M",
+            description: "Text-to-speech · 54 voices, mixable"
+        },
+        Json {
+            id: "canopylabs/orpheus-3b-0.1-ft",
+            label: "Orpheus 3B",
+            description: "Text-to-speech · expressive, 8 voices"
+        }
+    ]
+}
+
+export func speechModelIds() string[] {
+    return [
+        "cartesia/sonic",
+        "hexgrad/Kokoro-82M",
+        "canopylabs/orpheus-3b-0.1-ft",
+        sttModel()
+    ]
+}
+
+export func isTtsModel(id: string) bool {
+    return id == "cartesia/sonic" || id == "hexgrad/Kokoro-82M" || id == "canopylabs/orpheus-3b-0.1-ft"
+}
+
+export func isSpeechModel(id: string) bool {
+    return includes(speechModelIds(), id)
+}
+
+export func fallbackVoices() Json[] {
+    orpheus := ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
+    kokoro := [
+        "af_heart", "af_alloy", "af_aoede", "af_bella", "af_jessica", "af_kore",
+        "af_nicole", "af_nova", "af_river", "af_sarah", "af_sky", "am_adam",
+        "am_echo", "am_eric", "am_fenrir", "am_liam", "am_michael", "am_onyx",
+        "am_puck", "am_santa", "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+        "bm_daniel", "bm_fable", "bm_george", "bm_lewis", "jf_alpha",
+        "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo", "zf_xiaobei",
+        "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi",
+        "zm_yunxia", "zm_yunyang", "ef_dora", "em_alex", "em_santa", "ff_siwis",
+        "hf_alpha", "hf_beta", "hm_omega", "hm_psi", "if_sara", "im_nicola",
+        "pf_dora", "pm_alex", "pm_santa"
+    ]
+    var out: Json[] = []
+    for name in orpheus {
+        out.push(Json { model: "canopylabs/orpheus-3b-0.1-ft", value: name, label: name })
+    }
+    for name in kokoro {
+        out.push(Json { model: "hexgrad/Kokoro-82M", value: name, label: name })
+    }
+    return out
+}
+
+export func clusterGpuTypes() string[] {
+    return [
+        "H100_SXM",
+        "H200_SXM",
+        "B200_SXM",
+        "B300_SXM",
+        "H100_SXM_INF",
+        "L40_PCIE",
+        "RTX_6000_PCI"
+    ]
+}
+
+export func unixToIso(unixVal: Json) string {
+    if unixVal.kind() != "number" { return "" }
+    n := unixVal.asNum()
+    if n == 0 || !finite(n) { return "" }
+    return isoFromMillis(n * 1000)
+}
+
+export func formatNumber(val: number) string {
+    return numberText(val, "en-US", "", -1, -1)
+}
+
+export func titleCase(value: string) string {
+    var normalized = replace(value, "_", " ")
+    normalized = replace(normalized, "-", " ")
+    var out: string[] = []
+    for word in split(normalized, " ") {
+        w := trim(word)
+        if w == "" { continue }
+        out.push(toUpper(substring(w, 0, 1)) + toLower(substring(w, 1, len(w))))
+    }
+    return join(out, " ")
+}
+
+export func splitPascal(value: string) string {
+    var out = ""
+    n := len(value)
+    var i = 0
+    for i < n {
+        ch := substring(value, i, i + 1)
+        if i > 0 {
+            prev := substring(value, i - 1, i)
+            if contains("abcdefghijklmnopqrstuvwxyz", prev) && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) {
+                out = out + " "
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+export func gpuTypeLabel(value: string) string {
+    return replace(value, "_", " ")
+}
+
+export func decimalVal(raw: Json) Json {
+    if !raw.present() { return jsonValue(null) }
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if raw.kind() == "string" {
+        t := trim(raw.asText())
+        if t == "" { return jsonValue(null) }
+        n := parseNumber(t)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func toInt(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    n := parseNumber(t)
+    if !finite(n) { return fallback }
+    return floor(n)
+}
+
+export func checkMultipleOf8(label: string, value: number) string {
+    if value < 0 || value % 8 != 0 {
+        return "Together plugin: " + label + " must be a multiple of 8 (got " + value + ")"
+    }
+    return ""
+}
+
+export func mapEndpointState(state: string) Json {
+    if state == "STARTED" { return Json { status: "healthy", label: "Started" } }
+    if state == "STARTING" || state == "PENDING" { return Json { status: "provisioning", label: titleCase(state) } }
+    if state == "STOPPING" { return Json { status: "degraded", label: "Stopping" } }
+    if state == "STOPPED" { return Json { status: "info", label: "Stopped" } }
+    if state == "ERROR" { return Json { status: "error", label: "Error" } }
+    return Json { status: "info", label: state != "" ? titleCase(state) : "Unknown" }
+}
+
+export func mapFineTuneStatus(status: string) Json {
+    if status == "completed" { return Json { status: "healthy", label: "Completed" } }
+    if includes(["running", "compressing", "uploading", "pending", "queued"], status) {
+        return Json { status: "provisioning", label: titleCase(status) }
+    }
+    if status == "cancel_requested" { return Json { status: "degraded", label: "Cancel Requested" } }
+    if status == "cancelled" { return Json { status: "unknown", label: "Cancelled" } }
+    if status == "error" { return Json { status: "error", label: "Error" } }
+    return Json { status: "info", label: status != "" ? titleCase(status) : "Unknown" }
+}
+
+export func mapBatchStatus(status: string) Json {
+    if status == "COMPLETED" { return Json { status: "healthy", label: "Completed" } }
+    if status == "IN_PROGRESS" || status == "VALIDATING" { return Json { status: "provisioning", label: titleCase(status) } }
+    if status == "FAILED" { return Json { status: "error", label: "Failed" } }
+    if status == "EXPIRED" { return Json { status: "degraded", label: "Expired" } }
+    if status == "CANCELLED" { return Json { status: "unknown", label: "Cancelled" } }
+    return Json { status: "info", label: status != "" ? titleCase(status) : "Unknown" }
+}
+
+export func mapEvaluationStatus(status: string) Json {
+    if status == "completed" { return Json { status: "healthy", label: "Completed" } }
+    if includes(["running", "queued", "pending"], status) {
+        return Json { status: "provisioning", label: titleCase(status) }
+    }
+    if status == "error" { return Json { status: "error", label: "Error" } }
+    if status == "user_error" { return Json { status: "error", label: "User Error" } }
+    return Json { status: "info", label: status != "" ? titleCase(status) : "Unknown" }
+}
+
+export func mapClusterStatus(status: string) Json {
+    if status == "Ready" { return Json { status: "healthy", label: "Ready" } }
+    if includes([
+        "WaitingForControlPlaneNodes",
+        "WaitingForDataPlaneNodes",
+        "WaitingForSubnet",
+        "WaitingForSharedVolume",
+        "InstallingDrivers",
+        "RunningAcceptanceTests"
+    ], status) {
+        return Json { status: "provisioning", label: splitPascal(status) }
+    }
+    if status == "Paused" || status == "OnDemandComputePaused" {
+        return Json { status: "info", label: splitPascal(status) }
+    }
+    if status == "Degraded" { return Json { status: "degraded", label: "Degraded" } }
+    if status == "Deleting" { return Json { status: "degraded", label: "Deleting" } }
+    return Json { status: "info", label: status != "" ? splitPascal(status) : "Unknown" }
+}
+
+export func mapVolumeStatus(status: string) Json {
+    if status == "available" || status == "bound" { return Json { status: "healthy", label: titleCase(status) } }
+    if status == "scheduled" || status == "provisioning" { return Json { status: "provisioning", label: titleCase(status) } }
+    if status == "deleting" { return Json { status: "degraded", label: "Deleting" } }
+    if status == "failed" || status == "access_revoked" { return Json { status: "error", label: titleCase(status) } }
+    return Json { status: "unknown", label: status != "" ? titleCase(status) : "Unknown" }
+}
+
+export func monthsInRange(fromDate: string, toDate: string) string[] {
+    if len(fromDate) < 7 || len(toDate) < 7 { return [] }
+    var year = parseNumber(substring(fromDate, 0, 4))
+    var month = parseNumber(substring(fromDate, 5, 7))
+    lastYear := parseNumber(substring(toDate, 0, 4))
+    lastMonth := parseNumber(substring(toDate, 5, 7))
+    var months: string[] = []
+    for year < lastYear || (year == lastYear && month <= lastMonth) {
+        months.push("" + year + "-" + padStart("" + month, 2, "0"))
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+    }
+    return months
+}
+
+export func analyticsGranularity(spanMs: number) string {
+    if spanMs <= 6 * 60 * 60 * 1000 { return "1m" }
+    if spanMs <= 14 * 24 * 60 * 60 * 1000 { return "1h" }
+    return "1d"
+}
+
+export func analyticsSeriesMeta(key: string) Json {
+    if key == "requestsPerSecond" { return Json { label: "Requests / s", unit: "req/s" } }
+    if key == "tokensPerSecond" { return Json { label: "Tokens / s", unit: "tokens/s" } }
+    if key == "totalRequests" { return Json { label: "Requests", unit: "requests" } }
+    if key == "successfulRequests" { return Json { label: "Successful Requests", unit: "requests" } }
+    if key == "failedRequests" { return Json { label: "Failed Requests", unit: "requests" } }
+    if key == "errorRate" { return Json { label: "Error Rate", unit: "%" } }
+    if key == "ttftP50Ms" { return Json { label: "TTFT p50", unit: "ms" } }
+    if key == "ttftP90Ms" { return Json { label: "TTFT p90", unit: "ms" } }
+    if key == "ttftP99Ms" { return Json { label: "TTFT p99", unit: "ms" } }
+    if key == "latencyP50Ms" { return Json { label: "Latency p50", unit: "ms" } }
+    if key == "latencyP90Ms" { return Json { label: "Latency p90", unit: "ms" } }
+    if key == "latencyP99Ms" { return Json { label: "Latency p99", unit: "ms" } }
+    if key == "itlP50Ms" { return Json { label: "Inter-token Latency p50", unit: "ms" } }
+    if key == "itlP90Ms" { return Json { label: "Inter-token Latency p90", unit: "ms" } }
+    if key == "itlP99Ms" { return Json { label: "Inter-token Latency p99", unit: "ms" } }
+    if key == "cpuUtilization" { return Json { label: "CPU Utilization", unit: "%" } }
+    if key == "gpuUtilization" { return Json { label: "GPU Utilization", unit: "%" } }
+    if key == "memoryUtilization" { return Json { label: "Memory Utilization", unit: "%" } }
+    if key == "gpuMemoryUtilization" { return Json { label: "GPU Memory Utilization", unit: "%" } }
+    if key == "networkBandwidthMbps" { return Json { label: "Network Bandwidth", unit: "Mbps" } }
+    if key == "avgBatchSize" { return Json { label: "Average Batch Size", unit: "" } }
+    if key == "avgBatchDepth" { return Json { label: "Average Batch Depth", unit: "" } }
+    if key == "totalInputTokens" { return Json { label: "Input Tokens", unit: "tokens" } }
+    if key == "totalOutputTokens" { return Json { label: "Output Tokens", unit: "tokens" } }
+    if key == "avgInputTokens" { return Json { label: "Average Input Tokens", unit: "tokens" } }
+    if key == "avgOutputTokens" { return Json { label: "Average Output Tokens", unit: "tokens" } }
+
+    var spaced = ""
+    n := len(key)
+    var i = 0
+    for i < n {
+        ch := substring(key, i, i + 1)
+        if i > 0 {
+            prev := substring(key, i - 1, i)
+            if contains("abcdefghijklmnopqrstuvwxyz0123456789", prev) && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) {
+                spaced = spaced + " "
+            }
+        }
+        spaced = spaced + ch
+        i = i + 1
+    }
+    label := titleCase(spaced)
+    if endsWith(key, "Ms") {
+        cleaned := endsWith(label, " Ms") ? substring(label, 0, len(label) - 3) : label
+        return Json { label: cleaned, unit: "ms" }
+    }
+    if endsWith(key, "Utilization") || endsWith(key, "Rate") {
+        return Json { label, unit: "%" }
+    }
+    return Json { label, unit: "" }
+}
+
+func padRight5(s: string) string {
+    var out = s
+    for len(out) < 5 { out = out + " " }
+    return out
+}
+
+export func formatEndpointEvent(event: Json) string {
+    rawLvl := stripPrefix(event.text("level"), "LEVEL_")
+    level := rawLvl != "" ? rawLvl : "INFO"
+    var details: string[] = []
+    if event.text("deploymentId") != "" { details.push("deployment=" + event.text("deploymentId")) }
+    if event.text("name") != "" { details.push("name=" + event.text("name")) }
+    oldRep := event.get("oldReplicas")
+    newRep := event.get("newReplicas")
+    if oldRep.present() || newRep.present() {
+        oStr := oldRep.present() ? oldRep.asText() : "?"
+        nStr := newRep.present() ? newRep.asText() : "?"
+        details.push("replicas=" + oStr + "->" + nStr)
+    }
+    if event.text("subjectId") != "" { details.push("subject=" + event.text("subjectId")) }
+    if event.text("status") != "" { details.push("status=" + event.text("status")) }
+    if event.text("reason") != "" { details.push("reason=" + event.text("reason")) }
+    if event.text("containerName") != "" { details.push("container=" + event.text("containerName")) }
+
+    var headParts: string[] = []
+    if event.text("createdAt") != "" { headParts.push(event.text("createdAt")) }
+    headParts.push(padRight5(level))
+    if event.text("type") != "" { headParts.push(event.text("type")) }
+    if event.text("source") != "" { headParts.push("[" + event.text("source") + "]") }
+    if event.text("message") != "" { headParts.push(event.text("message")) }
+    head := join(headParts, " ")
+    line := details.length > 0 ? head + " (" + join(details, ", ") + ")" : head
+    excerpt := trim(event.text("logExcerpt"))
+    if excerpt == "" { return line }
+    var indented: string[] = []
+    for l in split(excerpt, "\n") {
+        indented.push("    " + l)
+    }
+    return line + "\n" + join(indented, "\n")
+}
+
+export func formatMs(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    return fixed(n, n < 10 ? 1 : 0) + " ms"
+}
+
+export func formatPercent(val: Json) string {
+    if val.kind() != "number" { return "" }
+    return fixed(val.asNum(), 1) + "%"
+}
+
+export func extensionForMime(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" || base == "video/webm" { return "webm" }
+    if base == "audio/mp4" || base == "audio/x-m4a" { return "m4a" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" { return "wav" }
+    if base == "audio/ogg" || base == "audio/opus" { return "ogg" }
+    if base == "audio/flac" || base == "audio/x-flac" { return "flac" }
+    if base == "audio/aac" || base == "audio/x-aac" { return "aac" }
+    return "bin"
+}
+
+// ---------------------------------------------------------------------------
+// Deployment & profile helpers
+// ---------------------------------------------------------------------------
+
+export func replicaBound(raw: string, hasRaw: bool, fallback: number) Json {
+    if !hasRaw || trim(raw) == "" { return Json { ok: true, value: fallback, error: "" } }
+    n := parseNumber(trim(raw))
+    if !finite(n) || floor(n) != n || n < 0 {
+        return Json { ok: false, value: 0, error: "Together plugin: replicas must be a whole number (got \"" + raw + "\")" }
+    }
+    return Json { ok: true, value: n, error: "" }
+}
+
+export func idleTimeout(raw: string, hasRaw: bool) Json {
+    if !hasRaw || trim(raw) == "" { return Json { ok: true, hasValue: false, value: 0, error: "" } }
+    n := parseNumber(trim(raw))
+    valid := n == 0 || (finite(n) && floor(n) == n && n >= 30 && n <= 1440)
+    if !valid {
+        return Json {
+            ok: false,
+            hasValue: false,
+            value: 0,
+            error: "Together plugin: idle timeout must be 0, or 30 to 1440 minutes (got \"" + raw + "\")"
+        }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+export func parseWeight(raw: string) Json {
+    n := parseNumber(trim(raw))
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            value: 0,
+            error: "Together plugin: a traffic weight must be a number, not negative (got \"" + raw + "\")"
+        }
+    }
+    return Json { ok: true, value: n, error: "" }
+}
+
+export func typedWeights(form: Json) Json {
+    var out = Json {}
+    prefix := weightFieldPrefix()
+    if form.kind() != "object" { return Json { ok: true, weights: out, error: "" } }
+    for k in form.keys() {
+        if startsWith(k, prefix) {
+            raw := form.text(k)
+            if trim(raw) == "" { continue }
+            wRes := parseWeight(raw)
+            if !wRes.flag("ok") { return Json { ok: false, weights: Json {}, error: wRes.text("error") } }
+            depId := stripPrefix(k, prefix)
+            out = out.set(depId, jsonValue(wRes.num("value")))
+        }
+    }
+    return Json { ok: true, weights: out, error: "" }
+}
+
+export func mergedSplit(existingSplit: Json[], weights: Json) Json[] {
+    var order: string[] = []
+    vals := dict<number>()
+    for entry in existingSplit {
+        depId := entry.text("deploymentId")
+        if depId == "" { continue }
+        if !vals.has(depId) { order.push(depId) }
+        vals.put(depId, entry.num("weight"))
+    }
+    if weights.kind() == "object" {
+        for depId in weights.keys() {
+            if !vals.has(depId) { order.push(depId) }
+            vals.put(depId, weights.num(depId))
+        }
+    }
+    var out: Json[] = []
+    for depId in order {
+        out.push(Json { deploymentId: depId, weight: vals.getOr(depId, 0) })
+    }
+    return out
+}
+
+export func newDeploymentBody(form: Json) Json {
+    name := trim(form.text("deployment_name"))
+    if name == "" {
+        return Json { ok: false, body: Json {}, error: "Together plugin: a deployment needs a name" }
+    }
+    parts := split(form.text("profile"), profileSeparator())
+    if parts.length != 2 || parts[0] == "" || parts[1] == "" {
+        return Json { ok: false, body: Json {}, error: "Together plugin: Choose a model and hardware to deploy" }
+    }
+    model := parts[0]
+    config := parts[1]
+    minRes := replicaBound(form.text("min_replicas"), form.get("min_replicas").exists(), 1)
+    if !minRes.flag("ok") { return Json { ok: false, body: Json {}, error: minRes.text("error") } }
+    minRep := minRes.num("value")
+    maxRes := replicaBound(form.text("max_replicas"), form.get("max_replicas").exists(), minRep)
+    if !maxRes.flag("ok") { return Json { ok: false, body: Json {}, error: maxRes.text("error") } }
+    maxRep := maxRes.num("value")
+    if minRep > maxRep {
+        return Json { ok: false, body: Json {}, error: replicasReversedMsg() }
+    }
+    toRes := idleTimeout(form.text("inactive_timeout"), form.get("inactive_timeout").exists())
+    if !toRes.flag("ok") { return Json { ok: false, body: Json {}, error: toRes.text("error") } }
+
+    var body = Json {
+        name,
+        model,
+        config,
+        autoscaling: Json { minReplicas: minRep, maxReplicas: maxRep }
+    }
+    if toRes.flag("hasValue") && toRes.num("value") > 0 {
+        body = body.set("inactiveTimeout", jsonValue(toRes.num("value")))
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+export func profileOptionsOf(model: Json, types: Json[]) Json[] {
+    var out: Json[] = []
+    for profile in model.rows("deploymentProfiles") {
+        weights := profile.text("model") != "" ? profile.text("model") : model.text("baseModel")
+        cfg := profile.text("config")
+        if weights == "" || cfg == "" { continue }
+        gpuType := profile.text("gpuType")
+        gpuCount := profile.num("gpuCount")
+        var matchedType = jsonValue(null)
+        for entry in types {
+            if entry.text("id") == gpuType || (entry.text("gpuType") == gpuType && entry.num("gpuCount") == gpuCount) {
+                matchedType = entry
+                break
+            }
+        }
+        var descParts: string[] = ["" + gpuCount + "× " + gpuType]
+        if profile.text("quantization") != "" { descParts.push(profile.text("quantization")) }
+        if matchedType.kind() == "object" {
+            descParts.push("$" + fixed(matchedType.num("priceCentsPerHour") / 100, 2) + "/hour per replica")
+        }
+        if model.text("status") == "SUPPORTED_MODEL_STATUS_DEPRECATED" {
+            descParts.push("deprecated")
+        }
+        out.push(Json {
+            id: weights + profileSeparator() + cfg,
+            label: model.text("displayName") != "" ? model.text("displayName") : model.text("name"),
+            description: join(descParts, " · ")
+        })
+    }
+    return out
+}
+
+export func deploymentFormFields(options: Json[]) Json[] {
+    var profileField = Json {
+        key: "profile",
+        label: "Model and Hardware",
+        kind: "select",
+        required: true,
+        description: "Each model's certified configurations. The configuration fixes the GPUs.",
+        options
+    }
+    if options.length > 0 {
+        profileField = profileField.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return [
+        profileField,
+        Json {
+            key: "min_replicas",
+            label: "Minimum Replicas",
+            kind: "number",
+            required: true,
+            description: "Replicas kept running, billed whether idle or not. 0 for both creates it stopped.",
+            defaultValue: "1",
+            minValue: 0,
+            stepValue: 1
+        },
+        Json {
+            key: "max_replicas",
+            label: "Maximum Replicas",
+            kind: "number",
+            required: true,
+            description: "Upper bound on autoscaling.",
+            defaultValue: "1",
+            minValue: 0,
+            stepValue: 1
+        },
+        Json {
+            key: "inactive_timeout",
+            label: "Idle Timeout (minutes)",
+            kind: "number",
+            required: false,
+            description: "Stop it after this long with no traffic: 30 to 1440. Blank or 0 keeps it running.",
+            minValue: 0,
+            maxValue: 1440,
+            stepValue: 1
+        }
+    ]
+}
+
+export func modelFromCatalogue(model: Json) Json {
+    var caps: string[] = []
+    for c in model.rows("capabilities") { caps.push(c.asText()) }
+    var mType = ""
+    if includes(caps, "CAPABILITY_CHAT") { mType = "chat" }
+    else if includes(caps, "CAPABILITY_EMBEDDING") { mType = "embedding" }
+    else if includes(caps, "CAPABILITY_RERANKING") { mType = "rerank" }
+    else if includes(caps, "CAPABILITY_IMAGE_GENERATION") { mType = "image" }
+    else if includes(caps, "CAPABILITY_VIDEO_GENERATION") { mType = "video" }
+
+    id := model.text("serverlessEndpoint") != "" ? model.text("serverlessEndpoint") : model.text("name")
+    var out = Json {
+        id,
+        display_name: model.text("displayName"),
+        organization: model.text("publisher")
+    }
+    if mType != "" { out = out.set("type", jsonValue(mType)) }
+    createdMs := isoMillis(model.text("createdAt"))
+    if finite(createdMs) {
+        out = out.set("created", jsonValue(floor(createdMs / 1000)))
+    }
+    ctxStr := model.text("contextLength")
+    if ctxStr != "" {
+        ctxLen := parseNumber(ctxStr)
+        if finite(ctxLen) { out = out.set("context_length", jsonValue(ctxLen)) }
+    }
+    p := model.get("pricing")
+    var pricing = Json {}
+    if p.get("input").present() { pricing = pricing.set("input", p.get("input")) }
+    if p.get("output").present() { pricing = pricing.set("output", p.get("output")) }
+    if p.get("cachedInput").present() { pricing = pricing.set("cached_input", p.get("cachedInput")) }
+    out = out.set("pricing", pricing)
+    return out
+}
+
+export func hardwareFromInstanceType(typeObj: Json) Json {
+    return Json {
+        id: typeObj.text("id"),
+        pricing: Json { cents_per_minute: typeObj.num("priceCentsPerHour") / 60 },
+        specs: Json {
+            gpu_type: typeObj.text("gpuType"),
+            gpu_count: typeObj.num("gpuCount"),
+            gpu_memory: typeObj.num("gpuMemoryGib")
+        }
+    }
+}
+
+export func buildClusterCreateBody(fields: Json) Json {
+    region := fields.text("region")
+    numGpus := toInt(fields.text("num_gpus"), 8)
+    gpuErr := checkMultipleOf8("GPU count", numGpus)
+    if gpuErr != "" { return Json { ok: false, body: Json {}, error: gpuErr } }
+    if numGpus < 8 {
+        return Json { ok: false, body: Json {}, error: "Together plugin: a cluster needs at least 8 GPUs" }
+    }
+    clusterType := fields.text("cluster_type") == "SLURM" ? "SLURM" : "KUBERNETES"
+    rawBilling := fields.text("billing_type")
+    billingType := (rawBilling == "RESERVED" || rawBilling == "SCHEDULED_CAPACITY") ? rawBilling : "ON_DEMAND"
+
+    var body = Json {
+        cluster_name: fields.text("cluster_name"),
+        region,
+        gpu_type: fields.text("gpu_type"),
+        num_gpus: numGpus,
+        cluster_type: clusterType,
+        billing_type: billingType
+    }
+
+    versionId := fields.text("nvidia_version_id@" + region)
+    if versionId != "" {
+        body = body.set("nvidia_version_id", jsonValue(versionId))
+    } else if fields.text("nvidia_driver_version") != "" && fields.text("cuda_version") != "" {
+        body = body.set("nvidia_driver_version", jsonValue(fields.text("nvidia_driver_version")))
+        body = body.set("cuda_version", jsonValue(fields.text("cuda_version")))
+    } else {
+        regLabel := region != "" ? region : "the region"
+        return Json { ok: false, body: Json {}, error: "Together plugin: pick an NVIDIA driver offered in " + regLabel }
+    }
+
+    if clusterType == "SLURM" {
+        shm := toInt(fields.text("slurm_shm_size_gib"), 0)
+        if shm < 1 {
+            return Json { ok: false, body: Json {}, error: "Together plugin: Slurm clusters need a shared memory size" }
+        }
+        body = body.set("slurm_shm_size_gib", jsonValue(shm))
+    }
+
+    if billingType == "RESERVED" {
+        days := toInt(fields.text("duration_days"), 0)
+        if days < 1 {
+            return Json { ok: false, body: Json {}, error: "Together plugin: reserved clusters need a duration in days" }
+        }
+        body = body.set("duration_days", jsonValue(days))
+    }
+    if billingType == "SCHEDULED_CAPACITY" {
+        start := fields.text("reservation_start_time")
+        end := fields.text("reservation_end_time")
+        if start == "" || end == "" {
+            return Json { ok: false, body: Json {}, error: "Together plugin: scheduled capacity needs a reservation start and end" }
+        }
+        body = body.set("reservation_start_time", jsonValue(start))
+        body = body.set("reservation_end_time", jsonValue(end))
+    }
+
+    preemptible := toInt(fields.text("num_preemptible_gpus"), 0)
+    if preemptible > 0 {
+        pErr := checkMultipleOf8("Preemptible GPU count", preemptible)
+        if pErr != "" { return Json { ok: false, body: Json {}, error: pErr } }
+        body = body.set("num_preemptible_gpus", jsonValue(preemptible))
+    }
+
+    vol := fields.text("shared_volume") != "" ? fields.text("shared_volume") : "none"
+    if vol == "new" {
+        vSize := toInt(fields.text("volume_size_tib"), 0)
+        if fields.text("volume_name") == "" || vSize < 1 {
+            return Json {
+                ok: false,
+                body: Json {},
+                error: "Together plugin: a new shared volume needs a name and a size of 1 TiB or more"
+            }
+        }
+        body = body.set("shared_volume", Json {
+            volume_name: fields.text("volume_name"),
+            size_tib: vSize,
+            region
+        })
+    } else if vol != "" && vol != "none" {
+        body = body.set("volume_id", jsonValue(vol))
+    }
+
+    return Json { ok: true, body, error: "" }
+}
+
+export func costRowFor(date: string, currency: string, item: Json) Json {
+    dims := item.get("pricing_dimensions")
+    attrs := item.get("attributes")
+    var tags = Json {}
+    if dims.kind() == "object" {
+        for k in dims.keys() {
+            v := dims.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                tags = tags.set(k, v)
+            }
+        }
+    }
+    if attrs.kind() == "object" {
+        for k in attrs.keys() {
+            v := attrs.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                tags = tags.set(k, v)
+            }
+        }
+    }
+    resource := attrs.text("model") != "" ? attrs.text("model") : dims.text("model")
+    var row = Json { date, currency, amount: 0 }
+    if item.text("product_name") != "" { row = row.set("service", jsonValue(item.text("product_name"))) }
+    if resource != "" { row = row.set("resourceId", jsonValue(resource)) }
+    if tags.keys().length > 0 { row = row.set("tags", tags) }
+    return row
+}
+
+export func costRowKey(row: Json) string {
+    tags := row.get("tags")
+    var tagParts: string[] = []
+    if tags.kind() == "object" {
+        for k in sorted(tags.keys(), compareText) {
+            tagParts.push(k + "=" + tags.text(k))
+        }
+    }
+    return join([
+        row.text("date"),
+        row.text("service"),
+        row.text("resourceId"),
+        join(tagParts, "&"),
+        row.text("currency")
+    ], "|")
+}

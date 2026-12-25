@@ -1,0 +1,739 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, replace, toLower, stripPrefix } from "std/str"
+import { min, finite, parseNumber } from "std/math"
+import { now, sleep, utcMillis, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { tcGet, tcPost, tcGetAll, fetchText, isPermissionStatus } from "./api"
+import { actionsCost, byteSecondsToGbh, planCost } from "./pricing"
+
+export func costSourceTag() string { return "cost_source" }
+
+// ---------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------
+
+export func monthStart(day: string) string {
+    return len(day) >= 7 ? substring(day, 0, 7) + "-01" : day
+}
+
+export func addMonths(monthStartDay: string, n: number) string {
+    parts := split(monthStartDay, "-")
+    if parts.length < 2 { return monthStartDay }
+    y := parseNumber(parts[0])
+    m := parseNumber(parts[1])
+    iso := isoFromMillis(utcMillis(y, m + n, 1))
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+export func addDays(day: string, n: number) string {
+    ms := isoMillis(day + "T00:00:00Z") + n * 86400000
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+export func daysInMonth(day: string) number {
+    parts := split(day, "-")
+    if parts.length < 2 { return 30 }
+    y := parseNumber(parts[0])
+    m := parseNumber(parts[1])
+    iso := isoFromMillis(utcMillis(y, m + 1, 0))
+    if len(iso) < 10 { return 30 }
+    return parseNumber(substring(iso, 8, 10))
+}
+
+func isoDay(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+// ---------------------------------------------------------------------------
+// CSV
+// ---------------------------------------------------------------------------
+
+func rowHasContent(row: string[]) bool {
+    for v in row {
+        if v != "" { return true }
+    }
+    return false
+}
+
+export func parseCsv(text: string) string[][] {
+    var rows: string[][] = []
+    var row: string[] = []
+    var field = ""
+    var quoted = false
+    n := len(text)
+    var i = 0
+    for i < n {
+        c := substring(text, i, i + 1)
+        if quoted {
+            if c == "\"" {
+                if i + 1 < n && substring(text, i + 1, i + 2) == "\"" {
+                    field = field + "\""
+                    i = i + 2
+                    continue
+                }
+                quoted = false
+            } else {
+                field = field + c
+            }
+            i = i + 1
+            continue
+        }
+        if c == "\"" {
+            quoted = true
+        } else if c == "," {
+            row.push(field)
+            field = ""
+        } else if c == "\n" || c == "\r" {
+            if c == "\r" && i + 1 < n && substring(text, i + 1, i + 2) == "\n" {
+                i = i + 1
+            }
+            row.push(field)
+            field = ""
+            if rowHasContent(row) {
+                rows.push(row)
+            }
+            row = []
+        } else {
+            field = field + c
+        }
+        i = i + 1
+    }
+    row.push(field)
+    if rowHasContent(row) {
+        rows.push(row)
+    }
+    return rows
+}
+
+export func csvRecords(text: string) Json[] {
+    cleaned := stripPrefix(text, "\uFEFF")
+    parsed := parseCsv(cleaned)
+    if parsed.length == 0 { return [] }
+    header := parsed[0]
+    var keys: string[] = []
+    for h in header { keys.push(trim(h)) }
+    var out: Json[] = []
+    var rIdx = 1
+    for rIdx < parsed.length {
+        cells := parsed[rIdx]
+        var rec = Json {}
+        var cIdx = 0
+        for cIdx < keys.length {
+            cell := cIdx < cells.length ? trim(cells[cIdx]) : ""
+            rec = rec.set(keys[cIdx], jsonValue(cell))
+            cIdx = cIdx + 1
+        }
+        out.push(rec)
+        rIdx = rIdx + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Billing report rows
+// ---------------------------------------------------------------------------
+
+func chargeTypeOf(category: string, service: string) string {
+    low := toLower(category)
+    if low == "usage" {
+        return testPattern("plan|support", "i", service) ? "support" : "usage"
+    }
+    if low == "purchase" {
+        return testPattern("plan|support", "i", service) ? "support" : "commitment_fee"
+    }
+    if low == "credit" { return "credit" }
+    if low == "tax" { return "tax" }
+    if low == "adjustment" { return "adjustment" }
+    if low == "refund" { return "refund" }
+    if low == "" { return "usage" }
+    return "other"
+}
+
+export func parseTags(raw: string) Json {
+    if raw == "" { return Json {} }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        val := parsed.get(k)
+        first := val.kind() == "array" ? val.at(0) : val
+        if !first.present() { continue }
+        text := first.asText()
+        if text == "" { continue }
+        outKey := k == "$tmprl_project" ? "temporal_project" : stripPrefix(k, "$")
+        out = out.set(outKey, jsonValue(text))
+    }
+    return out
+}
+
+func parseCostNum(raw: string) number {
+    var cleaned = replace(raw, "$", "")
+    cleaned = replace(cleaned, ",", "")
+    cleaned = trim(cleaned)
+    if cleaned == "" { return 0 }
+    n := parseNumber(cleaned)
+    return finite(n) ? n : 0
+}
+
+export func amountsInCents(records: Json[]) bool {
+    for r in records {
+        if testPattern("cent", "i", r.text("BillingCurrency")) { return true }
+        unit := r.text("PricingUnit")
+        if testPattern("million", "i", unit) && testPattern("action", "i", unit + " " + r.text("SKUMeter")) {
+            if parseCostNum(r.text("ContractedUnitPrice")) > 100 { return true }
+        }
+    }
+    return false
+}
+
+func sortedTagKey(tags: Json) string {
+    keys := sorted(tags.keys(), compareText)
+    var parts: string[] = []
+    for k in keys {
+        parts.push(k + "=" + tags.text(k))
+    }
+    return join(parts, "&")
+}
+
+export func billingReportRows(csv: string, namespaces: Dict<Json>, monthly: bool) Json[] {
+    records := csvRecords(csv)
+    divisor := amountsInCents(records) ? 100 : 1
+    var order: string[] = []
+    merged := dict<Json>()
+
+    for r in records {
+        start := r.text("ChargePeriodStart") != "" ? r.text("ChargePeriodStart") : r.text("BillingPeriodStart")
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}", "", start) { continue }
+        dayPart := substring(start, 0, 10)
+        date := monthly ? monthStart(dayPart) : dayPart
+        service := r.text("ServiceSubcategory") != "" ? r.text("ServiceSubcategory") :
+            (r.text("SKUMeter") != "" ? r.text("SKUMeter") :
+            (r.text("ChargeDescription") != "" ? r.text("ChargeDescription") : "Temporal Cloud"))
+        chargeType := chargeTypeOf(r.text("ChargeCategory"), service + " " + r.text("SKUId"))
+        resourceId := r.text("ResourceID")
+        nsMeta := resourceId != "" && namespaces.has(resourceId) ? namespaces.getOr(resourceId, Json {}) : Json {}
+        var tags = parseTags(r.text("Tags"))
+        tags = tags.set(costSourceTag(), jsonValue("billed"))
+
+        currMatches := findMatches("([A-Z]{3})", "", r.text("BillingCurrency")).list()
+        var currency = "USD"
+        if currMatches.length > 0 {
+            mParts := currMatches[0].list()
+            if mParts.length >= 2 && mParts[1].asText() != "" {
+                currency = mParts[1].asText()
+            }
+        }
+        amount := parseCostNum(r.text("ContractedCost")) / divisor
+        quantity := parseCostNum(r.text("PricingQuantity"))
+        unit := r.text("PricingUnit")
+
+        key := join([date, service, resourceId, chargeType, currency, unit, sortedTagKey(tags)], "|")
+        if merged.has(key) {
+            existing := merged.getOr(key, Json {})
+            var updated = existing.set("amount", jsonValue(existing.num("amount") + amount))
+            if existing.get("usageAmount").kind() == "number" {
+                updated = updated.set("usageAmount", jsonValue(existing.num("usageAmount") + quantity))
+            }
+            merged.put(key, updated)
+            continue
+        }
+        var row = Json {
+            date,
+            service,
+            tags,
+            currency,
+            amount
+        }
+        if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+        if nsMeta.text("region") != "" { row = row.set("region", jsonValue(nsMeta.text("region"))) }
+        if unit != "" {
+            row = row.set("usageAmount", jsonValue(quantity))
+            row = row.set("usageUnit", jsonValue(unit))
+        }
+        if chargeType != "usage" {
+            row = row.set("chargeType", jsonValue(chargeType))
+        }
+        order.push(key)
+        merged.put(key, row)
+    }
+
+    var out: Json[] = []
+    for k in order {
+        out.push(merged.getOr(k, Json {}))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Report generation
+// ---------------------------------------------------------------------------
+
+export func defaultReportTiming() Json {
+    return Json {
+        timeoutMs: 600000,
+        initialPollMs: 3000,
+        maxPollMs: 30000
+    }
+}
+
+export func generateBillingReport(ctx: Json, httpService: HttpHostServices, startMonth: string, endMonth: string, granularity: string, timing: Json) Json {
+    t := timing.kind() == "object" ? timing : defaultReportTiming()
+    timeoutMs := t.num("timeoutMs") > 0 ? t.num("timeoutMs") : 600000
+    initialPollMs := t.num("initialPollMs") > 0 ? t.num("initialPollMs") : 3000
+    maxPollMs := t.num("maxPollMs") > 0 ? t.num("maxPollMs") : 30000
+
+    createRes := tcPost(ctx, httpService, "/cloud/billing-reports", Json {}, Json {
+        spec: Json {
+            startTimeInclusive: startMonth + "T00:00:00Z",
+            endTimeExclusive: endMonth + "T00:00:00Z",
+            granularity: "BILLING_REPORT_GRANULARITY_" + granularity,
+            downloadUrlExpirationDuration: "3600s",
+            description: "Infrawrench cost collection"
+        }
+    })
+    if !createRes.flag("ok") {
+        if isPermissionStatus(createRes.num("status")) {
+            return Json {
+                ok: false,
+                unavailable: true,
+                permission: true,
+                status: createRes.num("status"),
+                csv: "",
+                error: "This API key cannot create billing reports. Billing reports need a key owned by a user or service account with the Owner or Finance Admin role."
+            }
+        }
+        return Json {
+            ok: false,
+            unavailable: false,
+            permission: false,
+            status: createRes.num("status"),
+            csv: "",
+            error: createRes.text("error")
+        }
+    }
+
+    reportId := createRes.get("body").text("billingReportId")
+    if reportId == "" {
+        return Json {
+            ok: false,
+            unavailable: true,
+            permission: false,
+            status: 200,
+            csv: "",
+            error: "Temporal Cloud returned no billing report id"
+        }
+    }
+
+    deadline := now() + timeoutMs
+    var wait = initialPollMs
+    for true {
+        pollRes := tcGet(ctx, httpService, "/cloud/billing-reports/" + pathEncode(reportId), Json {})
+        if !pollRes.flag("ok") {
+            return Json {
+                ok: false,
+                unavailable: false,
+                permission: false,
+                status: pollRes.num("status"),
+                csv: "",
+                error: pollRes.text("error")
+            }
+        }
+        report := pollRes.get("body").get("billingReport")
+        state := report.text("state")
+        if state == "BILLING_REPORT_STATE_GENERATED" {
+            var urls: string[] = []
+            for d in report.rows("downloadInfo") {
+                if d.text("url") != "" { urls.push(d.text("url")) }
+            }
+            if urls.length == 0 {
+                return Json {
+                    ok: false,
+                    unavailable: true,
+                    permission: false,
+                    status: 200,
+                    csv: "",
+                    error: "The billing report has no download link"
+                }
+            }
+            var parts: string[] = []
+            var idx = 0
+            for url in urls {
+                fileRes := fetchText(ctx, httpService, url, Json {})
+                if !fileRes.flag("ok") {
+                    return Json {
+                        ok: false,
+                        unavailable: true,
+                        permission: false,
+                        status: 0,
+                        csv: "",
+                        error: "Downloading the billing report failed: " + fileRes.text("error")
+                    }
+                }
+                if fileRes.num("status") < 200 || fileRes.num("status") >= 300 {
+                    return Json {
+                        ok: false,
+                        unavailable: true,
+                        permission: false,
+                        status: fileRes.num("status"),
+                        csv: "",
+                        error: "Downloading the billing report failed with HTTP " + fileRes.num("status")
+                    }
+                }
+                rawPart := fileRes.text("body")
+                if idx == 0 {
+                    parts.push(rawPart)
+                } else {
+                    lines := split(replace(rawPart, "\r\n", "\n"), "\n")
+                    var tail: string[] = []
+                    var li = 1
+                    for li < lines.length {
+                        tail.push(lines[li])
+                        li = li + 1
+                    }
+                    parts.push(join(tail, "\n"))
+                }
+                idx = idx + 1
+            }
+            return Json {
+                ok: true,
+                unavailable: false,
+                permission: false,
+                status: 200,
+                csv: join(parts, "\n"),
+                error: ""
+            }
+        }
+        if state == "BILLING_REPORT_STATE_FAILED" {
+            return Json {
+                ok: false,
+                unavailable: true,
+                permission: false,
+                status: 200,
+                csv: "",
+                error: "Temporal Cloud failed to generate the billing report"
+            }
+        }
+        if now() + wait > deadline {
+            return Json {
+                ok: false,
+                unavailable: true,
+                permission: false,
+                status: 200,
+                csv: "",
+                error: "The billing report is still generating; it will be collected on the next pass"
+            }
+        }
+        sleep(wait)
+        wait = min(wait * 2, maxPollMs)
+    }
+    return Json { ok: false, unavailable: true, permission: false, status: 0, csv: "", error: "Timed out" }
+}
+
+// ---------------------------------------------------------------------------
+// Usage fallback
+// ---------------------------------------------------------------------------
+
+export func fetchUsageSummaries(ctx: Json, httpService: HttpHostServices, startDay: string, endDayExclusive: string) Json {
+    return tcGetAll(ctx, httpService, "/cloud/usage", "summaries", Json {
+        startTimeInclusive: startDay + "T00:00:00Z",
+        endTimeExclusive: endDayExclusive + "T00:00:00Z"
+    }, 1000, 100)
+}
+
+export func estimateFromUsage(ctx: Json, httpService: HttpHostServices, costRange: Json, rates: Json, namespaces: Dict<Json>, todayStr: string) Json {
+    today := todayStr != "" ? todayStr : isoDay(now())
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    earliest := addDays(today, -89)
+    mStart := monthStart(fromDate)
+    start := mStart > earliest ? mStart : earliest
+    toPlus1 := addDays(toDate, 1)
+    todayPlus1 := addDays(today, 1)
+    endExclusive := toPlus1 < todayPlus1 ? toPlus1 : todayPlus1
+    if start >= endExclusive {
+        return Json { ok: true, status: 200, rows: [], error: "" }
+    }
+
+    sumRes := fetchUsageSummaries(ctx, httpService, start, endExclusive)
+    if !sumRes.flag("ok") {
+        return Json { ok: false, status: sumRes.num("status"), rows: [], error: sumRes.text("error") }
+    }
+
+    // Aggregate per day -> per namespace { actions, active, retained }
+    dayMap := dict<Json>()
+    for s in sumRes.rows("items") {
+        st := s.text("startTime")
+        date := len(st) >= 10 ? substring(st, 0, 10) : ""
+        if date == "" { continue }
+        var dayNs = dayMap.has(date) ? dayMap.getOr(date, Json {}) : Json {}
+        for g in s.rows("recordGroups") {
+            var nsId = ""
+            groupBys := g.rows("groupBys")
+            for b in groupBys {
+                if b.text("key") == "GROUP_BY_KEY_NAMESPACE" {
+                    nsId = b.text("value")
+                    break
+                }
+            }
+            if nsId == "" && groupBys.length > 0 {
+                nsId = groupBys[0].text("value")
+            }
+            cur := dayNs.get(nsId).kind() == "object" ? dayNs.get(nsId) : Json { actions: 0, active: 0, retained: 0 }
+            var actions = cur.num("actions")
+            var active = cur.num("active")
+            var retained = cur.num("retained")
+            for rec in g.rows("records") {
+                rv := rec.get("value")
+                v := rv.kind() == "number" ? rv.asNum() : parseNumber(rv.asText())
+                if !finite(v) { continue }
+                recType := rec.text("type")
+                if recType == "RECORD_TYPE_ACTIONS" {
+                    actions = actions + v
+                } else if recType == "RECORD_TYPE_ACTIVE_STORAGE" {
+                    active = active + v
+                } else if recType == "RECORD_TYPE_RETAINED_STORAGE" {
+                    retained = retained + v
+                }
+            }
+            dayNs = dayNs.set(nsId, Json { actions, active, retained })
+        }
+        dayMap.put(date, dayNs)
+    }
+
+    var rows: Json[] = []
+    monthActions := dict<number>()
+    monthSpend := dict<number>()
+    monthDays := dict<string[]>()
+
+    for date in sorted(dayMap.keys(), compareText) {
+        dayNs := dayMap.getOr(date, Json {})
+        month := monthStart(date)
+        before := monthActions.getOr(month, 0)
+        var dayTotalActions = 0
+        for nsId in dayNs.keys() {
+            dayTotalActions = dayTotalActions + dayNs.get(nsId).num("actions")
+        }
+        after := before + dayTotalActions
+        monthActions.put(month, after)
+        dayActionsCost := actionsCost(before, after, rates)
+
+        var mDays = monthDays.getOr(month, [])
+        if !includes(mDays, date) {
+            mDays.push(date)
+            monthDays.put(month, mDays)
+        }
+        var mSpend = monthSpend.getOr(month, 0)
+
+        for nsId in dayNs.keys() {
+            e := dayNs.get(nsId)
+            meta := nsId != "" && namespaces.has(nsId) ? namespaces.getOr(nsId, Json {}) : Json {}
+            var tags = meta.get("tags").kind() == "object" ? meta.get("tags") : Json {}
+            tags = tags.set(costSourceTag(), jsonValue("estimated"))
+
+            eActions := e.num("actions")
+            share := dayTotalActions > 0 ? eActions / dayTotalActions : 0
+            activeGbh := byteSecondsToGbh(e.num("active"))
+            retainedGbh := byteSecondsToGbh(e.num("retained"))
+
+            items := [
+                Json { service: "Actions", amount: dayActionsCost * share, usageAmount: eActions, usageUnit: "Actions" },
+                Json { service: "Active Storage", amount: activeGbh * rates.num("activeStoragePerGbh"), usageAmount: activeGbh, usageUnit: "GB-Hours" },
+                Json { service: "Retained Storage", amount: retainedGbh * rates.num("retainedStoragePerGbh"), usageAmount: retainedGbh, usageUnit: "GB-Hours" }
+            ]
+            for it in items {
+                if it.num("usageAmount") <= 0 { continue }
+                mSpend = mSpend + it.num("amount")
+                var row = Json {
+                    date,
+                    service: it.text("service"),
+                    tags,
+                    currency: "USD",
+                    amount: it.num("amount"),
+                    usageAmount: it.num("usageAmount"),
+                    usageUnit: it.text("usageUnit")
+                }
+                if nsId != "" { row = row.set("resourceId", jsonValue(nsId)) }
+                if meta.text("region") != "" { row = row.set("region", jsonValue(meta.text("region"))) }
+                rows.push(row)
+            }
+        }
+        monthSpend.put(month, mSpend)
+    }
+
+    for month in monthDays.keys() {
+        daysList := monthDays.getOr(month, [])
+        if daysList.length == 0 { continue }
+        totalPlan := planCost(monthSpend.getOr(month, 0), daysList.length, daysInMonth(month), rates)
+        if totalPlan <= 0 { continue }
+        perDay := totalPlan / daysList.length
+        for date in daysList {
+            var pTags = Json {}
+            pTags = pTags.set(costSourceTag(), jsonValue("estimated"))
+            rows.push(Json {
+                date,
+                service: "Plan",
+                tags: pTags,
+                currency: "USD",
+                amount: perDay,
+                chargeType: "support"
+            })
+        }
+    }
+
+    var filtered: Json[] = []
+    for row in rows {
+        d := row.text("date")
+        if d >= fromDate && d <= toDate {
+            filtered.push(row)
+        }
+    }
+    return Json { ok: true, status: 200, rows: filtered, error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Collector
+// ---------------------------------------------------------------------------
+
+func filterInRange(rows: Json[], fromDate: string, toDate: string) Json[] {
+    var out: Json[] = []
+    for r in rows {
+        d := r.text("date")
+        if d >= fromDate && d <= toDate { out.push(r) }
+    }
+    return out
+}
+
+func loadNamespaceIndex(ctx: Json, httpService: HttpHostServices) Dict<Json> {
+    idx := dict<Json>()
+    nsRes := tcGetAll(ctx, httpService, "/cloud/namespaces", "namespaces", Json {}, 1000, 50)
+    if !nsRes.flag("ok") { return idx }
+    for ns in nsRes.rows("items") {
+        nsId := ns.text("namespace")
+        if nsId == "" { continue }
+        regs := ns.get("spec").rows("regions")
+        region := ns.text("activeRegion") != "" ? ns.text("activeRegion") : (regs.length > 0 ? regs[0].asText() : "")
+        var meta = Json {}
+        if region != "" { meta = meta.set("region", jsonValue(region)) }
+        tags := ns.get("tags")
+        if tags.kind() == "object" && tags.keys().length > 0 {
+            meta = meta.set("tags", tags)
+        }
+        idx.put(nsId, meta)
+    }
+    return idx
+}
+
+export func fetchTemporalCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    rates: Json,
+    costRange: Json,
+    cache: Dict<Json>,
+    timing: Json,
+    todayOverride: string
+) Json {
+    today := todayOverride != "" ? todayOverride : isoDay(now())
+    currentMonth := monthStart(today)
+    dailyStart := addMonths(currentMonth, -2)
+    monthlyStart := addMonths(currentMonth, -11)
+    nextMonth := addMonths(currentMonth, 1)
+
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    chunkMonth := monthStart(fromDate)
+    var out: Json[] = []
+
+    // Monthly window (older than dailyStart)
+    if chunkMonth < dailyStart {
+        fromMonth := chunkMonth < monthlyStart ? monthlyStart : chunkMonth
+        if fromMonth < dailyStart {
+            var needMonthly = !cache.has("monthly")
+            if !needMonthly {
+                cachedM := cache.getOr("monthly", Json {})
+                if cachedM.text("fromMonth") > fromMonth { needMonthly = true }
+            }
+            if needMonthly {
+                rep := generateBillingReport(ctx, httpService, fromMonth, dailyStart, "MONTHLY", timing)
+                if rep.flag("ok") {
+                    mRows := billingReportRows(rep.text("csv"), loadNamespaceIndex(ctx, httpService), true)
+                    cache.put("monthly", Json { ok: true, fromMonth, rows: mRows, unavailable: false, permission: false, error: "" })
+                } else {
+                    cache.put("monthly", Json {
+                        ok: false,
+                        fromMonth,
+                        rows: [],
+                        unavailable: rep.flag("unavailable"),
+                        permission: rep.flag("permission"),
+                        error: rep.text("error")
+                    })
+                }
+            }
+            mEntry := cache.getOr("monthly", Json {})
+            if mEntry.flag("ok") {
+                for r in filterInRange(mEntry.rows("rows"), fromDate, toDate) { out.push(r) }
+            } else {
+                if !(mEntry.flag("unavailable") && mEntry.flag("permission")) {
+                    return Json { ok: false, rows: [], error: mEntry.text("error") }
+                }
+            }
+        }
+    }
+
+    // Daily window
+    if toDate >= dailyStart {
+        if !cache.has("daily") {
+            rep := generateBillingReport(ctx, httpService, dailyStart, nextMonth, "DAILY", timing)
+            if rep.flag("ok") {
+                dRows := billingReportRows(rep.text("csv"), loadNamespaceIndex(ctx, httpService), false)
+                cache.put("daily", Json { ok: true, rows: dRows, unavailable: false, permission: false, error: "" })
+            } else if rep.flag("unavailable") || rep.num("status") >= 500 {
+                cache.put("daily", Json {
+                    ok: false,
+                    rows: [],
+                    unavailable: true,
+                    permission: rep.flag("permission"),
+                    error: rep.text("error")
+                })
+            } else {
+                cache.put("daily", Json {
+                    ok: false,
+                    rows: [],
+                    unavailable: false,
+                    permission: false,
+                    error: rep.text("error")
+                })
+            }
+        }
+        dEntry := cache.getOr("daily", Json {})
+        if dEntry.flag("ok") {
+            for r in filterInRange(dEntry.rows("rows"), fromDate, toDate) { out.push(r) }
+        } else if !dEntry.flag("unavailable") {
+            return Json { ok: false, rows: [], error: dEntry.text("error") }
+        } else {
+            subFrom := fromDate < dailyStart ? dailyStart : fromDate
+            est := estimateFromUsage(ctx, httpService, Json { fromDate: subFrom, toDate }, rates, loadNamespaceIndex(ctx, httpService), today)
+            if !est.flag("ok") {
+                st := est.num("status")
+                if isPermissionStatus(st) && dEntry.flag("permission") {
+                    return Json { ok: false, rows: [], error: dEntry.text("error") }
+                }
+                if st == 404 || st == 410 || st == 501 {
+                    return Json {
+                        ok: false,
+                        rows: [],
+                        error: dEntry.text("error") + " Nothing can stand in for it: Temporal Cloud no longer answers GET /cloud/usage."
+                    }
+                }
+                return Json { ok: false, rows: [], error: est.text("error") }
+            }
+            for r in est.rows("rows") { out.push(r) }
+        }
+    }
+
+    return Json { ok: true, rows: out, error: "" }
+}

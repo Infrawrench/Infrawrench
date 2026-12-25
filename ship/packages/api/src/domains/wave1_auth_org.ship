@@ -1,0 +1,980 @@
+import { broken, refusal } from "../found"
+import { findRole, invitationRoutes, isOwner, teamRoutes } from "../team"
+import { profileRoutes } from "../profile"
+import { addMember, exchangeSignInCode, issueApiKey } from "../identity"
+import { httpJson, httpText, httpRedirect, httpReply } from "std/http"
+import { SqlDb, sqlQuery, sqlQueryOne, sqlExec } from "std/sql"
+import { sha256, randomToken, randomBytesHex, timingSafeEqual, uuid } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, toUpper, startsWith, contains, split, replace, len, substring } from "std/str"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { get as envGet } from "std/env"
+import { Domain, Principal, Route, RouteContext, emptyPrincipal, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    newId,
+    listDomainRecords,
+    getDomainRecord,
+    getGlobalRecord,
+    upsertDomainRecord,
+    patchDomainRecord,
+    deleteDomainRecord,
+    deleteAllDomainRecords,
+    appendRoutes
+} from "../store"
+import { expireSessionCookie, formatSessionCookie, hasPermission, isoAt, jsonColumn, keyedHash, recordAuditEvent, secondsOf, stringsOf, timeOrNull } from "../auth"
+
+const SESSION_COOKIE_MAX_AGE = 34560000
+
+const OAUTH_STATE_COOKIE = "iw_oauth_state"
+const RETURN_TO_COOKIE = "iw_return_to"
+const OAUTH_RETRY_COOKIE = "iw_oauth_retry"
+const OAUTH_COOKIE_MAX_AGE = 1800
+const TOTP_ISSUER = "Infrawrench"
+const MAX_AUDIT_PAGE_SIZE = 200
+const MAX_VISIBILITY_ITEMS = 50
+const INVITE_TTL_SECONDS = 604800
+
+func isValidEmail(raw: string) bool {
+    v := trim(raw)
+    if v == "" || len(v) > 320 { return false }
+    return testPattern("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", "", v)
+}
+
+func safeReturnPath(raw: string) string {
+    if raw == "" || len(raw) > 512 { return "" }
+    if !startsWith(raw, "/") { return "" }
+    if startsWith(raw, "//") || startsWith(raw, "/\\") { return "" }
+    if testPattern("[\\x00-\\x1f\\x7f]", "", raw) { return "" }
+    return raw
+}
+
+func escapeHtml(raw: string) string {
+    var out = replace(raw, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    out = replace(out, "'", "&#39;")
+    return out
+}
+
+func formatOAuthCookie(name: string, value: string, production: bool, maxAge: number) string {
+    var parts = name + "=" + value + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + maxAge
+    if production {
+        parts = parts + "; Secure"
+    }
+    return parts
+}
+
+func clearCookieString(name: string) string {
+    return name + "=; Path=/; Max-Age=0"
+}
+
+func signInFailedHtml(detail: string) string {
+    msg := detail != ""
+        ? detail
+        : "Your browser did not send back the one-time token this sign-in started with. This usually means the sign-in was finished in a different browser than it was started in, or that cookies are blocked for this site."
+    return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign-in failed</title></head><body><main><h1>Sign-in could not be completed</h1><p>" + msg + "</p><a href=\"/api/auth/sign-in\">Try signing in again</a></main></body></html>"
+}
+
+// Every app but infrastructure, which is always on, in the order they are saved.
+func switchableApps() string[] { return ["costs", "observability", "incidents", "security", "delivery", "automation"] }
+
+func extractStringList(raw: Json) string[] {
+    var out: string[] = []
+    if raw.kind() != "array" { return out }
+    for item in raw.list() {
+        if item.kind() == "string" {
+            v := trim(item.asText())
+            if v != "" && !includes(out, v) {
+                out.push(v)
+            }
+        }
+    }
+    return out
+}
+
+func serializeCustomRole(rec: Json) Json {
+    perms := extractStringList(rec.get("permissions"))
+    desc := rec.get("description").kind() == "string" ? jsonValue(rec.text("description")) : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: desc,
+        isSystem: false,
+        systemKey: jsonValue(null),
+        permissions: perms
+    }
+}
+
+func isVisibilityPrincipalKind(kind: string) bool {
+    return kind == "role" || kind == "member" || kind == "api_key"
+}
+
+func resolveVisibilityLabel(db: SqlDb, orgId: string, kind: string, principalId: string) Json {
+    if kind == "role" {
+        return match sqlQueryOne(db, "SELECT name FROM roles WHERE id = $1 AND organization_id = $2", [jsonValue(principalId), jsonValue(orgId)]) {
+            ok(row) => row.text("name") != "" ? jsonValue(row.text("name")) : jsonValue(null),
+            err(_) => jsonValue(null),
+        }
+    }
+    if kind == "member" {
+        return match sqlQueryOne(db, "SELECT email FROM users WHERE id = $1", [jsonValue(principalId)]) {
+            ok(row) => row.present() && row.text("email") != "" ? jsonValue(row.text("email")) : jsonValue(null),
+            err(_) => jsonValue(null),
+        }
+    }
+    if kind == "api_key" {
+        return match sqlQueryOne(db, "SELECT name FROM api_keys WHERE id = $1 AND organization_id = $2", [jsonValue(principalId), jsonValue(orgId)]) {
+            ok(row) => row.present() && row.text("name") != "" ? jsonValue(row.text("name")) : jsonValue(null),
+            err(_) => jsonValue(null),
+        }
+    }
+    return jsonValue(null)
+}
+
+func visibilityScopeId(db: SqlDb, orgId: string, kind: string, principalId: string) string {
+    return match sqlQueryOne(db, "SELECT id FROM cost_visibility_scopes WHERE organization_id = $1 AND principal_kind = $2 AND principal_id = $3", [jsonValue(orgId), jsonValue(kind), jsonValue(principalId)]) {
+        ok(row) => row.text("id"),
+        err(_) => "",
+    }
+}
+
+func serializeVisibilityScope(db: SqlDb, orgId: string, rec: Json) Json {
+    kind := rec.text("principalKind")
+    principalId := rec.text("principalId")
+    savedFilter := rec.get("savedFilterId").kind() == "string" && rec.text("savedFilterId") != ""
+        ? jsonValue(rec.text("savedFilterId"))
+        : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        principalKind: kind,
+        principalId,
+        principalLabel: resolveVisibilityLabel(db, orgId, kind, principalId),
+        costCentreIds: extractStringList(rec.get("costCentreIds")),
+        accountIds: extractStringList(rec.get("accountIds")),
+        savedFilterId: savedFilter,
+        createdAt: isoFromMillis(rec.num("createdAt") * 1000),
+        updatedAt: isoFromMillis(rec.num("updatedAt") * 1000)
+    }
+}
+
+func canManageTeamRole(principal: Principal) bool {
+    return hasPermission(principal, "team:write") || hasPermission(principal, "team:role:write")
+}
+
+func canWriteApiKeys(principal: Principal) bool {
+    return hasPermission(principal, "api_keys:write") || hasPermission(principal, "apikeys:write")
+}
+
+func parsePageInt(raw: string, fallback: number, maxVal: number) number {
+    if trim(raw) == "" { return fallback }
+    parsed := parseNumber(raw)
+    if !finite(parsed) || parsed < 1 { return fallback }
+    floored := floor(parsed)
+    return min(max(floored, 1), maxVal)
+}
+
+func parseTimestampFilter(raw: string) number {
+    v := trim(raw)
+    if v == "" { return 0 }
+    asNum := parseNumber(v)
+    if finite(asNum) && asNum > 0 {
+        return asNum > 1000000000000 ? floor(asNum / 1000) : floor(asNum)
+    }
+    ms := isoMillis(v)
+    if finite(ms) && ms > 0 {
+        return floor(ms / 1000)
+    }
+    return 0
+}
+
+func serializeMfaFactor(rec: Json) Json {
+    issuer := rec.text("totpIssuer") != "" ? jsonValue(rec.text("totpIssuer")) : jsonValue(null)
+    totpUser := rec.text("totpUser") != "" ? jsonValue(rec.text("totpUser")) : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        "type": rec.text("factorType") != "" ? rec.text("factorType") : "totp",
+        createdAt: isoFromMillis(rec.num("createdAt") * 1000),
+        updatedAt: isoFromMillis(rec.num("updatedAt") * 1000),
+        totpIssuer: issuer,
+        totpUser,
+        verified: rec.flag("verified")
+    }
+}
+
+func serializeInvitation(rec: Json) Json {
+    acceptedNum := rec.num("acceptedAt")
+    acceptedVal := acceptedNum > 0 ? jsonValue(isoFromMillis(acceptedNum * 1000)) : jsonValue(null)
+    roleIdVal := rec.text("roleId") != "" ? jsonValue(rec.text("roleId")) : jsonValue(null)
+    roleNameVal := rec.text("roleName") != "" ? jsonValue(rec.text("roleName")) : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        email: rec.text("email"),
+        role: rec.text("role"),
+        roleId: roleIdVal,
+        roleName: roleNameVal,
+        acceptedAt: acceptedVal,
+        expiresAt: isoFromMillis(rec.num("expiresAt") * 1000),
+        createdAt: isoFromMillis(rec.num("createdAt") * 1000)
+    }
+}
+
+func authRoutes() Route[] {
+    return [
+        // 1. GET /api/auth/me -- Current session + onboarding status
+        Route {
+            method: "GET",
+            pattern: "/api/auth/me",
+            auth: "session",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                membership := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT organization_id AS org_id FROM organization_members WHERE user_id = $1 LIMIT 1",
+                    [jsonValue(ctx.principal.userId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                userRow := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT email FROM users WHERE id = $1",
+                    [jsonValue(ctx.principal.userId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                email := userRow.present() && userRow.text("email") != "" ? userRow.text("email") : ctx.principal.email
+                needsOnboarding := !membership.present() || membership.text("org_id") == ""
+                return httpJson(200, Json {
+                    userId: ctx.principal.userId,
+                    email,
+                    needsOnboarding
+                }, Json {})
+            }
+        },
+        // 2. GET /api/auth/orgs -- Organizations the current user belongs to
+        Route {
+            method: "GET",
+            pattern: "/api/auth/orgs",
+            auth: "session",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                return match sqlQuery(
+                    ctx.db,
+                    "SELECT o.id, COALESCE(o.display_name, '') AS name, m.role FROM organization_members m INNER JOIN organizations o ON o.id = m.organization_id WHERE m.user_id = $1 ORDER BY o.created_at DESC",
+                    [jsonValue(ctx.principal.userId)]
+                ) {
+                    err(e) => refusal(broken("[orgs]", e.message)),
+                    ok(rows) => {
+                        var items: Json[] = []
+                        for row in rows {
+                            items.push(Json {
+                                id: row.text("id"),
+                                displayName: row.text("name"),
+                                slug: row.text("slug"),
+                                role: row.text("role")
+                            })
+                        }
+                        return httpJson(200, jsonValue(items), Json {})
+                    },
+                }
+            }
+        },
+        // 3. GET /api/auth/sign-in -- Start the WorkOS sign-in flow
+        Route {
+            method: "GET",
+            pattern: "/api/auth/sign-in",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                state := randomBytesHex(32)
+                returnTo := safeReturnPath(ctx.req.queryParam("return_to"))
+                base := ctx.services.baseUrl != "" ? ctx.services.baseUrl : "http://localhost:3000"
+                envRedirect := envGet("WORKOS_REDIRECT_URI")
+                redirectUri := envRedirect != "" ? envRedirect : base + "/callback"
+                clientId := envGet("WORKOS_CLIENT_ID")
+                authUrl := clientId != ""
+                    ? (ctx.services.identity != null ? ctx.services.identity.url : "https://api.workos.com") + "/user_management/authorize?provider=authkit&client_id=" + encodeUrlComponent(clientId) + "&redirect_uri=" + encodeUrlComponent(redirectUri) + "&state=" + encodeUrlComponent(state)
+                    : redirectUri + "?code=local&state=" + encodeUrlComponent(state)
+                var reply = httpRedirect(302, authUrl, Json {})
+                    .withCookie(formatOAuthCookie(OAUTH_STATE_COOKIE, state, ctx.services.production, OAUTH_COOKIE_MAX_AGE))
+                if returnTo != "" {
+                    reply = reply.withCookie(formatOAuthCookie(RETURN_TO_COOKIE, encodeUrlComponent(returnTo), ctx.services.production, OAUTH_COOKIE_MAX_AGE))
+                }
+                return reply
+            }
+        },
+        // 4. POST /api/auth/sign-out -- Clear the session cookie
+        Route {
+            method: "POST",
+            pattern: "/api/auth/sign-out",
+            auth: "session",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                return expireSessionCookie(httpJson(200, Json { ok: true }, Json {}))
+            }
+        },
+        // 5. GET /callback -- WorkOS OAuth callback
+        Route {
+            method: "GET",
+            pattern: "/callback",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                code := trim(ctx.req.queryParam("code"))
+                if code == "" {
+                    providerErr := trim(ctx.req.queryParam("error"))
+                    if providerErr != "" {
+                        desc := trim(ctx.req.queryParam("error_description"))
+                        reason := escapeHtml(desc != "" ? providerErr + ": " + desc : providerErr)
+                        html := signInFailedHtml("The sign-in provider returned an error instead of completing sign-in: <strong>" + reason + "</strong>.")
+                        return httpReply(400, Json { "content-type": "text/html; charset=UTF-8" }, html)
+                    }
+                    return httpText(400, "Missing code parameter", Json {})
+                }
+
+                cookieState := ctx.req.cookie(OAUTH_STATE_COOKIE)
+                queryState := ctx.req.queryParam("state")
+                alreadyRetried := ctx.req.cookie(OAUTH_RETRY_COOKIE) != ""
+                clearState := clearCookieString(OAUTH_STATE_COOKIE)
+
+                if cookieState == "" || queryState == "" || !timingSafeEqual(cookieState, queryState) {
+                    if !alreadyRetried {
+                        pending := safeReturnPath(ctx.req.cookie(RETURN_TO_COOKIE))
+                        signInUrl := pending != ""
+                            ? "/api/auth/sign-in?return_to=" + encodeUrlComponent(pending)
+                            : "/api/auth/sign-in"
+                        return httpRedirect(302, signInUrl, Json {})
+                            .withCookie(clearState)
+                            .withCookie(formatOAuthCookie(OAUTH_RETRY_COOKIE, "1", ctx.services.production, OAUTH_COOKIE_MAX_AGE))
+                    }
+                    return httpReply(400, Json { "content-type": "text/html; charset=UTF-8" }, signInFailedHtml(""))
+                        .withCookie(clearState)
+                        .withCookie(clearCookieString(OAUTH_RETRY_COOKIE))
+                        .withCookie(clearCookieString(RETURN_TO_COOKIE))
+                }
+
+                if ctx.services.sessionSecret == "" {
+                    return httpText(500, "Session secret not configured", Json {}).withCookie(clearState)
+                }
+
+                stamp := nowUnix(ctx)
+                signedIn := exchangeSignInCode(ctx.services, code)
+                userId := signedIn.text("userId")
+                email := signedIn.text("email")
+                if userId == "" {
+                    return httpReply(400, Json { "content-type": "text/html; charset=UTF-8" }, signInFailedHtml(escapeHtml(signedIn.text("error")) + "."))
+                        .withCookie(clearState)
+                        .withCookie(clearCookieString(OAUTH_RETRY_COOKIE))
+                }
+
+                returnTo := safeReturnPath(ctx.req.cookie(RETURN_TO_COOKIE))
+                target := returnTo != "" ? returnTo : "/"
+                return httpRedirect(302, target, Json {})
+                    .withCookie(clearState)
+                    .withCookie(formatSessionCookie(signedIn.text("cookie"), ctx.services.production, SESSION_COOKIE_MAX_AGE))
+                    .withCookie(clearCookieString(OAUTH_RETRY_COOKIE))
+                    .withCookie(clearCookieString(RETURN_TO_COOKIE))
+            }
+        }
+    ]
+}
+
+func orgProductRoutes() Route[] {
+    return [
+        // 20. GET /api/org/:orgId/products -- Get the apps the organization has turned off
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/products",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rec := getDomainRecord(ctx.db, "org_products", orgId, "policy")
+                disabled := extractStringList(rec.get("disabled"))
+                return httpJson(200, Json { disabled }, Json {})
+            }
+        },
+        // 21. PUT /api/org/:orgId/products -- Set the apps the organization has turned off
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/products",
+            auth: "org",
+            permission: "org:apps:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rawDisabled := ctx.bodyJson.get("disabled")
+                if rawDisabled.kind() != "array" { return jsonError(400, "disabled must be a list of app ids") }
+                for item in rawDisabled.list() {
+                    if item.asText() == "infrastructure" { return jsonError(400, "The infrastructure app cannot be turned off") }
+                    if item.kind() != "string" || !includes(switchableApps(), item.asText()) {
+                        return jsonError(400, "Unknown app: " + (item.kind() == "string" ? item.asText() : item.kind()))
+                    }
+                }
+                var disabled: string[] = []
+                for id in switchableApps() { if includes(extractStringList(rawDisabled), id) { disabled.push(id) } }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, "org_products", orgId, "policy", Json { disabled }, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to update product settings")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "product_settings.update", "product_settings", orgId, Json { disabled })
+                return httpJson(200, Json { disabled }, Json {})
+            }
+        }
+    ]
+}
+
+func costVisibilityRoutes() Route[] {
+    return [
+        // 22. GET /api/org/:orgId/cost-visibility -- List cost visibility scopes
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/cost-visibility",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                records := listDomainRecords(ctx.db, "cost_visibility_scope", orgId)
+                var scopes: Json[] = []
+                for rec in records {
+                    scopes.push(serializeVisibilityScope(ctx.db, orgId, rec))
+                }
+                return httpJson(200, Json { scopes }, Json {})
+            }
+        },
+        // 23. PUT /api/org/:orgId/cost-visibility -- Create or replace a cost visibility scope
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/cost-visibility",
+            auth: "org",
+            permission: "team:role:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Expected a JSON object.")
+                }
+                kind := trim(ctx.bodyJson.text("principalKind"))
+                if !isVisibilityPrincipalKind(kind) {
+                    return jsonError(400, "principalKind must be role, member or api_key.")
+                }
+                principalId := trim(ctx.bodyJson.text("principalId"))
+                if principalId == "" {
+                    return jsonError(400, "principalId is required.")
+                }
+
+                rawCentres := ctx.bodyJson.get("costCentreIds")
+                var costCentreIds: string[] = []
+                if rawCentres.present() {
+                    if rawCentres.kind() != "array" {
+                        return jsonError(400, "costCentreIds must be a list of ids.")
+                    }
+                    for x in rawCentres.list() {
+                        if x.kind() != "string" || trim(x.asText()) == "" {
+                            return jsonError(400, "costCentreIds must be a list of ids.")
+                        }
+                        v := trim(x.asText())
+                        if !includes(costCentreIds, v) { costCentreIds.push(v) }
+                    }
+                    if costCentreIds.length > MAX_VISIBILITY_ITEMS {
+                        return jsonError(400, "costCentreIds may name at most 50 items.")
+                    }
+                }
+
+                rawAccounts := ctx.bodyJson.get("accountIds")
+                var accountIds: string[] = []
+                if rawAccounts.present() {
+                    if rawAccounts.kind() != "array" {
+                        return jsonError(400, "accountIds must be a list of ids.")
+                    }
+                    for x in rawAccounts.list() {
+                        if x.kind() != "string" || trim(x.asText()) == "" {
+                            return jsonError(400, "accountIds must be a list of ids.")
+                        }
+                        v := trim(x.asText())
+                        if !includes(accountIds, v) { accountIds.push(v) }
+                    }
+                    if accountIds.length > MAX_VISIBILITY_ITEMS {
+                        return jsonError(400, "accountIds may name at most 50 items.")
+                    }
+                }
+
+                rawFilter := ctx.bodyJson.get("savedFilterId")
+                var savedFilterId = ""
+                if rawFilter.present() {
+                    if rawFilter.kind() != "string" || trim(rawFilter.asText()) == "" {
+                        return jsonError(400, "savedFilterId must be a saved filter id or null.")
+                    }
+                    savedFilterId = trim(rawFilter.asText())
+                }
+
+                canTeam := canManageTeamRole(ctx.principal)
+                if kind == "role" {
+                    if !canTeam {
+                        return jsonError(403, "Missing permission: team:role:write")
+                    }
+                    role := findRole(ctx.services, orgId, principalId)
+                    if !role.present() { return jsonError(404, "Role not found.") }
+                    if role.text("systemKey") == "owner" {
+                        return jsonError(400, "The Owner role always sees all costs and cannot be scoped.")
+                    }
+                } else if kind == "member" {
+                    if !canTeam {
+                        return jsonError(403, "Missing permission: team:role:write")
+                    }
+                    memberRow := match sqlQueryOne(
+                        ctx.db,
+                        "SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2",
+                        [jsonValue(orgId), jsonValue(principalId)]
+                    ) {
+                        ok(r) => r,
+                        err(_) => jsonValue(null),
+                    }
+                    if !memberRow.present() || memberRow.text("role") == "" {
+                        return jsonError(404, "Member not found.")
+                    }
+                    if isOwner(ctx.services, orgId, principalId) {
+                        return jsonError(400, "Owners always see all costs and cannot be scoped.")
+                    }
+                } else {
+                    keyRow := match sqlQueryOne(
+                        ctx.db,
+                        "SELECT id, user_id FROM api_keys WHERE id = $1 AND organization_id = $2 AND revoked_at IS NULL",
+                        [jsonValue(principalId), jsonValue(orgId)]
+                    ) {
+                        ok(r) => r,
+                        err(_) => jsonValue(null),
+                    }
+                    if !keyRow.present() || keyRow.text("id") == "" {
+                        return jsonError(404, "API key not found.")
+                    }
+                    ownKey := keyRow.text("user_id") == ctx.principal.userId && canWriteApiKeys(ctx.principal)
+                    if !canTeam && !ownKey {
+                        return jsonError(403, "Missing permission: team:role:write (or apikeys:write on your own key)")
+                    }
+                }
+
+                for accId in accountIds {
+                    accRow := match sqlQueryOne(
+                        ctx.db,
+                        "SELECT id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                        [jsonValue(accId), jsonValue(orgId)]
+                    ) {
+                        ok(r) => r,
+                        err(_) => jsonValue(null),
+                    }
+                    if !accRow.present() || accRow.text("id") == "" {
+                        return jsonError(400, "One of the accounts is not connected to this organization.")
+                    }
+                }
+
+                existingId := visibilityScopeId(ctx.db, orgId, kind, principalId)
+                scopeId := existingId != "" ? existingId : uuid()
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, "cost_visibility_scope", orgId, scopeId, Json {
+                    principalKind: kind,
+                    principalId,
+                    costCentreIds,
+                    accountIds,
+                    savedFilterId: savedFilterId != "" ? jsonValue(savedFilterId) : jsonValue(null),
+                    createdByUserId: ctx.principal.userId
+                }, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to save cost visibility scope")
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_visibility.update", "cost_visibility_scope", scopeId, Json {
+                    principalKind: kind,
+                    principalId,
+                    costCentres: costCentreIds.length,
+                    accounts: accountIds.length,
+                    savedFilterId: savedFilterId != "" ? jsonValue(savedFilterId) : jsonValue(null)
+                })
+                return httpJson(200, serializeVisibilityScope(ctx.db, orgId, saved), Json {})
+            }
+        },
+        // 24. DELETE /api/org/:orgId/cost-visibility/:principalKind/:principalId -- Remove a cost visibility scope
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/cost-visibility/:principalKind/:principalId",
+            auth: "org",
+            permission: "team:role:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                kind := paramOf(ctx, "principalKind")
+                principalId := paramOf(ctx, "principalId")
+                if !isVisibilityPrincipalKind(kind) {
+                    return jsonError(400, "principalKind must be role, member or api_key.")
+                }
+                if !canManageTeamRole(ctx.principal) {
+                    if kind != "api_key" {
+                        return jsonError(403, "Missing permission: team:role:write")
+                    }
+                    keyRow := match sqlQueryOne(
+                        ctx.db,
+                        "SELECT id, user_id FROM api_keys WHERE id = $1 AND organization_id = $2",
+                        [jsonValue(principalId), jsonValue(orgId)]
+                    ) {
+                        ok(r) => r,
+                        err(_) => jsonValue(null),
+                    }
+                    if !keyRow.present() || keyRow.text("user_id") != ctx.principal.userId || !canWriteApiKeys(ctx.principal) {
+                        return jsonError(403, "Missing permission: team:role:write (or apikeys:write on your own key)")
+                    }
+                }
+
+                scopeId := visibilityScopeId(ctx.db, orgId, kind, principalId)
+                if scopeId == "" {
+                    return jsonError(404, "Cost visibility scope not found")
+                }
+                deleted := deleteDomainRecord(ctx.db, "cost_visibility_scope", orgId, scopeId)
+                if !deleted {
+                    return jsonError(404, "Cost visibility scope not found")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_visibility.delete", "cost_visibility_scope", scopeId, Json {
+                    principalKind: kind,
+                    principalId
+                })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+func apiKeyExtraRoutes() Route[] {
+    return [
+        // 39. POST /api/api-keys/revoke -- Revoke an API key you hold
+        Route {
+            method: "POST",
+            pattern: "/api/api-keys/revoke",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                rawKey := trim(ctx.bodyJson.text("key"))
+                if rawKey == "" {
+                    return jsonError(400, "key is required")
+                }
+                keyHash := keyedHash(rawKey, "api-key", ctx.services)
+                row := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, organization_id AS org_id, name, prefix AS key_prefix FROM api_keys WHERE hashed_key = $1 AND revoked_at IS NULL",
+                    [jsonValue(keyHash)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                if !row.present() || row.text("id") == "" {
+                    return httpJson(200, Json { revoked: false }, Json {})
+                }
+                keyId := row.text("id")
+                orgId := row.text("org_id")
+                stamp := nowUnix(ctx)
+                revoked := match sqlExec(
+                    ctx.db,
+                    "UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
+                    [jsonValue(isoAt(stamp)), jsonValue(keyId)]
+                ) {
+                    ok(info) => info.num("rowCount") > 0,
+                    err(_) => false,
+                }
+                if revoked {
+                    base := emptyPrincipal()
+                    keyPrincipal := Principal {
+                        authenticated: true,
+                        kind: "api_key",
+                        userId: "",
+                        email: "",
+                        sessionId: "",
+                        orgId,
+                        role: "api_key",
+                        permissions: base.permissions,
+                        apiKeyId: keyId,
+                        agentId: "",
+                        scopes: base.scopes,
+                        refreshedSessionCookie: ""
+                    }
+                    recordAuditEvent(ctx.services, orgId, keyPrincipal, "api_key.revoke", "api_key", keyId, Json {
+                        name: row.text("name"),
+                        prefix: row.text("key_prefix"),
+                        via: "possession"
+                    })
+                }
+                return httpJson(200, Json { revoked }, Json {})
+            }
+        },
+        // 40. POST /api/org/:orgId/api-keys/:id/revoke -- Revoke an API key
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/api-keys/:id/revoke",
+            auth: "org",
+            permission: "apikeys:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                keyId := paramOf(ctx, "id")
+                existing := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id FROM api_keys WHERE id = $1 AND organization_id = $2",
+                    [jsonValue(keyId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                if !existing.present() || existing.text("id") == "" {
+                    return jsonError(404, "API key not found")
+                }
+                stamp := nowUnix(ctx)
+                updated := match sqlExec(
+                    ctx.db,
+                    "UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND organization_id = $3 AND revoked_at IS NULL",
+                    [jsonValue(isoAt(stamp)), jsonValue(keyId), jsonValue(orgId)]
+                ) {
+                    ok(_) => true,
+                    err(_) => false,
+                }
+                if !updated {
+                    return jsonError(500, "Failed to revoke API key")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "api_key.revoke", "api_key", keyId, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 41. POST /api/org/:orgId/api-keys/:id/rotate -- Rotate an API key (revokes old, returns new)
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/api-keys/:id/rotate",
+            auth: "org",
+            permission: "apikeys:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                keyId := paramOf(ctx, "id")
+                existing := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, name, scopes, expires_at FROM api_keys WHERE id = $1 AND organization_id = $2",
+                    [jsonValue(keyId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                if !existing.present() || existing.text("id") == "" {
+                    return jsonError(404, "API key not found")
+                }
+
+                stamp := nowUnix(ctx)
+                revokedOk := match sqlExec(
+                    ctx.db,
+                    "UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND organization_id = $3 AND revoked_at IS NULL",
+                    [jsonValue(isoAt(stamp)), jsonValue(keyId), jsonValue(orgId)]
+                ) {
+                    ok(_) => true,
+                    err(_) => false,
+                }
+                if !revokedOk {
+                    return jsonError(500, "Failed to revoke existing API key")
+                }
+
+                name := existing.text("name")
+                scopes := stringsOf(jsonColumn(existing, "scopes"))
+                expiresAt := secondsOf(existing, "expires_at")
+                issued := issueApiKey(ctx.services, orgId, ctx.principal.userId, name, scopes, expiresAt)
+                if issued.id == "" {
+                    return jsonError(500, "Failed to create rotated API key")
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "api_key.rotate", "api_key", issued.id, Json {
+                    previousKeyId: keyId,
+                    name
+                })
+                return httpJson(200, Json { id: issued.id, key: issued.token }, Json {})
+            }
+        }
+    ]
+}
+
+func auditAndAdminRoutes() Route[] {
+    return [
+        // 42. GET /api/org/:orgId/audit-logs -- List audit log entries (paginated, filterable)
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/audit-logs",
+            auth: "org",
+            permission: "audit:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                page := parsePageInt(ctx.req.queryParam("page"), 1, 1000000)
+                pageSize := parsePageInt(ctx.req.queryParam("pageSize"), 25, MAX_AUDIT_PAGE_SIZE)
+                actionFilter := trim(ctx.req.queryParam("action"))
+                entityTypeFilter := trim(ctx.req.queryParam("entityType"))
+                userIdFilter := trim(ctx.req.queryParam("userId"))
+                apiKeyIdFilter := trim(ctx.req.queryParam("apiKeyId"))
+                fromStamp := parseTimestampFilter(ctx.req.queryParam("from"))
+                toStamp := parseTimestampFilter(ctx.req.queryParam("to"))
+
+                var whereSql = "a.organization_id = $1"
+                var filterParams: Json[] = [jsonValue(orgId)]
+                var idx = 2
+
+                if actionFilter != "" {
+                    whereSql = whereSql + " AND a.action = $" + idx
+                    filterParams.push(jsonValue(actionFilter))
+                    idx = idx + 1
+                }
+                if entityTypeFilter != "" {
+                    whereSql = whereSql + " AND a.entity_type = $" + idx
+                    filterParams.push(jsonValue(entityTypeFilter))
+                    idx = idx + 1
+                }
+                if userIdFilter != "" {
+                    whereSql = whereSql + " AND a.user_id = $" + idx
+                    filterParams.push(jsonValue(userIdFilter))
+                    idx = idx + 1
+                }
+                if apiKeyIdFilter != "" {
+                    whereSql = whereSql + " AND a.api_key_id = $" + idx
+                    filterParams.push(jsonValue(apiKeyIdFilter))
+                    idx = idx + 1
+                }
+                if fromStamp > 0 {
+                    whereSql = whereSql + " AND a.created_at >= $" + idx
+                    filterParams.push(jsonValue(isoAt(fromStamp)))
+                    idx = idx + 1
+                }
+                if toStamp > 0 {
+                    whereSql = whereSql + " AND a.created_at <= $" + idx
+                    filterParams.push(jsonValue(isoAt(toStamp)))
+                    idx = idx + 1
+                }
+
+                total := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT COUNT(*) AS cnt FROM audit_logs a WHERE " + whereSql,
+                    filterParams
+                ) {
+                    ok(row) => row.present() ? row.num("cnt") : 0,
+                    err(_) => 0,
+                }
+
+                var listParams: Json[] = []
+                for p in filterParams { listParams.push(p) }
+                limitParamIdx := idx
+                offsetParamIdx := idx + 1
+                offset := (page - 1) * pageSize
+                listParams.push(jsonValue(pageSize))
+                listParams.push(jsonValue(offset))
+
+                listSql := "SELECT a.id, a.user_id, a.api_key_id, a.action, a.entity_type, a.entity_id, a.metadata, a.ip_address, a.created_at, u.display_name, u.email, k.name AS api_key_name, k.prefix AS api_key_prefix FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id LEFT JOIN api_keys k ON k.id = a.api_key_id WHERE " + whereSql + " ORDER BY a.created_at DESC LIMIT $" + limitParamIdx + " OFFSET $" + offsetParamIdx
+
+                return match sqlQuery(ctx.db, listSql, listParams) {
+                    err(e) => refusal(broken("[orgs]", e.message)),
+                    ok(rows) => {
+                        var entries: Json[] = []
+                        for row in rows {
+                            entries.push(Json {
+                                id: row.get("id"),
+                                // The owner too when a key did it: the key says which.
+                                userId: row.get("user_id"),
+                                apiKeyId: row.get("api_key_id"),
+                                action: row.get("action"),
+                                entityType: row.get("entity_type"),
+                                entityId: row.get("entity_id"),
+                                metadata: jsonColumn(row, "metadata"),
+                                ipAddress: row.get("ip_address"),
+                                createdAt: timeOrNull(row, "created_at"),
+                                userName: row.get("display_name"),
+                                userEmail: row.get("email"),
+                                apiKeyName: row.get("api_key_name"),
+                                apiKeyPrefix: row.get("api_key_prefix")
+                            })
+                        }
+                        return httpJson(200, Json {
+                            entries,
+                            total
+                        }, Json {})
+                    },
+                }
+            }
+        },
+        // 43. GET /api/admin/organizations -- List every organization with billing-relevant state
+        Route {
+            method: "GET",
+            pattern: "/api/admin/organizations",
+            auth: "admin",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                var emptyParams: Json[] = []
+                return match sqlQuery(
+                    ctx.db,
+                    "SELECT o.id, o.display_name, o.complimentary, o.created_at, (SELECT COUNT(*) FROM organization_members m WHERE m.organization_id = o.id) AS member_count, CASE WHEN s.stripe_subscription_id IS NOT NULL AND s.status <> 'incomplete' THEN s.status END AS subscription_status FROM organizations o LEFT JOIN subscriptions s ON s.organization_id = o.id ORDER BY o.created_at ASC",
+                    emptyParams
+                ) {
+                    err(e) => refusal(broken("[orgs]", e.message)),
+                    ok(rows) => {
+                        var orgs: Json[] = []
+                        for row in rows {
+                            status := row.text("subscription_status")
+                            orgs.push(Json {
+                                id: row.text("id"),
+                                displayName: row.text("display_name"),
+                                // SQLite keeps a boolean as 0 or 1.
+                                complimentary: row.flag("complimentary") || row.num("complimentary") == 1,
+                                createdAt: timeOrNull(row, "created_at"),
+                                memberCount: row.num("member_count"),
+                                subscriptionStatus: status != "" ? jsonValue(status) : jsonValue(null)
+                            })
+                        }
+                        return httpJson(200, jsonValue(orgs), Json {})
+                    },
+                }
+            }
+        },
+        // 44. PUT /api/admin/organizations/:orgId/complimentary -- Grant or revoke complimentary access for an org
+        Route {
+            method: "PUT",
+            pattern: "/api/admin/organizations/:orgId/complimentary",
+            auth: "admin",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rawFlag := ctx.bodyJson.get("complimentary")
+                if rawFlag.kind() != "boolean" {
+                    return jsonError(400, "Body must be { complimentary: boolean }")
+                }
+                complimentary := rawFlag.asBool()
+
+                changed := match sqlExec(
+                    ctx.db,
+                    "UPDATE organizations SET complimentary = $1, updated_at = $2 WHERE id = $3",
+                    [jsonValue(complimentary), jsonValue(isoAt(nowUnix(ctx))), jsonValue(orgId)]
+                ) {
+                    ok(info) => info.num("rowCount"),
+                    err(_) => -1,
+                }
+                if changed < 0 { return jsonError(500, "Failed to update complimentary access") }
+                if changed == 0 { return jsonError(404, "Organization not found") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "admin.complimentary.update", "organization", orgId, Json {
+                    complimentary
+                })
+                return httpJson(200, Json { id: orgId, complimentary }, Json {})
+            }
+        }
+    ]
+}
+
+export func wave1_auth_orgDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, authRoutes())
+    routes = appendRoutes(routes, orgProductRoutes())
+    routes = appendRoutes(routes, costVisibilityRoutes())
+    routes = appendRoutes(routes, teamRoutes())
+    routes = appendRoutes(routes, profileRoutes())
+    routes = appendRoutes(routes, invitationRoutes())
+    routes = appendRoutes(routes, apiKeyExtraRoutes())
+    routes = appendRoutes(routes, auditAndAdminRoutes())
+    return Domain { name: "wave1_auth_org", routes }
+}

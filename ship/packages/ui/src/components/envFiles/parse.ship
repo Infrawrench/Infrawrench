@@ -1,0 +1,172 @@
+import { jsonValue } from "std/json"
+import { trim, trimStart, replace, split, join, words, startsWith, indexOf, substring } from "std/str"
+import { includes, map, groupBy } from "std/collections"
+import { validKey, validName, suffix } from "./syntax"
+import { parseValue } from "./values"
+
+func sectionName(text: string) Json {
+    end := indexOf(text,"]")
+    if !startsWith(text,"[") || end < 0 { return jsonValue(null) }
+    rest := trim(suffix(text,end+1))
+    if rest != "" && !startsWith(rest,"#") { return jsonValue(null) }
+    return jsonValue(trim(substring(text,1,end)))
+}
+
+func scope(name: string) Json {
+    if name == "infrawrench" { return Json { settings: true } }
+    if name == "env" || name == "vars" { return Json { vars: name == "vars" } }
+    vars := startsWith(name,"vars.")
+    if !vars && !startsWith(name,"env.") {
+        return Json { message: "Unknown section [" + name + "]: expected [infrawrench], [vars], [env], [vars.<name>] or [env.<name>]" }
+    }
+    env := suffix(name,vars ? 5 : 4)
+    if !validName(env) {
+        return Json { vars, message: "Invalid environment name \"" + env + "\": use letters, digits, - and _" }
+    }
+    return Json { vars, env }
+}
+
+func closingQuote(line: string) bool {
+    var escape = false
+    for ch in split(line,"") {
+        if !escape && ch == "\"" { return true }
+        escape = !escape && ch == "\\"
+    }
+    return false
+}
+
+func assignment(text: string) Json {
+    equals := indexOf(text,"=")
+    if equals <= 0 { return Json {} }
+    names := words(substring(text,0,equals))
+    if names.length == 0 || names.length > 2 || (names.length == 2 && names[0] != "export") { return Json {} }
+    raw := trimStart(suffix(text,equals+1))
+    return Json { key: names[names.length-1], raw }
+}
+
+func problem(section: Json, key: string, value: Json, duplicate: bool) string {
+    if section.flag("settings") {
+        if key != "org" && key != "output" { return "Unknown setting \"" + key + "\": expected org or output" }
+        if value.text("message") != "" { return value.text("message") }
+        return value.text("kind") == "literal" ? "" : "The " + key + " setting takes a plain value"
+    }
+    if !validKey(key) {
+        noun := section.flag("vars") ? "substitution" : "variable"
+        return "Invalid " + noun + " name \"" + key + "\": use letters, digits and _, not starting with a digit"
+    }
+    if value.text("message") != "" { return value.text("message") }
+    if section.flag("vars") && value.text("kind") != "literal" { return key + ": a substitution takes a plain value, not a reference" }
+    return duplicate ? key + " is set twice in this section" : ""
+}
+
+func byScope(rows: Json[]) Json {
+    var result = Json {}
+    for group in groupBy(rows,(row: Json) => row.text("section")) {
+        result = result.set(group[0].text("section"),map(group,(record: Json) => record.get("item")))
+    }
+    return result
+}
+
+func document(header: Json, settings: Json, sections: Json[], rows: Json[]) Json {
+    grouped := byScope(rows)
+    var environments: Json[] = []
+    for group in groupBy(sections,(section: Json) => section.text("env")) {
+        name := group[0].text("env")
+        var env = Json { name, entries: grouped.rows("env." + name) }
+        if grouped.get("vars." + name).present() { env = env.set("vars",grouped.rows("vars." + name)) }
+        for item in group {
+            if item.get("comment").present() && !env.get("comment").exists() { env = env.set("comment",item.text("comment")) }
+        }
+        environments.push(env)
+    }
+    var doc = Json { settings, shared: grouped.rows("env"), environments, vars: grouped.get("vars") }
+    if header.present() { doc = doc.set("header",header) }
+    return doc
+}
+
+export func parseFile(source: string) Json {
+    lines := split(replace(replace(source,"\r\n","\n"),"\r","\n"),"\n")
+    var problems: Json[] = []
+    var settings = Json {}
+    var sections: Json[] = []
+    var rows: Json[] = []
+    var declared: string[] = []
+    var seen: string[] = []
+    var pending: string[] = []
+    var header = jsonValue(null)
+    var active = "env"
+    var section = scope(active)
+    var entries = 0
+    var started = false
+    var i = 0
+    for i < lines.length {
+        line := i+1
+        text := trim(lines[i])
+        i = i+1
+        if startsWith(text,"#") {
+            pending.push(suffix(text,1))
+            continue
+        }
+        name := sectionName(text)
+        var comment = jsonValue(null)
+        if pending.length > 0 {
+            value := join(pending,"\n")
+            if !started && (!name.present() || !header.present()) { header = jsonValue(value) }
+            if started { comment = jsonValue(value) }
+            pending = []
+        }
+        if text == "" { continue }
+        started = true
+        if name.present() {
+            active = name.asText()
+            section = scope(active)
+            if section.text("message") != "" {
+                problems.push(Json { line, message: section.text("message") })
+            } else if section.text("env") != "" {
+                if includes(declared,active) { problems.push(Json { line, message: "[" + active + "] is declared twice" }) }
+                declared.push(active)
+                if comment.present() && !section.flag("vars") { section = section.set("comment",comment) }
+                sections.push(section)
+            }
+            continue
+        }
+        parts := assignment(text)
+        key := parts.text("key")
+        if key == "" {
+            problems.push(Json { line, message: "Expected KEY = value" })
+            continue
+        }
+        var raw = parts.text("raw")
+        if startsWith(raw,"\"") && !closingQuote(suffix(raw,1)) {
+            var multi = [raw]
+            for i < lines.length {
+                next := lines[i]
+                multi.push(next)
+                i = i+1
+                if closingQuote(next) { break }
+            }
+            raw = join(multi,"\n")
+        }
+        value := parseValue(raw)
+        id := active + ":" + key
+        message := problem(section,key,value,includes(seen,id))
+        if message != "" {
+            var issue = Json { line, message }
+            if !section.flag("settings") && !section.flag("vars") { issue = issue.set("key",key) }
+            problems.push(issue)
+        } else if section.flag("settings") {
+            settings = settings.set(key,value.text("value"))
+        } else if section.text("message") == "" {
+            seen.push(id)
+            if !section.flag("vars") { entries = entries+1 }
+            var item = Json { key, value: section.flag("vars") ? value.get("value") : value, line }
+            if comment.present() { item = item.set("comment",comment) }
+            rows.push(Json { section: active, item })
+        }
+    }
+    if !started && pending.length > 0 { header = jsonValue(join(pending,"\n")) }
+    doc := document(header,settings,sections,rows)
+    if entries > 2000 { problems.push(Json { line: 0, message: "Too many variables: at most 2000" }) }
+    if doc.rows("environments").length > 50 { problems.push(Json { line: 0, message: "Too many environments: at most 50" }) }
+    return Json { document: doc, problems }
+}

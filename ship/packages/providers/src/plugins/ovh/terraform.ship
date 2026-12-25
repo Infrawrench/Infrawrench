@@ -1,0 +1,215 @@
+import { jsonValue } from "std/json"
+import { toUpper, replace } from "std/str"
+import { findMatches } from "std/regex"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func ovhStorageRegion(region: string) string {
+    matches := findMatches("^([A-Za-z]+)\\d+$", "", region).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return toUpper(matches[0].list()[1].asText())
+    }
+    return toUpper(region)
+}
+
+func splitRegions(raw: string) string[] {
+    var out: string[] = []
+    matches := findMatches("[^,;\\s]+", "", raw).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            out.push(parts[0].asText())
+        }
+    }
+    return out
+}
+
+export func mapOvhTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    extId := resource.text("externalId")
+
+    if rtId == "instance" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        region := fieldString(fields, "region")
+        flavorName := fieldString(fields, "flavorName")
+        imageName := fieldString(fields, "imageName")
+        if name == "" || region == "" || flavorName == "" || imageName == "" {
+            return jsonValue(null)
+        }
+        return Json {
+            resource: Json {
+                "type": "ovh_cloud_instance",
+                name,
+                attributes: Json {
+                    service_name: tfRef("var.ovh_project_id"),
+                    region: tfStr(region),
+                    name: tfStr(name),
+                    flavor_id: tfRef("var.ovh_instance_flavor_id"),
+                    image_id: tfRef("var.ovh_instance_image_id")
+                },
+                importId: extId,
+                comments: [
+                    "Resolve flavor \"" + flavorName + "\" and image \"" + imageName + "\" via",
+                    "ovh_cloud_instance_flavors / ovh_cloud_instance_images data sources,",
+                    "then set var.ovh_instance_flavor_id and var.ovh_instance_image_id.",
+                    "Import format: service_name/region/instance_id."
+                ]
+            },
+            variables: [
+                Json { name: "ovh_instance_flavor_id", description: "Flavor id for " + flavorName + " in " + region },
+                Json { name: "ovh_instance_image_id", description: "Image id for " + imageName + " in " + region }
+            ]
+        }
+    }
+
+    if rtId == "volume" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        region := fieldString(fields, "region")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if name == "" || region == "" || sizeVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        rawType := fieldString(fields, "type") != "" ? fieldString(fields, "type") : "classic"
+        volType := replace(toUpper(rawType), "-", "_")
+        return Json {
+            resource: Json {
+                "type": "ovh_cloud_storage_block_volume",
+                name,
+                attributes: Json {
+                    service_name: tfRef("var.ovh_project_id"),
+                    name: tfStr(name),
+                    region: tfStr(region),
+                    size: tfNum(sizeVal.asNum()),
+                    volume_type: tfStr(volType == "CLASSIC" ? "CLASSIC" : volType)
+                },
+                importId: extId,
+                comments: ["Import id: service_name/volume_id"]
+            }
+        }
+    }
+
+    if rtId == "private-network" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json {
+            service_name: tfRef("var.ovh_project_id"),
+            name: tfStr(name)
+        }
+        regionsRaw := fieldString(fields, "regions")
+        if regionsRaw != "" {
+            regs := splitRegions(regionsRaw)
+            if regs.length > 0 {
+                var rItems: Json[] = []
+                for r in regs { rItems.push(tfStr(r)) }
+                attributes = attributes.set("regions", tfList(rItems))
+            }
+        }
+        vlanVal := fieldNumber(fields, "vlanId")
+        if vlanVal.kind() == "number" {
+            attributes = attributes.set("vlan_id", tfNum(vlanVal.asNum()))
+        }
+        return Json {
+            resource: Json {
+                "type": "ovh_cloud_project_network_private",
+                name,
+                attributes,
+                importId: extId,
+                comments: ["Import format: service_name/network_id (prepend var.ovh_project_id if needed)."]
+            }
+        }
+    }
+
+    if rtId == "managed-db" {
+        desc := fieldString(fields, "description") != "" ? fieldString(fields, "description") : resource.text("displayName")
+        engine := fieldString(fields, "engine")
+        version := fieldString(fields, "version")
+        plan := fieldString(fields, "plan")
+        region := fieldString(fields, "region")
+        flavor := fieldString(fields, "flavor")
+        ncVal := fieldNumber(fields, "nodeCount")
+        nodeCount := ncVal.kind() == "number" ? ncVal.asNum() : 1
+        if engine == "" || version == "" || plan == "" || region == "" || flavor == "" {
+            return jsonValue(null)
+        }
+        var resObj = Json {
+            "type": "ovh_cloud_project_database",
+            name: desc != "" ? desc : engine,
+            attributes: Json {
+                service_name: tfRef("var.ovh_project_id"),
+                description: tfStr(desc),
+                engine: tfStr(engine),
+                version: tfStr(version),
+                plan: tfStr(plan),
+                flavor: tfStr(flavor),
+                nodes: tfList([tfMap(Json { region: tfStr(region) })])
+            },
+            importId: extId
+        }
+        if nodeCount > 1 {
+            resObj = resObj.set("comments", jsonValue([
+                "Cluster has " + nodeCount + " nodes; expand the nodes list to match",
+                "each node's region/flavor in the OVH control panel."
+            ]))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "object-storage-bucket" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        region := fieldString(fields, "region")
+        if name == "" || region == "" { return jsonValue(null) }
+        s3Region := ovhStorageRegion(region)
+        var comments: string[] = []
+        if region != s3Region {
+            comments.push("Stored region " + region + " mapped to region_name " + s3Region + " for S3 API.")
+        }
+        return Json {
+            resource: Json {
+                "type": "ovh_cloud_project_storage",
+                name,
+                attributes: Json {
+                    service_name: tfRef("var.ovh_project_id"),
+                    region_name: tfStr(s3Region),
+                    name: tfStr(name)
+                },
+                comments
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func ovhTerraformExport() Json {
+    return Json {
+        provider: Json { name: "ovh", source: "ovh/ovh", version: "~> 2.0" },
+        providerConfig: Json {
+            application_key: tfRef("var.ovh_application_key"),
+            application_secret: tfRef("var.ovh_application_secret"),
+            consumer_key: tfRef("var.ovh_consumer_key"),
+            endpoint: tfRef("var.ovh_endpoint")
+        },
+        variables: [
+            Json { name: "ovh_application_key", description: "OVHcloud API application key (AK)" },
+            Json { name: "ovh_application_secret", description: "OVHcloud API application secret (AS)", sensitive: true },
+            Json { name: "ovh_consumer_key", description: "OVHcloud API consumer key (CK)", sensitive: true },
+            Json { name: "ovh_endpoint", description: "OVHcloud API endpoint: ovh-eu, ovh-ca, or ovh-us" },
+            Json { name: "ovh_project_id", description: "OVHcloud Public Cloud project ID (service_name)" }
+        ],
+        supportedResourceTypeIds: [
+            "instance",
+            "volume",
+            "private-network",
+            "managed-db",
+            "object-storage-bucket"
+        ]
+    }
+}

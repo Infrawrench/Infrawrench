@@ -1,0 +1,444 @@
+import { HttpReply, httpJson } from "std/http"
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { embed } from "std/embed"
+import { dict, includes, sorted } from "std/collections"
+import { buildAad, encrypt, randomToken, uuid } from "std/crypto"
+import { finite, max, min, parseNumber } from "std/math"
+import { compareLabels } from "std/intl"
+import { len, stripPrefix, stripSuffix, substring, toLower, trim } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { sendTestEvent } from "./events"
+import { inOrder } from "./ordered"
+import { deleteDomainRecord, getDomainRecord, nowUnix, upsertDomainRecord } from "./store"
+import { isTrue } from "./team"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+
+// Subscriptions to what happens in an organization, and the log of what was
+// sent. `events.ship` queues and sends.
+
+const MOST = 25
+const MOST_VALUES = 100
+
+// Every event anyone can subscribe to, with the shape of its data.
+func eventTypes() Json[] { return embed<Json>("./event_types.json").rows("eventTypes") }
+
+func orNull(value: Json) Json { return value.present() && value.asText() != "" ? value : jsonValue(null) }
+
+func subscriptionOf(rec: Json, now: number) Json {
+    to := rec.get("destination")
+    publish := to.text("kind") == "publish"
+    old := rec.num("previousSecretExpiresAtSec") * 1000
+    return Json {
+        id: rec.get("id"),
+        name: rec.get("name"),
+        enabled: rec.flag("enabled"),
+        destination: publish ? Json { kind: "publish", accountId: to.text("accountId"), resourceTypeId: to.text("resourceTypeId"), resourceId: to.text("resourceId") } : Json { kind: "webhook", url: to.text("url") },
+        destinationLabel: rec.text("destinationLabel"),
+        eventTypes: jsonValue(stringsOf(rec.get("eventTypes"))),
+        minSeverity: includes(["info", "warning", "critical"], rec.text("minSeverity")) ? rec.get("minSeverity") : jsonValue(null),
+        accountIds: jsonValue(stringsOf(rec.get("accountIds"))),
+        environments: jsonValue(stringsOf(rec.get("environments"))),
+        secretHint: orNull(rec.get("secretHint")),
+        previousSecretExpiresAt: old > now ? jsonValue(isoFromMillis(old)) : jsonValue(null),
+        disabledReason: orNull(rec.get("disabledReason")),
+        disabledAt: orNull(rec.get("disabledAt")),
+        consecutiveFailures: rec.num("consecutiveFailures"),
+        failingSince: orNull(rec.get("failingSince")),
+        lastSuccessAt: orNull(rec.get("lastSuccessAt")),
+        lastFailureAt: orNull(rec.get("lastFailureAt")),
+        createdAt: isoFromMillis(rec.num("createdAt") * 1000),
+        updatedAt: isoFromMillis(rec.num("updatedAt") * 1000)
+    }
+}
+
+func deliveryOf(row: Json) Json {
+    waiting := includes(["pending", "retrying"], row.text("state"))
+    return Json {
+        id: row.get("id"),
+        subscriptionId: row.get("subscription_id"),
+        eventId: row.get("event_id"),
+        eventType: row.get("event_type"),
+        state: row.get("state"),
+        attemptCount: row.num("attempt_count"),
+        nextAttemptAt: waiting ? timeOrNull(row, "next_attempt_at") : jsonValue(null),
+        lastAttemptAt: timeOrNull(row, "last_attempt_at"),
+        deliveredAt: timeOrNull(row, "delivered_at"),
+        responseStatus: row.get("response_status").present() ? row.get("response_status") : jsonValue(null),
+        responseExcerpt: row.get("response_excerpt").present() ? row.get("response_excerpt") : jsonValue(null),
+        error: row.get("error").present() ? row.get("error") : jsonValue(null),
+        test: isTrue(row, "is_test"),
+        redeliveryOf: row.get("redelivery_of").present() ? row.get("redelivery_of") : jsonValue(null),
+        attempts: jsonColumn(row, "attempts"),
+        createdAt: timeOrNull(row, "created_at"),
+        payload: jsonColumn(row, "payload")
+    }
+}
+
+// Choices --------------------------------------------------------------------
+
+// The kinds of resource an event can be published to, by "plugin/type".
+func sinkTypes() Json {
+    var out = Json {}
+    plugins := installedPlugins()
+    for id in plugins.keys() {
+        plugin := plugins.getOr(id, null)
+        if plugin == null { continue }
+        for kind in plugin.resourceTypes {
+            if kind.flag("eventSink") { out = out.set(id + "/" + kind.text("id"), Json { typeId: kind.get("id"), pluginName: plugin.manifest.get("displayName"), typeName: kind.get("displayName") }) }
+        }
+    }
+    return out
+}
+
+func sinksOf(db: SqlDb, orgId: string) Json[] {
+    kinds := sinkTypes()
+    var args = [jsonValue(orgId)]
+    var marks = ""
+    for key in kinds.keys() {
+        args.push(kinds.get(key).get("typeId"))
+        marks = marks + (marks != "" ? ", " : "") + "$" + args.length
+    }
+    var out: Json[] = []
+    if marks == "" { return out }
+    for row in rowsOrLog(db, "[events] sinks", "SELECT r.id, r.display_name, r.resource_type_id, r.plugin_id, a.id AS account_id, a.display_name AS account_name FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.resource_type_id IN (" + marks + ") AND r.deleted_at IS NULL AND a.deleted_at IS NULL ORDER BY a.display_name, r.display_name LIMIT 1000", args) {
+        kind := kinds.get(row.text("plugin_id") + "/" + row.text("resource_type_id"))
+        if !kind.present() { continue }
+        out.push(Json {
+            accountId: row.get("account_id"), accountName: row.get("account_name"), pluginId: row.get("plugin_id"), pluginName: kind.get("pluginName"),
+            resourceTypeId: row.get("resource_type_id"), resourceTypeName: kind.get("typeName"), resourceId: row.get("id"), resourceName: row.get("display_name")
+        })
+    }
+    return out
+}
+
+// Every environment a resource's tags or labels name.
+func environmentsOf(db: SqlDb, orgId: string) string[] {
+    seen := dict<bool>()
+    for row in rowsOrLog(db, "[events] environments", "SELECT fields_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL AND (lower(CAST(fields_json AS text)) LIKE '%\"env%' OR lower(CAST(fields_json AS text)) LIKE '%\"stage\"%')", [jsonValue(orgId)]) {
+        fields := jsonColumn(row, "fields_json")
+        for bag in [fields.get("tags"), fields.get("labels")] {
+            if bag.kind() != "object" { continue }
+            for key in bag.keys() {
+                if includes(["env", "environment", "stage"], toLower(key)) && bag.get(key).present() && trim(bag.get(key).asText()) != "" { seen.put(trim(bag.get(key).asText()), true) }
+            }
+        }
+    }
+    var out: string[] = []
+    for name in sorted(seen.keys(), (a: string, b: string) => compareLabels(a, b)) { if out.length < 200 { out.push(name) } }
+    return out
+}
+
+func options(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    found := findRows(ctx.db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name", [jsonValue(orgId)])
+    if found.problem != "" { return refusal(broken("[events]", found.problem)) }
+    var accounts: Json[] = []
+    for row in found.rows { accounts.push(Json { id: row.get("id"), name: row.get("display_name"), pluginId: row.get("plugin_id") }) }
+    return httpJson(200, Json { accounts, environments: environmentsOf(ctx.db, orgId), sinks: sinksOf(ctx.db, orgId), canSubscribeToCost: hasPermission(ctx.principal, "costs:read") }, Json {})
+}
+
+// What somebody sent ---------------------------------------------------------
+
+func listProblem(body: Json, key: string) bool {
+    value := body.get(key)
+    if !value.exists() { return false }
+    if value.kind() != "array" { return true }
+    for one in value.list() { if one.kind() != "string" { return true } }
+    return false
+}
+
+func distinct(value: Json) string[] {
+    var out: string[] = []
+    for one in stringsOf(value) { if trim(one) != "" && !includes(out, trim(one)) { out.push(trim(one)) } }
+    return out
+}
+
+// A whole subscription as it was sent, tidied, or what is wrong with it.
+export func readSubscription(body: Json) Outcome {
+    if body.kind() != "object" { return refused(400, "Request body must be an object") }
+    if body.get("name").kind() != "string" { return refused(400, "name is required") }
+    if body.get("enabled").exists() && body.get("enabled").kind() != "boolean" { return refused(400, "enabled must be a boolean") }
+    for key in ["eventTypes", "accountIds", "environments"] { if listProblem(body, key) { return refused(400, "eventTypes, accountIds and environments must be arrays of strings") } }
+    severity := body.get("minSeverity")
+    if severity.present() && !(severity.kind() == "string" && includes(["info", "warning", "critical"], severity.asText())) { return refused(400, "minSeverity must be info, warning, critical or null") }
+    to := body.get("destination")
+    if to.kind() != "object" { return refused(400, "destination is required") }
+    var destination = Json {}
+    if to.get("kind").kind() == "string" && to.text("kind") == "webhook" {
+        if to.get("url").kind() != "string" { return refused(400, "destination.url is required") }
+        destination = Json { kind: "webhook", url: to.get("url") }
+    } else if to.get("kind").kind() == "string" && to.text("kind") == "publish" {
+        for key in ["accountId", "resourceTypeId", "resourceId"] { if to.get(key).kind() != "string" { return refused(400, "destination.accountId, resourceTypeId and resourceId are required") } }
+        destination = Json { kind: "publish", accountId: to.get("accountId"), resourceTypeId: to.get("resourceTypeId"), resourceId: to.get("resourceId") }
+    } else { return refused(400, "destination.kind must be \"webhook\" or \"publish\"") }
+    return done(Json {
+        name: trim(body.text("name")), enabled: !body.get("enabled").exists() || body.flag("enabled"), destination,
+        eventTypes: jsonValue(distinct(body.get("eventTypes"))), minSeverity: severity.present() ? severity : jsonValue(null),
+        accountIds: jsonValue(distinct(body.get("accountIds"))), environments: jsonValue(distinct(body.get("environments")))
+    })
+}
+
+// What is wrong with one that has the right shape, or "".
+export func subscriptionProblem(sent: Json) string {
+    if sent.text("name") == "" { return "Give the subscription a name." }
+    if len(sent.text("name")) > 120 { return "Keep the name under 120 characters." }
+    var known: string[] = []
+    for one in eventTypes() { known.push(one.text("type")) }
+    for one in stringsOf(sent.get("eventTypes")) { if !includes(known, one) { return "Unknown event type \"" + one + "\"." } }
+    for key in ["eventTypes", "accountIds", "environments"] { if sent.rows(key).length > MOST_VALUES { return "A filter takes at most " + MOST_VALUES + " values." } }
+    to := sent.get("destination")
+    if to.text("kind") == "publish" { return to.text("accountId") == "" || to.text("resourceTypeId") == "" || to.text("resourceId") == "" ? "Pick an account and a resource to publish to." : "" }
+    url := resolveUrl(to.text("url"), "")
+    if !url.present() { return "Enter a full https:// URL." }
+    if url.text("scheme") != "https" { return "Webhook URLs must use https." }
+    if url.flag("credentials") { return "Put credentials in your receiver, not the URL." }
+    return len(to.text("url")) > 2048 ? "That URL is too long." : ""
+}
+
+// No event types means every event, so the ones with money too.
+func hearsCosts(kinds: string[]) bool {
+    if kinds.length == 0 { return true }
+    for one in eventTypes() { if one.flag("carriesCost") && includes(kinds, one.text("type")) { return true } }
+    return false
+}
+
+// How the place it goes to reads in lists.
+func labelOf(ctx: RouteContext, orgId: string, to: Json) Outcome {
+    if to.text("kind") == "webhook" {
+        url := resolveUrl(to.text("url"), "")
+        dial := dialAddress("Webhook host", stripSuffix(stripPrefix(url.text("hostname"), "["), "]"))
+        // Every send is checked again; this only says so before it is saved.
+        return dial.problem != "" ? refused(400, dial.problem) : done(jsonValue(url.text("hostname") + (url.text("port") != "" ? ":" + url.text("port") : "")))
+    }
+    found := findRow(ctx.db, "SELECT r.display_name, r.resource_type_id, r.plugin_id, a.display_name AS account_name FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.id = $1 AND r.account_id = $2 AND r.organization_id = $3 AND r.deleted_at IS NULL AND a.deleted_at IS NULL", [to.get("resourceId"), to.get("accountId"), jsonValue(orgId)])
+    if found.problem != "" { return broken("[events]", found.problem) }
+    row := found.row
+    if !row.present() || row.text("resource_type_id") != to.text("resourceTypeId") { return refused(400, "That resource is not in one of this organization's accounts.") }
+    kind := sinkTypes().get(row.text("plugin_id") + "/" + row.text("resource_type_id"))
+    if !kind.present() { return refused(400, "That resource type cannot receive events.") }
+    return done(jsonValue(kind.text("pluginName") + " · " + row.text("account_name") + " · " + kind.text("typeName") + " " + row.text("display_name")))
+}
+
+func labelled(ctx: RouteContext, orgId: string, sent: Json) Outcome {
+    problem := subscriptionProblem(sent)
+    if problem != "" { return refused(400, problem) }
+    if !hasPermission(ctx.principal, "costs:read") && hearsCosts(stringsOf(sent.get("eventTypes"))) {
+        return refused(403, "Cost events carry spend, so receiving them needs the costs:read permission. Pick event types that exclude cost events, or ask someone who can read costs.")
+    }
+    for id in stringsOf(sent.get("accountIds")) {
+        found := findRow(ctx.db, "SELECT id FROM accounts WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+        if found.problem != "" { return broken("[events]", found.problem) }
+        if !found.row.present() { return refused(400, "One of the filtered accounts is not in this organization.") }
+    }
+    label := labelOf(ctx, orgId, sent.get("destination"))
+    return label.problem != "" ? label : done(sent.set("destinationLabel", label.value))
+}
+
+// Subscriptions --------------------------------------------------------------
+
+func recordOf(ctx: RouteContext) Json { return getDomainRecord(ctx.db, "event_subscriptions", paramOf(ctx, "orgId"), paramOf(ctx, "id")) }
+
+func audited(ctx: RouteContext, action: string, id: string, metadata: Json) { recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "event_subscription." + action, "event-subscription", id, metadata) }
+
+func save(ctx: RouteContext, id: string, record: Json) Outcome {
+    saved := upsertDomainRecord(ctx.db, "event_subscriptions", paramOf(ctx, "orgId"), id, record, nowUnix(ctx))
+    return saved.text("id") != "" ? done(subscriptionOf(saved, currentMillis(ctx.services))) : broken("[events]", "the subscription was not saved")
+}
+
+// A new signing secret, sealed for storing; the secret itself is in `more`.
+func newSecret(ctx: RouteContext, id: string) Outcome {
+    secret := randomToken("iwhsec_", 32)
+    return match encrypt(secret, ctx.services.encryptionKey, buildAad("event-subscription", id, "secret")) {
+        ok(sealed) => Outcome { value: Json { encryptedSecret: sealed.ciphertext, secretIv: sealed.iv, secretHint: substring(secret, len(secret) - 4, len(secret)) }, status: 200, problem: "", more: Json { secret } },
+        err(e) => broken("[events]", e.message),
+    }
+}
+
+func create(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    read := readSubscription(ctx.bodyJson)
+    if read.problem != "" { return refusal(read) }
+    sent := labelled(ctx, orgId, read.value)
+    if sent.problem != "" { return refusal(sent) }
+    id := uuid()
+    webhook := sent.value.get("destination").text("kind") == "webhook"
+    signing := webhook ? newSecret(ctx, id) : done(Json {})
+    if signing.problem != "" { return refusal(signing) }
+    // Its place is taken first, turned off, so two at once can't pass the limit.
+    var full = false
+    failed := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "event-subscriptions:" + orgId)
+        held := rowsIn(batch, "SELECT CAST(COUNT(*) AS double precision) AS n FROM event_subscriptions WHERE organization_id = $1", [jsonValue(orgId)])
+        if batch.problem != "" { return }
+        full = held[0].num("n") >= MOST
+        if full { return }
+        now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+        changeIn(batch, "INSERT INTO event_subscriptions (id, organization_id, name, enabled, destination_kind, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)", [jsonValue(id), jsonValue(orgId), sent.value.get("name"), jsonValue(false), sent.value.get("destination").get("kind"), now])
+    })
+    if failed != "" { return refusal(broken("[events]", failed)) }
+    if full { return jsonError(409, "An organization can have at most " + MOST + " event subscriptions.") }
+    made := save(ctx, id, sent.value.merge(signing.value).merge(Json { consecutiveFailures: 0, createdByUserId: ctx.principal.userId }))
+    if made.problem != "" {
+        _gone := deleteDomainRecord(ctx.db, "event_subscriptions", orgId, id)
+        return refusal(made)
+    }
+    audited(ctx, "create", id, Json { name: sent.value.get("name"), destination: sent.value.get("destinationLabel"), eventTypes: sent.value.get("eventTypes") })
+    return httpJson(201, Json { subscription: made.value, secret: webhook ? signing.more.get("secret") : jsonValue(null) }, Json {})
+}
+
+func update(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    read := readSubscription(ctx.bodyJson)
+    if read.problem != "" { return refusal(read) }
+    existing := recordOf(ctx)
+    if existing.text("id") == "" { return jsonError(404, "Event subscription not found.") }
+    if read.value.get("destination").text("kind") != existing.get("destination").text("kind") { return jsonError(400, "A subscription's destination kind cannot change. Create a new subscription instead.") }
+    sent := labelled(ctx, orgId, read.value)
+    if sent.problem != "" { return refusal(sent) }
+    none := jsonValue(null)
+    // Turned back on, it starts with a clean record.
+    fresh := sent.value.flag("enabled") && !existing.flag("enabled") ? Json { disabledReason: none, disabledAt: none, consecutiveFailures: 0, failingSince: none } : Json {}
+    made := save(ctx, existing.text("id"), existing.merge(sent.value).merge(fresh))
+    if made.problem != "" { return refusal(made) }
+    audited(ctx, "update", existing.text("id"), Json { name: sent.value.get("name"), enabled: sent.value.get("enabled"), eventTypes: sent.value.get("eventTypes") })
+    return httpJson(200, made.value, Json {})
+}
+
+func reroll(ctx: RouteContext) HttpReply {
+    existing := recordOf(ctx)
+    if existing.text("id") == "" { return jsonError(404, "Event subscription not found.") }
+    if existing.get("destination").text("kind") != "webhook" { return jsonError(400, "Only webhook subscriptions are signed.") }
+    signing := newSecret(ctx, existing.text("id"))
+    if signing.problem != "" { return refusal(signing) }
+    // The old one signs too for a day, so the receiver can be changed in between.
+    made := save(ctx, existing.text("id"), existing.merge(signing.value).merge(Json {
+        previousEncryptedSecret: existing.get("encryptedSecret"), previousSecretIv: existing.get("secretIv"), previousSecretExpiresAtSec: nowUnix(ctx) + 86400
+    }))
+    if made.problem != "" { return refusal(made) }
+    audited(ctx, "reroll_secret", existing.text("id"), Json {})
+    return httpJson(200, Json { subscription: made.value, secret: signing.more.get("secret") }, Json {})
+}
+
+func remove(ctx: RouteContext) HttpReply {
+    id := paramOf(ctx, "id")
+    if recordOf(ctx).text("id") == "" { return jsonError(404, "Event subscription not found") }
+    _log := rowsOrLog(ctx.db, "[events]", "DELETE FROM event_deliveries WHERE organization_id = $1 AND subscription_id = $2 RETURNING id", [jsonValue(paramOf(ctx, "orgId")), jsonValue(id)])
+    if !deleteDomainRecord(ctx.db, "event_subscriptions", paramOf(ctx, "orgId"), id) { return refusal(broken("[events]", "the subscription was not deleted")) }
+    audited(ctx, "delete", id, Json {})
+    return httpJson(200, Json { "ok": true }, Json {})
+}
+
+// Deliveries -----------------------------------------------------------------
+
+func deliveryRow(ctx: RouteContext, id: string) Outcome {
+    found := findRow(ctx.db, "SELECT * FROM event_deliveries WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return broken("[events]", found.problem) }
+    return found.row.present() ? done(found.row) : refused(404, "Delivery not found.")
+}
+
+func deliveries(ctx: RouteContext) HttpReply {
+    var args = [jsonValue(paramOf(ctx, "orgId"))]
+    var where = "organization_id = $1"
+    before := ctx.req.queryParam("before")
+    if before != "" && !finite(isoMillis(before)) { return jsonError(400, "before must be an ISO timestamp") }
+    asked := Json { subscription_id: ctx.req.queryParam("subscriptionId"), state: ctx.req.queryParam("state"), event_type: ctx.req.queryParam("eventType") }
+    for column in asked.keys() {
+        if asked.text(column) == "" { continue }
+        args.push(asked.get(column))
+        where = where + " AND " + column + " = $" + args.length
+    }
+    if before != "" {
+        args.push(jsonValue(isoFromMillis(isoMillis(before))))
+        where = where + " AND created_at < $" + args.length
+    }
+    limit := parseNumber(ctx.req.queryParam("limit"))
+    found := findRows(ctx.db, "SELECT * FROM event_deliveries WHERE " + where + " ORDER BY created_at DESC LIMIT " + (ctx.req.queryParam("limit") != "" && finite(limit) ? min(max(limit, 1), 200) : 50), args)
+    if found.problem != "" { return refusal(broken("[events]", found.problem)) }
+    var out: Json[] = []
+    for row in found.rows { out.push(deliveryOf(row)) }
+    return httpJson(200, Json { deliveries: out }, Json {})
+}
+
+// The same event again, as a delivery of its own.
+func redeliver(ctx: RouteContext) HttpReply {
+    original := deliveryRow(ctx, paramOf(ctx, "id"))
+    if original.problem != "" { return refusal(original) }
+    row := original.value
+    id := uuid()
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    failed := match sqlExec(ctx.db, "INSERT INTO event_deliveries (id, organization_id, subscription_id, event_id, event_type, payload, state, next_attempt_at, is_test, redelivery_of, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $7, $7)", [
+        jsonValue(id), row.get("organization_id"), row.get("subscription_id"), row.get("event_id"), row.get("event_type"), jsonValue(jsonColumn(row, "payload").encode()), now, jsonValue(isTrue(row, "is_test")), row.get("id")
+    ]) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+    if failed != "" { return refusal(broken("[events]", failed)) }
+    made := deliveryRow(ctx, id)
+    if made.problem != "" { return refusal(made) }
+    audited(ctx, "redeliver", row.text("subscription_id"), Json { deliveryId: id, redeliveryOf: row.get("id"), eventType: row.get("event_type") })
+    return httpJson(200, Json { delivery: deliveryOf(made.value) }, Json {})
+}
+
+func test(ctx: RouteContext) HttpReply {
+    sub := recordOf(ctx)
+    if sub.text("id") == "" { return jsonError(404, "Event subscription not found.") }
+    sent := deliveryRow(ctx, sendTestEvent(ctx.services, paramOf(ctx, "orgId"), sub))
+    return sent.problem != "" ? refusal(broken("[events]", "the test was not recorded")) : httpJson(200, Json { delivery: deliveryOf(sent.value) }, Json {})
+}
+
+export func eventSubscriptionRoutes() Route[] {
+    route := (method: string, path: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId/event-subscriptions" + path, auth: "org", permission: "org:settings:write", handler }
+    return [
+        Route { method: "GET", pattern: "/api/org/:orgId/event-subscriptions/catalog", auth: "org", permission: "", handler: (_ctx: RouteContext) => httpJson(200, Json { eventTypes: jsonValue(eventTypes()) }, Json {}) },
+        route("GET", "/options", (ctx: RouteContext) => options(ctx)),
+        route("GET", "/deliveries", (ctx: RouteContext) => deliveries(ctx)),
+        route("POST", "/deliveries/:id/redeliver", (ctx: RouteContext) => redeliver(ctx)),
+        route("GET", "", (ctx: RouteContext) => {
+            var subscriptions: Json[] = []
+            for rec in inOrder(ctx.db, "event_subscriptions", "created_at", "event_subscriptions", paramOf(ctx, "orgId")) { subscriptions.push(subscriptionOf(rec, currentMillis(ctx.services))) }
+            return httpJson(200, Json { subscriptions }, Json {})
+        }),
+        route("POST", "", (ctx: RouteContext) => create(ctx)),
+        route("GET", "/:id", (ctx: RouteContext) => {
+            rec := recordOf(ctx)
+            return rec.text("id") == "" ? jsonError(404, "Event subscription not found") : httpJson(200, subscriptionOf(rec, currentMillis(ctx.services)), Json {})
+        }),
+        route("PUT", "/:id", (ctx: RouteContext) => update(ctx)),
+        route("DELETE", "/:id", (ctx: RouteContext) => remove(ctx)),
+        route("POST", "/:id/reroll-secret", (ctx: RouteContext) => reroll(ctx)),
+        route("POST", "/:id/test", (ctx: RouteContext) => test(ctx))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_subscription_is_checked_before_it_is_saved() {
+        body := Json { name: " Hook ", destination: Json { kind: "webhook", url: "https://hooks.example.com/x" }, eventTypes: ["slo.burn_alert", "slo.burn_alert"] }
+        read := readSubscription(body)
+        assertEq(read.value.rows("eventTypes").length, 1)
+        assertEq(subscriptionProblem(read.value), "")
+        problem := (url: string) => subscriptionProblem(readSubscription(body.set("destination", Json { kind: "webhook", url })).value)
+        assertEq(problem("hooks.example.com"), "Enter a full https:// URL.")
+        assertEq(problem("http://hooks.example.com"), "Webhook URLs must use https.")
+        assertEq(problem("https://a:b@hooks.example.com"), "Put credentials in your receiver, not the URL.")
+        assertEq(readSubscription(body.dropKey("destination")).problem, "destination is required")
+        assertEq(subscriptionProblem(readSubscription(body.set("eventTypes", jsonValue(["nope"]))).value), "Unknown event type \"nope\".")
+    }
+
+    [test]
+    func hearing_everything_includes_costs() {
+        assert(hearsCosts([]))
+        assert(hearsCosts(["budget.threshold.crossed"]))
+        assert(!hearsCosts(["slo.burn_alert"]))
+    }
+}

@@ -1,0 +1,10 @@
+import { get as envGet } from "std/env"
+import { endsWith, len, substring, trim } from "std/str"
+
+// Where the Git forge is, without a trailing slash.
+export func gitForgeBase() string {
+    var base = trim(envGet("GIT_BASE_URL"))
+    if base == "" { return "https://ombud.io" }
+    for endsWith(base, "/") { base = substring(base, 0, len(base) - 1) }
+    return base
+}

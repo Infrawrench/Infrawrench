@@ -1,0 +1,102 @@
+import { serviceList } from "./catalog"
+import { orgRequest } from "../organization"
+import { trim, toLower, containsText } from "std/str"
+import { jsonField, jsonSubArray } from "std/json"
+import { serviceRoute } from "./api"
+import { ServiceFailure, TierFilter, ScoreBadge } from "./Common"
+
+func filterServices(items: string[], search: string, tier: string) string[] {
+    needle := toLower(trim(search))
+    var result: string[] = []
+    for row in items {
+        if (tier == "" || tier == jsonField(row,"tier")) && (needle == "" || containsText(jsonField(row,"search"),needle)) {
+            result.push(row)
+        }
+    }
+    return result
+}
+
+func ServiceRow(item: string, navigate: (path: string) => void) {
+    badges := jsonSubArray(item,"badges")
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised shadow-card flex flex-col shrink-0">
+            <button class="w-full flex flex-col text-left px-4 py-3" onClick={() => { navigate(serviceRoute(jsonField(item,"id"))) }}>
+                <div class="flex items-center gap-2 w-full">
+                    <span class="font-medium text-sm text-on-surface truncate">{jsonField(item,"name")}</span>
+                    <span class="text-xs text-on-surface-secondary">{jsonField(item,"tierLabel")}</span>
+                    <span class="ml-auto text-xs text-on-surface-faint tabular-nums">{jsonField(item,"memberCount") + " members"}</span>
+                </div>
+                <span class="mt-0.5 text-xs text-on-surface-faint truncate">{jsonField(item,"by")}</span>
+                {badges.length > 0 ? (
+                    <div class="mt-2 flex flex-wrap gap-1.5">
+                        {badges.map((badge) => (<ScoreBadge item={badge} />))}
+                    </div>
+                ) : null}
+            </button>
+        </div>
+    )
+}
+
+export func ServiceList(org: string, token: string, scope: string, navigate: (path: string) => void, create: () => void) {
+    var loaded = ""
+    var attempt = 0
+    var generation = 0
+    var view = ""
+    var search = ""
+    var tier = ""
+    var source = ""
+    if scope != source {
+        source = scope
+        search = ""
+        tier = ""
+    }
+    key := scope + "/" + attempt
+    if loaded != key {
+        loaded = key
+        generation = generation + 1
+        view = ""
+        current := generation
+        oid := org
+        tok := token
+        spawn (() => {
+            data := orgRequest(oid,tok,"GET","/services","")
+            if generation != current { return }
+            cards := orgRequest(oid,tok,"GET","/scorecards","")
+            formatted := serviceList(data,cards)
+            if generation == current { view = formatted }
+        })()
+    }
+    all := jsonSubArray(view,"services")
+    items := filterServices(all,search,tier)
+    return (
+        <section class="flex flex-col shrink-0">
+            <div class="flex items-center justify-between mb-2">
+                <span class="text-xs text-on-surface-faint whitespace-normal">Group resources across providers into the services they make up, with owners, SLOs, runbooks, on-call and cost in one place.</span>
+                <button class="rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-sm text-on-accent shrink-0" onClick={create}>New service</button>
+            </div>
+            <div class="flex gap-2 mb-3">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label htmlFor="service-query" class="text-xs font-medium text-on-surface-secondary mb-1">Search</label>
+                    <input id="service-query" type="search" ariaLabel="Search" placeholder="Name, slug, team or owner" value={search} onInput={(v: string) => { search = v }}
+                        class="w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle" />
+                </div>
+                <div class="w-48 flex flex-col shrink-0">
+                    <TierFilter id="service-tier" value={tier} change={(v: string) => { tier = v }} />
+                </div>
+            </div>
+            {jsonField(view,"error") != "" ? (
+                <ServiceFailure message={jsonField(view,"error")} retry={() => { attempt = attempt + 1 }} />
+            ) : view == "" ? (
+                <span role="status" class="text-sm text-on-surface-faint">Loading services…</span>
+            ) : all.length == 0 ? (
+                <span class="text-sm text-on-surface-faint whitespace-normal">No services yet. Create one, add the resources it is made of, and link its SLOs, runbooks and on-call schedule.</span>
+            ) : items.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No service matches these filters.</span>
+            ) : (
+                <div class="flex flex-col gap-2 shrink-0" role="list">
+                    {items.map((row) => (<ServiceRow item={row} navigate={navigate} />))}
+                </div>
+            )}
+        </section>
+    )
+}

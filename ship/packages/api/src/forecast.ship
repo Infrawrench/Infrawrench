@@ -1,0 +1,284 @@
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { floor, max, round, sqrt, parseNumber } from "std/math"
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { dayPlus, daySpan } from "./ranges"
+import { RateBook, latestRate } from "./currency"
+
+// Where spend is heading, from the trend of the days already billed, and what
+// a scenario somebody wrote would change about it.
+
+// Fewer days than this is no trend, and older days than that say little.
+const FIT_LEAST = 7
+const FIT_MOST = 30
+
+export struct Day {
+    day: string
+    amount: number
+}
+
+export struct TrendLine {
+    found: bool
+    slope: number
+    intercept: number
+    n: number
+    meanX: number
+    sxx: number
+    // How far the days sit from the line.
+    deviation: number
+}
+
+export struct Outlook {
+    known: bool
+    expected: number
+    bounded: bool
+    low: number
+    high: number
+}
+
+func upTo(count: number) number[] {
+    var out: number[] = []
+    for out.length < count { out.push(out.length) }
+    return out
+}
+
+export func daysOf(amounts: Dict<number>) Day[] {
+    var out: Day[] = []
+    for day in sorted(amounts.keys(), (a: string, b: string) => compareText(a, b)) { out.push(Day { day, amount: amounts.getOr(day, 0) }) }
+    return out
+}
+
+// How many standard errors either side cover `level` percent, from the t table.
+export func confidenceSpread(level: number, freedom: number) number {
+    t80 := [3.078, 1.886, 1.638, 1.533, 1.476, 1.44, 1.415, 1.397, 1.383, 1.372, 1.363, 1.356, 1.35, 1.345, 1.341, 1.337, 1.333, 1.33, 1.328, 1.325, 1.323, 1.321, 1.319, 1.318, 1.316, 1.315, 1.314, 1.313, 1.311, 1.31]
+    t90 := [6.314, 2.92, 2.353, 2.132, 2.015, 1.943, 1.895, 1.86, 1.833, 1.812, 1.796, 1.782, 1.771, 1.761, 1.753, 1.746, 1.74, 1.734, 1.729, 1.725, 1.721, 1.717, 1.714, 1.711, 1.708, 1.706, 1.703, 1.701, 1.699, 1.697]
+    t95 := [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.16, 2.145, 2.131, 2.12, 2.11, 2.101, 2.093, 2.086, 2.08, 2.074, 2.069, 2.064, 2.06, 2.056, 2.052, 2.048, 2.045, 2.042]
+    row := level == 95 ? t95 : (level == 90 ? t90 : t80)
+    if freedom >= 1 && freedom <= row.length { return row[floor(freedom) - 1] }
+    return level == 95 ? 1.96 : (level == 90 ? 1.6449 : 1.2816)
+}
+
+export func trendOf(days: Day[]) TrendLine {
+    start := max(0, days.length - FIT_MOST)
+    n := days.length - start
+    if n < FIT_LEAST { return TrendLine { found: false, slope: 0, intercept: 0, n, meanX: 0, sxx: 0, deviation: 0 } }
+    meanX := (n - 1) / 2
+    var sum = 0
+    for x in upTo(n) { sum = sum + days[start + x].amount }
+    meanY := sum / n
+    var sxx = 0
+    var sxy = 0
+    for x in upTo(n) {
+        sxx = sxx + (x - meanX) * (x - meanX)
+        sxy = sxy + (x - meanX) * (days[start + x].amount - meanY)
+    }
+    slope := sxy / sxx
+    intercept := meanY - slope * meanX
+    var missed = 0
+    for x in upTo(n) {
+        gap := days[start + x].amount - (intercept + slope * x)
+        missed = missed + gap * gap
+    }
+    return TrendLine { found: true, slope, intercept, n, meanX, sxx, deviation: sqrt(missed / (n - 2)) }
+}
+
+// The next `count` days along the trend. Nothing without a week to go on.
+export func projected(days: Day[], count: number) Day[] {
+    var out: Day[] = []
+    trend := trendOf(days)
+    if !trend.found { return out }
+    last := days[days.length - 1].day
+    for i in upTo(count) { out.push(Day { day: dayPlus(last, i + 1), amount: max(0, trend.intercept + trend.slope * (trend.n + i)) }) }
+    return out
+}
+
+// How far the sum of `count` days could be out, after skipping `skipped` days.
+// The days share one line, so their errors add up rather than cancel.
+export func sumMargin(days: Day[], skipped: number, count: number, level: number) number {
+    trend := trendOf(days)
+    if !trend.found { return 0 }
+    var away = 0
+    for i in upTo(count) { away = away + trend.n + skipped + i - trend.meanX }
+    spread := trend.deviation * trend.deviation * (count + count * count / trend.n + away * away / trend.sxx)
+    return confidenceSpread(level, trend.n - 2) * sqrt(spread)
+}
+
+func within(days: Day[], start: string, end: string) Day[] {
+    var out: Day[] = []
+    for d in days { if d.day >= start && d.day <= end { out.push(d) } }
+    return out
+}
+
+export func totalOf(days: Day[], start: string, end: string) number {
+    var sum = 0
+    for d in within(days, start, end) { sum = sum + d.amount }
+    return sum
+}
+
+// The days still to come in a window: the trend, or the average so far.
+export func restOfWindow(days: Day[], start: string, end: string) Day[] {
+    var out: Day[] = []
+    inside := within(days, start, end)
+    if inside.length == 0 { return out }
+    last := inside[inside.length - 1].day
+    left := daySpan(last, end) - 1
+    if left <= 0 { return out }
+    along := projected(days, left)
+    if along.length > 0 { return along }
+    average := totalOf(days, start, end) / inside.length
+    for i in upTo(left) { out.push(Day { day: dayPlus(last, i + 1), amount: average }) }
+    return out
+}
+
+export func outlookOf(days: Day[], start: string, end: string, level: number) Outlook {
+    if within(days, start, end).length == 0 { return Outlook { known: false, expected: 0, bounded: false, low: 0, high: 0 } }
+    soFar := totalOf(days, start, end)
+    rest := restOfWindow(days, start, end)
+    var expected = soFar
+    for d in rest { expected = expected + d.amount }
+    if rest.length == 0 { return Outlook { known: true, expected, bounded: true, low: expected, high: expected } }
+    if !trendOf(days).found { return Outlook { known: true, expected, bounded: false, low: 0, high: 0 } }
+    margin := sumMargin(days, 0, rest.length, level)
+    return Outlook { known: true, expected, bounded: true, low: max(soFar, expected - margin), high: expected + margin }
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+func valuesOf(filter: Json) string[] {
+    var out: string[] = []
+    for v in filter.rows("values") { out.push(v.asText()) }
+    return out
+}
+
+// Whether a chart's filters leave out everything an adjustment is about.
+func outside(scope: Json[], filters: Json[]) bool {
+    for term in scope {
+        if term.text("op") != "in" { continue }
+        wanted := valuesOf(term)
+        for f in filters {
+            if f.text("dimension") != term.text("dimension") || f.text("tagKey") != term.text("tagKey") { continue }
+            held := valuesOf(f)
+            var shared = 0
+            for v in wanted { if includes(held, v) { shared = shared + 1 } }
+            if f.text("op") == "in" && shared == 0 { return true }
+            if f.text("op") == "not_in" && shared == wanted.length { return true }
+        }
+    }
+    return false
+}
+
+func activeOn(adjustment: Json, day: string) bool {
+    if adjustment.text("kind") == "one_off" { return day == adjustment.text("startDate") }
+    return day >= adjustment.text("startDate") && (adjustment.text("endDate") == "" || day <= adjustment.text("endDate"))
+}
+
+func monthLength(day: string) number {
+    month := parseNumber(substring(day, 5, 7))
+    if month == 2 { return daySpan(substring(day, 0, 4) + "-02-01", substring(day, 0, 4) + "-03-01") - 1 }
+    return includes([4, 6, 9, 11], month) ? 30 : 31
+}
+
+export func sixPlaces(value: number) number { return round(value * 1000000) / 1000000 }
+
+export struct Worth {
+    rate: number
+    problem: string
+}
+
+// What the amounts in a scenario are worth in the chart's currency.
+export func scenarioWorth(book: RateBook, model: Json, target: string) Worth {
+    code := model.text("currency")
+    var amounts = false
+    for a in model.rows("adjustments") { if a.text("kind") != "rate_change" { amounts = true } }
+    if !amounts || target == code { return Worth { rate: 1, problem: "" } }
+    who := "Scenario \"" + model.text("name") + "\" "
+    if target == "" {
+        return Worth { rate: 1, problem: who + "carries " + code + " amounts, but this chart sums more than one currency. Set an organization display currency (Settings → Currency) so there is one number for the scenario to adjust." }
+    }
+    rate := latestRate(book, code, target)
+    if rate.found { return Worth { rate: rate.rate, problem: "" } }
+    return Worth { rate: 1, problem: who + "is in " + code + " but this chart is in " + target + ", and no " + code + " → " + target + " rate is configured. Add one (Settings → Currency) or write the scenario in the chart's currency." }
+}
+
+// `scoped` projects the days of the spend one adjustment is about, and `worth`
+// turns the scenario's currency into the chart's.
+export func applyScenario(model: Json, base: Day[], filters: Json[], worth: number, currency: string, scoped: (Json[]) => Day[]) Json {
+    whole := dict<number>()
+    for d in base { whole.put(d.day, d.amount) }
+    deltas := dict<number>()
+    given := dict<number>()
+    var skipped: string[] = []
+    for a in model.rows("adjustments") {
+        scope := a.rows("scope")
+        if outside(scope, filters) {
+            skipped.push(a.text("label"))
+            continue
+        }
+        var part = whole
+        if a.text("kind") == "rate_change" && scope.length > 0 {
+            part = dict<number>()
+            for d in scoped(scope) { part.put(d.day, d.amount) }
+        }
+        for d in base {
+            if !activeOn(a, d.day) { continue }
+            var change = a.num("amountCents") / 100 * worth
+            if a.text("kind") == "rate_change" { change = part.getOr(d.day, 0) * a.num("percent") / 100 }
+            if a.text("kind") == "recurring" && a.text("period") == "monthly" { change = change / monthLength(d.day) }
+            deltas.put(d.day, deltas.getOr(d.day, 0) + change)
+            given.put(a.text("id"), given.getOr(a.text("id"), 0) + change)
+        }
+    }
+    var points: Json[] = []
+    var totalDelta = 0
+    for d in base {
+        // Savings can't take a day below nothing.
+        amount := max(0, d.amount + deltas.getOr(d.day, 0))
+        totalDelta = totalDelta + amount - d.amount
+        points.push(Json { bucket: d.day, amount: sixPlaces(amount) })
+    }
+    var contributions: Json[] = []
+    for a in model.rows("adjustments") {
+        contributions.push(Json { adjustmentId: a.text("id"), label: a.text("label"), kind: a.text("kind"), amount: sixPlaces(given.getOr(a.text("id"), 0)) })
+    }
+    out := Json { modelId: model.text("id"), modelName: model.text("name"), currency, points, contributions, totalDelta: sixPlaces(totalDelta), outOfScope: skipped }
+    return worth != 1 ? out.set("convertedFrom", jsonValue(model.text("currency"))) : out
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { round } from "std/math"
+
+    func flat(count: number, amount: number) Day[] {
+        var out: Day[] = []
+        for i in upTo(count) { out.push(Day { day: dayPlus("2026-04-01", i), amount }) }
+        return out
+    }
+
+    [test]
+    func steady_spend_stays_steady() {
+        ten := outlookOf(flat(10, 5), "2026-04-01", "2026-04-30", 80)
+        assertEq(round(ten.expected), 150)
+        assert(ten.bounded)
+        // Three days are no trend, so the average carries on without a range.
+        few := outlookOf(flat(3, 5), "2026-04-01", "2026-04-30", 80)
+        assertEq(few.expected, 150)
+        assert(!few.bounded)
+        assert(!outlookOf(flat(3, 5), "2026-06-01", "2026-06-30", 80).known)
+    }
+
+    [test]
+    func scenarios_change_only_their_days() {
+        model := Json { id: "m", name: "Plan", currency: "USD", adjustments: [
+            Json { id: "a", label: "Seats", kind: "recurring", period: "monthly", amountCents: 30000, startDate: "2026-04-02" },
+            Json { id: "b", label: "Cheaper", kind: "rate_change", percent: -50, startDate: "2026-04-01", endDate: "2026-04-01", scope: [Json { dimension: "service", op: "in", values: ["EC2"] }] },
+            Json { id: "c", label: "Elsewhere", kind: "one_off", amountCents: 100, startDate: "2026-04-01", scope: [Json { dimension: "service", op: "in", values: ["S3"] }] }
+        ] }
+        out := applyScenario(model, flat(3, 20), [Json { dimension: "service", op: "in", values: ["EC2"] }], 1, "USD", (_scope: Json[]) => flat(3, 8))
+        assertEq(out.rows("points")[0].num("amount"), 16)
+        assertEq(out.rows("points")[2].num("amount"), 30)
+        assertEq(out.num("totalDelta"), 16)
+        assertEq(out.rows("outOfScope")[0].asText(), "Elsewhere")
+    }
+}

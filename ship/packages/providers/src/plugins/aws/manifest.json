@@ -1,0 +1,1543 @@
+{
+  "id": "aws",
+  "egressHosts": ["*.amazonaws.com", "*.amazonaws.com.cn", "*.aws.amazon.com"],
+  "displayName": "Amazon Web Services",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#232F3E\"/>\n    <g transform=\"translate(8,14) scale(3.5)\" fill=\"#FF9900\">\n      <path d=\"M6.763 10.036c0 .296.032.535.088.71.064.176.144.368.256.576.04.063.056.127.056.183 0 .08-.048.16-.152.24l-.503.335a.383.383 0 0 1-.208.072c-.08 0-.16-.04-.239-.112a2.47 2.47 0 0 1-.287-.375 6.18 6.18 0 0 1-.248-.471c-.622.734-1.405 1.101-2.347 1.101-.67 0-1.205-.191-1.596-.574-.391-.384-.59-.894-.59-1.533 0-.678.239-1.23.726-1.644.487-.415 1.133-.623 1.955-.623.272 0 .551.024.846.064.296.04.6.104.918.176v-.583c0-.607-.127-1.03-.375-1.277-.255-.248-.686-.367-1.3-.367-.28 0-.568.031-.863.103-.295.072-.583.16-.862.272a2.287 2.287 0 0 1-.28.104.488.488 0 0 1-.127.023c-.112 0-.168-.08-.168-.247v-.391c0-.128.016-.224.056-.28a.597.597 0 0 1 .224-.167c.279-.144.614-.264 1.005-.36a4.84 4.84 0 0 1 1.246-.151c.95 0 1.644.216 2.091.647.439.43.662 1.085.662 1.963v2.586zm-3.24 1.214c.263 0 .534-.048.822-.144.287-.096.543-.271.758-.51.128-.152.224-.32.272-.512.047-.191.08-.423.08-.694v-.335a6.66 6.66 0 0 0-.735-.136 6.02 6.02 0 0 0-.75-.048c-.535 0-.926.104-1.19.32-.263.215-.39.518-.39.917 0 .375.095.655.295.846.191.2.47.296.838.296zm6.41.862c-.144 0-.24-.024-.304-.08-.064-.048-.12-.16-.168-.311L7.586 5.55a1.398 1.398 0 0 1-.072-.32c0-.128.064-.2.191-.2h.783c.151 0 .255.025.31.08.065.048.113.16.16.312l1.342 5.284 1.245-5.284c.04-.16.088-.264.151-.312a.549.549 0 0 1 .32-.08h.638c.152 0 .256.025.32.08.063.048.12.16.151.312l1.261 5.348 1.381-5.348c.048-.16.104-.264.16-.312a.52.52 0 0 1 .311-.08h.743c.127 0 .2.065.2.2 0 .04-.009.08-.017.128a1.137 1.137 0 0 1-.056.2l-1.923 6.17c-.048.16-.104.263-.168.311a.51.51 0 0 1-.303.08h-.687c-.151 0-.255-.024-.32-.08-.063-.056-.119-.16-.15-.32l-1.238-5.148-1.23 5.14c-.04.16-.087.264-.15.32-.065.056-.177.08-.32.08zm10.256.215c-.415 0-.83-.048-1.229-.143-.399-.096-.71-.2-.918-.32-.128-.071-.215-.151-.247-.223a.563.563 0 0 1-.048-.224v-.407c0-.167.064-.247.183-.247.048 0 .096.008.144.024.048.016.12.048.2.08.271.12.566.215.878.279.319.064.63.096.95.096.502 0 .894-.088 1.165-.264a.86.86 0 0 0 .415-.758.777.777 0 0 0-.215-.559c-.144-.151-.416-.287-.807-.415l-1.157-.36c-.583-.183-1.014-.454-1.277-.813a1.902 1.902 0 0 1-.4-1.158c0-.335.073-.63.216-.886.144-.255.335-.479.575-.654.24-.184.51-.32.83-.415.32-.096.655-.136 1.006-.136.175 0 .359.008.535.032.183.024.35.056.518.088.16.04.312.08.455.127.144.048.256.096.336.144a.69.69 0 0 1 .24.2.43.43 0 0 1 .071.263v.375c0 .168-.064.256-.184.256a.83.83 0 0 1-.303-.096 3.652 3.652 0 0 0-1.532-.311c-.455 0-.815.071-1.062.223-.248.152-.375.383-.375.71 0 .224.08.416.24.567.159.152.454.304.877.44l1.134.358c.574.184.99.44 1.237.767.247.327.367.702.367 1.117 0 .343-.072.655-.207.926-.144.272-.336.511-.583.703-.248.2-.543.343-.886.447-.36.111-.734.167-1.142.167zM21.698 16.207c-2.626 1.94-6.442 2.969-9.722 2.969-4.598 0-8.74-1.7-11.87-4.526-.247-.223-.024-.527.272-.351 3.384 1.963 7.559 3.153 11.877 3.153 2.914 0 6.114-.607 9.06-1.852.439-.2.814.287.383.607zM22.792 14.961c-.336-.43-2.22-.207-3.074-.103-.255.032-.295-.192-.063-.36 1.5-1.053 3.967-.75 4.254-.399.287.36-.08 2.826-1.485 4.007-.215.184-.423.088-.327-.151.32-.79 1.03-2.57.695-2.994z\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "access-key",
+      "label": "AWS access key",
+      "scannerTypes": ["aws_access_key_id", "aws_secret_access_key", "AWS", "AWSSecretAccessKey"],
+      "prefixes": ["AKIA"],
+      "credentialFields": ["accessKeyId", "secretAccessKey"],
+      "manageUrl": "https://console.aws.amazon.com/iam/home#/security_credentials"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "accessKeyId",
+      "label": "Access Key ID",
+      "description": "Your AWS IAM access key ID.",
+      "sensitive": false,
+      "placeholder": "AKIA..."
+    },
+    {
+      "key": "secretAccessKey",
+      "label": "Secret Access Key",
+      "description": "Your AWS IAM secret access key.",
+      "sensitive": true,
+      "placeholder": "wJalr..."
+    },
+    {
+      "key": "region",
+      "label": "Home Region",
+      "description": "Default region for create forms and global-service signing. Resource listings still cover every region enabled on the account.",
+      "sensitive": false,
+      "defaultValue": "us-east-1",
+      "regions": [
+        {
+          "id": "us-east-1",
+          "label": "us-east-1",
+          "location": "N. Virginia, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-east-2",
+          "label": "us-east-2",
+          "location": "Ohio, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-west-1",
+          "label": "us-west-1",
+          "location": "N. California, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-west-2",
+          "label": "us-west-2",
+          "location": "Oregon, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "ca-central-1",
+          "label": "ca-central-1",
+          "location": "Montreal, Canada",
+          "flag": "🇨🇦"
+        },
+        {
+          "id": "ca-west-1",
+          "label": "ca-west-1",
+          "location": "Calgary, Canada",
+          "flag": "🇨🇦"
+        },
+        {
+          "id": "mx-central-1",
+          "label": "mx-central-1",
+          "location": "Querétaro, Mexico",
+          "flag": "🇲🇽"
+        },
+        {
+          "id": "eu-west-1",
+          "label": "eu-west-1",
+          "location": "Ireland",
+          "flag": "🇮🇪"
+        },
+        {
+          "id": "eu-west-2",
+          "label": "eu-west-2",
+          "location": "London, UK",
+          "flag": "🇬🇧"
+        },
+        {
+          "id": "eu-west-3",
+          "label": "eu-west-3",
+          "location": "Paris, France",
+          "flag": "🇫🇷"
+        },
+        {
+          "id": "eu-central-1",
+          "label": "eu-central-1",
+          "location": "Frankfurt, Germany",
+          "flag": "🇩🇪"
+        },
+        {
+          "id": "eu-central-2",
+          "label": "eu-central-2",
+          "location": "Zurich, Switzerland",
+          "flag": "🇨🇭"
+        },
+        {
+          "id": "eu-north-1",
+          "label": "eu-north-1",
+          "location": "Stockholm, Sweden",
+          "flag": "🇸🇪"
+        },
+        {
+          "id": "eu-south-1",
+          "label": "eu-south-1",
+          "location": "Milan, Italy",
+          "flag": "🇮🇹"
+        },
+        {
+          "id": "eu-south-2",
+          "label": "eu-south-2",
+          "location": "Spain",
+          "flag": "🇪🇸"
+        },
+        {
+          "id": "ap-southeast-1",
+          "label": "ap-southeast-1",
+          "location": "Singapore",
+          "flag": "🇸🇬"
+        },
+        {
+          "id": "ap-southeast-2",
+          "label": "ap-southeast-2",
+          "location": "Sydney, Australia",
+          "flag": "🇦🇺"
+        },
+        {
+          "id": "ap-southeast-3",
+          "label": "ap-southeast-3",
+          "location": "Jakarta, Indonesia",
+          "flag": "🇮🇩"
+        },
+        {
+          "id": "ap-southeast-4",
+          "label": "ap-southeast-4",
+          "location": "Melbourne, Australia",
+          "flag": "🇦🇺"
+        },
+        {
+          "id": "ap-southeast-5",
+          "label": "ap-southeast-5",
+          "location": "Malaysia",
+          "flag": "🇲🇾"
+        },
+        {
+          "id": "ap-southeast-6",
+          "label": "ap-southeast-6",
+          "location": "New Zealand",
+          "flag": "🇳🇿"
+        },
+        {
+          "id": "ap-southeast-7",
+          "label": "ap-southeast-7",
+          "location": "Thailand",
+          "flag": "🇹🇭"
+        },
+        {
+          "id": "ap-northeast-1",
+          "label": "ap-northeast-1",
+          "location": "Tokyo, Japan",
+          "flag": "🇯🇵"
+        },
+        {
+          "id": "ap-northeast-2",
+          "label": "ap-northeast-2",
+          "location": "Seoul, South Korea",
+          "flag": "🇰🇷"
+        },
+        {
+          "id": "ap-northeast-3",
+          "label": "ap-northeast-3",
+          "location": "Osaka, Japan",
+          "flag": "🇯🇵"
+        },
+        {
+          "id": "ap-south-1",
+          "label": "ap-south-1",
+          "location": "Mumbai, India",
+          "flag": "🇮🇳"
+        },
+        {
+          "id": "ap-south-2",
+          "label": "ap-south-2",
+          "location": "Hyderabad, India",
+          "flag": "🇮🇳"
+        },
+        {
+          "id": "ap-east-1",
+          "label": "ap-east-1",
+          "location": "Hong Kong",
+          "flag": "🇭🇰"
+        },
+        {
+          "id": "ap-east-2",
+          "label": "ap-east-2",
+          "location": "Taipei, Taiwan",
+          "flag": "🇹🇼"
+        },
+        {
+          "id": "sa-east-1",
+          "label": "sa-east-1",
+          "location": "São Paulo, Brazil",
+          "flag": "🇧🇷"
+        },
+        {
+          "id": "me-south-1",
+          "label": "me-south-1",
+          "location": "Bahrain",
+          "flag": "🇧🇭"
+        },
+        {
+          "id": "me-central-1",
+          "label": "me-central-1",
+          "location": "UAE",
+          "flag": "🇦🇪"
+        },
+        {
+          "id": "af-south-1",
+          "label": "af-south-1",
+          "location": "Cape Town, South Africa",
+          "flag": "🇿🇦"
+        },
+        {
+          "id": "il-central-1",
+          "label": "il-central-1",
+          "location": "Tel Aviv, Israel",
+          "flag": "🇮🇱"
+        }
+      ]
+    }
+  ],
+  "rateLimit": {
+    "capacity": 120,
+    "refillPerSecond": 8
+  },
+  "costs": {
+    "focus": {
+      "services": [
+        {
+          "match": "Elastic Container Registry",
+          "category": "Developer Tools",
+          "subcategory": "Developer Platforms"
+        },
+        {
+          "match": "Elastic Container Service for Kubernetes",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Elastic Kubernetes Service",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "EC2 Container Service",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Elastic Container Service",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Fargate",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "App Runner",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Elastic Compute Cloud",
+          "category": "Compute",
+          "subcategory": "Virtual Machines"
+        },
+        {
+          "match": "EC2 - Other",
+          "category": "Compute",
+          "subcategory": "Other (Compute)"
+        },
+        {
+          "match": "Lightsail",
+          "category": "Compute",
+          "subcategory": "Virtual Machines"
+        },
+        {
+          "match": "Lambda",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "AWS Batch",
+          "category": "Compute",
+          "subcategory": "Other (Compute)"
+        },
+        {
+          "match": "WorkSpaces",
+          "category": "Compute",
+          "subcategory": "End User Computing"
+        },
+        {
+          "match": "AppStream",
+          "category": "Compute",
+          "subcategory": "End User Computing"
+        },
+        {
+          "match": "Braket",
+          "category": "Compute",
+          "subcategory": "Quantum Compute"
+        },
+        {
+          "match": "Elastic Block Store",
+          "category": "Storage",
+          "subcategory": "Block Storage"
+        },
+        {
+          "match": "Elastic File System",
+          "category": "Storage",
+          "subcategory": "File Storage"
+        },
+        {
+          "match": "FSx",
+          "category": "Storage",
+          "subcategory": "File Storage"
+        },
+        {
+          "match": "Glacier",
+          "category": "Storage",
+          "subcategory": "Backup Storage"
+        },
+        {
+          "match": "Simple Storage Service",
+          "category": "Storage",
+          "subcategory": "Object Storage"
+        },
+        {
+          "match": "AWS Backup",
+          "category": "Storage",
+          "subcategory": "Backup Storage"
+        },
+        {
+          "match": "Storage Gateway",
+          "category": "Storage",
+          "subcategory": "Storage Platforms"
+        },
+        {
+          "match": "Elastic Disaster Recovery",
+          "category": "Management and Governance",
+          "subcategory": "Disaster Recovery"
+        },
+        {
+          "match": "Aurora",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "Relational Database Service",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "DynamoDB",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "DocumentDB",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Keyspaces",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Neptune",
+          "category": "Databases",
+          "subcategory": "Other (Databases)"
+        },
+        {
+          "match": "Timestream",
+          "category": "Databases",
+          "subcategory": "Time Series Databases"
+        },
+        {
+          "match": "ElastiCache",
+          "category": "Databases",
+          "subcategory": "Caching"
+        },
+        {
+          "match": "MemoryDB",
+          "category": "Databases",
+          "subcategory": "Caching"
+        },
+        {
+          "match": "Redshift",
+          "category": "Databases",
+          "subcategory": "Data Warehouses"
+        },
+        {
+          "match": "Quantum Ledger",
+          "category": "Databases",
+          "subcategory": "Ledger Databases"
+        },
+        {
+          "match": "Bedrock",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "Amazon Q",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "SageMaker",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Comprehend",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Transcribe",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Translate",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Polly",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Textract",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Rekognition",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Amazon Lex",
+          "category": "AI and Machine Learning",
+          "subcategory": "Bots"
+        },
+        {
+          "match": "Kendra",
+          "category": "Analytics",
+          "subcategory": "Search"
+        },
+        {
+          "match": "OpenSearch",
+          "category": "Analytics",
+          "subcategory": "Search"
+        },
+        {
+          "match": "Elasticsearch",
+          "category": "Analytics",
+          "subcategory": "Search"
+        },
+        {
+          "match": "Athena",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "AWS Glue",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "Elastic MapReduce",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "Kinesis",
+          "category": "Analytics",
+          "subcategory": "Streaming Analytics"
+        },
+        {
+          "match": "Managed Streaming for Apache Kafka",
+          "category": "Analytics",
+          "subcategory": "Streaming Analytics"
+        },
+        {
+          "match": "QuickSight",
+          "category": "Analytics",
+          "subcategory": "Business Intelligence"
+        },
+        {
+          "match": "Lake Formation",
+          "category": "Management and Governance",
+          "subcategory": "Data Governance"
+        },
+        {
+          "match": "DataZone",
+          "category": "Management and Governance",
+          "subcategory": "Data Governance"
+        },
+        {
+          "match": "Simple Queue Service",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Simple Notification Service",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Amazon MQ",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "EventBridge",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "CloudWatch Events",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Step Functions",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "Managed Workflows for Apache Airflow",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "API Gateway",
+          "category": "Integration",
+          "subcategory": "API Management"
+        },
+        {
+          "match": "AppSync",
+          "category": "Integration",
+          "subcategory": "API Management"
+        },
+        {
+          "match": "Simple Email Service",
+          "category": "Business Applications",
+          "subcategory": "Other (Business Applications)"
+        },
+        {
+          "match": "Pinpoint",
+          "category": "Business Applications",
+          "subcategory": "Other (Business Applications)"
+        },
+        {
+          "match": "Amazon Connect",
+          "category": "Business Applications",
+          "subcategory": "Productivity and Collaboration"
+        },
+        {
+          "match": "WorkMail",
+          "category": "Business Applications",
+          "subcategory": "Productivity and Collaboration"
+        },
+        {
+          "match": "Chime",
+          "category": "Business Applications",
+          "subcategory": "Productivity and Collaboration"
+        },
+        {
+          "match": "CloudFront",
+          "category": "Networking",
+          "subcategory": "Content Delivery"
+        },
+        {
+          "match": "Route 53",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "Global Accelerator",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Elastic Load Balancing",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Virtual Private Cloud",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Direct Connect",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Transit Gateway",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "PrivateLink",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "VPN",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Data Transfer",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Network Firewall",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "AWS WAF",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "AWS Shield",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "GuardDuty",
+          "category": "Security",
+          "subcategory": "Threat Detection and Response"
+        },
+        {
+          "match": "Amazon Detective",
+          "category": "Security",
+          "subcategory": "Threat Detection and Response"
+        },
+        {
+          "match": "Inspector",
+          "category": "Security",
+          "subcategory": "Security Posture Management"
+        },
+        {
+          "match": "Security Hub",
+          "category": "Security",
+          "subcategory": "Security Posture Management"
+        },
+        {
+          "match": "Macie",
+          "category": "Security",
+          "subcategory": "Security Posture Management"
+        },
+        {
+          "match": "Key Management Service",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "Secrets Manager",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "CloudHSM",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "Certificate Manager",
+          "category": "Security",
+          "subcategory": "Other (Security)"
+        },
+        {
+          "match": "Cognito",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "Directory Service",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "IAM Identity Center",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "CloudWatch",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "X-Ray",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "CloudTrail",
+          "category": "Management and Governance",
+          "subcategory": "Compliance"
+        },
+        {
+          "match": "AWS Config",
+          "category": "Management and Governance",
+          "subcategory": "Compliance"
+        },
+        {
+          "match": "Audit Manager",
+          "category": "Management and Governance",
+          "subcategory": "Compliance"
+        },
+        {
+          "match": "Systems Manager",
+          "category": "Management and Governance",
+          "subcategory": "Endpoint Management"
+        },
+        {
+          "match": "Cost Explorer",
+          "category": "Management and Governance",
+          "subcategory": "Cost Management"
+        },
+        {
+          "match": "Savings Plans",
+          "category": "Management and Governance",
+          "subcategory": "Cost Management"
+        },
+        {
+          "match": "Support",
+          "category": "Management and Governance",
+          "subcategory": "Support"
+        },
+        {
+          "match": "CodeBuild",
+          "category": "Developer Tools",
+          "subcategory": "Continuous Integration and Deployment"
+        },
+        {
+          "match": "CodePipeline",
+          "category": "Developer Tools",
+          "subcategory": "Continuous Integration and Deployment"
+        },
+        {
+          "match": "CodeDeploy",
+          "category": "Developer Tools",
+          "subcategory": "Continuous Integration and Deployment"
+        },
+        {
+          "match": "CodeCommit",
+          "category": "Developer Tools",
+          "subcategory": "Source Code Management"
+        },
+        {
+          "match": "CodeArtifact",
+          "category": "Developer Tools",
+          "subcategory": "Developer Platforms"
+        },
+        {
+          "match": "Cloud9",
+          "category": "Developer Tools",
+          "subcategory": "Development Environments"
+        },
+        {
+          "match": "Device Farm",
+          "category": "Developer Tools",
+          "subcategory": "Quality Assurance"
+        },
+        {
+          "match": "Amplify",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Elastic Beanstalk",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "IoT",
+          "category": "Internet of Things",
+          "subcategory": "IoT Platforms"
+        },
+        {
+          "match": "Elemental",
+          "category": "Media",
+          "subcategory": "Media Streaming"
+        },
+        {
+          "match": "Interactive Video Service",
+          "category": "Media",
+          "subcategory": "Media Streaming"
+        },
+        {
+          "match": "Elastic Transcoder",
+          "category": "Media",
+          "subcategory": "Content Creation"
+        },
+        {
+          "match": "GameLift",
+          "category": "Media",
+          "subcategory": "Gaming"
+        },
+        {
+          "match": "Database Migration Service",
+          "category": "Migration",
+          "subcategory": "Data Migration"
+        },
+        {
+          "match": "DataSync",
+          "category": "Migration",
+          "subcategory": "Data Migration"
+        },
+        {
+          "match": "Transfer Family",
+          "category": "Migration",
+          "subcategory": "Data Migration"
+        },
+        {
+          "match": "Application Migration Service",
+          "category": "Migration",
+          "subcategory": "Resource Migration"
+        },
+        {
+          "match": "Outposts",
+          "category": "Compute",
+          "subcategory": "Other (Compute)"
+        }
+      ]
+    },
+    "dimensions": ["service", "region"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3,
+    "chargeTypes": true,
+    "amortization": true,
+    "blending": true
+  },
+  "commitments": {
+    "kinds": ["reservation", "savings_plan"],
+    "discount": {
+      "max": 0.66,
+      "basis": "upper_bound"
+    },
+    "unusedFeeBookedMonthly": true
+  },
+  "quotas": {
+    "label": "Service Quotas",
+    "increaseUrl": "https://console.aws.amazon.com/servicequotas/home",
+    "partial": true,
+    "requiresElevatedCredential": true
+  },
+  "idleFindings": {
+    "rules": [
+      {
+        "id": "nat-gateway",
+        "label": "Idle NAT gateway",
+        "description": "No connections and next to no bytes sent to the internet over the lookback window. A NAT gateway bills by the hour whether or not anything routes through it.",
+        "resourceTypeIds": ["nat-gateway"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxBytesOut",
+            "label": "Bytes sent to destinations",
+            "description": "Total BytesOutToDestination over the window at or under which it is idle.",
+            "unit": "bytes",
+            "default": 1000000,
+            "min": 0,
+            "max": 10000000000
+          },
+          {
+            "key": "maxActiveConnections",
+            "label": "Peak active connections",
+            "description": "Highest ActiveConnectionCount over the window at or under which it is idle.",
+            "unit": "count",
+            "default": 0,
+            "min": 0,
+            "max": 1000
+          }
+        ]
+      },
+      {
+        "id": "load-balancer",
+        "label": "Idle load balancer",
+        "description": "An Application or Network Load Balancer that served next to no requests (or new flows) and bytes over the lookback window, or had no healthy target the whole time.",
+        "resourceTypeIds": ["alb"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxRequests",
+            "label": "Requests or new flows",
+            "description": "Total RequestCount (Application) or NewFlowCount (Network) over the window at or under which it is idle.",
+            "unit": "count",
+            "default": 100,
+            "min": 0,
+            "max": 1000000
+          },
+          {
+            "key": "maxProcessedBytes",
+            "label": "Processed bytes",
+            "unit": "bytes",
+            "default": 10000000,
+            "min": 0,
+            "max": 100000000000
+          }
+        ]
+      },
+      {
+        "id": "classic-load-balancer",
+        "label": "Idle Classic Load Balancer",
+        "description": "A Classic Load Balancer that served next to no requests over the lookback window, or had no healthy registered instance the whole time.",
+        "resourceTypeIds": ["classic-elb"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxRequests",
+            "label": "Requests",
+            "unit": "count",
+            "default": 100,
+            "min": 0,
+            "max": 1000000
+          }
+        ]
+      },
+      {
+        "id": "elasticache-cluster",
+        "label": "Idle ElastiCache cluster",
+        "description": "No client connections beyond ElastiCache's own monitoring and next to no reads or writes over the lookback window.",
+        "resourceTypeIds": ["elasticache-cluster"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxConnections",
+            "label": "Peak connections per node",
+            "description": "Highest CurrConnections on any node. ElastiCache itself holds 4 to 6 connections to monitor a node, so 0 would never match.",
+            "unit": "count",
+            "default": 6,
+            "min": 0,
+            "max": 1000
+          },
+          {
+            "key": "maxCommands",
+            "label": "Read and write commands",
+            "description": "Total GetTypeCmds + SetTypeCmds (Valkey, Redis OSS) or CmdGet + CmdSet (Memcached) across nodes.",
+            "unit": "count",
+            "default": 100,
+            "min": 0,
+            "max": 10000000
+          }
+        ]
+      },
+      {
+        "id": "dynamodb-provisioned",
+        "label": "Over-provisioned DynamoDB table",
+        "description": "A provisioned-capacity table that consumed only a small share of its read and write capacity over the lookback window. Switching it to on-demand (or lowering capacity) bills for what it uses.",
+        "resourceTypeIds": ["dynamodb-table"],
+        "action": "reconfigure",
+        "thresholds": [
+          {
+            "key": "maxUtilization",
+            "label": "Capacity used",
+            "description": "Consumed units as a share of provisioned units, for reads and writes alike, at or under which it is flagged.",
+            "unit": "percent",
+            "default": 5,
+            "min": 0,
+            "max": 50
+          }
+        ]
+      },
+      {
+        "id": "rds-instance",
+        "label": "Idle RDS instance",
+        "description": "A running database instance with no connections over the lookback window. Stopping it keeps the data and stops the instance hours.",
+        "resourceTypeIds": ["rds-instance"],
+        "action": "stop",
+        "thresholds": [
+          {
+            "key": "maxConnections",
+            "label": "Peak connections",
+            "unit": "count",
+            "default": 0,
+            "min": 0,
+            "max": 100
+          }
+        ]
+      }
+    ]
+  },
+  "vulnerabilities": {
+    "label": "Amazon Inspector",
+    "consoleUrl": "https://console.aws.amazon.com/inspector/v2/home",
+    "requiresElevatedCredential": true
+  },
+  "networkFlows": {
+    "rates": {
+      "currency": "USD",
+      "asOf": "2026-08-11",
+      "perGb": {
+        "intra_zone": 0,
+        "cross_zone": 0.01,
+        "cross_region": 0.02,
+        "internet_egress": 0.09,
+        "internet_ingress": 0,
+        "provider_service": 0,
+        "nat_gateway": 0.045,
+        "private_interconnect": 0.09,
+        "unknown": 0
+      }
+    },
+    "maxPairsPerDay": 500,
+    "maxHistoryDays": 14,
+    "queriesBillable": true
+  },
+  "priceCatalog": {
+    "requiresCredentials": true,
+    "permission": "pricing:GetProducts",
+    "source": {
+      "name": "AWS Price List Query API",
+      "url": "https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-price-list-query-api.html"
+    },
+    "refreshHours": 24,
+    "services": [
+      {
+        "id": "ec2",
+        "label": "EC2 instances",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "us-east-1",
+        "label": "N. Virginia, USA (us-east-1)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-east-2",
+        "label": "Ohio, USA (us-east-2)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west-1",
+        "label": "N. California, USA (us-west-1)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west-2",
+        "label": "Oregon, USA (us-west-2)",
+        "area": "north-america"
+      },
+      {
+        "id": "ca-central-1",
+        "label": "Montreal, Canada (ca-central-1)",
+        "area": "north-america"
+      },
+      {
+        "id": "ca-west-1",
+        "label": "Calgary, Canada (ca-west-1)",
+        "area": "north-america"
+      },
+      {
+        "id": "mx-central-1",
+        "label": "Querétaro, Mexico (mx-central-1)",
+        "area": "north-america"
+      },
+      {
+        "id": "eu-west-1",
+        "label": "Ireland (eu-west-1)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-west-2",
+        "label": "London, UK (eu-west-2)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-west-3",
+        "label": "Paris, France (eu-west-3)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-central-1",
+        "label": "Frankfurt, Germany (eu-central-1)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-central-2",
+        "label": "Zurich, Switzerland (eu-central-2)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-north-1",
+        "label": "Stockholm, Sweden (eu-north-1)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-south-1",
+        "label": "Milan, Italy (eu-south-1)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-south-2",
+        "label": "Spain (eu-south-2)",
+        "area": "europe"
+      },
+      {
+        "id": "ap-southeast-1",
+        "label": "Singapore (ap-southeast-1)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-southeast-2",
+        "label": "Sydney, Australia (ap-southeast-2)",
+        "area": "oceania"
+      },
+      {
+        "id": "ap-southeast-3",
+        "label": "Jakarta, Indonesia (ap-southeast-3)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-southeast-4",
+        "label": "Melbourne, Australia (ap-southeast-4)",
+        "area": "oceania"
+      },
+      {
+        "id": "ap-southeast-5",
+        "label": "Malaysia (ap-southeast-5)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-southeast-6",
+        "label": "New Zealand (ap-southeast-6)",
+        "area": "oceania"
+      },
+      {
+        "id": "ap-southeast-7",
+        "label": "Thailand (ap-southeast-7)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-northeast-1",
+        "label": "Tokyo, Japan (ap-northeast-1)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-northeast-2",
+        "label": "Seoul, South Korea (ap-northeast-2)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-northeast-3",
+        "label": "Osaka, Japan (ap-northeast-3)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-south-1",
+        "label": "Mumbai, India (ap-south-1)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-south-2",
+        "label": "Hyderabad, India (ap-south-2)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-east-1",
+        "label": "Hong Kong (ap-east-1)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-east-2",
+        "label": "Taipei, Taiwan (ap-east-2)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "sa-east-1",
+        "label": "São Paulo, Brazil (sa-east-1)",
+        "area": "south-america"
+      },
+      {
+        "id": "me-south-1",
+        "label": "Bahrain (me-south-1)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-central-1",
+        "label": "UAE (me-central-1)",
+        "area": "middle-east"
+      },
+      {
+        "id": "af-south-1",
+        "label": "Cape Town, South Africa (af-south-1)",
+        "area": "africa"
+      },
+      {
+        "id": "il-central-1",
+        "label": "Tel Aviv, Israel (il-central-1)",
+        "area": "middle-east"
+      }
+    ]
+  },
+  "aiRequestLogs": {
+    "sourceKinds": [
+      {
+        "id": "bedrock-s3",
+        "label": "Bedrock invocation logs (S3)",
+        "description": "Reads the gzipped invocation-log objects Bedrock delivers to S3 and splits Bedrock spend by the requestMetadata your callers attach.",
+        "locationLabel": "Bucket",
+        "maxHistoryDays": 90,
+        "helpUrl": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html"
+      },
+      {
+        "id": "bedrock-cloudwatch",
+        "label": "Bedrock invocation logs (CloudWatch Logs)",
+        "description": "Aggregates the invocation-log group with a Logs Insights query. Each daily query is billed to this AWS account per GB scanned.",
+        "locationLabel": "Log group",
+        "maxHistoryDays": 30,
+        "queriesBillable": true,
+        "helpUrl": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html"
+      },
+      {
+        "id": "jsonl-s3",
+        "label": "Custom request logs (JSONL in S3)",
+        "description": "Reads one JSON object per request from files under a prefix, in the documented Infrawrench request-log format.",
+        "locationLabel": "Bucket",
+        "maxHistoryDays": 90,
+        "acceptsPrefix": true
+      }
+    ]
+  },
+  "businessMetricSource": {
+    "label": "CloudWatch metric",
+    "description": "Read a CloudWatch metric, such as request counts, processed messages or a custom metric your application publishes, and store one value per day.",
+    "kind": "metric",
+    "readOnly": "enforced",
+    "fields": [
+      {
+        "key": "region",
+        "label": "Region",
+        "type": "select",
+        "required": true,
+        "description": "The region the metric is published in. The account's region is listed first."
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "type": "select",
+        "required": true,
+        "dependsOn": ["region"],
+        "allowCustom": true,
+        "description": "AWS service namespaces (AWS/Lambda) or your own custom namespace. CloudWatch only lists metrics that reported data in the past two weeks; type a namespace to use one that is not listed."
+      },
+      {
+        "key": "metricName",
+        "label": "Metric",
+        "type": "select",
+        "required": true,
+        "dependsOn": ["region", "namespace"],
+        "allowCustom": true
+      },
+      {
+        "key": "dimensions",
+        "label": "Dimensions",
+        "type": "select",
+        "dependsOn": ["region", "namespace", "metricName"],
+        "allowCustom": true,
+        "description": "Which series of the metric to read. CloudWatch treats each dimension combination as a separate series, so pick the exact set the metric is published with."
+      },
+      {
+        "key": "stat",
+        "label": "Statistic",
+        "type": "select",
+        "required": true,
+        "defaultValue": "Sum",
+        "description": "Read hourly, then combined into days by the importer's aggregation. Sum suits counts; for averages and percentiles each day combines hourly values, so a daily figure is an approximation.",
+        "options": [
+          {
+            "id": "Sum",
+            "label": "Sum",
+            "description": "Total of all values; right for counts."
+          },
+          {
+            "id": "Average",
+            "label": "Average"
+          },
+          {
+            "id": "Minimum",
+            "label": "Minimum"
+          },
+          {
+            "id": "Maximum",
+            "label": "Maximum"
+          },
+          {
+            "id": "SampleCount",
+            "label": "Sample count",
+            "description": "Number of values published."
+          },
+          {
+            "id": "p50",
+            "label": "p50 (median)"
+          },
+          {
+            "id": "p90",
+            "label": "p90"
+          },
+          {
+            "id": "p95",
+            "label": "p95"
+          },
+          {
+            "id": "p99",
+            "label": "p99"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://health.aws.amazon.com/public/currentevents",
+    "format": "custom-json",
+    "statusPageUrl": "https://health.aws.amazon.com/health/status"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Resource inventory",
+        "description": "Read-only Describe/List access across EC2, S3, RDS, Lambda and the other services the plugin lists. Checked via a representative sample.",
+        "requiredPermissions": [
+          {
+            "id": "ec2:DescribeInstances",
+            "label": "List EC2 instances"
+          },
+          {
+            "id": "s3:ListAllMyBuckets",
+            "label": "List S3 buckets"
+          },
+          {
+            "id": "rds:DescribeDBInstances",
+            "label": "List RDS instances"
+          },
+          {
+            "id": "lambda:ListFunctions",
+            "label": "List Lambda functions"
+          },
+          {
+            "id": "dynamodb:ListTables",
+            "label": "List DynamoDB tables"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "metrics",
+        "label": "Metrics & dashboards",
+        "description": "CloudWatch metric series for resource dashboards and rightsizing, and CloudWatch Logs events for Logs tabs.",
+        "requiredPermissions": [
+          {
+            "id": "cloudwatch:GetMetricStatistics",
+            "label": "Read CloudWatch metric datapoints"
+          },
+          {
+            "id": "cloudwatch:GetMetricData",
+            "label": "Read CloudWatch metric series"
+          },
+          {
+            "id": "cloudwatch:ListMetrics",
+            "label": "Enumerate CloudWatch metrics"
+          },
+          {
+            "id": "logs:FilterLogEvents",
+            "label": "Read CloudWatch Logs events for the Logs tab"
+          },
+          {
+            "id": "logs:DescribeLogStreams",
+            "label": "List the streams in a log group"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Cost reporting",
+        "description": "Daily spend via Cost Explorer. Not part of typical read-only infra policies.",
+        "requiredPermissions": [
+          {
+            "id": "ce:GetCostAndUsage",
+            "label": "Read Cost Explorer cost and usage data"
+          },
+          {
+            "id": "ce:GetReservationUtilization",
+            "label": "Read reservation utilization, for blended commitment discounts"
+          },
+          {
+            "id": "ce:GetDimensionValues",
+            "label": "Find the extended-support usage types billed to the account"
+          }
+        ]
+      },
+      {
+        "id": "idle-findings",
+        "label": "Idle resource findings",
+        "description": "A daily CloudWatch read that flags idle NAT gateways, load balancers, ElastiCache clusters, over-provisioned DynamoDB tables and unused RDS instances, priced from the AWS Price List.",
+        "requiredPermissions": [
+          {
+            "id": "cloudwatch:GetMetricData",
+            "label": "Read a resource's metrics over the idle rules' lookback window"
+          },
+          {
+            "id": "pricing:GetProducts",
+            "label": "Price what an idle resource costs at list price"
+          }
+        ]
+      },
+      {
+        "id": "ai-request-logs",
+        "label": "AI request attribution",
+        "description": "Bedrock invocation logs (S3 or CloudWatch Logs) for splitting AI spend by caller. Also grant s3:ListBucket and s3:GetObject on the log bucket.",
+        "requiredPermissions": [
+          {
+            "id": "bedrock:GetModelInvocationLoggingConfiguration",
+            "label": "Find where Bedrock delivers invocation logs"
+          },
+          {
+            "id": "logs:StartQuery",
+            "label": "Aggregate an invocation-log group with Logs Insights"
+          },
+          {
+            "id": "logs:GetQueryResults",
+            "label": "Read Logs Insights results"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "AWS IAM policy (JSON)",
+      "language": "json"
+    }
+  },
+  "jitAccess": {
+    "scopeLabel": "AWS account",
+    "roleLabel": "Permission set",
+    "principalLabel": "Identity Center user",
+    "description": "Assigns the permission set to the user on that account in IAM Identity Center, and removes the assignment when the window ends. Connect the organization's management account or a delegated administrator for IAM Identity Center.",
+    "providerEnforcedExpiry": false,
+    "principalPicker": true
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "EC2 instance",
+        "defaults": {
+          "machine": "t3.large",
+          "image": "Ubuntu 24.04"
+        },
+        "typicalStartSeconds": 60,
+        "minimumBillingSeconds": 60,
+        "gpus": true,
+        "machineSuggestions": [
+          "t3.medium",
+          "t3.large",
+          "t3.xlarge",
+          "c7i.xlarge",
+          "c7i.2xlarge",
+          "m7i.xlarge",
+          "c7g.xlarge",
+          "m7g.xlarge",
+          "g5.xlarge",
+          "g6.xlarge"
+        ]
+      },
+      {
+        "kind": "container",
+        "label": "ECS task on Fargate",
+        "defaults": {
+          "machine": "2vcpu-4gb",
+          "image": "public.ecr.aws/docker/library/buildpack-deps:noble-curl"
+        },
+        "minimumBillingSeconds": 60,
+        "typicalStartSeconds": 45,
+        "machineSuggestions": ["1vcpu-2gb", "2vcpu-4gb", "4vcpu-8gb", "8vcpu-16gb", "16vcpu-32gb"]
+      },
+      {
+        "kind": "build",
+        "label": "CodeBuild build",
+        "defaults": {
+          "machine": "BUILD_GENERAL1_MEDIUM",
+          "image": "aws/codebuild/standard:8.0"
+        },
+        "minimumBillingSeconds": 60,
+        "typicalStartSeconds": 60,
+        "machineSuggestions": [
+          "BUILD_GENERAL1_SMALL",
+          "BUILD_GENERAL1_MEDIUM",
+          "BUILD_GENERAL1_LARGE",
+          "BUILD_GENERAL1_XLARGE",
+          "BUILD_GENERAL1_2XLARGE"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Add these permissions to the IAM user",
+      "url": "https://console.aws.amazon.com/iam/home#/users"
+    }
+  },
+  "ciCredential": {
+    "description": "STS session credentials for the connection's IAM user, minted for each run and expiring with it: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and AWS_REGION, and a profile named after the connection in ~/.aws. A session cannot call IAM, or STS beyond AssumeRole and GetCallerIdentity.",
+    "shortLived": true
+  }
+}

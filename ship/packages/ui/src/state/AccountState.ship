@@ -1,0 +1,25 @@
+import { AccountRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { CredentialDraft } from "../components/AddAccountModal"
+
+export struct AccountState {
+    rows: AccountRow[]
+    listRequest: number = 0
+    manage: bool = false
+    add: bool = false
+    pluginSearch: string = ""
+    pluginId: string = ""
+    name: string = ""
+    draft: CredentialDraft[] = []
+    saving: bool = false
+    issue: string = ""
+    scope: string
+    revision: number = 0
+    credentialRevision: number = 0
+    resources: ResourceRow[] = []
+    rootId: string = ""
+    loading: bool = false
+    routeKey: string = ""
+    resourceRequest: number = 0
+    loadFailed: bool = false
+    metadata: Json = Json {}
+}

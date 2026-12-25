@@ -1,0 +1,117 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { MetricChart } from "../resources/MetricChart"
+import { picker } from "./model"
+
+func chip(band: string) string {
+    if band == "elite" { return "bg-success/15 text-success" }
+    if band == "high" { return "bg-accent-muted text-accent-on-muted" }
+    if band == "medium" { return "bg-warning/15 text-warning" }
+    if band == "low" { return "bg-danger/15 text-danger" }
+    return "bg-surface-sunken text-on-surface-faint"
+}
+
+func trend(delta: string) string {
+    if delta == "better" { return "text-success" }
+    if delta == "worse" { return "text-danger" }
+    return "text-on-surface-faint"
+}
+
+func Tiles(rows: string[]) {
+    return (
+        <div class="flex gap-3 items-stretch shrink-0">
+            {rows.map((row) => (
+                <div class="flex-1 min-w-0 flex flex-col gap-1 border border-border rounded-xl bg-surface-raised shadow-card p-4">
+                    <div class="flex items-center justify-between gap-2">
+                        <h3 class="text-xs font-medium text-on-surface-secondary whitespace-normal">{jsonField(row,"title")}</h3>
+                        <span class={"rounded-md px-2 py-0.5 text-[11px] leading-[16.5px] font-medium whitespace-normal " + chip(jsonField(row,"band"))}>{jsonField(row,"label")}</span>
+                    </div>
+                    <p class="text-2xl font-semibold tabular-nums">{jsonField(row,"value")}</p>
+                    <p class="text-[11px] leading-[16.5px] text-on-surface-faint whitespace-normal">{jsonField(row,"detail")}</p>
+                    {jsonField(row,"comparison") != "" ? (
+                        <p class={"text-[11px] leading-[16.5px] whitespace-normal " + trend(jsonField(row,"delta"))}>{jsonField(row,"comparison")}</p>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func column(rows: string[], key: string, heading: string) number {
+    var width = measureText(heading,12,500)
+    for row in rows {
+        width = max(width,measureText(jsonField(row,key),14,400))
+    }
+    return 24 + width
+}
+
+func Breakdown(rows: string[], pick: (value: string) => void) {
+    scope := column(rows,"label","Scope")
+    deploys := column(rows,"deploys","Deploys")
+    freq := column(rows,"frequency","Frequency")
+    lead := column(rows,"lead","Lead time")
+    rate := column(rows,"rate","Failure rate")
+    restore := column(rows,"restore","Restore")
+    unit := 100 / (scope + deploys + freq + lead + rate + restore)
+    return (
+        <div class="flex flex-col overflow-x-auto rounded-xl border border-border" role="table" ariaLabel="Breakdown">
+            <div role="row" class="flex py-2 bg-surface-sunken text-xs font-medium text-on-surface-secondary">
+                <span role="columnheader" class="px-3" percentWidth={scope * unit}>Scope</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={deploys * unit}>Deploys</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={freq * unit}>Frequency</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={lead * unit}>Lead time</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={rate * unit}>Failure rate</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={restore * unit}>Restore</span>
+            </div>
+            {rows.map((row) => (
+                <div role="row" class="flex items-center py-2 border-t border-border text-sm tabular-nums">
+                    <div role="cell" class="px-3 flex" percentWidth={scope * unit}>
+                        <button class="text-left text-accent underline" onClick={() => { pick(jsonField(row,"key")) }}>{jsonField(row,"label")}</button>
+                    </div>
+                    <span role="cell" class="px-3 text-right" percentWidth={deploys * unit}>{jsonField(row,"deploys")}</span>
+                    <span role="cell" class="px-3 text-right" percentWidth={freq * unit}>{jsonField(row,"frequency")}</span>
+                    <span role="cell" class="px-3 text-right" percentWidth={lead * unit}>{jsonField(row,"lead")}</span>
+                    <span role="cell" class="px-3 text-right" percentWidth={rate * unit}>{jsonField(row,"rate")}</span>
+                    <span role="cell" class="px-3 text-right" percentWidth={restore * unit}>{jsonField(row,"restore")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Report(view: string, group: string, change: (value: string) => void, pick: (value: string) => void) {
+    if jsonField(view,"empty") == "true" {
+        return (
+            <div class="flex flex-col rounded-xl border border-dashed border-border p-6 text-sm text-on-surface-secondary gap-2 shrink-0">
+                <p>No deploys in this range yet.</p>
+                <p class="text-xs text-on-surface-faint whitespace-normal">Delivery metrics come from deploys your connected providers already sync (Vercel, Netlify, Render, Railway, Koyeb, Heroku, Pulumi, Spacelift, HCP Terraform), CI pipelines named as deploys in the settings (Buildkite, CircleCI, GitLab and Bitbucket), GitHub deployments through the GitHub App, and deploys recorded over the API. Failures come from declared incidents and rollbacks.</p>
+            </div>
+        )
+    }
+    rows := jsonSubArray(view,"breakdown")
+    charts := jsonSubArray(view,"charts")
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <Tiles rows={jsonSubArray(view,"tiles")} />
+            <div class="flex gap-4">
+                {charts.map((node) => (
+                    <div class="flex-1 min-w-0 flex flex-col">
+                        <MetricChart node={node} />
+                    </div>
+                ))}
+                {charts.length < 3 ? (<div class="flex-1" />) : null}
+                {charts.length < 2 ? (<div class="flex-1" />) : null}
+            </div>
+            <div class="flex flex-col gap-2">
+                <div class="flex gap-2 items-center text-sm">
+                    <h3 class="text-sm font-medium">Breakdown</h3>
+                    <select id="dora-group-by" class={picker() + " py-1"} ariaLabel="Group by" value={group} onChange={change}>
+                        {jsonSubArray(view,"dimensions").map((d) => (<option value={jsonField(d,"id")}>{"By " + jsonField(d,"label")}</option>))}
+                    </select>
+                </div>
+                {rows.length > 0 ? (<Breakdown rows={rows} pick={pick} />) : null}
+            </div>
+        </div>
+    )
+}

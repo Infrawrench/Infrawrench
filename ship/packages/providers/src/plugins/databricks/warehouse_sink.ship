@@ -1,0 +1,416 @@
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, contains, replace, toLower
+} from "std/str"
+import { pow, fixed, finite, parseNumber } from "std/math"
+import { now, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { randomBytesHex } from "std/crypto"
+import { testPattern } from "std/regex"
+import { includes, sorted, dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dbApi } from "./api"
+
+const BATCH_BYTES = 2097152
+const BATCH_ROWS = 5000
+const POLL_LIMIT_MS = 900000
+
+export func batchBytes() number { return BATCH_BYTES }
+
+export func databricksType(colType: string) string {
+    if colType == "date" { return "DATE" }
+    if colType == "timestamp" { return "TIMESTAMP" }
+    if colType == "decimal" { return "DECIMAL(38, 10)" }
+    if colType == "boolean" { return "BOOLEAN" }
+    return "STRING"
+}
+
+export func quoteIdent(name: string) string {
+    return "`" + replace(name, "`", "``") + "`"
+}
+
+export func stringLiteral(value: string) string {
+    var out = replace(value, "\\", "\\\\")
+    out = replace(out, "'", "\\'")
+    out = replace(out, "\n", "\\n")
+    out = replace(out, "\r", "\\r")
+    out = replace(out, "\t", "\\t")
+    return "'" + out + "'"
+}
+
+func decimalText(n: number) string {
+    if !finite(n) { return "0" }
+    s := "" + n
+    if !contains(s, "e") && !contains(s, "E") { return s }
+    var out = fixed(n, 10)
+    if contains(out, ".") {
+        for len(out) > 1 && substring(out, len(out) - 1, len(out)) == "0" {
+            out = substring(out, 0, len(out) - 1)
+        }
+        if len(out) > 1 && substring(out, len(out) - 1, len(out)) == "." {
+            out = substring(out, 0, len(out) - 1)
+        }
+    }
+    return out
+}
+
+export func cellLiteral(cell: Json, colType: string) string {
+    if !cell.present() || cell.kind() == "null" { return "NULL" }
+    if cell.kind() == "string" && cell.asText() == "" && colType != "string" && colType != "json" {
+        return "NULL"
+    }
+    if colType == "decimal" {
+        n := cell.kind() == "number" ? cell.asNum() : parseNumber(cell.asText())
+        return finite(n) ? decimalText(n) : "NULL"
+    }
+    if colType == "boolean" {
+        if cell.kind() == "boolean" { return cell.asBool() ? "TRUE" : "FALSE" }
+        return cell.asText() == "true" ? "TRUE" : "FALSE"
+    }
+    if colType == "date" {
+        s := cell.asText()
+        return testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", s) ? "DATE" + stringLiteral(s) : "NULL"
+    }
+    if colType == "timestamp" {
+        return "TIMESTAMP" + stringLiteral(cell.asText())
+    }
+    return stringLiteral(cell.asText())
+}
+
+export func runDatabricksStatement(ctx: Json, httpService: HttpHostServices, warehouseId: string, statement: string) Json {
+    var res = Json {}
+    var attemptNum = 1
+    for attemptNum <= 4 {
+        res = dbApi(ctx, httpService, "POST", "/api/2.0/sql/statements", Json {
+            warehouse_id: warehouseId,
+            statement,
+            wait_timeout: "50s",
+            on_wait_timeout: "CONTINUE",
+            disposition: "INLINE",
+            format: "JSON_ARRAY"
+        })
+        if res.flag("ok") { break }
+        if res.num("status") != 429 || attemptNum >= 4 {
+            return Json { ok: false, error: res.text("error") }
+        }
+        sleep(2000 * pow(2, attemptNum - 1))
+        attemptNum = attemptNum + 1
+    }
+    var data = res.get("data")
+    var state = data.get("status").text("state")
+    if state == "" { state = "FAILED" }
+    started := now()
+    for state == "PENDING" || state == "RUNNING" {
+        stmtId := data.text("statement_id")
+        if stmtId == "" {
+            return Json { ok: false, error: "Databricks: statement accepted without an id." }
+        }
+        if now() - started > POLL_LIMIT_MS {
+            dbApi(ctx, httpService, "POST", "/api/2.0/sql/statements/" + stmtId + "/cancel", jsonValue(null))
+            return Json { ok: false, error: "Databricks: gave up waiting for the statement to finish." }
+        }
+        sleep(2000)
+        pollRes := dbApi(ctx, httpService, "GET", "/api/2.0/sql/statements/" + stmtId, jsonValue(null))
+        if !pollRes.flag("ok") {
+            return Json { ok: false, error: pollRes.text("error") }
+        }
+        data = pollRes.get("data")
+        state = data.get("status").text("state")
+        if state == "" { state = "FAILED" }
+    }
+    if state != "SUCCEEDED" {
+        errMsg := data.get("status").get("error").text("message")
+        reason := errMsg != "" ? errMsg : "statement ended " + state
+        return Json { ok: false, error: "Databricks: " + reason }
+    }
+    return Json { ok: true, error: "" }
+}
+
+func fetchTableColumns(ctx: Json, httpService: HttpHostServices, fullName: string) Json {
+    res := dbApi(ctx, httpService, "GET", "/api/2.1/unity-catalog/tables/" + encodeUrlComponent(fullName), jsonValue(null))
+    if !res.flag("ok") {
+        if res.num("status") == 404 || testPattern("TABLE_DOES_NOT_EXIST|NOT_FOUND", "", res.text("error")) {
+            return Json { ok: true, exists: false, columns: [], error: "" }
+        }
+        return Json { ok: false, exists: false, columns: [], error: res.text("error") }
+    }
+    rawCols := res.get("data").rows("columns")
+    ordered := sorted(rawCols, (a: Json, b: Json) => a.num("position") - b.num("position"))
+    var cols: Json[] = []
+    for c in ordered {
+        typeText := c.text("type_text") != "" ? c.text("type_text") : "string"
+        cols.push(Json { name: c.text("name"), typeText })
+    }
+    return Json { ok: true, exists: true, columns: cols, error: "" }
+}
+
+func friendlyError(errMsg: string, table: string) string {
+    if testPattern("PERMISSION_DENIED|INSUFFICIENT_PERMISSIONS|User does not have", "i", errMsg) {
+        return errMsg + " The connected principal needs USE CATALOG, USE SCHEMA and CREATE TABLE on the schema, SELECT and MODIFY on " + table + ", and CAN USE on the SQL warehouse. See the setup statements in the export's settings."
+    }
+    return errMsg
+}
+
+export func loadDatabricksRows(ctx: Json, httpService: HttpHostServices, req: Json) Json {
+    target := req.get("target")
+    warehouseId := trim(target.text("warehouseId"))
+    catalog := trim(target.text("catalog"))
+    schema := trim(target.text("schema"))
+    table := trim(target.text("table"))
+    if warehouseId == "" || !testPattern("^[A-Za-z0-9]+$", "", warehouseId) {
+        return Json { ok: false, error: "Databricks: choose the SQL warehouse that runs this export." }
+    }
+    if catalog == "" || schema == "" || table == "" {
+        return Json { ok: false, error: "Databricks: choose a catalog, schema and table for this export." }
+    }
+
+    replaceObj := req.get("replace")
+    fromDay := replaceObj.text("from")
+    toDay := replaceObj.text("to")
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", fromDay) || !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", toDay) {
+        return Json { ok: false, error: "Databricks: the period bounds must be YYYY-MM-DD dates." }
+    }
+
+    fullName := catalog + "." + schema + "." + table
+    fq := quoteIdent(catalog) + "." + quoteIdent(schema) + "." + quoteIdent(table)
+
+    rawCols := req.rows("columns")
+    var colDefsParts: string[] = []
+    var colListParts: string[] = []
+    var colSqlNames: string[] = []
+    var colTypes: string[] = []
+    var colLowerNames: string[] = []
+    oursMap := dict<string>()
+    for c in rawCols {
+        cName := c.text("name")
+        cType := c.text("type")
+        cSql := quoteIdent(cName)
+        colSqlNames.push(cSql)
+        colTypes.push(cType)
+        colLowerNames.push(toLower(cName))
+        oursMap.put(toLower(cName), cSql)
+        colDefsParts.push(cSql + " " + databricksType(cType))
+        colListParts.push(cSql)
+    }
+    colDefs := join(colDefsParts, ", ")
+    colList := join(colListParts, ", ")
+
+    var stage = ""
+    cleanup := () => {
+        if stage != "" {
+            runDatabricksStatement(ctx, httpService, warehouseId, "DROP TABLE IF EXISTS " + stage)
+        }
+    }
+
+    failWith := (msg: string) => {
+        cleanup()
+        return Json { ok: false, error: friendlyError(msg, fullName) }
+    }
+
+    colsRes := fetchTableColumns(ctx, httpService, fullName)
+    if !colsRes.flag("ok") { return failWith(colsRes.text("error")) }
+    if !colsRes.flag("exists") {
+        cr := runDatabricksStatement(ctx, httpService, warehouseId, "CREATE TABLE IF NOT EXISTS " + fq + " (" + colDefs + ") USING DELTA COMMENT 'Cost export rows loaded by Infrawrench'")
+        if !cr.flag("ok") { return failWith(cr.text("error")) }
+    } else {
+        var have: string[] = []
+        for ec in colsRes.rows("columns") {
+            have.push(toLower(ec.text("name")))
+        }
+        var missingDefs: string[] = []
+        var ci = 0
+        for ci < colLowerNames.length {
+            if !includes(have, colLowerNames[ci]) {
+                missingDefs.push(colSqlNames[ci] + " " + databricksType(colTypes[ci]))
+            }
+            ci = ci + 1
+        }
+        if missingDefs.length > 0 {
+            ar := runDatabricksStatement(ctx, httpService, warehouseId, "ALTER TABLE " + fq + " ADD COLUMNS (" + join(missingDefs, ", ") + ")")
+            if !ar.flag("ok") { return failWith(ar.text("error")) }
+        }
+    }
+
+    existingRes := fetchTableColumns(ctx, httpService, fullName)
+    if !existingRes.flag("ok") { return failWith(existingRes.text("error")) }
+    existingCols := existingRes.rows("columns")
+
+    suffix := substring(randomBytesHex(8), 0, 12)
+    stage = quoteIdent(catalog) + "." + quoteIdent(schema) + "." + quoteIdent(table + "__iw_stage_" + suffix)
+    stCreate := runDatabricksStatement(ctx, httpService, warehouseId, "CREATE TABLE " + stage + " (" + colDefs + ") USING DELTA")
+    if !stCreate.flag("ok") { return failWith(stCreate.text("error")) }
+
+    allRows := req.rows("rows")
+
+    prefix := "INSERT INTO " + stage + " (" + colList + ") VALUES "
+    var rowCount = 0
+    var tuples: string[] = []
+    var byteLen = len(prefix)
+
+    for rawRow in allRows {
+        cells := rawRow.list()
+        var litParts: string[] = []
+        var ci = 0
+        for ci < colTypes.length {
+            cellVal := ci < cells.length ? cells[ci] : jsonValue(null)
+            litParts.push(cellLiteral(cellVal, colTypes[ci]))
+            ci = ci + 1
+        }
+        tuple := "(" + join(litParts, ", ") + ")"
+        if tuples.length > 0 && byteLen + len(tuple) > BATCH_BYTES {
+            ins := runDatabricksStatement(ctx, httpService, warehouseId, prefix + join(tuples, ", "))
+            if !ins.flag("ok") { return failWith(ins.text("error")) }
+            tuples = []
+            byteLen = len(prefix)
+        }
+        tuples.push(tuple)
+        byteLen = byteLen + len(tuple) + 2
+        rowCount = rowCount + 1
+        if tuples.length >= BATCH_ROWS {
+            ins := runDatabricksStatement(ctx, httpService, warehouseId, prefix + join(tuples, ", "))
+            if !ins.flag("ok") { return failWith(ins.text("error")) }
+            tuples = []
+            byteLen = len(prefix)
+        }
+    }
+    if tuples.length > 0 {
+        ins := runDatabricksStatement(ctx, httpService, warehouseId, prefix + join(tuples, ", "))
+        if !ins.flag("ok") { return failWith(ins.text("error")) }
+    }
+
+    var selectParts: string[] = []
+    for ec in existingCols {
+        lowerName := toLower(ec.text("name"))
+        if oursMap.has(lowerName) {
+            selectParts.push(oursMap.getOr(lowerName, ""))
+        } else {
+            selectParts.push("CAST(NULL AS " + ec.text("typeText") + ")")
+        }
+    }
+    scopeCol := quoteIdent(replaceObj.text("scopeColumn"))
+    dayCol := quoteIdent(replaceObj.text("dayColumn"))
+    replaceSql := "INSERT INTO " + fq + " REPLACE WHERE " + scopeCol + " = " + stringLiteral(replaceObj.text("scopeValue")) + " AND " + dayCol + " >= DATE'" + fromDay + "' AND " + dayCol + " <= DATE'" + toDay + "' SELECT " + join(selectParts, ", ") + " FROM " + stage
+    repRes := runDatabricksStatement(ctx, httpService, warehouseId, replaceSql)
+    if !repRes.flag("ok") { return failWith(repRes.text("error")) }
+
+    cleanup()
+    return Json { ok: true, result: Json { rowCount, table: fullName }, error: "" }
+}
+
+func paginateSink(ctx: Json, httpService: HttpHostServices, path: string, key: string) Json {
+    var out: Json[] = []
+    var token = ""
+    var page = 0
+    for page < 50 {
+        sep := contains(path, "?") ? "&" : "?"
+        reqPath := token != "" ? path + sep + "page_token=" + encodeUrlComponent(token) : path
+        res := dbApi(ctx, httpService, "GET", reqPath, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        data := res.get("data")
+        for row in data.rows(key) { out.push(row) }
+        token = data.text("next_page_token")
+        if token == "" { break }
+        page = page + 1
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listDatabricksTargetOptions(ctx: Json, httpService: HttpHostServices, fieldKey: string, target: Json) Json {
+    catalog := trim(target.text("catalog"))
+    schema := trim(target.text("schema"))
+
+    if fieldKey == "warehouseId" {
+        res := dbApi(ctx, httpService, "GET", "/api/2.0/sql/warehouses", jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for w in res.get("data").rows("warehouses") {
+            var descParts: string[] = []
+            if w.flag("enable_serverless_compute") { descParts.push("Serverless") }
+            if w.text("cluster_size") != "" { descParts.push(w.text("cluster_size")) }
+            if w.text("state") != "" { descParts.push(toLower(w.text("state"))) }
+            wid := w.text("id")
+            wName := w.text("name")
+            opts.push(Json {
+                id: wid,
+                label: wName != "" ? wName : wid,
+                description: join(descParts, ", ")
+            })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+    if fieldKey == "catalog" {
+        res := paginateSink(ctx, httpService, "/api/2.1/unity-catalog/catalogs?max_results=0", "catalogs")
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for c in res.rows("items") {
+            cName := c.text("name")
+            if includes(["system", "samples", "__databricks_internal"], cName) { continue }
+            opts.push(Json { id: cName, label: cName })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+    if fieldKey == "schema" {
+        if catalog == "" { return Json { ok: true, options: [], error: "" } }
+        res := paginateSink(ctx, httpService, "/api/2.1/unity-catalog/schemas?catalog_name=" + encodeUrlComponent(catalog) + "&max_results=0", "schemas")
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for s in res.rows("items") {
+            sName := s.text("name")
+            if sName == "information_schema" { continue }
+            opts.push(Json { id: sName, label: sName })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+    if fieldKey == "table" {
+        if catalog == "" || schema == "" { return Json { ok: true, options: [], error: "" } }
+        res := paginateSink(ctx, httpService, "/api/2.1/unity-catalog/tables?catalog_name=" + encodeUrlComponent(catalog) + "&schema_name=" + encodeUrlComponent(schema) + "&max_results=0&omit_columns=true", "tables")
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for t in res.rows("items") {
+            tName := t.text("name")
+            if contains(tName, "__iw_stage_") { continue }
+            var opt = Json { id: tName, label: tName }
+            if t.text("table_type") != "" {
+                opt = opt.set("description", jsonValue(toLower(t.text("table_type"))))
+            }
+            opts.push(opt)
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+    return Json { ok: true, options: [], error: "" }
+}
+
+export func databricksSetupGuide(target: Json, principal: string) Json {
+    cRaw := trim(target.text("catalog"))
+    sRaw := trim(target.text("schema"))
+    tRaw := trim(target.text("table"))
+    catalog := cRaw != "" ? cRaw : "<catalog>"
+    schema := sRaw != "" ? sRaw : "<schema>"
+    table := tRaw != "" ? tRaw : "<table>"
+    who := quoteIdent(principal != "" ? principal : "<principal>")
+    whoDesc := principal != "" ? principal : "the user or service principal that owns the access token"
+    sql := join([
+        "-- Run as the schema owner or a metastore admin.",
+        "-- Grants for " + whoDesc + ".",
+        "GRANT USE CATALOG ON CATALOG " + quoteIdent(catalog) + " TO " + who + ";",
+        "-- CREATE TABLE creates the table on the first run, and a short-lived staging table on every run.",
+        "GRANT USE SCHEMA, CREATE TABLE ON SCHEMA " + quoteIdent(catalog) + "." + quoteIdent(schema) + " TO " + who + ";",
+        "-- Only if the table already exists and someone else owns it:",
+        "GRANT SELECT, MODIFY ON TABLE " + quoteIdent(catalog) + "." + quoteIdent(schema) + "." + quoteIdent(table) + " TO " + who + ";"
+    ], "\n")
+    return Json {
+        sql,
+        notes: [
+            "Also give the same principal the CAN USE permission on the SQL warehouse (SQL Warehouses, the warehouse, Permissions).",
+            "Each run replaces the rows for the periods it exports (matched on export_id and day) in a single Delta commit, so re-runs and restatements never duplicate rows."
+        ]
+    }
+}
+
+export func databricksPrincipal(ctx: Json, httpService: HttpHostServices) string {
+    res := dbApi(ctx, httpService, "GET", "/api/2.0/preview/scim/v2/Me", jsonValue(null))
+    if !res.flag("ok") { return "" }
+    me := res.get("data")
+    if me.text("userName") != "" { return me.text("userName") }
+    return me.text("applicationId")
+}

@@ -1,0 +1,288 @@
+import { includes, concat, map } from "std/collections"
+import { jsonValue, readJson, jsonField } from "std/json"
+import { externalSource } from "std/signal"
+import { join, toLower } from "std/str"
+import { copyText } from "std/app"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localPeerPane } from "@infrawrench/ship-providers/live/peers"
+import { localPrograms } from "@infrawrench/ship-providers/live/local"
+import { queryParam } from "std/router"
+import { orgRequest } from "../organization"
+import { resourcePath } from "../resources/model"
+import { secondary } from "../services/form"
+import { PortEvents, openPort } from "../ssh/port"
+import { firstPort, groupKey, groupName, groupTitle, singular, namespaceOf, namespacesOf, shownGroups } from "./peers"
+
+const ACTION = "px-1.5 py-1 rounded text-on-surface-muted hover:text-on-surface hover:bg-surface-overlay disabled:opacity-40"
+
+func Trouble(status: string) {
+    if status != "error" && status != "degraded" && status != "warning" { return <span class="hidden" /> }
+    return <icon name="triangle-alert" title={status} class={status == "error" ? "size-3.5 text-danger shrink-0" : "size-3.5 text-warning shrink-0"} />
+}
+
+func Guidance(text: Json, act: (node: string) => void) {
+    action := text.get("action")
+    return (
+        <div class="flex flex-col gap-2 rounded-xl border border-border bg-surface-raised p-4 max-w-2xl">
+            <div class="flex items-start gap-2"><icon name="triangle-alert" class="size-3.5 text-warning mt-0.5 shrink-0" /><span class="text-sm font-medium text-on-surface whitespace-normal">{text.text("title")}</span></div>
+            {text.rows("suggestions").map((line) => (<span class="text-xs text-on-surface-muted whitespace-normal pl-5">{"• " + line.asText()}</span>))}
+            {action.present() ? (
+                <div class="pl-5 flex">
+                    <button class={secondary()} onClick={() => { act(Json { kind: "action", label: action.get("label"), action: action.set("type", "prompt-nosql-command") }.encode()) }}>{action.text("label")}</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+// The other provider reached through a resource: a cluster's workloads.
+// `view` is the resource's detail, `peer` its {tabLabel, peerPluginId}.
+export func PeerPane(org: string, token: string, desktop: bool, scope: string, path: string, view: string, peer: Json, open: (path: string, title: string) => void, modal: (kind: string, data: string) => void, act: (node: string) => void) {
+    channel := externalSource()
+    var current = ""
+    var schema = jsonValue(null)
+    var problem = ""
+    var loading = false
+    var filter = ""
+    var closed: string[] = []
+    var tools = jsonValue(null)
+    var forwards: Json[] = []
+    var stops: Stop[] = []
+    var starting = ""
+    var forwardProblem = ""
+    peerId := peer.text("peerPluginId")
+    context := scope + "/" + peerId + "/" + peer.text("tabLabel")
+    base := Json {
+        accountId: jsonField(view, "accountId"), resourceId: jsonField(view, "resourceId"), peerPluginId: peerId
+    }
+    load := () => {
+        mine := context
+        loading = true
+        spawn (() => {
+            parent := queryParam(path, "parent")
+            var found = jsonValue(null)
+            var failed = ""
+            if org == "" {
+                found = localPeerPane(base.merge(Json { path: localAccountDbPath(), pluginId: jsonField(view, "pluginId"), resourceTypeId: jsonField(view, "resourceTypeId"), parentId: parent }))
+            } else {
+                body := base.dropKey("peerPluginId")
+                answer := readJson(orgRequest(org, token, "POST", "/resources/" + encodeUrlComponent(jsonField(view, "pluginId")) + "/" + encodeUrlComponent(jsonField(view, "resourceTypeId")) + "/peer-panes",
+                    (parent == "" ? body : body.set("parentResourceId", parent)).encode()))
+                failed = answer.text("error")
+                for pane in answer.list() { if pane.text("peerPluginId") == peerId && pane.text("tabLabel") == peer.text("tabLabel") { found = pane.get("schema") } }
+            }
+            if current != mine { return }
+            loading = false
+            schema = found
+            problem = failed != "" ? failed : found.present() ? "" : "Failed to load workloads"
+        })()
+    }
+    if current != context {
+        for one in stops { one.say(Json { type: "stop" }) }
+        current = context
+        schema = jsonValue(null)
+        problem = ""
+        filter = ""
+        closed = []
+        forwards = []
+        stops = []
+        starting = ""
+        forwardProblem = ""
+        load()
+        if desktop && org == "" { spawn (() => { tools = localPrograms(Json {}) })() }
+    }
+    if problem != "" {
+        return (
+            <div class="p-6 flex flex-col gap-3 items-start">
+                <span role="alert" class="text-sm text-danger whitespace-normal">{problem}</span>
+                <button class={secondary()} onClick={() => { problem = ""; load() }}>Retry</button>
+            </div>
+        )
+    }
+    if !schema.present() { return <span class="p-6 text-sm text-on-surface-muted">Loading…</span> }
+    groups := schema.rows("resourceGroups")
+    state := schema.get("status")
+    if groups.length == 0 && schema.get("guidance").present() { return <div class="p-6"><Guidance text={schema.get("guidance")} act={act} /></div> }
+    if groups.length == 0 && state.text("status") == "provisioning" {
+        return (
+            <div class="p-10 flex flex-col gap-1 items-center" role="status">
+                <span class="text-sm font-medium text-on-surface">Cluster is provisioning</span>
+                <span class="text-xs text-on-surface-muted whitespace-normal">Workloads will appear here once the cluster is ready. This usually takes a few minutes.</span>
+                <button class={secondary()} onClick={() => { load() }}>Refresh</button>
+            </div>
+        )
+    }
+    if groups.length == 0 && state.text("status") == "error" {
+        return (
+            <div class="p-6 flex flex-col gap-3 items-start">
+                <span role="alert" class="text-sm text-danger whitespace-normal">{state.text("label") == "" ? "Failed to load workloads" : state.text("label")}</span>
+                <button class={secondary()} onClick={() => { load() }}>Retry</button>
+            </div>
+        )
+    }
+    spaces := namespacesOf(groups)
+    shown := shownGroups(groups, filter)
+    remove := (id: string) => {
+        var left: Json[] = []
+        for one in forwards { if one.text("id") != id { left.push(one) } }
+        forwards = left
+        if starting == id { starting = "" }
+    }
+    stop := (id: string) => {
+        for one in stops { if one.id == id { one.say(Json { type: "stop" }) } }
+        remove(id)
+    }
+    forward := (item: Json) => {
+        if starting != "" { return }
+        remote := firstPort(item.get("fields").text("ports"))
+        name := item.text("displayName")
+        if remote == 0 { forwardProblem = "Cannot determine port for " + name; return }
+        namespace := namespaceOf(item) == "" ? "default" : namespaceOf(item)
+        id := uuid()
+        mine := context
+        forwardProblem = ""
+        starting = id
+        // The provider also needs these to read the cluster again.
+        input := base.merge(Json { through: org == "" ? "kubectl" : "cloud", namespace, resourceType: "svc", resourceName: name, remotePort: remote })
+        say := openPort(org, token, input, PortEvents {
+            alive: () => channel.active() && current == mine,
+            opened: (port: number) => {
+                if starting == id { starting = "" }
+                forwards = concat(forwards, [Json { id, localPort: port, remotePort: remote, name, namespace }])
+            },
+            question: (_review: string) => {},
+            problem: (text: string) => { forwardProblem = text },
+            ended: (text: string) => {
+                remove(id)
+                if text != "" { forwardProblem = text }
+            }
+        })
+        stops = concat(stops, [Stop { id, say }])
+    }
+    madeBy := (group: Json) => group.text("pluginId") != "" ? group.text("pluginId") : peerId
+    k9sMissing := desktop && org == "" && tools.present() && !tools.flag("k9s")
+    kubernetes := (kind: string, title: string, more: Json) => {
+        modal("kube-console", base.merge(Json { kind, title, path: org == "" ? localAccountDbPath() : "" }).merge(more).encode())
+    }
+    return (
+        <div class="p-6 flex flex-col gap-3">
+            {schema.get("guidance").present() ? <Guidance text={schema.get("guidance")} act={act} /> : null}
+            <div class="flex items-center gap-2">
+                {spaces.length > 1 ? (
+                    <select ariaLabel="Filter by namespace" class="bg-surface-overlay border border-border-strong rounded-lg px-2 py-1 text-xs text-on-surface-secondary" value={filter} onChange={(v: string) => { filter = v }}>
+                        <option value="">{"All namespaces (" + spaces.length + ")"}</option>
+                        {spaces.map((space) => (<option value={space}>{space}</option>))}
+                    </select>
+                ) : null}
+                <div class="flex-1" />
+                <button class={secondary()} disabled={loading} onClick={() => { load() }}>{loading ? "Loading…" : "Refresh"}</button>
+                {schema.flag("supportsYamlImport") ? (
+                    <button class={secondary()} onClick={() => {
+                        modal("import-yaml", base.merge(Json { pluginId: jsonField(view, "pluginId"), resourceTypeId: jsonField(view, "resourceTypeId"), parentId: queryParam(path, "parent") }).encode())
+                    }}>Import YAML</button>
+                ) : null}
+                {schema.flag("supportsK9s") ? (
+                    <button class={secondary()} disabled={k9sMissing || (desktop && org == "" && !tools.present())} title={k9sMissing ? "Install k9s locally to use the embedded Kubernetes terminal view: https://k9scli.io/topics/install/" : ""}
+                        onClick={() => { kubernetes("k9s", "k9s: " + jsonField(view, "resourceDisplayName"), Json { greeting: "Launching k9s…", ending: "Session closed", label: "k9s" }) }}>{desktop && org == "" && !tools.present() ? "Checking k9s…" : k9sMissing ? "k9s not installed" : "Open in k9s"}</button>
+                ) : null}
+            </div>
+            {shown.length == 0 ? (
+                <div class="py-10 flex flex-col gap-1 items-center">
+                    <span class="text-sm text-on-surface-secondary">Connected, nothing to show here yet.</span>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">{groups.length > 0 ? "No " + toLower(join(map(groups, (g: Json) => groupName(g.text("title"))), " / ")) + " found. Create one in the provider, then refresh." : "Create a resource in the provider, then refresh."}</span>
+                </div>
+            ) : null}
+            {shown.map((group) => (
+                <section class="flex flex-col gap-2 rounded-xl border border-border p-3">
+                    <div class="flex items-center gap-2">
+                    <button class="flex-1 flex items-center gap-1.5 text-left" ariaExpanded={!includes(closed, groupKey(group))} onClick={() => {
+                        key := groupKey(group)
+                        var next: string[] = []
+                        for one in closed { if one != key { next.push(one) } }
+                        if next.length == closed.length { next.push(key) }
+                        closed = next
+                    }}>
+                        <icon name={includes(closed, groupKey(group)) ? "chevron-right" : "chevron-down"} class="size-3 text-on-surface-muted" />
+                        <h3 class="flex-1 text-xs font-semibold text-on-surface-secondary">{groupTitle(group.text("title"), group.rows("items").length)}</h3>
+                    </button>
+                    {org != "" && group.flag("supportsCreate") ? (
+                        <button class="text-xs text-on-surface-faint hover:text-accent" onClick={() => {
+                            modal("create-resource", Json { typeName: singular(group.text("title")), accountId: base.text("accountId"), pluginId: madeBy(group), resourceTypeId: group.text("resourceTypeId"), parentResourceId: base.text("resourceId"), child: true }.encode())
+                        }}>{"Create " + singular(group.text("title"))}</button>
+                    ) : null}
+                    </div>
+                    {includes(closed, groupKey(group)) ? null : group.rows("items").length == 0 ? <span class="text-xs text-on-surface-faint">No resources found.</span> : (
+                        <div class="flex flex-wrap gap-2">
+                            {group.rows("items").map((item) => (
+                                group.text("role") == "namespace" ? (
+                                    <button ariaPressed={filter == item.text("displayName")} class="flex flex-col items-start gap-0.5 rounded-lg px-2.5 py-1 text-left bg-surface-overlay text-on-surface-secondary hover:text-on-surface" onClick={() => { filter = item.text("displayName") }}>
+                                        <div class="flex items-center gap-1.5"><span class="text-xs font-medium">{item.text("displayName")}</span><Trouble status={item.text("status")} /></div>
+                                        {item.text("subtitle") != "" ? <span class="text-[11px] text-on-surface-muted">{item.text("subtitle")}</span> : null}
+                                    </button>
+                                ) : (
+                                    <Tile group={group} item={item} desktop={desktop} forward={forwardOf(forwards, item)} busy={starting != ""}
+                                        open={() => {
+                                            open(resourcePath(Json { accountId: base.text("accountId"), id: item.text("id"), pluginId: madeBy(group), resourceTypeId: group.text("resourceTypeId"), parentResourceId: base.text("resourceId") }.encode()), item.text("displayName"))
+                                        }}
+                                        exec={() => {
+                                            namespace := namespaceOf(item) == "" ? "default" : namespaceOf(item)
+                                            kubernetes("k8s:exec", "Exec: " + item.text("displayName"), Json { podName: item.text("displayName"), namespace, containerName: item.text("containerName"), label: item.text("displayName"), greeting: "Connecting to " + item.text("displayName") + " in " + namespace + "…", ending: "Session closed" })
+                                        }}
+                                        start={() => { forward(item) }} stop={(id: string) => { stop(id) }} />
+                                )
+                            ))}
+                        </div>
+                    )}
+                    {!desktop && group.text("role") == "service" ? <span class="text-[11px] text-on-surface-faint whitespace-normal">Port forwarding opens a port on your own computer, so it needs the desktop app.</span> : null}
+                </section>
+            ))}
+            {forwards.length > 0 ? (
+                <div class="flex flex-col gap-1.5" role="region" ariaLabel="Port forwards">
+                    {forwards.map((one) => (
+                        <div class="flex items-center gap-3 rounded-xl border border-border bg-surface-raised px-4 py-2.5">
+                            <span class="text-sm text-on-surface-secondary font-medium truncate">{one.text("name")}</span>
+                            <span class="flex-1 text-xs text-on-surface-muted">{one.text("namespace")}</span>
+                            <button title="Click to copy" class="text-xs font-mono text-success" onClick={() => { _copied := copyText("localhost:" + one.num("localPort")) }}>{"localhost:" + one.num("localPort") + " → " + one.num("remotePort")}</button>
+                            <button class="px-2 py-0.5 rounded text-xs text-danger" onClick={() => { stop(one.text("id")) }}>Stop</button>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            {forwardProblem != "" ? <span role="alert" class="rounded-lg border border-border px-3 py-2 text-sm text-danger whitespace-normal">{forwardProblem}</span> : null}
+        </div>
+    )
+}
+
+struct Stop {
+    id: string
+    say: (reply: Json) => void
+}
+
+func forwardOf(forwards: Json[], item: Json) Json {
+    namespace := namespaceOf(item) == "" ? "default" : namespaceOf(item)
+    for one in forwards { if one.text("name") == item.text("displayName") && one.text("namespace") == namespace { return one } }
+    return jsonValue(null)
+}
+
+func Tile(group: Json, item: Json, desktop: bool, forward: Json, busy: bool, open: () => void, exec: () => void, start: () => void, stop: (id: string) => void) {
+    forwardable := desktop && group.text("role") == "service" && item.get("fields").text("hasSelector") == "true"
+    name := item.text("displayName")
+    return (
+        <div class="w-44 min-h-28 flex flex-col rounded-xl bg-surface-raised border border-border hover:border-border-strong">
+            <button class="flex-1 flex flex-col items-start gap-1 p-3 text-left min-w-0" ariaLabel={"Open " + name} onClick={() => { open() }}>
+                <div class="flex items-start gap-1.5 max-w-full"><span class="text-sm font-medium text-on-surface break-all whitespace-normal">{name}</span><Trouble status={item.text("status")} /></div>
+                {item.text("subtitle") != "" ? <span class="text-xs text-on-surface-muted whitespace-normal">{item.text("subtitle")}</span> : null}
+                {forward.present() ? <span class="text-xs font-mono text-success">{":" + forward.num("localPort") + " → :" + forward.num("remotePort")}</span> : null}
+            </button>
+            {(desktop && item.flag("supportsExec")) || forwardable ? (
+                <div class="flex justify-end gap-1 px-2 pb-1.5">
+                    {desktop && item.flag("supportsExec") ? <button class={ACTION} title="Exec shell" ariaLabel={"Exec shell into " + name} onClick={() => { exec() }}><icon name="terminal" class="size-3.5" /></button> : null}
+                    {forwardable && !forward.present() ? <button class={ACTION} disabled={busy} title="Port forward" ariaLabel={"Port forward " + name} onClick={() => { start() }}><icon name="plug" class="size-3.5" /></button> : null}
+                    {forward.present() ? <button class={ACTION + " text-danger"} title="Stop port forward" ariaLabel={"Stop port forward " + name} onClick={() => { stop(forward.text("id")) }}><icon name="close" class="size-3.5" /></button> : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

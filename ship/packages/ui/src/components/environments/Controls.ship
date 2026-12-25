@@ -1,0 +1,23 @@
+export func fieldStyle() string {
+    return "w-full rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+}
+
+export func Field(id: string, label: string, hint: string, value: string, busy: bool, change: (next: string) => void) {
+    return (
+        <div class="flex flex-col gap-1">
+            <label htmlFor={id} class="text-xs text-on-surface-secondary">{label}</label>
+            <input id={id} ariaLabel={label} class={fieldStyle()} disabled={busy} placeholder={hint} value={value} onInput={change} />
+        </div>
+    )
+}
+
+export func Footer(label: string, busy: bool, ready: bool, close: () => void, submit: () => void) {
+    return (
+        <div class="mt-5 flex justify-end gap-2 shrink-0">
+            <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken"
+                disabled={busy} onClick={close}>Cancel</button>
+            <button class="rounded-lg bg-accent px-3 py-1.5 text-sm text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                disabled={busy || !ready} onClick={() => { if !busy && ready { submit() } }}>{label}</button>
+        </div>
+    )
+}

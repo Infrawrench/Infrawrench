@@ -1,0 +1,154 @@
+import { matchPath, pushPath } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { WallboardPanel } from "../components/Wallboard"
+import { CalendarPanel } from "../components/calendar/Panel"
+import { IncidentsPanel } from "../components/incidents/Panel"
+import { incidentRoute } from "../components/incidents/model"
+import { LogWorkspace } from "../components/logs/Panel"
+import { MetricAlertsPanel } from "../components/metricAlerts/Panel"
+import { MonitorsPanel } from "../components/monitors/Panel"
+import { QueryMonitorsPanel } from "../components/queryMonitors/Panel"
+import { RunbooksPanel } from "../components/runbooks/Panel"
+import { SlosPanel } from "../components/slos/Panel"
+import { sloRoute } from "../components/slos/model"
+import { StatusPagesPanel } from "../components/statusPages/Panel"
+import { Workspace } from "../state/Workspace"
+
+export func MonitorsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <MonitorsPanel probes={matchPath("/probes", app.nav.route)} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            write={hasOrgPermission(app.session.grants,"resources:write")} declare={hasOrgPermission(app.session.grants,"incidents:write")}
+            modal={(kind: string, data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = kind
+            }} />
+    )
+}
+
+export func IncidentsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <IncidentsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision} path={app.nav.route}
+            write={hasOrgPermission(app.session.grants,"incidents:write")}
+            show={(incident: string) => {
+                dest := incidentRoute(incident)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Incidents")
+            }}
+            declare={(seed: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = seed
+                app.dialog.kind = "declare-incident"
+            }} />
+    )
+}
+
+export func StatusPagesRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <StatusPagesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            write={hasOrgPermission(app.session.grants,"resources:write")}
+            probes={() => {
+                app.nav.route = pushPath("/probes")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,"/probes","Probes")
+            }}
+            modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "status-pages"
+            }} />
+    )
+}
+
+export func MetricAlertsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <MetricAlertsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            write={hasOrgPermission(app.session.grants,"metric-alerts:write")}
+            declare={hasOrgPermission(app.session.grants,"incidents:write")}
+            incident={(seed: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = seed
+                app.dialog.kind = "declare-incident"
+            }}
+            modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "metric-alerts"
+            }} />
+    )
+}
+
+export func SlosRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <SlosPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision} route={app.nav.route}
+            write={hasOrgPermission(app.session.grants,"resources:write")} freeze={hasOrgPermission(app.session.grants,"freezes:write")}
+            stars={app.stars.items} starDisabled={!app.stars.ready || app.stars.saving}
+            star={(id: string, name: string) => {
+                if !app.stars.saving && app.stars.ready {
+                    app.stars.kind = "slo"
+                    app.stars.name = name
+                    app.stars.request = id
+                }
+            }}
+            open={(id: string) => {
+                dest := sloRoute(id)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"SLOs")
+            }}
+            modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "slos"
+            }} />
+    )
+}
+
+export func QueryMonitorsRoute(app: Workspace) {
+    return (
+        <QueryMonitorsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} write={hasOrgPermission(app.session.grants,"resources:execute")} />
+    )
+}
+
+export func WallboardRoute(app: Workspace) {
+    return (
+        <WallboardPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} collapsed={app.nav.sidebarCollapsed} />
+    )
+}
+
+export func LogsRoute(app: Workspace) {
+    return (
+        <LogWorkspace org={app.session.orgId} token={app.session.token} workspace={app.session.revision} desktop={app.desktop}
+            write={hasOrgPermission(app.session.grants,"resources:write")}
+            open={(selector: string, name: string) => {
+                dest := "/resource/" + encodeUrlComponent(jsonField(selector,"accountId")) + "/" + encodeUrlComponent(jsonField(selector,"resourceId")) + "?plugin=" + encodeUrlComponent(jsonField(selector,"pluginId")) + "&type=" + encodeUrlComponent(jsonField(selector,"resourceTypeId"))
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,name)
+            }} />
+    )
+}
+
+export func RunbooksRoute(app: Workspace) {
+    return (
+        <RunbooksPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} write={hasOrgPermission(app.session.grants,"org:settings:write")}
+            open={(id: string) => {
+                dest := "/workflows?workflow=" + encodeUrlComponent(id)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Workflows")
+            }} />
+    )
+}
+
+export func CalendarRoute(app: Workspace) {
+    return (
+        <CalendarPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} write={hasOrgPermission(app.session.grants,"org:settings:write")} />
+    )
+}

@@ -1,0 +1,69 @@
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { qualified } from "./api"
+
+func sqlCommand(statement: string, description: string) Json {
+    return Json {
+        tool: "snowflake-sql",
+        command: "snow sql -q " + shellQuote(statement),
+        description,
+        destructive: false
+    }
+}
+
+func warehouseIdent(fields: Json) string {
+    name := remediationField(fields, "name")
+    return name != "" ? qualified([name]) : ""
+}
+
+export func snowflakeRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" { return [] }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if kind == "orphan" {
+        if rtId != "snowflake-warehouse" { return [] }
+        wh := warehouseIdent(fields)
+        if wh == "" { return [] }
+        return [
+            sqlCommand(
+                "ALTER WAREHOUSE " + wh + " SET AUTO_SUSPEND = 60",
+                "Turn auto-suspend on, so the warehouse suspends after 60 idle seconds instead of billing forever."
+            ),
+            sqlCommand(
+                "ALTER WAREHOUSE " + wh + " SUSPEND",
+                "Suspend it now; with auto-resume on, the next query starts it again."
+            )
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId == "snowflake-warehouse" {
+            wh := warehouseIdent(fields)
+            if wh == "" { return [] }
+            return [
+                sqlCommand(
+                    "ALTER WAREHOUSE " + wh + " SUSPEND",
+                    "Suspend the warehouse; it stops billing credits until resumed."
+                ),
+                sqlCommand(
+                    "ALTER WAREHOUSE " + wh + " RESUME IF SUSPENDED",
+                    "Resume the warehouse, doing nothing if it is already running."
+                )
+            ]
+        }
+        if rtId == "snowflake-task" {
+            name := remediationField(fields, "name")
+            database := remediationField(fields, "database")
+            schema := remediationField(fields, "schema")
+            if name == "" || database == "" || schema == "" { return [] }
+            task := qualified([database, schema, name])
+            return [
+                sqlCommand("ALTER TASK " + task + " SUSPEND", "Suspend the task so its schedule stops running."),
+                sqlCommand("ALTER TASK " + task + " RESUME", "Resume the task's schedule.")
+            ]
+        }
+    }
+    return []
+}

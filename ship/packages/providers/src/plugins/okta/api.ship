@@ -1,0 +1,777 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, contains, replace, toLower, indexOf } from "std/str"
+import { finite, floor, parseNumber } from "std/math"
+import { now } from "std/time"
+import { utf8, fromBase64, Bytes } from "std/bytes"
+import { randomBytes, sha256, signRs256, bytesToHex } from "std/crypto"
+import { resolveUrl, encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { appendQuery, requireListPage, followableLink, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HostServices, HttpHostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export struct OktaApi {
+    orgUrl: string
+    request: async (method: string, path: string, query: Json, bodyJson: Json) => Json
+    getAll: async (path: string, listKey: string, query: Json, maxPages: number, partial: bool) => Json
+    getRateLimits: () => Json
+}
+
+const B64_STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_LOWER = "0123456789abcdef"
+
+export func defaultScopes() string {
+    return join([
+        "okta.users.manage",
+        "okta.groups.manage",
+        "okta.apps.manage",
+        "okta.authorizationServers.manage",
+        "okta.policies.manage",
+        "okta.networkZones.manage",
+        "okta.apiTokens.manage",
+        "okta.eventHooks.manage",
+        "okta.trustedOrigins.manage",
+        "okta.domains.manage",
+        "okta.orgs.manage",
+        "okta.logs.read"
+    ], " ")
+}
+
+export func normalizeOrgUrl(raw: string) string {
+    var url = trim(raw)
+    if url == "" { return "" }
+    if !testPattern("^https?://", "i", url) {
+        url = "https://" + url
+    }
+    parsed := resolveUrl(url, "")
+    if parsed.kind() != "object" { return "" }
+    scheme := parsed.text("scheme")
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    var host = port != "" ? hostname + ":" + port : hostname
+    matches := findMatches("-admin\\.(okta|oktapreview|okta-emea|okta-gov|okta\\.mil)\\.", "", host).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 1 {
+            host = replace(host, parts[0].asText(), "." + parts[1].asText() + ".")
+        }
+    }
+    return scheme + "://" + host
+}
+
+func normalizeScopes(raw: string) string {
+    cleaned := replace(raw, ",", " ")
+    var out: string[] = []
+    for part in split(cleaned, " ") {
+        t := trim(part)
+        if t != "" {
+            for sub in split(t, "\n") {
+                s := trim(sub)
+                if s != "" {
+                    for tab in split(s, "\t") {
+                        v := trim(tab)
+                        if v != "" { out.push(v) }
+                    }
+                }
+            }
+        }
+    }
+    return join(out, " ")
+}
+
+export func readOktaCredentials(credentials: Json) Json {
+    orgUrl := normalizeOrgUrl(credentials.text("orgUrl"))
+    if orgUrl == "" {
+        return Json { "ok": false, "error": "Okta plugin: missing orgUrl credential" }
+    }
+    apiToken := trim(credentials.text("apiToken"))
+    clientId := trim(credentials.text("clientId"))
+    privateKey := trim(credentials.text("privateKey"))
+    keyId := trim(credentials.text("keyId"))
+    scopes := normalizeScopes(credentials.text("scopes"))
+    caCert := credentials.text("caCert")
+    if apiToken == "" && (clientId == "" || privateKey == "") {
+        return Json {
+            "ok": false,
+            "error": "Okta plugin: provide either an API token, or a service app client ID and private key"
+        }
+    }
+    return Json {
+        "ok": true,
+        creds: Json {
+            orgUrl,
+            apiToken,
+            clientId,
+            privateKey,
+            keyId,
+            scopes,
+            caCert
+        }
+    }
+}
+
+export func rateLimitBucket(pathname: string) string {
+    var parts: string[] = []
+    for part in split(pathname, "/") {
+        if part != "" { parts.push(part) }
+    }
+    var shaped: string[] = []
+    var i = 0
+    for i < parts.length && i < 3 {
+        shaped.push(parts[i])
+        i = i + 1
+    }
+    if parts.length > 3 { shaped.push("{id}") }
+    if parts.length > 4 { shaped.push("*") }
+    return "/" + join(shaped, "/")
+}
+
+export func formatOktaError(status: number, path: string, rawBody: string) string {
+    var detail = len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        summary := parsed.get("errorSummary").kind() == "string" ? parsed.text("errorSummary") : ""
+        var causeList: string[] = []
+        for c in parsed.rows("errorCauses") {
+            cs := c.get("errorSummary").kind() == "string" ? c.text("errorSummary") : ""
+            if cs != "" { causeList.push(cs) }
+        }
+        causes := join(causeList, "; ")
+        code := parsed.get("errorCode").kind() == "string" ? parsed.text("errorCode") : ""
+        oauth := parsed.get("error").kind() == "string" ? parsed.text("error") : ""
+        oauthDesc := parsed.get("error_description").kind() == "string" ? parsed.text("error_description") : ""
+
+        var primary: string[] = []
+        if summary != "" { primary.push(summary) }
+        if causes != "" { primary.push(causes) }
+        var text = join(primary, ": ")
+        if text == "" {
+            var secondary: string[] = []
+            if oauth != "" { secondary.push(oauth) }
+            if oauthDesc != "" { secondary.push(oauthDesc) }
+            text = join(secondary, ": ")
+        }
+        if text != "" {
+            detail = code != "" ? text + " (" + code + ")" : text
+        }
+    }
+    return "Okta API error " + status + " for " + path + ": " + detail
+}
+
+export func parseNextLinkHeader(linkHeader: string) string {
+    if linkHeader == "" { return "" }
+    matches := findMatches("<([^>]+)>([^<]*)", "", linkHeader).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length < 3 { continue }
+        href := parts[1].asText()
+        params := parts[2].asText()
+        if testPattern(";\\s*rel\\s*=\\s*\"?next\"?(\\s|;|,|$)", "i", params) {
+            return href
+        }
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// Cross-target JOSE / RS256 helpers for OAuth private_key_jwt & DPoP
+// ---------------------------------------------------------------------------
+
+func b64urlBytes(data: Bytes) string {
+    b64 := data.base64()
+    return replace(replace(replace(b64, "+", "-"), "/", "_"), "=", "")
+}
+
+func b64urlJson(value: Json) string {
+    return b64urlBytes(utf8(value.encode()))
+}
+
+func randomId() string {
+    return b64urlBytes(randomBytes(16))
+}
+
+func hexDigit(ch: string) number {
+    idx := indexOf(HEX_LOWER, ch)
+    if idx >= 0 { return idx }
+    idx2 := indexOf("ABCDEF", ch)
+    if idx2 >= 0 { return 10 + idx2 }
+    return -1
+}
+
+func hexToByteArr(hex: string) number[] {
+    var out: number[] = []
+    n := len(hex)
+    var i = 0
+    for i + 1 < n {
+        hi := hexDigit(substring(hex, i, i + 1))
+        lo := hexDigit(substring(hex, i + 1, i + 2))
+        if hi < 0 || lo < 0 { return [] }
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    return out
+}
+
+func byteArrToBase64(data: number[]) string {
+    var out = ""
+    n := data.length
+    var i = 0
+    for i < n {
+        b0 := data[i]
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        b1 := has1 ? data[i + 1] : 0
+        b2 := has2 ? data[i + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(B64_STD, c0, c0 + 1)
+        out = out + substring(B64_STD, c1, c1 + 1)
+        out = out + (has1 ? substring(B64_STD, c2, c2 + 1) : "=")
+        out = out + (has2 ? substring(B64_STD, c3, c3 + 1) : "=")
+        i = i + 3
+    }
+    return out
+}
+
+func b64urlFromHex(hex: string) string {
+    b64 := byteArrToBase64(hexToByteArr(hex))
+    return replace(replace(replace(b64, "+", "-"), "/", "_"), "=", "")
+}
+
+func b64urlToByteArr(b64u: string) number[] {
+    var std = replace(replace(b64u, "-", "+"), "_", "/")
+    rem := len(std) % 4
+    if rem == 2 { std = std + "==" }
+    else if rem == 3 { std = std + "=" }
+    decoded := fromBase64(std)
+    if !decoded.present() { return [] }
+    return hexToByteArr(bytesToHex(decoded))
+}
+
+func derLength(n: number) number[] {
+    if n < 128 { return [n] }
+    var rev: number[] = []
+    var v = n
+    for v > 0 {
+        rev.push(v % 256)
+        v = floor(v / 256)
+    }
+    var out: number[] = [128 + rev.length]
+    var i = rev.length - 1
+    for i >= 0 {
+        out.push(rev[i])
+        i = i - 1
+    }
+    return out
+}
+
+func pushAll(dst: number[], src: number[]) void {
+    for b in src { dst.push(b) }
+}
+
+func derInteger(raw: number[]) number[] {
+    var start = 0
+    for start < raw.length - 1 && raw[start] == 0 {
+        start = start + 1
+    }
+    var mag: number[] = []
+    if start < raw.length && raw[start] >= 128 {
+        mag.push(0)
+    }
+    var i = start
+    for i < raw.length {
+        mag.push(raw[i])
+        i = i + 1
+    }
+    if mag.length == 0 { mag.push(0) }
+    var out: number[] = [2]
+    pushAll(out, derLength(mag.length))
+    pushAll(out, mag)
+    return out
+}
+
+func derSequence(body: number[]) number[] {
+    var out: number[] = [48]
+    pushAll(out, derLength(body.length))
+    pushAll(out, body)
+    return out
+}
+
+func formatPkcs8Pem(derB64: string) string {
+    var out = "-----BEGIN PRIVATE KEY-----\n"
+    n := len(derB64)
+    var i = 0
+    for i < n {
+        end := i + 64 < n ? i + 64 : n
+        out = out + substring(derB64, i, end) + "\n"
+        i = end
+    }
+    return out + "-----END PRIVATE KEY-----"
+}
+
+func rsaJwkToPkcs8Pem(jwk: Json) string {
+    nBytes := b64urlToByteArr(jwk.text("n"))
+    eBytes := b64urlToByteArr(jwk.text("e"))
+    dBytes := b64urlToByteArr(jwk.text("d"))
+    pBytes := b64urlToByteArr(jwk.text("p"))
+    qBytes := b64urlToByteArr(jwk.text("q"))
+    dpBytes := b64urlToByteArr(jwk.text("dp"))
+    dqBytes := b64urlToByteArr(jwk.text("dq"))
+    qiBytes := b64urlToByteArr(jwk.text("qi"))
+    if nBytes.length == 0 || eBytes.length == 0 || dBytes.length == 0 || pBytes.length == 0 || qBytes.length == 0 || dpBytes.length == 0 || dqBytes.length == 0 || qiBytes.length == 0 {
+        return ""
+    }
+    var pkcs1Body: number[] = []
+    pushAll(pkcs1Body, derInteger([0]))
+    pushAll(pkcs1Body, derInteger(nBytes))
+    pushAll(pkcs1Body, derInteger(eBytes))
+    pushAll(pkcs1Body, derInteger(dBytes))
+    pushAll(pkcs1Body, derInteger(pBytes))
+    pushAll(pkcs1Body, derInteger(qBytes))
+    pushAll(pkcs1Body, derInteger(dpBytes))
+    pushAll(pkcs1Body, derInteger(dqBytes))
+    pushAll(pkcs1Body, derInteger(qiBytes))
+    pkcs1 := derSequence(pkcs1Body)
+
+    var pkcs8Body: number[] = []
+    pushAll(pkcs8Body, [2, 1, 0])
+    pushAll(pkcs8Body, [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0])
+    pkcs8Body.push(4)
+    pushAll(pkcs8Body, derLength(pkcs1.length))
+    pushAll(pkcs8Body, pkcs1)
+    pkcs8 := derSequence(pkcs8Body)
+    return formatPkcs8Pem(byteArrToBase64(pkcs8))
+}
+
+func kidFromJwk(material: string) string {
+    trimmed := trim(material)
+    if !startsWith(trimmed, "{") { return "" }
+    parsed := readJson(trimmed)
+    if parsed.kind() == "object" && parsed.get("kid").kind() == "string" {
+        return parsed.text("kid")
+    }
+    return ""
+}
+
+func stripPemArmor(pem: string) string {
+    var out = pem
+    begins := findMatches("-----BEGIN [^-]+-----", "", out).list()
+    for m in begins {
+        parts := m.list()
+        if parts.length > 0 { out = replace(out, parts[0].asText(), "") }
+    }
+    ends := findMatches("-----END [^-]+-----", "", out).list()
+    for m in ends {
+        parts := m.list()
+        if parts.length > 0 { out = replace(out, parts[0].asText(), "") }
+    }
+    out = replace(out, "\r", "")
+    out = replace(out, "\n", "")
+    out = replace(out, " ", "")
+    out = replace(out, "\t", "")
+    return out
+}
+
+export func importSigningKey(material: string) Json {
+    text := trim(material)
+
+    if startsWith(text, "{") {
+        jwk := readJson(text)
+        if jwk.kind() != "object" {
+            return Json { "ok": false, "error": "Okta plugin: invalid private key JWK" }
+        }
+        kty := jwk.text("kty")
+        if kty == "RSA" {
+            pem := rsaJwkToPkcs8Pem(jwk)
+            if pem == "" || signRs256(pem, "probe") == "" {
+                return Json { "ok": false, "error": "Okta plugin: failed to import RSA JWK" }
+            }
+            pubJwk := Json { kty: "RSA", n: jwk.text("n"), e: jwk.text("e") }
+            return Json { "ok": true, pem, alg: "RS256", pubJwk }
+        }
+        return Json { "ok": false, "error": "Okta plugin: the private key JWK must be an RSA key" }
+    }
+
+    if contains(text, "BEGIN RSA PRIVATE KEY") || contains(text, "BEGIN EC PRIVATE KEY") {
+        return Json {
+            "ok": false,
+            "error": "Okta plugin: paste the private key as PKCS#8 (-----BEGIN PRIVATE KEY-----) or as the JWK Okta generated. Convert with `openssl pkcs8 -topk8 -nocrypt`."
+        }
+    }
+
+    cleaned := stripPemArmor(text)
+    der := fromBase64(cleaned)
+    if !der.present() {
+        return Json { "ok": false, "error": "Okta plugin: the private key is not a readable RSA PKCS#8 key" }
+    }
+    pem := formatPkcs8Pem(cleaned)
+    if signRs256(pem, "probe") == "" {
+        return Json { "ok": false, "error": "Okta plugin: the private key is not a readable RSA PKCS#8 key" }
+    }
+    return Json { "ok": true, pem, alg: "RS256" }
+}
+
+func signJwt(pem: string, alg: string, header: Json, claims: Json) Json {
+    hdr := header.set("alg", jsonValue(alg))
+    input := b64urlJson(hdr) + "." + b64urlJson(claims)
+    sig := signRs256(pem, input)
+    if sig == "" {
+        return Json { "ok": false, "error": "Okta plugin: failed to sign JWT" }
+    }
+    return Json { "ok": true, jwt: input + "." + sig }
+}
+
+func stripQueryAndHash(url: string) string {
+    var out = url
+    qParts := split(out, "?")
+    if qParts.length > 0 { out = qParts[0] }
+    hParts := split(out, "#")
+    if hParts.length > 0 { out = hParts[0] }
+    return out
+}
+
+func pathnameOf(url: string) string {
+    parsed := resolveUrl(url, "")
+    if parsed.kind() == "object" {
+        p := parsed.text("path")
+        if p != "" { return p }
+    }
+    return url
+}
+
+func rawHttpCall(url: string, method: string, headers: Json, body: string, caCert: string, httpService: HttpHostServices) Json {
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if body != "" { req = req.set("body", jsonValue(body)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                status: 0,
+                headers: Json {},
+                body: "",
+                transportError: "Okta network error for " + pathnameOf(url)
+            }
+        }
+        status := res.num("status")
+        rawHeaders := res.get("headers")
+        var lowerH = Json {}
+        if rawHeaders.kind() == "object" {
+            for k in rawHeaders.keys() {
+                lowerH = lowerH.set(toLower(k), jsonValue(rawHeaders.text(k)))
+            }
+        }
+        return Json { status, headers: lowerH, body: res.text("body") }
+    }
+    if caCert != "" {
+        return Json {
+            status: 0,
+            headers: Json {},
+            body: "",
+            transportError: "Okta plugin: a custom CA certificate needs the host HTTP service, which is not available here"
+        }
+    }
+    var opts = Json {
+        vendor: "Okta",
+        url,
+        errorPath: pathnameOf(url),
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if body != "" { opts = opts.set("body", jsonValue(body)) }
+    r := typedRestRequest(opts, HttpHostServices {})
+    return Json {
+        status: r.num("status"),
+        headers: r.get("headers"),
+        body: r.flag("ok") ? r.text("body") : r.text("error")
+    }
+}
+
+func formEncode(pairs: Json) string {
+    var parts: string[] = []
+    for k in pairs.keys() {
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(pairs.text(k)))
+    }
+    return join(parts, "&")
+}
+
+// Stateful Okta API transport wrapper (SSWS + OAuth private_key_jwt + DPoP + rate limits + Link pagination)
+export func createOktaApi(creds: Json, services: HostServices) OktaApi {
+    orgUrl := creds.text("orgUrl")
+    apiToken := creds.text("apiToken")
+    clientId := creds.text("clientId")
+    privateKey := creds.text("privateKey")
+    keyId := creds.text("keyId")
+    scopes := creds.text("scopes")
+    caCert := creds.text("caCert")
+    httpService := httpOf(services)
+
+    var hasSigner = false
+    var signerPem = ""
+    var signerAlg = ""
+    var signerPubJwk = Json {}
+    var tokenValue = ""
+    var tokenType = ""
+    var tokenExpiresAt = 0
+    var dpopNonce = ""
+    var useDpop = false
+    var rateLimits = Json {}
+
+    ensureSigner := () => {
+        if hasSigner { return Json { "ok": true } }
+        imported := importSigningKey(privateKey)
+        if !imported.flag("ok") { return imported }
+        signerPem = imported.text("pem")
+        signerAlg = imported.text("alg")
+        signerPubJwk = imported.get("pubJwk")
+        hasSigner = true
+        return Json { "ok": true }
+    }
+
+    makeDpopProof := (method: string, url: string, accessToken: string) => {
+        ensured := ensureSigner()
+        if !ensured.flag("ok") { return ensured }
+        if signerPubJwk.kind() != "object" || signerPubJwk.text("kty") == "" {
+            return Json { "ok": false, "error": "Okta plugin: DPoP requires an RSA JWK private key" }
+        }
+        var claims = Json {
+            htm: method,
+            htu: stripQueryAndHash(url),
+            iat: floor(now() / 1000),
+            jti: randomId()
+        }
+        if dpopNonce != "" { claims = claims.set("nonce", jsonValue(dpopNonce)) }
+        if accessToken != "" {
+            claims = claims.set("ath", jsonValue(b64urlFromHex(sha256(accessToken))))
+        }
+        return signJwt(signerPem, signerAlg, Json { typ: "dpop+jwt", jwk: signerPubJwk }, claims)
+    }
+
+    makeClientAssertion := (tokenUrl: string) => {
+        ensured := ensureSigner()
+        if !ensured.flag("ok") { return ensured }
+        kid := keyId != "" ? keyId : kidFromJwk(privateKey)
+        var hdr = Json { typ: "JWT" }
+        if kid != "" { hdr = hdr.set("kid", jsonValue(kid)) }
+        nowSec := floor(now() / 1000)
+        claims := Json {
+            iss: clientId,
+            sub: clientId,
+            aud: tokenUrl,
+            iat: nowSec,
+            exp: nowSec + 300,
+            jti: randomId()
+        }
+        return signJwt(signerPem, signerAlg, hdr, claims)
+    }
+
+    fetchToken := () => {
+        tokenUrl := orgUrl + "/oauth2/v1/token"
+        var attempt = 0
+        for attempt < 4 {
+            assertion := makeClientAssertion(tokenUrl)
+            if !assertion.flag("ok") {
+                return Json { "ok": false, status: 400, "error": assertion.text("error") }
+            }
+            formBody := formEncode(Json {
+                grant_type: "client_credentials",
+                scope: scopes != "" ? scopes : defaultScopes(),
+                client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                client_assertion: assertion.text("jwt")
+            })
+            var hdrs = Json {
+                "Content-Type": "application/x-www-form-urlencoded",
+                Accept: "application/json"
+            }
+            if useDpop {
+                proof := makeDpopProof("POST", tokenUrl, "")
+                if !proof.flag("ok") {
+                    return Json { "ok": false, status: 400, "error": proof.text("error") }
+                }
+                hdrs = hdrs.set("DPoP", jsonValue(proof.text("jwt")))
+            }
+            res := rawHttpCall(tokenUrl, "POST", hdrs, formBody, caCert, httpService)
+            if res.text("transportError") != "" {
+                return Json { "ok": false, status: 0, "error": res.text("transportError") }
+            }
+            status := res.num("status")
+            rawBody := res.text("body")
+            parsed := readJson(rawBody)
+            if status == 200 && parsed.kind() == "object" && parsed.text("access_token") != "" {
+                expiresIn := parsed.get("expires_in").kind() == "number" ? parsed.num("expires_in") : 3600
+                tokenValue = parsed.text("access_token")
+                tokenType = parsed.text("token_type") != "" ? parsed.text("token_type") : "Bearer"
+                tokenExpiresAt = now() + expiresIn * 1000
+                return Json { "ok": true, value: tokenValue, "type": tokenType }
+            }
+            nonce := res.get("headers").text("dpop-nonce")
+            errCode := parsed.kind() == "object" ? parsed.text("error") : ""
+            if errCode == "use_dpop_nonce" && nonce != "" {
+                useDpop = true
+                dpopNonce = nonce
+                attempt = attempt + 1
+                continue
+            }
+            if errCode == "invalid_dpop_proof" && !useDpop {
+                useDpop = true
+                attempt = attempt + 1
+                continue
+            }
+            return Json { "ok": false, status, "error": formatOktaError(status, "/oauth2/v1/token", rawBody) }
+        }
+        return Json { "ok": false, status: 400, "error": formatOktaError(400, "/oauth2/v1/token", "DPoP negotiation did not converge") }
+    }
+
+    getAccessToken := (force: bool) => {
+        if !force && tokenValue != "" && tokenExpiresAt - 60000 > now() {
+            return Json { "ok": true, value: tokenValue, "type": tokenType }
+        }
+        return fetchToken()
+    }
+
+    buildAuthHeaders := (method: string, url: string, force: bool) => {
+        if apiToken != "" {
+            return Json { "ok": true, headers: Json { Authorization: "SSWS " + apiToken } }
+        }
+        tok := getAccessToken(force)
+        if !tok.flag("ok") { return tok }
+        if toLower(tok.text("type")) == "dpop" {
+            proof := makeDpopProof(method, url, tok.text("value"))
+            if !proof.flag("ok") {
+                return Json { "ok": false, status: 400, "error": proof.text("error") }
+            }
+            return Json {
+                "ok": true,
+                headers: Json {
+                    Authorization: "DPoP " + tok.text("value"),
+                    DPoP: proof.text("jwt")
+                }
+            }
+        }
+        return Json { "ok": true, headers: Json { Authorization: "Bearer " + tok.text("value") } }
+    }
+
+    recordRateLimit := (path: string, headers: Json) => {
+        limStr := headers.text("x-rate-limit-limit")
+        remStr := headers.text("x-rate-limit-remaining")
+        if limStr == "" || remStr == "" { return }
+        limVal := parseNumber(limStr)
+        remVal := parseNumber(remStr)
+        if !finite(limVal) || !finite(remVal) || limVal <= 0 { return }
+        rstStr := headers.text("x-rate-limit-reset")
+        rstVal := rstStr != "" ? parseNumber(rstStr) : -1
+        resetAt := finite(rstVal) && rstVal > 0 ? rstVal * 1000 : now() + 60000
+        bucket := rateLimitBucket(path)
+        rateLimits = rateLimits.set(bucket, Json {
+            bucket,
+            limit: limVal,
+            remaining: remVal,
+            resetAt
+        })
+    }
+
+    requestUrl := (method: string, url: string, bodyJson: Json) => {
+        hasBody := bodyJson.present() && bodyJson.kind() != "null"
+        encodedBody := hasBody ? bodyJson.encode() : ""
+        var res = Json {}
+        var attempt = 0
+        for attempt < 3 {
+            forceRefresh := attempt > 0 && res.num("status") == 401 && res.get("headers").text("dpop-nonce") == ""
+            auth := buildAuthHeaders(method, url, forceRefresh)
+            if !auth.flag("ok") {
+                return Json { "ok": false, status: auth.num("status"), headers: Json {}, body: null, "error": auth.text("error") }
+            }
+            var reqHeaders = auth.get("headers").set("Accept", jsonValue("application/json"))
+            if hasBody {
+                reqHeaders = reqHeaders.set("Content-Type", jsonValue("application/json"))
+            }
+            res = rawHttpCall(url, method, reqHeaders, encodedBody, caCert, httpService)
+            if res.text("transportError") != "" {
+                return Json { "ok": false, status: 0, headers: Json {}, body: null, "error": res.text("transportError") }
+            }
+            recordRateLimit(pathnameOf(url), res.get("headers"))
+            if res.num("status") == 401 && apiToken == "" {
+                nonce := res.get("headers").text("dpop-nonce")
+                if nonce != "" {
+                    dpopNonce = nonce
+                } else {
+                    tokenValue = ""
+                }
+                attempt = attempt + 1
+                continue
+            }
+            break
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        resHeaders := res.get("headers")
+        if status < 200 || status >= 300 {
+            return Json {
+                "ok": false,
+                status,
+                headers: resHeaders,
+                body: null,
+                "error": formatOktaError(status, pathnameOf(url), rawBody)
+            }
+        }
+        if status == 204 || rawBody == "" {
+            return Json { "ok": true, status, headers: resHeaders, body: null }
+        }
+        parsed := readJson(rawBody)
+        return Json { "ok": true, status, headers: resHeaders, body: parsed }
+    }
+
+    requestPath := (method: string, path: string, query: Json, bodyJson: Json) => {
+        fullPath := appendQuery(path, query)
+        return requestUrl(method, orgUrl + fullPath, bodyJson)
+    }
+
+    getAllLink := (path: string, listKey: string, query: Json, maxPages: number, partial: bool) => {
+        limit := maxPages > 0 ? maxPages : 500
+        var all: Json[] = []
+        var nextUrl = orgUrl + appendQuery(path, query)
+        var pages = 0
+        for pages < limit {
+            res := requestUrl("GET", nextUrl, jsonValue(null))
+            if !res.flag("ok") {
+                return Json { "ok": false, status: res.num("status"), items: [], "error": res.text("error") }
+            }
+            checked := requireListPage(res.get("body"), "Okta", path, listKey)
+            if !checked.flag("ok") {
+                return Json { "ok": false, status: 0, items: [], "error": checked.text("error"), incompleteList: true }
+            }
+            for item in checked.rows("items") {
+                all.push(item)
+            }
+            pages = pages + 1
+            linkNext := parseNextLinkHeader(res.get("headers").text("link"))
+            if linkNext == "" {
+                return Json { "ok": true, items: all }
+            }
+            follow := followableLink(linkNext, nextUrl, "Okta", path, [])
+            if !follow.flag("ok") {
+                return Json { "ok": false, status: 0, items: [], "error": follow.text("error"), incompleteList: true }
+            }
+            if pages >= limit {
+                if partial {
+                    return Json { "ok": true, items: all }
+                }
+                truncErr := listTruncatedError("Okta", path, all.length, limit, 0)
+                return Json { "ok": false, status: 0, items: [], "error": truncErr.errorMessage(), incompleteList: true }
+            }
+            nextUrl = follow.text("url")
+        }
+        return Json { "ok": true, items: all }
+    }
+
+    return OktaApi {
+        orgUrl,
+        request: (method: string, path: string, query: Json, bodyJson: Json) => requestPath(method, path, query, bodyJson),
+        getAll: (path: string, listKey: string, query: Json, maxPages: number, partial: bool) => getAllLink(path, listKey, query, maxPages, partial),
+        getRateLimits: () => rateLimits
+    }
+}

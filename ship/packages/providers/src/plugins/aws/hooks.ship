@@ -1,0 +1,1506 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, toLower, toUpper
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    stripStatusHtml,
+    fieldString, fieldNumber, fieldBool,
+    tfStr, tfNum, tfBool, tfRef, tfList, tfMap, tfBlock,
+    shellQuote, remediationDateStamp, remediationField
+} from "@infrawrench/ship-plugin-base"
+import { parseXml, xmlList } from "./xml"
+import { isAccessDeniedError } from "./errors"
+import {
+    credsFor, fetchSigned, encodeFormParams, queryPostCall, jsonGetCall
+} from "./transport"
+
+// ===========================================================================
+// 1. AWS Public Health Status Feed (status-feed.ts)
+// ===========================================================================
+
+const AWS_STATUS_PAGE_URL = "https://health.aws.amazon.com/health/status"
+const REGION_SUFFIX_RE = "-((?:us|eu|ap|sa|ca|me|af|il|mx)(?:-[a-z]+)+-\\d+)$"
+
+export func parseAwsStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "array" {
+        return Json { ok: false, error: "AWS health feed: expected a JSON array of events" }
+    }
+    var out: Json[] = []
+    for raw in parsed.list() {
+        if raw.kind() != "object" { continue }
+        arn := raw.text("arn")
+        svcSlug := raw.text("service")
+        dateStr := raw.text("date")
+        externalId := arn != "" ? arn : (svcSlug != "" && dateStr != "" ? svcSlug + "_" + dateStr : "")
+        if externalId == "" { continue }
+
+        summary := raw.text("summary") != "" ? raw.text("summary") : "AWS service event"
+        if testPattern("^\\s*\\[RESOLVED\\]", "i", summary) || raw.text("status") == "0" {
+            continue
+        }
+
+        var region = ""
+        if svcSlug != "" {
+            regMatches := findMatches(REGION_SUFFIX_RE, "", svcSlug).list()
+            if regMatches.length > 0 && regMatches[0].list().length > 1 {
+                region = regMatches[0].list()[1].asText()
+            }
+        }
+
+        var startedAt = isoFromMillis(0)
+        if dateStr != "" {
+            epochSec := parseNumber(dateStr)
+            if finite(epochSec) {
+                startedAt = isoFromMillis(epochSec * 1000)
+            }
+        }
+
+        var hasLatest = false
+        var latestMs = 0
+        var latestLog = Json {}
+        for entry in raw.rows("event_log") {
+            if entry.kind() != "object" { continue }
+            stamp := entry.text("timestamp")
+            if stamp == "" { continue }
+            entryMs := isoMillis(stamp)
+            if !finite(entryMs) { continue }
+            if !hasLatest || entryMs >= latestMs {
+                hasLatest = true
+                latestMs = entryMs
+                latestLog = entry
+            }
+        }
+
+        svcName := raw.text("service_name")
+        cleanedSummary := stripStatusHtml(summary)
+        shortSummary := len(cleanedSummary) > 300 ? substring(cleanedSummary, 0, 300) : cleanedSummary
+        title := (svcName != "" ? svcName : "AWS") + ": " + shortSummary
+
+        var item = Json {
+            externalId,
+            title,
+            state: "identified",
+            impact: "major",
+            url: AWS_STATUS_PAGE_URL,
+            startedAt,
+            regions: region != "" ? [region] : [],
+            services: svcName != "" ? [svcName] : []
+        }
+        if hasLatest {
+            msg := latestLog.text("message")
+            if msg != "" {
+                cleanedMsg := stripStatusHtml(msg)
+                shortMsg := len(cleanedMsg) > 500 ? substring(cleanedMsg, 0, 500) : cleanedMsg
+                item = item.set("lastUpdateText", jsonValue(shortMsg))
+            }
+            if finite(latestMs) {
+                item = item.set("lastUpdateAt", jsonValue(isoFromMillis(latestMs)))
+            }
+        }
+        if region == "" {
+            item = item.set("providerWide", jsonValue(true))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, incidents: out }
+}
+
+// ===========================================================================
+// 2. Credential Preflight + IAM Policy Template (preflight.ts)
+// ===========================================================================
+
+const IAM_HELP_LINK = Json {
+    label: "Open the IAM console",
+    url: "https://console.aws.amazon.com/iam/home#/users"
+}
+
+func resourcesPermissions() Json[] {
+    return [
+        Json { id: "ec2:DescribeInstances", label: "List EC2 instances" },
+        Json { id: "s3:ListAllMyBuckets", label: "List S3 buckets" },
+        Json { id: "rds:DescribeDBInstances", label: "List RDS instances" },
+        Json { id: "lambda:ListFunctions", label: "List Lambda functions" },
+        Json { id: "dynamodb:ListTables", label: "List DynamoDB tables" }
+    ]
+}
+
+func metricsPermissions() Json[] {
+    return [
+        Json { id: "cloudwatch:GetMetricStatistics", label: "Read CloudWatch metric datapoints" },
+        Json { id: "cloudwatch:GetMetricData", label: "Read CloudWatch metric series" },
+        Json { id: "cloudwatch:ListMetrics", label: "Enumerate CloudWatch metrics" },
+        Json { id: "logs:FilterLogEvents", label: "Read CloudWatch Logs events for the Logs tab" },
+        Json { id: "logs:DescribeLogStreams", label: "List the streams in a log group" }
+    ]
+}
+
+func costsPermissions() Json[] {
+    return [
+        Json { id: "ce:GetCostAndUsage", label: "Read Cost Explorer cost and usage data" },
+        Json { id: "ce:GetReservationUtilization", label: "Read reservation utilization, for blended commitment discounts" },
+        Json { id: "ce:GetDimensionValues", label: "Find the extended-support usage types billed to the account" }
+    ]
+}
+
+func idleFindingPermissions() Json[] {
+    return [
+        Json { id: "cloudwatch:GetMetricData", label: "Read a resource's metrics over the idle rules' lookback window" },
+        Json { id: "pricing:GetProducts", label: "Price what an idle resource costs at list price" }
+    ]
+}
+
+func aiRequestLogPermissions() Json[] {
+    return [
+        Json { id: "bedrock:GetModelInvocationLoggingConfiguration", label: "Find where Bedrock delivers invocation logs" },
+        Json { id: "logs:StartQuery", label: "Aggregate an invocation-log group with Logs Insights" },
+        Json { id: "logs:GetQueryResults", label: "Read Logs Insights results" }
+    ]
+}
+
+func awsPreflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "resources",
+            label: "Resource inventory",
+            requiredPermissions: resourcesPermissions(),
+            essential: true
+        },
+        Json {
+            id: "metrics",
+            label: "Metrics & dashboards",
+            requiredPermissions: metricsPermissions()
+        },
+        Json {
+            id: "costs",
+            label: "Cost reporting",
+            requiredPermissions: costsPermissions()
+        },
+        Json {
+            id: "idle-findings",
+            label: "Idle resource findings",
+            requiredPermissions: idleFindingPermissions()
+        },
+        Json {
+            id: "ai-request-logs",
+            label: "AI request attribution",
+            requiredPermissions: aiRequestLogPermissions()
+        }
+    ]
+}
+
+func templateActionsFor(capId: string) string[] {
+    if capId == "resources" {
+        return [
+            "acm:DescribeCertificate",
+            "acm:ListCertificates",
+            "apigateway:GET",
+            "apprunner:DescribeService",
+            "apprunner:ListServices",
+            "autoscaling:Describe*",
+            "backup:ListBackupVaults",
+            "batch:DescribeJobQueues",
+            "bedrock:ListFoundationModels",
+            "bedrock:ListInferenceProfiles",
+            "cloudformation:DescribeStacks",
+            "cloudformation:ListStacks",
+            "cloudfront:ListDistributions",
+            "cloudtrail:DescribeTrails",
+            "cloudtrail:GetTrailStatus",
+            "cloudwatch:DescribeAlarms",
+            "codebuild:BatchGetProjects",
+            "codebuild:ListProjects",
+            "codepipeline:GetPipeline",
+            "codepipeline:ListPipelines",
+            "cognito-idp:DescribeUserPool",
+            "cognito-idp:ListUserPools",
+            "dynamodb:Describe*",
+            "dynamodb:ListTables",
+            "ec2:Describe*",
+            "ecr:DescribeRepositories",
+            "ecs:Describe*",
+            "ecs:List*",
+            "eks:Describe*",
+            "eks:List*",
+            "elasticache:Describe*",
+            "elasticfilesystem:DescribeFileSystems",
+            "elasticloadbalancing:Describe*",
+            "es:DescribeDomains",
+            "es:ListDomainNames",
+            "events:ListRules",
+            "glue:GetDatabases",
+            "iam:GetRole",
+            "iam:GetServerCertificate",
+            "iam:GetUser",
+            "iam:ListRoles",
+            "iam:ListServerCertificates",
+            "iam:ListUsers",
+            "kafka:ListClustersV2",
+            "kinesis:DescribeStreamSummary",
+            "kinesis:ListStreams",
+            "kms:DescribeKey",
+            "kms:GetKeyRotationStatus",
+            "kms:ListAliases",
+            "kms:ListKeys",
+            "lambda:GetFunction",
+            "lambda:ListFunctions",
+            "logs:DescribeLogGroups",
+            "mq:ListBrokers",
+            "rds:Describe*",
+            "redshift:DescribeClusters",
+            "route53:Get*",
+            "route53:List*",
+            "s3:GetBucketLocation",
+            "s3:ListAllMyBuckets",
+            "s3:ListBucket",
+            "sagemaker:DescribeEndpoint",
+            "sagemaker:ListEndpoints",
+            "secretsmanager:DescribeSecret",
+            "secretsmanager:ListSecrets",
+            "sns:GetTopicAttributes",
+            "sns:ListTopics",
+            "sqs:GetQueueAttributes",
+            "sqs:ListQueues",
+            "ssm:DescribeParameters",
+            "states:DescribeStateMachine",
+            "states:ListStateMachines",
+            "transfer:DescribeServer",
+            "transfer:ListHostKeys",
+            "transfer:ListServers",
+            "wafv2:ListWebACLs"
+        ]
+    }
+    if capId == "metrics" {
+        return [
+            "cloudwatch:GetMetricStatistics",
+            "cloudwatch:GetMetricData",
+            "cloudwatch:ListMetrics",
+            "logs:FilterLogEvents",
+            "logs:DescribeLogStreams"
+        ]
+    }
+    if capId == "costs" {
+        return [
+            "ce:GetCostAndUsage",
+            "ce:GetReservationUtilization",
+            "ce:GetDimensionValues"
+        ]
+    }
+    if capId == "idle-findings" {
+        return [
+            "cloudwatch:GetMetricData",
+            "pricing:GetProducts"
+        ]
+    }
+    if capId == "ai-request-logs" {
+        return [
+            "bedrock:GetModelInvocationLoggingConfiguration",
+            "logs:StartQuery",
+            "logs:GetQueryResults",
+            "logs:StopQuery",
+            "logs:DescribeLogGroups",
+            "s3:ListBucket",
+            "s3:GetObject"
+        ]
+    }
+    return []
+}
+
+export func buildAwsPolicyTemplate(capabilityIds: string[]) Json {
+    caps := awsPreflightCapabilities()
+    var statements: Json[] = []
+    for cap in caps {
+        cId := cap.text("id")
+        if !includes(capabilityIds, cId) { continue }
+        var actions = templateActionsFor(cId)
+        if actions.length == 0 {
+            for p in cap.rows("requiredPermissions") {
+                actions.push(p.text("id"))
+            }
+        }
+        sid := "Infrawrench" + toUpper(substring(cId, 0, 1)) + substring(cId, 1, len(cId))
+        statements.push(Json {
+            Sid: sid,
+            Effect: "Allow",
+            Action: actions,
+            Resource: "*"
+        })
+    }
+    statements.push(Json {
+        Sid: "InfrawrenchPreflight",
+        Effect: "Allow",
+        Action: ["iam:SimulatePrincipalPolicy"],
+        Resource: "*"
+    })
+    doc := Json {
+        Version: "2012-10-17",
+        Statement: statements
+    }
+    return Json {
+        formatLabel: "AWS IAM policy (JSON)",
+        language: "json",
+        document: doc.pretty(),
+        instructions: "Attach as an inline policy on the IAM user (or role) whose keys you entered: IAM console → Users → your user → Add permissions → Create inline policy → JSON.",
+        helpLink: IAM_HELP_LINK
+    }
+}
+
+export func getCallerIdentity(creds: Json, http: HttpHostServices) Json {
+    body := encodeFormParams(Json {
+        Action: "GetCallerIdentity",
+        Version: "2011-06-15"
+    })
+    res := fetchSigned(credsFor(creds, "us-east-1"), http, Json {
+        method: "POST",
+        url: "https://sts.amazonaws.com/",
+        headers: Json {
+            Host: "sts.amazonaws.com",
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body,
+        service: "sts",
+        region: "us-east-1"
+    })
+    if !res.flag("ok") { return res }
+    xml := parseXml(res.text("bodyText"))
+    var result = xml.get("GetCallerIdentityResult")
+    if result.kind() != "object" {
+        result = xml.get("GetCallerIdentityResponse").get("GetCallerIdentityResult")
+    }
+    if result.kind() != "object" { result = Json {} }
+    return Json {
+        ok: true,
+        arn: result.text("Arn"),
+        account: result.text("Account")
+    }
+}
+
+export func principalArnForSimulation(callerArn: string) string {
+    if testPattern("^arn:aws:iam::\\d+:root$", "", callerArn) {
+        return ""
+    }
+    assumed := findMatches("^arn:aws:sts::(\\d+):assumed-role/([^/]+)/", "", callerArn).list()
+    if assumed.length > 0 && assumed[0].list().length >= 3 {
+        acct := assumed[0].list()[1].asText()
+        roleName := assumed[0].list()[2].asText()
+        return "arn:aws:iam::" + acct + ":role/" + roleName
+    }
+    return callerArn
+}
+
+export func parseSimulationResults(xml: Json) Json {
+    var result = xml.get("SimulatePrincipalPolicyResult")
+    if result.kind() != "object" {
+        result = xml.get("SimulatePrincipalPolicyResponse").get("SimulatePrincipalPolicyResult")
+    }
+    if result.kind() != "object" { result = Json {} }
+    members := xmlList(result, "EvaluationResults", "member")
+    var verdicts = Json {}
+    for m in members {
+        if m.kind() != "object" { continue }
+        action := m.text("EvalActionName")
+        if action == "" { continue }
+        verdicts = verdicts.set(action, jsonValue(m.text("EvalDecision") == "allowed"))
+    }
+    return verdicts
+}
+
+func simulateActions(creds: Json, http: HttpHostServices, principalArn: string, actions: string[], resourceArn: string) Json {
+    var params = Json { PolicySourceArn: principalArn }
+    var idx = 0
+    for idx < actions.length {
+        params = params.set("ActionNames.member." + (idx + 1), jsonValue(actions[idx]))
+        idx = idx + 1
+    }
+    if resourceArn != "" {
+        params = params.set("ResourceArns.member.1", jsonValue(resourceArn))
+    }
+    res := queryPostCall(creds, http, "iam", "SimulatePrincipalPolicy", "2010-05-08", params)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, verdicts: parseSimulationResults(res.get("data")) }
+}
+
+export func simulateCallerActions(
+    creds: Json,
+    http: HttpHostServices,
+    actions: string[],
+    resourceForAccount: (acct: string) => string
+) Json {
+    idRes := getCallerIdentity(creds, http)
+    if !idRes.flag("ok") { return idRes }
+    principalArn := principalArnForSimulation(idRes.text("arn"))
+    if principalArn == "" {
+        var verdicts = Json {}
+        for act in actions {
+            verdicts = verdicts.set(act, jsonValue(true))
+        }
+        return Json { ok: true, available: true, verdicts }
+    }
+    resourceArn := resourceForAccount(idRes.text("account"))
+    simRes := simulateActions(creds, http, principalArn, actions, resourceArn)
+    if !simRes.flag("ok") {
+        if isAccessDeniedError(simRes) {
+            return Json { ok: true, available: false, verdicts: jsonValue(null) }
+        }
+        return simRes
+    }
+    return Json { ok: true, available: true, verdicts: simRes.get("verdicts") }
+}
+
+func shortErrorMsg(errObj: Json) string {
+    raw := errObj.text("error")
+    return len(raw) > 300 ? substring(raw, 0, 299) + "…" : raw
+}
+
+func probeCapability(creds: Json, http: HttpHostServices, capId: string) Json {
+    if capId == "resources" {
+        return queryPostCall(creds, http, "ec2", "DescribeInstances", "2016-11-15", Json { MaxResults: "5" })
+    }
+    if capId == "metrics" {
+        return queryPostCall(creds, http, "monitoring", "ListMetrics", "2010-08-01", Json { Namespace: "AWS/EC2" })
+    }
+    if capId == "idle-findings" {
+        endMs := now()
+        startMs := endMs - 5 * 60 * 1000
+        return queryPostCall(creds, http, "monitoring", "GetMetricData", "2010-08-01", Json {
+            StartTime: isoFromMillis(startMs),
+            EndTime: isoFromMillis(endMs),
+            "MetricDataQueries.member.1.Id": "probe",
+            "MetricDataQueries.member.1.MetricStat.Metric.Namespace": "AWS/EC2",
+            "MetricDataQueries.member.1.MetricStat.Metric.MetricName": "CPUUtilization",
+            "MetricDataQueries.member.1.MetricStat.Period": "300",
+            "MetricDataQueries.member.1.MetricStat.Stat": "Average"
+        })
+    }
+    if capId == "ai-request-logs" {
+        return jsonGetCall(creds, http, "bedrock", "/logging/modelinvocations")
+    }
+    // costs
+    nowMs := now()
+    endDay := substring(isoFromMillis(nowMs), 0, 10)
+    startDay := substring(isoFromMillis(nowMs - 86400000), 0, 10)
+    body := Json {
+        TimePeriod: Json { Start: startDay, End: endDay },
+        Granularity: "DAILY",
+        Metrics: ["UnblendedCost"]
+    }.encode()
+    return fetchSigned(credsFor(creds, "us-east-1"), http, Json {
+        method: "POST",
+        url: "https://ce.us-east-1.amazonaws.com/",
+        headers: Json {
+            Host: "ce.us-east-1.amazonaws.com",
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Target": "AWSInsightsIndexService.GetCostAndUsage"
+        },
+        body,
+        service: "ce",
+        region: "us-east-1"
+    })
+}
+
+func probePermissionFor(capId: string) Json {
+    if capId == "resources" { return resourcesPermissions()[0] }
+    if capId == "metrics" { return metricsPermissions()[2] }
+    if capId == "costs" { return costsPermissions()[0] }
+    if capId == "idle-findings" { return idleFindingPermissions()[0] }
+    if capId == "ai-request-logs" { return aiRequestLogPermissions()[0] }
+    return Json {}
+}
+
+func missingCheck(capId: string, missing: Json[], message: string) Json {
+    var out = Json {
+        capabilityId: capId,
+        status: "missing",
+        missingPermissions: missing,
+        helpLink: IAM_HELP_LINK
+    }
+    if message != "" {
+        out = out.set("message", jsonValue(message))
+    }
+    return out
+}
+
+export func runAwsPreflight(creds: Json, http: HttpHostServices) Json {
+    caps := awsPreflightCapabilities()
+    idRes := getCallerIdentity(creds, http)
+    if !idRes.flag("ok") {
+        errText := idRes.text("code") + " " + idRes.text("error")
+        invalid := isAccessDeniedError(idRes) ||
+            testPattern("InvalidClientTokenId|SignatureDoesNotMatch", "i", errText)
+        var checks: Json[] = []
+        for cap in caps {
+            cId := cap.text("id")
+            if invalid {
+                checks.push(missingCheck(cId, [], "The access keys were rejected by AWS. Check both values."))
+            } else {
+                checks.push(Json {
+                    capabilityId: cId,
+                    status: "unknown",
+                    message: shortErrorMsg(idRes)
+                })
+            }
+        }
+        return Json { checks }
+    }
+
+    identityArn := idRes.text("arn")
+    principalArn := principalArnForSimulation(identityArn)
+    if principalArn == "" {
+        var checks: Json[] = []
+        for cap in caps {
+            checks.push(Json { capabilityId: cap.text("id"), status: "ok" })
+        }
+        return Json { identity: identityArn, checks }
+    }
+
+    // Exact path: single simulator call covering every declared action.
+    var allActions: string[] = []
+    for cap in caps {
+        for p in cap.rows("requiredPermissions") {
+            allActions.push(p.text("id"))
+        }
+    }
+    simRes := simulateActions(creds, http, principalArn, allActions, "")
+    if simRes.flag("ok") {
+        verdicts := simRes.get("verdicts")
+        var checks: Json[] = []
+        for cap in caps {
+            cId := cap.text("id")
+            var missing: Json[] = []
+            for p in cap.rows("requiredPermissions") {
+                if !verdicts.flag(p.text("id")) {
+                    missing.push(p)
+                }
+            }
+            if missing.length == 0 {
+                checks.push(Json { capabilityId: cId, status: "ok" })
+            } else {
+                checks.push(missingCheck(cId, missing, ""))
+            }
+        }
+        return Json { identity: identityArn, checks }
+    }
+
+    if !isAccessDeniedError(simRes) {
+        msg := shortErrorMsg(simRes)
+        var checks: Json[] = []
+        for cap in caps {
+            checks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "unknown",
+                message: msg
+            })
+        }
+        return Json { identity: identityArn, checks }
+    }
+
+    // Fallback path: probe one cheap read per capability.
+    var checks: Json[] = []
+    for cap in caps {
+        cId := cap.text("id")
+        probeRes := probeCapability(creds, http, cId)
+        if probeRes.flag("ok") {
+            checks.push(Json { capabilityId: cId, status: "ok" })
+        } else if isAccessDeniedError(probeRes) {
+            perm := probePermissionFor(cId)
+            missing := perm.text("id") != "" ? [perm] : []
+            checks.push(missingCheck(
+                cId,
+                missing,
+                "Detected by a sample request. Grant iam:SimulatePrincipalPolicy for an exact report."
+            ))
+        } else {
+            checks.push(Json {
+                capabilityId: cId,
+                status: "unknown",
+                message: shortErrorMsg(probeRes)
+            })
+        }
+    }
+    return Json { identity: identityArn, checks }
+}
+
+// ===========================================================================
+// 3. Terraform Export (terraform.ts)
+// ===========================================================================
+
+func splitTfIds(val: string) Json[] {
+    if val == "" { return [] }
+    var out: Json[] = []
+    for part in split(val, ",") {
+        t := trim(part)
+        if t != "" { out.push(tfStr(t)) }
+    }
+    return out
+}
+
+func makeTfResult(tfType: string, name: string, attributes: Json, importId: string, comments: string[]) Json {
+    var r = Json {
+        "type": tfType,
+        name,
+        attributes
+    }
+    if importId != "" { r = r.set("importId", jsonValue(importId)) }
+    if comments.length > 0 { r = r.set("comments", jsonValue(comments)) }
+    return Json { resource: r }
+}
+
+export func mapAwsTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    disp := resource.text("displayName")
+    extId := resource.text("externalId")
+
+    if rtId == "ec2-instance" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        instanceType := fieldString(fields, "instanceType")
+        ami := fieldString(fields, "imageId")
+        if name == "" || instanceType == "" || ami == "" { return jsonValue(null) }
+        var attrs = Json {
+            ami: tfStr(ami),
+            instance_type: tfStr(instanceType),
+            tags: tfMap(Json { Name: tfStr(name) })
+        }
+        subnetId := fieldString(fields, "subnetId")
+        if subnetId != "" { attrs = attrs.set("subnet_id", tfStr(subnetId)) }
+        sgIds := splitTfIds(fieldString(fields, "securityGroupIds"))
+        if sgIds.length > 0 { attrs = attrs.set("vpc_security_group_ids", tfList(sgIds)) }
+        return makeTfResult("aws_instance", name, attrs, extId, [])
+    }
+
+    if rtId == "s3-bucket" {
+        bucket := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        if bucket == "" { return jsonValue(null) }
+        return makeTfResult(
+            "aws_s3_bucket",
+            bucket,
+            Json { bucket: tfStr(bucket) },
+            extId != "" ? extId : bucket,
+            []
+        )
+    }
+
+    if rtId == "vpc" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        cidrBlock := fieldString(fields, "cidrBlock")
+        if name == "" || cidrBlock == "" { return jsonValue(null) }
+        var attrs = Json { cidr_block: tfStr(cidrBlock) }
+        tenancy := fieldString(fields, "tenancy")
+        if tenancy != "" { attrs = attrs.set("instance_tenancy", tfStr(tenancy)) }
+        attrs = attrs.set("tags", tfMap(Json { Name: tfStr(name) }))
+        return makeTfResult("aws_vpc", name, attrs, extId, [])
+    }
+
+    if rtId == "subnet" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        vpcId := fieldString(fields, "vpcId")
+        cidrBlock := fieldString(fields, "cidrBlock")
+        az := fieldString(fields, "availabilityZone")
+        if name == "" || vpcId == "" || cidrBlock == "" || az == "" { return jsonValue(null) }
+        var attrs = Json {
+            vpc_id: tfStr(vpcId),
+            cidr_block: tfStr(cidrBlock),
+            availability_zone: tfStr(az),
+            tags: tfMap(Json { Name: tfStr(name) })
+        }
+        if fieldBool(fields, "mapPublicIp") {
+            attrs = attrs.set("map_public_ip_on_launch", tfBool(true))
+        }
+        return makeTfResult("aws_subnet", name, attrs, extId, [])
+    }
+
+    if rtId == "security-group" {
+        name := fieldString(fields, "groupName") != "" ? fieldString(fields, "groupName") : disp
+        vpcId := fieldString(fields, "vpcId")
+        if name == "" || vpcId == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            vpc_id: tfStr(vpcId)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return makeTfResult("aws_security_group", name, attrs, extId, [
+            "Ingress and egress rules are not persisted; add them before applying."
+        ])
+    }
+
+    if rtId == "ebs-volume" {
+        name := fieldString(fields, "volumeId") != "" ? fieldString(fields, "volumeId") : disp
+        az := fieldString(fields, "availabilityZone")
+        size := fieldNumber(fields, "sizeGb")
+        volType := fieldString(fields, "volumeType")
+        if name == "" || az == "" || size.kind() != "number" || volType == "" { return jsonValue(null) }
+        var attrs = Json {
+            availability_zone: tfStr(az),
+            size: tfNum(size.asNum()),
+            "type": tfStr(volType)
+        }
+        if fieldBool(fields, "encrypted") { attrs = attrs.set("encrypted", tfBool(true)) }
+        return makeTfResult("aws_ebs_volume", name, attrs, extId, [
+            "Attachments are managed separately with aws_volume_attachment."
+        ])
+    }
+
+    if rtId == "rds-instance" {
+        name := fieldString(fields, "dbInstanceId") != "" ? fieldString(fields, "dbInstanceId") : disp
+        engine := fieldString(fields, "engine")
+        instanceClass := fieldString(fields, "instanceClass")
+        if name == "" || engine == "" || instanceClass == "" { return jsonValue(null) }
+        var attrs = Json {
+            identifier: tfStr(name),
+            engine: tfStr(engine),
+            instance_class: tfStr(instanceClass),
+            skip_final_snapshot: tfBool(true)
+        }
+        engineVer := fieldString(fields, "engineVersion")
+        if engineVer != "" { attrs = attrs.set("engine_version", tfStr(engineVer)) }
+        allocStorage := fieldNumber(fields, "allocatedStorage")
+        if allocStorage.kind() == "number" {
+            attrs = attrs.set("allocated_storage", tfNum(allocStorage.asNum()))
+        }
+        if fieldBool(fields, "multiAZ") { attrs = attrs.set("multi_az", tfBool(true)) }
+        sgIds := splitTfIds(fieldString(fields, "securityGroupIds"))
+        if sgIds.length > 0 { attrs = attrs.set("vpc_security_group_ids", tfList(sgIds)) }
+        return makeTfResult(
+            "aws_db_instance",
+            name,
+            attrs,
+            extId != "" ? extId : name,
+            [
+                "The stored state lacks master credentials and full backup/subnet configuration.",
+                "Review this imported instance carefully before changing or applying it."
+            ]
+        )
+    }
+
+    if rtId == "sqs-queue" {
+        name := fieldString(fields, "queueName") != "" ? fieldString(fields, "queueName") : disp
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        if fieldBool(fields, "isFifo") { attrs = attrs.set("fifo_queue", tfBool(true)) }
+        return makeTfResult("aws_sqs_queue", name, attrs, extId, [])
+    }
+
+    if rtId == "sns-topic" {
+        name := fieldString(fields, "topicName") != "" ? fieldString(fields, "topicName") : disp
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        if fieldBool(fields, "isFifo") { attrs = attrs.set("fifo_topic", tfBool(true)) }
+        return makeTfResult("aws_sns_topic", name, attrs, extId, [])
+    }
+
+    if rtId == "route53-hosted-zone" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        if name == "" { return jsonValue(null) }
+        if fieldBool(fields, "isPrivate") { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        comment := fieldString(fields, "comment")
+        if comment != "" { attrs = attrs.set("comment", tfStr(comment)) }
+        return makeTfResult("aws_route53_zone", name, attrs, extId, [])
+    }
+
+    if rtId == "efs-file-system" {
+        fName := fieldString(fields, "name")
+        fsId := fieldString(fields, "fileSystemId")
+        name := fName != "" ? fName : (fsId != "" ? fsId : disp)
+        if name == "" { return jsonValue(null) }
+        var attrs = Json {}
+        perfMode := fieldString(fields, "performanceMode")
+        if perfMode != "" { attrs = attrs.set("performance_mode", tfStr(perfMode)) }
+        tpMode := fieldString(fields, "throughputMode")
+        if tpMode != "" { attrs = attrs.set("throughput_mode", tfStr(tpMode)) }
+        if fieldBool(fields, "encrypted") { attrs = attrs.set("encrypted", tfBool(true)) }
+        return makeTfResult("aws_efs_file_system", name, attrs, extId, [])
+    }
+
+    if rtId == "kms-key" {
+        keyId := fieldString(fields, "keyId") != "" ? fieldString(fields, "keyId") : extId
+        if keyId == "" { return jsonValue(null) }
+        name := fieldString(fields, "alias") != "" ? fieldString(fields, "alias") : disp
+        var attrs = Json {}
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        keyUsage := fieldString(fields, "keyUsage")
+        if keyUsage != "" { attrs = attrs.set("key_usage", tfStr(keyUsage)) }
+        keySpec := fieldString(fields, "keySpec")
+        if keySpec != "" { attrs = attrs.set("customer_master_key_spec", tfStr(keySpec)) }
+        if fieldBool(fields, "rotationEnabled") {
+            attrs = attrs.set("enable_key_rotation", tfBool(true))
+        }
+        if fieldBool(fields, "multiRegion") {
+            attrs = attrs.set("multi_region", tfBool(true))
+        }
+        return makeTfResult("aws_kms_key", name, attrs, keyId, [
+            "The key policy and aliases (aws_kms_alias) are managed separately."
+        ])
+    }
+
+    if rtId == "transfer-server" {
+        serverId := fieldString(fields, "serverId") != "" ? fieldString(fields, "serverId") : extId
+        if serverId == "" { return jsonValue(null) }
+        var attrs = Json {}
+        protocols := splitTfIds(fieldString(fields, "protocols"))
+        if protocols.length > 0 { attrs = attrs.set("protocols", tfList(protocols)) }
+        epType := fieldString(fields, "endpointType")
+        if epType != "" { attrs = attrs.set("endpoint_type", tfStr(epType)) }
+        secPol := fieldString(fields, "securityPolicy")
+        if secPol != "" { attrs = attrs.set("security_policy_name", tfStr(secPol)) }
+        domain := fieldString(fields, "domain")
+        if domain != "" { attrs = attrs.set("domain", tfStr(domain)) }
+        idp := fieldString(fields, "identityProviderType")
+        if idp != "" { attrs = attrs.set("identity_provider_type", tfStr(idp)) }
+        cert := fieldString(fields, "certificateArn")
+        if cert != "" { attrs = attrs.set("certificate", tfStr(cert)) }
+        return makeTfResult("aws_transfer_server", serverId, attrs, serverId, [
+            "VPC endpoint details, the identity provider's settings, the logging role and host keys are not in the stored state."
+        ])
+    }
+
+    if rtId == "api-gateway-domain" {
+        domainName := fieldString(fields, "domainName")
+        if domainName == "" { return jsonValue(null) }
+        var attrs = Json { domain_name: tfStr(domainName) }
+        epType := fieldString(fields, "endpointType")
+        cert := fieldString(fields, "certificateArn")
+        if cert != "" {
+            certAttr := epType == "REGIONAL" ? "regional_certificate_arn" : "certificate_arn"
+            attrs = attrs.set(certAttr, tfStr(cert))
+        }
+        secPol := fieldString(fields, "securityPolicy")
+        if secPol != "" { attrs = attrs.set("security_policy", tfStr(secPol)) }
+        accessMode := fieldString(fields, "endpointAccessMode")
+        if accessMode != "" { attrs = attrs.set("endpoint_access_mode", tfStr(accessMode)) }
+        if epType != "" {
+            attrs = attrs.set("endpoint_configuration", tfBlock(Json {
+                types: tfList([tfStr(epType)])
+            }))
+        }
+        domainNameId := fieldString(fields, "domainNameId")
+        impId := domainNameId != "" ? domainName + "/" + domainNameId : domainName
+        return makeTfResult("aws_api_gateway_domain_name", domainName, attrs, impId, [])
+    }
+
+    return jsonValue(null)
+}
+
+export func awsTerraformExport() Json {
+    return Json {
+        provider: Json { name: "aws", source: "hashicorp/aws", version: "~> 6.0" },
+        providerConfig: Json {
+            access_key: tfRef("var.aws_access_key_id"),
+            secret_key: tfRef("var.aws_secret_access_key"),
+            region: tfRef("var.aws_region")
+        },
+        variables: [
+            Json { name: "aws_access_key_id", description: "AWS access key ID" },
+            Json { name: "aws_secret_access_key", description: "AWS secret access key", sensitive: true },
+            Json { name: "aws_region", description: "AWS region for regional resources" }
+        ],
+        supportedResourceTypeIds: [
+            "ec2-instance",
+            "s3-bucket",
+            "vpc",
+            "subnet",
+            "security-group",
+            "ebs-volume",
+            "rds-instance",
+            "sqs-queue",
+            "sns-topic",
+            "route53-hosted-zone",
+            "efs-file-system",
+            "kms-key",
+            "transfer-server",
+            "api-gateway-domain"
+        ]
+    }
+}
+
+// ===========================================================================
+// 4. AWS CLI Remediation Commands (remediation.ts)
+// ===========================================================================
+
+const AWS_PROFILE_PH = Json {
+    name: "AWS_PROFILE",
+    description: "AWS CLI profile for this account"
+}
+const RI_INSTANCE_COUNT_PH = Json {
+    name: "RI_INSTANCE_COUNT",
+    description: "How many instances of the reservation to modify or sell"
+}
+const TARGET_INSTANCE_TYPE_PH = Json {
+    name: "TARGET_INSTANCE_TYPE",
+    description: "Instance type the reservation should cover instead, e.g. m5.large"
+}
+const TARGET_OFFERING_ID_PH = Json {
+    name: "TARGET_OFFERING_ID",
+    description: "Convertible RI offering id from describe-reserved-instances-offerings"
+}
+const RI_LISTING_PRICE_PH = Json {
+    name: "RI_LISTING_PRICE",
+    description: "Upfront price in USD to ask on the Reserved Instance Marketplace"
+}
+const SAVINGS_PLANS_REGION = "us-east-1"
+
+func awsCli(service: string, operation: string, args: string[], region: string) string {
+    var parts: string[] = ["aws", service, operation]
+    for a in args { parts.push(a) }
+    parts.push("--region")
+    parts.push(shellQuote(region))
+    parts.push("--profile \"$AWS_PROFILE\"")
+    return join(parts, " ")
+}
+
+func makeAwsCmd(command: string, description: string, destructive: bool, extra: Json[]) Json {
+    var placeholders: Json[] = [AWS_PROFILE_PH]
+    for ph in extra { placeholders.push(ph) }
+    return Json {
+        tool: "aws-cli",
+        command,
+        description,
+        destructive,
+        placeholders
+    }
+}
+
+func resourceIdOf(resource: Json, fieldKey: string) string {
+    fromField := fieldKey != "" ? remediationField(resource.get("fields"), fieldKey) : ""
+    if fromField != "" { return fromField }
+    return trim(resource.text("externalId"))
+}
+
+func regionOf(resource: Json, fallback: string) string {
+    r := remediationField(resource.get("fields"), "region")
+    return r != "" ? r : trim(fallback)
+}
+
+func sanitizeSnapshotBase(raw: string) string {
+    var out = ""
+    var prevDash = false
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if testPattern("^[A-Za-z0-9._-]$", "", ch) {
+            out = out + ch
+            prevDash = false
+        } else {
+            if !prevDash {
+                out = out + "-"
+                prevDash = true
+            }
+        }
+        i = i + 1
+    }
+    var sIdx = 0
+    for sIdx < len(out) && substring(out, sIdx, sIdx + 1) == "-" {
+        sIdx = sIdx + 1
+    }
+    var eIdx = len(out)
+    for eIdx > sIdx && substring(out, eIdx - 1, eIdx) == "-" {
+        eIdx = eIdx - 1
+    }
+    return substring(out, sIdx, eIdx)
+}
+
+func snapshotName(resource: Json, fallback: string) string {
+    base := sanitizeSnapshotBase(resource.text("displayName"))
+    return (base != "" ? base : fallback) + "-pre-delete-" + remediationDateStamp()
+}
+
+func idleNatGateway(resource: Json) Json[] {
+    id := resourceIdOf(resource, "natGatewayId")
+    region := regionOf(resource, "")
+    if !startsWith(id, "nat-") || region == "" { return [] }
+    var commands: Json[] = [
+        makeAwsCmd(
+            awsCli("ec2", "delete-nat-gateway", ["--nat-gateway-id " + shellQuote(id)], region),
+            "Deletes the NAT gateway and stops its hourly charge. Check no route table still points at it first.",
+            true,
+            []
+        )
+    ]
+    allocId := remediationField(resource.get("fields"), "allocationId")
+    if startsWith(allocId, "eipalloc-") {
+        commands.push(makeAwsCmd(
+            awsCli("ec2 wait", "nat-gateway-deleted", ["--nat-gateway-ids " + shellQuote(id)], region),
+            "Waits until the gateway is gone, which frees its Elastic IP.",
+            false,
+            []
+        ))
+        commands.push(makeAwsCmd(
+            awsCli("ec2", "release-address", ["--allocation-id " + shellQuote(allocId)], region),
+            "Releases the gateway's Elastic IP, which keeps billing as an idle public IPv4 address otherwise.",
+            true,
+            []
+        ))
+    }
+    return commands
+}
+
+func idleElbv2(resource: Json) Json[] {
+    arn := remediationField(resource.get("fields"), "loadBalancerArn")
+    region := regionOf(resource, "")
+    if !startsWith(arn, "arn:") || region == "" { return [] }
+    quoted := shellQuote(arn)
+    return [
+        makeAwsCmd(
+            awsCli("elbv2", "describe-target-groups", ["--load-balancer-arn " + quoted], region),
+            "Lists the target groups behind it, to confirm nothing still depends on it.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("elbv2", "delete-load-balancer", ["--load-balancer-arn " + quoted], region),
+            "Deletes the load balancer and its listeners. Target groups and targets are left in place.",
+            true,
+            []
+        )
+    ]
+}
+
+func idleClassicElb(resource: Json) Json[] {
+    name := resourceIdOf(resource, "name")
+    region := regionOf(resource, "")
+    if name == "" || region == "" { return [] }
+    return [
+        makeAwsCmd(
+            awsCli("elb", "delete-load-balancer", ["--load-balancer-name " + shellQuote(name)], region),
+            "Deletes the Classic Load Balancer. Registered instances keep running.",
+            true,
+            []
+        )
+    ]
+}
+
+func idleElastiCache(resource: Json) Json[] {
+    clusterId := resourceIdOf(resource, "clusterId")
+    region := regionOf(resource, "")
+    if clusterId == "" || region == "" { return [] }
+    fields := resource.get("fields")
+    memcached := toLower(remediationField(fields, "engine")) == "memcached"
+    group := remediationField(fields, "replicationGroupId")
+    stamp := remediationDateStamp()
+    if group != "" {
+        return [
+            makeAwsCmd(
+                awsCli(
+                    "elasticache",
+                    "delete-replication-group",
+                    [
+                        "--replication-group-id " + shellQuote(group),
+                        "--final-snapshot-identifier " + shellQuote(group + "-final-" + stamp)
+                    ],
+                    region
+                ),
+                "Deletes the replication group this cluster belongs to, after a final snapshot.",
+                true,
+                []
+            )
+        ]
+    }
+    rawSnap := clusterId + "-final-" + stamp
+    snap := len(rawSnap) > 255 ? substring(rawSnap, 0, 255) : rawSnap
+    var args: string[] = ["--cache-cluster-id " + shellQuote(clusterId)]
+    if !memcached {
+        args.push("--final-snapshot-identifier " + shellQuote(snap))
+    }
+    return [
+        makeAwsCmd(
+            awsCli("elasticache", "delete-cache-cluster", args, region),
+            memcached ?
+                "Deletes the cluster. Memcached keeps no data to snapshot." :
+                "Takes a final snapshot, then deletes the cluster.",
+            true,
+            []
+        )
+    ]
+}
+
+func idleDynamoDb(resource: Json) Json[] {
+    table := resourceIdOf(resource, "tableName")
+    region := regionOf(resource, "")
+    if table == "" || region == "" { return [] }
+    return [
+        makeAwsCmd(
+            awsCli(
+                "dynamodb",
+                "update-table",
+                ["--table-name " + shellQuote(table), "--billing-mode PAY_PER_REQUEST"],
+                region
+            ),
+            "Switches the table to on-demand, so it bills per request instead of for idle capacity. Remove any auto scaling policy on it afterwards.",
+            false,
+            []
+        )
+    ]
+}
+
+func idleRds(resource: Json) Json[] {
+    id := resourceIdOf(resource, "dbInstanceId")
+    region := regionOf(resource, "")
+    if id == "" || region == "" { return [] }
+    cluster := remediationField(resource.get("fields"), "dbClusterIdentifier")
+    if cluster != "" {
+        return [
+            makeAwsCmd(
+                awsCli("rds", "stop-db-cluster", ["--db-cluster-identifier " + shellQuote(cluster)], region),
+                "Stops the Aurora cluster this instance belongs to. AWS starts it again after 7 days.",
+                false,
+                []
+            )
+        ]
+    }
+    return [
+        makeAwsCmd(
+            awsCli(
+                "rds",
+                "stop-db-instance",
+                [
+                    "--db-instance-identifier " + shellQuote(id),
+                    "--db-snapshot-identifier " + shellQuote(id + "-pre-stop-" + remediationDateStamp())
+                ],
+                region
+            ),
+            "Snapshots, then stops the instance; storage keeps billing. AWS starts it again after 7 days, so delete it if it is truly unused.",
+            false,
+            []
+        )
+    ]
+}
+
+func idleCommands(ruleId: string, resource: Json) Json[] {
+    if ruleId == "nat-gateway" { return idleNatGateway(resource) }
+    if ruleId == "load-balancer" { return idleElbv2(resource) }
+    if ruleId == "classic-load-balancer" { return idleClassicElb(resource) }
+    if ruleId == "elasticache-cluster" { return idleElastiCache(resource) }
+    if ruleId == "dynamodb-provisioned" { return idleDynamoDb(resource) }
+    if ruleId == "rds-instance" { return idleRds(resource) }
+    return []
+}
+
+func ebsVolumeOrphan(resource: Json) Json[] {
+    volumeId := resourceIdOf(resource, "volumeId")
+    region := regionOf(resource, "")
+    if volumeId == "" || region == "" { return [] }
+    name := snapshotName(resource, volumeId)
+    id := shellQuote(volumeId)
+    return [
+        makeAwsCmd(
+            awsCli(
+                "ec2",
+                "create-snapshot",
+                [
+                    "--volume-id " + id,
+                    "--description " + shellQuote("Pre-delete snapshot of " + resource.text("displayName")),
+                    "--tag-specifications " + shellQuote("ResourceType=snapshot,Tags=[{Key=Name,Value=" + name + "}]")
+                ],
+                region
+            ),
+            "Snapshots the volume so its data can be restored after deletion.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli(
+                "ec2 wait",
+                "snapshot-completed",
+                ["--filters Name=volume-id,Values=" + id + " " + shellQuote("Name=tag:Name,Values=" + name)],
+                region
+            ),
+            "Waits until the snapshot has finished copying.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "delete-volume", ["--volume-id " + id], region),
+            "Deletes the detached volume and stops its storage charge.",
+            true,
+            []
+        )
+    ]
+}
+
+func elasticIpOrphan(resource: Json) Json[] {
+    region := regionOf(resource, "")
+    if region == "" { return [] }
+    allocId := resourceIdOf(resource, "allocationId")
+    fields := resource.get("fields")
+    publicIp := remediationField(fields, "publicIp")
+    var target = ""
+    if startsWith(allocId, "eipalloc-") {
+        target = "--allocation-id " + shellQuote(allocId)
+    } else if publicIp != "" && remediationField(fields, "domain") == "standard" {
+        target = "--public-ip " + shellQuote(publicIp)
+    } else if allocId != "" {
+        target = "--allocation-id " + shellQuote(allocId)
+    }
+    if target == "" { return [] }
+    return [
+        makeAwsCmd(
+            awsCli("ec2", "release-address", [target], region),
+            "Releases the unassociated Elastic IP back to AWS; the address may not be recoverable.",
+            true,
+            []
+        )
+    ]
+}
+
+func orphanCommands(resource: Json) Json[] {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "ebs-volume" { return ebsVolumeOrphan(resource) }
+    if rtId == "elastic-ip" { return elasticIpOrphan(resource) }
+    return []
+}
+
+func oversizedCommands(resource: Json, targetSize: string, findingRegion: string) Json[] {
+    if resource.text("resourceTypeId") != "ec2-instance" { return [] }
+    instanceId := resourceIdOf(resource, "instanceId")
+    region := regionOf(resource, findingRegion)
+    target := trim(targetSize)
+    if instanceId == "" || region == "" || target == "" { return [] }
+    id := shellQuote(instanceId)
+    return [
+        makeAwsCmd(
+            awsCli("ec2", "stop-instances", ["--instance-ids " + id], region),
+            "Stops the instance, which EC2 requires before a type change; causes downtime.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("ec2 wait", "instance-stopped", ["--instance-ids " + id], region),
+            "Waits until the instance is fully stopped.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "modify-instance-attribute", [
+                "--instance-id " + id,
+                "--instance-type " + shellQuote("Value=" + target)
+            ], region),
+            "Changes the instance type to " + target + ".",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "start-instances", ["--instance-ids " + id], region),
+            "Starts the instance again on the new type.",
+            false,
+            []
+        )
+    ]
+}
+
+func ec2Sleep(resource: Json) Json[] {
+    instanceId := resourceIdOf(resource, "instanceId")
+    region := regionOf(resource, "")
+    if instanceId == "" || region == "" { return [] }
+    id := shellQuote(instanceId)
+    return [
+        makeAwsCmd(
+            awsCli("ec2", "stop-instances", ["--instance-ids " + id], region),
+            "Stops the instance so compute is no longer billed; attached EBS storage still is.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "start-instances", ["--instance-ids " + id], region),
+            "Starts the instance again.",
+            false,
+            []
+        )
+    ]
+}
+
+func rdsSleep(resource: Json) Json[] {
+    region := regionOf(resource, "")
+    if region == "" { return [] }
+    clusterId := remediationField(resource.get("fields"), "dbClusterIdentifier")
+    if clusterId != "" {
+        id := shellQuote(clusterId)
+        return [
+            makeAwsCmd(
+                awsCli("rds", "stop-db-cluster", ["--db-cluster-identifier " + id], region),
+                "Stops the whole DB cluster this instance belongs to; RDS starts it again automatically after 7 days.",
+                false,
+                []
+            ),
+            makeAwsCmd(
+                awsCli("rds", "start-db-cluster", ["--db-cluster-identifier " + id], region),
+                "Starts the DB cluster again.",
+                false,
+                []
+            )
+        ]
+    }
+    dbId := resourceIdOf(resource, "dbInstanceId")
+    if dbId == "" { return [] }
+    id := shellQuote(dbId)
+    return [
+        makeAwsCmd(
+            awsCli("rds", "stop-db-instance", ["--db-instance-identifier " + id], region),
+            "Stops the DB instance; RDS starts it again automatically after 7 days, so the schedule must re-stop it.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("rds", "start-db-instance", ["--db-instance-identifier " + id], region),
+            "Starts the DB instance again.",
+            false,
+            []
+        )
+    ]
+}
+
+func sleepCommands(resource: Json) Json[] {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "ec2-instance" { return ec2Sleep(resource) }
+    if rtId == "rds-instance" { return rdsSleep(resource) }
+    return []
+}
+
+func ec2ReservationCommands(riId: string, region: string) Json[] {
+    id := shellQuote(riId)
+    stamp := remediationDateStamp()
+    return [
+        makeAwsCmd(
+            awsCli("ec2", "describe-reserved-instances", ["--reserved-instances-ids " + id], region),
+            "Shows the reservation's offering class (standard or convertible), scope and instance count.",
+            false,
+            []
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "modify-reserved-instances", [
+                "--reserved-instances-ids " + id,
+                "--target-configurations \"InstanceCount=$RI_INSTANCE_COUNT,InstanceType=$TARGET_INSTANCE_TYPE,Scope=Region\"",
+                "--client-token " + shellQuote(riId + "-modify-" + stamp)
+            ], region),
+            "Moves the reservation to regional scope and a size in the same family that your running instances use.",
+            false,
+            [RI_INSTANCE_COUNT_PH, TARGET_INSTANCE_TYPE_PH]
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "describe-reserved-instances-offerings", [
+                "--offering-class convertible",
+                "--instance-type \"$TARGET_INSTANCE_TYPE\""
+            ], region),
+            "Lists convertible offerings to exchange into (convertible RIs only).",
+            false,
+            [TARGET_INSTANCE_TYPE_PH]
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "get-reserved-instances-exchange-quote", [
+                "--reserved-instance-ids " + id,
+                "--target-configurations \"OfferingId=$TARGET_OFFERING_ID\""
+            ], region),
+            "Prices exchanging this convertible reservation for the chosen offering without committing.",
+            false,
+            [TARGET_OFFERING_ID_PH]
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "accept-reserved-instances-exchange-quote", [
+                "--reserved-instance-ids " + id,
+                "--target-configurations \"OfferingId=$TARGET_OFFERING_ID\""
+            ], region),
+            "Exchanges the convertible reservation for the new offering; the exchange cannot be undone.",
+            true,
+            [TARGET_OFFERING_ID_PH]
+        ),
+        makeAwsCmd(
+            awsCli("ec2", "create-reserved-instances-listing", [
+                "--reserved-instances-id " + id,
+                "--instance-count \"$RI_INSTANCE_COUNT\"",
+                "--price-schedules \"CurrencyCode=USD,Price=$RI_LISTING_PRICE\"",
+                "--client-token " + shellQuote(riId + "-listing-" + stamp)
+            ], region),
+            "Lists a standard reservation for sale on the Reserved Instance Marketplace (needs a registered seller account).",
+            false,
+            [RI_INSTANCE_COUNT_PH, RI_LISTING_PRICE_PH]
+        )
+    ]
+}
+
+func rdsReservationCommands(arn: string, region: string) Json[] {
+    marker := ":ri:"
+    at := indexOf(arn, marker)
+    var riId = ""
+    if at >= 0 {
+        riId = substring(arn, at + len(marker), len(arn))
+    } else if !startsWith(arn, "arn:") {
+        riId = arn
+    }
+    if riId == "" { return [] }
+    return [
+        makeAwsCmd(
+            awsCli("rds", "describe-reserved-db-instances", ["--reserved-db-instance-id " + shellQuote(riId)], region),
+            "Shows the reservation's class, engine and Multi-AZ setting. RDS reservations cannot be cancelled, sold or exchanged; match a DB instance to them instead (size flexible within the class family for MySQL, MariaDB, PostgreSQL, Db2 and Oracle BYOL).",
+            false,
+            []
+        )
+    ]
+}
+
+func savingsPlanCommands(planId: string) Json[] {
+    isArn := startsWith(planId, "arn:")
+    marker := ":savingsplan/"
+    at := indexOf(planId, marker)
+    bareId := isArn ? (at >= 0 ? substring(planId, at + len(marker), len(planId)) : "") : planId
+    flag := isArn ? "--savings-plan-arns " + shellQuote(planId) : "--savings-plan-ids " + shellQuote(planId)
+    describe := makeAwsCmd(
+        awsCli("savingsplans", "describe-savings-plans", [flag], SAVINGS_PLANS_REGION),
+        "Shows the plan's type, commitment, term and state. Savings Plans cannot be cancelled or sold once the return window has passed.",
+        false,
+        []
+    )
+    if bareId == "" { return [describe] }
+    return [
+        describe,
+        makeAwsCmd(
+            awsCli("savingsplans", "return-savings-plan", ["--savings-plan-id " + shellQuote(bareId)], SAVINGS_PLANS_REGION),
+            "Returns the plan for a refund; only allowed within 7 days of purchase, in the same calendar month, for plans of $100/hour or less.",
+            true,
+            []
+        )
+    ]
+}
+
+func commitmentCommands(commitment: Json) Json[] {
+    id := trim(commitment.text("id"))
+    if id == "" { return [] }
+    kind := commitment.text("kind")
+    if kind == "savings_plan" { return savingsPlanCommands(id) }
+    if kind != "reservation" { return [] }
+    region := trim(commitment.text("region"))
+    if region == "" { return [] }
+    if testPattern("^arn:[^:]+:rds:", "", id) {
+        return rdsReservationCommands(id, region)
+    }
+    if startsWith(id, "arn:") { return [] }
+    return ec2ReservationCommands(id, region)
+}
+
+export func awsRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    if kind == "orphan" {
+        idleRuleId := finding.text("idleRuleId")
+        if idleRuleId != "" {
+            return idleCommands(idleRuleId, resource)
+        }
+        return orphanCommands(resource)
+    }
+    if kind == "oversized" {
+        return oversizedCommands(resource, finding.text("targetSize"), finding.text("region"))
+    }
+    if kind == "sleep-schedule" {
+        return sleepCommands(resource)
+    }
+    if kind == "idle-commitment" {
+        return commitmentCommands(finding.get("commitment"))
+    }
+    return []
+}

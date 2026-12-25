@@ -1,0 +1,98 @@
+import { jsonField, jsonArrayItems, jsonSet, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { hasChoice, toggleChoice, setText } from "../services/form"
+import { pill } from "./model"
+
+func control() string {
+    return "rounded-lg border border-border bg-surface-raised shadow-card px-2 py-1 text-xs text-on-surface disabled:opacity-50 w-full"
+}
+
+func Field(draft: string, label: string, name: string, hint: string, limit: number, disabled: bool, change: (value: string) => void) {
+    id := "backup-" + name
+    return (
+        <div class="flex flex-col gap-1 flex-1 min-w-0">
+            <label htmlFor={id} class="text-xs text-on-surface-tertiary">{label}</label>
+            {limit > 0 ? (
+                <input id={id} disabled={disabled} class={control()} type="number" min={1} max={limit} placeholder={hint}
+                    ariaLabel={label} value={jsonField(draft,name)} onInput={(v: string) => { change(setText(draft,name,v)) }} />
+            ) : (
+                <input id={id} disabled={disabled} class={control()} placeholder={hint} maxLength={name == "name" ? 120 : name == "tagKey" ? 128 : 256}
+                    ariaLabel={label} value={jsonField(draft,name)} onInput={(v: string) => { change(setText(draft,name,v)) }} />
+            )}
+        </div>
+    )
+}
+
+func Editor(draft: string, options: string[], busy: bool, change: (value: string) => void, submit: () => void) {
+    ids := jsonArrayItems(jsonField(draft,"resourceTypeIds"))
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex flex-col gap-3 rounded-xl border border-border p-4">
+                <div class="flex">
+                    <Field draft={draft} label="Name" name="name" hint="Production databases, daily" limit={0} disabled={busy} change={change} />
+                </div>
+                <div class="flex gap-3">
+                    <Field draft={draft} label="Maximum RPO (hours)" name="maxRpoHours" hint="Leave empty for no RPO" limit={8760} disabled={busy} change={change} />
+                    <Field draft={draft} label="Minimum retention (days)" name="minRetentionDays" hint="Leave empty for no floor" limit={3650} disabled={busy} change={change} />
+                </div>
+                <div class="flex gap-3">
+                    <Field draft={draft} label="Tag key (optional)" name="tagKey" hint="env" limit={0} disabled={busy} change={change} />
+                    <Field draft={draft} label="Tag value (optional)" name="tagValue" hint="production" limit={0} disabled={busy || trim(jsonField(draft,"tagKey")) == ""} change={change} />
+                </div>
+                <div class="flex flex-col" role="group" ariaLabel="Resource types">
+                    <span class="text-xs text-on-surface-tertiary">Resource types (none selected applies to everything stateful)</span>
+                    {options.length == 0 ? (
+                        <p class="text-xs text-on-surface-faint whitespace-normal">No backup-aware resource types are synced yet, so this policy will apply to whatever appears once an account with them syncs.</p>
+                    ) : (
+                        <div class="flex flex-wrap gap-1.5">
+                            {options.map((opt) => (
+                                <button disabled={busy} class={pill(hasChoice(ids,jsonField(opt,"id")))} ariaPressed={hasChoice(ids,jsonField(opt,"id"))}
+                                    onClick={() => { change(jsonSet(draft,"resourceTypeIds",toggleChoice(ids,jsonField(opt,"id")))) }}>{jsonField(opt,"label")}</button>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            </div>
+            <div class="flex items-center gap-3 text-xs">
+                <button class="rounded-lg border border-border px-3 py-1.5 text-on-surface hover:bg-surface-overlay disabled:opacity-50" disabled={busy} onClick={submit}>
+                    {busy ? "Saving…" : jsonField(draft,"id") != "" ? "Save changes" : "Create policy"}
+                </button>
+                <button class="text-on-surface-tertiary hover:text-on-surface-secondary" disabled={busy} onClick={() => { change("") }}>Cancel</button>
+            </div>
+        </div>
+    )
+}
+
+export func Policies(view: string, draft: string, busy: bool, change: (value: string) => void, submit: (op: string, record: string) => void) {
+    rows := jsonSubArray(view,"policies")
+    link := "text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50"
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <p class="text-sm text-on-surface-tertiary whitespace-normal">{"A policy is a recovery objective: which resources it covers and how fresh their newest backup must be."}</p>
+            {rows.length == 0 ? (<p class="text-sm text-on-surface-faint">No policies yet. Add one to start measuring against an objective.</p>) : null}
+            {rows.map((row) => (
+                <div class="flex items-start justify-between flex-wrap gap-3 rounded-xl border border-border p-4 shrink-0">
+                    <div class="flex flex-col min-w-0">
+                        <div class="flex gap-2 items-center">
+                            <span class="text-base font-medium">{jsonField(row,"name")}</span>
+                            {jsonField(row,"enabled") == "true" ? null : (<span class="rounded-md border border-border px-2 py-0.5 text-[11px] text-on-surface-tertiary">Off</span>)}
+                        </div>
+                        <p class="mt-1 text-xs text-on-surface-tertiary whitespace-normal">{"Applies to " + jsonField(row,"selector")}</p>
+                        <p class="mt-0.5 text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"demands")}</p>
+                    </div>
+                    <div class="flex gap-3 items-center text-xs">
+                        <button class={link} disabled={busy} onClick={() => { submit("toggle",row) }}>{jsonField(row,"enabled") == "true" ? "Turn off" : "Turn on"}</button>
+                        <button class={link} disabled={busy} onClick={() => { change(jsonField(row,"draft")) }}>Edit</button>
+                        <button class="text-on-surface-tertiary hover:text-danger disabled:opacity-50" disabled={busy} onClick={() => { submit("delete",row) }}>Delete</button>
+                    </div>
+                </div>
+            ))}
+            {draft != "" ? (
+                <Editor draft={draft} options={jsonSubArray(view,"options")} busy={busy} change={change} submit={() => { submit("policy",draft) }} />
+            ) : (
+                <button class="self-start rounded-lg border border-border px-3 py-1.5 text-xs text-on-surface hover:bg-surface-overlay" disabled={busy}
+                    onClick={() => { change("{\"maxRpoHours\":\"24\",\"resourceTypeIds\":[]}") }}>Add a policy</button>
+            )}
+        </div>
+    )
+}

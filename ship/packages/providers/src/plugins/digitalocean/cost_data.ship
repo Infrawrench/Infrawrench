@@ -1,0 +1,107 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { dict } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import { finite, max } from "std/math"
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { pathEncode, requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { doGet } from "./api"
+
+const MAX_PAGES = 250
+
+func parseNumVal(val: Json) number {
+    if val.kind() == "number" { return finite(val.asNum()) ? val.asNum() : 0 }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return 0 }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed.asNum()
+        }
+    }
+    return 0
+}
+
+export func fetchDoCostData(cfg: Json, http: HttpHostServices, costRange: Json) Json {
+    accRes := doGet(cfg, http, "/account", Json {})
+    if !accRes.flag("ok") { return accRes }
+    account := accRes.get("body").get("account")
+    team := account.kind() == "object" ? account.get("team") : jsonValue(null)
+    teamUuid := team.kind() == "object" ? team.text("uuid") : ""
+    if teamUuid == "" {
+        return Json {
+            ok: false,
+            error: "DigitalOcean plugin: /v2/account returned no team context, so the account URN for the Billing Insights endpoint cannot be derived. Billing collection requires a team-scoped API token (all tokens minted since DO's teams migration are)."
+        }
+    }
+
+    urn := "do:team:" + encodeUrlComponent(teamUuid)
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    buckets := dict<Json>()
+
+    var page = 1
+    var totalPages = 1
+    var readCount = 0
+
+    for page <= totalPages {
+        path := "/billing/" + urn + "/insights/" + pathEncode(fromDate) + "/" + pathEncode(toDate)
+        res := doGet(cfg, http, path, Json { per_page: 200, page })
+        if !res.flag("ok") {
+            st := res.num("status")
+            errMsg := res.text("error")
+            if st == 404 {
+                return Json { ok: true, rows: [] }
+            }
+            if st == 400 && testPattern("Start date cannot be before", "i", errMsg) {
+                return Json { ok: true, rows: [] }
+            }
+            return res
+        }
+
+        body := res.get("body")
+        pageRes := requireListPage(body, "DO", "/billing/{account_urn}/insights", "data_points")
+        if !pageRes.flag("ok") { return pageRes }
+        points := pageRes.rows("items")
+        readCount = readCount + points.length
+
+        for point in points {
+            date := point.text("start_date")
+            if date == "" { continue }
+            amount := parseNumVal(point.get("total_amount"))
+            if !finite(amount) || amount == 0 { continue }
+            service := point.text("group_description") != "" ? point.text("group_description") : (point.text("description") != "" ? point.text("description") : point.text("sku"))
+            region := point.text("region")
+            bKey := date + "|" + service + "|" + region
+            if buckets.has(bKey) {
+                existing := buckets.getOr(bKey, Json {})
+                buckets.put(bKey, existing.set("amount", jsonValue(existing.num("amount") + amount)))
+            } else {
+                buckets.put(bKey, Json { date, service, region, amount })
+            }
+        }
+
+        tp := parseNumVal(body.get("total_pages"))
+        totalPages = max(1, tp > 0 ? tp : 1)
+        if page == MAX_PAGES && totalPages > MAX_PAGES {
+            errJs := listTruncatedError("DO", "/billing/{account_urn}/insights", readCount, MAX_PAGES, 0)
+            return Json { ok: false, error: errJs.errorMessage() }
+        }
+        page = page + 1
+    }
+
+    var rows: Json[] = []
+    for k in buckets.keys() {
+        b := buckets.getOr(k, Json {})
+        if b.num("amount") == 0 { continue }
+        rows.push(Json {
+            date: b.text("date"),
+            service: b.text("service"),
+            region: b.text("region"),
+            currency: "USD",
+            amount: b.num("amount")
+        })
+    }
+    return Json { ok: true, rows }
+}

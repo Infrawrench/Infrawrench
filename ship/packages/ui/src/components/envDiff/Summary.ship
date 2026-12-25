@@ -1,0 +1,62 @@
+import { jsonField } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+
+func Count(label: string, count: string, color: string) {
+    return (
+        <div class={"flex items-center gap-2 rounded-md px-2.5 py-1 text-xs font-medium " + color}>
+            <span class="tabular-nums">{count}</span>
+            <span>{label}</span>
+        </div>
+    )
+}
+
+export func Summary(a: string, b: string, totals: string, types: string[], missing: string) {
+    var name = 32 + measureText("Resource type",12,400)
+    var left = 24 + measureText(a,12,400)
+    var right = 24 + measureText(b,12,400)
+    var delta = 24 + measureText("Delta",12,400)
+    var differences = 32 + measureText("Differences",12,400)
+    for row in types {
+        extra := jsonField(row,"missing")
+        name = max(name,32 + measureText(jsonField(row,"name"),14,400) + (extra == "" ? 0 : 24 + measureText(extra,11,400)))
+        left = max(left,24 + measureText(jsonField(row,"a"),14,400))
+        right = max(right,24 + measureText(jsonField(row,"b"),14,400))
+        delta = max(delta,24 + measureText(jsonField(row,"delta"),14,400))
+        differences = max(differences,32 + measureText(jsonField(row,"differences"),14,400))
+    }
+    unit := 100 / (name + left + right + delta + differences)
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex flex-wrap items-center gap-2 mb-5">
+                <Count label={"only in " + a} count={jsonField(totals,"onlyInA")} color="bg-amber-500/10 text-series-3" />
+                <Count label={"only in " + b} count={jsonField(totals,"onlyInB")} color="bg-accent/10 text-series-1" />
+                <Count label="differ" count={jsonField(totals,"changed")} color="bg-violet-500/10 text-series-8" />
+                <Count label="identical" count={jsonField(totals,"identical")} color="bg-surface-overlay text-on-surface-tertiary" />
+            </div>
+            {missing != "" ? (<p role="alert" class="mb-4 text-xs text-warning whitespace-normal">{missing}</p>) : null}
+            <div class="flex flex-col border border-border rounded-xl overflow-x-auto mb-6" role="table" ariaLabel="Resource counts by type">
+                <div class="border-b border-border text-xs text-on-surface-faint py-2 flex" role="row">
+                    <span role="columnheader" class="px-4" percentWidth={name * unit}>Resource type</span>
+                    <span role="columnheader" class="px-3 text-right" percentWidth={left * unit}>{a}</span>
+                    <span role="columnheader" class="px-3 text-right" percentWidth={right * unit}>{b}</span>
+                    <span role="columnheader" class="px-3 text-right" percentWidth={delta * unit}>Delta</span>
+                    <span role="columnheader" class="px-4 text-right" percentWidth={differences * unit}>Differences</span>
+                </div>
+                {types.map((row,i) => (
+                    <div role="row" class={"flex items-start py-2 text-sm tabular-nums " + (i + 1 == types.length ? "" : "border-b border-border")}>
+                        <div role="cell" class="px-4 flex items-center gap-2 flex-wrap" percentWidth={name * unit}>
+                            <span>{jsonField(row,"name")}</span>
+                            {jsonField(row,"missing") != "" ? (<span class="rounded-md bg-amber-500/10 px-2 py-0.5 text-[11px] leading-3 text-warning">{jsonField(row,"missing")}</span>) : null}
+                        </div>
+                        <span role="cell" class="px-3 text-right text-on-surface-secondary" percentWidth={left * unit}>{jsonField(row,"a")}</span>
+                        <span role="cell" class="px-3 text-right text-on-surface-secondary" percentWidth={right * unit}>{jsonField(row,"b")}</span>
+                        <span role="cell" class={"px-3 text-right " + (jsonField(row,"delta") == "0" ? "text-on-surface-faint" : "")} percentWidth={delta * unit}>{jsonField(row,"delta")}</span>
+                        <span role="cell" class="px-4 text-right text-on-surface-tertiary" percentWidth={differences * unit}>{jsonField(row,"differences")}</span>
+                    </div>
+                ))}
+                {types.length == 0 ? (<p class="px-4 py-3 text-sm text-on-surface-faint">Neither account has any synced resources.</p>) : null}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,121 @@
+import { readJson, jsonField } from "std/json"
+import { startsWith } from "std/str"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { orgRequest } from "../../organization"
+import { Workspace } from "../../../state/Workspace"
+import { finishTagPolicy, finishVisibility } from "./Allocation"
+import { scopeAllowed } from "../ScopeIds"
+import { aiActionAllowed } from "../ai/model"
+import { finishAttribution } from "./Integrations"
+import { finishConfiguration } from "./Configuration"
+import { beginCurrency, finishCurrency } from "./Currency"
+import { beginBilling, finishBilling } from "./Billing"
+import { SettingsRequest, currentRequest, sendSettings } from "./Request"
+import { finishSettings } from "./Result"
+import { beginNotification, finishNotification, sendNotification } from "./Notifications"
+
+export func submitSettings(app: Workspace, section: string, method: string, path: string, body: string, notice: string) {
+    if section == "cost-visibility" {
+        if app.allocation.scopeSaving || !scopeAllowed(app.session.grants,app.settings.rawJson,app.settings.editor,method,path,body) { return }
+        app.allocation.scopeSaving = true
+        app.allocation.scopeFailure = ""
+    }
+    if section == "ai-attribution" {
+        if app.ai.pending != "" || app.settings.loading { return }
+        if !aiActionAllowed(app.session.grants,method,path) { return }
+        app.ai.pending = path
+        app.ai.problem = ""
+    }
+    if section == "paging" && !beginNotification(app,method,path) { return }
+    if section == "currency" && !beginCurrency(app,method,path,body) { return }
+    if section == "tag-policy" {
+        if method == "GET" {
+            if !hasOrgPermission(app.session.grants,"costs:write") || !startsWith(path,"/costs/dimensions?dimension=virtual_tag&tagKey=") { return }
+            app.allocation.virtualRequest = app.allocation.virtualRequest + 1
+            app.settings.editor = ""
+        } else if path == "/tag-policy" {
+            if method != "PUT" || app.allocation.policySaving || !hasOrgPermission(app.session.grants,"org:settings:write") { return }
+            app.allocation.policySaving = true
+            app.allocation.policyError = ""
+        } else {
+            if app.allocation.busy || !hasOrgPermission(app.session.grants,"costs:write") { return }
+            if method == "DELETE" {
+                if !startsWith(path,"/cost-centres/rules/") { return }
+            } else if method != "POST" || (path != "/cost-centres/rules" && path != "/cost-centres/rules/swap") { return }
+            app.allocation.busy = true
+        }
+    }
+    if section == "git" {
+        if app.settings.gitBusy || !hasOrgPermission(app.session.grants,"git:admin") || method != "PUT" { return }
+        if path != "/git/namespace" && path != "/git/settings" { return }
+        app.settings.gitIssue = ""
+        app.settings.gitBusy = true
+    }
+    if section == "config" {
+        if method == "GET" {
+            if app.settings.configExport.flag("busy") || !hasOrgPermission(app.session.grants,"config:read") || !startsWith(path,"/config/export?sections=") { return }
+            if notice != "copy" && notice != "download" { return }
+            app.settings.configExport = Json { busy: true }
+        } else {
+            if app.settings.configBusy || !hasOrgPermission(app.session.grants,"config:write") || method != "POST" { return }
+            if path != "/config/plan" && path != "/config/apply" { return }
+            if path == "/config/apply" && (app.settings.configPreview == "" || body != app.settings.configPreview) { return }
+            app.settings.configIssue = ""
+            app.settings.configBusy = true
+            if path == "/config/plan" {
+                app.settings.configPreview = ""
+                app.settings.rawJson = ""
+            }
+        }
+    }
+    if section == "billing" && !beginBilling(app,method,path,body) { return }
+    job := SettingsRequest {
+        orgId: app.session.orgId, token: app.session.token,
+        revision: app.settings.revision, workspace: app.session.revision,
+        lookup: app.allocation.virtualRequest, section, method, path, body, notice
+    }
+    spawn (() => {
+        response := job.section == "paging" ? sendNotification(job) : job.section == "git" || job.section == "config" || job.section == "ai-attribution" ?
+            orgRequest(job.orgId,job.token,job.method,job.path,job.body) : sendSettings(job)
+        applyResult(app,job,response)
+    })()
+}
+
+func applyResult(app: Workspace, job: SettingsRequest, response: string) {
+    if job.section == "git" && job.path == "/git/namespace" && job.workspace == app.session.revision && job.orgId == app.session.orgId && jsonField(response,"slug") != "" && jsonField(response,"error") == "" {
+        app.settings.forgeRevision = app.settings.forgeRevision + 1
+        app.settings.forgeUrl = jsonField(response,"url")
+    }
+    if !currentRequest(app,job) { return }
+    failure := jsonField(response,"error")
+    if job.section == "billing" {
+        finishBilling(app,job,response)
+    } else if job.section == "tag-policy" {
+        finishTagPolicy(app,job,response)
+    } else if job.section == "git" {
+        app.settings.gitBusy = false
+        if failure != "" { app.settings.gitIssue = failure } else if jsonField(response,"slug") == "" {
+            app.settings.gitIssue = "Couldn’t confirm Git settings."
+        } else if job.path == "/git/settings" {
+            // Changing the default visibility leaves repository URLs and any
+            // unsaved namespace edits intact. Only a rename needs a refetch.
+            if jsonField(response,"defaultVisibility") == jsonField(job.body,"defaultVisibility") {
+                app.settings.rawJson = readJson(app.settings.rawJson).set("namespace",readJson(response)).encode()
+            } else { app.settings.gitIssue = "Couldn’t confirm Git settings." }
+        } else {
+            app.settings.loaded = ""
+        }
+    } else if job.section == "config" {
+        finishConfiguration(app,job,response)
+    } else if job.section == "cost-visibility" {
+        finishVisibility(app,job,response)
+    } else if job.section == "ai-attribution" {
+        finishAttribution(app,job,response)
+    } else if job.section == "paging" {
+        finishNotification(app,job,response)
+    } else if job.section == "currency" {
+        finishCurrency(app,job,response)
+    } else {
+        finishSettings(app,job,response)
+    }
+}

@@ -1,0 +1,191 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { neonRawRequest } from "./api"
+
+func bytesPerGb() number {
+    return 1073741824
+}
+
+func metricDefs(includeProjectOnly: bool) Json[] {
+    var defs: Json[] = [
+        Json { name: "compute_unit_seconds", label: "Compute", unit: "CU-h", divisor: 3600 },
+        Json { name: "root_branch_bytes_month", label: "Root Branch Storage", unit: "GB-month", divisor: bytesPerGb() },
+        Json { name: "child_branch_bytes_month", label: "Child Branch Storage", unit: "GB-month", divisor: bytesPerGb() },
+        Json { name: "instant_restore_bytes_month", label: "Instant Restore Storage", unit: "GB-month", divisor: bytesPerGb() },
+        Json { name: "public_network_transfer_bytes", label: "Public Egress", unit: "bytes", divisor: 1 },
+        Json { name: "private_network_transfer_bytes", label: "Private Transfer", unit: "bytes", divisor: 1 }
+    ]
+    if includeProjectOnly {
+        defs.push(Json { name: "snapshot_storage_bytes_month", label: "Snapshot Storage", unit: "GB-month", divisor: bytesPerGb() })
+        defs.push(Json { name: "extra_branches_month", label: "Extra Branches", unit: "branch-months", divisor: 1 })
+    }
+    return defs
+}
+
+func metricNames(defs: Json[]) string[] {
+    var names: string[] = []
+    for d in defs { names.push(d.text("name")) }
+    return names
+}
+
+func computeWindow(timeRange: Json) Json {
+    nowMs := now()
+    startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 24 * 3600000
+    endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    hourly := (nowMs - startMs) <= 168 * 3600000
+    return Json {
+        fromVal: isoFromMillis(startMs),
+        toVal: isoFromMillis(endMs),
+        granularity: hourly ? "hourly" : "daily"
+    }
+}
+
+func toSeries(timeframes: Json[], includeProjectOnly: bool) Json[] {
+    defs := metricDefs(includeProjectOnly)
+    var out: Json[] = []
+    for def in defs {
+        mName := def.text("name")
+        divisor := def.num("divisor")
+        var points: Json[] = []
+        var anyNonZero = false
+        for tf in timeframes {
+            tfStart := tf.text("timeframe_start")
+            if tfStart == "" { continue }
+            var found = false
+            var rawVal = 0
+            for m in tf.rows("metrics") {
+                if m.text("metric_name") == mName {
+                    found = true
+                    rawVal = m.num("value")
+                    break
+                }
+            }
+            if found {
+                converted := divisor == 1 ? rawVal : rawVal / divisor
+                if converted != 0 { anyNonZero = true }
+                points.push(Json { timestamp: isoMillis(tfStart), value: converted })
+            }
+        }
+        if points.length > 0 && anyNonZero {
+            out.push(Json { label: def.text("label"), unit: def.text("unit"), points })
+        }
+    }
+    return out
+}
+
+func fetchLegacyProjectSeries(apiKey: string, httpService: HttpHostServices, projectId: string, win: Json) Json[] {
+    q := Json {
+        project_ids: [projectId],
+        "from": win.text("fromVal"),
+        to: win.text("toVal"),
+        granularity: win.text("granularity")
+    }
+    res := neonRawRequest(apiKey, httpService, "GET", "/consumption_history/projects", q, jsonValue(null))
+    if !res.flag("ok") { return [] }
+
+    var timeframes: Json[] = []
+    for p in res.get("body").rows("projects") {
+        if p.text("project_id") == projectId {
+            for period in p.rows("periods") {
+                for tf in period.rows("consumption") {
+                    timeframes.push(tf)
+                }
+            }
+            break
+        }
+    }
+    if timeframes.length == 0 { return [] }
+
+    var activePts: Json[] = []
+    var computePts: Json[] = []
+    var writtenPts: Json[] = []
+    for tf in timeframes {
+        at := isoMillis(tf.text("timeframe_start"))
+        activePts.push(Json { timestamp: at, value: tf.num("active_time_seconds") })
+        computePts.push(Json { timestamp: at, value: tf.num("compute_time_seconds") })
+        writtenPts.push(Json { timestamp: at, value: tf.num("written_data_bytes") })
+    }
+    return [
+        Json { label: "Active Time", unit: "s", points: activePts },
+        Json { label: "Compute Time", unit: "s", points: computePts },
+        Json { label: "Data Written", unit: "bytes", points: writtenPts }
+    ]
+}
+
+export func fetchProjectUsageSeries(
+    apiKey: string,
+    httpService: HttpHostServices,
+    orgId: string,
+    projectId: string,
+    timeRange: Json
+) Json[] {
+    win := computeWindow(timeRange)
+    if orgId != "" {
+        q := Json {
+            org_id: orgId,
+            project_ids: [projectId],
+            metrics: metricNames(metricDefs(true)),
+            "from": win.text("fromVal"),
+            to: win.text("toVal"),
+            granularity: win.text("granularity")
+        }
+        res := neonRawRequest(apiKey, httpService, "GET", "/consumption_history/v2/projects", q, jsonValue(null))
+        if res.flag("ok") {
+            var timeframes: Json[] = []
+            for p in res.get("body").rows("projects") {
+                if p.text("project_id") == projectId {
+                    for period in p.rows("periods") {
+                        for tf in period.rows("consumption") {
+                            timeframes.push(tf)
+                        }
+                    }
+                    break
+                }
+            }
+            if timeframes.length > 0 {
+                return toSeries(timeframes, true)
+            }
+        }
+    }
+    return fetchLegacyProjectSeries(apiKey, httpService, projectId, win)
+}
+
+export func fetchBranchUsageSeries(
+    apiKey: string,
+    httpService: HttpHostServices,
+    orgId: string,
+    projectId: string,
+    branchId: string,
+    timeRange: Json
+) Json[] {
+    if orgId == "" { return [] }
+    win := computeWindow(timeRange)
+    q := Json {
+        org_id: orgId,
+        project_ids: [projectId],
+        branch_ids: [branchId],
+        metrics: metricNames(metricDefs(false)),
+        "from": win.text("fromVal"),
+        to: win.text("toVal"),
+        granularity: win.text("granularity")
+    }
+    res := neonRawRequest(apiKey, httpService, "GET", "/consumption_history/v2/branches", q, jsonValue(null))
+    if res.flag("ok") {
+        var timeframes: Json[] = []
+        for b in res.get("body").rows("branches") {
+            if b.text("branch_id") == branchId {
+                for period in b.rows("periods") {
+                    for tf in period.rows("consumption") {
+                        timeframes.push(tf)
+                    }
+                }
+                break
+            }
+        }
+        if timeframes.length > 0 {
+            return toSeries(timeframes, false)
+        }
+    }
+    return fetchProjectUsageSeries(apiKey, httpService, orgId, projectId, timeRange)
+}

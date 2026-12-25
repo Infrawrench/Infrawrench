@@ -1,0 +1,174 @@
+// Telling Revnu that a purchase was paid, as far as the buyer agreed to it.
+
+import { includes } from "std/collections"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, pow, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, len, padStart, substring, toUpper, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { Outcome, broken, done, findRow, findRows, rowsOrLog } from "./found"
+import { orNull } from "./inventory"
+import { ask } from "./outbound"
+
+const EVENTS_URL = "https://revnu.com/api/measurement/events"
+const WHOLE: string[] = ["BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "VND", "VUV", "XAF", "XOF", "XPF"]
+const THOUSANDTHS: string[] = ["BHD", "JOD", "KWD", "OMR", "TND"]
+const LEASE_MS = 300000
+const LONGEST_WAIT_MS = 21600000
+const GIVE_UP_MS = 604800000
+const PER_PASS = 50
+
+func visitorIn(value: Json) string { return value.kind() == "string" && testPattern("^ra_[0-9a-f]{32}$", "", value.asText()) ? value.asText() : "" }
+func consentIn(value: Json) string { return value.kind() == "string" && includes(["granted", "denied", "pending"], value.asText()) ? value.asText() : "" }
+
+// What the buyer's browser said: { visitor, consent }, each "" when unsaid.
+export func measurementIn(body: Json) Json {
+    given := body.get("measurement")
+    return Json { visitor: visitorIn(given.get("anonymousId")), consent: consentIn(given.get("consentState")) }
+}
+
+// Losing this must never stop someone from paying.
+export func keepHandoff(services: ApiServices, orgId: string, userId: string, sessionId: string, measurement: Json) void {
+    if sessionId == "" { return }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    saved := findRow(
+        services.db,
+        "INSERT INTO revnu_checkout_handoffs (id, organization_id, created_by_user_id, stripe_checkout_session_id, anonymous_id, consent_state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(userId), jsonValue(sessionId), orNull(measurement.text("visitor")), orNull(measurement.text("consent")), now, now]
+    )
+    if saved.problem != "" { eprintln("[revnu] could not save the handoff for " + sessionId + ": " + saved.problem) }
+}
+
+// { updated }: how many unpaid purchases the new answer reaches. A refusal
+// covers all of the person's own; agreeing covers only what is plainly theirs.
+export func changeConsent(services: ApiServices, orgId: string, userId: string, measurement: Json) Outcome {
+    consent := measurement.text("consent")
+    if consent == "" { return done(Json { updated: 0 }) }
+    mine := "created_by_user_id = $4"
+    scope := consent == "denied"
+        ? "(" + mine + " OR anonymous_id = $5)"
+        : "(anonymous_id = $5 OR (" + mine + " AND anonymous_id IS NULL AND consent_state = 'pending'))"
+    changed := findRows(
+        services.db,
+        "UPDATE revnu_checkout_handoffs SET consent_state = $1, updated_at = $2 WHERE organization_id = $3 AND paid_at IS NULL AND " + scope + " RETURNING id",
+        [jsonValue(consent), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(orgId), jsonValue(userId), orNull(measurement.text("visitor"))]
+    )
+    return changed.problem != "" ? broken("[revnu]", changed.problem) : done(Json { updated: changed.rows.length })
+}
+
+// Stripe counts in the smallest unit of the currency. { amount, currency }, or
+// absent when it cannot be told.
+func moneyOf(amount: Json, currency: string) Json {
+    code := toUpper(trim(currency))
+    minor := amount.kind() == "number" ? amount.asNum() : -1
+    if minor < 0 || floor(minor) != minor || !testPattern("^[A-Z]{3}$", "", code) { return jsonValue(null) }
+    places := includes(WHOLE, code) ? 0 : (includes(THOUSANDTHS, code) ? 3 : 2)
+    if places == 0 { return Json { amount: minor, currency: code } }
+    digits := padStart("" + minor, places + 1, "0")
+    return Json { amount: parseNumber(substring(digits, 0, len(digits) - places) + "." + substring(digits, len(digits) - places, len(digits))), currency: code }
+}
+
+func purchaseOf(session: Json) string {
+    if session.get("metadata").text("kind") == "capacity_slot" { return "capacity_slot" }
+    return session.text("mode") == "subscription" ? "subscription" : ""
+}
+
+// A checkout Stripe says is paid, to be reported by the next pass. Trouble here
+// is only logged: the purchase itself is already settled.
+export func queuePurchase(services: ApiServices, session: Json, paidAt: Json) void {
+    sessionId := session.text("id")
+    purchase := purchaseOf(session)
+    if session.text("payment_status") != "paid" || sessionId == "" || purchase == "" { return }
+    if envGet("REVNU_EVENT_KEY") == "" { return eprintln("[revnu] REVNU_EVENT_KEY is unset; the confirmed purchase was not queued") }
+    found := findRow(services.db, "SELECT * FROM revnu_checkout_handoffs WHERE stripe_checkout_session_id = $1", [jsonValue(sessionId)])
+    if found.problem != "" { return eprintln("[revnu] could not queue checkout " + sessionId + ": " + found.problem) }
+    row := found.row
+    if row.text("paid_at") != "" { return }
+    carried := visitorIn(session.get("metadata").get("revnu_anonymous_id"))
+    var consent = carried != "" ? "granted" : "pending"
+    if row.present() { consent = row.text("consent_state") != "" ? row.text("consent_state") : "pending" }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    if consent == "denied" {
+        _declined := rowsOrLog(services.db, "[revnu]", "UPDATE revnu_checkout_handoffs SET paid_at = $1, anonymous_id = NULL, updated_at = $1 WHERE id = $2 AND paid_at IS NULL RETURNING id", [now, row.get("id")])
+        return
+    }
+    at := paidAt.kind() == "number" && paidAt.asNum() >= 0 ? isoFromMillis(paidAt.asNum() * 1000) : ""
+    if at == "" { return eprintln("[revnu] checkout " + sessionId + " has no usable time; not queued") }
+    visitor := consent == "granted" ? (row.text("anonymous_id") != "" ? row.text("anonymous_id") : carried) : ""
+    var event = Json { event_id: sessionId, event_name: "payment_succeeded", occurred_at: at }
+    if visitor != "" { event = event.set("anonymous_id", jsonValue(visitor)) }
+    event = event.set("consent_state", jsonValue(consent))
+    money := moneyOf(session.get("amount_total"), session.text("currency"))
+    if money.present() { event = event.merge(money) }
+    who := session.get("customer_details")
+    email := trim(who.text("email") != "" ? who.text("email") : session.text("customer_email"))
+    if email != "" && len(email) <= 320 && contains(email, "@") && !testPattern("\\s", "", email) { event = event.set("email", jsonValue(email)) }
+    phone := trim(who.text("phone"))
+    if phone != "" && len(phone) <= 32 && testPattern("^[^\\r\\n]*[0-9][^\\r\\n]*$", "", phone) { event = event.set("phone", jsonValue(phone)) }
+    event = event.set("properties", Json { purchase_kind: purchase })
+    if row.present() {
+        _queued := rowsOrLog(services.db, "[revnu]", "UPDATE revnu_checkout_handoffs SET paid_at = $1, report_payload = $2, next_report_at = $1, updated_at = $1 WHERE id = $3 AND paid_at IS NULL RETURNING id", [now, jsonValue(event.encode()), row.get("id")])
+        return
+    }
+    orgId := session.get("metadata").text("organizationId")
+    if orgId == "" { return eprintln("[revnu] checkout " + sessionId + " carries no organizationId; not queued") }
+    _added := rowsOrLog(
+        services.db, "[revnu]",
+        "INSERT INTO revnu_checkout_handoffs (id, organization_id, stripe_checkout_session_id, anonymous_id, consent_state, paid_at, report_payload, next_report_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (stripe_checkout_session_id) DO NOTHING RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(sessionId), orNull(visitor), jsonValue(consent), now, jsonValue(event.encode()), now, now, now]
+    )
+}
+
+export func reportPurchases(services: ApiServices) void {
+    key := envGet("REVNU_EVENT_KEY")
+    if key == "" { return }
+    start := currentMillis(services)
+    now := jsonValue(isoFromMillis(start))
+    due := rowsOrLog(services.db, "[revnu]", "SELECT id FROM revnu_checkout_handoffs WHERE report_payload IS NOT NULL AND next_report_at <= $1 ORDER BY next_report_at LIMIT " + PER_PASS, [now])
+    for one in due {
+        // Whoever moves the time on sends it.
+        for row in rowsOrLog(
+            services.db, "[revnu]",
+            "UPDATE revnu_checkout_handoffs SET next_report_at = $1, report_attempts = report_attempts + 1, updated_at = $2 WHERE id = $3 AND report_payload IS NOT NULL AND next_report_at <= $4 RETURNING *",
+            [jsonValue(isoFromMillis(start + LEASE_MS)), now, one.get("id"), now]
+        ) {
+            reply := ask(services, Json { method: "POST", url: EVENTS_URL, headers: Json { authorization: "Bearer " + key, "content-type": "application/json" }, body: jsonColumn(row, "report_payload").encode(), timeoutMs: 10000 })
+            status := reply.num("status")
+            finished := currentMillis(services)
+            stamp := jsonValue(isoFromMillis(finished))
+            if status == 200 || status == 202 {
+                _told := rowsOrLog(services.db, "[revnu]", "UPDATE revnu_checkout_handoffs SET reported_at = $1, report_payload = NULL, next_report_at = NULL, updated_at = $1 WHERE id = $2 RETURNING id", [stamp, row.get("id")])
+                continue
+            }
+            again := status == 0 || status == 401 || status == 429 || status >= 500
+            paid := isoMillis(row.text("paid_at"))
+            if !again || !finite(paid) || finished - paid > GIVE_UP_MS {
+                eprintln("[revnu] gave up on checkout " + row.text("stripe_checkout_session_id") + ": HTTP " + status)
+                _left := rowsOrLog(services.db, "[revnu]", "UPDATE revnu_checkout_handoffs SET report_abandoned_at = $1, report_payload = NULL, next_report_at = NULL, updated_at = $1 WHERE id = $2 RETURNING id", [stamp, row.get("id")])
+                continue
+            }
+            wait := min(LONGEST_WAIT_MS, 60000 * pow(2, max(0, row.num("report_attempts") - 1)))
+            _later := rowsOrLog(services.db, "[revnu]", "UPDATE revnu_checkout_handoffs SET next_report_at = $1, updated_at = $2 WHERE id = $3 RETURNING id", [jsonValue(isoFromMillis(finished + wait)), stamp, row.get("id")])
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func money_is_told_in_whole_units() {
+        told := (amount: number, currency: string) => moneyOf(jsonValue(amount), currency).encode()
+        assertEq(told(1999, "usd"), "{\"amount\":19.99,\"currency\":\"USD\"}")
+        assertEq(told(5, "usd"), "{\"amount\":0.05,\"currency\":\"USD\"}")
+        assertEq(told(500, "jpy"), "{\"amount\":500,\"currency\":\"JPY\"}")
+        assertEq(told(1234, "KWD"), "{\"amount\":1.234,\"currency\":\"KWD\"}")
+        assertEq(told(1.5, "usd") + told(5, "us"), "nullnull")
+    }
+}

@@ -1,0 +1,1162 @@
+[
+  {
+    "id": "crdb-organization",
+    "description": "The CockroachDB Cloud organization the API key belongs to",
+    "supportsDelete": false,
+    "iconKey": "organization",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crdb-folder",
+    "apiDocsUrl": "https://docs.cockroachlabs.com/docs/api/cloud/v1/folders/create-a-folder",
+    "description": "A folder that groups clusters (and other folders) for access control",
+    "dependsOn": [
+      {
+        "fieldKey": "parentId",
+        "targetTypeId": "crdb-folder",
+        "label": "inside"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "folder",
+    "displayName": "Folder",
+    "pluralDisplayName": "Folders",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "parentId",
+        "label": "Parent Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "root for the top level."
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "folderId",
+        "label": "Folder ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crdb-cluster",
+    "description": "A CockroachDB Cloud cluster (Basic, Standard or Advanced)",
+    "dependsOn": [
+      {
+        "fieldKey": "folderId",
+        "targetTypeId": "crdb-folder",
+        "label": "in folder"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "crdb-cluster-allowlist-open",
+        "title": "Cluster accepts SQL connections from any address",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "allowlistOpen",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The IP allowlist has a 0.0.0.0/0 entry with SQL access, so the cluster's SQL port is reachable from the whole internet and only SQL passwords protect it."
+      },
+      {
+        "id": "crdb-cluster-delete-protection-off",
+        "title": "Delete protection is off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "deleteProtection",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Turn on delete protection so the cluster and its data cannot be deleted by mistake."
+      },
+      {
+        "id": "crdb-cluster-backups-off",
+        "title": "Managed backups are disabled",
+        "severity": "high",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "backupsEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "CockroachDB Cloud is not taking managed backups of this cluster, so nothing can be restored after data loss."
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["crdb-backup"],
+      "automatedBackupFieldKey": "backupsEnabled"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "cluster",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudProvider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Primary Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "CockroachDB Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "operationStatus",
+        "label": "Operation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "upgradeStatus",
+        "label": "Upgrade Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sqlDns",
+        "label": "SQL Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkVisibility",
+        "label": "Network Visibility",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "egressPolicy",
+        "label": "Egress Traffic Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "folderId",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Advanced: nodes per region (minimum 3 for production)."
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs per Node",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Advanced: the machine is chosen from this. Scaling rolls the nodes."
+      },
+      {
+        "key": "machineType",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryGib",
+        "label": "Memory per Node (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageGib",
+        "label": "Storage per Node (GiB)",
+        "kind": "number",
+        "required": false,
+        "description": "Advanced: storage can grow but not shrink."
+      },
+      {
+        "key": "diskIops",
+        "label": "Disk IOPS",
+        "kind": "number",
+        "required": false,
+        "description": "Advanced on AWS only."
+      },
+      {
+        "key": "provisionedVcpus",
+        "label": "Provisioned vCPUs",
+        "kind": "number",
+        "required": false,
+        "description": "Standard: the vCPUs reserved for the cluster."
+      },
+      {
+        "key": "requestUnitLimit",
+        "label": "Monthly Request Unit Limit",
+        "kind": "number",
+        "required": false,
+        "description": "Basic: the cluster is disabled once the month's request units are used up."
+      },
+      {
+        "key": "storageMibLimit",
+        "label": "Storage Limit (MiB)",
+        "kind": "number",
+        "required": false,
+        "description": "Basic."
+      },
+      {
+        "key": "upgradeType",
+        "label": "Version Upgrades",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["AUTOMATIC", "MANUAL"],
+        "description": "Basic/Standard: whether major upgrades are applied automatically."
+      },
+      {
+        "key": "backupsEnabled",
+        "label": "Managed Backups",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "backupFrequencyMinutes",
+        "label": "Backup Every (minutes)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["5", "10", "15", "30", "60", "240", "1440"]
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (days)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["2", "7", "30", "90", "365"],
+        "description": "Can only be set once; later changes need a support ticket."
+      },
+      {
+        "key": "deferralPolicy",
+        "label": "Patch Upgrade Deferral",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "NOT_DEFERRED",
+          "DEFERRAL_30_DAYS",
+          "DEFERRAL_60_DAYS",
+          "DEFERRAL_90_DAYS",
+          "FIXED_DEFERRAL"
+        ]
+      },
+      {
+        "key": "maintenanceOffsetHours",
+        "label": "Maintenance Window Start (hours after Monday 00:00 UTC)",
+        "kind": "number",
+        "required": false,
+        "description": "Advanced only."
+      },
+      {
+        "key": "maintenanceDurationHours",
+        "label": "Maintenance Window Length (hours)",
+        "kind": "number",
+        "required": false,
+        "description": "At least 6 hours."
+      },
+      {
+        "key": "cmekStatus",
+        "label": "CMEK",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowlistOpen",
+        "label": "Allowlist Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "sqlHost",
+        "label": "SQL Host",
+        "sensitive": false
+      },
+      {
+        "key": "connectionStringTemplate",
+        "label": "Connection String (no credentials)",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crdb-database",
+    "description": "A database on a cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "database",
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renaming a database breaks clients that name it."
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tableCount",
+        "label": "Tables",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "databaseName",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crdb-sql-user",
+    "description": "A SQL user on a cluster. Its password is stored encrypted when set from Infrawrench.",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "principalRole": {
+      "role": "user"
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "SQL",
+        "credentialSetupAction": {
+          "label": "Set a password",
+          "command": "reset-password",
+          "title": "Set this SQL user's password",
+          "description": "CockroachDB Cloud never returns SQL passwords. Set one so Infrawrench can connect; clients using the old password stop working.",
+          "submitLabel": "Set password",
+          "fields": [
+            {
+              "key": "password",
+              "label": "New password",
+              "kind": "password",
+              "required": false,
+              "description": "Leave blank to generate a strong random password."
+            }
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "database-url",
+        "displayName": "Database URL",
+        "description": "DATABASE_URL for this SQL user",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "user",
+    "displayName": "SQL User",
+    "pluralDisplayName": "SQL Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Set a new password; leave blank to keep the current one."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crdb-allowlist-entry",
+    "description": "A CIDR range allowed to reach the cluster's SQL port and/or DB Console",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "crdb-allowlist-world-sql",
+        "title": "Allowlist entry opens SQL to the internet",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "cidr",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          },
+          {
+            "fieldKey": "sql",
+            "when": "truthy"
+          }
+        ],
+        "reason": "This entry lets any address reach the cluster's SQL port."
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "shield",
+    "displayName": "Allowlist Entry",
+    "pluralDisplayName": "IP Allowlist",
+    "fields": [
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sql",
+        "label": "SQL Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ui",
+        "label": "DB Console Access",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-backup",
+    "description": "A managed backup of a cluster, restorable onto the same cluster",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "clusterId",
+      "createdKey": "asOfTime"
+    },
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "backup of"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsDelete": false,
+    "iconKey": "backup",
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "asOfTime",
+        "label": "Restores To",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-restore",
+    "description": "A restore of a managed backup",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsDelete": false,
+    "iconKey": "restore",
+    "displayName": "Restore Job",
+    "pluralDisplayName": "Restore Jobs",
+    "fields": [
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Scope",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "progressPercent",
+        "label": "Progress (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "backupId",
+        "label": "Backup",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "backupEndTime",
+        "label": "Backup Taken At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sourceCluster",
+        "label": "Source Cluster",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "objects",
+        "label": "Objects",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Started At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed At",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-log-export",
+    "description": "Export of a cluster's logs to CloudWatch, Cloud Logging, Azure Log Analytics or an OTLP endpoint",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "iconKey": "logs",
+    "displayName": "Log Export",
+    "pluralDisplayName": "Log Exports",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "deliveryStatus",
+        "label": "Delivery",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logName",
+        "label": "Log Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Destination Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "redact",
+        "label": "Redact",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-metric-export",
+    "description": "Export of a cluster's metrics to Datadog, CloudWatch or a Prometheus scrape endpoint",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "iconKey": "chart",
+    "displayName": "Metric Export",
+    "pluralDisplayName": "Metric Exports",
+    "fields": [
+      {
+        "key": "kind",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-blackout-window",
+    "description": "A period when CockroachDB Cloud will not apply patch upgrades (Advanced clusters)",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "clock",
+    "displayName": "Blackout Window",
+    "pluralDisplayName": "Blackout Windows",
+    "fields": [
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "startTime",
+        "label": "Starts",
+        "kind": "string",
+        "required": true,
+        "description": "ISO time, at least 7 days ahead."
+      },
+      {
+        "key": "endTime",
+        "label": "Ends",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 14 days after the start."
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-egress-rule",
+    "description": "An allowed outbound destination for a cluster with egress traffic restricted",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "crdb-cluster",
+        "label": "on cluster"
+      }
+    ],
+    "parentTypeId": "crdb-cluster",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "displayName": "Egress Rule",
+    "pluralDisplayName": "Egress Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["FQDN", "CIDR"],
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ports",
+        "label": "Ports",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; empty allows every port."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "managed",
+        "label": "Managed by CockroachDB Cloud",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "crdb-service-account",
+    "description": "A non-human identity whose API keys call the Cloud API",
+    "principalRole": {
+      "role": "service-account",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "orgAdmin",
+      "adminValues": ["true"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "bot",
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgAdmin",
+        "label": "Organization Admin",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crdb-api-key",
+    "description": "An API key of a service account. The secret is shown once, when it is created.",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceAccountId",
+        "targetTypeId": "crdb-service-account",
+        "label": "key of"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "API key due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "parentKey": "serviceAccountId"
+    },
+    "parentTypeId": "crdb-service-account",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceAccountName",
+        "label": "Service Account Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secret",
+        "label": "Secret",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,76 @@
+import { min, max, fixed, abs } from "std/math"
+import { startsWith, len } from "std/str"
+import { jsonValue } from "std/json"
+import { measureValue } from "../charts/values"
+import { dimensionLabel } from "./query/dimensions"
+
+func cell(text: string, pick: number, left: bool) Json {
+    return Json { text, pick, left }
+}
+
+func polarity(n: number) string {
+    return n < 0 ? "−" : n > 0 ? "+" : ""
+}
+
+func rowCells(row: Json, index: number, series: Json[], opts: Json, comparing: bool, locale: string) Json[] {
+    label := opts.get("labels").at(index).asText()
+    var cells = [cell(label,opts.get("rowDrills").at(index).asNum(),true)]
+    var total = 0
+    for column in series {
+        value := row.get(column.text("dataKey"))
+        total = total+value.asNum()
+        currency := column.text("currency")
+        style := Json { currency, usageUnit: opts.get("usageUnit"), measure: opts.text("measure") }
+        amount := value.present() ? measureValue(value.asNum(),style,locale) : "–"
+        cells.push(cell(amount,0,false))
+    }
+    if series.length > 1 { cells.push(cell(measureValue(total,opts,locale),0,false)) }
+    if comparing {
+        previous := row.get("__previous__")
+        n := previous.asNum()
+        delta := total-n
+        percent := n == 0 ? 0 : delta/abs(n)*100
+        cells.push(cell(previous.present() ? measureValue(n,opts,locale) : "–",0,false))
+        cells.push(cell(previous.present() ? polarity(delta)+measureValue(abs(delta),opts,locale) : "–",0,false))
+        cells.push(cell(n == 0 ? "–" : polarity(percent)+fixed(abs(percent),1)+"%",0,false))
+    }
+    return cells
+}
+
+func sized(cells: Json[], sizes: number[], total: number, count: number, comparing: bool) Json[] {
+    var out: Json[] = []
+    for i, item := range cells {
+        var tone = ""
+        if comparing && i >= cells.length-2 {
+            text := item.text("text")
+            tone = startsWith(text,"+") ? "text-danger" : startsWith(text,"−") || startsWith(text,"-") ? "text-success" : "text-on-surface-faint"
+        } else if count > 1 && i == count+1 { tone = "text-on-surface" }
+        out.push(item.merge(Json { tone, width: 100*sizes[i]/total }))
+    }
+    return out
+}
+
+export func costTable(rows: Json[], series: Json[], opts: Json, axis: Json, comparing: bool, locale: string) Json {
+    var header = [cell(axis.present() ? dimensionLabel(axis.text("dimension")) : "Period",0,true)]
+    for i, column := range series {
+        header.push(cell(column.text("label"),axis.present() ? 0 : opts.get("drills").at(i).asNum(),false))
+    }
+    if series.length > 1 { header.push(cell("Total",0,false)) }
+    if comparing {
+        for name in ["Previous period","Change","Change %"] { header.push(cell(name,0,false)) }
+    }
+    var raw: Json[] = []
+    for index, row := range rows { raw.push(jsonValue(rowCells(row,index,series,opts,comparing,locale))) }
+    var sizes: number[] = []
+    var width = 0
+    for i, column := range header {
+        var size = max(5,len(column.text("text")))
+        for data in raw { size = max(size,min(32,len(data.at(i).text("text")))) }
+        pixels := size*6.4+(column.flag("left") ? 12 : 16)
+        sizes.push(pixels)
+        width = width+pixels
+    }
+    var body: Json[] = []
+    for row in raw { body.push(Json { cells: sized(row.list(),sizes,width,series.length,comparing) }) }
+    return Json { header: sized(header,sizes,width,series.length,comparing), body }
+}

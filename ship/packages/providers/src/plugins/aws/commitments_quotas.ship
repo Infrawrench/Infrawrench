@@ -1,0 +1,809 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, join, startsWith, toLower, toUpper
+} from "std/str"
+import { round, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import {
+    normalizeQuotaUsage,
+    normalizeVulnerabilitySeverity,
+    normalizeVulnerabilityFindings,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import {
+    credsFor, ec2Call, ec2QueryCall, queryPostCall, jsonCall, restJsonCall
+} from "./transport"
+import { ensureArray, xmlList } from "./xml"
+import { isRegionUnavailable, isAccessDeniedError } from "./errors"
+
+// ---------------------------------------------------------------------------
+// Commitments: EC2 RIs, RDS RIs, Savings Plans (from commitments.ts)
+// ---------------------------------------------------------------------------
+
+export func normalizeAwsCommitmentState(raw: string) string {
+    if raw == "active" || raw == "pending-return" { return "active" }
+    if raw == "payment-pending" || raw == "queued" { return "queued" }
+    return "expired"
+}
+
+func mapPaymentOption(raw: string) string {
+    if raw == "All Upfront" { return "all_upfront" }
+    if raw == "Partial Upfront" { return "partial_upfront" }
+    if raw == "No Upfront" { return "no_upfront" }
+    return ""
+}
+
+func optNum(val: Json) Json {
+    if !val.exists() || !val.present() { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    raw := trim(val.asText())
+    if raw == "" { return jsonValue(null) }
+    n := parseNumber(raw)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func secondsToDays(val: Json) Json {
+    sec := optNum(val)
+    if sec.kind() != "number" { return jsonValue(null) }
+    return jsonValue(round(sec.asNum() / 86400))
+}
+
+func ec2HourlyPerInstance(usagePriceVal: Json, charges: Json[]) number {
+    up := optNum(usagePriceVal)
+    var total = up.kind() == "number" ? up.asNum() : 0
+    for charge in charges {
+        if charge.text("frequency") == "Hourly" {
+            amt := optNum(charge.get("amount"))
+            if amt.kind() == "number" {
+                total = total + amt.asNum()
+            }
+        }
+    }
+    return total
+}
+
+export func mapEc2ReservedInstance(ri: Json, region: string) Json {
+    id := ri.text("reservedInstancesId")
+    if id == "" { return jsonValue(null) }
+    countVal := optNum(ri.get("instanceCount"))
+    count := countVal.kind() == "number" ? countVal.asNum() : 1
+    fixedPerInstance := optNum(ri.get("fixedPrice"))
+    recObj := ri.get("recurringCharges")
+    charges := ensureArray(recObj.kind() == "object" ? recObj.get("item") : jsonValue(null))
+    hourly := ec2HourlyPerInstance(ri.get("usagePrice"), charges)
+    option := mapPaymentOption(ri.text("offeringType"))
+    termDays := secondsToDays(ri.get("duration"))
+    instType := ri.text("instanceType") != "" ? ri.text("instanceType") : "EC2 instance"
+    prodDesc := ri.text("productDescription")
+    var descParts: string[] = ["" + count + "×", instType]
+    if prodDesc != "" { descParts.push("(" + prodDesc + ")") }
+    curr := ri.text("currencyCode") != "" ? ri.text("currencyCode") : "USD"
+
+    var rec = Json {
+        id,
+        kind: "reservation",
+        description: "EC2 Reserved Instance: " + join(descParts, " "),
+        region,
+        startDate: ri.text("start"),
+        currency: curr,
+        recurringAmount: hourly * count,
+        recurringPeriod: "hour",
+        state: normalizeAwsCommitmentState(ri.text("state"))
+    }
+    az := ri.text("availabilityZone")
+    if az != "" { rec = rec.set("scope", jsonValue(az)) }
+    endVal := ri.text("end")
+    if endVal != "" { rec = rec.set("endDate", jsonValue(endVal)) }
+    if termDays.kind() == "number" { rec = rec.set("termDays", termDays) }
+    if option != "" { rec = rec.set("paymentOption", jsonValue(option)) }
+    if fixedPerInstance.kind() == "number" {
+        rec = rec.set("upfrontAmount", jsonValue(fixedPerInstance.asNum() * count))
+    }
+    return rec
+}
+
+func fetchEc2ReservedInstances(creds: Json, http: HttpHostServices, region: string) Json {
+    res := ec2Call(credsFor(creds, region), http, "DescribeReservedInstances", Json {})
+    if !res.flag("ok") { return res }
+    var records: Json[] = []
+    for ri in xmlList(res.get("data"), "reservedInstancesSet", "item") {
+        mapped := mapEc2ReservedInstance(ri, region)
+        if mapped.present() { records.push(mapped) }
+    }
+    return Json { ok: true, items: jsonValue(records) }
+}
+
+export func mapRdsReservedInstance(ri: Json, region: string) Json {
+    id := ri.text("ReservedDBInstanceArn") != "" ? ri.text("ReservedDBInstanceArn") : ri.text("ReservedDBInstanceId")
+    if id == "" { return jsonValue(null) }
+    countVal := optNum(ri.get("DBInstanceCount"))
+    count := countVal.kind() == "number" ? countVal.asNum() : 1
+    fixedPerInstance := optNum(ri.get("FixedPrice"))
+    up := optNum(ri.get("UsagePrice"))
+    var hourly = up.kind() == "number" ? up.asNum() : 0
+    recObj := ri.get("RecurringCharges")
+    charges := ensureArray(recObj.kind() == "object" ? recObj.get("RecurringCharge") : jsonValue(null))
+    for charge in charges {
+        if charge.text("RecurringChargeFrequency") == "Hourly" {
+            amt := optNum(charge.get("RecurringChargeAmount"))
+            if amt.kind() == "number" {
+                hourly = hourly + amt.asNum()
+            }
+        }
+    }
+    option := mapPaymentOption(ri.text("OfferingType"))
+    durationSeconds := optNum(ri.get("Duration"))
+    termDays := secondsToDays(ri.get("Duration"))
+    start := ri.text("StartTime")
+    var endDate = ""
+    if start != "" && durationSeconds.kind() == "number" {
+        startMs := isoMillis(start)
+        if finite(startMs) {
+            endDate = isoFromMillis(startMs + durationSeconds.asNum() * 1000)
+        }
+    }
+    dbClass := ri.text("DBInstanceClass") != "" ? ri.text("DBInstanceClass") : "DB instance"
+    prodDesc := ri.text("ProductDescription")
+    multiAzSuffix := ri.text("MultiAZ") == "true" ? ", Multi-AZ" : ""
+    var descParts: string[] = ["" + count + "×", dbClass]
+    if prodDesc != "" {
+        descParts.push("(" + prodDesc + multiAzSuffix + ")")
+    }
+    curr := ri.text("CurrencyCode") != "" ? ri.text("CurrencyCode") : "USD"
+
+    var rec = Json {
+        id,
+        kind: "reservation",
+        description: "RDS Reserved Instance: " + join(descParts, " "),
+        region,
+        startDate: start,
+        currency: curr,
+        recurringAmount: hourly * count,
+        recurringPeriod: "hour",
+        state: normalizeAwsCommitmentState(ri.text("State"))
+    }
+    if endDate != "" { rec = rec.set("endDate", jsonValue(endDate)) }
+    if termDays.kind() == "number" { rec = rec.set("termDays", termDays) }
+    if option != "" { rec = rec.set("paymentOption", jsonValue(option)) }
+    if fixedPerInstance.kind() == "number" {
+        rec = rec.set("upfrontAmount", jsonValue(fixedPerInstance.asNum() * count))
+    }
+    return rec
+}
+
+func fetchRdsReservedInstances(creds: Json, http: HttpHostServices, region: string) Json {
+    var records: Json[] = []
+    var marker = ""
+    for true {
+        params := marker != "" ? Json { Marker: marker } : Json {}
+        res := ec2QueryCall(credsFor(creds, region), http, "rds", "DescribeReservedDBInstances", "2014-10-31", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeReservedDBInstancesResult")
+        listContainer := result.get("ReservedDBInstances")
+        items := ensureArray(listContainer.kind() == "object" ? listContainer.get("ReservedDBInstance") : jsonValue(null))
+        for ri in items {
+            mapped := mapRdsReservedInstance(ri, region)
+            if mapped.present() { records.push(mapped) }
+        }
+        marker = result.text("Marker")
+        if marker == "" { break }
+    }
+    return Json { ok: true, items: jsonValue(records) }
+}
+
+export func mapSavingsPlan(plan: Json) Json {
+    id := plan.text("savingsPlanArn") != "" ? plan.text("savingsPlanArn") : plan.text("savingsPlanId")
+    if id == "" { return jsonValue(null) }
+    option := mapPaymentOption(plan.text("paymentOption"))
+    termDays := secondsToDays(plan.get("termDurationInSeconds"))
+    commitment := optNum(plan.get("commitment"))
+    upfront := optNum(plan.get("upfrontPaymentAmount"))
+    planType := plan.text("savingsPlanType")
+    region := planType != "Compute" ? plan.text("region") : ""
+    var label = "Savings Plan"
+    if planType == "Compute" {
+        label = "Compute Savings Plan"
+    } else if planType == "EC2Instance" {
+        label = "EC2 Instance Savings Plan"
+    } else if planType == "SageMaker" {
+        label = "SageMaker Savings Plan"
+    } else if planType != "" {
+        label = planType + " Savings Plan"
+    }
+    desc := plan.text("description") != "" ? label + ": " + plan.text("description") : label
+
+    var rec = Json {
+        id,
+        kind: "savings_plan",
+        description: desc,
+        startDate: plan.text("start"),
+        state: normalizeAwsCommitmentState(plan.text("state"))
+    }
+    if plan.text("ec2InstanceFamily") != "" {
+        rec = rec.set("scope", jsonValue(plan.text("ec2InstanceFamily")))
+    }
+    if region != "" { rec = rec.set("region", jsonValue(region)) }
+    if plan.text("end") != "" { rec = rec.set("endDate", jsonValue(plan.text("end"))) }
+    if termDays.kind() == "number" { rec = rec.set("termDays", termDays) }
+    if option != "" { rec = rec.set("paymentOption", jsonValue(option)) }
+    if plan.text("currency") != "" { rec = rec.set("currency", jsonValue(plan.text("currency"))) }
+    if upfront.kind() == "number" { rec = rec.set("upfrontAmount", upfront) }
+    if commitment.kind() == "number" { rec = rec.set("hourlyCommitmentAmount", commitment) }
+    return rec
+}
+
+func fetchSavingsPlans(creds: Json, http: HttpHostServices) Json {
+    var records: Json[] = []
+    var nextToken = ""
+    for true {
+        var body = Json { maxResults: 100 }
+        if nextToken != "" {
+            body = body.set("nextToken", jsonValue(nextToken))
+        }
+        res := restJsonCall(credsFor(creds, "us-east-1"), http, "savingsplans", "/DescribeSavingsPlans", body, "POST")
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for plan in data.rows("savingsPlans") {
+            mapped := mapSavingsPlan(plan)
+            if mapped.present() { records.push(mapped) }
+        }
+        nextToken = data.text("nextToken")
+        if nextToken == "" { break }
+    }
+    return Json { ok: true, items: jsonValue(records) }
+}
+
+export func fetchAwsCommitments(creds: Json, http: HttpHostServices, regions: string[]) Json {
+    var records: Json[] = []
+    for region in regions {
+        ec2Res := fetchEc2ReservedInstances(creds, http, region)
+        if !ec2Res.flag("ok") { return ec2Res }
+        for item in ec2Res.rows("items") { records.push(item) }
+
+        rdsRes := fetchRdsReservedInstances(creds, http, region)
+        if !rdsRes.flag("ok") { return rdsRes }
+        for item in rdsRes.rows("items") { records.push(item) }
+    }
+    spRes := fetchSavingsPlans(creds, http)
+    if !spRes.flag("ok") { return spRes }
+    for item in spRes.rows("items") { records.push(item) }
+    return Json { ok: true, items: jsonValue(records) }
+}
+
+// ---------------------------------------------------------------------------
+// Service Quotas (from quotas.ts)
+// ---------------------------------------------------------------------------
+
+func awsQuotaTargets() Json[] {
+    return [
+        Json {
+            serviceCode: "ec2",
+            quotaCode: "L-1216C47A",
+            label: "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances",
+            unit: "vCPUs",
+            usageKind: "cloudwatch",
+            usageClass: "Standard/OnDemand",
+            docsUrl: "https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-resource-limits.html"
+        },
+        Json {
+            serviceCode: "ec2",
+            quotaCode: "L-34B43A08",
+            label: "Running On-Demand G and VT instances",
+            unit: "vCPUs",
+            usageKind: "cloudwatch",
+            usageClass: "G/OnDemand",
+            docsUrl: "https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-resource-limits.html"
+        },
+        Json {
+            serviceCode: "ec2",
+            quotaCode: "L-0263D0A3",
+            label: "EC2-VPC Elastic IPs",
+            unit: "addresses",
+            usageKind: "count-addresses",
+            usageClass: "",
+            docsUrl: "https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html#using-instance-addressing-limit"
+        },
+        Json {
+            serviceCode: "vpc",
+            quotaCode: "L-F678F1CE",
+            label: "VPCs per Region",
+            unit: "VPCs",
+            usageKind: "count-vpcs",
+            usageClass: "",
+            docsUrl: "https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html"
+        }
+    ]
+}
+
+export func pickQuotaUnit(providerUnit: string, fallback: string) string {
+    if providerUnit == "" || providerUnit == "None" { return fallback }
+    return providerUnit
+}
+
+func readVcpuUsage(creds: Json, http: HttpHostServices, region: string, usageClass: string) Json {
+    endMs := now()
+    startMs := endMs - 3600000
+    params := Json {
+        Namespace: "AWS/Usage",
+        MetricName: "ResourceCount",
+        "Dimensions.member.1.Name": "Service",
+        "Dimensions.member.1.Value": "EC2",
+        "Dimensions.member.2.Name": "Resource",
+        "Dimensions.member.2.Value": "vCPU",
+        "Dimensions.member.3.Name": "Type",
+        "Dimensions.member.3.Value": "Resource",
+        "Dimensions.member.4.Name": "Class",
+        "Dimensions.member.4.Value": usageClass,
+        StartTime: isoFromMillis(startMs),
+        EndTime: isoFromMillis(endMs),
+        Period: "300",
+        "Statistics.member.1": "Maximum"
+    }
+    res := queryPostCall(credsFor(creds, region), http, "monitoring", "GetMetricStatistics", "2010-08-01", params)
+    if !res.flag("ok") { return res }
+    result := res.get("data").get("GetMetricStatisticsResult")
+    dpObj := result.get("Datapoints")
+    datapoints := ensureArray(dpObj.kind() == "object" ? dpObj.get("member") : jsonValue(null))
+    var hasPeak = false
+    var peak = 0
+    for point in datapoints {
+        v := optNum(point.get("Maximum"))
+        if v.kind() != "number" { continue }
+        peak = hasPeak ? max(peak, v.asNum()) : v.asNum()
+        hasPeak = true
+    }
+    return Json { ok: true, value: hasPeak ? jsonValue(peak) : jsonValue(null) }
+}
+
+func countEc2Items(creds: Json, http: HttpHostServices, region: string, action: string, setKey: string) Json {
+    res := ec2Call(credsFor(creds, region), http, action, Json {})
+    if !res.flag("ok") { return res }
+    items := xmlList(res.get("data"), setKey, "item")
+    return Json { ok: true, value: jsonValue(items.length) }
+}
+
+func quotaErrorWithAccessFlag(res: Json) Json {
+    if isAccessDeniedError(res) {
+        return res.set("isQuotaAccessError", jsonValue(true)).set("help", Json {
+            label: "AWS quota permissions",
+            url: "https://docs.aws.amazon.com/servicequotas/latest/userguide/identity-access-management.html"
+        })
+    }
+    return res
+}
+
+func resolveQuotaLimit(creds: Json, http: HttpHostServices, region: string, serviceCode: string, quotaCode: string) Json {
+    appliedRes := jsonCall(
+        credsFor(creds, region),
+        http,
+        "servicequotas",
+        "ServiceQuotasV20190624.ListServiceQuotas",
+        Json { ServiceCode: serviceCode, QuotaCode: quotaCode, MaxResults: 100 }
+    )
+    if !appliedRes.flag("ok") { return quotaErrorWithAccessFlag(appliedRes) }
+    for q in appliedRes.get("data").rows("Quotas") {
+        if q.text("QuotaCode") == quotaCode && q.get("Value").kind() == "number" {
+            return Json { ok: true, quota: q }
+        }
+    }
+    defaultRes := jsonCall(
+        credsFor(creds, region),
+        http,
+        "servicequotas",
+        "ServiceQuotasV20190624.GetAWSDefaultServiceQuota",
+        Json { ServiceCode: serviceCode, QuotaCode: quotaCode }
+    )
+    if !defaultRes.flag("ok") { return quotaErrorWithAccessFlag(defaultRes) }
+    q := defaultRes.get("data").get("Quota")
+    if q.kind() == "object" && q.get("Value").kind() == "number" {
+        return Json { ok: true, quota: q }
+    }
+    return Json { ok: true, quota: jsonValue(null) }
+}
+
+export func fetchAwsQuotas(creds: Json, http: HttpHostServices, regions: string[]) Json {
+    if regions.length == 0 {
+        return Json {
+            ok: false,
+            isQuotaAccessError: true,
+            error: "No AWS regions could be resolved for this account, so quotas cannot be read. This usually means the credential is missing `ec2:DescribeRegions`.",
+            help: Json {
+                label: "AWS quota permissions",
+                url: "https://docs.aws.amazon.com/servicequotas/latest/userguide/identity-access-management.html"
+            }
+        }
+    }
+
+    targets := awsQuotaTargets()
+    var readings: Json[] = []
+    for region in regions {
+        for target in targets {
+            usageKind := target.text("usageKind")
+            var usageRes = Json {}
+            if usageKind == "cloudwatch" {
+                usageRes = readVcpuUsage(creds, http, region, target.text("usageClass"))
+            } else if usageKind == "count-addresses" {
+                usageRes = countEc2Items(creds, http, region, "DescribeAddresses", "addressesSet")
+            } else {
+                usageRes = countEc2Items(creds, http, region, "DescribeVpcs", "vpcSet")
+            }
+            if !usageRes.flag("ok") { return quotaErrorWithAccessFlag(usageRes) }
+            usedVal := usageRes.get("value")
+            if usedVal.kind() != "number" || usedVal.asNum() <= 0 { continue }
+
+            serviceCode := target.text("serviceCode")
+            quotaCode := target.text("quotaCode")
+            limitRes := resolveQuotaLimit(creds, http, region, serviceCode, quotaCode)
+            if !limitRes.flag("ok") { return limitRes }
+            quota := limitRes.get("quota")
+            if quota.kind() != "object" || quota.get("Value").kind() != "number" { continue }
+
+            var reading = Json {
+                id: serviceCode + "/" + quotaCode + "/" + region,
+                service: quota.text("ServiceCode") != "" ? quota.text("ServiceCode") : serviceCode,
+                name: quota.text("QuotaName") != "" ? quota.text("QuotaName") : target.text("label"),
+                region,
+                limit: quota.num("Value"),
+                used: usedVal.asNum(),
+                unit: pickQuotaUnit(quota.text("Unit"), target.text("unit")),
+                docsUrl: target.text("docsUrl")
+            }
+            if quota.get("Adjustable").kind() == "boolean" {
+                reading = reading.set("adjustable", quota.get("Adjustable"))
+            }
+            readings.push(reading)
+        }
+    }
+
+    normalized := normalizeQuotaUsage(readings)
+    return Json { ok: true, items: jsonValue(normalized) }
+}
+
+// ---------------------------------------------------------------------------
+// Vulnerability findings via Amazon Inspector v2 (from vulnerabilities.ts)
+// ---------------------------------------------------------------------------
+
+export const INSPECTOR_CONSOLE_URL = "https://console.aws.amazon.com/inspector/v2/home"
+export const MAX_INSPECTOR_PAGES_PER_REGION = 500
+
+func inspectorHelp() Json {
+    return Json {
+        label: "Amazon Inspector permissions",
+        url: "https://docs.aws.amazon.com/inspector/latest/user/security-iam.html"
+    }
+}
+
+func inspectorEnableHelp() Json {
+    return Json {
+        label: "Getting started with Amazon Inspector",
+        url: "https://docs.aws.amazon.com/inspector/latest/user/getting_started_tutorial.html"
+    }
+}
+
+export func listFindingsBody(nextToken: string) Json {
+    var body = Json {
+        filterCriteria: Json {
+            findingStatus: jsonValue([Json { comparison: "EQUALS", value: "ACTIVE" }]),
+            findingType: jsonValue([Json { comparison: "EQUALS", value: "PACKAGE_VULNERABILITY" }])
+        },
+        maxResults: 100,
+        sortCriteria: Json { field: "SEVERITY", sortOrder: "DESC" }
+    }
+    if nextToken != "" {
+        body = body.set("nextToken", jsonValue(nextToken))
+    }
+    return body
+}
+
+func toIsoTimestamp(val: Json) string {
+    if !val.exists() || !val.present() { return "" }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? isoFromMillis(n * 1000) : ""
+    }
+    raw := trim(val.asText())
+    if raw == "" { return "" }
+    ms := isoMillis(raw)
+    return finite(ms) ? isoFromMillis(ms) : ""
+}
+
+func yesNoFlag(raw: string) Json {
+    v := toUpper(trim(raw))
+    if v == "YES" { return jsonValue(true) }
+    if v == "NO" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+func realFixedVersion(raw: string) string {
+    v := trim(raw)
+    if v == "" || testPattern("^not\\s*available$", "i", v) { return "" }
+    return v
+}
+
+func ecrHost(registry: string, region: string, partition: string) string {
+    suffix := (partition == "aws-cn" || startsWith(region, "cn-")) ? "amazonaws.com.cn" : "amazonaws.com"
+    return registry + ".dkr.ecr." + region + "." + suffix
+}
+
+func functionNameFromArn(arn: string) string {
+    m := findMatches(":function:([^:]+)", "", arn).list()
+    if m.length > 0 && m[0].list().length >= 2 {
+        return m[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func artifactFor(resource: Json, fallbackRegion: string) Json {
+    if resource.kind() != "object" { return jsonValue(null) }
+    region := resource.text("region") != "" ? resource.text("region") : fallbackRegion
+    rType := resource.text("type")
+    details := resource.get("details")
+    if rType == "AWS_ECR_CONTAINER_IMAGE" {
+        img := details.get("awsEcrContainerImage")
+        registry := img.text("registry")
+        repo := img.text("repositoryName")
+        if registry == "" || repo == "" { return jsonValue(null) }
+        name := ecrHost(registry, region, resource.text("partition")) + "/" + repo
+        var tags: string[] = []
+        for t in img.rows("imageTags") {
+            tsVal := t.asText()
+            if tsVal != "" { tags.push(tsVal) }
+        }
+        var art = Json {
+            kind: "image",
+            name,
+            url: "https://" + region + ".console.aws.amazon.com/ecr/repositories/private/" + registry + "/" + repo + "?region=" + region
+        }
+        if img.text("imageHash") != "" { art = art.set("digest", jsonValue(img.text("imageHash"))) }
+        if tags.length > 0 { art = art.set("tags", jsonValue(tags)) }
+        return art
+    }
+    if rType == "AWS_LAMBDA_FUNCTION" {
+        var fnName = details.get("awsLambdaFunction").text("functionName")
+        if fnName == "" { fnName = functionNameFromArn(resource.text("id")) }
+        if fnName == "" { return jsonValue(null) }
+        return Json {
+            kind: "function",
+            name: fnName,
+            resourceExternalId: fnName,
+            url: "https://" + region + ".console.aws.amazon.com/lambda/home?region=" + region + "#/functions/" + encodeUrlComponent(fnName)
+        }
+    }
+    if rType == "AWS_EC2_INSTANCE" {
+        id := resource.text("id")
+        if id == "" { return jsonValue(null) }
+        return Json {
+            kind: "host",
+            name: id,
+            resourceExternalId: id,
+            url: "https://" + region + ".console.aws.amazon.com/ec2/home?region=" + region + "#InstanceDetails:instanceId=" + id
+        }
+    }
+    return jsonValue(null)
+}
+
+func severityFromCvssScore(score: number) string {
+    if !finite(score) || score <= 0 { return "unknown" }
+    if score >= 9 { return "critical" }
+    if score >= 7 { return "high" }
+    if score >= 4 { return "medium" }
+    return "low"
+}
+
+export func mapInspectorFinding(f: Json, region: string) Json[] {
+    if f.kind() != "object" { return [] }
+    fType := f.text("type")
+    if fType != "" && fType != "PACKAGE_VULNERABILITY" { return [] }
+    fStatus := f.text("status")
+    if fStatus != "" && fStatus != "ACTIVE" { return [] }
+    details := f.get("packageVulnerabilityDetails")
+    findingArn := f.text("findingArn")
+    advisoryId := details.text("vulnerabilityId")
+    if findingArn == "" || advisoryId == "" { return [] }
+    resources := f.rows("resources")
+    artifact := resources.length > 0 ? artifactFor(resources[0], region) : jsonValue(null)
+    if !artifact.present() { return [] }
+
+    adjusted := f.get("inspectorScoreDetails").get("adjustedCvss")
+    var cvssScore = jsonValue(null)
+    if adjusted.get("score").kind() == "number" {
+        cvssScore = adjusted.get("score")
+    } else if f.get("inspectorScore").kind() == "number" {
+        cvssScore = f.get("inspectorScore")
+    } else {
+        for c in details.rows("cvss") {
+            if c.get("baseScore").kind() == "number" {
+                cvssScore = c.get("baseScore")
+                break
+            }
+        }
+    }
+    var cvssVector = adjusted.text("scoringVector")
+    if cvssVector == "" {
+        for c in details.rows("cvss") {
+            if c.text("scoringVector") != "" {
+                cvssVector = c.text("scoringVector")
+                break
+            }
+        }
+    }
+
+    var severity = normalizeVulnerabilitySeverity(f.text("severity"))
+    if severity == "unknown" && cvssScore.kind() == "number" {
+        severity = severityFromCvssScore(cvssScore.asNum())
+    }
+
+    findingFix := toUpper(f.text("fixAvailable"))
+    exploitAvailable := yesNoFlag(f.text("exploitAvailable"))
+    var aliases: string[] = []
+    for al in details.rows("relatedVulnerabilities") {
+        s := al.asText()
+        if s != "" { aliases.push(s) }
+    }
+    refUrls := details.rows("referenceUrls")
+    url := details.text("sourceUrl") != "" ? details.text("sourceUrl") : (refUrls.length > 0 ? refUrls[0].asText() : "")
+    firstSeenAt := toIsoTimestamp(f.get("firstObservedAt"))
+    lastSeenAt := toIsoTimestamp(f.get("lastObservedAt"))
+
+    var base = Json {
+        advisoryId,
+        severity,
+        artifact
+    }
+    if aliases.length > 0 { base = base.set("aliases", jsonValue(aliases)) }
+    if f.text("title") != "" { base = base.set("title", jsonValue(f.text("title"))) }
+    if cvssScore.kind() == "number" { base = base.set("cvssScore", cvssScore) }
+    if cvssVector != "" { base = base.set("cvssVector", jsonValue(cvssVector)) }
+    if exploitAvailable.kind() == "boolean" { base = base.set("exploitAvailable", exploitAvailable) }
+    if firstSeenAt != "" { base = base.set("firstSeenAt", jsonValue(firstSeenAt)) }
+    if lastSeenAt != "" { base = base.set("lastSeenAt", jsonValue(lastSeenAt)) }
+    if url != "" { base = base.set("url", jsonValue(url)) }
+
+    var packages: Json[] = []
+    for pkg in details.rows("vulnerablePackages") {
+        if pkg.text("name") != "" { packages.push(pkg) }
+    }
+    if packages.length == 0 {
+        var row = base.set("id", jsonValue(findingArn))
+        if findingFix == "YES" {
+            row = row.set("fixAvailable", jsonValue(true))
+        } else if findingFix == "NO" {
+            row = row.set("fixAvailable", jsonValue(false))
+        }
+        return [row]
+    }
+
+    var out: Json[] = []
+    for pkg in packages {
+        pkgName := pkg.text("name")
+        pkgVer := pkg.text("version")
+        pkgRel := pkg.text("release")
+        pkgPath := pkg.text("filePath")
+        fixedVersion := realFixedVersion(pkg.text("fixedInVersion"))
+        var fixAvailable = jsonValue(null)
+        if findingFix == "YES" {
+            fixAvailable = jsonValue(true)
+        } else if findingFix == "NO" {
+            fixAvailable = jsonValue(false)
+        } else if fixedVersion != "" {
+            fixAvailable = jsonValue(true)
+        }
+        var installedVersion = pkgVer
+        if pkgRel != "" {
+            installedVersion = installedVersion != "" ? installedVersion + "-" + pkgRel : pkgRel
+        }
+        rowId := packages.length == 1 ?
+            findingArn :
+            findingArn + "#" + pkgName + "@" + pkgVer + (pkgPath != "" ? ":" + pkgPath : "")
+        var row = base.set("id", jsonValue(rowId)).set("packageName", jsonValue(pkgName))
+        if pkg.text("packageManager") != "" {
+            row = row.set("packageEcosystem", jsonValue(toLower(pkg.text("packageManager"))))
+        }
+        if installedVersion != "" { row = row.set("installedVersion", jsonValue(installedVersion)) }
+        if fixedVersion != "" { row = row.set("fixedVersion", jsonValue(fixedVersion)) }
+        if fixAvailable.kind() == "boolean" { row = row.set("fixAvailable", fixAvailable) }
+        out.push(row)
+    }
+    return out
+}
+
+func isIdentityDenied(message: string) bool {
+    return testPattern("not authorized to perform", "i", message) &&
+        !testPattern("explicit deny in a service control policy", "i", message)
+}
+
+func readInspectorRegion(creds: Json, http: HttpHostServices, region: string) Json {
+    var out: Json[] = []
+    var nextToken = ""
+    var page = 0
+    for page < MAX_INSPECTOR_PAGES_PER_REGION {
+        res := restJsonCall(
+            credsFor(creds, region),
+            http,
+            "inspector2",
+            "/findings/list",
+            listFindingsBody(nextToken),
+            "POST"
+        )
+        if !res.flag("ok") {
+            msg := res.text("error")
+            if isIdentityDenied(msg) {
+                return Json {
+                    ok: false,
+                    isVulnerabilityAccessError: true,
+                    error: "This AWS credential is not allowed to read Amazon Inspector findings. Add `inspector2:ListFindings` to its IAM policy.",
+                    help: inspectorHelp()
+                }
+            }
+            if page == 0 && isRegionUnavailable(res) {
+                return Json { ok: true, skipped: true, items: [] }
+            }
+            return res
+        }
+        data := res.get("data")
+        for f in data.rows("findings") {
+            for mapped in mapInspectorFinding(f, region) {
+                out.push(mapped)
+            }
+        }
+        nextToken = data.text("nextToken")
+        if nextToken == "" {
+            return Json { ok: true, skipped: false, items: jsonValue(out) }
+        }
+        page = page + 1
+    }
+    errJs := listTruncatedError(
+        "Amazon Inspector",
+        "/findings/list in " + region,
+        out.length,
+        MAX_INSPECTOR_PAGES_PER_REGION,
+        0
+    )
+    return Json {
+        ok: false,
+        code: "ListTruncated",
+        incompleteList: true,
+        error: errJs.errorMessage() != "" ? errJs.errorMessage() : "Amazon Inspector: /findings/list in " + region + " truncated"
+    }
+}
+
+export func fetchAwsVulnerabilityFindings(creds: Json, http: HttpHostServices, regions: string[]) Json {
+    if regions.length == 0 {
+        return Json {
+            ok: false,
+            isVulnerabilityAccessError: true,
+            error: "No AWS regions could be resolved for this account, so Amazon Inspector findings cannot be read. This usually means the credential is missing `ec2:DescribeRegions`.",
+            help: inspectorHelp()
+        }
+    }
+
+    var findings: Json[] = []
+    var answered = 0
+    for region in regions {
+        res := readInspectorRegion(creds, http, region)
+        if !res.flag("ok") { return res }
+        if !res.flag("skipped") {
+            answered = answered + 1
+            for item in res.rows("items") {
+                findings.push(item)
+            }
+        }
+    }
+
+    if answered == 0 {
+        return Json {
+            ok: false,
+            isVulnerabilityAccessError: true,
+            error: "Amazon Inspector refused every region for this account. Activate Inspector (with ECR, Lambda or EC2 scanning) in the regions you use, and make sure no SCP denies `inspector2:ListFindings`.",
+            help: inspectorEnableHelp()
+        }
+    }
+
+    normalized := normalizeVulnerabilityFindings(findings)
+    return Json { ok: true, items: jsonValue(normalized) }
+}

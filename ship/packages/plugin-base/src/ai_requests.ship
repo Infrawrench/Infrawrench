@@ -1,0 +1,277 @@
+import { Dict, compareText, dict, slice, sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { finite, max, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { contains, endsWith, join, lastIndexOf, len, replace, startsWith, stripPrefix, substring, toLower, toUpper, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+
+// What bills and request logs call the same provider and model, and the
+// counting of a day's requests. Raw requests never leave a provider's client:
+// they are added up as they are read.
+
+export func normalizeAiProvider(raw: string) string {
+    tokens := findMatches("[^\\s]+", "", toLower(trim(raw))).list()
+    var words: string[] = []
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            words.push(parts[0].asText())
+        }
+    }
+    key := join(words, "-")
+    if key == "azure-openai" || key == "azure" || key == "azure_ai" || key == "azure-ai" { return "azure-openai" }
+    if key == "bedrock" || key == "aws-bedrock" || key == "bedrock_converse" { return "bedrock" }
+    if key == "vertex" || key == "vertex_ai" || key == "vertex-ai" || key == "google-vertex-ai" || key == "vertex_ai-anthropic_models" { return "vertex" }
+    if key == "gemini" || key == "google-ai-studio" || key == "google" { return "gemini" }
+    if key == "xai" || key == "grok" { return "xai" }
+    if key == "fireworks" || key == "fireworks_ai" { return "fireworks" }
+    if key == "together" || key == "together_ai" || key == "together-ai" { return "together" }
+    if key == "perplexity" || key == "perplexity-ai" { return "perplexity" }
+    return key
+}
+
+func stripTrailingRegex(text: string, pattern: string) string {
+    matches := findMatches(pattern, "", text).list()
+    if matches.length == 0 { return text }
+    parts := matches[0].list()
+    if parts.length == 0 { return text }
+    tail := parts[0].asText()
+    if tail == "" || !endsWith(text, tail) { return text }
+    return substring(text, 0, len(text) - len(tail))
+}
+
+export func normalizeAiModel(raw: string) string {
+    var m = toLower(trim(raw))
+    m = replace(m, "(amazon bedrock edition)", "")
+    parens := findMatches("\\([^)]*\\)", "", m).list()
+    for p in parens {
+        parts := p.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            m = replace(m, parts[0].asText(), "")
+        }
+    }
+    if contains(m, "/") {
+        slash := lastIndexOf(m, "/")
+        m = substring(m, slash + 1, len(m))
+    }
+    regionPrefixes := ["us.", "eu.", "apac.", "global.", "us-gov.", "jp.", "au.", "ca."]
+    for rp in regionPrefixes {
+        if startsWith(m, rp) {
+            m = stripPrefix(m, rp)
+            break
+        }
+    }
+    vendorPrefixes := ["anthropic.", "amazon.", "meta.", "mistral.", "cohere.", "ai21.", "deepseek.", "openai.", "writer.", "qwen.", "stability."]
+    for vp in vendorPrefixes {
+        if startsWith(m, vp) {
+            m = stripPrefix(m, vp)
+            break
+        }
+    }
+    m = stripTrailingRegex(m, "-v\\d+(?::\\d+)?$")
+    m = stripTrailingRegex(m, ":\\d+$")
+    tokens := findMatches("[a-z0-9]+", "", m).list()
+    var parts: string[] = []
+    for tok in tokens {
+        items := tok.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    m = join(parts, "-")
+    m = stripTrailingRegex(m, "-\\d{4}-\\d{2}-\\d{2}$")
+    m = stripTrailingRegex(m, "-\\d{8}$")
+    if endsWith(m, "-latest") { m = substring(m, 0, len(m) - 7) }
+    if endsWith(m, "-preview") { m = substring(m, 0, len(m) - 8) }
+    return m
+}
+
+// ---------------------------------------------------------------------------
+// A day's requests, added up
+// ---------------------------------------------------------------------------
+
+// More different callers than this in a day are counted together.
+const MOST_ROWS = 2000
+const OVERFLOW = "(other)"
+
+struct AiRow {
+    provider: string
+    model: string
+    metadata: Json
+    requests: number
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    cacheWriteTokens: number
+    reasoningTokens: number
+    // Whether every request so far said what it cost.
+    costed: bool
+    cost: number
+    currency: string
+}
+
+export struct AiTally {
+    day: string
+    keys: string[]
+    rows: Dict<AiRow>
+    order: string[]
+    seen: Dict<number>
+    requests: number
+    skipped: number
+    overflowed: bool
+}
+
+export func newAiTally(day: string, keys: string[]) AiTally {
+    return AiTally { day, keys, rows: dict<AiRow>(), order: [], seen: dict<number>(), requests: 0, skipped: 0, overflowed: false }
+}
+
+func metadataText(v: Json) string {
+    if v.kind() == "string" { return trim(v.asText()) == "" ? "" : substring(v.asText(), 0, len(v.asText()) > 256 ? 256 : len(v.asText())) }
+    return v.kind() == "number" || v.kind() == "boolean" ? v.encode() : ""
+}
+
+func positive(v: Json) number { return v.kind() == "number" && finite(v.asNum()) && v.asNum() > 0 ? v.asNum() : 0 }
+
+func rowKey(provider: string, model: string, metadata: Json) string {
+    var parts: string[] = []
+    for k in sorted(metadata.keys(), compareText) { parts.push(k + "\u0001" + metadata.text(k)) }
+    return provider + "\u0000" + model + "\u0000" + join(parts, "\u0002")
+}
+
+// One request, or a record that could not be read as one.
+export func countAiRequest(tally: AiTally, record: Json) void {
+    if record.kind() != "object" {
+        tally.skipped = tally.skipped + 1
+        return
+    }
+    stamp := record.text("timestamp")
+    if len(stamp) >= 10 && testPattern("^\\d{4}-\\d{2}-\\d{2}", "", stamp) && substring(stamp, 0, 10) != tally.day { return }
+    provider := normalizeAiProvider(record.text("provider"))
+    model := trim(record.text("model"))
+    if provider == "" || model == "" {
+        tally.skipped = tally.skipped + 1
+        return
+    }
+    tally.requests = tally.requests + 1
+    given := record.get("metadata")
+    var metadata = Json {}
+    if given.kind() == "object" {
+        for k in given.keys() { if metadataText(given.get(k)) != "" { tally.seen.put(k, tally.seen.getOr(k, 0) + 1) } }
+        for k in tally.keys { if metadataText(given.get(k)) != "" { metadata = metadata.set(k, jsonValue(metadataText(given.get(k)))) } }
+    }
+    var key = rowKey(provider, model, metadata)
+    if !tally.rows.has(key) && tally.order.length >= MOST_ROWS {
+        tally.overflowed = true
+        metadata = Json {}
+        for k in tally.keys { metadata = metadata.set(k, jsonValue(OVERFLOW)) }
+        key = rowKey(provider, model, metadata)
+    }
+    empty := AiRow { provider, model, metadata, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, costed: true, cost: 0, currency: "" }
+    if !tally.rows.has(key) {
+        tally.rows.put(key, empty)
+        tally.order.push(key)
+    }
+    row := tally.rows.getOr(key, empty)
+    row.requests = row.requests + 1
+    row.inputTokens = row.inputTokens + positive(record.get("inputTokens"))
+    row.outputTokens = row.outputTokens + positive(record.get("outputTokens"))
+    row.cacheReadTokens = row.cacheReadTokens + positive(record.get("cacheReadTokens"))
+    row.cacheWriteTokens = row.cacheWriteTokens + positive(record.get("cacheWriteTokens"))
+    row.reasoningTokens = row.reasoningTokens + positive(record.get("reasoningTokens"))
+    cost := record.get("reportedCost")
+    // A sum that leaves some requests out is worse than none.
+    if cost.kind() != "number" || !finite(cost.asNum()) { row.costed = false }
+    if row.costed {
+        row.cost = row.cost + max(0, cost.asNum())
+        row.currency = record.text("reportedCurrency") != "" ? toUpper(record.text("reportedCurrency")) : "USD"
+    }
+}
+
+export func aiTallyResult(tally: AiTally, degraded: bool) Json {
+    var aggregates: Json[] = []
+    for key in tally.order {
+        row := tally.rows.getOr(key, AiRow { provider: "", model: "", metadata: Json {}, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, costed: false, cost: 0, currency: "" })
+        var out = Json {
+            provider: row.provider, model: row.model, metadata: row.metadata, requests: row.requests, inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+            cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens, reasoningTokens: row.reasoningTokens
+        }
+        if row.costed { out = out.merge(Json { reportedCost: row.cost, reportedCurrency: row.currency }) }
+        aggregates.push(out)
+    }
+    names := sorted(tally.seen.keys(), (a: string, b: string) => tally.seen.getOr(b, 0) - tally.seen.getOr(a, 0))
+    var observed = Json {}
+    for name in slice(names, 0, names.length > 50 ? 50 : names.length) { observed = observed.set(name, jsonValue(tally.seen.getOr(name, 0))) }
+    var out = Json { aggregates, requests: tally.requests, skipped: tally.skipped, observedMetadataKeys: observed }
+    if tally.overflowed { out = out.set("truncated", jsonValue(true)) }
+    return degraded ? out.set("degraded", jsonValue(true)) : out
+}
+
+// Something only the customer can put right. Trying again soon won't help.
+export func aiSetupProblem(problem: string, helpUrl: string) Json { return Json { setupError: problem, helpUrl } }
+
+// ---------------------------------------------------------------------------
+// The documented file format: one JSON object a line
+// ---------------------------------------------------------------------------
+
+func firstGiven(record: Json, names: string[]) Json {
+    for name in names { if record.get(name).present() { return record.get(name) } }
+    return jsonValue(null)
+}
+
+func numberIn(v: Json) Json {
+    if v.kind() == "number" { return v }
+    if v.kind() == "string" && trim(v.asText()) != "" && finite(parseNumber(trim(v.asText()))) { return jsonValue(parseNumber(trim(v.asText()))) }
+    return jsonValue(null)
+}
+
+// Null for a line that is not a request.
+export func aiRequestOfLine(line: string) Json {
+    parsed := readJson(trim(line))
+    if parsed.kind() != "object" || parsed.get("provider").kind() != "string" || parsed.get("model").kind() != "string" { return jsonValue(null) }
+    at := firstGiven(parsed, ["timestamp", "ts", "time"])
+    ms := at.kind() == "number" ? (at.asNum() > 1000000000000 ? at.asNum() : at.asNum() * 1000) : 0
+    return Json {
+        timestamp: at.kind() == "number" ? jsonValue(isoFromMillis(ms)) : (at.kind() == "string" ? at : jsonValue(null)),
+        provider: parsed.get("provider"), model: parsed.get("model"),
+        inputTokens: numberIn(firstGiven(parsed, ["input_tokens", "inputTokens"])), outputTokens: numberIn(firstGiven(parsed, ["output_tokens", "outputTokens"])),
+        cacheReadTokens: numberIn(firstGiven(parsed, ["cache_read_tokens", "cacheReadTokens"])), cacheWriteTokens: numberIn(firstGiven(parsed, ["cache_write_tokens", "cacheWriteTokens"])),
+        reasoningTokens: numberIn(firstGiven(parsed, ["reasoning_tokens", "reasoningTokens"])), reportedCost: numberIn(parsed.get("cost")),
+        reportedCurrency: parsed.get("currency").kind() == "string" ? parsed.get("currency") : jsonValue(null), metadata: parsed.get("metadata")
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func bills_and_logs_meet_on_one_name() {
+        for raw in ["anthropic.claude-3-5-sonnet-20240620-v1:0", "us.anthropic.claude-3-5-sonnet-20240620-v1:0", "claude-3-5-sonnet-20240620", "Claude 3.5 Sonnet (Amazon Bedrock Edition)", "claude-3-5-sonnet-latest"] { assertEq(normalizeAiModel(raw), "claude-3-5-sonnet") }
+        assertEq(normalizeAiModel("publishers/google/models/gemini-2.5-pro-preview"), "gemini-2-5-pro")
+        assertEq(normalizeAiProvider(" Google Vertex  AI "), "vertex")
+    }
+
+    [test]
+    func only_the_mapped_metadata_is_kept_and_a_partial_cost_is_dropped() {
+        tally := newAiTally("2026-01-02", ["team"])
+        for line in ["{\"provider\":\"azure\",\"model\":\"gpt-4o\",\"input_tokens\":\"5\",\"cost\":1,\"timestamp\":\"2026-01-02T01:00:00Z\",\"metadata\":{\"team\":\"a\",\"user\":7}}", "{\"provider\":\"azure\",\"model\":\"gpt-4o\",\"inputTokens\":3,\"metadata\":{\"team\":\"a\"}}", "{\"provider\":\"azure\",\"model\":\"gpt-4o\",\"timestamp\":\"2026-01-03T01:00:00Z\"}", "nonsense"] { countAiRequest(tally, aiRequestOfLine(line)) }
+        got := aiTallyResult(tally, false)
+        assertEq(got.num("requests"), 2)
+        assertEq(got.num("skipped"), 1)
+        assertEq(got.get("observedMetadataKeys").encode(), "{\"team\":2,\"user\":1}")
+        row := got.rows("aggregates")[0]
+        assertEq(row.text("provider"), "azure-openai")
+        assertEq(row.get("metadata").encode(), "{\"team\":\"a\"}")
+        assertEq(row.num("inputTokens"), 8)
+        assert(!row.get("reportedCost").present())
+    }
+
+    [test]
+    func too_many_callers_are_counted_together() {
+        tally := newAiTally("2026-01-02", ["user"])
+        for i := 0; i < MOST_ROWS + 5; i++ { countAiRequest(tally, Json { provider: "openai", model: "m", metadata: Json { user: "u" + i } }) }
+        got := aiTallyResult(tally, false)
+        assert(got.flag("truncated"))
+        assertEq(got.rows("aggregates").length, MOST_ROWS + 1)
+        assertEq(got.rows("aggregates")[MOST_ROWS].num("requests"), 5)
+    }
+}

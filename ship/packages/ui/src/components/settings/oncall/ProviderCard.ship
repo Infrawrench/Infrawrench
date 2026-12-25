@@ -1,0 +1,73 @@
+import { toLower } from "std/str"
+import { pagingTime } from "./people"
+import { SettingsHost, writeSettings } from "../operations"
+import { providerPath, settingsPayload } from "./providerData"
+import { ManualWebhook, ProviderPreview } from "./ProviderControls"
+
+export func PagingAccountCard(host: SettingsHost, account: Json, sources: Json[], changed: () => void) {
+    id := account.text("accountId")
+    settings := account.get("settings")
+    inbound := settings.flag("inboundEnabled")
+    manual := account.text("webhookMode") == "manual"
+    label := "Show this account's " + toLower(account.get("incidents").text("label")) + " in Infrawrench"
+    scope := host.scope + "/" + id
+    var owner = ""
+    var busy = false
+    var issue = ""
+    var notice = ""
+    var secret = ""
+    if owner != scope {
+        owner = scope
+        busy = false; issue = ""; notice = ""; secret = ""
+    }
+    act := (action: string) => {
+        if owner != scope || busy { return }
+        sync := action == "sync"
+        if (action == "save" || action == "forget") && (!manual || !inbound) { return }
+        body := settingsPayload(action,secret)
+        if sync ? !inbound : body == "" { return }
+        busy = true
+        issue = ""; notice = ""
+        path := providerPath(id) + (sync ? "/sync" : "/settings")
+        spawn (() => {
+            result := writeSettings(host,sync ? "POST" : "PUT",path,body)
+            if owner != scope { return }
+            busy = false
+            issue = result.text("error")
+            if issue != "" { return }
+            if !sync { secret = "" }
+            notice = sync ? "Reconciled " + result.text("synced") + " incidents." : result.text("warning")
+            changed()
+        })()
+    }
+    return (
+        <div class="rounded-lg border border-border/60 p-3 flex flex-col gap-2">
+            <p class="text-sm font-medium text-on-surface-secondary">{account.text("displayName")}</p>
+            {account.get("incidents").present() ? (
+                <label for={"paging-mirror-" + id} class="flex items-center gap-2 text-xs text-on-surface-secondary">
+                    <input id={"paging-mirror-" + id} type="checkbox" ariaLabel={label} checked={inbound} disabled={busy} class="size-[13px]"
+                        onChange={(enabled: bool) => { act(enabled ? "enable" : "disable") }} />
+                    <span>{label}</span>
+                </label>
+            ) : null}
+            {inbound && account.text("webhookMode") == "managed" ? (
+                <p class="text-xs text-on-surface-tertiary whitespace-normal">
+                    {settings.flag("webhookConfigured") ? "A webhook keeps this list current within seconds." : "No webhook is subscribed, so incidents are reconciled every couple of minutes."}
+                </p>
+            ) : null}
+            {inbound && manual ? (
+                <ManualWebhook account={account} secret={secret} busy={busy} change={(value: string) => { secret = value }} act={act} />
+            ) : null}
+            {inbound ? (
+                <div class="flex flex-wrap items-center gap-3 text-xs text-on-surface-tertiary">
+                    <span>{settings.text("lastSyncedAt") == "" ? "Not reconciled yet" : "Last reconciled " + pagingTime(settings.text("lastSyncedAt"))}</span>
+                    <button class="text-info hover:text-info-strong disabled:opacity-50" disabled={busy} onClick={() => { act("sync") }}>Sync now</button>
+                </div>
+            ) : null}
+            {settings.text("lastSyncError") != "" ? (<p class="text-xs text-danger whitespace-normal">{"Last sync failed: " + settings.text("lastSyncError")}</p>) : null}
+            {account.text("onCallSourceLabel") != "" && sources.length > 0 ? (<ProviderPreview host={host} id={id} sources={sources} />) : null}
+            {notice != "" ? (<p class="text-xs text-warning whitespace-normal">{notice}</p>) : null}
+            {issue != "" ? (<p role="alert" class="text-xs text-danger whitespace-normal">{issue}</p>) : null}
+        </div>
+    )
+}

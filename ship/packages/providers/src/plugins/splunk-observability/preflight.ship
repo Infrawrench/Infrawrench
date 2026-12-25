@@ -1,0 +1,47 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sfRequest } from "./api"
+
+func runProbe(
+    ctx: Json,
+    http: HttpHostServices,
+    capId: string,
+    permId: string,
+    permLabel: string,
+    path: string,
+    query: Json
+) Json {
+    res := sfRequest(ctx, http, "GET", path, query, jsonValue(null))
+    if res.flag("ok") {
+        return Json { capabilityId: capId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 403 {
+        return Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: [Json { id: permId, label: permLabel }]
+        }
+    }
+    msg := status == 401
+        ? "Splunk rejected the token: it is wrong, expired, or for another realm."
+        : res.text("error")
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: msg
+    }
+}
+
+export func verifySplunkCredentials(ctx: Json, http: HttpHostServices) Json {
+    one := Json { limit: 1 }
+    checks := [
+        runProbe(ctx, http, "api", "API", "API scope", "/v2/organization", Json {}),
+        runProbe(ctx, http, "detectors", "API", "API scope", "/v2/detector", one),
+        runProbe(ctx, http, "tokens", "admin", "Admin user's API token", "/v2/token", one),
+        runProbe(ctx, http, "members", "admin", "Admin user's API token", "/v2/organization/member", one),
+        runProbe(ctx, http, "integrations", "admin", "Admin user's API token", "/v2/integration", one),
+        runProbe(ctx, http, "synthetics", "API", "API scope", "/v2/synthetics/tests", Json { page: 1, perPage: 1 })
+    ]
+    return Json { checks }
+}

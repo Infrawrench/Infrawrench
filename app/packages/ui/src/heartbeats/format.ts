@@ -1,7 +1,6 @@
-import type { useGT } from "gt-react";
 import type { Heartbeat, HeartbeatSchedule } from "@infrawrench/client-core";
 
-type GT = ReturnType<typeof useGT>;
+type GT = (message: string, variables?: Record<string, string | number>) => string;
 
 /** A schedule in words, translated. */
 export function scheduleLabel(schedule: HeartbeatSchedule, gt: GT): string {
@@ -35,9 +34,9 @@ export function statusLabel(heartbeat: Heartbeat, gt: GT): string {
   }
 }
 
-export function formatWhen(iso: string): string {
+export function formatWhen(iso: string, locale?: string): string {
   try {
-    return new Date(iso).toLocaleString(undefined, {
+    return new Date(iso).toLocaleString(locale, {
       month: "short",
       day: "numeric",
       hour: "2-digit",

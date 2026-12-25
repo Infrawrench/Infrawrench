@@ -1,0 +1,167 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, replace, toUpper, toBase64, len, substring
+} from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+// The SQL endpoint for a source's data region.
+// Returns Json { ok, host, error }
+export func sqlHost(dataRegion: string, fallback: string) Json {
+    if dataRegion != "" && testPattern("^[a-z0-9-]+$", "", dataRegion) {
+        return Json { ok: true, host: "https://" + dataRegion + "-connect.betterstackdata.com" }
+    }
+    if fallback != "" && testPattern("^[a-z0-9.-]+\\.betterstackdata\\.com$", "", fallback) {
+        return Json { ok: true, host: "https://" + fallback }
+    }
+    return Json {
+        ok: false,
+        host: "",
+        error: "Better Stack plugin: no SQL endpoint for data region \"" + dataRegion + "\""
+    }
+}
+
+// `t<team>_<table>`: the prefix every table of a source starts with.
+export func tablePrefix(teamId: string, tableName: string) string {
+    return "t" + teamId + "_" + tableName
+}
+
+func basicAuth(conn: Json) string {
+    return "Basic " + toBase64(conn.text("username") + ":" + conn.text("password"))
+}
+
+func stripTrailingSemicolons(sql: string) string {
+    var out = trim(sql)
+    for len(out) > 0 {
+        last := substring(out, len(out) - 1, len(out))
+        if last == ";" || last == " " || last == "\t" || last == "\n" || last == "\r" {
+            out = substring(out, 0, len(out) - 1)
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+// Run SQL and return Json { ok, rows, status, error } (`FORMAT JSONEachRow` is appended when absent).
+export func runSql(
+    ctx: Json,
+    httpService: HttpHostServices,
+    host: string,
+    conn: Json,
+    sql: string
+) Json {
+    trimmed := stripTrailingSemicolons(sql)
+    hasFormat := testPattern("\\bFORMAT\\s+\\w+\\s*$", "i", trimmed)
+    body := hasFormat ? trimmed : trimmed + "\nFORMAT JSONEachRow"
+    url := host + "/?output_format_pretty_row_numbers=0"
+
+    var opts = Json {
+        vendor: "Better Stack SQL",
+        url,
+        errorPath: url,
+        method: "POST",
+        headers: Json {
+            Authorization: basicAuth(conn)
+        },
+        body,
+        bodyType: "text/plain",
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if ctx.text("caCert") != "" {
+        opts = opts.set("caCert", jsonValue(ctx.text("caCert")))
+    }
+
+    res := typedRestRequest(opts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        prefix := "for " + url + ": "
+        // Extract body snippet cleanly
+        var snippet = rawErr
+        pLen := len(prefix)
+        if len(rawErr) > pLen {
+            matches := findMatches("API error \\d+ for [^:]+: ([\\s\\S]*)$", "", rawErr).list()
+            if matches.length > 0 && matches[0].list().length > 1 {
+                snippet = matches[0].list()[1].asText()
+            }
+        }
+        if len(snippet) > 500 {
+            snippet = substring(snippet, 0, 500)
+        }
+        return Json {
+            ok: false,
+            status,
+            rows: [],
+            error: "Better Stack SQL API error " + status + ": " + snippet
+        }
+    }
+
+    text := res.text("body")
+    var rows: Json[] = []
+    for line in split(text, "\n") {
+        t := trim(line)
+        if t == "" { continue }
+        parsed := readJson(t)
+        if parsed.kind() == "object" {
+            rows.push(parsed)
+        } else {
+            rows.push(Json { raw: t })
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func logsSql(prefix: string, limit: number) string {
+    return "SELECT dt, raw FROM (SELECT dt, raw FROM remote(" + prefix + "_logs) UNION ALL SELECT dt, raw FROM s3Cluster(primary, " + prefix + "_s3) WHERE _row_type = 1) ORDER BY dt DESC LIMIT " + limit
+}
+
+func formatClickHouseIso(iso: string) string {
+    var out = replace(iso, "T", " ")
+    // Strip trailing .dddZ or Z
+    matches := findMatches("(?:\\.\\d+Z|Z)$", "", out).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        suffix := matches[0].list()[0].asText()
+        out = substring(out, 0, len(out) - len(suffix))
+    }
+    return out
+}
+
+export func eventsSql(prefix: string, fromIso: string, toIso: string, bucketSeconds: number) string {
+    fromTs := formatClickHouseIso(fromIso)
+    toTs := formatClickHouseIso(toIso)
+    return "SELECT toStartOfInterval(dt, INTERVAL " + bucketSeconds + " SECOND) AS time, countMerge(events_count) AS events FROM remote(" + prefix + "_metrics) WHERE dt >= toDateTime('" + fromTs + "') AND dt <= toDateTime('" + toTs + "') GROUP BY time ORDER BY time"
+}
+
+// One log line from a `raw` JSON event.
+export func logLine(row: Json) string {
+    dt := row.text("dt")
+    rawVal := row.get("raw")
+    var event = jsonValue(null)
+    if rawVal.kind() == "string" {
+        parsed := readJson(rawVal.asText())
+        if parsed.kind() == "object" {
+            event = parsed
+        } else {
+            return dt + "  " + rawVal.asText()
+        }
+    } else if rawVal.kind() == "object" {
+        event = rawVal
+    }
+    if event.kind() != "object" { return dt }
+
+    var msgVal = event.get("message")
+    if !msgVal.present() { msgVal = event.get("msg") }
+    if !msgVal.present() { msgVal = event.get("body") }
+
+    var lvlVal = event.get("level")
+    if !lvlVal.present() { lvlVal = event.get("severity") }
+
+    if msgVal.kind() == "string" {
+        lvlPrefix := lvlVal.present() && lvlVal.asText() != "" ? toUpper(lvlVal.asText()) + "  " : ""
+        return dt + "  " + lvlPrefix + msgVal.asText()
+    }
+    return dt + "  " + event.encode()
+}

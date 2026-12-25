@@ -1,0 +1,56 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { toUpper } from "std/str"
+import { hasChoice, toggleChoice } from "../../services/form"
+import { visibleScopes, groupMatches, scopeMatches } from "./model"
+
+func ScopeItem(item: string, picked: string, busy: bool, change: (value: string) => void) {
+    id := jsonField(item,"value")
+    label := jsonField(item,"label")
+    return (
+        <div class="flex items-start gap-2">
+            <input type="checkbox" id={"grant-" + id} ariaLabel={label} checked={hasChoice(jsonArrayItems(picked),id)}
+                disabled={busy} class="mt-1 rounded border-border-strong" onChange={(v: bool) => {
+                    if !busy && hasChoice(jsonArrayItems(picked),id) != v { change(toggleChoice(jsonArrayItems(picked),id)) }
+                }} />
+            <button class="flex items-baseline gap-1 min-w-0 text-left" disabled={busy} tabIndex={-1}
+                onClick={() => { change(toggleChoice(jsonArrayItems(picked),id)) }}>
+                <span class="text-sm text-on-surface-secondary whitespace-normal">{label}</span>
+                <span class="text-[11px] text-on-surface-faint font-mono">{id}</span>
+            </button>
+        </div>
+    )
+}
+
+func ScopeGroup(group: string, query: string, choices: string, busy: bool, change: (value: string) => void) {
+    entries := visibleScopes(jsonSubArray(group,"scopes"),groupMatches(group,query) ? "" : query)
+    return (
+        <div>
+            {entries.length > 0 ? (
+                <div class="flex flex-col gap-1.5 mb-4" role="group" ariaLabel={jsonField(group,"title")}>
+                    <span class="text-[11px] text-on-surface-faint tracking-wide">{toUpper(jsonField(group,"title"))}</span>
+                    {entries.map((item) => (<ScopeItem item={item} picked={choices} busy={busy} change={change} />))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func KeyScopes(groups: string[], filter: string, choices: string, busy: bool, search: (text: string) => void, change: (value: string) => void) {
+    return (
+        <div class="flex flex-col min-h-0">
+            <div class="flex items-center justify-between gap-3 mb-2">
+                <span class="text-xs text-on-surface-muted">{"Scopes (" + jsonArrayItems(choices).length + " selected)"}</span>
+                <input id="api-key-scopes" ariaLabel="Filter scopes" placeholder="Filter scopes" value={filter} disabled={busy} onInput={search}
+                    class="w-40 bg-surface-overlay border border-border-strong rounded-lg px-2 py-1 text-xs text-on-surface-secondary" />
+            </div>
+            <div class="flex flex-col max-h-72 overflow-y-auto border border-border rounded-lg p-3">
+                {scopeMatches(groups,filter) ? (
+                    <div class="flex flex-col shrink-0">
+                        {groups.map((group) => (<ScopeGroup group={group} query={filter} choices={choices} busy={busy} change={change} />))}
+                    </div>
+                ) : (<span class="text-xs text-on-surface-muted">No scopes match that filter.</span>)}
+            </div>
+            <span class="mt-2 text-[11px] text-on-surface-faint whitespace-normal">{"Pick the narrowest set. A key never exceeds its creator's role, and can never manage keys, billing, team membership or break-glass approvals."}</span>
+        </div>
+    )
+}

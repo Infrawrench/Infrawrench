@@ -1,0 +1,441 @@
+import { jsonValue } from "std/json"
+import { join, stripPrefix } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+
+export func pluginId() string {
+    return "clerk"
+}
+
+export func isoFromMs(val: Json) string {
+    if val.kind() != "number" { return "" }
+    ms := val.asNum()
+    return finite(ms) && ms > 0 ? isoFromMillis(ms) : ""
+}
+
+export func primaryEmail(u: Json) string {
+    emails := u.rows("email_addresses")
+    primaryId := u.text("primary_email_address_id")
+    for e in emails {
+        if primaryId != "" && e.text("id") == primaryId {
+            return e.text("email_address")
+        }
+    }
+    if emails.length > 0 {
+        return emails[0].text("email_address")
+    }
+    return ""
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    createdAtMs: Json,
+    updatedAtMs: Json
+) Json {
+    createdIso := isoFromMs(createdAtMs)
+    created := createdIso != "" ? createdIso : "1970-01-01T00:00:00.000Z"
+    updatedIso := isoFromMs(updatedAtMs)
+    updated := updatedIso != "" ? updatedIso : created
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        externalId,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+export func mapInstance(
+    accountId: string,
+    inst: Json,
+    domains: Json[],
+    isDevelopment: bool,
+    userCount: Json,
+    active30d: Json,
+    orgSettings: Json
+) Json {
+    var primary = jsonValue(null)
+    for d in domains {
+        if !d.flag("is_satellite") {
+            primary = d
+            break
+        }
+    }
+    if !primary.present() && domains.length > 0 {
+        primary = domains[0]
+    }
+    envRaw := inst.text("environment_type")
+    env := envRaw != "" ? envRaw : (isDevelopment ? "development" : "production")
+    primaryName := primary.kind() == "object" ? primary.text("name") : ""
+    frontendUrl := primary.kind() == "object" ? primary.text("frontend_api_url") : ""
+    var origins: string[] = []
+    for o in inst.rows("allowed_origins") {
+        if o.asText() != "" { origins.push(o.asText()) }
+    }
+    var fields = Json {
+        instanceId: inst.text("id"),
+        environmentType: env,
+        allowedOrigins: join(origins, ", "),
+        primaryDomain: primaryName,
+        frontendApiUrl: frontendUrl
+    }
+    if userCount.kind() == "number" {
+        fields = fields.set("userCount", userCount)
+    }
+    if active30d.kind() == "number" {
+        fields = fields.set("activeUsers30d", active30d)
+    }
+    if orgSettings.kind() == "object" {
+        fields = fields.set("organizationsEnabled", jsonValue(orgSettings.flag("enabled")))
+    }
+    display := (primaryName != "" ? primaryName : "Clerk") + " (" + env + ")"
+    return makeInstance(
+        accountId,
+        "instance",
+        inst.text("id"),
+        display,
+        fields,
+        Json { frontendApiUrl: frontendUrl, instanceId: inst.text("id") },
+        jsonValue(null),
+        jsonValue(null)
+    )
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    email := primaryEmail(u)
+    firstName := u.text("first_name")
+    lastName := u.text("last_name")
+    var nameParts: string[] = []
+    if firstName != "" { nameParts.push(firstName) }
+    if lastName != "" { nameParts.push(lastName) }
+    fullName := join(nameParts, " ")
+
+    var methods: string[] = []
+    if u.flag("password_enabled") && !includes(methods, "password") {
+        methods.push("password")
+    }
+    for ext in u.rows("external_accounts") {
+        prov := stripPrefix(ext.text("provider"), "oauth_")
+        if prov != "" && !includes(methods, prov) {
+            methods.push(prov)
+        }
+    }
+    if u.rows("enterprise_accounts").length > 0 && !includes(methods, "enterprise SSO") {
+        methods.push("enterprise SSO")
+    }
+    if u.rows("passkeys").length > 0 && !includes(methods, "passkey") {
+        methods.push("passkey")
+    }
+
+    var orgNames: string[] = []
+    for m in u.rows("organization_memberships") {
+        orgName := m.get("organization").text("name")
+        if orgName != "" { orgNames.push(orgName) }
+    }
+
+    uid := u.text("id")
+    username := u.text("username")
+    display := email != "" ? email : (username != "" ? username : (fullName != "" ? fullName : uid))
+
+    return makeInstance(
+        accountId,
+        "user",
+        uid,
+        display,
+        Json {
+            email,
+            firstName,
+            lastName,
+            username,
+            externalId: u.text("external_id"),
+            userId: uid,
+            banned: u.flag("banned"),
+            locked: u.flag("locked"),
+            twoFactorEnabled: u.flag("two_factor_enabled"),
+            signInMethods: join(methods, ", "),
+            organizations: join(orgNames, ", "),
+            lastSignInAt: isoFromMs(u.get("last_sign_in_at")),
+            lastActiveAt: isoFromMs(u.get("last_active_at")),
+            createdAt: isoFromMs(u.get("created_at"))
+        },
+        Json { userId: uid },
+        u.get("created_at"),
+        u.get("updated_at")
+    )
+}
+
+export func mapOrganization(accountId: string, o: Json) Json {
+    oid := o.text("id")
+    var fields = Json {
+        name: o.text("name"),
+        slug: o.text("slug"),
+        adminDeleteEnabled: o.flag("admin_delete_enabled"),
+        organizationId: oid,
+        createdAt: isoFromMs(o.get("created_at"))
+    }
+    if o.get("max_allowed_memberships").kind() == "number" {
+        fields = fields.set("maxAllowedMemberships", o.get("max_allowed_memberships"))
+    }
+    if o.get("members_count").kind() == "number" {
+        fields = fields.set("membersCount", o.get("members_count"))
+    }
+    if o.get("pending_invitations_count").kind() == "number" {
+        fields = fields.set("pendingInvitations", o.get("pending_invitations_count"))
+    }
+    return makeInstance(
+        accountId,
+        "organization",
+        oid,
+        o.text("name"),
+        fields,
+        Json { organizationId: oid, slug: o.text("slug") },
+        o.get("created_at"),
+        o.get("updated_at")
+    )
+}
+
+export func mapDomain(accountId: string, d: Json) Json {
+    dnsTargets := d.rows("dns_targets")
+    var records: Json[] = []
+    if dnsTargets.length > 0 {
+        for t in dnsTargets {
+            recType := t.text("record_type") != "" ? t.text("record_type") : "CNAME"
+            records.push(Json {
+                type: recType,
+                host: t.text("host"),
+                value: t.text("value"),
+                required: t.flag("required")
+            })
+        }
+    } else {
+        for t in d.rows("cname_targets") {
+            records.push(Json {
+                type: "CNAME",
+                host: t.text("host"),
+                value: t.text("value"),
+                required: t.flag("required")
+            })
+        }
+    }
+    var summaryParts: string[] = []
+    for r in records {
+        summaryParts.push(r.text("type") + " " + r.text("host") + " → " + r.text("value"))
+    }
+    return makeInstance(
+        accountId,
+        "domain",
+        d.text("id"),
+        d.text("name"),
+        Json {
+            name: d.text("name"),
+            isSatellite: d.flag("is_satellite"),
+            proxyUrl: d.text("proxy_url"),
+            frontendApiUrl: d.text("frontend_api_url"),
+            accountsPortalUrl: d.text("accounts_portal_url"),
+            dnsRecords: join(summaryParts, ", ")
+        },
+        Json {
+            frontendApiUrl: d.text("frontend_api_url"),
+            name: d.text("name"),
+            __records__: jsonValue(records).encode()
+        },
+        jsonValue(null),
+        jsonValue(null)
+    )
+}
+
+export func mapJwtTemplate(accountId: string, t: Json) Json {
+    claimsVal := t.get("claims")
+    claimsStr := claimsVal.present() && claimsVal.kind() != "null" ? claimsVal.encode() : "{}"
+    var fields = Json {
+        name: t.text("name"),
+        claims: claimsStr,
+        signingAlgorithm: t.text("signing_algorithm"),
+        customSigningKey: t.flag("custom_signing_key"),
+        updatedAt: isoFromMs(t.get("updated_at"))
+    }
+    if t.get("lifetime").kind() == "number" {
+        fields = fields.set("lifetime", t.get("lifetime"))
+    }
+    if t.get("allowed_clock_skew").kind() == "number" {
+        fields = fields.set("allowedClockSkew", t.get("allowed_clock_skew"))
+    }
+    return makeInstance(
+        accountId,
+        "jwt-template",
+        t.text("id"),
+        t.text("name"),
+        fields,
+        Json { name: t.text("name") },
+        t.get("created_at"),
+        t.get("updated_at")
+    )
+}
+
+export func mapOAuthApp(accountId: string, a: Json) Json {
+    var uris: string[] = []
+    if a.get("redirect_uris").kind() == "array" {
+        for u in a.rows("redirect_uris") {
+            if u.asText() != "" { uris.push(u.asText()) }
+        }
+    } else if a.text("callback_url") != "" {
+        uris.push(a.text("callback_url"))
+    }
+    return makeInstance(
+        accountId,
+        "oauth-application",
+        a.text("id"),
+        a.text("name"),
+        Json {
+            name: a.text("name"),
+            clientId: a.text("client_id"),
+            redirectUris: join(uris, ", "),
+            scopes: a.text("scopes"),
+            public: a.flag("public"),
+            consentScreenEnabled: a.flag("consent_screen_enabled"),
+            pkceRequired: a.flag("pkce_required"),
+            discoveryUrl: a.text("discovery_url"),
+            createdAt: isoFromMs(a.get("created_at"))
+        },
+        Json {
+            clientId: a.text("client_id"),
+            discoveryUrl: a.text("discovery_url")
+        },
+        a.get("created_at"),
+        a.get("updated_at")
+    )
+}
+
+export func mapEnterpriseConnection(accountId: string, c: Json) Json {
+    saml := c.get("saml_connection")
+    var domains: string[] = []
+    for dom in c.rows("domains") {
+        if dom.asText() != "" { domains.push(dom.asText()) }
+    }
+    acsUrl := saml.kind() == "object" ? saml.text("acs_url") : ""
+    spEntityId := saml.kind() == "object" ? saml.text("sp_entity_id") : ""
+    spMetadataUrl := saml.kind() == "object" ? saml.text("sp_metadata_url") : ""
+    idpCertExp := saml.kind() == "object" ? isoFromMs(saml.get("idp_certificate_expires_at")) : ""
+    return makeInstance(
+        accountId,
+        "enterprise-connection",
+        c.text("id"),
+        c.text("name"),
+        Json {
+            name: c.text("name"),
+            provider: c.text("provider"),
+            domains: join(domains, ", "),
+            active: c.flag("active"),
+            syncUserAttributes: c.flag("sync_user_attributes"),
+            organizationId: c.text("organization_id"),
+            acsUrl,
+            spEntityId,
+            spMetadataUrl,
+            idpCertificateExpiresAt: idpCertExp
+        },
+        Json {
+            acsUrl,
+            spEntityId,
+            spMetadataUrl
+        },
+        c.get("created_at"),
+        c.get("updated_at")
+    )
+}
+
+export func mapMachine(accountId: string, m: Json) Json {
+    mid := m.text("id")
+    var scopedNames: string[] = []
+    var scopedObjs: Json[] = []
+    for s in m.rows("scoped_machines") {
+        sid := s.text("id")
+        sname := s.text("name")
+        scopedNames.push(sname != "" ? sname : sid)
+        scopedObjs.push(Json { id: sid, label: sname })
+    }
+    var fields = Json {
+        name: m.text("name"),
+        scopedMachines: join(scopedNames, ", "),
+        createdAt: isoFromMs(m.get("created_at"))
+    }
+    if m.get("default_token_ttl").kind() == "number" {
+        fields = fields.set("defaultTokenTtl", m.get("default_token_ttl"))
+    }
+    return makeInstance(
+        accountId,
+        "machine",
+        mid,
+        m.text("name"),
+        fields,
+        Json {
+            machineId: mid,
+            __scoped__: jsonValue(scopedObjs).encode()
+        },
+        m.get("created_at"),
+        m.get("updated_at")
+    )
+}
+
+export func mapIdentifier(accountId: string, typeId: string, item: Json) Json {
+    return makeInstance(
+        accountId,
+        typeId,
+        item.text("id"),
+        item.text("identifier"),
+        Json {
+            identifier: item.text("identifier"),
+            identifierType: item.text("identifier_type"),
+            createdAt: isoFromMs(item.get("created_at"))
+        },
+        Json {},
+        item.get("created_at"),
+        item.get("updated_at")
+    )
+}
+
+export func mapInvitation(accountId: string, inv: Json) Json {
+    return makeInstance(
+        accountId,
+        "invitation",
+        inv.text("id"),
+        inv.text("email_address"),
+        Json {
+            email: inv.text("email_address"),
+            status: inv.text("status"),
+            url: inv.text("url"),
+            expiresAt: isoFromMs(inv.get("expires_at")),
+            createdAt: isoFromMs(inv.get("created_at"))
+        },
+        Json {},
+        inv.get("created_at"),
+        inv.get("updated_at")
+    )
+}
+
+export func mapRedirectUrl(accountId: string, r: Json) Json {
+    return makeInstance(
+        accountId,
+        "redirect-url",
+        r.text("id"),
+        r.text("url"),
+        Json {
+            url: r.text("url"),
+            createdAt: isoFromMs(r.get("created_at"))
+        },
+        Json { url: r.text("url") },
+        r.get("created_at"),
+        r.get("updated_at")
+    )
+}

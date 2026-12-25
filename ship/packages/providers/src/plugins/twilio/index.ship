@@ -1,0 +1,98 @@
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createTwilioClient } from "./client"
+import { parseTwilioStatusFeed } from "./status_feed"
+import { twilioRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createTwilioClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseTwilioStatusFeed(body),
+        remediationCommands: (finding: Json) => twilioRemediationCommands(finding)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "twilio")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "twilio manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"sid\":\"AC00000000000000000000000000000000\",\"friendly_name\":\"Test Account\",\"status\":\"active\",\"accounts\":[],\"usage_records\":[]}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":AC00000000000000000000000000000000",
+                    pluginId: "twilio",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "AC00000000000000000000000000000000",
+                    displayName: "Test Account",
+                    name: "Test Account",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(account) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "twilio should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

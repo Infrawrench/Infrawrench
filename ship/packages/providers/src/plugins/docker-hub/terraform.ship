@@ -1,0 +1,120 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import {
+    fieldBool,
+    fieldString,
+    tfStr,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+export func mapDockerHubTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+
+    if typeId == "dockerhub-repository" {
+        namespace := fieldString(fields, "namespace")
+        name := fieldString(fields, "name")
+        if namespace == "" || name == "" { return jsonValue(null) }
+        var attributes = Json {
+            namespace: tfStr(namespace),
+            name: tfStr(name),
+            "private": tfBool(fieldBool(fields, "isPrivate"))
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        fullDesc := fieldString(fields, "fullDescription")
+        if fullDesc != "" { attributes = attributes.set("full_description", tfStr(fullDesc)) }
+        if fieldBool(fields, "immutableTags") {
+            var ruleItems: Json[] = []
+            for part in split(fieldString(fields, "immutableTagsRules"), ",") {
+                t := trim(part)
+                if t != "" { ruleItems.push(tfStr(t)) }
+            }
+            attributes = attributes.set("immutable_tags_settings", tfMap(Json {
+                enabled: tfBool(true),
+                rules: tfList(ruleItems)
+            }))
+        }
+        return Json {
+            resource: Json {
+                "type": "docker_hub_repository",
+                name: namespace + "_" + name,
+                attributes,
+                importId: namespace + "/" + name
+            }
+        }
+    }
+
+    if typeId == "dockerhub-team" {
+        org := fieldString(fields, "organization")
+        name := fieldString(fields, "name")
+        if org == "" || name == "" { return jsonValue(null) }
+        var attributes = Json {
+            org_name: tfStr(org),
+            team_name: tfStr(name)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("team_description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "docker_org_team",
+                name: org + "_" + name,
+                attributes
+            }
+        }
+    }
+
+    if typeId == "dockerhub-member" {
+        org := fieldString(fields, "organization")
+        user := fieldString(fields, "username")
+        role := fieldString(fields, "role")
+        if org == "" || user == "" || role == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "docker_org_member",
+                name: org + "_" + user,
+                attributes: Json {
+                    org_name: tfStr(org),
+                    user_name: tfStr(user),
+                    role: tfStr(role)
+                },
+                importId: org + "/" + user
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func dockerHubTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "docker",
+            source: "docker/docker",
+            version: "~> 0.7"
+        },
+        providerConfig: Json {
+            username: tfRef("var.dockerhub_username"),
+            password: tfRef("var.dockerhub_token")
+        },
+        variables: [
+            Json {
+                name: "dockerhub_username",
+                description: "Docker ID, or the organization name for an organization access token"
+            },
+            Json {
+                name: "dockerhub_token",
+                description: "Docker Hub personal or organization access token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "dockerhub-repository",
+            "dockerhub-team",
+            "dockerhub-member"
+        ]
+    }
+}

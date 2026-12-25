@@ -1,0 +1,167 @@
+import { readJson } from "std/json"
+import { repositories } from "../issues/destination"
+import { orgRequest } from "../organization"
+import { labelStyle, primary } from "./styles"
+import { Acknowledgement, Toggle, Feedback, card, input, smallButton } from "./trackers/Common"
+import { Installations, RepoPicker } from "./trackers/GithubControls"
+import { MultiChoice, RouteRow, SourceRow } from "./trackers/GithubRows"
+import { WebhookSetup } from "./trackers/Status"
+import { githubDraft, githubProblem, updateRow, stateOptions, newRoute, newSource } from "./trackers/githubDraft"
+
+export func GithubIssues(org: string, token: string, instance: number, raw: string, canEdit: bool, canInstall: bool,
+    retry: () => void, changed: () => void) {
+    var current = ""
+    var draft = Json {}
+    var repos = Json {}
+    var centres = Json {}
+    var states = Json {}
+    var saving = false
+    var failure = ""
+    var notice = ""
+    var expanded = ""
+    var reload = 0
+    var requested = ""
+    status := readJson(raw)
+    context := org + "/github-issues/" + instance + (canEdit ? "/write" : "/read")
+    failed := !status.get("settings").present() || status.text("error") != ""
+    if current != context {
+        current = context
+        draft = githubDraft(status.get("settings"))
+        repos = Json {}
+        centres = Json {}
+        states = Json {}
+        saving = false
+        expanded = ""
+        failure = status.text("error")
+        if failed && failure == "" { failure = "Failed to load GitHub issue settings" }
+        notice = ""
+    }
+    lookup := context + "/" + reload
+    if !failed && requested != lookup {
+        ticket := lookup
+        requested = ticket
+        spawn (() => {
+            data := repositories(org,token)
+            if requested == ticket { repos = data }
+        })()
+        spawn (() => {
+            data := readJson(orgRequest(org,token,"GET","/cost-centres",""))
+            if requested == ticket { centres = data }
+        })()
+        spawn (() => {
+            data := readJson(orgRequest(org,token,"GET","/iac/states",""))
+            if requested == ticket { states = data }
+        })()
+    }
+    routes := draft.rows("routes")
+    scopes := stateOptions(states)
+    source := newSource(draft,scopes,repos)
+    enabled := draft.flag("enabled")
+    pulls := draft.flag("pullRequestsEnabled")
+    locked := !canEdit || saving
+    noRepo := repos.rows("rows").length == 0
+    save := () => {
+        if locked || saving || failed { return }
+        expanded = ""
+        notice = ""
+        failure = githubProblem(draft)
+        if failure != "" { return }
+        saving = true
+        body := draft.encode()
+        spawn (() => {
+            result := readJson(orgRequest(org,token,"PUT","/github-issues/settings",body))
+            if current != context { return }
+            saving = false
+            failure = result.text("error")
+            if failure != "" { return }
+            if result.get("routes").kind() != "array" || result.get("iacSources").kind() != "array" {
+                failure = "Could not confirm the GitHub issue settings."
+                return
+            }
+            draft = githubDraft(result)
+            notice = "GitHub issue settings saved."
+            changed()
+        })()
+    }
+    return (
+        <div class="flex flex-col w-full shrink-0">
+            <p class="mb-6 text-sm text-on-surface-muted whitespace-normal">{"File savings findings as GitHub issues through the organization's GitHub App. Refiling comments on the open issue, and resolved findings close or comment on theirs. To file automatically, add an alert routing rule with the GitHub issues destination under Notifications."}</p>
+            <Feedback problem={failure} notice={notice} retry={failed} onRetry={retry} />
+            {!failed ? (
+                <div class="flex flex-col gap-8 shrink-0">
+                    <Installations org={org} token={token} scope={context} status={status} checks={false} extra={pulls} canInstall={canInstall}
+                        report={(message: string) => { failure = message; notice = "" }} />
+                    <div class={card()}>
+                        <h2 class="text-sm font-semibold">Filing</h2>
+                        <Toggle id="github-enabled" label="Allow findings to be filed as GitHub issues" checked={enabled} disabled={locked}
+                            change={(v: bool) => { if !locked { draft = draft.set("enabled",v) } }} />
+                        <div class="flex gap-3">
+                            <div class="flex flex-col flex-1 min-w-0">
+                                <label class={labelStyle()} for="github-repo">Default repository</label>
+                                <RepoPicker id="github-repo" catalog={repos} current={draft.get("defaultRepo")} allowNone={true} disabled={locked}
+                                    selectRepo={(value: Json) => { expanded = ""; draft = draft.set("defaultRepo",value) }} />
+                            </div>
+                            <div class="flex flex-col flex-1 min-w-0">
+                                <label class={labelStyle()} for="github-resolution">When a finding goes away</label>
+                                <select id="github-resolution" ariaLabel="When a finding goes away" class={input()} disabled={locked} value={draft.text("resolveAction")}
+                                    onChange={(v: string) => { if !locked { draft = draft.set("resolveAction",v) } }}>
+                                    <option value="close">Close the issue with a comment</option>
+                                    <option value="comment">Comment on the issue, leave it open</option>
+                                    <option value="none">Do nothing</option>
+                                </select>
+                            </div>
+                        </div>
+                        {repos.text("error") != "" ? (
+                            <div class="flex gap-2 text-xs text-danger">
+                                <p role="alert" class="whitespace-normal">{repos.text("error")}</p>
+                                <button class="underline" onClick={() => { reload = reload + 1 }}>Retry</button>
+                            </div>
+                        ) : null}
+                        <div class="flex gap-3">
+                            {["labels","assignees"].map((field) => (
+                                <MultiChoice org={org} token={token} scope={context} id={"github-" + field} field={field} repo={draft.get("defaultRepo")} selected={draft.get(field)}
+                                    labelled={true} disabled={locked} expanded={expanded} expand={(id: string) => { expanded = id }}
+                                    edit={(value: Json) => { if !locked { draft = draft.set(field,value) } }} />
+                            ))}
+                        </div>
+                    </div>
+                    <div class={card()}>
+                        <h2 class="text-sm font-semibold">Routes</h2>
+                        <p class="text-xs text-on-surface-muted whitespace-normal">{"Route findings to other repositories by cost centre or tag. The first match wins; the rest go to the default repository."}</p>
+                        {routes.map((route,i) => (
+                            <RouteRow org={org} token={token} scope={context} row={route} index={i} count={routes.length} centres={centres} repos={repos}
+                                canEdit={canEdit} busy={saving} expanded={expanded} expand={(id: string) => { expanded = id }}
+                                change={(action: string, patch: Json) => {
+                                    if locked { return }
+                                    if action != "edit" { expanded = "" }
+                                    draft = updateRow(draft,"routes",i,action,patch)
+                                }} />
+                        ))}
+                        {canEdit ? <button class={smallButton()} disabled={saving || noRepo} onClick={() => {
+                            if !locked && !noRepo { draft = updateRow(draft,"routes",-1,"add",newRoute(centres,repos)) }
+                        }}>Add route</button> : null}
+                    </div>
+                    <div class={card()}>
+                        <h2 class="text-sm font-semibold">Terraform pull requests</h2>
+                        <p class="text-xs text-on-surface-muted whitespace-normal">{"For Terraform-managed resources with a simple fix (a size change or removing an orphan), members who can file issues can open a pull request. Pull requests are never merged automatically. Needs the contents and pull requests permissions on the installation."}</p>
+                        <Toggle id="github-pulls" label="Allow pull requests for IaC-managed findings" checked={pulls} disabled={locked}
+                            change={(v: bool) => { if !locked { draft = draft.set("pullRequestsEnabled",v) } }} />
+                        {scopes.length == 0 ? <p class="text-xs text-on-surface-muted whitespace-normal">{"Upload a Terraform state on the IaC page first; its scope then appears here."}</p> : null}
+                        {draft.rows("iacSources").map((item,i) => (
+                            <SourceRow org={org} token={token} scope={context} row={item} index={i} scopes={scopes} repos={repos} canEdit={canEdit} busy={saving}
+                                edit={(patch: Json) => { if !locked { draft = updateRow(draft,"iacSources",i,"edit",patch) } }}
+                                remove={() => { if !locked { draft = updateRow(draft,"iacSources",i,"remove",Json {}) } }} />
+                        ))}
+                        {canEdit && scopes.length > 0 ? <button class={smallButton()} disabled={saving || noRepo || !source.present()} onClick={() => {
+                            if !locked && !noRepo && source.present() { draft = updateRow(draft,"iacSources",-1,"add",source) }
+                        }}>Map a Terraform state to a repository</button> : null}
+                    </div>
+                    <Acknowledgement provider="github" title="GitHub" value={draft.flag("acknowledgeOnDone")} disabled={locked}
+                        change={(v: bool) => { if !locked { draft = draft.set("acknowledgeOnDone",v) } }} />
+                    {canEdit ? <button class={primary() + " self-start"} disabled={saving} onClick={save}>{saving ? "Saving…" : "Save changes"}</button> : null}
+                    <WebhookSetup org={org} token={token} provider="github" scope={context} status={status} connected={status.flag("appConfigured")} canEdit={false} locked={saving} changed={changed} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

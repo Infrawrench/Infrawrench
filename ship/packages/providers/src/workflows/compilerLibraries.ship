@@ -1,0 +1,143 @@
+import { dirname, readBytes } from "std/fs"
+import { defaultLibPath } from "std/ts"
+import { rootLibrary } from "./checker"
+import { findMatches } from "std/regex"
+import { toLower } from "std/str"
+
+// Evaluated once when bundling the browser worker. Follow the installed
+// compiler's lib references, excluding DOM and machine-local declarations.
+export func compilerLibraries() string {
+    file := defaultLibPath()
+    root := dirname(file)
+    if root == "" { return "" }
+    var pending = [rootLibrary()]
+    var files = Json {}
+    for pending.length > 0 {
+        name := pending.popOr("")
+        if files.get(name).exists() { continue }
+        text := readBytes(root + "/" + name, 8388608).text()
+        if text == "" { return "" }
+        files = files.set(name,text)
+        for reference in findMatches("^\\s*///\\s*<reference lib=\"([a-z0-9.]+)\"","im",text).list() {
+            pending.push("lib." + toLower(reference.at(1).asText()) + ".d.ts")
+        }
+    }
+    return files.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { readJson } from "std/json"
+    import { includes } from "std/collections"
+    import { testPattern } from "std/regex"
+    import { len } from "std/str"
+    import { checkSource } from "./checker"
+
+    func sampleDts() string {
+        return "declare const infra: {log(arg:unknown):void;metrics:{count:number;load:string};output(arg:unknown):Promise<void>};"
+    }
+
+    func completionNames(checked: Json) string[] {
+        var names: string[] = []
+        for item in checked.rows("completions") {
+            names.push(item.asText())
+        }
+        return names
+    }
+
+    [test]
+    func worker_ships_only_es_declarations_needed_for_workflows() {
+        libs := readJson(compilerLibraries())
+        files := libs.keys()
+        assert(includes(files, rootLibrary()))
+        assert(includes(files, "lib.es5.d.ts"))
+        assert(includes(files, "lib.es2015.promise.d.ts"))
+        assert(!includes(files, "lib.dom.d.ts"))
+        for file in files {
+            assert(testPattern("^lib\\.[a-z0-9.]+\\.d\\.ts$", "", file), "unexpected lib file: " + file)
+        }
+    }
+
+    [test]
+    func checker_reports_diagnostics_positions_and_limits() {
+        libs := readJson(compilerLibraries())
+        dts := sampleDts()
+        invalid := "infra.log(\"🌐\"); infra.unknown();\nconst x: number = \"hello\";"
+
+        validRes := checkSource(Json { source: "await infra.output([1,2].map(i=>i+1));", dts }, libs)
+        assertEq(validRes.flag("degraded"), false)
+        assertEq(validRes.flag("hasErrors"), false)
+        assertEq(validRes.rows("diagnostics").length, 0)
+        assert(!validRes.get("completions").exists())
+
+        invalidRes := checkSource(Json { source: invalid, dts }, libs)
+        assertEq(invalidRes.flag("degraded"), false)
+        assertEq(invalidRes.flag("hasErrors"), true)
+        diags := invalidRes.rows("diagnostics")
+        assertEq(diags.length, 2)
+        assertEq(diags[0].num("line"), 1)
+        assertEq(diags[0].num("column"), 24)
+        assertEq(diags[0].text("category"), "error")
+        assertEq(diags[0].num("code"), 2339)
+        assertContains(diags[0].text("message"), "unknown")
+        assertEq(diags[1].num("line"), 2)
+        assertEq(diags[1].num("column"), 7)
+        assertEq(diags[1].text("category"), "error")
+        assertEq(diags[1].num("code"), 2322)
+
+        limitedRes := checkSource(Json { source: invalid, limit: 1, dts }, libs)
+        assertEq(limitedRes.flag("degraded"), false)
+        assertEq(limitedRes.flag("hasErrors"), true)
+        assertEq(limitedRes.rows("diagnostics").length, 1)
+        assertEq(limitedRes.rows("diagnostics")[0].num("code"), 2339)
+
+        syntaxRes := checkSource(Json { source: "const broken = ;\nif (", dts }, libs)
+        assertEq(syntaxRes.flag("degraded"), false)
+        assertEq(syntaxRes.flag("hasErrors"), true)
+        assert(syntaxRes.rows("diagnostics").length >= 2)
+        assertEq(syntaxRes.rows("diagnostics")[0].num("line"), 1)
+        assertEq(syntaxRes.rows("diagnostics")[0].text("category"), "error")
+
+        forbiddenRes := checkSource(
+            Json {
+                source: "import path from 'node:path';process.env; require('fs');document.body; window;",
+                dts
+            },
+            libs
+        )
+        assertEq(forbiddenRes.flag("degraded"), false)
+        assertEq(forbiddenRes.flag("hasErrors"), true)
+        assertEq(forbiddenRes.rows("diagnostics").length, 5)
+    }
+
+    [test]
+    func checker_provides_scoped_completions_at_utf16_offsets() {
+        libs := readJson(compilerLibraries())
+        dts := sampleDts()
+        dot := "// 🌐\ninfra.metrics."
+
+        startRes := checkSource(Json { source: "const local=1; local;", completeAt: 0, dts }, libs)
+        assertEq(startRes.flag("degraded"), false)
+        assertEq(startRes.flag("hasErrors"), false)
+        assertEq(startRes.rows("diagnostics").length, 0)
+        startNames := completionNames(startRes)
+        assert(startNames.length > 0)
+        assert(includes(startNames, "infra"))
+
+        dotRes := checkSource(Json { source: dot, completeAt: len(dot), dts }, libs)
+        assertEq(dotRes.flag("degraded"), false)
+        assertEq(completionNames(dotRes), ["count", "load"])
+
+        partialRes := checkSource(Json { source: "infra.metrics.c", completeAt: 14, dts }, libs)
+        assertEq(partialRes.flag("degraded"), false)
+        assertEq(partialRes.flag("hasErrors"), true)
+        assertEq(completionNames(partialRes), ["count", "load"])
+
+        dateRes := checkSource(Json { source: "new Date().", completeAt: 11, dts }, libs)
+        assertEq(dateRes.flag("degraded"), false)
+        dateNames := completionNames(dateRes)
+        assert(includes(dateNames, "toISOString"))
+        assert(includes(dateNames, "getTime"))
+    }
+}

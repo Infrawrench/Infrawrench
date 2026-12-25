@@ -1,0 +1,224 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { readYaml, readYamlAll, writeYaml } from "std/yaml"
+import { contains, join } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import {
+    buildResourcePath,
+    formatDescribe,
+    k8sApiForKind,
+    k8sFetch,
+    k8sFetchText,
+    k8sKindForType,
+    parseResourceId
+} from "./shared"
+
+func stripManagedFields(obj: Json) Json {
+    meta := obj.get("metadata")
+    if meta.kind() != "object" { return obj }
+    return obj.set("metadata", meta.dropKey("managedFields"))
+}
+
+export func getManifest(resourceId: string, parsed: Json, services: HostServices) Json {
+    pathRes := buildResourcePath(resourceId)
+    if !pathRes.flag("ok") { return pathRes }
+    res := k8sFetch(parsed, services, pathRes.text("path"), Json {})
+    if !res.flag("ok") { return res }
+    cleaned := stripManagedFields(res.get("data"))
+    return Json { ok: true, yaml: writeYaml(cleaned) }
+}
+
+export func applyManifest(resourceId: string, manifest: string, parsed: Json, services: HostServices) Json {
+    pathRes := buildResourcePath(resourceId)
+    if !pathRes.flag("ok") { return pathRes }
+    body := readYaml(manifest)
+    if !body.present() {
+        return Json { ok: false, error: "Invalid manifest YAML" }
+    }
+    return k8sFetch(parsed, services, pathRes.text("path"), Json {
+        method: "PUT",
+        body: body.encode()
+    })
+}
+
+export func importYaml(yamlText: string, parsed: Json, services: HostServices) Json {
+    rawDocs := readYamlAll(yamlText)
+    var docs: Json[] = []
+    for d in rawDocs {
+        if d.present() && d.kind() == "object" {
+            docs.push(d)
+        }
+    }
+    if docs.length == 0 {
+        return Json { ok: false, error: "No YAML documents found" }
+    }
+    var applied = 0
+    var i = 0
+    for i < docs.length {
+        doc := docs[i]
+        apiVersion := doc.text("apiVersion")
+        kind := doc.text("kind")
+        meta := doc.get("metadata")
+        name := meta.text("name")
+        namespace := meta.text("namespace")
+        if apiVersion == "" || kind == "" || name == "" {
+            return Json {
+                ok: false,
+                error: "Document " + (i + 1) + ": missing apiVersion, kind, or metadata.name"
+            }
+        }
+        api := k8sApiForKind(kind)
+        if !api.flag("found") {
+            return Json {
+                ok: false,
+                error: "Document " + (i + 1) + ": unsupported kind \"" + kind + "\""
+            }
+        }
+        prefix := contains(apiVersion, "/") ? "/apis/" + apiVersion : "/api/" + apiVersion
+        q := "fieldManager=infrawrench&force=true"
+        ns := namespace != "" ? namespace : "default"
+        path := api.flag("namespaced") ?
+            prefix + "/namespaces/" + encodeUrlComponent(ns) + "/" + api.text("plural") + "/" + encodeUrlComponent(name) + "?" + q :
+            prefix + "/" + api.text("plural") + "/" + encodeUrlComponent(name) + "?" + q
+
+        var hdrs = Json {}
+        hdrs = hdrs.set("Content-Type", jsonValue("application/apply-patch+yaml"))
+        res := k8sFetch(parsed, services, path, Json {
+            method: "PATCH",
+            headers: hdrs,
+            body: writeYaml(doc)
+        })
+        if !res.flag("ok") { return res }
+        applied = applied + 1
+        i = i + 1
+    }
+    return Json { ok: true, applied }
+}
+
+export func describeResource(typeId: string, resourceId: string, parsed: Json, services: HostServices) Json {
+    idParts := parseResourceId(resourceId)
+    namespace := idParts.text("namespace")
+    name := idParts.text("name")
+    kind := k8sKindForType(typeId)
+
+    pathRes := buildResourcePath(resourceId)
+    if !pathRes.flag("ok") { return pathRes }
+    res := k8sFetch(parsed, services, pathRes.text("path"), Json {})
+    if !res.flag("ok") { return res }
+    obj := stripManagedFields(res.get("data"))
+
+    var events: Json[] = []
+    if namespace != "" {
+        eventsPath := "/api/v1/namespaces/" + encodeUrlComponent(namespace) +
+            "/events?fieldSelector=involvedObject.kind=" + encodeUrlComponent(kind) +
+            ",involvedObject.name=" + encodeUrlComponent(name)
+        evRes := k8sFetch(parsed, services, eventsPath, Json {})
+        if evRes.flag("ok") {
+            events = evRes.get("data").rows("items")
+        }
+    }
+    return Json { ok: true, text: formatDescribe(kind, obj, events) }
+}
+
+func resolvePodForLogs(typeId: string, namespace: string, name: string, parsed: Json, services: HostServices) Json {
+    if typeId == "k8s-pod" {
+        return Json { ok: true, podName: name }
+    }
+    var labelSelector = ""
+    if typeId == "k8s-job" {
+        labelSelector = "job-name=" + name
+    } else if typeId == "k8s-deployment" || typeId == "k8s-statefulset" || typeId == "k8s-daemonset" {
+        api := typeId == "k8s-deployment" ? "deployments" : (typeId == "k8s-statefulset" ? "statefulsets" : "daemonsets")
+        res := k8sFetch(parsed, services, "/apis/apps/v1/namespaces/" + encodeUrlComponent(namespace) + "/" + api + "/" + encodeUrlComponent(name), Json {})
+        if !res.flag("ok") { return res }
+        matchLabels := res.get("data").get("spec").get("selector").get("matchLabels")
+        if matchLabels.kind() != "object" || matchLabels.keys().length == 0 {
+            return Json { ok: false, error: "Kubernetes plugin: " + typeId + " " + name + " has no matchLabels" }
+        }
+        var pairs: string[] = []
+        for k in matchLabels.keys() {
+            pairs.push(k + "=" + matchLabels.text(k))
+        }
+        labelSelector = join(pairs, ",")
+    } else if typeId == "k8s-service" {
+        res := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/services/" + encodeUrlComponent(name), Json {})
+        if !res.flag("ok") { return res }
+        selector := res.get("data").get("spec").get("selector")
+        if selector.kind() != "object" || selector.keys().length == 0 {
+            return Json { ok: false, error: "Kubernetes plugin: service " + name + " has no pod selector" }
+        }
+        var pairs: string[] = []
+        for k in selector.keys() {
+            pairs.push(k + "=" + selector.text(k))
+        }
+        labelSelector = join(pairs, ",")
+    } else {
+        return Json { ok: false, error: "Kubernetes plugin: logs not supported for type \"" + typeId + "\"" }
+    }
+
+    podListRes := k8sFetch(
+        parsed,
+        services,
+        "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/pods?labelSelector=" + encodeUrlComponent(labelSelector),
+        Json {}
+    )
+    if !podListRes.flag("ok") { return podListRes }
+    items := podListRes.get("data").rows("items")
+    if items.length == 0 {
+        return Json { ok: false, error: "Kubernetes plugin: no pods matched " + labelSelector + " in " + namespace }
+    }
+    var picked = items[0]
+    for p in items {
+        if p.get("status").text("phase") == "Running" {
+            picked = p
+            break
+        }
+    }
+    return Json { ok: true, podName: picked.get("metadata").text("name") }
+}
+
+export func getLogs(typeId: string, resourceId: string, params: Json, parsed: Json, services: HostServices) Json {
+    idParts := parseResourceId(resourceId)
+    namespace := idParts.text("namespace")
+    name := idParts.text("name")
+    if namespace == "" {
+        return Json { ok: false, error: "Kubernetes plugin: logs require a namespaced resource (" + typeId + ")" }
+    }
+    podRefRes := resolvePodForLogs(typeId, namespace, name, parsed, services)
+    if !podRefRes.flag("ok") { return podRefRes }
+    podRef := podRefRes.text("podName")
+
+    podRes := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/pods/" + encodeUrlComponent(podRef), Json {})
+    if !podRes.flag("ok") { return podRes }
+    var containers: string[] = []
+    for c in podRes.get("data").get("spec").rows("containers") {
+        cn := c.text("name")
+        if cn != "" { containers.push(cn) }
+    }
+    if containers.length == 0 {
+        return Json { ok: false, error: "Kubernetes plugin: pod " + namespace + "/" + podRef + " has no containers" }
+    }
+    reqContainer := params.text("container")
+    activeContainer := (reqContainer != "" && includes(containers, reqContainer)) ? reqContainer : containers[0]
+    tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 500
+    var qParts: string[] = [
+        "container=" + encodeUrlComponent(activeContainer),
+        "tailLines=" + tailLines,
+        "timestamps=true"
+    ]
+    if params.flag("previous") {
+        qParts.push("previous=true")
+    }
+    logPath := "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/pods/" + encodeUrlComponent(podRef) + "/log?" + join(qParts, "&")
+    textRes := k8sFetchText(parsed, services, logPath)
+    if !textRes.flag("ok") { return textRes }
+    return Json {
+        ok: true,
+        result: Json {
+            text: textRes.text("text"),
+            containers,
+            activeContainer
+        }
+    }
+}

@@ -1,0 +1,133 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { Bytes, fromBase64 } from "std/bytes"
+import { testPattern } from "std/regex"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func transcriptHost(region: string) string {
+    return region == "eu" ? "https://api.eu.assemblyai.com" : "https://api.assemblyai.com"
+}
+
+export func agentsBaseUrl() string {
+    return "https://agents.assemblyai.com/v1"
+}
+
+export func llmBaseUrl(region: string) string {
+    return region == "eu"
+        ? "https://llm-gateway.eu.assemblyai.com/v1"
+        : "https://llm-gateway.assemblyai.com/v1"
+}
+
+// AssemblyAI answers rate-limit violations with 403, not 429, and also returns
+// 403 when a key from a different project than the uploader's is used.
+export func annotate403(msg: string) string {
+    if !testPattern("\\b403\\b", "", msg) { return msg }
+    return msg + ". AssemblyAI uses 403 for rate limits (not 429) and for keys from a different project than the one that uploaded the audio. Check both before assuming the key is invalid."
+}
+
+export func aaiReq(
+    baseUrl: string,
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    annotate: bool
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "AssemblyAI",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            authorization: apiKey,
+            Accept: "application/json"
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        caCert
+    }, http)
+    if !res.flag("ok") && annotate {
+        return res.set("error", jsonValue(annotate403(res.text("error"))))
+    }
+    return res
+}
+
+// Upload raw audio bytes to /v2/upload with Content-Type: application/octet-stream (not multipart).
+export func uploadRawAudio(
+    baseUrl: string,
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    audioBytes: Bytes
+) Json {
+    path := "/v2/upload"
+    url := baseUrl + path
+    headers := Json {
+        authorization: apiKey,
+        Accept: "application/json",
+        "Content-Type": "application/octet-stream"
+    }
+    var rawBody = ""
+    if http.requestBytes != null || http.request != null {
+        var req = Json {
+            url,
+            method: "POST",
+            headers
+        }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        var res = Json {}
+        if http.requestBytes != null {
+            res = http.requestBytes(req, audioBytes)
+        } else if http.request != null {
+            req = req.set("bodyBase64", jsonValue(audioBytes.base64()))
+            res = http.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "AssemblyAI network error for " + path }
+        }
+        status := res.num("status")
+        rawBody = res.text("body")
+        if status < 200 || status >= 300 {
+            return Json {
+                ok: false,
+                status,
+                error: annotate403("AssemblyAI API error " + status + " for " + path + ": " + rawBody)
+            }
+        }
+    } else {
+        res := fetchOnce(Json {
+            url,
+            method: "POST",
+            headers,
+            bodyBase64: audioBytes.base64(),
+            maxBytes: 16777216,
+            timeoutMs: 60000
+        })
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "AssemblyAI network error for " + path }
+        }
+        status := res.num("status")
+        rb := fromBase64(res.text("bodyBase64"))
+        rawBody = rb.present() ? rb.text() : ""
+        if status < 200 || status >= 300 {
+            return Json {
+                ok: false,
+                status,
+                error: annotate403("AssemblyAI API error " + status + " for " + path + ": " + rawBody)
+            }
+        }
+    }
+    parsed := readJson(rawBody)
+    uploadUrl := parsed.kind() == "object" ? parsed.text("upload_url") : ""
+    if uploadUrl == "" {
+        return Json { ok: false, error: "AssemblyAI plugin: /v2/upload returned no upload_url" }
+    }
+    return Json { ok: true, uploadUrl }
+}

@@ -1,0 +1,1493 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, endsWith, replace, toUpper, toBase64
+} from "std/str"
+import { floor, ceil, min, max, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { dict, includes, slice, reversed } from "std/collections"
+import {
+    formatBytes, pathEncode, externalIdOf, readOAuthGrantState,
+    normalizeQuotaUsage, requireListPage, withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, oauthOf, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import {
+    listPagesLimit, folderPagesLimit, maxAssetsLimit,
+    cloudinaryRequest, extractCloudinaryPage, checkWholeFolderList, cloudinaryTruncatedMessage
+} from "./api"
+import {
+    usageMetricsWindowMs, viewsMetricsWindowMs,
+    renderCloudinaryDetail, renderCloudinarySidebar
+} from "./render"
+
+const DAY_MS = 86400000
+const GIB = 1073741824
+const USAGE_HISTORY_DAYS = 90
+const USAGE_MAX_DAYS = 30
+const VIEWS_PAGE_SIZE = 500
+const VIEWS_MAX_PAGES = 10
+const VIEWS_BUCKETS = 48
+
+func coreUsageKeys() string[] {
+    return [
+        "plan", "last_updated", "date_requested", "credits", "transformations",
+        "objects", "bandwidth", "storage", "impressions", "seconds_delivered",
+        "requests", "resources", "derived_resources", "media_limits"
+    ]
+}
+
+func triggerEventTypes() string[] {
+    return [
+        "all", "access_control_changed", "bulk_refresh_auto_fetch", "create_folder",
+        "delete", "delete_by_token", "delete_folder", "eager", "error", "explode",
+        "generate_archive", "info", "invalidate_custom_cdn", "moderation",
+        "moderation_summary", "move", "move_or_rename_asset_folder", "multi",
+        "proof_status_changed", "publish", "rename", "report", "related_assets",
+        "resource_context_changed", "resource_display_name_changed",
+        "resource_metadata_changed", "resource_tags_changed",
+        "restore_asset_version", "upload"
+    ]
+}
+
+func triggerAuthSchemes() string[] {
+    return ["default", "legacy_hmac", "eddsa_v2"]
+}
+
+func titleCase(value: string) string {
+    var normalized = replace(value, "_", " ")
+    normalized = replace(normalized, "-", " ")
+    var words: string[] = []
+    for part in split(normalized, " ") {
+        p := trim(part)
+        if p == "" { continue }
+        words.push(toUpper(substring(p, 0, 1)) + substring(p, 1, len(p)))
+    }
+    return join(words, " ")
+}
+
+func headerNumber(headers: Json, name: string) Json {
+    raw := headers.text(name)
+    if raw == "" { return jsonValue(null) }
+    n := parseNumber(raw)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func stringifyJsonField(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() == "object" && val.keys().length == 0 { return "" }
+    return val.encode()
+}
+
+func parseJsonObject(raw: string, label: string) Json {
+    parsed := readJson(raw)
+    if !parsed.exists() {
+        return Json { ok: false, error: "Cloudinary plugin: " + label + " must be valid JSON" }
+    }
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Cloudinary plugin: " + label + " must be a JSON object" }
+    }
+    return Json { ok: true, value: parsed }
+}
+
+func parseOptBool(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() { return Json { present: false, value: false } }
+    raw := val.asText()
+    if raw == "" { return Json { present: false, value: false } }
+    return Json { present: true, value: raw == "true" || raw == "yes" || raw == "1" }
+}
+
+func settingBool(val: Json) Json {
+    if !val.present() { return Json { present: false, value: false } }
+    if val.kind() == "boolean" { return Json { present: true, value: val.asBool() } }
+    if val.kind() == "string" {
+        raw := val.asText()
+        if raw == "" { return Json { present: false, value: false } }
+        return Json { present: true, value: raw == "true" || raw == "yes" || raw == "1" }
+    }
+    return Json { present: false, value: false }
+}
+
+func tagListFromJson(val: Json) string[] {
+    var out: string[] = []
+    if !val.present() || val.kind() == "boolean" { return out }
+    if val.kind() == "array" {
+        for item in val.list() {
+            t := trim(item.asText())
+            if t != "" { out.push(t) }
+        }
+        return out
+    }
+    if val.kind() == "string" {
+        for part in split(val.asText(), ",") {
+            t := trim(part)
+            if t != "" { out.push(t) }
+        }
+    }
+    return out
+}
+
+func formatTransformationSetting(val: Json) string {
+    if val.kind() == "string" { return val.asText() }
+    return val.encode()
+}
+
+func stripWhitespace(s: string) string {
+    var out = replace(s, " ", "")
+    out = replace(out, "\t", "")
+    out = replace(out, "\r", "")
+    return replace(out, "\n", "")
+}
+
+func trimSlashes(s: string) string {
+    var out = s
+    for startsWith(out, "/") { out = substring(out, 1, len(out)) }
+    for endsWith(out, "/") { out = substring(out, 0, len(out) - 1) }
+    return out
+}
+
+func lastSegment(path: string) string {
+    parts := split(path, "/")
+    if parts.length == 0 { return path }
+    last := parts[parts.length - 1]
+    return last != "" ? last : path
+}
+
+func extractQuotaPair(entry: Json) Json {
+    if entry.kind() != "object" { return Json { present: false } }
+    u := entry.get("usage")
+    l := entry.get("limit")
+    if u.kind() == "number" && l.kind() == "number" {
+        return Json { present: true, used: u.asNum(), limit: l.asNum() }
+    }
+    return Json { present: false }
+}
+
+export func createCloudinaryClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    cloudName := credentials.text("cloudName")
+    apiKey := credentials.text("apiKey")
+    apiSecret := credentials.text("apiSecret")
+    if cloudName == "" || apiSecret == "" {
+        return null
+    }
+    isOAuth := readOAuthGrantState(credentials).present() || trim(apiKey) == ""
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    getOAuthToken := oauthOf(services).getAccessToken
+    baseUrl := "https://api.cloudinary.com/v1_1/" + cloudName
+
+    getAuthHeader := () => {
+        if !isOAuth {
+            return Json { ok: true, header: "Basic " + toBase64(apiKey + ":" + apiSecret) }
+        }
+        if getOAuthToken != null {
+            token := getOAuthToken()
+            if !replyOk(token) { return Json { ok: false, status: 0, error: replyError(token) } }
+            return Json { ok: true, header: "Bearer " + replyJson(token).asText() }
+        }
+        return Json { ok: true, header: "Bearer " + apiSecret }
+    }
+
+    reqApi := (method: string, path: string, query: Json, body: Json, formStyle: bool) => {
+        auth := getAuthHeader()
+        if !auth.flag("ok") { return auth }
+        return cloudinaryRequest(baseUrl, auth.text("header"), caCert, http, method, path, query, body, formStyle)
+    }
+
+    readPages := (requestPath: string, errorPath: string, key: string, baseQuery: Json, maxPages: number, notFoundIsEmpty: bool) => {
+        var rows: Json[] = []
+        var cursor = ""
+        var page = 0
+        var lastBody = Json {}
+        for page < maxPages {
+            var q = baseQuery
+            if cursor != "" { q = q.set("next_cursor", jsonValue(cursor)) }
+            res := reqApi("GET", requestPath, q, jsonValue(null), false)
+            if !res.flag("ok") {
+                if notFoundIsEmpty && page == 0 && res.num("status") == 404 {
+                    return Json { ok: true, items: [], lastBody: Json {} }
+                }
+                return res
+            }
+            body := res.get("body")
+            lastBody = body
+            extracted := extractCloudinaryPage(body, errorPath, key)
+            if !extracted.flag("ok") { return extracted }
+            for item in extracted.rows("items") { rows.push(item) }
+            nextCursor := extracted.text("next")
+            if nextCursor == "" {
+                return Json { ok: true, items: rows, lastBody }
+            }
+            cursor = nextCursor
+            page = page + 1
+        }
+        return Json { ok: false, error: cloudinaryTruncatedMessage(errorPath, rows.length, maxPages, 0) }
+    }
+
+    mapFolder := (folder: Json, accountId: string, parentPath: string) => {
+        timestamp := isoFromMillis(now())
+        fPath := folder.text("path")
+        fName := folder.text("name")
+        var fields = Json { name: fName, path: fPath }
+        if folder.text("external_id") != "" {
+            fields = fields.set("externalId", jsonValue(folder.text("external_id")))
+        }
+        var out = Json {
+            id: accountId + ":folder:" + fPath,
+            pluginId: "cloudinary",
+            resourceTypeId: "folder",
+            accountId,
+            displayName: fName,
+            fields,
+            resolvedOutputs: Json { path: fPath, name: fName },
+            secretStates: [],
+            externalId: fPath,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+        if parentPath != "" {
+            out = out.set("parentResourceId", jsonValue(accountId + ":folder:" + parentPath))
+        }
+        return out
+    }
+
+    mapMediaAsset := (asset: Json, accountId: string) => {
+        publicId := asset.text("public_id")
+        rType := asset.text("resource_type")
+        dType := asset.text("type")
+        rawDisplay := asset.text("display_name")
+        displayName := rawDisplay != "" ? rawDisplay : lastSegment(publicId)
+        createdAt := asset.text("created_at")
+        timestamp := createdAt != "" ? createdAt : isoFromMillis(now())
+
+        var fields = Json {
+            publicId,
+            displayName,
+            resourceType: rType,
+            format: asset.text("format"),
+            bytes: asset.num("bytes"),
+            createdAt
+        }
+        if asset.get("width").present() { fields = fields.set("width", asset.get("width")) }
+        if asset.get("height").present() { fields = fields.set("height", asset.get("height")) }
+        if dType != "" { fields = fields.set("deliveryType", jsonValue(dType)) }
+        if asset.text("asset_folder") != "" { fields = fields.set("folder", jsonValue(asset.text("asset_folder"))) }
+        tagRows := tagListFromJson(asset.get("tags"))
+        if tagRows.length > 0 { fields = fields.set("tags", jsonValue(join(tagRows, ", "))) }
+        if asset.text("access_mode") != "" { fields = fields.set("accessMode", jsonValue(asset.text("access_mode"))) }
+        if asset.text("asset_id") != "" { fields = fields.set("assetId", jsonValue(asset.text("asset_id"))) }
+
+        var out = Json {
+            id: accountId + ":media-asset:" + rType + "/" + dType + "/" + publicId,
+            pluginId: "cloudinary",
+            resourceTypeId: "media-asset",
+            accountId,
+            displayName,
+            fields,
+            resolvedOutputs: Json {
+                secureUrl: asset.text("secure_url"),
+                url: asset.text("url"),
+                publicId
+            },
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+        if asset.text("asset_id") != "" {
+            out = out.set("externalId", jsonValue(asset.text("asset_id")))
+        }
+        return out
+    }
+
+    mapTransformation := (t: Json, accountId: string) => {
+        timestamp := isoFromMillis(now())
+        tName := t.text("name")
+        var fields = Json {
+            name: tName,
+            named: t.flag("named"),
+            used: t.flag("used")
+        }
+        if t.get("allowed_for_strict").present() {
+            fields = fields.set("allowedForStrict", t.get("allowed_for_strict"))
+        }
+        return Json {
+            id: accountId + ":transformation:" + tName,
+            pluginId: "cloudinary",
+            resourceTypeId: "transformation",
+            accountId,
+            displayName: tName,
+            fields,
+            resolvedOutputs: Json { transformationName: tName },
+            secretStates: [],
+            externalId: tName,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    }
+
+    mapTrigger := (trigger: Json, accountId: string) => {
+        timestamp := isoFromMillis(now())
+        trgId := trigger.text("id")
+        uri := trigger.text("uri")
+        event := trigger.text("event_type")
+        displayName := event != "" ? event + " → " + uri : (uri != "" ? uri : trgId)
+        authScheme := trigger.text("auth_scheme") != "" ? trigger.text("auth_scheme") : "default"
+        var fields = Json {
+            uri,
+            eventType: event,
+            additive: trigger.flag("additive"),
+            authScheme
+        }
+        filterStr := stringifyJsonField(trigger.get("filter"))
+        if filterStr != "" { fields = fields.set("filter", jsonValue(filterStr)) }
+        tplStr := stringifyJsonField(trigger.get("payload_template"))
+        if tplStr != "" { fields = fields.set("payloadTemplate", jsonValue(tplStr)) }
+        if trigger.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(trigger.text("created_at"))) }
+        if trigger.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(trigger.text("updated_at"))) }
+        createdAt := trigger.text("created_at") != "" ? trigger.text("created_at") : timestamp
+        updatedAt := trigger.text("updated_at") != "" ? trigger.text("updated_at") : createdAt
+        return Json {
+            id: accountId + ":trigger:" + trgId,
+            pluginId: "cloudinary",
+            resourceTypeId: "trigger",
+            accountId,
+            displayName,
+            fields,
+            resolvedOutputs: Json { triggerId: trgId, uri },
+            secretStates: [],
+            externalId: trgId,
+            createdAt,
+            updatedAt
+        }
+    }
+
+    mapUploadMapping := (mapping: Json, accountId: string) => {
+        timestamp := isoFromMillis(now())
+        folder := mapping.text("folder")
+        template := mapping.text("template")
+        var fields = Json { folder, template }
+        if mapping.text("external_id") != "" {
+            fields = fields.set("externalId", jsonValue(mapping.text("external_id")))
+        }
+        return Json {
+            id: accountId + ":upload-mapping:" + folder,
+            pluginId: "cloudinary",
+            resourceTypeId: "upload-mapping",
+            accountId,
+            displayName: folder,
+            fields,
+            resolvedOutputs: Json { folder, template },
+            secretStates: [],
+            externalId: folder,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    }
+
+    listSubfolders := (parentPath: string) => {
+        pageRes := readPages("/folders/" + pathEncode(parentPath), "/folders/{folder}", "folders", Json { max_results: 500 }, folderPagesLimit(), true)
+        if !pageRes.flag("ok") { return pageRes }
+        return checkWholeFolderList(pageRes.rows("items"), pageRes.get("lastBody").get("total_count"), "/folders/{folder}")
+    }
+
+    listFolders := (accountId: string) => {
+        res := reqApi("GET", "/folders", Json {}, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        data := res.get("body")
+        checked := requireListPage(data, "Cloudinary", "/folders", "folders")
+        if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+        rows := checked.rows("items")
+        if data.text("next_cursor") != "" {
+            return Json { ok: false, error: cloudinaryTruncatedMessage("/folders", rows.length, 1, 0) }
+        }
+        whole := checkWholeFolderList(rows, data.get("total_count"), "/folders")
+        if !whole.flag("ok") { return whole }
+        var results: Json[] = []
+        for folder in whole.rows("items") {
+            results.push(mapFolder(folder, accountId, ""))
+            subRes := listSubfolders(folder.text("path"))
+            if !subRes.flag("ok") { return subRes }
+            for sub in subRes.rows("items") {
+                results.push(mapFolder(sub, accountId, folder.text("path")))
+            }
+        }
+        return Json { ok: true, items: results }
+    }
+
+    listMediaAssets := (accountId: string) => {
+        var assets: Json[] = []
+        for rType in ["image", "video", "raw"] {
+            path := "/resources/" + rType
+            pageRes := readPages(path, path, "resources", Json { max_results: 500, tags: true }, listPagesLimit(), true)
+            if !pageRes.flag("ok") { return pageRes }
+            for item in pageRes.rows("items") { assets.push(item) }
+        }
+        capped := withinListCap(assets, maxAssetsLimit(), "Cloudinary", "/resources")
+        if !capped.flag("ok") { return Json { ok: false, error: capped.text("error") } }
+        var mapped: Json[] = []
+        for asset in capped.rows("items") { mapped.push(mapMediaAsset(asset, accountId)) }
+        return Json { ok: true, items: mapped }
+    }
+
+    listUploadPresets := (accountId: string) => {
+        pageRes := readPages("/upload_presets", "/upload_presets", "presets", Json { max_results: 500 }, listPagesLimit(), false)
+        if !pageRes.flag("ok") { return pageRes }
+        var out: Json[] = []
+        for preset in pageRes.rows("items") {
+            pName := preset.text("name")
+            mode := preset.flag("unsigned") ? "unsigned" : "signed"
+            settings := preset.get("settings")
+            tags := join(tagListFromJson(settings.get("tags")), ", ")
+            disallow := settingBool(settings.get("disallow_public_id"))
+            var fields = Json { name: pName, mode }
+            if settings.text("folder") != "" { fields = fields.set("folder", jsonValue(settings.text("folder"))) }
+            if tags != "" { fields = fields.set("tags", jsonValue(tags)) }
+            if settings.text("allowed_formats") != "" {
+                fields = fields.set("allowedFormats", jsonValue(settings.text("allowed_formats")))
+            }
+            transVal := settings.get("transformation")
+            if transVal.present() && !(transVal.kind() == "string" && transVal.asText() == "") && !(transVal.kind() == "boolean" && !transVal.asBool()) {
+                fields = fields.set("transformation", jsonValue(formatTransformationSetting(transVal)))
+            }
+            if disallow.flag("present") {
+                fields = fields.set("disallowPublicId", disallow.get("value"))
+            }
+            if preset.text("external_id") != "" {
+                fields = fields.set("externalId", jsonValue(preset.text("external_id")))
+            }
+            timestamp := isoFromMillis(now())
+            out.push(Json {
+                id: accountId + ":upload-preset:" + pName,
+                pluginId: "cloudinary",
+                resourceTypeId: "upload-preset",
+                accountId,
+                displayName: pName,
+                fields,
+                resolvedOutputs: Json { presetName: pName, mode },
+                secretStates: [],
+                externalId: pName,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            })
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listTransformations := (accountId: string) => {
+        pageRes := readPages("/transformations", "/transformations", "transformations", Json { named: true, max_results: 500 }, listPagesLimit(), false)
+        if !pageRes.flag("ok") { return pageRes }
+        var out: Json[] = []
+        for t in pageRes.rows("items") { out.push(mapTransformation(t, accountId)) }
+        return Json { ok: true, items: out }
+    }
+
+    getTransformation := (name: string, accountId: string) => {
+        var res = reqApi("GET", "/transformations/" + pathEncode(name), Json { max_results: 500 }, jsonValue(null), false)
+        if !res.flag("ok") && res.num("status") == 404 && startsWith(name, "t_") {
+            res = reqApi("GET", "/transformations/" + pathEncode(substring(name, 2, len(name))), Json { max_results: 500 }, jsonValue(null), false)
+        }
+        if !res.flag("ok") { return res }
+        details := res.get("body")
+        var merged = details.set("name", jsonValue(name))
+        var mapped = mapTransformation(merged, accountId)
+        derived := details.get("derived")
+        if derived.kind() == "array" {
+            var f = mapped.get("fields").set("usageCount", jsonValue(derived.list().length))
+            if details.text("next_cursor") != "" {
+                f = f.set("usageCountHasMore", jsonValue(true))
+            }
+            mapped = mapped.set("fields", f)
+        }
+        return Json { ok: true, item: mapped }
+    }
+
+    listTriggers := (accountId: string) => {
+        res := reqApi("GET", "/triggers", Json {}, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), "Cloudinary", "/triggers", "triggers")
+        if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+        var out: Json[] = []
+        for trigger in checked.rows("items") { out.push(mapTrigger(trigger, accountId)) }
+        return Json { ok: true, items: out }
+    }
+
+    listUploadMappings := (accountId: string) => {
+        pageRes := readPages("/upload_mappings", "/upload_mappings", "mappings", Json { max_results: 500 }, listPagesLimit(), false)
+        if !pageRes.flag("ok") { return pageRes }
+        var out: Json[] = []
+        for m in pageRes.rows("items") { out.push(mapUploadMapping(m, accountId)) }
+        return Json { ok: true, items: out }
+    }
+
+    loadProductEnvironment := (accountId: string) => {
+        usageRes := reqApi("GET", "/usage", Json {}, jsonValue(null), false)
+        if !usageRes.flag("ok") { return usageRes }
+        configRes := reqApi("GET", "/config", Json { settings: true }, jsonValue(null), false)
+        usage := usageRes.get("body")
+        config := configRes.flag("ok") ? configRes.get("body") : Json {}
+        limits := usage.get("media_limits")
+        timestamp := isoFromMillis(now())
+
+        var fields = Json { cloudName }
+        if usage.text("plan") != "" { fields = fields.set("plan", jsonValue(usage.text("plan"))) }
+        folderMode := config.get("settings").text("folder_mode")
+        if folderMode != "" { fields = fields.set("folderMode", jsonValue(folderMode)) }
+
+        if usage.get("credits").get("usage").kind() == "number" { fields = fields.set("creditsUsed", usage.get("credits").get("usage")) }
+        if usage.get("credits").get("limit").kind() == "number" { fields = fields.set("creditsLimit", usage.get("credits").get("limit")) }
+        if usage.get("credits").get("used_percent").kind() == "number" { fields = fields.set("creditsUsedPercent", usage.get("credits").get("used_percent")) }
+        if usage.get("storage").get("usage").kind() == "number" { fields = fields.set("storageBytes", usage.get("storage").get("usage")) }
+        if usage.get("bandwidth").get("usage").kind() == "number" { fields = fields.set("bandwidthBytes", usage.get("bandwidth").get("usage")) }
+        if usage.get("transformations").get("usage").kind() == "number" { fields = fields.set("transformations", usage.get("transformations").get("usage")) }
+        if usage.get("resources").kind() == "number" { fields = fields.set("assets", usage.get("resources")) }
+        if usage.get("derived_resources").kind() == "number" { fields = fields.set("derivedAssets", usage.get("derived_resources")) }
+        if usage.get("requests").kind() == "number" { fields = fields.set("requests", usage.get("requests")) }
+        if limits.get("image_max_size_bytes").kind() == "number" { fields = fields.set("imageMaxBytes", limits.get("image_max_size_bytes")) }
+        if limits.get("video_max_size_bytes").kind() == "number" { fields = fields.set("videoMaxBytes", limits.get("video_max_size_bytes")) }
+        if limits.get("raw_max_size_bytes").kind() == "number" { fields = fields.set("rawMaxBytes", limits.get("raw_max_size_bytes")) }
+        if usage.text("last_updated") != "" { fields = fields.set("lastUpdated", jsonValue(usage.text("last_updated"))) }
+
+        createdAt := config.text("created_at") != "" ? config.text("created_at") : timestamp
+        updatedAt := usage.text("last_updated") != "" ? usage.text("last_updated") : timestamp
+        return Json {
+            ok: true,
+            item: Json {
+                id: accountId + ":product-environment:" + cloudName,
+                pluginId: "cloudinary",
+                resourceTypeId: "product-environment",
+                accountId,
+                displayName: cloudName,
+                fields,
+                resolvedOutputs: Json { cloudName },
+                secretStates: [],
+                externalId: cloudName,
+                createdAt,
+                updatedAt
+            }
+        }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "folder" { return listFolders(accountId) }
+        if typeId == "media-asset" { return listMediaAssets(accountId) }
+        if typeId == "upload-preset" { return listUploadPresets(accountId) }
+        if typeId == "transformation" { return listTransformations(accountId) }
+        if typeId == "upload-mapping" { return listUploadMappings(accountId) }
+        if typeId == "trigger" { return listTriggers(accountId) }
+        if typeId == "product-environment" {
+            envRes := loadProductEnvironment(accountId)
+            if !envRes.flag("ok") { return envRes }
+            return Json { ok: true, items: [envRes.get("item")] }
+        }
+        return Json { ok: false, error: "Cloudinary plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "media-asset" {
+            assetPath := externalIdOf(resourceId)
+            if assetPath == "" || assetPath == resourceId {
+                return Json { ok: false, error: "Cannot parse asset path" }
+            }
+            res := reqApi("GET", "/resources/" + assetPath, Json {}, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapMediaAsset(res.get("body"), accountId) }
+        }
+        if typeId == "transformation" {
+            name := externalIdOf(resourceId)
+            if name == "" || name == resourceId {
+                return Json { ok: false, error: "Cannot parse transformation name" }
+            }
+            return getTransformation(name, accountId)
+        }
+        listed := listResourcesInternal(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        for r in listed.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, item: r } }
+        }
+        return Json { ok: false, error: "Cloudinary plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    fetchUsageSeries := (timeRange: Json) => {
+        nowMs := now()
+        endMs := timeRange.get("endMs").kind() == "number" ? min(timeRange.num("endMs"), nowMs) : nowMs
+        earliest := endMs - USAGE_HISTORY_DAYS * DAY_MS
+        rawStart := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - usageMetricsWindowMs()
+        startMs := max(rawStart, earliest)
+        firstDay := floor(startMs / DAY_MS) * DAY_MS
+        lastDay := floor(endMs / DAY_MS) * DAY_MS
+        totalDays := floor((lastDay - firstDay) / DAY_MS) + 1
+        stride := max(1, ceil(totalDays / USAGE_MAX_DAYS))
+
+        var revDays: number[] = []
+        var d = lastDay
+        for d >= firstDay {
+            revDays.push(d)
+            d = d - stride * DAY_MS
+        }
+        days := reversed(revDays)
+
+        var storagePts: Json[] = []
+        var bwPts: Json[] = []
+        var transPts: Json[] = []
+        var creditPts: Json[] = []
+        var reqPts: Json[] = []
+        var assetPts: Json[] = []
+        var derivedPts: Json[] = []
+
+        for day in days {
+            dateStr := substring(isoFromMillis(day), 0, 10)
+            res := reqApi("GET", "/usage", Json { date: dateStr }, jsonValue(null), false)
+            if !res.flag("ok") { continue }
+            u := res.get("body")
+            if u.get("storage").get("usage").kind() == "number" {
+                storagePts.push(Json { timestamp: day, value: u.get("storage").num("usage") })
+            }
+            if u.get("bandwidth").get("usage").kind() == "number" {
+                bwPts.push(Json { timestamp: day, value: u.get("bandwidth").num("usage") })
+            }
+            if u.get("transformations").get("usage").kind() == "number" {
+                transPts.push(Json { timestamp: day, value: u.get("transformations").num("usage") })
+            }
+            if u.get("credits").get("usage").kind() == "number" {
+                creditPts.push(Json { timestamp: day, value: u.get("credits").num("usage") })
+            }
+            if u.get("requests").kind() == "number" {
+                reqPts.push(Json { timestamp: day, value: u.num("requests") })
+            }
+            if u.get("resources").kind() == "number" {
+                assetPts.push(Json { timestamp: day, value: u.num("resources") })
+            }
+            if u.get("derived_resources").kind() == "number" {
+                derivedPts.push(Json { timestamp: day, value: u.num("derived_resources") })
+            }
+        }
+
+        var out: Json[] = []
+        if storagePts.length > 0 { out.push(Json { label: "Storage", unit: "bytes", points: storagePts }) }
+        if bwPts.length > 0 { out.push(Json { label: "Bandwidth", unit: "bytes", points: bwPts }) }
+        if transPts.length > 0 { out.push(Json { label: "Transformations", unit: "count", points: transPts }) }
+        if creditPts.length > 0 { out.push(Json { label: "Credits used", unit: "credits", points: creditPts }) }
+        if reqPts.length > 0 { out.push(Json { label: "Requests", unit: "count", points: reqPts }) }
+        if assetPts.length > 0 { out.push(Json { label: "Assets", unit: "count", points: assetPts }) }
+        if derivedPts.length > 0 { out.push(Json { label: "Derived assets", unit: "count", points: derivedPts }) }
+        return Json { ok: true, series: out }
+    }
+
+    fetchVideoViewSeries := (resourceId: string, timeRange: Json) => {
+        assetPath := externalIdOf(resourceId)
+        parts := split(assetPath, "/")
+        rType := parts.length > 0 ? parts[0] : ""
+        publicId := parts.length > 2 ? join(slice(parts, 2, parts.length), "/") : ""
+        if rType != "video" || publicId == "" {
+            return Json { ok: true, series: [] }
+        }
+        endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        var startMs = timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - viewsMetricsWindowMs()
+        expression := "video_public_id=" + publicId + " AND view_ended_at>" + floor(startMs / 1000) + " AND view_ended_at<" + ceil(endMs / 1000)
+
+        var views: Json[] = []
+        var cursor = ""
+        var truncated = false
+        var page = 0
+        for page <= VIEWS_MAX_PAGES {
+            if page >= VIEWS_MAX_PAGES {
+                truncated = true
+                break
+            }
+            var q = Json { expression, max_results: VIEWS_PAGE_SIZE }
+            if cursor != "" { q = q.set("next_cursor", jsonValue(cursor)) }
+            res := reqApi("GET", "/video/analytics/views", q, jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            batch := body.rows("data")
+            for v in batch { views.push(v) }
+            cursor = body.text("next_cursor")
+            if cursor == "" || batch.length == 0 { break }
+            page = page + 1
+        }
+
+        if truncated && views.length > 0 {
+            lastView := views[views.length - 1]
+            rawEnd := lastView.get("view_ended_at")
+            oldest := rawEnd.kind() == "number" ? rawEnd.asNum() * 1000 : isoMillis(rawEnd.asText())
+            if finite(oldest) && oldest > startMs { startMs = oldest }
+        }
+
+        bucketMs := max(3600000, ceil((endMs - startMs) / VIEWS_BUCKETS))
+        firstBucket := floor(startMs / bucketMs) * bucketMs
+        var counts: number[] = []
+        var watch: number[] = []
+        var t = firstBucket
+        for t < endMs {
+            counts.push(0)
+            watch.push(0)
+            t = t + bucketMs
+        }
+
+        for view in views {
+            rawEnd := view.get("view_ended_at")
+            at := rawEnd.kind() == "number" ? rawEnd.asNum() * 1000 : isoMillis(rawEnd.asText())
+            if !finite(at) || at < startMs || at >= endMs { continue }
+            idx := floor((at - firstBucket) / bucketMs)
+            if idx < 0 || idx >= counts.length { continue }
+            counts[idx] = counts[idx] + 1
+            watch[idx] = watch[idx] + view.num("view_watch_time")
+        }
+
+        var countPts: Json[] = []
+        var watchPts: Json[] = []
+        var i = 0
+        for i < counts.length {
+            stamp := firstBucket + i * bucketMs
+            countPts.push(Json { timestamp: stamp, value: counts[i] })
+            watchPts.push(Json { timestamp: stamp, value: watch[i] })
+            i = i + 1
+        }
+        return Json {
+            ok: true,
+            series: [
+                Json { label: "Views", unit: "count", points: countPts },
+                Json { label: "Watch time", unit: "s", points: watchPts }
+            ]
+        }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+        if sourceTypeId == "transformation" && targetTypeId == "upload-preset" {
+            tRes := getResourceInternal(sourceTypeId, sourceResourceId, accountId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            pRes := getResourceInternal(targetTypeId, targetResourceId, accountId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            t := tRes.get("item")
+            p := pRes.get("item")
+            tName := t.get("fields").text("name") != "" ? t.get("fields").text("name") : t.text("externalId")
+            pName := p.get("fields").text("name") != "" ? p.get("fields").text("name") : p.text("externalId")
+            if tName == "" || pName == "" {
+                return ClientReply.Err("Cannot determine Cloudinary transformation or upload preset identity", 0)
+            }
+            namedRef := startsWith(tName, "t_") ? tName : "t_" + tName
+            if p.get("fields").text("transformation") == namedRef {
+                return ClientReply.Void
+            }
+            putRes := reqApi("PUT", "/upload_presets/" + pathEncode(pName), Json {}, Json { transformation: namedRef }, false)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Cloudinary plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("item")
+            f := resource.get("fields")
+            outs := resource.get("resolvedOutputs")
+            if typeId == "media-asset" {
+                if outputKey == "secureUrl" { return ClientReply.Ok(jsonValue(outs.text("secureUrl"))) }
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(outs.text("url"))) }
+                if outputKey == "publicId" { return ClientReply.Ok(jsonValue(f.text("publicId"))) }
+            }
+            if typeId == "folder" {
+                if outputKey == "path" { return ClientReply.Ok(jsonValue(f.text("path"))) }
+                if outputKey == "name" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+            }
+            if typeId == "upload-preset" {
+                if outputKey == "presetName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "mode" { return ClientReply.Ok(jsonValue(f.text("mode") != "" ? f.text("mode") : "signed")) }
+            }
+            if typeId == "transformation" {
+                if outputKey == "transformationName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+            }
+            if typeId == "trigger" || typeId == "upload-mapping" || typeId == "product-environment" {
+                if outs.get(outputKey).present() { return ClientReply.Ok(jsonValue(outs.text(outputKey))) }
+            }
+            return ClientReply.Err("Cloudinary plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "folder" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "path",
+                            label: "Folder Path",
+                            kind: "text",
+                            required: true,
+                            description: "Full path for the new folder, e.g. \"marketing/banners\""
+                        }
+                    ]
+                })
+            }
+            if typeId == "upload-preset" {
+                tRes := listTransformations("")
+                var tOpts: Json[] = []
+                if tRes.flag("ok") {
+                    for t in tRes.rows("items") {
+                        tName := t.get("fields").text("name") != "" ? t.get("fields").text("name") : t.text("displayName")
+                        ref := startsWith(tName, "t_") ? tName : "t_" + tName
+                        tOpts.push(Json { id: ref, label: tName })
+                    }
+                }
+                var fields: Json[] = [
+                    Json { key: "name", label: "Preset Name", kind: "text", required: true },
+                    Json {
+                        key: "mode",
+                        label: "Mode",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "signed", label: "Signed" },
+                            Json { id: "unsigned", label: "Unsigned" }
+                        ],
+                        defaultValue: "signed"
+                    },
+                    Json {
+                        key: "folder",
+                        label: "Target Folder",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Folder uploads made with this preset are stored in.",
+                        associationSources: [
+                            Json { pluginId: "cloudinary", resourceTypeId: "folder", outputKey: "path" }
+                        ]
+                    },
+                    Json {
+                        key: "tags",
+                        label: "Tags",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "tag",
+                        addLabel: "+ Add tag"
+                    },
+                    Json {
+                        key: "allowed_formats",
+                        label: "Allowed Formats",
+                        kind: "string-list",
+                        required: false,
+                        description: "File extensions this preset accepts. Leave empty to accept any format.",
+                        placeholder: "jpg",
+                        addLabel: "+ Add format"
+                    }
+                ]
+                if tOpts.length > 0 {
+                    var allOpts: Json[] = [Json { id: "", label: "None" }]
+                    for o in tOpts { allOpts.push(o) }
+                    fields.push(Json {
+                        key: "transformation",
+                        label: "Incoming Transformation",
+                        kind: "select",
+                        required: false,
+                        description: "Named transformation applied to every upload before it is stored.",
+                        options: allOpts,
+                        defaultValue: ""
+                    })
+                }
+                fields.push(Json {
+                    key: "disallow_public_id",
+                    label: "Disallow Public ID",
+                    kind: "select",
+                    required: false,
+                    description: "Ignore any public ID passed in the upload call. Recommended for unsigned presets.",
+                    options: [
+                        Json { id: "false", label: "No" },
+                        Json { id: "true", label: "Yes" }
+                    ],
+                    defaultValue: "false"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "trigger" {
+                var evOpts: Json[] = []
+                for ev in triggerEventTypes() {
+                    evOpts.push(Json { id: ev, label: ev == "all" ? "All events" : titleCase(ev) })
+                }
+                var schemeOpts: Json[] = []
+                for sc in triggerAuthSchemes() {
+                    lbl := sc == "eddsa_v2" ? "EdDSA (v2)" : (sc == "legacy_hmac" ? "Legacy HMAC" : "Default")
+                    schemeOpts.push(Json { id: sc, label: lbl })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "uri",
+                            label: "Notification URL",
+                            kind: "text",
+                            required: true,
+                            description: "HTTPS endpoint Cloudinary POSTs the notification to.",
+                            placeholder: "https://example.com/cloudinary-webhook"
+                        },
+                        Json {
+                            key: "event_type",
+                            label: "Event Type",
+                            kind: "select",
+                            required: true,
+                            options: evOpts,
+                            defaultValue: "upload"
+                        },
+                        Json {
+                            key: "additive",
+                            label: "Additive",
+                            kind: "select",
+                            required: false,
+                            description: "Also fire when an upload call or preset sets its own notification_url for this event.",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes" }
+                            ],
+                            defaultValue: "false"
+                        },
+                        Json {
+                            key: "auth_scheme",
+                            label: "Signature Scheme",
+                            kind: "select",
+                            required: false,
+                            description: "Which webhook signature headers are sent.",
+                            options: schemeOpts,
+                            defaultValue: "default"
+                        },
+                        Json {
+                            key: "filter",
+                            label: "Filter (JSONLogic)",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: false,
+                            description: "Only notify when this JSONLogic rule is true, e.g. {\"==\": [{\"var\": \"resource_type\"}, \"image\"]}. Supports startsWith, endsWith, contains and matches."
+                        },
+                        Json {
+                            key: "payload_template",
+                            label: "Payload Template",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: false,
+                            description: "Custom JSON body with Mustache placeholders, e.g. {\"id\": \"{{asset.public_id}}\"}. Leave empty for the default body."
+                        }
+                    ]
+                })
+            }
+            if typeId == "upload-mapping" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "folder",
+                            label: "Folder",
+                            kind: "text",
+                            required: true,
+                            description: "Name used in delivery URLs. Requesting <folder>/<path> fetches <prefix><path> and stores it.",
+                            placeholder: "remote"
+                        },
+                        Json {
+                            key: "template",
+                            label: "Remote URL Prefix",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://images.example.com/assets/"
+                        }
+                    ]
+                })
+            }
+            if typeId == "transformation" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Transformation Name",
+                            kind: "text",
+                            required: true,
+                            description: "Name for this named transformation (e.g. my_thumbnail)"
+                        },
+                        Json {
+                            key: "transformation",
+                            label: "Transformation String",
+                            kind: "text",
+                            required: true,
+                            description: "Transformation parameters (e.g. w_200,h_200,c_fill)"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("No create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "folder" {
+                folderPath := fields.text("path")
+                if folderPath == "" { return ClientReply.Err("Folder path is required", 0) }
+                res := reqApi("POST", "/folders/" + pathEncode(folderPath), Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                name := lastSegment(folderPath)
+                timestamp := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":folder:" + folderPath,
+                    pluginId: "cloudinary",
+                    resourceTypeId: "folder",
+                    accountId,
+                    displayName: name,
+                    fields: Json { name, path: folderPath },
+                    resolvedOutputs: Json { path: folderPath, name },
+                    secretStates: [],
+                    externalId: folderPath,
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            if typeId == "upload-preset" {
+                presetName := fields.text("name")
+                var body = Json {
+                    name: presetName,
+                    unsigned: fields.text("mode") == "unsigned"
+                }
+                if fields.text("folder") != "" { body = body.set("folder", jsonValue(fields.text("folder"))) }
+                if fields.text("tags") != "" { body = body.set("tags", jsonValue(fields.text("tags"))) }
+                if fields.text("allowed_formats") != "" { body = body.set("allowed_formats", jsonValue(fields.text("allowed_formats"))) }
+                if fields.text("transformation") != "" { body = body.set("transformation", jsonValue(fields.text("transformation"))) }
+                disallow := parseOptBool(fields, "disallow_public_id")
+                if disallow.flag("present") && disallow.flag("value") {
+                    body = body.set("disallow_public_id", jsonValue(true))
+                }
+                res := reqApi("POST", "/upload_presets", Json {}, body, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                mode := fields.text("mode") != "" ? fields.text("mode") : "signed"
+                timestamp := isoFromMillis(now())
+                var outFields = Json { name: presetName, mode }
+                if fields.text("folder") != "" { outFields = outFields.set("folder", jsonValue(fields.text("folder"))) }
+                if fields.text("tags") != "" { outFields = outFields.set("tags", jsonValue(fields.text("tags"))) }
+                if fields.text("allowed_formats") != "" { outFields = outFields.set("allowedFormats", jsonValue(fields.text("allowed_formats"))) }
+                if fields.text("transformation") != "" { outFields = outFields.set("transformation", jsonValue(fields.text("transformation"))) }
+                return ClientReply.Ok(Json {
+                    id: accountId + ":upload-preset:" + presetName,
+                    pluginId: "cloudinary",
+                    resourceTypeId: "upload-preset",
+                    accountId,
+                    displayName: presetName,
+                    fields: outFields,
+                    resolvedOutputs: Json { presetName, mode },
+                    secretStates: [],
+                    externalId: presetName,
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            if typeId == "transformation" {
+                name := fields.text("name")
+                transformation := fields.text("transformation")
+                res := reqApi("POST", "/transformations/" + pathEncode(name), Json {}, Json { transformation }, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                timestamp := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":transformation:" + name,
+                    pluginId: "cloudinary",
+                    resourceTypeId: "transformation",
+                    accountId,
+                    displayName: name,
+                    fields: Json { name, named: true, used: false, usageCount: 0 },
+                    resolvedOutputs: Json { transformationName: name },
+                    secretStates: [],
+                    externalId: name,
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            if typeId == "trigger" {
+                uri := trim(fields.text("uri"))
+                if uri == "" { return ClientReply.Err("Cloudinary plugin: a notification URL is required", 0) }
+                eventType := fields.text("event_type") != "" ? fields.text("event_type") : "upload"
+                var body = Json { uri, event_type: eventType }
+                additive := parseOptBool(fields, "additive")
+                if additive.flag("present") { body = body.set("additive", additive.get("value")) }
+                if fields.text("auth_scheme") != "" { body = body.set("auth_scheme", jsonValue(fields.text("auth_scheme"))) }
+                if trim(fields.text("filter")) != "" {
+                    parsed := parseJsonObject(fields.text("filter"), "filter")
+                    if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                    body = body.set("filter", parsed.get("value"))
+                }
+                if trim(fields.text("payload_template")) != "" {
+                    parsed := parseJsonObject(fields.text("payload_template"), "payload template")
+                    if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                    body = body.set("payload_template", parsed.get("value"))
+                }
+                res := reqApi("POST", "/triggers", Json {}, body, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapTrigger(res.get("body"), accountId))
+            }
+            if typeId == "upload-mapping" {
+                folder := trim(fields.text("folder"))
+                template := trim(fields.text("template"))
+                if folder == "" || template == "" {
+                    return ClientReply.Err("Cloudinary plugin: an upload mapping needs a folder and a URL prefix", 0)
+                }
+                res := reqApi("POST", "/upload_mappings", Json {}, Json { folder, template }, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var mappedInput = Json { folder, template }
+                extId := res.get("body").text("external_id")
+                if extId != "" { mappedInput = mappedInput.set("external_id", jsonValue(extId)) }
+                return ClientReply.Ok(mapUploadMapping(mappedInput, accountId))
+            }
+            return ClientReply.Err("Cloudinary plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            key := externalIdOf(resourceId)
+            if key == "" || key == resourceId {
+                return ClientReply.Err("Cloudinary plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+            }
+
+            if typeId == "folder" {
+                toFolder := trimSlashes(trim(fields.text("path")))
+                if toFolder == "" || toFolder == key {
+                    got := getResourceInternal(typeId, resourceId, accountId)
+                    if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                    return ClientReply.Ok(got.get("item"))
+                }
+                res := reqApi("PUT", "/folders/" + pathEncode(key), Json { to_folder: toFolder }, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                toObj := res.get("body").get("to")
+                newPath := toObj.text("path") != "" ? toObj.text("path") : toFolder
+                newName := toObj.text("name") != "" ? toObj.text("name") : lastSegment(newPath)
+                timestamp := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":folder:" + newPath,
+                    pluginId: "cloudinary",
+                    resourceTypeId: "folder",
+                    accountId,
+                    displayName: newName,
+                    fields: Json { name: newName, path: newPath },
+                    resolvedOutputs: Json { path: newPath, name: newName },
+                    secretStates: [],
+                    externalId: newPath,
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+
+            if typeId == "media-asset" {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("item")
+                assetId := current.text("externalId")
+                if assetId == "" { return ClientReply.Err("Cloudinary plugin: asset has no asset_id to update", 0) }
+                var body = Json {}
+                if fields.get("displayName").exists() { body = body.set("display_name", jsonValue(trim(fields.text("displayName")))) }
+                if fields.get("folder").exists() { body = body.set("asset_folder", jsonValue(trim(fields.text("folder")))) }
+                if fields.get("tags").exists() { body = body.set("tags", jsonValue(join(tagListFromJson(fields.get("tags")), ","))) }
+                if body.keys().length == 0 { return ClientReply.Ok(current) }
+                res := reqApi("PUT", "/resources/" + pathEncode(assetId), Json {}, body, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMediaAsset(res.get("body"), accountId))
+            }
+
+            if typeId == "upload-preset" {
+                var body = Json {}
+                if fields.get("mode").exists() { body = body.set("unsigned", jsonValue(fields.text("mode") == "unsigned")) }
+                if fields.get("folder").exists() { body = body.set("folder", jsonValue(trim(fields.text("folder")))) }
+                if fields.get("tags").exists() { body = body.set("tags", jsonValue(join(tagListFromJson(fields.get("tags")), ","))) }
+                if fields.get("allowedFormats").exists() { body = body.set("allowed_formats", jsonValue(stripWhitespace(fields.text("allowedFormats")))) }
+                if fields.get("transformation").exists() { body = body.set("transformation", jsonValue(trim(fields.text("transformation")))) }
+                disallow := parseOptBool(fields, "disallowPublicId")
+                if disallow.flag("present") { body = body.set("disallow_public_id", disallow.get("value")) }
+                if body.keys().length > 0 {
+                    res := reqApi("PUT", "/upload_presets/" + pathEncode(key), Json {}, body, false)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("item"))
+            }
+
+            if typeId == "transformation" {
+                var body = Json {}
+                strict := parseOptBool(fields, "allowedForStrict")
+                if strict.flag("present") { body = body.set("allowed_for_strict", strict.get("value")) }
+                if trim(fields.text("definition")) != "" { body = body.set("unsafe_update", jsonValue(trim(fields.text("definition")))) }
+                if body.keys().length > 0 {
+                    res := reqApi("PUT", "/transformations/" + pathEncode(key), Json {}, body, false)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("item"))
+            }
+
+            if typeId == "trigger" {
+                var body = Json {}
+                if trim(fields.text("uri")) != "" { body = body.set("new_uri", jsonValue(trim(fields.text("uri")))) }
+                additive := parseOptBool(fields, "additive")
+                if additive.flag("present") { body = body.set("additive", additive.get("value")) }
+                if fields.text("authScheme") != "" { body = body.set("auth_scheme", jsonValue(fields.text("authScheme"))) }
+                if fields.get("filter").exists() {
+                    rawFilter := trim(fields.text("filter"))
+                    if rawFilter != "" {
+                        parsed := parseJsonObject(rawFilter, "filter")
+                        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                        body = body.set("filter", parsed.get("value"))
+                    } else {
+                        body = body.set("filter", Json {})
+                    }
+                }
+                if trim(fields.text("payloadTemplate")) != "" {
+                    parsed := parseJsonObject(fields.text("payloadTemplate"), "payload template")
+                    if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                    body = body.set("payload_template", parsed.get("value"))
+                }
+                if body.keys().length > 0 {
+                    res := reqApi("PUT", "/triggers/" + pathEncode(key), Json {}, body, false)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("item"))
+            }
+
+            if typeId == "upload-mapping" {
+                template := trim(fields.text("template"))
+                if template != "" {
+                    res := reqApi("PUT", "/upload_mappings", Json {}, Json { folder: key, template }, false)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("item"))
+            }
+
+            return ClientReply.Err("Cloudinary plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            key := externalIdOf(resourceId)
+            if typeId == "media-asset" {
+                if key == "" || key == resourceId { return ClientReply.Err("Cannot parse asset path", 0) }
+                parts := split(key, "/")
+                if parts.length < 3 || parts[0] == "" || parts[1] == "" {
+                    return ClientReply.Err("Cannot parse asset path components", 0)
+                }
+                rType := parts[0]
+                uType := parts[1]
+                publicId := join(slice(parts, 2, parts.length), "/")
+                if publicId == "" { return ClientReply.Err("Cannot parse asset path components", 0) }
+                res := reqApi("DELETE", "/resources/" + rType + "/" + uType, Json {}, Json { public_ids: [publicId] }, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "folder" {
+                if key == "" || key == resourceId { return ClientReply.Err("Cannot parse folder path", 0) }
+                res := reqApi("DELETE", "/folders/" + pathEncode(key), Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "upload-preset" {
+                if key == "" || key == resourceId { return ClientReply.Err("Cannot parse upload preset name", 0) }
+                res := reqApi("DELETE", "/upload_presets/" + pathEncode(key), Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "transformation" {
+                if key == "" || key == resourceId { return ClientReply.Err("Cannot parse transformation name", 0) }
+                res := reqApi("DELETE", "/transformations/" + pathEncode(key), Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "trigger" {
+                if key == "" || key == resourceId { return ClientReply.Err("Cannot parse trigger id", 0) }
+                res := reqApi("DELETE", "/triggers/" + pathEncode(key), Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "upload-mapping" {
+                if key == "" || key == resourceId { return ClientReply.Err("Cannot parse upload mapping folder", 0) }
+                res := reqApi("DELETE", "/upload_mappings", Json { folder: key }, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Cloudinary plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("item").get("fields")
+
+            if resourceTypeId == "folder" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Path", value: f.text("path") },
+                    Json { label: "Name", value: f.text("name") }
+                ]))
+            }
+            if resourceTypeId == "media-asset" {
+                var stats: Json[] = [
+                    Json { label: "Type", value: f.text("resourceType") },
+                    Json { label: "Format", value: f.text("format") }
+                ]
+                if f.num("width") > 0 && f.num("height") > 0 {
+                    stats.push(Json { label: "Dimensions", value: f.text("width") + "×" + f.text("height") })
+                }
+                stats.push(Json { label: "Size", value: formatBytes(f.num("bytes")) })
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if resourceTypeId == "upload-preset" {
+                var stats: Json[] = [
+                    Json { label: "Name", value: f.text("name") },
+                    Json { label: "Mode", value: f.text("mode") != "" ? f.text("mode") : "signed" }
+                ]
+                if f.text("folder") != "" { stats.push(Json { label: "Folder", value: f.text("folder") }) }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if resourceTypeId == "transformation" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Name", value: f.text("name") },
+                    Json { label: "Named", value: f.flag("named") ? "Yes" : "No" },
+                    Json { label: "Used", value: f.flag("used") ? "Yes" : "No" }
+                ]))
+            }
+            if resourceTypeId == "trigger" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Event", value: f.text("eventType") },
+                    Json { label: "Signature", value: f.text("authScheme") != "" ? f.text("authScheme") : "default" },
+                    Json { label: "Filtered", value: f.text("filter") != "" ? "Yes" : "No" }
+                ]))
+            }
+            if resourceTypeId == "upload-mapping" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Folder", value: f.text("folder") },
+                    Json { label: "Prefix", value: f.text("template") }
+                ]))
+            }
+            if resourceTypeId == "product-environment" {
+                var stats: Json[] = []
+                if f.text("plan") != "" { stats.push(Json { label: "Plan", value: f.text("plan") }) }
+                if f.get("creditsUsed").present() {
+                    percent := f.num("creditsUsedPercent")
+                    val := f.get("creditsLimit").present()
+                        ? fixed(f.num("creditsUsed"), 2) + " / " + f.text("creditsLimit")
+                        : fixed(f.num("creditsUsed"), 2)
+                    variant := percent >= 90 ? "status-error" : (percent >= 75 ? "status-degraded" : "default")
+                    stats.push(Json { label: "Credits", value: val, variant })
+                }
+                if f.get("storageBytes").present() {
+                    stats.push(Json { label: "Storage", value: formatBytes(f.num("storageBytes")) })
+                }
+                if f.get("bandwidthBytes").present() {
+                    stats.push(Json { label: "Bandwidth", value: formatBytes(f.num("bandwidthBytes")) })
+                }
+                if f.get("assets").present() {
+                    stats.push(Json { label: "Assets", value: numberText(f.num("assets"), "en-US", "", -1, -1) })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId == "product-environment" {
+                res := fetchUsageSeries(timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "media-asset" {
+                res := fetchVideoViewSeries(resourceId, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := reqApi("GET", "/usage", Json {}, jsonValue(null), false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            usage := res.get("body")
+            headers := res.get("headers")
+            var readings: Json[] = []
+
+            credits := extractQuotaPair(usage.get("credits"))
+            if credits.flag("present") {
+                readings.push(Json {
+                    id: "credits",
+                    service: "plan",
+                    name: "Monthly credits",
+                    used: credits.num("used"),
+                    limit: credits.num("limit"),
+                    unit: "credits",
+                    adjustable: true
+                })
+            }
+            transformations := extractQuotaPair(usage.get("transformations"))
+            if transformations.flag("present") {
+                readings.push(Json {
+                    id: "transformations",
+                    service: "plan",
+                    name: "Transformations",
+                    used: transformations.num("used"),
+                    limit: transformations.num("limit"),
+                    adjustable: true
+                })
+            }
+            for key in ["storage", "bandwidth"] {
+                pair := extractQuotaPair(usage.get(key))
+                if pair.flag("present") {
+                    readings.push(Json {
+                        id: key,
+                        service: "plan",
+                        name: titleCase(key),
+                        used: pair.num("used") / GIB,
+                        limit: pair.num("limit") / GIB,
+                        unit: "GB",
+                        adjustable: true
+                    })
+                }
+            }
+            coreKeys := coreUsageKeys()
+            for key in usage.keys() {
+                if includes(coreKeys, key) { continue }
+                pair := extractQuotaPair(usage.get(key))
+                if pair.flag("present") {
+                    readings.push(Json {
+                        id: "addon/" + key,
+                        service: "add-ons",
+                        name: titleCase(key),
+                        used: pair.num("used"),
+                        limit: pair.num("limit"),
+                        adjustable: true
+                    })
+                }
+            }
+
+            hAllowed := headerNumber(headers, "x-featureratelimit-limit")
+            hRemaining := headerNumber(headers, "x-featureratelimit-remaining")
+            allowedVal := hAllowed.kind() == "number" ? hAllowed : usage.get("rate_limit_allowed")
+            remainingVal := hRemaining.kind() == "number" ? hRemaining : usage.get("rate_limit_remaining")
+            if allowedVal.kind() == "number" && remainingVal.kind() == "number" {
+                allowed := allowedVal.asNum()
+                remaining := remainingVal.asNum()
+                readings.push(Json {
+                    id: "admin-api-rate-limit",
+                    service: "admin-api",
+                    name: "Admin API requests this hour",
+                    used: allowed - remaining,
+                    limit: allowed,
+                    unit: "requests"
+                })
+            }
+
+            return ClientReply.Ok(jsonValue(normalizeQuotaUsage(readings)))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCloudinaryDetail(resource, cloudName, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderCloudinarySidebar(resource),
+        capabilities
+    }
+}

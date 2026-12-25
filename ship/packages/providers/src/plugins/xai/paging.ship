@@ -1,0 +1,73 @@
+import { dict, includes } from "std/collections"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+
+export func managementList(body: Json, key: string, path: string, alongside: string[]) Json {
+    if body.kind() == "object" && !body.get(key).exists() {
+        var allAllowed = true
+        for k in body.keys() {
+            if !includes(alongside, k) {
+                allAllowed = false
+                break
+            }
+        }
+        if allAllowed {
+            return Json { ok: true, items: [] }
+        }
+    }
+    return requireListPage(body, "xAI Management", path, key)
+}
+
+export func readTokenPages(
+    vendor: string,
+    path: string,
+    pageSize: number,
+    maxPages: number,
+    partial: bool,
+    readPage: (token: string) => Json
+) Json {
+    var out: Json[] = []
+    var token = ""
+    var page = 0
+    for page < maxPages {
+        pRes := readPage(token)
+        if !pRes.flag("ok") { return pRes }
+        rows := pRes.rows("rows")
+        for r in rows { out.push(r) }
+        next := pRes.text("next")
+        hasMoreDefined := pRes.flag("hasMoreDefined")
+        hasMore := pRes.flag("hasMore")
+        if (hasMoreDefined && !hasMore) || (!hasMoreDefined && next == "") {
+            return Json { ok: true, items: out }
+        }
+        if next != "" && next != token {
+            token = next
+            page = page + 1
+            continue
+        }
+        if !hasMoreDefined && rows.length < pageSize {
+            return Json { ok: true, items: out }
+        }
+        break
+    }
+    if partial {
+        return Json { ok: true, items: out }
+    }
+    truncErr := listTruncatedError(vendor, path, out.length, maxPages, 0)
+    return Json { ok: false, error: truncErr.errorMessage() }
+}
+
+export func dedupeByKey(rows: Json[], keyField: string) Json[] {
+    seen := dict<bool>()
+    var out: Json[] = []
+    for row in rows {
+        if row.kind() != "object" || !row.get(keyField).exists() {
+            out.push(row)
+            continue
+        }
+        k := row.text(keyField)
+        if seen.has(k) { continue }
+        seen.put(k, true)
+        out.push(row)
+    }
+    return out
+}

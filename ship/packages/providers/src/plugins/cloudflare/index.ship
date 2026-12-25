@@ -1,0 +1,117 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, HttpHostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createCloudflareClient } from "./client"
+import { parseCloudflareStatusFeed } from "./status_feed"
+import { cloudflareTerraformExport, mapCloudflareTerraformResource } from "./terraform"
+import { buildCloudflarePolicyTemplate } from "./preflight"
+import { completeCloudflareOAuth } from "./oauth"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(cloudflareTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapCloudflareTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createCloudflareClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseCloudflareStatusFeed(body),
+        policyTemplate: (capabilityIds: Json[]) => {
+            var ids: string[] = []
+            for item in capabilityIds {
+                s := item.asText()
+                if s != "" { ids.push(s) }
+            }
+            return ClientReply.Ok(buildCloudflarePolicyTemplate(ids))
+        },
+        completeOAuthConnection: (tokens: Json, http: HttpHostServices) => completeCloudflareOAuth(tokens, http),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "cloudflare")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "cloudflare manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"success\":true,\"errors\":[],\"result\":[],\"result_info\":{\"page\":1,\"total_pages\":1}}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":sample_1",
+                    pluginId: "cloudflare",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "sample_1",
+                    displayName: "Sample",
+                    name: "Sample",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(zone) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "cloudflare should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

@@ -1,0 +1,32 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { supabaseApiBase } from "./api"
+
+export func completeSupabaseOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    if accessToken == "" { return Json {} }
+    res := typedRestRequest(Json {
+        vendor: "Supabase",
+        url: supabaseApiBase() + "/v1/organizations",
+        errorPath: "/v1/organizations",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return Json {} }
+    orgs := res.get("body")
+    if orgs.kind() != "array" { return Json {} }
+    var names: string[] = []
+    for org in orgs.list() {
+        name := org.text("name")
+        if name != "" { names.push(name) }
+    }
+    if names.length == 1 {
+        return Json { accountName: "Supabase (" + names[0] + ")" }
+    }
+    return Json {}
+}

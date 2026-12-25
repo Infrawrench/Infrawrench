@@ -1,0 +1,242 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { round, finite } from "std/math"
+import { k8sFetch } from "./shared"
+import { formatDailyCost, isOverRequested } from "./cost_model"
+import { podEntry, tightestEfficiency, workloadEntry } from "./cost_surface"
+import { formatGpus } from "./gpu"
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func appendStats(dst: Json[], src: Json[]) void {
+    for item in src { dst.push(item) }
+}
+
+func gpuStats(entry: Json, currency: string) Json[] {
+    if !entry.present() || entry.kind() != "object" || !(entry.num("gpus") > 0) { return [] }
+    busy := entry.get("gpuUtilization")
+    money := formatDailyCost(entry.get("gpuDailyCost"), currency)
+    val := formatGpus(entry.num("gpus")) +
+        (isNum(busy) ? " · " + round(busy.asNum() * 100) + "% busy" : "") +
+        (money != "" ? " · " + money : "")
+    var stat = Json { label: "GPU", value: val }
+    if isNum(busy) {
+        stat = stat.set("variant", jsonValue(busy.asNum() < 0.2 ? "status-degraded" : "status-healthy"))
+    }
+    return [stat]
+}
+
+func efficiencyStat(efficiency: Json) Json[] {
+    text := tightestEfficiency(efficiency)
+    if text == "" { return [] }
+    variant := isOverRequested(efficiency, 0.2) ?
+        "status-degraded" :
+        (isOverRequested(efficiency, 0.5) ? "default" : "status-healthy")
+    return [Json { label: "Efficiency", value: text, variant }]
+}
+
+func costStat(daily: Json, currency: string) Json[] {
+    text := formatDailyCost(daily, currency)
+    return text != "" ? [Json { label: "Cost", value: text }] : []
+}
+
+export func fetchDashboardStats(resource: Json, parsed: Json, services: HostServices, costs: Json) Json[] {
+    fields := resource.get("fields")
+    hasCosts := costs.present() && costs.kind() == "object"
+    currency := hasCosts && costs.text("currency") != "" ? costs.text("currency") : "USD"
+    namespace := fields.text("namespace")
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "k8s-cluster" {
+        var clusterStats: Json[] = []
+        verRes := k8sFetch(parsed, services, "/version", Json {})
+        if verRes.flag("ok") && verRes.get("data").text("gitVersion") != "" {
+            clusterStats.push(Json { label: "Version", value: verRes.get("data").text("gitVersion") })
+        }
+        if hasCosts {
+            cluster := costs.get("cluster")
+            appendStats(clusterStats, costStat(cluster.get("dailyTotalCost"), currency))
+            idle := cluster.get("dailyIdleCost")
+            nodeCost := cluster.get("dailyNodeCost")
+            if isNum(idle) && isNum(nodeCost) && nodeCost.asNum() > 0 {
+                pct := round((idle.asNum() / nodeCost.asNum()) * 100)
+                variant := pct >= 50 ? "status-degraded" : (pct >= 25 ? "default" : "status-healthy")
+                clusterStats.push(Json {
+                    label: "Idle",
+                    value: formatDailyCost(idle, currency) + " (" + pct + "%)",
+                    variant
+                })
+            }
+            appendStats(clusterStats, efficiencyStat(cluster.get("efficiency")))
+            wasted := cluster.get("wastedDailyCost")
+            if isNum(wasted) && wasted.asNum() > 0 {
+                clusterStats.push(Json {
+                    label: "Over-requested",
+                    value: formatDailyCost(wasted, currency),
+                    variant: "status-degraded"
+                })
+            }
+            storage := cluster.get("storage")
+            lbs := cluster.get("loadBalancers")
+            if storage.num("count") > 0 {
+                unatt := storage.num("unattachedCount")
+                idleNote := unatt > 0 ? " · " + unatt + " unattached" : ""
+                var vStat = Json {
+                    label: "Volumes",
+                    value: "" + storage.num("count") + " · " + round(storage.num("gib")) + "Gi" + idleNote
+                }
+                if unatt > 0 { vStat = vStat.set("variant", jsonValue("status-degraded")) }
+                clusterStats.push(vStat)
+            }
+            if lbs.num("count") > 0 {
+                clusterStats.push(Json { label: "Load balancers", value: "" + lbs.num("count") })
+            }
+            gpu := cluster.get("gpu")
+            if gpu.num("nodeCount") > 0 {
+                busy := gpu.get("utilization")
+                clusterStats.push(Json {
+                    label: "GPUs",
+                    value: formatGpus(gpu.num("allocated")) + " of " + formatGpus(gpu.num("physical")) + " requested" +
+                        (isNum(busy) ? " · " + round(busy.asNum() * 100) + "% busy" : "")
+                })
+                if isNum(gpu.get("dailyIdleCost")) && gpu.num("idle") > 0 {
+                    clusterStats.push(Json {
+                        label: "Idle GPUs",
+                        value: formatGpus(gpu.num("idle")) + " · " + formatDailyCost(gpu.get("dailyIdleCost"), currency),
+                        variant: "status-degraded"
+                    })
+                }
+                if isNum(gpu.get("wastedDailyCost")) && gpu.num("wastedDailyCost") > 0 {
+                    clusterStats.push(Json {
+                        label: "Requested GPU idle",
+                        value: formatDailyCost(gpu.get("wastedDailyCost"), currency),
+                        variant: "status-degraded"
+                    })
+                }
+            }
+            clusterStats.push(Json { label: "Nodes", value: "" + cluster.num("nodeCount") })
+        }
+        return clusterStats
+    }
+
+    if rtId == "k8s-deployment" || rtId == "k8s-statefulset" {
+        ready := fields.num("readyReplicas")
+        desired := fields.num("replicas")
+        variant := ready == desired ? "status-healthy" : "status-degraded"
+        kind := rtId == "k8s-deployment" ? "Deployment" : "StatefulSet"
+        entry := workloadEntry(costs, namespace, kind, name)
+        var out: Json[] = [Json { label: "Replicas", value: "" + ready + "/" + desired, variant }]
+        if entry.present() {
+            appendStats(out, costStat(entry.get("dailyCost"), currency))
+            appendStats(out, efficiencyStat(entry.get("efficiency")))
+            appendStats(out, gpuStats(entry, currency))
+        }
+        out.push(Json { label: "Namespace", value: namespace })
+        return out
+    }
+
+    if rtId == "k8s-daemonset" {
+        ready := fields.num("numberReady")
+        desired := fields.num("desiredNumberScheduled")
+        variant := ready == desired ? "status-healthy" : "status-degraded"
+        entry := workloadEntry(costs, namespace, "DaemonSet", name)
+        var out: Json[] = [Json { label: "Ready", value: "" + ready + "/" + desired, variant }]
+        if entry.present() {
+            appendStats(out, costStat(entry.get("dailyCost"), currency))
+            appendStats(out, efficiencyStat(entry.get("efficiency")))
+            appendStats(out, gpuStats(entry, currency))
+        }
+        out.push(Json { label: "Namespace", value: namespace })
+        return out
+    }
+
+    if rtId == "k8s-pod" {
+        phase := fields.text("phase") != "" ? fields.text("phase") : "Unknown"
+        variant := (phase == "Running" || phase == "Succeeded") ? "status-healthy" : (phase == "Failed" ? "status-error" : "status-degraded")
+        entry := podEntry(costs, namespace, name)
+        var out: Json[] = [Json { label: "Phase", value: phase, variant }]
+        if fields.get("restartCount").present() {
+            out.push(Json { label: "Restarts", value: fields.text("restartCount") })
+        }
+        if entry.present() {
+            appendStats(out, costStat(entry.get("dailyCost"), currency))
+            appendStats(out, efficiencyStat(entry.get("efficiency")))
+            appendStats(out, gpuStats(entry, currency))
+        }
+        out.push(Json { label: "Namespace", value: namespace })
+        return out
+    }
+
+    if rtId == "k8s-service" {
+        return [
+            Json { label: "Type", value: fields.text("type") != "" ? fields.text("type") : "ClusterIP" },
+            Json { label: "Cluster IP", value: fields.text("clusterIP") },
+            Json { label: "Namespace", value: namespace }
+        ]
+    }
+
+    if rtId == "k8s-job" {
+        return [
+            Json { label: "Succeeded", value: "" + fields.num("succeeded") },
+            Json { label: "Active", value: "" + fields.num("active") },
+            Json { label: "Namespace", value: namespace }
+        ]
+    }
+
+    if rtId == "k8s-ingress" {
+        return [Json { label: "Namespace", value: namespace }]
+    }
+
+    if rtId == "k8s-namespace" {
+        entry := hasCosts ? costs.get("namespaces").get(name) : jsonValue(null)
+        var out: Json[] = [Json { label: "Name", value: name }]
+        if entry.present() && entry.kind() == "object" {
+            out.push(Json { label: "Pods", value: "" + entry.num("podCount") })
+            appendStats(out, costStat(entry.get("dailyCost"), currency))
+            appendStats(out, efficiencyStat(entry.get("efficiency")))
+            appendStats(out, gpuStats(entry, currency))
+        }
+        return out
+    }
+
+    if rtId == "k8s-cronjob" {
+        var out: Json[] = [Json { label: "Schedule", value: fields.text("schedule") }]
+        if fields.text("suspended") == "true" {
+            out.push(Json { label: "Suspended", value: "Yes", variant: "status-degraded" })
+        }
+        out.push(Json { label: "Namespace", value: namespace })
+        return out
+    }
+
+    if rtId == "k8s-certificate" {
+        ready := fields.text("ready") != "" ? fields.text("ready") : "Unknown"
+        var readyStat = Json { label: "Ready", value: ready }
+        if ready != "True" { readyStat = readyStat.set("variant", jsonValue("status-degraded")) }
+        var out: Json[] = [readyStat]
+        if fields.text("keyAlgorithm") != "" {
+            out.push(Json { label: "Key", value: fields.text("keyAlgorithm") })
+        }
+        out.push(Json { label: "Namespace", value: namespace })
+        return out
+    }
+
+    if rtId == "k8s-secret" {
+        return [
+            Json { label: "Type", value: fields.text("type") != "" ? fields.text("type") : "Opaque" },
+            Json { label: "Entries", value: "" + fields.num("dataCount") },
+            Json { label: "Namespace", value: namespace }
+        ]
+    }
+
+    if rtId == "k8s-configmap" {
+        return [
+            Json { label: "Entries", value: "" + fields.num("dataCount") },
+            Json { label: "Namespace", value: namespace }
+        ]
+    }
+
+    return []
+}

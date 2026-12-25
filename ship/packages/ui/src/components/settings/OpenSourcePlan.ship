@@ -1,0 +1,280 @@
+import { join } from "std/str"
+import { map } from "std/collections"
+import { openExternalUrl } from "std/app"
+import { testPattern } from "std/regex"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+import { countLabel, dateLabel, strings, textOr } from "../records"
+
+func shortfall(value: string, criteria: Json) string {
+    if value == "fork" { return "a fork" }
+    if value == "license" { return "no OSI-approved license detected" }
+    if value == "stars" { return "under " + countLabel(criteria.num("minStars")) + " stars" }
+    if value == "contributors" { return "under " + criteria.num("minContributors") + " contributors" }
+    if value == "inactive" { return "no push in " + criteria.num("activeWithinDays") + " days" }
+    return value
+}
+
+func repositoryDetail(row: Json, verified: bool) string {
+    var text = countLabel(row.num("stars")) + " stars"
+    if row.get("contributors").present() {
+        text = text + " · " + countLabel(row.num("contributors")) + " contributors"
+    }
+    if row.flag("contributorListTooLarge") || (verified && !row.get("contributors").present()) {
+        text = text + " · too many contributors to count"
+    }
+    return verified ? text + " · " + row.text("license") : text
+}
+
+func ProgramRepository(program: Json) {
+    row := program.get("repository")
+    name := row.text("fullName")
+    valid := testPattern("^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$","",name)
+    end := dateLabel(program.text("endsAt"),"date")
+    reason := program.text("endReason")
+    return (
+        <div class="flex flex-col mb-4 text-sm">
+            <div class="flex gap-2 items-baseline">
+                <button class="text-accent hover:underline" disabled={!valid}
+                    onClick={() => { if valid { openExternalUrl("https://github.com/" + name) } }}>{name}</button>
+                <span class="text-xs text-on-surface-muted">{repositoryDetail(row,true)}</span>
+            </div>
+            <span class="text-xs text-on-surface-muted mt-1">{"Verified " + dateLabel(program.text("verifiedAt"),"date") + " · checked " + dateLabel(program.text("checkedAt"),"date")}</span>
+            {program.text("status") == "ending" && end != "" ? (
+                <span class="text-xs text-warning mt-2">{"Ends " + end + " unless the project qualifies again: " + reason}</span>
+            ) : program.text("status") == "ended" ? (
+                <span class="text-xs text-on-surface-muted mt-2">{"Ended " + end + ": " + reason}</span>
+            ) : null}
+        </div>
+    )
+}
+
+func VerificationResult(result: Json, criteria: Json) {
+    org := result.text("githubLogin")
+    rows := result.rows("repositories")
+    if result.flag("granted") {
+        return <span class="mt-4 text-sm text-success">{org + " qualifies. This organization is now on the open source plan."}</span>
+    }
+    return (
+        <div class="flex flex-col mt-4">
+            <span class="text-sm text-on-surface-secondary mb-2">
+                {rows.length == 0 ? org + " has no public repositories that are not forks or archived." : "No repository in " + org + " qualifies yet."}
+            </span>
+            {rows.map((row) => (
+                <div class="flex flex-col border-t border-border text-sm py-2">
+                    <div class="flex items-baseline gap-2">
+                        <span class="text-on-surface-secondary">{row.text("fullName")}</span>
+                        <span class="text-xs text-on-surface-muted">{repositoryDetail(row,false)}</span>
+                    </div>
+                    {row.rows("shortfalls").length > 0 ? (
+                        <span class="text-xs text-warning mt-0.5 whitespace-normal">{join(map(strings(row.rows("shortfalls")),(s: string) => shortfall(s,criteria)),", ")}</span>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func linkedInstallation(orgs: Json[], selected: number) number {
+    for org in orgs {
+        if org.num("installationId") == selected { return selected }
+    }
+    return orgs.length > 0 ? orgs[0].num("installationId") : 0
+}
+
+export func OpenSourcePlan(page: Json, grants: string[], busy: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    data := page.get("program")
+    criteria := data.get("criteria")
+    if !criteria.present() { return <span role="alert" class="mt-8 text-sm text-danger">{textOr(data.text("error"),"Failed to load the open source plan")}</span> }
+    program := data.get("program")
+    status := program.text("status")
+    live := program.present() && status != "ended"
+    orgs := data.rows("githubOrganizations")
+    var selected = 0
+    verify := hasOrgPermission(grants,"billing:write")
+    connect := hasOrgPermission(grants,"dashboards:write")
+    checking := page.text("billingAction") == "/billing/open-source/verify"
+    install := () => { if connect && !busy { onAction("GET","/github/install-url?return=settings/billing","","") } }
+    primary := "px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
+    return (
+        <div class="flex flex-col border border-border rounded-xl p-5 mt-8">
+            <div class="flex items-center justify-between mb-1">
+                <span class="text-sm font-medium text-on-surface-secondary">Open source</span>
+                {program.present() ? (
+                    <span class={"text-xs font-medium px-2 py-1 rounded-md " + (status == "active" ? "bg-green-500/10 text-success" : status == "ending" ? "bg-yellow-500/10 text-warning" : "bg-surface-overlay text-on-surface-tertiary")}>
+                        {status == "active" ? "Active" : status == "ending" ? "Ending" : "Ended"}
+                    </span>
+                ) : null}
+            </div>
+            <span class="text-xs text-on-surface-muted mb-4 whitespace-normal">{"A public repository in your GitHub organization with an OSI-approved license, " + countLabel(criteria.num("minStars")) + "+ stars, " + criteria.num("minContributors") + "+ contributors and a push in the last " + criteria.num("activeWithinDays") + " days."}</span>
+            {program.present() ? <ProgramRepository program={program} /> : null}
+            {page.text("programIssue") != "" ? <span role="alert" class="text-sm text-danger mb-3">{page.text("programIssue")}</span> : null}
+            {!data.flag("githubAppConfigured") ? (
+                <span class="text-xs text-on-surface-muted">This server has no GitHub App to verify through.</span>
+            ) : orgs.length == 0 ? (
+                connect ? <div class="flex"><button class={primary} disabled={busy} onClick={install}>Connect a GitHub organization</button></div> : null
+            ) : verify ? (
+                <div class="flex flex-wrap items-end gap-3">
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs text-on-surface-muted">GitHub organization</span>
+                        <select id="billing-installation" ariaLabel="GitHub organization" value={"" + linkedInstallation(orgs,selected)}
+                            class="px-2 py-1.5 text-sm bg-surface-overlay border border-border rounded-lg text-on-surface"
+                            onChange={(value: string) => { selected = unsignedValue(value,0) }}>
+                            {orgs.map((org) => (
+                                <option value={"" + org.num("installationId")}>{textOr(org.text("login"),"#" + org.num("installationId"))}</option>
+                            ))}
+                        </select>
+                    </div>
+                    <button class={primary} disabled={busy || linkedInstallation(orgs,selected) <= 0} onClick={() => {
+                        installationId := linkedInstallation(orgs,selected)
+                        if verify && !busy && installationId > 0 {
+                            onAction("POST","/billing/open-source/verify",Json { installationId }.encode(),"")
+                        }
+                    }}>{checking ? "Checking…" : live ? "Check again" : "Verify"}</button>
+                    {connect ? (
+                        <button class="px-4 py-2 text-sm font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface rounded-lg"
+                            disabled={busy} onClick={install}>Connect another</button>
+                    ) : null}
+                </div>
+            ) : null}
+            {page.get("verification").present() ? <VerificationResult result={page.get("verification")} criteria={criteria} /> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, controlClick, controlChange } from "std/testing"
+    import { readJson, jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { billingActionAllowed, mergeVerification } from "./actions/Billing"
+
+    func freeStatus() Json {
+        return Json {
+            subscription: null,
+            capacity: Json { seats: 0, purchasable: false, slots: [], termMonths: 24, priceUsd: 100 }
+        }
+    }
+
+    func githubProgram() Json {
+        return Json {
+            githubAppConfigured: true,
+            githubOrganizations: [
+                Json { installationId: 42, login: "example" },
+                Json { installationId: 67, login: null }
+            ],
+            program: null,
+            criteria: Json { minStars: 100, minContributors: 5, activeWithinDays: 90 }
+        }
+    }
+
+    func basePage() Json {
+        return Json { status: freeStatus(), program: githubProgram() }
+    }
+
+    [test]
+    func organization_verification_and_connection_use_distinct_grants_and_require_listed_installation() {
+        page := basePage()
+        verifyPath := "/billing/open-source/verify"
+        connectPath := "/github/install-url?return=settings/billing"
+        verifier := ["\"billing:write\""]
+        manager := ["\"dashboards:write\""]
+
+        var emptyGrants: string[] = []
+        for grantList in [emptyGrants, manager] {
+            root := OpenSourcePlan(page, grantList, false, (method: string, path: string, body: string, msg: string) => {})
+            assert(!contains(renderHtml(root), "Verify"))
+            assertEq(billingActionAllowed(grantList, page, "POST", verifyPath, Json { installationId: 42 }), false)
+        }
+
+        empty := page.set("program", githubProgram().set("githubOrganizations", readJson("[]")))
+        emptyVerifierRoot := OpenSourcePlan(empty, verifier, false, (method: string, path: string, body: string, msg: string) => {})
+        assert(!contains(renderHtml(emptyVerifierRoot), "Connect a GitHub organization"))
+
+        var setupCalls: Json[] = []
+        setupRoot := OpenSourcePlan(empty, manager, false, (method: string, path: string, body: string, msg: string) => {
+            setupCalls.push(Json { method, path, body: body == "" ? jsonValue(null) : readJson(body) })
+        })
+        controlClick(setupRoot, "Connect a GitHub organization")
+        assertEq(setupCalls.length, 1)
+        assert(setupCalls[0].equivalent(Json { method: "GET", path: connectPath, body: null }))
+        assertEq(billingActionAllowed(manager, empty, "GET", connectPath, jsonValue(null)), true)
+        assertEq(billingActionAllowed(verifier, empty, "GET", connectPath, jsonValue(null)), false)
+
+        var selectedCalls: Json[] = []
+        selectedRoot := OpenSourcePlan(page, verifier, false, (method: string, path: string, body: string, msg: string) => {
+            selectedCalls.push(Json { method, path, body: body == "" ? jsonValue(null) : readJson(body) })
+        })
+        selectedHtml := renderHtml(selectedRoot)
+        assertContains(selectedHtml, "#67")
+        assert(!contains(selectedHtml, "Connect another"))
+        controlChange(selectedRoot, "GitHub organization", "67")
+        controlClick(selectedRoot, "Verify")
+        assertEq(selectedCalls.length, 1)
+        assert(selectedCalls[0].equivalent(Json {
+            method: "POST",
+            path: verifyPath,
+            body: Json { installationId: 67 }
+        }))
+
+        assertEq(billingActionAllowed(verifier, page, "POST", verifyPath, Json { installationId: 67 }), true)
+        assertEq(billingActionAllowed(verifier, page, "POST", verifyPath, Json { installationId: 68 }), false)
+        assertEq(billingActionAllowed(verifier, empty, "POST", verifyPath, Json { installationId: 67 }), false)
+
+        bothRoot := OpenSourcePlan(page, ["\"billing:write\"", "\"dashboards:write\""], false, (method: string, path: string, body: string, msg: string) => {})
+        assertContains(renderHtml(bothRoot), "Connect another")
+    }
+
+    [test]
+    func verification_reports_shortfalls_and_preserves_feedback_across_plan_refresh() {
+        page := basePage()
+        github := githubProgram()
+        verifier := ["\"billing:write\""]
+        response := Json {
+            granted: false,
+            githubLogin: "example",
+            repositories: [
+                Json {
+                    fullName: "example/tool",
+                    stars: 35,
+                    contributors: 2,
+                    shortfalls: ["fork", "stars", "contributors", "license", "inactive"]
+                }
+            ]
+        }
+
+        missing := mergeVerification(page, response, github, Json {})
+        feedbackHtml := renderHtml(OpenSourcePlan(missing, verifier, false, (method: string, path: string, body: string, msg: string) => {}))
+        assertContains(feedbackHtml, "No repository in example qualifies yet.")
+        assertContains(feedbackHtml, "example/tool")
+        assertContains(feedbackHtml, "a fork, under 100 stars, under 5 contributors, no OSI-approved license detected, no push in 90 days")
+        assert(missing.get("status").equivalent(freeStatus()))
+
+        awarded := freeStatus().merge(Json {
+            complimentary: true,
+            openSource: Json { githubLogin: "example", status: "ending" }
+        })
+        program := Json {
+            status: "ending",
+            repository: Json { fullName: "example/project", stars: 140, contributors: null, license: "MIT" },
+            verifiedAt: "2026-02-01T12:00:00Z",
+            checkedAt: "2026-03-01T12:00:00Z",
+            endsAt: "2027-04-01T12:00:00Z",
+            endReason: "No recent push"
+        }
+        updatedGithub := github.set("program", program)
+        refresh := mergeVerification(missing, response.set("granted", true), updatedGithub, awarded)
+        assert(refresh.get("status").equivalent(awarded))
+        earnedHtml := renderHtml(OpenSourcePlan(refresh, verifier, false, (method: string, path: string, body: string, msg: string) => {}))
+        assertContains(earnedHtml, "example qualifies. This organization is now on the open source plan.")
+        assertContains(earnedHtml, "too many contributors to count · MIT")
+        assertContains(earnedHtml, "unless the project qualifies again: No recent push")
+        assertContains(earnedHtml, "Check again")
+        assert(!contains(earnedHtml, "No repository"))
+
+        failed := mergeVerification(refresh, response, Json { error: "Disconnected" }, Json {})
+        failedHtml := renderHtml(OpenSourcePlan(failed, verifier, false, (method: string, path: string, body: string, msg: string) => {}))
+        assertContains(failedHtml, "Disconnected")
+        assert(failed.get("program").equivalent(updatedGithub))
+    }
+}

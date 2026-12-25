@@ -1,0 +1,135 @@
+import { includes } from "std/collections"
+import { openExternalUrl } from "std/app"
+import { join, toUpper } from "std/str"
+import { dateLabel, textOr, dismissedNote, externalLink } from "../records"
+import { sourceName, usageName, tone, statusName, priorityLabel } from "./labels"
+
+func Location(row: Json, open: (location: string) => void) {
+    loc := row.get("location")
+    detail := row.get("detail")
+    kind := loc.text("kind")
+    if kind == "resource" {
+        var context: string[] = []
+        for name in ["resourceTypeName","pluginName","accountName"] {
+            if detail.text(name) != "" { context.push(detail.text(name)) }
+        }
+        label := textOr(loc.text("displayName"),loc.text("resourceId"))
+        field := textOr(detail.text("fieldLabel"),loc.text("field"))
+        return (
+            <div class="flex flex-col min-w-0">
+                <button class="text-left text-sm font-medium text-on-surface hover:underline whitespace-normal" disabled={loc.text("accountId") == "" || loc.text("resourceId") == ""}
+                    onClick={() => { open(loc.encode()) }}>{label}</button>
+                {context.length > 0 ? (<span class="text-xs text-on-surface-tertiary whitespace-normal">{join(context," · ")}</span>) : null}
+                {field != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{field}</span>) : null}
+            </div>
+        )
+    }
+    if kind == "file" {
+        url := externalLink(row.text("url"))
+        return (
+            <div class="flex flex-col min-w-0">
+                <button class="text-left font-mono text-xs text-on-surface break-words hover:underline" disabled={url == ""} onClick={() => { if url != "" { openExternalUrl(url) } }}>
+                    {loc.text("path") + ":" + loc.num("line")}
+                </button>
+                {detail.flag("leakedPrivateKey") ? <span class="mt-1 text-xs text-danger">Private key committed</span> : null}
+            </div>
+        )
+    }
+    endpoint := kind == "endpoint"
+    label := endpoint ? loc.text("host") + ":" + loc.num("port") : textOr(loc.text("label"),loc.text("id"))
+    return (
+        <div class="flex flex-col min-w-0">
+            <span class="text-sm font-medium text-on-surface whitespace-normal">{label}</span>
+            <span class="text-xs text-on-surface-tertiary">{endpoint ? toUpper(loc.text("protocol")) : sourceName(loc.text("store"))}</span>
+        </div>
+    )
+}
+
+func detailLines(row: Json) string[] {
+    detail := row.get("detail")
+    var lines: string[] = []
+    value := detail.text("value")
+    if value != "" && value != row.text("label") { lines.push("Configured as " + value) }
+    if detail.text("list") != "" { lines.push("Offers " + detail.text("list")) }
+    if detail.flag("hybridOffered") { lines.push("A hybrid or post-quantum option is offered but is not preferred") }
+    if detail.text("tlsVersion") != "" { lines.push(detail.text("tlsVersion")) }
+    if detail.text("negotiatedGroup") != "" { lines.push("Negotiated " + detail.text("negotiatedGroup")) }
+    if detail.text("sshBanner") != "" { lines.push(detail.text("sshBanner")) }
+    if detail.text("note") != "" { lines.push(detail.text("note")) }
+    if detail.text("checkedAt") != "" { lines.push("Checked " + dateLabel(detail.text("checkedAt"),"instant")) }
+    return lines
+}
+
+func AssetHeader(actions: bool, file: bool) {
+    return (
+        <div class="flex text-xs text-on-surface-tertiary py-2 border-b border-border">
+            <span class="flex-1 min-w-0 px-3">{file ? "File" : "Location"}</span>
+            <span class="flex-1 min-w-0 px-3">Algorithm</span>
+            <span class="w-[116px] px-3">Usage</span>
+            <span class="w-[122px] px-3">Status</span>
+            <span class="w-[66px] px-3">Priority</span>
+            {!file ? <span class="w-[96px] px-3">Confidence</span> : null}
+            <span class="w-[140px] px-3">Source</span>
+            {actions ? (<span class="w-20" ariaLabel="Actions" />) : null}
+        </div>
+    )
+}
+
+func Algorithm(row: Json) {
+    fingerprint := row.get("detail").text("fingerprint")
+    return (
+        <div class="flex flex-col min-w-0">
+            <span class="font-mono text-xs text-on-surface whitespace-normal">{row.text("label")}</span>
+            {detailLines(row).map((line) => (<span class="text-xs text-on-surface-tertiary whitespace-normal">{line}</span>))}
+            {fingerprint != "" ? (<span class="font-mono text-[11px] text-on-surface-faint truncate">{fingerprint}</span>) : null}
+            {row.get("dismissal").present() ? (<span class="text-xs text-on-surface-faint whitespace-normal">{dismissedNote(row.get("dismissal"))}</span>) : null}
+        </div>
+    )
+}
+
+export func AssetRows(rows: Json[], file: bool, write: bool, editing: string, pending: string[], open: (location: string) => void, edit: (key: string) => void, submit: (key: string, reason: string, restore: bool) => void) {
+    return (
+        <div class="flex flex-col rounded-xl border border-border overflow-hidden shrink-0">
+            <AssetHeader actions={write} file={file} />
+            {rows.map((row) => (
+                <AssetRow row={row} file={file} open={open} write={write} editing={editing == row.text("key")} busy={includes(pending,row.text("key"))}
+                    edit={edit} submit={submit} />
+            ))}
+        </div>
+    )
+}
+
+func AssetRow(row: Json, file: bool, write: bool, editing: bool, busy: bool, open: (location: string) => void, edit: (key: string) => void, submit: (key: string, reason: string, restore: bool) => void) {
+    key := row.text("key")
+    restored := row.get("dismissal").present()
+    status := row.text("status")
+    var reason = ""
+    var active = ""
+    if !editing || active != key { reason = ""; active = key }
+    return (
+        <div class="flex flex-col border-t border-border py-2.5 text-xs text-on-surface-secondary shrink-0">
+            <div class="flex items-start">
+                <div class="flex-1 min-w-0 px-3"><Location row={row} open={open} /></div>
+                <div class="flex-1 min-w-0 px-3"><Algorithm row={row} /></div>
+                <span class="w-[116px] px-3 whitespace-normal">{usageName(row.text("usage"))}</span>
+                <div class="w-[122px] px-3"><span class={"rounded-md px-2 py-0.5 text-[11px] font-medium " + tone(status)}>{statusName(status)}</span></div>
+                <span class="w-[66px] px-3" title={priorityLabel(row.text("priority"))}>{row.text("priority")}</span>
+                {!file ? <span class="w-[96px] px-3">{usageName(row.text("confidence"))}</span> : null}
+                <div class="w-[140px] px-3"><span class="rounded-md border border-border px-2 py-0.5 text-on-surface-tertiary">{sourceName(row.text("source"))}</span></div>
+                {write ? (
+                    <button class="w-20 text-right pr-3 text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50" disabled={busy || key == ""}
+                        onClick={() => { if restored { submit(key,"",true) } else { edit(editing ? "" : key) } }}>{restored ? (busy ? "Restoring…" : "Restore") : "Dismiss"}</button>
+                ) : null}
+            </div>
+            {write && editing && !restored ? (
+                <div class="flex items-center gap-2 mt-2 px-3">
+                    <input id={"inventory-reason-" + key} class="flex-1 min-w-56 rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface" placeholder="Why is this acceptable? (optional)" ariaLabel={"Reason for dismissing " + row.text("label")}
+                        value={reason} disabled={busy} onInput={(v: string) => { reason = v }} />
+                    <button class="rounded-lg border border-border px-2 py-1 text-xs text-on-surface hover:bg-surface-overlay disabled:opacity-50" disabled={busy}
+                        onClick={() => { submit(key,reason,false) }}>{busy ? "Dismissing…" : "Confirm"}</button>
+                    <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary" onClick={() => { edit("") }}>Cancel</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}

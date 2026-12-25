@@ -1,0 +1,264 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { uuid } from "std/crypto"
+import { measureText } from "std/app"
+import { max, ceil, parseNumber } from "std/math"
+import { loadAccounts } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { itemBy, toggleChoice } from "../services/form"
+import { stateOptions, reportFor, removeState, primary } from "./model"
+import { Summary, Table, Coverage } from "./Table"
+import { Upload } from "./Upload"
+
+func stateWidth(choices: string[]) number {
+    var width = 0
+    for choice in choices { width = max(width,measureText(jsonField(choice,"label"),14,400)) }
+    return ceil(width) + 38
+}
+
+func matching(rows: string[], status: string) string[] {
+    if status == "" { return rows }
+    var visible: string[] = []
+    for row in rows {
+        if jsonField(row,"status") == status { visible.push(row) }
+    }
+    return visible
+}
+
+func Reconciliation(view: string, instance: string, filter: string, update: (status: string) => void,
+    open: (row: string) => void, modal: (ids: string) => void) {
+    var current = ""
+    var expanded = ""
+    var chosen = "[]"
+    if current != instance {
+        current = instance
+        expanded = ""
+        chosen = "[]"
+    }
+    rows := matching(jsonSubArray(view,"rows"),filter)
+    unmanaged := jsonField(view,"unmanaged")
+    count := jsonArrayItems(unmanaged).length
+    limit := parseNumber(jsonField(view,"limit"))
+    total := jsonArrayItems(chosen).length
+    warning := jsonField(view,"warning")
+    unmatched := jsonSubArray(view,"unmatched")
+    gaps := jsonSubArray(view,"gaps")
+    return (
+        <div class="flex flex-col gap-5 shrink-0">
+            <Summary summary={jsonField(view,"summary")} filter={filter} update={(status: string) => {
+                update(status == filter ? "" : status)
+            }} />
+            {warning != "" ? (<p class="text-[11px] text-on-surface-faint whitespace-normal">{warning}</p>) : null}
+            {count > 0 ? (
+                <div class="flex items-center gap-3 flex-wrap">
+                    <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary" onClick={() => { chosen = unmanaged }}>{"Select all " + count + " unmanaged"}</button>
+                    {total > 0 ? (
+                        <div class="flex items-center gap-3">
+                            <button class="text-xs text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { chosen = "[]" }}>Clear</button>
+                            <button class={primary()} disabled={total > limit} onClick={() => { modal(chosen) }}>{"Generate import blocks (" + total + ")"}</button>
+                            {total > limit ? (<span role="alert" class="text-xs text-danger">{"Choose at most " + limit + " resources at a time."}</span>) : null}
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            <Table rows={rows} chosen={chosen} expanded={expanded} open={open}
+                toggle={(id: string) => { expanded = expanded == id ? "" : id }}
+                pick={(id: string) => { chosen = toggleChoice(jsonArrayItems(chosen),id) }} />
+            {unmatched.length > 0 ? (
+                <Coverage title="In state, not in inventory" rows={unmatched} gap={false}
+                    hint="Terraform thinks these exist. Their account isn't connected, their type isn't synced yet, or the state is stale." />
+            ) : null}
+            {gaps.length > 0 ? (
+                <Coverage title="Coverage gaps" rows={gaps} gap={true}
+                    hint="No Terraform type could be derived for these, so state-only entries of these types can't be attributed. Live resources still match; only the “in state only” list above is affected." />
+            ) : null}
+        </div>
+    )
+}
+
+export func IacPanel(org: string, token: string, workspace: number, write: bool, open: (row: string) => void, modal: (ids: string) => void) {
+    var scope = ""
+    var accounts: AccountRow[] = []
+    var listKey = ""
+    var states = ""
+    var filter = ""
+    var selected = ""
+    var loading = false
+    var pending = false
+    var issue = ""
+    var upload = ""
+    // Cancel hides the form. Keep the draft only in this workspace's memory.
+    var label = ""
+    var account = ""
+    var document = ""
+    var working = false
+    var removing = false
+    var refresh = 0
+    var reportKey = ""
+    var generation = 0
+    var view = ""
+    local := org == "" || token == ""
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        accounts = []
+        selected = ""
+        states = ""
+        view = ""
+        issue = ""
+        listKey = ""
+        reportKey = ""
+        loading = false
+        pending = false
+        working = false
+        removing = false
+        filter = ""
+        upload = ""
+        label = ""
+        account = ""
+        document = ""
+        if !local {
+            spawn (() => {
+                rows := loadAccounts(org,token)
+                if context == scope { accounts = rows }
+            })()
+        }
+    }
+    if !write || local {
+        upload = ""
+        label = ""
+        account = ""
+        document = ""
+        working = false
+    }
+    key := context + "/" + refresh
+    if !local && listKey != key {
+        listKey = key
+        request := key
+        loading = true
+        issue = ""
+        view = ""
+        spawn (() => {
+            options := stateOptions(org,token)
+            if request != listKey || context != scope { return }
+            issue = jsonField(options,"error")
+            if issue == "" {
+                states = options
+                choices := jsonSubArray(options,"options")
+                if choices.length == 0 {
+                    selected = ""
+                } else if itemBy(choices,"id",selected) == "" {
+                    selected = jsonField(choices[0],"id")
+                }
+            }
+            loading = false
+        })()
+    }
+    target := key + "/" + selected
+    if !loading && !local && selected != "" && reportKey != target && issue == "" {
+        reportKey = target
+        view = ""
+        pending = true
+        generation = generation + 1
+        ticket := generation
+        request := key
+        state := selected
+        spawn (() => {
+            report := reportFor(org,token,state)
+            if ticket != generation || context != scope || state != selected || request != listKey { return }
+            pending = false
+            issue = jsonField(report,"error")
+            if issue == "" { view = report }
+        })()
+    }
+    choices := jsonSubArray(states,"options")
+    if local {
+        return (
+            <div class="flex-1 flex flex-col p-6">
+                <h1 class="text-xl font-semibold mb-1">Infrastructure as Code</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Reconciliation compares your Terraform state against resources synced by Infrawrench Cloud. Sign in to an organization to use it.</p>
+            </div>
+        )
+    }
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6 gap-5">
+            <div class="flex items-start justify-between gap-4 flex-wrap shrink-0">
+                <div class="flex flex-col max-w-[623px]">
+                    <h1 class="text-xl font-semibold text-on-surface">Infrastructure as Code</h1>
+                    <p class="text-sm text-on-surface-muted mt-[4.5px] whitespace-normal">{"Upload your Terraform state to classify every synced resource as managed, drifted or unmanaged. Turn unmanaged ones into "}<code>import</code>{" blocks from here."}</p>
+                </div>
+                {write ? (
+                    <button class={primary()} disabled={working || removing} onClick={() => {
+                        upload = upload == "" ? uuid() : ""
+                    }}>{upload == "" ? "Upload state" : "Cancel"}</button>
+                ) : null}
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex items-center gap-2 rounded-lg bg-red-900/20 border border-red-500/30 px-3 py-2 text-xs text-danger">
+                    <span class="whitespace-normal">{issue}</span>
+                    {view == "" ? (<button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>) : null}
+                </div>
+            ) : null}
+            {write && upload != "" ? (
+                <Upload org={org} token={token} instance={upload} busy={working} accounts={accounts}
+                    label={label} account={account} text={document}
+                    change={(instance: string, name: string, id: string, body: string) => {
+                        if upload != instance || context != scope { return }
+                        label = name
+                        account = id
+                        document = body
+                    }}
+                    working={(instance: string) => {
+                        if upload != instance || context != scope || working || removing { return false }
+                        working = true
+                        return true
+                    }} done={(instance: string, id: string, message: string) => {
+                        if upload != instance || context != scope { return }
+                        working = false
+                        issue = message
+                        if id != "" {
+                            selected = id
+                            upload = ""
+                            label = ""
+                            account = ""
+                            document = ""
+                            refresh = refresh + 1
+                        }
+                    }} />
+            ) : null}
+            {choices.length > 0 ? (
+                <div class="flex items-center gap-3 flex-wrap shrink-0">
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs text-on-surface-tertiary">State</span>
+                        <select id="iac-state" ariaLabel="State" disabled={working || removing || loading} value={selected}
+                            pixelWidth={stateWidth(choices)} class="max-w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface"
+                            onChange={(id: string) => { issue = ""; selected = id }}>
+                            {choices.map((option) => (<option value={jsonField(option,"id")}>{jsonField(option,"label")}</option>))}
+                        </select>
+                    </div>
+                    {view != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(view,"description")}</span>) : null}
+                    {write && selected != "" ? (
+                        <button disabled={working || removing || pending || loading} class="text-[11px] text-on-surface-faint hover:text-danger" onClick={() => {
+                            if !write || working || removing || loading || pending { return }
+                            removing = true
+                            spawn (() => {
+                                result := removeState(org,token,selected)
+                                if context != scope { return }
+                                issue = jsonField(result,"error")
+                                removing = false
+                                if issue == "" { selected = ""; view = ""; states = ""; refresh = refresh + 1 }
+                            })()
+                        }}>Delete this state</button>
+                    ) : null}
+                </div>
+            ) : null}
+            {loading || pending ? (<p class="text-xs text-on-surface-faint" role="status">Loading…</p>) :
+             choices.length == 0 && issue == "" ? (
+                <div class="flex flex-col items-center text-center px-4 py-6 border border-border bg-surface-raised rounded-xl">
+                    <p class="text-sm text-on-surface-tertiary">No state uploaded yet.</p>
+                    <p class="text-xs text-on-surface-faint mt-1 max-w-[458px] whitespace-normal">{"Run "}<code>{"terraform show -json > state.json"}</code>{" in your workspace and upload the result to see which resources Terraform manages."}</p>
+                </div>
+            ) : null}
+            {view != "" ? (<Reconciliation view={view} instance={target + "/" + generation} filter={filter} update={(name: string) => { filter = name }} open={open} modal={modal} />) : null}
+        </div>
+    )
+}

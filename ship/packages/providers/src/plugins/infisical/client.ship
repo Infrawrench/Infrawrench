@@ -1,0 +1,2616 @@
+import { jsonValue } from "std/json"
+import { trim, trimEndChars, split, join, startsWith, endsWith, lastIndexOf, substring } from "std/str"
+import { ceil, floor, max, min, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes, dict, sorted, compareText, reversed } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    decodePromptArgs,
+    requireListPage,
+    listTruncatedError,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { readInfisicalCredentials, createInfisicalApi } from "./api"
+import { renderInfisicalDetail, renderInfisicalSidebarItem } from "./render"
+
+func pluginId() string { return "infisical" }
+func vendorName() string { return "Infisical" }
+func hiddenValueMask() string { return "<hidden-by-infisical>" }
+func maxAuditPages() number { return 5 }
+func auditPageSize() number { return 1000 }
+func maxParentReads() number { return 50 }
+func maxDynamicSecretPaths() number { return 40 }
+func identitySearchPageSize() number { return 100 }
+func maxIdentitySearchPages() number { return 100 }
+func certificatePageSize() number { return 100 }
+func maxCertificatePages() number { return 500 }
+func positionTtlMs() number { return 60 * 60000 }
+func metricsDefaultRangeMs() number { return 24 * 60 * 60 * 1000 }
+func metricBuckets() number { return 48 }
+
+func builtinOrgRoles() Json[] {
+    return [
+        Json { id: "admin", label: "Admin" },
+        Json { id: "member", label: "Member" },
+        Json { id: "no-access", label: "No access" }
+    ]
+}
+
+func readEventTypes() string[] {
+    return ["get-secrets", "get-secret", "reveal-secret"]
+}
+
+func writeEventTypes() string[] {
+    return [
+        "create-secret",
+        "create-secrets",
+        "update-secret",
+        "update-secrets",
+        "delete-secret",
+        "delete-secrets",
+        "move-secrets",
+        "duplicate-secret"
+    ]
+}
+
+func decodeUri(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+func parseBoolOpt(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.exists() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return jsonValue(val.asBool()) }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true" || s == "1" || s == "yes")
+}
+
+func joinPath(parent: string, name: string) string {
+    base := parent != "" && parent != "/" ? trimEndChars(parent, "/") : ""
+    return base + "/" + name
+}
+
+func folderPath(folder: Json) string {
+    p := folder.text("path")
+    if p != "" { return p }
+    name := folder.text("name")
+    rel := folder.text("relativePath")
+    if rel == "" || rel == "/" { return joinPath("/", name) }
+    prefixed := startsWith(rel, "/") ? rel : "/" + rel
+    if endsWith(prefixed, "/" + name) { return prefixed }
+    return joinPath(prefixed, name)
+}
+
+func parentPath(path: string) string {
+    trimmed := trimEndChars(path, "/")
+    idx := lastIndexOf(trimmed, "/")
+    if idx <= 0 { return "/" }
+    return substring(trimmed, 0, idx)
+}
+
+func splitIdParts(extId: string, expected: number, what: string) Json {
+    parts := split(extId, "/")
+    if parts.length != expected {
+        return Json { "ok": false, "error": "Infisical plugin: malformed " + what + " id \"" + extId + "\"" }
+    }
+    for part in parts {
+        if part == "" {
+            return Json { "ok": false, "error": "Infisical plugin: malformed " + what + " id \"" + extId + "\"" }
+        }
+    }
+    return Json { "ok": true, parts }
+}
+
+func dynamicSecretRowPrefix(accountId: string, projectId: string, envSlug: string, path: string, hasPath: bool) string {
+    base := accountId + ":dynamic-secret:" + projectId + "/" + envSlug + "/"
+    return hasPath ? base + encodeUrlComponent(path) + "/" : base
+}
+
+func encodeLocation(projectId: string, env: string, path: string) string {
+    return projectId + "|" + env + "|" + path
+}
+
+func decodeLocation(value: string) Json {
+    parts := split(value, "|")
+    projectId := parts.length > 0 ? parts[0] : ""
+    env := parts.length > 1 ? parts[1] : ""
+    path := parts.length > 2 && parts[2] != "" ? parts[2] : "/"
+    if projectId == "" || env == "" {
+        return Json { "ok": false, "error": "Infisical plugin: choose an environment and folder" }
+    }
+    return Json { "ok": true, projectId, env, path }
+}
+
+func parseDynamicRef(extId: string) Json {
+    sp := splitIdParts(extId, 4, "dynamic secret")
+    if !sp.flag("ok") { return sp }
+    parts := sp.rows("parts")
+    return Json {
+        "ok": true,
+        projectId: parts[0].asText(),
+        env: parts[1].asText(),
+        path: decodeUri(parts[2].asText()),
+        name: parts[3].asText()
+    }
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    parentResourceId: string,
+    createdAt: string,
+    updatedAt: string
+) Json {
+    created := createdAt != "" ? createdAt : "1970-01-01T00:00:00.000Z"
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        externalId,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        createdAt: created,
+        updatedAt: updatedAt != "" ? updatedAt : created
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+func mapProject(accountId: string, p: Json) Json {
+    id := p.text("id")
+    envs := p.rows("environments")
+    var envSlugs: string[] = []
+    for e in envs {
+        s := e.text("slug")
+        if s != "" { envSlugs.push(s) }
+    }
+    pType := p.text("type")
+    secretSharing := p.get("secretSharing").kind() == "boolean" ? p.flag("secretSharing") : true
+    var fields = Json {
+        name: p.text("name"),
+        slug: p.text("slug"),
+        description: p.text("description"),
+        "type": pType != "" ? pType : "secret-manager",
+        projectId: id,
+        environments: join(envSlugs, ", "),
+        hasDeleteProtection: p.flag("hasDeleteProtection"),
+        autoCapitalization: p.flag("autoCapitalization"),
+        secretSharing,
+        createdAt: p.text("createdAt")
+    }
+    if p.get("pitVersionLimit").kind() == "number" {
+        fields = fields.set("pitVersionLimit", p.get("pitVersionLimit"))
+    }
+    return makeInstance(
+        accountId,
+        "project",
+        id,
+        p.text("name"),
+        fields,
+        Json {
+            projectId: id,
+            slug: p.text("slug"),
+            __environments__: jsonValue(envs).encode()
+        },
+        "",
+        p.text("createdAt"),
+        p.text("updatedAt")
+    )
+}
+
+func mapEnvironment(accountId: string, project: Json, env: Json) Json {
+    projectId := project.text("id")
+    envId := env.text("id")
+    envLabel := env.text("name") != "" ? env.text("name") : env.text("slug")
+    var fields = Json {
+        name: env.text("name"),
+        slug: env.text("slug"),
+        projectId,
+        projectName: project.text("name"),
+        projectSlug: project.text("slug")
+    }
+    if env.get("position").kind() == "number" {
+        fields = fields.set("position", env.get("position"))
+    }
+    return makeInstance(
+        accountId,
+        "environment",
+        projectId + "/" + envId,
+        project.text("name") + " / " + envLabel,
+        fields,
+        Json { environmentSlug: env.text("slug"), environmentId: envId },
+        accountId + ":project:" + projectId,
+        project.text("createdAt"),
+        ""
+    )
+}
+
+func mapFolder(accountId: string, projectId: string, env: Json, folder: Json) Json {
+    path := folderPath(folder)
+    envSlug := env.text("slug") != "" ? env.text("slug") : folder.get("environment").text("slug")
+    envId := env.text("id") != "" ? env.text("id") : (folder.text("envId") != "" ? folder.text("envId") : folder.get("environment").text("id"))
+    parentId := envId != "" ? accountId + ":environment:" + projectId + "/" + envId : ""
+    return makeInstance(
+        accountId,
+        "folder",
+        projectId + "/" + envSlug + "/" + folder.text("id"),
+        envSlug + ":" + path,
+        Json {
+            name: folder.text("name"),
+            path,
+            description: folder.text("description"),
+            environment: envSlug,
+            projectId,
+            lastSecretModified: folder.text("lastSecretModified"),
+            createdAt: folder.text("createdAt")
+        },
+        Json { path },
+        parentId,
+        folder.text("createdAt"),
+        folder.text("updatedAt")
+    )
+}
+
+func mapSecret(accountId: string, project: Json, secret: Json) Json {
+    projectId := secret.text("workspace") != "" ? secret.text("workspace") : project.text("id")
+    envSlug := secret.text("environment")
+    var envId = ""
+    for e in project.rows("environments") {
+        if e.text("slug") == envSlug {
+            envId = e.text("id")
+            break
+        }
+    }
+    path := secret.text("secretPath") != "" ? secret.text("secretPath") : "/"
+    key := secret.text("secretKey")
+    var tagList: string[] = []
+    for t in secret.rows("tags") {
+        tn := t.text("slug") != "" ? t.text("slug") : t.text("name")
+        if tn != "" { tagList.push(tn) }
+    }
+    version := secret.get("version").kind() == "number" ? secret.num("version") : 0
+    var fields = Json {
+        key,
+        comment: secret.text("secretComment"),
+        path,
+        environment: envSlug,
+        projectId,
+        version,
+        tags: join(tagList, ", "),
+        reminderNote: secret.text("secretReminderNote"),
+        isRotatedSecret: secret.flag("isRotatedSecret"),
+        updatedAt: secret.text("updatedAt")
+    }
+    if secret.get("secretReminderRepeatDays").kind() == "number" {
+        fields = fields.set("reminderRepeatDays", secret.get("secretReminderRepeatDays"))
+    }
+    dispSuffix := path == "/" ? envSlug : envSlug + ":" + path
+    parentId := envId != "" ? accountId + ":environment:" + projectId + "/" + envId : ""
+    return makeInstance(
+        accountId,
+        "secret",
+        secret.text("id"),
+        key + " (" + dispSuffix + ")",
+        fields,
+        Json { key },
+        parentId,
+        secret.text("createdAt"),
+        secret.text("updatedAt")
+    )
+}
+
+func mapDynamicSecret(accountId: string, project: Json, env: Json, path: string, ds: Json) Json {
+    projectId := project.text("id")
+    envSlug := env.text("slug")
+    envId := env.text("id")
+    parentId := envId != "" ? accountId + ":environment:" + projectId + "/" + envId : ""
+    return makeInstance(
+        accountId,
+        "dynamic-secret",
+        projectId + "/" + envSlug + "/" + encodeUrlComponent(path) + "/" + ds.text("name"),
+        ds.text("name"),
+        Json {
+            name: ds.text("name"),
+            "type": ds.text("type"),
+            defaultTTL: ds.text("defaultTTL"),
+            maxTTL: ds.text("maxTTL"),
+            status: ds.text("status"),
+            statusDetails: ds.text("statusDetails"),
+            path,
+            environment: envSlug,
+            projectId,
+            projectSlug: project.text("slug"),
+            createdAt: ds.text("createdAt")
+        },
+        Json {},
+        parentId,
+        ds.text("createdAt"),
+        ds.text("updatedAt")
+    )
+}
+
+func mapSync(accountId: string, syncItem: Json, options: Json[]) Json {
+    dest := syncItem.text("destination")
+    var optName = ""
+    var canImport = false
+    for opt in options {
+        if opt.text("destination") == dest {
+            optName = opt.text("name")
+            canImport = opt.flag("canImportSecrets")
+            break
+        }
+    }
+    cfg := syncItem.get("destinationConfig")
+    var summaryParts: string[] = []
+    if cfg.kind() == "object" {
+        for k in cfg.keys() {
+            v := cfg.get(k)
+            if v.kind() == "string" || v.kind() == "number" {
+                summaryParts.push(k + "=" + v.asText())
+            }
+        }
+    }
+    autoSync := syncItem.get("isAutoSyncEnabled").kind() == "boolean" ? syncItem.flag("isAutoSyncEnabled") : true
+    folderP := syncItem.get("folder").text("path")
+    projId := syncItem.text("projectId")
+    parentId := projId != "" ? accountId + ":project:" + projId : ""
+    return makeInstance(
+        accountId,
+        "secret-sync",
+        dest + "/" + syncItem.text("id"),
+        syncItem.text("name"),
+        Json {
+            name: syncItem.text("name"),
+            description: syncItem.text("description"),
+            destination: optName != "" ? optName : dest,
+            connectionName: syncItem.get("connection").text("name"),
+            environment: syncItem.get("environment").text("slug"),
+            secretPath: folderP != "" ? folderP : "/",
+            isAutoSyncEnabled: autoSync,
+            syncStatus: syncItem.text("syncStatus"),
+            lastSyncMessage: syncItem.text("lastSyncMessage"),
+            lastSyncedAt: syncItem.text("lastSyncedAt"),
+            projectId: projId,
+            destinationSummary: join(summaryParts, ", "),
+            canImport
+        },
+        Json {},
+        parentId,
+        syncItem.text("createdAt"),
+        syncItem.text("updatedAt")
+    )
+}
+
+func mapIntegration(accountId: string, projectId: string, integ: Json) Json {
+    var targetParts: string[] = []
+    if integ.text("app") != "" { targetParts.push(integ.text("app")) }
+    if integ.text("owner") != "" { targetParts.push(integ.text("owner")) }
+    if integ.text("targetEnvironment") != "" { targetParts.push(integ.text("targetEnvironment")) }
+    target := join(targetParts, " / ")
+    iName := integ.text("integration")
+    disp := target != "" ? iName + ": " + target : iName
+    secPath := integ.text("secretPath")
+    parentId := projectId != "" ? accountId + ":project:" + projectId : ""
+    return makeInstance(
+        accountId,
+        "integration",
+        integ.text("id"),
+        disp,
+        Json {
+            integration: iName,
+            app: target,
+            environment: integ.get("environment").text("slug"),
+            secretPath: secPath != "" ? secPath : "/",
+            isActive: integ.flag("isActive"),
+            isSynced: integ.flag("isSynced"),
+            syncMessage: integ.text("syncMessage"),
+            lastUsed: integ.text("lastUsed")
+        },
+        Json {},
+        parentId,
+        integ.text("createdAt"),
+        integ.text("updatedAt")
+    )
+}
+
+func mapIdentity(accountId: string, m: Json) Json {
+    ident := m.get("identity")
+    identityId := ident.text("id") != "" ? ident.text("id") : m.text("identityId")
+    role := m.get("customRole").text("slug") != "" ? m.get("customRole").text("slug") : m.text("role")
+    var methods: string[] = []
+    for am in ident.rows("authMethods") {
+        s := am.asText()
+        if s != "" { methods.push(s) }
+    }
+    var locked: string[] = []
+    for lm in ident.rows("activeLockoutAuthMethods") {
+        s := lm.asText()
+        if s != "" { locked.push(s) }
+    }
+    return makeInstance(
+        accountId,
+        "machine-identity",
+        identityId,
+        ident.text("name"),
+        Json {
+            name: ident.text("name"),
+            role,
+            identityId,
+            authMethods: join(methods, ", "),
+            lastLoginTime: m.text("lastLoginTime"),
+            lastLoginAuthMethod: m.text("lastLoginAuthMethod"),
+            hasDeleteProtection: ident.flag("hasDeleteProtection"),
+            lockedOut: join(locked, ", "),
+            createdAt: m.text("createdAt")
+        },
+        Json { identityId },
+        "",
+        m.text("createdAt"),
+        m.text("updatedAt")
+    )
+}
+
+func mapCa(accountId: string, ca: Json, projectId: string) Json {
+    disp := ca.text("friendlyName") != "" ? ca.text("friendlyName") : (ca.text("name") != "" ? ca.text("name") : ca.text("commonName"))
+    parentId := projectId != "" ? accountId + ":project:" + projectId : ""
+    return makeInstance(
+        accountId,
+        "certificate-authority",
+        ca.text("id"),
+        disp,
+        Json {
+            name: ca.text("name"),
+            friendlyName: ca.text("friendlyName"),
+            caType: ca.text("type"),
+            status: ca.text("status"),
+            commonName: ca.text("commonName"),
+            keyAlgorithm: ca.text("keyAlgorithm"),
+            serialNumber: ca.text("serialNumber"),
+            notBefore: ca.text("notBefore"),
+            notAfter: ca.text("notAfter"),
+            projectId
+        },
+        Json { caId: ca.text("id") },
+        parentId,
+        ca.text("createdAt"),
+        ca.text("updatedAt")
+    )
+}
+
+func mapCertificate(accountId: string, cert: Json, projectId: string) Json {
+    disp := cert.text("commonName") != "" ? cert.text("commonName") : (cert.text("friendlyName") != "" ? cert.text("friendlyName") : cert.text("serialNumber"))
+    parentId := projectId != "" ? accountId + ":project:" + projectId : ""
+    return makeInstance(
+        accountId,
+        "certificate",
+        cert.text("id"),
+        disp,
+        Json {
+            commonName: cert.text("commonName"),
+            friendlyName: cert.text("friendlyName"),
+            altNames: cert.text("altNames"),
+            status: cert.text("status"),
+            serialNumber: cert.text("serialNumber"),
+            notBefore: cert.text("notBefore"),
+            notAfter: cert.text("notAfter"),
+            revokedAt: cert.text("revokedAt"),
+            caId: cert.text("caId"),
+            profileId: cert.text("profileId"),
+            projectId
+        },
+        Json {},
+        parentId,
+        cert.text("createdAt"),
+        cert.text("updatedAt")
+    )
+}
+
+func selectField(key: string, label: string, options: Json[], description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+func eachItems(
+    items: Json[],
+    unreadFn: (skipped: Json[]) => Json,
+    loadFn: (item: Json) => Json,
+    maxReads: number
+) Json {
+    var nowItems: Json[] = []
+    var laterItems: Json[] = []
+    if items.length <= maxReads {
+        nowItems = items
+    } else {
+        start := now() % items.length
+        var ordered: Json[] = []
+        var i = start
+        for i < items.length {
+            ordered.push(items[i])
+            i = i + 1
+        }
+        var j = 0
+        for j < start {
+            ordered.push(items[j])
+            j = j + 1
+        }
+        var k = 0
+        for k < ordered.length {
+            if k < maxReads { nowItems.push(ordered[k]) }
+            else { laterItems.push(ordered[k]) }
+            k = k + 1
+        }
+    }
+
+    tracked := laterItems.length == 0 || reportUnreadListPart(unreadFn(laterItems))
+    reading := tracked ? nowItems : items
+
+    var out: Json[] = []
+    var refused: Json[] = []
+    var hasRefusal = false
+    var refusalRes = Json {}
+
+    for item in reading {
+        res := loadFn(item)
+        if res.flag("ok") {
+            for row in res.rows("items") { out.push(row) }
+        } else {
+            st := res.num("status")
+            if st == 403 || st == 404 {
+                if st == 403 {
+                    refused.push(item)
+                    hasRefusal = true
+                    refusalRes = res
+                }
+            } else {
+                return res
+            }
+        }
+    }
+
+    if refused.length > 0 && !reportUnreadListPart(unreadFn(refused)) {
+        if hasRefusal { return refusalRes }
+    }
+    return Json { "ok": true, items: out }
+}
+
+export func createInfisicalClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    parsed := readInfisicalCredentials(credentials)
+    if !parsed.flag("ok") {
+        return null
+    }
+    creds := parsed.get("creds")
+    siteUrl := creds.text("siteUrl")
+    api := createInfisicalApi(creds, services)
+
+    var hasProjectsCache = false
+    var projectsCacheAt = 0
+    var projectsCache: Json[] = []
+    var cachedOrgId = ""
+    var hasSyncOptionsCache = false
+    var syncOptionsCache: Json[] = []
+    positions := dict<Json>()
+
+    apiReq := (method: string, path: string, query: Json, body: Json) => {
+        return api.request(method, path, query, body)
+    }
+
+    apiGetAllOffset := (path: string, listKey: string, query: Json, pageSize: number, maxPages: number, partial: bool) => {
+        return api.getAllOffset(path, listKey, query, pageSize, maxPages, partial)
+    }
+
+    fetchProjects := () => {
+        if hasProjectsCache && now() - projectsCacheAt <= 60000 {
+            return Json { "ok": true, items: projectsCache }
+        }
+        path := "/api/v1/projects"
+        res := apiReq("GET", path, Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            hasProjectsCache = false
+            return res
+        }
+        checked := requireListPage(res.get("body"), vendorName(), path, "projects")
+        if !checked.flag("ok") {
+            hasProjectsCache = false
+            return Json { "ok": false, status: 0, "error": checked.text("error") }
+        }
+        projectsCache = checked.rows("items")
+        projectsCacheAt = now()
+        hasProjectsCache = true
+        return Json { "ok": true, items: projectsCache }
+    }
+
+    fetchSecretProjects := () => {
+        res := fetchProjects()
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") {
+            t := p.text("type")
+            if t == "" || t == "secret-manager" { out.push(p) }
+        }
+        return Json { "ok": true, items: out }
+    }
+
+    fetchCertProjects := () => {
+        res := fetchProjects()
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") {
+            if p.text("type") == "cert-manager" { out.push(p) }
+        }
+        return Json { "ok": true, items: out }
+    }
+
+    fetchProjectById := (projectId: string) => {
+        pRes := fetchProjects()
+        if pRes.flag("ok") {
+            for p in pRes.rows("items") {
+                if p.text("id") == projectId { return Json { "ok": true, project: p } }
+            }
+        }
+        res := apiReq("GET", "/api/v1/projects/" + pathEncode(projectId), Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        proj := res.get("body").get("project")
+        if proj.kind() != "object" {
+            return Json { "ok": false, status: 404, "error": "Infisical plugin: project \"" + projectId + "\" not found" }
+        }
+        return Json { "ok": true, project: proj }
+    }
+
+    fetchOrgId := () => {
+        if cachedOrgId != "" { return Json { "ok": true, orgId: cachedOrgId } }
+        res := apiReq("GET", "/api/v1/identities/details", Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        oid := res.get("body").get("identityDetails").get("organization").text("id")
+        if oid == "" {
+            return Json { "ok": false, status: 0, "error": "Infisical plugin: could not determine the organization" }
+        }
+        cachedOrgId = oid
+        return Json { "ok": true, orgId: oid }
+    }
+
+    fetchSyncOptions := () => {
+        if hasSyncOptionsCache { return syncOptionsCache }
+        res := apiReq("GET", "/api/v1/secret-syncs/options", Json {}, jsonValue(null))
+        if res.flag("ok") {
+            syncOptionsCache = res.get("body").rows("secretSyncOptions")
+            hasSyncOptionsCache = true
+            return syncOptionsCache
+        }
+        var empty: Json[] = []
+        return empty
+    }
+
+    envPairs := (projects: Json[]) => {
+        var out: Json[] = []
+        for p in projects {
+            for e in p.rows("environments") {
+                out.push(Json { project: p, env: e })
+            }
+        }
+        return out
+    }
+
+    positionKey := (envId: string) => {
+        return siteUrl + "/" + envId
+    }
+
+    readPosition := (projectId: string, envId: string) => {
+        res := apiReq("GET", "/api/v1/projects/" + pathEncode(projectId) + "/environments/" + pathEncode(envId), Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        posVal := res.get("body").get("environment").get("position")
+        if posVal.kind() == "number" {
+            positions.put(positionKey(envId), Json { at: now(), position: posVal.asNum() })
+        }
+        return Json { "ok": true }
+    }
+
+    positionedEnv := (env: Json) => {
+        if env.get("position").kind() == "number" { return env }
+        pk := positionKey(env.text("id"))
+        if positions.has(pk) {
+            known := positions.getOr(pk, Json {})
+            return env.set("position", known.get("position"))
+        }
+        return env
+    }
+
+    refreshPositions := (pairs: Json[]) => {
+        var limited = false
+        for pair in pairs {
+            if limited { break }
+            env := pair.get("env")
+            if env.get("position").kind() == "number" { continue }
+            pk := positionKey(env.text("id"))
+            if positions.has(pk) {
+                known := positions.getOr(pk, Json {})
+                if now() - known.num("at") <= positionTtlMs() { continue }
+            }
+            res := readPosition(pair.get("project").text("id"), env.text("id"))
+            if !res.flag("ok") && res.num("status") == 429 {
+                limited = true
+            }
+        }
+    }
+
+    foldersIn := (projectId: string, envSlug: string) => {
+        path := "/api/v2/folders"
+        res := apiReq("GET", path, Json { projectId, environment: envSlug, path: "/", recursive: true }, jsonValue(null))
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), vendorName(), path, "folders")
+        if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+        return Json { "ok": true, items: checked.rows("items") }
+    }
+
+    secretsIn := (projectId: string, envSlug: string, path: string, recursive: bool) => {
+        route := "/api/v4/secrets"
+        res := apiReq("GET", route, Json {
+            projectId,
+            environment: envSlug,
+            secretPath: path,
+            recursive: recursive ? "true" : "false",
+            viewSecretValue: "false",
+            expandSecretReferences: "false",
+            includeImports: "false"
+        }, jsonValue(null))
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), vendorName(), route, "secrets")
+        if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+        return Json { "ok": true, items: checked.rows("items") }
+    }
+
+    dynamicSecretsAt := (projectSlug: string, envSlug: string, path: string) => {
+        route := "/api/v1/dynamic-secrets"
+        res := apiReq("GET", route, Json { projectSlug, environmentSlug: envSlug, path }, jsonValue(null))
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), vendorName(), route, "dynamicSecrets")
+        if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+        return Json { "ok": true, items: checked.rows("items") }
+    }
+
+    syncsIn := (projectId: string) => {
+        path := "/api/v1/secret-syncs"
+        res := apiReq("GET", path, Json { projectId }, jsonValue(null))
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), vendorName(), path, "secretSyncs")
+        if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+        return Json { "ok": true, items: checked.rows("items") }
+    }
+
+    fetchIdentities := () => {
+        orgRes := fetchOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        path := "/api/v1/identities"
+        res := apiReq("GET", path, Json { orgId: orgRes.text("orgId") }, jsonValue(null))
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), vendorName(), path, "identities")
+        if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+        return Json { "ok": true, items: checked.rows("items") }
+    }
+
+    fetchIdentityLockouts := () => {
+        lockouts := dict<Json>()
+        var page = 0
+        for page < maxIdentitySearchPages() {
+            res := apiReq("POST", "/api/v1/identities/search", Json {}, Json {
+                limit: identitySearchPageSize(),
+                offset: page * identitySearchPageSize()
+            })
+            if !res.flag("ok") { break }
+            body := res.get("body")
+            rows := body.rows("identities")
+            for row in rows {
+                ident := row.get("identity")
+                idKey := ident.text("id")
+                if idKey != "" {
+                    lockouts.put(idKey, ident.get("activeLockoutAuthMethods"))
+                }
+            }
+            totalCount := body.get("totalCount").kind() == "number" ? body.num("totalCount") : -1
+            if rows.length < identitySearchPageSize() || (totalCount >= 0 && lockouts.size() >= totalCount) {
+                break
+            }
+            page = page + 1
+        }
+        return lockouts
+    }
+
+    casIn := (projectId: string) => {
+        return apiGetAllOffset("/api/v1/projects/" + pathEncode(projectId) + "/cas", "cas", Json {}, 100, 100, false)
+    }
+
+    certificatesIn := (projectId: string) => {
+        path := "/api/v1/projects/" + pathEncode(projectId) + "/certificates/search"
+        var out: Json[] = []
+        var page = 0
+        for page < maxCertificatePages() {
+            res := apiReq("POST", path, Json {}, Json {
+                offset: page * certificatePageSize(),
+                limit: certificatePageSize()
+            })
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := requireListPage(body, vendorName(), path, "certificates")
+            if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+            rows := checked.rows("items")
+            for r in rows { out.push(r) }
+            hasTotal := body.get("totalCount").kind() == "number"
+            if rows.length < certificatePageSize() || (hasTotal && out.length >= body.num("totalCount")) {
+                return Json { "ok": true, items: out }
+            }
+            page = page + 1
+        }
+        truncErr := listTruncatedError(vendorName(), path, out.length, maxCertificatePages(), 0)
+        return Json { "ok": false, status: 0, "error": truncErr.errorMessage() }
+    }
+
+    fetchSecretById := (secretId: string) => {
+        res := apiReq("GET", "/api/v4/secrets/id/" + pathEncode(secretId), Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        sec := res.get("body").get("secret")
+        if sec.kind() != "object" {
+            return Json { "ok": false, status: 404, "error": "Infisical plugin: secret \"" + secretId + "\" not found" }
+        }
+        return Json { "ok": true, secret: sec }
+    }
+
+    fetchUniversalAuth := (identityId: string) => {
+        res := apiReq("GET", "/api/v1/auth/universal-auth/identities/" + pathEncode(identityId), Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 404 || st == 400 { return Json { "ok": true, ua: null } }
+            return res
+        }
+        ua := res.get("body").get("identityUniversalAuth")
+        return Json { "ok": true, ua: ua.kind() == "object" ? ua : jsonValue(null) }
+    }
+
+    findCertificateProject := (cert: Json) => {
+        search := cert.text("serialNumber")
+        if search == "" { return "" }
+        cpRes := fetchCertProjects()
+        if !cpRes.flag("ok") { return "" }
+        for proj in cpRes.rows("items") {
+            res := apiReq("POST", "/api/v1/projects/" + pathEncode(proj.text("id")) + "/certificates/search", Json {}, Json {
+                search,
+                limit: certificatePageSize()
+            })
+            if !res.flag("ok") { continue }
+            for row in res.get("body").rows("certificates") {
+                if row.text("id") == cert.text("id") {
+                    return row.text("projectId") != "" ? row.text("projectId") : proj.text("id")
+                }
+            }
+        }
+        return ""
+    }
+
+    readCertificate := (accountId: string, id: string, knownProjectId: string) => {
+        res := apiReq("GET", "/api/v1/cert-manager/certificates/" + pathEncode(id), Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        cert := res.get("body").get("certificate")
+        if cert.kind() != "object" {
+            return Json { "ok": false, status: 404, "error": "Infisical plugin: certificate \"" + id + "\" not found" }
+        }
+        projId := cert.text("projectId") != "" ? cert.text("projectId") : (knownProjectId != "" ? knownProjectId : findCertificateProject(cert))
+        return Json { "ok": true, resource: mapCertificate(accountId, cert, projId) }
+    }
+
+    projectOfEnvironment := (integ: Json) => {
+        envId := integ.text("envId") != "" ? integ.text("envId") : integ.get("environment").text("id")
+        if envId == "" { return "" }
+        pRes := fetchProjects()
+        if !pRes.flag("ok") { return "" }
+        for proj in pRes.rows("items") {
+            for e in proj.rows("environments") {
+                if e.text("id") == envId { return proj.text("id") }
+            }
+        }
+        return ""
+    }
+
+    fetchAuditLogs := (query: Json, maxPages: number) => {
+        lim := query.get("limit").kind() == "number" ? query.num("limit") : auditPageSize()
+        var out: Json[] = []
+        var page = 0
+        for page < maxPages {
+            q := query.set("offset", jsonValue(page * lim))
+            res := apiReq("GET", "/api/v1/organization/audit-logs", q, jsonValue(null))
+            if !res.flag("ok") { return res }
+            checked := requireListPage(res.get("body"), vendorName(), "/api/v1/organization/audit-logs", "auditLogs")
+            if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+            items := checked.rows("items")
+            for item in items { out.push(item) }
+            if items.length < lim { break }
+            page = page + 1
+        }
+        return Json { "ok": true, items: out }
+    }
+
+    getResourceInner := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "project" {
+            res := apiReq("GET", "/api/v1/projects/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            proj := res.get("body").get("project")
+            if proj.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: project \"" + id + "\" not found" }
+            }
+            return Json { "ok": true, resource: mapProject(accountId, proj) }
+        }
+        if typeId == "environment" {
+            sp := splitIdParts(id, 2, "environment")
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            projectId := parts[0].asText()
+            envId := parts[1].asText()
+            pRes := fetchProjectById(projectId)
+            if !pRes.flag("ok") { return pRes }
+            proj := pRes.get("project")
+            var foundEnv = jsonValue(null)
+            for e in proj.rows("environments") {
+                if e.text("id") == envId {
+                    foundEnv = e
+                    break
+                }
+            }
+            if foundEnv.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: environment \"" + id + "\" not found" }
+            }
+            readPosition(projectId, envId)
+            return Json { "ok": true, resource: mapEnvironment(accountId, proj, positionedEnv(foundEnv)) }
+        }
+        if typeId == "folder" {
+            sp := splitIdParts(id, 3, "folder")
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            projectId := parts[0].asText()
+            envSlug := parts[1].asText()
+            folderId := parts[2].asText()
+            res := apiReq("GET", "/api/v2/folders/" + pathEncode(folderId), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            folder := res.get("body").get("folder")
+            if folder.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: folder \"" + id + "\" not found" }
+            }
+            pRes := fetchProjectById(projectId)
+            if !pRes.flag("ok") { return pRes }
+            proj := pRes.get("project")
+            var env = Json { slug: envSlug }
+            for e in proj.rows("environments") {
+                if e.text("slug") == envSlug {
+                    env = e
+                    break
+                }
+            }
+            return Json { "ok": true, resource: mapFolder(accountId, projectId, env, folder) }
+        }
+        if typeId == "secret" {
+            sRes := fetchSecretById(id)
+            if !sRes.flag("ok") { return sRes }
+            sec := sRes.get("secret")
+            pRes := fetchProjectById(sec.text("workspace"))
+            if !pRes.flag("ok") { return pRes }
+            return Json { "ok": true, resource: mapSecret(accountId, pRes.get("project"), sec) }
+        }
+        if typeId == "dynamic-secret" {
+            ref := parseDynamicRef(id)
+            if !ref.flag("ok") { return ref }
+            pRes := fetchProjectById(ref.text("projectId"))
+            if !pRes.flag("ok") { return pRes }
+            proj := pRes.get("project")
+            res := apiReq("GET", "/api/v1/dynamic-secrets/" + pathEncode(ref.text("name")), Json {
+                projectSlug: proj.text("slug"),
+                environmentSlug: ref.text("env"),
+                path: ref.text("path")
+            }, jsonValue(null))
+            if !res.flag("ok") { return res }
+            ds := res.get("body").get("dynamicSecret")
+            if ds.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: dynamic secret \"" + id + "\" not found" }
+            }
+            var env = Json { slug: ref.text("env") }
+            for e in proj.rows("environments") {
+                if e.text("slug") == ref.text("env") {
+                    env = e
+                    break
+                }
+            }
+            return Json { "ok": true, resource: mapDynamicSecret(accountId, proj, env, ref.text("path"), ds) }
+        }
+        if typeId == "secret-sync" {
+            sp := splitIdParts(id, 2, "secret sync")
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            dest := parts[0].asText()
+            syncId := parts[1].asText()
+            res := apiReq("GET", "/api/v1/secret-syncs/" + pathEncode(dest) + "/" + pathEncode(syncId), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            syncObj := res.get("body").get("secretSync")
+            if syncObj.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: secret sync \"" + id + "\" not found" }
+            }
+            return Json { "ok": true, resource: mapSync(accountId, syncObj, fetchSyncOptions()) }
+        }
+        if typeId == "integration" {
+            res := apiReq("GET", "/api/v1/integration/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            integ := res.get("body").get("integration")
+            if integ.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: integration \"" + id + "\" not found" }
+            }
+            projId := integ.text("projectId") != "" ? integ.text("projectId") : projectOfEnvironment(integ)
+            return Json { "ok": true, resource: mapIntegration(accountId, projId, integ) }
+        }
+        if typeId == "machine-identity" {
+            res := apiReq("GET", "/api/v1/identities/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            ident := res.get("body").get("identity")
+            if ident.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: machine identity \"" + id + "\" not found" }
+            }
+            return Json { "ok": true, resource: mapIdentity(accountId, ident) }
+        }
+        if typeId == "certificate-authority" {
+            res := apiReq("GET", "/api/v1/pki/ca/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            ca := res.get("body").get("ca")
+            if ca.kind() != "object" {
+                return Json { "ok": false, status: 404, "error": "Infisical plugin: certificate authority \"" + id + "\" not found" }
+            }
+            return Json { "ok": true, resource: mapCa(accountId, ca, ca.text("projectId")) }
+        }
+        if typeId == "certificate" {
+            return readCertificate(accountId, id, "")
+        }
+        return Json { "ok": false, "error": "Infisical plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    resolveOutputInner := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "secret" && outputKey == "value" {
+            sRes := fetchSecretById(id)
+            if !sRes.flag("ok") { return sRes }
+            sec := sRes.get("secret")
+            if sec.flag("secretValueHidden") || sec.text("secretValue") == hiddenValueMask() {
+                return Json { "ok": false, status: 403, "error": "Infisical plugin: the machine identity may not read this secret's value" }
+            }
+            return Json { "ok": true, value: sec.text("secretValue") }
+        }
+        if typeId == "machine-identity" && outputKey == "clientId" {
+            uaRes := fetchUniversalAuth(id)
+            if !uaRes.flag("ok") { return uaRes }
+            cid := uaRes.get("ua").text("clientId")
+            if cid == "" {
+                return Json { "ok": false, "error": "Infisical plugin: Universal Auth is not enabled on this identity" }
+            }
+            return Json { "ok": true, value: cid }
+        }
+        if typeId == "certificate-authority" && outputKey == "certificate" {
+            res := apiReq("GET", "/api/v1/pki/ca/" + pathEncode(id) + "/certificate", Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            var parts: string[] = []
+            if body.text("certificate") != "" { parts.push(body.text("certificate")) }
+            if body.text("certificateChain") != "" { parts.push(body.text("certificateChain")) }
+            return Json { "ok": true, value: join(parts, "\n") }
+        }
+        if typeId == "certificate" && outputKey == "certificate" {
+            res := apiReq("GET", "/api/v1/cert-manager/certificates/" + pathEncode(id) + "/certificate", Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            var parts: string[] = []
+            if body.text("certificate") != "" { parts.push(body.text("certificate")) }
+            if body.text("certificateChain") != "" { parts.push(body.text("certificateChain")) }
+            return Json { "ok": true, value: join(parts, "\n") }
+        }
+        rRes := getResourceInner(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return rRes }
+        outs := rRes.get("resource").get("resolvedOutputs")
+        val := outs.get(outputKey)
+        if val.exists() && val.kind() != "null" {
+            return Json { "ok": true, value: val.asText() }
+        }
+        return Json { "ok": false, "error": "Infisical plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        underProjects := (projects: Json[]) => {
+            var ids: string[] = []
+            for p in projects { ids.push(accountId + ":project:" + p.text("id")) }
+            return Json { parentResourceIds: ids }
+        }
+
+        underEnvironments := (pairs: Json[]) => {
+            var ids: string[] = []
+            for pair in pairs {
+                ids.push(accountId + ":environment:" + pair.get("project").text("id") + "/" + pair.get("env").text("id"))
+            }
+            return Json { parentResourceIds: ids }
+        }
+
+        if typeId == "project" {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapProject(accountId, p)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "environment" {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            pairs := envPairs(pRes.rows("items"))
+            refreshPositions(pairs)
+            var out: Json[] = []
+            for pair in pairs {
+                out.push(mapEnvironment(accountId, pair.get("project"), positionedEnv(pair.get("env"))))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "folder" {
+            pRes := fetchSecretProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := eachItems(
+                envPairs(pRes.rows("items")),
+                underEnvironments,
+                (pair: Json) => {
+                    pid := pair.get("project").text("id")
+                    env := pair.get("env")
+                    fRes := foldersIn(pid, env.text("slug"))
+                    if !fRes.flag("ok") { return fRes }
+                    var rows: Json[] = []
+                    for f in fRes.rows("items") { rows.push(mapFolder(accountId, pid, env, f)) }
+                    return Json { "ok": true, items: rows }
+                },
+                maxParentReads()
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+
+        if typeId == "secret" {
+            pRes := fetchSecretProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := eachItems(
+                envPairs(pRes.rows("items")),
+                underEnvironments,
+                (pair: Json) => {
+                    proj := pair.get("project")
+                    env := pair.get("env")
+                    sRes := secretsIn(proj.text("id"), env.text("slug"), "/", true)
+                    if !sRes.flag("ok") { return sRes }
+                    var rows: Json[] = []
+                    for s in sRes.rows("items") {
+                        sType := s.text("type")
+                        if sType != "" && sType != "shared" { continue }
+                        rows.push(mapSecret(accountId, proj, s))
+                    }
+                    return Json { "ok": true, items: rows }
+                },
+                maxParentReads()
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+
+        if typeId == "dynamic-secret" {
+            pRes := fetchSecretProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            locRes := eachItems(
+                envPairs(pRes.rows("items")),
+                underEnvironments,
+                (pair: Json) => {
+                    proj := pair.get("project")
+                    env := pair.get("env")
+                    fRes := foldersIn(proj.text("id"), env.text("slug"))
+                    var folders: Json[] = []
+                    if fRes.flag("ok") {
+                        folders = fRes.rows("items")
+                    } else {
+                        st := fRes.num("status")
+                        if st == 403 {
+                            pref := dynamicSecretRowPrefix(accountId, proj.text("id"), env.text("slug"), "", false)
+                            if !reportUnreadListPart(Json { idPrefixes: [pref] }) {
+                                return fRes
+                            }
+                        } else if st != 404 {
+                            return fRes
+                        }
+                    }
+                    var locs: Json[] = [Json { project: proj, env, path: "/" }]
+                    for f in folders {
+                        locs.push(Json { project: proj, env, path: folderPath(f) })
+                    }
+                    return Json { "ok": true, items: locs }
+                },
+                maxParentReads()
+            )
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+
+            dsRes := eachItems(
+                locRes.rows("items"),
+                (refused: Json[]) => {
+                    var prefixes: string[] = []
+                    for item in refused {
+                        prefixes.push(dynamicSecretRowPrefix(
+                            accountId,
+                            item.get("project").text("id"),
+                            item.get("env").text("slug"),
+                            item.text("path"),
+                            true
+                        ))
+                    }
+                    return Json { idPrefixes: prefixes }
+                },
+                (item: Json) => {
+                    proj := item.get("project")
+                    env := item.get("env")
+                    pStr := item.text("path")
+                    r := dynamicSecretsAt(proj.text("slug"), env.text("slug"), pStr)
+                    if !r.flag("ok") { return r }
+                    var rows: Json[] = []
+                    for ds in r.rows("items") {
+                        rows.push(mapDynamicSecret(accountId, proj, env, pStr, ds))
+                    }
+                    return Json { "ok": true, items: rows }
+                },
+                maxDynamicSecretPaths()
+            )
+            if !dsRes.flag("ok") { return ClientReply.Err(dsRes.text("error"), dsRes.num("status")) }
+            return ClientReply.Ok(dsRes.get("items"))
+        }
+
+        if typeId == "secret-sync" {
+            pRes := fetchSecretProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            options := fetchSyncOptions()
+            res := eachItems(
+                pRes.rows("items"),
+                underProjects,
+                (p: Json) => {
+                    sRes := syncsIn(p.text("id"))
+                    if !sRes.flag("ok") { return sRes }
+                    var rows: Json[] = []
+                    for sy in sRes.rows("items") { rows.push(mapSync(accountId, sy, options)) }
+                    return Json { "ok": true, items: rows }
+                },
+                maxParentReads()
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+
+        if typeId == "integration" {
+            pRes := fetchSecretProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := eachItems(
+                pRes.rows("items"),
+                underProjects,
+                (p: Json) => {
+                    pid := p.text("id")
+                    path := "/api/v1/projects/" + pathEncode(pid) + "/integrations"
+                    iRes := apiReq("GET", path, Json {}, jsonValue(null))
+                    if !iRes.flag("ok") { return iRes }
+                    checked := requireListPage(iRes.get("body"), vendorName(), path, "integrations")
+                    if !checked.flag("ok") { return Json { "ok": false, status: 0, "error": checked.text("error") } }
+                    var rows: Json[] = []
+                    for integ in checked.rows("items") { rows.push(mapIntegration(accountId, pid, integ)) }
+                    return Json { "ok": true, items: rows }
+                },
+                maxParentReads()
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+
+        if typeId == "machine-identity" {
+            iRes := fetchIdentities()
+            if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+            lockouts := fetchIdentityLockouts()
+            var out: Json[] = []
+            for m in iRes.rows("items") {
+                ident := m.get("identity")
+                idKey := ident.text("id")
+                var updated = m
+                if lockouts.has(idKey) {
+                    updated = m.set("identity", ident.set("activeLockoutAuthMethods", lockouts.getOr(idKey, jsonValue([]))))
+                }
+                out.push(mapIdentity(accountId, updated))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "certificate-authority" {
+            pRes := fetchCertProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := eachItems(
+                pRes.rows("items"),
+                underProjects,
+                (p: Json) => {
+                    pid := p.text("id")
+                    cRes := casIn(pid)
+                    if !cRes.flag("ok") { return cRes }
+                    var rows: Json[] = []
+                    for ca in cRes.rows("items") { rows.push(mapCa(accountId, ca, pid)) }
+                    return Json { "ok": true, items: rows }
+                },
+                maxParentReads()
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+
+        if typeId == "certificate" {
+            pRes := fetchCertProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := eachItems(
+                pRes.rows("items"),
+                underProjects,
+                (p: Json) => {
+                    pid := p.text("id")
+                    cRes := certificatesIn(pid)
+                    if !cRes.flag("ok") { return cRes }
+                    var rows: Json[] = []
+                    for c in cRes.rows("items") { rows.push(mapCertificate(accountId, c, pid)) }
+                    return Json { "ok": true, items: rows }
+                },
+                maxParentReads()
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+
+        return ClientReply.Err("Infisical plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInner(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := resolveOutputInner(typeId, resourceId, outputKey, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("value")))
+    }
+
+    verifyCredentialsFn := () => {
+        var checks: Json[] = []
+        var organization = ""
+
+        recordProbe := (capId: string, res: Json, permLabel: string) => {
+            if res.flag("ok") {
+                checks.push(Json { capabilityId: capId, status: "ok" })
+                return
+            }
+            st := res.num("status")
+            msg := res.text("error")
+            if st == 401 || st == 403 {
+                var chk = Json {
+                    capabilityId: capId,
+                    status: "missing",
+                    missingPermissions: [Json { id: permLabel, label: permLabel }]
+                }
+                if msg != "" { chk = chk.set("message", jsonValue(msg)) }
+                checks.push(chk)
+            } else {
+                var chk = Json { capabilityId: capId, status: "unknown" }
+                if msg != "" { chk = chk.set("message", jsonValue(msg)) }
+                checks.push(chk)
+            }
+        }
+
+        loginRes := apiReq("GET", "/api/v1/identities/details", Json {}, jsonValue(null))
+        if loginRes.flag("ok") {
+            organization = loginRes.get("body").get("identityDetails").get("organization").text("name")
+        }
+        recordProbe("login", loginRes, "Universal Auth client ID and secret")
+        recordProbe("projects", fetchProjects(), "Project membership for the identity")
+        recordProbe("identities", fetchIdentities(), "Organization role with Identity read access")
+        recordProbe(
+            "audit-logs",
+            apiReq("GET", "/api/v1/organization/audit-logs", Json { limit: 1 }, jsonValue(null)),
+            "Organization role with Audit Logs read access"
+        )
+
+        var result = Json { checks }
+        if organization != "" { result = result.set("identity", jsonValue(organization)) }
+        return ClientReply.Ok(result)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        if resourceTypeId != "project" { return ClientReply.Ok(jsonValue([])) }
+        tr := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        nowMs := now()
+        endMs := tr.get("endMs").kind() == "number" ? tr.num("endMs") : nowMs
+        startMs := tr.get("startMs").kind() == "number" ? tr.num("startMs") : endMs - metricsDefaultRangeMs()
+
+        logRes := fetchAuditLogs(Json {
+            projectId: externalIdOf(resourceId),
+            startDate: isoFromMillis(startMs),
+            endDate: isoFromMillis(endMs),
+            limit: auditPageSize()
+        }, maxAuditPages())
+        if !logRes.flag("ok") { return ClientReply.Err(logRes.text("error"), logRes.num("status")) }
+        logs := logRes.rows("items")
+
+        bucketMs := max(60000, ceil((endMs - startMs) / metricBuckets() / 60000) * 60000)
+        var buckets: number[] = []
+        var at = startMs
+        for at < endMs {
+            buckets.push(at)
+            at = at + bucketMs
+        }
+
+        seriesDefs := [
+            Json { key: "reads", label: "Secret reads" },
+            Json { key: "writes", label: "Secret changes" },
+            Json { key: "logins_ok", label: "Identity logins" },
+            Json { key: "logins_fail", label: "Failed identity logins" }
+        ]
+
+        var out: Json[] = []
+        for sDef in seriesDefs {
+            sKey := sDef.text("key")
+            counts := dict<number>()
+            for b in buckets { counts.put("" + b, 0) }
+            for logItem in logs {
+                evMs := isoMillis(logItem.text("createdAt"))
+                if !finite(evMs) { continue }
+                evType := logItem.get("event").text("type")
+                matched := (sKey == "reads" && includes(readEventTypes(), evType)) ||
+                    (sKey == "writes" && includes(writeEventTypes(), evType)) ||
+                    (sKey == "logins_ok" && startsWith(evType, "login-identity-") && !endsWith(evType, "-failed")) ||
+                    (sKey == "logins_fail" && startsWith(evType, "login-identity-") && endsWith(evType, "-failed"))
+                if !matched { continue }
+                bKey := "" + (startMs + floor((evMs - startMs) / bucketMs) * bucketMs)
+                if counts.has(bKey) {
+                    counts.put(bKey, counts.getOr(bKey, 0) + 1)
+                }
+            }
+            var pts: Json[] = []
+            for b in buckets {
+                pts.push(Json { timestamp: b, value: counts.getOr("" + b, 0) })
+            }
+            out.push(Json {
+                label: sDef.text("label"),
+                unit: "count",
+                points: pts
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        id := externalIdOf(resourceId)
+
+        if resourceTypeId == "project" {
+            pRes := fetchProjectById(id)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            proj := pRes.get("project")
+            pType := proj.text("type")
+            if pType != "" && pType != "secret-manager" {
+                return ClientReply.Ok(jsonValue([Json { label: "Product", value: pType }]))
+            }
+            sRes := syncsIn(id)
+            syncs := sRes.flag("ok") ? sRes.rows("items") : []
+            var failing = 0
+            for sy in syncs {
+                if sy.text("syncStatus") == "failed" { failing = failing + 1 }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Environments", value: "" + proj.rows("environments").length },
+                Json { label: "Secret Syncs", value: "" + syncs.length },
+                Json { label: "Failing Syncs", value: "" + failing }
+            ]))
+        }
+
+        if resourceTypeId == "environment" {
+            sp := splitIdParts(id, 2, "environment")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            projectId := parts[0].asText()
+            envId := parts[1].asText()
+            pRes := fetchProjectById(projectId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            var envSlug = ""
+            for e in pRes.get("project").rows("environments") {
+                if e.text("id") == envId {
+                    envSlug = e.text("slug")
+                    break
+                }
+            }
+            if envSlug == "" { return ClientReply.Ok(jsonValue([])) }
+            sRes := secretsIn(projectId, envSlug, "/", true)
+            fRes := foldersIn(projectId, envSlug)
+            sCount := sRes.flag("ok") ? sRes.rows("items").length : 0
+            fCount := fRes.flag("ok") ? fRes.rows("items").length : 0
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Secrets", value: "" + sCount },
+                Json { label: "Folders", value: "" + fCount }
+            ]))
+        }
+
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        id := externalIdOf(resourceId)
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+        limit := min(max(rawTail, 1), 1000)
+
+        var query = Json { limit }
+        if typeId == "project" {
+            query = query.set("projectId", jsonValue(id))
+        } else if typeId == "environment" {
+            sp := splitIdParts(id, 2, "environment")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            projectId := parts[0].asText()
+            envId := parts[1].asText()
+            pRes := fetchProjectById(projectId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            query = query.set("projectId", jsonValue(projectId))
+            for e in pRes.get("project").rows("environments") {
+                if e.text("id") == envId && e.text("slug") != "" {
+                    query = query.set("environment", jsonValue(e.text("slug")))
+                    break
+                }
+            }
+        } else if typeId == "machine-identity" {
+            query = query.set("actor", jsonValue(id)).set("actorType", jsonValue("identity"))
+        } else if typeId == "secret" {
+            sRes := fetchSecretById(id)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            sec := sRes.get("secret")
+            secPath := sec.text("secretPath") != "" ? sec.text("secretPath") : "/"
+            query = query.set("projectId", jsonValue(sec.text("workspace")))
+            query = query.set("environment", jsonValue(sec.text("environment")))
+            query = query.set("secretPath", jsonValue(secPath))
+            query = query.set("secretKey", jsonValue(sec.text("secretKey")))
+        } else {
+            return ClientReply.Err("Infisical plugin: audit logs are available for projects, environments, secrets and identities", 0)
+        }
+
+        lRes := fetchAuditLogs(query, 1)
+        if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+
+        ordered := reversed(lRes.rows("items"))
+        var text = ""
+        for logItem in ordered {
+            ev := logItem.get("event")
+            meta := ev.get("metadata")
+            var subject = meta.text("secretKey")
+            if subject == "" { subject = meta.text("secretPath") }
+            if subject == "" { subject = meta.text("name") }
+            if subject == "" { subject = meta.text("environment") }
+            actorObj := logItem.get("actor")
+            actorMeta := actorObj.get("metadata")
+            var actor = actorMeta.text("email")
+            if actor == "" { actor = actorMeta.text("name") }
+            if actor == "" { actor = actorMeta.text("identityId") }
+
+            var parts: string[] = []
+            if logItem.text("createdAt") != "" { parts.push(logItem.text("createdAt")) }
+            if ev.text("type") != "" { parts.push(ev.text("type")) }
+            if subject != "" { parts.push(subject) }
+            if actor != "" { parts.push("by " + actorObj.text("type") + ":" + actor) }
+            if logItem.text("ipAddress") != "" { parts.push("from " + logItem.text("ipAddress")) }
+            text = text + join(parts, " ") + "\n"
+        }
+
+        return ClientReply.Ok(Json {
+            text,
+            containers: ["audit"],
+            activeContainer: "audit"
+        })
+    }
+
+    locationOptions := (parentResourceId: string) => {
+        pRes := fetchSecretProjects()
+        if !pRes.flag("ok") { return pRes }
+        var pairs = envPairs(pRes.rows("items"))
+        if parentResourceId != "" {
+            pParts := split(parentResourceId, ":")
+            parentType := pParts.length > 1 ? pParts[1] : ""
+            parentId := externalIdOf(parentResourceId)
+            var filtered: Json[] = []
+            if parentType == "environment" {
+                eParts := split(parentId, "/")
+                pid := eParts.length > 0 ? eParts[0] : ""
+                eid := eParts.length > 1 ? eParts[1] : ""
+                for pair in pairs {
+                    if pair.get("project").text("id") == pid && pair.get("env").text("id") == eid {
+                        filtered.push(pair)
+                    }
+                }
+                pairs = filtered
+            } else if parentType == "project" {
+                for pair in pairs {
+                    if pair.get("project").text("id") == parentId { filtered.push(pair) }
+                }
+                pairs = filtered
+            }
+        }
+        var opts: Json[] = []
+        var idx = 0
+        for idx < pairs.length && idx < 60 && opts.length < 500 {
+            pair := pairs[idx]
+            proj := pair.get("project")
+            env := pair.get("env")
+            fRes := foldersIn(proj.text("id"), env.text("slug"))
+            var fPaths: string[] = []
+            if fRes.flag("ok") {
+                for f in fRes.rows("items") { fPaths.push(folderPath(f)) }
+            }
+            sortedPaths := sorted(fPaths, (a: string, b: string) => compareText(a, b))
+            var allPaths: string[] = ["/"]
+            for sp in sortedPaths { allPaths.push(sp) }
+            envLabel := env.text("name") != "" ? env.text("name") : env.text("slug")
+            for pStr in allPaths {
+                if opts.length >= 500 { break }
+                opts.push(Json {
+                    id: encodeLocation(proj.text("id"), env.text("slug"), pStr),
+                    label: proj.text("name") + " / " + envLabel + " : " + pStr
+                })
+            }
+            idx = idx + 1
+        }
+        return Json { "ok": true, options: opts }
+    }
+
+    projectOptions := (pType: string) => {
+        pRes := pType == "cert-manager" ? fetchCertProjects() : fetchSecretProjects()
+        if !pRes.flag("ok") { return pRes }
+        var opts: Json[] = []
+        for p in pRes.rows("items") {
+            opts.push(Json { id: p.text("id"), label: p.text("name"), description: p.text("slug") })
+        }
+        return Json { "ok": true, options: opts }
+    }
+
+    orgRoleOptions := () => {
+        var opts: Json[] = []
+        var builtinIds: string[] = []
+        for b in builtinOrgRoles() {
+            opts.push(b)
+            builtinIds.push(b.text("id"))
+        }
+        res := apiReq("GET", "/api/v1/organization/roles", Json {}, jsonValue(null))
+        if res.flag("ok") {
+            for r in res.get("body").rows("roles") {
+                slug := r.text("slug")
+                if slug == "" || includes(builtinIds, slug) { continue }
+                lbl := r.text("name") != "" ? r.text("name") : slug
+                opts.push(Json { id: slug, label: lbl })
+            }
+        }
+        return opts
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "project" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "slug", label: "Slug", kind: "text", required: false, description: "Optional. Generated from the name when blank." },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    selectField("type", "Product", [
+                        Json { id: "secret-manager", label: "Secrets Management" },
+                        Json { id: "cert-manager", label: "Certificate Management (PKI)" },
+                        Json { id: "kms", label: "Key Management (KMS)" },
+                        Json { id: "secret-scanning", label: "Secret Scanning" }
+                    ], ""),
+                    Json {
+                        key: "shouldCreateDefaultEnvs",
+                        label: "Default environments",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Create Development, Staging and Production" },
+                            Json { id: "false", label: "Start with no environments" }
+                        ],
+                        showWhen: Json { fieldKey: "type", fieldValue: "secret-manager" }
+                    }
+                ]
+            })
+        }
+
+        if typeId == "environment" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                optsRes := projectOptions("secret-manager")
+                if !optsRes.flag("ok") { return ClientReply.Err(optsRes.text("error"), optsRes.num("status")) }
+                fields.push(selectField("projectId", "Project", optsRes.rows("options"), ""))
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "QA" })
+            fields.push(Json {
+                key: "slug",
+                label: "Slug",
+                kind: "text",
+                required: true,
+                placeholder: "qa",
+                description: "Used by the CLI and SDKs, e.g. `infisical run --env=qa`."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "folder" {
+            locRes := locationOptions(parentResourceId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    selectField("location", "Parent folder", locRes.rows("options"), "Project, environment and the folder the new folder goes in."),
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "backend" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "secret" {
+            locRes := locationOptions(parentResourceId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    selectField("location", "Location", locRes.rows("options"), "Project, environment and folder for the secret."),
+                    Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "DATABASE_URL" },
+                    Json { key: "value", label: "Value", kind: "password", required: true },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false },
+                    Json {
+                        key: "reminderRepeatDays",
+                        label: "Rotation reminder (days)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        maxValue: 365,
+                        description: "Optional. Emails project members every N days to rotate it."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "machine-identity" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ci-deployer" },
+                    selectField("role", "Organization role", orgRoleOptions(), ""),
+                    Json {
+                        key: "enableUniversalAuth",
+                        label: "Universal Auth",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Enable (client ID and secret)" },
+                            Json { id: "false", label: "Configure auth later in Infisical" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "certificate" {
+            profRes := apiGetAllOffset("/api/v1/cert-manager/certificate-profiles", "certificateProfiles", Json { enrollmentType: "api" }, 100, 100, true)
+            var profOpts: Json[] = []
+            if profRes.flag("ok") {
+                for pr in profRes.rows("items") {
+                    var o = Json { id: pr.text("id"), label: pr.text("slug") }
+                    if pr.text("description") != "" { o = o.set("description", jsonValue(pr.text("description"))) }
+                    profOpts.push(o)
+                }
+            }
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                optsRes := projectOptions("cert-manager")
+                if !optsRes.flag("ok") { return ClientReply.Err(optsRes.text("error"), optsRes.num("status")) }
+                fields.push(selectField("projectId", "Project", optsRes.rows("options"), ""))
+            }
+            fields.push(selectField("profileId", "Certificate profile", profOpts, "Profiles bind an issuing CA to a certificate policy. Create them in Infisical."))
+            fields.push(Json { key: "commonName", label: "Common name", kind: "text", required: true, placeholder: "api.example.com" })
+            fields.push(Json { key: "altNames", label: "DNS names", kind: "string-list", required: false, addLabel: "+ Add DNS name" })
+            fields.push(Json { key: "ttl", label: "Validity", kind: "text", required: false, defaultValue: "90d", placeholder: "90d" })
+            fields.push(selectField("keyAlgorithm", "Key algorithm", [
+                Json { id: "RSA_2048", label: "RSA 2048" },
+                Json { id: "RSA_3072", label: "RSA 3072" },
+                Json { id: "RSA_4096", label: "RSA 4096" },
+                Json { id: "EC_prime256v1", label: "ECDSA P-256" },
+                Json { id: "EC_secp384r1", label: "ECDSA P-384" }
+            ], ""))
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Infisical plugin: cannot create resource type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+        hasProjectsCache = false
+
+        if typeId == "project" {
+            pType := fields.text("type") != "" ? fields.text("type") : "secret-manager"
+            var body = Json { projectName: fields.text("name"), "type": pType }
+            if fields.text("slug") != "" { body = body.set("slug", jsonValue(fields.text("slug"))) }
+            if fields.text("description") != "" { body = body.set("projectDescription", jsonValue(fields.text("description"))) }
+            if pType == "secret-manager" {
+                body = body.set("shouldCreateDefaultEnvs", jsonValue(fields.text("shouldCreateDefaultEnvs") != "false"))
+            }
+            res := apiReq("POST", "/api/v1/projects", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            proj := res.get("body").get("project")
+            if proj.kind() != "object" {
+                return ClientReply.Err("Infisical plugin: project creation returned no project", 0)
+            }
+            return ClientReply.Ok(mapProject(accountId, proj))
+        }
+
+        if typeId == "environment" {
+            projectId := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("projectId")
+            if projectId == "" { return ClientReply.Err("Infisical plugin: choose a project", 0) }
+            res := apiReq("POST", "/api/v1/projects/" + pathEncode(projectId) + "/environments", Json {}, Json {
+                name: fields.text("name"),
+                slug: fields.text("slug")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasProjectsCache = false
+            pRes := fetchProjectById(projectId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            envObj := res.get("body").get("environment")
+            return ClientReply.Ok(mapEnvironment(accountId, pRes.get("project"), envObj.kind() == "object" ? envObj : Json {}))
+        }
+
+        if typeId == "folder" {
+            loc := decodeLocation(fields.text("location"))
+            if !loc.flag("ok") { return ClientReply.Err(loc.text("error"), 0) }
+            var body = Json {
+                projectId: loc.text("projectId"),
+                environment: loc.text("env"),
+                name: fields.text("name"),
+                path: loc.text("path")
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := apiReq("POST", "/api/v2/folders", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rawFolder := res.get("body").get("folder")
+            folder := (rawFolder.kind() == "object" ? rawFolder : Json {}).set("path", jsonValue(joinPath(loc.text("path"), fields.text("name"))))
+            pRes := fetchProjectById(loc.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            var env = Json { slug: loc.text("env") }
+            for e in pRes.get("project").rows("environments") {
+                if e.text("slug") == loc.text("env") {
+                    env = e
+                    break
+                }
+            }
+            return ClientReply.Ok(mapFolder(accountId, loc.text("projectId"), env, folder))
+        }
+
+        if typeId == "secret" {
+            loc := decodeLocation(fields.text("location"))
+            if !loc.flag("ok") { return ClientReply.Err(loc.text("error"), 0) }
+            key := trim(fields.text("key"))
+            if key == "" { return ClientReply.Err("Infisical plugin: a secret key is required", 0) }
+            var body = Json {
+                projectId: loc.text("projectId"),
+                environment: loc.text("env"),
+                secretPath: loc.text("path"),
+                secretValue: fields.text("value"),
+                "type": "shared"
+            }
+            if fields.text("comment") != "" { body = body.set("secretComment", jsonValue(fields.text("comment"))) }
+            if fields.text("reminderRepeatDays") != "" {
+                days := parseNumber(fields.text("reminderRepeatDays"))
+                if finite(days) && days > 0 {
+                    body = body.set("secretReminderRepeatDays", jsonValue(days))
+                }
+            }
+            res := apiReq("POST", "/api/v4/secrets/" + pathEncode(key), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            sec := res.get("body").get("secret")
+            if sec.kind() != "object" {
+                return ClientReply.Err("Infisical requires approval for changes in this environment. A change request was opened; the secret appears once it is approved.", 0)
+            }
+            pRes := fetchProjectById(loc.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            withPath := sec.text("secretPath") != "" ? sec : sec.set("secretPath", jsonValue(loc.text("path")))
+            return ClientReply.Ok(mapSecret(accountId, pRes.get("project"), withPath))
+        }
+
+        if typeId == "machine-identity" {
+            orgRes := fetchOrgId()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            role := fields.text("role") != "" ? fields.text("role") : "no-access"
+            res := apiReq("POST", "/api/v1/identities", Json {}, Json {
+                name: fields.text("name"),
+                organizationId: orgRes.text("orgId"),
+                role
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            identityId := res.get("body").get("identity").text("id")
+            if identityId == "" {
+                return ClientReply.Err("Infisical plugin: identity creation returned no id", 0)
+            }
+            if fields.text("enableUniversalAuth") != "false" {
+                uaRes := apiReq("POST", "/api/v1/auth/universal-auth/identities/" + pathEncode(identityId), Json {}, Json {})
+                if !uaRes.flag("ok") { return ClientReply.Err(uaRes.text("error"), uaRes.num("status")) }
+            }
+            got := getResourceInner("machine-identity", accountId + ":machine-identity:" + identityId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "certificate" {
+            projectId := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("projectId")
+            var altNames: Json[] = []
+            for part in split(fields.text("altNames"), ",") {
+                t := trim(part)
+                if t != "" { altNames.push(Json { "type": "dns_name", value: t }) }
+            }
+            ttl := fields.text("ttl") != "" ? fields.text("ttl") : "90d"
+            var attrs = Json { ttl }
+            if fields.get("commonName").exists() {
+                attrs = attrs.set("commonName", jsonValue(fields.text("commonName")))
+            }
+            if altNames.length > 0 { attrs = attrs.set("altNames", jsonValue(altNames)) }
+            if fields.text("keyAlgorithm") != "" {
+                attrs = attrs.set("keyAlgorithm", jsonValue(fields.text("keyAlgorithm")))
+            }
+            res := apiReq("POST", "/api/v1/cert-manager/certificates", Json {}, Json {
+                profileId: fields.text("profileId"),
+                attributes: attrs
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            certId := body.get("certificate").text("certificateId")
+            if certId == "" {
+                stLabel := body.text("status") != "" ? body.text("status") : "pending"
+                msg := trim("Infisical accepted the certificate request (" + stLabel + "). " + body.text("message") + " It appears in the inventory once issued.")
+                return ClientReply.Err(msg, 0)
+            }
+            got := readCertificate(accountId, certId, projectId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        return ClientReply.Err("Infisical plugin: cannot create resource type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "project" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.get("slug").exists() { body = body.set("slug", jsonValue(fields.text("slug"))) }
+            for flagKey in ["hasDeleteProtection", "autoCapitalization", "secretSharing"] {
+                bVal := parseBoolOpt(fields, flagKey)
+                if bVal.kind() == "boolean" { body = body.set(flagKey, bVal) }
+            }
+            if fields.text("pitVersionLimit") != "" {
+                body = body.set("pitVersionLimit", jsonValue(parseNumber(fields.text("pitVersionLimit"))))
+            }
+            res := apiReq("PATCH", "/api/v1/projects/" + pathEncode(id), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasProjectsCache = false
+            updated := res.get("body").get("project")
+            if updated.kind() == "object" {
+                pRes := fetchProjectById(id)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(mapProject(accountId, pRes.get("project").merge(updated)))
+            }
+            got := getResourceInner(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "environment" {
+            sp := splitIdParts(id, 2, "environment")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            projectId := parts[0].asText()
+            envId := parts[1].asText()
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("slug").exists() { body = body.set("slug", jsonValue(fields.text("slug"))) }
+            if fields.text("position") != "" { body = body.set("position", jsonValue(parseNumber(fields.text("position")))) }
+            res := apiReq("PATCH", "/api/v1/projects/" + pathEncode(projectId) + "/environments/" + pathEncode(envId), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasProjectsCache = false
+            got := getResourceInner(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "folder" {
+            curRes := getResourceInner(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("resource")
+            sp := splitIdParts(id, 3, "folder")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            projectId := parts[0].asText()
+            envSlug := parts[1].asText()
+            folderId := parts[2].asText()
+            curFields := cur.get("fields")
+            var body = Json {
+                projectId,
+                environment: envSlug,
+                name: fields.get("name").exists() ? fields.text("name") : curFields.text("name"),
+                path: parentPath(curFields.text("path"))
+            }
+            if fields.get("description").exists() {
+                d := fields.text("description")
+                body = body.set("description", d != "" ? jsonValue(d) : jsonValue(null))
+            }
+            res := apiReq("PATCH", "/api/v2/folders/" + pathEncode(folderId), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInner(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "secret" {
+            sRes := fetchSecretById(id)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            sec := sRes.get("secret")
+            secPath := sec.text("secretPath") != "" ? sec.text("secretPath") : "/"
+            var body = Json {
+                projectId: sec.text("workspace"),
+                environment: sec.text("environment"),
+                secretPath: secPath,
+                "type": "shared"
+            }
+            if fields.text("value") != "" { body = body.set("secretValue", jsonValue(fields.text("value"))) }
+            if fields.get("comment").exists() { body = body.set("secretComment", jsonValue(fields.text("comment"))) }
+            if fields.text("key") != "" && fields.text("key") != sec.text("secretKey") {
+                body = body.set("newSecretName", jsonValue(fields.text("key")))
+            }
+            if fields.get("reminderRepeatDays").exists() {
+                daysStr := fields.text("reminderRepeatDays")
+                body = body.set("secretReminderRepeatDays", daysStr != "" ? jsonValue(parseNumber(daysStr)) : jsonValue(null))
+            }
+            if fields.get("reminderNote").exists() {
+                noteStr := fields.text("reminderNote")
+                body = body.set("secretReminderNote", noteStr != "" ? jsonValue(noteStr) : jsonValue(null))
+            }
+            res := apiReq("PATCH", "/api/v4/secrets/" + pathEncode(sec.text("secretKey")), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            if res.get("body").get("secret").kind() != "object" {
+                return ClientReply.Err("Infisical requires approval for changes in this environment. A change request was opened.", 0)
+            }
+            got := getResourceInner(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "dynamic-secret" {
+            ref := parseDynamicRef(id)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            pRes := fetchProjectById(ref.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            proj := pRes.get("project")
+            var data = Json {}
+            if fields.text("defaultTTL") != "" { data = data.set("defaultTTL", jsonValue(fields.text("defaultTTL"))) }
+            if fields.get("maxTTL").exists() {
+                m := fields.text("maxTTL")
+                data = data.set("maxTTL", m != "" ? jsonValue(m) : jsonValue(null))
+            }
+            if fields.text("name") != "" && fields.text("name") != ref.text("name") {
+                data = data.set("newName", jsonValue(fields.text("name")))
+            }
+            res := apiReq("PATCH", "/api/v1/dynamic-secrets/" + pathEncode(ref.text("name")), Json {}, Json {
+                projectSlug: proj.text("slug"),
+                environmentSlug: ref.text("env"),
+                path: ref.text("path"),
+                data
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            newName := data.text("newName") != "" ? data.text("newName") : ref.text("name")
+            newResId := accountId + ":dynamic-secret:" + ref.text("projectId") + "/" + ref.text("env") + "/" + encodeUrlComponent(ref.text("path")) + "/" + newName
+            got := getResourceInner(typeId, newResId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "secret-sync" {
+            sp := splitIdParts(id, 2, "secret sync")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            dest := parts[0].asText()
+            syncId := parts[1].asText()
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() {
+                d := fields.text("description")
+                body = body.set("description", d != "" ? jsonValue(d) : jsonValue(null))
+            }
+            autoVal := parseBoolOpt(fields, "isAutoSyncEnabled")
+            if autoVal.kind() == "boolean" { body = body.set("isAutoSyncEnabled", autoVal) }
+            if fields.text("environment") != "" { body = body.set("environment", jsonValue(fields.text("environment"))) }
+            if fields.text("secretPath") != "" { body = body.set("secretPath", jsonValue(fields.text("secretPath"))) }
+            res := apiReq("PATCH", "/api/v1/secret-syncs/" + pathEncode(dest) + "/" + pathEncode(syncId), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInner(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == "machine-identity" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("role") != "" { body = body.set("role", jsonValue(fields.text("role"))) }
+            protVal := parseBoolOpt(fields, "hasDeleteProtection")
+            if protVal.kind() == "boolean" { body = body.set("hasDeleteProtection", protVal) }
+            res := apiReq("PATCH", "/api/v1/identities/" + pathEncode(id), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInner(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        return ClientReply.Err("Infisical plugin: cannot update resource type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        hasProjectsCache = false
+
+        if typeId == "project" {
+            res := apiReq("DELETE", "/api/v1/projects/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "environment" {
+            sp := splitIdParts(id, 2, "environment")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := apiReq("DELETE", "/api/v1/projects/" + pathEncode(parts[0].asText()) + "/environments/" + pathEncode(parts[1].asText()), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "folder" {
+            curRes := getResourceInner(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            sp := splitIdParts(id, 3, "folder")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := apiReq("DELETE", "/api/v2/folders/" + pathEncode(parts[2].asText()), Json {}, Json {
+                projectId: parts[0].asText(),
+                environment: parts[1].asText(),
+                path: parentPath(curRes.get("resource").get("fields").text("path")),
+                forceDelete: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "secret" {
+            sRes := fetchSecretById(id)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            sec := sRes.get("secret")
+            secPath := sec.text("secretPath") != "" ? sec.text("secretPath") : "/"
+            res := apiReq("DELETE", "/api/v4/secrets/" + pathEncode(sec.text("secretKey")), Json {}, Json {
+                projectId: sec.text("workspace"),
+                environment: sec.text("environment"),
+                secretPath: secPath,
+                "type": "shared"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "dynamic-secret" {
+            ref := parseDynamicRef(id)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            pRes := fetchProjectById(ref.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := apiReq("DELETE", "/api/v1/dynamic-secrets/" + pathEncode(ref.text("name")), Json {}, Json {
+                projectSlug: pRes.get("project").text("slug"),
+                environmentSlug: ref.text("env"),
+                path: ref.text("path")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "secret-sync" {
+            sp := splitIdParts(id, 2, "secret sync")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := apiReq("DELETE", "/api/v1/secret-syncs/" + pathEncode(parts[0].asText()) + "/" + pathEncode(parts[1].asText()), Json { removeSecrets: "false" }, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "integration" {
+            res := apiReq("DELETE", "/api/v1/integration/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "machine-identity" {
+            res := apiReq("DELETE", "/api/v1/identities/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "certificate-authority" {
+            res := apiReq("DELETE", "/api/v1/pki/ca/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "certificate" {
+            res := apiReq("DELETE", "/api/v1/cert-manager/certificates/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Infisical plugin: cannot delete resource type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+
+        if typeId == "secret-sync" {
+            sp := splitIdParts(id, 2, "secret sync")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            base := "/api/v1/secret-syncs/" + pathEncode(parts[0].asText()) + "/" + pathEncode(parts[1].asText())
+            if actionId == "sync" {
+                res := apiReq("POST", base + "/sync-secrets", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "remove" {
+                res := apiReq("POST", base + "/remove-secrets", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "integration" && actionId == "sync" {
+            res := apiReq("POST", "/api/v1/integration/" + pathEncode(id) + "/sync", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "machine-identity" {
+            if actionId == "enable-universal-auth" {
+                res := apiReq("POST", "/api/v1/auth/universal-auth/identities/" + pathEncode(id), Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "clear-lockouts" {
+                res := apiReq("POST", "/api/v1/auth/universal-auth/identities/" + pathEncode(id) + "/clear-lockouts", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "certificate" && actionId == "renew" {
+            res := apiReq("POST", "/api/v1/cert-manager/certificates/" + pathEncode(id) + "/renew", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Infisical plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        id := externalIdOf(resource.text("id"))
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+        if rtId == "machine-identity" {
+            uaRes := fetchUniversalAuth(id)
+            ua := uaRes.flag("ok") ? uaRes.get("ua") : jsonValue(null)
+            secRes := apiReq("GET", "/api/v1/auth/universal-auth/identities/" + pathEncode(id) + "/client-secrets", Json {}, jsonValue(null))
+            var activeSecrets: Json[] = []
+            if secRes.flag("ok") {
+                for s in secRes.get("body").rows("clientSecretData") {
+                    if !s.flag("isClientSecretRevoked") { activeSecrets.push(s) }
+                }
+            }
+            pRes := fetchProjects()
+            var projOpts: Json[] = []
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    projOpts.push(Json { id: p.text("id"), label: p.text("name") })
+                }
+            }
+            outputs = outputs.set("__universalAuth__", jsonValue(ua.encode()))
+            outputs = outputs.set("__clientSecrets__", jsonValue(jsonValue(activeSecrets).encode()))
+            outputs = outputs.set("__projects__", jsonValue(jsonValue(projOpts).encode()))
+            if ua.kind() == "object" && ua.text("clientId") != "" {
+                outputs = outputs.set("clientId", jsonValue(ua.text("clientId")))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if rtId == "dynamic-secret" {
+            ref := parseDynamicRef(id)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            pRes := fetchProjectById(ref.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            lRes := apiReq("GET", "/api/v1/dynamic-secrets/" + pathEncode(ref.text("name")) + "/leases", Json {
+                projectSlug: pRes.get("project").text("slug"),
+                environmentSlug: ref.text("env"),
+                path: ref.text("path")
+            }, jsonValue(null))
+            leases := lRes.flag("ok") ? lRes.get("body").rows("leases") : []
+            outputs = outputs.set("__leases__", jsonValue(jsonValue(leases).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if rtId == "project" {
+            pType := resource.get("fields").text("type")
+            if pType == "secret-manager" || pType == "" {
+                mRes := apiGetAllOffset("/api/v1/projects/" + pathEncode(id) + "/identity-memberships", "identityMemberships", Json {}, 100, 100, true)
+                var idents: Json[] = []
+                if mRes.flag("ok") {
+                    for m in mRes.rows("items") {
+                        var roleNames: string[] = []
+                        for r in m.rows("roles") {
+                            rn := r.text("customRoleSlug") != "" ? r.text("customRoleSlug") : r.text("role")
+                            if rn != "" { roleNames.push(rn) }
+                        }
+                        idents.push(Json {
+                            name: m.get("identity").text("name"),
+                            roles: join(roleNames, ", ")
+                        })
+                    }
+                }
+                outputs = outputs.set("__identities__", jsonValue(jsonValue(idents).encode()))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := decodePromptArgs(rawArgs)
+        id := externalIdOf(resourceId)
+
+        if typeId == "machine-identity" && command == "add-to-project" {
+            projectId := values.text("projectId")
+            if projectId == "" { return ClientReply.Err("Infisical plugin: choose a project", 0) }
+            role := values.text("role") != "" ? values.text("role") : "viewer"
+            res := apiReq("POST", "/api/v1/projects/" + pathEncode(projectId) + "/identity-memberships/" + pathEncode(id), Json {}, Json {
+                roles: [Json { role, isTemporary: false }]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "machine-identity" && command == "remove-from-project" {
+            projectId := values.text("projectId")
+            if projectId == "" { return ClientReply.Err("Infisical plugin: choose a project", 0) }
+            res := apiReq("DELETE", "/api/v1/projects/" + pathEncode(projectId) + "/identity-memberships/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "machine-identity" && command == "revoke-client-secret" {
+            secretId := values.text("clientSecretId")
+            if secretId == "" { return ClientReply.Err("Infisical plugin: choose a client secret", 0) }
+            res := apiReq("POST", "/api/v1/auth/universal-auth/identities/" + pathEncode(id) + "/client-secrets/" + pathEncode(secretId) + "/revoke", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "machine-identity" && command == "configure-universal-auth" {
+            var body = Json {}
+            for k in ["accessTokenTTL", "accessTokenMaxTTL", "accessTokenNumUsesLimit"] {
+                if values.text(k) != "" {
+                    body = body.set(k, jsonValue(parseNumber(values.text(k))))
+                }
+            }
+            var ips: Json[] = []
+            for part in split(values.text("trustedIps"), ",") {
+                ip := trim(part)
+                if ip != "" { ips.push(Json { ipAddress: ip }) }
+            }
+            if ips.length > 0 {
+                body = body.set("clientSecretTrustedIps", jsonValue(ips))
+                body = body.set("accessTokenTrustedIps", jsonValue(ips))
+            }
+            res := apiReq("PATCH", "/api/v1/auth/universal-auth/identities/" + pathEncode(id), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "secret-sync" && command == "import" {
+            sp := splitIdParts(id, 2, "secret sync")
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            beh := values.text("importBehavior") != "" ? values.text("importBehavior") : "prioritize-source"
+            res := apiReq("POST", "/api/v1/secret-syncs/" + pathEncode(parts[0].asText()) + "/" + pathEncode(parts[1].asText()) + "/import-secrets", Json { importBehavior: beh }, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "dynamic-secret" && command == "revoke-lease" {
+            ref := parseDynamicRef(id)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            pRes := fetchProjectById(ref.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            leaseId := values.text("leaseId")
+            if leaseId == "" { return ClientReply.Err("Infisical plugin: choose a lease", 0) }
+            res := apiReq("DELETE", "/api/v1/dynamic-secrets/leases/" + pathEncode(leaseId), Json {}, Json {
+                projectSlug: pRes.get("project").text("slug"),
+                environmentSlug: ref.text("env"),
+                path: ref.text("path")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "certificate" && command == "revoke" {
+            reason := values.text("reason") != "" ? values.text("reason") : "UNSPECIFIED"
+            res := apiReq("POST", "/api/v1/cert-manager/certificates/" + pathEncode(id) + "/revoke", Json {}, Json {
+                revocationReason: reason
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        return ClientReply.Err("Infisical plugin: unknown command \"" + command + "\" for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        id := externalIdOf(resourceId)
+
+        if typeId == "machine-identity" && formatId == "universal-auth-client-secret" {
+            uaRes := fetchUniversalAuth(id)
+            if !uaRes.flag("ok") { return ClientReply.Err(uaRes.text("error"), uaRes.num("status")) }
+            cid := uaRes.get("ua").text("clientId")
+            if cid == "" {
+                return ClientReply.Err("Infisical plugin: enable Universal Auth on this identity first", 0)
+            }
+            res := apiReq("POST", "/api/v1/auth/universal-auth/identities/" + pathEncode(id) + "/client-secrets", Json {}, Json {
+                description: "Created from Infrawrench"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            secret := res.get("body").text("clientSecret")
+            if secret == "" {
+                return ClientReply.Err("Infisical plugin: Infisical returned no client secret", 0)
+            }
+            envContent := "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID=" + cid + "\nINFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=" + secret + "\n"
+            return ClientReply.Ok(Json {
+                content: envContent,
+                filename: "infisical-machine-identity.env",
+                mimeType: "text/plain",
+                fields: [
+                    Json { label: "Client ID", value: cid },
+                    Json { label: "Client secret", value: secret, sensitive: true, hint: "Only shown once" }
+                ],
+                warning: "Save the client secret now: Infisical never shows it again. Revoke it from the identity page."
+            })
+        }
+
+        if typeId == "dynamic-secret" && formatId == "lease" {
+            ref := parseDynamicRef(id)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            pRes := fetchProjectById(ref.text("projectId"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            res := apiReq("POST", "/api/v1/dynamic-secrets/leases", Json {}, Json {
+                dynamicSecretName: ref.text("name"),
+                projectSlug: pRes.get("project").text("slug"),
+                environmentSlug: ref.text("env"),
+                path: ref.text("path")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            dataObj := body.get("data").kind() == "object" ? body.get("data") : Json {}
+            var expFields: Json[] = []
+            for k in dataObj.keys() {
+                v := dataObj.get(k)
+                valStr := v.kind() == "string" ? v.asText() : v.encode()
+                expFields.push(Json {
+                    label: k,
+                    value: valStr,
+                    sensitive: testPattern("pass|secret|key|token", "i", k)
+                })
+            }
+            leaseObj := body.get("lease")
+            expAt := leaseObj.text("expireAt") != "" ? leaseObj.text("expireAt") : "at the default TTL"
+            return ClientReply.Ok(Json {
+                content: dataObj.pretty(),
+                filename: ref.text("name") + "-lease.json",
+                mimeType: "application/json",
+                fields: expFields,
+                warning: "Lease " + leaseObj.text("id") + " expires " + expAt + ". Revoke it from the dynamic secret page when done."
+            })
+        }
+
+        if typeId == "certificate-authority" && formatId == "ca-certificate" {
+            pemRes := resolveOutputInner(typeId, resourceId, "certificate", accountId)
+            if !pemRes.flag("ok") { return ClientReply.Err(pemRes.text("error"), pemRes.num("status")) }
+            return ClientReply.Ok(Json {
+                content: pemRes.text("value"),
+                filename: id + "-ca.pem",
+                mimeType: "application/x-pem-file"
+            })
+        }
+
+        if typeId == "certificate" && formatId == "certificate" {
+            pemRes := resolveOutputInner(typeId, resourceId, "certificate", accountId)
+            if !pemRes.flag("ok") { return ClientReply.Err(pemRes.text("error"), pemRes.num("status")) }
+            return ClientReply.Ok(Json {
+                content: pemRes.text("value"),
+                filename: id + ".pem",
+                mimeType: "application/x-pem-file"
+            })
+        }
+
+        if typeId == "certificate" && formatId == "bundle" {
+            res := apiReq("GET", "/api/v1/cert-manager/certificates/" + pathEncode(id) + "/bundle", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            if body.text("privateKey") == "" {
+                return ClientReply.Err("Infisical plugin: Infisical holds no private key for this certificate (it was issued from a CSR or imported without one)", 0)
+            }
+            var parts: string[] = []
+            if body.text("certificate") != "" { parts.push(body.text("certificate")) }
+            if body.text("certificateChain") != "" { parts.push(body.text("certificateChain")) }
+            parts.push(body.text("privateKey"))
+            return ClientReply.Ok(Json {
+                content: join(parts, "\n"),
+                filename: id + "-bundle.pem",
+                mimeType: "application/x-pem-file",
+                warning: "This file contains the private key. Store it securely."
+            })
+        }
+
+        return ClientReply.Err("Infisical plugin: unknown credential format \"" + formatId + "\" for type \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderInfisicalDetail(resource, siteUrl, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderInfisicalSidebarItem(resource),
+        capabilities
+    }
+}

@@ -1,0 +1,174 @@
+import { jsonValue } from "std/json"
+import { contains, len, replace, substring, toLower, toUpper } from "std/str"
+
+func dot(status: string, label: string) Json {
+    var out = Json { kind: "status-dot", status }
+    if label != "" {
+        out = out.set("label", jsonValue(label))
+    }
+    return out
+}
+
+func dropletStatusDot(status: string) Json {
+    if status == "active" { return dot("healthy", "Active") }
+    if status == "new" { return dot("provisioning", "Provisioning") }
+    if status == "off" { return dot("unknown", "Off") }
+    if status == "archive" { return dot("info", "Archived") }
+    return dot("info", "")
+}
+
+func doksStatusDot(state: string) Json {
+    if state == "running" { return dot("healthy", "Running") }
+    if state == "provisioning" { return dot("provisioning", "Provisioning") }
+    if state == "upgrading" { return dot("provisioning", "Upgrading") }
+    if state == "degraded" { return dot("degraded", "Degraded") }
+    if state == "error" { return dot("error", "Error") }
+    if state == "deleting" { return dot("provisioning", "Deleting") }
+    if state == "deleted" { return dot("info", "Deleted") }
+    return dot("info", "")
+}
+
+func volumeStatusDot(attached: bool) Json {
+    return attached ? dot("healthy", "Attached") : dot("healthy", "Available")
+}
+
+func reservedIpStatusDot(fields: Json) Json {
+    lockedVal := fields.get("locked")
+    if (lockedVal.kind() == "boolean" && lockedVal.asBool()) || lockedVal.asText() == "true" {
+        return dot("provisioning", "Pending action")
+    }
+    return fields.text("dropletId") != "" ? dot("healthy", "Assigned") : dot("degraded", "Unassigned")
+}
+
+func managedDatabaseStatusDot(status: string) Json {
+    if status == "online" { return dot("healthy", "Online") }
+    if status == "creating" { return dot("provisioning", "Creating") }
+    if status == "resizing" { return dot("provisioning", "Resizing") }
+    if status == "migrating" { return dot("provisioning", "Migrating") }
+    if status == "forking" { return dot("provisioning", "Forking") }
+    return dot("info", "")
+}
+
+func imageStatusDot(status: string) Json {
+    if status == "available" { return dot("healthy", "Available") }
+    if status == "NEW" || status == "pending" { return dot("provisioning", "Pending") }
+    if status == "deleted" { return dot("info", "Deleted") }
+    if status == "retired" { return dot("info", "Retired") }
+    return dot("info", "")
+}
+
+func nfsShareStatusDot(status: string) Json {
+    if status == "ACTIVE" { return dot("healthy", "Active") }
+    if status == "CREATING" { return dot("provisioning", "Creating") }
+    if status == "FAILED" { return dot("error", "Failed") }
+    if status == "DELETED" { return dot("info", "Deleted") }
+    return dot("info", "")
+}
+
+func serviceStatusDot(raw: string) Json {
+    status := toLower(raw)
+    label := len(raw) > 0 ? toUpper(substring(raw, 0, 1)) + replace(toLower(substring(raw, 1, len(raw))), "_", " ") : ""
+    if status == "active" || status == "succeeded" || status == "verified" {
+        return dot("healthy", label)
+    }
+    if status == "new" || status == "waiting" || status == "pending" ||
+        status == "provisioning" || status == "deleting" ||
+        status == "pending_build" || status == "building" ||
+        status == "pending_deploy" || status == "deploying" {
+        return dot("provisioning", label)
+    }
+    if status == "errored" || status == "error" || status == "failed" || status == "invalid" {
+        return dot("error", label)
+    }
+    if status == "canceled" {
+        return dot("degraded", label)
+    }
+    return dot("info", label)
+}
+
+export func doStatusDot(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "droplet" { return dropletStatusDot(fields.text("status")) }
+    if rtId == "doks-cluster" { return doksStatusDot(fields.text("status")) }
+    if rtId == "managed-database" { return managedDatabaseStatusDot(fields.text("status")) }
+    if rtId == "image" { return imageStatusDot(fields.text("status")) }
+    if rtId == "nfs-share" { return nfsShareStatusDot(fields.text("status")) }
+    if rtId == "volume" { return volumeStatusDot(fields.text("dropletIds") != "") }
+    if rtId == "reserved-ip" { return reservedIpStatusDot(fields) }
+    if rtId == "domain" { return dot("healthy", "Active") }
+
+    if rtId == "gen-ai-agent" {
+        status := toLower(fields.text("status"))
+        if contains(status, "running") || status == "active" || status == "deployed" {
+            return dot("healthy", "Deployed")
+        }
+        if contains(status, "provision") || contains(status, "creat") {
+            return dot("provisioning", "Provisioning")
+        }
+        if contains(status, "error") || contains(status, "fail") {
+            return dot("error", status != "" ? status : "Error")
+        }
+        return dot("info", status != "" ? status : "Unknown")
+    }
+
+    if rtId == "gen-ai-knowledge-base" {
+        status := toLower(fields.text("lastIndexingStatus"))
+        if status == "indexing_status_completed" || status == "completed" {
+            return dot("healthy", "Indexed")
+        }
+        if contains(status, "indexing") || contains(status, "pending") {
+            return dot("provisioning", "Indexing")
+        }
+        if contains(status, "error") || contains(status, "fail") {
+            return dot("error", "Indexing failed")
+        }
+        return dot("info", "Ready")
+    }
+
+    if rtId == "gen-ai-model-router" { return dot("healthy", "Active") }
+
+    if rtId == "dedicated-inference" {
+        status := fields.text("status")
+        if status == "active" { return dot("healthy", "Active") }
+        if status == "provisioning" || status == "new" || status == "updating" {
+            return dot("provisioning", status)
+        }
+        if status == "deleting" { return dot("provisioning", "Deleting") }
+        if status == "error" { return dot("error", "Error") }
+        return dot("info", status != "" ? status : "Unknown")
+    }
+
+    if rtId == "inference-batch" {
+        status := fields.text("status")
+        if status == "completed" { return dot("healthy", "Completed") }
+        if status == "in_progress" || status == "validating" || status == "finalizing" {
+            return dot("provisioning", status)
+        }
+        if status == "cancelling" { return dot("provisioning", "Cancelling") }
+        if status == "cancelled" { return dot("info", "Cancelled") }
+        if status == "expired" { return dot("degraded", "Expired") }
+        if status == "failed" { return dot("error", "Failed") }
+        return dot("info", status != "" ? status : "Unknown")
+    }
+
+    if rtId == "model-api-key" { return dot("healthy", "Active") }
+
+    if rtId == "load-balancer" || rtId == "firewall" || rtId == "certificate" ||
+        rtId == "vpc-nat-gateway" || rtId == "vpc-peering" || rtId == "app" ||
+        rtId == "autoscale-pool" {
+        raw := fields.text("status") != "" ? fields.text("status") : (fields.text("state") != "" ? fields.text("state") : fields.text("phase"))
+        return serviceStatusDot(raw)
+    }
+
+    if rtId == "uptime-check" {
+        enabledVal := fields.get("enabled")
+        isFalse := (enabledVal.kind() == "boolean" && !enabledVal.asBool()) || enabledVal.asText() == "false"
+        return isFalse ? dot("unknown", "Paused") : dot("healthy", "Enabled")
+    }
+
+    if rtId == "cdn-endpoint" { return dot("healthy", "Active") }
+
+    return dot("info", "")
+}

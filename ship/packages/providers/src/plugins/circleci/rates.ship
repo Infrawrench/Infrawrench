@@ -1,0 +1,61 @@
+import { trim, replace } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { jsonValue } from "std/json"
+
+export func defaultPricePerCredit() number {
+    return 0.0006
+}
+
+export func pricePerCreditKey() string {
+    return "pricePerCredit"
+}
+
+export func includedCreditsKey() string {
+    return "includedCreditsPerMonth"
+}
+
+func cleanRateString(raw: string) string {
+    var s = trim(raw)
+    s = replace(s, "$", "")
+    s = replace(s, ",", "")
+    s = replace(s, " ", "")
+    s = replace(s, "\t", "")
+    s = replace(s, "\n", "")
+    s = replace(s, "\r", "")
+    return s
+}
+
+func parseNonNegative(raw: string, label: string, fallback: number) Json {
+    cleaned := cleanRateString(raw)
+    if cleaned == "" {
+        return Json { ok: true, value: fallback }
+    }
+    n := parseNumber(cleaned)
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            error: "CircleCI plugin: \"" + label + "\" must be a non-negative number, got \"" + raw + "\""
+        }
+    }
+    return Json { ok: true, value: n }
+}
+
+export func parseRates(credentials: Json) Json {
+    rawPrice := credentials.kind() == "object" ? credentials.text(pricePerCreditKey()) : ""
+    priceRes := parseNonNegative(rawPrice, "Price per Credit", defaultPricePerCredit())
+    if !priceRes.flag("ok") {
+        return Json { ok: false, error: priceRes.text("error") }
+    }
+    rawIncluded := credentials.kind() == "object" ? credentials.text(includedCreditsKey()) : ""
+    incRes := parseNonNegative(rawIncluded, "Credits Included per Month", 0)
+    if !incRes.flag("ok") {
+        return Json { ok: false, error: incRes.text("error") }
+    }
+    return Json {
+        ok: true,
+        rates: Json {
+            pricePerCredit: priceRes.num("value"),
+            includedCredits: incRes.num("value")
+        }
+    }
+}

@@ -1,0 +1,309 @@
+// Which characters of a source file are code, text and comments. Enough to tell
+// a call from a mention of one, in the languages the scanner reads.
+import { findMatches, matchPositions } from "std/regex"
+import { indexOf, join, len, substring } from "std/str"
+import { placed } from "./hcl"
+
+const CODE = 0
+const TEXT = 1
+const COMMENT = 2
+
+struct Reader {
+    text: string
+    c: string[]
+    kinds: number[]
+}
+
+// Up to here nothing new was found, so it is code.
+func plainUntil(r: Reader, at: number) void { for r.kinds.length < at && r.kinds.length < r.c.length { r.kinds.push(CODE) } }
+
+func mark(r: Reader, start: number, end: number, kind: number) number {
+    plainUntil(r, start)
+    for r.kinds.length < end && r.kinds.length < r.c.length { r.kinds.push(kind) }
+    return end
+}
+
+func at(r: Reader, i: number) string { return i >= 0 && i < r.c.length ? r.c[i] : "" }
+
+func lineEnd(r: Reader, start: number) number {
+    var i = start
+    for i < r.c.length && r.c[i] != "\n" { i = i + 1 }
+    return i
+}
+
+// Where the part next is, or -1.
+func next(r: Reader, part: string, start: number) number {
+    if start >= r.c.length { return -1 }
+    found := indexOf(substring(r.text, start, r.c.length), part)
+    return found < 0 ? -1 : start + found
+}
+
+func past(r: Reader, part: string, start: number) number {
+    found := next(r, part, start)
+    return found < 0 ? r.c.length : found + len(part)
+}
+
+func stringEnd(r: Reader, open: number, quote: string, lines: bool) number {
+    n := r.c.length
+    var i = open + 1
+    for i < n {
+        c := r.c[i]
+        if c == "\\" {
+            i = i + 2
+            continue
+        }
+        if c == quote { return i + 1 }
+        if c == "\n" && !lines { return i }
+        i = i + 1
+    }
+    return n
+}
+
+func hashOpens(r: Reader, i: number) bool {
+    before := at(r, i - 1)
+    return i == 0 || before == "\n" || before == " " || before == "\t" || before == "\r" || before == ";"
+}
+
+func blockEnd(r: Reader, open: number, nests: bool) number {
+    n := r.c.length
+    var i = open + 2
+    var depth = 1
+    for i < n && depth > 0 {
+        if r.c[i] == "*" && at(r, i + 1) == "/" {
+            depth = depth - 1
+            i = i + 2
+        } else if nests && r.c[i] == "/" && at(r, i + 1) == "*" {
+            depth = depth + 1
+            i = i + 2
+        } else { i = i + 1 }
+    }
+    return i
+}
+
+func verbatimEnd(r: Reader, open: number) number {
+    var i = open + 1
+    for i < r.c.length {
+        if r.c[i] != "\"" {
+            i = i + 1
+            continue
+        }
+        if at(r, i + 1) != "\"" { return i + 1 }
+        i = i + 2
+    }
+    return i
+}
+
+func isWord(c: string) bool { return (c >= "0" && c <= "9") || (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || c == "_" }
+
+func likeC(r: Reader, language: string) void {
+    n := r.c.length
+    triple := language == "java" || language == "kotlin" || language == "swift" || language == "csharp"
+    nests := language == "kotlin" || language == "swift" || language == "rust"
+    var i = 0
+    for i < n {
+        c := r.c[i]
+        after := at(r, i + 1)
+        if (c == "/" && after == "/") || (c == "#" && language == "php" && after != "[") {
+            i = mark(r, i, lineEnd(r, i), COMMENT)
+            continue
+        }
+        if c == "/" && after == "*" {
+            i = mark(r, i, blockEnd(r, i, nests), COMMENT)
+            continue
+        }
+        if c == "\"" {
+            var end = 0
+            if triple && after == "\"" && at(r, i + 2) == "\"" { end = past(r, "\"\"\"", i + 3) }
+            else if language == "csharp" && at(r, i - 1) == "@" { end = verbatimEnd(r, i) }
+            else { end = stringEnd(r, i, "\"", false) }
+            i = mark(r, i, end, TEXT)
+            continue
+        }
+        if c == "'" && language == "rust" {
+            // A lifetime has no closing quote.
+            close := after == "\\" ? next(r, "'", i + 3) : i + 2
+            i = close >= 0 && close - i <= 12 && at(r, close) == "'" ? mark(r, i, close + 1, TEXT) : i + 1
+            continue
+        }
+        if c == "'" {
+            i = mark(r, i, stringEnd(r, i, "'", false), TEXT)
+            continue
+        }
+        if c == "`" && (language == "js" || language == "go") {
+            i = mark(r, i, stringEnd(r, i, "`", true), TEXT)
+            continue
+        }
+        if language == "rust" && c == "r" && (after == "\"" || after == "#") && !isWord(at(r, i - 1)) {
+            var closer = "\""
+            var open = i + 1
+            for at(r, open) == "#" {
+                closer = closer + "#"
+                open = open + 1
+            }
+            if at(r, open) == "\"" {
+                i = mark(r, i, past(r, closer, open + 1), TEXT)
+                continue
+            }
+        }
+        i = i + 1
+    }
+}
+
+func likePython(r: Reader) void {
+    var i = 0
+    for i < r.c.length {
+        c := r.c[i]
+        if c == "#" {
+            i = mark(r, i, lineEnd(r, i), COMMENT)
+            continue
+        }
+        if c != "\"" && c != "'" {
+            i = i + 1
+            continue
+        }
+        if at(r, i + 1) == c && at(r, i + 2) == c {
+            var close = next(r, c + c + c, i + 3)
+            for close >= 0 && at(r, close - 1) == "\\" { close = next(r, c + c + c, close + 1) }
+            i = mark(r, i, close < 0 ? r.c.length : close + 3, TEXT)
+        } else { i = mark(r, i, stringEnd(r, i, c, false), TEXT) }
+    }
+}
+
+func likeRuby(r: Reader) void {
+    var i = 0
+    for i < r.c.length {
+        c := r.c[i]
+        if c == "#" {
+            i = mark(r, i, lineEnd(r, i), COMMENT)
+            continue
+        }
+        if c == "=" && (i == 0 || r.c[i - 1] == "\n") && substring(r.text, i, i + 6) == "=begin" {
+            close := next(r, "\n=end", i)
+            i = mark(r, i, close < 0 ? r.c.length : lineEnd(r, close + 1), COMMENT)
+            continue
+        }
+        i = c == "\"" || c == "'" ? mark(r, i, stringEnd(r, i, c, false), TEXT) : i + 1
+    }
+}
+
+func likeShell(r: Reader) void {
+    var i = 0
+    for i < r.c.length {
+        c := r.c[i]
+        if c == "\\" { i = i + 2 }
+        else if c == "#" && hashOpens(r, i) { i = mark(r, i, lineEnd(r, i), COMMENT) }
+        else if c == "'" { i = mark(r, i, past(r, "'", i + 1), TEXT) }
+        else if c == "\"" { i = mark(r, i, stringEnd(r, i, "\"", true), TEXT) }
+        else { i = i + 1 }
+    }
+}
+
+func quotedHcl(r: Reader, open: number) number {
+    n := r.c.length
+    var i = open + 1
+    var inside = 0
+    for i < n {
+        c := r.c[i]
+        if c == "\\" {
+            i = i + 2
+            continue
+        }
+        if inside == 0 && c == "\"" { return i + 1 }
+        if c == "$" && at(r, i + 1) == "{" {
+            inside = inside + 1
+            i = i + 2
+            continue
+        }
+        if inside > 0 && c == "}" { inside = inside - 1 }
+        if c == "\n" && inside == 0 { return i }
+        i = i + 1
+    }
+    return i
+}
+
+func likeHcl(r: Reader) void {
+    n := r.c.length
+    var i = 0
+    for i < n {
+        c := r.c[i]
+        after := at(r, i + 1)
+        if c == "#" || (c == "/" && after == "/") {
+            i = mark(r, i, lineEnd(r, i), COMMENT)
+            continue
+        }
+        if c == "/" && after == "*" {
+            i = mark(r, i, past(r, "*/", i + 2), COMMENT)
+            continue
+        }
+        if c == "<" && after == "<" {
+            opens := findMatches("^<<-?([A-Za-z_][A-Za-z0-9_]*)[ \\t]*\\r?\\n", "", substring(r.text, i, i + 80)).list()
+            if opens.length > 0 {
+                body := i + len(opens[0].at(0).asText())
+                rest := substring(r.text, body, n)
+                ending := "^[ \\t]*" + opens[0].at(1).asText() + "[ \\t]*$"
+                closes := matchPositions(ending, "m", rest)
+                i = mark(r, i, closes.length > 0 ? body + closes[0] + len(findMatches(ending, "m", rest).at(0).at(0).asText()) : n, TEXT)
+                continue
+            }
+        }
+        i = c == "\"" ? mark(r, i, quotedHcl(r, i), TEXT) : i + 1
+    }
+}
+
+func likeConfig(r: Reader, semicolons: bool) void {
+    var i = 0
+    var said = false
+    for i < r.c.length {
+        c := r.c[i]
+        if c == "\n" {
+            said = false
+            i = i + 1
+        } else if (c == "#" && hashOpens(r, i)) || (semicolons && c == ";" && !said) { i = mark(r, i, lineEnd(r, i), COMMENT) }
+        else if c == "\"" || c == "'" {
+            said = true
+            i = mark(r, i, stringEnd(r, i, c, false), TEXT)
+        } else {
+            if c != " " && c != "\t" && c != "\r" { said = true }
+            i = i + 1
+        }
+    }
+}
+
+func likeXml(r: Reader) void {
+    var i = next(r, "<!--", 0)
+    for i >= 0 { i = next(r, "<!--", mark(r, i, past(r, "-->", i + 4), COMMENT)) }
+}
+
+export func lexKinds(text: string, language: string, family: string) number[] {
+    r := Reader { text, c: placed(text), kinds: [] }
+    if family == "c-like" { likeC(r, language) }
+    if family == "python" { likePython(r) }
+    if family == "ruby" { likeRuby(r) }
+    if family == "shell" { likeShell(r) }
+    if family == "hcl" { likeHcl(r) }
+    if family == "hash-comment" { likeConfig(r, language == "config") }
+    if family == "xml" { likeXml(r) }
+    plainUntil(r, r.c.length)
+    return r.kinds
+}
+
+// The text with its comments blanked, so every position stays the same. With
+// `joined`, lines a backslash continues become one.
+export func withoutComments(text: string, kinds: number[], joined: bool) string {
+    chars := placed(text)
+    var out: string[] = []
+    for i, c := range chars { out.push(kinds[i] == COMMENT && c != "\n" ? " " : c) }
+    if joined {
+        for i, c := range chars {
+            if out[i] != "\\" || i + 1 >= chars.length { continue }
+            size := out[i + 1] == "\n" ? 2 : (out[i + 1] == "\r" && i + 2 < chars.length && out[i + 2] == "\n" ? 3 : 0)
+            var k = 0
+            for k < size {
+                out[i + k] = " "
+                k = k + 1
+            }
+            if c == "" { break }
+        }
+    }
+    return join(out, "")
+}

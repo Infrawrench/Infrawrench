@@ -1,0 +1,914 @@
+[
+  {
+    "id": "prometheus-server",
+    "accountRoot": true,
+    "description": "The Prometheus-compatible server this connection queries (Prometheus, Thanos Query, Mimir, Cortex or VictoriaMetrics): version, retention, head series, target health, rules and firing alerts. Run PromQL in the PromQL Editor tab, read the loaded configuration, reload it, and use the TSDB admin tools. The Metrics tab charts ingestion, series and target health.",
+    "postureChecks": [
+      {
+        "id": "prometheus-reload-failed",
+        "title": "Last configuration reload failed",
+        "severity": "high",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "reloadConfigSuccess",
+            "when": "equals",
+            "value": "false"
+          }
+        ],
+        "reason": "Prometheus is still running the previous configuration; the file on disk has an error."
+      }
+    ],
+    "supportsRestQuery": true,
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "chart",
+    "displayName": "Server",
+    "pluralDisplayName": "Servers",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "revision",
+        "label": "Revision",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "goVersion",
+        "label": "Go Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startTime",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageRetention",
+        "label": "Retention",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reloadConfigSuccess",
+        "label": "Last Reload Succeeded",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastConfigTime",
+        "label": "Config Loaded",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "headSeries",
+        "label": "Head Series",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "headChunks",
+        "label": "Head Chunks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "oldestHeadSample",
+        "label": "Oldest Head Sample",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetsUp",
+        "label": "Targets Up",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetsDown",
+        "label": "Targets Down",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scrapePools",
+        "label": "Scrape Pools",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleGroups",
+        "label": "Rule Groups",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rulesUnhealthy",
+        "label": "Unhealthy Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertsFiring",
+        "label": "Firing Alerts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertsPending",
+        "label": "Pending Alerts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertmanagers",
+        "label": "Alertmanagers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "corruptionCount",
+        "label": "Corruptions",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Prometheus URL",
+        "sensitive": false
+      },
+      {
+        "key": "config",
+        "label": "Loaded configuration (YAML)",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "prometheus-scrape-pool",
+    "description": "A scrape job and the targets it discovered, with how many are up. Read its effective configuration with secrets redacted.",
+    "supportsMetrics": true,
+    "iconKey": "layers",
+    "displayName": "Scrape Pool",
+    "pluralDisplayName": "Scrape Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targets",
+        "label": "Targets",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "up",
+        "label": "Up",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "down",
+        "label": "Down",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dropped",
+        "label": "Dropped By Relabelling",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scrapeInterval",
+        "label": "Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scrapeTimeout",
+        "label": "Timeout",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Job name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "prometheus-target",
+    "parentTypeId": "prometheus-scrape-pool",
+    "showInSidebar": true,
+    "description": "A scrape target: its labels, scrape URL, health, last error and scrape duration. The Metrics tab charts up, scrape duration and samples scraped.",
+    "dependsOn": [
+      {
+        "fieldKey": "scrapePool",
+        "targetTypeId": "prometheus-scrape-pool",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "target",
+    "displayName": "Target",
+    "pluralDisplayName": "Targets",
+    "fields": [
+      {
+        "key": "scrapePool",
+        "label": "Scrape Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instance",
+        "label": "Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "job",
+        "label": "Job",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scrapeUrl",
+        "label": "Scrape URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastError",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastScrape",
+        "label": "Last Scrape",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastScrapeDuration",
+        "label": "Scrape Duration (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scrapeInterval",
+        "label": "Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scrapeTimeout",
+        "label": "Timeout",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scrapeUrl",
+        "label": "Scrape URL",
+        "sensitive": false
+      },
+      {
+        "key": "instance",
+        "label": "Instance",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "prometheus-rule-group",
+    "description": "A group of recording and alerting rules from a rule file: interval, evaluation time and the health of its rules. Rules are defined in files on the server, so they are read only here.",
+    "iconKey": "list",
+    "displayName": "Rule Group",
+    "pluralDisplayName": "Rule Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "file",
+        "label": "File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "interval",
+        "label": "Interval (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertingRules",
+        "label": "Alerting Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recordingRules",
+        "label": "Recording Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unhealthy",
+        "label": "Unhealthy",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firing",
+        "label": "Firing",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "evaluationTime",
+        "label": "Evaluation Time (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastEvaluation",
+        "label": "Last Evaluation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "prometheus-rule",
+    "parentTypeId": "prometheus-rule-group",
+    "showInSidebar": true,
+    "description": "A recording or alerting rule: its expression, for duration, labels and annotations, health and last error, and for alerting rules its state and active alerts. The Metrics tab charts the expression.",
+    "supportsMetrics": true,
+    "iconKey": "bell",
+    "displayName": "Rule",
+    "pluralDisplayName": "Rules",
+    "fields": [
+      {
+        "key": "group",
+        "label": "Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "file",
+        "label": "File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "query",
+        "label": "Expression",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "duration",
+        "label": "For (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keepFiringFor",
+        "label": "Keep Firing For (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "activeAlerts",
+        "label": "Active Alerts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastError",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "annotations",
+        "label": "Annotations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "evaluationTime",
+        "label": "Evaluation Time (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastEvaluation",
+        "label": "Last Evaluation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "query",
+        "label": "PromQL expression",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "prometheus-alert",
+    "description": "An active alert in Prometheus (pending or firing), with its labels, annotations, value and since when. Silence it when an Alertmanager is connected.",
+    "iconKey": "alert",
+    "displayName": "Alert",
+    "pluralDisplayName": "Alerts",
+    "fields": [
+      {
+        "key": "alertname",
+        "label": "Alert",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "severity",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "activeAt",
+        "label": "Active Since",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "summary",
+        "label": "Summary",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "prometheus-alertmanager",
+    "description": "The Alertmanager connected to this account: version, cluster state and peers, uptime and its configuration (read only). Silences, alerts and receivers live under it.",
+    "supportsMetrics": false,
+    "iconKey": "bell",
+    "displayName": "Alertmanager",
+    "pluralDisplayName": "Alertmanagers",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterStatus",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "peers",
+        "label": "Peers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uptime",
+        "label": "Up Since",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "receivers",
+        "label": "Receivers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeSilences",
+        "label": "Active Silences",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alerts",
+        "label": "Alerts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Alertmanager URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "prometheus-silence",
+    "parentTypeId": "prometheus-alertmanager",
+    "showInSidebar": true,
+    "description": "An Alertmanager silence: the label matchers it mutes, when it starts and ends, who created it and why. Create one, extend it or change its comment, or expire it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell-off",
+    "displayName": "Silence",
+    "pluralDisplayName": "Silences",
+    "fields": [
+      {
+        "key": "matchers",
+        "label": "Matchers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, e.g. alertname=\"DiskFull\", instance=~\"db-.*\"."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "startsAt",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endsAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "description": "An ISO time, or a duration from now such as 2h or 3d."
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "prometheus-am-alert",
+    "parentTypeId": "prometheus-alertmanager",
+    "showInSidebar": true,
+    "description": "An alert as Alertmanager sees it: which receivers it routes to and whether a silence or an inhibition mutes it. Silence it from its page.",
+    "iconKey": "alert",
+    "displayName": "Notified Alert",
+    "pluralDisplayName": "Notified Alerts",
+    "fields": [
+      {
+        "key": "alertname",
+        "label": "Alert",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "severity",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "receivers",
+        "label": "Receivers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "silencedBy",
+        "label": "Silenced By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inhibitedBy",
+        "label": "Inhibited By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startsAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endsAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "summary",
+        "label": "Summary",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "generatorUrl",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "prometheus-receiver",
+    "parentTypeId": "prometheus-alertmanager",
+    "description": "A notification receiver defined in the Alertmanager configuration.",
+    "iconKey": "send",
+    "displayName": "Receiver",
+    "pluralDisplayName": "Receivers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alerts",
+        "label": "Alerts Routed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

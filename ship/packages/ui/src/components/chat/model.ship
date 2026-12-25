@@ -1,0 +1,43 @@
+import { httpGet, httpResponse } from "std/http"
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonSet, jsonQuote } from "std/json"
+import { parseNumber } from "std/math"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { historyView } from "./history"
+import { questionAnswers } from "./answers"
+import { setText } from "../services/form"
+
+export func conversationPath(id: string) string {
+    return "/chat/conversations/" + encodeUrlComponent(id)
+}
+
+export func readHistory(org: string, token: string, id: string) string {
+    if org == "" || token == "" || id == "" { return "" }
+    return httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + conversationPath(id),token)
+}
+
+export func conversationView(history: string, id: string) string {
+    return historyView(history,id)
+}
+
+export func resolveAction(org: string, token: string, id: string, action: string, request: string, value: string) string {
+    if org == "" || token == "" || request == "" || id == "" { return "No pending request." }
+    var path = conversationPath(id) + "/pending/" + encodeUrlComponent(request)
+    var payload = ""
+    if action == "approve" || action == "reject" {
+        payload = setText("{}","action",action)
+    } else if action == "answer" {
+        path = path + "/answer"
+        payload = questionAnswers(value)
+        if jsonField(payload,"error") != "" { return jsonField(payload,"error") }
+    } else if action == "secret" {
+        path = conversationPath(id) + "/secret-requests/" + encodeUrlComponent(request)
+        payload = jsonSet("{}","value",jsonQuote(value))
+    } else { return "Unknown request." }
+    response := httpResponse("POST",cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + path,token,payload,"{}",300)
+    status := parseNumber(jsonField(response,"status"))
+    if status >= 200 && status < 300 { return "" }
+    if action == "secret" { return "Could not store the value. Try again." }
+    message := jsonField(jsonField(response,"body"),"error")
+    return message == "" ? "Could not resolve this request. Check the conversation before retrying." : message
+}

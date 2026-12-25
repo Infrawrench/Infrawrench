@@ -1,0 +1,559 @@
+import { jsonValue } from "std/json"
+import { join, toUpper } from "std/str"
+import { round, fixed } from "std/math"
+import { includes } from "std/collections"
+import { computeLabel } from "./mappers"
+
+export func endpointTasks() string[] {
+    return [
+        "text-generation",
+        "image-text-to-text",
+        "feature-extraction",
+        "sentence-embeddings",
+        "sentence-similarity",
+        "sentence-ranking",
+        "text-ranking",
+        "text-classification",
+        "token-classification",
+        "zero-shot-classification",
+        "question-answering",
+        "table-question-answering",
+        "fill-mask",
+        "summarization",
+        "translation",
+        "automatic-speech-recognition",
+        "audio-classification",
+        "image-classification",
+        "image-segmentation",
+        "object-detection",
+        "text-to-image",
+        "any-to-any",
+        "custom"
+    ]
+}
+
+func vendorLabel(name: string) string {
+    if name == "aws" { return "AWS" }
+    if name == "gcp" { return "Google Cloud" }
+    if name == "azure" { return "Azure" }
+    return name
+}
+
+export func sleepOptions() Json[] {
+    return [
+        Json { id: "300", label: "5 minutes" },
+        Json { id: "900", label: "15 minutes" },
+        Json { id: "3600", label: "1 hour" },
+        Json { id: "36000", label: "10 hours" },
+        Json { id: "86400", label: "24 hours" },
+        Json { id: "172800", label: "48 hours" },
+        Json { id: "259200", label: "72 hours" },
+        Json { id: "-1", label: "Never sleep" }
+    ]
+}
+
+export func flavorOptions(flavors: Json[]) Json[] {
+    var out: Json[] = []
+    for f in flavors {
+        name := f.text("name")
+        if name == "" { continue }
+        accelObj := f.get("accelerator")
+        var accel = ""
+        if accelObj.text("model") != "" {
+            qty := accelObj.text("quantity")
+            prefix := qty != "" && qty != "1" ? qty + "× " : ""
+            vram := accelObj.text("vram") != "" ? " " + accelObj.text("vram") : ""
+            accel = prefix + accelObj.text("model") + vram
+        }
+        var price = ""
+        if f.get("unitCostUSD").kind() == "number" {
+            unitCost := f.num("unitCostUSD")
+            if unitCost == 0 {
+                price = "free"
+            } else {
+                hourly := unitCost * (f.text("unitLabel") == "minute" ? 60 : 1)
+                price = "$" + fixed(hourly, 2) + "/h"
+            }
+        }
+        var descParts: string[] = []
+        for p in [f.text("cpu"), f.text("ram"), accel, price] {
+            if p != "" && p != "-" { descParts.push(p) }
+        }
+        out.push(Json {
+            id: name,
+            label: f.text("prettyName") != "" ? f.text("prettyName") : name,
+            description: join(descParts, " · ")
+        })
+    }
+    return out
+}
+
+func visibilityField(isSpace: bool) Json {
+    var opts: Json[] = [
+        Json { id: "private", label: "Private", description: "Only you or your organization" },
+        Json { id: "public", label: "Public", description: "Anyone can see it" }
+    ]
+    if isSpace {
+        opts.push(Json {
+            id: "protected",
+            label: "Protected",
+            description: "The app is public, the code and files stay private"
+        })
+    }
+    return Json {
+        key: "visibility",
+        label: "Visibility",
+        kind: "select",
+        required: true,
+        defaultValue: "private",
+        options: opts
+    }
+}
+
+func storageRegionField() Json {
+    return Json {
+        key: "region",
+        label: "Storage Region",
+        kind: "select",
+        required: false,
+        defaultValue: "",
+        options: [
+            Json { id: "", label: "Default" },
+            Json { id: "us", label: "United States" },
+            Json { id: "eu", label: "Europe", description: "Enterprise organizations only" }
+        ]
+    }
+}
+
+func endpointConfig(inputs: Json) Json {
+    var regions: Json[] = []
+    var sizes: Json[] = []
+    for vendor in inputs.get("vendors").rows("vendors") {
+        if vendor.text("status") == "not_available" { continue }
+        vName := vendor.text("name")
+        for region in vendor.rows("regions") {
+            if region.text("status") == "not_available" { continue }
+            rName := region.text("name")
+            location := vName + "/" + rName
+            var computes: Json[] = []
+            for c in region.rows("computes") {
+                st := c.text("status")
+                if c.text("id") != "" && st != "not_available" && st != "deprecated" {
+                    computes.push(c)
+                }
+            }
+            if computes.length == 0 { continue }
+            rLabel := region.text("label") != "" ? region.text("label") : rName
+            regions.push(Json {
+                id: location,
+                label: rName,
+                location: vendorLabel(vName) + " · " + rLabel
+            })
+            for c in computes {
+                acc := c.text("accelerator") != "" ? c.text("accelerator") : "cpu"
+                var sz = Json {
+                    id: c.text("id"),
+                    label: computeLabel(c),
+                    vcpus: c.num("numCpus"),
+                    memoryMb: round(c.num("memoryGb") * 1024),
+                    category: toUpper(acc),
+                    availableFor: [location]
+                }
+                if c.get("pricePerHour").kind() == "number" {
+                    sz = sz.set("priceMonthly", jsonValue(round(c.num("pricePerHour") * 730 * 100) / 100))
+                }
+                sizes.push(sz)
+            }
+        }
+    }
+
+    var recipes: Json[] = []
+    for item in inputs.get("catalog").rows("items") {
+        for recipe in item.rows("recipes") {
+            pubId := recipe.text("publicId")
+            if pubId == "" { continue }
+            label := item.text("repoId") != "" ? item.text("repoId") : (item.text("modelName") != "" ? item.text("modelName") : pubId)
+            var dParts: string[] = []
+            if item.text("task") != "" { dParts.push(item.text("task")) }
+            if recipe.text("engineType") != "" { dParts.push(recipe.text("engineType")) }
+            if recipe.text("accelerator") != "" { dParts.push(toUpper(recipe.text("accelerator"))) }
+            recipes.push(Json { id: pubId, label, description: join(dParts, " · ") })
+        }
+    }
+
+    var seen: string[] = []
+    var repos: Json[] = []
+    addRepos := (list: Json[], groupLabel: string) => {
+        for m in list {
+            id := m.text("id")
+            if id == "" || includes(seen, id) { continue }
+            seen.push(id)
+            var dParts: string[] = [groupLabel]
+            if m.text("pipeline_tag") != "" { dParts.push(m.text("pipeline_tag")) }
+            repos.push(Json { id, label: id, description: join(dParts, " · ") })
+        }
+    }
+    addRepos(inputs.rows("ownModels"), "Yours")
+    addRepos(inputs.rows("trending"), "Trending")
+    repos.push(Json { id: "__other__", label: "Another model…", description: "Type any Hub model id" })
+
+    var taskOpts: Json[] = []
+    for t in endpointTasks() { taskOpts.push(Json { id: t, label: t }) }
+
+    var recipeField = Json {
+        key: "recipe",
+        label: "Catalog Model",
+        kind: "select",
+        required: true,
+        options: recipes,
+        showWhen: Json { fieldKey: "source", fieldValue: "catalog" }
+    }
+    if recipes.length > 0 { recipeField = recipeField.set("defaultValue", jsonValue(recipes[0].text("id"))) }
+
+    var repoField = Json {
+        key: "repository",
+        label: "Model",
+        kind: "select",
+        required: true,
+        options: repos,
+        showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+    }
+    if repos.length > 0 { repoField = repoField.set("defaultValue", jsonValue(repos[0].text("id"))) }
+
+    var locationField = Json {
+        key: "location",
+        label: "Cloud and Region",
+        kind: "region-picker",
+        required: true,
+        regions,
+        transient: true,
+        showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+    }
+    if regions.length > 0 { locationField = locationField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                placeholder: "my-endpoint",
+                description: "Lowercase letters, digits and hyphens. 32 characters at most."
+            },
+            Json {
+                key: "source",
+                label: "Configuration",
+                kind: "select",
+                required: true,
+                defaultValue: recipes.length > 0 ? "catalog" : "custom",
+                options: [
+                    Json {
+                        id: "catalog",
+                        label: "From the Inference Catalog",
+                        description: "A tested engine and hardware chosen by Hugging Face"
+                    },
+                    Json {
+                        id: "custom",
+                        label: "Custom",
+                        description: "Pick the model, cloud, region and hardware"
+                    }
+                ]
+            },
+            recipeField,
+            repoField,
+            Json {
+                key: "repositoryOther",
+                label: "Model ID",
+                kind: "text",
+                required: true,
+                placeholder: "meta-llama/Llama-3.1-8B-Instruct",
+                showWhen: Json {
+                    allOf: [
+                        Json { fieldKey: "source", fieldValue: "custom" },
+                        Json { fieldKey: "repository", fieldValue: "__other__" }
+                    ]
+                }
+            },
+            Json {
+                key: "task",
+                label: "Task",
+                kind: "select",
+                required: true,
+                defaultValue: "text-generation",
+                options: taskOpts,
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            locationField,
+            Json {
+                key: "compute",
+                label: "Hardware",
+                kind: "size-picker",
+                required: true,
+                sizes,
+                filterByFieldKey: "location",
+                description: "Price is per replica. Monthly figures assume the replica runs all month.",
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            Json {
+                key: "minReplica",
+                label: "Min Replicas",
+                kind: "number",
+                required: true,
+                defaultValue: "0",
+                minValue: 0,
+                maxValue: 100,
+                description: "0 lets the endpoint scale to zero when idle, so it costs nothing until the next request.",
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            Json {
+                key: "maxReplica",
+                label: "Max Replicas",
+                kind: "number",
+                required: true,
+                defaultValue: "1",
+                minValue: 1,
+                maxValue: 100,
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            Json {
+                key: "scaleToZeroTimeout",
+                label: "Scale to Zero After (minutes)",
+                kind: "number",
+                required: false,
+                defaultValue: "15",
+                minValue: 1,
+                showWhen: Json {
+                    allOf: [
+                        Json { fieldKey: "source", fieldValue: "custom" },
+                        Json { fieldKey: "minReplica", fieldValue: "0" }
+                    ]
+                }
+            },
+            Json {
+                key: "type",
+                label: "Security Level",
+                kind: "select",
+                required: true,
+                defaultValue: "authenticated",
+                options: [
+                    Json {
+                        id: "authenticated",
+                        label: "Protected",
+                        description: "Callers need a Hugging Face token with access to this namespace"
+                    },
+                    Json { id: "public", label: "Public", description: "Anyone with the URL can call it" },
+                    Json { id: "private", label: "Private", description: "AWS PrivateLink only" }
+                ],
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            Json {
+                key: "containerImage",
+                label: "Custom Container Image (optional)",
+                kind: "text",
+                required: false,
+                placeholder: "ghcr.io/acme/server:1.2",
+                description: "Leave empty to let Hugging Face pick the serving container for the task.",
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            Json {
+                key: "revision",
+                label: "Revision (optional)",
+                kind: "text",
+                required: false,
+                placeholder: "main",
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            },
+            Json {
+                key: "tags",
+                label: "Tags (optional)",
+                kind: "string-list",
+                required: false,
+                showWhen: Json { fieldKey: "source", fieldValue: "custom" }
+            }
+        ]
+    }
+}
+
+func jobConfig(typeId: string, inputs: Json) Json {
+    var spaces: Json[] = [
+        Json { id: "__none__", label: "A Docker image", description: "Any public image or registry path" }
+    ]
+    for s in inputs.rows("ownSpaces") {
+        id := s.text("id")
+        if id != "" {
+            spaces.push(Json { id, label: id, description: "Run this Space's image" })
+        }
+    }
+    var fields: Json[] = []
+    if typeId == "hf-scheduled-job" {
+        fields.push(Json {
+            key: "schedule",
+            label: "Schedule",
+            kind: "select",
+            required: true,
+            defaultValue: "@daily",
+            options: [
+                Json { id: "@hourly", label: "Every hour" },
+                Json { id: "@daily", label: "Every day (00:00 UTC)" },
+                Json { id: "@weekly", label: "Every week" },
+                Json { id: "@monthly", label: "Every month" },
+                Json { id: "0 9 * * 1-5", label: "Weekdays at 09:00 UTC" },
+                Json { id: "*/15 * * * *", label: "Every 15 minutes" }
+            ],
+            description: "Edit the schedule afterwards to use any cron expression."
+        })
+    }
+    fields.push(Json {
+        key: "spaceId",
+        label: "Run",
+        kind: "select",
+        required: true,
+        defaultValue: "__none__",
+        options: spaces
+    })
+    fields.push(Json {
+        key: "image",
+        label: "Docker Image",
+        kind: "text",
+        required: true,
+        placeholder: "python:3.12",
+        showWhen: Json { fieldKey: "spaceId", fieldValue: "__none__" }
+    })
+    fields.push(Json {
+        key: "command",
+        label: "Command",
+        kind: "text",
+        required: false,
+        placeholder: "python -c \"print('hello')\"",
+        description: "Runs under /bin/sh -c. Leave empty to use the image's own entrypoint."
+    })
+    fields.push(Json {
+        key: "flavor",
+        label: "Hardware",
+        kind: "select",
+        required: true,
+        defaultValue: "cpu-basic",
+        options: flavorOptions(inputs.rows("jobHardware")),
+        description: "Jobs are billed per minute of runtime."
+    })
+    fields.push(Json {
+        key: "timeoutSeconds",
+        label: "Timeout (seconds)",
+        kind: "number",
+        required: false,
+        defaultValue: "1800",
+        minValue: 60
+    })
+    fields.push(Json {
+        key: "environment",
+        label: "Environment (optional)",
+        kind: "text",
+        multiline: true,
+        required: false,
+        placeholder: "KEY=value\nOTHER=value"
+    })
+    if typeId == "hf-scheduled-job" {
+        fields.push(Json {
+            key: "concurrency",
+            label: "Allow Overlapping Runs",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "No, skip a run while the previous one is going" },
+                Json { id: "true", label: "Yes" }
+            ]
+        })
+    }
+    return Json { fields }
+}
+
+export func buildCreateConfig(typeId: string, inputs: Json) Json {
+    ns := inputs.text("namespace") != "" ? inputs.text("namespace") : "your namespace"
+    if typeId == "hf-inference-endpoint" {
+        return endpointConfig(inputs)
+    }
+    if typeId == "hf-model" || typeId == "hf-dataset" {
+        return Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    placeholder: typeId == "hf-model" ? "my-model" : "my-dataset",
+                    description: "Created as " + ns + "/<name>."
+                },
+                visibilityField(false),
+                storageRegionField()
+            ]
+        }
+    }
+    if typeId == "hf-space" {
+        return Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    placeholder: "my-space",
+                    description: "Created as " + ns + "/<name>."
+                },
+                Json {
+                    key: "sdk",
+                    label: "SDK",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "gradio",
+                    options: [
+                        Json { id: "gradio", label: "Gradio", description: "Python UI apps; required for ZeroGPU" },
+                        Json { id: "docker", label: "Docker", description: "Any container listening on port 7860" },
+                        Json { id: "static", label: "Static", description: "Plain HTML, always free" }
+                    ]
+                },
+                Json {
+                    key: "hardware",
+                    label: "Hardware",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "cpu-basic",
+                    options: flavorOptions(inputs.rows("spaceHardware")),
+                    description: "Free cpu-basic needs a PRO or Team plan for Gradio and Docker Spaces. Paid hardware needs a payment method.",
+                    showWhen: Json { fieldKey: "sdk", fieldValuesNot: ["static"] }
+                },
+                Json {
+                    key: "sleepTimeSeconds",
+                    label: "Sleep After",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "3600",
+                    options: sleepOptions(),
+                    description: "Paid hardware only: you are not billed while the Space sleeps.",
+                    showWhen: Json { fieldKey: "hardware", fieldValuesNot: ["cpu-basic", "zero-a10g"] }
+                },
+                visibilityField(true),
+                Json {
+                    key: "shortDescription",
+                    label: "Short Description",
+                    kind: "text",
+                    required: false,
+                    placeholder: "What this Space does (60 characters max)"
+                }
+            ]
+        }
+    }
+    if typeId == "hf-job" || typeId == "hf-scheduled-job" {
+        return jobConfig(typeId, inputs)
+    }
+    if typeId == "hf-service-account" {
+        return Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ci-bot" },
+                Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "What uses this account" }
+            ]
+        }
+    }
+    return Json { fields: [] }
+}

@@ -1,0 +1,320 @@
+import { jsonValue } from "std/json"
+import { contains, indexOf, lastIndexOf, substring, len, split, trim } from "std/str"
+import {
+    fieldNumber,
+    fieldString,
+    tfList,
+    tfNum,
+    tfRef,
+    tfStr
+} from "@infrawrench/ship-plugin-base"
+
+func bareId(resource: Json) string {
+    ext := resource.text("externalId")
+    if contains(ext, "/") {
+        return substring(ext, indexOf(ext, "/") + 1, len(ext))
+    }
+    return ext
+}
+
+func csvList(raw: string) string[] {
+    if raw == "" { return [] }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func setOptStr(attrs: Json, key: string, val: string) Json {
+    if val != "" { return attrs.set(key, tfStr(val)) }
+    return attrs
+}
+
+func makeBlock(
+    resType: string,
+    resName: string,
+    attributes: Json,
+    importId: string,
+    region: string,
+    extraComments: string[]
+) Json {
+    var comments: string[] = []
+    if region != "" {
+        comments.push("Lives in " + region + ": use a provider alias for that region if it differs.")
+    }
+    for c in extraComments {
+        comments.push(c)
+    }
+    finalName := resName != "" ? resName : (importId != "" ? importId : resType)
+    var resObj = Json {
+        "type": resType,
+        name: finalName,
+        attributes,
+        importId
+    }
+    if comments.length > 0 {
+        resObj = resObj.set("comments", jsonValue(comments))
+    }
+    return Json { resource: resObj }
+}
+
+export func mapAlibabaTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    nameVal := fieldString(fields, "name")
+    name := nameVal != "" ? nameVal : resource.text("displayName")
+    region := fieldString(fields, "region")
+    bId := bareId(resource)
+
+    if rtId == "ecs-instance" {
+        instType := fieldString(fields, "instanceType")
+        image := fieldString(fields, "imageId")
+        vswitch := fieldString(fields, "vswitchId")
+        groups := csvList(fieldString(fields, "securityGroupIds"))
+        if instType == "" || image == "" || vswitch == "" || groups.length == 0 {
+            return jsonValue(null)
+        }
+        var sgItems: Json[] = []
+        for g in groups { sgItems.push(tfStr(g)) }
+        var attrs = Json {
+            instance_name: tfStr(name),
+            instance_type: tfStr(instType),
+            image_id: tfStr(image),
+            vswitch_id: tfStr(vswitch),
+            security_groups: tfList(sgItems)
+        }
+        attrs = setOptStr(attrs, "availability_zone", fieldString(fields, "zoneId"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptStr(attrs, "key_name", fieldString(fields, "keyPairName"))
+        bw := fieldNumber(fields, "internetMaxBandwidthOut")
+        if bw.kind() == "number" {
+            attrs = attrs.set("internet_max_bandwidth_out", tfNum(bw.asNum()))
+        }
+        return makeBlock("alicloud_instance", name, attrs, bId, region, [
+            "`image_id` is the image the instance launched from; changing it forces replacement."
+        ])
+    }
+
+    if rtId == "disk" {
+        if fieldString(fields, "diskType") == "system" { return jsonValue(null) }
+        zone := fieldString(fields, "zoneId")
+        size := fieldNumber(fields, "sizeGb")
+        if zone == "" || size.kind() != "number" { return jsonValue(null) }
+        var attrs = Json {
+            zone_id: tfStr(zone),
+            size: tfNum(size.asNum()),
+            disk_name: tfStr(name)
+        }
+        attrs = setOptStr(attrs, "category", fieldString(fields, "category"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        return makeBlock("alicloud_ecs_disk", name, attrs, bId, region, [])
+    }
+
+    if rtId == "snapshot" {
+        disk := fieldString(fields, "sourceDiskId")
+        if disk == "" { return jsonValue(null) }
+        var attrs = Json {
+            disk_id: tfStr(disk),
+            snapshot_name: tfStr(name)
+        }
+        days := fieldNumber(fields, "retentionDays")
+        if days.kind() == "number" {
+            attrs = attrs.set("retention_days", tfNum(days.asNum()))
+        }
+        return makeBlock("alicloud_ecs_snapshot", name, attrs, bId, region, [])
+    }
+
+    if rtId == "vpc" {
+        cidr := fieldString(fields, "cidrBlock")
+        if cidr == "" { return jsonValue(null) }
+        var attrs = Json {
+            vpc_name: tfStr(name),
+            cidr_block: tfStr(cidr)
+        }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        return makeBlock("alicloud_vpc", name, attrs, bId, region, [])
+    }
+
+    if rtId == "vswitch" {
+        vpc := fieldString(fields, "vpcId")
+        cidr := fieldString(fields, "cidrBlock")
+        zone := fieldString(fields, "zoneId")
+        if vpc == "" || cidr == "" || zone == "" { return jsonValue(null) }
+        var attrs = Json {
+            vswitch_name: tfStr(name),
+            vpc_id: tfStr(vpc),
+            cidr_block: tfStr(cidr),
+            zone_id: tfStr(zone)
+        }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        return makeBlock("alicloud_vswitch", name, attrs, bId, region, [])
+    }
+
+    if rtId == "security-group" {
+        var attrs = Json { security_group_name: tfStr(name) }
+        attrs = setOptStr(attrs, "vpc_id", fieldString(fields, "vpcId"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        return makeBlock("alicloud_security_group", name, attrs, bId, region, [
+            "Rules are separate alicloud_security_group_rule resources."
+        ])
+    }
+
+    if rtId == "eip" {
+        var attrs = Json {}
+        attrs = setOptStr(attrs, "address_name", fieldString(fields, "name"))
+        bw := fieldNumber(fields, "bandwidthMbps")
+        if bw.kind() == "number" {
+            attrs = attrs.set("bandwidth", tfStr(bw.asText()))
+        }
+        attrs = setOptStr(attrs, "internet_charge_type", fieldString(fields, "internetChargeType"))
+        return makeBlock("alicloud_eip_address", name, attrs, bId, region, [])
+    }
+
+    if rtId == "slb" {
+        var attrs = Json { load_balancer_name: tfStr(name) }
+        attrs = setOptStr(attrs, "address_type", fieldString(fields, "addressType"))
+        attrs = setOptStr(attrs, "load_balancer_spec", fieldString(fields, "spec"))
+        attrs = setOptStr(attrs, "vswitch_id", fieldString(fields, "vswitchId"))
+        return makeBlock("alicloud_slb_load_balancer", name, attrs, bId, region, [
+            "Listeners and backend servers are separate resources."
+        ])
+    }
+
+    if rtId == "rds-instance" {
+        engine := fieldString(fields, "engine")
+        version := fieldString(fields, "engineVersion")
+        cls := fieldString(fields, "instanceClass")
+        storage := fieldNumber(fields, "storageGb")
+        if engine == "" || version == "" || cls == "" || storage.kind() != "number" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            engine: tfStr(engine),
+            engine_version: tfStr(version),
+            instance_type: tfStr(cls),
+            instance_storage: tfNum(storage.asNum()),
+            instance_name: tfStr(name)
+        }
+        attrs = setOptStr(attrs, "vswitch_id", fieldString(fields, "vswitchId"))
+        attrs = setOptStr(attrs, "db_instance_storage_type", fieldString(fields, "storageType"))
+        return makeBlock("alicloud_db_instance", name, attrs, bId, region, [])
+    }
+
+    if rtId == "redis-instance" {
+        cls := fieldString(fields, "instanceClass")
+        if cls == "" { return jsonValue(null) }
+        var attrs = Json {
+            db_instance_name: tfStr(name),
+            instance_class: tfStr(cls)
+        }
+        attrs = setOptStr(attrs, "engine_version", fieldString(fields, "engineVersion"))
+        attrs = setOptStr(attrs, "vswitch_id", fieldString(fields, "vswitchId"))
+        attrs = setOptStr(attrs, "zone_id", fieldString(fields, "zoneId"))
+        return makeBlock("alicloud_kvstore_instance", name, attrs, bId, region, [])
+    }
+
+    if rtId == "oss-bucket" {
+        bucket := fieldString(fields, "name")
+        if bucket == "" { return jsonValue(null) }
+        var attrs = Json { bucket: tfStr(bucket) }
+        attrs = setOptStr(attrs, "storage_class", fieldString(fields, "storageClass"))
+        attrs = setOptStr(attrs, "redundancy_type", fieldString(fields, "redundancyType"))
+        attrs = setOptStr(attrs, "acl", fieldString(fields, "acl"))
+        return makeBlock("alicloud_oss_bucket", name, attrs, bucket, region, [])
+    }
+
+    if rtId == "dns-domain" {
+        domain := fieldString(fields, "name")
+        if domain == "" { return jsonValue(null) }
+        return makeBlock("alicloud_alidns_domain", name, Json { domain_name: tfStr(domain) }, domain, region, [])
+    }
+
+    if rtId == "dns-record" {
+        domain := fieldString(fields, "domain")
+        recType := fieldString(fields, "type")
+        val := fieldString(fields, "content")
+        rr := fieldString(fields, "name")
+        ext := resource.text("externalId")
+        slash := lastIndexOf(ext, "/")
+        recordId := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+        if domain == "" || recType == "" || val == "" || rr == "" || recordId == "" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            domain_name: tfStr(domain),
+            rr: tfStr(rr),
+            "type": tfStr(recType),
+            value: tfStr(val)
+        }
+        ttl := fieldNumber(fields, "ttl")
+        if ttl.kind() == "number" {
+            attrs = attrs.set("ttl", tfNum(ttl.asNum()))
+        }
+        priority := fieldNumber(fields, "priority")
+        if priority.kind() == "number" {
+            attrs = attrs.set("priority", tfNum(priority.asNum()))
+        }
+        return Json {
+            resource: Json {
+                "type": "alicloud_alidns_record",
+                name: rr + "_" + recType,
+                attributes: attrs,
+                importId: recordId
+            }
+        }
+    }
+
+    if rtId == "ram-user" {
+        userId := fieldString(fields, "userId")
+        userName := fieldString(fields, "name")
+        if userId == "" || userName == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(userName) }
+        attrs = setOptStr(attrs, "display_name", fieldString(fields, "displayName"))
+        attrs = setOptStr(attrs, "email", fieldString(fields, "email"))
+        attrs = setOptStr(attrs, "comments", fieldString(fields, "comments"))
+        return Json {
+            resource: Json {
+                "type": "alicloud_ram_user",
+                name: userName,
+                attributes: attrs,
+                importId: userId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func alibabaTerraformExport() Json {
+    return Json {
+        provider: Json { name: "alicloud", source: "aliyun/alicloud", version: "~> 1.293" },
+        providerConfig: Json {
+            access_key: tfRef("var.alicloud_access_key"),
+            secret_key: tfRef("var.alicloud_secret_key"),
+            region: tfRef("var.alicloud_region")
+        },
+        variables: [
+            Json { name: "alicloud_access_key", description: "AccessKey ID" },
+            Json { name: "alicloud_secret_key", description: "AccessKey secret", sensitive: true },
+            Json { name: "alicloud_region", description: "Region for the provider, e.g. ap-southeast-1" }
+        ],
+        supportedResourceTypeIds: [
+            "ecs-instance",
+            "disk",
+            "snapshot",
+            "vpc",
+            "vswitch",
+            "security-group",
+            "eip",
+            "slb",
+            "rds-instance",
+            "redis-instance",
+            "oss-bucket",
+            "dns-domain",
+            "dns-record",
+            "ram-user"
+        ]
+    }
+}

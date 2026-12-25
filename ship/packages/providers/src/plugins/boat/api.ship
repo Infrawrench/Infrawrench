@@ -1,0 +1,172 @@
+import { jsonValue, readJson } from "std/json"
+import { len, substring, startsWith, stripPrefix } from "std/str"
+import {
+    appendQuery,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func truncatedListMessage(path: string, items: number, pages: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    capStr := "" + pages + (pages == 1 ? " page" : " pages") + " (" + read + ")"
+    return "boat: " + path + " has more than Infrawrench reads. It stopped at " + capStr + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func apiBase() string {
+    return "https://boat.dev/api/v1"
+}
+
+export func makeBoatConfig(apiKey: string, org: string, caCert: string) Json {
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + apiKey
+    }
+    if org != "" {
+        headers = headers.set("X-Boat-Org", jsonValue(org))
+    }
+    return Json {
+        vendor: "boat",
+        baseUrl: apiBase(),
+        headers,
+        caCert
+    }
+}
+
+export func parseError(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        nested := parsed.get("error")
+        hasNested := nested.kind() == "object"
+        code := parsed.text("code") != "" ? parsed.text("code") : (hasNested ? nested.text("code") : "")
+        nestedMsg := hasNested ? nested.text("message") : (nested.kind() == "string" ? nested.asText() : "")
+        msg := parsed.text("message") != "" ? parsed.text("message") : nestedMsg
+        if msg != "" || code != "" {
+            return Json { code, message: msg != "" ? msg : code }
+        }
+    }
+    snippet := len(body) > 500 ? substring(body, 0, 500) : body
+    return Json { code: "", message: snippet != "" ? snippet : "(empty response)" }
+}
+
+func extractRawBody(status: number, path: string, errText: string) string {
+    prefix := "boat API error " + status + " for " + path + ": "
+    if startsWith(errText, prefix) {
+        return stripPrefix(errText, prefix)
+    }
+    return errText
+}
+
+export func boatRequest(
+    cfg: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    var opts = Json {
+        vendor: "boat",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    if extraHeaders.kind() == "object" {
+        opts = opts.set("extraHeaders", extraHeaders)
+    }
+    res := typedRestRequest(opts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return Json { ok: false, status: 0, code: "", error: res.text("error"), body: null }
+        }
+        rawBody := extractRawBody(status, path, res.text("error"))
+        parsed := parseError(rawBody)
+        return Json {
+            ok: false,
+            status,
+            code: parsed.text("code"),
+            error: "boat API error " + status + " for " + path + ": " + parsed.text("message"),
+            body: null
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        code: "",
+        error: "",
+        body: res.get("body")
+    }
+}
+
+export func boatGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return boatRequest(cfg, httpService, "GET", path, query, jsonValue(null), jsonValue(null))
+}
+
+export func boatPost(cfg: Json, httpService: HttpHostServices, path: string, body: Json, extraHeaders: Json) Json {
+    return boatRequest(cfg, httpService, "POST", path, jsonValue(null), body, extraHeaders)
+}
+
+export func boatPatch(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return boatRequest(cfg, httpService, "PATCH", path, jsonValue(null), body, jsonValue(null))
+}
+
+export func boatPut(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return boatRequest(cfg, httpService, "PUT", path, jsonValue(null), body, jsonValue(null))
+}
+
+export func boatDelete(cfg: Json, httpService: HttpHostServices, path: string, extraHeaders: Json) Json {
+    return boatRequest(cfg, httpService, "DELETE", path, jsonValue(null), jsonValue(null), extraHeaders)
+}
+
+export func listOf(resBody: Json, path: string, key: string) Json {
+    return requireListPage(resBody, "boat", path, key)
+}
+
+export func listSandboxesPaged(cfg: Json, httpService: HttpHostServices, extraQuery: Json) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    maxPages := 100
+    for pages < maxPages {
+        var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+        q = q.set("limit", jsonValue(200))
+        if cursor != "" {
+            q = q.set("cursor", jsonValue(cursor))
+        }
+        res := boatGet(cfg, httpService, "/sandboxes", q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), code: res.text("code"), items: [], error: res.text("error") }
+        }
+        pageBody := res.get("body")
+        checked := requireListPage(pageBody, "boat", "/sandboxes", "sandboxes")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, code: "", items: [], error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        pageInfo := pageBody.get("pageInfo")
+        hasMore := pageInfo.kind() == "object" && pageInfo.flag("hasMore")
+        nextCursor := pageInfo.kind() == "object" ? pageInfo.text("nextCursor") : ""
+        pages = pages + 1
+        if !hasMore || nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, status: 200, code: "", items: all, error: "" }
+        }
+        cursor = nextCursor
+    }
+    return Json { ok: false, status: 0, code: "", items: [], error: truncatedListMessage("/sandboxes", all.length, maxPages) }
+}
+
+export func listSandboxes(cfg: Json, httpService: HttpHostServices, withCost: bool) Json {
+    query := withCost ? Json { include: "cost" } : Json {}
+    return listSandboxesPaged(cfg, httpService, query)
+}

@@ -1,0 +1,434 @@
+import { SqlDb, sqlExec, sqlQuery } from "std/sql"
+import { getDomainRecord } from "./store"
+import { jsonValue, readJson } from "std/json"
+import { includes, sorted } from "std/collections"
+import { abs, floor, max, round } from "std/math"
+import { isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { eprintln } from "std/io"
+import { contains, indexOf, join, len, replace, split, startsWith, substring, toLower, trim } from "std/str"
+import { Principal, RouteContext } from "./types"
+import { currentUnixSec, hasPermission, memberAccess, secondsOf } from "./auth"
+import { findRow, rowsOrLog, findRows } from "./found"
+import { accountPlugin } from "./provider_call"
+import { appUrl, slackText } from "./deliver"
+import { accepted, request } from "./outbound"
+import { settleSlack } from "./chat_approvals"
+import { claimAction, resolveAction, runApproved, runTurn, settled } from "./chat_turn"
+import { Caller } from "./tool_call"
+import { jsonColumn } from "./auth"
+
+// What `/infrawrench` answers in Slack, and what pressing a button there does.
+// Everything runs as the Infrawrench account that Slack user linked, with that
+// person's own permissions and no more.
+
+const PICK = "infrawrench_status_pick"
+const USAGE = "*`/infrawrench` commands*\n• `/infrawrench costs`: this month's cloud spend so far\n• `/infrawrench status <resource>`: a resource's current status\n• `/infrawrench link`: link your Slack account to Infrawrench\n• `/infrawrench unlink`: remove that link"
+
+// Who is asking, and how to make them a link to connect their account.
+export struct Asker {
+    teamId: string
+    slackUserId: string
+    linkToken: (orgId: string) => string
+}
+
+struct Linked {
+    orgId: string
+    orgName: string
+    who: Principal
+}
+
+func section(text: string) Json { return Json { type: "section", text: Json { type: "mrkdwn", text } } }
+
+func onlyYou(text: string) Json { return Json { response_type: "ephemeral", text } }
+
+func withBlocks(text: string, blocks: Json[]) Json { return onlyYou(text).set("blocks", jsonValue(blocks)) }
+
+func workspaces(db: SqlDb, teamId: string) Json[] {
+    return rowsOrLog(db, "Slack workspaces", "SELECT i.organization_id, o.display_name FROM slack_installations i JOIN organizations o ON o.id = i.organization_id WHERE i.team_id = $1 AND i.deleted_at IS NULL ORDER BY o.display_name", [jsonValue(teamId)])
+}
+
+func linkedAs(ctx: RouteContext, asker: Asker) Linked[] {
+    var out: Linked[] = []
+    rows := rowsOrLog(
+        ctx.db,
+        "Slack links",
+        "SELECT l.organization_id, l.user_id, u.email, o.display_name FROM slack_user_links l JOIN organizations o ON o.id = l.organization_id JOIN organization_members m ON m.organization_id = l.organization_id AND m.user_id = l.user_id JOIN users u ON u.id = l.user_id WHERE l.team_id = $1 AND l.slack_user_id = $2 AND EXISTS (SELECT 1 FROM slack_installations i WHERE i.organization_id = l.organization_id AND i.team_id = l.team_id AND i.deleted_at IS NULL)",
+        [jsonValue(asker.teamId), jsonValue(asker.slackUserId)]
+    )
+    for row in rows {
+        orgId := row.text("organization_id")
+        userId := row.text("user_id")
+        access := memberAccess(ctx.services, orgId, userId, true)
+        if !access.member { continue }
+        var scopes: string[] = []
+        out.push(Linked {
+            orgId,
+            orgName: row.text("display_name"),
+            who: Principal {
+                authenticated: true, kind: "user", userId, email: row.text("email"), sessionId: "", orgId, role: access.role,
+                permissions: access.permissions, apiKeyId: "", agentId: "", scopes, refreshedSessionCookie: ""
+            }
+        })
+    }
+    return out
+}
+
+func askToLink(ctx: RouteContext, asker: Asker) Json {
+    var text = "*Your Slack account isn't linked to Infrawrench yet.*\nTo run commands or decide approvals from Slack, link it to your Infrawrench account (you'll be asked to sign in):"
+    for place in workspaces(ctx.db, asker.teamId) {
+        orgId := place.text("organization_id")
+        url := appUrl(ctx.services, "/api/slack/link?token=" + encodeUrlComponent(asker.linkToken(orgId)))
+        text = text + "\n• <" + url + "|Link your account to " + slackText(place.text("display_name")) + ">"
+    }
+    return withBlocks("Your Slack account isn't linked to Infrawrench yet.", [section(text + "\n_Link URLs expire after 15 minutes; run `/infrawrench link` for a fresh one._")])
+}
+
+func unlink(ctx: RouteContext, asker: Asker) Json {
+    return match sqlExec(ctx.db, "DELETE FROM slack_user_links WHERE team_id = $1 AND slack_user_id = $2", [jsonValue(asker.teamId), jsonValue(asker.slackUserId)]) {
+        ok(info) => onlyYou(info.num("rowCount") > 0 ? "Your Slack account has been unlinked from Infrawrench." : "Your Slack account wasn't linked to Infrawrench."),
+        err(e) => {
+            eprintln("Slack unlink: " + e.message)
+            return onlyYou("Your Slack account could not be unlinked. Try again shortly.")
+        },
+    }
+}
+
+// Do something in the app as this person. The answer is `{status, body}`.
+func actAs(ctx: RouteContext, linked: Linked, method: string, path: string, body: Json) Json {
+    if ctx.act == null { return Json { status: 503, body: Json { error: "This cannot be done from Slack on this server." } } }
+    act := ctx.act
+    reply := act(linked.who, method, "/api/org/" + linked.orgId + path, body)
+    return Json { status: reply.status(), body: readJson(reply.bodyText()) }
+}
+
+func worked(answer: Json) bool { return answer.num("status") >= 200 && answer.num("status") < 300 }
+
+func money(amount: number, currency: string) string {
+    shown := numberText(amount, "en-US", currency, 2, 2)
+    return shown != "" ? shown : numberText(amount, "en-US", "", 2, 2) + " " + currency
+}
+
+func costsOf(ctx: RouteContext, linked: Linked, named: bool) string {
+    today := substring(isoFromMillis(currentUnixSec(ctx.services) * 1000), 0, 10)
+    months := ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    var month = ""
+    var n = 0
+    for name in months {
+        n = n + 1
+        if (n < 10 ? "0" : "") + n == substring(today, 5, 7) { month = name }
+    }
+    heading := "*" + (named ? slackText(linked.orgName) : "Cloud costs") + ", " + month + ", month to date*"
+    answer := actAs(ctx, linked, "POST", "/costs/query", Json {
+        "from": substring(today, 0, 8) + "01", to: today, binning: "daily", groupBy: "service", filters: [], topN: 5, comparePreviousPeriod: true, forecast: false
+    })
+    body := answer.get("body")
+    if !worked(answer) { return heading + "\nCouldn't compute costs: " + slackText(body.text("error") != "" ? body.text("error") : "cost data is unavailable right now. Try the dashboard.") }
+    totals := body.get("totals")
+    currencies := totals.keys()
+    if currencies.length == 0 { return heading + "\nNo spend recorded yet this month." }
+    var lines = [heading]
+    for currency in currencies {
+        total := totals.num(currency)
+        before := body.get("previousTotals").num(currency)
+        var than = ""
+        if before > 0 {
+            percent := round((total - before) * 100 / before)
+            than = percent == 0 ? " (level with the previous period)" : " (" + (percent > 0 ? "▲" : "▼") + " " + abs(percent) + "% vs the previous period)"
+        }
+        lines.push("Total: *" + money(total, currency) + "*" + than)
+    }
+    var top: Json[] = []
+    for series in body.rows("series") {
+        var sum = 0
+        for point in series.rows("points") { sum = sum + point.num("amount") }
+        if sum > 0 { top.push(Json { label: series.text("label"), currency: series.text("currency"), sum }) }
+    }
+    var shown = 0
+    for series in sorted(top, (a: Json, b: Json) => b.num("sum") - a.num("sum")) {
+        if shown == 5 { break }
+        if shown == 0 { lines.push("Top services:") }
+        shown = shown + 1
+        lines.push("• " + slackText(series.text("label")) + ": " + money(series.num("sum"), series.text("currency")))
+    }
+    lines.push("<" + appUrl(ctx.services, "/org/" + linked.orgId + "/costs") + "|Open the costs dashboard>")
+    return join(lines, "\n")
+}
+
+func allowedIn(all: Linked[], permission: string) Linked[] {
+    var out: Linked[] = []
+    for linked in all { if hasPermission(linked.who, permission) { out.push(linked) } }
+    return out
+}
+
+func ago(then: number, now: number) string {
+    if !(then > 0) { return "never" }
+    seconds := max(0, now - then)
+    if seconds < 60 { return "just now" }
+    count := seconds < 3600 ? floor(seconds / 60) : (seconds < 86400 ? floor(seconds / 3600) : floor(seconds / 86400))
+    unit := seconds < 3600 ? "minute" : (seconds < 86400 ? "hour" : "day")
+    return count + " " + unit + (count == 1 ? "" : "s") + " ago"
+}
+
+func resourceCard(ctx: RouteContext, orgId: string, resourceId: string) Json {
+    found := findRow(
+        ctx.db,
+        "SELECT r.display_name, r.account_id, r.plugin_id, r.resource_type_id, r.last_synced_at, a.display_name AS account FROM resources r LEFT JOIN accounts a ON a.id = r.account_id WHERE r.id = $1 AND r.organization_id = $2 AND r.deleted_at IS NULL",
+        [jsonValue(resourceId), jsonValue(orgId)]
+    )
+    if found.problem != "" { return onlyYou("Resources can't be looked up right now. Try again shortly.") }
+    row := found.row
+    if !row.present() { return onlyYou("That resource no longer exists.") }
+    pluginId := row.text("plugin_id")
+    typeId := row.text("resource_type_id")
+    var provider = pluginId
+    var kind = typeId
+    match accountPlugin(ctx.services, pluginId) {
+        null => {},
+        plugin => {
+            provider = plugin.manifest.text("displayName")
+            for entry in plugin.resourceTypes { if entry.text("id") == typeId && entry.text("displayName") != "" { kind = entry.text("displayName") } }
+        },
+    }
+    now := currentUnixSec(ctx.services)
+    synced := ago(secondsOf(row, "last_synced_at"), now)
+    var text = "*" + slackText(row.text("display_name")) + "*\n" + slackText(kind) + " · " + slackText(provider) + (row.text("account") != "" ? " · account " + slackText(row.text("account")) : "") + "\nSynced: " + synced
+    changes := rowsOrLog(ctx.db, "Slack status", "SELECT change_kind, diff, created_at FROM resource_changes WHERE resource_id = $1 ORDER BY created_at DESC LIMIT 1", [jsonValue(resourceId)])
+    for change in changes {
+        fields := change.get("diff").kind() == "string" ? readJson(change.text("diff")).list().length : change.get("diff").list().length
+        text = text + "\nLast change: " + change.text("change_kind") + (change.text("change_kind") == "updated" && fields > 0 ? " (" + fields + " field" + (fields == 1 ? "" : "s") + ")" : "") + ", " + ago(secondsOf(change, "created_at"), now)
+    }
+    text = text + "\n<" + appUrl(ctx.services, "/org/" + orgId + "/resources/" + encodeUrlComponent(pluginId) + "/" + encodeUrlComponent(typeId) + "/" + encodeUrlComponent(resourceId) + "?accountId=" + encodeUrlComponent(row.text("account_id"))) + "|View in Infrawrench>"
+    return withBlocks(row.text("display_name") + ", synced " + synced, [section(text)])
+}
+
+func statusOf(ctx: RouteContext, linked: Linked[], query: string) Json {
+    if query == "" { return onlyYou("Usage: `/infrawrench status <resource name>`") }
+    allowed := allowedIn(linked, "resources:read")
+    if allowed.length == 0 { return onlyYou("You need the resources:read permission to look up resources.") }
+    wanted := toLower(query)
+    var words: string[] = []
+    for word in split(wanted, " ") { if word != "" { words.push(word) } }
+    var hits: Json[] = []
+    for place in allowed {
+        var args = [jsonValue(place.orgId)]
+        var tests: string[] = []
+        for word in words {
+            args.push(jsonValue("%" + replace(replace(replace(word, "\\", "\\\\"), "%", "\\%"), "_", "\\_") + "%"))
+            tests.push("LOWER(display_name) LIKE $" + args.length + " ESCAPE '\\'")
+        }
+        found := findRows(ctx.db, "SELECT id, display_name FROM resources WHERE organization_id = $1 AND deleted_at IS NULL AND (" + join(tests, " OR ") + ") LIMIT 200", args)
+        if found.problem != "" {
+            eprintln("Slack status: " + found.problem)
+            return onlyYou("Resources can't be looked up right now. Try again shortly.")
+        }
+        for row in found.rows {
+            name := toLower(row.text("display_name"))
+            var all = true
+            for word in words { if !contains(name, word) { all = false } }
+            score := name == wanted ? 100 : (startsWith(name, wanted) ? 80 : (contains(name, wanted) ? 60 : (all ? 40 : 20)))
+            hits.push(Json { o: place.orgId, r: row.text("id"), org: place.orgName, name: row.text("display_name"), score })
+        }
+    }
+    ranked := sorted(hits, (a: Json, b: Json) => a.num("score") != b.num("score") ? b.num("score") - a.num("score") : len(a.text("name")) - len(b.text("name")))
+    if ranked.length == 0 { return onlyYou("No resource matching “" + query + "” found.") }
+    best := ranked[0]
+    if ranked.length == 1 || (best.num("score") >= 60 && best.num("score") > ranked[1].num("score")) { return resourceCard(ctx, best.text("o"), best.text("r")) }
+    var several = false
+    for hit in ranked { if hit.text("o") != best.text("o") { several = true } }
+    var text = "*Multiple resources match “" + slackText(query) + "”*: pick one:"
+    var buttons: Json[] = []
+    for hit in ranked {
+        if buttons.length == 5 { break }
+        text = text + "\n• " + slackText(hit.text("name")) + (several ? " · " + slackText(hit.text("org")) : "")
+        buttons.push(Json { type: "button", text: Json { type: "plain_text", text: substring(hit.text("name"), 0, 75) }, action_id: PICK + "_" + buttons.length, value: Json { o: hit.text("o"), r: hit.text("r") }.encode() })
+    }
+    return withBlocks("Multiple resources match “" + query + "”. Pick one.", [section(text), Json { type: "actions", elements: buttons }])
+}
+
+export func answerCommand(ctx: RouteContext, asker: Asker, text: string) Json {
+    if workspaces(ctx.db, asker.teamId).length == 0 {
+        return onlyYou("This Slack workspace isn't connected to an Infrawrench organization. Connect it from Settings → Notifications in Infrawrench.")
+    }
+    said := trim(text)
+    space := indexOf(said, " ")
+    command := toLower(space < 0 ? said : substring(said, 0, space))
+    rest := space < 0 ? "" : trim(substring(said, space + 1, len(said)))
+    if command == "link" { return askToLink(ctx, asker) }
+    if command == "unlink" { return unlink(ctx, asker) }
+    if command == "" || command == "help" { return withBlocks("Infrawrench commands", [section(USAGE)]) }
+    if command != "costs" && command != "status" { return withBlocks("Unknown command `" + command + "`.", [section(USAGE)]) }
+    linked := linkedAs(ctx, asker)
+    if linked.length == 0 { return askToLink(ctx, asker) }
+    if command == "status" { return statusOf(ctx, linked, rest) }
+    allowed := allowedIn(linked, "costs:read")
+    if allowed.length == 0 { return onlyYou("You need the costs:read permission to see cost summaries.") }
+    var blocks: Json[] = []
+    for place in allowed { blocks.push(section(costsOf(ctx, place, allowed.length > 1))) }
+    return withBlocks("Cloud costs, month to date", blocks)
+}
+
+// A button's answer, or a missing value when there is nothing to say.
+// Runs what was approved, tells the other Slack messages, and lets the
+// conversation carry on once nothing in it is waiting.
+func carryOut(ctx: RouteContext, call: Caller, row: Json, approved: bool, name: string) void {
+    if approved { _lost := runApproved(call, row) }
+    settleSlack(ctx.services, call.who.orgId, row.text("id"), row.text("tool_name"), jsonColumn(row, "tool_input"), approved, name, "Slack")
+    if settled(call, call.messageId) {
+        runTurn(call, "", (event: Json) => { if event.text("type") == "error" { eprintln("[slack] the chat could not carry on: " + event.text("message")) } })
+    }
+}
+
+func decideChat(ctx: RouteContext, linked: Linked, id: string, approved: bool) Json {
+    row := findRow(ctx.db, "SELECT p.*, c.user_id AS owner_user FROM chat_pending_actions p JOIN chat_conversations c ON c.id = p.conversation_id WHERE p.id = $1 AND c.organization_id = $2", [jsonValue(id), jsonValue(linked.orgId)]).row
+    if !row.present() { return onlyYou("This approval request no longer exists.") }
+    if row.text("owner_user") != linked.who.userId { return onlyYou("Only the conversation owner can decide this agent action.") }
+    if !hasPermission(linked.who, "chat:write") { return onlyYou("You need the chat:write permission in " + slackText(linked.orgName) + " to decide this action.") }
+    if row.text("tool_name") == "ask_question" { return onlyYou("Open Infrawrench to answer this one.") }
+    if row.text("status") != "pending" { return onlyYou("This action has already been resolved (" + row.text("status") + ").") }
+    call := Caller { ctx, who: linked.who, source: "chat", conversationId: row.text("conversation_id"), messageId: row.text("message_id") }
+    if !claimAction(call, id, approved ? "approved" : "rejected") { return onlyYou("This action has already been resolved.") }
+    person := findRow(ctx.db, "SELECT display_name FROM users WHERE id = $1", [jsonValue(linked.who.userId)]).row
+    name := person.text("display_name") != "" ? person.text("display_name") : linked.who.email
+    if !approved {
+        lost := resolveAction(call, id, "rejected", "Denied from Slack by " + name + ".", true)
+        if lost != "" { eprintln("[slack] a denial could not be saved: " + lost) }
+    }
+    // Slack waits three seconds for an answer; a tool can take minutes.
+    _going := spawn carryOut(ctx, call, row, approved, name)
+    return onlyYou(approved ? "Approved." : "Denied.")
+}
+
+export func answerButton(ctx: RouteContext, asker: Asker, action: string, value: Json) Json {
+    nothing := jsonValue(null)
+    orgId := value.text("o")
+    if orgId == "" { return nothing }
+    var found: Linked[] = []
+    for linked in linkedAs(ctx, asker) { if linked.orgId == orgId { found.push(linked) } }
+    if found.length == 0 { return askToLink(ctx, asker) }
+    linked := found[0]
+
+    if startsWith(action, PICK) {
+        if !hasPermission(linked.who, "resources:read") { return onlyYou("You need the resources:read permission to look up resources.") }
+        return resourceCard(ctx, orgId, value.text("r")).set("replace_original", jsonValue(true))
+    }
+
+    if action == "infrawrench_alert_ack" {
+        answer := actAs(ctx, linked, "POST", "/alert-rules/deliveries/" + encodeUrlComponent(value.text("d")) + "/ack", Json {})
+        body := answer.get("body")
+        if answer.num("status") == 403 { return onlyYou("You need the org:settings:write permission to acknowledge alerts.") }
+        if answer.num("status") == 404 { return onlyYou("That alert is no longer waiting on an acknowledgement.") }
+        if !worked(answer) { return onlyYou("The alert could not be acknowledged: " + body.text("error")) }
+        if body.flag("acknowledged") { return onlyYou("Acknowledged. Escalation for \"" + slackText(body.text("title") != "" ? body.text("title") : "this alert") + "\" is cancelled.") }
+        if body.text("reason") == "already_escalated" { return onlyYou("That alert already escalated. The escalation channel has been notified.") }
+        return onlyYou(body.text("reason") == "not_pending" ? "That alert is no longer waiting on an acknowledgement." : "Someone already acknowledged that alert.")
+    }
+
+    if includes(["infrawrench_anomaly_expected", "infrawrench_anomaly_unexpected"], action) {
+        if !hasPermission(linked.who, "costs:write") { return onlyYou("You need the costs:write permission to give anomaly feedback.") }
+        verdict := action == "infrawrench_anomaly_expected" ? "expected" : "unexpected"
+        // A reason or a note given before stays.
+        given := getDomainRecord(ctx.db, "cost_anomalies", orgId, value.text("a")).get("feedback")
+        var feedback = Json { verdict }
+        for part in ["reason", "note"] { if given.text(part) != "" { feedback = feedback.set(part, given.get(part)) } }
+        answer := actAs(ctx, linked, "POST", "/costs/anomalies/" + encodeUrlComponent(value.text("a")) + "/feedback", feedback)
+        if answer.num("status") == 404 { return onlyYou("That anomaly no longer exists.") }
+        if !worked(answer) { return onlyYou(slackText(answer.get("body").text("error") != "" ? answer.get("body").text("error") : "That could not be saved. Try again in Infrawrench.")) }
+        anomaly := answer.get("body").get("anomaly")
+        person := findRow(ctx.db, "SELECT display_name FROM users WHERE id = $1", [jsonValue(linked.who.userId)]).row
+        who := slackText(person.text("display_name") != "" ? person.text("display_name") : linked.who.email)
+        page := appUrl(ctx.services, "/org/" + orgId + "/costs")
+        next := verdict == "expected" ? "<" + page + "|Add a recurring suppression> if this will happen again." : "<" + page + "|Open it in Infrawrench> to file it in Jira or Linear."
+        return Json { response_type: "in_channel", replace_original: false, text: who + " marked the " + slackText(anomaly.text("dimensionKey") + " on " + anomaly.text("day")) + " anomaly as *" + verdict + "*. " + next }
+    }
+
+    if includes(["infrawrench_approval_approve", "infrawrench_approval_deny"], action) {
+        verb := action == "infrawrench_approval_approve" ? "approve" : "deny"
+        kind := value.text("k")
+        id := encodeUrlComponent(value.text("a"))
+        if kind == "chat" { return decideChat(ctx, linked, value.text("a"), verb == "approve") }
+        path := kind == "workflow" ? "/workflow-approvals/" : (kind == "access" ? "/access-requests/" : (kind == "jit" ? "/jit-access/requests/" : ""))
+        if path == "" || id == "" { return onlyYou("Open Infrawrench to decide this one.") }
+        answer := actAs(ctx, linked, "POST", path + id + "/" + verb + "?via=slack", Json {})
+        if worked(answer) { return onlyYou(verb == "approve" ? "Approved." : "Denied.") }
+        if answer.num("status") == 404 { return onlyYou("This request no longer exists.") }
+        return onlyYou(slackText(answer.get("body").text("error") != "" ? answer.get("body").text("error") : "That could not be decided. Try again in Infrawrench."))
+    }
+    return nothing
+}
+
+export func replyToSlack(ctx: RouteContext, responseUrl: string, message: Json) void {
+    // Slack only ever hands out addresses on its own domain.
+    if !startsWith(responseUrl, "https://hooks.slack.com/") || !message.present() { return }
+    reply := request(ctx.services, "POST", responseUrl, Json { "Content-Type": "application/json; charset=utf-8" }, message.encode())
+    if !accepted(reply) { eprintln("Slack did not take a reply: HTTP " + reply.num("status")) }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { Dict, dict } from "std/collections"
+    import { httpJson, makeHttpRequest } from "std/http"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { ApiServices, Domain, Route, paramOf } from "./types"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_slack_user_can_do_what_their_own_account_can() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org'), ('other', 'Other')",
+            "INSERT INTO users (id, email) VALUES ('boss', 'boss@app.test'), ('new', 'new@app.test')",
+            "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('m1', 'o', 'boss', 'owner'), ('m2', 'o', 'new', 'nobody')",
+            "INSERT INTO slack_installations (id, organization_id, team_id, team_name, bot_user_id, scopes, encrypted_bot_token, bot_token_iv) VALUES ('i', 'o', 'T', 'Team', 'B', '', 'x', 'x')",
+            "INSERT INTO slack_user_links (id, organization_id, team_id, slack_user_id, user_id) VALUES ('l1', 'o', 'T', 'UBOSS', 'boss'), ('l2', 'o', 'T', 'UNEW', 'new'), ('l3', 'other', 'T', 'UBOSS', 'boss')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'aws', 'Main', 'x', 'x')",
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name) VALUES ('r1', 'o', 'a', 'aws', 'ec2', 'web <1>'), ('r2', 'o', 'a', 'aws', 'ec2', 'web 2')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        services := ApiServices {
+            db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices { request: (_req: Json) => Json { status: 200, body: "ok" } } }
+        }
+        answers := dict<string>()
+        ask := (who: string, text: string) => answerCommand(contextFor(services, answers), Asker { teamId: "T", slackUserId: who, linkToken: (orgId: string) => "tok-" + orgId }, text)
+        press := (who: string, action: string, value: Json) => answerButton(contextFor(services, answers), Asker { teamId: "T", slackUserId: who, linkToken: (orgId: string) => "tok-" + orgId }, action, value)
+
+        assert(contains(ask("USTRANGER", "status web").encode(), "/api/slack/link?token=tok-o"))
+        assert(contains(ask("UNEW", "status web").text("text"), "resources:read"))
+        assertEq(ask("UBOSS", "status web").rows("blocks").length, 2)
+        assert(contains(ask("UBOSS", "status web <1>").encode(), "web &lt;1&gt;"))
+        assert(contains(ask("UBOSS", "status 100%").text("text"), "No resource"))
+
+        // A press runs as the person who pressed it, and only where they belong.
+        assertEq(press("UBOSS", "infrawrench_approval_approve", Json { k: "workflow", a: "w1", o: "o" }).text("text"), "Approved.")
+        assertEq(answers.getOr("w1", ""), "boss")
+        assert(contains(press("UNEW", "infrawrench_approval_approve", Json { k: "workflow", a: "w2", o: "o" }).text("text"), "Missing permission"))
+        assert(!answers.has("w2"))
+        assert(contains(press("UBOSS", "infrawrench_approval_approve", Json { k: "workflow", a: "w3", o: "other" }).text("text"), "isn't linked"))
+
+        assert(contains(ask("UBOSS", "unlink").text("text"), "has been unlinked"))
+        assert(contains(ask("UBOSS", "unlink").text("text"), "wasn't linked"))
+    }
+
+    // What a handler is given by the router, taken from inside a request.
+    func contextFor(services: ApiServices, answers: Dict<string>) RouteContext {
+        var held: RouteContext[] = []
+        router := makeApiRouter([Domain { name: "t", routes: [
+            Route { method: "GET", pattern: "/hook", auth: "public", permission: "", handler: (ctx: RouteContext) => {
+                held.push(ctx)
+                return httpJson(200, Json {}, Json {})
+            } },
+            Route { method: "POST", pattern: "/api/org/:orgId/workflow-approvals/:id/approve", auth: "org", permission: "workflows:approve", handler: (ctx: RouteContext) => {
+                answers.put(paramOf(ctx, "id"), ctx.principal.userId)
+                return httpJson(200, Json {}, Json {})
+            } }
+        ] }], services)
+        handle := router.handle
+        _reply := handle(makeHttpRequest("GET", "https://app.test/hook", Json {}, ""))
+        return held[0]
+    }
+}

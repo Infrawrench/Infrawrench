@@ -1,0 +1,31 @@
+import { trim, indexOf, substring, len } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+export func flyRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    if resource.text("resourceTypeId") != "machine" { return [] }
+    fields := resource.get("fields")
+    extId := trim(resource.text("externalId"))
+    slash := indexOf(extId, "/")
+    appField := remediationField(fields, "appName")
+    app := appField != "" ? appField : (slash > 0 ? substring(extId, 0, slash) : "")
+    machine := slash >= 0 ? substring(extId, slash + 1, len(extId)) : extId
+    if app == "" || machine == "" { return [] }
+    cmdArgs := shellQuote(machine) + " --app " + shellQuote(app)
+    return [
+        Json {
+            tool: "fly",
+            command: "fly machine stop " + cmdArgs,
+            description: "Stop the Machine; compute billing stops while its root filesystem storage keeps billing.",
+            destructive: false
+        },
+        Json {
+            tool: "fly",
+            command: "fly machine start " + cmdArgs,
+            description: "Start the Machine again (this also resumes a suspended Machine).",
+            destructive: false
+        }
+    ]
+}

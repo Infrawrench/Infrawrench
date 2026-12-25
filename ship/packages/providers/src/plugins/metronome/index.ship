@@ -1,0 +1,154 @@
+import { f, o, rt, caCertCredentialField } from "@infrawrench/ship-plugin-base"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { businessMetricSourceDeclaration } from "./business_metric"
+import { createMetronomeClient } from "./client"
+
+func logoSvg() string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#AEE671\"/>\n  <g transform=\"translate(19.43,26) scale(2.4)\" fill=\"#0D171A\">\n    <path d=\"M19.902 5.28302H16.7176V16.0377H19.902V5.28302Z\"/>\n    <path d=\"M14.3294 9.24528H11.1451V20H14.3294V9.24528Z\"/>\n    <path d=\"M8.75686 3.01887H5.57255V13.7736H8.75686V3.01887Z\"/>\n    <path d=\"M3.18431 0H0V20H3.18431V0Z\"/>\n    <path d=\"M25.4745 0H22.2902V20H25.4745V0Z\"/>\n  </g>\n</svg>"
+}
+
+export func customerResourceType() Json {
+    return rt(Json {
+        name: "Customer",
+        plural: "Customers",
+        id: "customer",
+        description: "A customer in Metronome, with its ingest aliases, custom fields and recent invoices. Usage and revenue per customer can be imported as a business metric.",
+        fields: [
+            f("customerId", "Customer ID", Json { editable: false }),
+            f("name", "Name", Json { editable: false }),
+            f("ingestAliases", "Ingest Aliases", Json { required: false, editable: false }),
+            f("salesforceAccountId", "Salesforce Account ID", Json { required: false, editable: false }),
+            f("billableStatus", "Billable Status", Json { required: false, editable: false }),
+            f("customFields", "Custom Fields", Json { required: false, editable: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false, editable: false }),
+            f("updatedAt", "Updated", Json { showcase: true, required: false, editable: false })
+        ],
+        outputs: [
+            o("customerId", "Customer ID", Json {
+                description: "The Metronome customer id, accepted in place of an ingest alias in usage events."
+            }),
+            o("ingestAlias", "Primary Ingest Alias", Json {
+                description: "The first alias usage events can carry for this customer."
+            })
+        ],
+        supportsCreate: false,
+        supportsDelete: false,
+        iconKey: "user"
+    })
+}
+
+export func billableMetricResourceType() Json {
+    return rt(Json {
+        name: "Billable Metric",
+        plural: "Billable Metrics",
+        id: "billable-metric",
+        description: "A Metronome billable metric: the event filters, property filters and aggregation that turn usage events into a billed quantity. Its daily usage can be imported as a business metric.",
+        fields: [
+            f("metricId", "Metric ID", Json { editable: false }),
+            f("name", "Name", Json { editable: false }),
+            f("aggregationType", "Aggregation", Json { required: false, editable: false }),
+            f("aggregationKey", "Aggregation Key", Json { required: false, editable: false }),
+            f("eventTypes", "Event Types", Json { required: false, editable: false }),
+            f("excludedEventTypes", "Excluded Event Types", Json { required: false, editable: false }),
+            f("groupKeys", "Group Keys", Json { required: false, editable: false }),
+            f("sql", "SQL", Json { required: false, editable: false })
+        ],
+        outputs: [
+            o("metricId", "Metric ID", Json {
+                description: "The billable metric id Metronome's usage API filters by."
+            })
+        ],
+        supportsCreate: false,
+        supportsDelete: false,
+        iconKey: "dashboard"
+    })
+}
+
+export func manifest() Json {
+    return Json {
+        id: "metronome",
+        egressHosts: ["api.metronome.com"],
+        displayName: "Metronome",
+        description: "Metronome usage-based billing: lists customers and billable metrics, and imports a billable metric's daily usage or each day's invoiced revenue as a business metric for unit costs.",
+        logoSvg: logoSvg(),
+        credentialFields: [
+            Json {
+                key: "apiToken",
+                label: "API Token",
+                description: "A Metronome API token, created in the Metronome app under Developer, then API tokens. A token keeps its creator's permissions. Infrawrench only reads, so a read-only token works.",
+                sensitive: true,
+                helpLink: Json {
+                    label: "Create a Metronome API token",
+                    url: "https://docs.metronome.com/api-reference/authentication"
+                }
+            },
+            caCertCredentialField()
+        ],
+        businessMetricSource: businessMetricSourceDeclaration()
+    }
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: [customerResourceType(), billableMetricResourceType()],
+        createClient: (creds: Json, services: HostServices) => createMetronomeClient(creds, services),
+        testCredentials: Json { apiToken: "test-metronome-token" }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "metronome")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "metronome should declare resourceTypes")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: Json { data: [], next_page: null }.encode()
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock HTTP")
+                assertEq(replyJson(listReply).list().length, 0)
+
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":cust-1",
+                    pluginId: "metronome",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "Acme Corp",
+                    externalId: "cust-1",
+                    fields: Json { customerId: "cust-1", name: "Acme Corp" },
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+}

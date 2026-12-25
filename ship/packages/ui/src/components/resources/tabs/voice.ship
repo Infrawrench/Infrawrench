@@ -1,0 +1,92 @@
+import { len } from "std/str"
+import { sleep } from "std/time"
+[cfg(target = "ts")]
+import { indexOf, substring } from "std/str"
+[cfg(target = "ts")]
+import { JsValue, call, construct, jsCallback, jsDeferred, jsGlobal, jsUndefined, jsValue, sync } from "std/js"
+
+// Playing and recording sound, in a browser. Each goes on for as long as
+// `going` says so.
+
+export func bytesIn(base64: string) number {
+    size := len(base64)
+    if size == 0 { return 0 }
+    return size / 4 * 3 - (base64[size - 1] != "=" ? 0 : base64[size - 2] == "=" ? 2 : 1)
+}
+
+[cfg(target = "ts")]
+export func canPlay() bool { return jsGlobal("Audio").present() }
+
+[cfg(not(target = "ts"))]
+export func canPlay() bool { return false }
+
+[cfg(target = "ts")]
+export func canRecord() bool { return jsGlobal("MediaRecorder").present() && jsGlobal("navigator").get("mediaDevices").present() }
+
+[cfg(not(target = "ts"))]
+export func canRecord() bool { return false }
+
+// Returns why it could not be played, or "".
+[cfg(target = "ts")]
+export func play(mime: string, data: string, going: () => bool) string {
+    decode := jsGlobal("atob")
+    raw := sync(decode(data))
+    if raw.failed() { return "This clip could not be read." }
+    bytes := sync(jsGlobal("Uint8Array").from(raw, jsCallback((args: JsValue[]) => sync(args[0].codePointAt(0)))))
+    parts := sync(jsGlobal("Array").of(bytes))
+    url := sync(jsGlobal("URL").createObjectURL(construct(jsGlobal("Blob")(parts, jsValue(Json { "type": mime })))))
+    sound := construct(jsGlobal("Audio")(url))
+    started := call(sound.play())
+    var problem = started.failed() ? "This browser cannot play the clip. Download it instead." : ""
+    for problem == "" && going() && !sound.flag("ended") { sleep(200) }
+    sync(sound.pause())
+    sync(jsGlobal("URL").revokeObjectURL(url))
+    return problem
+}
+
+[cfg(not(target = "ts"))]
+export func play(_mime: string, _data: string, _going: () => bool) string { return "Download the clip to play it." }
+
+// {data, type} once `going` says to stop, or {error}. `started` is told when the microphone is on.
+[cfg(target = "ts")]
+export func recordSound(started: () => void, going: () => bool) Json {
+    stream := call(jsGlobal("navigator").get("mediaDevices").getUserMedia(jsValue(Json { audio: true })))
+    if stream.failed() { return Json { "error": "Could not start recording: " + stream.text("message") } }
+    recorder := construct(jsGlobal("MediaRecorder")(stream))
+    chunks := sync(jsGlobal("Array").of())
+    done := jsDeferred()
+    sync(recorder.addEventListener("dataavailable", jsCallback((args: JsValue[]) => { sync(chunks.push(args[0].get("data"))); return jsUndefined() })))
+    sync(recorder.addEventListener("stop", jsCallback((_args: JsValue[]) => { sync(done.resolve(true)); return jsUndefined() })))
+    sync(recorder.start())
+    started()
+    for going() && recorder.text("state") == "recording" { sleep(100) }
+    if recorder.text("state") != "inactive" { sync(recorder.stop()) }
+    call(done.wait())
+    tracks := sync(stream.getTracks())
+    for track in tracks.list() { sync(track.stop()) }
+    // Browsers disagree on the format, and the provider has to be told the real one.
+    mime := recorder.text("mimeType") != "" ? recorder.text("mimeType") : "audio/webm"
+    reader := construct(jsGlobal("FileReader")())
+    read := jsDeferred()
+    sync(reader.addEventListener("loadend", jsCallback((_args: JsValue[]) => { sync(read.resolve(true)); return jsUndefined() })))
+    sync(reader.readAsDataURL(construct(jsGlobal("Blob")(chunks, jsValue(Json { "type": mime })))))
+    call(read.wait())
+    url := reader.text("result")
+    at := indexOf(url, ";base64,")
+    if at < 0 || at + 8 == len(url) { return Json { "error": "Nothing was recorded." } }
+    return Json { data: substring(url, at + 8, len(url)), "type": mime }
+}
+
+[cfg(not(target = "ts"))]
+export func recordSound(_started: () => void, _going: () => bool) Json { return Json { "error": "Microphone recording needs a browser with MediaRecorder. Upload a clip instead." } }
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { utf8 } from "std/bytes"
+
+    [test]
+    func a_clip_is_measured_without_decoding_it() {
+        for text in ["", "a", "ab", "abc", "abcd"] { assertEq(bytesIn(utf8(text).base64()), len(text)) }
+    }
+}

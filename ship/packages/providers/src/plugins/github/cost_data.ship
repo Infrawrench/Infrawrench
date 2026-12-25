@@ -1,0 +1,206 @@
+import { jsonValue } from "std/json"
+import { round } from "std/math"
+import { dict, reversed } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { statusOf } from "./api"
+import { normalizeId, productLabel } from "./products"
+import {
+    billedCostCenters,
+    fetchCostCenters,
+    fetchDeletedCostCenters,
+    fetchMonthItems,
+    isoDay,
+    monthsBetween
+} from "./usage"
+
+const CURRENCY = "USD"
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+func setupLink(ctx: Json) Json {
+    owner := ctx.get("owner")
+    webUrl := ctx.get("host").text("webUrl")
+    encSlug := pathEncode(owner.text("slug"))
+    if owner.text("kind") == "org" {
+        return Json {
+            label: "Organization billing",
+            url: webUrl + "/organizations/" + encSlug + "/settings/billing"
+        }
+    }
+    return Json {
+        label: "Enterprise billing",
+        url: webUrl + "/enterprises/" + encSlug + "/billing"
+    }
+}
+
+export func costSetupErrorFor(ctx: Json, errRes: Json) Json {
+    st := statusOf(errRes)
+    owner := ctx.get("owner")
+    slug := owner.text("slug")
+    isOrg := owner.text("kind") == "org"
+    who := isOrg ? "organization" : "enterprise"
+    if st == 401 {
+        return Json {
+            ok: false,
+            setupError: true,
+            setupLink: setupLink(ctx),
+            error: "GitHub rejected the token. It may have expired or been revoked; update it with Edit credentials."
+        }
+    }
+    if st == 403 {
+        msg := isOrg
+            ? "The token cannot read " + slug + "'s billing usage. A fine-grained token needs the organization permission Administration (read), and its owner must be an organization owner or billing manager. A classic token needs the admin:org scope."
+            : "The token cannot read the " + slug + " enterprise's billing usage. Enterprise billing needs a classic token with the manage_billing:enterprise scope, owned by an enterprise owner or billing manager."
+        return Json {
+            ok: false,
+            setupError: true,
+            setupLink: setupLink(ctx),
+            error: msg
+        }
+    }
+    if st == 404 {
+        return Json {
+            ok: false,
+            setupError: true,
+            setupLink: Json {
+                label: "About the enhanced billing platform",
+                url: "https://docs.github.com/billing/using-the-new-billing-platform"
+            },
+            error: "GitHub has no billing usage for the " + who + " " + slug + ". Check the name, and that the " + who + " is on the enhanced billing platform: the usage API is only available there."
+        }
+    }
+    return Json {
+        ok: false,
+        error: errRes.text("error")
+    }
+}
+
+func rowKey(item: Json, date: string) string {
+    return jsonValue([
+        date,
+        normalizeId(item.text("product")),
+        normalizeId(item.text("sku")),
+        item.text("organizationName"),
+        item.text("repositoryName"),
+        item.text("costCenter"),
+        item.text("unitType")
+    ]).encode()
+}
+
+export func toCostRows(items: Json[], timeRange: Json, includeOrganization: bool) Json[] {
+    fromDate := timeRange.text("fromDate")
+    toDate := timeRange.text("toDate")
+    acc := dict<Json>()
+    var order: string[] = []
+    for item in items {
+        date := isoDay(item.text("date"))
+        if date == "" || date < fromDate || date > toDate { continue }
+        key := rowKey(item, date)
+        if !acc.has(key) {
+            order.push(key)
+            acc.put(key, Json { item, date, gross: 0, discount: 0, quantity: 0 })
+        }
+        cur := acc.getOr(key, Json { item, date, gross: 0, discount: 0, quantity: 0 })
+        discount := item.get("discountAmount").kind() == "number" ? item.num("discountAmount") : 0
+        net := item.get("netAmount").kind() == "number" ? item.num("netAmount") : 0
+        gross := item.get("grossAmount").kind() == "number" ? item.num("grossAmount") : net + discount
+        qty := item.get("quantity").kind() == "number" ? item.num("quantity") : 0
+        acc.put(key, Json {
+            item: cur.get("item"),
+            date,
+            gross: cur.num("gross") + gross,
+            discount: cur.num("discount") + discount,
+            quantity: cur.num("quantity") + qty
+        })
+    }
+
+    var rows: Json[] = []
+    for key in order {
+        entry := acc.getOr(key, Json {})
+        item := entry.get("item")
+        date := entry.text("date")
+        gross := entry.num("gross")
+        discount := entry.num("discount")
+        quantity := entry.num("quantity")
+
+        var tags = Json {}
+        var hasTags = false
+        sku := normalizeId(item.text("sku"))
+        if sku != "" {
+            tags = tags.set("sku", jsonValue(sku))
+            hasTags = true
+        }
+        if includeOrganization && item.text("organizationName") != "" {
+            tags = tags.set("organization", jsonValue(item.text("organizationName")))
+            hasTags = true
+        }
+        if item.text("costCenter") != "" {
+            tags = tags.set("costCenter", jsonValue(item.text("costCenter")))
+            hasTags = true
+        }
+
+        var base = Json {
+            date,
+            service: productLabel(item.text("product"), item.text("sku")),
+            currency: CURRENCY
+        }
+        if item.text("repositoryName") != "" {
+            base = base.set("resourceId", jsonValue(item.text("repositoryName")))
+        }
+        if hasTags {
+            base = base.set("tags", tags)
+        }
+
+        if gross != 0 || quantity != 0 {
+            var usageRow = base.set("amount", jsonValue(round6(gross))).set("chargeType", jsonValue("usage"))
+            if quantity != 0 {
+                usageRow = usageRow.set("usageAmount", jsonValue(round6(quantity)))
+            }
+            if item.text("unitType") != "" {
+                usageRow = usageRow.set("usageUnit", jsonValue(item.text("unitType")))
+            }
+            rows.push(usageRow)
+        }
+        if discount != 0 {
+            creditRow := base.set("amount", jsonValue(round6(0 - discount))).set("chargeType", jsonValue("credit"))
+            rows.push(creditRow)
+        }
+    }
+    return rows
+}
+
+export func fetchGitHubCostData(ctx: Json, httpService: HttpHostServices, timeRange: Json) Json {
+    isEnterprise := ctx.get("owner").text("kind") == "enterprise"
+    var centersJson = jsonValue([])
+    if isEnterprise {
+        cRes := billedCostCenters(fetchCostCenters(ctx, httpService))
+        if !cRes.flag("ok") { return costSetupErrorFor(ctx, cRes) }
+        centersJson = cRes.get("items")
+    }
+    delRes := fetchDeletedCostCenters(ctx, httpService)
+    if !delRes.flag("ok") { return costSetupErrorFor(ctx, delRes) }
+    deletedJson := delRes.get("items")
+
+    months := reversed(monthsBetween(timeRange.text("fromDate"), timeRange.text("toDate")))
+    var rows: Json[] = []
+    var idx = 0
+    for ym in months {
+        mRes := fetchMonthItems(ctx, httpService, ym, centersJson, deletedJson)
+        if !mRes.flag("ok") {
+            st := statusOf(mRes)
+            if idx > 0 && (st == 400 || st == 404 || st == 422) {
+                idx = idx + 1
+                continue
+            }
+            return costSetupErrorFor(ctx, mRes)
+        }
+        for row in toCostRows(mRes.rows("items"), timeRange, isEnterprise) {
+            rows.push(row)
+        }
+        idx = idx + 1
+    }
+    return Json { ok: true, rows }
+}

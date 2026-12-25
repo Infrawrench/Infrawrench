@@ -1,0 +1,28 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://www.githubstatus.com"
+}
+
+func mapComponent(name: string) Json {
+    if name == "API Requests" {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Actions" { return Json { services: ["Actions"] } }
+    if name == "Packages" { return Json { services: ["Packages"] } }
+    if name == "Codespaces" { return Json { services: ["Codespaces"] } }
+    if name == "Copilot" || name == "Copilot AI Model Providers" {
+        return Json { services: ["Copilot"] }
+    }
+    if name == "Git Operations" { return Json { services: ["Git Operations"] } }
+    if name == "Webhooks" { return Json { services: ["Webhooks"] } }
+    if name == "Issues" { return Json { services: ["Issues"] } }
+    if name == "Pull Requests" { return Json { services: ["Pull Requests"] } }
+    if name == "Pages" { return Json { services: ["Pages"] } }
+    return jsonValue(null)
+}
+
+export func parseGitHubStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+}

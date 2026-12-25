@@ -1,0 +1,284 @@
+import { accountCredentials, replaceCredentials } from "@infrawrench/ship-storage"
+import { ClientReply, HostServices, PluginClient, emptyPlugin, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { accountPlugins } from "./registry"
+import { Directory, directory, resourceTypes, scopedId } from "./metadata"
+import { ownedBy } from "./clients"
+import { accountServices } from "./live/tunnels"
+import { accountSecrets, formConfig, prices, submission, permittedKey } from "./createConfig"
+import { publicResult } from "./redaction"
+
+func creationError() Json {
+    return Json { "error": "Could not complete the local resource request. Check your credentials and inventory before retrying." }
+}
+
+// An account update can fail after the resource has been created. Always
+// return the resource id and a warning in that case, so it is not recreated.
+func created(result: Json, path: string, account: Json, kind: string, stored: Json, hidden: string[]) Json {
+    wrapped := result.get("resource").exists() && result.get("warnings").exists()
+    row := wrapped ? result.get("resource") : result
+    if !ownedBy(account.text("id"),account.text("pluginId"),kind,row) {
+        return Json { "error": "The provider returned a different resource. Check the inventory before retrying." }
+    }
+    var warnings: Json[] = []
+    if wrapped {
+        for item in result.rows("warnings") { warnings.push(Json { message: item.text("message") }) }
+    }
+    var secrets = hidden
+    updates := result.get("credentialUpdates")
+    if wrapped && updates.keys().length > 0 {
+        var valid = updates.kind() == "object"
+        for key in updates.keys() {
+            if !permittedKey(key) || updates.get(key).kind() != "string" { valid = false }
+            secrets.push(updates.text(key))
+        }
+        if !valid || !replaceCredentials(path,account,stored,stored.merge(updates)) {
+            warnings.push(Json { message: "Created, but could not save the new account credentials. Update credentials before continuing." })
+        }
+    }
+    summary := publicResult(Json { displayName: row.text("displayName"), warnings },secrets)
+    return summary.set("id",row.text("id"))
+}
+
+export func localCreate(catalog: Directory, input: Json) Json {
+    accountId := input.text("accountId")
+    pluginId := input.text("pluginId")
+    id := input.text("resourceTypeId")
+    parent := input.text("parentResourceId")
+    account := catalog.accounts.getOr(accountId,Json {})
+    kind := resourceTypes(catalog,pluginId).get(id)
+    if account.text("pluginId") != pluginId || !kind.flag("supportsCreate") { return creationError() }
+    parentType := kind.text("parentTypeId")
+    if parentType == "" ? parent != "" : !scopedId(accountId,parentType,parent) { return creationError() }
+    if !catalog.plugins.has(pluginId) { return creationError() }
+    plugin := catalog.plugins.getOr(pluginId,emptyPlugin())
+    stored := accountCredentials(catalog.path,account)
+    if !stored.present() { return creationError() }
+    return match plugin.createClient(stored, accountServices(catalog.path, accountId, plugin.manifest, stored)) {
+        client: PluginClient => {
+            if client.getCreateConfig == null || client.createResource == null { return creationError() }
+            if parent != "" {
+                row := replyJson(client.getResource(parentType, parent, accountId))
+                if row.text("id") != parent || !ownedBy(accountId,pluginId,parentType,row) { return creationError() }
+            }
+            var secrets = accountSecrets(plugin,stored)
+            action := input.text("action")
+            if action == "prices" {
+                quote := prices(client,id,input,secrets)
+                return quote.present() ? quote : creationError()
+            }
+            parentArg := input.get("parentResourceId")
+            config := replyJson(client.getCreateConfig(id, parentArg))
+            if config.get("fields").kind() != "array" { return creationError() }
+            if action == "config" { return formConfig(config,kind,pluginId,secrets) }
+            submitted := submission(input.get("fields"),config,action == "estimate")
+            if !submitted.present() { return creationError() }
+            fields := submitted.get("values")
+            if action == "estimate" {
+                if client.estimateCost == null { return Json { estimate: null } }
+                return match client.estimateCost(id, fields) {
+                    ClientReply.Ok(val) => publicResult(Json { estimate: val },secrets),
+                    ClientReply.Void => Json { estimate: null },
+                    ClientReply.Err(_, _) => creationError(),
+                }
+            }
+            if action != "create" { return creationError() }
+            for secret in submitted.rows("secrets") { secrets.push(secret.asText()) }
+            return match client.createResource(id, accountId, fields, parentArg) {
+                ClientReply.Ok(val) => created(val,catalog.path,account,id,stored,secrets),
+                ClientReply.Void => creationError(),
+                ClientReply.Err(_, _) => creationError(),
+            }
+        },
+        null => creationError(),
+    }
+}
+
+[host]
+export func createRequest(request: Json) Json {
+    return localCreate(directory(request.text("path"),accountPlugins(request.text("path"))),request)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { jsonValue } from "std/json"
+    import { tempFolder } from "std/fs"
+    import { contains } from "std/str"
+    import { Plugin } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount, listLocalAccounts } from "@infrawrench/ship-storage"
+    import { testVaultReset, testVaultDeny, testVaultClearDeny } from "@infrawrench/ship-storage/vault"
+
+    struct CreateFixture {
+        path: string
+        accountId: string
+        resourceId: string
+        target: Json
+        catalog: Directory
+        calls: Json[]
+    }
+
+    func makeCreateFixture(dirPath: string) CreateFixture {
+        path := dirPath + "/data.db"
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        assert(accountId != "")
+        resourceId := accountId + ":vm:test"
+        row := Json {
+            accountId,
+            id: resourceId,
+            resourceTypeId: "vm",
+            pluginId: "test",
+            displayName: "work",
+            secretStates: [],
+            createdAt: "2026-01-01",
+            updatedAt: "2026-01-01",
+            fields: Json {
+                status: "Running",
+                username: "ops",
+                password: "secret password",
+                unknown: "private value"
+            },
+            resolvedOutputs: Json {
+                host: "example.invalid",
+                privateKey: "secret private key"
+            }
+        }
+        var calls: Json[] = []
+        testPlugin := Plugin {
+            manifest: Json {
+                id: "test",
+                displayName: "Test",
+                credentialFields: [Json { key: "token", sensitive: true }]
+            },
+            resourceTypes: [
+                Json {
+                    id: "vm",
+                    displayName: "Machine",
+                    supportsCreate: true,
+                    fields: [
+                        Json { kind: "password", key: "password" },
+                        Json { kind: "string", key: "status" },
+                        Json { kind: "string", key: "username" }
+                    ],
+                    outputs: [
+                        Json { key: "host", sensitive: false },
+                        Json { key: "privateKey", sensitive: true }
+                    ]
+                }
+            ],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([row])),
+                getResource: (_t: string, _id: string, _a: string) => ClientReply.Ok(row),
+                renderDetail: (r: Json) => ClientReply.Ok(Json { title: r.text("displayName") }),
+                getCreateConfig: (_t: string, _p: Json) => ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", kind: "text", required: true },
+                        Json { key: "preview", kind: "select", transient: true },
+                        Json { key: "password", kind: "password", defaultValue: "private" },
+                        Json { key: "provider", kind: "text", hidden: true, defaultValue: "fixed" }
+                    ]
+                }),
+                estimateCost: (typeId: string, fields: Json) => {
+                    calls.push(Json { type: typeId, fields })
+                    return ClientReply.Ok(Json { monthlyAmount: 32 })
+                },
+                createResource: (typeId: string, accId: string, fields: Json, _p: Json) => {
+                    calls.push(Json { type: typeId, id: accId, fields })
+                    return ClientReply.Ok(Json {
+                        resource: row,
+                        warnings: [Json { message: "secret token and minted" }],
+                        credentialUpdates: Json { access: "minted" }
+                    })
+                }
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("test", testPlugin)
+        catalog := directory(path, plugins)
+        target := Json { accountId, pluginId: "test", resourceTypeId: "vm" }
+        return CreateFixture { path, accountId, resourceId, target, catalog, calls }
+    }
+
+    [test]
+    func local_create_validates_owning_plugin_strips_secrets_and_stores_minted_keys() {
+        testVaultReset()
+        dir := tempFolder("ship-create-")
+        fx := makeCreateFixture(dir.path())
+        fields := Json {
+            name: "work",
+            password: "private",
+            preview: "options",
+            provider: "tampered"
+        }
+
+        config := localCreate(fx.catalog, fx.target.merge(Json { action: "config" }))
+        assertEq(config.text("error"), "")
+        assert(!contains(config.encode(), "private"))
+
+        estimate := localCreate(fx.catalog, fx.target.merge(Json { action: "estimate", fields }))
+        assertEq(estimate.text("error"), "")
+        assertEq(fx.calls.length, 1)
+        assertJsonEq(fx.calls[0], Json {
+            type: "vm",
+            fields: Json { name: "work", preview: "options", provider: "fixed" }
+        })
+
+        invalidChanges := [
+            Json { pluginId: "other" },
+            Json { parentResourceId: "foreign" },
+            Json { fields: Json { extra: "value" } }
+        ]
+        for change in invalidChanges {
+            rejected := localCreate(fx.catalog, fx.target.merge(Json { fields, action: "create" }).merge(change))
+            assert(rejected.text("error") != "")
+        }
+        assertEq(fx.calls.length, 1)
+
+        createdRes := localCreate(fx.catalog, fx.target.merge(Json { action: "create", fields }))
+        assertEq(createdRes.text("error"), "")
+        assertEq(fx.calls.length, 2)
+        assertJsonEq(fx.calls[1], Json {
+            type: "vm",
+            id: fx.accountId,
+            fields: Json { name: "work", password: "private", provider: "fixed" }
+        })
+        assertEq(createdRes.text("id"), fx.resourceId)
+        assertEq(createdRes.text("displayName"), "work")
+        warnings := createdRes.rows("warnings")
+        assertEq(warnings.length, 1)
+        assertEq(warnings[0].text("message"), "[REDACTED] and [REDACTED]")
+
+        accounts := listLocalAccounts(fx.path)
+        assertEq(accounts.length, 1)
+        assertJsonEq(accountCredentials(fx.path, accounts[0]), Json { token: "secret token", access: "minted" })
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func keychain_write_failure_after_creation_returns_warning_without_retry() {
+        testVaultReset()
+        dir := tempFolder("ship-create-deny-")
+        fx := makeCreateFixture(dir.path())
+
+        testVaultDeny("set", true)
+        res := localCreate(fx.catalog, fx.target.merge(Json {
+            action: "create",
+            fields: Json { name: "test" }
+        }))
+        testVaultClearDeny()
+
+        assertEq(res.text("error"), "")
+        assertEq(res.text("id"), fx.resourceId)
+        assertContains(res.encode(), "could not save")
+        assertEq(fx.calls.length, 1)
+
+        dir.close()
+        testVaultReset()
+    }
+}

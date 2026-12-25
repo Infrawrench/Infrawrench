@@ -1,0 +1,53 @@
+import { dimensionOptions } from "../settings/AllocationRules"
+import { includes } from "std/collections"
+
+export func fieldClass() string {
+    return "rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+export func unitTitle(unit: string) string {
+    if unit == "day" { return "Days" }
+    if unit == "week" { return "Weeks" }
+    if unit == "month" { return "Months" }
+    if unit == "quarter" { return "Quarters" }
+    if unit == "year" { return "Years" }
+    return unit
+}
+
+export func usageOptions(raw: string) string[] {
+    var units: string[] = []
+    for item in dimensionOptions(raw,"values") {
+        if !includes(units,item.value) { units.push(item.value) }
+    }
+    return units
+}
+
+export func UsageUnit(instance: string, value: string, load: (dimension: string, tag: string) => string, change: (unit: string) => void) {
+    var session = ""
+    var units: string[] = []
+    var pending = true
+    if session != instance {
+        session = instance
+        pending = true
+        units = []
+        spawn (() => {
+            options := usageOptions(load("usage-units",""))
+            if session != instance { return }
+            units = options
+            pending = false
+        })()
+    }
+    return (
+        <div class="flex flex-1 flex-col min-w-0 gap-1">
+            <span class="text-xs font-medium text-on-surface-secondary">Usage unit</span>
+            <select id="budget-unit" ariaLabel="Usage unit" value={value} class={fieldClass() + " w-full"} disabled={pending} onChange={change}>
+                <option value="">{pending ? "Loading…" : "Choose a unit"}</option>
+                {value != "" && !includes(units,value) ? <option value={value}>{value}</option> : null}
+                {units.map((unit) => (<option value={unit}>{unit}</option>))}
+            </select>
+            {!pending && units.length == 0 ? (
+                <p class="text-[11px] text-on-surface-faint whitespace-normal">No provider has reported usage quantities yet. Usage units appear here once cost data carries them.</p>
+            ) : null}
+        </div>
+    )
+}

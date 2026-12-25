@@ -1,0 +1,861 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, toLower, len, substring } from "std/str"
+import { floor, finite } from "std/math"
+import { includes } from "std/collections"
+import {
+    renderDnsRecordDetail,
+    renderDnsRecordSidebar,
+    dnsZoneStatus,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    fieldBool
+} from "@infrawrench/ship-plugin-base"
+
+// ---- DynamoDB Schema & indexes detail tab ----
+
+func emptyDynamoIndexes() Json {
+    return Json {
+        attributeDefinitions: [],
+        keySchema: [],
+        globalSecondaryIndexes: [],
+        localSecondaryIndexes: []
+    }
+}
+
+export func decodeIndexesField(raw: Json) Json {
+    if raw.kind() != "string" || raw.asText() == "" {
+        return emptyDynamoIndexes()
+    }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "object" {
+        return emptyDynamoIndexes()
+    }
+    return Json {
+        attributeDefinitions: parsed.get("attributeDefinitions").kind() == "array" ? parsed.get("attributeDefinitions") : jsonValue([]),
+        keySchema: parsed.get("keySchema").kind() == "array" ? parsed.get("keySchema") : jsonValue([]),
+        globalSecondaryIndexes: parsed.get("globalSecondaryIndexes").kind() == "array" ? parsed.get("globalSecondaryIndexes") : jsonValue([]),
+        localSecondaryIndexes: parsed.get("localSecondaryIndexes").kind() == "array" ? parsed.get("localSecondaryIndexes") : jsonValue([])
+    }
+}
+
+func findKeyAttr(ks: Json[], keyType: string) string {
+    for item in ks {
+        if item.text("KeyType") == keyType {
+            attr := item.text("AttributeName")
+            if attr != "" { return attr }
+        }
+    }
+    return ""
+}
+
+func describeKeys(ks: Json[]) string {
+    pk := findKeyAttr(ks, "HASH")
+    sk := findKeyAttr(ks, "RANGE")
+    if pk == "" { return "—" }
+    return sk != "" ? pk + " / " + sk : pk
+}
+
+func projectionLabel(proj: Json) string {
+    if proj.kind() != "object" { return "—" }
+    projType := proj.text("ProjectionType")
+    if projType == "INCLUDE" {
+        var cols: string[] = []
+        for col in proj.rows("NonKeyAttributes") {
+            cols.push(col.asText())
+        }
+        joined := join(cols, ", ")
+        return "INCLUDE (" + (joined != "" ? joined : "—") + ")"
+    }
+    return projType != "" ? projType : "—"
+}
+
+func gsiStatusDot(status: string) Json {
+    if status == "ACTIVE" { return Json { status: "healthy", label: "Active" } }
+    if status == "CREATING" { return Json { status: "provisioning", label: "Creating" } }
+    if status == "UPDATING" { return Json { status: "provisioning", label: "Updating" } }
+    if status == "DELETING" { return Json { status: "provisioning", label: "Deleting" } }
+    return Json { status: "info", label: status != "" ? status : "Unknown" }
+}
+
+func formatCount(n: number) string {
+    if !finite(n) { return "0" }
+    neg := n < 0
+    whole := floor(neg ? -n : n)
+    s := "" + whole
+    sl := len(s)
+    if sl <= 3 { return neg ? "-" + s : s }
+    var out = ""
+    var i = 0
+    for i < sl {
+        rem := sl - i
+        if i > 0 && rem % 3 == 0 {
+            out = out + ","
+        }
+        out = out + substring(s, i, i + 1)
+        i = i + 1
+    }
+    return neg ? "-" + out : out
+}
+
+func attrTypeOptions() Json[] {
+    return [
+        Json { id: "S", label: "String" },
+        Json { id: "N", label: "Number" },
+        Json { id: "B", label: "Binary" }
+    ]
+}
+
+func projectionOptions() Json[] {
+    return [
+        Json { id: "ALL", label: "All attributes" },
+        Json { id: "KEYS_ONLY", label: "Keys only" },
+        Json { id: "INCLUDE", label: "Keys + listed attributes" }
+    ]
+}
+
+export func buildDynamoSchemaTab(payload: Json) Json {
+    keySchema := payload.rows("keySchema")
+    pk := findKeyAttr(keySchema, "HASH")
+    sk := findKeyAttr(keySchema, "RANGE")
+
+    keySchemaSection := Json {
+        kind: "section",
+        title: "Primary key",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Partition key", value: pk != "" ? pk : "—" },
+                    Json { key: "Sort key", value: sk != "" ? sk : "—" }
+                ]
+            }
+        ]
+    }
+
+    attrs := payload.rows("attributeDefinitions")
+    var attrChildren: Json[] = []
+    if attrs.length == 0 {
+        attrChildren.push(Json { kind: "text", content: "No attributes declared.", variant: "muted" })
+    } else {
+        var rows: Json[] = []
+        for a in attrs {
+            attrName := a.text("AttributeName")
+            attrType := a.text("AttributeType")
+            rows.push(Json {
+                cells: Json {
+                    name: attrName != "" ? attrName : "—",
+                    "type": attrType != "" ? attrType : "—"
+                }
+            })
+        }
+        attrChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Attribute" },
+                Json { key: "type", label: "Type", width: "narrow" }
+            ],
+            rows: jsonValue(rows)
+        })
+    }
+    attrSection := Json {
+        kind: "section",
+        title: "Attribute definitions",
+        children: jsonValue(attrChildren)
+    }
+
+    var gsiPills: Json[] = []
+    for g in payload.rows("globalSecondaryIndexes") {
+        idxName := g.text("IndexName") != "" ? g.text("IndexName") : "—"
+        ks := g.rows("KeySchema")
+        proj := g.get("Projection")
+        status := g.text("IndexStatus")
+        tp := g.get("ProvisionedThroughput")
+        rcu := tp.num("ReadCapacityUnits")
+        wcu := tp.num("WriteCapacityUnits")
+        itemCount := g.num("ItemCount")
+        isProvisioned := rcu > 0 || wcu > 0
+        sd := gsiStatusDot(status)
+
+        var stats: Json[] = [
+            Json { label: "Keys", value: describeKeys(ks) },
+            Json { label: "Projection", value: projectionLabel(proj) },
+            Json { label: "Items", value: formatCount(itemCount) }
+        ]
+        if isProvisioned {
+            stats.push(Json { label: "Throughput", value: "" + rcu + " RCU / " + wcu + " WCU" })
+        }
+
+        gsiPills.push(Json {
+            pluginId: "aws",
+            resourceTypeId: "dynamodb-gsi",
+            resourceId: idxName,
+            displayName: idxName,
+            status: Json { kind: "status-dot", status: sd.text("status"), label: sd.text("label") },
+            stats: jsonValue(stats),
+            onClickAction: Json {
+                "type": "prompt-nosql-command",
+                command: "deleteIndex",
+                title: "Delete GSI " + idxName,
+                description: "Deleting a GSI is asynchronous and can take minutes for large tables. Queries that relied on this index will start failing immediately.",
+                fields: [
+                    Json {
+                        key: "indexName",
+                        label: "Index name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: idxName,
+                        hidden: true
+                    }
+                ],
+                submitLabel: "Delete index",
+                danger: true
+            }
+        })
+    }
+
+    var lsiPills: Json[] = []
+    for lsi in payload.rows("localSecondaryIndexes") {
+        idxName := lsi.text("IndexName") != "" ? lsi.text("IndexName") : "—"
+        ks := lsi.rows("KeySchema")
+        proj := lsi.get("Projection")
+        itemCount := lsi.num("ItemCount")
+        lsiPills.push(Json {
+            pluginId: "aws",
+            resourceTypeId: "dynamodb-lsi",
+            resourceId: idxName,
+            displayName: idxName,
+            status: Json { kind: "status-dot", status: "info", label: "Read-only" },
+            stats: [
+                Json { label: "Keys", value: describeKeys(ks) },
+                Json { label: "Projection", value: projectionLabel(proj) },
+                Json { label: "Items", value: formatCount(itemCount) }
+            ],
+            nonInteractive: true
+        })
+    }
+
+    createGsiAction := Json {
+        "type": "prompt-nosql-command",
+        command: "createIndex",
+        title: "Create global secondary index",
+        description: "DynamoDB only allows one GSI add/remove per UpdateTable call. The index builds in the background and is queryable once it reports ACTIVE.",
+        fields: [
+            Json {
+                key: "indexName",
+                label: "Index name",
+                kind: "text",
+                required: true,
+                placeholder: "GSI1"
+            },
+            Json {
+                key: "partitionKey",
+                label: "Partition key attribute",
+                kind: "text",
+                required: true,
+                placeholder: "pk"
+            },
+            Json {
+                key: "partitionKeyType",
+                label: "Partition key type",
+                kind: "select",
+                required: true,
+                defaultValue: "S",
+                options: jsonValue(attrTypeOptions())
+            },
+            Json {
+                key: "sortKey",
+                label: "Sort key attribute (optional)",
+                kind: "text",
+                required: false,
+                placeholder: "createdAt"
+            },
+            Json {
+                key: "sortKeyType",
+                label: "Sort key type",
+                description: "Only used when a sort key is specified above.",
+                kind: "select",
+                required: false,
+                defaultValue: "S",
+                options: jsonValue(attrTypeOptions())
+            },
+            Json {
+                key: "projection",
+                label: "Projection",
+                description: "Which non-key attributes get copied into the index. ALL is the most flexible but costs the most storage; KEYS_ONLY is cheapest but every query needs a GetItem follow-up.",
+                kind: "select",
+                required: true,
+                defaultValue: "ALL",
+                options: jsonValue(projectionOptions())
+            },
+            Json {
+                key: "projectionInclude",
+                label: "Included attributes",
+                description: "Non-key attributes to project.",
+                kind: "string-list",
+                required: false,
+                placeholder: "attribute name",
+                addLabel: "+ Add attribute",
+                showWhen: Json { fieldKey: "projection", fieldValue: "INCLUDE" }
+            }
+        ],
+        submitLabel: "Create index"
+    }
+
+    var childGroups: Json[] = [
+        Json {
+            title: "Global secondary indexes",
+            items: jsonValue(gsiPills),
+            emptyText: "No GSIs defined. Click + Create index to add one.",
+            createLabel: "+ Create index",
+            createAction: createGsiAction
+        }
+    ]
+    if lsiPills.length > 0 {
+        childGroups.push(Json {
+            title: "Local secondary indexes (read-only)",
+            items: jsonValue(lsiPills),
+            emptyText: "No LSIs defined."
+        })
+    }
+
+    return Json {
+        id: "schema",
+        label: "Schema & indexes",
+        sections: [keySchemaSection, attrSection],
+        childGroups: jsonValue(childGroups)
+    }
+}
+
+// ---- Detail & sidebar status maps ----
+
+func detailStatusFor(lowerState: string) string {
+    if includes(["running", "active", "in-use", "available", "issued", "ok", "enabled"], lowerState) {
+        return "healthy"
+    }
+    if includes(["stopped", "stopping", "paused", "disabled", "inactive", "insufficient_data"], lowerState) {
+        return "degraded"
+    }
+    if includes([
+        "pending",
+        "creating",
+        "updating",
+        "provisioning",
+        "create_in_progress",
+        "update_in_progress",
+        "operation_in_progress",
+        "pending_validation"
+    ], lowerState) {
+        return "provisioning"
+    }
+    if includes([
+        "shutting-down",
+        "terminated",
+        "deleting",
+        "deleted",
+        "failed",
+        "create_failed",
+        "delete_failed",
+        "rollback_complete",
+        "rollback_failed",
+        "alarm",
+        "revoked",
+        "expired"
+    ], lowerState) {
+        return "error"
+    }
+    return "info"
+}
+
+func sidebarStatusFor(lowerState: string) string {
+    if includes(["running", "active", "available", "in-use", "issued", "ok", "enabled"], lowerState) {
+        return "healthy"
+    }
+    if includes(["stopped", "paused", "disabled"], lowerState) {
+        return "degraded"
+    }
+    if includes(["terminated", "failed", "deleted", "alarm"], lowerState) {
+        return "error"
+    }
+    return "info"
+}
+
+func findResourceTypeDef(resourceTypes: Json[], typeId: string) Json {
+    for rt in resourceTypes {
+        if rt.kind() == "object" && rt.text("id") == typeId {
+            return rt
+        }
+    }
+    return jsonValue(null)
+}
+
+func matchesLower(values: Json[], targetLower: string) bool {
+    for v in values {
+        if toLower(v.asText()) == targetLower { return true }
+    }
+    return false
+}
+
+func canStopResource(typeId: string, fields: Json) bool {
+    if typeId == "rds-instance" {
+        if fields.text("dbClusterIdentifier") != "" { return false }
+        if fieldBool(fields, "multiAZ") && startsWith(fields.text("engine"), "sqlserver") {
+            return false
+        }
+    }
+    return true
+}
+
+func stopConfirmCopy(typeId: string) string {
+    if typeId == "ec2-instance" {
+        return "Stop this EC2 instance? Compute billing stops while it is stopped; EBS volumes and Elastic IPs keep billing."
+    }
+    if typeId == "rds-instance" {
+        return "Stop this RDS instance? Connections drop and instance-hour billing stops; storage keeps billing, and AWS restarts a stopped instance after 7 days."
+    }
+    return ""
+}
+
+func buildLifecycleActions(resource: Json, resourceTypes: Json[], state: string, fields: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    typeDef := findResourceTypeDef(resourceTypes, typeId)
+    if typeDef.kind() != "object" { return [] }
+    lifecycle := typeDef.get("lifecycle")
+    if lifecycle.kind() != "object" { return [] }
+    s := toLower(state)
+
+    if matchesLower(lifecycle.rows("runningValues"), s) {
+        if !canStopResource(typeId, fields) { return [] }
+        var actionObj = Json {
+            "type": "plugin-action",
+            actionId: lifecycle.text("stopActionId"),
+            successMessage: "Stop requested."
+        }
+        confirmMsg := stopConfirmCopy(typeId)
+        if confirmMsg != "" {
+            actionObj = actionObj.set("confirmMessage", jsonValue(confirmMsg))
+        }
+        return [
+            Json {
+                kind: "action",
+                label: "Stop",
+                action: actionObj,
+                variant: "danger"
+            }
+        ]
+    }
+
+    if matchesLower(lifecycle.rows("stoppedValues"), s) {
+        return [
+            Json {
+                kind: "action",
+                label: "Start",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: lifecycle.text("startActionId"),
+                    successMessage: "Start requested."
+                }
+            }
+        ]
+    }
+    return []
+}
+
+// ---- Main detail and sidebar renderers ----
+
+export func renderAwsDetail(resource: Json, resourceTypes: Json[], region: string) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "route53-record-set" {
+        return renderDnsRecordDetail(resource, Json {})
+    }
+
+    fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+    alwaysHealthy := typeId == "sns-topic" || typeId == "sqs-queue"
+    var state = ""
+    if fields.get("state").present() {
+        state = fields.get("state").asText()
+    } else if fields.get("status").present() {
+        state = fields.get("status").asText()
+    } else if alwaysHealthy {
+        state = "active"
+    }
+
+    dotStatus := detailStatusFor(toLower(state))
+
+    var visibleFields = Json {}
+    for k in fields.keys() {
+        if !startsWith(k, "_") {
+            visibleFields = visibleFields.set(k, fields.get(k))
+        }
+    }
+
+    lifecycleActions := buildLifecycleActions(resource, resourceTypes, state, fields)
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: jsonValue(labeledFieldItems(visibleFields, resourceTypes, typeId))
+                }
+            ]
+        }
+    ]
+
+    outputItems := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    if outputItems.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Outputs",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: jsonValue(outputItems)
+                }
+            ]
+        })
+    }
+
+    var headerActions: Json[] = []
+    for act in lifecycleActions {
+        headerActions.push(act)
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    statusNode := state != "" ?
+        Json { kind: "status-dot", status: dotStatus, label: state } :
+        Json { kind: "status-dot", status: dotStatus }
+
+    displayName := resource.text("displayName")
+    var schema = Json {
+        title: displayName,
+        subtitle: resourceTypeDisplayName(resourceTypes, typeId) + " · " + region,
+        status: statusNode,
+        sections: jsonValue(sections),
+        headerActions: jsonValue(headerActions)
+    }
+
+    if typeId == "ecr-repository" {
+        schema = schema.set("artifactRegistry", Json {
+            format: "docker",
+            supportsTags: true
+        })
+    }
+
+    if typeId == "s3-bucket" {
+        var bucketName = resource.text("externalId")
+        if bucketName == "" { bucketName = fields.text("name") }
+        if bucketName == "" { bucketName = displayName }
+        schema = schema.set("storageBrowser", Json { bucketName })
+        schema = schema.set("bucketPolicyEditor", Json {
+            bucketArn: "arn:aws:s3:::" + bucketName,
+            bucketName,
+            vendor: "aws-s3"
+        })
+    }
+
+    if typeId == "dynamodb-table" {
+        dbLabel := fields.text("tableName") != "" ? fields.text("tableName") : resource.text("externalId")
+        schema = schema.set("noSqlBrowser", Json {
+            driver: "dynamodb",
+            databaseLabel: dbLabel,
+            singleCollection: true,
+            helpText: "Scan the table to browse items. Item keys are encoded into the `_name` field; strip it before re-inserting."
+        })
+        schema = schema.set("customTabs", jsonValue([
+            buildDynamoSchemaTab(decodeIndexesField(fields.get("_indexesJson")))
+        ]))
+    }
+
+    if typeId == "bedrock-model" {
+        modelLabel := fields.text("modelName") != "" ? fields.text("modelName") : displayName
+        schema = schema.set("chatPanel", Json {
+            tabLabel: "Playground",
+            subtitle: "Chat with " + modelLabel,
+            greeting: "Send a prompt to try this Bedrock model via the Converse API. Responses come back as a single whole message (non-streaming), and the full conversation history is sent on each turn.",
+            inputPlaceholder: "Send a message…"
+        })
+    }
+
+    if typeId == "sqs-queue" {
+        schema = schema.set("publishPanel", Json {
+            tabLabel: "Send",
+            subtitle: "Send a test message to " + displayName,
+            bodyFormat: "json",
+            defaultBody: "{\n  \"hello\": \"world\"\n}",
+            helpText: "Posted as the `MessageBody` of a single SendMessage call. JSON is sent as a string; consumers parse it themselves.",
+            submitLabel: "Send message",
+            extraFields: [
+                Json {
+                    key: "delaySeconds",
+                    label: "Delay (seconds)",
+                    kind: "number",
+                    optional: true,
+                    placeholder: "0",
+                    helpText: "0–900. Maps to `DelaySeconds` on SendMessage."
+                },
+                Json {
+                    key: "messageGroupId",
+                    label: "Message Group Id",
+                    kind: "text",
+                    optional: true,
+                    helpText: "Required for FIFO queues. Leave blank for standard queues."
+                },
+                Json {
+                    key: "attributes",
+                    label: "Message attributes",
+                    kind: "key-value-list",
+                    helpText: "Each entry becomes a String-typed MessageAttribute on the SendMessage call."
+                }
+            ]
+        })
+    }
+
+    if typeId == "sns-topic" {
+        schema = schema.set("publishPanel", Json {
+            tabLabel: "Publish",
+            subtitle: "Publish to " + displayName,
+            bodyFormat: "text",
+            defaultBody: "Hello from Infrawrench.",
+            helpText: "Posted via SNS Publish. Pass JSON in the body if your subscribers expect structured data.",
+            submitLabel: "Publish",
+            extraFields: [
+                Json {
+                    key: "subject",
+                    label: "Subject",
+                    kind: "text",
+                    optional: true,
+                    helpText: "Optional. Used as the email subject for email subscribers."
+                },
+                Json {
+                    key: "attributes",
+                    label: "Message attributes",
+                    kind: "key-value-list",
+                    helpText: "String-typed attributes attached to the message."
+                }
+            ]
+        })
+    }
+
+    if typeId == "kinesis-stream" {
+        schema = schema.set("publishPanel", Json {
+            tabLabel: "Put record",
+            subtitle: "Put a record into " + displayName,
+            bodyFormat: "json",
+            defaultBody: "{\n  \"event\": \"test\"\n}",
+            helpText: "Posted via Kinesis PutRecord. The body is base64-encoded and sent as the record `Data`.",
+            submitLabel: "Put record",
+            extraFields: [
+                Json {
+                    key: "partitionKey",
+                    label: "Partition key",
+                    kind: "text",
+                    placeholder: "user-123",
+                    helpText: "Used by Kinesis to assign the record to a shard."
+                }
+            ]
+        })
+    }
+
+    if typeId == "eventbridge-rule" {
+        schema = schema.set("publishPanel", Json {
+            tabLabel: "Put event",
+            subtitle: "Put an event onto the bus matched by " + displayName,
+            bodyFormat: "json",
+            defaultBody: "{\n  \"userId\": \"abc-123\",\n  \"action\": \"test\"\n}",
+            helpText: "Posted via EventBridge PutEvents. The body becomes the event `Detail`. Rules match on Source + DetailType.",
+            submitLabel: "Put event",
+            extraFields: [
+                Json {
+                    key: "source",
+                    label: "Source",
+                    kind: "text",
+                    placeholder: "infrawrench.test",
+                    helpText: "Required. EventBridge uses this for rule matching."
+                },
+                Json {
+                    key: "detailType",
+                    label: "Detail type",
+                    kind: "text",
+                    placeholder: "test-event",
+                    helpText: "Required. Pairs with Source for rule matching."
+                },
+                Json {
+                    key: "eventBusName",
+                    label: "Event bus name",
+                    kind: "text",
+                    optional: true,
+                    helpText: "Defaults to the bus the rule lives on, or `default`."
+                }
+            ]
+        })
+    }
+
+    return schema
+}
+
+func jsonTruthy(val: Json) bool {
+    if !val.present() { return false }
+    k := val.kind()
+    if k == "boolean" { return val.asBool() }
+    if k == "number" { return val.asNum() != 0 }
+    if k == "string" { return val.asText() != "" }
+    return true
+}
+
+export func renderAwsSidebarItem(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "route53-record-set" {
+        return renderDnsRecordSidebar(resource)
+    }
+
+    fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+    if typeId == "route53-hosted-zone" {
+        label := jsonTruthy(fields.get("isPrivate")) ? "Private" : "Active"
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: dnsZoneStatus("active"), label }
+        }
+    }
+
+    var state = ""
+    if fields.get("state").present() {
+        state = fields.get("state").asText()
+    } else if fields.get("status").present() {
+        state = fields.get("status").asText()
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: sidebarStatusFor(toLower(state)) }
+    }
+}
+
+// ---- Instance pricing metadata ----
+
+func ec2LinuxSelection() Json {
+    return Json {
+        operating_system: "Linux",
+        tenancy: "Shared",
+        pre_installed_sw: "NA",
+        capacity_status: "Used",
+        license_model: "No License required"
+    }
+}
+
+func rdsEngineMeta(engine: string) Json {
+    if engine == "postgres" { return Json { engine: "PostgreSQL" } }
+    if engine == "mysql" { return Json { engine: "MySQL" } }
+    if engine == "mariadb" { return Json { engine: "MariaDB" } }
+    if engine == "aurora-postgresql" { return Json { engine: "Aurora PostgreSQL" } }
+    if engine == "aurora-mysql" { return Json { engine: "Aurora MySQL" } }
+    if engine == "oracle-ee" || engine == "oracle-ee-cdb" {
+        return Json { engine: "Oracle", edition: "Enterprise", license: "Bring your own license" }
+    }
+    if engine == "oracle-se2" || engine == "oracle-se2-cdb" {
+        return Json { engine: "Oracle", edition: "Standard Two", license: "License included" }
+    }
+    if engine == "sqlserver-ee" {
+        return Json { engine: "SQL Server", edition: "Enterprise", license: "License included" }
+    }
+    if engine == "sqlserver-se" {
+        return Json { engine: "SQL Server", edition: "Standard", license: "License included" }
+    }
+    if engine == "sqlserver-web" {
+        return Json { engine: "SQL Server", edition: "Web", license: "License included" }
+    }
+    if engine == "sqlserver-ex" {
+        return Json { engine: "SQL Server", edition: "Express", license: "License included" }
+    }
+    if engine == "db2-ae" {
+        return Json { engine: "Db2", edition: "Advanced" }
+    }
+    if engine == "db2-se" {
+        return Json { engine: "Db2", edition: "Standard" }
+    }
+    return jsonValue(null)
+}
+
+func cacheEngineName(engine: string) string {
+    if engine == "valkey" { return "Valkey" }
+    if engine == "redis" { return "Redis" }
+    if engine == "memcached" { return "Memcached" }
+    return ""
+}
+
+export func rdsSelection(engine: string, multiAz: bool) Json {
+    var sel = Json {
+        deployment_option: multiAz ? "Multi-AZ" : "Single-AZ"
+    }
+    known := rdsEngineMeta(engine)
+    if known.kind() == "object" {
+        if known.text("engine") != "" {
+            sel = sel.set("database_engine", jsonValue(known.text("engine")))
+        }
+        if known.text("edition") != "" {
+            sel = sel.set("database_edition", jsonValue(known.text("edition")))
+        }
+        if known.text("license") != "" {
+            sel = sel.set("license_model", jsonValue(known.text("license")))
+        }
+    }
+    return sel
+}
+
+func splitInstanceList(val: Json) string[] {
+    if !val.present() { return [] }
+    var out: string[] = []
+    for part in split(val.asText(), ",") {
+        trimmed := trim(part)
+        if trimmed != "" { out.push(trimmed) }
+    }
+    return out
+}
+
+func pricingPanel(platform: string, instanceTypes: string[], region: string, selection: Json) Json {
+    if instanceTypes.length == 0 { return jsonValue(null) }
+    var panel = Json {
+        platform,
+        instanceTypes: jsonValue(instanceTypes),
+        region
+    }
+    if selection.kind() == "object" {
+        panel = panel.set("selection", selection)
+    }
+    return panel
+}
+
+export func awsInstancePricing(resource: Json, region: string) Json {
+    fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+    typeId := resource.text("resourceTypeId")
+
+    if typeId == "ec2-instance" {
+        return pricingPanel("ec2", splitInstanceList(fields.get("instanceType")), region, ec2LinuxSelection())
+    }
+    if typeId == "eks-cluster" {
+        return pricingPanel("ec2", splitInstanceList(fields.get("instanceTypes")), region, ec2LinuxSelection())
+    }
+    if typeId == "rds-instance" {
+        sel := rdsSelection(fields.text("engine"), fieldBool(fields, "multiAZ"))
+        return pricingPanel("rds", splitInstanceList(fields.get("instanceClass")), region, sel)
+    }
+    if typeId == "elasticache-cluster" {
+        engine := cacheEngineName(fields.text("engine"))
+        sel := engine != "" ? Json { cache_engine: engine } : Json {}
+        return pricingPanel("elasticache", splitInstanceList(fields.get("nodeType")), region, sel)
+    }
+    if typeId == "opensearch-domain" {
+        return pricingPanel("opensearch", splitInstanceList(fields.get("instanceType")), region, jsonValue(null))
+    }
+    if typeId == "redshift-cluster" {
+        return pricingPanel("redshift", splitInstanceList(fields.get("nodeType")), region, jsonValue(null))
+    }
+    return jsonValue(null)
+}

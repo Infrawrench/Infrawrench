@@ -1,0 +1,134 @@
+import { jsonValue } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { join, replace, stripSuffix, trim } from "std/str"
+import { quote } from "./shared"
+
+// An agent working on a branch of the organization's own Git hosting: the
+// credential that pushes that branch, and what it is asked to do.
+
+export struct BranchWork {
+    owner: string
+    repo: string
+    key: string
+    branch: string
+    title: string
+    body: string
+    pageUrl: string
+    forgeOrigin: string
+}
+
+func segment(value: string) string {
+    var out = encodeUrlComponent(value)
+    for pair in [["!", "%21"], ["'", "%27"], ["(", "%28"], [")", "%29"], ["*", "%2A"]] { out = replace(out, pair[0], pair[1]) }
+    return out
+}
+
+export func branchPrompt(work: BranchWork, sessionId: string) string {
+    origin := stripSuffix(work.forgeOrigin, "/")
+    api := origin + "/api/repos/" + segment(work.owner) + "/" + segment(work.repo)
+    instructions := api + "/branches/" + segment(work.key) + "/instructions"
+    auth := "-H \"Authorization: Bearer $INFRAWRENCH_GIT_TOKEN\""
+    json := "-H 'Content-Type: application/json'"
+    agent := Json { kind: "infrawrench", name: "Infrawrench agent", sessionRef: sessionId }.encode()
+    traceBody := replace("{\"branch\":" + jsonValue(work.branch).encode() + ",\"agent\":" + agent + ",\"entries\":[{\"kind\":\"step\",\"body\":\"What you did and why\"}]}", "'", "\\u0027")
+    branchWord := testPattern("^[A-Za-z0-9._/-]+$", "", work.branch) ? work.branch : quote(work.branch)
+    ask := trim(work.body)
+    title := trim(work.title) != "" ? trim(work.title) : "(untitled)"
+    lines := [
+    `You are working on the branch \`${work.branch}\` of ${work.owner}/${work.repo} on Ombud (ombud.io). Its page: ${work.pageUrl}`,
+    "",
+    "## The ask",
+    "",
+    `### ${title}`,
+    "",
+    ask != "" ? ask : "(The branch page has no description: the title is the ask.)",
+    "",
+    "## Where the work goes",
+    "",
+    `- The repository is checked out in the current directory, on the branch \`${work.branch}\`.`,
+    `- Commit your work and push it to \`${work.branch}\` on origin: \`git push origin ${branchWord}\`. Every push becomes a version that reviewers read at ${work.pageUrl}. Push early and often.`,
+    `- Your credential pushes this branch only. Pushing another branch or a tag, or deleting this branch, is refused.`,
+    "",
+    "## Keeping reviewers informed",
+    "",
+    `Every call below authenticates with the token in \`$INFRAWRENCH_GIT_TOKEN\`. It lasts at most 6 hours. When a push or a call answers 401, it has expired: ask the person to open this session again in Infrawrench, which writes a fresh token to \`~/.infrawrench-agent/git-token\`, then run \`export INFRAWRENCH_GIT_TOKEN="$(cat ~/.infrawrench-agent/git-token)"\`. Git reads the file by itself.`,
+    "",
+    "1. Record what you do as you go (a trace), so a reviewer can follow your reasoning. Entry kinds: `ask`, `step`, `decision`, `evidence` (a command you ran and what it showed), `doubt`, `note`. Entries recorded before a push belong to that push's version.",
+    "",
+    "```sh",
+    `curl -fsS -X POST ${auth} ${json} '${api}/traces' --data '${traceBody}'`,
+    "```",
+    "",
+    "2. Reviewers send instructions. Read the queued ones before you start, and again after every push:",
+    "",
+    "```sh",
+    `curl -fsS ${auth} '${instructions}?status=queued'`,
+    "```",
+    "",
+    "3. When you read an instruction, mark it delivered:",
+    "",
+    "```sh",
+    `curl -fsS -X PUT ${auth} ${json} '${instructions}/<id>/delivered' --data '{"via":"infrawrench"}'`,
+    "```",
+    "",
+    "4. Once you have made the change an instruction asks for, mark it answered before you push: the next version you push is the one that answers it.",
+    "",
+    "```sh",
+    `curl -fsS -X PUT ${auth} ${json} '${instructions}/<id>/answered' --data '{}'`,
+    "```",
+    "",
+    "Then push."
+    ]
+    return join(lines, "\n")
+}
+
+// Reads the token from its input.
+export func writeCredential(forgeOrigin: string) string {
+    origin := stripSuffix(forgeOrigin, "/")
+    section := "[credential \"" + origin + "\"]"
+    script := `
+set -eu
+umask 077
+DIR="$HOME/.infrawrench-agent"
+mkdir -p "$DIR"
+chmod 700 "$DIR"
+cat > "$HOME/.infrawrench-agent/git-token.tmp"
+chmod 600 "$HOME/.infrawrench-agent/git-token.tmp"
+mv -f "$HOME/.infrawrench-agent/git-token.tmp" "$HOME/.infrawrench-agent/git-token"
+HELPER="$HOME/.infrawrench-agent/git-credential"
+cat > "$HELPER.tmp" <<'IWHELPER'
+#!/bin/sh
+# Written by Infrawrench: answers git with this session's forge token.
+[ "$1" = get ] || exit 0
+printf 'username=x-access-token\\npassword=%s\\n' "$(cat "$HOME/.infrawrench-agent/git-token")"
+IWHELPER
+chmod 700 "$HELPER.tmp"
+mv -f "$HELPER.tmp" "$HELPER"
+SECTION=${quote(section)}
+touch "$HOME/.gitconfig"
+if ! grep -qxF "$SECTION" "$HOME/.gitconfig"; then
+  # The empty helper first drops any helper configured before this one, so
+  # nothing stores the token anywhere else.
+  printf '\\n%s\\n\\thelper =\\n\\thelper = %s\\n' "$SECTION" "$HELPER" >> "$HOME/.gitconfig"
+fi
+if ! grep -qx '\\[user\\]' "$HOME/.gitconfig"; then
+  printf '[user]\\n\\tname = Infrawrench agent\\n\\temail = agent@users.noreply.infrawrench.com\\n' >> "$HOME/.gitconfig"
+fi
+`
+    return `bash -c ${quote(script)}`
+}
+
+export func writePrompt() string {
+    script := `
+set -eu
+mkdir -p "$HOME/.infrawrench-agent"
+if [ -f "$HOME/.infrawrench-agent/first-prompt.sent.md" ]; then
+  cat > /dev/null
+  exit 0
+fi
+cat > "$HOME/.infrawrench-agent/first-prompt.md.tmp"
+mv -f "$HOME/.infrawrench-agent/first-prompt.md.tmp" "$HOME/.infrawrench-agent/first-prompt.md"
+`
+    return `bash -c ${quote(script)}`
+}

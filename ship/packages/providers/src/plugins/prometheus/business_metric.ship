@@ -1,0 +1,266 @@
+import { jsonValue } from "std/json"
+import { trim, len, substring, startsWith, endsWith } from "std/str"
+import { round, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis, dayInZone, wallMillis } from "std/time"
+import { compareLabels } from "std/intl"
+import { testPattern } from "std/regex"
+import { includes, sorted, slice, unique } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { promFetch } from "./api"
+import { queryRangeRaw } from "./prom"
+
+func maxOptions() number { return 2000 }
+func maxLabelLength() number { return 120 }
+func maxRowsLimit() number { return 50000 }
+func dayMs() number { return 86400000 }
+
+func validModes() string[] {
+    return ["increase", "avg", "max", "min", "last"]
+}
+
+export func isBusinessMetricDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    ms := isoMillis(day + "T00:00:00Z")
+    if !finite(ms) { return false }
+    return substring(isoFromMillis(ms), 0, 10) == day
+}
+
+export func isValidTimezone(tz: string) bool {
+    if !testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", tz) { return false }
+    return dayInZone(0, tz) != ""
+}
+
+export func nextBusinessMetricDay(day: string) string {
+    ms := isoMillis(day + "T00:00:00Z") + dayMs()
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func zonedDayStartMs(day: string, timezone: string) number {
+    naive := isoMillis(day + "T00:00:00Z")
+    if timezone == "UTC" { return naive }
+    w1 := wallMillis(naive, timezone)
+    if !finite(w1) { return naive }
+    guess1 := naive - (w1 - naive)
+    w2 := wallMillis(guess1, timezone)
+    if !finite(w2) { return guess1 }
+    return naive - (w2 - guess1)
+}
+
+export func localDayOf(epochMs: number, timezone: string) string {
+    return dayInZone(epochMs, timezone)
+}
+
+export func parsePromMetricParams(params: Json) Json {
+    metric := trim(params.text("metric"))
+    if metric == "" {
+        return Json { ok: false, error: "Pick a Prometheus metric." }
+    }
+    if !testPattern("^[A-Za-z_:][A-Za-z0-9_:]*$", "", metric) {
+        return Json { ok: false, error: "\"" + metric + "\" is not a Prometheus metric name." }
+    }
+    var matchers = trim(params.text("matchers"))
+    if startsWith(matchers, "{") { matchers = substring(matchers, 1, len(matchers)) }
+    if endsWith(matchers, "}") { matchers = substring(matchers, 0, len(matchers) - 1) }
+    if testPattern("[{}\\n\\r]", "", matchers) || len(matchers) > 1000 {
+        return Json { ok: false, error: "The label filter is a list of matchers such as job=\"api\"." }
+    }
+    groupBy := trim(params.text("groupBy"))
+    if groupBy != "" && !testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", groupBy) {
+        return Json { ok: false, error: "\"" + groupBy + "\" is not a label name." }
+    }
+    rawMode := trim(params.text("mode"))
+    mode := rawMode != "" ? rawMode : "increase"
+    if !includes(validModes(), mode) {
+        return Json { ok: false, error: "\"" + mode + "\" is not a summary." }
+    }
+    return Json { ok: true, metric, matchers, groupBy, mode }
+}
+
+// The PromQL one day's value is read with, for a window of `seconds`.
+export func promMetricQuery(p: Json, seconds: number) string {
+    metric := p.text("metric")
+    matchers := p.text("matchers")
+    groupBy := p.text("groupBy")
+    mode := p.text("mode")
+    selector := metric + (matchers != "" ? "{" + matchers + "}" : "") + "[" + seconds + "s]"
+    fn := mode == "increase" ? "increase" : (mode == "last" ? "last_over_time" : mode + "_over_time")
+    by := groupBy != "" ? " by (" + groupBy + ")" : ""
+    return "sum" + by + " (" + fn + "(" + selector + "))"
+}
+
+export func listPromMetricSourceOptions(ctx: Json, http: HttpHostServices, fieldKey: string, params: Json) Json {
+    if fieldKey == "metric" {
+        res := promFetch(ctx, http, "/api/v1/label/__name__/values", Json {})
+        if !res.flag("ok") { return res }
+        var rawNames: string[] = []
+        for item in res.get("data").list() {
+            s := item.asText()
+            if s != "" { rawNames.push(s) }
+        }
+        ordered := sorted(unique(rawNames), compareLabels)
+        capped := ordered.length > maxOptions() ? slice(ordered, 0, maxOptions()) : ordered
+        var opts: Json[] = []
+        for n in capped {
+            opts.push(Json { id: n, label: n })
+        }
+        return Json { ok: true, options: opts }
+    }
+    if fieldKey == "groupBy" {
+        none := Json { id: "", label: "No breakdown", description: "One value per day" }
+        metric := trim(params.text("metric"))
+        if !testPattern("^[A-Za-z_:][A-Za-z0-9_:]*$", "", metric) {
+            return Json { ok: true, options: [none] }
+        }
+        res := promFetch(ctx, http, "/api/v1/labels", Json {
+            query: Json { "match[]": [metric] }
+        })
+        if !res.flag("ok") { return res }
+        var rawLabels: string[] = []
+        for item in res.get("data").list() {
+            s := item.asText()
+            if s != "" && s != "__name__" { rawLabels.push(s) }
+        }
+        ordered := sorted(rawLabels, compareLabels)
+        capped := ordered.length > maxOptions() ? slice(ordered, 0, maxOptions()) : ordered
+        var opts: Json[] = [none]
+        for l in capped {
+            opts.push(Json { id: l, label: l })
+        }
+        return Json { ok: true, options: opts }
+    }
+    return Json { ok: true, options: [] }
+}
+
+func labelOf(metric: Json, groupBy: string) string {
+    if groupBy == "" { return "" }
+    if metric.kind() != "object" { return "(none)" }
+    v := metric.text(groupBy)
+    return v != "" ? substring(v, 0, maxLabelLength()) : "(none)"
+}
+
+export func runPromMetricSource(ctx: Json, http: HttpHostServices, params: Json, windowRange: Json, nowOverride: number) Json {
+    p := parsePromMetricParams(params)
+    if !p.flag("ok") { return p }
+
+    fromDay := windowRange.text("from")
+    toDay := windowRange.text("to")
+    timezone := windowRange.text("timezone")
+    if !isBusinessMetricDay(fromDay) || !isBusinessMetricDay(toDay) || toDay < fromDay {
+        return Json { ok: false, error: "The import window must be two YYYY-MM-DD days, oldest first." }
+    }
+    if !isValidTimezone(timezone) {
+        return Json { ok: false, error: "Unknown timezone \"" + timezone + "\"." }
+    }
+
+    reqMaxRows := windowRange.num("maxRows")
+    maxRows := reqMaxRows > 0 ? min(reqMaxRows, maxRowsLimit()) : maxRowsLimit()
+    nowMs := nowOverride > 0 ? nowOverride : now()
+    signal := windowRange.get("signal")
+
+    var days: Json[] = []
+    var d = fromDay
+    for d <= toDay {
+        startMs := zonedDayStartMs(d, timezone)
+        if startMs >= nowMs { break }
+        nextStart := zonedDayStartMs(nextBusinessMetricDay(d), timezone)
+        days.push(Json {
+            day: d,
+            startMs,
+            endMs: min(nextStart, nowMs)
+        })
+        d = nextBusinessMetricDay(d)
+    }
+
+    groupBy := p.text("groupBy")
+    var points: Json[] = []
+    var wholeCount = 0
+    for dayObj in days {
+        if dayObj.num("endMs") - dayObj.num("startMs") == dayMs() {
+            wholeCount = wholeCount + 1
+        }
+    }
+
+    var calls = 0
+    if wholeCount == days.length && days.length > 1 {
+        first := days[0]
+        last := days[days.length - 1]
+        res := queryRangeRaw(
+            ctx,
+            http,
+            promMetricQuery(p, 86400),
+            first.num("endMs") / 1000,
+            last.num("endMs") / 1000,
+            86400
+        )
+        if !res.flag("ok") { return res }
+        calls = calls + 1
+        for s in res.rows("result") {
+            metric := s.get("metric")
+            for pair in s.rows("values") {
+                items := pair.list()
+                if items.length < 2 { continue }
+                tSec := items[0].kind() == "number" ? items[0].asNum() : parseNumber(items[0].asText())
+                vNum := items[1].kind() == "number" ? items[1].asNum() : parseNumber(items[1].asText())
+                if !finite(vNum) { continue }
+                dayStr := localDayOf(tSec * 1000 - 1, timezone)
+                lbl := labelOf(metric, groupBy)
+                var pt = Json { date: dayStr, value: vNum }
+                if lbl != "" { pt = pt.set("label", jsonValue(lbl)) }
+                points.push(pt)
+                if points.length > maxRows {
+                    return Json {
+                        ok: false,
+                        error: "Prometheus returned more than " + maxRows + " points. Import a shorter window or drop the breakdown."
+                    }
+                }
+            }
+        }
+    } else {
+        for dayObj in days {
+            if signal.present() && signal.flag("aborted") {
+                return Json { ok: false, error: "The run was cancelled." }
+            }
+            seconds := max(1, round((dayObj.num("endMs") - dayObj.num("startMs")) / 1000))
+            res := promFetch(ctx, http, "/api/v1/query", Json {
+                method: "POST",
+                form: true,
+                query: Json {
+                    query: promMetricQuery(p, seconds),
+                    time: dayObj.num("endMs") / 1000
+                }
+            })
+            if !res.flag("ok") { return res }
+            calls = calls + 1
+            data := res.get("data")
+            samples := data.kind() == "object" ? data.rows("result") : []
+            dayStr := dayObj.text("day")
+            for s in samples {
+                valArr := s.rows("value")
+                if valArr.length < 2 { continue }
+                vNum := valArr[1].kind() == "number" ? valArr[1].asNum() : parseNumber(valArr[1].asText())
+                if !finite(vNum) { continue }
+                lbl := labelOf(s.get("metric"), groupBy)
+                var pt = Json { date: dayStr, value: vNum }
+                if lbl != "" { pt = pt.set("label", jsonValue(lbl)) }
+                points.push(pt)
+                if points.length > maxRows {
+                    return Json {
+                        ok: false,
+                        error: "Prometheus returned more than " + maxRows + " points. Import a shorter window or drop the breakdown."
+                    }
+                }
+            }
+        }
+    }
+
+    ordered := sorted(points, (a: Json, b: Json) => compareLabels(a.text("date"), b.text("date")))
+    dayWord := days.length == 1 ? "day" : "days"
+    queryWord := calls == 1 ? "query" : "queries"
+    return Json {
+        ok: true,
+        result: Json {
+            points: ordered,
+            notes: ["" + days.length + " " + dayWord + " in " + calls + " " + queryWord]
+        }
+    }
+}

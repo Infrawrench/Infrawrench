@@ -5,10 +5,8 @@
  */
 import { DesktopRpcClient, runRpc } from "../lib/rpc/client";
 
-export interface DbClient {
-  select<T>(sql: string, params?: unknown[]): Promise<T>;
-  execute(sql: string, params?: unknown[]): Promise<{ rowsAffected: number; lastInsertId: number }>;
-}
+import type { DbClient } from "./types";
+export type { DbClient } from "./types";
 
 /**
  * The rows, typed as the caller says they are: `T` is the caller's claim

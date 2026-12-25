@@ -1,0 +1,1230 @@
+[
+  {
+    "id": "account",
+    "description": "The bunny.net account: prepaid balance, this month's charges by product, and account-wide traffic.",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "balance",
+        "label": "Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thisMonthCharges",
+        "label": "This Month's Charges (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "couponBalance",
+        "label": "Coupon Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pullZoneCount",
+        "label": "Pull Zones",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageZoneCount",
+        "label": "Storage Zones",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dnsZoneCount",
+        "label": "DNS Zones",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargesBreakdown",
+        "label": "Charges This Month (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pull-zone",
+    "description": "A CDN pull zone. Purge its cache, manage hostnames and SSL, edge rules, caching, security and geo settings, and chart bandwidth, requests, cache hit rate and errors.",
+    "dependsOn": [
+      {
+        "fieldKey": "storageZoneId",
+        "targetTypeId": "storage-zone",
+        "label": "pulls from"
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "bunny-pull-zone",
+        "label": "bunny.net pull zone hostname",
+        "hostPattern": "([a-z0-9][a-z0-9-]*)\\.b-cdn\\.net",
+        "hostKeys": ["cdnHostname"],
+        "reason": "Pull zone names are global, so whoever creates a pull zone with this name serves content on this hostname."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "cdn",
+    "displayName": "Pull Zone",
+    "pluralDisplayName": "Pull Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "originType",
+        "label": "Origin Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "originUrl",
+        "label": "Origin URL",
+        "kind": "string",
+        "required": false,
+        "description": "The origin bunny.net fetches from (for a URL origin)."
+      },
+      {
+        "key": "storageZoneId",
+        "label": "Storage Zone ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suspended",
+        "label": "Suspended",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cdnHostname",
+        "label": "CDN Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "hostnames",
+        "label": "Hostnames",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyBandwidthUsed",
+        "label": "Bandwidth This Month (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "monthlyBandwidthLimit"
+          },
+          "unit": "bytes",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Monthly bandwidth limit"
+        }
+      },
+      {
+        "key": "monthlyCharges",
+        "label": "Charges This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyBandwidthLimit",
+        "label": "Monthly Bandwidth Limit (bytes)",
+        "kind": "number",
+        "required": false,
+        "description": "0 for unlimited."
+      },
+      {
+        "key": "cacheMaxAgeOverride",
+        "label": "Cache Expiration Override (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "-1 respects the origin's Cache-Control; 0 disables caching."
+      },
+      {
+        "key": "browserMaxAgeOverride",
+        "label": "Browser Cache Override (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "-1 matches the server cache time."
+      },
+      {
+        "key": "ignoreQueryStrings",
+        "label": "Ignore Query Strings",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "smartCache",
+        "label": "Smart Cache",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "originShield",
+        "label": "Origin Shield",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "logging",
+        "label": "Logging",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "optimizer",
+        "label": "Bunny Optimizer",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "verifyOriginSsl",
+        "label": "Verify Origin SSL",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "originHostHeader",
+        "label": "Origin Host Header",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tokenAuthentication",
+        "label": "Token Authentication",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "blockedCountries",
+        "label": "Blocked Countries",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated ISO country codes."
+      },
+      {
+        "key": "allowedReferrers",
+        "label": "Allowed Referrers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated hostnames; empty allows any."
+      },
+      {
+        "key": "blockedIps",
+        "label": "Blocked IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IP addresses."
+      },
+      {
+        "key": "geoUS",
+        "label": "Serve North America",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "geoEU",
+        "label": "Serve Europe",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "geoASIA",
+        "label": "Serve Asia and Oceania",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "geoSA",
+        "label": "Serve South America",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "geoAF",
+        "label": "Serve Middle East and Africa",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "edgeRulesJson",
+        "label": "Edge Rules (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "originJson",
+        "label": "Origin (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "cdnHostname",
+        "label": "CDN Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "cdnUrl",
+        "label": "CDN URL",
+        "sensitive": false
+      },
+      {
+        "key": "tokenKey",
+        "label": "Token Authentication Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hostname",
+    "description": "A hostname a pull zone answers on, with its SSL certificate and Force SSL setting.",
+    "parentTypeId": "pull-zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "pullZoneId",
+        "targetTypeId": "pull-zone",
+        "label": "served by"
+      }
+    ],
+    "iconKey": "globe",
+    "displayName": "Hostname",
+    "pluralDisplayName": "Hostnames",
+    "fields": [
+      {
+        "key": "pullZoneId",
+        "label": "Pull Zone ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "forceSsl",
+        "label": "Force SSL",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "hasCertificate",
+        "label": "Has Certificate",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isSystem",
+        "label": "bunny.net Hostname",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "edge-rule",
+    "description": "A pull zone edge rule: when its triggers match, bunny.net applies its action at the edge.",
+    "parentTypeId": "pull-zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "pullZoneId",
+        "targetTypeId": "pull-zone",
+        "label": "runs on"
+      }
+    ],
+    "iconKey": "rule",
+    "displayName": "Edge Rule",
+    "pluralDisplayName": "Edge Rules",
+    "fields": [
+      {
+        "key": "pullZoneId",
+        "label": "Pull Zone ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ForceSSL",
+          "Redirect",
+          "OriginUrl",
+          "OverrideCacheTime",
+          "BlockRequest",
+          "SetResponseHeader",
+          "SetRequestHeader",
+          "ForceDownload",
+          "DisableTokenAuthentication",
+          "EnableTokenAuthentication",
+          "OverrideCacheTimePublic",
+          "IgnoreQueryString",
+          "DisableOptimizer",
+          "ForceCompression",
+          "SetStatusCode",
+          "BypassPermaCache",
+          "OverrideBrowserCacheTime",
+          "OriginStorage",
+          "SetNetworkRateLimit",
+          "SetConnectionLimit",
+          "SetRequestsPerSecondLimit",
+          "RunEdgeScript",
+          "OriginMagicContainers",
+          "DisableWAF",
+          "RetryOrigin",
+          "OverrideBrowserCacheResponseHeader",
+          "RemoveBrowserCacheResponseHeader",
+          "DisableShieldChallenge",
+          "DisableShield",
+          "DisableShieldBotDetection",
+          "BypassAwsS3Authentication",
+          "DisableShieldAccessLists",
+          "DisableShieldRateLimiting",
+          "EnableRequestCoalescing",
+          "DisableRequestCoalescing",
+          "UseLoadBalancer",
+          "ForceLoadBalancerStickySessionMode",
+          "StripCookiesClientToOrigin"
+        ]
+      },
+      {
+        "key": "actionParameter1",
+        "label": "Action Parameter 1",
+        "kind": "string",
+        "required": false,
+        "description": "The redirect URL, header name, cache time, status code… depending on the action."
+      },
+      {
+        "key": "actionParameter2",
+        "label": "Action Parameter 2",
+        "kind": "string",
+        "required": false,
+        "description": "The header value, for header actions."
+      },
+      {
+        "key": "triggerType",
+        "label": "Trigger",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "Url",
+          "RequestHeader",
+          "ResponseHeader",
+          "UrlExtension",
+          "CountryCode",
+          "RemoteIP",
+          "UrlQueryString",
+          "RandomChance",
+          "StatusCode",
+          "RequestMethod",
+          "CookieValue",
+          "CountryStateCode",
+          "OriginRetryAttemptCount",
+          "OriginConnectionError"
+        ]
+      },
+      {
+        "key": "triggerPatterns",
+        "label": "Trigger Patterns",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; * wildcards, e.g. */images/*."
+      },
+      {
+        "key": "triggerParameter",
+        "label": "Trigger Parameter",
+        "kind": "string",
+        "required": false,
+        "description": "The header or cookie name for header and cookie triggers."
+      },
+      {
+        "key": "matchType",
+        "label": "Trigger Matching",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["MatchAny", "MatchAll", "MatchNone"]
+      },
+      {
+        "key": "triggerCount",
+        "label": "Triggers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ruleJson",
+        "label": "Rule (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "storage-zone",
+    "description": "Edge Storage. Browse, upload and delete files, add replication regions, set 404 handling, and chart storage used and file count.",
+    "secretExportTemplates": [
+      {
+        "id": "storage-api",
+        "displayName": "Storage API",
+        "entries": [
+          {
+            "envKey": "BUNNY_STORAGE_ZONE",
+            "outputKey": "ftpUsername"
+          },
+          {
+            "envKey": "BUNNY_STORAGE_HOST",
+            "outputKey": "storageHostname"
+          },
+          {
+            "envKey": "BUNNY_STORAGE_PASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsStorageBrowser": true,
+    "supportsMetrics": true,
+    "iconKey": "bucket",
+    "displayName": "Storage Zone",
+    "pluralDisplayName": "Storage Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Main Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "replicationRegions",
+        "label": "Replication Regions",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated region codes. Regions can be added but not removed."
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "storageUsed",
+        "label": "Storage Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filesStored",
+        "label": "Files",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageHostname",
+        "label": "Storage API Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "s3Hostname",
+        "label": "S3 Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pullZones",
+        "label": "Connected Pull Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rewrite404To200",
+        "label": "Rewrite 404 to 200",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "custom404FilePath",
+        "label": "Custom 404 File",
+        "kind": "string",
+        "required": false,
+        "description": "Path of the file served for missing files, e.g. /404.html."
+      },
+      {
+        "key": "dateModified",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "storageHostname",
+        "label": "Storage API Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password (FTP and API)",
+        "sensitive": true
+      },
+      {
+        "key": "readOnlyPassword",
+        "label": "Read-Only Password",
+        "sensitive": true
+      },
+      {
+        "key": "ftpUsername",
+        "label": "FTP Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-zone",
+    "description": "A bunny DNS zone with its records, nameserver status, DNSSEC, logging and query statistics.",
+    "dnsRole": {
+      "role": "zone",
+      "recordCountKey": "recordCount"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "dns",
+    "displayName": "DNS Zone",
+    "pluralDisplayName": "DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "nameserversDetected",
+        "label": "Nameservers Detected",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nameserver1",
+        "label": "Nameserver 1",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nameserver2",
+        "label": "Nameserver 2",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "soaEmail",
+        "label": "SOA Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "logging",
+        "label": "Query Logging",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dnssec",
+        "label": "DNSSEC",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A record in a bunny DNS zone.",
+    "parentTypeId": "dns-zone",
+    "dnsRole": {
+      "role": "record",
+      "zoneKey": "zoneId"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns",
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "A",
+          "AAAA",
+          "CNAME",
+          "TXT",
+          "MX",
+          "Redirect",
+          "Flatten",
+          "PullZone",
+          "SRV",
+          "CAA",
+          "PTR",
+          "Script",
+          "NS",
+          "SVCB",
+          "HTTPS",
+          "TLSA"
+        ],
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Relative to the zone; empty for the apex."
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ttl",
+        "label": "TTL (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "weight",
+        "label": "Weight",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "accelerated",
+        "label": "Accelerated (via CDN)",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "video-library",
+    "description": "A bunny Stream video library: videos, storage and traffic, player and encoding settings, and its API key.",
+    "dependsOn": [
+      {
+        "fieldKey": "pullZoneId",
+        "targetTypeId": "pull-zone",
+        "label": "delivered by"
+      },
+      {
+        "fieldKey": "storageZoneId",
+        "targetTypeId": "storage-zone",
+        "label": "stored in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "video",
+    "displayName": "Stream Library",
+    "pluralDisplayName": "Stream Librarys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "videoCount",
+        "label": "Videos",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageUsage",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trafficUsage",
+        "label": "Traffic (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicationRegions",
+        "label": "Replication Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pullZoneId",
+        "label": "Pull Zone ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageZoneId",
+        "label": "Storage Zone ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resolutions",
+        "label": "Enabled Resolutions",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, e.g. 240p,360p,720p,1080p."
+      },
+      {
+        "key": "webhookUrl",
+        "label": "Webhook URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mp4Fallback",
+        "label": "MP4 Fallback",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "keepOriginals",
+        "label": "Keep Original Files",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "directPlay",
+        "label": "Direct Play",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "transcribing",
+        "label": "Automatic Transcribing",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tokenAuthentication",
+        "label": "Token Authentication",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "blockNoReferrer",
+        "label": "Block Direct URL Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "drm",
+        "label": "DRM",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "libraryId",
+        "label": "Library ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true
+      },
+      {
+        "key": "readOnlyApiKey",
+        "label": "Read-Only API Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "edge-script",
+    "description": "An Edge Scripting script (standalone, middleware or DNS): linked pull zones, monthly requests, CPU time and cost.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "displayName": "Edge Script",
+    "pluralDisplayName": "Edge Scripts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scriptType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultHostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "linkedPullZones",
+        "label": "Linked Pull Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentReleaseId",
+        "label": "Current Release",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyRequests",
+        "label": "Requests This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyCpuTime",
+        "label": "CPU Time This Month (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyCost",
+        "label": "Cost This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "container-app",
+    "description": "A Magic Containers application: status, endpoint, regions, containers and autoscaling, with restart, deploy and undeploy.",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "deploy",
+      "stopActionId": "undeploy",
+      "statusFieldKey": "status",
+      "runningValues": ["active", "progressing"],
+      "stoppedValues": ["inactive"]
+    },
+    "iconKey": "container",
+    "displayName": "Magic Containers App",
+    "pluralDisplayName": "Magic Containers Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "runtimeType",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instances",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Allowed Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minInstances",
+        "label": "Min Instances",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxInstances",
+        "label": "Max Instances",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,288 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, indexOf, endsWith,
+    toLower, trimEndChars
+} from "std/str"
+import { encodeUrlComponent, decodeUrlComponent, resolveUrl } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+func decodeComponent(s: string) string {
+    return decodeUrlComponent(s)
+}
+
+// `consul.internal:8500/ui/` -> `http://consul.internal:8500`.
+// Without a scheme, 8500 or localhost/127. is HTTP and anything else HTTPS.
+export func normaliseAddress(raw: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        useHttp := testPattern(":8500(/|$)", "", value) ||
+            testPattern("^(localhost|127\\.)", "", value)
+        value = (useHttp ? "http://" : "https://") + value
+    }
+    qIdx := indexOf(value, "?")
+    hIdx := indexOf(value, "#")
+    var cut = -1
+    if qIdx >= 0 { cut = qIdx }
+    if hIdx >= 0 && (cut < 0 || hIdx < cut) { cut = hIdx }
+    if cut >= 0 { value = substring(value, 0, cut) }
+    value = trimEndChars(value, "/")
+
+    schemeIdx := indexOf(value, "://")
+    if schemeIdx >= 0 {
+        afterScheme := substring(value, schemeIdx + 3, len(value))
+        slashIdx := indexOf(afterScheme, "/")
+        if slashIdx >= 0 {
+            originPart := substring(value, 0, schemeIdx + 3 + slashIdx)
+            pathPart := substring(afterScheme, slashIdx, len(afterScheme))
+            matches := findMatches("/(v1|ui)(/.*)?$", "i", pathPart).list()
+            if matches.length > 0 {
+                parts := matches[0].list()
+                if parts.length > 0 {
+                    matched := parts[0].asText()
+                    if endsWith(pathPart, matched) {
+                        pathPart = substring(pathPart, 0, len(pathPart) - len(matched))
+                    }
+                }
+            }
+            value = originPart + pathPart
+        }
+    }
+    return trimEndChars(value, "/")
+}
+
+export func extractHost(rawUrl: string) string {
+    parsed := resolveUrl(rawUrl, "")
+    if parsed.kind() != "object" { return rawUrl }
+    host := parsed.text("hostname")
+    port := parsed.text("port")
+    if port != "" { return host + ":" + port }
+    return host
+}
+
+export func buildContext(credentials: Json) Json {
+    address := normaliseAddress(credentials.text("address"))
+    if address == "" {
+        return Json { ok: false, error: "Consul plugin: missing the Consul address" }
+    }
+    return Json {
+        ok: true,
+        address,
+        token: trim(credentials.text("token")),
+        datacenter: trim(credentials.text("datacenter")),
+        namespace: trim(credentials.text("namespace")),
+        partition: trim(credentials.text("partition")),
+        caCert: trim(credentials.text("caCert")) != "" ? credentials.text("caCert") : ""
+    }
+}
+
+export func isPermissionRefused(status: number, errMsg: string) bool {
+    return status == 403 && testPattern("permission ?denied", "i", errMsg)
+}
+
+func buildConsulQuery(ctx: Json, query: Json, unscoped: bool) string {
+    var keys: string[] = []
+    var values = Json {}
+    var flags = Json {}
+
+    if !unscoped {
+        dc := ctx.text("datacenter")
+        if dc != "" {
+            keys.push("dc")
+            values = values.set("dc", jsonValue(dc))
+        }
+        ns := ctx.text("namespace")
+        if ns != "" {
+            keys.push("ns")
+            values = values.set("ns", jsonValue(ns))
+        }
+        part := ctx.text("partition")
+        if part != "" {
+            keys.push("partition")
+            values = values.set("partition", jsonValue(part))
+        }
+    }
+
+    if query.kind() == "object" {
+        for k in query.keys() {
+            v := query.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            var exists = false
+            for existing in keys {
+                if existing == k { exists = true }
+            }
+            if v.kind() == "boolean" {
+                if v.asBool() {
+                    if !exists { keys.push(k) }
+                    flags = flags.set(k, jsonValue(true))
+                    values = values.dropKey(k)
+                }
+            } else {
+                s := v.kind() == "number" ? "" + v.asNum() : v.asText()
+                if s != "" {
+                    if !exists { keys.push(k) }
+                    values = values.set(k, jsonValue(s))
+                    flags = flags.dropKey(k)
+                }
+            }
+        }
+    }
+
+    var parts: string[] = []
+    for k in keys {
+        if flags.flag(k) {
+            parts.push(encodeUrlComponent(k))
+        } else if values.get(k).present() {
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(values.text(k)))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func headerIn(headers: Json, lowerName: string) string {
+    if headers.kind() != "object" { return "" }
+    for key in headers.keys() {
+        if toLower(key) == lowerName {
+            return headers.text(key)
+        }
+    }
+    return ""
+}
+
+// One Consul HTTP request.
+// opts: { method?, query?, body?, hasBody?, raw?, hasRaw?, text?, unscoped? }
+// Returns: Json { ok, status, body, filteredByAcls, error }
+export func consulRequest(ctx: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    qs := buildConsulQuery(ctx, opts.get("query"), opts.flag("unscoped"))
+    url := ctx.text("address") + "/v1" + path + qs
+    hasRaw := opts.flag("hasRaw")
+    hasBody := opts.flag("hasBody")
+
+    var bodyStr = ""
+    var sendBody = false
+    if hasRaw {
+        bodyStr = opts.text("raw")
+        sendBody = true
+    } else if hasBody {
+        bodyStr = opts.get("body").encode()
+        sendBody = true
+    }
+
+    var headers = Json { Accept: "application/json" }
+    token := ctx.text("token")
+    if token != "" {
+        headers = headers.set("X-Consul-Token", jsonValue(token))
+    }
+    if sendBody {
+        headers = headers.set("Content-Type", jsonValue(hasRaw ? "application/octet-stream" : "application/json"))
+    }
+
+    var status = 0
+    var rawText = ""
+    var filteredHeader = ""
+    caCert := ctx.text("caCert")
+
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if sendBody { req = req.set("body", jsonValue(bodyStr)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        resJson := httpService.request(req)
+        if !resJson.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                body: null,
+                filteredByAcls: false,
+                error: "Consul network error for " + method + " " + path
+            }
+        }
+        status = resJson.num("status")
+        rawText = resJson.text("body")
+        filteredHeader = headerIn(resJson.get("headers"), "x-consul-results-filtered-by-acls")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if sendBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                body: null,
+                filteredByAcls: false,
+                error: "Consul network error for " + method + " " + path
+            }
+        }
+        status = res.num("status")
+        bytes := fromBase64(res.text("bodyBase64"))
+        rawText = bytes.present() ? bytes.text() : ""
+        filteredHeader = headerIn(res.get("headers"), "x-consul-results-filtered-by-acls")
+    }
+
+    if status < 200 || status >= 300 {
+        var hint = ""
+        if status == 403 {
+            hint = token != "" ? " (the token's policies do not allow this)" : " (ACLs are enabled: add a token)"
+        }
+        trimmedErr := trim(rawText)
+        snippet := len(trimmedErr) > 500 ? substring(trimmedErr, 0, 500) : trimmedErr
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            filteredByAcls: false,
+            error: "Consul API error " + status + " for " + method + " " + path + ": " + snippet + hint
+        }
+    }
+
+    filteredByAcls := toLower(trim(filteredHeader)) == "true"
+    if opts.flag("text") {
+        return Json { ok: true, status, body: rawText, filteredByAcls, error: "" }
+    }
+    if rawText == "" {
+        return Json { ok: true, status, body: null, filteredByAcls, error: "", empty: true }
+    }
+    parsed := readJson(rawText)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed, filteredByAcls, error: "" }
+    }
+    return Json { ok: true, status, body: rawText, filteredByAcls, error: "" }
+}
+
+export func joinId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts {
+        encoded.push(encodeUrlComponent(p))
+    }
+    return join(encoded, "/")
+}
+
+export func splitId(id: string, minCount: number) Json {
+    rawParts := split(id, "/")
+    var decoded: string[] = []
+    for p in rawParts {
+        decoded.push(decodeComponent(p))
+    }
+    if decoded.length < minCount {
+        return Json {
+            ok: false,
+            status: 400,
+            error: "Consul plugin: malformed id \"" + id + "\""
+        }
+    }
+    return Json { ok: true, parts: decoded }
+}
+
+export func encodeKey(key: string) string {
+    rawParts := split(key, "/")
+    var encoded: string[] = []
+    for s in rawParts {
+        encoded.push(encodeUrlComponent(s))
+    }
+    return join(encoded, "/")
+}

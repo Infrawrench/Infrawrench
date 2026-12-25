@@ -1,0 +1,945 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, substring, toLower, toUpper } from "std/str"
+import { round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes, sorted, compareText } from "std/collections"
+import {
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { vultrGet, vultrAll } from "./api"
+
+export func pluginId() string { return "vultr" }
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdRaw: string
+) Json {
+    nowStr := isoFromMillis(now())
+    created := createdRaw != "" && finite(isoMillis(createdRaw)) ? createdRaw : nowStr
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: created
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+func joinStringArray(arr: Json[]) string {
+    var parts: string[] = []
+    for item in arr {
+        parts.push(item.asText())
+    }
+    return join(parts, ", ")
+}
+
+func hasStringItem(arr: Json[], wanted: string) bool {
+    for item in arr {
+        if item.asText() == wanted { return true }
+    }
+    return false
+}
+
+func bytesToGb(bytes: number) number {
+    return round((bytes / (1024 * 1024 * 1024)) * 100) / 100
+}
+
+func handleChildError(parentResourceId: string, res: Json) Json {
+    if res.flag("incompleteList") { return res }
+    st := res.num("status")
+    if st == 404 {
+        return Json { ok: true, items: [] }
+    }
+    if st == 400 || st == 403 || st == 409 || st == 422 {
+        if !reportUnreadListPart(Json { parentResourceIds: [parentResourceId] }) {
+            return res
+        }
+        return Json { ok: true, items: [] }
+    }
+    return res
+}
+
+// --- Instances ---------------------------------------------------------------
+
+export func mapInstance(i: Json, accountId: string) Json {
+    features := i.rows("features")
+    rawInternal := i.text("internal_ip")
+    privateIp := rawInternal != "" && rawInternal != "0.0.0.0" ? rawInternal : ""
+    rawMain := i.text("main_ip")
+    publicIp := rawMain != "" && rawMain != "0.0.0.0" ? rawMain : ""
+    id := i.text("id")
+    label := i.text("label")
+    hostname := i.text("hostname")
+    display := label != "" ? label : hostname
+
+    fields := Json {
+        label,
+        hostname,
+        status: i.text("status"),
+        powerStatus: i.text("power_status"),
+        serverStatus: i.text("server_status"),
+        plan: i.text("plan"),
+        region: i.text("region"),
+        os: i.text("os"),
+        vcpus: i.num("vcpu_count"),
+        ramMb: i.num("ram"),
+        diskGb: i.num("disk"),
+        bandwidthGb: i.num("allowed_bandwidth"),
+        backupsEnabled: hasStringItem(features, "auto_backups"),
+        ddosProtection: hasStringItem(features, "ddos_protection"),
+        ipv6Enabled: hasStringItem(features, "ipv6"),
+        firewallGroupId: i.text("firewall_group_id"),
+        vpcOnly: i.flag("vpc_only"),
+        tags: joinStringArray(i.rows("tags")),
+        created: i.text("date_created")
+    }
+    outputs := Json {
+        ipv4: publicIp,
+        ipv4Private: privateIp,
+        ipv6: i.text("v6_main_ip"),
+        instanceId: id
+    }
+    return makeInstance(accountId, "instance", id, display, fields, outputs, "", i.text("date_created"))
+}
+
+export func listInstances(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/instances", "instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in res.rows("items") {
+        out.push(mapInstance(item, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapBareMetal(b: Json, accountId: string) Json {
+    id := b.text("id")
+    label := b.text("label")
+    fields := Json {
+        label,
+        status: b.text("status"),
+        powerStatus: b.text("power_status"),
+        plan: b.text("plan"),
+        region: b.text("region"),
+        os: b.text("os"),
+        cpuCount: b.num("cpu_count"),
+        ram: b.text("ram"),
+        disk: b.text("disk"),
+        tags: joinStringArray(b.rows("tags")),
+        created: b.text("date_created")
+    }
+    outputs := Json {
+        ipv4: b.text("main_ip"),
+        ipv6: b.text("v6_main_ip")
+    }
+    return makeInstance(accountId, "bare-metal", id, label, fields, outputs, "", b.text("date_created"))
+}
+
+export func listBareMetal(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/bare-metals", "bare_metals", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in res.rows("items") {
+        out.push(mapBareMetal(item, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Block storage, snapshots, backups ---------------------------------------
+
+export func mapBlock(b: Json, accountId: string) Json {
+    id := b.text("id")
+    label := b.text("label")
+    display := label != "" ? label : "Volume " + substring(id, 0, 8)
+    fields := Json {
+        label,
+        sizeGb: b.num("size_gb"),
+        region: b.text("region"),
+        blockType: b.text("block_type"),
+        status: b.text("status"),
+        attachedInstanceId: b.text("attached_to_instance"),
+        attachedInstanceLabel: b.text("attached_to_instance_label"),
+        mountId: b.text("mount_id"),
+        monthlyCost: b.num("cost"),
+        created: b.text("date_created")
+    }
+    outputs := Json { mountId: b.text("mount_id") }
+    return makeInstance(accountId, "block-storage", id, display, fields, outputs, "", b.text("date_created"))
+}
+
+export func listBlocks(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/blocks", "blocks", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in res.rows("items") {
+        out.push(mapBlock(item, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapSnapshot(s: Json, accountId: string) Json {
+    id := s.text("id")
+    desc := s.text("description")
+    display := desc != "" ? desc : "Snapshot " + substring(id, 0, 8)
+    fields := Json {
+        description: desc,
+        status: s.text("status"),
+        sizeGb: bytesToGb(s.num("size")),
+        compressedSizeGb: bytesToGb(s.num("compressed_size")),
+        osId: s.num("os_id"),
+        createdAt: s.text("date_created")
+    }
+    outputs := Json { snapshotId: id }
+    return makeInstance(accountId, "snapshot", id, display, fields, outputs, "", s.text("date_created"))
+}
+
+export func listSnapshots(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/snapshots", "snapshots", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in res.rows("items") {
+        out.push(mapSnapshot(item, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapBackup(b: Json, accountId: string) Json {
+    id := b.text("id")
+    desc := b.text("description")
+    display := desc != "" ? desc : "Backup " + substring(id, 0, 8)
+    fields := Json {
+        description: desc,
+        status: b.text("status"),
+        sizeGb: bytesToGb(b.num("size")),
+        createdAt: b.text("date_created")
+    }
+    outputs := Json { backupId: id }
+    return makeInstance(accountId, "backup", id, display, fields, outputs, "", b.text("date_created"))
+}
+
+export func listBackups(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/backups", "backups", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in res.rows("items") {
+        out.push(mapBackup(item, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Kubernetes --------------------------------------------------------------
+
+export func mapCluster(c: Json, accountId: string) Json {
+    id := c.text("id")
+    label := c.text("label")
+    pools := c.rows("node_pools")
+    var nodeCount = 0
+    var biggestPlan = ""
+    var biggestQty = -1
+    for p in pools {
+        qty := p.num("node_quantity")
+        nodeCount = nodeCount + qty
+        if qty > biggestQty {
+            biggestQty = qty
+            biggestPlan = p.text("plan")
+        }
+    }
+    fields := Json {
+        label,
+        region: c.text("region"),
+        version: c.text("version"),
+        status: c.text("status"),
+        haControlPlanes: c.flag("ha_controlplanes"),
+        firewallGroupId: c.text("firewall_group_id"),
+        endpoint: c.text("endpoint"),
+        clusterSubnet: c.text("cluster_subnet"),
+        serviceSubnet: c.text("service_subnet"),
+        poolCount: pools.length,
+        nodeCount,
+        nodePlan: biggestPlan,
+        created: c.text("date_created")
+    }
+    outputs := Json {
+        apiEndpoint: c.text("endpoint"),
+        clusterId: id
+    }
+    return makeInstance(accountId, "kubernetes-cluster", id, label, fields, outputs, "", c.text("date_created"))
+}
+
+export func mapNodePool(p: Json, cluster: Json, accountId: string) Json {
+    clusterId := cluster.text("id")
+    poolId := p.text("id")
+    label := p.text("label")
+    plan := p.text("plan")
+    display := label != "" ? label : plan + " pool"
+    var activeNodes = 0
+    for n in p.rows("nodes") {
+        if n.text("status") == "active" { activeNodes = activeNodes + 1 }
+    }
+    fields := Json {
+        label,
+        plan,
+        nodeQuantity: p.num("node_quantity"),
+        autoScaler: p.flag("auto_scaler"),
+        minNodes: p.num("min_nodes"),
+        maxNodes: p.num("max_nodes"),
+        tag: p.text("tag"),
+        status: p.text("status"),
+        nodesActive: activeNodes,
+        clusterId,
+        region: cluster.text("region")
+    }
+    return makeInstance(
+        accountId,
+        "node-pool",
+        clusterId + "/" + poolId,
+        display,
+        fields,
+        Json {},
+        accountId + ":kubernetes-cluster:" + clusterId,
+        p.text("date_created")
+    )
+}
+
+export func listClusters(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/kubernetes/clusters", "vke_clusters", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for c in res.rows("items") {
+        out.push(mapCluster(c, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listNodePools(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/kubernetes/clusters", "vke_clusters", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for c in res.rows("items") {
+        for p in c.rows("node_pools") {
+            out.push(mapNodePool(p, c, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Databases ---------------------------------------------------------------
+
+export func mapDatabase(d: Json, accountId: string) Json {
+    id := d.text("id")
+    engine := d.text("database_engine")
+    label := d.text("label")
+    fields := Json {
+        label,
+        engine,
+        version: d.text("database_engine_version"),
+        region: d.text("region"),
+        status: d.text("status"),
+        plan: d.text("plan"),
+        vcpus: d.num("plan_vcpus"),
+        ramMb: d.num("plan_ram"),
+        diskGb: d.num("plan_disk"),
+        replicas: d.num("plan_replicas"),
+        trustedIps: joinStringArray(d.rows("trusted_ips")),
+        maintenanceDow: d.text("maintenance_dow"),
+        maintenanceTime: d.text("maintenance_time"),
+        host: d.text("host"),
+        publicHost: d.text("public_host"),
+        port: d.text("port"),
+        dbName: d.text("dbname"),
+        latestBackup: d.text("latest_backup"),
+        managedBackups: engine != "kafka",
+        vpcId: d.text("vpc_id"),
+        tag: d.text("tag"),
+        created: d.text("date_created")
+    }
+    outputs := Json {
+        host: d.text("host"),
+        port: d.text("port"),
+        username: d.text("user"),
+        database: d.text("dbname")
+    }
+    return makeInstance(accountId, "database", id, label, fields, outputs, "", d.text("date_created"))
+}
+
+export func listDatabases(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/databases", "databases", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.rows("items") {
+        out.push(mapDatabase(d, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapDatabaseUser(u: Json, databaseId: string, accountId: string) Json {
+    username := u.text("username")
+    fields := Json {
+        username,
+        encryption: u.text("encryption"),
+        permission: u.text("permission"),
+        databaseId
+    }
+    return makeInstance(
+        accountId,
+        "database-user",
+        databaseId + "/" + username,
+        username,
+        fields,
+        Json {},
+        accountId + ":database:" + databaseId,
+        ""
+    )
+}
+
+export func mapLogicalDb(name: string, databaseId: string, accountId: string) Json {
+    fields := Json { name, databaseId }
+    return makeInstance(
+        accountId,
+        "database-db",
+        databaseId + "/" + name,
+        name,
+        fields,
+        Json {},
+        accountId + ":database:" + databaseId,
+        ""
+    )
+}
+
+export func listDatabaseUsers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dbsRes := vultrAll(cfg, http, "/databases", "databases", Json {})
+    if !dbsRes.flag("ok") { return dbsRes }
+    var out: Json[] = []
+    for d in dbsRes.rows("items") {
+        dbId := d.text("id")
+        parentId := accountId + ":database:" + dbId
+        path := "/databases/" + dbId + "/users"
+        res := vultrGet(cfg, http, path, Json {})
+        if !res.flag("ok") {
+            handled := handleChildError(parentId, res)
+            if !handled.flag("ok") { return handled }
+            continue
+        }
+        checked := requireListPage(res.get("body"), "Vultr", path, "users")
+        if !checked.flag("ok") {
+            return Json { ok: false, incompleteList: true, status: 0, error: checked.text("error") }
+        }
+        for u in checked.rows("items") {
+            out.push(mapDatabaseUser(u, dbId, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listLogicalDbs(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dbsRes := vultrAll(cfg, http, "/databases", "databases", Json {})
+    if !dbsRes.flag("ok") { return dbsRes }
+    var out: Json[] = []
+    for d in dbsRes.rows("items") {
+        engine := d.text("database_engine")
+        if engine != "mysql" && engine != "pg" { continue }
+        dbId := d.text("id")
+        parentId := accountId + ":database:" + dbId
+        path := "/databases/" + dbId + "/dbs"
+        res := vultrGet(cfg, http, path, Json {})
+        if !res.flag("ok") {
+            handled := handleChildError(parentId, res)
+            if !handled.flag("ok") { return handled }
+            continue
+        }
+        checked := requireListPage(res.get("body"), "Vultr", path, "dbs")
+        if !checked.flag("ok") {
+            return Json { ok: false, incompleteList: true, status: 0, error: checked.text("error") }
+        }
+        for x in checked.rows("items") {
+            out.push(mapLogicalDb(x.text("name"), dbId, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Load balancers ----------------------------------------------------------
+
+export func healthCheckSummary(lb: Json) string {
+    h := lb.get("health_check")
+    if h.kind() != "object" { return "" }
+    rawProto := h.text("protocol") != "" ? h.text("protocol") : "http"
+    proto := toUpper(rawProto)
+    port := h.get("port").kind() == "number" ? h.num("port") : 80
+    path := rawProto == "tcp" ? "" : (h.text("path") != "" ? h.text("path") : "/")
+    interval := h.get("check_interval").kind() == "number" ? h.num("check_interval") : 15
+    return proto + ":" + port + path + " every " + interval + "s"
+}
+
+export func mapLoadBalancer(lb: Json, accountId: string) Json {
+    id := lb.text("id")
+    label := lb.text("label")
+    display := label != "" ? label : "Load balancer " + substring(id, 0, 8)
+    instances := lb.rows("instances")
+    gen := lb.get("generic_info")
+    algo := gen.kind() == "object" && gen.text("balancing_algorithm") != "" ? gen.text("balancing_algorithm") : "roundrobin"
+    sslRedirect := gen.kind() == "object" ? gen.flag("ssl_redirect") : false
+    proxyProto := gen.kind() == "object" ? gen.flag("proxy_protocol") : false
+    vpcId := gen.kind() == "object" ? gen.text("vpc") : ""
+    nodes := lb.get("nodes").kind() == "number" ? lb.num("nodes") : 1
+
+    fields := Json {
+        label,
+        region: lb.text("region"),
+        status: lb.text("status"),
+        ipv4: lb.text("ipv4"),
+        ipv6: lb.text("ipv6"),
+        nodes,
+        balancingAlgorithm: algo,
+        sslRedirect,
+        proxyProtocol: proxyProto,
+        instanceIds: joinStringArray(instances),
+        instanceCount: instances.length,
+        ruleCount: lb.rows("forwarding_rules").length,
+        hasSsl: lb.flag("has_ssl"),
+        healthCheck: healthCheckSummary(lb),
+        vpcId,
+        created: lb.text("date_created")
+    }
+    outputs := Json {
+        ipv4: lb.text("ipv4"),
+        ipv6: lb.text("ipv6")
+    }
+    return makeInstance(accountId, "load-balancer", id, display, fields, outputs, "", lb.text("date_created"))
+}
+
+export func listLoadBalancers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/load-balancers", "load_balancers", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for lb in res.rows("items") {
+        out.push(mapLoadBalancer(lb, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Firewalls ---------------------------------------------------------------
+
+export func openToWorld(rules: Json[]) string {
+    var open: string[] = []
+    for r in rules {
+        subnet := r.text("subnet")
+        size := r.num("subnet_size")
+        source := r.text("source")
+        anywhere := (subnet == "0.0.0.0" || subnet == "::") && size == 0 && source == ""
+        if !anywhere { continue }
+        proto := toLower(r.text("protocol"))
+        if proto == "icmp" || proto == "icmpv6" { continue }
+        port := r.text("port") != "" ? r.text("port") : "all"
+        if proto == "tcp" && (port == "80" || port == "443") { continue }
+        entry := proto + "/" + port
+        if !includes(open, entry) { open.push(entry) }
+    }
+    ordered := sorted(open, (a: string, b: string) => compareText(a, b))
+    return join(ordered, ", ")
+}
+
+export func mapFirewallGroup(g: Json, accountId: string, rules: Json) Json {
+    id := g.text("id")
+    desc := g.text("description")
+    display := desc != "" ? desc : "Firewall group " + substring(id, 0, 8)
+    var fields = Json {
+        description: desc,
+        ruleCount: g.num("rule_count"),
+        maxRuleCount: g.num("max_rule_count"),
+        instanceCount: g.num("instance_count"),
+        created: g.text("date_created")
+    }
+    if rules.kind() == "array" {
+        fields = fields.set("openToWorld", jsonValue(openToWorld(rules.list())))
+    }
+    outputs := Json { firewallGroupId: id }
+    return makeInstance(accountId, "firewall-group", id, display, fields, outputs, "", g.text("date_created"))
+}
+
+export func listFirewallGroups(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/firewalls", "firewall_groups", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for g in res.rows("items") {
+        rulesRes := vultrAll(cfg, http, "/firewalls/" + g.text("id") + "/rules", "firewall_rules", Json {})
+        if !rulesRes.flag("ok") && rulesRes.flag("incompleteList") {
+            return rulesRes
+        }
+        rulesVal := rulesRes.flag("ok") ? rulesRes.get("items") : jsonValue(null)
+        out.push(mapFirewallGroup(g, accountId, rulesVal))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- VPCs, reserved IPs ------------------------------------------------------
+
+export func mapVpc(v: Json, accountId: string, attachments: Json) Json {
+    id := v.text("id")
+    desc := v.text("description")
+    display := desc != "" ? desc : "VPC " + substring(id, 0, 8)
+    v4Sub := v.text("v4_subnet")
+    maskVal := v.get("v4_subnet_mask")
+    maskStr := maskVal.present() && maskVal.kind() != "null" ? maskVal.asText() : ""
+    subnet := v4Sub != "" ? v4Sub + "/" + maskStr : ""
+    var fields = Json {
+        description: desc,
+        region: v.text("region"),
+        subnet,
+        created: v.text("date_created")
+    }
+    if attachments.kind() == "number" {
+        fields = fields.set("attachmentCount", attachments)
+    }
+    outputs := Json { vpcId: id }
+    return makeInstance(accountId, "vpc", id, display, fields, outputs, "", v.text("date_created"))
+}
+
+export func listVpcs(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/vpcs", "vpcs", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for v in res.rows("items") {
+        attRes := vultrAll(cfg, http, "/vpcs/" + v.text("id") + "/attachments", "attachments", Json {})
+        if !attRes.flag("ok") && attRes.flag("incompleteList") {
+            return attRes
+        }
+        countVal := attRes.flag("ok") ? jsonValue(attRes.rows("items").length) : jsonValue(null)
+        out.push(mapVpc(v, accountId, countVal))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapReservedIp(r: Json, accountId: string) Json {
+    id := r.text("id")
+    ipType := r.text("ip_type")
+    subnet := r.text("subnet")
+    size := r.get("subnet_size").kind() == "number" ? r.num("subnet_size") : 64
+    address := ipType == "v6" ? subnet + "/" + size : subnet
+    label := r.text("label")
+    display := label != "" ? label : address
+    fields := Json {
+        label,
+        address,
+        ipType,
+        region: r.text("region"),
+        instanceId: r.text("instance_id")
+    }
+    outputs := Json { ip: subnet }
+    return makeInstance(accountId, "reserved-ip", id, display, fields, outputs, "", "")
+}
+
+export func listReservedIps(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/reserved-ips", "reserved_ips", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.rows("items") {
+        out.push(mapReservedIp(r, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- DNS ---------------------------------------------------------------------
+
+export func mapDomain(d: Json, accountId: string, recordCount: Json) Json {
+    domain := d.text("domain")
+    var fields = Json {
+        domain,
+        dnsSec: d.text("dns_sec"),
+        created: d.text("date_created")
+    }
+    if recordCount.kind() == "number" {
+        fields = fields.set("recordCount", recordCount)
+    }
+    outputs := Json { nameservers: "ns1.vultr.com, ns2.vultr.com" }
+    return makeInstance(accountId, "domain", domain, domain, fields, outputs, "", d.text("date_created"))
+}
+
+export func mapDnsRecord(r: Json, domain: string, accountId: string) Json {
+    id := r.text("id")
+    name := r.text("name")
+    recType := r.text("type")
+    display := (name != "" ? name : "@") + " " + recType
+    fields := Json {
+        "type": recType,
+        name,
+        data: r.text("data"),
+        ttl: r.num("ttl"),
+        priority: r.num("priority"),
+        domainName: domain
+    }
+    return makeInstance(
+        accountId,
+        "dns-record",
+        domain + "/" + id,
+        display,
+        fields,
+        Json {},
+        accountId + ":domain:" + domain,
+        ""
+    )
+}
+
+export func listDomains(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/domains", "domains", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.rows("items") {
+        domain := d.text("domain")
+        recsRes := vultrAll(cfg, http, "/domains/" + encodeUrlComponent(domain) + "/records", "records", Json {})
+        if !recsRes.flag("ok") && recsRes.flag("incompleteList") {
+            return recsRes
+        }
+        countVal := recsRes.flag("ok") ? jsonValue(recsRes.rows("items").length) : jsonValue(null)
+        out.push(mapDomain(d, accountId, countVal))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDnsRecords(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    domsRes := vultrAll(cfg, http, "/domains", "domains", Json {})
+    if !domsRes.flag("ok") { return domsRes }
+    var out: Json[] = []
+    for d in domsRes.rows("items") {
+        domain := d.text("domain")
+        parentId := accountId + ":domain:" + domain
+        recsRes := vultrAll(cfg, http, "/domains/" + encodeUrlComponent(domain) + "/records", "records", Json {})
+        if !recsRes.flag("ok") {
+            handled := handleChildError(parentId, recsRes)
+            if !handled.flag("ok") { return handled }
+            continue
+        }
+        for r in recsRes.rows("items") {
+            out.push(mapDnsRecord(r, domain, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Object storage ----------------------------------------------------------
+
+export func mapObjectStorage(s: Json, accountId: string) Json {
+    id := s.text("id")
+    label := s.text("label")
+    display := label != "" ? label : "Object Storage " + substring(id, 0, 8)
+    tier := s.get("tier")
+    host := s.text("s3_hostname")
+    fields := Json {
+        label,
+        region: s.text("region"),
+        status: s.text("status"),
+        tier: tier.kind() == "object" ? tier.text("sales_name") : "",
+        s3Hostname: host,
+        clusterId: s.num("cluster_id"),
+        created: s.text("date_created")
+    }
+    outputs := Json { s3Endpoint: host != "" ? "https://" + host : "" }
+    return makeInstance(accountId, "object-storage", id, display, fields, outputs, "", s.text("date_created"))
+}
+
+export func listObjectStorages(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/object-storage", "object_storages", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        out.push(mapObjectStorage(s, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapBucket(name: string, sub: Json, accountId: string, createdAt: string) Json {
+    subId := sub.text("id")
+    host := sub.text("s3_hostname")
+    fields := Json {
+        name,
+        region: sub.text("region"),
+        subscriptionId: subId,
+        s3Hostname: host,
+        created: createdAt
+    }
+    outputs := Json { url: host != "" ? "https://" + host + "/" + name : "" }
+    return makeInstance(
+        accountId,
+        "bucket",
+        subId + "/" + name,
+        name,
+        fields,
+        outputs,
+        accountId + ":object-storage:" + subId,
+        createdAt
+    )
+}
+
+export func listBuckets(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    subsRes := vultrAll(cfg, http, "/object-storage", "object_storages", Json {})
+    if !subsRes.flag("ok") { return subsRes }
+    allSubs := subsRes.rows("items")
+    var inactiveParentIds: string[] = []
+    for s in allSubs {
+        if s.text("status") != "active" {
+            inactiveParentIds.push(accountId + ":object-storage:" + s.text("id"))
+        }
+    }
+    skipped := inactiveParentIds.length > 0 && reportUnreadListPart(Json { parentResourceIds: inactiveParentIds })
+    var subs: Json[] = []
+    for s in allSubs {
+        if skipped && s.text("status") != "active" { continue }
+        subs.push(s)
+    }
+
+    var out: Json[] = []
+    for s in subs {
+        subId := s.text("id")
+        parentId := accountId + ":object-storage:" + subId
+        path := "/object-storage/" + subId + "/bucket"
+        res := vultrGet(cfg, http, path, Json {})
+        if !res.flag("ok") {
+            handled := handleChildError(parentId, res)
+            if !handled.flag("ok") { return handled }
+            continue
+        }
+        checked := requireListPage(res.get("body"), "Vultr", path, "buckets")
+        if !checked.flag("ok") {
+            return Json { ok: false, incompleteList: true, status: 0, error: checked.text("error") }
+        }
+        for b in checked.rows("items") {
+            out.push(mapBucket(b.text("name"), s, accountId, b.text("date_created")))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Account-level -----------------------------------------------------------
+
+export func mapSshKey(k: Json, accountId: string) Json {
+    id := k.text("id")
+    name := k.text("name")
+    fields := Json {
+        name,
+        publicKey: k.text("ssh_key"),
+        created: k.text("date_created")
+    }
+    outputs := Json { sshKeyId: id }
+    return makeInstance(accountId, "ssh-key", id, name, fields, outputs, "", k.text("date_created"))
+}
+
+export func listSshKeys(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/ssh-keys", "ssh_keys", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for k in res.rows("items") {
+        out.push(mapSshKey(k, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapStartupScript(s: Json, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    sType := s.text("type") != "" ? s.text("type") : "boot"
+    fields := Json {
+        name,
+        "type": sType,
+        updated: s.text("date_modified")
+    }
+    outputs := Json { scriptId: id }
+    return makeInstance(accountId, "startup-script", id, name, fields, outputs, "", s.text("date_created"))
+}
+
+export func listStartupScripts(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/startup-scripts", "startup_scripts", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        out.push(mapStartupScript(s, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapAccount(a: Json, accountId: string, bw: Json) Json {
+    name := a.text("name")
+    email := a.text("email")
+    display := name != "" ? name : (email != "" ? email : "Vultr account")
+    var fields = Json {
+        name,
+        email,
+        balance: a.num("balance"),
+        pendingCharges: a.num("pending_charges"),
+        lastPaymentDate: a.text("last_payment_date"),
+        lastPaymentAmount: a.num("last_payment_amount")
+    }
+    if bw.kind() == "object" {
+        mtd := bw.get("current_month_to_date")
+        if mtd.kind() == "object" {
+            fields = fields.set("bandwidthGbOut", jsonValue(mtd.num("gb_out")))
+            credits := mtd.num("instance_bandwidth_credits") + mtd.num("free_bandwidth_credits") + mtd.num("purchased_bandwidth_credits")
+            fields = fields.set("bandwidthCreditsGb", jsonValue(credits))
+        }
+        proj := bw.get("current_month_projected")
+        if proj.kind() == "object" {
+            fields = fields.set("bandwidthProjectedOverage", jsonValue(proj.num("overage_cost")))
+        }
+    }
+    return makeInstance(accountId, "account", "account", display, fields, Json {}, "", "")
+}
+
+export func listAccount(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    acctRes := vultrGet(cfg, http, "/account", Json {})
+    if !acctRes.flag("ok") { return acctRes }
+    bwRes := vultrGet(cfg, http, "/account/bandwidth", Json {})
+    bw := bwRes.flag("ok") ? bwRes.get("body").get("bandwidth") : jsonValue(null)
+    acctObj := acctRes.get("body").get("account")
+    acct := acctObj.kind() == "object" ? acctObj : Json {}
+    return Json { ok: true, items: [mapAccount(acct, accountId, bw)] }
+}
+
+export func mapInvoice(inv: Json, accountId: string) Json {
+    id := inv.get("id").asText()
+    desc := inv.text("description") != "" ? inv.text("description") : "Invoice " + id
+    date := inv.text("date")
+    fields := Json {
+        description: desc,
+        date,
+        amount: inv.num("amount"),
+        balance: inv.num("balance")
+    }
+    return makeInstance(
+        accountId,
+        "invoice",
+        id,
+        desc,
+        fields,
+        Json {},
+        accountId + ":account:account",
+        date
+    )
+}
+
+export func listInvoices(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := vultrAll(cfg, http, "/billing/invoices", "billing_invoices", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for inv in res.rows("items") {
+        out.push(mapInvoice(inv, accountId))
+    }
+    return Json { ok: true, items: out }
+}

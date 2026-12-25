@@ -1,0 +1,654 @@
+import { billingRoutes } from "./billing"
+import { HttpRequest, HttpReply, HttpServer, serveHttp } from "std/http"
+import { ApiRouter, makeApiRouter } from "./router"
+import { isApiPath } from "./gateway_routes"
+import { servesWeb, webFiles, webReply } from "./web_files"
+import { gitCheckoutRoutes } from "./git_checkouts"
+import { relayRoutes } from "./linux_agent"
+import { linuxAppRoutes } from "./linux_apps"
+import { ApiServices, Domain } from "./types"
+import { initCoreSchema } from "./schema_sql"
+import {
+    healthAndDiscoveryDomain,
+    authAndProfileDomain,
+    orgsDomain,
+    accountsAndResourcesDomain
+} from "./domains/core"
+import { wave1_auth_orgDomain } from "./domains/wave1_auth_org"
+import { wave1_accounts_syncDomain } from "./domains/wave1_accounts_sync"
+import { wave1_resources_storageDomain } from "./domains/wave1_resources_storage"
+import { wave1_ssh_connectDomain } from "./domains/wave1_ssh_connect"
+import { wave2_workflows_iacDomain } from "./domains/wave2_workflows_iac"
+import { ciDomain } from "./domains/ci"
+import { wave2_ciDomain } from "./domains/wave2_ci"
+import { wave2_agentsDomain } from "./domains/wave2_agents"
+import { wave2_environmentsDomain } from "./domains/wave2_environments"
+import { wave3_costs_coreDomain } from "./domains/wave3_costs_core"
+import { wave3_finops_allocationDomain } from "./domains/wave3_finops_allocation"
+import { invoicingDomain } from "./domains/invoicing"
+import { changesDomain } from "./domains/changes"
+import { wave3_finops_optimizationDomain } from "./domains/wave3_finops_optimization"
+import { wave3_analytics_dashboardsDomain } from "./domains/wave3_analytics_dashboards"
+import { wave4_incidents_oncallDomain } from "./domains/wave4_incidents_oncall"
+import { wave4_monitors_slosDomain } from "./domains/wave4_monitors_slos"
+import { wave4_catalog_sreDomain } from "./domains/wave4_catalog_sre"
+import { wave4_alerts_notificationsDomain } from "./domains/wave4_alerts_notifications"
+import { wave5_access_iamDomain } from "./domains/wave5_access_iam"
+import { wave5_security_postureDomain } from "./domains/wave5_security_posture"
+import { wave5_governance_lifecycleDomain } from "./domains/wave5_governance_lifecycle"
+import { wave6_git_hostingDomain } from "./domains/wave6_git_hosting"
+import { chatDomain } from "./domains/chat"
+import { wave6_chat_commsDomain } from "./domains/wave6_chat_comms"
+import { app_onlyDomain } from "./domains/app_only"
+import { wave6_webhooks_publicDomain } from "./domains/wave6_webhooks_public"
+
+export func coreDomains() Domain[] {
+    return [
+        healthAndDiscoveryDomain(),
+        authAndProfileDomain(),
+        orgsDomain(),
+        accountsAndResourcesDomain(),
+        wave1_auth_orgDomain(),
+        wave1_accounts_syncDomain(),
+        wave1_resources_storageDomain(),
+        wave1_ssh_connectDomain(),
+        wave2_workflows_iacDomain(),
+        ciDomain(),
+        wave2_ciDomain(),
+        wave2_agentsDomain(),
+        wave2_environmentsDomain(),
+        wave3_costs_coreDomain(),
+        wave3_finops_allocationDomain(),
+        Domain { name: "billing", routes: billingRoutes() },
+        Domain { name: "linux_apps", routes: linuxAppRoutes() },
+        Domain { name: "internal_relay", routes: relayRoutes() },
+        Domain { name: "git_checkouts", routes: gitCheckoutRoutes() },
+        invoicingDomain(),
+        changesDomain(),
+        wave3_finops_optimizationDomain(),
+        wave3_analytics_dashboardsDomain(),
+        wave4_incidents_oncallDomain(),
+        wave4_monitors_slosDomain(),
+        wave4_catalog_sreDomain(),
+        wave4_alerts_notificationsDomain(),
+        wave5_access_iamDomain(),
+        wave5_security_postureDomain(),
+        wave5_governance_lifecycleDomain(),
+        wave6_git_hostingDomain(),
+        chatDomain(),
+        wave6_chat_commsDomain(),
+        wave6_webhooks_publicDomain(),
+        app_onlyDomain()
+    ]
+}
+
+export func createApi(services: ApiServices, extraDomains: Domain[]) ApiRouter {
+    var all: Domain[] = []
+    for d in coreDomains() { all.push(d) }
+    for d in extraDomains { all.push(d) }
+    return makeApiRouter(all, services)
+}
+
+export func startApiServer(port: number, host: string, services: ApiServices, extraDomains: Domain[]) HttpServer {
+    return startWebServer(port, host, services, extraDomains, "")
+}
+
+// The API, and the web app's files from `webRoot` beside it. "" leaves them out.
+export func startWebServer(port: number, host: string, services: ApiServices, extraDomains: Domain[], webRoot: string) HttpServer {
+    api := createApi(services, extraDomains)
+    files := webFiles(webRoot, services.production)
+    if !servesWeb(files) { return serveHttp(port, host, (req: HttpRequest) => api.handle(req)) }
+    return serveHttp(port, host, (req: HttpRequest) => isApiPath(req.path()) ? api.handle(req) : webReply(files, req))
+}
+
+export func bootstrapCoreSchema(services: ApiServices) bool {
+    return initCoreSchema(services.db)
+}
+
+[cfg(test)]
+mod tests {
+    import { SqlDb } from "std/sql"
+    import { makeHttpRequest, httpResponse } from "std/http"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { buildAad, encrypt, generateKey, jwtSignHs256 } from "std/crypto"
+    import { dict, includes } from "std/collections"
+    import { jsonValue, readJson } from "std/json"
+    import { startsWith, endsWith, split, join, toUpper, format } from "std/str"
+    import { readBytes, fileExists } from "std/fs"
+    import { utf8Decoder } from "std/bytes"
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { ClientReply, HostServices, HttpHostServices, Plugin, PluginClient, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { sweepAccess } from "./jit"
+    import {
+        handleLambdaGateway,
+        gatewaySecretHeader,
+        sessionHandoffHeader
+    } from "./edge_gateway"
+
+    const TEST_SESSION_SECRET = "in-file-ship-api-test-secret-0123456789"
+
+    func bodyOf(reply: HttpReply) Json { return reply.bodyText() == "" ? Json {} : readJson(reply.bodyText()) }
+
+    func makeTestServices() ApiServices {
+        db := openSql(":memory:", Json {})
+        httpSvc := HttpHostServices {
+            request: (req: Json) => Json {
+                ok: true,
+                status: 200,
+                headers: Json {},
+                body: "{\"data\":[{\"id\":\"Meta-Llama-3.3-70B-Instruct\"}]}"
+            }
+        }
+        return ApiServices {
+            db,
+            production: false,
+            encryptionKey: generateKey(),
+            sessionSecret: TEST_SESSION_SECRET,
+            adminEmails: ["admin@infrawrench.test"],
+            baseUrl: "https://app.infrawrench.test",
+            hostServices: HostServices { http: httpSvc },
+            nowSec: () => 1750000000
+        }
+    }
+
+    func mintTestSession(userId: string, email: string) string {
+        return jwtSignHs256(
+            Json { sub: userId, email, sid: "sess_infile", exp: 1750003600 },
+            TEST_SESSION_SECRET,
+            Json {}
+        )
+    }
+
+    func normalizeRouteKey(method: string, pattern: string) string {
+        parts := split(pattern, "/")
+        var norm: string[] = []
+        for p in parts {
+            if p == "" { continue }
+            if startsWith(p, ":") {
+                norm.push(":_")
+            } else {
+                norm.push(p)
+            }
+        }
+        return method + " /" + join(norm, "/")
+    }
+
+    func normalizeOpenApiPattern(pattern: string) string {
+        parts := split(pattern, "/")
+        var norm: string[] = []
+        for seg in parts {
+            if seg == "" { continue }
+            if startsWith(seg, ":") || (startsWith(seg, "{") && endsWith(seg, "}")) {
+                norm.push(":_")
+            } else {
+                norm.push(seg)
+            }
+        }
+        if norm.length == 0 { return "/" }
+        return "/" + join(norm, "/")
+    }
+
+    func findOpenApiSpecPath() string {
+        candidates := [
+            "../app/packages/web/openapi.json",
+            "../../app/packages/web/openapi.json",
+            "../../../app/packages/web/openapi.json",
+            "app/packages/web/openapi.json"
+        ]
+        for candidate in candidates {
+            if fileExists(candidate) { return candidate }
+        }
+        return ""
+    }
+
+    func callApi(api: ApiRouter, method: string, urlPath: string, headers: Json, body: string) HttpReply {
+        return api.handle(makeHttpRequest(method, "https://app.infrawrench.test" + urlPath, headers, body))
+    }
+
+    func sqlProblem(db: SqlDb, sql: string) string { return match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message } }
+
+    [test]
+    func every_route_is_unique() {
+        domains := coreDomains()
+        assertEq(domains.length, 35)
+        seen := dict<string>()
+        var total = 0
+        for d in domains {
+            for r in d.routes {
+                total = total + 1
+                key := normalizeRouteKey(r.method, r.pattern)
+                assert(!seen.has(key), "Duplicate route: " + key + " in " + d.name)
+                seen.put(key, d.name)
+            }
+        }
+        assertEq(total, 1083)
+    }
+
+    [test]
+    func openapi_3_1_full_coverage_759_paths_1029_ops_zero_duplicates() {
+        specPath := findOpenApiSpecPath()
+        assert(specPath != "", "could not locate app/packages/web/openapi.json")
+        rawBytes := readBytes(specPath, 16000000)
+        assert(rawBytes.present(), "failed to read openapi.json")
+        dec := utf8Decoder()
+        specText := dec.decode(rawBytes) + dec.finish()
+        spec := readJson(specText)
+        pathsObj := spec.get("paths")
+        assertEq(pathsObj.kind(), "object")
+
+        domains := coreDomains()
+        registered := dict<string>()
+        var duplicates: string[] = []
+        for d in domains {
+            for r in d.routes {
+                key := toUpper(r.method) + " " + normalizeOpenApiPattern(r.pattern)
+                if registered.has(key) {
+                    duplicates.push(key + " -> " + registered.getOr(key, "") + ", " + d.name + ":" + r.pattern)
+                } else {
+                    registered.put(key, d.name + ":" + r.pattern)
+                }
+            }
+        }
+
+        httpMethods := ["GET", "POST", "PUT", "PATCH", "DELETE"]
+        pathKeys := pathsObj.keys()
+        assertEq(pathKeys.length, 759)
+
+        var missing: string[] = []
+        var totalOps = 0
+        for p in pathKeys {
+            methodsObj := pathsObj.get(p)
+            for m in methodsObj.keys() {
+                up := toUpper(m)
+                if !includes(httpMethods, up) { continue }
+                totalOps = totalOps + 1
+                key := up + " " + normalizeOpenApiPattern(p)
+                if !registered.has(key) {
+                    missing.push(up + " " + p)
+                }
+            }
+        }
+
+        assertEq(totalOps, 1029)
+        assertEq(missing.length, 0, "Missing OpenAPI ops: " + join(missing, ", "))
+        assertEq(duplicates.length, 0, "Duplicate routes: " + join(duplicates, ", "))
+    }
+
+    [test]
+    func health_plugins_prefix_guards_and_6_wave_lifecycle() {
+        svc := makeTestServices()
+        assert(bootstrapCoreSchema(svc), "bootstrap schema failed")
+        var noExtra: Domain[] = []
+        api := createApi(svc, noExtra)
+
+        // Public health
+        rHealth := api.handle(makeHttpRequest("GET", "https://app.infrawrench.test/healthz", Json {}, ""))
+        assertEq(rHealth.status(), 200)
+        assertEq(rHealth.bodyText(), "ok")
+
+
+        // Prefix guards: unauthenticated org/admin/bearer -> 401
+        assertEq(api.handle(makeHttpRequest("GET", "https://app.infrawrench.test/api/org/o1/missing", Json {}, "")).status(), 401)
+        assertEq(api.handle(makeHttpRequest("GET", "https://app.infrawrench.test/api/admin/organizations", Json {}, "")).status(), 401)
+        assertEq(api.handle(makeHttpRequest("GET", "https://app.infrawrench.test/api/v1/whoami", Json {}, "")).status(), 401)
+
+        // Authenticated founder lifecycle across Waves 1-6
+        tok := mintTestSession("u_founder", "admin@infrawrench.test")
+        hdr := Json { cookie: "wos-session=" + tok, "content-type": "application/json" }
+
+        rOrg := api.handle(makeHttpRequest("POST", "https://app.infrawrench.test/api/orgs", hdr, Json { displayName: "ShipTest Org" }.encode()))
+        assertEq(rOrg.status(), 200)
+        orgId := readJson(rOrg.bodyText()).text("id")
+        assert(orgId != "")
+
+        // Wave 1: encrypted account + native SambaNova verify + SSH key generation
+        rAcc := api.handle(makeHttpRequest(
+            "POST",
+            "https://app.infrawrench.test/api/org/" + orgId + "/accounts",
+            hdr,
+            Json { pluginId: "sambanova", displayName: "SN Prod", credentials: Json { apiKey: "sn-key" } }.encode()
+        ))
+        assertEq(rAcc.status(), 200)
+        accId := readJson(rAcc.bodyText()).text("id")
+        rVer := api.handle(makeHttpRequest("POST", "https://app.infrawrench.test/api/org/" + orgId + "/accounts/" + accId + "/preflight", hdr, ""))
+        assertEq(rVer.status(), 200)
+        assert(readJson(rVer.bodyText()).rows("checks").length > 0, rVer.bodyText())
+
+        rSsh := api.handle(makeHttpRequest("POST", "https://app.infrawrench.test/api/org/" + orgId + "/ssh-keys", hdr, Json { name: "deploy" }.encode()))
+        assertEq(rSsh.status(), 200)
+
+        // Wave 2: workflows
+        rWf := api.handle(makeHttpRequest(
+            "POST",
+            "https://app.infrawrench.test/api/org/" + orgId + "/workflows",
+            hdr,
+            Json { name: "Cleanup", trigger: Json { kind: "manual" } }.encode()
+        ))
+        assertEq(rWf.status(), 201)
+
+        // Wave 3: budgets
+        rBdg := api.handle(makeHttpRequest(
+            "POST",
+            "https://app.infrawrench.test/api/org/" + orgId + "/budgets",
+            hdr,
+            Json {
+                name: "Monthly Cloud",
+                amountCents: 500000,
+                period: Json { kind: "recurring", unit: "month", interval: 1, startDate: "2025-01-01" },
+                currency: "USD",
+                thresholds: [Json { "type": "actual", percent: 80 }]
+            }.encode()
+        ))
+        assertEq(rBdg.status(), 200)
+
+        // Wave 4: incidents + ws-token
+        rInc := api.handle(makeHttpRequest("POST", "https://app.infrawrench.test/api/org/" + orgId + "/incidents", hdr, Json { title: "High latency", severity: "sev2" }.encode()))
+        assertEq(rInc.status(), 201)
+        assertEq(api.handle(makeHttpRequest("POST", "https://app.infrawrench.test/api/org/" + orgId + "/ws-token", hdr, "{}")).status(), 200)
+
+        // Wave 5: compliance frameworks
+        assertEq(api.handle(makeHttpRequest("GET", "https://app.infrawrench.test/api/org/" + orgId + "/compliance/frameworks", hdr, "")).status(), 200)
+
+        // Wave 6: MCP JSON-RPC + OpenAPI docs
+        rMcp := api.handle(makeHttpRequest("POST", "https://app.infrawrench.test/api/mcp", Json { "content-type": "application/json" }, Json { jsonrpc: "2.0", id: 1, method: "initialize", params: Json {} }.encode()))
+        // Nobody uses MCP without signing in.
+        assertEq(rMcp.status(), 401)
+        assertContains(rMcp.header("www-authenticate"), "/.well-known/oauth-protected-resource/api/mcp")
+
+        _closed := match sqlClose(svc.db) { ok(_) => true, err(_) => false }
+    }
+
+    [test]
+    func end_to_end_stateful_flows_across_all_6_waves() {
+        svc := makeTestServices()
+        assert(bootstrapCoreSchema(svc), "bootstrap schema failed")
+        var noExtra: Domain[] = []
+        api := createApi(svc, noExtra)
+
+        tok := mintTestSession("u_founder", "admin@infrawrench.test")
+        hdr := Json { cookie: "wos-session=" + tok, "content-type": "application/json" }
+        emptyHdr := Json {}
+        jsonHdr := Json { "content-type": "application/json" }
+
+        // Create org (core)
+        orgRes := callApi(api, "POST", "/api/orgs", hdr, Json { displayName: "Parity Corp" }.encode())
+        assertEq(orgRes.status(), 200)
+        orgId := readJson(orgRes.bodyText()).text("id")
+        assert(orgId != "")
+
+        // Wave 1: Admin orgs, SSH keys, Bastions, Search
+        assertEq(callApi(api, "GET", "/api/admin/organizations", hdr, "").status(), 200)
+        sshCreate := callApi(
+            api,
+            "POST",
+            "/api/org/" + orgId + "/ssh-keys",
+            hdr,
+            Json {
+                name: "deploy-key",
+                publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host"
+            }.encode()
+        )
+        assert(sshCreate.status() == 200 || sshCreate.status() == 201, "expected 200 or 201 for ssh-keys create")
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/ssh-keys", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/bastions", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/search?q=prod", hdr, "").status(), 200)
+
+        // Wave 2: Workflows, CI, Agents, Environments, Change Freezes
+        wfCreate := callApi(
+            api,
+            "POST",
+            "/api/org/" + orgId + "/workflows",
+            hdr,
+            Json {
+                name: "Nightly Cleanup",
+                description: "Cleanup idle VMs",
+                trigger: Json { kind: "manual" }
+            }.encode()
+        )
+        assert(wfCreate.status() == 200 || wfCreate.status() == 201, "expected 200 or 201 for workflows create")
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/workflows", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/ci/runs", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/agents/settings", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/environments/settings", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/change-freezes", hdr, "").status(), 200)
+
+        // Wave 3: Budgets, Cost Reports, Cost Centres, Virtual Tags, Dashboards, Orphans
+        budgetCreate := callApi(
+            api,
+            "POST",
+            "/api/org/" + orgId + "/budgets",
+            hdr,
+            Json {
+                name: "Monthly Cloud",
+                amountCents: 500000,
+                period: Json { kind: "recurring", unit: "month", interval: 1, startDate: "2025-01-01" },
+                currency: "USD",
+                thresholds: [Json { "type": "actual", percent: 80 }]
+            }.encode()
+        )
+        assert(budgetCreate.status() == 200 || budgetCreate.status() == 201, "expected 200 or 201 for budgets create")
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/budgets", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/cost-reports", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/cost-centres", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/virtual-tags", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/dashboards", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/orphans", hdr, "").status(), 200)
+
+        // Wave 4: Incidents, Heartbeats, SLOs, Services, DORA, WS Token
+        incCreate := callApi(
+            api,
+            "POST",
+            "/api/org/" + orgId + "/incidents",
+            hdr,
+            Json { title: "Elevated latency", severity: "sev2" }.encode()
+        )
+        assert(incCreate.status() == 200 || incCreate.status() == 201, "expected 200 or 201 for incidents create")
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/incidents", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/heartbeats", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/slos", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/services", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/dora", hdr, "").status(), 200)
+        wsTok := callApi(api, "POST", "/api/org/" + orgId + "/ws-token", hdr, "{}")
+        assertEq(wsTok.status(), 200)
+
+        // Wave 5: Compliance frameworks, Posture, Vulnerabilities, Backups, DNS, Access Review
+        fwRes := callApi(api, "GET", "/api/org/" + orgId + "/compliance/frameworks", hdr, "")
+        assertEq(fwRes.status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/posture", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/vulnerabilities", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/backups/drills", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/dns", hdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/api/org/" + orgId + "/access-review", hdr, "").status(), 200)
+
+        // Wave 6: Public OpenAPI, Docs, auth.md, MCP JSON-RPC, Slack challenge
+        document := callApi(api, "GET", "/openapi.json", emptyHdr, "")
+        assertEq(document.status(), 200)
+        shown := readJson(document.bodyText())
+        assertEq(shown.get("servers").at(0).text("url"), "https://app.infrawrench.test")
+        // Take a new copy of the published document when the API's version moves.
+        whole := readJson(readBytes(findOpenApiSpecPath(), 16000000).text())
+        assertEq(shown.get("info").text("version"), whole.get("info").text("version"))
+        assertEq(callApi(api, "GET", "/docs", emptyHdr, "").status(), 200)
+        assertEq(callApi(api, "GET", "/auth.md", emptyHdr, "").status(), 200)
+
+        mcpInit := callApi(
+            api,
+            "POST",
+            "/api/mcp",
+            jsonHdr,
+            Json { jsonrpc: "2.0", id: 1, method: "initialize", params: Json {} }.encode()
+        )
+        assertEq(mcpInit.status(), 401)
+
+        sqlClose(svc.db)
+    }
+
+    [test]
+    func lambda_gateway_and_http_server_adapters_parity() {
+        svc := makeTestServices()
+        assert(bootstrapCoreSchema(svc), "bootstrap schema failed")
+        var noExtra: Domain[] = []
+        api := createApi(svc, noExtra)
+
+        secretHdr := gatewaySecretHeader()
+        handoffHdr := sessionHandoffHeader()
+        assertEq(secretHdr, "x-iw-gateway-secret")
+        assertEq(handoffHdr, "x-iw-session-handoff")
+
+        gatewayHdr := Json {}.set(secretHdr, jsonValue("shared-secret-xyz"))
+        apiHandler := (r: HttpRequest) => api.handle(r)
+        noSession := (accountId: string) => false
+
+        // AWS Lambda Gateway contract: missing secret -> 403, session route -> 421 handoff, valid -> 200
+        lambda403 := handleLambdaGateway(
+            makeHttpRequest("GET", "https://app.infrawrench.test/healthz", Json {}, ""),
+            "shared-secret-xyz",
+            apiHandler,
+            noSession
+        )
+        assertEq(lambda403.status(), 403)
+
+        lambda421 := handleLambdaGateway(
+            makeHttpRequest("GET", "https://app.infrawrench.test/api/ws", gatewayHdr, ""),
+            "shared-secret-xyz",
+            apiHandler,
+            noSession
+        )
+        assertEq(lambda421.status(), 421)
+        assertEq(lambda421.header(handoffHdr), "route")
+
+        lambda200 := handleLambdaGateway(
+            makeHttpRequest("GET", "https://app.infrawrench.test/healthz", gatewayHdr, ""),
+            "shared-secret-xyz",
+            apiHandler,
+            noSession
+        )
+        assertEq(lambda200.status(), 200)
+        assertEq(lambda200.bodyText(), "ok")
+
+        // Universal HTTP / Fetch server adapter via startApiServer (serveHttp -> toFetchHandler)
+        srv := startApiServer(0, "127.0.0.1", svc, noExtra)
+        baseUrl := "http://127.0.0.1:" + format("{}", srv.port())
+        healthRes := readJson(httpResponse("GET", baseUrl + "/healthz", "", "", "{}", 5))
+        assertEq(healthRes.num("status"), 200)
+        assertEq(healthRes.text("body"), "ok")
+
+        srv.close()
+        sqlClose(svc.db)
+    }
+
+    // Every destructive operation is held back by a freeze, wherever the
+    // freeze came from, unless someone who may override it says so.
+    [test]
+    func a_change_freeze_holds_back_destructive_work() {
+        services := makeTestServices()
+        _init := bootstrapCoreSchema(services)
+        router := createApi(services, [])
+        assertEq(match sqlExec(services.db, "INSERT INTO organizations (id, display_name) VALUES ('org_f', 'F')", []) { ok(_) => "", err(e) => e.message }, "")
+        assertEq(match sqlExec(services.db, "INSERT INTO users (id, email) VALUES ('user_f', 'f@app.test')", []) { ok(_) => "", err(e) => e.message }, "")
+        assertEq(match sqlExec(services.db, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('m_f', 'org_f', 'user_f', 'owner')", []) { ok(_) => "", err(e) => e.message }, "")
+        send := (method: string, path: string, body: Json, override: string) => {
+            return router.handle(makeHttpRequest(method, "https://app.infrawrench.test/api/org/org_f" + path, Json { authorization: "Bearer " + mintTestSession("user_f", "f@app.test"), "content-type": "application/json", "x-change-freeze-override": override }, body.encode()))
+        }
+        run := Json { command: "uptime", targets: [Json { kind: "account", id: "a1" }] }
+        assert(send("POST", "/ssh-fanout/run", run, "").status() != 423)
+        made := send("POST", "/change-freezes", Json { name: "Launch" }, "")
+        assertEq(made.status(), 200)
+        frozen := send("POST", "/ssh-fanout/run", run, "")
+        assertEq(frozen.status(), 423)
+        assertEq(bodyOf(frozen).get("freeze").text("name"), "Launch")
+        assertEq(send("DELETE", "/seats/s1", Json {}, "").status(), 404)
+        assertEq(send("POST", "/seats/s1/remove", Json {}, "").status(), 423)
+        assertEq(send("POST", "/environments/instances/i1/teardown", Json {}, "").status(), 423)
+        assert(send("POST", "/ssh-fanout/run", run, "true").status() != 423)
+        ended := send("POST", "/change-freezes/" + bodyOf(made).text("id") + "/end", Json {}, "")
+        assertEq(ended.status(), 200)
+        assert(send("POST", "/ssh-fanout/run", run, "").status() != 423)
+    }
+
+    // Approving access is a call to the provider, and so is ending it. What
+    // the provider refuses is never shown as done.
+    [test]
+    func temporary_access_is_granted_and_revoked_at_the_provider() {
+        services := makeTestServices()
+        db := services.db
+        _init := bootstrapCoreSchema(services)
+        held := dict<bool>()
+        broken := dict<bool>()
+        capabilities := dict<async (args: Json[]) => ClientReply>()
+        capabilities.put("resolveJitPrincipal", (_args: Json[]) => ClientReply.Ok(Json { id: "p-" + _args[0].text("email"), name: "Someone", kind: "user" }))
+        capabilities.put("listJitPrincipals", (_args: Json[]) => ClientReply.Ok(jsonValue([Json { id: "p-other", name: "Other" }])))
+        capabilities.put("checkJitAccess", (args: Json[]) => ClientReply.Ok(jsonValue(held.has(args[0].text("roleId")) ? "present" : "absent")))
+        capabilities.put("grantJitAccess", (args: Json[]) => {
+            if broken.has("grant") { return ClientReply.Err("The role is gone", 400) }
+            held.put(args[0].text("roleId"), true)
+            return ClientReply.Ok(Json { ref: "g1" })
+        })
+        capabilities.put("revokeJitAccess", (args: Json[]) => {
+            if broken.has("revoke") { return ClientReply.Err("Try later", 503) }
+            held.remove(args[0].text("roleId"))
+            return ClientReply.Void
+        })
+        base := emptyClient()
+        plugins := dict<Plugin>()
+        plugins.put("cloud", Plugin {
+            manifest: Json { id: "cloud", displayName: "Cloud", jitAccess: Json { scopeLabel: "Project", roleLabel: "Role", principalLabel: "user", principalPicker: true } },
+            resourceTypes: [],
+            createClient: (_creds: Json, _host: HostServices) => PluginClient { listResources: base.listResources, getResource: base.getResource, renderDetail: base.renderDetail, capabilities }
+        })
+        services.plugins = plugins
+        sealed := match encrypt("{\"key\":\"k\"}", services.encryptionKey, buildAad("account", "acc_j", "credentials")) {
+            ok(value) => value,
+            err(e) => { assert(false, e.message) return },
+        }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('org_j', 'J')",
+            "INSERT INTO users (id, email) VALUES ('user_a', 'a@app.test')",
+            "INSERT INTO users (id, email) VALUES ('user_b', 'b@app.test')",
+            "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('m_a', 'org_j', 'user_a', 'owner')",
+            "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('m_b', 'org_j', 'user_b', 'admin')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('acc_j', 'org_j', 'cloud', 'Cloud', '" + sealed.ciphertext + "', '" + sealed.iv + "')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        router := createApi(services, [])
+        send := (user: string, method: string, path: string, body: Json) => {
+            reply := router.handle(makeHttpRequest(method, "https://app.infrawrench.test/api/org/org_j/jit-access" + path, Json { authorization: "Bearer " + mintTestSession("user_" + user, user + "@app.test"), "content-type": "application/json" }, body.encode()))
+            return Json { status: reply.status(), body: bodyOf(reply) }
+        }
+        policy := send("a", "POST", "/policies", Json { name: "Prod", accountId: "acc_j", targets: [Json { scopeId: "s", scopeName: "S", roleId: "r", roleName: "R" }], maxDurationMinutes: 60, approverUserIds: ["user_a"], requireReason: false })
+        assertEq(policy.num("status"), 201)
+        ask := Json { policyId: policy.get("body").text("id"), scopeId: "s", roleId: "r", durationMinutes: 30, reason: "Fixing the thing" }
+        assertEq(send("b", "POST", "/requests", ask.set("principalId", jsonValue("p-made-up"))).num("status"), 400)
+
+        first := send("b", "POST", "/requests", ask)
+        assertEq(first.num("status"), 201)
+        assertEq(first.get("body").text("principalId"), "p-b@app.test")
+        assertEq(send("b", "POST", "/requests", ask).get("body").text("code"), "duplicate")
+        path := "/requests/" + first.get("body").text("id")
+        assert(!held.has("r"))
+        approved := send("a", "POST", path + "/approve", Json {})
+        assertEq(approved.get("body").text("status"), "active")
+        assert(held.has("r"))
+        assertEq(send("a", "POST", path + "/deny", Json {}).num("status"), 409)
+        assertEq(send("a", "POST", path + "/extend", Json { minutes: 31 }).num("status"), 400)
+
+        broken.put("revoke", true)
+        stuck := send("a", "POST", path + "/revoke", Json {})
+        assertEq(stuck.get("body").text("status"), "revoke_failed")
+        assertEq(stuck.get("body").text("lastError"), "Try later")
+        assert(held.has("r"))
+        broken.remove("revoke")
+        // Disconnecting the account must not leave them with the role.
+        assertEq(sqlProblem(db, "UPDATE accounts SET deleted_at = '2025-06-01T00:00:00.000Z' WHERE id = 'acc_j'"), "")
+        services.nowSec = () => 1750003700
+        _swept := sweepAccess(services)
+        assert(!held.has("r"), "the sweep takes back what a failed revoke left")
+        assertEq(sqlProblem(db, "UPDATE accounts SET deleted_at = NULL WHERE id = 'acc_j'"), "")
+
+        services.nowSec = () => 1750000000
+        broken.put("grant", true)
+        second := send("b", "POST", "/requests", ask)
+        refused := send("a", "POST", "/requests/" + second.get("body").text("id") + "/approve", Json {})
+        assertEq(refused.get("body").text("status"), "granting")
+        assertEq(refused.get("body").text("lastError"), "The role is gone")
+    }
+}

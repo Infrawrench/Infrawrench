@@ -1,0 +1,652 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, toUpper } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { billMetricsWindowMs, stackMetricsWindowMs } from "./metrics"
+
+export func billSummaryKey() string {
+    return "__billSummary__"
+}
+
+func portalUrl() string {
+    return "https://grafana.com"
+}
+
+func usdText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" {
+        if val.asText() == "" { return "" }
+        n = parseNumber(val.asText())
+    } else {
+        return ""
+    }
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", 2, 2)
+}
+
+func numText(val: Json, digits: number) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) { return "" }
+    return numberText(n, "en-US", "", 0, digits)
+}
+
+func kvEntry(label: string, val: Json, copyable: bool) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key: label, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvNode(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.kind() == "object" { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrlActions(label: string, url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label, action: Json { "type": "open-url", url } }]
+}
+
+func pluginActionNode(label: string, actionId: string, opts: Json) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if opts.text("confirm") != "" { act = act.set("confirmMessage", jsonValue(opts.text("confirm"))) }
+    if opts.text("success") != "" { act = act.set("successMessage", jsonValue(opts.text("success"))) }
+    if opts.flag("destructive") { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if opts.text("variant") != "" { node = node.set("variant", jsonValue(opts.text("variant"))) }
+    return node
+}
+
+export func stackStatus(status: string) string {
+    if status == "active" { return "healthy" }
+    if status == "pending" || status == "creating" || status == "provisioning" || status == "restarting" {
+        return "provisioning"
+    }
+    if status == "paused" || status == "archived" || status == "archiving" {
+        return "unknown"
+    }
+    if status == "deleting" || status == "deleted" || status == "error" {
+        return "error"
+    }
+    return status != "" ? "info" : "unknown"
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    rawBill := r.get("resolvedOutputs").text(billSummaryKey())
+    bill := rawBill != "" ? readJson(rawBill) : jsonValue(null)
+    hasBill := bill.kind() == "object"
+
+    var sections: Json[] = [
+        sectionNode("Organization", [
+            kvNode([
+                kvEntry("Name", f.get("name").present() ? f.get("name") : jsonValue(r.text("displayName")), false),
+                kvEntry("Slug", f.get("slug"), true),
+                kvEntry("Plan", f.get("plan"), false),
+                kvEntry("Trial", f.flag("trial") ? jsonValue(true) : jsonValue(null), false),
+                kvEntry("Trial ends", f.get("trialEndsAt"), false),
+                kvEntry("Contract", f.get("contractType"), false),
+                kvEntry("Stacks", f.get("stackCount"), false),
+                kvEntry("Created", f.get("createdAt"), false)
+            ])
+        ])
+    ]
+
+    totalVal := hasBill ? bill.get("total") : f.get("monthToDate")
+    var billChildren: Json[] = [
+        kvNode([kvEntry("Billed this month so far", jsonValue(usdText(totalVal)), false)]),
+        mutedNode("Usage charges by product, at your organization's rates, as Grafana bills them. The platform fee, taxes and credits are invoiced separately and are not included.")
+    ]
+
+    if hasBill && bill.rows("products").length > 0 {
+        var prodRows: Json[] = []
+        for p in bill.rows("products") {
+            unit := p.text("unit")
+            usageStr := p.get("usage").kind() == "number" ? trim(numText(p.get("usage"), 2) + " " + unit) : ""
+            incStr := p.get("included").kind() == "number" ? trim(numText(p.get("included"), 2) + " " + unit) : ""
+            ovStr := p.get("overage").kind() == "number" ? trim(numText(p.get("overage"), 2) + " " + unit) : ""
+            prodRows.push(Json {
+                cells: Json {
+                    product: p.text("product"),
+                    usage: usageStr,
+                    included: incStr,
+                    overage: ovStr,
+                    amount: usdText(p.get("amount"))
+                }
+            })
+        }
+        billChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "product", label: "Product", width: "wide" },
+                Json { key: "usage", label: "Usage" },
+                Json { key: "included", label: "Included" },
+                Json { key: "overage", label: "Billable" },
+                Json { key: "amount", label: "Amount" }
+            ],
+            rows: prodRows
+        })
+    }
+
+    if hasBill && bill.rows("stacks").length > 0 {
+        var stackRows: Json[] = []
+        for st in bill.rows("stacks") {
+            stackRows.push(Json {
+                cells: Json {
+                    stack: st.text("stack"),
+                    amount: usdText(st.get("amount"))
+                }
+            })
+        }
+        billChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "stack", label: "Stack", width: "wide" },
+                Json { key: "amount", label: "Amount" }
+            ],
+            rows: stackRows
+        })
+    }
+
+    billMonth := hasBill && bill.text("month") != "" ? bill.text("month") : "this month"
+    sections.push(sectionNode("Bill for " + billMonth, billChildren))
+
+    slug := f.text("slug")
+    billingUrl := slug != "" ? portalUrl() + "/orgs/" + encodeUrlComponent(slug) + "/billing" : portalUrl()
+    plan := f.text("plan")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Organization", plan]),
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: plan != "" ? plan : "Organization"
+        },
+        sections,
+        headerActions: openUrlActions("Open billing", billingUrl)
+    }
+}
+
+func renderStack(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    status := f.text("status")
+    connected := f.flag("connected")
+    outputs := r.get("resolvedOutputs")
+
+    sections := [
+        sectionNode("Stack", [
+            kvNode([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Slug", f.get("slug"), true),
+                kvEntry("URL", f.get("url"), true),
+                kvEntry("Description", f.get("description"), false),
+                kvEntry("Labels", f.get("labels"), false),
+                kvEntry("Region", jsonValue(joinSubtitle([f.text("regionName"), f.text("region")])), false),
+                kvEntry("Cloud provider", f.get("provider"), false),
+                kvEntry("Plan", f.get("plan"), false),
+                kvEntry("Grafana version", f.get("version"), false),
+                kvEntry("Delete protection", jsonValue(f.flag("deleteProtection")), false),
+                kvEntry("Stack ID", f.get("stackId"), true),
+                kvEntry("Created", f.get("createdAt"), false)
+            ])
+        ]),
+        sectionNode("Usage", [
+            kvNode([
+                kvEntry("Active series", jsonValue(numText(f.get("activeSeries"), 0)), false),
+                kvEntry("Logs (GB this month)", jsonValue(numText(f.get("logsUsage"), 2)), false),
+                kvEntry("Traces (GB this month)", jsonValue(numText(f.get("tracesUsage"), 2)), false),
+                kvEntry("Profiles (GB this month)", jsonValue(numText(f.get("profilesUsage"), 2)), false),
+                kvEntry("Dashboards", f.get("dashboards"), false),
+                kvEntry("Alerts", f.get("alerts"), false),
+                kvEntry("Active users", f.get("activeUsers"), false)
+            ])
+        ]),
+        sectionNode("Endpoints", [
+            kvNode([
+                kvEntry("Prometheus", outputs.get("prometheusUrl"), true),
+                kvEntry("Prometheus user", outputs.get("prometheusUser"), true),
+                kvEntry("Loki", outputs.get("lokiUrl"), true),
+                kvEntry("Loki user", outputs.get("lokiUser"), true),
+                kvEntry("Tempo", outputs.get("tempoUrl"), true),
+                kvEntry("Tempo user", outputs.get("tempoUser"), true),
+                kvEntry("Pyroscope", outputs.get("pyroscopeUrl"), true),
+                kvEntry("Alertmanager", outputs.get("alertmanagerUrl"), true)
+            ])
+        ]),
+        sectionNode("Stack access", [
+            mutedNode(connected ? "Connected: Infrawrench lists this stack's dashboards, alert rules, contact points and data sources with the stored service account token. Edit the stack to replace the token." : "Not connected. Use Connect stack to create a service account and token for Infrawrench (needs the stack-service-accounts:write scope), or edit the stack and paste a service account token. Dashboards, alert rules, contact points and data sources appear once connected."),
+            mutedNode("Synthetic checks list once a Synthetic Monitoring access token is saved on the stack (Edit).")
+        ])
+    ]
+
+    var headerActions: Json[] = []
+    for a in openUrlActions("Open Grafana", f.text("url")) { headerActions.push(a) }
+    var connectOpts = Json { success: "Stack connected" }
+    if connected {
+        connectOpts = connectOpts.set("confirm", jsonValue("Create a new service account token for Infrawrench and replace the stored one?"))
+    }
+    headerActions.push(pluginActionNode(connected ? "Reconnect stack" : "Connect stack", "connect", connectOpts))
+    headerActions.push(pluginActionNode("Restart Grafana", "restart", Json {
+        confirm: "Restart this stack's Grafana? It is unavailable for a minute or two.",
+        success: "Restart requested"
+    }))
+
+    return withDetailMetricsCapability(
+        Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Stack", f.text("region"), f.text("plan")]),
+            status: Json {
+                kind: "status-dot",
+                status: stackStatus(status),
+                label: status != "" ? status : "Stack"
+            },
+            sections,
+            headerActions
+        },
+        resourceTypes,
+        "stack",
+        stackMetricsWindowMs()
+    )
+}
+
+func renderStackPlugin(r: Json) Json {
+    f := r.get("fields")
+    update := f.flag("updateAvailable")
+    var headerActions: Json[] = []
+    for a in openUrlActions("View in catalog", portalUrl() + "/grafana/plugins/" + encodeUrlComponent(f.text("pluginSlug"))) {
+        headerActions.push(a)
+    }
+    if update {
+        headerActions.push(pluginActionNode("Update to latest", "update", Json {
+            confirm: "Update " + r.text("displayName") + " to " + f.text("latestVersion") + "? The stack's Grafana restarts to load it.",
+            success: "Plugin update requested"
+        }))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Installed plugin", f.text("stack")]),
+        status: Json {
+            kind: "status-dot",
+            status: update ? "degraded" : "healthy",
+            label: update ? "Update available" : "Up to date"
+        },
+        sections: [
+            sectionNode("Plugin", [
+                kvNode([
+                    kvEntry("Plugin", f.get("pluginName"), false),
+                    kvEntry("Plugin ID", f.get("pluginSlug"), true),
+                    kvEntry("Installed version", f.get("version"), false),
+                    kvEntry("Latest version", f.get("latestVersion"), false),
+                    kvEntry("Stack", f.get("stack"), false),
+                    kvEntry("Installed", f.get("installedAt"), false)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderAccessPolicy(r: Json) Json {
+    f := r.get("fields")
+    active := f.text("status") != "inactive"
+    var scopeLines: string[] = []
+    for part in split(f.text("scopes"), ", ") {
+        if part != "" { scopeLines.push(part) }
+    }
+    scopeText := scopeLines.length > 0 ? join(scopeLines, "\n") : "None"
+    toggleAction := active ? pluginActionNode("Turn off", "disable", Json {
+        confirm: "Turn this access policy off? Every token minted from it is rejected until it is turned back on.",
+        success: "Access policy turned off"
+    }) : pluginActionNode("Turn on", "enable", Json { success: "Access policy turned on" })
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Access policy", f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: active ? "healthy" : "unknown",
+            label: active ? "Active" : "Inactive"
+        },
+        sections: [
+            sectionNode("Access policy", [
+                kvNode([
+                    kvEntry("Display name", f.get("displayName"), false),
+                    kvEntry("Name", f.get("name"), true),
+                    kvEntry("Applies to", f.get("realms"), false),
+                    kvEntry("Allowed subnets", f.get("allowedSubnets"), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false)
+                ])
+            ]),
+            sectionNode("Scopes", [
+                Json { kind: "text", variant: "mono", content: scopeText }
+            ])
+        ],
+        headerActions: [toggleAction]
+    }
+}
+
+func renderToken(r: Json) Json {
+    f := r.get("fields")
+    expiresAt := f.text("expiresAt")
+    expMs := expiresAt != "" ? isoMillis(expiresAt) : 0
+    expired := expiresAt != "" && finite(expMs) && expMs < now()
+    hasLastUsed := f.text("lastUsedAt") != ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Access policy token", f.text("policyName")]),
+        status: Json {
+            kind: "status-dot",
+            status: expired ? "error" : (hasLastUsed ? "healthy" : "info"),
+            label: expired ? "Expired" : (hasLastUsed ? "In use" : "Never used")
+        },
+        sections: [
+            sectionNode("Token", [
+                kvNode([
+                    kvEntry("Display name", f.get("displayName"), false),
+                    kvEntry("Name", f.get("name"), true),
+                    kvEntry("Access policy", f.get("policyName"), false),
+                    kvEntry("Expires", jsonValue(expiresAt != "" ? expiresAt : "Never"), false),
+                    kvEntry("First used", f.get("firstUsedAt"), false),
+                    kvEntry("Last used", f.get("lastUsedAt"), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ]),
+                mutedNode("Grafana only shows a token's secret when it is created. Deleting the token revokes it at once.")
+            ])
+        ]
+    }
+}
+
+func renderMember(r: Json) Json {
+    f := r.get("fields")
+    role := f.text("role")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Member", role]),
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: role != "" ? role : "Member"
+        },
+        sections: [
+            sectionNode("Member", [
+                kvNode([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Email", f.get("email"), true),
+                    kvEntry("Username", f.get("username"), true),
+                    kvEntry("Org role", f.get("role"), false),
+                    kvEntry("MFA", f.get("mfaEnabled").kind() == "boolean" ? f.get("mfaEnabled") : jsonValue(null), false),
+                    kvEntry("Joined", f.get("joinedAt"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderDashboard(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Dashboard", f.text("folder"), f.text("stack")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Dashboard" },
+        sections: [
+            sectionNode("Dashboard", [
+                kvNode([
+                    kvEntry("Title", f.get("title"), false),
+                    kvEntry("Folder", f.get("folder"), false),
+                    kvEntry("Tags", f.get("tags"), false),
+                    kvEntry("Starred", f.flag("starred") ? jsonValue(true) : jsonValue(null), false),
+                    kvEntry("UID", f.get("uid"), true),
+                    kvEntry("Stack", f.get("stack"), false)
+                ])
+            ])
+        ],
+        headerActions: openUrlActions("Open in Grafana", f.text("url"))
+    }
+}
+
+func renderAlertRule(r: Json) Json {
+    f := r.get("fields")
+    paused := f.flag("paused")
+    var children: Json[] = [
+        kvNode([
+            kvEntry("Title", f.get("title"), false),
+            kvEntry("Summary", f.get("summary"), false),
+            kvEntry("Folder", f.get("folder"), false),
+            kvEntry("Evaluation group", f.get("ruleGroup"), false),
+            kvEntry("Pending period", f.get("pendingPeriod"), false),
+            kvEntry("When there is no data", f.get("noDataState"), false),
+            kvEntry("On evaluation error", f.get("execErrState"), false),
+            kvEntry("Labels", f.get("labels"), false),
+            kvEntry("Provisioned by", f.get("provenance"), false),
+            kvEntry("Updated", f.get("updatedAt"), false),
+            kvEntry("UID", f.get("uid"), true),
+            kvEntry("Stack", f.get("stack"), false)
+        ])
+    ]
+    if f.text("provenance") != "" {
+        children.push(mutedNode("This rule is provisioned from files or Terraform; changes made here may be overwritten the next time it is provisioned."))
+    }
+    var headerActions: Json[] = []
+    for a in openUrlActions("Open in Grafana", f.text("url")) { headerActions.push(a) }
+    if paused {
+        headerActions.push(pluginActionNode("Resume", "resume", Json { success: "Alert rule resumed" }))
+    } else {
+        headerActions.push(pluginActionNode("Pause", "pause", Json {
+            confirm: "Pause this alert rule? It stops evaluating and notifying until resumed.",
+            success: "Alert rule paused"
+        }))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Alert rule", f.text("folder"), f.text("ruleGroup")]),
+        status: Json {
+            kind: "status-dot",
+            status: paused ? "unknown" : "healthy",
+            label: paused ? "Paused" : "Evaluating"
+        },
+        sections: [sectionNode("Alert rule", children)],
+        headerActions
+    }
+}
+
+func renderContactPoint(r: Json) Json {
+    f := r.get("fields")
+    cType := f.text("type")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Contact point", cType, f.text("stack")]),
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: cType != "" ? cType : "Contact point"
+        },
+        sections: [
+            sectionNode("Contact point", [
+                kvNode([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Integration", f.get("type"), false),
+                    kvEntry("Resolved messages off", f.flag("disableResolveMessage") ? jsonValue(true) : jsonValue(null), false),
+                    kvEntry("Provisioned by", f.get("provenance"), false),
+                    kvEntry("UID", f.get("uid"), true),
+                    kvEntry("Stack", f.get("stack"), false)
+                ]),
+                mutedNode("Integration settings (addresses, webhook URLs, keys) stay in Grafana and are not copied here.")
+            ])
+        ]
+    }
+}
+
+func renderDatasource(r: Json) Json {
+    f := r.get("fields")
+    dType := f.text("type")
+    var headerActions: Json[] = []
+    for a in openUrlActions("Open in Grafana", f.text("grafanaUrl")) { headerActions.push(a) }
+    headerActions.push(pluginActionNode("Test connection", "test", Json { success: "Data source is working" }))
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Data source", dType, f.text("stack")]),
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: f.flag("isDefault") ? "Default" : (dType != "" ? dType : "Data source")
+        },
+        sections: [
+            sectionNode("Data source", [
+                kvNode([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Type", f.get("type"), false),
+                    kvEntry("URL", f.get("url"), true),
+                    kvEntry("Access", f.get("access"), false),
+                    kvEntry("Default", f.flag("isDefault") ? jsonValue(true) : jsonValue(null), false),
+                    kvEntry("Read-only", f.flag("readOnly") ? jsonValue(true) : jsonValue(null), false),
+                    kvEntry("UID", f.get("uid"), true),
+                    kvEntry("Stack", f.get("stack"), false)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderSyntheticCheck(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.flag("enabled")
+    freqVal := f.get("frequencySeconds").present() ? jsonValue(f.text("frequencySeconds") + " s") : jsonValue("")
+    timeoutVal := f.get("timeoutSeconds").present() ? jsonValue(f.text("timeoutSeconds") + " s") : jsonValue("")
+    toggleAction := enabled ? pluginActionNode("Disable", "disable", Json {
+        confirm: "Disable this check? It stops running from every probe until enabled.",
+        success: "Check disabled"
+    }) : pluginActionNode("Enable", "enable", Json { success: "Check enabled" })
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Synthetic check", toUpper(f.text("type")), f.text("stack")]),
+        status: Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "unknown",
+            label: enabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            sectionNode("Check", [
+                kvNode([
+                    kvEntry("Job", f.get("job"), false),
+                    kvEntry("Target", f.get("target"), true),
+                    kvEntry("Type", f.get("type"), false),
+                    kvEntry("Frequency", freqVal, false),
+                    kvEntry("Timeout", timeoutVal, false),
+                    kvEntry("Probes", f.get("probes"), false),
+                    kvEntry("Labels", f.get("labels"), false),
+                    kvEntry("Check ID", f.get("checkId"), true),
+                    kvEntry("Stack", f.get("stack"), false)
+                ])
+            ])
+        ],
+        headerActions: [toggleAction]
+    }
+}
+
+export func renderGrafanaDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    if rtId == "organization" {
+        return withDetailMetricsCapability(
+            renderOrganization(r),
+            resourceTypes,
+            "organization",
+            billMetricsWindowMs()
+        )
+    }
+    if rtId == "stack" { return renderStack(r, resourceTypes) }
+    if rtId == "stack-plugin" { return renderStackPlugin(r) }
+    if rtId == "access-policy" { return renderAccessPolicy(r) }
+    if rtId == "access-policy-token" { return renderToken(r) }
+    if rtId == "member" { return renderMember(r) }
+    if rtId == "dashboard" { return renderDashboard(r) }
+    if rtId == "alert-rule" { return renderAlertRule(r) }
+    if rtId == "contact-point" { return renderContactPoint(r) }
+    if rtId == "datasource" { return renderDatasource(r) }
+    if rtId == "synthetic-check" { return renderSyntheticCheck(r) }
+
+    fields := r.get("fields")
+    var fallbackItems: Json[] = []
+    for k in fields.keys() {
+        fallbackItems.push(kvEntry(k, fields.get(k), false))
+    }
+    return Json {
+        title: r.text("displayName"),
+        sections: [sectionNode("Details", [kvNode(fallbackItems)])]
+    }
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName") != "" ? r.text("displayName") : r.text("id"),
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderGrafanaSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    if rtId == "organization" {
+        lbl := f.get("monthToDate").present() ? usdText(f.get("monthToDate")) : "Organization"
+        return sidebarItem(r, "healthy", lbl)
+    }
+    if rtId == "stack" {
+        lbl := f.text("region") != "" ? f.text("region") : (f.text("status") != "" ? f.text("status") : "Stack")
+        return sidebarItem(r, stackStatus(f.text("status")), lbl)
+    }
+    if rtId == "stack-plugin" {
+        if f.flag("updateAvailable") { return sidebarItem(r, "degraded", "Update available") }
+        return sidebarItem(r, "healthy", f.text("version") != "" ? f.text("version") : "Plugin")
+    }
+    if rtId == "access-policy" {
+        return f.text("status") == "inactive" ? sidebarItem(r, "unknown", "Inactive") : sidebarItem(r, "healthy", "Active")
+    }
+    if rtId == "access-policy-token" {
+        exp := f.text("expiresAt")
+        expMs := exp != "" ? isoMillis(exp) : 0
+        if exp != "" && finite(expMs) && expMs < now() {
+            return sidebarItem(r, "error", "Expired")
+        }
+        hasLast := f.text("lastUsedAt") != ""
+        return sidebarItem(r, hasLast ? "healthy" : "info", hasLast ? "In use" : "Never used")
+    }
+    if rtId == "member" {
+        return sidebarItem(r, "healthy", f.text("role") != "" ? f.text("role") : "Member")
+    }
+    if rtId == "alert-rule" {
+        return f.flag("paused") ? sidebarItem(r, "unknown", "Paused") : sidebarItem(r, "healthy", "Evaluating")
+    }
+    if rtId == "synthetic-check" {
+        if f.flag("enabled") {
+            return sidebarItem(r, "healthy", f.text("type") != "" ? f.text("type") : "Enabled")
+        }
+        return sidebarItem(r, "unknown", "Disabled")
+    }
+    if rtId == "contact-point" || rtId == "datasource" {
+        return sidebarItem(r, "info", f.text("type") != "" ? f.text("type") : rtId)
+    }
+    return sidebarItem(r, "info", f.text("folder") != "" ? f.text("folder") : "Dashboard")
+}

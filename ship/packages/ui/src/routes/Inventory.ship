@@ -1,0 +1,133 @@
+import { matchPath, routeParam } from "std/router"
+import { jsonField } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { findAccount } from "@infrawrench/ship-ui-core/accounts"
+import { loadDashboards } from "@infrawrench/ship-ui-core/dashboards"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { isStarred } from "@infrawrench/ship-ui-core/stars"
+import { resolveResource } from "@infrawrench/ship-ui-core/resources"
+import { appsPath } from "../components/apps/model"
+import { AccountDetailView } from "../components/AccountDetailView"
+import { ResourceDetailView } from "../components/ResourceDetailView"
+import { LeakBanner } from "../components/accounts/LeakBanner"
+import { connectionState } from "../components/accounts/oauth"
+import { inventoryAccount } from "../components/accounts/summary"
+import { resourcePath } from "../components/resources/model"
+import { filesPath, terminalPath } from "../components/terminal/model"
+import { openWorkspaceTarget } from "../state/openTarget"
+import { Workspace } from "../state/Workspace"
+import { refreshAccounts } from "../state/actions"
+import { requestConnection } from "../state/connection"
+
+export func AccountRoute(app: Workspace, dialogScopeKey: string) {
+    accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+    inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
+    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+    if app.account.loading {
+        return <div class="flex-1 flex items-center justify-center text-on-surface-faint text-sm">Loading…</div>
+    }
+    review := () => { openWorkspaceTarget(app,"/posture","Posture",false) }
+    if app.account.rootId != "" {
+        root := resolveResource(app.account.resources,accountId,app.account.rootId)
+        if root.pluginId == selectedAccount.pluginId && root.accountId == accountId {
+            // Render the resource in place. The account URL and tab title stay intact.
+            target := Json { accountId, id: root.id, pluginId: root.pluginId, resourceTypeId: root.resourceTypeId }
+            return (
+                <div class="flex-1 min-w-0 min-h-0 flex flex-col">
+                    <LeakBanner org={app.session.orgId} token={app.session.token} accountId={accountId} scope={dialogScopeKey} review={review} />
+                    <InventoryResource app={app} dialogScopeKey={dialogScopeKey} path={resourcePath(target.encode())} titleOverride={selectedAccount.displayName} />
+                </div>
+            )
+        }
+    }
+    dialogId := app.dialog.instance
+    editConnection := app.dialog.kind == "account" && app.dialog.payload == "credentials"
+    reconnectAccount := inventoryRoute && selectedAccount.oauthStatus == "reconnect_required" && app.dialog.kind == "" && !app.account.add
+    connectMode := app.account.add ? "add" : editConnection ? "edit-" + dialogId : reconnectAccount ? "reconnect-" + accountId : ""
+    connectPlugin := app.account.add ? app.account.pluginId : connectMode == "" ? "" : selectedAccount.pluginId
+    connection := connectionState(app.oauth.catalog,connectPlugin,app.account.add ? "" : selectedAccount.oauthStatus,app.oauth.consent)
+    return (
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col">
+        <LeakBanner org={app.session.orgId} token={app.session.token} accountId={accountId} scope={dialogScopeKey} review={review} />
+        <AccountDetailView connection={connection} connect={(action: string) => { requestConnection(app,action) }} account={selectedAccount} org={app.session.orgId} token={app.session.token}
+            scope={dialogScopeKey} revision={app.account.resourceRequest} loading={app.account.loading} failed={app.account.loadFailed}
+            reload={() => { app.account.routeKey = "" }} resources={app.account.resources}
+            modal={(mode: string, payload: string) => {
+                if app.dialog.scope != dialogScopeKey || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = mode == "create" ? payload : mode == "terraform" ? Json { accountId, name: selectedAccount.displayName + ": full inventory" }.encode() : mode
+                app.dialog.kind = mode == "create" ? "create-resource" : mode == "terraform" ? "terraform-export" : "account"
+            }}
+            renamed={(name: string) => {
+                if app.dialog.scope != dialogScopeKey { return }
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,name)
+                app.account.metadata = app.account.metadata.merge(Json { displayName: name })
+                refreshAccounts(app)
+            }}
+            updated={() => {
+                app.dashboard.refresh = app.dashboard.refresh + 1
+                scope := app.session.revision
+                spawn (() => {
+                    fresh := loadDashboards(app.session.orgId,app.session.token)
+                    if scope == app.session.revision { app.dashboard.rows = fresh }
+                })()
+            }}
+            open={(item: string, title: string) => {
+                openWorkspaceTarget(app,resourcePath(item),title,false)
+            }}
+            notify={(msg: string) => { app.nav.toast = msg }} />
+        </div>
+    )
+}
+
+export func ResourceRoute(app: Workspace, dialogScopeKey: string) {
+    return <InventoryResource app={app} dialogScopeKey={dialogScopeKey} path={app.nav.route} titleOverride="" />
+}
+
+func InventoryResource(app: Workspace, dialogScopeKey: string, path: string, titleOverride: string) {
+    accountId := routeParam("/resource/:accountId/:resourceId",path,"accountId")
+    return (
+        app.account.loading ? (
+            <span class="p-6 text-sm text-on-surface-muted">Loading…</span>
+        ) : (
+            <ResourceDetailView
+                terminal={(row: string) => {
+                    openWorkspaceTarget(app,terminalPath(row,false),"SSH: " + jsonField(row,"resourceDisplayName"),true)
+                }}
+                files={(row: string) => {
+                    openWorkspaceTarget(app,filesPath(row),"SFTP: " + jsonField(row,"resourceDisplayName"),true)
+                }}
+                apps={(row: string) => {
+                    openWorkspaceTarget(app,appsPath(row),"Apps: " + jsonField(row,"resourceDisplayName"),true)
+                }}
+                revision={app.tools.resourceRevision} panelRevision={app.tools.panelRevision} write={hasOrgPermission(app.session.grants,"resources:write")}
+                notify={(message: string) => { if dialogScopeKey == app.dialog.scope { app.nav.toast = message } }}
+                modal={(kind: string, data: string) => {
+                    if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                    app.dialog.instance = uuid()
+                    app.dialog.payload = data
+                    app.dialog.kind = kind
+                }}
+                org={app.session.orgId} token={app.session.token} path={path} titleOverride={titleOverride} workspace={app.session.revision} desktop={app.desktop}
+                resource={resolveResource(app.account.resources,accountId,routeParam("/resource/:accountId/:resourceId",path,"resourceId"))}
+                open={(dest: string, title: string) => {
+                    openWorkspaceTarget(app,dest,title,false)
+                }}
+                may={(permission: string) => hasOrgPermission(app.session.grants,permission)}
+                starred={isStarred(app.stars.items,"resource",routeParam("/resource/:accountId/:resourceId",path,"resourceId"))} starLocked={!app.stars.ready || app.stars.saving}
+                star={(name: string) => {
+                    if app.stars.saving || !app.stars.ready { return }
+                    app.stars.name = name
+                    app.stars.kind = "resource"
+                    app.stars.request = routeParam("/resource/:accountId/:resourceId",path,"resourceId")
+                }}
+                onTitle={(sourcePath: string, generation: number, title: string) => {
+                    if app.nav.route == sourcePath && generation == app.session.revision && title != "" {
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,title)
+                    }
+                }}
+            />
+        )
+    )
+}

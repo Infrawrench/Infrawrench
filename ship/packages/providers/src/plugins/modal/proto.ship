@@ -1,0 +1,596 @@
+import { Bytes, utf8, fromBase64, utf8Decoder } from "std/bytes"
+import { jsonValue } from "std/json"
+import { floor, round, trunc, abs, pow, log, finite } from "std/math"
+import { indexOf, substring, len } from "std/str"
+import { dict } from "std/collections"
+
+export func wireVarint() number { return 0 }
+export func wireI64() number { return 1 }
+export func wireLen() number { return 2 }
+export func wireI32() number { return 5 }
+
+func b64Alphabet() string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+export func byteListToBase64(arr: number[]) string {
+    alpha := b64Alphabet()
+    total := arr.length
+    var out = ""
+    var i = 0
+    for i < total {
+        b0 := arr[i] % 256
+        c0 := floor(b0 / 4)
+        if i + 2 < total {
+            b1 := arr[i + 1] % 256
+            b2 := arr[i + 2] % 256
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            out = out +
+                substring(alpha, c0, c0 + 1) +
+                substring(alpha, c1, c1 + 1) +
+                substring(alpha, c2, c2 + 1) +
+                substring(alpha, c3, c3 + 1)
+        } else if i + 1 < total {
+            b1 := arr[i + 1] % 256
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            out = out +
+                substring(alpha, c0, c0 + 1) +
+                substring(alpha, c1, c1 + 1) +
+                substring(alpha, c2, c2 + 1) +
+                "="
+        } else {
+            c1 := (b0 % 4) * 16
+            out = out +
+                substring(alpha, c0, c0 + 1) +
+                substring(alpha, c1, c1 + 1) +
+                "=="
+        }
+        i = i + 3
+    }
+    return out
+}
+
+export func base64ToByteList(b64: string) number[] {
+    alpha := b64Alphabet()
+    var out: number[] = []
+    n := len(b64)
+    var i = 0
+    for i + 3 < n {
+        s0 := substring(b64, i, i + 1)
+        s1 := substring(b64, i + 1, i + 2)
+        s2 := substring(b64, i + 2, i + 3)
+        s3 := substring(b64, i + 3, i + 4)
+        v0 := indexOf(alpha, s0)
+        v1 := indexOf(alpha, s1)
+        if v0 < 0 || v1 < 0 { break }
+        out.push(v0 * 4 + floor(v1 / 16))
+        if s2 != "=" {
+            v2 := indexOf(alpha, s2)
+            if v2 < 0 { break }
+            out.push((v1 % 16) * 16 + floor(v2 / 4))
+            if s3 != "=" {
+                v3 := indexOf(alpha, s3)
+                if v3 < 0 { break }
+                out.push((v2 % 4) * 64 + v3)
+            }
+        }
+        i = i + 4
+    }
+    return out
+}
+
+export func byteListToBytes(arr: number[]) Bytes {
+    if arr.length == 0 { return utf8("") }
+    return fromBase64(byteListToBase64(arr))
+}
+
+export func bytesToByteList(b: Bytes) number[] {
+    if !b.present() || b.size() == 0 { return [] }
+    return base64ToByteList(b.base64())
+}
+
+export func utf8ToByteList(text: string) number[] {
+    if text == "" { return [] }
+    return base64ToByteList(utf8(text).base64())
+}
+
+export func byteListToUtf8(arr: number[]) string {
+    if arr.length == 0 { return "" }
+    b := byteListToBytes(arr)
+    if !b.present() { return "" }
+    if b.validUtf8() { return b.text() }
+    dec := utf8Decoder()
+    return dec.decode(b) + dec.finish()
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit varint & IEEE-754 float/double codecs
+// ---------------------------------------------------------------------------
+
+func pushVarintInt(buf: number[], value: number) void {
+    v := trunc(value)
+    var lo = 0
+    var hi = 0
+    if v >= 0 {
+        lo = v % 4294967296
+        hi = floor(v / 4294967296) % 4294967296
+    } else {
+        mag := -v
+        magLo := mag % 4294967296
+        magHi := floor(mag / 4294967296) % 4294967296
+        if magLo == 0 {
+            lo = 0
+            hi = (4294967296 - magHi) % 4294967296
+        } else {
+            lo = 4294967296 - magLo
+            hi = 4294967295 - magHi
+        }
+    }
+    for hi > 0 || lo >= 128 {
+        buf.push((lo % 128) + 128)
+        lo = floor(lo / 128) + (hi % 128) * 33554432
+        hi = floor(hi / 128)
+    }
+    buf.push(lo)
+}
+
+func pushTag(buf: number[], fieldNum: number, wire: number) void {
+    pushVarintInt(buf, fieldNum * 8 + wire)
+}
+
+func pushBytesField(buf: number[], fieldNum: number, raw: number[]) void {
+    pushTag(buf, fieldNum, wireLen())
+    pushVarintInt(buf, raw.length)
+    for b in raw {
+        buf.push(b % 256)
+    }
+}
+
+func pushUint32Le(buf: number[], u32: number) void {
+    v := floor(u32)
+    buf.push(v % 256)
+    buf.push(floor(v / 256) % 256)
+    buf.push(floor(v / 65536) % 256)
+    buf.push(floor(v / 16777216) % 256)
+}
+
+func readUint32Le(raw: number[], offset: number) number {
+    return raw[offset] +
+        raw[offset + 1] * 256 +
+        raw[offset + 2] * 65536 +
+        raw[offset + 3] * 16777216
+}
+
+export func encodeDoubleLe(value: number) number[] {
+    var out: number[] = []
+    if !finite(value) {
+        // NaN / Inf fallback
+        out = [0, 0, 0, 0, 0, 0, 248, 127]
+        return out
+    }
+    if value == 0 {
+        return [0, 0, 0, 0, 0, 0, 0, 0]
+    }
+    sign := value < 0 ? 1 : 0
+    a := abs(value)
+    var exp = floor(log(a) / log(2))
+    if exp < -1022 {
+        // Subnormal
+        sub := round(a / pow(2, -1074))
+        loSub := sub % 4294967296
+        hiSub := sign * 2147483648 + floor(sub / 4294967296)
+        pushUint32Le(out, loSub)
+        pushUint32Le(out, hiSub)
+        return out
+    }
+    var scale = pow(2, exp)
+    for a / scale >= 2 {
+        exp = exp + 1
+        scale = pow(2, exp)
+    }
+    for a / scale < 1 && exp > -1022 {
+        exp = exp - 1
+        scale = pow(2, exp)
+    }
+    var mant = round((a / scale - 1) * 4503599627370496)
+    if mant >= 4503599627370496 {
+        mant = 0
+        exp = exp + 1
+    }
+    biased := exp + 1023
+    lo32 := mant % 4294967296
+    hi32 := sign * 2147483648 + biased * 1048576 + floor(mant / 4294967296)
+    pushUint32Le(out, lo32)
+    pushUint32Le(out, hi32)
+    return out
+}
+
+export func decodeDoubleLe(raw: number[], offset: number) number {
+    lo32 := readUint32Le(raw, offset)
+    hi32 := readUint32Le(raw, offset + 4)
+    sign := floor(hi32 / 2147483648) == 1 ? -1 : 1
+    biased := floor(hi32 / 1048576) % 2048
+    mantHi := hi32 % 1048576
+    mant := mantHi * 4294967296 + lo32
+    if biased == 0 {
+        if mant == 0 { return 0 }
+        return sign * mant * pow(2, -1074)
+    }
+    if biased == 2047 { return 0 }
+    return sign * (1 + mant / 4503599627370496) * pow(2, biased - 1023)
+}
+
+export func encodeFloatLe(value: number) number[] {
+    var out: number[] = []
+    if !finite(value) {
+        return [0, 0, 192, 127]
+    }
+    if value == 0 {
+        return [0, 0, 0, 0]
+    }
+    sign := value < 0 ? 1 : 0
+    a := abs(value)
+    var exp = floor(log(a) / log(2))
+    if exp < -126 {
+        sub := round(a / pow(2, -149))
+        u32Sub := sign * 2147483648 + sub
+        pushUint32Le(out, u32Sub)
+        return out
+    }
+    var scale = pow(2, exp)
+    for a / scale >= 2 {
+        exp = exp + 1
+        scale = pow(2, exp)
+    }
+    for a / scale < 1 && exp > -126 {
+        exp = exp - 1
+        scale = pow(2, exp)
+    }
+    var mant = round((a / scale - 1) * 8388608)
+    if mant >= 8388608 {
+        mant = 0
+        exp = exp + 1
+    }
+    biased := exp + 127
+    u32 := sign * 2147483648 + biased * 8388608 + mant
+    pushUint32Le(out, u32)
+    return out
+}
+
+export func decodeFloatLe(raw: number[], offset: number) number {
+    u32 := readUint32Le(raw, offset)
+    sign := floor(u32 / 2147483648) == 1 ? -1 : 1
+    biased := floor(u32 / 8388608) % 256
+    mant := u32 % 8388608
+    if biased == 0 {
+        if mant == 0 { return 0 }
+        return sign * mant * pow(2, -149)
+    }
+    if biased == 255 { return 0 }
+    return sign * (1 + mant / 8388608) * pow(2, biased - 127)
+}
+
+// ---------------------------------------------------------------------------
+// Writer helpers (mutate buffer in place and return it for chaining)
+// ---------------------------------------------------------------------------
+
+export func pwNew() number[] {
+    var buf: number[] = []
+    return buf
+}
+
+export func pwString(buf: number[], fieldNum: number, value: string) number[] {
+    if value != "" {
+        pushBytesField(buf, fieldNum, utf8ToByteList(value))
+    }
+    return buf
+}
+
+export func pwStrings(buf: number[], fieldNum: number, values: string[]) number[] {
+    for v in values {
+        pushBytesField(buf, fieldNum, utf8ToByteList(v))
+    }
+    return buf
+}
+
+export func pwInt(buf: number[], fieldNum: number, value: number, always: bool) number[] {
+    v := trunc(value)
+    if v == 0 && !always { return buf }
+    pushTag(buf, fieldNum, wireVarint())
+    pushVarintInt(buf, v)
+    return buf
+}
+
+export func pwBool(buf: number[], fieldNum: number, value: bool, always: bool) number[] {
+    n := value ? 1 : 0
+    if n == 0 && !always { return buf }
+    pushTag(buf, fieldNum, wireVarint())
+    pushVarintInt(buf, n)
+    return buf
+}
+
+export func pwDouble(buf: number[], fieldNum: number, value: number) number[] {
+    if value == 0 { return buf }
+    pushTag(buf, fieldNum, wireI64())
+    for b in encodeDoubleLe(value) {
+        buf.push(b)
+    }
+    return buf
+}
+
+export func pwFloat(buf: number[], fieldNum: number, value: number, always: bool) number[] {
+    if value == 0 && !always { return buf }
+    pushTag(buf, fieldNum, wireI32())
+    for b in encodeFloatLe(value) {
+        buf.push(b)
+    }
+    return buf
+}
+
+export func pwMessage(buf: number[], fieldNum: number, inner: number[]) number[] {
+    pushBytesField(buf, fieldNum, inner)
+    return buf
+}
+
+export func pwTimestamp(buf: number[], fieldNum: number, ms: number) number[] {
+    secs := floor(ms / 1000)
+    nanos := round((ms - secs * 1000) * 1000000)
+    inner := pwNew()
+    pwInt(inner, 1, secs, false)
+    pwInt(inner, 2, nanos, false)
+    return pwMessage(buf, fieldNum, inner)
+}
+
+export func pwStringValue(buf: number[], fieldNum: number, value: string) number[] {
+    inner := pwNew()
+    pwString(inner, 1, value)
+    return pwMessage(buf, fieldNum, inner)
+}
+
+export func pwStringMap(buf: number[], fieldNum: number, entries: Json) number[] {
+    if entries.kind() != "object" { return buf }
+    for key in entries.keys() {
+        entry := pwNew()
+        pwString(entry, 1, key)
+        pwString(entry, 2, entries.text(key))
+        pwMessage(buf, fieldNum, entry)
+    }
+    return buf
+}
+
+export func pwFinish(buf: number[]) Bytes {
+    return byteListToBytes(buf)
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+
+func readVarintAt(raw: number[], startPos: number) Json {
+    var pos = startPos
+    var lo = 0
+    var hi = 0
+    var shift = 0
+    for true {
+        if pos >= raw.length {
+            return Json { ok: false, error: "Malformed protobuf: truncated varint" }
+        }
+        b := raw[pos]
+        pos = pos + 1
+        chunk := b % 128
+        if shift < 32 {
+            lowBits := 32 - shift
+            scale := pow(2, shift)
+            if lowBits >= 7 {
+                lo = lo + chunk * scale
+            } else {
+                splitVal := pow(2, lowBits)
+                lo = lo + (chunk % splitVal) * scale
+                hi = hi + floor(chunk / splitVal)
+            }
+        } else {
+            hi = (hi + chunk * pow(2, shift - 32)) % 4294967296
+        }
+        if b < 128 {
+            return Json { ok: true, lo, hi, nextPos: pos }
+        }
+        shift = shift + 7
+        if shift > 63 {
+            return Json { ok: false, error: "Malformed protobuf: varint too long" }
+        }
+    }
+    return Json { ok: false, error: "Malformed protobuf: truncated varint" }
+}
+
+func sliceByteList(raw: number[], startIdx: number, count: number) number[] {
+    var out: number[] = []
+    var i = 0
+    for i < count {
+        out.push(raw[startIdx + i])
+        i = i + 1
+    }
+    return out
+}
+
+export func protoDecode(raw: number[]) Json {
+    fieldLists := dict<Json[]>()
+    var pos = 0
+    for pos < raw.length {
+        keyRes := readVarintAt(raw, pos)
+        if !keyRes.flag("ok") { return keyRes }
+        pos = keyRes.num("nextPos")
+        keyLo := keyRes.num("lo")
+        fieldNum := floor(keyLo / 8)
+        wire := keyLo % 8
+        var entry = Json {}
+        if wire == wireVarint() {
+            vRes := readVarintAt(raw, pos)
+            if !vRes.flag("ok") { return vRes }
+            pos = vRes.num("nextPos")
+            entry = Json { wire, lo: vRes.num("lo"), hi: vRes.num("hi") }
+        } else if wire == wireI64() {
+            if pos + 8 > raw.length {
+                return Json { ok: false, error: "Malformed protobuf: truncated field" }
+            }
+            entry = Json { wire, bytes: sliceByteList(raw, pos, 8) }
+            pos = pos + 8
+        } else if wire == wireLen() {
+            lenRes := readVarintAt(raw, pos)
+            if !lenRes.flag("ok") { return lenRes }
+            pos = lenRes.num("nextPos")
+            size := lenRes.num("hi") * 4294967296 + lenRes.num("lo")
+            if size < 0 || pos + size > raw.length {
+                return Json { ok: false, error: "Malformed protobuf: truncated field" }
+            }
+            entry = Json { wire, bytes: sliceByteList(raw, pos, size) }
+            pos = pos + size
+        } else if wire == wireI32() {
+            if pos + 4 > raw.length {
+                return Json { ok: false, error: "Malformed protobuf: truncated field" }
+            }
+            entry = Json { wire, bytes: sliceByteList(raw, pos, 4) }
+            pos = pos + 4
+        } else {
+            return Json { ok: false, error: "Malformed protobuf: unsupported wire type " + wire }
+        }
+        fKey := "" + fieldNum
+        existing := fieldLists.getOr(fKey, [])
+        existing.push(entry)
+        fieldLists.put(fKey, existing)
+    }
+    var fieldsObj = Json {}
+    for fKey in fieldLists.keys() {
+        fieldsObj = fieldsObj.set(fKey, jsonValue(fieldLists.getOr(fKey, [])))
+    }
+    return Json { ok: true, fields: fieldsObj }
+}
+
+func fieldEntries(msg: Json, fieldNum: number) Json[] {
+    if msg.kind() != "object" { return [] }
+    fields := msg.get("fields")
+    if fields.kind() != "object" { return [] }
+    return fields.rows("" + fieldNum)
+}
+
+func lastEntry(msg: Json, fieldNum: number) Json {
+    entries := fieldEntries(msg, fieldNum)
+    if entries.length == 0 { return jsonValue(null) }
+    return entries[entries.length - 1]
+}
+
+func jsonToByteList(arrJson: Json) number[] {
+    var out: number[] = []
+    for item in arrJson.list() {
+        out.push(item.asNum())
+    }
+    return out
+}
+
+export func pmHas(msg: Json, fieldNum: number) bool {
+    return fieldEntries(msg, fieldNum).length > 0
+}
+
+export func pmString(msg: Json, fieldNum: number) string {
+    entry := lastEntry(msg, fieldNum)
+    if !entry.present() || entry.num("wire") != wireLen() { return "" }
+    return byteListToUtf8(jsonToByteList(entry.get("bytes")))
+}
+
+export func pmStrings(msg: Json, fieldNum: number) string[] {
+    var out: string[] = []
+    for entry in fieldEntries(msg, fieldNum) {
+        if entry.num("wire") == wireLen() {
+            out.push(byteListToUtf8(jsonToByteList(entry.get("bytes"))))
+        }
+    }
+    return out
+}
+
+export func pmUint(msg: Json, fieldNum: number) number {
+    entry := lastEntry(msg, fieldNum)
+    if !entry.present() || entry.num("wire") != wireVarint() { return 0 }
+    return entry.num("hi") * 4294967296 + entry.num("lo")
+}
+
+export func pmInt(msg: Json, fieldNum: number) number {
+    entry := lastEntry(msg, fieldNum)
+    if !entry.present() || entry.num("wire") != wireVarint() { return 0 }
+    hi := entry.num("hi")
+    lo := entry.num("lo")
+    if hi >= 2147483648 {
+        return (hi - 4294967296) * 4294967296 + lo
+    }
+    return hi * 4294967296 + lo
+}
+
+export func pmBool(msg: Json, fieldNum: number) bool {
+    return pmUint(msg, fieldNum) != 0
+}
+
+export func pmDouble(msg: Json, fieldNum: number) number {
+    entry := lastEntry(msg, fieldNum)
+    if !entry.present() || entry.num("wire") != wireI64() { return 0 }
+    raw := jsonToByteList(entry.get("bytes"))
+    if raw.length < 8 { return 0 }
+    return decodeDoubleLe(raw, 0)
+}
+
+export func pmFloat(msg: Json, fieldNum: number) number {
+    entry := lastEntry(msg, fieldNum)
+    if !entry.present() || entry.num("wire") != wireI32() { return 0 }
+    raw := jsonToByteList(entry.get("bytes"))
+    if raw.length < 4 { return 0 }
+    return decodeFloatLe(raw, 0)
+}
+
+export func pmMessage(msg: Json, fieldNum: number) Json {
+    entry := lastEntry(msg, fieldNum)
+    if !entry.present() || entry.num("wire") != wireLen() {
+        return jsonValue(null)
+    }
+    decoded := protoDecode(jsonToByteList(entry.get("bytes")))
+    if !decoded.flag("ok") { return jsonValue(null) }
+    return decoded
+}
+
+export func pmMessages(msg: Json, fieldNum: number) Json[] {
+    var out: Json[] = []
+    for entry in fieldEntries(msg, fieldNum) {
+        if entry.num("wire") == wireLen() {
+            decoded := protoDecode(jsonToByteList(entry.get("bytes")))
+            if decoded.flag("ok") {
+                out.push(decoded)
+            }
+        }
+    }
+    return out
+}
+
+export func pmStringMap(msg: Json, fieldNum: number) Json {
+    var out = Json {}
+    for entry in pmMessages(msg, fieldNum) {
+        out = out.set(pmString(entry, 1), jsonValue(pmString(entry, 2)))
+    }
+    return out
+}
+
+export func pmMessageMap(msg: Json, fieldNum: number) Json {
+    var out = Json {}
+    for entry in pmMessages(msg, fieldNum) {
+        k := pmString(entry, 1)
+        val := pmMessage(entry, 2)
+        out = out.set(k, val.present() ? val : Json { ok: true, fields: Json {} })
+    }
+    return out
+}
+
+export func pmTimestampMs(msg: Json, fieldNum: number) Json {
+    tMsg := pmMessage(msg, fieldNum)
+    if !tMsg.present() { return jsonValue(null) }
+    secs := pmInt(tMsg, 1)
+    nanos := pmInt(tMsg, 2)
+    return jsonValue(secs * 1000 + floor(nanos / 1000000))
+}

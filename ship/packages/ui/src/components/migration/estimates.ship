@@ -1,0 +1,211 @@
+import { jsonValue, readJson } from "std/json"
+import { abs, round } from "std/math"
+import { join } from "std/str"
+import { map } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import { priceLabel } from "../catalog/products"
+import { textOr } from "../records"
+import { withArea } from "./inputs"
+
+func category(key: string) string {
+    labels := Json {
+        vm: "Virtual machine", "kubernetes-cluster": "Kubernetes cluster", "kubernetes-node-pool": "Kubernetes node pool",
+        "managed-postgres": "Managed PostgreSQL", "managed-mysql": "Managed MySQL", "managed-redis": "Managed Redis",
+        "managed-mongodb": "Managed MongoDB", "object-storage": "Object storage", "block-volume": "Block volume",
+        "file-storage": "File storage", "load-balancer": "Load balancer", "container-app": "Container app",
+        "serverless-function": "Serverless function", "container-registry": "Container registry",
+        "static-ip": "Static IP", "dns-zone": "DNS zone"
+    }
+    return labels.text(key)
+}
+
+func note(key: string) string {
+    labels := Json {
+        "no-account": "Needs an account on the target provider", "source-size-unknown": "Source size unknown",
+        "no-size-match": "No size meets the source", "no-price": "No published price",
+        "catalog-unavailable": "Price list unavailable", "no-category": "No cross-provider equivalent",
+        "no-target-type": "The target has no equivalent type"
+    }
+    return labels.text(key)
+}
+
+func money(value: Json) string {
+    return priceLabel(value.num("amount"),value.text("currency"),2)
+}
+
+func total(values: Json[]) string {
+    return join(map(values,(v: Json) => money(v))," + ")
+}
+
+func signed(amount: number, currency: string) string {
+    return (amount > 0 ? "+" : amount < 0 ? "−" : "") + priceLabel(abs(amount),currency,2)
+}
+
+func sign(amount: number) number {
+    return amount > 0 ? 1 : amount < 0 ? -1 : 0
+}
+
+func specs(size: Json) string {
+    var parts: string[] = []
+    if size.get("vcpus").present() { parts.push(size.text("vcpus") + " vCPU") }
+    if size.get("memoryGb").present() { parts.push("" + round(size.num("memoryGb") * 10) / 10 + " GB") }
+    if size.num("gpuCount") != 0 { parts.push(size.text("gpuCount") + " GPU") }
+    return join(parts," · ")
+}
+
+func sizeOption(option: Json) Json {
+    var parts: string[] = []
+    if option.text("label") != "" { parts.push(option.text("label")) }
+    hardware := specs(option)
+    if hardware != "" { parts.push(hardware) }
+    if option.get("monthly").present() { parts.push(money(option.get("monthly"))) }
+    label := join(parts," · ") + (option.flag("meetsSpec") ? "" : " (smaller than today)")
+    return Json { id: option.get("id"), label }
+}
+
+func cost(value: Json) Json {
+    if !value.present() { return jsonValue(null) }
+    bases := Json { billed: "billed", estimate: "estimate", "list-price": "list price" }
+    return Json {
+        text: (value.flag("partial") ? "at least " : "") + money(value),
+        basis: bases.get(value.text("basis"))
+    }
+}
+
+func rowView(row: Json) Json {
+    current := row.get("current")
+    target := row.get("target")
+    projected := target.get("cost")
+    currency := current.text("currency")
+    paired := current.present() && projected.present() && currency == projected.text("currency")
+    delta := paired ? projected.num("amount") - current.num("amount") : 0
+    route := "/resource/" + encodeUrlComponent(row.text("accountId")) + "/" + encodeUrlComponent(row.text("resourceId")) +
+        "?plugin=" + encodeUrlComponent(row.text("pluginId")) + "&type=" + encodeUrlComponent(row.text("resourceTypeId"))
+    chosen := target.text("sizeId") == "" ? "" : specs(target) + (target.flag("overridden") ? " · chosen by you" : "")
+    return Json {
+        resourceId: row.get("resourceId"), displayName: row.get("displayName"), route,
+        subtitle: join([row.text("pluginName"),row.text("resourceTypeName"),category(row.text("category"))]," · "),
+        instanceType: row.get("instanceType"), specs: specs(row.get("specs")), count: row.get("specs").get("count"),
+        sourceRegion: row.get("sourceRegion"), current: cost(current), target: cost(projected),
+        note: projected.present() ? "" : note(row.text("note")), targetTypes: row.get("targetTypes"),
+        typeId: target.get("resourceTypeId"), typeName: target.get("resourceTypeName"),
+        candidates: map(row.rows("candidates"),(item: Json) => sizeOption(item)),
+        sizeId: target.get("sizeId"), chosen, delta: paired ? signed(delta,currency) : "-", sign: sign(delta)
+    }
+}
+
+func unmatched(row: Json) Json {
+    kind := category(row.text("category"))
+    return Json {
+        name: row.get("displayName"), subtitle: row.text("pluginName") + " · " + row.text("resourceTypeName"),
+        reason: note(row.text("reason")) + (kind == "" ? "" : " (" + kind + ")"),
+        current: row.get("current").present() ? money(row.get("current")) : ""
+    }
+}
+
+func location(region: Json) string {
+    where := region.get("regionLabel").present() ? region.text("regionLabel") : region.text("region")
+    if where == "" { return "Priced in the provider's default region." }
+    place := "Priced in " + withArea(where,region.text("area"))
+    choice := region.text("choice")
+    if choice == "nearest" { return place + ", the nearest region to the resources." }
+    if choice == "default" { return place + ": the resources' location is unknown." }
+    return place + "."
+}
+
+export func resultView(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    totals := data.get("totals")
+    paired := totals.get("comparable")
+    currency := paired.text("currency")
+    count := paired.num("pairedRows")
+    delta := paired.num("pairedDelta")
+    change := count > 0 ? "Over the " + count + " resources priced on both sides" :
+        paired.present() ? "No resource is priced on both sides yet." : "Mixed currencies: set exchange rates in Settings to compare."
+    scenario := paired.present() ? "A recurring " + (delta < 0 ? "saving" : "cost") + " of " +
+        priceLabel(abs(delta),currency,2) + " a month, from the date the migration lands." : ""
+    return Json {
+        name: data.get("name"), provider: data.get("target").get("pluginName"), terraform: data.get("terraform"),
+        current: paired.present() ? priceLabel(paired.num("current"),currency,2) : textOr(total(totals.rows("current")),"Unknown"),
+        target: paired.present() ? priceLabel(paired.num("target"),currency,2) : textOr(total(totals.rows("target")),"Unknown"),
+        currentUnknown: totals.get("currentUnknown"), targetUnknown: totals.get("targetUnknown"), change, scenario,
+        delta: count > 0 ? signed(delta,currency) : "", sign: sign(delta),
+        location: location(data.get("region")), crossesArea: data.get("region").get("crossesArea"), truncated: data.get("truncated"),
+        rows: map(data.rows("rows"),(row: Json) => rowView(row)), unpriced: total(totals.rows("unmatchedCurrent")),
+        unmatched: map(data.rows("unmatched"),(item: Json) => unmatched(item))
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains } from "std/testing"
+
+    func moveResultFixture() Json {
+        return readJson(
+            "{\"estimateId\":\"move\",\"name\":\"Checkout in London\",\"source\":{\"kind\":\"service\",\"label\":\"Checkout API\",\"resourceCount\":3}," +
+            "\"target\":{\"pluginId\":\"gcp\",\"pluginName\":\"Google Cloud\"}," +
+            "\"region\":{\"region\":\"europe-west2\",\"regionLabel\":\"London\",\"area\":\"europe\",\"sourceAreas\":[\"europe\"],\"choice\":\"nearest\",\"crossesArea\":false}," +
+            "\"rows\":[" +
+                "{\"pluginId\":\"aws\",\"pluginName\":\"AWS\",\"resourceTypeId\":\"ec2\",\"resourceTypeName\":\"EC2 instance\",\"accountId\":\"example\",\"resourceId\":\"api\",\"displayName\":\"Checkout API\",\"category\":\"vm\",\"sourceRegion\":\"eu-west-2\",\"sourceArea\":\"europe\",\"instanceType\":\"m5.large\"," +
+                "\"specs\":{\"vcpus\":2,\"memoryGb\":8,\"gpuCount\":null,\"gpuModel\":null,\"diskGb\":64,\"count\":1}," +
+                "\"current\":{\"currency\":\"USD\",\"amount\":80,\"basis\":\"billed\",\"partial\":false}," +
+                "\"target\":{\"vcpus\":2,\"memoryGb\":8,\"gpuCount\":null,\"resourceTypeId\":\"compute\",\"resourceTypeName\":\"Compute Engine\",\"sizeId\":\"standard\",\"sizeLabel\":\"Standard\",\"region\":\"europe-west2\",\"regionLabel\":\"London\",\"cost\":{\"currency\":\"USD\",\"amount\":60,\"basis\":\"list-price\",\"partial\":false},\"overridden\":false}," +
+                "\"note\":null," +
+                "\"candidates\":[{\"vcpus\":2,\"memoryGb\":8,\"gpuCount\":null,\"gpuModel\":null,\"id\":\"standard\",\"label\":\"Standard\",\"monthly\":{\"currency\":\"USD\",\"amount\":60},\"meetsSpec\":true},{\"id\":\"small\",\"label\":\"Small\",\"vcpus\":1,\"memoryGb\":4,\"gpuCount\":null,\"gpuModel\":null,\"monthly\":{\"currency\":\"USD\",\"amount\":30},\"meetsSpec\":false}]," +
+                "\"targetTypes\":[{\"id\":\"compute\",\"name\":\"Compute Engine\"},{\"id\":\"managed\",\"name\":\"Managed VM\"}]}," +
+                "{\"pluginId\":\"aws\",\"pluginName\":\"AWS\",\"resourceTypeId\":\"ec2\",\"resourceTypeName\":\"EC2 instance\",\"accountId\":\"example\",\"resourceId\":\"worker\",\"displayName\":\"Jobs\",\"category\":\"vm\",\"sourceRegion\":\"eu-west-2\",\"sourceArea\":\"europe\",\"instanceType\":\"m5.large\"," +
+                "\"specs\":{\"vcpus\":2,\"memoryGb\":8,\"gpuCount\":null,\"gpuModel\":null,\"diskGb\":64,\"count\":1}," +
+                "\"current\":{\"currency\":\"USD\",\"amount\":35,\"basis\":\"estimate\",\"partial\":true}," +
+                "\"target\":{\"vcpus\":2,\"memoryGb\":8,\"gpuCount\":null,\"resourceTypeId\":\"compute\",\"resourceTypeName\":\"Compute Engine\",\"sizeId\":null,\"sizeLabel\":null,\"region\":\"europe-west2\",\"regionLabel\":\"London\",\"cost\":null,\"overridden\":false}," +
+                "\"note\":\"no-size-match\",\"candidates\":[],\"targetTypes\":[{\"id\":\"compute\",\"name\":\"Compute Engine\"}]}" +
+            "]," +
+            "\"unmatched\":[{\"resourceId\":\"queue\",\"displayName\":\"Receipts\",\"pluginId\":\"aws\",\"pluginName\":\"AWS\",\"resourceTypeId\":\"sqs\",\"resourceTypeName\":\"Queue\",\"category\":null,\"reason\":\"no-category\",\"current\":{\"currency\":\"USD\",\"amount\":5,\"basis\":\"billed\",\"partial\":false}}]," +
+            "\"totals\":{\"current\":[{\"currency\":\"USD\",\"amount\":115}],\"target\":[{\"currency\":\"USD\",\"amount\":60}],\"currentUnknown\":0,\"targetUnknown\":1,\"unmatchedCurrent\":[{\"currency\":\"USD\",\"amount\":5}],\"comparable\":{\"currency\":\"USD\",\"current\":115,\"target\":60,\"pairedDelta\":-20,\"pairedRows\":1}}," +
+            "\"displayCurrency\":\"USD\",\"terraform\":true,\"truncated\":false,\"generatedAt\":\"2026-12-15T10:00:00Z\"}",
+        )
+    }
+
+    func setResultFixture() Json {
+        return readJson(
+            "{\"estimateId\":\"set\",\"name\":\"Warehouse\",\"source\":{\"kind\":\"resources\",\"label\":\"Resources\",\"resourceCount\":2}," +
+            "\"target\":{\"pluginId\":\"azure\",\"pluginName\":\"Azure\"}," +
+            "\"region\":{\"region\":\"eastus\",\"regionLabel\":\"East US\",\"area\":\"north-america\",\"sourceAreas\":[\"europe\"],\"choice\":\"user\",\"crossesArea\":true}," +
+            "\"rows\":[],\"unmatched\":[]," +
+            "\"totals\":{\"current\":[{\"currency\":\"USD\",\"amount\":10},{\"currency\":\"EUR\",\"amount\":8}],\"target\":[],\"currentUnknown\":0,\"targetUnknown\":0,\"unmatchedCurrent\":[],\"comparable\":null}," +
+            "\"displayCurrency\":\"USD\",\"terraform\":false,\"truncated\":false,\"generatedAt\":\"2026-12-15T10:00:00Z\"}",
+        )
+    }
+
+    [test]
+    func paired_differences_preserve_partial_prices_and_unpriced_resources() {
+        result := moveResultFixture()
+        view := readJson(resultView(result.encode()))
+        assertEq(view.text("current"), "$115.00")
+        assertEq(view.text("target"), "$60.00")
+        assertEq(view.text("delta"), "−$20.00")
+        assertEq(view.rows("rows")[1].get("current").text("text"), "at least $35.00")
+        assertEq(view.rows("rows")[1].get("target").kind(), "null")
+        assertEq(view.rows("rows")[1].text("delta"), "-")
+        assertContains(view.rows("rows")[0].rows("candidates")[1].text("label"), "smaller than today")
+        assertEq(view.text("unpriced"), "$5.00")
+
+        firstRow := result.rows("rows")[0]
+        cadTarget := firstRow.get("target").set("cost", firstRow.get("target").get("cost").set("currency", "CAD"))
+        cadView := readJson(resultView(result.set("rows", [firstRow.set("target", cadTarget)]).encode()))
+        assertEq(cadView.rows("rows")[0].text("delta"), "-")
+
+        mixed := readJson(resultView(setResultFixture().encode()))
+        assertEq(mixed.text("current"), "$10.00 + €8.00")
+        assertEq(mixed.text("target"), "Unknown")
+        assertEq(mixed.text("scenario"), "")
+        assertEq(mixed.text("delta"), "")
+
+        zeroPaired := result.set(
+            "totals",
+            result.get("totals").set("comparable", result.get("totals").get("comparable").set("pairedRows", 0)),
+        )
+        noPair := readJson(resultView(zeroPaired.encode()))
+        assertEq(noPair.text("change"), "No resource is priced on both sides yet.")
+    }
+}

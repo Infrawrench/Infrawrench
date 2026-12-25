@@ -1,0 +1,130 @@
+import { filter, map, sorted } from "std/collections"
+import { finite, max, min, round } from "std/math"
+import { join } from "std/str"
+import { isoMillis } from "std/time"
+import { niceAxis, num } from "../../charts/geometry"
+import { dateLabel } from "../../records"
+import { percent, quantity, runwayTime } from "../../quotas/readings"
+
+// How soon one usage of a resource meets its limit, as a drawing and a line
+// of text.
+
+const DAY = 86400000
+const HORIZON = 365
+const HEIGHT = 224
+const TOP = 8
+const LEFT = 80
+
+// Where the projection ends: at the limit, at the end of the month's cycle,
+// or as far ahead as the history reaches back. 0 when there is none.
+export func projectionEnd(row: Json, now: number, span: number) number {
+    forecast := row.get("forecast")
+    if !forecast.get("perDay").present() || row.text("status") == "full" { return 0 }
+    if row.text("kind") == "allowance" && row.get("cycle").present() { return isoMillis(row.get("cycle").text("end")) }
+    if forecast.get("fullAt").present() { return isoMillis(forecast.text("fullAt")) }
+    if forecast.num("perDay") <= 0 { return 0 }
+    return now + min(max(span, 7 * DAY), HORIZON * DAY)
+}
+
+func path(points: Json[]) string {
+    return join(map(points, (p: Json, i: number) => (i == 0 ? "M" : "L") + num(p.num("x")) + " " + num(p.num("y"))), "")
+}
+
+// {svg, ticks, dates, left} for a drawing `width` wide.
+export func runwayDrawing(row: Json, now: number, width: number) Json {
+    known := filter(row.rows("history"), (p: Json) => finite(isoMillis(p.text("observedAt"))))
+    past := sorted(map(known, (p: Json) => Json { t: isoMillis(p.text("observedAt")), v: p.num("used") }), (a: Json, b: Json) => a.num("t") - b.num("t"))
+    var line: Json[] = []
+    for p in past { line.push(p) }
+    current := Json { t: now, v: row.num("used") }
+    line.push(current)
+    first := line[0].num("t")
+    end := projectionEnd(row, now, now - first)
+    var ahead: Json[] = []
+    if finite(end) && end > now {
+        ahead = [current, Json { t: end, v: row.num("used") + row.get("forecast").num("perDay") * (end - now) / DAY }]
+    }
+    var most = row.num("limit") * 1.05
+    for p in line { most = max(most, p.num("v")) }
+    for p in ahead { most = max(most, p.num("v")) }
+    axis := niceAxis(0, most, 5)
+    last := ahead.length > 0 ? end : now
+    right := width - 8
+    floor := HEIGHT - 24
+    across := (t: number) => last == first ? right : LEFT + (right - LEFT) * (t - first) / (last - first)
+    down := (v: number) => floor - (v - axis.low) / (axis.high - axis.low) * (floor - TOP)
+    placed := (points: Json[]) => map(points, (p: Json) => Json { x: across(p.num("t")), y: down(p.num("v")) })
+    var grid = ""
+    var ticks: Json[] = []
+    for tick in axis.ticks {
+        grid = grid + "M" + LEFT + " " + num(down(tick)) + "H" + right
+        ticks.push(Json { y: down(tick), text: quantity(tick, row.text("unit"), true) })
+    }
+    dash := (d: string, color: string, pattern: string, wide: string) => "<path fill=\"none\" stroke=\"" + color + "\" stroke-width=\"" + wide + "\"" + (pattern == "" ? "" : " stroke-dasharray=\"" + pattern + "\"") + " d=\"" + d + "\"/>"
+    limit := "M" + LEFT + " " + num(down(row.num("limit"))) + "H" + right
+    var svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + width + " " + HEIGHT + "\" width=\"" + width + "\" height=\"" + HEIGHT + "\">"
+    svg = svg + dash(grid, "#48484f", "3 3", "1") + dash("M" + LEFT + " " + TOP + "V" + floor + "H" + right, "#62626a", "", "1") + dash(limit, "#ef4444", "4 4", "1")
+    svg = svg + dash(path(placed(line)), "#e4e4e7", "", "1.5")
+    if ahead.length > 0 { svg = svg + dash(path(placed(ahead)), "#fbbf24", "6 4", "1.5") }
+    var dates: Json[] = []
+    for i in [0, 1, 2, 3] {
+        t := first + (last - first) * i / 3
+        if i > 0 && last == first { break }
+        dates.push(Json { x: across(t), t })
+    }
+    return Json { svg: svg + "</svg>", ticks, dates, left: LEFT, limitY: down(row.num("limit")) }
+}
+
+// {text, tone} under the drawing.
+export func runwayCaption(row: Json) Json {
+    if row.text("status") == "full" { return Json { text: "At the limit.", tone: "text-danger" } }
+    forecast := row.get("forecast")
+    if forecast.text("confidence") == "short" { return Json { text: "Not enough history for a trend yet.", tone: "text-on-surface-faint" } }
+    tail := forecast.text("confidence") == "noisy" ? ", on a noisy trend." : "."
+    if row.text("kind") == "allowance" && row.get("cycle").present() {
+        return Json { text: "Projected " + percent(row.get("cycle").num("projectedUtilization")) + " of the allowance by " + dateLabel(row.get("cycle").text("end"), "date") + tail, tone: "text-on-surface-tertiary" }
+    }
+    if forecast.get("daysLeft").present() { return Json { text: "Runway: " + runwayTime(forecast.num("daysLeft")) + " at the current rate" + tail, tone: "text-on-surface-tertiary" } }
+    return Json { text: "Not heading for the limit.", tone: "text-on-surface-faint" }
+}
+
+export func usedOf(row: Json) string { return quantity(row.num("used"), row.text("unit"), true) + " of " + quantity(row.num("limit"), row.text("unit"), true) }
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    func row(forecast: Json) Json {
+        return Json {
+            kind: "runway", status: "ok", unit: "GB", used: 50, limit: 100, forecast,
+            history: [Json { observedAt: "2026-01-11T00:00:00Z", used: 40 }, Json { observedAt: "2026-01-01T00:00:00Z", used: 30 }]
+        }
+    }
+
+    [test]
+    func a_projection_ends_where_the_limit_is_met() {
+        now := isoMillis("2026-01-21T00:00:00Z")
+        rising := row(Json { perDay: 1, fullAt: "2026-03-12T00:00:00Z", daysLeft: 50, confidence: "ok" })
+        assertEq(projectionEnd(rising, now, 20 * DAY), isoMillis("2026-03-12T00:00:00Z"))
+        assertEq(projectionEnd(row(Json { perDay: 1 }), now, 20 * DAY), now + 20 * DAY)
+        assertEq(projectionEnd(row(Json { perDay: 1 }), now, DAY), now + 7 * DAY)
+        assertEq(projectionEnd(row(Json { perDay: -1 }), now, DAY), 0)
+        assertEq(projectionEnd(row(Json { perDay: jsonNone() }), now, DAY), 0)
+        drawn := runwayDrawing(rising, now, 600)
+        assert(contains(drawn.text("svg"), "stroke-dasharray=\"6 4\""), "the projection is dashed")
+        assertEq(drawn.rows("dates")[0].num("t"), isoMillis("2026-01-01T00:00:00Z"))
+        assertEq(round(drawn.rows("dates")[3].num("x")), 592)
+        assert(!contains(runwayDrawing(row(Json { perDay: 0 }), now, 600).text("svg"), "6 4"), "nothing ahead")
+    }
+
+    func jsonNone() Json { return Json {}.get("none") }
+
+    [test]
+    func the_caption_says_what_the_trend_supports() {
+        assertEq(runwayCaption(row(Json { daysLeft: 50, confidence: "noisy" })).text("text"), "Runway: 7 weeks at the current rate, on a noisy trend.")
+        assertEq(runwayCaption(row(Json { confidence: "short" })).text("text"), "Not enough history for a trend yet.")
+        assertEq(runwayCaption(row(Json { confidence: "ok" })).text("text"), "Not heading for the limit.")
+        assertEq(usedOf(row(Json {})), "50 GB of 100 GB")
+    }
+}

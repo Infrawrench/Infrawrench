@@ -1,0 +1,260 @@
+import { buildAad, decrypt, uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { round } from "std/math"
+import { Oneshot, awaitOneshotTimeout, oneshot } from "std/sync"
+import { isoFromMillis } from "std/time"
+import { WebSocket } from "std/ws"
+import { currentMillis, jsonColumn, memberAccess, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { Answer, Outcome, Stopper, answered, newStopper, runSandbox, stopRun } from "./sandbox"
+import { ApiServices } from "./types"
+import { aiConfigured } from "./claude"
+import { Run, answerRun, refusals, whyNot } from "./workflow_host"
+import { closeStreams, newStreams } from "./workflow_ssh"
+import { checkSource, typingsInput, writeTypings } from "./workflow_types"
+
+// Running a workflow, from its row to the record of how it went.
+
+// The sandbox has limits of its own; this only ends one that hangs.
+const DAY_MS = 86400000
+
+// Who is following a run as it happens.
+export struct Watcher {
+    interactive: bool
+    stopper: Stopper
+    log: (entry: Json) => void
+    prompt: async (spec: Json) => Answer
+    line: async (line: number) => void
+}
+
+export func nobodyWatching() Watcher {
+    return Watcher { interactive: false, stopper: newStopper(), log: (_entry: Json) => {}, prompt: (_spec: Json) => answered(jsonValue(null)), line: (_line: number) => {} }
+}
+
+export struct Ran {
+    runId: string
+    result: Json
+    problem: string
+}
+
+func notRun(problem: string) Ran { return Ran { runId: "", result: jsonValue(null), problem } }
+
+struct Secrets {
+    values: Json
+    problem: string
+}
+
+func secretsOf(services: ApiServices, workflowId: string) Secrets {
+    var values = Json {}
+    for row in rowsOrLog(services.db, "[workflows] secrets", "SELECT s.id, s.name, s.encrypted_value, s.encrypted_value_iv FROM workflow_secret_assignments a JOIN workflow_secrets s ON s.id = a.secret_id WHERE a.workflow_id = $1", [jsonValue(workflowId)]) {
+        plain := match decrypt(row.text("encrypted_value"), row.text("encrypted_value_iv"), services.encryptionKey, buildAad("workflowSecret", row.text("id"), "value")) { ok(text) => jsonValue(text), err(_) => jsonValue(null) }
+        if !plain.present() { return Secrets { values, problem: "Assigned workflow secret \"" + row.text("name") + "\" has no plaintext value." } }
+        values = values.set(row.text("name"), plain)
+    }
+    return Secrets { values, problem: "" }
+}
+
+// What this run may do: as whoever started it, or else as whoever wrote it.
+func permissionsFor(services: ApiServices, orgId: string, userId: string) string[] {
+    var none: string[] = []
+    return userId != "" ? memberAccess(services, orgId, userId, true).permissions : none
+}
+
+func seedMetrics(services: ApiServices, orgId: string, workflowId: string, defs: Json[], at: Json) void {
+    for def in defs {
+        _seeded := findRow(
+            services.db,
+            "INSERT INTO workflow_metrics (id, organization_id, workflow_id, key, label, type, unit, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (workflow_id, key) DO UPDATE SET label = excluded.label, type = excluded.type, unit = excluded.unit, updated_at = excluded.updated_at RETURNING id",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(workflowId), def.get("key"), def.get("label"), def.get("type"), def.get("unit").present() ? def.get("unit") : jsonValue(null), at]
+        )
+    }
+}
+
+func orNull(value: Json) Json { return value.present() ? jsonValue(value.encode()) : jsonValue(null) }
+
+export func runWorkflow(services: ApiServices, orgId: string, workflowId: string, source: string, userId: string, event: Json, watcher: Watcher) Ran {
+    found := findRow(services.db, "SELECT * FROM workflows WHERE id = $1 AND organization_id = $2", [jsonValue(workflowId), jsonValue(orgId)])
+    if found.problem != "" { return notRun("The workflow could not be read") }
+    wf := found.row
+    if !wf.present() { return notRun("Workflow not found") }
+    permissions := permissionsFor(services, orgId, userId != "" ? userId : wf.text("source_author_user_id"))
+    no := whyNot(permissions, "secrets.load", "secrets:read")
+    if no != "" { return notRun(no) }
+    secrets := secretsOf(services, workflowId)
+    if secrets.problem != "" { return notRun(secrets.problem) }
+    started := currentMillis(services)
+    startedAt := jsonValue(isoFromMillis(started))
+    seedMetrics(services, orgId, workflowId, jsonColumn(wf, "metric_defs").list(), startedAt)
+    runId := uuid()
+    begun := findRow(services.db, "INSERT INTO workflow_runs (id, organization_id, workflow_id, status, trigger_source, logs, started_at, created_at) VALUES ($1, $2, $3, 'running', $4, '[]', $5, $5) RETURNING id", [jsonValue(runId), jsonValue(orgId), jsonValue(workflowId), jsonValue(source), startedAt])
+    if begun.problem != "" { return notRun("The run could not be recorded") }
+    run := Run {
+        services, orgId, workflowId, runId, name: wf.text("name"), source, permissions, stopper: watcher.stopper, streams: newStreams(),
+        fetches: 0, asks: 0, costRows: 0, metricValues: 0, interactive: watcher.interactive, prompt: watcher.prompt, line: watcher.line
+    }
+    kind := source == "budget" ? "api" : source
+    job := Json {
+        source: wf.get("source"),
+        secrets: secrets.values,
+        interactive: watcher.interactive,
+        debug: watcher.interactive,
+        event: event.present() ? event : Json { kind },
+        refused: refusals(permissions)
+    }.set("do", jsonValue("workflow"))
+    out := runSandbox(job, watcher.stopper, DAY_MS, (_target: string, method: string, args: Json[]) => answerRun(run, method, args), watcher.log)
+    closeStreams(run.streams)
+    result := out.problem == "" ? out.value : failure(out.problem, started, currentMillis(services))
+    finishedAt := jsonValue(isoFromMillis(result.num("finishedAt") > 0 ? result.num("finishedAt") : currentMillis(services)))
+    var logs = "[]"
+    if result.get("logs").kind() == "array" { logs = result.get("logs").encode() }
+    ended := findRow(
+        services.db,
+        "UPDATE workflow_runs SET status = $1, logs = $2, output = $3, error = $4, finished_at = $5, duration_ms = $6 WHERE id = $7 RETURNING id",
+        [result.get("status"), jsonValue(logs), orNull(result.get("output")), orNull(result.get("error")), finishedAt, jsonValue(round(result.num("durationMs"))), jsonValue(runId)]
+    )
+    if ended.problem != "" { eprintln("[workflows] the end of run " + runId + " could not be recorded: " + ended.problem) }
+    _touched := findRow(services.db, "UPDATE workflows SET last_run_at = $1, updated_at = $2 WHERE id = $3 RETURNING id", [finishedAt, jsonValue(isoFromMillis(currentMillis(services))), jsonValue(workflowId)])
+    return Ran { runId, result, problem: "" }
+}
+
+func failure(problem: string, startedAt: number, finishedAt: number) Json {
+    var none: Json[] = []
+    return Json { status: "failure", logs: none, startedAt, finishedAt, durationMs: finishedAt - startedAt }.set("error", Json { message: problem })
+}
+
+export func runsOf(services: ApiServices, workflowId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[workflows] runs", "SELECT *, CAST(output AS TEXT) AS output_json FROM workflow_runs WHERE workflow_id = $1 ORDER BY created_at DESC LIMIT 50", [jsonValue(workflowId)]) {
+        out.push(Json {
+            id: row.get("id"),
+            organizationId: row.get("organization_id"),
+            workflowId: row.get("workflow_id"),
+            status: row.get("status"),
+            triggerSource: row.get("trigger_source"),
+            logs: jsonColumn(row, "logs"),
+            // Read as JSON text: a plain string is otherwise taken for JSON.
+            output: row.text("output_json") != "" ? readJson(row.text("output_json")) : jsonValue(null),
+            startedAt: timeOrNull(row, "started_at"),
+            finishedAt: timeOrNull(row, "finished_at"),
+            durationMs: row.get("duration_ms").present() ? row.get("duration_ms") : jsonValue(null),
+            syncVersion: row.get("sync_version"),
+            createdAt: timeOrNull(row, "created_at")
+        }.set("error", row.get("error").present() ? jsonColumn(row, "error") : jsonValue(null)))
+    }
+    return out
+}
+
+func infraFor(services: ApiServices, orgId: string, wf: Json, ask: bool) Json {
+    var secrets: Json[] = []
+    for row in rowsOrLog(services.db, "[workflows] secrets", "SELECT s.id, s.name FROM workflow_secret_assignments a JOIN workflow_secrets s ON s.id = a.secret_id WHERE a.workflow_id = $1 ORDER BY s.name", [wf.get("id")]) { secrets.push(Json { key: row.get("id"), name: row.get("name") }) }
+    return infraWith(services, orgId, wf.rows("metricDefs"), secrets, wf.get("trigger").text("kind") != "" ? wf.get("trigger").text("kind") : "manual", ask)
+}
+
+// The same for a workflow that isn't saved. `secrets` are `{key, name}`.
+export func infraWith(services: ApiServices, orgId: string, metrics: Json[], secrets: Json[], kind: string, ask: bool) Json {
+    return typingsInput(services, orgId, ask).merge(Json {
+        metrics,
+        secrets,
+        interactive: kind == "manual",
+        triggerKind: kind,
+        costs: true,
+        approvals: true,
+        ai: aiConfigured()
+    })
+}
+
+export func workflowTypings(services: ApiServices, orgId: string, wf: Json, ask: bool) Outcome { return writeTypings(infraFor(services, orgId, wf, ask), false) }
+
+export func checkWorkflow(services: ApiServices, orgId: string, wf: Json, source: string) Outcome { return checkSource(source, infraFor(services, orgId, wf, false), false) }
+
+// ---------------------------------------------------------------------------
+// Somebody watching in the app
+// ---------------------------------------------------------------------------
+
+export struct LiveRun {
+    stopper: Stopper
+    lines: Oneshot[]
+    prompts: Oneshot[]
+    running: bool
+}
+
+export func noLiveRun() LiveRun { return LiveRun { stopper: newStopper(), lines: [], prompts: [], running: false } }
+
+export func stopLiveRun(live: LiveRun) void {
+    stopRun(live.stopper)
+    for one in live.lines { one.resolve(Json { stopped: true }) }
+    for one in live.prompts { one.resolve(Json { stopped: true }) }
+}
+
+func tell(socket: WebSocket, kind: string, message: Json) void { _sent := socket.send(message.set("type", jsonValue("workflow:" + kind)).encode()) }
+
+func follow(services: ApiServices, socket: WebSocket, orgId: string, userId: string, workflowId: string, live: LiveRun) void {
+    watcher := Watcher {
+        interactive: true,
+        stopper: live.stopper,
+        log: (entry: Json) => tell(socket, "log", Json { entry }),
+        prompt: (spec: Json) => {
+            wait := oneshot()
+            live.prompts = [wait]
+            tell(socket, "prompt", Json { spec })
+            said := awaitOneshotTimeout(wait, DAY_MS)
+            return said.flag("stopped") || !said.present() ? Answer { value: jsonValue(null), problem: "Workflow stopped" } : answered(said.get("value"))
+        },
+        line: (line: number) => {
+            wait := oneshot()
+            live.lines = [wait]
+            tell(socket, "line", Json { line })
+            _go := awaitOneshotTimeout(wait, DAY_MS)
+        }
+    }
+    ran := runWorkflow(services, orgId, workflowId, "manual", userId, jsonValue(null), watcher)
+    live.running = false
+    if ran.problem != "" { return tell(socket, "error", Json { message: ran.problem }) }
+    tell(socket, "result", Json { runId: ran.runId, result: ran.result })
+}
+
+// Whether the message was one of these.
+export func workflowSaid(services: ApiServices, socket: WebSocket, orgId: string, userId: string, mayRun: bool, msg: Json, live: LiveRun) bool {
+    kind := msg.text("type")
+    if kind == "workflow:run" {
+        if msg.text("workflowId") == "" { return true }
+        if !mayRun {
+            tell(socket, "error", Json { message: "You do not have permission to run workflows in this organization." })
+        } else if live.running {
+            tell(socket, "error", Json { message: "This connection is already running a workflow." })
+        } else {
+            live.running = true
+            live.stopper = newStopper()
+            _run := spawn follow(services, socket, orgId, userId, msg.text("workflowId"), live)
+        }
+        return true
+    }
+    if kind == "workflow:continue" { for one in live.lines { one.resolve(Json { go: true }) } }
+    else if kind == "workflow:prompt:response" { for one in live.prompts { one.resolve(Json { value: msg.get("value") }) } }
+    else if kind == "workflow:stop" { stopLiveRun(live) }
+    else { return false }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// On a schedule
+// ---------------------------------------------------------------------------
+
+func runDue(services: ApiServices, row: Json) void {
+    ran := runWorkflow(services, row.text("organization_id"), row.text("id"), "cron", "", jsonValue(null), nobodyWatching())
+    if ran.problem != "" { eprintln("[workflows] scheduled run of " + row.text("id") + ": " + ran.problem) }
+}
+
+// The next time is set before the run starts, so no other server starts it too
+// and one that takes long does not hold up the rest.
+export func startDueWorkflows(services: ApiServices, nextRun: (trigger: Json, enabled: bool, atSec: number) => string) void {
+    now := currentMillis(services)
+    at := jsonValue(isoFromMillis(now))
+    for row in rowsOrLog(services.db, "[workflows] due", "SELECT id, trigger, enabled FROM workflows WHERE enabled = true AND deleted_at IS NULL AND next_run_at <= $1 ORDER BY next_run_at LIMIT 20", [at]) {
+        trigger := jsonColumn(row, "trigger")
+        next := trigger.text("kind") == "cron" ? nextRun(trigger, true, now / 1000) : ""
+        taken := findRow(services.db, "UPDATE workflows SET next_run_at = $1 WHERE id = $2 AND enabled = true AND deleted_at IS NULL AND next_run_at <= $3 RETURNING id, organization_id", [next != "" ? jsonValue(next) : jsonValue(null), row.get("id"), at]).row
+        if taken.present() && trigger.text("kind") == "cron" { _run := spawn runDue(services, taken) }
+    }
+}

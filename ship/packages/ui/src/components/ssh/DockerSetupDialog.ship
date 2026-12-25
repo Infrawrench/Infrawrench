@@ -1,0 +1,175 @@
+import { concat } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { externalSource } from "std/signal"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { TrustPrompt } from "../fanout/Hosts"
+import { primary, secondary, serviceInput } from "../services/form"
+import { KeyChoices, LoginFields, keysOf, portNumber } from "./HostForm"
+import { Setup, setUpDocker } from "./dockerSetup"
+import { Asking, cloudTask, localTask } from "./onHost"
+import { isPort, loginFor, pickKey } from "./tunnels"
+
+const DOCKER_HOST = "tcp://localhost:2375"
+
+func Mark(label: string, active: bool, done: bool) {
+    return (
+        <div class={active ? "flex items-center gap-1.5 text-accent" : done ? "flex items-center gap-1.5 text-success" : "flex items-center gap-1.5 text-on-surface-faint"} ariaCurrent={active ? "step" : ""}>
+            <span>{done ? "✓" : active ? "●" : "○"}</span>
+            <span>{label}</span>
+        </div>
+    )
+}
+
+// Install Docker on a host and add it as an account. `target` is {host, username}.
+export func DockerSetupDialog(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, connected: (accountId: string, name: string) => void, close: () => void) {
+    channel := externalSource()
+    var current = ""
+    var name = ""
+    var username = ""
+    var typedName = false
+    var port = "22"
+    var keys: Json[] = []
+    var key = ""
+    var loading = false
+    var step = ""
+    var working = false
+    var lines: string[] = []
+    var version = ""
+    var problem = ""
+    var made = ""
+    var question = jsonValue(null)
+    var decision = ""
+    host := readJson(target).text("host")
+    known := readJson(target).text("username")
+    if current != instance {
+        current = instance
+        name = "Docker on " + host
+        username = known == "" ? "root" : known
+        typedName = known != ""
+        port = "22"
+        keys = []
+        key = ""
+        loading = true
+        step = ""
+        working = false
+        lines = []
+        version = ""
+        problem = ""
+        made = ""
+        question = jsonValue(null)
+        mine := instance
+        spawn (() => {
+            found := keysOf(org, token)
+            if current != mine { return }
+            loading = false
+            keys = found.rows("keys")
+            problem = found.text("error")
+            key = pickKey(keys, username, "")
+            login := loginFor(keys, key)
+            if !typedName && login != "" { username = login }
+        })()
+    }
+    trusted := (asked: Json) => {
+        mine := instance
+        decision = ""
+        question = asked
+        for decision == "" && current == mine && channel.active() { sleep(100) }
+        question = jsonValue(null)
+        return current == mine && decision == asked.text("id")
+    }
+    say := (line: string) => { lines = concat(lines, [line]) }
+    move := (next: string) => { step = next }
+    start := () => {
+        if key == "" { problem = "Select an SSH key first"; return }
+        if !isPort(portNumber(port)) || trim(username) == "" { problem = "Enter an SSH username and a port from 1 to 65535"; return }
+        problem = ""
+        lines = []
+        version = ""
+        working = true
+        changeBusy(true)
+        mine := instance
+        title := trim(name)
+        login := Json { sshHost: host, sshPort: portNumber(port), sshUser: trim(username), sshKeyId: key }
+        asking := Asking { ask: (asked: Json) => trusted(asked), alive: () => current == mine && channel.active() }
+        spawn (() => {
+            ready := setUpDocker(Setup {
+                root: login.text("sshUser") == "root", host, log: (line: string) => { say(line) }, step: (next: string) => { move(next) },
+                run: (command: string) => org == "" ? localTask("command", login.set("command", jsonValue(command)), asking) : cloudTask(org, token, "/ssh-tunnels/exec", login.set("command", jsonValue(command)), 600, asking)
+            })
+            if current != mine { return }
+            var failure = ready.text("error")
+            if failure == "" {
+                version = ready.text("version")
+                say("Opening SSH tunnel to Docker...")
+                body := login.merge(Json { remoteHost: "127.0.0.1", remotePort: 2375, pluginId: "docker", displayName: title, credentials: Json { dockerHost: DOCKER_HOST } })
+                answer := org == "" ? localTask("tunnel", body, asking) : cloudTask(org, token, "/ssh-tunnels/create-account", body, 90, asking)
+                if current != mine { return }
+                failure = answer.text("error")
+                if failure == "" && answer.text("accountId") == "" { failure = "Couldn't confirm the new account." }
+                if failure == "" {
+                    made = answer.text("accountId")
+                    say("Docker account created.")
+                    step = "done"
+                }
+            }
+            problem = failure
+            working = false
+            changeBusy(false)
+        })()
+    }
+    finished := made != ""
+    return (
+        <div role="dialog" ariaModal ariaLabel="Setup Docker on VM" class="absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
+            <div class="w-full max-w-lg max-h-full overflow-y-auto rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-4">
+                <div class="flex flex-col gap-1">
+                    <h2 class="text-base font-semibold text-on-surface">Setup Docker on VM</h2>
+                    <span class="text-xs text-on-surface-muted">{"Host: " + host}</span>
+                </div>
+                {step == "" ? (
+                    <div class="flex flex-col gap-4">
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="docker-setup-name" class="text-xs text-on-surface-muted">Name</label>
+                            <input id="docker-setup-name" spellCheck={false} class={serviceInput()} placeholder={"Docker on " + host} value={name} onInput={(v: string) => { name = v }} />
+                        </div>
+                        <KeyChoices keys={keys} loading={loading} selected={key} disabled={working} local={org == ""} pick={(id: string) => {
+                            key = id
+                            login := loginFor(keys, id)
+                            if !typedName && login != "" { username = login }
+                        }} />
+                        <LoginFields username={username} port={port} disabled={working} named={(v: string) => { username = v; typedName = true }} ported={(v: string) => { port = v }} />
+                        <div class="bg-surface-overlay rounded-lg p-3 flex flex-col gap-1 text-xs text-on-surface-muted">
+                            <span class="font-medium text-on-surface-tertiary">This will:</span>
+                            <span>• Check if Docker is installed on the VM</span>
+                            <span>• Install Docker if needed (via get.docker.com)</span>
+                            <span>• Configure Docker to listen on TCP (localhost only)</span>
+                            <span>• Create an SSH tunnel and Docker account</span>
+                        </div>
+                    </div>
+                ) : (
+                    <div class="flex flex-col gap-3">
+                        <div class="flex items-center gap-6 text-xs">
+                            <Mark label="Check" active={step == "checking"} done={step != "checking"} />
+                            <Mark label="Install" active={step == "installing"} done={step == "configuring" || step == "done"} />
+                            <Mark label="Configure" active={step == "configuring"} done={step == "done"} />
+                            <Mark label="Done" active={step == "done"} done={false} />
+                        </div>
+                        <div role="log" ariaLabel="Setup progress" class="bg-surface rounded-lg p-3 max-h-52 overflow-y-auto flex flex-col gap-0.5">
+                            {lines.map((line) => (<span class="text-xs font-mono text-on-surface-tertiary whitespace-pre-wrap">{"$ " + line}</span>))}
+                            {working ? <span class="text-xs font-mono text-accent">Working…</span> : null}
+                        </div>
+                        {version != "" ? <span class="text-xs text-success font-mono">{version}</span> : null}
+                    </div>
+                )}
+                {question.present() ? <TrustPrompt question={question.encode()} answer={(value: string) => { decision = value }} /> : null}
+                {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-pre-wrap">{problem}</span> : null}
+                <div class="flex justify-end gap-2">
+                    <button class={secondary()} disabled={working} onClick={() => { close() }}>{finished ? "Close" : "Cancel"}</button>
+                    {finished ? <button class={primary()} onClick={() => { connected(made, trim(name)) }}>Open Docker</button> : step == "" ? (
+                        <button class={primary()} disabled={loading || key == "" || trim(username) == "" || trim(name) == ""} onClick={() => { start() }}>Start Setup</button>
+                    ) : !working ? <button class={primary()} onClick={() => { step = ""; problem = "" }}>Retry</button> : null}
+                </div>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,763 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, toLower, split, startsWith, indexOf, lastIndexOf, substring, len, replace, words
+} from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import { ownerWorkload } from "./pod_resources"
+import { k8sFetch, k8sFetchText } from "./shared"
+
+func dayMs() number { return 86400000 }
+func helpUrl() string { return "https://kubernetes.io/docs/reference/instrumentation/node-metrics/" }
+func hubblePort() number { return 9965 }
+
+export func parseProviderId(providerId: string) Json {
+    t := trim(providerId)
+    if t == "" { return Json { cloud: "", instanceRef: "" } }
+    matches := findMatches("^([a-z0-9-]+)://(.*)$", "i", t).list()
+    if matches.length == 0 { return Json { cloud: "", instanceRef: "" } }
+    g := matches[0].list()
+    if g.length < 3 { return Json { cloud: "", instanceRef: "" } }
+    cloud := toLower(g[1].asText())
+    var segs: string[] = []
+    for s in split(g[2].asText(), "/") {
+        if s != "" { segs.push(s) }
+    }
+    ref := segs.length > 0 ? segs[segs.length - 1] : ""
+    return Json { cloud, instanceRef: ref }
+}
+
+export func ratePluginForCloud(cloud: string) string {
+    if cloud == "aws" { return "aws" }
+    if cloud == "gce" { return "gcp" }
+    if cloud == "azure" { return "azure" }
+    if cloud == "digitalocean" { return "digitalocean" }
+    return ""
+}
+
+export func toNetNode(node: Json) Json {
+    meta := node.get("metadata")
+    labels := meta.get("labels")
+    pid := parseProviderId(node.get("spec").text("providerID"))
+    zone := labels.text("topology.kubernetes.io/zone")
+    if zone == "" { zone = labels.text("failure-domain.beta.kubernetes.io/zone") }
+    region := labels.text("topology.kubernetes.io/region")
+    if region == "" { region = labels.text("failure-domain.beta.kubernetes.io/region") }
+    return Json {
+        name: meta.text("name"),
+        zone,
+        region,
+        cloud: pid.text("cloud"),
+        instanceRef: pid.text("instanceRef")
+    }
+}
+
+func finitePosOrZero(val: Json) number {
+    if val.kind() != "number" { return 0 }
+    n := val.asNum()
+    return finite(n) && n > 0 ? n : 0
+}
+
+export func parseSummaryPods(body: Json, fallbackNow: number) Json[] {
+    if body.kind() != "object" { return [] }
+    var out: Json[] = []
+    for pod in body.rows("pods") {
+        podRef := pod.get("podRef")
+        name := podRef.text("name")
+        namespace := podRef.text("namespace")
+        network := pod.get("network")
+        if name == "" || namespace == "" || network.kind() != "object" { continue }
+        var tx = 0
+        var rx = 0
+        ifaces := network.rows("interfaces")
+        if ifaces.length > 0 {
+            for iface in ifaces {
+                tx = tx + finitePosOrZero(iface.get("txBytes"))
+                rx = rx + finitePosOrZero(iface.get("rxBytes"))
+            }
+        } else {
+            tx = finitePosOrZero(network.get("txBytes"))
+            rx = finitePosOrZero(network.get("rxBytes"))
+        }
+        tStr := network.text("time")
+        mMs := tStr != "" ? isoMillis(tStr) : -1
+        measuredAt := (tStr != "" && finite(mMs)) ? mMs : fallbackNow
+        sStr := pod.text("startTime")
+        sMs := sStr != "" ? isoMillis(sStr) : -1
+        startedAt := (sStr != "" && finite(sMs)) ? jsonValue(sMs) : jsonValue(null)
+
+        out.push(Json {
+            namespace,
+            name,
+            txBytes: tx,
+            rxBytes: rx,
+            measuredAt,
+            startedAt
+        })
+    }
+    return out
+}
+
+export func parsePromLabels(body: string) Json {
+    var out = Json {}
+    n := len(body)
+    var i = 0
+    for i < n {
+        for i < n && (substring(body, i, i + 1) == "," || substring(body, i, i + 1) == " ") {
+            i = i + 1
+        }
+        if i >= n { break }
+        relEq := indexOf(substring(body, i, n), "=")
+        if relEq < 0 { break }
+        eq := i + relEq
+        key := trim(substring(body, i, eq))
+        i = eq + 1
+        if i >= n || substring(body, i, i + 1) != "\"" { break }
+        i = i + 1
+        var val = ""
+        for i < n && substring(body, i, i + 1) != "\"" {
+            ch := substring(body, i, i + 1)
+            if ch == "\\" && i + 1 < n {
+                nxt := substring(body, i + 1, i + 2)
+                val = val + (nxt == "n" ? "\n" : nxt)
+                i = i + 2
+                continue
+            }
+            val = val + ch
+            i = i + 1
+        }
+        i = i + 1
+        if key != "" { out = out.set(key, jsonValue(val)) }
+    }
+    return out
+}
+
+export func parseHubbleFlows(text: string) Json[] {
+    prefix := "hubble_flows_processed_total{"
+    pLen := len(prefix)
+    var out: Json[] = []
+    for line in split(text, "\n") {
+        if !startsWith(line, prefix) { continue }
+        closeIdx := lastIndexOf(line, "}")
+        if closeIdx < pLen { continue }
+        labels := parsePromLabels(substring(line, pLen, closeIdx))
+        tail := trim(substring(line, closeIdx + 1, len(line)))
+        toks := words(tail)
+        if toks.length == 0 { continue }
+        val := parseNumber(toks[0])
+        if !finite(val) || val <= 0 { continue }
+        if !labels.get("source_workload").present() { continue }
+        verdict := labels.text("verdict")
+        if verdict != "" && verdict != "FORWARDED" { continue }
+        out.push(Json {
+            sourceNamespace: labels.text("source_namespace"),
+            sourceWorkload: labels.text("source_workload"),
+            destinationNamespace: labels.text("destination_namespace"),
+            destinationWorkload: labels.text("destination_workload"),
+            direction: labels.text("traffic_direction"),
+            flows: val
+        })
+    }
+    return out
+}
+
+export func readPodCounters(parsed: Json, services: HostServices, nodeNames: string[], nowMs: number) Json {
+    var counters: Json[] = []
+    var nodesRead = 0
+    var nodesFailed = 0
+    var firstError = ""
+    for name in nodeNames {
+        res := k8sFetch(parsed, services, "/api/v1/nodes/" + encodeUrlComponent(name) + "/proxy/stats/summary", Json {})
+        if res.flag("ok") {
+            nodesRead = nodesRead + 1
+            for c in parseSummaryPods(res.get("data"), nowMs) {
+                counters.push(c)
+            }
+        } else {
+            nodesFailed = nodesFailed + 1
+            if firstError == "" { firstError = res.text("error") }
+        }
+    }
+    return Json {
+        counters,
+        nodesRead,
+        nodesFailed,
+        firstError: firstError != "" ? jsonValue(firstError) : jsonValue(null)
+    }
+}
+
+export func readHubbleFlows(parsed: Json, services: HostServices, rawPods: Json[]) Json {
+    var agents: Json[] = []
+    for p in rawPods {
+        if p.get("metadata").get("labels").text("k8s-app") == "cilium" && p.get("status").text("phase") == "Running" {
+            agents.push(p)
+        }
+    }
+    if agents.length == 0 {
+        return Json { samples: [], agents: 0, agentsRead: 0, workloadLabelled: false }
+    }
+    var samples: Json[] = []
+    var agentsRead = 0
+    for pod in agents {
+        meta := pod.get("metadata")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "kube-system"
+        path := "/api/v1/namespaces/" + encodeUrlComponent(ns) + "/pods/" +
+            encodeUrlComponent(meta.text("name")) + ":" + hubblePort() + "/proxy/metrics"
+        res := k8sFetchText(parsed, services, path)
+        if !res.flag("ok") { continue }
+        agentsRead = agentsRead + 1
+        for s in parseHubbleFlows(res.text("text")) {
+            samples.push(s)
+        }
+    }
+    return Json {
+        samples,
+        agents: agents.length,
+        agentsRead,
+        workloadLabelled: samples.length > 0
+    }
+}
+
+func overridableScopes() string[] {
+    return [
+        "intra_zone",
+        "cross_zone",
+        "cross_region",
+        "internet_egress",
+        "provider_service",
+        "nat_gateway",
+        "private_interconnect"
+    ]
+}
+
+export func parseNetworkRateOverrides(raw: string) Json {
+    text := trim(raw)
+    if text == "" { return jsonValue(null) }
+    var out = Json {}
+    allowed := overridableScopes()
+
+    if startsWith(text, "{") {
+        parsed := readJson(text)
+        if !parsed.present() || parsed.kind() != "object" { return jsonValue(null) }
+        mapObj := parsed.get("networkPerGb")
+        if mapObj.kind() == "object" {
+            for scope in mapObj.keys() {
+                if !includes(allowed, scope) { continue }
+                v := mapObj.get(scope)
+                n := v.kind() == "number" ? v.asNum() : parseNumber(v.asText())
+                if finite(n) && n >= 0 {
+                    out = out.set(scope, jsonValue(n))
+                }
+            }
+        }
+    } else {
+        normalized := replace(replace(text, "\r\n", ","), "\n", ",")
+        for entry in split(normalized, ",") {
+            eq := indexOf(entry, "=")
+            if eq < 0 { continue }
+            name := trim(substring(entry, 0, eq))
+            if !startsWith(name, "network/") { continue }
+            scope := substring(name, 8, len(name))
+            if !includes(allowed, scope) { continue }
+            n := parseNumber(trim(substring(entry, eq + 1, len(entry))))
+            if finite(n) && n >= 0 {
+                out = out.set(scope, jsonValue(n))
+            }
+        }
+    }
+    return out.keys().length > 0 ? out : jsonValue(null)
+}
+
+export func podBytesForDay(counter: Json, podStartedAt: Json, day: string) number {
+    startVal := counter.get("startedAt").kind() == "number" ? counter.get("startedAt") : podStartedAt
+    if startVal.kind() != "number" { return 0 }
+    start := startVal.asNum()
+    measuredAt := counter.num("measuredAt")
+    uptime := measuredAt - start
+    txBytes := counter.num("txBytes")
+    if uptime < 60000 || txBytes <= 0 { return 0 }
+    dayStart := isoMillis(day + "T00:00:00.000Z")
+    if !finite(dayStart) { return 0 }
+    dayEnd := dayStart + dayMs()
+    overlap := min(dayEnd, measuredAt) - max(dayStart, start)
+    if overlap <= 0 { return 0 }
+    return (txBytes / uptime) * overlap
+}
+
+export func workloadRef(pod: Json) string {
+    return pod.text("namespace") + "/" + pod.text("workloadKind") + "/" + pod.text("workload")
+}
+
+export func peerClassEndpoint(scope: string) Json {
+    if scope == "internet_egress" { return Json { ref: "internet", label: "Internet" } }
+    if scope == "intra_zone" { return Json { ref: "k8s:peers/intra_zone", label: "Same-zone peers" } }
+    if scope == "cross_zone" { return Json { ref: "k8s:peers/cross_zone", label: "Peers in another zone" } }
+    if scope == "cross_region" { return Json { ref: "k8s:peers/cross_region", label: "Peers in another region" } }
+    if scope == "provider_service" { return Json { ref: "k8s:peers/provider_service", label: "Cloud provider services" } }
+    if scope == "nat_gateway" { return Json { ref: "k8s:peers/nat_gateway", label: "Through a NAT gateway" } }
+    if scope == "private_interconnect" { return Json { ref: "k8s:peers/private_interconnect", label: "VPN / interconnect" } }
+    return Json { ref: "k8s:peers/unknown", label: "Unclassified peers" }
+}
+
+func classIsActionable(scope: string) bool {
+    return scope == "internet_egress" || scope == "provider_service" || scope == "nat_gateway"
+}
+
+func sumJsonValues(obj: Json) number {
+    if obj.kind() != "object" { return 0 }
+    var total = 0
+    for k in obj.keys() {
+        v := obj.get(k)
+        if v.kind() == "number" && finite(v.asNum()) && v.asNum() > 0 {
+            total = total + v.asNum()
+        }
+    }
+    return total
+}
+
+export func buildClusterNetworkFlows(input: Json) Json {
+    day := input.text("day")
+    nodeMap := dict<Json>()
+    for n in input.rows("nodes") { nodeMap.put(n.text("name"), n) }
+
+    podsByKey := dict<Json>()
+    podsByWorkloadName := dict<Json[]>()
+    for p in input.rows("pods") {
+        podsByKey.put(p.text("namespace") + "/" + p.text("name"), p)
+        if !p.flag("hostNetwork") {
+            wk := p.text("namespace") + "/" + p.text("workload")
+            var list = podsByWorkloadName.getOr(wk, [])
+            list.push(p)
+            podsByWorkloadName.put(wk, list)
+        }
+    }
+
+    var flows: Json[] = []
+    var flowLogBytes = 0
+    var inClusterBytes = 0
+    var counterBytes = 0
+
+    podBytes := dict<number>()
+    bytesOnNode := dict<number>()
+    for counter in input.rows("counters") {
+        key := counter.text("namespace") + "/" + counter.text("name")
+        if !podsByKey.has(key) { continue }
+        pod := podsByKey.getOr(key, Json {})
+        if pod.flag("hostNetwork") { continue }
+        b := podBytesForDay(counter, pod.get("startedAt"), day)
+        if b > 0 {
+            podBytes.put(key, b)
+            nName := pod.text("node")
+            bytesOnNode.put(nName, bytesOnNode.getOr(nName, 0) + b)
+        }
+    }
+
+    hubbleList := input.rows("hubble")
+    var haveDirection = false
+    for s in hubbleList {
+        if s.text("direction") == "egress" {
+            haveDirection = true
+            break
+        }
+    }
+    weights := dict<Json>()
+    for s in hubbleList {
+        if haveDirection && s.text("direction") != "egress" { continue }
+        srcW := s.text("sourceWorkload")
+        srcNs := s.text("sourceNamespace")
+        if srcW == "" || srcNs == "" { continue }
+        src := srcNs + "/" + srcW
+        dstW := s.text("destinationWorkload")
+        dst := dstW != "" ? s.text("destinationNamespace") + "/" + dstW : ""
+        cur := weights.getOr(src, Json {})
+        prev := cur.get(dst).kind() == "number" ? cur.num(dst) : 0
+        weights.put(src, cur.set(dst, jsonValue(prev + s.num("flows"))))
+    }
+
+    nodeEgressObj := input.get("nodeEgress")
+
+    for key in podBytes.keys() {
+        bytes := podBytes.getOr(key, 0)
+        pod := podsByKey.getOr(key, Json {})
+        nodeName := pod.text("node")
+        node := nodeMap.getOr(nodeName, Json {})
+
+        var source = Json {
+            ref: workloadRef(pod),
+            label: pod.text("namespace") + "/" + pod.text("workload")
+        }
+        if node.text("zone") != "" { source = source.set("zone", jsonValue(node.text("zone"))) }
+        if node.text("region") != "" { source = source.set("region", jsonValue(node.text("region"))) }
+
+        // 1. Flow log
+        egress := nodeEgressObj.get(nodeName)
+        nodeTotal := sumJsonValues(egress)
+        if egress.kind() == "object" && nodeTotal > 0 {
+            denom := max(bytesOnNode.getOr(nodeName, 0), nodeTotal)
+            for scope in egress.keys() {
+                scopeBytes := egress.num(scope)
+                b := (scopeBytes * bytes) / denom
+                if !(b > 0) { continue }
+                flows.push(Json {
+                    date: day,
+                    direction: "egress",
+                    source,
+                    destination: peerClassEndpoint(scope),
+                    scope,
+                    attribution: classIsActionable(scope) ? "resolved" : "unattributed",
+                    bytes: b,
+                    method: "flow_log"
+                })
+                flowLogBytes = flowLogBytes + b
+            }
+            continue
+        }
+
+        // 2. In-cluster flows (Hubble)
+        mixKey := pod.text("namespace") + "/" + pod.text("workload")
+        mix := weights.getOr(mixKey, Json {})
+        mixTotal := sumJsonValues(mix)
+        if mixTotal > 0 {
+            for dst in mix.keys() {
+                weight := mix.num(dst)
+                part := (bytes * weight) / mixTotal
+                if !(part > 0) { continue }
+                if dst == "" {
+                    flows.push(Json {
+                        date: day,
+                        direction: "egress",
+                        source,
+                        destination: Json { ref: "k8s:outside-cluster", label: "Outside the cluster" },
+                        scope: "unknown",
+                        attribution: "unattributed",
+                        bytes: part,
+                        method: "in_cluster_flows"
+                    })
+                    inClusterBytes = inClusterBytes + part
+                    continue
+                }
+                peers := podsByWorkloadName.getOr(dst, [])
+                if peers.length == 0 || node.text("zone") == "" {
+                    flows.push(Json {
+                        date: day,
+                        direction: "egress",
+                        source,
+                        destination: Json { ref: "k8s:workload/" + dst, label: dst },
+                        scope: "unknown",
+                        attribution: "unattributed",
+                        bytes: part,
+                        method: "in_cluster_flows"
+                    })
+                    inClusterBytes = inClusterBytes + part
+                    continue
+                }
+                firstPeer := peers[0]
+                var destination = Json { ref: workloadRef(firstPeer), label: dst }
+                if node.text("region") != "" {
+                    destination = destination.set("region", jsonValue(node.text("region")))
+                }
+                shareMap := dict<number>()
+                for peer in peers {
+                    peerNode := nodeMap.getOr(peer.text("node"), Json {})
+                    pZone := peerNode.text("zone")
+                    var sc = "unknown"
+                    if pZone != "" {
+                        if pZone == node.text("zone") {
+                            sc = "intra_zone"
+                        } else if node.text("region") != "" && peerNode.text("region") != "" && peerNode.text("region") != node.text("region") {
+                            sc = "cross_region"
+                        } else {
+                            sc = "cross_zone"
+                        }
+                    }
+                    shareMap.put(sc, shareMap.getOr(sc, 0) + 1)
+                }
+                for sc in shareMap.keys() {
+                    cnt := shareMap.getOr(sc, 0)
+                    b := (part * cnt) / peers.length
+                    if !(b > 0) { continue }
+                    flows.push(Json {
+                        date: day,
+                        direction: "egress",
+                        source,
+                        destination,
+                        scope: sc,
+                        attribution: sc == "unknown" ? "unattributed" : "resolved",
+                        bytes: b,
+                        method: "in_cluster_flows"
+                    })
+                    inClusterBytes = inClusterBytes + b
+                }
+            }
+            continue
+        }
+
+        // 3. Counter alone
+        if bytes > 0 {
+            flows.push(Json {
+                date: day,
+                direction: "egress",
+                source,
+                destination: Json { ref: "k8s:unobserved", label: "Destination not observed" },
+                scope: "unknown",
+                attribution: "unattributed",
+                bytes,
+                method: "counter_estimate"
+            })
+            counterBytes = counterBytes + bytes
+        }
+    }
+
+    // Remainder traffic on flow-logged nodes
+    if nodeEgressObj.kind() == "object" {
+        for nodeName in nodeEgressObj.keys() {
+            egress := nodeEgressObj.get(nodeName)
+            nodeTotal := sumJsonValues(egress)
+            if nodeTotal <= 0 { continue }
+            podTotal := bytesOnNode.getOr(nodeName, 0)
+            remShare := podTotal >= nodeTotal ? 0 : 1 - podTotal / nodeTotal
+            if remShare <= 0 { continue }
+            node := nodeMap.getOr(nodeName, Json {})
+            var source = Json {
+                ref: "k8s:node/" + nodeName,
+                label: nodeName + " (node and host-network traffic)"
+            }
+            if node.text("zone") != "" { source = source.set("zone", jsonValue(node.text("zone"))) }
+            if node.text("region") != "" { source = source.set("region", jsonValue(node.text("region"))) }
+            for scope in egress.keys() {
+                b := egress.num(scope) * remShare
+                if !(b > 0) { continue }
+                flows.push(Json {
+                    date: day,
+                    direction: "egress",
+                    source,
+                    destination: peerClassEndpoint(scope),
+                    scope,
+                    attribution: "unattributed",
+                    bytes: b,
+                    method: "flow_log"
+                })
+                flowLogBytes = flowLogBytes + b
+            }
+        }
+    }
+
+    totalsByScope := dict<number>()
+    for f in flows {
+        sc := f.text("scope")
+        totalsByScope.put(sc, totalsByScope.getOr(sc, 0) + f.num("bytes"))
+    }
+    var totals: Json[] = []
+    for sc in totalsByScope.keys() {
+        totals.push(Json {
+            date: day,
+            scope: sc,
+            direction: "egress",
+            bytes: totalsByScope.getOr(sc, 0)
+        })
+    }
+
+    return Json {
+        flows,
+        totals,
+        bytesByMethod: Json {
+            flow_log: flowLogBytes,
+            in_cluster_flows: inClusterBytes,
+            counter_estimate: counterBytes
+        }
+    }
+}
+
+export func toNetPods(rawPods: Json[]) Json[] {
+    var out: Json[] = []
+    for pod in rawPods {
+        if pod.get("status").text("phase") != "Running" { continue }
+        meta := pod.get("metadata")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        name := meta.text("name")
+        labels := meta.get("labels").kind() == "object" ? meta.get("labels") : Json {}
+        owner := ownerWorkload(meta.rows("ownerReferences"), labels, name)
+        startStr := pod.get("status").text("startTime")
+        sMs := startStr != "" ? isoMillis(startStr) : -1
+        spec := pod.get("spec")
+        out.push(Json {
+            namespace: ns,
+            name,
+            node: spec.text("nodeName"),
+            workload: owner.text("workload"),
+            workloadKind: owner.text("workloadKind"),
+            hostNetwork: spec.flag("hostNetwork"),
+            startedAt: (startStr != "" && finite(sMs)) ? jsonValue(sMs) : jsonValue(null),
+            labels
+        })
+    }
+    return out
+}
+
+func mostCommon(values: string[]) string {
+    counts := dict<number>()
+    for v in values {
+        if v != "" { counts.put(v, counts.getOr(v, 0) + 1) }
+    }
+    var best = ""
+    var bestCount = 0
+    for v in counts.keys() {
+        c := counts.getOr(v, 0)
+        if c > bestCount || (c == bestCount && v < best) {
+            best = v
+            bestCount = c
+        }
+    }
+    return best
+}
+
+export func fetchKubernetesNetworkFlows(
+    parsed: Json,
+    services: HostServices,
+    ratesField: string,
+    rangeVal: Json
+) Json {
+    nowMs := now()
+    day := rangeVal.text("day")
+
+    nodeRes := k8sFetch(parsed, services, "/api/v1/nodes", Json {})
+    if !nodeRes.flag("ok") { return nodeRes }
+    podRes := k8sFetch(parsed, services, "/api/v1/pods", Json {})
+    if !podRes.flag("ok") { return podRes }
+
+    var nodes: Json[] = []
+    var nodeNames: string[] = []
+    var clouds: string[] = []
+    nodeByInstance := dict<Json>()
+
+    for rawNode in nodeRes.get("data").rows("items") {
+        nn := toNetNode(rawNode)
+        nodes.push(nn)
+        nodeNames.push(nn.text("name"))
+        ref := nn.text("instanceRef")
+        if ref != "" {
+            nodeByInstance.put(ref, nn)
+        }
+        clouds.push(nn.text("cloud"))
+    }
+    rawPods := podRes.get("data").rows("items")
+    pods := toNetPods(rawPods)
+
+    counterRead := readPodCounters(parsed, services, nodeNames, nowMs)
+    hubbleRead := readHubbleFlows(parsed, services, rawPods)
+
+    obsField := rangeVal.get("observedEgress")
+    hasObserved := obsField.kind() == "array"
+    var observedRows: Json[] = []
+    if hasObserved {
+        observedRows = obsField.list()
+    }
+
+    if rangeVal.get("signal").kind() == "object" && rangeVal.get("signal").flag("aborted") {
+        return Json {
+            ok: false,
+            error: "Host withdrew network-flow authorization while collecting " + day
+        }
+    }
+
+    var nodeEgress = Json {}
+    for row in observedRows {
+        ref := row.text("ref")
+        b := row.num("bytes")
+        if !nodeByInstance.has(ref) || !(b > 0) { continue }
+        node := nodeByInstance.getOr(ref, Json {})
+        nName := node.text("name")
+        sc := row.text("scope")
+        existing := nodeEgress.get(nName).kind() == "object" ? nodeEgress.get(nName) : Json {}
+        prev := existing.get(sc).kind() == "number" ? existing.num(sc) : 0
+        nodeEgress = nodeEgress.set(nName, existing.set(sc, jsonValue(prev + b)))
+    }
+
+    hasNodeEgress := nodeEgress.keys().length > 0
+    var vpcSrc = Json {
+        id: "vpc-flow-logs",
+        target: "cluster",
+        destinationType: "flow_log",
+        usable: hasNodeEgress
+    }
+    if !hasNodeEgress {
+        vpcReason := hasObserved ?
+            "No flow logs were collected for this cluster's nodes on the cloud account that owns them. Turn on network flow collection for that account (AWS VPC flow logs to CloudWatch Logs) and boundaries become exact rather than inferred." :
+            "This host does not share other accounts' flow logs with the cluster."
+        vpcSrc = vpcSrc.set("unusableReason", jsonValue(vpcReason))
+    }
+
+    hubbleUsable := hubbleRead.flag("workloadLabelled")
+    var hubbleSrc = Json {
+        id: "cilium-hubble",
+        target: "cluster",
+        destinationType: "in_cluster_flows",
+        usable: hubbleUsable
+    }
+    if !hubbleUsable {
+        hReason := hubbleRead.num("agents") == 0 ?
+            "No Cilium agents found, so there is no in-cluster record of which workload talks to which." :
+            (hubbleRead.num("agentsRead") == 0 ?
+                "Cilium agents are running but their Hubble metrics endpoint (port 9965) could not be read through the API server proxy." :
+                "Hubble metrics are on but carry no workload labels. Enable the flow metric with labelsContext including source_namespace, source_workload, destination_namespace and destination_workload.")
+        hubbleSrc = hubbleSrc.set("unusableReason", jsonValue(hReason))
+        hubbleSrc = hubbleSrc.set("helpUrl", jsonValue("https://docs.cilium.io/en/stable/observability/metrics/"))
+    }
+
+    kubeletUsable := counterRead.num("nodesRead") > 0
+    var kubeletReason = ""
+    var kubeletSrc = Json {
+        id: "kubelet-stats",
+        target: "cluster",
+        destinationType: "counter",
+        usable: kubeletUsable
+    }
+    if !kubeletUsable {
+        firstErr := counterRead.text("firstError")
+        errSuffix := firstErr != "" ? " (" + (len(firstErr) > 200 ? substring(firstErr, 0, 200) : firstErr) + ")" : ""
+        kubeletReason = "Per-pod network counters could not be read from the kubelet. The kubeconfig needs `get` on `nodes/proxy` to read /stats/summary." + errSuffix
+        kubeletSrc = kubeletSrc.set("unusableReason", jsonValue(kubeletReason))
+        kubeletSrc = kubeletSrc.set("helpUrl", jsonValue(helpUrl()))
+    }
+
+    if !kubeletUsable && !hasNodeEgress {
+        return Json {
+            ok: false,
+            setupError: true,
+            error: kubeletReason,
+            helpUrl: helpUrl()
+        }
+    }
+
+    built := buildClusterNetworkFlows(Json {
+        day,
+        nodes,
+        pods,
+        counters: counterRead.get("counters"),
+        hubble: hubbleRead.get("samples"),
+        nodeEgress
+    })
+
+    ratesFromPlugin := ratePluginForCloud(mostCommon(clouds))
+    rateOverrides := parseNetworkRateOverrides(ratesField)
+
+    var result = Json {
+        sources: [vpcSrc, hubbleSrc, kubeletSrc],
+        flows: built.get("flows"),
+        totals: built.get("totals")
+    }
+    if counterRead.num("nodesFailed") > 0 {
+        result = result.set("degraded", jsonValue(true))
+    }
+    if ratesFromPlugin != "" {
+        result = result.set("ratesFromPlugin", jsonValue(ratesFromPlugin))
+    }
+    if rateOverrides.present() {
+        result = result.set("rateOverrides", rateOverrides)
+    }
+    return Json { ok: true, result }
+}

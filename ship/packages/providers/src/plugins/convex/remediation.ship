@@ -1,0 +1,54 @@
+import { trim, trimEndChars } from "std/str"
+import { testPattern } from "std/regex"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func deploymentApiBase(url: string, name: string) string {
+    if testPattern("^https://[^\\s/?#]+/?$", "", url) {
+        return trimEndChars(url, "/") + "/api/v1"
+    }
+    if testPattern("^[a-z0-9-]+$", "", name) {
+        return "https://" + name + ".convex.cloud/api/v1"
+    }
+    return ""
+}
+
+func makeCurlCommand(url: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X POST " + shellQuote(url) + " -H \"Authorization: Convex $CONVEX_DEPLOY_KEY\"",
+        description,
+        destructive: false,
+        placeholders: [
+            Json {
+                name: "CONVEX_DEPLOY_KEY",
+                description: "A deploy key for this deployment, or a team access token"
+            }
+        ]
+    }
+}
+
+export func convexRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" || resource.text("resourceTypeId") != "convex-deployment" {
+        return []
+    }
+    fields := resource.get("fields")
+    url := remediationField(fields, "deploymentUrl")
+    var name = remediationField(fields, "name")
+    if name == "" {
+        name = trim(resource.text("externalId"))
+    }
+    base := deploymentApiBase(url, name)
+    if base == "" { return [] }
+    return [
+        makeCurlCommand(
+            base + "/pause_deployment",
+            "Pause the deployment; function calls fail and crons are skipped until it is unpaused, and only storage keeps billing."
+        ),
+        makeCurlCommand(
+            base + "/unpause_deployment",
+            "Unpause the deployment."
+        )
+    ]
+}

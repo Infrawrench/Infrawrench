@@ -1,0 +1,172 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { measureText } from "std/app"
+import { max, min } from "std/math"
+import { hasChoice } from "../services/form"
+import { FieldChanges } from "../changes/Parts"
+
+func Tile(value: string, name: string, hint: string) {
+    return (
+        <div class="flex flex-col">
+            <span class="text-2xl font-semibold text-on-surface">{value}</span>
+            <span class="text-xs text-on-surface-tertiary mt-0.5">{name}</span>
+            <p class="text-[11px] text-on-surface-faint mt-1 leading-[15.125px] whitespace-normal">{hint}</p>
+        </div>
+    )
+}
+
+func tileClass(active: bool) string {
+    return "flex flex-col justify-center flex-1 min-w-0 rounded-xl border px-4 py-3 text-left hover:border-border-strong " +
+        (active ? "border-accent/60 bg-accent/5" : "border-border bg-surface-raised shadow-card")
+}
+
+export func Summary(summary: string, filter: string, update: (name: string) => void) {
+    return (
+        <div class="flex items-stretch gap-3 shrink-0">
+            <button class={tileClass(filter == "managed")} ariaPressed={filter == "managed"} onClick={() => { update("managed") }}>
+                <Tile value={jsonField(summary,"managed")} name="Managed" hint="Matched a state entry and agrees with it." />
+            </button>
+            <button class={tileClass(filter == "drifted")} ariaPressed={filter == "drifted"} onClick={() => { update("drifted") }}>
+                <Tile value={jsonField(summary,"drifted")} name="Drifted" hint="Matched, but the live fields differ from state." />
+            </button>
+            <button class={tileClass(filter == "unmanaged")} ariaPressed={filter == "unmanaged"} onClick={() => { update("unmanaged") }}>
+                <Tile value={jsonField(summary,"unmanaged")} name="Unmanaged" hint="In your inventory, absent from state." />
+            </button>
+            <div class="flex flex-col flex-1 min-w-0 rounded-xl shadow-card border px-4 py-3 text-left border-border bg-surface-raised">
+                <Tile value={jsonField(summary,"stateOnly")} name="In state only" hint="Terraform thinks it exists; nothing in inventory matches." />
+            </div>
+        </div>
+    )
+}
+
+func Status(row: string, expanded: bool, toggle: () => void) {
+    status := jsonField(row,"status")
+    tone := status == "managed" ? "bg-green-500/10 text-success" : status == "drifted" ? "bg-amber-500/10 text-warning" : "bg-red-500/10 text-danger"
+    return (
+        <div class="flex flex-col items-start">
+            <span class={"mt-[1.5px] rounded-md px-2 py-0.5 text-[11px] leading-[15.714px] font-medium " + tone}>{jsonField(row,"label")}</span>
+            {jsonSubArray(row,"diff").length > 0 ? (
+                <button ariaExpanded={expanded} class="text-[11px] leading-[15.714px] text-on-surface-faint hover:text-on-surface-secondary mt-1" onClick={toggle}>{jsonField(row,"differences")}</button>
+            ) : null}
+            {expanded ? (<FieldChanges row={row} />) : null}
+        </div>
+    )
+}
+
+func heading(text: string) number {
+    return measureText(text,11,500) + text.length * 0.275
+}
+
+// The first column is the fixed checkbox gutter. Size the remaining columns
+// from the visible rows so filters and expanded drift values reflow together.
+func tableWidths(rows: string[], expanded: string) number[] {
+    var name = heading("RESOURCE")
+    var address = heading("TERRAFORM")
+    var status = heading("STATUS")
+    var owner = heading("OWNER")
+    var date = heading("FIRST SEEN")
+    for row in rows {
+        name = max(name,measureText(jsonField(row,"displayName"),14,400))
+        name = max(name,measureText(jsonField(row,"type"),11,400))
+        name = max(name,measureText(jsonField(row,"unmappableReason"),11,400))
+        address = max(address,jsonField(row,"address").length * 6.623)
+        address = max(address,measureText(jsonField(row,"match"),11,400))
+        status = max(status,measureText(jsonField(row,"label"),11,500) + 16)
+        owner = max(owner,measureText(jsonField(row,"owner"),12,400))
+        date = max(date,measureText(jsonField(row,"date"),12,400))
+        changes := jsonSubArray(row,"diff")
+        if changes.length > 0 { status = max(status,measureText(jsonField(row,"differences"),11,400)) }
+        if expanded != "" && expanded == jsonField(row,"resourceId") {
+            for change in changes {
+                text := jsonField(change,"field") + jsonField(change,"prior") + jsonField(change,"next")
+                status = max(status,text.length * 7.225 + 24 + measureText("→",12,400))
+            }
+        }
+    }
+    // Long identifiers and field values can wrap without crowding out all other columns.
+    name = min(name,320) + 24
+    address = min(address,320) + 24
+    status = min(status,360) + 24
+    owner = min(owner,240) + 24
+    date = date + 24
+    unit := 100 / (name + address + status + owner + date)
+    return [name * unit,address * unit,status * unit,owner * unit,date * unit]
+}
+
+func TableRow(row: string, widths: number[], expanded: bool, selected: bool, toggle: () => void, choose: () => void, open: (row: string) => void) {
+    name := jsonField(row,"displayName")
+    reason := jsonField(row,"unmappableReason")
+    matched := jsonField(row,"match")
+    cell := "flex flex-col min-w-0 items-start px-3 py-2"
+    return (
+        <div class="flex items-start border-t border-border hover:bg-surface-overlay/40" role="row">
+            <div class="w-8 shrink-0 px-2 py-2 flex items-center h-9" role="cell">
+                {jsonField(row,"status") == "unmanaged" ? (
+                    <input type="checkbox" ariaLabel={"Select " + name} id={"iac-select-" + jsonField(row,"resourceId")} checked={selected} onChange={choose} />
+                ) : null}
+            </div>
+            <div class="flex flex-1 min-w-0 items-start">
+                <div role="cell" class={cell} percentWidth={widths[0]}>
+                    <button class="text-sm text-on-surface hover:underline text-left whitespace-normal" onClick={() => { open(row) }}>{name}</button>
+                    <span class="text-[11px] leading-4 text-on-surface-faint">{jsonField(row,"type")}</span>
+                    {reason != "" ? (<span class="text-[11px] text-warning/80 mt-0.5 whitespace-normal">{reason}</span>) : null}
+                </div>
+                <div role="cell" class={cell} percentWidth={widths[1]}>
+                    <span class="font-mono text-[11px] leading-5 text-on-surface-tertiary break-all">{jsonField(row,"address")}</span>
+                    {matched != "" ? (<span class="text-[11px] leading-4 text-on-surface-faint">{matched}</span>) : null}
+                </div>
+                <div role="cell" class={cell} percentWidth={widths[2]}>
+                    <Status row={row} expanded={expanded} toggle={toggle} />
+                </div>
+                <div role="cell" class={cell} percentWidth={widths[3]}>
+                    <span class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"owner")}</span>
+                </div>
+                <div role="cell" class={cell} percentWidth={widths[4]}>
+                    <span class="text-xs text-on-surface-tertiary">{jsonField(row,"date")}</span>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func Table(rows: string[], chosen: string, expanded: string, toggle: (id: string) => void, pick: (id: string) => void, open: (row: string) => void) {
+    selected := jsonArrayItems(chosen)
+    widths := tableWidths(rows,expanded)
+    headers := ["RESOURCE","TERRAFORM","STATUS","OWNER","FIRST SEEN"]
+    return (
+        <div role="table" class="flex flex-col rounded-xl border border-border overflow-hidden shrink-0">
+            <div class="flex bg-surface-sunken" role="row">
+                <div class="w-8 shrink-0" />
+                <div class="flex flex-1 min-w-0">
+                    {headers.map((name,i) => (
+                        <div class="flex flex-col px-3 py-2" percentWidth={widths[i]}>
+                            <span role="columnheader" class="text-left text-[11px] leading-4 font-medium tracking-wide text-on-surface-faint">{name}</span>
+                        </div>
+                    ))}
+                </div>
+            </div>
+            {rows.length == 0 ? (<p class="px-3 py-6 text-center text-xs text-on-surface-faint">Nothing in this category.</p>) : null}
+            {rows.map((row) => (
+                <TableRow row={row} widths={widths} expanded={expanded == jsonField(row,"resourceId")}
+                    selected={hasChoice(selected,jsonField(row,"resourceId"))}
+                    toggle={() => { toggle(jsonField(row,"resourceId")) }} choose={() => { pick(jsonField(row,"resourceId")) }} open={open} />
+            ))}
+        </div>
+    )
+}
+
+export func Coverage(title: string, hint: string, rows: string[], gap: bool) {
+    return (
+        <div class="flex flex-col shrink-0">
+            <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+            <p class="text-xs text-on-surface-faint mt-0.5 max-w-[535px] whitespace-normal">{hint}</p>
+            <div class="mt-2 flex flex-col gap-1">
+                {rows.map((row) => (
+                    <div class="flex items-baseline text-xs text-on-surface-faint">
+                        <span class={"font-mono " + (gap ? "" : "text-on-surface-tertiary")}>{jsonField(row,"name")}</span>
+                        <span class="whitespace-normal">{(gap ? ": " : " ") + jsonField(row,"reason")}</span>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}

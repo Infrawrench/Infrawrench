@@ -1,0 +1,9 @@
+[package]
+name = "@infrawrench/ship-api-app"
+version = "0.1.0"
+kind = "host"
+entry = "src/main.ship"
+
+[dependencies]
+"@infrawrench/ship-api" = { path = "../../packages/api" }
+"@infrawrench/ship-plugin-base" = { path = "../../packages/plugin-base" }

@@ -1,0 +1,48 @@
+// Desktop and the encrypted session database share these tables.
+import { defaultNow, index, primaryKey } from "std/orm"
+import { schema } from "std/sqlite"
+
+export struct AgentSettings {
+    [primaryKey] id: string = "default"
+    accountId: string
+    pluginId: string
+    resourceTypeId: string
+    tool: string = "codex"
+    fieldsJson: string = "{}"
+    [defaultNow] updatedAt: string
+    surface: string = "terminal"
+    serviceAccountIdsJson: string = "[]"
+    t3Access: string = "t3-connect"
+    t3PolicyJson?: string
+}
+
+[index("agent_sessions_status_idx", "status")]
+export struct AgentSession {
+    [primaryKey] id: string
+    repo: string
+    projectName: string
+    workspaceName?: string
+    accountId: string
+    pluginId: string
+    resourceTypeId: string
+    tool: string = "codex"
+    branchName: string
+    status: string = "pending"
+    vmResourceId?: string
+    logsJson: string = "[]"
+    setupPlanJson: string = "{}"
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+    setupEnvJson: string = "{}"
+    createdResourcesJson: string = "[]"
+    surface: string = "terminal"
+    serviceAccountIdsJson: string = "[]"
+    t3Access: string = "t3-connect"
+    serviceInstallsJson: string = "[]"
+    t3PolicyJson?: string
+    t3PolicyRestartPending: bool = false
+}
+
+export func agentTables() Json[] {
+    return schema<AgentSettings, AgentSession>()
+}

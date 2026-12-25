@@ -1,0 +1,241 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { split, join, trim, toLower } from "std/str"
+import { decodePromptArgs } from "@infrawrench/ship-plugin-base"
+import {
+    civoGet,
+    civoSend,
+    intOrDefault,
+    listValue,
+    regional,
+    trailingId
+} from "./api"
+import { firewallRule } from "./create"
+
+export func deleteResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    regObj := regional(resourceId)
+    region := regObj.text("region")
+    id := regObj.text("id")
+    parts := split(id, "/")
+    a := parts.length > 0 ? parts[0] : ""
+    b := parts.length > 1 ? parts[1] : ""
+
+    if typeId == "instance" { return civoSend(cfg, http, "DELETE", "/instances/" + id, region, Json {}) }
+    if typeId == "volume" { return civoSend(cfg, http, "DELETE", "/volumes/" + id, region, Json {}) }
+    if typeId == "volume-snapshot" { return civoSend(cfg, http, "DELETE", "/snapshots/" + id, region, Json {}) }
+    if typeId == "instance-snapshot" { return civoSend(cfg, http, "DELETE", "/instances/" + a + "/snapshots/" + b, region, Json {}) }
+    if typeId == "kubernetes-cluster" { return civoSend(cfg, http, "DELETE", "/kubernetes/clusters/" + id, region, Json {}) }
+    if typeId == "node-pool" { return civoSend(cfg, http, "DELETE", "/kubernetes/clusters/" + a + "/pools/" + b, region, Json {}) }
+    if typeId == "database" { return civoSend(cfg, http, "DELETE", "/databases/" + id, region, Json {}) }
+    if typeId == "database-backup" { return civoSend(cfg, http, "DELETE", "/databases/" + a + "/backups/" + b, region, Json {}) }
+    if typeId == "load-balancer" { return civoSend(cfg, http, "DELETE", "/loadbalancers/" + id, region, Json {}) }
+    if typeId == "firewall" { return civoSend(cfg, http, "DELETE", "/firewalls/" + id, region, Json {}) }
+    if typeId == "network" { return civoSend(cfg, http, "DELETE", "/networks/" + id, region, Json {}) }
+    if typeId == "reserved-ip" { return civoSend(cfg, http, "DELETE", "/ips/" + id, region, Json {}) }
+    if typeId == "object-store" { return civoSend(cfg, http, "DELETE", "/objectstores/" + id, region, Json {}) }
+    if typeId == "object-store-credential" { return civoSend(cfg, http, "DELETE", "/objectstore/credentials/" + id, region, Json {}) }
+    if typeId == "domain" { return civoSend(cfg, http, "DELETE", "/dns/" + trailingId(resourceId), "", Json {}) }
+    if typeId == "dns-record" {
+        dParts := split(trailingId(resourceId), "/")
+        domainId := dParts.length > 0 ? dParts[0] : ""
+        recordId := dParts.length > 1 ? dParts[1] : ""
+        return civoSend(cfg, http, "DELETE", "/dns/" + domainId + "/records/" + recordId, "", Json {})
+    }
+    if typeId == "ssh-key" { return civoSend(cfg, http, "DELETE", "/sshkeys/" + trailingId(resourceId), "", Json {}) }
+    return Json { ok: false, error: "Civo plugin: \"" + typeId + "\" cannot be deleted here" }
+}
+
+export func attachResource(
+    cfg: Json,
+    http: HttpHostServices,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string
+) Json {
+    source := regional(sourceResourceId)
+    target := regional(targetResourceId)
+    if targetTypeId != "instance" {
+        return Json { ok: false, error: "Civo plugin: cannot attach to " + targetTypeId }
+    }
+    if sourceTypeId == "volume" {
+        return civoSend(cfg, http, "PUT", "/volumes/" + source.text("id") + "/attach", source.text("region"), Json {
+            instance_id: target.text("id"),
+            attach_at_boot: false
+        })
+    }
+    if sourceTypeId == "firewall" {
+        return civoSend(cfg, http, "PUT", "/instances/" + target.text("id") + "/firewall", target.text("region"), Json {
+            firewall_id: source.text("id")
+        })
+    }
+    if sourceTypeId == "reserved-ip" {
+        return civoSend(cfg, http, "POST", "/ips/" + source.text("id") + "/actions", source.text("region"), Json {
+            action: "assign",
+            assign_to_id: target.text("id"),
+            assign_to_type: "instance"
+        })
+    }
+    return Json { ok: false, error: "Civo plugin: cannot attach " + sourceTypeId + " to an instance" }
+}
+
+export func invokeAction(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, actionId: string) Json {
+    regObj := regional(resourceId)
+    region := regObj.text("region")
+    id := regObj.text("id")
+
+    if typeId == "instance" {
+        if actionId == "start" || actionId == "stop" {
+            return civoSend(cfg, http, "PUT", "/instances/" + id + "/" + actionId, region, Json {})
+        }
+        if actionId == "reboot" {
+            return civoSend(cfg, http, "POST", "/instances/" + id + "/soft_reboots", region, Json {})
+        }
+        if actionId == "hard-reboot" {
+            return civoSend(cfg, http, "POST", "/instances/" + id + "/hard_reboots", region, Json {})
+        }
+        if actionId == "enable-recovery" {
+            return civoSend(cfg, http, "PUT", "/instances/" + id + "/recovery", region, Json {})
+        }
+        if actionId == "disable-recovery" {
+            return civoSend(cfg, http, "DELETE", "/instances/" + id + "/recovery", region, Json {})
+        }
+    }
+    if typeId == "volume" && actionId == "detach" {
+        return civoSend(cfg, http, "PUT", "/volumes/" + id + "/detach", region, Json {})
+    }
+    if typeId == "reserved-ip" && actionId == "unassign" {
+        return civoSend(cfg, http, "POST", "/ips/" + id + "/actions", region, Json { action: "unassign" })
+    }
+    if typeId == "kubernetes-cluster" && actionId == "upgrade" {
+        cRes := civoGet(cfg, http, "/kubernetes/clusters/" + id, Json { region })
+        if !cRes.flag("ok") { return cRes }
+        upgradeTo := cRes.get("body").text("upgrade_available_to")
+        if upgradeTo == "" {
+            return Json { ok: false, error: "Civo offers no newer version for this cluster." }
+        }
+        return civoSend(cfg, http, "PUT", "/kubernetes/clusters/" + id, region, Json {
+            kubernetes_version: upgradeTo
+        })
+    }
+    return Json { ok: false, error: "Civo plugin: unknown action \"" + actionId + "\" for " + typeId }
+}
+
+export func executeCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    regObj := regional(resourceId)
+    region := regObj.text("region")
+    id := regObj.text("id")
+    v := decodePromptArgs(rawArgs)
+    key := typeId + ":" + command
+
+    if key == "instance:resize" {
+        return civoSend(cfg, http, "PUT", "/instances/" + id + "/resize", region, Json { size: v.text("size") })
+    }
+    if key == "instance:set-firewall" {
+        if v.text("firewallId") == "" { return Json { ok: false, error: "Pick a firewall." } }
+        return civoSend(cfg, http, "PUT", "/instances/" + id + "/firewall", region, Json { firewall_id: v.text("firewallId") })
+    }
+    if key == "instance:snapshot" {
+        var body = Json { name: v.text("name") }
+        if v.text("description") != "" { body = body.set("description", jsonValue(v.text("description"))) }
+        return civoSend(cfg, http, "POST", "/instances/" + id + "/snapshots", region, body)
+    }
+    if key == "instance-snapshot:restore" {
+        parts := split(id, "/")
+        instanceId := parts.length > 0 ? parts[0] : ""
+        snapshotId := parts.length > 1 ? parts[1] : ""
+        var body = Json { overwrite_existing: v.text("overwrite") == "true" }
+        if v.text("hostname") != "" { body = body.set("hostname", jsonValue(v.text("hostname"))) }
+        return civoSend(cfg, http, "POST", "/instances/" + instanceId + "/snapshots/" + snapshotId + "/restore", region, body)
+    }
+    if key == "volume:attach" {
+        if v.text("instanceId") == "" { return Json { ok: false, error: "Pick the instance to attach to." } }
+        return civoSend(cfg, http, "PUT", "/volumes/" + id + "/attach", region, Json {
+            instance_id: v.text("instanceId"),
+            attach_at_boot: v.text("attachAtBoot") == "true"
+        })
+    }
+    if key == "reserved-ip:assign" {
+        if v.text("instanceId") == "" { return Json { ok: false, error: "Pick the instance to assign to." } }
+        return civoSend(cfg, http, "POST", "/ips/" + id + "/actions", region, Json {
+            action: "assign",
+            assign_to_id: v.text("instanceId"),
+            assign_to_type: "instance"
+        })
+    }
+    if key == "firewall:add-rule" {
+        cidr := listValue(v.text("cidr"))
+        proto := toLower(v.text("protocol") != "" ? v.text("protocol") : "tcp")
+        ports := v.text("protocol") == "icmp" ? "all" : trim(v.text("ports"))
+        cidrs := cidr.length > 0 ? cidr : ["0.0.0.0/0"]
+        dir := v.text("direction") != "" ? v.text("direction") : "ingress"
+        act := v.text("action") != "" ? v.text("action") : "allow"
+        return civoSend(cfg, http, "POST", "/firewalls/" + id + "/rules", region, firewallRule(proto, ports, cidrs, v.text("label"), dir, act))
+    }
+    if key == "firewall:remove-rule" {
+        return civoSend(cfg, http, "DELETE", "/firewalls/" + id + "/rules/" + v.text("ruleId"), region, Json {})
+    }
+    if key == "kubernetes-cluster:recycle-node" {
+        if v.text("hostname") == "" { return Json { ok: false, error: "Pick the node to recycle." } }
+        return civoSend(cfg, http, "POST", "/kubernetes/clusters/" + id + "/recycle", region, Json { hostname: v.text("hostname") })
+    }
+    if key == "kubernetes-cluster:install-apps" {
+        apps := listValue(v.text("applications"))
+        if apps.length == 0 { return Json { ok: false, error: "Pick at least one application." } }
+        return civoSend(cfg, http, "PUT", "/kubernetes/clusters/" + id, region, Json { applications: join(apps, ",") })
+    }
+    if key == "kubernetes-cluster:set-firewall" {
+        return civoSend(cfg, http, "PUT", "/kubernetes/clusters/" + id, region, Json { firewall_id: v.text("firewallId") })
+    }
+    if key == "node-pool:delete-node" {
+        parts := split(id, "/")
+        clusterId := parts.length > 0 ? parts[0] : ""
+        poolId := parts.length > 1 ? parts[1] : ""
+        return civoSend(cfg, http, "DELETE", "/kubernetes/clusters/" + clusterId + "/pools/" + poolId + "/instances/" + v.text("nodeId"), region, Json {})
+    }
+    if key == "database:restore" {
+        if v.text("backup") == "" { return Json { ok: false, error: "Pick a backup." } }
+        restoreName := v.text("name") != "" ? v.text("name") : v.text("backup")
+        return civoSend(cfg, http, "POST", "/databases/" + id + "/restore", region, Json {
+            name: restoreName,
+            backup: v.text("backup")
+        })
+    }
+    if key == "database:set-firewall" {
+        return civoSend(cfg, http, "PUT", "/databases/" + id, region, Json { firewall_id: v.text("firewallId") })
+    }
+    if key == "load-balancer:set-backends" {
+        lbRes := civoGet(cfg, http, "/loadbalancers/" + id, Json { region })
+        if !lbRes.flag("ok") { return lbRes }
+        existing := lbRes.get("body").rows("backends")
+        hasTpl := existing.length > 0
+        tpl := hasTpl ? existing[0] : Json {}
+        tplProto := hasTpl && tpl.text("protocol") != "" ? tpl.text("protocol") : "TCP"
+        tplSp := hasTpl && tpl.get("source_port").kind() == "number" ? tpl.num("source_port") : 80
+        tplTp := hasTpl && tpl.get("target_port").kind() == "number" ? tpl.num("target_port") : 80
+        proto := v.text("protocol") != "" ? v.text("protocol") : tplProto
+        sp := intOrDefault(v.text("sourcePort"), tplSp)
+        tp := intOrDefault(v.text("targetPort"), tplTp)
+        var backends: Json[] = []
+        for ip in listValue(v.text("backends")) {
+            backends.push(Json {
+                ip,
+                protocol: proto,
+                source_port: sp,
+                target_port: tp
+            })
+        }
+        return civoSend(cfg, http, "PUT", "/loadbalancers/" + id, region, Json { backends })
+    }
+    if key == "load-balancer:set-firewall" {
+        return civoSend(cfg, http, "PUT", "/loadbalancers/" + id, region, Json { firewall_id: v.text("firewallId") })
+    }
+    return Json { ok: false, error: "Civo plugin: unknown command \"" + command + "\" for " + typeId }
+}

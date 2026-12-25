@@ -1,0 +1,327 @@
+import { jsonValue, readJson } from "std/json"
+import { split } from "std/str"
+import { finite, parseNumber } from "std/math"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+import { splitId } from "./api"
+import {
+    rtProject,
+    rtCluster,
+    rtBucket,
+    rtScope,
+    rtCollection,
+    rtCidr,
+    rtAppService
+} from "./catalog"
+
+func orgRef() Json { return tfRef("var.capella_organization_id") }
+
+func diskToTfMap(disk: Json) Json {
+    var entries = Json {}
+    if disk.kind() == "object" {
+        for k in disk.keys() {
+            tfKey := k == "autoExpansion" ? "autoexpansion" : k
+            v := disk.get(k)
+            if v.kind() == "number" {
+                entries = entries.set(tfKey, tfNum(v.asNum()))
+            } else if v.kind() == "boolean" {
+                entries = entries.set(tfKey, tfBool(v.asBool()))
+            } else if v.present() {
+                entries = entries.set(tfKey, tfStr(v.asText()))
+            }
+        }
+    }
+    return tfMap(entries)
+}
+
+export func mapCapellaTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    ext := resource.text("externalId")
+    org := orgRef()
+    orgIdVal := fieldString(fields, "organizationId")
+    orgId := orgIdVal != "" ? orgIdVal : "<organization_id>"
+
+    if typeId == rtProject() {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_project",
+                name: resource.text("displayName"),
+                attributes: Json {
+                    organization_id: org,
+                    name: tfStr(name),
+                    description: tfStr(fieldString(fields, "description"))
+                },
+                importId: "id=" + ext + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    if typeId == rtCluster() {
+        if fields.flag("freeTier") { return jsonValue(null) }
+        sp := splitId(ext, 2)
+        if !sp.flag("ok") { return jsonValue(null) }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        rawGroups := fieldString(fields, "serviceGroupsJson")
+        parsedGroups := rawGroups != "" ? readJson(rawGroups) : jsonValue([])
+        groups := parsedGroups.kind() == "array" ? parsedGroups.list() : []
+        region := fieldString(fields, "region")
+        if groups.length == 0 || region == "" { return jsonValue(null) }
+
+        var cloudMap = Json {
+            "type": tfStr(fieldString(fields, "cloud")),
+            region: tfStr(region)
+        }
+        cidr := fieldString(fields, "cidr")
+        if cidr != "" { cloudMap = cloudMap.set("cidr", tfStr(cidr)) }
+
+        var tfGroups: Json[] = []
+        for g in groups {
+            node := g.get("node")
+            comp := node.kind() == "object" ? node.get("compute") : jsonValue(null)
+            disk := node.kind() == "object" ? node.get("disk") : jsonValue(null)
+            var svcs: Json[] = []
+            for s in g.rows("services") { svcs.push(tfStr(s.asText())) }
+            tfGroups.push(tfMap(Json {
+                node: tfMap(Json {
+                    compute: tfMap(Json {
+                        cpu: tfNum(comp.kind() == "object" ? comp.num("cpu") : 0),
+                        ram: tfNum(comp.kind() == "object" ? comp.num("ram") : 0)
+                    }),
+                    disk: diskToTfMap(disk)
+                }),
+                num_of_nodes: tfNum(g.num("numOfNodes")),
+                services: tfList(svcs)
+            }))
+        }
+
+        avail := fieldString(fields, "availability") != "" ? fieldString(fields, "availability") : "multi"
+        plan := fieldString(fields, "supportPlan") != "" ? fieldString(fields, "supportPlan") : "developer pro"
+        var supMap = Json { plan: tfStr(plan) }
+        tz := fieldString(fields, "supportTimezone")
+        if tz != "" { supMap = supMap.set("timezone", tfStr(tz)) }
+
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json {
+            organization_id: org,
+            project_id: tfStr(p),
+            name: tfStr(name),
+            cloud_provider: tfMap(cloudMap),
+            service_groups: tfList(tfGroups),
+            availability: tfMap(Json { "type": tfStr(avail) }),
+            support: tfMap(supMap)
+        }
+        ver := fieldString(fields, "version")
+        if ver != "" {
+            vParts := split(ver, ".")
+            shortVer := vParts.length >= 2 ? vParts[0] + "." + vParts[1] : ver
+            attributes = attributes.set("couchbase_server", tfMap(Json { version: tfStr(shortVer) }))
+        }
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_cluster",
+                name: resource.text("displayName"),
+                attributes,
+                importId: "id=" + c + ",cluster_id=" + c + ",project_id=" + p + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    if typeId == rtBucket() {
+        sp := splitId(ext, 3)
+        if !sp.flag("ok") { return jsonValue(null) }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        b := sp.rows("parts")[2].asText()
+        bName := fieldString(fields, "name")
+        var attributes = Json {
+            organization_id: org,
+            project_id: tfStr(p),
+            cluster_id: tfStr(c),
+            name: tfStr(bName)
+        }
+        mem := fieldNumber(fields, "memoryAllocationInMb")
+        if mem.kind() == "number" { attributes = attributes.set("memory_allocation_in_mb", tfNum(mem.asNum())) }
+        reps := fieldNumber(fields, "replicas")
+        if reps.kind() == "number" { attributes = attributes.set("replicas", tfNum(reps.asNum())) }
+
+        strMappings := [
+            Json { field: "type", attr: "type" },
+            Json { field: "storageBackend", attr: "storage_backend" },
+            Json { field: "durabilityLevel", attr: "durability_level" },
+            Json { field: "evictionPolicy", attr: "eviction_policy" },
+            Json { field: "conflictResolution", attr: "bucket_conflict_resolution" }
+        ]
+        for m in strMappings {
+            v := fieldString(fields, m.text("field"))
+            if v != "" { attributes = attributes.set(m.text("attr"), tfStr(v)) }
+        }
+        ttl := fieldNumber(fields, "timeToLiveInSeconds")
+        if ttl.kind() == "number" { attributes = attributes.set("time_to_live_in_seconds", tfNum(ttl.asNum())) }
+        if fields.get("flushEnabled").kind() == "boolean" {
+            attributes = attributes.set("flush", tfBool(fields.flag("flushEnabled")))
+        }
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_bucket",
+                name: bName != "" ? bName : resource.text("displayName"),
+                attributes,
+                importId: "id=" + b + ",cluster_id=" + c + ",project_id=" + p + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    if typeId == rtScope() {
+        sp := splitId(ext, 4)
+        if !sp.flag("ok") { return jsonValue(null) }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        b := sp.rows("parts")[2].asText()
+        s := sp.rows("parts")[3].asText()
+        if s == "_default" || s == "_system" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_scope",
+                name: s,
+                attributes: Json {
+                    organization_id: org,
+                    project_id: tfStr(p),
+                    cluster_id: tfStr(c),
+                    bucket_id: tfStr(b),
+                    scope_name: tfStr(s)
+                },
+                importId: "scope_name=" + s + ",bucket_id=" + b + ",cluster_id=" + c + ",project_id=" + p + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    if typeId == rtCollection() {
+        sp := splitId(ext, 5)
+        if !sp.flag("ok") { return jsonValue(null) }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        b := sp.rows("parts")[2].asText()
+        s := sp.rows("parts")[3].asText()
+        n := sp.rows("parts")[4].asText()
+        if n == "_default" || s == "_system" { return jsonValue(null) }
+        var attributes = Json {
+            organization_id: org,
+            project_id: tfStr(p),
+            cluster_id: tfStr(c),
+            bucket_id: tfStr(b),
+            scope_name: tfStr(s),
+            collection_name: tfStr(n)
+        }
+        ttl := fieldNumber(fields, "maxTTL")
+        if ttl.kind() == "number" { attributes = attributes.set("max_ttl", tfNum(ttl.asNum())) }
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_collection",
+                name: n,
+                attributes,
+                importId: "collection_name=" + n + ",scope_name=" + s + ",bucket_id=" + b + ",cluster_id=" + c + ",project_id=" + p + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    if typeId == rtCidr() {
+        sp := splitId(ext, 3)
+        if !sp.flag("ok") { return jsonValue(null) }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        id := sp.rows("parts")[2].asText()
+        cidr := fieldString(fields, "cidr")
+        var attributes = Json {
+            organization_id: org,
+            project_id: tfStr(p),
+            cluster_id: tfStr(c),
+            cidr: tfStr(cidr)
+        }
+        comment := fieldString(fields, "comment")
+        if comment != "" { attributes = attributes.set("comment", tfStr(comment)) }
+        exp := fieldString(fields, "expiresAt")
+        if exp != "" { attributes = attributes.set("expires_at", tfStr(exp)) }
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_allowlist",
+                name: cidr,
+                attributes,
+                importId: "id=" + id + ",cluster_id=" + c + ",project_id=" + p + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    if typeId == rtAppService() {
+        sp := splitId(ext, 3)
+        if !sp.flag("ok") { return jsonValue(null) }
+        p := sp.rows("parts")[0].asText()
+        c := sp.rows("parts")[1].asText()
+        a := sp.rows("parts")[2].asText()
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json {
+            organization_id: org,
+            project_id: tfStr(p),
+            cluster_id: tfStr(c),
+            name: tfStr(name)
+        }
+        nodes := fieldNumber(fields, "nodes")
+        if nodes.kind() == "number" { attributes = attributes.set("nodes", tfNum(nodes.asNum())) }
+        compStr := fieldString(fields, "compute")
+        if compStr != "" {
+            parts := split(compStr, "/")
+            if parts.length == 2 {
+                cpu := parseNumber(parts[0])
+                ram := parseNumber(parts[1])
+                if finite(cpu) && cpu > 0 && finite(ram) && ram > 0 {
+                    attributes = attributes.set("compute", tfMap(Json { cpu: tfNum(cpu), ram: tfNum(ram) }))
+                }
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": "couchbase-capella_app_service",
+                name: resource.text("displayName"),
+                attributes,
+                importId: "id=" + a + ",cluster_id=" + c + ",project_id=" + p + ",organization_id=" + orgId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func capellaTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "couchbase-capella",
+            source: "couchbasecloud/couchbase-capella",
+            version: "~> 1.12"
+        },
+        providerConfig: Json {
+            authentication_token: tfRef("var.capella_api_key")
+        },
+        variables: [
+            Json { name: "capella_api_key", description: "Capella Management API key", sensitive: true },
+            Json { name: "capella_organization_id", description: "Capella organization id" }
+        ],
+        supportedResourceTypeIds: [
+            rtProject(),
+            rtCluster(),
+            rtBucket(),
+            rtScope(),
+            rtCollection(),
+            rtCidr(),
+            rtAppService()
+        ]
+    }
+}

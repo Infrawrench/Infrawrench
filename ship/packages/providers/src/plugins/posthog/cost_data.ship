@@ -1,0 +1,262 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, split, replace } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { posthogGet } from "./api"
+
+func spendPath() string {
+    return "/api/billing/spend/"
+}
+
+func hexDigit(ch: string) number {
+    if ch == "0" { return 0 }
+    if ch == "1" { return 1 }
+    if ch == "2" { return 2 }
+    if ch == "3" { return 3 }
+    if ch == "4" { return 4 }
+    if ch == "5" { return 5 }
+    if ch == "6" { return 6 }
+    if ch == "7" { return 7 }
+    if ch == "8" { return 8 }
+    if ch == "9" { return 9 }
+    if ch == "a" || ch == "A" { return 10 }
+    if ch == "b" || ch == "B" { return 11 }
+    if ch == "c" || ch == "C" { return 12 }
+    if ch == "d" || ch == "D" { return 13 }
+    if ch == "e" || ch == "E" { return 14 }
+    if ch == "f" || ch == "F" { return 15 }
+    return -1
+}
+
+func asciiChar(code: number) string {
+    table := " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if code >= 32 && code <= 126 {
+        return substring(table, code - 32, code - 31)
+    }
+    return ""
+}
+
+func decodeQueryParam(raw: string) string {
+    s := replace(raw, "+", " ")
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if ch == "%" && i + 2 < n {
+            hi := hexDigit(substring(s, i + 1, i + 2))
+            lo := hexDigit(substring(s, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                decoded := asciiChar(hi * 16 + lo)
+                if decoded != "" {
+                    out = out + decoded
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func cursorOf(nextVal: string) string {
+    parsed := resolveUrl(nextVal, "")
+    if parsed.kind() == "object" {
+        q := parsed.text("query")
+        if q != "" {
+            for part in split(q, "&") {
+                eq := indexOf(part, "=")
+                if eq >= 0 && substring(part, 0, eq) == "after" {
+                    return decodeQueryParam(substring(part, eq + 1, len(part)))
+                }
+            }
+        }
+    }
+    return nextVal
+}
+
+export func seriesKey(s: Json) Json {
+    label := s.text("label")
+    sepIdx := indexOf(label, "::")
+    productFromLabel := sepIdx >= 0 ? substring(label, sepIdx + 2, len(label)) : label
+    value := s.get("breakdown_value")
+    var teamId = ""
+    if value.kind() == "array" {
+        teamId = value.at(1).asText()
+    } else if s.text("breakdown_type") == "team" {
+        teamId = value.asText()
+    }
+    var fallback = "PostHog"
+    if value.kind() == "array" {
+        v0 := value.at(0).asText()
+        if v0 != "" { fallback = v0 }
+    } else if value.present() && value.asText() != "" {
+        fallback = value.asText()
+    }
+    product := productFromLabel != "" ? productFromLabel : fallback
+    if teamId != "" {
+        return Json { product, teamId }
+    }
+    return Json { product }
+}
+
+func toNumVal(v: Json) number {
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" {
+        parsed := parseNumber(v.asText())
+        if finite(parsed) { return parsed }
+    }
+    return 0
+}
+
+func spend(cfg: Json, httpService: HttpHostServices, query: Json) Json {
+    maxSpendPages := 20
+    var out: Json[] = []
+    var after = ""
+    var pageIdx = 0
+    for pageIdx < maxSpendPages {
+        var q = query.kind() == "object" ? query : Json {}
+        if after != "" {
+            q = q.set("after", jsonValue(after))
+        }
+        res := posthogGet(cfg, httpService, spendPath(), q)
+        if !res.flag("ok") {
+            status := res.num("status")
+            if status == 403 || status == 401 {
+                return Json {
+                    ok: false,
+                    items: [],
+                    error: "The personal API key cannot read billing. Add the billing:read scope to the key, and make sure its user is an admin of the organization."
+                }
+            }
+            if status == 404 && cfg.text("region") == "self-hosted" {
+                return Json {
+                    ok: false,
+                    items: [],
+                    error: "Self-hosted PostHog has no billing service, so there is no spend to read."
+                }
+            }
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "PostHog", spendPath(), "results")
+        if !checked.flag("ok") {
+            return Json { ok: false, incompleteList: true, items: [], error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            out.push(row)
+        }
+        nextStr := body.get("next").kind() == "string" ? body.text("next") : ""
+        after = nextStr != "" ? cursorOf(nextStr) : ""
+        if after == "" || !query.get("page_size").present() {
+            return Json { ok: true, items: out }
+        }
+        pageIdx = pageIdx + 1
+    }
+    truncErr := listTruncatedError("PostHog", spendPath(), out.length, maxSpendPages, 0)
+    return Json { ok: false, incompleteList: true, items: [], error: truncErr.errorMessage() }
+}
+
+export func fetchPostHogCost(cfg: Json, httpService: HttpHostServices, rangeObj: Json, projectNames: Json) Json {
+    fromDate := rangeObj.text("fromDate")
+    toDate := rangeObj.text("toDate")
+    var query = Json {
+        interval: "day",
+        breakdowns: "[\"type\",\"team\"]",
+        page_size: 1000
+    }
+    if fromDate != "" { query = query.set("start_date", jsonValue(fromDate)) }
+    if toDate != "" { query = query.set("end_date", jsonValue(toDate)) }
+
+    res := spend(cfg, httpService, query)
+    if !res.flag("ok") {
+        return Json { ok: false, rows: [], error: res.text("error") }
+    }
+
+    var merged = Json {}
+    var keyOrder: string[] = []
+    for s in res.rows("items") {
+        sk := seriesKey(s)
+        product := sk.text("product")
+        teamId := sk.text("teamId")
+        dates := s.rows("dates")
+        data := s.rows("data")
+        var i = 0
+        for i < dates.length {
+            dateStr := dates[i].asText()
+            day := len(dateStr) >= 10 ? substring(dateStr, 0, 10) : dateStr
+            amount := i < data.length ? toNumVal(data[i]) : 0
+            if day != "" && (fromDate == "" || day >= fromDate) && (toDate == "" || day <= toDate) && finite(amount) && amount != 0 {
+                key := day + "|" + product + "|" + teamId
+                prev := merged.get(key)
+                if prev.kind() == "object" {
+                    merged = merged.set(key, prev.set("amount", jsonValue(prev.num("amount") + amount)))
+                } else {
+                    var row = Json {
+                        date: day,
+                        service: product,
+                        currency: "USD",
+                        amount
+                    }
+                    if teamId != "" {
+                        pName := projectNames.text(teamId)
+                        row = row.set("resourceId", jsonValue(teamId))
+                        row = row.set("tags", Json { project: pName != "" ? pName : teamId })
+                    }
+                    merged = merged.set(key, row)
+                    keyOrder.push(key)
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    var rows: Json[] = []
+    for key in keyOrder {
+        rows.push(merged.get(key))
+    }
+    return Json { ok: true, rows }
+}
+
+export func spendSeries(cfg: Json, httpService: HttpHostServices, rangeObj: Json) Json {
+    startDate := substring(isoFromMillis(rangeObj.num("startMs")), 0, 10)
+    endDate := substring(isoFromMillis(rangeObj.num("endMs")), 0, 10)
+    res := spend(cfg, httpService, Json {
+        start_date: startDate,
+        end_date: endDate,
+        interval: "day",
+        breakdowns: "[\"type\"]"
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        sk := seriesKey(s)
+        dates := s.rows("dates")
+        data := s.rows("data")
+        var points: Json[] = []
+        var hasPositive = false
+        var i = 0
+        for i < dates.length {
+            tMs := isoMillis(dates[i].asText())
+            val := i < data.length ? toNumVal(data[i]) : 0
+            if val > 0 { hasPositive = true }
+            points.push(Json { timestamp: tMs, value: val })
+            i = i + 1
+        }
+        if hasPositive {
+            out.push(Json {
+                label: sk.text("product"),
+                unit: "USD",
+                points
+            })
+        }
+    }
+    return Json { ok: true, series: out }
+}

@@ -1,0 +1,191 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import {
+    appendQuery,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func koyebApiBase() string {
+    return "https://app.koyeb.com"
+}
+
+func pageLimit() number {
+    return 100
+}
+
+func maxPages() number {
+    return 1000
+}
+
+export func summarizeKoyebBody(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        msgVal := parsed.get("message")
+        if msgVal.kind() == "string" && msgVal.asText() != "" {
+            return msgVal.asText()
+        }
+        errField := parsed.get("error")
+        if errField.kind() == "string" && errField.asText() != "" {
+            return errField.asText()
+        }
+    }
+    return len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+}
+
+func parseErrorBody(rawError: string, prefix: string) string {
+    if len(rawError) >= len(prefix) && substring(rawError, 0, len(prefix)) == prefix {
+        return substring(rawError, len(prefix), len(rawError))
+    }
+    return rawError
+}
+
+export func koyebRequest(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Koyeb",
+        url: koyebApiBase() + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + token
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        caCert
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        prefix := "Koyeb API error " + status + " for " + path + ": "
+        rawErr := res.text("error")
+        bodyPart := parseErrorBody(rawErr, prefix)
+        summary := summarizeKoyebBody(bodyPart)
+        msg := status > 0 ?
+            "Koyeb API error " + status + " for " + method + " " + path + ": " + summary :
+            rawErr
+        return Json { ok: false, status, error: msg, isIncompleteList: false }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body") }
+}
+
+func isPagingField(fieldName: string) bool {
+    return includes(["count", "has_next", "limit", "offset", "order"], fieldName)
+}
+
+func parseCountNum(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        return parseNumber(val.asText())
+    }
+    return 0
+}
+
+func hasFiniteCount(val: Json) bool {
+    if val.kind() == "number" { return finite(val.asNum()) }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        return finite(parseNumber(val.asText()))
+    }
+    return false
+}
+
+func isEmptyReply(reply: Json) bool {
+    if reply.kind() != "object" { return false }
+    for key in reply.keys() {
+        if !isPagingField(key) { return false }
+    }
+    if reply.get("has_next").kind() == "boolean" && reply.flag("has_next") {
+        return false
+    }
+    countVal := reply.get("count")
+    if hasFiniteCount(countVal) && parseCountNum(countVal) > 0 {
+        return false
+    }
+    return true
+}
+
+// The list on one answer. Koyeb answers through a gRPC gateway, where proto3 JSON can
+// leave an empty list out, so a missing key is no rows, but only on an answer with
+// nothing else in it that would say otherwise.
+export func pageRows(reply: Json, key: string, path: string) Json {
+    listVal := reply.kind() == "object" ? reply.get(key) : jsonValue(null)
+    if listVal.kind() == "array" {
+        return Json { ok: true, rows: listVal }
+    }
+    if listVal.kind() == "null" && reply.kind() == "object" && reply.get(key).exists() {
+        return Json { ok: true, rows: [] }
+    }
+    if !listVal.exists() && isEmptyReply(reply) {
+        return Json { ok: true, rows: [] }
+    }
+    errVal := listPageError("Koyeb", path, key, listVal, reply)
+    return Json { ok: false, isIncompleteList: true, error: errVal.errorMessage() }
+}
+
+// Every page of an offset-paginated list; `key` is the array property.
+export func koyebListAll(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    path: string,
+    key: string,
+    query: Json
+) Json {
+    var out: Json[] = []
+    var page = 0
+    limitNum := maxPages()
+    for page < limitNum {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue("" + pageLimit()))
+        q = q.set("offset", jsonValue("" + out.length))
+        res := koyebRequest(token, caCert, http, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return res
+        }
+        reply := res.get("body")
+        rowsRes := pageRows(reply, key, path)
+        if !rowsRes.flag("ok") {
+            return rowsRes
+        }
+        rows := rowsRes.rows("rows")
+        for row in rows {
+            out.push(row)
+        }
+        saysMoreVal := reply.kind() == "object" ? reply.get("has_next") : jsonValue(null)
+        if rows.length == 0 {
+            if saysMoreVal.kind() == "boolean" && saysMoreVal.asBool() {
+                errVal := listPageError("Koyeb", path, key, jsonValue(rows), reply)
+                return Json { ok: false, isIncompleteList: true, error: errVal.errorMessage() }
+            }
+            return Json { ok: true, items: out }
+        }
+        countVal := reply.kind() == "object" ? reply.get("count") : jsonValue(null)
+        var hasNext = false
+        if saysMoreVal.kind() == "boolean" {
+            hasNext = saysMoreVal.asBool()
+        } else if hasFiniteCount(countVal) {
+            hasNext = out.length < parseCountNum(countVal)
+        } else {
+            hasNext = rows.length == pageLimit()
+        }
+        if !hasNext {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Koyeb", path, out.length, limitNum, 0)
+    return Json { ok: false, isIncompleteList: true, error: truncErr.errorMessage() }
+}

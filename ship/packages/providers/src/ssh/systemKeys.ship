@@ -1,0 +1,30 @@
+import { fileNames, readOwnedText, homeDir } from "std/fs"
+import { testPattern } from "std/regex"
+import { startsWith, endsWith } from "std/str"
+
+export func sshDirectory() string {
+    home := homeDir()
+    return home == "" ? "" : home + "/.ssh"
+}
+
+export func systemKey(directory: string, name: string, full: bool) string {
+    if directory == "" || name == "" || startsWith(name, ".") || endsWith(name, ".pub") { return "" }
+    if testPattern("[\\\\/\\x00-\\x1f]", "", name) { return "" }
+
+    // Listing keys only needs the PEM header.
+    contents := readOwnedText(directory + "/" + name, 65536, full ? 65536 : 128)
+    header := "^-----BEGIN (?:OPENSSH |RSA |DSA |EC )?PRIVATE KEY-----\\r?\\n"
+    if !testPattern(header, "", contents) { return "" }
+    return full ? contents : name
+}
+
+export func systemKeys(directory: string) Json[] {
+    var keys: Json[] = []
+    if directory == "" { return keys }
+    for name in fileNames(directory) {
+        if systemKey(directory, name, false) != "" {
+            keys.push(Json { id: "system:" + name, name, system: true })
+        }
+    }
+    return keys
+}

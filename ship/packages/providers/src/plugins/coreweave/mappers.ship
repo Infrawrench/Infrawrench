@@ -1,0 +1,382 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, lastIndexOf, startsWith,
+    replace, toLower, toUpper
+} from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { hoursPerMonth, listPrices, instanceSpec } from "./catalog"
+import { instanceHourRate } from "./rates"
+
+export func pluginId() string { return "coreweave" }
+export func restoreAnnotation() string { return "infrawrench.io/restore-scale" }
+
+func round2(n: number) number { return round(n * 100) / 100 }
+func round4(n: number) number { return round(n * 10000) / 10000 }
+
+func cleanFields(raw: Json) Json {
+    var clean = Json {}
+    for k in raw.keys() {
+        val := raw.get(k)
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        clean = clean.set(k, val)
+    }
+    return clean
+}
+
+func makeBase(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    clean := cleanFields(fields)
+    nowStr := isoFromMillis(now())
+    created := clean.get("createdAt").kind() == "string" ? clean.text("createdAt") : nowStr
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: nowStr
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+export func prettyStatus(raw: string) string {
+    if raw == "" { return "" }
+    var s = raw
+    if startsWith(s, "STATUS_") {
+        s = substring(s, 7, len(s))
+    }
+    s = toLower(replace(s, "_", " "))
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func formatBytesDecimal(bytesVal: number) string {
+    if !finite(bytesVal) || bytesVal <= 0 { return "0 B" }
+    units := ["B", "KB", "MB", "GB", "TB", "PB"]
+    var v = bytesVal
+    var i = 0
+    for v >= 1000 && i < units.length - 1 {
+        v = v / 1000
+        i = i + 1
+    }
+    digits := (v >= 100 || i == 0) ? 0 : 1
+    return fixed(v, digits) + " " + units[i]
+}
+
+export func prefixesToText(prefixes: Json[]) string {
+    var parts: string[] = []
+    for p in prefixes {
+        pName := p.text("name")
+        pVal := p.text("value")
+        if pName != "" && pVal != "" {
+            parts.push(pName + "=" + pVal)
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func parsePrefixes(text: string) Json {
+    var out: Json[] = []
+    entries := split(replace(text, "\n", ","), ",")
+    for entry in entries {
+        eq := lastIndexOf(entry, "=")
+        if eq < 0 {
+            t := trim(entry)
+            if t != "" {
+                return Json { ok: false, prefixes: [], error: "\"" + t + "\" is not in name=CIDR form." }
+            }
+            continue
+        }
+        pName := trim(substring(entry, 0, eq))
+        pVal := trim(substring(entry, eq + 1, len(entry)))
+        if pName == "" || pVal == "" {
+            return Json { ok: false, prefixes: [], error: "\"" + trim(entry) + "\" is not in name=CIDR form." }
+        }
+        if len(pName) > 30 {
+            return Json { ok: false, prefixes: [], error: "Prefix name \"" + pName + "\" is longer than 30 characters." }
+        }
+        if !testPattern("^[0-9a-fA-F:.]+/\\d{1,3}$", "", pVal) {
+            return Json { ok: false, prefixes: [], error: "\"" + pVal + "\" is not a CIDR range." }
+        }
+        out.push(Json { name: pName, value: pVal })
+    }
+    return Json { ok: true, prefixes: out, error: "" }
+}
+
+export func mapCluster(accountId: string, c: Json, vpcName: string, rollup: Json) Json {
+    id := c.text("id") != "" ? c.text("id") : c.text("name")
+    displayName := c.text("name") != "" ? c.text("name") : id
+    isPublic := c.flag("public")
+    net := c.get("network")
+    var lbNames: string[] = []
+    for item in net.rows("internalLbCidrNames") {
+        s := item.asText()
+        if s != "" { lbNames.push(s) }
+    }
+    var fields = Json {
+        name: c.text("name"),
+        zone: c.text("zone"),
+        version: c.text("version"),
+        public: isPublic,
+        status: c.text("status"),
+        vpcId: c.text("vpcId"),
+        vpcName,
+        apiServerEndpoint: c.text("apiServerEndpoint"),
+        publicEndpoint: isPublic ? c.text("apiServerEndpoint") : "",
+        podCidrName: net.text("podCidrName"),
+        serviceCidrName: net.text("serviceCidrName"),
+        internalLbCidrNames: join(lbNames, ", "),
+        createdAt: c.text("createdAt"),
+        updatedAt: c.text("updatedAt")
+    }
+    if c.get("isUpgradeable").kind() == "boolean" {
+        fields = fields.set("upgradeable", c.get("isUpgradeable"))
+    }
+    if rollup.present() && rollup.kind() == "object" {
+        if rollup.get("nodePoolCount").kind() == "number" {
+            fields = fields.set("nodePoolCount", rollup.get("nodePoolCount"))
+        }
+        if rollup.get("nodeCount").kind() == "number" {
+            fields = fields.set("nodeCount", rollup.get("nodeCount"))
+        }
+        if rollup.get("gpuCount").kind() == "number" {
+            fields = fields.set("gpuCount", rollup.get("gpuCount"))
+        }
+        if rollup.get("hourlyRunRate").kind() == "number" {
+            fields = fields.set("hourlyRunRate", jsonValue(round2(rollup.num("hourlyRunRate"))))
+        }
+    }
+    return makeBase(accountId, "cks-cluster", id, displayName, fields, "")
+}
+
+export func mapVpc(accountId: string, v: Json) Json {
+    id := v.text("id") != "" ? v.text("id") : v.text("name")
+    displayName := v.text("name") != "" ? v.text("name") : id
+    var hostList: string[] = []
+    hpRows := v.rows("hostPrefixes")
+    if hpRows.length > 0 {
+        for h in hpRows {
+            var pList: string[] = []
+            for p in h.rows("prefixes") {
+                pList.push(p.asText())
+            }
+            item := trim(h.text("name") + " " + join(pList, " "))
+            hostList.push(item)
+        }
+    } else if v.text("hostPrefix") != "" {
+        hostList.push(v.text("hostPrefix"))
+    }
+    fields := Json {
+        name: v.text("name"),
+        zone: v.text("zone"),
+        status: prettyStatus(v.text("status")),
+        prefixes: prefixesToText(v.rows("vpcPrefixes")),
+        hostPrefixes: join(hostList, ", "),
+        disablePublicServices: v.get("ingress").flag("disablePublicServices"),
+        disablePublicAccess: v.get("egress").flag("disablePublicAccess"),
+        createdAt: v.text("createdAt")
+    }
+    return makeBase(accountId, "vpc", id, displayName, fields, "")
+}
+
+export func readRestoreState(pool: Json) Json {
+    raw := pool.get("metadata").get("annotations").text(restoreAnnotation())
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+export func targetNodesOf(pool: Json) number {
+    spec := pool.get("spec")
+    if spec.get("targetNodes").kind() == "number" {
+        return spec.num("targetNodes")
+    }
+    if spec.get("targetRacks").kind() == "number" {
+        return spec.num("targetRacks") * 18
+    }
+    return 0
+}
+
+export func mapNodePool(accountId: string, cluster: Json, pool: Json, rates: Json) Json {
+    meta := pool.get("metadata")
+    specObj := pool.get("spec")
+    statusObj := pool.get("status")
+    pName := meta.text("name")
+    instanceType := specObj.text("instanceType")
+    spec := instanceSpec(instanceType)
+    current := statusObj.get("currentNodes").kind() == "number" ? statusObj.num("currentNodes") : 0
+    target := targetNodesOf(pool)
+    computeClass := specObj.text("computeClass") != "" ? specObj.text("computeClass") : "default"
+    plan := computeClass == "spot" ? "spot" : "on-demand"
+    priced := instanceHourRate(rates, instanceType, plan)
+
+    var readyText = ""
+    for cond in statusObj.rows("conditions") {
+        if cond.text("type") == "Ready" {
+            reason := cond.text("reason")
+            readyText = cond.text("status") + (reason != "" ? " (" + reason + ")" : "")
+            break
+        }
+    }
+    scaledToZero := target == 0 && readRestoreState(pool).present()
+
+    var pendingParts: string[] = []
+    for item in statusObj.get("pendingNodeConfiguration").rows("summary") {
+        pendingParts.push(item.asText())
+    }
+
+    var fields = Json {
+        name: pName,
+        clusterName: cluster.text("name"),
+        instanceType,
+        gpuModel: spec.present() ? spec.text("gpuModel") : "",
+        computeClass,
+        targetNodes: target,
+        autoscaling: specObj.flag("autoscaling"),
+        scaleDownStrategy: specObj.get("lifecycle").text("scaleDownStrategy"),
+        currentNodes: current,
+        state: scaledToZero ? "scaled-to-zero" : "running",
+        ready: readyText,
+        nodeProfile: statusObj.text("nodeProfile"),
+        pendingConfiguration: join(pendingParts, "; "),
+        gpuDriver: specObj.get("gpu").text("version"),
+        createdAt: meta.text("creationTimestamp")
+    }
+    if specObj.get("minNodes").kind() == "number" {
+        fields = fields.set("minNodes", specObj.get("minNodes"))
+    }
+    if specObj.get("maxNodes").kind() == "number" {
+        fields = fields.set("maxNodes", specObj.get("maxNodes"))
+    }
+    if statusObj.get("queuedNodes").kind() == "number" {
+        fields = fields.set("queuedNodes", statusObj.get("queuedNodes"))
+    }
+    if statusObj.get("inProgress").kind() == "number" {
+        fields = fields.set("inProgressNodes", statusObj.get("inProgress"))
+    }
+    if spec.present() {
+        fields = fields.set("gpuCount", jsonValue(current * spec.num("gpuCount")))
+    }
+    if priced.text("source") != "unpriced" {
+        fields = fields.set("hourlyRate", jsonValue(round4(priced.num("rate"))))
+        fields = fields.set("hourlyRunRate", jsonValue(round2(priced.num("rate") * current)))
+    }
+    clusterId := cluster.text("id")
+    return makeBase(accountId, "node-pool", clusterId + "/" + pName, pName, fields, accountId + ":cks-cluster:" + clusterId)
+}
+
+export func mapInstanceType(accountId: string, spec: Json, rates: Json, inUseNodes: number) Json {
+    specId := spec.text("id")
+    specName := spec.text("name")
+    priced := instanceHourRate(rates, specId, "on-demand")
+    isPriced := priced.text("source") != "unpriced"
+    hourly := priced.num("rate")
+    gpuCount := spec.num("gpuCount")
+    var zoneList: string[] = []
+    for z in spec.rows("zones") {
+        zoneList.push(z.asText())
+    }
+    var priceSource = "Not published (contact CoreWeave sales)"
+    if priced.text("source") == "negotiated" {
+        priceSource = "Negotiated rate"
+    } else if priced.text("source") == "list" {
+        priceSource = "Published on-demand price"
+    }
+    var fields = Json {
+        name: specName,
+        family: spec.text("family") == "gpu" ? "GPU" : "CPU",
+        gpuModel: spec.text("gpuModel"),
+        cpuModel: spec.text("cpuModel"),
+        vcpus: spec.num("vcpus"),
+        ramGb: spec.num("ramGb"),
+        storageTb: spec.num("storageTb"),
+        priceSource,
+        rackScale: spec.flag("rackScale"),
+        zones: join(zoneList, ", "),
+        inUseNodes
+    }
+    if gpuCount > 0 {
+        fields = fields.set("gpuCount", jsonValue(gpuCount))
+    }
+    if spec.num("gpuMemoryGb") > 0 {
+        fields = fields.set("gpuMemoryGb", jsonValue(spec.num("gpuMemoryGb")))
+    }
+    if isPriced {
+        fields = fields.set("hourlyUsd", jsonValue(hourly))
+        if gpuCount > 0 {
+            fields = fields.set("gpuHourlyUsd", jsonValue(round4(hourly / gpuCount)))
+        }
+        fields = fields.set("monthlyUsd", jsonValue(round2(hourly * hoursPerMonth())))
+    }
+    return makeBase(accountId, "instance-type", specId, specName + " (" + specId + ")", fields, "")
+}
+
+export func bucketSizeBytes(b: Json) number {
+    for u in b.rows("usage") {
+        if testPattern("USAGE_BYTES|BYTES", "i", u.text("measurementType")) {
+            n := parseNumber(u.text("value"))
+            return finite(n) ? n : 0
+        }
+    }
+    return 0
+}
+
+export func mapBucket(accountId: string, b: Json, rates: Json) Json {
+    bName := b.text("name")
+    bytesVal := bucketSizeBytes(b)
+    prices := listPrices()
+    perGbMonth := rates.get("objectGbMonth").kind() == "number" ? rates.num("objectGbMonth") : prices.num("objectHotGbMonth")
+    settings := b.get("settings")
+    capRaw := settings.text("configuredCapacityCapBytes")
+    capVal := capRaw != "" ? parseNumber(capRaw) : -1
+    var fields = Json {
+        name: bName,
+        zone: b.text("location"),
+        sizeBytes: bytesVal,
+        size: formatBytesDecimal(bytesVal),
+        estimatedMonthlyUsd: round2((bytesVal / 1000000000) * perGbMonth),
+        auditLogging: settings.flag("auditLoggingEnabled"),
+        archiveEnabled: settings.flag("archiveEnabled"),
+        createdAt: b.text("creationTime")
+    }
+    if settings.get("archiveAfterLastAccessDays").kind() == "number" {
+        fields = fields.set("archiveAfterDays", settings.get("archiveAfterLastAccessDays"))
+    }
+    if capRaw != "" && finite(capVal) && capVal >= 0 {
+        fields = fields.set("capacityCapGb", jsonValue(round2(capVal / 1000000000)))
+    }
+    return makeBase(accountId, "bucket", bName, bName, fields, "")
+}
+
+export func mapAccessKey(accountId: string, k: Json) Json {
+    id := k.text("accessKeyId")
+    keyName := k.get("attributes").text("name")
+    rawExp := k.text("expiry")
+    expiry := rawExp != "" && !startsWith(rawExp, "0001") && rawExp < "9000" ? rawExp : ""
+    displayName := keyName != "" ? keyName + " (" + id + ")" : id
+    fields := Json {
+        accessKeyId: id,
+        name: keyName,
+        status: prettyStatus(k.text("status")),
+        principal: k.text("principalName"),
+        expiresAt: expiry
+    }
+    return makeBase(accountId, "access-key", id, displayName, fields, "")
+}

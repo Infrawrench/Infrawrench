@@ -1,0 +1,11 @@
+
+export struct InboxState {
+    rows: string[] = []
+    busy: bool = false
+    loaded: bool = false
+    issue: string = ""
+    epoch: number = 0
+    decisionRevision: number = 0
+    assignmentRevision: number = 0
+    scope: string = ""
+}

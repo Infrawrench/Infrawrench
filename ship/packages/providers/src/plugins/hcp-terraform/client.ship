@@ -1,0 +1,2037 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, replace, substring } from "std/str"
+import { min, max, floor, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    defaultHostname,
+    normaliseHostname,
+    makeTfContext,
+    appUrl,
+    relId,
+    tfRaw,
+    tfGet,
+    tfWrite,
+    tfList,
+    tfCount,
+    jsonApiDoc,
+    cleanTerraformLog
+} from "./api"
+import { fetchInvoiceCost } from "./cost"
+import {
+    teamAccessFlags,
+    camelKey,
+    healthFromExplorer,
+    mapOrganization,
+    mapProject,
+    mapWorkspace,
+    mapRun,
+    mapVariable,
+    mapVarset,
+    mapVarsetVariable,
+    mapOutput,
+    mapAgentPool,
+    mapAgent,
+    mapAgentToken,
+    mapPolicySet,
+    mapTeam,
+    mapRunTask,
+    mapRegistryModule,
+    mapRegistryProvider,
+    outputText,
+    strVal,
+    splitFirst
+} from "./mappers"
+import { defaultMetricsWindowMs, rangeOrDefault, runMetrics } from "./metrics"
+import {
+    detailKeys,
+    formatIntWithCommas,
+    runKindField,
+    runExtraFields,
+    renderTfDetail,
+    renderTfSidebar
+} from "./render"
+
+func runLimit() number { return 50 }
+func runFallbackWorkspaces() number { return 20 }
+func maxFanoutParents() number { return 1000 }
+func hourMs() number { return 60 * 60 * 1000 }
+func maxLogLines() number { return 5000 }
+
+func isBoolTrue(raw: string) bool {
+    return raw == "true" || raw == "1"
+}
+
+func isRefusalStatus(st: number) bool {
+    return st == 403 || st == 404
+}
+
+func parseListStr(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func runAttributes(fields: Json) Json {
+    kindVal := fields.text("kind") != "" ? fields.text("kind") : "plan-and-apply"
+    var msg = trim(fields.text("message"))
+    if msg == "" { msg = "Queued from Infrawrench" }
+    targets := parseListStr(fields.text("targets"))
+    replaceAddrs := parseListStr(fields.text("replace"))
+    var attrs = Json { message: msg }
+    if kindVal == "plan-only" { attrs = attrs.set("plan-only", jsonValue(true)) }
+    if kindVal == "refresh-only" { attrs = attrs.set("refresh-only", jsonValue(true)) }
+    if kindVal == "destroy" { attrs = attrs.set("is-destroy", jsonValue(true)) }
+    if targets.length > 0 { attrs = attrs.set("target-addrs", jsonValue(targets)) }
+    if replaceAddrs.length > 0 { attrs = attrs.set("replace-addrs", jsonValue(replaceAddrs)) }
+    return attrs
+}
+
+export func tailLines(text: string, n: number) string {
+    rawLines := split(text, "\n")
+    var endIdx = rawLines.length
+    for endIdx > 0 && rawLines[endIdx - 1] == "" {
+        endIdx = endIdx - 1
+    }
+    if endIdx == 0 { return "" }
+    startIdx := max(0, endIdx - n)
+    var kept: string[] = []
+    var i = startIdx
+    for i < endIdx {
+        kept.push(rawLines[i])
+        i = i + 1
+    }
+    return join(kept, "\n") + "\n"
+}
+
+func stashOutputs(r: Json, data: Json) Json {
+    var outputs = r.get("resolvedOutputs")
+    if outputs.kind() != "object" { outputs = Json {} }
+    if data.kind() == "object" {
+        for k in data.keys() {
+            v := data.get(k)
+            if v.present() && v.kind() != "null" {
+                outputs = outputs.set(k, jsonValue(v.encode()))
+            }
+        }
+    }
+    return r.set("resolvedOutputs", outputs)
+}
+
+func parseFormArg(j: Json) Json {
+    if !j.present() || j.kind() == "null" { return Json {} }
+    if j.kind() == "object" {
+        var out = Json {}
+        for k in j.keys() { out = out.set(k, jsonValue(j.get(k).asText())) }
+        return out
+    }
+    if j.kind() == "string" {
+        parsed := readJson(j.asText())
+        if parsed.kind() == "object" {
+            var out = Json {}
+            for k in parsed.keys() { out = out.set(k, jsonValue(parsed.get(k).asText())) }
+            return out
+        }
+    }
+    return Json {}
+}
+
+func encodeSlashPath(id: string) string {
+    var parts: string[] = []
+    for seg in split(id, "/") { parts.push(encodeUrlComponent(seg)) }
+    return join(parts, "/")
+}
+
+func findDocByTypeAndId(docs: Json[], docType: string, id: string) Json {
+    for d in docs {
+        if d.text("type") == docType && (id == "" || d.text("id") == id) {
+            return d
+        }
+    }
+    return jsonValue(null)
+}
+
+func fanOutWindow(parents: Json[]) Json {
+    if parents.length <= maxFanoutParents() {
+        return Json { read: parents, later: [] }
+    }
+    ordered := sorted(parents, (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+    windows := floor(now() / hourMs())
+    start := (windows * maxFanoutParents()) % ordered.length
+    var rotated: Json[] = []
+    var i = start
+    for i < ordered.length {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    i = 0
+    for i < start {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    var readList: Json[] = []
+    var laterList: Json[] = []
+    i = 0
+    for i < rotated.length {
+        if i < maxFanoutParents() {
+            readList.push(rotated[i])
+        } else {
+            laterList.push(rotated[i])
+        }
+        i = i + 1
+    }
+    return Json { read: readList, later: laterList }
+}
+
+func varAttributes(fields: Json, isCreate: bool) Json {
+    var attrs = Json {}
+    if fields.get("key").exists() { attrs = attrs.set("key", jsonValue(trim(fields.text("key")))) }
+    if fields.get("value").exists() && (isCreate || fields.text("value") != "") {
+        attrs = attrs.set("value", jsonValue(fields.text("value")))
+    }
+    if fields.get("category").exists() && fields.text("category") != "" {
+        attrs = attrs.set("category", jsonValue(fields.text("category")))
+    }
+    if fields.get("hcl").exists() { attrs = attrs.set("hcl", jsonValue(isBoolTrue(fields.text("hcl")))) }
+    if fields.get("sensitive").exists() { attrs = attrs.set("sensitive", jsonValue(isBoolTrue(fields.text("sensitive")))) }
+    if fields.get("description").exists() { attrs = attrs.set("description", jsonValue(fields.text("description"))) }
+    if isCreate && attrs.text("key") == "" {
+        return Json { ok: false, error: "HCP Terraform plugin: \"Key\" is required" }
+    }
+    if isCreate && attrs.text("category") == "" {
+        attrs = attrs.set("category", jsonValue("terraform"))
+    }
+    return Json { ok: true, attrs }
+}
+
+func pickUpdateAttrs(fields: Json, mapping: string[][], kinds: Json) Json {
+    var attrs = Json {}
+    for pair in mapping {
+        fKey := pair[0]
+        aKey := pair[1]
+        if !fields.get(fKey).exists() { continue }
+        kindVal := kinds.text(fKey) != "" ? kinds.text(fKey) : "text"
+        if kindVal == "bool" {
+            attrs = attrs.set(aKey, jsonValue(isBoolTrue(fields.text(fKey))))
+        } else if kindVal == "nullable" {
+            t := trim(fields.text(fKey))
+            attrs = attrs.set(aKey, t != "" ? jsonValue(t) : jsonValue(null))
+        } else {
+            attrs = attrs.set(aKey, jsonValue(trim(fields.text(fKey))))
+        }
+    }
+    return attrs
+}
+
+func variableCreateFields() Json[] {
+    return [
+        Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "region" },
+        Json { key: "value", label: "Value", kind: "text", required: false, multiline: true },
+        Json {
+            key: "category",
+            label: "Category",
+            kind: "select",
+            required: true,
+            defaultValue: "terraform",
+            options: [
+                Json { id: "terraform", label: "Terraform variable", description: "A var.<key> input." },
+                Json { id: "env", label: "Environment variable", description: "Set in the run's environment, e.g. AWS_REGION." }
+            ]
+        },
+        Json {
+            key: "hcl",
+            label: "HCL",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "Plain string" },
+                Json { id: "true", label: "HCL (lists, maps, numbers)" }
+            ]
+        },
+        Json {
+            key: "sensitive",
+            label: "Sensitive",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "No" },
+                Json { id: "true", label: "Yes: write-only from now on" }
+            ]
+        },
+        Json { key: "description", label: "Description", kind: "text", required: false }
+    ]
+}
+
+func parentSelectFields(key: string, label: string, options: Json[], parentResourceId: string) Json[] {
+    if parentResourceId != "" { return [] }
+    var opts: Json[] = []
+    for o in options { opts.push(Json { id: o.text("id"), label: o.text("name") }) }
+    var field = Json { key, label, kind: "select", required: true, options: opts }
+    if options.length > 0 { field = field.set("defaultValue", jsonValue(options[0].text("id"))) }
+    return [field]
+}
+
+export func createHcpTerraformClient(credentials: Json, services: HostServices, types: Json[]) PluginClient | null {
+    return createHcpTerraformClientWithSecrets(credentials, services, types, secretsOf(services))
+}
+
+export func createHcpTerraformClientWithSecrets(
+    credentials: Json,
+    services: HostServices,
+    types: Json[],
+    secretsService: SecretHostServices
+) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" { return null }
+    org := trim(credentials.text("organization"))
+    if org == "" { return null }
+    rawHost := credentials.text("hostname") != "" ? credentials.text("hostname") : defaultHostname()
+    hostRes := normaliseHostname(rawHost)
+    if !hostRes.flag("ok") { return null }
+    hostname := hostRes.text("hostname")
+    caCert := trim(credentials.text("caCert"))
+
+    ctx := makeTfContext(token, hostname, caCert)
+    httpService := httpOf(services)
+    base := "/organizations/" + encodeUrlComponent(org)
+    dk := detailKeys()
+
+    var hasOrgCache = false
+    var orgCache = jsonValue(null)
+    var hasWsCache = false
+    var wsCache = jsonValue(null)
+    var hasProjCache = false
+    var projCache: Json[] = []
+    var hasHealthCache = false
+    var healthCache = jsonValue(null)
+    var hasPoolsCache = false
+    var poolsCache: Json[] = []
+    var hasVarsetsCache = false
+    var varsetsCache: Json[] = []
+
+    orgAppUrl := (path: string) => appUrl(ctx, org + "/" + path)
+
+    loadOrganization := () => {
+        if hasOrgCache { return Json { ok: true, data: orgCache } }
+        res := tfGet(ctx, httpService, base, Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json {
+                    ok: false,
+                    status: 404,
+                    error: "HCP Terraform plugin: organization \"" + org + "\" was not found on " + hostname + ", or the token cannot see it. Pick the organization again under Edit credentials."
+                }
+            }
+            return res
+        }
+        hasOrgCache = true
+        orgCache = res.get("data")
+        return Json { ok: true, data: orgCache }
+    }
+
+    loadWorkspaces := () => {
+        if hasWsCache { return Json { ok: true, page: wsCache } }
+        res := tfList(ctx, httpService, base + "/workspaces", Json { include: "current_run,project" }, 0, false)
+        if !res.flag("ok") { return res }
+        hasWsCache = true
+        wsCache = res
+        return Json { ok: true, page: wsCache }
+    }
+
+    loadProjects := () => {
+        if hasProjCache { return Json { ok: true, data: projCache } }
+        res := tfList(ctx, httpService, base + "/projects", Json {}, 0, false)
+        if !res.flag("ok") { return res }
+        hasProjCache = true
+        projCache = res.rows("data")
+        return Json { ok: true, data: projCache }
+    }
+
+    loadHealth := () => {
+        if hasHealthCache { return Json { ok: true, health: healthCache } }
+        res := tfList(ctx, httpService, base + "/explorer", Json { "type": "workspaces" }, 0, false)
+        if !res.flag("ok") {
+            if res.flag("incompleteList") { return res }
+            hasHealthCache = true
+            healthCache = jsonValue(null)
+            return Json { ok: true, health: null }
+        }
+        var hMap = Json {}
+        for row in res.rows("data") {
+            attrs := row.get("attributes")
+            eid := strVal(attrs.get("external-id"))
+            id := eid != "" ? eid : row.text("id")
+            hMap = hMap.set(id, healthFromExplorer(attrs))
+        }
+        hasHealthCache = true
+        healthCache = hMap
+        return Json { ok: true, health: hMap }
+    }
+
+    loadPools := () => {
+        if hasPoolsCache { return Json { ok: true, data: poolsCache } }
+        res := tfList(ctx, httpService, base + "/agent-pools", Json {}, 0, false)
+        if !res.flag("ok") { return res }
+        hasPoolsCache = true
+        poolsCache = res.rows("data")
+        return Json { ok: true, data: poolsCache }
+    }
+
+    loadPoolsSafe := () => {
+        res := loadPools()
+        if !res.flag("ok") {
+            if isRefusalStatus(res.num("status")) { return Json { ok: true, data: [] } }
+            return res
+        }
+        return res
+    }
+
+    loadVarsets := () => {
+        if hasVarsetsCache { return Json { ok: true, data: varsetsCache } }
+        res := tfList(ctx, httpService, base + "/varsets", Json {}, 0, false)
+        if !res.flag("ok") { return res }
+        hasVarsetsCache = true
+        varsetsCache = res.rows("data")
+        return Json { ok: true, data: varsetsCache }
+    }
+
+    keepRowsIfRefused := (res: Json) => {
+        if !isRefusalStatus(res.num("status")) { return res }
+        reported := reportUnreadListPart(Json { idPrefixes: [""] })
+        if !reported && res.num("status") == 403 { return res }
+        return Json { ok: true, data: [] }
+    }
+
+    workspaceOptions := () => {
+        var opts: Json[] = []
+        wsRes := loadWorkspaces()
+        if !wsRes.flag("ok") { return opts }
+        for w in wsRes.get("page").rows("data") {
+            opts.push(Json { id: w.text("id"), name: strVal(w.get("attributes").get("name")) })
+        }
+        var ordered: Json[] = sorted(opts, (a: Json, b: Json) => compareText(a.text("name"), b.text("name")))
+        return ordered
+    }
+
+    projectOptions := () => {
+        var opts: Json[] = []
+        pRes := loadProjects()
+        if !pRes.flag("ok") { return opts }
+        for p in pRes.rows("data") {
+            opts.push(Json { id: p.text("id"), name: strVal(p.get("attributes").get("name")) })
+        }
+        var ordered: Json[] = sorted(opts, (a: Json, b: Json) => compareText(a.text("name"), b.text("name")))
+        return ordered
+    }
+
+    oauthTokenOptions := () => {
+        var out: Json[] = []
+        res := tfList(ctx, httpService, base + "/oauth-clients", Json {}, 0, false)
+        if !res.flag("ok") { return out }
+        for c in res.rows("data") {
+            attrs := c.get("attributes")
+            var lbl = strVal(attrs.get("name"))
+            if lbl == "" { lbl = strVal(attrs.get("service-provider-display-name")) }
+            if lbl == "" { lbl = strVal(attrs.get("service-provider")) }
+            tokens := c.get("relationships").get("oauth-tokens").get("data")
+            if tokens.kind() == "array" {
+                for t in tokens.list() {
+                    tid := t.text("id")
+                    if tid != "" { out.push(Json { id: tid, name: lbl + " (" + tid + ")" }) }
+                }
+            }
+        }
+        return out
+    }
+
+    loadForParent := (accountId: string, childTypeId: string, parent: Json) => {
+        pid := parent.text("id")
+        pName := strVal(parent.get("attributes").get("name"))
+        if childTypeId == "variable" {
+            vRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(pid) + "/vars", Json {}, 0, false)
+            if !vRes.flag("ok") { return vRes }
+            var items: Json[] = []
+            for v in vRes.rows("data") { items.push(mapVariable(accountId, pid, pName, v)) }
+            return Json { ok: true, items }
+        }
+        if childTypeId == "state-output" {
+            oRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(pid) + "/current-state-version-outputs", Json {}, 0, false)
+            if !oRes.flag("ok") { return oRes }
+            var items: Json[] = []
+            for o in oRes.rows("data") { items.push(mapOutput(accountId, pid, pName, o)) }
+            return Json { ok: true, items }
+        }
+        if childTypeId == "varset-variable" {
+            vRes := tfList(ctx, httpService, "/varsets/" + encodeUrlComponent(pid) + "/relationships/vars", Json {}, 0, false)
+            if !vRes.flag("ok") { return vRes }
+            var items: Json[] = []
+            for v in vRes.rows("data") { items.push(mapVarsetVariable(accountId, pid, pName, v)) }
+            return Json { ok: true, items }
+        }
+        if childTypeId == "agent" {
+            aRes := tfList(ctx, httpService, "/agent-pools/" + encodeUrlComponent(pid) + "/agents", Json {}, 0, false)
+            if !aRes.flag("ok") { return aRes }
+            var items: Json[] = []
+            for a in aRes.rows("data") { items.push(mapAgent(accountId, pid, pName, a)) }
+            return Json { ok: true, items }
+        }
+        if childTypeId == "agent-token" {
+            tRes := tfList(ctx, httpService, "/agent-pools/" + encodeUrlComponent(pid) + "/authentication-tokens", Json {}, 0, false)
+            if !tRes.flag("ok") { return tRes }
+            var items: Json[] = []
+            for t in tRes.rows("data") { items.push(mapAgentToken(accountId, pid, pName, t)) }
+            return Json { ok: true, items }
+        }
+        return Json { ok: false, status: 0, error: "HCP Terraform plugin: unknown child type \"" + childTypeId + "\"" }
+    }
+
+    perParent := (accountId: string, parentTypeId: string, parents: Json[], accept503: bool, childTypeId: string) => {
+        win := fanOutWindow(parents)
+        readList := win.rows("read")
+        laterList := win.rows("later")
+        var tracked = true
+        if laterList.length > 0 {
+            var laterIds: string[] = []
+            for p in laterList { laterIds.push(accountId + ":" + parentTypeId + ":" + p.text("id")) }
+            tracked = reportUnreadListPart(Json { parentResourceIds: laterIds })
+        }
+        targets := tracked ? readList : parents
+        var unreadIds: string[] = []
+        var firstErr = ""
+        var out: Json[] = []
+
+        for parent in targets {
+            partRes := loadForParent(accountId, childTypeId, parent)
+            if !partRes.flag("ok") {
+                st := partRes.num("status")
+                unread := isRefusalStatus(st) || (accept503 && st == 503)
+                if !unread { return partRes }
+                unreadIds.push(accountId + ":" + parentTypeId + ":" + parent.text("id"))
+                if firstErr == "" { firstErr = partRes.text("error") }
+                continue
+            }
+            for item in partRes.rows("items") { out.push(item) }
+        }
+        if unreadIds.length > 0 && !reportUnreadListPart(Json { parentResourceIds: unreadIds }) {
+            return Json { ok: false, error: firstErr }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    workspaceDoc := (accountId: string, w: Json, included: Json[], healthMap: Json) => {
+        runId := relId(w, "current-run")
+        runDoc := runId != "" ? findDocByTypeAndId(included, "runs", runId) : jsonValue(null)
+        projId := relId(w, "project")
+        projDoc := projId != "" ? findDocByTypeAndId(included, "projects", projId) : jsonValue(null)
+        var extra = Json {}
+        if projDoc.kind() == "object" {
+            extra = extra.set("projectName", jsonValue(strVal(projDoc.get("attributes").get("name"))))
+        }
+        if runDoc.kind() == "object" {
+            extra = extra.set("runStatus", jsonValue(strVal(runDoc.get("attributes").get("status"))))
+        }
+        if healthMap.kind() == "object" && healthMap.get(w.text("id")).kind() == "object" {
+            extra = extra.set("health", healthMap.get(w.text("id")))
+        }
+        return mapWorkspace(accountId, org, w, orgAppUrl("workspaces/" + strVal(w.get("attributes").get("name"))), extra)
+    }
+
+    runDoc := (accountId: string, r: Json, wsNames: Json, planMap: Json) => {
+        wsId := relId(r, "workspace")
+        wsName := wsId != "" ? wsNames.text(wsId) : ""
+        wsObj := wsId != "" ? Json { id: wsId, name: wsName != "" ? wsName : wsId } : jsonValue(null)
+        planId := relId(r, "plan")
+        planObj := planId != "" && planMap.kind() == "object" ? planMap.get(planId) : jsonValue(null)
+        return mapRun(accountId, r, wsObj, planObj, orgAppUrl("workspaces/" + wsName + "/runs/" + r.text("id")))
+    }
+
+    organizationResource := (accountId: string) => {
+        orgRes := loadOrganization()
+        if !orgRes.flag("ok") { return orgRes }
+        orgDoc := orgRes.get("data")
+
+        wsRes := loadWorkspaces()
+        if !wsRes.flag("ok") && wsRes.flag("incompleteList") { return wsRes }
+        pRes := loadProjects()
+        if !pRes.flag("ok") && pRes.flag("incompleteList") { return pRes }
+        hRes := loadHealth()
+        if !hRes.flag("ok") && hRes.flag("incompleteList") { return hRes }
+
+        entRes := tfGet(ctx, httpService, base + "/entitlement-set", Json {})
+        memRes := tfCount(ctx, httpService, base + "/organization-memberships", Json {})
+        nextRes := tfGet(ctx, httpService, base + "/invoices/next", Json {})
+        activeRes := tfCount(ctx, httpService, base + "/runs", Json { "filter[status_group]": "non_final" })
+
+        var extra = Json {}
+        if wsRes.flag("ok") {
+            pg := wsRes.get("page")
+            wsCount := pg.get("total").kind() == "number" ? pg.num("total") : pg.rows("data").length
+            extra = extra.set("workspaceCount", jsonValue(wsCount))
+        }
+        if pRes.flag("ok") {
+            extra = extra.set("projectCount", jsonValue(pRes.rows("data").length))
+        }
+        healthMap := hRes.flag("ok") ? hRes.get("health") : jsonValue(null)
+        if healthMap.kind() == "object" {
+            var rumSum = 0
+            var driftedCount = 0
+            var failingCount = 0
+            for hk in healthMap.keys() {
+                h := healthMap.get(hk)
+                if h.get("rumCount").kind() == "number" { rumSum = rumSum + h.num("rumCount") }
+                if h.get("drifted").kind() == "boolean" && h.flag("drifted") { driftedCount = driftedCount + 1 }
+                cf := (h.get("checksFailed").kind() == "number" ? h.num("checksFailed") : 0) +
+                    (h.get("checksErrored").kind() == "number" ? h.num("checksErrored") : 0)
+                if cf > 0 { failingCount = failingCount + 1 }
+            }
+            extra = extra.set("rumCount", jsonValue(rumSum))
+            extra = extra.set("driftedWorkspaces", jsonValue(driftedCount))
+            extra = extra.set("checksFailing", jsonValue(failingCount))
+        }
+        if memRes.flag("ok") && memRes.flag("hasCount") {
+            extra = extra.set("userCount", jsonValue(memRes.num("count")))
+        }
+        var entAttrs = jsonValue(null)
+        if entRes.flag("ok") && entRes.get("data").kind() == "object" {
+            entAttrs = entRes.get("data").get("attributes")
+            if entAttrs.get("user-limit").kind() == "number" {
+                extra = extra.set("userLimit", entAttrs.get("user-limit"))
+            }
+        }
+        var nextStashed = jsonValue(null)
+        if nextRes.flag("ok") && nextRes.get("data").kind() == "object" {
+            na := nextRes.get("data").get("attributes")
+            if na.get("total").kind() == "number" {
+                extra = extra.set("nextInvoiceTotal", jsonValue(na.num("total") / 100))
+                nextStashed = Json { total: na.num("total"), createdAt: na.text("created-at") }
+            }
+        }
+        if activeRes.flag("ok") && activeRes.flag("hasCount") {
+            extra = extra.set("runningRuns", jsonValue(activeRes.num("count")))
+        }
+
+        mapped := mapOrganization(accountId, orgDoc, appUrl(ctx, org + "/workspaces"), extra)
+        var stashed = Json {}
+        if entAttrs.kind() == "object" { stashed = stashed.set(dk.text("entitlements"), entAttrs) }
+        if nextStashed.kind() == "object" { stashed = stashed.set(dk.text("nextInvoice"), nextStashed) }
+        return Json { ok: true, item: stashOutputs(mapped, stashed) }
+    }
+
+    recentRuns := (accountId: string) => {
+        wsRes := loadWorkspaces()
+        if !wsRes.flag("ok") { return wsRes }
+        wsRows := wsRes.get("page").rows("data")
+        var names = Json {}
+        for w in wsRows { names = names.set(w.text("id"), jsonValue(strVal(w.get("attributes").get("name")))) }
+
+        runsRes := tfList(ctx, httpService, base + "/runs", Json { include: "plan", "page[size]": runLimit() }, 1, true)
+        if runsRes.flag("ok") {
+            var planMap = Json {}
+            for d in runsRes.rows("included") {
+                if d.text("type") == "plans" { planMap = planMap.set(d.text("id"), d) }
+            }
+            var items: Json[] = []
+            for r in runsRes.rows("data") { items.push(runDoc(accountId, r, names, planMap)) }
+            return Json { ok: true, items }
+        }
+        if runsRes.num("status") != 404 { return runsRes }
+
+        orderedWs := sorted(wsRows, (a: Json, b: Json) => compareText(
+            strVal(b.get("attributes").get("latest-change-at")),
+            strVal(a.get("attributes").get("latest-change-at"))
+        ))
+        var out: Json[] = []
+        var wi = 0
+        for wi < orderedWs.length && wi < runFallbackWorkspaces() {
+            w := orderedWs[wi]
+            wrRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(w.text("id")) + "/runs", Json { include: "plan", "page[size]": 5 }, 1, true)
+            if !wrRes.flag("ok") {
+                if !isRefusalStatus(wrRes.num("status")) { return wrRes }
+            } else {
+                var planMap = Json {}
+                for d in wrRes.rows("included") {
+                    if d.text("type") == "plans" { planMap = planMap.set(d.text("id"), d) }
+                }
+                for r in wrRes.rows("data") { out.push(runDoc(accountId, r, names, planMap)) }
+            }
+            wi = wi + 1
+        }
+        sortedOut := sorted(out, (a: Json, b: Json) => compareText(
+            b.get("fields").text("createdAt"),
+            a.get("fields").text("createdAt")
+        ))
+        var capped: Json[] = []
+        var ci = 0
+        for ci < sortedOut.length && ci < runLimit() {
+            capped.push(sortedOut[ci])
+            ci = ci + 1
+        }
+        return Json { ok: true, items: capped }
+    }
+
+    orgList := (path: string, mapper: (d: Json) => Json) => {
+        res := tfList(ctx, httpService, path, Json {}, 0, false)
+        if !res.flag("ok") {
+            kept := keepRowsIfRefused(res)
+            if !kept.flag("ok") { return kept }
+            return Json { ok: true, items: [] }
+        }
+        var items: Json[] = []
+        for d in res.rows("data") { items.push(mapper(d)) }
+        return Json { ok: true, items }
+    }
+
+    workspaceDetail := (accountId: string, id: string) => {
+        res := tfGet(ctx, httpService, "/workspaces/" + encodeUrlComponent(id), Json { include: "current_run,project" })
+        if !res.flag("ok") { return res }
+        w := res.get("data")
+        wName := strVal(w.get("attributes").get("name"))
+
+        hRes := loadHealth()
+        healthMap := hRes.flag("ok") ? hRes.get("health") : jsonValue(null)
+        runsRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(id) + "/runs", Json { include: "plan", "page[size]": 15 }, 1, true)
+        versRes := tfList(ctx, httpService, "/state-versions", Json {
+            "filter[workspace][name]": wName,
+            "filter[organization][name]": org,
+            "page[size]": 10
+        }, 1, true)
+        poolsRes := loadPoolsSafe()
+        pools := poolsRes.flag("ok") ? poolsRes.rows("data") : []
+        projects := projectOptions()
+
+        assessId := relId(w, "current-assessment-result")
+        var assessment = jsonValue(null)
+        if assessId != "" {
+            aRes := tfGet(ctx, httpService, "/assessment-results/" + encodeUrlComponent(assessId), Json {})
+            if aRes.flag("ok") && aRes.get("data").kind() == "object" {
+                aa := aRes.get("data").get("attributes")
+                var aObj = Json {
+                    drifted: aa.get("drifted"),
+                    succeeded: aa.get("succeeded"),
+                    createdAt: aa.get("created-at")
+                }
+                if aa.text("error-msg") != "" { aObj = aObj.set("error", jsonValue(aa.text("error-msg"))) }
+                assessment = aObj
+            }
+        }
+
+        var runRows: Json[] = []
+        if runsRes.flag("ok") {
+            var plans = Json {}
+            for d in runsRes.rows("included") {
+                if d.text("type") == "plans" { plans = plans.set(d.text("id"), d.get("attributes")) }
+            }
+            for r in runsRes.rows("data") {
+                ra := r.get("attributes")
+                pid := relId(r, "plan")
+                var row = Json {
+                    id: r.text("id"),
+                    status: strVal(ra.get("status")),
+                    message: strVal(ra.get("message")),
+                    createdAt: strVal(ra.get("created-at")),
+                    source: strVal(ra.get("source"))
+                }
+                if pid != "" && plans.get(pid).kind() == "object" {
+                    pa := plans.get(pid)
+                    row = row.set("add", jsonValue(pa.get("resource-additions").kind() == "number" ? pa.num("resource-additions") : 0))
+                    row = row.set("change", jsonValue(pa.get("resource-changes").kind() == "number" ? pa.num("resource-changes") : 0))
+                    row = row.set("destroy", jsonValue(pa.get("resource-destructions").kind() == "number" ? pa.num("resource-destructions") : 0))
+                }
+                runRows.push(row)
+            }
+        }
+
+        var versionRows: Json[] = []
+        if versRes.flag("ok") {
+            for v in versRes.rows("data") {
+                va := v.get("attributes")
+                var row = Json { id: v.text("id"), createdAt: strVal(va.get("created-at")) }
+                if va.get("serial").kind() == "number" { row = row.set("serial", va.get("serial")) }
+                if va.get("resources").kind() == "array" { row = row.set("resources", jsonValue(va.rows("resources").length)) }
+                if va.text("terraform-version") != "" { row = row.set("terraformVersion", jsonValue(va.text("terraform-version"))) }
+                if va.text("vcs-commit-sha") != "" { row = row.set("vcsCommit", jsonValue(va.text("vcs-commit-sha"))) }
+                versionRows.push(row)
+            }
+        }
+
+        var poolOpts: Json[] = []
+        for p in pools {
+            poolOpts.push(Json { id: p.text("id"), name: strVal(p.get("attributes").get("name")) })
+        }
+
+        mapped := workspaceDoc(accountId, w, res.rows("included"), healthMap)
+        var stashed = Json {}
+        stashed = stashed.set(dk.text("runs"), jsonValue(runRows))
+        stashed = stashed.set(dk.text("stateVersions"), jsonValue(versionRows))
+        if assessment.kind() == "object" { stashed = stashed.set(dk.text("assessment"), assessment) }
+        stashed = stashed.set(dk.text("agentPools"), jsonValue(poolOpts))
+        stashed = stashed.set(dk.text("projects"), jsonValue(projects))
+        return Json { ok: true, item: stashOutputs(mapped, stashed) }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "organization" { return organizationResource(accountId) }
+        if typeId == "project" {
+            pRes := tfGet(ctx, httpService, "/projects/" + encodeUrlComponent(id), Json {})
+            if !pRes.flag("ok") { return pRes }
+            p := pRes.get("data")
+            cRes := tfCount(ctx, httpService, base + "/workspaces", Json { "filter[project][id]": id })
+            cnt := cRes.flag("ok") && cRes.flag("hasCount") ? jsonValue(cRes.num("count")) : jsonValue(null)
+            return Json { ok: true, item: mapProject(accountId, org, p, orgAppUrl("projects/" + p.text("id")), cnt) }
+        }
+        if typeId == "workspace" { return workspaceDetail(accountId, id) }
+        if typeId == "run" {
+            res := tfGet(ctx, httpService, "/runs/" + encodeUrlComponent(id), Json { include: "plan,workspace" })
+            if !res.flag("ok") { return res }
+            inc := res.rows("included")
+            ws := findDocByTypeAndId(inc, "workspaces", "")
+            plan := findDocByTypeAndId(inc, "plans", "")
+            wsName := ws.kind() == "object" ? strVal(ws.get("attributes").get("name")) : ""
+            wsId := relId(res.get("data"), "workspace")
+            wsObj := wsId != "" ? Json { id: wsId, name: wsName != "" ? wsName : wsId } : jsonValue(null)
+            return Json { ok: true, item: mapRun(accountId, res.get("data"), wsObj, plan, orgAppUrl("workspaces/" + wsName + "/runs/" + res.get("data").text("id"))) }
+        }
+        if typeId == "variable" {
+            parts := splitFirst(id)
+            wsId := parts[0]
+            varId := parts[1]
+            vRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(wsId) + "/vars", Json {}, 0, false)
+            if !vRes.flag("ok") { return vRes }
+            wRes := tfGet(ctx, httpService, "/workspaces/" + encodeUrlComponent(wsId), Json {})
+            if !wRes.flag("ok") { return wRes }
+            for v in vRes.rows("data") {
+                if v.text("id") == varId {
+                    return Json { ok: true, item: mapVariable(accountId, wsId, strVal(wRes.get("data").get("attributes").get("name")), v) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "HCP Terraform plugin: variable " + varId + " not found" }
+        }
+        if typeId == "state-output" {
+            parts := splitFirst(id)
+            wsId := parts[0]
+            oName := parts[1]
+            oRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(wsId) + "/current-state-version-outputs", Json {}, 0, false)
+            if !oRes.flag("ok") { return oRes }
+            wRes := tfGet(ctx, httpService, "/workspaces/" + encodeUrlComponent(wsId), Json {})
+            if !wRes.flag("ok") { return wRes }
+            for o in oRes.rows("data") {
+                if strVal(o.get("attributes").get("name")) == oName {
+                    return Json { ok: true, item: mapOutput(accountId, wsId, strVal(wRes.get("data").get("attributes").get("name")), o) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "HCP Terraform plugin: output \"" + oName + "\" is not in the current state" }
+        }
+        if typeId == "variable-set" {
+            vRes := tfGet(ctx, httpService, "/varsets/" + encodeUrlComponent(id), Json {})
+            if !vRes.flag("ok") { return vRes }
+            var stashed = Json {}
+            stashed = stashed.set(dk.text("workspaces"), jsonValue(workspaceOptions()))
+            stashed = stashed.set(dk.text("projects"), jsonValue(projectOptions()))
+            return Json { ok: true, item: stashOutputs(mapVarset(accountId, org, vRes.get("data")), stashed) }
+        }
+        if typeId == "varset-variable" {
+            parts := splitFirst(id)
+            vsId := parts[0]
+            varId := parts[1]
+            vsRes := tfGet(ctx, httpService, "/varsets/" + encodeUrlComponent(vsId), Json {})
+            if !vsRes.flag("ok") { return vsRes }
+            vRes := tfList(ctx, httpService, "/varsets/" + encodeUrlComponent(vsId) + "/relationships/vars", Json {}, 0, false)
+            if !vRes.flag("ok") { return vRes }
+            for v in vRes.rows("data") {
+                if v.text("id") == varId {
+                    return Json { ok: true, item: mapVarsetVariable(accountId, vsId, strVal(vsRes.get("data").get("attributes").get("name")), v) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "HCP Terraform plugin: variable " + varId + " not found" }
+        }
+        if typeId == "agent-pool" {
+            pRes := tfGet(ctx, httpService, "/agent-pools/" + encodeUrlComponent(id), Json {})
+            if !pRes.flag("ok") { return pRes }
+            return Json { ok: true, item: mapAgentPool(accountId, org, pRes.get("data")) }
+        }
+        if typeId == "agent" {
+            parts := splitFirst(id)
+            poolId := parts[0]
+            agentId := parts[1]
+            aRes := tfGet(ctx, httpService, "/agents/" + encodeUrlComponent(agentId), Json {})
+            if !aRes.flag("ok") { return aRes }
+            pRes := tfGet(ctx, httpService, "/agent-pools/" + encodeUrlComponent(poolId), Json {})
+            pName := pRes.flag("ok") ? strVal(pRes.get("data").get("attributes").get("name")) : ""
+            return Json { ok: true, item: mapAgent(accountId, poolId, pName, aRes.get("data")) }
+        }
+        if typeId == "agent-token" {
+            parts := splitFirst(id)
+            poolId := parts[0]
+            tokenId := parts[1]
+            tRes := tfGet(ctx, httpService, "/authentication-tokens/" + encodeUrlComponent(tokenId), Json {})
+            if !tRes.flag("ok") { return tRes }
+            pRes := tfGet(ctx, httpService, "/agent-pools/" + encodeUrlComponent(poolId), Json {})
+            pName := pRes.flag("ok") ? strVal(pRes.get("data").get("attributes").get("name")) : ""
+            return Json { ok: true, item: mapAgentToken(accountId, poolId, pName, tRes.get("data")) }
+        }
+        if typeId == "policy-set" {
+            pRes := tfGet(ctx, httpService, "/policy-sets/" + encodeUrlComponent(id), Json {})
+            if !pRes.flag("ok") { return pRes }
+            var stashed = Json {}
+            stashed = stashed.set(dk.text("workspaces"), jsonValue(workspaceOptions()))
+            stashed = stashed.set(dk.text("projects"), jsonValue(projectOptions()))
+            return Json { ok: true, item: stashOutputs(mapPolicySet(accountId, org, pRes.get("data")), stashed) }
+        }
+        if typeId == "team" {
+            tRes := tfGet(ctx, httpService, "/teams/" + encodeUrlComponent(id), Json {})
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, item: mapTeam(accountId, org, tRes.get("data")) }
+        }
+        if typeId == "run-task" {
+            tRes := tfGet(ctx, httpService, "/tasks/" + encodeUrlComponent(id), Json {})
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, item: mapRunTask(accountId, org, tRes.get("data")) }
+        }
+        if typeId == "registry-module" {
+            mRes := tfGet(ctx, httpService, base + "/registry-modules/" + encodeSlashPath(id), Json {})
+            if !mRes.flag("ok") { return mRes }
+            return Json { ok: true, item: mapRegistryModule(accountId, org, mRes.get("data")) }
+        }
+        if typeId == "registry-provider" {
+            pRes := tfGet(ctx, httpService, base + "/registry-providers/" + encodeSlashPath(id), Json {})
+            if !pRes.flag("ok") { return pRes }
+            return Json { ok: true, item: mapRegistryProvider(accountId, org, pRes.get("data")) }
+        }
+        return Json { ok: false, error: "HCP Terraform plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+
+        if typeId == "organization" {
+            res := organizationResource(accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue([res.get("item")]))
+        }
+        if typeId == "project" {
+            hasProjCache = false
+            pRes := loadProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            wsRes := loadWorkspaces()
+            if !wsRes.flag("ok") && wsRes.flag("incompleteList") { return ClientReply.Err(wsRes.text("error"), 0) }
+            wsRows := wsRes.flag("ok") ? wsRes.get("page").rows("data") : []
+            var items: Json[] = []
+            for p in pRes.rows("data") {
+                var cnt = jsonValue(null)
+                if wsRes.flag("ok") {
+                    var n = 0
+                    for w in wsRows {
+                        if relId(w, "project") == p.text("id") { n = n + 1 }
+                    }
+                    cnt = jsonValue(n)
+                }
+                items.push(mapProject(accountId, org, p, orgAppUrl("projects/" + p.text("id")), cnt))
+            }
+            return ClientReply.Ok(jsonValue(items))
+        }
+        if typeId == "workspace" {
+            hasWsCache = false
+            hasHealthCache = false
+            wsRes := loadWorkspaces()
+            if !wsRes.flag("ok") { return ClientReply.Err(wsRes.text("error"), 0) }
+            hRes := loadHealth()
+            if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), 0) }
+            pg := wsRes.get("page")
+            inc := pg.rows("included")
+            hMap := hRes.get("health")
+            var items: Json[] = []
+            for w in pg.rows("data") { items.push(workspaceDoc(accountId, w, inc, hMap)) }
+            return ClientReply.Ok(jsonValue(items))
+        }
+        if typeId == "run" {
+            res := recentRuns(accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "variable" {
+            wsRes := loadWorkspaces()
+            if !wsRes.flag("ok") { return ClientReply.Err(wsRes.text("error"), 0) }
+            res := perParent(accountId, "workspace", wsRes.get("page").rows("data"), false, "variable")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "state-output" {
+            wsRes := loadWorkspaces()
+            if !wsRes.flag("ok") { return ClientReply.Err(wsRes.text("error"), 0) }
+            res := perParent(accountId, "workspace", wsRes.get("page").rows("data"), true, "state-output")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "variable-set" {
+            hasVarsetsCache = false
+            vsRes := loadVarsets()
+            if !vsRes.flag("ok") {
+                kept := keepRowsIfRefused(vsRes)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                return ClientReply.Ok(jsonValue([]))
+            }
+            var items: Json[] = []
+            for v in vsRes.rows("data") { items.push(mapVarset(accountId, org, v)) }
+            return ClientReply.Ok(jsonValue(items))
+        }
+        if typeId == "varset-variable" {
+            vsRes := loadVarsets()
+            var parents: Json[] = []
+            if !vsRes.flag("ok") {
+                kept := keepRowsIfRefused(vsRes)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            } else {
+                parents = vsRes.rows("data")
+            }
+            res := perParent(accountId, "variable-set", parents, false, "varset-variable")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "agent-pool" {
+            hasPoolsCache = false
+            pRes := loadPools()
+            if !pRes.flag("ok") {
+                kept := keepRowsIfRefused(pRes)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                return ClientReply.Ok(jsonValue([]))
+            }
+            var items: Json[] = []
+            for p in pRes.rows("data") { items.push(mapAgentPool(accountId, org, p)) }
+            return ClientReply.Ok(jsonValue(items))
+        }
+        if typeId == "agent" {
+            pRes := loadPools()
+            var parents: Json[] = []
+            if !pRes.flag("ok") {
+                kept := keepRowsIfRefused(pRes)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            } else {
+                parents = pRes.rows("data")
+            }
+            res := perParent(accountId, "agent-pool", parents, false, "agent")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "agent-token" {
+            pRes := loadPools()
+            var parents: Json[] = []
+            if !pRes.flag("ok") {
+                kept := keepRowsIfRefused(pRes)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            } else {
+                parents = pRes.rows("data")
+            }
+            res := perParent(accountId, "agent-pool", parents, false, "agent-token")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "policy-set" {
+            res := orgList(base + "/policy-sets", (d: Json) => mapPolicySet(accountId, org, d))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "team" {
+            res := orgList(base + "/teams", (d: Json) => mapTeam(accountId, org, d))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "run-task" {
+            res := orgList(base + "/tasks", (d: Json) => mapRunTask(accountId, org, d))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "registry-module" {
+            res := orgList(base + "/registry-modules", (d: Json) => mapRegistryModule(accountId, org, d))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "registry-provider" {
+            res := orgList(base + "/registry-providers", (d: Json) => mapRegistryProvider(accountId, org, d))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        return ClientReply.Err("HCP Terraform plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "state-output" && outputKey == "value" {
+            parts := splitFirst(externalIdOf(resourceId))
+            wsId := parts[0]
+            oName := parts[1]
+            oRes := tfList(ctx, httpService, "/workspaces/" + encodeUrlComponent(wsId) + "/current-state-version-outputs", Json {}, 0, false)
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+            for o in oRes.rows("data") {
+                attrs := o.get("attributes")
+                if strVal(attrs.get("name")) == oName {
+                    if !(attrs.get("sensitive").kind() == "boolean" && attrs.flag("sensitive")) {
+                        return ClientReply.Ok(jsonValue(outputText(attrs.get("value"))))
+                    }
+                    fullRes := tfGet(ctx, httpService, "/state-version-outputs/" + encodeUrlComponent(o.text("id")), Json {})
+                    if !fullRes.flag("ok") { return ClientReply.Err(fullRes.text("error"), fullRes.num("status")) }
+                    return ClientReply.Ok(jsonValue(outputText(fullRes.get("data").get("attributes").get("value"))))
+                }
+            }
+            return ClientReply.Err("HCP Terraform plugin: output \"" + oName + "\" is not in the workspace's current state", 0)
+        }
+
+        if typeId == "agent-token" && outputKey == "token" {
+            kept := readKept(secretsService, resourceId, "token")
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+            return ClientReply.Err("HCP Terraform only shows an agent token when it is created. This token was not created from Infrawrench; use Get credentials on its agent pool for a new one.", 0)
+        }
+
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        item := res.get("item")
+        ro := item.get("resolvedOutputs").get(outputKey)
+        if ro.present() && ro.kind() != "null" { return ClientReply.Ok(jsonValue(ro.asText())) }
+        fv := item.get("fields").get(outputKey)
+        if fv.present() && fv.kind() != "null" { return ClientReply.Ok(jsonValue(fv.asText())) }
+        return ClientReply.Err("HCP Terraform plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceInternal(rtId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        f := res.get("item").get("fields")
+        fmtStat := (v: Json) => v.kind() == "number" && finite(v.asNum()) ? formatIntWithCommas(v.asNum()) : "—"
+
+        if rtId == "organization" {
+            drifted := f.get("driftedWorkspaces").kind() == "number" ? f.num("driftedWorkspaces") : 0
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Workspaces", value: fmtStat(f.get("workspaceCount")) },
+                Json { label: "RUM", value: fmtStat(f.get("rumCount")) },
+                Json {
+                    label: "Drifted",
+                    value: fmtStat(f.get("driftedWorkspaces")),
+                    variant: drifted > 0 ? "status-degraded" : "default"
+                }
+            ]))
+        }
+        if rtId == "workspace" {
+            var driftStr = "—"
+            var driftVar = "default"
+            if f.get("drifted").kind() == "boolean" {
+                if f.flag("drifted") {
+                    driftStr = fmtStat(f.get("resourcesDrifted")) + " resources"
+                    driftVar = "status-degraded"
+                } else {
+                    driftStr = "None"
+                }
+            }
+            curRun := f.get("currentRunStatus").present() ? f.text("currentRunStatus") : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Resources", value: fmtStat(f.get("resourceCount")) },
+                Json { label: "Run", value: curRun },
+                Json { label: "Drift", value: driftStr, variant: driftVar }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        r := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+
+        if rtId == "organization" {
+            mRes := runMetrics(ctx, httpService, base + "/runs", r)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+            return ClientReply.Ok(mRes.get("series"))
+        }
+        if rtId == "workspace" {
+            mRes := runMetrics(ctx, httpService, "/workspaces/" + encodeUrlComponent(externalIdOf(resourceId)) + "/runs", r)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+            return ClientReply.Ok(mRes.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, paramsArg: Json) => {
+        params := paramsArg.kind() == "object" ? paramsArg : Json {}
+        if typeId != "run" { return ClientReply.Err("HCP Terraform plugin: no logs for \"" + typeId + "\"", 0) }
+
+        rRes := tfGet(ctx, httpService, "/runs/" + encodeUrlComponent(externalIdOf(resourceId)), Json {})
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        run := rRes.get("data")
+        planId := relId(run, "plan")
+        applyId := relId(run, "apply")
+        st := strVal(run.get("attributes").get("status"))
+        hasApply := applyId != "" && includes(["applying", "applied", "errored", "apply_queued"], st)
+        containers := hasApply ? ["plan", "apply"] : ["plan"]
+        reqContainer := params.text("container")
+        active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : containers[containers.length - 1]
+        phaseId := active == "apply" ? applyId : planId
+
+        var rawText = ""
+        if phaseId != "" {
+            phasePath := (active == "apply" ? "/applies/" : "/plans/") + encodeUrlComponent(phaseId)
+            pRes := tfGet(ctx, httpService, phasePath, Json {})
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            logUrl := strVal(pRes.get("data").get("attributes").get("log-read-url"))
+            if logUrl != "" {
+                lRes := tfRaw(ctx, httpService, logUrl, Json { anonymous: true })
+                if lRes.flag("ok") {
+                    rawText = lRes.text("text")
+                } else if lRes.num("status") != 404 {
+                    return ClientReply.Err(lRes.text("error"), lRes.num("status"))
+                }
+            }
+        }
+        reqLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 500
+        lines := min(maxLogLines(), max(1, reqLines))
+        return ClientReply.Ok(Json {
+            text: tailLines(cleanTerraformLog(rawText), lines),
+            containers,
+            activeContainer: active
+        })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchInvoiceCost(ctx, httpService, org, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        entRes := tfGet(ctx, httpService, base + "/entitlement-set", Json {})
+        if !entRes.flag("ok") {
+            st := entRes.num("status")
+            if st == 401 || st == 403 || st == 404 {
+                return ClientReply.Err("The token cannot read the organization's entitlements; use a user or owners team token.", st)
+            }
+            return ClientReply.Err(entRes.text("error"), st)
+        }
+        ent := entRes.get("data").get("attributes")
+        var out: Json[] = []
+        checks := [
+            ["user-limit", "Users", base + "/organization-memberships", "users"],
+            ["policy-set-limit", "Policy sets", base + "/policy-sets", "policy sets"],
+            ["policy-limit", "Policies", base + "/policies", "policies"],
+            ["run-task-limit", "Run tasks", base + "/tasks", "run tasks"]
+        ]
+        for chk in checks {
+            limVal := ent.get(chk[0])
+            if limVal.kind() != "number" { continue }
+            cRes := tfCount(ctx, httpService, chk[2], Json {})
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            if !cRes.flag("hasCount") { continue }
+            out.push(Json {
+                id: chk[0],
+                service: "HCP Terraform",
+                name: chk[1],
+                limit: limVal.asNum(),
+                used: cRes.num("count"),
+                unit: chk[3]
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() != "null" ? parentResourceIdArg.asText() : ""
+
+        if typeId == "project" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "networking" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+        if typeId == "workspace" {
+            projects := projectOptions()
+            poolsRes := loadPoolsSafe()
+            pools := poolsRes.flag("ok") ? poolsRes.rows("data") : []
+            oauth := oauthTokenOptions()
+
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "networking-prod" }
+            ]
+            for pf in parentSelectFields("project", "Project", projects, parentResourceId) { fields.push(pf) }
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "terraformVersion",
+                label: "Terraform version",
+                kind: "text",
+                required: false,
+                placeholder: "~> 1.9",
+                description: "Leave empty for the latest release."
+            })
+            var modeOpts: Json[] = [
+                Json { id: "remote", label: "Remote", description: "Runs on HCP Terraform." }
+            ]
+            if pools.length > 0 {
+                modeOpts.push(Json { id: "agent", label: "Agent", description: "Runs on an agent pool you host." })
+            }
+            modeOpts.push(Json { id: "local", label: "Local", description: "Runs elsewhere; HCP Terraform only stores state." })
+            fields.push(Json {
+                key: "executionMode",
+                label: "Execution mode",
+                kind: "select",
+                required: true,
+                defaultValue: "remote",
+                options: modeOpts
+            })
+            if pools.length > 0 {
+                var pOpts: Json[] = []
+                for p in pools { pOpts.push(Json { id: p.text("id"), label: strVal(p.get("attributes").get("name")) }) }
+                fields.push(Json {
+                    key: "agentPool",
+                    label: "Agent pool",
+                    kind: "select",
+                    required: true,
+                    defaultValue: pools[0].text("id"),
+                    showWhen: Json { fieldKey: "executionMode", fieldValue: "agent" },
+                    options: pOpts
+                })
+            }
+            fields.push(Json {
+                key: "autoApply",
+                label: "Apply automatically",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "No, wait for confirmation" },
+                    Json { id: "true", label: "Yes, after a successful plan" }
+                ]
+            })
+            fields.push(Json { key: "workingDirectory", label: "Working directory", kind: "text", required: false, placeholder: "envs/prod" })
+            if oauth.length > 0 {
+                var oOpts: Json[] = [Json { id: "", label: "None: CLI or API driven" }]
+                for o in oauth { oOpts.push(Json { id: o.text("id"), label: o.text("name") }) }
+                fields.push(Json { key: "oauthToken", label: "VCS connection", kind: "select", required: false, defaultValue: "", options: oOpts })
+                fields.push(Json {
+                    key: "repository",
+                    label: "Repository",
+                    kind: "text",
+                    required: false,
+                    placeholder: "acme/infrastructure",
+                    description: "org/repo on the VCS connection.",
+                    showWhen: Json { fieldKey: "oauthToken", fieldValuesNot: [""] }
+                })
+                fields.push(Json {
+                    key: "branch",
+                    label: "Branch",
+                    kind: "text",
+                    required: false,
+                    placeholder: "main",
+                    showWhen: Json { fieldKey: "oauthToken", fieldValuesNot: [""] }
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "run" {
+            var fields: Json[] = parentSelectFields("workspace", "Workspace", workspaceOptions(), parentResourceId)
+            fields.push(runKindField())
+            for ef in runExtraFields() { fields.push(ef) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "variable" {
+            var fields: Json[] = parentSelectFields("workspace", "Workspace", workspaceOptions(), parentResourceId)
+            for vf in variableCreateFields() { fields.push(vf) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "varset-variable" {
+            var sets: Json[] = []
+            if parentResourceId == "" {
+                vsRes := loadVarsets()
+                if vsRes.flag("ok") {
+                    for v in vsRes.rows("data") {
+                        sets.push(Json { id: v.text("id"), name: strVal(v.get("attributes").get("name")) })
+                    }
+                }
+            }
+            var fields: Json[] = parentSelectFields("varset", "Variable set", sets, parentResourceId)
+            for vf in variableCreateFields() { fields.push(vf) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "variable-set" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "aws-credentials" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "global",
+                        label: "Scope",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Chosen workspaces and projects" },
+                            Json { id: "true", label: "Every workspace in the organization" }
+                        ]
+                    },
+                    Json {
+                        key: "priority",
+                        label: "Priority",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Workspace variables win" },
+                            Json { id: "true", label: "This set wins and cannot be overridden" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "agent-pool" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "on-prem" },
+                    Json {
+                        key: "organizationScoped",
+                        label: "Available to",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Every workspace" },
+                            Json { id: "false", label: "Only workspaces you allow later" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "agent-token" {
+            var poolOpts: Json[] = []
+            if parentResourceId == "" {
+                pRes := loadPoolsSafe()
+                if pRes.flag("ok") {
+                    for p in pRes.rows("data") {
+                        poolOpts.push(Json { id: p.text("id"), name: strVal(p.get("attributes").get("name")) })
+                    }
+                }
+            }
+            var fields: Json[] = parentSelectFields("pool", "Agent pool", poolOpts, parentResourceId)
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "k8s agents" })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "policy-set" {
+            oauth := oauthTokenOptions()
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "baseline" },
+                Json { key: "description", label: "Description", kind: "text", required: false },
+                Json {
+                    key: "kind",
+                    label: "Framework",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "sentinel",
+                    options: [
+                        Json { id: "sentinel", label: "Sentinel" },
+                        Json { id: "opa", label: "Open Policy Agent" }
+                    ]
+                },
+                Json {
+                    key: "global",
+                    label: "Scope",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "false",
+                    options: [
+                        Json { id: "false", label: "Chosen workspaces and projects" },
+                        Json { id: "true", label: "Every workspace" }
+                    ]
+                }
+            ]
+            if oauth.length > 0 {
+                var oOpts: Json[] = [Json { id: "", label: "None: upload versions later" }]
+                for o in oauth { oOpts.push(Json { id: o.text("id"), label: o.text("name") }) }
+                fields.push(Json { key: "oauthToken", label: "Policies from VCS", kind: "select", required: false, defaultValue: "", options: oOpts })
+                fields.push(Json { key: "repository", label: "Repository", kind: "text", required: false, placeholder: "acme/policies", showWhen: Json { fieldKey: "oauthToken", fieldValuesNot: [""] } })
+                fields.push(Json { key: "branch", label: "Branch", kind: "text", required: false, showWhen: Json { fieldKey: "oauthToken", fieldValuesNot: [""] } })
+                fields.push(Json { key: "policiesPath", label: "Policies path", kind: "text", required: false, placeholder: "sentinel/", showWhen: Json { fieldKey: "oauthToken", fieldValuesNot: [""] } })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "team" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "platform" },
+                    Json {
+                        key: "visibility",
+                        label: "Visibility",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "organization",
+                        options: [
+                            Json { id: "organization", label: "Visible to the organization" },
+                            Json { id: "secret", label: "Secret: members and owners only" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "run-task" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "security-scan" },
+                    Json { key: "url", label: "Endpoint URL", kind: "text", required: true, placeholder: "https://scanner.example.com/hook" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "hmacKey", label: "HMAC key", kind: "password", required: false }
+                ]
+            })
+        }
+        return ClientReply.Err("HCP Terraform plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() != "null" ? parentResourceIdArg.asText() : ""
+        parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+        opt := (key: string) => trim(fields.text(key))
+
+        if typeId == "project" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            var attrs = Json { name }
+            if opt("description") != "" { attrs = attrs.set("description", jsonValue(opt("description"))) }
+            res := tfWrite(ctx, httpService, "POST", base + "/projects", jsonApiDoc("projects", attrs, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            hasProjCache = false
+            p := res.get("data")
+            return ClientReply.Ok(mapProject(accountId, org, p, orgAppUrl("projects/" + p.text("id")), jsonValue(0)))
+        }
+        if typeId == "workspace" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            proj := opt("project") != "" ? opt("project") : parent
+            mode := opt("executionMode") != "" ? opt("executionMode") : "remote"
+            oauth := opt("oauthToken")
+            var attrs = Json {
+                name,
+                "execution-mode": mode,
+                "auto-apply": isBoolTrue(fields.text("autoApply")),
+                "source-name": "Infrawrench"
+            }
+            if opt("description") != "" { attrs = attrs.set("description", jsonValue(opt("description"))) }
+            if opt("terraformVersion") != "" { attrs = attrs.set("terraform-version", jsonValue(opt("terraformVersion"))) }
+            if mode == "agent" {
+                ap := opt("agentPool")
+                if ap == "" { return ClientReply.Err("HCP Terraform plugin: \"Agent pool\" is required", 0) }
+                attrs = attrs.set("agent-pool-id", jsonValue(ap))
+            }
+            if opt("workingDirectory") != "" { attrs = attrs.set("working-directory", jsonValue(opt("workingDirectory"))) }
+            if oauth != "" {
+                repo := opt("repository")
+                if repo == "" { return ClientReply.Err("HCP Terraform plugin: \"Repository\" is required", 0) }
+                var vcs = Json { "oauth-token-id": oauth, identifier: repo }
+                if opt("branch") != "" { vcs = vcs.set("branch", jsonValue(opt("branch"))) }
+                attrs = attrs.set("vcs-repo", vcs)
+            }
+            rels := proj != "" ? Json { project: Json { data: Json { "type": "projects", id: proj } } } : jsonValue(null)
+            res := tfWrite(ctx, httpService, "POST", base + "/workspaces", jsonApiDoc("workspaces", attrs, rels, ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            hasWsCache = false
+            return ClientReply.Ok(workspaceDoc(accountId, res.get("data"), [], jsonValue(null)))
+        }
+        if typeId == "run" {
+            ws := opt("workspace") != "" ? opt("workspace") : parent
+            if ws == "" { return ClientReply.Err("HCP Terraform plugin: \"Workspace\" is required", 0) }
+            res := tfWrite(ctx, httpService, "POST", "/runs", jsonApiDoc(
+                "runs",
+                runAttributes(fields),
+                Json { workspace: Json { data: Json { "type": "workspaces", id: ws } } },
+                ""
+            ))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            rid := res.get("data").text("id")
+            fullRes := getResourceInternal("run", accountId + ":run:" + rid, accountId)
+            if !fullRes.flag("ok") { return ClientReply.Err(fullRes.text("error"), 0) }
+            return ClientReply.Ok(fullRes.get("item"))
+        }
+        if typeId == "variable" {
+            ws := opt("workspace") != "" ? opt("workspace") : parent
+            if ws == "" { return ClientReply.Err("HCP Terraform plugin: \"Workspace\" is required", 0) }
+            vaRes := varAttributes(fields, true)
+            if !vaRes.flag("ok") { return ClientReply.Err(vaRes.text("error"), 0) }
+            res := tfWrite(ctx, httpService, "POST", "/workspaces/" + encodeUrlComponent(ws) + "/vars", jsonApiDoc("vars", vaRes.get("attrs"), jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            wRes := tfGet(ctx, httpService, "/workspaces/" + encodeUrlComponent(ws), Json {})
+            wName := wRes.flag("ok") ? strVal(wRes.get("data").get("attributes").get("name")) : ""
+            return ClientReply.Ok(mapVariable(accountId, ws, wName, res.get("data")))
+        }
+        if typeId == "varset-variable" {
+            vs := opt("varset") != "" ? opt("varset") : parent
+            if vs == "" { return ClientReply.Err("HCP Terraform plugin: \"Variable set\" is required", 0) }
+            vaRes := varAttributes(fields, true)
+            if !vaRes.flag("ok") { return ClientReply.Err(vaRes.text("error"), 0) }
+            res := tfWrite(ctx, httpService, "POST", "/varsets/" + encodeUrlComponent(vs) + "/relationships/vars", jsonApiDoc("vars", vaRes.get("attrs"), jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapVarsetVariable(accountId, vs, "", res.get("data")))
+        }
+        if typeId == "variable-set" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            var attrs = Json { name, global: isBoolTrue(fields.text("global")), priority: isBoolTrue(fields.text("priority")) }
+            if opt("description") != "" { attrs = attrs.set("description", jsonValue(opt("description"))) }
+            res := tfWrite(ctx, httpService, "POST", base + "/varsets", jsonApiDoc("varsets", attrs, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            hasVarsetsCache = false
+            return ClientReply.Ok(mapVarset(accountId, org, res.get("data")))
+        }
+        if typeId == "agent-pool" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            res := tfWrite(ctx, httpService, "POST", base + "/agent-pools", jsonApiDoc("agent-pools", Json {
+                name,
+                "organization-scoped": fields.text("organizationScoped") != "false"
+            }, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            hasPoolsCache = false
+            return ClientReply.Ok(mapAgentPool(accountId, org, res.get("data")))
+        }
+        if typeId == "agent-token" {
+            pool := opt("pool") != "" ? opt("pool") : parent
+            if pool == "" { return ClientReply.Err("HCP Terraform plugin: \"Agent pool\" is required", 0) }
+            desc := opt("description")
+            if desc == "" { return ClientReply.Err("HCP Terraform plugin: \"Description\" is required", 0) }
+            res := tfWrite(ctx, httpService, "POST", "/agent-pools/" + encodeUrlComponent(pool) + "/authentication-tokens", jsonApiDoc("authentication-tokens", Json { description: desc }, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            t := res.get("data")
+            resource := mapAgentToken(accountId, pool, "", t)
+            tokVal := strVal(t.get("attributes").get("token"))
+            var warnings: Json[] = []
+            if tokVal != "" && canKeep(secretsService) {
+                kept := keepValue(secretsService, resource.text("id"), "token", tokVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            } else {
+                warnings.push(Json {
+                    code: "token-not-kept",
+                    message: "The token was created, but its value could not be kept: HCP Terraform shows it only once. Revoke it and use Get credentials on the agent pool to see a new token's value."
+                })
+            }
+            return ClientReply.Ok(Json { resource, warnings })
+        }
+        if typeId == "policy-set" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            oauth := opt("oauthToken")
+            var attrs = Json {
+                name,
+                kind: opt("kind") != "" ? opt("kind") : "sentinel",
+                global: isBoolTrue(fields.text("global"))
+            }
+            if opt("description") != "" { attrs = attrs.set("description", jsonValue(opt("description"))) }
+            if oauth != "" {
+                repo := opt("repository")
+                if repo == "" { return ClientReply.Err("HCP Terraform plugin: \"Repository\" is required", 0) }
+                var vcs = Json { "oauth-token-id": oauth, identifier: repo }
+                if opt("branch") != "" { vcs = vcs.set("branch", jsonValue(opt("branch"))) }
+                attrs = attrs.set("vcs-repo", vcs)
+                if opt("policiesPath") != "" { attrs = attrs.set("policies-path", jsonValue(opt("policiesPath"))) }
+            }
+            res := tfWrite(ctx, httpService, "POST", base + "/policy-sets", jsonApiDoc("policy-sets", attrs, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapPolicySet(accountId, org, res.get("data")))
+        }
+        if typeId == "team" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            res := tfWrite(ctx, httpService, "POST", base + "/teams", jsonApiDoc("teams", Json {
+                name,
+                visibility: opt("visibility") != "" ? opt("visibility") : "organization"
+            }, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapTeam(accountId, org, res.get("data")))
+        }
+        if typeId == "run-task" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("HCP Terraform plugin: \"Name\" is required", 0) }
+            url := opt("url")
+            if url == "" { return ClientReply.Err("HCP Terraform plugin: \"Endpoint URL\" is required", 0) }
+            var attrs = Json { name, url, category: "task", enabled: true }
+            if opt("description") != "" { attrs = attrs.set("description", jsonValue(opt("description"))) }
+            if fields.text("hmacKey") != "" { attrs = attrs.set("hmac-key", jsonValue(fields.text("hmacKey"))) }
+            res := tfWrite(ctx, httpService, "POST", base + "/tasks", jsonApiDoc("tasks", attrs, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapRunTask(accountId, org, res.get("data")))
+        }
+        return ClientReply.Err("HCP Terraform plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "organization" {
+            attrs := pickUpdateAttrs(fields, [
+                ["email", "email"],
+                ["defaultExecutionMode", "default-execution-mode"],
+                ["costEstimationEnabled", "cost-estimation-enabled"],
+                ["assessmentsEnforced", "assessments-enforced"],
+                ["allowForceDeleteWorkspaces", "allow-force-delete-workspaces"]
+            ], Json {
+                costEstimationEnabled: "bool",
+                assessmentsEnforced: "bool",
+                allowForceDeleteWorkspaces: "bool"
+            })
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", base, jsonApiDoc("organizations", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                hasOrgCache = false
+            }
+        } else if typeId == "project" {
+            attrs := pickUpdateAttrs(fields, [
+                ["name", "name"],
+                ["description", "description"],
+                ["defaultExecutionMode", "default-execution-mode"],
+                ["autoDestroyActivityDuration", "auto-destroy-activity-duration"]
+            ], Json { autoDestroyActivityDuration: "nullable" })
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/projects/" + encodeUrlComponent(id), jsonApiDoc("projects", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "workspace" {
+            attrs := pickUpdateAttrs(fields, [
+                ["name", "name"],
+                ["description", "description"],
+                ["terraformVersion", "terraform-version"],
+                ["executionMode", "execution-mode"],
+                ["workingDirectory", "working-directory"],
+                ["autoApply", "auto-apply"],
+                ["autoApplyRunTrigger", "auto-apply-run-trigger"],
+                ["assessmentsEnabled", "assessments-enabled"],
+                ["allowDestroyPlan", "allow-destroy-plan"],
+                ["speculativeEnabled", "speculative-enabled"],
+                ["fileTriggersEnabled", "file-triggers-enabled"],
+                ["queueAllRuns", "queue-all-runs"],
+                ["globalRemoteState", "global-remote-state"],
+                ["autoDestroyAt", "auto-destroy-at"],
+                ["autoDestroyActivityDuration", "auto-destroy-activity-duration"]
+            ], Json {
+                autoApply: "bool",
+                autoApplyRunTrigger: "bool",
+                assessmentsEnabled: "bool",
+                allowDestroyPlan: "bool",
+                speculativeEnabled: "bool",
+                fileTriggersEnabled: "bool",
+                queueAllRuns: "bool",
+                globalRemoteState: "bool",
+                autoDestroyAt: "nullable",
+                autoDestroyActivityDuration: "nullable"
+            })
+            if attrs.text("execution-mode") == "agent" {
+                return ClientReply.Err("HCP Terraform plugin: switch to agent execution with the Execution action, which also picks the agent pool", 0)
+            }
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/workspaces/" + encodeUrlComponent(id), jsonApiDoc("workspaces", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                hasWsCache = false
+            }
+        } else if typeId == "variable" {
+            parts := splitFirst(id)
+            vaRes := varAttributes(fields, false)
+            if !vaRes.flag("ok") { return ClientReply.Err(vaRes.text("error"), 0) }
+            attrs := vaRes.get("attrs")
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/workspaces/" + encodeUrlComponent(parts[0]) + "/vars/" + encodeUrlComponent(parts[1]), jsonApiDoc("vars", attrs, jsonValue(null), parts[1]))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "varset-variable" {
+            parts := splitFirst(id)
+            vaRes := varAttributes(fields, false)
+            if !vaRes.flag("ok") { return ClientReply.Err(vaRes.text("error"), 0) }
+            attrs := vaRes.get("attrs")
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/varsets/" + encodeUrlComponent(parts[0]) + "/relationships/vars/" + encodeUrlComponent(parts[1]), jsonApiDoc("vars", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "variable-set" {
+            attrs := pickUpdateAttrs(fields, [
+                ["name", "name"], ["description", "description"], ["global", "global"], ["priority", "priority"]
+            ], Json { global: "bool", priority: "bool" })
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/varsets/" + encodeUrlComponent(id), jsonApiDoc("varsets", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "agent-pool" {
+            attrs := pickUpdateAttrs(fields, [
+                ["name", "name"], ["organizationScoped", "organization-scoped"]
+            ], Json { organizationScoped: "bool" })
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/agent-pools/" + encodeUrlComponent(id), jsonApiDoc("agent-pools", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "policy-set" {
+            attrs := pickUpdateAttrs(fields, [
+                ["name", "name"], ["description", "description"], ["global", "global"],
+                ["overridable", "overridable"], ["agentEnabled", "agent-enabled"],
+                ["policyToolVersion", "policy-tool-version"], ["policiesPath", "policies-path"]
+            ], Json { global: "bool", overridable: "bool", agentEnabled: "bool" })
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/policy-sets/" + encodeUrlComponent(id), jsonApiDoc("policy-sets", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "team" {
+            var attrs = pickUpdateAttrs(fields, [
+                ["name", "name"], ["visibility", "visibility"], ["ssoTeamId", "sso-team-id"],
+                ["allowMemberTokenManagement", "allow-member-token-management"]
+            ], Json { allowMemberTokenManagement: "bool" })
+            var access = Json {}
+            for k in teamAccessFlags() {
+                ck := camelKey(k)
+                if fields.get(ck).exists() { access = access.set(k, jsonValue(isBoolTrue(fields.text(ck)))) }
+            }
+            if access.keys().length > 0 { attrs = attrs.set("organization-access", access) }
+            if attrs.keys().length > 0 {
+                wRes := tfWrite(ctx, httpService, "PATCH", "/teams/" + encodeUrlComponent(id), jsonApiDoc("teams", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else if typeId == "run-task" {
+            var attrs = pickUpdateAttrs(fields, [
+                ["name", "name"], ["url", "url"], ["description", "description"], ["enabled", "enabled"]
+            ], Json { enabled: "bool" })
+            if fields.text("hmacKey") != "" { attrs = attrs.set("hmac-key", jsonValue(fields.text("hmacKey"))) }
+            if attrs.keys().length > 0 {
+                attrs = attrs.set("category", jsonValue("task"))
+                wRes := tfWrite(ctx, httpService, "PATCH", "/tasks/" + encodeUrlComponent(id), jsonApiDoc("tasks", attrs, jsonValue(null), ""))
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+        } else {
+            return ClientReply.Err("HCP Terraform plugin: cannot edit \"" + typeId + "\" from Infrawrench", 0)
+        }
+
+        refreshed := getResourceInternal(typeId, resourceId, accountId)
+        if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+        return ClientReply.Ok(refreshed.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "workspace" {
+            res := tfWrite(ctx, httpService, "POST", "/workspaces/" + encodeUrlComponent(id) + "/actions/safe-delete", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            hasWsCache = false
+            return ClientReply.Void
+        }
+
+        var delPath = ""
+        if typeId == "project" { delPath = "/projects/" + encodeUrlComponent(id) }
+        else if typeId == "variable" {
+            parts := splitFirst(id)
+            delPath = "/workspaces/" + encodeUrlComponent(parts[0]) + "/vars/" + encodeUrlComponent(parts[1])
+        } else if typeId == "varset-variable" {
+            parts := splitFirst(id)
+            delPath = "/varsets/" + encodeUrlComponent(parts[0]) + "/relationships/vars/" + encodeUrlComponent(parts[1])
+        } else if typeId == "variable-set" { delPath = "/varsets/" + encodeUrlComponent(id) }
+        else if typeId == "agent-pool" { delPath = "/agent-pools/" + encodeUrlComponent(id) }
+        else if typeId == "agent" { delPath = "/agents/" + encodeUrlComponent(splitFirst(id)[1]) }
+        else if typeId == "agent-token" { delPath = "/authentication-tokens/" + encodeUrlComponent(splitFirst(id)[1]) }
+        else if typeId == "policy-set" { delPath = "/policy-sets/" + encodeUrlComponent(id) }
+        else if typeId == "team" { delPath = "/teams/" + encodeUrlComponent(id) }
+        else if typeId == "run-task" { delPath = "/tasks/" + encodeUrlComponent(id) }
+        else if typeId == "registry-module" { delPath = base + "/registry-modules/" + encodeSlashPath(id) }
+        else if typeId == "registry-provider" { delPath = base + "/registry-providers/" + encodeSlashPath(id) }
+        else {
+            return ClientReply.Err("HCP Terraform plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+        }
+
+        res := tfWrite(ctx, httpService, "DELETE", delPath, jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        if typeId == "project" { hasProjCache = false }
+        if typeId == "variable-set" { hasVarsetsCache = false }
+        if typeId == "agent-pool" { hasPoolsCache = false }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := externalIdOf(resourceId)
+
+        if typeId == "workspace" && (actionId == "unlock" || actionId == "force-unlock") {
+            res := tfWrite(ctx, httpService, "POST", "/workspaces/" + encodeUrlComponent(id) + "/actions/" + actionId, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "run" && actionId == "force-cancel" {
+            res := tfWrite(ctx, httpService, "POST", "/runs/" + encodeUrlComponent(id) + "/actions/force-cancel", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("HCP Terraform plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        var firstArg = jsonValue(null)
+        if args.length > 4 && args[4].present() {
+            if args[4].kind() == "array" {
+                cmdList := args[4].list()
+                if cmdList.length > 0 { firstArg = cmdList[0] }
+            } else {
+                firstArg = args[4]
+            }
+        }
+        vals := parseFormArg(firstArg)
+        id := externalIdOf(resourceId)
+        comment := trim(vals.text("comment"))
+
+        if command == "queueRun" && typeId == "workspace" {
+            res := tfWrite(ctx, httpService, "POST", "/runs", jsonApiDoc(
+                "runs",
+                runAttributes(vals),
+                Json { workspace: Json { data: Json { "type": "workspaces", id } } },
+                ""
+            ))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "lock" && typeId == "workspace" {
+            reason := trim(vals.text("reason"))
+            res := tfWrite(ctx, httpService, "POST", "/workspaces/" + encodeUrlComponent(id) + "/actions/lock", Json {
+                reason: reason != "" ? reason : "Locked from Infrawrench"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "moveProject" && typeId == "workspace" {
+            pid := vals.text("projectId")
+            if pid == "" { return ClientReply.Err("HCP Terraform plugin: choose a project", 0) }
+            res := tfWrite(ctx, httpService, "PATCH", "/workspaces/" + encodeUrlComponent(id), jsonApiDoc(
+                "workspaces",
+                Json {},
+                Json { project: Json { data: Json { "type": "projects", id: pid } } },
+                ""
+            ))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "setExecution" && typeId == "workspace" {
+            mode := vals.text("mode") != "" ? vals.text("mode") : "remote"
+            apId := vals.text("agentPoolId")
+            if mode == "agent" && apId == "" { return ClientReply.Err("HCP Terraform plugin: choose an agent pool", 0) }
+            var attrs = Json { "execution-mode": mode }
+            if mode == "agent" { attrs = attrs.set("agent-pool-id", jsonValue(apId)) }
+            res := tfWrite(ctx, httpService, "PATCH", "/workspaces/" + encodeUrlComponent(id), jsonApiDoc("workspaces", attrs, jsonValue(null), ""))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if (command == "applyRun" || command == "discardRun" || command == "cancelRun") && typeId == "run" {
+            verb := command == "applyRun" ? "apply" : (command == "discardRun" ? "discard" : "cancel")
+            body := comment != "" ? Json { comment } : Json {}
+            res := tfWrite(ctx, httpService, "POST", "/runs/" + encodeUrlComponent(id) + "/actions/" + verb, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if (command == "attach" || command == "attachProject") && (typeId == "variable-set" || typeId == "policy-set") {
+            kindVal := command == "attach" ? "workspaces" : "projects"
+            target := command == "attach" ? vals.text("workspaceId") : vals.text("projectId")
+            if target == "" { return ClientReply.Err("HCP Terraform plugin: choose what to apply it to", 0) }
+            prefix := typeId == "variable-set" ? "/varsets/" + encodeUrlComponent(id) : "/policy-sets/" + encodeUrlComponent(id)
+            method := vals.text("op") == "remove" ? "DELETE" : "POST"
+            res := tfWrite(ctx, httpService, method, prefix + "/relationships/" + kindVal, Json {
+                data: [Json { "type": kindVal, id: target }]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("HCP Terraform plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        id := externalIdOf(resourceId)
+
+        if typeId == "workspace" && (formatId == "state" || formatId == "state-json") {
+            svRes := tfGet(ctx, httpService, "/workspaces/" + encodeUrlComponent(id) + "/current-state-version", Json {})
+            if !svRes.flag("ok") { return ClientReply.Err(svRes.text("error"), svRes.num("status")) }
+            attrKey := formatId == "state" ? "hosted-state-download-url" : "hosted-json-state-download-url"
+            dlUrl := strVal(svRes.get("data").get("attributes").get(attrKey))
+            if dlUrl == "" { return ClientReply.Err("HCP Terraform did not return a download URL for this state version", 0) }
+            rawRes := tfRaw(ctx, httpService, dlUrl, Json { anonymous: true })
+            if !rawRes.flag("ok") { return ClientReply.Err(rawRes.text("error"), rawRes.num("status")) }
+            wRes := tfGet(ctx, httpService, "/workspaces/" + encodeUrlComponent(id), Json {})
+            wName := wRes.flag("ok") ? strVal(wRes.get("data").get("attributes").get("name")) : ""
+            fname := (wName != "" ? wName : id) + (formatId == "state" ? ".tfstate" : ".state.json")
+            return ClientReply.Ok(Json {
+                content: rawRes.text("text"),
+                filename: fname,
+                mimeType: "application/json",
+                warning: "State files can contain secrets (passwords, keys, tokens) in plain text. Store this file as carefully as the credentials it may hold."
+            })
+        }
+        if typeId == "agent-pool" && formatId == "agent-token" {
+            today := substring(isoFromMillis(now()), 0, 10)
+            tRes := tfWrite(ctx, httpService, "POST", "/agent-pools/" + encodeUrlComponent(id) + "/authentication-tokens", jsonApiDoc("authentication-tokens", Json {
+                description: "Infrawrench " + today
+            }, jsonValue(null), ""))
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            tokVal := strVal(tRes.get("data").get("attributes").get("token"))
+            if tokVal == "" { return ClientReply.Err("HCP Terraform did not return the new agent token", 0) }
+            return ClientReply.Ok(Json {
+                content: tokVal,
+                filename: "tfc-agent-token.txt",
+                mimeType: "text/plain",
+                fields: [Json { label: "Token", value: tokVal, sensitive: true, hint: "Only shown once" }],
+                warning: "Save this token now: it is not shown again. Run the agent with TFC_AGENT_TOKEN set to it."
+            })
+        }
+        return ClientReply.Err("HCP Terraform plugin: cannot export \"" + formatId + "\" for \"" + typeId + "\"", 0)
+    })
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderTfDetail(resource, types))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderTfSidebar(resource)
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        capabilities
+    }
+}

@@ -1,0 +1,48 @@
+import { now } from "std/time"
+import { freezeStatus, freezeDate } from "./model"
+
+func FreezeStatusBadge(status: string) {
+    tone := status == "Scheduled" ? "bg-accent/15 text-info font-medium" : status == "In effect" ?
+        "bg-amber-500/15 text-warning font-medium" : "bg-surface-overlay text-on-surface-muted"
+    return <span class={"self-start px-2 py-0.5 rounded-md text-xs " + tone}>{status}</span>
+}
+
+export func FreezeRows(rows: Json[], canWrite: bool, pending: Json,
+    onAction: (id: string, ended: bool) => void) {
+    time := now()
+    return (
+        <div role="table" ariaLabel="Change freezes" class="flex flex-col border border-border rounded-xl overflow-hidden">
+            <div role="row" class="flex items-center py-2 text-xs font-medium text-on-surface-muted">
+                <span role="columnheader" percentWidth={canWrite ? 20 : 24} class="px-4">Name</span>
+                <span role="columnheader" percentWidth={canWrite ? 20 : 24} class="px-4">Status</span>
+                <span role="columnheader" percentWidth={canWrite ? 25 : 30} class="px-4">Starts</span>
+                <span role="columnheader" class="flex-1 px-4">Ends</span>
+                {canWrite ? <span role="columnheader" class="w-28 px-4 text-right">Actions</span> : null}
+            </div>
+            {rows.map((row) => (
+                <div role="row" class="flex items-center py-2 border-t border-border/50 hover:bg-surface-raised/50">
+                    <div role="cell" percentWidth={canWrite ? 20 : 24} class="px-4 min-w-0 flex flex-col">
+                        <span class="text-sm text-on-surface-secondary whitespace-normal">{row.text("name")}</span>
+                        {row.text("reason") != "" ? <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">{row.text("reason")}</span> : null}
+                    </div>
+                    <div role="cell" percentWidth={canWrite ? 20 : 24} class="flex flex-col px-4">
+                        <FreezeStatusBadge status={freezeStatus(row,time)} />
+                    </div>
+                    <span role="cell" percentWidth={canWrite ? 25 : 30} class="px-4 text-xs text-on-surface-tertiary whitespace-normal">{freezeDate(row.text("startsAt"))}</span>
+                    <span role="cell" class="flex-1 min-w-0 px-4 text-xs text-on-surface-tertiary whitespace-normal">{row.text("endsAt") == "" ? "Open-ended" : freezeDate(row.text("endsAt"))}</span>
+                    {canWrite ? (
+                        <div role="cell" class="flex justify-end w-28 px-4">
+                            {freezeStatus(row,time) == "Ended" ? (
+                                <button class="text-xs text-danger hover:text-danger-strong disabled:opacity-50"
+                                    disabled={pending.flag(row.text("id"))} onClick={() => { onAction(row.text("id"),true) }}>Delete</button>
+                            ) : (
+                                <button class="text-xs text-warning hover:opacity-80 disabled:opacity-50"
+                                    disabled={pending.flag(row.text("id"))} onClick={() => { onAction(row.text("id"),false) }}>{pending.flag(row.text("id")) ? "Ending…" : "End now"}</button>
+                            )}
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}

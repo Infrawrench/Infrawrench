@@ -1,0 +1,971 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim,
+    split,
+    join,
+    indexOf,
+    substring,
+    len,
+    toUpper,
+    startsWith,
+    contains
+} from "std/str"
+import { min, max, fixed } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    deepgramAgentHost,
+    dgRequest,
+    dgGet,
+    dgPost,
+    dgPut,
+    dgPatch,
+    dgDelete,
+    listIn
+} from "./api"
+
+export func agentConfigType() string { return "agent-config" }
+export func agentVariableType() string { return "agent-variable" }
+export func purchaseType() string { return "purchase" }
+export func distributionCredentialType() string { return "distribution-credential" }
+
+export func isExtraType(typeId: string) bool {
+    return typeId == agentConfigType() ||
+        typeId == agentVariableType() ||
+        typeId == purchaseType() ||
+        typeId == distributionCredentialType()
+}
+
+func maxPurchases() number { return 1000 }
+func maxRequestLines() number { return 1000 }
+func defaultRequestLines() number { return 200 }
+
+export func splitChildId(resourceId: string) Json {
+    external := externalIdOf(resourceId)
+    slash := indexOf(external, "/")
+    if slash < 0 {
+        return Json { projectId: external, childId: "" }
+    }
+    return Json {
+        projectId: substring(external, 0, slash),
+        childId: substring(external, slash + 1, len(external))
+    }
+}
+
+export func formatLabels(metadata: Json) string {
+    if metadata.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in metadata.keys() {
+        parts.push(k + "=" + metadata.text(k))
+    }
+    return join(parts, ", ")
+}
+
+export func parseLabels(raw: string) Json {
+    var out = Json {}
+    if raw == "" { return out }
+    for part in split(raw, ",") {
+        eq := indexOf(part, "=")
+        if eq <= 0 { continue }
+        k := trim(substring(part, 0, eq))
+        v := trim(substring(part, eq + 1, len(part)))
+        if k != "" {
+            out = out.set(k, jsonValue(v))
+        }
+    }
+    return out
+}
+
+export func variableKey(raw: string) string {
+    upper := toUpper(trim(raw))
+    var cleaned = ""
+    var i = 0
+    n := len(upper)
+    for i < n {
+        ch := substring(upper, i, i + 1)
+        if contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            cleaned = cleaned + ch
+        } else {
+            cleaned = cleaned + "_"
+        }
+        i = i + 1
+    }
+    if cleaned == "" { return "" }
+    return startsWith(cleaned, "DG_") ? cleaned : "DG_" + cleaned
+}
+
+func providerTypeStr(provider: Json) string {
+    if provider.kind() == "string" { return provider.asText() }
+    if provider.kind() == "object" { return provider.text("type") }
+    return ""
+}
+
+func agentBlockOf(config: Json) Json {
+    if !config.present() || config.kind() == "null" { return Json {} }
+    if config.kind() == "string" {
+        parsed := readJson(config.asText())
+        return parsed.kind() == "object" ? parsed : Json {}
+    }
+    return config.kind() == "object" ? config : Json {}
+}
+
+func describeProvider(provider: Json) string {
+    if provider.kind() != "object" { return "" }
+    var bits: string[] = []
+    if provider.text("type") != "" { bits.push(provider.text("type")) }
+    if provider.text("model") != "" { bits.push(provider.text("model")) }
+    return join(bits, " · ")
+}
+
+func showVariableValue(val: Json) string {
+    if val.kind() == "string" { return val.asText() }
+    if !val.present() { return "null" }
+    return val.encode()
+}
+
+func readVariableValue(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" { return jsonValue("") }
+    parsed := readJson(trimmed)
+    if parsed.exists() && parsed.kind() != "missing" {
+        return parsed
+    }
+    return jsonValue(raw)
+}
+
+func makeExtraBase(
+    accountId: string,
+    projectId: string,
+    typeId: string,
+    childId: string,
+    displayName: string,
+    created: string,
+    updated: string
+) Json {
+    timestamp := isoFromMillis(now())
+    externalId := projectId + "/" + childId
+    createdAt := created != "" ? created : timestamp
+    updatedAt := updated != "" ? updated : createdAt
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "deepgram",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":project:" + projectId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func mapAgentConfig(accountId: string, projectId: string, agent: Json) Json {
+    block := agentBlockOf(agent.get("config"))
+    rawSpeak := block.get("speak")
+    speak := rawSpeak.kind() == "array" ? (rawSpeak.list().length > 0 ? rawSpeak.at(0) : Json {}) : rawSpeak
+    labels := agent.get("metadata").kind() == "object" ? agent.get("metadata") : Json {}
+    agentId := agent.text("agent_id")
+    name := labels.text("name") != "" ?
+        labels.text("name") :
+        (labels.text("Name") != "" ? labels.text("Name") : agentId)
+    base := makeExtraBase(
+        accountId,
+        projectId,
+        agentConfigType(),
+        agentId,
+        name,
+        agent.text("created_at"),
+        agent.text("updated_at")
+    )
+    thinkObj := block.get("think")
+    funcs := thinkObj.kind() == "object" ? thinkObj.rows("functions") : []
+    return base.set("fields", Json {
+        agentId,
+        labels: formatLabels(labels),
+        listen: describeProvider(block.get("listen").get("provider")),
+        think: describeProvider(thinkObj.get("provider")),
+        speak: describeProvider(speak.get("provider")),
+        greeting: block.text("greeting"),
+        prompt: thinkObj.text("prompt"),
+        functionCount: funcs.length,
+        createdAt: agent.text("created_at"),
+        updatedAt: agent.text("updated_at")
+    }).set("resolvedOutputs", Json {
+        agentId,
+        __config__: block.pretty()
+    })
+}
+
+export func mapAgentVariable(accountId: string, projectId: string, variable: Json) Json {
+    varId := variable.text("variable_id")
+    keyStr := variable.text("key") != "" ? variable.text("key") : varId
+    base := makeExtraBase(
+        accountId,
+        projectId,
+        agentVariableType(),
+        varId,
+        keyStr,
+        variable.text("created_at"),
+        variable.text("updated_at")
+    )
+    return base.set("fields", Json {
+        key: keyStr,
+        value: showVariableValue(variable.get("value")),
+        variableId: varId,
+        createdAt: variable.text("created_at"),
+        updatedAt: variable.text("updated_at")
+    }).set("resolvedOutputs", Json {
+        variableId: varId,
+        key: keyStr
+    })
+}
+
+export func mapPurchase(accountId: string, projectId: string, order: Json) Json {
+    amount := order.get("amount").kind() == "number" ? order.num("amount") : 0
+    units := order.text("units")
+    orderType := order.text("order_type")
+    orderId := order.text("order_id")
+    displayName := trim(fixed(amount, 2) + " " + toUpper(units) + " " + orderType)
+    base := makeExtraBase(
+        accountId,
+        projectId,
+        purchaseType(),
+        orderId,
+        displayName,
+        order.text("created"),
+        ""
+    )
+    return base.set("fields", Json {
+        orderId,
+        amount,
+        units,
+        orderType,
+        created: order.text("created"),
+        expiration: order.text("expiration")
+    }).set("resolvedOutputs", Json {
+        orderId,
+        amount: "" + amount
+    })
+}
+
+export func mapDistributionCredential(accountId: string, projectId: string, entry: Json) Json {
+    cred := entry.get("distribution_credentials")
+    credId := cred.text("distribution_credentials_id")
+    comment := cred.text("comment")
+    var scopes: string[] = []
+    for s in cred.rows("scopes") { scopes.push(s.asText()) }
+    base := makeExtraBase(
+        accountId,
+        projectId,
+        distributionCredentialType(),
+        credId,
+        comment != "" ? comment : credId,
+        cred.text("created"),
+        ""
+    )
+    return base.set("fields", Json {
+        credentialId: credId,
+        comment,
+        provider: cred.text("provider"),
+        scopes: join(scopes, ", "),
+        memberEmail: entry.get("member").text("email"),
+        created: cred.text("created")
+    }).set("resolvedOutputs", Json {
+        credentialId: credId
+    })
+}
+
+export func listExtraForProject(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    projectId: string
+) Json {
+    p := pathEncode(projectId)
+    if typeId == agentConfigType() {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/agents", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "agents", "/v1/projects/{project_id}/agents")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for a in rowsRes.rows("items") { out.push(mapAgentConfig(accountId, projectId, a)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == agentVariableType() {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/agent-variables", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "variables", "/v1/projects/{project_id}/agent-variables")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for v in rowsRes.rows("items") { out.push(mapAgentVariable(accountId, projectId, v)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == purchaseType() {
+        path := "/v1/projects/{project_id}/purchases"
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/purchases", Json { limit: maxPurchases() })
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "orders", path)
+        if !rowsRes.flag("ok") { return rowsRes }
+        orders := rowsRes.rows("items")
+        if orders.length >= maxPurchases() {
+            truncErr := listTruncatedError("Deepgram", path, orders.length, 0, maxPurchases())
+            return Json { ok: false, error: truncErr.errorMessage() }
+        }
+        var out: Json[] = []
+        for o in orders { out.push(mapPurchase(accountId, projectId, o)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == distributionCredentialType() {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/self-hosted/distribution/credentials", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "distribution_credentials", "/v1/projects/{project_id}/self-hosted/distribution/credentials")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for c in rowsRes.rows("items") { out.push(mapDistributionCredential(accountId, projectId, c)) }
+        return Json { ok: true, items: out }
+    }
+    return Json { ok: false, error: "Deepgram plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+export func getExtraResource(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    parts := splitChildId(resourceId)
+    projectId := parts.text("projectId")
+    childId := parts.text("childId")
+    p := pathEncode(projectId)
+
+    if typeId == agentConfigType() {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/agents/" + pathEncode(childId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapAgentConfig(accountId, projectId, res.get("body")) }
+    }
+    if typeId == agentVariableType() {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/agent-variables/" + pathEncode(childId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapAgentVariable(accountId, projectId, res.get("body")) }
+    }
+    if typeId == distributionCredentialType() {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + p + "/self-hosted/distribution/credentials/" + pathEncode(childId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapDistributionCredential(accountId, projectId, res.get("body")) }
+    }
+
+    siblingsRes := listExtraForProject(apiKey, caCert, http, typeId, accountId, projectId)
+    if !siblingsRes.flag("ok") { return siblingsRes }
+    for item in siblingsRes.rows("items") {
+        if item.text("id") == resourceId {
+            return Json { ok: true, item }
+        }
+    }
+    return Json { ok: false, error: "Deepgram plugin: resource " + typeId + "/" + resourceId + " not found" }
+}
+
+export func fetchThinkModels(apiKey: string, caCert: string, http: HttpHostServices) Json[] {
+    res := dgRequest(
+        deepgramAgentHost(),
+        apiKey,
+        caCert,
+        http,
+        "GET",
+        "/v1/agent/settings/think/models",
+        Json {},
+        jsonValue(null)
+    )
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for m in res.get("body").rows("models") {
+        provider := providerTypeStr(m.get("provider"))
+        if provider == "" { continue }
+        mid := m.text("id")
+        mname := m.text("name") != "" ? m.text("name") : mid
+        out.push(Json {
+            id: provider + "::" + mid,
+            label: mname + " (" + provider + ")"
+        })
+    }
+    return out
+}
+
+export func extraCreateConfig(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    typeId: string,
+    catalogue: Json
+) Json {
+    if typeId == agentConfigType() {
+        think := fetchThinkModels(apiKey, caCert, http)
+        var listen: Json[] = [
+            Json { id: "flux-general-en", label: "Flux (English, conversational turn-taking)" }
+        ]
+        for m in catalogue.rows("stt") {
+            if m.text("id") != "flux-general-en" {
+                listen.push(m)
+            }
+        }
+        var preferredThink = ""
+        if think.length > 0 {
+            preferredThink = think[0].text("id")
+            for t in think {
+                if t.text("id") == "open_ai::gpt-4o-mini" { preferredThink = t.text("id") }
+            }
+        }
+        ttsList := catalogue.rows("tts")
+        var preferredVoice = ""
+        if ttsList.length > 0 {
+            preferredVoice = ttsList[0].text("id")
+            for v in ttsList {
+                if v.text("id") == "aura-2-thalia-en" { preferredVoice = v.text("id") }
+            }
+        }
+
+        var thinkField = Json {
+            key: "thinkModel",
+            label: "LLM",
+            kind: "select",
+            required: true,
+            options: think,
+            description: "Deepgram-managed models. Bring-your-own LLMs go in the advanced block."
+        }
+        if preferredThink != "" {
+            thinkField = thinkField.set("defaultValue", jsonValue(preferredThink))
+        }
+        var speakField = Json {
+            key: "speakVoice",
+            label: "Voice",
+            kind: "select",
+            required: true,
+            options: ttsList
+        }
+        if preferredVoice != "" {
+            speakField = speakField.set("defaultValue", jsonValue(preferredVoice))
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Stored as the configuration's `name` label."
+                    },
+                    Json {
+                        key: "listenModel",
+                        label: "Speech-to-Text Model",
+                        kind: "select",
+                        required: true,
+                        options: listen,
+                        defaultValue: "flux-general-en"
+                    },
+                    thinkField,
+                    Json {
+                        key: "prompt",
+                        label: "Prompt",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        description: "System prompt for the agent (up to 25,000 characters on managed LLMs)."
+                    },
+                    speakField,
+                    Json {
+                        key: "greeting",
+                        label: "Greeting",
+                        kind: "text",
+                        required: false,
+                        description: "What the agent says first. Leave blank to wait for the caller."
+                    },
+                    Json {
+                        key: "labels",
+                        label: "Labels",
+                        kind: "text",
+                        required: false,
+                        placeholder: "team=support, env=prod",
+                        description: "Extra metadata as comma-separated key=value pairs."
+                    },
+                    Json {
+                        key: "configJson",
+                        label: "Advanced: Agent Block (JSON)",
+                        kind: "code",
+                        required: false,
+                        description: "Optional. A full `agent` block from a Settings message; when set it replaces the fields above, so functions, custom LLM endpoints and other providers can be stored too."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == agentVariableType() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "key",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "SUPPORT_PHONE",
+                        description: "Referenced from a configuration as DG_<NAME>; the DG_ prefix is added for you."
+                    },
+                    Json {
+                        key: "value",
+                        label: "Value",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        description: "Plain text, or any JSON value (object, array, number) to substitute."
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Deepgram plugin: no create config for type \"" + typeId + "\"" }
+}
+
+export func createExtraResource(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    projectId: string,
+    fields: Json
+) Json {
+    p := pathEncode(projectId)
+
+    if typeId == agentConfigType() {
+        var metadata = parseLabels(fields.text("labels"))
+        name := trim(fields.text("name"))
+        if name != "" { metadata = metadata.set("name", jsonValue(name)) }
+
+        var configStr = ""
+        advanced := trim(fields.text("configJson"))
+        if advanced != "" {
+            parsed := readJson(advanced)
+            if !parsed.exists() || parsed.kind() == "missing" {
+                return Json { ok: false, error: "Deepgram plugin: the advanced agent block is not valid JSON" }
+            }
+            innerAgent := parsed.kind() == "object" && parsed.get("agent").kind() == "object" ?
+                parsed.get("agent") :
+                parsed
+            configStr = innerAgent.encode()
+        } else {
+            thinkParts := split(fields.text("thinkModel"), "::")
+            thinkType := thinkParts.length > 0 ? thinkParts[0] : ""
+            thinkModel := thinkParts.length > 1 ? thinkParts[1] : ""
+            listenModel := fields.text("listenModel") != "" ? fields.text("listenModel") : "flux-general-en"
+            promptText := trim(fields.text("prompt"))
+            if thinkType == "" || thinkModel == "" {
+                return Json { ok: false, error: "Deepgram plugin: pick an LLM" }
+            }
+            if promptText == "" {
+                return Json { ok: false, error: "Deepgram plugin: a prompt is required" }
+            }
+            var listenProv = Json { "type": "deepgram", model: listenModel }
+            if startsWith(listenModel, "flux") {
+                listenProv = listenProv.set("version", jsonValue("v2"))
+            }
+            voice := fields.text("speakVoice") != "" ? fields.text("speakVoice") : "aura-2-thalia-en"
+            var block = Json {
+                listen: Json { provider: listenProv },
+                think: Json {
+                    provider: Json { "type": thinkType, model: thinkModel },
+                    prompt: promptText
+                },
+                speak: Json {
+                    provider: Json { "type": "deepgram", model: voice }
+                }
+            }
+            greeting := trim(fields.text("greeting"))
+            if greeting != "" { block = block.set("greeting", jsonValue(greeting)) }
+            configStr = block.encode()
+        }
+
+        var body = Json { config: configStr }
+        if metadata.keys().length > 0 {
+            body = body.set("metadata", metadata)
+        }
+        res := dgPost(apiKey, caCert, http, "/v1/projects/" + p + "/agents", Json {}, body)
+        if !res.flag("ok") { return res }
+        var created = res.get("body")
+        if created.kind() == "object" && !created.get("metadata").present() && metadata.keys().length > 0 {
+            created = created.set("metadata", metadata)
+        }
+        return Json { ok: true, item: mapAgentConfig(accountId, projectId, created) }
+    }
+
+    if typeId == agentVariableType() {
+        vKey := variableKey(fields.text("key"))
+        if vKey == "" || vKey == "DG_" {
+            return Json { ok: false, error: "Deepgram plugin: a variable name is required" }
+        }
+        res := dgPost(apiKey, caCert, http, "/v1/projects/" + p + "/agent-variables", Json {}, Json {
+            key: vKey,
+            value: readVariableValue(fields.text("value"))
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapAgentVariable(accountId, projectId, res.get("body")) }
+    }
+
+    return Json { ok: false, error: "Deepgram plugin: cannot create type \"" + typeId + "\"" }
+}
+
+export func updateExtraResource(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    fields: Json
+) Json {
+    parts := splitChildId(resourceId)
+    projectId := parts.text("projectId")
+    childId := parts.text("childId")
+    p := pathEncode(projectId)
+
+    if typeId == agentConfigType() {
+        if !fields.get("labels").exists() {
+            return getExtraResource(apiKey, caCert, http, typeId, resourceId, accountId)
+        }
+        metadata := parseLabels(fields.text("labels"))
+        res := dgPut(apiKey, caCert, http, "/v1/projects/" + p + "/agents/" + pathEncode(childId), Json {}, Json {
+            metadata
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapAgentConfig(accountId, projectId, res.get("body")) }
+    }
+
+    if typeId == agentVariableType() {
+        if !fields.get("value").exists() {
+            return getExtraResource(apiKey, caCert, http, typeId, resourceId, accountId)
+        }
+        res := dgPatch(apiKey, caCert, http, "/v1/projects/" + p + "/agent-variables/" + pathEncode(childId), Json {}, Json {
+            value: readVariableValue(fields.text("value"))
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapAgentVariable(accountId, projectId, res.get("body")) }
+    }
+
+    return Json { ok: false, error: "Deepgram plugin: cannot update type \"" + typeId + "\"" }
+}
+
+export func deleteExtraResource(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string
+) Json {
+    parts := splitChildId(resourceId)
+    projectId := parts.text("projectId")
+    childId := parts.text("childId")
+    p := pathEncode(projectId)
+    c := pathEncode(childId)
+
+    if typeId == agentConfigType() {
+        return dgDelete(apiKey, caCert, http, "/v1/projects/" + p + "/agents/" + c, Json {})
+    }
+    if typeId == agentVariableType() {
+        return dgDelete(apiKey, caCert, http, "/v1/projects/" + p + "/agent-variables/" + c, Json {})
+    }
+    if typeId == distributionCredentialType() {
+        return dgDelete(apiKey, caCert, http, "/v1/projects/" + p + "/self-hosted/distribution/credentials/" + c, Json {})
+    }
+    return Json { ok: false, error: "Deepgram plugin: cannot delete type \"" + typeId + "\"" }
+}
+
+func requestFilterList() Json[] {
+    return [
+        Json { id: "all requests", params: Json {} },
+        Json { id: "failed", params: Json { status: "failed" } },
+        Json { id: "listen", params: Json { endpoint: "listen" } },
+        Json { id: "speak", params: Json { endpoint: "speak" } },
+        Json { id: "agent", params: Json { endpoint: "agent" } },
+        Json { id: "read", params: Json { endpoint: "read" } }
+    ]
+}
+
+export func fetchRequestLog(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    projectId: string,
+    params: Json
+) Json {
+    filters := requestFilterList()
+    wanted := params.text("container")
+    var chosen = filters[0]
+    var containers: string[] = []
+    for f in filters {
+        fid := f.text("id")
+        containers.push(fid)
+        if fid == wanted { chosen = f }
+    }
+    tailVal := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 0
+    lim := min(maxRequestLines(), max(1, tailVal > 0 ? tailVal : defaultRequestLines()))
+
+    var query = Json { limit: lim, page: 0 }
+    filterParams := chosen.get("params")
+    for k in filterParams.keys() {
+        query = query.set(k, filterParams.get(k))
+    }
+
+    res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/requests", query)
+    if !res.flag("ok") { return res }
+
+    rawRows := res.get("body").rows("requests")
+    ordered := sorted(rawRows, (a: Json, b: Json) => compareText(a.text("created"), b.text("created")))
+    var lines: string[] = []
+    for r in ordered {
+        respObj := r.get("response")
+        details := respObj.get("details")
+        var bits: string[] = []
+        if r.text("created") != "" { bits.push(r.text("created")) }
+        codeVal := respObj.get("code").present() ? respObj.text("code") : (r.get("code").present() ? r.text("code") : "-")
+        bits.push(codeVal)
+        if details.text("method") != "" { bits.push(details.text("method")) }
+        if r.text("path") != "" { bits.push(r.text("path")) }
+        dep := respObj.text("deployment") != "" ? respObj.text("deployment") : r.text("deployment")
+        if dep != "" { bits.push(dep) }
+        if details.get("duration").kind() == "number" {
+            bits.push(fixed(details.num("duration"), 1) + "s audio")
+        }
+        if details.get("usd").kind() == "number" {
+            bits.push("$" + fixed(details.num("usd"), 4))
+        }
+        if r.text("request_id") != "" { bits.push("request=" + r.text("request_id")) }
+        if r.text("api_key_id") != "" { bits.push("key=" + r.text("api_key_id")) }
+        lines.push(join(bits, "  "))
+    }
+    text := lines.length > 0 ? join(lines, "\n") + "\n" : "No requests match this filter.\n"
+    return Json {
+        ok: true,
+        result: Json {
+            text,
+            containers,
+            activeContainer: chosen.text("id")
+        }
+    }
+}
+
+export func extraStats(resource: Json) Json[] {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    if rt == agentConfigType() {
+        return [
+            Json { label: "Listen", value: f.text("listen") != "" ? f.text("listen") : "—" },
+            Json { label: "Think", value: f.text("think") != "" ? f.text("think") : "—" },
+            Json { label: "Speak", value: f.text("speak") != "" ? f.text("speak") : "—" }
+        ]
+    }
+    if rt == agentVariableType() {
+        return [
+            Json { label: "Name", value: f.text("key") },
+            Json { label: "Updated", value: f.text("updatedAt") != "" ? f.text("updatedAt") : "—" }
+        ]
+    }
+    if rt == purchaseType() {
+        amt := f.get("amount").kind() == "number" ? f.num("amount") : 0
+        return [
+            Json { label: "Amount", value: fixed(amt, 2) + " " + toUpper(f.text("units")) },
+            Json { label: "Type", value: f.text("orderType") != "" ? f.text("orderType") : "—" },
+            Json { label: "Expires", value: f.text("expiration") != "" ? f.text("expiration") : "Never" }
+        ]
+    }
+    if rt == distributionCredentialType() {
+        return [
+            Json { label: "Provider", value: f.text("provider") != "" ? f.text("provider") : "—" },
+            Json { label: "Scopes", value: f.text("scopes") != "" ? f.text("scopes") : "—" }
+        ]
+    }
+    return []
+}
+
+func makeKvItem(k: string, v: Json, copyable: bool) Json {
+    var item = Json { key: k, value: v.asText() }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func pushIfPresent(items: Json[], k: string, v: Json, copyable: bool) void {
+    if !v.present() || v.kind() == "null" { return }
+    if v.kind() == "string" && v.asText() == "" { return }
+    items.push(makeKvItem(k, v, copyable))
+}
+
+export func renderExtraDetail(resource: Json) Json {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+
+    if rt == agentConfigType() {
+        config := resource.get("resolvedOutputs").text("__config__")
+        var items: Json[] = []
+        pushIfPresent(items, "Agent ID", f.get("agentId"), true)
+        pushIfPresent(items, "Listen", f.get("listen"), false)
+        pushIfPresent(items, "Think", f.get("think"), false)
+        pushIfPresent(items, "Speak", f.get("speak"), false)
+        pushIfPresent(items, "Greeting", f.get("greeting"), false)
+        pushIfPresent(items, "Functions", f.get("functionCount"), false)
+        lblStr := f.text("labels") != "" ? f.text("labels") : "None"
+        items.push(Json { key: "Labels", value: lblStr })
+        pushIfPresent(items, "Created", f.get("createdAt"), false)
+        pushIfPresent(items, "Updated", f.get("updatedAt"), false)
+
+        var sections: Json[] = [
+            Json {
+                kind: "section",
+                title: "Agent",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Send this agent_id in a Settings message instead of the full agent block. Only labels can be edited; to change the configuration, create a new one and delete this one."
+                    }
+                ]
+            }
+        ]
+        if f.text("prompt") != "" {
+            sections.push(Json {
+                kind: "section",
+                title: "Prompt",
+                children: [
+                    Json { kind: "text", content: f.text("prompt"), copyable: true }
+                ]
+            })
+        }
+        if config != "" {
+            sections.push(Json {
+                kind: "section",
+                title: "Agent Block",
+                children: [
+                    Json { kind: "text", content: config, variant: "mono", copyable: true }
+                ]
+            })
+        }
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Deepgram Voice Agent configuration",
+            status: Json { kind: "status-dot", status: "healthy" },
+            sections
+        }
+    }
+
+    if rt == agentVariableType() {
+        var items: Json[] = []
+        pushIfPresent(items, "Name", f.get("key"), true)
+        pushIfPresent(items, "Variable ID", f.get("variableId"), true)
+        pushIfPresent(items, "Created", f.get("createdAt"), false)
+        pushIfPresent(items, "Updated", f.get("updatedAt"), false)
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Deepgram Voice Agent variable",
+            status: Json { kind: "status-dot", status: "healthy" },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Variable",
+                    children: [
+                        Json { kind: "key-value-list", items },
+                        Json { kind: "text", content: f.text("value"), variant: "mono", copyable: true },
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "Reference it from an agent configuration by name; Deepgram substitutes the value when a session starts. Configurations are listed with their placeholders, not the substituted values."
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+
+    if rt == purchaseType() {
+        amt := f.get("amount").kind() == "number" ? f.num("amount") : 0
+        var items: Json[] = []
+        pushIfPresent(items, "Order ID", f.get("orderId"), true)
+        items.push(Json { key: "Amount", value: fixed(amt, 2) + " " + toUpper(f.text("units")) })
+        pushIfPresent(items, "Type", f.get("orderType"), false)
+        pushIfPresent(items, "Created", f.get("created"), false)
+        items.push(Json { key: "Expires", value: f.text("expiration") != "" ? f.text("expiration") : "Never" })
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Deepgram purchase order",
+            status: Json {
+                kind: "status-dot",
+                status: "info",
+                label: f.text("orderType") != "" ? f.text("orderType") : "order"
+            },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Order",
+                    children: [Json { kind: "key-value-list", items }]
+                }
+            ]
+        }
+    }
+
+    var items: Json[] = []
+    pushIfPresent(items, "Credential ID", f.get("credentialId"), true)
+    pushIfPresent(items, "Comment", f.get("comment"), false)
+    pushIfPresent(items, "Provider", f.get("provider"), false)
+    pushIfPresent(items, "Scopes", f.get("scopes"), false)
+    pushIfPresent(items, "Created by", f.get("memberEmail"), false)
+    pushIfPresent(items, "Created", f.get("created"), false)
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Deepgram self-hosted distribution credentials",
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: f.text("provider") != "" ? f.text("provider") : "quay"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Credentials",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Container registry credentials for pulling Deepgram self-hosted images. The username and secret are only shown when they are created in the Deepgram Console; deleting revokes them immediately."
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+export func renderExtraSidebar(resource: Json) Json {
+    rt := resource.text("resourceTypeId")
+    f := resource.get("fields")
+    label := rt == agentConfigType() ? "Agent" :
+        (rt == agentVariableType() ? "Variable" :
+        (rt == purchaseType() ? (f.text("orderType") != "" ? f.text("orderType") : "Order") : "Self-hosted"))
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info", label }
+    }
+}

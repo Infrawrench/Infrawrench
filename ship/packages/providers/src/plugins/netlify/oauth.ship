@@ -1,0 +1,35 @@
+import { trim } from "std/str"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func nonEmptyText(val: Json) string {
+    if val.kind() != "string" { return "" }
+    return trim(val.asText())
+}
+
+export func completeNetlifyOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    if accessToken == "" { return Json {} }
+    res := typedRestRequest(Json {
+        vendor: "Netlify",
+        url: "https://api.netlify.com/api/v1/user",
+        errorPath: "/user",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return Json {} }
+    user := res.get("body")
+    if user.kind() != "object" { return Json {} }
+    var name = nonEmptyText(user.get("full_name"))
+    if name == "" { name = nonEmptyText(user.get("email")) }
+    if name == "" { name = nonEmptyText(user.get("slug")) }
+    if name != "" {
+        return Json { accountName: name }
+    }
+    return Json {}
+}

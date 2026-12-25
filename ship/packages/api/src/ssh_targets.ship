@@ -1,0 +1,30 @@
+import { toLower } from "std/str"
+import { tagsOf } from "./tags"
+
+export struct SshTarget {
+    // Empty when it has no address, or cannot be reached over SSH at all.
+    host: string
+    user: string
+    running: bool
+    tags: string[]
+}
+
+// Where to reach a resource over SSH, as its type describes.
+export func sshTargetOf(kind: Json, fields: Json, outputs: Json) SshTarget {
+    end := kind.get("sshEndpoint")
+    var tags: string[] = []
+    if end.kind() != "object" { return SshTarget { host: "", user: "", running: false, tags } }
+    key := end.text("hostOutputKey")
+    host := outputs.get(key).present() ? outputs.get(key).asText() : fields.get(key).asText()
+    var running = true
+    when := end.get("runningWhen")
+    if when.present() { running = toLower(fields.get(when.text("fieldKey")).asText()) == toLower(when.text("value")) }
+    var user = end.text("defaultUsername") != "" ? end.text("defaultUsername") : "root"
+    if end.text("usernameFieldKey") != "" && fields.text(end.text("usernameFieldKey")) != "" { user = fields.text(end.text("usernameFieldKey")) }
+    found := tagsOf(fields)
+    for name in found.keys() {
+        value := found.getOr(name, "")
+        tags.push(value != "" ? name + ":" + value : name)
+    }
+    return SshTarget { host, user, running, tags }
+}

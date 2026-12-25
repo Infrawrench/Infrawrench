@@ -1,0 +1,17 @@
+import { matchPath, queryParam } from "std/router"
+import { signOut } from "../workspace/SignOut"
+import { findSettingsSection } from "@infrawrench/ship-ui-core/settings"
+import { SecurityHost } from "../components/settings/profile/Host"
+import { Workspace } from "../state/Workspace"
+
+export func ProfileSecurity(app: Workspace) {
+    settingsSection := findSettingsSection(queryParam(app.nav.route, "section")).key
+    settingsKey := matchPath("/settings", app.nav.route) && app.session.orgId != "" ? app.session.orgId + ":" + settingsSection + (settingsSection == "paging" ? ":" + app.settings.notificationView : "") : ""
+    return (
+        <SecurityHost revision={app.settings.revision} token={settingsKey != "" && settingsSection == "" ? app.session.token : ""}
+            email={app.profile.details.email} data={app.profile.access} intent={app.profile.securityIntent}
+            act={(action: Json) => { app.profile.securityIntent = action }} update={(value: Json) => { app.profile.access = value }}
+            deleted={() => { signOut(app,"Account deleted") }}
+        />
+    )
+}

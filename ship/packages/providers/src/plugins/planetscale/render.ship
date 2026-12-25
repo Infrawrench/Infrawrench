@@ -1,0 +1,571 @@
+import { jsonValue } from "std/json"
+import { replace, contains, join } from "std/str"
+import { includes } from "std/collections"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { psMetricsCapability } from "./metrics"
+
+export func psRegionsTable() Json {
+    return Json {
+        "us-east": Json { location: "AWS us-east-1 (N. Virginia)", flag: "🇺🇸" },
+        "us-west": Json { location: "AWS us-west-2 (Oregon)", flag: "🇺🇸" },
+        "eu-west": Json { location: "AWS eu-west-1 (Ireland)", flag: "🇮🇪" },
+        "eu-central": Json { location: "AWS eu-central-1 (Frankfurt)", flag: "🇩🇪" },
+        "ap-south": Json { location: "AWS ap-south-1 (Mumbai)", flag: "🇮🇳" },
+        "ap-southeast": Json { location: "AWS ap-southeast-1 (Singapore)", flag: "🇸🇬" },
+        "ap-northeast": Json { location: "AWS ap-northeast-1 (Tokyo)", flag: "🇯🇵" },
+        "sa-east": Json { location: "AWS sa-east-1 (São Paulo)", flag: "🇧🇷" },
+        "ap-southeast-2": Json { location: "AWS ap-southeast-2 (Sydney)", flag: "🇦🇺" }
+    }
+}
+
+export func formatRegion(slug: string) string {
+    tbl := psRegionsTable()
+    info := tbl.get(slug)
+    if info.kind() == "object" {
+        return info.text("flag") + " " + info.text("location")
+    }
+    return slug
+}
+
+export func engineLabel(kind: string) string {
+    if kind == "postgresql" { return "Postgres" }
+    if kind == "neki" { return "Neki (sharded Postgres)" }
+    return "Vitess"
+}
+
+export func databaseStatus(state: string) string {
+    if state == "ready" { return "healthy" }
+    if includes(["pending", "importing", "import_ready", "awaiting_import", "awakening"], state) {
+        return "provisioning"
+    }
+    if state == "sleeping" || state == "sleep_in_progress" {
+        return "degraded"
+    }
+    return "error"
+}
+
+func joinSlash(a: string, b: string) string {
+    var parts: string[] = []
+    if a != "" { parts.push(a) }
+    if b != "" { parts.push(b) }
+    return join(parts, "/")
+}
+
+func fieldOrDash(f: Json, key: string) string {
+    v := f.get(key)
+    if !v.present() || v.kind() == "null" { return "—" }
+    s := v.asText()
+    return s != "" ? s : "—"
+}
+
+func renderDatabaseDetail(resource: Json) Json {
+    f := resource.get("fields")
+    state := f.text("state")
+    kind := f.text("kind") != "" ? f.text("kind") : "mysql"
+    vitess := kind == "mysql"
+    regionRaw := f.get("region").present() ? f.text("region") : "—"
+
+    var overviewItems: Json[] = [
+        Json { key: "Engine", value: engineLabel(kind) },
+        Json { key: "Region", value: formatRegion(regionRaw) },
+        Json { key: "State", value: state != "" ? state : "—" }
+    ]
+    if f.text("plan") != "" {
+        overviewItems.push(Json { key: "Plan", value: f.text("plan") })
+    }
+    overviewItems.push(Json { key: "Default Branch", value: fieldOrDash(f, "defaultBranch") })
+    if f.text("htmlUrl") != "" {
+        overviewItems.push(Json { key: "Dashboard", value: f.text("htmlUrl") })
+    }
+    overviewItems.push(Json { key: "Created", value: f.get("createdAt").present() ? f.text("createdAt") : "—" })
+    overviewItems.push(Json { key: "Updated", value: f.get("updatedAt").present() ? f.text("updatedAt") : "—" })
+
+    var settingItems: Json[] = [
+        Json { key: "Deletion Protection", value: f.flag("deletionProtected") ? "On" : "Off" },
+        Json { key: "Require Deploy Approval", value: f.flag("requireApprovalForDeploy") ? "On" : "Off" },
+        Json { key: "Restrict Branch Region", value: f.flag("restrictBranchRegion") ? "On" : "Off" },
+        Json { key: "Production Web Console", value: f.flag("productionBranchWebConsole") ? "On" : "Off" },
+        Json { key: "Insights Full Queries", value: f.flag("insightsRawQueries") ? "On" : "Off" }
+    ]
+    if vitess {
+        settingItems.push(Json { key: "Data Branching", value: f.flag("allowDataBranching") ? "On" : "Off" })
+        settingItems.push(Json { key: "Foreign Keys", value: f.flag("foreignKeysEnabled") ? "On" : "Off" })
+        settingItems.push(Json { key: "Copy Migration Data", value: f.flag("automaticMigrations") ? "On" : "Off" })
+        settingItems.push(Json { key: "Migration Framework", value: fieldOrDash(f, "migrationFramework") })
+    }
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if f.text("htmlUrl") != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open in PlanetScale",
+            action: Json { "type": "open-url", url: f.text("htmlUrl") }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PlanetScale " + engineLabel(kind) + " Database", formatRegion(f.text("region"))]),
+        status: Json { kind: "status-dot", status: databaseStatus(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Overview",
+                children: [Json { kind: "key-value-list", items: overviewItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Settings",
+                children: [Json { kind: "key-value-list", items: settingItems }]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderBranchDetail(resource: Json) Json {
+    f := resource.get("fields")
+    ready := f.flag("ready")
+    production := f.flag("production")
+    kind := f.text("kind") != "" ? f.text("kind") : "mysql"
+    postgres := kind == "postgresql"
+    safe := f.flag("safeMigrations")
+
+    var actions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if production {
+        actions.push(Json {
+            kind: "action",
+            label: "Demote to Development",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "demote",
+                confirmMessage: "Demote this production branch to a development branch? It loses production protections such as automatic backups and high availability.",
+                successMessage: "Branch demoted."
+            }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Promote to Production",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "promote",
+                confirmMessage: "Promote this branch to production?",
+                successMessage: "Branch promoted."
+            }
+        })
+    }
+
+    if !postgres && production {
+        if safe {
+            actions.push(Json {
+                kind: "action",
+                label: "Disable Safe Migrations",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "disable-safe-migrations",
+                    confirmMessage: "Disable safe migrations? Direct DDL will be allowed on this production branch.",
+                    successMessage: "Safe migrations disabled."
+                }
+            })
+        } else {
+            actions.push(Json {
+                kind: "action",
+                label: "Enable Safe Migrations",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "enable-safe-migrations",
+                    successMessage: "Safe migrations enabled."
+                }
+            })
+        }
+    }
+
+    var infoItems: Json[] = [
+        Json { key: "Database", value: f.get("databaseName").present() ? f.text("databaseName") : "—" },
+        Json { key: "Engine", value: engineLabel(kind) },
+        Json { key: "Production", value: production ? "Yes" : "No" },
+        Json { key: "Ready", value: ready ? "Yes" : "No" }
+    ]
+    if !postgres {
+        infoItems.push(Json { key: "Safe Migrations", value: safe ? "Enabled" : "Disabled" })
+    }
+    infoItems.push(Json { key: "Deletion Protection", value: f.flag("deletionProtected") ? "On" : "Off" })
+    if f.text("clusterName") != "" {
+        infoItems.push(Json { key: "Cluster", value: f.text("clusterName") })
+    }
+    if f.text("region") != "" {
+        infoItems.push(Json { key: "Region", value: formatRegion(f.text("region")) })
+    }
+    if f.text("parentBranch") != "" {
+        infoItems.push(Json { key: "Branched From", value: f.text("parentBranch") })
+    }
+    infoItems.push(Json { key: "Created", value: f.get("createdAt").present() ? f.text("createdAt") : "—" })
+
+    defaultQuery := postgres ?
+        "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema');" :
+        "SHOW TABLES;"
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PlanetScale Branch", f.text("databaseName")]),
+        status: Json {
+            kind: "status-dot",
+            status: ready ? "healthy" : "provisioning"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Branch Info",
+                children: [Json { kind: "key-value-list", items: infoItems }]
+            }
+        ],
+        headerActions: actions,
+        sqlEditor: Json {
+            connectionStringOutputKey: "connectionString",
+            defaultQuery
+        },
+        metricsCapability: psMetricsCapability(),
+        logs: Json { defaultTailLines: 50 }
+    }
+}
+
+func renderPasswordDetail(resource: Json) Json {
+    f := resource.get("fields")
+    expired := f.flag("expired")
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if f.flag("renewable") {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Renew",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "renew",
+                successMessage: "Password renewed for another TTL period."
+            }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PlanetScale Password", joinSlash(f.text("databaseName"), f.text("branchName"))]),
+        status: Json { kind: "status-dot", status: expired ? "error" : "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Password",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Database", value: f.get("databaseName").present() ? f.text("databaseName") : "—" },
+                            Json { key: "Branch", value: f.get("branchName").present() ? f.text("branchName") : "—" },
+                            Json { key: "Role", value: f.get("role").present() ? f.text("role") : "—" },
+                            Json { key: "Username", value: f.get("username").present() ? f.text("username") : "—" },
+                            Json { key: "Host", value: f.get("host").present() ? f.text("host") : "—" },
+                            Json { key: "Replica", value: f.flag("replica") ? "Yes" : "No" },
+                            Json { key: "Allowed CIDRs", value: f.text("cidrs") != "" ? f.text("cidrs") : "Any" },
+                            Json { key: "Expired", value: expired ? "Yes" : "No" },
+                            Json { key: "Expires", value: f.text("expiresAt") != "" ? f.text("expiresAt") : "Never" },
+                            Json { key: "Created", value: f.get("createdAt").present() ? f.text("createdAt") : "—" },
+                            Json { key: "Last Used", value: f.get("lastUsedAt").present() ? f.text("lastUsedAt") : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderRoleDetail(resource: Json) Json {
+    f := resource.get("fields")
+    expired := f.flag("expired")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PlanetScale Postgres Role", joinSlash(f.text("databaseName"), f.text("branchName"))]),
+        status: Json { kind: "status-dot", status: expired ? "error" : "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Role",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Username", value: fieldOrDash(f, "username") },
+                            Json { key: "Host", value: fieldOrDash(f, "host") },
+                            Json { key: "Inherited Roles", value: f.text("inheritedRoles") != "" ? f.text("inheritedRoles") : "None" },
+                            Json { key: "Default Role", value: f.flag("default") ? "Yes" : "No" },
+                            Json { key: "Require WHERE on DELETE", value: fieldOrDash(f, "requireWhereOnDelete") },
+                            Json { key: "Require WHERE on UPDATE", value: fieldOrDash(f, "requireWhereOnUpdate") },
+                            Json { key: "Expires", value: f.text("expiresAt") != "" ? f.text("expiresAt") : "Never" },
+                            Json { key: "Created", value: fieldOrDash(f, "createdAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Renew",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "renew",
+                    successMessage: "Role renewed for another TTL period."
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Reset Password",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "reset-password",
+                    confirmMessage: "Reset this role's password? Clients using the current password stop connecting until they are given the new one.",
+                    successMessage: "Password reset. Create a new role to receive a password you can copy."
+                },
+                variant: "danger"
+            }
+        ]
+    }
+}
+
+func drAction(label: string, actionId: string, successMessage: string, confirmMessage: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    var node = Json { kind: "action", label, action: act }
+    if danger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func renderDeployRequestDetail(resource: Json) Json {
+    f := resource.get("fields")
+    state := f.text("state") != "" ? f.text("state") : "open"
+    deploymentState := f.text("deploymentState")
+    open := state == "open"
+    activeDeployStates := ["queued", "submitting", "in_progress", "pending_cutover"]
+
+    var actions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if open && deploymentState == "ready" {
+        actions.push(drAction(
+            "Deploy",
+            "deploy",
+            "Deploy request queued.",
+            "Queue deploy request #" + f.text("number") + " for deployment into " + f.text("intoBranch") + "?",
+            false
+        ))
+    }
+    if deploymentState == "pending_cutover" {
+        actions.push(drAction(
+            "Apply Changes",
+            "apply",
+            "Cutover started.",
+            "Apply the staged schema changes now? This is the cutover for a gated deployment.",
+            false
+        ))
+    }
+    if includes(activeDeployStates, deploymentState) {
+        actions.push(drAction("Cancel Deploy", "cancel", "Deployment cancelled.", "Cancel this deployment?", true))
+    }
+    if deploymentState == "complete_pending_revert" {
+        actions.push(drAction(
+            "Skip Revert Period",
+            "skip-revert",
+            "Revert window closed.",
+            "End the revert window now? The deployed schema becomes permanent.",
+            false
+        ))
+        actions.push(drAction(
+            "Revert",
+            "revert",
+            "Revert started.",
+            "Revert this deployment and restore the previous schema?",
+            true
+        ))
+    }
+    if open && !includes(activeDeployStates, deploymentState) {
+        actions.push(drAction("Close", "close", "Deploy request closed.", "Close this deploy request without deploying?", false))
+    }
+
+    statusKind := state == "deployed" ? "healthy" :
+        contains(deploymentState, "error") ? "error" :
+        state == "closed" ? "degraded" :
+        "info"
+
+    depDisplay := deploymentState != "" ? replace(deploymentState, "_", " ") : "—"
+    opCount := f.get("deployOperationCount").kind() == "number" ? ("" + f.num("deployOperationCount")) : "0"
+
+    var items: Json[] = [
+        Json { key: "Number", value: f.get("number").present() ? f.text("number") : "—" },
+        Json { key: "Database", value: f.get("databaseName").present() ? f.text("databaseName") : "—" },
+        Json { key: "Branch", value: f.get("branch").present() ? f.text("branch") : "—" },
+        Json { key: "Into Branch", value: f.get("intoBranch").present() ? f.text("intoBranch") : "—" },
+        Json { key: "State", value: state },
+        Json { key: "Deployment", value: depDisplay },
+        Json { key: "Approved", value: f.flag("approved") ? "Yes" : "No" },
+        Json { key: "Deployable", value: f.flag("deployable") ? "Yes" : "No" },
+        Json { key: "Operations", value: opCount }
+    ]
+    if f.text("notes") != "" {
+        items.push(Json { key: "Notes", value: f.text("notes") })
+    }
+    items.push(Json { key: "Created", value: f.get("createdAt").present() ? f.text("createdAt") : "—" })
+    items.push(Json { key: "Deployed", value: f.get("deployedAt").present() ? f.text("deployedAt") : "—" })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PlanetScale Deploy Request", f.text("databaseName")]),
+        status: Json { kind: "status-dot", status: statusKind },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Deploy Request",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: actions
+    }
+}
+
+func renderBackupDetail(resource: Json) Json {
+    f := resource.get("fields")
+    state := f.text("state")
+    statusKind := state == "success" ? "healthy" : (state == "failed" ? "error" : "info")
+    var items: Json[] = [
+        Json { key: "Database", value: f.get("databaseName").present() ? f.text("databaseName") : "—" },
+        Json { key: "Branch", value: f.get("branchName").present() ? f.text("branchName") : "—" },
+        Json { key: "State", value: state != "" ? state : "—" },
+        Json { key: "Size", value: f.get("size").present() ? f.text("size") : "—" },
+        Json { key: "Protected", value: f.flag("protected") ? "Yes" : "No" },
+        Json { key: "Required", value: f.flag("required") ? "Yes" : "No" }
+    ]
+    if f.text("policyName") != "" {
+        items.push(Json { key: "Policy", value: f.text("policyName") })
+    }
+    items.push(Json { key: "Created", value: f.get("createdAt").present() ? f.text("createdAt") : "—" })
+    items.push(Json { key: "Started", value: f.get("startedAt").present() ? f.text("startedAt") : "—" })
+    items.push(Json { key: "Completed", value: f.get("completedAt").present() ? f.text("completedAt") : "—" })
+    items.push(Json { key: "Expires", value: f.get("expiresAt").present() ? f.text("expiresAt") : "—" })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["PlanetScale Backup", joinSlash(f.text("databaseName"), f.text("branchName"))]),
+        status: Json { kind: "status-dot", status: statusKind },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Backup",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderWebhookDetail(resource: Json) Json {
+    f := resource.get("fields")
+    enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+    lastOkVal := f.get("lastSentSuccess")
+    hasLastOk := lastOkVal.kind() == "boolean"
+    statusKind := !enabled ? "info" : (hasLastOk && !lastOkVal.asBool() ? "error" : "healthy")
+
+    var items: Json[] = [
+        Json { key: "URL", value: f.get("url").present() ? f.text("url") : "—", copyable: true },
+        Json { key: "Enabled", value: enabled ? "Yes" : "No" },
+        Json { key: "Events", value: fieldOrDash(f, "events") },
+        Json { key: "Authorization Header", value: f.flag("authorizationHeaderConfigured") ? "Set" : "Not set" },
+        Json { key: "Last Delivery", value: f.text("lastSentAt") != "" ? f.text("lastSentAt") : "Never" }
+    ]
+    if hasLastOk {
+        items.push(Json { key: "Last Delivery Result", value: lastOkVal.asBool() ? "Succeeded" : "Failed" })
+    }
+
+    title := f.get("url").present() && f.text("url") != "" ? f.text("url") : resource.text("displayName")
+    return Json {
+        title,
+        subtitle: joinSubtitle(["PlanetScale Webhook", f.text("databaseName")]),
+        status: Json { kind: "status-dot", status: statusKind },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Webhook",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Send Test Event",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "test",
+                    successMessage: "Test event sent."
+                }
+            }
+        ]
+    }
+}
+
+export func renderPlanetScaleDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "ps-database" { return renderDatabaseDetail(resource) }
+    if rtId == "ps-branch" { return renderBranchDetail(resource) }
+    if rtId == "ps-password" { return renderPasswordDetail(resource) }
+    if rtId == "ps-role" { return renderRoleDetail(resource) }
+    if rtId == "ps-deploy-request" { return renderDeployRequestDetail(resource) }
+    if rtId == "ps-backup" { return renderBackupDetail(resource) }
+    if rtId == "ps-webhook" { return renderWebhookDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: rtId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [],
+        headerActions: []
+    }
+}
+
+export func renderPlanetScaleSidebar(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    f := resource.get("fields")
+    if rtId == "ps-database" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: databaseStatus(f.text("state")) }
+        }
+    }
+    if rtId == "ps-branch" {
+        ready := f.flag("ready")
+        production := f.flag("production")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName") + (production ? " (production)" : ""),
+            status: Json { kind: "status-dot", status: ready ? "healthy" : "provisioning" }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

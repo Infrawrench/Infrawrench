@@ -1,0 +1,407 @@
+import { jsonValue } from "std/json"
+import { indexOf, join, len, split, startsWith, substring } from "std/str"
+import { ceil, max } from "std/math"
+import { utf8 } from "std/bytes"
+import { pathEncode, ciJobTag, ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { nfFetch, nfList } from "./api"
+import { percentEscape, percentUnescape } from "./types"
+
+export func ciDefaultPlan() string {
+    return "nf-compute-200"
+}
+
+export func ciDefaultImage() string {
+    return "buildpack-deps:noble-curl"
+}
+
+export func ciDefaultRegion() string {
+    return "europe-west"
+}
+
+const PROJECT_PREFIX = "infrawrench-ci-"
+const JOB_PREFIX = "iwci-"
+const TAGS_PREFIX = "iwci;"
+const DESCRIPTION_MAX = 200
+
+export func launcherScript() string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: decode the job's script and run it.",
+        "base64 -d /iwci/job.b64 > /tmp/iwci-job.sh || { echo \"Infrawrench CI: the image needs base64 (coreutils or busybox)\" >&2; exit 127; }",
+        "exec /bin/sh /tmp/iwci-job.sh",
+        ""
+    ], "\n")
+}
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+func checkKind(kind: string) string {
+    if kind != "container" {
+        return "Northflank runs CI jobs of kind `container` (a job run), not `" + kind + "`."
+    }
+    return ""
+}
+
+export func projectName(region: string) string {
+    return PROJECT_PREFIX + region
+}
+
+export func jobName(spec: Json) string {
+    return JOB_PREFIX + ciComputeKey(spec)
+}
+
+// Returns Json { ok, text, error }
+export func tagsDescription(tags: Json) Json {
+    var pairs: string[] = []
+    if tags.kind() == "object" {
+        for k in tags.keys() {
+            pairs.push(percentEscape(k) + ":" + percentEscape(tags.text(k)))
+        }
+    }
+    text := TAGS_PREFIX + join(pairs, ";")
+    if len(text) > DESCRIPTION_MAX {
+        return Json {
+            ok: false,
+            text: "",
+            error: "The CI job's tags take " + len(text) + " characters, and a Northflank job's description holds " + DESCRIPTION_MAX + "."
+        }
+    }
+    return Json { ok: true, text, error: "" }
+}
+
+// Returns Json object of tags, or null if not ours.
+export func parseTagsDescription(text: string) Json {
+    if !startsWith(text, TAGS_PREFIX) { return jsonValue(null) }
+    body := substring(text, len(TAGS_PREFIX), len(text))
+    var tags = Json {}
+    for pair in split(body, ";") {
+        at := indexOf(pair, ":")
+        if at <= 0 { return jsonValue(null) }
+        k := percentUnescape(substring(pair, 0, at))
+        v := percentUnescape(substring(pair, at + 1, len(pair)))
+        tags = tags.set(k, jsonValue(v))
+    }
+    return tags
+}
+
+// Returns Json { ok, body, error }
+export func jobBody(spec: Json) Json {
+    descRes := tagsDescription(spec.get("tags"))
+    if !descRes.flag("ok") {
+        return Json { ok: false, body: null, error: descRes.text("error") }
+    }
+    script := ciBootstrapWithTools(spec.text("bootstrap"))
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultPlan()
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    deadline := max(60, ceil(spec.num("maxSeconds")))
+
+    launcherB64 := utf8(launcherScript()).base64()
+    scriptB64Once := utf8(script).base64()
+    scriptB64Twice := utf8(scriptB64Once).base64()
+
+    var runtimeFiles = Json {}
+    runtimeFiles = runtimeFiles.set("/iwci/run.sh", Json { data: launcherB64, encoding: "utf-8" })
+    runtimeFiles = runtimeFiles.set("/iwci/job.b64", Json { data: scriptB64Twice, encoding: "utf-8" })
+
+    body := Json {
+        name: jobName(spec),
+        description: descRes.text("text"),
+        billing: Json { deploymentPlan: machine },
+        deployment: Json {
+            external: Json { imagePath: image },
+            docker: Json {
+                configType: "customEntrypointCustomCommand",
+                customEntrypoint: "/bin/sh",
+                customCommand: "/iwci/run.sh"
+            }
+        },
+        runtimeFiles,
+        settings: Json {
+            backoffLimit: 0,
+            runOnSourceChange: "never",
+            activeDeadlineSeconds: deadline
+        }
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+func jobPath(project: string, job: string, rest: string) string {
+    return "/v1/projects/" + pathEncode(project) + "/jobs/" + pathEncode(job) + rest
+}
+
+func handleOf(project: string, job: string, region: string, runId: string) Json {
+    shortRun := len(runId) > 8 ? substring(runId, 0, 8) : runId
+    runPart := runId != "" ? " run " + shortRun : ""
+    var dataObj = Json { project, job }
+    if runId != "" { dataObj = dataObj.set("run", jsonValue(runId)) }
+    return Json {
+        id: runId != "" ? runId : job,
+        region,
+        label: "northflank job " + job + runPart + " (" + project + ")",
+        data: dataObj
+    }
+}
+
+export func northflankCiPreflight(ctx: Json, httpService: HttpHostServices, kind: string, region: string) Json {
+    kindErr := checkKind(kind)
+    if kindErr != "" { return Json { ok: false, error: kindErr } }
+    where := region != "" ? region : ciDefaultRegion()
+    var problems: string[] = []
+    var missing: Json[] = []
+
+    authRes := nfFetch(ctx, httpService, "GET", "/v1/auth", Json { teamScoped: false })
+    if !authRes.flag("ok") {
+        problems.push("Infrawrench could not read the token: " + authRes.text("error"))
+    } else {
+        body := authRes.get("body")
+        data := body.kind() == "object" ? body.get("data") : jsonValue(null)
+        if data.kind() == "object" {
+            if data.text("entityType") == "org" && ctx.text("teamId") == "" {
+                problems.push("This is an organisation token with no team picked. Pick the team on the connection, so jobs run in it.")
+            }
+            pr := data.get("projectRestrictions")
+            if pr.kind() == "object" && pr.flag("enabled") {
+                problems.push("The token's API role is restricted to some projects. CI jobs run in a project named " + projectName(where) + ", which Infrawrench makes; lift the restriction or let the role reach that project.")
+            }
+        }
+    }
+
+    projRes := nfFetch(ctx, httpService, "GET", "/v1/projects", Json { query: Json { per_page: 1 } })
+    if !projRes.flag("ok") {
+        if projRes.num("status") == 403 {
+            missing.push(Json {
+                permission: "Project > Projects > Manage > Read",
+                label: "Find the CI project"
+            })
+        } else {
+            problems.push("Infrawrench could not list projects: " + projRes.text("error"))
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+func ensureProject(ctx: Json, httpService: HttpHostServices, region: string) Json {
+    name := projectName(region)
+    found := nfFetch(ctx, httpService, "GET", "/v1/projects/" + pathEncode(name), Json {})
+    if found.flag("ok") {
+        body := found.get("body")
+        data := body.kind() == "object" ? body.get("data") : jsonValue(null)
+        if data.kind() == "object" && data.text("id") != "" {
+            return Json { ok: true, id: data.text("id") }
+        }
+    } else if found.num("status") != 404 {
+        return Json { ok: false, error: found.text("error") }
+    }
+
+    made := nfFetch(ctx, httpService, "POST", "/v1/projects", Json {
+        body: Json { name, description: "Infrawrench CI jobs", region }
+    })
+    if made.flag("ok") {
+        body := made.get("body")
+        data := body.kind() == "object" ? body.get("data") : jsonValue(null)
+        if data.kind() == "object" && data.text("id") != "" {
+            return Json { ok: true, id: data.text("id") }
+        }
+    } else if made.num("status") != 409 {
+        return Json { ok: false, error: made.text("error") }
+    }
+    return Json { ok: true, id: name }
+}
+
+export func northflankCiStart(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    kindErr := checkKind(spec.text("kind"))
+    if kindErr != "" { return Json { ok: false, error: kindErr } }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Northflank CI jobs here have no GPUs: use another provider for a GPU job." }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    bodyRes := jobBody(spec)
+    if !bodyRes.flag("ok") { return Json { ok: false, error: bodyRes.text("error") } }
+
+    projRes := ensureProject(ctx, httpService, region)
+    if !projRes.flag("ok") { return Json { ok: false, error: projRes.text("error") } }
+    project := projRes.text("id")
+    name := jobName(spec)
+
+    existingRes := nfFetch(ctx, httpService, "GET", jobPath(project, name, ""), Json {})
+    if existingRes.flag("ok") {
+        exBody := existingRes.get("body")
+        exData := exBody.kind() == "object" ? exBody.get("data") : jsonValue(null)
+        tags := parseTagsDescription(exData.kind() == "object" ? exData.text("description") : "")
+        specTags := spec.get("tags")
+        wantJobTag := specTags.kind() == "object" ? specTags.text(ciJobTag()) : ""
+        if tags.kind() != "object" || tags.text(ciJobTag()) != wantJobTag {
+            return Json {
+                ok: false,
+                error: "A Northflank job named " + name + " already exists and is not this CI job's."
+            }
+        }
+        runsRes := nfList(ctx, httpService, jobPath(project, name, "/runs"), "runs", Json {
+            maxPages: 1,
+            partial: true
+        })
+        if !runsRes.flag("ok") { return Json { ok: false, error: runsRes.text("error") } }
+        runs := runsRes.rows("items")
+        if runs.length > 0 && runs[0].text("id") != "" {
+            return Json { ok: true, result: handleOf(project, name, region, runs[0].text("id")) }
+        }
+    } else if existingRes.num("status") != 404 {
+        return Json { ok: false, error: existingRes.text("error") }
+    }
+
+    jobRes := nfFetch(ctx, httpService, "PUT", "/v1/projects/" + pathEncode(project) + "/jobs", Json {
+        body: bodyRes.get("body")
+    })
+    if !jobRes.flag("ok") { return Json { ok: false, error: jobRes.text("error") } }
+    jobData := jobRes.get("body").kind() == "object" ? jobRes.get("body").get("data") : jsonValue(null)
+    jobId := jobData.kind() == "object" && jobData.text("id") != "" ? jobData.text("id") : name
+
+    runRes := nfFetch(ctx, httpService, "POST", jobPath(project, jobId, "/runs"), Json { body: Json {} })
+    if !runRes.flag("ok") { return Json { ok: false, error: runRes.text("error") } }
+    runData := runRes.get("body").kind() == "object" ? runRes.get("body").get("data") : jsonValue(null)
+    runId := runData.kind() == "object" ? runData.text("id") : ""
+    if runId == "" {
+        return Json { ok: false, error: "Northflank did not return the job run's id." }
+    }
+    return Json { ok: true, result: handleOf(project, jobId, region, runId) }
+}
+
+export func northflankCiStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    dataObj := handle.get("data")
+    project := dataObj.kind() == "object" ? dataObj.text("project") : ""
+    job := dataObj.kind() == "object" && dataObj.text("job") != "" ? dataObj.text("job") : handle.text("id")
+    runId := dataObj.kind() == "object" ? dataObj.text("run") : ""
+
+    if runId != "" {
+        runRes := nfFetch(ctx, httpService, "GET", jobPath(project, job, "/runs/" + pathEncode(runId)), Json {})
+        if runRes.flag("ok") {
+            r := runRes.get("body").kind() == "object" ? runRes.get("body").get("data") : Json {}
+            if r.kind() == "object" && r.flag("concluded") {
+                stLabel := r.text("status") != "" ? r.text("status") : "concluded"
+                return Json {
+                    ok: true,
+                    result: Json { state: "stopped", detail: "The run ended: " + stLabel + "." }
+                }
+            }
+            active := r.kind() == "object" && r.num("active") != 0
+            return Json { ok: true, result: Json { state: active ? "running" : "starting" } }
+        } else if runRes.num("status") != 404 {
+            return Json { ok: false, error: runRes.text("error") }
+        }
+    }
+
+    jobRes := nfFetch(ctx, httpService, "GET", jobPath(project, job, ""), Json {})
+    if jobRes.flag("ok") {
+        return Json { ok: true, result: Json { state: "stopped" } }
+    }
+    if jobRes.num("status") == 404 {
+        return Json { ok: true, result: Json { state: "gone" } }
+    }
+    return Json { ok: false, error: jobRes.text("error") }
+}
+
+export func northflankCiTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    dataObj := handle.get("data")
+    project := dataObj.kind() == "object" ? dataObj.text("project") : ""
+    job := dataObj.kind() == "object" && dataObj.text("job") != "" ? dataObj.text("job") : handle.text("id")
+    runId := dataObj.kind() == "object" ? dataObj.text("run") : ""
+
+    if runId != "" {
+        delRun := nfFetch(ctx, httpService, "DELETE", jobPath(project, job, "/runs/" + pathEncode(runId)), Json {})
+        if !delRun.flag("ok") {
+            st := delRun.num("status")
+            if st != 404 && st != 409 && st != 400 {
+                return Json { ok: false, error: delRun.text("error") }
+            }
+        }
+    }
+    delJob := nfFetch(ctx, httpService, "DELETE", jobPath(project, job, ""), Json {})
+    if !delJob.flag("ok") && delJob.num("status") != 404 {
+        return Json { ok: false, error: delJob.text("error") }
+    }
+    return Json { ok: true }
+}
+
+export func northflankCiListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string) Json {
+    projRes := nfList(ctx, httpService, "/v1/projects", "projects", Json {})
+    if !projRes.flag("ok") { return Json { ok: false, error: projRes.text("error") } }
+    var out: Json[] = []
+    for project in projRes.rows("items") {
+        id := project.text("id")
+        if !startsWith(id, PROJECT_PREFIX) { continue }
+        region := substring(id, len(PROJECT_PREFIX), len(id))
+        jobsRes := nfList(ctx, httpService, "/v1/projects/" + pathEncode(id) + "/jobs", "jobs", Json {})
+        if !jobsRes.flag("ok") { return Json { ok: false, error: jobsRes.text("error") } }
+        for job in jobsRes.rows("items") {
+            jobId := job.text("id")
+            if !startsWith(jobId, JOB_PREFIX) { continue }
+            tags := parseTagsDescription(job.text("description"))
+            if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+            runsRes := nfList(ctx, httpService, jobPath(id, jobId, "/runs"), "runs", Json {
+                maxPages: 1,
+                partial: true
+            })
+            if !runsRes.flag("ok") {
+                if runsRes.num("status") == 404 { continue }
+                return Json { ok: false, error: runsRes.text("error") }
+            }
+            runs := runsRes.rows("items")
+            firstRunId := runs.length > 0 ? runs[0].text("id") : ""
+            var live = false
+            for r in runs {
+                if !r.flag("concluded") {
+                    live = true
+                    break
+                }
+            }
+            var entry = Json {
+                handle: handleOf(id, jobId, region, firstRunId),
+                tags,
+                live
+            }
+            if job.text("createdAt") != "" {
+                entry = entry.set("createdAt", jsonValue(job.text("createdAt")))
+            }
+            out.push(entry)
+        }
+    }
+    return Json { ok: true, items: out }
+}

@@ -1,0 +1,68 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, join } from "std/str"
+
+export func defaultRegionId() string {
+    return "us"
+}
+
+export func newRelicRegions() Json[] {
+    return [
+        Json {
+            id: "us",
+            label: "US",
+            graphqlUrl: "https://api.newrelic.com/graphql",
+            appUrl: "https://one.newrelic.com",
+            graphqlHost: "api.newrelic.com",
+            appHost: "one.newrelic.com",
+            flag: "🇺🇸",
+            location: "one.newrelic.com"
+        },
+        Json {
+            id: "eu",
+            label: "EU",
+            graphqlUrl: "https://api.eu.newrelic.com/graphql",
+            appUrl: "https://one.eu.newrelic.com",
+            graphqlHost: "api.eu.newrelic.com",
+            appHost: "one.eu.newrelic.com",
+            flag: "🇪🇺",
+            location: "one.eu.newrelic.com"
+        },
+        Json {
+            id: "jp",
+            label: "JP",
+            graphqlUrl: "https://api.jp.newrelic.com/graphql",
+            appUrl: "https://one.jp.newrelic.com",
+            graphqlHost: "api.jp.newrelic.com",
+            appHost: "one.jp.newrelic.com",
+            flag: "🇯🇵",
+            location: "one.jp.newrelic.com"
+        }
+    ]
+}
+
+export func newRelicApiHosts() string[] {
+    return ["api.newrelic.com", "api.eu.newrelic.com", "api.jp.newrelic.com"]
+}
+
+export func resolveRegion(raw: string) Json {
+    regions := newRelicRegions()
+    value := toLower(trim(raw))
+    if value == "" {
+        return Json { ok: true, region: regions[0] }
+    }
+    var labels: string[] = []
+    for r in regions {
+        labels.push(r.text("label"))
+        if r.text("id") == value ||
+            toLower(r.text("label")) == value ||
+            r.text("appHost") == value ||
+            r.text("graphqlHost") == value {
+            return Json { ok: true, region: r }
+        }
+    }
+    return Json {
+        ok: false,
+        region: jsonValue(null),
+        error: "New Relic plugin: unknown region \"" + raw + "\". Pick one of " + join(labels, ", ") + "."
+    }
+}

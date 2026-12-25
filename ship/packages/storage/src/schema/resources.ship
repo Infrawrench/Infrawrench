@@ -1,0 +1,89 @@
+import { defaultNow, index, primaryKey, references, table, unique } from "std/orm"
+import { schema } from "std/sqlite"
+
+export struct Account {
+    [primaryKey] id: string
+    pluginId: string
+    displayName: string
+    encryptedCredentials: string
+    credentialsIv: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+    oauthStatus?: string
+}
+
+export struct PluginInstallation {
+    [primaryKey] id: string
+    [unique] pluginId: string
+    packageName: string
+    version: string
+    enabled: bool = true
+    [defaultNow] installedAt: string
+}
+
+[index("resources_plugin_type_idx", "pluginId", "resourceTypeId")]
+[index("resources_account_idx", "accountId")]
+export struct Resource {
+    [primaryKey] id: string
+    pluginId: string
+    resourceTypeId: string
+    [references(Account.id, "cascade")] accountId: string
+    displayName: string
+    externalId?: string
+    fieldsJson: string = "{}"
+    outputsJson: string = "{}"
+    parentResourceId?: string
+    lastSyncedAt?: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+}
+
+[unique("resourceId", "fieldKey")]
+export struct SecretFieldState {
+    [primaryKey] id: string
+    [references(Resource.id, "cascade")] resourceId: string
+    fieldKey: string
+    resolutionKind: string
+    encryptedValue?: string
+    valueIv?: string
+    sourcePluginId?: string
+    sourceResourceTypeId?: string
+    sourceResourceId?: string
+    sourceAccountId?: string
+    sourceOutputKey?: string
+    cachedEncryptedValue?: string
+    cachedValueIv?: string
+    cachedAt?: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+}
+
+[unique("consumerResourceId", "consumerFieldKey")]
+export struct Association {
+    [primaryKey] id: string
+    [references(Resource.id, "cascade")] consumerResourceId: string
+    consumerFieldKey: string
+    [references(Resource.id, "restrict")] providerResourceId: string
+    providerOutputKey: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+}
+
+[table("cloud_sync_state")]
+export struct SyncState {
+    [primaryKey] key: string
+    value: string
+}
+
+export func resourceTables() Json[] {
+    return schema<Account, PluginInstallation, Resource, SecretFieldState, Association, SyncState>()
+}

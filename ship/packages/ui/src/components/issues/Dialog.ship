@@ -1,0 +1,146 @@
+import { includes } from "std/collections"
+import { filingOptions, trackerLabel } from "./links"
+import { issueDraft } from "./draft"
+import { trackerOptions, issueTypes, repositories, permissionPrompt, routedForm, issuePayload, fileIssue } from "./destination"
+import { textOr, strings } from "../records"
+import { IssueFields } from "./Fields"
+
+export func IssueDialog(org: string, token: string, instance: string, state: Json, finding: Json,
+    busy: (saving: bool) => void, finish: (tracker: string, link: Json) => void) {
+    var current = ""
+    var tracker = ""
+    var form = Json {}
+    var options = Json {}
+    var types = Json {}
+    var repos = Json {}
+    var failure = Json {}
+    var issue = ""
+    var saving = false
+    var selection = ""
+    var requested = ""
+    var generation = 0
+    var projectGeneration = 0
+    choices := strings(filingOptions(state,finding).rows("trackers"))
+    draft := issueDraft(finding)
+    if current != instance {
+        current = instance
+        selection = ""
+        requested = ""
+        tracker = choices.length == 1 ? choices[0] : ""
+        issue = ""
+        failure = Json {}
+        saving = false
+        options = Json {}
+        repos = Json {}
+        types = Json {}
+        form = Json {
+            project: state.get("jira").get("status").text("defaultProjectKey"),
+            type: state.get("jira").get("status").text("defaultIssueTypeId"),
+            team: state.get("linear").get("status").text("defaultTeamId"),
+            summary: draft.text("summary"), description: draft.text("description"), note: draft.text("note"),
+        }
+        if includes(choices,"github") {
+            spawn (() => {
+                catalog := repositories(org,token)
+                if instance == current { repos = catalog }
+            })()
+        }
+    }
+
+    if selection != tracker {
+        selection = tracker
+        options = Json {}
+        generation = generation + 1
+        if tracker != "" {
+            ticket := generation
+            name := tracker
+            spawn (() => {
+                data := trackerOptions(org,token,name,draft)
+                if instance != current || ticket != generation { return }
+                options = data
+                if data.text("error") != "" { issue = data.text("error"); return }
+                if name == "linear" && !data.get("byId").get(form.text("team")).present() {
+                    rows := data.rows("rows")
+                    form = form.set("team",rows.length == 1 ? rows[0].text("id") : "")
+                }
+                if name == "github" { form = routedForm(form,data) }
+            })()
+        }
+    }
+    project := tracker == "jira" ? form.text("project") : ""
+    if project != requested {
+        requested = project
+        types = Json {}
+        projectGeneration = projectGeneration + 1
+        if project != "" {
+            ticket := projectGeneration
+            spawn (() => {
+                data := issueTypes(org,token,project)
+                if instance != current || ticket != projectGeneration { return }
+                types = data
+                if data.text("error") != "" { issue = data.text("error"); return }
+                if !data.get("byId").get(form.text("type")).present() {
+                    rows := data.rows("rows")
+                    form = form.set("type",rows.length > 0 ? rows[0].text("id") : "")
+                }
+            })()
+        }
+    }
+
+    prompt := tracker == "github" ? permissionPrompt(state,form.get("repo"),failure) : Json {}
+    heading := tracker == "" ? "File an issue" : "File a " + trackerLabel(tracker) + " issue"
+    destination := tracker == "jira" ? textOr(state.get("jira").get("status").text("siteUrl"),"your Jira site")
+        : tracker == "github" ? textOr(form.get("repo").text("fullName"),"your GitHub repository") : "your Linear workspace"
+    body := issuePayload(draft,form,tracker)
+    selected := tracker == "jira" ? options.get("byId").get(project).present() && types.get("byId").get(form.text("type")).present()
+        : tracker == "linear" ? options.get("byId").get(form.text("team")).present() : tracker == "github" && options.get("labels").present()
+    ready := !saving && includes(choices,tracker) && selected && body.text("sourceId") != "" && prompt.text("message") == ""
+    close := () => { if !saving { finish("",Json {}) } }
+    submit := () => {
+        if !ready || saving { return }
+        name := tracker
+        saving = true
+        busy(true)
+        issue = ""
+        spawn (() => {
+            result := fileIssue(org,token,name,body)
+            if current != instance { return }
+            saving = false
+            busy(false)
+            if result.text("error") == "" {
+                finish(name,result.get("link"))
+            } else if name == "github" && result.text("code") == "github_permission_required" && result.rows("permissions").length > 0 {
+                failure = result
+            } else {
+                issue = result.text("error")
+            }
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={heading} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={close} />
+            <div class="relative flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[520px] max-w-full max-h-full p-6 overflow-y-auto">
+                <h2 class="text-base font-semibold text-on-surface mb-1 shrink-0">{heading}</h2>
+                <p class="text-xs text-on-surface-faint mb-4 whitespace-normal shrink-0">{tracker == "" ? "Several trackers are connected. Pick where this finding should be tracked." : "Creates an issue in " + destination + " and keeps the link on this finding."}</p>
+                {issue != "" ? <div role="alert" class="mb-3 text-sm text-danger whitespace-normal">{issue}</div> : null}
+                <IssueFields org={org} token={token} trackers={choices} tracker={tracker} options={options} types={types}
+                    repos={repos} prompt={prompt} draft={draft} form={form} busy={saving}
+                    choose={(name: string) => {
+                        if saving || !includes(choices,name) { return }
+                        tracker = name
+                        issue = ""
+                    }}
+                    edit={(field: string, value: Json) => {
+                        if saving { return }
+                        if field == "repo" { failure = Json {} }
+                        if field == "project" { issue = "" }
+                        form = form.set(field,value)
+                    }} />
+                <div class="flex justify-end gap-2 mt-5 shrink-0">
+                    <button disabled={saving} class="px-3 py-1.5 text-sm font-medium border border-border hover:bg-surface-overlay disabled:opacity-50 text-on-surface-secondary rounded-lg" onClick={close}>Cancel</button>
+                    <button disabled={!ready} class={"px-3 py-1.5 text-sm font-medium text-on-accent rounded-lg " + (ready ? "bg-accent hover:bg-accent-hover" : "bg-accent/50")} onClick={submit}>{saving ? "Filing…" : "Create issue"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

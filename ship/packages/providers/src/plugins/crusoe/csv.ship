@@ -1,0 +1,118 @@
+import { trim, split, join, len, substring, toLower, contains } from "std/str"
+import { findMatches } from "std/regex"
+
+func rowHasContent(row: string[]) bool {
+    for c in row {
+        if c != "" { return true }
+    }
+    return false
+}
+
+// Minimal RFC 4180 CSV parser: quoted fields, doubled quotes, CRLF or LF,
+// embedded newlines inside quotes. Returns rows of raw cell strings.
+export func parseCsv(text: string) string[][] {
+    var s = text
+    if len(s) > 0 && substring(s, 0, 1) == "\uFEFF" {
+        s = substring(s, 1, len(s))
+    }
+    var rows: string[][] = []
+    var row: string[] = []
+    var cell = ""
+    var inQuotes = false
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if inQuotes {
+            if ch == "\"" {
+                if i + 1 < n && substring(s, i + 1, i + 2) == "\"" {
+                    cell = cell + "\""
+                    i = i + 2
+                    continue
+                }
+                inQuotes = false
+                i = i + 1
+                continue
+            }
+            cell = cell + ch
+            i = i + 1
+            continue
+        }
+        if ch == "\"" {
+            inQuotes = true
+        } else if ch == "," {
+            row.push(cell)
+            cell = ""
+        } else if ch == "\n" || ch == "\r" {
+            if ch == "\r" && i + 1 < n && substring(s, i + 1, i + 2) == "\n" {
+                i = i + 1
+            }
+            row.push(cell)
+            cell = ""
+            if rowHasContent(row) {
+                rows.push(row)
+            }
+            row = []
+        } else {
+            cell = cell + ch
+        }
+        i = i + 1
+    }
+    if cell != "" || row.length > 0 {
+        row.push(cell)
+        if rowHasContent(row) {
+            rows.push(row)
+        }
+    }
+    return rows
+}
+
+func isLowerAscii(ch: string) bool {
+    return len(ch) == 1 && contains("abcdefghijklmnopqrstuvwxyz", ch)
+}
+
+func isUpperAscii(ch: string) bool {
+    return len(ch) == 1 && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+}
+
+// "Product Line", "product_line", "productLine" -> "product_line".
+export func normalizeHeader(header: string) string {
+    t := trim(header)
+    var snake = ""
+    n := len(t)
+    var i = 0
+    for i < n {
+        ch := substring(t, i, i + 1)
+        if i > 0 && isLowerAscii(substring(t, i - 1, i)) && isUpperAscii(ch) {
+            snake = snake + "_"
+        }
+        snake = snake + ch
+        i = i + 1
+    }
+    lower := toLower(snake)
+    // Remove parentheticals like (USD)
+    var noParens = ""
+    var depth = 0
+    ln := len(lower)
+    var j = 0
+    for j < ln {
+        ch := substring(lower, j, j + 1)
+        if ch == "(" {
+            depth = depth + 1
+        } else if ch == ")" && depth > 0 {
+            depth = depth - 1
+        } else if depth == 0 {
+            noParens = noParens + ch
+        }
+        j = j + 1
+    }
+    matches := findMatches("[a-z0-9]+", "", noParens).list()
+    var tokens: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            tokens.push(parts[0].asText())
+        }
+    }
+    return join(tokens, "_")
+}

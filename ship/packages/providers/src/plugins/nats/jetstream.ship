@@ -1,0 +1,614 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { round, finite, trunc, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+
+func nsScale() number { return 1000000000 }
+
+func yesNoOptions() Json[] {
+    return [
+        Json { id: "false", label: "No" },
+        Json { id: "true", label: "Yes" }
+    ]
+}
+
+func storageOptions() Json[] {
+    return [
+        Json { id: "file", label: "File" },
+        Json { id: "memory", label: "Memory" }
+    ]
+}
+
+func replicaOptions() Json[] {
+    return [
+        Json { id: "1", label: "1" },
+        Json { id: "2", label: "2" },
+        Json { id: "3", label: "3" },
+        Json { id: "4", label: "4" },
+        Json { id: "5", label: "5" }
+    ]
+}
+
+func numField(key: string, label: string, description: string, extra: Json) Json {
+    base := Json {
+        key,
+        label,
+        kind: "number",
+        required: false,
+        description,
+        minValue: 0,
+        stepValue: 1
+    }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+export func streamCreateFields() Json[] {
+    return [
+        Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "ORDERS",
+            description: "Letters, digits, - and _; no spaces, dots, * or >."
+        },
+        Json {
+            key: "subjects",
+            label: "Subjects",
+            kind: "string-list",
+            required: true,
+            placeholder: "orders.>",
+            description: "Subjects the stream captures; * matches one token, > the rest."
+        },
+        Json { key: "description", label: "Description", kind: "text", required: false },
+        Json {
+            key: "retention",
+            label: "Retention",
+            kind: "select",
+            required: true,
+            defaultValue: "limits",
+            options: [
+                Json { id: "limits", label: "Limits: keep until a limit is hit" },
+                Json { id: "interest", label: "Interest: keep while a consumer still needs it" },
+                Json { id: "workqueue", label: "Work queue: remove once acknowledged" }
+            ]
+        },
+        Json {
+            key: "storage",
+            label: "Storage",
+            kind: "select",
+            required: true,
+            defaultValue: "file",
+            options: storageOptions()
+        },
+        Json {
+            key: "replicas",
+            label: "Replicas",
+            kind: "select",
+            required: true,
+            defaultValue: "1",
+            options: replicaOptions(),
+            description: "Copies across the JetStream cluster; 3 survives a server loss."
+        },
+        Json {
+            key: "discard",
+            label: "When Full",
+            kind: "select",
+            required: true,
+            defaultValue: "old",
+            options: [
+                Json { id: "old", label: "Discard the oldest messages" },
+                Json { id: "new", label: "Refuse new messages" }
+            ]
+        },
+        numField("maxMsgs", "Max Messages", "Leave blank for no limit.", Json {}),
+        numField("maxBytes", "Max Bytes", "Leave blank for no limit.", Json {}),
+        numField("maxAgeSeconds", "Max Age (seconds)", "Leave blank to keep messages forever.", Json {}),
+        numField("maxMsgsPerSubject", "Max Messages Per Subject", "Leave blank for no limit.", Json {}),
+        numField("maxMsgSize", "Max Message Size (bytes)", "Leave blank for the server's max payload.", Json {}),
+        numField("duplicateWindowSeconds", "Duplicate Window (seconds)", "Nats-Msg-Id deduplication window. Defaults to 120.", Json { placeholder: "120" }),
+        Json {
+            key: "compression",
+            label: "Compression",
+            kind: "select",
+            required: false,
+            defaultValue: "none",
+            options: [
+                Json { id: "none", label: "None" },
+                Json { id: "s2", label: "S2" }
+            ]
+        },
+        Json {
+            key: "allowDirect",
+            label: "Allow Direct Get",
+            kind: "select",
+            required: false,
+            defaultValue: "true",
+            options: yesNoOptions(),
+            description: "Lets any replica answer message reads."
+        },
+        Json {
+            key: "denyDelete",
+            label: "Deny Message Delete",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: yesNoOptions()
+        },
+        Json {
+            key: "denyPurge",
+            label: "Deny Purge",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: yesNoOptions()
+        }
+    ]
+}
+
+func hasKey(f: Json, k: string) bool {
+    return f.get(k).exists()
+}
+
+func fieldText(f: Json, k: string) string {
+    return trim(f.text(k))
+}
+
+func limitValue(f: Json, k: string, scale: number) Json {
+    v := fieldText(f, k)
+    if v == "" { return Json { ok: true, value: -1 } }
+    n := parseNumber(v)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, error: "NATS plugin: " + k + " must be a positive number" }
+    }
+    return Json { ok: true, value: round(n * scale) }
+}
+
+func durationNs(f: Json, k: string) Json {
+    v := fieldText(f, k)
+    if v == "" { return Json { ok: true, value: 0 } }
+    n := parseNumber(v)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, error: "NATS plugin: " + k + " must be a positive number" }
+    }
+    return Json { ok: true, value: round(n * nsScale()) }
+}
+
+export func parseStringList(v: string) string[] {
+    var out: string[] = []
+    matches := findMatches("[^\\s,]+", "", v).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length > 0 {
+            s := trim(caps[0].asText())
+            if s != "" { out.push(s) }
+        }
+    }
+    return out
+}
+
+export func isValidJetStreamName(name: string) bool {
+    return name != "" && testPattern("^[^\\s.*>/\\\\]+$", "", name)
+}
+
+export func isValidBucketName(name: string) bool {
+    return name != "" && testPattern("^[-A-Za-z0-9_]+$", "", name)
+}
+
+export func streamConfigFromFields(f: Json, partial: bool) Json {
+    var out = Json {}
+    if !partial {
+        name := fieldText(f, "name")
+        if !isValidJetStreamName(name) {
+            return Json { ok: false, error: "NATS plugin: the stream name may not contain spaces, dots, * or >" }
+        }
+        out = out.set("name", jsonValue(name))
+    }
+    if !partial || hasKey(f, "subjects") {
+        subjects := parseStringList(f.text("subjects"))
+        if !partial && subjects.length == 0 {
+            return Json { ok: false, error: "NATS plugin: add at least one subject" }
+        }
+        out = out.set("subjects", jsonValue(subjects))
+    }
+    if !partial || hasKey(f, "description") {
+        out = out.set("description", jsonValue(fieldText(f, "description")))
+    }
+    if (!partial || hasKey(f, "retention")) && fieldText(f, "retention") != "" {
+        out = out.set("retention", jsonValue(fieldText(f, "retention")))
+    }
+    if (!partial || hasKey(f, "storage")) && fieldText(f, "storage") != "" {
+        out = out.set("storage", jsonValue(fieldText(f, "storage")))
+    }
+    if (!partial || hasKey(f, "replicas")) && fieldText(f, "replicas") != "" {
+        out = out.set("num_replicas", jsonValue(parseNumber(fieldText(f, "replicas"))))
+    }
+    if (!partial || hasKey(f, "discard")) && fieldText(f, "discard") != "" {
+        out = out.set("discard", jsonValue(fieldText(f, "discard")))
+    }
+    if !partial || hasKey(f, "maxMsgs") {
+        r := limitValue(f, "maxMsgs", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_msgs", r.get("value"))
+    }
+    if !partial || hasKey(f, "maxBytes") {
+        r := limitValue(f, "maxBytes", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_bytes", r.get("value"))
+    }
+    if !partial || hasKey(f, "maxAgeSeconds") {
+        r := durationNs(f, "maxAgeSeconds")
+        if !r.flag("ok") { return r }
+        out = out.set("max_age", r.get("value"))
+    }
+    if !partial || hasKey(f, "maxMsgsPerSubject") {
+        r := limitValue(f, "maxMsgsPerSubject", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_msgs_per_subject", r.get("value"))
+    }
+    if !partial || hasKey(f, "maxMsgSize") {
+        r := limitValue(f, "maxMsgSize", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_msg_size", r.get("value"))
+    }
+    if (!partial || hasKey(f, "duplicateWindowSeconds")) && fieldText(f, "duplicateWindowSeconds") != "" {
+        r := durationNs(f, "duplicateWindowSeconds")
+        if !r.flag("ok") { return r }
+        out = out.set("duplicate_window", r.get("value"))
+    }
+    if (!partial || hasKey(f, "compression")) && fieldText(f, "compression") != "" {
+        out = out.set("compression", jsonValue(fieldText(f, "compression")))
+    }
+    if (!partial || hasKey(f, "allowDirect")) && fieldText(f, "allowDirect") != "" {
+        out = out.set("allow_direct", jsonValue(fieldText(f, "allowDirect") == "true"))
+    }
+    if (!partial || hasKey(f, "denyDelete")) && fieldText(f, "denyDelete") != "" {
+        out = out.set("deny_delete", jsonValue(fieldText(f, "denyDelete") == "true"))
+    }
+    if (!partial || hasKey(f, "denyPurge")) && fieldText(f, "denyPurge") != "" {
+        out = out.set("deny_purge", jsonValue(fieldText(f, "denyPurge") == "true"))
+    }
+    return Json { ok: true, config: out }
+}
+
+export func consumerCreateFields(streams: Json) Json[] {
+    var fields: Json[] = []
+    if streams.kind() == "array" {
+        var opts: Json[] = []
+        streamList := streams.list()
+        for s in streamList {
+            name := s.asText()
+            opts.push(Json { id: name, label: name })
+        }
+        var streamField = Json {
+            key: "stream",
+            label: "Stream",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if streamList.length > 0 && streamList[0].asText() != "" {
+            streamField = streamField.set("defaultValue", jsonValue(streamList[0].asText()))
+        }
+        fields.push(streamField)
+    }
+    fields.push(Json {
+        key: "name",
+        label: "Durable Name",
+        kind: "text",
+        required: true,
+        placeholder: "billing",
+        description: "A durable consumer keeps its position across disconnects."
+    })
+    fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+    fields.push(Json {
+        key: "mode",
+        label: "Mode",
+        kind: "select",
+        required: true,
+        defaultValue: "pull",
+        options: [
+            Json { id: "pull", label: "Pull: clients fetch batches" },
+            Json { id: "push", label: "Push: the server delivers to a subject" }
+        ]
+    })
+    fields.push(Json {
+        key: "deliverSubject",
+        label: "Deliver Subject",
+        kind: "text",
+        required: true,
+        placeholder: "deliver.billing",
+        showWhen: Json { fieldKey: "mode", fieldValue: "push" }
+    })
+    fields.push(Json {
+        key: "deliverGroup",
+        label: "Deliver Group",
+        kind: "text",
+        required: false,
+        description: "Queue group that shares the push deliveries.",
+        showWhen: Json { fieldKey: "mode", fieldValue: "push" }
+    })
+    fields.push(Json {
+        key: "filterSubjects",
+        label: "Filter Subjects",
+        kind: "string-list",
+        required: false,
+        placeholder: "orders.created",
+        description: "Only these subjects; leave empty for the whole stream."
+    })
+    fields.push(Json {
+        key: "deliverPolicy",
+        label: "Start From",
+        kind: "select",
+        required: true,
+        defaultValue: "all",
+        options: [
+            Json { id: "all", label: "The first message" },
+            Json { id: "last", label: "The last message" },
+            Json { id: "new", label: "New messages only" },
+            Json { id: "last_per_subject", label: "The last message on each subject" },
+            Json { id: "by_start_sequence", label: "A sequence number" },
+            Json { id: "by_start_time", label: "A point in time" }
+        ]
+    })
+    fields.push(Json {
+        key: "optStartSeq",
+        label: "Start Sequence",
+        kind: "number",
+        required: true,
+        minValue: 1,
+        stepValue: 1,
+        showWhen: Json { fieldKey: "deliverPolicy", fieldValue: "by_start_sequence" }
+    })
+    fields.push(Json {
+        key: "optStartTime",
+        label: "Start Time",
+        kind: "datetime",
+        required: true,
+        showWhen: Json { fieldKey: "deliverPolicy", fieldValue: "by_start_time" }
+    })
+    fields.push(Json {
+        key: "ackPolicy",
+        label: "Ack Policy",
+        kind: "select",
+        required: true,
+        defaultValue: "explicit",
+        options: [
+            Json { id: "explicit", label: "Explicit: every message" },
+            Json { id: "all", label: "All: an ack covers earlier messages" },
+            Json { id: "none", label: "None" }
+        ]
+    })
+    fields.push(numField("ackWaitSeconds", "Ack Wait (seconds)", "Time before an unacknowledged message is redelivered. Defaults to 30.", Json { placeholder: "30" }))
+    fields.push(numField("maxDeliver", "Max Deliveries", "Leave blank for unlimited redeliveries.", Json { minValue: 1 }))
+    fields.push(numField("maxAckPending", "Max Ack Pending", "Outstanding unacknowledged messages. Defaults to 1000.", Json { placeholder: "1000" }))
+    fields.push(Json {
+        key: "replayPolicy",
+        label: "Replay",
+        kind: "select",
+        required: false,
+        defaultValue: "instant",
+        options: [
+            Json { id: "instant", label: "As fast as possible" },
+            Json { id: "original", label: "At the original rate" }
+        ]
+    })
+    fields.push(numField("maxWaiting", "Max Waiting Pulls", "Concurrent pull requests. Defaults to 512.", Json {
+        placeholder: "512",
+        showWhen: Json { fieldKey: "mode", fieldValue: "pull" }
+    }))
+    return fields
+}
+
+export func consumerConfigFromFields(f: Json, partial: bool) Json {
+    var out = Json {}
+    if !partial {
+        name := fieldText(f, "name")
+        if !isValidJetStreamName(name) {
+            return Json { ok: false, error: "NATS plugin: the consumer name may not contain spaces, dots, * or >" }
+        }
+        deliverPolicy := fieldText(f, "deliverPolicy") != "" ? fieldText(f, "deliverPolicy") : "all"
+        ackPolicy := fieldText(f, "ackPolicy") != "" ? fieldText(f, "ackPolicy") : "explicit"
+        replayPolicy := fieldText(f, "replayPolicy") != "" ? fieldText(f, "replayPolicy") : "instant"
+        out = out.set("durable_name", jsonValue(name))
+        out = out.set("name", jsonValue(name))
+        out = out.set("deliver_policy", jsonValue(deliverPolicy))
+        out = out.set("ack_policy", jsonValue(ackPolicy))
+        out = out.set("replay_policy", jsonValue(replayPolicy))
+        if deliverPolicy == "by_start_sequence" {
+            out = out.set("opt_start_seq", jsonValue(parseNumber(fieldText(f, "optStartSeq"))))
+        }
+        if deliverPolicy == "by_start_time" {
+            millis := isoMillis(fieldText(f, "optStartTime"))
+            if !finite(millis) {
+                return Json { ok: false, error: "NATS plugin: pick a start time" }
+            }
+            out = out.set("opt_start_time", jsonValue(isoFromMillis(millis)))
+        }
+        if fieldText(f, "mode") == "push" {
+            if fieldText(f, "deliverSubject") == "" {
+                return Json { ok: false, error: "NATS plugin: a push consumer needs a deliver subject" }
+            }
+            out = out.set("deliver_subject", jsonValue(fieldText(f, "deliverSubject")))
+            if fieldText(f, "deliverGroup") != "" {
+                out = out.set("deliver_group", jsonValue(fieldText(f, "deliverGroup")))
+            }
+        } else if fieldText(f, "maxWaiting") != "" {
+            out = out.set("max_waiting", jsonValue(parseNumber(fieldText(f, "maxWaiting"))))
+        }
+    } else if hasKey(f, "deliverSubject") && fieldText(f, "deliverSubject") != "" {
+        out = out.set("deliver_subject", jsonValue(fieldText(f, "deliverSubject")))
+    }
+    if !partial || hasKey(f, "description") {
+        out = out.set("description", jsonValue(fieldText(f, "description")))
+    }
+    if !partial || hasKey(f, "filterSubjects") {
+        subjects := parseStringList(f.text("filterSubjects"))
+        if subjects.length == 1 {
+            out = out.set("filter_subject", jsonValue(subjects[0]))
+            if partial { out = out.set("filter_subjects", jsonValue([])) }
+        } else if subjects.length > 1 {
+            out = out.set("filter_subjects", jsonValue(subjects))
+            if partial { out = out.set("filter_subject", jsonValue("")) }
+        } else if partial {
+            out = out.set("filter_subject", jsonValue(""))
+            out = out.set("filter_subjects", jsonValue([]))
+        }
+    }
+    if (!partial || hasKey(f, "ackWaitSeconds")) && fieldText(f, "ackWaitSeconds") != "" {
+        r := durationNs(f, "ackWaitSeconds")
+        if !r.flag("ok") { return r }
+        out = out.set("ack_wait", r.get("value"))
+    }
+    if !partial || hasKey(f, "maxDeliver") {
+        r := limitValue(f, "maxDeliver", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_deliver", r.get("value"))
+    }
+    if (!partial || hasKey(f, "maxAckPending")) && fieldText(f, "maxAckPending") != "" {
+        out = out.set("max_ack_pending", jsonValue(parseNumber(fieldText(f, "maxAckPending"))))
+    }
+    return Json { ok: true, config: out }
+}
+
+func bucketFields(kind: string) Json[] {
+    var fields: Json[] = [
+        Json {
+            key: "name",
+            label: "Bucket Name",
+            kind: "text",
+            required: true,
+            placeholder: kind == "kv" ? "config" : "assets",
+            description: "Letters, digits, - and _."
+        },
+        Json { key: "description", label: "Description", kind: "text", required: false }
+    ]
+    if kind == "kv" {
+        fields.push(Json {
+            key: "history",
+            label: "History",
+            kind: "number",
+            required: false,
+            defaultValue: "1",
+            minValue: 1,
+            maxValue: 64,
+            stepValue: 1,
+            description: "Revisions kept per key (1 to 64)."
+        })
+        fields.push(numField("maxValueSize", "Max Value Size (bytes)", "Leave blank for the server's max payload.", Json {}))
+    }
+    fields.push(numField("ttlSeconds", "Expire After (seconds)", "Leave blank to keep entries forever.", Json {}))
+    fields.push(numField("maxBytes", "Max Bytes", "Leave blank for no limit.", Json {}))
+    fields.push(Json {
+        key: "storage",
+        label: "Storage",
+        kind: "select",
+        required: true,
+        defaultValue: "file",
+        options: storageOptions()
+    })
+    fields.push(Json {
+        key: "replicas",
+        label: "Replicas",
+        kind: "select",
+        required: true,
+        defaultValue: "1",
+        options: replicaOptions()
+    })
+    fields.push(Json {
+        key: "compression",
+        label: "Compression",
+        kind: "select",
+        required: false,
+        defaultValue: "false",
+        options: yesNoOptions()
+    })
+    return fields
+}
+
+export func kvCreateFields() Json[] {
+    return bucketFields("kv")
+}
+
+export func objCreateFields() Json[] {
+    return bucketFields("obj")
+}
+
+export func bucketName(f: Json) Json {
+    name := fieldText(f, "name")
+    if !isValidBucketName(name) {
+        return Json { ok: false, error: "NATS plugin: bucket names use letters, digits, - and _ only" }
+    }
+    return Json { ok: true, name }
+}
+
+// NATS.js `KvOptions`: ttl in milliseconds.
+export func kvOptionsFromFields(f: Json) Json {
+    storage := fieldText(f, "storage") != "" ? fieldText(f, "storage") : "file"
+    replicasText := fieldText(f, "replicas") != "" ? fieldText(f, "replicas") : "1"
+    historyText := fieldText(f, "history") != "" ? fieldText(f, "history") : "1"
+    var out = Json {
+        storage,
+        replicas: parseNumber(replicasText),
+        history: parseNumber(historyText),
+        compression: fieldText(f, "compression") == "true"
+    }
+    if fieldText(f, "description") != "" { out = out.set("description", jsonValue(fieldText(f, "description"))) }
+    if fieldText(f, "ttlSeconds") != "" { out = out.set("ttl", jsonValue(round(parseNumber(fieldText(f, "ttlSeconds")) * 1000))) }
+    if fieldText(f, "maxBytes") != "" { out = out.set("max_bytes", jsonValue(parseNumber(fieldText(f, "maxBytes")))) }
+    if fieldText(f, "maxValueSize") != "" { out = out.set("maxValueSize", jsonValue(parseNumber(fieldText(f, "maxValueSize")))) }
+    return out
+}
+
+// NATS.js `ObjectStoreOptions`: ttl in nanoseconds.
+export func objOptionsFromFields(f: Json) Json {
+    storage := fieldText(f, "storage") != "" ? fieldText(f, "storage") : "file"
+    replicasText := fieldText(f, "replicas") != "" ? fieldText(f, "replicas") : "1"
+    var out = Json {
+        storage,
+        replicas: parseNumber(replicasText),
+        compression: fieldText(f, "compression") == "true"
+    }
+    if fieldText(f, "description") != "" { out = out.set("description", jsonValue(fieldText(f, "description"))) }
+    if fieldText(f, "ttlSeconds") != "" {
+        r := durationNs(f, "ttlSeconds")
+        if !r.flag("ok") { return r }
+        out = out.set("ttl", r.get("value"))
+    }
+    if fieldText(f, "maxBytes") != "" { out = out.set("max_bytes", jsonValue(parseNumber(fieldText(f, "maxBytes")))) }
+    return Json { ok: true, config: out }
+}
+
+// A bucket edit, as a partial update of its backing stream.
+export func bucketStreamUpdate(f: Json) Json {
+    var out = Json {}
+    if hasKey(f, "description") { out = out.set("description", jsonValue(fieldText(f, "description"))) }
+    if hasKey(f, "history") {
+        hText := fieldText(f, "history") != "" ? fieldText(f, "history") : "1"
+        h := parseNumber(hText)
+        if !finite(h) || trunc(h) != h || h < 1 || h > 64 {
+            return Json { ok: false, error: "NATS plugin: history is 1 to 64" }
+        }
+        out = out.set("max_msgs_per_subject", jsonValue(h))
+    }
+    if hasKey(f, "ttlSeconds") {
+        r := durationNs(f, "ttlSeconds")
+        if !r.flag("ok") { return r }
+        out = out.set("max_age", r.get("value"))
+    }
+    if hasKey(f, "maxBytes") {
+        r := limitValue(f, "maxBytes", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_bytes", r.get("value"))
+    }
+    if hasKey(f, "maxValueSize") {
+        r := limitValue(f, "maxValueSize", 1)
+        if !r.flag("ok") { return r }
+        out = out.set("max_msg_size", r.get("value"))
+    }
+    if hasKey(f, "replicas") && fieldText(f, "replicas") != "" {
+        out = out.set("num_replicas", jsonValue(parseNumber(fieldText(f, "replicas"))))
+    }
+    return Json { ok: true, config: out }
+}

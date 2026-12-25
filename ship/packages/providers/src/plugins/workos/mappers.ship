@@ -1,0 +1,538 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { nowIso } from "std/time"
+import { resolveUrl } from "std/url"
+
+func wStr(obj: Json, key: string) string {
+    if obj.kind() != "object" { return "" }
+    val := obj.get(key)
+    if val.kind() == "string" { return val.asText() }
+    return ""
+}
+
+func joinTextArray(arr: Json) string {
+    var out: string[] = []
+    for item in arr.list() {
+        if item.kind() == "string" && item.asText() != "" {
+            out.push(item.asText())
+        }
+    }
+    return join(out, ", ")
+}
+
+func makeWorkosInstance(
+    accountId: string,
+    typeId: string,
+    extId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    createdAtRaw: string,
+    updatedAtRaw: string,
+    parentResourceId: string
+) Json {
+    createdAt := createdAtRaw != "" ? createdAtRaw : nowIso()
+    updatedAt := updatedAtRaw != "" ? updatedAtRaw : createdAt
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "workos",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : extId,
+        externalId: extId,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt,
+        updatedAt
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func mapOrganization(accountId: string, org: Json) Json {
+    id := wStr(org, "id")
+    rawDomains := org.get("domains").kind() == "array" ? org.get("domains") : jsonValue([])
+    var domainNames: string[] = []
+    for d in rawDomains.list() {
+        dn := wStr(d, "domain")
+        if dn != "" { domainNames.push(dn) }
+    }
+    createdAt := wStr(org, "created_at") != "" ? wStr(org, "created_at") : nowIso()
+    name := wStr(org, "name")
+    return makeWorkosInstance(
+        accountId,
+        "organization",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            organizationId: id,
+            externalId: wStr(org, "external_id"),
+            domains: join(domainNames, ", "),
+            createdAt
+        },
+        Json {
+            organizationId: id,
+            organizationName: name,
+            __domains__: rawDomains.encode()
+        },
+        createdAt,
+        wStr(org, "updated_at"),
+        ""
+    )
+}
+
+export func mapUser(accountId: string, user: Json) Json {
+    id := wStr(user, "id")
+    createdAt := wStr(user, "created_at") != "" ? wStr(user, "created_at") : nowIso()
+    fn := wStr(user, "first_name")
+    ln := wStr(user, "last_name")
+    var nameParts: string[] = []
+    if fn != "" { nameParts.push(fn) }
+    if ln != "" { nameParts.push(ln) }
+    fullName := join(nameParts, " ")
+    email := wStr(user, "email")
+    disp := email != "" ? email : (fullName != "" ? fullName : id)
+    return makeWorkosInstance(
+        accountId,
+        "user",
+        id,
+        disp,
+        Json {
+            email,
+            firstName: fn,
+            lastName: ln,
+            emailVerified: user.get("email_verified").kind() == "boolean" && user.flag("email_verified"),
+            userId: id,
+            externalId: wStr(user, "external_id"),
+            locale: wStr(user, "locale"),
+            lastSignInAt: wStr(user, "last_sign_in_at"),
+            createdAt
+        },
+        Json { userId: id, email },
+        createdAt,
+        wStr(user, "updated_at"),
+        ""
+    )
+}
+
+export func mapMembership(accountId: string, membership: Json, userEmail: string) Json {
+    id := wStr(membership, "id")
+    createdAt := wStr(membership, "created_at") != "" ? wStr(membership, "created_at") : nowIso()
+    orgId := wStr(membership, "organization_id")
+    userId := wStr(membership, "user_id")
+    roleSlug := wStr(membership.get("role"), "slug")
+    var roleSlugs: string[] = []
+    for r in membership.rows("roles") {
+        sl := wStr(r, "slug")
+        if sl != "" { roleSlugs.push(sl) }
+    }
+    disp := userEmail != "" ? userEmail : (userId != "" ? userId : id)
+    parent := orgId != "" ? accountId + ":organization:" + orgId : ""
+    return makeWorkosInstance(
+        accountId,
+        "organization-membership",
+        id,
+        disp,
+        Json {
+            userEmail,
+            userId,
+            organizationId: orgId,
+            role: roleSlug,
+            roles: join(roleSlugs, ", "),
+            status: wStr(membership, "status"),
+            directoryManaged: membership.get("directory_managed").kind() == "boolean" && membership.flag("directory_managed"),
+            createdAt
+        },
+        Json { membershipId: id },
+        createdAt,
+        wStr(membership, "updated_at"),
+        parent
+    )
+}
+
+export func mapInvitation(accountId: string, invitation: Json) Json {
+    id := wStr(invitation, "id")
+    createdAt := wStr(invitation, "created_at") != "" ? wStr(invitation, "created_at") : nowIso()
+    orgId := wStr(invitation, "organization_id")
+    email := wStr(invitation, "email")
+    parent := orgId != "" ? accountId + ":organization:" + orgId : ""
+    return makeWorkosInstance(
+        accountId,
+        "invitation",
+        id,
+        email != "" ? email : id,
+        Json {
+            email,
+            state: wStr(invitation, "state"),
+            roleSlug: wStr(invitation, "role_slug"),
+            expiresAt: wStr(invitation, "expires_at"),
+            acceptedAt: wStr(invitation, "accepted_at"),
+            revokedAt: wStr(invitation, "revoked_at"),
+            inviterUserId: wStr(invitation, "inviter_user_id"),
+            organizationId: orgId,
+            createdAt
+        },
+        Json {
+            invitationId: id,
+            acceptInvitationUrl: wStr(invitation, "accept_invitation_url")
+        },
+        createdAt,
+        wStr(invitation, "updated_at"),
+        parent
+    )
+}
+
+export func mapConnection(accountId: string, connection: Json) Json {
+    id := wStr(connection, "id")
+    createdAt := wStr(connection, "created_at") != "" ? wStr(connection, "created_at") : nowIso()
+    orgId := wStr(connection, "organization_id")
+    var domainNames: string[] = []
+    for d in connection.rows("domains") {
+        dn := wStr(d, "domain")
+        if dn != "" { domainNames.push(dn) }
+    }
+    name := wStr(connection, "name")
+    connType := wStr(connection, "connection_type")
+    disp := name != "" ? name : (connType != "" ? connType : id)
+    parent := orgId != "" ? accountId + ":organization:" + orgId : ""
+    return makeWorkosInstance(
+        accountId,
+        "connection",
+        id,
+        disp,
+        Json {
+            name,
+            connectionType: connType,
+            state: wStr(connection, "state"),
+            domains: join(domainNames, ", "),
+            organizationId: orgId,
+            createdAt
+        },
+        Json { connectionId: id },
+        createdAt,
+        wStr(connection, "updated_at"),
+        parent
+    )
+}
+
+export func mapDirectory(accountId: string, directory: Json) Json {
+    id := wStr(directory, "id")
+    createdAt := wStr(directory, "created_at") != "" ? wStr(directory, "created_at") : nowIso()
+    orgId := wStr(directory, "organization_id")
+    meta := directory.get("metadata")
+    usersMeta := meta.get("users")
+    activeUsers := usersMeta.get("active").kind() == "number" ? usersMeta.num("active") : 0
+    inactiveUsers := usersMeta.get("inactive").kind() == "number" ? usersMeta.num("inactive") : 0
+    groupCount := meta.get("groups").kind() == "number" ? meta.num("groups") : 0
+    name := wStr(directory, "name")
+    parent := orgId != "" ? accountId + ":organization:" + orgId : ""
+    return makeWorkosInstance(
+        accountId,
+        "directory",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            "type": wStr(directory, "type"),
+            state: wStr(directory, "state"),
+            organizationId: orgId,
+            externalKey: wStr(directory, "external_key"),
+            activeUsers,
+            inactiveUsers,
+            groupCount,
+            createdAt
+        },
+        Json { directoryId: id },
+        createdAt,
+        wStr(directory, "updated_at"),
+        parent
+    )
+}
+
+export func mapDirectoryUser(accountId: string, user: Json) Json {
+    id := wStr(user, "id")
+    createdAt := wStr(user, "created_at") != "" ? wStr(user, "created_at") : nowIso()
+    dirId := wStr(user, "directory_id")
+    fn := wStr(user, "first_name")
+    ln := wStr(user, "last_name")
+    var nameParts: string[] = []
+    if fn != "" { nameParts.push(fn) }
+    if ln != "" { nameParts.push(ln) }
+    fullName := join(nameParts, " ")
+    email := wStr(user, "email")
+    disp := email != "" ? email : (fullName != "" ? fullName : id)
+    parent := dirId != "" ? accountId + ":directory:" + dirId : ""
+    return makeWorkosInstance(
+        accountId,
+        "directory-user",
+        id,
+        disp,
+        Json {
+            email,
+            firstName: fn,
+            lastName: ln,
+            idpId: wStr(user, "idp_id"),
+            directoryId: dirId,
+            organizationId: wStr(user, "organization_id"),
+            createdAt
+        },
+        Json { directoryUserId: id },
+        createdAt,
+        wStr(user, "updated_at"),
+        parent
+    )
+}
+
+export func mapDirectoryGroup(accountId: string, group: Json) Json {
+    id := wStr(group, "id")
+    createdAt := wStr(group, "created_at") != "" ? wStr(group, "created_at") : nowIso()
+    dirId := wStr(group, "directory_id")
+    name := wStr(group, "name")
+    parent := dirId != "" ? accountId + ":directory:" + dirId : ""
+    return makeWorkosInstance(
+        accountId,
+        "directory-group",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            idpId: wStr(group, "idp_id"),
+            directoryId: dirId,
+            organizationId: wStr(group, "organization_id"),
+            createdAt
+        },
+        Json { directoryGroupId: id },
+        createdAt,
+        wStr(group, "updated_at"),
+        parent
+    )
+}
+
+export func mapRole(accountId: string, role: Json) Json {
+    slug := wStr(role, "slug")
+    createdAt := wStr(role, "created_at") != "" ? wStr(role, "created_at") : nowIso()
+    name := wStr(role, "name")
+    return makeWorkosInstance(
+        accountId,
+        "role",
+        slug,
+        name != "" ? name : slug,
+        Json {
+            slug,
+            name,
+            description: wStr(role, "description"),
+            "type": wStr(role, "type"),
+            permissions: joinTextArray(role.get("permissions")),
+            resourceTypeSlug: wStr(role, "resource_type_slug"),
+            createdAt
+        },
+        Json { roleSlug: slug },
+        createdAt,
+        wStr(role, "updated_at"),
+        ""
+    )
+}
+
+export func mapWebhookEndpoint(accountId: string, endpoint: Json) Json {
+    id := wStr(endpoint, "id")
+    createdAt := wStr(endpoint, "created_at") != "" ? wStr(endpoint, "created_at") : nowIso()
+    url := wStr(endpoint, "endpoint_url")
+    var host = url
+    parsed := resolveUrl(url, "")
+    if parsed.kind() == "object" && parsed.text("hostname") != "" {
+        port := parsed.text("port")
+        host = port != "" ? parsed.text("hostname") + ":" + port : parsed.text("hostname")
+    }
+    return makeWorkosInstance(
+        accountId,
+        "webhook-endpoint",
+        id,
+        host != "" ? host : id,
+        Json {
+            endpointUrl: url,
+            status: wStr(endpoint, "status"),
+            events: joinTextArray(endpoint.get("events")),
+            createdAt
+        },
+        Json {
+            webhookEndpointId: id,
+            signingSecret: wStr(endpoint, "secret")
+        },
+        createdAt,
+        wStr(endpoint, "updated_at"),
+        ""
+    )
+}
+
+export func mapOrganizationDomain(accountId: string, domain: Json) Json {
+    id := wStr(domain, "id")
+    createdAt := wStr(domain, "created_at") != "" ? wStr(domain, "created_at") : nowIso()
+    orgId := wStr(domain, "organization_id")
+    prefix := wStr(domain, "verification_prefix")
+    name := wStr(domain, "domain")
+    txtRecordName := prefix != "" && name != "" ? prefix + "." + name : ""
+    txtRecordValue := wStr(domain, "verification_token")
+    parent := orgId != "" ? accountId + ":organization:" + orgId : ""
+    return makeWorkosInstance(
+        accountId,
+        "organization-domain",
+        id,
+        name != "" ? name : id,
+        Json {
+            domain: name,
+            state: wStr(domain, "state"),
+            verificationStrategy: wStr(domain, "verification_strategy"),
+            txtRecordName,
+            txtRecordValue,
+            organizationId: orgId,
+            createdAt
+        },
+        Json { domainId: id, txtRecordName, txtRecordValue },
+        createdAt,
+        wStr(domain, "updated_at"),
+        parent
+    )
+}
+
+export func mapOrganizationRole(accountId: string, orgId: string, role: Json) Json {
+    slug := wStr(role, "slug")
+    extId := orgId + "/" + slug
+    createdAt := wStr(role, "created_at") != "" ? wStr(role, "created_at") : nowIso()
+    name := wStr(role, "name")
+    return makeWorkosInstance(
+        accountId,
+        "organization-role",
+        extId,
+        name != "" ? name : slug,
+        Json {
+            slug,
+            name,
+            description: wStr(role, "description"),
+            permissions: joinTextArray(role.get("permissions")),
+            resourceTypeSlug: wStr(role, "resource_type_slug"),
+            organizationId: orgId,
+            createdAt
+        },
+        Json { roleSlug: slug },
+        createdAt,
+        wStr(role, "updated_at"),
+        accountId + ":organization:" + orgId
+    )
+}
+
+export func mapPermission(accountId: string, permission: Json) Json {
+    slug := wStr(permission, "slug")
+    createdAt := wStr(permission, "created_at") != "" ? wStr(permission, "created_at") : nowIso()
+    name := wStr(permission, "name")
+    return makeWorkosInstance(
+        accountId,
+        "permission",
+        slug,
+        name != "" ? name : slug,
+        Json {
+            slug,
+            name,
+            description: wStr(permission, "description"),
+            system: permission.get("system").kind() == "boolean" && permission.flag("system"),
+            resourceTypeSlug: wStr(permission, "resource_type_slug"),
+            createdAt
+        },
+        Json { permissionSlug: slug },
+        createdAt,
+        wStr(permission, "updated_at"),
+        ""
+    )
+}
+
+export func mapApiKey(accountId: string, orgId: string, keyObj: Json) Json {
+    id := wStr(keyObj, "id")
+    extId := orgId + "/" + id
+    createdAt := wStr(keyObj, "created_at") != "" ? wStr(keyObj, "created_at") : nowIso()
+    name := wStr(keyObj, "name")
+    obf := wStr(keyObj, "obfuscated_value")
+    disp := name != "" ? name : (obf != "" ? obf : id)
+    return makeWorkosInstance(
+        accountId,
+        "organization-api-key",
+        extId,
+        disp,
+        Json {
+            name,
+            obfuscatedValue: obf,
+            permissions: joinTextArray(keyObj.get("permissions")),
+            lastUsedAt: wStr(keyObj, "last_used_at"),
+            expiresAt: wStr(keyObj, "expires_at"),
+            organizationId: orgId,
+            createdAt
+        },
+        Json { apiKeyId: id },
+        createdAt,
+        wStr(keyObj, "updated_at"),
+        accountId + ":organization:" + orgId
+    )
+}
+
+export func mapFeatureFlag(accountId: string, flag: Json) Json {
+    slug := wStr(flag, "slug")
+    createdAt := wStr(flag, "created_at") != "" ? wStr(flag, "created_at") : nowIso()
+    ownerObj := flag.get("owner")
+    var owner = ""
+    if ownerObj.kind() == "object" {
+        fn := wStr(ownerObj, "first_name")
+        ln := wStr(ownerObj, "last_name")
+        var parts: string[] = []
+        if fn != "" { parts.push(fn) }
+        if ln != "" { parts.push(ln) }
+        owner = parts.length > 0 ? join(parts, " ") : wStr(ownerObj, "email")
+    }
+    name := wStr(flag, "name")
+    return makeWorkosInstance(
+        accountId,
+        "feature-flag",
+        slug,
+        name != "" ? name : slug,
+        Json {
+            slug,
+            name,
+            description: wStr(flag, "description"),
+            enabled: flag.get("enabled").kind() == "boolean" && flag.flag("enabled"),
+            defaultValue: flag.get("default_value").kind() == "boolean" && flag.flag("default_value"),
+            tags: joinTextArray(flag.get("tags")),
+            owner,
+            createdAt
+        },
+        Json { flagSlug: slug },
+        createdAt,
+        wStr(flag, "updated_at"),
+        ""
+    )
+}
+
+export func mapGroup(accountId: string, group: Json) Json {
+    id := wStr(group, "id")
+    orgId := wStr(group, "organization_id")
+    extId := orgId + "/" + id
+    createdAt := wStr(group, "created_at") != "" ? wStr(group, "created_at") : nowIso()
+    name := wStr(group, "name")
+    parent := orgId != "" ? accountId + ":organization:" + orgId : ""
+    return makeWorkosInstance(
+        accountId,
+        "group",
+        extId,
+        name != "" ? name : id,
+        Json {
+            name,
+            description: wStr(group, "description"),
+            organizationId: orgId,
+            createdAt
+        },
+        Json { groupId: id },
+        createdAt,
+        wStr(group, "updated_at"),
+        parent
+    )
+}

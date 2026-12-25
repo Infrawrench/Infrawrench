@@ -1,0 +1,93 @@
+import { includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { testPattern } from "std/regex"
+import { lastIndexOf, len, split, stripSuffix, substring, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+
+// What a cluster's workloads tab shows.
+
+export func groupKey(group: Json) string { return group.text("pluginId") + ":" + group.text("resourceTypeId") }
+
+export func namespaceOf(item: Json) string { return item.text("namespace") != "" ? item.text("namespace") : item.get("fields").text("namespace") }
+
+export func groupName(title: string) string {
+    head := split(title, " · ")[0]
+    return trim(testPattern("\\(\\d+\\)\\s*$", "", head) ? substring(head, 0, lastIndexOf(head, "(")) : head)
+}
+
+export func singular(title: string) string { return stripSuffix(groupName(title), "s") }
+
+// "Pods (12) · by cost" with the number of pods that are drawn.
+export func groupTitle(title: string, count: number) string {
+    head := split(title, " · ")[0]
+    return groupName(title) == trim(head) ? title + " (" + count + ")" : groupName(title) + " (" + count + ")" + substring(title, len(head), len(title))
+}
+
+export func namespacesOf(groups: Json[]) string[] {
+    var found: string[] = []
+    for group in groups {
+        if group.text("role") == "namespace" { continue }
+        for item in group.rows("items") {
+            name := namespaceOf(item)
+            if name != "" && !includes(found, name) { found.push(name) }
+        }
+    }
+    return sorted(found, (a: string, b: string) => compareLabels(a, b))
+}
+
+// The namespaces are the filter: only those that hold something are offered,
+// and they step aside once one is chosen.
+export func shownGroups(groups: Json[], filter: string) Json[] {
+    known := namespacesOf(groups)
+    var shown: Json[] = []
+    for group in groups {
+        spaces := group.text("role") == "namespace"
+        if spaces && filter != "" { continue }
+        var items: Json[] = []
+        for item in group.rows("items") {
+            if spaces ? includes(known, item.text("displayName")) : filter == "" || namespaceOf(item) == filter { items.push(item) }
+        }
+        if items.length > 0 || group.flag("supportsCreate") { shown.push(group.set("items", items)) }
+    }
+    return shown
+}
+
+// "8080/TCP, 9090/TCP" forwards 8080. 0 when there is none.
+export func firstPort(ports: string) number {
+    port := parseNumber(trim(split(ports, "/")[0]))
+    return finite(port) && port >= 1 && port <= 65535 ? port : 0
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func cluster() Json[] {
+        return [
+            Json { role: "namespace", title: "Namespaces (3)", items: [Json { displayName: "shop" }, Json { displayName: "kube-system" }, Json { displayName: "blog" }] },
+            Json { title: "Pods (3) · by cost", items: [Json { displayName: "web", namespace: "shop" }, Json { displayName: "db", fields: Json { namespace: "shop" } }, Json { displayName: "wp", namespace: "blog" }] },
+            Json { title: "Jobs", items: [Json { displayName: "nightly", namespace: "blog" }] },
+        ]
+    }
+
+    [test]
+    func a_namespace_narrows_every_group() {
+        all := shownGroups(cluster(), "")
+        assertEq(all[0].rows("items").length, 2)
+        shop := shownGroups(cluster(), "shop")
+        assertEq(shop.length, 1)
+        assertEq(shop[0].rows("items").length, 2)
+        assertEq(groupTitle(shop[0].text("title"), 2), "Pods (2) · by cost")
+        assertEq(groupTitle("Jobs", 1), "Jobs (1)")
+        assertEq(groupName("Pods (3) · by cost"), "Pods")
+    }
+
+    [test]
+    func the_first_port_of_a_service_is_forwarded() {
+        assertEq(firstPort("8080/TCP, 9090/TCP"), 8080)
+        assertEq(firstPort("80"), 80)
+        assertEq(firstPort(""), 0)
+        assertEq(firstPort("http/TCP"), 0)
+        assertEq(firstPort("70000/TCP"), 0)
+    }
+}

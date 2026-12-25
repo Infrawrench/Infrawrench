@@ -1,0 +1,24 @@
+import { jsonField } from "std/json"
+import { parseNumber } from "std/math"
+
+func readGb(field: string, key: string, fallback: number) number {
+    raw := jsonField(field,key)
+    return raw == "" ? fallback : parseNumber(raw)
+}
+
+export func DiskSlider(id: string, field: string, value: string, locked: bool, change: (value: string) => void) {
+    low := readGb(field,"minGb",10)
+    high := readGb(field,"maxGb",2000)
+    step := readGb(field,"stepGb",10)
+    size := parseNumber(value) > 0 ? parseNumber(value) : readGb(field,"defaultGb",low)
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-center justify-between">
+                <span class="text-xs text-on-surface-muted">{low + " GB"}</span>
+                <span class="text-sm font-medium text-on-surface-secondary">{size + " GB"}</span>
+                <span class="text-xs text-on-surface-muted">{high + " GB"}</span>
+            </div>
+            <input type="range" id={id} ariaLabel="Disk size in GB" min={low} max={high} step={step} value={size + ""} disabled={locked} onInput={change} class="w-full h-6 shrink-0 cursor-pointer" />
+        </div>
+    )
+}

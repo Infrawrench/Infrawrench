@@ -1,0 +1,45 @@
+import { jsonField, jsonSet, jsonFieldKind } from "std/json"
+import { systemLocale } from "std/intl"
+import { localTimeZone } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+
+import { monthWindow, calendarView, feedList } from "./dates"
+
+export func calendarRange(stamp: number, offset: number, hidden: string) string {
+    return jsonSet(jsonSet(jsonSet("{}","stamp","" + stamp),"offset","" + offset),"hidden",hidden)
+}
+
+export func loadMonth(org: string, token: string, windowData: string) string {
+    query := monthWindow(windowData).text("query")
+    reply := orgRequest(org,token,"GET","/calendar?" + query,"")
+    if jsonField(reply,"error") != "" { return reply }
+    if jsonFieldKind(reply,"events") != "array" { return "{\"error\":\"Could not read the calendar.\"}" }
+    return monthLayout(windowData,reply)
+}
+
+export func monthLayout(windowData: string, data: string) string {
+    return calendarView(windowData,data,systemLocale(),localTimeZone())
+}
+
+export func subscriptions(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/calendar/subscriptions","")
+    if jsonFieldKind(data,"subscriptions") != "array" { return "{\"live\":[],\"revoked\":[]}" }
+    return feedList(data)
+}
+
+export func saveFeed(org: string, token: string, removeId: string, name: string, kinds: string) string {
+    path := "/calendar/subscriptions"
+    if removeId != "" { return orgRequest(org,token,"DELETE",path + "/" + encodeUrlComponent(removeId),"") }
+    body := setText(jsonSet("{}","kinds",kinds),"name",trim(name))
+    data := orgRequest(org,token,"POST",path,body)
+    if jsonField(data,"error") != "" { return data }
+    if jsonField(data,"url") == "" { return "{\"error\":\"The server did not return a subscription URL\"}" }
+    return data
+}
+
+export func kindButton(selected: bool) string {
+    return "rounded-md border px-2.5 py-1 text-xs " + (selected ? "border-transparent bg-surface-overlay text-on-surface" : "border-border text-on-surface-tertiary hover:text-on-surface-secondary")
+}

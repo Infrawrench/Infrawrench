@@ -297,3 +297,22 @@ describe("typecheckWorkflow", () => {
     expect(result.diagnostics).toEqual([]);
   });
 });
+
+describe("workflow editor completions", () => {
+  it("completes the generated account tree and inferred local variables at a UTF-16 offset", () => {
+    const code = '// 🌍\nconst a=infra.accounts.digitalocean.getByName("production");\na.';
+    const result = typecheckWorkflow({ source: code + "\n", dts, completeAt: code.length });
+    expect(result.completions).toContain("droplets");
+    expect(result.diagnostics.some((d) => d.code === 1003)).toBe(true);
+    expect(
+      typecheckWorkflow({ source: "infra.accounts.", dts, completeAt: 15 }).completions,
+    ).toContain("digitalocean");
+    expect(typecheckWorkflow({ source: "infra.", dts, completeAt: 6 }).completions).toContain(
+      "metrics",
+    );
+  });
+  it("keeps regular checks unchanged and validates the cursor", () => {
+    expect(typecheckWorkflow({ source: "infra.log(1)", dts })).not.toHaveProperty("completions");
+    expect(() => typecheckWorkflow({ source: "infra.", dts, completeAt: 8 })).toThrow(/caret/);
+  });
+});

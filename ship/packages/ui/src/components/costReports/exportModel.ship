@@ -1,0 +1,89 @@
+import { now, isoMillis } from "std/time"
+import { fixed, round, clamp } from "std/math"
+import { toUpper, join, substring } from "std/str"
+import { filenameSlug } from "../csv"
+import { numberText, dateText } from "std/intl"
+import { validDay } from "../dates"
+import { costDates } from "../dashboard/periods"
+import { textOr } from "../records"
+
+const maxDays = 731
+
+export func exportSettings(config: Json) Json {
+    group := textOr(config.text("groupBy"),"total")
+    units := config.text("unitCostMetricId") != "" || config.text("unitCostUsageUnit") != ""
+    limit := " Up to " + maxDays + " days per export."
+    desc := units ? "plus this report's unit cost for each day across the whole report." : "with the report's filters applied."
+    return costDates(config.get("dateRange"),now()).merge(Json {
+        columns: "One row per day, " + group + " and currency, " + desc + limit,
+        focus: "The FOCUS layout ignores the report's grouping: every resource, every day, with the report's filters applied." + limit
+    })
+}
+
+export func exportSubmission(input: Json) Json {
+    id := input.text("id")
+    start := input.text("from")
+    end := input.text("to")
+    if id == "" || !validDay(start) || !validDay(end) || isoMillis(start) > isoMillis(end) {
+        return Json { error: "Choose a valid date range." }
+    }
+    if (isoMillis(end)-isoMillis(start))/86400000 >= maxDays {
+        return Json { error: "Up to " + maxDays + " days per export." }
+    }
+    request := Json { reportId: id, from: start, to: end }
+    format := input.text("format")
+    if format == "csv" || format == "ndjson" { return request.set("format",format) }
+    if format == "focus-1.4" || format == "focus-1.3" {
+        return request.merge(Json { format: "focus", focusVersion: substring(format,6,9) })
+    }
+    return Json { error: "Choose an export format." }
+}
+
+func sizeLabel(bytes: number) string {
+    if bytes < 1024 { return "" + bytes + " B" }
+    units := ["KB","MB","GB"]
+    var value = bytes / 1024
+    var unit = 0
+    for value >= 1024 && unit < units.length - 1 {
+        value = value/1024
+        unit = unit+1
+    }
+    return fixed(value,value >= 10 ? 0 : 1) + " " + units[unit]
+}
+
+export func exportJob(job: Json, locale: string) Json {
+    progress := clamp(round(job.num("progress")*100),0,100)
+    labels := Json {
+        queued: "Queued", running: "Writing… " + progress + "%", succeeded: "Ready",
+        failed: "Failed", cancelled: "Cancelled", expired: "Expired"
+    }
+    status := job.text("status")
+    format := job.text("format") == "focus" ? "FOCUS " + job.text("focusVersion") : toUpper(job.text("format"))
+    source := job.get("source")
+    var details: string[] = []
+    if status == "failed" && job.text("error") != "" {
+        details.push(job.text("error"))
+    } else if job.num("rowCount") > 0 {
+        details.push(numberText(job.num("rowCount"),locale,"",0,0) + " rows · " + sizeLabel(job.num("byteCount")))
+    }
+    if status == "succeeded" && job.text("expiresAt") != "" {
+        details.push("kept until " + dateText(isoMillis(job.text("expiresAt")),"instant",locale,""))
+    }
+    if source.text("unitCostMetric") != "" { details.push("with " + source.text("unitCostMetric") + " unit costs") }
+    report := source.get("reportName").present() ? source.text("reportName") : "Ad-hoc query"
+    return Json {
+        id: job.get("id"), status, progress, active: status == "queued" || status == "running", fileName: job.get("fileName"),
+        label: labels.get(status), detail: join(details," · "), pollMs: 2000,
+        name: report + " · " + format + " · " + job.text("from") + " to " + job.text("to")
+    }
+}
+
+export func focusExport(row: Json) Json {
+    config := row.get("config")
+    dates := costDates(config.get("dateRange"),now())
+    var request = dates.merge(Json { version: "1.4", filters: config.get("filters") })
+    if config.text("savedFilterId") != "" { request = request.set("savedFilterId",config.get("savedFilterId")) }
+    slug := substring(filenameSlug(row.text("name")),0,60)
+    filename := "focus-" + (slug == "" ? "" : slug + "-") + dates.text("from") + "-to-" + dates.text("to") + ".csv"
+    return Json { request, filename }
+}

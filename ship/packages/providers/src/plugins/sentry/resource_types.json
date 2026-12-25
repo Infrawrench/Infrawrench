@@ -1,0 +1,1063 @@
+[
+  {
+    "id": "organization",
+    "description": "The Sentry organization this connection reads. Shows month-to-date usage per data category (accepted, filtered and rate limited), an estimated cost, and daily usage charts.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Estimated Month-to-Date Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Organization slug",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Sentry URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A Sentry project. Shows its platform, teams, events accepted and dropped in the last 24 hours, and unresolved issues. Create, rename, change platform or delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "app",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "platform",
+        "label": "Platform",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "events24h",
+        "label": "Events Accepted (24h)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dropped24h",
+        "label": "Events Dropped (24h)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unresolvedIssues",
+        "label": "Unresolved Issues",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstEvent",
+        "label": "First Event",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Project slug",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Sentry URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "team",
+    "description": "A Sentry team: who owns which projects. Shows its members and projects. Create, rename or delete a team.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projects",
+        "label": "Projects",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Team slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "release",
+    "description": "A release of your code, as reported to Sentry. Shows when it was created and released, its projects, new issues it introduced, commits and its last deploy. The 100 most recent releases are listed.",
+    "iconKey": "tag",
+    "displayName": "Release",
+    "pluralDisplayName": "Releases",
+    "fields": [
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "shortVersion",
+        "label": "Short Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projects",
+        "label": "Projects",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateReleased",
+        "label": "Released",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "newGroups",
+        "label": "New Issues",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "commitCount",
+        "label": "Commits",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deployCount",
+        "label": "Deploys",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastDeployEnvironment",
+        "label": "Last Deploy Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastDeployAt",
+        "label": "Last Deployed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ref",
+        "label": "Ref",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "version",
+        "label": "Version",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "issue",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "description": "An unresolved Sentry issue. The 100 issues with the most events in the last 14 days are listed. Resolve it, archive it until it escalates or for good, or reopen it, and chart its events.",
+    "supportsMetrics": true,
+    "iconKey": "alert",
+    "displayName": "Issue",
+    "pluralDisplayName": "Issues",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "shortId",
+        "label": "Short ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "culprit",
+        "label": "Culprit",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "level",
+        "label": "Level",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "substatus",
+        "label": "Substatus",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "count",
+        "label": "Events",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userCount",
+        "label": "Users",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assignedTo",
+        "label": "Assignee",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issueType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "shortId",
+        "label": "Short ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Sentry URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "client-key",
+    "parentTypeId": "project",
+    "description": "A project's client key: the DSN your SDKs send events with. Shows whether it is enabled and its rate limit. Create one, rename it, change its rate limit, enable or disable it, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Client Key (DSN)",
+    "pluralDisplayName": "Client Keys (DSN)",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "rateLimitCount",
+        "label": "Rate Limit (events)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Events accepted per window through this key. Leave empty for no limit."
+      },
+      {
+        "key": "rateLimitWindow",
+        "label": "Rate Limit Window (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "Length of the rate-limit window in seconds, e.g. 60 or 3600."
+      },
+      {
+        "key": "isActive",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dsn",
+        "label": "DSN",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dsn",
+        "label": "DSN",
+        "sensitive": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alert",
+    "description": "A Sentry alert: when its triggers fire and filters match, Sentry runs its actions (email, Slack, PagerDuty and so on). Enable, disable, rename, change frequency or delete.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Alert",
+    "pluralDisplayName": "Alerts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "frequency",
+        "label": "Action Interval (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "Minimum minutes between two runs of the alert's actions for the same issue, e.g. 5, 30, 60 or 1440."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "triggers",
+        "label": "Triggers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filters",
+        "label": "Filters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "actions",
+        "label": "Actions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorCount",
+        "label": "Connected Monitors",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastTriggered",
+        "label": "Last Triggered",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertId",
+        "label": "Alert ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "alertId",
+        "label": "Alert ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "monitor",
+    "description": "A Sentry monitor (detector) that opens issues, from error grouping, a metric threshold or an issue stream. Enable, disable or delete. Cron and uptime monitors are their own types.",
+    "supportsDelete": true,
+    "iconKey": "search",
+    "displayName": "Monitor",
+    "pluralDisplayName": "Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "monitorType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aggregate",
+        "label": "Aggregate",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "query",
+        "label": "Filter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeWindow",
+        "label": "Time Window (minutes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thresholds",
+        "label": "Thresholds",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "alertCount",
+        "label": "Connected Alerts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "latestIssue",
+        "label": "Latest Issue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cron-monitor",
+    "description": "A Sentry cron monitor: a scheduled job that checks in. Shows its schedule and per-environment status. Pause, mute alerts, edit schedule and margins, or delete.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "clock",
+    "displayName": "Cron Monitor",
+    "pluralDisplayName": "Cron Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "schedule": "cron",
+        "description": "A crontab expression such as 0 * * * *, or an interval such as 10 minute (units: minute, hour, day, week, month, year)."
+      },
+      {
+        "key": "timezone",
+        "label": "Timezone",
+        "kind": "string",
+        "required": false,
+        "schedule": "timezone",
+        "description": "IANA timezone the crontab is evaluated in, e.g. UTC or Europe/Berlin."
+      },
+      {
+        "key": "checkinMargin",
+        "label": "Check-in Margin (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "How late a check-in may arrive before it counts as missed."
+      },
+      {
+        "key": "maxRuntime",
+        "label": "Max Runtime (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "How long a job may run before it counts as timed out."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isMuted",
+        "label": "Muted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environments",
+        "label": "Environments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastCheckIn",
+        "label": "Last Check-in",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextCheckIn",
+        "label": "Next Check-in",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Monitor slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "uptime-monitor",
+    "description": "A Sentry uptime monitor: an HTTP check Sentry runs against a URL. Shows whether the URL is up, the check interval and timeout. Pause or resume it, edit its name, URL, interval and timeout, delete it, and chart check results.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Uptime Monitor",
+    "pluralDisplayName": "Uptime Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "checkUrl",
+        "label": "URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "intervalSeconds",
+        "label": "Interval (seconds)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["60", "300", "600", "1200", "1800", "3600"],
+        "description": "How often Sentry checks the URL."
+      },
+      {
+        "key": "timeoutMs",
+        "label": "Timeout (ms)",
+        "kind": "number",
+        "required": false,
+        "description": "How long a check waits for a response before it fails, up to 60000 ms."
+      },
+      {
+        "key": "method",
+        "label": "Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "uptimeStatus",
+        "label": "Uptime",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "checkUrl",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

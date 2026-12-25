@@ -1,0 +1,290 @@
+import { Workflow, WorkflowMetric } from "@infrawrench/ship-storage/schema/workflows"
+import { LocalSecret, SecretAssignment, secretTables } from "@infrawrench/ship-storage/workflow"
+import { readJson, jsonValue } from "std/json"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { sql, transact, readRows, writeRows } from "std/sqlite"
+import { testPattern } from "std/regex"
+import { trim } from "std/str"
+import { includes, concat } from "std/collections"
+import { scheduleDates, workflowZone } from "./schedule"
+
+func definitionProblem(metrics: Json) string {
+    if metrics.kind() != "array" { return "Invalid workflow metrics." }
+    var keys = Json {}
+    for def in metrics.list() {
+        key := def.text("key")
+        if def.get("key").kind() != "string" || !testPattern("^[A-Za-z_][A-Za-z0-9_]{0,63}$","",key) ||
+            trim(def.text("label")) == "" || !includes(["number","boolean","string"],def.text("type")) {
+            return "Use a metric key starting with a letter or underscore and a non-empty label."
+        }
+        if keys.flag(key) { return "Duplicate metric key: " + key }
+        keys = keys.set(key,true)
+    }
+    return ""
+}
+
+// Only declared metrics participate in edits. A type change invalidates the old
+// value, whereas a new label or unit leaves a measurement intact.
+func metricSteps(id: string, stamp: string, old: Json, metrics: Json) Json[] {
+    var steps: Json[] = []
+    var keys = Json {}
+    for def in metrics.list() {
+        key := def.text("key")
+        keys = keys.set(key,true)
+        unit := def.text("unit") == "" ? jsonValue(null) : def.get("unit")
+        steps.push(sql`INSERT INTO ${WorkflowMetric}(id, workflow_id, key, label, type, unit, updated_at)
+            VALUES (${uuid()}, ${id}, ${def.text("key")}, ${def.text("label")}, ${def.text("type")}, ${unit}, ${stamp})
+            ON CONFLICT(workflow_id, key) DO UPDATE SET label = excluded.label, unit = excluded.unit,
+                value = CASE WHEN type = excluded.type AND deleted_at IS NULL THEN value ELSE NULL END,
+                type = excluded.type, deleted_at = NULL, updated_at = excluded.updated_at`)
+    }
+    for def in old.list() {
+        if !keys.flag(def.text("key")) {
+            steps.push(sql`UPDATE ${WorkflowMetric} SET deleted_at = ${stamp}, updated_at = ${stamp}
+                WHERE workflow_id = ${id} AND key = ${def.text("key")}`)
+        }
+    }
+    return steps
+}
+
+func assignmentSteps(id: string, secrets: Json) Json[] {
+    var steps = secretTables()
+    steps.push(sql`DELETE FROM ${SecretAssignment} WHERE workflow_id = ${id}`)
+    var seen = Json {}
+    for secret in secrets.list() {
+        key := secret.asText()
+        if seen.flag(key) { continue }
+        seen = seen.set(key,true)
+        assign := sql`INSERT INTO ${SecretAssignment}(workflow_id, secret_id)
+            SELECT ${id}, id FROM ${LocalSecret} WHERE id = ${key}`
+        steps.push(assign.set("minChanges", 1))
+    }
+    return steps
+}
+
+export func saveWorkflow(path: string, id: string, raw: string, time: number) string {
+    draft := readJson(raw)
+    name := trim(draft.text("name"))
+    if name == "" { return "Enter a workflow name." }
+    if draft.get("source").kind() != "string" || draft.get("enabled").kind() != "boolean" { return "Invalid workflow settings." }
+    trigger := draft.get("trigger")
+    schedule := scheduleDates(trigger,time,1)
+    if schedule.text("error") != "" { return schedule.text("error") }
+    metrics := draft.get("metrics")
+    problem := definitionProblem(metrics)
+    if problem != "" { return problem }
+    lookup := sql`SELECT trigger, metric_defs, updated_at FROM ${Workflow} WHERE id = ${id} AND deleted_at IS NULL`
+    old := readRows(path, lookup).get("rows").at(0)
+    if !old.present() { return "Workflow not found." }
+    prior := readJson(old.text("trigger"))
+    cron := trigger.text("kind") == "cron" && draft.flag("enabled")
+    unchanged := cron && prior.text("kind") == "cron" && prior.text("expression") == trigger.text("expression") &&
+        workflowZone(prior) == workflowZone(trigger)
+    next := cron ? jsonValue(isoFromMillis(schedule.get("dates").at(0).asNum())) : jsonValue(null)
+    stamp := isoFromMillis(time)
+    // Check the row we validated and preserve any concurrently advanced deadline.
+    update := sql`UPDATE ${Workflow} SET
+        name = ${name}, source = ${draft.text("source")}, enabled = ${draft.flag("enabled")},
+        trigger = ${trigger.encode()}, metric_defs = ${metrics.encode()},
+        next_run_at = CASE WHEN ${unchanged} AND enabled AND next_run_at IS NOT NULL
+            THEN next_run_at ELSE ${next} END,
+        updated_at = ${stamp}
+        WHERE id = ${id} AND deleted_at IS NULL AND trigger = ${old.get("trigger")}
+            AND metric_defs = ${old.get("metric_defs")} AND updated_at = ${old.get("updated_at")}`
+    var steps = concat([update.set("minChanges", 1)], metricSteps(id,stamp,readJson(old.text("metric_defs")),metrics))
+    assignments := steps.length
+    secrets := draft.get("secretIds")
+    if secrets.exists() {
+        if secrets.kind() != "array" { return "Invalid secret assignments." }
+        for secret in secrets.list() {
+            if secret.kind() != "string" || secret.asText() == "" { return "Invalid secret assignments." }
+        }
+        steps = concat(steps,assignmentSteps(id,secrets))
+    }
+    result := transact(path,"write",steps)
+    if result.text("error") == "" { return "ok" }
+    if result.text("error") == "condition failed" {
+        if result.num("index") >= assignments { return "A selected secret no longer exists." }
+        return "The workflow changed while saving. Reload it and try again."
+    }
+    return "Could not save the workflow."
+}
+
+// Compare-and-set the exact occurrence and source read above. A second tick or
+// an intervening edit cannot claim the same run. New schedules only set a date.
+export func claimScheduledRun(path: string, time: number) Json {
+    query := sql`SELECT id, trigger, source, next_run_at FROM ${Workflow} WHERE enabled=1 AND deleted_at IS NULL
+        AND CASE WHEN json_valid(trigger) THEN json_extract(trigger,'$.kind')='cron' ELSE 0 END
+        AND (next_run_at IS NULL OR julianday(next_run_at)<=julianday(${isoFromMillis(time)})) ORDER BY next_run_at,rowid`
+    due := readRows(path, query)
+    for row in due.rows("rows") {
+        schedule := scheduleDates(readJson(row.text("trigger")),time,1)
+        if schedule.text("error") != "" { continue }
+        next := isoFromMillis(schedule.get("dates").at(0).asNum())
+        claim := sql`UPDATE ${Workflow} SET next_run_at = ${next}
+            WHERE id = ${row.text("id")} AND enabled = 1 AND deleted_at IS NULL
+                AND next_run_at IS ${row.get("next_run_at")} AND trigger = ${row.get("trigger")}
+                AND source IS ${row.get("source")}`
+        result := writeRows(path, claim)
+        if result.num("changes") == 1 && row.get("next_run_at").present() && trim(row.text("source")) != "" {
+            return Json { path, id: row.text("id"), source: row.text("source"), runId: uuid(), trigger: "cron" }
+        }
+    }
+    return Json {}
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { isoMillis } from "std/time"
+    import { initializeDesktop } from "../desktop/schema"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func cron_save_atomic_claim_disable_and_metric_lifecycle() {
+        folder := tempFolder("ship-wf-settings-")
+        path := folder.path() + "/fixture.db"
+        assertEq(initializeDesktop(path), true)
+        seed := writeRows(path, sql`INSERT INTO ${Workflow}(id, name) VALUES ('one', 'test'), ('two', 'other')`)
+        assertEq(seed.text("error"), "")
+
+        nowMs := isoMillis("2026-07-01T07:00:00Z")
+        metricDef := Json { key: "replicas", label: "Replicas", "type": "number", unit: "nodes" }
+        trigger := Json { kind: "cron", expression: "0 9 * * 1-5", timezone: "Europe/London" }
+        draft := Json {
+            name: "Morning",
+            source: "infra.metrics.replicas=3;await infra.output(infra.event.kind);",
+            enabled: true,
+            trigger,
+            metrics: [metricDef]
+        }
+
+        assertEq(saveWorkflow(path, "one", draft.encode(), nowMs), "ok")
+        assertEq(claimScheduledRun(path, nowMs).text("id"), "")
+
+        atMs := isoMillis("2026-07-01T08:00:00Z")
+        firstClaim := claimScheduledRun(path, atMs)
+        secondClaim := claimScheduledRun(path, atMs)
+        assertEq(firstClaim.text("id"), "one")
+        assertEq(firstClaim.text("trigger"), "cron")
+        assert(firstClaim.text("runId") != "")
+        assertEq(secondClaim.text("id"), "")
+
+        // Simulate a committed metric value from the run.
+        setVal := writeRows(path, sql`UPDATE ${WorkflowMetric} SET value = '3' WHERE workflow_id = 'one' AND key = 'replicas'`)
+        assertEq(setVal.num("changes"), 1)
+
+        // Disabling clears next_run_at while preserving declared metric metadata and value.
+        assertEq(saveWorkflow(path, "one", draft.set("enabled", false).encode(), atMs), "ok")
+        metricRow := readRows(path, sql`SELECT label, unit, value FROM ${WorkflowMetric} WHERE workflow_id = 'one'`).get("rows").at(0)
+        assertEq(metricRow.text("label"), "Replicas")
+        assertEq(metricRow.text("unit"), "nodes")
+        assertEq(metricRow.text("value"), "3")
+        assertEq(claimScheduledRun(path, isoMillis("2026-07-03T08:00:00Z")).text("id"), "")
+        wfRow := readRows(path, sql`SELECT next_run_at FROM ${Workflow} WHERE id = 'one'`).get("rows").at(0)
+        assert(!wfRow.get("next_run_at").present())
+
+        // Validation errors reject duplicates, bad timezone, bad cron, missing secrets, empty name, missing workflow.
+        dupMetrics := draft.set("metrics", [metricDef, metricDef])
+        assertContains(saveWorkflow(path, "one", dupMetrics.encode(), atMs), "Duplicate metric")
+        badTz := draft.set("trigger", trigger.set("timezone", "Nowhere/City"))
+        assert(saveWorkflow(path, "one", badTz.encode(), atMs) != "ok")
+        badExpr := draft.set("trigger", trigger.set("expression", "bad"))
+        assert(saveWorkflow(path, "one", badExpr.encode(), atMs) != "ok")
+        missingSecret := draft.set("secretIds", ["missing"])
+        assertEq(saveWorkflow(path, "one", missingSecret.encode(), atMs), "A selected secret no longer exists.")
+        assertEq(saveWorkflow(path, "one", draft.set("name", "   ").encode(), atMs), "Enter a workflow name.")
+        assertEq(saveWorkflow(path, "nonexistent", draft.encode(), atMs), "Workflow not found.")
+
+        // Renaming label/unit with the same type preserves the stored value.
+        renamed := Json { key: "replicas", "type": "number", label: "Desired", unit: "pods" }
+        assertEq(saveWorkflow(path, "one", draft.set("metrics", [renamed]).encode(), atMs), "ok")
+        renamedRow := readRows(path, sql`SELECT label, unit, value FROM ${WorkflowMetric} WHERE workflow_id = 'one'`).get("rows").at(0)
+        assertEq(renamedRow.text("label"), "Desired")
+        assertEq(renamedRow.text("unit"), "pods")
+        assertEq(renamedRow.text("value"), "3")
+
+        // Changing the metric type invalidates the previously stored value.
+        assertEq(saveWorkflow(path, "one", draft.set("metrics", [renamed.set("type", "string")]).encode(), atMs), "ok")
+        retypedRow := readRows(path, sql`SELECT value FROM ${WorkflowMetric} WHERE workflow_id = 'one'`).get("rows").at(0)
+        assert(!retypedRow.get("value").present())
+
+        // Removing metrics soft-deletes active rows and switching to manual succeeds.
+        manualDraft := draft.set("trigger", Json { kind: "manual" }).set("metrics", jsonValue([]))
+        assertEq(saveWorkflow(path, "one", manualDraft.encode(), atMs), "ok")
+        activeMetrics := readRows(path, sql`SELECT value FROM ${WorkflowMetric} WHERE deleted_at IS NULL`).rows("rows")
+        assertEq(activeMetrics.length, 0)
+
+        folder.close()
+    }
+
+    [test]
+    func uninitialized_schedule_waits_for_first_occurrence() {
+        folder := tempFolder("ship-wf-uninit-")
+        path := folder.path() + "/fixture.db"
+        assertEq(initializeDesktop(path), true)
+        seed := writeRows(path, sql`INSERT INTO ${Workflow}(id, name) VALUES ('one', 'test')`)
+        assertEq(seed.text("error"), "")
+
+        nowMs := isoMillis("2026-07-01T07:00:00Z")
+        draft := Json {
+            name: "Scheduled",
+            source: "await infra.prompt('Notes')",
+            enabled: true,
+            trigger: Json { kind: "cron", expression: "0 8 * * *" },
+            metrics: []
+        }
+        assertEq(saveWorkflow(path, "one", draft.encode(), nowMs), "ok")
+        cleared := writeRows(path, sql`UPDATE ${Workflow} SET next_run_at = NULL WHERE id = 'one'`)
+        assertEq(cleared.num("changes"), 1)
+
+        // First tick with NULL next_run_at only initializes next_run_at without firing.
+        assertEq(claimScheduledRun(path, nowMs).text("id"), "")
+        initialized := readRows(path, sql`SELECT next_run_at FROM ${Workflow} WHERE id = 'one'`).get("rows").at(0)
+        assertEq(initialized.text("next_run_at"), "2026-07-01T08:00:00.000Z")
+
+        missedMs := isoMillis("2026-07-05T09:00:00Z")
+        claimed := claimScheduledRun(path, missedMs)
+        assertEq(claimed.text("id"), "one")
+        assertEq(claimed.text("trigger"), "cron")
+        assertEq(claimScheduledRun(path, missedMs).text("id"), "")
+
+        folder.close()
+    }
+
+    [test]
+    func only_one_claim_succeeds_for_scheduled_occurrence() {
+        folder := tempFolder("ship-wf-cas-")
+        path := folder.path() + "/fixture.db"
+        assertEq(initializeDesktop(path), true)
+        seed := writeRows(path, sql`INSERT INTO ${Workflow}(id, name) VALUES ('one', 'test')`)
+        assertEq(seed.text("error"), "")
+
+        source := "infra.log('scheduled');"
+        draft := Json {
+            name: "Daily",
+            enabled: true,
+            trigger: Json { kind: "cron", expression: "0 8 * * *" },
+            metrics: [],
+            source
+        }
+        assertEq(saveWorkflow(path, "one", draft.encode(), isoMillis("2026-04-01T07:59:00Z")), "ok")
+
+        dueMs := isoMillis("2026-04-01T08:00:00Z")
+        c1 := claimScheduledRun(path, dueMs).text("id")
+        c2 := claimScheduledRun(path, dueMs).text("id")
+        c3 := claimScheduledRun(path, dueMs).text("id")
+        var winners = 0
+        for id in [c1, c2, c3] {
+            if id == "one" { winners = winners + 1 }
+        }
+        assertEq(winners, 1)
+
+        row := readRows(path, sql`SELECT next_run_at, source FROM ${Workflow} WHERE id = 'one'`).get("rows").at(0)
+        assertEq(row.text("next_run_at"), "2026-04-02T08:00:00.000Z")
+        assertEq(row.text("source"), source)
+
+        folder.close()
+    }
+}

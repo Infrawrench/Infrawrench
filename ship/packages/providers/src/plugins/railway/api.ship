@@ -1,0 +1,225 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { contains, len, substring, toLower, toUpper } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import {
+    listPageError,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+
+export func graphqlUrl() string {
+    return "https://backboard.railway.com/graphql/v2"
+}
+
+const MAX_RETRY_S = 5
+
+export func statusForGraphQLError(errObj: Json) number {
+    if errObj.kind() != "object" { return 400 }
+    msg := toLower(errObj.text("message"))
+    ext := errObj.get("extensions")
+    code := ext.kind() == "object" ? toUpper(ext.text("code")) : ""
+    if code == "UNAUTHENTICATED" || contains(msg, "not authenticated") || contains(msg, "invalid token") {
+        return 401
+    }
+    if code == "FORBIDDEN" || contains(msg, "not authorized") || contains(msg, "permission") {
+        return 403
+    }
+    if contains(msg, "not found") || contains(msg, "does not exist") {
+        return 404
+    }
+    if contains(msg, "rate limit") {
+        return 429
+    }
+    return 400
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+func sendGql(ctx: Json, httpService: HttpHostServices, payload: string) Json {
+    headers := Json {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.text("token")
+    }
+    caCert := ctx.text("caCert")
+
+    if httpService.request != null {
+        var req = Json {
+            url: graphqlUrl(),
+            method: "POST",
+            headers,
+            body: payload
+        }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                headers: Json {},
+                body: "",
+                error: "Railway network error"
+            }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            body: res.text("body")
+        }
+    }
+
+    reqInput := Json {
+        url: graphqlUrl(),
+        method: "POST",
+        headers,
+        bodyBase64: utf8(payload).base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            body: "",
+            error: "Railway network error"
+        }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        body: bytes.present() ? bytes.text() : ""
+    }
+}
+
+export func railwayGql(ctx: Json, httpService: HttpHostServices, query: string, variables: Json) Json {
+    vars := variables.kind() == "object" ? variables : Json {}
+    payload := (Json { query, variables: vars }).encode()
+    var res = sendGql(ctx, httpService, payload)
+    if !res.flag("ok") { return res }
+
+    if res.num("status") == 429 {
+        retryRaw := res.get("headers").text("retry-after")
+        if retryRaw != "" {
+            waitSec := parseNumber(retryRaw)
+            if finite(waitSec) && waitSec >= 0 && waitSec <= MAX_RETRY_S {
+                sleep(waitSec * 1000)
+                res = sendGql(ctx, httpService, payload)
+                if !res.flag("ok") { return res }
+            }
+        }
+    }
+
+    rawBody := res.text("body")
+    parsed := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+    status := res.num("status")
+
+    if status < 200 || status >= 300 {
+        var msg = len(rawBody) > 300 ? substring(rawBody, 0, 300) : rawBody
+        if parsed.kind() == "object" {
+            errs := parsed.rows("errors")
+            if errs.length > 0 && errs[0].text("message") != "" {
+                msg = errs[0].text("message")
+            }
+        }
+        return Json { ok: false, status, error: "Railway API error " + status + ": " + msg }
+    }
+
+    if parsed.kind() == "object" {
+        errs := parsed.rows("errors")
+        if errs.length > 0 {
+            firstErr := errs[0]
+            errStatus := statusForGraphQLError(firstErr)
+            errMsg := firstErr.text("message") != "" ? firstErr.text("message") : "unknown error"
+            return Json { ok: false, status: errStatus, error: "Railway API error " + errStatus + ": " + errMsg }
+        }
+        data := parsed.get("data")
+        if data.present() && data.kind() != "null" {
+            return Json { ok: true, status, data }
+        }
+    }
+
+    return Json { ok: false, status: 502, error: "Railway API error 502: empty response" }
+}
+
+export func nodes(conn: Json) Json[] {
+    if conn.kind() != "object" { return [] }
+    var out: Json[] = []
+    for edge in conn.rows("edges") {
+        if edge.kind() != "object" { continue }
+        node := edge.get("node")
+        if node.present() && node.kind() != "null" {
+            out.push(node)
+        }
+    }
+    return out
+}
+
+export func asConn(rows: Json[]) Json {
+    var edges: Json[] = []
+    for row in rows {
+        edges.push(Json { node: row })
+    }
+    return Json { edges, pageInfo: Json { hasNextPage: false } }
+}
+
+export func allNodes(
+    path: string,
+    maxPages: number,
+    first: Json,
+    fetchNext: (after: string) => Json
+) Json {
+    var out: Json[] = []
+    var page = first
+    var read = 1
+    for true {
+        checked := requireListPage(page, "Railway", path, "edges")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), items: [] }
+        }
+        for edge in checked.rows("items") {
+            if edge.kind() != "object" { continue }
+            node := edge.get("node")
+            if node.present() && node.kind() != "null" {
+                out.push(node)
+            }
+        }
+        info := page.kind() == "object" ? page.get("pageInfo") : jsonValue(null)
+        if info.kind() != "object" {
+            errVal := listPageError("Railway", path, "pageInfo", jsonValue(null), page)
+            return Json { ok: false, status: 0, error: errVal.errorMessage(), items: [] }
+        }
+        if !info.flag("hasNextPage") {
+            return Json { ok: true, items: out }
+        }
+        endCursor := info.text("endCursor")
+        if endCursor == "" {
+            errVal := listPageError("Railway", path, "edges", checked.get("items"), page)
+            return Json { ok: false, status: 0, error: errVal.errorMessage(), items: [] }
+        }
+        if read >= maxPages {
+            truncErr := listTruncatedError("Railway", path, out.length, maxPages, 0)
+            return Json { ok: false, status: 0, error: truncErr.errorMessage(), items: [] }
+        }
+        nextRes := fetchNext(endCursor)
+        if !nextRes.flag("ok") { return nextRes }
+        page = nextRes.get("page")
+        read = read + 1
+    }
+    return Json { ok: true, items: out }
+}

@@ -1,0 +1,450 @@
+import { jsonValue } from "std/json"
+import { join, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+
+export func pluginId() string {
+    return "splunk-observability"
+}
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            val := fields.get(k)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            clean = clean.set(k, val)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            val := outputs.get(k)
+            if !val.present() || val.kind() == "null" { continue }
+            txt := val.asText()
+            if txt != "" {
+                resolved = resolved.set(k, jsonValue(txt))
+            }
+        }
+    }
+    var inst = Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentId != "" {
+        inst = inst.set("parentResourceId", jsonValue(resourceIdFor(accountId, parentTypeId, parentId)))
+    }
+    return inst
+}
+
+export func isoMs(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    n := val.kind() == "number" ? val.asNum() : parseNumber(val.asText())
+    if !finite(n) || n <= 0 { return "" }
+    return isoFromMillis(n)
+}
+
+func joinList(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in arr.list() {
+        if !item.present() || item.kind() == "null" { continue }
+        parts.push(item.asText())
+    }
+    return parts.length > 0 ? join(parts, ", ") : ""
+}
+
+export func mapDetector(accountId: string, d: Json, app: string) Json {
+    id := d.text("id")
+    rules := d.rows("rules")
+    var ruleLabels: string[] = []
+    var rulesCompact: Json[] = []
+    var disabledCount = 0
+    for r in rules {
+        dl := r.text("detectLabel") != "" ? r.text("detectLabel") : "?"
+        sev := r.text("severity") != "" ? r.text("severity") : "?"
+        isOff := r.flag("disabled")
+        if isOff { disabledCount = disabledCount + 1 }
+        ruleLabels.push(dl + " (" + sev + (isOff ? ", off" : "") + ")")
+        var compact = Json { disabled: isOff }
+        if r.get("detectLabel").present() { compact = compact.set("detectLabel", r.get("detectLabel")) }
+        if r.get("severity").present() { compact = compact.set("severity", r.get("severity")) }
+        if r.get("description").present() { compact = compact.set("description", r.get("description")) }
+        rulesCompact.push(compact)
+    }
+    rulesJson := rulesCompact.length > 0 ? jsonValue(rulesCompact).encode() : ""
+    return makeInstance(
+        accountId,
+        "detector",
+        id,
+        d.text("name") != "" ? d.text("name") : id,
+        Json {
+            name: d.get("name"),
+            description: d.get("description"),
+            tags: joinList(d.get("tags")),
+            programText: d.get("programText"),
+            rules: join(ruleLabels, ", "),
+            rulesJson,
+            ruleCount: rules.length,
+            disabledRules: disabledCount,
+            teams: joinList(d.get("teams")),
+            locked: d.flag("locked"),
+            overMTSLimit: d.flag("overMTSLimit"),
+            creator: d.get("creator"),
+            lastUpdated: isoMs(d.get("lastUpdated"))
+        },
+        Json {
+            detectorId: id,
+            url: app + "/#/detector/v2/" + id + "/edit"
+        },
+        "",
+        ""
+    )
+}
+
+export func mapIncident(accountId: string, inc: Json) Json {
+    id := inc.text("incidentId")
+    events := inc.rows("events")
+    first := events.length > 0 ? events[0] : Json {}
+    detName := inc.text("detectorName") != "" ? inc.text("detectorName") : first.text("detectorName")
+    labelPart := inc.text("detectLabel") != "" ? inc.text("detectLabel") : id
+    display := (detName != "" ? detName : "Detector") + ": " + labelPart
+    inputsVal := first.get("inputs")
+    var inputsStr = ""
+    if inputsVal.present() && inputsVal.kind() != "null" {
+        enc := inputsVal.encode()
+        inputsStr = len(enc) > 500 ? substring(enc, 0, 500) : enc
+    }
+    return makeInstance(
+        accountId,
+        "incident",
+        id,
+        display,
+        Json {
+            detectorName: detName,
+            detectorId: inc.get("detectorId"),
+            detectLabel: inc.get("detectLabel"),
+            severity: inc.get("severity"),
+            anomalyState: inc.get("anomalyState"),
+            active: inc.flag("active"),
+            isMuted: inc.flag("isMuted"),
+            triggeredAt: isoMs(first.get("timestamp")),
+            inputs: inputsStr
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func describeFilters(filters: Json) string {
+    var parts: string[] = []
+    for flt in filters.list() {
+        prop := flt.text("property") != "" ? flt.text("property") : "?"
+        pv := flt.get("propertyValue")
+        var valStr = ""
+        if pv.kind() == "array" {
+            var vals: string[] = []
+            for item in pv.list() { vals.push(item.asText()) }
+            valStr = join(vals, "|")
+        } else if pv.present() && pv.kind() != "null" {
+            valStr = pv.asText()
+        }
+        prefix := flt.flag("NOT") ? "NOT " : ""
+        parts.push(prefix + prop + "=" + valStr)
+    }
+    return join(parts, ", ")
+}
+
+export func mapMutingRule(accountId: string, m: Json) Json {
+    id := m.text("id")
+    desc := m.text("description")
+    fltText := describeFilters(m.get("filters"))
+    rec := m.get("recurrence")
+    var recStr = ""
+    if rec.kind() == "object" && rec.get("value").present() && rec.num("value") != 0 {
+        recStr = "every " + rec.num("value") + rec.text("unit")
+    }
+    return makeInstance(
+        accountId,
+        "muting-rule",
+        id,
+        desc != "" ? desc : id,
+        Json {
+            description: m.get("description"),
+            filters: fltText != "" ? fltText : "All alerts",
+            startTime: isoMs(m.get("startTime")),
+            stopTime: isoMs(m.get("stopTime")),
+            recurrence: recStr,
+            sendAlertsAfter: m.flag("sendAlertsOnceMutingPeriodHasEnded"),
+            creator: m.get("creator")
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func mapGroup(accountId: string, g: Json, app: string) Json {
+    id := g.text("id")
+    return makeInstance(
+        accountId,
+        "dashboard-group",
+        id,
+        g.text("name") != "" ? g.text("name") : id,
+        Json {
+            name: g.get("name"),
+            description: g.get("description"),
+            dashboardCount: g.rows("dashboards").length,
+            teams: joinList(g.get("teams")),
+            creator: g.get("creator"),
+            lastUpdated: isoMs(g.get("lastUpdated"))
+        },
+        Json { url: app + "/#/dashboard?groupId=" + id },
+        "",
+        ""
+    )
+}
+
+export func mapDashboard(accountId: string, d: Json, app: string) Json {
+    id := d.text("id")
+    groupId := d.text("groupId")
+    return makeInstance(
+        accountId,
+        "dashboard",
+        id,
+        d.text("name") != "" ? d.text("name") : id,
+        Json {
+            name: d.get("name"),
+            description: d.get("description"),
+            groupId: d.get("groupId"),
+            chartCount: d.rows("charts").length,
+            tags: joinList(d.get("tags")),
+            creator: d.get("creator"),
+            lastUpdated: isoMs(d.get("lastUpdated"))
+        },
+        Json { url: app + "/#/dashboard/" + id },
+        groupId != "" ? "dashboard-group" : "",
+        groupId
+    )
+}
+
+export func mapChart(accountId: string, c: Json, dashboardId: string) Json {
+    id := c.text("id")
+    return makeInstance(
+        accountId,
+        "chart",
+        id,
+        c.text("name") != "" ? c.text("name") : id,
+        Json {
+            name: c.get("name"),
+            description: c.get("description"),
+            programText: c.get("programText"),
+            chartType: c.get("options").text("type"),
+            dashboardId,
+            tags: joinList(c.get("tags")),
+            lastUpdated: isoMs(c.get("lastUpdated"))
+        },
+        Json {},
+        dashboardId != "" ? "dashboard" : "",
+        dashboardId
+    )
+}
+
+export func mapTeam(accountId: string, t: Json) Json {
+    id := t.text("id")
+    notifLists := t.get("notificationLists")
+    var listParts: string[] = []
+    if notifLists.kind() == "object" {
+        for k in notifLists.keys() {
+            arr := notifLists.get(k)
+            if arr.kind() == "array" && arr.list().length > 0 {
+                listParts.push(k + ": " + arr.list().length)
+            }
+        }
+    }
+    return makeInstance(
+        accountId,
+        "team",
+        id,
+        t.text("name") != "" ? t.text("name") : id,
+        Json {
+            name: t.get("name"),
+            description: t.get("description"),
+            memberCount: t.rows("members").length,
+            notificationPolicies: join(listParts, ", "),
+            lastUpdated: isoMs(t.get("lastUpdated"))
+        },
+        Json { teamId: id },
+        "",
+        ""
+    )
+}
+
+export func mapMember(accountId: string, m: Json) Json {
+    id := m.text("id")
+    display := m.text("fullName") != "" ? m.text("fullName") : (m.text("email") != "" ? m.text("email") : id)
+    var roleTitles: string[] = []
+    for role in m.rows("roles") {
+        title := role.text("title")
+        if title != "" { roleTitles.push(title) }
+    }
+    return makeInstance(
+        accountId,
+        "member",
+        id,
+        display,
+        Json {
+            admin: m.flag("admin"),
+            email: m.get("email"),
+            fullName: m.get("fullName"),
+            title: m.get("title"),
+            roles: join(roleTitles, ", "),
+            created: isoMs(m.get("created"))
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func mapIntegration(accountId: string, i: Json) Json {
+    id := i.text("id")
+    return makeInstance(
+        accountId,
+        "integration",
+        id,
+        i.text("name") != "" ? i.text("name") : id,
+        Json {
+            name: i.get("name"),
+            type: i.get("type"),
+            enabled: i.flag("enabled"),
+            createdBy: i.get("createdByName"),
+            lastUpdated: isoMs(i.get("lastUpdated"))
+        },
+        Json { integrationId: id },
+        "",
+        ""
+    )
+}
+
+export func mapToken(accountId: string, t: Json) Json {
+    name := t.text("name") != "" ? t.text("name") : t.text("id")
+    return makeInstance(
+        accountId,
+        "org-token",
+        name,
+        name,
+        Json {
+            description: t.get("description"),
+            disabled: t.flag("disabled"),
+            authScopes: joinList(t.get("authScopes")),
+            expiry: isoMs(t.get("expiry")),
+            latestRotation: isoMs(t.get("latestRotation")),
+            dpmQuota: t.get("limits").get("dpmQuota"),
+            exceedingLimits: t.flag("exceedingLimits"),
+            creator: t.get("creator"),
+            created: isoMs(t.get("created"))
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func mapSlo(accountId: string, s: Json) Json {
+    id := s.text("id")
+    targets := s.rows("targets")
+    target := targets.length > 0 ? targets[0] : Json {}
+    var alertRuleTypes: string[] = []
+    for r in target.rows("sloAlertRules") {
+        rt := r.text("type")
+        if rt != "" { alertRuleTypes.push(rt) }
+    }
+    return makeInstance(
+        accountId,
+        "slo",
+        id,
+        s.text("name") != "" ? s.text("name") : id,
+        Json {
+            name: s.get("name"),
+            description: s.get("description"),
+            type: s.get("type"),
+            target: target.get("slo"),
+            compliancePeriod: target.get("compliancePeriod"),
+            targetType: target.get("type"),
+            alertRules: join(alertRuleTypes, ", "),
+            metadata: joinList(s.get("metadata")),
+            lastUpdated: isoMs(s.get("lastUpdated"))
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func mapTest(accountId: string, t: Json) Json {
+    idVal := t.get("id")
+    id := idVal.present() ? idVal.asText() : ""
+    return makeInstance(
+        accountId,
+        "synthetic-test",
+        id,
+        t.text("name") != "" ? t.text("name") : id,
+        Json {
+            name: t.get("name"),
+            type: t.get("type"),
+            active: t.flag("active"),
+            frequency: t.get("frequency"),
+            locations: joinList(t.get("locationIds")),
+            lastRunStatus: t.get("lastRunStatus"),
+            lastRunAt: t.get("lastRunAt"),
+            schedulingStrategy: t.get("schedulingStrategy"),
+            testId: id
+        },
+        Json {},
+        "",
+        ""
+    )
+}
+
+export func detectLabels(program: string) string[] {
+    var out: string[] = []
+    matches := findMatches("detect\\s*\\([\\s\\S]*?\\)\\s*\\.publish\\s*\\(\\s*(?:label\\s*=\\s*)?['\"]([^'\"]+)['\"]", "", program).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 1 {
+            label := parts[1].asText()
+            if label != "" && !includes(out, label) {
+                out.push(label)
+            }
+        }
+    }
+    return out
+}

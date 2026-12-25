@@ -1,0 +1,73 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { QuotaColumns, runwayRows, runwayWidths, loadFeed } from "./model"
+import { tone, Meter, Amount, Badges, RiskFilter, FeedError } from "./Shared"
+
+func Reading(row: string, widths: QuotaColumns, last: bool, open: (row: string) => void) {
+    return (
+        <div class={"flex items-center py-2.5 " + (last ? "" : "border-b border-border")} role="row">
+            <div class="flex items-baseline shrink-0 px-4 gap-2" pixelWidth={widths.name}>
+                <button class="font-medium text-sm text-on-surface hover:underline" onClick={() => { open(row) }}>{jsonField(row,"displayName")}</button>
+                <span class="text-xs text-on-surface-tertiary">{jsonField(row,"accountName")}</span>
+            </div>
+            <div class="flex items-center shrink-0 px-3 text-xs" pixelWidth={widths.context}>
+                <span class="text-on-surface-tertiary">{jsonField(row,"usage")}</span>
+                {jsonField(row,"monthly") == "true" ? (<span class="ml-1 text-on-surface-faint">monthly</span>) : null}
+            </div>
+            <Meter row={row} marker="" threshold={0} />
+            <Amount row={row} width={widths.amount} />
+            <div class="flex shrink-0 px-4 justify-end" pixelWidth={widths.trend}>
+                <span class={"text-xs " + (jsonField(row,"muted") == "true" ? "text-on-surface-faint" : tone(jsonField(row,"status")))}
+                    title={jsonField(row,"hint")}>{jsonField(row,"eta")}</span>
+            </div>
+        </div>
+    )
+}
+
+export func Runway(org: string, token: string, context: string, open: (row: string) => void) {
+    var scope = ""
+    var risk = false
+    var view = ""
+    var issue = ""
+    if scope != context {
+        risk = false
+        scope = context
+        view = ""
+        issue = ""
+        spawn (() => {
+            data := loadFeed(org,token,true)
+            if scope != context { return }
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    rows := runwayRows(view,risk)
+    widths := runwayWidths(rows)
+    return (
+        <div class="mt-10 flex flex-col shrink-0">
+            <h2 class="text-lg font-semibold mb-4">Capacity runway</h2>
+            {issue != "" ? (<FeedError runway={true} issue={issue} retry={() => { scope = "" }} />) :
+             view == "" ? (<p class="text-sm text-on-surface-faint" role="status">Reading recorded usage…</p>) :
+             jsonSubArray(view,"rows").length == 0 ? (<p class="text-sm text-on-surface-faint">No resources with a tracked usage and limit yet.</p>) : (
+                <div class="flex flex-col">
+                    <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                        <Badges view={view} />
+                        <RiskFilter active={risk} toggle={() => { risk = !risk }} />
+                    </div>
+                    {rows.length == 0 ? (<p class="text-sm text-on-surface-faint">Nothing is running out.</p>) : (
+                        <div class="flex flex-col border border-border rounded-xl overflow-x-auto" role="table">
+                            <div role="row" class="flex items-center py-2 border-b border-border text-xs text-on-surface-faint">
+                                <span pixelWidth={widths.name} class="px-4 shrink-0" role="columnheader">Resource</span>
+                                <span pixelWidth={widths.context} class="px-3 shrink-0" role="columnheader">Usage</span>
+                                <span class="flex-1 min-w-24 px-3" role="columnheader">Used</span>
+                                <span pixelWidth={widths.amount} class="px-3 shrink-0 text-right" role="columnheader">Of limit</span>
+                                <span pixelWidth={widths.trend} class="px-4 shrink-0 text-right" role="columnheader">Runway</span>
+                            </div>
+                            {rows.map((row,i) => (<Reading row={row} widths={widths} last={i == rows.length - 1} open={open} />))}
+                        </div>
+                    )}
+                    <p class="mt-4 text-xs text-on-surface-faint whitespace-normal">{jsonField(view,"note")}</p>
+                </div>
+            )}
+        </div>
+    )
+}

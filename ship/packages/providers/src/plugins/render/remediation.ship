@@ -1,0 +1,68 @@
+import { trim, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { externalIdOf, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func apiKeyPlaceholder() Json {
+    return Json {
+        name: "RENDER_API_KEY",
+        description: "A Render API key with access to this workspace"
+    }
+}
+
+func curlCommand(url: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X POST " + shellQuote(url) + " -H \"Authorization: Bearer $RENDER_API_KEY\"",
+        description,
+        destructive: false,
+        placeholders: [apiKeyPlaceholder()]
+    }
+}
+
+export func renderRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    ext := trim(resource.text("externalId"))
+    id := ext != "" ? ext : trim(externalIdOf(resource.text("id")))
+    if id == "" || contains(id, "/") { return [] }
+
+    rtId := resource.text("resourceTypeId")
+    if rtId == "service" {
+        if kind == "orphan" {
+            return [
+                Json {
+                    tool: "render",
+                    command: "render services delete " + shellQuote(id) + " --confirm",
+                    description: "Delete the suspended service, together with any disk attached to it; this cannot be undone.",
+                    destructive: true
+                }
+            ]
+        }
+        base := "https://api.render.com/v1/services/" + encodeUrlComponent(id)
+        return [
+            curlCommand(base + "/suspend", "Suspend the service; its instances stop billing."),
+            curlCommand(base + "/resume", "Resume the service from its last deploy.")
+        ]
+    }
+
+    if kind != "sleep-schedule" { return [] }
+    grp := rtId == "postgres" ? "pg" : (rtId == "key-value" ? "kv" : "")
+    if grp == "" { return [] }
+    what := grp == "pg" ? "database" : "instance"
+    return [
+        Json {
+            tool: "render",
+            command: "render " + grp + " suspend " + shellQuote(id) + " --confirm",
+            description: "Suspend the " + what + "; compute stops billing until it is resumed.",
+            destructive: false
+        },
+        Json {
+            tool: "render",
+            command: "render " + grp + " resume " + shellQuote(id),
+            description: "Resume the " + what + ".",
+            destructive: false
+        }
+    ]
+}

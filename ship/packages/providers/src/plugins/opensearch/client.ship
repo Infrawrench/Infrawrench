@@ -1,0 +1,1538 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, indexOf, substring, len } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { dict, sorted, compareText, slice } from "std/collections"
+import { pathEncode, decodePromptArgs } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { parseConfig, osRequest } from "./api"
+import {
+    buildAliasesSection,
+    buildDataStreamsSection,
+    buildIsmPoliciesSection,
+    buildSmPoliciesSection,
+    buildSnapshotsSection,
+    buildTopQueriesSection,
+    buildUnassignedShardsSection
+} from "./admin"
+
+func healthToStatus(health: string) string {
+    if health == "green" { return "healthy" }
+    if health == "yellow" { return "degraded" }
+    if health == "red" { return "error" }
+    return "unknown"
+}
+
+func endpointHost(endpoint: string) string {
+    parsed := resolveUrl(endpoint, "")
+    if parsed.kind() == "object" {
+        host := parsed.text("hostname")
+        port := parsed.text("port")
+        if host != "" {
+            return port != "" ? host + ":" + port : host
+        }
+    }
+    return endpoint
+}
+
+func clusterResourceId(accountId: string, endpoint: string) string {
+    parsed := resolveUrl(endpoint, "")
+    var host = "cluster"
+    if parsed.kind() == "object" {
+        h := parsed.text("hostname")
+        p := parsed.text("port")
+        if h != "" { host = p != "" ? h + ":" + p : h }
+    }
+    return accountId + ":opensearch-cluster:" + host
+}
+
+func parseJsonField(v: Json) Json {
+    if v.kind() != "string" || v.asText() == "" { return jsonValue(null) }
+    parsed := readJson(v.asText())
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func parseJsonArrayField(v: Json) Json {
+    parsed := parseJsonField(v)
+    return parsed.kind() == "array" ? parsed : jsonValue(null)
+}
+
+func formatBytesLocal(bytes: number) string {
+    if !finite(bytes) || bytes <= 0 { return "0 B" }
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var i = 0
+    var n = bytes
+    for n >= 1024 && i < units.length - 1 {
+        n = n / 1024
+        i = i + 1
+    }
+    digits := (n >= 100 || i == 0) ? 0 : 1
+    return fixed(n, digits) + " " + units[i]
+}
+
+func formatCount(n: number) string {
+    if n < 1000 { return "" + n }
+    if n < 1000000 { return fixed(n / 1000, 1) + "k" }
+    if n < 1000000000 { return fixed(n / 1000000, 1) + "M" }
+    return fixed(n / 1000000000, 1) + "B"
+}
+
+func buildNodesTable(nodes: Json[]) Json {
+    var rows: Json[] = []
+    for n in nodes {
+        heapVal := n.get("jvm").get("mem").get("heap_used_percent")
+        fsTotal := n.get("fs").get("total").num("total_in_bytes")
+        fsAvail := n.get("fs").get("total").num("available_in_bytes")
+        hasDisk := fsTotal > 0
+        diskPct := hasDisk ? round(((fsTotal - fsAvail) / fsTotal) * 100) : 0
+        var roleList: string[] = []
+        for r in n.rows("roles") { roleList.push(r.asText()) }
+        nodeName := n.text("name")
+        nodeIp := n.text("ip")
+        rows.push(Json {
+            cells: Json {
+                name: nodeName != "" ? nodeName : "—",
+                roles: roleList.length > 0 ? join(roleList, ", ") : "—",
+                ip: nodeIp != "" ? nodeIp : "—",
+                heap: heapVal.kind() == "number" ? "" + heapVal.asNum() + "%" : "—",
+                disk: hasDisk ? "" + diskPct + "%" : "—"
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "name", label: "Node" },
+            Json { key: "roles", label: "Roles" },
+            Json { key: "ip", label: "IP" },
+            Json { key: "heap", label: "Heap" },
+            Json { key: "disk", label: "Disk" }
+        ],
+        rows,
+        emphasizeFirstColumn: true
+    }
+}
+
+func buildIndicesTable(indices: Json[]) Json {
+    var rows: Json[] = []
+    for idx in indices {
+        name := idx.text("index")
+        rawSize := idx.text("store.size")
+        sizeNum := rawSize != "" ? parseNumber(rawSize) : 0
+        sizeBytes := finite(sizeNum) ? sizeNum : 0
+        docsCount := idx.text("docs.count") != "" ? idx.text("docs.count") : "0"
+        delAction := Json {
+            kind: "action",
+            label: "Delete",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "delete-index:" + name,
+                destructive: true,
+                confirmMessage: "Delete index \"" + name + "\"? This permanently destroys all documents inside.",
+                successMessage: "Deleted index \"" + name + "\"."
+            }
+        }
+        refreshAction := Json {
+            kind: "action",
+            label: "Refresh",
+            action: Json {
+                type: "plugin-action",
+                actionId: "refresh-index:" + name,
+                successMessage: "Refreshed index \"" + name + "\"."
+            }
+        }
+        forceMergeAction := Json {
+            kind: "action",
+            label: "Force merge",
+            action: Json {
+                type: "plugin-action",
+                actionId: "force-merge:" + name,
+                confirmMessage: "Force-merge segments on \"" + name + "\"? This is I/O-heavy and should only be run on read-only indices.",
+                successMessage: "Started force-merge on \"" + name + "\"."
+            }
+        }
+        openCloseAction := idx.text("status") == "close"
+            ? Json {
+                kind: "action",
+                label: "Open",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "open-index:" + name,
+                    confirmMessage: "Open index \"" + name + "\"? Shards will be allocated before it becomes searchable.",
+                    successMessage: "Started opening index \"" + name + "\"."
+                }
+            }
+            : Json {
+                kind: "action",
+                label: "Close",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "close-index:" + name,
+                    confirmMessage: "Close index \"" + name + "\"? Closed indices cannot be searched or written until reopened.",
+                    successMessage: "Started closing index \"" + name + "\"."
+                }
+            }
+        rows.push(Json {
+            cells: Json {
+                index: name,
+                health: idx.text("health"),
+                docs: docsCount,
+                size: formatBytesLocal(sizeBytes),
+                shards: idx.text("pri") + "p / " + idx.text("rep") + "r",
+                refresh: refreshAction,
+                openClose: openCloseAction,
+                merge: forceMergeAction,
+                delete: delAction
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "index", label: "Index" },
+            Json { key: "health", label: "Health" },
+            Json { key: "docs", label: "Docs" },
+            Json { key: "size", label: "Size" },
+            Json { key: "shards", label: "Shards" },
+            Json { key: "refresh", label: "", width: "narrow" },
+            Json { key: "openClose", label: "", width: "narrow" },
+            Json { key: "merge", label: "", width: "narrow" },
+            Json { key: "delete", label: "", width: "narrow" }
+        ],
+        rows,
+        emphasizeFirstColumn: true
+    }
+}
+
+func buildReposTable(repos: Json) Json {
+    var rows: Json[] = []
+    for name in repos.keys() {
+        repo := repos.get(name)
+        repoType := repo.text("type")
+        rows.push(Json {
+            cells: Json {
+                name,
+                type: repoType != "" ? repoType : "—",
+                snapshot: Json {
+                    kind: "action",
+                    label: "Snapshot now",
+                    action: Json {
+                        type: "plugin-action",
+                        actionId: "create-snapshot:" + name,
+                        confirmMessage: "Take a snapshot of all indices into repository \"" + name + "\"?",
+                        successMessage: "Started snapshot in \"" + name + "\"."
+                    }
+                },
+                del: Json {
+                    kind: "action",
+                    label: "Delete",
+                    variant: "danger",
+                    action: Json {
+                        type: "plugin-action",
+                        actionId: "delete-repo:" + name,
+                        destructive: true,
+                        confirmMessage: "Unregister repository \"" + name + "\"? Snapshots already inside the repo are not deleted from the underlying storage.",
+                        successMessage: "Unregistered repository \"" + name + "\"."
+                    }
+                }
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "name", label: "Repository" },
+            Json { key: "type", label: "Type" },
+            Json { key: "snapshot", label: "", width: "narrow" },
+            Json { key: "del", label: "", width: "narrow" }
+        ],
+        rows,
+        emphasizeFirstColumn: true
+    }
+}
+
+func smSchedules() Json[] {
+    return [
+        Json { id: "0 * * * *", label: "Every hour" },
+        Json { id: "0 */6 * * *", label: "Every 6 hours" },
+        Json { id: "0 */12 * * *", label: "Every 12 hours" },
+        Json { id: "0 2 * * *", label: "Daily at 02:00 UTC" },
+        Json { id: "0 2 * * 0", label: "Weekly, Sunday 02:00 UTC" }
+    ]
+}
+
+func pushNodeSeries(out: Json[], label: string, values: number[], combine: string, unit: string, timestamp: number) void {
+    if values.length == 0 { return }
+    var total = 0
+    for v in values { total = total + v }
+    value := combine == "sum" ? total : total / values.length
+    rounded := round(value * 100) / 100
+    var item = Json {
+        label,
+        points: [Json { timestamp, value: rounded }]
+    }
+    if unit != "" { item = item.set("unit", jsonValue(unit)) }
+    out.push(item)
+}
+
+func pushNodeRatio(out: Json[], label: string, times: number[], counts: number[], timestamp: number) void {
+    var t = 0
+    for v in times { t = t + v }
+    var c = 0
+    for v in counts { c = c + v }
+    if c > 0 {
+        out.push(Json {
+            label,
+            unit: "ms",
+            points: [Json { timestamp, value: round((t / c) * 100) / 100 }]
+        })
+    }
+}
+
+export func nodeStatsSeries(nodes: Json[], timestamp: number) Json[] {
+    var out: Json[] = []
+    var osMem: number[] = []
+    var load1m: number[] = []
+    var searchTime: number[] = []
+    var searchCount: number[] = []
+    var indexTime: number[] = []
+    var indexCount: number[] = []
+    var searchQueue: number[] = []
+    var searchRej: number[] = []
+    var writeQueue: number[] = []
+    var writeRej: number[] = []
+    var oldGcCount: number[] = []
+    var oldGcTime: number[] = []
+    var breakerTrips: number[] = []
+    var openHttp: number[] = []
+    var segments: number[] = []
+    var merges: number[] = []
+    var queryCacheSize: number[] = []
+    var fielddataSize: number[] = []
+    var queryCacheEvict: number[] = []
+    var transportRx: number[] = []
+    var transportTx: number[] = []
+
+    for n in nodes {
+        vOsMem := n.get("os").get("mem").get("used_percent")
+        if vOsMem.kind() == "number" && finite(vOsMem.asNum()) { osMem.push(vOsMem.asNum()) }
+
+        vLoad := n.get("os").get("cpu").get("load_average").get("1m")
+        if vLoad.kind() == "number" && finite(vLoad.asNum()) { load1m.push(vLoad.asNum()) }
+
+        idxObj := n.get("indices")
+        vSt := idxObj.get("search").get("query_time_in_millis")
+        if vSt.kind() == "number" && finite(vSt.asNum()) { searchTime.push(vSt.asNum()) }
+        vSc := idxObj.get("search").get("query_total")
+        if vSc.kind() == "number" && finite(vSc.asNum()) { searchCount.push(vSc.asNum()) }
+
+        vIt := idxObj.get("indexing").get("index_time_in_millis")
+        if vIt.kind() == "number" && finite(vIt.asNum()) { indexTime.push(vIt.asNum()) }
+        vIc := idxObj.get("indexing").get("index_total")
+        if vIc.kind() == "number" && finite(vIc.asNum()) { indexCount.push(vIc.asNum()) }
+
+        tp := n.get("thread_pool")
+        vSq := tp.get("search").get("queue")
+        if vSq.kind() == "number" && finite(vSq.asNum()) { searchQueue.push(vSq.asNum()) }
+        vSr := tp.get("search").get("rejected")
+        if vSr.kind() == "number" && finite(vSr.asNum()) { searchRej.push(vSr.asNum()) }
+        vWq := tp.get("write").get("queue")
+        if vWq.kind() == "number" && finite(vWq.asNum()) { writeQueue.push(vWq.asNum()) }
+        vWr := tp.get("write").get("rejected")
+        if vWr.kind() == "number" && finite(vWr.asNum()) { writeRej.push(vWr.asNum()) }
+
+        oldGc := n.get("jvm").get("gc").get("collectors").get("old")
+        vGcC := oldGc.get("collection_count")
+        if vGcC.kind() == "number" && finite(vGcC.asNum()) { oldGcCount.push(vGcC.asNum()) }
+        vGcT := oldGc.get("collection_time_in_millis")
+        if vGcT.kind() == "number" && finite(vGcT.asNum()) { oldGcTime.push(vGcT.asNum()) }
+
+        breakers := n.get("breakers")
+        if breakers.kind() == "object" {
+            var trippedTotal = 0
+            for bk in breakers.keys() {
+                trippedTotal = trippedTotal + breakers.get(bk).num("tripped")
+            }
+            breakerTrips.push(trippedTotal)
+        }
+
+        vHttp := n.get("http").get("current_open")
+        if vHttp.kind() == "number" && finite(vHttp.asNum()) { openHttp.push(vHttp.asNum()) }
+
+        vSeg := idxObj.get("segments").get("count")
+        if vSeg.kind() == "number" && finite(vSeg.asNum()) { segments.push(vSeg.asNum()) }
+
+        vMrg := idxObj.get("merges").get("current")
+        if vMrg.kind() == "number" && finite(vMrg.asNum()) { merges.push(vMrg.asNum()) }
+
+        vQc := idxObj.get("query_cache").get("memory_size_in_bytes")
+        if vQc.kind() == "number" && finite(vQc.asNum()) { queryCacheSize.push(vQc.asNum()) }
+
+        vFd := idxObj.get("fielddata").get("memory_size_in_bytes")
+        if vFd.kind() == "number" && finite(vFd.asNum()) { fielddataSize.push(vFd.asNum()) }
+
+        vQce := idxObj.get("query_cache").get("evictions")
+        if vQce.kind() == "number" && finite(vQce.asNum()) { queryCacheEvict.push(vQce.asNum()) }
+
+        vRx := n.get("transport").get("rx_size_in_bytes")
+        if vRx.kind() == "number" && finite(vRx.asNum()) { transportRx.push(vRx.asNum()) }
+
+        vTx := n.get("transport").get("tx_size_in_bytes")
+        if vTx.kind() == "number" && finite(vTx.asNum()) { transportTx.push(vTx.asNum()) }
+    }
+
+    pushNodeSeries(out, "Avg OS memory used %", osMem, "avg", "%", timestamp)
+    pushNodeSeries(out, "Avg load (1m)", load1m, "avg", "", timestamp)
+    pushNodeRatio(out, "Avg search query latency (lifetime)", searchTime, searchCount, timestamp)
+    pushNodeRatio(out, "Avg indexing latency (lifetime)", indexTime, indexCount, timestamp)
+    pushNodeSeries(out, "Search queue", searchQueue, "sum", "", timestamp)
+    pushNodeSeries(out, "Search rejections (cumulative)", searchRej, "sum", "", timestamp)
+    pushNodeSeries(out, "Write queue", writeQueue, "sum", "", timestamp)
+    pushNodeSeries(out, "Write rejections (cumulative)", writeRej, "sum", "", timestamp)
+    pushNodeSeries(out, "Old GC collections (cumulative)", oldGcCount, "sum", "", timestamp)
+    pushNodeSeries(out, "Old GC time (cumulative)", oldGcTime, "sum", "ms", timestamp)
+    pushNodeSeries(out, "Circuit breaker trips (cumulative)", breakerTrips, "sum", "", timestamp)
+    pushNodeSeries(out, "Open HTTP connections", openHttp, "sum", "", timestamp)
+    pushNodeSeries(out, "Segments", segments, "sum", "", timestamp)
+    pushNodeSeries(out, "Running merges", merges, "sum", "", timestamp)
+    pushNodeSeries(out, "Query cache size", queryCacheSize, "sum", "bytes", timestamp)
+    pushNodeSeries(out, "Fielddata size", fielddataSize, "sum", "bytes", timestamp)
+    pushNodeSeries(out, "Query cache evictions (cumulative)", queryCacheEvict, "sum", "", timestamp)
+    pushNodeSeries(out, "Transport received (cumulative)", transportRx, "sum", "bytes", timestamp)
+    pushNodeSeries(out, "Transport sent (cumulative)", transportTx, "sum", "bytes", timestamp)
+    return out
+}
+
+func requiredField(form: Json, key: string) Json {
+    val := trim(form.text(key))
+    if val == "" {
+        return Json { ok: false, error: "Missing required field: " + key }
+    }
+    return Json { ok: true, value: val }
+}
+
+export func createOpenSearchClient(credentials: Json, services: HostServices) PluginClient | null {
+    parsedCfg := parseConfig(credentials)
+    if !parsedCfg.flag("ok") {
+        return null
+    }
+    config := parsedCfg.get("config")
+    endpoint := config.text("endpoint")
+    httpService := httpOf(services)
+
+    req := (path: string, opts: Json) => {
+        return osRequest(config, httpService, path, opts)
+    }
+
+    listClusters := (typeId: string, accountId: string) => {
+        if typeId != "opensearch-cluster" {
+            return Json { ok: false, error: "OpenSearch plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        nowStr := isoFromMillis(now())
+        id := clusterResourceId(accountId, endpoint)
+        rootRes := req("/", Json {})
+        root := rootRes.flag("ok") ? rootRes.get("body") : Json {}
+        healthRes := req("/_cluster/health", Json {})
+        health := healthRes.flag("ok") ? healthRes.get("body") : Json {}
+        displayName := root.text("cluster_name") != ""
+            ? root.text("cluster_name")
+            : (health.text("cluster_name") != "" ? health.text("cluster_name") : endpointHost(endpoint))
+        var fields = Json { endpoint }
+        versionNum := root.get("version").text("number")
+        if versionNum != "" { fields = fields.set("version", jsonValue(versionNum)) }
+        if root.text("cluster_name") != "" { fields = fields.set("clusterName", jsonValue(root.text("cluster_name"))) }
+        dist := root.get("version").text("distribution")
+        if dist != "" { fields = fields.set("distribution", jsonValue(dist)) }
+        if health.text("status") != "" { fields = fields.set("status", jsonValue(health.text("status"))) }
+        item := Json {
+            id,
+            pluginId: "opensearch",
+            resourceTypeId: "opensearch-cluster",
+            accountId,
+            displayName,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+        return Json { ok: true, items: [item] }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listClusters(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := listClusters(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        items := res.rows("items")
+        for r in items {
+            if r.text("id") == resourceId { return ClientReply.Ok(r) }
+        }
+        if items.length > 0 { return ClientReply.Ok(items[0]) }
+        return ClientReply.Err("OpenSearch plugin: cluster not found for " + resourceId, 404)
+    }
+
+    resolveOutputFn := (_typeId: string, _resourceId: string, outputKey: string, _accountId: string) => {
+        if outputKey == "endpoint" {
+            return ClientReply.Ok(jsonValue(endpoint))
+        }
+        if outputKey == "clusterName" {
+            r := req("/", Json {})
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(r.get("body").text("cluster_name")))
+        }
+        if outputKey == "version" {
+            r := req("/", Json {})
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(jsonValue(r.get("body").get("version").text("number")))
+        }
+        return ClientReply.Err("OpenSearch plugin: cannot resolve output \"" + outputKey + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rootR := req("/", Json {})
+        healthR := req("/_cluster/health", Json {})
+        statsR := req("/_cluster/stats", Json {})
+        nodesR := req("/_nodes", Json {})
+        indicesR := req("/_cat/indices", Json {
+            query: Json {
+                format: "json",
+                bytes: "b",
+                h: "index,health,status,pri,rep,docs.count,docs.deleted,store.size,pri.store.size,uuid"
+            }
+        })
+        reposR := req("/_snapshot/_all", Json {})
+
+        root := rootR.flag("ok") ? rootR.get("body") : Json {}
+        health := healthR.flag("ok") ? healthR.get("body") : jsonValue(null)
+        stats := statsR.flag("ok") ? statsR.get("body") : jsonValue(null)
+        var nodesList: Json[] = []
+        if nodesR.flag("ok") {
+            nodesMap := nodesR.get("body").get("nodes")
+            if nodesMap.kind() == "object" {
+                for nk in nodesMap.keys() {
+                    nodesList.push(nodesMap.get(nk))
+                }
+            }
+        }
+        indices := indicesR.flag("ok") && indicesR.get("body").kind() == "array" ? indicesR.get("body") : jsonValue([])
+        repos := reposR.flag("ok") && reposR.get("body").kind() == "object" ? reposR.get("body") : Json {}
+        repoNames := repos.keys()
+
+        aliasesR := req("/_cat/aliases", Json { query: Json { format: "json" } })
+        streamsR := req("/_data_stream", Json {})
+        shardsR := req("/_cat/shards", Json { query: Json { format: "json", h: "index,shard,prirep,state,unassigned.reason,node" } })
+        ismR := req("/_plugins/_ism/policies", Json { query: Json { size: 100 } })
+        smR := req("/_plugins/_sm/policies", Json {})
+        topR := req("/_insights/top_queries", Json { query: Json { type: "latency" } })
+
+        var snapshotsMap = Json {}
+        for repo in repoNames {
+            snapR := req("/_snapshot/" + pathEncode(repo) + "/_all", Json {})
+            if snapR.flag("ok") {
+                listVal := snapR.get("body").get("snapshots")
+                snapshotsMap = snapshotsMap.set(repo, listVal.kind() == "array" ? listVal : jsonValue([]))
+            } else {
+                snapshotsMap = snapshotsMap.set(repo, jsonValue(null))
+            }
+        }
+
+        aliasesStr := aliasesR.flag("ok") ? (aliasesR.get("body").present() ? aliasesR.get("body").encode() : "[]") : ""
+        streamsStr := streamsR.flag("ok") ? (streamsR.get("body").get("data_streams").present() ? streamsR.get("body").get("data_streams").encode() : "[]") : ""
+        shardsStr := shardsR.flag("ok") ? (shardsR.get("body").present() ? shardsR.get("body").encode() : "[]") : ""
+        ismStr := ismR.flag("ok") ? (ismR.get("body").get("policies").present() ? ismR.get("body").get("policies").encode() : "[]") : ""
+        smStr := smR.flag("ok") ? (smR.get("body").get("policies").present() ? smR.get("body").get("policies").encode() : "[]") : ""
+        topStr := topR.flag("ok") ? (topR.get("body").get("top_queries").present() ? topR.get("body").get("top_queries").encode() : "[]") : ""
+
+        var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        versionNum := root.get("version").text("number")
+        if versionNum != "" { fields = fields.set("version", jsonValue(versionNum)) }
+        if root.text("cluster_name") != "" { fields = fields.set("clusterName", jsonValue(root.text("cluster_name"))) }
+        dist := root.get("version").text("distribution")
+        if dist != "" { fields = fields.set("distribution", jsonValue(dist)) }
+        if health.kind() == "object" && health.text("status") != "" {
+            fields = fields.set("status", jsonValue(health.text("status")))
+        }
+        fields = fields.set("__health", jsonValue(health.kind() == "object" ? health.encode() : ""))
+        fields = fields.set("__stats", jsonValue(stats.kind() == "object" ? stats.encode() : ""))
+        fields = fields.set("__nodes", jsonValue(jsonValue(nodesList).encode()))
+        fields = fields.set("__indices", jsonValue(indices.encode()))
+        fields = fields.set("__repos", jsonValue(repos.encode()))
+        fields = fields.set("__aliases", jsonValue(aliasesStr))
+        fields = fields.set("__dataStreams", jsonValue(streamsStr))
+        fields = fields.set("__shards", jsonValue(shardsStr))
+        fields = fields.set("__ismPolicies", jsonValue(ismStr))
+        fields = fields.set("__smPolicies", jsonValue(smStr))
+        fields = fields.set("__topQueries", jsonValue(topStr))
+        fields = fields.set("__snapshots", jsonValue(snapshotsMap.encode()))
+
+        return ClientReply.Ok(resource.set("fields", fields))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        fields := resource.get("fields")
+        health := parseJsonField(fields.get("__health"))
+        stats := parseJsonField(fields.get("__stats"))
+        nodesVal := parseJsonField(fields.get("__nodes"))
+        nodes := nodesVal.kind() == "array" ? nodesVal.list() : []
+        indicesVal := parseJsonField(fields.get("__indices"))
+        indices := indicesVal.kind() == "array" ? indicesVal.list() : []
+        reposVal := parseJsonField(fields.get("__repos"))
+        repos := reposVal.kind() == "object" ? reposVal : Json {}
+        status := healthToStatus(health.text("status"))
+
+        aliases := parseJsonArrayField(fields.get("__aliases"))
+        dataStreams := parseJsonArrayField(fields.get("__dataStreams"))
+        shardsVal := parseJsonArrayField(fields.get("__shards"))
+        shards := shardsVal.kind() == "array" ? shardsVal.list() : []
+        ismPolicies := parseJsonArrayField(fields.get("__ismPolicies"))
+        smPolicies := parseJsonArrayField(fields.get("__smPolicies"))
+        topQueries := parseJsonArrayField(fields.get("__topQueries"))
+        snapsVal := parseJsonField(fields.get("__snapshots"))
+        snapshotsByRepo := snapsVal.kind() == "object" ? snapsVal : Json {}
+
+        var rawIndexNames: string[] = []
+        for idx in indices { rawIndexNames.push(idx.text("index")) }
+        sortedIndexNames := sorted(rawIndexNames, compareText)
+        var indexOptions: Json[] = []
+        for name in sortedIndexNames {
+            indexOptions.push(Json { id: name, label: name })
+        }
+
+        repoKeys := repos.keys()
+        var repoOptions: Json[] = []
+        for name in repoKeys {
+            repoOptions.push(Json { id: name, label: name })
+        }
+
+        var ismOptions: Json[] = []
+        if ismPolicies.kind() == "array" {
+            for p in ismPolicies.list() {
+                pid := p.get("policy").text("policy_id") != "" ? p.get("policy").text("policy_id") : p.text("_id")
+                if pid != "" { ismOptions.push(Json { id: pid, label: pid }) }
+            }
+        }
+
+        makeIndexField := (key: string, label: string) => {
+            if indexOptions.length > 0 {
+                return Json {
+                    key,
+                    label,
+                    kind: "select",
+                    required: true,
+                    options: indexOptions,
+                    defaultValue: indexOptions[0].text("id")
+                }
+            }
+            return Json { key, label, kind: "text", required: true }
+        }
+
+        epText := fields.text("endpoint")
+        cnText := fields.text("clusterName")
+        distText := fields.text("distribution")
+        verText := fields.text("version")
+        healthText := health.text("status")
+
+        overviewSection := Json {
+            kind: "section",
+            title: "Cluster",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Endpoint", value: epText != "" ? epText : "—", copyable: true },
+                        Json { key: "Cluster Name", value: cnText != "" ? cnText : "—" },
+                        Json { key: "Distribution", value: distText != "" ? distText : "elasticsearch" },
+                        Json { key: "Version", value: verText != "" ? verText : "—" },
+                        Json { key: "Health", value: healthText != "" ? healthText : "unknown" }
+                    ]
+                }
+            ]
+        }
+
+        statIndices := stats.get("indices")
+        storeBytes := statIndices.get("store").num("size_in_bytes")
+        totalIndicesVal := statIndices.get("count").present() ? statIndices.text("count") : "" + indices.length
+        totalDocsVal := statIndices.get("docs").get("count").present() ? statIndices.get("docs").text("count") : "—"
+        healthNumStr := (k: string) => {
+            v := health.get(k)
+            return v.present() ? v.asText() : "—"
+        }
+
+        healthSection := Json {
+            kind: "section",
+            title: "Health",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Nodes", value: healthNumStr("number_of_nodes") },
+                        Json { key: "Data Nodes", value: healthNumStr("number_of_data_nodes") },
+                        Json { key: "Active Primary Shards", value: healthNumStr("active_primary_shards") },
+                        Json { key: "Active Shards", value: healthNumStr("active_shards") },
+                        Json { key: "Relocating Shards", value: healthNumStr("relocating_shards") },
+                        Json { key: "Initializing Shards", value: healthNumStr("initializing_shards") },
+                        Json { key: "Unassigned Shards", value: healthNumStr("unassigned_shards") },
+                        Json { key: "Pending Tasks", value: healthNumStr("number_of_pending_tasks") },
+                        Json { key: "Total Indices", value: totalIndicesVal },
+                        Json { key: "Total Documents", value: totalDocsVal },
+                        Json { key: "Total Store Size", value: storeBytes > 0 ? formatBytesLocal(storeBytes) : "—" }
+                    ]
+                }
+            ]
+        }
+
+        nodesSection := Json {
+            kind: "section",
+            title: "Nodes (" + nodes.length + ")",
+            children: nodes.length > 0
+                ? [buildNodesTable(nodes)]
+                : [Json { kind: "text", variant: "muted", content: "No nodes reported." }]
+        }
+
+        indicesSection := Json {
+            kind: "section",
+            title: "Indices (" + indices.length + ")",
+            children: indices.length > 0
+                ? [buildIndicesTable(indices)]
+                : [Json { kind: "text", variant: "muted", content: "No indices found." }]
+        }
+
+        var snapshotSections: Json[] = [
+            Json {
+                kind: "section",
+                title: "Snapshot repositories (" + repoKeys.length + ")",
+                children: repoKeys.length > 0
+                    ? [buildReposTable(repos)]
+                    : [Json { kind: "text", variant: "muted", content: "No snapshot repositories registered." }]
+            }
+        ]
+        for repo in repoKeys {
+            snapshotSections.push(buildSnapshotsSection(repo, snapshotsByRepo.get(repo)))
+        }
+        snapshotSections.push(buildSmPoliciesSection(smPolicies))
+
+        var snapHeaderActions: Json[] = []
+        if repoOptions.length > 0 && smPolicies.kind() == "array" {
+            snapHeaderActions.push(Json {
+                kind: "action",
+                label: "Create snapshot policy",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "create-sm-policy",
+                    title: "Create snapshot policy",
+                    description: "Take snapshots on a schedule and delete old ones automatically (Snapshot Management).",
+                    fields: [
+                        Json { key: "name", label: "Policy name", kind: "text", required: true },
+                        Json {
+                            key: "repository",
+                            label: "Repository",
+                            kind: "select",
+                            required: true,
+                            options: repoOptions,
+                            defaultValue: repoOptions[0].text("id")
+                        },
+                        Json {
+                            key: "schedule",
+                            label: "Take a snapshot",
+                            kind: "select",
+                            required: true,
+                            options: smSchedules(),
+                            defaultValue: "0 2 * * *"
+                        },
+                        Json {
+                            key: "maxAge",
+                            label: "Delete snapshots older than",
+                            kind: "select",
+                            required: false,
+                            options: [
+                                Json { id: "", label: "Never" },
+                                Json { id: "7d", label: "7 days" },
+                                Json { id: "14d", label: "14 days" },
+                                Json { id: "30d", label: "30 days" },
+                                Json { id: "90d", label: "90 days" },
+                                Json { id: "365d", label: "1 year" }
+                            ],
+                            defaultValue: "30d"
+                        },
+                        Json {
+                            key: "minCount",
+                            label: "Always keep at least",
+                            kind: "number",
+                            required: false,
+                            minValue: 1,
+                            defaultValue: "7"
+                        },
+                        Json {
+                            key: "indices",
+                            label: "Indices",
+                            kind: "text",
+                            required: false,
+                            defaultValue: "*",
+                            description: "Index pattern to include; * takes every index."
+                        }
+                    ],
+                    submitLabel: "Create"
+                }
+            })
+        }
+        snapHeaderActions.push(Json {
+            kind: "action",
+            label: "Register repository",
+            action: Json {
+                type: "prompt-nosql-command",
+                command: "register-snapshot-repo",
+                title: "Register snapshot repository",
+                description: "Register an S3-compatible snapshot repository. The cluster must already have the repository-s3 plugin installed.",
+                fields: [
+                    Json { key: "name", label: "Repository name", kind: "text", required: true },
+                    Json { key: "bucket", label: "S3 bucket", kind: "text", required: true },
+                    Json { key: "region", label: "S3 region", kind: "text", required: false },
+                    Json { key: "basePath", label: "Base path", kind: "text", required: false }
+                ],
+                submitLabel: "Register"
+            }
+        })
+
+        snapshotsTab := Json {
+            id: "snapshots",
+            label: "Snapshots",
+            sections: snapshotSections,
+            headerActions: snapHeaderActions
+        }
+
+        var headerActions: Json[] = [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Create index",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "create-index",
+                    title: "Create index",
+                    fields: [
+                        Json { key: "name", label: "Index name", kind: "text", required: true },
+                        Json { key: "shards", label: "Number of primary shards", kind: "number", required: false, defaultValue: "1" },
+                        Json { key: "replicas", label: "Number of replicas", kind: "number", required: false, defaultValue: "1" },
+                        Json {
+                            key: "mapping",
+                            label: "Mapping (JSON, optional)",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: false,
+                            description: "Optional index mappings, e.g. { \"properties\": { \"title\": { \"type\": \"text\" } } }. Leave blank to let OpenSearch infer types."
+                        }
+                    ],
+                    submitLabel: "Create"
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Reindex",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "reindex",
+                    title: "Reindex documents",
+                    description: "Copy documents from one index to another on this cluster. Runs as a background task; large copies keep going after the dialog closes.",
+                    fields: [
+                        makeIndexField("source", "Source index"),
+                        Json {
+                            key: "dest",
+                            label: "Destination index",
+                            kind: "text",
+                            required: true,
+                            description: "Created if it does not exist."
+                        }
+                    ],
+                    submitLabel: "Reindex"
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Search",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "search",
+                    title: "Run search query",
+                    description: "Run a query against an index. Returns the first 10 hits.",
+                    fields: [
+                        makeIndexField("index", "Index"),
+                        Json {
+                            key: "query",
+                            label: "Query DSL (JSON)",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: true,
+                            defaultValue: "{ \"query\": { \"match_all\": {} } }"
+                        },
+                        Json { key: "size", label: "Hits to return", kind: "number", required: false, defaultValue: "10" }
+                    ],
+                    submitLabel: "Run"
+                }
+            }
+        ]
+
+        unassignedSection := buildUnassignedShardsSection(shards)
+        if unassignedSection.present() && unassignedSection.kind() == "object" {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Retry allocation",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "retry-allocation",
+                    confirmMessage: "Ask the cluster to retry shards whose allocation failed too many times? Do this after fixing the cause (disk space, node count).",
+                    successMessage: "Allocation retry requested."
+                }
+            })
+        }
+
+        var aliasesHeaderActions: Json[] = []
+        if indexOptions.length > 0 {
+            aliasesHeaderActions.push(Json {
+                kind: "action",
+                label: "Add alias",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "add-alias",
+                    title: "Add alias",
+                    fields: [
+                        makeIndexField("index", "Index"),
+                        Json { key: "alias", label: "Alias name", kind: "text", required: true },
+                        Json {
+                            key: "writeIndex",
+                            label: "Write index",
+                            kind: "select",
+                            required: false,
+                            options: [
+                                Json { id: "", label: "Not set" },
+                                Json { id: "true", label: "Yes: writes to the alias land here" },
+                                Json { id: "false", label: "No" }
+                            ],
+                            defaultValue: ""
+                        }
+                    ],
+                    submitLabel: "Add"
+                }
+            })
+        }
+
+        aliasesTab := Json {
+            id: "aliases",
+            label: "Aliases & streams",
+            sections: [buildAliasesSection(aliases), buildDataStreamsSection(dataStreams)],
+            headerActions: aliasesHeaderActions
+        }
+
+        var lifecycleHeaderActions: Json[] = []
+        if ismPolicies.kind() == "array" {
+            lifecycleHeaderActions.push(Json {
+                kind: "action",
+                label: "Create retention policy",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "create-ism-policy",
+                    title: "Create retention policy",
+                    description: "An ISM policy that deletes indices once they reach an age. New indices matching the pattern pick it up automatically.",
+                    fields: [
+                        Json { key: "policyId", label: "Policy ID", kind: "text", required: true },
+                        Json {
+                            key: "pattern",
+                            label: "Index pattern",
+                            kind: "text",
+                            required: true,
+                            placeholder: "logs-*",
+                            description: "Avoid a bare *: it would also match system indices."
+                        },
+                        Json {
+                            key: "deleteAfter",
+                            label: "Delete indices older than",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "1d", label: "1 day" },
+                                Json { id: "7d", label: "7 days" },
+                                Json { id: "14d", label: "14 days" },
+                                Json { id: "30d", label: "30 days" },
+                                Json { id: "90d", label: "90 days" },
+                                Json { id: "365d", label: "1 year" }
+                            ],
+                            defaultValue: "30d"
+                        }
+                    ],
+                    submitLabel: "Create"
+                }
+            })
+            if ismOptions.length > 0 && indexOptions.length > 0 {
+                lifecycleHeaderActions.push(Json {
+                    kind: "action",
+                    label: "Apply policy to index",
+                    action: Json {
+                        type: "prompt-nosql-command",
+                        command: "attach-ism-policy",
+                        title: "Apply ISM policy",
+                        description: "Put an existing index under an ISM policy. An index that already has a policy keeps it; detach it first.",
+                        fields: [
+                            makeIndexField("index", "Index"),
+                            Json {
+                                key: "policyId",
+                                label: "Policy",
+                                kind: "select",
+                                required: true,
+                                options: ismOptions,
+                                defaultValue: ismOptions[0].text("id")
+                            }
+                        ],
+                        submitLabel: "Apply"
+                    }
+                })
+                lifecycleHeaderActions.push(Json {
+                    kind: "action",
+                    label: "Detach policy",
+                    action: Json {
+                        type: "prompt-nosql-command",
+                        command: "detach-ism-policy",
+                        title: "Detach ISM policy",
+                        fields: [makeIndexField("index", "Index")],
+                        submitLabel: "Detach"
+                    }
+                })
+            }
+        }
+
+        lifecycleTab := Json {
+            id: "lifecycle",
+            label: "Index lifecycle",
+            sections: [buildIsmPoliciesSection(ismPolicies)],
+            headerActions: lifecycleHeaderActions
+        }
+
+        insightsTab := Json {
+            id: "query-insights",
+            label: "Query insights",
+            sections: [buildTopQueriesSection(topQueries)]
+        }
+
+        var mainSections: Json[] = [overviewSection, healthSection]
+        if unassignedSection.present() && unassignedSection.kind() == "object" {
+            mainSections.push(unassignedSection)
+        }
+        mainSections.push(nodesSection)
+        mainSections.push(indicesSection)
+
+        return ClientReply.Ok(Json {
+            title: resource.text("displayName"),
+            subtitle: endpointHost(endpoint) + " · " + (verText != "" ? verText : "OpenSearch"),
+            status: Json { kind: "status-dot", status },
+            sections: mainSections,
+            headerActions,
+            customTabs: [snapshotsTab, aliasesTab, lifecycleTab, insightsTab],
+            metricsCapability: Json { defaultTimeRangeMs: 3600000 }
+        })
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        health := resource.get("fields").text("status")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: healthToStatus(health) }
+        }
+    }
+
+    fetchDashboardStatsFn := (_opts: Json) => {
+        healthResp := req("/_cluster/health", Json {})
+        statsResp := req("/_cluster/stats", Json {})
+        if !healthResp.flag("ok") || !statsResp.flag("ok") {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: "unknown" },
+                Json { label: "Nodes", value: "—" },
+                Json { label: "Indices", value: "—" },
+                Json { label: "Docs", value: "—" }
+            ]))
+        }
+        health := healthResp.get("body")
+        stats := statsResp.get("body")
+        st := health.text("status")
+        variant := st == "green" ? "status-healthy" : (st == "yellow" ? "status-degraded" : (st == "red" ? "status-error" : "default"))
+        nodesTotal := stats.get("nodes").get("count").get("total").present()
+            ? stats.get("nodes").get("count").num("total")
+            : health.num("number_of_nodes")
+        indicesCount := stats.get("indices").num("count")
+        docsCount := stats.get("indices").get("docs").num("count")
+        return ClientReply.Ok(jsonValue([
+            Json { label: "Status", value: st != "" ? st : "unknown", variant },
+            Json { label: "Nodes", value: "" + nodesTotal },
+            Json { label: "Indices", value: "" + indicesCount },
+            Json { label: "Docs", value: formatCount(docsCount) }
+        ]))
+    }
+
+    fetchMetricSeriesFn := (_opts: Json) => {
+        timestamp := now()
+        healthResp := req("/_cluster/health", Json {})
+        statsResp := req("/_cluster/stats", Json {})
+        nodesResp := req("/_nodes/stats/jvm,fs,os,indices,thread_pool,http,breaker,transport", Json {})
+        if !healthResp.flag("ok") || !statsResp.flag("ok") || !nodesResp.flag("ok") {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        health := healthResp.get("body")
+        stats := statsResp.get("body")
+        nodesMap := nodesResp.get("body").get("nodes")
+        var nodes: Json[] = []
+        if nodesMap.kind() == "object" {
+            for nk in nodesMap.keys() { nodes.push(nodesMap.get(nk)) }
+        }
+
+        var heapSum = 0
+        var heapCount = 0
+        var fsSum = 0
+        var fsCount = 0
+        var cpuSum = 0
+        var cpuCount = 0
+        var searchTotal = 0
+        var indexTotal = 0
+        for n in nodes {
+            hp := n.get("jvm").get("mem").get("heap_used_percent")
+            if hp.kind() == "number" {
+                heapSum = heapSum + hp.asNum()
+                heapCount = heapCount + 1
+            }
+            fsTot := n.get("fs").get("total").num("total_in_bytes")
+            fsAv := n.get("fs").get("total").num("available_in_bytes")
+            if fsTot > 0 {
+                fsSum = fsSum + ((fsTot - fsAv) / fsTot) * 100
+                fsCount = fsCount + 1
+            }
+            cp := n.get("os").get("cpu").get("percent")
+            if cp.kind() == "number" {
+                cpuSum = cpuSum + cp.asNum()
+                cpuCount = cpuCount + 1
+            }
+            searchTotal = searchTotal + n.get("indices").get("search").num("query_total")
+            indexTotal = indexTotal + n.get("indices").get("indexing").num("index_total")
+        }
+        avgHeapPct := heapCount > 0 ? heapSum / heapCount : 0
+        avgFsUsedPct := fsCount > 0 ? fsSum / fsCount : 0
+        avgCpu := cpuCount > 0 ? cpuSum / cpuCount : 0
+
+        var series: Json[] = [
+            Json { label: "Avg CPU %", unit: "%", points: [Json { timestamp, value: round(avgCpu) }] },
+            Json { label: "Pending tasks", points: [Json { timestamp, value: health.num("number_of_pending_tasks") }] },
+            Json { label: "Search queries (cumulative)", points: [Json { timestamp, value: searchTotal }] },
+            Json { label: "Indexing operations (cumulative)", points: [Json { timestamp, value: indexTotal }] },
+            Json { label: "Active shards %", unit: "%", points: [Json { timestamp, value: round(health.num("active_shards_percent_as_number")) }] },
+            Json { label: "Unassigned shards", points: [Json { timestamp, value: health.num("unassigned_shards") }] },
+            Json { label: "Avg JVM heap %", unit: "%", points: [Json { timestamp, value: round(avgHeapPct) }] },
+            Json { label: "Avg disk used %", unit: "%", points: [Json { timestamp, value: round(avgFsUsedPct) }] },
+            Json { label: "Total docs", points: [Json { timestamp, value: stats.get("indices").get("docs").num("count") }] },
+            Json { label: "Store size", unit: "bytes", points: [Json { timestamp, value: stats.get("indices").get("store").num("size_in_bytes") }] }
+        ]
+        for extra in nodeStatsSeries(nodes, timestamp) {
+            series.push(extra)
+        }
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    invokeActionFn := (actionId: string, _resource: Json, _args: Json) => {
+        colonIdx := indexOf(actionId, ":")
+        verb := colonIdx < 0 ? actionId : substring(actionId, 0, colonIdx)
+        arg := colonIdx < 0 ? "" : substring(actionId, colonIdx + 1, len(actionId))
+
+        if verb == "delete-index" {
+            r := req("/" + pathEncode(arg), Json { method: "DELETE" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "refresh-index" {
+            r := req("/" + pathEncode(arg) + "/_refresh", Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "open-index" {
+            r := req("/" + pathEncode(arg) + "/_open", Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "close-index" {
+            r := req("/" + pathEncode(arg) + "/_close", Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "force-merge" {
+            r := req("/" + pathEncode(arg) + "/_forcemerge", Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "clear-cache" {
+            r := req("/" + pathEncode(arg) + "/_cache/clear", Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "delete-snapshot" {
+            slash := indexOf(arg, "/")
+            repo := slash > 0 ? substring(arg, 0, slash) : ""
+            snap := slash > 0 ? substring(arg, slash + 1, len(arg)) : ""
+            if repo == "" || snap == "" {
+                return ClientReply.Err("delete-snapshot: expected repo/snapshot, got " + arg, 0)
+            }
+            r := req("/_snapshot/" + pathEncode(repo) + "/" + pathEncode(snap), Json { method: "DELETE" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "restore-snapshot" {
+            slash := indexOf(arg, "/")
+            repo := slash > 0 ? substring(arg, 0, slash) : ""
+            snap := slash > 0 ? substring(arg, slash + 1, len(arg)) : ""
+            if repo == "" || snap == "" {
+                return ClientReply.Err("restore-snapshot: expected repo/snapshot, got " + arg, 0)
+            }
+            r := req("/_snapshot/" + pathEncode(repo) + "/" + pathEncode(snap) + "/_restore", Json {
+                method: "POST",
+                body: Json {
+                    indices: "*,-.*",
+                    include_global_state: false,
+                    rename_pattern: "(.+)",
+                    rename_replacement: "restored-$1"
+                }
+            })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "delete-repo" {
+            r := req("/_snapshot/" + pathEncode(arg), Json { method: "DELETE" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "create-snapshot" {
+            snapName := "snap-" + now()
+            r := req("/_snapshot/" + pathEncode(arg) + "/" + snapName, Json {
+                method: "PUT",
+                body: Json { ignore_unavailable: true, include_global_state: false }
+            })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "remove-alias" {
+            slash := indexOf(arg, "/")
+            if slash <= 0 {
+                return ClientReply.Err("remove-alias: expected index/alias, got " + arg, 0)
+            }
+            r := req("/_aliases", Json {
+                method: "POST",
+                body: Json {
+                    actions: [
+                        Json {
+                            remove: Json {
+                                index: substring(arg, 0, slash),
+                                alias: substring(arg, slash + 1, len(arg))
+                            }
+                        }
+                    ]
+                }
+            })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "rollover" {
+            r := req("/" + pathEncode(arg) + "/_rollover", Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "delete-data-stream" {
+            r := req("/_data_stream/" + pathEncode(arg), Json { method: "DELETE" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "delete-ism-policy" {
+            r := req("/_plugins/_ism/policies/" + pathEncode(arg), Json { method: "DELETE" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "start-sm-policy" || verb == "stop-sm-policy" {
+            op := verb == "start-sm-policy" ? "_start" : "_stop"
+            r := req("/_plugins/_sm/policies/" + pathEncode(arg) + "/" + op, Json { method: "POST" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "delete-sm-policy" {
+            r := req("/_plugins/_sm/policies/" + pathEncode(arg), Json { method: "DELETE" })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if verb == "retry-allocation" {
+            r := req("/_cluster/reroute", Json { method: "POST", query: Json { retry_failed: true } })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        return ClientReply.Err("OpenSearch plugin: unknown action \"" + actionId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("renderPeerPane", (args: Json[]) => {
+        ctx := args.length > 0 ? args[0] : Json {}
+        accountId := ctx.text("accountId")
+        res := listClusters("opensearch-cluster", accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        var items: Json[] = []
+        for c in res.rows("items") {
+            items.push(Json {
+                id: c.text("id"),
+                pluginId: c.text("pluginId"),
+                resourceTypeId: c.text("resourceTypeId"),
+                displayName: c.text("displayName"),
+                subtitle: endpointHost(endpoint),
+                status: healthToStatus(c.get("fields").text("status")),
+                fields: c.get("fields")
+            })
+        }
+        return ClientReply.Ok(Json {
+            resourceGroups: [
+                Json {
+                    title: "OpenSearch (" + items.length + ")",
+                    resourceTypeId: "opensearch-cluster",
+                    pluginId: "opensearch",
+                    items
+                }
+            ]
+        })
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        form := decodePromptArgs(rawCmdArgs)
+
+        if command == "create-index" {
+            nameReq := requiredField(form, "name")
+            if !nameReq.flag("ok") { return ClientReply.Err(nameReq.text("error"), 0) }
+            name := nameReq.text("value")
+            shardsParsed := parseNumber(form.text("shards"))
+            replicasParsed := parseNumber(form.text("replicas"))
+            shardsN := form.text("shards") != "" && finite(shardsParsed) ? shardsParsed : 1
+            replicasN := form.text("replicas") != "" && finite(replicasParsed) ? replicasParsed : 1
+            var body = Json {
+                settings: Json {
+                    number_of_shards: shardsN,
+                    number_of_replicas: replicasN
+                }
+            }
+            mappingRaw := trim(form.text("mapping"))
+            if mappingRaw != "" {
+                parsedMap := readJson(mappingRaw)
+                if !parsedMap.exists() {
+                    return ClientReply.Err("mapping must be valid JSON", 0)
+                }
+                body = body.set("mappings", parsedMap)
+            }
+            r := req("/" + pathEncode(name), Json { method: "PUT", body })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, status: r.num("status") })
+        }
+
+        if command == "register-snapshot-repo" {
+            nameReq := requiredField(form, "name")
+            if !nameReq.flag("ok") { return ClientReply.Err(nameReq.text("error"), 0) }
+            bucketReq := requiredField(form, "bucket")
+            if !bucketReq.flag("ok") { return ClientReply.Err(bucketReq.text("error"), 0) }
+            var settings = Json { bucket: bucketReq.text("value") }
+            if form.text("region") != "" { settings = settings.set("region", jsonValue(form.text("region"))) }
+            if form.text("basePath") != "" { settings = settings.set("base_path", jsonValue(form.text("basePath"))) }
+            r := req("/_snapshot/" + pathEncode(nameReq.text("value")), Json {
+                method: "PUT",
+                body: Json { type: "s3", settings }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, status: r.num("status") })
+        }
+
+        if command == "reindex" {
+            srcReq := requiredField(form, "source")
+            if !srcReq.flag("ok") { return ClientReply.Err(srcReq.text("error"), 0) }
+            destReq := requiredField(form, "dest")
+            if !destReq.flag("ok") { return ClientReply.Err(destReq.text("error"), 0) }
+            r := req("/_reindex", Json {
+                method: "POST",
+                query: Json { wait_for_completion: false },
+                body: Json {
+                    source: Json { index: srcReq.text("value") },
+                    dest: Json { index: destReq.text("value") }
+                }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            var out = Json { ok: true }
+            if r.get("body").text("task") != "" {
+                out = out.set("task", jsonValue(r.get("body").text("task")))
+            }
+            return ClientReply.Ok(out)
+        }
+
+        if command == "add-alias" {
+            idxReq := requiredField(form, "index")
+            if !idxReq.flag("ok") { return ClientReply.Err(idxReq.text("error"), 0) }
+            aliasReq := requiredField(form, "alias")
+            if !aliasReq.flag("ok") { return ClientReply.Err(aliasReq.text("error"), 0) }
+            var addObj = Json { index: idxReq.text("value"), alias: aliasReq.text("value") }
+            wi := form.text("writeIndex")
+            if wi == "true" || wi == "false" {
+                addObj = addObj.set("is_write_index", jsonValue(wi == "true"))
+            }
+            r := req("/_aliases", Json {
+                method: "POST",
+                body: Json { actions: [Json { add: addObj }] }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "attach-ism-policy" {
+            idxReq := requiredField(form, "index")
+            if !idxReq.flag("ok") { return ClientReply.Err(idxReq.text("error"), 0) }
+            polReq := requiredField(form, "policyId")
+            if !polReq.flag("ok") { return ClientReply.Err(polReq.text("error"), 0) }
+            r := req("/_plugins/_ism/add/" + pathEncode(idxReq.text("value")), Json {
+                method: "POST",
+                body: Json { policy_id: polReq.text("value") }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            body := r.get("body")
+            if body.flag("failures") {
+                failed := body.rows("failed_indices")
+                reason := failed.length > 0 && failed[0].text("reason") != ""
+                    ? failed[0].text("reason")
+                    : "The policy was not applied"
+                return ClientReply.Err(reason, 0)
+            }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "detach-ism-policy" {
+            idxReq := requiredField(form, "index")
+            if !idxReq.flag("ok") { return ClientReply.Err(idxReq.text("error"), 0) }
+            r := req("/_plugins/_ism/remove/" + pathEncode(idxReq.text("value")), Json { method: "POST" })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "create-ism-policy" {
+            polReq := requiredField(form, "policyId")
+            if !polReq.flag("ok") { return ClientReply.Err(polReq.text("error"), 0) }
+            patReq := requiredField(form, "pattern")
+            if !patReq.flag("ok") { return ClientReply.Err(patReq.text("error"), 0) }
+            pattern := patReq.text("value")
+            if pattern == "*" {
+                return ClientReply.Err("Use a narrower pattern than * so system indices are not deleted", 0)
+            }
+            delReq := requiredField(form, "deleteAfter")
+            if !delReq.flag("ok") { return ClientReply.Err(delReq.text("error"), 0) }
+            deleteAfter := delReq.text("value")
+            r := req("/_plugins/_ism/policies/" + pathEncode(polReq.text("value")), Json {
+                method: "PUT",
+                body: Json {
+                    policy: Json {
+                        description: "Delete " + pattern + " indices older than " + deleteAfter,
+                        default_state: "hot",
+                        states: [
+                            Json {
+                                name: "hot",
+                                actions: [],
+                                transitions: [
+                                    Json {
+                                        state_name: "delete",
+                                        conditions: Json { min_index_age: deleteAfter }
+                                    }
+                                ]
+                            },
+                            Json {
+                                name: "delete",
+                                actions: [Json { delete: Json {} }],
+                                transitions: []
+                            }
+                        ],
+                        ism_template: [Json { index_patterns: [pattern], priority: 100 }]
+                    }
+                }
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "create-sm-policy" {
+            nameReq := requiredField(form, "name")
+            if !nameReq.flag("ok") { return ClientReply.Err(nameReq.text("error"), 0) }
+            repoReq := requiredField(form, "repository")
+            if !repoReq.flag("ok") { return ClientReply.Err(repoReq.text("error"), 0) }
+            cronReq := requiredField(form, "schedule")
+            if !cronReq.flag("ok") { return ClientReply.Err(cronReq.text("error"), 0) }
+
+            var condition = Json {}
+            if form.text("maxAge") != "" {
+                condition = condition.set("max_age", jsonValue(form.text("maxAge")))
+            }
+            if form.text("minCount") != "" {
+                mc := parseNumber(form.text("minCount"))
+                if finite(mc) { condition = condition.set("min_count", jsonValue(mc)) }
+            }
+            indicesPat := trim(form.text("indices"))
+            var body = Json {
+                description: "Snapshots to " + repoReq.text("value"),
+                creation: Json {
+                    schedule: Json {
+                        cron: Json { expression: cronReq.text("value"), timezone: "UTC" }
+                    }
+                },
+                snapshot_config: Json {
+                    repository: repoReq.text("value"),
+                    indices: indicesPat != "" ? indicesPat : "*",
+                    include_global_state: "false"
+                }
+            }
+            if condition.text("max_age") != "" {
+                body = body.set("deletion", Json {
+                    schedule: Json {
+                        cron: Json { expression: "0 3 * * *", timezone: "UTC" }
+                    },
+                    condition
+                })
+            }
+            r := req("/_plugins/_sm/policies/" + pathEncode(nameReq.text("value")), Json {
+                method: "POST",
+                body
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "search" {
+            idxReq := requiredField(form, "index")
+            if !idxReq.flag("ok") { return ClientReply.Err(idxReq.text("error"), 0) }
+            rawQuery := form.text("query") != "" ? form.text("query") : "{\"query\":{\"match_all\":{}}}"
+            parsedQuery := readJson(rawQuery)
+            if !parsedQuery.exists() || parsedQuery.kind() != "object" {
+                return ClientReply.Err("query must be valid JSON", 0)
+            }
+            sizeParsed := parseNumber(form.text("size"))
+            sizeN := form.text("size") != "" && finite(sizeParsed) ? sizeParsed : 10
+            r := req("/" + pathEncode(idxReq.text("value")) + "/_search", Json {
+                method: "POST",
+                body: parsedQuery.set("size", jsonValue(sizeN))
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            body := r.get("body")
+            hitsArr := body.get("hits").rows("hits")
+            var out = Json {
+                ok: true,
+                total: body.get("hits").get("total").num("value"),
+                hits: slice(hitsArr, 0, sizeN)
+            }
+            if body.get("took").kind() == "number" {
+                out = out.set("took", body.get("took"))
+            }
+            return ClientReply.Ok(out)
+        }
+
+        return ClientReply.Err("OpenSearch plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        capabilities
+    }
+}

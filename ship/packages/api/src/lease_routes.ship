@@ -1,0 +1,227 @@
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { len, trim } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, recordAuditEvent, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, findRows, refusal } from "./found"
+import { isTrue } from "./team"
+
+// Resource leases: when a resource should go, and whether it is deleted then.
+// `lease_pass.ship` announces and deletes.
+
+const MOST_LEASES = 200
+const MOST_DAYS = 365
+const LONGEST_NOTE = 500
+
+// The live names, or the one written down when the lease was made.
+const LEASES = "SELECT l.*, r.display_name AS resource_name, a.display_name AS account_name FROM resource_leases l LEFT JOIN resources r ON r.id = l.resource_id AND r.organization_id = l.organization_id LEFT JOIN accounts a ON a.id = l.account_id AND a.organization_id = l.organization_id WHERE l.organization_id = $1"
+
+func textOrNull(row: Json, key: string) Json { return row.get(key).present() ? row.get(key) : jsonValue(null) }
+
+func leaseOf(row: Json) Json {
+    return Json {
+        id: row.get("id"),
+        resourceId: row.get("resource_id"),
+        accountId: row.get("account_id"),
+        pluginId: row.get("plugin_id"),
+        resourceTypeId: row.get("resource_type_id"),
+        resourceName: row.get("resource_name").present() ? row.get("resource_name") : row.get("display_name"),
+        accountName: row.get("account_name").present() ? row.get("account_name") : row.get("account_id"),
+        expiresAt: timeOrNull(row, "expires_at"),
+        autoDelete: isTrue(row, "auto_delete"),
+        note: textOrNull(row, "note"),
+        status: row.get("status"),
+        firstWarningAt: timeOrNull(row, "first_warning_at"),
+        finalWarningAt: timeOrNull(row, "final_warning_at"),
+        deleteAttempts: row.num("delete_attempts"),
+        lastError: textOrNull(row, "last_error"),
+        completedAt: timeOrNull(row, "completed_at"),
+        createdAt: timeOrNull(row, "created_at"),
+        updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+// The lease with this id or, by `column`, of this resource. `value` is null
+// when there is none.
+func leaseBy(ctx: RouteContext, column: string, value: string) Outcome {
+    found := findRow(ctx.db, LEASES + " AND l." + column + " = $2", [jsonValue(paramOf(ctx, "orgId")), jsonValue(value)])
+    if found.problem != "" { return broken("[leases]", found.problem) }
+    return done(found.row.present() && found.row.text("id") != "" ? leaseOf(found.row) : jsonValue(null))
+}
+
+func listLeases(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, LEASES + " ORDER BY l.expires_at, l.id", [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return refusal(broken("[leases]", found.problem)) }
+    var leases: Json[] = []
+    for row in found.rows { leases.push(leaseOf(row)) }
+    return httpJson(200, Json { leases }, Json {})
+}
+
+func noteProblem(note: string) string { return len(note) > LONGEST_NOTE ? "Notes are limited to " + LONGEST_NOTE + " characters." : "" }
+
+func deadlineProblem(expiresAt: string, now: number) string {
+    at := isoMillis(expiresAt)
+    if !finite(at) { return "Expiry must be an ISO 8601 date-time." }
+    if at <= now { return "The lease must expire in the future." }
+    return at > now + MOST_DAYS * 86400000 ? "Leases are limited to " + MOST_DAYS + " days out." : ""
+}
+
+func noteValue(note: string) Json { return trim(note) != "" ? jsonValue(trim(note)) : jsonValue(null) }
+
+func changed(ctx: RouteContext, sql: string, args: Json[]) string {
+    return match sqlExec(ctx.db, sql, args) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+}
+
+func createLease(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    if body.get("resourceId").kind() != "string" || body.get("accountId").kind() != "string" { return jsonError(400, "resourceId and accountId are required") }
+    if body.get("expiresAt").kind() != "string" { return jsonError(400, "expiresAt is required (ISO 8601)") }
+    if body.get("autoDelete").exists() && body.get("autoDelete").kind() != "boolean" { return jsonError(400, "autoDelete must be a boolean") }
+    if body.get("note").exists() && body.get("note").kind() != "string" { return jsonError(400, "note must be a string") }
+    autoDelete := body.flag("autoDelete")
+    // Such a lease deletes the resource later, so it needs what deleting needs.
+    if autoDelete && !hasPermission(ctx.principal, "resources:delete") { return jsonError(403, "Insufficient permissions") }
+    now := currentMillis(ctx.services)
+    deadline := deadlineProblem(body.text("expiresAt"), now)
+    problem := deadline != "" ? deadline : noteProblem(trim(body.text("note")))
+    if problem != "" { return jsonError(400, problem) }
+    resource := findRow(ctx.db, "SELECT id, account_id, plugin_id, resource_type_id, display_name FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), body.get("resourceId")])
+    if resource.problem != "" { return refusal(broken("[leases]", resource.problem)) }
+    if !resource.row.present() { return jsonError(404, "Resource not found in this organization") }
+    if resource.row.text("account_id") != body.text("accountId") { return jsonError(400, "Resource does not belong to that account") }
+
+    had := leaseBy(ctx, "resource_id", body.text("resourceId"))
+    if had.problem != "" { return refusal(had) }
+    taken := "This resource already has a lease, edit it instead"
+    if had.value.text("status") == "active" { return jsonError(409, taken) }
+    active := findRow(ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM resource_leases WHERE organization_id = $1 AND status = 'active'", [jsonValue(orgId)])
+    if active.problem != "" { return refusal(broken("[leases]", active.problem)) }
+    if active.row.num("n") >= MOST_LEASES { return jsonError(400, "Organizations are limited to " + MOST_LEASES + " active leases") }
+    // A finished one gives its place to the new.
+    if had.value.present() {
+        failed := changed(ctx, "DELETE FROM resource_leases WHERE id = $1 AND status <> 'active'", [had.value.get("id")])
+        if failed != "" { return refusal(broken("[leases]", failed)) }
+    }
+    id := uuid()
+    row := resource.row
+    stamp := isoFromMillis(now)
+    failed := match sqlExec(ctx.db,
+        "INSERT INTO resource_leases (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, display_name, expires_at, auto_delete, note, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)",
+        [jsonValue(id), jsonValue(orgId), row.get("account_id"), row.get("id"), row.get("plugin_id"), row.get("resource_type_id"), row.get("display_name"), jsonValue(isoFromMillis(isoMillis(body.text("expiresAt")))), jsonValue(autoDelete), noteValue(body.text("note")), ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null), jsonValue(stamp)]
+    ) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+    if failed != "" {
+        // Someone else's may have arrived first: the table allows one each.
+        return leaseBy(ctx, "resource_id", body.text("resourceId")).value.present() ? jsonError(409, taken) : refusal(broken("[leases]", failed))
+    }
+    made := leaseBy(ctx, "id", id)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_lease.create", "resource_lease", id, Json {
+        resourceId: row.get("id"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), expiresAt: made.value.get("expiresAt"), autoDelete
+    })
+    return made.problem != "" ? refusal(made) : httpJson(201, made.value, Json {})
+}
+
+func updateLease(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "leaseId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    note := body.get("note")
+    if body.get("expiresAt").exists() && body.get("expiresAt").kind() != "string" { return jsonError(400, "expiresAt must be a string (ISO 8601)") }
+    if body.get("autoDelete").exists() && body.get("autoDelete").kind() != "boolean" { return jsonError(400, "autoDelete must be a boolean") }
+    if note.exists() && note.kind() != "null" && note.kind() != "string" { return jsonError(400, "note must be a string or null") }
+    var patch = Json {}
+    for key in ["expiresAt", "autoDelete", "note"] { if body.get(key).exists() { patch = patch.set(key, body.get(key)) } }
+    if patch.keys().length == 0 { return jsonError(400, "No changes supplied") }
+
+    had := leaseBy(ctx, "id", id)
+    if had.problem != "" { return refusal(had) }
+    lease := had.value
+    // Also when it stays armed: a new deadline is a new deletion.
+    autoDelete := patch.get("autoDelete").exists() ? patch.flag("autoDelete") : lease.flag("autoDelete")
+    if autoDelete && !hasPermission(ctx.principal, "resources:delete") { return jsonError(403, "Insufficient permissions") }
+    if !lease.present() { return jsonError(404, "Lease not found") }
+    if lease.text("status") != "active" { return jsonError(400, "Only active leases can be edited. Create a new lease instead") }
+    now := currentMillis(ctx.services)
+    // A note can still change once the deadline has passed.
+    deadline := patch.get("expiresAt").exists() ? deadlineProblem(patch.text("expiresAt"), now) : ""
+    problem := deadline != "" ? deadline : noteProblem(trim(note.exists() ? note.asText() : lease.text("note")))
+    if problem != "" { return jsonError(400, problem) }
+    // A new time or deletion starts the announcements over, and a deletion the
+    // pass has under way loses its claim.
+    rearmed := patch.get("expiresAt").exists() || patch.get("autoDelete").exists()
+    failed := changed(ctx, "UPDATE resource_leases SET expires_at = $3, auto_delete = $4, note = $5, updated_at = $6" + (rearmed ? ", first_warning_at = NULL, final_warning_at = NULL, next_check_at = NULL, delete_attempts = 0, last_error = NULL" : "") + " WHERE organization_id = $1 AND id = $2",
+        [jsonValue(orgId), jsonValue(id), jsonValue(patch.get("expiresAt").exists() ? isoFromMillis(isoMillis(patch.text("expiresAt"))) : lease.text("expiresAt")), jsonValue(autoDelete), noteValue(note.exists() ? note.asText() : lease.text("note")), jsonValue(isoFromMillis(now))])
+    if failed != "" { return refusal(broken("[leases]", failed)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_lease.update", "resource_lease", id, Json { resourceId: lease.get("resourceId"), patch })
+    saved := leaseBy(ctx, "id", id)
+    return saved.problem != "" ? refusal(saved) : httpJson(200, saved.value, Json {})
+}
+
+func cancelLease(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "leaseId")
+    had := leaseBy(ctx, "id", id)
+    if had.problem != "" { return refusal(had) }
+    if !had.value.present() { return jsonError(404, "Lease not found") }
+    if had.value.text("status") != "active" { return jsonError(400, "Only active leases can be canceled") }
+    failed := changed(ctx, "UPDATE resource_leases SET status = 'canceled', next_check_at = NULL, completed_at = $3, updated_at = $3 WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+    if failed != "" { return refusal(broken("[leases]", failed)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_lease.cancel", "resource_lease", id, Json { resourceId: had.value.get("resourceId"), pluginId: had.value.get("pluginId") })
+    saved := leaseBy(ctx, "id", id)
+    return saved.problem != "" ? refusal(saved) : httpJson(200, saved.value, Json {})
+}
+
+func deleteLease(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "leaseId")
+    had := leaseBy(ctx, "id", id)
+    if had.problem != "" { return refusal(had) }
+    if !had.value.present() { return jsonError(404, "Lease not found") }
+    failed := changed(ctx, "DELETE FROM resource_leases WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    if failed != "" { return refusal(broken("[leases]", failed)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_lease.delete", "resource_lease", id, Json { resourceId: had.value.get("resourceId"), pluginId: had.value.get("pluginId") })
+    return httpReply(204, Json {}, "")
+}
+
+export func leaseRoutes() Route[] {
+    route := (method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId/leases" + path, auth: "org", permission, handler }
+    return [
+        route("GET", "", "resources:read", (ctx: RouteContext) => listLeases(ctx)),
+        route("GET", "/resource", "resources:read", (ctx: RouteContext) => {
+            resourceId := ctx.req.queryParam("resourceId")
+            if resourceId == "" { return jsonError(400, "Missing resourceId") }
+            found := leaseBy(ctx, "resource_id", resourceId)
+            return found.problem != "" ? refusal(found) : httpJson(200, Json { lease: found.value }, Json {})
+        }),
+        route("POST", "", "resources:write", (ctx: RouteContext) => createLease(ctx)),
+        route("PUT", "/:leaseId", "resources:write", (ctx: RouteContext) => updateLease(ctx)),
+        route("POST", "/:leaseId/cancel", "resources:write", (ctx: RouteContext) => cancelLease(ctx)),
+        route("DELETE", "/:leaseId", "resources:write", (ctx: RouteContext) => deleteLease(ctx))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_deadline_is_ahead_and_within_a_year() {
+        now := isoMillis("2027-01-01T00:00:00Z")
+        assertEq(deadlineProblem("soon", now), "Expiry must be an ISO 8601 date-time.")
+        assertEq(deadlineProblem("2027-01-01T00:00:00Z", now), "The lease must expire in the future.")
+        assertEq(deadlineProblem("2028-01-01T00:00:01Z", now), "Leases are limited to 365 days out.")
+        assertEq(deadlineProblem("2027-01-04T00:00:00Z", now), "")
+    }
+}

@@ -1,0 +1,279 @@
+import { SqlDb, sqlQuery } from "std/sql"
+import { Dict, dict, compareText, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, round, parseNumber } from "std/math"
+import { eprintln } from "std/io"
+import { substring, toUpper, trim } from "std/str"
+import { isTrue } from "./team"
+import { findRow, rowsOrLog } from "./found"
+import { dayPlus } from "./ranges"
+import { listDomainRecords } from "./store"
+
+// Turning one currency into another. A rate the organization stated always
+// wins, then the European Central Bank's if it asked for those. A rate is never
+// made up: money without one stays in the currency it was billed in.
+
+const FAR = "9999-12-31"
+
+export struct RateBook {
+    // Newest first.
+    stated: Json[]
+    automatic: bool
+    basis: string
+    // The days the ECB published, newest first, and what a euro bought on each.
+    days: string[]
+    perEur: Dict<number>
+}
+
+export struct Rate {
+    found: bool
+    rate: number
+    source: string
+    day: string
+    id: string
+}
+
+export struct Converted {
+    rows: Json[]
+    // Null when nobody asked for one currency.
+    conversion: Json
+}
+
+func noRate() Rate { return Rate { found: false, rate: 0, source: "", day: "", id: "" } }
+
+export func currencySettings(db: SqlDb, orgId: string) Json {
+    row := findRow(db, "SELECT display_currency, auto_rates, rate_basis FROM org_currency_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    shown := row.text("display_currency")
+    return Json {
+        displayCurrency: shown != "" ? jsonValue(shown) : jsonValue(null),
+        autoRates: isTrue(row, "auto_rates"),
+        rateBasis: row.text("rate_basis") == "month_end" ? "month_end" : "daily"
+    }
+}
+
+func monthEnd(day: string) string {
+    next := substring(dayPlus(substring(day, 0, 7) + "-28", 4), 0, 7)
+    return dayPlus(next + "-01", -1)
+}
+
+// For when nothing is to be converted.
+export func noBook() RateBook { return RateBook { stated: [], automatic: false, basis: "daily", days: [], perEur: dict<number>() } }
+
+// The rates needed to convert anything between two days.
+export func openBook(db: SqlDb, orgId: string, settings: Json, first: string, last: string) RateBook {
+    stated := sorted(listDomainRecords(db, "currency_rates", orgId), (a: Json, b: Json) => compareText(b.text("effectiveFrom"), a.text("effectiveFrom")))
+    book := RateBook { stated, automatic: settings.flag("autoRates"), basis: settings.text("rateBasis"), days: [], perEur: dict<number>() }
+    if !book.automatic { return book }
+    // The last publication before the first day carries forward onto it.
+    match sqlQuery(
+        db,
+        "SELECT CAST(rate_date AS TEXT) AS day, currency, CAST(per_eur AS TEXT) AS per_eur FROM fx_reference_rates WHERE source = 'ecb' AND rate_date <= $2 AND rate_date >= COALESCE((SELECT MAX(rate_date) FROM fx_reference_rates WHERE source = 'ecb' AND rate_date <= $1), $1) ORDER BY rate_date DESC",
+        [jsonValue(first), jsonValue(book.basis == "month_end" ? monthEnd(last) : last)]
+    ) {
+        err(e) => { eprintln("Reference rates are unavailable: " + e.message) },
+        ok(rows) => {
+            for row in rows {
+                day := substring(row.text("day"), 0, 10)
+                if book.days.length == 0 || book.days[book.days.length - 1] != day {
+                    book.days.push(day)
+                    book.perEur.put(day + "EUR", 1)
+                }
+                book.perEur.put(day + row.text("currency"), parseNumber(row.text("per_eur")))
+            }
+        },
+    }
+    return book
+}
+
+// Ten significant digits.
+func tidy(rate: number) number {
+    var scale = 1000000000
+    for rate * scale >= 10000000000 { scale = scale / 10 }
+    for rate * scale < 1000000000 { scale = scale * 10 }
+    return round(rate * scale) / scale
+}
+
+export func publishedOn(book: RateBook, day: string) string {
+    for published in book.days { if published <= day { return published } }
+    return ""
+}
+
+export func feedRate(book: RateBook, source: string, target: string, day: string) Rate {
+    published := publishedOn(book, day)
+    given := book.perEur.getOr(published + source, 0)
+    wanted := book.perEur.getOr(published + target, 0)
+    if published == "" || !(given > 0) || !(wanted > 0) { return noRate() }
+    return Rate { found: true, rate: tidy(wanted / given), source: "ecb", day: published, id: "" }
+}
+
+func usable(record: Json) Rate {
+    rate := parseNumber(record.text("rate"))
+    if !finite(rate) || !(rate > 0) { return noRate() }
+    return Rate { found: true, rate, source: "manual", day: record.text("effectiveFrom"), id: record.text("id") }
+}
+
+export func rateOn(book: RateBook, source: string, target: string, day: string) Rate {
+    for record in book.stated {
+        if record.text("fromCurrency") != source || record.text("toCurrency") != target || record.text("effectiveFrom") > day { continue }
+        // Only the newest one counts. Once it has run out, nothing older comes back.
+        if record.text("effectiveTo") == "" || day <= record.text("effectiveTo") {
+            stated := usable(record)
+            if stated.found { return stated }
+        }
+        break
+    }
+    return feedRate(book, source, target, book.basis == "month_end" ? monthEnd(day) : day)
+}
+
+export func latestRate(book: RateBook, source: string, target: string) Rate {
+    var ended = noRate()
+    for record in book.stated {
+        if record.text("fromCurrency") != source || record.text("toCurrency") != target { continue }
+        ended = usable(record)
+        if ended.found && record.text("effectiveTo") == "" { return ended }
+        break
+    }
+    published := feedRate(book, source, target, FAR)
+    return published.found ? published : ended
+}
+
+export func explainRate(book: RateBook, source: string, target: string, day: string) string {
+    if source == target { return source + " is the target currency, so it is not converted." }
+    rate := rateOn(book, source, target, day)
+    pair := source + " to " + target
+    if rate.source == "manual" { return "Your stated " + pair + " rate effective " + rate.day + " covers " + day + ", and a stated rate always takes precedence over automatic rates." }
+    if rate.found {
+        wanted := book.basis == "month_end" ? monthEnd(day) : day
+        how := book.basis == "month_end" ? "the month-end basis converts " + day + " at the rate for " + wanted : "the daily basis converts " + day + " at that day's rate"
+        carried := rate.day == wanted ? "" : " The ECB published no rates on " + wanted + ", so the last publication (" + rate.day + ") is carried forward."
+        crossed := source == "EUR" || target == "EUR" ? "" : " Crossed through EUR (" + target + " per EUR / " + source + " per EUR)."
+        return "No stated rate covers " + day + ", so the ECB reference rate applies; " + how + "." + carried + crossed
+    }
+    left := "so " + source + " spend on that day is shown unconverted."
+    if !book.automatic { return "No stated " + pair + " rate covers " + day + " and automatic rates are off, " + left }
+    return "No stated " + pair + " rate covers " + day + ", and the ECB feed has no rate for this pair on that day (the ECB does not publish every currency, and has no rates before 1999-01-04), " + left + " State a rate to include it."
+}
+
+// What to convert to: what was asked for, if it is the organization's own.
+export func shownCurrency(settings: Json, asked: string) string {
+    wanted := toUpper(trim(asked))
+    return wanted == settings.text("displayCurrency") ? wanted : ""
+}
+
+func sixPlaces(value: number) number { return round(value * 1000000) / 1000000 }
+
+func report(book: RateBook, shown: string, done: Json[], left: string[]) Json {
+    out := Json { displayCurrency: shown, converted: done, unconverted: left }
+    return book.automatic ? out.set("rateBasis", jsonValue(book.basis)) : out
+}
+
+// Cost rows in one currency, each at the rate of the day `dayOf` puts it on. A
+// currency missing the rate for any of its days is left alone altogether.
+export func convertRows(book: RateBook, rows: Json[], shown: string, dayOf: (string) => string) Converted {
+    if shown == "" { return Converted { rows, conversion: jsonValue(null) } }
+    rates := dict<number>()
+    applied := dict<Json>()
+    missing := dict<bool>()
+    var present: string[] = []
+    for row in rows {
+        code := row.text("currency")
+        if !includes(present, code) { present.push(code) }
+        day := dayOf(row.text("date"))
+        if code == shown || rates.has(code + day) { continue }
+        rate := rateOn(book, code, shown, day)
+        rates.put(code + day, rate.rate)
+        if !rate.found {
+            missing.put(code, true)
+            continue
+        }
+        at := code + "|" + rate.source + "|" + rate.day + "|" + rate.rate
+        seen := applied.getOr(at, Json { currency: code, effectiveFrom: rate.day, rate: rate.rate, source: rate.source, firstDay: day, lastDay: day })
+        applied.put(at, seen.merge(Json { firstDay: day < seen.text("firstDay") ? day : seen.text("firstDay"), lastDay: day > seen.text("lastDay") ? day : seen.text("lastDay") }))
+    }
+    var done: Json[] = []
+    var left: string[] = []
+    for code in sorted(present, (a: string, b: string) => compareText(a, b)) {
+        if code == shown { continue }
+        if missing.has(code) {
+            left.push(code)
+            continue
+        }
+        var used: Json[] = []
+        for at in applied.keys() {
+            entry := applied.getOr(at, Json {})
+            if entry.text("currency") == code { used.push(entry.dropKey("currency")) }
+        }
+        used = sorted(used, (a: Json, b: Json) => {
+            newer := compareText(b.text("effectiveFrom"), a.text("effectiveFrom"))
+            return newer != 0 ? newer : compareText(b.text("source"), a.text("source"))
+        })
+        done.push(Json { currency: code, rates: used })
+    }
+    var out: Json[] = []
+    for row in rows {
+        code := row.text("currency")
+        if code == shown || missing.has(code) {
+            out.push(row)
+            continue
+        }
+        rate := rates.getOr(code + dayOf(row.text("date")), 1)
+        out.push(row.merge(Json { currency: shown, amount: row.num("amount") * rate, amortizedAmount: row.num("amortizedAmount") * rate, blendedAmount: row.num("blendedAmount") * rate }))
+    }
+    return Converted { rows: out, conversion: report(book, shown, done, left) }
+}
+
+// Totals by currency, all at the rate of one day.
+export func convertTotals(book: RateBook, totals: Json, shown: string, day: string) Json {
+    if shown == "" { return Json { totals } }
+    var out = Json {}
+    var done: Json[] = []
+    var left: string[] = []
+    for code in sorted(totals.keys(), (a: string, b: string) => compareText(a, b)) {
+        rate := code == shown ? noRate() : rateOn(book, code, shown, day)
+        kept := rate.found || code == shown ? shown : code
+        out = out.set(kept, jsonValue(sixPlaces(out.num(kept) + totals.num(code) * (rate.found ? rate.rate : 1))))
+        if rate.found { done.push(Json { currency: code, rates: [Json { effectiveFrom: rate.day, rate: rate.rate, source: rate.source, firstDay: day, lastDay: day }] }) }
+        if kept != shown { left.push(code) }
+    }
+    return Json { totals: out, conversion: report(book, shown, done, left) }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func book() RateBook {
+        perEur := dict<number>()
+        for day in ["2026-03-31", "2026-03-06"] { perEur.put(day + "EUR", 1) }
+        perEur.put("2026-03-06USD", 1.1)
+        perEur.put("2026-03-06GBP", 0.8)
+        perEur.put("2026-03-31USD", 1.2)
+        stated := [Json { id: "r", fromCurrency: "SEK", toCurrency: "USD", rate: "0.1", effectiveFrom: "2026-03-05", effectiveTo: "2026-03-10" }]
+        return RateBook { stated, automatic: true, basis: "daily", days: ["2026-03-31", "2026-03-06"], perEur }
+    }
+
+    [test]
+    func rates_carry_forward_but_are_never_made_up() {
+        // Sunday uses Friday's.
+        assertEq(rateOn(book(), "EUR", "USD", "2026-03-08").rate, 1.1)
+        assertEq(rateOn(book(), "GBP", "USD", "2026-03-08").rate, 1.375)
+        assert(!rateOn(book(), "EUR", "USD", "2026-03-01").found)
+        assertEq(rateOn(book(), "SEK", "USD", "2026-03-10").source, "manual")
+        assert(!rateOn(book(), "SEK", "USD", "2026-03-11").found)
+        assertEq(monthEnd("2026-02-10"), "2026-02-28")
+    }
+
+    [test]
+    func a_currency_converts_whole_or_not_at_all() {
+        rows := [
+            Json { date: "2026-03-08", currency: "EUR", amount: 10 },
+            Json { date: "2026-03-06", currency: "SEK", amount: 10 },
+            Json { date: "2026-03-20", currency: "SEK", amount: 10 }
+        ]
+        out := convertRows(book(), rows, "USD", (day: string) => day)
+        assertEq(out.rows[0].text("currency"), "USD")
+        assertEq(out.rows[1].text("currency"), "SEK")
+        assertEq(out.conversion.rows("unconverted")[0].asText(), "SEK")
+        assertEq(out.conversion.rows("converted")[0].rows("rates")[0].text("effectiveFrom"), "2026-03-06")
+        assertEq(convertTotals(book(), Json { EUR: 10, USD: 1 }, "USD", "2026-03-08").get("totals").num("USD"), 12)
+    }
+}

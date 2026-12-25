@@ -1,0 +1,268 @@
+import { jsonValue } from "std/json"
+import { utf8 } from "std/bytes"
+import { now, isoFromMillis } from "std/time"
+import { join, len, substring, startsWith, indexOf } from "std/str"
+import { ceil, max, min } from "std/math"
+import { testPattern } from "std/regex"
+import { ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc } from "./api"
+import { defaultVSwitch, instanceArch, resolveImage } from "./create"
+import {
+    clientToken,
+    defaultVpc,
+    ensureSecurityGroup,
+    noDefaultVpcMessage,
+    tagParams,
+    tagsFrom
+} from "./ci_shared"
+
+export func ecsDefaultMachine() string { return "ecs.g8i.large" }
+export func ecsDefaultImage() string { return "Ubuntu 24.04" }
+
+const SYSTEM_DISK_GB = 40
+const BANDWIDTH_OUT = 100
+const USER_DATA_MAX_BYTES = 32 * 1024
+const MIN_RELEASE_LEAD_MS = 30 * 60000
+
+export func ecsPermission(key: string) Json {
+    if key == "run" { return Json { permission: "ecs:RunInstances", label: "Start the job's instance" } }
+    if key == "describe" { return Json { permission: "ecs:DescribeInstances", label: "Follow it and find leftovers" } }
+    if key == "delete" { return Json { permission: "ecs:DeleteInstances", label: "Release it when the job ends" } }
+    if key == "images" { return Json { permission: "ecs:DescribeImages", label: "Find the latest Ubuntu image" } }
+    if key == "stock" { return Json { permission: "ecs:DescribeAvailableResource", label: "Find a zone that has the instance type" } }
+    if key == "types" { return Json { permission: "ecs:DescribeInstanceTypes", label: "Read the instance type's architecture" } }
+    if key == "groups" { return Json { permission: "ecs:DescribeSecurityGroups", label: "Find the CI security group" } }
+    if key == "createGroup" { return Json { permission: "ecs:CreateSecurityGroup", label: "Make the CI security group (once per region)" } }
+    if key == "vpcs" { return Json { permission: "vpc:DescribeVpcs", label: "Find the default VPC" } }
+    if key == "switches" { return Json { permission: "vpc:DescribeVSwitches", label: "Find a vSwitch in it" } }
+    return Json { permission: key, label: key }
+}
+
+export func ecsInstanceName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ecsUserData(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    body := stripShebang(bootstrap)
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func autoReleaseTime(nowMs: number, maxSeconds: number) string {
+    at := max(nowMs + maxSeconds * 1000, nowMs + MIN_RELEASE_LEAD_MS + 60000)
+    minute := ceil(at / 60000) * 60000
+    return substring(isoFromMillis(minute), 0, 19) + "Z"
+}
+
+export func ecsRunParams(spec: Json, region: string, network: Json, imageId: string, nowMs: number) Json {
+    data := utf8(ecsUserData(spec.text("bootstrap"), spec.num("maxSeconds"))).base64()
+    if len(data) > USER_DATA_MAX_BYTES {
+        return Json {
+            ok: false,
+            error: "The job's start script is " + len(data) + " bytes as user data; ECS takes at most " + USER_DATA_MAX_BYTES + "."
+        }
+    }
+    name := ecsInstanceName(spec)
+    desc := spec.text("name")
+    machine := spec.text("machine") != "" ? spec.text("machine") : ecsDefaultMachine()
+    return Json {
+        ok: true,
+        params: Json {
+            RegionId: region,
+            ZoneId: network.text("zoneId"),
+            InstanceType: machine,
+            ImageId: imageId,
+            VSwitchId: network.text("vSwitchId"),
+            SecurityGroupId: network.text("securityGroupId"),
+            InstanceName: name,
+            HostName: name,
+            Description: substring(desc, 0, min(len(desc), 256)),
+            InstanceChargeType: "PostPaid",
+            InternetChargeType: "PayByTraffic",
+            InternetMaxBandwidthOut: BANDWIDTH_OUT,
+            "SystemDisk.Category": "cloud_essd",
+            "SystemDisk.Size": SYSTEM_DISK_GB,
+            UserData: data,
+            ClientToken: clientToken(spec, "ecs"),
+            Tag: tagParams(spec.get("tags"), 128),
+            AutoReleaseTime: autoReleaseTime(nowMs, spec.num("maxSeconds")),
+            HttpTokens: "required",
+            Amount: 1
+        }
+    }
+}
+
+func ecsHandleOf(id: string, region: string) Json {
+    return Json {
+        id,
+        region,
+        label: "alibaba ecs " + id + " (" + region + ")",
+        data: Json { kind: "vm" }
+    }
+}
+
+export func ecsNetwork(apiCfg: Json, httpService: HttpHostServices, region: string, instanceType: string) Json {
+    vpcRes := defaultVpc(apiCfg, httpService, region)
+    if !vpcRes.flag("ok") { return vpcRes }
+    vpcId := vpcRes.text("vpcId")
+    if vpcId == "" {
+        return Json { ok: false, error: noDefaultVpcMessage(region) }
+    }
+    vswRes := defaultVSwitch(apiCfg, httpService, region, instanceType)
+    if !vswRes.flag("ok") { return vswRes }
+    vsw := vswRes.get("vswitch")
+    sgRes := ensureSecurityGroup(apiCfg, httpService, region, vpcId)
+    if !sgRes.flag("ok") { return sgRes }
+    return Json {
+        ok: true,
+        network: Json {
+            zoneId: vsw.text("ZoneId"),
+            vSwitchId: vsw.text("VSwitchId"),
+            securityGroupId: sgRes.text("id")
+        }
+    }
+}
+
+export func ecsImage(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    region: string,
+    instanceType: string,
+    image: string
+) Json {
+    if image != "" && image != ecsDefaultImage() {
+        return Json { ok: true, imageId: image }
+    }
+    arch := instanceArch(apiCfg, httpService, homeRegion, instanceType)
+    return resolveImage(apiCfg, httpService, region, "ubuntu-24.04", arch)
+}
+
+export func ecsStart(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    region: string,
+    spec: Json
+) Json {
+    if spec.text("gpu") != "" && spec.text("machine") == "" {
+        return Json {
+            ok: false,
+            error: "On Alibaba Cloud a GPU comes with the instance type: name one in `cloud.machine`, e.g. ecs.gn7i-c8g1.2xlarge."
+        }
+    }
+    instanceType := spec.text("machine") != "" ? spec.text("machine") : ecsDefaultMachine()
+    netRes := ecsNetwork(apiCfg, httpService, region, instanceType)
+    if !netRes.flag("ok") { return netRes }
+    imgRes := ecsImage(apiCfg, httpService, homeRegion, region, instanceType, spec.text("image"))
+    if !imgRes.flag("ok") { return imgRes }
+    pRes := ecsRunParams(spec, region, netRes.get("network"), imgRes.text("imageId"), now())
+    if !pRes.flag("ok") { return pRes }
+    runRes := aliRpc(apiCfg, httpService, "ecs", region, "RunInstances", pRes.get("params"), false)
+    if !runRes.flag("ok") { return runRes }
+    idSets := runRes.get("data").get("InstanceIdSets")
+    ids := idSets.kind() == "object" ? idSets.rows("InstanceIdSet") : []
+    if ids.length == 0 || ids[0].asText() == "" {
+        return Json { ok: false, error: "ECS started no instance" }
+    }
+    return Json { ok: true, handle: ecsHandleOf(ids[0].asText(), region) }
+}
+
+export func ecsStatus(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeInstances", Json {
+        RegionId: region,
+        InstanceIds: jsonValue([handle.text("id")]).encode()
+    }, false)
+    if !res.flag("ok") { return res }
+    instObj := res.get("data").get("Instances")
+    instances := instObj.kind() == "object" ? instObj.rows("Instance") : []
+    if instances.length == 0 {
+        return Json { ok: true, status: Json { state: "gone" } }
+    }
+    inst := instances[0]
+    st := inst.text("Status")
+    state := (st == "Pending" || st == "Starting") ? "starting" : (st == "Running" ? "running" : "stopped")
+    locksObj := inst.get("OperationLocks")
+    locks := locksObj.kind() == "object" ? locksObj.rows("LockReason") : []
+    var detail = st
+    if locks.length > 0 {
+        lock := locks[0]
+        lMsg := lock.text("LockMsg") != "" ? lock.text("LockMsg") : lock.text("LockReason")
+        if lMsg != "" { detail = st + ": " + lMsg }
+    }
+    return Json { ok: true, status: Json { state, detail } }
+}
+
+export func ecsTeardown(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    res := aliRpc(apiCfg, httpService, "ecs", region, "DeleteInstances", Json {
+        RegionId: region,
+        InstanceId: [handle.text("id")],
+        Force: true
+    }, false)
+    if !res.flag("ok") {
+        if testPattern("^InvalidInstanceIds?\\.NotFound$", "i", res.text("code")) {
+            return Json { ok: true }
+        }
+        return res
+    }
+    return Json { ok: true }
+}
+
+export func ecsListTagged(apiCfg: Json, httpService: HttpHostServices, tagKey: string, region: string) Json {
+    var out: Json[] = []
+    var nextTok = ""
+    var done = false
+    for !done {
+        var params = Json {
+            RegionId: region,
+            Tag: [Json { Key: tagKey }],
+            MaxResults: 100
+        }
+        if nextTok != "" { params = params.set("NextToken", jsonValue(nextTok)) }
+        res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeInstances", params, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        instObj := data.get("Instances")
+        if instObj.kind() == "object" {
+            for inst in instObj.rows("Instance") {
+                instId := inst.text("InstanceId")
+                if instId == "" { continue }
+                tagsObj := inst.get("Tags")
+                rawTags := tagsObj.kind() == "object" ? tagsObj.rows("Tag") : []
+                tags := tagsFrom(rawTags)
+                if !tags.get(tagKey).exists() { continue }
+                st := inst.text("Status")
+                var item = Json {
+                    handle: ecsHandleOf(instId, region),
+                    tags,
+                    live: st == "Pending" || st == "Starting" || st == "Running"
+                }
+                if inst.text("CreationTime") != "" {
+                    item = item.set("createdAt", jsonValue(inst.text("CreationTime")))
+                }
+                out.push(item)
+            }
+        }
+        nextTok = data.text("NextToken")
+        if nextTok == "" { done = true }
+    }
+    return Json { ok: true, items: out }
+}

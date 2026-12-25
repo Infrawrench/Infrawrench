@@ -1,0 +1,34 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://www.buildkitestatus.com"
+
+func componentTypes(name: string) string[] {
+    if name == "Job Queue" { return ["build", "job", "agent", "queue"] }
+    if name == "Hosted Agents" { return ["queue", "agent", "build", "job"] }
+    if name == "Linux (AMD64)" { return ["queue", "agent", "build", "job"] }
+    if name == "Linux (ARM64)" { return ["queue", "agent", "build", "job"] }
+    if name == "MacOS" { return ["queue", "agent", "build", "job"] }
+    if name == "Windows (AMD64)" { return ["queue", "agent", "build", "job"] }
+    if name == "SCM Integrations" { return ["pipeline", "build", "schedule"] }
+    if name == "Ingestion" { return ["test-suite", "test"] }
+    return []
+}
+
+export func mapBuildkiteComponent(name: string) Json {
+    trimmed := trim(name)
+    if includes(["REST API", "Rest API", "Web", "Agent API"], trimmed) {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    types := componentTypes(trimmed)
+    if types.length == 0 {
+        return jsonValue(null)
+    }
+    return Json { services: [trimmed], resourceTypes: types }
+}
+
+export func parseBuildkiteStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, STATUS_PAGE_URL, mapBuildkiteComponent)
+}

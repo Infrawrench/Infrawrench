@@ -1,0 +1,100 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { round, finite } from "std/math"
+import { isoMillis } from "std/time"
+import { dict } from "std/collections"
+
+export func metricsWindowMs() number { return 21600000 }
+export func cpuPercentLabel() string { return "CPU utilization" }
+export func memoryPercentLabel() string { return "Memory utilization" }
+
+export func serviceMetrics() Json[] {
+    gbScale := 1 / 1073741824
+    mbScale := 1 / 1048576
+    return [
+        Json { name: "timescale_cloud_system_cpu_usage_millicores", label: "CPU used", unit: "millicores", scale: 1 },
+        Json { name: "timescale_cloud_system_cpu_total_millicores", label: "CPU limit", unit: "millicores", scale: 1 },
+        Json { name: "timescale_cloud_system_memory_usage_bytes", label: "Memory used", unit: "GB", scale: gbScale },
+        Json { name: "timescale_cloud_system_memory_total_bytes", label: "Memory limit", unit: "GB", scale: gbScale },
+        Json { name: "timescale_cloud_system_disk_usage_bytes", label: "Storage used", unit: "GB", scale: gbScale },
+        Json { name: "timescale_cloud_system_disk_io_read_ops", label: "Disk read ops", unit: "ops", scale: 1 },
+        Json { name: "timescale_cloud_system_disk_io_write_ops", label: "Disk write ops", unit: "ops", scale: 1 },
+        Json { name: "timescale_cloud_system_disk_io_read_bytes", label: "Disk read", unit: "MB", scale: mbScale },
+        Json { name: "timescale_cloud_system_disk_io_write_bytes", label: "Disk write", unit: "MB", scale: mbScale },
+        Json { name: "timescale_cloud_database_qps", label: "Queries per second", unit: "qps", scale: 1 },
+        Json { name: "timescale_cloud_database_num_connections", label: "Connections", unit: "connections", scale: 1 }
+    ]
+}
+
+func round3(n: number) number {
+    return round(n * 1000) / 1000
+}
+
+export func toSeries(pick: Json, raw: Json[]) Json[] {
+    multi := raw.length > 1
+    scale := pick.get("scale").kind() == "number" ? pick.num("scale") : 1
+    unit := pick.text("unit")
+    var out: Json[] = []
+    for s in raw {
+        labelsObj := s.get("labels")
+        var suffix = ""
+        if multi {
+            role := labelsObj.kind() == "object" ? labelsObj.text("role") : ""
+            if role != "" {
+                suffix = " (" + role + ")"
+            } else {
+                var vals: string[] = []
+                if labelsObj.kind() == "object" {
+                    for k in labelsObj.keys() {
+                        vals.push(labelsObj.text(k))
+                    }
+                }
+                joined := join(vals, ", ")
+                suffix = " (" + (joined != "" ? joined : "series") + ")"
+            }
+        }
+        var points: Json[] = []
+        for p in s.rows("data") {
+            tStr := p.text("time")
+            vJson := p.get("value")
+            if tStr == "" || vJson.kind() != "number" { continue }
+            val := vJson.asNum()
+            if !finite(val) { continue }
+            timestamp := isoMillis(tStr)
+            if !finite(timestamp) { continue }
+            points.push(Json { timestamp, value: round3(val * scale) })
+        }
+        var item = Json {
+            label: pick.text("label") + suffix,
+            points
+        }
+        if unit != "" {
+            item = item.set("unit", jsonValue(unit))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+export func ratioSeries(label: string, used: Json, limit: Json) Json {
+    if used.kind() != "object" || limit.kind() != "object" {
+        return jsonValue(null)
+    }
+    var limitByTs = dict<number>()
+    for p in limit.rows("points") {
+        limitByTs.put("" + p.num("timestamp"), p.num("value"))
+    }
+    var points: Json[] = []
+    for p in used.rows("points") {
+        tsKey := "" + p.num("timestamp")
+        if !limitByTs.has(tsKey) { continue }
+        lim := limitByTs.getOr(tsKey, 0)
+        if lim == 0 { continue }
+        points.push(Json {
+            timestamp: p.num("timestamp"),
+            value: round3((p.num("value") / lim) * 100)
+        })
+    }
+    if points.length == 0 { return jsonValue(null) }
+    return Json { label, unit: "%", points }
+}

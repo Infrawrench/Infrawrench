@@ -1,0 +1,501 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aiRequestOfLine, aiTallyResult, countAiRequest, newAiTally } from "@infrawrench/ship-plugin-base"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, endsWith, contains, replace, toLower, trimEndChars
+} from "std/str"
+import { floor, min, finite, parseNumber } from "std/math"
+import { now, sleep, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { fromBase64 } from "std/bytes"
+import { gunzip } from "std/archive"
+import { slice } from "std/collections"
+import { parseXml, ensureArray } from "./xml"
+import { credsFor, fetchSigned, jsonCall, jsonGetCall, encodeFormParams } from "./transport"
+import { getCallerIdentity } from "./hooks"
+
+const LOGGING_HELP_URL = "https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html"
+const MAX_OBJECTS_PER_DAY = 5000
+const QUERY_POLL_MS = 2000
+const QUERY_TIMEOUT_MS = 600000
+
+export func classifyAwsCostRow(service: string) Json {
+    if service == "" { return jsonValue(null) }
+    edition := findMatches("^(.*)\\(Amazon Bedrock Edition\\)\\s*$", "i", service).list()
+    if edition.length > 0 && edition[0].list().length > 1 {
+        return Json { provider: "bedrock", model: trim(edition[0].list()[1].asText()) }
+    }
+    if testPattern("bedrock", "i", service) {
+        return Json { provider: "bedrock" }
+    }
+    return jsonValue(null)
+}
+
+func getLoggingConfig(creds: Json, http: HttpHostServices) Json {
+    res := jsonGetCall(creds, http, "bedrock", "/logging/modelinvocations")
+    if !res.flag("ok") { return jsonValue(null) }
+    cfg := res.get("data").get("loggingConfig")
+    return cfg.kind() == "object" ? cfg : jsonValue(null)
+}
+
+func listS3Buckets(creds: Json, http: HttpHostServices) Json {
+    res := fetchSigned(credsFor(creds, "us-east-1"), http, Json {
+        method: "GET",
+        url: "https://s3.amazonaws.com/?max-buckets=1000",
+        headers: Json { Host: "s3.amazonaws.com" },
+        service: "s3",
+        region: "us-east-1"
+    })
+    if !res.flag("ok") { return res }
+    xml := parseXml(res.text("bodyText"))
+    bucketsObj := xml.get("Buckets")
+    var out: Json[] = []
+    if bucketsObj.kind() == "object" {
+        for b in ensureArray(bucketsObj.get("Bucket")) {
+            if b.kind() != "object" { continue }
+            out.push(Json {
+                name: b.text("Name"),
+                region: b.text("BucketRegion")
+            })
+        }
+    }
+    return Json { ok: true, buckets: out }
+}
+
+export func listAwsAiRequestLogLocations(creds: Json, http: HttpHostServices, sourceKindId: string) Json {
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    cfg := sourceKindId == "jsonl-s3" ? jsonValue(null) : getLoggingConfig(creds, http)
+
+    if sourceKindId == "bedrock-cloudwatch" {
+        var out: Json[] = []
+        configured := cfg.kind() == "object" ? cfg.get("cloudWatchConfig").text("logGroupName") : ""
+        if configured != "" {
+            out.push(Json {
+                id: configured,
+                label: configured,
+                detail: region + " · Bedrock's configured invocation-log group",
+                location: Json { logGroupName: configured, region },
+                recommended: true
+            })
+        }
+        var token = ""
+        var pages = 0
+        for pages < 10 {
+            var body = Json { limit: 50 }
+            if token != "" { body = body.set("nextToken", jsonValue(token)) }
+            pageRes := jsonCall(creds, http, "logs", "Logs_20140328.DescribeLogGroups", body)
+            if !pageRes.flag("ok") { return pageRes }
+            data := pageRes.get("data")
+            for g in data.rows("logGroups") {
+                name := g.text("logGroupName")
+                if name == "" || name == configured { continue }
+                out.push(Json {
+                    id: name,
+                    label: name,
+                    detail: region,
+                    location: Json { logGroupName: name, region }
+                })
+            }
+            token = data.text("nextToken")
+            pages = pages + 1
+            if token == "" { break }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    var out: Json[] = []
+    configuredBucket := cfg.kind() == "object" ? cfg.get("s3Config").text("bucketName") : ""
+    if sourceKindId == "bedrock-s3" && configuredBucket != "" {
+        prefix := cfg.get("s3Config").text("keyPrefix")
+        out.push(Json {
+            id: configuredBucket + "/" + prefix,
+            label: prefix != "" ? configuredBucket + "/" + prefix : configuredBucket,
+            detail: region + " · Bedrock's configured invocation-log destination",
+            location: Json { bucket: configuredBucket, prefix, region },
+            recommended: true
+        })
+    }
+
+    bRes := listS3Buckets(creds, http)
+    if !bRes.flag("ok") { return bRes }
+    for b in bRes.rows("buckets") {
+        bName := b.text("name")
+        bReg := b.text("region")
+        if bName == "" || (sourceKindId == "bedrock-s3" && bName == configuredBucket) { continue }
+        if sourceKindId == "bedrock-s3" && bReg != "" && bReg != region { continue }
+        var item = Json {
+            id: bName,
+            label: bName,
+            location: Json { bucket: bName, prefix: "", region: bReg != "" ? bReg : region }
+        }
+        if bReg != "" {
+            item = item.set("detail", jsonValue(bReg))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out }
+}
+
+func listS3Keys(creds: Json, http: HttpHostServices, bucket: string, prefix: string, limit: number) Json {
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    host := bucket + ".s3." + region + ".amazonaws.com"
+    var keys: string[] = []
+    var token = ""
+    for true {
+        var params = Json { "list-type": "2", "max-keys": "1000" }
+        if prefix != "" { params = params.set("prefix", jsonValue(prefix)) }
+        if token != "" { params = params.set("continuation-token", jsonValue(token)) }
+        res := fetchSigned(creds, http, Json {
+            method: "GET",
+            url: "https://" + host + "/?" + encodeFormParams(params),
+            headers: Json { Host: host },
+            service: "s3",
+            region
+        })
+        if !res.flag("ok") { return res }
+        data := parseXml(res.text("bodyText"))
+        for obj in ensureArray(data.get("Contents")) {
+            if obj.kind() != "object" { continue }
+            key := obj.text("Key")
+            if key != "" && !endsWith(key, "/") {
+                keys.push(key)
+            }
+            if keys.length >= limit {
+                return Json { ok: true, keys, truncated: true }
+            }
+        }
+        if data.text("IsTruncated") == "true" {
+            token = data.text("NextContinuationToken")
+        } else {
+            token = ""
+        }
+        if token == "" { break }
+    }
+    return Json { ok: true, keys, truncated: false }
+}
+
+func getS3ObjectText(creds: Json, http: HttpHostServices, bucket: string, key: string) Json {
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    host := bucket + ".s3." + region + ".amazonaws.com"
+    encodedKey := replace(encodeUrlComponent(key), "%2F", "/")
+    res := fetchSigned(creds, http, Json {
+        method: "GET",
+        url: "https://" + host + "/" + encodedKey,
+        headers: Json { Host: host },
+        service: "s3",
+        region,
+        binary: true
+    })
+    if !res.flag("ok") { return res }
+    b64 := res.text("bodyBase64")
+    if b64 == "" {
+        return Json { ok: true, text: res.text("bodyText") }
+    }
+    rawBytes := fromBase64(b64)
+    if !rawBytes.present() || rawBytes.size() == 0 {
+        return Json { ok: true, text: "" }
+    }
+    // Gzip magic bytes 0x1f 0x8b -> base64 "H4s="
+    if rawBytes.size() >= 2 && rawBytes.slice(0, 2).base64() == "H4s=" {
+        inflated := gunzip(rawBytes, 67108864)
+        if !inflated.present() {
+            return Json { ok: false, error: "Failed to decompress gzipped S3 object " + key }
+        }
+        return Json { ok: true, text: inflated.text() }
+    }
+    return Json { ok: true, text: rawBytes.text() }
+}
+
+func numField(obj: Json, key: string) Json {
+    v := obj.kind() == "object" ? obj.get(key) : jsonValue(null)
+    return v.kind() == "number" && finite(v.asNum()) ? v : jsonValue(null)
+}
+
+func parseBedrockInvocationRecord(raw: Json) Json {
+    if raw.kind() != "object" { return jsonValue(null) }
+    schemaVal := raw.get("schemaType")
+    if schemaVal.exists() && schemaVal.asText() != "ModelInvocationLog" {
+        return jsonValue(null)
+    }
+    modelVal := raw.get("modelId")
+    if modelVal.kind() != "string" || modelVal.asText() == "" { return jsonValue(null) }
+    inputObj := raw.get("input")
+    outputObj := raw.get("output")
+    var rec = Json {
+        provider: "bedrock",
+        model: modelVal.asText()
+    }
+    if raw.get("timestamp").kind() == "string" {
+        rec = rec.set("timestamp", raw.get("timestamp"))
+    }
+    it := numField(inputObj, "inputTokenCount")
+    if it.kind() == "number" { rec = rec.set("inputTokens", it) }
+    ot := numField(outputObj, "outputTokenCount")
+    if ot.kind() == "number" { rec = rec.set("outputTokens", ot) }
+    crt := numField(inputObj, "cacheReadInputTokenCount")
+    if crt.kind() == "number" { rec = rec.set("cacheReadTokens", crt) }
+    cwt := numField(inputObj, "cacheWriteInputTokenCount")
+    if cwt.kind() == "number" { rec = rec.set("cacheWriteTokens", cwt) }
+    meta := raw.get("requestMetadata")
+    if meta.kind() == "object" {
+        rec = rec.set("metadata", meta)
+    }
+    return rec
+}
+
+func bedrockDayPrefix(keyPrefix: string, accountNumber: string, region: string, day: string) string {
+    parts := split(day, "-")
+    y := parts.length > 0 ? parts[0] : ""
+    m := parts.length > 1 ? parts[1] : ""
+    d := parts.length > 2 ? parts[2] : ""
+    trimmedBase := trimEndChars(keyPrefix, "/")
+    base := trimmedBase != "" ? trimmedBase + "/" : ""
+    return base + "AWSLogs/" + accountNumber + "/BedrockModelInvocationLogs/" + region + "/" + y + "/" + m + "/" + d + "/"
+}
+
+func objectKeyMatchesDay(key: string, day: string) bool {
+    parts := split(day, "-")
+    y := parts.length > 0 ? parts[0] : ""
+    m := parts.length > 1 ? parts[1] : ""
+    d := parts.length > 2 ? parts[2] : ""
+    return contains(key, y + "/" + m + "/" + d + "/") ||
+        contains(key, day) ||
+        contains(key, y + m + d)
+}
+
+func fetchFromS3(creds: Json, http: HttpHostServices, timeRange: Json, mode: string) Json {
+    loc := timeRange.get("location")
+    bucket := loc.kind() == "object" ? loc.text("bucket") : ""
+    if bucket == "" {
+        return Json {
+            ok: false,
+            setupError: true,
+            error: "No bucket selected for this request-log source."
+        }
+    }
+    credsRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    region := loc.text("region") != "" ? loc.text("region") : credsRegion
+    regional := credsFor(creds, region)
+    day := timeRange.text("day")
+    var metadataKeys: string[] = []
+    for mk in timeRange.rows("metadataKeys") {
+        s := mk.asText()
+        if s != "" { metadataKeys.push(s) }
+    }
+    keyPrefix := loc.text("prefix")
+
+    var prefix = keyPrefix
+    if mode == "bedrock" {
+        idRes := getCallerIdentity(creds, http)
+        if !idRes.flag("ok") { return idRes }
+        acct := idRes.text("account")
+        if acct == "" {
+            return Json { ok: false, error: "Could not resolve the AWS account number via STS" }
+        }
+        prefix = bedrockDayPrefix(keyPrefix, acct, region, day)
+    }
+
+    listing := listS3Keys(regional, http, bucket, prefix, MAX_OBJECTS_PER_DAY * 4)
+    if !listing.flag("ok") {
+        msg := listing.text("error")
+        if listing.num("status") == 403 || testPattern("\\b403\\b|AccessDenied", "", msg) {
+            return Json {
+                ok: false,
+                setupError: true,
+                error: "This credential cannot list s3://" + bucket + "/" + prefix + ": grant s3:ListBucket and s3:GetObject on it.",
+                helpUrl: LOGGING_HELP_URL
+            }
+        }
+        return listing
+    }
+
+    var filteredKeys: string[] = []
+    for kVal in listing.rows("keys") {
+        k := kVal.asText()
+        if mode == "jsonl" {
+            if objectKeyMatchesDay(k, day) { filteredKeys.push(k) }
+        } else {
+            if endsWith(k, ".json.gz") || endsWith(k, ".json") { filteredKeys.push(k) }
+        }
+    }
+
+    var degraded = listing.flag("truncated") || filteredKeys.length > MAX_OBJECTS_PER_DAY
+    tally := newAiTally(day, metadataKeys)
+
+    cappedKeys := slice(filteredKeys, 0, min(MAX_OBJECTS_PER_DAY, filteredKeys.length))
+    for key in cappedKeys {
+        if mode == "bedrock" && contains(key, "/data/") { continue }
+        objRes := getS3ObjectText(regional, http, bucket, key)
+        if !objRes.flag("ok") {
+            degraded = true
+            continue
+        }
+        for line in split(objRes.text("text"), "\n") {
+            if trim(line) != "" { countAiRequest(tally, mode == "jsonl" ? aiRequestOfLine(line) : parseBedrockInvocationRecord(readJson(line))) }
+        }
+    }
+    return Json { ok: true, result: aiTallyResult(tally, degraded) }
+}
+
+func insightsField(path: string) string {
+    return "`" + replace(path, "`", "") + "`"
+}
+
+func bedrockInsightsQuery(metadataKeys: string[]) string {
+    var fields: string[] = ["modelId"]
+    var byCols: string[] = ["modelId"]
+    var i = 0
+    for i < metadataKeys.length {
+        alias := "m" + i
+        fields.push(insightsField("requestMetadata." + metadataKeys[i]) + " as " + alias)
+        byCols.push(alias)
+        i = i + 1
+    }
+    fields.push("input.inputTokenCount as it")
+    fields.push("output.outputTokenCount as ot")
+    fields.push("input.cacheReadInputTokenCount as crt")
+    fields.push("input.cacheWriteInputTokenCount as cwt")
+    return join([
+        "fields " + join(fields, ", "),
+        "| filter schemaType = \"ModelInvocationLog\"",
+        "| stats count(*) as n, sum(it) as ti, sum(ot) as tout, sum(crt) as tcr, sum(cwt) as tcw by " + join(byCols, ", "),
+        "| limit 10000"
+    ], "\n")
+}
+
+func insightsRowVal(row: Json, fieldName: string) string {
+    if row.kind() != "array" { return "" }
+    for cell in row.list() {
+        if cell.kind() == "object" && cell.text("field") == fieldName {
+            return cell.text("value")
+        }
+    }
+    return ""
+}
+
+func insightsNum(s: string) number {
+    if s == "" { return 0 }
+    n := parseNumber(s)
+    return finite(n) ? n : 0
+}
+
+func foldInsightsRows(metadataKeys: string[], rows: Json[], bytesScanned: number) Json {
+    var requests = 0
+    var aggregates: Json[] = []
+    for row in rows {
+        model := insightsRowVal(row, "modelId")
+        if model == "" { continue }
+        n := insightsNum(insightsRowVal(row, "n"))
+        requests = requests + n
+        var meta = Json {}
+        var i = 0
+        for i < metadataKeys.length {
+            v := insightsRowVal(row, "m" + i)
+            if v != "" { meta = meta.set(metadataKeys[i], jsonValue(v)) }
+            i = i + 1
+        }
+        aggregates.push(Json {
+            provider: "bedrock",
+            model,
+            metadata: meta,
+            requests: n,
+            inputTokens: insightsNum(insightsRowVal(row, "ti")),
+            outputTokens: insightsNum(insightsRowVal(row, "tout")),
+            cacheReadTokens: insightsNum(insightsRowVal(row, "tcr")),
+            cacheWriteTokens: insightsNum(insightsRowVal(row, "tcw")),
+            reasoningTokens: 0
+        })
+    }
+    var result = Json {
+        aggregates,
+        requests,
+        skipped: 0,
+        observedMetadataKeys: Json {},
+        queryBytesScanned: bytesScanned
+    }
+    if rows.length >= 10000 {
+        result = result.set("degraded", jsonValue(true))
+    }
+    return result
+}
+
+func fetchFromCloudWatch(creds: Json, http: HttpHostServices, timeRange: Json) Json {
+    loc := timeRange.get("location")
+    logGroupName := loc.kind() == "object" ? loc.text("logGroupName") : ""
+    if logGroupName == "" {
+        return Json {
+            ok: false,
+            setupError: true,
+            error: "No log group selected for this source."
+        }
+    }
+    credsRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    region := loc.text("region") != "" ? loc.text("region") : credsRegion
+    regional := credsFor(creds, region)
+    day := timeRange.text("day")
+    var metadataKeys: string[] = []
+    for mk in timeRange.rows("metadataKeys") {
+        s := mk.asText()
+        if s != "" { metadataKeys.push(s) }
+    }
+
+    startMs := isoMillis(day + "T00:00:00.000Z")
+    startSec := floor(startMs / 1000)
+    startRes := jsonCall(regional, http, "logs", "Logs_20140328.StartQuery", Json {
+        logGroupName,
+        startTime: startSec,
+        endTime: startSec + 86399,
+        queryString: bedrockInsightsQuery(metadataKeys)
+    })
+    if !startRes.flag("ok") { return startRes }
+    queryId := startRes.get("data").text("queryId")
+    if queryId == "" {
+        return Json { ok: false, error: "CloudWatch Logs Insights did not return a query id" }
+    }
+
+    deadline := now() + QUERY_TIMEOUT_MS
+    for true {
+        pollRes := jsonCall(regional, http, "logs", "Logs_20140328.GetQueryResults", Json { queryId })
+        if !pollRes.flag("ok") { return pollRes }
+        data := pollRes.get("data")
+        status := data.text("status") != "" ? data.text("status") : "Running"
+        if status == "Complete" {
+            stats := data.get("statistics")
+            bytesScanned := stats.kind() == "object" ? stats.num("bytesScanned") : 0
+            return Json {
+                ok: true,
+                result: foldInsightsRows(metadataKeys, data.rows("results"), bytesScanned)
+            }
+        }
+        if status == "Failed" || status == "Cancelled" || status == "Timeout" {
+            return Json {
+                ok: false,
+                error: "CloudWatch Logs Insights query " + toLower(status) + " for " + logGroupName
+            }
+        }
+        if now() > deadline {
+            jsonCall(regional, http, "logs", "Logs_20140328.StopQuery", Json { queryId })
+            return Json {
+                ok: false,
+                error: "CloudWatch Logs Insights query for " + logGroupName + " did not finish in time"
+            }
+        }
+        sleep(QUERY_POLL_MS)
+    }
+    return Json { ok: false, error: "CloudWatch Logs Insights query ended unexpectedly" }
+}
+
+export func fetchAwsAiRequestLogs(creds: Json, http: HttpHostServices, timeRange: Json) Json {
+    kind := timeRange.text("sourceKindId")
+    if kind == "bedrock-s3" {
+        return fetchFromS3(creds, http, timeRange, "bedrock")
+    }
+    if kind == "jsonl-s3" {
+        return fetchFromS3(creds, http, timeRange, "jsonl")
+    }
+    if kind == "bedrock-cloudwatch" {
+        return fetchFromCloudWatch(creds, http, timeRange)
+    }
+    return Json { ok: false, error: "Unknown AWS request-log source kind \"" + kind + "\"" }
+}

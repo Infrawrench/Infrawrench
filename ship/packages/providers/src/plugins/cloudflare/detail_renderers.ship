@@ -1,0 +1,1683 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    split, join, len, substring, contains, toLower, toUpper
+} from "std/str"
+import { finite, round } from "std/math"
+import { isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    dnsZoneStatus,
+    formatDnsTtl,
+    renderDnsRecordDetail,
+    renderDnsRecordSidebar,
+    joinSubtitle,
+    labeledFieldItems,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { strVal, numVal, formatFixed2 } from "./api"
+import { actionsForWorkflowStatus } from "./clients_ai_compute"
+import { isDataPlatformType } from "./clients_data_platform"
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func cloudflareMetricsCap() Json {
+    return Json { defaultTimeRangeMs: 24 * 3600000 }
+}
+
+func parseJsonStr(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func isTruthy(v: Json) bool {
+    if !v.present() { return false }
+    k := v.kind()
+    if k == "null" { return false }
+    if k == "boolean" { return v.asBool() }
+    if k == "number" { return v.asNum() != 0 }
+    if k == "string" { return v.asText() != "" }
+    return true
+}
+
+// ── Status Helpers ──────────────────────────────────────────────────────────
+
+export func tunnelStatus(status: string) string {
+    if status == "healthy" || status == "active" { return "healthy" }
+    if status == "degraded" { return "degraded" }
+    if status == "inactive" || status == "down" { return "error" }
+    return "info"
+}
+
+export func sslStatus(status: string) string {
+    if status == "active" { return "healthy" }
+    if status == "pending_validation" || status == "pending_issuance" || status == "pending_deployment" {
+        return "provisioning"
+    }
+    if status == "expired" || status == "deleted" { return "error" }
+    return "info"
+}
+
+export func pipelineStatus(status: string) Json {
+    s := toLower(status)
+    if includes(["running", "active", "healthy"], s) { return Json { status: "healthy", label: status } }
+    if includes(["failed", "error", "errored"], s) { return Json { status: "error", label: status } }
+    if includes(["pending", "provisioning", "starting", "creating", "deploying"], s) {
+        return Json { status: "provisioning", label: status }
+    }
+    if includes(["stopped", "paused"], s) { return Json { status: "degraded", label: status } }
+    return Json { status: "info", label: status != "" ? status : "Unknown" }
+}
+
+// ── DNS & Zone Renderers ────────────────────────────────────────────────────
+
+func renderZoneDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    plan := fields.text("plan") != "" ? fields.text("plan") : "Free"
+    zoneType := fields.text("type") != "" ? fields.text("type") : "full"
+    var infoItems: Json[] = [
+        Json { key: "Domain", value: fields.text("name") },
+        Json { key: "Status", value: status },
+        Json { key: "Plan", value: plan },
+        Json { key: "Type", value: zoneType }
+    ]
+    if isTruthy(fields.get("paused")) {
+        infoItems.push(Json { key: "Paused", value: "Yes" })
+    }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Zone Info",
+            children: [Json { kind: "key-value-list", items: infoItems }]
+        }
+    ]
+    nsRaw := fields.text("nameservers")
+    var nsList: string[] = []
+    if nsRaw != "" {
+        for ns in split(nsRaw, ", ") {
+            if ns != "" { nsList.push(ns) }
+        }
+    }
+    if nsList.length > 0 {
+        var nsItems: Json[] = []
+        var idx = 0
+        for idx < nsList.length {
+            nsItems.push(Json { key: "NS " + (idx + 1), value: nsList[idx], copyable: true })
+            idx = idx + 1
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Nameservers",
+            children: [
+                Json { kind: "key-value-list", items: nsItems },
+                Json { kind: "text", content: "Point your domain registrar to these nameservers to activate Cloudflare.", variant: "muted" }
+            ]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Zone · " + plan,
+        status: Json { kind: "status-dot", status: dnsZoneStatus(status), label: status },
+        sections,
+        childTables: [
+            Json {
+                title: "DNS Records",
+                typeId: "dns-record",
+                emptyText: "No DNS records in this zone yet.",
+                onRowClick: "edit",
+                readOnlyRowWhen: Json { fieldKey: "content", fieldValues: ["100::", "192.0.2.1"] },
+                columns: [
+                    Json { key: "type", label: "Type", width: "narrow", source: Json { kind: "field", fieldKey: "type" }, format: "type-badge" },
+                    Json { key: "name", label: "Name", width: "auto", source: Json { kind: "field", fieldKey: "name" }, stripSuffixFromFieldKey: "zoneName" },
+                    Json { key: "content", label: "Content", width: "wide", source: Json { kind: "field", fieldKey: "content" }, format: "mono", valueMap: Json { "100::": "Worker", "192.0.2.1": "Worker" } },
+                    Json { key: "proxied", label: "Proxy", width: "narrow", source: Json { kind: "field", fieldKey: "proxied" }, format: "proxy-status" },
+                    Json { key: "ttl", label: "TTL", width: "narrow", source: Json { kind: "field", fieldKey: "ttl" }, format: "ttl" }
+                ]
+            }
+        ],
+        customTabs: [
+            Json { id: "dns", label: "DNS", childResourceTypeIds: ["dns-record"] },
+            Json { id: "traffic", label: "Traffic", childResourceTypeIds: ["load-balancer", "worker-route", "spectrum-application", "waiting-room"] },
+            Json { id: "rules", label: "Rules & WAF", childResourceTypeIds: ["firewall-rule", "rate-limit-rule", "redirect-rule", "cache-rule", "ip-access-rule", "page-rule"] },
+            Json { id: "ssl", label: "SSL & Hostnames", childResourceTypeIds: ["ssl-certificate", "custom-hostname"] },
+            Json { id: "email-logs", label: "Email & Logs", childResourceTypeIds: ["email-routing-rule", "logpush-job"] }
+        ],
+        settingsEditor: Json {
+            tabLabel: "Zone Settings",
+            description: "Toggle and configure this zone's Cloudflare settings."
+        },
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Purge Everything",
+                variant: "danger",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "purge-cache-all",
+                    destructive: true,
+                    confirmMessage: "Purge all cached content for this zone? Visitors may briefly hit your origin while the cache refills.",
+                    successMessage: "Cache purge started for this zone."
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Enable DNSSEC",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "dnssec-enable",
+                    confirmMessage: "Enable DNSSEC for this zone? You must then add the DS record at your domain registrar to complete activation.",
+                    successMessage: "DNSSEC enabled. Add the DS record at your registrar to finish."
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Disable DNSSEC",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "dnssec-disable",
+                    confirmMessage: "Disable DNSSEC for this zone?",
+                    successMessage: "DNSSEC disabled."
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Open in Cloudflare",
+                action: Json {
+                    "type": "open-url",
+                    url: "https://dash.cloudflare.com/" + resource.text("externalId")
+                }
+            }
+        ]
+    }
+}
+
+func renderSSLCertificateDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var items: Json[] = [
+        Json { key: "Hosts", value: fields.text("hosts"), copyable: true },
+        Json { key: "Status", value: status }
+    ]
+    if fields.text("issuer") != "" { items.push(Json { key: "Issuer", value: fields.text("issuer") }) }
+    if fields.text("type") != "" { items.push(Json { key: "Type", value: fields.text("type") }) }
+    if fields.text("expiresOn") != "" { items.push(Json { key: "Expires", value: fields.text("expiresOn") }) }
+    if fields.text("zoneName") != "" { items.push(Json { key: "Zone", value: fields.text("zoneName") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "SSL/TLS Certificate",
+        status: Json { kind: "status-dot", status: sslStatus(status), label: status },
+        sections: [Json { kind: "section", title: "Certificate Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderPageRuleDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var items: Json[] = [
+        Json { key: "URL Pattern", value: fields.text("targets"), copyable: true },
+        Json { key: "Status", value: status }
+    ]
+    if fields.text("actions") != "" { items.push(Json { key: "Actions", value: fields.text("actions") }) }
+    if fields.get("priority").present() { items.push(Json { key: "Priority", value: strVal(fields.get("priority")) }) }
+    if fields.text("createdOn") != "" { items.push(Json { key: "Created", value: fields.text("createdOn") }) }
+    if fields.text("modifiedOn") != "" { items.push(Json { key: "Modified", value: fields.text("modifiedOn") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Page Rule",
+        status: Json { kind: "status-dot", status: status == "active" ? "healthy" : "info", label: status },
+        sections: [Json { kind: "section", title: "Page Rule Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderLoadBalancerDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    enabled := isTruthy(fields.get("enabled"))
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Enabled", value: enabled ? "Yes" : "No" }
+    ]
+    if fields.get("proxied").present() { items.push(Json { key: "Proxied", value: isTruthy(fields.get("proxied")) ? "Yes" : "No" }) }
+    if fields.text("steeringPolicy") != "" { items.push(Json { key: "Steering Policy", value: fields.text("steeringPolicy") }) }
+    if fields.text("fallbackPool") != "" { items.push(Json { key: "Fallback Pool", value: fields.text("fallbackPool") }) }
+    if fields.text("defaultPools") != "" { items.push(Json { key: "Default Pools", value: fields.text("defaultPools") }) }
+    if fields.get("ttl").present() { items.push(Json { key: "TTL", value: formatDnsTtl(numVal(fields.get("ttl"), 0)) }) }
+    if fields.text("createdOn") != "" { items.push(Json { key: "Created", value: fields.text("createdOn") }) }
+    if fields.text("modifiedOn") != "" { items.push(Json { key: "Modified", value: fields.text("modifiedOn") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Load Balancer",
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "error", label: enabled ? "Enabled" : "Disabled" },
+        sections: [Json { kind: "section", title: "Load Balancer Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderCustomHostnameDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var items: Json[] = [
+        Json { key: "Hostname", value: fields.text("hostname"), copyable: true },
+        Json { key: "Status", value: status }
+    ]
+    if fields.text("sslStatus") != "" { items.push(Json { key: "SSL Status", value: fields.text("sslStatus") }) }
+    if fields.text("sslMethod") != "" { items.push(Json { key: "SSL Method", value: fields.text("sslMethod") }) }
+    if fields.text("sslType") != "" { items.push(Json { key: "SSL Type", value: fields.text("sslType") }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    return Json {
+        title: fields.text("hostname") != "" ? fields.text("hostname") : resource.text("displayName"),
+        subtitle: "Custom Hostname (SSL for SaaS)",
+        status: Json { kind: "status-dot", status: status == "active" ? "healthy" : (status == "pending" ? "provisioning" : "info"), label: status },
+        sections: [Json { kind: "section", title: "Hostname Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+// ── Compute Renderers ───────────────────────────────────────────────────────
+
+func pctLabel(val: Json) string {
+    n := val.kind() == "number" ? val.asNum() : 1
+    p := round(n * 1000) / 10
+    return "" + p + "%"
+}
+
+func formatTraceDuration(msVal: number) string {
+    if !finite(msVal) { return "" }
+    if msVal >= 1000 { return formatFixed2(msVal / 1000) + " s" }
+    return "" + round(msVal) + " ms"
+}
+
+func renderWorkerDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    obs := parseJsonStr(outputs.text("__observability__"))
+
+    var wItems: Json[] = [Json { key: "Name", value: fields.text("name"), copyable: true }]
+    if fields.text("compatibilityDate") != "" { wItems.push(Json { key: "Compatibility Date", value: fields.text("compatibilityDate") }) }
+    if fields.text("createdOn") != "" { wItems.push(Json { key: "Created", value: fields.text("createdOn") }) }
+    if fields.text("modifiedOn") != "" { wItems.push(Json { key: "Modified", value: fields.text("modifiedOn") }) }
+    if fields.text("routes") != "" { wItems.push(Json { key: "Routes", value: fields.text("routes") }) }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Worker Details", children: [Json { kind: "key-value-list", items: wItems }] }
+    ]
+
+    var hasTracesTab = false
+    var tracesTab = Json {}
+    if obs.kind() == "object" {
+        logsOn := obs.flag("logsEnabled")
+        tracesOn := obs.flag("tracesEnabled")
+        var obsItems: Json[] = [Json { key: "Workers Logs", value: logsOn ? "On" : "Off" }]
+        if logsOn {
+            obsItems.push(Json { key: "Invocation logs", value: obs.flag("invocationLogs") ? "On" : "Off" })
+            sampVal := obs.get("logsSamplingRate").kind() == "number" ? obs.get("logsSamplingRate") : obs.get("headSamplingRate")
+            obsItems.push(Json { key: "Logs sampling", value: pctLabel(sampVal) })
+        }
+        obsItems.push(Json { key: "Workers Traces", value: tracesOn ? "On" : "Off" })
+        if tracesOn {
+            obsItems.push(Json { key: "Trace sampling", value: pctLabel(obs.get("tracesSamplingRate")) })
+        }
+        var obsChildren: Json[] = [Json { kind: "key-value-list", items: obsItems }]
+        if !logsOn {
+            obsChildren.push(Json {
+                kind: "text",
+                content: "Workers Logs is off, so the Logs tab and log charts stay empty. Turn on Observability in the Settings tab.",
+                variant: "muted"
+            })
+        }
+        sections.push(Json { kind: "section", title: "Observability", children: obsChildren })
+
+        tracesJson := parseJsonStr(outputs.text("__traces__"))
+        tracesErr := outputs.text("__tracesError__")
+        tracesList := tracesJson.kind() == "array" ? tracesJson.list() : []
+        var bodyChildren: Json[] = []
+        if !tracesOn {
+            bodyChildren = [Json {
+                kind: "text",
+                content: "Workers Traces is off for this Worker. Turn on Traces under Observability in the Settings tab to record the handler, fetch calls and binding calls for each sampled request.",
+                variant: "muted"
+            }]
+        } else if tracesErr != "" {
+            bodyChildren = [Json { kind: "text", content: "Couldn't load traces: " + tracesErr, variant: "muted" }]
+        } else if tracesList.length == 0 {
+            bodyChildren = [Json { kind: "text", content: "No traces in the last 24 hours.", variant: "muted" }]
+        } else {
+            var rows: Json[] = []
+            for t in tracesList {
+                var svcs: string[] = []
+                for sv in t.rows("service") { svcs.push(sv.asText()) }
+                var errs: string[] = []
+                for er in t.rows("errors") { errs.push(er.asText()) }
+                startVal := t.get("traceStartMs")
+                started := startVal.kind() == "number" && finite(startVal.asNum()) ? isoFromMillis(startVal.asNum()) : ""
+                rootSpan := t.text("rootSpanName") != "" ? t.text("rootSpanName") : t.text("rootTransactionName")
+                rows.push(Json {
+                    cells: Json {
+                        started,
+                        root: rootSpan,
+                        spans: strVal(t.get("spans")),
+                        duration: formatTraceDuration(numVal(t.get("traceDurationMs"), 0)),
+                        services: join(svcs, ", "),
+                        errors: join(errs, "; "),
+                        traceId: t.text("traceId")
+                    }
+                })
+            }
+            bodyChildren = [Json {
+                kind: "table",
+                columns: [
+                    Json { key: "started", label: "Started" },
+                    Json { key: "root", label: "Root span", width: "wide" },
+                    Json { key: "spans", label: "Spans", width: "narrow" },
+                    Json { key: "duration", label: "Duration", width: "narrow" },
+                    Json { key: "services", label: "Services" },
+                    Json { key: "errors", label: "Errors" },
+                    Json { key: "traceId", label: "Trace ID", mono: true }
+                ],
+                rows
+            }]
+        }
+        hasTracesTab = true
+        tracesTab = Json {
+            id: "worker-traces",
+            label: "Traces",
+            sections: [Json {
+                kind: "section",
+                title: "Recent Traces" + (tracesList.length > 0 ? " (" + tracesList.length + ")" : ""),
+                children: bodyChildren
+            }]
+        }
+    }
+
+    var out = Json {
+        title: resource.text("displayName"),
+        subtitle: "Worker Script",
+        status: Json { kind: "status-dot", status: "healthy", label: "Deployed" },
+        sections,
+        logs: Json { defaultTailLines: 200 },
+        settingsEditor: Json {
+            tabLabel: "Settings",
+            description: "Configure this Worker's runtime settings, subdomain, and triggers."
+        },
+        headerActions: [refreshAction()]
+    }
+    if hasTracesTab { out = out.set("customTabs", jsonValue([tracesTab])) }
+    return out
+}
+
+func renderWorkersAiModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    desc := fields.text("description")
+    var items: Json[] = [
+        Json { key: "Model", value: name, copyable: true },
+        Json { key: "Task", value: fields.text("task") != "" ? fields.text("task") : "Text Generation" }
+    ]
+    if desc != "" { items.push(Json { key: "Description", value: desc }) }
+    return Json {
+        title: name,
+        subtitle: "Workers AI Model",
+        status: Json { kind: "status-dot", status: "healthy", label: "Available" },
+        sections: [Json { kind: "section", title: "Model Details", children: [Json { kind: "key-value-list", items }] }],
+        chatPanel: Json {
+            tabLabel: "Playground",
+            subtitle: "Chat with " + name,
+            greeting: "Hi! This is the Workers AI model playground. Send a prompt to see how it responds. The full conversation history is sent on each turn.",
+            inputPlaceholder: "Send a message…"
+        },
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderWorkerRouteDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    hasScript := fields.text("script") != ""
+    var items: Json[] = [Json { key: "Pattern", value: fields.text("pattern"), copyable: true }]
+    if hasScript { items.push(Json { key: "Worker Script", value: fields.text("script") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Worker Route",
+        status: Json { kind: "status-dot", status: hasScript ? "healthy" : "info", label: hasScript ? "Routed" : "No Script" },
+        sections: [Json { kind: "section", title: "Route Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderDurableObjectNamespaceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    sqlite := isTruthy(fields.get("useSqlite"))
+    instParsed := parseJsonStr(outputs.text("__instances__"))
+    instances := instParsed.kind() == "array" ? instParsed.list() : []
+    truncated := outputs.text("__instancesTruncated__") == "true"
+
+    var rows: Json[] = []
+    for inst in instances {
+        rows.push(Json {
+            cells: Json {
+                id: inst.text("id"),
+                stored: inst.flag("hasStoredData") ? "Yes" : "No"
+            }
+        })
+    }
+
+    var instChildren: Json[] = []
+    if rows.length > 0 {
+        instChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "id", label: "Object ID", mono: true, width: "wide" },
+                Json { key: "stored", label: "Stored Data", width: "narrow" }
+            ],
+            rows
+        })
+        if truncated {
+            instChildren.push(Json { kind: "text", content: "Showing the first " + instances.length + " instances; this namespace has more.", variant: "muted" })
+        }
+        instChildren.push(Json {
+            kind: "text",
+            content: "Durable Object storage can't be read or edited from outside a Worker, so instances are read-only here. Use the dashboard's Data Studio (SQLite-backed objects) to inspect storage.",
+            variant: "muted"
+        })
+    } else {
+        instChildren.push(Json { kind: "text", content: "No live instances found in this namespace.", variant: "muted" })
+    }
+
+    var nsItems: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Namespace ID", value: resource.text("externalId"), copyable: true }
+    ]
+    if fields.text("class") != "" { nsItems.push(Json { key: "Class", value: fields.text("class") }) }
+    if fields.text("script") != "" { nsItems.push(Json { key: "Worker Script", value: fields.text("script") }) }
+    nsItems.push(Json { key: "Storage Backend", value: sqlite ? "SQLite" : "Key-value" })
+
+    instTitle := "Instances" + (instances.length > 0 ? " (" + instances.length + (truncated ? "+" : "") + ")" : "")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Durable Object Namespace",
+        status: Json { kind: "status-dot", status: "healthy", label: "Deployed" },
+        sections: [
+            Json { kind: "section", title: "Namespace Details", children: [Json { kind: "key-value-list", items: nsItems }] },
+            Json { kind: "section", title: instTitle, children: instChildren }
+        ],
+        metricsCapability: cloudflareMetricsCap(),
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderAiGatewayDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    gwId := resource.text("externalId") != "" ? resource.text("externalId") : fields.text("id")
+    cfAccountId := outputs.text("__cfAccountId__")
+    fallbackModels := [
+        "@cf/meta/llama-3.1-8b-instruct",
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "@cf/google/gemma-3-12b-it",
+        "@cf/qwen/qwen2.5-coder-32b-instruct"
+    ]
+    modelsParsed := parseJsonStr(outputs.text("__models__"))
+    var models: string[] = []
+    if modelsParsed.kind() == "array" {
+        for m in modelsParsed.list() { models.push(m.asText()) }
+    }
+    var defaultModel = fallbackModels[0]
+    if models.length > 0 {
+        defaultModel = models[0]
+        for m in models {
+            if contains(toLower(m), "llama") { defaultModel = m; break }
+        }
+        for m in models {
+            if contains(m, "llama-3.1-8b-instruct") { defaultModel = m; break }
+        }
+    }
+
+    acct := cfAccountId != "" ? cfAccountId : "{account-id}"
+    compatUrl := "https://gateway.ai.cloudflare.com/v1/" + acct + "/" + gwId + "/compat"
+    codeExample := "import OpenAI from \"openai\";\n\nconst client = new OpenAI({\n  apiKey: process.env.OPENAI_API_KEY,\n  baseURL: \"" + compatUrl + "\",\n});\n\nconst response = await client.chat.completions.create({\n  model: \"openai/gpt-5\",\n  messages: [{ role: \"user\", content: \"Hello, world!\" }],\n});"
+
+    var epChildren: Json[] = [
+        Json { kind: "text", content: "Send requests to this endpoint with any HTTP client. For OpenAI SDKs, use the `/compat` base URL; the SDK appends the path.", variant: "muted" },
+        Json { kind: "text", content: compatUrl, variant: "mono", copyable: true }
+    ]
+    if cfAccountId == "" {
+        epChildren.push(Json { kind: "text", content: "Account id couldn't be loaded, so `{account-id}` is a placeholder above. Your token needs zone/account read access.", variant: "muted" })
+    }
+
+    authenticated := fields.get("authentication").kind() == "boolean" && fields.flag("authentication")
+    var chatPanel = Json {
+        tabLabel: "Playground",
+        subtitle: "Workers AI, routed through this gateway",
+        greeting: "Chat with a Workers AI model through this gateway. Requests use your Cloudflare token (no provider keys) and appear in the gateway's logs and analytics. Pick a model above.",
+        inputPlaceholder: "Send a message…",
+        models: models.length > 0 ? models : fallbackModels,
+        defaultModel,
+        modelLabel: "Workers AI model"
+    }
+    if authenticated {
+        chatPanel = chatPanel.set("disabledReason", jsonValue("This gateway requires a gateway token the playground doesn't hold. Turn off authentication (Edit AI Gateway) to chat here, or call it from your code with a cf-aig-authorization header."))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "AI Gateway",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items: labeledFieldItems(fields, resourceTypes, resource.text("resourceTypeId")) }] },
+            Json { kind: "section", title: "Gateway endpoint", children: epChildren },
+            Json { kind: "section", title: "Code example", children: [Json { kind: "text", content: codeExample, variant: "mono", copyable: true }] }
+        ],
+        metricsCapability: cloudflareMetricsCap(),
+        chatPanel,
+        headerActions: [refreshAction()]
+    }
+}
+
+func instanceStatusLabel(st: string) string {
+    if st == "queued" { return "Queued" }
+    if st == "running" { return "Running" }
+    if st == "paused" { return "Paused" }
+    if st == "errored" { return "Errored" }
+    if st == "terminated" { return "Terminated" }
+    if st == "complete" { return "Complete" }
+    if st == "waitingForPause" { return "Pausing" }
+    if st == "waiting" { return "Waiting" }
+    if st == "rollingBack" { return "Rolling back" }
+    return st
+}
+
+func instanceActionNode(instanceId: string, actionName: string) Json {
+    label := actionName == "pause" ? "Pause" : (actionName == "resume" ? "Resume" : (actionName == "terminate" ? "Terminate" : "Restart"))
+    var actObj = Json {
+        "type": "plugin-action",
+        actionId: "instance-" + actionName + ":" + instanceId,
+        successMessage: label + " requested for instance \"" + instanceId + "\"."
+    }
+    if actionName == "terminate" {
+        actObj = actObj.set("confirmMessage", jsonValue("Terminate instance \"" + instanceId + "\"? It stops at its current step and cannot be resumed."))
+    } else if actionName == "restart" {
+        actObj = actObj.set("confirmMessage", jsonValue("Restart instance \"" + instanceId + "\" from the beginning with its original params?"))
+    }
+    var node = Json { kind: "action", label, action: actObj }
+    if actionName == "terminate" { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func renderWorkflowDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    errored := numVal(fields.get("errored"), 0)
+    active := numVal(fields.get("running"), 0) + numVal(fields.get("queued"), 0) + numVal(fields.get("waiting"), 0)
+    stKind := errored > 0 ? "degraded" : (active > 0 ? "healthy" : "info")
+    stLabel := errored > 0 ? "" + errored + " errored" : (active > 0 ? "Running" : "Idle")
+
+    rawInst := outputs.text("__instances__")
+    loaded := rawInst != ""
+    parsedInst := parseJsonStr(rawInst)
+    instances := parsedInst.kind() == "array" ? parsedInst.list() : []
+    truncated := outputs.text("__instancesTruncated__") == "true"
+
+    var rows: Json[] = []
+    for inst in instances {
+        instId := inst.text("id")
+        st := inst.text("status")
+        acts := actionsForWorkflowStatus(st)
+        var cells = Json {
+            id: instId,
+            status: instanceStatusLabel(st),
+            trigger: inst.text("triggerSource"),
+            started: inst.text("startedOn") != "" ? inst.text("startedOn") : inst.text("createdOn"),
+            ended: inst.text("endedOn")
+        }
+        for a in ["pause", "resume", "terminate", "restart"] {
+            if includes(acts, a) {
+                cells = cells.set(a, instanceActionNode(instId, a))
+            } else {
+                cells = cells.set(a, jsonValue(""))
+            }
+        }
+        rows.push(Json { cells })
+    }
+
+    var instChildren: Json[] = []
+    if rows.length > 0 {
+        instChildren = [Json {
+            kind: "table",
+            columns: [
+                Json { key: "id", label: "Instance ID", mono: true, width: "wide" },
+                Json { key: "status", label: "Status", width: "narrow" },
+                Json { key: "trigger", label: "Trigger", width: "narrow" },
+                Json { key: "started", label: "Started" },
+                Json { key: "ended", label: "Ended" },
+                Json { key: "pause", label: "", width: "narrow" },
+                Json { key: "resume", label: "", width: "narrow" },
+                Json { key: "terminate", label: "", width: "narrow" },
+                Json { key: "restart", label: "", width: "narrow" }
+            ],
+            rows,
+            emphasizeFirstColumn: true
+        }]
+    } else {
+        instChildren = [Json {
+            kind: "text",
+            content: loaded ?
+                "No instances yet. Trigger one from the header, from a Worker binding, or on a cron schedule." :
+                "Couldn't load this workflow's instances.",
+            variant: "muted"
+        }]
+    }
+
+    instTitle := "Recent Instances" + (rows.length > 0 ? " (" + rows.length + (truncated ? "+" : "") + ")" : "")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Workflow",
+        status: Json { kind: "status-dot", status: stKind, label: stLabel },
+        sections: [
+            Json { kind: "section", title: "Workflow Details", children: [Json { kind: "key-value-list", items: labeledFieldItems(fields, resourceTypes, resource.text("resourceTypeId")) }] },
+            Json { kind: "section", title: instTitle, children: instChildren }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Trigger Instance",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "trigger-instance",
+                    confirmMessage: "Start a new instance of \"" + resource.text("displayName") + "\" with no params?",
+                    successMessage: "Instance queued."
+                }
+            },
+            refreshAction()
+        ]
+    }
+}
+
+// ── Storage Renderers ───────────────────────────────────────────────────────
+
+func renderR2BucketDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    sc := fields.text("storageClass")
+    jur := fields.text("jurisdiction")
+    var items: Json[] = [Json { key: "Name", value: fields.text("name"), copyable: true }]
+    if fields.text("location") != "" { items.push(Json { key: "Location Hint", value: fields.text("location") }) }
+    if sc != "" { items.push(Json { key: "Default Storage Class", value: sc == "InfrequentAccess" ? "Infrequent Access" : sc }) }
+    if jur != "" && jur != "default" { items.push(Json { key: "Jurisdiction", value: toUpper(jur) }) }
+    if fields.text("createdOn") != "" { items.push(Json { key: "Created", value: fields.text("createdOn") }) }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Bucket Details", children: [Json { kind: "key-value-list", items }] }
+    ]
+    r2dev := parseJsonStr(outputs.text("__r2dev__"))
+    if r2dev.kind() == "object" {
+        enabled := r2dev.flag("enabled")
+        dom := r2dev.text("domain")
+        var pubItems: Json[] = [Json { key: "Public Access", value: enabled ? "Enabled" : "Disabled" }]
+        if enabled && dom != "" { pubItems.push(Json { key: "URL", value: "https://" + dom, copyable: true }) }
+        var toggleNode = Json {
+            kind: "action",
+            label: "Enable r2.dev Access",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "r2dev-enable",
+                confirmMessage: "Make every object in \"" + resource.text("displayName") + "\" publicly readable at its r2.dev URL?",
+                successMessage: "Public r2.dev access enabled."
+            }
+        }
+        if enabled {
+            toggleNode = Json {
+                kind: "action",
+                label: "Disable r2.dev Access",
+                variant: "danger",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "r2dev-disable",
+                    confirmMessage: "Disable public r2.dev access to \"" + resource.text("displayName") + "\"? Links to the r2.dev URL stop working.",
+                    successMessage: "Public r2.dev access disabled."
+                }
+            }
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Public Development URL",
+            children: [
+                Json { kind: "key-value-list", items: pubItems },
+                Json { kind: "text", content: "The r2.dev URL serves every object publicly. It is rate limited and meant for development; use a custom domain for production.", variant: "muted" },
+                toggleNode
+            ]
+        })
+    }
+    bucketName := resource.text("externalId") != "" ? resource.text("externalId") : fields.text("name")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "R2 Object Storage",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections,
+        storageBrowser: Json { bucketName },
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderKVNamespaceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Workers KV Namespace",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [Json {
+            kind: "section",
+            title: "Namespace Details",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Title", value: fields.text("title"), copyable: true },
+                    Json { key: "Namespace ID", value: resource.text("externalId"), copyable: true }
+                ]
+            }]
+        }],
+        headerActions: [refreshAction()],
+        kvBrowser: Json { defaultPageSize: 100 }
+    }
+}
+
+func renderD1DatabaseDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    parsedTbls := parseJsonStr(outputs.text("__tables__"))
+    tables := parsedTbls.kind() == "array" ? parsedTbls.list() : []
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Database ID", value: resource.text("externalId"), copyable: true }
+    ]
+    if fields.text("version") != "" { items.push(Json { key: "Version", value: fields.text("version") }) }
+    if fields.get("numTables").present() { items.push(Json { key: "Tables", value: strVal(fields.get("numTables")) }) }
+    if fields.text("fileSize") != "" { items.push(Json { key: "File Size", value: fields.text("fileSize") }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "D1 SQLite Database",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [Json { kind: "section", title: "Database Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()],
+        sqlEditor: Json {
+            connectionStringOutputKey: "databaseId",
+            defaultQuery: "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;",
+            tables
+        }
+    }
+}
+
+func renderQueueDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    paused := isTruthy(fields.get("deliveryPaused"))
+    parsedCons := parseJsonStr(outputs.text("__consumers__"))
+    consumers := parsedCons.kind() == "array" ? parsedCons.list() : []
+
+    var qItems: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Queue ID", value: resource.text("externalId"), copyable: true }
+    ]
+    if fields.get("producersTotal").present() { qItems.push(Json { key: "Producers", value: strVal(fields.get("producersTotal")) }) }
+    if fields.get("consumersTotal").present() { qItems.push(Json { key: "Consumers", value: strVal(fields.get("consumersTotal")) }) }
+    if fields.text("createdOn") != "" { qItems.push(Json { key: "Created", value: fields.text("createdOn") }) }
+    if fields.text("modifiedOn") != "" { qItems.push(Json { key: "Modified", value: fields.text("modifiedOn") }) }
+
+    var cChildren: Json[] = []
+    if consumers.length == 0 {
+        cChildren = [Json {
+            kind: "text",
+            content: "Bind this queue to a Worker (or set up a pull consumer) to start processing messages. New consumers show up here on next refresh.",
+            variant: "muted"
+        }]
+    } else {
+        var rows: Json[] = []
+        for c in consumers {
+            cName := c.text("scriptName") != "" ? c.text("scriptName") : (c.text("consumerId") != "" ? c.text("consumerId") : "(pull)")
+            rows.push(Json {
+                cells: Json {
+                    name: cName,
+                    "type": c.text("type"),
+                    batch: c.get("batchSize").kind() == "number" ? strVal(c.get("batchSize")) : "—",
+                    retries: c.get("maxRetries").kind() == "number" ? strVal(c.get("maxRetries")) : "—",
+                    retryDelay: c.get("retryDelay").kind() == "number" ? strVal(c.get("retryDelay")) + " s" : "—",
+                    dlq: c.text("deadLetterQueue") != "" ? c.text("deadLetterQueue") : "—"
+                }
+            })
+        }
+        cChildren = [Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Consumer", width: "wide" },
+                Json { key: "type", label: "Type", width: "narrow" },
+                Json { key: "batch", label: "Batch", width: "narrow" },
+                Json { key: "retries", label: "Retries", width: "narrow" },
+                Json { key: "retryDelay", label: "Retry Delay", width: "narrow" },
+                Json { key: "dlq", label: "Dead Letter Queue", width: "wide" }
+            ],
+            rows
+        }]
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cloudflare Queue",
+        status: Json { kind: "status-dot", status: paused ? "degraded" : "healthy", label: paused ? "Delivery paused" : "Active" },
+        sections: [
+            Json { kind: "section", title: "Queue Details", children: [Json { kind: "key-value-list", items: qItems }] },
+            Json {
+                kind: "section",
+                title: "Settings",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Delivery Delay", value: "" + numVal(fields.get("deliveryDelay"), 0) + " s" },
+                        Json { key: "Retention Period", value: "" + numVal(fields.get("messageRetentionPeriod"), 0) + " s" },
+                        Json { key: "Delivery Paused", value: paused ? "Yes" : "No" }
+                    ]
+                }]
+            }
+        ],
+        customTabs: [Json {
+            id: "consumers",
+            label: "Consumers" + (consumers.length > 0 ? " (" + consumers.length + ")" : ""),
+            sections: [Json { kind: "section", title: consumers.length > 0 ? "Consumers" : "No consumers configured", children: cChildren }]
+        }],
+        publishPanel: Json {
+            tabLabel: "Publish",
+            subtitle: "Push a test message to " + resource.text("displayName"),
+            bodyFormat: "json",
+            defaultBody: "{\n  \"hello\": \"world\"\n}",
+            helpText: "Pushed via the Cloudflare Queues HTTP API. Workers bound as consumers will receive the message on their next batch.",
+            submitLabel: "Push message",
+            extraFields: [
+                Json {
+                    key: "format",
+                    label: "Body format",
+                    kind: "select",
+                    defaultValue: "json",
+                    options: [
+                        Json { value: "json", label: "JSON" },
+                        Json { value: "text", label: "Plain text" }
+                    ],
+                    helpText: "Sent as the `content_type` field on the push call."
+                },
+                Json {
+                    key: "delaySeconds",
+                    label: "Delay (seconds)",
+                    kind: "number",
+                    placeholder: "0",
+                    optional: true,
+                    helpText: "Optional delay before the message becomes available to consumers."
+                }
+            ]
+        },
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderHyperdriveDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Config ID", value: resource.text("externalId"), copyable: true }
+    ]
+    if fields.text("originHost") != "" { items.push(Json { key: "Origin Host", value: fields.text("originHost") }) }
+    if fields.get("originPort").present() { items.push(Json { key: "Origin Port", value: strVal(fields.get("originPort")) }) }
+    if fields.text("originScheme") != "" { items.push(Json { key: "Scheme", value: fields.text("originScheme") }) }
+    if fields.text("database") != "" { items.push(Json { key: "Database", value: fields.text("database") }) }
+    if fields.text("user") != "" { items.push(Json { key: "User", value: fields.text("user") }) }
+    if fields.get("cachingDisabled").present() { items.push(Json { key: "Caching", value: isTruthy(fields.get("cachingDisabled")) ? "Disabled" : "Enabled" }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Hyperdrive Connection Cache",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [Json { kind: "section", title: "Configuration", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+// ── Security & Rules Renderers ──────────────────────────────────────────────
+
+func renderTunnelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Tunnel ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Status", value: status }
+    ]
+    if fields.text("tunnelType") != "" { items.push(Json { key: "Type", value: fields.text("tunnelType") }) }
+    if fields.get("remoteConfig").present() { items.push(Json { key: "Remote Config", value: isTruthy(fields.get("remoteConfig")) ? "Yes" : "No" }) }
+    if fields.get("connectionsCount").present() { items.push(Json { key: "Active Connections", value: strVal(fields.get("connectionsCount")) }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cloudflare Tunnel",
+        status: Json { kind: "status-dot", status: tunnelStatus(status), label: status != "" ? status : "Unknown" },
+        sections: [Json { kind: "section", title: "Tunnel Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderFirewallRuleDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    enabled := isTruthy(fields.get("enabled"))
+    act := fields.text("action")
+    var items: Json[] = [
+        Json { key: "Action", value: act },
+        Json { key: "Expression", value: fields.text("expression"), copyable: true },
+        Json { key: "Enabled", value: enabled ? "Yes" : "No" }
+    ]
+    if fields.get("priority").present() { items.push(Json { key: "Priority", value: strVal(fields.get("priority")) }) }
+    if fields.text("description") != "" { items.push(Json { key: "Description", value: fields.text("description") }) }
+    return Json {
+        title: fields.text("description") != "" ? fields.text("description") : resource.text("displayName"),
+        subtitle: "WAF Custom Rule",
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "info", label: enabled ? "Active" : "Disabled" },
+        sections: [Json {
+            kind: "section",
+            title: "Rule Details",
+            children: [
+                Json { kind: "badge", label: act, color: act == "block" ? "red" : (act == "challenge" ? "yellow" : "blue") },
+                Json { kind: "key-value-list", items }
+            ]
+        }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderAccessApplicationDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Domain", value: fields.text("domain"), copyable: true }
+    ]
+    if fields.text("type") != "" { items.push(Json { key: "Type", value: fields.text("type") }) }
+    if fields.text("sessionDuration") != "" { items.push(Json { key: "Session Duration", value: fields.text("sessionDuration") }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    if fields.text("updatedAt") != "" { items.push(Json { key: "Updated", value: fields.text("updatedAt") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Zero Trust Access Application",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [Json { kind: "section", title: "Application Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderEmailRoutingRuleDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    enabled := isTruthy(fields.get("enabled"))
+    var items: Json[] = [Json { key: "Enabled", value: enabled ? "Yes" : "No" }]
+    if fields.text("matchers") != "" { items.push(Json { key: "Matchers", value: fields.text("matchers") }) }
+    if fields.text("actions") != "" { items.push(Json { key: "Actions", value: fields.text("actions") }) }
+    if fields.get("priority").present() { items.push(Json { key: "Priority", value: strVal(fields.get("priority")) }) }
+    return Json {
+        title: fields.text("name") != "" ? fields.text("name") : resource.text("displayName"),
+        subtitle: "Email Routing Rule",
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "info", label: enabled ? "Enabled" : "Disabled" },
+        sections: [Json { kind: "section", title: "Rule Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderWaitingRoomDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    suspended := isTruthy(fields.get("suspended"))
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Host", value: fields.text("host"), copyable: true }
+    ]
+    if fields.text("path") != "" { items.push(Json { key: "Path", value: fields.text("path") }) }
+    if fields.get("totalActiveUsers").present() { items.push(Json { key: "Max Active Users", value: strVal(fields.get("totalActiveUsers")) }) }
+    if fields.get("newUsersPerMinute").present() { items.push(Json { key: "New Users/Minute", value: strVal(fields.get("newUsersPerMinute")) }) }
+    if fields.text("queueingMethod") != "" { items.push(Json { key: "Queueing Method", value: fields.text("queueingMethod") }) }
+    if fields.get("sessionDuration").present() { items.push(Json { key: "Session Duration", value: strVal(fields.get("sessionDuration")) + " min" }) }
+    items.push(Json { key: "Suspended", value: suspended ? "Yes" : "No" })
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Waiting Room",
+        status: Json { kind: "status-dot", status: suspended ? "error" : "healthy", label: suspended ? "Suspended" : "Active" },
+        sections: [Json { kind: "section", title: "Configuration", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderAccessPolicyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    dec := fields.text("decision")
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name") },
+        Json { key: "Decision", value: dec }
+    ]
+    if fields.get("precedence").present() { items.push(Json { key: "Precedence", value: strVal(fields.get("precedence")) }) }
+    if fields.text("includeRules") != "" { items.push(Json { key: "Include", value: fields.text("includeRules") }) }
+    if fields.text("excludeRules") != "" { items.push(Json { key: "Exclude", value: fields.text("excludeRules") }) }
+    if fields.text("requireRules") != "" { items.push(Json { key: "Require", value: fields.text("requireRules") }) }
+    color := dec == "allow" ? "green" : (dec == "deny" ? "red" : (dec == "bypass" ? "yellow" : "gray"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Access Policy",
+        status: Json { kind: "status-dot", status: dec == "allow" ? "healthy" : (dec == "deny" ? "error" : "info"), label: dec },
+        sections: [Json {
+            kind: "section",
+            title: "Policy Details",
+            children: [
+                Json { kind: "badge", label: dec, color },
+                Json { kind: "key-value-list", items }
+            ]
+        }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderSpectrumApplicationDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    proto := fields.text("protocol")
+    var items: Json[] = []
+    if fields.text("dns") != "" { items.push(Json { key: "DNS Name", value: fields.text("dns"), copyable: true }) }
+    items.push(Json { key: "Protocol", value: proto })
+    if fields.text("originDirect") != "" { items.push(Json { key: "Origin Direct", value: fields.text("originDirect") }) }
+    if fields.text("originDns") != "" { items.push(Json { key: "Origin DNS", value: fields.text("originDns") }) }
+    if fields.text("originPort") != "" { items.push(Json { key: "Origin Port", value: fields.text("originPort") }) }
+    if fields.text("tls") != "" { items.push(Json { key: "TLS", value: fields.text("tls") }) }
+    if fields.text("proxyProtocol") != "" { items.push(Json { key: "Proxy Protocol", value: fields.text("proxyProtocol") }) }
+    if fields.get("ipFirewall").present() { items.push(Json { key: "IP Firewall", value: isTruthy(fields.get("ipFirewall")) ? "Enabled" : "Disabled" }) }
+    if fields.text("createdOn") != "" { items.push(Json { key: "Created", value: fields.text("createdOn") }) }
+    if fields.text("modifiedOn") != "" { items.push(Json { key: "Modified", value: fields.text("modifiedOn") }) }
+    return Json {
+        title: fields.text("dns") != "" ? fields.text("dns") : resource.text("displayName"),
+        subtitle: joinSubtitle(["Spectrum", proto]),
+        status: Json { kind: "status-dot", status: "healthy", label: proto },
+        sections: [Json {
+            kind: "section",
+            title: "Application Details",
+            children: [
+                Json { kind: "badge", label: proto, color: "blue" },
+                Json { kind: "key-value-list", items }
+            ]
+        }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderLogpushJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    enabled := isTruthy(fields.get("enabled"))
+    lastErr := fields.text("lastError")
+    var items: Json[] = []
+    if fields.text("name") != "" { items.push(Json { key: "Name", value: fields.text("name") }) }
+    items.push(Json { key: "Dataset", value: fields.text("dataset") })
+    items.push(Json { key: "Enabled", value: enabled ? "Yes" : "No" })
+    if fields.text("destinationType") != "" { items.push(Json { key: "Destination", value: fields.text("destinationType") }) }
+    if fields.text("frequency") != "" { items.push(Json { key: "Frequency", value: fields.text("frequency") }) }
+    if fields.text("logpullOptions") != "" { items.push(Json { key: "Logpull Options", value: fields.text("logpullOptions") }) }
+    if fields.text("lastComplete") != "" { items.push(Json { key: "Last Complete", value: fields.text("lastComplete") }) }
+    var sections: Json[] = [Json {
+        kind: "section",
+        title: "Job Details",
+        children: [
+            Json { kind: "badge", label: fields.text("dataset"), color: "blue" },
+            Json { kind: "key-value-list", items }
+        ]
+    }]
+    if lastErr != "" {
+        sections.push(Json { kind: "section", title: "Last Error", children: [Json { kind: "text", content: lastErr, variant: "mono" }] })
+    }
+    title := fields.text("name") != "" ? fields.text("name") : (fields.text("dataset") != "" ? fields.text("dataset") : resource.text("displayName"))
+    return Json {
+        title,
+        subtitle: "Logpush Job",
+        status: Json {
+            kind: "status-dot",
+            status: !enabled ? "info" : (lastErr != "" ? "error" : "healthy"),
+            label: !enabled ? "Disabled" : (lastErr != "" ? "Error" : "Active")
+        },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderTurnstileWidgetDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    siteKey := resource.text("externalId")
+    embedSnippet := "<script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script>\n\n<form method=\"POST\" action=\"/submit\">\n  <div class=\"cf-turnstile\" data-sitekey=\"" + siteKey + "\"></div>\n  <button type=\"submit\">Submit</button>\n</form>"
+    verifySnippet := "// Verify the token from the form's \"cf-turnstile-response\" field.\nconst token = formData.get(\"cf-turnstile-response\");\nconst res = await fetch(\n  \"https://challenges.cloudflare.com/turnstile/v0/siteverify\",\n  {\n    method: \"POST\",\n    headers: { \"Content-Type\": \"application/x-www-form-urlencoded\" },\n    body: new URLSearchParams({\n      secret: process.env.TURNSTILE_SECRET_KEY,\n      response: token,\n      // remoteip: clientIp, // optional\n    }),\n  },\n);\nconst data = await res.json();\nif (!data.success) throw new Error(\"Turnstile verification failed\");"
+
+    var items: Json[] = [Json { key: "Site Key", value: siteKey, copyable: true }]
+    for it in labeledFieldItems(fields, resourceTypes, resource.text("resourceTypeId")) { items.push(it) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turnstile Widget",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items }] },
+            Json {
+                kind: "section",
+                title: "Add the widget to your site",
+                children: [
+                    Json { kind: "text", content: "Paste this into the page with the form you want to protect. The widget adds a `cf-turnstile-response` token to the form on success.", variant: "muted" },
+                    Json { kind: "text", content: embedSnippet, variant: "mono", copyable: true }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Verify tokens on your server",
+                children: [
+                    Json { kind: "text", content: "Validate the token server-side before trusting the submission, using this widget's Secret Key (exported as `TURNSTILE_SECRET_KEY`). Never put the secret in client-side code.", variant: "muted" },
+                    Json { kind: "text", content: verifySnippet, variant: "mono", copyable: true }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func sanitizeBindingName(raw: string) string {
+    up := toUpper(raw)
+    var out = ""
+    var i = 0
+    for i < len(up) {
+        ch := substring(up, i, i + 1)
+        out = out + (contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) ? ch : "_")
+        i = i + 1
+    }
+    return out
+}
+
+func renderSecretsStoreSecretDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    name := fields.text("name")
+    storeId := fields.text("storeId")
+    status := fields.text("status")
+    quota := parseJsonStr(outputs.text("__quota__"))
+    binding := sanitizeBindingName(name)
+    bindingSnippet := "[[secrets_store_secrets]]\nbinding = \"" + binding + "\"\nstore_id = \"" + storeId + "\"\nsecret_name = \"" + name + "\"\n\n# In the Worker: const value = await env." + binding + ".get();"
+
+    var items: Json[] = [
+        Json { key: "Name", value: name, copyable: true },
+        Json { key: "Store", value: fields.text("storeName") },
+        Json { key: "Store ID", value: storeId, copyable: true },
+        Json { key: "Scopes", value: fields.text("scopes") != "" ? fields.text("scopes") : "None" }
+    ]
+    if fields.text("comment") != "" { items.push(Json { key: "Comment", value: fields.text("comment") }) }
+    if fields.text("created") != "" { items.push(Json { key: "Created", value: fields.text("created") }) }
+    if fields.text("modified") != "" { items.push(Json { key: "Modified", value: fields.text("modified") }) }
+    if quota.kind() == "object" {
+        items.push(Json { key: "Account Secrets Used", value: strVal(quota.get("usage")) + " of " + strVal(quota.get("quota")) })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Secrets Store Secret", fields.text("storeName")]),
+        status: Json {
+            kind: "status-dot",
+            status: status == "active" ? "healthy" : (status == "pending" ? "provisioning" : "info"),
+            label: status != "" ? status : "unknown"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json { kind: "text", content: "Cloudflare never returns a stored secret's value. Use Edit to rotate it; leave Value blank to keep the current one.", variant: "muted" }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Bind it to a Worker",
+                children: [Json { kind: "text", content: bindingSnippet, variant: "mono", copyable: true }]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderRateLimitRuleDetail(resource: Json) Json {
+    f := resource.get("fields")
+    enabled := isTruthy(f.get("enabled"))
+    var items: Json[] = [
+        Json { key: "Description", value: f.text("description") },
+        Json { key: "Expression", value: f.text("expression"), copyable: true },
+        Json { key: "Rate", value: strVal(f.get("requestsPerPeriod")) + " req / " + strVal(f.get("period")) + "s" }
+    ]
+    if f.text("characteristics") != "" { items.push(Json { key: "Characteristics", value: f.text("characteristics") }) }
+    items.push(Json { key: "Action", value: f.text("action") != "" ? f.text("action") : "block" })
+    items.push(Json { key: "Enabled", value: enabled ? "Yes" : "No" })
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Rate Limiting Rule",
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "info", label: enabled ? "Active" : "Disabled" },
+        sections: [Json { kind: "section", title: "Rule Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderRedirectRuleDetail(resource: Json) Json {
+    f := resource.get("fields")
+    enabled := isTruthy(f.get("enabled"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Redirect Rule",
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "info", label: enabled ? "Active" : "Disabled" },
+        sections: [Json {
+            kind: "section",
+            title: "Rule Details",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Description", value: f.text("description") },
+                    Json { key: "When (expression)", value: f.text("expression"), copyable: true },
+                    Json { key: "Target URL", value: f.text("target"), copyable: true },
+                    Json { key: "Status Code", value: strVal(f.get("statusCode")) },
+                    Json { key: "Preserve Query", value: isTruthy(f.get("preserveQuery")) ? "Yes" : "No" },
+                    Json { key: "Enabled", value: enabled ? "Yes" : "No" }
+                ]
+            }]
+        }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderCacheRuleDetail(resource: Json) Json {
+    f := resource.get("fields")
+    enabled := isTruthy(f.get("enabled"))
+    var items: Json[] = [
+        Json { key: "Description", value: f.text("description") },
+        Json { key: "When (expression)", value: f.text("expression"), copyable: true },
+        Json { key: "Cache", value: isTruthy(f.get("cache")) ? "Eligible for cache" : "Bypass cache" }
+    ]
+    if f.get("edgeTtl").present() { items.push(Json { key: "Edge TTL", value: strVal(f.get("edgeTtl")) + "s" }) }
+    items.push(Json { key: "Enabled", value: enabled ? "Yes" : "No" })
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cache Rule",
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "info", label: enabled ? "Active" : "Disabled" },
+        sections: [Json { kind: "section", title: "Rule Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderIpAccessRuleDetail(resource: Json) Json {
+    f := resource.get("fields")
+    mode := f.text("mode")
+    var items: Json[] = [
+        Json { key: "Mode", value: mode },
+        Json { key: "Target", value: f.text("target") },
+        Json { key: "Value", value: f.text("value"), copyable: true }
+    ]
+    if f.text("notes") != "" { items.push(Json { key: "Notes", value: f.text("notes") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "IP Access Rule",
+        status: Json {
+            kind: "status-dot",
+            status: mode == "whitelist" ? "healthy" : (mode == "block" ? "error" : "info"),
+            label: mode != "" ? mode : "Unknown"
+        },
+        sections: [Json { kind: "section", title: "Rule Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+// ── Basin & Analytics Engine Renderers ──────────────────────────────────────
+
+func filterFieldsObj(fields: Json, omitKeys: string[], dropBlank: bool) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        if includes(omitKeys, k) { continue }
+        v := fields.get(k)
+        if dropBlank && v.kind() == "string" && v.asText() == "" { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+func snippetSection(title: string, intro: string, code: string) Json {
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json { kind: "text", content: intro, variant: "muted" },
+            Json { kind: "text", content: code, variant: "mono", copyable: true }
+        ]
+    }
+}
+
+func renderDataPlatformDetail(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    parsedTbls := parseJsonStr(outputs.text("__tables__"))
+    tables := parsedTbls.kind() == "array" ? parsedTbls.list() : []
+
+    if rtId == "basin-pipeline" {
+        sql := fields.text("sql")
+        failure := fields.text("failureReason")
+        var sections: Json[] = [Json {
+            kind: "section",
+            title: "Pipeline Details",
+            children: [Json { kind: "key-value-list", items: labeledFieldItems(filterFieldsObj(fields, ["sql", "failureReason"], false), resourceTypes, rtId) }]
+        }]
+        if failure != "" {
+            sections.push(Json { kind: "section", title: "Failure", children: [Json { kind: "text", content: failure }] })
+        }
+        if sql != "" {
+            sections.push(Json {
+                kind: "section",
+                title: "SQL",
+                children: [
+                    Json { kind: "text", content: sql, variant: "mono", copyable: true },
+                    Json { kind: "text", content: "Cloudflare doesn't allow editing a pipeline's SQL. To change it, create a new pipeline with the new SQL and delete this one.", variant: "muted" }
+                ]
+            })
+        }
+        st := pipelineStatus(fields.text("status"))
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Basin Pipeline",
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections,
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "basin-stream" {
+        endpoint := fields.text("endpoint")
+        streamId := resource.text("externalId")
+        httpOn := isTruthy(fields.get("httpEnabled"))
+        authOn := isTruthy(fields.get("httpAuthentication"))
+        wbOn := isTruthy(fields.get("workerBinding"))
+        var sections: Json[] = [Json {
+            kind: "section",
+            title: "Stream Details",
+            children: [Json { kind: "key-value-list", items: labeledFieldItems(fields, resourceTypes, rtId) }]
+        }]
+        if httpOn && endpoint != "" {
+            authLine := authOn ? "  -H \"Authorization: Bearer $PIPELINES_SEND_TOKEN\" \\\n" : ""
+            sections.push(snippetSection(
+                "Send Events over HTTP",
+                authOn ?
+                    "The endpoint requires a Cloudflare API token with the Pipelines Send permission." :
+                    "The endpoint accepts unauthenticated requests. Turn on token auth with Edit.",
+                "curl -X POST " + endpoint + " \\\n  -H \"Content-Type: application/json\" \\\n" + authLine + "  -d '[{\"event\": \"test\"}]'"
+            ))
+        }
+        if wbOn {
+            sections.push(snippetSection(
+                "Send Events from a Worker",
+                "Add the binding to your Wrangler config, then call send() with an array of records.",
+                "[[pipelines]]\nbinding = \"STREAM\"\nstream = \"" + streamId + "\"\n\n// in your Worker\nawait env.STREAM.send([{ event: \"test\" }]);"
+            ))
+        }
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Basin Stream",
+            status: Json { kind: "status-dot", status: httpOn || wbOn ? "healthy" : "info", label: httpOn || wbOn ? "Accepting events" : "Ingest disabled" },
+            sections,
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "basin-sink" {
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Basin Sink",
+            status: Json { kind: "status-dot", status: "info", label: fields.text("type") },
+            sections: [
+                Json { kind: "section", title: "Sink Details", children: [Json { kind: "key-value-list", items: labeledFieldItems(filterFieldsObj(fields, [], true), resourceTypes, rtId) }] },
+                Json {
+                    kind: "section",
+                    children: [Json { kind: "text", content: "Cloudflare doesn't allow editing a sink. To change it, create a new sink and a pipeline that writes to it, then delete this one.", variant: "muted" }]
+                }
+            ],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "basin-catalog" {
+        active := fields.text("status") == "active"
+        firstTbl := tables.length > 0 && tables[0].text("name") != "" ? tables[0].text("name") : "namespace.table_name"
+        uri := fields.text("catalogUri")
+        wh := fields.text("warehouseName")
+        var sections: Json[] = [Json {
+            kind: "section",
+            title: "Catalog Details",
+            children: [Json { kind: "key-value-list", items: labeledFieldItems(filterFieldsObj(fields, ["maintenanceToken"], false), resourceTypes, rtId) }]
+        }]
+        if tables.length > 0 {
+            var rows: Json[] = []
+            for t in tables { rows.push(Json { cells: Json { name: t.text("name") } }) }
+            sections.push(Json {
+                kind: "section",
+                title: "Tables (" + tables.length + ")",
+                children: [Json { kind: "table", columns: [Json { key: "name", label: "Table", mono: true }], rows }]
+            })
+        }
+        if uri != "" {
+            sections.push(snippetSection(
+                "Connect an Iceberg Engine",
+                "PyIceberg example. Spark, DuckDB, Trino, Snowflake and StarRocks take the same URI and warehouse; the token needs Workers R2 Data Catalog and R2 Storage access.",
+                "from pyiceberg.catalog.rest import RestCatalog\n\ncatalog = RestCatalog(\n    name=\"basin\",\n    warehouse=\"" + wh + "\",\n    uri=\"" + uri + "\",\n    token=CLOUDFLARE_API_TOKEN,\n)"
+            ))
+        }
+        var out = Json {
+            title: resource.text("displayName"),
+            subtitle: "Basin Catalog",
+            status: Json { kind: "status-dot", status: active ? "healthy" : "info", label: active ? "Active" : (fields.text("status") != "" ? fields.text("status") : "Inactive") },
+            sections,
+            headerActions: [refreshAction()]
+        }
+        if active {
+            out = out.set("sqlEditor", Json {
+                connectionStringOutputKey: "warehouseName",
+                defaultQuery: "SELECT * FROM " + firstTbl + " LIMIT 10",
+                tables
+            })
+        }
+        return out
+    }
+
+    if rtId == "basin-table" {
+        qualified := outputs.text("tableName") != "" ? outputs.text("tableName") : resource.text("displayName")
+        editorTables := tables.length > 0 ? tables : [Json { name: qualified, columns: [] }]
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Basin Table",
+            status: Json { kind: "status-dot", status: "healthy", label: "Iceberg" },
+            sections: [Json { kind: "section", title: "Table Details", children: [Json { kind: "key-value-list", items: labeledFieldItems(fields, resourceTypes, rtId) }] }],
+            headerActions: [refreshAction()],
+            sqlEditor: Json {
+                connectionStringOutputKey: "tableName",
+                defaultQuery: "SELECT * FROM " + qualified + " LIMIT 10",
+                tables: editorTables
+            }
+        }
+    }
+
+    // analytics-engine-dataset
+    name := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("displayName")
+    ident := testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", name) ? name : "\"" + name + "\""
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Analytics Engine Dataset",
+        status: Json { kind: "status-dot", status: "healthy", label: "Receiving data" },
+        sections: [
+            Json { kind: "section", title: "Dataset Details", children: [Json { kind: "key-value-list", items: [Json { key: "Dataset", value: name, copyable: true }] }] },
+            snippetSection(
+                "Write Data Points from a Worker",
+                "Bind the dataset in your Wrangler config, then call writeDataPoint(). Up to 20 blobs, 20 doubles and one index per point; data is kept for three months.",
+                "[[analytics_engine_datasets]]\nbinding = \"ANALYTICS\"\ndataset = \"" + name + "\"\n\n// in your Worker\nenv.ANALYTICS.writeDataPoint({\n  indexes: [\"customer-id\"],\n  blobs: [\"/path\", \"GET\"],\n  doubles: [1, 42.5],\n});"
+            ),
+            Json {
+                kind: "section",
+                title: "Query Tips",
+                children: [Json { kind: "text", content: "Rows are sampled under load. Weight counts and sums by _sample_interval, e.g. SUM(_sample_interval) for an event count. Supports SELECT, SHOW TABLES and SHOW TIMEZONES.", variant: "muted" }]
+            }
+        ],
+        headerActions: [refreshAction()],
+        sqlEditor: Json {
+            connectionStringOutputKey: "datasetName",
+            defaultQuery: "SELECT toStartOfInterval(timestamp, INTERVAL '1' HOUR) AS hour, SUM(_sample_interval) AS events\nFROM " + ident + "\nWHERE timestamp > NOW() - INTERVAL '1' DAY\nGROUP BY hour\nORDER BY hour",
+            tables
+        }
+    }
+}
+
+func renderGenericDetail(resource: Json, resourceTypes: Json[]) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: labeledFieldItems(resource.get("fields"), resourceTypes, resource.text("resourceTypeId")) }]
+        }],
+        headerActions: [refreshAction()]
+    }
+}
+
+// ── Top-Level Detail & Sidebar Dispatch ─────────────────────────────────────
+
+func renderDetailInner(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    if isDataPlatformType(rtId) { return renderDataPlatformDetail(resource, resourceTypes) }
+    if rtId == "zone" { return renderZoneDetail(resource) }
+    if rtId == "dns-record" { return renderDnsRecordDetail(resource, Json {}) }
+    if rtId == "worker" { return renderWorkerDetail(resource) }
+    if rtId == "r2-bucket" { return renderR2BucketDetail(resource) }
+    if rtId == "kv-namespace" { return renderKVNamespaceDetail(resource) }
+    if rtId == "d1-database" { return renderD1DatabaseDetail(resource) }
+    if rtId == "queue" { return renderQueueDetail(resource) }
+    if rtId == "tunnel" { return renderTunnelDetail(resource) }
+    if rtId == "ssl-certificate" { return renderSSLCertificateDetail(resource) }
+    if rtId == "page-rule" { return renderPageRuleDetail(resource) }
+    if rtId == "firewall-rule" { return renderFirewallRuleDetail(resource) }
+    if rtId == "access-application" { return renderAccessApplicationDetail(resource) }
+    if rtId == "load-balancer" { return renderLoadBalancerDetail(resource) }
+    if rtId == "worker-route" { return renderWorkerRouteDetail(resource) }
+    if rtId == "custom-hostname" { return renderCustomHostnameDetail(resource) }
+    if rtId == "hyperdrive" { return renderHyperdriveDetail(resource) }
+    if rtId == "email-routing-rule" { return renderEmailRoutingRuleDetail(resource) }
+    if rtId == "waiting-room" { return renderWaitingRoomDetail(resource) }
+    if rtId == "access-policy" { return renderAccessPolicyDetail(resource) }
+    if rtId == "spectrum-application" { return renderSpectrumApplicationDetail(resource) }
+    if rtId == "logpush-job" { return renderLogpushJobDetail(resource) }
+    if rtId == "workers-ai-model" { return renderWorkersAiModelDetail(resource) }
+    if rtId == "rate-limit-rule" { return renderRateLimitRuleDetail(resource) }
+    if rtId == "redirect-rule" { return renderRedirectRuleDetail(resource) }
+    if rtId == "cache-rule" { return renderCacheRuleDetail(resource) }
+    if rtId == "ip-access-rule" { return renderIpAccessRuleDetail(resource) }
+    if rtId == "durable-object-namespace" { return renderDurableObjectNamespaceDetail(resource) }
+    if rtId == "turnstile-widget" { return renderTurnstileWidgetDetail(resource, resourceTypes) }
+    if rtId == "ai-gateway" { return renderAiGatewayDetail(resource, resourceTypes) }
+    if rtId == "workflow" { return renderWorkflowDetail(resource, resourceTypes) }
+    if rtId == "secrets-store-secret" { return renderSecretsStoreSecretDetail(resource) }
+    return renderGenericDetail(resource, resourceTypes)
+}
+
+export func renderCloudflareDetail(resource: Json, resourceTypes: Json[]) Json {
+    return withDetailMetricsCapability(
+        renderDetailInner(resource, resourceTypes),
+        resourceTypes,
+        resource.text("resourceTypeId"),
+        24 * 3600000
+    )
+}
+
+export func renderCloudflareSidebarItem(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    id := resource.text("id")
+    disp := resource.text("displayName")
+
+    if rtId == "basin-pipeline" {
+        st := pipelineStatus(fields.text("status"))
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") } }
+    }
+    if rtId == "basin-catalog" {
+        active := fields.text("status") == "active"
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: active ? "healthy" : "info", label: active ? "Active" : "Inactive" } }
+    }
+    if rtId == "dns-record" { return renderDnsRecordSidebar(resource) }
+    if rtId == "zone" {
+        st := fields.text("status")
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: dnsZoneStatus(st), label: st } }
+    }
+    if rtId == "tunnel" {
+        st := fields.text("status")
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: tunnelStatus(st), label: st } }
+    }
+    if rtId == "ssl-certificate" {
+        st := fields.text("status")
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: sslStatus(st), label: st } }
+    }
+    if rtId == "load-balancer" {
+        enabled := isTruthy(fields.get("enabled"))
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: enabled ? "healthy" : "error", label: enabled ? "Enabled" : "Disabled" } }
+    }
+    if rtId == "firewall-rule" {
+        enabled := isTruthy(fields.get("enabled"))
+        return Json { id, label: fields.text("description") != "" ? fields.text("description") : disp, status: Json { kind: "status-dot", status: enabled ? "healthy" : "info", label: enabled ? "Active" : "Disabled" } }
+    }
+    if rtId == "custom-hostname" {
+        st := fields.text("status")
+        return Json {
+            id,
+            label: fields.text("hostname") != "" ? fields.text("hostname") : disp,
+            status: Json { kind: "status-dot", status: st == "active" ? "healthy" : (st == "pending" ? "provisioning" : "info"), label: st }
+        }
+    }
+    if rtId == "waiting-room" {
+        susp := isTruthy(fields.get("suspended"))
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: susp ? "error" : "healthy", label: susp ? "Suspended" : "Active" } }
+    }
+    if rtId == "access-policy" {
+        dec := fields.text("decision")
+        return Json { id, label: disp, status: Json { kind: "status-dot", status: dec == "allow" ? "healthy" : (dec == "deny" ? "error" : "info"), label: dec } }
+    }
+    if rtId == "logpush-job" {
+        enabled := isTruthy(fields.get("enabled"))
+        lastErr := fields.text("lastError")
+        return Json {
+            id,
+            label: fields.text("dataset") != "" ? fields.text("dataset") : disp,
+            status: Json { kind: "status-dot", status: !enabled ? "info" : (lastErr != "" ? "error" : "healthy"), label: !enabled ? "Disabled" : (lastErr != "" ? "Error" : "Active") }
+        }
+    }
+    if rtId == "workflow" {
+        errored := numVal(fields.get("errored"), 0)
+        active := numVal(fields.get("running"), 0) + numVal(fields.get("queued"), 0) + numVal(fields.get("waiting"), 0)
+        return Json {
+            id,
+            label: disp,
+            status: Json {
+                kind: "status-dot",
+                status: errored > 0 ? "degraded" : (active > 0 ? "healthy" : "info"),
+                label: errored > 0 ? "" + errored + " errored" : (active > 0 ? "" + active + " active" : "Idle")
+            }
+        }
+    }
+    if rtId == "spectrum-application" {
+        return Json {
+            id,
+            label: fields.text("dns") != "" ? fields.text("dns") : disp,
+            status: Json { kind: "status-dot", status: "healthy", label: fields.text("protocol") }
+        }
+    }
+    return Json { id, label: disp, status: Json { kind: "status-dot", status: "info" } }
+}

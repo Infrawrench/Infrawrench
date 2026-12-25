@@ -1,0 +1,140 @@
+import { get as envGet } from "std/env"
+import { Bytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { sealBytes, sha256 } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { indexOf, len, replace, startsWith, substring, toLower, trim } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { map } from "std/collections"
+import { testPattern } from "std/regex"
+import { ApiServices } from "./types"
+import { currentUnixSec } from "./auth"
+
+// What a panel watches, as a query for Neon Realtime whose result moves when
+// the panel's data does. Its rows reach the browser, so it selects ids,
+// statuses and versions only, always within the organization ($1).
+
+export struct LiveSignal {
+    sql: string
+    params: string[]
+}
+
+export func liveSignal(topic: string, orgId: string, accountId: string, resourceId: string, workflowId: string) LiveSignal {
+    if topic == "jit-requests" {
+        return LiveSignal { params: [orgId], sql: "SELECT id, status, grant_expires_at, extended_minutes FROM jit_access_requests WHERE organization_id = $1 AND status IN ('pending', 'granting', 'active', 'revoking')" }
+    }
+    if topic == "access-requests" {
+        return LiveSignal { params: [orgId], sql: "SELECT id, status FROM access_requests WHERE organization_id = $1 AND (status = 'pending' OR (status = 'approved' AND revoked_at IS NULL))" }
+    }
+    if topic == "workflow-approvals" && workflowId != "" {
+        return LiveSignal { params: [orgId, workflowId], sql: "SELECT id, status FROM workflow_approvals WHERE organization_id = $1 AND workflow_id = $2 AND status = 'pending'" }
+    }
+    if topic == "workflow-approvals" {
+        return LiveSignal { params: [orgId], sql: "SELECT id, status FROM workflow_approvals WHERE organization_id = $1 AND status = 'pending'" }
+    }
+    if topic == "change-freezes" {
+        return LiveSignal { params: [orgId], sql: "SELECT id, starts_at, ends_at, updated_at FROM change_freezes WHERE organization_id = $1 AND active" }
+    }
+    if topic == "account-resources" {
+        return LiveSignal { params: [orgId, accountId], sql: "SELECT count(*) AS n, max(sync_version) AS v FROM resources WHERE organization_id = $1 AND account_id = $2 AND deleted_at IS NULL" }
+    }
+    if topic == "resource" {
+        return LiveSignal { params: [orgId, resourceId], sql: "SELECT sync_version, deleted_at FROM resources WHERE organization_id = $1 AND id = $2" }
+    }
+    // The poller rewrites a running row every second, in a column this leaves out.
+    return LiveSignal { params: [orgId], sql: "SELECT id, status FROM ci_runs WHERE organization_id = $1 ORDER BY created_at DESC LIMIT 50" }
+}
+
+func urlSafe(base64: string) string { return replace(replace(replace(base64, "+", "-"), "/", "_"), "=", "") }
+
+// The secret is the prefix and a 32-byte key.
+func realtimeKey(secret: string) Bytes {
+    if !startsWith(secret, "nrt_live_1") { return noBytes() }
+    body := substring(secret, 10, len(secret))
+    if !testPattern("^[A-Za-z0-9_-]{43}$", "", body) { return noBytes() }
+    key := fromBase64(replace(replace(body, "-", "+"), "_", "/") + "=")
+    return key.size() == 32 ? key : noBytes()
+}
+
+func databaseOf(url: string) string {
+    at := indexOf(url, "://")
+    if at < 0 { return "" }
+    rest := substring(url, at + 3, len(url))
+    slash := indexOf(rest, "/")
+    if slash < 0 { return "" }
+    path := substring(rest, slash + 1, len(rest))
+    query := indexOf(path, "?")
+    return decodeUrlComponent(query < 0 ? path : substring(path, 0, query))
+}
+
+func bound(signal: LiveSignal) Json[] {
+    return map(signal.params, (value: string) => Json { type_oid: 0, value: utf8(value).base64() })
+}
+
+// What Neon checks when a query is renewed: the same text for the same query.
+export func signalFingerprint(signal: LiveSignal) string {
+    return sha256("neon-live-query-fingerprint-v1\0" + Json { sql: signal.sql, parameters: bound(signal) }.encode())
+}
+
+// The compact JWE that lets its holder subscribe to this one query for a minute.
+export func sealSignal(signal: LiveSignal, secret: string, database: string, now: number) Json {
+    key := realtimeKey(secret)
+    if !key.present() || database == "" { return Json {} }
+    fingerprint := signalFingerprint(signal)
+    claims := Json {
+        v: 2, aud: "realtime-proxy", database, error_details: "safe",
+        issuer: Json { sdk: "javascript", release_line: "0.2", query_source: "raw_sql" },
+        query_fingerprint: fingerprint, sql: signal.sql, parameters: bound(signal), iat: now, exp: now + 60
+    }
+    header := urlSafe(utf8("{\"alg\":\"dir\",\"enc\":\"A256GCM\",\"v\":2}").base64())
+    // Sealed as nonce, tag, then text.
+    sealed := sealBytes(utf8(claims.encode()), key, header)
+    if !sealed.present() { return Json {} }
+    part := (from_: number, to: number) => urlSafe(sealed.slice(from_, to).base64())
+    return Json { capability: header + ".." + part(0, 12) + "." + part(28, sealed.size()) + "." + part(12, 28), queryFingerprint: fingerprint, expiresAt: (now + 60) * 1000 }
+}
+
+export func realtimeOn() bool {
+    return toLower(trim(envGet("LIVE_UPDATES"))) != "poll" && trim(envGet("NEON_REALTIME_URL")) != "" && trim(envGet("NEON_REALTIME_SECRET")) != ""
+}
+
+export func liveTicketReply(services: ApiServices, signal: LiveSignal) HttpReply {
+    given := trim(envGet("NEON_REALTIME_DB"))
+    query := sealSignal(signal, trim(envGet("NEON_REALTIME_SECRET")), given != "" ? given : databaseOf(trim(envGet("DATABASE_URL"))), currentUnixSec(services))
+    // A sealed query is a credential, so nothing on the way may keep a copy.
+    return httpJson(200, query.text("capability") != "" ? Json { driver: "neon", url: trim(envGet("NEON_REALTIME_URL")), query } : Json { driver: "poll" }, Json { "cache-control": "no-store" })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openBytes } from "std/crypto"
+    import { bytesOf, concatBytes } from "std/bytes"
+    import { readJson } from "std/json"
+    import { split } from "std/str"
+
+    [test]
+    func a_sealed_query_is_what_neons_own_library_makes() {
+        secret := "nrt_live_1BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+        signal := liveSignal("ci-runs", "org_1", "", "", "")
+        sealed := sealSignal(signal, secret, "core", 1798224851)
+        // Both values come from @neon/realtime 0.2.1.
+        assertEq(sealed.text("queryFingerprint"), "419b2c58de80741b889c7b8c868385cd143ea77365d368d5b7d1600333a4e85d")
+        parts := split(sealed.text("capability"), ".")
+        assertEq(parts[0], "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidiI6Mn0")
+        assertEq(parts.length, 5)
+        plain := (text: string) => {
+            var padded = replace(replace(text, "-", "+"), "_", "/")
+            for len(padded) % 4 != 0 { padded = padded + "=" }
+            return fromBase64(padded)
+        }
+        claims := readJson(openBytes(concatBytes([plain(parts[2]), plain(parts[4]), plain(parts[3])]), realtimeKey(secret), parts[0]).text())
+        assertEq(claims.text("sql"), signal.sql)
+        assertEq(claims.rows("parameters")[0].text("value"), "b3JnXzE=")
+        assertEq(claims.num("exp") * 1000, sealed.num("expiresAt"))
+        assertEq(sealSignal(signal, "guess", "core", 1).text("capability"), "")
+        assertEq(sealSignal(signal, secret, "", 1).text("capability"), "")
+        assertEq(databaseOf("postgres://u:p@h:5432/core?sslmode=require"), "core")
+        assertEq(databaseOf(":memory:"), "")
+    }
+}

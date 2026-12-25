@@ -1,0 +1,1595 @@
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { fromBase64, utf8 } from "std/bytes"
+import { finite, trunc, parseNumber } from "std/math"
+import { trim, toLower, toUpper, split, join, startsWith, endsWith, substring, len, contains } from "std/str"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import { externalIdOf, requireListPage } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    coreGet,
+    corePost,
+    corePut,
+    coreDelete,
+    mcGet,
+    mcPost,
+    mcPut,
+    mcDelete,
+    bunnyPaged,
+    mcApps,
+    idSegment,
+    listStorage,
+    writeStorage,
+    chartPoints
+} from "./api"
+import { billingCostRows, chargesBreakdown, creditBalances } from "./cost"
+import {
+    makeInstance,
+    pullZoneInstance,
+    hostnameInstance,
+    edgeRuleInstance,
+    storageZoneInstance,
+    dnsZoneInstance,
+    dnsRecordInstance,
+    libraryInstance,
+    scriptInstance,
+    appInstance,
+    splitChild,
+    splitList,
+    systemHostname
+} from "./mappers"
+import { defaultMetricsWindowMs, renderBunnyDetail, renderBunnySidebar } from "./render"
+import { dnsRecordTypes, edgeActions, matchTypes, triggerTypes, enumIndex } from "./types"
+
+func cacheTtlMs() number { return 30000 }
+
+func parseBoolVal(raw: string) bool {
+    return raw == "true" || raw == "on" || raw == "1" || raw == "yes"
+}
+
+func parseIntField(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return Json { ok: true, present: false, value: 0 } }
+    raw := fields.text(key)
+    if trim(raw) == "" { return Json { ok: true, present: false, value: 0 } }
+    n := parseNumber(raw)
+    if !finite(n) {
+        return Json { ok: false, error: "\"" + raw + "\" is not a number." }
+    }
+    return Json { ok: true, present: true, value: trunc(n) }
+}
+
+func parseIntOrZero(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return Json { ok: true, present: false, value: 0 } }
+    raw := fields.text(key)
+    if trim(raw) == "" { return Json { ok: true, present: true, value: 0 } }
+    n := parseNumber(raw)
+    if !finite(n) {
+        return Json { ok: false, error: "\"" + raw + "\" is not a number." }
+    }
+    return Json { ok: true, present: true, value: trunc(n) }
+}
+
+func parsePicked(raw: string) string[] {
+    t := trim(raw)
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitList(t)
+}
+
+func childOf(id: string) Json {
+    parts := splitChild(id)
+    parent := parts.text("parent")
+    key := parts.text("key")
+    if parent == "" || key == "" {
+        return Json { ok: false, error: "bunny.net plugin: \"" + id + "\" does not name a child resource." }
+    }
+    return Json { ok: true, parent, key }
+}
+
+func ymd(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func makeSeries(label: string, unit: string, chart: Json, scale: number) Json {
+    rawPts := chartPoints(chart)
+    var pts: Json[] = []
+    for p in rawPts {
+        pts.push(Json { timestamp: p.num("timestamp"), value: p.num("value") * scale })
+    }
+    return Json { label, unit, points: pts }
+}
+
+func humanizeCamel(s: string) string {
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if i > 0 {
+            prev := substring(s, i - 1, i)
+            if contains("abcdefghijklmnopqrstuvwxyz", prev) && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) {
+                out = out + " "
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func setFlag(body: Json, bodyKey: string, fields: Json, fieldKey: string) Json {
+    if !fields.get(fieldKey).exists() { return body }
+    return body.set(bodyKey, jsonValue(parseBoolVal(fields.text(fieldKey))))
+}
+
+export func pullZoneUpdateBody(fields: Json) Json {
+    var body = Json {}
+    if fields.get("originUrl").exists() {
+        body = body.set("OriginUrl", jsonValue(trim(fields.text("originUrl"))))
+    }
+    bw := parseIntOrZero(fields, "monthlyBandwidthLimit")
+    if !bw.flag("ok") { return bw }
+    if bw.flag("present") { body = body.set("MonthlyBandwidthLimit", bw.get("value")) }
+
+    cm := parseIntOrZero(fields, "cacheMaxAgeOverride")
+    if !cm.flag("ok") { return cm }
+    if cm.flag("present") { body = body.set("CacheControlMaxAgeOverride", cm.get("value")) }
+
+    bm := parseIntOrZero(fields, "browserMaxAgeOverride")
+    if !bm.flag("ok") { return bm }
+    if bm.flag("present") { body = body.set("CacheControlPublicMaxAgeOverride", bm.get("value")) }
+
+    body = setFlag(body, "IgnoreQueryStrings", fields, "ignoreQueryStrings")
+    body = setFlag(body, "EnableSmartCache", fields, "smartCache")
+    body = setFlag(body, "EnableOriginShield", fields, "originShield")
+    body = setFlag(body, "EnableLogging", fields, "logging")
+    body = setFlag(body, "OptimizerEnabled", fields, "optimizer")
+    body = setFlag(body, "VerifyOriginSSL", fields, "verifyOriginSsl")
+
+    if fields.get("originHostHeader").exists() {
+        oh := trim(fields.text("originHostHeader"))
+        body = body.set("OriginHostHeader", jsonValue(oh))
+        body = body.set("AddHostHeader", jsonValue(oh != ""))
+    }
+    body = setFlag(body, "ZoneSecurityEnabled", fields, "tokenAuthentication")
+    if fields.get("blockedCountries").exists() {
+        var upper: string[] = []
+        for x in splitList(fields.text("blockedCountries")) { upper.push(toUpper(x)) }
+        body = body.set("BlockedCountries", jsonValue(upper))
+    }
+    if fields.get("allowedReferrers").exists() {
+        body = body.set("AllowedReferrers", jsonValue(splitList(fields.text("allowedReferrers"))))
+    }
+    if fields.get("blockedIps").exists() {
+        body = body.set("BlockedIps", jsonValue(splitList(fields.text("blockedIps"))))
+    }
+    body = setFlag(body, "EnableGeoZoneUS", fields, "geoUS")
+    body = setFlag(body, "EnableGeoZoneEU", fields, "geoEU")
+    body = setFlag(body, "EnableGeoZoneASIA", fields, "geoASIA")
+    body = setFlag(body, "EnableGeoZoneSA", fields, "geoSA")
+    body = setFlag(body, "EnableGeoZoneAF", fields, "geoAF")
+    return Json { ok: true, body }
+}
+
+export func edgeRuleFromFields(fields: Json, current: Json) Json {
+    hasCurrent := current.kind() == "object"
+    var action = ""
+    if fields.get("action").exists() {
+        action = fields.text("action")
+    } else if hasCurrent && current.get("ActionType").kind() == "number" {
+        idx := trunc(current.num("ActionType"))
+        acts := edgeActions()
+        if idx >= 0 && idx < acts.length { action = acts[idx] }
+    }
+    if action == "" {
+        return Json { ok: false, error: "Pick an action." }
+    }
+    actIdxRes := enumIndex(edgeActions(), action, "action")
+    if !actIdxRes.flag("ok") { return actIdxRes }
+
+    var triggers: Json[] = hasCurrent ? current.rows("Triggers") : []
+    hasTrigType := fields.get("triggerType").exists()
+    hasPatterns := fields.get("triggerPatterns").exists()
+    hasTrigParam := fields.get("triggerParameter").exists()
+
+    if hasTrigType || hasPatterns || hasTrigParam {
+        var first = triggers.length > 0 ? triggers[0] : Json { "Type": 0, PatternMatches: [], PatternMatchingType: 0 }
+        if hasTrigType && fields.text("triggerType") != "" {
+            tIdxRes := enumIndex(triggerTypes(), fields.text("triggerType"), "trigger")
+            if !tIdxRes.flag("ok") { return tIdxRes }
+            first = first.set("Type", tIdxRes.get("index"))
+        }
+        if hasPatterns {
+            first = first.set("PatternMatches", jsonValue(parsePicked(fields.text("triggerPatterns"))))
+        }
+        if hasTrigParam {
+            first = first.set("Parameter1", jsonValue(fields.text("triggerParameter")))
+        }
+        if triggers.length == 0 {
+            triggers.push(first)
+        } else {
+            var nextTrigs: Json[] = [first]
+            var i = 1
+            for i < triggers.length {
+                nextTrigs.push(triggers[i])
+                i = i + 1
+            }
+            triggers = nextTrigs
+        }
+    }
+
+    if triggers.length == 0 || triggers[0].rows("PatternMatches").length == 0 {
+        return Json { ok: false, error: "Add at least one trigger pattern, for example * to match every request." }
+    }
+
+    var matchIdx = hasCurrent ? current.num("TriggerMatchingType") : 0
+    if fields.get("matchType").exists() && fields.text("matchType") != "" {
+        mIdxRes := enumIndex(matchTypes(), fields.text("matchType"), "match type")
+        if !mIdxRes.flag("ok") { return mIdxRes }
+        matchIdx = mIdxRes.num("index")
+    }
+
+    enabled := fields.get("enabled").exists()
+        ? (fields.text("enabled") == "" ? true : parseBoolVal(fields.text("enabled")))
+        : (hasCurrent && current.get("Enabled").kind() == "boolean" ? current.flag("Enabled") : true)
+
+    var extraActions: Json[] = hasCurrent ? current.rows("ExtraActions") : []
+    var rule = Json {
+        ActionType: actIdxRes.num("index"),
+        ActionParameter1: fields.get("actionParameter1").exists() ? fields.text("actionParameter1") : (hasCurrent ? current.text("ActionParameter1") : ""),
+        ActionParameter2: fields.get("actionParameter2").exists() ? fields.text("actionParameter2") : (hasCurrent ? current.text("ActionParameter2") : ""),
+        ActionParameter3: hasCurrent ? current.text("ActionParameter3") : "",
+        Triggers: triggers,
+        ExtraActions: extraActions,
+        TriggerMatchingType: matchIdx,
+        Description: fields.get("description").exists() ? fields.text("description") : (hasCurrent ? current.text("Description") : ""),
+        Enabled: enabled
+    }
+    if hasCurrent && current.text("Guid") != "" {
+        rule = rule.set("Guid", jsonValue(current.text("Guid")))
+    }
+    return Json { ok: true, rule }
+}
+
+export func recordBody(fields: Json) Json {
+    recType := fields.get("type").exists() && fields.text("type") != "" ? fields.text("type") : "A"
+    tIdxRes := enumIndex(dnsRecordTypes(), recType, "record type")
+    if !tIdxRes.flag("ok") { return tIdxRes }
+
+    ttlRes := parseIntField(fields, "ttl")
+    if !ttlRes.flag("ok") { return ttlRes }
+    prioRes := parseIntField(fields, "priority")
+    if !prioRes.flag("ok") { return prioRes }
+    weightRes := parseIntField(fields, "weight")
+    if !weightRes.flag("ok") { return weightRes }
+    portRes := parseIntField(fields, "port")
+    if !portRes.flag("ok") { return portRes }
+
+    var body = Json {
+        "Type": tIdxRes.num("index"),
+        Name: trim(fields.text("name")),
+        Value: trim(fields.text("content")),
+        Ttl: ttlRes.flag("present") ? ttlRes.num("value") : 300
+    }
+    if prioRes.flag("present") { body = body.set("Priority", prioRes.get("value")) }
+    if weightRes.flag("present") { body = body.set("Weight", weightRes.get("value")) }
+    if portRes.flag("present") { body = body.set("Port", portRes.get("value")) }
+    body = setFlag(body, "Disabled", fields, "disabled")
+    body = setFlag(body, "Accelerated", fields, "accelerated")
+    if fields.get("comment").exists() { body = body.set("Comment", jsonValue(fields.text("comment"))) }
+    return Json { ok: true, body }
+}
+
+func regionCode(r: Json) string {
+    if r.text("Code") != "" { return r.text("Code") }
+    if r.get("Id").kind() == "string" { return r.text("Id") }
+    return ""
+}
+
+export func createBunnyClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    ctx := Json {
+        apiKey,
+        caCert: credentials.text("caCert")
+    }
+    http := httpOf(services)
+
+    var pzCacheAt = 0
+    var pzCacheValid = false
+    var pzCacheItems: Json[] = []
+
+    var szCacheAt = 0
+    var szCacheValid = false
+    var szCacheItems: Json[] = []
+
+    invalidate := () => {
+        pzCacheValid = false
+        szCacheValid = false
+    }
+
+    pullZones := () => {
+        nowMs := now()
+        if pzCacheValid && nowMs - pzCacheAt < cacheTtlMs() {
+            return Json { ok: true, items: pzCacheItems }
+        }
+        res := coreGet(ctx, http, "/pullzone", Json {})
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), "bunny.net", "/pullzone", "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: checked.text("error"), incompleteList: true }
+        }
+        pzCacheAt = nowMs
+        pzCacheValid = true
+        pzCacheItems = checked.rows("items")
+        return Json { ok: true, items: pzCacheItems }
+    }
+
+    storageZones := () => {
+        nowMs := now()
+        if szCacheValid && nowMs - szCacheAt < cacheTtlMs() {
+            return Json { ok: true, items: szCacheItems }
+        }
+        res := coreGet(ctx, http, "/storagezone", Json {})
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), "bunny.net", "/storagezone", "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: checked.text("error"), incompleteList: true }
+        }
+        var active: Json[] = []
+        for z in checked.rows("items") {
+            if !z.flag("Deleted") { active.push(z) }
+        }
+        szCacheAt = nowMs
+        szCacheValid = true
+        szCacheItems = active
+        return Json { ok: true, items: active }
+    }
+
+    dnsZones := () => {
+        return bunnyPaged(ctx, http, "/dnszone", Json {})
+    }
+
+    pullZone := (id: string) => {
+        seg := idSegment(id)
+        if !seg.flag("ok") { return seg }
+        return coreGet(ctx, http, "/pullzone/" + seg.text("segment"), Json {})
+    }
+
+    storageRegionOptions := () => {
+        res := coreGet(ctx, http, "/storagezone/regions", Json {})
+        var out: Json[] = []
+        if !res.flag("ok") || res.get("body").kind() != "array" {
+            return out
+        }
+        for r in res.get("body").list() {
+            code := regionCode(r)
+            if code != "" {
+                out.push(Json { id: code, label: r.text("Name"), description: code })
+            }
+        }
+        return out
+    }
+
+    accountInstanceInternal := (accountId: string) => {
+        billRes := coreGet(ctx, http, "/billing", Json {})
+        pzRes := pullZones()
+        if !pzRes.flag("ok") && pzRes.flag("incompleteList") { return pzRes }
+        szRes := storageZones()
+        if !szRes.flag("ok") && szRes.flag("incompleteList") { return szRes }
+        dnsRes := dnsZones()
+        if !dnsRes.flag("ok") && dnsRes.flag("incompleteList") { return dnsRes }
+
+        var fields = Json {
+            pullZoneCount: pzRes.flag("ok") ? pzRes.rows("items").length : 0,
+            storageZoneCount: szRes.flag("ok") ? szRes.rows("items").length : 0,
+            dnsZoneCount: dnsRes.flag("ok") ? dnsRes.rows("items").length : 0
+        }
+        if billRes.flag("ok") && billRes.get("body").kind() == "object" {
+            b := billRes.get("body")
+            if b.get("Balance").kind() == "number" { fields = fields.set("balance", b.get("Balance")) }
+            if b.get("ThisMonthCharges").kind() == "number" { fields = fields.set("thisMonthCharges", b.get("ThisMonthCharges")) }
+            if b.get("CouponBalance").kind() == "number" { fields = fields.set("couponBalance", b.get("CouponBalance")) }
+            fields = fields.set("chargesBreakdown", jsonValue(chargesBreakdown(b, now()).encode()))
+        }
+        return Json { ok: true, item: makeInstance(accountId, "account", "account", "bunny.net account", fields, "", "") }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "account" {
+            accRes := accountInstanceInternal(accountId)
+            if !accRes.flag("ok") { return accRes }
+            return Json { ok: true, items: [accRes.get("item")] }
+        }
+        if typeId == "pull-zone" {
+            res := pullZones()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for z in res.rows("items") { out.push(pullZoneInstance(accountId, z)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "hostname" {
+            res := pullZones()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for z in res.rows("items") {
+                zid := "" + z.num("Id")
+                for h in z.rows("Hostnames") { out.push(hostnameInstance(accountId, zid, h)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "edge-rule" {
+            res := pullZones()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for z in res.rows("items") {
+                zid := "" + z.num("Id")
+                for r in z.rows("EdgeRules") {
+                    if !r.flag("ReadOnly") { out.push(edgeRuleInstance(accountId, zid, r)) }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "storage-zone" {
+            res := storageZones()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for z in res.rows("items") { out.push(storageZoneInstance(accountId, z)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dns-zone" {
+            res := dnsZones()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for z in res.rows("items") { out.push(dnsZoneInstance(accountId, z)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dns-record" {
+            res := dnsZones()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for z in res.rows("items") {
+                for r in z.rows("Records") { out.push(dnsRecordInstance(accountId, z, r)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "video-library" {
+            res := bunnyPaged(ctx, http, "/videolibrary", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for l in res.rows("items") { out.push(libraryInstance(accountId, l)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "edge-script" {
+            res := bunnyPaged(ctx, http, "/compute/script", Json { includeLinkedPullzones: true })
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") {
+                if !s.flag("Deleted") { out.push(scriptInstance(accountId, s)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "container-app" {
+            listRes := mcApps(ctx, http)
+            if !listRes.flag("ok") { return listRes }
+            var out: Json[] = []
+            for a in listRes.rows("items") {
+                seg := idSegment(a.text("id"))
+                if !seg.flag("ok") { return seg }
+                appRes := mcGet(ctx, http, "/apps/" + seg.text("segment"), Json {})
+                if !appRes.flag("ok") {
+                    if appRes.num("status") == 404 { continue }
+                    return appRes
+                }
+                out.push(appInstance(accountId, appRes.get("body")))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "pull-zone" {
+            res := pullZone(id)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: pullZoneInstance(accountId, res.get("body")) }
+        }
+        if typeId == "storage-zone" {
+            seg := idSegment(id)
+            if !seg.flag("ok") { return seg }
+            res := coreGet(ctx, http, "/storagezone/" + seg.text("segment"), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: storageZoneInstance(accountId, res.get("body")) }
+        }
+        if typeId == "dns-zone" {
+            seg := idSegment(id)
+            if !seg.flag("ok") { return seg }
+            res := coreGet(ctx, http, "/dnszone/" + seg.text("segment"), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: dnsZoneInstance(accountId, res.get("body")) }
+        }
+        if typeId == "dns-record" {
+            parts := splitChild(id)
+            seg := idSegment(parts.text("parent"))
+            if !seg.flag("ok") { return seg }
+            res := coreGet(ctx, http, "/dnszone/" + seg.text("segment"), Json {})
+            if !res.flag("ok") { return res }
+            zone := res.get("body")
+            key := parts.text("key")
+            for rec in zone.rows("Records") {
+                if "" + rec.num("Id") == key {
+                    return Json { ok: true, item: dnsRecordInstance(accountId, zone, rec) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "bunny.net: DNS record " + id + " not found" }
+        }
+        if typeId == "video-library" {
+            seg := idSegment(id)
+            if !seg.flag("ok") { return seg }
+            res := coreGet(ctx, http, "/videolibrary/" + seg.text("segment"), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: libraryInstance(accountId, res.get("body")) }
+        }
+        if typeId == "edge-script" {
+            seg := idSegment(id)
+            if !seg.flag("ok") { return seg }
+            res := coreGet(ctx, http, "/compute/script/" + seg.text("segment"), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: scriptInstance(accountId, res.get("body")) }
+        }
+        if typeId == "container-app" {
+            seg := idSegment(id)
+            if !seg.flag("ok") { return seg }
+            res := mcGet(ctx, http, "/apps/" + seg.text("segment"), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: appInstance(accountId, res.get("body")) }
+        }
+        if typeId == "hostname" || typeId == "edge-rule" {
+            parts := splitChild(id)
+            pzCacheValid = false
+            res := pullZone(parts.text("parent"))
+            if !res.flag("ok") { return res }
+            zone := res.get("body")
+            zid := "" + zone.num("Id")
+            if typeId == "hostname" {
+                for h in zone.rows("Hostnames") {
+                    inst := hostnameInstance(accountId, zid, h)
+                    if inst.text("externalId") == id { return Json { ok: true, item: inst } }
+                }
+            } else {
+                for r in zone.rows("EdgeRules") {
+                    inst := edgeRuleInstance(accountId, zid, r)
+                    if inst.text("externalId") == id { return Json { ok: true, item: inst } }
+                }
+            }
+            return Json { ok: false, status: 404, error: "bunny.net: " + typeId + " " + id + " not found" }
+        }
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("externalId") == id { return Json { ok: true, item } }
+        }
+        return Json { ok: false, status: 404, error: "bunny.net: " + typeId + " " + id + " not found" }
+    }
+
+    zoneByName := (name: string) => {
+        szRes := storageZones()
+        if !szRes.flag("ok") { return szRes }
+        for z in szRes.rows("items") {
+            if z.text("Name") == name && z.text("Password") != "" {
+                return Json { ok: true, zone: z }
+            }
+        }
+        return Json { ok: false, status: 404, error: "bunny.net: storage zone " + name + " not found or has no password" }
+    }
+
+    storageUrl := (z: Json, path: string) => {
+        host := z.text("StorageHostname") != "" ? z.text("StorageHostname") : "storage.bunnycdn.com"
+        var encodedParts: string[] = []
+        for s in split(path, "/") {
+            encodedParts.push(encodeUrlComponent(s))
+        }
+        return "https://" + host + "/" + encodeUrlComponent(z.text("Name")) + "/" + join(encodedParts, "/")
+    }
+
+    objectUrl := (z: Json, key: string) => {
+        var segs: string[] = []
+        for s in split(key, "/") {
+            if s != "" { segs.push(s) }
+        }
+        if segs.length == 0 {
+            return Json { ok: false, error: "bunny.net plugin: \"" + key + "\" does not name a storage object." }
+        }
+        for s in segs {
+            if s == "." || s == ".." {
+                return Json { ok: false, error: "bunny.net plugin: \"" + key + "\" does not name a storage object." }
+            }
+        }
+        return Json { ok: true, url: storageUrl(z, key) }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        firstArg := cmdArgs.kind() == "array" && cmdArgs.list().length > 0 ? cmdArgs.list()[0].asText() : "{}"
+        parsed := readJson(firstArg)
+        values := parsed.kind() == "object" ? parsed : Json {}
+        id := externalIdOf(resourceId)
+
+        if command == "purge-url" {
+            rawUrl := trim(values.text("url"))
+            if rawUrl == "" { return ClientReply.Err("Enter the URL to purge.", 0) }
+            url := testPattern("^https?://", "i", rawUrl) ? rawUrl : "https://" + rawUrl
+            res := corePost(ctx, http, "/purge", Json { url, async: false }, jsonValue(null), false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { message: "Purged " + url + "." })
+        }
+        if typeId == "pull-zone" && command == "purge-tag" {
+            tag := trim(values.text("tag"))
+            if tag == "" { return ClientReply.Err("Enter a cache tag.", 0) }
+            seg := idSegment(id)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            res := corePost(ctx, http, "/pullzone/" + seg.text("segment") + "/purgeCache", Json {}, Json { CacheTag: tag }, true)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { message: "Purged objects tagged " + tag + "." })
+        }
+        if typeId == "pull-zone" && command == "add-hostname" {
+            host := toLower(trim(values.text("hostname")))
+            if host == "" { return ClientReply.Err("Enter a hostname.", 0) }
+            seg := idSegment(id)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            res := corePost(ctx, http, "/pullzone/" + seg.text("segment") + "/addHostname", Json {}, Json { Hostname: host }, true)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            if values.text("certificate") != "no" {
+                coreGet(ctx, http, "/pullzone/loadFreeCertificate", Json { hostname: host })
+            }
+            invalidate()
+            return ClientReply.Ok(Json { message: "Added " + host + "." })
+        }
+        return ClientReply.Err("bunny.net plugin: unknown command " + command, 0)
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        zRes := zoneByName(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), zRes.num("status")) }
+        z := zRes.get("zone")
+        uRes := objectUrl(z, key)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+        var bodyBase64 = ""
+        var bodyText = ""
+        var hasBase64 = false
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+                hasBase64 = true
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+                hasBase64 = true
+            } else if file.get("body").kind() == "string" {
+                bodyText = file.text("body")
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+            hasBase64 = bodyBase64 != ""
+        }
+        var rawBytes = utf8(bodyText)
+        if hasBase64 {
+            decoded := fromBase64(bodyBase64)
+            if !decoded.present() {
+                return ClientReply.Err("bunny.net plugin: could not read file bytes", 0)
+            }
+            rawBytes = decoded
+        }
+        wRes := writeStorage(ctx, http, uRes.text("url"), z.text("Password"), "PUT", rawBytes, true)
+        if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        zRes := zoneByName(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), zRes.num("status")) }
+        z := zRes.get("zone")
+        folderKey := endsWith(key, "/") ? key : key + "/"
+        uRes := objectUrl(z, folderKey)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+        wRes := writeStorage(ctx, http, uRes.text("url"), z.text("Password"), "PUT", utf8(""), true)
+        if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        zRes := zoneByName(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), zRes.num("status")) }
+        z := zRes.get("zone")
+        uRes := objectUrl(z, key)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+        wRes := writeStorage(ctx, http, uRes.text("url"), z.text("Password"), "DELETE", utf8(""), false)
+        if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "pull-zone" {
+                res := pullZone(id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                z := res.get("body")
+                if outputKey == "cdnHostname" { return ClientReply.Ok(jsonValue(systemHostname(z))) }
+                if outputKey == "cdnUrl" { return ClientReply.Ok(jsonValue("https://" + systemHostname(z))) }
+                if outputKey == "tokenKey" { return ClientReply.Ok(jsonValue(z.text("ZoneSecurityKey"))) }
+            }
+            if typeId == "hostname" && outputKey == "url" {
+                return ClientReply.Ok(jsonValue("https://" + splitChild(id).text("key")))
+            }
+            if typeId == "storage-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res := coreGet(ctx, http, "/storagezone/" + seg.text("segment"), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                z := res.get("body")
+                if outputKey == "storageHostname" { return ClientReply.Ok(jsonValue(z.text("StorageHostname"))) }
+                if outputKey == "password" { return ClientReply.Ok(jsonValue(z.text("Password"))) }
+                if outputKey == "readOnlyPassword" { return ClientReply.Ok(jsonValue(z.text("ReadOnlyPassword"))) }
+                if outputKey == "ftpUsername" { return ClientReply.Ok(jsonValue(z.text("Name"))) }
+            }
+            if typeId == "dns-zone" && outputKey == "nameservers" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res := coreGet(ctx, http, "/dnszone/" + seg.text("segment"), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                z := res.get("body")
+                var ns: string[] = []
+                if z.text("Nameserver1") != "" { ns.push(z.text("Nameserver1")) }
+                if z.text("Nameserver2") != "" { ns.push(z.text("Nameserver2")) }
+                return ClientReply.Ok(jsonValue(join(ns, ", ")))
+            }
+            if typeId == "video-library" {
+                if outputKey == "libraryId" { return ClientReply.Ok(jsonValue(id)) }
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res := coreGet(ctx, http, "/videolibrary/" + seg.text("segment"), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                l := res.get("body")
+                if outputKey == "apiKey" { return ClientReply.Ok(jsonValue(l.text("ApiKey"))) }
+                if outputKey == "readOnlyApiKey" { return ClientReply.Ok(jsonValue(l.text("ReadOnlyApiKey"))) }
+            }
+            if typeId == "edge-script" && outputKey == "url" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res := coreGet(ctx, http, "/compute/script/" + seg.text("segment"), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                h := s.text("DefaultHostname") != "" ? s.text("DefaultHostname") : s.text("SystemHostname")
+                return ClientReply.Ok(jsonValue(h != "" ? "https://" + h : ""))
+            }
+            if typeId == "container-app" && outputKey == "endpoint" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res := mcGet(ctx, http, "/apps/" + seg.text("segment"), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                ep := res.get("body").get("displayEndpoint")
+                return ClientReply.Ok(jsonValue(ep.kind() == "object" ? ep.text("address") : ""))
+            }
+            return ClientReply.Err("bunny.net plugin: unknown output " + outputKey + " on " + typeId, 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderBunnyDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderBunnySidebar(resource),
+        verifyCredentials: () => {
+            probeCheck := (capId: string, res: Json) => {
+                if res.flag("ok") {
+                    return Json { capabilityId: capId, status: "ok" }
+                }
+                st := res.num("status")
+                if st == 401 {
+                    return Json {
+                        capabilityId: capId,
+                        status: "missing",
+                        missingPermissions: [],
+                        message: "The API key was rejected."
+                    }
+                }
+                if st == 403 {
+                    return Json {
+                        capabilityId: capId,
+                        status: "missing",
+                        missingPermissions: [],
+                        message: res.text("error")
+                    }
+                }
+                return Json {
+                    capabilityId: capId,
+                    status: "unknown",
+                    message: res.text("error")
+                }
+            }
+            return ClientReply.Ok(Json {
+                checks: [
+                    probeCheck("resources", coreGet(ctx, http, "/pullzone", Json {})),
+                    probeCheck("costs", coreGet(ctx, http, "/billing", Json {})),
+                    probeCheck("containers", mcGet(ctx, http, "/apps", Json { limit: 1 }))
+                ]
+            })
+        },
+        getCreateConfig: (typeId: string, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() ? parentResourceIdVal.asText() : ""
+
+            if typeId == "pull-zone" {
+                szRes := storageZones()
+                var szOpts: Json[] = []
+                if szRes.flag("ok") {
+                    for z in szRes.rows("items") {
+                        szOpts.push(Json { id: "" + z.num("Id"), label: z.text("Name"), description: z.text("Region") })
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "my-site", description: "Becomes <name>.b-cdn.net; globally unique." },
+                        Json {
+                            key: "originType",
+                            label: "Origin",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "url",
+                            options: [
+                                Json { id: "url", label: "Origin URL", description: "Your server or bucket" },
+                                Json { id: "storage", label: "Storage zone", description: "Serve files from bunny Edge Storage" }
+                            ]
+                        },
+                        Json { key: "originUrl", label: "Origin URL", kind: "text", required: false, placeholder: "https://origin.example.com", showWhen: Json { fieldKey: "originType", fieldValue: "url" } },
+                        Json { key: "storageZoneId", label: "Storage zone", kind: "select", required: false, showWhen: Json { fieldKey: "originType", fieldValue: "storage" }, options: szOpts },
+                        Json {
+                            key: "type",
+                            label: "Tier",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "0",
+                            options: [
+                                Json { id: "0", label: "Standard", description: "All 100+ PoPs, best performance" },
+                                Json { id: "1", label: "Volume", description: "Fewer, larger PoPs, cheaper for heavy traffic" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            if typeId == "hostname" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    pzRes := pullZones()
+                    if !pzRes.flag("ok") { return ClientReply.Err(pzRes.text("error"), pzRes.num("status")) }
+                    var opts: Json[] = []
+                    for z in pzRes.rows("items") { opts.push(Json { id: "" + z.num("Id"), label: z.text("Name") }) }
+                    fields.push(Json { key: "pullZoneId", label: "Pull zone", kind: "select", required: true, options: opts })
+                }
+                fields.push(Json { key: "hostname", label: "Hostname", kind: "text", required: true, placeholder: "cdn.example.com", description: "CNAME it to the pull zone's b-cdn.net hostname first." })
+                fields.push(Json {
+                    key: "certificate",
+                    label: "Free SSL certificate",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "yes",
+                    options: [
+                        Json { id: "yes", label: "Request one now" },
+                        Json { id: "no", label: "Not now" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "edge-rule" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    pzRes := pullZones()
+                    if !pzRes.flag("ok") { return ClientReply.Err(pzRes.text("error"), pzRes.num("status")) }
+                    var opts: Json[] = []
+                    for z in pzRes.rows("items") { opts.push(Json { id: "" + z.num("Id"), label: z.text("Name") }) }
+                    fields.push(Json { key: "pullZoneId", label: "Pull zone", kind: "select", required: true, options: opts })
+                }
+                var actionOpts: Json[] = []
+                for a in edgeActions() { actionOpts.push(Json { id: a, label: humanizeCamel(a) }) }
+                var trigOpts: Json[] = []
+                for t in triggerTypes() { trigOpts.push(Json { id: t, label: humanizeCamel(t) }) }
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "Redirect old blog" })
+                fields.push(Json { key: "action", label: "Action", kind: "select", required: true, defaultValue: "Redirect", options: actionOpts })
+                fields.push(Json { key: "actionParameter1", label: "Action parameter", kind: "text", required: false, description: "Redirect URL, header name, cache seconds, status code…" })
+                fields.push(Json { key: "actionParameter2", label: "Second parameter", kind: "text", required: false, description: "Header value for header actions." })
+                fields.push(Json { key: "triggerType", label: "Trigger", kind: "select", required: true, defaultValue: "Url", options: trigOpts })
+                fields.push(Json { key: "triggerPatterns", label: "Patterns", kind: "string-list", required: true, placeholder: "*/blog/*" })
+                fields.push(Json { key: "triggerParameter", label: "Trigger parameter", kind: "text", required: false, description: "Header or cookie name for header and cookie triggers." })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "storage-zone" {
+                regions := storageRegionOptions()
+                defaultReg := regions.length > 0 ? regions[0].text("id") : "DE"
+                var policies: Json[] = []
+                for r in regions { policies.push(Json { id: r.text("id"), label: r.text("label") }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "my-assets", description: "Globally unique; also the FTP username." },
+                        Json {
+                            key: "tier",
+                            label: "Tier",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "0",
+                            options: [
+                                Json { id: "0", label: "Standard", description: "HDD, replicated on demand" },
+                                Json { id: "1", label: "Edge (SSD)", description: "SSD with fast global replication" }
+                            ]
+                        },
+                        Json { key: "region", label: "Main region", kind: "select", required: true, defaultValue: defaultReg, options: regions },
+                        Json { key: "replicationRegions", label: "Replication regions", kind: "policy-picker", required: false, policies }
+                    ]
+                })
+            }
+            if typeId == "dns-zone" {
+                return ClientReply.Ok(Json {
+                    fields: [Json { key: "domain", label: "Domain", kind: "text", required: true, placeholder: "example.com" }]
+                })
+            }
+            if typeId == "dns-record" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    dnsRes := dnsZones()
+                    if !dnsRes.flag("ok") { return ClientReply.Err(dnsRes.text("error"), dnsRes.num("status")) }
+                    var opts: Json[] = []
+                    for z in dnsRes.rows("items") { opts.push(Json { id: "" + z.num("Id"), label: z.text("Domain") }) }
+                    fields.push(Json { key: "zoneId", label: "Zone", kind: "select", required: true, options: opts })
+                }
+                var typeOpts: Json[] = []
+                for t in dnsRecordTypes() { typeOpts.push(Json { id: t, label: t }) }
+                fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "A", options: typeOpts })
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: false, placeholder: "www", description: "Leave empty for the apex." })
+                fields.push(Json { key: "content", label: "Value", kind: "text", required: true, placeholder: "203.0.113.10" })
+                fields.push(Json { key: "ttl", label: "TTL (seconds)", kind: "number", required: false, defaultValue: "300", minValue: 15 })
+                fields.push(Json { key: "priority", label: "Priority", kind: "number", required: false, showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] } })
+                fields.push(Json { key: "weight", label: "Weight", kind: "number", required: false, showWhen: Json { fieldKey: "type", fieldValue: "SRV" } })
+                fields.push(Json { key: "port", label: "Port", kind: "number", required: false, showWhen: Json { fieldKey: "type", fieldValue: "SRV" } })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "video-library" {
+                regions := storageRegionOptions()
+                var policies: Json[] = []
+                for r in regions { policies.push(Json { id: r.text("id"), label: r.text("label") }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "replicationRegions", label: "Replication regions", kind: "policy-picker", required: false, policies }
+                    ]
+                })
+            }
+            if typeId == "edge-script" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "scriptType",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "1",
+                            options: [
+                                Json { id: "1", label: "Standalone", description: "Answers requests itself on its own hostname" },
+                                Json { id: "2", label: "Middleware", description: "Runs in front of a pull zone's origin" }
+                            ]
+                        },
+                        Json {
+                            key: "code",
+                            label: "Code",
+                            kind: "code",
+                            codeLanguage: "javascript",
+                            required: false,
+                            defaultValue: "import * as BunnySDK from \"https://esm.sh/@bunny.net/edgescript-sdk@0.11.2\";\n\nBunnySDK.net.http.serve(async (request) => {\n  return new Response(\"Hello from the edge\");\n});\n"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Ok(Json { fields: [] })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() ? parentResourceIdVal.asText() : ""
+            parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+            if typeId == "pull-zone" {
+                isStorage := fields.text("originType") == "storage"
+                if isStorage && fields.text("storageZoneId") == "" {
+                    return ClientReply.Err("Pick a storage zone.", 0)
+                }
+                if !isStorage && !testPattern("^https?://", "i", fields.text("originUrl")) {
+                    return ClientReply.Err("Enter the origin URL, starting with http:// or https://.", 0)
+                }
+                pzType := fields.text("type") != "" ? parseNumber(fields.text("type")) : 0
+                var body = Json {
+                    Name: trim(fields.text("name")),
+                    "Type": finite(pzType) ? pzType : 0
+                }
+                if isStorage {
+                    szNum := parseNumber(fields.text("storageZoneId"))
+                    body = body.set("OriginType", jsonValue(2))
+                    body = body.set("StorageZoneId", jsonValue(finite(szNum) ? szNum : 0))
+                } else {
+                    body = body.set("OriginUrl", jsonValue(fields.text("originUrl")))
+                }
+                res := corePost(ctx, http, "/pullzone", Json {}, body, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+                return ClientReply.Ok(pullZoneInstance(accountId, res.get("body")))
+            }
+            if typeId == "hostname" {
+                pz := fields.text("pullZoneId") != "" ? fields.text("pullZoneId") : parent
+                seg := idSegment(pz)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                host := toLower(trim(fields.text("hostname")))
+                res := corePost(ctx, http, "/pullzone/" + seg.text("segment") + "/addHostname", Json {}, Json { Hostname: host }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                if fields.text("certificate") != "no" {
+                    coreGet(ctx, http, "/pullzone/loadFreeCertificate", Json { hostname: host })
+                }
+                invalidate()
+                getRes := getResourceInternal("hostname", accountId + ":hostname:" + pz + "/" + host, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                return ClientReply.Ok(getRes.get("item"))
+            }
+            if typeId == "edge-rule" {
+                pz := fields.text("pullZoneId") != "" ? fields.text("pullZoneId") : parent
+                seg := idSegment(pz)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                beforeRes := pullZone(pz)
+                if !beforeRes.flag("ok") { return ClientReply.Err(beforeRes.text("error"), beforeRes.num("status")) }
+                var beforeGuids: string[] = []
+                for r in beforeRes.get("body").rows("EdgeRules") { beforeGuids.push(r.text("Guid")) }
+
+                ruleRes := edgeRuleFromFields(fields, jsonValue(null))
+                if !ruleRes.flag("ok") { return ClientReply.Err(ruleRes.text("error"), 0) }
+                postRes := corePost(ctx, http, "/pullzone/" + seg.text("segment") + "/edgerules/addOrUpdate", Json {}, ruleRes.get("rule"), true)
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+
+                afterRes := pullZone(pz)
+                if !afterRes.flag("ok") { return ClientReply.Err(afterRes.text("error"), afterRes.num("status")) }
+                invalidate()
+                for r in afterRes.get("body").rows("EdgeRules") {
+                    if !includes(beforeGuids, r.text("Guid")) {
+                        return ClientReply.Ok(edgeRuleInstance(accountId, pz, r))
+                    }
+                }
+                return ClientReply.Err("bunny.net accepted the edge rule but did not list it.", 0)
+            }
+            if typeId == "storage-zone" {
+                region := fields.text("region") != "" ? fields.text("region") : "DE"
+                tierNum := fields.text("tier") != "" ? parseNumber(fields.text("tier")) : 0
+                var repl: string[] = []
+                for rr in parsePicked(fields.text("replicationRegions")) {
+                    if rr != region { repl.push(rr) }
+                }
+                res := corePost(ctx, http, "/storagezone", Json {}, Json {
+                    Name: trim(fields.text("name")),
+                    Region: region,
+                    ZoneTier: finite(tierNum) ? tierNum : 0,
+                    ReplicationRegions: repl
+                }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+                return ClientReply.Ok(storageZoneInstance(accountId, res.get("body")))
+            }
+            if typeId == "dns-zone" {
+                res := corePost(ctx, http, "/dnszone", Json {}, Json { Domain: toLower(trim(fields.text("domain"))) }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(dnsZoneInstance(accountId, res.get("body")))
+            }
+            if typeId == "dns-record" {
+                zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parent
+                seg := idSegment(zoneId)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                rbRes := recordBody(fields)
+                if !rbRes.flag("ok") { return ClientReply.Err(rbRes.text("error"), 0) }
+                putRes := corePut(ctx, http, "/dnszone/" + seg.text("segment") + "/records", Json {}, rbRes.get("body"), true)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                recId := "" + putRes.get("body").num("Id")
+                getRes := getResourceInternal("dns-record", accountId + ":dns-record:" + zoneId + "/" + recId, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                return ClientReply.Ok(getRes.get("item"))
+            }
+            if typeId == "video-library" {
+                res := corePost(ctx, http, "/videolibrary", Json {}, Json {
+                    Name: trim(fields.text("name")),
+                    ReplicationRegions: parsePicked(fields.text("replicationRegions"))
+                }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(libraryInstance(accountId, res.get("body")))
+            }
+            if typeId == "edge-script" {
+                stRaw := fields.text("scriptType")
+                stNum := stRaw != "" ? parseNumber(stRaw) : 1
+                res := corePost(ctx, http, "/compute/script", Json {}, Json {
+                    Name: trim(fields.text("name")),
+                    ScriptType: finite(stNum) ? stNum : 1,
+                    Code: fields.text("code"),
+                    CreateLinkedPullZone: stRaw != "2"
+                }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(scriptInstance(accountId, res.get("body")))
+            }
+            return ClientReply.Err("bunny.net plugin: cannot create " + typeId, 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "pull-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                bodyRes := pullZoneUpdateBody(fields)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                res := corePost(ctx, http, "/pullzone/" + seg.text("segment"), Json {}, bodyRes.get("body"), true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+            } else if typeId == "hostname" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                if fields.get("forceSsl").exists() {
+                    seg := idSegment(c.text("parent"))
+                    if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                    res := corePost(ctx, http, "/pullzone/" + seg.text("segment") + "/setForceSSL", Json {}, Json {
+                        Hostname: c.text("key"),
+                        ForceSSL: parseBoolVal(fields.text("forceSsl"))
+                    }, true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                invalidate()
+            } else if typeId == "edge-rule" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                parent := c.text("parent")
+                key := c.text("key")
+                pzRes := pullZone(parent)
+                if !pzRes.flag("ok") { return ClientReply.Err(pzRes.text("error"), pzRes.num("status")) }
+                var current = jsonValue(null)
+                for r in pzRes.get("body").rows("EdgeRules") {
+                    if r.text("Guid") == key {
+                        current = r
+                        break
+                    }
+                }
+                if current.kind() != "object" {
+                    return ClientReply.Err("That edge rule no longer exists.", 404)
+                }
+                pSeg := idSegment(parent)
+                if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+                kSeg := idSegment(key)
+                if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+
+                var fKeys: string[] = fields.kind() == "object" ? fields.keys() : []
+                var onlyEnabled = true
+                for fk in fKeys {
+                    if fk != "enabled" {
+                        onlyEnabled = false
+                        break
+                    }
+                }
+                if onlyEnabled {
+                    pNum := parseNumber(parent)
+                    res := corePost(ctx, http, "/pullzone/" + pSeg.text("segment") + "/edgerules/" + kSeg.text("segment") + "/setEdgeRuleEnabled", Json {}, Json {
+                        Id: finite(pNum) ? pNum : 0,
+                        Value: parseBoolVal(fields.text("enabled"))
+                    }, true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                } else {
+                    ruleRes := edgeRuleFromFields(fields, current)
+                    if !ruleRes.flag("ok") { return ClientReply.Err(ruleRes.text("error"), 0) }
+                    res := corePost(ctx, http, "/pullzone/" + pSeg.text("segment") + "/edgerules/addOrUpdate", Json {}, ruleRes.get("rule"), true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                invalidate()
+            } else if typeId == "storage-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                var body = Json {}
+                if fields.get("replicationRegions").exists() {
+                    var upper: string[] = []
+                    for rr in splitList(fields.text("replicationRegions")) { upper.push(toUpper(rr)) }
+                    body = body.set("ReplicationZones", jsonValue(upper))
+                }
+                body = setFlag(body, "Rewrite404To200", fields, "rewrite404To200")
+                if fields.get("custom404FilePath").exists() {
+                    body = body.set("Custom404FilePath", jsonValue(fields.text("custom404FilePath")))
+                }
+                res := corePost(ctx, http, "/storagezone/" + seg.text("segment"), Json {}, body, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+            } else if typeId == "dns-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                if fields.get("soaEmail").exists() || fields.get("logging").exists() {
+                    var body = Json {}
+                    if fields.get("soaEmail").exists() { body = body.set("SoaEmail", jsonValue(fields.text("soaEmail"))) }
+                    body = setFlag(body, "LoggingEnabled", fields, "logging")
+                    res := corePost(ctx, http, "/dnszone/" + seg.text("segment"), Json {}, body, true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                if fields.get("dnssec").exists() {
+                    dnssecPath := "/dnszone/" + seg.text("segment") + "/dnssec"
+                    res := parseBoolVal(fields.text("dnssec"))
+                        ? corePost(ctx, http, dnssecPath, Json {}, jsonValue(null), false)
+                        : coreDelete(ctx, http, dnssecPath, jsonValue(null), false)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "dns-record" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                curRes := getResourceInternal("dns-record", resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curFields := curRes.get("item").get("fields")
+                var merged = Json {}
+                if curFields.kind() == "object" {
+                    for k in curFields.keys() {
+                        merged = merged.set(k, jsonValue(curFields.get(k).asText()))
+                    }
+                }
+                if fields.kind() == "object" {
+                    for k in fields.keys() {
+                        merged = merged.set(k, jsonValue(fields.text(k)))
+                    }
+                }
+                rbRes := recordBody(merged)
+                if !rbRes.flag("ok") { return ClientReply.Err(rbRes.text("error"), 0) }
+                pSeg := idSegment(c.text("parent"))
+                if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+                kSeg := idSegment(c.text("key"))
+                if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+                kNum := parseNumber(c.text("key"))
+                postBody := rbRes.get("body").set("Id", jsonValue(finite(kNum) ? kNum : 0))
+                res := corePost(ctx, http, "/dnszone/" + pSeg.text("segment") + "/records/" + kSeg.text("segment"), Json {}, postBody, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "video-library" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("Name", jsonValue(fields.text("name"))) }
+                if fields.get("resolutions").exists() { body = body.set("EnabledResolutions", jsonValue(fields.text("resolutions"))) }
+                if fields.get("webhookUrl").exists() { body = body.set("WebhookUrl", jsonValue(fields.text("webhookUrl"))) }
+                body = setFlag(body, "EnableMP4Fallback", fields, "mp4Fallback")
+                body = setFlag(body, "KeepOriginalFiles", fields, "keepOriginals")
+                body = setFlag(body, "AllowDirectPlay", fields, "directPlay")
+                body = setFlag(body, "EnableTranscribing", fields, "transcribing")
+                body = setFlag(body, "PlayerTokenAuthenticationEnabled", fields, "tokenAuthentication")
+                body = setFlag(body, "BlockNoneReferrer", fields, "blockNoReferrer")
+                res := corePost(ctx, http, "/videolibrary/" + seg.text("segment"), Json {}, body, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "edge-script" {
+                if fields.get("name").exists() {
+                    seg := idSegment(id)
+                    if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                    res := corePost(ctx, http, "/compute/script/" + seg.text("segment"), Json {}, Json { Name: fields.text("name") }, true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "container-app" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                appRes := mcGet(ctx, http, "/apps/" + seg.text("segment"), Json {})
+                if !appRes.flag("ok") { return ClientReply.Err(appRes.text("error"), appRes.num("status")) }
+                auto := appRes.get("body").get("autoScaling")
+                minRes := parseIntField(fields, "minInstances")
+                if !minRes.flag("ok") { return ClientReply.Err(minRes.text("error"), 0) }
+                maxRes := parseIntField(fields, "maxInstances")
+                if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+                minVal := minRes.flag("present") ? minRes.num("value") : (auto.kind() == "object" && auto.get("min").kind() == "number" ? auto.num("min") : 1)
+                maxVal := maxRes.flag("present") ? maxRes.num("value") : (auto.kind() == "object" && auto.get("max").kind() == "number" ? auto.num("max") : minVal)
+                if maxVal < minVal {
+                    return ClientReply.Err("Max instances must be at least min instances.", 0)
+                }
+                putRes := mcPut(ctx, http, "/apps/" + seg.text("segment") + "/autoscaling", Json { min: minVal, max: maxVal }, true)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            } else {
+                return ClientReply.Err("bunny.net plugin: " + typeId + " cannot be edited", 0)
+            }
+
+            getRes := getResourceInternal(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("item"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+            var res = Json { ok: false, error: "" }
+
+            if typeId == "pull-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/pullzone/" + seg.text("segment"), jsonValue(null), false)
+            } else if typeId == "hostname" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                pSeg := idSegment(c.text("parent"))
+                if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/pullzone/" + pSeg.text("segment") + "/removeHostname", Json { Hostname: c.text("key") }, true)
+            } else if typeId == "edge-rule" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                pSeg := idSegment(c.text("parent"))
+                if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+                kSeg := idSegment(c.text("key"))
+                if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/pullzone/" + pSeg.text("segment") + "/edgerules/" + kSeg.text("segment"), jsonValue(null), false)
+            } else if typeId == "storage-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/storagezone/" + seg.text("segment"), jsonValue(null), false)
+            } else if typeId == "dns-zone" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/dnszone/" + seg.text("segment"), jsonValue(null), false)
+            } else if typeId == "dns-record" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                pSeg := idSegment(c.text("parent"))
+                if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+                kSeg := idSegment(c.text("key"))
+                if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/dnszone/" + pSeg.text("segment") + "/records/" + kSeg.text("segment"), jsonValue(null), false)
+            } else if typeId == "video-library" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/videolibrary/" + seg.text("segment"), jsonValue(null), false)
+            } else if typeId == "edge-script" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res = coreDelete(ctx, http, "/compute/script/" + seg.text("segment"), jsonValue(null), false)
+            } else if typeId == "container-app" {
+                seg := idSegment(id)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res = mcDelete(ctx, http, "/apps/" + seg.text("segment"))
+            } else {
+                return ClientReply.Err("bunny.net plugin: " + typeId + " cannot be deleted", 0)
+            }
+
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("externalId")
+            id := externalIdOf(resourceId)
+            seg := idSegment(id)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            raw := seg.text("segment")
+            combo := typeId + ":" + actionId
+
+            if combo == "pull-zone:purge-all" {
+                res := corePost(ctx, http, "/pullzone/" + raw + "/purgeCache", Json {}, Json {}, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "pull-zone:reset-token-key" {
+                res := corePost(ctx, http, "/pullzone/" + raw + "/resetSecurityKey", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "hostname:load-certificate" {
+                c := childOf(id)
+                if !c.flag("ok") { return ClientReply.Err(c.text("error"), 0) }
+                res := coreGet(ctx, http, "/pullzone/loadFreeCertificate", Json { hostname: c.text("key") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "storage-zone:reset-password" {
+                res := corePost(ctx, http, "/storagezone/" + raw + "/resetPassword", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+                return ClientReply.Void
+            }
+            if combo == "video-library:reset-api-key" {
+                res := corePost(ctx, http, "/videolibrary/" + raw + "/resetApiKey", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "edge-script:publish" {
+                res := corePost(ctx, http, "/compute/script/" + raw + "/publish", Json {}, Json { Note: "Published from Infrawrench" }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "container-app:restart" {
+                res := mcPost(ctx, http, "/apps/" + raw + "/restart", jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "container-app:deploy" {
+                res := mcPost(ctx, http, "/apps/" + raw + "/deploy", jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if combo == "container-app:undeploy" {
+                res := mcPost(ctx, http, "/apps/" + raw + "/undeploy", jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("bunny.net plugin: unknown action " + actionId + " on " + typeId, 0)
+        },
+        listStorageObjects: (bucket: string, prefixVal: Json) => {
+            prefix := prefixVal.present() ? prefixVal.asText() : ""
+            zRes := zoneByName(bucket)
+            if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), zRes.num("status")) }
+            z := zRes.get("zone")
+            dir := (prefix != "" && !endsWith(prefix, "/")) ? prefix + "/" : prefix
+            listRes := listStorage(ctx, http, storageUrl(z, dir), z.text("Password"))
+            if !listRes.flag("ok") { return ClientReply.Err(listRes.text("error"), listRes.num("status")) }
+            var out: Json[] = []
+            for o in listRes.rows("items") {
+                objName := o.text("ObjectName")
+                isDir := o.flag("IsDirectory")
+                lc := o.text("LastChanged")
+                lastMod := lc != "" ? (testPattern("[zZ]$", "", lc) ? lc : lc + "Z") : ""
+                var item = Json {
+                    key: dir + objName + (isDir ? "/" : ""),
+                    name: objName,
+                    size: o.num("Length"),
+                    lastModified: lastMod,
+                    isDirectory: isDir
+                }
+                if o.text("ContentType") != "" {
+                    item = item.set("contentType", jsonValue(o.text("ContentType")))
+                }
+                out.push(item)
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchCostData: (opts: Json) => {
+            rangeVal := opts.get("range").kind() == "object" ? opts.get("range") : opts
+            res := coreGet(ctx, http, "/billing", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fromDate := rangeVal.text("fromDate")
+            toDate := rangeVal.text("toDate")
+            fromFloor := len(fromDate) >= 8 ? substring(fromDate, 0, 8) + "01" : fromDate
+            var out: Json[] = []
+            for row in billingCostRows(res.get("body"), now()) {
+                d := row.text("date")
+                if (fromFloor == "" || d >= fromFloor) && (toDate == "" || d <= toDate) {
+                    out.push(row)
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            res := coreGet(ctx, http, "/billing", Json {})
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    return ClientReply.Err("This API key cannot read billing. Use the account API key from Account settings → API key.", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            return ClientReply.Ok(jsonValue(creditBalances(res.get("body"))))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            endMs := (timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number") ? timeRange.num("endMs") : now()
+            startMs := (timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number") ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+            hourly := endMs - startMs <= 3 * 86400000
+            dateFrom := ymd(startMs)
+            dateTo := ymd(endMs)
+            id := externalIdOf(resourceId)
+            seg := idSegment(id)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            raw := seg.text("segment")
+
+            if typeId == "pull-zone" || typeId == "account" {
+                var q = Json {
+                    dateFrom,
+                    dateTo,
+                    hourly,
+                    loadErrors: true,
+                    loadOriginResponseTimes: true,
+                    loadOriginTraffic: true
+                }
+                if typeId == "pull-zone" { q = q.set("pullZone", jsonValue(id)) }
+                res := coreGet(ctx, http, "/statistics", q)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                candidates := [
+                    makeSeries("Bandwidth", "GB", s.get("BandwidthUsedChart"), 0.000000001),
+                    makeSeries("Cached bandwidth", "GB", s.get("BandwidthCachedChart"), 0.000000001),
+                    makeSeries("Requests", "requests", s.get("RequestsServedChart"), 1),
+                    makeSeries("Cache hit rate", "%", s.get("CacheHitRateChart"), 1),
+                    makeSeries("Origin traffic", "GB", s.get("OriginTrafficChart"), 0.000000001),
+                    makeSeries("Origin response time", "ms", s.get("OriginResponseTimeChart"), 1),
+                    makeSeries("3xx responses", "responses", s.get("Error3xxChart"), 1),
+                    makeSeries("4xx responses", "responses", s.get("Error4xxChart"), 1),
+                    makeSeries("5xx responses", "responses", s.get("Error5xxChart"), 1)
+                ]
+                var out: Json[] = []
+                for item in candidates {
+                    if item.rows("points").length > 0 { out.push(item) }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "storage-zone" {
+                res := coreGet(ctx, http, "/storagezone/" + raw + "/statistics", Json { dateFrom, dateTo })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                return ClientReply.Ok(jsonValue([
+                    makeSeries("Storage used", "GB", s.get("StorageUsedChart"), 0.000000001),
+                    makeSeries("Files", "files", s.get("FileCountChart"), 1)
+                ]))
+            }
+            if typeId == "dns-zone" {
+                res := coreGet(ctx, http, "/dnszone/" + raw + "/statistics", Json { dateFrom, dateTo })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                return ClientReply.Ok(jsonValue([
+                    makeSeries("Queries", "queries", s.get("QueriesServedChart"), 1),
+                    makeSeries("Standard queries", "queries", s.get("NormalQueriesServedChart"), 1),
+                    makeSeries("Smart queries", "queries", s.get("SmartQueriesServedChart"), 1)
+                ]))
+            }
+            if typeId == "edge-script" {
+                res := coreGet(ctx, http, "/compute/script/" + raw + "/statistics", Json { dateFrom, dateTo, hourly })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                return ClientReply.Ok(jsonValue([
+                    makeSeries("Requests", "requests", s.get("RequestsServedChart"), 1),
+                    makeSeries("Average CPU time", "ms", s.get("AverageCpuTimeChart"), 1),
+                    makeSeries("Total CPU time", "ms", s.get("TotalCpuTimeChart"), 1)
+                ]))
+            }
+            if typeId == "container-app" {
+                res := mcGet(ctx, http, "/apps/" + raw + "/statistics", Json {
+                    fromDate: isoFromMillis(startMs),
+                    toDate: isoFromMillis(endMs),
+                    granularity: hourly ? "Hourly" : "Daily"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                candidates := [
+                    makeSeries("CPU", "cores", s.get("cpuUsageChart"), 1),
+                    makeSeries("Memory", "MB", s.get("ramUsageChart"), 1),
+                    makeSeries("Traffic", "bytes", s.get("trafficChart"), 1),
+                    makeSeries("Instances", "instances", s.get("instancesChart"), 1),
+                    makeSeries("Latency", "ms", s.get("latencyChart"), 1)
+                ]
+                var out: Json[] = []
+                for item in candidates {
+                    if item.rows("points").length > 0 { out.push(item) }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        capabilities
+    }
+}

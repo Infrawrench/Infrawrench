@@ -1,0 +1,162 @@
+import { jsonValue } from "std/json"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, sorted, includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { billingGet } from "./api"
+
+func dayMs() number {
+    return 86400000
+}
+
+export func costMetricsWindowMs() number {
+    return 30 * dayMs()
+}
+
+func maxSeries() number {
+    return 8
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" {
+        startVal := timeRange.get("startMs")
+        endVal := timeRange.get("endMs")
+        if startVal.kind() == "number" && endVal.kind() == "number" && endVal.asNum() > startVal.asNum() {
+            return Json { startMs: startVal.asNum(), endMs: endVal.asNum() }
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func toMs(stamp: number) number {
+    return stamp < 1000000000000 ? stamp * 1000 : stamp
+}
+
+func round4(n: number) number {
+    return round(n * 10000) / 10000
+}
+
+func numVal(v: Json) number {
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" { return parseNumber(v.asText()) }
+    return 0
+}
+
+export func chartToSeries(chart: Json) Json[] {
+    byName := dict<Json>()
+    totals := dict<number>()
+    var names: string[] = []
+    var stamps: number[] = []
+
+    for bucket in chart.rows("data") {
+        tsField := bucket.get("timestamp")
+        if tsField.kind() != "number" { continue }
+        stamp := toMs(tsField.asNum())
+        if !includes(stamps, stamp) { stamps.push(stamp) }
+        stampKey := "" + stamp
+        for v in bucket.rows("values") {
+            var name = v.text("name")
+            if name == "" { name = v.text("id") }
+            if name == "" { name = "Other" }
+            val := v.get("value").present() ? numVal(v.get("value")) : 0
+            if !finite(val) { continue }
+            if !totals.has(name) {
+                names.push(name)
+                totals.put(name, 0)
+                byName.put(name, Json {})
+            }
+            pointsMap := byName.getOr(name, Json {})
+            prev := pointsMap.get(stampKey).kind() == "number" ? pointsMap.num(stampKey) : 0
+            byName.put(name, pointsMap.set(stampKey, jsonValue(prev + val)))
+            totals.put(name, totals.getOr(name, 0) + val)
+        }
+    }
+
+    ordered := sorted(names, (a: string, b: string) => totals.getOr(b, 0) - totals.getOr(a, 0))
+    keepCount := ordered.length > maxSeries() ? maxSeries() - 1 : ordered.length
+    var keep: string[] = []
+    var folded: string[] = []
+    var idx = 0
+    for name in ordered {
+        if idx < keepCount {
+            keep.push(name)
+        } else {
+            folded.push(name)
+        }
+        idx = idx + 1
+    }
+    sortedStamps := sorted(stamps, (a: number, b: number) => a - b)
+
+    var series: Json[] = []
+    for name in keep {
+        pointsMap := byName.getOr(name, Json {})
+        var pts: Json[] = []
+        for stamp in sortedStamps {
+            stampKey := "" + stamp
+            v := pointsMap.get(stampKey).kind() == "number" ? pointsMap.num(stampKey) : 0
+            pts.push(Json { timestamp: stamp, value: round4(v) })
+        }
+        series.push(Json { label: name, unit: "USD", points: pts })
+    }
+    if folded.length > 0 {
+        var pts: Json[] = []
+        for stamp in sortedStamps {
+            stampKey := "" + stamp
+            var total = 0
+            for name in folded {
+                pointsMap := byName.getOr(name, Json {})
+                if pointsMap.get(stampKey).kind() == "number" {
+                    total = total + pointsMap.num(stampKey)
+                }
+            }
+            pts.push(Json { timestamp: stamp, value: round4(total) })
+        }
+        series.push(Json { label: "Other", unit: "USD", points: pts })
+    }
+    return series
+}
+
+func chartWindow(timeRange: Json) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    strategy := endMs - startMs > 120 * dayMs() ? "monthly" : "daily"
+    return Json {
+        "from": isoFromMillis(startMs),
+        to: isoFromMillis(endMs),
+        bucketing_strategy: strategy
+    }
+}
+
+export func organizationCostSeries(ctx: Json, http: HttpHostServices, orgId: string, timeRange: Json) Json {
+    res := billingGet(
+        ctx,
+        http,
+        "/api/v2/billing/organizations/" + pathEncode(orgId) + "/charts",
+        chartWindow(timeRange)
+    )
+    if !res.flag("ok") { return res }
+    body := res.get("body").kind() == "object" ? res.get("body") : Json {}
+    return Json { ok: true, series: chartToSeries(body) }
+}
+
+export func instanceCostSeries(
+    ctx: Json,
+    http: HttpHostServices,
+    orgId: string,
+    instanceId: string,
+    instanceType: string,
+    timeRange: Json
+) Json {
+    query := chartWindow(timeRange).set("instance_type", jsonValue(instanceType))
+    res := billingGet(
+        ctx,
+        http,
+        "/api/v2/billing/organizations/" + pathEncode(orgId) + "/instances/" + pathEncode(instanceId) + "/charts",
+        query
+    )
+    if !res.flag("ok") { return res }
+    body := res.get("body").kind() == "object" ? res.get("body") : Json {}
+    return Json { ok: true, series: chartToSeries(body) }
+}

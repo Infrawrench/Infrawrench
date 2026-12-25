@@ -1529,17 +1529,18 @@ function costXAxisProblem(
 export function formatCostMeasureValue(
   value: number,
   opts: {
+    locale?: string | undefined;
     measure?: CostMeasure | undefined;
     currency?: string | undefined;
     usageUnit?: string | undefined;
   },
 ): string {
   const measure = opts.measure ?? "cost";
-  if (measure === "cost") return formatMoney(value, opts.currency || "USD");
+  if (measure === "cost") return formatMoney(value, opts.currency || "USD", opts.locale);
   if (measure === "count") {
-    return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value);
+    return new Intl.NumberFormat(opts.locale, { maximumFractionDigits: 0 }).format(value);
   }
-  const n = new Intl.NumberFormat(undefined, {
+  const n = new Intl.NumberFormat(opts.locale, {
     maximumFractionDigits: Math.abs(value) < 10 ? 2 : 0,
   }).format(value);
   return opts.usageUnit ? `${n} ${opts.usageUnit}` : n;
@@ -1649,18 +1650,18 @@ export function binForecast(
 
 const formatterCache = new Map<string, Intl.NumberFormat>();
 
-export function formatMoney(amount: number, currency: string): string {
-  const key = `${currency}:${Math.abs(amount) < 10 ? 2 : 0}`;
+export function formatMoney(amount: number, currency: string, locale?: string): string {
+  const key = `${locale ?? ""}:${currency}:${Math.abs(amount) < 10 ? 2 : 0}`;
   let fmt = formatterCache.get(key);
   if (!fmt) {
     try {
-      fmt = new Intl.NumberFormat(undefined, {
+      fmt = new Intl.NumberFormat(locale, {
         style: "currency",
         currency: currency || "USD",
         maximumFractionDigits: Math.abs(amount) < 10 ? 2 : 0,
       });
     } catch {
-      fmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+      fmt = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
     }
     formatterCache.set(key, fmt);
   }
@@ -1671,11 +1672,11 @@ export function formatMoney(amount: number, currency: string): string {
  * Short bucket label for axes: "Jul 5", "Jul 2026" for monthly bins, "Q3 2026"
  * for quarterly ones, "Jul 5 14:00" for an hourly `YYYY-MM-DDTHH:MM` bucket.
  */
-export function formatBucketLabel(bucket: string, binning: CostBinningId): string {
+export function formatBucketLabel(bucket: string, binning: CostBinningId, locale?: string): string {
   if (bucket.length > 10 && bucket[10] === "T") {
     const h = new Date(`${bucket.slice(0, 10)}T00:00:00.000Z`);
     if (Number.isNaN(h.getTime())) return bucket;
-    const day = h.toLocaleDateString(undefined, {
+    const day = h.toLocaleDateString(locale, {
       month: "short",
       day: "numeric",
       timeZone: "UTC",
@@ -1688,16 +1689,16 @@ export function formatBucketLabel(bucket: string, binning: CostBinningId): strin
     return `Q${Math.floor(d.getUTCMonth() / 3) + 1} ${d.getUTCFullYear()}`;
   }
   if (binning === "monthly") {
-    return d.toLocaleDateString(undefined, { month: "short", year: "numeric", timeZone: "UTC" });
+    return d.toLocaleDateString(locale, { month: "short", year: "numeric", timeZone: "UTC" });
   }
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  return d.toLocaleDateString(locale, { month: "short", day: "numeric", timeZone: "UTC" });
 }
 
 /** The month a budget's status covers, as "July 2026". */
-export function formatBudgetMonth(month: string): string {
+export function formatBudgetMonth(month: string, locale?: string): string {
   const d = new Date(`${month}-01T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return month;
-  return d.toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
+  return d.toLocaleDateString(locale, { month: "long", year: "numeric", timeZone: "UTC" });
 }
 
 export {

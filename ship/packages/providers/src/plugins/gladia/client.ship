@@ -1,0 +1,950 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes, fromBase64, utf8, concatBytes } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { trim, split, join, replace, substring, len } from "std/str"
+import { round, floor, pow, finite } from "std/math"
+import { now, isoFromMillis, sleep, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { includes, dict, Dict, sorted, compareText, slice } from "std/collections"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import {
+    gladiaAutoLanguage,
+    gladiaDefaultModel,
+    gladiaLanguageOptions,
+    gladiaModelOptions,
+    solaria3LanguageError,
+    undocumentedLanguageNote
+} from "./languages"
+
+export func baseUrl() string { return "https://api.gladia.io" }
+func workspaceId() string { return "default" }
+func dayMs() number { return 86400000 }
+func maxAudioBytes() number { return 26214400 }
+func maxAudioMinutes() number { return 135 }
+func pollIntervalMs() number { return 3000 }
+func maxPollWaitMs() number { return 120000 }
+
+func isJobType(typeId: string) bool {
+    return typeId == "transcription" || typeId == "live-session"
+}
+
+func jobPath(typeId: string) string {
+    return typeId == "live-session" ? "/v2/live" : "/v2/pre-recorded"
+}
+
+func isRefusal(status: number) bool {
+    return status == 400 || status == 422
+}
+
+func roundTo(value: number, digits: number) number {
+    factor := pow(10, digits)
+    return round(value * factor) / factor
+}
+
+func extractJobId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+func statusDot(status: string) string {
+    if status == "done" { return "healthy" }
+    if status == "error" { return "error" }
+    if status == "processing" { return "provisioning" }
+    if status == "queued" { return "degraded" }
+    return "info"
+}
+
+func sanitizeUploadFilename(filename: string) string {
+    var cleaned = replace(filename, "\r", "_")
+    cleaned = replace(cleaned, "\n", "_")
+    cleaned = replace(cleaned, "\"", "_")
+    cleaned = replace(cleaned, "\\", "_")
+    cleaned = trim(cleaned)
+    return cleaned == "" ? "audio" : cleaned
+}
+
+func acceptedAudioTypes() string[] {
+    return [
+        "audio/*",
+        "video/*",
+        ".aac",
+        ".ac3",
+        ".eac3",
+        ".flac",
+        ".m4a",
+        ".mp2",
+        ".mp3",
+        ".ogg",
+        ".opus",
+        ".wav",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".mkv",
+        ".avi"
+    ]
+}
+
+func optNum(v: Json) Json {
+    if v.present() && v.kind() == "number" && finite(v.asNum()) {
+        return v
+    }
+    return jsonValue(null)
+}
+
+func mapJob(accountId: string, job: Json, typeId: string) Json {
+    id := job.text("id")
+    createdRaw := job.text("created_at")
+    createdAt := createdRaw != "" ? createdRaw : isoFromMillis(now())
+    completedRaw := job.get("completed_at")
+    completedAt := completedRaw.kind() == "string" ? completedRaw.asText() : ""
+    fileObj := job.get("file")
+    filename := fileObj.text("filename")
+    resultObj := job.get("result")
+    metadata := resultObj.get("metadata")
+    transcription := resultObj.get("transcription")
+    var langList: string[] = []
+    for l in transcription.rows("languages") {
+        t := l.asText()
+        if t != "" { langList.push(t) }
+    }
+    params := job.get("request_params")
+    var streamFormat = ""
+    if typeId == "live-session" {
+        var parts: string[] = []
+        enc := params.text("encoding")
+        if enc != "" { parts.push(enc) }
+        sr := optNum(params.get("sample_rate"))
+        if sr.kind() == "number" && sr.asNum() != 0 { parts.push("" + sr.asNum() + " Hz") }
+        bd := optNum(params.get("bit_depth"))
+        if bd.kind() == "number" && bd.asNum() != 0 { parts.push("" + bd.asNum() + "-bit") }
+        ch := optNum(params.get("channels"))
+        if ch.kind() == "number" && ch.asNum() != 0 { parts.push("" + ch.asNum() + " ch") }
+        streamFormat = join(parts, " · ")
+    }
+
+    fileDur := optNum(fileObj.get("audio_duration"))
+    metaDur := optNum(metadata.get("audio_duration"))
+    audioDuration := fileDur.kind() == "number" ? fileDur.asNum()
+        : metaDur.kind() == "number" ? metaDur.asNum() : 0
+
+    fileCh := optNum(fileObj.get("number_of_channels"))
+    metaCh := optNum(metadata.get("number_of_distinct_channels"))
+    channels := fileCh.kind() == "number" ? fileCh.asNum()
+        : metaCh.kind() == "number" ? metaCh.asNum() : 0
+
+    billNum := optNum(metadata.get("billing_time"))
+    billingTime := billNum.kind() == "number" ? billNum.asNum() : 0
+
+    procNum := optNum(metadata.get("transcription_time"))
+    transcriptionTime := procNum.kind() == "number" ? procNum.asNum() : 0
+
+    errNum := optNum(job.get("error_code"))
+    errorCode := errNum.kind() == "number" ? errNum.asNum() : 0
+
+    var displayName = filename
+    if displayName == "" && typeId == "live-session" && createdAt != "" {
+        prefixLen := len(createdAt) < 19 ? len(createdAt) : 19
+        displayName = "Live " + substring(createdAt, 0, prefixLen)
+    }
+    if displayName == "" { displayName = id }
+    if displayName == "" { displayName = typeId }
+
+    modelName := params.text("model")
+    var fields = Json {
+        status: job.text("status"),
+        filename,
+        audioDuration,
+        billingTime,
+        transcriptionTime,
+        languages: join(langList, ", "),
+        channels,
+        createdAt,
+        completedAt,
+        errorCode,
+        requestId: job.text("request_id"),
+        kind: job.text("kind"),
+        model: modelName
+    }
+    if typeId == "live-session" {
+        fields = fields.set("streamFormat", jsonValue(streamFormat))
+    }
+
+    return Json {
+        id: accountId + ":" + typeId + ":" + id,
+        pluginId: "gladia",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        externalId: id,
+        fields,
+        resolvedOutputs: Json {
+            __transcript__: transcription.text("full_transcript"),
+            __model__: modelName
+        },
+        secretStates: [],
+        createdAt,
+        updatedAt: completedAt != "" ? completedAt : createdAt
+    }
+}
+
+func renderWorkspaceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    sampled := fields.num("recentJobs")
+    billed := fields.num("sampledBillingTime")
+    audio := fields.num("sampledAudioDuration")
+    oldest := fields.text("oldestSampledAt")
+    liveBilled := fields.num("sampledLiveBillingTime")
+    endpoint := fields.text("endpoint")
+    if endpoint == "" { endpoint = baseUrl() }
+    pluralJobs := sampled == 1 ? "" : "s"
+
+    return Json {
+        title: "Gladia",
+        subtitle: "Speech-to-text workspace",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Endpoint",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "API Base", value: endpoint, copyable: true },
+                        Json { key: "Auth Header", value: "x-gladia-key" },
+                        Json { key: "Max Duration", value: "" + maxAudioMinutes() + " minutes per request" },
+                        Json { key: "Max File Size", value: "1000 MB" }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Activity (derived from recent history)",
+                children: [
+                    Json {
+                        kind: "text",
+                        content: "Gladia has no usage or quota endpoint. These figures are summed from the " + sampled + " most recent job" + pluralJobs + " returned by /v2/pre-recorded, not from a billing API, so they are a lower bound on real usage.",
+                        variant: "muted"
+                    },
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Jobs sampled", value: "" + sampled },
+                            Json { key: "Completed", value: "" + fields.num("doneJobs") },
+                            Json { key: "Errored", value: "" + fields.num("erroredJobs") },
+                            Json { key: "Queued / processing", value: "" + fields.num("runningJobs") },
+                            Json {
+                                key: "Billed time (sampled)",
+                                value: "" + roundTo(billed, 1) + " s (" + roundTo(billed / 60, 1) + " min)"
+                            },
+                            Json {
+                                key: "Audio duration (sampled)",
+                                value: "" + roundTo(audio, 1) + " s (" + roundTo(audio / 60, 1) + " min)"
+                            },
+                            Json { key: "Oldest job sampled", value: oldest == "" ? "—" : oldest },
+                            Json { key: "Live sessions sampled", value: "" + fields.num("liveSessions") },
+                            Json {
+                                key: "Live billed time (sampled)",
+                                value: "" + roundTo(liveBilled, 1) + " s (" + roundTo(liveBilled / 60, 1) + " min)"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() },
+        speechPanel: Json {
+            modes: ["stt"],
+            tabLabel: "Speech",
+            subtitle: "Transcribe a clip with Gladia's pre-recorded API",
+            helpText: "Gladia is asynchronous: the clip is uploaded, a job is created, and this panel polls it for up to " + round(maxPollWaitMs() / 1000) + " seconds. Diarization is on, so speaker labels appear in the word table. Limits are " + maxAudioMinutes() + " minutes and 1000 MB per request.",
+            languages: gladiaLanguageOptions(),
+            defaultLanguage: gladiaAutoLanguage(),
+            languageLabel: "Language",
+            models: gladiaModelOptions(),
+            defaultModel: gladiaDefaultModel(),
+            modelLabel: "Model",
+            acceptedAudioTypes: acceptedAudioTypes(),
+            maxAudioBytes: maxAudioBytes(),
+            transcribeLabel: "Transcribe"
+        }
+    }
+}
+
+func renderTranscriptionDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    status := fields.text("status")
+    transcript := outputs.text("__transcript__")
+    model := outputs.text("__model__")
+    errorCode := fields.num("errorCode")
+    isLive := resource.text("resourceTypeId") == "live-session"
+    streamFormat := fields.text("streamFormat")
+    completedAt := fields.text("completedAt")
+    languages := fields.text("languages")
+    kindVal := fields.get("kind").present() && fields.get("kind").kind() != "null" ? fields.text("kind") : "—"
+    filenameVal := fields.get("filename").present() && fields.get("filename").kind() != "null" ? fields.text("filename") : "—"
+    createdVal := fields.get("createdAt").present() && fields.get("createdAt").kind() != "null" ? fields.text("createdAt") : "—"
+    reqVal := fields.get("requestId").present() && fields.get("requestId").kind() != "null" ? fields.text("requestId") : "—"
+
+    var audioItems: Json[] = [
+        Json { key: "Duration", value: "" + roundTo(fields.num("audioDuration"), 2) + " s" },
+        Json { key: "Channels", value: "" + fields.num("channels") },
+        Json { key: "Billed Time", value: "" + roundTo(fields.num("billingTime"), 2) + " s" },
+        Json { key: "Processing Time", value: "" + roundTo(fields.num("transcriptionTime"), 2) + " s" },
+        Json { key: "Languages", value: languages == "" ? "—" : languages }
+    ]
+    if isLive {
+        audioItems.push(Json { key: "Stream Format", value: streamFormat == "" ? "—" : streamFormat })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Job",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Status", value: status == "" ? "—" : status },
+                    Json { key: "Kind", value: kindVal },
+                    Json { key: "Model", value: model == "" ? "—" : model },
+                    Json { key: "File", value: filenameVal },
+                    Json { key: "Created", value: createdVal },
+                    Json { key: "Completed", value: completedAt == "" ? "—" : completedAt },
+                    Json { key: "Request ID", value: reqVal, copyable: true }
+                ]
+            }]
+        },
+        Json {
+            kind: "section",
+            title: "Audio",
+            children: [Json { kind: "key-value-list", items: audioItems }]
+        }
+    ]
+
+    if status == "error" {
+        errSuffix := errorCode != 0 ? " with error_code " + errorCode + "." : "."
+        sections.push(Json {
+            kind: "section",
+            title: "Failure",
+            children: [Json {
+                kind: "text",
+                content: "Gladia returned status \"error\"" + errSuffix + " Failed jobs are reported as HTTP 200 with an error status, so the job body is the source of truth."
+            }]
+        })
+    }
+
+    var transcriptNode = Json {}
+    if transcript != "" {
+        transcriptNode = Json { kind: "text", content: transcript, variant: "body", copyable: true }
+    } else {
+        emptyMsg := status == "done"
+            ? "Gladia returned no transcript text for this job."
+            : isLive
+                ? "The transcript appears once the stream is closed and the session reaches status \"done\"."
+                : "The transcript appears once the job reaches status \"done\"."
+        transcriptNode = Json { kind: "text", content: emptyMsg, variant: "muted" }
+    }
+    sections.push(Json { kind: "section", title: "Transcript", children: [transcriptNode] })
+
+    prefix := isLive ? "Gladia live session" : "Gladia transcription"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: prefix + " · " + (status == "" ? "unknown" : status),
+        status: Json { kind: "status-dot", status: statusDot(status) },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+export func createGladiaClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json { "x-gladia-key": apiKey, Accept: "application/json" }
+
+    apiJson := (path: string, method: string, body: string) => {
+        return typedRestRequest(Json {
+            vendor: "Gladia",
+            url: baseUrl() + path,
+            errorPath: path,
+            method,
+            headers,
+            body,
+            contentType: "with-body",
+            caCert
+        }, http)
+    }
+
+    deleteJob := (path: string) => {
+        return typedRestRequest(Json {
+            vendor: "Gladia",
+            url: baseUrl() + path,
+            errorPath: path,
+            method: "DELETE",
+            headers,
+            contentType: "with-body",
+            responseAs: "text",
+            caCert
+        }, http)
+    }
+
+    uploadAudio := (audioBytes: Bytes, filename: string, mimeType: string) => {
+        boundary := "----InfrawrenchBoundary" + replace(uuid(), "-", "")
+        contentType := mimeType != "" ? mimeType : "application/octet-stream"
+        partHeader := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"" + sanitizeUploadFilename(filename) + "\"\r\nContent-Type: " + contentType + "\r\n\r\n"
+        trailer := "\r\n--" + boundary + "--\r\n"
+        bodyBytes := concatBytes([utf8(partHeader), audioBytes, utf8(trailer)])
+        uploadHeaders := Json {
+            "x-gladia-key": apiKey,
+            Accept: "application/json",
+            "Content-Type": "multipart/form-data; boundary=" + boundary
+        }
+        url := baseUrl() + "/v2/upload"
+        if http.requestBytes != null || http.request != null {
+            var req = Json {
+                url,
+                method: "POST",
+                headers: uploadHeaders
+            }
+            if caCert != "" {
+                req = req.set("caCert", jsonValue(caCert))
+            }
+            var res = Json {}
+            if http.requestBytes != null {
+                res = http.requestBytes(req, bodyBytes)
+            } else if http.request != null {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+                res = http.request(req)
+            }
+            if !res.present() {
+                return Json { ok: false, status: 0, error: "Gladia network error for /v2/upload" }
+            }
+            status := res.num("status")
+            rawBody := res.text("body")
+            if status < 200 || status >= 300 {
+                return Json { ok: false, status, error: "Gladia API error " + status + " for /v2/upload: " + rawBody }
+            }
+            return Json { ok: true, status, body: readJson(rawBody) }
+        }
+        res := fetchOnce(Json {
+            url,
+            method: "POST",
+            headers: uploadHeaders,
+            bodyBase64: bodyBytes.base64(),
+            maxBytes: 16777216,
+            timeoutMs: 60000
+        })
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Gladia network error for /v2/upload" }
+        }
+        status := res.num("status")
+        respBytes := fromBase64(res.text("bodyBase64"))
+        rawBody := respBytes.present() ? respBytes.text() : ""
+        if status < 200 || status >= 300 {
+            return Json { ok: false, status, error: "Gladia API error " + status + " for /v2/upload: " + rawBody }
+        }
+        return Json { ok: true, status, body: readJson(rawBody) }
+    }
+
+    // Returns Json { ok, incomplete, error, items }
+    walkJobs := (typeId: string, pageSize: number, maxPages: number, partial: bool, afterDate: string, beforeDate: string) => {
+        path := jobPath(typeId)
+        var out: Json[] = []
+        var offset = 0
+        var page = 0
+        for page < maxPages {
+            var qs = "?offset=" + offset + "&limit=" + pageSize
+            if afterDate != "" { qs = qs + "&after_date=" + encodeUrlComponent(afterDate) }
+            if beforeDate != "" { qs = qs + "&before_date=" + encodeUrlComponent(beforeDate) }
+            res := apiJson(path + qs, "GET", "")
+            if !res.flag("ok") {
+                return Json { ok: false, incomplete: false, status: res.num("status"), error: res.text("error") }
+            }
+            body := res.get("body")
+            itemsField := body.get("items")
+            var items: Json[] = []
+            if itemsField.kind() == "null" {
+                items = []
+            } else if itemsField.kind() == "array" {
+                items = itemsField.list()
+            } else {
+                return Json {
+                    ok: false,
+                    incomplete: true,
+                    status: 0,
+                    error: "Gladia API response for " + path + " field \"items\" is not a list"
+                }
+            }
+            for item in items { out.push(item) }
+            nextVal := body.get("next")
+            hasNext := nextVal.present() && nextVal.kind() != "null" && nextVal.asText() != ""
+            if !hasNext || items.length == 0 {
+                return Json { ok: true, incomplete: false, items: out }
+            }
+            offset = offset + items.length
+            page = page + 1
+        }
+        if partial {
+            return Json { ok: true, incomplete: false, items: out }
+        }
+        return Json {
+            ok: false,
+            incomplete: true,
+            status: 0,
+            error: "Gladia API list for " + path + " has more than Infrawrench reads (" + out.length + " items across " + maxPages + " pages)"
+        }
+    }
+
+    sampleJobs := (typeId: string) => {
+        res := walkJobs(typeId, 50, 4, true, "", "")
+        if res.flag("ok") { return res }
+        if res.flag("incomplete") { return res }
+        return Json { ok: true, incomplete: false, items: [] }
+    }
+
+    buildWorkspace := (accountId: string) => {
+        jobsRes := sampleJobs("transcription")
+        if !jobsRes.flag("ok") { return Json { ok: false, status: jobsRes.num("status"), error: jobsRes.text("error") } }
+        liveRes := sampleJobs("live-session")
+        if !liveRes.flag("ok") { return Json { ok: false, status: liveRes.num("status"), error: liveRes.text("error") } }
+        jobs := jobsRes.rows("items")
+        liveJobs := liveRes.rows("items")
+        var liveBilling = 0
+        for lj in liveJobs {
+            b := optNum(lj.get("result").get("metadata").get("billing_time"))
+            if b.kind() == "number" { liveBilling = liveBilling + b.asNum() }
+        }
+        var done = 0
+        var errored = 0
+        var running = 0
+        var billing = 0
+        var audio = 0
+        var oldest = ""
+        for j in jobs {
+            st := j.text("status")
+            if st == "done" { done = done + 1 }
+            else if st == "error" { errored = errored + 1 }
+            else { running = running + 1 }
+
+            meta := j.get("result").get("metadata")
+            b := optNum(meta.get("billing_time"))
+            if b.kind() == "number" { billing = billing + b.asNum() }
+
+            fDur := optNum(j.get("file").get("audio_duration"))
+            mDur := optNum(meta.get("audio_duration"))
+            if fDur.kind() == "number" { audio = audio + fDur.asNum() }
+            else if mDur.kind() == "number" { audio = audio + mDur.asNum() }
+
+            cAt := j.text("created_at")
+            if cAt != "" && (oldest == "" || cAt < oldest) { oldest = cAt }
+        }
+        timestamp := isoFromMillis(now())
+        item := Json {
+            id: accountId + ":workspace:" + workspaceId(),
+            pluginId: "gladia",
+            resourceTypeId: "workspace",
+            accountId,
+            displayName: "Gladia",
+            externalId: workspaceId(),
+            fields: Json {
+                endpoint: baseUrl(),
+                recentJobs: jobs.length,
+                doneJobs: done,
+                erroredJobs: errored,
+                runningJobs: running,
+                sampledBillingTime: roundTo(billing, 2),
+                sampledAudioDuration: roundTo(audio, 2),
+                oldestSampledAt: oldest,
+                liveSessions: liveJobs.length,
+                sampledLiveBillingTime: roundTo(liveBilling, 2)
+            },
+            resolvedOutputs: Json { endpoint: baseUrl() },
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+        return Json { ok: true, item }
+    }
+
+    fetchJob := (jobId: string, typeId: string) => {
+        return apiJson(jobPath(typeId) + "/" + encodeUrlComponent(jobId), "GET", "")
+    }
+
+    fetchResource := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "workspace" { return buildWorkspace(accountId) }
+        if isJobType(typeId) {
+            res := fetchJob(extractJobId(resourceId), typeId)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, item: mapJob(accountId, res.get("body"), typeId) }
+        }
+        return Json { ok: false, status: 0, error: "Gladia plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+    caps.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != "workspace" {
+            return ClientReply.Err("Gladia plugin: cannot transcribe audio for type \"" + typeId + "\"", 0)
+        }
+        modelRaw := payload.text("modelId")
+        model := modelRaw != "" ? modelRaw : gladiaDefaultModel()
+        lang := payload.text("language")
+        refusal := solaria3LanguageError(model, lang)
+        if refusal != "" { return ClientReply.Err(refusal, 0) }
+
+        var b64 = replace(payload.text("audioBase64"), "\r", "")
+        b64 = replace(b64, "\n", "")
+        b64 = replace(b64, " ", "")
+        b64 = replace(b64, "\t", "")
+        audioBytes := fromBase64(b64)
+        if !audioBytes.present() || audioBytes.size() == 0 {
+            return ClientReply.Err("Gladia plugin: empty audio payload", 0)
+        }
+        if audioBytes.size() > maxAudioBytes() {
+            return ClientReply.Err("Gladia plugin: clip is " + audioBytes.size() + " bytes, over the documented " + maxAudioBytes() + "-byte limit", 0)
+        }
+
+        started := now()
+        fileName := payload.text("fileName")
+        if fileName == "" { fileName = "clip" }
+        uploadRes := uploadAudio(audioBytes, fileName, payload.text("mimeType"))
+        if !uploadRes.flag("ok") { return ClientReply.Err(uploadRes.text("error"), uploadRes.num("status")) }
+        audioUrl := uploadRes.get("body").text("audio_url")
+        if audioUrl == "" { return ClientReply.Err("Gladia plugin: /v2/upload returned no audio_url", 0) }
+
+        var initBody = Json { audio_url: audioUrl, diarization: true, model }
+        if lang != "" && lang != gladiaAutoLanguage() {
+            initBody = initBody.set("language_config", Json { languages: [lang], code_switching: false })
+        }
+
+        langNote := undocumentedLanguageNote(model, lang)
+        initRes := apiJson("/v2/pre-recorded", "POST", initBody.encode())
+        if !initRes.flag("ok") {
+            msg := initRes.text("error")
+            if langNote != "" && isRefusal(initRes.num("status")) {
+                return ClientReply.Err(msg + " " + langNote, initRes.num("status"))
+            }
+            return ClientReply.Err(msg, initRes.num("status"))
+        }
+        jobId := initRes.get("body").text("id")
+        if jobId == "" { return ClientReply.Err("Gladia plugin: /v2/pre-recorded returned no job id", 0) }
+
+        deadline := now() + maxPollWaitMs()
+        var finishedJob = Json {}
+        var donePolling = false
+        for !donePolling {
+            pollRes := fetchJob(jobId, "transcription")
+            if !pollRes.flag("ok") { return ClientReply.Err(pollRes.text("error"), pollRes.num("status")) }
+            job := pollRes.get("body")
+            st := job.text("status")
+            if st == "done" {
+                finishedJob = job
+                donePolling = true
+            } else if st == "error" {
+                codeVal := optNum(job.get("error_code"))
+                codeText := codeVal.kind() == "number" ? " (error_code " + codeVal.asNum() + ")" : ""
+                noteSuffix := langNote != "" && (codeVal.kind() != "number" || isRefusal(codeVal.asNum())) ? " " + langNote : ""
+                return ClientReply.Err("Gladia transcription " + jobId + " failed" + codeText + ". Gladia reports failures as HTTP 200 with status \"error\"; check the job in the Gladia dashboard for detail." + noteSuffix, 0)
+            } else {
+                if now() + pollIntervalMs() > deadline {
+                    stLabel := st == "" ? "queued" : st
+                    return ClientReply.Err("Gladia transcription " + jobId + " was still \"" + stLabel + "\" after " + round(maxPollWaitMs() / 1000) + " s. The job is still running; open it under Transcriptions once it finishes.", 0)
+                }
+                sleep(pollIntervalMs())
+            }
+        }
+
+        elapsedMs := now() - started
+        transcription := finishedJob.get("result").get("transcription")
+        metadata := finishedJob.get("result").get("metadata")
+        utterances := transcription.rows("utterances")
+        var words: Json[] = []
+        var confSum = 0
+        var confCount = 0
+        for utt in utterances {
+            spkVal := optNum(utt.get("speaker"))
+            speaker := spkVal.kind() == "number" ? "Speaker " + spkVal.asNum() : ""
+            cVal := optNum(utt.get("confidence"))
+            if cVal.kind() == "number" {
+                confSum = confSum + cVal.asNum()
+                confCount = confCount + 1
+            }
+            for w in utt.rows("words") {
+                txt := w.text("word")
+                if txt == "" { continue }
+                var wordObj = Json { text: txt }
+                sVal := optNum(w.get("start"))
+                eVal := optNum(w.get("end"))
+                if sVal.kind() == "number" { wordObj = wordObj.set("start", sVal) }
+                if eVal.kind() == "number" { wordObj = wordObj.set("end", eVal) }
+                if speaker != "" { wordObj = wordObj.set("speaker", jsonValue(speaker)) }
+                words.push(wordObj)
+            }
+        }
+
+        durVal := optNum(metadata.get("audio_duration"))
+        billVal := optNum(metadata.get("billing_time"))
+        langs := transcription.rows("languages")
+        detectedLang := langs.length > 0 ? langs[0].asText() : ""
+
+        var summaryParts: string[] = [model]
+        if durVal.kind() == "number" { summaryParts.push("" + roundTo(durVal.asNum(), 1) + " s of audio") }
+        if billVal.kind() == "number" { summaryParts.push("" + roundTo(billVal.asNum(), 1) + " s billed") }
+        summaryParts.push("" + roundTo(elapsedMs / 1000, 1) + " s round-trip")
+        if langNote != "" { summaryParts.push(langNote) }
+
+        var out = Json {
+            text: transcription.text("full_transcript"),
+            summary: join(summaryParts, " · "),
+            requestId: jobId
+        }
+        if detectedLang != "" { out = out.set("language", jsonValue(detectedLang)) }
+        if durVal.kind() == "number" { out = out.set("durationSeconds", durVal) }
+        if confCount > 0 { out = out.set("confidence", jsonValue(confSum / confCount)) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "workspace" {
+                ws := buildWorkspace(accountId)
+                if !ws.flag("ok") { return ClientReply.Err(ws.text("error"), ws.num("status")) }
+                return ClientReply.Ok(jsonValue([ws.get("item")]))
+            }
+            if isJobType(typeId) {
+                res := walkJobs(typeId, 50, 1000, false, "", "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for job in res.rows("items") {
+                    out.push(mapJob(accountId, job, typeId))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Err("Gladia plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId == "workspace" && outputKey == "endpoint" {
+                return ClientReply.Ok(jsonValue(baseUrl()))
+            }
+            if isJobType(typeId) {
+                id := extractJobId(resourceId)
+                if outputKey == "transcriptionId" || outputKey == "sessionId" {
+                    return ClientReply.Ok(jsonValue(id))
+                }
+                if outputKey == "resultUrl" {
+                    return ClientReply.Ok(jsonValue(baseUrl() + jobPath(typeId) + "/" + id))
+                }
+                if outputKey == "fullTranscript" {
+                    res := fetchJob(id, typeId)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(jsonValue(res.get("body").get("result").get("transcription").text("full_transcript")))
+                }
+            }
+            return ClientReply.Err("Gladia plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            res := fetchResource(resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fields := res.get("item").get("fields")
+            if resourceTypeId == "workspace" {
+                billed := fields.num("sampledBillingTime")
+                errored := fields.num("erroredJobs")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Recent jobs", value: "" + fields.num("recentJobs") },
+                    Json { label: "Billed (sampled)", value: "" + roundTo(billed / 60, 1) + " min" },
+                    Json { label: "Errored", value: "" + errored, variant: errored > 0 ? "status-degraded" : "default" }
+                ]))
+            }
+            if isJobType(resourceTypeId) {
+                st := fields.text("status")
+                variant := st == "error" ? "status-error" : st == "done" ? "status-healthy" : "default"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: st, variant },
+                    Json { label: "Duration", value: "" + roundTo(fields.num("audioDuration"), 1) + " s" },
+                    Json { label: "Billed", value: "" + roundTo(fields.num("billingTime"), 1) + " s" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if !isJobType(typeId) {
+                return ClientReply.Err("Gladia plugin: cannot delete type \"" + typeId + "\"", 0)
+            }
+            jobId := extractJobId(resourceId)
+            if jobId == "" {
+                return ClientReply.Err("Gladia plugin: no job id in \"" + resourceId + "\", nothing deleted", 0)
+            }
+            res := deleteJob(jobPath(typeId) + "/" + encodeUrlComponent(jobId))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "workspace" { return ClientReply.Ok(jsonValue([])) }
+            endRaw := optNum(timeRange.get("endMs"))
+            endMs := endRaw.kind() == "number" ? endRaw.asNum() : now()
+            startRaw := optNum(timeRange.get("startMs"))
+            startMs := startRaw.kind() == "number" ? startRaw.asNum() : endMs - 30 * dayMs()
+
+            afterDate := isoFromMillis(startMs)
+            beforeDate := isoFromMillis(endMs)
+
+            jobsRes := walkJobs("transcription", 100, 20, true, afterDate, beforeDate)
+            if !jobsRes.flag("ok") { return ClientReply.Err(jobsRes.text("error"), jobsRes.num("status")) }
+            jobs := jobsRes.rows("items")
+
+            liveRes := walkJobs("live-session", 100, 20, true, afterDate, beforeDate)
+            if !liveRes.flag("ok") && liveRes.flag("incomplete") {
+                return ClientReply.Err(liveRes.text("error"), liveRes.num("status"))
+            }
+            live := liveRes.flag("ok") ? liveRes.rows("items") : []
+
+            var stamps: number[] = []
+            var t = floor(startMs / dayMs()) * dayMs()
+            for t <= endMs {
+                stamps.push(t)
+                t = t + dayMs()
+            }
+
+            dayOf := (job: Json) => {
+                at := isoMillis(job.text("created_at"))
+                if !finite(at) || at < startMs || at > endMs { return -1 }
+                return floor(at / dayMs()) * dayMs()
+            }
+
+            billedMins := (job: Json) => {
+                b := optNum(job.get("result").get("metadata").get("billing_time"))
+                return b.kind() == "number" ? b.asNum() / 60 : 0
+            }
+
+            buildLine := (label: string, unit: string, buckets: Dict<number>) => {
+                var pts: Json[] = []
+                for st in stamps {
+                    pts.push(Json { timestamp: st, value: roundTo(buckets.getOr("" + st, 0), 2) })
+                }
+                return Json { label, unit, points: pts }
+            }
+
+            countBuckets := dict<number>()
+            failBuckets := dict<number>()
+            billedBuckets := dict<number>()
+            procSum := dict<number>()
+            procCount := dict<number>()
+            var procDays: number[] = []
+            var distinctModels: string[] = []
+
+            for job in jobs {
+                m := job.get("request_params").text("model")
+                if m != "" && !includes(distinctModels, m) { distinctModels.push(m) }
+                d := dayOf(job)
+                if d < 0 { continue }
+                dk := "" + d
+                countBuckets.put(dk, countBuckets.getOr(dk, 0) + 1)
+                if job.text("status") == "error" {
+                    failBuckets.put(dk, failBuckets.getOr(dk, 0) + 1)
+                }
+                billedBuckets.put(dk, billedBuckets.getOr(dk, 0) + billedMins(job))
+
+                procSec := optNum(job.get("result").get("metadata").get("transcription_time"))
+                if job.text("status") == "done" && procSec.kind() == "number" {
+                    if !procCount.has(dk) { procDays.push(d) }
+                    procSum.put(dk, procSum.getOr(dk, 0) + procSec.asNum())
+                    procCount.put(dk, procCount.getOr(dk, 0) + 1)
+                }
+            }
+
+            var series: Json[] = [
+                buildLine("Transcriptions", "count", countBuckets),
+                buildLine("Failed transcriptions", "count", failBuckets),
+                buildLine("Billed minutes", "minutes", billedBuckets)
+            ]
+
+            if distinctModels.length > 1 {
+                for model in sorted(distinctModels, compareText) {
+                    mBuckets := dict<number>()
+                    for job in jobs {
+                        if job.get("request_params").text("model") != model { continue }
+                        d := dayOf(job)
+                        if d < 0 { continue }
+                        dk := "" + d
+                        mBuckets.put(dk, mBuckets.getOr(dk, 0) + billedMins(job))
+                    }
+                    series.push(buildLine("Billed minutes: " + model, "minutes", mBuckets))
+                }
+            }
+
+            if procDays.length > 0 {
+                var procPts: Json[] = []
+                for d in sorted(procDays, (a: number, b: number) => a - b) {
+                    dk := "" + d
+                    avg := procSum.getOr(dk, 0) / procCount.getOr(dk, 1)
+                    procPts.push(Json { timestamp: d, value: roundTo(avg, 1) })
+                }
+                series.push(Json { label: "Avg processing time", unit: "seconds", points: procPts })
+            }
+
+            liveCountBuckets := dict<number>()
+            liveBilledBuckets := dict<number>()
+            var hasLiveInWindow = false
+            for lj in live {
+                d := dayOf(lj)
+                if d < 0 { continue }
+                hasLiveInWindow = true
+                dk := "" + d
+                liveCountBuckets.put(dk, liveCountBuckets.getOr(dk, 0) + 1)
+                liveBilledBuckets.put(dk, liveBilledBuckets.getOr(dk, 0) + billedMins(lj))
+            }
+            if hasLiveInWindow {
+                series.push(buildLine("Live sessions", "count", liveCountBuckets))
+                series.push(buildLine("Live billed minutes", "minutes", liveBilledBuckets))
+            }
+
+            return ClientReply.Ok(jsonValue(series))
+        },
+        renderSidebarItem: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            st := isJobType(typeId) ? statusDot(resource.get("fields").text("status")) : "info"
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: st }
+            }
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "workspace" { return ClientReply.Ok(renderWorkspaceDetail(resource)) }
+            if isJobType(typeId) { return ClientReply.Ok(renderTranscriptionDetail(resource)) }
+            return ClientReply.Ok(Json {
+                title: resource.text("displayName"),
+                subtitle: typeId,
+                status: Json { kind: "status-dot", status: "info" },
+                sections: [Json {
+                    kind: "section",
+                    title: "Resource",
+                    children: [Json { kind: "text", content: typeId }]
+                }],
+                headerActions: []
+            })
+        },
+        capabilities: caps
+    }
+}

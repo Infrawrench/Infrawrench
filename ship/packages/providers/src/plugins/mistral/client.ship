@@ -1,0 +1,1649 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, toLower, toUpper, replace } from "std/str"
+import { finite, fixed, round, parseNumber } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { fromBase64 } from "std/bytes"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import { numberText } from "std/intl"
+import { fetchOnce } from "std/host"
+import {
+    buildMultipartBody,
+    externalIdOf,
+    formatBytes,
+    joinSubtitle,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedApiGet, typedApiPost, typedApiPatch, typedApiDelete } from "@infrawrench/ship-plugin-base/typed_api_client"
+import {
+    mistralBaseUrl,
+    dataApiConfig,
+    v2ApiConfig,
+    adminApiConfig,
+    isRouteGone,
+    fetchNumberedPages,
+    fetchTokenPages,
+    fetchOffsetPages
+} from "./api"
+import { mapAgent, mapLibrary, renderAgentDetail, renderLibraryDetail } from "./agents"
+import {
+    observabilityWindowMs,
+    observabilityLogLines,
+    fetchObservabilitySeries,
+    fetchObservabilityLogs
+} from "./observability"
+import { fetchMistralCostData } from "./costs"
+
+func maxAudioBytes() number { return 25 * 1024 * 1024 }
+func maxTtsCharacters() number { return 4000 }
+func fallbackSttModel() string { return "voxtral-mini-latest" }
+func fallbackTtsModel() string { return "voxtral-mini-tts-2603" }
+func maxFilePages() number { return 500 }
+func maxAgentPageSize() number { return 1000 }
+func maxAgentPages() number { return 50 }
+
+func batchEndpoints() string[] {
+    return [
+        "/v1/chat/completions",
+        "/v1/embeddings",
+        "/v1/fim/completions",
+        "/v1/moderations",
+        "/v1/chat/moderations",
+        "/v1/ocr",
+        "/v1/classifications",
+        "/v1/chat/classifications",
+        "/v1/conversations",
+        "/v1/audio/transcriptions"
+    ]
+}
+
+func sttLanguages() Json[] {
+    return [
+        Json { id: "", label: "Auto-detect" },
+        Json { id: "en", label: "English" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "zh", label: "Chinese" },
+        Json { id: "ru", label: "Russian" }
+    ]
+}
+
+func acceptedAudioTypes() string[] {
+    return [
+        "audio/flac",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/m4a",
+        "audio/ogg",
+        "audio/wav",
+        "audio/webm",
+        ".flac",
+        ".mp3",
+        ".mp4",
+        ".m4a",
+        ".ogg",
+        ".wav",
+        ".webm"
+    ]
+}
+
+func extensionFor(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" { return "webm" }
+    if base == "audio/ogg" { return "ogg" }
+    if base == "audio/mp4" { return "mp4" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave" { return "wav" }
+    if base == "audio/flac" || base == "audio/x-flac" { return "flac" }
+    if base == "audio/m4a" || base == "audio/x-m4a" { return "m4a" }
+    return "webm"
+}
+
+func padBase64(b64: string) string {
+    cleaned := replace(replace(replace(b64, "\n", ""), "\r", ""), " ", "")
+    rem := len(cleaned) % 4
+    if rem == 2 { return cleaned + "==" }
+    if rem == 3 { return cleaned + "=" }
+    return cleaned
+}
+
+func isTtsModel(id: string) bool {
+    return testPattern("tts", "i", id)
+}
+
+func isSttModel(id: string) bool {
+    return testPattern("voxtral", "i", id) && !isTtsModel(id)
+}
+
+func epochToIso(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    return isoFromMillis(val.asNum() * 1000)
+}
+
+func speakerLabel(val: Json) string {
+    if !val.present() { return "" }
+    s := val.asText()
+    if s == "" { return "" }
+    return testPattern("^\\d+$", "", s) ? "Speaker " + s : s
+}
+
+func splitList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func joinJsonStrings(rows: Json[], sep: string) string {
+    var out: string[] = []
+    for r in rows {
+        s := r.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, sep)
+}
+
+func textOrDash(val: string) string {
+    return val != "" ? val : "—"
+}
+
+func formatInt(n: number) string {
+    return numberText(n, "en-US", "", -1, -1)
+}
+
+func jobStatusDot(status: string) string {
+    up := toUpper(status)
+    if up == "SUCCESS" || up == "SUCCEEDED" || up == "DONE" { return "healthy" }
+    if up == "FAILED" || up == "FAILED_VALIDATION" || up == "TIMEOUT_EXCEEDED" { return "error" }
+    if up == "CANCELLED" || up == "CANCELLATION_REQUESTED" { return "degraded" }
+    if up == "QUEUED" || up == "RUNNING" || up == "STARTED" || up == "VALIDATED" { return "provisioning" }
+    return "info"
+}
+
+func isFineTuned(resource: Json) bool {
+    f := resource.get("fields")
+    modelType := f.text("type")
+    id := f.text("modelId") != "" ? f.text("modelId") : resource.text("externalId")
+    return modelType == "fine-tuned" || startsWith(id, "ft:") || f.text("job") != ""
+}
+
+func fineTunedModelActions(archived: bool) Json[] {
+    toggleAction := archived
+        ? Json {
+            kind: "action",
+            label: "Unarchive",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "unarchive",
+                successMessage: "Model unarchived."
+            }
+        }
+        : Json {
+            kind: "action",
+            label: "Archive",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "archive",
+                confirmMessage: "Archive this fine-tuned model? It stops being listed for inference until unarchived.",
+                successMessage: "Model archived."
+            }
+        }
+    deleteAction := Json {
+        kind: "action",
+        label: "Delete model",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "delete-model",
+            destructive: true,
+            confirmMessage: "Permanently delete this fine-tuned model? Requests that name it will fail, and it cannot be restored.",
+            successMessage: "Model deleted."
+        }
+    }
+    return [toggleAction, deleteAction]
+}
+
+func mapModel(accountId: string, model: Json, nowIso: string) Json {
+    id := model.text("id")
+    caps := model.get("capabilities")
+    capsStr := caps.kind() == "object" ? caps.encode() : "{}"
+    created := epochToIso(model.get("created"))
+    name := model.text("name")
+    return Json {
+        id: accountId + ":mistral-model:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-model",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            modelId: id,
+            name,
+            "type": model.text("type"),
+            ownedBy: model.text("owned_by"),
+            maxContextLength: model.num("max_context_length"),
+            capabilities: capsStr,
+            aliases: joinJsonStrings(model.rows("aliases"), ", "),
+            archived: model.flag("archived"),
+            job: model.text("job"),
+            created
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapVoice(accountId: string, voice: Json, nowIso: string) Json {
+    id := voice.text("id")
+    name := voice.text("name")
+    createdAt := voice.text("created_at")
+    return Json {
+        id: accountId + ":mistral-voice:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-voice",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            voiceId: id,
+            name,
+            slug: voice.text("slug"),
+            gender: voice.text("gender"),
+            age: voice.num("age"),
+            languages: joinJsonStrings(voice.rows("languages"), ", "),
+            description: voice.text("description"),
+            tags: joinJsonStrings(voice.rows("tags"), ", "),
+            custom: voice.text("user_id") != "",
+            createdAt
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapFile(accountId: string, file: Json, nowIso: string) Json {
+    id := file.text("id")
+    filename := file.text("filename")
+    createdAt := epochToIso(file.get("created_at"))
+    return Json {
+        id: accountId + ":mistral-file:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-file",
+        accountId,
+        displayName: filename != "" ? filename : id,
+        externalId: id,
+        fields: Json {
+            fileId: id,
+            filename,
+            purpose: file.text("purpose"),
+            sampleType: file.text("sample_type"),
+            source: file.text("source"),
+            bytes: file.num("bytes"),
+            numLines: file.num("num_lines"),
+            mimetype: file.text("mimetype"),
+            createdAt
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapFineTuningJob(accountId: string, job: Json, nowIso: string) Json {
+    id := job.text("id")
+    var trainFiles: string[] = []
+    for entry in job.rows("training_files") {
+        if entry.kind() == "string" && entry.asText() != "" {
+            trainFiles.push(entry.asText())
+        } else if entry.kind() == "object" && entry.text("file_id") != "" {
+            trainFiles.push(entry.text("file_id"))
+        }
+    }
+    name := job.text("name")
+    ftModel := job.text("fine_tuned_model")
+    displayName := name != "" ? name : (ftModel != "" ? ftModel : id)
+    createdAt := epochToIso(job.get("created_at"))
+    modifiedAt := epochToIso(job.get("modified_at"))
+    return Json {
+        id: accountId + ":mistral-fine-tuning-job:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-fine-tuning-job",
+        accountId,
+        displayName,
+        externalId: id,
+        fields: Json {
+            jobId: id,
+            name,
+            model: job.text("model"),
+            fineTunedModel: ftModel,
+            status: job.text("status"),
+            jobType: job.text("job_type"),
+            suffix: job.text("suffix"),
+            trainingFiles: join(trainFiles, ", "),
+            validationFiles: joinJsonStrings(job.rows("validation_files"), ", "),
+            trainedTokens: job.num("trained_tokens"),
+            autoStart: job.flag("auto_start"),
+            createdAt,
+            modifiedAt
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapBatchJob(accountId: string, job: Json, nowIso: string) Json {
+    id := job.text("id")
+    createdAt := epochToIso(job.get("created_at"))
+    return Json {
+        id: accountId + ":mistral-batch-job:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-batch-job",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields: Json {
+            jobId: id,
+            status: job.text("status"),
+            endpoint: job.text("endpoint"),
+            model: job.text("model"),
+            inputFiles: joinJsonStrings(job.rows("input_files"), ", "),
+            outputFile: job.text("output_file"),
+            errorFile: job.text("error_file"),
+            totalRequests: job.num("total_requests"),
+            completedRequests: job.num("completed_requests"),
+            succeededRequests: job.num("succeeded_requests"),
+            failedRequests: job.num("failed_requests"),
+            createdAt,
+            startedAt: epochToIso(job.get("started_at")),
+            completedAt: epochToIso(job.get("completed_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapApiKey(accountId: string, keyObj: Json, nowIso: string) Json {
+    id := keyObj.text("key_id")
+    name := keyObj.text("name")
+    hidden := keyObj.text("hidden_key")
+    displayName := name != "" ? name : (hidden != "" ? hidden : id)
+    createdAt := keyObj.text("created_at")
+    return Json {
+        id: accountId + ":mistral-api-key:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-api-key",
+        accountId,
+        displayName,
+        externalId: id,
+        fields: Json {
+            keyId: id,
+            name,
+            hiddenKey: hidden,
+            workspaceName: keyObj.text("workspace_name"),
+            workspaceId: keyObj.text("workspace_id"),
+            product: keyObj.text("product"),
+            createdBy: keyObj.text("created_by"),
+            createdAt,
+            lastUsed: keyObj.text("last_used"),
+            expirationDate: keyObj.text("expiration_date")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func buildSpeechPanel(resource: Json, currentVoiceId: string) Json {
+    outputs := resource.get("resolvedOutputs")
+    voicesRaw := outputs.text("__voices__")
+    audioRaw := outputs.text("__audioModels__")
+    voicesList := voicesRaw != "" ? readJson(voicesRaw) : jsonValue([])
+    audioObj := audioRaw != "" ? readJson(audioRaw) : Json {}
+
+    var sttModels: string[] = []
+    if audioObj.kind() == "object" {
+        for m in audioObj.rows("stt") {
+            if m.asText() != "" { sttModels.push(m.asText()) }
+        }
+    }
+    if sttModels.length == 0 { sttModels.push(fallbackSttModel()) }
+
+    var ttsModels: string[] = []
+    if audioObj.kind() == "object" {
+        for m in audioObj.rows("tts") {
+            if m.asText() != "" { ttsModels.push(m.asText()) }
+        }
+    }
+    if ttsModels.length == 0 { ttsModels.push(fallbackTtsModel()) }
+
+    var models: Json[] = []
+    var modelIds: string[] = []
+    for id in sttModels {
+        models.push(Json { id, label: id, description: "Transcription (Voxtral)" })
+        modelIds.push(id)
+    }
+    for id in ttsModels {
+        models.push(Json { id, label: id, description: "Speech synthesis (Voxtral TTS)" })
+        modelIds.push(id)
+    }
+
+    var voiceOptions: Json[] = []
+    var voiceIds: string[] = []
+    if voicesList.kind() == "array" {
+        for v in voicesList.list() {
+            vid := v.text("id")
+            if vid == "" { continue }
+            var descParts: string[] = []
+            if v.text("gender") != "" { descParts.push(v.text("gender")) }
+            langs := joinJsonStrings(v.rows("languages"), "/")
+            if langs != "" { descParts.push(langs) }
+            if v.text("description") != "" { descParts.push(v.text("description")) }
+            desc := descParts.length > 0 ? join(descParts, " · ") : vid
+            voiceOptions.push(Json {
+                id: vid,
+                label: v.text("name") != "" ? v.text("name") : vid,
+                description: desc
+            })
+            voiceIds.push(vid)
+        }
+    }
+
+    resModelId := resource.get("fields").text("modelId")
+    defaultModel := includes(modelIds, resModelId) ? resModelId : sttModels[0]
+    var defaultVoice = ""
+    if currentVoiceId != "" && includes(voiceIds, currentVoiceId) {
+        defaultVoice = currentVoiceId
+    } else if currentVoiceId != "" {
+        defaultVoice = currentVoiceId
+    } else if voiceIds.length > 0 {
+        defaultVoice = voiceIds[0]
+    }
+
+    var panel = Json {
+        modes: ["tts", "stt"],
+        subtitle: "Voxtral transcription and speech synthesis",
+        helpText: "Transcription runs with speaker diarisation on, so the word table carries speaker labels. Synthesis returns base64 mp3.",
+        models,
+        defaultModel,
+        modelLabel: "Model",
+        languages: sttLanguages(),
+        defaultLanguage: "",
+        maxCharacters: maxTtsCharacters(),
+        maxAudioBytes: maxAudioBytes(),
+        acceptedAudioTypes: acceptedAudioTypes()
+    }
+    if voiceOptions.length > 0 { panel = panel.set("voices", jsonValue(voiceOptions)) }
+    if defaultVoice != "" { panel = panel.set("defaultVoice", jsonValue(defaultVoice)) }
+    return panel
+}
+
+func renderModelDetail(resource: Json) Json {
+    f := resource.get("fields")
+    capsRaw := f.text("capabilities")
+    caps := capsRaw != "" ? readJson(capsRaw) : Json {}
+    contextLen := f.num("maxContextLength")
+    archived := f.flag("archived")
+
+    var capNode = Json {
+        kind: "text",
+        variant: "muted",
+        content: "No capability flags reported for this model."
+    }
+    if caps.kind() == "object" && caps.keys().length > 0 {
+        var rows: Json[] = []
+        for k in caps.keys() {
+            rows.push(Json {
+                cells: Json {
+                    capability: replace(k, "_", " "),
+                    supported: caps.flag(k) ? "Yes" : "No"
+                }
+            })
+        }
+        capNode = Json {
+            kind: "table",
+            emphasizeFirstColumn: true,
+            columns: [
+                Json { key: "capability", label: "Capability" },
+                Json { key: "supported", label: "Supported" }
+            ],
+            rows
+        }
+    }
+
+    var statusNode = Json {
+        kind: "status-dot",
+        status: archived ? "degraded" : "healthy"
+    }
+    if archived { statusNode = statusNode.set("label", jsonValue("Archived")) }
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if isFineTuned(resource) {
+        for act in fineTunedModelActions(archived) { headerActions.push(act) }
+    }
+
+    modelType := f.text("type")
+    subtitleType := modelType != "" ? modelType : "base"
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Mistral Model · " + subtitleType,
+        status: statusNode,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Model",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Model ID", value: textOrDash(f.text("modelId")) },
+                            Json { key: "Type", value: textOrDash(f.text("type")) },
+                            Json { key: "Owned By", value: textOrDash(f.text("ownedBy")) },
+                            Json { key: "Max Context Length", value: contextLen > 0 ? formatInt(contextLen) + " tokens" : "—" },
+                            Json { key: "Aliases", value: textOrDash(f.text("aliases")) },
+                            Json { key: "Fine-Tuning Job", value: textOrDash(f.text("job")) }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Capabilities",
+                children: [capNode]
+            }
+        ],
+        headerActions,
+        speechPanel: buildSpeechPanel(resource, ""),
+        metricsCapability: Json { defaultTimeRangeMs: observabilityWindowMs() },
+        logs: Json { defaultTailLines: observabilityLogLines() }
+    }
+}
+
+func renderVoiceDetail(resource: Json) Json {
+    f := resource.get("fields")
+    voiceId := f.text("voiceId") != "" ? f.text("voiceId") : resource.text("externalId")
+    custom := f.flag("custom")
+
+    var children: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Voice ID", value: textOrDash(voiceId) },
+                Json { key: "Name", value: textOrDash(f.text("name")) },
+                Json { key: "Slug", value: textOrDash(f.text("slug")) },
+                Json { key: "Gender", value: textOrDash(f.text("gender")) },
+                Json { key: "Languages", value: textOrDash(f.text("languages")) },
+                Json { key: "Tags", value: textOrDash(f.text("tags")) },
+                Json { key: "Description", value: textOrDash(f.text("description")) },
+                Json { key: "Created", value: textOrDash(f.text("createdAt")) }
+            ]
+        }
+    ]
+    if !custom {
+        children.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Preset voices can be used but not edited or deleted."
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Mistral Voice · " + (custom ? "Workspace clone" : "Preset"),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json { kind: "section", title: "Voice", children }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ],
+        speechPanel: buildSpeechPanel(resource, voiceId)
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    f := resource.get("fields")
+    byteSize := f.num("bytes")
+    linesCount := f.num("numLines")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Mistral File", f.text("purpose")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "File",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "File ID", value: textOrDash(f.text("fileId")) },
+                            Json { key: "Filename", value: textOrDash(f.text("filename")) },
+                            Json { key: "Purpose", value: textOrDash(f.text("purpose")) },
+                            Json { key: "Sample Type", value: textOrDash(f.text("sampleType")) },
+                            Json { key: "Source", value: textOrDash(f.text("source")) },
+                            Json { key: "Size", value: byteSize > 0 ? formatBytes(byteSize) : "—" },
+                            Json { key: "Lines", value: linesCount > 0 ? formatInt(linesCount) : "—" },
+                            Json { key: "MIME Type", value: textOrDash(f.text("mimetype")) },
+                            Json { key: "Created", value: textOrDash(f.text("createdAt")) }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderFineTuningJobDetail(resource: Json) Json {
+    f := resource.get("fields")
+    status := f.text("status")
+    fineTuned := f.text("fineTunedModel")
+    trained := f.num("trainedTokens")
+
+    var statusNode = Json { kind: "status-dot", status: jobStatusDot(status) }
+    if status != "" { statusNode = statusNode.set("label", jsonValue(status)) }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Job",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Job ID", value: textOrDash(f.text("jobId")) },
+                        Json { key: "Status", value: textOrDash(status) },
+                        Json { key: "Base Model", value: textOrDash(f.text("model")) },
+                        Json { key: "Job Type", value: textOrDash(f.text("jobType")) },
+                        Json { key: "Suffix", value: textOrDash(f.text("suffix")) },
+                        Json { key: "Trained Tokens", value: trained > 0 ? formatInt(trained) : "—" },
+                        Json { key: "Created", value: textOrDash(f.text("createdAt")) },
+                        Json { key: "Modified", value: textOrDash(f.text("modifiedAt")) }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Datasets",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Training Files", value: textOrDash(f.text("trainingFiles")) },
+                        Json { key: "Validation Files", value: textOrDash(f.text("validationFiles")) }
+                    ]
+                }
+            ]
+        }
+    ]
+    if fineTuned != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Resulting Model",
+            children: [
+                Json { kind: "text", variant: "mono", copyable: true, content: fineTuned }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Mistral Fine-Tuning", f.text("model")]),
+        status: statusNode,
+        sections,
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderBatchJobDetail(resource: Json) Json {
+    f := resource.get("fields")
+    status := f.text("status")
+    upStatus := toUpper(status)
+    cancellable := upStatus == "QUEUED" || upStatus == "RUNNING"
+
+    var statusNode = Json { kind: "status-dot", status: jobStatusDot(status) }
+    if status != "" { statusNode = statusNode.set("label", jsonValue(status)) }
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if cancellable {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel job",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this batch job? Requests already processed are still billed.",
+                successMessage: "Batch cancellation requested."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Mistral Batch", f.text("endpoint")]),
+        status: statusNode,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Progress",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Status", value: textOrDash(status) },
+                            Json { key: "Model", value: textOrDash(f.text("model")) },
+                            Json { key: "Total Requests", value: formatInt(f.num("totalRequests")) },
+                            Json { key: "Succeeded", value: formatInt(f.num("succeededRequests")) },
+                            Json { key: "Failed", value: formatInt(f.num("failedRequests")) }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Files",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Input", value: textOrDash(f.text("inputFiles")) },
+                            Json { key: "Output", value: textOrDash(f.text("outputFile")) },
+                            Json { key: "Errors", value: textOrDash(f.text("errorFile")) }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Timeline",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Created", value: textOrDash(f.text("createdAt")) },
+                            Json { key: "Started", value: textOrDash(f.text("startedAt")) },
+                            Json { key: "Completed", value: textOrDash(f.text("completedAt")) }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    f := resource.get("fields")
+    wsName := f.text("workspaceName")
+    subtitleWs := wsName != "" ? wsName : "organization"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Mistral API Key · " + subtitleWs,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Key",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Key ID", value: textOrDash(f.text("keyId")) },
+                            Json { key: "Name", value: textOrDash(f.text("name")) },
+                            Json { key: "Masked Key", value: textOrDash(f.text("hiddenKey")) },
+                            Json { key: "Workspace", value: textOrDash(wsName) },
+                            Json { key: "Product", value: textOrDash(f.text("product")) },
+                            Json { key: "Created By", value: textOrDash(f.text("createdBy")) },
+                            Json { key: "Created", value: textOrDash(f.text("createdAt")) },
+                            Json { key: "Last Used", value: textOrDash(f.text("lastUsed")) },
+                            Json { key: "Expires", value: textOrDash(f.text("expirationDate")) }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Listed through the Enterprise-only Admin API. New keys are minted in the Mistral backoffice so the plaintext value is shown exactly once, at the source."
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+export func createMistralClient(creds: Json, services: HostServices) PluginClient | null {
+    apiKey := creds.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    adminApiKey := creds.text("adminApiKey")
+    hasAdmin := adminApiKey != ""
+    caCert := creds.text("caCert")
+    http := httpOf(services)
+
+    dataCfg := dataApiConfig(apiKey, caCert)
+    v2Cfg := v2ApiConfig(apiKey, caCert)
+    adminCfg := adminApiConfig(adminApiKey, caCert)
+
+    fetchAllVoices := (isPartial: bool) => {
+        v2Res := fetchTokenPages(v2Cfg, http, "/audio/voices", "data", Json { "type": "all" }, 100, 100, isPartial)
+        if v2Res.flag("ok") { return v2Res }
+        if !isRouteGone(v2Res.text("error")) { return v2Res }
+        return fetchOffsetPages(dataCfg, http, "/audio/voices", "items", Json { "type": "all" }, 100, 100, isPartial)
+    }
+
+    listFilesInternal := (accountId: string, isPartial: bool) => {
+        res := fetchNumberedPages(dataCfg, http, "/files", "data", Json {}, 100, maxFilePages(), false, isPartial)
+        if !res.flag("ok") { return res }
+        nowIso := isoFromMillis(now())
+        var out: Json[] = []
+        for item in res.rows("items") {
+            if item.text("id") != "" {
+                out.push(mapFile(accountId, item, nowIso))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "mistral-model" {
+            res := typedApiGet(dataCfg, http, "/models", Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            checked := requireListPage(res.get("body"), "Mistral", "/models", "data")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for m in checked.rows("items") {
+                if m.text("id") != "" { out.push(mapModel(accountId, m, nowIso)) }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "mistral-voice" {
+            res := fetchAllVoices(false)
+            if !res.flag("ok") { return res }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for v in res.rows("items") {
+                if v.text("id") != "" { out.push(mapVoice(accountId, v, nowIso)) }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "mistral-file" {
+            return listFilesInternal(accountId, false)
+        }
+
+        if typeId == "mistral-fine-tuning-job" {
+            path := "/fine_tuning/jobs"
+            pageSize := 100
+            maxPages := 100
+            var allJobs: Json[] = []
+            var page = 0
+            for page < maxPages {
+                res := typedApiGet(dataCfg, http, path, Json { page, page_size: pageSize })
+                var body = Json {}
+                if !res.flag("ok") {
+                    if page == 0 && isRouteGone(res.text("error")) {
+                        body = Json { data: [] }
+                    } else {
+                        return Json { ok: false, error: res.text("error") }
+                    }
+                } else {
+                    body = res.get("body")
+                }
+                checked := requireListPage(body, "Mistral", path, "data")
+                if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+                items := checked.rows("items")
+                for item in items { allJobs.push(item) }
+                if items.length < pageSize {
+                    nowIso := isoFromMillis(now())
+                    var out: Json[] = []
+                    for j in allJobs {
+                        if j.text("id") != "" { out.push(mapFineTuningJob(accountId, j, nowIso)) }
+                    }
+                    return Json { ok: true, items: out }
+                }
+                page = page + 1
+            }
+            return Json {
+                ok: false,
+                truncated: true,
+                path,
+                count: allJobs.length,
+                maxPages,
+                error: "Mistral: " + path + " has more than Infrawrench reads."
+            }
+        }
+
+        if typeId == "mistral-batch-job" {
+            res := fetchNumberedPages(dataCfg, http, "/batch/jobs", "data", Json { order_by: "-created" }, 100, 100, true, true)
+            if !res.flag("ok") { return res }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for j in res.rows("items") {
+                if j.text("id") != "" { out.push(mapBatchJob(accountId, j, nowIso)) }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "mistral-api-key" {
+            if !hasAdmin { return Json { ok: true, items: [] } }
+            path := "/admin/api-keys"
+            limit := 100
+            maxPages := 100
+            var allKeys: Json[] = []
+            var page = 0
+            for page < maxPages {
+                res := typedApiGet(adminCfg, http, path, Json { limit, offset: page * limit })
+                if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+                body := res.get("body")
+                var items: Json[] = []
+                if body.kind() == "array" {
+                    items = body.list()
+                } else {
+                    checked := requireListPage(body, "Mistral", path, "keys")
+                    if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+                    items = checked.rows("items")
+                }
+                for item in items { allKeys.push(item) }
+                if items.length < limit {
+                    nowIso := isoFromMillis(now())
+                    var out: Json[] = []
+                    for k in allKeys {
+                        if k.text("key_id") != "" { out.push(mapApiKey(accountId, k, nowIso)) }
+                    }
+                    return Json { ok: true, items: out }
+                }
+                page = page + 1
+            }
+            return Json {
+                ok: false,
+                truncated: true,
+                path,
+                count: allKeys.length,
+                maxPages,
+                error: "Mistral: " + path + " has more than Infrawrench reads."
+            }
+        }
+
+        if typeId == "mistral-agent" {
+            res := fetchTokenPages(dataCfg, http, "/agents/pages", "data", Json {}, maxAgentPageSize(), maxAgentPages(), false)
+            if !res.flag("ok") { return res }
+            nowIso := isoFromMillis(now())
+            var order: string[] = []
+            byId := dict<Json>()
+            for ag in res.rows("items") {
+                aid := ag.text("id")
+                if aid == "" { continue }
+                if !byId.has(aid) { order.push(aid) }
+                byId.put(aid, ag)
+            }
+            var out: Json[] = []
+            for aid in order {
+                out.push(mapAgent(accountId, byId.getOr(aid, Json {}), nowIso))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "mistral-library" {
+            res := fetchTokenPages(dataCfg, http, "/libraries", "data", Json {}, 100, 100, false)
+            if !res.flag("ok") { return res }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for lib in res.rows("items") {
+                if lib.text("id") != "" { out.push(mapLibrary(accountId, lib, nowIso)) }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        return Json { ok: false, error: "Mistral plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        var found = jsonValue(null)
+        for item in listRes.rows("items") {
+            if item.text("id") == resourceId {
+                found = item
+                break
+            }
+        }
+        if !found.present() {
+            return Json { ok: false, error: "Mistral plugin: resource " + typeId + "/" + resourceId + " not found" }
+        }
+
+        if typeId == "mistral-voice" || typeId == "mistral-model" {
+            vRes := fetchAllVoices(true)
+            mRes := typedApiGet(dataCfg, http, "/models", Json {})
+
+            var voiceStash: Json[] = []
+            if vRes.flag("ok") {
+                for v in vRes.rows("items") {
+                    vid := v.text("id")
+                    if vid == "" { continue }
+                    voiceStash.push(Json {
+                        id: vid,
+                        name: v.text("name") != "" ? v.text("name") : vid,
+                        gender: v.text("gender"),
+                        languages: v.rows("languages"),
+                        description: v.text("description")
+                    })
+                }
+            }
+
+            var sttList: string[] = []
+            var ttsList: string[] = []
+            if mRes.flag("ok") {
+                for m in mRes.get("body").rows("data") {
+                    mid := m.text("id")
+                    if mid == "" { continue }
+                    if isTtsModel(mid) {
+                        ttsList.push(mid)
+                    } else if isSttModel(mid) {
+                        sttList.push(mid)
+                    }
+                }
+            }
+
+            outputs := found.get("resolvedOutputs").kind() == "object" ? found.get("resolvedOutputs") : Json {}
+            nextOutputs := outputs.set("__voices__", jsonValue(jsonValue(voiceStash).encode())).set(
+                "__audioModels__",
+                jsonValue(Json { stt: sttList, tts: ttsList }.encode())
+            )
+            found = found.set("resolvedOutputs", nextOutputs)
+        }
+
+        return Json { ok: true, resource: found }
+    }
+
+    liveModelOptions := (chatOnly: bool) => {
+        res := typedApiGet(dataCfg, http, "/models", Json {})
+        var opts: Json[] = []
+        if !res.flag("ok") { return opts }
+        for m in res.get("body").rows("data") {
+            mid := m.text("id")
+            if mid == "" || m.flag("archived") { continue }
+            if chatOnly {
+                caps := m.get("capabilities")
+                if caps.kind() == "object" && caps.get("completion_chat").kind() == "boolean" && !caps.flag("completion_chat") {
+                    continue
+                }
+            }
+            var opt = Json { id: mid, label: mid }
+            mName := m.text("name")
+            if mName != "" && mName != mid {
+                opt = opt.set("description", jsonValue(mName))
+            }
+            opts.push(opt)
+        }
+        return opts
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") {
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "baseUrl" { return ClientReply.Ok(jsonValue(mistralBaseUrl())) }
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        val := res.get("resource").get("fields").get(outputKey)
+        return ClientReply.Ok(jsonValue(val.present() ? val.asText() : ""))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "mistral-agent" {
+            models := liveModelOptions(true)
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "model", label: "Model", kind: "select", required: true, options: models },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "instructions",
+                        label: "Instructions",
+                        kind: "code",
+                        codeLanguage: "markdown",
+                        required: false,
+                        description: "The system prompt the agent follows in every conversation."
+                    }
+                ]
+            })
+        }
+        if typeId == "mistral-library" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+        if typeId == "mistral-batch-job" {
+            models := liveModelOptions(false)
+            filesRes := listFilesInternal("picker", true)
+            var fileOpts: Json[] = []
+            if filesRes.flag("ok") {
+                for file in filesRes.rows("items") {
+                    ff := file.get("fields")
+                    if ff.text("purpose") != "batch" { continue }
+                    fileOpts.push(Json {
+                        id: ff.text("fileId"),
+                        label: file.text("displayName"),
+                        description: ff.text("createdAt")
+                    })
+                }
+            }
+            var epOpts: Json[] = []
+            for ep in batchEndpoints() {
+                epOpts.push(Json { id: ep, label: ep })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "inputFile",
+                        label: "Input file",
+                        kind: "select",
+                        required: true,
+                        options: fileOpts,
+                        description: "A .jsonl file uploaded with purpose \"batch\", one request per line."
+                    },
+                    Json {
+                        key: "endpoint",
+                        label: "Endpoint",
+                        kind: "select",
+                        required: true,
+                        options: epOpts,
+                        defaultValue: "/v1/chat/completions"
+                    },
+                    Json { key: "model", label: "Model", kind: "select", required: true, options: models },
+                    Json {
+                        key: "timeoutHours",
+                        label: "Timeout (hours)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: "24"
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Mistral plugin: no create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        nowIso := isoFromMillis(now())
+
+        if typeId == "mistral-agent" {
+            name := trim(fields.text("name"))
+            model := fields.text("model")
+            if name == "" || model == "" {
+                return ClientReply.Err("Mistral plugin: an agent needs a name and a model", 0)
+            }
+            var reqBody = Json { name, model }
+            if fields.text("description") != "" { reqBody = reqBody.set("description", jsonValue(fields.text("description"))) }
+            if fields.text("instructions") != "" { reqBody = reqBody.set("instructions", jsonValue(fields.text("instructions"))) }
+            res := typedApiPost(dataCfg, http, "/agents", Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapAgent(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "mistral-library" {
+            name := trim(fields.text("name"))
+            if name == "" {
+                return ClientReply.Err("Mistral plugin: a library needs a name", 0)
+            }
+            var reqBody = Json { name }
+            if fields.text("description") != "" { reqBody = reqBody.set("description", jsonValue(fields.text("description"))) }
+            res := typedApiPost(dataCfg, http, "/libraries", Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapLibrary(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "mistral-batch-job" {
+            inputFile := fields.text("inputFile")
+            endpoint := fields.text("endpoint")
+            model := fields.text("model")
+            if inputFile == "" || endpoint == "" || model == "" {
+                return ClientReply.Err("Mistral plugin: a batch job needs an input file, an endpoint and a model", 0)
+            }
+            var reqBody = Json { input_files: [inputFile], endpoint, model }
+            timeoutStr := trim(fields.text("timeoutHours"))
+            if timeoutStr != "" {
+                timeoutNum := parseNumber(timeoutStr)
+                if finite(timeoutNum) && timeoutNum > 0 {
+                    reqBody = reqBody.set("timeout_hours", jsonValue(round(timeoutNum)))
+                }
+            }
+            res := typedApiPost(dataCfg, http, "/batch/jobs", Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBatchJob(accountId, res.get("body"), nowIso))
+        }
+
+        return ClientReply.Err("Mistral plugin: cannot create type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        extId := externalIdOf(resourceId)
+
+        if typeId == "mistral-agent" {
+            var reqBody = Json {}
+            if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                reqBody = reqBody.set("name", jsonValue(trim(fields.text("name"))))
+            }
+            if fields.get("description").exists() {
+                desc := fields.text("description")
+                reqBody = reqBody.set("description", desc != "" ? jsonValue(desc) : jsonValue(null))
+            }
+            if fields.get("instructions").exists() {
+                instr := fields.text("instructions")
+                reqBody = reqBody.set("instructions", instr != "" ? jsonValue(instr) : jsonValue(null))
+            }
+            if reqBody.keys().length == 0 {
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            res := typedApiPatch(dataCfg, http, "/agents/" + pathEncode(extId), Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapAgent(accountId, res.get("body"), isoFromMillis(now())))
+        }
+
+        if typeId == "mistral-library" {
+            var reqBody = Json {}
+            if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                reqBody = reqBody.set("name", jsonValue(trim(fields.text("name"))))
+            }
+            if fields.get("description").exists() {
+                desc := fields.text("description")
+                reqBody = reqBody.set("description", desc != "" ? jsonValue(desc) : jsonValue(null))
+            }
+            if reqBody.keys().length == 0 {
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            res := typedApiPatch(dataCfg, http, "/libraries/" + pathEncode(extId), Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapLibrary(accountId, res.get("body"), isoFromMillis(now())))
+        }
+
+        if typeId != "mistral-voice" {
+            return ClientReply.Err("Mistral plugin: " + typeId + " does not support edit", 0)
+        }
+
+        var reqBody = Json {}
+        if fields.get("name").exists() { reqBody = reqBody.set("name", jsonValue(fields.text("name"))) }
+        if fields.get("gender").exists() { reqBody = reqBody.set("gender", jsonValue(fields.text("gender"))) }
+        if fields.get("description").exists() { reqBody = reqBody.set("description", jsonValue(fields.text("description"))) }
+        if fields.get("age").exists() {
+            ageNum := parseNumber(fields.text("age"))
+            reqBody = reqBody.set("age", (finite(ageNum) && ageNum != 0) ? jsonValue(ageNum) : jsonValue(null))
+        }
+        if fields.get("languages").exists() {
+            reqBody = reqBody.set("languages", jsonValue(splitList(fields.text("languages"))))
+        }
+        if fields.get("tags").exists() {
+            reqBody = reqBody.set("tags", jsonValue(splitList(fields.text("tags"))))
+        }
+        res := typedApiPatch(dataCfg, http, "/audio/voices/" + pathEncode(extId), Json {}, reqBody)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(mapVoice(accountId, res.get("body"), isoFromMillis(now())))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        prefix := accountId + ":" + typeId + ":"
+        extId := startsWith(resourceId, prefix) ? substring(resourceId, len(prefix), len(resourceId)) : externalIdOf(resourceId)
+        if extId == "" {
+            return ClientReply.Err("Mistral plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+        }
+
+        if typeId == "mistral-file" {
+            res := typedApiDelete(dataCfg, http, "/files/" + pathEncode(extId), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-batch-job" {
+            res := typedApiDelete(dataCfg, http, "/batch/jobs/" + pathEncode(extId), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-voice" {
+            res := typedApiDelete(dataCfg, http, "/audio/voices/" + pathEncode(extId), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-agent" {
+            res := typedApiDelete(dataCfg, http, "/agents/" + pathEncode(extId), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-library" {
+            res := typedApiDelete(dataCfg, http, "/libraries/" + pathEncode(extId), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-api-key" {
+            if !hasAdmin {
+                return ClientReply.Err("Mistral plugin: this call needs an Admin API key (Enterprise plans only). Add one to the account to enable it.", 0)
+            }
+            res := typedApiDelete(adminCfg, http, "/admin/api-keys/" + pathEncode(extId), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Err("Mistral plugin: " + typeId + " does not support delete", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId")
+        resourceId := resource.text("id")
+        accountId := resource.text("accountId")
+        prefix := accountId + ":" + typeId + ":"
+        extId := startsWith(resourceId, prefix)
+            ? substring(resourceId, len(prefix), len(resourceId))
+            : (resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId))
+
+        if typeId == "mistral-batch-job" && actionId == "cancel" {
+            res := typedApiPost(dataCfg, http, "/batch/jobs/" + pathEncode(extId) + "/cancel", Json {}, jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-model" && actionId == "archive" {
+            res := typedApiPost(dataCfg, http, "/fine_tuning/models/" + pathEncode(extId) + "/archive", Json {}, jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-model" && actionId == "unarchive" {
+            res := typedApiDelete(dataCfg, http, "/fine_tuning/models/" + pathEncode(extId) + "/archive", Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mistral-model" && actionId == "delete-model" {
+            res := typedApiDelete(dataCfg, http, "/models/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            if body.kind() == "object" && body.get("deleted").kind() == "boolean" && !body.flag("deleted") {
+                return ClientReply.Err("Mistral plugin: model " + extId + " was not deleted", 0)
+            }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Mistral plugin: unknown action \"" + actionId + "\" for " + typeId, 0)
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("range").kind() == "object" ? opts.get("range") : opts
+        res := fetchMistralCostData(adminCfg, hasAdmin, http, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId")
+        resourceId := opts.text("resourceId")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        prefix := accountId + ":" + typeId + ":"
+        extId := startsWith(resourceId, prefix) ? substring(resourceId, len(prefix), len(resourceId)) : externalIdOf(resourceId)
+        return ClientReply.Ok(jsonValue(fetchObservabilitySeries(dataCfg, http, typeId, extId, timeRange)))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, accountId: string, params: Json) => {
+        prefix := accountId + ":" + typeId + ":"
+        extId := startsWith(resourceId, prefix) ? substring(resourceId, len(prefix), len(resourceId)) : externalIdOf(resourceId)
+        res := fetchObservabilityLogs(dataCfg, http, typeId, extId, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        text := trim(payload.text("text"))
+        if text == "" { return ClientReply.Err("Mistral plugin: nothing to synthesize", 0) }
+        if len(text) > maxTtsCharacters() {
+            return ClientReply.Err("Mistral plugin: at most " + maxTtsCharacters() + " characters per request (got " + len(text) + ")", 0)
+        }
+        voiceId := payload.text("voiceId") != "" ? payload.text("voiceId") : externalIdOf(resourceId)
+        if voiceId == "" { return ClientReply.Err("Mistral plugin: no voice selected", 0) }
+        reqModel := payload.text("modelId")
+        model := (reqModel != "" && isTtsModel(reqModel)) ? reqModel : fallbackTtsModel()
+
+        started := now()
+        res := typedApiPost(dataCfg, http, "/audio/speech", Json {}, Json {
+            model,
+            input: text,
+            voice_id: voiceId,
+            response_format: "mp3",
+            stream: false
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        audioBase64 := res.get("body").text("audio_data")
+        if audioBase64 == "" {
+            return ClientReply.Err("Mistral plugin: /v1/audio/speech returned no audio_data", 0)
+        }
+        decoded := fromBase64(padBase64(audioBase64))
+        byteCount := decoded.present() ? decoded.size() : 0
+        elapsedMs := now() - started
+
+        return ClientReply.Ok(Json {
+            audioBase64,
+            mimeType: "audio/mpeg",
+            fileName: "mistral-" + voiceId + ".mp3",
+            summary: model + " · " + voiceId + " · " + len(text) + " characters · " + formatBytes(byteCount) + " · " + elapsedMs + " ms",
+            characters: len(text)
+        })
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        reqModel := payload.text("modelId")
+        model := (reqModel != "" && isSttModel(reqModel)) ? reqModel : fallbackSttModel()
+
+        paddedB64 := padBase64(payload.text("audioBase64"))
+        audioBytes := fromBase64(paddedB64)
+        if !audioBytes.present() || audioBytes.size() == 0 {
+            return ClientReply.Err("Mistral plugin: empty audio clip", 0)
+        }
+        if audioBytes.size() > maxAudioBytes() {
+            return ClientReply.Err("Mistral plugin: clip is " + formatBytes(audioBytes.size()) + ", over the " + formatBytes(maxAudioBytes()) + " limit", 0)
+        }
+
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "audio/webm"
+        fileName := payload.text("fileName") != "" ? payload.text("fileName") : "clip." + extensionFor(mimeType)
+        language := payload.text("language")
+
+        var parts: Json[] = [
+            Json { kind: "file", name: "file", fileName, contentType: mimeType, dataBase64: paddedB64 },
+            Json { kind: "field", name: "model", value: model },
+            Json { kind: "field", name: "diarize", value: "true" },
+            Json { kind: "field", name: "timestamp_granularities", value: "segment" },
+            Json { kind: "field", name: "timestamp_granularities", value: "word" }
+        ]
+        if language != "" {
+            parts.push(Json { kind: "field", name: "language", value: language })
+        }
+
+        mp := buildMultipartBody(parts)
+        mpBodyB64 := mp.text("bodyBase64")
+        uploadHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": mp.text("contentType")
+        }
+        path := "/audio/transcriptions"
+        url := mistralBaseUrl() + path
+
+        started := now()
+        var status = 0
+        var rawText = ""
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: uploadHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                bodyBytes := fromBase64(mpBodyB64)
+                resVal = http.requestBytes(reqObj, bodyBytes)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(mpBodyB64))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() { return ClientReply.Err("Mistral network error for " + path, 0) }
+            status = resVal.num("status")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                rb := fromBase64(resVal.text("bodyBase64"))
+                rawText = rb.present() ? rb.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: uploadHeaders,
+                bodyBase64: mpBodyB64,
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Mistral network error for " + path, 0) }
+            status = res.num("status")
+            rb := fromBase64(res.text("bodyBase64"))
+            rawText = rb.present() ? rb.text() : ""
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("Mistral API error " + status + " for " + path + ": " + rawText, status)
+        }
+
+        result := readJson(rawText)
+        elapsedMs := now() - started
+
+        var words: Json[] = []
+        for w in result.rows("words") {
+            wText := w.text("word") != "" ? w.text("word") : w.text("text")
+            var wObj = Json { text: wText }
+            if w.get("start").kind() == "number" { wObj = wObj.set("start", w.get("start")) }
+            if w.get("end").kind() == "number" { wObj = wObj.set("end", w.get("end")) }
+            if w.text("speaker") != "" { wObj = wObj.set("speaker", jsonValue(w.text("speaker"))) }
+            words.push(wObj)
+        }
+        if words.length == 0 {
+            for seg in result.rows("segments") {
+                var sObj = Json { text: trim(seg.text("text")) }
+                if seg.get("start").kind() == "number" { sObj = sObj.set("start", seg.get("start")) }
+                if seg.get("end").kind() == "number" { sObj = sObj.set("end", seg.get("end")) }
+                spkVal := seg.get("speaker_id").present() ? seg.get("speaker_id") : seg.get("speaker")
+                spk := speakerLabel(spkVal)
+                if spk != "" { sObj = sObj.set("speaker", jsonValue(spk)) }
+                words.push(sObj)
+            }
+        }
+
+        speakers := dict<bool>()
+        for w in words {
+            sp := w.text("speaker")
+            if sp != "" { speakers.put(sp, true) }
+        }
+        usageObj := result.get("usage")
+        hasPromptDur := usageObj.kind() == "object" && usageObj.get("prompt_audio_seconds").kind() == "number"
+        hasAudioDur := usageObj.kind() == "object" && usageObj.get("audio_seconds").kind() == "number"
+        hasDuration := hasPromptDur || hasAudioDur
+        duration := hasPromptDur ? usageObj.num("prompt_audio_seconds") : (hasAudioDur ? usageObj.num("audio_seconds") : 0)
+
+        var summaryParts: string[] = [result.text("model") != "" ? result.text("model") : model]
+        if hasDuration { summaryParts.push(fixed(duration, 1) + " s of audio") }
+        if speakers.size() > 1 { summaryParts.push("" + speakers.size() + " speakers") }
+        summaryParts.push("" + elapsedMs + " ms")
+
+        var out = Json {
+            text: result.text("text"),
+            summary: join(summaryParts, " · ")
+        }
+        if result.text("language") != "" { out = out.set("language", jsonValue(result.text("language"))) }
+        if hasDuration { out = out.set("durationSeconds", jsonValue(duration)) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        return ClientReply.Ok(out)
+    })
+
+    renderSidebarItemFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        f := resource.get("fields")
+        var dotStatus = "healthy"
+        if rtId == "mistral-batch-job" || rtId == "mistral-fine-tuning-job" {
+            dotStatus = jobStatusDot(f.text("status"))
+        } else if f.flag("archived") {
+            dotStatus = "degraded"
+        }
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: dotStatus }
+        }
+    }
+
+    renderDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        if rtId == "mistral-model" { return ClientReply.Ok(renderModelDetail(resource)) }
+        if rtId == "mistral-voice" { return ClientReply.Ok(renderVoiceDetail(resource)) }
+        if rtId == "mistral-file" { return ClientReply.Ok(renderFileDetail(resource)) }
+        if rtId == "mistral-fine-tuning-job" { return ClientReply.Ok(renderFineTuningJobDetail(resource)) }
+        if rtId == "mistral-batch-job" { return ClientReply.Ok(renderBatchJobDetail(resource)) }
+        if rtId == "mistral-api-key" { return ClientReply.Ok(renderApiKeyDetail(resource)) }
+        if rtId == "mistral-agent" { return ClientReply.Ok(renderAgentDetail(resource)) }
+        if rtId == "mistral-library" { return ClientReply.Ok(renderLibraryDetail(resource)) }
+        return ClientReply.Ok(Json { title: resource.text("displayName"), subtitle: "Mistral", sections: [] })
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        fetchCostData: fetchCostDataFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        getLogs: getLogsFn,
+        renderSidebarItem: renderSidebarItemFn,
+        renderDetail: renderDetailFn,
+        capabilities
+    }
+}

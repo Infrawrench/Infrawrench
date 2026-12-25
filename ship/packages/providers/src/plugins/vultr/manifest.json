@@ -1,0 +1,170 @@
+{
+  "id": "vultr",
+  "egressHosts": ["api.vultr.com", "*.vultrobjects.com"],
+  "displayName": "Vultr",
+  "description": "Vultr cloud: billed spend from invoices and month-to-date charges, account credit, and instances, bare metal, block storage, snapshots, backups, Kubernetes (VKE), Managed Databases, load balancers, firewall groups, VPCs, reserved IPs, DNS, Object Storage, SSH keys and startup scripts.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#007BFC\"/>\n  <g transform=\"translate(20,20) scale(2.5)\" fill=\"white\">\n    <path d=\"M8.36 2.172A1.194 1.194 0 007.348 1.6H1.2A1.2 1.2 0 000 2.8a1.211 1.211 0 00.182.64l11.6 18.4a1.206 1.206 0 002.035 0l3.075-4.874a1.229 1.229 0 00.182-.64 1.211 1.211 0 00-.182-.642zm10.349 8.68a1.206 1.206 0 002.035 0L21.8 9.178l2.017-3.2a1.211 1.211 0 00.183-.64 1.229 1.229 0 00-.183-.64l-1.6-2.526a1.206 1.206 0 00-1.016-.571h-6.148a1.2 1.2 0 00-1.201 1.2 1.143 1.143 0 00.188.64z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "In the Vultr customer portal open Account, then API (under Other), and enable the API to get a key. The key has its user's permissions, so use the account owner or a user with the permissions you want Infrawrench to have (Billing is needed for costs). Under Access Control, allow the address Infrawrench connects from.",
+      "sensitive": true,
+      "placeholder": "36 uppercase letters and digits",
+      "helpLink": {
+        "label": "Open API settings",
+        "url": "https://my.vultr.com/settings/#settingsapi"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service"],
+    "maxHistoryDays": 365,
+    "restatementDays": 62,
+    "chargeTypes": true
+  },
+  "credits": {
+    "label": "Account credit",
+    "topUpUrl": "https://my.vultr.com/billing/"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "compute",
+        "label": "Instances, bare metal and Kubernetes",
+        "description": "List, create, resize, power and back up servers and VKE clusters.",
+        "requiredPermissions": [
+          {
+            "id": "subscriptions",
+            "label": "Manage Subscriptions"
+          },
+          {
+            "id": "provisioning",
+            "label": "Provisioning"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "storage",
+        "label": "Block storage, snapshots and backups",
+        "requiredPermissions": [
+          {
+            "id": "subscriptions",
+            "label": "Manage Subscriptions"
+          }
+        ]
+      },
+      {
+        "id": "databases",
+        "label": "Managed Databases",
+        "requiredPermissions": [
+          {
+            "id": "subscriptions",
+            "label": "Manage Subscriptions"
+          }
+        ]
+      },
+      {
+        "id": "load-balancers",
+        "label": "Load balancers",
+        "requiredPermissions": [
+          {
+            "id": "loadbalancer",
+            "label": "Load Balancer"
+          }
+        ]
+      },
+      {
+        "id": "firewall",
+        "label": "Firewall groups",
+        "requiredPermissions": [
+          {
+            "id": "firewall",
+            "label": "Firewall"
+          }
+        ]
+      },
+      {
+        "id": "dns",
+        "label": "DNS",
+        "requiredPermissions": [
+          {
+            "id": "dns",
+            "label": "DNS"
+          }
+        ]
+      },
+      {
+        "id": "object-storage",
+        "label": "Object Storage",
+        "requiredPermissions": [
+          {
+            "id": "objstore",
+            "label": "Object Storage"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Costs, invoices and credit",
+        "description": "Invoices, month-to-date charges and the account balance.",
+        "requiredPermissions": [
+          {
+            "id": "billing",
+            "label": "Billing"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.vultr.com/status.json",
+    "format": "custom-json",
+    "statusPageUrl": "https://status.vultr.com",
+    "reachableFromEdge": false
+  },
+  "rateLimit": {
+    "capacity": 30,
+    "refillPerSecond": 20
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Cloud Compute instance",
+        "defaults": {
+          "machine": "vc2-2c-4gb",
+          "image": "Ubuntu 24.04",
+          "region": "ewr"
+        },
+        "typicalStartSeconds": 90,
+        "minimumBillingSeconds": 3600,
+        "machineSuggestions": [
+          "vc2-1c-2gb",
+          "vc2-2c-4gb",
+          "vc2-4c-8gb",
+          "vc2-6c-16gb",
+          "vhf-2c-4gb",
+          "vhp-2c-4gb-amd",
+          "voc-c-2c-4gb-50s-amd",
+          "vc2-8c-32gb"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Give the API user these permissions",
+      "url": "https://my.vultr.com/settings/#settingsapi"
+    }
+  }
+}

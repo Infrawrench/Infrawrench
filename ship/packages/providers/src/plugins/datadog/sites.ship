@@ -1,0 +1,137 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, join } from "std/str"
+import { resolveUrl } from "std/url"
+
+export func DEFAULT_SITE_ID() string { return "us1" }
+
+export func datadogSites() Json[] {
+    return [
+        Json {
+            id: "us1",
+            label: "US1",
+            site: "datadoghq.com",
+            appUrl: "https://app.datadoghq.com",
+            apiUrl: "https://api.datadoghq.com",
+            flag: "🇺🇸",
+            location: "app.datadoghq.com",
+            government: false
+        },
+        Json {
+            id: "us3",
+            label: "US3",
+            site: "us3.datadoghq.com",
+            appUrl: "https://us3.datadoghq.com",
+            apiUrl: "https://api.us3.datadoghq.com",
+            flag: "🇺🇸",
+            location: "us3.datadoghq.com",
+            government: false
+        },
+        Json {
+            id: "us5",
+            label: "US5",
+            site: "us5.datadoghq.com",
+            appUrl: "https://us5.datadoghq.com",
+            apiUrl: "https://api.us5.datadoghq.com",
+            flag: "🇺🇸",
+            location: "us5.datadoghq.com",
+            government: false
+        },
+        Json {
+            id: "eu1",
+            label: "EU",
+            site: "datadoghq.eu",
+            appUrl: "https://app.datadoghq.eu",
+            apiUrl: "https://api.datadoghq.eu",
+            flag: "🇪🇺",
+            location: "app.datadoghq.eu",
+            government: false
+        },
+        Json {
+            id: "ap1",
+            label: "AP1",
+            site: "ap1.datadoghq.com",
+            appUrl: "https://ap1.datadoghq.com",
+            apiUrl: "https://api.ap1.datadoghq.com",
+            flag: "🇯🇵",
+            location: "ap1.datadoghq.com",
+            government: false
+        },
+        Json {
+            id: "ap2",
+            label: "AP2",
+            site: "ap2.datadoghq.com",
+            appUrl: "https://ap2.datadoghq.com",
+            apiUrl: "https://api.ap2.datadoghq.com",
+            flag: "🇦🇺",
+            location: "ap2.datadoghq.com",
+            government: false
+        },
+        Json {
+            id: "uk1",
+            label: "UK1",
+            site: "uk1.datadoghq.com",
+            appUrl: "https://uk1.datadoghq.com",
+            apiUrl: "https://api.uk1.datadoghq.com",
+            flag: "🇬🇧",
+            location: "uk1.datadoghq.com",
+            government: false
+        },
+        Json {
+            id: "us1-fed",
+            label: "US1-FED",
+            site: "ddog-gov.com",
+            appUrl: "https://app.ddog-gov.com",
+            apiUrl: "https://api.ddog-gov.com",
+            flag: "🇺🇸",
+            location: "app.ddog-gov.com",
+            government: true
+        },
+        Json {
+            id: "us2-fed",
+            label: "US2-FED",
+            site: "us2.ddog-gov.com",
+            appUrl: "https://us2.ddog-gov.com",
+            apiUrl: "https://api.us2.ddog-gov.com",
+            flag: "🇺🇸",
+            location: "us2.ddog-gov.com",
+            government: true
+        }
+    ]
+}
+
+export func datadogApiHosts() string[] {
+    var out: string[] = []
+    for s in datadogSites() {
+        parsed := resolveUrl(s.text("apiUrl"), "")
+        if parsed.kind() == "object" {
+            out.push(parsed.text("hostname"))
+        }
+    }
+    return out
+}
+
+export func resolveSite(raw: string) Json {
+    sites := datadogSites()
+    value := toLower(trim(raw))
+    if value == "" {
+        return Json { ok: true, site: sites[0] }
+    }
+    for s in sites {
+        appParsed := resolveUrl(s.text("appUrl"), "")
+        appHost := appParsed.kind() == "object" ? toLower(appParsed.text("hostname")) : ""
+        if s.text("id") == value ||
+            toLower(s.text("label")) == value ||
+            s.text("site") == value ||
+            "app." + s.text("site") == value ||
+            appHost == value {
+            return Json { ok: true, site: s }
+        }
+    }
+    var labels: string[] = []
+    for s in sites { labels.push(s.text("label")) }
+    return Json {
+        ok: false,
+        site: jsonValue(null),
+        error: "Datadog plugin: unknown site \"" + raw + "\". Pick one of " + join(labels, ", ") + "."
+    }
+}

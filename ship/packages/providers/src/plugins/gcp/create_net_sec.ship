@@ -1,0 +1,2056 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { readJson, jsonValue } from "std/json"
+import { utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, endsWith, contains
+} from "std/str"
+import { findMatches } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import {
+    gcpGet, gcpPost, gcpPatch, gcpPaginatePlain,
+    makeResourceId, nowIso, lastSegment, formatGcpError, parseNumOr
+} from "./api"
+import { gcpRegions, regionOption } from "./regions"
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+func fieldDef(fields: Json, key: string, def: string) string {
+    if fields.get(key).kind() == "string" {
+        return fields.text(key)
+    }
+    return def
+}
+
+func fieldNonEmpty(fields: Json, key: string, def: string) string {
+    v := fields.text(key)
+    return v != "" ? v : def
+}
+
+func apiFail(prefix: string, res: Json) Json {
+    if res.num("status") == 0 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: false, error: prefix + res.num("status") + ": " + res.text("rawBody") }
+}
+
+func formattedFail(operation: string, res: Json, project: string) Json {
+    if res.num("status") == 0 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json {
+        ok: false,
+        error: formatGcpError(operation, res.num("status"), res.text("rawBody"), project)
+    }
+}
+
+func splitTrim(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        out.push(trim(part))
+    }
+    return out
+}
+
+func splitTrimNonEmpty(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+func externalIdAfterSecondColon(parentResourceId: string) string {
+    if parentResourceId == "" { return "" }
+    parts := split(parentResourceId, ":")
+    if parts.length < 3 { return "" }
+    var rest: string[] = []
+    var i = 2
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    return join(rest, ":")
+}
+
+func roleToPolicyOption(r: Json, category: string) Json {
+    roleName := r.text("name")
+    title := r.text("title") != "" ? r.text("title") : roleName
+    desc := r.text("description")
+    stage := r.text("stage")
+    var option = Json { id: roleName, label: title, category }
+    if desc != "" {
+        option = option.set("description", jsonValue(desc))
+    }
+    if stage != "" && stage != "GA" {
+        option = option.set("badge", jsonValue(stage))
+    }
+    return option
+}
+
+// ---------------------------------------------------------------------------
+// Exported dispatchers
+// ---------------------------------------------------------------------------
+
+export func handlesNetSecCreate(typeId: string) bool {
+    return typeId == "vpc-network" ||
+        typeId == "subnet" ||
+        typeId == "firewall-rule" ||
+        typeId == "cloud-router" ||
+        typeId == "cloud-nat" ||
+        typeId == "ssl-certificate" ||
+        typeId == "backend-service" ||
+        typeId == "forwarding-rule" ||
+        typeId == "health-check" ||
+        typeId == "cloud-dns-zone" ||
+        typeId == "cloud-dns-record-set" ||
+        typeId == "cloud-armor-policy" ||
+        typeId == "secret-manager-secret" ||
+        typeId == "kms-key-ring" ||
+        typeId == "kms-key" ||
+        typeId == "gcp-service-account" ||
+        typeId == "log-sink" ||
+        typeId == "alert-policy"
+}
+
+export func netSecGetCreateConfig(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+
+    // --- Networking ---
+
+    if typeId == "vpc-network" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Network Name",
+                        kind: "text",
+                        required: true,
+                        description: "Name for the VPC network (letters, numbers, hyphens)"
+                    },
+                    Json {
+                        key: "autoCreateSubnetworks",
+                        label: "Auto-create Subnets",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "true", label: "Auto mode (one subnet per region)" },
+                            Json { id: "false", label: "Custom mode (no subnets created)" }
+                        ],
+                        defaultValue: "true"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "subnet" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Subnet Name", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: gcpRegions(),
+                        defaultValue: "us-central1"
+                    },
+                    Json {
+                        key: "network",
+                        label: "Network",
+                        kind: "text",
+                        required: true,
+                        description: "VPC network name (e.g. default)"
+                    },
+                    Json {
+                        key: "ipCidrRange",
+                        label: "IP CIDR Range",
+                        kind: "text",
+                        required: true,
+                        description: "e.g. 10.0.0.0/24"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "firewall-rule" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Rule Name", kind: "text", required: true },
+                    Json {
+                        key: "network",
+                        label: "VPC Network",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "VPC network this rule applies to",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                        ]
+                    },
+                    Json {
+                        key: "direction",
+                        label: "Direction",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "INGRESS", label: "Ingress" },
+                            Json { id: "EGRESS", label: "Egress" }
+                        ],
+                        defaultValue: "INGRESS"
+                    },
+                    Json {
+                        key: "protocol",
+                        label: "Protocol",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "tcp", label: "TCP" },
+                            Json { id: "udp", label: "UDP" },
+                            Json { id: "icmp", label: "ICMP" },
+                            Json { id: "all", label: "All" }
+                        ],
+                        defaultValue: "tcp"
+                    },
+                    Json {
+                        key: "ports",
+                        label: "Ports",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "80 or 8000-9000",
+                        addLabel: "+ Add port",
+                        description: "Ports or ranges (e.g. 80, 443, 8000-9000)"
+                    },
+                    Json {
+                        key: "sourceRanges",
+                        label: "Source Ranges",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "0.0.0.0/0",
+                        addLabel: "+ Add range",
+                        description: "CIDRs (e.g. 0.0.0.0/0)"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "cloud-router" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Router Name", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: gcpRegions(),
+                        defaultValue: "us-central1"
+                    },
+                    Json {
+                        key: "network",
+                        label: "VPC Network",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "VPC network the router attaches to",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "cloud-nat" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "NAT Name", kind: "text", required: true },
+                    Json {
+                        key: "router",
+                        label: "Cloud Router",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "Router this NAT gateway will run on",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "cloud-router", outputKey: "selfLink" }
+                        ]
+                    },
+                    Json {
+                        key: "natIpAllocateOption",
+                        label: "IP Allocation",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "AUTO_ONLY", label: "Automatic" },
+                            Json { id: "MANUAL_ONLY", label: "Manual" }
+                        ],
+                        defaultValue: "AUTO_ONLY"
+                    },
+                    Json {
+                        key: "sourceSubnetworkIpRangesToNat",
+                        label: "Subnet IP Ranges",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "ALL_SUBNETWORKS_ALL_IP_RANGES", label: "All subnets, all IP ranges" },
+                            Json {
+                                id: "ALL_SUBNETWORKS_ALL_PRIMARY_IP_RANGES",
+                                label: "All subnets, primary IP ranges only"
+                            },
+                            Json { id: "LIST_OF_SUBNETWORKS", label: "Custom subnet list" }
+                        ],
+                        defaultValue: "ALL_SUBNETWORKS_ALL_IP_RANGES"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "ssl-certificate" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Certificate Name", kind: "text", required: true },
+                    Json {
+                        key: "domains",
+                        label: "Domains",
+                        kind: "string-list",
+                        required: true,
+                        placeholder: "example.com",
+                        addLabel: "+ Add domain",
+                        description: "Domains for the Google-managed certificate"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "backend-service" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Service Name", kind: "text", required: true },
+                    Json {
+                        key: "description",
+                        label: "Description",
+                        kind: "text",
+                        required: false,
+                        description: "Optional human-readable description."
+                    },
+                    Json {
+                        key: "loadBalancingScheme",
+                        label: "Load Balancing Scheme",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "EXTERNAL_MANAGED", label: "External Managed (Global Application LB)" },
+                            Json { id: "EXTERNAL", label: "External (Classic / Network LB)" },
+                            Json { id: "INTERNAL_SELF_MANAGED", label: "Internal Self-Managed (Traffic Director)" }
+                        ],
+                        defaultValue: "EXTERNAL_MANAGED",
+                        description: "Choose External Managed for the modern global Application Load Balancer. Use Classic External for legacy HTTP(S) or proxy/network LBs."
+                    },
+                    Json {
+                        key: "protocol",
+                        label: "Protocol",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "HTTP", label: "HTTP" },
+                            Json { id: "HTTPS", label: "HTTPS" },
+                            Json { id: "HTTP2", label: "HTTP/2" },
+                            Json { id: "TCP", label: "TCP" },
+                            Json { id: "SSL", label: "SSL" },
+                            Json { id: "GRPC", label: "gRPC" }
+                        ],
+                        defaultValue: "HTTP"
+                    },
+                    Json {
+                        key: "portName",
+                        label: "Port Name",
+                        kind: "text",
+                        required: false,
+                        description: "Named port on backend instance groups (e.g. 'http'). Required when using instance-group backends with EXTERNAL/INTERNAL_MANAGED/INTERNAL_SELF_MANAGED."
+                    },
+                    Json {
+                        key: "timeoutSec",
+                        label: "Backend Timeout (s)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "30",
+                        minValue: 1,
+                        maxValue: 2147483647,
+                        description: "How long the load balancer waits for a backend response."
+                    },
+                    Json {
+                        key: "connectionDrainingTimeoutSec",
+                        label: "Connection Draining (s)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "0",
+                        minValue: 0,
+                        maxValue: 3600,
+                        description: "How long to keep existing connections open after a backend is removed from the pool."
+                    },
+                    Json {
+                        key: "sessionAffinity",
+                        label: "Session Affinity",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "NONE", label: "None" },
+                            Json { id: "CLIENT_IP", label: "Client IP" },
+                            Json { id: "CLIENT_IP_PORT_PROTO", label: "Client IP, port, protocol" },
+                            Json { id: "CLIENT_IP_PROTO", label: "Client IP, protocol" },
+                            Json { id: "GENERATED_COOKIE", label: "Generated cookie (HTTP/S only)" },
+                            Json { id: "HEADER_FIELD", label: "Header field (HTTP/S only)" },
+                            Json { id: "HTTP_COOKIE", label: "HTTP cookie (HTTP/S only)" }
+                        ],
+                        defaultValue: "NONE"
+                    },
+                    Json {
+                        key: "enableCDN",
+                        label: "Enable Cloud CDN",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "false", label: "Disabled" },
+                            Json { id: "true", label: "Enabled (HTTP/S external only)" }
+                        ],
+                        defaultValue: "false",
+                        description: "Only valid for EXTERNAL_MANAGED / EXTERNAL with HTTP, HTTPS, or HTTP/2."
+                    },
+                    Json {
+                        key: "healthCheck",
+                        label: "Health Check",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Required for instance-group / zonal NEG backends. Leave empty for Internet NEG or Serverless NEG backends.",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "health-check", outputKey: "selfLink" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "forwarding-rule" {
+        httpProxiesRes := gcpGet(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/targetHttpProxies"
+        )
+        tcpProxiesRes := gcpGet(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/targetTcpProxies"
+        )
+        var targetOptions: Json[] = []
+        if httpProxiesRes.flag("ok") {
+            for hp in httpProxiesRes.get("data").rows("items") {
+                hpName := hp.text("name")
+                hpId := hp.text("selfLink") != "" ? hp.text("selfLink") : hpName
+                targetOptions.push(Json { id: hpId, label: hpName + " (HTTP)" })
+            }
+        }
+        if tcpProxiesRes.flag("ok") {
+            for tp in tcpProxiesRes.get("data").rows("items") {
+                tpName := tp.text("name")
+                tpId := tp.text("selfLink") != "" ? tp.text("selfLink") : tpName
+                targetOptions.push(Json { id: tpId, label: tpName + " (TCP)" })
+            }
+        }
+        var targetField = Json {
+            key: "target",
+            label: "Target Proxy",
+            kind: targetOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "Target proxy resource URL"
+        }
+        if targetOptions.length > 0 {
+            targetField = targetField.set("options", jsonValue(targetOptions))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Rule Name", kind: "text", required: true },
+                    targetField,
+                    Json {
+                        key: "IPProtocol",
+                        label: "Protocol",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "TCP", label: "TCP" },
+                            Json { id: "UDP", label: "UDP" },
+                            Json { id: "ESP", label: "ESP" },
+                            Json { id: "ICMP", label: "ICMP" }
+                        ],
+                        defaultValue: "TCP"
+                    },
+                    Json {
+                        key: "portRange",
+                        label: "Port Range",
+                        kind: "text",
+                        required: false,
+                        description: "Port range (e.g. 80-80 or 443-443)",
+                        defaultValue: "80-80"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "health-check" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Health Check Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "HTTP", label: "HTTP" },
+                            Json { id: "HTTPS", label: "HTTPS" },
+                            Json { id: "TCP", label: "TCP" }
+                        ],
+                        defaultValue: "HTTP"
+                    },
+                    Json {
+                        key: "port",
+                        label: "Port",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "80",
+                        minValue: 1,
+                        maxValue: 65535
+                    },
+                    Json {
+                        key: "checkIntervalSec",
+                        label: "Check Interval (s)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "5",
+                        minValue: 1,
+                        maxValue: 300
+                    }
+                ]
+            }
+        }
+    }
+
+    // --- Cloud DNS ---
+
+    if typeId == "cloud-dns-zone" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Zone Name",
+                        kind: "text",
+                        required: true,
+                        description: "Internal name (letters, numbers, hyphens)"
+                    },
+                    Json {
+                        key: "dnsName",
+                        label: "DNS Name",
+                        kind: "text",
+                        required: true,
+                        description: "Domain name with trailing dot, e.g. example.com."
+                    },
+                    Json {
+                        key: "description",
+                        label: "Description",
+                        kind: "text",
+                        required: false
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "cloud-dns-record-set" {
+        var cfgFields: Json[] = []
+        if parentResourceId == "" {
+            zonesRes := gcpPaginatePlain(
+                ctx,
+                httpService,
+                "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones",
+                "managedZones",
+                Json {}
+            )
+            if !zonesRes.flag("ok") {
+                return Json { ok: false, error: zonesRes.text("error") }
+            }
+            var zoneOptions: Json[] = []
+            for z in zonesRes.rows("items") {
+                zName := z.text("name")
+                zLabel := z.text("dnsName") != "" ? z.text("dnsName") : zName
+                zoneOptions.push(Json { id: zName, label: zLabel })
+            }
+            var zoneField = Json {
+                key: "managedZone",
+                label: "Managed Zone",
+                kind: "select",
+                required: true,
+                options: zoneOptions
+            }
+            if zoneOptions.length > 0 {
+                zoneField = zoneField.set("defaultValue", jsonValue(zoneOptions[0].text("id")))
+            }
+            cfgFields.push(zoneField)
+        }
+        cfgFields.push(Json {
+            key: "name",
+            label: "Record Name",
+            kind: "text",
+            required: true,
+            description: "Fully qualified domain name with trailing dot (e.g. www.example.com.)"
+        })
+        cfgFields.push(Json {
+            key: "type",
+            label: "Record Type",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "A", label: "A" },
+                Json { id: "AAAA", label: "AAAA" },
+                Json { id: "CNAME", label: "CNAME" },
+                Json { id: "MX", label: "MX" },
+                Json { id: "TXT", label: "TXT" },
+                Json { id: "NS", label: "NS" },
+                Json { id: "SRV", label: "SRV" }
+            ],
+            defaultValue: "A"
+        })
+        cfgFields.push(Json {
+            key: "ttl",
+            label: "TTL (seconds)",
+            kind: "number",
+            required: false,
+            defaultValue: "300",
+            minValue: 1,
+            maxValue: 86400
+        })
+        for cf in dnsContentField(Json {
+            key: "rrdatas",
+            label: "Data",
+            placeholder: "Comma-separated record data (e.g. 1.2.3.4)",
+            description: "Comma-separated record data (e.g. 1.2.3.4)"
+        }) {
+            cfgFields.push(cf)
+        }
+        return Json { ok: true, config: Json { fields: cfgFields } }
+    }
+
+    // --- Cloud Armor ---
+
+    if typeId == "cloud-armor-policy" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Policy Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "type",
+                        label: "Policy Type",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "CLOUD_ARMOR", label: "Cloud Armor" },
+                            Json { id: "CLOUD_ARMOR_EDGE", label: "Cloud Armor Edge" },
+                            Json { id: "CLOUD_ARMOR_NETWORK", label: "Cloud Armor Network" }
+                        ],
+                        defaultValue: "CLOUD_ARMOR"
+                    }
+                ]
+            }
+        }
+    }
+
+    // --- Security ---
+
+    if typeId == "secret-manager-secret" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Secret Name",
+                        kind: "text",
+                        required: true,
+                        description: "Secret ID (letters, numbers, hyphens, underscores)"
+                    },
+                    Json {
+                        key: "initialValue",
+                        label: "Initial Value",
+                        kind: "text",
+                        required: false,
+                        description: "If set, a first enabled version is added with this value."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "kms-key-ring" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Key Ring Name", kind: "text", required: true },
+                    Json {
+                        key: "location",
+                        label: "Location",
+                        kind: "region-picker",
+                        required: true,
+                        regions: [
+                            Json { id: "global", label: "Global" },
+                            regionOption("us-central1", ""),
+                            regionOption("us-east1", ""),
+                            regionOption("us-west1", ""),
+                            regionOption("europe-west1", ""),
+                            regionOption("europe-west4", ""),
+                            regionOption("asia-east1", "")
+                        ],
+                        defaultValue: "global"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "kms-key" {
+        var cfgFields: Json[] = [
+            Json { key: "name", label: "Key Name", kind: "text", required: true }
+        ]
+        if parentResourceId == "" {
+            cfgFields.push(Json {
+                key: "keyRingLocation",
+                label: "Key Ring Location",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "global", label: "Global" },
+                    Json { id: "us-central1", label: "Iowa (us-central1)" },
+                    Json { id: "us-east1", label: "South Carolina (us-east1)" },
+                    Json { id: "us-west1", label: "Oregon (us-west1)" },
+                    Json { id: "europe-west1", label: "Belgium (europe-west1)" },
+                    Json { id: "europe-west4", label: "Netherlands (europe-west4)" },
+                    Json { id: "asia-east1", label: "Taiwan (asia-east1)" }
+                ],
+                defaultValue: "global"
+            })
+            cfgFields.push(Json {
+                key: "keyRing",
+                label: "Key Ring Name",
+                kind: "text",
+                required: true,
+                description: "The name of the key ring to create this key in"
+            })
+        }
+        cfgFields.push(Json {
+            key: "purpose",
+            label: "Purpose",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "ENCRYPT_DECRYPT", label: "Symmetric encrypt/decrypt" },
+                Json { id: "ASYMMETRIC_SIGN", label: "Asymmetric sign" },
+                Json { id: "ASYMMETRIC_DECRYPT", label: "Asymmetric decrypt" }
+            ],
+            defaultValue: "ENCRYPT_DECRYPT"
+        })
+        cfgFields.push(Json {
+            key: "protectionLevel",
+            label: "Protection Level",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "SOFTWARE", label: "Software" },
+                Json { id: "HSM", label: "HSM" }
+            ],
+            defaultValue: "SOFTWARE"
+        })
+        return Json { ok: true, config: Json { fields: cfgFields } }
+    }
+
+    if typeId == "gcp-service-account" {
+        predefRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://iam.googleapis.com/v1/roles",
+            "roles",
+            Json { view: "BASIC", pageSize: "1000" }
+        )
+        customRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://iam.googleapis.com/v1/projects/" + p + "/roles",
+            "roles",
+            Json { view: "BASIC", pageSize: "1000" }
+        )
+        var policies: Json[] = []
+        if predefRes.flag("ok") {
+            for r in predefRes.rows("items") {
+                stage := r.text("stage") != "" ? r.text("stage") : "GA"
+                if stage == "DEPRECATED" { continue }
+                policies.push(roleToPolicyOption(r, "Predefined"))
+            }
+        }
+        if customRes.flag("ok") {
+            for r in customRes.rows("items") {
+                policies.push(roleToPolicyOption(r, "Custom"))
+            }
+        }
+        policies = sorted(policies, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "accountId",
+                        label: "Account ID",
+                        kind: "text",
+                        required: true,
+                        description: "Unique ID for the service account (6-30 characters, lowercase letters, digits, hyphens)"
+                    },
+                    Json {
+                        key: "displayName",
+                        label: "Display Name",
+                        kind: "text",
+                        required: false,
+                        description: "A user-friendly name for this service account"
+                    },
+                    Json {
+                        key: "grantedRoles",
+                        label: "Granted Roles",
+                        kind: "policy-picker",
+                        required: false,
+                        description: "Project-level IAM roles to grant this service account",
+                        policies
+                    }
+                ]
+            }
+        }
+    }
+
+    // --- Observability ---
+
+    if typeId == "log-sink" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Sink Name", kind: "text", required: true },
+                    Json {
+                        key: "destination",
+                        label: "Destination",
+                        kind: "text",
+                        required: true,
+                        description: "e.g. storage.googleapis.com/my-bucket or bigquery.googleapis.com/projects/my-project/datasets/my-dataset"
+                    },
+                    Json {
+                        key: "filter",
+                        label: "Filter",
+                        kind: "text",
+                        required: false,
+                        description: "Optional log filter expression"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "alert-policy" {
+        descRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://monitoring.googleapis.com/v3/projects/" + p + "/metricDescriptors",
+            "metricDescriptors",
+            Json { pageSize: "1000" }
+        )
+        resDescRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://monitoring.googleapis.com/v3/projects/" + p + "/monitoredResourceDescriptors",
+            "resourceDescriptors",
+            Json {}
+        )
+        var metricOptions: Json[] = []
+        if descRes.flag("ok") {
+            for d in descRes.rows("items") {
+                mType := d.text("type")
+                if mType == "" { continue }
+                dn := trim(d.text("displayName"))
+                metricOptions.push(Json {
+                    id: mType,
+                    label: dn != "" ? dn : mType
+                })
+            }
+        }
+        metricOptions = sorted(metricOptions, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+
+        var resourceTypeOptions: Json[] = []
+        if resDescRes.flag("ok") {
+            for d in resDescRes.rows("items") {
+                rType := d.text("type")
+                if rType == "" { continue }
+                dn := trim(d.text("displayName"))
+                resourceTypeOptions.push(Json {
+                    id: rType,
+                    label: dn != "" ? dn + " (" + rType + ")" : rType
+                })
+            }
+        }
+        resourceTypeOptions = sorted(
+            resourceTypeOptions,
+            (a: Json, b: Json) => compareText(a.text("label"), b.text("label"))
+        )
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "displayName", label: "Display Name", kind: "text", required: true },
+                    Json {
+                        key: "conditionDisplayName",
+                        label: "Condition Name",
+                        kind: "text",
+                        required: true,
+                        description: "Display name for the alert condition"
+                    },
+                    Json {
+                        key: "metricType",
+                        label: "Metric Type",
+                        kind: "select",
+                        required: true,
+                        options: metricOptions,
+                        description: "e.g. compute.googleapis.com/instance/cpu/utilization"
+                    },
+                    Json {
+                        key: "resourceType",
+                        label: "Resource Type",
+                        kind: "select",
+                        required: true,
+                        options: resourceTypeOptions,
+                        defaultValue: "global",
+                        description: "Monitored resource that emits this metric (e.g. gce_instance, global)"
+                    },
+                    Json {
+                        key: "thresholdValue",
+                        label: "Threshold Value",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "0.8",
+                        description: "Threshold at which to trigger the alert"
+                    },
+                    Json {
+                        key: "comparisonType",
+                        label: "Comparison",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "COMPARISON_GT", label: "Greater than" },
+                            Json { id: "COMPARISON_LT", label: "Less than" },
+                            Json { id: "COMPARISON_GE", label: "Greater or equal" },
+                            Json { id: "COMPARISON_LE", label: "Less or equal" }
+                        ],
+                        defaultValue: "COMPARISON_GT"
+                    },
+                    Json {
+                        key: "duration",
+                        label: "Duration (seconds)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "60",
+                        description: "How long the condition must be true before alerting"
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "GCP plugin: unsupported create config type: " + typeId }
+}
+
+export func netSecCreateResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+
+    // --- Networking ---
+
+    if typeId == "vpc-network" {
+        name := fields.text("name")
+        autoCreate := fieldDef(fields, "autoCreateSubnetworks", "true") == "true"
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/networks",
+            Json { name, autoCreateSubnetworks: autoCreate }
+        )
+        if !res.flag("ok") {
+            return apiFail("VPC Network API ", res)
+        }
+        curNow := nowIso()
+        extId := p + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "vpc-network", extId),
+                pluginId: "gcp",
+                resourceTypeId: "vpc-network",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    description: "",
+                    autoCreateSubnetworks: autoCreate,
+                    mtu: 1460,
+                    subnetCount: 0
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "subnet" {
+        name := fields.text("name")
+        region := fields.text("region")
+        network := fields.text("network")
+        ipCidrRange := fields.text("ipCidrRange")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/subnetworks",
+            Json {
+                name,
+                network: "projects/" + p + "/global/networks/" + network,
+                ipCidrRange
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("Subnet API ", res)
+        }
+        curNow := nowIso()
+        extId := region + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "subnet", extId),
+                pluginId: "gcp",
+                resourceTypeId: "subnet",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region,
+                    network,
+                    ipCidrRange,
+                    gatewayAddress: "",
+                    privateIpGoogleAccess: false,
+                    purpose: "PRIVATE",
+                    stackType: ""
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "firewall-rule" {
+        name := fields.text("name")
+        networkRaw := fields.text("network")
+        direction := fieldDef(fields, "direction", "INGRESS")
+        protocol := fieldDef(fields, "protocol", "tcp")
+        ports := fields.text("ports")
+        sourceRanges := fields.text("sourceRanges")
+
+        networkRef := contains(networkRaw, "/")
+            ? networkRaw
+            : "projects/" + p + "/global/networks/" + networkRaw
+        netLast := lastSegment(networkRaw)
+        networkShort := netLast != "" ? netLast : networkRaw
+
+        var allowEntry = Json { IPProtocol: protocol }
+        if ports != "" && protocol != "icmp" {
+            allowEntry = allowEntry.set("ports", jsonValue(splitTrim(ports)))
+        }
+        var body = Json {
+            name,
+            network: networkRef,
+            direction,
+            allowed: [allowEntry]
+        }
+        if sourceRanges != "" {
+            body = body.set("sourceRanges", jsonValue(splitTrim(sourceRanges)))
+        }
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/firewalls",
+            body
+        )
+        if !res.flag("ok") {
+            return apiFail("Firewall API ", res)
+        }
+        curNow := nowIso()
+        allowedStr := ports != "" ? protocol + ":" + ports : protocol
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "firewall-rule", name),
+                pluginId: "gcp",
+                resourceTypeId: "firewall-rule",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    network: networkShort,
+                    direction,
+                    priority: 1000,
+                    action: "ALLOW",
+                    sourceRanges,
+                    destinationRanges: "",
+                    allowed: allowedStr,
+                    denied: "",
+                    disabled: false
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "cloud-router" {
+        name := fields.text("name")
+        region := fields.text("region")
+        networkRaw := fields.text("network")
+
+        networkRef := contains(networkRaw, "/")
+            ? networkRaw
+            : "projects/" + p + "/global/networks/" + networkRaw
+        netLast := lastSegment(networkRaw)
+        networkShort := netLast != "" ? netLast : networkRaw
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/routers",
+            Json { name, network: networkRef }
+        )
+        if !res.flag("ok") {
+            return apiFail("Cloud Router API ", res)
+        }
+        curNow := nowIso()
+        extId := region + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "cloud-router", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-router",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region,
+                    network: networkShort,
+                    bgpAsn: 0,
+                    natCount: 0
+                },
+                resolvedOutputs: Json {
+                    selfLink: "https://compute.googleapis.com/compute/v1/projects/" + p +
+                        "/regions/" + region + "/routers/" + name
+                },
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "cloud-nat" {
+        name := fields.text("name")
+        routerField := fields.text("router")
+        var region = "us-central1"
+        var routerName = routerField
+
+        slMatch := findMatches("/regions/([^/]+)/routers/([^/]+)$", "", routerField).list()
+        if slMatch.length > 0 && slMatch[0].list().length >= 3 {
+            region = slMatch[0].list()[1].asText()
+            routerName = slMatch[0].list()[2].asText()
+        } else if contains(routerField, "/") {
+            rParts := split(routerField, "/")
+            region = rParts[0]
+            routerName = rParts.length > 1 ? rParts[1] : ""
+        }
+
+        natIpAllocateOption := fieldDef(fields, "natIpAllocateOption", "AUTO_ONLY")
+        sourceSubnetworkIpRangesToNat := fieldDef(
+            fields,
+            "sourceSubnetworkIpRangesToNat",
+            "ALL_SUBNETWORKS_ALL_IP_RANGES"
+        )
+
+        routerUrl := "https://compute.googleapis.com/compute/v1/projects/" + p +
+            "/regions/" + region + "/routers/" + routerName
+        routerRes := gcpGet(ctx, httpService, routerUrl)
+        if !routerRes.flag("ok") {
+            return Json { ok: false, error: routerRes.text("error") }
+        }
+        var nats: Json[] = []
+        for existingNat in routerRes.get("data").rows("nats") {
+            nats.push(existingNat)
+        }
+        nats.push(Json {
+            name,
+            natIpAllocateOption,
+            sourceSubnetworkIpRangesToNat
+        })
+
+        patchRes := gcpPatch(ctx, httpService, routerUrl, Json { nats })
+        if !patchRes.flag("ok") {
+            return apiFail("Cloud NAT create failed: ", patchRes)
+        }
+        curNow := nowIso()
+        extId := p + "/" + region + "/" + routerName + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "cloud-nat", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-nat",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region,
+                    router: routerName,
+                    natIpAllocateOption,
+                    sourceSubnetworkIpRangesToNat,
+                    status: "ACTIVE"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "ssl-certificate" {
+        name := fields.text("name")
+        domains := splitTrimNonEmpty(fields.text("domains"))
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/sslCertificates",
+            Json {
+                name,
+                "type": "MANAGED",
+                managed: Json { domains }
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("SSL Certificate create failed: ", res)
+        }
+        curNow := nowIso()
+        domainList := join(domains, ", ")
+        var recordLines: string[] = []
+        for domain in domains {
+            recordName := "_acme-challenge." + domain + "."
+            recordValue := name + "." + p + ".dscvr.cloud.goog."
+            recordLines.push("CNAME " + recordName + " -> " + recordValue)
+        }
+        dnsRecords := join(recordLines, "\n")
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "ssl-certificate", name),
+                pluginId: "gcp",
+                resourceTypeId: "ssl-certificate",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    "type": "MANAGED",
+                    status: "PROVISIONING",
+                    domains: domainList,
+                    expireTime: ""
+                },
+                resolvedOutputs: Json { dnsRecords, domains: domainList },
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "backend-service" {
+        name := fields.text("name")
+        description := fields.text("description")
+        protocol := fieldDef(fields, "protocol", "HTTP")
+        loadBalancingScheme := fieldDef(fields, "loadBalancingScheme", "EXTERNAL_MANAGED")
+        healthCheckRaw := trim(fields.text("healthCheck"))
+        portName := trim(fields.text("portName"))
+        timeoutSec := parseNumOr(fieldNonEmpty(fields, "timeoutSec", "30"), 30)
+        drainSec := parseNumOr(fieldNonEmpty(fields, "connectionDrainingTimeoutSec", "0"), 0)
+        sessionAffinity := fieldDef(fields, "sessionAffinity", "NONE")
+        enableCdnReq := fields.text("enableCDN") == "true"
+
+        healthCheckRef := healthCheckRaw != ""
+            ? (contains(healthCheckRaw, "/")
+                ? healthCheckRaw
+                : "projects/" + p + "/global/healthChecks/" + healthCheckRaw)
+            : ""
+
+        var body = Json {
+            name,
+            protocol,
+            loadBalancingScheme,
+            timeoutSec,
+            sessionAffinity,
+            connectionDraining: Json { drainingTimeoutSec: drainSec }
+        }
+        if description != "" {
+            body = body.set("description", jsonValue(description))
+        }
+        if portName != "" {
+            body = body.set("portName", jsonValue(portName))
+        }
+        if healthCheckRef != "" {
+            body = body.set("healthChecks", jsonValue([healthCheckRef]))
+        }
+        cdnAllowed := enableCdnReq &&
+            (loadBalancingScheme == "EXTERNAL" || loadBalancingScheme == "EXTERNAL_MANAGED") &&
+            (protocol == "HTTP" || protocol == "HTTPS" || protocol == "HTTP2")
+        if cdnAllowed {
+            body = body.set("enableCDN", jsonValue(true))
+        }
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/backendServices",
+            body
+        )
+        if !res.flag("ok") {
+            return apiFail("Backend Service create failed: ", res)
+        }
+        curNow := nowIso()
+        selfLink := "https://www.googleapis.com/compute/v1/projects/" + p + "/global/backendServices/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "backend-service", name),
+                pluginId: "gcp",
+                resourceTypeId: "backend-service",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    description,
+                    protocol,
+                    port: 0,
+                    portName,
+                    loadBalancingScheme,
+                    timeoutSec,
+                    connectionDrainingTimeoutSec: drainSec,
+                    healthCheckCount: healthCheckRef != "" ? 1 : 0,
+                    backendCount: 0,
+                    enableCDN: cdnAllowed,
+                    sessionAffinity
+                },
+                resolvedOutputs: Json { selfLink },
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "forwarding-rule" {
+        name := fields.text("name")
+        target := fields.text("target")
+        ipProtocol := fieldDef(fields, "IPProtocol", "TCP")
+        portRange := fields.text("portRange")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/forwardingRules",
+            Json {
+                name,
+                target,
+                IPProtocol: ipProtocol,
+                portRange
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("Forwarding Rule create failed: ", res)
+        }
+        curNow := nowIso()
+        extId := "global/" + name
+        targetLast := lastSegment(target)
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "forwarding-rule", extId),
+                pluginId: "gcp",
+                resourceTypeId: "forwarding-rule",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region: "global",
+                    IPAddress: "",
+                    IPProtocol: ipProtocol,
+                    portRange,
+                    target: targetLast != "" ? targetLast : target,
+                    loadBalancingScheme: "EXTERNAL",
+                    networkTier: "PREMIUM"
+                },
+                resolvedOutputs: Json { IPAddress: "" },
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "health-check" {
+        name := fields.text("name")
+        hcType := fieldDef(fields, "type", "HTTP")
+        port := parseNumOr(fieldNonEmpty(fields, "port", "80"), 80)
+        checkIntervalSec := parseNumOr(fieldNonEmpty(fields, "checkIntervalSec", "5"), 5)
+
+        var body = Json {
+            name,
+            "type": hcType,
+            checkIntervalSec,
+            timeoutSec: 5,
+            healthyThreshold: 2,
+            unhealthyThreshold: 2
+        }
+        if hcType == "HTTP" {
+            body = body.set("httpHealthCheck", Json { port })
+        } else if hcType == "HTTPS" {
+            body = body.set("httpsHealthCheck", Json { port })
+        } else {
+            body = body.set("tcpHealthCheck", Json { port })
+        }
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/healthChecks",
+            body
+        )
+        if !res.flag("ok") {
+            return apiFail("Health Check API ", res)
+        }
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "health-check", name),
+                pluginId: "gcp",
+                resourceTypeId: "health-check",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    "type": hcType,
+                    port,
+                    checkIntervalSec,
+                    timeoutSec: 5,
+                    healthyThreshold: 2,
+                    unhealthyThreshold: 2
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    // --- Cloud DNS ---
+
+    if typeId == "cloud-dns-zone" {
+        name := fields.text("name")
+        dnsName := fields.text("dnsName")
+        description := fields.text("description")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones",
+            Json { name, dnsName, description, visibility: "public" }
+        )
+        if !res.flag("ok") {
+            return apiFail("Cloud DNS API ", res)
+        }
+        zone := res.get("data")
+        curNow := nowIso()
+        var ns: string[] = []
+        for s in zone.get("nameServers").list() {
+            ns.push(s.asText())
+        }
+        nsJoined := join(ns, ", ")
+        createdAt := zone.text("creationTime") != "" ? zone.text("creationTime") : curNow
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "cloud-dns-zone", name),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-dns-zone",
+                accountId,
+                displayName: dnsName,
+                fields: Json {
+                    name,
+                    dnsName,
+                    description,
+                    visibility: "public",
+                    nameservers: nsJoined,
+                    dnssecState: "",
+                    recordCount: 0
+                },
+                resolvedOutputs: Json { nameservers: nsJoined },
+                secretStates: [],
+                externalId: name,
+                createdAt,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "cloud-dns-record-set" {
+        parentExternalId := externalIdAfterSecondColon(parentResourceId)
+        managedZone := fields.text("managedZone") != "" ? fields.text("managedZone") : parentExternalId
+        if managedZone == "" {
+            return Json { ok: false, error: "Cloud DNS record set creation requires a managed zone" }
+        }
+        name := fields.text("name")
+        recType := fieldDef(fields, "type", "A")
+        ttl := parseNumOr(fieldNonEmpty(fields, "ttl", "300"), 300)
+        rrdatas := splitTrimNonEmpty(fields.text("rrdatas"))
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones/" + managedZone + "/changes",
+            Json {
+                additions: [
+                    Json { name, "type": recType, ttl, rrdatas }
+                ]
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("Cloud DNS API ", res)
+        }
+        curNow := nowIso()
+        shortName := endsWith(name, ".") ? substring(name, 0, len(name) - 1) : name
+        recordKey := recType + ":" + name
+        extId := managedZone + "/" + recordKey
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "cloud-dns-record-set", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-dns-record-set",
+                accountId,
+                displayName: recType + " " + shortName,
+                fields: Json {
+                    "type": recType,
+                    name: shortName,
+                    rrdatas: join(rrdatas, ", "),
+                    ttl,
+                    zoneName: managedZone
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    // --- Cloud Armor ---
+
+    if typeId == "cloud-armor-policy" {
+        name := fields.text("name")
+        description := fields.text("description")
+        policyType := fieldDef(fields, "type", "CLOUD_ARMOR")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/securityPolicies",
+            Json { name, description, "type": policyType }
+        )
+        if !res.flag("ok") {
+            return apiFail("Cloud Armor create failed: ", res)
+        }
+        curNow := nowIso()
+        extId := p + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "cloud-armor-policy", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-armor-policy",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    description,
+                    "type": policyType,
+                    ruleCount: 0
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    // --- Security ---
+
+    if typeId == "secret-manager-secret" {
+        name := fields.text("name")
+        initialValue := fields.text("initialValue")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://secretmanager.googleapis.com/v1/projects/" + p + "/secrets?secretId=" + name,
+            Json { replication: Json { automatic: Json {} } }
+        )
+        if !res.flag("ok") {
+            return apiFail("Secret Manager API ", res)
+        }
+        secretName := "projects/" + p + "/secrets/" + name
+        var versionCount = 0
+        if initialValue != "" {
+            addRes := gcpPost(
+                ctx,
+                httpService,
+                "https://secretmanager.googleapis.com/v1/" + secretName + ":addVersion",
+                Json { payload: Json { data: utf8(initialValue).base64() } }
+            )
+            if !addRes.flag("ok") {
+                return apiFail("Secret Manager API ", addRes)
+            }
+            versionCount = 1
+        }
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "secret-manager-secret", secretName),
+                pluginId: "gcp",
+                resourceTypeId: "secret-manager-secret",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    replicationType: "AUTOMATIC",
+                    versionCount
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: secretName,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "kms-key-ring" {
+        name := fields.text("name")
+        location := fields.text("location")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://cloudkms.googleapis.com/v1/projects/" + p + "/locations/" + location + "/keyRings?keyRingId=" + name,
+            Json {}
+        )
+        if !res.flag("ok") {
+            return apiFail("KMS API ", res)
+        }
+        curNow := nowIso()
+        fullName := "projects/" + p + "/locations/" + location + "/keyRings/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "kms-key-ring", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "kms-key-ring",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    location,
+                    keyCount: 0
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "kms-key" {
+        name := fields.text("name")
+        parentExternalId := externalIdAfterSecondColon(parentResourceId)
+        pm := findMatches("^projects/[^/]+/locations/([^/]+)/keyRings/([^/]+)$", "", parentExternalId).list()
+        var parentLoc = ""
+        var parentRing = ""
+        if pm.length > 0 && pm[0].list().length >= 3 {
+            parentLoc = pm[0].list()[1].asText()
+            parentRing = pm[0].list()[2].asText()
+        }
+        keyRing := fields.text("keyRing") != "" ? fields.text("keyRing") : parentRing
+        keyRingLocation := fields.text("keyRingLocation") != ""
+            ? fields.text("keyRingLocation")
+            : (parentLoc != "" ? parentLoc : "global")
+        purpose := fieldDef(fields, "purpose", "ENCRYPT_DECRYPT")
+        protectionLevel := fieldDef(fields, "protectionLevel", "SOFTWARE")
+        if keyRing == "" {
+            return Json { ok: false, error: "KMS key creation requires a key ring" }
+        }
+
+        algorithm := purpose == "ASYMMETRIC_SIGN"
+            ? "RSA_SIGN_PSS_2048_SHA256"
+            : (purpose == "ASYMMETRIC_DECRYPT"
+                ? "RSA_DECRYPT_OAEP_2048_SHA256"
+                : "GOOGLE_SYMMETRIC_ENCRYPTION")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://cloudkms.googleapis.com/v1/projects/" + p + "/locations/" + keyRingLocation +
+                "/keyRings/" + keyRing + "/cryptoKeys?cryptoKeyId=" + name,
+            Json {
+                purpose,
+                versionTemplate: Json { protectionLevel, algorithm }
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("KMS API ", res)
+        }
+        curNow := nowIso()
+        ringFullName := "projects/" + p + "/locations/" + keyRingLocation + "/keyRings/" + keyRing
+        fullName := ringFullName + "/cryptoKeys/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "kms-key", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "kms-key",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    keyRing,
+                    location: keyRingLocation,
+                    purpose,
+                    algorithm,
+                    protectionLevel,
+                    state: "ENABLED",
+                    rotationPeriod: ""
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                parentResourceId: makeResourceId(accountId, "kms-key-ring", ringFullName),
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "gcp-service-account" {
+        accountIdField := fields.text("accountId")
+        displayName := fields.text("displayName")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://iam.googleapis.com/v1/projects/" + p + "/serviceAccounts",
+            Json {
+                accountId: accountIdField,
+                serviceAccount: Json { displayName }
+            }
+        )
+        if !res.flag("ok") {
+            return formattedFail("Create service account", res, p)
+        }
+        data := res.get("data")
+        email := data.text("email") != ""
+            ? data.text("email")
+            : accountIdField + "@" + p + ".iam.gserviceaccount.com"
+
+        var grantedRoles: string[] = []
+        rawRoles := fields.text("grantedRoles")
+        if rawRoles != "" {
+            parsedRoles := readJson(rawRoles)
+            if parsedRoles.kind() == "array" {
+                for item in parsedRoles.list() {
+                    if item.kind() == "string" {
+                        grantedRoles.push(item.asText())
+                    }
+                }
+            }
+        }
+
+        if grantedRoles.length > 0 {
+            crmBase := "https://cloudresourcemanager.googleapis.com/v1/projects/" + p
+            getRes := gcpPost(
+                ctx,
+                httpService,
+                crmBase + ":getIamPolicy",
+                Json { options: Json { requestedPolicyVersion: 3 } }
+            )
+            if !getRes.flag("ok") {
+                return formattedFail("Read project IAM policy", getRes, p)
+            }
+            policy := getRes.get("data")
+            member := "serviceAccount:" + email
+            var bindings: Json[] = []
+            for b in policy.rows("bindings") {
+                bindings.push(b)
+            }
+            for role in grantedRoles {
+                var foundIdx = -1
+                var bi = 0
+                for bi < bindings.length {
+                    b := bindings[bi]
+                    if b.text("role") == role && !b.get("condition").present() {
+                        foundIdx = bi
+                        break
+                    }
+                    bi = bi + 1
+                }
+                if foundIdx >= 0 {
+                    existing := bindings[foundIdx]
+                    var members: string[] = []
+                    for m in existing.get("members").list() {
+                        members.push(m.asText())
+                    }
+                    if !includes(members, member) {
+                        members.push(member)
+                    }
+                    bindings[foundIdx] = existing.set("members", jsonValue(members))
+                } else {
+                    bindings.push(Json { role, members: [member] })
+                }
+            }
+            updatedPolicy := policy.set("bindings", jsonValue(bindings))
+            setRes := gcpPost(
+                ctx,
+                httpService,
+                crmBase + ":setIamPolicy",
+                Json { policy: updatedPolicy }
+            )
+            if !setRes.flag("ok") {
+                return formattedFail("Grant IAM roles", setRes, p)
+            }
+        }
+
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "gcp-service-account", email),
+                pluginId: "gcp",
+                resourceTypeId: "gcp-service-account",
+                accountId,
+                displayName: displayName != "" ? displayName : accountIdField,
+                fields: Json {
+                    name: accountIdField,
+                    email,
+                    displayName,
+                    disabled: false,
+                    description: ""
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: email,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    // --- Observability ---
+
+    if typeId == "log-sink" {
+        name := fields.text("name")
+        destination := fields.text("destination")
+        filter := fields.text("filter")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://logging.googleapis.com/v2/projects/" + p + "/sinks",
+            Json { name, destination, filter }
+        )
+        if !res.flag("ok") {
+            return apiFail("Logging API ", res)
+        }
+        data := res.get("data")
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "log-sink", name),
+                pluginId: "gcp",
+                resourceTypeId: "log-sink",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    destination,
+                    filter,
+                    disabled: false,
+                    writerIdentity: data.text("writerIdentity")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "alert-policy" {
+        displayName := fields.text("displayName")
+        conditionDisplayName := fields.text("conditionDisplayName")
+        metricType := fields.text("metricType")
+        resourceType := fieldDef(fields, "resourceType", "global")
+        thresholdValue := parseNumOr(fieldNonEmpty(fields, "thresholdValue", "0.8"), 0.8)
+        comparisonType := fieldDef(fields, "comparisonType", "COMPARISON_GT")
+        duration := fieldDef(fields, "duration", "60")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://monitoring.googleapis.com/v3/projects/" + p + "/alertPolicies",
+            Json {
+                displayName,
+                combiner: "OR",
+                conditions: [
+                    Json {
+                        displayName: conditionDisplayName,
+                        conditionThreshold: Json {
+                            filter: "metric.type=\"" + metricType + "\" AND resource.type=\"" + resourceType + "\"",
+                            comparison: comparisonType,
+                            thresholdValue,
+                            duration: duration + "s"
+                        }
+                    }
+                ]
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("Monitoring API ", res)
+        }
+        data := res.get("data")
+        fullName := data.text("name")
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "alert-policy", fullName),
+                pluginId: "gcp",
+                resourceTypeId: "alert-policy",
+                accountId,
+                displayName,
+                fields: Json {
+                    name: fullName,
+                    displayName,
+                    enabled: true,
+                    conditionCount: 1,
+                    notificationChannelCount: 0,
+                    combiner: "OR"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: fullName,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    return Json { ok: false, error: "GCP plugin: unsupported create resource type: " + typeId }
+}

@@ -1,0 +1,205 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+
+func csvItems(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func withTeam(attrs: Json, teamVal: string) Json {
+    if teamVal != "" {
+        return attrs.set("team_name", tfStr(teamVal))
+    }
+    return attrs
+}
+
+export func mapBetterStackTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    extId := resource.text("externalId")
+    rtId := resource.text("resourceTypeId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+
+    if rtId == "monitor" {
+        mType := fieldString(fields, "monitorType")
+        url := fieldString(fields, "url")
+        if mType == "" || (url == "" && mType != "playwright") { return jsonValue(null) }
+        var attributes = Json { monitor_type: tfStr(mType) }
+        if url != "" { attributes = attributes.set("url", tfStr(url)) }
+        fieldName := fieldString(fields, "name")
+        if fieldName != "" { attributes = attributes.set("pronounceable_name", tfStr(fieldName)) }
+        freq := fieldNumber(fields, "checkFrequency")
+        if freq.kind() == "number" { attributes = attributes.set("check_frequency", tfNum(freq.asNum())) }
+        timeout := fieldNumber(fields, "requestTimeout")
+        if timeout.kind() == "number" { attributes = attributes.set("request_timeout", tfNum(timeout.asNum())) }
+        regions := csvItems(fieldString(fields, "regions"))
+        if regions.length > 0 {
+            var rVals: Json[] = []
+            for r in regions { rVals.push(tfStr(r)) }
+            attributes = attributes.set("regions", tfList(rVals))
+        }
+        if fields.get("verifySsl").kind() == "boolean" {
+            attributes = attributes.set("verify_ssl", tfBool(fields.flag("verifySsl")))
+        }
+        if fields.get("paused").kind() == "boolean" && fields.flag("paused") {
+            attributes = attributes.set("paused", tfBool(true))
+        }
+        policy := fieldString(fields, "policyId")
+        if policy != "" { attributes = attributes.set("policy_id", tfStr(policy)) }
+        attributes = withTeam(attributes, fieldString(fields, "team"))
+        return Json {
+            resource: Json {
+                "type": "betteruptime_monitor",
+                name: name != "" ? name : url,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "monitor-group" || rtId == "heartbeat-group" {
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        if fields.get("paused").kind() == "boolean" && fields.flag("paused") {
+            attributes = attributes.set("paused", tfBool(true))
+        }
+        attributes = withTeam(attributes, fieldString(fields, "team"))
+        tfType := rtId == "monitor-group" ? "betteruptime_monitor_group" : "betteruptime_heartbeat_group"
+        return Json {
+            resource: Json {
+                "type": tfType,
+                name,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "heartbeat" {
+        period := fieldNumber(fields, "period")
+        grace := fieldNumber(fields, "grace")
+        if name == "" || period.kind() != "number" || grace.kind() != "number" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            period: tfNum(period.asNum()),
+            grace: tfNum(grace.asNum())
+        }
+        if fields.get("paused").kind() == "boolean" && fields.flag("paused") {
+            attributes = attributes.set("paused", tfBool(true))
+        }
+        attributes = withTeam(attributes, fieldString(fields, "team"))
+        return Json {
+            resource: Json {
+                "type": "betteruptime_heartbeat",
+                name,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "status-page" {
+        company := fieldString(fields, "companyName")
+        subdomain := fieldString(fields, "subdomain")
+        timezone := fieldString(fields, "timezone")
+        if company == "" || subdomain == "" || timezone == "" { return jsonValue(null) }
+        var attributes = Json {
+            company_name: tfStr(company),
+            subdomain: tfStr(subdomain),
+            timezone: tfStr(timezone)
+        }
+        companyUrl := fieldString(fields, "companyUrl")
+        if companyUrl != "" { attributes = attributes.set("company_url", tfStr(companyUrl)) }
+        customDomain := fieldString(fields, "customDomain")
+        if customDomain != "" { attributes = attributes.set("custom_domain", tfStr(customDomain)) }
+        history := fieldNumber(fields, "history")
+        if history.kind() == "number" { attributes = attributes.set("history", tfNum(history.asNum())) }
+        if fields.get("published").kind() == "boolean" {
+            attributes = attributes.set("published", tfBool(fields.flag("published")))
+        }
+        return Json {
+            resource: Json {
+                "type": "betteruptime_status_page",
+                name: company,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "status-page-section" {
+        pageId := fieldString(fields, "statusPageId")
+        if name == "" || pageId == "" { return jsonValue(null) }
+        var attributes = Json {
+            status_page_id: tfStr(pageId),
+            name: tfStr(name)
+        }
+        position := fieldNumber(fields, "position")
+        if position.kind() == "number" { attributes = attributes.set("position", tfNum(position.asNum())) }
+        return Json {
+            resource: Json {
+                "type": "betteruptime_status_page_section",
+                name,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "on-call-calendar" {
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        attributes = withTeam(attributes, fieldString(fields, "team"))
+        return Json {
+            resource: Json {
+                "type": "betteruptime_on_call_calendar",
+                name,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func betterStackTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "betteruptime",
+            source: "BetterStackHQ/better-uptime",
+            version: "~> 0.22"
+        },
+        providerConfig: Json {
+            api_token: tfRef("var.betteruptime_api_token")
+        },
+        variables: [
+            Json {
+                name: "betteruptime_api_token",
+                description: "Better Stack Uptime or global API token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "monitor",
+            "monitor-group",
+            "heartbeat-group",
+            "heartbeat",
+            "status-page",
+            "status-page-section",
+            "on-call-calendar"
+        ]
+    }
+}

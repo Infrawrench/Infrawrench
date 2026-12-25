@@ -1,0 +1,228 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { jsonValue } from "std/json"
+import { trim, split, replace, toLower, startsWith, substring, len, indexOf, padStart } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted } from "std/collections"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+
+func maxResolvedAgeMs() number {
+    return 3 * 24 * 3600000
+}
+
+func monthNum(mon: string) string {
+    m := toLower(mon)
+    if m == "jan" { return "01" }
+    if m == "feb" { return "02" }
+    if m == "mar" { return "03" }
+    if m == "apr" { return "04" }
+    if m == "may" { return "05" }
+    if m == "jun" { return "06" }
+    if m == "jul" { return "07" }
+    if m == "aug" { return "08" }
+    if m == "sep" { return "09" }
+    if m == "oct" { return "10" }
+    if m == "nov" { return "11" }
+    if m == "dec" { return "12" }
+    return ""
+}
+
+func stateOf(word: string) string {
+    w := toLower(word)
+    if startsWith(w, "resolved") || startsWith(w, "completed") { return "resolved" }
+    if startsWith(w, "monitoring") { return "monitoring" }
+    if startsWith(w, "identified") { return "identified" }
+    return "investigating"
+}
+
+func parseYearNum(isoStr: string) number {
+    if len(isoStr) < 4 { return 1970 }
+    yrStr := substring(isoStr, 0, 4)
+    var y = 0
+    var i = 0
+    for i < 4 {
+        ch := substring(yrStr, i, i + 1)
+        idx := indexOf("0123456789", ch)
+        if idx < 0 { return 1970 }
+        y = y * 10 + idx
+        i = i + 1
+    }
+    return y
+}
+
+// "Sep 29, 13:16:01" has no year: take the item's year, rolling over at New Year.
+func markerDateMs(raw: string, startMs: number) number {
+    parts := findMatches("^([A-Za-z]{3})\\s+(\\d{1,2}),\\s*(\\d{2}:\\d{2}:\\d{2})$", "", trim(raw)).list()
+    if parts.length == 0 { return startMs }
+    caps := parts[0].list()
+    if caps.length < 4 { return startMs }
+    mon := monthNum(caps[1].asText())
+    if mon == "" { return startMs }
+    dayPadded := padStart(caps[2].asText(), 2, "0")
+    timePart := caps[3].asText()
+    year := parseYearNum(isoFromMillis(startMs))
+    iso1 := "" + year + "-" + mon + "-" + dayPadded + "T" + timePart + "Z"
+    d := isoMillis(iso1)
+    if !finite(d) { return startMs }
+    if d < startMs - 86400000 {
+        iso2 := "" + (year + 1) + "-" + mon + "-" + dayPadded + "T" + timePart + "Z"
+        d2 := isoMillis(iso2)
+        if finite(d2) { return d2 }
+    }
+    return d
+}
+
+func continentRegions(key: string) string[] {
+    if key == "north america" { return ["was", "sfo"] }
+    if key == "europe" { return ["fra", "par"] }
+    if key == "asia–pacific - apac" || key == "asia-pacific - apac" { return ["sin", "tyo"] }
+    return []
+}
+
+func isProviderWideComponent(key: string) bool {
+    return includes(["api", "control panel", "build / provisioning"], key)
+}
+
+func extractAffectedComponents(text: string) string[] {
+    headerMatches := findMatches("Affected Components:\\s*", "i", text).list()
+    if headerMatches.length == 0 { return [] }
+    hdr := headerMatches[0].list()[0].asText()
+    pos := indexOf(text, hdr)
+    if pos < 0 { return [] }
+    after := substring(text, pos + len(hdr), len(text))
+    tsMatches := findMatches("\\s[A-Z][a-z]{2} \\d{1,2}, \\d{2}:\\d{2}:\\d{2} GMT", "", after).list()
+    var rawSlice = after
+    if tsMatches.length > 0 {
+        marker := tsMatches[0].list()[0].asText()
+        mPos := indexOf(after, marker)
+        if mPos >= 0 {
+            rawSlice = substring(after, 0, mPos)
+        }
+    }
+    normalized := replace(rawSlice, "Washington, D.C.", "Washington D.C.")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        cleaned := trim(part)
+        if cleaned != "" { out.push(cleaned) }
+    }
+    return out
+}
+
+func extractMarkers(text: string, startMs: number) Json[] {
+    headerMatches := findMatches("([A-Z][a-z]{2} \\d{1,2}, \\d{2}:\\d{2}:\\d{2}) GMT\\+0 - ([A-Za-z ]+?) - ", "", text).list()
+    if headerMatches.length == 0 { return [] }
+    var starts: number[] = []
+    var ends: number[] = []
+    var dateRaws: string[] = []
+    var stateRaws: string[] = []
+    var cursor = 0
+    for m in headerMatches {
+        caps := m.list()
+        if caps.length < 3 { continue }
+        full := caps[0].asText()
+        rest := substring(text, cursor, len(text))
+        rel := indexOf(rest, full)
+        if rel < 0 { continue }
+        absStart := cursor + rel
+        absEnd := absStart + len(full)
+        starts.push(absStart)
+        ends.push(absEnd)
+        dateRaws.push(caps[1].asText())
+        stateRaws.push(caps[2].asText())
+        cursor = absEnd
+    }
+    var markers: Json[] = []
+    var i = 0
+    for i < starts.length {
+        nextStart := i + 1 < starts.length ? starts[i + 1] : len(text)
+        bodyText := trim(substring(text, ends[i], nextStart))
+        markers.push(Json {
+            atMs: markerDateMs(dateRaws[i], startMs),
+            state: stateRaws[i],
+            text: bodyText
+        })
+        i = i + 1
+    }
+    return sorted(markers, (a: Json, b: Json) => a.num("atMs") - b.num("atMs"))
+}
+
+export func parseStatusFeedResult(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, error: "Koyeb status feed: not an RSS document" }
+    }
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        text := item.text("description")
+        pubStr := item.text("publishedAt")
+        if pubStr == "" { continue }
+        startedMs := isoMillis(pubStr)
+        if !finite(startedMs) { continue }
+        isMaintenance := testPattern("Type:\\s*Maintenance", "i", text)
+        markers := extractMarkers(text, startedMs)
+        hasLast := markers.length > 0
+        last := hasLast ? markers[markers.length - 1] : Json {}
+        state := hasLast ? stateOf(last.text("state")) : "investigating"
+        lastAtMs := hasLast ? last.num("atMs") : startedMs
+
+        if state == "resolved" && nowMs - lastAtMs > maxResolvedAgeMs() { continue }
+        if isMaintenance && hasLast && testPattern("scheduled|not ?started", "i", last.text("state")) && startedMs > nowMs {
+            continue
+        }
+
+        components := extractAffectedComponents(text)
+        var regions: string[] = []
+        var services: string[] = []
+        var providerWide = components.length == 0
+        var allThirdParty = components.length > 0
+        for comp in components {
+            key := toLower(comp)
+            regMatch := findMatches("\\s-\\s([A-Z]{3})$", "", comp).list()
+            if regMatch.length > 0 && regMatch[0].list().length > 1 {
+                code := toLower(regMatch[0].list()[1].asText())
+                if code != "" && !includes(regions, code) { regions.push(code) }
+            }
+            for r in continentRegions(key) {
+                if !includes(regions, r) { regions.push(r) }
+            }
+            if isProviderWideComponent(key) { providerWide = true }
+            if !testPattern("^Third Party:", "i", comp) { allThirdParty = false }
+            services.push(comp)
+        }
+        if allThirdParty { providerWide = false }
+
+        impact := isMaintenance ? "maintenance" : (providerWide ? "major" : "minor")
+        var incident = Json {
+            externalId: item.text("guid"),
+            title: item.text("title"),
+            state,
+            impact,
+            startedAt: isoFromMillis(startedMs),
+            lastUpdateAt: isoFromMillis(lastAtMs),
+            regions,
+            services
+        }
+        if item.text("link") != "" {
+            incident = incident.set("url", jsonValue(item.text("link")))
+        }
+        if state == "resolved" {
+            incident = incident.set("resolvedAt", jsonValue(isoFromMillis(lastAtMs)))
+        }
+        if hasLast && last.text("text") != "" {
+            incident = incident.set("lastUpdateText", jsonValue(last.text("text")))
+        }
+        if regions.length > 0 {
+            incident = incident.set("resourceTypes", jsonValue(["service", "instance", "volume"]))
+        }
+        if providerWide {
+            incident = incident.set("providerWide", jsonValue(true))
+        }
+        out.push(incident)
+    }
+    return Json { ok: true, incidents: out }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    res := parseStatusFeedResult(body, now())
+    return feedRows(res)
+}

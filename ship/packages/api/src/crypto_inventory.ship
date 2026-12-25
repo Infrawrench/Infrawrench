@@ -1,0 +1,594 @@
+// Every key, certificate and handshake an organization is known to use, read
+// from what its providers report, the keys it holds here and the endpoints
+// that were probed.
+import { Dict, dict, sorted } from "std/collections"
+import { sha256 } from "std/crypto"
+import { jsonValue } from "std/json"
+import { finite, floor, min, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { contains, endsWith, join, lastIndexOf, len, padStart, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { SqlDb } from "std/sql"
+import { algorithmLabel, classify, classifyList, cryptoPriority, lookupAlgorithm, lookupCurve, signatureAlgorithm } from "./crypto_algorithms"
+import { readPem, readSshKeys } from "./crypto_keys"
+import { rowsOrLog } from "./found"
+import { Item } from "./inventory"
+
+const NOT_REPORTED = "The provider did not report this value at the last sync."
+const NOT_READABLE = "The stored value is not an algorithm name, a public key or a certificate."
+
+func usageOf(role: string) string {
+    return Json { "certificate-key": "certificate", "stored-key": "stored-key", "tls-policy": "key-exchange", "kex-setting": "key-exchange", "ssh-key": "ssh-user-key", "ssh-host-key": "ssh-host-key" }.text(role)
+}
+
+// ------------------------------------------------------------------ assets
+
+export func assetKey(asset: Json) string {
+    loc := asset.get("location")
+    kind := loc.text("kind")
+    var parts = [kind, asset.text("source"), asset.text("ruleId"), asset.text("algorithm"), asset.text("usage")]
+    if kind == "file" {
+        occurrence := asset.get("detail").get("occurrence")
+        parts.push(loc.text("path"))
+        parts.push(asset.get("detail").text("match"))
+        parts.push("" + (occurrence.present() ? occurrence.asNum() : 1))
+    } else if kind == "resource" {
+        for k in ["pluginId", "accountId", "resourceTypeId", "resourceId", "field"] { parts.push(loc.text(k)) }
+    } else if kind == "endpoint" {
+        parts.push(toLower(loc.text("host")))
+        parts.push("" + loc.num("port"))
+        parts.push(loc.text("protocol"))
+    } else {
+        parts.push(loc.text("store"))
+        parts.push(loc.text("id"))
+    }
+    return "ca1_" + substring(sha256(join(parts, "\u001f")), 0, 40)
+}
+
+func rank(status: string) number { return Json { vulnerable: 0, unknown: 1, hybrid: 2, pq: 3 }.get(status).present() ? Json { vulnerable: 0, unknown: 1, hybrid: 2, pq: 3 }.num(status) : 4 }
+
+func place(loc: Json) string {
+    kind := loc.text("kind")
+    if kind == "file" { return join(["0", loc.text("path"), padStart("" + loc.num("line"), 8, "0"), padStart("" + loc.num("column"), 6, "0")], "\u001f") }
+    if kind == "resource" { return join(["1", loc.text("pluginId"), loc.text("accountId"), loc.text("resourceTypeId"), loc.text("resourceId"), loc.text("field")], "\u001f") }
+    if kind == "endpoint" { return join(["2", loc.text("host"), padStart("" + loc.num("port"), 5, "0"), loc.text("protocol")], "\u001f") }
+    return join(["3", loc.text("store"), loc.text("id")], "\u001f")
+}
+
+func order(a: string, b: string) number { return a < b ? -1 : (a > b ? 1 : 0) }
+
+struct Placed {
+    asset: Json
+    where_: string
+}
+
+export func byUrgency(assets: Json[]) Json[] {
+    var placed: Placed[] = []
+    for a in assets { placed.push(Placed { asset: a, where_: place(a.get("location")) }) }
+    var out: Json[] = []
+    for p in sorted(placed, (x: Placed, y: Placed) => {
+        if x.asset.num("priority") != y.asset.num("priority") { return x.asset.num("priority") - y.asset.num("priority") }
+        if x.asset.text("status") != y.asset.text("status") { return rank(x.asset.text("status")) - rank(y.asset.text("status")) }
+        if x.where_ != y.where_ { return order(x.where_, y.where_) }
+        if x.asset.text("ruleId") != y.asset.text("ruleId") { return order(x.asset.text("ruleId"), y.asset.text("ruleId")) }
+        return order(x.asset.text("algorithm"), y.asset.text("algorithm"))
+    }) { out.push(p.asset) }
+    return out
+}
+
+export func countAssets(assets: Json[], sources: string[]) Json {
+    var status = Json { vulnerable: 0, hybrid: 0, pq: 0, "not-affected": 0, unknown: 0 }
+    var priority = Json { "1": 0, "2": 0, "3": 0, "4": 0 }
+    var source = Json {}
+    for s in sources { source = source.set(s, 0) }
+    for a in assets {
+        status = status.set(a.text("status"), status.num(a.text("status")) + 1)
+        priority = priority.set("" + a.num("priority"), priority.num("" + a.num("priority")) + 1)
+        if source.get(a.text("source")).present() { source = source.set(a.text("source"), source.num(a.text("source")) + 1) }
+    }
+    out := Json { total: assets.length, byStatus: status, byPriority: priority }
+    return sources.length > 0 ? out.set("bySource", source) : out
+}
+
+// ---------------------------------------------------------------- readings
+
+// A reading is { about, confidence, detail }, `about` being what `classify`
+// says of the algorithm.
+func reading(about: Json, confidence: string, detail: Json) Json {
+    var d = detail
+    if about.text("note") != "" && !d.get("note").present() { d = d.set("note", about.text("note")) }
+    if about.flag("hybridOffered") && about.text("status") == "vulnerable" { d = d.set("hybridOffered", true) }
+    return Json { about, confidence, detail: d }
+}
+
+func unread(usage: string, note: string, detail: Json) Json {
+    return Json { about: Json { status: "unknown", priority: cryptoPriority(usage, "unknown", ""), algorithm: "unknown" }, confidence: "possible", detail: detail.set("note", note) }
+}
+
+func fromKey(found: Json, usage: string) Json {
+    size := found.get("keySize").present() ? found.num("keySize") : -1
+    return reading(classify(found.text("algorithm"), size, found.text("curve"), usage, found.text("lifetime")), found.text("confidence"), found.get("detail"))
+}
+
+func assetOf(read: Json, base: Json, extra: Json) Json {
+    about := read.get("about")
+    var out = base.merge(Json { algorithm: about.text("algorithm"), status: about.text("status"), priority: about.num("priority"), confidence: read.text("confidence"), detail: extra.merge(read.get("detail")) })
+    if about.get("keySize").present() { out = out.set("keySize", about.num("keySize")) }
+    return about.get("curve").present() ? out.set("curve", about.text("curve")) : out
+}
+
+func clip(text: string, most: number) string { return len(text) > most ? substring(text, 0, most) : text }
+
+func mapped(values: Json, word: string) Json {
+    if values.get(word).exists() { return values.get(word) }
+    for k in values.keys() { if toLower(k) == toLower(word) { return values.get(k) } }
+    return Json {}.get("none")
+}
+
+func readWord(word: string, values: Json, usage: string) Json {
+    detail := Json { value: clip(word, 120) }
+    table := values.kind() == "object"
+    said := table ? mapped(values, word) : Json {}.get("none")
+    if said.kind() == "string" { return reading(classify(said.asText(), -1, "", usage, ""), "confirmed", detail) }
+    if said.kind() == "array" {
+        var names: string[] = []
+        for n in said.list() { names.push(n.asText()) }
+        return reading(classifyList(names, usage, true), "confirmed", detail.set("list", join(names, ",")))
+    }
+    about := classify(testPattern("^[0-9]+(?:\\.[0-9]+){2,}$", "", word) ? signatureAlgorithm(word) : word, -1, "", usage, "")
+    if about.text("status") == "unknown" { return unread(usage, table ? "The plugin's table has no entry for this value." : NOT_READABLE, detail) }
+    return reading(about, table ? "likely" : "confirmed", detail)
+}
+
+struct Strings {
+    items: string[]
+    ok: bool
+}
+
+func plainText(v: Json) string { return v.kind() == "string" ? v.asText() : v.encode() }
+
+func scalars(v: Json) Strings {
+    if v.kind() == "string" || v.kind() == "number" || v.kind() == "boolean" { return Strings { items: [plainText(v)], ok: true } }
+    var items: string[] = []
+    if v.kind() != "array" { return Strings { items, ok: false } }
+    for x in v.list() {
+        if x.kind() != "string" && x.kind() != "number" && x.kind() != "boolean" { return Strings { items: [], ok: false } }
+        items.push(plainText(x))
+    }
+    return Strings { items, ok: true }
+}
+
+func readValue(raw: Json, values: Json, role: string) Json[] {
+    usage := usageOf(role)
+    if !raw.present() { return [unread(usage, NOT_REPORTED, Json {})] }
+    strings := scalars(raw)
+    if !strings.ok { return [unread(usage, NOT_READABLE, Json {})] }
+    var out: Json[] = []
+    for whole in strings.items {
+        text := trim(whole)
+        if text == "" { continue }
+        pem := contains(text, "-----BEGIN ")
+        found := pem ? readPem(text) : (contains(text, "AAAA") ? readSshKeys(text) : [])
+        for f in found { out.push(fromKey(f, usage)) }
+        if pem && found.length == 0 { out.push(unread(usage, NOT_READABLE, Json {})) }
+        if pem || found.length > 0 { continue }
+        for word in split(text, ",") { if trim(word) != "" { out.push(readWord(trim(word), values, usage)) } }
+    }
+    if out.length == 0 && role != "tls-policy" && role != "kex-setting" { return [unread(usage, NOT_REPORTED, Json {})] }
+    return out
+}
+
+struct Flagged {
+    definition: Json
+    raw: Json
+}
+
+func flagged(item: Item) Flagged[] {
+    var out: Flagged[] = []
+    if !item.connected { return out }
+    for d in item.declared.rows("fields") { if d.get("crypto").present() { out.push(Flagged { definition: d, raw: item.fields.get(d.text("key")) }) } }
+    for d in item.declared.rows("outputs") { if d.get("crypto").present() && !d.flag("sensitive") { out.push(Flagged { definition: d, raw: item.outputs.get(d.text("key")) }) } }
+    return out
+}
+
+func heldKeys(db: SqlDb, orgId: string, withSshKeys: bool) Json[] {
+    args := [jsonValue(orgId)]
+    var out: Json[] = []
+    if withSshKeys {
+        for k in rowsOrLog(db, "[crypto]", "SELECT id, name, key_type, fingerprint FROM ssh_keys WHERE organization_id = $1", args) {
+            out.push(Json { store: "ssh-keys", id: k.text("id"), label: k.text("name"), usage: "ssh-user-key", keyType: trim(k.text("key_type")), fingerprint: k.text("fingerprint"), note: "The key's type was not recorded when it was added." })
+        }
+    }
+    for k in rowsOrLog(db, "[crypto]", "SELECT id, host, port, fingerprint FROM ssh_host_keys WHERE organization_id = $1", args) {
+        out.push(Json { store: "trusted-ssh-hosts", id: k.text("id"), label: k.text("host") + ":" + k.num("port"), usage: "ssh-host-key", fingerprint: k.text("fingerprint"), note: "Only the host key's fingerprint is stored. A probe of the host lists the algorithms it offers." })
+    }
+    for k in rowsOrLog(db, "[crypto]", "SELECT id, ssh_host, ssh_port FROM ssh_tunnel_configs WHERE organization_id = $1", args) {
+        out.push(Json { store: "ssh-tunnels", id: k.text("id"), label: k.text("ssh_host") + ":" + k.num("ssh_port"), usage: "ssh-user-key", note: "The tunnel's key is stored encrypted and is not read for the inventory." })
+    }
+    return out
+}
+
+func heldAsset(key: Json) Json {
+    usage := key.text("usage")
+    base := Json { source: "held-key", location: Json { kind: "held-key", store: key.text("store"), id: key.text("id"), label: key.text("label") }, usage, ruleId: "held-key." + key.text("store") }
+    extra := key.text("fingerprint") != "" ? Json { fingerprint: key.text("fingerprint") } : Json {}
+    keyType := key.text("keyType")
+    if keyType == "" { return assetOf(unread(usage, key.text("note"), Json {}), base, extra) }
+    about := classify(keyType, -1, "", usage, "")
+    detail := Json { keyType }
+    return assetOf(about.text("status") == "unknown" ? unread(usage, key.text("note"), detail) : reading(about, "confirmed", detail), base, extra)
+}
+
+// The assets of synced resources and of the keys held here, one per key.
+export func storedAssets(db: SqlDb, orgId: string, items: Item[], withSshKeys: bool) Json[] {
+    var all: Json[] = []
+    for item in items {
+        for f in flagged(item) {
+            flag := f.definition.get("crypto")
+            role := flag.text("role")
+            if role == "endpoint" { continue }
+            var extra = Json { pluginName: item.pluginName, resourceTypeName: item.typeName, role }
+            if f.definition.get("label").present() { extra = extra.set("fieldLabel", f.definition.text("label")) }
+            base := Json {
+                source: "infrastructure",
+                location: Json { kind: "resource", pluginId: item.pluginId, accountId: item.accountId, resourceTypeId: item.typeId, resourceId: item.id, field: f.definition.text("key"), displayName: item.name },
+                usage: usageOf(role),
+                ruleId: "infrastructure." + role
+            }
+            for r in readValue(f.raw, flag.get("values"), role) { all.push(assetOf(r, base, extra.set("accountName", item.accountName))) }
+        }
+    }
+    for k in heldKeys(db, orgId, withSshKeys) { all.push(heldAsset(k)) }
+    var out: Json[] = []
+    seen := dict<number>()
+    for a in all {
+        key := assetKey(a)
+        if !seen.has(key) {
+            seen.put(key, out.length)
+            out.push(a)
+            continue
+        }
+        at := seen.getOr(key, 0)
+        times := out[at].get("detail").get("occurrences")
+        out[at] = out[at].set("detail", out[at].get("detail").set("occurrences", (times.present() ? times.asNum() : 1) + 1))
+    }
+    return out
+}
+
+// --------------------------------------------------------------- endpoints
+
+export struct Target {
+    host: string
+    port: number
+    protocol: string
+    ok: bool
+}
+
+func noTarget() Target { return Target { host: "", port: 0, protocol: "", ok: false } }
+
+export func hostName(raw: string) string {
+    var host = toLower(trim(raw))
+    if startsWith(host, "[") && endsWith(host, "]") { host = substring(host, 1, len(host) - 1) }
+    if endsWith(host, ".") { host = substring(host, 0, len(host) - 1) }
+    if host == "" || len(host) > 253 { return "" }
+    if contains(host, ":") { return testPattern("^[0-9a-f:.]{2,45}$", "", host) ? host : "" }
+    if testPattern("^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$", "", host) {
+        for p in split(host, ".") { if parseNumber(p) > 255 { return "" } }
+        return host
+    }
+    for label in split(host, ".") { if !testPattern("^[a-z0-9_-]{1,63}$", "", label) || startsWith(label, "-") || endsWith(label, "-") { return "" } }
+    return host
+}
+
+// `port` is 0 and `protocol` empty when the caller has none to suggest.
+export func readTarget(word: string, port: number, protocol: string) Target {
+    var text = trim(word)
+    if text == "" || contains(text, "*") { return noTarget() }
+    var proto = protocol != "" ? protocol : "tls"
+    var fallback = port
+    scheme := findMatches("^([a-z][a-z0-9+.-]*)://", "i", text).list()
+    if scheme.length > 0 {
+        name := toLower(scheme[0].at(1).asText())
+        if name == "http" || name == "ws" { return noTarget() }
+        if name == "ssh" || name == "sftp" {
+            proto = "ssh"
+            fallback = 22
+        }
+        text = substring(text, len(scheme[0].at(0).asText()), len(text))
+    }
+    for mark in ["/", "?", "#"] { text = split(text, mark)[0] }
+    at := lastIndexOf(text, "@")
+    if at >= 0 { text = substring(text, at + 1, len(text)) }
+    var name = text
+    var given = ""
+    bracketed := findMatches("^\\[([^\\]]+)\\](?::([0-9]{1,5}))?$", "", text).list()
+    pieces := split(text, ":")
+    if bracketed.length > 0 {
+        name = bracketed[0].at(1).asText()
+        given = bracketed[0].at(2).asText()
+    } else if pieces.length == 2 {
+        name = pieces[0]
+        given = pieces[1]
+        if !testPattern("^[0-9]{1,5}$", "", given) { return noTarget() }
+    }
+    host := hostName(name)
+    chosen := given != "" ? parseNumber(given) : (fallback > 0 ? fallback : (proto == "ssh" ? 22 : 443))
+    if host == "" || chosen != floor(chosen) || chosen < 1 || chosen > 65535 { return noTarget() }
+    return Target { host, port: chosen, protocol: proto, ok: true }
+}
+
+export func targetKey(host: string, port: number, protocol: string) string { return toLower(host) + ":" + port + "/" + protocol }
+
+// Every address worth probing: what synced resources serve on, and the SSH
+// hosts known here. Each is { host, port, protocol, resources }.
+export func endpointTargets(db: SqlDb, orgId: string, items: Item[]) Json[] {
+    targets := dict<Json>()
+    seen := dict<bool>()
+    for item in items {
+        for f in flagged(item) {
+            flag := f.definition.get("crypto")
+            if flag.text("role") != "endpoint" { continue }
+            for whole in scalars(f.raw).items {
+                for m in findMatches("[^,\\s]+", "", whole).list() {
+                    t := readTarget(m.at(0).asText(), flag.num("port"), flag.text("protocol"))
+                    if !t.ok { continue }
+                    key := targetKey(t.host, t.port, t.protocol)
+                    target := targets.getOr(key, Json { host: t.host, port: t.port, protocol: t.protocol, resources: [] })
+                    refKey := key + "\n" + item.id + "\n" + f.definition.text("key")
+                    var refs = target.rows("resources")
+                    if !seen.has(refKey) { refs.push(Json { pluginId: item.pluginId, accountId: item.accountId, resourceTypeId: item.typeId, resourceId: item.id, field: f.definition.text("key"), displayName: item.name }) }
+                    seen.put(refKey, true)
+                    targets.put(key, target.set("resources", refs))
+                }
+            }
+        }
+    }
+    args := [jsonValue(orgId)]
+    hosts := "SELECT host, port FROM ssh_host_keys WHERE organization_id = $1 UNION ALL SELECT ssh_host, ssh_port FROM ssh_tunnel_configs WHERE organization_id = $1"
+    for h in rowsOrLog(db, "[crypto]", hosts, args) {
+        host := hostName(h.text("host"))
+        port := h.num("port")
+        if host == "" || port < 1 || port > 65535 { continue }
+        key := targetKey(host, port, "ssh")
+        if !targets.has(key) { targets.put(key, Json { host, port, protocol: "ssh", resources: [] }) }
+    }
+    var out: Json[] = []
+    for key in sorted(targets.keys(), order) { out.push(targets.getOr(key, Json {})) }
+    return out
+}
+
+func strings(list: Json[]) string[] {
+    var out: string[] = []
+    for x in list { out.push(x.asText()) }
+    return out
+}
+
+// What a probe's answer says about the keys an endpoint uses.
+export func probeAssets(target: Json, probe: Json) Json[] {
+    var out: Json[] = []
+    hybrid := probe.text("hybridSupported")
+    version := probe.text("tlsVersion")
+    group := trim(probe.text("negotiatedGroup"))
+    protocol := target.text("protocol")
+    location := Json { kind: "endpoint", host: toLower(target.text("host")), port: target.num("port"), protocol }
+    common := probe.text("checkedAt") != "" ? Json { protocol, checkedAt: probe.text("checkedAt") } : Json { protocol }
+    push := (read: Json, usage: string, rule: string) => { out.push(assetOf(read, Json { source: "endpoint", location, usage, ruleId: "endpoint." + rule }, common)) }
+    if protocol == "tls" {
+        usage := "key-exchange"
+        var detail = version != "" ? Json { tlsVersion: version } : Json {}
+        if probe.flag("pqOnlySupported") { detail = detail.set("pqOnlySupported", true) }
+        agreed := group != "" ? classify(group, -1, "", usage, "") : Json {}
+        good := agreed.text("status") == "hybrid" || agreed.text("status") == "pq"
+        withGroup := group != "" ? detail.set("negotiatedGroup", group) : detail
+        if hybrid == "yes" || good { push(reading(good ? agreed : classify("X25519MLKEM768", -1, "", usage, ""), "confirmed", good ? detail : withGroup), usage, "tls-key-exchange") }
+        else if hybrid == "no" && agreed.text("status") == "vulnerable" { push(reading(agreed, "confirmed", detail), usage, "tls-key-exchange") }
+        else if hybrid == "no" { push(Json { about: classify("ECDH", -1, "", usage, ""), confidence: "likely", detail: withGroup.set("note", "The server did not accept a hybrid key exchange group. The classical group it uses was not read.") }, usage, "tls-key-exchange") }
+        else if hybrid == "unconfirmed" || version != "" || group != "" { push(unread(usage, hybrid == "unconfirmed" ? "The server answered with a classical group, which does not rule out that it accepts a hybrid one." : "The probe could not test hybrid key exchange.", withGroup), usage, "tls-key-exchange") }
+        certificate := probe.get("certificate")
+        if certificate.present() {
+            size := certificate.get("keySize").present() ? certificate.num("keySize") : -1
+            about := classify(certificate.text("algorithm"), size, certificate.text("curve"), "certificate", "")
+            push(about.text("status") == "unknown" ? unread("certificate", NOT_READABLE, Json { value: clip(certificate.text("algorithm"), 120) }) : reading(about, "confirmed", Json {}), "certificate", "tls-certificate")
+        }
+        return out
+    }
+    ssh := probe.get("ssh")
+    if !ssh.present() { return out }
+    banner := ssh.text("banner") != "" ? Json { sshBanner: clip(ssh.text("banner"), 120) } : Json {}
+    for l in [["kexAlgorithms", "key-exchange", "ssh-key-exchange"], ["hostKeyAlgorithms", "ssh-host-key", "ssh-host-key"]] {
+        names := strings(ssh.rows(l[0]))
+        if names.length == 0 { continue }
+        about := classifyList(names, l[1], false)
+        detail := banner.set("list", clip(join(names, ","), 2000))
+        push(about.text("status") == "unknown" ? unread(l[1], "None of the algorithms the server lists is recognised.", detail) : reading(about, "confirmed", detail), l[1], l[2])
+    }
+    return out
+}
+
+export func endpointStatus(target: Json, probe: Json) string {
+    if probe.kind() != "object" { return "not-probed" }
+    var seen: string[] = []
+    for a in probeAssets(target, probe) { if a.text("usage") == "key-exchange" { seen.push(a.text("status")) } }
+    if seen.length == 0 { return probe.text("errorClass") != "" ? "unreachable" : "unknown" }
+    for status in ["vulnerable", "unknown", "hybrid", "pq"] { for s in seen { if s == status { return status } } }
+    return "unknown"
+}
+
+// -------------------------------------------------------------------- CBOM
+
+func slug(text: string) string {
+    var parts: string[] = []
+    for m in findMatches("[a-z0-9]+", "", toLower(text)).list() { parts.push(m.at(0).asText()) }
+    return join(parts, "-")
+}
+
+func primitiveFor(usage: string) string {
+    if usage == "key-exchange" { return "key-agree" }
+    if usage == "encryption" { return "pke" }
+    return usage == "stored-key" || usage == "library" ? "unknown" : "signature"
+}
+
+func functionsFor(primitive: string, usage: string) string[] {
+    if usage == "library" { return ["unknown"] }
+    if primitive == "signature" { return usage == "certificate" ? ["verify"] : ["sign", "verify"] }
+    if primitive == "pke" || endsWith(primitive, "cipher") || primitive == "ae" { return ["decrypt", "encrypt"] }
+    if primitive == "kem" { return ["decapsulate", "encapsulate"] }
+    if primitive == "key-agree" || primitive == "combiner" { return ["keyderive", "keygen"] }
+    if primitive == "hash" || primitive == "xof" { return ["digest"] }
+    if primitive == "mac" { return ["tag"] }
+    if primitive == "kdf" { return ["keyderive"] }
+    return usage == "stored-key" ? ["keygen"] : ["unknown"]
+}
+
+func occurrence(asset: Json) Json {
+    loc := asset.get("location")
+    kind := loc.text("kind")
+    additionalContext := asset.text("ruleId") + " (" + asset.text("source") + ", " + asset.text("confidence") + ")"
+    if kind == "file" { return Json { location: loc.text("path"), line: loc.num("line"), offset: loc.num("column"), additionalContext } }
+    var location = "held-key:" + loc.text("store") + "/" + loc.text("id")
+    if kind == "resource" { location = "resource:" + loc.text("pluginId") + "/" + loc.text("resourceTypeId") + "/" + loc.text("resourceId") + (loc.text("field") != "" ? "#" + loc.text("field") : "") }
+    if kind == "endpoint" { location = loc.text("protocol") + "://" + loc.text("host") + ":" + loc.num("port") }
+    return Json { location, additionalContext }
+}
+
+struct Draft {
+    component: Json
+    occurrences: Dict<Json>
+    statuses: string[]
+    sources: Dict<bool>
+    functions: Dict<bool>
+    priority: number
+    dependsOn: string
+}
+
+func draft(component: Json) Draft { return Draft { component, occurrences: dict<Json>(), statuses: [], sources: dict<bool>(), functions: dict<bool>(), priority: 4, dependsOn: "" } }
+
+func note(d: Draft, asset: Json, placed: bool) {
+    d.statuses.push(asset.text("status"))
+    d.sources.put(asset.text("source"), true)
+    d.priority = min(d.priority, asset.num("priority"))
+    if !placed { return }
+    o := occurrence(asset)
+    d.occurrences.put(join([o.text("location"), padStart("" + o.num("line"), 8, "0"), padStart("" + o.num("offset"), 6, "0"), o.text("additionalContext")], "\u001f"), o)
+}
+
+func kindOf(asset: Json) string {
+    detail := asset.get("detail")
+    where_ := asset.get("location").text("kind")
+    usage := asset.text("usage")
+    if where_ == "endpoint" || detail.text("protocol") == "tls" || detail.text("protocol") == "ssh" { return "protocol" }
+    if usage == "certificate" { return detail.get("subject").present() || detail.get("fingerprint").present() ? "certificate" : "" }
+    if usage != "stored-key" && usage != "ssh-host-key" && usage != "ssh-user-key" { return "" }
+    return detail.get("fingerprint").present() || detail.flag("leakedPrivateKey") || where_ == "held-key" || where_ == "resource" ? "material" : ""
+}
+
+func component(ref: string, name: string, properties: Json, more: Json[]) Json {
+    return Json { "type": "cryptographic-asset", "bom-ref": ref, name, cryptoProperties: properties, properties: more }
+}
+
+func algorithmComponent(ref: string, label: string, asset: Json, entry: Json, primitive: string) Json {
+    size := asset.get("keySize")
+    about := classify(asset.text("algorithm"), size.present() ? size.asNum() : -1, asset.text("curve"), asset.text("usage"), "")
+    family := entry.text("family")
+    var p = Json { primitive, cryptoFunctions: [] }
+    if entry.text("cbomFamily") != "" { p = p.set("algorithmFamily", entry.text("cbomFamily")) }
+    if entry.text("parameterSet") != "" { p = p.set("parameterSetIdentifier", entry.text("parameterSet")) }
+    else if size.present() && (family == "rsa" || family == "dsa" || family == "dh" || family == "symmetric") { p = p.set("parameterSetIdentifier", "" + size.asNum()) }
+    own := lookupCurve(asset.text("curve")).text("cbomCurve")
+    curve := own != "" ? own : lookupCurve(about.text("curve")).text("cbomCurve")
+    if curve != "" { p = p.set("ellipticCurve", curve) }
+    if about.get("classicalSecurityBits").present() { p = p.set("classicalSecurityLevel", about.num("classicalSecurityBits")) }
+    if about.get("nistQuantumSecurityLevel").present() { p = p.set("nistQuantumSecurityLevel", about.num("nistQuantumSecurityLevel")) }
+    properties := Json { assetType: "algorithm", algorithmProperties: p }
+    return component(ref, label, about.text("oid") != "" ? properties.set("oid", about.text("oid")) : properties, [])
+}
+
+func fingerprintOf(detail: Json) string {
+    f := detail.text("fingerprint")
+    return testPattern("^sha256:[0-9a-f]{64}$", "", f) ? substring(f, 7, len(f)) : ""
+}
+
+func specificComponent(kind: string, asset: Json, label: string, algorithmRef: string) Json {
+    detail := asset.get("detail")
+    related := jsonValue([Json { "type": "algorithm", ref: algorithmRef }])
+    print := fingerprintOf(detail)
+    if kind == "certificate" {
+        var p = Json { certificateFormat: "X.509", relatedCryptographicAssets: related }
+        for pair in [["subject", "subjectName"], ["issuer", "issuerName"], ["notBefore", "notValidBefore"], ["notAfter", "notValidAfter"]] { if detail.get(pair[0]).present() { p = p.set(pair[1], detail.text(pair[0])) } }
+        if print != "" { p = p.set("fingerprint", Json { alg: "SHA-256", content: print }) }
+        return component("crypto/certificate/" + assetKey(asset), detail.get("subject").present() ? detail.text("subject") : "Certificate (" + label + ")", Json { assetType: "certificate", certificateProperties: p }, [])
+    }
+    if kind == "material" {
+        what := detail.flag("leakedPrivateKey") ? "private-key" : (detail.get("fingerprint").present() ? "public-key" : "key")
+        var p = Json { "type": what, relatedCryptographicAssets: related }
+        if asset.get("keySize").present() { p = p.set("size", asset.num("keySize")) }
+        if print != "" { p = p.set("fingerprint", Json { alg: "SHA-256", content: print }) }
+        return component("crypto/key/" + assetKey(asset), label + " " + join(split(what, "-"), " "), Json { assetType: "related-crypto-material", relatedCryptoMaterialProperties: p }, [Json { name: "infrawrench:usage", value: asset.text("usage") }])
+    }
+    protocol := asset.get("location").text("kind") == "endpoint" ? asset.get("location").text("protocol") : (detail.text("protocol") == "ssh" ? "ssh" : "tls")
+    listed := detail.get("list").kind() == "string"
+    names := listed ? split(detail.text("list"), ",") : []
+    var p = Json { "type": protocol, relatedCryptographicAssets: related }
+    if protocol == "tls" && listed { p = p.set("cipherSuites", [Json { tlsGroups: names }]) }
+    ref := "crypto/protocol/" + protocol + "/" + slug(label) + (listed ? "-" + clip(slug(join(names, "-")), 80) : "")
+    return component(ref, toUpper(protocol) + " " + (asset.text("usage") == "key-exchange" ? "key exchange" : "authentication") + " (" + label + ")", Json { assetType: "protocol", protocolProperties: p }, protocol == "ssh" && listed ? [Json { name: "infrawrench:algorithm-list", value: detail.text("list") }] : [])
+}
+
+func finished(d: Draft) Json {
+    var c = d.component
+    if d.functions.size() > 0 {
+        if d.functions.size() > 1 { d.functions.remove("unknown") }
+        properties := c.get("cryptoProperties")
+        c = c.set("cryptoProperties", properties.set("algorithmProperties", properties.get("algorithmProperties").set("cryptoFunctions", sorted(d.functions.keys(), order))))
+    }
+    var found: Json[] = []
+    for k in sorted(d.occurrences.keys(), order) { found.push(d.occurrences.getOr(k, Json {})) }
+    if found.length > 0 { c = c.set("evidence", Json { occurrences: found }) }
+    worst := sorted(d.statuses, (a: string, b: string) => rank(a) - rank(b))[0]
+    var more = c.rows("properties")
+    more.push(Json { name: "infrawrench:priority", value: "" + d.priority })
+    more.push(Json { name: "infrawrench:quantum-status", value: worst })
+    more.push(Json { name: "infrawrench:source", value: join(sorted(d.sources.keys(), order), ",") })
+    return c.set("properties", sorted(more, (a: Json, b: Json) => order(a.text("name"), b.text("name"))))
+}
+
+// A CycloneDX 1.7 bill of the cryptography in `assets`.
+export func cryptoBill(assets: Json[], subject: string, timestamp: string) Json {
+    drafts := dict<Draft>()
+    for asset in assets {
+        entry := lookupAlgorithm(asset.text("algorithm")).entry
+        own := entry.text("primitive")
+        primitive := own != "" ? own : (entry.text("name") != "" ? primitiveFor(asset.text("usage")) : "unknown")
+        label := algorithmLabel(asset)
+        ref := "crypto/algorithm/" + slug(label) + (own != "" ? "" : "-" + primitive)
+        if !drafts.has(ref) { drafts.put(ref, draft(algorithmComponent(ref, label, asset, entry, primitive))) }
+        algorithm := drafts.getOr(ref, draft(Json {}))
+        for f in functionsFor(primitive, asset.text("usage")) { algorithm.functions.put(f, true) }
+        kind := kindOf(asset)
+        note(algorithm, asset, kind == "")
+        if kind == "" { continue }
+        made := specificComponent(kind, asset, label, ref)
+        if !drafts.has(made.text("bom-ref")) { drafts.put(made.text("bom-ref"), draft(made)) }
+        specific := drafts.getOr(made.text("bom-ref"), draft(Json {}))
+        specific.dependsOn = ref
+        note(specific, asset, true)
+    }
+    var components: Json[] = []
+    var dependencies: Json[] = []
+    for ref in sorted(drafts.keys(), order) {
+        d := drafts.getOr(ref, draft(Json {}))
+        components.push(finished(d))
+        if d.dependsOn != "" { dependencies.push(Json { ref, dependsOn: [d.dependsOn] }) }
+    }
+    return Json {
+        bomFormat: "CycloneDX",
+        specVersion: "1.7",
+        version: 1,
+        metadata: Json {
+            tools: Json { components: [Json { "type": "application", name: "Infrawrench cryptography inventory", version: "1" }] },
+            timestamp,
+            component: Json { "type": "application", name: subject, "bom-ref": "subject/" + slug(subject) }
+        },
+        components,
+        dependencies
+    }
+}

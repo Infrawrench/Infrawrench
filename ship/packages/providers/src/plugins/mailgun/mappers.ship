@@ -1,0 +1,485 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, toUpper, contains
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { apiHost, smtpHost } from "./api"
+
+export func pluginId() string {
+    return "mailgun"
+}
+
+export func webhookEvents() Json[] {
+    return [
+        Json { event: "accepted", label: "Accepted" },
+        Json { event: "delivered", label: "Delivered" },
+        Json { event: "opened", label: "Opened" },
+        Json { event: "clicked", label: "Clicked" },
+        Json { event: "unsubscribed", label: "Unsubscribed" },
+        Json { event: "complained", label: "Complained" },
+        Json { event: "temporary_fail", label: "Temporary failure" },
+        Json { event: "permanent_fail", label: "Permanent failure" }
+    ]
+}
+
+export func eventFieldKey(event: string) string {
+    parts := split(event, "_")
+    if parts.length <= 1 { return event }
+    var out = parts[0]
+    var i = 1
+    for i < parts.length {
+        p := parts[i]
+        if len(p) > 0 {
+            out = out + toUpper(substring(p, 0, 1)) + substring(p, 1, len(p))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func resourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func splitRegion(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    head := slash < 0 ? "" : substring(externalId, 0, slash)
+    if head == "us" || head == "eu" {
+        return Json {
+            region: head,
+            rest: substring(externalId, slash + 1, len(externalId))
+        }
+    }
+    return Json { region: "us", rest: externalId }
+}
+
+func domainParent(accountId: string, region: string, domain: string) string {
+    return resourceId(accountId, "mailgun-domain", region + "/" + domain)
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for k in raw.keys() {
+        val := raw.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        out = out.set(k, val)
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    at := isoFromMillis(now())
+    var inst = Json {
+        id: resourceId(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: at,
+        updatedAt: at
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func mapDomain(accountId: string, bundle: Json) Json {
+    region := bundle.text("region")
+    detail := bundle.get("detail")
+    d := detail.kind() == "object" && detail.get("domain").kind() == "object" ? detail.get("domain") : Json {}
+    tracking := bundle.get("tracking")
+    name := d.text("name")
+
+    disabledObj := d.get("disabled")
+    disabledReason := disabledObj.kind() == "object" ? (
+        disabledObj.get("reason").present() ? disabledObj.get("reason") : disabledObj.get("note")
+    ) : jsonValue(null)
+
+    var fields = Json {
+        name,
+        region,
+        state: d.get("state"),
+        "type": d.get("type"),
+        spamAction: d.get("spam_action"),
+        webScheme: d.get("web_scheme"),
+        webPrefix: d.get("web_prefix"),
+        trackingHost: d.get("tracking_host"),
+        wildcard: d.get("wildcard"),
+        requireTls: d.get("require_tls"),
+        skipVerification: d.get("skip_verification"),
+        automaticSenderSecurity: d.get("use_automatic_sender_security"),
+        messageTtl: d.get("message_ttl"),
+        archiveTo: d.get("archive_to").present() ? d.get("archive_to") : jsonValue(""),
+        smtpLogin: d.get("smtp_login"),
+        disabled: d.get("is_disabled"),
+        disabledReason,
+        subaccountId: d.get("subaccount_id"),
+        domainId: d.get("id"),
+        createdAt: d.get("created_at")
+    }
+    if tracking.kind() == "object" {
+        openObj := tracking.get("open")
+        clickObj := tracking.get("click")
+        unsubObj := tracking.get("unsubscribe")
+        if openObj.kind() == "object" && openObj.get("active").present() {
+            fields = fields.set("trackOpens", openObj.get("active"))
+        }
+        if clickObj.kind() == "object" && clickObj.get("active").present() {
+            fields = fields.set("trackClicks", clickObj.get("active"))
+        }
+        if unsubObj.kind() == "object" && unsubObj.get("active").present() {
+            fields = fields.set("trackUnsubscribes", unsubObj.get("active"))
+        }
+    }
+    if bundle.get("ipPoolId").kind() == "string" {
+        fields = fields.set("ipPoolId", bundle.get("ipPoolId"))
+    }
+
+    inst := makeInstance(accountId, "mailgun-domain", region + "/" + name, name, fields, "")
+    return inst.set("resolvedOutputs", Json {
+        name,
+        smtpHost: smtpHost(region),
+        apiBaseUrl: apiHost(region)
+    })
+}
+
+func purposeOf(recType: string, name: string, group: string) string {
+    if recType == "MX" { return "Receiving (MX)" }
+    if recType == "CNAME" { return "Tracking (CNAME)" }
+    if recType == "TXT" && testPattern("_domainkey", "i", name) { return "DKIM" }
+    if recType == "TXT" { return "SPF" }
+    return group
+}
+
+func appendDnsRecords(
+    out: Json[],
+    accountId: string,
+    region: string,
+    domain: string,
+    parent: string,
+    records: Json[],
+    purpose: string,
+    key: string
+) void {
+    var i = 0
+    for rec in records {
+        idx := i
+        i = i + 1
+        if rec.kind() != "object" { continue }
+        val := rec.text("value")
+        rawType := rec.text("record_type")
+        if val == "" || rawType == "" { continue }
+        recType := toUpper(rawType)
+        name := rec.text("name") != "" ? rec.text("name") : domain
+        var priorityVal = jsonValue(null)
+        if rec.get("priority").present() && rec.text("priority") != "" {
+            pn := parseNumber(rec.text("priority"))
+            if finite(pn) { priorityVal = jsonValue(pn) }
+        }
+        var cachedList: string[] = []
+        for c in rec.rows("cached") {
+            cachedList.push(c.asText())
+        }
+        fields := Json {
+            name,
+            "type": recType,
+            content: val,
+            priority: priorityVal,
+            purpose: purposeOf(recType, name, purpose),
+            valid: rec.get("valid"),
+            cached: join(cachedList, ", "),
+            domainName: domain,
+            region
+        }
+        out.push(makeInstance(
+            accountId,
+            "mailgun-dns-record",
+            region + "/" + domain + "/" + key + "/" + idx,
+            recType + " " + name,
+            fields,
+            parent
+        ))
+    }
+}
+
+export func mapDnsRecords(accountId: string, bundle: Json) Json[] {
+    region := bundle.text("region")
+    detail := bundle.get("detail")
+    d := detail.kind() == "object" && detail.get("domain").kind() == "object" ? detail.get("domain") : Json {}
+    domain := d.text("name")
+    parent := domainParent(accountId, region, domain)
+    var out: Json[] = []
+    if detail.kind() == "object" {
+        appendDnsRecords(out, accountId, region, domain, parent, detail.rows("sending_dns_records"), "Sending", "sending")
+        appendDnsRecords(out, accountId, region, domain, parent, detail.rows("receiving_dns_records"), "Receiving", "receiving")
+    }
+    return out
+}
+
+export func mapKey(accountId: string, k: Json) Json {
+    id := k.text("id")
+    desc := k.text("description")
+    domainName := k.text("domain_name")
+    display := desc != "" ? desc : (domainName != "" ? "Sending key for " + domainName : id)
+    fields := Json {
+        description: desc,
+        kind: k.get("kind"),
+        role: k.get("role"),
+        domainName: k.get("domain_name"),
+        userName: k.get("user_name"),
+        disabled: k.get("is_disabled"),
+        disabledReason: k.get("disabled_reason"),
+        expiresAt: k.get("expires_at"),
+        createdAt: k.get("created_at"),
+        keyId: id
+    }
+    inst := makeInstance(accountId, "mailgun-api-key", id, display, fields, "")
+    secret := k.text("secret")
+    if secret != "" {
+        return inst.set("resolvedOutputs", Json { keyId: id, secret })
+    }
+    return inst
+}
+
+// Group Mailgun v3 `{ [event]: { urls: string[] } }` into array of `{ url, events: string[] }`.
+export func groupWebhooks(webhooks: Json) Json[] {
+    if webhooks.kind() != "object" { return [] }
+    var urlOrder: string[] = []
+    var byUrl = Json {}
+    for event in webhooks.keys() {
+        entry := webhooks.get(event)
+        if entry.kind() != "object" { continue }
+        for u in entry.rows("urls") {
+            url := u.asText()
+            if url == "" { continue }
+            var current: string[] = []
+            if byUrl.get(url).kind() == "array" {
+                for ev in byUrl.rows(url) { current.push(ev.asText()) }
+            } else {
+                urlOrder.push(url)
+            }
+            if !includes(current, event) { current.push(event) }
+            byUrl = byUrl.set(url, jsonValue(current))
+        }
+    }
+    var out: Json[] = []
+    for url in urlOrder {
+        out.push(Json { url, events: byUrl.get(url) })
+    }
+    return out
+}
+
+func eventFields(events: string[]) Json {
+    var out = Json {}
+    for spec in webhookEvents() {
+        ev := spec.text("event")
+        out = out.set(eventFieldKey(ev), jsonValue(includes(events, ev)))
+    }
+    return out
+}
+
+export func eventsFrom(values: Json) string[] {
+    var out: string[] = []
+    if values.kind() != "object" { return out }
+    for spec in webhookEvents() {
+        ev := spec.text("event")
+        v := values.get(eventFieldKey(ev))
+        if (v.kind() == "boolean" && v.asBool()) || (v.kind() == "string" && v.asText() == "true") {
+            out.push(ev)
+        }
+    }
+    return out
+}
+
+export func mapWebhook(
+    accountId: string,
+    region: string,
+    domain: string,
+    url: string,
+    events: string[]
+) Json {
+    fields := Json { url, domainName: domain, region }.merge(eventFields(events))
+    return makeInstance(
+        accountId,
+        "mailgun-webhook",
+        region + "/" + domain + "/" + url,
+        url,
+        fields,
+        domainParent(accountId, region, domain)
+    )
+}
+
+export func mapAccountWebhook(accountId: string, w: Json) Json {
+    id := w.text("webhook_id")
+    url := w.text("url")
+    desc := w.text("description")
+    display := desc != "" ? desc : (url != "" ? url : id)
+    var events: string[] = []
+    for ev in w.rows("event_types") {
+        events.push(ev.asText())
+    }
+    fields := Json {
+        url: w.get("url"),
+        description: desc,
+        webhookId: id,
+        createdAt: w.get("created_at")
+    }.merge(eventFields(events))
+    return makeInstance(accountId, "mailgun-account-webhook", id, display, fields, "")
+}
+
+export func mapRoute(accountId: string, region: string, r: Json) Json {
+    id := r.text("id")
+    desc := r.text("description")
+    expr := r.text("expression")
+    display := desc != "" ? desc : (expr != "" ? expr : id)
+    var actionsList: string[] = []
+    for a in r.rows("actions") {
+        actionsList.push(a.asText())
+    }
+    fields := Json {
+        description: desc,
+        expression: r.get("expression"),
+        actions: join(actionsList, "\n"),
+        priority: r.get("priority"),
+        region,
+        routeId: id,
+        createdAt: r.get("created_at")
+    }
+    return makeInstance(accountId, "mailgun-route", region + "/" + id, display, fields, "")
+}
+
+export func parseActions(raw: string) string[] {
+    var out: string[] = []
+    for line in split(raw, "\n") {
+        t := trim(line)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func mapList(accountId: string, region: string, l: Json) Json {
+    address := l.text("address")
+    fields := Json {
+        address,
+        name: l.text("name"),
+        description: l.text("description"),
+        accessLevel: l.get("access_level"),
+        replyPreference: l.get("reply_preference"),
+        membersCount: l.get("members_count"),
+        region,
+        createdAt: l.get("created_at")
+    }
+    return makeInstance(accountId, "mailgun-mailing-list", region + "/" + address, address, fields, "")
+}
+
+export func mapCredential(accountId: string, region: string, domain: string, c: Json) Json {
+    login := c.text("login") != "" ? c.text("login") : c.text("mailbox")
+    fields := Json {
+        login,
+        domainName: domain,
+        region,
+        createdAt: c.get("created_at")
+    }
+    inst := makeInstance(
+        accountId,
+        "mailgun-smtp-credential",
+        region + "/" + domain + "/" + login,
+        login,
+        fields,
+        domainParent(accountId, region, domain)
+    )
+    return inst.set("resolvedOutputs", Json { login, smtpHost: smtpHost(region) })
+}
+
+export func mapIpPool(accountId: string, p: Json) Json {
+    id := p.text("pool_id")
+    name := p.text("name")
+    var ipsList: string[] = []
+    for ip in p.rows("ips") {
+        ipsList.push(ip.asText())
+    }
+    fields := Json {
+        name: p.get("name"),
+        description: p.text("description"),
+        ips: join(ipsList, ", "),
+        ipCount: ipsList.length,
+        linked: p.get("is_linked"),
+        inherited: p.get("is_inherited"),
+        poolId: id
+    }
+    return makeInstance(accountId, "mailgun-ip-pool", id, name != "" ? name : id, fields, "")
+}
+
+export func mapIp(accountId: string, ip: Json, pools: string[]) Json {
+    addr := ip.text("ip")
+    fields := Json {
+        ip: addr,
+        dedicated: ip.get("dedicated"),
+        enabled: ip.get("enabled"),
+        warmingUp: ip.get("is_on_warmup"),
+        pools: join(pools, ", ")
+    }
+    return makeInstance(accountId, "mailgun-ip", addr, addr, fields, "")
+}
+
+func seenAt(v: Json) Json {
+    if v.kind() == "string" { return v }
+    if v.kind() == "object" {
+        for k in ["timestamp", "time", "date", "value"] {
+            if v.get(k).kind() == "string" { return v.get(k) }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func mapTag(accountId: string, region: string, t: Json) Json {
+    tag := t.text("tag")
+    fields := Json {
+        tag,
+        description: t.text("description"),
+        firstSeen: seenAt(t.get("first_seen")),
+        lastSeen: seenAt(t.get("last_seen")),
+        region
+    }
+    return makeInstance(accountId, "mailgun-tag", region + "/" + tag, tag, fields, "")
+}
+
+export func mapSubaccount(accountId: string, s: Json, limitObj: Json) Json {
+    id := s.text("id")
+    name := s.text("name")
+    var fields = Json {
+        name: s.get("name"),
+        status: s.get("status"),
+        subaccountId: id,
+        createdAt: s.get("created_at")
+    }
+    if limitObj.kind() == "object" {
+        if limitObj.get("limit").present() {
+            fields = fields.set("monthlyLimit", limitObj.get("limit"))
+        }
+        if limitObj.get("current").present() {
+            fields = fields.set("monthlySent", limitObj.get("current"))
+        }
+    }
+    return makeInstance(accountId, "mailgun-subaccount", id, name != "" ? name : id, fields, "")
+}
+
+export func hasAtSign(s: string) bool {
+    return contains(s, "@")
+}

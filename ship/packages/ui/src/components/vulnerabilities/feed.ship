@@ -1,0 +1,365 @@
+import { readJson, indexBy } from "std/json"
+import { includes, concat, sorted, map, filter, slice, groupBy } from "std/collections"
+import { toLower, join, contains, trim } from "std/str"
+import { compareLabels } from "std/intl"
+import { min, max } from "std/math"
+import { dateLabel, strings, invalid } from "../records"
+import { finding, feedSource, acceptedFinding, levels } from "./rows"
+
+func byTier(a: Json, b: Json) number {
+    x := a.get("tier").present() ? a.num("tier") : 99
+    y := b.get("tier").present() ? b.num("tier") : 99
+    if x != y { return x - y }
+    name := compareLabels(a.text("name"),b.text("name"))
+    return name != 0 ? name : compareLabels(a.text("id"),b.text("id"))
+}
+
+func serviceChoices(rows: Json[]) Json[] {
+    var services: Json[] = []
+    var seen = Json {}
+    for row in rows {
+        for item in row.rows("services") {
+            id := item.text("id")
+            if !seen.get(id).exists() {
+                services.push(item)
+                seen = seen.set(id,true)
+            }
+        }
+    }
+    return sorted(services,(a: Json,b: Json) => byTier(a,b))
+}
+
+func accountChoices(rows: Json[]) Json[] {
+    var options: Json[] = []
+    for group in groupBy(rows,(r: Json) => r.text("accountId")) {
+        item := group[0]
+        options.push(Json { id: item.get("accountId"), label: item.text("pluginName") + " · " + item.text("accountName") })
+    }
+    return sorted(options,(a: Json,b: Json) => compareLabels(a.text("label"),b.text("label")))
+}
+
+func matches(row: Json, options: Json, service: string, catalog: bool, query: string, severities: string[]) bool {
+    if severities.length > 0 && !includes(severities,row.text("severity")) { return false }
+    if options.text("account") != "" && row.text("accountId") != options.text("account") { return false }
+    if options.flag("fix") && !row.flag("fixAvailable") { return false }
+    if catalog && !row.get("kev").present() { return false }
+    running := options.text("running")
+    if running != "" && running != "all" && (row.rows("running").length > 0) != (running == "running") { return false }
+    if service != "" && !indexBy(row.rows("services"),"id").get(service).present() { return false }
+    if query == "" { return true }
+    fields := [row.text("advisoryId"),join(strings(row.rows("aliases")),"\n"),row.text("packageName"),row.get("artifact").text("name"),row.text("title")]
+    return contains(toLower(join(fields,"\n")),query)
+}
+
+export func collection(raw: string, selection: string, limit: number) string {
+    data := readJson(raw)
+    if data.get("counts").kind() != "object" || data.get("findings").kind() != "array" || data.get("dismissed").kind() != "array" || data.get("sources").kind() != "array" {
+        return invalid("Invalid vulnerability feed.")
+    }
+    options := readJson(selection)
+    items := data.rows("findings")
+    services := serviceChoices(items)
+    serviceId := indexBy(services,"id").get(options.text("service")).get("id")
+    sev := strings(options.rows("severities"))
+    catalog := data.text("kevUpdatedAt") != "" && options.flag("kev")
+    q := toLower(trim(options.text("search")))
+    filtered := filter(items,(r: Json) => matches(r,options,serviceId.asText(),catalog,q,sev))
+    labels := levels()
+    var cards: Json[] = []
+    for key in ["critical","high","medium","low","unknown"] {
+        cards.push(Json { key, label: labels.get(key), count: data.get("counts").get(key), running: data.get("runningCounts").get(key) })
+    }
+    choices := [Json { id: "all", label: "All" }, Json { id: "running", label: "Running" }, Json { id: "not-running", label: "Not running" }]
+    return Json {
+        cards, choices, services, serviceId, accounts: accountChoices(concat(data.rows("sources"),items)),
+        known: dateLabel(data.text("kevUpdatedAt"),"short"), count: "" + filtered.length + " of " + data.text("totalCount"),
+        empty: items.length == 0, more: max(0,min(200,filtered.length-limit)),
+        rows: map(slice(filtered,0,limit),(row: Json) => finding(row)),
+        accepted: map(data.rows("dismissed"),(row: Json) => acceptedFinding(row)),
+        sources: map(data.rows("sources"),(s: Json) => feedSource(s))
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq, assertJsonEq } from "std/testing"
+
+    func sampleVulnFeed() Json {
+        return Json {
+            findings: [
+                Json {
+                    key: "20000000-0000-4000-8000-000000000032:demo-1",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    accountName: "Production",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    scanner: "Example scanner",
+                    findingId: "demo-1",
+                    advisoryId: "DEMO-001",
+                    aliases: [],
+                    title: "Example issue",
+                    severity: "critical",
+                    cvssScore: 9.1,
+                    cvssVector: jsonValue(null),
+                    packageName: "sample-lib",
+                    packageEcosystem: jsonValue(null),
+                    installedVersion: "1.0",
+                    fixedVersion: "1.1",
+                    fixAvailable: true,
+                    exploitAvailable: jsonValue(null),
+                    kev: Json {
+                        dateAdded: "2026-11-01",
+                        dueDate: "2026-12-01",
+                        knownRansomware: false
+                    },
+                    artifact: Json {
+                        kind: "image",
+                        name: "demo/api",
+                        digest: jsonValue(null),
+                        tags: ["release"],
+                        resourceExternalId: jsonValue(null),
+                        url: jsonValue(null),
+                        key: "image:demo/api"
+                    },
+                    firstSeenAt: jsonValue(null),
+                    lastSeenAt: jsonValue(null),
+                    url: jsonValue(null),
+                    collectedAt: "2026-12-15T10:00:00Z",
+                    running: [
+                        Json {
+                            resourceId: "api",
+                            pluginId: "aws",
+                            resourceTypeId: "service",
+                            resourceTypeName: "Service",
+                            resourceTypePluralName: "Services",
+                            accountId: "20000000-0000-4000-8000-000000000032",
+                            accountName: "Production",
+                            displayName: "API runtime",
+                            matchedBy: "digest"
+                        }
+                    ],
+                    services: [
+                        Json { id: "svc-1", name: "Payments", slug: "payments", tier: jsonValue(null) }
+                    ]
+                },
+                Json {
+                    key: "20000000-0000-4000-8000-000000000033:demo-2",
+                    accountId: "20000000-0000-4000-8000-000000000033",
+                    accountName: "Staging",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    scanner: "Example scanner",
+                    findingId: "demo-2",
+                    advisoryId: "DEMO-002",
+                    aliases: [],
+                    title: jsonValue(null),
+                    severity: "high",
+                    cvssScore: jsonValue(null),
+                    cvssVector: jsonValue(null),
+                    packageName: "demo-sdk",
+                    packageEcosystem: jsonValue(null),
+                    installedVersion: "1.0",
+                    fixedVersion: jsonValue(null),
+                    fixAvailable: false,
+                    exploitAvailable: jsonValue(null),
+                    kev: jsonValue(null),
+                    artifact: Json {
+                        kind: "function",
+                        name: "worker",
+                        digest: jsonValue(null),
+                        tags: [],
+                        resourceExternalId: jsonValue(null),
+                        url: jsonValue(null),
+                        key: "function:worker"
+                    },
+                    firstSeenAt: jsonValue(null),
+                    lastSeenAt: jsonValue(null),
+                    url: jsonValue(null),
+                    collectedAt: "2026-12-15T10:00:00Z",
+                    running: [],
+                    services: []
+                },
+                Json {
+                    key: "20000000-0000-4000-8000-000000000032:demo-3",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    accountName: "Production",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    scanner: "Example scanner",
+                    findingId: "demo-3",
+                    advisoryId: "DEMO-003",
+                    aliases: [],
+                    title: jsonValue(null),
+                    severity: "medium",
+                    cvssScore: jsonValue(null),
+                    cvssVector: jsonValue(null),
+                    packageName: "test-data",
+                    packageEcosystem: jsonValue(null),
+                    installedVersion: "1.0",
+                    fixedVersion: "2.0",
+                    fixAvailable: true,
+                    exploitAvailable: jsonValue(null),
+                    kev: jsonValue(null),
+                    artifact: Json {
+                        kind: "repository",
+                        name: "tools",
+                        digest: jsonValue(null),
+                        tags: [],
+                        resourceExternalId: jsonValue(null),
+                        url: jsonValue(null),
+                        key: "repository:tools"
+                    },
+                    firstSeenAt: jsonValue(null),
+                    lastSeenAt: jsonValue(null),
+                    url: jsonValue(null),
+                    collectedAt: "2026-12-15T10:00:00Z",
+                    running: [],
+                    services: []
+                }
+            ],
+            totalCount: 3,
+            counts: Json { critical: 1, high: 1, medium: 1, low: 0, unknown: 0 },
+            runningCounts: Json { critical: 1, high: 0, medium: 0, low: 0, unknown: 0 },
+            dismissed: [
+                Json {
+                    key: "20000000-0000-4000-8000-000000000032:demo-4",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    accountName: "Production",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    scanner: "Example scanner",
+                    findingId: "demo-4",
+                    advisoryId: "DEMO-004",
+                    aliases: [],
+                    title: jsonValue(null),
+                    severity: "low",
+                    cvssScore: jsonValue(null),
+                    cvssVector: jsonValue(null),
+                    packageName: "mock",
+                    packageEcosystem: jsonValue(null),
+                    installedVersion: "1.0",
+                    fixedVersion: jsonValue(null),
+                    fixAvailable: false,
+                    exploitAvailable: jsonValue(null),
+                    kev: jsonValue(null),
+                    artifact: Json {
+                        kind: "image",
+                        name: "demo/archive",
+                        digest: jsonValue(null),
+                        tags: [],
+                        resourceExternalId: jsonValue(null),
+                        url: jsonValue(null),
+                        key: "image:demo/archive"
+                    },
+                    firstSeenAt: jsonValue(null),
+                    lastSeenAt: jsonValue(null),
+                    url: jsonValue(null),
+                    collectedAt: "2026-12-15T10:00:00Z",
+                    running: [],
+                    services: [],
+                    dismissal: Json {
+                        advisoryId: "DEMO-004",
+                        artifactKey: "image:demo/archive",
+                        dismissedAt: "2026-12-15T10:00:00Z",
+                        dismissedBy: "Alex",
+                        reason: "Archive only."
+                    }
+                }
+            ],
+            dismissedCount: 1,
+            sources: [
+                Json {
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    accountName: "Production",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    scanner: "Example scanner",
+                    consoleUrl: jsonValue(null),
+                    partial: false,
+                    lastCollectedAt: "2026-12-15T10:00:00Z",
+                    error: jsonValue(null),
+                    helpLabel: jsonValue(null),
+                    helpUrl: jsonValue(null),
+                    findingCount: 2
+                },
+                Json {
+                    accountId: "20000000-0000-4000-8000-000000000033",
+                    accountName: "Staging",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    scanner: "Example scanner",
+                    consoleUrl: jsonValue(null),
+                    partial: true,
+                    lastCollectedAt: "2026-12-15T10:00:00Z",
+                    error: "One region unavailable",
+                    helpLabel: jsonValue(null),
+                    helpUrl: jsonValue(null),
+                    findingCount: 1
+                }
+            ],
+            kevUpdatedAt: "2026-12-15T10:00:00Z",
+            generatedAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    func collectView(selection: Json, input: Json, limit: number) Json {
+        return readJson(collection(input.encode(), selection.encode(), limit))
+    }
+
+    [test]
+    func active_service_account_status_and_severity_use_one_local_selection() {
+        feed := sampleVulnFeed()
+        first := feed.rows("findings")[0]
+        base := Json {
+            running: "running",
+            severities: ["critical", "medium"],
+            account: first.text("accountId"),
+            service: "svc-1",
+            fix: true,
+            kev: true
+        }
+        result := collectView(base, feed, 200)
+        assertEq(result.text("count"), "1 of 3")
+        assertEq(result.rows("rows")[0].text("advisory"), first.text("advisoryId"))
+
+        var cardLabels: string[] = []
+        for card in result.rows("cards") {
+            cardLabels.push(card.text("label"))
+        }
+        assertEq(cardLabels, ["Critical", "High", "Medium", "Low", "Unscored"])
+
+        assertEq(collectView(base.set("running", "not-running"), feed, 200).rows("rows").length, 0)
+        assertEq(collectView(base.set("search", "  SamPLe-LiB  "), feed, 200).text("count"), "1 of 3")
+        assertEq(collectView(Json { service: "removed-service" }, feed, 200).text("count"), "3 of 3")
+        assertEq(
+            collectView(Json { kev: true }, feed.set("kevUpdatedAt", jsonValue(null)), 200).text("count"),
+            "3 of 3"
+        )
+        assertEq(
+            collectView(Json {}, Json { sources: [] }, 200).text("error"),
+            "Invalid vulnerability feed."
+        )
+    }
+
+    [test]
+    func show_more_exposes_remaining_groups_and_preserves_source_summary() {
+        feed := sampleVulnFeed()
+        template := feed.rows("findings")[1]
+        var many: Json[] = []
+        var i = 0
+        for i < 207 {
+            many.push(template.set("key", "row-" + i))
+            i = i + 1
+        }
+        expanded := feed.set("findings", many).set("totalCount", many.length)
+        firstPage := collectView(Json {}, expanded, 200)
+        nextPage := collectView(Json {}, expanded, 400)
+        assertEq(firstPage.rows("rows").length, 200)
+        assertEq(firstPage.num("more"), 7)
+        assertEq(nextPage.rows("rows").length, 207)
+        assertEq(nextPage.num("more"), 0)
+        assertJsonEq(nextPage.get("sources"), firstPage.get("sources"))
+        assertJsonEq(nextPage.get("accepted"), firstPage.get("accepted"))
+    }
+}

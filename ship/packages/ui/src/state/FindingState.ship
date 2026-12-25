@@ -1,0 +1,13 @@
+// The savings page and its modal share the selection, view and last server snapshot.
+// The request sequence also invalidates a refresh started before a successful write.
+export struct FindingState {
+    version: number = 0
+    data: Json = Json {}
+    failure: string = ""
+    notice: string = ""
+    viewId: string = ""
+    status: string = "open"
+    terms: Json = Json {}
+    order: Json = Json { field: "savings", direction: "desc" }
+    selected: string[] = []
+}

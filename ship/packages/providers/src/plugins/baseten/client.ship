@@ -1,0 +1,1042 @@
+import { jsonValue } from "std/json"
+import { trim, contains, substring, len } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import {
+    pathEncode,
+    listTruncatedError,
+    withDetailMetricsCapability,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    vendorName,
+    maxListPages,
+    makeApiConfig,
+    basetenGet,
+    basetenPost,
+    basetenPatch,
+    basetenDelete,
+    listOf,
+    basetenGetAllCursor
+} from "./api"
+import { buildAutoscalingPatch } from "./autoscaling"
+import { fetchBasetenLogs } from "./logs"
+import {
+    billingEarliest,
+    fetchBasetenCostData,
+    fetchDeploymentUsage,
+    fetchUsageSummary
+} from "./cost_data"
+import {
+    idleWindowDays,
+    externalOf,
+    parseScopedId,
+    money,
+    roundPlaces,
+    indexInstanceTypes,
+    mapInstanceType,
+    mapModel,
+    mapDeployment,
+    mapEnvironment,
+    mapChain,
+    mapSecret,
+    mapTrainingProject,
+    mapTrainingJob,
+    mapModelApi
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    fetchModelMetrics,
+    fetchModelApiMetrics,
+    fetchTrainingJobMetrics
+} from "./metrics"
+import {
+    enrichEnvironmentsKey,
+    enrichDeploymentsKey,
+    enrichDailyKey,
+    renderBasetenDetail,
+    renderBasetenSidebarItem
+} from "./render"
+
+func modelsTtlMs() number { return 60000 }
+func catalogTtlMs() number { return 10 * 60000 }
+func usageTtlMs() number { return 5 * 60000 }
+func largestPage() number { return 1000 }
+func trainingProjectPages() number { return 500 }
+
+func trimmedStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+export func createBasetenClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trimmedStr(credentials.get("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    httpService := httpOf(services)
+    cfg := makeApiConfig(apiKey, caCert)
+
+    var modelsAt = 0
+    var modelsData: Json[] = []
+    var hasModels = false
+
+    var catalogAt = 0
+    var catalogData = Json { byKey: Json {}, ordered: [] }
+    var hasCatalog = false
+
+    var usageAt = 0
+    var usageData = Json { available: false, usage: Json {} }
+    var hasUsage = false
+
+    var teamsAt = 0
+    var teamsData: Json[] = []
+    var hasTeams = false
+
+    invalidateModels := () => {
+        modelsAt = 0
+        hasModels = false
+    }
+
+    loadModels := () => {
+        if hasModels && now() - modelsAt < modelsTtlMs() {
+            return Json { ok: true, items: modelsData }
+        }
+        res := basetenGet(cfg, httpService, "/v1/models", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        parsed := listOf(res.get("body"), "models", "/v1/models")
+        if !parsed.flag("ok") {
+            return parsed
+        }
+        modelsData = parsed.rows("items")
+        modelsAt = now()
+        hasModels = true
+        return Json { ok: true, items: modelsData }
+    }
+
+    loadTeams := () => {
+        if hasTeams && now() - teamsAt < catalogTtlMs() {
+            return Json { ok: true, items: teamsData }
+        }
+        res := basetenGet(cfg, httpService, "/v1/teams", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        parsed := listOf(res.get("body"), "teams", "/v1/teams")
+        if !parsed.flag("ok") {
+            return parsed
+        }
+        teamsData = parsed.rows("items")
+        teamsAt = now()
+        hasTeams = true
+        return Json { ok: true, items: teamsData }
+    }
+
+    loadInstanceTypes := () => {
+        if hasCatalog && now() - catalogAt < catalogTtlMs() {
+            return Json { ok: true, index: catalogData }
+        }
+        tRes := basetenGet(cfg, httpService, "/v1/instance_types", Json {})
+        if !tRes.flag("ok") {
+            return Json { ok: false, status: tRes.num("status"), index: Json {}, error: tRes.text("error") }
+        }
+        tList := listOf(tRes.get("body"), "instance_types", "/v1/instance_types")
+        if !tList.flag("ok") {
+            return Json { ok: false, incompleteList: true, index: Json {}, error: tList.text("error") }
+        }
+        var prices: Json[] = []
+        pRes := basetenGet(cfg, httpService, "/v1/instance_type_prices", Json {})
+        if pRes.flag("ok") {
+            prices = pRes.get("body").rows("instance_types")
+        }
+        catalogData = indexInstanceTypes(tList.rows("items"), prices)
+        catalogAt = now()
+        hasCatalog = true
+        return Json { ok: true, index: catalogData }
+    }
+
+    loadInstanceTypeHints := () => {
+        res := loadInstanceTypes()
+        if res.flag("ok") { return res }
+        if res.flag("incompleteList") { return res }
+        return Json { ok: true, index: Json { byKey: Json {}, ordered: [] } }
+    }
+
+    loadDeploymentUsage := () => {
+        if hasUsage && now() - usageAt < usageTtlMs() {
+            return usageData
+        }
+        res := fetchDeploymentUsage(cfg, httpService, idleWindowDays(), now())
+        if !res.flag("ok") {
+            return Json { available: false, usage: Json {} }
+        }
+        usageData = Json { available: res.flag("available"), usage: res.get("usage") }
+        usageAt = now()
+        hasUsage = true
+        return usageData
+    }
+
+    modelById := (modelId: string) => {
+        mRes := loadModels()
+        if mRes.flag("ok") {
+            for m in mRes.rows("items") {
+                if m.text("id") == modelId { return m }
+            }
+        }
+        return Json { id: modelId }
+    }
+
+    listTrainingJobs := () => {
+        path := "/v1/training_jobs/search"
+        var all: Json[] = []
+        var cursor = ""
+        limit := maxListPages()
+        var page = 0
+        for page < limit {
+            var body = Json { limit: largestPage() }
+            if cursor != "" { body = body.set("cursor", jsonValue(cursor)) }
+            res := basetenPost(cfg, httpService, path, Json {}, body)
+            if !res.flag("ok") {
+                return Json { ok: false, items: [], error: res.text("error") }
+            }
+            respBody := res.get("body")
+            parsed := listOf(respBody, "training_jobs", path)
+            if !parsed.flag("ok") { return parsed }
+            for row in parsed.rows("items") { all.push(row) }
+            pag := respBody.get("pagination")
+            if pag.kind() != "object" || !pag.flag("has_more") {
+                return Json { ok: true, items: all }
+            }
+            nextCursor := pag.text("cursor")
+            if nextCursor == "" {
+                truncErr := listTruncatedError(vendorName(), path, all.length, page + 1, 0)
+                return Json { ok: false, items: [], incompleteList: true, error: truncErr.errorMessage() }
+            }
+            cursor = nextCursor
+            page = page + 1
+        }
+        truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+        return Json { ok: false, items: [], incompleteList: true, error: truncErr.errorMessage() }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "model" {
+            mRes := loadModels()
+            if !mRes.flag("ok") { return mRes }
+            var out: Json[] = []
+            for m in mRes.rows("items") { out.push(mapModel(m, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "deployment" {
+            mRes := loadModels()
+            if !mRes.flag("ok") { return mRes }
+            idxRes := loadInstanceTypeHints()
+            if !idxRes.flag("ok") { return Json { ok: false, items: [], error: idxRes.text("error") } }
+            index := idxRes.get("index")
+            usage := loadDeploymentUsage()
+            var out: Json[] = []
+            for m in mRes.rows("items") {
+                path := "/v1/models/" + pathEncode(m.text("id")) + "/deployments"
+                dRes := basetenGet(cfg, httpService, path, Json {})
+                if !dRes.flag("ok") {
+                    st := dRes.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return Json { ok: false, items: [], error: dRes.text("error") }
+                }
+                parsed := listOf(dRes.get("body"), "deployments", path)
+                if !parsed.flag("ok") { return parsed }
+                for d in parsed.rows("items") {
+                    out.push(mapDeployment(d, m, accountId, index, usage))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "environment" {
+            mRes := loadModels()
+            if !mRes.flag("ok") { return mRes }
+            idxRes := loadInstanceTypeHints()
+            if !idxRes.flag("ok") { return Json { ok: false, items: [], error: idxRes.text("error") } }
+            index := idxRes.get("index")
+            var out: Json[] = []
+            for m in mRes.rows("items") {
+                path := "/v1/models/" + pathEncode(m.text("id")) + "/environments"
+                eRes := basetenGet(cfg, httpService, path, Json {})
+                if !eRes.flag("ok") {
+                    st := eRes.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return Json { ok: false, items: [], error: eRes.text("error") }
+                }
+                parsed := listOf(eRes.get("body"), "environments", path)
+                if !parsed.flag("ok") { return parsed }
+                for e in parsed.rows("items") {
+                    out.push(mapEnvironment(e, m, accountId, index))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "chain" {
+            res := basetenGet(cfg, httpService, "/v1/chains", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            parsed := listOf(res.get("body"), "chains", "/v1/chains")
+            if !parsed.flag("ok") { return parsed }
+            var out: Json[] = []
+            for c in parsed.rows("items") { out.push(mapChain(c, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "instance-type" {
+            idxRes := loadInstanceTypes()
+            if !idxRes.flag("ok") { return Json { ok: false, items: [], error: idxRes.text("error") } }
+            var out: Json[] = []
+            for entry in idxRes.get("index").rows("ordered") {
+                out.push(mapInstanceType(entry.get("itemType"), entry.get("pricePerMinute"), accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "secret" {
+            res := basetenGet(cfg, httpService, "/v1/secrets", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            parsed := listOf(res.get("body"), "secrets", "/v1/secrets")
+            if !parsed.flag("ok") { return parsed }
+            var out: Json[] = []
+            for s in parsed.rows("items") { out.push(mapSecret(s, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "training-project" {
+            pRes := basetenGetAllCursor(cfg, httpService, "/v1/training_projects", "training_projects", Json {}, 0, trainingProjectPages())
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapTrainingProject(p, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "training-job" {
+            jRes := listTrainingJobs()
+            if !jRes.flag("ok") { return jRes }
+            var out: Json[] = []
+            for j in jRes.rows("items") { out.push(mapTrainingJob(j, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "model-api" {
+            mRes := basetenGetAllCursor(cfg, httpService, "/v1/model_apis", "items", Json { added_only: true }, largestPage(), maxListPages())
+            if !mRes.flag("ok") { return mRes }
+            var out: Json[] = []
+            for m in mRes.rows("items") { out.push(mapModelApi(m, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, items: [], error: "Baseten plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        external := externalOf(resourceId)
+        if typeId == "model" {
+            res := basetenGet(cfg, httpService, "/v1/models/" + pathEncode(external), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapModel(res.get("body"), accountId) }
+        }
+        if typeId == "deployment" {
+            sc := parseScopedId(resourceId)
+            if !sc.flag("ok") { return Json { ok: false, error: sc.text("error") } }
+            modelId := sc.text("scope")
+            did := sc.text("id")
+            res := basetenGet(cfg, httpService, "/v1/models/" + pathEncode(modelId) + "/deployments/" + pathEncode(did), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            idxRes := loadInstanceTypeHints()
+            if !idxRes.flag("ok") { return Json { ok: false, error: idxRes.text("error") } }
+            model := modelById(modelId)
+            usage := loadDeploymentUsage()
+            return Json { ok: true, item: mapDeployment(res.get("body"), model, accountId, idxRes.get("index"), usage) }
+        }
+        if typeId == "environment" {
+            sc := parseScopedId(resourceId)
+            if !sc.flag("ok") { return Json { ok: false, error: sc.text("error") } }
+            modelId := sc.text("scope")
+            eName := sc.text("id")
+            res := basetenGet(cfg, httpService, "/v1/models/" + pathEncode(modelId) + "/environments/" + pathEncode(eName), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            idxRes := loadInstanceTypeHints()
+            if !idxRes.flag("ok") { return Json { ok: false, error: idxRes.text("error") } }
+            model := modelById(modelId)
+            return Json { ok: true, item: mapEnvironment(res.get("body"), model, accountId, idxRes.get("index")) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, error: allRes.text("error") } }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == external {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, error: "Baseten plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    secretTeamId := (teamName: string) => {
+        if teamName == "" { return Json { ok: true, teamId: "" } }
+        tRes := loadTeams()
+        if !tRes.flag("ok") {
+            return Json {
+                ok: false,
+                teamId: "",
+                error: "Baseten plugin: left the secret in team \"" + teamName + "\" alone: the team list could not be read (" + tRes.text("error") + ")."
+            }
+        }
+        var matches: Json[] = []
+        for t in tRes.rows("items") {
+            if t.text("name") == teamName { matches.push(t) }
+        }
+        if matches.length == 1 && matches[0].text("id") != "" {
+            return Json { ok: true, teamId: matches[0].text("id") }
+        }
+        teamsAt = 0
+        hasTeams = false
+        why := matches.length > 1
+            ? "more than one team has that name"
+            : "the team list has no team with that name and id"
+        return Json {
+            ok: false,
+            teamId: "",
+            error: "Baseten plugin: left the secret in team \"" + teamName + "\" alone: " + why + "."
+        }
+    }
+
+    dailyDeploymentUsage := (deploymentId: string) => {
+        var dailyRows: Json[] = []
+        toIso := isoFromMillis(now())
+        toDate := len(toIso) >= 10 ? substring(toIso, 0, 10) : billingEarliest()
+        fromIso := isoFromMillis(now() - 13 * 86400000)
+        rawFrom := len(fromIso) >= 10 ? substring(fromIso, 0, 10) : billingEarliest()
+        fromDate := rawFrom < billingEarliest() ? billingEarliest() : rawFrom
+        sumRes := fetchUsageSummary(cfg, httpService, fromDate, toDate)
+        if !sumRes.flag("ok") { return dailyRows }
+        ded := sumRes.get("body").get("dedicated_usage")
+        if ded.kind() != "object" { return dailyRows }
+        for item in ded.rows("breakdown") {
+            r := item.get("billable_resource")
+            if r.text("kind") == "MODEL_DEPLOYMENT" && r.text("id") == deploymentId {
+                for d in item.rows("daily") {
+                    dStr := d.text("date")
+                    date10 := len(dStr) >= 10 ? substring(dStr, 0, 10) : dStr
+                    reqs := d.get("inference_requests").kind() == "number" ? d.num("inference_requests") : 0
+                    mins := d.get("minutes").kind() == "number" ? d.num("minutes") : 0
+                    dailyRows.push(Json {
+                        date: date10,
+                        requests: reqs,
+                        minutes: mins,
+                        cost: roundPlaces(money(d.get("subtotal")), 2)
+                    })
+                }
+                break
+            }
+        }
+        return sorted(dailyRows, (a: Json, b: Json) => compareText(b.text("date"), a.text("date")))
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+    caps.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        if command != "promoteToEnvironment" {
+            return ClientReply.Err("Baseten plugin: unknown command \"" + command + "\"", 0)
+        }
+        vals := decodePromptArgs(cmdArgs)
+        scaleDown := vals.text("scaleDownPrevious") != "false"
+        var modelId = ""
+        var envName = ""
+        var deploymentId = ""
+        if typeId == "deployment" {
+            sc := parseScopedId(resourceId)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            modelId = sc.text("scope")
+            deploymentId = sc.text("id")
+            envName = trimmedStr(vals.get("environment"))
+        } else if typeId == "environment" {
+            sc := parseScopedId(resourceId)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            modelId = sc.text("scope")
+            envName = sc.text("id")
+            deploymentId = trimmedStr(vals.get("deploymentId"))
+        } else {
+            return ClientReply.Err("Baseten plugin: cannot promote a \"" + typeId + "\"", 0)
+        }
+        if envName == "" || deploymentId == "" {
+            return ClientReply.Err("Baseten plugin: choose what to promote", 0)
+        }
+        path := "/v1/models/" + pathEncode(modelId) + "/environments/" + pathEncode(envName) + "/promote"
+        res := basetenPost(cfg, httpService, path, Json {}, Json {
+            deployment_id: deploymentId,
+            scale_down_previous_deployment: scaleDown
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(null))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(res.get("item").get("resolvedOutputs").text(outputKey)))
+        },
+        enrichDetail: (resource: Json) => {
+            var fields = resource.get("fields")
+            if fields.kind() != "object" { fields = Json {} }
+            typeId := resource.text("resourceTypeId")
+            if typeId == "deployment" {
+                idSrc := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+                sc := parseScopedId(idSrc)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                modelId := sc.text("scope")
+                did := sc.text("id")
+                var envNames: string[] = []
+                eRes := basetenGet(cfg, httpService, "/v1/models/" + pathEncode(modelId) + "/environments", Json {})
+                if eRes.flag("ok") {
+                    for e in eRes.get("body").rows("environments") {
+                        if e.text("name") != "" { envNames.push(e.text("name")) }
+                    }
+                }
+                fields = fields.set(enrichEnvironmentsKey(), jsonValue(jsonValue(envNames).encode()))
+                daily := dailyDeploymentUsage(did)
+                if daily.length > 0 {
+                    fields = fields.set(enrichDailyKey(), jsonValue(jsonValue(daily).encode()))
+                }
+            } else if typeId == "environment" {
+                idSrc := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+                var modelId = fields.text("modelId")
+                if modelId == "" {
+                    sc := parseScopedId(idSrc)
+                    if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                    modelId = sc.text("scope")
+                }
+                var deps: Json[] = []
+                dRes := basetenGet(cfg, httpService, "/v1/models/" + pathEncode(modelId) + "/deployments", Json {})
+                if dRes.flag("ok") {
+                    for d in dRes.get("body").rows("deployments") {
+                        did := d.text("id")
+                        dName := d.text("name") != "" ? d.text("name") : did
+                        deps.push(Json { id: did, name: dName })
+                    }
+                }
+                fields = fields.set(enrichDeploymentsKey(), jsonValue(jsonValue(deps).encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+        renderDetail: (resource: Json) => {
+            schema := renderBasetenDetail(resource, resourceTypes)
+            withMetrics := withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs())
+            return ClientReply.Ok(withMetrics)
+        },
+        renderSidebarItem: (resource: Json) => renderBasetenSidebarItem(resource),
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+            if typeId == "environment" {
+                fromParent := contains(parentResourceId, ":model:")
+                var fields: Json[] = []
+                if !fromParent {
+                    mRes := loadModels()
+                    var opts: Json[] = []
+                    if mRes.flag("ok") {
+                        for m in mRes.rows("items") {
+                            mid := m.text("id")
+                            mLabel := m.text("name") != "" ? m.text("name") : mid
+                            var opt = Json { id: mid, label: mLabel }
+                            if m.text("team_name") != "" {
+                                opt = opt.set("description", jsonValue(m.text("team_name")))
+                            }
+                            opts.push(opt)
+                        }
+                    }
+                    fields.push(Json {
+                        key: "modelId",
+                        label: "Model",
+                        kind: "select",
+                        required: true,
+                        options: opts
+                    })
+                }
+                fields.push(Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    placeholder: "staging",
+                    description: "Lowercase letters, numbers and hyphens."
+                })
+                fields.push(Json {
+                    key: "minReplica",
+                    label: "Min Replicas",
+                    kind: "number",
+                    required: false,
+                    minValue: 0,
+                    defaultValue: "0"
+                })
+                fields.push(Json {
+                    key: "maxReplica",
+                    label: "Max Replicas",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    defaultValue: "1"
+                })
+                fields.push(Json {
+                    key: "concurrencyTarget",
+                    label: "Concurrency Target",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    defaultValue: "1"
+                })
+                fields.push(Json {
+                    key: "promotionCleanup",
+                    label: "After Promotion",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "SCALE_TO_ZERO",
+                    options: [
+                        Json { id: "SCALE_TO_ZERO", label: "Scale previous deployment to zero" },
+                        Json { id: "DEACTIVATE", label: "Deactivate previous deployment" },
+                        Json { id: "KEEP", label: "Keep previous deployment running" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "secret" {
+                tRes := loadTeams()
+                var teams: Json[] = []
+                if tRes.flag("ok") {
+                    teams = tRes.rows("items")
+                } else {
+                    st := tRes.num("status")
+                    if st != 401 && st != 403 && st != 404 {
+                        return ClientReply.Err(tRes.text("error"), st)
+                    }
+                }
+                var fields: Json[] = [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "hf_access_token"
+                    },
+                    Json {
+                        key: "value",
+                        label: "Value",
+                        kind: "password",
+                        required: true
+                    }
+                ]
+                if teams.length > 1 {
+                    var defTeam = teams[0].text("id")
+                    var opts: Json[] = []
+                    for t in teams {
+                        tid := t.text("id")
+                        tLabel := t.text("name") != "" ? t.text("name") : tid
+                        if t.flag("default") { defTeam = tid }
+                        opts.push(Json { id: tid, label: tLabel })
+                    }
+                    fields.push(Json {
+                        key: "teamId",
+                        label: "Team",
+                        kind: "select",
+                        required: false,
+                        defaultValue: defTeam,
+                        options: opts
+                    })
+                }
+                return ClientReply.Ok(Json { fields })
+            }
+            return ClientReply.Err("Baseten plugin: cannot create \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+
+            name := trimmedStr(fields.get("name"))
+            if name == "" { return ClientReply.Err("Baseten plugin: enter a name", 0) }
+
+            if typeId == "environment" {
+                if !testPattern("^[a-z0-9][a-z0-9-]*$", "", name) {
+                    return ClientReply.Err("Environment names use lowercase letters, numbers and hyphens.", 0)
+                }
+                modelId := contains(parentResourceId, ":model:")
+                    ? externalOf(parentResourceId)
+                    : trimmedStr(fields.get("modelId"))
+                if modelId == "" { return ClientReply.Err("Baseten plugin: choose a model", 0) }
+                autoRes := buildAutoscalingPatch(fields, Json {}, false)
+                if !autoRes.flag("ok") { return ClientReply.Err(autoRes.text("error"), 0) }
+                var body = Json { name }
+                if autoRes.flag("hasPatch") {
+                    body = body.set("autoscaling_settings", autoRes.get("patch"))
+                }
+                cleanup := trimmedStr(fields.get("promotionCleanup"))
+                if cleanup != "" {
+                    body = body.set("promotion_settings", Json { promotion_cleanup_strategy: cleanup })
+                }
+                res := basetenPost(cfg, httpService, "/v1/models/" + pathEncode(modelId) + "/environments", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                idxRes := loadInstanceTypeHints()
+                if !idxRes.flag("ok") { return ClientReply.Err(idxRes.text("error"), 0) }
+                model := modelById(modelId)
+                envBody := res.get("body").kind() == "object" ? res.get("body") : Json { name, model_id: modelId }
+                return ClientReply.Ok(mapEnvironment(envBody, model, accountId, idxRes.get("index")))
+            }
+            if typeId == "secret" {
+                val := fields.text("value")
+                if val == "" { return ClientReply.Err("Baseten plugin: enter the secret value", 0) }
+                teamId := trimmedStr(fields.get("teamId"))
+                path := teamId != "" ? "/v1/teams/" + pathEncode(teamId) + "/secrets" : "/v1/secrets"
+                res := basetenPost(cfg, httpService, path, Json {}, Json { name, value: val })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                secBody := res.get("body").kind() == "object" ? res.get("body") : Json { name }
+                return ClientReply.Ok(mapSecret(secBody, accountId))
+            }
+            return ClientReply.Err("Baseten plugin: cannot create \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId == "model" {
+                name := trimmedStr(fields.get("name"))
+                if name != "" {
+                    res := basetenPatch(cfg, httpService, "/v1/models/" + pathEncode(externalOf(resourceId)), Json {}, Json { name })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    invalidateModels()
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("item"))
+            }
+            if typeId == "deployment" {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("item").get("fields")
+                isDev := curFields.get("isDevelopment").kind() == "boolean" && curFields.flag("isDevelopment")
+                patchRes := buildAutoscalingPatch(fields, curFields, isDev)
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), 0) }
+                if patchRes.flag("hasPatch") {
+                    sc := parseScopedId(resourceId)
+                    if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                    path := "/v1/models/" + pathEncode(sc.text("scope")) + "/deployments/" + pathEncode(sc.text("id")) + "/autoscaling_settings"
+                    pRes := basetenPatch(cfg, httpService, path, Json {}, patchRes.get("patch"))
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("item"))
+            }
+            if typeId == "environment" {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("item").get("fields")
+                patchRes := buildAutoscalingPatch(fields, curFields, false)
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), 0) }
+                var body = Json {}
+                if patchRes.flag("hasPatch") {
+                    body = body.set("autoscaling_settings", patchRes.get("patch"))
+                }
+                var promo = Json {}
+                cleanup := trimmedStr(fields.get("promotionCleanup"))
+                if cleanup != "" {
+                    promo = promo.set("promotion_cleanup_strategy", jsonValue(cleanup))
+                }
+                if fields.get("rollingDeploy").exists() {
+                    rdVal := fields.get("rollingDeploy")
+                    isRoll := rdVal.kind() == "boolean" ? rdVal.asBool() : rdVal.asText() == "true"
+                    promo = promo.set("rolling_deploy", jsonValue(isRoll))
+                }
+                if promo.keys().length > 0 {
+                    body = body.set("promotion_settings", promo)
+                }
+                bp := trimmedStr(fields.get("backpressurePolicy"))
+                if bp != "" {
+                    body = body.set("request_backpressure_settings", Json { policy: bp })
+                }
+                if body.keys().length > 0 {
+                    sc := parseScopedId(resourceId)
+                    if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                    path := "/v1/models/" + pathEncode(sc.text("scope")) + "/environments/" + pathEncode(sc.text("id"))
+                    pRes := basetenPatch(cfg, httpService, path, Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("item"))
+            }
+            if typeId == "secret" {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                current := curRes.get("item")
+                val := fields.text("value")
+                if val != "" {
+                    curFields := current.get("fields")
+                    tRes := secretTeamId(curFields.text("teamName"))
+                    if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+                    teamId := tRes.text("teamId")
+                    path := teamId != "" ? "/v1/teams/" + pathEncode(teamId) + "/secrets" : "/v1/secrets"
+                    pRes := basetenPost(cfg, httpService, path, Json {}, Json { name: curFields.text("name"), value: val })
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                return ClientReply.Ok(current)
+            }
+            return ClientReply.Err("Baseten plugin: cannot update \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            external := externalOf(resourceId)
+
+            if typeId == "model" {
+                res := basetenDelete(cfg, httpService, "/v1/models/" + pathEncode(external), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidateModels()
+                return ClientReply.Void
+            }
+            if typeId == "deployment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                res := basetenDelete(cfg, httpService, "/v1/models/" + pathEncode(sc.text("scope")) + "/deployments/" + pathEncode(sc.text("id")), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "environment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                eName := sc.text("id")
+                if eName == "production" {
+                    return ClientReply.Err("Baseten does not allow deleting the production environment.", 0)
+                }
+                res := basetenDelete(cfg, httpService, "/v1/models/" + pathEncode(sc.text("scope")) + "/environments/" + pathEncode(eName), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "chain" {
+                res := basetenDelete(cfg, httpService, "/v1/chains/" + pathEncode(external), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "secret" {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("item").get("fields")
+                sName := curFields.text("name")
+                tRes := secretTeamId(curFields.text("teamName"))
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+                teamId := tRes.text("teamId")
+                path := teamId != "" ? "/v1/teams/" + pathEncode(teamId) + "/secrets/" + pathEncode(sName) : "/v1/secrets/" + pathEncode(sName)
+                res := basetenDelete(cfg, httpService, path, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "training-project" {
+                res := basetenDelete(cfg, httpService, "/v1/training_projects/" + pathEncode(external), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "training-job" {
+                jRes := getResourceInternal(typeId, resourceId, accountId)
+                if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+                projectId := jRes.get("item").get("fields").text("projectId")
+                res := basetenDelete(cfg, httpService, "/v1/training_projects/" + pathEncode(projectId) + "/jobs/" + pathEncode(external), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Baseten plugin: cannot delete \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+
+            if typeId == "deployment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                model := pathEncode(sc.text("scope"))
+                deployment := pathEncode(sc.text("id"))
+                if actionId == "activate" || actionId == "deactivate" || actionId == "retry" {
+                    res := basetenPost(cfg, httpService, "/v1/models/" + model + "/deployments/" + deployment + "/" + actionId, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "promote" {
+                    curRes := getResourceInternal(typeId, resourceId, accountId)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                    isDev := curRes.get("item").get("fields").flag("isDevelopment")
+                    path := isDev
+                        ? "/v1/models/" + model + "/deployments/development/promote"
+                        : "/v1/models/" + model + "/deployments/" + deployment + "/promote"
+                    res := basetenPost(cfg, httpService, path, Json {}, Json { scale_down_previous_production: true })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "scale-to-zero" {
+                    res := basetenPatch(cfg, httpService, "/v1/models/" + model + "/deployments/" + deployment + "/autoscaling_settings", Json {}, Json { min_replica: 0 })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "environment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                model := pathEncode(sc.text("scope"))
+                env := pathEncode(sc.text("id"))
+                var suffix = ""
+                if actionId == "activate" { suffix = "activate" }
+                if actionId == "deactivate" { suffix = "deactivate" }
+                if actionId == "cancel-promotion" { suffix = "cancel_promotion" }
+                if actionId == "pause-promotion" { suffix = "pause_promotion" }
+                if actionId == "resume-promotion" { suffix = "resume_promotion" }
+                if suffix != "" {
+                    res := basetenPost(cfg, httpService, "/v1/models/" + model + "/environments/" + env + "/" + suffix, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "training-job" && actionId == "stop" {
+                jRes := getResourceInternal(typeId, resourceId, accountId)
+                if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+                job := jRes.get("item")
+                projectId := job.get("fields").text("projectId")
+                jobExt := job.text("externalId") != "" ? job.text("externalId") : externalOf(job.text("id"))
+                res := basetenPost(cfg, httpService, "/v1/training_projects/" + pathEncode(projectId) + "/jobs/" + pathEncode(jobExt) + "/stop", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Baseten plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+        },
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => {
+            tailLines := options.get("tailLines").kind() == "number" ? options.num("tailLines") : 200
+            container := options.text("container")
+            if typeId == "deployment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                path := "/v1/models/" + pathEncode(sc.text("scope")) + "/deployments/" + pathEncode(sc.text("id")) + "/logs"
+                res := fetchBasetenLogs(cfg, httpService, path, tailLines, container)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("result"))
+            }
+            if typeId == "environment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                path := "/v1/models/" + pathEncode(sc.text("scope")) + "/environments/" + pathEncode(sc.text("id")) + "/logs"
+                res := fetchBasetenLogs(cfg, httpService, path, tailLines, container)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("result"))
+            }
+            if typeId == "training-job" {
+                jRes := getResourceInternal(typeId, resourceId, accountId)
+                if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+                job := jRes.get("item")
+                projectId := job.get("fields").text("projectId")
+                jobExt := job.text("externalId") != "" ? job.text("externalId") : externalOf(job.text("id"))
+                path := "/v1/training_projects/" + pathEncode(projectId) + "/jobs/" + pathEncode(jobExt) + "/logs"
+                res := fetchBasetenLogs(cfg, httpService, path, tailLines, container)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("result"))
+            }
+            return ClientReply.Err("Baseten plugin: no logs for \"" + typeId + "\"", 0)
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : Json {}
+
+            if resourceTypeId == "deployment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                path := "/v1/models/" + pathEncode(sc.text("scope")) + "/deployments/" + pathEncode(sc.text("id")) + "/metrics"
+                res := fetchModelMetrics(cfg, httpService, path, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "environment" {
+                sc := parseScopedId(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                path := "/v1/models/" + pathEncode(sc.text("scope")) + "/environments/" + pathEncode(sc.text("id")) + "/metrics"
+                res := fetchModelMetrics(cfg, httpService, path, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "model-api" {
+                res := fetchModelApiMetrics(cfg, httpService, externalOf(resourceId), timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "training-job" {
+                jRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+                if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+                job := jRes.get("item")
+                projectId := job.get("fields").text("projectId")
+                jobExt := job.text("externalId") != "" ? job.text("externalId") : externalOf(job.text("id"))
+                res := fetchTrainingJobMetrics(cfg, httpService, projectId, jobExt, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchBasetenCostData(cfg, httpService, dateRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := basetenGet(cfg, httpService, "/v1/training/capacity", Json {})
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    return ClientReply.Err("Baseten refused the training GPU capacity for this API key.", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            body := res.get("body")
+            var out: Json[] = []
+            for c in body.rows("gpu_capacities") {
+                gpuType := c.text("gpu_type")
+                limit := c.get("limit").kind() == "number" ? c.num("limit") : 0
+                if gpuType == "" || limit <= 0 { continue }
+                used := c.get("usage_count").kind() == "number" ? c.num("usage_count") : 0
+                out.push(Json {
+                    id: "training-gpus/" + gpuType,
+                    service: "Training",
+                    name: "Concurrent " + gpuType + " GPUs",
+                    limit,
+                    used,
+                    unit: "GPUs",
+                    adjustable: true
+                })
+            }
+            for c in body.rows("team_gpu_capacities") {
+                gpuType := c.text("gpu_type")
+                limit := c.get("limit").kind() == "number" ? c.num("limit") : 0
+                if gpuType == "" || limit <= 0 { continue }
+                used := c.get("usage_count").kind() == "number" ? c.num("usage_count") : 0
+                teamKey := c.text("team_id") != "" ? c.text("team_id") : c.text("team_name")
+                teamLabel := c.text("team_name") != "" ? c.text("team_name") : c.text("team_id")
+                out.push(Json {
+                    id: "training-gpus/" + teamKey + "/" + gpuType,
+                    service: "Training",
+                    name: "Concurrent " + gpuType + " GPUs (" + teamLabel + " team)",
+                    limit,
+                    used,
+                    unit: "GPUs",
+                    adjustable: true
+                })
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        capabilities: caps
+    }
+}

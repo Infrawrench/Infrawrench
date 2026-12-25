@@ -1,0 +1,133 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { capellaGet } from "./api"
+import { createCapellaClient } from "./client"
+import { parseCapellaStatusFeed } from "./status_feed"
+import { capellaTerraformExport, mapCapellaTerraformResource } from "./terraform"
+import { capellaRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listCapellaCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "organizationId" { return ClientReply.Ok(jsonValue([])) }
+    apiKey := trim(creds.text("apiKey"))
+    if apiKey == "" { return ClientReply.Err("Enter the API key first.", 0) }
+    http := httpOf(services)
+    res := capellaGet(Json { apiKey }, http, "/v4/organizations", Json {})
+    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+    body := res.get("body")
+    orgs := body.kind() == "object" ? body.rows("data") : []
+    var opts: Json[] = []
+    for o in orgs {
+        id := o.text("id")
+        name := o.text("name")
+        opts.push(Json {
+            id,
+            label: name != "" ? name : id,
+            description: id
+        })
+    }
+    return ClientReply.Ok(jsonValue(opts))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(capellaTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapCapellaTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createCapellaClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseCapellaStatusFeed(body),
+        remediationCommands: (finding: Json) => capellaRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listCapellaCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "couchbase-capella")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func rejects_empty_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            _client: PluginClient => fail("expected null client for empty credentials"),
+            _ => assert(true),
+        }
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: "{\"data\":[],\"cursor\":{\"pages\":{\"page\":1,\"last\":1}}}"
+        })
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":proj_1",
+                    externalId: "proj_1",
+                    resourceTypeId: firstTypeId,
+                    displayName: "Main Project",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        feedFn := p.parseStatusFeed
+        assert(feedFn != null, "expected parseStatusFeed")
+        if feedFn != null {
+            incidents := feedFn("{\"incidents\":[]}")
+            assertEq(incidents.length, 0)
+        }
+    }
+}

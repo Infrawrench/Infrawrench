@@ -1,0 +1,248 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { encodeUrlComponent } from "std/url"
+import { join, split, startsWith, contains } from "std/str"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func apiHost() string { return "https://api.twilio.com" }
+export func messagingHost() string { return "https://messaging.twilio.com" }
+export func verifyHost() string { return "https://verify.twilio.com" }
+export func pricingHost() string { return "https://pricing.twilio.com" }
+
+export func accountPath(accountSid: string) string {
+    return "/2010-04-01/Accounts/" + pathEncode(accountSid)
+}
+
+export func isAccessDeniedStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func basicAuthHeader(username: string, password: string) string {
+    return "Basic " + utf8(username + ":" + password).base64()
+}
+
+func pathWithoutQuery(rawPath: string) string {
+    if !contains(rawPath, "?") { return rawPath }
+    return split(rawPath, "?")[0]
+}
+
+export func describeTwilioError(status: number, rawBody: string, path: string) string {
+    var message = rawBody
+    var codeText = ""
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        if parsed.text("message") != "" {
+            message = parsed.text("message")
+        }
+        codeVal := parsed.get("code")
+        if codeVal.kind() == "number" {
+            codeText = " (code " + codeVal.asNum() + ")"
+        }
+    }
+    hint := status == 401
+        ? " Check the Account SID and the API key or auth token."
+        : status == 403
+            ? " The credential is not allowed to read this; a Standard API key cannot reach accounts, keys or subaccounts."
+            : ""
+    shown := message != "" ? message : "(empty)"
+    return "Twilio API error " + status + " for " + pathWithoutQuery(path) + ": " + shown + codeText + "." + hint
+}
+
+export func encodeFormBody(form: Json) string {
+    if form.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in form.keys() {
+        val := form.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        var textVal = ""
+        if val.kind() == "boolean" {
+            textVal = val.asBool() ? "true" : "false"
+        } else if val.kind() == "number" {
+            textVal = "" + val.asNum()
+        } else {
+            textVal = val.asText()
+        }
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(textVal))
+    }
+    return join(parts, "&")
+}
+
+func rawHttpRequest(ctx: Json, http: HttpHostServices, method: string, url: string, namedPath: string, form: Json) Json {
+    var headers = Json {
+        Authorization: basicAuthHeader(ctx.text("username"), ctx.text("password")),
+        Accept: "application/json"
+    }
+    hasForm := form.kind() == "object"
+    formBody := hasForm ? encodeFormBody(form) : ""
+    if hasForm {
+        headers = headers.set("Content-Type", jsonValue("application/x-www-form-urlencoded"))
+    }
+    caCert := ctx.text("caCert")
+
+    var status = 0
+    var rawBody = ""
+    if http.request != null {
+        var req = Json { url, method, headers }
+        if hasForm { req = req.set("body", jsonValue(formBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := http.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Twilio network error for " + pathWithoutQuery(namedPath) }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasForm && formBody != "" {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(formBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Twilio network error for " + pathWithoutQuery(namedPath) }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawBody = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: describeTwilioError(status, rawBody, namedPath)
+        }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(rawBody)
+    return Json { ok: true, status, body: parsed }
+}
+
+export func twilioGet(ctx: Json, http: HttpHostServices, baseUrl: string, path: string, query: Json) Json {
+    fullPath := appendQuery(path, query)
+    return rawHttpRequest(ctx, http, "GET", baseUrl + fullPath, path, jsonValue(null))
+}
+
+export func twilioPostForm(ctx: Json, http: HttpHostServices, baseUrl: string, path: string, form: Json) Json {
+    return rawHttpRequest(ctx, http, "POST", baseUrl + path, path, form)
+}
+
+export func twilioDelete(ctx: Json, http: HttpHostServices, baseUrl: string, path: string) Json {
+    return rawHttpRequest(ctx, http, "DELETE", baseUrl + path, path, jsonValue(null))
+}
+
+func readDotPath(obj: Json, dotPath: string) Json {
+    if dotPath == "" { return obj }
+    var current = obj
+    for part in split(dotPath, ".") {
+        if current.kind() != "object" { return jsonValue(null) }
+        current = current.get(part)
+    }
+    return current
+}
+
+export func twilioGetAll(
+    ctx: Json,
+    http: HttpHostServices,
+    baseUrl: string,
+    path: string,
+    listKey: string,
+    query: Json,
+    nextPath: string,
+    partial: bool
+) Json {
+    maxPages := 50
+    var q = Json { PageSize: 1000 }
+    if query.kind() == "object" {
+        for key in query.keys() {
+            val := query.get(key)
+            if val.present() && val.kind() != "null" {
+                q = q.set(key, val)
+            }
+        }
+    }
+    var pageUrl = baseUrl + appendQuery(path, q)
+    var namedPath = path
+    var all: Json[] = []
+    var pages = 0
+
+    for pages < maxPages {
+        res := rawHttpRequest(ctx, http, "GET", pageUrl, namedPath, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: res.text("error"),
+                incompleteList: false
+            }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "Twilio", path, listKey)
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: checked.text("error"),
+                incompleteList: true
+            }
+        }
+        for item in checked.rows("items") {
+            all.push(item)
+        }
+        pages = pages + 1
+
+        nextVal := readDotPath(body, nextPath)
+        nextRaw := nextVal.present() && nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextRaw == "" {
+            return Json { ok: true, items: all }
+        }
+
+        if pages >= maxPages {
+            if partial {
+                return Json { ok: true, items: all }
+            }
+            truncErr := listTruncatedError("Twilio", path, all.length, maxPages, 0)
+            return Json {
+                ok: false,
+                status: 0,
+                error: truncErr.errorMessage(),
+                incompleteList: true
+            }
+        }
+
+        candidate := (startsWith(nextRaw, "http://") || startsWith(nextRaw, "https://"))
+            ? nextRaw
+            : baseUrl + nextRaw
+        followRes := followableLink(candidate, pageUrl, "Twilio", path, [])
+        if !followRes.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                error: followRes.text("error"),
+                incompleteList: true
+            }
+        }
+        pageUrl = followRes.text("url")
+        namedPath = nextRaw
+    }
+
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("Twilio", path, all.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        error: truncErr.errorMessage(),
+        incompleteList: true
+    }
+}

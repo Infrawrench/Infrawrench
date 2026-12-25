@@ -1,0 +1,67 @@
+import { jsonField, jsonSet, jsonSubArray, jsonArrayItems } from "std/json"
+import { hasChoice, toggleChoice, setText } from "../services/form"
+import { tone, optionStyle } from "../inventory/Table"
+import { minOptionWidth } from "./model"
+
+export func SeverityCards(view: string, filter: string, change: (filter: string) => void) {
+    selected := jsonArrayItems(jsonField(filter,"severities"))
+    return (
+        <div class="flex gap-2 mb-4 shrink-0">
+            {jsonSubArray(view,"cards").map((card) => (
+                <button class={"flex-1 min-w-0 flex flex-col items-start rounded-xl border px-3 pt-3 pb-2 text-left hover:bg-surface-raised " + (hasChoice(selected,jsonField(card,"key")) ? "bg-surface-raised border-on-surface-tertiary" : "border-border")}
+                    ariaPressed={hasChoice(selected,jsonField(card,"key"))}
+                    onClick={() => { change(jsonSet(filter,"severities",toggleChoice(selected,jsonField(card,"key")))) }}>
+                    <span class={"rounded-md px-2 py-0.5 text-[11px] leading-[16.5px] font-medium " + tone(jsonField(card,"key"))}>{jsonField(card,"label")}</span>
+                    <span class="mt-1 text-lg font-semibold tabular-nums text-on-surface">{jsonField(card,"count")}</span>
+                    <span class="text-xs text-on-surface-tertiary">{jsonField(card,"running") + " running"}</span>
+                </button>
+            ))}
+        </div>
+    )
+}
+
+func Check(id: string, label: string, filter: string, change: (filter: string) => void) {
+    return (
+        <label htmlFor={"vuln-" + id} class="flex items-center gap-1.5 text-on-surface-secondary">
+            <input id={"vuln-" + id} ariaLabel={label} type="checkbox" class="size-[13px]" checked={jsonField(filter,id) == "true"}
+                onChange={(value: bool) => { change(jsonSet(filter,id,value ? "true" : "false")) }} />
+            <span>{label}</span>
+        </label>
+    )
+}
+
+export func Filters(view: string, filter: string, change: (filter: string) => void) {
+    mode := jsonField(filter,"running")
+    accounts := jsonSubArray(view,"accounts")
+    services := jsonSubArray(view,"services")
+    input := "rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface"
+    return (
+        <div class="mb-3 flex flex-wrap items-center gap-3 text-xs shrink-0">
+            <div role="group" ariaLabel="Filter by running state" class="flex rounded-lg border border-border overflow-hidden">
+                {jsonSubArray(view,"choices").map((choice) => (
+                    <button class={optionStyle(mode == jsonField(choice,"id"))} ariaPressed={mode == jsonField(choice,"id")}
+                        onClick={() => { change(setText(filter,"running",jsonField(choice,"id"))) }}>{jsonField(choice,"label")}</button>
+                ))}
+            </div>
+            <Check id="fix" label="Fix available" filter={filter} change={change} />
+            {jsonField(view,"known") != "" ? (<Check id="kev" label="Known exploited (KEV)" filter={filter} change={change} />) : null}
+            {accounts.length > 1 ? (
+                <select class={input} pixelWidth={minOptionWidth(accounts,"All accounts","label")} value={jsonField(filter,"account")} id="vuln-account" ariaLabel="Filter by account"
+                    onChange={(value: string) => { change(setText(filter,"account",value)) }}>
+                    <option value="">All accounts</option>
+                    {accounts.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"label")}</option>))}
+                </select>
+            ) : null}
+            {services.length > 0 ? (
+                <select class={input} pixelWidth={minOptionWidth(services,"All services","name")} value={jsonField(view,"serviceId")} id="vuln-service" ariaLabel="Filter by service"
+                    onChange={(value: string) => { change(setText(filter,"service",value)) }}>
+                    <option value="">All services</option>
+                    {services.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"name")}</option>))}
+                </select>
+            ) : null}
+            <input id="vuln-search" value={jsonField(filter,"search")} placeholder="Search advisory, package or image" ariaLabel="Search vulnerabilities"
+                class={"min-w-48 flex-1 " + input} onInput={(value: string) => { change(setText(filter,"search",value)) }} />
+            <span class="text-on-surface-faint">{jsonField(view,"count")}</span>
+        </div>
+    )
+}

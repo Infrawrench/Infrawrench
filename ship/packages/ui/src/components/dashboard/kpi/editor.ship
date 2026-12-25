@@ -1,0 +1,88 @@
+import { readJson, indexBy } from "std/json"
+import { map, sorted, concat } from "std/collections"
+import { compareLabels } from "std/intl"
+import { field, grid, dateOptions } from "../graph/fields"
+import { options, measures, actionLabels, sourceLabels } from "./labels"
+import { applyChange, aggregate, usesDates, risingIsGood, sourceError } from "./source"
+
+func option(value: string, label: string) Json {
+    return Json { value, label }
+}
+
+func names(entries: Json[], empty: string) Json[] {
+    if entries.length == 0 { return [option("",empty)] }
+    return map(entries,(item: Json) => option(item.text("id"),item.text("name")))
+}
+
+func namedList(data: Json, key: string) Json[] {
+    return sorted(data.rows(key),(a: Json,b: Json) => compareLabels(a.text("name"),b.text("name")))
+}
+
+func controls(config: Json, source: Json) Json[] {
+    var fields: Json[] = []
+    if usesDates(source) {
+        dates := config.get("dateRange")
+        current := dates.text("kind") == "relative" ? dates.text("preset") : "source"
+        label := source.text("kind") == "cost_report" ? "Same as the report" : "Last 30 days"
+        var presets = [option("source",label)]
+        for preset in dateOptions() { presets.push(preset.dropKey("disabled")) }
+        fields.push(field("dateRange","Date range",current,presets,"",false))
+    }
+    value := !config.get("upIsGood").exists() ? "" : config.flag("upIsGood") ? "good" : "bad"
+    automatic := risingIsGood(source) ? "Automatic (good news)" : "Automatic (bad news)"
+    directions := [option("",automatic),option("good","Good news"),option("bad","Bad news")]
+    fields.push(field("upIsGood","A rise is",value,directions,"",false))
+    return fields
+}
+
+export func kpiEditor(raw: string, refs: string, event: string) string {
+    data := readJson(refs)
+    initial := applyChange(readJson(raw),readJson(event))
+    if initial.text("error") != "" { return initial.encode() }
+    var source = initial.get("source")
+    kind := source.text("kind")
+    measure := source.text("measure")
+    var fields = [field("source","Source",kind,options(sourceLabels()),"",false)]
+    var hint = ""
+    var warning = ""
+    var complete = true
+    if kind == "cost_report" {
+        reports := namedList(data,"reports")
+        if source.text("reportId") == "" && reports.length > 0 { source = source.set("reportId",reports[0].text("id")) }
+        id := source.text("reportId")
+        report := indexBy(reports,"id").get(id).get("config")
+        complete = id != ""
+        fields.push(field("reportId","Report",id,names(reports,"No saved reports yet"),"",reports.length == 0))
+        fields.push(field("measure","Measure",measure,options(measures(kind)),"",false))
+        totals := options(Json { sum: "Total", daily_average: "Daily average" })
+        fields.push(field("aggregation","Aggregation",source.text("aggregation"),totals,"",!aggregate(source)))
+        if measure == "usage" && (report.text("measure") != "usage" || report.text("usageUnit") == "") {
+            units := map(data.rows("units"),(item: Json) => option(item.text("unit"),item.text("unit")))
+            fields.push(field("usageUnit","Usage unit",source.text("usageUnit"),concat([option("","Pick a unit")],units),"",false))
+        }
+        if (measure == "unit_cost" || measure == "business_metric") && report.present() && report.text("unitCostMetricId") == "" && report.text("unitCostMode") != "usage_unit_cost" {
+            warning = "This report has no business metric attached. Attach one in the report's unit cost settings to use this measure."
+        }
+        if measure == "count" && report.text("groupBy") == "none" { warning = "A distinct count counts the values of the report's group-by, and this report is not grouped." }
+    } else if kind == "budget" {
+        budgets := namedList(data,"budgets")
+        if source.text("budgetId") == "" && budgets.length > 0 { source = source.set("budgetId",budgets[0].text("id")) }
+        complete = source.text("budgetId") != ""
+        fields.push(field("budgetId","Budget",source.text("budgetId"),names(budgets,"No budgets yet"),"",budgets.length == 0))
+        help := "A budget KPI follows the budget's own period and compares with the same point of the previous one."
+        fields.push(field("measure","Show",measure,options(measures(kind)),help,false))
+    } else if kind == "commitments" {
+        fields.push(field("measure","Show",measure,options(measures(kind)),"",false))
+        if !usesDates(source) { hint = "Coverage and utilization are measured over the commitments service's trailing 30 days." }
+    } else {
+        events := concat([option("","Every kind")],options(actionLabels()))
+        fields.push(field("eventKind","Kind of saving",source.text("eventKind"),events,"",false))
+    }
+    config := initial.set("source",source)
+    last := controls(config,source)
+    problem := sourceError(config)
+    separate := hint != "" || warning != "" || fields.length%2 != 0
+    rows := grid(separate ? fields : concat(fields,last))
+    cells := map(rows,(row: Json) => row.set("wide",row.rows("cells").length == 1))
+    return Json { config, grid: cells, last: separate ? grid(last) : [], hint, warning, problem, complete: complete && !problem.present() }.encode()
+}

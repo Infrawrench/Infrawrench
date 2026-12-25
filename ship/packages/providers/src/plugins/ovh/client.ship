@@ -1,0 +1,1952 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, contains, toLower, toUpper
+} from "std/str"
+import { floor, round, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted, slice } from "std/collections"
+import {
+    externalIdOf,
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { ovhSignature } from "./sha1"
+import { makeOvhError, isAccessRefusal, perRegion, readOvhList, reportTypeUnread } from "./lists"
+import { fetchOvhCostData } from "./cost_data"
+import {
+    ovhCiPreflight,
+    ovhCiStart,
+    ovhCiStatus,
+    ovhCiTeardown,
+    ovhCiListTagged
+} from "./ci_executor"
+import {
+    listOctaviaLoadBalancers,
+    updateOctaviaLoadBalancer,
+    deleteOctaviaLoadBalancer,
+    octaviaStats,
+    listVolumeSnapshots,
+    deleteVolumeSnapshot,
+    listRegistries,
+    registryCreateConfig,
+    createRegistry,
+    deleteRegistry,
+    isInstanceAction,
+    invokeInstanceAction,
+    updateInstance,
+    updateVolume,
+    snapshotVolume,
+    kubeVersions,
+    isKubeAction,
+    invokeKubeAction,
+    updateKube,
+    databaseCreateConfig,
+    updateDatabase
+} from "./extras"
+
+const DB_METRIC_LIMIT = 8
+
+func endpointUrl(endpoint: string) string {
+    e := toLower(endpoint)
+    if e == "ca" { return "https://ca.api.ovh.com/1.0" }
+    if e == "us" { return "https://api.us.ovhcloud.com/1.0" }
+    return "https://eu.api.ovh.com/1.0"
+}
+
+func regionInfo(name: string) Json {
+    if name == "GRA1" || name == "GRA3" || name == "GRA5" || name == "GRA7" || name == "GRA9" || name == "GRA11" {
+        return Json { location: "Gravelines, France", flag: "🇫🇷" }
+    }
+    if name == "SBG5" { return Json { location: "Strasbourg, France", flag: "🇫🇷" } }
+    if name == "BHS5" { return Json { location: "Beauharnois, Canada", flag: "🇨🇦" } }
+    if name == "WAW1" { return Json { location: "Warsaw, Poland", flag: "🇵🇱" } }
+    if name == "DE1" { return Json { location: "Frankfurt, Germany", flag: "🇩🇪" } }
+    if name == "UK1" { return Json { location: "London, United Kingdom", flag: "🇬🇧" } }
+    if name == "SGP1" { return Json { location: "Singapore", flag: "🇸🇬" } }
+    if name == "SYD1" { return Json { location: "Sydney, Australia", flag: "🇦🇺" } }
+    if name == "EU-WEST-PAR" { return Json { location: "Paris, France (3 AZ)", flag: "🇫🇷" } }
+    if name == "EU-SOUTH-MIL" { return Json { location: "Milan, Italy (3 AZ)", flag: "🇮🇹" } }
+    if name == "EU-WEST-LZ-LUX-A" { return Json { location: "Luxembourg (Local Zone)", flag: "🇱🇺" } }
+    if name == "EU-SOUTH-LZ-MAD-A" { return Json { location: "Madrid, Spain (Local Zone)", flag: "🇪🇸" } }
+    return jsonValue(null)
+}
+
+func ovhSshUsername(imageName: string) string {
+    lower := toLower(imageName)
+    if contains(lower, "ubuntu") { return "ubuntu" }
+    if contains(lower, "debian") { return "debian" }
+    if contains(lower, "centos") { return "centos" }
+    if contains(lower, "fedora") { return "fedora" }
+    return "root"
+}
+
+export func normalizeKafkaUri(uri: string) string {
+    if uri == "" { return uri }
+    normalized := startsWith(uri, "kafkas://") ? "kafka://" + substring(uri, 9, len(uri)) : uri
+    qIdx := indexOf(normalized, "?")
+    base := qIdx < 0 ? normalized : substring(normalized, 0, qIdx)
+    rawQuery := qIdx < 0 ? "" : substring(normalized, qIdx + 1, len(normalized))
+    var parts: string[] = []
+    var hasSasl = false
+    var hasSsl = false
+    if rawQuery != "" {
+        for pair in split(rawQuery, "&") {
+            if pair == "" { continue }
+            eq := indexOf(pair, "=")
+            k := eq < 0 ? pair : substring(pair, 0, eq)
+            if k == "sasl" { hasSasl = true }
+            if k == "ssl" { hasSsl = true }
+            parts.push(pair)
+        }
+    }
+    if !hasSasl { parts.push("sasl=scram-sha-512") }
+    if !hasSsl { parts.push("ssl=true") }
+    return base + "?" + join(parts, "&")
+}
+
+func ovhMetricUnit(units: string) string {
+    if units == "PERCENT" { return "%" }
+    if units == "BYTES" { return "bytes" }
+    if units == "BYTES_PER_SECOND" { return "bytes/s" }
+    if units == "MEGABYTES" { return "MB" }
+    if units == "MEGABYTES_PER_SECOND" { return "MB/s" }
+    if units == "GIGABYTES" { return "GB" }
+    if units == "GIGABYTES_PER_HOUR" { return "GB/h" }
+    if units == "MILLISECONDS" { return "ms" }
+    if units == "SECONDS" { return "s" }
+    if units == "SCALAR_PER_SECOND" { return "/s" }
+    return ""
+}
+
+func stringifyAddress(addr: Json) string {
+    if addr.kind() != "object" { return "" }
+    if addr.text("ip") != "" { return addr.text("ip") }
+    if addr.text("address") != "" { return addr.text("address") }
+    if addr.text("ipv4") != "" { return addr.text("ipv4") }
+    return addr.text("value")
+}
+
+func stringifyAssociatedEntity(entity: Json) string {
+    if entity.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in ["type", "id", "name"] {
+        v := entity.text(key)
+        if v != "" { parts.push(v) }
+    }
+    return join(parts, ":")
+}
+
+func capitalizeFirst(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+func sanitizePoolName(raw: string) string {
+    lower := toLower(raw)
+    var out = ""
+    n := len(lower)
+    var i = 0
+    for i < n && len(out) < 40 {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789-", ch) {
+            out = out + ch
+        } else {
+            out = out + "-"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func statusColor(statusStr: string) string {
+    if statusStr == "ACTIVE" || statusStr == "READY" { return "healthy" }
+    if statusStr == "BUILD" || statusStr == "INSTALLING" || statusStr == "CREATING" { return "provisioning" }
+    if statusStr == "ERROR" || statusStr == "DELETED" { return "error" }
+    if statusStr == "SUSPENDED" || statusStr == "SHUTOFF" || statusStr == "STOPPED" { return "degraded" }
+    return "info"
+}
+
+func makeActionNode(label: string, actionId: string, successMessage: string, confirmMessage: string, danger: bool) Json {
+    var act = Json { "type": "plugin-action", actionId, successMessage }
+    if confirmMessage != "" { act = act.set("confirmMessage", jsonValue(confirmMessage)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func typeActions(resource: Json, statusStr: string) Json[] {
+    rtId := resource.text("resourceTypeId")
+    var out: Json[] = []
+    if rtId == "instance" {
+        if statusStr == "ACTIVE" {
+            out.push(makeActionNode(
+                "Stop", "stop", "Stop requested.",
+                "Stop this instance? OVHcloud keeps billing a stopped instance at its full rate; shelve it to stop the compute charge.",
+                true
+            ))
+            out.push(makeActionNode("Reboot", "reboot", "Reboot requested.", "Soft-reboot this instance?", false))
+            out.push(makeActionNode(
+                "Hard reboot", "reboot_hard", "Hard reboot requested.",
+                "Hard-reboot this instance? This is a power cycle; unsaved data in memory is lost.",
+                true
+            ))
+            out.push(makeActionNode(
+                "Shelve", "shelve", "Shelve requested.",
+                "Shelve this instance? Its disk is kept as a snapshot and compute billing stops; unshelving takes a few minutes.",
+                false
+            ))
+        } else if statusStr == "SHUTOFF" || statusStr == "STOPPED" {
+            out.push(makeActionNode("Start", "start", "Start requested.", "", false))
+        } else if statusStr == "SHELVED" || statusStr == "SHELVED_OFFLOADED" {
+            out.push(makeActionNode("Unshelve", "unshelve", "Unshelve requested.", "", false))
+        }
+        out.push(makeActionNode(
+            "Take snapshot", "snapshot", "Snapshot requested.",
+            "Snapshot this instance's boot disk? Snapshots are billed per GB until deleted.",
+            false
+        ))
+    }
+    if rtId == "volume" {
+        out.push(makeActionNode(
+            "Take snapshot", "snapshot", "Snapshot requested. It appears under Volume Snapshots when ready.",
+            "Snapshot this volume? Snapshots are billed per GB until deleted.",
+            false
+        ))
+    }
+    if rtId == "managed-kube" {
+        out.push(makeActionNode(
+            "Update to latest patch", "update_patch", "Patch update requested.",
+            "Roll the control plane and nodes to the latest patch release of this minor version? Nodes are replaced one by one.",
+            false
+        ))
+        if resource.get("fields").text("nextUpgradeVersions") != "" {
+            out.push(makeActionNode(
+                "Upgrade minor version", "update_minor", "Minor upgrade requested.",
+                "Upgrade the cluster to the next Kubernetes minor version? This cannot be undone.",
+                true
+            ))
+        }
+        out.push(makeActionNode(
+            "Reset kubeconfig", "reset_kubeconfig", "Kubeconfig reset. Fetch it again to reconnect.",
+            "Reset the cluster's admin kubeconfig? Every existing kubeconfig stops working.",
+            true
+        ))
+    }
+    return out
+}
+
+func databaseEnginePath(engine: string) Json {
+    safe := toLower(trim(engine))
+    if safe == "" {
+        return Json { ok: false, path: "", error: "OVH plugin: managed database engine is required" }
+    }
+    return Json { ok: true, path: "/database/" + encodeUrlComponent(safe) }
+}
+
+func serviceDisplayName(svc: Json, fallbackEngine: string) string {
+    desc := svc.text("description")
+    if desc != "" { return desc }
+    eng := svc.text("engine") != "" ? svc.text("engine") : (fallbackEngine != "" ? fallbackEngine : "database")
+    id := svc.text("id")
+    shortId := len(id) > 8 ? substring(id, 0, 8) : id
+    return eng + " (" + shortId + ")"
+}
+
+func toRegionOptions(names: string[]) Json[] {
+    var out: Json[] = []
+    for name in names {
+        var opt = Json { id: name, label: name }
+        info := regionInfo(name)
+        if info.kind() == "object" {
+            opt = opt.set("location", jsonValue(info.text("location"))).set("flag", jsonValue(info.text("flag")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func mapObjectStorageBucket(bucket: Json, region: string, accountId: string) Json {
+    bRegion := bucket.text("region") != "" ? bucket.text("region") : region
+    name := bucket.text("name")
+    created := bucket.text("createdAt") != "" ? bucket.text("createdAt") : isoFromMillis(now())
+    return Json {
+        id: accountId + ":object-storage-bucket:" + bRegion + "/" + name,
+        pluginId: "ovh",
+        resourceTypeId: "object-storage-bucket",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            region: bRegion,
+            objectsCount: bucket.num("objectsCount"),
+            objectsSizeBytes: bucket.num("objectsSize"),
+            virtualHost: bucket.text("virtualHost")
+        },
+        resolvedOutputs: Json {
+            endpoint: "https://s3." + toLower(bRegion) + ".io.cloud.ovh.net"
+        },
+        secretStates: [],
+        externalId: bRegion + "/" + name,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func mapLoadBalancer(lb: Json, accountId: string) Json {
+    id := lb.text("id")
+    name := lb.text("name")
+    created := lb.text("createdAt") != "" ? lb.text("createdAt") : isoFromMillis(now())
+    address := stringifyAddress(lb.get("address"))
+    region := lb.text("region") != "" ? lb.text("region") : lb.text("openstackRegion")
+    return Json {
+        id: accountId + ":load-balancer:" + id,
+        pluginId: "ovh",
+        resourceTypeId: "load-balancer",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            region,
+            size: lb.text("size"),
+            status: lb.text("status"),
+            address,
+            description: lb.text("description")
+        },
+        resolvedOutputs: Json { address },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: lb.text("updatedAt") != "" ? lb.text("updatedAt") : created
+    }
+}
+
+func mapPrivateNetwork(network: Json, accountId: string) Json {
+    id := network.text("id")
+    name := network.text("name")
+    var regions: string[] = []
+    var openstackIds: string[] = []
+    for r in network.rows("regions") {
+        if r.text("name") != "" { regions.push(r.text("name")) }
+        if r.text("openstackId") != "" { openstackIds.push(r.text("openstackId")) }
+    }
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: accountId + ":private-network:" + id,
+        pluginId: "ovh",
+        resourceTypeId: "private-network",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            regions: join(regions, ","),
+            openstackIds: join(openstackIds, ", "),
+            vlanId: network.num("vlanId"),
+            status: network.text("status"),
+            "type": network.text("type")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: id,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapFloatingIp(ipObj: Json, region: string, accountId: string) Json {
+    ipRegion := ipObj.text("region") != "" ? ipObj.text("region") : region
+    id := ipObj.text("id")
+    ipStr := ipObj.text("ip")
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: accountId + ":floating-ip:" + ipRegion + "/" + id,
+        pluginId: "ovh",
+        resourceTypeId: "floating-ip",
+        accountId,
+        displayName: ipStr,
+        fields: Json {
+            ip: ipStr,
+            region: ipRegion,
+            status: ipObj.text("status"),
+            networkId: ipObj.text("networkId"),
+            associatedEntity: stringifyAssociatedEntity(ipObj.get("associatedEntity"))
+        },
+        resolvedOutputs: Json { ip: ipStr },
+        secretStates: [],
+        externalId: ipRegion + "/" + id,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapGateway(gw: Json, region: string, accountId: string) Json {
+    gwRegion := gw.text("region") != "" ? gw.text("region") : region
+    id := gw.text("id")
+    name := gw.text("name")
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: accountId + ":gateway:" + gwRegion + "/" + id,
+        pluginId: "ovh",
+        resourceTypeId: "gateway",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            region: gwRegion,
+            model: gw.text("model"),
+            status: gw.text("status"),
+            "type": gw.text("type"),
+            interfaces: gw.rows("interfaces").length
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: gwRegion + "/" + id,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapInstance(inst: Json, accountId: string, fallbackFlavor: string, fallbackImage: string) Json {
+    var publicIp = ""
+    var publicIpv6 = ""
+    var privateIp = ""
+    var networkIds: string[] = []
+    for ip in inst.rows("ipAddresses") {
+        t := ip.text("type")
+        v := ip.num("version")
+        if t == "public" && v == 4 && publicIp == "" { publicIp = ip.text("ip") }
+        if t == "public" && v == 6 && publicIpv6 == "" { publicIpv6 = ip.text("ip") }
+        if t == "private" && v == 4 && privateIp == "" { privateIp = ip.text("ip") }
+        nid := ip.text("networkId")
+        if nid != "" && !includes(networkIds, nid) { networkIds.push(nid) }
+    }
+    flavorObj := inst.get("flavor")
+    imageObj := inst.get("image")
+    flavorName := flavorObj.kind() == "object" && flavorObj.text("name") != "" ? flavorObj.text("name") : fallbackFlavor
+    imageName := imageObj.kind() == "object" && imageObj.text("name") != "" ? imageObj.text("name") : fallbackImage
+    id := inst.text("id")
+    name := inst.text("name")
+    created := inst.text("created") != "" ? inst.text("created") : isoFromMillis(now())
+    trafficVal := inst.get("currentMonthOutgoingTraffic")
+    trafficGb := trafficVal.kind() == "number" ? round((trafficVal.asNum() / 1000000000) * 100) / 100 : 0
+
+    var fields = Json {
+        name,
+        region: inst.text("region"),
+        flavorName,
+        imageName,
+        status: inst.text("status"),
+        sshUsername: ovhSshUsername(imageObj.kind() == "object" ? imageObj.text("name") : ""),
+        networkIds: join(networkIds, ", "),
+        monthlyBilling: inst.get("monthlyBilling").present() && inst.get("monthlyBilling").kind() != "null",
+        outgoingTrafficGb: trafficGb
+    }
+    var outputs = Json { ipv4: publicIp, ipv4Private: privateIp }
+    if publicIpv6 != "" || fallbackFlavor == "" {
+        outputs = outputs.set("ipv6", jsonValue(publicIpv6))
+    }
+    return Json {
+        id: accountId + ":instance:" + id,
+        pluginId: "ovh",
+        resourceTypeId: "instance",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func mapVolume(v: Json, accountId: string, fallbackName: string, defaultStatus: string) Json {
+    id := v.text("id")
+    name := v.text("name") != "" ? v.text("name") : fallbackName
+    created := v.text("creationDate") != "" ? v.text("creationDate") : isoFromMillis(now())
+    var attached: string[] = []
+    for a in v.rows("attachedTo") { attached.push(a.asText()) }
+    return Json {
+        id: accountId + ":volume:" + id,
+        pluginId: "ovh",
+        resourceTypeId: "volume",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            description: v.text("description"),
+            availabilityZone: v.text("availabilityZone"),
+            region: v.text("region"),
+            sizeGb: v.num("size"),
+            "type": v.text("type"),
+            status: v.text("status") != "" ? v.text("status") : defaultStatus,
+            bootable: v.get("bootable").kind() == "boolean" && v.flag("bootable"),
+            attachedTo: join(attached, ",")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func mapDatabaseService(svc: Json, accountId: string) Json {
+    id := svc.text("id")
+    nodes := svc.rows("nodes")
+    firstRegion := nodes.length > 0 ? nodes[0].text("region") : ""
+    nodeNum := svc.get("nodeNumber").kind() == "number" ? svc.num("nodeNumber") : (nodes.length > 0 ? nodes.length : 1)
+    storage := svc.get("storage")
+    storageSize := storage.kind() == "object" ? storage.get("size") : jsonValue(null)
+    var storageGb = 0
+    if storageSize.kind() == "object" && storageSize.get("value").kind() == "number" {
+        rawVal := storageSize.num("value")
+        unit := storageSize.text("unit") != "" ? toUpper(storageSize.text("unit")) : "GB"
+        storageGb = unit == "MB" ? round(rawVal / 1024) : rawVal
+    }
+    backups := svc.get("backups")
+    backupTime := backups.kind() == "object" && backups.text("time") != "" ? backups.text("time") : svc.text("backupTime")
+    retention := backups.kind() == "object" ? backups.num("retentionDays") : 0
+    created := svc.text("createdAt") != "" ? svc.text("createdAt") : isoFromMillis(now())
+    return Json {
+        id: accountId + ":managed-db:" + id,
+        pluginId: "ovh",
+        resourceTypeId: "managed-db",
+        accountId,
+        displayName: serviceDisplayName(svc, ""),
+        fields: Json {
+            description: svc.text("description"),
+            engine: svc.text("engine"),
+            version: svc.text("version"),
+            plan: svc.text("plan"),
+            region: firstRegion,
+            flavor: svc.text("flavor"),
+            nodeCount: nodeNum,
+            status: svc.text("status"),
+            storageSizeGb: storageGb,
+            deletionProtection: svc.get("deletionProtection").kind() == "boolean" && svc.flag("deletionProtection"),
+            backupTime,
+            backupRetentionDays: retention,
+            maintenanceTime: svc.text("maintenanceTime")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: svc.text("updatedAt") != "" ? svc.text("updatedAt") : created
+    }
+}
+
+export func createOvhClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    ak := credentials.text("applicationKey")
+    appSecret := credentials.text("applicationSecret")
+    ck := credentials.text("consumerKey")
+    projectId := credentials.text("projectId")
+    if ak == "" || appSecret == "" || ck == "" || projectId == "" {
+        return null
+    }
+
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    baseUrl := endpointUrl(credentials.text("endpoint") != "" ? credentials.text("endpoint") : "eu")
+    var hasTimeDelta = false
+    var timeDelta = 0
+
+    rawHttp := (url: string, method: string, headers: Json, body: string) => {
+        if http.request != null {
+            var req = Json { url, method, headers }
+            if body != "" { req = req.set("body", jsonValue(body)) }
+            if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+            res := http.request(req)
+            if !res.present() { return Json { ok: false, status: 0, rawBody: "" } }
+            return Json { ok: true, status: res.num("status"), rawBody: res.text("body") }
+        }
+        var reqIn = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if body != "" { reqIn = reqIn.set("bodyBase64", jsonValue(utf8(body).base64())) }
+        res := fetchOnce(reqIn)
+        if !res.present() { return Json { ok: false, status: 0, rawBody: "" } }
+        bytes := fromBase64(res.text("bodyBase64"))
+        return Json { ok: true, status: res.num("status"), rawBody: bytes.present() ? bytes.text() : "" }
+    }
+
+    getTimestamp := () => {
+        if !hasTimeDelta {
+            tRes := rawHttp(baseUrl + "/auth/time", "GET", Json {}, "")
+            if tRes.flag("ok") && tRes.num("status") >= 200 && tRes.num("status") < 300 {
+                parsed := readJson(tRes.text("rawBody"))
+                if parsed.kind() == "number" && finite(parsed.asNum()) {
+                    timeDelta = parsed.asNum() - floor(now() / 1000)
+                }
+            }
+            hasTimeDelta = true
+        }
+        return floor(now() / 1000) + timeDelta
+    }
+
+    ovhFetch := (path: string, method: string, body: string) => {
+        m := method != "" ? toUpper(method) : "GET"
+        url := baseUrl + path
+        timestamp := getTimestamp()
+        sig := ovhSignature(appSecret, ck, m, url, body, timestamp)
+        headers := Json {
+            "Content-Type": "application/json",
+            "X-Ovh-Application": ak,
+            "X-Ovh-Timestamp": "" + timestamp,
+            "X-Ovh-Consumer": ck,
+            "X-Ovh-Signature": sig
+        }
+        res := rawHttp(url, m, headers, body)
+        if !res.flag("ok") {
+            return makeOvhError(path, 0, "network error")
+        }
+        status := res.num("status")
+        rawBody := res.text("rawBody")
+        if status < 200 || status >= 300 {
+            return makeOvhError(path, status, rawBody)
+        }
+        if status == 204 || rawBody == "" {
+            return Json { ok: true, status, body: null }
+        }
+        return Json { ok: true, status, body: readJson(rawBody) }
+    }
+
+    cloudPath := (suffix: string) => {
+        return "/cloud/project/" + projectId + suffix
+    }
+
+    listUpRegions := () => {
+        res := ovhFetch(cloudPath("/region"), "GET", "")
+        if !res.flag("ok") { return res }
+        rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+        var out: Json[] = []
+        for r in rows {
+            if r.kind() == "string" {
+                out.push(r)
+            } else if r.kind() == "object" && r.text("status") == "UP" {
+                out.push(jsonValue(r.text("name")))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listUpRegionStrings := () => {
+        res := listUpRegions()
+        if !res.flag("ok") { return res }
+        var names: string[] = []
+        for item in res.rows("items") { names.push(item.asText()) }
+        return Json { ok: true, names }
+    }
+
+    readType := (typeId: string, accountId: string) => {
+        if typeId == "instance" {
+            res := ovhFetch(cloudPath("/instance"), "GET", "")
+            if !res.flag("ok") { return res }
+            rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+            var out: Json[] = []
+            for inst in rows { out.push(mapInstance(inst, accountId, "", "")) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "managed-kube" {
+            idsRes := ovhFetch(cloudPath("/kube"), "GET", "")
+            if !idsRes.flag("ok") { return idsRes }
+            ids := idsRes.get("body").kind() == "array" ? idsRes.get("body").list() : []
+            var out: Json[] = []
+            for idVal in ids {
+                cid := idVal.asText()
+                cRes := ovhFetch(cloudPath("/kube/" + cid), "GET", "")
+                if !cRes.flag("ok") { return cRes }
+                c := cRes.get("body")
+                pRes := ovhFetch(cloudPath("/kube/" + cid + "/nodepool"), "GET", "")
+                if !pRes.flag("ok") && pRes.flag("incompleteList") { return pRes }
+                hasPools := pRes.flag("ok") && pRes.get("body").kind() == "array"
+                pools := hasPools ? pRes.get("body").list() : []
+
+                eRes := ovhFetch(cloudPath("/kube/" + cid + "/metrics/etcdUsage"), "GET", "")
+                hasEtcd := eRes.flag("ok") && eRes.get("body").kind() == "object"
+                etcd := hasEtcd ? eRes.get("body") : jsonValue(null)
+
+                var nextUpgrades: string[] = []
+                for v in c.rows("nextUpgradeVersions") { nextUpgrades.push(v.asText()) }
+                var fields = Json {
+                    name: c.text("name"),
+                    region: c.text("region"),
+                    version: c.text("version"),
+                    status: c.text("status"),
+                    nodesUrl: c.text("nodesUrl"),
+                    updatePolicy: c.text("updatePolicy"),
+                    isUpToDate: c.get("isUpToDate").kind() == "boolean" && c.flag("isUpToDate"),
+                    nextUpgradeVersions: join(nextUpgrades, ", "),
+                    plan: c.text("plan"),
+                    privateNetworkId: c.text("privateNetworkId"),
+                    nodesSubnetId: c.text("nodesSubnetId"),
+                    loadBalancersSubnetId: c.text("loadBalancersSubnetId")
+                }
+                if hasPools {
+                    firstFlavor := pools.length > 0 ?
+                        (pools[0].text("flavor") != "" ? pools[0].text("flavor") : pools[0].text("flavorName")) :
+                        ""
+                    var totalNodes = 0
+                    for pl in pools {
+                        n := pl.get("desiredNodes").kind() == "number" ? pl.num("desiredNodes") : pl.num("currentNodes")
+                        totalNodes = totalNodes + n
+                    }
+                    fields = fields.set("flavor", jsonValue(firstFlavor))
+                    fields = fields.set("nodeCount", jsonValue(totalNodes))
+                    fields = fields.set("nodePoolCount", jsonValue(pools.length))
+                }
+                if hasEtcd {
+                    if etcd.get("usage").kind() == "number" {
+                        fields = fields.set("etcdUsedBytes", jsonValue(etcd.num("usage")))
+                    }
+                    if etcd.num("quota") > 0 {
+                        fields = fields.set("etcdQuotaBytes", jsonValue(etcd.num("quota")))
+                    }
+                    pct := etcd.num("quota") > 0 ? round((etcd.num("usage") / etcd.num("quota")) * 1000) / 10 : 0
+                    fields = fields.set("etcdUsagePercent", jsonValue(pct))
+                }
+                created := c.text("createdAt") != "" ? c.text("createdAt") : isoFromMillis(now())
+                out.push(Json {
+                    id: accountId + ":managed-kube:" + c.text("id"),
+                    pluginId: "ovh",
+                    resourceTypeId: "managed-kube",
+                    accountId,
+                    displayName: c.text("name") != "" ? c.text("name") : c.text("id"),
+                    fields,
+                    resolvedOutputs: Json { clusterUrl: c.text("url") },
+                    secretStates: [],
+                    externalId: c.text("id"),
+                    createdAt: created,
+                    updatedAt: c.text("updatedAt") != "" ? c.text("updatedAt") : created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "managed-db" {
+            idsRes := ovhFetch(cloudPath("/database/service"), "GET", "")
+            if !idsRes.flag("ok") { return idsRes }
+            ids := idsRes.get("body").kind() == "array" ? idsRes.get("body").list() : []
+            var out: Json[] = []
+            for idVal in ids {
+                sRes := ovhFetch(cloudPath("/database/service/" + idVal.asText()), "GET", "")
+                if !sRes.flag("ok") { return sRes }
+                out.push(mapDatabaseService(sRes.get("body"), accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "volume" {
+            res := ovhFetch(cloudPath("/volume"), "GET", "")
+            if !res.flag("ok") { return res }
+            rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+            var out: Json[] = []
+            for v in rows { out.push(mapVolume(v, accountId, "", "")) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "object-storage-bucket" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return rRes }
+            var regions: string[] = []
+            for r in rRes.rows("names") { regions.push(r.asText()) }
+            return perRegion(regions, "object-storage-bucket", accountId, (region: string) => {
+                p := cloudPath("/region/" + encodeUrlComponent(region) + "/storage")
+                bRes := readOvhList(ovhFetch(p, "GET", ""), p)
+                if !bRes.flag("ok") { return bRes }
+                var out: Json[] = []
+                for b in bRes.rows("items") { out.push(mapObjectStorageBucket(b, region, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "load-balancer" {
+            idsRes := ovhFetch(cloudPath("/loadbalancer"), "GET", "")
+            if !idsRes.flag("ok") { return idsRes }
+            ids := idsRes.get("body").kind() == "array" ? idsRes.get("body").list() : []
+            var out: Json[] = []
+            for idVal in ids {
+                lbRes := ovhFetch(cloudPath("/loadbalancer/" + encodeUrlComponent(idVal.asText())), "GET", "")
+                if !lbRes.flag("ok") { return lbRes }
+                out.push(mapLoadBalancer(lbRes.get("body"), accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "private-network" {
+            res := ovhFetch(cloudPath("/network/private"), "GET", "")
+            if !res.flag("ok") { return res }
+            rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+            var out: Json[] = []
+            for net in rows { out.push(mapPrivateNetwork(net, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "floating-ip" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return rRes }
+            var regions: string[] = []
+            for r in rRes.rows("names") { regions.push(r.asText()) }
+            return perRegion(regions, "floating-ip", accountId, (region: string) => {
+                p := cloudPath("/region/" + encodeUrlComponent(region) + "/floatingip")
+                fRes := readOvhList(ovhFetch(p, "GET", ""), p)
+                if !fRes.flag("ok") { return fRes }
+                var out: Json[] = []
+                for ip in fRes.rows("items") { out.push(mapFloatingIp(ip, region, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "gateway" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return rRes }
+            var regions: string[] = []
+            for r in rRes.rows("names") { regions.push(r.asText()) }
+            return perRegion(regions, "gateway", accountId, (region: string) => {
+                p := cloudPath("/region/" + encodeUrlComponent(region) + "/gateway?withSubnets=true")
+                gRes := readOvhList(ovhFetch(p, "GET", ""), p)
+                if !gRes.flag("ok") { return gRes }
+                var out: Json[] = []
+                for gw in gRes.rows("items") { out.push(mapGateway(gw, region, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "octavia-load-balancer" {
+            return listOctaviaLoadBalancers(ovhFetch, cloudPath, listUpRegions, accountId)
+        }
+        if typeId == "volume-snapshot" {
+            return listVolumeSnapshots(ovhFetch, cloudPath, accountId)
+        }
+        if typeId == "container-registry" {
+            return listRegistries(ovhFetch, cloudPath, accountId)
+        }
+        return Json { ok: false, error: "OVH plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    findResource := (typeId: string, resourceId: string, accountId: string) => {
+        res := readType(typeId, accountId)
+        if !res.flag("ok") { return res }
+        for r in res.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, resource: r } }
+        }
+        return Json { ok: false, error: "OVH plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := readType(typeId, accountId)
+        if !res.flag("ok") {
+            if isAccessRefusal(res) {
+                tracked := reportTypeUnread(res)
+                if tracked.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            }
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := findResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "nodeHourlyRates" { return ClientReply.Ok(jsonValue("")) }
+
+        extId := externalIdOf(resourceId)
+        if typeId == "managed-kube" && outputKey == "kubeconfig" {
+            if extId == "" { return ClientReply.Err("Cannot parse cluster ID", 0) }
+            res := ovhFetch(cloudPath("/kube/" + extId + "/kubeconfig"), "POST", "{}")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.get("body").text("content")))
+        }
+
+        if typeId == "managed-db" {
+            if extId == "" { return ClientReply.Err("Cannot parse database service ID", 0) }
+            sRes := ovhFetch(cloudPath("/database/service/" + extId), "GET", "")
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            svc := sRes.get("body")
+            eps := svc.rows("endpoints")
+            ep := eps.length > 0 ? eps[0] : Json {}
+            engine := svc.text("engine")
+            if outputKey == "connectionString" {
+                uri := ep.text("uri")
+                return ClientReply.Ok(jsonValue(engine == "kafka" ? normalizeKafkaUri(uri) : uri))
+            }
+            if outputKey == "host" { return ClientReply.Ok(jsonValue(ep.text("domain"))) }
+            if outputKey == "port" {
+                pVal := ep.get("port")
+                return ClientReply.Ok(jsonValue(pVal.present() && pVal.kind() != "null" ? pVal.asText() : ""))
+            }
+            if outputKey == "username" {
+                uRes := ovhFetch(cloudPath("/database/service/" + extId + "/user"), "GET", "")
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                users := uRes.get("body").kind() == "array" ? uRes.get("body").list() : []
+                return ClientReply.Ok(jsonValue(users.length > 0 ? users[0].text("username") : ""))
+            }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue("")) }
+            if outputKey == "database" { return ClientReply.Ok(jsonValue(svc.text("description"))) }
+        }
+
+        if typeId == "instance" {
+            gRes := findResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(jsonValue(gRes.get("resource").get("resolvedOutputs").text(outputKey)))
+        }
+
+        if typeId == "object-storage-bucket" && outputKey == "endpoint" {
+            gRes := findResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            reg := gRes.get("resource").get("fields").text("region")
+            return ClientReply.Ok(jsonValue(reg != "" ? "https://s3." + toLower(reg) + ".io.cloud.ovh.net" : ""))
+        }
+
+        if typeId == "load-balancer" && outputKey == "address" {
+            gRes := findResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(jsonValue(gRes.get("resource").get("resolvedOutputs").text(outputKey)))
+        }
+
+        if (typeId == "octavia-load-balancer" || typeId == "container-registry") &&
+            includes(["vipAddress", "floatingIp", "url"], outputKey) {
+            gRes := findResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(jsonValue(gRes.get("resource").get("resolvedOutputs").text(outputKey)))
+        }
+
+        if typeId == "floating-ip" && outputKey == "ip" {
+            gRes := findResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(jsonValue(gRes.get("resource").get("resolvedOutputs").text(outputKey)))
+        }
+
+        return ClientReply.Err("OVH plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "instance" {
+            fRes := ovhFetch(cloudPath("/flavor"), "GET", "")
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            iRes := ovhFetch(cloudPath("/image"), "GET", "")
+            if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+
+            var rNames: string[] = []
+            for r in rRes.rows("names") { rNames.push(r.asText()) }
+            regions := toRegionOptions(rNames)
+
+            flavorsData := fRes.get("body").kind() == "array" ? fRes.get("body").list() : []
+            var catOrder: string[] = []
+            byCat := dict<Json[]>()
+            for fl in flavorsData {
+                if !fl.flag("available") { continue }
+                cat := fl.text("type") != "" ? fl.text("type") : "General Purpose"
+                if !byCat.has(cat) {
+                    catOrder.push(cat)
+                }
+                byCat.append(cat, Json {
+                    id: fl.text("id"),
+                    label: fl.text("name"),
+                    vcpus: fl.num("vcpus"),
+                    memoryMb: fl.num("ram"),
+                    diskGb: fl.num("disk"),
+                    category: cat
+                })
+            }
+            var sizes: Json[] = []
+            for cat in catOrder {
+                for s in byCat.getOr(cat, []) { sizes.push(s) }
+            }
+
+            imagesData := iRes.get("body").kind() == "array" ? iRes.get("body").list() : []
+            var imgCatOrder: string[] = []
+            byImgCat := dict<Json[]>()
+            for img in imagesData {
+                if img.text("status") != "active" { continue }
+                osCat := img.text("type") != "" ? img.text("type") : "linux"
+                groupLabel := capitalizeFirst(osCat)
+                if !byImgCat.has(groupLabel) {
+                    imgCatOrder.push(groupLabel)
+                }
+                byImgCat.append(groupLabel, Json { id: img.text("id"), label: img.text("name"), category: groupLabel })
+            }
+            var images: Json[] = []
+            var defaultImage = ""
+            for cat in imgCatOrder {
+                for im in byImgCat.getOr(cat, []) {
+                    images.push(im)
+                    if defaultImage == "" && contains(toLower(im.text("label")), "ubuntu") {
+                        defaultImage = im.text("id")
+                    }
+                }
+            }
+            if defaultImage == "" && images.length > 0 { defaultImage = images[0].text("id") }
+
+            var regionField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+
+            var sizeField = Json { key: "flavorId", label: "Size", kind: "size-picker", required: true, sizes }
+            if sizes.length > 0 { sizeField = sizeField.set("defaultValue", jsonValue(sizes[0].text("id"))) }
+
+            var imgField = Json { key: "imageId", label: "Image", kind: "image-picker", required: true, images }
+            if defaultImage != "" { imgField = imgField.set("defaultValue", jsonValue(defaultImage)) }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField,
+                    sizeField,
+                    imgField,
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false }
+                ]
+            })
+        }
+
+        if typeId == "managed-kube" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var rNames: string[] = []
+            for r in rRes.rows("names") { rNames.push(r.asText()) }
+            regions := toRegionOptions(rNames)
+
+            fRes := ovhFetch(cloudPath("/flavor"), "GET", "")
+            flavorsData := fRes.flag("ok") && fRes.get("body").kind() == "array" ? fRes.get("body").list() : []
+            seenFlav := dict<bool>()
+            var sizes: Json[] = []
+            var defaultSize = ""
+            for fl in flavorsData {
+                if !fl.flag("available") { continue }
+                fn := fl.text("name")
+                if fn == "" || seenFlav.has(fn) { continue }
+                seenFlav.put(fn, true)
+                sizes.push(Json {
+                    id: fn,
+                    label: fn,
+                    vcpus: fl.num("vcpus"),
+                    memoryMb: fl.num("ram"),
+                    diskGb: fl.num("disk"),
+                    category: fl.text("type") != "" ? fl.text("type") : "General Purpose"
+                })
+                if fn == "b3-8" { defaultSize = fn }
+            }
+            if defaultSize == "" && sizes.length > 0 { defaultSize = sizes[0].text("id") }
+
+            var verOpts: Json[] = []
+            for v in kubeVersions() { verOpts.push(Json { id: v, label: v }) }
+
+            var regionField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+
+            var sizeField = Json { key: "flavor", label: "Node Flavor", kind: "size-picker", required: true, sizes }
+            if defaultSize != "" { sizeField = sizeField.set("defaultValue", jsonValue(defaultSize)) }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField,
+                    Json {
+                        key: "version",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        options: verOpts,
+                        defaultValue: kubeVersions()[0]
+                    },
+                    Json {
+                        key: "updatePolicy",
+                        label: "Update Policy",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "ALWAYS_UPDATE",
+                        options: [
+                            Json { id: "ALWAYS_UPDATE", label: "Always update (security patches applied promptly)" },
+                            Json { id: "MINIMAL_DOWNTIME", label: "Minimal downtime" },
+                            Json { id: "NEVER_UPDATE", label: "Never update automatically" }
+                        ]
+                    },
+                    sizeField,
+                    Json {
+                        key: "nodeCount",
+                        label: "Node Count",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "3",
+                        minValue: 1,
+                        stepValue: 1,
+                        description: "Initial number of nodes in the default node pool."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "container-registry" {
+            res := registryCreateConfig(ovhFetch, cloudPath)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        }
+
+        if typeId == "managed-db" {
+            live := databaseCreateConfig(ovhFetch, cloudPath)
+            if live.flag("ok") { return ClientReply.Ok(live.get("config")) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "description", label: "Name / Description", kind: "text", required: true },
+                    Json {
+                        key: "engine",
+                        label: "Engine",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "postgresql",
+                        options: [
+                            Json { id: "postgresql", label: "PostgreSQL" },
+                            Json { id: "mysql", label: "MySQL" },
+                            Json { id: "mongodb", label: "MongoDB" },
+                            Json { id: "redis", label: "Redis" },
+                            Json { id: "kafka", label: "Kafka" },
+                            Json { id: "opensearch", label: "OpenSearch" }
+                        ]
+                    },
+                    Json {
+                        key: "version",
+                        label: "Version",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "16",
+                        description: "Engine version, e.g. 16 for PostgreSQL 16"
+                    },
+                    Json {
+                        key: "plan",
+                        label: "Plan",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "essential",
+                        options: [
+                            Json { id: "essential", label: "Essential" },
+                            Json { id: "business", label: "Business" },
+                            Json { id: "enterprise", label: "Enterprise" }
+                        ]
+                    },
+                    Json {
+                        key: "flavor",
+                        label: "Flavor",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "db1-7",
+                        description: "Node flavor, e.g. db1-4, db1-7, db1-15. Available flavors depend on engine/plan/region."
+                    },
+                    Json { key: "nodeCount", label: "Node Count", kind: "number", required: true, defaultValue: "1", minValue: 1 },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "GRA",
+                        description: "Database node region, e.g. GRA, SBG, BHS."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "volume" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var rNames: string[] = []
+            for r in rRes.rows("names") { rNames.push(r.asText()) }
+            regions := toRegionOptions(rNames)
+            var regionField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Volume Name", kind: "text", required: true },
+                    regionField,
+                    Json { key: "size", label: "Size", kind: "disk-slider", required: true, minGb: 10, maxGb: 4000, defaultGb: 100, stepGb: 10 },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "classic",
+                        options: [
+                            Json { id: "classic", label: "Classic (HDD)" },
+                            Json { id: "high-speed", label: "High Speed (SSD)" },
+                            Json { id: "high-speed-gen2", label: "High Speed Gen2 (NVMe)" },
+                            Json { id: "classic-luks", label: "Classic · LUKS encrypted" },
+                            Json { id: "high-speed-luks", label: "High Speed · LUKS encrypted" },
+                            Json { id: "high-speed-gen2-luks", label: "High Speed Gen2 · LUKS encrypted" },
+                            Json { id: "classic-multiattach", label: "Classic · Multi-attach" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "object-storage-bucket" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var rNames: string[] = []
+            for r in rRes.rows("names") { rNames.push(r.asText()) }
+            regions := toRegionOptions(rNames)
+            var regionField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Bucket Name", kind: "text", required: true },
+                    regionField
+                ]
+            })
+        }
+
+        if typeId == "load-balancer" {
+            capRes := ovhFetch(cloudPath("/capabilities/loadbalancer/region"), "GET", "")
+            var rNames: string[] = []
+            if capRes.flag("ok") && capRes.get("body").kind() == "array" {
+                for r in capRes.get("body").list() { rNames.push(r.asText()) }
+            } else {
+                rRes := listUpRegionStrings()
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                for r in rRes.rows("names") { rNames.push(r.asText()) }
+            }
+            regionOpts := toRegionOptions(rNames)
+            var regionField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: regionOpts }
+            if regionOpts.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regionOpts[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField,
+                    Json {
+                        key: "size",
+                        label: "Size",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "SMALL",
+                        options: [
+                            Json { id: "SMALL", label: "Small" },
+                            Json { id: "MEDIUM", label: "Medium" },
+                            Json { id: "LARGE", label: "Large" }
+                        ]
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "private-network" {
+            rRes := listUpRegionStrings()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var rNames: string[] = []
+            for r in rRes.rows("names") { rNames.push(r.asText()) }
+            regions := toRegionOptions(rNames)
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: false,
+                        regions,
+                        description: "Optional. Leave empty to let OVH activate the network in all regions."
+                    },
+                    Json {
+                        key: "vlanId",
+                        label: "VLAN ID",
+                        kind: "number",
+                        required: false,
+                        minValue: 0,
+                        maxValue: 4095,
+                        description: "Optional VLAN ID. 0 means no VLAN."
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("No create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId == "instance" {
+            var sshKeyId = ""
+            sshPub := trim(fields.text("sshPublicKey"))
+            if sshPub != "" {
+                pubParts := split(sshPub, " ")
+                comment := pubParts.length >= 3 && pubParts[2] != "" ? pubParts[2] : "infrawrench"
+                kRes := ovhFetch(cloudPath("/sshkey"), "POST", Json { name: comment, publicKey: sshPub }.encode())
+                if kRes.flag("ok") {
+                    sshKeyId = kRes.get("body").text("id")
+                } else {
+                    listKRes := ovhFetch(cloudPath("/sshkey"), "GET", "")
+                    if listKRes.flag("ok") && listKRes.get("body").kind() == "array" {
+                        for k in listKRes.get("body").list() {
+                            if trim(k.text("publicKey")) == sshPub {
+                                sshKeyId = k.text("id")
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            var body = Json {
+                name: fields.text("name"),
+                flavorId: fields.text("flavorId"),
+                imageId: fields.text("imageId"),
+                region: fields.text("region")
+            }
+            if sshKeyId != "" { body = body.set("sshKeyId", jsonValue(sshKeyId)) }
+            res := ovhFetch(cloudPath("/instance"), "POST", body.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapInstance(res.get("body"), accountId, fields.text("flavorId"), fields.text("imageId")))
+        }
+
+        if typeId == "managed-kube" {
+            reqCount := parseNumber(fields.text("nodeCount"))
+            nodeCount := finite(reqCount) && reqCount > 0 ? floor(reqCount) : 3
+            flavorName := fields.text("flavor") != "" ? fields.text("flavor") : "b3-8"
+            clusterName := fields.text("name")
+            version := fields.text("version") != "" ? fields.text("version") : kubeVersions()[0]
+            var body = Json {
+                name: clusterName,
+                region: fields.text("region"),
+                version
+            }
+            if fields.text("updatePolicy") != "" {
+                body = body.set("updatePolicy", jsonValue(fields.text("updatePolicy")))
+            }
+            cRes := ovhFetch(cloudPath("/kube"), "POST", body.encode())
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("body")
+            cid := cluster.text("id")
+
+            poolName := sanitizePoolName((clusterName != "" ? clusterName : "cluster") + "-default-pool")
+            npBody := Json {
+                name: poolName,
+                flavorName,
+                desiredNodes: nodeCount,
+                monthlyBilled: false,
+                autoscale: false,
+                antiAffinity: false
+            }
+            npRes := ovhFetch(cloudPath("/kube/" + cid + "/nodepool"), "POST", npBody.encode())
+            if !npRes.flag("ok") {
+                return ClientReply.Err("Cluster " + clusterName + " created but node pool creation failed: " + npRes.text("error") + ". Delete the cluster and retry, or add a node pool via the OVH console.", npRes.num("status"))
+            }
+
+            created := cluster.text("createdAt") != "" ? cluster.text("createdAt") : isoFromMillis(now())
+            cName := cluster.text("name") != "" ? cluster.text("name") : clusterName
+            return ClientReply.Ok(Json {
+                id: accountId + ":managed-kube:" + cid,
+                pluginId: "ovh",
+                resourceTypeId: "managed-kube",
+                accountId,
+                displayName: cName != "" ? cName : "OVH Kubernetes",
+                fields: Json {
+                    name: cName,
+                    region: cluster.text("region") != "" ? cluster.text("region") : fields.text("region"),
+                    version: cluster.text("version") != "" ? cluster.text("version") : version,
+                    status: cluster.text("status") != "" ? cluster.text("status") : "INSTALLING",
+                    flavor: flavorName,
+                    nodeCount,
+                    nodePoolCount: 1,
+                    nodesUrl: cluster.text("nodesUrl"),
+                    privateNetworkId: cluster.text("privateNetworkId"),
+                    nodesSubnetId: cluster.text("nodesSubnetId"),
+                    loadBalancersSubnetId: cluster.text("loadBalancersSubnetId")
+                },
+                resolvedOutputs: Json { clusterUrl: cluster.text("url") },
+                secretStates: [],
+                externalId: cid,
+                createdAt: created,
+                updatedAt: cluster.text("updatedAt") != "" ? cluster.text("updatedAt") : created
+            })
+        }
+
+        if typeId == "managed-db" {
+            engine := fields.text("engine") != "" ? fields.text("engine") : "postgresql"
+            epRes := databaseEnginePath(engine)
+            if !epRes.flag("ok") { return ClientReply.Err(epRes.text("error"), 0) }
+            reqNodes := parseNumber(fields.text("nodeCount"))
+            nodeCount := finite(reqNodes) && reqNodes >= 1 ? floor(reqNodes) : 1
+            region := fields.text("region") != "" ? fields.text("region") : "GRA"
+            flavor := fields.text("flavor") != "" ? fields.text("flavor") : "db1-7"
+            version := fields.text("version") != "" ? fields.text("version") : "16"
+            plan := fields.text("plan") != "" ? fields.text("plan") : "essential"
+            body := Json {
+                description: fields.text("description"),
+                version,
+                plan,
+                nodesPattern: Json { flavor, number: nodeCount, region }
+            }
+            res := ovhFetch(cloudPath(epRes.text("path")), "POST", body.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("body")
+            nowIso := isoFromMillis(now())
+            nodes := data.rows("nodes")
+            nodeRegion := nodes.length > 0 && nodes[0].text("region") != "" ? nodes[0].text("region") : region
+            nNum := data.get("nodeNumber").kind() == "number" ? data.num("nodeNumber") : (nodes.length > 0 ? nodes.length : nodeCount)
+            return ClientReply.Ok(Json {
+                id: accountId + ":managed-db:" + data.text("id"),
+                pluginId: "ovh",
+                resourceTypeId: "managed-db",
+                accountId,
+                displayName: serviceDisplayName(data, engine),
+                fields: Json {
+                    description: data.text("description"),
+                    engine: data.text("engine") != "" ? data.text("engine") : engine,
+                    version: data.text("version") != "" ? data.text("version") : version,
+                    plan: data.text("plan") != "" ? data.text("plan") : plan,
+                    region: nodeRegion,
+                    flavor: data.text("flavor") != "" ? data.text("flavor") : flavor,
+                    nodeCount: nNum,
+                    status: data.text("status") != "" ? data.text("status") : "CREATING"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: data.text("id"),
+                createdAt: data.text("createdAt") != "" ? data.text("createdAt") : nowIso,
+                updatedAt: data.text("updatedAt") != "" ? data.text("updatedAt") : (data.text("createdAt") != "" ? data.text("createdAt") : nowIso)
+            })
+        }
+
+        if typeId == "volume" {
+            sizeNum := parseNumber(fields.text("size"))
+            size := finite(sizeNum) && sizeNum > 0 ? sizeNum : 100
+            volType := fields.text("type") != "" ? fields.text("type") : "classic"
+            body := Json {
+                name: fields.text("name"),
+                region: fields.text("region"),
+                size,
+                "type": volType
+            }
+            res := ovhFetch(cloudPath("/volume"), "POST", body.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVolume(res.get("body"), accountId, fields.text("name"), "creating"))
+        }
+
+        if typeId == "object-storage-bucket" {
+            region := fields.text("region")
+            res := ovhFetch(cloudPath("/region/" + encodeUrlComponent(region) + "/storage"), "POST", Json { name: fields.text("name") }.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapObjectStorageBucket(res.get("body"), region, accountId))
+        }
+
+        if typeId == "load-balancer" {
+            var body = Json {
+                name: fields.text("name"),
+                region: fields.text("region"),
+                size: fields.text("size") != "" ? fields.text("size") : "SMALL"
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := ovhFetch(cloudPath("/loadbalancer"), "POST", body.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapLoadBalancer(res.get("body"), accountId))
+        }
+
+        if typeId == "container-registry" {
+            res := createRegistry(ovhFetch, cloudPath, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+
+        if typeId == "private-network" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("region") != "" { body = body.set("regions", jsonValue([fields.text("region")])) }
+            if fields.text("vlanId") != "" {
+                v := parseNumber(fields.text("vlanId"))
+                if finite(v) { body = body.set("vlanId", jsonValue(v)) }
+            }
+            res := ovhFetch(cloudPath("/network/private"), "POST", body.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPrivateNetwork(res.get("body"), accountId))
+        }
+
+        return ClientReply.Err("OVH plugin: createResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if extId == "" { return ClientReply.Err("Cannot parse resource ID", 0) }
+
+        if typeId == "instance" {
+            res := ovhFetch(cloudPath("/instance/" + extId), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "managed-kube" {
+            res := ovhFetch(cloudPath("/kube/" + extId), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "managed-db" {
+            sRes := ovhFetch(cloudPath("/database/service/" + extId), "GET", "")
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            epRes := databaseEnginePath(sRes.get("body").text("engine"))
+            if !epRes.flag("ok") { return ClientReply.Err(epRes.text("error"), 0) }
+            dRes := ovhFetch(cloudPath(epRes.text("path") + "/" + extId), "DELETE", "")
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" {
+            res := ovhFetch(cloudPath("/volume/" + extId), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "object-storage-bucket" {
+            slash := indexOf(extId, "/")
+            if slash <= 0 || slash == len(extId) - 1 { return ClientReply.Err("Cannot parse object storage bucket ID", 0) }
+            region := substring(extId, 0, slash)
+            name := substring(extId, slash + 1, len(extId))
+            res := ovhFetch(cloudPath("/region/" + encodeUrlComponent(region) + "/storage/" + encodeUrlComponent(name)), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "load-balancer" {
+            res := ovhFetch(cloudPath("/loadbalancer/" + encodeUrlComponent(extId)), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "private-network" {
+            res := ovhFetch(cloudPath("/network/private/" + encodeUrlComponent(extId)), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "floating-ip" {
+            slash := indexOf(extId, "/")
+            if slash <= 0 || slash == len(extId) - 1 { return ClientReply.Err("Cannot parse floating IP ID", 0) }
+            region := substring(extId, 0, slash)
+            fipId := substring(extId, slash + 1, len(extId))
+            res := ovhFetch(cloudPath("/region/" + encodeUrlComponent(region) + "/floatingip/" + encodeUrlComponent(fipId)), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "gateway" {
+            slash := indexOf(extId, "/")
+            if slash <= 0 || slash == len(extId) - 1 { return ClientReply.Err("Cannot parse gateway ID", 0) }
+            region := substring(extId, 0, slash)
+            gwId := substring(extId, slash + 1, len(extId))
+            res := ovhFetch(cloudPath("/region/" + encodeUrlComponent(region) + "/gateway/" + encodeUrlComponent(gwId)), "DELETE", "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "octavia-load-balancer" {
+            res := deleteOctaviaLoadBalancer(ovhFetch, cloudPath, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume-snapshot" {
+            res := deleteVolumeSnapshot(ovhFetch, cloudPath, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "container-registry" {
+            res := deleteRegistry(ovhFetch, cloudPath, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("OVH plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : (resource.text("resourceId") != "" ? resource.text("resourceId") : resource.text("externalId"))
+        if typeId == "instance" && isInstanceAction(actionId) {
+            res := invokeInstanceAction(ovhFetch, cloudPath, resourceId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" && actionId == "snapshot" {
+            res := snapshotVolume(ovhFetch, cloudPath, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "managed-kube" && isKubeAction(actionId) {
+            res := invokeKubeAction(ovhFetch, cloudPath, resourceId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("OVH plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        curRes := findResource(typeId, resourceId, accountId)
+        if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+        current := curRes.get("resource")
+
+        if typeId == "instance" {
+            res := updateInstance(ovhFetch, cloudPath, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "volume" {
+            res := updateVolume(ovhFetch, cloudPath, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "managed-kube" {
+            res := updateKube(ovhFetch, cloudPath, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "managed-db" {
+            res := updateDatabase(ovhFetch, cloudPath, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "octavia-load-balancer" {
+            res := updateOctaviaLoadBalancer(ovhFetch, cloudPath, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        return ClientReply.Err("OVH plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if resourceTypeId != "managed-db" { return ClientReply.Ok(jsonValue([])) }
+        extId := externalIdOf(resourceId)
+        if extId == "" { return ClientReply.Ok(jsonValue([])) }
+
+        sRes := ovhFetch(cloudPath("/database/service/" + encodeUrlComponent(extId)), "GET", "")
+        if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+        engine := toLower(trim(sRes.get("body").text("engine")))
+        if engine == "" { return ClientReply.Ok(jsonValue([])) }
+        epRes := databaseEnginePath(engine)
+        if !epRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        metricBase := cloudPath(epRes.text("path") + "/" + encodeUrlComponent(extId) + "/metric")
+
+        nowMs := now()
+        startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 3600000
+        endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+        spanMs := endMs - startMs
+        var period = "lastYear"
+        if spanMs <= 3600000 {
+            period = "lastHour"
+        } else if spanMs <= 86400000 {
+            period = "lastDay"
+        } else if spanMs <= 7 * 86400000 {
+            period = "lastWeek"
+        } else if spanMs <= 31 * 86400000 {
+            period = "lastMonth"
+        }
+
+        namesRes := ovhFetch(metricBase, "GET", "")
+        if !namesRes.flag("ok") || namesRes.get("body").kind() != "array" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        rawNames := namesRes.get("body").list()
+        capped := rawNames.length > DB_METRIC_LIMIT ? slice(rawNames, 0, DB_METRIC_LIMIT) : rawNames
+
+        var series: Json[] = []
+        for nVal in capped {
+            mName := nVal.asText()
+            mRes := ovhFetch(metricBase + "/" + encodeUrlComponent(mName) + "?period=" + encodeUrlComponent(period), "GET", "")
+            if !mRes.flag("ok") || mRes.get("body").kind() != "object" { continue }
+            metric := mRes.get("body")
+            unit := ovhMetricUnit(metric.text("units"))
+            hosts := metric.rows("metrics")
+            baseName := metric.text("name") != "" ? metric.text("name") : mName
+            for host in hosts {
+                var pts: Json[] = []
+                for dp in host.rows("dataPoints") {
+                    tsMs := dp.num("timestamp") * 1000
+                    if tsMs >= startMs {
+                        pts.push(Json { timestamp: tsMs, value: dp.num("value") })
+                    }
+                }
+                if pts.length == 0 { continue }
+                orderedPts := sorted(pts, (a: Json, b: Json) => {
+                    return a.num("timestamp") - b.num("timestamp")
+                })
+                label := hosts.length > 1 ? baseName + " (" + host.text("hostname") + ")" : baseName
+                series.push(Json { label, unit, points: orderedPts })
+            }
+        }
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+        params := options.kind() == "object" ? options : Json {}
+        if typeId != "managed-db" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        extId := externalIdOf(resourceId)
+        if extId == "" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        sRes := ovhFetch(cloudPath("/database/service/" + encodeUrlComponent(extId)), "GET", "")
+        if !sRes.flag("ok") {
+            return ClientReply.Ok(Json {
+                text: "Could not read logs from OVHcloud: " + sRes.text("error") + "\n",
+                containers: [],
+                activeContainer: ""
+            })
+        }
+        engine := toLower(trim(sRes.get("body").text("engine")))
+        if engine == "" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        epRes := databaseEnginePath(engine)
+        if !epRes.flag("ok") {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        lRes := ovhFetch(cloudPath(epRes.text("path") + "/" + encodeUrlComponent(extId) + "/logs"), "GET", "")
+        if !lRes.flag("ok") {
+            return ClientReply.Ok(Json {
+                text: "Could not read logs from OVHcloud: " + lRes.text("error") + "\n",
+                containers: [],
+                activeContainer: ""
+            })
+        }
+        entries := lRes.get("body").kind() == "array" ? lRes.get("body").list() : []
+        tail := params.get("tailLines").kind() == "number" ? max(params.num("tailLines"), 1) : 200
+        hostSet := dict<bool>()
+        for e in entries { hostSet.put(e.text("hostname"), true) }
+        multiHost := hostSet.keys().length > 1
+
+        ordered := sorted(entries, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        sliced := ordered.length > tail ? slice(ordered, ordered.length - tail, ordered.length) : ordered
+        var lines: string[] = []
+        for e in sliced {
+            hasTs := e.get("timestamp").kind() == "number"
+            tStr := hasTs ? isoFromMillis(e.num("timestamp") * 1000) : "?"
+            hStr := multiHost && e.text("hostname") != "" ? "  [" + e.text("hostname") + "]" : ""
+            lines.push(tStr + hStr + "  " + e.text("message"))
+        }
+        textOut := lines.length > 0 ? join(lines, "\n") + "\n" : "No recent log messages for this cluster.\n"
+        return ClientReply.Ok(Json { text: textOut, containers: [], activeContainer: "" })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchOvhCostData(ovhFetch, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if resourceTypeId == "octavia-load-balancer" {
+            res := octaviaStats(ovhFetch, cloudPath, resourceId)
+            return ClientReply.Ok(res.get("stats"))
+        }
+        gRes := findResource(resourceTypeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        resource := gRes.get("resource")
+        fields := resource.get("fields")
+        ro := resource.get("resolvedOutputs")
+
+        if resourceTypeId == "instance" {
+            st := fields.text("status") != "" ? fields.text("status") : "unknown"
+            variant := (st == "ACTIVE" || st == "active" || st == "running") ? "status-healthy" :
+                ((st == "STOPPED" || st == "stopped") ? "status-error" : "status-degraded")
+            var stats: Json[] = [
+                Json { label: "Status", value: st, variant },
+                Json { label: "Flavor", value: fields.text("flavorName") },
+                Json { label: "Region", value: fields.text("region") }
+            ]
+            if ro.text("publicIp") != "" { stats.push(Json { label: "Public IP", value: ro.text("publicIp") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if resourceTypeId == "managed-kube" {
+            st := fields.text("status") != "" ? fields.text("status") : "unknown"
+            variant := (st == "READY" || st == "running") ? "status-healthy" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant },
+                Json { label: "Version", value: fields.text("version") },
+                Json { label: "Region", value: fields.text("region") },
+                Json { label: "Nodes", value: "" + fields.num("nodeCount") }
+            ]))
+        }
+        if resourceTypeId == "managed-db" {
+            st := fields.text("status") != "" ? fields.text("status") : "unknown"
+            variant := (st == "READY" || st == "running") ? "status-healthy" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant },
+                Json { label: "Engine", value: fields.text("engine") },
+                Json { label: "Plan", value: fields.text("plan") },
+                Json { label: "Region", value: fields.text("region") }
+            ]))
+        }
+        if resourceTypeId == "volume" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: fields.text("status") },
+                Json { label: "Type", value: fields.text("type") },
+                Json { label: "Region", value: fields.text("region") },
+                Json { label: "Size", value: fields.text("sizeGb") + " GB" }
+            ]))
+        }
+        if resourceTypeId == "object-storage-bucket" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Region", value: fields.text("region") },
+                Json { label: "Objects", value: "" + fields.num("objectsCount") },
+                Json { label: "Size", value: "" + fields.num("objectsSizeBytes") + " bytes" }
+            ]))
+        }
+        if resourceTypeId == "load-balancer" {
+            st := fields.text("status") != "" ? fields.text("status") : "unknown"
+            variant := (st == "ACTIVE" || st == "OK") ? "status-healthy" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant },
+                Json { label: "Size", value: fields.text("size") },
+                Json { label: "Region", value: fields.text("region") },
+                Json { label: "Address", value: fields.text("address") }
+            ]))
+        }
+        if resourceTypeId == "private-network" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: fields.text("status") },
+                Json { label: "VLAN", value: fields.text("vlanId") },
+                Json { label: "Regions", value: fields.text("regions") }
+            ]))
+        }
+        if resourceTypeId == "floating-ip" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: fields.text("status") },
+                Json { label: "IP", value: fields.text("ip") },
+                Json { label: "Region", value: fields.text("region") },
+                Json { label: "Associated", value: fields.text("associatedEntity") }
+            ]))
+        }
+        if resourceTypeId == "gateway" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: fields.text("status") },
+                Json { label: "Model", value: fields.text("model") },
+                Json { label: "Region", value: fields.text("region") },
+                Json { label: "Interfaces", value: "" + fields.num("interfaces") }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields")
+        statusStr := toUpper(fields.text("status"))
+
+        var statusObj = Json { kind: "status-dot", status: statusColor(statusStr) }
+        if statusStr != "" { statusObj = statusObj.set("label", jsonValue(statusStr)) }
+
+        var actions: Json[] = typeActions(resource, statusStr)
+        actions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+        var detail = Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle([resourceTypeDisplayName(resourceTypes, rtId), fields.text("region")]),
+            status: statusObj,
+            sections: [Json {
+                kind: "section",
+                title: "Details",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(fields, resourceTypes, rtId)
+                }]
+            }],
+            headerActions: actions
+        }
+        if rtId == "managed-db" {
+            detail = detail.set("logs", Json { defaultTailLines: 200 })
+        }
+        return ClientReply.Ok(withDetailMetricsCapability(detail, resourceTypes, rtId, 3600000))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        statusStr := toUpper(resource.get("fields").text("status"))
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: statusColor(statusStr) }
+        }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "volume" && targetTypeId == "instance" {
+            vRes := findResource(sourceTypeId, sourceResourceId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            iRes := findResource(targetTypeId, targetResourceId, accountId)
+            if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+            vol := vRes.get("resource")
+            inst := iRes.get("resource")
+            volRegion := vol.get("fields").text("region")
+            instRegion := inst.get("fields").text("region")
+            if volRegion != "" && instRegion != "" && volRegion != instRegion {
+                return ClientReply.Err("Volume region " + volRegion + " does not match instance region " + instRegion + ". Volumes must be in the same region as the instance.", 0)
+            }
+            volId := vol.text("externalId") != "" ? vol.text("externalId") : externalIdOf(sourceResourceId)
+            instId := inst.text("externalId") != "" ? inst.text("externalId") : externalIdOf(targetResourceId)
+            if volId == "" || instId == "" {
+                return ClientReply.Err("Cannot determine volume or instance id for attachment", 0)
+            }
+            aRes := ovhFetch(cloudPath("/volume/" + volId + "/attach"), "POST", Json { instanceId: instId }.encode())
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("OVH plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := ovhCiPreflight(ovhFetch, cloudPath, listUpRegions, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := ovhCiStart(ovhFetch, cloudPath, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := ovhCiStatus(ovhFetch, cloudPath, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := ovhCiTeardown(ovhFetch, cloudPath, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        rawRegions := args.length > 1 && args[1].present() ? args[1].list() : []
+        var regions: string[] = []
+        for r in rawRegions { regions.push(r.asText()) }
+        res := ovhCiListTagged(ovhFetch, cloudPath, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

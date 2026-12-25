@@ -1,0 +1,312 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { fromBase64 } from "std/bytes"
+import { floor } from "std/math"
+import { trimEndChars, toLower, startsWith, indexOf, substring, len } from "std/str"
+import { resolveUrl } from "std/url"
+import { listPageError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    byteListToBytes,
+    bytesToByteList,
+    byteListToUtf8,
+    utf8ToByteList
+} from "./proto"
+
+export func defaultServerUrl() string { return "https://api.modal.com" }
+func serviceName() string { return "modal.client.ModalClient" }
+func clientVersion() string { return "1.0.0" }
+func clientType() string { return "8" }
+
+export func grpcOk() number { return 0 }
+export func grpcCancelled() number { return 1 }
+export func grpcUnknown() number { return 2 }
+export func grpcInvalidArgument() number { return 3 }
+export func grpcDeadlineExceeded() number { return 4 }
+export func grpcNotFound() number { return 5 }
+export func grpcAlreadyExists() number { return 6 }
+export func grpcPermissionDenied() number { return 7 }
+export func grpcResourceExhausted() number { return 8 }
+export func grpcFailedPrecondition() number { return 9 }
+export func grpcUnimplemented() number { return 12 }
+export func grpcInternal() number { return 13 }
+export func grpcUnavailable() number { return 14 }
+export func grpcUnauthenticated() number { return 16 }
+
+export func grpcCodeName(code: number) string {
+    if code == 0 { return "OK" }
+    if code == 1 { return "CANCELLED" }
+    if code == 2 { return "UNKNOWN" }
+    if code == 3 { return "INVALID_ARGUMENT" }
+    if code == 4 { return "DEADLINE_EXCEEDED" }
+    if code == 5 { return "NOT_FOUND" }
+    if code == 6 { return "ALREADY_EXISTS" }
+    if code == 7 { return "PERMISSION_DENIED" }
+    if code == 8 { return "RESOURCE_EXHAUSTED" }
+    if code == 9 { return "FAILED_PRECONDITION" }
+    if code == 12 { return "UNIMPLEMENTED" }
+    if code == 13 { return "INTERNAL" }
+    if code == 14 { return "UNAVAILABLE" }
+    if code == 16 { return "UNAUTHENTICATED" }
+    return "code " + code
+}
+
+export func formatModalApiError(method: string, code: number, grpcMessage: string) string {
+    if code == grpcUnauthenticated() {
+        detail := grpcMessage != "" ? grpcMessage : "unauthenticated"
+        return "Modal rejected the token for " + method + ": " + detail + ". Check the token ID and secret."
+    }
+    detail := grpcMessage != "" ? grpcMessage : "no message"
+    return "Modal " + method + " failed (" + grpcCodeName(code) + "): " + detail
+}
+
+func makeGrpcErr(method: string, code: number, grpcMessage: string, httpStatus: number) Json {
+    return Json {
+        ok: false,
+        hasCode: true,
+        code,
+        grpcMessage,
+        httpStatus,
+        error: formatModalApiError(method, code, grpcMessage)
+    }
+}
+
+export func grpcFrame(message: number[]) number[] {
+    n := message.length
+    var out: number[] = [
+        0,
+        floor(n / 16777216) % 256,
+        floor(n / 65536) % 256,
+        floor(n / 256) % 256,
+        n % 256
+    ]
+    for b in message {
+        out.push(b % 256)
+    }
+    return out
+}
+
+export func grpcUnframe(body: number[], method: string) Json {
+    var out: Json[] = []
+    var pos = 0
+    for pos < body.length {
+        if pos + 5 > body.length {
+            return makeGrpcErr(method, grpcInternal(), "response ended inside a frame header", 200)
+        }
+        compressed := body[pos] % 2
+        length := body[pos + 1] * 16777216 +
+            body[pos + 2] * 65536 +
+            body[pos + 3] * 256 +
+            body[pos + 4]
+        if pos + 5 + length > body.length {
+            return makeGrpcErr(method, grpcInternal(), "response ended inside a message", 200)
+        }
+        if compressed != 0 {
+            return makeGrpcErr(method, grpcInternal(), "unexpected compressed message", 200)
+        }
+        var msg: number[] = []
+        var i = 0
+        for i < length {
+            msg.push(body[pos + 5 + i])
+            i = i + 1
+        }
+        out.push(jsonValue(msg))
+        pos = pos + 5 + length
+    }
+    return Json { ok: true, messages: out }
+}
+
+func readHeader(headers: Json, lowerName: string) Json {
+    if headers.kind() != "object" { return jsonValue(null) }
+    for key in headers.keys() {
+        if toLower(key) == lowerName {
+            return jsonValue(headers.text(key))
+        }
+    }
+    return jsonValue(null)
+}
+
+func hexVal(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+export func decodeGrpcMessage(raw: string) string {
+    if raw == "" { return "" }
+    n := len(raw)
+    var outBytes: number[] = []
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "%" && i + 2 < n {
+            hi := hexVal(substring(raw, i + 1, i + 2))
+            lo := hexVal(substring(raw, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                outBytes.push(hi * 16 + lo)
+                i = i + 3
+                continue
+            }
+            return raw
+        }
+        for b in utf8ToByteList(ch) {
+            outBytes.push(b)
+        }
+        i = i + 1
+    }
+    decoded := byteListToBytes(outBytes)
+    if !decoded.present() || !decoded.validUtf8() { return raw }
+    return decoded.text()
+}
+
+func grpcPost(ctx: Json, httpService: HttpHostServices, method: string, requestBytes: number[]) Json {
+    base := trimEndChars(ctx.text("serverUrl"), "/")
+    url := base + "/" + serviceName() + "/" + method
+    parsedUrl := resolveUrl(url, "")
+    host := parsedUrl.kind() == "object" ? parsedUrl.text("hostname") : "api.modal.com"
+    headers := Json {
+        "content-type": "application/grpc",
+        te: "trailers",
+        "x-modal-client-type": clientType(),
+        "x-modal-client-version": clientVersion(),
+        "x-modal-token-id": ctx.text("tokenId"),
+        "x-modal-token-secret": ctx.text("tokenSecret"),
+        "x-modal-host": host
+    }
+    framed := grpcFrame(requestBytes)
+    framedBytes := byteListToBytes(framed)
+    caCert := ctx.text("caCert")
+
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json {
+            url,
+            method: "POST",
+            headers,
+            responseEncoding: "binary",
+            readTrailers: true
+        }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        var res = Json {}
+        if httpService.requestBytes != null {
+            res = httpService.requestBytes(req, framedBytes)
+        } else if httpService.request != null {
+            req = req.set("bodyBase64", jsonValue(framedBytes.base64()))
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, hasCode: false, error: "HTTP transport error" }
+        }
+        status := res.num("status")
+        resHeaders := res.get("headers")
+        resTrailers := res.get("trailers")
+        var bodyBytes: number[] = []
+        if res.text("bodyBase64") != "" {
+            decoded := fromBase64(res.text("bodyBase64"))
+            if decoded.present() {
+                bodyBytes = bytesToByteList(decoded)
+            }
+        } else {
+            bodyText := res.text("body")
+            if bodyText != "" {
+                bodyBytes = utf8ToByteList(bodyText)
+            }
+        }
+        return Json {
+            ok: true,
+            status,
+            headers: resHeaders.kind() == "object" ? resHeaders : Json {},
+            trailers: resTrailers.kind() == "object" ? resTrailers : Json {},
+            body: bodyBytes
+        }
+    }
+
+    res := fetchOnce(Json {
+        url,
+        method: "POST",
+        headers,
+        bodyBase64: framedBytes.base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, hasCode: false, error: "Modal network error for " + method }
+    }
+    resBytes := fromBase64(res.text("bodyBase64"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: res.get("headers").kind() == "object" ? res.get("headers") : Json {},
+        trailers: Json {},
+        body: bytesToByteList(resBytes)
+    }
+}
+
+func jsonByteList(val: Json) number[] {
+    var out: number[] = []
+    for item in val.list() {
+        out.push(item.asNum())
+    }
+    return out
+}
+
+func grpcCall(ctx: Json, httpService: HttpHostServices, method: string, requestBytes: number[]) Json {
+    res := grpcPost(ctx, httpService, method, requestBytes)
+    if !res.flag("ok") { return res }
+    headers := res.get("headers")
+    trailers := res.get("trailers")
+    hdrStatus := readHeader(headers, "grpc-status")
+    source := hdrStatus.present() ? headers : trailers
+    statusVal := readHeader(source, "grpc-status")
+    if statusVal.present() && statusVal.asText() != "0" {
+        codeParsed := readJson(statusVal.asText())
+        code := codeParsed.kind() == "number" ? codeParsed.asNum() : grpcUnknown()
+        msgHdr := readHeader(source, "grpc-message")
+        grpcMsg := msgHdr.present() ? decodeGrpcMessage(msgHdr.asText()) : ""
+        return makeGrpcErr(method, code, grpcMsg, res.num("status"))
+    }
+    httpStatus := res.num("status")
+    if httpStatus != 200 {
+        code := httpStatus == 401 ? grpcUnauthenticated() : grpcUnavailable()
+        return makeGrpcErr(method, code, "HTTP " + httpStatus, httpStatus)
+    }
+    ctVal := readHeader(headers, "content-type")
+    ct := ctVal.present() ? ctVal.asText() : ""
+    if !startsWith(ct, "application/grpc") {
+        shown := ct != "" ? ct : "none"
+        return makeGrpcErr(method, grpcUnknown(), "unexpected response type \"" + shown + "\" (is a proxy in the way?)", httpStatus)
+    }
+    unframed := grpcUnframe(jsonByteList(res.get("body")), method)
+    if !unframed.flag("ok") { return unframed }
+    return Json {
+        ok: true,
+        messages: unframed.get("messages"),
+        statusSeen: statusVal.present()
+    }
+}
+
+export func grpcUnary(ctx: Json, httpService: HttpHostServices, method: string, requestBytes: number[]) Json {
+    res := grpcCall(ctx, httpService, method, requestBytes)
+    if !res.flag("ok") { return res }
+    msgs := res.rows("messages")
+    first := msgs.length > 0 ? msgs[0] : jsonValue([])
+    return Json { ok: true, bytes: first }
+}
+
+export func grpcUnaryList(ctx: Json, httpService: HttpHostServices, method: string, requestBytes: number[]) Json {
+    res := grpcCall(ctx, httpService, method, requestBytes)
+    if !res.flag("ok") { return res }
+    msgs := res.rows("messages")
+    if msgs.length > 0 {
+        return Json { ok: true, bytes: msgs[0] }
+    }
+    if res.flag("statusSeen") {
+        return Json { ok: true, bytes: [] }
+    }
+    pageErr := listPageError("Modal", method, "", jsonValue(null), jsonValue(null))
+    return Json { ok: false, hasCode: false, isListError: true, error: pageErr.errorMessage() }
+}
+
+export func grpcServerStream(ctx: Json, httpService: HttpHostServices, method: string, requestBytes: number[]) Json {
+    res := grpcCall(ctx, httpService, method, requestBytes)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, messages: res.get("messages") }
+}

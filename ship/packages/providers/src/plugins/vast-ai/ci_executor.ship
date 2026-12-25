@@ -1,0 +1,599 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, replace, startsWith, substring, len, toLower, toUpper
+} from "std/str"
+import { ceil, max } from "std/math"
+import { isoFromMillis } from "std/time"
+import { utf8, fromBase64 } from "std/bytes"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import {
+    ciComputeKey,
+    ciJobTag,
+    ciGpuMatches,
+    parseCiContainerSize,
+    parseCiGpu,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { vastGet, vastPost, vastPut, vastDelete, vastGetAll } from "./api"
+
+export func ciDefaultMachine() string { return "4vcpu-16gb" }
+export func ciDefaultImage() string { return "docker.io/library/buildpack-deps:noble-curl" }
+export func tagsEnv() string { return "INFRAWRENCH_CI_TAGS" }
+export func ciDiskGb() number { return 32 }
+func maxRentTries() number { return 3 }
+
+func permAccount() Json {
+    return Json { permission: "user_read", label: "Check the account has no environment variables a job would get" }
+}
+func permRead() Json {
+    return Json { permission: "instance_read", label: "Follow the job's instance and find leftovers" }
+}
+func permWrite() Json {
+    return Json { permission: "instance_write", label: "Rent the job's instance and destroy it when the job ends" }
+}
+
+export func machineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func encodeTags(tags: Json) string {
+    return utf8(tags.encode()).base64()
+}
+
+export func decodeTags(value: string) Json {
+    if value == "" { return jsonValue(null) }
+    decoded := fromBase64(value)
+    if !decoded.present() { return jsonValue(null) }
+    parsed := readJson(decoded.text())
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        if v.kind() == "string" {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+export func envValue(extraEnv: Json, key: string) Json {
+    if extraEnv.kind() != "array" { return jsonValue(null) }
+    prefix := key + "="
+    for entry in extraEnv.list() {
+        if entry.kind() == "array" {
+            items := entry.list()
+            if items.length >= 2 && items[0].kind() == "string" && items[0].asText() == key && items[1].kind() == "string" {
+                return items[1]
+            }
+        } else if entry.kind() == "string" {
+            text := entry.asText()
+            if startsWith(text, prefix) {
+                return jsonValue(substring(text, len(prefix), len(text)))
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+func tagsOfInstance(instance: Json) Json {
+    val := envValue(instance.get("extra_env"), tagsEnv())
+    if !val.present() { return jsonValue(null) }
+    return decodeTags(val.asText())
+}
+
+func stripShebang(script: string) string {
+    matches := findMatches("^#![^\\n]*\\n", "", script).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        prefix := matches[0].list()[0].asText()
+        if prefix != "" && startsWith(script, prefix) {
+            return substring(script, len(prefix), len(script))
+        }
+    }
+    return script
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func instanceArgs(bootstrap: string, maxSeconds: number) string[] {
+    cmd := ciContainerCommand(ciBootstrapWithTools(bootstrap), maxSeconds)
+    watchdog := cmd.length > 2 ? cmd[2] : ""
+    script := cmd.length > 4 ? cmd[4] : ""
+    outer := join([
+        "iwci_key=\"${CONTAINER_API_KEY:-}\"",
+        "unset CONTAINER_API_KEY",
+        "sh -c \"$1\" iwci \"$2\"",
+        "status=$?",
+        "if [ -n \"$iwci_key\" ] && [ -n \"${CONTAINER_ID:-}\" ]; then",
+        "  curl -fsS -m 30 -X DELETE -H \"Authorization: Bearer $iwci_key\" \"https://console.vast.ai/api/v0/instances/$CONTAINER_ID/\" >/dev/null 2>&1 || true",
+        "fi",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", outer, "iwci", watchdog, script]
+}
+
+export func offerNeeds(spec: Json) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    size := parseCiContainerSize(machine)
+    region := spec.text("region")
+    vcpus := size.present() ? size.num("vcpus") : 0
+    memoryGb := size.present() ? size.num("memoryGb") : 0
+    gpuRaw := spec.text("gpu")
+
+    if gpuRaw != "" {
+        parsedGpu := parseCiGpu(gpuRaw)
+        if !parsedGpu.present() {
+            return Json { ok: false, needs: null, error: "Invalid GPU specification: " + gpuRaw }
+        }
+        gpuType := parsedGpu.text("type")
+        gpuCount := parsedGpu.num("count")
+        if !size.present() && !ciGpuMatches(jsonValue(machine), jsonValue(gpuType)) && !ciGpuMatches(jsonValue(gpuType), jsonValue(machine)) {
+            return Json {
+                ok: false,
+                needs: null,
+                error: "`cloud.machine` names " + machine + " and `cloud.gpu` " + gpuType + "; name one GPU."
+            }
+        }
+        var out = Json { gpuType, gpuCount, vcpus, memoryGb }
+        if region != "" { out = out.set("region", jsonValue(region)) }
+        return Json { ok: true, needs: out, error: "" }
+    }
+
+    if size.present() {
+        var out = Json { gpuCount: 1, vcpus, memoryGb }
+        if region != "" { out = out.set("region", jsonValue(region)) }
+        return Json { ok: true, needs: out, error: "" }
+    }
+
+    var out = Json { gpuType: machine, gpuCount: 1, vcpus, memoryGb }
+    if region != "" { out = out.set("region", jsonValue(region)) }
+    return Json { ok: true, needs: out, error: "" }
+}
+
+func spacesToUnderscore(text: string) string {
+    matches := findMatches("[^\\s]+", "", text).list()
+    var parts: string[] = []
+    for m in matches {
+        caps := m.list()
+        if caps.length > 0 && caps[0].asText() != "" {
+            parts.push(caps[0].asText())
+        }
+    }
+    return join(parts, "_")
+}
+
+export func gpuNameVariants(gpuType: string) string[] {
+    t := trim(gpuType)
+    forms := [t, replace(t, "_", " "), spacesToUnderscore(t)]
+    var out: string[] = []
+    for f in forms {
+        if !includes(out, f) { out.push(f) }
+    }
+    for f in forms {
+        u := toUpper(f)
+        if !includes(out, u) { out.push(u) }
+    }
+    return out
+}
+
+export func offerQuery(needs: Json, gpuNames: string[]) Json {
+    hasGpuNames := gpuNames.length > 0
+    gpuType := needs.text("gpuType")
+    var q = Json {
+        verified: Json { eq: true },
+        rentable: Json { eq: true },
+        rented: Json { eq: false },
+        external: Json { eq: false },
+        "type": "ondemand",
+        num_gpus: Json { "in": [needs.num("gpuCount")] },
+        order: [["dph_total", "asc"]],
+        limit: (hasGpuNames || gpuType == "") ? 64 : 1000
+    }
+    if hasGpuNames {
+        q = q.set("gpu_name", Json { "in": gpuNames })
+    }
+    return q
+}
+
+export func offerFits(offer: Json, needs: Json) bool {
+    if offer.get("id").kind() != "number" { return false }
+    gpuType := needs.text("gpuType")
+    if gpuType != "" && !ciGpuMatches(jsonValue(offer.text("gpu_name")), jsonValue(gpuType)) {
+        return false
+    }
+    if offer.num("disk_space") < ciDiskGb() { return false }
+    if offer.num("cpu_cores_effective") < needs.num("vcpus") { return false }
+    if offer.num("cpu_ram") < needs.num("memoryGb") * 1000 { return false }
+    region := needs.text("region")
+    if region != "" {
+        wantRegion := toLower(region)
+        where := toLower(offer.text("geolocation"))
+        tokens := findMatches("[^\\s,]+", "", where).list()
+        var matched = false
+        for tok in tokens {
+            caps := tok.list()
+            if caps.length > 0 && caps[0].asText() == wantRegion {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    return true
+}
+
+func searchOffersRaw(cfg: Json, httpService: HttpHostServices, body: Json) Json {
+    res := vastPost(cfg, httpService, "/api/v0/bundles/", body)
+    if !res.flag("ok") {
+        return Json { ok: false, offers: [], error: res.text("error") }
+    }
+    offersVal := res.get("body").get("offers")
+    if offersVal.kind() == "array" {
+        return Json { ok: true, offers: offersVal, error: "" }
+    }
+    if offersVal.kind() == "object" {
+        return Json { ok: true, offers: [offersVal], error: "" }
+    }
+    return Json { ok: true, offers: [], error: "" }
+}
+
+func filterOffers(offers: Json[], needs: Json) Json[] {
+    var out: Json[] = []
+    for o in offers {
+        if offerFits(o, needs) { out.push(o) }
+    }
+    return out
+}
+
+export func findOffers(cfg: Json, httpService: HttpHostServices, needs: Json) Json {
+    gpuType := needs.text("gpuType")
+    if gpuType == "" {
+        res := searchOffersRaw(cfg, httpService, offerQuery(needs, []))
+        if !res.flag("ok") { return res }
+        return Json { ok: true, offers: filterOffers(res.rows("offers"), needs), error: "" }
+    }
+    namedRes := searchOffersRaw(cfg, httpService, offerQuery(needs, gpuNameVariants(gpuType)))
+    if !namedRes.flag("ok") { return namedRes }
+    named := filterOffers(namedRes.rows("offers"), needs)
+    if named.length > 0 {
+        return Json { ok: true, offers: named, error: "" }
+    }
+    allRes := searchOffersRaw(cfg, httpService, offerQuery(needs, []))
+    if !allRes.flag("ok") { return allRes }
+    return Json { ok: true, offers: filterOffers(allRes.rows("offers"), needs), error: "" }
+}
+
+export func rentBody(spec: Json) Json {
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    maxSec := spec.get("maxSeconds").kind() == "number" ? spec.num("maxSeconds") : 3600
+    tags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    var envObj = Json {}
+    envObj = envObj.set(tagsEnv(), jsonValue(encodeTags(tags)))
+    return Json {
+        client_id: "me",
+        image,
+        runtype: "args",
+        args: instanceArgs(spec.text("bootstrap"), maxSec),
+        env: envObj,
+        label: machineName(spec),
+        disk: ciDiskGb(),
+        target_state: "running",
+        cancel_unavail: true
+    }
+}
+
+func handleOf(idText: string, offer: Json) Json {
+    var out = Json { id: idText }
+    where := offer.kind() == "object" ? offer.text("geolocation") : ""
+    if where != "" {
+        out = out.set("region", jsonValue(where))
+    }
+    gpuName := offer.kind() == "object" ? offer.text("gpu_name") : ""
+    var label = "vast.ai instance " + idText
+    if gpuName != "" {
+        numGpus := offer.get("num_gpus").kind() == "number" ? offer.num("num_gpus") : 1
+        label = label + " (" + numGpus + "x " + gpuName + ")"
+    }
+    return out.set("label", jsonValue(label))
+}
+
+func listCiInstances(cfg: Json, httpService: HttpHostServices, label: string) Json {
+    var query = Json {}
+    if label != "" {
+        query = query.set("select_filters", jsonValue(Json { label: Json { eq: label } }.encode()))
+    }
+    return vastGetAll(cfg, httpService, "/api/v1/instances/", "instances", query, 25)
+}
+
+func isDeniedStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+func isGoneResult(res: Json) bool {
+    if res.num("status") == 404 { return true }
+    rawBody := res.text("rawBody")
+    if rawBody != "" && testPattern("not[_ ]found|no_such_instance", "i", rawBody) {
+        return true
+    }
+    return false
+}
+
+export func accountEnvNames(cfg: Json, httpService: HttpHostServices) Json {
+    res := vastGet(cfg, httpService, "/api/v0/secrets/", Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), names: [], error: res.text("error") }
+    }
+    secrets := res.get("body").get("secrets")
+    if !secrets.exists() || secrets.kind() == "null" {
+        return Json { ok: true, status: 200, names: [], error: "" }
+    }
+    if secrets.kind() != "object" {
+        return Json {
+            ok: false,
+            status: 0,
+            names: [],
+            error: "Vast.ai answered the environment variable list with something else"
+        }
+    }
+    return Json { ok: true, status: 200, names: sorted(secrets.keys(), (a: string, b: string) => compareText(a, b)), error: "" }
+}
+
+export func accountEnvProblem(names: string[]) string {
+    var shown: string[] = []
+    limit := names.length > 10 ? 10 : names.length
+    var i = 0
+    for i < limit {
+        shown.push("`" + names[i] + "`")
+        i = i + 1
+    }
+    listText := names.length > 10
+        ? join(shown, ", ") + " and " + (names.length - 10) + " more"
+        : join(shown, ", ")
+    return "This Vast.ai account has environment variables (" + listText + "), and Vast copies them into every instance, so a CI job would get them. Remove them under Account, Environment Variables, or connect a separate Vast.ai account for CI."
+}
+
+export func vastCiPreflight(cfg: Json, httpService: HttpHostServices, kind: string, region: string) Json {
+    if kind != "container" {
+        return Json {
+            ok: false,
+            result: null,
+            error: "Vast.ai runs CI jobs of kind `container` (an instance), not `" + kind + "`."
+        }
+    }
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    readRes := vastGet(cfg, httpService, "/api/v1/instances/", Json { limit: 1 })
+    if !readRes.flag("ok") {
+        if isDeniedStatus(readRes.num("status")) {
+            missing.push(permRead())
+        } else {
+            problems.push("Vast.ai refused a read: " + readRes.text("error"))
+        }
+    }
+
+    delRes := vastDelete(cfg, httpService, "/api/v0/instances/" + pathEncode("0") + "/", Json {}, jsonValue(null))
+    if !delRes.flag("ok") && isDeniedStatus(delRes.num("status")) {
+        missing.push(permWrite())
+    }
+
+    userRes := vastGet(cfg, httpService, "/api/v0/users/current/", Json {})
+    if userRes.flag("ok") {
+        userBody := userRes.get("body")
+        if userBody.kind() == "object" && userBody.get("credit").kind() == "number" && userBody.num("credit") <= 0 {
+            problems.push("This Vast.ai account has no credit, and Vast stops instances at zero. Add credit on the Billing page.")
+        }
+    }
+
+    envRes := accountEnvNames(cfg, httpService)
+    if !envRes.flag("ok") {
+        if isDeniedStatus(envRes.num("status")) {
+            missing.push(permAccount())
+        } else {
+            problems.push("Infrawrench could not check this Vast.ai account's environment variables, which Vast copies into every instance: " + envRes.text("error"))
+        }
+    } else {
+        var names: string[] = []
+        for n in envRes.rows("names") { names.push(n.asText()) }
+        if names.length > 0 {
+            problems.push(accountEnvProblem(names))
+        }
+    }
+
+    var result = Json {
+        ok: missing.length == 0 && problems.length == 0,
+        missing,
+        problems
+    }
+    if region != "" {
+        result = result.set("region", jsonValue(region))
+    }
+    return Json { ok: true, result, error: "" }
+}
+
+export func vastCiStart(cfg: Json, httpService: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "container" {
+        return Json {
+            ok: false,
+            handle: null,
+            error: "Vast.ai runs CI jobs of kind `container` (an instance), not `" + kind + "`."
+        }
+    }
+    name := machineName(spec)
+    tags := spec.get("tags")
+    hasJob := tags.kind() == "object" && tags.get(ciJobTag()).exists()
+    job := hasJob ? tags.text(ciJobTag()) : ""
+
+    existingRes := listCiInstances(cfg, httpService, name)
+    if !existingRes.flag("ok") {
+        return Json { ok: false, handle: null, error: existingRes.text("error") }
+    }
+    for inst in existingRes.rows("items") {
+        if inst.text("label") == name && inst.get("id").kind() == "number" {
+            instTags := tagsOfInstance(inst)
+            if !hasJob || (instTags.kind() == "object" && instTags.text(ciJobTag()) == job) {
+                return Json { ok: true, handle: handleOf(inst.text("id"), jsonValue(null)), error: "" }
+            }
+        }
+    }
+
+    envRes := accountEnvNames(cfg, httpService)
+    if !envRes.flag("ok") {
+        return Json {
+            ok: false,
+            handle: null,
+            error: "Infrawrench could not check this Vast.ai account's environment variables, which Vast copies into every instance, so it did not start the job: " + envRes.text("error")
+        }
+    }
+    var envNames: string[] = []
+    for n in envRes.rows("names") { envNames.push(n.asText()) }
+    if envNames.length > 0 {
+        return Json { ok: false, handle: null, error: accountEnvProblem(envNames) }
+    }
+
+    needsRes := offerNeeds(spec)
+    if !needsRes.flag("ok") {
+        return Json { ok: false, handle: null, error: needsRes.text("error") }
+    }
+    needs := needsRes.get("needs")
+    offersRes := findOffers(cfg, httpService, needs)
+    if !offersRes.flag("ok") {
+        return Json { ok: false, handle: null, error: offersRes.text("error") }
+    }
+    offers := offersRes.rows("offers")
+    if offers.length == 0 {
+        gpuDesc := needs.text("gpuType") != ""
+            ? "" + needs.num("gpuCount") + "x " + needs.text("gpuType")
+            : "" + needs.num("gpuCount") + " GPU"
+        regSuffix := needs.text("region") != "" ? " in " + needs.text("region") : ""
+        return Json {
+            ok: false,
+            handle: null,
+            error: "Vast.ai has no verified on-demand offer with " + gpuDesc + ", " + needs.num("vcpus") + " vCPUs, " + needs.num("memoryGb") + " GB of memory and " + ciDiskGb() + " GB of disk" + regSuffix + " right now."
+        }
+    }
+
+    body := rentBody(spec)
+    var lastErr = "Vast.ai accepted no offer"
+    tries := offers.length > maxRentTries() ? maxRentTries() : offers.length
+    var idx = 0
+    for idx < tries {
+        offer := offers[idx]
+        putRes := vastPut(cfg, httpService, "/api/v0/asks/" + pathEncode(offer.text("id")) + "/", body)
+        if putRes.flag("ok") {
+            newId := putRes.get("body").get("new_contract")
+            if newId.present() && newId.asText() != "" && newId.asText() != "0" {
+                return Json { ok: true, handle: handleOf(newId.asText(), offer), error: "" }
+            }
+            lastErr = "Vast.ai accepted the offer but gave no instance id"
+        } else {
+            if isDeniedStatus(putRes.num("status")) {
+                return Json { ok: false, handle: null, error: putRes.text("error") }
+            }
+            lastErr = putRes.text("error")
+        }
+        idx = idx + 1
+    }
+    return Json { ok: false, handle: null, error: lastErr }
+}
+
+export func vastCiStatus(cfg: Json, httpService: HttpHostServices, handle: Json) Json {
+    id := handle.text("id")
+    res := vastGet(cfg, httpService, "/api/v0/instances/" + pathEncode(id) + "/", Json {})
+    if !res.flag("ok") {
+        if isGoneResult(res) {
+            return Json { ok: true, status: Json { state: "gone" }, error: "" }
+        }
+        return Json { ok: false, status: null, error: res.text("error") }
+    }
+    inst := res.get("body").get("instances")
+    if inst.kind() != "object" || !inst.get("id").exists() {
+        return Json { ok: true, status: Json { state: "gone" }, error: "" }
+    }
+    actual := inst.text("actual_status")
+    intended := inst.text("intended_status")
+    statusMsg := inst.text("status_msg")
+    detail := statusMsg != "" ? statusMsg : (actual != "" ? actual : "provisioning")
+    if actual == "running" {
+        return Json { ok: true, status: Json { state: "running", detail }, error: "" }
+    }
+    if actual == "exited" || actual == "stopped" || intended == "stopped" {
+        return Json { ok: true, status: Json { state: "stopped", detail }, error: "" }
+    }
+    if actual == "offline" || actual == "unknown" {
+        return Json { ok: true, status: Json { state: "running", detail }, error: "" }
+    }
+    return Json { ok: true, status: Json { state: "starting", detail }, error: "" }
+}
+
+export func vastCiTeardown(cfg: Json, httpService: HttpHostServices, handle: Json) Json {
+    id := handle.text("id")
+    res := vastDelete(cfg, httpService, "/api/v0/instances/" + pathEncode(id) + "/", Json {}, jsonValue(null))
+    if !res.flag("ok") && !isGoneResult(res) {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func vastCiListTagged(cfg: Json, httpService: HttpHostServices, tagKey: string) Json {
+    listRes := listCiInstances(cfg, httpService, "")
+    if !listRes.flag("ok") {
+        return Json { ok: false, items: [], error: listRes.text("error") }
+    }
+    var out: Json[] = []
+    for inst in listRes.rows("items") {
+        if !inst.get("id").exists() || !startsWith(inst.text("label"), "iwci-") { continue }
+        instTags := tagsOfInstance(inst)
+        if instTags.kind() != "object" || !instTags.get(tagKey).exists() { continue }
+        actual := inst.text("actual_status")
+        intended := inst.text("intended_status")
+        var item = Json {
+            handle: handleOf(inst.text("id"), jsonValue(null)),
+            tags: instTags,
+            live: intended != "stopped" && actual != "exited" && actual != "stopped"
+        }
+        if inst.get("start_date").kind() == "number" && inst.num("start_date") > 0 {
+            item = item.set("createdAt", jsonValue(isoFromMillis(inst.num("start_date") * 1000)))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out, error: "" }
+}

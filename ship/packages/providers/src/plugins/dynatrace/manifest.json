@@ -1,0 +1,213 @@
+{
+  "id": "dynatrace",
+  "egressHosts": [
+    "*.live.dynatrace.com",
+    "*.apps.dynatrace.com",
+    "*.dynatracelabs.com",
+    "sso.dynatrace.com",
+    "api.dynatrace.com"
+  ],
+  "displayName": "Dynatrace",
+  "description": "Full-stack observability. Browse hosts, services, process groups, web applications and Kubernetes clusters with their metrics and logs, triage problems, manage SLOs, synthetic monitors, alerting profiles, maintenance windows and access tokens, run DQL against Grail, and track platform subscription cost.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#1496FF\"/><path transform=\"translate(17,17) scale(2.75)\" fill=\"#FFFFFF\" d=\"M9.372 0c-.31.006-.93.09-1.521.654-.872.824-5.225 4.957-6.973 6.617-.79.754-.72 1.595-.72 1.664v.377c.067-.292.187-.5.427-.825.496-.616 1.3-.788 1.627-.822a64.238 64.238 0 01.002 0 64.238 64.238 0 016.528-.55c4.335-.136 7.197.226 7.197.226l6.085-5.794s-3.188-.6-6.82-1.027a93.4 93.4 0 00-5.64-.514c-.02 0-.09-.008-.192-.006zm13.56 2.508l-6.066 5.79s.222 2.881-.137 7.2c-.189 2.45-.584 4.866-.875 6.494-.052.326-.256 1.114-.925 1.594-.29.198-.49.295-.748.363 1.546-.51 1.091-7.047 1.091-7.047-4.335.137-7.214-.223-7.214-.223l-6.085 5.793s3.223.634 6.856 1.045c2.056.24 4.833.429 5.227.463.023 0 .045-.007.068-.012-.013.003-.022.009-.035.012.138 0 .26.015.38.015.084 0 .924.105 1.712-.648 1.748-1.663 6.084-5.81 6.94-6.634.789-.754.72-1.594.72-1.68a81.846 81.846 0 00-.206-5.654 101.75 101.75 0 00-.701-6.872zM3.855 8.306c-1.73.002-3.508.208-3.696 1.021.017 1.216.05 3.137.205 5.28.24 3.65.703 6.887.703 6.887l6.083-5.79c-.017.016-.24-2.88.12-7.2 0 0-1.684-.201-3.416-.2z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "environmentUrl",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Environment URL",
+      "description": "The address of your Dynatrace environment, as shown in the browser: https://<id>.apps.dynatrace.com or https://<id>.live.dynatrace.com for SaaS, https://<host>/e/<environment-id> for Managed or an Environment ActiveGate.",
+      "sensitive": false,
+      "placeholder": "https://abc12345.apps.dynatrace.com"
+    },
+    {
+      "key": "apiToken",
+      "label": "Access Token",
+      "description": "A classic access token (dt0c01.…). In Dynatrace open Access Tokens, select Generate new token and add the scopes listed under Check credentials: entities.read, problems.read/write, metrics.read, slo.read/write, ExternalSyntheticIntegration, settings.read/write, apiTokens.read/write and logs.read.",
+      "sensitive": true,
+      "placeholder": "dt0c01.ABC123…",
+      "helpLink": {
+        "label": "Create an access token",
+        "url": "https://docs.dynatrace.com/docs/manage/identity-access-management/access-tokens-and-oauth-clients/access-tokens"
+      }
+    },
+    {
+      "key": "platformToken",
+      "label": "Platform Token (optional)",
+      "description": "A platform token (dt0s16.…) for DQL against Grail and Grail logs. Create it at myaccount.dynatrace.com, Platform tokens, for this environment with storage:buckets:read plus the storage:*:read scopes for the data you want to query (logs, events, bizevents, spans, metrics, entities). Not available on Managed.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "dt0s16.ABC123…",
+      "helpLink": {
+        "label": "Create a platform token",
+        "url": "https://docs.dynatrace.com/docs/manage/identity-access-management/access-tokens-and-oauth-clients/platform-tokens"
+      }
+    },
+    {
+      "key": "accountUuid",
+      "label": "Account UUID (for cost)",
+      "description": "Only needed for platform subscription cost. The UUID in the address bar of Account Management (myaccount.dynatrace.com/…/<uuid>).",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "12345678-abcd-…"
+    },
+    {
+      "key": "oauthClientId",
+      "label": "OAuth Client ID (for cost)",
+      "description": "An OAuth client from Account Management, Identity & access management, OAuth clients, with the View usage and consumption (account-uac-read) account permission.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "dt0s02.ABC123"
+    },
+    {
+      "key": "oauthClientSecret",
+      "label": "OAuth Client Secret (for cost)",
+      "description": "The secret shown once when the OAuth client is created.",
+      "sensitive": true,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "dt0s02.ABC123.…"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 5
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "entities",
+        "label": "Monitored entities",
+        "description": "List hosts, process groups, services, applications and Kubernetes clusters.",
+        "requiredPermissions": [
+          {
+            "id": "entities.read",
+            "label": "entities.read"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "problems",
+        "label": "Problems",
+        "description": "List problems; comment on and close them.",
+        "requiredPermissions": [
+          {
+            "id": "problems.read",
+            "label": "problems.read"
+          },
+          {
+            "id": "problems.write",
+            "label": "problems.write"
+          }
+        ]
+      },
+      {
+        "id": "metrics",
+        "label": "Metrics",
+        "description": "Chart host, service, application and synthetic metrics.",
+        "requiredPermissions": [
+          {
+            "id": "metrics.read",
+            "label": "metrics.read"
+          }
+        ]
+      },
+      {
+        "id": "slo",
+        "product": "observability",
+        "label": "Service-level objectives",
+        "description": "List, create, edit and delete SLOs.",
+        "requiredPermissions": [
+          {
+            "id": "slo.read",
+            "label": "slo.read"
+          },
+          {
+            "id": "slo.write",
+            "label": "slo.write"
+          }
+        ]
+      },
+      {
+        "id": "synthetic",
+        "product": "observability",
+        "label": "Synthetic monitors",
+        "description": "List, create, turn off and on, and delete synthetic monitors.",
+        "requiredPermissions": [
+          {
+            "id": "ExternalSyntheticIntegration",
+            "label": "ExternalSyntheticIntegration"
+          }
+        ]
+      },
+      {
+        "id": "settings",
+        "label": "Alerting profiles and maintenance windows",
+        "description": "Read and change Settings 2.0 objects.",
+        "requiredPermissions": [
+          {
+            "id": "settings.read",
+            "label": "settings.read"
+          },
+          {
+            "id": "settings.write",
+            "label": "settings.write"
+          }
+        ]
+      },
+      {
+        "id": "tokens",
+        "label": "Access tokens",
+        "description": "List, rename, turn off and revoke access tokens.",
+        "requiredPermissions": [
+          {
+            "id": "apiTokens.read",
+            "label": "apiTokens.read"
+          },
+          {
+            "id": "apiTokens.write",
+            "label": "apiTokens.write"
+          }
+        ]
+      },
+      {
+        "id": "logs",
+        "label": "Logs",
+        "description": "Read a host's or service's logs (without a platform token).",
+        "requiredPermissions": [
+          {
+            "id": "logs.read",
+            "label": "logs.read"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Access token scopes",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://api.status.io/1.0/status/546d8cb6af8407b6730000cb",
+    "format": "custom-json",
+    "statusPageUrl": "https://status.dynatrace.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 5
+  }
+}

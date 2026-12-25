@@ -1,0 +1,95 @@
+import { readJson, jsonValue, indexBy } from "std/json"
+import { join, toLower, toUpper, len, substring } from "std/str"
+import { map, slice, sorted } from "std/collections"
+import { max, fixed, parseNumber } from "std/math"
+import { numberText, compareLabels } from "std/intl"
+import { scoreBadge, tierLabel } from "./scoreData"
+import { objectiveLabels } from "../slos/objectives"
+import { strings, textOr } from "../records"
+
+func serviceRow(service: Json, cards: Json) Json {
+    team := service.text("ownerTeam")
+    var names: string[] = []
+    if team != "" { names.push(team) }
+    var terms = [service.text("name"),service.text("slug"),team,service.text("description")]
+    for owner in service.rows("owners") {
+        value := owner.get("name").present() ? owner.text("name") : owner.get("email").present() ? owner.text("email") : owner.text("userId")
+        if value != "" { names.push(value) }
+        terms.push(owner.text("name") + " " + owner.text("email"))
+    }
+    onCall := service.text("onCallScheduleName")
+    by := (names.length > 0 ? "Owned by " + join(names,", ") : "No owner") + (onCall == "" ? "" : " · On call: " + onCall)
+    scores := service.rows("scores")
+    var badges: Json[] = []
+    for item in scores {
+        badges.push(scoreBadge(item,cards).set("label",scores.length > 1 ? item.text("scorecardName") : ""))
+    }
+    return Json {
+        id: service.get("id"), name: service.get("name"), tier: service.get("tier").present() ? service.get("tier") : jsonValue("none"),
+        tierLabel: tierLabel(service), memberCount: service.get("memberCount"), search: toLower(join(terms," ")), by, badges
+    }
+}
+
+export func serviceList(raw: string, definitions: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    cards := indexBy(readJson(definitions).rows("scorecards"),"id")
+    items := sorted(data.rows("services"),(a: Json,b: Json) => compareLabels(a.text("name"),b.text("name")))
+    return Json { services: map(items,(row: Json) => serviceRow(row,cards)) }.encode()
+}
+
+func amount(value: number, currency: string) string {
+    label := numberText(value,"en-US",currency,0,0)
+    if label != "" && currency != "" { return label }
+    return fixed(value,0) + " " + currency
+}
+
+func serviceCost(cost: Json) string {
+    if !cost.flag("available") { return "" }
+    totals := cost.rows("totals")
+    if totals.length == 0 { return "No per-resource cost" }
+    return join(map(totals,(item: Json) => amount(item.num("amount"),item.text("currency")))," + ")
+}
+
+func objective(row: Json) Json {
+    budget := row.get("budgetRemaining")
+    label := budget.present() ? "" + parseNumber(fixed(budget.asNum()*100,1)) + "% budget left" : ""
+    return row.merge(Json { state: objectiveLabels().get(row.text("status")), budget: label })
+}
+
+func change(row: Json) Json {
+    labels := Json { created: "Created", deleted: "Deleted", updated: "Updated" }
+    fields := strings(row.rows("fields"))
+    changed := join(slice(fields,0,4),", ") + (fields.length > 4 ? ", …" : "")
+    return row.merge(Json { caption: labels.text(row.text("changeKind")) + ": " + row.text("resourceName"), changed })
+}
+
+func issue(row: Json) Json {
+    severity := row.text("severity")
+    return row.set("severityLabel",toUpper(substring(severity,0,1)) + substring(severity,1,len(severity)))
+}
+
+export func serviceSummary(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    cost := data.get("cost")
+    service := data.get("service")
+    findings := data.get("findings")
+    posture := findings.get("posture").rows("items")
+    currency := service.text("budgetCurrency")
+    showBudget := cost.flag("available") && service.get("monthlyBudget").present() && currency != ""
+    labels := Json {
+        unprotected: "Not backed up", "rpo-breach": "Backup older than policy",
+        "retention-below-policy": "Retention below policy", "drill-stale": "Restore drill out of date",
+        "drill-failed": "Restore drill failed", "drill-never": "Never restore-tested"
+    }
+    kinds := Json { posture: "posture findings", orphans: "orphaned resources", backups: "backup coverage" }
+    return data.merge(Json {
+        total: serviceCost(cost), budget: showBudget ? amount(service.num("monthlyBudget"),currency) : "",
+        slos: map(data.rows("slos"),(row: Json) => objective(row)),
+        changes: map(slice(data.rows("recentChanges"),0,10),(row: Json) => change(row)),
+        issues: map(slice(posture,0,8),(row: Json) => issue(row)), extra: max(0,posture.length-8),
+        backups: map(findings.rows("backups"),(row: Json) => row.set("label",textOr(labels.text(row.text("kind")),row.text("kind")))),
+        unavailable: join(map(findings.rows("unavailable"),(v: Json) => kinds.text(v.asText())),", ")
+    }).encode()
+}

@@ -1,0 +1,145 @@
+import { Bytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { hmacSha256Raw, timingSafeEqual } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { floor } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, indexOf, len, replace, startsWith, substring, trim } from "std/str"
+import { resolveUrl, withQueryParam } from "std/url"
+import { gitForgeBase } from "./git_forge"
+
+// How a browser is passed between the Git forge and here: the forge signs who
+// is buying what, and gets the browser back once Stripe is done with it.
+
+const LARGEST_WHOLE = 9007199254740991
+
+export struct Handoff {
+    // What the forge asked for, or null when the token is refused.
+    claims: Json
+    // malformed, signature or expired.
+    refused: string
+    // Why no token can be checked at all.
+    problem: string
+}
+
+func turnedDown(why: string) Handoff { return Handoff { claims: jsonValue(null), refused: why, problem: "" } }
+
+func bytesIn(text: string) Bytes {
+    if !testPattern("^[A-Za-z0-9_-]*$", "", text) || len(text) % 4 == 1 { return noBytes() }
+    var padded = replace(replace(text, "-", "+"), "_", "/")
+    for len(padded) % 4 != 0 { padded = padded + "=" }
+    return fromBase64(padded)
+}
+
+func hasControls(text: string) bool { return testPattern("[\\x00-\\x1f\\x{7f}-\\x{9f}]", "", text) }
+
+// The address becomes a redirect, so it must not name another site.
+func isForgePath(path: string) bool { return startsWith(path, "/") && !startsWith(path, "//") && !contains(path, "\\") && !hasControls(path) }
+
+// The label is part of what is signed, so one kind never passes for another.
+func verified(key: string, label: string, prefix: string, longest: number, token: string, now: number, read: (body: Json) => Json) Handoff {
+    if len(token) > longest || !startsWith(token, prefix) { return turnedDown("malformed") }
+    body := substring(token, len(prefix), len(token))
+    dot := indexOf(body, ".")
+    if dot <= 0 { return turnedDown("malformed") }
+    payload := substring(body, 0, dot)
+    signature := bytesIn(substring(body, dot + 1, len(body)))
+    said := bytesIn(payload)
+    if signature.size() != 32 || !said.present() { return turnedDown("malformed") }
+    if len(key) < 32 { return Handoff { claims: jsonValue(null), refused: "", problem: "GIT_JOB_TOKEN_KEY must be at least 32 characters" } }
+    if !timingSafeEqual(signature.base64(), hmacSha256Raw(utf8(key), utf8(label + payload)).base64()) { return turnedDown("signature") }
+    if !said.validUtf8() { return turnedDown("malformed") }
+    given := readJson(said.text())
+    if given.kind() != "object" || given.get("v").kind() != "number" || given.num("v") != 1 { return turnedDown("malformed") }
+    claims := read(given)
+    ends := given.get("exp")
+    if !claims.present() || ends.kind() != "number" { return turnedDown("malformed") }
+    until := ends.asNum()
+    if floor(until) != until || until > LARGEST_WHOLE || until < 0 - LARGEST_WHOLE { return turnedDown("malformed") }
+    return until <= floor(now / 1000) ? turnedDown("expired") : Handoff { claims, refused: "", problem: "" }
+}
+
+func isField(value: Json) bool { return value.kind() == "string" && len(value.asText()) > 0 && len(value.asText()) <= 100 }
+
+func isId(value: Json) bool { return isField(value) && testPattern("^[A-Za-z0-9_-]+$", "", value.asText()) }
+
+func isOrgName(value: Json) bool {
+    if value.kind() != "string" { return false }
+    name := value.asText()
+    return name != "" && name == trim(name) && len(name) <= 100 && !hasControls(name)
+}
+
+// { holdId, userId }
+export func usernameHandoff(key: string, token: string, now: number) Handoff {
+    return verified(key, "infrawrench git username checkout token v1\n", "iwu_", 512, token, now, (body: Json) =>
+        isField(body.get("hold")) && isField(body.get("user")) ? Json { holdId: body.get("hold"), userId: body.get("user") } : jsonValue(null)
+    )
+}
+
+// { organizationId, userId, name, returnPath }
+export func workspaceHandoff(key: string, token: string, now: number) Handoff {
+    return verified(key, "infrawrench git workspace checkout token v1\n", "iww_", 4096, token, now, (body: Json) => {
+        back := body.get("back")
+        if !isId(body.get("org")) || !isId(body.get("user")) || !isOrgName(body.get("name")) { return jsonValue(null) }
+        if back.kind() != "string" || len(back.asText()) > 400 || !isForgePath(back.asText()) { return jsonValue(null) }
+        return Json { organizationId: body.get("org"), userId: body.get("user"), name: body.get("name"), returnPath: back }
+    })
+}
+
+func forgePage(path: string, otherwise: string, param: string, state: string) string {
+    base := gitForgeBase()
+    home := resolveUrl(base, "").text("origin")
+    var page = resolveUrl(isForgePath(path) ? path : otherwise, base)
+    if page.text("origin") != home { page = resolveUrl(otherwise, base) }
+    return withQueryParam(page.text("href"), param, state)
+}
+
+// Where the browser goes on the forge, and what the page there is told:
+// return, cancelled, expired or unavailable, and failed for a workspace that
+// was paid for and could not be made. "" when GIT_BASE_URL is not an address.
+export func usernamePage(path: string, state: string) string { return forgePage(path, "/onboarding/username", "checkout", state) }
+
+export func workspacePage(path: string, state: string) string { return forgePage(path, "/settings/organisations", "workspace", state) }
+
+[cfg(test)]
+mod tests {
+    import { set as envSet } from "std/env"
+    import { assert, assertEq } from "std/testing"
+
+    const KEY = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+
+    func urlText(base64: string) string { return replace(replace(replace(base64, "+", "-"), "/", "_"), "=", "") }
+
+    func signed(prefix: string, label: string, body: Json) string {
+        payload := urlText(utf8(body.encode()).base64())
+        return prefix + payload + "." + urlText(hmacSha256Raw(utf8(KEY), utf8("infrawrench git " + label + " checkout token v1\n" + payload)).base64())
+    }
+
+    [test]
+    func only_the_forges_own_unexpired_token_is_believed() {
+        hold := Json { v: 1, hold: "h", user: "u", exp: 1000 }
+        good := signed("iwu_", "username", hold)
+        assertEq(usernameHandoff(KEY, good, 999999).claims.encode(), "{\"holdId\":\"h\",\"userId\":\"u\"}")
+        assertEq(usernameHandoff(KEY, good, 1000000).refused, "expired")
+        assertEq(usernameHandoff(KEY + "x", good, 1).refused, "signature")
+        assert(usernameHandoff("short", good, 1).problem != "")
+        // Signed, but as the other kind.
+        assertEq(usernameHandoff(KEY, signed("iwu_", "workspace", hold), 1).refused, "signature")
+        assertEq(usernameHandoff(KEY, signed("iwu_", "username", hold.set("v", jsonValue(2))), 1).refused, "malformed")
+        assertEq(usernameHandoff(KEY, good + ".", 1).refused, "malformed")
+        work := Json { v: 1, org: "o-1", user: "u", name: "Acme", back: "/a?b=c", exp: 1000 }
+        assertEq(workspaceHandoff(KEY, signed("iww_", "workspace", work), 1).claims.text("returnPath"), "/a?b=c")
+        for bad in [work.set("back", jsonValue("//evil.test")), work.set("name", jsonValue("Acme ")), work.set("org", jsonValue("o/1"))] {
+            assertEq(workspaceHandoff(KEY, signed("iww_", "workspace", bad), 1).refused, "malformed")
+        }
+    }
+
+    [test]
+    func a_browser_only_goes_back_to_the_forge() {
+        envSet("GIT_BASE_URL", "https://forge.test/")
+        assertEq(usernamePage("/settings?a=1&checkout=old#x", "return"), "https://forge.test/settings?a=1&checkout=return#x")
+        for away in ["", "//evil.test/x", "https://evil.test", "/\\evil.test", "/\t/evil.test", "settings"] {
+            assertEq(usernamePage(away, "expired"), "https://forge.test/onboarding/username?checkout=expired")
+        }
+        envSet("GIT_BASE_URL", "")
+    }
+}

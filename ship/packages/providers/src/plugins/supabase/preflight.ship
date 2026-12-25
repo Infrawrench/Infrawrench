@@ -1,0 +1,104 @@
+import { jsonValue } from "std/json"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sbGet } from "./api"
+import { fetchProjects, isRunning } from "./listers"
+
+func tokensUrl() string {
+    return "https://supabase.com/dashboard/account/tokens"
+}
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func probeResult(capabilityId: string, perms: Json[], res: Json) Json {
+    if res.flag("ok") {
+        return Json { capabilityId, status: "ok" }
+    }
+    st := res.num("status")
+    if st == 401 || st == 403 {
+        return Json {
+            capabilityId,
+            status: "missing",
+            missingPermissions: perms,
+            helpLink: Json { label: "Access tokens", url: tokensUrl() }
+        }
+    }
+    return Json {
+        capabilityId,
+        status: "unknown",
+        message: res.text("error")
+    }
+}
+
+func skipCheck(capabilityId: string) Json {
+    return Json {
+        capabilityId,
+        status: "unknown",
+        message: "No running project to test against."
+    }
+}
+
+export func verifySupabaseCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    invPerms := [
+        perm("organizations:read", "organizations:read"),
+        perm("projects:read", "projects:read")
+    ]
+    var projects: Json[] = []
+    orgsRes := sbGet(ctx, httpService, "/v1/organizations", Json {})
+    var invRes = orgsRes
+    if orgsRes.flag("ok") {
+        projsRes := fetchProjects(ctx, httpService)
+        invRes = projsRes
+        if projsRes.flag("ok") {
+            projects = projsRes.rows("items")
+        }
+    }
+    inventory := probeResult("inventory", invPerms, invRes)
+
+    var target = jsonValue(null)
+    for p in projects {
+        if isRunning(p) {
+            target = p
+            break
+        }
+    }
+    if !target.present() {
+        return Json {
+            checks: [
+                inventory,
+                skipCheck("keys"),
+                skipCheck("functions"),
+                skipCheck("database"),
+                skipCheck("observability")
+            ]
+        }
+    }
+
+    base := "/v1/projects/" + pathEncode(target.text("ref"))
+    keysCheck := probeResult(
+        "keys",
+        [perm("secrets:read", "secrets:read (API keys)")],
+        sbGet(ctx, httpService, base + "/api-keys", Json {})
+    )
+    fnCheck := probeResult(
+        "functions",
+        [perm("edge_functions:read", "edge_functions:read")],
+        sbGet(ctx, httpService, base + "/functions", Json {})
+    )
+    dbCheck := probeResult(
+        "database",
+        [perm("database:read", "database:read / database:write")],
+        sbGet(ctx, httpService, base + "/config/database/pooler", Json {})
+    )
+    obsCheck := probeResult(
+        "observability",
+        [perm("analytics:read", "analytics:read (logs and metrics)")],
+        sbGet(ctx, httpService, base + "/analytics/endpoints/usage.api-requests-count", Json {})
+    )
+    return Json {
+        checks: [inventory, keysCheck, fnCheck, dbCheck, obsCheck],
+        identity: "" + projects.length + " project(s)"
+    }
+}

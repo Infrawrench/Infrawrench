@@ -1,0 +1,221 @@
+import { matchPath, queryParam } from "std/router"
+import { watch } from "std/signal"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { loadRoleSettings, loadRoleDashboards } from "../components/settings/team/roles"
+import { parseDisabledProducts } from "@infrawrench/ship-ui-core/products"
+import { readJson, jsonArrayItems, jsonField } from "std/json"
+import { statsQuery } from "../components/settings/ai/model"
+import { policyFailure } from "../components/settings/appPolicy"
+import { parseUserProfile } from "@infrawrench/ship-ui-core/profile"
+import { findSettingsSection, settingsSectionItems } from "@infrawrench/ship-ui-core/settings"
+import {
+    loadAllocationOptions,
+    loadNotificationData,
+    loadSettingsRawJson,
+    loadVisibilityOptions,
+} from "@infrawrench/ship-ui-core/settings-api"
+import { orgRequest } from "../components/organization"
+import { isAccessSetting } from "../components/settings/access/requests"
+import { isOperationsSetting } from "../components/settings/operations"
+import { isCostSetting } from "../components/settings/costs/access"
+import { loadAccessKeys } from "../components/settings/keys/model"
+import { loadTeamDirectory } from "../components/settings/team/model"
+import { accountOverview, readProfile } from "../components/settings/profile/model"
+import { Workspace } from "../state/Workspace"
+
+export func watchSettings(app: Workspace) {
+    watch(() => {
+        settingsSection := findSettingsSection(queryParam(app.nav.route, "section")).key
+        // A section belongs to the URL, so history and tab changes reload the same data
+        // as a click in the settings navigation. Discard late results after a switch.
+        notificationScope := settingsSection == "paging" && matchPath("/settings",app.nav.route) && app.session.orgId != "" ? app.session.orgId + "/" + app.session.revision : ""
+        if notificationScope != app.settings.notificationScope {
+            app.settings.notificationScope = notificationScope
+            app.settings.notificationDrafts = Json {}
+            app.settings.notificationView = "Slack"
+            app.settings.notificationChannel = "Slack"
+            app.settings.notificationFeedback = Json {}
+        }
+        settingsKey := matchPath("/settings", app.nav.route) && app.session.orgId != "" ? app.session.orgId + ":" + settingsSection + (settingsSection == "paging" ? ":" + app.settings.notificationView : "") : ""
+        if app.settings.loaded != settingsKey {
+            app.settings.notificationFeedback = Json {}
+            // Editors on separate tabs unmount when leaving. Channel forms
+            // stay available while switching between connections.
+            if app.settings.notificationView != "Event subscriptions" { app.settings.notificationDrafts = app.settings.notificationDrafts.dropKey("Event subscriptions") }
+            if app.settings.notificationView != "Routing" { app.settings.notificationDrafts = app.settings.notificationDrafts.dropKey("Routing") }
+            app.profile.access = Json {}
+            app.profile.securityIntent = Json {}
+            app.profile.emailDialog = false
+            app.profile.pendingEmail = ""
+            app.profile.saving = false
+            app.profile.feedback = ""
+            app.profile.loadIssue = ""
+            app.profile.passwordBusy = false
+            app.profile.passwordIssue = ""
+            app.profile.resending = false
+            app.profile.busy = false
+            app.profile.revision = app.profile.revision + 1
+            app.team.directory = Json {}
+            app.team.roleMode = ""
+            app.team.roleSaving = false
+            app.settings.rawJson = ""
+            app.ai.pending = ""
+            app.ai.problem = ""
+            app.settings.billingBusy = false
+            app.settings.appsIssue = ""
+            app.settings.editor = ""
+            app.allocation.rules = ""
+            app.allocation.scopeSaving = false
+            app.allocation.scopeFailure = ""
+            app.currency.pending = ""
+            app.currency.failure = ""
+            app.currency.import = ""
+            app.currency.importIssue = ""
+            app.currency.previewCsv = ""
+            app.currency.version = 0
+            app.currency.action = ""
+            app.allocation.policyReport = ""
+            app.allocation.policySaving = false
+            app.allocation.policyVersion = 0
+            app.allocation.policyError = ""
+            app.allocation.busy = false
+            app.allocation.added = ""
+            app.allocation.virtualRequest = app.allocation.virtualRequest + 1
+            app.settings.gitBusy = false
+            app.settings.gitIssue = ""
+            app.settings.gitRepositories = ""
+            app.settings.configExport = Json {}
+            app.settings.configBusy = false
+            app.settings.configIssue = ""
+            app.settings.configPreview = ""
+            app.settings.revision = app.settings.revision + 1
+            app.settings.loaded = settingsKey
+            // These panels own their filtered reads and refresh clocks.
+            app.settings.loading = settingsKey != "" && !isCostSetting(settingsSection) && !isAccessSetting(settingsSection) && !isOperationsSetting(settingsSection) && settingsSection != "jit-access"
+            if app.settings.loading {
+                oid := app.session.orgId
+                tok := app.session.token
+                key := settingsSection
+                view := app.settings.notificationView
+                request := app.settings.revision
+                spawn (() => {
+                    if key == "" {
+                        result := readProfile(tok)
+                        if request == app.settings.revision && tok == app.session.token {
+                            app.profile.loadIssue = result.text("error")
+                            app.profile.details = parseUserProfile(result.encode())
+                            if result.text("error") == "" {
+                                spawn (() => {
+                                    overview := accountOverview(tok)
+                                    if request == app.settings.revision { app.profile.access = overview }
+                                })()
+                            }
+                        }
+                    } else if key == "apps" {
+                        rev := app.session.policyRevision
+                        policy := orgRequest(oid,tok,"GET","/products","")
+                        if request == app.settings.revision && rev == app.session.policyRevision && !app.session.savingApps {
+                            failure := policyFailure(readJson(policy),false)
+                            app.settings.appsIssue = failure
+                            if failure == "" { app.session.disabledProducts = parseDisabledProducts(policy) }
+                        }
+                    } else if key == "paging" {
+                        data := view == "Event subscriptions" && !hasOrgPermission(app.session.grants,"org:settings:write") ? "{}" : loadNotificationData(oid, tok, view)
+                        if request == app.settings.revision { app.settings.rawJson = data }
+                    } else if key == "ai-attribution" {
+                        kinds := orgRequest(oid,tok,"GET","/ai-attribution/source-kinds","")
+                        sources := orgRequest(oid,tok,"GET","/ai-attribution/sources","")
+                        dimensions := orgRequest(oid,tok,"GET","/ai-attribution/dimensions","")
+                        stats := orgRequest(oid,tok,"GET",statsQuery("30",""),"")
+                        dimension := readJson(dimensions).get("dimensions").at(0).text("key")
+                        spend := dimension == "" ? "" : orgRequest(oid,tok,"GET",statsQuery("30",dimension),"")
+                        if request == app.settings.revision && oid == app.session.orgId && tok == app.session.token {
+                            for result in [kinds,sources,dimensions] {
+                                if app.ai.problem == "" && jsonField(result,"error") != "" { app.ai.problem = jsonField(result,"error") }
+                            }
+                            app.ai.kinds = kinds
+                            app.ai.dimensions = dimensions
+                            app.ai.locations = ""
+                            app.ai.stats = stats
+                            app.ai.spend = spend
+                            app.settings.rawJson = sources
+                        }
+                    } else if key == "github-issues" || key == "jira" || key == "linear" || key == "pr-checks" {
+                        // The panels load their optional pickers independently of the connection.
+                        raw := orgRequest(oid,tok,"GET","/" + key,"")
+                        if request == app.settings.revision { app.settings.rawJson = raw }
+                    } else if key == "billing" {
+                        status := loadSettingsRawJson(oid,tok,"/billing/status")
+                        program := loadSettingsRawJson(oid,tok,"/billing/open-source")
+                        if request == app.settings.revision {
+                            app.settings.rawJson = "{\"status\":" + (status == "" ? "null" : status) + ",\"program\":" + (program == "" ? "null" : program) + "}"
+                        }
+                    } else if key == "tag-policy" {
+                        report := orgRequest(oid,tok,"GET","/tag-policy/compliance","")
+                        var centres = "[]"
+                        var rules = "[]"
+                        var options = "{}"
+                        if hasOrgPermission(app.session.grants,"costs:read") {
+                            centres = loadSettingsRawJson(oid,tok,"/cost-centres")
+                            rules = loadSettingsRawJson(oid,tok,"/cost-centres/rules")
+                            options = loadAllocationOptions(oid,tok,hasOrgPermission(app.session.grants,"costs:write") && jsonArrayItems(centres).length > 0)
+                        }
+                        if request == app.settings.revision && oid == app.session.orgId && tok == app.session.token {
+                            app.allocation.rules = rules
+                            app.allocation.policyReport = report
+                            app.settings.rawJson = Json { centres: readJson(centres), options: readJson(options) }.encode()
+                        }
+                    } else if key == "roles" {
+                        data := loadRoleSettings(oid, tok)
+                        if request == app.settings.revision && oid == app.session.orgId && tok == app.session.token {
+                            app.team.roles = data
+                            if data.permissions != "" {
+                                spawn (() => {
+                                    full := loadRoleDashboards(oid,tok,data)
+                                    if request == app.settings.revision && oid == app.session.orgId && tok == app.session.token {
+                                        app.team.roles = full
+                                    }
+                                })()
+                            }
+                        }
+                    } else if key == "team" {
+                        directory := loadTeamDirectory(oid,tok)
+                        if request == app.settings.revision { app.team.directory = directory }
+                    } else if key == "api-keys" || key == "ssh-keys" {
+                        keys := loadAccessKeys(oid,tok,key)
+                        if request == app.settings.revision { app.settings.rawJson = keys }
+                    } else if key == "cost-visibility" {
+                        data := loadVisibilityOptions(oid,tok)
+                        if request == app.settings.revision { app.settings.rawJson = data }
+                    } else if key == "git" {
+                        overview := orgRequest(oid,tok,"GET","/git","")
+                        repos := orgRequest(oid,tok,"GET","/git/repositories","")
+                        if request == app.settings.revision {
+                            app.settings.rawJson = overview
+                            app.settings.gitRepositories = repos
+                            if jsonField(overview,"error") == "" {
+                                app.settings.forgeRevision = app.settings.forgeRevision + 1
+                                app.settings.forgeVisible = jsonField(overview,"forgeUrl") != ""
+                                app.settings.forgeUrl = jsonField(jsonField(overview,"namespace"),"url")
+                            }
+                        }
+                    } else if key == "jira" || key == "linear" {
+                        connection := orgRequest(oid,tok,"GET","/" + key,"")
+                        if request == app.settings.revision { app.settings.rawJson = connection }
+                    } else if key == "config" {
+                        // Export only the sections requested by the user.
+                        if request == app.settings.revision { app.settings.rawJson = "" }
+                    } else {
+                        info := findSettingsSection(key)
+                        raw := loadSettingsRawJson(oid, tok, info.apiPath)
+                        if request == app.settings.revision {
+                            app.settings.rawJson = raw
+                            app.settings.items = settingsSectionItems(raw, key)
+                        }
+                    }
+                    if request == app.settings.revision { app.settings.loading = false }
+                })()
+            }
+        }
+    })
+}

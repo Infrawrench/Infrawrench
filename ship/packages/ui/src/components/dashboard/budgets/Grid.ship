@@ -1,0 +1,64 @@
+import { readJson, indexBy } from "std/json"
+import { map } from "std/collections"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { BudgetRow } from "../BudgetCard"
+import { budgetTree } from "./overview"
+
+func placementLabel(boards: Json[]) string {
+    if boards.length == 0 { return "On no dashboard" }
+    if boards.length == 1 { return "On " + boards[0].text("dashboardName") }
+    return "On " + boards.length + " dashboards"
+}
+
+func BudgetEntry(card: DashboardCardItem, trackers: Json, onFile: (finding: Json) => void, entry: Json, toggle: () => void, edit: () => void,
+    openDashboard: (id: string, name: string) => void, action: (request: Json) => void) {
+    budget := readJson(card.detail)
+    boards := entry.rows("placements")
+    depth := entry.num("depth")
+    indent := depth == 0 ? "" : " border-l border-border pl-3" + (depth == 1 ? "" : depth == 2 ? " ml-3" : " ml-6")
+    return (
+        <div class={"flex flex-col gap-1.5 min-w-0" + indent}>
+            <BudgetRow card={card} trackers={trackers} onFile={onFile} onEdit={edit} explain={(id: string) => {
+                event := indexBy(budget.rows("currentMonthEvents"),"id").get(id)
+                if event.present() { action(Json { kind: "note", budget, event }) }
+            }} />
+            <div class="flex items-center justify-between gap-2 px-1 text-xs text-on-surface-faint">
+                {boards.length == 1 ? (
+                    <button class="truncate hover:text-on-surface-secondary underline" title={"Open " + boards[0].text("dashboardName")}
+                        onClick={() => { openDashboard(boards[0].text("dashboardId"),boards[0].text("dashboardName")) }}>{placementLabel(boards)}</button>
+                ) : <span class="truncate">{placementLabel(boards)}</span>}
+                <div class="flex items-center gap-2 shrink-0">
+                    <button class="hover:text-on-surface-secondary underline" onClick={() => { action(Json { kind: "place", budget }) }}>Dashboards</button>
+                    <button class="hover:text-danger underline" onClick={() => { action(Json { kind: "delete", budget }) }}>Delete</button>
+                </div>
+            </div>
+            {entry.num("count") > 0 ? (
+                <button class="self-start px-1 text-xs text-on-surface-secondary hover:text-on-surface" ariaExpanded={entry.flag("open")} onClick={toggle}>
+                    {(entry.flag("open") ? "▾ " : "▸ ") + entry.num("count") + " child budgets"}
+                </button>
+            ) : null}
+        </div>
+    )
+}
+
+export func BudgetGrid(org: string, trackers: Json, onFile: (finding: Json) => void, cards: DashboardCardItem[], edit: (card: DashboardCardItem) => void,
+    openDashboard: (id: string, name: string) => void, action: (request: Json) => void) {
+    var owner = ""
+    var expanded = Json {}
+    if owner != org { owner = org; expanded = Json {} }
+    budgets := map(cards,(card: DashboardCardItem,i: number) => readJson(card.detail).set("index",i))
+    groups := budgetTree(budgets,expanded)
+    return (
+        <div class="grid grid-cols-2 gap-4 items-start">
+            {groups.map((group) => (
+                <div class="flex flex-col gap-3 min-w-0">
+                    {group.rows("entries").map((entry) => (
+                        <BudgetEntry trackers={trackers} onFile={onFile} card={cards[entry.num("index")]} entry={entry} openDashboard={openDashboard} action={action}
+                            edit={() => { edit(cards[entry.num("index")]) }}
+                            toggle={() => { expanded = expanded.set(entry.text("id"),!entry.flag("open")) }} />
+                    ))}
+                </div>
+            ))}
+        </div>
+    )
+}

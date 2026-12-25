@@ -1,0 +1,77 @@
+import { trim } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func profilePlaceholder() Json {
+    return Json {
+        name: "DATABRICKS_PROFILE",
+        description: "The ~/.databrickscfg profile for this workspace"
+    }
+}
+
+func makePair(stopCmd: string, stopDesc: string, startCmd: string, startDesc: string) Json[] {
+    profile := " --profile \"$DATABRICKS_PROFILE\""
+    return [
+        Json {
+            tool: "databricks",
+            command: stopCmd + profile,
+            description: stopDesc,
+            destructive: false,
+            placeholders: [profilePlaceholder()]
+        },
+        Json {
+            tool: "databricks",
+            command: startCmd + profile,
+            description: startDesc,
+            destructive: false,
+            placeholders: [profilePlaceholder()]
+        }
+    ]
+}
+
+func resourceIdOrField(resource: Json, fieldKey: string) string {
+    if fieldKey != "" {
+        val := remediationField(resource.get("fields"), fieldKey)
+        if val != "" { return val }
+    }
+    return trim(resource.text("externalId"))
+}
+
+export func databricksRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "databricks-cluster" {
+        id := resourceIdOrField(resource, "clusterId")
+        if id == "" { return [] }
+        return makePair(
+            "databricks clusters delete " + shellQuote(id),
+            "Terminate the cluster; its configuration and id are kept so it can be started again.",
+            "databricks clusters start " + shellQuote(id),
+            "Start the terminated cluster with its previous configuration."
+        )
+    }
+    if rtId == "databricks-sql-warehouse" {
+        id := resourceIdOrField(resource, "warehouseId")
+        if id == "" { return [] }
+        return makePair(
+            "databricks warehouses stop " + shellQuote(id),
+            "Stop the SQL warehouse so it stops billing DBUs.",
+            "databricks warehouses start " + shellQuote(id),
+            "Start the SQL warehouse."
+        )
+    }
+    if rtId == "databricks-app" {
+        fName := remediationField(resource.get("fields"), "name")
+        name := fName != "" ? fName : resourceIdOrField(resource, "")
+        if name == "" { return [] }
+        return makePair(
+            "databricks apps stop " + shellQuote(name),
+            "Stop the app's compute so it stops billing.",
+            "databricks apps start " + shellQuote(name),
+            "Start the app's compute again."
+        )
+    }
+    return []
+}

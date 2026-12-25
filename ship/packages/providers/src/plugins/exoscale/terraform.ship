@@ -1,0 +1,354 @@
+import { jsonValue } from "std/json"
+import { trim, split, indexOf, substring, len, contains } from "std/str"
+import { testPattern } from "std/regex"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func isUuid(s: string) bool {
+    return testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", s)
+}
+
+func labelMap(fields: Json) Json {
+    raw := fieldString(fields, "labels")
+    if raw == "" { return jsonValue(null) }
+    var entries = Json {}
+    var count = 0
+    for part in split(raw, ",") {
+        pair := trim(part)
+        if pair == "" { continue }
+        i := indexOf(pair, "=")
+        if i < 0 {
+            entries = entries.set(pair, tfStr(""))
+        } else {
+            entries = entries.set(substring(pair, 0, i), tfStr(substring(pair, i + 1, len(pair))))
+        }
+        count = count + 1
+    }
+    return count > 0 ? tfMap(entries) : jsonValue(null)
+}
+
+func zonalParts(r: Json) Json {
+    ext := r.text("externalId")
+    i := indexOf(ext, "/")
+    if i < 0 {
+        return Json { zone: fieldString(r.get("fields"), "region"), id: ext }
+    }
+    return Json {
+        zone: substring(ext, 0, i),
+        id: substring(ext, i + 1, len(ext))
+    }
+}
+
+func optStr(attrs: Json, key: string, value: string) Json {
+    return value != "" ? attrs.set(key, tfStr(value)) : attrs
+}
+
+func makeBlock(
+    tfType: string,
+    r: Json,
+    attrs: Json,
+    importId: string,
+    comments: string[],
+    includeLabels: bool
+) Json {
+    var finalAttrs = attrs
+    if includeLabels {
+        labels := labelMap(r.get("fields"))
+        if labels.present() {
+            finalAttrs = finalAttrs.set("labels", labels)
+        }
+    }
+    disp := r.text("displayName")
+    extId := r.text("externalId")
+    name := disp != "" ? disp : (extId != "" ? extId : tfType)
+    var res = Json {
+        "type": tfType,
+        name,
+        attributes: finalAttrs
+    }
+    if importId != "" {
+        res = res.set("importId", jsonValue(importId))
+    }
+    if comments.length > 0 {
+        res = res.set("comments", jsonValue(comments))
+    }
+    return Json { resource: res }
+}
+
+export func mapExoscaleTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    extId := r.text("externalId")
+    zp := zonalParts(r)
+    zone := zp.text("zone")
+    id := zp.text("id")
+    disp := r.text("displayName")
+    nameStr := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+    name := tfStr(nameStr)
+
+    if rtId == "instance" {
+        instType := fieldString(fields, "instanceType")
+        if zone == "" || instType == "" { return jsonValue(null) }
+        tpl := fieldString(fields, "template")
+        diskVal := fieldNumber(fields, "diskGb")
+        diskGb := diskVal.kind() == "number" ? diskVal.asNum() : 10
+        comment := isUuid(tpl) ?
+            "Security groups, private networks and elastic IPs are attached through security_group_ids, network_interface and elastic_ip_ids." :
+            "Set template_id to the id of the \"" + tpl + "\" template (data \"exoscale_template\" looks it up by name)."
+        return makeBlock(
+            "exoscale_compute_instance",
+            r,
+            Json {
+                zone: tfStr(zone),
+                name,
+                "type": tfStr(instType),
+                disk_size: tfNum(diskGb),
+                template_id: tfStr(isUuid(tpl) ? tpl : "")
+            },
+            id + "@" + zone,
+            [comment],
+            true
+        )
+    }
+
+    if rtId == "block-storage" {
+        if zone == "" { return jsonValue(null) }
+        szVal := fieldNumber(fields, "sizeGb")
+        sizeGb := szVal.kind() == "number" ? szVal.asNum() : 10
+        return makeBlock(
+            "exoscale_block_storage_volume",
+            r,
+            Json {
+                zone: tfStr(zone),
+                name,
+                size: tfNum(sizeGb)
+            },
+            "",
+            ["The provider documents no import id for volumes; adopt it by recreating or with a moved block."],
+            true
+        )
+    }
+
+    if rtId == "private-network" {
+        if zone == "" { return jsonValue(null) }
+        attrs := optStr(Json { zone: tfStr(zone), name }, "description", fieldString(fields, "description"))
+        return makeBlock("exoscale_private_network", r, attrs, id + "@" + zone, [], true)
+    }
+
+    if rtId == "security-group" {
+        var attrs = optStr(Json { name }, "description", fieldString(fields, "description"))
+        rawSources := fieldString(fields, "externalSources")
+        var sources: Json[] = []
+        for part in split(rawSources, ",") {
+            s := trim(part)
+            if s != "" { sources.push(tfStr(s)) }
+        }
+        if sources.length > 0 {
+            attrs = attrs.set("external_sources", tfList(sources))
+        }
+        return makeBlock(
+            "exoscale_security_group",
+            r,
+            attrs,
+            extId,
+            ["Rules are separate exoscale_security_group_rule resources."],
+            true
+        )
+    }
+
+    if rtId == "elastic-ip" {
+        if zone == "" { return jsonValue(null) }
+        var attrs = Json { zone: tfStr(zone) }
+        if fieldString(fields, "family") == "inet6" {
+            attrs = attrs.set("address_family", tfStr("inet6"))
+        }
+        attrs = optStr(attrs, "description", fieldString(fields, "description"))
+        var comments: string[] = []
+        if fieldString(fields, "healthcheck") != "" {
+            comments.push("Add the healthcheck block for this managed EIP.")
+        }
+        return makeBlock("exoscale_elastic_ip", r, attrs, id + "@" + zone, comments, true)
+    }
+
+    if rtId == "sks-cluster" {
+        if zone == "" { return jsonValue(null) }
+        var attrs = Json { zone: tfStr(zone), name }
+        attrs = optStr(attrs, "description", fieldString(fields, "description"))
+        attrs = optStr(attrs, "service_level", fieldString(fields, "level"))
+        attrs = optStr(attrs, "cni", fieldString(fields, "cni"))
+        attrs = optStr(attrs, "version", fieldString(fields, "version"))
+        autoUp := fields.get("autoUpgrade").kind() == "boolean" && fields.flag("autoUpgrade")
+        attrs = attrs.set("auto_upgrade", tfBool(autoUp))
+        addons := fieldString(fields, "addons")
+        attrs = attrs.set("exoscale_ccm", tfBool(contains(addons, "exoscale-cloud-controller")))
+        attrs = attrs.set("metrics_server", tfBool(contains(addons, "metrics-server")))
+        return makeBlock("exoscale_sks_cluster", r, attrs, id + "@" + zone, [], true)
+    }
+
+    if rtId == "sks-nodepool" {
+        parts := split(extId, "/")
+        if parts.length < 3 { return jsonValue(null) }
+        z := parts[0]
+        clusterId := parts[1]
+        poolId := parts[2]
+        instType := fieldString(fields, "instanceType")
+        if z == "" || clusterId == "" || poolId == "" || instType == "" { return jsonValue(null) }
+        szVal := fieldNumber(fields, "size")
+        poolSize := szVal.kind() == "number" ? szVal.asNum() : 1
+        var attrs = Json {
+            zone: tfStr(z),
+            cluster_id: tfStr(clusterId),
+            name,
+            instance_type: tfStr(instType),
+            size: tfNum(poolSize)
+        }
+        diskVal := fieldNumber(fields, "diskGb")
+        if diskVal.kind() == "number" && diskVal.asNum() != 0 {
+            attrs = attrs.set("disk_size", tfNum(diskVal.asNum()))
+        }
+        attrs = optStr(attrs, "description", fieldString(fields, "description"))
+        return makeBlock("exoscale_sks_nodepool", r, attrs, clusterId + "/" + poolId + "@" + z, [], true)
+    }
+
+    if rtId == "nlb" {
+        if zone == "" { return jsonValue(null) }
+        attrs := optStr(Json { zone: tfStr(zone), name }, "description", fieldString(fields, "description"))
+        return makeBlock(
+            "exoscale_nlb",
+            r,
+            attrs,
+            id + "@" + zone,
+            ["Services are separate exoscale_nlb_service resources."],
+            true
+        )
+    }
+
+    if rtId == "instance-pool" {
+        instType := fieldString(fields, "instanceType")
+        if zone == "" || instType == "" { return jsonValue(null) }
+        szVal := fieldNumber(fields, "size")
+        poolSize := szVal.kind() == "number" ? szVal.asNum() : 1
+        return makeBlock(
+            "exoscale_instance_pool",
+            r,
+            Json {
+                zone: tfStr(zone),
+                name,
+                size: tfNum(poolSize),
+                instance_type: tfStr(instType),
+                template_id: tfStr("")
+            },
+            id + "@" + zone,
+            ["Set template_id to the pool's template (data \"exoscale_template\")."],
+            true
+        )
+    }
+
+    if rtId == "dbaas" {
+        dbType := fieldString(fields, "type")
+        plan := fieldString(fields, "plan")
+        if zone == "" || dbType == "" || plan == "" { return jsonValue(null) }
+        tp := fields.get("terminationProtection").kind() == "boolean" && fields.flag("terminationProtection")
+        var attrs = Json {
+            zone: tfStr(zone),
+            name,
+            "type": tfStr(dbType),
+            plan: tfStr(plan),
+            termination_protection: tfBool(tp)
+        }
+        attrs = optStr(attrs, "maintenance_dow", fieldString(fields, "maintenanceDow"))
+        attrs = optStr(attrs, "maintenance_time", fieldString(fields, "maintenanceTime"))
+        return makeBlock(
+            "exoscale_dbaas",
+            r,
+            attrs,
+            "",
+            ["Type-specific settings (ip_filter, version) go in the " + dbType + " block."],
+            false
+        )
+    }
+
+    if rtId == "dns-domain" {
+        return makeBlock("exoscale_domain", r, Json { name }, extId, [], true)
+    }
+
+    if rtId == "dns-record" {
+        parts := split(extId, "/")
+        if parts.length < 2 { return jsonValue(null) }
+        domainId := parts[0]
+        recordId := parts[1]
+        if domainId == "" || recordId == "" { return jsonValue(null) }
+        recType := fieldString(fields, "type")
+        var attrs = Json {
+            domain: tfStr(domainId),
+            name: tfStr(fieldString(fields, "name")),
+            record_type: tfStr(recType),
+            content: tfStr(fieldString(fields, "content"))
+        }
+        ttlVal := fieldNumber(fields, "ttl")
+        if ttlVal.kind() == "number" && ttlVal.asNum() != 0 {
+            attrs = attrs.set("ttl", tfNum(ttlVal.asNum()))
+        }
+        prioVal := fieldNumber(fields, "priority")
+        if prioVal.kind() == "number" && prioVal.asNum() != 0 && (recType == "MX" || recType == "SRV") {
+            attrs = attrs.set("prio", tfNum(prioVal.asNum()))
+        }
+        return makeBlock("exoscale_domain_record", r, attrs, recordId + "@" + domainId, [], true)
+    }
+
+    if rtId == "ssh-key" {
+        return makeBlock(
+            "exoscale_ssh_key",
+            r,
+            Json { name, public_key: tfStr("") },
+            extId,
+            ["Exoscale stores only the fingerprint; paste the public key into public_key."],
+            true
+        )
+    }
+
+    if rtId == "anti-affinity-group" {
+        attrs := optStr(Json { name }, "description", fieldString(fields, "description"))
+        return makeBlock("exoscale_anti_affinity_group", r, attrs, extId, [], true)
+    }
+
+    return jsonValue(null)
+}
+
+export func exoscaleTerraformExport() Json {
+    return Json {
+        provider: Json { name: "exoscale", source: "exoscale/exoscale", version: "~> 0.74" },
+        providerConfig: Json {
+            key: tfRef("var.exoscale_api_key"),
+            secret: tfRef("var.exoscale_api_secret")
+        },
+        variables: [
+            Json { name: "exoscale_api_key", description: "Exoscale API key (EXO…)" },
+            Json { name: "exoscale_api_secret", description: "Exoscale API secret", sensitive: true }
+        ],
+        supportedResourceTypeIds: [
+            "instance",
+            "block-storage",
+            "private-network",
+            "security-group",
+            "elastic-ip",
+            "sks-cluster",
+            "sks-nodepool",
+            "nlb",
+            "instance-pool",
+            "dbaas",
+            "dns-domain",
+            "dns-record",
+            "ssh-key",
+            "anti-affinity-group"
+        ]
+    }
+}

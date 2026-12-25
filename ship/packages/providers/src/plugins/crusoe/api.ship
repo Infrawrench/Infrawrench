@@ -1,0 +1,241 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, len, substring, indexOf, toLower } from "std/str"
+import { floor } from "std/math"
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64, concatBytes, noBytes } from "std/bytes"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { canonicalQuery, signRequest } from "./signing"
+
+export func apiHost() string { return "https://api.cloud.crusoe.ai" }
+export func apiPrefix() string { return "/v1" }
+func acceptHeader() string { return "application/json, text/csv" }
+func maxPages() number { return 1000 }
+func maxRows() number { return 50000 }
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" && parsed.get("message").kind() == "string" {
+        return parsed.text("message")
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func requireId(id: string) Json {
+    t := trim(id)
+    if t == "" || id == "." || id == ".." {
+        return Json { "ok": false, "error": "Crusoe plugin: \"" + id + "\" is not a usable id" }
+    }
+    return Json { "ok": true, id }
+}
+
+export func seg(id: string) string {
+    return pathEncode(id)
+}
+
+func hexVal(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+func byteValsToBytes(vals: number[]) Bytes {
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    if vals.length == 0 { return noBytes() }
+    var b64 = ""
+    var j = 0
+    total := vals.length
+    for j < total {
+        b0 := vals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := vals[j + 1]
+            b2 := vals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := vals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return fromBase64(b64)
+}
+
+func percentDecode(raw: string) string {
+    n := len(raw)
+    var parts: Bytes[] = []
+    var pending: number[] = []
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "%" && i + 2 < n {
+            hi := hexVal(substring(raw, i + 1, i + 2))
+            lo := hexVal(substring(raw, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                pending.push(hi * 16 + lo)
+                i = i + 3
+                continue
+            }
+        }
+        if pending.length > 0 {
+            b := byteValsToBytes(pending)
+            if b.present() { parts.push(b) }
+            pending = []
+        }
+        parts.push(utf8(ch))
+        i = i + 1
+    }
+    if pending.length > 0 {
+        b := byteValsToBytes(pending)
+        if b.present() { parts.push(b) }
+    }
+    if parts.length == 0 { return "" }
+    combined := concatBytes(parts)
+    return combined.present() ? combined.text() : raw
+}
+
+export func crusoeRequest(
+    creds: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    responseAs: string,
+    useMonitoringToken: bool
+) Json {
+    qs := canonicalQuery(query)
+    prefixedPath := apiPrefix() + path
+    url := apiHost() + prefixedPath + (qs != "" ? "?" + qs : "")
+
+    var headers = Json { Accept: acceptHeader() }
+    monTok := creds.text("monitoringToken")
+    if useMonitoringToken && monTok != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + monTok))
+    } else {
+        signRes := signRequest(
+            creds.text("accessKeyId"),
+            creds.text("secretKey"),
+            method,
+            percentDecode(prefixedPath),
+            qs,
+            0
+        )
+        if !signRes.flag("ok") {
+            return Json { "ok": false, status: 0, body: null, "error": signRes.text("error") }
+        }
+        authHeaders := signRes.get("headers")
+        for k in authHeaders.keys() {
+            headers = headers.set(k, jsonValue(authHeaders.text(k)))
+        }
+    }
+
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    caCert := creds.text("caCert")
+
+    var status = 0
+    var rawBody = ""
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { "ok": false, status: 0, body: null, "error": "Crusoe HTTP request failed" }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { "ok": false, status: 0, body: null, "error": "Crusoe network error for " + path }
+        }
+        status = res.num("status")
+        bytes := fromBase64(res.text("bodyBase64"))
+        rawBody = bytes.present() ? bytes.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            "ok": false,
+            status,
+            body: rawBody,
+            "error": "Crusoe API error " + status + " for " + path + ": " + summarizeBody(rawBody)
+        }
+    }
+    if responseAs == "text" {
+        return Json { "ok": true, status, body: rawBody }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { "ok": true, status, body: null }
+    }
+    return Json { "ok": true, status, body: readJson(rawBody) }
+}
+
+export func pageItems(resBody: Json, path: string) Json {
+    checked := requireListPage(resBody, "Crusoe", path, "items")
+    if !checked.flag("ok") {
+        return Json { "ok": false, items: [], "error": checked.text("error"), incompleteList: true }
+    }
+    return Json { "ok": true, items: checked.rows("items") }
+}
+
+export func listAll(
+    creds: Json,
+    httpService: HttpHostServices,
+    errorPath: string,
+    requestPath: string
+) Json {
+    var items: Json[] = []
+    var token = ""
+    var page = 0
+    for page < maxPages() {
+        q := token != "" ? Json { next_token: token } : Json {}
+        res := crusoeRequest(creds, httpService, "GET", requestPath, q, jsonValue(null), "json", false)
+        if !res.flag("ok") {
+            return Json {
+                "ok": false,
+                items: [],
+                status: res.num("status"),
+                "error": res.text("error")
+            }
+        }
+        body := res.get("body")
+        pRes := pageItems(body, errorPath)
+        if !pRes.flag("ok") { return pRes }
+        for item in pRes.rows("items") {
+            items.push(item)
+        }
+        nextTok := body.text("next_page_token")
+        if nextTok == "" {
+            return Json { "ok": true, items }
+        }
+        if items.length >= maxRows() {
+            errVal := listTruncatedError("Crusoe", errorPath, items.length, 0, maxRows())
+            return Json { "ok": false, items: [], "error": errVal.errorMessage(), incompleteList: true }
+        }
+        token = nextTok
+        page = page + 1
+    }
+    errVal := listTruncatedError("Crusoe", errorPath, items.length, maxPages(), 0)
+    return Json { "ok": false, items: [], "error": errVal.errorMessage(), incompleteList: true }
+}

@@ -1,0 +1,131 @@
+import { ToolIcon } from "../components/ToolIcon"
+import { focusControl } from "std/app"
+import { AccountRow, CloudOrgRow, DashboardRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { toolKeyFromPath } from "@infrawrench/ship-ui-core/routes"
+import { isStarred } from "@infrawrench/ship-ui-core/stars"
+import { PaletteRow, paletteRows, clampSelection, actionsOnly, paletteTerm, starrable } from "./model"
+import { searchKindLabel } from "./kinds"
+
+func noResults(query: string, busy: bool) string {
+    q := paletteTerm(query)
+    if actionsOnly(query) {
+        return q == "" ? "No actions available" : "No actions match “" + q + "”"
+    }
+    if q == "" { return "Search reports, dashboards, resources and more. Type > for actions." }
+    if busy { return "Searching…" }
+    return "Nothing matches “" + q + "”"
+}
+
+export func CommandPalette(
+    query: string,
+    selectedIndex: number,
+    grants: string[],
+    showGit: bool,
+    org: string,
+    disabledProducts: string[],
+    dashboards: DashboardRow[],
+    stars: string[],
+    accounts: AccountRow[],
+    orgs: CloudOrgRow[],
+    recents: WorkspaceTab[],
+    desktop: bool,
+    local: string[],
+    remote: string[],
+    busy: bool,
+    issue: string,
+    canStar: bool,
+    onQueryChange: (q: string) => void,
+    onSelect: (index: number) => void,
+    onClose: () => void,
+    onActivate: (item: PaletteRow, modified: bool) => void,
+    onToggleStar: (item: PaletteRow) => void,
+) {
+    rows := paletteRows(query,accounts,dashboards,stars,recents,org,disabledProducts,grants,showGit,orgs,desktop,remote,local)
+    selected := clampSelection(selectedIndex,rows.length)
+    activeStar := selected >= 0 && org != "" && starrable(rows[selected])
+    activeIsStarred := activeStar && isStarred(stars,rows[selected].kind,rows[selected].id)
+    return (
+        <div role="dialog" ariaModal ariaLabel="Command palette" class="absolute inset-0 bg-black/60 flex flex-col items-center">
+            <div class="absolute inset-0" onClick={() => { onClose() }} />
+            <div class="h-12/100 shrink-0 pointer-events-none" />
+            <div class="relative w-[680px] max-w-92/100 max-h-70/100 rounded-2xl border border-border-strong bg-surface-raised shadow-2xl flex flex-col overflow-hidden">
+                <div class="flex items-center gap-3 px-4 py-3 border-b border-border shrink-0">
+                    <span class="text-base text-on-surface-muted shrink-0">{actionsOnly(query) ? ">" : "⌕"}</span>
+                    <input
+                        id="command-palette-input" autoFocus listNavigation role="combobox"
+                        ariaLabel="Search everything" ariaExpanded={rows.length > 0}
+                        ariaControls="palette-list" ariaAutocomplete="list"
+                        ariaActivedescendant={selected < 0 ? "" : "palette-option-" + selected}
+                        spellCheck={false} autoComplete="off" value={query}
+                        placeholder="Search, or type > for actions…"
+                        onInput={(v: string) => { onQueryChange(v) }}
+                        onKeyDown={(key: string) => {
+                            if key == "escape" { onClose(); return }
+                            if selected < 0 { return }
+                            if key == "cmd+enter" || key == "ctrl+enter" { onActivate(rows[selected],true); return }
+                            if key == "cmd+s" || key == "ctrl+s" {
+                                if canStar && activeStar { onToggleStar(rows[selected]) }
+                                return
+                            }
+                            if key == "home" { onSelect(0) }
+                            if key == "end" { onSelect(rows.length - 1) }
+                            if key == "down" || key == "pagedown" { onSelect(clampSelection(selected + (key == "down" ? 1 : 5),rows.length)) }
+                            if key == "up" || key == "pageup" { onSelect(clampSelection(selected - (key == "up" ? 1 : 5),rows.length)) }
+                        }}
+                        onSubmit={() => { if selected >= 0 { onActivate(rows[selected],false) } }}
+                        class="flex-1 min-w-0 bg-transparent text-sm text-on-surface"
+                    />
+                    {busy ? <span role="status" ariaLabel="Searching" class="size-3 rounded-full border-2 border-on-surface-faint shrink-0 animate-spin" /> : <div class="hidden" />}
+                    <button class="text-xs text-on-surface-faint hover:text-on-surface" ariaLabel="Close command palette" onClick={() => { onClose() }}>esc</button>
+                </div>
+                <div role="status" ariaLive="polite" class="sr-only">{busy ? "Searching" : (rows.length == 1 ? "1 result" : "" + rows.length + " results")}</div>
+                {issue != "" ? <div role="alert" class="px-4 py-2 text-xs text-danger border-b border-border">{issue}</div> : <div class="hidden" />}
+                {rows.length == 0 ? (
+                    <div class="flex items-center justify-center px-6 py-12 text-sm text-on-surface-faint text-center">{noResults(query,busy)}</div>
+                ) : <div class="hidden" />}
+                <div id="palette-list" role="listbox" ariaLabel="Results" scrollIndex={selected}
+                    class={rows.length == 0 ? "hidden" : "py-1 overflow-y-auto flex flex-col min-h-0"}>
+                    {rows.map((row) => (
+                        <div class="flex flex-col shrink-0">
+                            {row.pos == 0 || rows[row.pos - 1].group != row.group ? (
+                                <div class="px-4 pt-2.5 pb-1 text-2xs leading-[16.5px] font-medium tracking-wide text-on-surface-muted">{row.group}</div>
+                            ) : <div class="hidden" />}
+                            <div id={"palette-option-" + row.pos} role="option" tabIndex={-1} ariaSelected={selected == row.pos}
+                                ariaLabel={row.label + (row.subtitle == "" ? "" : ", " + row.subtitle) +
+                                    (row.group == "STARRED" ? ", " + searchKindLabel(row.kind,false) : "") +
+                                    (isStarred(stars,row.kind,row.id) ? ", Starred" : "")}
+                                class={selected == row.pos
+                                    ? "mx-1.5 flex items-center gap-3 rounded-lg px-3 py-2 text-sm bg-accent-muted text-on-surface cursor-pointer"
+                                    : "mx-1.5 flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-on-surface-secondary hover:bg-surface-overlay cursor-pointer"}
+                                onHoverPos={(x: number, y: number) => { if selected != row.pos { onSelect(row.pos) } }}
+                                onClick={(modified: bool) => { onActivate(row,modified) }}
+                            >
+                                <ToolIcon tool={row.icon == "layers" ? toolKeyFromPath(row.path) : ""} fallback={row.icon} classes="size-4 shrink-0 text-on-surface-muted" />
+                                <div class="flex flex-col flex-1 min-w-0">
+                                    <span class="font-medium truncate">{row.label}</span>
+                                    {row.subtitle != "" ? <span class="text-xs truncate text-on-surface-muted">{row.subtitle}</span> : <div class="hidden" />}
+                                </div>
+                                {row.group == "STARRED" ? <span class="text-xs text-on-surface-faint">{searchKindLabel(row.kind,false)}</span> : <div class="hidden" />}
+                                {isStarred(stars,row.kind,row.id) ? <span class="text-sm text-warning">★</span> : <div class="hidden" />}
+                                {selected == row.pos ? <span class="text-xs text-accent">↵</span> : <div class="hidden" />}
+                            </div>
+                        </div>
+                    ))}
+                </div>
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 border-t border-border text-xs text-on-surface-faint shrink-0">
+                    <span>↑↓ navigate</span>
+                    <span>↵ open</span>
+                    <span>⌘↵ new tab</span>
+                    {org != "" ? <span>⌘S star</span> : <div class="hidden" />}
+                    <span>{"> actions"}</span>
+                    {activeStar ? (
+                        <button ariaPressed={activeIsStarred} disabled={!canStar} class="ml-auto rounded px-2 py-0.5 text-xs text-on-surface-secondary hover:bg-surface-overlay hover:text-on-surface"
+                            onClick={() => { onToggleStar(rows[selected]); focusControl("command-palette-input") }}>
+                            {(activeIsStarred ? "Unstar " : "Star ") + rows[selected].label}
+                        </button>
+                    ) : <div class="hidden" />}
+                </div>
+            </div>
+        </div>
+    )
+}

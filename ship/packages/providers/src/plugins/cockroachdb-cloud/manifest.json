@@ -1,0 +1,98 @@
+{
+  "id": "cockroachdb-cloud",
+  "egressHosts": ["cockroachlabs.cloud"],
+  "displayName": "CockroachDB Cloud",
+  "description": "CockroachDB Cloud clusters (Basic, Standard, Advanced): databases, SQL users, IP allowlists, backups and restores, log and metric export, folders, service accounts and invoices.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#0B0A1A\"/>\n  <g transform=\"translate(20,20) scale(2.5)\" fill=\"#6933FF\">\n    <path d=\"M17.645 16.155a13.013 13.013 0 0 0-4.479-13.287 11.617 11.617 0 0 1 5.815-1.546c.774 0 1.545.075 2.304.226l.32-1.282A13.092 13.092 0 0 0 18.98 0 12.93 12.93 0 0 0 12 2.03 12.933 12.933 0 0 0 5.021 0C4.139 0 3.26.089 2.396.266l.319 1.282a11.83 11.83 0 0 1 2.306-.226 11.64 11.64 0 0 1 5.817 1.544 13.01 13.01 0 0 0 .792 20.877l.375.257.373-.257c2.624-1.801 4.5-4.5 5.27-7.588zm-6.305 5.7A11.687 11.687 0 0 1 7.825 9.519a13.08 13.08 0 0 0 2.457 2.977 3.202 3.202 0 0 1 1.058 2.383zm.661-9.657a11.717 11.717 0 0 1-2.343-2.315 3.23 3.23 0 0 1 0-3.912 11.67 11.67 0 0 1 2.347-2.333c.9.671 1.697 1.468 2.37 2.366a3.197 3.197 0 0 1 0 3.832 11.816 11.816 0 0 1-2.374 2.362zm.659 9.657v-6.976a3.202 3.202 0 0 1 1.06-2.383 13.026 13.026 0 0 0 2.455-2.977 11.694 11.694 0 0 1-3.515 12.336Z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A service account API key. In CockroachDB Cloud open Organization > Access Management > Service Accounts, create a service account with the roles Infrawrench should have (CLUSTER_ADMIN to manage clusters, BILLING_COORDINATOR for costs, ORG_ADMIN to manage service accounts), then create an API key for it and copy the secret.",
+      "sensitive": true,
+      "placeholder": "CCDB1_…",
+      "helpLink": {
+        "label": "Service accounts",
+        "url": "https://cockroachlabs.cloud/access"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 8
+  },
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 35,
+    "periodNative": true,
+    "chargeTypes": true,
+    "focus": {
+      "default": {
+        "category": "Databases",
+        "subcategory": "Relational Databases"
+      }
+    }
+  },
+  "statusFeed": {
+    "url": "https://status.cockroachlabs.cloud/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.cockroachlabs.cloud"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "inventory",
+        "label": "List clusters and folders",
+        "requiredPermissions": [
+          {
+            "id": "ORG_MEMBER",
+            "label": "Any organization role (ORG_MEMBER)"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "manage",
+        "label": "Manage clusters",
+        "description": "Databases, SQL users, allowlists, backups, exports and scaling.",
+        "requiredPermissions": [
+          {
+            "id": "CLUSTER_ADMIN",
+            "label": "CLUSTER_ADMIN or CLUSTER_OPERATOR_WRITER (organization or folder scope)"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Invoices (cost data)",
+        "requiredPermissions": [
+          {
+            "id": "BILLING_COORDINATOR",
+            "label": "BILLING_COORDINATOR or CLUSTER_ADMIN (organization scope)"
+          }
+        ]
+      },
+      {
+        "id": "access",
+        "label": "Service accounts and API keys",
+        "requiredPermissions": [
+          {
+            "id": "ORG_ADMIN",
+            "label": "ORG_ADMIN"
+          }
+        ]
+      }
+    ]
+  }
+}

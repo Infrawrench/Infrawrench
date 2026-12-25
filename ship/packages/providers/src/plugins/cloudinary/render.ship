@@ -1,0 +1,359 @@
+import { jsonValue } from "std/json"
+import { fixed } from "std/math"
+import { numberText } from "std/intl"
+import { formatBytes, joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+
+export func usageMetricsWindowMs() number { return 1209600000 }
+export func viewsMetricsWindowMs() number { return 604800000 }
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+}
+
+func formatCount(n: number) string {
+    return numberText(n, "en-US", "", -1, -1)
+}
+
+func renderTriggerDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Trigger ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Notification URL", value: f.text("uri"), copyable: true },
+        Json { key: "Event Type", value: f.text("eventType") },
+        Json { key: "Additive", value: f.flag("additive") ? "Yes" : "No" },
+        Json { key: "Signature Scheme", value: f.text("authScheme") != "" ? f.text("authScheme") : "default" }
+    ]
+    if f.text("createdAt") != "" { items.push(Json { key: "Created", value: f.text("createdAt") }) }
+    if f.text("updatedAt") != "" { items.push(Json { key: "Updated", value: f.text("updatedAt") }) }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Webhook",
+            children: [Json { kind: "key-value-list", items }]
+        }
+    ]
+    if f.text("filter") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Filter (JSONLogic)",
+            children: [Json { kind: "text", content: f.text("filter"), variant: "mono", copyable: true }]
+        })
+    }
+    if f.text("payloadTemplate") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Payload Template",
+            children: [Json { kind: "text", content: f.text("payloadTemplate"), variant: "mono", copyable: true }]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Webhook notification", f.text("eventType")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderUploadMappingDetail(resource: Json, cloudName: string) Json {
+    f := resource.get("fields")
+    folder := f.text("folder")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Auto-upload mapping",
+        status: Json { kind: "status-dot", status: "healthy", label: "Mapped" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Mapping",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Folder", value: folder, copyable: true },
+                            Json { key: "Remote URL Prefix", value: f.text("template"), copyable: true }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Requesting https://res.cloudinary.com/" + cloudName + "/image/upload/" + folder + "/<path> fetches <prefix><path> on first access and stores it as a regular asset.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderProductEnvironmentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    hasPercent := f.get("creditsUsedPercent").present()
+    percent := f.num("creditsUsedPercent")
+
+    var status = Json {
+        kind: "status-dot",
+        status: percent >= 90 ? "error" : (percent >= 75 ? "degraded" : "healthy")
+    }
+    if hasPercent {
+        status = status.set("label", jsonValue(fixed(percent, 1) + "% of monthly credits"))
+    }
+
+    var planItems: Json[] = [
+        Json { key: "Cloud Name", value: f.text("cloudName"), copyable: true }
+    ]
+    if f.text("plan") != "" { planItems.push(Json { key: "Plan", value: f.text("plan") }) }
+    if f.text("folderMode") != "" { planItems.push(Json { key: "Folder Mode", value: f.text("folderMode") }) }
+    if f.get("creditsUsed").present() {
+        usedStr := fixed(f.num("creditsUsed"), 2)
+        val := f.get("creditsLimit").present()
+            ? usedStr + " of " + f.text("creditsLimit") + " (" + fixed(percent, 1) + "%)"
+            : usedStr
+        planItems.push(Json { key: "Credits Used", value: val })
+    }
+    if f.text("lastUpdated") != "" { planItems.push(Json { key: "Usage Last Updated", value: f.text("lastUpdated") }) }
+
+    var usageItems: Json[] = []
+    if f.get("storageBytes").present() { usageItems.push(Json { key: "Storage", value: formatBytes(f.num("storageBytes")) }) }
+    if f.get("bandwidthBytes").present() { usageItems.push(Json { key: "Bandwidth", value: formatBytes(f.num("bandwidthBytes")) }) }
+    if f.get("transformations").present() { usageItems.push(Json { key: "Transformations", value: formatCount(f.num("transformations")) }) }
+    if f.get("assets").present() { usageItems.push(Json { key: "Assets", value: formatCount(f.num("assets")) }) }
+    if f.get("derivedAssets").present() { usageItems.push(Json { key: "Derived Assets", value: formatCount(f.num("derivedAssets")) }) }
+    if f.get("requests").present() { usageItems.push(Json { key: "Requests", value: formatCount(f.num("requests")) }) }
+
+    var limitItems: Json[] = []
+    if f.get("imageMaxBytes").present() { limitItems.push(Json { key: "Max Image Size", value: formatBytes(f.num("imageMaxBytes")) }) }
+    if f.get("videoMaxBytes").present() { limitItems.push(Json { key: "Max Video Size", value: formatBytes(f.num("videoMaxBytes")) }) }
+    if f.get("rawMaxBytes").present() { limitItems.push(Json { key: "Max Raw File Size", value: formatBytes(f.num("rawMaxBytes")) }) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Product environment", f.text("plan")]),
+        status,
+        sections: [
+            Json { kind: "section", title: "Plan", children: [Json { kind: "key-value-list", items: planItems }] },
+            Json { kind: "section", title: "Usage", children: [Json { kind: "key-value-list", items: usageItems }] },
+            Json { kind: "section", title: "Upload Limits", children: [Json { kind: "key-value-list", items: limitItems }] }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open usage in Console",
+                action: Json { type: "open-url", url: "https://console.cloudinary.com/settings/billing/usage" }
+            },
+            refreshAction()
+        ]
+    }
+}
+
+func renderMediaAssetDetail(resource: Json) Json {
+    f := resource.get("fields")
+    secureUrl := resource.get("resolvedOutputs").text("secureUrl")
+    dimensions := f.num("width") > 0 && f.num("height") > 0
+        ? f.text("width") + " × " + f.text("height")
+        : "N/A"
+
+    var assetItems: Json[] = [
+        Json { key: "Public ID", value: f.text("publicId"), copyable: true }
+    ]
+    if f.text("assetId") != "" { assetItems.push(Json { key: "Asset ID", value: f.text("assetId"), copyable: true }) }
+    assetItems.push(Json { key: "Resource Type", value: f.text("resourceType") })
+    if f.text("deliveryType") != "" { assetItems.push(Json { key: "Delivery Type", value: f.text("deliveryType") }) }
+    if f.text("accessMode") != "" { assetItems.push(Json { key: "Access Mode", value: f.text("accessMode") }) }
+    if f.text("tags") != "" { assetItems.push(Json { key: "Tags", value: f.text("tags") }) }
+    assetItems.push(Json { key: "Format", value: f.text("format") })
+    assetItems.push(Json { key: "Dimensions", value: dimensions })
+    assetItems.push(Json { key: "Size", value: formatBytes(f.num("bytes")) })
+    assetItems.push(Json { key: "Created", value: f.text("createdAt") })
+
+    var deliveryItems: Json[] = []
+    if secureUrl != "" { deliveryItems.push(Json { key: "Secure URL", value: secureUrl, copyable: true }) }
+    if f.text("folder") != "" { deliveryItems.push(Json { key: "Folder", value: f.text("folder") }) }
+
+    rType := f.text("resourceType") != "" ? f.text("resourceType") : "image"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([rType, f.text("format")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Available" },
+        sections: [
+            Json { kind: "section", title: "Asset Info", children: [Json { kind: "key-value-list", items: assetItems }] },
+            Json { kind: "section", title: "Delivery", children: [Json { kind: "key-value-list", items: deliveryItems }] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderFolderDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Media Library Folder",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Folder Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Name", value: f.text("name"), copyable: true },
+                            Json { key: "Path", value: f.text("path"), copyable: true }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderUploadPresetDetail(resource: Json) Json {
+    f := resource.get("fields")
+    mode := f.text("mode") != "" ? f.text("mode") : "signed"
+    var items: Json[] = [
+        Json { key: "Name", value: f.text("name"), copyable: true },
+        Json { key: "Mode", value: mode }
+    ]
+    if f.text("folder") != "" { items.push(Json { key: "Target Folder", value: f.text("folder") }) }
+    if f.text("tags") != "" { items.push(Json { key: "Tags", value: f.text("tags") }) }
+    if f.text("allowedFormats") != "" { items.push(Json { key: "Allowed Formats", value: f.text("allowedFormats") }) }
+    if f.text("transformation") != "" { items.push(Json { key: "Transformation", value: f.text("transformation") }) }
+    if f.get("disallowPublicId").present() {
+        items.push(Json { key: "Disallow Public ID", value: f.flag("disallowPublicId") ? "Yes" : "No" })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Upload Preset · " + mode,
+        status: Json {
+            kind: "status-dot",
+            status: mode == "unsigned" ? "degraded" : "healthy",
+            label: mode == "unsigned" ? "Unsigned (public)" : "Signed"
+        },
+        sections: [
+            Json { kind: "section", title: "Preset Configuration", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderTransformationDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Name", value: f.text("name"), copyable: true },
+        Json { key: "Named", value: f.flag("named") ? "Yes" : "No" },
+        Json { key: "Used", value: f.flag("used") ? "Yes" : "No" }
+    ]
+    if f.get("usageCount").present() {
+        suffix := f.flag("usageCountHasMore") ? "+" : ""
+        items.push(Json { key: "Derived Assets", value: f.text("usageCount") + suffix })
+    }
+    if f.get("allowedForStrict").present() {
+        items.push(Json { key: "Allowed for Strict", value: f.flag("allowedForStrict") ? "Yes" : "No" })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Named Transformation",
+        status: Json {
+            kind: "status-dot",
+            status: f.flag("used") ? "healthy" : "degraded",
+            label: f.flag("used") ? "In use" : "Unused"
+        },
+        sections: [
+            Json { kind: "section", title: "Transformation Info", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for k in fields.keys() {
+        items.push(Json { key: k, value: fields.text(k) })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderCloudinaryDetail(resource: Json, cloudName: string, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "media-asset" {
+        return withDetailMetricsCapability(renderMediaAssetDetail(resource), resourceTypes, "media-asset", viewsMetricsWindowMs())
+    }
+    if typeId == "folder" { return renderFolderDetail(resource) }
+    if typeId == "upload-preset" { return renderUploadPresetDetail(resource) }
+    if typeId == "transformation" { return renderTransformationDetail(resource) }
+    if typeId == "trigger" { return renderTriggerDetail(resource) }
+    if typeId == "upload-mapping" { return renderUploadMappingDetail(resource, cloudName) }
+    if typeId == "product-environment" {
+        return withDetailMetricsCapability(renderProductEnvironmentDetail(resource), resourceTypes, "product-environment", usageMetricsWindowMs())
+    }
+    return renderGenericDetail(resource)
+}
+
+export func renderCloudinarySidebar(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    id := resource.text("id")
+    label := resource.text("displayName")
+    f := resource.get("fields")
+    if typeId == "media-asset" {
+        format := f.text("format")
+        rType := f.text("resourceType") != "" ? f.text("resourceType") : "image"
+        badge := rType == "video" ? "video" : (rType == "raw" ? "raw" : format)
+        return Json { id, label, status: Json { kind: "status-dot", status: "healthy", label: badge } }
+    }
+    if typeId == "folder" {
+        return Json { id, label, status: Json { kind: "status-dot", status: "healthy", label: "Folder" } }
+    }
+    if typeId == "upload-preset" {
+        mode := f.text("mode") != "" ? f.text("mode") : "signed"
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: mode == "unsigned" ? "degraded" : "healthy", label: mode }
+        }
+    }
+    if typeId == "transformation" {
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: f.flag("used") ? "healthy" : "degraded",
+                label: f.flag("used") ? "In use" : "Unused"
+            }
+        }
+    }
+    if typeId == "trigger" {
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: f.text("eventType") }
+        }
+    }
+    if typeId == "product-environment" {
+        percent := f.num("creditsUsedPercent")
+        stLabel := f.get("creditsUsedPercent").present()
+            ? fixed(percent, 0) + "% of credits"
+            : f.text("plan")
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: percent >= 90 ? "error" : (percent >= 75 ? "degraded" : "healthy"),
+                label: stLabel
+            }
+        }
+    }
+    return Json { id, label, status: Json { kind: "status-dot", status: "info" } }
+}

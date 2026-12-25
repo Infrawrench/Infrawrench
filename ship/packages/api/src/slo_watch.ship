@@ -1,0 +1,288 @@
+import { jsonValue } from "std/json"
+import { floor, max, min, round } from "std/math"
+import { SqlDb } from "std/sql"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { Alert, appUrl, nobodyElse, reached, routeAlert } from "./deliver"
+import { Event, publishEvent } from "./events"
+import { minuteReadings } from "./metrics"
+import { probeSource } from "./monitors"
+import { isTrue } from "./team"
+
+// Service-level objectives: how much of the time something was good, how much
+// of the allowance for being bad is left, and whether it is going too fast.
+// A minute with readings is one event.
+
+const MINUTE = 60000
+const HOUR = 3600000
+const DAY = 86400000
+const LEASE = 300
+const EVERY = 60
+
+// What an objective reads, from a row of the slos table.
+export struct Source {
+    resourceId: string
+    label: string
+    // "" counts a minute by its own value, from 0 to 1.
+    comparator: string
+    threshold: number
+}
+
+export func sourceOf(slo: Json) Source {
+    none := Source { resourceId: "", label: "", comparator: "", threshold: 0 }
+    kind := slo.text("sli_kind")
+    if kind == "metric_threshold" {
+        if slo.text("resource_id") == "" || slo.text("metric_key") == "" || slo.text("comparator") == "" || slo.get("threshold").kind() == "null" { return none }
+        return Source { resourceId: slo.text("resource_id"), label: slo.text("metric_key"), comparator: slo.text("comparator"), threshold: slo.num("threshold") }
+    }
+    if slo.text("probe_id") == "" { return none }
+    probe := probeSource(slo.text("probe_id"))
+    if kind == "probe_availability" { return Source { resourceId: probe, label: "Up", comparator: "", threshold: 0 } }
+    if slo.get("latency_threshold_ms").kind() == "null" { return none }
+    return Source { resourceId: probe, label: "Latency", comparator: "<=", threshold: slo.num("latency_threshold_ms") }
+}
+
+func goodness(source: Source, value: number) number {
+    if source.comparator == "" { return min(1, max(0, value)) }
+    var holds = value <= source.threshold
+    if source.comparator == "<" { holds = value < source.threshold }
+    else if source.comparator == ">" { holds = value > source.threshold }
+    else if source.comparator == ">=" { holds = value >= source.threshold }
+    return holds ? 1 : 0
+}
+
+// [{startMs, good, total}] for each hour with readings.
+export func hoursOf(db: SqlDb, orgId: string, source: Source, fromMs: number, toMs: number) Json[] {
+    value := "value_sum / value_count"
+    var good = "CASE WHEN " + value + " < 0 THEN 0 WHEN " + value + " > 1 THEN 1 ELSE " + value + " END"
+    var args = [jsonValue(orgId), jsonValue(source.resourceId), jsonValue(source.label), jsonValue(isoFromMillis(floor(fromMs / 1000) * 1000)), jsonValue(isoFromMillis(toMs))]
+    if source.comparator != "" {
+        sign := source.comparator == "<" ? "<" : (source.comparator == ">" ? ">" : (source.comparator == ">=" ? ">=" : "<="))
+        args.push(jsonValue(source.threshold))
+        good = "CASE WHEN " + value + " " + sign + " $6 THEN 1 ELSE 0 END"
+    }
+    var out: Json[] = []
+    // The first 13 characters of a moment are its day and hour.
+    for row in rowsOrLog(db, "[slos]", "SELECT MIN(ts_minute) AS first, SUM(" + good + ") AS good, COUNT(*) AS total FROM metric_points_1m WHERE organization_id = $1 AND resource_id = $2 AND series_label = $3 AND ts_minute >= $4 AND ts_minute <= $5 GROUP BY SUBSTR(CAST(ts_minute AS TEXT), 1, 13) ORDER BY 1", args) {
+        at := isoMillis(timeOrNull(row, "first").asText())
+        out.push(Json { startMs: at - at % HOUR, good: row.num("good"), total: row.num("total") })
+    }
+    return out
+}
+
+struct Tally {
+    good: number
+    total: number
+}
+
+func tally(buckets: Json[], fromMs: number, toMs: number) Tally {
+    var good = 0
+    var total = 0
+    for b in buckets {
+        if b.num("startMs") < fromMs || b.num("startMs") > toMs { continue }
+        good = good + b.num("good")
+        total = total + b.num("total")
+    }
+    return Tally { good, total }
+}
+
+export func budgetFraction(target: number) number { return max(0, 1 - target / 100) }
+
+// {sli, goodEvents, totalEvents, budgetRemaining, burnRates, burnAlert}
+func snapshotOf(minutes: Json[], hours: Json[], target: number, days: number, now: number) Json {
+    allowed := budgetFraction(target)
+    whole := tally(hours, now - days * DAY, now)
+    bad := max(0, whole.total - whole.good)
+    var rates = Json {}
+    for w in [Json { name: "5m", minutes: 5 }, Json { name: "30m", minutes: 30 }, Json { name: "1h", minutes: 60 }, Json { name: "6h", minutes: 360 }, Json { name: "3d", minutes: 4320 }] {
+        t := tally(w.num("minutes") <= 360 ? minutes : hours, now - w.num("minutes") * MINUTE, now)
+        rates = rates.set(w.text("name"), t.total > 0 && allowed > 0 ? jsonValue(max(0, t.total - t.good) / t.total / allowed) : jsonValue(null))
+    }
+    // Table 5-8 of the SRE workbook: the share of the budget spent in the long
+    // window, still going on in the short one.
+    fires := (long: string, short: string, share: number, longMinutes: number) => {
+        limit := share * days * 1440 / longMinutes
+        return rates.get(long).kind() == "number" && rates.get(short).kind() == "number" && rates.num(long) >= limit && rates.num(short) >= limit
+    }
+    fast := fires("1h", "5m", 0.02, 60) || fires("6h", "30m", 0.05, 360)
+    var left = jsonValue(null)
+    if whole.total > 0 { left = allowed > 0 ? jsonValue(1 - bad / (allowed * whole.total)) : jsonValue(bad > 0 ? -1 : 1) }
+    return Json {
+        sli: whole.total > 0 ? jsonValue(whole.good / whole.total) : jsonValue(null), goodEvents: whole.good, totalEvents: whole.total,
+        budgetRemaining: left, burnRates: rates, burnAlert: fast ? "fast" : (fires("3d", "6h", 0.1, 4320) ? "slow" : "none")
+    }
+}
+
+export func trimmed(value: number, digits: number) string {
+    var scale = 1
+    for i := 0; i < digits; i++ { scale = scale * 10 }
+    return "" + round(value * scale) / scale
+}
+
+export func budgetTime(minutes: number) string {
+    seconds := round((minutes < 0 ? -minutes : minutes) * 60)
+    pair := (big: number, bigUnit: string, small: number, smallUnit: string) => big + bigUnit + (small > 0 ? " " + small + smallUnit : "")
+    if seconds < 60 { return seconds + "s" }
+    whole := floor(seconds / 60)
+    if whole < 60 { return pair(whole, "m", seconds % 60, "s") }
+    hours := floor(whole / 60)
+    return hours < 24 ? pair(hours, "h", whole % 60, "m") : pair(floor(hours / 24), "d", hours % 24, "h")
+}
+
+func budgetLine(slo: Json, snap: Json) string {
+    if snap.get("budgetRemaining").kind() != "number" { return "no data in the window" }
+    left := snap.num("budgetRemaining")
+    time := budgetTime(left * budgetFraction(slo.num("target_percent")) * slo.num("window_days") * 1440)
+    return left >= 0 ? trimmed(left * 100, 1) + "% of the error budget left (" + time + ")" : "error budget overspent by " + time
+}
+
+struct Telling {
+    status: string
+    severity: string
+    title: string
+    body: string
+    pushBody: string
+    context: string
+    phase: string
+}
+
+func tell(services: ApiServices, slo: Json, snap: Json, t: Telling) bool {
+    orgId := slo.text("organization_id")
+    id := slo.text("id")
+    url := appUrl(services, "/org/" + orgId + "/slos/" + id)
+    rates := snap.get("burnRates")
+    _queued := publishEvent(services, orgId, Event {
+        kind: "slo.burn_alert", severity: t.severity, title: t.title, url, accountId: "", environment: "",
+        data: Json {
+            sloId: id, sloName: slo.text("name"), status: t.status, targetPercent: slo.num("target_percent"), windowDays: slo.num("window_days"),
+            sli: snap.get("sli"), budgetRemaining: snap.get("budgetRemaining"), burnRate1h: rates.get("1h"), burnRate3d: rates.get("3d")
+        },
+        key: ""
+    })
+    var facts = Json { key: slo.text("name") }
+    if t.phase != "" { facts = facts.set("lifecycleKey", jsonValue("slo:" + id)).set("phase", jsonValue(t.phase)) }
+    if t.pushBody != "" { facts = facts.set("pushBody", jsonValue(t.pushBody)) }
+    return reached(routeAlert(services, Alert {
+        orgId, trigger: "sloAlerts", severity: t.severity, title: t.title, body: t.body,
+        context: t.context + " · " + trimmed(slo.num("target_percent"), 3) + "% over " + slo.num("window_days") + "d", url, pushData: Json { type: "slo_alert", orgId, sloId: id, status: t.status }, facts
+    }, nobodyElse(), "", false))
+}
+
+func setSlo(services: ApiServices, change: string, args: Json[]) bool { return rowsOrLog(services.db, "[slos]", "UPDATE slos SET " + change + " RETURNING id", args).length > 0 }
+
+// Only the server whose update changed the level tells anybody. What nobody
+// could be told is put back, so the next look tries again.
+func settle(services: ApiServices, slo: Json, snap: Json, what: string) {
+    id := slo.get("id")
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    heard := isTrue(slo, "alerts_enabled")
+    name := "SLO \"" + slo.text("name") + "\""
+    lead := "infrawrench " + name + " (" + what + ")"
+    line := (snap.get("sli").kind() == "number" ? trimmed(snap.num("sli") * 100, 3) + "%" : "no data") + " against a " + trimmed(slo.num("target_percent"), 3) + "% target over " + slo.num("window_days") + " days; " + budgetLine(slo, snap)
+    was := slo.text("burn_alert")
+    next := snap.text("burnAlert")
+    if was != next && setSlo(services, "burn_alert = $2, burn_alert_changed_at = $3 WHERE id = $1 AND burn_alert = $4", [id, jsonValue(next), now, jsonValue(was)]) && heard {
+        fast := next == "fast"
+        if next == "none" {
+            _told := tell(services, slo, snap, Telling { status: "recovered", severity: "info", title: name + " stopped burning", body: lead + " is back within its burn-rate limits: " + line + ".", pushBody: "", context: "Recovered", phase: "resolved" })
+        } else if fast || was == "none" {
+            rate := snap.get("burnRates").num(fast ? "1h" : "3d")
+            told := tell(services, slo, snap, Telling {
+                status: fast ? "fast_burn" : "slow_burn", severity: fast ? "critical" : "warning", title: name + " is burning its error budget" + (fast ? " fast" : ""),
+                body: lead + ": burning at " + trimmed(rate, rate >= 10 ? 1 : 2) + "×, " + line + ".", pushBody: budgetLine(slo, snap), context: fast ? "Fast burn" : "Slow burn", phase: "open"
+            })
+            if !told { _back := setSlo(services, "burn_alert = $2 WHERE id = $1 AND burn_alert = $3", [id, jsonValue(was), jsonValue(next)]) }
+        }
+    }
+    if snap.get("budgetRemaining").kind() != "number" { return }
+    if snap.num("budgetRemaining") > 0 {
+        _some := setSlo(services, "exhausted_at = NULL WHERE id = $1 AND exhausted_at IS NOT NULL", [id])
+        return
+    }
+    if !setSlo(services, "exhausted_at = $2 WHERE id = $1 AND exhausted_at IS NULL", [id, now]) || !heard { return }
+    freeze := isTrue(slo, "suggest_freeze")
+    told := tell(services, slo, snap, Telling {
+        status: "exhausted", severity: "critical", title: name + " has exhausted its error budget",
+        body: lead + ": " + line + "." + (freeze ? " Consider a change freeze until the budget recovers; you can start one from the SLO's page." : ""),
+        pushBody: freeze ? "Error budget spent. Consider a change freeze." : "Error budget spent.", context: "Budget exhausted", phase: ""
+    })
+    if !told { _back := setSlo(services, "exhausted_at = NULL WHERE id = $1", [id]) }
+}
+
+func evaluate(services: ApiServices, slo: Json) {
+    id := slo.get("id")
+    orgId := slo.text("organization_id")
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    next := jsonValue(isoFromMillis(now + EVERY * 1000))
+    source := sourceOf(slo)
+    metric := slo.text("sli_kind") == "metric_threshold"
+    of := metric
+        ? findRow(services.db, "SELECT display_name AS name FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [slo.get("resource_id"), jsonValue(orgId)])
+        : findRow(services.db, "SELECT name FROM synthetic_probes WHERE id = $1 AND organization_id = $2", [slo.get("probe_id"), jsonValue(orgId)])
+    if of.problem != "" || source.resourceId == "" {
+        // Not being able to read says nothing either way.
+        _kept := setSlo(services, "last_error = 'The metric store could not be read.', last_eval_at = $2, next_eval_at = $3 WHERE id = $1", [id, stamp, next])
+        return
+    }
+    if !of.row.present() {
+        _kept := setSlo(services, "last_error = $4, last_eval_at = $2, next_eval_at = $3, burn_alert = 'none' WHERE id = $1", [id, stamp, next, jsonValue(metric ? "The resource this SLO measures no longer exists." : "The probe this SLO measures was deleted.")])
+        return
+    }
+    var minutes: Json[] = []
+    for r in minuteReadings(services.db, orgId, source.label, [source.resourceId], now - 6 * HOUR, now).getOr(source.resourceId, []) { minutes.push(Json { startMs: r.at, good: goodness(source, r.value), total: 1 }) }
+    snap := snapshotOf(minutes, hoursOf(services.db, orgId, source, now - slo.num("window_days") * DAY, now), slo.num("target_percent"), slo.num("window_days"), now)
+    _kept := setSlo(services, "sli = $2, good_events = $3, total_events = $4, budget_remaining = $5, burn_rates = $6, last_error = NULL, last_eval_at = $7, next_eval_at = $8 WHERE id = $1", [id, snap.get("sli"), snap.get("goodEvents"), snap.get("totalEvents"), snap.get("budgetRemaining"), jsonValue(snap.get("burnRates").encode()), stamp, next])
+    name := of.row.text("name")
+    var what = "Availability of probe \"" + name + "\""
+    if metric { what = source.label + " " + source.comparator + " " + source.threshold + " on \"" + name + "\"" }
+    else if source.label == "Latency" { what = "Probe \"" + name + "\" answering within " + source.threshold + " ms" }
+    settle(services, slo, snap, what)
+}
+
+export func watchSlos(services: ApiServices) void {
+    now := currentUnixSec(services)
+    due := "enabled = TRUE AND (next_eval_at IS NULL OR next_eval_at <= $1)"
+    var work: Task<void>[] = []
+    for d in rowsOrLog(services.db, "[slos]", "SELECT id FROM slos WHERE " + due + " ORDER BY CASE WHEN last_eval_at IS NULL THEN 0 ELSE 1 END, last_eval_at, id LIMIT 10", [jsonValue(isoAt(now))]) {
+        for slo in rowsOrLog(services.db, "[slos]", "UPDATE slos SET next_eval_at = $2 WHERE id = $3 AND " + due + " RETURNING *", [jsonValue(isoAt(now)), jsonValue(isoAt(now + LEASE)), d.get("id")]) { work.push(spawn evaluate(services, slo)) }
+    }
+    for w in work { w.result() }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { Measured, keepSeries } from "./metrics"
+
+    [test]
+    func the_budget_is_counted_and_its_end_noticed() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        clock := 1766656800
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, nowSec: () => clock }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO synthetic_probes (id, organization_id, name, url) VALUES ('p', 'o', 'Home', 'https://a.test')",
+            "INSERT INTO slos (id, organization_id, name, sli_kind, probe_id, target_percent, window_days, alerts_enabled) VALUES ('s', 'o', 'Up', 'probe_availability', 'p', 99, 7, FALSE), ('gone', 'o', 'Gone', 'probe_availability', 'x', 99, 7, FALSE)"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        var points: Json[] = []
+        for i := 0; i < 180; i++ { points.push(Json { timestamp: (clock - i * 60) * 1000, value: i < 18 ? 0 : 1 }) }
+        keepSeries(db, Measured { orgId: "o", accountId: "a", resourceId: probeSource("p"), pluginId: "synthetic-probe", resourceTypeId: "probe" }, [Json { label: "Up", unit: "", points }])
+        watchSlos(services)
+        slo := findRow(db, "SELECT * FROM slos WHERE id = 's'", []).row
+        assertEq(slo.num("total_events"), 180)
+        assertEq(slo.num("sli"), 0.9)
+        assertEq(slo.text("burn_alert"), "fast")
+        assertEq(round(slo.num("budget_remaining")), -9)
+        assert(timeOrNull(slo, "exhausted_at").present())
+        assertEq(findRow(db, "SELECT last_error AS e FROM slos WHERE id = 'gone'", []).row.text("e"), "The probe this SLO measures was deleted.")
+        assertEq(hoursOf(db, "o", sourceOf(slo), 0, clock * 1000).length, 4)
+        assertEq(budgetTime(43.2) + "," + budgetTime(-1500) + "," + budgetTime(0.5), "43m 12s,1d 1h,30s")
+    }
+}

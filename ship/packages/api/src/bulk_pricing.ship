@@ -1,0 +1,149 @@
+import { get as envGet } from "std/env"
+import { fromBase64 } from "std/bytes"
+import { gunzip } from "std/archive"
+import { sha256Bytes } from "std/crypto"
+import { HttpReply, httpBytes, httpJson, httpReply } from "std/http"
+import { compareText, includes, sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { eprintln } from "std/io"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { ask } from "./outbound"
+
+// Machine prices, one compressed file for each machine, which a scheduled job
+// of ours keeps in a Cloudflare store. This only reads them.
+
+const LARGEST = 67108864
+
+func platforms() string[] {
+    return ["ec2", "rds", "elasticache", "opensearch", "redshift", "docdb", "neptune", "memorydb", "dax", "sagemaker", "emr", "gamelift", "spot", "runpod", "alibaba", "azure", "gcp", "hetzner", "hetznerauction", "ovh", "ovheco", "oracle", "ibm"]
+}
+
+func storeUrl() string {
+    account := envGet("CLOUDFLARE_ACCOUNT_ID", "")
+    space := envGet("AWS_BULK_PRICING_KV_NAMESPACE_ID", "")
+    if account == "" || space == "" || envGet("AWS_BULK_PRICING_KV_API_TOKEN", "") == "" { return "" }
+    return "https://api.cloudflare.com/client/v4/accounts/" + account + "/storage/kv/namespaces/" + space + "/values/"
+}
+
+struct Kept {
+    // 0 is a store that could not be read.
+    status: number
+    body: string
+}
+
+func readKept(services: ApiServices, key: string) Kept {
+    reply := ask(services, Json { method: "GET", url: storeUrl() + encodeUrlComponent(key), headers: Json { authorization: "Bearer " + envGet("AWS_BULK_PRICING_KV_API_TOKEN", "") }, raw: true, own: true, timeoutMs: 30000 })
+    if reply.num("status") == 404 { return Kept { status: 404, body: "" } }
+    if reply.num("status") < 200 || reply.num("status") > 299 {
+        eprintln("[bulk-pricing] reading " + key + " answered " + reply.num("status") + " " + reply.text("error"))
+        return Kept { status: 0, body: "" }
+    }
+    return Kept { status: 200, body: reply.text("bodyBase64") }
+}
+
+func stateOf(kept: Kept) Json {
+    state := kept.status == 200 ? readJson(fromBase64(kept.body).text()) : Json {}
+    return state.get("instances").kind() == "object" ? state : Json {}
+}
+
+func unavailable() HttpReply { return jsonError(503, "Bulk pricing data is not available here") }
+
+func listed(ctx: RouteContext) HttpReply {
+    if storeUrl() == "" { return unavailable() }
+    var reading: Task<Kept>[] = []
+    for name in platforms() { reading.push(spawn readKept(ctx.services, "platform:" + name)) }
+    var out: Json[] = []
+    var broken = false
+    for one in reading {
+        kept := one.result()
+        if kept.status == 0 { broken = true }
+        state := stateOf(kept)
+        if state.text("platform") != "" { out.push(state.dropKey("instances").dropKey("snapshots").set("instances", jsonValue(state.get("instances").keys().length))) }
+    }
+    return broken ? jsonError(500, "Internal server error") : httpJson(200, Json { platforms: out }, Json { "cache-control": "private, max-age=60" })
+}
+
+func onePlatform(ctx: RouteContext) HttpReply {
+    name := paramOf(ctx, "platform")
+    if !includes(platforms(), name) { return jsonError(404, "No such platform") }
+    if storeUrl() == "" { return unavailable() }
+    kept := readKept(ctx.services, "platform:" + name)
+    if kept.status == 0 { return jsonError(500, "Internal server error") }
+    state := stateOf(kept)
+    if !state.get("instances").present() { return jsonError(404, "This platform has not been synced yet") }
+    return httpJson(200, state.set("instances", jsonValue(sorted(state.get("instances").keys(), (a: string, b: string) => compareText(a, b)))), Json { "cache-control": "private, max-age=60" })
+}
+
+func oneMachine(ctx: RouteContext) HttpReply {
+    platform := paramOf(ctx, "platform")
+    if !includes(platforms(), platform) { return jsonError(404, "No such platform") }
+    if storeUrl() == "" { return unavailable() }
+    kept := readKept(ctx.services, "instance:" + platform + ":" + paramOf(ctx, "machine"))
+    if kept.status == 404 { return jsonError(404, "No such instance") }
+    if kept.status == 0 { return jsonError(500, "Internal server error") }
+    packed := fromBase64(kept.body)
+    etag := "\"" + sha256Bytes(packed) + "\""
+    headers := Json { "content-type": "application/json", "cache-control": "private, no-cache", etag }
+    if ctx.req.header("if-none-match") == etag { return httpReply(304, headers, "") }
+    text := gunzip(packed, LARGEST)
+    return text.present() ? httpBytes(200, headers, text) : jsonError(500, "Internal server error")
+}
+
+export func bulkPricingRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/v1/aws-bulk-pricing", auth: "bearer", permission: "", handler: (ctx: RouteContext) => listed(ctx) },
+        Route { method: "GET", pattern: "/api/v1/aws-bulk-pricing/:platform", auth: "bearer", permission: "", handler: (ctx: RouteContext) => onePlatform(ctx) },
+        Route { method: "GET", pattern: "/api/v1/aws-bulk-pricing/:platform/:machine", auth: "bearer", permission: "", handler: (ctx: RouteContext) => oneMachine(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assert } from "std/testing"
+    import { openSql } from "std/sql"
+    import { set as envSet } from "std/env"
+    import { gzip } from "std/archive"
+    import { utf8 } from "std/bytes"
+    import { contains } from "std/str"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { makeHttpRequest } from "std/http"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { Domain } from "./types"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { addUser } from "./identity"
+
+    func store(req: Json) Json {
+        if contains(req.text("url"), "platform%3Aec2") { return Json { status: 200, bodyBase64: utf8("{\"platform\":\"ec2\",\"version\":\"7\",\"snapshots\":[1,2],\"instances\":{\"m5.large\":\"x\",\"a1.large\":\"y\"}}").base64() } }
+        if contains(req.text("url"), "instance%3Aec2%3Am5.large") { return Json { status: 200, bodyBase64: gzip(utf8("{\"name\":\"m5.large\"}")).base64() } }
+        return Json { status: 404, bodyBase64: "" }
+    }
+
+    [test]
+    func prices_come_from_the_store_or_not_at_all() {
+        now := 1790000000
+        match openSql(":memory:", Json {}) {
+            err(e) => assertEq(e.message, ""),
+            ok(db) => {
+                initCoreSchema(db)
+                services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: generateKey(), hostServices: HostServices { http: HttpHostServices { request: (req: Json) => store(req) } }, nowSec: () => now }
+                addUser(services, "u", "u@x.test", "U")
+                api := makeApiRouter([Domain { name: "prices", routes: bulkPricingRoutes() }], services)
+                who := Json { authorization: "Bearer " + jwtSignHs256(Json { sub: "u", email: "u@x.test", exp: now + 900 }, "s", Json {}) }
+                base := "https://app.test/api/v1/aws-bulk-pricing"
+                assertEq(api.handle(makeHttpRequest("GET", base, Json {}, "")).status(), 401)
+                for key in ["CLOUDFLARE_ACCOUNT_ID", "AWS_BULK_PRICING_KV_NAMESPACE_ID", "AWS_BULK_PRICING_KV_API_TOKEN"] { envSet(key, "") }
+                assertEq(api.handle(makeHttpRequest("GET", base, who, "")).status(), 503)
+                for key in ["CLOUDFLARE_ACCOUNT_ID", "AWS_BULK_PRICING_KV_NAMESPACE_ID", "AWS_BULK_PRICING_KV_API_TOKEN"] { envSet(key, "x") }
+                assertEq(api.handle(makeHttpRequest("GET", base, who, "")).bodyText(), "{\"platforms\":[{\"platform\":\"ec2\",\"version\":\"7\",\"instances\":2}]}")
+                assertEq(api.handle(makeHttpRequest("GET", base + "/ec2", who, "")).bodyText(), "{\"platform\":\"ec2\",\"version\":\"7\",\"snapshots\":[1,2],\"instances\":[\"a1.large\",\"m5.large\"]}")
+                assertEq(api.handle(makeHttpRequest("GET", base + "/rds", who, "")).status(), 404)
+                one := api.handle(makeHttpRequest("GET", base + "/ec2/m5.large", who, ""))
+                assertEq(one.bodyText(), "{\"name\":\"m5.large\"}")
+                assertEq(api.handle(makeHttpRequest("GET", base + "/ec2/m5.large", who.set("if-none-match", jsonValue(one.header("etag"))), "")).status(), 304)
+            },
+        }
+        for key in ["CLOUDFLARE_ACCOUNT_ID", "AWS_BULK_PRICING_KV_NAMESPACE_ID", "AWS_BULK_PRICING_KV_API_TOKEN"] { envSet(key, "") }
+    }
+}

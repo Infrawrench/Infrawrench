@@ -1,0 +1,255 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { encodeUrlComponent } from "std/url"
+import { join, contains, split, toLower } from "std/str"
+import { now, sleep } from "std/time"
+import {
+    pathEncode, listPageError, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func cloudApiBase() string { return "https://saas-api.tmprl.cloud" }
+export func cloudApiVersion() string { return "v0.22.0" }
+export func metricsApiBase() string { return "https://metrics.temporal.io" }
+export func cloudUiBase() string { return "https://cloud.temporal.io" }
+export func defaultPageSize() number { return 1000 }
+export func defaultMaxPages() number { return 50 }
+export func vendorName() string { return "Temporal Cloud" }
+
+export func createTemporalContext(apiKey: string, metricsApiKey: string, caCert: string) Json {
+    return Json {
+        apiKey,
+        metricsApiKey,
+        caCert
+    }
+}
+
+export func buildTemporalQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                if !item.present() || item.kind() == "null" { continue }
+                s := item.kind() == "number" ? "" + item.asNum() : (item.kind() == "boolean" ? (item.asBool() ? "true" : "false") : item.asText())
+                parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+func appendQueryStr(path: string, query: Json) string {
+    qs := buildTemporalQuery(query)
+    if qs == "" { return path }
+    if contains(path, "?") {
+        return path + "&" + split(qs, "?")[1]
+    }
+    return path + qs
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+export func tcRequest(ctx: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQueryStr(path, query)
+    url := cloudApiBase() + fullPath
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.text("apiKey"),
+        "temporal-cloud-api-version": cloudApiVersion()
+    }
+    hasBody := body.exists() && body.kind() != "null" && body.kind() != "missing"
+    var encodedBody = ""
+    if hasBody {
+        encodedBody = body.encode()
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    caCert := ctx.text("caCert")
+
+    var status = 0
+    var text = ""
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: null, error: vendorName() + " network error for " + path }
+        }
+        status = res.num("status")
+        text = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: null, error: vendorName() + " network error for " + path }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        text = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            error: "Temporal Cloud API error " + status + " for " + path + ": " + text
+        }
+    }
+    if status == 204 || text == "" {
+        return Json { ok: true, status, body: Json {}, error: "" }
+    }
+    parsed := readJson(text)
+    if parsed.kind() == "missing" {
+        return Json { ok: true, status, body: Json {}, error: "" }
+    }
+    return Json { ok: true, status, body: parsed, error: "" }
+}
+
+export func tcGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return tcRequest(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func tcPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tcRequest(ctx, httpService, "POST", path, query, body)
+}
+
+export func tcDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return tcRequest(ctx, httpService, "DELETE", path, query, jsonValue(null))
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+// Cursor pagination for Cloud Ops gRPC-gateway lists:
+// missingListIsEmpty=true (proto3 JSON omits empty repeated fields),
+// continueOnEmptyPage=true (keep reading while nextPageToken is non-empty).
+export func tcGetAll(ctx: Json, httpService: HttpHostServices, path: string, listKey: string, query: Json, pageSizeVal: number, maxPagesVal: number) Json {
+    size := pageSizeVal > 0 ? pageSizeVal : defaultPageSize()
+    limit := maxPagesVal > 0 ? maxPagesVal : defaultMaxPages()
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("pageSize", jsonValue(size))
+        if cursor != "" {
+            q = q.set("pageToken", jsonValue(cursor))
+        }
+        res := tcGet(ctx, httpService, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        body := res.get("body")
+        field := body.get(listKey)
+        if field.kind() == "array" {
+            for item in field.list() {
+                all.push(item)
+            }
+        } else if field.exists() && field.kind() != "null" {
+            pageErr := listPageError(vendorName(), path, listKey, field, body)
+            return Json { ok: false, status: res.num("status"), items: [], error: pageErr.errorMessage(), incompleteList: true }
+        }
+        nextVal := body.get("nextPageToken")
+        nextToken := nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextToken == "" || nextToken == cursor {
+            return Json { ok: true, status: 200, items: all, error: "", incompleteList: false }
+        }
+        cursor = nextToken
+        pages = pages + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage(), incompleteList: true }
+}
+
+// Plain-text GET (OpenMetrics, billing report CSVs), through the host when present.
+export func fetchText(ctx: Json, httpService: HttpHostServices, url: string, extraHeaders: Json) Json {
+    var headers = Json {}
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    caCert := ctx.text("caCert")
+    if httpService.request != null {
+        var req = Json { url, method: "GET", headers }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: "", headers: Json {}, error: "Temporal Cloud network error for " + url }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            body: res.text("body"),
+            headers: lowerHeaders(res.get("headers")),
+            error: ""
+        }
+    }
+    res := fetchOnce(Json { url, method: "GET", headers, maxBytes: 16777216, timeoutMs: 60000 })
+    if !res.present() {
+        return Json { ok: false, status: 0, body: "", headers: Json {}, error: "Temporal Cloud network error for " + url }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: rawBody,
+        headers: lowerHeaders(res.get("headers")),
+        error: ""
+    }
+}
+
+export func waitForOperation(ctx: Json, httpService: HttpHostServices, operation: Json, timeoutMs: number, pollMs: number) Json {
+    var op = operation
+    if !op.present() || op.kind() != "object" || op.text("id") == "" {
+        return Json { ok: true, operation: op, error: "" }
+    }
+    tMs := timeoutMs > 0 ? timeoutMs : 20000
+    pMs := pollMs > 0 ? pollMs : 2000
+    deadline := now() + tMs
+    for true {
+        state := op.text("state")
+        if state == "STATE_FULFILLED" {
+            return Json { ok: true, operation: op, error: "" }
+        }
+        if state == "STATE_FAILED" || state == "STATE_CANCELLED" || state == "STATE_REJECTED" {
+            reason := op.text("failureReason")
+            suffix := reason != "" ? ": " + reason : " (" + state + ")"
+            return Json { ok: false, operation: op, error: "Temporal Cloud rejected the change" + suffix }
+        }
+        if now() >= deadline {
+            return Json { ok: true, operation: op, error: "" }
+        }
+        sleep(pMs)
+        res := tcGet(ctx, httpService, "/cloud/operations/" + pathEncode(op.text("id")), Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, operation: op, error: res.text("error") }
+        }
+        nextOp := res.get("body").get("asyncOperation")
+        if nextOp.present() && nextOp.kind() == "object" {
+            op = nextOp
+        }
+    }
+    return Json { ok: true, operation: op, error: "" }
+}

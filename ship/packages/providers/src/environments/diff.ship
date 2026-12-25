@@ -1,0 +1,428 @@
+import { Dict, dict, sorted, unique, concat } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { compareLabels } from "std/intl"
+import { isoFromMillis } from "std/time"
+import { environmentTokens, normalizedName, identityChange } from "./names"
+
+func ordering(a: Json, b: Json) number {
+    name := compareLabels(a.text("displayName"),b.text("displayName"))
+    if name != 0 { return name }
+    external := compareLabels(a.text("externalId"),b.text("externalId"))
+    return external != 0 ? external : compareLabels(a.text("id"),b.text("id"))
+}
+
+// Pair duplicate names by their stable ordinal within a type. Neither provider
+// response order nor external IDs shared across accounts define a match.
+func slots(rows: Json[], tokens: string[]) Dict<Json> {
+    grouped := dict<Json[]>()
+    separator := readJson("\"\\u0000\"").asText()
+    for row in rows {
+        key := row.text("resourceTypeId") + separator + normalizedName(row.text("displayName"),tokens)
+        grouped.append(key,row)
+    }
+    result := dict<Json>()
+    for key in grouped.keys() {
+        members := sorted(grouped.getOr(key,[]),(a: Json,b: Json) => ordering(a,b))
+        for i, row := range members { result.put(key + "#" + i,row.set("key",key)) }
+    }
+    return result
+}
+
+func reference(row: Json) Json {
+    if !row.present() { return jsonValue(null) }
+    return Json {
+        accountId: row.text("accountId"), resourceId: row.text("id"), displayName: row.text("displayName"),
+        externalId: row.get("externalId").present() ? row.get("externalId") : jsonValue(null)
+    }
+}
+
+func differences(item: Json) number {
+    return item.num("onlyInA") + item.num("onlyInB") + item.num("changed")
+}
+
+func typeOrder(a: Json, b: Json) number {
+    delta := differences(b) - differences(a)
+    return delta != 0 ? delta : compareLabels(a.text("resourceTypeName"),b.text("resourceTypeName"))
+}
+
+func entryOrder(a: Json, b: Json) number {
+    kind := compareLabels(a.text("resourceTypeName"),b.text("resourceTypeName"))
+    if kind != 0 { return kind }
+    ranks := Json { "only-in-a": 0, "only-in-b": 1, changed: 2 }
+    status := ranks.num(a.text("status")) - ranks.num(b.text("status"))
+    if status != 0 { return status }
+    x := a.get("a").present() ? a.get("a") : a.get("b")
+    y := b.get("a").present() ? b.get("a") : b.get("b")
+    return compareLabels(x.text("displayName"),y.text("displayName"))
+}
+
+func side(account: Json, count: number) Json {
+    return Json { accountId: account.text("id"), accountName: account.text("displayName"), resourceCount: count }
+}
+
+func increment(counts: Json, key: string) Json {
+    return counts.set(key,counts.num(key) + 1)
+}
+
+// Omitted fields in the incoming snapshot keep their old value during sync.
+// Comparing the union of fields would report spurious removals.
+func changes(a: Json, b: Json, identity: bool) Json {
+    before := a.get("fields")
+    after := b.get("fields")
+    var suppressed = 0
+    var visible: Json[] = []
+    for field in after.keys() {
+        if field == "displayName" { continue }
+        left := before.get(field)
+        right := after.get(field)
+        if left.equivalent(right) { continue }
+        if !identity && identityChange(field,left,right,a,b) { suppressed++ }
+        else { visible.push(Json { field, a: left.exists() ? left : jsonValue(null), b: right }) }
+    }
+    return Json { changes: visible, suppressedCount: suppressed }
+}
+
+export func compareInventories(a: Json, b: Json, pluginName: string, types: Json, identity: bool, time: number) Json {
+    tokens := environmentTokens(a.text("displayName"),b.text("displayName"))
+    var entries: Json[] = []
+    var summaries: Json[] = []
+    var unavailable: Json[] = []
+    var countA = 0
+    var countB = 0
+    var totals = Json { onlyInA: 0, onlyInB: 0, changed: 0, identical: 0, typesOnlyInA: 0, typesOnlyInB: 0, suppressedFieldChanges: 0 }
+    for kind in types.keys() {
+        left := a.get("resources").get(kind)
+        right := b.get("resources").get(kind)
+        name := types.get(kind).text("displayName")
+        label := Json { resourceTypeId: kind, resourceTypeName: name }
+        if !left.present() || !right.present() {
+            missing := !left.present() ? a : b
+            unavailable.push(label.set("message","Could not list resources for " + missing.text("displayName") + ". Check the connection and permissions."))
+            continue
+        }
+        if left.list().length == 0 && right.list().length == 0 { continue }
+        x := slots(left.list(),tokens)
+        y := slots(right.list(),tokens)
+        countA = countA + x.size()
+        countB = countB + y.size()
+        var summary = label.merge(Json {
+            countA: x.size(), countB: y.size(), delta: y.size() - x.size(),
+            onlyInA: 0, onlyInB: 0, changed: 0, identical: 0, missingFrom: null
+        })
+        if x.size() == 0 || y.size() == 0 {
+            summary = summary.set("missingFrom",x.size() == 0 ? "a" : "b")
+            totals = increment(totals,x.size() == 0 ? "typesOnlyInB" : "typesOnlyInA")
+        }
+        for slot in unique(concat(y.keys(),x.keys())) {
+            old := x.getOr(slot,jsonValue(null))
+            current := y.getOr(slot,jsonValue(null))
+            var diff = Json { changes: [], suppressedCount: 0 }
+            var field = !old.present() ? "onlyInB" : "onlyInA"
+            var status = !old.present() ? "only-in-b" : "only-in-a"
+            if old.present() && current.present() {
+                diff = changes(old,current,identity)
+                totals = totals.set("suppressedFieldChanges",totals.num("suppressedFieldChanges") + diff.num("suppressedCount"))
+                field = diff.rows("changes").length > 0 ? "changed" : "identical"
+                status = "changed"
+            }
+            summary = increment(summary,field)
+            totals = increment(totals,field)
+            if field == "identical" { continue }
+            entries.push(label.merge(diff).merge(Json {
+                key: old.present() ? old.text("key") : current.text("key"), status,
+                a: reference(old), b: reference(current)
+            }))
+        }
+        summaries.push(summary)
+    }
+    return Json {
+        a: side(a,countA), b: side(b,countB), pluginId: a.text("pluginId"), pluginName,
+        types: sorted(summaries,(x: Json,y: Json) => typeOrder(x,y)),
+        entries: sorted(entries,(x: Json,y: Json) => entryOrder(x,y)), totals,
+        unavailableTypes: unavailable, includeIdentityFields: identity, generatedAt: isoFromMillis(time)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { replace } from "std/str"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    func buildFixtureAccount(seed: number, sideIndex: number, nowMs: number) Json {
+        names := [
+            "prod-Web01",
+            "XMLHTTPServerDev2",
+            "test_db",
+            "ABC3_West",
+            "qa-api-a",
+            "api-a",
+            "api-b",
+            "queue12",
+            "queue-02",
+            "internal",
+            "beta"
+        ]
+        kinds := ["vm", "bucket", "edge"]
+        id := sideIndex == 1 ? "b" : "a"
+        displayName := sideIndex == 1 ? "Stage" : "Prod"
+        var resources = Json {}
+        var kindIndex = 0
+        for kind in kinds {
+            var rows: Json[] = []
+            var i = 0
+            for name in names {
+                skip := (seed + i + kindIndex * sideIndex) % 7 == 0 ||
+                    (sideIndex == 1 && kindIndex == 2 && seed % 5 == 1)
+                if !skip {
+                    suffix := ":" + kind + ":" + i
+                    externalId := "" + (sideIndex + i) + "-external"
+                    sizeVal := (seed + i) % 3 == 0 ? 1 : (seed + i + sideIndex) % 3
+                    var fieldMap = Json {
+                        size: sizeVal,
+                        createdAt: nowMs + sideIndex,
+                        started: "2025-01-0" + (5 + sideIndex) + "T00:00Z",
+                        hostId: externalId,
+                        label: externalId,
+                        backendIPv6: "addr-" + sideIndex
+                    }
+                    if sideIndex == 0 {
+                        fieldMap = fieldMap.set("onlyFirst", "old")
+                    }
+                    stripped := replace(replace(name, "prod", ""), "Dev", "") + "-" + displayName
+                    rows.push(Json {
+                        id: id + suffix,
+                        accountId: id,
+                        displayName: stripped,
+                        resourceTypeId: kind,
+                        externalId,
+                        fields: fieldMap
+                    })
+                }
+                i++
+            }
+            resources = resources.set(kind, rows)
+            kindIndex++
+        }
+        return Json { id, displayName, pluginId: "p", resources }
+    }
+
+    [test]
+    func compare_inventories_normalizes_names_pairs_duplicates_filters_identity_and_ignores_omitted_fields() {
+        nowMs := 1761000102005
+        types := Json {
+            vm: Json { displayName: "Server" },
+            bucket: Json { displayName: "Bucket" },
+            edge: Json { displayName: "Edge" }
+        }
+
+        // Direct focused scenario: duplicate normalized names ("qa-api-a-Prod" and "api-a-Prod"),
+        // acronym & digit stripping, omitted-on-b partial fields, and identity vs non-identity diffs.
+        acctA := Json {
+            id: "a",
+            displayName: "Prod",
+            pluginId: "p",
+            resources: Json {
+                vm: [
+                    Json {
+                        id: "a:vm:1",
+                        accountId: "a",
+                        displayName: "qa-api-a-Prod",
+                        resourceTypeId: "vm",
+                        externalId: "ext-a-1",
+                        fields: Json {
+                            size: 1,
+                            createdAt: nowMs,
+                            started: "2025-01-05T00:00Z",
+                            hostId: "ext-a-1",
+                            label: "ext-a-1",
+                            backendIPv6: "addr-0",
+                            onlyFirst: "old"
+                        }
+                    },
+                    Json {
+                        id: "a:vm:2",
+                        accountId: "a",
+                        displayName: "api-a-Prod",
+                        resourceTypeId: "vm",
+                        externalId: "ext-a-2",
+                        fields: Json {
+                            size: 2,
+                            createdAt: nowMs,
+                            started: "2025-01-05T00:00Z",
+                            hostId: "ext-a-2",
+                            label: "ext-a-2",
+                            backendIPv6: "addr-0",
+                            onlyFirst: "old"
+                        }
+                    },
+                    Json {
+                        id: "a:vm:3",
+                        accountId: "a",
+                        displayName: "XMLHTTPServerDev2-Prod",
+                        resourceTypeId: "vm",
+                        externalId: "ext-a-3",
+                        fields: Json { size: 4, onlyFirst: "old" }
+                    }
+                ],
+                bucket: [],
+                edge: [
+                    Json {
+                        id: "a:edge:1",
+                        accountId: "a",
+                        displayName: "prod-Web01-Prod",
+                        resourceTypeId: "edge",
+                        externalId: "ext-a-edge",
+                        fields: Json { size: 1 }
+                    }
+                ]
+            }
+        }
+        acctB := Json {
+            id: "b",
+            displayName: "Stage",
+            pluginId: "p",
+            resources: Json {
+                vm: [
+                    Json {
+                        id: "b:vm:1",
+                        accountId: "b",
+                        displayName: "api-a-Stage",
+                        resourceTypeId: "vm",
+                        externalId: "ext-b-1",
+                        fields: Json {
+                            size: 2,
+                            createdAt: nowMs + 1,
+                            started: "2025-01-06T00:00Z",
+                            hostId: "ext-b-1",
+                            label: "ext-b-1",
+                            backendIPv6: "addr-1"
+                        }
+                    },
+                    Json {
+                        id: "b:vm:2",
+                        accountId: "b",
+                        displayName: "qa-api-a-Stage",
+                        resourceTypeId: "vm",
+                        externalId: "ext-b-2",
+                        fields: Json {
+                            size: 1,
+                            createdAt: nowMs + 1,
+                            started: "2025-01-06T00:00Z",
+                            hostId: "ext-b-2",
+                            label: "ext-b-2",
+                            backendIPv6: "addr-1"
+                        }
+                    },
+                    Json {
+                        id: "b:vm:3",
+                        accountId: "b",
+                        displayName: "XMLHTTPServer2-Stage",
+                        resourceTypeId: "vm",
+                        externalId: "ext-b-3",
+                        fields: Json { size: 4 }
+                    }
+                ],
+                bucket: [],
+                edge: []
+            }
+        }
+
+        filtered := compareInventories(acctA, acctB, "Fixture", types, false, nowMs)
+        assertEq(filtered.text("generatedAt"), "2025-10-20T22:41:42.005Z")
+        assertEq(filtered.text("pluginId"), "p")
+        assertEq(filtered.text("pluginName"), "Fixture")
+        assertEq(filtered.flag("includeIdentityFields"), false)
+        assertEq(filtered.get("a").num("resourceCount"), 4)
+        assertEq(filtered.get("b").num("resourceCount"), 3)
+
+        // All 3 vm pairs match: sorted by displayName within slot "api-a",
+        // ("api-a-Prod" size 2 pairs with "api-a-Stage" size 2),
+        // ("qa-api-a-Prod" size 1 pairs with "qa-api-a-Stage" size 1),
+        // ("XMLHTTPServerDev2-Prod" pairs with "XMLHTTPServer2-Stage" -> identical, onlyFirst ignored!).
+        // On each api-a pair, 4 identity fields (createdAt, started, hostId, label) are suppressed
+        // while backendIPv6 remains a visible change; "edge" has 1 only-in-a item.
+        totals := filtered.get("totals")
+        assertEq(totals.num("onlyInA"), 1)
+        assertEq(totals.num("onlyInB"), 0)
+        assertEq(totals.num("changed"), 2)
+        assertEq(totals.num("identical"), 1)
+        assertEq(totals.num("typesOnlyInA"), 1)
+        assertEq(totals.num("typesOnlyInB"), 0)
+        assertEq(totals.num("suppressedFieldChanges"), 8)
+        assertEq(filtered.rows("entries").length, 3)
+        assertEq(filtered.rows("entries")[0].text("status"), "only-in-a")
+        assertEq(filtered.rows("entries")[1].text("status"), "changed")
+        assertEq(filtered.rows("entries")[1].rows("changes").length, 1)
+        assertEq(filtered.rows("entries")[1].rows("changes")[0].text("field"), "backendIPv6")
+        assertEq(filtered.rows("types").length, 2)
+        assertEq(filtered.rows("types")[0].text("resourceTypeId"), "vm")
+        assertEq(filtered.rows("types")[1].text("resourceTypeId"), "edge")
+        assertEq(filtered.rows("types")[1].text("missingFrom"), "b")
+
+        // With includeIdentityFields = true, the 2 api-a pairs surface all 5 field diffs each.
+        unfiltered := compareInventories(acctA, acctB, "Fixture", types, true, nowMs)
+        assertEq(unfiltered.flag("includeIdentityFields"), true)
+        unfilteredTotals := unfiltered.get("totals")
+        assertEq(unfilteredTotals.num("suppressedFieldChanges"), 0)
+        assertEq(unfilteredTotals.num("changed"), 2)
+        assertEq(unfilteredTotals.num("identical"), 1)
+        assertEq(unfilteredTotals.num("onlyInA"), 1)
+        assertEq(unfiltered.rows("entries").length, 3)
+        assertEq(unfiltered.rows("entries")[1].rows("changes").length, 5)
+
+        // Ensure "onlyFirst" (omitted on B) is never reported even when identity fields are included.
+        for entry in unfiltered.rows("entries") {
+            for changeItem in entry.rows("changes") {
+                assert(changeItem.text("field") != "onlyFirst")
+            }
+        }
+    }
+
+    [test]
+    func compare_inventories_handles_missing_and_unavailable_types_across_seeds() {
+        nowMs := 1761000102005
+        types := Json {
+            vm: Json { displayName: "Server" },
+            bucket: Json { displayName: "Bucket" },
+            edge: Json { displayName: "Edge" }
+        }
+
+        // Seed sweep: verify counts, entry invariants, identity suppression, and missing types.
+        for seed := 0; seed < 12; seed++ {
+            a := buildFixtureAccount(seed, 0, nowMs)
+            b := buildFixtureAccount(seed, 1, nowMs)
+            hidden := compareInventories(a, b, "Fixture", types, false, nowMs)
+            shown := compareInventories(a, b, "Fixture", types, true, nowMs)
+
+            ht := hidden.get("totals")
+            st := shown.get("totals")
+            assertEq(
+                hidden.rows("entries").length,
+                ht.num("onlyInA") + ht.num("onlyInB") + ht.num("changed")
+            )
+            assertEq(
+                shown.rows("entries").length,
+                st.num("onlyInA") + st.num("onlyInB") + st.num("changed")
+            )
+            assertEq(st.num("suppressedFieldChanges"), 0)
+            assert(ht.num("suppressedFieldChanges") > 0)
+            assert(st.num("changed") >= ht.num("changed"))
+            if seed % 5 == 1 {
+                assertEq(ht.num("typesOnlyInA"), 1)
+            }
+        }
+
+        // Unavailable type when one side's resource list is null/missing.
+        a := buildFixtureAccount(0, 0, nowMs)
+        bMissing := buildFixtureAccount(0, 1, nowMs)
+        bResources := bMissing.get("resources").dropKey("bucket")
+        partial := compareInventories(a, bMissing.set("resources", bResources), "Fixture", types, false, nowMs)
+        unavail := partial.rows("unavailableTypes")
+        assertEq(unavail.length, 1)
+        assertJsonEq(unavail[0], Json {
+            resourceTypeId: "bucket",
+            resourceTypeName: "Bucket",
+            message: "Could not list resources for Stage. Check the connection and permissions."
+        })
+    }
+}

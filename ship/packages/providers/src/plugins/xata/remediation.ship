@@ -1,0 +1,38 @@
+import { trim, split } from "std/str"
+import { pathEncode, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func patchCommand(url: string, hibernate: bool, description: string) Json {
+    payload := hibernate ? "{\"hibernate\":true}" : "{\"hibernate\":false}"
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X PATCH " + shellQuote(url) + " -H \"Authorization: Bearer $XATA_API_KEY\" -H 'Content-Type: application/json' -d " + shellQuote(payload),
+        description,
+        destructive: false,
+        placeholders: [
+            Json {
+                name: "XATA_API_KEY",
+                description: "A Xata API key with access to this organization"
+            }
+        ]
+    }
+}
+
+export func xataRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "xata-branch" { return [] }
+    extParts := split(trim(resource.text("externalId")), "/")
+    idOrg := extParts.length == 3 ? extParts[0] : ""
+    idProject := extParts.length == 3 ? extParts[1] : ""
+    idBranch := extParts.length == 3 ? extParts[2] : ""
+    fields := resource.get("fields")
+    org := remediationField(fields, "organizationId") != "" ? remediationField(fields, "organizationId") : idOrg
+    project := remediationField(fields, "projectId") != "" ? remediationField(fields, "projectId") : idProject
+    branch := remediationField(fields, "branchId") != "" ? remediationField(fields, "branchId") : idBranch
+    if org == "" || project == "" || branch == "" { return [] }
+    url := "https://api.xata.tech/organizations/" + pathEncode(org) + "/projects/" + pathEncode(project) + "/branches/" + pathEncode(branch)
+    return [
+        patchCommand(url, true, "Hibernate the branch; its compute stops billing until it is woken."),
+        patchCommand(url, false, "Wake the branch; it accepts connections again once its cluster is ready.")
+    ]
+}

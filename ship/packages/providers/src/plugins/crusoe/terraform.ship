@@ -1,0 +1,219 @@
+import { jsonValue } from "std/json"
+import { join, indexOf, substring, len } from "std/str"
+import {
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+import { externalOf, parseFirewallTargets, splitList } from "./mappers"
+
+func scoped(resource: Json) Json {
+    ext := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+    slash := indexOf(ext, "/")
+    if slash <= 0 { return Json { "ok": false } }
+    return Json {
+        "ok": true,
+        projectId: substring(ext, 0, slash),
+        id: substring(ext, slash + 1, len(ext))
+    }
+}
+
+func makeBlock(resource: Json, tfType: string, attributes: Json, comments: string[]) Json {
+    ids := scoped(resource)
+    if !ids.flag("ok") { return jsonValue(null) }
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    pid := ids.text("projectId")
+    rid := ids.text("id")
+    attrs := attributes.set("project_id", tfStr(pid))
+    var res = Json {
+        "type": tfType,
+        name,
+        attributes: attrs,
+        importId: rid + "," + pid
+    }
+    if comments.length > 0 {
+        res = res.set("comments", jsonValue(comments))
+    }
+    return Json { resource: res }
+}
+
+func withSshKeyVariable(result: Json) Json {
+    if !result.present() || result.kind() != "object" { return jsonValue(null) }
+    return result.set("variables", jsonValue([
+        Json {
+            name: "crusoe_ssh_public_key",
+            description: "SSH public key Crusoe grants access to on new VMs"
+        }
+    ]))
+}
+
+func tfTargets(value: string) Json {
+    var items: Json[] = []
+    for t in parseFirewallTargets(value) {
+        if t.text("cidr") != "" {
+            items.push(tfMap(Json { cidr: tfStr(t.text("cidr")) }))
+        } else {
+            items.push(tfMap(Json { resource_id: tfStr(t.text("resource_id")) }))
+        }
+    }
+    return tfList(items)
+}
+
+export func mapCrusoeTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+
+    if typeId == "project" {
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+        return Json {
+            resource: Json {
+                "type": "crusoe_project",
+                name,
+                attributes: Json { name: tfStr(name) },
+                importId: ext
+            }
+        }
+    }
+
+    if typeId == "vm" {
+        vmType := fieldString(fields, "type")
+        if vmType == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            "type": tfStr(vmType),
+            ssh_key: tfRef("var.crusoe_ssh_public_key")
+        }
+        loc := fieldString(fields, "location")
+        if loc != "" { attrs = attrs.set("location", tfStr(loc)) }
+        return withSshKeyVariable(makeBlock(
+            resource,
+            "crusoe_compute_instance",
+            attrs,
+            [
+                "Crusoe does not report which image a VM was created from: set `image`",
+                "(for example ubuntu22.04-nvidia-sxm-docker:latest) before applying."
+            ]
+        ))
+    }
+
+    if typeId == "disk" {
+        sizeVal := fieldNumber(fields, "sizeGib")
+        loc := fieldString(fields, "location")
+        if sizeVal.kind() != "number" || sizeVal.asNum() == 0 || loc == "" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            name: tfStr(name),
+            size: tfStr("" + sizeVal.asNum() + "GiB"),
+            location: tfStr(loc)
+        }
+        dType := fieldString(fields, "type")
+        if dType != "" { attrs = attrs.set("type", tfStr(dType)) }
+        return makeBlock(resource, "crusoe_storage_disk", attrs, [])
+    }
+
+    if typeId == "vpc-network" {
+        cidr := fieldString(fields, "cidr")
+        if cidr == "" { return jsonValue(null) }
+        return makeBlock(resource, "crusoe_vpc_network", Json {
+            name: tfStr(name),
+            cidr: tfStr(cidr)
+        }, [])
+    }
+
+    if typeId == "vpc-subnet" {
+        cidr := fieldString(fields, "cidr")
+        loc := fieldString(fields, "location")
+        network := fieldString(fields, "networkId")
+        if cidr == "" || loc == "" || network == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            cidr: tfStr(cidr),
+            location: tfStr(loc),
+            network: tfStr(network)
+        }
+        if fields.flag("natGateway") {
+            attrs = attrs.set("nat_gateway_enabled", tfBool(true))
+        }
+        return makeBlock(resource, "crusoe_vpc_subnet", attrs, [])
+    }
+
+    if typeId == "firewall-rule" {
+        network := fieldString(fields, "networkId")
+        direction := fieldString(fields, "direction")
+        actionVal := fieldString(fields, "action")
+        if network == "" || direction == "" || actionVal == "" { return jsonValue(null) }
+        return makeBlock(resource, "crusoe_vpc_firewall_rule", Json {
+            name: tfStr(name),
+            network: tfStr(network),
+            direction: tfStr(direction),
+            action: tfStr(actionVal),
+            protocols: tfStr(join(splitList(fieldString(fields, "protocols")), ",")),
+            source_ports: tfStr(join(splitList(fieldString(fields, "sourcePorts")), ",")),
+            destination_ports: tfStr(join(splitList(fieldString(fields, "destinationPorts")), ",")),
+            sources: tfTargets(fieldString(fields, "sources")),
+            destinations: tfTargets(fieldString(fields, "destinations"))
+        }, [])
+    }
+
+    if typeId == "kubernetes-cluster" {
+        ver := fieldString(fields, "version")
+        loc := fieldString(fields, "location")
+        if ver == "" || loc == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            version: tfStr(ver),
+            location: tfStr(loc)
+        }
+        subnet := fieldString(fields, "subnetId")
+        if subnet != "" { attrs = attrs.set("subnet_id", tfStr(subnet)) }
+        if fields.flag("private") { attrs = attrs.set("private", tfBool(true)) }
+        return makeBlock(resource, "crusoe_kubernetes_cluster", attrs, [])
+    }
+
+    if typeId == "node-pool" {
+        cluster := fieldString(fields, "clusterId")
+        npType := fieldString(fields, "type")
+        if cluster == "" || npType == "" { return jsonValue(null) }
+        cntVal := fieldNumber(fields, "count")
+        cnt := cntVal.kind() == "number" ? cntVal.asNum() : 0
+        return withSshKeyVariable(makeBlock(resource, "crusoe_kubernetes_node_pool", Json {
+            name: tfStr(name),
+            cluster_id: tfStr(cluster),
+            "type": tfStr(npType),
+            instance_count: tfNum(cnt),
+            ssh_key: tfRef("var.crusoe_ssh_public_key")
+        }, []))
+    }
+
+    return jsonValue(null)
+}
+
+export func crusoeTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "crusoe",
+            source: "crusoecloud/crusoe",
+            version: "~> 1.5"
+        },
+        providerConfig: Json {},
+        variables: [],
+        supportedResourceTypeIds: [
+            "project",
+            "vm",
+            "disk",
+            "vpc-network",
+            "vpc-subnet",
+            "firewall-rule",
+            "kubernetes-cluster",
+            "node-pool"
+        ]
+    }
+}

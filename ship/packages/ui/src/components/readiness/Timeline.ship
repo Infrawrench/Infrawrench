@@ -1,0 +1,58 @@
+import { len } from "std/str"
+import { dateText, systemLocale } from "std/intl"
+import { openExternalUrl } from "std/app"
+import { isoMillis } from "std/time"
+import { externalLink, textOr } from "../records"
+
+export func publishedDate(value: string) string {
+    if value == "" { return "" }
+    month := len(value) == 7
+    date := month ? value + "-01" : value
+    return textOr(dateText(isoMillis(date + "T00:00:00Z"),month ? "month-long" : "short",systemLocale(),"UTC"),value)
+}
+
+func Deadline(line: Json, isYear: bool) {
+    when := isYear ? (line.text("action") == "deprecated" ? "Deprecated after " : "Disallowed after ") + line.num("year") : publishedDate(line.text("date"))
+    return (
+        <div class="flex gap-3 items-start">
+            <span class="w-28 shrink-0 text-sm text-on-surface whitespace-normal">{when}</span>
+            <span class={isYear ? "flex-1 min-w-0 text-xs text-on-surface-tertiary whitespace-normal" : "flex-1 min-w-0 text-sm text-on-surface-secondary whitespace-normal"}>{line.text(isYear ? "scope" : "action")}</span>
+        </div>
+    )
+}
+
+func SourceLink(source: Json) {
+    link := externalLink(source.text("url"))
+    suffix := ", " + source.text("title") + " (" + publishedDate(source.text("published")) + ")"
+    if link == "" {
+        return <p class="pt-1 text-xs text-on-surface-faint whitespace-normal">{"Source: " + source.text("name") + suffix}</p>
+    }
+    return (
+        <p class="pt-1 text-xs text-on-surface-faint whitespace-normal">{"Source: "}<button class="cursor-pointer text-left underline" onClick={() => { openExternalUrl(link) }}>{source.text("name")}</button>{suffix}</p>
+    )
+}
+
+func DeadlineCard(data: Json, isYear: bool) {
+    return (
+        <div class="flex-1 min-w-0 flex flex-col gap-2 rounded-xl border border-border p-4">
+            <h3 class="text-sm font-medium text-on-surface whitespace-normal">{isYear ? "RSA and elliptic-curve cryptography" : data.text("scope")}</h3>
+            <div class="flex flex-1 flex-col gap-1">
+                {data.rows("milestones").map((line) => <Deadline line={line} isYear={isYear} />)}
+            </div>
+            <SourceLink source={data.get("source")} />
+        </div>
+    )
+}
+
+export func Timeline(data: Json) {
+    return (
+        <div class="flex flex-col shrink-0 mb-8">
+            <h2 class="mb-2 text-sm font-medium text-on-surface">Timeline</h2>
+            <div class="flex gap-3 items-stretch">
+                <DeadlineCard data={data.get("nist")} isYear={true} />
+                <DeadlineCard data={data.get("usFederal")} isYear={false} />
+                <DeadlineCard data={data.get("cnsa")} isYear={false} />
+            </div>
+        </div>
+    )
+}

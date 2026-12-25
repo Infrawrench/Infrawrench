@@ -1,0 +1,947 @@
+{
+  "id": "gcp",
+  "egressHosts": ["*.googleapis.com", "*.google.com"],
+  "displayName": "Google Cloud",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#4285F4\"/>\n    <g transform=\"translate(12,12) scale(3.167)\" fill=\"white\">\n      <path d=\"M12.19 2.38a9.344 9.344 0 0 0-9.234 6.893c.053-.02-.055.013 0 0-3.875 2.551-3.922 8.11-.247 10.941l.006-.007-.007.03a6.717 6.717 0 0 0 4.077 1.356h5.173l.03.03h5.192c6.687.053 9.376-8.605 3.835-12.35a9.365 9.365 0 0 0-2.821-4.552l-.043.043.006-.05A9.344 9.344 0 0 0 12.19 2.38zm-.358 4.146c1.244-.04 2.518.368 3.486 1.15a5.186 5.186 0 0 1 1.862 4.078v.518c3.53-.07 3.53 5.262 0 5.193h-5.193l-.008.009v-.04H6.785a2.59 2.59 0 0 1-1.067-.23h.001a2.597 2.597 0 1 1 3.437-3.437l3.013-3.012A6.747 6.747 0 0 0 8.11 8.24c.018-.01.04-.026.054-.023a5.186 5.186 0 0 1 3.67-1.69z\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "service-account-key",
+      "label": "Google Cloud service account key",
+      "scannerTypes": ["google_cloud_service_account_credentials", "Google (GCP) Service-account"],
+      "credentialFields": ["serviceAccountJson"],
+      "manageUrl": "https://console.cloud.google.com/iam-admin/serviceaccounts"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "serviceAccountJson",
+      "label": "Service Account Key (JSON)",
+      "description": "Paste the full contents of a GCP service account key JSON file. The account needs the Viewer role or equivalent read permissions.",
+      "sensitive": true,
+      "multiline": true,
+      "placeholder": "{\"type\":\"service_account\",\"project_id\":\"my-project\",...}"
+    },
+    {
+      "key": "project",
+      "label": "Project ID (optional)",
+      "description": "Override the project ID from the service account JSON. Leave blank to use the project in the key file.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "my-gcp-project"
+    },
+    {
+      "key": "billingExportTable",
+      "label": "Billing export table",
+      "description": "BigQuery table of the Cloud Billing \"standard usage cost\" export, in project.dataset.table form. Used for actual-spend reporting; leave blank to skip cost collection. The service account needs BigQuery Data Viewer on the export dataset and BigQuery Job User on the project.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "my-project.billing_export.gcp_billing_export_v1_012345_ABCDEF_678901",
+      "helpLink": {
+        "label": "Set up Cloud Billing export to BigQuery",
+        "url": "https://cloud.google.com/billing/docs/how-to/export-data-bigquery"
+      }
+    }
+  ],
+  "rateLimit": {
+    "capacity": 100,
+    "refillPerSecond": 5
+  },
+  "costs": {
+    "focus": {
+      "services": [
+        {
+          "match": "Kubernetes Engine",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Cloud Run",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "Cloud Functions",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "App Engine",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Firebase Hosting",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Compute Engine",
+          "category": "Compute",
+          "subcategory": "Virtual Machines"
+        },
+        {
+          "match": "VMware Engine",
+          "category": "Compute",
+          "subcategory": "Virtual Machines"
+        },
+        {
+          "match": "Backup and DR",
+          "category": "Storage",
+          "subcategory": "Backup Storage"
+        },
+        {
+          "match": "Filestore",
+          "category": "Storage",
+          "subcategory": "File Storage"
+        },
+        {
+          "match": "Cloud Storage",
+          "category": "Storage",
+          "subcategory": "Object Storage"
+        },
+        {
+          "match": "BigQuery",
+          "category": "Databases",
+          "subcategory": "Data Warehouses"
+        },
+        {
+          "match": "Cloud SQL",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "AlloyDB",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "Spanner",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "Bigtable",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Firestore",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Datastore",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Firebase Realtime Database",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Memorystore",
+          "category": "Databases",
+          "subcategory": "Caching"
+        },
+        {
+          "match": "Gemini",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "Generative AI",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "Vertex AI",
+          "category": "AI and Machine Learning",
+          "subcategory": "AI Platforms"
+        },
+        {
+          "match": "Dialogflow",
+          "category": "AI and Machine Learning",
+          "subcategory": "Bots"
+        },
+        {
+          "match": "Natural Language",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Speech-to-Text",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Text-to-Speech",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Translation",
+          "category": "AI and Machine Learning",
+          "subcategory": "Natural Language Processing"
+        },
+        {
+          "match": "Document AI",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Vision",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Video Intelligence",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Cloud TPU",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Dataflow",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "Dataproc",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "Cloud Composer",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "Workflows",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "Cloud Scheduler",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "Cloud Tasks",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Pub/Sub",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Eventarc",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Apigee",
+          "category": "Integration",
+          "subcategory": "API Management"
+        },
+        {
+          "match": "API Gateway",
+          "category": "Integration",
+          "subcategory": "API Management"
+        },
+        {
+          "match": "Looker",
+          "category": "Analytics",
+          "subcategory": "Business Intelligence"
+        },
+        {
+          "match": "Dataplex",
+          "category": "Management and Governance",
+          "subcategory": "Data Governance"
+        },
+        {
+          "match": "Data Catalog",
+          "category": "Management and Governance",
+          "subcategory": "Data Governance"
+        },
+        {
+          "match": "Cloud CDN",
+          "category": "Networking",
+          "subcategory": "Content Delivery"
+        },
+        {
+          "match": "Media CDN",
+          "category": "Networking",
+          "subcategory": "Content Delivery"
+        },
+        {
+          "match": "Cloud DNS",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "Load Balancing",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Cloud Interconnect",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Cloud VPN",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Cloud NAT",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Cloud Armor",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "Networking",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Security Command Center",
+          "category": "Security",
+          "subcategory": "Security Posture Management"
+        },
+        {
+          "match": "Secret Manager",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "Key Management Service",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "Cloud KMS",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "Identity Platform",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "Identity-Aware Proxy",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "Cloud Logging",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Cloud Monitoring",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Stackdriver",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Cloud Trace",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Support",
+          "category": "Management and Governance",
+          "subcategory": "Support"
+        },
+        {
+          "match": "Artifact Registry",
+          "category": "Developer Tools",
+          "subcategory": "Developer Platforms"
+        },
+        {
+          "match": "Container Registry",
+          "category": "Developer Tools",
+          "subcategory": "Developer Platforms"
+        },
+        {
+          "match": "Cloud Build",
+          "category": "Developer Tools",
+          "subcategory": "Continuous Integration and Deployment"
+        },
+        {
+          "match": "Cloud Deploy",
+          "category": "Developer Tools",
+          "subcategory": "Continuous Integration and Deployment"
+        },
+        {
+          "match": "Cloud Workstations",
+          "category": "Developer Tools",
+          "subcategory": "Development Environments"
+        },
+        {
+          "match": "Source Repositories",
+          "category": "Developer Tools",
+          "subcategory": "Source Code Management"
+        },
+        {
+          "match": "Transcoder",
+          "category": "Media",
+          "subcategory": "Content Creation"
+        },
+        {
+          "match": "Database Migration",
+          "category": "Migration",
+          "subcategory": "Data Migration"
+        },
+        {
+          "match": "Storage Transfer",
+          "category": "Migration",
+          "subcategory": "Data Migration"
+        },
+        {
+          "match": "Migrate to",
+          "category": "Migration",
+          "subcategory": "Resource Migration"
+        }
+      ]
+    },
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 5,
+    "blending": true
+  },
+  "commitments": {
+    "kinds": ["committed_use"],
+    "discount": {
+      "max": 0.55,
+      "basis": "upper_bound"
+    }
+  },
+  "quotas": {
+    "label": "Quotas",
+    "increaseUrl": "https://console.cloud.google.com/iam-admin/quotas"
+  },
+  "idleFindings": {
+    "rules": [
+      {
+        "id": "gke-cluster",
+        "label": "Idle GKE cluster",
+        "description": "A cluster that ran no workloads outside the namespaces GKE manages, or whose nodes averaged next to no CPU, over the lookback window. Nodes and the cluster management fee bill regardless.",
+        "resourceTypeIds": ["gke-cluster"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxWorkloadNamespaces",
+            "label": "Namespaces with workloads",
+            "description": "Namespaces outside kube-system and the gke-/gmp- managed ones that reported a container, at or under which the cluster is idle.",
+            "unit": "count",
+            "default": 0,
+            "min": 0,
+            "max": 50
+          },
+          {
+            "key": "maxNodeCpuPercent",
+            "label": "Average node CPU",
+            "description": "Average of the nodes' allocatable CPU utilisation at or under which the cluster is idle.",
+            "unit": "percent",
+            "default": 2,
+            "min": 0,
+            "max": 20
+          }
+        ]
+      },
+      {
+        "id": "cloud-nat",
+        "label": "Idle Cloud NAT gateway",
+        "description": "A Cloud NAT gateway with VMs assigned that sent next to no traffic over the lookback window. It bills per assigned VM and for its NAT IP addresses.",
+        "resourceTypeIds": ["cloud-nat"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxSentBytes",
+            "label": "Bytes sent",
+            "description": "Total sent_bytes_count over the window at or under which it is idle.",
+            "unit": "bytes",
+            "default": 1000000,
+            "min": 0,
+            "max": 10000000000
+          }
+        ]
+      }
+    ]
+  },
+  "vulnerabilities": {
+    "label": "Artifact Analysis",
+    "consoleUrl": "https://console.cloud.google.com/artifacts",
+    "requiresElevatedCredential": true
+  },
+  "businessMetricSource": {
+    "label": "BigQuery SQL",
+    "description": "Run a GoogleSQL query in BigQuery on a schedule. It must return one row per day with a `day` and a `value` column, plus an optional `label` column for a breakdown.",
+    "kind": "sql",
+    "sqlDialect": "GoogleSQL",
+    "readOnly": "enforced",
+    "supportsDryRun": true,
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "type": "select",
+        "required": true,
+        "description": "The project the query runs and is billed in. The service account needs BigQuery Job User here and BigQuery Data Viewer on the data it reads."
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "type": "select",
+        "required": true,
+        "dependsOn": ["project"],
+        "description": "Default dataset: table names in the query that are not qualified with a dataset resolve here."
+      },
+      {
+        "key": "table",
+        "label": "Table",
+        "type": "select",
+        "dependsOn": ["project", "dataset"],
+        "description": "Optional. A helper to look up a table name for the query; it is not used when the query runs."
+      },
+      {
+        "key": "sql",
+        "label": "Query",
+        "type": "sql",
+        "required": true,
+        "description": "A single SELECT returning `day`, `value` and optionally `label`. {{from}}, {{to}}, {{to_exclusive}} and {{timezone}} are replaced with quoted values for the import window. Runs are dry-run first and capped at 100 GiB scanned.",
+        "placeholder": "SELECT DATE(created_at, {{timezone}}) AS day, COUNT(DISTINCT customer_id) AS value\nFROM orders\nWHERE DATE(created_at, {{timezone}}) BETWEEN {{from}} AND {{to}}\nGROUP BY day"
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.cloud.google.com/incidents.json",
+    "format": "custom-json",
+    "statusPageUrl": "https://status.cloud.google.com"
+  },
+  "priceCatalog": {
+    "requiresCredentials": true,
+    "permission": "compute.machineTypes.list",
+    "source": {
+      "name": "Cloud Billing Catalog API",
+      "url": "https://cloud.google.com/billing/docs/how-to/get-pricing-information-api"
+    },
+    "refreshHours": 24,
+    "regionScoped": true,
+    "services": [
+      {
+        "id": "compute-engine",
+        "label": "Compute Engine",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "us-central1",
+        "label": "us-central1 (Iowa, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-east1",
+        "label": "us-east1 (South Carolina, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-east4",
+        "label": "us-east4 (Northern Virginia, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-east5",
+        "label": "us-east5 (Columbus, Ohio, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-south1",
+        "label": "us-south1 (Dallas, Texas, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west1",
+        "label": "us-west1 (Oregon, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west2",
+        "label": "us-west2 (Los Angeles, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west3",
+        "label": "us-west3 (Salt Lake City, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west4",
+        "label": "us-west4 (Las Vegas, USA)",
+        "area": "north-america"
+      },
+      {
+        "id": "northamerica-northeast1",
+        "label": "northamerica-northeast1 (Montréal, Canada)",
+        "area": "north-america"
+      },
+      {
+        "id": "northamerica-northeast2",
+        "label": "northamerica-northeast2 (Toronto, Canada)",
+        "area": "north-america"
+      },
+      {
+        "id": "northamerica-south1",
+        "label": "northamerica-south1 (Querétaro, Mexico)",
+        "area": "north-america"
+      },
+      {
+        "id": "southamerica-east1",
+        "label": "southamerica-east1 (São Paulo, Brazil)",
+        "area": "south-america"
+      },
+      {
+        "id": "southamerica-west1",
+        "label": "southamerica-west1 (Santiago, Chile)",
+        "area": "south-america"
+      },
+      {
+        "id": "europe-west1",
+        "label": "europe-west1 (Belgium)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west2",
+        "label": "europe-west2 (London, UK)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west3",
+        "label": "europe-west3 (Frankfurt, Germany)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west4",
+        "label": "europe-west4 (Netherlands)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west6",
+        "label": "europe-west6 (Zurich, Switzerland)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west8",
+        "label": "europe-west8 (Milan, Italy)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west9",
+        "label": "europe-west9 (Paris, France)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west10",
+        "label": "europe-west10 (Berlin, Germany)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-west12",
+        "label": "europe-west12 (Turin, Italy)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-central2",
+        "label": "europe-central2 (Warsaw, Poland)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-north1",
+        "label": "europe-north1 (Finland)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-north2",
+        "label": "europe-north2 (Stockholm, Sweden)",
+        "area": "europe"
+      },
+      {
+        "id": "europe-southwest1",
+        "label": "europe-southwest1 (Madrid, Spain)",
+        "area": "europe"
+      },
+      {
+        "id": "asia-east1",
+        "label": "asia-east1 (Taiwan)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-east2",
+        "label": "asia-east2 (Hong Kong)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-northeast1",
+        "label": "asia-northeast1 (Tokyo, Japan)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-northeast2",
+        "label": "asia-northeast2 (Osaka, Japan)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-northeast3",
+        "label": "asia-northeast3 (Seoul, South Korea)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-south1",
+        "label": "asia-south1 (Mumbai, India)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-south2",
+        "label": "asia-south2 (Delhi, India)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-southeast1",
+        "label": "asia-southeast1 (Singapore)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-southeast2",
+        "label": "asia-southeast2 (Jakarta, Indonesia)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "asia-southeast3",
+        "label": "asia-southeast3 (Bangkok, Thailand)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "australia-southeast1",
+        "label": "australia-southeast1 (Sydney, Australia)",
+        "area": "oceania"
+      },
+      {
+        "id": "australia-southeast2",
+        "label": "australia-southeast2 (Melbourne, Australia)",
+        "area": "oceania"
+      },
+      {
+        "id": "me-west1",
+        "label": "me-west1 (Tel Aviv, Israel)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-central1",
+        "label": "me-central1 (Doha, Qatar)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-central2",
+        "label": "me-central2 (Dammam, Saudi Arabia)",
+        "area": "middle-east"
+      },
+      {
+        "id": "africa-south1",
+        "label": "africa-south1 (Johannesburg, South Africa)",
+        "area": "africa"
+      }
+    ]
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Resource inventory",
+        "description": "Read access across Compute, GKE, Cloud SQL, Cloud Run, Storage and the other services the plugin lists. Checked via a representative sample.",
+        "requiredPermissions": [
+          {
+            "id": "compute.instances.list",
+            "label": "List Compute Engine instances"
+          },
+          {
+            "id": "storage.buckets.list",
+            "label": "List Cloud Storage buckets"
+          },
+          {
+            "id": "container.clusters.list",
+            "label": "List GKE clusters"
+          },
+          {
+            "id": "cloudsql.instances.list",
+            "label": "List Cloud SQL instances"
+          },
+          {
+            "id": "run.services.list",
+            "label": "List Cloud Run services"
+          },
+          {
+            "id": "pubsub.topics.list",
+            "label": "List Pub/Sub topics"
+          },
+          {
+            "id": "bigquery.datasets.get",
+            "label": "List BigQuery datasets"
+          },
+          {
+            "id": "secretmanager.secrets.list",
+            "label": "List Secret Manager secrets"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "metrics",
+        "label": "Metrics & dashboards",
+        "description": "Cloud Monitoring time series and Cloud Logging entries for resource Metrics and Logs tabs.",
+        "requiredPermissions": [
+          {
+            "id": "monitoring.timeSeries.list",
+            "label": "Read Cloud Monitoring time series"
+          },
+          {
+            "id": "logging.logEntries.list",
+            "label": "Read Cloud Logging entries"
+          }
+        ]
+      },
+      {
+        "id": "idle-findings",
+        "label": "Idle resource findings",
+        "description": "A daily Cloud Monitoring read that flags GKE clusters with no workloads and Cloud NAT gateways with no traffic.",
+        "requiredPermissions": [
+          {
+            "id": "monitoring.timeSeries.list",
+            "label": "Read GKE and Cloud NAT metrics over the idle rules' lookback window"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Cost reporting",
+        "description": "Daily spend, read from the Cloud Billing BigQuery export. Needs the export configured and BigQuery access.",
+        "requiredPermissions": [
+          {
+            "id": "bigquery.jobs.create",
+            "label": "Run BigQuery queries (billing export)"
+          },
+          {
+            "id": "bigquery.tables.getData",
+            "label": "Read the billing export table"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "GCP custom role (YAML)",
+      "language": "yaml"
+    }
+  },
+  "transferRates": {
+    "currency": "USD",
+    "asOf": "2026-10-04",
+    "perGb": {
+      "intra_zone": 0,
+      "cross_zone": 0.009313225746154783,
+      "cross_region": 0.018626451492309567,
+      "internet_egress": 0.11175870895385741,
+      "internet_ingress": 0,
+      "provider_service": 0,
+      "unknown": 0
+    }
+  },
+  "jitAccess": {
+    "scopeLabel": "Project",
+    "roleLabel": "Role",
+    "principalLabel": "Google account",
+    "description": "Adds a project IAM binding with a time-bound IAM Condition, so Google ends the access on time even if nothing else runs, and removes the binding when the window ends. The service account needs resourcemanager.projects.getIamPolicy and setIamPolicy on the project.",
+    "providerEnforcedExpiry": true,
+    "principalPicker": true
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Compute Engine instance",
+        "defaults": {
+          "machine": "e2-standard-2",
+          "image": "Ubuntu 24.04",
+          "region": "us-central1"
+        },
+        "typicalStartSeconds": 60,
+        "minimumBillingSeconds": 60,
+        "gpus": true,
+        "machineSuggestions": [
+          "e2-standard-2",
+          "e2-standard-4",
+          "e2-highcpu-8",
+          "n2-standard-4",
+          "c3-standard-4",
+          "c4a-standard-4",
+          "t2a-standard-4",
+          "g2-standard-4"
+        ]
+      },
+      {
+        "kind": "container",
+        "label": "Cloud Run job",
+        "defaults": {
+          "machine": "2vcpu-4gb",
+          "image": "docker.io/library/buildpack-deps:noble-curl",
+          "region": "us-central1"
+        },
+        "typicalStartSeconds": 30,
+        "minimumBillingSeconds": 60,
+        "machineSuggestions": ["1vcpu-2gb", "2vcpu-4gb", "4vcpu-8gb", "4vcpu-16gb", "8vcpu-32gb"]
+      },
+      {
+        "kind": "build",
+        "label": "Cloud Build build",
+        "defaults": {
+          "machine": "e2-standard-2",
+          "image": "gcr.io/cloud-builders/docker",
+          "region": "us-central1"
+        },
+        "typicalStartSeconds": 30,
+        "machineSuggestions": [
+          "e2-standard-2",
+          "e2-medium",
+          "e2-highcpu-8",
+          "e2-highcpu-32",
+          "n1-highcpu-8",
+          "n1-highcpu-32"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Grant these permissions to the service account",
+      "url": "https://console.cloud.google.com/iam-admin/iam"
+    }
+  },
+  "ciCredential": {
+    "description": "An access token for the connection's service account, never its key: gcloud reads it (CLOUDSDK_AUTH_ACCESS_TOKEN_FILE), as does Terraform (GOOGLE_OAUTH_ACCESS_TOKEN), and CLOUDSDK_CORE_PROJECT and GOOGLE_CLOUD_PROJECT name the project. It lasts an hour from when the run is dispatched, or as long as the run may take where the organization allows longer tokens.",
+    "shortLived": true
+  }
+}

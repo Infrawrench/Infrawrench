@@ -1,0 +1,81 @@
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { pdPost } from "./api"
+
+export func metricsWindowMs() number {
+    return 30 * 24 * 3600000
+}
+
+export func rangeOrDefault(timeRange: Json) Json {
+    if timeRange.kind() == "object" {
+        s := timeRange.get("startMs")
+        e := timeRange.get("endMs")
+        if s.kind() == "number" && e.kind() == "number" {
+            return Json { startMs: s.asNum(), endMs: e.asNum() }
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - metricsWindowMs(), endMs }
+}
+
+export func serviceAnalytics(
+    ctx: Json,
+    http: HttpHostServices,
+    serviceId: string,
+    timeRange: Json,
+    aggregateUnit: string
+) Json {
+    var body = Json {
+        filters: Json {
+            created_at_start: isoFromMillis(timeRange.num("startMs")),
+            created_at_end: isoFromMillis(timeRange.num("endMs")),
+            service_ids: [serviceId]
+        },
+        time_zone: "Etc/UTC"
+    }
+    if aggregateUnit != "" {
+        body = body.set("aggregate_unit", jsonValue(aggregateUnit))
+    }
+    res := pdPost(ctx, http, "/analytics/metrics/incidents/services", Json {}, body, Json {})
+    if !res.flag("ok") { return res }
+    data := res.get("body").rows("data")
+    return Json { ok: true, rows: data }
+}
+
+func buildSeries(rows: Json[], label: string, unit: string, fieldKey: string, divBy: number) Json {
+    var pts: Json[] = []
+    for r in rows {
+        if r.get("range_start").kind() != "string" { continue }
+        stamp := isoMillis(r.text("range_start"))
+        if !finite(stamp) { continue }
+        v := r.get(fieldKey)
+        if v.kind() != "number" { continue }
+        val := divBy > 1 ? v.asNum() / divBy : v.asNum()
+        if !finite(val) { continue }
+        pts.push(Json { timestamp: stamp, value: val })
+    }
+    if pts.length == 0 { return jsonValue(null) }
+    ordered := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json { label, unit, points: ordered }
+}
+
+export func seriesFromRows(rows: Json[]) Json[] {
+    var out: Json[] = []
+    specs := [
+        Json { label: "Incidents", unit: "incidents", key: "total_incident_count", div: 1 },
+        Json { label: "Mean time to acknowledge", unit: "min", key: "mean_seconds_to_first_ack", div: 60 },
+        Json { label: "Mean time to resolve", unit: "min", key: "mean_seconds_to_resolve", div: 60 },
+        Json { label: "Uptime", unit: "%", key: "up_time_pct", div: 1 },
+        Json { label: "Escalations", unit: "escalations", key: "total_escalation_count", div: 1 },
+        Json { label: "Off-hours interruptions", unit: "interruptions", key: "total_off_hour_interruptions", div: 1 },
+        Json { label: "Sleep-hours interruptions", unit: "interruptions", key: "total_sleep_hour_interruptions", div: 1 }
+    ]
+    for spec in specs {
+        s := buildSeries(rows, spec.text("label"), spec.text("unit"), spec.text("key"), spec.num("div"))
+        if s.present() { out.push(s) }
+    }
+    return out
+}

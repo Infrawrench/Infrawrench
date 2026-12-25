@@ -1,0 +1,42 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { chronoRequest } from "./api"
+import { promPath } from "./prom"
+
+func runProbe(ctx: Json, http: HttpHostServices, capId: string, permId: string, permLabel: string, path: string, query: Json) Json {
+    res := chronoRequest(ctx, http, "GET", path, query, jsonValue(null))
+    if res.flag("ok") {
+        return Json { capabilityId: capId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 403 {
+        return Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: [Json { id: permId, label: permLabel }]
+        }
+    }
+    msg := status == 401
+        ? "Chronosphere rejected the token: it is wrong, revoked, or for another tenant."
+        : res.text("error")
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: msg
+    }
+}
+
+export func verifyChronoCredentials(ctx: Json, http: HttpHostServices) Json {
+    one := Json { "page.max_size": 1 }
+    checks := [
+        runProbe(ctx, http, "monitors", "monitors:read", "Read monitors", "/api/v1/config/monitors", one),
+        runProbe(ctx, http, "routing", "notification-policies:read", "Read notification policies and notifiers", "/api/v1/config/notification-policies", one),
+        runProbe(ctx, http, "collections", "collections:read", "Read collections, buckets and teams", "/api/v1/config/collections", one),
+        runProbe(ctx, http, "dashboards", "dashboards:read", "Read dashboards", "/api/v1/config/dashboards", one),
+        runProbe(ctx, http, "slos", "slos:read", "Read slos", "/api/v1/config/slos", one),
+        runProbe(ctx, http, "shaping", "drop-rules:read", "Read rollup and drop rules", "/api/v1/config/drop-rules", one),
+        runProbe(ctx, http, "service-accounts", "service-accounts:read", "Read service accounts", "/api/v1/config/service-accounts", one),
+        runProbe(ctx, http, "query", "metrics:read", "Query metrics", promPath() + "/query", Json { query: "vector(1)" })
+    ]
+    return Json { checks }
+}

@@ -1,0 +1,102 @@
+import { dateDaysAgo } from "std/time"
+import { readJson } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { metricPath, metricEntry, metricLabels, removeForecast } from "./metricValuesModel"
+import { MetricUpload } from "./MetricUpload"
+import { field, primary, secondary, Empty } from "./Labels"
+
+export func MetricValues(org: string, token: string, metric: Json, close: () => void, save: (job: Json) => void) {
+    var forecast = false
+    var upload = false
+    var day = dateDaysAgo(1)
+    var value = ""
+    var labels = ""
+    var loaded = false
+    var owner = ""
+    var data = Json {}
+    path := metricPath(metric.text("id"),forecast)
+    key := org + path
+    if owner != key && path != "" && org != "" {
+        owner = key
+        loaded = false
+        data = Json {}
+        query := forecast ? path : path + "?limit=60"
+        spawn (() => {
+            result := readJson(orgRequest(org,token,"GET",query,""))
+            if owner == key { data = result; loaded = true }
+        })()
+    }
+    if upload { return <MetricUpload metric={metric} forecast={forecast} save={save} cancel={() => { upload = false }} /> }
+    failure := data.text("error")
+    return (
+        <div role="region" ariaLabel={"Values for " + metric.text("name")} class="flex flex-col gap-3 rounded-xl border border-border bg-surface-raised p-4">
+            <div class="flex gap-3 justify-between items-center">
+                <h3 class="text-base font-semibold">{metric.text("name")}</h3>
+                <button class="text-xs underline" onClick={close}>Close</button>
+            </div>
+            <p class="text-xs text-on-surface-faint">{"One value per UTC day, in " + metric.text("unit") + "s. Reporting a day again replaces it."}</p>
+            <div role="tablist" ariaLabel="Values" class="flex gap-4 border-b border-border">
+                {["Reported","Forecast"].map((label) => (
+                    <button role="tab" ariaSelected={forecast == (label == "Forecast")}
+                        class={forecast == (label == "Forecast") ? "pb-1.5 text-sm border-b-2 border-accent" : "pb-1.5 text-sm text-on-surface-faint"}
+                        onClick={() => {
+                            if forecast != (label == "Forecast") {
+                                forecast = label == "Forecast"
+                                day = label == "Forecast" ? dateDaysAgo(-1) : dateDaysAgo(1)
+                                value = ""; labels = ""
+                            }
+                        }}>{label}</button>
+                ))}
+            </div>
+            <div class="flex items-end gap-2">
+                <div class="flex flex-col flex-1 gap-1 text-xs">
+                    <span>Day</span>
+                    <input ariaLabel="Day" class={field()} type="date" value={day} onInput={(v) => { day = v }} />
+                </div>
+                <div class="flex flex-col flex-1 gap-1 text-xs">
+                    <span>{forecast ? "Forecast" : "Value"}</span>
+                    <input ariaLabel={forecast ? "Forecast" : "Value"} class={field()} type="number" step="any" value={value}
+                        placeholder="310" onInput={(v) => { value = v }} />
+                </div>
+                <button class={primary()} disabled={trim(value) == "" || path == ""} onClick={() => {
+                    save(metricEntry(metric.text("id"),forecast,day,value,labels))
+                }}>{forecast ? "Save" : "Report"}</button>
+            </div>
+            {!forecast ? (
+                <div class="flex flex-col gap-1 text-xs">
+                    <span>Labels (optional)</span>
+                    <input ariaLabel="Labels (optional)" placeholder="customer=acme, plan=pro" value={labels} class={field()} onInput={(v) => { labels = v }} />
+                </div>
+            ) : null}
+            <div class="flex gap-2 items-center">
+                <button class={secondary()} onClick={() => { upload = true }}>{forecast ? "Upload forecast CSV" : "Upload CSV"}</button>
+                {forecast && data.rows("values").length > 0 ? <button class="text-sm hover:text-danger underline"
+                    onClick={() => { save(removeForecast(metric,"")) }}>Clear all</button> : null}
+            </div>
+            {!loaded ? <span role="status" class="text-sm text-on-surface-faint">{forecast ? "Loading forecast…" : "Loading values…"}</span> :
+                failure != "" ? (
+                    <div class="flex gap-2 items-center text-sm text-danger" role="alert">
+                        <span>{failure}</span>
+                        <button class="underline" onClick={() => { owner = "" }}>Retry</button>
+                    </div>
+                ) : data.rows("values").length == 0 ? <Empty text={forecast ? "No forecasted values yet." :
+                    "Nothing reported yet, so unit-cost charts for this metric are blank."} /> : null}
+            {data.rows("values").map((item) => (
+                <div class="flex gap-3 items-center text-sm border-b border-border py-1.5">
+                    <span>{item.text("day")}</span>
+                    <span class="flex-1 truncate text-xs text-on-surface-faint">{metricLabels(item.get("labels"))}</span>
+                    <span>{item.text("value")}</span>
+                    {forecast ? (
+                        <div class="flex gap-2 items-center text-xs">
+                            <button class="underline" onClick={() => { day = item.text("day"); value = item.text("value") }}>Edit this day</button>
+                            <button class="underline hover:text-danger" onClick={() => {
+                                if item.text("day") != "" { save(removeForecast(metric,item.text("day"))) }
+                            }}>Delete</button>
+                        </div>
+                    ) : <span class="text-xs text-on-surface-faint">{item.text("source")}</span>}
+                </div>
+            ))}
+        </div>
+    )
+}

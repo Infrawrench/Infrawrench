@@ -1,0 +1,200 @@
+import { readJson } from "std/json"
+import { finite, round, parseNumber } from "std/math"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { textOr, dateLabel } from "../records"
+import { secondary, primary, field, ExternalLink, Empty } from "./Labels"
+
+func thresholdValue(limit: Json, key: string) string {
+    value := limit.num(key)
+    return "" + (limit.text("unit") == "bytes" ? value/1000000 : value)
+}
+
+export func idleDraft(data: Json) Json {
+    var rules = Json {}
+    for rule in data.rows("rules") {
+        var thresholds = Json {}
+        for limit in rule.rows("thresholds") {
+            thresholds = thresholds.set(limit.text("key"),thresholdValue(limit,"value"))
+        }
+        rules = rules.set(rule.text("ruleKey"),Json { enabled: rule.flag("enabled"), thresholds })
+    }
+    return data.get("settings").set("rules",rules)
+}
+
+export func idleInput(data: Json, draft: Json) Json {
+    days := parseNumber(draft.text("lookbackDays"))
+    if !finite(days) || days < 7 || days > 42 || round(days) != days { return Json { error: "Use a lookback window of 7 to 42 whole days." } }
+    var rules = Json {}
+    for rule in data.rows("rules") {
+        id := rule.text("ruleKey")
+        current := draft.get("rules").get(id)
+        var entry = Json {}
+        if !current.flag("enabled") { entry = entry.set("enabled",false) }
+        var overrides = Json {}
+        for limit in rule.rows("thresholds") {
+            key := limit.text("key")
+            raw := trim(current.get("thresholds").text(key))
+            value := parseNumber(raw)
+            amount := limit.text("unit") == "bytes" ? round(value*1000000) : value
+            if raw == "" || !finite(amount) || amount < limit.num("min") || amount > limit.num("max") {
+                return Json { error: limit.text("label") + " must be from " + thresholdValue(limit,"min") + " to " + thresholdValue(limit,"max") + "." }
+            }
+            if amount != limit.num("default") { overrides = overrides.set(key,amount) }
+        }
+        if overrides.keys().length > 0 { entry = entry.set("thresholds",overrides) }
+        if entry.keys().length > 0 { rules = rules.set(id,entry) }
+    }
+    return Json { method: "PUT", path: "/idle-findings/settings", body: Json { enabled: draft.flag("enabled"), lookbackDays: days, rules } }
+}
+
+func Rule(item: Json, draft: Json, disabled: bool, update: (next: Json) => void) {
+    return (
+        <div class="flex flex-col gap-1 border-t border-border pt-3">
+            <div class="flex gap-2 items-center text-sm">
+                <input ariaLabel={item.text("label")} type="checkbox" checked={draft.flag("enabled")} disabled={disabled}
+                    onChange={(value: bool) => { update(draft.set("enabled",value)) }} />
+                <span>{item.text("pluginName") + " · " + item.text("label")}</span>
+            </div>
+            <p class="text-xs text-on-surface-faint whitespace-normal">{item.text("description")}</p>
+            {item.rows("thresholds").map((limit) => (
+                <div class="flex gap-3 items-center text-xs">
+                    <span class="flex-1">{limit.text("label") + (limit.text("unit") == "bytes" ? " (MB)" : "")}</span>
+                    <input type="number" class={field() + " w-28"} ariaLabel={limit.text("label")} disabled={disabled || !draft.flag("enabled")}
+                        value={draft.get("thresholds").text(limit.text("key"))} onInput={(value) => {
+                            update(draft.set("thresholds",draft.get("thresholds").set(limit.text("key"),value)))
+                        }} />
+                    <span class="text-on-surface-faint">{"Default " + thresholdValue(limit,"default")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func IdleRules(org: string, token: string, save: (job: Json) => void, close: () => void) {
+    var owner = ""
+    var loading = false
+    var data = Json {}
+    var draft = Json {}
+    if owner != org && org != "" {
+        owner = org
+        loading = true
+        spawn (() => {
+            result := readJson(orgRequest(org,token,"GET","/idle-findings",""))
+            if owner != org { return }
+            data = result
+            draft = idleDraft(result)
+            loading = false
+        })()
+    }
+    failure := data.text("error")
+    job := idleInput(data,draft)
+    ready := !loading && failure == "" && data.get("settings").present()
+    return (
+        <div role="region" ariaLabel="Idle rules" class="rounded-xl border border-border bg-surface-raised p-4 flex flex-col gap-3">
+            <h3 class="text-sm font-semibold">Idle rules</h3>
+            {loading ? <span role="status" class="text-sm">Loading idle rules…</span> : !ready ? (
+                <div role="alert" class="flex items-center gap-2 text-sm text-danger">
+                    <span>{textOr(failure,"Could not read idle rules.")}</span>
+                    <button class="underline" onClick={() => { owner = "" }}>Retry</button>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-3">
+                    <div class="flex items-center gap-2 text-sm">
+                        <input type="checkbox" ariaLabel="Run idle rules for this organization" checked={draft.flag("enabled")} onChange={(enabled: bool) => { draft = draft.set("enabled",enabled) }} />
+                        <span class="flex-1">Run idle rules for this organization</span>
+                        <span>Lookback window</span>
+                        <input type="number" min={7} max={42} class={field()+" w-24"} ariaLabel="Lookback window" value={draft.text("lookbackDays")}
+                            onInput={(value) => { draft = draft.set("lookbackDays",value) }} />
+                        <span>days</span>
+                    </div>
+                    {data.rows("rules").length == 0 ? <Empty text="None of the connected providers declare idle rules." /> : null}
+                    {data.rows("rules").map((item) => (
+                        <Rule item={item} draft={draft.get("rules").get(item.text("ruleKey"))} disabled={!draft.flag("enabled")}
+                            update={(next: Json) => { draft = draft.set("rules",draft.get("rules").set(item.text("ruleKey"),next)) }} />
+                    ))}
+                    {data.rows("accounts").length > 0 ? <h4 class="text-sm font-medium">Collection</h4> : null}
+                    {data.rows("accounts").map((account) => (
+                        <div class="flex items-center gap-2 text-xs">
+                            <span>{account.text("accountName")}</span>
+                            <span class="text-on-surface-faint">{account.text("lastPolledAt") == "" ? "not read yet" :
+                                "last read " + dateLabel(account.text("lastPolledAt"),"short") + ", " + account.text("findingCount") + " flagged"}</span>
+                            {account.text("lastError") != "" ? <span class="text-warning whitespace-normal">{account.text("lastError")}</span> : null}
+                            <ExternalLink href={account.text("helpUrl")} label={textOr(account.text("helpLabel"),"How to fix")} />
+                        </div>
+                    ))}
+                    {job.text("error") != "" ? <span role="alert" class="text-sm text-danger">{job.text("error")}</span> : null}
+                </div>
+            )}
+            <div class="flex items-center gap-2">
+                <button class={secondary()} disabled={!ready} onClick={() => { save(Json { method: "POST", path: "/idle-findings/rescan" }) }}>Re-scan now</button>
+                <div class="flex-1" />
+                <button class={secondary()} onClick={close}>Close</button>
+                <button class={primary()} disabled={!ready || job.text("error") != ""} onClick={() => { save(job) }}>Save</button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func idle_overrides_preserve_master_settings_and_submit_only_non_default_bytes() {
+        threshold := Json {
+            key: "transfer",
+            label: "Outbound",
+            unit: "bytes",
+            value: 2500000,
+            default: 1000000,
+            min: 0,
+            max: 5000000
+        }
+        source := Json {
+            settings: Json { enabled: true, lookbackDays: 14 },
+            rules: [
+                Json { ruleKey: "cloud:idle", enabled: false, thresholds: [threshold] },
+                Json { ruleKey: "cloud:other", enabled: true, thresholds: [threshold.set("value", 1000000)] }
+            ]
+        }
+        draft := idleDraft(source)
+        rules := draft.get("rules")
+        current := rules.get("cloud:idle")
+        assertEq(current.get("thresholds").text("transfer"), "2.5")
+
+        setVal := (v: string) => {
+            return draft.set("rules", rules.set("cloud:idle", current.set("thresholds", Json { transfer: v })))
+        }
+
+        assert(idleInput(source, draft).equivalent(Json {
+            method: "PUT",
+            path: "/idle-findings/settings",
+            body: Json {
+                enabled: true,
+                lookbackDays: 14,
+                rules: Json {
+                    "cloud:idle": Json { enabled: false, thresholds: Json { transfer: 2500000 } }
+                }
+            }
+        }))
+        assert(idleInput(source, setVal("1")).get("body").get("rules").equivalent(Json {
+            "cloud:idle": Json { enabled: false }
+        }))
+        assertEq(
+            idleInput(source, setVal("0.000001"))
+                .get("body")
+                .get("rules")
+                .get("cloud:idle")
+                .get("thresholds")
+                .num("transfer"),
+            1
+        )
+        for bad in ["", "not a number", "-1", "5.5"] {
+            assert(idleInput(source, setVal(bad)).text("error") != "")
+        }
+        for days in [6, 43, 13.5] {
+            assert(idleInput(source, draft.set("lookbackDays", days)).text("error") != "")
+        }
+    }
+}

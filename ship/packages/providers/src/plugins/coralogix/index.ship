@@ -1,0 +1,114 @@
+import { embed } from "std/embed"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createCoralogixClient } from "./client"
+import { parseStatusFeed as parseCoralogixStatusFeed } from "./status_feed"
+import { coralogixPolicyTemplate } from "./preflight"
+import { resolveRegion as resolveCoralogixRegion } from "./regions"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func resolveRegion(raw: string) Json {
+    return resolveCoralogixRegion(raw)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseCoralogixStatusFeed(body)
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createCoralogixClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseCoralogixStatusFeed(body),
+        policyTemplate: (capabilityIds: Json[]) => {
+            var ids: string[] = []
+            for item in capabilityIds {
+                s := item.asText()
+                if s != "" { ids.push(s) }
+            }
+            return ClientReply.Ok(coralogixPolicyTemplate(ids))
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "coralogix")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected coralogix resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"data\":[],\"items\":[],\"results\":[],\"alerts\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":res-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-coralogix",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+                verify := client.verifyCredentials
+                if verify != null {
+                    verifyReply := verify()
+                    assert(replyOk(verifyReply), "verifyCredentials should return Ok reply")
+                }
+            },
+            _ => { fail("expected PluginClient for coralogix") },
+        }
+    }
+
+    [test]
+    func status_feed_and_policy_template() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "expected parseStatusFeed")
+        if parseFeed != null {
+            assertEq(parseFeed("{\"incidents\":[]}").length, 0)
+            assertEq(parseFeed("").length, 0)
+        }
+        policyFn := p.policyTemplate
+        assert(policyFn != null, "expected policyTemplate")
+        if policyFn != null {
+            tmpl := unwrapReply(policyFn([]))
+            assertEq(tmpl.kind(), "object")
+        }
+    }
+}

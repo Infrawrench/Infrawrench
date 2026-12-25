@@ -1,0 +1,96 @@
+import { pushPath } from "std/router"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { CanvasDialog } from "../components/costCanvases/Dialogs"
+import { canvasRoute } from "../components/costCanvases/model"
+import { CostReportDialog } from "../components/costReports/Dialogs"
+import { costReportLocation } from "../components/costReports/model"
+import { InvoiceDialog } from "../components/invoices/Dialog"
+import { invoiceRoute } from "../components/invoices/model"
+import { EfficiencyDialog } from "../components/kubernetes/Dialog"
+import { efficiencyRoute } from "../components/kubernetes/model"
+import { Workspace } from "../state/Workspace"
+
+export func CostsDialogHost(app: Workspace, kind: string, dialogId: string) {
+    if kind == "invoice-modal" && app.session.orgId != "" {
+        return (
+            <InvoiceDialog org={app.session.orgId} token={app.session.token} instance={dialogId} payload={app.dialog.payload}
+                write={hasOrgPermission(app.session.grants,"invoices:write")} issue={hasOrgPermission(app.session.grants,"invoices:issue")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(action: string, id: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if action == "raise" || action == "delete" || (action == "void" && id != "") {
+                        dest := invoiceRoute(id)
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Invoices")
+                    }
+                    if action != "cancel" { app.tools.reload = app.tools.reload + 1 }
+                }} />
+        )
+    }
+    if kind == "efficiency-modal" && app.session.orgId != "" {
+        return (
+            <EfficiencyDialog org={app.session.orgId} token={app.session.token} instance={dialogId} payload={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(action: string, value: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if action == "create" || action == "delete" {
+                        dest := efficiencyRoute(value)
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Kubernetes efficiency")
+                    }
+                    if action != "cancel" { app.tools.reload = app.tools.reload + 1 }
+                }} />
+        )
+    }
+    if kind == "canvas-modal" && app.session.orgId != "" {
+        return (
+            <CanvasDialog org={app.session.orgId} token={app.session.token} instance={dialogId} payload={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(action: string, value: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if action == "placed" { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                    if action == "deleted" {
+                        dest := canvasRoute("")
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Canvases")
+                    } else if action != "cancel" { app.tools.reload = app.tools.reload + 1 }
+                }} />
+        )
+    }
+    if kind == "cost-report-modal" && app.session.orgId != "" {
+        return (
+            <CostReportDialog tracked={app.tools.reportExport} org={app.session.orgId} token={app.session.token} instance={dialogId} payload={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(action: string, value: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    if action == "track" { app.tools.reportExport = value; return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if action == "cleared" { app.tools.reportUpdate = uuid() }
+                    if action == "placed" { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                    if action == "open" {
+                        dest := costReportLocation(value)
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Reports")
+                    } else if action != "cancel" { app.tools.reload = app.tools.reload + 1 }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}

@@ -1,0 +1,284 @@
+[cfg(test)]
+import { concat, dict } from "std/collections"
+[cfg(test)]
+import { tempFolder } from "std/fs"
+[cfg(test)]
+import { Bytes, utf8 } from "std/bytes"
+[cfg(test)]
+import { execFile } from "std/process"
+[cfg(test)]
+import { session } from "std/session"
+[cfg(test)]
+import { jsonValue, readJson } from "std/json"
+[cfg(test)]
+import { endsWith, indexOf, len, replace, substring, trim } from "std/str"
+[cfg(test)]
+import { testPattern } from "std/regex"
+[cfg(test)]
+import { assert, assertEq } from "std/testing"
+[cfg(test)]
+import { manageAccount } from "@infrawrench/ship-storage"
+[cfg(test)]
+import { testVaultReset } from "@infrawrench/ship-storage/vault"
+[cfg(test)]
+import { ClientReply, HostServices, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+[cfg(test)]
+import { Directory, directory } from "../metadata"
+[cfg(test)]
+import { AgentContext, agentContext } from "./context"
+
+[cfg(test)]
+export struct AgentTestFixture {
+    path: string
+    accountId: string
+    resourceId: string
+    row: Json
+    catalog: Directory
+    defaults: Json
+    sessionBody: Json
+    events: Json[]
+    created: Json[]
+    deleted: string[]
+    context: async (interactive: bool) => AgentContext
+    accept: (allow: bool) => void
+    setSkipConfig: (skip: bool) => void
+    setDeleteError: (active: bool, message: string, status: number) => void
+    close: () => void
+}
+
+[cfg(test)]
+export func makeAgentFixture() AgentTestFixture {
+    testVaultReset()
+    dir := tempFolder("ship-agent-fix-")
+    path := dir.path() + "/data.db"
+    accountId := manageAccount(
+        path,
+        "create",
+        Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode()
+    )
+    assert(accountId != "", "expected fixture account to be created")
+    resourceId := accountId + ":vm:test"
+    row := Json {
+        accountId,
+        id: resourceId,
+        resourceTypeId: "vm",
+        pluginId: "test",
+        displayName: "work",
+        secretStates: [],
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-01",
+        fields: Json {
+            status: "Running",
+            username: "ops",
+            password: "secret password",
+            unknown: "private value"
+        },
+        resolvedOutputs: Json {
+            host: "example.invalid",
+            privateKey: "secret private key"
+        }
+    }
+    var created: Json[] = []
+    var deleted: string[] = []
+    var delErrActive = false
+    var delErrMessage = ""
+    var delErrStatus = 0
+
+    vmType := Json {
+        id: "vm",
+        displayName: "Machine",
+        supportsTerminal: false,
+        supportsCreate: true,
+        sshEndpoint: Json {
+            hostOutputKey: "host",
+            runningWhen: Json { fieldKey: "status", value: "RUNNING" },
+            usernameFieldKey: "username"
+        },
+        agentVm: Json {
+            sshKeyFieldKey: "publicKey",
+            defaultUsername: "ops",
+            defaultFields: Json { region: "test" }
+        },
+        fields: [
+            Json { kind: "password", key: "password" },
+            Json { kind: "string", key: "status" },
+            Json { kind: "string", key: "username" }
+        ],
+        outputs: [
+            Json { key: "host", sensitive: false },
+            Json { key: "privateKey", sensitive: true }
+        ]
+    }
+    diskType := Json {
+        id: "disk",
+        displayName: "Disk",
+        fields: [],
+        outputs: [],
+        parentTypeId: "vm"
+    }
+
+    testPlugin := Plugin {
+        manifest: Json { id: "test", displayName: "Test" },
+        resourceTypes: [vmType, diskType],
+        createClient: (credentials: Json, _services: HostServices) => {
+            if credentials.text("token") != "secret token" { return null }
+            return PluginClient {
+                listResources: (kind: string, _accId: string) => {
+                    if kind != "vm" { return ClientReply.Err("secret provider details", 500) }
+                    return ClientReply.Ok(jsonValue([row]))
+                },
+                getResource: (_kind: string, id: string, _accId: string) => {
+                    if id != resourceId { return ClientReply.Err("Wrong VM", 404) }
+                    return ClientReply.Ok(row)
+                },
+                renderDetail: (r: Json) => ClientReply.Ok(Json {
+                    title: r.get("displayName"),
+                    fields: r.get("fields"),
+                    resolvedOutputs: r.get("resolvedOutputs")
+                }),
+                enrichDetail: (r: Json) => ClientReply.Ok(r.set("displayName", "Live VM")),
+                getCreateConfig: (_kind: string, _parent: Json) => ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "region", kind: "string" },
+                        Json { key: "publicKey" },
+                        Json { key: "password", kind: "secret" }
+                    ]
+                }),
+                createResource: (kind: string, id: string, fields: Json, _parent: Json) => {
+                    if kind != "vm" || id != accountId { return ClientReply.Err("Unexpected account", 400) }
+                    created.push(fields)
+                    return ClientReply.Ok(row)
+                },
+                deleteResource: (_kind: string, id: string, _accId: string) => {
+                    deleted.push(id)
+                    if delErrActive { return ClientReply.Err(delErrMessage, delErrStatus) }
+                    return ClientReply.Void
+                },
+                getSshConfig: () => ClientReply.Ok(Json { host: "127.0.0.1", username: "fixture" })
+            }
+        }
+    }
+
+    plugins := dict<Plugin>()
+    plugins.put("test", testPlugin)
+    catalog := directory(path, plugins)
+
+    var events: Json[] = []
+    var approveFlag = true
+    var skipConfig = false
+
+    port := session(
+        (line: string) => {
+            events.push(readJson(line))
+            return true
+        },
+        () => {
+            last := events.length > 0 ? events[events.length - 1] : Json {}
+            q := last.get("question")
+            allowed := approveFlag && (!skipConfig || q.text("kind") != "config")
+            return Json { id: q.get("id"), allow: allowed }.encode()
+        }
+    )
+
+    defaults := Json {
+        accountId,
+        pluginId: "test",
+        resourceTypeId: "vm",
+        fields: Json { region: "test", publicKey: "old value" },
+        tool: "codex",
+        surface: "terminal"
+    }
+    sessionBody := Json {
+        settings: defaults,
+        projectName: "Demo",
+        repo: "https://example.invalid/project.git",
+        workspaceName: "project"
+    }
+
+    return AgentTestFixture {
+        path,
+        accountId,
+        resourceId,
+        row,
+        catalog,
+        defaults,
+        sessionBody,
+        events,
+        created,
+        deleted,
+        context: (interactive: bool) => agentContext(catalog, port, interactive),
+        accept: (allow: bool) => { approveFlag = allow },
+        setSkipConfig: (skip: bool) => { skipConfig = skip },
+        setDeleteError: (active: bool, message: string, status: number) => {
+            delErrActive = active
+            delErrMessage = message
+            delErrStatus = status
+        },
+        close: () => {
+            dir.close()
+            testVaultReset()
+        }
+    }
+}
+
+[cfg(test)]
+export func extractBashScript(command: string) string {
+    if !testPattern("^(timeout [0-9]+s )?bash -lc '", "", command) || !endsWith(command, "'") {
+        return ""
+    }
+    marker := "bash -lc '"
+    start := indexOf(command, marker) + len(marker)
+    rawInner := substring(command, start, len(command) - 1)
+    return replace(rawInner, "'\\''", "'")
+}
+
+[cfg(test)]
+export func checkShellSyntax(command: string) void {
+    inner := extractBashScript(command)
+    assert(inner != "", "Missing shell wrapper")
+    opts := Json {
+        timeout: 10000,
+        maxBuffer: 65536,
+        env: Json { PATH: "/usr/bin:/bin" }
+    }
+    for scriptInput in [command, inner] {
+        checked := execFile("/bin/bash", ["--noprofile", "--norc", "-n"], utf8(scriptInput), opts)
+        assert(checked.present(), "bash -n syntax check failed")
+        assertEq(trim(checked.text()), "")
+    }
+}
+
+[cfg(test)]
+export func testProcOptions(home: string) Json {
+    return Json {
+        timeout: 30000,
+        maxBuffer: 16777216,
+        env: Json {
+            HOME: home,
+            PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_ALLOW_PROTOCOL: "file"
+        }
+    }
+}
+
+[cfg(test)]
+export func runGit(home: string, args: string[]) string {
+    fullArgs := concat(
+        ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Example", "-c", "user.email=author@example.invalid"],
+        args
+    )
+    out := execFile("git", fullArgs, utf8(""), testProcOptions(home))
+    assert(out.present(), "git command failed")
+    return trim(out.text())
+}
+
+[cfg(test)]
+export func runCmd(home: string, prog: string, args: string[]) Bytes {
+    return execFile(prog, args, utf8(""), testProcOptions(home))
+}

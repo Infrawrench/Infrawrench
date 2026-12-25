@@ -1,0 +1,165 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { tone, pill } from "./model"
+
+struct Columns {
+    name: number
+    kind: number
+    account: number
+    count: number
+    value: number
+    retention: number
+    policies: number
+    badge: number
+}
+
+func columns(rows: string[], gaps: bool) Columns {
+    var name = 32 + measureText("Resource",12,500)
+    var kind = 24 + measureText("Type",12,500)
+    var account = 24 + measureText("Account",12,500)
+    var count = 24 + measureText("Backups",12,500)
+    var value = 24 + measureText(gaps ? "cost" : "RPO",12,500)
+    var retention = 24 + measureText("Retention",12,500)
+    var policies = 24 + measureText("Policy",12,500)
+    var badge = 32 + measureText(gaps ? "Severity" : "State",12,500)
+    for row in rows {
+        name = max(name,32 + measureText(jsonField(row,"displayName"),14,500))
+        kind = max(kind,42 + measureText(jsonField(row,"resourceTypeName"),12,400))
+        account = max(account,24 + measureText(jsonField(row,"pluginName") + " · " + jsonField(row,"accountName"),12,400))
+        value = max(value,28 + measureText(jsonField(row,"value"),12,400))
+        badge = max(badge,48 + measureText(jsonField(row,"badge"),11,500))
+        if !gaps {
+            count = max(count,24 + measureText(jsonField(row,"backupCount"),12,400))
+            retention = max(retention,24 + measureText(jsonField(row,"retention"),12,400))
+            policies = max(policies,24 + measureText(jsonField(row,"policies"),12,400))
+        }
+    }
+    return Columns { name: name, kind: kind, account: account, count: count, value: value, retention: retention, policies: policies, badge: badge }
+}
+
+func filtered(rows: string[], kind: string) string[] {
+    if kind == "all" { return rows }
+    var result: string[] = []
+    for row in rows {
+        if jsonField(row,"kind") == kind { result.push(row) }
+    }
+    return result
+}
+
+func ResourceType(row: string) {
+    return (<span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary">{jsonField(row,"resourceTypeName")}</span>)
+}
+
+func Account(row: string) {
+    return (
+        <div class="flex items-baseline text-xs">
+            <span class="text-on-surface-tertiary">{jsonField(row,"pluginName")}</span>
+            <span class="text-on-surface-faint">{"\u00a0· " + jsonField(row,"accountName")}</span>
+        </div>
+    )
+}
+
+func Badge(row: string) {
+    return (<span class={"rounded-md px-2 py-0.5 text-[11px] leading-[17px] font-medium " + tone(jsonField(row,"tone"))}>{jsonField(row,"badge")}</span>)
+}
+
+func line(last: bool) string {
+    return "flex py-2.5 cursor-pointer hover:bg-surface-raised shrink-0 " + (last ? "" : "border-b border-border ")
+}
+
+func Findings(rows: string[], open: (row: string) => void) {
+    w := columns(rows,true)
+    return (
+        <div role="table" ariaLabel="Gaps" class="flex flex-col overflow-x-auto rounded-xl border border-border shrink-0">
+            <div role="row" class="flex items-center py-2 text-xs font-medium text-on-surface-faint border-b border-border">
+                <span role="columnheader" class="px-4 shrink-0" pixelWidth={w.name}>Resource</span>
+                <span role="columnheader" class="px-3 shrink-0" pixelWidth={w.kind}>Type</span>
+                <span role="columnheader" class="px-3 shrink-0" pixelWidth={w.account}>Account</span>
+                <span role="columnheader" class="px-3 flex-1 min-w-40">Gap</span>
+                <span role="columnheader" class="px-3 text-right shrink-0 whitespace-pre" pixelWidth={w.value}>{w.value < 21 + measureText("Age / cost",12,500) ? "Age /\ncost" : "Age / cost"}</span>
+                <span role="columnheader" class="px-4 text-right shrink-0" pixelWidth={w.badge}>Severity</span>
+            </div>
+            {rows.map((row,i) => (
+                <div role="row" ariaLabel={jsonField(row,"displayName")} tabIndex={0} onClick={() => { open(row) }}
+                    class={line(i + 1 == rows.length) + "items-start"}>
+                    <span role="cell" class="px-4 shrink-0 text-sm font-medium" pixelWidth={w.name}>{jsonField(row,"displayName")}</span>
+                    <div role="cell" class="px-3 shrink-0 flex" pixelWidth={w.kind}><ResourceType row={row} /></div>
+                    <div role="cell" class="px-3 shrink-0" pixelWidth={w.account}><Account row={row} /></div>
+                    <div role="cell" class="px-3 flex-1 min-w-40 flex flex-col">
+                        <span class="text-sm font-medium whitespace-normal">{jsonField(row,"title")}</span>
+                        <span class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"detail")}</span>
+                    </div>
+                    <span role="cell" class="px-3 text-right text-xs text-on-surface-tertiary tabular-nums shrink-0 whitespace-nowrap" pixelWidth={w.value}>{jsonField(row,"value")}</span>
+                    <div role="cell" class="flex justify-end px-4 shrink-0" pixelWidth={w.badge}><Badge row={row} /></div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Gaps(view: string, kind: string, pick: (id: string) => void, open: (row: string) => void) {
+    findings := jsonSubArray(view,"findings")
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex flex-wrap items-center gap-2 mb-4">
+                {jsonSubArray(view,"chips").map((c) => (
+                    <div class={"flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium " + (jsonField(c,"id") == "other" || jsonField(c,"id") == "unknown" ? "border border-border text-on-surface-tertiary" : tone(jsonField(c,"id")))}>
+                        <span class="tabular-nums">{jsonField(c,"count")}</span>
+                        <span>{jsonField(c,"label")}</span>
+                    </div>
+                ))}
+            </div>
+            {findings.length == 0 ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">No gaps found among the resources plugins can assess. The Coverage tab shows what was checked.</p>
+            ) : (
+                <div class="flex flex-col">
+                    <div class="mb-3 flex flex-wrap items-center gap-1.5 text-xs">
+                        <span class="text-on-surface-faint mr-1">Show</span>
+                        {jsonSubArray(view,"filters").map((opt) => (
+                            <button class={pill(kind == jsonField(opt,"id"))} ariaPressed={kind == jsonField(opt,"id")}
+                                onClick={() => { pick(jsonField(opt,"id")) }}>{jsonField(opt,"label")}</button>
+                        ))}
+                    </div>
+                    <Findings rows={filtered(findings,kind)} open={open} />
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Coverage(rows: string[], open: (row: string) => void) {
+    if rows.length == 0 {
+        return (<p class="text-sm text-on-surface-faint whitespace-normal">Nothing to assess yet. Stateful resources appear here once synced data shows whether they are protected.</p>)
+    }
+    w := columns(rows,false)
+    total := w.name + w.kind + w.account + w.count + w.value + w.retention + w.policies + w.badge
+    unit := 100 / total
+    return (
+        <div role="table" ariaLabel="Coverage" class="flex flex-col overflow-x-auto rounded-xl border border-border shrink-0">
+            <div role="row" class="flex items-center py-2 text-xs font-medium text-on-surface-faint border-b border-border">
+                <span role="columnheader" class="px-4" percentWidth={w.name * unit}>Resource</span>
+                <span role="columnheader" class="px-3" percentWidth={w.kind * unit}>Type</span>
+                <span role="columnheader" class="px-3" percentWidth={w.account * unit}>Account</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={w.count * unit}>Backups</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={w.value * unit}>RPO</span>
+                <span role="columnheader" class="px-3 text-right" percentWidth={w.retention * unit}>Retention</span>
+                <span role="columnheader" class="px-3" percentWidth={w.policies * unit}>Policy</span>
+                <span role="columnheader" class="px-4 text-right" percentWidth={w.badge * unit}>State</span>
+            </div>
+            {rows.map((row,i) => (
+                <div role="row" ariaLabel={jsonField(row,"displayName")} tabIndex={0} onClick={() => { open(row) }}
+                    class={line(i + 1 == rows.length) + "items-center text-xs tabular-nums text-on-surface-tertiary"}>
+                    <span role="cell" class="px-4 text-sm font-medium text-on-surface" percentWidth={w.name * unit}>{jsonField(row,"displayName")}</span>
+                    <div role="cell" class="px-3 flex" percentWidth={w.kind * unit}><ResourceType row={row} /></div>
+                    <div role="cell" class="px-3" percentWidth={w.account * unit}><Account row={row} /></div>
+                    <span role="cell" class="px-3 text-right" percentWidth={w.count * unit}>{jsonField(row,"backupCount")}</span>
+                    <span role="cell" class="px-3 text-right" percentWidth={w.value * unit}>{jsonField(row,"value")}</span>
+                    <span role="cell" class="px-3 text-right" percentWidth={w.retention * unit}>{jsonField(row,"retention")}</span>
+                    <span role="cell" class="px-3" percentWidth={w.policies * unit}>{jsonField(row,"policies")}</span>
+                    <div role="cell" class="px-4 flex justify-end" percentWidth={w.badge * unit}><Badge row={row} /></div>
+                </div>
+            ))}
+        </div>
+    )
+}

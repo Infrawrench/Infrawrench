@@ -1,0 +1,440 @@
+import { decideApproval } from "../workflow_pages"
+import { workflowRoutes } from "../workflows"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { sqlQueryOne } from "std/sql"
+import { uuid } from "std/crypto"
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { trim, join, len, utf8Length } from "std/str"
+import { isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { gitForgeBase } from "../git_forge"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { nowUnix, listDomainRecords, getDomainRecord, upsertDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { currentUnixSec, hasPermission, recordAuditEvent, secondsOf, timeOrNull } from "../auth"
+import { findRow, rowsOrLog } from "../found"
+import { prCheckRoutes } from "../pull_checks"
+import { resourceColumns, adoptTerraform, firstSeen, instanceOf, latestState, reconcile } from "../terraform"
+import { readTerraformState } from "../tfstate"
+import { loadOrgOwnershipMap, ownerAnnotationOf } from "./wave3_finops_optimization"
+
+// ============================================================================
+// Constants & Shared Helpers
+// ============================================================================
+
+const DOMAIN_IAC_STATES = "iac_states"
+
+const MAX_IAC_DOCUMENT_BYTES = 8388608
+const MAX_IAC_LABEL_CHARS = 120
+const MAX_IAC_IMPORT_RESOURCES = 500
+
+func isoAt(unixSec: number) string {
+    return isoFromMillis(unixSec * 1000)
+}
+
+func isoFromRecord(rec: Json, isoKey: string, numKey: string) string {
+    stored := rec.text(isoKey)
+    if stored != "" { return stored }
+    sec := rec.num(numKey)
+    if sec > 0 { return isoAt(sec) }
+    return isoAt(0)
+}
+
+func nullableText(value: string) Json {
+    return value == "" ? jsonValue(null) : jsonValue(value)
+}
+
+func emptyJsonArray() Json {
+    var empty: Json[] = []
+    return jsonValue(empty)
+}
+
+func actorDisplayName(ctx: RouteContext) string {
+    if ctx.principal.userId != "" {
+        userRow := match sqlQueryOne(
+            ctx.db,
+            "SELECT email, COALESCE(display_name, '') AS name FROM users WHERE id = $1",
+            [jsonValue(ctx.principal.userId)]
+        ) {
+            ok(row) => row,
+            err(_) => Json {},
+        }
+        if userRow.present() {
+            if trim(userRow.text("name")) != "" { return trim(userRow.text("name")) }
+            if trim(userRow.text("email")) != "" { return trim(userRow.text("email")) }
+        }
+    }
+    return ctx.principal.email
+}
+
+// ============================================================================
+// 1. Workflow Approvals (3 routes)
+// ============================================================================
+
+func approvalShown(row: Json) Json {
+    return Json {
+        id: row.text("id"), workflowId: row.text("workflow_id"), workflowName: nullableText(row.text("workflow_name")), runId: row.text("run_id"),
+        title: row.text("title"), message: row.text("message"), status: row.text("status"), expiresAt: timeOrNull(row, "expires_at"),
+        decidedAt: timeOrNull(row, "decided_at"), decidedByName: nullableText(row.text("decided_by_name")), createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+func decideApprovalHandler(ctx: RouteContext, decision: string) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    approvalId := paramOf(ctx, "id")
+    if approvalId == "" { return jsonError(404, "Not found") }
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+
+    done := decideApproval(ctx.services, orgId, approvalId, decision, ctx.principal.userId, actorDisplayName(ctx), "the web app")
+    if done.outcome == "not_found" { return jsonError(404, "Not found") }
+    if done.outcome == "conflict" { return jsonError(409, "This request has already been decided or has expired.") }
+    if done.outcome != "decided" { return jsonError(500, "Failed to update approval request") }
+    saved := findRow(ctx.db, "SELECT * FROM workflow_approvals WHERE id = $1 AND organization_id = $2", [jsonValue(approvalId), jsonValue(orgId)]).row
+
+    auditAction := decision == "approved" ? "workflow_approval.approve" : "workflow_approval.deny"
+    recordAuditEvent(
+        ctx.services,
+        orgId,
+        ctx.principal,
+        auditAction,
+        "workflow_approval",
+        approvalId,
+        Json { workflowId: saved.text("workflow_id"), runId: saved.text("run_id"), decision }
+    )
+    return httpJson(200, approvalShown(saved), Json {})
+}
+
+func workflowApprovalRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/workflow-approvals",
+            auth: "org",
+            permission: "workflows:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                statusFilter := ctx.req.queryParam("status")
+                workflowIdFilter := ctx.req.queryParam("workflowId")
+                runIdFilter := ctx.req.queryParam("runId")
+
+                validStatuses := ["pending", "approved", "denied", "expired"]
+                if statusFilter != "" && !includes(validStatuses, statusFilter) {
+                    return jsonError(400, "status must be one of: pending, approved, denied, expired")
+                }
+
+                var where = "a.organization_id = $1"
+                var args: Json[] = [jsonValue(orgId)]
+                for filter in [[ "status", statusFilter ], [ "workflow_id", workflowIdFilter ], [ "run_id", runIdFilter ]] {
+                    if filter[1] == "" { continue }
+                    args.push(jsonValue(filter[1]))
+                    where = where + " AND a." + filter[0] + " = $" + args.length
+                }
+                rows := rowsOrLog(ctx.db, "workflow approvals", "SELECT a.*, w.name AS workflow_name FROM workflow_approvals a LEFT JOIN workflows w ON w.id = a.workflow_id WHERE " + where + " ORDER BY a.created_at DESC LIMIT 50", args)
+                var out: Json[] = []
+                for row in rows {
+                    // One nobody answered in time stays "pending" until its run notices.
+                    if statusFilter == "pending" && secondsOf(row, "expires_at") <= currentUnixSec(ctx.services) { continue }
+                    out.push(approvalShown(row))
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/workflow-approvals/:id/approve",
+            auth: "org",
+            permission: "workflows:approve",
+            handler: (ctx: RouteContext) => decideApprovalHandler(ctx, "approved")
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/workflow-approvals/:id/deny",
+            auth: "org",
+            permission: "workflows:approve",
+            handler: (ctx: RouteContext) => decideApprovalHandler(ctx, "denied")
+        }
+    ]
+}
+
+// ============================================================================
+// 2. IaC Reconciliation & Import Plan (6 routes)
+// ============================================================================
+
+func formatIacStateSummary(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        label: rec.text("label"),
+        accountId: nullableText(rec.text("accountId")),
+        accountName: nullableText(rec.text("accountName")),
+        format: rec.text("format") != "" ? rec.text("format") : "tfstate",
+        formatVersion: rec.text("formatVersion") != "" ? rec.text("formatVersion") : "4",
+        terraformVersion: nullableText(rec.text("terraformVersion")),
+        serial: rec.get("serial").kind() == "number" ? rec.get("serial") : jsonValue(null),
+        lineage: nullableText(rec.text("lineage")),
+        resourceCount: rec.num("resourceCount"),
+        dataSourceCount: rec.num("dataSourceCount"),
+        redactedAttributeCount: rec.num("redactedAttributeCount"),
+        parseWarnings: rec.get("parseWarnings").kind() == "array" ? rec.get("parseWarnings") : emptyJsonArray(),
+        uploadedByUserId: nullableText(rec.text("uploadedByUserId")),
+        uploadedByName: nullableText(rec.text("uploadedByName")),
+        createdAt: isoFromRecord(rec, "createdAtIso", "createdAt")
+    }
+}
+
+func inventoryOf(ctx: RouteContext, orgId: string, accountId: string) Json[] {
+    own := accountId != "" ? " AND account_id = $2" : ""
+    args := accountId != "" ? [jsonValue(orgId), jsonValue(accountId)] : [jsonValue(orgId)]
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.db, "iac", "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1" + own + " AND deleted_at IS NULL ORDER BY display_name ASC", args) { out.push(instanceOf(row)) }
+    return out
+}
+
+func reconcileState(ctx: RouteContext, orgId: string, state: Json) Json {
+    result := reconcile(ctx.services, state.rows("entries"), inventoryOf(ctx, orgId, state.text("accountId")))
+    owners := loadOrgOwnershipMap(ctx.db, orgId)
+    seen := firstSeen(ctx.db, orgId)
+    var rows: Json[] = []
+    // Who and when only matter for what Terraform does not manage.
+    for r in result.rows("resources") {
+        loose := r.text("status") == "unmanaged"
+        rows.push(r.merge(Json { owner: loose ? ownerAnnotationOf(owners, r.text("resourceId")) : jsonValue(null), firstSeenAt: loose ? seen.getOr(r.text("resourceId"), jsonValue(null)) : jsonValue(null) }))
+    }
+    return result.set("resources", jsonValue(rows)).set("state", formatIacStateSummary(state))
+}
+
+// The repositories on our own git hosting whose Terraform manages a resource.
+func managedBy(ctx: RouteContext, orgId: string, resourceId: string) Json[] {
+    var reads = false
+    for p in ["git:read", "git:write", "git:admin"] { if hasPermission(ctx.principal, p) { reads = true } }
+    var out: Json[] = []
+    for r in rowsOrLog(ctx.db, "iac", "SELECT m.address, w.name AS workspace, w.root_path, r.name AS repository, n.slug AS namespace FROM git_terraform_managed_resources m JOIN git_terraform_workspaces w ON w.id = m.workspace_id JOIN git_repositories r ON r.id = w.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE m.organization_id = $1 AND m.resource_id = $2 AND w.organization_id = $1" + (reads ? "" : " AND r.visibility = 'public'") + " ORDER BY n.slug, r.name, w.name, m.address LIMIT 20", [jsonValue(orgId), jsonValue(resourceId)]) {
+        out.push(Json {
+            repository: r.text("namespace") + "/" + r.text("repository"),
+            rootPath: r.text("root_path"),
+            workspace: r.text("workspace"),
+            address: r.text("address"),
+            url: gitForgeBase() + "/" + join([encodeUrlComponent(r.text("namespace")), encodeUrlComponent(r.text("repository")), "terraform", encodeUrlComponent(r.text("workspace"))], "/")
+        })
+    }
+    return out
+}
+
+func iacRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/iac/states",
+            auth: "org",
+            permission: "iac:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                records := listDomainRecords(ctx.db, DOMAIN_IAC_STATES, orgId)
+                var states: Json[] = []
+                for rec in records {
+                    states.push(formatIacStateSummary(rec))
+                }
+                return httpJson(200, Json { states }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/iac/states",
+            auth: "org",
+            permission: "iac:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Invalid body")
+                }
+                labelField := ctx.bodyJson.get("label")
+                docField := ctx.bodyJson.get("document")
+                if labelField.kind() != "string" || docField.kind() != "string" {
+                    return jsonError(400, "Invalid body: label and document strings are required.")
+                }
+                label := trim(labelField.asText())
+                if label == "" { return jsonError(400, "A label is required.") }
+                if len(label) > MAX_IAC_LABEL_CHARS { return jsonError(400, "Label is limited to 120 characters.") }
+                rawDoc := docField.asText()
+                if rawDoc == "" {
+                    return jsonError(400, "document is required.")
+                }
+                if utf8Length(rawDoc) > MAX_IAC_DOCUMENT_BYTES {
+                    return jsonError(400, "State document is larger than the 8 MiB limit.")
+                }
+
+                parsed := readTerraformState(rawDoc)
+                if parsed.text("problem") != "" {
+                    return jsonError(400, parsed.text("problem"))
+                }
+
+                var accountId = ""
+                var accountName = ""
+                accField := ctx.bodyJson.get("accountId")
+                if accField.exists() && accField.kind() != "null" {
+                    if accField.kind() != "string" {
+                        return jsonError(400, "accountId must be a string or null.")
+                    }
+                    accountId = trim(accField.asText())
+                    if accountId != "" {
+                        accRow := match sqlQueryOne(
+                            ctx.db,
+                            "SELECT id, display_name FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                            [jsonValue(accountId), jsonValue(orgId)]
+                        ) {
+                            ok(r) => r,
+                            err(_) => Json {},
+                        }
+                        if !accRow.present() || accRow.text("id") == "" {
+                            return jsonError(404, "Unknown account.")
+                        }
+                        accountName = accRow.text("display_name")
+                    }
+                }
+
+                stateId := uuid()
+                stamp := nowUnix(ctx)
+                isoNow := isoAt(stamp)
+                uploaderName := actorDisplayName(ctx)
+                recData := Json {
+                    id: stateId,
+                    organizationId: orgId,
+                    label,
+                    accountId,
+                    accountName,
+                    format: parsed.text("format"),
+                    formatVersion: parsed.text("formatVersion"),
+                    terraformVersion: parsed.text("terraformVersion"),
+                    serial: parsed.get("serial"),
+                    lineage: parsed.text("lineage"),
+                    resourceCount: parsed.num("resourceCount"),
+                    dataSourceCount: parsed.num("dataSourceCount"),
+                    redactedAttributeCount: parsed.num("redactedAttributeCount"),
+                    parseWarnings: parsed.get("parseWarnings"),
+                    entries: parsed.get("entries"),
+                    uploadedByUserId: ctx.principal.userId,
+                    uploadedByName: uploaderName,
+                    createdAtIso: isoNow
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_IAC_STATES, orgId, stateId, recData, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to save state document") }
+                _old := rowsOrLog(ctx.db, "iac", "DELETE FROM iac_states WHERE organization_id = $1 AND id IN (SELECT id FROM iac_states WHERE organization_id = $1 ORDER BY created_at DESC LIMIT 1000 OFFSET 20) RETURNING id", [jsonValue(orgId)])
+
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "iac_state.upload",
+                    "iac_state",
+                    stateId,
+                    Json {
+                        label,
+                        format: parsed.text("format"),
+                        resourceCount: parsed.num("resourceCount"),
+                        redactedAttributeCount: parsed.num("redactedAttributeCount")
+                    }
+                )
+                return httpJson(201, Json { state: formatIacStateSummary(saved) }, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/iac/states/:stateId",
+            auth: "org",
+            permission: "iac:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stateId := paramOf(ctx, "stateId")
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_IAC_STATES, orgId, stateId)
+                if !deleted { return jsonError(404, "Unknown state document") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "iac_state.delete", "iac_state", stateId, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/iac/reconciliation",
+            auth: "org",
+            permission: "iac:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stateId := trim(ctx.req.queryParam("stateId"))
+                if stateId == "" { return jsonError(400, "Missing stateId") }
+
+                stateRec := getDomainRecord(ctx.db, DOMAIN_IAC_STATES, orgId, stateId)
+                if stateRec.text("id") == "" { return jsonError(404, "Unknown state document.") }
+
+                result := reconcileState(ctx, orgId, stateRec)
+                return httpJson(200, result, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/iac/import-plan",
+            auth: "org",
+            permission: "iac:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.get("resourceIds").kind() != "array" { return jsonError(400, "Invalid body") }
+                var ids: string[] = []
+                for item in ctx.bodyJson.get("resourceIds").list() {
+                    if item.kind() != "string" || item.asText() == "" { return jsonError(400, "Each resourceId must be a non-empty string.") }
+                    if !includes(ids, item.asText()) { ids.push(item.asText()) }
+                }
+                if ids.length == 0 || ids.length > MAX_IAC_IMPORT_RESOURCES { return jsonError(400, "resourceIds must contain between 1 and 500 resource ids.") }
+                var marks: string[] = []
+                var args = [jsonValue(orgId)]
+                for id in ids {
+                    args.push(jsonValue(id))
+                    marks.push("$" + args.length)
+                }
+                var chosen: Json[] = []
+                for row in rowsOrLog(ctx.db, "iac", "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND id IN (" + join(marks, ", ") + ")", args) { chosen.push(instanceOf(row)) }
+                if chosen.length == 0 { return jsonError(404, "No matching resources.") }
+                plan := adoptTerraform(ctx.services, chosen)
+                var exported: Json[] = []
+                for e in plan.rows("exported") { exported.push(Json { resourceId: e.text("id"), address: e.text("address"), importId: e.get("importId") }) }
+                var unsupported: Json[] = []
+                for e in plan.rows("unsupported") { unsupported.push(Json { resourceId: e.text("id"), displayName: e.text("displayName"), reason: e.text("reason") }) }
+                return httpJson(200, Json { hcl: plan.text("hcl"), exported, unsupported }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/iac/resource",
+            auth: "org",
+            permission: "iac:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                if resourceId == "" { return jsonError(400, "Missing resourceId") }
+                nothing := Json { status: null, stateId: null, stateLabel: null, terraformAddress: null, driftFieldCount: 0, managedBy: managedBy(ctx, orgId, resourceId) }
+                row := findRow(ctx.db, "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(resourceId)]).row
+                if row.text("id") == "" { return httpJson(200, nothing, Json {}) }
+                state := latestState(ctx.db, orgId, row.text("account_id"))
+                if state.text("id") == "" { return httpJson(200, nothing, Json {}) }
+                entry := reconcile(ctx.services, state.rows("entries"), [instanceOf(row)]).rows("resources")[0]
+                return httpJson(200, nothing.merge(Json {
+                    status: entry.text("status"),
+                    stateId: state.text("id"),
+                    stateLabel: state.text("label"),
+                    terraformAddress: entry.get("terraformAddress"),
+                    driftFieldCount: entry.rows("drift").length
+                }), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Domain Entrypoint
+// ============================================================================
+
+export func wave2_workflows_iacDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, workflowApprovalRoutes())
+    routes = appendRoutes(routes, workflowRoutes())
+    routes = appendRoutes(routes, iacRoutes())
+    routes = appendRoutes(routes, prCheckRoutes())
+    return Domain { name: "wave2_workflows_iac", routes }
+}

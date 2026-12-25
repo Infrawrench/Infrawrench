@@ -1,0 +1,173 @@
+import { systemLocale } from "std/intl"
+import { fixed } from "std/math"
+import { textOr } from "../records"
+import { bucketLabel } from "../dashboard/periods"
+import { bytesLabel } from "./Network"
+import { Subheading } from "./Labels"
+import { Sampled } from "./ReportHeadlines"
+import { reportMetrics, reportGroups } from "./reports"
+import { commitmentHint, commitmentValue, reportAmount, reportEndpoint, reportSeries, trafficClass } from "./reportLabels"
+
+// The line chart limits and hides series. The table always includes every
+// group and all metrics, as does the CSV download.
+export func commitmentRows(result: Json, locale: string) Json[] {
+    grouped := result.text("groupBy") != "none"
+    overall := result.rows("overall")
+    mixed := overall.length > 1
+    var rows: Json[] = []
+    if grouped {
+        for item in result.rows("series") {
+            rows.push(Json { label: reportSeries(item,result.text("groupBy"),false,mixed),
+                currency: item.get("currency"), metrics: item.get("total").get("metrics") })
+        }
+    }
+    for item in overall {
+        currency := item.text("currency")
+        suffix := mixed ? " ("+currency+")" : ""
+        if !grouped {
+            for point in item.rows("points") {
+                label := bucketLabel(point.text("bucket"),result.text("granularity"),locale)+suffix
+                rows.push(Json { label, currency, metrics: point.get("metrics") })
+            }
+        }
+        rows.push(Json { label: "Total"+suffix, currency, metrics: item.get("total").get("metrics"), total: true })
+    }
+    return rows
+}
+
+// Keep headings and their cells aligned while allowing the long metric names
+// to fit on one line. The table scrolls independently of the plot.
+func metricWidth(key: string) string {
+    if key == "coverage" || key == "utilization" { return "w-20" }
+    if key == "effectiveSavingsRate" { return "w-[148px]" }
+    if key == "eligibleCoverage" || key == "netSavings" || key == "unusedCommitmentCost" { return "w-44" }
+    if key == "commitmentCost" { return "w-32" }
+    return "w-40"
+}
+
+export func CommitmentTable(result: Json) {
+    rows := commitmentRows(result,systemLocale())
+    if rows.length == 0 { return <div class="hidden" /> }
+    group := result.text("groupBy")
+    metrics := reportMetrics(false)
+    labelWidth := group == "region" ? "w-16" : group == "none" ? "w-28" : "w-44"
+    return (
+        <div class="flex flex-col overflow-x-auto border border-border rounded-xl text-xs" role="table" ariaLabel="Commitment metrics">
+            <div role="row" class="flex items-center bg-surface-raised text-on-surface-secondary font-medium">
+                <span role="columnheader" class={labelWidth+" shrink-0 px-3 py-2"}>{group == "none" ? "Period" : reportGroups(false).text(group)}</span>
+                {metrics.keys().map((key) => (
+                    <span role="columnheader" title={commitmentHint(key)} class={metricWidth(key)+" shrink-0 text-right px-3 py-2 whitespace-nowrap"}>{metrics.text(key)}</span>
+                ))}
+            </div>
+            {rows.map((row) => (
+                <div role="row" class={"flex items-center border-t border-border"+(row.flag("total") ? " font-semibold bg-surface-raised" : "")}>
+                    <span role="rowheader" class={labelWidth+" shrink-0 px-3 py-1.5 whitespace-normal"} title={row.text("label")}>{row.text("label")}</span>
+                    {metrics.keys().map((key) => (
+                        <span role="cell" class={metricWidth(key)+" shrink-0 text-right px-3 py-1.5 text-on-surface-secondary whitespace-nowrap"}>
+                            {commitmentValue(row.get("metrics"),key,row.text("currency"))}
+                        </span>
+                    ))}
+                </div>
+            ))}
+            <p class="px-3 py-2 text-[11px] text-on-surface-faint border-t border-border">
+                {"Amortized basis. A dash means there was nothing to measure, not zero. Window "+result.text("from")+" to "+result.text("to")+"."}
+            </p>
+        </div>
+    )
+}
+
+export func groupShare(row: Json, overall: Json[], figure: string) string {
+    key := figure == "bytes" ? "bytes" : "estimatedCost"
+    for item in overall {
+        if item.text("currency") != row.text("currency") { continue }
+        base := item.get("total").num(key)
+        if base > 0 { return fixed(row.num(key)/base*100,1)+"%" }
+    }
+    return "0.0%"
+}
+
+func EndLabel(item: Json) {
+    zone := textOr(item.text("zone"),item.text("region"))
+    network := item.text("network")
+    location := zone+(zone != "" && network != "" ? " · " : "")+network
+    label := reportEndpoint(item.text("ref"),item.text("label"))
+    return (
+        <div role="cell" class="flex flex-1 flex-col min-w-36 gap-0.5">
+            <span class="font-medium truncate" title={label}>{label}</span>
+            {location != "" ? <span class="text-xs text-on-surface-muted truncate" title={location}>{location}</span> : null}
+        </div>
+    )
+}
+
+func FlowClass(row: Json) {
+    direction := row.text("direction") == "egress" ? "Egress" : "Ingress"
+    account := row.text("accountName")
+    return (
+        <div role="cell" class="flex flex-1 flex-col min-w-40 gap-0.5">
+            <span class="whitespace-normal">{trafficClass(row.text("scope"))}</span>
+            <span class="text-xs text-on-surface-muted truncate">{direction+(account != "" ? " · "+account : "")}</span>
+            {row.text("attribution") == "unattributed" ? <span class="text-xs text-warning">peer not identified</span> : null}
+        </div>
+    )
+}
+
+func TrafficTable(result: Json, metric: string, figure: string, pairs: bool) {
+    entries := result.rows(pairs ? "topTalkers" : "groups")
+    group := result.text("groupBy")
+    if entries.length == 0 || (!pairs && group == "none") { return <div class="hidden" /> }
+    grouping := reportGroups(true).text(group)
+    amountColumn := (pairs ? "w-36" : "w-[168px]")+" shrink-0"
+    countColumn := (pairs ? "w-14" : "w-[72px]")+" shrink-0 text-right"
+    heading := "flex gap-3 px-3 py-2 items-center text-xs font-medium text-on-surface-secondary bg-surface-sunken"
+    return (
+        <div class="flex flex-col gap-1">
+            <Subheading title={pairs ? "Top talkers" : "Totals by "+grouping} />
+            <div role="table" class="flex flex-col overflow-x-auto border border-border rounded-xl text-sm">
+                <div role="row" class={heading}>
+                    <span role="columnheader" class="flex-1 min-w-36">{pairs ? "Source" : grouping}</span>
+                    {pairs ? <span role="columnheader" class="flex-1 min-w-36">Destination</span> : null}
+                    {pairs ? <span role="columnheader" class="flex-1 min-w-40">Traffic class</span> : null}
+                    {metric != "cost" ? <span role="columnheader" class="w-24 shrink-0 text-right">Bytes</span> : null}
+                    {metric != "bytes" ? <span role="columnheader" class={amountColumn+" text-right"}>Estimated cost</span> : null}
+                    {!pairs ? <span role="columnheader" class="w-24 shrink-0 text-right">Share</span> : null}
+                    <span role="columnheader" class={countColumn}>{pairs ? "Days" : "Pairs"}</span>
+                </div>
+                {entries.map((row) => (
+                    <div role="row" class="flex gap-3 px-3 py-2 items-center border-t border-border">
+                        {pairs ? <EndLabel item={row.get("source")} /> : (
+                            <div role="cell" class="flex items-center flex-1 min-w-36">
+                                <span class="truncate">{reportSeries(row,group,true,false)}</span>
+                                <Sampled row={row} />
+                            </div>
+                        )}
+                        {pairs ? <EndLabel item={row.get("destination")} /> : null}
+                        {pairs ? <FlowClass row={row} /> : null}
+                        {metric != "cost" ? <span role="cell" class="w-24 shrink-0 text-right">{bytesLabel(row.num("bytes"))}</span> : null}
+                        {metric != "bytes" ? (
+                            <div role="cell" class={amountColumn+" flex justify-end items-center"}>
+                                <span>{reportAmount(row.num("estimatedCost"),row.text("currency"))}</span>
+                                {pairs ? <Sampled row={row} /> : null}
+                            </div>
+                        ) : null}
+                        {!pairs ? <span role="cell" class="w-24 shrink-0 text-right">{groupShare(row,result.rows("overall"),figure)}</span> : null}
+                        <span role="cell" class={countColumn}>{row.text(pairs ? "days" : "pairCount")}</span>
+                    </div>
+                ))}
+            </div>
+            {pairs ? (
+                <p class="text-xs text-on-surface-faint whitespace-normal">{"The largest "+entries.length+" pairs. The remainder below the stored pair cap is counted in the totals above but not listed here."}</p>
+            ) : result.num("groupCount") > entries.length ? (
+                <p class="text-xs text-on-surface-faint">{"Showing the "+entries.length+" largest of "+result.text("groupCount")+"."}</p>
+            ) : null}
+        </div>
+    )
+}
+
+export func NetworkTables(result: Json, metric: string, figure: string) {
+    return (
+        <div class="flex flex-col gap-4">
+            <TrafficTable result={result} metric={metric} figure={figure} pairs={false} />
+            <TrafficTable result={result} metric={metric} figure={figure} pairs={true} />
+        </div>
+    )
+}

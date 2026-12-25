@@ -1,0 +1,109 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { uuid } from "std/crypto"
+import { jsonValue } from "std/json"
+import { findMatches, testPattern } from "std/regex"
+import { trim, toLower, substring, join, len, stripSuffix, stripPrefix } from "std/str"
+import { min } from "std/math"
+import { validProject } from "@infrawrench/ship-agents/project"
+import { compatible } from "@infrawrench/ship-agents/policy/document"
+import { resourceTypes } from "../metadata"
+import { openClient } from "../clients"
+import { PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { ensureAgentKey } from "../ssh/keys"
+import { AgentContext, save, exclusive, unavailable, notify } from "./context"
+import { settings, policyValue } from "./settings"
+import { machineSettings } from "./catalog"
+import { setupPlan, planLogs } from "./plans"
+import { resourcePlan, provision } from "./resources"
+import { sessionView, sessionRow, logStep, remember } from "./sessions"
+import { prepareSession } from "./setup"
+
+func machineName(name: string) string {
+    var parts: string[] = []
+    for part in findMatches("[a-z0-9-]+","",toLower(name)).list() { parts.push(part.at(0).asText()) }
+    var value = join(parts,"-")
+    for stripPrefix(value,"-") != value { value = stripPrefix(value,"-") }
+    value = substring(value,0,min(50,len(value)))
+    for stripSuffix(value,"-") != value { value = stripSuffix(value,"-") }
+    if value == "" { return "agent-vm" }
+    return testPattern("^[a-z]","",value) ? value : "agent-" + value
+}
+
+func launch(ctx: AgentContext, id: string, name: string, repo: string, choice: Json, plan: Json) Json {
+    key := ensureAgentKey(ctx.catalog.path)
+    if key.text("publicKey") == "" { return Json { error: "Cannot access the managed SSH key." } }
+    account := choice.text("accountId")
+    plugin := choice.text("pluginId")
+    kind := choice.text("resourceTypeId")
+    canManage := match openClient(ctx.catalog,account) {
+        client: PluginClient => client.createResource != null && client.deleteResource != null,
+        null => false,
+    }
+    if !canManage {
+        return Json { error: "Cannot create and delete VMs with this account." }
+    }
+    machine := resourceTypes(ctx.catalog,plugin).get(kind).get("agentVm")
+    fields := Json { name: machineName(name) }.merge(choice.get("fields")).set(machine.text("sshKeyFieldKey"),key.text("publicKey"))
+    branch := "infrawrench/agent-" + substring(id,0,8)
+    logs := planLogs(plan,choice.text("surface"))
+    logs.push("Provisioning VM with selected provider defaults.")
+    // Make sure encrypted storage is writable before making a billable call.
+    insert := sql`INSERT INTO ${AgentSession} (
+        id, repo, project_name, workspace_name, account_id, plugin_id, resource_type_id, tool,
+        surface, branch_name, status, logs_json, setup_plan_json, service_account_ids_json, t3_access, t3_policy_json
+    ) VALUES (
+        ${id}, ${repo}, ${name}, ${plan.get("workspaceName")}, ${choice.get("accountId")}, ${choice.get("pluginId")},
+        ${choice.get("resourceTypeId")}, ${choice.get("tool")}, ${choice.get("surface")}, ${branch}, 'pending',
+        ${jsonValue(logs).encode()}, ${plan.encode()}, ${choice.get("serviceAccountIds").encode()},
+        ${choice.get("t3Access")}, ${policyValue(choice.get("t3Policy"))}
+    )`
+    if !save(ctx,insert) { return unavailable() }
+    notify(ctx,"Provisioning VM with selected provider defaults.")
+    vm := provision(ctx,choice,fields)
+    if !vm.present() {
+        reason := "VM provisioning could not be confirmed. Check the provider before starting another session."
+        logStep(ctx,id,reason,"failed")
+        return Json { error: reason }
+    }
+    if !save(ctx,sql`UPDATE ${AgentSession} SET vm_resource_id=${vm.get("id")}, status='setting-up'
+        WHERE id=${id} AND vm_resource_id IS NULL`) {
+        return Json { error: "VM created but could not save its ID. Check the provider for " + vm.text("id") + " before continuing." }
+    }
+    remember(ctx,vm)
+    logStep(ctx,id,"VM created: " + vm.text("displayName") + " (" + vm.text("id") + ").","setting-up")
+    logStep(ctx,id,"Waiting for VM to report ready.","setting-up")
+    notify(ctx,"VM created. Preparing the agent workspace…")
+    // The VM already exists. A setup failure belongs to this row, so the
+    // operator can retry or clean it up without creating a second machine.
+    prepareSession(ctx,sessionRow(ctx,id))
+    return sessionView(sessionRow(ctx,id))
+}
+
+export func create(ctx: AgentContext, body: Json) Json {
+    var choice = machineSettings(ctx.catalog,body.get("settings"),true)
+    if choice.text("error") != "" { return choice }
+    surface := choice.text("surface")
+    terminal := surface == "terminal"
+    name := trim(body.text("projectName"))
+    repo := terminal ? trim(body.text("repo")) : ""
+    workspace := terminal ? trim(body.text("workspaceName")) : surface == "nibblets" ? "nibblets" : "projects"
+    invalid := validProject(name,workspace,repo,terminal)
+    if invalid != "" { return Json { error: invalid } }
+    if surface == "t3-code" {
+        // Defaults own the policy. A create payload cannot replace or omit it.
+        stored := settings(ctx)
+        if stored.text("error") != "" { return stored }
+        policy := stored.get("t3Policy")
+        if !compatible(policy,choice.text("tool"),choice.text("t3Access")) {
+            return Json { error: "The T3 Code policy does not fit this server." }
+        }
+        choice = choice.set("t3Policy",policy)
+    }
+    setup := setupPlan(ctx,choice,repo,workspace)
+    if setup.text("error") != "" { return setup }
+    plan := resourcePlan(ctx,setup)
+    if plan.text("error") != "" { return plan }
+    id := uuid()
+    return exclusive(ctx,id,() => launch(ctx,id,name,repo,choice,plan))
+}

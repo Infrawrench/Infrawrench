@@ -1,0 +1,106 @@
+import { includes, unique, map } from "std/collections"
+import { trim, len } from "std/str"
+import { now, isoMillis } from "std/time"
+import { nullable, strings } from "../records"
+import { validDay } from "../dates"
+import { costDates } from "../dashboard/periods"
+import { limits } from "./options"
+
+func fixedTag(kind: string) bool {
+    return kind == "namespace" || kind == "workload" || kind == "node_pool"
+}
+
+func asDraft(entry: Json) Json {
+    dimension := entry.text("dimension")
+    tag := entry.text("tagKey")
+    var kind = "label"
+    if dimension == "account" { kind = "cluster" }
+    else if dimension == "region" { kind = "region" }
+    else if fixedTag(tag) { kind = tag }
+    return Json { kind, labelKey: kind == "label" ? tag : "", op: entry.get("op"), values: entry.rows("values") }
+}
+
+export func efficiencyDraft(report: Json) Json {
+    var config = report.get("config")
+    if !config.present() {
+        config = Json {
+            version: 1, dateRange: Json { kind: "relative", preset: "30d" }, granularity: "day",
+            filters: [], groupBy: "namespace", idle: "separate", basis: "total"
+        }
+    }
+    return Json {
+        name: report.text("name"), description: report.text("description"), folderId: report.text("folderId"),
+        config, filters: map(config.rows("filters"),(entry: Json) => asDraft(entry))
+    }
+}
+
+func effectiveConfig(draft: Json) Json {
+    var filters: Json[] = []
+    for row in draft.rows("filters") {
+        kind := row.text("kind")
+        values := row.rows("values")
+        if values.length == 0 { continue }
+        entry := Json { op: row.get("op"), values }
+        if kind == "cluster" || kind == "region" {
+            filters.push(entry.set("dimension",kind == "cluster" ? "account" : "region"))
+        } else {
+            tagKey := fixedTag(kind) ? kind : kind == "label" ? trim(row.text("labelKey")) : ""
+            if tagKey != "" { filters.push(entry.merge(Json { dimension: "tag", tagKey })) }
+        }
+    }
+    var config = draft.get("config").set("filters",filters)
+    if config.text("groupBy") != "label" { config = config.dropKey("groupByLabelKey") }
+    if config.rows("categories").length == 0 { config = config.dropKey("categories") }
+    return config
+}
+
+func problem(config: Json) string {
+    limit := limits()
+    if config.text("groupBy") == "label" {
+        if trim(config.text("groupByLabelKey")) == "" { return "Grouping by label needs a label key." }
+    } else if config.get("groupByLabelKey").exists() {
+        return "A label key is only used when grouping by label."
+    }
+    filters := config.rows("filters")
+    if filters.length > limit.num("maxFilters") { return "At most " + limit.text("maxFilters") + " filters." }
+    for entry in filters {
+        dimension := entry.text("dimension")
+        if !includes(["account","region","tag"],dimension) {
+            return "Kubernetes efficiency reports filter by cluster, region or label, not " + dimension + "."
+        }
+        if dimension == "tag" && trim(entry.text("tagKey")) == "" { return "A label filter needs a label key." }
+        values := entry.rows("values")
+        if values.length == 0 { return "A filter needs at least one value." }
+        if values.length > limit.num("maxFilterValues") { return "At most " + limit.text("maxFilterValues") + " values per filter." }
+    }
+    items := strings(config.rows("categories"))
+    if items.length != unique(items).length { return "A category is listed twice." }
+    dates := costDates(config.get("dateRange"),now())
+    start := dates.text("from")
+    end := dates.text("to")
+    if !validDay(start) || !validDay(end) { return "Dates must be YYYY-MM-DD." }
+    days := (isoMillis(end)-isoMillis(start))/86400000
+    if days < 0 { return "The start date is after the end date." }
+    if days >= limit.num("maxRangeDays") { return "A report covers at most " + limit.text("maxRangeDays") + " days." }
+    return ""
+}
+
+export func savedEfficiency(draft: Json) Json {
+    name := trim(draft.text("name"))
+    description := trim(draft.text("description"))
+    if name == "" { return Json { error: "Name the report." } }
+    if len(name) > limits().num("maxNameLength") { return Json { error: "The name is too long." } }
+    if len(description) > limits().num("maxDescriptionLength") { return Json { error: "The description is too long." } }
+    config := effectiveConfig(draft)
+    issue := problem(config)
+    if issue != "" { return Json { error: issue } }
+    data := Json { name, folderId: nullable(draft.text("folderId")), config }
+    return description == "" ? data : data.set("description",description)
+}
+
+export func efficiencyQuery(config: Json, selected: Json[]) Json {
+    next := selected.length == 0 ? config.dropKey("categories") : config.set("categories",selected)
+    issue := problem(next)
+    if issue != "" { return Json { error: issue } }
+    return Json { config: next }
+}

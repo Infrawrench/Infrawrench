@@ -1,0 +1,28 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.pulumi.com"
+}
+
+export func mapComponent(name: string) Json {
+    n := trim(name)
+    if n == "API" {
+        return Json { services: [n], providerWide: true }
+    }
+    if n == "Deployments" {
+        return Json { services: [n], resourceTypes: ["deployment", "stack"] }
+    }
+    if n == "ESC" {
+        return Json { services: [n], resourceTypes: ["environment"] }
+    }
+    if n == "Insights" {
+        return Json { services: [n], resourceTypes: ["organization"] }
+    }
+    return jsonValue(null)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+}

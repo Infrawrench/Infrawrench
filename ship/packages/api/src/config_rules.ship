@@ -1,0 +1,145 @@
+// What a saved report's settings may say, beyond their shape. Each answers
+// with the sentence to refuse them with, or "".
+import { dict, includes } from "std/collections"
+import { floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { indexOf, len, substring, trim } from "std/str"
+import { daySpan } from "./ranges"
+
+// A date that is on the calendar, not just shaped like one.
+export func realDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    y := parseNumber(substring(day, 0, 4))
+    m := parseNumber(substring(day, 5, 7))
+    d := parseNumber(substring(day, 8, 10))
+    leap := (y - floor(y / 4) * 4 == 0 && y - floor(y / 100) * 100 != 0) || y - floor(y / 400) * 400 == 0
+    last := m == 2 ? (leap ? 29 : 28) : includes(["04", "06", "09", "11"], substring(day, 5, 7)) ? 30 : 31
+    return m >= 1 && m <= 12 && d >= 1 && d <= last
+}
+
+export struct RangeProblem {
+    field: string
+    message: string
+}
+
+export func commitmentRangeProblem(config: Json) RangeProblem {
+    range_ := config.get("dateRange")
+    fine := RangeProblem { field: "", message: "" }
+    if range_.text("kind") != "absolute" { return fine }
+    for key in ["from", "to"] {
+        if !realDay(range_.text(key)) { return RangeProblem { field: key, message: "expected a calendar day, YYYY-MM-DD" } }
+    }
+    if range_.text("from") > range_.text("to") { return RangeProblem { field: "", message: "The range must not end before it starts." } }
+    days := daySpan(range_.text("from"), range_.text("to"))
+    if days > 1096 { return RangeProblem { field: "", message: "A report covers at most 1096 days." } }
+    if config.text("granularity") == "daily" && days > 367 {
+        return RangeProblem { field: "", message: "A daily report covers at most 367 days; use weekly or monthly for longer windows." }
+    }
+    return fine
+}
+
+export func efficiencyProblem(config: Json) string {
+    if config.text("groupBy") == "label" {
+        if trim(config.text("groupByLabelKey")) == "" { return "Grouping by label needs a label key." }
+    } else if config.get("groupByLabelKey").exists() {
+        return "A label key is only used when grouping by label."
+    }
+    if config.rows("filters").length > 20 { return "At most 20 filters." }
+    for f in config.rows("filters") {
+        dimension := f.text("dimension")
+        if !includes(["account", "region", "tag"], dimension) { return "Kubernetes efficiency reports filter by cluster, region or label, not " + dimension + "." }
+        if dimension == "tag" && trim(f.text("tagKey")) == "" { return "A label filter needs a label key." }
+        if f.rows("values").length == 0 { return "A filter needs at least one value." }
+        if f.rows("values").length > 200 { return "At most 200 values per filter." }
+    }
+    seen := dict<bool>()
+    for c in config.rows("categories") {
+        if seen.has(c.asText()) { return "A category is listed twice." }
+        seen.put(c.asText(), true)
+    }
+    range_ := config.get("dateRange")
+    if range_.text("kind") != "absolute" { return "" }
+    if !realDay(range_.text("from")) || !realDay(range_.text("to")) { return "Dates must be YYYY-MM-DD." }
+    if range_.text("from") > range_.text("to") { return "The start date is after the end date." }
+    return daySpan(range_.text("from"), range_.text("to")) > 366 ? "A report covers at most 366 days." : ""
+}
+
+export func columnKind(id: string) string {
+    cut := indexOf(id, ":")
+    if cut <= 0 { return "" }
+    kind := substring(id, 0, cut)
+    key := substring(id, cut + 1, len(id))
+    if !includes(["core", "field", "tag", "vtag", "cost"], kind) || key == "" || len(key) > 256 { return "" }
+    if kind == "core" && !includes(["name", "type", "provider", "account", "region", "status", "created", "external_id"], key) { return "" }
+    return kind == "cost" && !includes(["range", "mtd", "previous_month"], key) ? "" : kind
+}
+
+func tagProblem(tag: Json) string {
+    key := tag.text("key")
+    op := tag.text("op")
+    count := tag.rows("values").length
+    if trim(key) == "" { return "Every tag condition needs a key." }
+    if includes(["in", "not_in"], op) && count == 0 { return "The condition on \"" + key + "\" needs at least one value." }
+    if includes(["exists", "missing"], op) && count > 0 { return "The condition on \"" + key + "\" takes no values." }
+    return count > 200 ? "At most 200 values per tag condition." : ""
+}
+
+export func resourceReportProblem(config: Json) string {
+    columns := config.rows("columns")
+    if columns.length == 0 { return "Pick at least one column." }
+    if columns.length > 40 { return "At most 40 columns." }
+    seen := dict<bool>()
+    virtual_ := dict<bool>()
+    for c in columns {
+        id := c.asText()
+        kind := columnKind(id)
+        if kind == "" { return "\"" + id + "\" is not a column." }
+        if seen.has(id) { return "The column \"" + id + "\" appears twice." }
+        seen.put(id, true)
+        if kind == "vtag" { virtual_.put(substring(id, 5, len(id)), true) }
+    }
+    if config.get("sort").present() {
+        by := config.get("sort").text("column")
+        if columnKind(by) == "" { return "\"" + by + "\" is not a column to sort by." }
+        if columnKind(by) == "vtag" { virtual_.put(substring(by, 5, len(by)), true) }
+    }
+    f := config.get("filters")
+    for name in ["pluginIds", "accountIds", "regions", "statuses"] { if f.rows(name).length > 200 { return "At most 200 values per filter." } }
+    if f.rows("resourceTypes").length > 200 { return "At most 200 resource types." }
+    if f.rows("tags").length > 10 { return "At most 10 tag conditions." }
+    for tag in f.rows("tags") {
+        problem := tagProblem(tag)
+        if problem != "" { return problem }
+        if tag.text("source") == "virtual_tag" { virtual_.put(tag.text("key"), true) }
+    }
+    if virtual_.size() > 5 { return "At most 5 virtual tags per report." }
+    after := f.get("createdFrom")
+    before := f.get("createdTo")
+    if after.present() && !realDay(after.asText()) { return "Created from is not a date." }
+    if before.present() && !realDay(before.asText()) { return "Created to is not a date." }
+    if after.present() && before.present() && after.asText() > before.asText() { return "Created from is after created to." }
+    range_ := config.get("costRange")
+    if range_.text("kind") != "absolute" { return "" }
+    if !realDay(range_.text("from")) || !realDay(range_.text("to")) { return "The cost range needs valid dates." }
+    return range_.text("from") > range_.text("to") ? "The cost range starts after it ends." : ""
+}
+
+[cfg(test)]
+mod tests {
+    import { commitmentRangeProblem, realDay, resourceReportProblem } from "./config_rules"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func days_must_be_on_the_calendar() {
+        assert(realDay("2028-02-29"), "leap day")
+        assert(!realDay("2026-02-29"), "not a leap year")
+        assert(!realDay("2026-13-01"), "no month 13")
+    }
+
+    [test]
+    func a_report_needs_real_columns_and_a_range_in_order() {
+        assertEq(resourceReportProblem(Json { columns: ["abc"] }), "\"abc\" is not a column.")
+        assertEq(resourceReportProblem(Json { columns: ["core:name", "vtag:team"] }), "")
+        assertEq(commitmentRangeProblem(Json { dateRange: Json { kind: "absolute", from: "2026-02-30", to: "2026-03-01" } }).field, "from")
+    }
+}

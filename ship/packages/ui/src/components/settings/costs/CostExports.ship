@@ -1,0 +1,121 @@
+import { toUpper } from "std/str"
+import { countLabel, dateLabel } from "../../records"
+import { hourLabel } from "../../dates"
+import { primary, secondary } from "../styles"
+import { Alert } from "./controls"
+import { cadenceLabel, layoutLabel, destinationSummary } from "./exportModel"
+
+func statusText(row: Json) string {
+    if row.text("lastStatus") == "pending" { return "Not run yet" }
+    when := dateLabel(row.text("lastRunAt"),"instant")
+    if row.text("lastStatus") != "succeeded" { return "Failed " + when }
+    count := row.num("lastObjectCount")
+    return "Wrote " + count + (count == 1 ? " object · " : " objects · ") + countLabel(row.num("lastRowCount")) + " rows · " + when
+}
+
+func ExportCard(row: Json, page: Json, onAction: (job: Json) => void) {
+    status := row.text("lastStatus")
+    busy := page.text("pending") != ""
+    hint := row.text("credentialHint")
+    return (
+        <div class="flex items-start justify-between gap-4 border border-border rounded-xl p-4">
+            <div class="min-w-0 flex-1 flex flex-col">
+                <div class="flex items-center gap-2">
+                    <span class="font-medium truncate">{row.text("name")}</span>
+                    {row.get("destination").text("kind") != "warehouse" ? <span class="text-xs text-on-surface-muted">{toUpper(row.text("format"))}</span> : null}
+                    {row.text("schema") != "native" ? <span class="text-xs px-1.5 py-0.5 rounded bg-surface-overlay text-on-surface-secondary">{layoutLabel(row.text("schema"))}</span> : null}
+                    {!row.flag("enabled") ? <span class="text-xs px-1.5 py-0.5 rounded bg-surface-overlay text-on-surface-muted">paused</span> : null}
+                </div>
+                <span class="text-xs text-on-surface-tertiary mt-1 truncate">{destinationSummary(row.get("destination"),page.rows("sinks"))}</span>
+                <p class="text-xs text-on-surface-muted mt-0.5 whitespace-normal">
+                    {cadenceLabel(row.text("cadence")) + " · " + hourLabel(row.num("hour")) + " " + row.text("timezone") + " · " + row.num("restatementDays") + "-day restatement window" + (hint == "" ? "" : " · credential " + hint)}
+                </p>
+                <p class={"text-xs mt-1 " + (status == "failed" ? "text-danger" : status == "succeeded" ? "text-success" : "text-on-surface-muted")}>{statusText(row)}</p>
+                {status == "failed" && row.text("lastError") != "" ? <p class="mt-0.5 text-xs text-danger/80 whitespace-normal">{row.text("lastError")}</p> : null}
+                {row.flag("enabled") && row.text("nextRunAt") != "" ? <span class="mt-0.5 text-xs text-on-surface-faint">{"Next run " + dateLabel(row.text("nextRunAt"),"instant")}</span> : null}
+            </div>
+            {page.flag("write") ? (
+                <div class="flex items-center gap-2 shrink-0">
+                    <button class={secondary()} disabled={busy} onClick={() => { onAction(Json { action: "run", row }) }}>
+                        {page.text("savingId") == row.text("id") ? "Running…" : "Run now"}
+                    </button>
+                    <button class={secondary()} disabled={busy} onClick={() => { onAction(Json { action: "edit", row }) }}>Edit</button>
+                    <button class="px-3 py-1.5 text-sm font-medium text-danger hover:text-danger-strong" disabled={busy} onClick={() => {
+                        onAction(Json { action: "delete", row, question: "Delete \"" + row.text("name") + "\"? Objects already written to the destination are left alone." })
+                    }}>Delete</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func CostExports(page: Json, onAction: (job: Json) => void) {
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <div class="flex items-start justify-between gap-4">
+                <div class="flex flex-1 min-w-0 flex-col">
+                    <h1 class="text-xl font-semibold">Cost exports</h1>
+                    <p class="text-sm text-on-surface-muted mt-1 whitespace-normal">Send raw cost rows to a warehouse or object store on a schedule. Each run writes one object per period (or replaces the period’s table rows), so re-exports never duplicate days.</p>
+                </div>
+                {page.flag("write") ? <button class={primary() + " shrink-0"} disabled={page.text("pending") != ""} onClick={() => { onAction(Json { action: "edit" }) }}>New export</button> : null}
+            </div>
+            <div class="px-3 py-2 text-xs text-warning/90 border border-amber-900/40 bg-amber-950/20 rounded-lg">
+                <p class="whitespace-normal">Providers restate spend for days after the fact. Each run re-writes recent periods, and every row carries a collection_watermark column (the newest day all accounts have reported). Hold back later periods if you need final figures.</p>
+            </div>
+            <Alert page={page} onAction={onAction} />
+            {page.flag("loaded") && page.rows("items").length == 0 ? (
+                <p class="text-sm text-on-surface-muted whitespace-normal">No exports yet. Export cost rows to an S3-compatible bucket, an HTTPS endpoint, or a Snowflake or Databricks table.</p>
+            ) : (
+                <div class="flex flex-col gap-3">
+                    {page.rows("items").map((row) => <ExportCard row={row} page={page} onAction={onAction} />)}
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains, assertJsonEq, renderHtml, controlHtml, controlClick } from "std/testing"
+
+    [test]
+    func export_status_and_run_controls_distinguish_failing_paused_and_running_schedules() {
+        var jobs: Json[] = []
+        schedule := Json {
+            id: "daily",
+            name: "Daily file",
+            enabled: false,
+            schema: "native",
+            format: "csv",
+            destination: Json { kind: "s3", bucket: "reports", prefix: "daily" },
+            lastStatus: "failed",
+            lastError: "Bucket not found",
+            credentialHint: "…25",
+        }
+        renderPage := (running: bool) => CostExports(
+            Json {
+                scope: "fixture",
+                loaded: true,
+                write: true,
+                items: [schedule],
+                pending: running ? "run" : "",
+                savingId: running ? "daily" : "",
+            },
+            (job: Json) => { jobs.push(job) },
+        )
+
+        view := renderPage(false)
+        html := renderHtml(view)
+        assertContains(html, "paused")
+        assertContains(html, "Bucket not found")
+        assertContains(html, "s3://reports/daily")
+
+        controlClick(view, "Run now")
+        assertEq(jobs.length, 1)
+        assertEq(jobs[0].text("action"), "run")
+        assertJsonEq(jobs[0].get("row"), schedule)
+
+        runningView := renderPage(true)
+        assertContains(controlHtml(runningView, "Running…"), " disabled")
+    }
+}

@@ -1,0 +1,1479 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, padStart, words, toUpper
+} from "std/str"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { finite, parseNumber } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import {
+    vultrGet,
+    vultrAll,
+    vultrSend,
+    trailingId,
+    intOrDefault,
+    intOrNull,
+    listValue,
+    encodeBase64
+} from "./api"
+import { instanceSizeOptions } from "./catalog"
+import { regionOptions } from "./regions"
+import {
+    mapBlock,
+    mapBucket,
+    mapCluster,
+    mapDatabase,
+    mapDatabaseUser,
+    mapDnsRecord,
+    mapDomain,
+    mapFirewallGroup,
+    mapInstance,
+    mapLoadBalancer,
+    mapLogicalDb,
+    mapNodePool,
+    mapObjectStorage,
+    mapReservedIp,
+    mapSnapshot,
+    mapSshKey,
+    mapStartupScript,
+    mapVpc
+} from "./listers"
+
+export func engineLabel(engine: string) string {
+    if engine == "pg" { return "PostgreSQL" }
+    if engine == "mysql" { return "MySQL" }
+    if engine == "valkey" { return "Valkey" }
+    if engine == "kafka" { return "Apache Kafka" }
+    return engine
+}
+
+export func databaseVersionsFor(engine: string) string[] {
+    if engine == "pg" { return ["18", "17", "16", "15", "14"] }
+    if engine == "mysql" { return ["8"] }
+    if engine == "valkey" { return ["7"] }
+    if engine == "kafka" { return ["3.8", "3.7"] }
+    return []
+}
+
+func osFamilyLabel(family: string) string {
+    if family == "ubuntu" { return "Ubuntu" }
+    if family == "debian" { return "Debian" }
+    if family == "centos" { return "CentOS" }
+    if family == "almalinux" { return "AlmaLinux" }
+    if family == "rockylinux" { return "Rocky Linux" }
+    if family == "fedora" { return "Fedora" }
+    if family == "fedora-coreos" { return "Fedora CoreOS" }
+    if family == "flatcar" { return "Flatcar" }
+    if family == "alpinelinux" { return "Alpine" }
+    if family == "archlinux" { return "Arch Linux" }
+    if family == "opensuse" { return "openSUSE" }
+    if family == "freebsd" { return "FreeBSD" }
+    if family == "openbsd" { return "OpenBSD" }
+    if family == "windows" { return "Windows" }
+    return family != "" ? family : "Other"
+}
+
+export func imageOptions(cfg: Json, http: HttpHostServices) Json[] {
+    hiddenFamilies := ["iso", "snapshot", "backup", "application", "marketplace_app"]
+    osesRes := vultrAll(cfg, http, "/os", "os", Json {})
+    appsRes := vultrAll(cfg, http, "/applications", "applications", Json {})
+    snapsRes := vultrAll(cfg, http, "/snapshots", "snapshots", Json {})
+
+    var out: Json[] = []
+    if osesRes.flag("ok") {
+        for os in osesRes.rows("items") {
+            family := os.text("family")
+            if includes(hiddenFamilies, family) { continue }
+            osId := os.get("id").asText()
+            name := os.text("name") != "" ? os.text("name") : osId
+            out.push(Json {
+                id: "os:" + osId,
+                label: name,
+                family,
+                category: osFamilyLabel(family)
+            })
+        }
+    }
+    if snapsRes.flag("ok") {
+        for s in snapsRes.rows("items") {
+            if s.text("status") != "complete" { continue }
+            sid := s.text("id")
+            desc := s.text("description")
+            out.push(Json {
+                id: "snapshot:" + sid,
+                label: desc != "" ? desc : "Snapshot " + substring(sid, 0, 8),
+                category: "My Snapshots",
+                isOwned: true
+            })
+        }
+    }
+    if appsRes.flag("ok") {
+        for a in appsRes.rows("items") {
+            imgId := a.text("image_id")
+            marketplace := a.text("type") == "marketplace" && imgId != ""
+            aid := a.get("id").asText()
+            label := a.text("deploy_name") != "" ? a.text("deploy_name") : (a.text("name") != "" ? a.text("name") : aid)
+            out.push(Json {
+                id: marketplace ? "image:" + imgId : "app:" + aid,
+                label,
+                category: marketplace ? "Marketplace" : "One-Click Apps"
+            })
+        }
+    }
+    return out
+}
+
+export func bootSource(value: string) Json {
+    v := trim(value)
+    parts := split(v, ":")
+    kind := parts.length > 0 ? parts[0] : ""
+    var restParts: string[] = []
+    var i = 1
+    for i < parts.length {
+        restParts.push(parts[i])
+        i = i + 1
+    }
+    id := join(restParts, ":")
+    if kind == "os" {
+        return Json { ok: true, fields: Json { os_id: parseNumber(id) } }
+    }
+    if kind == "app" {
+        return Json { ok: true, fields: Json { app_id: parseNumber(id) } }
+    }
+    if kind == "image" {
+        return Json { ok: true, fields: Json { image_id: id } }
+    }
+    if kind == "snapshot" {
+        return Json { ok: true, fields: Json { snapshot_id: id } }
+    }
+    if testPattern("^\\d+$", "", v) {
+        return Json { ok: true, fields: Json { os_id: parseNumber(v) } }
+    }
+    return Json { ok: false, error: "Pick an operating system, application or snapshot to deploy." }
+}
+
+func sshKeyMaterial(pub: string) string {
+    toks := words(trim(pub))
+    if toks.length >= 2 { return toks[0] + " " + toks[1] }
+    return toks.length == 1 ? toks[0] : ""
+}
+
+export func ensureSshKey(cfg: Json, http: HttpHostServices, publicKey: string) Json {
+    trimmed := trim(publicKey)
+    material := sshKeyMaterial(trimmed)
+    keysRes := vultrAll(cfg, http, "/ssh-keys", "ssh_keys", Json {})
+    if !keysRes.flag("ok") { return keysRes }
+    for k in keysRes.rows("items") {
+        if sshKeyMaterial(k.text("ssh_key")) == material {
+            return Json { ok: true, id: k.text("id") }
+        }
+    }
+    toks := words(trimmed)
+    comment := toks.length > 2 ? toks[2] : ""
+    keyName := comment != "" ? substring("infrawrench-" + comment, 0, 64) : "infrawrench-" + now()
+    createdRes := vultrSend(cfg, http, "POST", "/ssh-keys", Json {
+        name: keyName,
+        ssh_key: trimmed
+    }, true)
+    if !createdRes.flag("ok") { return createdRes }
+    keyObj := createdRes.get("body").get("ssh_key")
+    keyId := keyObj.kind() == "object" ? keyObj.text("id") : ""
+    if keyId == "" {
+        return Json { ok: false, error: "Vultr did not return the uploaded SSH key." }
+    }
+    return Json { ok: true, id: keyId }
+}
+
+func tagsField() Json {
+    return Json {
+        key: "tags",
+        label: "Tags",
+        kind: "string-list",
+        required: false,
+        addLabel: "Add tag"
+    }
+}
+
+func yesNo(key: string, label: string, def: string, description: string) Json {
+    var f = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: def,
+        options: [
+            Json { id: "true", label: "Yes" },
+            Json { id: "false", label: "No" }
+        ]
+    }
+    if description != "" { f = f.set("description", jsonValue(description)) }
+    return f
+}
+
+func picker(key: string, label: string, resourceTypeId: string, outputKey: string, required: bool, description: string) Json {
+    var f = Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required,
+        associationSources: [Json { pluginId: "vultr", resourceTypeId, outputKey }]
+    }
+    if description != "" { f = f.set("description", jsonValue(description)) }
+    return f
+}
+
+func regionField(regions: Json[], def: string) Json {
+    var defaultVal = regions.length > 0 ? regions[0].text("id") : ""
+    for r in regions {
+        if r.text("id") == def {
+            defaultVal = def
+            break
+        }
+    }
+    return Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions,
+        defaultValue: defaultVal
+    }
+}
+
+func startupScriptOptions(cfg: Json, http: HttpHostServices) Json[] {
+    var out: Json[] = [Json { id: "", label: "None" }]
+    res := vultrAll(cfg, http, "/startup-scripts", "startup_scripts", Json {})
+    if !res.flag("ok") { return out }
+    for s in res.rows("items") {
+        sType := s.text("type") != "" ? s.text("type") : "boot"
+        if sType != "boot" { continue }
+        sid := s.text("id")
+        out.push(Json { id: sid, label: s.text("name") != "" ? s.text("name") : sid })
+    }
+    return out
+}
+
+export func instancePolicyOptions(cfg: Json, http: HttpHostServices) Json[] {
+    var out: Json[] = []
+    res := vultrAll(cfg, http, "/instances", "instances", Json {})
+    if !res.flag("ok") { return out }
+    for i in res.rows("items") {
+        id := i.text("id")
+        label := i.text("label") != "" ? i.text("label") : (i.text("hostname") != "" ? i.text("hostname") : id)
+        region := i.text("region") != "" ? i.text("region") : "Instances"
+        out.push(Json {
+            id,
+            label,
+            description: i.text("main_ip") + " · " + i.text("plan"),
+            category: region
+        })
+    }
+    return out
+}
+
+export func databasePlanOptions(plans: Json[]) Json[] {
+    var out: Json[] = []
+    for p in plans {
+        id := p.text("id")
+        supported := p.get("supported_engines")
+        var engines: string[] = []
+        if supported.kind() == "object" {
+            for ek in supported.keys() {
+                if supported.get(ek).kind() == "boolean" && supported.flag(ek) {
+                    engines.push(ek)
+                }
+            }
+        }
+        nodes := p.get("number_of_nodes").kind() == "number" ? p.num("number_of_nodes") : 1
+        nodeLabel := nodes == 1 ? "node" : "nodes"
+        cat := trim("" + nodes + " " + nodeLabel + " · " + p.text("type"))
+        var opt = Json {
+            id,
+            label: id,
+            vcpus: p.num("vcpu_count"),
+            memoryMb: p.num("ram"),
+            diskGb: p.num("disk"),
+            category: cat
+        }
+        mc := p.get("monthly_cost")
+        if mc.kind() == "number" { opt = opt.set("priceMonthly", mc) }
+        if engines.length > 0 { opt = opt.set("availableFor", jsonValue(engines)) }
+        out.push(opt)
+    }
+    return out
+}
+
+export func maintenanceFields(dow: string, timeVal: string) Json[] {
+    days := ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+    var dayOpts: Json[] = []
+    for d in days {
+        lbl := toUpper(substring(d, 0, 1)) + substring(d, 1, len(d))
+        dayOpts.push(Json { id: d, label: lbl })
+    }
+    var hourOpts: Json[] = []
+    var h = 0
+    for h < 24 {
+        t := padStart("" + h, 2, "0") + ":00"
+        hourOpts.push(Json { id: t, label: t })
+        h = h + 1
+    }
+    return [
+        Json {
+            key: "maintenanceDow",
+            label: "Maintenance Day",
+            kind: "select",
+            required: false,
+            defaultValue: dow != "" ? dow : "sunday",
+            options: dayOpts
+        },
+        Json {
+            key: "maintenanceTime",
+            label: "Maintenance Time (UTC)",
+            kind: "select",
+            required: false,
+            defaultValue: timeVal != "" ? timeVal : "02:00",
+            options: hourOpts
+        }
+    ]
+}
+
+func databaseSelect(cfg: Json, http: HttpHostServices, engines: string[]) Json {
+    res := vultrAll(cfg, http, "/databases", "databases", Json {})
+    var opts: Json[] = []
+    if res.flag("ok") {
+        for d in res.rows("items") {
+            eng := d.text("database_engine")
+            if engines.length > 0 && !includes(engines, eng) { continue }
+            id := d.text("id")
+            opts.push(Json {
+                id,
+                label: d.text("label") != "" ? d.text("label") : id,
+                description: engineLabel(eng) + " · " + d.text("region")
+            })
+        }
+    }
+    return Json {
+        key: "databaseId",
+        label: "Database",
+        kind: "select",
+        required: true,
+        options: opts
+    }
+}
+
+func findOptionDefault(items: Json[], wantedId: string) string {
+    for item in items {
+        if item.text("id") == wantedId { return wantedId }
+    }
+    return items.length > 0 ? items[0].text("id") : ""
+}
+
+func versionFieldForEngine(engine: string) Json {
+    vers := databaseVersionsFor(engine)
+    var opts: Json[] = []
+    for v in vers { opts.push(Json { id: v, label: v }) }
+    return Json {
+        key: "version_" + engine,
+        label: engineLabel(engine) + " Version",
+        kind: "select",
+        required: false,
+        defaultValue: vers.length > 0 ? vers[0] : "",
+        options: opts,
+        showWhen: Json { fieldKey: "engine", fieldValue: engine }
+    }
+}
+
+func protoField(key: string, label: string, def: string) Json {
+    return Json {
+        key,
+        label,
+        kind: "select",
+        required: true,
+        defaultValue: def,
+        options: [
+            Json { id: "http", label: "HTTP" },
+            Json { id: "https", label: "HTTPS" },
+            Json { id: "tcp", label: "TCP" }
+        ]
+    }
+}
+
+export func getCreateConfig(
+    cfg: Json,
+    http: HttpHostServices,
+    getPlans: () => Json,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "instance" {
+        regions := regionOptions(cfg, http, "")
+        plansRes := getPlans()
+        plans := plansRes.flag("ok") ? plansRes.rows("plans") : []
+        images := imageOptions(cfg, http)
+        scripts := startupScriptOptions(cfg, http)
+        sizes := instanceSizeOptions(plans, false)
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json { key: "hostname", label: "Hostname", kind: "text", required: false, description: "Defaults to the label" },
+                    regionField(regions, "ewr"),
+                    Json {
+                        key: "plan",
+                        label: "Plan",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        filterByFieldKey: "region",
+                        defaultValue: findOptionDefault(sizes, "vc2-1c-1gb")
+                    },
+                    Json {
+                        key: "image",
+                        label: "Image",
+                        kind: "image-picker",
+                        required: true,
+                        images,
+                        defaultValue: findOptionDefault(images, "os:2284")
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json { key: "scriptId", label: "Startup Script", kind: "select", required: false, defaultValue: "", options: scripts },
+                    Json { key: "userData", label: "Cloud-init User Data", kind: "code", codeLanguage: "yaml", required: false },
+                    yesNo("backups", "Automatic Backups", "false", "Billed at 20% of the plan price"),
+                    yesNo("enableIpv6", "IPv6", "true", ""),
+                    yesNo("ddosProtection", "DDoS Protection", "false", "Billed per instance; not in every region"),
+                    picker("firewallGroupId", "Firewall Group", "firewall-group", "firewallGroupId", false, ""),
+                    picker("vpcId", "VPC", "vpc", "vpcId", false, "Attach a private network in the same region"),
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "block-storage" {
+        regions := regionOptions(cfg, http, "")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: false },
+                    regionField(regions, "ewr"),
+                    Json {
+                        key: "blockType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "high_perf",
+                        options: [
+                            Json { id: "high_perf", label: "NVMe (high performance)", description: "10 GB to 10 TB" },
+                            Json { id: "storage_opt", label: "HDD (storage optimized)", description: "40 GB to 40 TB" }
+                        ]
+                    },
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 10,
+                        maxGb: 40000,
+                        defaultGb: 50,
+                        stepGb: 10
+                    },
+                    picker("instanceId", "Attach to Instance", "instance", "instanceId", false, "Must be in the same region")
+                ]
+            }
+        }
+    }
+
+    if typeId == "snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    picker("instanceId", "Instance", "instance", "instanceId", true, ""),
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        regions := regionOptions(cfg, http, "kubernetes")
+        plansRes := getPlans()
+        plans := plansRes.flag("ok") ? plansRes.rows("plans") : []
+        versRes := vultrGet(cfg, http, "/kubernetes/versions", Json {})
+        var versionOpts: Json[] = []
+        if versRes.flag("ok") {
+            for v in versRes.get("body").rows("versions") {
+                vs := v.asText()
+                if vs != "" { versionOpts.push(Json { id: vs, label: vs }) }
+            }
+        }
+        sizes := instanceSizeOptions(plans, false)
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    regionField(regions, "ewr"),
+                    Json {
+                        key: "version",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        options: versionOpts,
+                        defaultValue: versionOpts.length > 0 ? versionOpts[0].text("id") : ""
+                    },
+                    yesNo("haControlPlanes", "HA Control Plane", "false", "Billed per cluster"),
+                    yesNo("enableFirewall", "Managed Firewall", "true", "Creates a firewall group for the nodes"),
+                    picker("vpcId", "VPC", "vpc", "vpcId", false, "Leave empty and Vultr creates a VPC for the cluster"),
+                    Json { key: "poolLabel", label: "Node Pool Label", kind: "text", required: true, defaultValue: "pool-1" },
+                    Json {
+                        key: "plan",
+                        label: "Node Plan",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        filterByFieldKey: "region",
+                        defaultValue: findOptionDefault(sizes, "vc2-2c-4gb")
+                    },
+                    Json { key: "nodeQuantity", label: "Nodes", kind: "number", required: true, minValue: 1, maxValue: 100, defaultValue: "3" },
+                    yesNo("autoScaler", "Autoscaler", "false", ""),
+                    Json {
+                        key: "minNodes",
+                        label: "Autoscaler Minimum",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: "1",
+                        showWhen: Json { fieldKey: "autoScaler", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "maxNodes",
+                        label: "Autoscaler Maximum",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: "5",
+                        showWhen: Json { fieldKey: "autoScaler", fieldValue: "true" }
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "node-pool" {
+        plansRes := getPlans()
+        plans := plansRes.flag("ok") ? plansRes.rows("plans") : []
+        sizes := instanceSizeOptions(plans, false)
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            fields.push(picker("clusterId", "Cluster", "kubernetes-cluster", "clusterId", true, ""))
+        }
+        fields.push(Json { key: "label", label: "Label", kind: "text", required: true })
+        fields.push(Json {
+            key: "plan",
+            label: "Node Plan",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            defaultValue: findOptionDefault(sizes, "vc2-2c-4gb")
+        })
+        fields.push(Json { key: "nodeQuantity", label: "Nodes", kind: "number", required: true, minValue: 1, maxValue: 100, defaultValue: "2" })
+        fields.push(yesNo("autoScaler", "Autoscaler", "false", ""))
+        fields.push(Json {
+            key: "minNodes",
+            label: "Autoscaler Minimum",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            defaultValue: "1",
+            showWhen: Json { fieldKey: "autoScaler", fieldValue: "true" }
+        })
+        fields.push(Json {
+            key: "maxNodes",
+            label: "Autoscaler Maximum",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            defaultValue: "5",
+            showWhen: Json { fieldKey: "autoScaler", fieldValue: "true" }
+        })
+        fields.push(Json { key: "tag", label: "Tag", kind: "text", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "database" {
+        regions := regionOptions(cfg, http, "")
+        dbPlansRes := vultrAll(cfg, http, "/databases/plans", "plans", Json {})
+        sizes := databasePlanOptions(dbPlansRes.flag("ok") ? dbPlansRes.rows("items") : [])
+        var fields: Json[] = [
+            Json { key: "label", label: "Label", kind: "text", required: true },
+            Json {
+                key: "engine",
+                label: "Engine",
+                kind: "select",
+                required: true,
+                defaultValue: "pg",
+                options: [
+                    Json { id: "pg", label: "PostgreSQL" },
+                    Json { id: "mysql", label: "MySQL" },
+                    Json { id: "valkey", label: "Valkey" },
+                    Json { id: "kafka", label: "Apache Kafka" }
+                ]
+            },
+            versionFieldForEngine("pg"),
+            versionFieldForEngine("mysql"),
+            versionFieldForEngine("valkey"),
+            versionFieldForEngine("kafka"),
+            regionField(regions, "ewr"),
+            Json {
+                key: "plan",
+                label: "Plan",
+                kind: "size-picker",
+                required: true,
+                sizes,
+                filterByFieldKey: "engine",
+                defaultValue: sizes.length > 0 ? sizes[0].text("id") : ""
+            },
+            Json {
+                key: "trustedIps",
+                label: "Trusted IPs",
+                kind: "string-list",
+                required: false,
+                addLabel: "Add IP or CIDR",
+                description: "Leave empty to accept connections from anywhere"
+            },
+            picker("vpcId", "VPC", "vpc", "vpcId", false, "")
+        ]
+        for mf in maintenanceFields("", "") { fields.push(mf) }
+        fields.push(Json { key: "tag", label: "Tag", kind: "text", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "database-user" {
+        var fields: Json[] = []
+        if parentResourceId == "" { fields.push(databaseSelect(cfg, http, [])) }
+        fields.push(Json { key: "username", label: "Username", kind: "text", required: true })
+        fields.push(Json {
+            key: "password",
+            label: "Password",
+            kind: "password",
+            required: false,
+            description: "Leave empty and Vultr generates one"
+        })
+        fields.push(Json {
+            key: "encryption",
+            label: "Password Encryption (MySQL)",
+            kind: "select",
+            required: false,
+            defaultValue: "",
+            options: [
+                Json { id: "", label: "Engine default" },
+                Json { id: "caching_sha2_password", label: "caching_sha2_password" },
+                Json { id: "mysql_native_password", label: "mysql_native_password (legacy clients)" }
+            ]
+        })
+        fields.push(Json {
+            key: "permission",
+            label: "Kafka Permission",
+            kind: "select",
+            required: false,
+            defaultValue: "",
+            options: [
+                Json { id: "", label: "Not a Kafka cluster" },
+                Json { id: "admin", label: "Admin" },
+                Json { id: "read", label: "Read" },
+                Json { id: "write", label: "Write" },
+                Json { id: "readwrite", label: "Read and write" }
+            ]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "database-db" {
+        var fields: Json[] = []
+        if parentResourceId == "" { fields.push(databaseSelect(cfg, http, ["mysql", "pg"])) }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "load-balancer" {
+        regions := regionOptions(cfg, http, "load_balancers")
+        instances := instancePolicyOptions(cfg, http)
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: false },
+                    regionField(regions, "ewr"),
+                    Json {
+                        key: "nodes",
+                        label: "Load Balancer Nodes",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "1",
+                        options: [
+                            Json { id: "1", label: "1" },
+                            Json { id: "3", label: "3" },
+                            Json { id: "5", label: "5" },
+                            Json { id: "7", label: "7" },
+                            Json { id: "9", label: "9" }
+                        ],
+                        description: "Each node is billed; more nodes handle more connections"
+                    },
+                    Json {
+                        key: "balancingAlgorithm",
+                        label: "Algorithm",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "roundrobin",
+                        options: [
+                            Json { id: "roundrobin", label: "Round robin" },
+                            Json { id: "leastconn", label: "Least connections" }
+                        ]
+                    },
+                    protoField("frontendProtocol", "Frontend Protocol", "http"),
+                    Json { key: "frontendPort", label: "Frontend Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 },
+                    protoField("backendProtocol", "Backend Protocol", "http"),
+                    Json { key: "backendPort", label: "Backend Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 },
+                    Json { key: "instances", label: "Backend Instances", kind: "policy-picker", required: false, policies: instances },
+                    Json {
+                        key: "healthProtocol",
+                        label: "Health Check Protocol",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "http",
+                        options: [
+                            Json { id: "http", label: "HTTP" },
+                            Json { id: "https", label: "HTTPS" },
+                            Json { id: "tcp", label: "TCP" }
+                        ]
+                    },
+                    Json { key: "healthPort", label: "Health Check Port", kind: "number", required: false, defaultValue: "80" },
+                    Json {
+                        key: "healthPath",
+                        label: "Health Check Path",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "/",
+                        showWhen: Json { fieldKey: "healthProtocol", fieldValues: ["http", "https"] }
+                    },
+                    yesNo("sslRedirect", "Redirect HTTP to HTTPS", "false", ""),
+                    yesNo("proxyProtocol", "Proxy Protocol", "false", ""),
+                    picker("vpcId", "VPC", "vpc", "vpcId", false, "Reach the backends over this private network")
+                ]
+            }
+        }
+    }
+
+    if typeId == "firewall-group" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "description", label: "Description", kind: "text", required: true },
+                    yesNo("allowSsh", "Allow SSH (TCP 22) from anywhere", "true", ""),
+                    yesNo("allowWeb", "Allow HTTP and HTTPS (TCP 80, 443) from anywhere", "false", ""),
+                    yesNo("allowPing", "Allow ping (ICMP)", "true", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "vpc" {
+        regions := regionOptions(cfg, http, "")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "description", label: "Description", kind: "text", required: true },
+                    regionField(regions, "ewr"),
+                    Json {
+                        key: "subnet",
+                        label: "IPv4 Range",
+                        kind: "text",
+                        required: false,
+                        placeholder: "10.10.0.0/20",
+                        description: "Private range in CIDR form; leave empty for Vultr to choose one"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        regions := regionOptions(cfg, http, "")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    regionField(regions, "ewr"),
+                    Json {
+                        key: "ipType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "v4",
+                        options: [
+                            Json { id: "v4", label: "IPv4 address" },
+                            Json { id: "v6", label: "IPv6 subnet" }
+                        ]
+                    },
+                    Json { key: "label", label: "Label", kind: "text", required: false },
+                    picker("instanceId", "Attach to Instance", "instance", "instanceId", false, "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "domain" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "domain", label: "Domain", kind: "text", required: true, placeholder: "example.com" },
+                    Json {
+                        key: "ip",
+                        label: "Default IP",
+                        kind: "text",
+                        required: false,
+                        description: "Optional: Vultr creates default A records pointing at this address"
+                    },
+                    yesNo("dnsSec", "DNSSEC", "false", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            domsRes := vultrAll(cfg, http, "/domains", "domains", Json {})
+            var domOpts: Json[] = []
+            if domsRes.flag("ok") {
+                for d in domsRes.rows("items") {
+                    dom := d.text("domain")
+                    domOpts.push(Json { id: dom, label: dom })
+                }
+            }
+            fields.push(Json { key: "domain", label: "Domain", kind: "select", required: true, options: domOpts })
+        }
+        var recTypeOpts: Json[] = []
+        for t in ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA", "SSHFP"] {
+            recTypeOpts.push(Json { id: t, label: t })
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "A",
+            options: recTypeOpts
+        })
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: false,
+            description: "Relative to the domain; leave empty for the apex"
+        })
+        for cf in dnsContentField(Json { key: "data", label: "Data" }) {
+            fields.push(cf)
+        }
+        fields.push(Json { key: "ttl", label: "TTL (seconds)", kind: "number", required: false, defaultValue: "300", minValue: 0 })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            defaultValue: "10",
+            minValue: 0,
+            maxValue: 65535,
+            showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "object-storage" {
+        tiersRes := vultrGet(cfg, http, "/object-storage/tiers", Json {})
+        var opts: Json[] = []
+        if tiersRes.flag("ok") {
+            for t in tiersRes.get("body").rows("tiers") {
+                tid := t.get("id").asText()
+                tName := t.text("sales_name") != "" ? t.text("sales_name") : (t.text("slug") != "" ? t.text("slug") : tid)
+                priceVal := t.get("price")
+                diskVal := t.get("disk_gb_price")
+                for loc in t.rows("locations") {
+                    lid := loc.get("id").asText()
+                    locLabel := loc.text("region") != "" ? loc.text("region") : (loc.text("hostname") != "" ? loc.text("hostname") : lid)
+                    var descParts: string[] = []
+                    if priceVal.present() && priceVal.kind() != "null" {
+                        descParts.push("$" + priceVal.asText() + "/mo base")
+                    }
+                    if diskVal.present() && diskVal.kind() != "null" {
+                        descParts.push("$" + diskVal.asText() + "/GB stored")
+                    }
+                    if loc.text("hostname") != "" {
+                        descParts.push(loc.text("hostname"))
+                    }
+                    opts.push(Json {
+                        id: lid + ":" + tid,
+                        label: tName + " · " + locLabel,
+                        description: join(descParts, " · ")
+                    })
+                }
+            }
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json {
+                        key: "clusterTier",
+                        label: "Location and Tier",
+                        kind: "select",
+                        required: true,
+                        options: opts,
+                        defaultValue: opts.length > 0 ? opts[0].text("id") : ""
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "bucket" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            subsRes := vultrAll(cfg, http, "/object-storage", "object_storages", Json {})
+            var subOpts: Json[] = []
+            if subsRes.flag("ok") {
+                for s in subsRes.rows("items") {
+                    sid := s.text("id")
+                    subOpts.push(Json {
+                        id: sid,
+                        label: s.text("label") != "" ? s.text("label") : sid,
+                        description: s.text("s3_hostname")
+                    })
+                }
+            }
+            fields.push(Json { key: "subscriptionId", label: "Object Storage", kind: "select", required: true, options: subOpts })
+        }
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            description: "3 to 63 lowercase letters, digits and dashes"
+        })
+        fields.push(yesNo("versioning", "Versioning", "false", ""))
+        fields.push(yesNo("objectLock", "Object Lock", "false", "Can only be turned on when the bucket is created"))
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "ssh-key" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "publicKey",
+                        label: "Public Key",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        placeholder: "ssh-ed25519 AAAA… user@host"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "startup-script" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "boot",
+                        options: [
+                            Json { id: "boot", label: "Boot: runs on first boot" },
+                            Json { id: "pxe", label: "PXE: iPXE chain script" }
+                        ]
+                    },
+                    Json {
+                        key: "script",
+                        label: "Script",
+                        kind: "code",
+                        codeLanguage: "shell",
+                        required: true,
+                        defaultValue: "#!/bin/bash\n"
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Vultr plugin: no create form for \"" + typeId + "\"" }
+}
+
+func pushBothFamilies(rules: Json[], protocol: string, port: string, notes: string) void {
+    var v4 = Json { ip_type: "v4", protocol, subnet: "0.0.0.0", subnet_size: 0, notes }
+    var v6 = Json { ip_type: "v6", protocol, subnet: "::", subnet_size: 0, notes }
+    if port != "" {
+        v4 = v4.set("port", jsonValue(port))
+        v6 = v6.set("port", jsonValue(port))
+    }
+    rules.push(v4)
+    rules.push(v6)
+}
+
+export func firewallPresetRules(fields: Json) Json[] {
+    var rules: Json[] = []
+    if fields.text("allowSsh") != "false" {
+        pushBothFamilies(rules, "tcp", "22", "SSH")
+    }
+    if fields.text("allowWeb") == "true" {
+        pushBothFamilies(rules, "tcp", "80", "HTTP")
+        pushBothFamilies(rules, "tcp", "443", "HTTPS")
+    }
+    if fields.text("allowPing") != "false" {
+        rules.push(Json { ip_type: "v4", protocol: "icmp", subnet: "0.0.0.0", subnet_size: 0, notes: "Ping" })
+    }
+    return rules
+}
+
+export func splitCidr(cidr: string) Json {
+    matches := findMatches("^\\s*([0-9a-fA-F:.]+)/(\\d{1,3})\\s*$", "", cidr).list()
+    if matches.length == 0 { return Json { ok: false } }
+    parts := matches[0].list()
+    if parts.length < 3 { return Json { ok: false } }
+    size := parseNumber(parts[2].asText())
+    if !finite(size) { return Json { ok: false } }
+    return Json { ok: true, subnet: parts[1].asText(), size }
+}
+
+export func databaseVersion(fields: Json) string {
+    engine := fields.text("engine") != "" ? fields.text("engine") : "pg"
+    vEng := fields.text("version_" + engine)
+    if vEng != "" { return vEng }
+    vPlain := fields.text("version")
+    if vPlain != "" { return vPlain }
+    defaults := databaseVersionsFor(engine)
+    return defaults.length > 0 ? defaults[0] : ""
+}
+
+export func recordBody(fields: Json) Json {
+    recType := fields.text("type") != "" ? fields.text("type") : "A"
+    name := trim(fields.text("name"))
+    var body = Json {
+        "type": recType,
+        name: name == "@" ? "" : name,
+        data: fields.text("data")
+    }
+    ttl := intOrNull(fields.text("ttl"))
+    if ttl.kind() == "number" {
+        body = body.set("ttl", ttl)
+    }
+    if recType == "MX" || recType == "SRV" {
+        body = body.set("priority", jsonValue(intOrDefault(fields.text("priority"), 10)))
+    }
+    return body
+}
+
+export func createResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    parentId := parentResourceId != "" ? trailingId(parentResourceId) : ""
+
+    if typeId == "instance" {
+        var sshKeyIds: string[] = []
+        if fields.text("sshPublicKey") != "" {
+            keyRes := ensureSshKey(cfg, http, fields.text("sshPublicKey"))
+            if !keyRes.flag("ok") { return keyRes }
+            sshKeyIds.push(keyRes.text("id"))
+        }
+        bootRes := bootSource(fields.text("image"))
+        if !bootRes.flag("ok") { return bootRes }
+        label := fields.text("label")
+        hostname := fields.text("hostname") != "" ? fields.text("hostname") : label
+        var body = Json {
+            region: fields.text("region"),
+            plan: fields.text("plan"),
+            label,
+            hostname,
+            backups: fields.text("backups") == "true" ? "enabled" : "disabled",
+            enable_ipv6: fields.text("enableIpv6") != "false",
+            ddos_protection: fields.text("ddosProtection") == "true",
+            tags: listValue(fields.text("tags"))
+        }
+        body = body.merge(bootRes.get("fields"))
+        if sshKeyIds.length > 0 { body = body.set("sshkey_id", jsonValue(sshKeyIds)) }
+        if fields.text("scriptId") != "" { body = body.set("script_id", jsonValue(fields.text("scriptId"))) }
+        userData := trim(fields.text("userData"))
+        if userData != "" { body = body.set("user_data", jsonValue(encodeBase64(userData))) }
+        if fields.text("firewallGroupId") != "" { body = body.set("firewall_group_id", jsonValue(fields.text("firewallGroupId"))) }
+        if fields.text("vpcId") != "" { body = body.set("attach_vpc", jsonValue([fields.text("vpcId")])) }
+
+        res := vultrSend(cfg, http, "POST", "/instances", body, true)
+        if !res.flag("ok") { return res }
+        inst := res.get("body").get("instance")
+        if inst.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no instance." }
+        }
+        return Json { ok: true, item: mapInstance(inst, accountId) }
+    }
+
+    if typeId == "block-storage" {
+        var body = Json {
+            region: fields.text("region"),
+            size_gb: intOrDefault(fields.text("sizeGb"), 50),
+            block_type: fields.text("blockType") != "" ? fields.text("blockType") : "high_perf"
+        }
+        if fields.text("label") != "" { body = body.set("label", jsonValue(fields.text("label"))) }
+        res := vultrSend(cfg, http, "POST", "/blocks", body, true)
+        if !res.flag("ok") { return res }
+        var blk = res.get("body").get("block")
+        if blk.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no volume." }
+        }
+        instId := fields.text("instanceId")
+        if instId != "" {
+            attRes := vultrSend(cfg, http, "POST", "/blocks/" + blk.text("id") + "/attach", Json {
+                instance_id: instId,
+                live: true
+            }, true)
+            if !attRes.flag("ok") { return attRes }
+            blk = blk.set("attached_to_instance", jsonValue(instId))
+        }
+        return Json { ok: true, item: mapBlock(blk, accountId) }
+    }
+
+    if typeId == "snapshot" {
+        instId := fields.text("instanceId")
+        if instId == "" { return Json { ok: false, error: "Pick the instance to snapshot." } }
+        var body = Json { instance_id: instId }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        res := vultrSend(cfg, http, "POST", "/snapshots", body, true)
+        if !res.flag("ok") { return res }
+        snap := res.get("body").get("snapshot")
+        if snap.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no snapshot." }
+        }
+        return Json { ok: true, item: mapSnapshot(snap, accountId) }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        autoscale := fields.text("autoScaler") == "true"
+        var pool = Json {
+            node_quantity: intOrDefault(fields.text("nodeQuantity"), 3),
+            label: fields.text("poolLabel") != "" ? fields.text("poolLabel") : "pool-1",
+            plan: fields.text("plan"),
+            auto_scaler: autoscale
+        }
+        if autoscale {
+            pool = pool.set("min_nodes", jsonValue(intOrDefault(fields.text("minNodes"), 1)))
+            pool = pool.set("max_nodes", jsonValue(intOrDefault(fields.text("maxNodes"), 5)))
+        }
+        var body = Json {
+            label: fields.text("label"),
+            region: fields.text("region"),
+            version: fields.text("version"),
+            ha_controlplanes: fields.text("haControlPlanes") == "true",
+            enable_firewall: fields.text("enableFirewall") != "false",
+            node_pools: [pool]
+        }
+        if fields.text("vpcId") != "" { body = body.set("vpc_id", jsonValue(fields.text("vpcId"))) }
+        res := vultrSend(cfg, http, "POST", "/kubernetes/clusters", body, true)
+        if !res.flag("ok") { return res }
+        cluster := res.get("body").get("vke_cluster")
+        if cluster.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no cluster." }
+        }
+        return Json { ok: true, item: mapCluster(cluster, accountId) }
+    }
+
+    if typeId == "node-pool" {
+        clusterId := fields.text("clusterId") != "" ? fields.text("clusterId") : parentId
+        if clusterId == "" { return Json { ok: false, error: "Pick the cluster to add the node pool to." } }
+        autoscale := fields.text("autoScaler") == "true"
+        var body = Json {
+            node_quantity: intOrDefault(fields.text("nodeQuantity"), 2),
+            label: fields.text("label"),
+            plan: fields.text("plan"),
+            auto_scaler: autoscale
+        }
+        if fields.text("tag") != "" { body = body.set("tag", jsonValue(fields.text("tag"))) }
+        if autoscale {
+            body = body.set("min_nodes", jsonValue(intOrDefault(fields.text("minNodes"), 1)))
+            body = body.set("max_nodes", jsonValue(intOrDefault(fields.text("maxNodes"), 5)))
+        }
+        res := vultrSend(cfg, http, "POST", "/kubernetes/clusters/" + clusterId + "/node-pools", body, true)
+        if !res.flag("ok") { return res }
+        pool := res.get("body").get("node_pool")
+        if pool.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no node pool." }
+        }
+        clusterRes := vultrGet(cfg, http, "/kubernetes/clusters/" + clusterId, Json {})
+        clusterObj := clusterRes.flag("ok") && clusterRes.get("body").get("vke_cluster").kind() == "object" ?
+            clusterRes.get("body").get("vke_cluster") : Json { id: clusterId }
+        return Json { ok: true, item: mapNodePool(pool, clusterObj, accountId) }
+    }
+
+    if typeId == "database" {
+        engine := fields.text("engine") != "" ? fields.text("engine") : "pg"
+        trusted := listValue(fields.text("trustedIps"))
+        var body = Json {
+            database_engine: engine,
+            database_engine_version: databaseVersion(fields),
+            region: fields.text("region"),
+            plan: fields.text("plan"),
+            label: fields.text("label")
+        }
+        if fields.text("tag") != "" { body = body.set("tag", jsonValue(fields.text("tag"))) }
+        if fields.text("vpcId") != "" { body = body.set("vpc_id", jsonValue(fields.text("vpcId"))) }
+        if trusted.length > 0 { body = body.set("trusted_ips", jsonValue(trusted)) }
+        if fields.text("maintenanceDow") != "" { body = body.set("maintenance_dow", jsonValue(fields.text("maintenanceDow"))) }
+        if fields.text("maintenanceTime") != "" { body = body.set("maintenance_time", jsonValue(fields.text("maintenanceTime"))) }
+        res := vultrSend(cfg, http, "POST", "/databases", body, true)
+        if !res.flag("ok") { return res }
+        db := res.get("body").get("database")
+        if db.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no database." }
+        }
+        return Json { ok: true, item: mapDatabase(db, accountId) }
+    }
+
+    if typeId == "database-user" {
+        databaseId := fields.text("databaseId") != "" ? fields.text("databaseId") : parentId
+        if databaseId == "" { return Json { ok: false, error: "Pick the database to add the user to." } }
+        var body = Json { username: fields.text("username") }
+        if fields.text("password") != "" { body = body.set("password", jsonValue(fields.text("password"))) }
+        if fields.text("encryption") != "" { body = body.set("encryption", jsonValue(fields.text("encryption"))) }
+        if fields.text("permission") != "" { body = body.set("permission", jsonValue(fields.text("permission"))) }
+        res := vultrSend(cfg, http, "POST", "/databases/" + databaseId + "/users", body, true)
+        if !res.flag("ok") { return res }
+        userObj := res.get("body").get("user")
+        user := userObj.kind() == "object" ? userObj : Json { username: fields.text("username") }
+        var out = mapDatabaseUser(user, databaseId, accountId)
+        if user.text("password") != "" {
+            out = out.set("secretStates", jsonValue([
+                Json {
+                    fieldKey: "password",
+                    resolution: Json { kind: "plaintext", value: user.text("password") }
+                }
+            ]))
+        }
+        return Json { ok: true, item: out }
+    }
+
+    if typeId == "database-db" {
+        databaseId := fields.text("databaseId") != "" ? fields.text("databaseId") : parentId
+        if databaseId == "" { return Json { ok: false, error: "Pick the database cluster." } }
+        res := vultrSend(cfg, http, "POST", "/databases/" + databaseId + "/dbs", Json { name: fields.text("name") }, true)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapLogicalDb(fields.text("name"), databaseId, accountId) }
+    }
+
+    if typeId == "load-balancer" {
+        healthProto := fields.text("healthProtocol") != "" ? fields.text("healthProtocol") : "http"
+        var health = Json {
+            protocol: healthProto,
+            port: intOrDefault(fields.text("healthPort"), 80),
+            check_interval: 15,
+            response_timeout: 5,
+            unhealthy_threshold: 5,
+            healthy_threshold: 5
+        }
+        if healthProto != "tcp" {
+            health = health.set("path", jsonValue(fields.text("healthPath") != "" ? fields.text("healthPath") : "/"))
+        }
+        var body = Json {
+            region: fields.text("region"),
+            nodes: intOrDefault(fields.text("nodes"), 1),
+            balancing_algorithm: fields.text("balancingAlgorithm") != "" ? fields.text("balancingAlgorithm") : "roundrobin",
+            ssl_redirect: fields.text("sslRedirect") == "true",
+            proxy_protocol: fields.text("proxyProtocol") == "true",
+            forwarding_rules: [
+                Json {
+                    frontend_protocol: fields.text("frontendProtocol") != "" ? fields.text("frontendProtocol") : "http",
+                    frontend_port: intOrDefault(fields.text("frontendPort"), 80),
+                    backend_protocol: fields.text("backendProtocol") != "" ? fields.text("backendProtocol") : "http",
+                    backend_port: intOrDefault(fields.text("backendPort"), 80)
+                }
+            ],
+            health_check: health,
+            instances: listValue(fields.text("instances"))
+        }
+        if fields.text("label") != "" { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.text("vpcId") != "" { body = body.set("vpc", jsonValue(fields.text("vpcId"))) }
+        res := vultrSend(cfg, http, "POST", "/load-balancers", body, true)
+        if !res.flag("ok") { return res }
+        lb := res.get("body").get("load_balancer")
+        if lb.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no load balancer." }
+        }
+        return Json { ok: true, item: mapLoadBalancer(lb, accountId) }
+    }
+
+    if typeId == "firewall-group" {
+        res := vultrSend(cfg, http, "POST", "/firewalls", Json { description: fields.text("description") }, true)
+        if !res.flag("ok") { return res }
+        fg := res.get("body").get("firewall_group")
+        if fg.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no firewall group." }
+        }
+        rules := firewallPresetRules(fields)
+        for rule in rules {
+            rRes := vultrSend(cfg, http, "POST", "/firewalls/" + fg.text("id") + "/rules", rule, true)
+            if !rRes.flag("ok") { return rRes }
+        }
+        return Json { ok: true, item: mapFirewallGroup(fg.set("rule_count", jsonValue(rules.length)), accountId, jsonValue([])) }
+    }
+
+    if typeId == "vpc" {
+        var body = Json {
+            region: fields.text("region"),
+            description: fields.text("description")
+        }
+        if fields.text("subnet") != "" {
+            cidr := splitCidr(fields.text("subnet"))
+            if !cidr.flag("ok") {
+                return Json { ok: false, error: "Enter the IPv4 range in CIDR form, e.g. 10.10.0.0/20." }
+            }
+            body = body.set("v4_subnet", jsonValue(cidr.text("subnet")))
+            body = body.set("v4_subnet_mask", jsonValue(cidr.num("size")))
+        }
+        res := vultrSend(cfg, http, "POST", "/vpcs", body, true)
+        if !res.flag("ok") { return res }
+        vpc := res.get("body").get("vpc")
+        if vpc.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no VPC." }
+        }
+        return Json { ok: true, item: mapVpc(vpc, accountId, jsonValue(0)) }
+    }
+
+    if typeId == "reserved-ip" {
+        var body = Json {
+            region: fields.text("region"),
+            ip_type: fields.text("ipType") != "" ? fields.text("ipType") : "v4"
+        }
+        if fields.text("label") != "" { body = body.set("label", jsonValue(fields.text("label"))) }
+        res := vultrSend(cfg, http, "POST", "/reserved-ips", body, true)
+        if !res.flag("ok") { return res }
+        var rip = res.get("body").get("reserved_ip")
+        if rip.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no reserved IP." }
+        }
+        instId := fields.text("instanceId")
+        if instId != "" {
+            attRes := vultrSend(cfg, http, "POST", "/reserved-ips/" + rip.text("id") + "/attach", Json {
+                instance_id: instId
+            }, true)
+            if !attRes.flag("ok") { return attRes }
+            rip = rip.set("instance_id", jsonValue(instId))
+        }
+        return Json { ok: true, item: mapReservedIp(rip, accountId) }
+    }
+
+    if typeId == "domain" {
+        var body = Json {
+            domain: fields.text("domain"),
+            dns_sec: fields.text("dnsSec") == "true" ? "enabled" : "disabled"
+        }
+        if fields.text("ip") != "" { body = body.set("ip", jsonValue(fields.text("ip"))) }
+        res := vultrSend(cfg, http, "POST", "/domains", body, true)
+        if !res.flag("ok") { return res }
+        domObj := res.get("body").get("domain")
+        dom := domObj.kind() == "object" ? domObj : Json { domain: fields.text("domain") }
+        return Json { ok: true, item: mapDomain(dom, accountId, jsonValue(null)) }
+    }
+
+    if typeId == "dns-record" {
+        domain := fields.text("domain") != "" ? fields.text("domain") : parentId
+        if domain == "" { return Json { ok: false, error: "Pick the domain to add the record to." } }
+        res := vultrSend(cfg, http, "POST", "/domains/" + encodeUrlComponent(domain) + "/records", recordBody(fields), true)
+        if !res.flag("ok") { return res }
+        rec := res.get("body").get("record")
+        if rec.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no record." }
+        }
+        return Json { ok: true, item: mapDnsRecord(rec, domain, accountId) }
+    }
+
+    if typeId == "object-storage" {
+        ctParts := split(fields.text("clusterTier"), ":")
+        if ctParts.length < 2 || ctParts[0] == "" || ctParts[1] == "" {
+            return Json { ok: false, error: "Pick a location and tier." }
+        }
+        res := vultrSend(cfg, http, "POST", "/object-storage", Json {
+            cluster_id: parseNumber(ctParts[0]),
+            tier_id: parseNumber(ctParts[1]),
+            label: fields.text("label")
+        }, true)
+        if !res.flag("ok") { return res }
+        sub := res.get("body").get("object_storage")
+        if sub.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no subscription." }
+        }
+        return Json { ok: true, item: mapObjectStorage(sub, accountId) }
+    }
+
+    if typeId == "bucket" {
+        subId := fields.text("subscriptionId") != "" ? fields.text("subscriptionId") : parentId
+        if subId == "" { return Json { ok: false, error: "Pick the Object Storage subscription." } }
+        var body = Json { name: fields.text("name") }
+        if fields.text("versioning") == "true" { body = body.set("enable_bucket_versioning", jsonValue(true)) }
+        if fields.text("objectLock") == "true" { body = body.set("enable_object_lock", jsonValue(true)) }
+        res := vultrSend(cfg, http, "POST", "/object-storage/" + subId + "/bucket", body, true)
+        if !res.flag("ok") { return res }
+        subRes := vultrGet(cfg, http, "/object-storage/" + subId, Json {})
+        subObj := subRes.flag("ok") && subRes.get("body").get("object_storage").kind() == "object" ?
+            subRes.get("body").get("object_storage") : Json { id: subId }
+        return Json { ok: true, item: mapBucket(fields.text("name"), subObj, accountId, "") }
+    }
+
+    if typeId == "ssh-key" {
+        res := vultrSend(cfg, http, "POST", "/ssh-keys", Json {
+            name: fields.text("name"),
+            ssh_key: trim(fields.text("publicKey"))
+        }, true)
+        if !res.flag("ok") { return res }
+        key := res.get("body").get("ssh_key")
+        if key.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no SSH key." }
+        }
+        return Json { ok: true, item: mapSshKey(key, accountId) }
+    }
+
+    if typeId == "startup-script" {
+        res := vultrSend(cfg, http, "POST", "/startup-scripts", Json {
+            name: fields.text("name"),
+            "type": fields.text("type") != "" ? fields.text("type") : "boot",
+            script: encodeBase64(fields.text("script"))
+        }, true)
+        if !res.flag("ok") { return res }
+        script := res.get("body").get("startup_script")
+        if script.kind() != "object" {
+            return Json { ok: false, error: "Vultr accepted the request but returned no script." }
+        }
+        return Json { ok: true, item: mapStartupScript(script, accountId) }
+    }
+
+    return Json { ok: false, error: "Vultr plugin: cannot create \"" + typeId + "\"" }
+}

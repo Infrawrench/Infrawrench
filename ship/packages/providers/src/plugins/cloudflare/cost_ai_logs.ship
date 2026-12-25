@@ -1,0 +1,301 @@
+import { jsonValue, readJson } from "std/json"
+import { len, padStart, substring, trim } from "std/str"
+import { finite, floor } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { dict, Dict } from "std/collections"
+import { testPattern } from "std/regex"
+import { aiTallyResult, countAiRequest, newAiTally, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cfGet, cfListPaged, getAccountId, formatCfErrorObj, listPageCheck
+} from "./api"
+
+// ── Cost Data (Billable Usage API) ──────────────────────────────────────────
+
+func pad2(n: number) string {
+    return padStart("" + floor(n), 2, "0")
+}
+
+func isLeapYear(y: number) bool {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+func daysInMonth(year: number, month: number) number {
+    if month == 2 { return isLeapYear(year) ? 29 : 28 }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+func parseIntStr(s: string) number {
+    p := readJson(trim(s))
+    return p.kind() == "number" ? floor(p.asNum()) : 0
+}
+
+func latestAnchorOnOrBefore(isoDate: string, anchorDay: number) string {
+    var year = parseIntStr(substring(isoDate, 0, 4))
+    var month = parseIntStr(substring(isoDate, 5, 7))
+    var dim = daysInMonth(year, month)
+    var day = anchorDay < dim ? anchorDay : dim
+    var anchor = "" + year + "-" + pad2(month) + "-" + pad2(day)
+    if anchor > isoDate {
+        month = month - 1
+        if month == 0 {
+            month = 12
+            year = year - 1
+        }
+        dim = daysInMonth(year, month)
+        day = anchorDay < dim ? anchorDay : dim
+        anchor = "" + year + "-" + pad2(month) + "-" + pad2(day)
+    }
+    return anchor
+}
+
+func widenFromForAnchors(fromDate: string, toDate: string, info: Json) string {
+    var widened = fromDate
+    for sub in info.rows("subscriptions") {
+        endTs := sub.text("end_timestamp")
+        if endTs != "" && len(endTs) >= 10 && substring(endTs, 0, 10) < fromDate { continue }
+        anchorTs := sub.text("billing_cycle_anchor_timestamp")
+        if len(anchorTs) < 10 { continue }
+        anchorDay := parseIntStr(substring(anchorTs, 8, 10))
+        if anchorDay < 1 { continue }
+        anchor := latestAnchorOnOrBefore(toDate, anchorDay)
+        if anchor >= fromDate { continue }
+        if anchor < widened { widened = anchor }
+    }
+    return widened
+}
+
+func isSetupStatus(status: number) bool {
+    return status == 400 || status == 403 || status == 404
+}
+
+func costSetupError(errObj: Json) Json {
+    status := errObj.num("status")
+    reason := status == 403 ?
+        "the API token is missing the Billing Read permission; re-create the token with that scope added" :
+        "the Billable Usage API is not available for this account yet; Cloudflare is rolling it out to self-serve accounts first"
+    return Json {
+        ok: false,
+        status,
+        error: "Cloudflare plugin: " + reason + ". (" + formatCfErrorObj(errObj) + ")"
+    }
+}
+
+func getBillableUsageInfo(state: Dict<Json>, httpService: HttpHostServices, cfAccountId: string) Json {
+    if state.getOr("billableInfoLoaded", jsonValue(false)).asBool() {
+        return Json { ok: true, info: state.getOr("billableInfo", Json {}) }
+    }
+    res := cfGet(state, httpService, "/accounts/" + cfAccountId + "/billable-usage/info", Json {})
+    if !res.flag("ok") { return res }
+    info := res.get("result")
+    state.put("billableInfo", info)
+    state.put("billableInfoLoaded", jsonValue(true))
+    return Json { ok: true, info }
+}
+
+export func fetchCloudflareCostData(state: Dict<Json>, httpService: HttpHostServices, costRange: Json, isOAuth: bool) Json {
+    if isOAuth {
+        return Json {
+            ok: false,
+            error: "Cloudflare plugin: Cloudflare's OAuth can't grant billing access, so this connected account has no cost data. Create an API token, then open this account's credentials, choose \"Use a token instead\" and paste it."
+        }
+    }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    infoRes := getBillableUsageInfo(state, httpService, cfAccountId)
+    if !infoRes.flag("ok") {
+        if isSetupStatus(infoRes.num("status")) { return costSetupError(infoRes) }
+        return Json { ok: false, error: formatCfErrorObj(infoRes) }
+    }
+    info := infoRes.get("info")
+    if !info.flag("covered") {
+        return Json {
+            ok: false,
+            error: "Cloudflare plugin: this account is not yet covered by the Billable Usage API; Cloudflare is rolling it out to self-serve accounts first, then Enterprise."
+        }
+    }
+
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    widenedFrom := widenFromForAnchors(fromDate, toDate, info)
+    path := "/accounts/" + cfAccountId + "/billable-usage"
+    usageRes := cfGet(state, httpService, path, Json { "from": widenedFrom, to: toDate })
+    if !usageRes.flag("ok") {
+        if isSetupStatus(usageRes.num("status")) { return costSetupError(usageRes) }
+        return Json { ok: false, error: formatCfErrorObj(usageRes) }
+    }
+    checked := listPageCheck(usageRes.get("envelope"), path, "result")
+    if !checked.flag("ok") { return checked }
+
+    buckets := dict<Json>()
+    var order: string[] = []
+    for item in checked.rows("items") {
+        amtVal := item.get("ContractedCost")
+        if amtVal.kind() != "number" || !finite(amtVal.asNum()) || amtVal.asNum() == 0 { continue }
+        amount := amtVal.asNum()
+        cps := item.text("ChargePeriodStart")
+        date := len(cps) >= 10 ? substring(cps, 0, 10) : ""
+        if date == "" || date < fromDate || date > toDate { continue }
+
+        service := item.text("ServiceName")
+        zoneName := item.text("ZoneName")
+        currency := item.text("BillingCurrency") != "" ? item.text("BillingCurrency") : "USD"
+        cq := item.get("ConsumedQuantity")
+        pq := item.get("PricingQuantity")
+        hasUsage := (cq.kind() == "number" && finite(cq.asNum())) || (pq.kind() == "number" && finite(pq.asNum()))
+        usageAmount := cq.kind() == "number" && finite(cq.asNum()) ? cq.asNum() : (pq.kind() == "number" && finite(pq.asNum()) ? pq.asNum() : 0)
+        usageUnit := item.text("ConsumedUnit") != "" ? item.text("ConsumedUnit") : item.text("PricingUnit")
+
+        key := date + "|" + service + "|" + zoneName + "|" + currency
+        if buckets.has(key) {
+            cur := buckets.getOr(key, Json {})
+            cur = cur.set("amount", jsonValue(cur.num("amount") + amount))
+            if cur.text("usageUnit") != "" && cur.text("usageUnit") == usageUnit && hasUsage {
+                cur = cur.set("usageAmount", jsonValue(cur.num("usageAmount") + usageAmount))
+            } else {
+                cur = cur.set("usageAmount", jsonValue(null))
+                cur = cur.set("usageUnit", jsonValue(null))
+            }
+            buckets.put(key, cur)
+        } else {
+            var row = Json {
+                date,
+                service,
+                currency,
+                amount
+            }
+            if zoneName != "" { row = row.set("tags", Json { zone: zoneName }) }
+            if hasUsage && usageUnit != "" {
+                row = row.set("usageAmount", jsonValue(usageAmount))
+                row = row.set("usageUnit", jsonValue(usageUnit))
+            }
+            order.push(key)
+            buckets.put(key, row)
+        }
+    }
+
+    var rows: Json[] = []
+    for k in order {
+        r := buckets.getOr(k, Json {})
+        if r.num("amount") == 0 { continue }
+        var cleaned = Json {
+            date: r.text("date"),
+            service: r.text("service"),
+            currency: r.text("currency"),
+            amount: r.num("amount")
+        }
+        if r.get("tags").kind() == "object" { cleaned = cleaned.set("tags", r.get("tags")) }
+        if r.get("usageAmount").kind() == "number" && r.text("usageUnit") != "" {
+            cleaned = cleaned.set("usageAmount", r.get("usageAmount"))
+            cleaned = cleaned.set("usageUnit", jsonValue(r.text("usageUnit")))
+        }
+        rows.push(cleaned)
+    }
+    return Json { ok: true, rows }
+}
+
+// ── AI Gateway Request Logs ─────────────────────────────────────────────────
+
+export func parseGatewayLogRow(row: Json) Json {
+    if row.flag("cached") { return jsonValue(null) }
+    var metaObj = jsonValue(null)
+    mVal := row.get("metadata")
+    if mVal.kind() == "string" && trim(mVal.asText()) != "" {
+        parsed := readJson(mVal.asText())
+        if parsed.kind() == "object" { metaObj = parsed }
+    } else if mVal.kind() == "object" {
+        metaObj = mVal
+    }
+    var rec = Json {
+        provider: row.text("provider"),
+        model: row.text("model")
+    }
+    if row.text("created_at") != "" { rec = rec.set("timestamp", jsonValue(row.text("created_at"))) }
+    if row.get("tokens_in").kind() == "number" { rec = rec.set("inputTokens", row.get("tokens_in")) }
+    if row.get("tokens_out").kind() == "number" { rec = rec.set("outputTokens", row.get("tokens_out")) }
+    if row.get("cost").kind() == "number" {
+        rec = rec.set("reportedCost", row.get("cost"))
+        rec = rec.set("reportedCurrency", jsonValue("USD"))
+    }
+    if metaObj.kind() == "object" { rec = rec.set("metadata", metaObj) }
+    return rec
+}
+
+export func listCloudflareAiRequestLogLocations(state: Dict<Json>, httpService: HttpHostServices) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-gateway/gateways", Json {}, 50, 100)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for gw in res.rows("items") {
+        id := gw.text("id")
+        if id == "" { continue }
+        collect := gw.flag("collect_logs")
+        out.push(Json {
+            id,
+            label: id,
+            detail: collect ? "Log collection on" : "Log collection is off for this gateway",
+            location: Json { gatewayId: id },
+            recommended: collect
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func fetchCloudflareAiRequestLogs(state: Dict<Json>, httpService: HttpHostServices, logRange: Json) Json {
+    loc := logRange.get("location")
+    gatewayId := loc.kind() == "object" ? loc.text("gatewayId") : ""
+    if gatewayId == "" {
+        return Json { ok: false, setupError: true, error: "No gateway selected for this source." }
+    }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    day := logRange.text("day")
+    var metadataKeys: string[] = []
+    for k in logRange.rows("metadataKeys") { metadataKeys.push(k.asText()) }
+    startIso := day + "T00:00:00.000Z"
+    endIso := isoFromMillis(isoMillis(startIso) + 86400000)
+
+    tally := newAiTally(day, metadataKeys)
+    var degraded = false
+
+    // Two filters with the same field names, which a map of parameters can't hold.
+    asked := "/accounts/" + cfAccountId + "/ai-gateway/gateways/" + pathEncode(gatewayId) + "/logs?per_page=50&order_by=created_at&order_by_direction=asc" +
+        "&filters.key=created_at&filters.operator=gt&filters.value=" + pathEncode(startIso) + "&filters.key=created_at&filters.operator=lt&filters.value=" + pathEncode(endIso)
+    var page = 1
+    for page <= 4000 {
+        res := cfGet(state, httpService, asked + (page > 1 ? "&page=" + page : ""), Json {})
+        if !res.flag("ok") {
+            msg := res.text("error")
+            if res.num("status") == 401 || res.num("status") == 403 || testPattern("\\b(401|403)\\b|Authentication|permission", "i", msg) {
+                return Json {
+                    ok: false,
+                    setupError: true,
+                    error: "This API token cannot read AI Gateway logs: add the Account · AI Gateway:Read permission.",
+                    helpUrl: "https://developers.cloudflare.com/ai-gateway/observability/logging/"
+                }
+            }
+            return res
+        }
+        items := res.get("result").kind() == "array" ? res.get("result").list() : []
+        for rawRow in items {
+            // A cached answer never reached the provider, so nobody is billed for it.
+            if !rawRow.flag("cached") { countAiRequest(tally, parseGatewayLogRow(rawRow)) }
+        }
+
+        ri := res.get("resultInfo")
+        hasMorePages := ri.kind() == "object" && ri.get("total_pages").kind() == "number" ?
+            page < ri.num("total_pages") :
+            items.length >= 50
+        if page >= 4000 && items.length >= 50 { degraded = true }
+        if !hasMorePages || items.length == 0 { break }
+        page = page + 1
+    }
+
+    return Json { ok: true, result: aiTallyResult(tally, degraded) }
+}

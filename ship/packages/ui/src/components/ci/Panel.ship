@@ -1,0 +1,116 @@
+import { runList } from "./runData"
+import { now } from "std/time"
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { Wait, refreshDue } from "../live/watch"
+import { request, installations, hasActive } from "./model"
+import { Warning, Pending, Issue } from "./Common"
+import { Accounts, Upgrade, Usage } from "./Accounts"
+import { Pipelines } from "./Pipelines"
+import { Detail } from "./Detail"
+import { Runs } from "./Runs"
+import { Caches } from "./Caches"
+import { Access } from "./Access"
+import { Values } from "./Values"
+
+func loadList(org: string, token: string, filter: string) string {
+    runs := request(org,token,"/runs" + (filter == "" ? "" : "?status=" + encodeUrlComponent(filter)))
+    if jsonField(runs,"error") != "" { return runs }
+    usage := request(org,token,"/usage")
+    if jsonField(usage,"error") != "" { return usage }
+    return runList(runs,usage,now())
+}
+
+export func CiPanel(org: string, token: string, workspace: number, revision: number, selected: string, activeGraph: string, syncGraph: (value: string) => void, reply: string, dismiss: () => void,
+    write: bool, manage: bool, approve: bool, billing: bool, open: (id: string) => void, modal: (payload: string) => void) {
+    var height = 820
+    var current = ""
+    var requested = ""
+    var accountRequest = ""
+    var repositories = ""
+    var reload = 0
+    var filter = ""
+    var info = ""
+    var failure = ""
+    var list = ""
+    var loaded = ""
+    var wait: Wait = Wait {}
+    context := org + "/" + workspace
+    if current != context {
+        current = context
+        info = ""
+        list = ""
+        failure = ""
+        filter = ""
+        repositories = ""
+    }
+    if org == "" || token == "" {
+        return <div class="p-6 text-sm text-on-surface-faint">CI requires cloud mode: sign in to sync.</div>
+    }
+    key := context + "/" + revision + "/" + reload + "/" + filter + "/" + selected
+    if requested != key {
+        requested = key
+        failure = ""
+        spawn (() => {
+            next := request(org,token,"")
+            if requested != key { return }
+            failure = jsonField(next,"error")
+            if failure == "" {
+                info = next
+                result := loadList(org,token,filter)
+                if requested != key { return }
+                failure = jsonField(result,"error")
+                if failure == "" { list = result }
+            }
+            loaded = key
+        })()
+    }
+    poll := loaded == key && selected == "" && info != ""
+    pro := jsonField(info,"planIncludesCi") == "true"
+    accounts := pro && selected == "" ? context + "/" + jsonField(info,"accounts") : ""
+    if accountRequest != accounts {
+        accountRequest = accounts
+        repositories = ""
+        if accounts != "" {
+            spawn (() => {
+                result := orgRequest(org,token,"GET","/github/repos","")
+                if accountRequest == accounts { repositories = result }
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 min-w-0 overflow-y-auto" id={"ci-scroll-" + selected}
+            intervalMs={poll ? 500 : 0}
+            onTick={() => { if loaded == key && refreshDue(wait, org, token, "ci-runs", Json {}, hasActive(list) ? 5000 : 15000, 300000) { reload = reload + 1 } }}
+            onResize={(w: number,h: number) => { if h > 0 && height != h + 67 { height = h + 67 } }}>
+            <div class={"p-6 w-full flex flex-col shrink-0 gap-6" + (selected == "" ? " max-w-6xl mx-auto" : "")}>
+                <div class="flex flex-col">
+                    <h2 class="text-base font-semibold text-on-surface">CI</h2>
+                    <p class="max-w-[672px] text-xs text-on-surface-faint whitespace-normal">Pipelines in .infrawrench/ci run on every push and pull request, each job in its own WebAssembly sandbox. Pull requests from forks wait for a maintainer and never get secrets.</p>
+                </div>
+                {failure != "" ? <Issue text={failure} /> : null}
+                {info == "" && failure == "" ? <Pending /> : null}
+                {info != "" && jsonField(info,"configured") != "true" ? <Warning text="The CI runner pool is not configured on this server, so no run will start." /> : null}
+                {info != "" && selected != "" ? (
+                    <Detail org={org} token={token} workspace={workspace} id={selected} allowed={pro && approve} height={height}
+                        activeGraph={activeGraph} syncGraph={syncGraph} response={reply} open={open} modal={modal} />
+                ) : null}
+                {info != "" && !pro && selected == "" ? <Upgrade org={org} token={token} billing={billing} /> : null}
+                {pro && selected == "" ? <Accounts org={org} token={token} workspace={workspace} status={info} write={write} refresh={() => { reload = reload + 1 }} /> : null}
+                {pro && selected == "" && write && installations(info).length > 0 ? <Values org={org} token={token} workspace={workspace} status={info} repos={repositories} /> : null}
+                {pro && selected == "" ? (
+                    <Access org={org} token={token} workspace={workspace} revision={revision} status={info} repos={repositories}
+                        manage={manage} narrow={write} modal={modal} />
+                ) : null}
+                {pro && selected == "" && list != "" ? <Usage data={jsonField(list,"usage")} /> : null}
+                {pro && selected == "" ? <Pipelines org={org} token={token} workspace={workspace} canStart={approve} modal={modal} /> : null}
+                {pro && selected == "" ? <Caches org={org} token={token} workspace={workspace} write={write} reply={reply} dismiss={dismiss} modal={modal} /> : null}
+                {selected == "" && info != "" && (pro || filter != "" || jsonSubArray(list,"runs").length > 0) ? (
+                    <Runs org={org} token={token} workspace={workspace} list={list} filter={filter} pro={pro} approve={approve} open={open}
+                        change={(value: string) => { filter = value }} refresh={() => { reload = reload + 1 }} />
+                ) : null}
+            </div>
+        </div>
+    )
+}

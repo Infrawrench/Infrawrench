@@ -1,0 +1,140 @@
+import { join, len, replace, substring, trimEndChars } from "std/str"
+import { round, finite } from "std/math"
+import { isoMillis } from "std/time"
+import { dict, sorted, compareText } from "std/collections"
+import { findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+
+export func metricsWindowMs() number {
+    return 6 * 60 * 60 * 1000
+}
+
+export func serviceMetrics() string[] {
+    return [
+        "cpu",
+        "memory",
+        "networkIngress",
+        "networkEgress",
+        "requests",
+        "http4xxResponses",
+        "http5xxResponses",
+        "tcpConnectionsOpen"
+    ]
+}
+
+export func jobMetrics() string[] {
+    return ["cpu", "memory", "networkIngress", "networkEgress"]
+}
+
+export func addonMetrics() string[] {
+    return ["cpu", "memory", "diskUsage", "networkIngress", "networkEgress"]
+}
+
+func metricLabel(metricId: string) string {
+    if metricId == "cpu" { return "CPU" }
+    if metricId == "memory" { return "Memory" }
+    if metricId == "networkIngress" { return "Network in" }
+    if metricId == "networkEgress" { return "Network out" }
+    if metricId == "tcpConnectionsOpen" { return "Open TCP connections" }
+    if metricId == "diskUsage" { return "Disk used" }
+    if metricId == "requests" { return "Requests" }
+    if metricId == "http4xxResponses" { return "HTTP 4xx responses" }
+    if metricId == "http5xxResponses" { return "HTTP 5xx responses" }
+    if metricId == "bandwidth" { return "Bandwidth" }
+    if metricId == "bandwidthVolume" { return "Bandwidth volume" }
+    return metricId
+}
+
+func metricUnit(raw: string) string {
+    if raw == "pct" { return "%" }
+    if raw == "vCPU" { return "vCPU" }
+    if raw == "mb" { return "MB" }
+    if raw == "kbps" { return "kbps" }
+    if raw == "rps" { return "req/s" }
+    if raw == "count" { return "" }
+    return raw
+}
+
+// Turn Northflank's per-container blocks into one series per metric.
+export func metricBlocksToSeries(data: Json) Json[] {
+    var out: Json[] = []
+    if data.kind() != "object" { return out }
+    for metricId in data.keys() {
+        block := data.get(metricId)
+        if block.kind() != "object" { continue }
+        vals := block.rows("values")
+        if vals.length == 0 { continue }
+        info := block.get("metricInfo")
+        unitRaw := info.kind() == "object" ? info.text("metricUnit") : ""
+        average := unitRaw == "pct"
+
+        totals := dict<number>()
+        counts := dict<number>()
+        var timestamps: number[] = []
+        for v in vals {
+            for point in v.rows("data") {
+                tsMs := isoMillis(point.text("ts"))
+                valField := point.get("value")
+                if !finite(tsMs) || valField.kind() != "number" { continue }
+                val := valField.asNum()
+                if !finite(val) { continue }
+                tk := "" + tsMs
+                if !totals.has(tk) {
+                    timestamps.push(tsMs)
+                    totals.put(tk, val)
+                    counts.put(tk, 1)
+                } else {
+                    totals.put(tk, totals.getOr(tk, 0) + val)
+                    counts.put(tk, counts.getOr(tk, 0) + 1)
+                }
+            }
+        }
+        if timestamps.length == 0 { continue }
+        orderedTs := sorted(timestamps, (a: number, b: number) => a - b)
+        var points: Json[] = []
+        for timestamp in orderedTs {
+            tk := "" + timestamp
+            total := totals.getOr(tk, 0)
+            cnt := counts.getOr(tk, 1)
+            rawVal := average ? (total / cnt) : total
+            points.push(Json {
+                timestamp,
+                value: round(rawVal * 1000) / 1000
+            })
+        }
+        unit := metricUnit(unitRaw)
+        var entry = Json {
+            label: metricLabel(metricId),
+            points
+        }
+        if unit != "" { entry = entry.set("unit", jsonValue(unit)) }
+        out.push(entry)
+    }
+    return out
+}
+
+func cleanLogTimestamp(rawTs: string) string {
+    var s = replace(rawTs, "T", " ")
+    m := findMatches("(?:\\.\\d+)?Z$", "", s).list()
+    if m.length > 0 && m[0].list().length > 0 {
+        tail := m[0].list()[0].asText()
+        if tail != "" {
+            s = substring(s, 0, len(s) - len(tail))
+        }
+    }
+    return s
+}
+
+export func logLinesToText(lines: Json[]) string {
+    ordered := sorted(lines, (a: Json, b: Json) => compareText(a.text("ts"), b.text("ts")))
+    var parts: string[] = []
+    for line in ordered {
+        logVal := line.get("log")
+        text := logVal.kind() == "string" ? logVal.asText() : (logVal.present() ? logVal.encode() : "")
+        tsStr := cleanLogTimestamp(line.text("ts"))
+        cid := line.text("containerId")
+        container := cid != "" ? " [" + cid + "]" : ""
+        parts.push(tsStr + container + "  " + trimEndChars(text, "\n") + "\n")
+    }
+    return join(parts, "")
+}

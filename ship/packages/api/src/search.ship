@@ -1,0 +1,399 @@
+import { HttpReply, httpJson } from "std/http"
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { max, min } from "std/math"
+import { contains, indexOf, join, len, split, substring, toLower, trim, words } from "std/str"
+import { numberText } from "std/intl"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, timeOrNull } from "./auth"
+import { broken, findRow, findRows, refusal, rowsOrLog } from "./found"
+import { isTrue } from "./team"
+import { viewOf } from "./cost_rows"
+import { isShareable, sharesOf, visible } from "./sharing"
+import { accountPlugin } from "./provider_call"
+
+// The command palette: finding anything the caller could open, and what they
+// starred. Every kind is narrowed as its own list is, never less.
+
+const MOST_STARS = 200
+const WORKFLOW_ICON = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"8\" height=\"8\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M7 11v4a2 2 0 0 0 2 2h4\"/><rect width=\"8\" height=\"8\" x=\"13\" y=\"13\" rx=\"2\"/></svg>"
+
+struct Kind {
+    id: string
+    one: string
+    many: string
+    permission: string
+    // The table, the column with its name, and whether deleted rows stay.
+    table: string
+    name: string
+    keepsDeleted: bool
+}
+
+func kinds() Kind[] {
+    made := (id: string, one: string, many: string, permission: string, table: string, keepsDeleted: bool) => Kind { id, one, many, permission, table, name: id == "status_page" ? "title" : id == "resource" ? "display_name" : "name", keepsDeleted }
+    return [
+        made("resource", "Resource", "Resources", "resources:read", "resources", true),
+        made("workflow", "Workflow", "Workflows", "workflows:read", "workflows", true),
+        made("cost_report", "Cost report", "Cost reports", "costs:read", "cost_reports", true),
+        made("cost_report_folder", "Report folder", "Report folders", "costs:read", "cost_report_folders", false),
+        made("dashboard", "Dashboard", "Dashboards", "dashboards:read", "dashboards", true),
+        made("budget", "Budget", "Budgets", "budgets:read", "budgets", true),
+        made("cost_canvas", "Canvas", "Canvases", "costs:read", "cost_canvases", true),
+        made("saved_cost_filter", "Saved filter", "Saved filters", "costs:read", "saved_cost_filters", true),
+        made("virtual_tag", "Virtual tag", "Virtual tags", "costs:read", "virtual_tags", false),
+        made("business_metric", "Business metric", "Business metrics", "costs:read", "business_metrics", true),
+        made("scenario_model", "Scenario model", "Scenario models", "costs:read", "cost_scenario_models", true),
+        made("slo", "SLO", "SLOs", "resources:read", "slos", false),
+        made("service", "Service", "Services", "resources:read", "services", false),
+        made("runbook", "Runbook", "Runbooks", "resources:read", "runbooks", false),
+        made("status_page", "Status page", "Status pages", "resources:read", "status_pages", false),
+        made("probe", "Probe", "Probes", "resources:read", "synthetic_probes", false),
+        made("log_query", "Saved log query", "Saved log queries", "resources:read", "log_workspace_queries", false),
+        made("query_monitor", "Query monitor", "Query monitors", "resources:read", "query_monitors", false)
+    ]
+}
+
+func kindNames() string[] {
+    var out: string[] = []
+    for kind in kinds() { out.push(kind.id) }
+    return out
+}
+
+func clip(text: string) string {
+    said := join(words(text), " ")
+    return len(said) > 140 ? substring(said, 0, 139) + "…" : said
+}
+
+func parts(a: string, b: string) string { return trim(a) != "" && trim(b) != "" ? a + " · " + b : trim(a) != "" ? a : b }
+
+func subtitleOf(kind: string, row: Json, folders: Dict<string>) string {
+    return match kind {
+        "workflow" => (jsonColumn(row, "trigger").text("kind") != "" ? jsonColumn(row, "trigger").text("kind") : "manual") + " trigger",
+        "cost_report" => parts(folders.getOr(row.text("folder_id"), ""), row.text("description")),
+        "cost_report_folder" => "",
+        "dashboard" => isTrue(row, "is_default") ? "Default dashboard" : "",
+        "budget" => numberText(row.num("amount_cents") / 100, "en-US", "", 0, 2) + " " + row.text("currency"),
+        "virtual_tag" => parts(row.text("key"), row.text("description")),
+        "business_metric" => parts(row.text("key"), row.text("unit")),
+        "slo" => parts(row.num("target_percent") + "% target", row.text("description")),
+        "service" => parts(row.text("slug"), row.text("owner_team")),
+        "status_page" => row.text("slug"),
+        "probe" => row.text("url"),
+        "log_query" => row.text("search"),
+        _ => row.text("description"),
+    }
+}
+
+// What each provider calls itself and its types.
+struct Labels {
+    byPlugin: Dict<Json>
+}
+
+func labelsOf(ctx: RouteContext, labels: Labels, pluginId: string) Json {
+    if labels.byPlugin.has(pluginId) { return labels.byPlugin.getOr(pluginId, Json {}) }
+    var found = Json { name: pluginId, logo: "", types: Json {} }
+    match accountPlugin(ctx.services, pluginId) {
+        plugin: Plugin => {
+            var types = Json {}
+            for kind in plugin.resourceTypes { types = types.set(kind.text("id"), kind.get("displayName")) }
+            found = Json { name: plugin.manifest.get("displayName"), logo: plugin.manifest.get("logoSvg"), types }
+        },
+        _ => {},
+    }
+    labels.byPlugin.put(pluginId, found)
+    return found
+}
+
+func resourceHit(ctx: RouteContext, labels: Labels, row: Json) Json {
+    known := labelsOf(ctx, labels, row.text("plugin_id"))
+    typeName := known.get("types").text(row.text("resource_type_id"))
+    return Json {
+        id: row.get("id"),
+        kind: "resource",
+        pluginId: row.get("plugin_id"),
+        pluginDisplayName: known.get("name"),
+        pluginLogoSvg: known.get("logo"),
+        resourceTypeId: row.get("resource_type_id"),
+        resourceTypeLabel: typeName != "" ? typeName : row.text("resource_type_id"),
+        accountId: row.get("account_id"),
+        accountName: row.text("account_name"),
+        displayName: row.get("display_name")
+    }
+}
+
+// Everything of one kind the caller may open, or only those in `ids`. Their
+// permission for the kind is checked before.
+func hitsOf(ctx: RouteContext, orgId: string, kind: Kind, ids: string[]) Json[] {
+    var out: Json[] = []
+    var args = [jsonValue(orgId)]
+    var where = " WHERE t.organization_id = $1" + (kind.keepsDeleted ? " AND t.deleted_at IS NULL" : "")
+    if ids.length > 0 {
+        var marks: string[] = []
+        for id in ids {
+            args.push(jsonValue(id))
+            marks.push("$" + args.length)
+        }
+        where = where + " AND t.id IN (" + join(marks, ", ") + ")"
+    }
+    if kind.id == "budget" && viewOf(ctx, orgId).layers.length > 0 {
+        // Someone who sees part of the costs sees only their own budgets.
+        args.push(jsonValue(ctx.principal.userId))
+        where = where + " AND $" + args.length + " <> '' AND t.visibility_user_id = $" + args.length
+    }
+    if kind.id == "resource" {
+        labels := Labels { byPlugin: dict<Json>() }
+        for row in rowsOrLog(ctx.db, "[search] resources", "SELECT t.id, t.plugin_id, t.resource_type_id, t.account_id, t.display_name, a.display_name AS account_name FROM resources t LEFT JOIN accounts a ON a.id = t.account_id AND a.organization_id = t.organization_id AND a.deleted_at IS NULL" + where, args) { out.push(resourceHit(ctx, labels, row)) }
+        return out
+    }
+    rows := rowsOrLog(ctx.db, "[search] " + kind.id, "SELECT t.* FROM " + kind.table + " t" + where + (kind.id != "workflow" ? " ORDER BY t." + kind.name : ""), args)
+    folders := dict<string>()
+    if kind.id == "cost_report" { for row in rowsOrLog(ctx.db, "[search] folders", "SELECT id, name FROM cost_report_folders WHERE organization_id = $1", [jsonValue(orgId)]) { folders.put(row.text("id"), row.text("name")) } }
+    shared := isShareable(kind.id)
+    var shares = sharesOf(ctx, orgId, shared ? kind.id : "dashboard")
+    workflow := kind.id == "workflow"
+    for row in rows {
+        if shared && !visible(shares, row.text("id")) { continue }
+        subtitle := clip(subtitleOf(kind.id, row, folders))
+        hit := Json {
+            id: row.get("id"),
+            kind: kind.id,
+            pluginId: workflow ? "__workflows__" : "__objects__",
+            pluginDisplayName: kind.many,
+            pluginLogoSvg: workflow ? WORKFLOW_ICON : "",
+            resourceTypeId: workflow ? "__workflow__" : kind.id,
+            resourceTypeLabel: kind.one,
+            accountId: "",
+            accountName: "",
+            displayName: row.get(kind.name)
+        }
+        out.push(subtitle != "" ? hit.set("subtitle", jsonValue(subtitle)) : hit)
+    }
+    return out
+}
+
+// Ranking --------------------------------------------------------------------
+
+func startsWord(text: string, at: number) bool {
+    if at == 0 { return true }
+    before := substring(text, at - 1, at)
+    now := substring(text, at, at + 1)
+    if trim(before) == "" || contains("-_./:·()[]", before) { return true }
+    return before == toLower(before) && now != toLower(now)
+}
+
+// How well one word fits a text, or -1.
+func fit(word: string, text: string) number {
+    if text == "" { return -1 }
+    w := toLower(word)
+    t := toLower(text)
+    if w == t { return 1000 }
+    at := indexOf(t, w)
+    if at == 0 { return 800 - min(len(t) - len(w), 100) }
+    if at > 0 {
+        var i = at
+        for i < len(t) {
+            if startsWord(text, i) { return 600 - min(i, 100) }
+            next := indexOf(substring(t, i + 1, len(t)), w)
+            if next < 0 { break }
+            i = i + 1 + next
+        }
+        return 400 - min(at, 100)
+    }
+    // Its letters in order, better at the start of words and side by side.
+    var score = 200
+    var place = 0
+    var last = -2
+    for i := 0; i < len(w); i++ {
+        step := indexOf(substring(t, place, len(t)), substring(w, i, i + 1))
+        if step < 0 { return -1 }
+        found := place + step
+        score = found == last + 1 ? score + 6 : startsWord(text, found) ? score + 4 : score - min(step, 8)
+        last = found
+        place = found + 1
+    }
+    return max(score, 1)
+}
+
+// Every word has to fit somewhere; the name counts double.
+export func scoreOf(query: string, name: string, others: string[]) number {
+    var total = 0
+    for word in words(query) {
+        onName := fit(word, name)
+        var most = onName >= 0 ? onName * 2 : -1
+        for other in others { most = max(most, fit(word, other)) }
+        if most < 0 { return -1 }
+        total = total + most
+    }
+    return total
+}
+
+struct Ranked {
+    hit: Json
+    score: number
+    place: number
+}
+
+struct Group {
+    hits: Ranked[]
+    place: number
+}
+
+func ranked(hits: Json[], query: string, limit: number) Ranked[] {
+    var out: Ranked[] = []
+    for i := 0; i < hits.length; i++ {
+        hit := hits[i]
+        score := scoreOf(query, hit.text("displayName"), [hit.text("subtitle"), hit.text("resourceTypeLabel"), hit.text("accountName"), hit.text("kind") == "resource" ? hit.text("pluginDisplayName") : ""])
+        if score >= 0 { out.push(Ranked { hit, score, place: i }) }
+    }
+    ordered := sorted(out, (a: Ranked, b: Ranked) => a.score != b.score ? b.score - a.score : a.place - b.place)
+    var first: Ranked[] = []
+    for one in ordered { if first.length < limit { first.push(one) } }
+    return first
+}
+
+// Without `kinds`, what the editor extensions and the phone app ask for:
+// resources with the text in their labels, then workflows by name.
+func plainSearch(ctx: RouteContext, orgId: string, query: string) Json[] {
+    wanted := toLower(trim(query))
+    known := kinds()
+    var out: Json[] = []
+    for hit in hitsOf(ctx, orgId, known[0], []) {
+        if out.length >= 50 { break }
+        if contains(toLower(hit.text("displayName") + " " + hit.text("accountName") + " " + hit.text("pluginDisplayName") + " " + hit.text("resourceTypeLabel")), wanted) { out.push(hit) }
+    }
+    for hit in hitsOf(ctx, orgId, known[1], []) { if contains(toLower(hit.text("displayName")), wanted) { out.push(hit) } }
+    return out
+}
+
+func search(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    query := ctx.req.queryParam("q")
+    if !contains(ctx.req.url(), "kinds=") {
+        if !hasPermission(ctx.principal, "resources:read") { return jsonError(403, "Insufficient permissions") }
+        return httpJson(200, jsonValue(plainSearch(ctx, orgId, query)), Json {})
+    }
+    raw := ctx.req.queryParam("kinds")
+    var asked: string[] = []
+    for part in split(raw, ",") { if trim(part) != "" { asked.push(trim(part)) } }
+    every := kindNames()
+    if asked.length == 1 && asked[0] == "all" { asked = every }
+    for one in asked { if !includes(every, one) { return jsonError(400, "Unknown kind in \"" + raw + "\". Valid: all, " + join(every, ", ") + ".") } }
+
+    var groups: Group[] = []
+    var done: string[] = []
+    known := kinds()
+    for id in asked {
+        if includes(done, id) { continue }
+        done.push(id)
+        for kind in known {
+            // One the caller cannot read is left out, so one request suits every role.
+            if kind.id != id || !hasPermission(ctx.principal, kind.permission) { continue }
+            hits := ranked(hitsOf(ctx, orgId, kind, []), query, id == "resource" ? 50 : 8)
+            if hits.length > 0 { groups.push(Group { hits, place: groups.length }) }
+        }
+    }
+    var out: Json[] = []
+    for group in sorted(groups, (a: Group, b: Group) => a.hits[0].score != b.hits[0].score ? b.hits[0].score - a.hits[0].score : a.place - b.place) {
+        for one in group.hits { out.push(one.hit) }
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+// Stars ----------------------------------------------------------------------
+
+// What the caller can open of these {kind, object_id}, by "kind:id".
+func opened(ctx: RouteContext, orgId: string, refs: Json[]) Dict<Json> {
+    out := dict<Json>()
+    for kind in kinds() {
+        var ids: string[] = []
+        for ref in refs { if ref.text("kind") == kind.id { ids.push(ref.text("object_id")) } }
+        if ids.length == 0 || !hasPermission(ctx.principal, kind.permission) { continue }
+        for hit in hitsOf(ctx, orgId, kind, ids) { out.put(kind.id + ":" + hit.text("id"), hit) }
+    }
+    return out
+}
+
+func listStars(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    found := findRows(ctx.db, "SELECT kind, object_id, created_at FROM starred_items WHERE organization_id = $1 AND user_id = $2 ORDER BY created_at DESC", [jsonValue(orgId), jsonValue(ctx.principal.userId)])
+    if found.problem != "" { return refusal(broken("[starred]", found.problem)) }
+    hits := opened(ctx, orgId, found.rows)
+    var items: Json[] = []
+    for row in found.rows {
+        key := row.text("kind") + ":" + row.text("object_id")
+        if hits.has(key) { items.push(hits.getOr(key, Json {}).set("starredAt", timeOrNull(row, "created_at"))) }
+    }
+    return httpJson(200, Json { items }, Json {})
+}
+
+func badRef(ctx: RouteContext) bool { return !includes(kindNames(), paramOf(ctx, "kind")) || paramOf(ctx, "objectId") == "" || len(paramOf(ctx, "objectId")) > 512 }
+
+func star(ctx: RouteContext) HttpReply {
+    if badRef(ctx) { return jsonError(400, "Unknown kind") }
+    orgId := paramOf(ctx, "orgId")
+    kind := paramOf(ctx, "kind")
+    objectId := paramOf(ctx, "objectId")
+    // Not there and not theirs to see read the same.
+    hit := opened(ctx, orgId, [Json { kind, object_id: objectId }]).getOr(kind + ":" + objectId, jsonValue(null))
+    if !hit.present() { return jsonError(404, "Not found") }
+    mine := [jsonValue(orgId), jsonValue(ctx.principal.userId)]
+    had := findRow(ctx.db, "SELECT created_at FROM starred_items WHERE organization_id = $1 AND user_id = $2 AND kind = $3 AND object_id = $4", [mine[0], mine[1], jsonValue(kind), jsonValue(objectId)])
+    if had.problem != "" { return refusal(broken("[starred]", had.problem)) }
+    if had.row.present() { return httpJson(200, Json { item: hit.set("starredAt", timeOrNull(had.row, "created_at")) }, Json {}) }
+    held := findRow(ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM starred_items WHERE organization_id = $1 AND user_id = $2", mine)
+    if held.problem != "" { return refusal(broken("[starred]", held.problem)) }
+    if held.row.num("n") >= MOST_STARS { return jsonError(409, "You can star up to " + MOST_STARS + " items in an organization. Unstar something first.") }
+    now := isoFromMillis(currentMillis(ctx.services))
+    failed := match sqlExec(ctx.db, "INSERT INTO starred_items (id, organization_id, user_id, kind, object_id, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING", [jsonValue(uuid()), mine[0], mine[1], jsonValue(kind), jsonValue(objectId), jsonValue(now)]) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+    return failed != "" ? refusal(broken("[starred]", failed)) : httpJson(200, Json { item: hit.set("starredAt", jsonValue(now)) }, Json {})
+}
+
+// Not checked against what they can see: a star on something gone must go.
+func unstar(ctx: RouteContext) HttpReply {
+    if badRef(ctx) { return jsonError(400, "Unknown kind") }
+    failed := match sqlExec(ctx.db, "DELETE FROM starred_items WHERE organization_id = $1 AND user_id = $2 AND kind = $3 AND object_id = $4", [jsonValue(paramOf(ctx, "orgId")), jsonValue(ctx.principal.userId), jsonValue(paramOf(ctx, "kind")), jsonValue(paramOf(ctx, "objectId"))]) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+    return failed != "" ? refusal(broken("[starred]", failed)) : httpJson(200, Json { "ok": true }, Json {})
+}
+
+export func searchRoutes() Route[] {
+    route := (method: string, path: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId" + path, auth: "org", permission: "", handler }
+    return [
+        route("GET", "/search", (ctx: RouteContext) => search(ctx)),
+        route("GET", "/starred", (ctx: RouteContext) => listStars(ctx)),
+        route("PUT", "/starred/:kind/:objectId", (ctx: RouteContext) => star(ctx)),
+        route("DELETE", "/starred/:kind/:objectId", (ctx: RouteContext) => unstar(ctx))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_name_ranks_by_where_the_words_fall() {
+        assertEq(scoreOf("prod", "prod", []), 2000)
+        assertEq(scoreOf("prod", "production", []), 1588)
+        assertEq(scoreOf("report", "Monthly report", []), 1184)
+        assertEq(scoreOf("port", "Monthly report", []), 780)
+        assertEq(scoreOf("mr", "Monthly report", []), 416)
+        assertEq(scoreOf("aws prod", "prod", ["AWS"]), 3000)
+        assertEq(scoreOf("zz", "prod", ["AWS"]), -1)
+        assertEq(scoreOf("  ", "prod", []), 0)
+    }
+
+    [test]
+    func a_subtitle_is_one_short_line() {
+        assertEq(clip(" a\n  b "), "a b")
+        assertEq(len(clip(join(words("x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x"), " "))), 140)
+    }
+}

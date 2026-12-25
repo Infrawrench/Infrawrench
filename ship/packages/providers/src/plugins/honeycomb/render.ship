@@ -1,0 +1,373 @@
+import { jsonValue, readJson } from "std/json"
+import { endsWith, toUpper } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { definitionKeys } from "./mappers"
+import { defaultMetricsWindowMs } from "./query"
+import { sloMetricsWindowMs } from "./metrics"
+
+export func recipientTriggersKey() string {
+    return "__recipientTriggers__"
+}
+
+func kvNode(items: Json[]) Json {
+    var kept: Json[] = []
+    for entry in items {
+        val := entry.get("value")
+        var text = ""
+        if val.kind() == "boolean" {
+            text = val.asBool() ? "Yes" : "No"
+        } else if val.present() && val.kind() != "null" {
+            text = val.asText()
+        }
+        if text == "" { continue }
+        var item = Json { key: entry.text("key"), value: text }
+        if entry.flag("copyable") {
+            item = item.set("copyable", jsonValue(true))
+        }
+        kept.push(item)
+    }
+    return Json { kind: "key-value-list", items: kept }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, actionId: string, opts: Json) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if opts.text("confirm") != "" {
+        act = act.set("confirmMessage", jsonValue(opts.text("confirm")))
+    }
+    if opts.text("success") != "" {
+        act = act.set("successMessage", jsonValue(opts.text("success")))
+    }
+    if opts.flag("destructive") {
+        act = act.set("destructive", jsonValue(true))
+    }
+    var node = Json { kind: "action", label, action: act }
+    if opts.text("variant") != "" {
+        node = node.set("variant", jsonValue(opts.text("variant")))
+    }
+    return node
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func dotNode(status: string, label: string) Json {
+    return Json { kind: "status-dot", status, label }
+}
+
+export func honeycombStatus(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "environment" {
+        return f.get("connected").kind() == "boolean" && f.flag("connected")
+            ? dotNode("healthy", "Connected")
+            : dotNode("unknown", "Not connected")
+    }
+    if rtId == "dataset" {
+        lastStr := f.text("lastWrittenAt")
+        lastMs := lastStr != "" ? isoMillis(lastStr) : 0
+        if lastStr == "" || !finite(lastMs) || lastMs <= 0 {
+            return dotNode("unknown", "No events yet")
+        }
+        return now() - lastMs < 24 * 3600000
+            ? dotNode("healthy", "Receiving events")
+            : dotNode("unknown", "No events in 24h")
+    }
+    if rtId == "trigger" {
+        if f.get("disabled").kind() == "boolean" && f.flag("disabled") {
+            return dotNode("unknown", "Disabled")
+        }
+        return f.get("triggered").kind() == "boolean" && f.flag("triggered")
+            ? dotNode("error", "Triggered")
+            : dotNode("healthy", "OK")
+    }
+    if rtId == "burn-alert" {
+        return f.get("triggered").kind() == "boolean" && f.flag("triggered")
+            ? dotNode("error", "Triggered")
+            : dotNode("healthy", "OK")
+    }
+    if rtId == "slo" {
+        st := f.text("status")
+        if st == "triggered" { return dotNode("error", "Burn alert triggered") }
+        if st == "no_events" { return dotNode("unknown", "No events") }
+        if st == "normal" { return dotNode("healthy", "Normal") }
+        return jsonValue(null)
+    }
+    if rtId == "signal" {
+        if !(f.get("enabled").kind() == "boolean" && f.flag("enabled")) {
+            return dotNode("unknown", "Off")
+        }
+        if f.get("currentlyAnomalous").kind() == "boolean" && f.flag("currentlyAnomalous") {
+            return dotNode("error", "Anomalous")
+        }
+        stLabel := f.text("status") != "" ? f.text("status") : "Normal"
+        return dotNode("healthy", stLabel)
+    }
+    if rtId == "api-key" {
+        return f.get("disabled").kind() == "boolean" && f.flag("disabled")
+            ? dotNode("unknown", "Disabled")
+            : dotNode("healthy", "Enabled")
+    }
+    return jsonValue(null)
+}
+
+func findTypeDef(types: Json[], rtId: string) Json {
+    for t in types {
+        if t.text("id") == rtId { return t }
+    }
+    return jsonValue(null)
+}
+
+func genericSection(r: Json, types: Json[], title: string, skip: string[]) Json {
+    typeDef := findTypeDef(types, r.text("resourceTypeId"))
+    f := r.get("fields")
+    var items: Json[] = []
+    if typeDef.kind() == "object" {
+        for fieldDef in typeDef.rows("fields") {
+            fKey := fieldDef.text("key")
+            if fieldDef.text("kind") == "password" || includes(skip, fKey) { continue }
+            items.push(Json {
+                key: fieldDef.text("label"),
+                value: f.get(fKey),
+                copyable: endsWith(fKey, "Id") || fKey == "slug"
+            })
+        }
+    }
+    return sectionNode(title, [kvNode(items)])
+}
+
+func scopeLabel(r: Json) string {
+    f := r.get("fields")
+    env := f.text("environment")
+    if env == "" { return "" }
+    ds := f.text("dataset")
+    return ds != "" ? env + " / " + ds : env + " (all datasets)"
+}
+
+func renderBody(r: Json, types: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    status := honeycombStatus(r)
+    typeLabel := resourceTypeDisplayName(types, rtId)
+    var base = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([typeLabel, scopeLabel(r)])
+    }
+    if status.kind() == "object" {
+        base = base.set("status", status)
+    }
+
+    if rtId == "environment" {
+        connected := f.get("connected").kind() == "boolean" && f.flag("connected")
+        var sections: Json[] = [genericSection(r, types, "Environment", ["connected"])]
+        if !connected {
+            msg := f.text("environmentId") != ""
+                ? "Infrawrench has no configuration key for this environment, so its datasets, triggers, SLOs and boards are not listed. Use Connect environment to create a key with the management key, or edit the environment and paste one."
+                : "Edit the environment and paste a configuration key to list what is inside it."
+            sections.push(sectionNode("Not connected", [
+                Json { kind: "text", variant: "muted", content: msg }
+            ]))
+        }
+        var headerActions: Json[] = []
+        if !connected && f.text("environmentId") != "" {
+            headerActions.push(actionNode("Connect environment", "connect", Json {
+                success: "Environment connected. Refresh the account to list its contents."
+            }))
+        }
+        url := r.get("resolvedOutputs").text("url")
+        if url != "" {
+            headerActions.push(Json { kind: "action", label: "Open in Honeycomb", action: Json { "type": "open-url", url } })
+        }
+        headerActions.push(refreshAction())
+        return base.merge(Json {
+            subtitle: joinSubtitle(["Environment", f.text("team"), toUpper(f.text("region"))]),
+            sections,
+            headerActions
+        })
+    }
+
+    if rtId == "dataset" {
+        dsType := findTypeDef(types, "dataset")
+        var skipKeys: string[] = []
+        var defItems: Json[] = []
+        for k in definitionKeys() {
+            dk := "def_" + k
+            skipKeys.push(dk)
+            var lbl = k
+            if dsType.kind() == "object" {
+                for fd in dsType.rows("fields") {
+                    if fd.text("key") == dk {
+                        lbl = fd.text("label")
+                        break
+                    }
+                }
+            }
+            defItems.push(Json { key: lbl, value: f.get(dk), copyable: false })
+        }
+        var headerActions: Json[] = []
+        url := r.get("resolvedOutputs").text("url")
+        if url != "" {
+            headerActions.push(Json { kind: "action", label: "Open in Honeycomb", action: Json { "type": "open-url", url } })
+        }
+        headerActions.push(refreshAction())
+        return base.merge(Json {
+            sections: [
+                genericSection(r, types, "Dataset", skipKeys),
+                sectionNode("Dataset definitions", [
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "The columns Honeycomb reads as trace ids, durations, errors and so on. Edit the dataset to change them; a blank value uses Honeycomb's default."
+                    },
+                    kvNode(defItems)
+                ])
+            ],
+            headerActions
+        })
+    }
+
+    if rtId == "trigger" {
+        disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+        qText := f.text("query") != "" ? f.text("query") : "(stored query)"
+        toggle := disabled
+            ? actionNode("Enable", "enable", Json { success: "Trigger enabled." })
+            : actionNode("Disable", "disable", Json { success: "Trigger disabled." })
+        return base.merge(Json {
+            sections: [
+                genericSection(r, types, "Trigger", ["query"]),
+                sectionNode("Query", [Json { kind: "text", variant: "mono", content: qText }])
+            ],
+            headerActions: [toggle, refreshAction()]
+        })
+    }
+
+    if rtId == "saved-query" {
+        qText := f.text("query") != "" ? f.text("query") : "(stored query)"
+        return base.merge(Json {
+            sections: [
+                genericSection(r, types, "Saved query", ["query"]),
+                sectionNode("Query", [Json { kind: "text", variant: "mono", content: qText }])
+            ],
+            headerActions: [refreshAction()]
+        })
+    }
+
+    if rtId == "slo" {
+        var sections: Json[] = [genericSection(r, types, "SLO", [])]
+        if !f.get("compliance").present() {
+            sections.push(sectionNode("Reporting", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Compliance, burn rate and remaining budget come from Honeycomb's detailed SLO API, which is part of the Enterprise plan. The Metrics tab charts good and failed events either way."
+                }
+            ]))
+        }
+        return base.merge(Json {
+            sections,
+            headerActions: [refreshAction()]
+        })
+    }
+
+    if rtId == "recipient" {
+        var sections: Json[] = [genericSection(r, types, "Recipient", [])]
+        rawTriggers := r.get("resolvedOutputs").text(recipientTriggersKey())
+        parsedTriggers := rawTriggers != "" ? readJson(rawTriggers) : jsonValue([])
+        triggers := parsedTriggers.kind() == "array" ? parsedTriggers.list() : []
+        if triggers.length > 0 {
+            var rows: Json[] = []
+            for t in triggers {
+                ds := t.text("dataset") != "" ? t.text("dataset") : "all datasets"
+                rows.push(Json {
+                    cells: Json { name: t.text("name"), dataset: ds }
+                })
+            }
+            sections.push(sectionNode("Triggers that notify this recipient", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Trigger", width: "wide" },
+                        Json { key: "dataset", label: "Dataset" }
+                    ],
+                    rows
+                }
+            ]))
+        }
+        return base.merge(Json {
+            sections,
+            headerActions: [refreshAction()]
+        })
+    }
+
+    if rtId == "signal" {
+        enabled := f.get("enabled").kind() == "boolean" && f.flag("enabled")
+        toggle := enabled
+            ? actionNode("Turn off", "disable", Json { success: "Signal turned off." })
+            : actionNode("Turn on", "enable", Json { success: "Signal turned on." })
+        return base.merge(Json {
+            sections: [genericSection(r, types, "Signal", [])],
+            headerActions: [toggle, refreshAction()]
+        })
+    }
+
+    if rtId == "api-key" {
+        disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+        toggle := disabled
+            ? actionNode("Enable", "enable", Json { success: "Key enabled." })
+            : actionNode("Disable", "disable", Json {
+                confirm: "Disable this key? Anything using it stops working until it is enabled again.",
+                success: "Key disabled."
+            })
+        return base.merge(Json {
+            subtitle: joinSubtitle(["API Key", f.text("keyType"), f.text("environment")]),
+            sections: [genericSection(r, types, "API key", [])],
+            headerActions: [toggle, refreshAction()]
+        })
+    }
+
+    if rtId == "board" {
+        var headerActions: Json[] = []
+        url := f.text("url")
+        if url != "" {
+            headerActions.push(Json { kind: "action", label: "Open in Honeycomb", action: Json { "type": "open-url", url } })
+        }
+        headerActions.push(refreshAction())
+        return base.merge(Json {
+            sections: [genericSection(r, types, "Board", [])],
+            headerActions
+        })
+    }
+
+    return base.merge(Json {
+        sections: [genericSection(r, types, typeLabel != "" ? typeLabel : "Details", [])],
+        headerActions: [refreshAction()]
+    })
+}
+
+export func renderHoneycombDetail(r: Json, types: Json[]) Json {
+    winMs := r.text("resourceTypeId") == "slo" ? sloMetricsWindowMs() : defaultMetricsWindowMs()
+    return withDetailMetricsCapability(renderBody(r, types), types, r.text("resourceTypeId"), winMs)
+}
+
+export func renderHoneycombSidebar(r: Json) Json {
+    status := honeycombStatus(r)
+    var item = Json {
+        id: r.text("id"),
+        label: r.text("displayName")
+    }
+    if status.kind() == "object" {
+        item = item.set("status", status)
+    }
+    return item
+}

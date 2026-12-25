@@ -1,0 +1,193 @@
+import { readJson } from "std/json"
+import { openExternalUrl } from "std/app"
+import { issueTypes, trackerOptions } from "../issues/destination"
+import { trackerLabel } from "../issues/links"
+import { primary, secondary, labelStyle } from "./styles"
+import { card, input, Acknowledgement, ConfirmChange, Feedback } from "./trackers/Common"
+import { WebhookSetup } from "./trackers/Status"
+import { connectionFields, changeConnection } from "./trackers/connection"
+
+func TrackerChoice(id: string, label: string, choices: Json[], field: string, selected: string, disabled: bool, onSelect: (v: string) => void) {
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <label class={labelStyle()} htmlFor={id}>{label}</label>
+            <select id={id} ariaLabel={label} value={selected} disabled={disabled || choices.length == 0} class={input()} onChange={onSelect}>
+                <option value="">No default</option>
+                {choices.map((item) => (
+                    <option value={item.text(field)}>{item.text("name") + (item.text("key") == "" ? "" : " (" + item.text("key") + ")")}</option>
+                ))}
+            </select>
+        </div>
+    )
+}
+
+func Connection(provider: string, saved: Json, draft: Json, locked: bool, edit: (name: string, value: string) => void) {
+    jira := provider == "jira"
+    label := jira ? "API token" : "API key"
+    hint := saved.text(jira ? "tokenHint" : "keyHint")
+    placeholder := !saved.present() ? label : jira ? "Leave blank to keep the stored token" : "Leave blank to keep the stored key"
+    help := jira ? "Paste an Atlassian API token and the email you sign in with. The token is encrypted and never shown again; leave the field blank to keep the stored one."
+        : "Paste a personal API key from Linear’s Settings → Security & access. Issues are created as the key’s owner. The key is encrypted and never shown again; leave the field blank to keep the stored one."
+    return (
+        <div class={card()}>
+            <h2 class="text-sm font-semibold">Connection</h2>
+            <p class="text-xs text-on-surface-muted whitespace-normal">
+                {help + " "}
+                <button class="text-info hover:text-info-strong" onClick={() => {
+                    openExternalUrl(jira ? "https://id.atlassian.com/manage-profile/security" : "https://linear.app/settings/account/security")
+                }}>{jira ? "Create an API token" : "Create an API key"}</button>
+            </p>
+            {jira ? (
+                <div class="flex gap-3">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <label class={labelStyle()} htmlFor="jira-site">Site URL</label>
+                        <input id="jira-site" ariaLabel="Site URL" type="text" placeholder="https://your-site.atlassian.net" class={input()}
+                            disabled={locked} value={draft.text("site")} onInput={(v: string) => { edit("site",v) }} />
+                    </div>
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <label class={labelStyle()} htmlFor="jira-email">Account email</label>
+                        <input id="jira-email" ariaLabel="Account email" type="email" placeholder="ops@your-company.com" class={input()}
+                            disabled={locked} value={draft.text("email")} onInput={(v: string) => { edit("email",v) }} />
+                    </div>
+                </div>
+            ) : null}
+            <div class="flex flex-col">
+                <label class={labelStyle()} htmlFor={provider + "-token"}>{label + (hint == "" ? "" : " (stored: " + hint + ")")}</label>
+                <input id={provider + "-token"} ariaLabel={label} type="password" autoComplete="new-password" placeholder={placeholder}
+                    disabled={locked} class={input()} value={draft.text("credential")} onInput={(v: string) => { edit("credential",v) }} />
+            </div>
+        </div>
+    )
+}
+
+export func TrackerSection(org: string, token: string, instance: number, provider: string, raw: string, canEdit: bool, retry: () => void, changed: () => void) {
+    var scope = ""
+    var saved = Json {}
+    var draft = Json {}
+    var busy = ""
+    var failure = ""
+    var notice = ""
+    var disconnect = false
+    var version = 0
+    var options = Json {}
+    var requested = ""
+    var types = Json {}
+    var last = ""
+    var generation = 0
+    jira := provider == "jira"
+    title := trackerLabel(provider)
+    context := org + "/" + provider + "/" + instance + (canEdit ? "/write" : "/read")
+    initial := readJson(raw)
+    integration := initial.get("integration")
+    loadFailed := initial.text("error") != "" || !integration.exists() || (integration.present() && integration.kind() != "object")
+    if scope != context {
+        scope = context
+        saved = integration
+        draft = connectionFields(provider,saved)
+        failure = initial.text("error")
+        if loadFailed && failure == "" { failure = "Failed to load the " + title + " connection" }
+        busy = ""
+        notice = ""
+        disconnect = false
+        version = version + 1
+    }
+    connected := !loadFailed && saved.present()
+    request := context + "/" + version
+    // Load each list independently. An unavailable tracker must not block a
+    // credentials update or leave an old issue type selectable on a new project.
+    if requested != request {
+        ticket := request
+        requested = ticket
+        options = Json {}
+        if connected {
+            spawn (() => {
+                data := trackerOptions(org,token,provider,Json {})
+                if requested == ticket { options = data }
+            })()
+        }
+    }
+    project := draft.text("project")
+    lookup := request + "/" + project
+    if last != lookup {
+        last = lookup
+        types = Json {}
+        generation = generation + 1
+        if jira && connected && project != "" {
+            ticket := generation
+            selected := project
+            spawn (() => {
+                data := issueTypes(org,token,selected)
+                if generation == ticket { types = data }
+            })()
+        }
+    }
+    hasCredential := draft.text("credential") != ""
+    ready := jira ? draft.text("site") != "" && draft.text("email") != "" : connected || hasCredential
+    verify := connected || (hasCredential && ready)
+    locked := !canEdit || busy != "" || disconnect
+    submit := (action: string) => {
+        if scope != context || !canEdit || busy != "" || (action == "disconnect" && (!connected || !disconnect)) { return }
+        if (action == "save" && !ready) || (action == "verify" && !verify) { return }
+        busy = action
+        disconnect = false
+        failure = ""
+        notice = ""
+        fields := draft
+        spawn (() => {
+            result := changeConnection(org,token,provider,action,fields)
+            if scope != context { return }
+            busy = ""
+            failure = result.text("error")
+            if failure != "" { return }
+            notice = result.text("notice")
+            if action == "verify" { return }
+            saved = result.get("saved")
+            draft = connectionFields(provider,saved)
+            if action == "disconnect" && jira { draft = draft.merge(Json { site: fields.get("site"), email: fields.get("email") }) }
+            version = version + 1
+            changed()
+        })()
+    }
+    help := jira ? "What the “File a Jira issue” window opens preselected. Both lists come from Jira, so there is no key or id to look up." : "The team preselected when filing in Linear."
+    return (
+        <div class="flex flex-col w-full shrink-0">
+            <p class="mb-6 text-sm text-on-surface-muted whitespace-normal">
+                {"File findings (cost anomalies, orphaned resources, posture issues, expiring credentials, failed probes) as " + title + " issues linked to the finding. One " + (jira ? "Jira Cloud site" : "Linear workspace") + " per organization. Filing needs "}<code>{provider + ":write"}</code>{"; seeing what has already been filed needs "}<code>{provider + ":read"}</code>{jira ? "." : ". With Jira also connected, you pick the tracker when filing."}
+            </p>
+            <Feedback problem={failure} notice={notice} retry={loadFailed} onRetry={retry} />
+            {!loadFailed ? (
+                <div class="flex flex-col gap-8 shrink-0">
+                    <Connection provider={provider} saved={saved} draft={draft} locked={locked} edit={(name: string, value: string) => {
+                        if !locked { draft = draft.set(name,value) }
+                    }} />
+                    <div class={card()}>
+                        <h2 class="text-sm font-semibold">Defaults</h2>
+                        <p class="text-xs text-on-surface-muted whitespace-normal">{help + (connected ? "" : jira ? " Save the connection first to load them." : " Save the connection first to load it.")}</p>
+                        <div class="flex gap-3">
+                            <TrackerChoice id={jira ? "jira-project" : "linear-team"} label={jira ? "Project" : "Team"} choices={options.rows("rows")} field={jira ? "key" : "id"} selected={project}
+                                disabled={locked} onSelect={(v: string) => {
+                                    if !locked && v != project { draft = draft.merge(Json { project: v, issue: "" }) }
+                                }} />
+                            {jira ? (
+                                <TrackerChoice id="jira-issue-type" label="Issue type" choices={types.rows("rows")} field="id" selected={draft.text("issue")} disabled={locked || project == ""}
+                                    onSelect={(v: string) => { if !locked { draft = draft.set("issue",v) } }} />
+                            ) : <div class="flex-1" />}
+                        </div>
+                    </div>
+                    <Acknowledgement provider={provider} title={title} value={draft.flag("acknowledge")} disabled={locked}
+                        change={(value: bool) => { if !locked { draft = draft.set("acknowledge",value) } }} />
+                    {canEdit && disconnect ? (
+                        <ConfirmChange question={"Disconnect " + title + "? Issues already filed keep their links."} action="Disconnect" cancel={() => { disconnect = false }} confirm={() => { submit("disconnect") }} />
+                    ) : canEdit ? (
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button class={primary()} disabled={locked || !ready} onClick={() => { submit("save") }}>{busy == "save" ? "Saving…" : connected ? "Save changes" : "Connect " + title}</button>
+                            <button class={secondary()} disabled={locked || !verify} onClick={() => { submit("verify") }}>{busy == "verify" ? "Checking…" : "Verify"}</button>
+                            {connected ? <button class="px-3 py-1.5 text-sm font-medium text-danger hover:text-danger-strong" disabled={locked} onClick={() => { disconnect = true }}>Disconnect</button> : null}
+                        </div>
+                    ) : null}
+                    <WebhookSetup org={org} token={token} provider={provider} scope={request} status={saved} connected={connected} canEdit={canEdit} locked={busy != "" || disconnect} changed={changed} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

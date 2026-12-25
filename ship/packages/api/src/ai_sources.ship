@@ -1,0 +1,705 @@
+import { includes } from "std/collections"
+import { buildAad, encrypt, uuid } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, max, min } from "std/math"
+import { classifyIp } from "std/net"
+import { testPattern } from "std/regex"
+import { SqlDb } from "std/sql"
+import { indexOf, len, replace, startsWith, substring, toLower, trim, trimEndChars } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ClientReply, Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { aiSetupProblem, aiTallyResult, countAiRequest, newAiTally } from "@infrawrench/ship-plugin-base"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { attributeDays, attributionStats, noteCollection, spendByCaller } from "./ai_attribution"
+import { currentMillis, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { addressOf } from "./cost_exports"
+import { viewOf } from "./cost_rows"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, openSecret, refusal, refused, rowsOrLog } from "./found"
+import { accepted, ask } from "./outbound"
+import { accountPlugin, callProvider } from "./provider_call"
+import { isTrue } from "./team"
+import { Batch, changeIn, together } from "./trials"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+
+// Where AI request logs come from, which of their metadata names a caller, and
+// the reading of them. A request log is never corrected afterwards, so each
+// finished day is read once.
+
+const DAY = 86400000
+const HOUR = 3600000
+const LEASE = 1800000
+const PER_ROUND = 2
+const DAYS_PER_ROUND = 7
+// Logs arrive minutes to hours after the day they are about.
+const SETTLE = 10800000
+const MOST_SOURCES = 25
+const MOST_DIMENSIONS = 6
+const MOST_KEYS = 8
+const LONGEST_LOOKBACK = 90
+const KEY_SHAPE = "^[a-z][a-z0-9_-]{0,31}$"
+const DAY_SHAPE = "^\\d{4}-\\d{2}-\\d{2}$"
+
+const LITELLM = "litellm-spend-logs"
+const LITELLM_HELP = "https://docs.litellm.ai/docs/proxy/cost_tracking"
+const LITELLM_DAYS = 90
+const LITELLM_PAGE = 1000
+const LITELLM_PAGES = 200
+
+func nothing() Json { return jsonValue(null) }
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : nothing() }
+func dayOf(ms: number) string { return substring(isoFromMillis(ms), 0, 10) }
+func startOf(day: string) number { return isoMillis(day + "T00:00:00Z") }
+func dayPlus(day: string, n: number) string { return dayOf(startOf(day) + n * DAY) }
+func isDay(text: string) bool { return testPattern(DAY_SHAPE, "", text) && finite(startOf(text)) && dayOf(startOf(text)) == text }
+
+// ---------------------------------------------------------------------------
+// Kinds of source
+// ---------------------------------------------------------------------------
+
+func kindOf(plugin: Plugin, id: string) Json {
+    for kind in plugin.manifest.get("aiRequestLogs").rows("sourceKinds") { if kind.text("id") == id { return kind } }
+    return nothing()
+}
+
+func kindFor(services: ApiServices, pluginId: string, id: string) Json {
+    return match accountPlugin(services, pluginId) { plugin: Plugin => kindOf(plugin, id), _ => nothing() }
+}
+
+func sourceKinds(services: ApiServices, orgId: string) Outcome {
+    accounts := findRows(services.db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name ASC", [jsonValue(orgId)])
+    if accounts.problem != "" { return broken("[ai] accounts", accounts.problem) }
+    var out: Json[] = []
+    for plugin in (services.plugins ?? installedPlugins()).values() {
+        id := plugin.manifest.text("id")
+        for kind in plugin.manifest.get("aiRequestLogs").rows("sourceKinds") {
+            var mine: Json[] = []
+            for account in accounts.rows { if account.text("plugin_id") == id { mine.push(Json { id: account.get("id"), name: account.get("display_name") }) } }
+            out.push(Json {
+                kind: "plugin", pluginId: id, pluginName: plugin.manifest.get("displayName"), sourceKindId: kind.get("id"), label: kind.get("label"), description: kind.get("description"),
+                locationLabel: kind.get("locationLabel"), maxHistoryDays: kind.get("maxHistoryDays"), queriesBillable: kind.flag("queriesBillable"), acceptsPrefix: kind.flag("acceptsPrefix"),
+                helpUrl: orNull(kind.text("helpUrl")), accounts: mine
+            })
+        }
+    }
+    var none: Json[] = []
+    out.push(Json {
+        kind: "litellm", pluginId: null, pluginName: null, sourceKindId: LITELLM, label: "LiteLLM proxy spend logs",
+        description: "Reads /spend/logs/v2 from a LiteLLM proxy you run, with an admin key, and splits the spend of the providers behind it by team, user, key alias or any metadata your callers send.",
+        locationLabel: "Proxy URL", maxHistoryDays: LITELLM_DAYS, queriesBillable: false, acceptsPrefix: false, helpUrl: LITELLM_HELP, accounts: none
+    })
+    return done(Json { sourceKinds: out })
+}
+
+func locations(services: ApiServices, orgId: string, accountId: string, kindId: string) Outcome {
+    account := findRow(services.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)])
+    if account.problem != "" { return broken("[ai] account", account.problem) }
+    if !account.row.present() { return refused(404, "Account not found") }
+    var none: Json[] = []
+    if !kindFor(services, account.row.text("plugin_id"), kindId).present() { return done(Json { locations: none }) }
+    reply := callProvider(services, orgId, accountId, "listAiRequestLogLocations", [jsonValue(accountId), jsonValue(kindId)])
+    if !replyOk(reply) { return refused(502, "Could not list locations: " + replyError(reply)) }
+    return done(Json { locations: replyJson(reply) })
+}
+
+// ---------------------------------------------------------------------------
+// Sources
+// ---------------------------------------------------------------------------
+
+const SOURCES = "SELECT s.*, CAST(s.collected_through AS TEXT) AS through, a.display_name AS account_name FROM ai_request_sources s LEFT JOIN accounts a ON a.id = s.account_id WHERE s.organization_id = $1"
+
+func sourceView(row: Json) Json {
+    return Json {
+        id: row.get("id"), name: row.get("name"), kind: row.text("kind") == "litellm" ? "litellm" : "plugin", pluginId: row.get("plugin_id"), accountId: row.get("account_id"),
+        accountName: row.get("account_name"), sourceKindId: row.get("source_kind_id"), location: jsonColumn(row, "location"), enabled: isTrue(row, "enabled"), lookbackDays: row.get("lookback_days"),
+        baseUrl: row.get("base_url"), hasApiKey: row.text("encrypted_api_key") != "", collectedThrough: orNull(row.text("through")), lastRunAt: timeOrNull(row, "last_run_at"),
+        nextRunAt: timeOrNull(row, "next_run_at"), lastError: row.get("last_error"), lastErrorHelpUrl: row.get("last_error_help_url"), failureCount: row.num("failure_count"),
+        observedMetadataKeys: jsonColumn(row, "observed_metadata_keys"), lastQueryBytesScanned: row.get("last_query_bytes_scanned"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func sourceRow(db: SqlDb, orgId: string, id: string) Outcome {
+    found := findRow(db, SOURCES + " AND s.id = $2", [jsonValue(orgId), jsonValue(id)])
+    if found.problem != "" { return broken("[ai] source", found.problem) }
+    return found.row.present() ? done(found.row) : refused(404, "source not found")
+}
+
+func oneSource(db: SqlDb, orgId: string, id: string) Outcome {
+    found := sourceRow(db, orgId, id)
+    return found.problem != "" ? found : done(sourceView(found.value))
+}
+
+func shapeProblem(body: Json) string {
+    if body.get("name").kind() != "string" { return "name must be a string" }
+    if !includes(["plugin", "litellm"], body.text("kind")) { return "kind must be \"plugin\" or \"litellm\"" }
+    if body.get("sourceKindId").kind() != "string" { return "sourceKindId must be a string" }
+    if body.get("location").present() && body.get("location").kind() != "object" { return "location must be an object of strings" }
+    if body.get("enabled").kind() != "boolean" { return "enabled must be a boolean" }
+    return body.get("lookbackDays").kind() != "number" ? "lookbackDays must be a number" : ""
+}
+
+// What was sent, checked, as the columns it fills.
+func readSource(services: ApiServices, orgId: string, body: Json) Outcome {
+    bad := (problem: string) => refused(400, problem)
+    kind := body.text("kind")
+    given := body.get("location").present() ? body.get("location") : Json {}
+    name := trim(body.text("name"))
+    if name == "" || len(name) > 120 { return bad("name must be 1-120 characters") }
+    var location = Json {}
+    for key in given.keys() {
+        value := given.get(key)
+        if value.kind() != "string" { continue }
+        if len(key) > 64 || len(value.asText()) > 1024 { return bad("location value too long") }
+        location = location.set(key, value)
+    }
+    if location.keys().length > 16 { return bad("too many location keys") }
+    lookback := floor(body.num("lookbackDays"))
+    if !(lookback >= 1 && lookback <= LONGEST_LOOKBACK) { return bad("lookbackDays must be 1-" + LONGEST_LOOKBACK) }
+    kindId := body.text("sourceKindId")
+    base := Json { name, kind, source_kind_id: kindId, enabled: body.flag("enabled") }
+
+    if kind == "litellm" {
+        if kindId != LITELLM { return bad("sourceKindId must be \"" + LITELLM + "\"") }
+        to := addressOf(trimEndChars(trim(body.text("baseUrl")), "/"), "baseUrl")
+        if to.problem != "" { return bad(to.problem) }
+        if testPattern("^[0-9.]+$|:", "", to.host) && classifyIp(to.host) != "public" { return bad("baseUrl points at a private or reserved address") }
+        var path = to.path
+        for mark in ["?", "#"] { if indexOf(path, mark) >= 0 { path = substring(path, 0, indexOf(path, mark)) } }
+        return done(base.merge(Json { plugin_id: null, account_id: null, location: Json {}, lookback_days: min(lookback, LITELLM_DAYS), base_url: to.origin + trimEndChars(path, "/") }))
+    }
+    if body.text("accountId") == "" { return bad("accountId is required") }
+    account := findRow(services.db, "SELECT id, plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [body.get("accountId"), jsonValue(orgId)])
+    if account.problem != "" { return broken("[ai] account", account.problem) }
+    if !account.row.present() { return refused(404, "account not found") }
+    offered := kindFor(services, account.row.text("plugin_id"), kindId)
+    if !offered.present() { return bad("this account's provider has no request-log source \"" + kindId + "\"") }
+    return done(base.merge(Json { plugin_id: account.row.get("plugin_id"), account_id: account.row.get("id"), location, lookback_days: min(lookback, offered.num("maxHistoryDays")), base_url: null }))
+}
+
+struct Sealed {
+    text: Json
+    iv: Json
+    problem: string
+}
+
+func keyAad(id: string) string { return buildAad("ai_request_source", id, "api_key") }
+
+func sealKey(services: ApiServices, id: string, key: string) Sealed {
+    return match encrypt(key, services.encryptionKey, keyAad(id)) {
+        ok(sealed) => Sealed { text: jsonValue(sealed.ciphertext), iv: jsonValue(sealed.iv), problem: "" },
+        err(e) => Sealed { text: nothing(), iv: nothing(), problem: e.message },
+    }
+}
+
+func createSource(ctx: RouteContext, orgId: string) Outcome {
+    services := ctx.services
+    if shapeProblem(ctx.bodyJson) != "" { return refused(400, shapeProblem(ctx.bodyJson)) }
+    held := findRow(services.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM ai_request_sources WHERE organization_id = $1", [jsonValue(orgId)])
+    if held.problem != "" { return broken("[ai] sources", held.problem) }
+    if held.row.num("n") >= MOST_SOURCES { return refused(400, "an organization can have at most " + MOST_SOURCES + " sources") }
+    read := readSource(services, orgId, ctx.bodyJson)
+    if read.problem != "" { return read }
+    want := read.value
+    id := uuid()
+    var sealed = Sealed { text: nothing(), iv: nothing(), problem: "" }
+    if want.text("kind") == "litellm" {
+        key := trim(ctx.bodyJson.text("apiKey"))
+        if key == "" { return refused(400, "apiKey is required for a LiteLLM source") }
+        sealed = sealKey(services, id, key)
+        if sealed.problem != "" { return broken("[ai] key", sealed.problem) }
+    }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    made := findRow(
+        services.db,
+        "INSERT INTO ai_request_sources (id, organization_id, name, kind, plugin_id, account_id, source_kind_id, location, enabled, lookback_days, base_url, encrypted_api_key, api_key_iv, next_run_at, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id",
+        [
+            jsonValue(id), jsonValue(orgId), want.get("name"), want.get("kind"), want.get("plugin_id"), want.get("account_id"), want.get("source_kind_id"), jsonValue(want.get("location").encode()), want.get("enabled"),
+            want.get("lookback_days"), want.get("base_url"), sealed.text, sealed.iv, want.flag("enabled") ? now : nothing(), orNull(ctx.principal.userId), now, now
+        ]
+    )
+    if made.problem != "" { return broken("[ai] new source", made.problem) }
+    recordAuditEvent(services, orgId, ctx.principal, "ai_request_source.create", "ai_request_source", id, Json { name: want.get("name"), kind: want.get("kind"), sourceKindId: want.get("source_kind_id") })
+    return oneSource(services.db, orgId, id)
+}
+
+// Without regard to order, which the database does not keep.
+func samePlace(a: Json, b: Json) bool {
+    if a.keys().length != b.keys().length { return false }
+    for key in a.keys() { if !b.get(key).exists() || a.text(key) != b.text(key) { return false } }
+    return true
+}
+
+func changeSource(ctx: RouteContext, orgId: string, id: string) Outcome {
+    services := ctx.services
+    if shapeProblem(ctx.bodyJson) != "" { return refused(400, shapeProblem(ctx.bodyJson)) }
+    found := sourceRow(services.db, orgId, id)
+    if found.problem != "" { return found }
+    read := readSource(services, orgId, ctx.bodyJson)
+    if read.problem != "" { return read }
+    before := found.value
+    want := read.value
+    var text = before.get("encrypted_api_key")
+    var iv = before.get("api_key_iv")
+    if want.text("kind") == "litellm" {
+        key := trim(ctx.bodyJson.text("apiKey"))
+        if key != "" {
+            sealed := sealKey(services, id, key)
+            if sealed.problem != "" { return broken("[ai] key", sealed.problem) }
+            text = sealed.text
+            iv = sealed.iv
+        } else if before.text("encrypted_api_key") == "" {
+            return refused(400, "apiKey is required for a LiteLLM source")
+        }
+    } else {
+        text = nothing()
+        iv = nothing()
+    }
+    // Another place has another history.
+    moved := before.text("account_id") != want.text("account_id") || before.text("source_kind_id") != want.text("source_kind_id") || before.text("base_url") != want.text("base_url") || !samePlace(jsonColumn(before, "location"), want.get("location"))
+    fresh := want.flag("enabled") && (moved || !isTrue(before, "enabled"))
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    next := !want.flag("enabled") ? nothing() : (fresh ? now : timeOrNull(before, "next_run_at"))
+    changed := findRow(
+        services.db,
+        "UPDATE ai_request_sources SET name = $3, kind = $4, plugin_id = $5, account_id = $6, source_kind_id = $7, location = $8, enabled = $9, lookback_days = $10, base_url = $11, encrypted_api_key = $12, api_key_iv = $13, next_run_at = $14, failure_count = $15, updated_at = $16" + (moved ? ", collected_through = NULL" : "") + " WHERE id = $1 AND organization_id = $2 RETURNING id",
+        [
+            jsonValue(id), jsonValue(orgId), want.get("name"), want.get("kind"), want.get("plugin_id"), want.get("account_id"), want.get("source_kind_id"), jsonValue(want.get("location").encode()), want.get("enabled"),
+            want.get("lookback_days"), want.get("base_url"), text, iv, next, jsonValue(fresh ? 0 : before.num("failure_count")), now
+        ]
+    )
+    if changed.problem != "" { return broken("[ai] source", changed.problem) }
+    if !changed.row.present() { return refused(404, "source not found") }
+    recordAuditEvent(services, orgId, ctx.principal, "ai_request_source.update", "ai_request_source", id, Json { name: want.get("name"), enabled: want.get("enabled") })
+    return oneSource(services.db, orgId, id)
+}
+
+// Metadata nobody had mapped was not kept, so a new dimension needs history read
+// again.
+func readAgain(ctx: RouteContext, orgId: string, id: string) Outcome {
+    since := ctx.bodyJson.get("from").kind() == "string" ? ctx.bodyJson.text("from") : ""
+    if !isDay(since) { return refused(400, "from must be YYYY-MM-DD") }
+    found := sourceRow(ctx.db, orgId, id)
+    if found.problem != "" { return found }
+    if !isTrue(found.value, "enabled") { return refused(400, "enable the source before re-collecting") }
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    changed := findRow(ctx.db, "UPDATE ai_request_sources SET collected_through = $3, next_run_at = $4, failure_count = 0, updated_at = $5 WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(dayPlus(since, -1)), now, now])
+    if changed.problem != "" { return broken("[ai] source", changed.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "ai_request_source.recollect", "ai_request_source", id, Json {}.set("from", jsonValue(since)))
+    return oneSource(ctx.db, orgId, id)
+}
+
+// ---------------------------------------------------------------------------
+// Dimensions
+// ---------------------------------------------------------------------------
+
+func dimensionView(row: Json) Json {
+    return Json { id: row.get("id"), key: row.get("key"), label: row.get("label"), metadataKeys: jsonColumn(row, "metadata_keys"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at") }
+}
+
+func dimensionRows(db: SqlDb, orgId: string) Outcome {
+    read := findRows(db, "SELECT * FROM ai_attribution_dimensions WHERE organization_id = $1 ORDER BY created_at ASC, id ASC", [jsonValue(orgId)])
+    if read.problem != "" { return broken("[ai] dimensions", read.problem) }
+    var out: Json[] = []
+    for row in read.rows { out.push(dimensionView(row)) }
+    return done(Json { dimensions: out })
+}
+
+// Add a dimension, or change the one with this id.
+func saveDimension(ctx: RouteContext, orgId: string, id: string) Outcome {
+    body := ctx.bodyJson
+    bad := (problem: string) => refused(400, problem)
+    if body.get("key").kind() != "string" { return bad("key must be a string") }
+    if body.get("label").kind() != "string" { return bad("label must be a string") }
+    if body.get("metadataKeys").kind() != "array" { return bad("metadataKeys must be an array of strings") }
+    for item in body.rows("metadataKeys") { if item.kind() != "string" { return bad("metadataKeys must be an array of strings") } }
+    key := toLower(trim(body.text("key")))
+    if !testPattern(KEY_SHAPE, "", key) { return bad("key must start with a letter and use only a-z, 0-9, _ and - (max 32)") }
+    label := trim(body.text("label"))
+    if label == "" || len(label) > 60 { return bad("label must be 1-60 characters") }
+    var keys: string[] = []
+    for item in body.rows("metadataKeys") { if trim(item.asText()) != "" && !includes(keys, trim(item.asText())) { keys.push(trim(item.asText())) } }
+    if keys.length == 0 || keys.length > MOST_KEYS { return bad("metadataKeys must list 1-" + MOST_KEYS + " keys") }
+    for k in keys { if len(k) > 256 { return bad("metadata keys are at most 256 characters") } }
+
+    held := dimensionRows(ctx.db, orgId)
+    if held.problem != "" { return held }
+    var mine = false
+    var taken = false
+    for d in held.value.rows("dimensions") {
+        if d.text("id") == id { mine = true } else if d.text("key") == key { taken = true }
+    }
+    if id != "" && !mine { return refused(404, "dimension not found") }
+    if id == "" && held.value.rows("dimensions").length >= MOST_DIMENSIONS { return bad("an organization can map at most " + MOST_DIMENSIONS + " dimensions") }
+    if taken { return bad("a dimension with key \"" + key + "\" already exists") }
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    fields := [jsonValue(id != "" ? id : uuid()), jsonValue(orgId), jsonValue(key), jsonValue(label), jsonValue(jsonValue(keys).encode()), now]
+    saved := findRow(
+        ctx.db,
+        id != "" ? "UPDATE ai_attribution_dimensions SET key = $3, label = $4, metadata_keys = $5, updated_at = $6 WHERE id = $1 AND organization_id = $2 RETURNING *" : "INSERT INTO ai_attribution_dimensions (id, organization_id, key, label, metadata_keys, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING *",
+        fields
+    )
+    // Somebody else was quicker.
+    if alreadyThere(saved.problem) { return bad("a dimension with key \"" + key + "\" already exists") }
+    if saved.problem != "" { return broken("[ai] dimension", saved.problem) }
+    if !saved.row.present() { return refused(404, "dimension not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, id != "" ? "ai_dimension.update" : "ai_dimension.create", "ai_dimension", saved.row.text("id"), Json { key, metadataKeys: keys })
+    return done(dimensionView(saved.row))
+}
+
+func removeOne(ctx: RouteContext, orgId: string, table: string, what: string, action: string) HttpReply {
+    id := paramOf(ctx, "id")
+    gone := findRow(ctx.db, "DELETE FROM " + table + " WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(id), jsonValue(orgId)])
+    if gone.problem != "" { return refusal(broken("[ai] " + what, gone.problem)) }
+    if !gone.row.present() { return jsonError(404, what + " not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, action + ".delete", action, id, Json {})
+    return httpJson(200, Json {}.set("ok", jsonValue(true)), Json {})
+}
+
+// ---------------------------------------------------------------------------
+// LiteLLM
+// ---------------------------------------------------------------------------
+
+func plainFields(into: Json, given: Json) Json {
+    var out = into
+    if given.kind() == "object" { for key in given.keys() { if includes(["string", "number", "boolean"], given.get(key).kind()) { out = out.set(key, given.get(key)) } } }
+    return out
+}
+
+func truthy(value: Json) bool { return value.present() && !(value.kind() == "string" && value.asText() == "") }
+
+// A request in the shared shape, or nothing for one that failed or was answered
+// from the cache: nobody is billed for either.
+export func liteLlmRequest(row: Json) Json {
+    if row.text("status") != "" && row.text("status") != "success" { return nothing() }
+    if toLower(row.text("cache_hit")) == "true" || row.flag("cache_hit") { return nothing() }
+    given := jsonColumn(row, "metadata")
+    // What the caller sent wins over what the proxy knows about their key.
+    var metadata = plainFields(Json {}, given)
+    for key in ["team_id", "user", "end_user", "model_group"] { if truthy(row.get(key)) { metadata = metadata.set(key, row.get(key)) } }
+    if row.get("request_tags").kind() == "array" { for tag in row.rows("request_tags") { if tag.kind() == "string" && tag.asText() != "" { metadata = metadata.set("tag:" + tag.asText(), jsonValue("true")) } } }
+    if given.kind() == "object" { metadata = plainFields(plainFields(metadata, given.get("requester_metadata")), given.get("spend_logs_metadata")) }
+    at := isoMillis(row.text("startTime"))
+    spend := row.get("spend")
+    return Json {
+        timestamp: row.text("startTime") != "" && finite(at) ? jsonValue(isoFromMillis(at)) : nothing(), provider: row.text("custom_llm_provider"), model: row.text("model"),
+        inputTokens: row.get("prompt_tokens"), outputTokens: row.get("completion_tokens"), reportedCost: spend.kind() == "number" ? spend : nothing(), reportedCurrency: "USD", metadata
+    }
+}
+
+func liteLlmDay(services: ApiServices, baseUrl: string, key: string, day: string, metadataKeys: string[]) ClientReply {
+    tally := newAiTally(day, metadataKeys)
+    var degraded = false
+    var page = 1
+    for true {
+        if page > LITELLM_PAGES {
+            degraded = true
+            break
+        }
+        from_ := replace(encodeUrlComponent(day + " 00:00:00"), "%20", "+")
+        to_ := replace(encodeUrlComponent(day + " 23:59:59"), "%20", "+")
+        reply := ask(services, Json {
+            method: "GET", url: baseUrl + "/spend/logs/v2?start_date=" + from_ + "&end_date=" + to_ + "&page=" + page + "&page_size=" + LITELLM_PAGE + "&sort_by=startTime&sort_order=asc",
+            headers: Json { authorization: "Bearer " + key, accept: "application/json" }, timeoutMs: 120000, maxBytes: 67108864
+        })
+        status := reply.num("status")
+        if status == 401 || status == 403 { return ClientReply.Ok(aiSetupProblem("The LiteLLM proxy rejected the key: use an admin (master) key or one allowed to read spend logs.", LITELLM_HELP)) }
+        if status == 404 { return ClientReply.Ok(aiSetupProblem("This LiteLLM proxy has no /spend/logs/v2 endpoint: upgrade the proxy, and check that spend logs are stored (a database is configured).", LITELLM_HELP)) }
+        if status == 0 { return ClientReply.Err("LiteLLM did not answer: " + reply.text("error"), 502) }
+        if !accepted(reply) { return ClientReply.Err("LiteLLM /spend/logs/v2 returned " + status, 502) }
+        body := readJson(reply.text("body"))
+        // Read as an empty day, a page that is not JSON would lose the day.
+        if body.kind() != "object" { return ClientReply.Err("LiteLLM /spend/logs/v2 did not answer with JSON", 502) }
+        rows := body.rows("data")
+        for row in rows {
+            request := liteLlmRequest(row)
+            if request.present() { countAiRequest(tally, request) }
+        }
+        if rows.length < LITELLM_PAGE || page >= body.num("total_pages") { break }
+        page = page + 1
+    }
+    return ClientReply.Ok(aiTallyResult(tally, degraded))
+}
+
+// ---------------------------------------------------------------------------
+// Reading what is due
+// ---------------------------------------------------------------------------
+
+// The finished days still to read, oldest first.
+export func daysToRead(through: string, lookback: number, history: number, nowMs: number) string[] {
+    today := dayOf(nowMs)
+    last := dayOf(nowMs - SETTLE - DAY)
+    oldest := dayPlus(today, -max(1, history))
+    var day = through != "" ? dayPlus(through, 1) : dayPlus(today, -lookback)
+    if day < oldest { day = oldest }
+    var out: string[] = []
+    for day <= last && out.length < DAYS_PER_ROUND {
+        out.push(day)
+        day = dayPlus(day, 1)
+    }
+    return out
+}
+
+func keepRequests(services: ApiServices, source: Json, day: string, aggregates: Json[]) string {
+    at := jsonValue(isoFromMillis(currentMillis(services)))
+    count := (row: Json, field: string) => jsonValue(max(0, floor(row.num(field))))
+    return together(services.db, (batch: Batch) => {
+        for a in aggregates {
+            changeIn(
+                batch,
+                "INSERT INTO ai_request_daily (organization_id, source_id, day, collected_at, provider, model, metadata, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost, reported_cost_known, reported_currency) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                [
+                    source.get("organization_id"), source.get("id"), jsonValue(day), at, jsonValue(a.text("provider")), jsonValue(a.text("model")), jsonValue(a.get("metadata").encode()), count(a, "requests"), count(a, "inputTokens"),
+                    count(a, "outputTokens"), count(a, "cacheReadTokens"), count(a, "cacheWriteTokens"), count(a, "reasoningTokens"), jsonValue(a.num("reportedCost")), jsonValue(a.get("reportedCost").kind() == "number" ? 1 : 0), jsonValue(a.text("reportedCurrency"))
+                ]
+            )
+        }
+    })
+}
+
+struct Reader {
+    history: number
+    key: string
+    problem: string
+    // Only the customer can put it right.
+    setup: bool
+}
+
+func cannot(problem: string, setup: bool) Reader { return Reader { history: 0, key: "", problem, setup } }
+
+func readerOf(services: ApiServices, source: Json) Reader {
+    if source.text("kind") == "litellm" {
+        if source.text("encrypted_api_key") == "" || source.text("base_url") == "" { return cannot("The LiteLLM key or URL is missing.", true) }
+        opened := openSecret(source.text("encrypted_api_key"), source.text("api_key_iv"), services.encryptionKey, keyAad(source.text("id")))
+        if opened.problem != "" { eprintln("[ai] the key of source " + source.text("id") + ": " + opened.problem) }
+        return opened.problem != "" || opened.text == "" ? cannot("The LiteLLM key or URL is missing.", true) : Reader { history: LITELLM_DAYS, key: opened.text, problem: "", setup: false }
+    }
+    if source.text("account_id") == "" { return cannot("This source's account was removed.", true) }
+    account := findRow(services.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [source.get("account_id"), source.get("organization_id")])
+    if account.problem != "" { return cannot(account.problem, false) }
+    if !account.row.present() { return cannot("Account not found", false) }
+    return match accountPlugin(services, account.row.text("plugin_id")) {
+        plugin: Plugin => {
+            kind := kindOf(plugin, source.text("source_kind_id"))
+            return kind.present() ? Reader { history: kind.num("maxHistoryDays"), key: "", problem: "", setup: false } : cannot("The " + plugin.manifest.text("displayName") + " plugin no longer offers this request-log source.", true)
+        },
+        _ => cannot("This provider is not installed.", false),
+    }
+}
+
+func readSourceDays(services: ApiServices, source: Json) void {
+    db := services.db
+    id := source.text("id")
+    orgId := source.text("organization_id")
+    var keys: string[] = []
+    for row in rowsOrLog(db, "[ai] dimensions", "SELECT metadata_keys FROM ai_attribution_dimensions WHERE organization_id = $1 ORDER BY created_at, id", [jsonValue(orgId)]) {
+        for key in stringsOf(jsonColumn(row, "metadata_keys")) { if !includes(keys, key) { keys.push(key) } }
+    }
+    reader := readerOf(services, source)
+    var problem = reader.problem
+    var setup = reader.setup
+    var helpUrl = ""
+    var observed = jsonColumn(source, "observed_metadata_keys")
+    var scanned = -1
+    var read: string[] = []
+    days := problem == "" ? daysToRead(source.text("through"), source.num("lookback_days"), reader.history, currentMillis(services)) : read
+    for day in days {
+        reply := source.text("kind") == "litellm"
+            ? liteLlmDay(services, source.text("base_url"), reader.key, day, keys)
+            : callProvider(services, orgId, source.text("account_id"), "fetchAiRequestLogs", [source.get("account_id"), Json { sourceKindId: source.get("source_kind_id"), location: jsonColumn(source, "location"), day, metadataKeys: keys }])
+        if !replyOk(reply) {
+            problem = replyError(reply) != "" ? replyError(reply) : "Unknown error"
+            break
+        }
+        got := replyJson(reply)
+        if got.text("setupError") != "" {
+            problem = got.text("setupError")
+            helpUrl = got.text("helpUrl")
+            setup = true
+            break
+        }
+        problem = keepRequests(services, source, day, got.rows("aggregates"))
+        if problem == "" { problem = noteCollection(services, orgId, day, id, Json { requests: got.num("requests"), skipped: got.num("skipped"), degraded: got.flag("degraded"), truncated: got.flag("truncated") }) }
+        if problem != "" { break }
+        if got.get("observedMetadataKeys").keys().length > 0 { observed = got.get("observedMetadataKeys") }
+        if got.get("queryBytesScanned").kind() == "number" { scanned = max(0, scanned) + got.num("queryBytesScanned") }
+        read.push(day)
+        _kept := rowsOrLog(db, "[ai] source " + id, "UPDATE ai_request_sources SET collected_through = $1 WHERE id = $2 RETURNING id", [jsonValue(day), jsonValue(id)])
+    }
+
+    nowMs := currentMillis(services)
+    now := jsonValue(isoFromMillis(nowMs))
+    if problem != "" {
+        eprintln("[ai] source " + id + " failed: " + problem)
+        failures := source.num("failure_count") + 1
+        var wait = HOUR
+        for i := 1; i < failures && wait < DAY; i++ { wait = wait * 2 }
+        _failed := rowsOrLog(
+            db, "[ai] source " + id,
+            "UPDATE ai_request_sources SET last_run_at = $1, next_run_at = $2, failure_count = $3, last_error = $4, last_error_help_url = $5, updated_at = $6 WHERE id = $7 AND enabled = true RETURNING id",
+            [now, jsonValue(isoFromMillis(nowMs + (setup ? 12 * HOUR : min(wait, DAY)))), jsonValue(failures), jsonValue(substring(problem, 0, min(len(problem), 2000))), startsWith(helpUrl, "https://") ? jsonValue(helpUrl) : nothing(), now, jsonValue(id)]
+        )
+    } else {
+        // More to read comes round again soon.
+        wait := days.length >= DAYS_PER_ROUND ? 60000 : 6 * HOUR
+        var args = [now, jsonValue(isoFromMillis(nowMs + wait)), jsonValue(observed.encode()), now, jsonValue(id)]
+        if scanned >= 0 { args.push(jsonValue(min(scanned, 2147483647))) }
+        _done := rowsOrLog(
+            db, "[ai] source " + id,
+            "UPDATE ai_request_sources SET last_run_at = $1, next_run_at = $2, failure_count = 0, last_error = NULL, last_error_help_url = NULL, observed_metadata_keys = $3, updated_at = $4" + (scanned >= 0 ? ", last_query_bytes_scanned = $6" : "") + " WHERE id = $5 AND enabled = true RETURNING id",
+            args
+        )
+    }
+    if read.length > 0 { attributeDays(services, orgId, read) }
+}
+
+export func readAiSources(services: ApiServices) void {
+    now := isoFromMillis(currentMillis(services))
+    due := rowsOrLog(services.db, "[ai] due sources", "SELECT id FROM ai_request_sources WHERE enabled = true AND next_run_at IS NOT NULL AND next_run_at <= $1 ORDER BY next_run_at ASC, id ASC LIMIT " + PER_ROUND, [jsonValue(now)])
+    for row in due {
+        at := currentMillis(services)
+        claimed := rowsOrLog(
+            services.db, "[ai] claim", "UPDATE ai_request_sources SET next_run_at = $1 WHERE id = $2 AND enabled = true AND next_run_at <= $3 RETURNING *, CAST(collected_through AS TEXT) AS through",
+            [jsonValue(isoFromMillis(at + LEASE)), row.get("id"), jsonValue(isoFromMillis(at))]
+        )
+        for source in claimed { readSourceDays(services, source) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+func answer(outcome: Outcome, status: number) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(status, outcome.value, Json {}) }
+
+struct Range {
+    first: string
+    last: string
+    ok: bool
+}
+
+func rangeOf(ctx: RouteContext) Range {
+    now := currentMillis(ctx.services)
+    first := ctx.req.queryParam("from") != "" ? ctx.req.queryParam("from") : dayOf(now - 29 * DAY)
+    last := ctx.req.queryParam("to") != "" ? ctx.req.queryParam("to") : dayOf(now)
+    return Range { first, last, ok: isDay(first) && isDay(last) && first <= last && startOf(last) - startOf(first) <= 400 * DAY }
+}
+
+const BAD_RANGE = "from/to must be YYYY-MM-DD, from <= to, at most 400 days"
+
+func reattribute(ctx: RouteContext, orgId: string) HttpReply {
+    first := ctx.bodyJson.get("from").kind() == "string" ? ctx.bodyJson.text("from") : ""
+    last := ctx.bodyJson.get("to").kind() == "string" ? ctx.bodyJson.text("to") : ""
+    if !isDay(first) || !isDay(last) || first > last { return jsonError(400, "from/to must be YYYY-MM-DD with from <= to") }
+    if startOf(last) - startOf(first) > 91 * DAY { return jsonError(400, "at most 92 days at a time") }
+    var days: string[] = []
+    for day := first; day <= last; day = dayPlus(day, 1) { days.push(day) }
+    attributeDays(ctx.services, orgId, days)
+    return httpJson(200, Json { days: days.length }.set("ok", jsonValue(true)), Json {})
+}
+
+export func aiAttributionRoutes() Route[] {
+    route := (method: string, path: string, permission: string, handler: async (ctx: RouteContext, orgId: string) => HttpReply) => Route {
+        method, pattern: "/api/org/:orgId/ai-attribution" + path, auth: "org", permission, handler: (ctx: RouteContext) => handler(ctx, paramOf(ctx, "orgId"))
+    }
+    return [
+        route("GET", "/source-kinds", "costs:read", (ctx: RouteContext, orgId: string) => answer(sourceKinds(ctx.services, orgId), 200)),
+        route("GET", "/locations", "org:settings:write", (ctx: RouteContext, orgId: string) => {
+            accountId := ctx.req.queryParam("accountId")
+            kindId := ctx.req.queryParam("sourceKindId")
+            return accountId == "" || kindId == "" ? jsonError(400, "accountId and sourceKindId are required") : answer(locations(ctx.services, orgId, accountId, kindId), 200)
+        }),
+        route("GET", "/sources", "costs:read", (ctx: RouteContext, orgId: string) => {
+            read := findRows(ctx.db, SOURCES + " ORDER BY s.created_at ASC, s.id ASC", [jsonValue(orgId)])
+            if read.problem != "" { return refusal(broken("[ai] sources", read.problem)) }
+            var sources: Json[] = []
+            for row in read.rows { sources.push(sourceView(row)) }
+            return httpJson(200, Json { sources }, Json {})
+        }),
+        route("POST", "/sources", "org:settings:write", (ctx: RouteContext, orgId: string) => answer(createSource(ctx, orgId), 201)),
+        route("GET", "/sources/:id", "costs:read", (ctx: RouteContext, orgId: string) => answer(oneSource(ctx.db, orgId, paramOf(ctx, "id")), 200)),
+        route("PUT", "/sources/:id", "org:settings:write", (ctx: RouteContext, orgId: string) => answer(changeSource(ctx, orgId, paramOf(ctx, "id")), 200)),
+        route("DELETE", "/sources/:id", "org:settings:write", (ctx: RouteContext, orgId: string) => removeOne(ctx, orgId, "ai_request_sources", "source", "ai_request_source")),
+        route("POST", "/sources/:id/recollect", "org:settings:write", (ctx: RouteContext, orgId: string) => answer(readAgain(ctx, orgId, paramOf(ctx, "id")), 200)),
+        route("GET", "/dimensions", "costs:read", (ctx: RouteContext, orgId: string) => answer(dimensionRows(ctx.db, orgId), 200)),
+        route("POST", "/dimensions", "costs:write", (ctx: RouteContext, orgId: string) => answer(saveDimension(ctx, orgId, ""), 201)),
+        route("PUT", "/dimensions/:id", "costs:write", (ctx: RouteContext, orgId: string) => answer(saveDimension(ctx, orgId, paramOf(ctx, "id")), 200)),
+        route("DELETE", "/dimensions/:id", "costs:write", (ctx: RouteContext, orgId: string) => removeOne(ctx, orgId, "ai_attribution_dimensions", "dimension", "ai_dimension")),
+        route("GET", "/stats", "costs:read", (ctx: RouteContext, orgId: string) => {
+            asked := rangeOf(ctx)
+            return asked.ok ? answer(attributionStats(viewOf(ctx, orgId), asked.first, asked.last), 200) : jsonError(400, BAD_RANGE)
+        }),
+        route("GET", "/spend", "costs:read", (ctx: RouteContext, orgId: string) => {
+            asked := rangeOf(ctx)
+            if !asked.ok { return jsonError(400, BAD_RANGE) }
+            dimension := ctx.req.queryParam("dimension")
+            return testPattern(KEY_SHAPE, "", dimension) ? answer(spendByCaller(viewOf(ctx, orgId), dimension, asked.first, asked.last), 200) : jsonError(400, "dimension must be a dimension key")
+        }),
+        route("POST", "/reattribute", "costs:write", reattribute)
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { wholeOrg } from "./cost_rows"
+
+    [test]
+    func days_are_read_once_and_a_failure_keeps_its_place() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        // 25 December 2025, 10:00
+        clock := [1766656800]
+        broken_ := [""]
+        var asked: string[] = []
+        services := ApiServices {
+            db, production: false, encryptionKey: generateKey(), sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                day := substring(stripBefore(req.text("url"), "start_date="), 0, 10)
+                asked.push(day)
+                if day == broken_[0] { return Json { status: 500, body: "" } }
+                row := Json { startTime: day + "T12:00:00Z", model: "gpt-5", custom_llm_provider: "openai", prompt_tokens: 1000, completion_tokens: 0, spend: 5, metadata: Json { spend_logs_metadata: Json { team: "web" } } }
+                return Json { status: 200, body: Json { data: [row, row.set("status", jsonValue("failure"))], total_pages: 1 }.encode() }
+            } } },
+            nowSec: () => clock[0]
+        }
+        sealed := sealKey(services, "s", "sk")
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO ai_attribution_dimensions (id, organization_id, key, label, metadata_keys) VALUES ('d', 'o', 'team', 'Team', '[\"team\"]')",
+            "INSERT INTO ai_request_sources (id, organization_id, name, kind, source_kind_id, location, enabled, lookback_days, base_url, encrypted_api_key, api_key_iv, next_run_at) VALUES ('s', 'o', 'Proxy', 'litellm', 'litellm-spend-logs', '{}', true, 3, 'https://8.8.8.8', '" + sealed.text.asText() + "', '" + sealed.iv.asText() + "', '2025-12-25T00:00:00.000Z')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'openai', 'A', '', '')",
+            "INSERT INTO cost_daily (organization_id, account_id, plugin_id, day, service, region, resource_id, tags, tags_hash, currency, amount, usage_amount, usage_unit) VALUES ('o', 'a', 'openai', '2025-12-22', 'x', '', '', '{\"ai:provider\":\"openai\",\"ai:model\":\"gpt-5\"}', 'h', 'USD', 8, 1, 'tokens')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        row := () => findRow(db, "SELECT CAST(collected_through AS TEXT) AS through, failure_count, last_error FROM ai_request_sources", []).row
+
+        broken_[0] = "2025-12-23"
+        readAiSources(services)
+        assertEq(asked, ["2025-12-22", "2025-12-23"])
+        assertEq(row().text("through") + " " + row().num("failure_count") + " " + row().text("last_error"), "2025-12-22 1 LiteLLM /spend/logs/v2 returned 500")
+        broken_[0] = ""
+        readAiSources(services)
+        assertEq(asked.length, 2)
+        clock[0] = clock[0] + 3601
+        readAiSources(services)
+        assertEq(asked, ["2025-12-22", "2025-12-23", "2025-12-23", "2025-12-24"])
+        assertEq(row().text("through") + " " + row().num("failure_count"), "2025-12-24 0")
+
+        spend := spendByCaller(wholeOrg(db, "o"), "team", "2025-12-01", "2025-12-31").value
+        var total = 0
+        for r in spend.rows("rows") { total = total + r.num("amount") }
+        assertEq(total, 8)
+        assertEq(spend.rows("rows")[0].text("value") == "web" || spend.rows("rows")[1].text("value") == "web", true)
+        stats := attributionStats(wholeOrg(db, "o"), "2025-12-01", "2025-12-31").value
+        assertEq(stats.num("attributedDays"), 3)
+        assertEq(stats.rows("sources")[0].num("requests"), 3)
+    }
+
+    func stripBefore(text: string, mark: string) string { return substring(text, indexOf(text, mark) + len(mark), len(text)) }
+}

@@ -1,0 +1,148 @@
+const PAGE_INFO = "pageInfo { hasNextPage endCursor }"
+
+const SERVICE_INSTANCE_FIELDS = "id serviceId serviceName environmentId region numReplicas startCommand buildCommand builder dockerfilePath rootDirectory railwayConfigFile healthcheckPath healthcheckTimeout cronSchedule nextCronRunAt sleepApplication restartPolicyType restartPolicyMaxRetries preDeployCommand createdAt updatedAt source { repo image } domains { serviceDomains { id domain suffix targetPort syncStatus createdAt } customDomains { id domain targetPort syncStatus createdAt status { verified certificateStatus certificateErrorMessage certificates { expiresAt } dnsRecords { hostlabel fqdn recordType requiredValue currentValue status } } } } latestDeployment { id status createdAt url staticUrl canRedeploy canRollback deploymentStopped meta }"
+
+const SERVICE_FIELDS = "id name icon createdAt"
+
+const VOLUME_INSTANCE_FIELDS = "id volumeId serviceId environmentId mountPath sizeMB currentSizeMB state region createdAt isPendingDeletion volume { id name }"
+
+const ENVIRONMENT_FIELDS = "id name isEphemeral createdAt updatedAt serviceInstances(first: 200) { " + PAGE_INFO + " edges { node { " + SERVICE_INSTANCE_FIELDS + " } } } volumeInstances(first: 200) { " + PAGE_INFO + " edges { node { " + VOLUME_INSTANCE_FIELDS + " } } }"
+
+export func qTokenWorkspaces() string {
+    return "query { apiToken { workspaces { id name } } }"
+}
+
+export func qMeWorkspaces() string {
+    return "query { me { name email workspaces { id name } } }"
+}
+
+export func qWorkspace() string {
+    return "query Workspace($id: String!) { workspace(workspaceId: $id) { id name plan has2FAEnforcement preferredRegion createdAt members { id name email role twoFactorAuthEnabled } } }"
+}
+
+export func qWorkspaceBilling() string {
+    return "query WorkspaceBilling($id: String!) { workspace(workspaceId: $id) { id customer { id creditBalance currentUsage billingPeriod { start end } usageLimit { softLimit hardLimit isOverLimit } } } }"
+}
+
+export func qEstimatedUsage() string {
+    return "query Estimated($workspaceId: String!, $measurements: [MetricMeasurement!]!) { estimatedUsage(workspaceId: $workspaceId, measurements: $measurements, includeDeleted: true) { measurement estimatedValue } }"
+}
+
+export func qProjects() string {
+    return "query Projects($workspaceId: String, $after: String) { projects(workspaceId: $workspaceId, first: 100, after: $after) { " + PAGE_INFO + " edges { node { id name } } } }"
+}
+
+export func qProjectTree() string {
+    return "query ProjectTree($id: String!) { project(id: $id) { id name description isPublic prDeploys workspaceId createdAt updatedAt services(first: 200) { " + PAGE_INFO + " edges { node { " + SERVICE_FIELDS + " } } } environments(first: 50) { " + PAGE_INFO + " edges { node { " + ENVIRONMENT_FIELDS + " } } } } }"
+}
+
+export func qProjectServices() string {
+    return "query ProjectServices($id: String!, $after: String!) { project(id: $id) { services(first: 200, after: $after) { " + PAGE_INFO + " edges { node { " + SERVICE_FIELDS + " } } } } }"
+}
+
+export func qProjectEnvironments() string {
+    return "query ProjectEnvironments($id: String!, $after: String!) { project(id: $id) { environments(first: 50, after: $after) { " + PAGE_INFO + " edges { node { " + ENVIRONMENT_FIELDS + " } } } } }"
+}
+
+export func qEnvironmentServiceInstances() string {
+    return "query EnvironmentServiceInstances($id: String!, $after: String!) { environment(id: $id) { serviceInstances(first: 200, after: $after) { " + PAGE_INFO + " edges { node { " + SERVICE_INSTANCE_FIELDS + " } } } } }"
+}
+
+export func qEnvironmentVolumeInstances() string {
+    return "query EnvironmentVolumeInstances($id: String!, $after: String!) { environment(id: $id) { volumeInstances(first: 200, after: $after) { " + PAGE_INFO + " edges { node { " + VOLUME_INSTANCE_FIELDS + " } } } } }"
+}
+
+export func qDeployments() string {
+    return "query Deployments($input: DeploymentListInput!, $first: Int) { deployments(input: $input, first: $first) { edges { node { id status createdAt updatedAt url staticUrl canRedeploy canRollback deploymentStopped meta serviceId environmentId projectId } } } }"
+}
+
+export func qDeployment() string {
+    return "query Deployment($id: String!) { deployment(id: $id) { id status createdAt updatedAt url staticUrl canRedeploy canRollback deploymentStopped meta serviceId environmentId projectId } }"
+}
+
+export func qVariables() string {
+    return "query Variables($projectId: String!, $environmentId: String!, $serviceId: String) { variables(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId, unrendered: true) }"
+}
+
+export func qTcpProxies() string {
+    return "query TcpProxies($environmentId: String!, $serviceId: String!) { tcpProxies(environmentId: $environmentId, serviceId: $serviceId) { id domain proxyPort applicationPort serviceId environmentId syncStatus createdAt } }"
+}
+
+export func qRegions() string {
+    return "query Regions($projectId: String) { regions(projectId: $projectId) { name region country location deploymentConstraints { deprecationInfo { isDeprecated } } } }"
+}
+
+export func qLimits() string {
+    return "query Limits($environmentId: String!, $serviceId: String!) { serviceInstanceLimits(environmentId: $environmentId, serviceId: $serviceId) }"
+}
+
+export func qVolumeBackups() string {
+    return "query Backups($id: String!) { volumeInstanceBackupList(volumeInstanceId: $id) { id name createdAt expiresAt usedMB referencedMB } volumeInstanceBackupScheduleList(volumeInstanceId: $id) { id kind name cron retentionSeconds } }"
+}
+
+export func qMetrics() string {
+    return "query Metrics($environmentId: String, $serviceId: String, $volumeId: String, $startDate: DateTime!, $endDate: DateTime, $measurements: [MetricMeasurement!]!, $sampleRateSeconds: Int) { metrics(environmentId: $environmentId, serviceId: $serviceId, volumeId: $volumeId, startDate: $startDate, endDate: $endDate, measurements: $measurements, sampleRateSeconds: $sampleRateSeconds) { measurement values { ts value } } }"
+}
+
+export func qHttpMetrics() string {
+    return "query Http($environmentId: String!, $serviceId: String!, $startDate: DateTime!, $endDate: DateTime!, $stepSeconds: Int) { httpMetrics(environmentId: $environmentId, serviceId: $serviceId, startDate: $startDate, endDate: $endDate, stepSeconds: $stepSeconds) { samples { ts value } } httpDurationMetrics(environmentId: $environmentId, serviceId: $serviceId, startDate: $startDate, endDate: $endDate, stepSeconds: $stepSeconds) { samples { ts p50 p95 p99 } } }"
+}
+
+export func qUsage() string {
+    return "query Usage($workspaceId: String!, $measurements: [MetricMeasurement!]!, $startDate: DateTime!, $endDate: DateTime!) { usage(workspaceId: $workspaceId, measurements: $measurements, groupBy: [PROJECT_ID, ENVIRONMENT_ID, SERVICE_ID], startDate: $startDate, endDate: $endDate, includeDeleted: true) { measurement value tags { projectId environmentId serviceId } } }"
+}
+
+export func qDeploymentLogs() string {
+    return "query DeployLogs($id: String!, $limit: Int) { deploymentLogs(deploymentId: $id, limit: $limit) { timestamp message severity } }"
+}
+
+export func qBuildLogs() string {
+    return "query BuildLogs($id: String!, $limit: Int) { buildLogs(deploymentId: $id, limit: $limit) { timestamp message severity } }"
+}
+
+export func qHttpLogs() string {
+    return "query HttpLogs($id: String!, $limit: Int) { httpLogs(deploymentId: $id, limit: $limit) { timestamp method path httpStatus totalDuration host srcIp edgeRegion } }"
+}
+
+// Mutations
+
+export func mProjectCreate() string { return "mutation($input: ProjectCreateInput!) { projectCreate(input: $input) { id name } }" }
+export func mProjectUpdate() string { return "mutation($id: String!, $input: ProjectUpdateInput!) { projectUpdate(id: $id, input: $input) { id } }" }
+export func mProjectDelete() string { return "mutation($id: String!) { projectDelete(id: $id) }" }
+export func mEnvironmentCreate() string { return "mutation($input: EnvironmentCreateInput!) { environmentCreate(input: $input) { id name } }" }
+export func mEnvironmentRename() string { return "mutation($id: String!, $input: EnvironmentRenameInput!) { environmentRename(id: $id, input: $input) { id } }" }
+export func mEnvironmentDelete() string { return "mutation($id: String!) { environmentDelete(id: $id) }" }
+export func mServiceCreate() string { return "mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }" }
+export func mServiceUpdate() string { return "mutation($id: String!, $input: ServiceUpdateInput!) { serviceUpdate(id: $id, input: $input) { id } }" }
+export func mServiceDelete() string { return "mutation($id: String!, $environmentId: String) { serviceDelete(id: $id, environmentId: $environmentId) }" }
+export func mServiceInstanceUpdate() string { return "mutation($serviceId: String!, $environmentId: String, $input: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input) }" }
+export func mServiceInstanceLimitsUpdate() string { return "mutation($input: ServiceInstanceLimitsUpdateInput!) { serviceInstanceLimitsUpdate(input: $input) }" }
+export func mServiceInstanceDeploy() string { return "mutation($serviceId: String!, $environmentId: String!, $commitSha: String, $latestCommit: Boolean) { serviceInstanceDeploy(serviceId: $serviceId, environmentId: $environmentId, commitSha: $commitSha, latestCommit: $latestCommit) }" }
+export func mServiceInstanceRedeploy() string { return "mutation($serviceId: String!, $environmentId: String!) { serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId) }" }
+export func mDeploymentRedeploy() string { return "mutation($id: String!) { deploymentRedeploy(id: $id) { id } }" }
+export func mDeploymentRollback() string { return "mutation($id: String!) { deploymentRollback(id: $id) }" }
+export func mDeploymentRestart() string { return "mutation($id: String!) { deploymentRestart(id: $id) }" }
+export func mDeploymentStop() string { return "mutation($id: String!) { deploymentStop(id: $id) }" }
+export func mDeploymentCancel() string { return "mutation($id: String!) { deploymentCancel(id: $id) }" }
+export func mDeploymentRemove() string { return "mutation($id: String!) { deploymentRemove(id: $id) }" }
+export func mDeploymentApprove() string { return "mutation($id: String!) { deploymentApprove(id: $id) }" }
+export func mVariableUpsert() string { return "mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }" }
+export func mVariableDelete() string { return "mutation($input: VariableDeleteInput!) { variableDelete(input: $input) }" }
+export func mVolumeCreate() string { return "mutation($input: VolumeCreateInput!) { volumeCreate(input: $input) { id name } }" }
+export func mVolumeUpdate() string { return "mutation($volumeId: String!, $input: VolumeUpdateInput!) { volumeUpdate(volumeId: $volumeId, input: $input) { id } }" }
+export func mVolumeInstanceUpdate() string { return "mutation($volumeId: String!, $environmentId: String, $input: VolumeInstanceUpdateInput!) { volumeInstanceUpdate(volumeId: $volumeId, environmentId: $environmentId, input: $input) }" }
+export func mVolumeDelete() string { return "mutation($volumeId: String!) { volumeDelete(volumeId: $volumeId) }" }
+export func mBackupCreate() string { return "mutation($id: String!, $name: String) { volumeInstanceBackupCreate(volumeInstanceId: $id, name: $name) { workflowId } }" }
+export func mBackupRestore() string { return "mutation($id: String!, $backupId: String!) { volumeInstanceBackupRestore(volumeInstanceId: $id, volumeInstanceBackupId: $backupId) { workflowId } }" }
+export func mBackupSchedule() string { return "mutation($id: String!, $kinds: [VolumeInstanceBackupScheduleKind!]!) { volumeInstanceBackupScheduleUpdate(volumeInstanceId: $id, kinds: $kinds) }" }
+export func mServiceDomainCreate() string { return "mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { id domain } }" }
+export func mServiceDomainUpdate() string { return "mutation($input: ServiceDomainUpdateInput!) { serviceDomainUpdate(input: $input) }" }
+export func mServiceDomainDelete() string { return "mutation($id: String!) { serviceDomainDelete(id: $id) }" }
+export func mCustomDomainCreate() string { return "mutation($input: CustomDomainCreateInput!) { customDomainCreate(input: $input) { id domain } }" }
+export func mCustomDomainUpdate() string { return "mutation($id: String!, $environmentId: String!, $targetPort: Int) { customDomainUpdate(id: $id, environmentId: $environmentId, targetPort: $targetPort) }" }
+export func mCustomDomainDelete() string { return "mutation($id: String!) { customDomainDelete(id: $id) }" }
+export func mCustomDomainIssueCertificate() string { return "mutation($id: String!) { customDomainIssueCertificate(id: $id) }" }
+export func mTcpProxyCreate() string { return "mutation($input: TCPProxyCreateInput!) { tcpProxyCreate(input: $input) { id domain proxyPort } }" }
+export func mTcpProxyDelete() string { return "mutation($id: String!) { tcpProxyDelete(id: $id) }" }
+export func mUsageLimitSet() string { return "mutation($input: UsageLimitSetInput!) { usageLimitSet(input: $input) }" }
+export func mUsageLimitRemove() string { return "mutation($input: UsageLimitRemoveInput!) { usageLimitRemove(input: $input) }" }

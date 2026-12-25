@@ -1,0 +1,176 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { floor, min, max, round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { vastGetAll } from "./api"
+
+export func billingUrl() string {
+    return "https://cloud.vast.ai/billing/"
+}
+
+func daySeconds() number { return 86400 }
+
+func serviceFor(itemType: string) string {
+    if itemType == "gpu" { return "GPU" }
+    if itemType == "disk" { return "Storage" }
+    if itemType == "bwd" { return "Bandwidth (download)" }
+    if itemType == "bwu" { return "Bandwidth (upload)" }
+    return itemType != "" ? itemType : "Other"
+}
+
+func dayStartSec(date: string) number {
+    return isoMillis(date + "T00:00:00Z") / 1000
+}
+
+func dayOfSec(sec: number) string {
+    return substring(isoFromMillis(sec * 1000), 0, 10)
+}
+
+export func spreadByDay(start: number, end: number, amount: number, fromSec: number, toSec: number) Json[] {
+    if !finite(start) || !finite(amount) { return [] }
+    if !finite(end) || end <= start {
+        return [Json { date: dayOfSec(start), amount }]
+    }
+    var out: Json[] = []
+    total := end - start
+    stop := min(end, toSec)
+    var cursor = max(start, fromSec)
+    for cursor < stop {
+        nextMidnight := (floor(cursor / daySeconds()) + 1) * daySeconds()
+        sliceEnd := min(stop, nextMidnight)
+        out.push(Json {
+            date: dayOfSec(cursor),
+            amount: (amount * (sliceEnd - cursor)) / total
+        })
+        cursor = sliceEnd
+    }
+    return out
+}
+
+export func parseSource(source: string) Json {
+    matches := findMatches("^([a-z_]+)-(\\d+)$", "", source).list()
+    if matches.length == 0 {
+        return Json { "type": "", id: "" }
+    }
+    caps := matches[0].list()
+    if caps.length < 3 {
+        return Json { "type": "", id: "" }
+    }
+    return Json { "type": caps[1].asText(), id: caps[2].asText() }
+}
+
+export func mapCharges(entries: Json[], costRange: Json) Json[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    rangeFrom := dayStartSec(fromDate)
+    rangeTo := dayStartSec(toDate) + daySeconds()
+
+    byKey := dict<Json>()
+    var order: string[] = []
+
+    for entry in entries {
+        src := parseSource(entry.text("source"))
+        srcType := src.text("type")
+        srcId := src.text("id")
+        meta := entry.get("metadata")
+        var tags = Json {}
+        if meta.kind() == "object" {
+            if meta.text("label") != "" {
+                tags = tags.set("label", jsonValue(meta.text("label")))
+            }
+            if meta.get("endpoint_id").present() && meta.text("endpoint_id") != "" {
+                tags = tags.set("endpoint", jsonValue(meta.text("endpoint_id")))
+            }
+        }
+        hasTags := tags.keys().length > 0
+        rawItems := entry.rows("items")
+        var items: Json[] = []
+        if rawItems.length > 0 {
+            items = rawItems
+        } else {
+            items = [entry.set("type", jsonValue(srcType == "volume" ? "disk" : "gpu"))]
+        }
+
+        for item in items {
+            if item.get("amount").kind() != "number" { continue }
+            amt := item.num("amount")
+            if amt == 0 { continue }
+            service := srcType == "volume" ? "Volumes" : serviceFor(item.text("type"))
+            startVal := item.get("start").kind() == "number"
+                ? item.num("start")
+                : (entry.get("start").kind() == "number" ? entry.num("start") : -1)
+            hasStart := item.get("start").kind() == "number" || entry.get("start").kind() == "number"
+            if !hasStart { continue }
+            hasEnd := item.get("end").kind() == "number" || entry.get("end").kind() == "number"
+            endVal := item.get("end").kind() == "number"
+                ? item.num("end")
+                : (entry.get("end").kind() == "number" ? entry.num("end") : startVal)
+            parts := hasEnd
+                ? spreadByDay(startVal, endVal, amt, rangeFrom, rangeTo)
+                : [Json { date: dayOfSec(startVal), amount: amt }]
+
+            for part in parts {
+                date := part.text("date")
+                partAmt := part.num("amount")
+                if date < fromDate || date > toDate { continue }
+                tagsEncoded := hasTags ? tags.encode() : "{}"
+                key := date + "|" + service + "|" + srcId + "|" + tagsEncoded
+                if byKey.has(key) {
+                    prev := byKey.getOr(key, Json {})
+                    byKey.put(key, prev.set("amount", jsonValue(prev.num("amount") + partAmt)))
+                } else {
+                    var row = Json {
+                        date,
+                        service,
+                        currency: "USD",
+                        amount: partAmt
+                    }
+                    if srcId != "" { row = row.set("resourceId", jsonValue(srcId)) }
+                    if hasTags { row = row.set("tags", tags) }
+                    byKey.put(key, row)
+                    order.push(key)
+                }
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for k in order {
+        row := byKey.getOr(k, Json {})
+        rounded := round(row.num("amount") * 1000000) / 1000000
+        if rounded != 0 {
+            out.push(row.set("amount", jsonValue(rounded)))
+        }
+    }
+    return out
+}
+
+export func fetchVastCostData(cfg: Json, httpService: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    filters := Json {
+        day: Json {
+            gte: dayStartSec(fromDate),
+            lte: dayStartSec(toDate) + daySeconds() - 1
+        }
+    }
+    res := vastGetAll(cfg, httpService, "/api/v0/charges/", "results", Json {
+        select_filters: filters.encode(),
+        format: "table"
+    }, 500)
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                rows: [],
+                error: "Vast.ai refused the charge history for this API key. Billing data needs a key with the billing_read permission (a full-access key has it)."
+            }
+        }
+        return Json { ok: false, rows: [], error: res.text("error") }
+    }
+    return Json { ok: true, rows: mapCharges(res.rows("items"), costRange), error: "" }
+}

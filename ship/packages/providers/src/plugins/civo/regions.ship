@@ -1,0 +1,111 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { toLower, toUpper, indexOf, len, substring } from "std/str"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { civoGet } from "./api"
+
+export func knownRegions() Json[] {
+    return [
+        Json { code: "LON1", name: "London", country: "GB" },
+        Json { code: "FRA1", name: "Frankfurt", country: "DE" },
+        Json { code: "NYC1", name: "New York", country: "US" },
+        Json { code: "PHX1", name: "Phoenix", country: "US" },
+        Json { code: "MUM1", name: "Mumbai", country: "IN" }
+    ]
+}
+
+export func countryFlag(country: string) string {
+    cc := toUpper(country)
+    if len(cc) != 2 { return "" }
+    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    indicators := [
+        "🇦", "🇧", "🇨", "🇩", "🇪", "🇫", "🇬", "🇭", "🇮", "🇯",
+        "🇰", "🇱", "🇲", "🇳", "🇴", "🇵", "🇶", "🇷", "🇸", "🇹",
+        "🇺", "🇻", "🇼", "🇽", "🇾", "🇿"
+    ]
+    a := indexOf(alphabet, substring(cc, 0, 1))
+    b := indexOf(alphabet, substring(cc, 1, 2))
+    if a < 0 || b < 0 { return "" }
+    return indicators[a] + indicators[b]
+}
+
+export func offeringRegions(regions: Json[], feature: string) Json[] {
+    if feature == "" { return regions }
+    var out: Json[] = []
+    for r in regions {
+        feats := r.get("features")
+        if feats.kind() == "object" {
+            fVal := feats.get(feature)
+            if fVal.kind() == "boolean" && !fVal.asBool() { continue }
+        }
+        out.push(r)
+    }
+    return out
+}
+
+export func fallbackRegions() Json[] {
+    return knownRegions()
+}
+
+export func regionOption(r: Json) Json {
+    code := r.text("code")
+    codeLower := toLower(code)
+    var known = Json {}
+    for k in knownRegions() {
+        if toLower(k.text("code")) == codeLower {
+            known = k
+            break
+        }
+    }
+    country := r.text("country") != "" ? r.text("country") : known.text("country")
+    flag := countryFlag(country)
+    knownName := known.text("name")
+    rName := r.text("name")
+    var label = ""
+    if r.text("country_name") != "" {
+        label = rName != "" ? rName : (knownName != "" ? knownName : code)
+    } else {
+        label = knownName != "" ? knownName : (rName != "" ? rName : code)
+    }
+    var opt = Json {
+        id: code,
+        label,
+        location: code
+    }
+    if flag != "" {
+        opt = opt.set("flag", jsonValue(flag))
+    }
+    return opt
+}
+
+export func regionLabel(code: string) string {
+    if code == "" { return "" }
+    codeLower := toLower(code)
+    for k in knownRegions() {
+        if toLower(k.text("code")) == codeLower {
+            return k.text("name")
+        }
+    }
+    return code
+}
+
+export func fetchAllRegions(cfg: Json, http: HttpHostServices) Json {
+    res := civoGet(cfg, http, "/regions", Json {})
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("body"), "Civo", "/regions", "")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, code: "", path: "/regions", rawBody: "", error: checked.text("error") }
+    }
+    regions := checked.rows("items")
+    if regions.length == 0 {
+        return Json {
+            ok: false,
+            status: 0,
+            code: "",
+            path: "/regions",
+            rawBody: "",
+            error: "Civo answered /regions with no regions, so nothing can be listed."
+        }
+    }
+    return Json { ok: true, regions }
+}

@@ -1,0 +1,191 @@
+import { jsonValue } from "std/json"
+import { split, trim, toLower, toUpper } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+import { tDatabase, tKeyspace, tRole, tTenant, tPcuGroup } from "./constants"
+
+func csvItems(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func tfStrList(items: string[]) Json {
+    var out: Json[] = []
+    for item in items {
+        out.push(tfStr(item))
+    }
+    return tfList(out)
+}
+
+export func mapAstraTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == tDatabase() {
+        regions := csvItems(fieldString(fields, "regions"))
+        cloud := toLower(fieldString(fields, "cloud"))
+        if regions.length == 0 || cloud == "" { return jsonValue(null) }
+        dbName := fieldString(fields, "name")
+        var attributes = Json {
+            name: tfStr(dbName != "" ? dbName : resource.text("displayName")),
+            cloud_provider: tfStr(cloud),
+            regions: tfStrList(regions)
+        }
+        ks := fieldString(fields, "keyspace")
+        if ks != "" { attributes = attributes.set("keyspace", tfStr(ks)) }
+        if fieldString(fields, "dbType") == "vector" {
+            attributes = attributes.set("db_type", tfStr("vector"))
+        }
+        dbId := fieldString(fields, "databaseId")
+        return Json {
+            resource: Json {
+                "type": "astra_database",
+                name: resource.text("displayName"),
+                attributes,
+                importId: dbId != "" ? dbId : resource.text("externalId")
+            }
+        }
+    }
+
+    if typeId == tKeyspace() {
+        db := fieldString(fields, "databaseId")
+        name := fieldString(fields, "name")
+        if db == "" || name == "" || fieldBool(fields, "isDefault") {
+            return jsonValue(null)
+        }
+        return Json {
+            resource: Json {
+                "type": "astra_keyspace",
+                name,
+                attributes: Json {
+                    database_id: tfStr(db),
+                    name: tfStr(name)
+                },
+                importId: db + "/keyspace/" + name
+            }
+        }
+    }
+
+    if typeId == tRole() {
+        if !fieldBool(fields, "custom") { return jsonValue(null) }
+        perms := csvItems(fieldString(fields, "permissions"))
+        resources := csvItems(fieldString(fields, "resources"))
+        if perms.length == 0 || resources.length == 0 { return jsonValue(null) }
+        roleName := fieldString(fields, "name")
+        return Json {
+            resource: Json {
+                "type": "astra_role",
+                name: roleName != "" ? roleName : resource.text("displayName"),
+                attributes: Json {
+                    role_name: tfStr(roleName),
+                    description: tfStr(fieldString(fields, "description")),
+                    effect: tfStr("allow"),
+                    policy: tfStrList(perms),
+                    resources: tfStrList(resources)
+                },
+                importId: fieldString(fields, "roleId")
+            }
+        }
+    }
+
+    if typeId == tTenant() {
+        tenant := fieldString(fields, "tenantName")
+        cluster := fieldString(fields, "clusterName")
+        if tenant == "" || cluster == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "astra_streaming_tenant",
+                name: tenant,
+                attributes: Json {
+                    tenant_name: tfStr(tenant),
+                    cluster_name: tfStr(cluster),
+                    user_email: tfRef("var.astra_streaming_owner_email")
+                },
+                importId: cluster + "/" + tenant
+            },
+            variables: [
+                Json {
+                    name: "astra_streaming_owner_email",
+                    description: "Owner email for streaming tenants"
+                }
+            ]
+        }
+    }
+
+    if typeId == tPcuGroup() {
+        id := fieldString(fields, "pcuGroupId")
+        cloud := fieldString(fields, "cloud")
+        region := fieldString(fields, "region")
+        minVal := fieldNumber(fields, "min")
+        maxVal := fieldNumber(fields, "max")
+        if id == "" || cloud == "" || region == "" || minVal.kind() != "number" || maxVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        title := fieldString(fields, "title")
+        var attributes = Json {
+            title: tfStr(title != "" ? title : resource.text("displayName")),
+            cloud_provider: tfStr(cloud),
+            region: tfStr(region),
+            min_capacity: tfNum(minVal.asNum()),
+            max_capacity: tfNum(maxVal.asNum())
+        }
+        reservedVal := fieldNumber(fields, "reserved")
+        if reservedVal.kind() == "number" {
+            attributes = attributes.set("reserved_capacity", tfNum(reservedVal.asNum()))
+        }
+        it := fieldString(fields, "instanceType")
+        if it != "" { attributes = attributes.set("cache_type", tfStr(toUpper(it))) }
+        pt := fieldString(fields, "provisionType")
+        if pt != "" { attributes = attributes.set("provision_type", tfStr(toUpper(pt))) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "astra_pcu_group",
+                name: resource.text("displayName"),
+                attributes,
+                importId: id
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func astraTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "astra",
+            source: "datastax/astra",
+            version: "~> 2.5"
+        },
+        providerConfig: Json {
+            token: tfRef("var.astra_token")
+        },
+        variables: [
+            Json {
+                name: "astra_token",
+                description: "Astra application token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            tDatabase(),
+            tKeyspace(),
+            tRole(),
+            tTenant(),
+            tPcuGroup()
+        ]
+    }
+}

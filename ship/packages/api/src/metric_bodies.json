@@ -1,0 +1,196 @@
+{
+  "defs": [
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        [
+          "pattern",
+          "expected YYYY-MM-DD",
+          "a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$",
+          0,
+          "^\\d{4}-\\d{2}-\\d{2}$"
+        ]
+      ]
+    },
+    { "t": "number", "x": "number", "c": [["finite", "", "a finite number", 0]] },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "string", "x": "string" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    { "t": "object", "x": "BusinessMetricLabels", "p": [], "i": [[3, 3]] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["date", 0, 0, ""],
+        ["value", 1, 0, ""],
+        ["label", 6, 1, ""],
+        ["labels", 5, 1, ""]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 7,
+      "c": [["most", "", "a value with a length of at most 5000", 0, 5000]]
+    },
+    { "t": "object", "x": "BusinessMetricValuesInput", "p": [["values", 8, 0, ""]] },
+    { "t": "object", "x": "BusinessMetricForecastValuesInput", "p": [["values", 34, 0, ""]] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 20000", 0, 20000]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [],
+      "i": [[3, 11]],
+      "c": [["entries", "at most 20 parameters", "a value with at most 20 entries", 0, 20]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    { "t": "literal", "x": "\"sum\"", "v": "sum" },
+    { "t": "literal", "x": "\"average\"", "v": "average" },
+    { "t": "literal", "x": "\"min\"", "v": "min" },
+    { "t": "literal", "x": "\"max\"", "v": "max" },
+    { "t": "literal", "x": "\"last\"", "v": "last" },
+    { "t": "literal", "x": "\"count\"", "v": "count" },
+    { "t": "union", "x": "BusinessMetricImportAggregation", "u": [14, 15, 16, 17, 18, 19] },
+    { "t": "literal", "x": "\"every_6_hours\"", "v": "every_6_hours" },
+    { "t": "literal", "x": "\"every_12_hours\"", "v": "every_12_hours" },
+    { "t": "literal", "x": "\"daily\"", "v": "daily" },
+    { "t": "literal", "x": "\"weekly\"", "v": "weekly" },
+    { "t": "union", "x": "BusinessMetricImportSchedule", "u": [21, 22, 23, 24] },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 730", 0, 1, 730]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "BusinessMetricImporterInput",
+      "p": [
+        ["accountId", 4, 0, ""],
+        ["params", 12, 0, ""],
+        ["schedule", 25, 1, ""],
+        ["backfillDays", 26, 1, ""],
+        ["timezone", 13, 1, ""],
+        ["aggregation", 20, 1, ""],
+        ["enabled", 2, 1, ""]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["from", 0, 1, ""],
+        ["to", 0, 1, ""]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "BusinessMetricImportPreviewRequest",
+      "p": [
+        ["accountId", 4, 0, ""],
+        ["params", 12, 0, ""],
+        ["from", 0, 1, ""],
+        ["to", 0, 1, ""],
+        ["timezone", 13, 1, ""],
+        ["aggregation", 20, 1, ""],
+        ["dryRun", 2, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["accountId", 4, 0, ""],
+        ["fieldKey", 30, 0, ""],
+        ["params", 12, 0, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["min", "", "a value greater than or equal to 0", 0, 0]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["date", 0, 0, ""],
+        ["value", 32, 0, ""]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 33,
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 5000", 0, 5000]
+      ]
+    },
+    { "t": "string", "x": "string" },
+    { "t": "number", "x": "number", "c": [["finite", "", "a finite number", 0]] },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "any", "x": "unknown" },
+    { "t": "object", "x": "object", "p": [["kind", 35, 0, ""]], "i": [[35, 38]] },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 39,
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["enabled", 37, 0, ""],
+        ["sigmas", 36, 0, ""],
+        ["minDeltaCents", 36, 0, ""],
+        ["destinations", 40, 0, ""]
+      ]
+    }
+  ],
+  "values": 9,
+  "forecast": 10,
+  "importer": 27,
+  "run": 28,
+  "preview": 29,
+  "options": 31,
+  "anomalyAlert": 41
+}

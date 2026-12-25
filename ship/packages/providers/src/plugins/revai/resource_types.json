@@ -1,0 +1,627 @@
+[
+  {
+    "id": "account",
+    "description": "The Rev AI developer account, its USD balances, and the Speech playground",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Account",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Deployment",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "endpoint",
+        "label": "API Endpoint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "freeBalance",
+        "label": "Free Balance (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "purchasedBalance",
+        "label": "Purchased Balance (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "totalBalance",
+        "label": "Total Balance (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "invoicedBalance",
+        "label": "Invoiced Balance (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "hipaaEnabled",
+        "label": "HIPAA Enabled",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "API Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Account Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "job",
+    "description": "A Rev AI asynchronous speech-to-text job from the last 30 days",
+    "supportsDelete": true,
+    "iconKey": "job",
+    "displayName": "Transcription Job",
+    "pluralDisplayName": "Transcription Jobs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["in_progress", "transcribed", "failed"]
+      },
+      {
+        "key": "name",
+        "label": "Media Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "durationSeconds",
+        "label": "Duration (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "transcriber",
+        "label": "Transcriber",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedOn",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failure",
+        "label": "Failure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureDetail",
+        "label": "Failure Detail",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mediaUrl",
+        "label": "Media URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deleteAfterSeconds",
+        "label": "Auto-delete After (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false,
+        "description": "Rev AI job id, usable with /jobs/{id}"
+      },
+      {
+        "key": "transcriptUrl",
+        "label": "Transcript URL",
+        "sensitive": false,
+        "description": "GET this with an explicit Accept header; */* is rejected with 406"
+      },
+      {
+        "key": "transcriptText",
+        "label": "Transcript Text",
+        "sensitive": false,
+        "description": "Plain-text transcript, empty until the job reaches status \"transcribed\""
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vocabulary",
+    "description": "A saved Rev AI phrase list that jobs can reference by id",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "vocabulary",
+    "displayName": "Custom Vocabulary",
+    "pluralDisplayName": "Custom Vocabularies",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["in_progress", "complete", "failed"]
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedOn",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failure",
+        "label": "Failure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureDetail",
+        "label": "Failure Detail",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "callbackUrl",
+        "label": "Callback URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vocabularyId",
+        "label": "Vocabulary ID",
+        "sensitive": false,
+        "description": "Pass as `custom_vocabulary_id` when submitting a job"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "language-id-job",
+    "description": "A Rev AI job that identifies the most probable spoken language in a piece of media, from the last 30 days",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "job",
+    "displayName": "Language Identification Job",
+    "pluralDisplayName": "Language Identification Jobs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["in_progress", "completed", "failed"],
+        "description": "Job state. Note `completed`, not the transcription API's `transcribed`.",
+        "showcase": true
+      },
+      {
+        "key": "topLanguage",
+        "label": "Top Language",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "topConfidence",
+        "label": "Confidence",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "processedDurationSeconds",
+        "label": "Processed (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "mediaUrl",
+        "label": "Media URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedOn",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failure",
+        "label": "Failure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureDetail",
+        "label": "Failure Detail",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deleteAfterSeconds",
+        "label": "Auto-delete After (s)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "topLanguage",
+        "label": "Top Language",
+        "sensitive": false,
+        "description": "ISO 639 code of the most probable language, empty until completed"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sentiment-job",
+    "description": "A Rev AI job that scores each statement of an English transcript as positive, negative or neutral, from the last 30 days. US deployment only.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "job",
+    "displayName": "Sentiment Analysis Job",
+    "pluralDisplayName": "Sentiment Analysis Jobs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["in_progress", "completed", "failed"],
+        "description": "Job state. Note `completed`, not the transcription API's `transcribed`.",
+        "showcase": true
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "wordCount",
+        "label": "Words",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "positive",
+        "label": "Positive Statements",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "negative",
+        "label": "Negative Statements",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "neutral",
+        "label": "Neutral Statements",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedOn",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failure",
+        "label": "Failure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureDetail",
+        "label": "Failure Detail",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deleteAfterSeconds",
+        "label": "Auto-delete After (s)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "topic-job",
+    "description": "A Rev AI job that extracts the main topics of an English transcript, with a score and the statements behind each, from the last 30 days. US deployment only.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "job",
+    "displayName": "Topic Extraction Job",
+    "pluralDisplayName": "Topic Extraction Jobs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["in_progress", "completed", "failed"],
+        "description": "Job state. Note `completed`, not the transcription API's `transcribed`.",
+        "showcase": true
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "wordCount",
+        "label": "Words",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "topicCount",
+        "label": "Topics",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "topTopics",
+        "label": "Top Topics",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedOn",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failure",
+        "label": "Failure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureDetail",
+        "label": "Failure Detail",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deleteAfterSeconds",
+        "label": "Auto-delete After (s)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "topTopics",
+        "label": "Top Topics",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alignment-job",
+    "description": "A Rev AI job that aligns a known transcript to its media for precise word timings, from the last 30 days. US deployment only.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "job",
+    "displayName": "Forced Alignment Job",
+    "pluralDisplayName": "Forced Alignment Jobs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["in_progress", "completed", "failed"],
+        "description": "Job state. Note `completed`, not the transcription API's `transcribed`.",
+        "showcase": true
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "processedDurationSeconds",
+        "label": "Processed (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "mediaUrl",
+        "label": "Media URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedOn",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failure",
+        "label": "Failure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureDetail",
+        "label": "Failure Detail",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deleteAfterSeconds",
+        "label": "Auto-delete After (s)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

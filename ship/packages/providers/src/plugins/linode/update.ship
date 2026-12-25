@@ -1,0 +1,294 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import {
+    linodeGet,
+    linodePost,
+    linodePut,
+    trailingId,
+    formBool,
+    listValue,
+    parseIntOpt,
+    parseIntOr,
+    splitSlashPair
+} from "./api"
+import { recordBody } from "./create"
+
+func hasKey(fields: Json, key: string) bool {
+    return fields.kind() == "object" && fields.get(key).exists()
+}
+
+export func applyUpdate(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, fields: Json) Json {
+    id := trailingId(resourceId)
+    if id == "" {
+        return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" }
+    }
+
+    if typeId == "linode" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        wd := formBool(fields.text("watchdogEnabled"))
+        if wd.kind() == "boolean" { body = body.set("watchdog_enabled", wd) }
+        if body.keys().length > 0 {
+            putRes := linodePut(cfg, http, "/linode/instances/" + id, Json {}, body, Json {})
+            if !putRes.flag("ok") { return putRes }
+        }
+        newType := fields.text("type")
+        if newType != "" {
+            curRes := linodeGet(cfg, http, "/linode/instances/" + id, Json {}, Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            if cur.get("lke_cluster_id").present() && cur.get("lke_cluster_id").kind() != "null" {
+                return Json {
+                    ok: false,
+                    error: "This Linode is an LKE worker node. Change the node pool's plan instead: add a pool with the new plan and remove the old one."
+                }
+            }
+            if cur.text("type") != newType {
+                rzRes := linodePost(cfg, http, "/linode/instances/" + id + "/resize", Json {}, Json {
+                    "type": newType,
+                    allow_auto_disk_resize: true,
+                    migration_type: "cold"
+                }, Json {})
+                if !rzRes.flag("ok") { return rzRes }
+            }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "volume" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if body.keys().length > 0 {
+            putRes := linodePut(cfg, http, "/volumes/" + id, Json {}, body, Json {})
+            if !putRes.flag("ok") { return putRes }
+        }
+        if fields.text("sizeGb") != "" {
+            szOpt := parseIntOpt(fields.text("sizeGb"))
+            curRes := linodeGet(cfg, http, "/volumes/" + id, Json {}, Json {})
+            if !curRes.flag("ok") { return curRes }
+            curSize := curRes.get("body").num("size")
+            if szOpt.kind() == "number" {
+                sz := szOpt.asNum()
+                if sz < curSize {
+                    return Json {
+                        ok: false,
+                        error: "Linode volumes can only grow. Create a smaller volume and copy the data instead."
+                    }
+                }
+                if sz != curSize {
+                    rzRes := linodePost(cfg, http, "/volumes/" + id + "/resize", Json {}, Json { size: sz }, Json {})
+                    if !rzRes.flag("ok") { return rzRes }
+                }
+            }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "nodebalancer" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "clientConnThrottle") {
+            body = body.set("client_conn_throttle", jsonValue(parseIntOr(fields.text("clientConnThrottle"), 0)))
+        }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/nodebalancers/" + id, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "lke-cluster" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "k8sVersion") { body = body.set("k8s_version", jsonValue(fields.text("k8sVersion"))) }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        ha := formBool(fields.text("highAvailability"))
+        if ha.kind() == "boolean" {
+            if !ha.asBool() {
+                return Json { ok: false, error: "A high-availability control plane cannot be turned off once enabled." }
+            }
+            body = body.set("control_plane", Json { high_availability: true })
+        }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/lke/clusters/" + id, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "lke-node-pool" {
+        pair := splitSlashPair(id)
+        clusterId := pair.text("first")
+        poolId := pair.text("second")
+        var body = Json {}
+        if hasKey(fields, "count") {
+            cntOpt := parseIntOpt(fields.text("count"))
+            if cntOpt.kind() == "number" { body = body.set("count", cntOpt) }
+        }
+        if hasKey(fields, "autoscalerEnabled") || hasKey(fields, "autoscalerMin") || hasKey(fields, "autoscalerMax") {
+            curRes := linodeGet(cfg, http, "/lke/clusters/" + clusterId + "/pools/" + poolId, Json {}, Json {})
+            if !curRes.flag("ok") { return curRes }
+            curAuto := curRes.get("body").get("autoscaler")
+            enVal := formBool(fields.text("autoscalerEnabled"))
+            minOpt := parseIntOpt(fields.text("autoscalerMin"))
+            maxOpt := parseIntOpt(fields.text("autoscalerMax"))
+            enabled := enVal.kind() == "boolean" ? enVal.asBool() : (curAuto.kind() == "object" && curAuto.flag("enabled"))
+            minVal := minOpt.kind() == "number" ? minOpt.asNum() : (curAuto.kind() == "object" && curAuto.get("min").kind() == "number" ? curAuto.num("min") : 1)
+            maxVal := maxOpt.kind() == "number" ? maxOpt.asNum() : (curAuto.kind() == "object" && curAuto.get("max").kind() == "number" ? curAuto.num("max") : 1)
+            body = body.set("autoscaler", Json { enabled, min: minVal, max: maxVal })
+        }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/lke/clusters/" + clusterId + "/pools/" + poolId, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "bucket" {
+        pair := splitSlashPair(id)
+        region := pair.text("first")
+        name := pair.text("second")
+        var body = Json {}
+        if fields.text("acl") != "" { body = body.set("acl", jsonValue(fields.text("acl"))) }
+        cors := formBool(fields.text("corsEnabled"))
+        if cors.kind() == "boolean" { body = body.set("cors_enabled", cors) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/object-storage/buckets/" + region + "/" + pathEncode(name) + "/access", Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "database" {
+        pair := splitSlashPair(id)
+        engine := pair.text("first")
+        dbId := pair.text("second")
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "allowList") { body = body.set("allow_list", jsonValue(listValue(fields.text("allowList")))) }
+        if fields.text("type") != "" { body = body.set("type", jsonValue(fields.text("type"))) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/databases/" + engine + "/instances/" + dbId, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "firewall" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if fields.text("status") != "" { body = body.set("status", jsonValue(fields.text("status"))) }
+        if body.keys().length > 0 {
+            putRes := linodePut(cfg, http, "/networking/firewalls/" + id, Json {}, body, Json {})
+            if !putRes.flag("ok") { return putRes }
+        }
+        if fields.text("inboundPolicy") != "" || fields.text("outboundPolicy") != "" {
+            curRes := linodeGet(cfg, http, "/networking/firewalls/" + id + "/rules", Json {}, Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            inPol := fields.text("inboundPolicy") != "" ? fields.text("inboundPolicy") : cur.text("inbound_policy")
+            outPol := fields.text("outboundPolicy") != "" ? fields.text("outboundPolicy") : cur.text("outbound_policy")
+            rRes := linodePut(cfg, http, "/networking/firewalls/" + id + "/rules", Json {}, Json {
+                inbound: cur.rows("inbound"),
+                outbound: cur.rows("outbound"),
+                inbound_policy: inPol,
+                outbound_policy: outPol
+            }, Json {})
+            if !rRes.flag("ok") { return rRes }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "domain" {
+        var body = Json {}
+        if fields.text("status") != "" { body = body.set("status", jsonValue(fields.text("status"))) }
+        if hasKey(fields, "soaEmail") { body = body.set("soa_email", jsonValue(fields.text("soaEmail"))) }
+        if hasKey(fields, "ttlSec") { body = body.set("ttl_sec", jsonValue(parseIntOr(fields.text("ttlSec"), 0))) }
+        if hasKey(fields, "masterIps") { body = body.set("master_ips", jsonValue(listValue(fields.text("masterIps")))) }
+        if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/domains/" + id, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "domain-record" {
+        pair := splitSlashPair(id)
+        domainId := pair.text("first")
+        recordId := pair.text("second")
+        curRes := linodeGet(cfg, http, "/domains/" + domainId + "/records/" + recordId, Json {}, Json {})
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+        var merged = Json {
+            "type": cur.text("type") != "" ? cur.text("type") : "A",
+            name: cur.text("name"),
+            target: cur.text("target"),
+            ttlSec: "" + cur.num("ttl_sec"),
+            priority: "" + cur.num("priority"),
+            weight: "" + cur.num("weight"),
+            port: "" + cur.num("port"),
+            service: cur.text("service"),
+            protocol: cur.text("protocol"),
+            tag: cur.text("tag")
+        }
+        for k in fields.keys() {
+            merged = merged.set(k, jsonValue(fields.text(k)))
+        }
+        putBody := recordBody(merged).dropKey("type")
+        return linodePut(cfg, http, "/domains/" + domainId + "/records/" + recordId, Json {}, putBody, Json {})
+    }
+
+    if typeId == "vpc" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/vpcs/" + id, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "image" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+        if hasKey(fields, "tags") { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/images/" + pathEncode(id), Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "stackscript" {
+        var body = Json {}
+        if hasKey(fields, "label") { body = body.set("label", jsonValue(fields.text("label"))) }
+        if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+        if hasKey(fields, "images") { body = body.set("images", jsonValue(listValue(fields.text("images")))) }
+        if hasKey(fields, "script") { body = body.set("script", jsonValue(fields.text("script"))) }
+        if hasKey(fields, "revNote") { body = body.set("rev_note", jsonValue(fields.text("revNote"))) }
+        isPub := formBool(fields.text("isPublic"))
+        if isPub.kind() == "boolean" {
+            if !isPub.asBool() {
+                return Json { ok: false, error: "A public StackScript cannot be made private again." }
+            }
+            body = body.set("is_public", jsonValue(true))
+        }
+        if body.keys().length > 0 {
+            return linodePut(cfg, http, "/linode/stackscripts/" + id, Json {}, body, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "reserved-ip" {
+        if hasKey(fields, "tags") {
+            return linodePut(cfg, http, "/networking/reserved/ips/" + id, Json {}, Json {
+                tags: listValue(fields.text("tags"))
+            }, Json {})
+        }
+        return Json { ok: true }
+    }
+
+    return Json { ok: false, error: "Linode plugin: \"" + typeId + "\" cannot be edited" }
+}

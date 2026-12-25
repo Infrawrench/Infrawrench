@@ -1,0 +1,66 @@
+import { secondary } from "../styles"
+
+export func input() string {
+    return "w-full min-w-0 px-3 py-1.5 text-sm bg-surface border border-border rounded-lg focus:outline-none focus:border-border-strong disabled:opacity-60"
+}
+
+export func card() string {
+    return "flex flex-col shrink-0 gap-3 border border-border rounded-xl p-4 bg-surface-raised/50"
+}
+
+export func smallButton() string {
+    return "self-start px-3 py-1.5 text-xs font-medium border border-border hover:bg-surface-overlay text-on-surface-secondary rounded-lg disabled:opacity-50"
+}
+
+export func Feedback(problem: string, notice: string, retry: bool, onRetry: () => void) {
+    return (
+        <div class="flex flex-col shrink-0">
+            {problem != "" ? (
+                <div role="alert" class="mb-4 px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg flex items-center gap-3">
+                    <span class="flex-1 whitespace-normal">{problem}</span>
+                    {retry ? <button class={secondary()} onClick={onRetry}>Retry</button> : null}
+                </div>
+            ) : notice != "" ? (
+                <div role="status" class="mb-4 px-3 py-2 text-sm text-success border border-emerald-900/50 bg-emerald-950/20 rounded-lg whitespace-normal">{notice}</div>
+            ) : null}
+        </div>
+    )
+}
+
+export func ConfirmChange(question: string, action: string, cancel: () => void, confirm: () => void) {
+    return (
+        <div role="alertdialog" ariaLabel={question} class="flex flex-col gap-3 rounded-lg border border-danger/40 bg-surface-raised p-3" onKeyDown={(key: string) => { if key == "escape" { cancel() } }}>
+            <span class="text-sm whitespace-normal">{question}</span>
+            <div class="flex gap-2 justify-end">
+                <button autoFocus class={secondary()} onClick={cancel}>Cancel</button>
+                <button class="px-3 py-1.5 text-sm font-medium text-danger border border-danger/40 rounded-lg hover:bg-danger/10" onClick={confirm}>{action}</button>
+            </div>
+        </div>
+    )
+}
+
+export func Acknowledgement(provider: string, title: string, value: bool, disabled: bool, change: (v: bool) => void) {
+    github := provider == "github"
+    label := "Mark a cost anomaly explained when its " + title + (github ? " issue is closed as completed" : " issue is done")
+    example := github ? "acme/infra#12 (Closed)" : provider == "jira" ? "OPS-412 (Done)" : "ENG-123 (Done)"
+    detail := "Records “Resolved in " + title + " as " + example + "” on the anomaly and as a note on the cost charts, only for anomalies nobody has explained yet. " + (github ? "Issues closed as not planned do not count." : "Takes effect when you save.")
+    return (
+        <label class="flex items-start gap-2 text-sm shrink-0" for={provider + "-acknowledge"}>
+            <input type="checkbox" class="mt-0.5 size-[13px] shrink-0" id={provider + "-acknowledge"} ariaLabel={label}
+                checked={value} disabled={disabled} onChange={change} />
+            <div class="flex flex-col flex-1 min-w-0">
+                <span class="whitespace-normal">{label}</span>
+                <span class="text-xs text-on-surface-muted whitespace-normal">{detail}</span>
+            </div>
+        </label>
+    )
+}
+
+export func Toggle(id: string, label: string, checked: bool, disabled: bool, change: (v: bool) => void) {
+    return (
+        <label class="flex items-center gap-2 text-sm" for={id}>
+            <input type="checkbox" class="size-[13px] shrink-0" id={id} ariaLabel={label} checked={checked} disabled={disabled} onChange={change} />
+            <span class="whitespace-normal">{label}</span>
+        </label>
+    )
+}

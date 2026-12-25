@@ -1,0 +1,76 @@
+import { statusPageList, pageInput } from "./pages"
+import { jsonField, jsonSet, jsonFieldKind, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { setText, addItem, itemBy, indexed } from "../services/form"
+
+export func pageButton() string {
+    return "shrink-0 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50"
+}
+
+export func statusPages(org: string, token: string) string {
+    result := orgRequest(org,token,"GET","/status-pages","")
+    if jsonField(result,"error") != "" { return result }
+    if jsonFieldKind(result,"pages") != "array" { return "{\"error\":\"Could not load status pages.\"}" }
+    catalog := orgRequest(org,token,"GET","/probes","")
+    return statusPageList(result,catalog,cloudBaseUrl())
+}
+
+export func pageTarget(action: string, page: string, view: string) string {
+    var result = setText(setText("{}","id",jsonField(page,"id")),"action",action)
+    if action == "edit" || action == "new" {
+        result = jsonSet(result,"fields",action == "new" ? jsonField(view,"draft") : jsonField(page,"fields"))
+        result = jsonSet(result,"limits",jsonField(view,"limits"))
+        return jsonSet(result,"probes",jsonField(view,"probes"))
+    }
+    return setText(result,"message",jsonField(page,action))
+}
+
+export func updatePage(org: string, token: string, target: string, fields: string) string {
+    id := jsonField(target,"id")
+    action := jsonField(target,"action")
+    path := "/status-pages/" + encodeUrlComponent(id)
+    if id != "" {
+        if action == "delete" { return orgRequest(org,token,"DELETE",path,"") }
+        if action == "rotate" { return orgRequest(org,token,"POST",path + "/rotate-slug","") }
+        if action == "publish" { return orgRequest(org,token,"PUT",path,"{\"published\":true}") }
+        if action == "unpublish" { return orgRequest(org,token,"PUT",path,"{\"published\":false}") }
+    }
+    if action == "new" || (action == "edit" && id != "") {
+        response := pageInput(fields)
+        if jsonFieldKind(response,"body") != "object" { return response }
+        body := jsonField(response,"body")
+        if action == "edit" { return orgRequest(org,token,"PUT",path,body) }
+        return orgRequest(org,token,"POST","/status-pages",body)
+    }
+    return "{\"error\":\"Choose a status page.\"}"
+}
+
+export func availableProbes(probes: string[], rows: string[]) string[] {
+    var available: string[] = []
+    for probe in probes {
+        if itemBy(rows,"probeId",jsonField(probe,"probeId")) == "" { available.push(probe) }
+    }
+    return available
+}
+
+export func addComponent(fields: string, probes: string[], id: string) string {
+    option := itemBy(probes,"probeId",id)
+    if option == "" || itemBy(jsonSubArray(fields,"components"),"probeId",id) != "" { return fields }
+    return jsonSet(fields,"components",addItem(jsonField(fields,"components"),option))
+}
+
+export func reorderComponents(fields: string, index: number, direction: number) string {
+    rows := jsonSubArray(fields,"components")
+    next := index + direction
+    if index < 0 || index >= rows.length || next < 0 || next >= rows.length { return fields }
+    var ordered = "[]"
+    for row in indexed(rows) {
+        if row.index != index || direction != 0 {
+            value := row.index == index ? rows[next] : row.index == next ? rows[index] : row.data
+            ordered = addItem(ordered,value)
+        }
+    }
+    return jsonSet(fields,"components",ordered)
+}

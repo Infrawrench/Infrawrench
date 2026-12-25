@@ -1,0 +1,199 @@
+import { jsonValue } from "std/json"
+import { split, join, len, substring, indexOf, endsWith } from "std/str"
+import { slice } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sbStorageRequest, supabaseList, uploadStorageBytes } from "./api"
+
+func stripTrailingSlashes(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func listStorageBuckets(ctx: Json, httpService: HttpHostServices, ref: string, key: string) Json {
+    res := sbStorageRequest(ctx, httpService, ref, key, "GET", "/bucket", jsonValue(null))
+    if !res.flag("ok") { return res }
+    return supabaseList(res.get("body"), "storage/bucket", "")
+}
+
+export func createBucket(ctx: Json, httpService: HttpHostServices, ref: string, key: string, name: string, input: Json) Json {
+    var body = Json {
+        id: name,
+        name,
+        public: input.flag("public")
+    }
+    if input.get("fileSizeLimit").kind() == "number" {
+        body = body.set("file_size_limit", input.get("fileSizeLimit"))
+    }
+    mimes := input.rows("allowedMimeTypes")
+    if mimes.length > 0 {
+        body = body.set("allowed_mime_types", input.get("allowedMimeTypes"))
+    }
+    return sbStorageRequest(ctx, httpService, ref, key, "POST", "/bucket", body)
+}
+
+export func getBucket(ctx: Json, httpService: HttpHostServices, ref: string, key: string, id: string) Json {
+    return sbStorageRequest(ctx, httpService, ref, key, "GET", "/bucket/" + pathEncode(id), jsonValue(null))
+}
+
+export func updateBucket(ctx: Json, httpService: HttpHostServices, ref: string, key: string, id: string, input: Json) Json {
+    curRes := getBucket(ctx, httpService, ref, key, id)
+    if !curRes.flag("ok") { return curRes }
+    current := curRes.get("body")
+    pub := input.get("public").kind() == "boolean" ? input.flag("public") : current.flag("public")
+    sizeLimit := input.get("fileSizeLimit").exists() ? input.get("fileSizeLimit") : (current.get("file_size_limit").present() ? current.get("file_size_limit") : jsonValue(null))
+    mimeTypes := input.get("allowedMimeTypes").exists() ? input.get("allowedMimeTypes") : (current.get("allowed_mime_types").present() ? current.get("allowed_mime_types") : jsonValue(null))
+    body := Json {
+        id,
+        name: current.text("name"),
+        public: pub,
+        file_size_limit: sizeLimit,
+        allowed_mime_types: mimeTypes
+    }
+    return sbStorageRequest(ctx, httpService, ref, key, "PUT", "/bucket/" + pathEncode(id), body)
+}
+
+export func emptyBucket(ctx: Json, httpService: HttpHostServices, ref: string, key: string, id: string) Json {
+    return sbStorageRequest(ctx, httpService, ref, key, "POST", "/bucket/" + pathEncode(id) + "/empty", Json {})
+}
+
+export func deleteBucket(ctx: Json, httpService: HttpHostServices, ref: string, key: string, id: string) Json {
+    emptyRes := emptyBucket(ctx, httpService, ref, key, id)
+    if !emptyRes.flag("ok") { return emptyRes }
+    return sbStorageRequest(ctx, httpService, ref, key, "DELETE", "/bucket/" + pathEncode(id), jsonValue(null))
+}
+
+func listObjectsPage(ctx: Json, httpService: HttpHostServices, ref: string, key: string, bucket: string, prefix: string, offset: number) Json {
+    path := "/object/list/" + pathEncode(bucket)
+    res := sbStorageRequest(ctx, httpService, ref, key, "POST", path, Json {
+        prefix,
+        limit: 1000,
+        offset,
+        sortBy: Json { column: "name", order: "asc" }
+    })
+    if !res.flag("ok") { return res }
+    return supabaseList(res.get("body"), "storage" + path, "")
+}
+
+export func listObjects(ctx: Json, httpService: HttpHostServices, ref: string, key: string, bucket: string, prefix: string) Json {
+    folder := stripTrailingSlashes(prefix)
+    var out: Json[] = []
+    var offset = 0
+    for true {
+        pageRes := listObjectsPage(ctx, httpService, ref, key, bucket, folder, offset)
+        if !pageRes.flag("ok") { return pageRes }
+        batch := pageRes.rows("items")
+        for item in batch {
+            name := item.text("name")
+            if name == ".emptyFolderPlaceholder" { continue }
+            fullKey := folder != "" ? folder + "/" + name : name
+            isDir := item.get("id").kind() == "null"
+            meta := item.get("metadata")
+            size := isDir ? 0 : (meta.kind() == "object" ? meta.num("size") : 0)
+            lastMod := item.text("updated_at") != "" ? item.text("updated_at") : item.text("created_at")
+            var obj = Json {
+                key: isDir ? fullKey + "/" : fullKey,
+                name,
+                size,
+                lastModified: lastMod,
+                isDirectory: isDir
+            }
+            if meta.kind() == "object" && meta.text("mimetype") != "" {
+                obj = obj.set("contentType", jsonValue(meta.text("mimetype")))
+            }
+            out.push(obj)
+        }
+        if batch.length < 1000 {
+            return Json { ok: true, items: out }
+        }
+        offset = offset + 1000
+    }
+    return Json { ok: true, items: out }
+}
+
+func listKeysRecursive(ctx: Json, httpService: HttpHostServices, ref: string, key: string, bucket: string, folder: string) Json {
+    res := listObjects(ctx, httpService, ref, key, bucket, folder)
+    if !res.flag("ok") { return res }
+    var keys: string[] = []
+    for entry in res.rows("items") {
+        if entry.flag("isDirectory") {
+            subFolder := stripTrailingSlashes(entry.text("key"))
+            subRes := listKeysRecursive(ctx, httpService, ref, key, bucket, subFolder)
+            if !subRes.flag("ok") { return subRes }
+            for k in subRes.rows("keys") {
+                keys.push(k.asText())
+            }
+        } else {
+            keys.push(entry.text("key"))
+        }
+    }
+    if folder != "" {
+        keys.push(folder + "/.emptyFolderPlaceholder")
+    }
+    return Json { ok: true, keys }
+}
+
+export func deleteObject(ctx: Json, httpService: HttpHostServices, ref: string, key: string, bucket: string, objectKey: string) Json {
+    var keys: string[] = []
+    if endsWith(objectKey, "/") {
+        recRes := listKeysRecursive(ctx, httpService, ref, key, bucket, stripTrailingSlashes(objectKey))
+        if !recRes.flag("ok") { return recRes }
+        for k in recRes.rows("keys") { keys.push(k.asText()) }
+    } else {
+        keys.push(objectKey)
+    }
+    var i = 0
+    for i < keys.length {
+        endIdx := i + 1000 < keys.length ? i + 1000 : keys.length
+        batch := slice(keys, i, endIdx)
+        delRes := sbStorageRequest(ctx, httpService, ref, key, "DELETE", "/object/" + pathEncode(bucket), Json {
+            prefixes: batch
+        })
+        if !delRes.flag("ok") { return delRes }
+        i = i + 1000
+    }
+    return Json { ok: true }
+}
+
+export func uploadObject(
+    ctx: Json,
+    httpService: HttpHostServices,
+    ref: string,
+    key: string,
+    bucket: string,
+    objectKey: string,
+    bodyBase64: string,
+    contentType: string
+) Json {
+    var encodedParts: string[] = []
+    for seg in split(objectKey, "/") {
+        encodedParts.push(pathEncode(seg))
+    }
+    encodedPath := join(encodedParts, "/")
+    ct := contentType != "" ? contentType : "application/octet-stream"
+    return uploadStorageBytes(
+        ctx,
+        httpService,
+        ref,
+        key,
+        "/object/" + pathEncode(bucket) + "/" + encodedPath,
+        "storage/object/" + bucket,
+        ct,
+        bodyBase64
+    )
+}
+
+export func parseBucketHandle(handle: string) Json {
+    slash := indexOf(handle, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "Supabase plugin: bad bucket handle \"" + handle + "\"." }
+    }
+    return Json {
+        ok: true,
+        ref: substring(handle, 0, slash),
+        bucket: substring(handle, slash + 1, len(handle))
+    }
+}

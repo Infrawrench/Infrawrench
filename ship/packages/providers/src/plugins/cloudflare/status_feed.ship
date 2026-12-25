@@ -1,0 +1,57 @@
+import { jsonValue } from "std/json"
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string {
+    return "https://www.cloudflarestatus.com"
+}
+
+func productTypes(name: string) string[] {
+    if name == "Workers" { return ["worker", "worker-route", "durable-object-namespace"] }
+    if name == "Workers KV" { return ["kv-namespace", "kv-binding"] }
+    if name == "R2" { return ["r2-bucket", "r2-s3-credentials"] }
+    if name == "D1" { return ["d1-database", "d1-binding"] }
+    if name == "Queues" { return ["queue", "queue-binding"] }
+    if name == "Hyperdrive" { return ["hyperdrive", "hyperdrive-connection"] }
+    if name == "Vectorize" { return ["vectorize-index"] }
+    if name == "Workers AI" { return ["workers-ai-model"] }
+    if name == "AI Gateway" { return ["ai-gateway"] }
+    if name == "Access" || name == "Cloudflare Access" { return ["access-application", "access-policy"] }
+    if name == "Tunnel" || name == "Cloudflare Tunnel" { return ["tunnel", "tunnel-token"] }
+    if name == "DNS" || name == "Authoritative DNS" { return ["zone", "dns-record"] }
+    if name == "Load Balancing" { return ["load-balancer"] }
+    if name == "SSL Certificate Provisioning" { return ["ssl-certificate", "custom-hostname"] }
+    if name == "Turnstile" { return ["turnstile-widget", "turnstile-keys"] }
+    if name == "Waiting Room" { return ["waiting-room"] }
+    if name == "Spectrum" { return ["spectrum-application"] }
+    if name == "Logpush" { return ["logpush-job"] }
+    if name == "Firewall" { return ["firewall-rule", "rate-limit-rule", "ip-access-rule"] }
+    if name == "WAF" { return ["firewall-rule", "rate-limit-rule"] }
+    if name == "Email Routing" { return ["email-routing-rule"] }
+    return []
+}
+
+func mapCloudflareComponent(name: string) Json {
+    popMatches := findMatches("- \\(([A-Z]{3})\\)$", "", name).list()
+    if popMatches.length > 0 {
+        groups := popMatches[0].list()
+        if groups.length > 1 && groups[1].asText() != "" {
+            return Json { services: ["Edge (" + groups[1].asText() + ")"] }
+        }
+    }
+    types := productTypes(name)
+    if types.length > 0 {
+        return Json { services: [name], resourceTypes: types }
+    }
+    if name == "API" || name == "Cloudflare API" || name == "Cloudflare Sites and Services" {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Cloudflare Dashboard" || name == "Support Site" || name == "Community Site" {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func parseCloudflareStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapCloudflareComponent)
+}

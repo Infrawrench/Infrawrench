@@ -1,0 +1,88 @@
+import { dict, Dict, includes } from "std/collections"
+import { len, substring, split, join, indexOf, contains } from "std/str"
+import { testPattern } from "std/regex"
+
+export func metricDefinitions(input: Json) Json[] {
+    var definitions: Json[] = []
+    for metric in input.rows("metrics") {
+        key := metric.text("key")
+        kind := metric.text("type")
+        if !testPattern("^[A-Za-z_][A-Za-z_0-9]{0,63}$","",key) || !includes(["number","string","boolean"],kind) { continue }
+        definitions.push(Json { key, label: key, "type": kind })
+    }
+    return definitions
+}
+
+export func declaredSecrets(input: Json) Json[] {
+    var result: Json[] = []
+    for item in input.rows("names") {
+        name := item.asText()
+        if item.kind() == "string" && testPattern("^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*$","",name) {
+            result.push(Json { name, key: name })
+        }
+    }
+    return result
+}
+
+func secretLines(tree: Dict<string[]>, values: Dict<bool>, parent: string, indent: string) string {
+    var lines: string[] = []
+    for key in tree.getOr(parent,[]) {
+        path := parent == "" ? key : parent + "." + key
+        prefix := indent + "readonly " + key + ": "
+        if !tree.has(path) { lines.push(prefix + "string;") }
+        else if values.has(path) { lines.push(prefix + "never;") }
+        else { lines.push(prefix + "{\n" + secretLines(tree,values,path,indent + "  ") + "\n" + indent + "};") }
+    }
+    return join(lines,"\n")
+}
+
+func secretBody(secrets: Json[]) string {
+    tree := dict<string[]>()
+    values := dict<bool>()
+    for item in secrets {
+        name := item.text("name")
+        var path = ""
+        for key in split(name,".") {
+            if !includes(tree.getOr(path,[]),key) { tree.append(path,key) }
+            path = path == "" ? key : path + "." + key
+        }
+        values.put(path,true)
+    }
+    return secretLines(tree,values,"","  ")
+}
+
+func metricBody(definitions: Json[]) string {
+    if definitions.length == 0 { return "  [key: string]: number | string | boolean | null;" }
+    var lines: string[] = []
+    for item in definitions {
+        key := item.text("key")
+        lines.push("  /** " + key + ": read/write; `null` until first set. */\n  " + key + ": " + item.text("type") + " | null;")
+    }
+    return join(lines,"\n")
+}
+
+// The secret interface can contain nested objects. Replace only its complete
+// declaration, preserving the provider and account definitions around it.
+func overlay(declarations: string, name: string, body: string) string {
+    marker := "interface " + name + " {"
+    block := marker + "\n" + body + "\n}"
+    start := indexOf(declarations,marker)
+    if start >= 0 {
+        var depth = 1
+        for i := start + len(marker); i < len(declarations); i++ {
+            ch := substring(declarations,i,i+1)
+            if ch == "{" { depth++ }
+            if ch == "}" { depth-- }
+            if depth == 0 { return substring(declarations,0,start) + block + substring(declarations,i+1,len(declarations)) }
+        }
+    }
+    return declarations + "\n" + block + "\n"
+}
+
+export func draftDeclarations(request: Json) string {
+    original := request.text("cloudTypes")
+    metrics := overlay(original,"InfraMetrics",metricBody(metricDefinitions(request)))
+    secrets := overlay(metrics,"InfraSecrets",secretBody(declaredSecrets(request)))
+    if contains(secrets,"readonly secrets: InfraSecrets;") { return secrets }
+    return secrets + "\ninterface InfraApi {\n  readonly secrets: InfraSecrets;\n}\n"
+}

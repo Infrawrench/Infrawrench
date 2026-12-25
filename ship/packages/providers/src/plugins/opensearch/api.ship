@@ -1,0 +1,268 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { resolveUrl } from "std/url"
+import {
+    trim, len, substring, indexOf, lastIndexOf,
+    startsWith, endsWith, contains, toLower
+} from "std/str"
+import { floor } from "std/math"
+import { appendQuery, signAwsV4 } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_CHARS = "0123456789abcdef"
+
+func hexVal(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf(HEX_CHARS, toLower(ch))
+}
+
+func numsToB64(vals: number[]) string {
+    var out = ""
+    var i = 0
+    n := vals.length
+    for i < n {
+        b0 := vals[i]
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        b1 := has1 ? vals[i + 1] : 0
+        b2 := has2 ? vals[i + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(B64_CHARS, c0, c0 + 1)
+        out = out + substring(B64_CHARS, c1, c1 + 1)
+        out = out + (has1 ? substring(B64_CHARS, c2, c2 + 1) : "=")
+        out = out + (has2 ? substring(B64_CHARS, c3, c3 + 1) : "=")
+        i = i + 3
+    }
+    return out
+}
+
+func percentDecode(raw: string) string {
+    if !contains(raw, "%") { return raw }
+    var parts: Bytes[] = []
+    var pctBytes: number[] = []
+    var literalStart = 0
+    var i = 0
+    n := len(raw)
+    for i < n {
+        if substring(raw, i, i + 1) == "%" && i + 2 < n {
+            hi := hexVal(substring(raw, i + 1, i + 2))
+            lo := hexVal(substring(raw, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                if i > literalStart {
+                    parts.push(utf8(substring(raw, literalStart, i)))
+                }
+                pctBytes.push(hi * 16 + lo)
+                i = i + 3
+                literalStart = i
+                continue
+            }
+        }
+        if pctBytes.length > 0 {
+            chunk := fromBase64(numsToB64(pctBytes))
+            if chunk.present() { parts.push(chunk) }
+            pctBytes = []
+        }
+        i = i + 1
+    }
+    if pctBytes.length > 0 {
+        chunk := fromBase64(numsToB64(pctBytes))
+        if chunk.present() { parts.push(chunk) }
+    }
+    if literalStart < n {
+        parts.push(utf8(substring(raw, literalStart, n)))
+    }
+    if parts.length == 0 { return "" }
+    combined := concatBytes(parts)
+    return combined.present() && combined.validUtf8() ? combined.text() : raw
+}
+
+func extractInlineCreds(href: string) Json {
+    schemeIdx := indexOf(href, "://")
+    if schemeIdx < 0 { return Json { username: "", password: "" } }
+    afterScheme := substring(href, schemeIdx + 3, len(href))
+    var endAuth = len(afterScheme)
+    for delim in ["/", "?", "#"] {
+        pos := indexOf(afterScheme, delim)
+        if pos >= 0 && pos < endAuth { endAuth = pos }
+    }
+    authority := substring(afterScheme, 0, endAuth)
+    atIdx := lastIndexOf(authority, "@")
+    if atIdx < 0 { return Json { username: "", password: "" } }
+    userInfo := substring(authority, 0, atIdx)
+    colonIdx := indexOf(userInfo, ":")
+    rawUser := colonIdx < 0 ? userInfo : substring(userInfo, 0, colonIdx)
+    rawPass := colonIdx < 0 ? "" : substring(userInfo, colonIdx + 1, len(userInfo))
+    return Json {
+        username: percentDecode(rawUser),
+        password: percentDecode(rawPass)
+    }
+}
+
+export func parseConfig(credentials: Json) Json {
+    rawEndpoint := trim(credentials.text("endpoint"))
+    if rawEndpoint == "" {
+        return Json { ok: false, error: "OpenSearch plugin: missing `endpoint` credential." }
+    }
+    parsed := resolveUrl(rawEndpoint, "")
+    if !parsed.present() || parsed.kind() != "object" {
+        return Json { ok: false, error: "OpenSearch plugin: endpoint is not a valid URL: " + rawEndpoint }
+    }
+    inlineCreds := parsed.flag("credentials") ? extractInlineCreds(parsed.text("href")) : Json { username: "", password: "" }
+    inlineUser := inlineCreds.text("username")
+    inlinePass := inlineCreds.text("password")
+
+    p := parsed.text("path")
+    cleanPath := endsWith(p, "/") ? substring(p, 0, len(p) - 1) : p
+    endpoint := parsed.text("origin") + cleanPath
+
+    modeRaw := toLower(trim(credentials.text("authMode")))
+    hasAwsCreds := credentials.text("awsAccessKeyId") != "" && credentials.text("awsSecretAccessKey") != ""
+    hasApiKey := credentials.text("apiKey") != ""
+    var mode = "basic"
+    if modeRaw == "basic" { mode = "basic" }
+    else if modeRaw == "apikey" { mode = "apiKey" }
+    else if modeRaw == "awssigv4" { mode = "awsSigv4" }
+    else if hasAwsCreds { mode = "awsSigv4" }
+    else if hasApiKey { mode = "apiKey" }
+
+    username := credentials.text("username") != "" ? credentials.text("username") : inlineUser
+    password := credentials.text("password") != "" ? credentials.text("password") : inlinePass
+
+    var auth = Json { mode }
+    if username != "" { auth = auth.set("username", jsonValue(username)) }
+    if password != "" { auth = auth.set("password", jsonValue(password)) }
+    if credentials.text("apiKey") != "" { auth = auth.set("apiKey", jsonValue(credentials.text("apiKey"))) }
+    if credentials.text("awsAccessKeyId") != "" { auth = auth.set("awsAccessKeyId", jsonValue(credentials.text("awsAccessKeyId"))) }
+    if credentials.text("awsSecretAccessKey") != "" { auth = auth.set("awsSecretAccessKey", jsonValue(credentials.text("awsSecretAccessKey"))) }
+    if credentials.text("awsRegion") != "" { auth = auth.set("awsRegion", jsonValue(credentials.text("awsRegion"))) }
+    if credentials.text("awsSessionToken") != "" { auth = auth.set("awsSessionToken", jsonValue(credentials.text("awsSessionToken"))) }
+    if credentials.text("awsService") != "" { auth = auth.set("awsService", jsonValue(credentials.text("awsService"))) }
+
+    var cfg = Json { endpoint, auth }
+    if credentials.text("caCertificate") != "" {
+        cfg = cfg.set("caCertificate", jsonValue(credentials.text("caCertificate")))
+    }
+    if toLower(credentials.text("skipTlsVerify")) == "true" {
+        cfg = cfg.set("skipTlsVerify", jsonValue(true))
+    }
+    return Json { ok: true, config: cfg }
+}
+
+func basicAuthHeader(user: string, pass: string) string {
+    return "Basic " + utf8(user + ":" + pass).base64()
+}
+
+func finalizeResponse(method: string, urlPath: string, status: number, raw: string, throwOnError: bool) Json {
+    var body = jsonValue(null)
+    if raw != "" {
+        parsed := readJson(raw)
+        body = parsed.exists() ? parsed : jsonValue(raw)
+    }
+    if throwOnError && (status < 200 || status >= 300) {
+        snippet := len(raw) > 400 ? substring(raw, 0, 400) + "…" : raw
+        suffix := snippet != "" ? ": " + snippet : ""
+        return Json {
+            ok: false,
+            status,
+            error: "OpenSearch " + method + " " + urlPath + " failed: " + status + suffix
+        }
+    }
+    return Json { ok: true, status, body, raw }
+}
+
+export func osRequest(config: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    base := config.text("endpoint")
+    fullPath := startsWith(path, "/") ? base + path : base + "/" + path
+    url := appendQuery(fullPath, opts.get("query"))
+    parsedUrl := resolveUrl(url, "")
+    urlPath := parsedUrl.kind() == "object" ? parsedUrl.text("path") : path
+
+    bodyVal := opts.get("body")
+    hasBody := bodyVal.exists() && bodyVal.kind() != "missing" && bodyVal.kind() != "null"
+    bodyStr := hasBody ? (bodyVal.kind() == "string" ? bodyVal.asText() : bodyVal.encode()) : ""
+
+    var headers = Json { accept: "application/json" }
+    if hasBody {
+        ct := opts.text("contentType") != "" ? opts.text("contentType") : "application/json"
+        headers = headers.set("content-type", jsonValue(ct))
+    }
+
+    auth := config.get("auth")
+    mode := auth.text("mode")
+    if mode == "basic" {
+        user := auth.text("username")
+        if user == "" {
+            return Json { ok: false, status: 0, error: "OpenSearch plugin: basic auth needs `username`." }
+        }
+        headers = headers.set("authorization", jsonValue(basicAuthHeader(user, auth.text("password"))))
+    } else if mode == "apiKey" {
+        key := auth.text("apiKey")
+        if key == "" {
+            return Json { ok: false, status: 0, error: "OpenSearch plugin: apiKey auth needs `apiKey`." }
+        }
+        headers = headers.set("authorization", jsonValue("ApiKey " + key))
+    } else if mode == "awsSigv4" {
+        accessKey := auth.text("awsAccessKeyId")
+        secretKey := auth.text("awsSecretAccessKey")
+        if accessKey == "" || secretKey == "" {
+            return Json { ok: false, status: 0, error: "OpenSearch plugin: awsSigv4 auth needs awsAccessKeyId + awsSecretAccessKey." }
+        }
+        region := auth.text("awsRegion")
+        if region == "" {
+            return Json { ok: false, status: 0, error: "OpenSearch plugin: awsSigv4 auth needs awsRegion." }
+        }
+        service := auth.text("awsService") != "" ? auth.text("awsService") : "es"
+        var signOpts = Json {
+            accessKey,
+            secretKey,
+            region,
+            service,
+            method,
+            url,
+            headers
+        }
+        if auth.text("awsSessionToken") != "" {
+            signOpts = signOpts.set("sessionToken", jsonValue(auth.text("awsSessionToken")))
+        }
+        if hasBody {
+            signOpts = signOpts.set("body", jsonValue(bodyStr))
+        }
+        signed := signAwsV4(signOpts)
+        if signed.text("error") != "" {
+            return Json { ok: false, status: 0, error: signed.text("error") }
+        }
+        headers = signed.get("headers")
+    }
+
+    throwOnError := opts.get("throwOnError").kind() != "boolean" || opts.flag("throwOnError")
+    caCert := config.text("caCertificate")
+
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyStr)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "OpenSearch " + method + " " + urlPath + " network error" }
+        }
+        return finalizeResponse(method, urlPath, res.num("status"), res.text("body"), throwOnError)
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "OpenSearch " + method + " " + urlPath + " network error" }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    raw := decoded.present() ? decoded.text() : ""
+    return finalizeResponse(method, urlPath, res.num("status"), raw, throwOnError)
+}

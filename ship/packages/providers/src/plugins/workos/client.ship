@@ -1,0 +1,1669 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, toLower, stripPrefix
+} from "std/str"
+import { max, min, ceil, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    pickerReadOpts,
+    isOutOfReachStatus,
+    workosGet,
+    workosPost,
+    workosPut,
+    workosPatch,
+    workosBodiless,
+    workosGetAll
+} from "./api"
+import {
+    webhookEvents,
+    organizationLogEvents,
+    organizationMetricSeries
+} from "./events"
+import { readEventWindow, readEventTail } from "./event_reads"
+import {
+    mapOrganization,
+    mapUser,
+    mapMembership,
+    mapInvitation,
+    mapConnection,
+    mapDirectory,
+    mapDirectoryUser,
+    mapDirectoryGroup,
+    mapRole,
+    mapWebhookEndpoint,
+    mapOrganizationDomain,
+    mapOrganizationRole,
+    mapPermission,
+    mapApiKey,
+    mapFeatureFlag,
+    mapGroup
+} from "./mappers"
+import {
+    metricsDefaultRangeMs,
+    renderWorkosDetail,
+    renderWorkosSidebarItem
+} from "./render"
+
+func eventsMaxRangeMs() number { return 30 * 24 * 60 * 60 * 1000 }
+func metricBuckets() number { return 48 }
+func allMembershipStatusesCsv() string { return "active,inactive,pending" }
+
+func portalIntents() string[] {
+    return [
+        "sso",
+        "dsync",
+        "domain_verification",
+        "certificate_renewal",
+        "audit_logs",
+        "log_streams",
+        "bring_your_own_key"
+    ]
+}
+
+func pickedList(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func orgScoped(extId: string) Json {
+    slash := indexOf(extId, "/")
+    if slash < 0 {
+        return Json {
+            ok: false,
+            error: "WorkOS plugin: expected \"organization/id\", got \"" + extId + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        orgId: substring(extId, 0, slash),
+        itemId: substring(extId, slash + 1, len(extId))
+    }
+}
+
+func organizationIdOfParent(parentResourceId: string) Json {
+    parts := split(parentResourceId, ":")
+    typeId := parts.length > 1 ? parts[1] : ""
+    if typeId != "organization" {
+        return Json {
+            ok: false,
+            error: "WorkOS plugin: expected an organization parent, got \"" + typeId + "\""
+        }
+    }
+    return Json { ok: true, id: externalIdOf(parentResourceId) }
+}
+
+func resolveOrganizationId(fields: Json, parentResourceId: string) Json {
+    if parentResourceId != "" {
+        return organizationIdOfParent(parentResourceId)
+    }
+    orgId := fields.text("organizationId")
+    if orgId == "" {
+        return Json { ok: false, error: "WorkOS plugin: an organization is required" }
+    }
+    return Json { ok: true, id: orgId }
+}
+
+func eventText(obj: Json, key: string) string {
+    if obj.kind() != "object" { return "" }
+    val := obj.get(key)
+    return val.kind() == "string" ? val.asText() : ""
+}
+
+func noneUnlessIncomplete(res: Json) Json {
+    if res.flag("ok") { return res }
+    if res.flag("incompleteList") { return res }
+    return Json { ok: true, items: [] }
+}
+
+export func createWorkosClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    httpService := httpOf(services)
+
+    webhookCache := dict<Json>()
+
+    get := (path: string, query: Json) => workosGet(apiKey, caCert, httpService, path, query)
+    post := (path: string, body: Json) => workosPost(apiKey, caCert, httpService, path, body)
+    put := (path: string, body: Json) => workosPut(apiKey, caCert, httpService, path, body)
+    patch := (path: string, body: Json) => workosPatch(apiKey, caCert, httpService, path, body)
+    bodiless := (method: string, path: string) => workosBodiless(apiKey, caCert, httpService, method, path)
+    getAll := (path: string, listKey: string, query: Json, readOpts: Json) => workosGetAll(apiKey, caCert, httpService, path, listKey, query, readOpts)
+
+    fetchOrganizations := (readOpts: Json) => getAll("/organizations", "data", Json {}, readOpts)
+    fetchUsers := (readOpts: Json) => getAll("/user_management/users", "data", Json {}, readOpts)
+    fetchDirectories := (orgId: string) => {
+        q := orgId != "" ? Json { organization_id: orgId } : Json {}
+        return getAll("/directories", "data", q, Json {})
+    }
+    fetchMemberships := (orgId: string, statusesCsv: string) => getAll(
+        "/user_management/organization_memberships",
+        "data",
+        Json { organization_id: orgId, statuses: statusesCsv },
+        Json {}
+    )
+    fetchInvitations := (orgId: string) => getAll(
+        "/user_management/invitations",
+        "data",
+        Json { organization_id: orgId },
+        Json {}
+    )
+    fetchDirectoryUsers := (directoryId: string) => getAll(
+        "/directory_users",
+        "data",
+        Json { directory: directoryId },
+        Json {}
+    )
+    fetchDirectoryGroups := (directoryId: string) => getAll(
+        "/directory_groups",
+        "data",
+        Json { directory: directoryId },
+        Json {}
+    )
+    fetchWebhookEndpoints := () => getAll("/webhook_endpoints", "data", Json {}, Json {})
+    fetchPermissions := () => getAll("/authorization/permissions", "data", Json {}, Json {})
+    fetchApiKeys := (orgId: string) => getAll("/organizations/" + pathEncode(orgId) + "/api_keys", "data", Json {}, Json {})
+    fetchSessions := (userId: string, readOpts: Json) => getAll(
+        "/user_management/users/" + pathEncode(userId) + "/sessions",
+        "data",
+        Json {},
+        readOpts
+    )
+
+    fetchUserEmail := (userId: string) => {
+        if userId == "" { return "" }
+        res := get("/user_management/users/" + pathEncode(userId), Json {})
+        if !res.flag("ok") { return "" }
+        return res.get("body").text("email")
+    }
+
+    fetchUserEmailMap := (readOpts: Json) => {
+        uRes := noneUnlessIncomplete(fetchUsers(readOpts))
+        if !uRes.flag("ok") { return uRes }
+        var mapObj = Json {}
+        for u in uRes.rows("items") {
+            uid := u.text("id")
+            em := u.text("email")
+            if uid != "" && em != "" {
+                mapObj = mapObj.set(uid, jsonValue(em))
+            }
+        }
+        return Json { ok: true, map: mapObj }
+    }
+
+    permissionOptions := () => {
+        pRes := noneUnlessIncomplete(fetchPermissions())
+        if !pRes.flag("ok") { return pRes }
+        var opts: Json[] = []
+        for p in pRes.rows("items") {
+            sl := p.text("slug")
+            if sl == "" { continue }
+            nm := p.text("name")
+            opts.push(Json {
+                id: sl,
+                label: nm != "" ? nm : sl,
+                description: sl,
+                category: p.flag("system") ? "System" : "Custom"
+            })
+        }
+        return Json { ok: true, items: opts }
+    }
+
+    organizationPickerField := (parentResourceId: string) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        orgsRes := noneUnlessIncomplete(fetchOrganizations(pickerReadOpts()))
+        if !orgsRes.flag("ok") { return orgsRes }
+        var opts: Json[] = []
+        for org in orgsRes.rows("items") {
+            oid := org.text("id")
+            if oid == "" { continue }
+            nm := org.text("name")
+            opts.push(Json { id: oid, label: nm != "" ? nm : oid })
+        }
+        var field = Json {
+            key: "organizationId",
+            label: "Organization",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 {
+            field = field.set("defaultValue", jsonValue(opts[0].text("id")))
+        }
+        return Json { ok: true, fields: [field] }
+    }
+
+    rolePickerField := (parentResourceId: string) => {
+        var path = "/authorization/roles"
+        if parentResourceId != "" {
+            pidRes := organizationIdOfParent(parentResourceId)
+            if !pidRes.flag("ok") { return pidRes }
+            path = "/authorization/organizations/" + pathEncode(pidRes.text("id")) + "/roles"
+        }
+        res := get(path, Json {})
+        var opts: Json[] = []
+        if res.flag("ok") {
+            for r in res.get("body").rows("data") {
+                sl := r.text("slug")
+                if sl == "" { continue }
+                nm := r.text("name")
+                opts.push(Json { id: sl, label: nm != "" ? nm : sl })
+            }
+        }
+        if opts.length == 0 {
+            return Json {
+                ok: true,
+                field: Json {
+                    key: "roleSlug",
+                    label: "Role",
+                    kind: "text",
+                    required: false,
+                    description: "Optional role slug. Leave blank for the organization's default role."
+                }
+            }
+        }
+        return Json {
+            ok: true,
+            field: Json {
+                key: "roleSlug",
+                label: "Role",
+                kind: "select",
+                required: false,
+                options: opts,
+                description: "Leave unset for the organization's default role."
+            }
+        }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "organization" {
+            res := get("/organizations/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapOrganization(accountId, res.get("body")) }
+        }
+        if typeId == "user" {
+            res := get("/user_management/users/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapUser(accountId, res.get("body")) }
+        }
+        if typeId == "organization-membership" {
+            res := get("/user_management/organization_memberships/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            m := res.get("body")
+            email := fetchUserEmail(m.text("user_id"))
+            return Json { ok: true, item: mapMembership(accountId, m, email) }
+        }
+        if typeId == "invitation" {
+            res := get("/user_management/invitations/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapInvitation(accountId, res.get("body")) }
+        }
+        if typeId == "connection" {
+            res := get("/connections/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapConnection(accountId, res.get("body")) }
+        }
+        if typeId == "directory" {
+            res := get("/directories/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDirectory(accountId, res.get("body")) }
+        }
+        if typeId == "directory-user" {
+            res := get("/directory_users/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDirectoryUser(accountId, res.get("body")) }
+        }
+        if typeId == "directory-group" {
+            res := get("/directory_groups/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDirectoryGroup(accountId, res.get("body")) }
+        }
+        if typeId == "role" {
+            res := get("/authorization/roles/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapRole(accountId, res.get("body")) }
+        }
+        if typeId == "webhook-endpoint" {
+            if !webhookCache.has("list") {
+                wRes := fetchWebhookEndpoints()
+                if !wRes.flag("ok") { return wRes }
+                webhookCache.put("list", wRes.get("items"))
+            }
+            for ep in webhookCache.getOr("list", jsonValue([])).list() {
+                if ep.text("id") == id {
+                    return Json { ok: true, item: mapWebhookEndpoint(accountId, ep) }
+                }
+            }
+            return Json { ok: false, error: "WorkOS plugin: webhook endpoint \"" + id + "\" not found" }
+        }
+        if typeId == "organization-domain" {
+            res := get("/organization_domains/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapOrganizationDomain(accountId, res.get("body")) }
+        }
+        if typeId == "organization-role" {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return sp }
+            orgId := sp.text("orgId")
+            slug := sp.text("itemId")
+            res := get("/authorization/organizations/" + pathEncode(orgId) + "/roles/" + pathEncode(slug), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapOrganizationRole(accountId, orgId, res.get("body")) }
+        }
+        if typeId == "permission" {
+            res := get("/authorization/permissions/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapPermission(accountId, res.get("body")) }
+        }
+        if typeId == "organization-api-key" {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return sp }
+            orgId := sp.text("orgId")
+            keyId := sp.text("itemId")
+            kRes := fetchApiKeys(orgId)
+            if !kRes.flag("ok") { return kRes }
+            for k in kRes.rows("items") {
+                if k.text("id") == keyId {
+                    return Json { ok: true, item: mapApiKey(accountId, orgId, k) }
+                }
+            }
+            return Json { ok: false, error: "WorkOS plugin: API key \"" + keyId + "\" not found" }
+        }
+        if typeId == "feature-flag" {
+            res := get("/feature-flags/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapFeatureFlag(accountId, res.get("body")) }
+        }
+        if typeId == "group" {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return sp }
+            orgId := sp.text("orgId")
+            groupId := sp.text("itemId")
+            res := get("/organizations/" + pathEncode(orgId) + "/groups/" + pathEncode(groupId), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapGroup(accountId, res.get("body")) }
+        }
+        return Json { ok: false, error: "WorkOS plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            res := fetchOrganizations(Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for org in res.rows("items") { out.push(mapOrganization(accountId, org)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "user" {
+            res := fetchUsers(Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for u in res.rows("items") { out.push(mapUser(accountId, u)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "organization-membership" {
+            emailsRes := fetchUserEmailMap(Json {})
+            if !emailsRes.flag("ok") { return ClientReply.Err(emailsRes.text("error"), emailsRes.num("status")) }
+            emailMap := emailsRes.get("map")
+            orgsRes := fetchOrganizations(Json {})
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for org in orgsRes.rows("items") {
+                orgId := org.text("id")
+                if orgId == "" { continue }
+                mRes := fetchMemberships(orgId, allMembershipStatusesCsv())
+                if !mRes.flag("ok") {
+                    if isOutOfReachStatus(mRes.num("status")) { continue }
+                    return ClientReply.Err(mRes.text("error"), mRes.num("status"))
+                }
+                for m in mRes.rows("items") {
+                    out.push(mapMembership(accountId, m, emailMap.text(m.text("user_id"))))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "invitation" {
+            orgsRes := fetchOrganizations(Json {})
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for org in orgsRes.rows("items") {
+                orgId := org.text("id")
+                if orgId == "" { continue }
+                iRes := fetchInvitations(orgId)
+                if !iRes.flag("ok") {
+                    if isOutOfReachStatus(iRes.num("status")) { continue }
+                    return ClientReply.Err(iRes.text("error"), iRes.num("status"))
+                }
+                for inv in iRes.rows("items") { out.push(mapInvitation(accountId, inv)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "connection" {
+            res := getAll("/connections", "data", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for c in res.rows("items") { out.push(mapConnection(accountId, c)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "directory" {
+            res := fetchDirectories("")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDirectory(accountId, d)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "directory-user" {
+            dirsRes := fetchDirectories("")
+            if !dirsRes.flag("ok") { return ClientReply.Err(dirsRes.text("error"), dirsRes.num("status")) }
+            var out: Json[] = []
+            for d in dirsRes.rows("items") {
+                dirId := d.text("id")
+                if dirId == "" { continue }
+                uRes := fetchDirectoryUsers(dirId)
+                if !uRes.flag("ok") {
+                    if isOutOfReachStatus(uRes.num("status")) { continue }
+                    return ClientReply.Err(uRes.text("error"), uRes.num("status"))
+                }
+                for u in uRes.rows("items") { out.push(mapDirectoryUser(accountId, u)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "directory-group" {
+            dirsRes := fetchDirectories("")
+            if !dirsRes.flag("ok") { return ClientReply.Err(dirsRes.text("error"), dirsRes.num("status")) }
+            var out: Json[] = []
+            for d in dirsRes.rows("items") {
+                dirId := d.text("id")
+                if dirId == "" { continue }
+                gRes := fetchDirectoryGroups(dirId)
+                if !gRes.flag("ok") {
+                    if isOutOfReachStatus(gRes.num("status")) { continue }
+                    return ClientReply.Err(gRes.text("error"), gRes.num("status"))
+                }
+                for g in gRes.rows("items") { out.push(mapDirectoryGroup(accountId, g)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "role" {
+            res := get("/authorization/roles", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            pageRes := requireListPage(res.get("body"), "WorkOS", "/authorization/roles", "data")
+            if !pageRes.flag("ok") { return ClientReply.Err(pageRes.text("error"), 0) }
+            var out: Json[] = []
+            for r in pageRes.rows("items") { out.push(mapRole(accountId, r)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "webhook-endpoint" {
+            res := fetchWebhookEndpoints()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            webhookCache.put("list", res.get("items"))
+            var out: Json[] = []
+            for ep in res.rows("items") { out.push(mapWebhookEndpoint(accountId, ep)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "organization-domain" {
+            orgsRes := fetchOrganizations(Json {})
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for org in orgsRes.rows("items") {
+                orgId := org.text("id")
+                for dom in org.rows("domains") {
+                    if dom.text("id") == "" { continue }
+                    d := dom.text("organization_id") != "" ? dom : dom.set("organization_id", jsonValue(orgId))
+                    out.push(mapOrganizationDomain(accountId, d))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "organization-role" {
+            orgsRes := fetchOrganizations(Json {})
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for org in orgsRes.rows("items") {
+                orgId := org.text("id")
+                if orgId == "" { continue }
+                path := "/authorization/organizations/" + pathEncode(orgId) + "/roles"
+                rRes := get(path, Json {})
+                if !rRes.flag("ok") {
+                    if isOutOfReachStatus(rRes.num("status")) { continue }
+                    return ClientReply.Err(rRes.text("error"), rRes.num("status"))
+                }
+                pageRes := requireListPage(rRes.get("body"), "WorkOS", path, "data")
+                if !pageRes.flag("ok") { return ClientReply.Err(pageRes.text("error"), 0) }
+                for r in pageRes.rows("items") {
+                    if r.text("type") == "OrganizationRole" {
+                        out.push(mapOrganizationRole(accountId, orgId, r))
+                    }
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "permission" {
+            res := fetchPermissions()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapPermission(accountId, p)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "organization-api-key" {
+            orgsRes := fetchOrganizations(Json {})
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for org in orgsRes.rows("items") {
+                orgId := org.text("id")
+                if orgId == "" { continue }
+                kRes := fetchApiKeys(orgId)
+                if !kRes.flag("ok") {
+                    if isOutOfReachStatus(kRes.num("status")) { continue }
+                    return ClientReply.Err(kRes.text("error"), kRes.num("status"))
+                }
+                for k in kRes.rows("items") { out.push(mapApiKey(accountId, orgId, k)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "feature-flag" {
+            res := getAll("/feature-flags", "data", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for f in res.rows("items") { out.push(mapFeatureFlag(accountId, f)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "group" {
+            orgsRes := fetchOrganizations(Json {})
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for org in orgsRes.rows("items") {
+                orgId := org.text("id")
+                if orgId == "" { continue }
+                gRes := getAll("/organizations/" + pathEncode(orgId) + "/groups", "data", Json {}, Json {})
+                if !gRes.flag("ok") {
+                    if isOutOfReachStatus(gRes.num("status")) { continue }
+                    return ClientReply.Err(gRes.text("error"), gRes.num("status"))
+                }
+                for g in gRes.rows("items") { out.push(mapGroup(accountId, g)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        return ClientReply.Err("WorkOS plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        outputs := res.get("item").get("resolvedOutputs")
+        if outputs.get(outputKey).exists() && outputs.get(outputKey).kind() != "null" {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        return ClientReply.Err("WorkOS plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if typeId != "organization" { return ClientReply.Ok(jsonValue([])) }
+        endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        reqStart := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - metricsDefaultRangeMs()
+        startMs := max(reqStart, endMs - eventsMaxRangeMs())
+        seriesDefs := organizationMetricSeries()
+        var allEvents: string[] = []
+        for s in seriesDefs {
+            for ev in s.rows("events") { allEvents.push(ev.asText()) }
+        }
+        orgId := externalIdOf(resourceId)
+        rangeEnd := isoFromMillis(endMs)
+        readRes := readEventWindow((paging: Json) => {
+            var q = Json {
+                organization_id: orgId,
+                range_end: rangeEnd,
+                order: "desc",
+                events: allEvents
+            }
+            for k in paging.keys() { q = q.set(k, paging.get(k)) }
+            return get("/events", q)
+        }, startMs, endMs)
+        if !readRes.flag("ok") { return ClientReply.Err(readRes.text("error"), readRes.num("status")) }
+
+        var parsedEvents: Json[] = []
+        for ev in readRes.rows("events") {
+            at := isoMillis(ev.text("created_at"))
+            if finite(at) {
+                parsedEvents.push(Json { name: ev.text("event"), at })
+            }
+        }
+        bucketMs := max(60000, ceil((endMs - startMs) / metricBuckets() / 60000) * 60000)
+        fromMs := readRes.num("fromMs")
+        hasToMs := readRes.flag("hasToMs")
+        toMs := readRes.num("toMs")
+        var buckets: number[] = []
+        var at = startMs
+        for at < endMs {
+            if at >= fromMs && (!hasToMs || at + bucketMs <= toMs) {
+                buckets.push(at)
+            }
+            at = at + bucketMs
+        }
+
+        var seriesOut: Json[] = []
+        for s in seriesDefs {
+            var evNames: string[] = []
+            for e in s.rows("events") { evNames.push(e.asText()) }
+            counts := dict<number>()
+            for b in buckets { counts.put("" + b, 0) }
+            for ev in parsedEvents {
+                if !includes(evNames, ev.text("name")) { continue }
+                bucket := startMs + floor((ev.num("at") - startMs) / bucketMs) * bucketMs
+                key := "" + bucket
+                if counts.has(key) {
+                    counts.put(key, counts.getOr(key, 0) + 1)
+                }
+            }
+            var pts: Json[] = []
+            for b in buckets {
+                pts.push(Json { timestamp: b, value: counts.getOr("" + b, 0) })
+            }
+            seriesOut.push(Json {
+                label: s.text("label"),
+                unit: "count",
+                points: pts
+            })
+        }
+        return ClientReply.Ok(jsonValue(seriesOut))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        id := externalIdOf(resourceId)
+
+        if typeId == "organization" {
+            mRes := noneUnlessIncomplete(fetchMemberships(id, allMembershipStatusesCsv()))
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            iRes := noneUnlessIncomplete(fetchInvitations(id))
+            if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+            cRes := noneUnlessIncomplete(getAll("/connections", "data", Json { organization_id: id }, Json {}))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            dRes := noneUnlessIncomplete(fetchDirectories(id))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+
+            var pending = 0
+            for inv in iRes.rows("items") {
+                if inv.text("state") == "pending" { pending = pending + 1 }
+            }
+            var active = 0
+            var inactive = 0
+            for m in mRes.rows("items") {
+                st := m.text("status")
+                if st == "active" { active = active + 1 }
+                if st == "inactive" { inactive = inactive + 1 }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Members", value: "" + active },
+                Json { label: "Inactive Members", value: "" + inactive },
+                Json { label: "Pending Invites", value: "" + pending },
+                Json { label: "SSO Connections", value: "" + cRes.rows("items").length },
+                Json { label: "Directories", value: "" + dRes.rows("items").length }
+            ]))
+        }
+
+        if typeId == "directory" {
+            dirRes := get("/directories/" + pathEncode(id), Json {})
+            if dirRes.flag("ok") && dirRes.get("body").get("metadata").kind() == "object" {
+                meta := dirRes.get("body").get("metadata")
+                uMeta := meta.get("users")
+                act := uMeta.get("active").kind() == "number" ? uMeta.num("active") : 0
+                inact := uMeta.get("inactive").kind() == "number" ? uMeta.num("inactive") : 0
+                grps := meta.get("groups").kind() == "number" ? meta.num("groups") : 0
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Active Users", value: "" + act },
+                    Json { label: "Inactive Users", value: "" + inact },
+                    Json { label: "Synced Groups", value: "" + grps }
+                ]))
+            }
+            uRes := noneUnlessIncomplete(fetchDirectoryUsers(id))
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            gRes := noneUnlessIncomplete(fetchDirectoryGroups(id))
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Synced Users", value: "" + uRes.rows("items").length },
+                Json { label: "Synced Groups", value: "" + gRes.rows("items").length }
+            ]))
+        }
+
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        if typeId == "organization" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "domains",
+                        label: "Domains",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add domain",
+                        description: "Optional organization domains. Added as pending; verify them in the WorkOS dashboard."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "user" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "email", label: "Email", kind: "text", required: true },
+                    Json { key: "firstName", label: "First Name", kind: "text", required: false },
+                    Json { key: "lastName", label: "Last Name", kind: "text", required: false },
+                    Json {
+                        key: "password",
+                        label: "Password",
+                        kind: "password",
+                        required: false,
+                        description: "Optional. Leave blank for users who will sign in through SSO, Magic Auth, or a password they set themselves."
+                    },
+                    Json {
+                        key: "emailVerified",
+                        label: "Email Verified",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "false", label: "No, WorkOS verifies on first sign-in" },
+                            Json { id: "true", label: "Yes, mark as already verified" }
+                        ],
+                        defaultValue: "false"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "organization-membership" {
+            orgF := organizationPickerField(parentResourceId)
+            if !orgF.flag("ok") { return ClientReply.Err(orgF.text("error"), orgF.num("status")) }
+            roleF := rolePickerField(parentResourceId)
+            if !roleF.flag("ok") { return ClientReply.Err(roleF.text("error"), roleF.num("status")) }
+            var fields = orgF.rows("fields")
+            fields.push(Json {
+                key: "userId",
+                label: "User",
+                kind: "resource-picker",
+                required: true,
+                description: "The user to add to the organization.",
+                associationSources: [Json { pluginId: "workos", resourceTypeId: "user", outputKey: "userId" }]
+            })
+            fields.push(roleF.get("field"))
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "invitation" {
+            orgF := organizationPickerField(parentResourceId)
+            if !orgF.flag("ok") { return ClientReply.Err(orgF.text("error"), orgF.num("status")) }
+            roleF := rolePickerField(parentResourceId)
+            if !roleF.flag("ok") { return ClientReply.Err(roleF.text("error"), roleF.num("status")) }
+            var fields = orgF.rows("fields")
+            fields.push(Json { key: "email", label: "Email", kind: "text", required: true })
+            fields.push(roleF.get("field"))
+            fields.push(Json {
+                key: "expiresInDays",
+                label: "Expires In (days)",
+                kind: "number",
+                required: false,
+                minValue: 1,
+                maxValue: 30,
+                defaultValue: "7",
+                description: "WorkOS allows 1–30 days. Defaults to 7."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "role" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "slug",
+                        label: "Slug",
+                        kind: "text",
+                        required: true,
+                        placeholder: "editor",
+                        description: "Unique identifier used in role assignments. Max 48 characters."
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Editor" },
+                    Json {
+                        key: "description",
+                        label: "Description",
+                        kind: "text",
+                        required: false,
+                        description: "Optional, max 150 characters."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "webhook-endpoint" {
+            var policies: Json[] = []
+            for ev in webhookEvents() {
+                parts := split(ev, ".")
+                cat := parts.length > 0 && parts[0] != "" ? parts[0] : ev
+                policies.push(Json { id: ev, label: ev, category: cat })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "endpointUrl",
+                        label: "Endpoint URL",
+                        kind: "text",
+                        required: true,
+                        placeholder: "https://example.com/webhooks",
+                        description: "HTTPS URL WorkOS delivers events to."
+                    },
+                    Json {
+                        key: "events",
+                        label: "Events",
+                        kind: "policy-picker",
+                        required: true,
+                        policies,
+                        description: "Event types WorkOS delivers to this endpoint."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "organization-domain" {
+            orgF := organizationPickerField(parentResourceId)
+            if !orgF.flag("ok") { return ClientReply.Err(orgF.text("error"), orgF.num("status")) }
+            var fields = orgF.rows("fields")
+            fields.push(Json {
+                key: "domain",
+                label: "Domain",
+                kind: "text",
+                required: true,
+                placeholder: "example.com",
+                description: "Added as pending. Publish the TXT record the domain page shows, then choose Verify."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "organization-role" {
+            orgF := organizationPickerField(parentResourceId)
+            if !orgF.flag("ok") { return ClientReply.Err(orgF.text("error"), orgF.num("status")) }
+            pOpts := permissionOptions()
+            if !pOpts.flag("ok") { return ClientReply.Err(pOpts.text("error"), pOpts.num("status")) }
+            var fields = orgF.rows("fields")
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Billing admin" })
+            fields.push(Json {
+                key: "slug",
+                label: "Slug",
+                kind: "text",
+                required: false,
+                placeholder: "org-billing-admin",
+                description: "Optional. Must start with org- and use lowercase letters, numbers, hyphens and underscores. Generated from the name when blank."
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "permissions",
+                label: "Permissions",
+                kind: "policy-picker",
+                required: false,
+                policies: pOpts.get("items")
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "permission" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "slug",
+                        label: "Slug",
+                        kind: "text",
+                        required: true,
+                        placeholder: "invoices:read",
+                        description: "Lowercase letters, numbers, hyphens, underscores, colons, periods and asterisks."
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Read invoices" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "organization-api-key" {
+            orgF := organizationPickerField(parentResourceId)
+            if !orgF.flag("ok") { return ClientReply.Err(orgF.text("error"), orgF.num("status")) }
+            pOpts := permissionOptions()
+            if !pOpts.flag("ok") { return ClientReply.Err(pOpts.text("error"), pOpts.num("status")) }
+            var fields = orgF.rows("fields")
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "CI pipeline" })
+            fields.push(Json {
+                key: "permissions",
+                label: "Permissions",
+                kind: "policy-picker",
+                required: false,
+                policies: pOpts.get("items")
+            })
+            fields.push(Json {
+                key: "expiresAt",
+                label: "Expires",
+                kind: "datetime",
+                required: false,
+                description: "Optional. Leave empty for a key that does not expire."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "group" {
+            orgF := organizationPickerField(parentResourceId)
+            if !orgF.flag("ok") { return ClientReply.Err(orgF.text("error"), orgF.num("status")) }
+            var fields = orgF.rows("fields")
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Engineering" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("WorkOS plugin: cannot create resource type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        if typeId == "organization" {
+            var domainData: Json[] = []
+            for part in split(fields.text("domains"), ",") {
+                d := trim(part)
+                if d != "" { domainData.push(Json { domain: d, state: "pending" }) }
+            }
+            var body = Json { name: fields.text("name") }
+            if domainData.length > 0 { body = body.set("domain_data", jsonValue(domainData)) }
+            res := post("/organizations", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganization(accountId, res.get("body")))
+        }
+
+        if typeId == "user" {
+            var body = Json { email: fields.text("email") }
+            if fields.text("firstName") != "" { body = body.set("first_name", jsonValue(fields.text("firstName"))) }
+            if fields.text("lastName") != "" { body = body.set("last_name", jsonValue(fields.text("lastName"))) }
+            if fields.text("password") != "" { body = body.set("password", jsonValue(fields.text("password"))) }
+            if fields.text("emailVerified") == "true" { body = body.set("email_verified", jsonValue(true)) }
+            res := post("/user_management/users", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapUser(accountId, res.get("body")))
+        }
+
+        if typeId == "organization-membership" {
+            orgRes := resolveOrganizationId(fields, parentResourceId)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+            userId := fields.text("userId")
+            if userId == "" { return ClientReply.Err("WorkOS plugin: a user is required", 0) }
+            var body = Json { user_id: userId, organization_id: orgRes.text("id") }
+            if fields.text("roleSlug") != "" { body = body.set("role_slug", jsonValue(fields.text("roleSlug"))) }
+            res := post("/user_management/organization_memberships", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            email := fetchUserEmail(userId)
+            return ClientReply.Ok(mapMembership(accountId, res.get("body"), email))
+        }
+
+        if typeId == "invitation" {
+            orgRes := resolveOrganizationId(fields, parentResourceId)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+            var body = Json { email: fields.text("email"), organization_id: orgRes.text("id") }
+            if fields.text("roleSlug") != "" { body = body.set("role_slug", jsonValue(fields.text("roleSlug"))) }
+            if fields.text("expiresInDays") != "" {
+                days := parseNumber(fields.text("expiresInDays"))
+                if finite(days) { body = body.set("expires_in_days", jsonValue(days)) }
+            }
+            res := post("/user_management/invitations", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapInvitation(accountId, res.get("body")))
+        }
+
+        if typeId == "role" {
+            var body = Json { slug: fields.text("slug"), name: fields.text("name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := post("/authorization/roles", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapRole(accountId, res.get("body")))
+        }
+
+        if typeId == "webhook-endpoint" {
+            events := pickedList(fields.text("events"))
+            if events.length == 0 {
+                return ClientReply.Err("WorkOS plugin: at least one event type is required", 0)
+            }
+            res := post("/webhook_endpoints", Json {
+                endpoint_url: fields.text("endpointUrl"),
+                events
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWebhookEndpoint(accountId, res.get("body")))
+        }
+
+        if typeId == "organization-domain" {
+            orgRes := resolveOrganizationId(fields, parentResourceId)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+            domain := toLower(trim(fields.text("domain")))
+            if domain == "" { return ClientReply.Err("WorkOS plugin: a domain is required", 0) }
+            res := post("/organization_domains", Json {
+                domain,
+                organization_id: orgRes.text("id")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganizationDomain(accountId, res.get("body")))
+        }
+
+        if typeId == "organization-role" {
+            orgRes := resolveOrganizationId(fields, parentResourceId)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+            orgId := orgRes.text("id")
+            slug := trim(fields.text("slug"))
+            if slug != "" && !testPattern("^org-[a-z0-9_-]+$", "", slug) {
+                return ClientReply.Err("WorkOS plugin: organization role slugs start with org- and use lowercase letters, numbers, hyphens and underscores", 0)
+            }
+            encodedOrg := pathEncode(orgId)
+            var body = Json { name: fields.text("name") }
+            if slug != "" { body = body.set("slug", jsonValue(slug)) }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := post("/authorization/organizations/" + encodedOrg + "/roles", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var role = res.get("body")
+            permissions := pickedList(fields.text("permissions"))
+            if permissions.length > 0 {
+                pRes := put("/authorization/organizations/" + encodedOrg + "/roles/" + pathEncode(role.text("slug")) + "/permissions", Json { permissions })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                role = pRes.get("body")
+            }
+            return ClientReply.Ok(mapOrganizationRole(accountId, orgId, role))
+        }
+
+        if typeId == "permission" {
+            slug := trim(fields.text("slug"))
+            if !testPattern("^[a-z0-9_.:*-]+$", "", slug) {
+                return ClientReply.Err("WorkOS plugin: permission slugs use lowercase letters, numbers, hyphens, underscores, colons, periods and asterisks", 0)
+            }
+            var body = Json { slug, name: fields.text("name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := post("/authorization/permissions", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPermission(accountId, res.get("body")))
+        }
+
+        if typeId == "organization-api-key" {
+            orgRes := resolveOrganizationId(fields, parentResourceId)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+            orgId := orgRes.text("id")
+            permissions := pickedList(fields.text("permissions"))
+            expiresAt := trim(fields.text("expiresAt"))
+            var expiresIso = ""
+            if expiresAt != "" {
+                ms := isoMillis(expiresAt)
+                if !finite(ms) || ms <= now() {
+                    return ClientReply.Err("WorkOS plugin: the expiry must be in the future", 0)
+                }
+                expiresIso = isoFromMillis(ms)
+            }
+            var body = Json { name: fields.text("name") }
+            if permissions.length > 0 { body = body.set("permissions", jsonValue(permissions)) }
+            if expiresIso != "" { body = body.set("expires_at", jsonValue(expiresIso)) }
+            res := post("/organizations/" + pathEncode(orgId) + "/api_keys", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            keyObj := res.get("body")
+            var created = mapApiKey(accountId, orgId, keyObj)
+            if keyObj.text("value") != "" {
+                outs := created.get("resolvedOutputs").set("apiKey", jsonValue(keyObj.text("value")))
+                created = created.set("resolvedOutputs", outs)
+            }
+            return ClientReply.Ok(created)
+        }
+
+        if typeId == "group" {
+            orgRes := resolveOrganizationId(fields, parentResourceId)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+            orgId := orgRes.text("id")
+            var body = Json { name: fields.text("name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := post("/organizations/" + pathEncode(orgId) + "/groups", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            grp := res.get("body")
+            merged := grp.text("organization_id") != "" ? grp : grp.set("organization_id", jsonValue(orgId))
+            return ClientReply.Ok(mapGroup(accountId, merged))
+        }
+
+        return ClientReply.Err("WorkOS plugin: cannot create resource type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "organization" {
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("externalId").exists() {
+                extTrim := trim(fields.text("externalId"))
+                body = body.set("external_id", extTrim != "" ? jsonValue(extTrim) : jsonValue(null))
+            }
+            res := put("/organizations/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganization(accountId, res.get("body")))
+        }
+
+        if typeId == "user" {
+            var body = Json {}
+            if fields.text("email") != "" { body = body.set("email", jsonValue(fields.text("email"))) }
+            if fields.get("firstName").exists() { body = body.set("first_name", jsonValue(fields.text("firstName"))) }
+            if fields.get("lastName").exists() { body = body.set("last_name", jsonValue(fields.text("lastName"))) }
+            if fields.get("emailVerified").exists() { body = body.set("email_verified", jsonValue(fields.text("emailVerified") == "true")) }
+            if fields.get("externalId").exists() {
+                extTrim := trim(fields.text("externalId"))
+                body = body.set("external_id", extTrim != "" ? jsonValue(extTrim) : jsonValue(null))
+            }
+            if fields.get("locale").exists() {
+                locTrim := trim(fields.text("locale"))
+                body = body.set("locale", locTrim != "" ? jsonValue(locTrim) : jsonValue(null))
+            }
+            res := put("/user_management/users/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapUser(accountId, res.get("body")))
+        }
+
+        if typeId == "organization-membership" {
+            res := put("/user_management/organization_memberships/" + pathEncode(id), Json {
+                role_slug: fields.text("role")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            m := res.get("body")
+            email := fetchUserEmail(m.text("user_id"))
+            return ClientReply.Ok(mapMembership(accountId, m, email))
+        }
+
+        if typeId == "role" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := patch("/authorization/roles/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapRole(accountId, res.get("body")))
+        }
+
+        if typeId == "webhook-endpoint" {
+            var body = Json {}
+            if fields.get("endpointUrl").exists() { body = body.set("endpoint_url", jsonValue(fields.text("endpointUrl"))) }
+            if fields.get("status").exists() { body = body.set("status", jsonValue(fields.text("status"))) }
+            if fields.get("events").exists() {
+                events := pickedList(fields.text("events"))
+                valid := webhookEvents()
+                var unknown: string[] = []
+                for ev in events {
+                    if !includes(valid, ev) { unknown.push(ev) }
+                }
+                if unknown.length > 0 {
+                    return ClientReply.Err("WorkOS plugin: unknown webhook events: " + join(unknown, ", "), 0)
+                }
+                if events.length == 0 {
+                    return ClientReply.Err("WorkOS plugin: at least one event type is required", 0)
+                }
+                body = body.set("events", jsonValue(events))
+            }
+            res := patch("/webhook_endpoints/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWebhookEndpoint(accountId, res.get("body")))
+        }
+
+        if typeId == "connection" {
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            res := patch("/connections/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapConnection(accountId, res.get("body")))
+        }
+
+        if typeId == "organization-role" {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            orgId := sp.text("orgId")
+            slug := sp.text("itemId")
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() {
+                d := fields.text("description")
+                body = body.set("description", d != "" ? jsonValue(d) : jsonValue(null))
+            }
+            res := patch("/authorization/organizations/" + pathEncode(orgId) + "/roles/" + pathEncode(slug), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganizationRole(accountId, orgId, res.get("body")))
+        }
+
+        if typeId == "permission" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() {
+                d := fields.text("description")
+                body = body.set("description", d != "" ? jsonValue(d) : jsonValue(null))
+            }
+            res := patch("/authorization/permissions/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPermission(accountId, res.get("body")))
+        }
+
+        if typeId == "feature-flag" {
+            if fields.get("enabled").exists() {
+                suffix := fields.text("enabled") == "true" ? "/enable" : "/disable"
+                res := put("/feature-flags/" + pathEncode(id) + suffix, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapFeatureFlag(accountId, res.get("body")))
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+
+        if typeId == "group" {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            orgId := sp.text("orgId")
+            groupId := sp.text("itemId")
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() {
+                d := fields.text("description")
+                body = body.set("description", d != "" ? jsonValue(d) : jsonValue(null))
+            }
+            res := patch("/organizations/" + pathEncode(orgId) + "/groups/" + pathEncode(groupId), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapGroup(accountId, res.get("body")))
+        }
+
+        return ClientReply.Err("WorkOS plugin: cannot update resource type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        ext := externalIdOf(resourceId)
+        id := pathEncode(ext)
+        var res = Json { ok: false, error: "WorkOS plugin: cannot delete resource type \"" + typeId + "\"" }
+
+        if typeId == "organization" {
+            res = bodiless("DELETE", "/organizations/" + id)
+        } else if typeId == "user" {
+            res = bodiless("DELETE", "/user_management/users/" + id)
+        } else if typeId == "organization-membership" {
+            res = bodiless("DELETE", "/user_management/organization_memberships/" + id)
+        } else if typeId == "invitation" {
+            res = post("/user_management/invitations/" + id + "/revoke", jsonValue(null))
+        } else if typeId == "connection" {
+            res = bodiless("DELETE", "/connections/" + id)
+        } else if typeId == "directory" {
+            res = bodiless("DELETE", "/directories/" + id)
+        } else if typeId == "webhook-endpoint" {
+            res = bodiless("DELETE", "/webhook_endpoints/" + id)
+        } else if typeId == "organization-domain" {
+            res = bodiless("DELETE", "/organization_domains/" + id)
+        } else if typeId == "permission" {
+            res = bodiless("DELETE", "/authorization/permissions/" + id)
+        } else if typeId == "organization-role" {
+            sp := orgScoped(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res = bodiless("DELETE", "/authorization/organizations/" + pathEncode(sp.text("orgId")) + "/roles/" + pathEncode(sp.text("itemId")))
+        } else if typeId == "organization-api-key" {
+            sp := orgScoped(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res = bodiless("DELETE", "/api_keys/" + pathEncode(sp.text("itemId")))
+        } else if typeId == "group" {
+            sp := orgScoped(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res = bodiless("DELETE", "/organizations/" + pathEncode(sp.text("orgId")) + "/groups/" + pathEncode(sp.text("itemId")))
+        }
+
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        ext := externalIdOf(resourceId)
+        id := pathEncode(ext)
+
+        if typeId == "organization-membership" && (actionId == "deactivate" || actionId == "reactivate") {
+            res := put("/user_management/organization_memberships/" + id + "/" + actionId, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "invitation" && (actionId == "resend" || actionId == "revoke") {
+            res := post("/user_management/invitations/" + id + "/" + actionId, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "directory" && actionId == "sync" {
+            res := post("/directories/" + id + "/sync", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "organization-domain" && actionId == "verify" {
+            res := post("/organization_domains/" + id + "/verify", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "organization-api-key" && actionId == "expire" {
+            sp := orgScoped(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := post("/api_keys/" + pathEncode(sp.text("itemId")) + "/expire", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "feature-flag" && (actionId == "enable" || actionId == "disable") {
+            res := put("/feature-flags/" + id + "/" + actionId, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "user" && actionId == "send-verification-email" {
+            res := post("/user_management/users/" + id + "/email_verification/send", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "user" && actionId == "revoke-sessions" {
+            sRes := fetchSessions(ext, Json {})
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            for s in sRes.rows("items") {
+                if s.text("status") == "active" && s.text("id") != "" {
+                    rRes := post("/user_management/sessions/revoke", Json { session_id: s.text("id") })
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                }
+            }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("WorkOS plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        firstArg := rawArgs.kind() == "array" && rawArgs.list().length > 0 ? rawArgs.at(0) : jsonValue("{}")
+        values := firstArg.kind() == "string" ? readJson(firstArg.asText()) : (firstArg.kind() == "object" ? firstArg : Json {})
+        id := externalIdOf(resourceId)
+
+        if command == "set-permissions" && (typeId == "role" || typeId == "organization-role") {
+            permissions := pickedList(values.text("permissions"))
+            if typeId == "role" {
+                res := put("/authorization/roles/" + pathEncode(id) + "/permissions", Json { permissions })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := put("/authorization/organizations/" + pathEncode(sp.text("orgId")) + "/roles/" + pathEncode(sp.text("itemId")) + "/permissions", Json { permissions })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+
+        if typeId == "feature-flag" && (command == "add-target" || command == "remove-target") {
+            target := values.text("target")
+            if !testPattern("^(org|user)_[A-Za-z0-9]+$", "", target) {
+                return ClientReply.Err("WorkOS plugin: choose an organization or user to target", 0)
+            }
+            path := "/feature-flags/" + pathEncode(id) + "/targets/" + pathEncode(target)
+            res := command == "add-target" ? bodiless("POST", path) : bodiless("DELETE", path)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if typeId == "group" && (command == "add-member" || command == "remove-member") {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            membershipId := values.text("membershipId")
+            if membershipId == "" { return ClientReply.Err("WorkOS plugin: choose a member", 0) }
+            base := "/organizations/" + pathEncode(sp.text("orgId")) + "/groups/" + pathEncode(sp.text("itemId")) + "/organization-memberships"
+            if command == "add-member" {
+                res := post(base, Json { organization_membership_id: membershipId })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            res := bodiless("DELETE", base + "/" + pathEncode(membershipId))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        return ClientReply.Err("WorkOS plugin: unknown command \"" + command + "\" for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        intent := stripPrefix(formatId, "portal-")
+        if typeId != "organization" || !startsWith(formatId, "portal-") || !includes(portalIntents(), intent) {
+            return ClientReply.Err("WorkOS plugin: unknown credential format \"" + formatId + "\"", 0)
+        }
+        org := externalIdOf(resourceId)
+        res := post("/portal/generate_link", Json { organization: org, intent })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        link := res.get("body").text("link")
+        if link == "" { return ClientReply.Err("WorkOS plugin: WorkOS returned no Admin Portal link", 0) }
+        return ClientReply.Ok(Json {
+            content: link,
+            filename: org + "-admin-portal-" + intent + ".txt",
+            mimeType: "text/plain",
+            fields: [
+                Json {
+                    label: "Admin Portal link",
+                    value: link,
+                    sensitive: true,
+                    hint: "Expires in 5 minutes"
+                }
+            ],
+            warning: "Send this link to the organization's IT admin now. Anyone holding it can configure the organization until it expires five minutes after creation."
+        })
+    })
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "organization" {
+            return ClientReply.Err("WorkOS plugin: only organizations have logs", 0)
+        }
+        orgId := externalIdOf(resourceId)
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+        wanted := min(max(rawTail, 1), 100)
+        logEvents := organizationLogEvents()
+        tailRes := readEventTail((paging: Json) => {
+            var q = Json {
+                organization_id: orgId,
+                order: "desc",
+                events: logEvents
+            }
+            for k in paging.keys() { q = q.set(k, paging.get(k)) }
+            return get("/events", q)
+        }, wanted, now())
+        if !tailRes.flag("ok") { return ClientReply.Err(tailRes.text("error"), tailRes.num("status")) }
+
+        var outText = ""
+        for ev in tailRes.rows("events") {
+            data := ev.get("data")
+            var subject = eventText(data, "email")
+            if subject == "" { subject = eventText(data, "name") }
+            if subject == "" { subject = eventText(data, "domain") }
+            if subject == "" { subject = eventText(data, "id") }
+            actor := ev.get("context").get("actor")
+            var by = ""
+            if actor.kind() == "object" && actor.present() {
+                who := actor.text("name") != "" ? actor.text("name") : actor.text("id")
+                by = " by " + who + " (" + actor.text("source") + ")"
+            }
+            line := trim(ev.text("created_at") + " " + ev.text("event") + " " + subject + by)
+            outText = outText + line + "\n"
+        }
+        return ClientReply.Ok(Json {
+            text: outText,
+            containers: ["events"],
+            activeContainer: "events"
+        })
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        typeId := resource.text("resourceTypeId")
+        id := externalIdOf(resource.text("id"))
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+        if typeId == "role" || typeId == "organization-role" {
+            pOpts := permissionOptions()
+            if !pOpts.flag("ok") { return ClientReply.Err(pOpts.text("error"), pOpts.num("status")) }
+            outputs = outputs.set("__permissionOptions__", jsonValue(pOpts.get("items").encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "feature-flag" {
+            orgsRes := noneUnlessIncomplete(fetchOrganizations(pickerReadOpts()))
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            usersRes := noneUnlessIncomplete(fetchUsers(pickerReadOpts()))
+            if !usersRes.flag("ok") { return ClientReply.Err(usersRes.text("error"), usersRes.num("status")) }
+            var targets: Json[] = []
+            for org in orgsRes.rows("items") {
+                oid := org.text("id")
+                lbl := org.text("name") != "" ? org.text("name") : oid
+                targets.push(Json { id: oid, label: "Organization: " + lbl })
+            }
+            for u in usersRes.rows("items") {
+                uid := u.text("id")
+                lbl := u.text("email") != "" ? u.text("email") : uid
+                targets.push(Json { id: uid, label: "User: " + lbl })
+            }
+            outputs = outputs.set("__targets__", jsonValue(jsonValue(targets).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "group" {
+            sp := orgScoped(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            orgId := sp.text("orgId")
+            groupId := sp.text("itemId")
+            memRes := noneUnlessIncomplete(getAll(
+                "/organizations/" + pathEncode(orgId) + "/groups/" + pathEncode(groupId) + "/organization-memberships",
+                "data",
+                Json {},
+                pickerReadOpts()
+            ))
+            if !memRes.flag("ok") { return ClientReply.Err(memRes.text("error"), memRes.num("status")) }
+            allMemRes := noneUnlessIncomplete(fetchMemberships(orgId, "active"))
+            if !allMemRes.flag("ok") { return ClientReply.Err(allMemRes.text("error"), allMemRes.num("status")) }
+            emailsRes := fetchUserEmailMap(pickerReadOpts())
+            if !emailsRes.flag("ok") { return ClientReply.Err(emailsRes.text("error"), emailsRes.num("status")) }
+            emailMap := emailsRes.get("map")
+
+            memberIds := dict<bool>()
+            var membersOut: Json[] = []
+            for m in memRes.rows("items") {
+                mid := m.text("id")
+                memberIds.put(mid, true)
+                uid := m.text("user_id")
+                em := emailMap.text(uid)
+                lbl := em != "" ? em : (uid != "" ? uid : mid)
+                membersOut.push(Json { id: mid, label: lbl, status: m.text("status") })
+            }
+            var candidatesOut: Json[] = []
+            for m in allMemRes.rows("items") {
+                mid := m.text("id")
+                if mid == "" || memberIds.has(mid) { continue }
+                uid := m.text("user_id")
+                em := emailMap.text(uid)
+                lbl := em != "" ? em : (uid != "" ? uid : mid)
+                candidatesOut.push(Json { id: mid, label: lbl })
+            }
+            outputs = outputs
+                .set("__members__", jsonValue(jsonValue(membersOut).encode()))
+                .set("__candidates__", jsonValue(jsonValue(candidatesOut).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "user" {
+            sRes := noneUnlessIncomplete(fetchSessions(id, Json { maxPages: 1, partial: true }))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            items := sRes.rows("items")
+            var capped: Json[] = []
+            var i = 0
+            for i < items.length && i < 50 {
+                capped.push(items[i])
+                i = i + 1
+            }
+            outputs = outputs.set("__sessions__", jsonValue(jsonValue(capped).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderWorkosDetail(resource))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderWorkosSidebarItem(resource)
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        getLogs: getLogsFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        capabilities
+    }
+}

@@ -1,0 +1,385 @@
+import { jsonValue } from "std/json"
+import { dict, Dict, includes } from "std/collections"
+import { len, split } from "std/str"
+import { accountCredentials } from "@infrawrench/ship-storage"
+import { ClientReply, HostServices, Plugin, PluginClient, emptyPlugin, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { accountSecrets } from "../createConfig"
+import { Directory, resourceTypes, safeFields, safeOutputs } from "../metadata"
+import { ownedBy } from "../clients"
+import { accountServices } from "../live/tunnels"
+import { describeRequest, argument, identifier } from "./requests"
+import { HostReply, Interaction, review, containsSecret } from "./interaction"
+import { listObjects, readObject } from "./storage"
+
+struct Target {
+    account: Json
+    kind: Json
+    plugin: Plugin
+    buckets: Dict<string>
+}
+
+export struct ProviderDispatcher {
+    call: async (method: string, args: Json[]) => HostReply
+}
+
+func resource(target: Target, item: Json) Json {
+    kind := target.kind
+    account := target.account
+    id := item.text("id")
+    if !ownedBy(account.text("id"),account.text("pluginId"),kind.text("id"),item) || !identifier(id) {
+        return jsonValue(null)
+    }
+    if kind.flag("supportsStorageBrowser") {
+        parts := split(id,":")
+        bucket := item.text("externalId") == "" ? parts[parts.length-1] : item.text("externalId")
+        if !identifier(bucket) { return jsonValue(null) }
+        target.buckets.put(account.text("id") + ":" + bucket,kind.text("id"))
+    }
+    return Json { id, accountId: account.text("id"), pluginId: account.text("pluginId"), resourceTypeId: kind.text("id"),
+        displayName: item.text("displayName"), externalId: item.get("externalId"), fields: safeFields(kind,item.get("fields")),
+        resolvedOutputs: safeOutputs(kind,item.get("resolvedOutputs")) }
+}
+
+func regions(client: PluginClient, kind: string) Json {
+    var items: Json[] = []
+    if client.getCreateConfig == null { return jsonValue(items) }
+    reply := client.getCreateConfig(kind, Json {}.get("missing"))
+    if !replyOk(reply) { return jsonValue(null) }
+    config := replyJson(reply)
+    for field in config.rows("fields") {
+        for region in field.rows("regions") {
+            id := region.text("id")
+            label := region.text("label") == "" ? id : region.text("label")
+            items.push(Json { id, label, flag: region.get("flag"), location: region.get("location") })
+        }
+        if items.length > 0 { break }
+    }
+    return jsonValue(items)
+}
+
+func invoke(target: Target, method: string, details: Json, client: PluginClient) Json {
+    account := target.account.text("id")
+    kind := target.kind.text("id")
+    rid := details.text("resourceId")
+    if method == "listResources" {
+        rows := replyJson(client.listResources(kind, account))
+        if rows.kind() != "array" { return jsonValue(null) }
+        var result: Json[] = []
+        for row in rows.list() {
+            safe := resource(target,row)
+            if !safe.present() { return jsonValue(null) }
+            result.push(safe)
+        }
+        return jsonValue(result)
+    }
+    if method == "getResource" {
+        full := account + ":" + kind + ":" + details.text("externalId")
+        row := replyJson(client.getResource(kind, full, account))
+        if row.text("id") != full { return jsonValue(null) }
+        return resource(target,row)
+    }
+    if method == "getRegions" { return regions(client,kind) }
+    if method == "resolveOutput" {
+        if client.resolveOutput == null { return jsonValue(null) }
+        return replyJson(client.resolveOutput(kind, rid, details.text("output"), account))
+    }
+    if method == "createResource" {
+        if client.createResource == null { return jsonValue(null) }
+        row := replyJson(client.createResource(kind, account, details.get("fields"), details.get("parent")))
+        return resource(target,row.get("resource").present() ? row.get("resource") : row)
+    }
+    if method == "updateResource" {
+        if client.updateResource == null { return jsonValue(null) }
+        row := replyJson(client.updateResource(kind, rid, account, details.get("fields")))
+        if row.text("id") != rid { return jsonValue(null) }
+        return resource(target,row)
+    }
+    if method == "deleteResource" {
+        if client.deleteResource != null && replyOk(client.deleteResource(kind, rid, account)) {
+            return jsonValue(true)
+        }
+        return jsonValue(null)
+    }
+    if method == "listStorageObjects" { return listObjects(client,details.text("bucket"),details.get("prefix")) }
+    if method == "readStorageObject" { return readObject(target.account.text("pluginId"),client,details.text("bucket"),details.text("key")) }
+    return jsonValue(null)
+}
+
+func approved(path: string, target: Target, method: string, request: Json) HostReply {
+    problem := request.flag("writing") ? "The provider change could not be confirmed. Check the resource before retrying." : "Unable to read provider data. Check the account and its permissions."
+    credentials := accountCredentials(path,target.account)
+    if !credentials.present() { return HostReply.Err(problem) }
+    return match target.plugin.createClient(credentials, accountServices(path, target.account.text("id"), target.plugin.manifest, credentials)) {
+        client: PluginClient => {
+            result := invoke(target,method,request.get("details"),client)
+            if !result.present() || len(result.encode()) > 4194304 { return HostReply.Err(problem) }
+            if containsSecret(result,accountSecrets(target.plugin,credentials)) { return HostReply.Err(problem) }
+            return method == "deleteResource" ? HostReply.Void : HostReply.Ok(result)
+        },
+        null => HostReply.Err(problem),
+    }
+}
+
+export func providerDispatcher(ui: Interaction, catalog: Directory) ProviderDispatcher {
+    buckets := dict<string>()
+    counts := dict<number>()
+    return ProviderDispatcher {
+        call: (method: string, args: Json[]) => {
+            if !ui.interactive { return HostReply.Err("Live provider access requires an interactive run.") }
+            id := argument(args,0).asText()
+            account := catalog.accounts.getOr(id,Json {})
+            pluginId := account.text("pluginId")
+            plugin := catalog.plugins.getOr(pluginId,emptyPlugin())
+            var typeId = argument(args,1).asText()
+            if includes(["listStorageObjects","readStorageObject"],method) {
+                typeId = buckets.getOr(id + ":" + typeId,"")
+                if typeId == "" { return HostReply.Err("Select a storage bucket from this account first.") }
+            }
+            kind := resourceTypes(catalog,pluginId).get(typeId)
+            request := describeRequest(method,id,kind,args)
+            if request.text("error") != "" { return HostReply.Err(request.text("error")) }
+            if !identifier(account.text("displayName")) || containsSecret(request.get("details"),ui.secrets) {
+                return HostReply.Err("Cannot safely display this request.")
+            }
+            calls := counts.getOr("provider",0) + 1
+            if calls > 100 { return HostReply.Err("Too many provider requests.") }
+            counts.put("provider",calls)
+            details := request.merge(Json { provider: plugin.manifest.get("displayName"),
+                account: account.text("displayName"), accountId: id, resourceType: kind.text("displayName"),
+                details: request.get("details").pretty() })
+            if !review(ui,details) { return HostReply.Err("Provider request declined.") }
+            return approved(catalog.path,Target { account, kind, plugin, buckets },method,request)
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, fail } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { readJson } from "std/json"
+    import { Session, session } from "std/session"
+    import { sqliteExec } from "std/sqlite"
+    import { contains, startsWith } from "std/str"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset, testVaultDeny, testVaultClearDeny } from "@infrawrench/ship-storage/vault"
+    import { directory, workflowPlugins } from "../metadata"
+    import { installedPlugins } from "../registry"
+    import { interaction } from "./interaction"
+    import { check } from "./check"
+
+    func providerReviewPort(consent: bool, trace: string[], reviews: Json[]) Session {
+        var pending = jsonValue(null)
+        return session(
+            (line: string) => {
+                frame := readJson(line)
+                if frame.get("question").present() {
+                    pending = frame.get("question")
+                }
+                return true
+            },
+            () => {
+                question := pending
+                pending = jsonValue(null)
+                trace.push("review")
+                reviews.push(question)
+                return consent ? jsonValue(question.text("id")).encode() : "null"
+            }
+        )
+    }
+
+    func makeFixturePlugin(accountId: string, token: string, trace: string[]) Plugin {
+        rid := accountId + ":machine:one"
+        item := Json {
+            id: rid,
+            displayName: "Example",
+            accountId,
+            pluginId: "fixture",
+            resourceTypeId: "machine",
+            externalId: "one",
+            fields: Json { region: "uk", password: "secret input", unknown: "private" },
+            resolvedOutputs: Json { url: "https://example.org", key: "secret output", extra: "unexpected" }
+        }
+        return Plugin {
+            manifest: Json {
+                id: "fixture",
+                displayName: "Example provider",
+                credentialFields: [Json { key: "token", sensitive: true }]
+            },
+            resourceTypes: [
+                Json {
+                    id: "machine",
+                    displayName: "Machine",
+                    pluralDisplayName: "Machines",
+                    fields: [
+                        Json { key: "region", kind: "string" },
+                        Json { key: "password", kind: "password" }
+                    ],
+                    outputs: [
+                        Json { key: "url", label: "URL", sensitive: false },
+                        Json { key: "key", label: "Key", sensitive: true }
+                    ],
+                    supportsCreate: true,
+                    supportsDelete: true,
+                    supportsUpdate: true
+                }
+            ],
+            createClient: (credentials: Json, _services: HostServices) => {
+                if credentials.text("token") != token { return null }
+                trace.push("client")
+                return PluginClient {
+                    listResources: (_t: string, _a: string) => {
+                        trace.push("list")
+                        return ClientReply.Ok(jsonValue([item]))
+                    },
+                    getResource: (resType: string, key: string, _a: string) => {
+                        trace.push("get")
+                        if resType != "machine" || key != rid {
+                            return ClientReply.Err("SDK returned " + token, 404)
+                        }
+                        return ClientReply.Ok(item)
+                    },
+                    renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                    resolveOutput: (_t: string, _r: string, _k: string, _a: string) => {
+                        trace.push("resolve")
+                        return ClientReply.Ok(jsonValue("https://example.org"))
+                    },
+                    getCreateConfig: (_t: string, _p: Json) =>
+                        ClientReply.Ok(Json { fields: [Json { regions: [Json { id: "uk", label: "UK" }] }] }),
+                    createResource: (_t: string, _a: string, _f: Json, _p: Json) => {
+                        trace.push("create")
+                        return ClientReply.Ok(Json { resource: item })
+                    },
+                    updateResource: (_t: string, _r: string, _a: string, _f: Json) => {
+                        trace.push("update")
+                        return ClientReply.Ok(item)
+                    },
+                    deleteResource: (_t: string, _r: string, _a: string) => {
+                        trace.push("delete")
+                        return ClientReply.Void
+                    }
+                }
+            }
+        }
+    }
+
+    func unwrapProviderOk(reply: HostReply) Json {
+        var out = jsonValue(null)
+        match reply {
+            HostReply.Ok(val) => { out = val },
+            HostReply.Void => fail("expected HostReply.Ok, got Void"),
+            HostReply.Err(msg) => fail("expected HostReply.Ok, got Err: " + msg),
+        }
+        return out
+    }
+
+    func unwrapProviderErr(reply: HostReply) string {
+        var out = ""
+        match reply {
+            HostReply.Err(msg) => { out = msg },
+            HostReply.Ok(val) => fail("expected HostReply.Err, got Ok: " + val.encode()),
+            HostReply.Void => fail("expected HostReply.Err, got Void"),
+        }
+        return out
+    }
+
+    [test]
+    func installed_plugin_registry_provides_workflow_declarations_without_opening_vault() {
+        testVaultReset()
+        testVaultDeny("get", true)
+        dir := tempFolder("ship-wf-reg-")
+        path := dir.path() + "/accounts.db"
+
+        assertEq(
+            sqliteExec(
+                path,
+                "CREATE TABLE local_accounts(id TEXT PRIMARY KEY,plugin_id TEXT,display_name TEXT,created_at TEXT)"
+            ),
+            "ok"
+        )
+        assertEq(
+            sqliteExec(
+                path,
+                "INSERT INTO local_accounts VALUES ('ship-local-6fa8522b-6f42-48a3-bdc8-737c56cdfa54','aws','Sample provider','2026-01-01')"
+            ),
+            "ok"
+        )
+
+        plugins := workflowPlugins(directory(path, installedPlugins()))
+        assertEq(plugins.length, 1)
+        assert(plugins[0].rows("resourceTypes").length > 0)
+
+        checked := check(
+            Json {
+                source: "const provider=infra.accounts.aws.getByName(\"Sample provider\"); infra.log(provider.displayName);"
+            },
+            plugins
+        )
+        assertEq(checked.rows("diagnostics").length, 0)
+        assertEq(checked.flag("hasErrors"), false)
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func provider_dispatcher_enforces_reviews_redaction_and_rejects_invalid_or_cron_calls() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-prov-disp-")
+        path := dir.path() + "/accounts.db"
+        token := "fake-sensitive-key"
+        accountId := manageAccount(
+            path,
+            "create",
+            Json { displayName: "Test lab", pluginId: "fixture", credentials: Json { token } }.encode()
+        )
+        assert(startsWith(accountId, "ship-local-"))
+        rid := accountId + ":machine:one"
+
+        var trace: string[] = []
+        var reviews: Json[] = []
+        plugins := dict<Plugin>()
+        plugins.put("fixture", makeFixturePlugin(accountId, token, trace))
+        catalog := directory(path, plugins)
+
+        // Non-interactive run and denied/invalid requests never unlock credentials.
+        testVaultDeny("get", true)
+        cronDispatch := providerDispatcher(interaction(providerReviewPort(true, trace, reviews), false, Json {}), catalog)
+        assertContains(
+            unwrapProviderErr(cronDispatch.call("listResources", [jsonValue(accountId), jsonValue("machine")])),
+            "interactive"
+        )
+        denyDispatch := providerDispatcher(interaction(providerReviewPort(false, trace, reviews), true, Json {}), catalog)
+        assert(unwrapProviderErr(denyDispatch.call("listResources", [jsonValue(accountId), jsonValue("machine")])) != "")
+        assert(unwrapProviderErr(denyDispatch.call("resolveOutput", [jsonValue(accountId), jsonValue("machine"), jsonValue(rid), jsonValue("key")])) != "")
+        assert(unwrapProviderErr(denyDispatch.call("updateResource", [jsonValue(accountId), jsonValue("machine"), jsonValue("other:machine:one"), Json { region: "us" }])) != "")
+        assert(unwrapProviderErr(denyDispatch.call("createResource", [jsonValue(accountId), jsonValue("machine"), Json { password: "private" }])) != "")
+        assert(unwrapProviderErr(denyDispatch.call("deleteResource", [jsonValue(accountId), jsonValue("machine"), jsonValue("other:machine:one")])) != "")
+        assert(unwrapProviderErr(denyDispatch.call("getResource", [jsonValue(accountId), jsonValue("machine"), jsonValue("one")])) != "")
+        assertEq(trace, ["review", "review"])
+
+        // Approved reads & mutations strip private fields/outputs and redact SDK errors.
+        testVaultClearDeny()
+        var okTrace: string[] = []
+        var okReviews: Json[] = []
+        okPlugins := dict<Plugin>()
+        okPlugins.put("fixture", makeFixturePlugin(accountId, token, okTrace))
+        okCatalog := directory(path, okPlugins)
+        allowDispatch := providerDispatcher(interaction(providerReviewPort(true, okTrace, okReviews), true, Json {}), okCatalog)
+
+        listed := unwrapProviderOk(allowDispatch.call("listResources", [jsonValue(accountId), jsonValue("machine")]))
+        assertEq(listed.list().length, 1)
+        first := listed.at(0)
+        assertEq(first.get("fields").keys(), ["region"])
+        assertEq(first.get("fields").text("region"), "uk")
+        assertEq(first.get("resolvedOutputs").keys(), ["url"])
+        assertEq(first.get("resolvedOutputs").text("url"), "https://example.org")
+
+        missingErr := unwrapProviderErr(allowDispatch.call("getResource", [jsonValue(accountId), jsonValue("machine"), jsonValue("missing")]))
+        assert(missingErr != "")
+        assert(!contains(missingErr, token))
+
+        dir.close()
+        testVaultReset()
+    }
+}

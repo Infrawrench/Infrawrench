@@ -1,0 +1,150 @@
+import { jsonValue, readJson } from "std/json"
+import { request } from "std/http"
+import { aesCbcDecrypt, aesCbcEncrypt, bytesToHex, hmacBytes, pbkdf2Bytes, randomBytes, timingSafeEqual } from "std/crypto"
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { join, len, replace, split, stripSuffix, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { parseNumber } from "std/math"
+import { ApiServices } from "./types"
+
+// The session cookie: the identity provider's tokens, encrypted and signed with
+// the cookie password. It is the "Fe26.2" format the provider's own library
+// writes, so either server reads a cookie the other one made.
+
+const FORMAT = "Fe26.2"
+const VERSION = "~2"
+
+func urlSafe(data: Bytes) string { return replace(replace(replace(data.base64(), "+", "-"), "/", "_"), "=", "") }
+
+func fromUrlSafe(text: string) Bytes {
+    var out = replace(replace(text, "-", "+"), "_", "/")
+    for len(out) % 4 != 0 { out = out + "=" }
+    return fromBase64(out)
+}
+
+// Each seal has its own salts, so no two share a key.
+func keyFrom(password: string, salt: string) Bytes { return pbkdf2Bytes("sha1", utf8(password), utf8(salt), 1, 32) }
+
+func signature(password: string, salt: string, text: string) string { return urlSafe(hmacBytes("sha256", keyFrom(password, salt), utf8(text))) }
+
+// Empty when the password is too short to be safe.
+export func seal(data: Json, password: string) string {
+    if len(password) < 32 { return "" }
+    salt := bytesToHex(randomBytes(32))
+    iv := randomBytes(16)
+    body := aesCbcEncrypt(keyFrom(password, salt), iv, utf8(data.encode()))
+    if !body.present() { return "" }
+    text := join([FORMAT, "1", salt, urlSafe(iv), urlSafe(body), ""], "*")
+    macSalt := bytesToHex(randomBytes(32))
+    return text + "*" + macSalt + "*" + signature(password, macSalt, text) + VERSION
+}
+
+// An empty object unless this password sealed it and nobody changed it since.
+export func unseal(sealed: string, password: string, nowMs: number) Json {
+    none := Json {}
+    parts := split(stripSuffix(sealed, VERSION), "*")
+    if len(password) < 32 || parts.length != 8 || parts[0] != FORMAT || parts[1] != "1" { return none }
+    expires := parts[5]
+    if expires != "" && (!testPattern("^[1-9][0-9]*$", "", expires) || parseNumber(expires) <= nowMs - 60000) { return none }
+    text := join([parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]], "*")
+    if !timingSafeEqual(parts[7], signature(password, parts[6], text)) { return none }
+    opened := aesCbcDecrypt(keyFrom(password, parts[2]), fromUrlSafe(parts[3]), fromUrlSafe(parts[4]))
+    if !opened.present() { return none }
+    data := readJson(opened.text())
+    return data.kind() == "object" ? data : none
+}
+
+// What a token says, unchecked: only for one that came straight from the provider.
+export func claimsOf(token: string) Json {
+    parts := split(token, ".")
+    return parts.length == 3 ? readJson(fromUrlSafe(parts[1]).text()) : Json {}
+}
+
+func personOf(user: Json) Json {
+    external := user.get("external_id")
+    details := user.get("metadata")
+    return Json {
+        object: user.get("object"),
+        id: user.get("id"),
+        email: user.get("email"),
+        emailVerified: user.get("email_verified"),
+        firstName: user.get("first_name"),
+        profilePictureUrl: user.get("profile_picture_url"),
+        lastName: user.get("last_name"),
+        lastSignInAt: user.get("last_sign_in_at"),
+        locale: user.get("locale"),
+        createdAt: user.get("created_at"),
+        updatedAt: user.get("updated_at"),
+        externalId: external.present() ? external : jsonValue(null),
+        metadata: details.present() ? details : Json {}
+    }
+}
+
+export struct SignedIn {
+    // The provider's user, with `id`, `email`, `firstName` and `lastName`.
+    user: Json
+    sessionId: string
+    cookie: string
+    problem: string
+}
+
+func failed(problem: string) SignedIn { return SignedIn { user: Json {}, sessionId: "", cookie: "", problem } }
+
+func authenticate(services: ApiServices, grant: Json) SignedIn {
+    if services.identity == null { return failed("Sign-in is not configured") }
+    provider := services.identity
+    body := grant.merge(Json { client_id: provider.clientId, client_secret: provider.apiKey })
+    return match request("POST", provider.url + "/user_management/authenticate", body.encode(), Json { "content-type": "application/json" }) {
+        err(_) => failed("The sign-in provider could not be reached"),
+        ok(reply) => {
+            answer := readJson(reply.text)
+            user := personOf(answer.get("user"))
+            token := answer.text("access_token")
+            if !reply.ok || user.text("id") == "" || user.text("email") == "" || token == "" { return failed("The sign-in provider did not accept this sign-in") }
+            claims := claimsOf(token)
+            cookie := seal(Json {
+                organizationId: claims.get("org_id"),
+                user,
+                accessToken: token,
+                refreshToken: answer.get("refresh_token"),
+                authenticationMethod: answer.get("authentication_method"),
+                impersonator: answer.get("impersonator")
+            }, services.sessionSecret)
+            if cookie == "" { return failed("Failed to seal session") }
+            return SignedIn { user, sessionId: claims.text("sid"), cookie, problem: "" }
+        },
+    }
+}
+
+export func signInWithCode(services: ApiServices, code: string) SignedIn {
+    return authenticate(services, Json { grant_type: "authorization_code", code })
+}
+
+// Trade an expired session for a new one. The old cookie is spent afterwards.
+export func refreshSession(services: ApiServices, session: Json) SignedIn {
+    if session.text("refreshToken") == "" || session.get("user").text("id") == "" { return failed("There is nothing to refresh") }
+    var grant = Json { grant_type: "refresh_token", refresh_token: session.text("refreshToken") }
+    organization := claimsOf(session.text("accessToken")).text("org_id")
+    if organization != "" { grant = grant.set("organization_id", jsonValue(organization)) }
+    return authenticate(services, grant)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { replace, substring, len } from "std/str"
+
+    const PASSWORD = "a-cookie-password-of-32-characters!!"
+
+    [test]
+    func a_seal_opens_only_with_its_password_and_unchanged() {
+        sealed := seal(Json { accessToken: "é", n: 1 }, PASSWORD)
+        assertEq(unseal(sealed, PASSWORD, 0).text("accessToken"), "é")
+        assert(sealed != seal(Json { accessToken: "é", n: 1 }, PASSWORD), "every seal is its own")
+        assertEq(unseal(sealed, PASSWORD + "x", 0).keys().length, 0)
+        assertEq(unseal(replace(sealed, "*1*", "*2*"), PASSWORD, 0).keys().length, 0)
+        assertEq(unseal(substring(sealed, 0, len(sealed) - 6) + "AAAA~2", PASSWORD, 0).keys().length, 0)
+        assertEq(unseal("", PASSWORD, 0).keys().length, 0)
+        assertEq(seal(Json {}, "short"), "")
+    }
+}

@@ -1,0 +1,558 @@
+import { Dict, dict, includes } from "std/collections"
+import { buildAad } from "std/crypto"
+import { jsonValue } from "std/json"
+import { contains, endsWith, join, toLower, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { currentUnixSec, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { activeFreeze } from "./freezes"
+import { accountPlugin, peerReachable, peerShown, withAccount } from "./provider_call"
+import { Caller, Sent, ToolAnswer, ToolHandler, ask, gave, said, wrong } from "./tool_call"
+import { capable, fine, onlyRows, picked, pickedRows, reached, refused, shown } from "./tool_help"
+
+// The assistant's tools for accounts, resources and what is known about them.
+
+// For a call that names an account and what is inside it.
+func refusedThere(sent: Sent) ToolAnswer {
+    return sent.status == 404 && sent.body.text("error") == "Account not found" ? wrong("Account or peer resource not found") : refused(sent)
+}
+
+func count(rows: Json[]) Json { return jsonValue(rows.length) }
+
+func either(value: Json, other: Json) Json { return value.present() ? value : other }
+
+func everyPlugin(call: Caller) Plugin[] {
+    var out: Plugin[] = []
+    var ids = installedPlugins().keys()
+    if call.ctx.services.plugins != null {
+        given := call.ctx.services.plugins
+        for id in given.keys() { if !includes(ids, id) { ids.push(id) } }
+    }
+    for id in ids {
+        match accountPlugin(call.ctx.services, id) {
+            plugin: Plugin => { out.push(plugin) },
+            _ => {},
+        }
+    }
+    return out
+}
+
+func typeOf(plugin: Plugin, typeId: string) Json {
+    for kind in plugin.resourceTypes { if kind.text("id") == typeId { return kind } }
+    return Json {}
+}
+
+// ---- What is installed and connected ----
+
+func listPlugins(call: Caller, _tool: Json, _input: Json) ToolAnswer {
+    var out: Json[] = []
+    for plugin in everyPlugin(call) {
+        out.push(picked(plugin.manifest, ["id", "displayName", "description"]).set("credentialFields", pickedRows(plugin.manifest.rows("credentialFields"), ["key", "label", "sensitive"])))
+    }
+    return gave(jsonValue(out))
+}
+
+func listTypes(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return match accountPlugin(call.ctx.services, input.text("pluginId")) {
+        plugin: Plugin => {
+            var out: Json[] = []
+            for kind in plugin.resourceTypes {
+                out.push(picked(kind, ["id", "displayName", "pluralDisplayName", "description"])
+                    .set("parentTypeId", either(kind.get("parentTypeId"), jsonValue(null)))
+                    .set("supportsCreate", jsonValue(kind.flag("supportsCreate")))
+                    .set("supportsDelete", jsonValue(!kind.get("supportsDelete").exists() || kind.flag("supportsDelete")))
+                    .set("supportsMetrics", jsonValue(kind.flag("supportsMetrics")))
+                    .set("fields", pickedRows(kind.rows("fields"), ["key", "label", "kind", "required", "description", "enumValues"]))
+                    .set("outputs", pickedRows(kind.rows("outputs"), ["key", "label", "sensitive", "description"])))
+            }
+            return gave(jsonValue(out))
+        },
+        _ => wrong("Plugin not found: " + input.text("pluginId")),
+    }
+}
+
+func accountsOf(call: Caller) Json[] {
+    return rowsOrLog(call.ctx.db, "Accounts for a tool", "SELECT id, plugin_id, display_name, created_at FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(call.who.orgId)])
+}
+
+func listAccounts(call: Caller, _tool: Json, _input: Json) ToolAnswer {
+    var out: Json[] = []
+    for row in accountsOf(call) {
+        out.push(Json { id: row.text("id"), pluginId: row.text("plugin_id"), displayName: row.text("display_name"), createdAt: timeOrNull(row, "created_at") })
+    }
+    return gave(jsonValue(out))
+}
+
+// ---- Lists the app already keeps, narrowed ----
+
+func listExpiring(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/expiring", Json {})
+    if !fine(sent) { return refused(sent) }
+    severity := input.text("severity")
+    kind := input.text("kind")
+    all := sent.body.rows("items")
+    items := onlyRows(all, (row: Json) => (severity == "" || row.text("severity") == severity) && (kind == "" || row.text("kind") == kind))
+    return gave(Json { items, matchedCount: items.length, totalCount: all.length }.merge(picked(sent.body, ["counts", "leadDays", "generatedAt"])))
+}
+
+func listPosture(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/posture", Json {})
+    if !fine(sent) { return refused(sent) }
+    severity := input.text("severity")
+    category := input.text("category")
+    fits := (row: Json) => (severity == "" || row.text("severity") == severity) && (category == "" || row.text("category") == category)
+    findings := onlyRows(sent.body.rows("findings"), fits)
+    var out = Json { findings, matchedCount: findings.length, totalCount: sent.body.rows("findings").length }.merge(picked(sent.body, ["counts", "dismissedCount"]))
+    if input.flag("includeDismissed") { out = out.set("dismissed", jsonValue(onlyRows(sent.body.rows("dismissed"), fits))) }
+    return gave(out.set("generatedAt", sent.body.get("generatedAt")))
+}
+
+func dismissPosture(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/posture/dismissals", picked(input, ["resourceId", "ruleId", "reason"]))
+    if !fine(sent) { return refused(sent) }
+    row := findRow(call.ctx.db, "SELECT id FROM posture_dismissals WHERE organization_id = $1 AND resource_id = $2 AND rule_id = $3", [jsonValue(call.who.orgId), input.get("resourceId"), input.get("ruleId")]).row
+    return gave(Json { dismissed: sent.body.merge(Json { id: row.text("id"), organizationId: call.who.orgId }) })
+}
+
+func restorePosture(call: Caller, tool: Json, input: Json) ToolAnswer {
+    path := "/posture/dismissals?resourceId=" + encodeUrlComponent(input.text("resourceId")) + "&ruleId=" + encodeUrlComponent(input.text("ruleId"))
+    sent := ask(call, tool, "DELETE", path, Json {})
+    if sent.status == 404 { return wrong("That finding is not dismissed.") }
+    return fine(sent) ? gave(Json { restored: picked(input, ["resourceId", "ruleId"]) }) : refused(sent)
+}
+
+func listDns(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/dns", Json {})
+    if !fine(sent) { return refused(sent) }
+    status := input.text("status")
+    domain := toLower(trim(input.text("domain")))
+    within := (name: string) => domain == "" || name == domain || endsWith(name, "." + domain)
+    zones := onlyRows(sent.body.rows("zones"), (row: Json) => within(row.text("domain")))
+    records := onlyRows(sent.body.rows("records"), (row: Json) => (status == "" || row.text("status") == status) && (within(row.text("name")) || within(row.text("zoneDomain"))))
+    return gave(Json { zones, records, matchedCount: records.length }.merge(picked(sent.body, ["counts", "skippedNamespaces", "generatedAt"])))
+}
+
+func listOwnership(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/ownership", Json {})
+    if !fine(sent) { return refused(sent) }
+    owner := input.text("ownerUserId")
+    unowned := input.flag("unownedOnly")
+    all := sent.body.rows("ownership")
+    ownership := onlyRows(all, (row: Json) => (owner == "" || row.text("ownerUserId") == owner) && !(unowned && (row.text("ownerUserId") != "" || row.text("ownerLabel") != "")))
+    return gave(Json { ownership, matchedCount: ownership.length, totalCount: all.length })
+}
+
+func listStatusPages(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/status-pages", Json {})
+    if !fine(sent) { return refused(sent) }
+    pages := sent.body.rows("pages")
+    return gave(Json { pages, totalCount: pages.length, publishedCount: onlyRows(pages, (row: Json) => row.flag("published")).length })
+}
+
+func diffEnvironments(call: Caller, tool: Json, input: Json) ToolAnswer {
+    rows := accountsOf(call)
+    resolve := (wanted: string) => {
+        for row in rows { if row.text("id") == wanted { return wanted } }
+        for row in rows { if toLower(row.text("display_name")) == toLower(wanted) { return row.text("id") } }
+        return wanted
+    }
+    a := resolve(input.text("a"))
+    b := resolve(input.text("b"))
+    if a == b { return wrong("`a` and `b` must be two different accounts.") }
+    var path = "/environment-diff?a=" + encodeUrlComponent(a) + "&b=" + encodeUrlComponent(b)
+    if input.text("resourceTypeId") != "" { path = path + "&resourceTypeId=" + encodeUrlComponent(input.text("resourceTypeId")) }
+    if input.flag("includeIdentityFields") { path = path + "&includeIdentityFields=true" }
+    sent := ask(call, tool, "GET", path, Json {})
+    return fine(sent) ? gave(sent.body) : refused(sent)
+}
+
+func searchResources(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    wanted := toLower(trim(input.text("query")))
+    rows := rowsOrLog(
+        call.ctx.db,
+        "Resource search",
+        "SELECT r.id, r.plugin_id, r.resource_type_id, r.account_id, r.display_name, a.display_name AS account_name FROM resources r LEFT JOIN accounts a ON a.id = r.account_id AND a.deleted_at IS NULL WHERE r.organization_id = $1 AND r.deleted_at IS NULL",
+        [jsonValue(call.who.orgId)]
+    )
+    names := dict<string>()
+    labels := dict<string>()
+    for plugin in everyPlugin(call) {
+        id := plugin.manifest.text("id")
+        names.put(id, plugin.manifest.text("displayName"))
+        for kind in plugin.resourceTypes { labels.put(id + "/" + kind.text("id"), kind.text("displayName")) }
+    }
+    var out: Json[] = []
+    for row in rows {
+        pluginId := row.text("plugin_id")
+        typeId := row.text("resource_type_id")
+        provider := names.getOr(pluginId, pluginId)
+        label := labels.getOr(pluginId + "/" + typeId, typeId)
+        if wanted != "" && !contains(toLower(join([row.text("display_name"), row.text("account_name"), provider, label], " ")), wanted) { continue }
+        out.push(Json {
+            id: row.text("id"), pluginId, pluginDisplayName: provider, resourceTypeId: typeId, resourceTypeLabel: label,
+            accountId: row.text("account_id"), accountName: row.text("account_name"), displayName: row.text("display_name")
+        })
+        if out.length >= 50 { break }
+    }
+    return gave(jsonValue(out))
+}
+
+// ---- One resource, through its provider ----
+
+const NOT_FOUND = "Account or peer resource not found"
+
+const SUMMARY = ["id", "displayName", "resourceTypeId", "pluginId", "accountId", "externalId", "fields"]
+
+func listResources(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        list := client.listResources
+        return shown(list(input.text("resourceTypeId"), input.text("accountId")), "Failed to list resources", (value: Json) => {
+            return gave(pickedRows(value.kind() == "array" ? value.list() : value.rows("resources"), SUMMARY))
+        })
+    })
+}
+
+// An output that may be shown without asking.
+func plainOutput(output: Json) bool { return output.text("key") != "" && !output.flag("sensitive") && !output.flag("hidden") }
+
+func getResource(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (plugin: Plugin, client: PluginClient) => {
+        get := client.getResource
+        return shown(get(input.text("resourceTypeId"), input.text("resourceId"), input.text("accountId")), "Failed to fetch resource", (found: Json) => {
+            var outputs = found.get("resolvedOutputs").kind() == "object" ? found.get("resolvedOutputs") : Json {}
+            for output in typeOf(plugin, input.text("resourceTypeId")).rows("outputs") {
+                if !plainOutput(output) { outputs = outputs.dropKey(output.text("key")) }
+            }
+            return gave(picked(found, ["id", "displayName", "resourceTypeId", "pluginId", "accountId", "externalId", "parentResourceId", "fields"])
+                .set("resolvedOutputs", outputs).merge(picked(found, ["createdAt", "updatedAt"])))
+        })
+    })
+}
+
+func wantedOutputs(kind: Json, input: Json) string[] {
+    var keys: string[] = []
+    if input.get("outputKeys").kind() == "array" {
+        for key in input.get("outputKeys").list() { keys.push(key.asText()) }
+    } else {
+        for output in kind.rows("outputs") { keys.push(output.text("key")) }
+    }
+    return keys
+}
+
+// Whether any output asked for is a secret, or not known to be harmless.
+export func outputsNeedApproval(call: Caller, input: Json) bool {
+    return match accountPlugin(call.ctx.services, input.text("pluginId")) {
+        plugin: Plugin => {
+            kind := typeOf(plugin, input.text("resourceTypeId"))
+            if kind.text("id") == "" { return true }
+            for key in wantedOutputs(kind, input) {
+                var plain = false
+                for output in kind.rows("outputs") { if output.text("key") == key { plain = plainOutput(output) } }
+                if !plain { return true }
+            }
+            return false
+        },
+        _ => true,
+    }
+}
+
+func getOutputs(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (plugin: Plugin, client: PluginClient) => {
+        kind := typeOf(plugin, input.text("resourceTypeId"))
+        if kind.text("id") == "" { return wrong("Resource type not found: " + input.text("resourceTypeId")) }
+        if client.resolveOutput == null { return wrong("Plugin does not support outputs") }
+        resolve := client.resolveOutput
+        var out = Json {}
+        for key in wantedOutputs(kind, input) {
+            reply := resolve(input.text("resourceTypeId"), input.text("resourceId"), key, input.text("accountId"))
+            value := replyOk(reply) ? replyJson(reply) : Json {}
+            text := value.kind() == "object" ? value.get("value") : value
+            out = out.set(key, replyOk(reply) ? text : Json {}.set("error", jsonValue(replyError(reply) != "" ? replyError(reply) : "resolveOutput failed")))
+        }
+        return gave(out)
+    })
+}
+
+func getInputs(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    found := findRow(call.ctx.db, "SELECT * FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [input.get("resourceId"), jsonValue(call.who.orgId)])
+    if found.problem != "" { return wrong("The resource could not be read.") }
+    row := found.row
+    if row.text("id") == "" { return wrong("Resource not found") }
+    var secretBindings: Json[] = []
+    for state in rowsOrLog(
+        call.ctx.db,
+        "Secret fields of a resource",
+        "SELECT field_key, resolution_kind, source_plugin_id, source_resource_type_id, source_resource_id, source_account_id, source_output_key FROM secret_field_states WHERE resource_id = $1",
+        [input.get("resourceId")]
+    ) {
+        var one = Json { fieldKey: state.text("field_key"), kind: state.text("resolution_kind") }
+        if state.text("resolution_kind") == "output-ref" {
+            one = one.merge(Json {
+                sourcePluginId: state.get("source_plugin_id"), sourceResourceTypeId: state.get("source_resource_type_id"),
+                sourceResourceId: state.get("source_resource_id"), sourceAccountId: state.get("source_account_id"), sourceOutputKey: state.get("source_output_key")
+            })
+        }
+        secretBindings.push(one)
+    }
+    fields := jsonColumn(row, "fields_json")
+    return gave(Json {
+        id: row.text("id"), displayName: row.text("display_name"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"),
+        accountId: row.text("account_id"), fields: fields.kind() == "object" ? fields : Json {}, secretBindings
+    })
+}
+
+func target(input: Json) Json { return picked(input, ["resourceTypeId", "resourceId", "accountId"]) }
+
+func getStats(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        if client.fetchDashboardStats == null { return wrong("Plugin does not support dashboard stats") }
+        fetch := client.fetchDashboardStats
+        return shown(fetch(target(input)), "Failed to fetch stats", (value: Json) => gave(value))
+    })
+}
+
+func getMetrics(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        if client.fetchMetricSeries == null { return wrong("Plugin does not support metrics") }
+        fetch := client.fetchMetricSeries
+        ranged := input.get("startMs").present() && input.get("endMs").present()
+        options := ranged ? target(input).merge(picked(input, ["startMs", "endMs"])) : target(input)
+        return shown(fetch(options), "Failed to fetch metrics", (value: Json) => gave(Json { series: value.get("series").exists() ? value.get("series") : value }))
+    })
+}
+
+func textOf(value: Json, key: string) string {
+    if value.kind() == "string" { return value.asText() }
+    return value.text(key) != "" ? value.text(key) : value.pretty()
+}
+
+func describeResource(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        reply := capable(client, "describeResource", "Plugin does not support describe", [input.get("resourceTypeId"), input.get("resourceId"), input.get("accountId")])
+        return shown(reply, "Failed to describe the resource", (value: Json) => said(textOf(value, "text")))
+    })
+}
+
+func getManifest(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        reply := capable(client, "getManifest", "Plugin does not support manifest viewing", [input.get("resourceId"), input.get("accountId")])
+        return shown(reply, "Failed to read the manifest", (value: Json) => said(textOf(value, "manifest")))
+    })
+}
+
+func noted(call: Caller, action: string, entityId: string, about: Json) void {
+    recordAuditEvent(call.ctx.services, call.who.orgId, call.who, action, "resource", entityId, about.set("source", jsonValue(call.source)))
+}
+
+func applyManifest(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        reply := capable(client, "applyManifest", "Plugin does not support manifest editing", [input.get("resourceId"), input.get("accountId"), input.get("manifest")])
+        return shown(reply, "applyManifest failed", (_value: Json) => {
+            noted(call, "resource.apply_manifest", input.text("resourceId"), picked(input, ["pluginId", "resourceTypeId"]))
+            return gave(Json { "ok": true })
+        })
+    })
+}
+
+// ---- Changing one ----
+
+func publicKeyOf(call: Caller, keyId: string) string {
+    for row in rowsOrLog(call.ctx.db, "SSH key for a tool", "SELECT id, encrypted_public_key, public_key_iv FROM ssh_keys WHERE id = $1 AND organization_id = $2", [jsonValue(keyId), jsonValue(call.who.orgId)]) {
+        return openSecret(row.text("encrypted_public_key"), row.text("public_key_iv"), call.ctx.services.encryptionKey, buildAad("sshKey", row.text("id"), "publicKey")).text
+    }
+    return ""
+}
+
+// Shared with the per-provider create tools.
+export func createOne(call: Caller, tool: Json, input: Json) ToolAnswer {
+    var fields = input.get("fields").kind() == "object" ? input.get("fields") : Json {}
+    keyId := input.text("sshKeyId")
+    if keyId != "" {
+        kind := match accountPlugin(call.ctx.services, input.text("pluginId")) {
+            plugin: Plugin => typeOf(plugin, input.text("resourceTypeId")),
+            _ => Json {},
+        }
+        field := kind.get("agentVm").text("sshKeyFieldKey")
+        if field == "" { return wrong("Resource type " + input.text("resourceTypeId") + " does not accept an SSH key at create time") }
+        if fields.text(field) != "" { return wrong("Pass either sshKeyId or fields." + field + ", not both") }
+        publicKey := publicKeyOf(call, keyId)
+        if publicKey == "" { return wrong("SSH key not found (see list_ssh_keys)") }
+        fields = fields.set(field, jsonValue(publicKey))
+    }
+    body := picked(input, ["pluginId", "accountId", "resourceTypeId", "parentResourceId"]).set("fields", fields)
+    sent := ask(call, tool, "POST", "/resources/create", body)
+    return fine(sent) ? gave(sent.body) : refusedThere(sent)
+}
+
+func deleteOne(call: Caller, tool: Json, input: Json) ToolAnswer {
+    var path = "/resources/" + encodeUrlComponent(input.text("pluginId")) + "/" + encodeUrlComponent(input.text("resourceTypeId"))
+    path = path + "?resourceId=" + encodeUrlComponent(input.text("resourceId")) + "&accountId=" + encodeUrlComponent(input.text("accountId"))
+    if input.text("parentResourceId") != "" { path = path + "&parentResourceId=" + encodeUrlComponent(input.text("parentResourceId")) }
+    sent := ask(call, tool, "DELETE", path, Json {})
+    if sent.status == 423 { return wrong(frozenText(sent.body.get("freeze"))) }
+    return fine(sent) ? gave(Json { "ok": true }) : refusedThere(sent)
+}
+
+func frozenText(freeze: Json) string {
+    until := freeze.text("endsAt") != "" ? "until " + freeze.text("endsAt") : "until it is ended by an admin"
+    return "Change freeze \"" + freeze.text("name") + "\" is in effect " + until + ". Destructive actions are blocked. An org admin can end the freeze or perform the action with an explicit override from the web app."
+}
+
+// Whether a page marks this action as destructive.
+export func marksDestructive(node: Json, actionId: string) bool {
+    if node.kind() == "array" {
+        for item in node.list() { if marksDestructive(item, actionId) { return true } }
+        return false
+    }
+    if node.kind() != "object" { return false }
+    if node.text("type") == "plugin-action" && node.text("actionId") == actionId && node.flag("destructive") { return true }
+    for key in node.keys() { if marksDestructive(node.get(key), actionId) { return true } }
+    return false
+}
+
+func invokeAction(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return reached(call, input, NOT_FOUND, (_plugin: Plugin, client: PluginClient) => {
+        if client.invokeAction == null { return wrong("Plugin does not support actions") }
+        get := client.getResource
+        found := get(input.text("resourceTypeId"), input.text("resourceId"), input.text("accountId"))
+        if !replyOk(found) { return wrong(replyError(found) != "" ? replyError(found) : "Action failed") }
+        resource := replyJson(found)
+        about := picked(input, ["pluginId", "resourceTypeId", "actionId"])
+        freeze := activeFreeze(call.ctx.db, call.who.orgId, currentUnixSec(call.ctx.services))
+        if freeze.text("id") != "" {
+            render := client.renderDetail
+            page := render(resource)
+            // A page that can't be read is no reason to let the action through.
+            if !replyOk(page) || marksDestructive(replyJson(page), input.text("actionId")) {
+                noted(call, "change_freeze.block", input.text("resourceId"), about.merge(Json {
+                    freezeId: freeze.text("id"), freezeName: freeze.text("name"), attemptedAction: "resource.invoke_action", overrideRequested: false
+                }))
+                return wrong(frozenText(freeze))
+            }
+        }
+        invoke := client.invokeAction
+        return shown(invoke(input.text("actionId"), resource, Json {}), "Action failed", (_value: Json) => {
+            noted(call, "resource.invoke_action", input.text("resourceId"), about)
+            return gave(Json { "ok": true })
+        })
+    })
+}
+
+// ---- What a resource leads to ----
+
+func listSidecars(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    accountId := input.text("accountId")
+    resourceId := input.text("resourceId")
+    var answer = wrong("Account not found")
+    reply := withAccount(call.ctx.services, call.who.orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        var typeId = input.text("resourceTypeId")
+        var fields = Json {}
+        get := client.getResource
+        if typeId == "" {
+            for row in rowsOrLog(call.ctx.db, "Resource of a tool call", "SELECT resource_type_id, fields_json FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(resourceId), jsonValue(call.who.orgId)]) {
+                typeId = row.text("resource_type_id")
+                fields = jsonColumn(row, "fields_json")
+            }
+        }
+        if typeId != "" {
+            found := get(typeId, resourceId, accountId)
+            if replyOk(found) && replyJson(found).get("fields").kind() == "object" { fields = replyJson(found).get("fields") }
+        } else {
+            for kind in plugin.resourceTypes {
+                if kind.rows("peerIntegrations").length == 0 { continue }
+                found := get(kind.text("id"), resourceId, accountId)
+                if replyOk(found) && replyJson(found).text("id") != "" {
+                    typeId = kind.text("id")
+                    fields = replyJson(found).get("fields")
+                    break
+                }
+            }
+        }
+        answer = sidecarsOf(call, plugin, resourceId, typeId, fields)
+        return ClientReply.Void
+    })
+    return replyOk(reply) || contains(replyError(reply), "no longer") ? answer : wrong(replyError(reply))
+}
+
+func sidecarsOf(call: Caller, plugin: Plugin, resourceId: string, typeId: string, fields: Json) ToolAnswer {
+    if typeId == "" { return wrong("Could not resolve the resource's type; pass resourceTypeId explicitly (see list_resources / search_resources)") }
+    kind := typeOf(plugin, typeId)
+    if kind.text("id") == "" { return wrong("Unknown resource type: " + typeId) }
+    links := kind.rows("peerIntegrations")
+    var sidecars: Json[] = []
+    if links.length == 0 {
+        return gave(Json { resourceId, resourceTypeId: typeId, sidecars, note: "Resource type " + typeId + " declares no sidecar integrations." })
+    }
+    for link in links {
+        if !peerShown(link, fields) { continue }
+        pluginId := link.text("pluginId")
+        var name = pluginId
+        var kinds: Json[] = []
+        match accountPlugin(call.ctx.services, pluginId) {
+            peer: Plugin => {
+                name = peer.manifest.text("displayName")
+                for one in peer.resourceTypes { kinds.push(Json { id: one.text("id"), displayName: one.text("displayName"), supportsCreate: one.flag("supportsCreate") }) }
+            },
+            _ => {},
+        }
+        var sidecar = Json { pluginId, pluginDisplayName: name, tabLabel: link.get("tabLabel") }
+        if !peerReachable(link, fields) { sidecar = sidecar.set("unreachable", link.get("unreachableWhen").dropKey("fieldsEmpty")) }
+        sidecars.push(sidecar.set("resourceTypes", jsonValue(kinds)))
+    }
+    return gave(Json {
+        resourceId, resourceTypeId: typeId, sidecars,
+        usage: "Call list_resources { pluginId: <sidecar pluginId>, accountId, resourceTypeId: <sidecar resource type>, parentResourceId: \"" + resourceId + "\" }. The same parentResourceId pattern works for get_resource, describe_resource, invoke_action, apply_manifest, and the per-plugin create tools."
+    })
+}
+
+export func resourceTools() Dict<ToolHandler> {
+    all := dict<ToolHandler>()
+    all.put("list_plugins", listPlugins)
+    all.put("list_resource_types", listTypes)
+    all.put("list_accounts", listAccounts)
+    all.put("list_expiring", listExpiring)
+    all.put("list_posture_findings", listPosture)
+    all.put("dismiss_posture_finding", dismissPosture)
+    all.put("restore_posture_finding", restorePosture)
+    all.put("list_dns_records", listDns)
+    all.put("list_resource_ownership", listOwnership)
+    all.put("list_status_pages", listStatusPages)
+    all.put("diff_environments", diffEnvironments)
+    all.put("search_resources", searchResources)
+    all.put("list_resource_sidecars", listSidecars)
+    all.put("list_resources", listResources)
+    all.put("get_resource", getResource)
+    all.put("get_resource_outputs", getOutputs)
+    all.put("get_resource_inputs", getInputs)
+    all.put("get_resource_stats", getStats)
+    all.put("get_resource_metrics", getMetrics)
+    all.put("describe_resource", describeResource)
+    all.put("get_manifest", getManifest)
+    all.put("apply_manifest", applyManifest)
+    all.put("create_resource", createOne)
+    all.put("delete_resource", deleteOne)
+    all.put("invoke_action", invokeAction)
+    return all
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_destructive_action_is_found_anywhere_on_the_page() {
+        page := Json { type: "stack", children: [Json { type: "row", items: [Json { type: "plugin-action", actionId: "wipe", destructive: true }, Json { type: "plugin-action", actionId: "restart" }] }] }
+        assert(marksDestructive(page, "wipe"), "wipe")
+        assert(!marksDestructive(page, "restart"), "restart")
+    }
+
+    [test]
+    func secrets_are_not_plain_outputs() {
+        assert(plainOutput(Json { key: "host" }), "host")
+        assert(!plainOutput(Json { key: "password", sensitive: true }), "password")
+        assert(!plainOutput(Json { key: "internal", hidden: true }), "hidden")
+        assert(!plainOutput(Json {}), "unknown")
+    }
+}

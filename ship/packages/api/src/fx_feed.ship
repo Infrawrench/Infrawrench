@@ -1,0 +1,155 @@
+import { compareText, sorted } from "std/collections"
+import { startsWith, substring } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { eprintln } from "std/io"
+import { findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+import { SqlDb, sqlExec } from "std/sql"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { feedText } from "./outbound"
+import { dayOf } from "./ranges"
+
+// The European Central Bank's reference rates: one euro in each currency, for
+// every day it published. All of it once, then the last 90 days every day.
+
+const HISTORY_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.xml"
+const RECENT_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml"
+const HOUR = 3600
+const PER_STATEMENT = 500
+
+export struct Published {
+    day: string
+    currency: string
+    perEur: string
+}
+
+export func ratesOf(xml: string) Published[] {
+    var out: Published[] = []
+    for found in findMatches("<Cube\\s+time=[\"'](\\d{4}-\\d{2}-\\d{2})[\"']\\s*>([\\s\\S]*?)</Cube>", "", xml).list() {
+        day := found.list()
+        for rate in findMatches("<Cube\\s+currency=[\"']([A-Z]{3})[\"']\\s+rate=[\"']([0-9.]+)[\"']\\s*/>", "", day[2].asText()).list() {
+            parts := rate.list()
+            value := parseNumber(parts[2].asText())
+            if parts[1].asText() != "EUR" && finite(value) && value > 0 { out.push(Published { day: day[1].asText(), currency: parts[1].asText(), perEur: parts[2].asText() }) }
+        }
+    }
+    return out
+}
+
+// They publish at about 16:00 in Frankfurt on working days.
+export func nextFetch(now: number, latest: string) number {
+    midnight := now - now % (24 * HOUR)
+    target := midnight + 15 * HOUR + HOUR / 2
+    if now < target { return target }
+    weekday := (midnight / (24 * HOUR) + 4) % 7
+    if weekday >= 1 && weekday <= 5 && latest < dayOf(now * 1000) && now < midnight + 22 * HOUR { return now + 2 * HOUR }
+    return target + 24 * HOUR
+}
+
+func store(db: SqlDb, rates: Published[]) string {
+    var at = 0
+    var problem = ""
+    // Saving a day again changes nothing, so a run cut short can start over.
+    for at < rates.length && problem == "" {
+        var places = ""
+        var args: Json[] = []
+        for i := at; i < rates.length && i < at + PER_STATEMENT; i++ {
+            n := args.length
+            places = places + (places == "" ? "" : ", ") + "('ecb', $" + (n + 1) + ", $" + (n + 2) + ", $" + (n + 3) + ")"
+            args.push(jsonValue(rates[i].day))
+            args.push(jsonValue(rates[i].currency))
+            args.push(jsonValue(rates[i].perEur))
+        }
+        problem = match sqlExec(db, "INSERT INTO fx_reference_rates (source, rate_date, currency, per_eur) VALUES " + places + " ON CONFLICT (source, rate_date, currency) DO UPDATE SET per_eur = excluded.per_eur", args) {
+            ok(_) => "",
+            err(e) => e.message,
+        }
+        at = at + PER_STATEMENT
+    }
+    return problem
+}
+
+export func fetchRates(services: ApiServices) void {
+    db := services.db
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    match sqlExec(db, "INSERT INTO fx_rate_feed_state (source, next_fetch_at) VALUES ('ecb', $1) ON CONFLICT (source) DO NOTHING", [stamp]) {
+        ok(_) => {},
+        err(e) => { eprintln("[fx-feed] " + e.message) },
+    }
+    claimed := rowsOrLog(db, "[fx-feed] claim", "UPDATE fx_rate_feed_state SET next_fetch_at = $2, last_attempt_at = $1, updated_at = $1 WHERE source = 'ecb' AND next_fetch_at <= $1 RETURNING backfilled_at, CAST(latest_rate_date AS TEXT) AS latest, CAST(earliest_rate_date AS TEXT) AS earliest", [stamp, jsonValue(isoAt(now + HOUR / 6))])
+    if claimed.length == 0 { return }
+    state := claimed[0]
+    everything := !state.get("backfilled_at").present()
+    got := feedText(services, everything ? HISTORY_URL : RECENT_URL, 120000)
+    rates := ratesOf(got.text("body"))
+    var problem = got.text("problem")
+    if problem == "" && rates.length == 0 { problem = "ECB response contained no reference-rate publications" }
+    if problem == "" { problem = store(db, rates) }
+    if problem != "" {
+        eprintln("[fx-feed] " + problem)
+        _kept := rowsOrLog(db, "[fx-feed] failure", "UPDATE fx_rate_feed_state SET next_fetch_at = $1, last_error = $2, updated_at = $3 WHERE source = 'ecb' RETURNING source", [jsonValue(isoAt(now + HOUR)), jsonValue(substring(problem, 0, 500)), stamp])
+        return
+    }
+    var newest = rates[0].day
+    var oldest = rates[0].day
+    for r in rates {
+        if r.day > newest { newest = r.day }
+        if r.day < oldest { oldest = r.day }
+    }
+    var names: string[] = []
+    for r in rates { if r.day == newest { names.push(r.currency) } }
+    latest := state.text("latest") > newest ? state.text("latest") : newest
+    earliest := state.text("earliest") != "" && state.text("earliest") < oldest ? state.text("earliest") : oldest
+    _done := rowsOrLog(
+        db, "[fx-feed] success",
+        "UPDATE fx_rate_feed_state SET next_fetch_at = $1, last_success_at = $2, last_error = NULL, latest_rate_date = $3, earliest_rate_date = $4, updated_at = $2" + (latest == newest ? ", currencies = $5" : ", currencies = COALESCE(currencies, $5)") + (everything ? ", backfilled_at = $2" : "") + " WHERE source = 'ecb' RETURNING source",
+        [jsonValue(isoAt(nextFetch(now, latest))), stamp, jsonValue(latest), jsonValue(earliest), jsonValue(jsonValue(sorted(names, compareText)).encode())]
+    )
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func rates_are_fetched_once_a_day() {
+        // Thursday 25 December 2025, 10:00.
+        assertEq(isoAt(nextFetch(1766656800, "2025-12-24")), "2025-12-25T15:30:00.000Z")
+        assertEq(isoAt(nextFetch(1766678400, "2025-12-24")), "2025-12-25T18:00:00.000Z")
+        assertEq(isoAt(nextFetch(1766678400, "2025-12-25")), "2025-12-26T15:30:00.000Z")
+
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        var asked: string[] = []
+        clock := [1766656800]
+        bodies := ["<html>busy</html>"]
+        services := ApiServices {
+            db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                asked.push(req.text("url"))
+                return Json { status: 200, body: bodies[0] }
+            } } },
+            nowSec: () => clock[0]
+        }
+        fetchRates(services)
+        assert(startsWith(findRow(db, "SELECT last_error FROM fx_rate_feed_state", []).row.text("last_error"), "ECB response"))
+        fetchRates(services)
+        assertEq(asked.length, 1)
+        clock[0] = clock[0] + HOUR
+        bodies[0] = "<Cube><Cube time=\"2025-12-24\"><Cube currency=\"USD\" rate=\"1.1787\"/><Cube currency='GBP' rate='0.8725'/><Cube currency=\"XXX\" rate=\"0\"/></Cube><Cube time='2025-12-23'>\n<Cube currency=\"USD\" rate=\"1.1750\"/></Cube></Cube>"
+        fetchRates(services)
+        state := findRow(db, "SELECT CAST(latest_rate_date AS TEXT) AS latest, CAST(earliest_rate_date AS TEXT) AS earliest, currencies, last_error, backfilled_at FROM fx_rate_feed_state", []).row
+        assertEq(state.text("latest") + " " + state.text("earliest") + state.text("last_error"), "2025-12-24 2025-12-23")
+        assertEq(state.text("currencies"), "[\"GBP\",\"USD\"]")
+        assertEq(findRow(db, "SELECT COUNT(*) AS n FROM fx_reference_rates", []).row.num("n"), 3)
+        clock[0] = clock[0] + 24 * HOUR
+        fetchRates(services)
+        assertEq(asked[2], RECENT_URL)
+    }
+}

@@ -1,0 +1,233 @@
+import { hmacSha256, timingSafeEqual } from "std/crypto"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, finite, parseNumber } from "std/math"
+import { len, replace, substring, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis, isoMillis } from "std/time"
+import { timeOrNull } from "./auth"
+
+// What Jira, Linear and GitHub say about an issue, as one kind of reading, and
+// what a reading does to a stored link. No database and no network: webhooks
+// and the poll go through the same functions, so both learn the same status.
+
+export struct Reading {
+    // The tracker's own id, which survives a move. Empty when it was not given.
+    id: string
+    // OPS-412, ENG-123. Empty for GitHub, which has `number`.
+    handle: string
+    number: number
+    // GitHub only: "open" or "closed".
+    state: string
+    // Empty means unknown, in all four.
+    status: string
+    category: string
+    assignee: string
+    updated: string
+}
+
+// Signatures -----------------------------------------------------------------
+
+// GitHub's X-Hub-Signature-256 and Jira's X-Hub-Signature.
+export func hubSignatureFits(secret: string, body: string, header: string) bool {
+    given := toLower(trim(header))
+    if secret == "" || !testPattern("^sha256=[0-9a-f]{64}$", "", given) { return false }
+    return timingSafeEqual(hmacSha256(body, secret), substring(given, 7, len(given)))
+}
+
+// Linear signs the body, which says when it was sent: more than a minute away
+// from now is somebody sending an old delivery again.
+export func linearSignatureFits(secret: string, body: string, header: string, sent: Json, now: number) bool {
+    given := toLower(trim(header))
+    if secret == "" || !testPattern("^[0-9a-f]{64}$", "", given) { return false }
+    if !timingSafeEqual(hmacSha256(body, secret), given) { return false }
+    at := sent.kind() == "number" ? sent.asNum() : (sent.kind() == "string" ? parseNumber(sent.asText()) : 0)
+    return finite(at) && abs(now - at) <= 60000
+}
+
+// Readings -------------------------------------------------------------------
+
+func words(v: Json) string { return v.kind() == "string" ? v.asText() : "" }
+
+func isObject(v: Json) bool { return v.kind() == "object" }
+
+// One without a handle or a number says nothing.
+export func noReading() Reading { return Reading { id: "", handle: "", number: 0, state: "", status: "", category: "", assignee: "", updated: "" } }
+
+export func isCategory(text: string) bool { return includes(["todo", "in_progress", "done", "canceled"], text) }
+
+export func normalTime(v: Json) string {
+    if v.kind() == "number" { return finite(v.asNum()) ? isoFromMillis(v.asNum()) : "" }
+    given := words(v)
+    if given == "" { return "" }
+    // Jira writes its offset without a colon.
+    fixed := testPattern("[+-][0-9]{4}$", "", given) ? substring(given, 0, len(given) - 2) + ":" + substring(given, len(given) - 2, len(given)) : given
+    at := isoMillis(fixed)
+    return finite(at) ? isoFromMillis(at) : ""
+}
+
+func jiraCategory(key: string) string {
+    return match key { "new" => "todo", "indeterminate" => "in_progress", "done" => "done", _ => "" }
+}
+
+func linearCategory(kind: string) string {
+    if includes(["triage", "backlog", "unstarted"], kind) { return "todo" }
+    if includes(["canceled", "duplicate"], kind) { return "canceled" }
+    return match kind { "started" => "in_progress", "completed" => "done", _ => "" }
+}
+
+// An issue as Jira returns it and as its webhooks carry it.
+export func jiraReading(issue: Json) Reading {
+    if !isObject(issue) || words(issue.get("key")) == "" { return noReading() }
+    fields := issue.get("fields")
+    who := fields.get("assignee")
+    var r = noReading()
+    r.id = words(issue.get("id"))
+    r.handle = words(issue.get("key"))
+    r.status = words(fields.get("status").get("name"))
+    r.category = jiraCategory(words(fields.get("status").get("statusCategory").get("key")))
+    r.assignee = words(who.get("displayName")) != "" ? words(who.get("displayName")) : words(who.get("emailAddress"))
+    r.updated = normalTime(fields.get("updated"))
+    return r
+}
+
+export func linearReading(issue: Json) Reading {
+    if !isObject(issue) || words(issue.get("identifier")) == "" { return noReading() }
+    who := issue.get("assignee")
+    var r = noReading()
+    r.id = words(issue.get("id"))
+    r.handle = words(issue.get("identifier"))
+    r.status = words(issue.get("state").get("name"))
+    r.category = linearCategory(words(issue.get("state").get("type")))
+    r.assignee = words(who.get("displayName")) != "" ? words(who.get("displayName")) : words(who.get("name"))
+    r.updated = normalTime(issue.get("updatedAt"))
+    return r
+}
+
+export func githubReading(issue: Json) Reading {
+    if !isObject(issue) || issue.get("number").kind() != "number" || issue.num("number") == 0 { return noReading() }
+    first := issue.get("assignees").kind() == "array" ? issue.get("assignees").at(0) : jsonValue(null)
+    dropped := includes(["not_planned", "duplicate"], words(issue.get("state_reason")))
+    var r = noReading()
+    r.number = issue.num("number")
+    r.state = words(issue.get("state")) == "closed" ? "closed" : "open"
+    r.status = r.state == "open" ? "Open" : (dropped ? "Closed as " + replace(words(issue.get("state_reason")), "_", " ") : "Closed")
+    // Closed without a reason is what closing meant before there were reasons.
+    r.category = r.state == "open" ? "todo" : (dropped ? "canceled" : "done")
+    r.assignee = words((isObject(first) ? first : issue.get("assignee")).get("login"))
+    r.updated = normalTime(issue.get("updated_at"))
+    return r
+}
+
+// For an issue that is no longer in the tracker.
+export func deletedReading(now: number) Reading {
+    var r = noReading()
+    r.status = "Deleted"
+    r.category = "canceled"
+    r.updated = isoFromMillis(now)
+    return r
+}
+
+// Webhooks -------------------------------------------------------------------
+
+export struct Change {
+    // "updated", "deleted", "transferred" or "ignored".
+    kind: string
+    reading: Reading
+    // Whether the delivery said what state the issue is in.
+    complete: bool
+    installationId: number
+    repo: string
+    // Where a transferred issue went.
+    newRepo: string
+    newNumber: number
+    newUrl: string
+}
+
+func changed(kind: string, reading: Reading) Change {
+    return Change { kind: reading.handle != "" || reading.number != 0 ? kind : "ignored", reading, complete: true, installationId: 0, repo: "", newRepo: "", newNumber: 0, newUrl: "" }
+}
+
+func gone(id: string, handle: string, number: number) Reading {
+    var r = noReading()
+    r.id = id
+    r.handle = handle
+    r.number = number
+    return r
+}
+
+export func jiraChange(body: Json) Change {
+    event := words(body.get("webhookEvent"))
+    issue := body.get("issue")
+    if event == "jira:issue_deleted" {
+        key := words(issue.get("key"))
+        return changed("deleted", gone(words(issue.get("id")), key, 0))
+    }
+    return changed("updated", includes(["jira:issue_updated", "jira:issue_created"], event) ? jiraReading(issue) : noReading())
+}
+
+export func linearChange(body: Json) Change {
+    data := body.get("data")
+    action := words(body.get("action"))
+    if words(body.get("type")) != "Issue" || words(data.get("identifier")) == "" { return changed("", noReading()) }
+    if action == "remove" { return changed("deleted", gone(words(data.get("id")), words(data.get("identifier")), 0)) }
+    var c = changed("updated", includes(["update", "create"], action) ? linearReading(data) : noReading())
+    c.complete = isObject(data.get("state"))
+    return c
+}
+
+export func githubChange(event: string, body: Json) Change {
+    issue := body.get("issue")
+    installation := body.get("installation").get("id")
+    repo := words(body.get("repository").get("full_name"))
+    number := issue.get("number").kind() == "number" ? issue.num("number") : 0
+    pull := issue.get("pull_request")
+    // A pull request is an issue to GitHub, and never one of our links.
+    if event != "issues" || installation.kind() != "number" || repo == "" || number == 0 || isObject(pull) || pull.kind() == "array" { return changed("", noReading()) }
+    action := words(body.get("action"))
+    var c = changed("updated", includes(["opened", "edited", "closed", "reopened", "assigned", "unassigned"], action) ? githubReading(issue) : noReading())
+    if action == "deleted" || action == "transferred" { c = changed("deleted", gone("", "", number)) }
+    c.installationId = installation.asNum()
+    c.repo = repo
+    if action == "transferred" {
+        there := body.get("changes").get("new_issue")
+        c.newRepo = words(body.get("changes").get("new_repository").get("full_name"))
+        c.newNumber = there.get("number").kind() == "number" ? there.num("number") : 0
+        c.newUrl = words(there.get("html_url"))
+        if c.newRepo != "" && c.newNumber != 0 && c.newUrl != "" { c.kind = "transferred" }
+    }
+    return c
+}
+
+// What a reading does --------------------------------------------------------
+
+export struct Plan {
+    // False when what is stored is newer: only the time of looking is kept.
+    fresh: bool
+    // A known status became another one. The first one learned is not a change.
+    changed: bool
+    // A known, unfinished issue was finished.
+    becameDone: bool
+    differs: bool
+    wasStatus: string
+    wasCategory: string
+}
+
+// `row` is a stored link, of any of the three trackers.
+export func planFor(row: Json, reading: Reading) Plan {
+    status := row.text("status")
+    category := isCategory(row.text("status_category")) ? row.text("status_category") : ""
+    stored := timeOrNull(row, "issue_updated_at").asText()
+    if stored != "" && reading.updated != "" && isoMillis(reading.updated) < isoMillis(stored) {
+        return Plan { fresh: false, changed: false, becameDone: false, differs: false, wasStatus: status, wasCategory: category }
+    }
+    moved := status != reading.status || category != reading.category
+    return Plan {
+        fresh: true,
+        changed: moved && (status != "" || category != ""),
+        becameDone: reading.category == "done" && category != "" && category != "done",
+        differs: moved || row.text("assignee") != reading.assignee || stored != reading.updated,
+        wasStatus: status,
+        wasCategory: category
+    }
+}

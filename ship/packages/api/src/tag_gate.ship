@@ -1,0 +1,143 @@
+import { httpJson, HttpReply } from "std/http"
+import { dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { join, len, startsWith, substring, toLower, trim } from "std/str"
+import { PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { RouteContext } from "./types"
+import { hasPermission, jsonColumn, recordAuditEvent } from "./auth"
+import { rowsOrLog } from "./found"
+import { isTrue } from "./team"
+import { carriesTags, tagsOf } from "./tags"
+
+// The tags an organization requires, and refusing to create anything that
+// could carry them and does not.
+
+const MOST_TAGS = 32
+const MOST_VALUES = 64
+const LONGEST_KEY = 128
+const LONGEST_VALUE = 256
+
+export func cleanTagPolicy(raw: Json, enforce: bool) Json {
+    seen := dict<bool>()
+    var tags: Json[] = []
+    for tag in raw.list() {
+        key := trim(tag.text("key"))
+        if tags.length >= MOST_TAGS { break }
+        if key == "" || len(key) > LONGEST_KEY || seen.has(toLower(key)) { continue }
+        seen.put(toLower(key), true)
+        var values: string[] = []
+        for v in tag.rows("allowedValues") {
+            value := v.kind() == "string" ? trim(v.asText()) : ""
+            if value != "" && len(value) <= LONGEST_VALUE && values.length < MOST_VALUES { values.push(value) }
+        }
+        tags.push(values.length > 0 ? Json { key, allowedValues: values } : Json { key })
+    }
+    return Json { requiredTags: tags, enforceOnCreate: enforce }
+}
+
+func policyOf(ctx: RouteContext, orgId: string) Json {
+    rows := rowsOrLog(ctx.db, "[tag policy]", "SELECT required_tags, enforce_on_create FROM org_tag_policies WHERE organization_id = $1", [jsonValue(orgId)])
+    return rows.length > 0 ? cleanTagPolicy(jsonColumn(rows[0], "required_tags"), isTrue(rows[0], "enforce_on_create")) : cleanTagPolicy(jsonValue(null), false)
+}
+
+// Keys match whatever their case, as providers disagree about it; values exactly.
+export func tagViolations(tags: Dict<string>, required: Json[]) Json[] {
+    lower := dict<string>()
+    for key in tags.keys() { lower.put(toLower(key), tags.getOr(key, "")) }
+    var out: Json[] = []
+    for tag in required {
+        value := lower.getOr(toLower(tag.text("key")), "")
+        var allowed: string[] = []
+        for v in tag.rows("allowedValues") { allowed.push(v.asText()) }
+        if value == "" {
+            out.push(Json { key: tag.get("key"), reason: "missing" })
+        } else if allowed.length > 0 && !includes(allowed, value) {
+            out.push(Json { key: tag.get("key"), reason: "value_not_allowed", value, allowedValues: allowed })
+        }
+    }
+    return out
+}
+
+func described(violations: Json[]) string {
+    var out: string[] = []
+    for v in violations {
+        var allowed: string[] = []
+        for a in v.rows("allowedValues") { allowed.push(a.asText()) }
+        out.push(v.text("reason") == "missing" ? "missing required tag \"" + v.text("key") + "\"" : "tag \"" + v.text("key") + "\" has value \"" + v.text("value") + "\" (allowed: " + join(allowed, ", ") + ")")
+    }
+    return join(out, "; ")
+}
+
+// A type whose create form has no tags field cannot be held to the policy.
+func formTakesTags(client: PluginClient, typeId: string, parentId: Json) bool {
+    if client.getCreateConfig == null { return false }
+    config := client.getCreateConfig
+    reply := config(typeId, parentId)
+    if !replyOk(reply) { return false }
+    for field in replyJson(reply).rows("fields") { if includes(["tags", "labels"], toLower(field.text("key"))) { return true } }
+    return false
+}
+
+// The refusal to answer with, or null to go ahead. Someone who may override
+// the policy says so with a header; that and a refusal are both audited.
+export func tagRefusal(ctx: RouteContext, orgId: string, client: PluginClient, pluginId: string, typeId: string, accountId: string, parentId: Json, fields: Json) HttpReply | null {
+    policy := policyOf(ctx, orgId)
+    required := policy.rows("requiredTags")
+    if !policy.flag("enforceOnCreate") || required.length == 0 { return null }
+    if !carriesTags(fields) && !formTakesTags(client, typeId, parentId) { return null }
+    violations := tagViolations(tagsOf(fields), required)
+    if violations.length == 0 { return null }
+    var brief: Json[] = []
+    for v in violations { brief.push(Json { key: v.get("key"), reason: v.get("reason") }) }
+    about := Json { pluginId, resourceTypeId: typeId, accountId, violations: brief }
+    asked := toLower(ctx.req.header("x-tag-policy-override")) == "true"
+    if asked && hasPermission(ctx.principal, "tag-policy:override") {
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "tag_policy.override", "resource", typeId, about)
+        return null
+    }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "tag_policy.block", "resource", typeId, about.set("overrideRequested", jsonValue(asked)))
+    return httpJson(422, Json {
+        error: "Organization tag policy not met: " + described(violations) + ". Add the required tags, or retry with the \"x-tag-policy-override: true\" header if you hold tag-policy:override.",
+        code: "tag_policy_unmet",
+        violations,
+        requiredTags: required
+    }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Fields that follow another resource
+// ---------------------------------------------------------------------------
+
+const REFERENCE = "\u0000outref:"
+
+// A picker's value that names another resource's output, or an empty object
+// for a plain one.
+export func pickedReference(value: Json) Json {
+    if value.kind() != "string" || !startsWith(value.asText(), REFERENCE) { return Json {} }
+    found := readJson(substring(value.asText(), len(REFERENCE), len(value.asText())))
+    if found.kind() != "object" { return Json {} }
+    for key in ["pluginId", "resourceTypeId", "resourceId", "accountId", "outputKey", "value"] { if found.get(key).kind() != "string" { return Json {} } }
+    return found
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_policy_names_each_tag_that_is_wrong() {
+        policy := cleanTagPolicy(jsonValue([Json { key: " Env ", allowedValues: ["prod", " "] }, Json { key: "env" }, Json { key: "team", allowedValues: [] }, Json { key: "" }]), true)
+        assertEq(policy.rows("requiredTags").length, 2)
+        wrong := tagViolations(tagsOf(Json { tags: "ENV=dev" }), policy.rows("requiredTags"))
+        assertEq(described(wrong), "tag \"Env\" has value \"dev\" (allowed: prod); missing required tag \"team\"")
+        assertEq(tagViolations(tagsOf(Json { labels: Json { env: "prod", Team: "web" } }), policy.rows("requiredTags")).length, 0)
+    }
+
+    [test]
+    func only_a_whole_reference_is_one() {
+        ref := Json { pluginId: "p", resourceTypeId: "t", resourceId: "a:t:1", accountId: "a", outputKey: "ip", value: "203.0.113.4" }
+        assertEq(pickedReference(jsonValue("\u0000outref:" + ref.encode())).text("value"), "203.0.113.4")
+        assert(!pickedReference(jsonValue("\u0000outref:" + ref.dropKey("value").encode())).get("pluginId").present(), "no value")
+        assert(!pickedReference(jsonValue("\u0000outref:{not json")).get("pluginId").present(), "garbled")
+        assert(!pickedReference(jsonValue("203.0.113.4")).get("pluginId").present(), "plain")
+    }
+}

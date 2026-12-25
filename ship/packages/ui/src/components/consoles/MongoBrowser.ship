@@ -1,0 +1,338 @@
+import { includes, map } from "std/collections"
+import { jsonValue } from "std/json"
+import { countLabel } from "../records"
+import { fixed } from "std/math"
+import { trim } from "std/str"
+import { focusControl } from "std/app"
+import { Target, askKv, documentsLabel, idLabel, pageSize, pagesIn, parsedObject, previews, sameId } from "./model"
+
+const FIELD = "bg-surface-raised border border-border-strong rounded px-2 py-1 text-xs text-on-surface-secondary font-mono"
+
+export func CollectionEntry(name: string, verb: string, active: bool, asking: bool, choose: () => void, ask: () => void, drop: () => void, cancel: () => void) {
+    if asking {
+        return (
+            <div class="flex items-center gap-1 px-2 py-1.5 shrink-0">
+                <span class="text-xs text-danger truncate flex-1">{verb + " " + name + "?"}</span>
+                <button class="px-1.5 py-0.5 rounded bg-danger text-xs text-white shrink-0" ariaLabel={verb + " " + name} onClick={drop}>{verb}</button>
+                <button class="px-1.5 py-0.5 rounded text-xs text-on-surface-faint hover:text-on-surface-secondary shrink-0" onClick={cancel}>Cancel</button>
+            </div>
+        )
+    }
+    return (
+        <div class={active ? "flex items-center shrink-0 bg-accent-muted" : "flex items-center shrink-0 hover:bg-surface-overlay"}>
+            <button ariaLabel={name} class={"flex-1 min-w-0 text-left px-3 py-1.5 text-xs truncate " + (active ? "text-accent-on-muted font-medium" : "text-on-surface-tertiary hover:text-on-surface-secondary")} onClick={choose}>{name}</button>
+            <button title={verb + " collection"} ariaLabel={verb + " collection " + name} class="px-2 text-on-surface-faint hover:text-danger shrink-0" onClick={ask}><icon name="x" class="size-3" /></button>
+        </div>
+    )
+}
+
+// `key` holds what names the document, which is shown beside it and never edited.
+export func DocumentEntry(doc: Json, key: string, label: string, at: number, opened: bool, toggle: () => void, remove: () => void, save: async (text: string) => string) {
+    var editing = false
+    var draft = ""
+    var saving = false
+    var problem = ""
+    return (
+        <div class="flex flex-col shrink-0 border-b border-border/50">
+            <div class="flex items-center gap-3 px-3 py-2 hover:bg-surface-overlay/30">
+                <button ariaExpanded={opened} ariaLabel={"Document " + (label != "" ? label : "" + at)} class="flex items-center gap-3 flex-1 min-w-0 text-left" onClick={toggle}>
+                    <icon name={opened ? "chevron-down" : "chevron-right"} class="size-3 text-on-surface-faint shrink-0" />
+                    <span class="text-xs text-on-surface-muted w-8 shrink-0 text-right font-mono">{"" + at}</span>
+                    {label != "" ? <span class="text-xs text-accent font-mono shrink-0 truncate max-w-[160px]" title={label}>{label}</span> : null}
+                    <div class="flex-1 min-w-0 flex items-center gap-3 overflow-hidden">
+                        {previews(doc, key).map((field) => (
+                            <div class="flex gap-1 text-xs min-w-0">
+                                <span class="text-on-surface-faint shrink-0">{field.text("key") + ":"}</span>
+                                <span class="text-on-surface-tertiary truncate">{field.text("text")}</span>
+                            </div>
+                        ))}
+                    </div>
+                </button>
+                <button title="Edit document" ariaLabel={"Edit document " + label} class="text-xs text-on-surface-faint hover:text-info px-1 shrink-0"
+                    onClick={() => { draft = doc.dropKey(key).pretty(); problem = ""; editing = true; if !opened { toggle() } }}>Edit</button>
+                <button title="Delete document" ariaLabel={"Delete document " + label} class="text-xs text-on-surface-faint hover:text-danger px-1 shrink-0" onClick={remove}>Delete</button>
+            </div>
+            {opened && editing ? (
+                <div class="px-12 pb-3 flex flex-col gap-2">
+                    <textarea ariaLabel="Document JSON" rows={10} spellCheck="false" value={draft} disabled={saving} class={FIELD + " w-full h-48 resize-y"} onInput={(v: string) => { draft = v }} />
+                    {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                    <div class="flex gap-2 justify-end">
+                        <button class="px-2.5 py-1 rounded text-xs text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { editing = false }}>Cancel</button>
+                        <button disabled={saving} class="px-3 py-1 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                            onClick={() => {
+                                parsed := parsedObject(draft)
+                                if !parsed.present() { problem = "Invalid JSON"; return }
+                                saving = true
+                                problem = ""
+                                spawn (() => {
+                                    said := save(parsed.encode())
+                                    saving = false
+                                    problem = said
+                                    if said == "" { editing = false }
+                                })()
+                            }}>{saving ? "Saving…" : "Save"}</button>
+                    </div>
+                </div>
+            ) : opened ? (
+                <div class="px-12 pb-3 flex flex-col">
+                    <pre class="text-xs font-mono text-on-surface-secondary bg-surface-raised rounded-lg p-3 whitespace-pre-wrap">{(key == "_id" ? doc : doc.dropKey(key)).pretty()}</pre>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+// The collections of a MongoDB database and the documents in them.
+export func MongoBrowser(target: Target, scope: string, database: string) {
+    var current = ""
+    var turn = 0
+    var collections: string[] = []
+    var listing = false
+    var active = ""
+    var stats = Json {}
+    var naming = false
+    var newName = ""
+    var dropping = ""
+    var filterText = ""
+    var filter = "{}"
+    var page = 0
+    var total = 0
+    var docs: Json[] = []
+    var loading = false
+    var opened: string[] = []
+    var inserting = false
+    var draft = ""
+    var insertProblem = ""
+    var problem = ""
+    var stale = false
+
+    send := (command: string, args: Json[]) => {
+        var all = [jsonValue(database)]
+        for a in args { all.push(a) }
+        return askKv(target, command, all)
+    }
+    // A reply that arrives after another collection was chosen is dropped.
+    load := (name: string, at: number, wanted: string) => {
+        turn = turn + 1
+        ticket := turn
+        loading = true
+        problem = ""
+        opened = []
+        spawn (() => {
+            found := send("find", [jsonValue(name), jsonValue(wanted), jsonValue("" + at * pageSize()), jsonValue("" + pageSize())])
+            counted := found.problem == "" ? send("countDocuments", [jsonValue(name), jsonValue(wanted)]) : found
+            if ticket != turn { return }
+            loading = false
+            problem = counted.problem
+            docs = found.value.list()
+            total = counted.problem == "" ? counted.value.asNum() : 0
+            // The last document of the last page is gone.
+            if problem == "" && docs.length == 0 && at > 0 && total > 0 {
+                page = pagesIn(total) - 1
+                stale = true
+            }
+        })()
+        spawn (() => {
+            about := send("collectionStats", [jsonValue(name)])
+            if ticket == turn { stats = about.problem == "" ? about.value : Json {} }
+        })()
+    }
+    if stale {
+        stale = false
+        load(active, page, filter)
+    }
+    choose := (name: string) => {
+        active = name
+        page = 0
+        filter = "{}"
+        filterText = ""
+        docs = []
+        total = 0
+        stats = Json {}
+        inserting = false
+        load(name, 0, "{}")
+    }
+    list := (prefer: string) => {
+        listing = true
+        ticket := current
+        spawn (() => {
+            reply := send("listCollections", [])
+            if ticket != current { return }
+            listing = false
+            if reply.problem != "" { problem = reply.problem; return }
+            collections = map(reply.value.list(), (item: Json) => item.asText())
+            if prefer != "" && includes(collections, prefer) { choose(prefer) }
+            else if !includes(collections, active) {
+                active = ""
+                docs = []
+                total = 0
+                stats = Json {}
+                turn = turn + 1
+                if collections.length > 0 { choose(collections[0]) }
+            }
+        })()
+    }
+    if current != scope {
+        current = scope
+        turn = turn + 1
+        collections = []
+        active = ""
+        docs = []
+        total = 0
+        stats = Json {}
+        problem = ""
+        loading = false
+        naming = false
+        dropping = ""
+        inserting = false
+        filterText = ""
+        filter = "{}"
+        list("")
+    }
+    create := () => {
+        name := trim(newName)
+        if name == "" { return }
+        problem = ""
+        ticket := current
+        spawn (() => {
+            reply := send("createCollection", [jsonValue(name)])
+            if ticket != current { return }
+            problem = reply.problem
+            if reply.problem == "" { naming = false; newName = ""; list(name) }
+        })()
+    }
+    drop := (name: string) => {
+        dropping = ""
+        problem = ""
+        ticket := current
+        spawn (() => {
+            reply := send("dropCollection", [jsonValue(name)])
+            if ticket != current { return }
+            if reply.problem != "" { problem = reply.problem; return }
+            list("")
+        })()
+    }
+    apply := () => {
+        if active == "" { return }
+        typed := trim(filterText)
+        parsed := parsedObject(typed == "" ? "{}" : typed)
+        if !parsed.present() { problem = "Invalid JSON filter"; return }
+        filter = parsed.encode()
+        page = 0
+        load(active, 0, filter)
+    }
+    insert := () => {
+        parsed := parsedObject(draft)
+        if !parsed.present() { insertProblem = "Invalid JSON"; return }
+        insertProblem = ""
+        name := active
+        ticket := current
+        spawn (() => {
+            reply := send("insertOne", [jsonValue(name), jsonValue(parsed.encode())])
+            if ticket != current || active != name { return }
+            insertProblem = reply.problem
+            if reply.problem == "" { inserting = false; load(name, page, filter) }
+        })()
+    }
+    remove := (doc: Json) => {
+        name := active
+        ticket := current
+        spawn (() => {
+            reply := send("deleteOne", [jsonValue(name), jsonValue(sameId(doc))])
+            if ticket != current || active != name { return }
+            if reply.problem != "" { problem = reply.problem; return }
+            load(name, page, filter)
+        })()
+    }
+    pages := pagesIn(total)
+    small := "px-2 py-0.5 rounded text-xs text-on-surface-tertiary hover:text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-30"
+
+    return (
+        <div class="flex flex-1 min-h-64 min-w-0 overflow-hidden border-t border-border">
+            <div class="w-64 border-r border-border flex flex-col min-h-0 overflow-hidden shrink-0 bg-surface">
+                <div class="px-3 py-2 border-b border-border/60 flex items-center justify-between shrink-0">
+                    <span class="text-xs font-semibold text-on-surface-tertiary tracking-wide">COLLECTIONS</span>
+                    <button title="Create collection" ariaLabel="Create collection" class="text-on-surface-faint hover:text-on-surface-secondary text-sm" onClick={() => { naming = !naming; if naming { focusControl("mongo-new-collection") } }}>+</button>
+                </div>
+                {naming ? (
+                    <div class="p-2 border-b border-border/60 flex gap-1 shrink-0">
+                        <input id="mongo-new-collection" listNavigation ariaLabel="Collection name" placeholder="collection name" value={newName} class={FIELD + " flex-1 min-w-0"}
+                            onInput={(v: string) => { newName = v }} onSubmit={create} onKeyDown={(key: string) => { if key == "escape" { naming = false } }} />
+                        <button class="px-2 py-1 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover shrink-0" onClick={create}>Create</button>
+                    </div>
+                ) : null}
+                <div class="flex-1 min-h-0 overflow-y-auto py-1 flex flex-col">
+                    {collections.length == 0 ? <p class="px-3 py-2 text-xs text-on-surface-faint">{listing ? "Loading…" : "No collections"}</p> : null}
+                    {collections.map((name) => (
+                        <CollectionEntry name={name} verb="Drop" active={name == active} asking={name == dropping} choose={() => { choose(name) }} ask={() => { dropping = name }} drop={() => { drop(name) }} cancel={() => { dropping = "" }} />
+                    ))}
+                </div>
+                {active != "" && stats.keys().length > 0 ? (
+                    <div class="px-3 py-2 border-t border-border/60 flex flex-col gap-0.5 text-xs text-on-surface-faint shrink-0">
+                        <span>{countLabel(stats.num("count")) + " docs"}</span>
+                        <span>{"" + stats.num("nindexes") + " indexes"}</span>
+                        {stats.num("size") > 0 ? <span>{fixed(stats.num("size") / 1024, 1) + " KB"}</span> : null}
+                    </div>
+                ) : null}
+            </div>
+            <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+                <div class="flex items-center gap-2 px-3 py-2 border-b border-border/60 bg-surface shrink-0">
+                    <span class="text-xs text-on-surface-muted shrink-0">Filter:</span>
+                    <input id="mongo-filter" ariaLabel="Filter query" placeholder={"{ \"field\": \"value\" }"} spellCheck="false" value={filterText} class={FIELD + " flex-1 min-w-0"} onInput={(v: string) => { filterText = v }} onSubmit={apply} />
+                    <button class="px-2.5 py-1 rounded bg-surface-overlay border border-border-strong text-xs text-on-surface-secondary hover:bg-surface-sunken" onClick={apply}>Apply</button>
+                    <button class="px-2 py-1 rounded text-xs text-on-surface-muted hover:text-on-surface-secondary" onClick={() => { if active == "" { problem = ""; list("") } else { load(active, page, filter) } }}>Refresh</button>
+                    {active != "" ? <button class="px-2.5 py-1 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover whitespace-nowrap" onClick={() => { inserting = !inserting; draft = "{\n  \n}"; insertProblem = "" }}>+ Insert</button> : null}
+                </div>
+                {inserting && active != "" ? (
+                    <div class="p-3 border-b border-border/60 bg-surface flex flex-col gap-2 shrink-0">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs text-on-surface-tertiary font-medium">{"Insert Document into " + active}</span>
+                            <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { inserting = false }}>Cancel</button>
+                        </div>
+                        <textarea id="mongo-insert" ariaLabel="Document JSON to insert" rows={6} spellCheck="false" placeholder={"{ \"key\": \"value\" }"} value={draft} class={FIELD + " w-full h-28 resize-y"} onInput={(v: string) => { draft = v }} />
+                        {insertProblem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{insertProblem}</span> : null}
+                        <div class="flex justify-end"><button class="px-3 py-1.5 rounded bg-accent text-xs text-on-accent hover:bg-accent-hover" onClick={insert}>Insert Document</button></div>
+                    </div>
+                ) : null}
+                {problem != "" ? <p role="alert" class="px-3 py-2 bg-danger/10 border-b border-danger/20 text-xs text-danger whitespace-normal shrink-0">{problem}</p> : null}
+                <div id="mongo-documents" class="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                    {active == "" || loading || docs.length == 0 ? (
+                        <div class="flex flex-1 items-center justify-center text-on-surface-faint text-sm">{active == "" ? (listing ? "Loading…" : "Select a collection") : loading ? "Loading…" : problem != "" ? "" : "No documents found"}</div>
+                    ) : indexedDocs(docs).map((entry) => (
+                        <DocumentEntry doc={entry.get("doc")} key="_id" label={idLabel(entry.get("doc").get("_id"))} at={page * pageSize() + entry.num("at")} opened={includes(opened, entry.text("at"))}
+                            toggle={() => {
+                                var next: string[] = []
+                                for item in opened { if item != entry.text("at") { next.push(item) } }
+                                if next.length == opened.length { next.push(entry.text("at")) }
+                                opened = next
+                            }}
+                            remove={() => { remove(entry.get("doc")) }}
+                            save={(text: string) => {
+                                name := active
+                                reply := send("replaceOne", [jsonValue(name), jsonValue(sameId(entry.get("doc"))), jsonValue(text)])
+                                if reply.problem != "" { return reply.problem }
+                                if active == name { load(name, page, filter) }
+                                return ""
+                            }} />
+                    ))}
+                </div>
+                {active != "" && total > 0 ? (
+                    <div class="flex items-center justify-between px-3 py-2 border-t border-border/60 bg-surface shrink-0">
+                        <span class="text-xs text-on-surface-muted">{documentsLabel(total, filter)}</span>
+                        <div class="flex items-center gap-1.5">
+                            <button disabled={page == 0} class={small} onClick={() => { page = page - 1; load(active, page, filter) }}>Prev</button>
+                            <span class="text-xs text-on-surface-muted">{"" + (page + 1) + " / " + pages}</span>
+                            <button disabled={page + 1 >= pages} class={small} onClick={() => { page = page + 1; load(active, page, filter) }}>Next</button>
+                        </div>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func indexedDocs(docs: Json[]) Json[] {
+    var out: Json[] = []
+    for i, doc := range docs { out.push(Json { at: i, doc }) }
+    return out
+}

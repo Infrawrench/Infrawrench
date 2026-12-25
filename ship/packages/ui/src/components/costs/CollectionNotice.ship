@@ -1,0 +1,76 @@
+import { readJson } from "std/json"
+import { openExternalUrl } from "std/app"
+import { orgRequest } from "../organization"
+import { collectionMessages, accountNames } from "./collection"
+
+func CollectionInfo(accounts: Json[], estimated: bool) {
+    label := accountNames(accounts)
+    subject := accounts.length == 1 ? "This provider publishes" : "These providers publish"
+    return (
+        <div role="status" class="flex flex-col shrink-0 mb-4 rounded-xl border border-border bg-surface-overlay px-4 py-3 text-sm">
+            <p class="font-medium text-on-surface">{estimated ? "Spend for " + label + " is estimated" : "No spend data yet for " + label}</p>
+            {accounts.length > 1 ? (
+                <ul class="flex flex-col gap-1.5 mt-1">
+                    {accounts.map((account) => (
+                        <li class="text-on-surface-secondary">{account.text("displayName")}</li>
+                    ))}
+                </ul>
+            ) : null}
+            <p class="mt-1.5 text-xs text-on-surface-faint whitespace-normal">{estimated
+                ? subject + " no billing API, so amounts are list prices for your current resources, not your bill. Expect it to run low: deleted resources, discounts, credits, tax and refunds are missing."
+                : "Collection worked, but the provider hasn't reported any spend. New billing exports can take a day or two."}</p>
+        </div>
+    )
+}
+
+export func CollectionNotice(org: string, token: string, scope: string) {
+    var requested = ""
+    var generation = 0
+    var notices: Json = Json {}
+    key := org == "" || token == "" ? "" : org + "/" + scope
+    if key != requested {
+        requested = key
+        generation = generation + 1
+        notices = Json {}
+        if key != "" {
+            ticket := generation
+            spawn (() => {
+                response := readJson(orgRequest(org,token,"GET","/costs/status",""))
+                if ticket == generation {
+                    notices = collectionMessages(response.rows("accounts"))
+                }
+            })()
+        }
+    }
+    failures := notices.rows("failing")
+    empty := notices.rows("empty")
+    estimated := notices.rows("estimated")
+    if failures.length + empty.length + estimated.length == 0 { return <div class="hidden" /> }
+    return (
+        <div class="flex flex-col shrink-0">
+            {failures.length > 0 ? (
+                <div role="status" class="flex flex-col mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+                    <p class="font-medium text-warning">{"Cost collection is failing for " + (failures.length == 1 ? failures[0].text("name") : "" + failures.length + " accounts")}</p>
+                    <ul class="flex flex-col gap-1.5 mt-1">
+                        {failures.map((row) => (
+                            <li class="flex flex-wrap items-center gap-1 text-on-surface-secondary">
+                                {failures.length > 1 ? <span class="text-on-surface-muted">{row.text("name") + ":"}</span> : null}
+                                <span class="whitespace-normal">{row.text("message")}</span>
+                                {row.text("url") != "" ? (
+                                    <button class="inline-flex items-center gap-1 text-info hover:text-info-strong whitespace-nowrap"
+                                        onClick={() => { openExternalUrl(row.text("url")) }}>
+                                        <span>{row.text("label")}</span>
+                                        <icon name="external-link" class="size-3" />
+                                    </button>
+                                ) : null}
+                            </li>
+                        ))}
+                    </ul>
+                    <p class="mt-1.5 text-xs text-on-surface-faint">Collection retries on its own; fix the cause and the next run fills the gap.</p>
+                </div>
+            ) : null}
+            {empty.length > 0 ? <CollectionInfo accounts={empty} estimated={false} /> : null}
+            {estimated.length > 0 ? <CollectionInfo accounts={estimated} estimated={true} /> : null}
+        </div>
+    )
+}

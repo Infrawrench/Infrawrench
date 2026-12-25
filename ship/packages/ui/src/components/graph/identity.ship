@@ -1,0 +1,91 @@
+import { Dict, dict, includes } from "std/collections"
+import { trim, toLower, split } from "std/str"
+import { jsonValue } from "std/json"
+import { tokens } from "./tokens"
+
+export func identityFields() string[] {
+    return ["id","uuid","arn","urn","name","slug","identifier","externalid","selflink","endpoint","host","hostname","fqdn","domain","address","ip","ipv4","ipv6","publicip","publicipv4","privateip"]
+}
+
+func identityKeys(rules: Json) Dict<bool> {
+    keys := dict<bool>()
+    for field in identityFields() { keys.put(field,true) }
+    for spec in rules.keys() {
+        for rule in rules.rows(spec) {
+            key := toLower(rule.text("targetKey"))
+            if key == "" || key == "externalid" { continue }
+            plugin := rule.get("targetPluginId").present() ? rule.text("targetPluginId") : split(spec,":")[0]
+            if plugin != "" { keys.put(jsonValue([plugin,rule.text("targetTypeId"),key]).encode(),true) }
+        }
+    }
+    return keys
+}
+
+func claimsFor(resource: Json, keys: Dict<bool>) Dict<string[]> {
+    claims := dict<string[]>()
+    external := toLower(trim(resource.text("externalId")))
+    if external != "" { claims.append(external,"externalId") }
+    plugin := resource.text("pluginId")
+    kind := resource.text("resourceTypeId")
+    for bag in [resource.get("fields"),resource.get("outputs")] {
+        for key in bag.keys() {
+            lower := toLower(key)
+            if !keys.has(lower) && !keys.has(jsonValue([plugin,"",lower]).encode()) && !keys.has(jsonValue([plugin,kind,lower]).encode()) {
+                continue
+            }
+            for token in tokens(bag.get(key),1) {
+                if !includes(claims.getOr(token,[]),key) { claims.append(token,key) }
+            }
+        }
+    }
+    return claims
+}
+
+// Store only identifiers and key names in the lookup. Bound the cost of
+// ambiguous names without allowing one busy type to crowd out all others.
+export func identityIndex(resources: Json[], rules: Json) Dict<Json[]> {
+    keys := identityKeys(rules)
+    index := dict<Json[]>()
+    for resource in resources {
+        claims := claimsFor(resource,keys)
+        kind := resource.text("resourceTypeId")
+        for token in claims.keys() {
+            entries := index.getOr(token,[])
+            if entries.length >= 64 { continue }
+            var same = 0
+            for entry in entries {
+                if entry.text("resourceTypeId") == kind { same = same + 1 }
+            }
+            if same >= 4 { continue }
+            index.append(token,Json {
+                id: resource.text("id"), pluginId: resource.text("pluginId"), accountId: resource.text("accountId"),
+                resourceTypeId: kind, identityKeys: claims.getOr(token,[])
+            })
+        }
+    }
+    return index
+}
+
+func hasKey(entry: Json, lower: string) bool {
+    for field in entry.rows("identityKeys") {
+        if toLower(field.asText()) == lower { return true }
+    }
+    return false
+}
+
+export func declaredTarget(entries: Json[], rule: Json, consumer: Json, output: string) string {
+    plugin := rule.get("targetPluginId").present() ? rule.text("targetPluginId") : consumer.text("pluginId")
+    kind := rule.text("targetTypeId")
+    lower := toLower(output)
+    var found: string[] = []
+    var sameAccount: string[] = []
+    for entry in entries {
+        if entry.text("id") == consumer.text("id") || !hasKey(entry,lower) { continue }
+        if kind != "" && entry.text("resourceTypeId") != kind { continue }
+        if plugin != "" && entry.text("pluginId") != "" && entry.text("pluginId") != plugin { continue }
+        found.push(entry.text("id"))
+        if entry.text("accountId") == consumer.text("accountId") { sameAccount.push(entry.text("id")) }
+    }
+    if found.length == 1 { return found[0] }
+    return sameAccount.length == 1 ? sameAccount[0] : ""
+}

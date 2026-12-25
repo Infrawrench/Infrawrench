@@ -1,0 +1,64 @@
+{
+  "id": "lambda-cloud",
+  "egressHosts": ["cloud.lambda.com"],
+  "displayName": "Lambda Cloud",
+  "description": "GPU cloud. On-demand instances with live capacity and price pickers, launch, restart and terminate, persistent filesystems, firewall rulesets and SSH keys.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/><g transform=\"translate(2,2) scale(2)\" fill=\"#FFFFFF\"><path d=\"M15.3456 12.2712L21.6096 23.2476L14.64 35.9592L19.1256 35.9556L23.7696 27.2832L28.716 35.9592H33.288L19.9176 12.2676L15.3456 12.2712Z\"/><path d=\"M6 6V42H42V6H6ZM38.8212 38.8307H9.1788V9.16929H38.8212V38.8307Z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Lambda Cloud API key, from the Lambda Cloud dashboard's API keys page (cloud.lambda.com/api-keys), Generate API key. Keys are team-wide and carry full access; Lambda shows the key only once.",
+      "sensitive": true,
+      "placeholder": "secret_…",
+      "helpLink": {
+        "label": "Lambda Cloud API keys",
+        "url": "https://cloud.lambda.com/api-keys"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "statusFeed": {
+    "url": "https://status.lambda.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.lambda.com"
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "On-demand GPU instance",
+        "defaults": {
+          "machine": "gpu_1x_a10",
+          "image": "Lambda Stack"
+        },
+        "typicalStartSeconds": 300,
+        "minimumBillingSeconds": 60,
+        "gpus": true,
+        "machineSuggestions": [
+          "gpu_1x_a10",
+          "gpu_1x_a6000",
+          "gpu_1x_a100_sxm4",
+          "gpu_1x_h100_pcie",
+          "gpu_1x_h100_sxm5",
+          "gpu_1x_gh200",
+          "gpu_8x_a100_80gb_sxm4",
+          "gpu_8x_h100_sxm5"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Give the API key's identity the Workspace Member role",
+      "url": "https://docs.lambda.com/public-cloud/predefined-roles/"
+    }
+  }
+}

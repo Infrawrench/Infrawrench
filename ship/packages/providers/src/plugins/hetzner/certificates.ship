@@ -1,0 +1,136 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, split, join } from "std/str"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { hetznerGetAll, hetznerPost, trailingId } from "./api"
+
+export func mapCertificate(c: Json, accountId: string) Json {
+    created := c.text("created") != "" ? c.text("created") : isoFromMillis(now())
+    id := c.text("id")
+    var domains: string[] = []
+    for d in c.rows("domain_names") { domains.push(d.asText()) }
+    var lbIds: string[] = []
+    for u in c.rows("used_by") {
+        if u.text("type") == "load_balancer" {
+            lbIds.push(u.text("id"))
+        }
+    }
+    statusObj := c.get("status")
+    errObj := statusObj.kind() == "object" ? statusObj.get("error") : jsonValue(null)
+    cType := c.text("type") != "" ? c.text("type") : "uploaded"
+    return Json {
+        id: accountId + ":certificate:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "certificate",
+        accountId,
+        displayName: c.text("name"),
+        fields: Json {
+            name: c.text("name"),
+            "type": cType,
+            domainNames: join(domains, ", "),
+            issuanceStatus: statusObj.kind() == "object" ? statusObj.text("issuance") : "",
+            renewalStatus: statusObj.kind() == "object" ? statusObj.text("renewal") : "",
+            statusError: errObj.kind() == "object" ? errObj.text("message") : "",
+            notValidBefore: c.text("not_valid_before"),
+            notValidAfter: c.text("not_valid_after"),
+            fingerprint: c.text("fingerprint"),
+            usedByLoadBalancerIds: join(lbIds, ", ")
+        },
+        resolvedOutputs: Json { certificateId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+export func listCertificates(cloudCfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := hetznerGetAll(cloudCfg, http, "/certificates", "certificates", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for c in res.rows("items") { out.push(mapCertificate(c, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func certificateCreateConfig() Json {
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json {
+                key: "type",
+                label: "Type",
+                kind: "select",
+                required: true,
+                defaultValue: "managed",
+                options: [
+                    Json { id: "managed", label: "Managed (Let's Encrypt, auto-renewed)" },
+                    Json { id: "uploaded", label: "Upload my own" }
+                ]
+            },
+            Json {
+                key: "domainNames",
+                label: "Domains",
+                kind: "string-list",
+                required: false,
+                description: "Domains to issue for, e.g. example.com and *.example.com. They must be hosted on Hetzner DNS",
+                showWhen: Json { fieldKey: "type", fieldValue: "managed" }
+            },
+            Json {
+                key: "certificate",
+                label: "Certificate (PEM)",
+                kind: "code",
+                codeLanguage: "text",
+                required: false,
+                description: "The certificate chain in PEM format, leaf first (at most 5 certificates)",
+                showWhen: Json { fieldKey: "type", fieldValue: "uploaded" }
+            },
+            Json {
+                key: "privateKey",
+                label: "Private Key (PEM)",
+                kind: "code",
+                codeLanguage: "text",
+                required: false,
+                description: "RSA 2048/3072/4096 or ECDSA P-256/P-384",
+                showWhen: Json { fieldKey: "type", fieldValue: "uploaded" }
+            }
+        ]
+    }
+}
+
+export func createCertificate(cloudCfg: Json, http: HttpHostServices, accountId: string, fields: Json) Json {
+    if fields.text("type") == "uploaded" {
+        if fields.text("certificate") == "" || fields.text("privateKey") == "" {
+            return Json { ok: false, error: "Hetzner plugin: an uploaded certificate needs a certificate and a key" }
+        }
+        res := hetznerPost(cloudCfg, http, "/certificates", Json {}, Json {
+            name: fields.text("name"),
+            "type": "uploaded",
+            certificate: fields.text("certificate"),
+            private_key: fields.text("privateKey")
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapCertificate(res.get("body").get("certificate"), accountId) }
+    }
+    var domains: string[] = []
+    for part in split(fields.text("domainNames"), ",") {
+        d := trim(part)
+        if d != "" { domains.push(d) }
+    }
+    if domains.length == 0 {
+        return Json { ok: false, error: "Hetzner plugin: a managed certificate needs at least one domain" }
+    }
+    res := hetznerPost(cloudCfg, http, "/certificates", Json {}, Json {
+        name: fields.text("name"),
+        "type": "managed",
+        domain_names: domains
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, resource: mapCertificate(res.get("body").get("certificate"), accountId) }
+}
+
+export func retryCertificate(cloudCfg: Json, http: HttpHostServices, resourceId: string) Json {
+    id := trailingId(resourceId)
+    if id == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    return hetznerPost(cloudCfg, http, "/certificates/" + pathEncode(id) + "/actions/retry", Json {}, jsonValue(null))
+}

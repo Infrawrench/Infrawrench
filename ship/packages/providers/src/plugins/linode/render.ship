@@ -1,0 +1,1075 @@
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { toLower, join, substring, len } from "std/str"
+import { fixed, finite } from "std/math"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { parseNum } from "./api"
+import { regionLabel } from "./regions"
+
+export func parseStash(resource: Json, key: string) Json {
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return jsonValue(null) }
+    raw := outputs.text("__" + key + "__")
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+export func statusFor(resource: Json) string {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    s := toLower(fields.text("status"))
+
+    if rtId == "linode" {
+        if s == "running" { return "healthy" }
+        if includes(["offline", "stopped", "billing_suspension"], s) { return "error" }
+        if includes(["booting", "provisioning", "rebooting", "rebuilding", "cloning", "restoring", "migrating"], s) {
+            return "provisioning"
+        }
+        return s != "" ? "degraded" : "unknown"
+    }
+    if rtId == "database" {
+        if s == "active" { return "healthy" }
+        if includes(["provisioning", "resuming", "updating", "resizing"], s) { return "provisioning" }
+        if s == "failed" { return "error" }
+        return s != "" ? "degraded" : "unknown"
+    }
+    if rtId == "volume" {
+        if s == "active" { return fields.text("linodeId") != "" ? "healthy" : "info" }
+        return s != "" ? "provisioning" : "unknown"
+    }
+    if rtId == "nodebalancer" {
+        down := fields.num("nodesDown")
+        up := fields.num("nodesUp")
+        if down > 0 && up == 0 { return "error" }
+        if down > 0 { return "degraded" }
+        return up > 0 ? "healthy" : "info"
+    }
+    if rtId == "firewall" {
+        if s == "enabled" { return "healthy" }
+        if s == "disabled" { return "degraded" }
+        return "info"
+    }
+    if rtId == "domain" {
+        if s == "active" { return "healthy" }
+        return s != "" ? "degraded" : "info"
+    }
+    if rtId == "image" {
+        if s == "available" { return "healthy" }
+        return s != "" ? "provisioning" : "info"
+    }
+    if rtId == "lke-node-pool" {
+        ready := fields.num("nodesReady")
+        count := fields.num("count")
+        return ready >= count ? "healthy" : "provisioning"
+    }
+    return "info"
+}
+
+func money(val: Json) string {
+    var n = 0
+    if val.kind() == "number" && finite(val.asNum()) {
+        n = val.asNum()
+    } else if val.kind() == "string" {
+        p := parseNum(val.asText())
+        if p.kind() == "number" { n = p.asNum() }
+    }
+    return "$" + fixed(n, 2)
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func makeTable(columns: Json[], rows: Json[]) Json {
+    var rowNodes: Json[] = []
+    for cells in rows {
+        rowNodes.push(Json { cells })
+    }
+    return Json { kind: "table", columns, rows: rowNodes }
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func makePrompt(label: string, command: string, fields: Json[], title: string, description: string, submitLabel: string, danger: bool, blocked: bool) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title: title != "" ? title : label,
+        fields
+    }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    if submitLabel != "" { act = act.set("submitLabel", jsonValue(submitLabel)) }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    if blocked {
+        act = act.set("blocked", jsonValue(true)).set("descriptionVariant", jsonValue("error"))
+    }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func detailItems(resource: Json, types: Json[]) Json[] {
+    rtId := resource.text("resourceTypeId")
+    rawFields := resource.get("fields")
+    var fields = rawFields
+    if rtId == "stackscript" && fields.kind() == "object" {
+        fields = fields.dropKey("script")
+    }
+    var out: Json[] = []
+    for item in labeledFieldItems(fields, types, rtId) {
+        if item.text("key") == "Region" {
+            v := item.text("value")
+            out.push(item.set("value", jsonValue(regionLabel(v) + " (" + v + ")")))
+        } else {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+func linodeParts(r: Json) Json {
+    fields := r.get("fields")
+    s := fields.text("status")
+    var actions: Json[] = []
+    isLke := fields.text("lkeClusterId") != ""
+
+    if s == "offline" || s == "stopped" {
+        actions.push(makeAction("Boot", "boot", "", "Boot requested.", false, false))
+    }
+    if s == "running" {
+        actions.push(makeAction(
+            "Shut down",
+            "shutdown",
+            "Shut this Linode down? Linode keeps billing a powered-off Linode; only deleting it stops the charges.",
+            "Shutdown requested.",
+            false,
+            false
+        ))
+        actions.push(makeAction("Reboot", "reboot", "Reboot this Linode?", "Reboot requested.", false, false))
+    }
+
+    plans := parseStash(r, "plans").list()
+    images := parseStash(r, "images").list()
+    if !isLke && plans.length > 0 {
+        curPlan := fields.text("type") != "" ? fields.text("type") : "unknown"
+        actions.push(makePrompt(
+            "Resize…",
+            "resize",
+            [
+                Json {
+                    key: "type",
+                    label: "New Plan",
+                    kind: "size-picker",
+                    required: true,
+                    sizes: plans,
+                    defaultValue: fields.text("type")
+                },
+                Json {
+                    key: "migrationType",
+                    label: "Migration",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "cold",
+                    options: [
+                        Json { id: "cold", label: "Cold: power off, migrate, boot (any size change)" },
+                        Json { id: "warm", label: "Warm: stays running until a final reboot" }
+                    ]
+                },
+                Json {
+                    key: "autoDiskResize",
+                    label: "Resize disk automatically",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "true",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ]
+                }
+            ],
+            "",
+            "Current plan: " + curPlan + ". Moving to a smaller plan only works when the data fits on the smaller disk.",
+            "Resize",
+            false,
+            false
+        ))
+    }
+
+    backupsOn := fields.get("backupsEnabled").kind() == "boolean" && fields.flag("backupsEnabled")
+    if !isLke {
+        if backupsOn {
+            actions.push(makeAction(
+                "Cancel backups",
+                "cancel_backups",
+                "Cancel the Backups add-on? Linode deletes every existing backup of this Linode.",
+                "Backups cancelled.",
+                true,
+                true
+            ))
+        } else {
+            actions.push(makeAction(
+                "Enable backups",
+                "enable_backups",
+                "Enable the Backups add-on? It is billed per plan on top of the Linode.",
+                "Backups enabled.",
+                false,
+                false
+            ))
+        }
+    }
+
+    if backupsOn {
+        today := substring(isoFromMillis(now()), 0, 10)
+        lbl := fields.text("label") != "" ? fields.text("label") : "linode"
+        actions.push(makePrompt(
+            "Take snapshot…",
+            "snapshot-named",
+            [
+                Json {
+                    key: "label",
+                    label: "Snapshot Label",
+                    kind: "text",
+                    required: true,
+                    defaultValue: lbl + "-" + today
+                }
+            ],
+            "",
+            "Linode keeps one manual snapshot per Linode; taking a new one replaces the previous snapshot.",
+            "Take snapshot",
+            false,
+            false
+        ))
+
+        backups := parseStash(r, "backups").list()
+        var bOpts: Json[] = []
+        for b in backups {
+            bOpts.push(Json { id: b.text("id"), label: b.text("label") })
+        }
+        bFields := [
+            Json {
+                key: "backupId",
+                label: "Backup",
+                kind: "select",
+                required: true,
+                options: bOpts
+            },
+            Json {
+                key: "overwrite",
+                label: "Overwrite",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Replace the current disks" },
+                    Json { id: "false", label: "Keep the current disks (needs free space)" }
+                ]
+            }
+        ]
+        if backups.length > 0 {
+            actions.push(makePrompt("Restore backup…", "restore-backup", bFields, "", "Restoring powers the Linode off first.", "Restore", true, false))
+        } else {
+            actions.push(makePrompt("Restore backup…", "restore-backup", bFields, "", "No backups are available to restore yet.", "", false, true))
+        }
+    }
+
+    if images.length > 0 {
+        actions.push(makePrompt(
+            "Rebuild…",
+            "rebuild",
+            [
+                Json { key: "image", label: "Image", kind: "image-picker", required: true, images },
+                Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                Json {
+                    key: "rootPass",
+                    label: "Root Password",
+                    kind: "password",
+                    required: false,
+                    description: "Leave empty to generate one"
+                }
+            ],
+            "",
+            "DESTRUCTIVE: every disk on this Linode is erased and rebuilt from the image. The IP addresses are kept.",
+            "Rebuild",
+            true,
+            false
+        ))
+    }
+
+    var sections: Json[] = []
+    transfer := parseStash(r, "transfer")
+    if transfer.kind() == "object" {
+        usedGb := fixed(transfer.num("used") / 1000000000, 2)
+        sections.push(makeSection("Network Transfer (this month)", [
+            Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Used", value: usedGb + " GB" },
+                    Json { key: "Contributed to pool", value: "" + transfer.num("quota") + " GB" },
+                    Json { key: "Billable overage", value: "" + transfer.num("billable") + " GB" }
+                ]
+            }
+        ]))
+    }
+
+    return Json { actions, sections }
+}
+
+func nodeBalancerParts(r: Json) Json {
+    configs := parseStash(r, "configs").list()
+    var portOptions: Json[] = []
+    for c in configs {
+        portOptions.push(Json {
+            id: c.text("id"),
+            label: "" + c.num("port") + " (" + c.text("protocol") + ")"
+        })
+    }
+
+    addPortAction := makePrompt(
+        "+ Add port",
+        "add-port",
+        [
+            Json { key: "port", label: "Port", kind: "number", required: true, minValue: 1, maxValue: 65534, defaultValue: "80" },
+            Json {
+                key: "protocol",
+                label: "Protocol",
+                kind: "select",
+                required: true,
+                defaultValue: "http",
+                options: [
+                    Json { id: "http", label: "HTTP" },
+                    Json { id: "https", label: "HTTPS" },
+                    Json { id: "tcp", label: "TCP" },
+                    Json { id: "udp", label: "UDP" }
+                ]
+            },
+            Json {
+                key: "algorithm",
+                label: "Algorithm",
+                kind: "select",
+                required: false,
+                defaultValue: "roundrobin",
+                options: [
+                    Json { id: "roundrobin", label: "Round robin" },
+                    Json { id: "leastconn", label: "Least connections" },
+                    Json { id: "source", label: "Source IP" }
+                ]
+            },
+            Json {
+                key: "check",
+                label: "Health Check",
+                kind: "select",
+                required: false,
+                defaultValue: "connection",
+                options: [
+                    Json { id: "none", label: "None" },
+                    Json { id: "connection", label: "TCP connection" },
+                    Json { id: "http", label: "HTTP status" },
+                    Json { id: "http_body", label: "HTTP body" }
+                ]
+            },
+            Json {
+                key: "checkPath",
+                label: "Check Path",
+                kind: "text",
+                required: false,
+                defaultValue: "/",
+                showWhen: Json { fieldKey: "check", fieldValues: ["http", "http_body"] }
+            },
+            Json {
+                key: "sslCert",
+                label: "TLS Certificate (PEM)",
+                kind: "code",
+                required: false,
+                codeLanguage: "plaintext",
+                showWhen: Json { fieldKey: "protocol", fieldValue: "https" }
+            },
+            Json {
+                key: "sslKey",
+                label: "TLS Private Key (PEM)",
+                kind: "code",
+                required: false,
+                codeLanguage: "plaintext",
+                showWhen: Json { fieldKey: "protocol", fieldValue: "https" }
+            }
+        ],
+        "",
+        "",
+        "Add port",
+        false,
+        false
+    )
+
+    var cfgSelect = Json {
+        key: "configId",
+        label: "Port",
+        kind: "select",
+        required: true,
+        options: portOptions
+    }
+    if portOptions.length > 0 {
+        cfgSelect = cfgSelect.set("defaultValue", jsonValue(portOptions[0].text("id")))
+    }
+
+    addBackendFields := [
+        cfgSelect,
+        Json {
+            key: "address",
+            label: "Backend Linode",
+            kind: "resource-picker",
+            required: true,
+            description: "NodeBalancers reach backends on their private IPv4 address",
+            associationSources: [
+                Json { pluginId: "linode", resourceTypeId: "linode", outputKey: "ipv4Private" }
+            ]
+        },
+        Json { key: "port", label: "Backend Port", kind: "number", required: true, minValue: 1, maxValue: 65535, defaultValue: "80" },
+        Json { key: "weight", label: "Weight", kind: "number", required: false, minValue: 1, maxValue: 255, defaultValue: "100" }
+    ]
+    addBackendAction := portOptions.length > 0 ?
+        makePrompt("+ Add backend", "add-node", addBackendFields, "", "The Linode needs a private IPv4 address in the same region.", "Add backend", false, false) :
+        makePrompt("+ Add backend", "add-node", addBackendFields, "", "Add a port first; backends attach to a port.", "", false, true)
+
+    var rows: Json[] = []
+    for c in configs {
+        portLabel := "" + c.num("port") + " (" + c.text("protocol") + ", " + c.text("algorithm") + ")"
+        cid := c.text("id")
+        nodes := c.rows("nodes")
+        if nodes.length > 0 {
+            for n in nodes {
+                rows.push(Json {
+                    port: portLabel,
+                    backend: n.text("label") + " " + n.text("address"),
+                    status: n.text("status"),
+                    weight: "" + n.num("weight"),
+                    remove: makePrompt(
+                        "Remove",
+                        "remove-node",
+                        [
+                            Json { key: "configId", label: "Port", kind: "text", required: true, defaultValue: cid, hidden: true },
+                            Json { key: "nodeId", label: "Backend", kind: "text", required: true, defaultValue: n.text("id"), hidden: true }
+                        ],
+                        "",
+                        "Remove " + n.text("label") + " from port " + c.num("port") + "?",
+                        "Remove",
+                        true,
+                        false
+                    )
+                })
+            }
+        } else {
+            rows.push(Json {
+                port: portLabel,
+                backend: "No backends",
+                status: "",
+                weight: "",
+                remove: makePrompt(
+                    "Remove port",
+                    "remove-port",
+                    [
+                        Json { key: "configId", label: "Port", kind: "text", required: true, defaultValue: cid, hidden: true }
+                    ],
+                    "",
+                    "Remove port " + c.num("port") + "?",
+                    "Remove",
+                    true,
+                    false
+                )
+            })
+        }
+    }
+
+    sections := configs.length > 0 ? [
+        makeSection("Ports and Backends", [
+            makeTable([
+                Json { key: "port", label: "Port" },
+                Json { key: "backend", label: "Backend" },
+                Json { key: "status", label: "Status" },
+                Json { key: "weight", label: "Weight" },
+                Json { key: "remove", label: "" }
+            ], rows)
+        ])
+    ] : [
+        makeSection("Ports and Backends", [
+            Json {
+                kind: "text",
+                content: "No ports yet. Add a port, then attach backend Linodes to it.",
+                variant: "muted"
+            }
+        ])
+    ]
+
+    return Json { actions: [addPortAction, addBackendAction], sections }
+}
+
+func ruleFields(direction: string) Json[] {
+    return [
+        Json { key: "direction", label: "Direction", kind: "text", required: true, defaultValue: direction, hidden: true },
+        Json { key: "label", label: "Label", kind: "text", required: false },
+        Json {
+            key: "action",
+            label: "Action",
+            kind: "select",
+            required: true,
+            defaultValue: "ACCEPT",
+            options: [
+                Json { id: "ACCEPT", label: "Accept" },
+                Json { id: "DROP", label: "Drop" }
+            ]
+        },
+        Json {
+            key: "protocol",
+            label: "Protocol",
+            kind: "select",
+            required: true,
+            defaultValue: "TCP",
+            options: [
+                Json { id: "TCP", label: "TCP" },
+                Json { id: "UDP", label: "UDP" },
+                Json { id: "ICMP", label: "ICMP" },
+                Json { id: "IPENCAP", label: "IPENCAP" }
+            ]
+        },
+        Json {
+            key: "ports",
+            label: "Ports",
+            kind: "text",
+            required: false,
+            placeholder: "22, 80, 8000-9000",
+            showWhen: Json { fieldKey: "protocol", fieldValues: ["TCP", "UDP"] }
+        },
+        Json {
+            key: "addresses",
+            label: "Addresses",
+            kind: "string-list",
+            required: false,
+            addLabel: "Add IP or CIDR",
+            description: "Leave empty for any address"
+        }
+    ]
+}
+
+func firewallRuleRows(rulesObj: Json, direction: string) Json[] {
+    if rulesObj.kind() != "object" { return [] }
+    var rows: Json[] = []
+    list := rulesObj.rows(direction)
+    var idx = 0
+    for idx < list.length {
+        ru := list[idx]
+        addrs := ru.get("addresses")
+        var sources: string[] = []
+        if addrs.kind() == "object" {
+            for a in addrs.rows("ipv4") { sources.push(a.asText()) }
+            for a in addrs.rows("ipv6") { sources.push(a.asText()) }
+        }
+        lbl := ru.text("label")
+        descLbl := lbl != "" ? lbl : "" + idx
+        rows.push(Json {
+            label: lbl,
+            action: ru.text("action"),
+            protocol: ru.text("protocol"),
+            ports: ru.text("ports") != "" ? ru.text("ports") : "all",
+            sources: join(sources, ", "),
+            remove: makePrompt(
+                "Remove",
+                "remove-rule",
+                [
+                    Json { key: "direction", label: "Direction", kind: "text", required: true, defaultValue: direction, hidden: true },
+                    Json { key: "index", label: "Rule", kind: "text", required: true, defaultValue: "" + idx, hidden: true }
+                ],
+                "",
+                "Remove the " + direction + " rule \"" + descLbl + "\"?",
+                "Remove",
+                true,
+                false
+            )
+        })
+        idx = idx + 1
+    }
+    return rows
+}
+
+func firewallParts(r: Json) Json {
+    rules := parseStash(r, "rules")
+    devices := parseStash(r, "devices").list()
+    fields := r.get("fields")
+
+    actions := [
+        makePrompt("+ Inbound rule", "add-rule", ruleFields("inbound"), "", "", "Add rule", false, false),
+        makePrompt("+ Outbound rule", "add-rule", ruleFields("outbound"), "", "", "Add rule", false, false)
+    ]
+
+    cols := [
+        Json { key: "label", label: "Label" },
+        Json { key: "action", label: "Action" },
+        Json { key: "protocol", label: "Protocol" },
+        Json { key: "ports", label: "Ports" },
+        Json { key: "sources", label: "Addresses" },
+        Json { key: "remove", label: "" }
+    ]
+
+    var sections: Json[] = [
+        makeSection("Inbound rules (default " + fields.text("inboundPolicy") + ")", [
+            makeTable(cols, firewallRuleRows(rules, "inbound"))
+        ]),
+        makeSection("Outbound rules (default " + fields.text("outboundPolicy") + ")", [
+            makeTable(cols, firewallRuleRows(rules, "outbound"))
+        ])
+    ]
+
+    if devices.length > 0 {
+        var devRows: Json[] = []
+        for d in devices {
+            devRows.push(Json {
+                label: d.text("label"),
+                "type": d.text("type"),
+                remove: makePrompt(
+                    "Remove",
+                    "remove-device",
+                    [
+                        Json { key: "deviceId", label: "Device", kind: "text", required: true, defaultValue: d.text("deviceId"), hidden: true }
+                    ],
+                    "",
+                    "Stop protecting " + d.text("label") + " with this firewall?",
+                    "Remove",
+                    true,
+                    false
+                )
+            })
+        }
+        sections.push(makeSection("Protected devices", [
+            makeTable([
+                Json { key: "label", label: "Device" },
+                Json { key: "type", label: "Type" },
+                Json { key: "remove", label: "" }
+            ], devRows)
+        ]))
+    }
+
+    return Json { actions, sections }
+}
+
+func vpcParts(r: Json) Json {
+    subnets := parseStash(r, "subnets").list()
+    var rows: Json[] = []
+    for s in subnets {
+        rows.push(Json {
+            label: s.text("label"),
+            ipv4: s.text("ipv4"),
+            linodes: "" + s.num("linodes"),
+            remove: makePrompt(
+                "Remove",
+                "remove-subnet",
+                [
+                    Json { key: "subnetId", label: "Subnet", kind: "text", required: true, defaultValue: s.text("id"), hidden: true }
+                ],
+                "",
+                "Delete subnet " + s.text("label") + "? It must have no Linodes attached.",
+                "Delete",
+                true,
+                false
+            )
+        })
+    }
+    return Json {
+        actions: [
+            makePrompt(
+                "+ Add subnet",
+                "add-subnet",
+                [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json { key: "ipv4", label: "IPv4 Range", kind: "text", required: true, placeholder: "10.0.1.0/24" }
+                ],
+                "",
+                "",
+                "Add subnet",
+                false,
+                false
+            )
+        ],
+        sections: [
+            makeSection("Subnets", [
+                makeTable([
+                    Json { key: "label", label: "Label" },
+                    Json { key: "ipv4", label: "Range" },
+                    Json { key: "linodes", label: "Linodes" },
+                    Json { key: "remove", label: "" }
+                ], rows)
+            ])
+        ]
+    }
+}
+
+func accountParts(r: Json) Json[] {
+    promos := parseStash(r, "promotions").list()
+    regions := parseStash(r, "regionTransfers").list()
+    var out: Json[] = []
+
+    if promos.length > 0 {
+        var promoRows: Json[] = []
+        for p in promos {
+            expRaw := p.text("expire_dt")
+            expDate := len(expRaw) >= 10 ? substring(expRaw, 0, 10) : expRaw
+            promoRows.push(Json {
+                summary: p.text("summary"),
+                service: p.text("service_type") != "" ? p.text("service_type") : "all",
+                remaining: money(p.get("credit_remaining")),
+                month: money(p.get("this_month_credit_remaining")),
+                expires: expDate
+            })
+        }
+        out.push(makeSection("Promotions and credits", [
+            makeTable([
+                Json { key: "summary", label: "Promotion" },
+                Json { key: "service", label: "Applies to" },
+                Json { key: "remaining", label: "Remaining" },
+                Json { key: "month", label: "Left this month" },
+                Json { key: "expires", label: "Expires" }
+            ], promoRows)
+        ]))
+    } else {
+        out.push(makeSection("Promotions and credits", [
+            Json { kind: "text", content: "No active promotions.", variant: "muted" }
+        ]))
+    }
+
+    if regions.length > 0 {
+        var regRows: Json[] = []
+        for t in regions {
+            tid := t.text("id")
+            regRows.push(Json {
+                region: tid != "" ? regionLabel(tid) + " (" + tid + ")" : "Global",
+                used: "" + t.num("used"),
+                quota: "" + t.num("quota"),
+                billable: "" + t.num("billable")
+            })
+        }
+        out.push(makeSection("Network transfer pool by region", [
+            makeTable([
+                Json { key: "region", label: "Region" },
+                Json { key: "used", label: "Used (GB)" },
+                Json { key: "quota", label: "Pool (GB)" },
+                Json { key: "billable", label: "Billable (GB)" }
+            ], regRows)
+        ]))
+    }
+
+    return out
+}
+
+func invoiceParts(r: Json) Json[] {
+    itemsStash := parseStash(r, "items")
+    if itemsStash.kind() != "array" { return [] }
+    var rows: Json[] = []
+    for it in itemsStash.list() {
+        fRaw := it.text("from")
+        tRaw := it.text("to")
+        fDay := len(fRaw) >= 10 ? substring(fRaw, 0, 10) : fRaw
+        tDay := len(tRaw) >= 10 ? substring(tRaw, 0, 10) : tRaw
+        qtyField := it.get("quantity")
+        rows.push(Json {
+            label: it.text("label"),
+            period: fDay + " to " + tDay,
+            region: it.text("region"),
+            quantity: qtyField.present() && qtyField.kind() != "null" ? qtyField.asText() : "",
+            amount: money(it.get("amount")),
+            tax: money(it.get("tax")),
+            total: money(it.get("total"))
+        })
+    }
+    return [
+        makeSection("Line items", [
+            makeTable([
+                Json { key: "label", label: "Description" },
+                Json { key: "period", label: "Period" },
+                Json { key: "region", label: "Region" },
+                Json { key: "quantity", label: "Quantity" },
+                Json { key: "amount", label: "Amount" },
+                Json { key: "tax", label: "Tax" },
+                Json { key: "total", label: "Total" }
+            ], rows)
+        ])
+    ]
+}
+
+func simpleActions(r: Json) Json[] {
+    rtId := r.text("resourceTypeId")
+    fields := r.get("fields")
+
+    if rtId == "volume" {
+        if fields.text("linodeId") != "" {
+            targetLbl := fields.text("linodeLabel") != "" ? fields.text("linodeLabel") : fields.text("linodeId")
+            return [
+                makeAction(
+                    "Detach",
+                    "detach",
+                    "Detach this volume from " + targetLbl + "? Unmount it first.",
+                    "Detach requested.",
+                    true,
+                    false
+                )
+            ]
+        }
+        return [
+            makePrompt(
+                "Attach…",
+                "attach",
+                [
+                    Json {
+                        key: "linodeId",
+                        label: "Linode",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "Must be in the same region as the volume",
+                        associationSources: [
+                            Json { pluginId: "linode", resourceTypeId: "linode", outputKey: "linodeId" }
+                        ]
+                    }
+                ],
+                "",
+                "",
+                "Attach",
+                false,
+                false
+            )
+        ]
+    }
+
+    if rtId == "lke-cluster" {
+        return [
+            makeAction(
+                "Recycle all nodes",
+                "recycle",
+                "Replace every worker node with a fresh one? Nodes are drained and rebuilt in turn.",
+                "Recycle requested.",
+                false,
+                false
+            ),
+            makeAction(
+                "Regenerate kubeconfig",
+                "regenerate_kubeconfig",
+                "Revoke the current kubeconfig and issue a new one? Everything using the old file loses access.",
+                "Kubeconfig regenerated.",
+                true,
+                false
+            )
+        ]
+    }
+
+    if rtId == "lke-node-pool" {
+        return [
+            makeAction(
+                "Recycle nodes",
+                "recycle",
+                "Replace every node in this pool with a fresh one?",
+                "Recycle requested.",
+                false,
+                false
+            )
+        ]
+    }
+
+    if rtId == "database" {
+        s := fields.text("status")
+        var out: Json[] = []
+        if s == "active" {
+            out.push(makeAction(
+                "Suspend",
+                "suspend",
+                "Suspend this database? It stops serving and is billed at a reduced rate until resumed.",
+                "Suspend requested.",
+                false,
+                false
+            ))
+            out.push(makeAction(
+                "Apply updates",
+                "patch",
+                "Apply pending maintenance updates now? Expect a brief interruption.",
+                "Updates requested.",
+                false,
+                false
+            ))
+        }
+        if s == "suspended" {
+            out.push(makeAction("Resume", "resume", "", "Resume requested.", false, false))
+        }
+        out.push(makeAction(
+            "Reset root password",
+            "reset_credentials",
+            "Generate a new root password? Clients using the old one disconnect.",
+            "Credentials reset.",
+            true,
+            false
+        ))
+        return out
+    }
+
+    return []
+}
+
+export func renderDetail(resource: Json, types: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+
+    var actions: Json[] = []
+    var extra: Json[] = []
+    if rtId == "linode" {
+        p := linodeParts(resource)
+        actions = p.rows("actions")
+        extra = p.rows("sections")
+    } else if rtId == "nodebalancer" {
+        p := nodeBalancerParts(resource)
+        actions = p.rows("actions")
+        extra = p.rows("sections")
+    } else if rtId == "firewall" {
+        p := firewallParts(resource)
+        actions = p.rows("actions")
+        extra = p.rows("sections")
+    } else if rtId == "vpc" {
+        p := vpcParts(resource)
+        actions = p.rows("actions")
+        extra = p.rows("sections")
+    } else if rtId == "account" {
+        extra = accountParts(resource)
+    } else if rtId == "invoice" {
+        extra = invoiceParts(resource)
+    } else if rtId == "stackscript" {
+        script := fields.text("script")
+        if script != "" {
+            extra = [makeSection("Script", [Json { kind: "text", content: script, variant: "mono", copyable: true }])]
+        }
+    } else {
+        actions = simpleActions(resource)
+    }
+
+    var details: Json[] = [
+        Json { kind: "key-value-list", items: detailItems(resource, types) }
+    ]
+    ipv4 := outputs.kind() == "object" ? outputs.text("ipv4") : ""
+    if rtId == "linode" && ipv4 != "" {
+        var ipItems: Json[] = [Json { key: "Public IPv4", value: ipv4, copyable: true }]
+        priv := outputs.text("ipv4Private")
+        if priv != "" { ipItems.push(Json { key: "Private IPv4", value: priv, copyable: true }) }
+        ipv6 := outputs.text("ipv6")
+        if ipv6 != "" { ipItems.push(Json { key: "IPv6", value: ipv6, copyable: true }) }
+        details.push(Json { kind: "key-value-list", items: ipItems })
+    }
+
+    var sections: Json[] = [makeSection("Details", details)]
+    for sec in extra { sections.push(sec) }
+
+    var headerActions: Json[] = []
+    for act in actions { headerActions.push(act) }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    subPart := fields.text("region") != "" ? regionLabel(fields.text("region")) : fields.text("domainName")
+    subtitle := joinSubtitle([resourceTypeDisplayName(types, rtId), subPart])
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status: statusFor(resource) },
+        sections,
+        headerActions
+    }
+    if rtId == "bucket" && resource.text("externalId") != "" {
+        schema = schema.set("storageBrowser", Json { bucketName: resource.text("externalId") })
+    }
+    return schema
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: statusFor(resource) }
+    }
+}
+
+func statVariant(st: string) string {
+    if st == "healthy" { return "status-healthy" }
+    if st == "error" { return "status-error" }
+    if st == "degraded" { return "status-degraded" }
+    return "default"
+}
+
+export func dashboardStats(resource: Json) Json[] {
+    rtId := resource.text("resourceTypeId")
+    f := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    st := statusFor(resource)
+    v := statVariant(st)
+
+    if rtId == "linode" {
+        var out: Json[] = [
+            Json { label: "Status", value: f.text("status"), variant: v },
+            Json { label: "Plan", value: f.text("type") },
+            Json { label: "Region", value: regionLabel(f.text("region")) }
+        ]
+        ip := outputs.kind() == "object" ? outputs.text("ipv4") : ""
+        if ip != "" { out.push(Json { label: "IPv4", value: ip }) }
+        return out
+    }
+    if rtId == "volume" {
+        att := f.text("linodeLabel") != "" ? f.text("linodeLabel") : "No"
+        return [
+            Json { label: "Size", value: "" + f.num("sizeGb") + " GB" },
+            Json { label: "Attached", value: att }
+        ]
+    }
+    if rtId == "nodebalancer" {
+        return [
+            Json { label: "Backends up", value: "" + f.num("nodesUp") + " / " + f.num("nodeCount"), variant: v },
+            Json { label: "IPv4", value: f.text("ipv4") }
+        ]
+    }
+    if rtId == "lke-cluster" {
+        ha := f.get("highAvailability").kind() == "boolean" && f.flag("highAvailability")
+        return [
+            Json { label: "Version", value: f.text("k8sVersion") },
+            Json { label: "Nodes", value: "" + f.num("nodeCount") },
+            Json { label: "HA", value: ha ? "Yes" : "No" }
+        ]
+    }
+    if rtId == "database" {
+        cSize := f.get("clusterSize").kind() == "number" ? f.num("clusterSize") : 1
+        return [
+            Json { label: "Status", value: f.text("status"), variant: v },
+            Json { label: "Engine", value: f.text("engine") + " " + f.text("version") },
+            Json { label: "Nodes", value: "" + cSize }
+        ]
+    }
+    if rtId == "bucket" {
+        gb := fixed(f.num("sizeBytes") / 1000000000, 2)
+        return [
+            Json { label: "Objects", value: "" + f.num("objects") },
+            Json { label: "Size", value: gb + " GB" }
+        ]
+    }
+    if rtId == "account" {
+        return [
+            Json { label: "Uninvoiced", value: money(f.get("uninvoiced")) },
+            Json { label: "Balance", value: money(f.get("balance")) },
+            Json { label: "Transfer", value: "" + f.num("transferUsedGb") + " / " + f.num("transferQuotaGb") + " GB" }
+        ]
+    }
+    return []
+}

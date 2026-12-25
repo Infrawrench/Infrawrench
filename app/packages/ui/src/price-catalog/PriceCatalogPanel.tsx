@@ -631,7 +631,11 @@ export function PriceCatalogPanel({
                 id="pc-gpu"
                 className={inputClass}
                 value={gpu}
-                onChange={(e) => setGpu(e.target.value as PriceCatalogGpuFilter)}
+                onChange={(e) => {
+                  const next = e.target.value as PriceCatalogGpuFilter;
+                  setGpu(next);
+                  if (next === "none") setGpuModel("");
+                }}
               >
                 <option value="any">{gt("Any")}</option>
                 <option value="required">{gt("With GPU")}</option>

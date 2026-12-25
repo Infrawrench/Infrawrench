@@ -1,0 +1,230 @@
+import { workflowFeedback } from "@infrawrench/ship-ui-core/workflows/check"
+import { jsonField, jsonFieldKind, jsonSet, jsonQuote, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { graphBody } from "./CustomGraphCard"
+import { GraphControls, ConfirmGraphButton, graphValues } from "./GraphControls"
+import { GraphPlot } from "./GraphPlot"
+
+func diagnosticText(check: string) string {
+    var text = ""
+    for item in jsonSubArray(check,"diagnostics") {
+        if text != "" { text = text + "\n" }
+        text = text + jsonField(item,"line") + ":" + jsonField(item,"column") + " TS" + jsonField(item,"code") + " " + jsonField(item,"message")
+    }
+    return text
+}
+
+func saveSource(org: string, token: string, path: string, name: string, source: string) string {
+    if trim(source) != "" {
+        check := orgRequest(org,token,"POST","/custom-graphs/check","{\"source\":" + jsonQuote(source) + "}")
+        if jsonField(check,"error") != "" { return check }
+        if jsonField(check,"hasErrors") == "true" { return check }
+        if jsonField(check,"hasErrors") != "false" { return "{\"error\":\"Could not check this graph.\"}" }
+    }
+    title := trim(name) == "" ? "Untitled graph" : trim(name)
+    body := "{\"name\":" + jsonQuote(title) + ",\"source\":" + jsonQuote(source) + "}"
+    saved := orgRequest(org,token,"PUT",path,body)
+    if jsonField(saved,"error") != "" { return saved }
+    if jsonField(saved,"id") == "" { return "{\"error\":\"Could not save this graph.\"}" }
+    return "{}"
+}
+
+func GraphOutput(preview: string, name: string, issue: string, revision: number, busy: bool, pending: bool,
+    change: (id: string, value: string) => void, press: (button: string) => void) {
+    spec := jsonField(preview,"spec")
+    title := jsonField(spec,"title")
+    label := title == "" ? name : title
+    logs := jsonSubArray(preview,"logs")
+    controls := jsonSubArray(spec,"controls")
+    return (
+        <div class="flex flex-col min-w-80" percentWidth={42}>
+            {issue != "" ? (<span role="alert" class="px-4 pt-3 text-xs text-danger whitespace-pre-wrap">{issue}</span>) : null}
+            {jsonFieldKind(preview,"spec") == "object" ? (
+                <div class="flex flex-col flex-1 min-h-0">
+                    <span class="px-5 pt-3 text-sm font-medium text-on-surface truncate">{label}</span>
+                    {controls.length > 0 ? (
+                        <GraphControls controls={controls} prefix="graph-preview" revision={revision} busy={busy || pending} change={change} press={press} />
+                    ) : null}
+                    <div class="flex-1 min-h-0 px-2 pb-2 flex flex-col"><GraphPlot result={preview} title={label} /></div>
+                </div>
+            ) : preview != "" ? (
+                <div role="alert" class="flex-1 flex items-center justify-center px-6">
+                    <span class="text-sm text-danger text-center whitespace-pre-wrap">{jsonField(preview,"error")}</span>
+                </div>
+            ) : (
+                <div class="flex-1 flex items-center justify-center px-6">
+                    <span class="text-sm text-on-surface-faint text-center whitespace-normal">{busy ? "Running…" : "Save & preview runs the saved script and shows it here."}</span>
+                </div>
+            )}
+            {logs.length > 0 ? (
+                <div class="flex flex-col max-h-28 overflow-y-auto border-t border-border px-4 py-2 text-[11px] font-mono">
+                    {logs.map((log) => (
+                        <span class={jsonField(log,"level") == "error" ? "text-danger whitespace-pre-wrap" : jsonField(log,"level") == "warn" ? "text-warning whitespace-pre-wrap" : "text-on-surface-faint whitespace-pre-wrap"}>{jsonField(log,"message")}</span>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func GraphEditor(org: string, token: string, instance: string, graphId: string, desktop: bool, saved: () => void, close: () => void) {
+    var loaded = ""
+    var ready = false
+    var name = ""
+    var source = ""
+    var types = ""
+    var dirty = false
+    var diagnostics = ""
+    var feedback = ""
+    var analysis = ""
+    var busy = false
+    var issue = ""
+    var preview = ""
+    var request = ""
+    var values = ""
+    var pending = ""
+    var button = ""
+    var revision = 0
+    path := "/custom-graphs/" + encodeUrlComponent(graphId)
+    oid := org
+    tok := token
+    session := instance
+    if loaded != instance {
+        loaded = instance
+        ready = false
+        name = ""
+        source = ""
+        types = ""
+        dirty = false
+        diagnostics = ""
+        feedback = ""
+        analysis = ""
+        busy = false
+        issue = ""
+        preview = ""
+        pending = ""
+        button = ""
+        request = ""
+        values = ""
+        spawn (() => {
+            graph := orgRequest(oid,tok,"GET",path,"")
+            if loaded != session { return }
+            if jsonField(graph,"error") != "" {
+                issue = jsonField(graph,"error")
+                return
+            }
+            if jsonFieldKind(graph,"source") != "string" {
+                issue = "Could not read the graph source."
+                return
+            }
+            declarations := orgRequest(oid,tok,"GET","/custom-graphs/typings","")
+            if loaded != session { return }
+            name = jsonField(graph,"name")
+            source = jsonField(graph,"source")
+            if jsonField(declarations,"error") == "" { types = declarations } else { issue = jsonField(declarations,"error") }
+            ready = true
+        })()
+    }
+    if request != "" && ready && !busy {
+        trigger := request
+        body := graphBody(trigger,values,button)
+        draft := source
+        title := name
+        request = ""
+        button = ""
+        busy = true
+        issue = ""
+        if trigger == "manual" { diagnostics = "" }
+        spawn (() => {
+            if trigger == "manual" {
+                response := saveSource(oid,tok,path,title,draft)
+                if loaded != session { return }
+                if jsonField(response,"hasErrors") == "true" {
+                    text := diagnosticText(response)
+                    diagnostics = text == "" ? "Type check failed." : text
+                    busy = false
+                    return
+                }
+                if jsonField(response,"error") != "" {
+                    issue = jsonField(response,"error")
+                    busy = false
+                    return
+                }
+                dirty = false
+                saved()
+            }
+            result := orgRequest(oid,tok,"POST",path + "/render",body)
+            if loaded != session { return }
+            if jsonFieldKind(result,"ok") == "boolean" {
+                preview = result
+                if jsonFieldKind(result,"spec") == "object" {
+                    values = graphValues(jsonSubArray(jsonField(result,"spec"),"controls"))
+                }
+            } else {
+                issue = jsonField(result,"error")
+            }
+            revision = revision + 1
+            busy = false
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Edit custom graph" class="absolute inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { close() } }} />
+            <div class="relative flex flex-col w-24/25 h-9/10 max-w-[1100px] max-h-[720px] bg-surface-raised border border-border-strong rounded-xl shadow-2xl overflow-hidden">
+                <div class="flex items-center gap-3 px-5 py-3 border-b border-border shrink-0">
+                    <input id="custom-graph-name" ariaLabel="Graph name" value={name} readOnly={!ready || busy} class="flex-1 bg-transparent text-base font-semibold text-on-surface"
+                        onInput={(v: string) => { name = v; dirty = true }} />
+                    <button class="rounded-md border border-border px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50"
+                        disabled={!ready || busy} onClick={() => { request = "manual" }}>{busy ? "Working…" : dirty ? "Save & preview" : "Preview"}</button>
+                    <button ariaLabel="Close editor" disabled={busy} class="size-7 rounded-full text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken flex items-center justify-center"
+                        onClick={close}><icon name="close" class="size-3.5" /></button>
+                </div>
+                <div class="flex flex-1 min-h-0">
+                    <div class="flex flex-col flex-1 min-w-0 border-r border-border">
+                        {!ready ? (<span role="status" class="flex-1 p-4 text-sm text-on-surface-faint">{issue == "" ? "Loading…" : "Unable to load graph"}</span>) : (
+                            <textarea codeEditor id="custom-graph-source" ariaLabel="Graph TypeScript source" value={source}
+                                class="w-full flex-1 min-h-0 bg-surface-inset text-[13px] font-mono text-on-surface"
+                                editorFeedback={feedback} readOnly={busy || pending != ""} spellCheck="false"
+                                onEditorRequest={(event: string) => {
+                                    if ready && !busy && types != "" {
+                                        data := "{\"cloudTypes\":" + jsonQuote(types) + ",\"source\":" + jsonQuote(source) + ",\"metrics\":[],\"names\":[],\"editor\":" + event + "}"
+                                        analysis = event
+                                        spawn (() => {
+                                            if loaded != session || analysis != event { return }
+                                            line := workflowFeedback(desktop,data)
+                                            if loaded == session && analysis == event && jsonField(line,"id") == jsonField(event,"id") { feedback = line }
+                                        })()
+                                    }
+                                }}
+                                onInput={(v: string) => { source = v; dirty = true; analysis = ""; feedback = ""; diagnostics = "" }}
+                                onSubmit={() => { if !busy && pending == "" { request = "manual" } }} />
+                        )}
+                        {diagnostics != "" ? (
+                            <div role="alert" class="max-h-32 overflow-y-auto border-t border-border px-4 py-2">
+                                <span class="text-xs text-danger font-mono whitespace-pre-wrap">{diagnostics}</span>
+                            </div>
+                        ) : null}
+                    </div>
+                    <GraphOutput name={name} preview={preview} issue={issue} revision={revision} busy={busy} pending={pending != ""}
+                        change={(id: string, value: string) => {
+                            if !busy { values = jsonSet(values,id,value); request = "interaction" }
+                        }}
+                        press={(entry: string) => {
+                            if jsonField(entry,"danger") == "true" { pending = entry } else {
+                                button = jsonField(entry,"id")
+                                request = "interaction"
+                            }
+                        }} />
+                </div>
+            </div>
+            {pending != "" ? (
+                <ConfirmGraphButton button={pending} answer={(confirmed: bool) => {
+                    if confirmed { button = jsonField(pending,"id"); request = "interaction" }
+                    pending = ""
+                }} />
+            ) : null}
+        </div>
+    )
+}

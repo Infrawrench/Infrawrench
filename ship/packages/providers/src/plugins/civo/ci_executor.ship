@@ -1,0 +1,260 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, startsWith, substring, len, toUpper } from "std/str"
+import { max, ceil } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    ciComputeKey,
+    ciTag,
+    ciRunTag,
+    ciJobTag,
+    ciTagStrings,
+    ciTagsFromStrings,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { civoGet, civoList, civoSend } from "./api"
+
+export func ciDefaultMachine() string { return "g4s.medium" }
+export func ciDefaultImage() string { return "ubuntu-noble" }
+export func ciDefaultRegion() string { return "LON1" }
+
+export func civoCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func ciTagMarker(key: string) string {
+    if key == ciTag() { return "iwci" }
+    if key == ciRunTag() { return "iwci-run" }
+    if key == ciJobTag() { return "iwci-job" }
+    var obj = Json {}
+    obj = obj.set(key, jsonValue(""))
+    strs := ciTagStrings(obj)
+    return strs.length > 0 ? strs[0] : key
+}
+
+func ciRegionOf(region: string) string {
+    return toUpper(region != "" ? region : ciDefaultRegion())
+}
+
+func defaultNetwork(cfg: Json, http: HttpHostServices, region: string) Json {
+    res := civoList(cfg, http, "/networks", Json { region })
+    if !res.flag("ok") { return res }
+    for n in res.rows("items") {
+        if n.flag("default") {
+            return Json { ok: true, found: true, network: n }
+        }
+    }
+    return Json { ok: true, found: false, network: Json {} }
+}
+
+func findDiskImage(cfg: Json, http: HttpHostServices, region: string, image: string) Json {
+    res := civoGet(cfg, http, "/disk_images", Json { region })
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    if body.kind() == "array" {
+        for img in body.list() {
+            if img.text("id") == image || img.text("name") == image {
+                return Json { ok: true, found: true, image: img }
+            }
+        }
+    }
+    return Json { ok: true, found: false, image: Json {} }
+}
+
+func handleOf(instanceId: string, region: string) Json {
+    return Json {
+        id: instanceId,
+        region,
+        label: "civo instance " + instanceId + " (" + region + ")"
+    }
+}
+
+export func instanceBody(spec: Json, networkId: string, templateId: string) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    return Json {
+        hostname: civoCiMachineName(spec),
+        size: machine,
+        template_id: templateId,
+        network_id: networkId,
+        count: 1,
+        public_ip: "create",
+        script: ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds")),
+        tags: join(ciTagStrings(spec.get("tags")), " ")
+    }
+}
+
+export func civoCiPreflight(cfg: Json, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "Civo runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := ciRegionOf(region)
+    var problems: string[] = []
+
+    instRes := civoGet(cfg, http, "/instances", Json { region: where, per_page: 1 })
+    if !instRes.flag("ok") {
+        problems.push("Civo refused a list of instances in " + where + ": " + instRes.text("error"))
+    }
+
+    netRes := defaultNetwork(cfg, http, where)
+    if !netRes.flag("ok") {
+        problems.push("Civo refused a list of networks in " + where + ": " + netRes.text("error"))
+    } else if !netRes.flag("found") {
+        problems.push("There is no default network in " + where + ", which a CI instance starts on.")
+    }
+
+    imgRes := findDiskImage(cfg, http, where, ciDefaultImage())
+    if imgRes.flag("ok") && !imgRes.flag("found") {
+        problems.push("Civo offers no " + ciDefaultImage() + " image in " + where + ".")
+    }
+
+    qRes := civoGet(cfg, http, "/quota", Json {})
+    if qRes.flag("ok") {
+        q := qRes.get("body")
+        usedVal := q.get("instance_count_usage")
+        limitVal := q.get("instance_count_limit")
+        if usedVal.kind() == "number" && limitVal.kind() == "number" && usedVal.asNum() >= limitVal.asNum() {
+            problems.push("The account is at its limit of " + limitVal.asNum() + " instances. Ask Civo for more, or remove some.")
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: problems.length == 0,
+            missing: [],
+            problems,
+            region: where
+        }
+    }
+}
+
+export func civoCiStart(cfg: Json, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "Civo runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On Civo a GPU comes with the size: name a GPU size in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    region := ciRegionOf(spec.text("region"))
+    hostname := civoCiMachineName(spec)
+
+    listRes := civoList(cfg, http, "/instances", Json { region })
+    if !listRes.flag("ok") { return listRes }
+    for inst in listRes.rows("items") {
+        if inst.text("hostname") == hostname {
+            return Json { ok: true, handle: handleOf(inst.text("id"), region) }
+        }
+    }
+
+    netRes := defaultNetwork(cfg, http, region)
+    if !netRes.flag("ok") { return netRes }
+    if !netRes.flag("found") {
+        return Json { ok: false, error: "There is no default network in Civo " + region + "." }
+    }
+    networkId := netRes.get("network").text("id")
+
+    wantedImg := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    imgRes := findDiskImage(cfg, http, region, wantedImg)
+    if !imgRes.flag("ok") { return imgRes }
+    if !imgRes.flag("found") {
+        return Json { ok: false, error: "Civo has no disk image `" + wantedImg + "` in " + region + "." }
+    }
+    templateId := imgRes.get("image").text("id")
+
+    createRes := civoSend(cfg, http, "POST", "/instances", region, instanceBody(spec, networkId, templateId))
+    if !createRes.flag("ok") { return createRes }
+    createdId := createRes.get("body").text("id")
+    if createdId == "" {
+        return Json { ok: false, error: "Civo started no instance" }
+    }
+    return Json { ok: true, handle: handleOf(createdId, region) }
+}
+
+export func civoCiStatus(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := civoGet(cfg, http, "/instances/" + pathEncode(handle.text("id")), Json { region: ciRegionOf(handle.text("region")) })
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    status := toUpper(res.get("body").text("status"))
+    var state = "running"
+    if status == "BUILDING" || status == "INSTANCE-CREATE" || status == "INSTALLING" {
+        state = "starting"
+    } else if status == "SHUTOFF" || status == "STOPPING" || status == "STOPPED" {
+        state = "stopped"
+    }
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+export func civoCiTeardown(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := civoSend(cfg, http, "DELETE", "/instances/" + pathEncode(handle.text("id")), ciRegionOf(handle.text("region")), Json {})
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+export func civoCiListTagged(cfg: Json, http: HttpHostServices, tagKey: string, regions: string[]) Json {
+    var wanted: string[] = []
+    if regions.length > 0 {
+        for r in regions {
+            code := ciRegionOf(r)
+            if !includes(wanted, code) { wanted.push(code) }
+        }
+    } else {
+        wanted.push(ciDefaultRegion())
+    }
+
+    marker := ciTagMarker(tagKey)
+    var out: Json[] = []
+    for region in wanted {
+        res := civoList(cfg, http, "/instances", Json { region, tags: marker })
+        if !res.flag("ok") { return res }
+        for inst in res.rows("items") {
+            var rawTags: string[] = []
+            for t in inst.rows("tags") {
+                if t.asText() != "" { rawTags.push(t.asText()) }
+            }
+            tags := ciTagsFromStrings(rawTags)
+            if !tags.get(tagKey).exists() { continue }
+            status := toUpper(inst.text("status"))
+            live := status != "SHUTOFF" && status != "STOPPING" && status != "STOPPED"
+            var entry = Json {
+                handle: handleOf(inst.text("id"), region),
+                tags,
+                live
+            }
+            if inst.text("created_at") != "" {
+                entry = entry.set("createdAt", jsonValue(inst.text("created_at")))
+            }
+            out.push(entry)
+        }
+    }
+    return Json { ok: true, items: out }
+}

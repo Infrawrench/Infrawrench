@@ -1,0 +1,90 @@
+import { filter } from "std/collections"
+import { max, min } from "std/math"
+import { join } from "std/str"
+import { niceAxis, num } from "../../charts/geometry"
+import { seriesColor } from "../../charts/values"
+
+// Lines of what holds until it changes, such as a price.
+
+const TOP = 8
+const LEFT = 72
+
+// What a series was at a moment: null before its first step and while it was not on sale.
+export func valueAt(points: Json[], at: number) Json {
+    var value = Json {}.get("none")
+    for point in points { if point.num("at") <= at { value = point.get("v") } }
+    return value
+}
+
+// `series` is {label, points: {at, v}[]}, in seconds, up to `end`. Returns
+// {svg, ticks, dates, left, first, last}.
+export func stepDrawing(series: Json[], end: number, zero: bool, width: number, height: number) Json {
+    shown := filter(series, (one: Json) => one.rows("points").length > 0)
+    var values: number[] = []
+    var moments: number[] = []
+    for one in shown {
+        for point in one.rows("points") {
+            moments.push(point.num("at"))
+            if point.get("v").present() { values.push(point.num("v")) }
+        }
+    }
+    if values.length == 0 { return Json {} }
+    var low = values[0]
+    var high = values[0]
+    for value in values { low = min(low, value); high = max(high, value) }
+    if low == high { low = low * 0.9; high = high * 1.1 }
+    var first = moments[0]
+    for at in moments { first = min(first, at) }
+    last := max(end, first + 1)
+    axis := niceAxis(zero ? 0 : low, high, 5)
+    right := width - 8
+    floor := height - 24
+    across := (at: number) => LEFT + (right - LEFT) * (at - first) / (last - first)
+    down := (value: number) => floor - (value - axis.low) / (axis.high - axis.low) * (floor - TOP)
+    line := (d: string, color: string, wide: string, dash: string) => "<path fill=\"none\" stroke=\"" + color + "\" stroke-width=\"" + wide + "\"" + (dash == "" ? "" : " stroke-dasharray=\"" + dash + "\"") + " d=\"" + d + "\"/>"
+    var grid = ""
+    var ticks: Json[] = []
+    for tick in axis.ticks {
+        grid = grid + "M" + LEFT + " " + num(down(tick)) + "H" + right
+        ticks.push(Json { y: down(tick), v: tick })
+    }
+    var paths = ""
+    for i, one := range shown {
+        var d: string[] = []
+        var drawing = false
+        for point in one.rows("points") {
+            x := num(across(min(point.num("at"), last)))
+            if !point.get("v").present() {
+                if drawing { d.push("H" + x) }
+                drawing = false
+                continue
+            }
+            y := num(down(point.num("v")))
+            d.push(drawing ? "H" + x + "V" + y : "M" + x + " " + y)
+            drawing = true
+        }
+        if drawing { d.push("H" + num(right)) }
+        paths = paths + line(join(d, ""), seriesColor(i), "1.5", "")
+    }
+    var dates: Json[] = []
+    for i in [0, 1, 2, 3] { dates.push(Json { x: LEFT + (right - LEFT) * i / 3, at: first + (last - first) * i / 3 }) }
+    svg := "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + width + " " + height + "\" width=\"" + width + "\" height=\"" + height + "\">" + line(grid, "#48484f", "1", "3 3") + line("M" + LEFT + " " + TOP + "V" + floor + "H" + right, "#62626a", "1", "") + paths + "</svg>"
+    return Json { svg, ticks, dates, left: LEFT, right, first, last }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+    import { jsonValue } from "std/json"
+
+    [test]
+    func a_line_breaks_where_nothing_was_sold() {
+        points := [Json { at: 0, v: 1 }, Json { at: 50, v: jsonValue(null) }, Json { at: 75, v: 2 }]
+        drawn := stepDrawing([Json { label: "a", points }], 100, true, 180, 132)
+        assert(contains(drawn.text("svg"), "M72 58H122M147 8H172"))
+        assert(!valueAt(points, 60).present())
+        assertEq(valueAt(points, 80).asNum() + valueAt(points, 49).asNum(), 3)
+        assertEq(stepDrawing([], 100, true, 180, 132).text("svg"), "")
+    }
+}

@@ -1,0 +1,106 @@
+import { max, min } from "std/math"
+import { dict, Dict } from "std/collections"
+import { split } from "std/str"
+
+struct Line {
+    kind: string
+    text: string
+}
+
+func lines(text: string) string[] {
+    if text == "" { return [] }
+    return split(text,"\n")
+}
+
+// Avoid repeated comparisons of long lines inside the LCS table.
+func identifiers(rows: string[], ids: Dict<number>) number[] {
+    var result: number[] = []
+    for row in rows {
+        if !ids.has(row) { ids.put(row,ids.size()) }
+        result.push(ids.getOr(row,0))
+    }
+    return result
+}
+
+// Above the desktop's cell limit, keep the common edges and replace
+// the middle. Large logs must not allocate a quadratic table.
+func largeDiff(a: string[], b: string[]) Line[] {
+    var result: Line[] = []
+    common := min(a.length,b.length)
+    var first = 0
+    var last = 0
+    for first < common && a[first] == b[first] {
+        result.push(Line { kind: "same", text: a[first] })
+        first++
+    }
+    for last < common - first && a[a.length-1-last] == b[b.length-1-last] { last++ }
+    for i := first; i < a.length - last; i++ { result.push(Line { kind: "removed", text: a[i] }) }
+    for i := first; i < b.length - last; i++ { result.push(Line { kind: "added", text: b[i] }) }
+    for i := a.length - last; i < a.length; i++ { result.push(Line { kind: "same", text: a[i] }) }
+    return result
+}
+
+func changes(a: string[], b: string[]) Line[] {
+    n := a.length
+    m := b.length
+    if n == 0 || m == 0 || (n+1)*(m+1) > 4194304 { return largeDiff(a,b) }
+    ids := dict<number>()
+    left := identifiers(a,ids)
+    right := identifiers(b,ids)
+    // Append suffix lengths from the bottom right, preferring removals
+    // over additions for equal-length alternatives.
+    var lengths: number[] = []
+    width := m + 1
+    for i := 0; i <= n; i++ {
+        for j := 0; j <= m; j++ {
+            k := lengths.length
+            if i == 0 || j == 0 {
+                lengths.push(0)
+            } else if left[n-i] == right[m-j] {
+                lengths.push(lengths[k-width-1]+1)
+            } else {
+                lengths.push(max(lengths[k-width],lengths[k-1]))
+            }
+        }
+    }
+    var result: Line[] = []
+    var i = 0
+    var j = 0
+    for i < n || j < m {
+        index := (n-i)*width + m-j
+        if i < n && j < m && left[i] == right[j] {
+            result.push(Line { kind: "same", text: a[i] })
+            i++
+            j++
+        } else if j == m || (i < n && lengths[index-width] >= lengths[index-1]) {
+            result.push(Line { kind: "removed", text: a[i] })
+            i++
+        } else {
+            result.push(Line { kind: "added", text: b[j] })
+            j++
+        }
+    }
+    return result
+}
+
+func omitted(count: number) Json {
+    return Json { type: "skipped", line: "⋯ " + count + " unchanged line" + (count == 1 ? "" : "s") + " ⋯" }
+}
+
+export func compactDiff(base: string, other: string) Json[] {
+    diff := changes(lines(base),lines(other))
+    var result: Json[] = []
+    var skipped = 0
+    for i, item := range diff {
+        var keep = false
+        for j := max(0,i-2); j <= min(diff.length-1,i+2); j++ {
+            if diff[j].kind != "same" { keep = true; break }
+        }
+        if !keep { skipped++; continue }
+        if skipped > 0 { result.push(omitted(skipped)); skipped = 0 }
+        prefix := item.kind == "added" ? "+ " : item.kind == "removed" ? "- " : "  "
+        result.push(Json { type: item.kind, line: prefix + item.text })
+    }
+    if skipped > 0 { result.push(omitted(skipped)) }
+    return result
+}

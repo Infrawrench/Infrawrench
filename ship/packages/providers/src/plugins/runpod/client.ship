@@ -1,0 +1,1245 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, indexOf, substring, len, replace } from "std/str"
+import { round, finite, fixed } from "std/math"
+import { now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { includes, dict } from "std/collections"
+import { buildCostEstimate, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    runpodApiConfig,
+    runpodGet,
+    runpodPost,
+    runpodPut,
+    runpodPatch,
+    runpodDelete,
+    runpodListAll,
+    runpodGraphql,
+    runpodServerless,
+    createdPod
+} from "./api"
+import {
+    runpodCiPreflight,
+    runpodCiStart,
+    runpodCiStatus,
+    runpodCiTeardown,
+    runpodCiListTagged
+} from "./ci_executor"
+import { fetchRunpodCostData } from "./cost_data"
+import { anySentinel, noneSentinel, buildCreateConfigFromData } from "./create_config"
+import { runpodInstancePricing } from "./instance_pricing"
+import {
+    externalOf,
+    mapEndpoint,
+    mapNetworkVolume,
+    mapPod,
+    mapRegistryAuth,
+    mapSshKey,
+    mapTemplate,
+    scalingValue,
+    splitList,
+    volumeUsers
+} from "./mappers"
+import { renderRunpodDetail, renderRunpodSidebarItem } from "./render"
+import { fingerprintId, parseSshKeys, sshFingerprint, sshKeyLine } from "./ssh_keys"
+
+const CACHE_TTL_MS = 60000
+const HOURS_PER_MONTH = 730
+const OFFICIAL_TEMPLATE_PAGES = 10
+const MIN_VOLUME_GB = 10
+
+const PODS_EXTRAS_QUERY = "query RunpodPodExtras {\n  myself {\n    pods {\n      id\n      adjustedCostPerHr\n      lastStatusChange\n      machine { location gpuDisplayName maintenanceStart maintenanceEnd maintenanceNote }\n      runtime {\n        uptimeInSeconds\n        container { cpuPercent memoryPercent }\n        gpus { id gpuUtilPercent memoryUtilPercent }\n        ports { ip isIpPublic privatePort publicPort type }\n      }\n    }\n  }\n}"
+
+const TEMPLATES_EXTRAS_QUERY = "query RunpodTemplateExtras {\n  myself { podTemplates { id readme earned } }\n}"
+
+const ACCOUNT_QUERY = "query RunpodAccount {\n  myself {\n    id\n    clientBalance\n    currentSpendPerHr\n    spendLimit\n    maxServerlessConcurrency\n    underBalance\n  }\n}"
+
+const SAVINGS_PLANS_QUERY = "query RunpodSavingsPlans {\n  myself {\n    savingsPlans { id costPerHr upfrontCost startTime endTime gpuTypeId podId planLength savingsPlanType }\n  }\n}"
+
+func strVal(fields: Json, key: string) string {
+    if fields.kind() != "object" { return "" }
+    v := fields.get(key)
+    if !v.present() { return "" }
+    return trim(v.asText())
+}
+
+func parseNum(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    parsed := readJson(t)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+func intOpt(fields: Json, key: string) Json {
+    if fields.kind() != "object" || !fields.get(key).present() { return jsonValue(null) }
+    parsed := parseNum(fields.get(key).asText())
+    if parsed.kind() == "number" {
+        return jsonValue(round(parsed.asNum()))
+    }
+    return jsonValue(null)
+}
+
+func intWithDefault(fields: Json, key: string, fallback: number) number {
+    v := intOpt(fields, key)
+    return v.kind() == "number" ? v.asNum() : fallback
+}
+
+func picked(fields: Json, key: string) string {
+    s := strVal(fields, key)
+    return s == noneSentinel() || s == anySentinel() ? "" : s
+}
+
+export func parseEnv(text: string) Json {
+    var out = Json {}
+    if text == "" { return out }
+    normalized := replace(text, "\r\n", "\n")
+    for raw in split(normalized, "\n") {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        eq := indexOf(line, "=")
+        if eq <= 0 { continue }
+        k := trim(substring(line, 0, eq))
+        v := substring(line, eq + 1, len(line))
+        if k != "" {
+            out = out.set(k, jsonValue(v))
+        }
+    }
+    return out
+}
+
+export func startCommandBody(command: string) Json {
+    s := trim(command)
+    if startsWith(s, "{") {
+        return Json { args: s }
+    }
+    if testPattern("[\"'`$|&;<>(){}\\\\*?]", "", s) {
+        return Json { cmd: ["bash", "-c", s] }
+    }
+    return Json { args: s }
+}
+
+export func flashbootMode(value: string) Json {
+    if value == "true" { return Json { ok: true, mode: "FLASHBOOT", error: "" } }
+    if value == "false" { return Json { ok: true, mode: "OFF", error: "" } }
+    if value == "OFF" || value == "FLASHBOOT" || value == "PRIORITY_FLASHBOOT" {
+        return Json { ok: true, mode: value, error: "" }
+    }
+    return Json { ok: false, mode: "", error: "Runpod plugin: \"" + value + "\" is not a FlashBoot mode" }
+}
+
+func buildScaling(scalerType: string, value: number) Json {
+    if scalerType == "QUEUE_DELAY" {
+        return Json { ok: true, scaling: Json { "type": scalerType, queueDelay: value }, error: "" }
+    }
+    if scalerType == "REQUEST_COUNT" {
+        return Json { ok: true, scaling: Json { "type": scalerType, requestCount: round(value) }, error: "" }
+    }
+    return Json { ok: false, scaling: null, error: "Runpod plugin: \"" + scalerType + "\" is not a scaler" }
+}
+
+export func createRunpodClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := strVal(credentials, "apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.kind() == "object" ? credentials.text("caCert") : ""
+    cfg := runpodApiConfig(apiKey, caCert)
+    httpService := httpOf(services)
+
+    var gpuCacheAt = 0
+    var gpuCacheVal: Json[] = []
+    var hasGpuCache = false
+
+    var svGpuCacheAt = 0
+    var svGpuCacheVal: Json[] = []
+    var hasSvGpuCache = false
+
+    var cpuCacheAt = 0
+    var cpuCacheVal: Json[] = []
+    var hasCpuCache = false
+
+    var dcCacheAt = 0
+    var dcCacheVal: Json[] = []
+    var hasDcCache = false
+
+    fetchGpuCatalog := (product: string) => {
+        res := runpodGet(cfg, httpService, "/v2/catalog/gpus", Json {
+            include: "AVAILABILITY",
+            product
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        var out: Json[] = []
+        for g in res.get("body").rows("gpus") {
+            if g.text("id") != "" && (g.flag("secure") || g.flag("community")) {
+                out.push(g)
+            }
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    gpuTypes := () => {
+        if hasGpuCache && now() - gpuCacheAt < CACHE_TTL_MS {
+            return Json { ok: true, items: gpuCacheVal }
+        }
+        res := fetchGpuCatalog("POD")
+        if res.flag("ok") {
+            gpuCacheVal = res.rows("items")
+            gpuCacheAt = now()
+            hasGpuCache = true
+        }
+        return res
+    }
+
+    serverlessGpuTypes := () => {
+        if hasSvGpuCache && now() - svGpuCacheAt < CACHE_TTL_MS {
+            return Json { ok: true, items: svGpuCacheVal }
+        }
+        res := fetchGpuCatalog("SERVERLESS")
+        if res.flag("ok") {
+            svGpuCacheVal = res.rows("items")
+            svGpuCacheAt = now()
+            hasSvGpuCache = true
+        }
+        return res
+    }
+
+    cpuTypes := () => {
+        if hasCpuCache && now() - cpuCacheAt < CACHE_TTL_MS {
+            return Json { ok: true, items: cpuCacheVal }
+        }
+        res := runpodGet(cfg, httpService, "/v2/catalog/cpus", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        items := res.get("body").rows("cpus")
+        cpuCacheVal = items
+        cpuCacheAt = now()
+        hasCpuCache = true
+        return Json { ok: true, items }
+    }
+
+    dataCenters := () => {
+        if hasDcCache && now() - dcCacheAt < CACHE_TTL_MS {
+            return Json { ok: true, items: dcCacheVal }
+        }
+        res := runpodGet(cfg, httpService, "/v2/catalog/datacenters", Json {
+            include: "GPU_AVAILABILITY"
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        items := res.get("body").rows("dataCenters")
+        dcCacheVal = items
+        dcCacheAt = now()
+        hasDcCache = true
+        return Json { ok: true, items }
+    }
+
+    listRawPods := () => { return runpodListAll(cfg, httpService, "/v2/pods", "pods") }
+    listRawEndpoints := () => { return runpodListAll(cfg, httpService, "/v2/serverless", "endpoints") }
+    listRawTemplates := () => { return runpodListAll(cfg, httpService, "/v2/templates", "templates") }
+    listRawVolumes := () => { return runpodListAll(cfg, httpService, "/v2/network-volumes", "networkVolumes") }
+
+    listRawRegistries := () => {
+        res := runpodGet(cfg, httpService, "/v2/registries", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        if body.kind() != "object" || body.get("registries").kind() != "array" {
+            return Json { ok: false, items: [], error: "Runpod answered /v2/registries with no list of registries" }
+        }
+        return Json { ok: true, items: body.get("registries") }
+    }
+
+    officialTemplates := () => {
+        var templates: Json[] = []
+        var cursor = ""
+        var page = 0
+        for page < OFFICIAL_TEMPLATE_PAGES {
+            var q = Json { source: "official" }
+            if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+            res := runpodGet(cfg, httpService, "/v2/catalog/templates", q)
+            if !res.flag("ok") { break }
+            body := res.get("body")
+            for t in body.rows("templates") {
+                templates.push(t)
+            }
+            pag := body.get("pagination")
+            nextCursor := pag.kind() == "object" ? pag.text("nextCursor") : ""
+            hasMore := pag.kind() == "object" && pag.flag("hasNextPage")
+            if !hasMore || nextCursor == "" { break }
+            cursor = nextCursor
+            page = page + 1
+        }
+        return templates
+    }
+
+    templatesForPicker := () => {
+        ownRes := listRawTemplates()
+        var out: Json[] = []
+        if ownRes.flag("ok") {
+            for t in ownRes.rows("items") { out.push(t) }
+        }
+        for t in officialTemplates() {
+            out.push(t.set("official", jsonValue(true)))
+        }
+        return out
+    }
+
+    podExtrasMap := () => {
+        res := runpodGraphql(cfg, httpService, PODS_EXTRAS_QUERY, Json {})
+        if !res.flag("ok") { return Json {} }
+        myself := res.get("data").get("myself")
+        if myself.kind() != "object" { return Json {} }
+        var out = Json {}
+        for p in myself.rows("pods") {
+            pid := p.text("id")
+            if pid != "" { out = out.set(pid, p) }
+        }
+        return out
+    }
+
+    templateExtrasMap := () => {
+        res := runpodGraphql(cfg, httpService, TEMPLATES_EXTRAS_QUERY, Json {})
+        if !res.flag("ok") { return Json {} }
+        myself := res.get("data").get("myself")
+        if myself.kind() != "object" { return Json {} }
+        var out = Json {}
+        for t in myself.rows("podTemplates") {
+            tid := t.text("id")
+            if tid != "" { out = out.set(tid, t) }
+        }
+        return out
+    }
+
+    endpointHealth := (ep: Json) => {
+        if ep.text("type") == "LOAD_BALANCER" { return jsonValue(null) }
+        res := runpodServerless(cfg, httpService, ep.text("id"), "health", "GET")
+        if !res.flag("ok") { return jsonValue(null) }
+        return res.get("body")
+    }
+
+    readSshKeys := () => {
+        res := runpodGet(cfg, httpService, "/v2/account/ssh-keys", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, keys: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        if body.kind() != "object" || body.get("keys").kind() != "array" {
+            return Json { ok: false, keys: [], error: "Runpod answered /v2/account/ssh-keys with no list of keys" }
+        }
+        return Json { ok: true, keys: parseSshKeys(body.get("keys")) }
+    }
+
+    writeSshKeys := (keys: string[]) => {
+        return runpodPut(cfg, httpService, "/v2/account/ssh-keys", Json { keys })
+    }
+
+    listSshKeys := (accountId: string) => {
+        keysRes := readSshKeys()
+        if !keysRes.flag("ok") {
+            return Json { ok: false, items: [], error: keysRes.text("error") }
+        }
+        seen := dict<bool>()
+        var out: Json[] = []
+        for k in keysRes.rows("keys") {
+            fp := sshFingerprint(k.text("blob"))
+            fid := fingerprintId(fp)
+            if seen.has(fid) { continue }
+            seen.put(fid, true)
+            out.push(mapSshKey(k, fp, fid, accountId))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "pod" {
+            podsRes := listRawPods()
+            if !podsRes.flag("ok") { return Json { ok: false, items: [], error: podsRes.text("error") } }
+            extras := podExtrasMap()
+            var out: Json[] = []
+            for p in podsRes.rows("items") {
+                out.push(mapPod(p, accountId, extras.get(p.text("id"))))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "serverless-endpoint" {
+            epRes := listRawEndpoints()
+            if !epRes.flag("ok") { return Json { ok: false, items: [], error: epRes.text("error") } }
+            catRes := gpuTypes()
+            var catalog: Json[] = []
+            if catRes.flag("ok") { catalog = catRes.rows("items") }
+            var out: Json[] = []
+            for e in epRes.rows("items") {
+                out.push(mapEndpoint(e, accountId, endpointHealth(e), catalog))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "template" {
+            tRes := listRawTemplates()
+            if !tRes.flag("ok") { return Json { ok: false, items: [], error: tRes.text("error") } }
+            extras := templateExtrasMap()
+            var out: Json[] = []
+            for t in tRes.rows("items") {
+                out.push(mapTemplate(t, accountId, extras.get(t.text("id"))))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "network-volume" {
+            vRes := listRawVolumes()
+            if !vRes.flag("ok") { return Json { ok: false, items: [], error: vRes.text("error") } }
+            podsRes := listRawPods()
+            epRes := listRawEndpoints()
+            hasUsers := podsRes.flag("ok") && epRes.flag("ok")
+            users := hasUsers ? volumeUsers(podsRes.rows("items"), epRes.rows("items")) : Json {}
+            var out: Json[] = []
+            for v in vRes.rows("items") {
+                out.push(mapNetworkVolume(v, accountId, users, hasUsers))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "container-registry-auth" {
+            rRes := listRawRegistries()
+            if !rRes.flag("ok") { return Json { ok: false, items: [], error: rRes.text("error") } }
+            var out: Json[] = []
+            for a in rRes.rows("items") {
+                out.push(mapRegistryAuth(a, accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "ssh-key" {
+            return listSshKeys(accountId)
+        }
+        return Json { ok: false, items: [], error: "Runpod plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "pod" {
+            res := runpodGet(cfg, httpService, "/v2/pods/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            extras := podExtrasMap()
+            return Json { ok: true, item: mapPod(res.get("body"), accountId, extras.get(id)) }
+        }
+        if typeId == "serverless-endpoint" {
+            res := runpodGet(cfg, httpService, "/v2/serverless/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            ep := res.get("body")
+            catRes := gpuTypes()
+            var catalog: Json[] = []
+            if catRes.flag("ok") { catalog = catRes.rows("items") }
+            return Json { ok: true, item: mapEndpoint(ep, accountId, endpointHealth(ep), catalog) }
+        }
+        if typeId == "template" {
+            res := runpodGet(cfg, httpService, "/v2/templates/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            extras := templateExtrasMap()
+            return Json { ok: true, item: mapTemplate(res.get("body"), accountId, extras.get(id)) }
+        }
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") {
+            return Json { ok: false, item: null, error: listRes.text("error") }
+        }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, item: null, error: "Runpod plugin: resource " + typeId + "/" + id + " not found" }
+    }
+
+    podCreateBody := (fields: Json) => {
+        isCpu := strVal(fields, "computeType") == "CPU"
+        template := picked(fields, "templateId")
+        image := strVal(fields, "imageName")
+        if template == "" && image == "" {
+            return Json { ok: false, body: null, error: "Runpod plugin: choose a template or enter a container image" }
+        }
+        dc := picked(fields, "dataCenterId")
+        vol := picked(fields, "networkVolumeId")
+        auth := picked(fields, "containerRegistryAuthId")
+        var env = parseEnv(fields.text("env"))
+        sshKey := strVal(fields, "sshPublicKey")
+        if sshKey != "" && env.text("PUBLIC_KEY") == "" {
+            env = env.set("PUBLIC_KEY", jsonValue(sshKey))
+        }
+        mountPath := strVal(fields, "volumeMountPath") != "" ? strVal(fields, "volumeMountPath") : "/workspace"
+        diskGb := intWithDefault(fields, "volumeInGb", 0)
+        if !isCpu && vol == "" && diskGb != 0 && diskGb < MIN_VOLUME_GB {
+            return Json { ok: false, body: null, error: "Runpod plugin: a pod volume is at least " + MIN_VOLUME_GB + " GB, or 0 for none" }
+        }
+
+        var placement: string[] = []
+        if dc != "" {
+            placement.push(dc)
+        } else if vol != "" {
+            volRes := runpodGet(cfg, httpService, "/v2/network-volumes/" + pathEncode(vol), Json {})
+            if !volRes.flag("ok") {
+                return Json { ok: false, body: null, error: volRes.text("error") }
+            }
+            vdc := volRes.get("body").text("dataCenter")
+            if vdc != "" { placement.push(vdc) }
+        }
+
+        ports := splitList(fields.text("ports"))
+        podName := strVal(fields, "name") != "" ? strVal(fields, "name") : "my pod"
+        var body = Json {
+            name: podName,
+            cloud: strVal(fields, "cloudType") == "COMMUNITY" ? "COMMUNITY" : "SECURE",
+            disk: intWithDefault(fields, "containerDiskInGb", 50),
+            startSsh: true
+        }
+        if image != "" { body = body.set("image", jsonValue(image)) }
+        if template != "" { body = body.set("templateId", jsonValue(template)) }
+        if placement.length > 0 { body = body.set("dataCenterIds", jsonValue(placement)) }
+        if auth != "" { body = body.set("registry", jsonValue(auth)) }
+        if env.keys().length > 0 { body = body.set("env", env) }
+        if ports.length > 0 {
+            body = body.set("ports", jsonValue(ports))
+            body = body.set("startJupyter", jsonValue(includes(ports, "8888/http")))
+        }
+        if vol != "" {
+            body = body.set("mounts", Json { network: [Json { volumeId: vol, path: mountPath }] })
+        } else if !isCpu && diskGb > 0 {
+            body = body.set("mounts", Json { persistent: Json { size: diskGb, path: mountPath } })
+        }
+        if isCpu {
+            flavor := strVal(fields, "cpuFlavorId") != "" ? strVal(fields, "cpuFlavorId") : "cpu3c"
+            body = body.set("cpu", Json { id: flavor, vcpuCount: intWithDefault(fields, "vcpuCount", 2) })
+        } else {
+            gpu := strVal(fields, "gpuTypeId")
+            if gpu == "" {
+                return Json { ok: false, body: null, error: "Runpod plugin: choose a GPU type" }
+            }
+            body = body.set("gpu", Json { id: gpu, count: intWithDefault(fields, "gpuCount", 1) })
+        }
+        return Json { ok: true, body }
+    }
+
+    endpointCreateBody := (fields: Json) => {
+        isCpu := strVal(fields, "computeType") == "CPU"
+        dc := picked(fields, "dataCenterId")
+        vol := picked(fields, "networkVolumeId")
+        template := picked(fields, "templateId")
+        image := strVal(fields, "imageName")
+        pool := strVal(fields, "gpuPool")
+        if template == "" && image == "" {
+            return Json { ok: false, body: null, error: "Runpod plugin: choose a template or enter a container image" }
+        }
+        if !isCpu && pool == "" {
+            return Json { ok: false, body: null, error: "Runpod plugin: choose a GPU pool" }
+        }
+        routing := strVal(fields, "endpointType") == "LOAD_BALANCER" ? "LOAD_BALANCER" : "QUEUE"
+        scaler := strVal(fields, "scalerType") != "" ? strVal(fields, "scalerType") : "QUEUE_DELAY"
+        if routing == "LOAD_BALANCER" && scaler != "REQUEST_COUNT" {
+            return Json { ok: false, body: null, error: "Runpod plugin: a load balancing endpoint scales on request count" }
+        }
+        svParsed := parseNum(strVal(fields, "scalerValue"))
+        svNum := svParsed.kind() == "number" ? svParsed.asNum() : 4
+        scRes := buildScaling(scaler, svNum)
+        if !scRes.flag("ok") {
+            return Json { ok: false, body: null, error: scRes.text("error") }
+        }
+        fbRaw := strVal(fields, "flashboot") != "" ? strVal(fields, "flashboot") : "FLASHBOOT"
+        fbRes := flashbootMode(fbRaw)
+        if !fbRes.flag("ok") {
+            return Json { ok: false, body: null, error: fbRes.text("error") }
+        }
+
+        noIdle := routing == "QUEUE" && scaler == "REQUEST_COUNT"
+        var workers = Json {
+            min: intWithDefault(fields, "workersMin", 0),
+            max: intWithDefault(fields, "workersMax", 3)
+        }
+        if !noIdle {
+            workers = workers.set("idleTimeout", jsonValue(intWithDefault(fields, "idleTimeout", 5)))
+        }
+        var body = Json {
+            name: strVal(fields, "name"),
+            "type": routing,
+            scaling: scRes.get("scaling"),
+            workers,
+            timeout: intWithDefault(fields, "executionTimeoutMs", 300000),
+            flashboot: fbRes.text("mode")
+        }
+        if template != "" { body = body.set("templateId", jsonValue(template)) }
+        if image != "" { body = body.set("image", jsonValue(image)) }
+        if dc != "" { body = body.set("dataCenterIds", jsonValue([dc])) }
+        if vol != "" { body = body.set("mounts", Json { network: [Json { volumeId: vol }] }) }
+        if isCpu {
+            flavor := strVal(fields, "cpuFlavorId") != "" ? strVal(fields, "cpuFlavorId") : "cpu3c"
+            body = body.set("cpu", [Json { id: flavor, vcpuCount: intWithDefault(fields, "vcpuCount", 2) }])
+        } else {
+            body = body.set("gpu", Json { pools: [pool], count: intWithDefault(fields, "gpuCount", 1) })
+        }
+        return Json { ok: true, body }
+    }
+
+    templateCreateBody := (fields: Json) => {
+        auth := picked(fields, "containerRegistryAuthId")
+        start := strVal(fields, "startCommand")
+        env := parseEnv(fields.text("env"))
+        serverless := strVal(fields, "isServerless") == "true"
+        diskGb := intWithDefault(fields, "volumeInGb", 0)
+        if !serverless && diskGb != 0 && diskGb < MIN_VOLUME_GB {
+            return Json { ok: false, body: null, error: "Runpod plugin: a template volume is at least " + MIN_VOLUME_GB + " GB, or 0 for none" }
+        }
+        cat := strVal(fields, "category")
+        category := cat == "AMD" || cat == "CPU" ? cat : "NVIDIA"
+        var body = Json {
+            name: strVal(fields, "name"),
+            image: strVal(fields, "imageName"),
+            serverless,
+            category,
+            disk: intWithDefault(fields, "containerDiskInGb", 50),
+            ports: splitList(fields.text("ports"))
+        }
+        if !serverless && diskGb > 0 {
+            mp := strVal(fields, "volumeMountPath") != "" ? strVal(fields, "volumeMountPath") : "/workspace"
+            body = body.set("mounts", Json { persistent: Json { size: diskGb, path: mp } })
+        }
+        if start != "" {
+            body = body.merge(startCommandBody(start))
+        }
+        if env.keys().length > 0 { body = body.set("env", env) }
+        if auth != "" { body = body.set("registry", jsonValue(auth)) }
+        return Json { ok: true, body }
+    }
+
+    podMountChanges := (id: string, fields: Json) => {
+        hasPath := fields.get("volumeMountPath").exists()
+        pathVal := hasPath ? strVal(fields, "volumeMountPath") : ""
+        sizeVal := intOpt(fields, "volumeGb")
+        hasSize := sizeVal.kind() == "number"
+
+        podRes := runpodGet(cfg, httpService, "/v2/pods/" + pathEncode(id), Json {})
+        if !podRes.flag("ok") {
+            return Json { ok: false, mounts: null, error: podRes.text("error") }
+        }
+        pod := podRes.get("body")
+        mounts := pod.get("mounts")
+        var netList: Json[] = []
+        if mounts.kind() == "object" { netList = mounts.rows("network") }
+        hasPersistent := mounts.kind() == "object" && mounts.get("persistent").kind() == "object"
+
+        if netList.length > 0 && !hasPersistent && !hasSize {
+            var entry = Json { volumeId: netList[0].text("volumeId") }
+            if pathVal != "" { entry = entry.set("path", jsonValue(pathVal)) }
+            return Json { ok: true, mounts: Json { network: [entry] } }
+        }
+        if hasSize && sizeVal.asNum() < MIN_VOLUME_GB {
+            return Json {
+                ok: false,
+                mounts: null,
+                error: "Runpod plugin: a pod volume is at least " + MIN_VOLUME_GB + " GB and Runpod cannot remove one"
+            }
+        }
+        var persistent = Json {}
+        if hasSize { persistent = persistent.set("size", sizeVal) }
+        if pathVal != "" { persistent = persistent.set("path", jsonValue(pathVal)) }
+        return Json { ok: true, mounts: Json { persistent } }
+    }
+
+    fetchAccount := () => {
+        res := runpodGraphql(cfg, httpService, ACCOUNT_QUERY, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), myself: null, error: res.text("error") }
+        }
+        return Json { ok: true, status: 200, myself: res.get("data").get("myself") }
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+    caps.put("fetchCommitments", (_args: Json[]) => {
+        res := runpodGraphql(cfg, httpService, SAVINGS_PLANS_QUERY, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        myself := res.get("data").get("myself")
+        var plans: Json[] = []
+        if myself.kind() == "object" { plans = myself.rows("savingsPlans") }
+        nowMs := now()
+        var out: Json[] = []
+        for p in plans {
+            pid := p.text("id")
+            startTime := p.text("startTime")
+            if pid == "" || startTime == "" { continue }
+            endTime := p.text("endTime")
+            startMs := isoMillis(startTime)
+            endMs := endTime != "" ? isoMillis(endTime) : (0 - 1)
+            hasStart := finite(startMs)
+            hasEnd := endTime != "" && finite(endMs)
+            state := hasStart && startMs > nowMs ? "queued" : (hasEnd && endMs < nowMs ? "expired" : "active")
+            termDays := hasStart && hasEnd ? round((endMs - startMs) / 86400000) : 0
+
+            desc := "Savings plan" +
+                (p.text("gpuTypeId") != "" ? " for " + p.text("gpuTypeId") : "") +
+                (p.text("planLength") != "" ? " (" + p.text("planLength") + ")" : "")
+
+            var rec = Json {
+                id: pid,
+                kind: "savings_plan",
+                description: desc,
+                startDate: startTime,
+                paymentOption: "all_upfront",
+                currency: "USD",
+                state
+            }
+            if p.text("podId") != "" { rec = rec.set("scope", jsonValue("Pod " + p.text("podId"))) }
+            if endTime != "" { rec = rec.set("endDate", jsonValue(endTime)) }
+            if termDays != 0 { rec = rec.set("termDays", jsonValue(termDays)) }
+            if p.get("upfrontCost").kind() == "number" { rec = rec.set("upfrontAmount", p.get("upfrontCost")) }
+            if p.get("costPerHr").kind() == "number" { rec = rec.set("hourlyCommitmentAmount", p.get("costPerHr")) }
+            out.push(rec)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+    caps.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := runpodCiPreflight(cfg, httpService, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+    caps.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := runpodCiStart(cfg, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+    caps.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := runpodCiStatus(cfg, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("status"))
+    })
+    caps.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := runpodCiTeardown(cfg, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+    caps.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := runpodCiListTagged(cfg, httpService, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            outputs := res.get("item").get("resolvedOutputs")
+            return ClientReply.Ok(jsonValue(outputs.kind() == "object" ? outputs.text(outputKey) : ""))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            var data = Json {}
+            if typeId == "pod" {
+                gRes := gpuTypes()
+                cRes := cpuTypes()
+                dRes := dataCenters()
+                vRes := listRawVolumes()
+                aRes := listRawRegistries()
+                data = Json {
+                    gpus: gRes.flag("ok") ? gRes.get("items") : jsonValue([]),
+                    cpus: cRes.flag("ok") ? cRes.get("items") : jsonValue([]),
+                    dcs: dRes.flag("ok") ? dRes.get("items") : jsonValue([]),
+                    templates: templatesForPicker(),
+                    volumes: vRes.flag("ok") ? vRes.get("items") : jsonValue([]),
+                    auths: aRes.flag("ok") ? aRes.get("items") : jsonValue([])
+                }
+            } else if typeId == "serverless-endpoint" {
+                gRes := serverlessGpuTypes()
+                cRes := cpuTypes()
+                dRes := dataCenters()
+                tRes := listRawTemplates()
+                vRes := listRawVolumes()
+                data = Json {
+                    gpus: gRes.flag("ok") ? gRes.get("items") : jsonValue([]),
+                    cpus: cRes.flag("ok") ? cRes.get("items") : jsonValue([]),
+                    dcs: dRes.flag("ok") ? dRes.get("items") : jsonValue([]),
+                    templates: tRes.flag("ok") ? tRes.get("items") : jsonValue([]),
+                    volumes: vRes.flag("ok") ? vRes.get("items") : jsonValue([])
+                }
+            } else if typeId == "template" {
+                aRes := listRawRegistries()
+                data = Json { auths: aRes.flag("ok") ? aRes.get("items") : jsonValue([]) }
+            } else if typeId == "network-volume" {
+                dRes := dataCenters()
+                data = Json { dcs: dRes.flag("ok") ? dRes.get("items") : jsonValue([]) }
+            }
+            res := buildCreateConfigFromData(typeId, data)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            name := strVal(fields, "name")
+
+            if typeId == "pod" {
+                bRes := podCreateBody(fields)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                res := runpodPost(cfg, httpService, "/v2/pods", bRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                cPod := createdPod(res.get("body"))
+                if !cPod.flag("ok") { return ClientReply.Err(cPod.text("error"), 0) }
+                return ClientReply.Ok(mapPod(cPod.get("pod"), accountId, jsonValue(null)))
+            }
+            if typeId == "serverless-endpoint" {
+                bRes := endpointCreateBody(fields)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                res := runpodPost(cfg, httpService, "/v2/serverless", bRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapEndpoint(res.get("body"), accountId, jsonValue(null), []))
+            }
+            if typeId == "template" {
+                bRes := templateCreateBody(fields)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                res := runpodPost(cfg, httpService, "/v2/templates", bRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapTemplate(res.get("body"), accountId, jsonValue(null)))
+            }
+            if typeId == "network-volume" {
+                tier := strVal(fields, "storageType")
+                var body = Json {
+                    name,
+                    dataCenter: strVal(fields, "dataCenterId"),
+                    size: intWithDefault(fields, "size", 50)
+                }
+                if tier == "STANDARD" || tier == "HIGH_PERFORMANCE" {
+                    body = body.set("type", jsonValue(tier))
+                }
+                res := runpodPost(cfg, httpService, "/v2/network-volumes", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapNetworkVolume(res.get("body"), accountId, Json {}, true))
+            }
+            if typeId == "container-registry-auth" {
+                res := runpodPost(cfg, httpService, "/v2/registries", Json {
+                    name,
+                    username: strVal(fields, "username"),
+                    password: fields.text("password")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRegistryAuth(res.get("body"), accountId))
+            }
+            if typeId == "ssh-key" {
+                parsedList := parseSshKeys(jsonValue(strVal(fields, "publicKey")))
+                if parsedList.length == 0 {
+                    return ClientReply.Err("Runpod plugin: that is not an OpenSSH public key", 0)
+                }
+                parsed := parsedList[0]
+                comment := parsed.text("comment") != "" ? parsed.text("comment") : name
+                line := parsed.text("comment") != "" || name == "" ? parsed.text("line") : parsed.text("type") + " " + parsed.text("blob") + " " + name
+                existingRes := readSshKeys()
+                if !existingRes.flag("ok") { return ClientReply.Err(existingRes.text("error"), 0) }
+                existing := existingRes.rows("keys")
+                fp := sshFingerprint(parsed.text("blob"))
+                var exists = false
+                var allLines: string[] = []
+                for k in existing {
+                    if sshFingerprint(k.text("blob")) == fp { exists = true }
+                    allLines.push(sshKeyLine(k))
+                }
+                if !exists {
+                    allLines.push(sshKeyLine(parsed.set("comment", jsonValue(comment))))
+                    wRes := writeSshKeys(allLines)
+                    if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+                }
+                fullKey := parsed.set("line", jsonValue(line)).set("comment", jsonValue(comment))
+                return ClientReply.Ok(mapSshKey(fullKey, fp, fingerprintId(fp), accountId))
+            }
+            return ClientReply.Err("Runpod plugin: cannot create \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            rawId := externalOf(resourceId)
+            id := pathEncode(rawId)
+
+            if typeId == "pod" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(strVal(fields, "name"))) }
+                if fields.get("imageName").exists() { body = body.set("image", jsonValue(strVal(fields, "imageName"))) }
+                if fields.get("containerDiskGb").exists() {
+                    d := intOpt(fields, "containerDiskGb")
+                    if d.kind() == "number" { body = body.set("disk", d) }
+                }
+                if fields.get("ports").exists() { body = body.set("ports", jsonValue(splitList(fields.text("ports")))) }
+                if fields.get("locked").exists() { body = body.set("locked", jsonValue(fields.text("locked") == "true")) }
+                if fields.get("volumeGb").exists() || fields.get("volumeMountPath").exists() {
+                    mRes := podMountChanges(rawId, fields)
+                    if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                    body = body.set("mounts", mRes.get("mounts"))
+                }
+                if body.keys().length > 0 {
+                    pRes := runpodPatch(cfg, httpService, "/v2/pods/" + id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            if typeId == "serverless-endpoint" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(strVal(fields, "name"))) }
+                if fields.get("imageName").exists() { body = body.set("image", jsonValue(strVal(fields, "imageName"))) }
+                if fields.get("executionTimeoutMs").exists() {
+                    t := intOpt(fields, "executionTimeoutMs")
+                    if t.kind() == "number" { body = body.set("timeout", t) }
+                }
+                if fields.get("flashboot").exists() {
+                    fbRes := flashbootMode(fields.text("flashboot"))
+                    if !fbRes.flag("ok") { return ClientReply.Err(fbRes.text("error"), 0) }
+                    body = body.set("flashboot", jsonValue(fbRes.text("mode")))
+                }
+                hasWorkers := fields.get("workersMin").exists() || fields.get("workersMax").exists() || fields.get("idleTimeout").exists()
+                hasScaler := fields.get("scalerType").exists() || fields.get("scalerValue").exists()
+                if hasWorkers || hasScaler {
+                    curRes := runpodGet(cfg, httpService, "/v2/serverless/" + id, Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    current := curRes.get("body")
+                    curScaling := current.get("scaling")
+                    scalerType := strVal(fields, "scalerType") != "" ? strVal(fields, "scalerType") :
+                        (curScaling.kind() == "object" && curScaling.text("type") != "" ? curScaling.text("type") : "QUEUE_DELAY")
+                    if hasScaler {
+                        sv := fields.get("scalerValue").exists() ? parseNum(strVal(fields, "scalerValue")) : jsonValue(scalingValue(curScaling))
+                        svNum := sv.kind() == "number" ? sv.asNum() : 0
+                        scRes := buildScaling(scalerType, svNum)
+                        if !scRes.flag("ok") { return ClientReply.Err(scRes.text("error"), 0) }
+                        body = body.set("scaling", scRes.get("scaling"))
+                    }
+                    if hasWorkers {
+                        noIdle := current.text("type") != "LOAD_BALANCER" && scalerType == "REQUEST_COUNT"
+                        idleOpt := intOpt(fields, "idleTimeout")
+                        if noIdle && idleOpt.kind() == "number" && idleOpt.asNum() != 0 {
+                            return ClientReply.Err("Runpod plugin: idle timeout does not apply to a queue endpoint scaling on request count", 0)
+                        }
+                        curWorkers := current.get("workers")
+                        wMinOpt := intOpt(fields, "workersMin")
+                        wMaxOpt := intOpt(fields, "workersMax")
+                        var w = Json {}
+                        if wMinOpt.kind() == "number" {
+                            w = w.set("min", wMinOpt)
+                        } else if curWorkers.kind() == "object" && curWorkers.get("min").kind() == "number" {
+                            w = w.set("min", curWorkers.get("min"))
+                        }
+                        if wMaxOpt.kind() == "number" {
+                            w = w.set("max", wMaxOpt)
+                        } else if curWorkers.kind() == "object" && curWorkers.get("max").kind() == "number" {
+                            w = w.set("max", curWorkers.get("max"))
+                        }
+                        idle := idleOpt.kind() == "number" && idleOpt.asNum() != 0 ? idleOpt.asNum() : (curWorkers.kind() == "object" ? curWorkers.num("idleTimeout") : 0)
+                        if !noIdle && idle != 0 {
+                            w = w.set("idleTimeout", jsonValue(idle))
+                        }
+                        body = body.set("workers", w)
+                    }
+                }
+                if body.keys().length > 0 {
+                    pRes := runpodPatch(cfg, httpService, "/v2/serverless/" + id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            if typeId == "template" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(strVal(fields, "name"))) }
+                if fields.get("imageName").exists() { body = body.set("image", jsonValue(strVal(fields, "imageName"))) }
+                if fields.get("containerDiskGb").exists() {
+                    d := intOpt(fields, "containerDiskGb")
+                    if d.kind() == "number" { body = body.set("disk", d) }
+                }
+                if fields.get("ports").exists() { body = body.set("ports", jsonValue(splitList(fields.text("ports")))) }
+                if fields.get("isPublic").exists() { body = body.set("public", jsonValue(fields.text("isPublic") == "true")) }
+                if fields.get("startCommand").exists() {
+                    body = body.merge(startCommandBody(strVal(fields, "startCommand")))
+                }
+                if fields.get("volumeGb").exists() || fields.get("volumeMountPath").exists() {
+                    curRes := runpodGet(cfg, httpService, "/v2/templates/" + id, Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    mounts := curRes.get("body").get("mounts")
+                    pers := mounts.kind() == "object" ? mounts.get("persistent") : jsonValue(null)
+                    sizeOpt := intOpt(fields, "volumeGb")
+                    size := sizeOpt.kind() == "number" ? sizeOpt.asNum() : (pers.kind() == "object" ? pers.num("size") : 0)
+                    if size < MIN_VOLUME_GB {
+                        return ClientReply.Err("Runpod plugin: a template volume is at least " + MIN_VOLUME_GB + " GB and Runpod cannot remove one", 0)
+                    }
+                    mp := strVal(fields, "volumeMountPath") != "" ? strVal(fields, "volumeMountPath") :
+                        (pers.kind() == "object" && pers.text("path") != "" ? pers.text("path") : "/workspace")
+                    body = body.set("mounts", Json { persistent: Json { size, path: mp } })
+                }
+                if body.keys().length > 0 {
+                    pRes := runpodPatch(cfg, httpService, "/v2/templates/" + id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            if typeId == "network-volume" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(strVal(fields, "name"))) }
+                if fields.get("sizeGb").exists() {
+                    curRes := getResourceInternal(typeId, resourceId, accountId)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                    sizeOpt := intOpt(fields, "sizeGb")
+                    curSize := curRes.get("item").get("fields").num("sizeGb")
+                    if sizeOpt.kind() == "number" && sizeOpt.asNum() < curSize {
+                        return ClientReply.Err("Runpod plugin: a network volume can only grow, never shrink", 0)
+                    }
+                    if sizeOpt.kind() == "number" && sizeOpt.asNum() != curSize {
+                        body = body.set("size", sizeOpt)
+                    }
+                }
+                if body.keys().length > 0 {
+                    pRes := runpodPatch(cfg, httpService, "/v2/network-volumes/" + id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            return ClientReply.Err("Runpod plugin: cannot update \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            raw := externalOf(resourceId)
+            id := pathEncode(raw)
+
+            if typeId == "pod" {
+                res := runpodDelete(cfg, httpService, "/v2/pods/" + id)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "serverless-endpoint" {
+                res := runpodDelete(cfg, httpService, "/v2/serverless/" + id)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "template" {
+                res := runpodDelete(cfg, httpService, "/v2/templates/" + id)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "network-volume" {
+                res := runpodDelete(cfg, httpService, "/v2/network-volumes/" + id)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "container-registry-auth" {
+                res := runpodDelete(cfg, httpService, "/v2/registries/" + id)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "ssh-key" {
+                keysRes := readSshKeys()
+                if !keysRes.flag("ok") { return ClientReply.Err(keysRes.text("error"), 0) }
+                keys := keysRes.rows("keys")
+                var keep: string[] = []
+                for k in keys {
+                    fp := sshFingerprint(k.text("blob"))
+                    if fingerprintId(fp) != raw {
+                        keep.push(sshKeyLine(k))
+                    }
+                }
+                if keep.length != keys.length {
+                    wRes := writeSshKeys(keep)
+                    if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+                }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Runpod plugin: cannot delete \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            raw := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resourceId)
+            id := pathEncode(raw)
+
+            if typeId == "pod" {
+                if actionId == "start" || actionId == "stop" || actionId == "restart" {
+                    res := runpodPost(cfg, httpService, "/v2/pods/" + id + "/action", Json { action: actionId })
+                    return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                if actionId == "lock" || actionId == "unlock" {
+                    res := runpodPatch(cfg, httpService, "/v2/pods/" + id, Json { locked: actionId == "lock" })
+                    return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+                }
+            }
+            if typeId == "serverless-endpoint" && actionId == "purge-queue" {
+                res := runpodServerless(cfg, httpService, raw, "purge-queue", "POST")
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Runpod plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+        },
+        estimateCost: (typeId: string, fields: Json) => {
+            if typeId != "pod" { return ClientReply.Ok(jsonValue(null)) }
+            gpuId := strVal(fields, "gpuTypeId")
+            if gpuId == "" || strVal(fields, "computeType") == "CPU" { return ClientReply.Ok(jsonValue(null)) }
+            catRes := gpuTypes()
+            if !catRes.flag("ok") { return ClientReply.Ok(jsonValue(null)) }
+            var matched = jsonValue(null)
+            for g in catRes.rows("items") {
+                if g.text("id") == gpuId {
+                    matched = g
+                    break
+                }
+            }
+            if !matched.present() { return ClientReply.Ok(jsonValue(null)) }
+            price := matched.get("price")
+            if price.kind() != "object" { return ClientReply.Ok(jsonValue(null)) }
+            isComm := strVal(fields, "cloudType") == "COMMUNITY"
+            rateVal := isComm ? price.get("community") : price.get("secure")
+            if rateVal.kind() != "number" || rateVal.asNum() <= 0 { return ClientReply.Ok(jsonValue(null)) }
+            rate := rateVal.asNum()
+            count := intWithDefault(fields, "gpuCount", 1)
+            gpuLabel := matched.text("name") != "" ? matched.text("name") : matched.text("id")
+            est := buildCostEstimate(
+                [
+                    Json {
+                        label: "" + count + "× " + gpuLabel,
+                        monthlyAmount: rate * count * HOURS_PER_MONTH,
+                        detail: "" + HOURS_PER_MONTH + " h × " + count + " GPU × $" + fixed(rate, 2) + "/h",
+                        quantity: count,
+                        unit: "GPU"
+                    }
+                ],
+                "USD",
+                "GPU time at Runpod's list price while running; container disk and pod volume storage are billed on top."
+            )
+            if !est.present() { return ClientReply.Ok(jsonValue(null)) }
+            return ClientReply.Ok(est.set("partial", jsonValue(true)))
+        },
+        renderDetail: (resource: Json) => {
+            detail := renderRunpodDetail(resource, resourceTypes)
+            pricing := runpodInstancePricing(resource)
+            if pricing.present() && pricing.kind() == "object" {
+                return ClientReply.Ok(detail.set("instancePricing", pricing))
+            }
+            return ClientReply.Ok(detail)
+        },
+        renderSidebarItem: (resource: Json) => renderRunpodSidebarItem(resource),
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            podsRes := listRawPods()
+            epRes := listRawEndpoints()
+            volRes := listRawVolumes()
+
+            var regions = Json {}
+            var names = Json {}
+            if podsRes.flag("ok") {
+                for p in podsRes.rows("items") {
+                    pid := p.text("id")
+                    if p.text("dataCenterId") != "" { regions = regions.set(pid, jsonValue(p.text("dataCenterId"))) }
+                    if p.text("name") != "" { names = names.set(pid, jsonValue(p.text("name"))) }
+                }
+            }
+            if epRes.flag("ok") {
+                for e in epRes.rows("items") {
+                    eid := e.text("id")
+                    dcs := e.rows("dataCenterIds")
+                    if dcs.length == 1 && dcs[0].asText() != "" {
+                        regions = regions.set(eid, jsonValue(dcs[0].asText()))
+                    }
+                    if e.text("name") != "" { names = names.set(eid, jsonValue(e.text("name"))) }
+                }
+            }
+            if volRes.flag("ok") {
+                for v in volRes.rows("items") {
+                    vid := v.text("id")
+                    if v.text("dataCenter") != "" { regions = regions.set(vid, jsonValue(v.text("dataCenter"))) }
+                    if v.text("name") != "" { names = names.set(vid, jsonValue(v.text("name"))) }
+                }
+            }
+
+            res := fetchRunpodCostData(cfg, httpService, costRange, Json { regions, names })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            acctRes := fetchAccount()
+            if !acctRes.flag("ok") {
+                st := acctRes.num("status")
+                if st == 401 || st == 403 {
+                    return ClientReply.Err("Runpod refused the account balance for this API key. It needs a key with All or Read Only permission.", st)
+                }
+                return ClientReply.Err(acctRes.text("error"), st)
+            }
+            me := acctRes.get("myself")
+            if me.kind() != "object" || me.get("clientBalance").kind() != "number" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    key: "default",
+                    label: "Account balance",
+                    remaining: me.num("clientBalance"),
+                    currency: "USD"
+                }
+            ]))
+        },
+        fetchQuotas: (_opts: Json) => {
+            acctRes := fetchAccount()
+            if !acctRes.flag("ok") {
+                st := acctRes.num("status")
+                if st == 401 || st == 403 {
+                    return ClientReply.Err("Runpod refused the account limits for this API key.", st)
+                }
+                return ClientReply.Err(acctRes.text("error"), st)
+            }
+            me := acctRes.get("myself")
+            if me.kind() != "object" { return ClientReply.Ok(jsonValue([])) }
+            var out: Json[] = []
+            if me.get("spendLimit").kind() == "number" && me.num("spendLimit") > 0 {
+                usedSpend := round(me.num("currentSpendPerHr") * 100) / 100
+                out.push(Json {
+                    id: "spend-limit",
+                    service: "Account",
+                    name: "Hourly spend limit",
+                    limit: me.num("spendLimit"),
+                    used: usedSpend,
+                    unit: "USD/hour",
+                    adjustable: true
+                })
+            }
+            if me.get("maxServerlessConcurrency").kind() == "number" && me.num("maxServerlessConcurrency") > 0 {
+                epRes := listRawEndpoints()
+                var usedWorkers = 0
+                if epRes.flag("ok") {
+                    for e in epRes.rows("items") {
+                        w := e.get("workers")
+                        if w.kind() == "object" {
+                            usedWorkers = usedWorkers + w.num("max")
+                        }
+                    }
+                }
+                out.push(Json {
+                    id: "serverless-workers",
+                    service: "Serverless",
+                    name: "Max workers across endpoints",
+                    limit: me.num("maxServerlessConcurrency"),
+                    used: usedWorkers,
+                    unit: "workers",
+                    adjustable: true
+                })
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        capabilities: caps
+    }
+}

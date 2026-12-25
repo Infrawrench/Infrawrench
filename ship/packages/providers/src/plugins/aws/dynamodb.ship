@@ -1,0 +1,404 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { trim, split, len, substring, indexOf } from "std/str"
+import { finite } from "std/math"
+import { dict } from "std/collections"
+import { jsonCall } from "./transport"
+
+const KEY_SEP = "::"
+
+// Render a DynamoDB AttributeValue back to a plain Json value for display / encoding.
+func attrToJson(v: Json) Json {
+    if !v.exists() || v.kind() != "object" { return jsonValue(null) }
+    if v.get("S").exists() { return v.get("S") }
+    if v.get("N").exists() {
+        parsed := readJson(trim(v.text("N")))
+        return parsed.kind() == "number" && finite(parsed.asNum()) ? parsed : jsonValue(0)
+    }
+    if v.get("BOOL").exists() { return v.get("BOOL") }
+    if v.get("NULL").exists() { return jsonValue(null) }
+    if v.get("L").exists() {
+        var out: Json[] = []
+        for elem in v.rows("L") {
+            out.push(attrToJson(elem))
+        }
+        return jsonValue(out)
+    }
+    if v.get("M").exists() {
+        m := v.get("M")
+        var out = Json {}
+        if m.kind() == "object" {
+            for k in m.keys() {
+                out = out.set(k, attrToJson(m.get(k)))
+            }
+        }
+        return out
+    }
+    if v.get("SS").exists() { return v.get("SS") }
+    if v.get("NS").exists() {
+        var out: Json[] = []
+        for elem in v.rows("NS") {
+            parsed := readJson(trim(elem.asText()))
+            out.push(parsed.kind() == "number" && finite(parsed.asNum()) ? parsed : jsonValue(0))
+        }
+        return jsonValue(out)
+    }
+    if v.get("BS").exists() { return v.get("BS") }
+    if v.get("B").exists() { return v.get("B") }
+    return v
+}
+
+// Convert a plain Json value into a DynamoDB AttributeValue.
+func jsonToAttr(v: Json) Json {
+    k := v.kind()
+    if !v.exists() || k == "null" || k == "missing" {
+        return Json { NULL: true }
+    }
+    if k == "string" {
+        return Json { S: v.asText() }
+    }
+    if k == "number" {
+        return Json { N: "" + v.asNum() }
+    }
+    if k == "boolean" {
+        return Json { BOOL: v.asBool() }
+    }
+    if k == "array" {
+        var out: Json[] = []
+        for elem in v.list() {
+            out.push(jsonToAttr(elem))
+        }
+        return Json { L: jsonValue(out) }
+    }
+    if k == "object" {
+        var out = Json {}
+        for key in v.keys() {
+            out = out.set(key, jsonToAttr(v.get(key)))
+        }
+        return Json { M: out }
+    }
+    return Json { S: v.asText() }
+}
+
+func stringifyAttr(v: Json) string {
+    if !v.exists() || !v.present() { return "" }
+    plain := attrToJson(v)
+    k := plain.kind()
+    if !plain.exists() || k == "null" || k == "missing" { return "" }
+    if k == "string" { return plain.asText() }
+    if k == "number" { return "" + plain.asNum() }
+    if k == "boolean" { return plain.asBool() ? "true" : "false" }
+    return plain.asText()
+}
+
+func encodeKey(item: Json, schema: Json) string {
+    pk := stringifyAttr(item.get(schema.text("partitionKey")))
+    skName := schema.text("sortKey")
+    if skName == "" { return pk }
+    sk := stringifyAttr(item.get(skName))
+    return pk + KEY_SEP + sk
+}
+
+// A key is only found by a value of its own type: S, N or B.
+func keyValue(schema: Json, part: string, value: string) Json { return Json {}.set(schema.text(part) == "" ? "S" : schema.text(part), value) }
+
+func decodeKey(encoded: string, schema: Json) Json {
+    pkName := schema.text("partitionKey")
+    skName := schema.text("sortKey")
+    var keyMap = Json {}
+    if skName == "" {
+        return keyMap.set(pkName, keyValue(schema, "partitionType", encoded))
+    }
+    idx := indexOf(encoded, KEY_SEP)
+    if idx < 0 {
+        keyMap = keyMap.set(pkName, keyValue(schema, "partitionType", encoded))
+        return keyMap.set(skName, keyValue(schema, "sortType", ""))
+    }
+    keyMap = keyMap.set(pkName, keyValue(schema, "partitionType", substring(encoded, 0, idx)))
+    return keyMap.set(skName, keyValue(schema, "sortType", substring(encoded, idx + len(KEY_SEP), len(encoded))))
+}
+
+func itemToDoc(item: Json, schema: Json) Json {
+    var doc = Json {}
+    if item.kind() == "object" {
+        for k in item.keys() {
+            doc = doc.set(k, attrToJson(item.get(k)))
+        }
+    }
+    return doc.set("_name", jsonValue(encodeKey(item, schema)))
+}
+
+func describeTable(creds: Json, http: HttpHostServices, tableName: string) Json {
+    res := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.DescribeTable", Json {
+        TableName: tableName
+    })
+    if !res.flag("ok") { return res }
+    tbl := res.get("data").get("Table")
+    var partitionKey = ""
+    var sortKey = ""
+    for ks in tbl.rows("KeySchema") {
+        kt := ks.text("KeyType")
+        if kt == "HASH" && partitionKey == "" {
+            partitionKey = ks.text("AttributeName")
+        } else if kt == "RANGE" && sortKey == "" {
+            sortKey = ks.text("AttributeName")
+        }
+    }
+    if partitionKey == "" {
+        return Json { ok: false, error: "DynamoDB table " + tableName + " has no partition key" }
+    }
+    var schemaObj = Json { partitionKey }
+    if sortKey != "" {
+        schemaObj = schemaObj.set("sortKey", jsonValue(sortKey))
+    }
+    for attribute in tbl.rows("AttributeDefinitions") {
+        if attribute.text("AttributeName") == partitionKey { schemaObj = schemaObj.set("partitionType", attribute.get("AttributeType")) }
+        if attribute.text("AttributeName") == sortKey { schemaObj = schemaObj.set("sortType", attribute.get("AttributeType")) }
+    }
+    return Json {
+        ok: true,
+        schema: schemaObj,
+        itemCount: tbl.num("ItemCount")
+    }
+}
+
+func parsePromptFormArgs(args: Json[]) Json {
+    if args.length == 0 || args[0].kind() != "string" { return Json {} }
+    parsed := readJson(args[0].asText())
+    if !parsed.exists() || parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        if !v.exists() || v.kind() == "null" { continue }
+        valText := v.kind() == "string" ? v.asText() : (v.kind() == "boolean" ? (v.asBool() ? "true" : "false") : v.asText())
+        out = out.set(k, jsonValue(valText))
+    }
+    return out
+}
+
+func argNumber(args: Json[], idx: number, fallback: number) number {
+    if idx >= args.length { return fallback }
+    v := args[idx]
+    if !v.exists() || v.kind() == "null" { return fallback }
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? n : fallback
+    }
+    if v.kind() == "string" {
+        t := trim(v.asText())
+        if t == "" { return 0 }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed.asNum()
+        }
+    }
+    return fallback
+}
+
+export func executeDynamoDbCommand(
+    creds: Json,
+    http: HttpHostServices,
+    tableName: string,
+    command: string,
+    args: Json[]
+) Json {
+    if tableName == "" {
+        return Json { ok: false, error: "DynamoDB resource has no table name" }
+    }
+
+    if command == "listCollections" {
+        return Json { ok: true, data: Json { collections: [tableName] } }
+    }
+
+    if command == "countDocuments" {
+        desc := describeTable(creds, http, tableName)
+        if !desc.flag("ok") { return desc }
+        return Json { ok: true, data: Json { count: desc.num("itemCount") } }
+    }
+
+    if command == "find" {
+        skip := argNumber(args, 1, 0)
+        limit := argNumber(args, 2, 25)
+        desc := describeTable(creds, http, tableName)
+        if !desc.flag("ok") { return desc }
+        schema := desc.get("schema")
+        scanRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.Scan", Json {
+            TableName: tableName,
+            Limit: skip + limit + 1
+        })
+        if !scanRes.flag("ok") { return scanRes }
+        scanData := scanRes.get("data")
+        items := scanData.rows("Items")
+        var docs: Json[] = []
+        var idx = skip < 0 ? 0 : skip
+        endIdx := skip + limit
+        for idx < items.length && idx < endIdx {
+            docs.push(itemToDoc(items[idx], schema))
+            idx = idx + 1
+        }
+        hasMore := items.length > endIdx || scanData.get("LastEvaluatedKey").kind() == "object"
+        return Json {
+            ok: true,
+            data: Json {
+                documents: jsonValue(docs),
+                hasMore
+            }
+        }
+    }
+
+    if command == "getDocument" {
+        encoded := args.length > 0 ? args[0].asText() : ""
+        desc := describeTable(creds, http, tableName)
+        if !desc.flag("ok") { return desc }
+        schema := desc.get("schema")
+        keyMap := decodeKey(encoded, schema)
+        getRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.GetItem", Json {
+            TableName: tableName,
+            Key: keyMap
+        })
+        if !getRes.flag("ok") { return getRes }
+        item := getRes.get("data").get("Item")
+        if !item.exists() || item.kind() != "object" {
+            return Json { ok: true, data: jsonValue(null) }
+        }
+        return Json { ok: true, data: itemToDoc(item, schema) }
+    }
+
+    if command == "insertDocument" || command == "updateDocument" {
+        jsonStr := args.length > 1 ? args[1].asText() : (args.length > 0 ? args[0].asText() : "{}")
+        parsed := readJson(jsonStr)
+        if !parsed.exists() {
+            return Json { ok: false, error: "Invalid JSON" }
+        }
+        if parsed.kind() != "object" {
+            return Json { ok: false, error: "Document must be a JSON object" }
+        }
+        cleaned := parsed.dropKey("_name")
+        var itemObj = Json {}
+        for k in cleaned.keys() {
+            itemObj = itemObj.set(k, jsonToAttr(cleaned.get(k)))
+        }
+        putRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.PutItem", Json {
+            TableName: tableName,
+            Item: itemObj
+        })
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, data: Json { ok: true } }
+    }
+
+    if command == "deleteDocument" {
+        encoded := args.length > 0 ? args[0].asText() : ""
+        desc := describeTable(creds, http, tableName)
+        if !desc.flag("ok") { return desc }
+        keyMap := decodeKey(encoded, desc.get("schema"))
+        delRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.DeleteItem", Json {
+            TableName: tableName,
+            Key: keyMap
+        })
+        if !delRes.flag("ok") { return delRes }
+        return Json { ok: true, data: Json { ok: true } }
+    }
+
+    if command == "deleteCollection" {
+        return Json {
+            ok: false,
+            error: "Cannot drop a DynamoDB collection from the document browser. Use the resource Delete action to drop the whole table."
+        }
+    }
+
+    if command == "createIndex" {
+        values := parsePromptFormArgs(args)
+        indexName := trim(values.text("indexName"))
+        pk := trim(values.text("partitionKey"))
+        pkType := trim(values.text("partitionKeyType")) != "" ? trim(values.text("partitionKeyType")) : "S"
+        sk := trim(values.text("sortKey"))
+        skType := trim(values.text("sortKeyType")) != "" ? trim(values.text("sortKeyType")) : "S"
+        projection := trim(values.text("projection")) != "" ? trim(values.text("projection")) : "ALL"
+        includeRaw := trim(values.text("projectionInclude"))
+        if indexName == "" {
+            return Json { ok: false, error: "Index name is required." }
+        }
+        if pk == "" {
+            return Json { ok: false, error: "Partition key attribute is required." }
+        }
+
+        descRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.DescribeTable", Json {
+            TableName: tableName
+        })
+        if !descRes.flag("ok") { return descRes }
+
+        attrMap := dict<string>()
+        for a in descRes.get("data").get("Table").rows("AttributeDefinitions") {
+            aName := a.text("AttributeName")
+            if aName != "" {
+                attrMap.put(aName, a.text("AttributeType"))
+            }
+        }
+        attrMap.put(pk, pkType)
+        if sk != "" {
+            attrMap.put(sk, skType)
+        }
+
+        var attrDefs: Json[] = []
+        for aName in attrMap.keys() {
+            attrDefs.push(Json {
+                AttributeName: aName,
+                AttributeType: attrMap.getOr(aName, "S")
+            })
+        }
+
+        var keySchema: Json[] = [Json { AttributeName: pk, KeyType: "HASH" }]
+        if sk != "" {
+            keySchema.push(Json { AttributeName: sk, KeyType: "RANGE" })
+        }
+
+        var projObj = Json { ProjectionType: projection }
+        if projection == "INCLUDE" {
+            var cols: string[] = []
+            for part in split(includeRaw, ",") {
+                c := trim(part)
+                if c != "" { cols.push(c) }
+            }
+            if cols.length == 0 {
+                return Json { ok: false, error: "INCLUDE projection requires at least one attribute name." }
+            }
+            projObj = projObj.set("NonKeyAttributes", jsonValue(cols))
+        }
+
+        updRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.UpdateTable", Json {
+            TableName: tableName,
+            AttributeDefinitions: jsonValue(attrDefs),
+            GlobalSecondaryIndexUpdates: [
+                Json {
+                    Create: Json {
+                        IndexName: indexName,
+                        KeySchema: jsonValue(keySchema),
+                        Projection: projObj
+                    }
+                }
+            ]
+        })
+        if !updRes.flag("ok") { return updRes }
+        return Json { ok: true, data: Json { ok: true } }
+    }
+
+    if command == "deleteIndex" {
+        values := parsePromptFormArgs(args)
+        indexName := trim(values.text("indexName"))
+        if indexName == "" {
+            return Json { ok: false, error: "Index name is required." }
+        }
+        updRes := jsonCall(creds, http, "dynamodb", "DynamoDB_20120810.UpdateTable", Json {
+            TableName: tableName,
+            GlobalSecondaryIndexUpdates: [
+                Json {
+                    Delete: Json { IndexName: indexName }
+                }
+            ]
+        })
+        if !updRes.flag("ok") { return updRes }
+        return Json { ok: true, data: Json { ok: true } }
+    }
+
+    return Json { ok: false, error: "Unknown DynamoDB document-browser command: " + command }
+}

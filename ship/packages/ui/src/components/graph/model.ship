@@ -1,0 +1,120 @@
+import { Dict, dict, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+
+export struct Graph {
+    nodes: Dict<Json>
+    edges: Json[]
+    outgoing: Dict<Json[]>
+    incoming: Dict<Json[]>
+    counts: Dict<number>
+    merged: number
+}
+
+export func relationship(edge: Json) string {
+    if edge.text("label") != "" { return edge.text("label") }
+    if edge.text("kind") == "containment" { return "belongs to" }
+    return edge.text("consumerFieldKey") + " ← " + edge.text("providerOutputKey")
+}
+
+// Compare neighbours before merging. Index each endpoint once, even when
+// thousands of identical resources share a provider.
+func collapse(nodes: Json[], edges: Json[], expanded: Json[], counts: Dict<number>) Dict<string> {
+    open := dict<bool>()
+    for item in expanded { open.put(item.asText(),true) }
+    signatures := dict<string[]>()
+    for edge in edges {
+        consumer := edge.text("consumerResourceId")
+        provider := edge.text("providerResourceId")
+        field := edge.text("consumerFieldKey")
+        signatures.append(consumer,jsonValue([">",provider,field]).encode())
+        if consumer != provider { signatures.append(provider,jsonValue(["<",consumer,field]).encode()) }
+    }
+    groups := dict<string[]>()
+    for node in nodes {
+        id := node.text("id")
+        parts := sorted(signatures.getOr(id,[]),(a: string,b: string) => compareText(a,b))
+        signature := jsonValue([node.text("pluginId"),node.text("resourceTypeId"),node.text("accountId"),node.text("displayName"),jsonValue(parts).encode()]).encode()
+        groups.append(signature,id)
+    }
+    representative := dict<string>()
+    for ids in groups.values() {
+        if ids.length < 2 || open.has(ids[0]) { continue }
+        counts.put(ids[0],ids.length)
+        for id in ids { representative.put(id,ids[0]) }
+    }
+    return representative
+}
+
+export func graphModel(nodes: Json[], edges: Json[], options: Json) Graph {
+    counts := dict<number>()
+    rep := options.flag("groupIdentical") ? collapse(nodes,edges,options.rows("expandedIds"),counts) : dict<string>()
+    byId := dict<Json>()
+    var merged = 0
+    for node in nodes {
+        id := node.text("id")
+        if rep.getOr(id,id) != id { merged = merged + 1 }
+        else if !byId.has(id) { byId.put(id,node) }
+    }
+
+    seen := dict<bool>()
+    outgoing := dict<Json[]>()
+    incoming := dict<Json[]>()
+    var valid: Json[] = []
+    for edge in edges {
+        fromId := edge.text("consumerResourceId")
+        toId := edge.text("providerResourceId")
+        consumer := rep.getOr(fromId,fromId)
+        provider := rep.getOr(toId,toId)
+        if provider == consumer || !byId.has(provider) || !byId.has(consumer) { continue }
+        key := jsonValue([consumer,edge.text("consumerFieldKey"),provider]).encode()
+        if seen.has(key) { continue }
+        seen.put(key,true)
+        link := consumer == fromId && provider == toId ? edge : edge.merge(Json { consumerResourceId: consumer, providerResourceId: provider })
+        valid.push(link)
+        outgoing.append(consumer,link)
+        incoming.append(provider,link)
+    }
+    for id in byId.keys() {
+        if !outgoing.has(id) && !incoming.has(id) { byId.remove(id) }
+    }
+    return Graph { nodes: byId, edges: valid, outgoing, incoming, counts, merged }
+}
+
+export func dependents(incoming: Dict<Json[]>, selected: string) Dict<bool> {
+    visited := dict<bool>()
+    if selected == "" { return visited }
+    visited.put(selected,true)
+    var stack = [selected]
+    for stack.length > 0 {
+        id := stack.popOr("")
+        for edge in incoming.getOr(id,[]) {
+            child := edge.text("consumerResourceId")
+            if visited.has(child) { continue }
+            visited.put(child,true)
+            stack.push(child)
+        }
+    }
+    return visited
+}
+
+func neighbors(nodes: Dict<Json>, edges: Json[], endpoint: string) Json[] {
+    var result: Json[] = []
+    for edge in edges {
+        id := edge.text(endpoint)
+        node := nodes.getOr(id,Json {})
+        result.push(Json {
+            id, accountId: node.get("accountId"), displayName: node.get("displayName"), pluginId: node.get("pluginId"),
+            resourceTypeId: node.get("resourceTypeId"), resourceTypeLabel: node.get("resourceTypeLabel"),
+            accountName: node.get("accountName"), relationship: relationship(edge)
+        })
+    }
+    return result
+}
+
+export func directNeighbors(data: Json, focus: string) Json {
+    model := graphModel(data.rows("nodes"),data.rows("edges"),Json {})
+    return Json {
+        dependsOn: neighbors(model.nodes,model.outgoing.getOr(focus,[]),"providerResourceId"),
+        dependedOnBy: neighbors(model.nodes,model.incoming.getOr(focus,[]),"consumerResourceId")
+    }
+}

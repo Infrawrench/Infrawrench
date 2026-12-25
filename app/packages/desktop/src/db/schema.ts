@@ -426,6 +426,19 @@ ALTER TABLE agent_sessions ADD COLUMN t3_policy_restart_pending INTEGER NOT NULL
 
 MIGRATIONS.push(AGENT_T3_POLICY_RESTART_PENDING_MIGRATION);
 
+/**
+ * Fresh, isolated local agent stores. The initial migration already creates
+ * workspace_name and setup_plan_json, which older databases add separately.
+ */
+export const LOCAL_AGENT_MIGRATIONS = [
+  AGENTS_MIGRATION,
+  AGENT_REPO_CONFIG_MIGRATION,
+  AGENT_SURFACE_MIGRATION,
+  AGENT_SERVICE_ACCOUNTS_MIGRATION,
+  AGENT_T3_POLICY_MIGRATION,
+  AGENT_T3_POLICY_RESTART_PENDING_MIGRATION,
+] as const;
+
 // Accepted cryptography assets: "that RSA key is retired in March". Keyed by
 // the asset's key (`cryptoAssetKey`, which holds where the asset is and its
 // algorithm), like the cloud's `crypto_dismissals`: an asset is recomputed

@@ -1,0 +1,251 @@
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, startsWith, endsWith, contains, toLower
+} from "std/str"
+import { min } from "std/math"
+import { now, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { seg } from "./constants"
+
+export func normalizeBaseUrl(raw: string) Json {
+    var url = trim(raw)
+    if url == "" {
+        return Json { ok: false, status: 400, error: "Proxmox plugin: the Proxmox VE URL is empty" }
+    }
+    if !testPattern("^https?://", "i", url) {
+        url = "https://" + url
+    }
+    for len(url) > 0 && endsWith(url, "/") {
+        url = substring(url, 0, len(url) - 1)
+    }
+    if endsWith(toLower(url), "/api2/json") {
+        url = substring(url, 0, len(url) - 10)
+    }
+    for len(url) > 0 && endsWith(url, "/") {
+        url = substring(url, 0, len(url) - 1)
+    }
+    return Json { ok: true, url }
+}
+
+export func encodeForm(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(item.asText()))
+            }
+            continue
+        }
+        var textVal = ""
+        if val.kind() == "boolean" {
+            textVal = val.asBool() ? "1" : "0"
+        } else if val.kind() == "number" {
+            textVal = "" + val.asNum()
+        } else {
+            textVal = val.asText()
+        }
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(textVal))
+    }
+    return join(parts, "&")
+}
+
+export func describeErrorBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errs := parsed.get("errors")
+        if errs.kind() == "object" {
+            keys := errs.keys()
+            if keys.length > 0 {
+                var parts: string[] = []
+                for k in keys {
+                    parts.push(k + ": " + trim(errs.text(k)))
+                }
+                return join(parts, "; ")
+            }
+        }
+        msg := trim(parsed.text("message"))
+        if msg != "" { return msg }
+    }
+    trimmed := trim(body)
+    return substring(trimmed, 0, min(len(trimmed), 500))
+}
+
+export func createProxmoxConfig(creds: Json) Json {
+    rawUrl := creds.text("url")
+    rawTokenId := creds.text("tokenId")
+    rawSecret := creds.text("tokenSecret")
+    if rawUrl == "" {
+        return Json { ok: false, status: 400, error: "Proxmox plugin: missing url credential" }
+    }
+    if rawTokenId == "" {
+        return Json { ok: false, status: 400, error: "Proxmox plugin: missing tokenId credential" }
+    }
+    urlRes := normalizeBaseUrl(rawUrl)
+    if !urlRes.flag("ok") { return urlRes }
+    baseUrl := urlRes.text("url")
+    tokenId := trim(rawTokenId)
+    secret := trim(rawSecret)
+    authHeader := startsWith(tokenId, "PVEAPIToken=") ? tokenId : "PVEAPIToken=" + tokenId + "=" + secret
+    return Json {
+        ok: true,
+        config: Json {
+            baseUrl,
+            authHeader,
+            caCert: trim(creds.text("caCert"))
+        }
+    }
+}
+
+export func pveRequest(cfg: Json, http: HttpHostServices, method: string, path: string, params: Json) Json {
+    baseUrl := cfg.text("baseUrl")
+    authHeader := cfg.text("authHeader")
+    caCert := cfg.text("caCert")
+    var url = baseUrl + "/api2/json" + path
+    var headers = Json {
+        Authorization: authHeader,
+        Accept: "application/json"
+    }
+    var hasBody = false
+    var body = ""
+    if params.kind() == "object" && params.keys().length > 0 {
+        encoded := encodeForm(params)
+        if encoded != "" {
+            if method == "GET" || method == "DELETE" {
+                sep := contains(url, "?") ? "&" : "?"
+                url = url + sep + encoded
+            } else {
+                body = encoded
+                hasBody = true
+                headers = headers.set("Content-Type", jsonValue("application/x-www-form-urlencoded"))
+            }
+        }
+    }
+
+    var status = 0
+    var text = ""
+    if http.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(body)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := http.request(req)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 503,
+                error: "Proxmox VE is unreachable at " + baseUrl + ": network failure. Check the URL, that port 8006 is reachable (directly or through an SSH tunnel), and that the CA certificate matches the server's certificate."
+            }
+        }
+        status = res.num("status")
+        text = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(body).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 503,
+                error: "Proxmox VE is unreachable at " + baseUrl + ": network error. Check the URL, that port 8006 is reachable (directly or through an SSH tunnel), and that the CA certificate matches the server's certificate."
+            }
+        }
+        status = res.num("status")
+        rawBytes := fromBase64(res.text("bodyBase64"))
+        text = rawBytes.present() ? rawBytes.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        detail := describeErrorBody(text)
+        if status == 401 {
+            return Json {
+                ok: false,
+                status: 401,
+                error: "Proxmox VE rejected the API token (401). Check the token ID (user@realm!tokenid) and secret, and that the token has not expired."
+            }
+        }
+        if status == 403 {
+            return Json {
+                ok: false,
+                status: 403,
+                error: "Proxmox VE denied " + method + " " + path + " (403): " + detail + ". The token needs a role granting this on the path; with privilege separation on, the token's own ACL applies, not its user's."
+            }
+        }
+        return Json {
+            ok: false,
+            status,
+            error: "Proxmox VE API " + status + " for " + method + " " + path + ": " + detail
+        }
+    }
+
+    if text == "" {
+        return Json { ok: true, status, data: null }
+    }
+    parsed := readJson(text)
+    if parsed.kind() == "missing" {
+        return Json {
+            ok: false,
+            status: 502,
+            error: "Proxmox VE returned a non-JSON response for " + path + ". Is " + baseUrl + " the Proxmox VE API (port 8006)?"
+        }
+    }
+    return Json { ok: true, status, data: parsed.get("data") }
+}
+
+export func pveGet(cfg: Json, http: HttpHostServices, path: string, params: Json) Json {
+    return pveRequest(cfg, http, "GET", path, params)
+}
+
+export func pvePost(cfg: Json, http: HttpHostServices, path: string, params: Json) Json {
+    return pveRequest(cfg, http, "POST", path, params)
+}
+
+export func pvePut(cfg: Json, http: HttpHostServices, path: string, params: Json) Json {
+    return pveRequest(cfg, http, "PUT", path, params)
+}
+
+export func pveDelete(cfg: Json, http: HttpHostServices, path: string, params: Json) Json {
+    return pveRequest(cfg, http, "DELETE", path, params)
+}
+
+export func pveWaitForTask(
+    cfg: Json,
+    http: HttpHostServices,
+    node: string,
+    upid: string,
+    timeoutMs: number,
+    intervalMs: number
+) Json {
+    tMs := timeoutMs > 0 ? timeoutMs : 180000
+    iMs := intervalMs > 0 ? intervalMs : 2000
+    deadline := now() + tMs
+    for {
+        res := pveGet(cfg, http, "/nodes/" + seg(node) + "/tasks/" + seg(upid) + "/status", Json {})
+        if !res.flag("ok") { return res }
+        st := res.get("data")
+        if st.text("status") == "stopped" {
+            exitSt := st.text("exitstatus")
+            if exitSt != "" && exitSt != "OK" && !startsWith(exitSt, "WARNINGS") {
+                return Json { ok: false, status: 500, error: "Proxmox VE task failed: " + exitSt }
+            }
+            return Json { ok: true, finished: true }
+        }
+        if now() >= deadline {
+            return Json { ok: true, finished: false }
+        }
+        sleep(iMs)
+    }
+    return Json { ok: true, finished: false }
+}
+
+export func nodeOfUpid(upid: string) string {
+    parts := split(upid, ":")
+    return parts.length > 1 && parts[0] == "UPID" ? parts[1] : ""
+}

@@ -1,0 +1,28 @@
+// Some sections have local data and can be refreshed independently. Keep
+// their controls usable even when another section requires billing data.
+export func LoadError(topic: string, title: string, reason: string, retry: () => void) {
+    if topic == "tags" {
+        return <span role="alert" class="text-sm text-danger whitespace-normal">{"Couldn’t load tag governance: " + reason}</span>
+    }
+    if topic == "network" || topic == "kubernetes" || topic == "credits" || topic == "commitments" {
+        return (
+            <div class="flex flex-col gap-3">
+                <div class="flex flex-col gap-1">
+                    <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                    {topic == "network" ? (
+                        <p class="text-xs text-on-surface-muted whitespace-normal">Egress and cross-zone traffic by source and destination. <strong>Estimated</strong> from flow logs at list prices, so it won’t match your invoice.</p>
+                    ) : (
+                        <p class="text-xs text-on-surface-muted whitespace-normal">{topic == "credits" ?
+                            "Prepaid balances and how long they last at the last 30 days’ burn rate. An empty balance means an outage." : topic == "commitments" ?
+                            "Reserved instances, savings plans and committed-use discounts. Utilization counts only days with collected cost data." :
+                            "Pod traffic by namespace and workload, by zone, region and internet. Not added to the totals above, which already count these bytes."}</p>
+                    )}
+                </div>
+                <span role="alert" class="text-sm text-danger whitespace-normal">{reason}</span>
+            </div>
+        )
+    }
+    return (
+        <p role="alert" class="text-sm text-danger whitespace-normal">{"Couldn't load: " + reason + " "}<button class="underline" onClick={retry}>Retry</button></p>
+    )
+}

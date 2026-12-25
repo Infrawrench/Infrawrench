@@ -1,0 +1,60 @@
+import { testPattern } from "std/regex"
+import { substring, len, trim } from "std/str"
+
+export func bastionStatus(row: Json) string {
+    if row.flag("connected") { return "Connected" }
+    if row.text("status") == "pending" && row.text("lastSeenAt") == "" { return "Awaiting first connect" }
+    return "Offline"
+}
+
+export func registration(name: string) Json {
+    if trim(name) == "" { return Json { error: "Name is required" } }
+    return Json { name: trim(name) }
+}
+
+// The one-time token is returned only by a successful registration. Never
+// interpolate a display name or a server error into a command.
+export func enrollmentCommand(origin: string, token: string) string {
+    if !testPattern("^iwb_[A-Za-z0-9_-]+$","",token) { return "" }
+    if !testPattern("^https?://[a-zA-Z0-9.-]+(:[0-9]+)?$","",origin) { return "" }
+    socket := "ws" + substring(origin,4,len(origin)) + "/api/bastions/agent"
+    return "docker run -d \\\n  --name infrawrench-bastion \\\n  --restart unless-stopped \\\n  -e BASTION_TOKEN=" + token +
+        " \\\n  -e INFRAWRENCH_URL=" + socket + " \\\n  registry.infrawrench.com/bastion-agent:latest"
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    [test]
+    func connected_state_outranks_stale_pending_status() {
+        assertEq(bastionStatus(Json { status: "pending", connected: true }), "Connected")
+        assertEq(bastionStatus(Json { status: "pending", lastSeenAt: jsonValue(null) }), "Awaiting first connect")
+        assertEq(bastionStatus(Json { status: "pending", lastSeenAt: "2026-01-01" }), "Offline")
+        assertEq(bastionStatus(Json { status: "active", connected: false }), "Offline")
+    }
+
+    [test]
+    func enrollment_command_uses_configured_origin_and_valid_tokens_only() {
+        assertEq(registration("  ").text("error"), "Name is required")
+        assertJsonEq(registration("  name \"one\" "), Json { name: "name \"one\"" })
+
+        origin := "https://example.invalid"
+        cmd := enrollmentCommand(origin, "iwb_fixture_only")
+        assertContains(cmd, "wss://example.invalid/api/bastions/agent")
+        assertContains(cmd, "BASTION_TOKEN=iwb_fixture_only")
+        assertContains(
+            enrollmentCommand("https://http.example.invalid", "iwb_test"),
+            "wss://http.example.invalid/"
+        )
+        assertContains(
+            enrollmentCommand("http://localhost:8080", "iwb_demo"),
+            "ws://localhost:8080/api/bastions/agent"
+        )
+        for badToken in ["", "wrong", "iwb_space here", "iwb_value\nother"] {
+            assertEq(enrollmentCommand(origin, badToken), "")
+        }
+        assertEq(enrollmentCommand("https://example.invalid/path", "iwb_fixture_only"), "")
+    }
+}

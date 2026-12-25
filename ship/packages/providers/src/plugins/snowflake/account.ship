@@ -1,0 +1,133 @@
+import { trim, toLower, toUpper, split, substring, len, indexOf, replace, endsWith } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+
+const SUFFIX = ".snowflakecomputing.com"
+
+func isLocatorRegion(segment: string) bool {
+    return testPattern("^[a-z]+(-[a-z0-9]+)+$", "i", segment) && testPattern("\\d", "", segment)
+}
+
+func fromOrgAccount(org: string, acct: string, privatelink: bool) Json {
+    o := trim(org)
+    a := trim(acct)
+    if !testPattern("^[A-Za-z0-9_]+$", "", o) || !testPattern("^[A-Za-z0-9_-]+$", "", a) {
+        return Json {
+            ok: false,
+            account: null,
+            error: "\"" + o + "-" + a + "\" does not look like a Snowflake account identifier."
+        }
+    }
+    hostAccount := toLower(o + "-" + replace(a, "_", "-"))
+    host := hostAccount + (privatelink ? ".privatelink" : "") + SUFFIX
+    return Json {
+        ok: true,
+        account: Json {
+            host,
+            jwtAccount: toUpper(o + "-" + a),
+            display: toLower(o + "-" + a)
+        },
+        error: ""
+    }
+}
+
+func fromLocator(raw: string, privatelink: bool) Json {
+    parts := split(raw, ".")
+    locator := parts.length > 0 ? parts[0] : ""
+    if !testPattern("^[A-Za-z0-9_-]+$", "", locator) {
+        return Json {
+            ok: false,
+            account: null,
+            error: "\"" + raw + "\" does not look like a Snowflake account identifier."
+        }
+    }
+    return Json {
+        ok: true,
+        account: Json {
+            host: toLower(raw) + (privatelink ? ".privatelink" : "") + SUFFIX,
+            jwtAccount: replace(toUpper(locator), ".", "-"),
+            display: toLower(raw)
+        },
+        error: ""
+    }
+}
+
+export func parseAccount(input: string) Json {
+    var raw = trim(input)
+    if raw == "" {
+        return Json { ok: false, account: null, error: "Enter your Snowflake account identifier or URL." }
+    }
+
+    // Snowsight: https://app.snowflake.com/<org>/<account>/...
+    snowsight := findMatches("app\\.snowflake\\.com/([^/?#]+)/([^/?#]+)", "i", raw).list()
+    if snowsight.length > 0 {
+        groups := snowsight[0].list()
+        if groups.length >= 3 {
+            org := groups[1].asText()
+            acct := groups[2].asText()
+            if testPattern("^[a-z]+-[a-z]+-\\d|\\.", "i", org) {
+                return fromLocator(acct + "." + org, false)
+            }
+            return fromOrgAccount(org, acct, false)
+        }
+    }
+
+    // Strip leading scheme (e.g. https://)
+    schemeMatches := findMatches("^[a-z]+://", "i", raw).list()
+    if schemeMatches.length > 0 {
+        prefix := schemeMatches[0].list()[0].asText()
+        raw = substring(raw, len(prefix), len(raw))
+    }
+
+    // Cut at first /, ?, or #
+    var cut = len(raw)
+    slashIdx := indexOf(raw, "/")
+    if slashIdx >= 0 && slashIdx < cut { cut = slashIdx }
+    qIdx := indexOf(raw, "?")
+    if qIdx >= 0 && qIdx < cut { cut = qIdx }
+    hashIdx := indexOf(raw, "#")
+    if hashIdx >= 0 && hashIdx < cut { cut = hashIdx }
+    raw = substring(raw, 0, cut)
+
+    if endsWith(toLower(raw), SUFFIX) {
+        raw = substring(raw, 0, len(raw) - len(SUFFIX))
+    }
+
+    for len(raw) > 0 && substring(raw, len(raw) - 1, len(raw)) == "." {
+        raw = substring(raw, 0, len(raw) - 1)
+    }
+    if raw == "" {
+        return Json { ok: false, account: null, error: "Enter your Snowflake account identifier or URL." }
+    }
+
+    var privatelink = false
+    if endsWith(toLower(raw), ".privatelink") {
+        privatelink = true
+        raw = substring(raw, 0, len(raw) - len(".privatelink"))
+    }
+
+    parts := split(raw, ".")
+    if parts.length == 2 && !isLocatorRegion(parts[1]) {
+        return fromOrgAccount(parts[0], parts[1], privatelink)
+    }
+    if parts.length >= 2 {
+        return fromLocator(raw, privatelink)
+    }
+
+    dash := indexOf(raw, "-")
+    if dash > 0 && dash < len(raw) - 1 {
+        return fromOrgAccount(substring(raw, 0, dash), substring(raw, dash + 1, len(raw)), privatelink)
+    }
+    return fromLocator(raw, privatelink)
+}
+
+export func snowsightUrl(account: Json) string {
+    display := account.text("display")
+    matches := findMatches("^([a-z0-9_]+)-([a-z0-9_-]+)$", "", display).list()
+    if matches.length > 0 {
+        groups := matches[0].list()
+        if groups.length >= 3 {
+            return "https://app.snowflake.com/" + groups[1].asText() + "/" + groups[2].asText() + "/"
+        }
+    }
+    return "https://app.snowflake.com/"
+}

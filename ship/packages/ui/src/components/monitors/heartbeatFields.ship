@@ -1,0 +1,67 @@
+import { readJson, jsonValue } from "std/json"
+import { zoneChoices } from "../dates"
+import { len, trim, join } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { wallMillis } from "std/time"
+import { dateText, systemLocale } from "std/intl"
+import { parseSchedule, occurrences } from "@infrawrench/ship-ui-core/cron"
+import { textOr } from "../records"
+
+export func heartbeatFields(schedule: Json, name: string, grace: string) Json {
+    cron := schedule.text("kind") == "cron"
+    return Json {
+        name, kind: cron ? "cron" : "interval", cron: cron ? schedule.text("cronExpression") : "",
+        zone: cron ? schedule.text("timezone") : "UTC",
+        interval: textOr(schedule.text("intervalMinutes"),"60"), grace: textOr(grace,"10")
+    }
+}
+
+export func heartbeatDraft(raw: string) string {
+    current := readJson(raw).get("fields")
+    fields := current.present() ? current : heartbeatFields(Json {},"","")
+    zones := zoneChoices(fields.text("zone"))
+    return Json { fields, zones }.encode()
+}
+
+func cronPreview(expression: string, zone: string, time: number) Json {
+    if expression == "" { return Json { problem: "A cron expression is required." } }
+    schedule := parseSchedule(expression)
+    if schedule.get("problem").exists() { return Json { problem: "The cron expression is not valid: " + schedule.text("problem") + "." } }
+    if !finite(wallMillis(time,zone)) { return Json { problem: "Unknown time zone \"" + zone + "\"." } }
+    times := occurrences(schedule,zone,time,3)
+    if times.length == 0 { return Json { problem: "The cron expression never fires." } }
+    var labels: string[] = []
+    for at in times { labels.push(dateText(at,"short-time",systemLocale(),"")) }
+    return Json { preview: "Next runs: " + join(labels,", ") }
+}
+
+func intervalProblem(value: number) string {
+    if !finite(value) || floor(value) != value { return "The interval must be a whole number of minutes." }
+    if value < 1 || value > 44640 { return "The interval must be between 1 and 44640 minutes." }
+    return ""
+}
+
+export func validateHeartbeat(raw: string, option: string, time: number) string {
+    fields := readJson(raw)
+    name := trim(fields.text("name"))
+    graceMinutes := parseNumber(fields.text("grace"))
+    cron := fields.text("kind") == "cron"
+    cronExpression := trim(fields.text("cron"))
+    timezone := trim(fields.text("zone"))
+    intervalMinutes := parseNumber(fields.text("interval"))
+    schedule := cron ? cronPreview(cronExpression,timezone,time) : Json { problem: intervalProblem(intervalMinutes) }
+    problem := schedule.text("problem")
+    preview := schedule.text("preview")
+    validGrace := finite(graceMinutes) && graceMinutes >= 1 && graceMinutes <= 10080 && floor(graceMinutes) == graceMinutes
+    graceProblem := validGrace ? "" : "The grace period must be 1 to 10080 minutes."
+    nameProblem := len(name) > 120 ? "Use at most 120 characters." : ""
+    var body = jsonValue(null)
+    if name != "" && validGrace && nameProblem == "" && problem == "" {
+        body = cron ? Json { name, graceMinutes, scheduleKind: "cron", cronExpression, timezone } : Json { name, graceMinutes, scheduleKind: "interval", intervalMinutes }
+        picked := readJson(option)
+        if picked.text("resourceId") != "" && picked.text("fieldKey") != "" {
+            body = body.merge(Json { resourceId: picked.get("resourceId"), fieldKey: picked.get("fieldKey") })
+        }
+    }
+    return Json { body, preview, problem: problem == "" ? jsonValue(null) : jsonValue(problem), graceProblem, nameProblem }.encode()
+}

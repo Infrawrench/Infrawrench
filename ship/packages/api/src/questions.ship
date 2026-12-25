@@ -1,0 +1,166 @@
+import { dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { join, len, toLower, trim } from "std/str"
+
+// The questions the assistant asks, and the answers people give.
+
+const OTHER = "other"
+
+export struct Questions {
+    items: Json[]
+    problem: string
+}
+
+func unasked(problem: string) Questions {
+    var none: Json[] = []
+    return Questions { items: none, problem }
+}
+
+// "" when it is not text, is blank, or is too long.
+func trimmed(value: Json, most: number) string {
+    if value.kind() != "string" { return "" }
+    text := trim(value.asText())
+    return len(text) > most ? "" : text
+}
+
+struct Parsed {
+    value: Json
+    problem: string
+}
+
+func bad(problem: string) Parsed { return Parsed { value: Json {}, problem } }
+
+func optionOf(raw: Json) Parsed {
+    reserved := "Option id \"" + OTHER + "\" is reserved for the Other field."
+    if raw.kind() == "string" {
+        label := trimmed(raw, 200)
+        if label == "" { return bad("Each option needs a non-empty label.") }
+        return toLower(label) == OTHER ? bad(reserved) : Parsed { value: Json { id: label, label }, problem: "" }
+    }
+    if raw.kind() != "object" { return bad("Each option must be an object with id and label.") }
+    id := trimmed(raw.get("id").present() ? raw.get("id") : raw.get("label"), 64)
+    label := trimmed(raw.get("label").present() ? raw.get("label") : raw.get("id"), 200)
+    if id == "" || label == "" { return bad("Each option needs a non-empty id and label.") }
+    return toLower(id) == OTHER ? bad(reserved) : Parsed { value: Json { id, label }, problem: "" }
+}
+
+func questionOf(raw: Json, place: number) Parsed {
+    which := "Question " + place
+    if raw.kind() != "object" { return bad(which + " must be an object.") }
+    given := trimmed(raw.get("id"), 64)
+    id := given != "" ? given : "q" + place
+    prompt := trimmed(raw.get("prompt"), 500)
+    if prompt == "" { return bad(which + " needs a non-empty prompt (max 500 characters).") }
+    kind := raw.get("type").kind() == "string" ? raw.text("type") : ""
+    if kind != "selection" && kind != "text" { return bad(which + " type must be \"selection\" or \"text\".") }
+    question := Json { id, prompt }.set("type", jsonValue(kind))
+    if kind == "text" { return Parsed { value: question, problem: "" } }
+    if raw.get("options").kind() != "array" { return bad(which + " is a selection and needs an options array.") }
+    offered := raw.rows("options")
+    if offered.length < 2 || offered.length > 12 { return bad(which + " needs between 2 and 12 options.") }
+    var options: Json[] = []
+    var seen: string[] = []
+    for one in offered {
+        option := optionOf(one)
+        if option.problem != "" { return bad(which + ": " + option.problem) }
+        key := toLower(option.value.text("id"))
+        if includes(seen, key) { return bad(which + " has a duplicate option id \"" + option.value.text("id") + "\".") }
+        seen.push(key)
+        options.push(option.value)
+    }
+    return Parsed { value: question.set("options", jsonValue(options)), problem: "" }
+}
+
+export func readQuestions(input: Json) Questions {
+    if input.kind() != "object" { return unasked("ask_question input must be an object.") }
+    raw := input.rows("questions")
+    if input.get("questions").kind() != "array" || raw.length == 0 { return unasked("ask_question needs a non-empty questions array.") }
+    if raw.length > 8 { return unasked("ask_question accepts at most 8 questions per call.") }
+    var items: Json[] = []
+    var seen: string[] = []
+    for i, one := range raw {
+        question := questionOf(one, i + 1)
+        if question.problem != "" { return unasked(question.problem) }
+        id := question.value.text("id")
+        if includes(seen, toLower(id)) { return unasked("Duplicate question id \"" + id + "\".") }
+        seen.push(toLower(id))
+        items.push(question.value)
+    }
+    return Questions { items, problem: "" }
+}
+
+export struct Answered {
+    text: string
+    problem: string
+}
+
+func unanswered(problem: string) Answered { return Answered { text: "", problem } }
+
+func answerOf(raw: Json) Parsed {
+    if raw.kind() != "object" { return bad("Each answer must be an object.") }
+    id := trimmed(raw.get("questionId"), 64)
+    if id == "" { return bad("Each answer needs a questionId.") }
+    option := trimmed(raw.get("optionId"), 64)
+    if raw.get("optionId").present() && option == "" { return bad("Answer for \"" + id + "\" has an empty optionId.") }
+    if raw.get("text").present() && raw.get("text").kind() != "string" { return bad("Answer for \"" + id + "\" text must be a string.") }
+    said := raw.get("text").present() ? trim(raw.text("text")) : ""
+    if len(said) > 4000 { return bad("Answer for \"" + id + "\" is longer than 4000 characters.") }
+    return Parsed { value: Json { id, option, text: said }, problem: "" }
+}
+
+// The answers as the assistant reads them, once they fit the questions.
+export func readAnswers(questions: Json[], given: Json) Answered {
+    if given.kind() != "array" { return unanswered("`answers` must be an array.") }
+    answers := dict<Json>()
+    var seen: string[] = []
+    for raw in given.list() {
+        answer := answerOf(raw)
+        if answer.problem != "" { return unanswered(answer.problem) }
+        id := answer.value.text("id")
+        if includes(seen, toLower(id)) { return unanswered("Duplicate answer for \"" + id + "\".") }
+        seen.push(toLower(id))
+        answers.put(id, answer.value)
+    }
+    var lines: string[] = []
+    for question in questions {
+        id := question.text("id")
+        which := "Question \"" + id + "\""
+        if !answers.has(id) { return unanswered("Missing answer for \"" + id + "\".") }
+        answer := answers.getOr(id, Json {})
+        var shown = answer.text("text")
+        if question.text("type") == "text" {
+            if shown == "" { return unanswered(which + " needs a text answer.") }
+        } else {
+            option := answer.text("option")
+            if option == "" { return unanswered(which + " needs a selected option.") }
+            if option == OTHER {
+                if shown == "" { return unanswered(which + " Other option needs a text value.") }
+            } else {
+                shown = ""
+                for one in question.rows("options") { if one.text("id") == option { shown = one.text("label") } }
+                if shown == "" { return unanswered(which + " has unknown option \"" + option + "\".") }
+            }
+        }
+        lines.push(question.text("prompt") + "\n" + shown)
+    }
+    return Answered { text: join(lines, "\n\n"), problem: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { readJson } from "std/json"
+
+    [test]
+    func answers_are_checked_against_the_questions() {
+        asked := readQuestions(readJson("{\"questions\":[{\"prompt\":\" Region? \",\"type\":\"selection\",\"options\":[\"eu\",{\"id\":\"us\",\"label\":\"United States\"}]},{\"id\":\"why\",\"prompt\":\"Why?\",\"type\":\"text\"}]}"))
+        assertEq(asked.problem, "")
+        assertEq(asked.items[0].text("id"), "q1")
+        why := Json { questionId: "why", text: " cheap " }
+        assertEq(readAnswers(asked.items, jsonValue([Json { questionId: "q1", optionId: "us" }, why])).text, "Region?\nUnited States\n\nWhy?\ncheap")
+        assertEq(readAnswers(asked.items, jsonValue([Json { questionId: "q1", optionId: "other", text: "Mars" }, why])).text, "Region?\nMars\n\nWhy?\ncheap")
+        assertEq(readAnswers(asked.items, jsonValue([Json { questionId: "q1", optionId: "x" }, why])).problem, "Question \"q1\" has unknown option \"x\".")
+        assertEq(readAnswers(asked.items, jsonValue([why])).problem, "Missing answer for \"q1\".")
+        assertEq(readQuestions(readJson("{\"questions\":[{\"prompt\":\"A\",\"type\":\"selection\",\"options\":[\"Other\",\"b\"]}]}")).problem, "Question 1: Option id \"other\" is reserved for the Other field.")
+    }
+}

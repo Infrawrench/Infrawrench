@@ -1,0 +1,77 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+
+func inRange(date: string, range: Json) bool {
+    return date >= range.text("fromDate") && date <= range.text("toDate")
+}
+
+func datePrefix(raw: string) string {
+    return len(raw) >= 10 ? substring(raw, 0, 10) : raw
+}
+
+export func inferenceUsageRows(periods: Json[], range: Json) Json {
+    var rows: Json[] = []
+    for period in periods {
+        date := datePrefix(period.text("period"))
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", date) || !inRange(date, range) { continue }
+        check := requireListPage(period, "Hugging Face", "/api/organizations/{name}/billing/usage/inference", "usage")
+        if !check.flag("ok") { return check }
+        for u in check.rows("items") {
+            cents := u.num("costCents")
+            requests := u.num("requestCount")
+            if cents == 0 && requests == 0 { continue }
+            var tags = Json {}
+            if u.text("provider") != "" { tags = tags.set("provider", jsonValue(u.text("provider"))) }
+            if u.text("user") != "" { tags = tags.set("member", jsonValue(u.text("user"))) }
+            var row = Json {
+                date,
+                service: "Inference Providers",
+                tags,
+                currency: "USD",
+                amount: cents / 100,
+                usageAmount: requests,
+                usageUnit: "requests"
+            }
+            if u.text("model") != "" { row = row.set("resourceId", jsonValue(u.text("model"))) }
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func jobsUsageRows(usage: Json, range: Json) Json {
+    if usage.get("hasAccess").kind() == "boolean" && !usage.flag("hasAccess") && !usage.get("usage").present() {
+        return Json { ok: true, rows: [] }
+    }
+    usageObj := usage.get("usage")
+    check := requireListPage(usageObj, "Hugging Face", "/api/settings/billing/usage/jobs", "jobDetails")
+    if !check.flag("ok") {
+        return Json { ok: false, error: check.text("error") }
+    }
+    var rows: Json[] = []
+    for job in check.rows("items") {
+        date := datePrefix(job.text("startedAt"))
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", date) || !inRange(date, range) { continue }
+        micro := job.num("totalCostMicroUsd")
+        mins := job.num("totalMinutes")
+        if micro == 0 && mins == 0 { continue }
+        var tags = Json {}
+        if job.text("hardwareFlavor") != "" {
+            tags = tags.set("hardware", jsonValue(job.text("hardwareFlavor")))
+        }
+        var row = Json {
+            date,
+            service: "Jobs",
+            tags,
+            currency: "USD",
+            amount: micro / 1000000,
+            usageAmount: mins,
+            usageUnit: "minutes"
+        }
+        if job.text("jobId") != "" { row = row.set("resourceId", jsonValue(job.text("jobId"))) }
+        rows.push(row)
+    }
+    return Json { ok: true, rows }
+}

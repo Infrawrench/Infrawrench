@@ -1,0 +1,232 @@
+import { trim, len, substring } from "std/str"
+import { utcMillis, isoMillis } from "std/time"
+import { min, max, parseNumber } from "std/math"
+import { utcDate, validDay } from "../dates"
+import { reasons, suppressionInput } from "./alertSettings"
+import { anomalyJob } from "./alerts"
+
+export func feedbackDraft(item: Json, verdict: string) Json {
+    previous := item.get("feedback")
+    return Json { verdict, reason: previous.text("reason"), note: previous.text("note"), explain: false,
+        recurrence: "", scope: item.text("dimension"), scopeKey: item.text("dimensionKey"), tagKey: "", expiresOn: "" }
+}
+
+export func feedbackPattern(item: Json, draft: Json, today: string) Json {
+    anchorDay := item.text("day")
+    recurrence := draft.text("recurrence")
+    days := Json { one_off: 7, weekly: 90, monthly: 180, seasonal: 730 }
+    var expiry = draft.text("expiresOn")
+    if expiry == "" && validDay(anchorDay) && validDay(today) {
+        expiry = utcDate(max(isoMillis(anchorDay),isoMillis(today))+days.num(recurrence)*86400000)
+    }
+    return draft.set("anchorDay",anchorDay).set("startsOn",anchorDay).set("expiresOn",expiry)
+}
+
+export func feedbackRequest(item: Json, draft: Json, today: string) Json {
+    verdict := draft.text("verdict")
+    if verdict != "expected" && verdict != "unexpected" { return Json { error: "Choose a verdict." } }
+    job := anomalyJob(item.text("id"),verdict,"")
+    if job.text("error") != "" { return job }
+    reason := draft.text("reason")
+    note := trim(draft.text("note"))
+    if len(note) > 500 { return Json { error: "Use up to 500 characters for the note." } }
+    if reason != "" && reasons().text(reason) == "" { return Json { error: "Choose a reason." } }
+    var body = Json { verdict, reason: null, note: null }
+    if reason != "" { body = body.set("reason",reason) }
+    if note != "" {
+        body = body.set("note",note)
+        if draft.flag("explain") && !item.get("acknowledgement").present() { body = body.set("explain",true) }
+    }
+    if verdict == "expected" && draft.text("recurrence") != "" {
+        checked := suppressionInput(feedbackPattern(item,draft,today))
+        if checked.text("error") != "" { return checked }
+        var suppress = checked.get("body").dropKey("reason").dropKey("note").dropKey("anchorDay").dropKey("startsOn")
+        if draft.text("expiresOn") == "" { suppress = suppress.dropKey("expiresOn") }
+        body = body.set("suppress",suppress)
+    }
+    return job.set("body",body)
+}
+
+// A monthly pattern covers the anchored date and one day either side. Seasonal
+// patterns use three days. The anchor is clipped independently each month so
+// the 31st or leap day returns whenever that month permits it.
+export func upcomingDays(pattern: Json, today: string) string[] {
+    var days: string[] = []
+    anchor := pattern.text("anchorDay")
+    start := pattern.text("startsOn")
+    end := pattern.text("expiresOn")
+    if !validDay(anchor) || !validDay(start) || !validDay(end) || !validDay(today) { return days }
+    unit := 86400000
+    first := max(isoMillis(start),isoMillis(today))
+    last := min(isoMillis(end),first+799*unit)
+    if last < first { return days }
+    recurrence := pattern.text("recurrence")
+    if recurrence == "one_off" || recurrence == "weekly" {
+        step := recurrence == "weekly" ? 7 : 1
+        skip := ((isoMillis(anchor)-first)/unit%step + step)%step
+        for i in [0,1,2] {
+            candidate := first + (skip+i*step)*unit
+            if candidate <= last { days.push(utcDate(candidate)) }
+        }
+        return days
+    }
+    annual := recurrence == "seasonal"
+    if !annual && recurrence != "monthly" { return days }
+    date := utcDate(first)
+    baseYear := parseNumber(substring(date,0,4))
+    baseMonth := parseNumber(substring(annual ? anchor : date,5,7))
+    anchorDate := parseNumber(substring(anchor,8,10))
+    for offset in [-1,0,1,2] {
+        year := baseYear + (annual ? offset : 0)
+        month := baseMonth + (annual ? 0 : offset)
+        center := min(utcMillis(year,month,anchorDate),utcMillis(year,month+1,0))
+        for gap in [-3,-2,-1,0,1,2,3] {
+            if annual || (gap >= -1 && gap <= 1) {
+                stamp := center + gap*unit
+                if stamp >= first && stamp <= last { days.push(utcDate(stamp)) }
+                if days.length == 3 { return days }
+            }
+        }
+    }
+    return days
+}
+
+[cfg(test)]
+mod tests {
+    import { padStart } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func expected_feedback_posts_explicit_suppression_and_never_suppresses_unexpected() {
+        today := "2024-03-07"
+        item := Json {
+            id: "event/7",
+            day: "2024-03-02",
+            kind: "spike",
+            dimension: "service",
+            dimensionKey: "Compute",
+            currency: "USD",
+            actualCents: 15000,
+            baselineCents: 5000,
+        }
+        initial := feedbackDraft(item, "expected")
+        draft := initial.merge(Json {
+            note: "  Rollout  ",
+            reason: "planned_launch",
+            explain: true,
+            recurrence: "weekly",
+        })
+
+        job := feedbackRequest(item, draft, today)
+        assertEq(job.text("method"), "POST")
+        assertEq(job.text("path"), "/costs/anomalies/event%2F7/feedback")
+        body := job.get("body")
+        assertEq(body.text("verdict"), "expected")
+        assertEq(body.text("note"), "Rollout")
+        assertEq(body.text("reason"), "planned_launch")
+        assertEq(body.flag("explain"), true)
+        suppress := body.get("suppress")
+        assertEq(suppress.text("scope"), "service")
+        assertEq(suppress.text("scopeKey"), "Compute")
+        assertEq(suppress.text("recurrence"), "weekly")
+        assert(!suppress.get("expiresOn").exists())
+
+        tagged := draft.merge(Json {
+            scope: "tag",
+            scopeKey: "prod",
+            tagKey: "env",
+            expiresOn: "2024-05-28",
+        })
+        taggedSuppress := feedbackRequest(item, tagged, today).get("body").get("suppress")
+        assertEq(taggedSuppress.text("scope"), "tag")
+        assertEq(taggedSuppress.text("tagKey"), "env")
+        assertEq(taggedSuppress.text("scopeKey"), "prod")
+        assertEq(taggedSuppress.text("expiresOn"), "2024-05-28")
+
+        unexpected := feedbackRequest(item, tagged.set("verdict", "unexpected"), today)
+        assert(!unexpected.get("body").get("suppress").exists())
+
+        for patch in [
+            Json { note: padStart("", 501, "x") },
+            Json { tagKey: "" },
+            Json { scopeKey: " " },
+            Json { scope: "bad" },
+            Json { expiresOn: "2024-02-31" },
+            Json { verdict: "bad" },
+        ] {
+            assert(feedbackRequest(item, tagged.merge(patch), today).text("error") != "")
+        }
+
+        explained := item.set("acknowledgement", Json { explanation: "Existing" })
+        assert(!feedbackRequest(explained, draft, today).get("body").get("explain").exists())
+
+        blankExplain := feedbackRequest(item, initial.set("explain", true), today).get("body")
+        assertEq(blankExplain.text("verdict"), "expected")
+        assert(!blankExplain.get("reason").present())
+        assert(!blankExplain.get("note").present())
+        assert(!blankExplain.get("explain").exists())
+    }
+
+    [test]
+    func upcoming_suppression_days_respect_short_months_leap_years_and_cross_year_tolerance() {
+        anchors := ["2023-01-31", "2024-01-31", "2024-02-29", "2023-12-31", "2024-01-01", "2025-04-11"]
+        todays := ["2023-02-01", "2024-02-29", "2025-02-28", "2024-01-01", "2024-12-29", "2025-03-11"]
+        recurrences := ["one_off", "weekly", "monthly", "seasonal"]
+        expectedDays := [
+            [
+                ["2023-02-01", "2023-02-02", "2023-02-03"],
+                ["2024-02-29", "2024-03-01", "2024-03-02"],
+                ["2025-02-28", "2025-03-01", "2025-03-02"],
+                ["2024-01-01", "2024-01-02", "2024-01-03"],
+                ["2024-12-29", "2024-12-30", "2024-12-31"],
+                ["2025-04-11", "2025-04-12", "2025-04-13"],
+            ],
+            [
+                ["2023-02-07", "2023-02-14", "2023-02-21"],
+                ["2024-03-06", "2024-03-13", "2024-03-20"],
+                ["2025-03-06", "2025-03-13", "2025-03-20"],
+                ["2024-01-07", "2024-01-14", "2024-01-21"],
+                ["2024-12-30", "2025-01-06", "2025-01-13"],
+                ["2025-04-11", "2025-04-18", "2025-04-25"],
+            ],
+            [
+                ["2023-02-01", "2023-02-27", "2023-02-28"],
+                ["2024-02-29", "2024-03-01", "2024-03-30"],
+                ["2025-02-28", "2025-03-01", "2025-03-28"],
+                ["2024-01-01", "2024-01-30", "2024-01-31"],
+                ["2024-12-31", "2025-01-01", "2025-01-02"],
+                ["2025-04-11", "2025-04-12", "2025-05-10"],
+            ],
+            [
+                ["2023-02-01", "2023-02-02", "2023-02-03"],
+                ["2025-01-28", "2025-01-29", "2025-01-30"],
+                ["2025-02-28", "2025-03-01", "2025-03-02"],
+                ["2024-01-01", "2024-01-02", "2024-01-03"],
+                ["2024-12-29", "2024-12-30", "2024-12-31"],
+                ["2025-04-11", "2025-04-12", "2025-04-13"],
+            ],
+        ]
+        expectedExpiry := [
+            ["2023-02-08", "2024-03-07", "2025-03-07", "2024-01-08", "2025-01-05", "2025-04-18"],
+            ["2023-05-02", "2024-05-29", "2025-05-29", "2024-03-31", "2025-03-29", "2025-07-10"],
+            ["2023-07-31", "2024-08-27", "2025-08-27", "2024-06-29", "2025-06-27", "2025-10-08"],
+            ["2025-01-31", "2026-02-28", "2027-02-28", "2025-12-31", "2026-12-29", "2027-04-11"],
+        ]
+
+        var ri = 0
+        for ri < recurrences.length {
+            recurrence := recurrences[ri]
+            var di = 0
+            for di < anchors.length {
+                anchorDay := anchors[di]
+                today := todays[di]
+                pattern := Json { anchorDay, startsOn: anchorDay, recurrence, expiresOn: "2027-01-01" }
+                assertEq(upcomingDays(pattern, today), expectedDays[ri][di])
+                draft := feedbackPattern(Json { day: anchorDay }, Json { recurrence }, today)
+                assertEq(draft.text("expiresOn"), expectedExpiry[ri][di])
+                di = di + 1
+            }
+            ri = ri + 1
+        }
+    }
+}

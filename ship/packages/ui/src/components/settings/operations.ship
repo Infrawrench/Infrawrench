@@ -1,0 +1,42 @@
+import { join } from "std/str"
+import { readJson } from "std/json"
+import { orgRequest } from "../organization"
+
+// Section data and in-flight drafts belong to one session, permission set and
+// visit. Keep the token separate from the identity used for stale-result checks.
+export struct SettingsHost {
+    readonly org: string
+    readonly token: string
+    readonly scope: string
+    readonly grants: string[]
+}
+
+export func settingsHost(org: string, token: string, session: number, revision: number, grants: string[]) SettingsHost {
+    return SettingsHost { org, token, scope: org + "/" + session + "/" + revision + "/" + join(grants,","), grants }
+}
+
+export func isOperationsSetting(key: string) bool {
+    return key == "on-call" || key == "access-requests" || key == "credential-hygiene" || key == "approvals" || key == "agents" || key == "tag-keys" || key == "hosting" || key == "freezes"
+}
+
+export func readSettings(host: SettingsHost, path: string) Json {
+    return readJson(orgRequest(host.org,host.token,"GET",path,""))
+}
+
+export func writeSettings(host: SettingsHost, method: string, path: string, body: string) Json {
+    return readJson(orgRequest(host.org,host.token,method,path,body))
+}
+
+export func pressedStyle(active: bool) string {
+    return "px-2 py-1 text-xs rounded-md transition-colors " + (active ?
+        "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")
+}
+
+export func SettingsHeader(title: string, description: string) {
+    return (
+        <div class="flex flex-col">
+            <h1 class="text-xl font-semibold text-on-surface">{title}</h1>
+            <p class="text-sm text-on-surface-muted mt-1 whitespace-normal">{description}</p>
+        </div>
+    )
+}

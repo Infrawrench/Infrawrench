@@ -1,0 +1,159 @@
+import { jsonValue } from "std/json"
+import { split, trim, toLower } from "std/str"
+import { fieldNumber, fieldString, tfStr, tfNum, tfRef, tfList } from "@infrawrench/ship-plugin-base"
+import { datacenterType, libraryType, resourcePoolType, tagCategoryType, tagType } from "./resources"
+
+func splitCsvNonEmpty(raw: string) string[] {
+    var out: string[] = []
+    if raw == "" { return out }
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func mapVsphereTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+
+    if typeId == tagCategoryType() {
+        assocTypes := splitCsvNonEmpty(fieldString(fields, "associableTypes"))
+        var typeVals: Json[] = []
+        for t in assocTypes { typeVals.push(tfStr(t)) }
+        card := fieldString(fields, "cardinality")
+        var attrs = Json {
+            name: tfStr(name),
+            cardinality: tfStr(card != "" ? card : "SINGLE"),
+            associable_types: tfList(typeVals)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "vsphere_tag_category",
+                name,
+                attributes: attrs,
+                importId: name
+            }
+        }
+    }
+
+    if typeId == tagType() {
+        category := fieldString(fields, "categoryId")
+        if category == "" { return jsonValue(null) }
+        categoryName := fieldString(fields, "categoryName")
+        var attrs = Json {
+            name: tfStr(name),
+            category_id: tfStr(category)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        var resObj = Json {
+            "type": "vsphere_tag",
+            name,
+            attributes: attrs
+        }
+        if categoryName != "" {
+            imp := Json { category_name: categoryName, tag_name: name }.encode()
+            resObj = resObj.set("importId", jsonValue(imp))
+        }
+        return Json { resource: resObj }
+    }
+
+    if typeId == libraryType() {
+        if fieldString(fields, "type") == "SUBSCRIBED" { return jsonValue(null) }
+        ds := splitCsvNonEmpty(fieldString(fields, "datastoreIds"))
+        if ds.length == 0 { return jsonValue(null) }
+        var dsVals: Json[] = []
+        for d in ds { dsVals.push(tfStr(d)) }
+        var attrs = Json {
+            name: tfStr(name),
+            storage_backing: tfList(dsVals)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "vsphere_content_library",
+                name,
+                attributes: attrs,
+                importId: resource.text("externalId")
+            }
+        }
+    }
+
+    if typeId == datacenterType() {
+        return Json {
+            resource: Json {
+                "type": "vsphere_datacenter",
+                name,
+                attributes: Json { name: tfStr(name) },
+                importId: "/" + name
+            }
+        }
+    }
+
+    if typeId == resourcePoolType() {
+        parent := fieldString(fields, "parentId")
+        if parent == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            parent_resource_pool_id: tfStr(parent)
+        }
+        cpuRes := fieldNumber(fields, "cpuReservationMhz")
+        if cpuRes.kind() == "number" { attrs = attrs.set("cpu_reservation", tfNum(cpuRes.asNum())) }
+        cpuLim := fieldNumber(fields, "cpuLimitMhz")
+        if cpuLim.kind() == "number" { attrs = attrs.set("cpu_limit", tfNum(cpuLim.asNum())) }
+        memRes := fieldNumber(fields, "memoryReservationMb")
+        if memRes.kind() == "number" { attrs = attrs.set("memory_reservation", tfNum(memRes.asNum())) }
+        memLim := fieldNumber(fields, "memoryLimitMb")
+        if memLim.kind() == "number" { attrs = attrs.set("memory_limit", tfNum(memLim.asNum())) }
+
+        cs := fieldString(fields, "cpuShares")
+        if cs != "" { attrs = attrs.set("cpu_share_level", tfStr(toLower(cs))) }
+        ms := fieldString(fields, "memoryShares")
+        if ms != "" { attrs = attrs.set("memory_share_level", tfStr(toLower(ms))) }
+
+        return Json {
+            resource: Json {
+                "type": "vsphere_resource_pool",
+                name,
+                attributes: attrs,
+                comments: [
+                    "Import with: terraform import <address> /<datacenter>/host/<cluster>/Resources/<pool path>"
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func vsphereTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "vsphere",
+            source: "vmware/vsphere",
+            version: "~> 2.17"
+        },
+        providerConfig: Json {
+            vsphere_server: tfRef("var.vsphere_server"),
+            user: tfRef("var.vsphere_user"),
+            password: tfRef("var.vsphere_password")
+        },
+        variables: [
+            Json { name: "vsphere_server", description: "vCenter Server hostname" },
+            Json { name: "vsphere_user", description: "vCenter SSO user" },
+            Json { name: "vsphere_password", description: "vCenter SSO password", sensitive: true }
+        ],
+        supportedResourceTypeIds: [
+            tagCategoryType(),
+            tagType(),
+            libraryType(),
+            datacenterType(),
+            resourcePoolType()
+        ]
+    }
+}

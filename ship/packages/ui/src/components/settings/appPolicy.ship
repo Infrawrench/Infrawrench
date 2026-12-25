@@ -1,0 +1,127 @@
+import { includes, unique } from "std/collections"
+import { strings, textOr } from "../records"
+import { configurableProducts } from "@infrawrench/ship-ui-core/products"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+
+func capabilityApp(item: Json) string {
+    if item.text("product") != "" { return item.text("product") }
+    id := item.text("id")
+    if includes(["costs","commitments","credits","seats","idle-findings","ai-request-logs"],id) { return "costs" }
+    if includes(["metrics","logs","slos","synthetics"],id) { return "observability" }
+    return "infrastructure"
+}
+
+// A missing list of products is an unrestricted connection. An empty list
+// means the connection was explicitly scoped to none of the offered apps.
+export func missingConnections(accounts: Json, plugins: Json) Json {
+    var offered = Json {}
+    for plugin in plugins.list() {
+        var products: string[] = []
+        for cap in plugin.get("preflight").rows("capabilities") { products.push(capabilityApp(cap)) }
+        offered = offered.set(plugin.text("id"),unique(products))
+    }
+    var counts = Json {}
+    for row in accounts.list() {
+        if row.get("products").kind() != "array" { continue }
+        selected := strings(row.rows("products"))
+        for product in strings(offered.rows(row.text("pluginId"))) {
+            if !includes(selected,product) { counts = counts.set(product,counts.num(product) + 1) }
+        }
+    }
+    return counts
+}
+
+export func missingNotice(count: number) string {
+    if count < 1 { return "" }
+    if count == 1 { return "1 connection lacks permissions for this app. Open it and choose Change apps." }
+    return "" + count + " connections lack permissions for this app. Open each and choose Change apps."
+}
+
+export func canToggleApp(grants: string[], product: string) bool {
+    if !hasOrgPermission(grants,"org:apps:write") { return false }
+    for item in configurableProducts() {
+        if product == item.id { return true }
+    }
+    return false
+}
+
+export func policyFailure(result: Json, saving: bool) string {
+    if result.text("error") != "" { return result.text("error") }
+    if result.get("disabled").kind() == "array" { return "" }
+    return textOr(result.text("message"),saving ? "Failed to save the app settings" : "Failed to load the app settings")
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq, assertContains } from "std/testing"
+
+    [test]
+    func missing_connections_warns_once_per_scoped_connection_and_offered_app() {
+        plugins := jsonValue([
+            Json {
+                id: "aws",
+                preflight: Json {
+                    capabilities: [
+                        Json { id: "costs" },
+                        Json { id: "commitments" },
+                        Json { id: "logs" },
+                        Json { id: "resources" },
+                        Json { id: "custom", product: "security" },
+                    ],
+                },
+            },
+            Json {
+                id: "other",
+                preflight: Json {
+                    capabilities: [
+                        Json { id: "seats" },
+                        Json { id: "idle-findings" },
+                        Json { id: "ai-request-logs" },
+                        Json { id: "credits" },
+                        Json { id: "synthetics" },
+                        Json { id: "metrics" },
+                        Json { id: "slos" },
+                    ],
+                },
+            },
+            Json { id: "empty" },
+        ])
+        var noProducts: string[] = []
+        accounts := jsonValue([
+            Json { pluginId: "aws", products: ["infrastructure"] },
+            Json { pluginId: "aws", products: null },
+            Json { pluginId: "aws" },
+            Json { pluginId: "other", products: noProducts },
+            Json { pluginId: "empty", products: noProducts },
+            Json { pluginId: "unknown", products: noProducts },
+        ])
+        missing := missingConnections(accounts, plugins)
+        assertEq(missing.num("infrastructure"), 0)
+        assertEq(missing.num("costs"), 2)
+        assertEq(missing.num("observability"), 2)
+        assertEq(missing.num("incidents"), 0)
+        assertEq(missing.num("security"), 1)
+        assertEq(missing.num("delivery"), 0)
+        assertEq(missing.num("automation"), 0)
+
+        assertContains(missingNotice(1), "1 connection lacks permissions")
+        assertContains(missingNotice(2), "2 connections lack permissions")
+        assertEq(missingNotice(0), "")
+    }
+
+    [test]
+    func base_app_is_permanent_and_write_access_is_explicit() {
+        productIds := ["infrastructure", "costs", "observability", "incidents", "security", "delivery", "automation"]
+        for id in productIds {
+            assertEq(canToggleApp(["\"org:apps:read\""], id), false)
+            assertEq(canToggleApp(["\"org:apps:write\""], id), id != "infrastructure")
+        }
+        assertEq(canToggleApp(["\"*\""], "unknown"), false)
+
+        var emptyDisabled: string[] = []
+        assertEq(policyFailure(Json { disabled: emptyDisabled }, false), "")
+        assertContains(policyFailure(Json { disabled: null }, true), "Failed to save")
+        assertEq(policyFailure(Json { "error": "Access denied" }, true), "Access denied")
+    }
+}

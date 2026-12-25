@@ -1,0 +1,282 @@
+import { includes, concat, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { dayInZone } from "std/time"
+import { trim, startsWith, split, len, toLower } from "std/str"
+import { compareBase } from "std/intl"
+import { pushOptions } from "./Common"
+
+export func conditionFields() string[] {
+    return ["trigger|Trigger","severity|Severity","accountId|Account","pluginId|Provider","resourceTypeId|Resource type","amountCents|Amount","key|Name","text|Message text"]
+}
+
+export func optionLabel(options: string[], id: string) string {
+    for pair in options {
+        parts := split(pair,"|")
+        if parts[0] == id && parts.length > 1 { return parts[1] }
+    }
+    return id
+}
+
+export func newCondition(field: string) Json {
+    if field == "severity" { return Json { field, op: "gte", severity: "warning" } }
+    if field == "amountCents" { return Json { field, op: "gte", cents: 50000 } }
+    if field == "key" || field == "text" { return Json { field, op: "contains", value: "" } }
+    var values: string[] = []
+    return Json { field, op: "in", values }
+}
+
+export func blankRule(position: number, serial: number) Json {
+    var destinations: Json[] = []
+    return Json { id: "new-" + serial, name: "", position, enabled: true, conditions: [newCondition("trigger")],
+        destinations, continueOnMatch: false, quietHours: jsonValue(null), escalation: jsonValue(null) }
+}
+
+// The first matching row wins. The API takes one ordered replacement and
+// uses persisted ids to associate earlier deliveries with their rule.
+export func routingPayload(rules: Json[]) Json {
+    var saved: Json[] = []
+    for rule in rules {
+        id := rule.text("id")
+        saved.push(id == "default" || startsWith(id,"new-") ? rule.dropKey("id") : rule)
+    }
+    return Json { rules: saved }
+}
+
+export func ruleProblem(rule: Json) string {
+    name := rule.text("name")
+    if trim(name) == "" { return "Rule name is required" }
+    if len(name) > 80 { return "Rule name must be 80 characters or fewer" }
+    if rule.rows("conditions").length > 12 { return "A rule can have at most 12 conditions" }
+    if rule.rows("destinations").length > 20 { return "A rule can have at most 20 destinations" }
+    for c in rule.rows("conditions") {
+        if c.get("values").exists() {
+            if c.rows("values").length == 0 { return "A condition must list at least one value" }
+            if c.rows("values").length > 50 { return "A condition can list at most 50 values" }
+        }
+        if c.get("value").exists() {
+            if trim(c.text("value")) == "" { return "A text condition needs something to match" }
+            if len(c.text("value")) > 200 { return "A text condition must be 200 characters or fewer" }
+        }
+        if c.text("field") == "amountCents" && (c.get("cents").kind() != "number" || !finite(c.num("cents")) || c.num("cents") < 0) {
+            return "An amount condition needs a non-negative number"
+        }
+    }
+    q := rule.get("quietHours")
+    if q.present() {
+        if q.kind() != "object" { return "Quiet hours must be an object" }
+        for key in ["startMinute","endMinute"] {
+            n := q.num(key)
+            if q.get(key).kind() != "number" || n % 1 != 0 || n < 0 || n > 1439 { return "Quiet hours must be times of day" }
+        }
+        var badDay = q.get("days").kind() != "array"
+        for day in q.rows("days") {
+            if day.asNum() % 1 != 0 || day.asNum() < 1 || day.asNum() > 7 { badDay = true }
+        }
+        if badDay { return "Quiet-hours days must be ISO weekdays (1–7)" }
+        if q.get("timezone").kind() != "string" { return "Quiet hours need a timezone" }
+        if q.get("urgentOverride").present() && !includes(["info","warning","critical"],q.text("urgentOverride")) {
+            return "Quiet-hours override must be one of info, warning, critical"
+        }
+        zone := q.text("timezone")
+        if zone == "" || dayInZone(0,zone) == "" { return "Unknown timezone \"" + zone + "\"" }
+    }
+    e := rule.get("escalation")
+    if e.present() {
+        if e.num("afterMinutes") % 1 != 0 || e.num("afterMinutes") < 1 { return "Escalation must wait at least 1 minute" }
+        if e.num("afterMinutes") > 10080 { return "Escalation must wait at most 10080 minutes" }
+        if e.rows("destinations").length == 0 { return "Escalation needs at least one destination" }
+        if e.rows("destinations").length > 20 { return "Escalation can have at most 20 destinations" }
+    }
+    return ""
+}
+
+export func canSaveRules(rules: Json[]) bool {
+    for rule in rules { if ruleProblem(rule) != "" { return false } }
+    return true
+}
+
+export func clockText(minutes: number) string {
+    h := floor(minutes / 60)
+    m := minutes % 60
+    return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m
+}
+
+export func clockMinute(value: string) number {
+    parts := split(value,":")
+    if parts.length != 2 { return 0 }
+    n := parseNumber(parts[0]) * 60 + parseNumber(parts[1])
+    return finite(n) ? min(1439,max(0,n)) : 0
+}
+
+export func conditionChoices(field: string, catalog: Json) Json[] {
+    var options: Json[] = []
+    if field == "trigger" {
+        for item in concat(pushOptions(),["weeklyDigest|Weekly digest"]) {
+            pair := split(item,"|")
+            options.push(Json { id: pair[0], label: pair[1] })
+        }
+    } else if field == "accountId" {
+        for account in catalog.rows("accounts") { options.push(Json { id: account.text("id"), label: account.text("displayName") }) }
+    } else if field == "pluginId" {
+        var plugins: string[] = []
+        for account in catalog.rows("accounts") {
+            id := account.text("pluginId")
+            if id != "" && !includes(plugins,id) { plugins.push(id) }
+        }
+        for id in sorted(plugins,(a: string,b: string) => compareBase(a,b)) { options.push(Json { id, label: id }) }
+    }
+    return options
+}
+
+export func listEntries(raw: string) string[] {
+    var result: string[] = []
+    for value in split(raw,",") {
+        item := trim(value)
+        if item != "" { result.push(item) }
+    }
+    return result
+}
+
+export func destinationKey(item: Json) string {
+    kind := item.text("kind")
+    if kind == "slack" { return kind + ":" + item.text("channelId") }
+    if kind == "msteams" { return kind + ":" + item.text("webhookId") }
+    if kind == "on-call" { return kind + ":" + item.text("scheduleId") }
+    if kind == "email-member" { return kind + ":" + item.text("userId") }
+    if kind == "email-address" { return kind + ":" + toLower(item.text("address")) }
+    if kind == "paging-provider" { return kind + ":" + item.text("accountId") + ":" + item.text("targetId") }
+    if kind == "provider-on-call" { return kind + ":" + item.text("accountId") + ":" + item.text("sourceId") }
+    return kind
+}
+
+export func hasDestination(values: Json[], item: Json) bool {
+    key := destinationKey(item)
+    for dest in values { if destinationKey(dest) == key { return true } }
+    return false
+}
+
+export func chooseDestination(values: Json[], item: Json, enable: bool) Json[] {
+    key := destinationKey(item)
+    var result: Json[] = []
+    for dest in values { if destinationKey(dest) != key { result.push(dest) } }
+    if enable { result.push(item) }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func repeatStr(ch: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + ch
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func routing_follows_the_full_trigger_catalog_and_validates_like_client_core() {
+        expectedTriggers := [
+            Json { id: "syncIncidents", label: "Sync failures" },
+            Json { id: "budgetAlerts", label: "Budgets" },
+            Json { id: "anomalyAlerts", label: "Anomalies" },
+            Json { id: "costChangeAlerts", label: "Cost changes" },
+            Json { id: "commitmentExpiryAlerts", label: "Commitment expiry" },
+            Json { id: "commitmentIdleAlerts", label: "Idle commitments" },
+            Json { id: "unitCostRegressionAlerts", label: "Unit-cost alerts" },
+            Json { id: "savingsFindings", label: "Savings findings" },
+            Json { id: "metricAlerts", label: "Metric alerts" },
+            Json { id: "resourceDrift", label: "Drift" },
+            Json { id: "workflowPages", label: "Pages" },
+            Json { id: "providerIncidents", label: "Provider incidents" },
+            Json { id: "expiryAlerts", label: "Expiry" },
+            Json { id: "logMatchAlerts", label: "Log matches" },
+            Json { id: "postureAlerts", label: "Posture" },
+            Json { id: "leakedSecretAlerts", label: "Leaked credentials" },
+            Json { id: "vulnerabilityAlerts", label: "Vulnerabilities" },
+            Json { id: "probeAlerts", label: "Probes" },
+            Json { id: "heartbeatAlerts", label: "Heartbeats" },
+            Json { id: "sloAlerts", label: "SLOs" },
+            Json { id: "scorecardAlerts", label: "Scorecards" },
+            Json { id: "quotaAlerts", label: "Quotas" },
+            Json { id: "extendedSupportAlerts", label: "Extended support" },
+            Json { id: "incidentAlerts", label: "Incidents" },
+            Json { id: "weeklyDigest", label: "Weekly digest" }
+        ]
+        actualTriggers := conditionChoices("trigger", Json {})
+        assertEq(actualTriggers.length, expectedTriggers.length)
+        var idx = 0
+        for idx < expectedTriggers.length {
+            assert(actualTriggers[idx].equivalent(expectedTriggers[idx]))
+            idx = idx + 1
+        }
+
+        base := blankRule(0, 1)
+        var emptyConds: Json[] = []
+        ready := base.set("name", "Rule").set("conditions", emptyConds)
+        var emptyDays: number[] = []
+        quietHours := Json {
+            timezone: "UTC",
+            days: emptyDays,
+            startMinute: 1320,
+            endMinute: 480,
+            urgentOverride: jsonValue(null)
+        }
+
+        var thirteenConds: Json[] = []
+        var c = 0
+        for c < 13 {
+            thirteenConds.push(newCondition("severity"))
+            c = c + 1
+        }
+        var fiftyOneValues: string[] = []
+        var v = 0
+        for v < 51 {
+            fiftyOneValues.push("budgetAlerts")
+            v = v + 1
+        }
+        var twentyOneDests: Json[] = []
+        var d = 0
+        for d < 21 {
+            twentyOneDests.push(Json { kind: "push" })
+            d = d + 1
+        }
+
+        assertEq(ruleProblem(base), "Rule name is required")
+        assertEq(ruleProblem(base.set("name", "Rule")), "A condition must list at least one value")
+        assertEq(ruleProblem(ready), "")
+        assertEq(ruleProblem(ready.set("name", repeatStr("a", 81))), "Rule name must be 80 characters or fewer")
+        assertEq(ruleProblem(ready.set("conditions", thirteenConds)), "A rule can have at most 12 conditions")
+        assertEq(ruleProblem(ready.set("conditions", [Json { field: "amountCents", op: "lt", cents: -1 }])), "An amount condition needs a non-negative number")
+        assertEq(ruleProblem(ready.set("conditions", [Json { field: "key", op: "contains", value: "  " }])), "A text condition needs something to match")
+        assertEq(ruleProblem(ready.set("conditions", [Json { field: "text", op: "contains", value: repeatStr("a", 201) }])), "A text condition must be 200 characters or fewer")
+        assertEq(ruleProblem(ready.set("conditions", [Json { field: "trigger", op: "in", values: fiftyOneValues }])), "A condition can list at most 50 values")
+        assertEq(ruleProblem(ready.set("destinations", twentyOneDests)), "A rule can have at most 20 destinations")
+
+        assertEq(ruleProblem(ready.set("quietHours", quietHours)), "")
+        assertEq(ruleProblem(ready.set("quietHours", quietHours.set("days", [0]))), "Quiet-hours days must be ISO weekdays (1–7)")
+        assertEq(ruleProblem(ready.set("quietHours", quietHours.set("startMinute", 1440))), "Quiet hours must be times of day")
+        assertEq(ruleProblem(ready.set("quietHours", quietHours.set("urgentOverride", "unknown"))), "Quiet-hours override must be one of info, warning, critical")
+        assertEq(ruleProblem(ready.set("quietHours", quietHours.set("timezone", "Neverland/Island"))), "Unknown timezone \"Neverland/Island\"")
+
+        var emptyDests: Json[] = []
+        assertEq(ruleProblem(ready.set("escalation", Json { afterMinutes: 0, destinations: emptyDests })), "Escalation must wait at least 1 minute")
+        assertEq(ruleProblem(ready.set("escalation", Json { afterMinutes: 1.5, destinations: emptyDests })), "Escalation must wait at least 1 minute")
+        assertEq(ruleProblem(ready.set("escalation", Json { afterMinutes: 15, destinations: emptyDests })), "Escalation needs at least one destination")
+        assertEq(ruleProblem(ready.set("escalation", Json { afterMinutes: 10081, destinations: emptyDests })), "Escalation must wait at most 10080 minutes")
+    }
+
+    [test]
+    func routing_strips_only_synthetic_ids_and_preserves_rule_order_and_nested_values() {
+        base := blankRule(0, 2)
+        assertEq(base.text("id"), "new-2")
+        fresh := base.dropKey("id")
+        saved := fresh.set("id", "actual").set("quietHours", Json { timezone: "UTC" }).set("futureField", "untouched")
+        payload := routingPayload([base, saved, fresh.set("id", "default")])
+        assert(payload.equivalent(Json { rules: [fresh, saved, fresh] }))
+    }
+}

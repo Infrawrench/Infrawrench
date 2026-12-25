@@ -1,0 +1,111 @@
+import { Bytes, noBytes } from "std/bytes"
+import { sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { SftpClient, SshClient, sftpList, sftpMakeDir, sftpReadFile, sftpRemoveDir, sftpRename, sftpSetMode, sftpUnlink, sftpWriteFile, sshOpenSftp } from "std/ssh"
+import { endsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { Target, connectHost } from "./remote"
+import { ApiServices } from "./types"
+
+// The files of a customer's host, over SFTP.
+
+const LARGEST = 268435456
+const DEEPEST = 100
+
+export struct Files {
+    client: SshClient
+    sftp: SftpClient
+}
+
+// Runs something with a host's files open. What it returns is why it could not
+// be done, or "". `trust` is what somebody has to accept first.
+export struct FilesDone {
+    problem: string
+    trust: Json
+}
+
+export func withFiles(services: ApiServices, orgId: string, policy: string, target: Target, run: async (files: Files) => string) FilesDone {
+    dial := dialAddress("SSH host", target.host)
+    if dial.problem != "" { return FilesDone { problem: dial.problem, trust: jsonValue(null) } }
+    var none: SshClient[] = []
+    connected := connectHost(services, orgId, policy, none, dial.address, target, Json {}, () => {})
+    if connected.problem != "" { return FilesDone { problem: connected.trust.present() ? connected.problem : "SSH error: " + connected.problem, trust: connected.trust } }
+    sftp := sshOpenSftp(connected.client)
+    if !sftp.present() {
+        connected.client.end()
+        return FilesDone { problem: "The host does not offer SFTP", trust: jsonValue(null) }
+    }
+    problem := run(Files { client: connected.client, sftp })
+    sftp.close()
+    connected.client.end()
+    return FilesDone { problem, trust: jsonValue(null) }
+}
+
+export struct Listing {
+    entries: Json[]
+    problem: string
+}
+
+func within(folder: string, name: string) string { return endsWith(folder, "/") ? folder + name : folder + "/" + name }
+
+export func listFolder(files: Files, path: string) Listing {
+    var none: Json[] = []
+    asked := sftpList(files.sftp, path)
+    found := match asked { ok(all) => all, err(_) => none }
+    problem := match asked { ok(_) => "", err(e) => e.message }
+    var entries: Json[] = []
+    for one in found {
+        entries.push(Json {
+            key: within(path, one.text("name")),
+            name: one.get("name"),
+            size: one.get("size"),
+            lastModified: isoFromMillis(one.num("modified")),
+            isDirectory: one.get("isDirectory"),
+            mode: one.get("mode")
+        })
+    }
+    ordered := sorted(entries, (a: Json, b: Json) => {
+        if a.flag("isDirectory") != b.flag("isDirectory") { return a.flag("isDirectory") ? -1 : 1 }
+        return compareLabels(a.text("name"), b.text("name"))
+    })
+    return Listing { entries: ordered, problem }
+}
+
+export func makeFolder(files: Files, path: string) string { return match sftpMakeDir(files.sftp, path) { ok(_) => "", err(e) => e.message } }
+
+export func saveFile(files: Files, path: string, content: Bytes) string { return match sftpWriteFile(files.sftp, path, content) { ok(_) => "", err(e) => e.message } }
+
+func removeFile(files: Files, path: string) string { return sftpUnlink(files.sftp, path) ? "" : "Could not delete " + path }
+
+// A link to a folder is removed, not followed.
+func removeFolder(files: Files, path: string, depth: number) string {
+    if depth > DEEPEST { return "The folder is nested too deeply" }
+    found := listFolder(files, path)
+    if found.problem != "" { return found.problem }
+    for one in found.entries {
+        problem := one.flag("isDirectory") ? removeFolder(files, one.text("key"), depth + 1) : removeFile(files, one.text("key"))
+        if problem != "" { return problem }
+    }
+    return match sftpRemoveDir(files.sftp, path) { ok(_) => "", err(e) => e.message }
+}
+
+export func removePath(files: Files, path: string, folder: bool) string { return folder ? removeFolder(files, path, 0) : removeFile(files, path) }
+
+// SFTP refuses to rename onto a name that is taken.
+export func renamePath(files: Files, path: string, to: string) string { return sftpRename(files.sftp, path, to) ? "" : "Could not rename " + path }
+
+export func setMode(files: Files, path: string, mode: number) string { return match sftpSetMode(files.sftp, path, mode) { ok(_) => "", err(e) => e.message } }
+
+export struct Content {
+    data: Bytes
+    problem: string
+}
+
+export func readFile(files: Files, path: string) Content {
+    return match sftpReadFile(files.sftp, path, LARGEST) {
+        ok(data) => Content { data, problem: "" },
+        err(e) => Content { data: noBytes(), problem: e.message },
+    }
+}

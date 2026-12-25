@@ -1,0 +1,117 @@
+import { windowIcon } from "./apps/session"
+import { ToolIcon } from "./ToolIcon"
+import { focusControl } from "std/app"
+import { matchPath } from "std/router"
+import { WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { toolKeyFromPath } from "@infrawrench/ship-ui-core/routes"
+
+func tabIconForPath(path: string) string {
+    if matchPath("/home", path) { return "home" }
+    if matchPath("/chat", path) { return "chat" }
+    if matchPath("/dashboard/:dashboardId", path) { return "dashboards" }
+    if matchPath("/settings", path) || matchPath("/settings/:section", path) { return "settings" }
+    if matchPath("/accounts/:accountId", path) { return "plug" }
+    if matchPath("/resource/:accountId/:resourceId", path) { return "layers" }
+    return "dashboards"
+}
+
+func adjacentTab(tabs: WorkspaceTab[], id: string, key: string) WorkspaceTab {
+    var idx = 0
+    for tab in tabs {
+        if tab.id == id {
+            if key == "home" { return tabs[0] }
+            if key == "end" { return tabs[tabs.length - 1] }
+            if key == "left" { return tabs[idx == 0 ? tabs.length - 1 : idx - 1] }
+            if key == "right" { return tabs[idx + 1 == tabs.length ? 0 : idx + 1] }
+            return tab
+        }
+        idx = idx + 1
+    }
+    return tabs[0]
+}
+
+export func GlobalTabBar(
+    tabs: WorkspaceTab[],
+    activeTabId: string,
+    onSelectTab: (tabId: string, path: string) => void,
+    onCloseTab: (tabId: string) => void,
+    onDropItem: (dragged: string, targetId: string) => void,
+    onNewTab: () => void,
+) {
+    var moving = ""
+    var target = ""
+    return (
+        <div role="tablist" ariaLabel="Workspace tabs" ariaOrientation="horizontal"
+            onDrop={(item: string) => { onDropItem(item,"") }}
+            class="h-9 shrink-0 border-b border-border bg-surface flex items-end gap-0 overflow-x-auto overflow-hidden">
+            {tabs.length == 0 ? (
+                <span class="px-4 pb-2 text-xs text-on-surface-faint">Drag dashboards, accounts, or resources here to pin tabs</span>
+            ) : null}
+            {tabs.map((tab) => (
+                <div
+                    key={tab.id} id={"move-" + tab.id} role="button" tabIndex={0}
+                    ariaLabel={tab.title} ariaPressed={moving == tab.id}
+                    ariaDescription={moving == tab.id
+                        ? "Moving to " + adjacentTab(tabs,target,"").title + ". Use arrows to move, Space to drop, or Escape to cancel."
+                        : "Press Space or Enter to move this tab."}
+                    dragId={Json { kind: "tab", id: tab.id }.encode()} dragLabel={tab.title}
+                    onDrop={(item: string) => { onDropItem(item,tab.id) }}
+                    onClick={() => {
+                        if moving == tab.id {
+                            onDropItem(Json { kind: "tab", id: moving }.encode(),target)
+                            moving = ""
+                            focusControl("move-" + tab.id)
+                        } else {
+                            moving = tab.id
+                            target = tab.id
+                        }
+                    }}
+                    onBlur={() => { if moving == tab.id { moving = "" } }}
+                    onKeyDown={(key: string) => {
+                        if moving != tab.id { return }
+                        if key == "escape" { moving = ""
+                            return }
+                        target = adjacentTab(tabs,target,key).id
+                    }}
+                    class={"group relative min-w-0 max-w-52 h-8 flex items-center gap-1.5 rounded-t-md border cursor-grab " +
+                        (activeTabId == tab.id
+                            ? "-mb-px bg-surface-overlay text-on-surface border-b-0 border-border-strong"
+                            : "bg-transparent text-on-surface-muted border-transparent hover:text-on-surface-secondary hover:bg-surface-overlay/50") +
+                        (moving == tab.id ? " opacity-40" : "") +
+                        (moving != "" && target == tab.id ? " border-accent" : "")}
+                >
+                    <button
+                        id={"switch-" + tab.id} role="tab" ariaLabel={tab.title} ariaSelected={activeTabId == tab.id}
+                        ariaControls="workspace-panel" tabIndex={activeTabId == tab.id ? 0 : -1}
+                        class="flex-1 min-w-0 flex items-center gap-1.5 pl-3 pr-1 h-8 cursor-pointer text-left"
+                        onKeyDown={(key: string) => {
+                            next := adjacentTab(tabs,tab.id,key)
+                            if next.id != tab.id {
+                                onSelectTab(next.id,next.path)
+                                focusControl("switch-" + next.id)
+                            }
+                        }}
+                        onClick={() => { onSelectTab(tab.id, tab.path) }}
+                    >
+                        {windowIcon(tab.path) != "" ? <img src={windowIcon(tab.path)} alt="" class="size-3.5 shrink-0" /> :
+                            <ToolIcon tool={toolKeyFromPath(tab.path)} fallback={tabIconForPath(tab.path)} classes="size-3.5 shrink-0 opacity-70" />}
+                        <span class="text-xs font-medium truncate">{tab.title}</span>
+                    </button>
+                    <button
+                        title={"Close " + tab.title} ariaLabel={"Close tab " + tab.title}
+                        class="shrink-0 mr-2 size-3.5 flex items-center justify-center rounded text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                        onClick={() => { onCloseTab(tab.id) }}
+                    >
+                        <icon name="close" class="size-3" />
+                    </button>
+                </div>
+            ))}
+            <button
+                class="ml-1 self-center size-5 flex items-center justify-center rounded text-base leading-none text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken"
+                title="New tab" ariaLabel="New tab" onClick={() => { onNewTab() }}
+            >
+                +
+            </button>
+        </div>
+    )
+}

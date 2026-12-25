@@ -1,0 +1,94 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { openExternalUrl } from "std/app"
+import { formatNumericDateTime } from "std/time"
+import { externalLink } from "../../records"
+import { labelStyle } from "../styles"
+import { input, smallButton, Toggle } from "./Common"
+import { runLabel, costLine } from "./prChecks"
+
+export func CheckFields(row: Json, draft: Json, canEdit: bool, busy: bool, patch: (field: string, value: Json) => void,
+    save: () => void, remove: () => void) {
+    key := "pr-checks-" + row.text("id")
+    locked := !canEdit || busy
+    return (
+        <div class="flex flex-col gap-3 border border-border rounded-lg p-3 shrink-0">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-medium text-sm text-on-surface">{row.text("repo")}</span>
+                <Toggle id={key + "-enabled"} label="Post checks" checked={draft.flag("enabled")} disabled={locked}
+                    change={(v: bool) => { patch("enabled",jsonValue(v)) }} />
+            </div>
+            <Toggle id={key + "-comment"} label="Also keep one summary comment on the pull request, updated on every push" checked={draft.flag("commentEnabled")} disabled={locked}
+                change={(v: bool) => { patch("commentEnabled",jsonValue(v)) }} />
+            <div class="flex flex-wrap gap-3 items-end">
+                <div class="flex flex-col flex-1 min-w-[160px]">
+                    <label class={labelStyle()} for={key + "-threshold"}>Cost threshold (per month)</label>
+                    <input type="number" min={0} step="any" id={key + "-threshold"} ariaLabel="Cost threshold (per month)" disabled={locked} placeholder="No threshold" class={input()}
+                        value={draft.text("threshold")} onInput={(v: string) => { patch("threshold",jsonValue(v)) }} />
+                </div>
+                <div class="flex flex-col flex-1 min-w-[160px]">
+                    <label class={labelStyle() + " whitespace-normal"} for={key + "-conclusion"}>Above the threshold, the check is</label>
+                    <select id={key + "-conclusion"} ariaLabel="Above the threshold, the check is" disabled={locked || trim(draft.text("threshold")) == ""} class={input()}
+                        value={draft.text("thresholdConclusion")} onChange={(v: string) => { patch("thresholdConclusion",jsonValue(v)) }}>
+                        <option value="neutral">Neutral (flag it, do not block)</option>
+                        <option value="failure">Failure (blocks merging when the check is required)</option>
+                    </select>
+                </div>
+                <div class="flex flex-col flex-1 min-w-[160px]">
+                    <label class={labelStyle() + " whitespace-normal"} for={key + "-directories"}>Only these directories (comma-separated)</label>
+                    <input id={key + "-directories"} ariaLabel="Only these directories (comma-separated)" disabled={locked} placeholder="infra/prod, terraform" class={input()}
+                        value={draft.text("directories")} onInput={(v: string) => { patch("directories",jsonValue(v)) }} />
+                </div>
+            </div>
+            {canEdit ? (
+                <div class="flex gap-2">
+                    <button disabled={busy} class={smallButton()} onClick={save}>Save</button>
+                    <button disabled={busy} class={smallButton() + " text-danger"} onClick={remove}>Turn off and remove</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func PreviewResult(preview: Json) {
+    report := preview.get("report")
+    labels := Json { success: "Success", neutral: "Neutral", failure: "Failure" }
+    return (
+        <div class="flex flex-col gap-2 text-sm">
+            <p class="font-medium whitespace-normal">{labels.text(preview.text("conclusion")) + " · " + preview.text("title")}</p>
+            {report.rows("changes").map((change) => (
+                <div class="flex flex-wrap gap-2 text-xs">
+                    <span class="font-mono">{change.text("address")}</span>
+                    <span class="text-on-surface-muted">{costLine(change,false)}</span>
+                    {change.get("blastRadius").present() ? <span class="text-on-surface-muted whitespace-normal">{change.get("blastRadius").text("headline")}</span> : null}
+                    {change.rows("warnings").map((warning) => (
+                        <span class={warning.text("severity") == "warning" ? "text-warning whitespace-normal" : "whitespace-normal"}>{warning.text("message")}</span>
+                    ))}
+                </div>
+            ))}
+            {report.rows("notes").map((note) => (
+                <p class="pl-5 text-xs text-on-surface-muted whitespace-normal">{"• " + note.asText()}</p>
+            ))}
+        </div>
+    )
+}
+
+export func RunRow(row: Json) {
+    conclusion := row.text("conclusion")
+    tone := row.text("status") == "failed" || conclusion == "failure" ? "text-danger" : conclusion == "neutral" ? "text-warning" : "text-on-surface-muted"
+    check := externalLink(row.text("checkRunUrl"))
+    pull := externalLink(row.text("pullUrl"))
+    link := "text-xs text-accent underline underline-offset-2"
+    return (
+        <div class="py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm border-b border-border">
+            <span class="font-medium text-on-surface">{row.text("repo") + "#" + row.text("pullNumber")}</span>
+            {row.text("pullTitle") != "" ? <span class="text-on-surface-secondary truncate">{row.text("pullTitle")}</span> : null}
+            <span class={"text-xs " + tone}>{runLabel(row)}</span>
+            {row.get("report").present() ? <span class="text-xs text-on-surface-muted">{costLine(row.get("report").get("totals"),true)}</span> : null}
+            {row.text("error") != "" ? <span class="text-xs text-danger whitespace-normal">{row.text("error")}</span> : null}
+            <span class="text-xs text-on-surface-faint">{formatNumericDateTime(row.text("createdAt"))}</span>
+            {check != "" ? <button class={link} onClick={() => { openExternalUrl(check) }}>Check</button> : null}
+            {pull != "" ? <button class={link} onClick={() => { openExternalUrl(pull) }}>Pull request</button> : null}
+        </div>
+    )
+}

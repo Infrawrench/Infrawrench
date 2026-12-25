@@ -1,0 +1,167 @@
+import { trim } from "std/str"
+import { jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { saveWidget } from "./WidgetApi"
+import { orgRequest } from "../organization"
+
+func GraphChoice(item: string, busy: bool, pick: (value: string) => void, edit: (id: string) => void, remove: (value: string) => void) {
+    var hovered = false
+    name := jsonField(item,"name")
+    description := jsonField(item,"description")
+    button := "size-6 shrink-0 flex items-center justify-center rounded-full text-on-surface-faint hover:bg-surface-raised text-xs" + (hovered ? "" : " opacity-0 focus-visible:opacity-100")
+    return (
+        <div class="flex items-center gap-1 rounded-lg hover:bg-surface-sunken shrink-0" onHover={(v: bool) => { hovered = v }}>
+            <button class="flex-1 flex flex-col min-w-0 text-left px-2 py-2 disabled:opacity-50" disabled={busy} ariaLabel={name}
+                onClick={() => { pick(item) }}>
+                <span class="text-sm text-on-surface truncate">{name}</span>
+                {description != "" && description != "null" ? (<span class="text-xs text-on-surface-faint truncate">{description}</span>) : null}
+            </button>
+            <button class={button + " hover:text-on-surface-secondary"} ariaLabel={"Edit " + name} title={"Edit " + name} disabled={busy} onClick={() => { edit(jsonField(item,"id")) }}>✎</button>
+            <button class={button + " hover:text-danger mr-1"} ariaLabel={"Delete " + name} title={"Delete " + name} disabled={busy} onClick={() => { remove(item) }}>
+                <icon name="close" class="size-3" />
+            </button>
+        </div>
+    )
+}
+
+func graphListWithout(items: string[], id: string) string[] {
+    var result: string[] = []
+    for item in items {
+        if jsonField(item,"id") != id { result.push(item) }
+    }
+    return result
+}
+
+func createGraph(org: string, token: string, name: string) string {
+    source := "// A custom graph: query data, declare controls, and render.\nconst range = graph.controls.select(\"range\", {\n  label: \"Range\",\n  options: [\n    { value: \"7\", label: \"Last 7 days\" },\n    { value: \"30\", label: \"Last 30 days\" },\n  ],\n  default: \"30\",\n});\n\nconst costs = await graph.costs.query({\n  days: Number(range),\n  groupBy: \"provider\",\n});\n\ngraph.render({\n  title: \"Spend by provider\",\n  chart: { type: \"stacked_bar\", series: costs.series },\n  refreshSeconds: 3600,\n});\n"
+    body := "{\"name\":" + jsonQuote(trim(name)) + ",\"source\":" + jsonQuote(source) + "}"
+    return orgRequest(org,token,"POST","/custom-graphs",body)
+}
+
+func addGraph(org: string, token: string, dashboard: string, graph: string) string {
+    if jsonField(graph,"id") == "" { return "Could not read this graph." }
+    config := "{\"version\":1,\"graphId\":" + jsonQuote(jsonField(graph,"id")) + "}"
+    return saveWidget(org,token,dashboard,"","custom_graph",jsonField(graph,"name"),config)
+}
+
+export func GraphPicker(org: string, token: string, dashboard: string, instance: string, close: () => void, edit: (id: string) => void, reload: () => void) {
+    var loaded = ""
+    var loading = false
+    var items: string[] = []
+    var issue = ""
+    var name = ""
+    var pending = ""
+    var busy = false
+    var selected = ""
+    var create = false
+    oid := org
+    tok := token
+    session := instance
+    did := dashboard
+    if loaded != instance {
+        loaded = instance
+        name = ""
+        pending = ""
+        loading = true
+        issue = ""
+        busy = false
+        items = []
+        selected = ""
+        create = false
+        spawn (() => {
+            list := orgRequest(oid,tok,"GET","/custom-graphs","")
+            if loaded != session { return }
+            issue = jsonField(list,"error")
+            items = jsonArrayItems(list)
+            loading = false
+        })()
+    }
+    if !busy && (selected != "" || create) {
+        adding := create
+        title := trim(name)
+        selection := selected
+        busy = true
+        issue = ""
+        selected = ""
+        create = false
+        spawn (() => {
+            graph := adding ? createGraph(oid,tok,title) : selection
+            if loaded != session { return }
+            if jsonField(graph,"error") != "" {
+                issue = jsonField(graph,"error")
+                busy = false
+                return
+            }
+            message := addGraph(oid,tok,did,graph)
+            if loaded != session { return }
+            busy = false
+            if message != "" {
+                issue = message
+                if adding && jsonField(graph,"id") != "" {
+                    name = ""
+                    var rows: string[] = [graph]
+                    for item in items { rows.push(item) }
+                    items = rows
+                }
+                return
+            }
+            reload()
+            if adding { edit(jsonField(graph,"id")) } else { close() }
+        })()
+    }
+    deleting := pending != ""
+    return (
+        <div role="dialog" ariaModal ariaLabel={deleting ? "Delete graph" : "Add a custom graph"} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-5">
+            <div class="absolute inset-0" onClick={() => { if !busy { if deleting { pending = "" } else { close() } } }} />
+            <div class="relative bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-full max-w-[440px] max-h-full flex flex-col p-6">
+                {deleting ? (
+                    <span class="text-sm text-on-surface whitespace-normal mb-4">{"Delete \"" + jsonField(pending,"name") + "\"? Every dashboard card showing it and its stored data go with it."}</span>
+                ) : (
+                    <div class="flex flex-col shrink-0">
+                        <span role="heading" class="text-base font-semibold text-on-surface mb-1">Add a custom graph</span>
+                        <span class="text-xs text-on-surface-faint whitespace-normal mb-4">A custom graph is a script that gathers any data (costs, metrics, external APIs) and defines its own chart. Write one here or ask the AI via MCP.</span>
+                    </div>
+                )}
+                {issue != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal mb-3">{issue}</span>) : null}
+                {deleting ? (
+                    <div class="flex items-center justify-end gap-2">
+                        <button class="px-3 py-1.5 rounded-md border border-border text-sm text-on-surface-secondary hover:bg-surface-sunken" disabled={busy} onClick={() => { pending = ""; issue = "" }}>Cancel</button>
+                        <button class="px-3 py-1.5 rounded-md border border-red-500/40 text-sm text-danger hover:bg-red-500/10" disabled={busy}
+                            onClick={() => {
+                                id := jsonField(pending,"id")
+                                busy = true
+                                issue = ""
+                                spawn (() => {
+                                    response := orgRequest(oid,tok,"DELETE","/custom-graphs/" + encodeUrlComponent(id),"")
+                                    if loaded != session { return }
+                                    busy = false
+                                    issue = jsonField(response,"error")
+                                    if issue == "" {
+                                        pending = ""
+                                        items = graphListWithout(items,id)
+                                        reload()
+                                    }
+                                })()
+                            }}>Delete</button>
+                    </div>
+                ) : (
+                    <div class="flex flex-col min-h-0">
+                        {loading ? (<span role="status" class="text-sm text-on-surface-faint py-4">Loading…</span>) : items.length > 0 ? (
+                            <div class="flex flex-col mb-4 max-h-64 overflow-y-auto -mx-2">
+                                {items.map((entry) => (
+                                    <GraphChoice item={entry} busy={busy} pick={(row: string) => { selected = row }} edit={edit} remove={(row: string) => { pending = row }} />
+                                ))}
+                            </div>
+                        ) : null}
+                        <div class="border-t border-border pt-3 flex items-center gap-2 shrink-0">
+                            <input id="custom-graph-new-name" value={name} onInput={(v: string) => { name = v }} onSubmit={() => { if !busy && trim(name) != "" { create = true } }}
+                                placeholder="New graph name" ariaLabel="New graph name" disabled={busy} class="flex-1 bg-surface-sunken border border-border rounded-md px-2.5 py-1.5 text-sm text-on-surface focus:border-border-strong" />
+                            <button disabled={busy || trim(name) == ""} class="rounded-md border border-border px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50"
+                                onClick={() => { if trim(name) != "" { create = true } }}>Create</button>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

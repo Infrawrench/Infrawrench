@@ -1,0 +1,892 @@
+import { jsonValue } from "std/json"
+import { trim, split, substring } from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import { externalIdOf, pathEncode, joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    makeAnyscaleConfig,
+    anyscaleGet,
+    anyscalePost,
+    anyscalePut,
+    anyscaleDelete,
+    listPages,
+    listClouds
+} from "./api"
+import {
+    fetchAnyscaleCostData,
+    fetchTotalUsage,
+    fetchUsageBreakdown,
+    fetchWorkloadSpend
+} from "./cost_data"
+import { creditBalances, fetchCredits, summarizeCredits } from "./credits"
+import {
+    mapBudget,
+    mapCloud,
+    mapComputeConfig,
+    mapJob,
+    mapOrganization,
+    mapProject,
+    mapService,
+    mapWorkspace
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    spendMetricsWindowMs,
+    dailySpendSeries,
+    nodeHours,
+    rangeOrDefault,
+    utilizationSeries
+} from "./metrics"
+import {
+    breakdownKey,
+    creditsKey,
+    spendKey,
+    renderAnyscaleDetail,
+    renderAnyscaleSidebar
+} from "./render"
+
+func isoDay(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func monthStart(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 7) + "-01"
+}
+
+func requireExtId(resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if id == "" {
+        return Json { ok: false, id: "", error: "Anyscale plugin: " + resourceId + " has no id to act on" }
+    }
+    return Json { ok: true, id, error: "" }
+}
+
+func runningClusterStates() string[] {
+    return ["Running", "Updating", "StartingUp", "AwaitingStartup"]
+}
+
+func usdWhole(val: Json) string {
+    if val.kind() != "number" { return "—" }
+    return "$" + numberText(val.asNum(), "en-US", "", -1, 0)
+}
+
+export func createAnyscaleClient(credentials: Json, services: HostServices, types: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    cfg := makeAnyscaleConfig(apiKey)
+    httpService := httpOf(services)
+
+    fetchUserInfo := () => {
+        res := anyscaleGet(cfg, httpService, "/api/v2/userinfo/", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, info: Json {}, status: res.num("status"), error: res.text("error") }
+        }
+        result := res.get("body").get("result")
+        return Json { ok: true, info: result.kind() == "object" ? result : Json {} }
+    }
+
+    fetchClouds := (partial: bool) => {
+        return listClouds(cfg, httpService, partial)
+    }
+
+    fetchProjects := (partial: bool) => {
+        return listPages(
+            cfg,
+            httpService,
+            "GET",
+            "/api/v2/projects/",
+            50,
+            200,
+            partial,
+            Json { include_defaults: true },
+            jsonValue(null)
+        )
+    }
+
+    fetchRunningClusters := () => {
+        res := listPages(
+            cfg,
+            httpService,
+            "GET",
+            "/api/v2/decorated_sessions/",
+            50,
+            200,
+            false,
+            Json { state_filter: runningClusterStates() },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { return res }
+        var visible: Json[] = []
+        for c in res.rows("items") {
+            if !c.flag("is_system_cluster") {
+                visible.push(c)
+            }
+        }
+        return Json { ok: true, items: visible }
+    }
+
+    fetchWorkspaces := () => {
+        return listPages(cfg, httpService, "GET", "/api/v2/experimental_workspaces/", 50, 200, false, Json {}, jsonValue(null))
+    }
+
+    fetchJobs := () => {
+        return listPages(
+            cfg,
+            httpService,
+            "GET",
+            "/api/v2/decorated_ha_jobs/",
+            1000,
+            10,
+            true,
+            Json { type_filter: "BATCH_JOB", sort_field: "CREATED_AT", sort_order: "DESC" },
+            jsonValue(null)
+        )
+    }
+
+    fetchServices := () => {
+        return listPages(cfg, httpService, "GET", "/api/v2/services-v2/", 50, 200, false, Json {}, jsonValue(null))
+    }
+
+    fetchComputeConfigs := () => {
+        return listPages(
+            cfg,
+            httpService,
+            "POST",
+            "/api/v2/compute_templates/search",
+            1000,
+            10,
+            false,
+            Json {},
+            Json { include_anonymous: false, archive_status: "NOT_ARCHIVED" }
+        )
+    }
+
+    fetchBudgets := () => {
+        return listPages(cfg, httpService, "GET", "/api/v2/instance_usage_budgets/", 50, 200, false, Json {}, jsonValue(null))
+    }
+
+    listOrganizationInternal := (accountId: string, withBilling: bool) => {
+        uRes := fetchUserInfo()
+        if !uRes.flag("ok") {
+            return Json { ok: false, items: [], status: uRes.num("status"), error: uRes.text("error") }
+        }
+        info := uRes.get("info")
+        orgs := info.rows("organizations")
+        org := orgs.length > 0 ? orgs[0] : Json { name: "Anyscale organization" }
+        nowMs := now()
+        var extra = Json {}
+        mtdRes := fetchTotalUsage(cfg, httpService, monthStart(nowMs), isoDay(nowMs))
+        if mtdRes.flag("ok") {
+            extra = extra.set("monthToDate", jsonValue(mtdRes.num("dollars")))
+        }
+        if withBilling {
+            cRes := fetchCredits(cfg, httpService)
+            if cRes.flag("ok") {
+                bal := cRes.get("credits").get("current_balance_usd")
+                if bal.kind() == "number" {
+                    extra = extra.set("creditBalance", bal)
+                }
+            }
+        }
+        return Json { ok: true, items: [mapOrganization(accountId, info, org, extra)] }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            return listOrganizationInternal(accountId, false)
+        }
+        if typeId == "cloud" {
+            cRes := fetchClouds(false)
+            if !cRes.flag("ok") {
+                if cRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: cRes.text("error") }
+            }
+            rRes := fetchRunningClusters()
+            if !rRes.flag("ok") && rRes.flag("incompleteList") {
+                return Json { ok: false, items: [], error: rRes.text("error") }
+            }
+            hasRunning := rRes.flag("ok")
+            runningItems := hasRunning ? rRes.rows("items") : []
+            var out: Json[] = []
+            for c in cRes.rows("items") {
+                cid := c.text("id")
+                var rcVal = jsonValue(null)
+                if hasRunning {
+                    var cnt = 0
+                    for k in runningItems {
+                        kCloud := k.text("cloud_id") != "" ? k.text("cloud_id") : k.get("cloud").text("id")
+                        if kCloud == cid { cnt = cnt + 1 }
+                    }
+                    rcVal = jsonValue(cnt)
+                }
+                out.push(mapCloud(accountId, c, rcVal))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project" {
+            pRes := fetchProjects(false)
+            if !pRes.flag("ok") {
+                if pRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: pRes.text("error") }
+            }
+            cRes := fetchClouds(false)
+            if !cRes.flag("ok") && cRes.flag("incompleteList") {
+                return Json { ok: false, items: [], error: cRes.text("error") }
+            }
+            var cloudNames = Json {}
+            if cRes.flag("ok") {
+                for c in cRes.rows("items") {
+                    cloudNames = cloudNames.set(c.text("id"), jsonValue(c.text("name")))
+                }
+            }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                out.push(mapProject(accountId, p, cloudNames))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "workspace" {
+            wRes := fetchWorkspaces()
+            if !wRes.flag("ok") {
+                if wRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: wRes.text("error") }
+            }
+            rRes := fetchRunningClusters()
+            if !rRes.flag("ok") && rRes.flag("incompleteList") {
+                return Json { ok: false, items: [], error: rRes.text("error") }
+            }
+            pRes := fetchProjects(false)
+            if !pRes.flag("ok") && pRes.flag("incompleteList") {
+                return Json { ok: false, items: [], error: pRes.text("error") }
+            }
+            var clusters = Json {}
+            if rRes.flag("ok") {
+                for k in rRes.rows("items") {
+                    clusters = clusters.set(k.text("id"), k)
+                }
+            }
+            var projectNames = Json {}
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    projectNames = projectNames.set(p.text("id"), jsonValue(p.text("name")))
+                }
+            }
+            var out: Json[] = []
+            for w in wRes.rows("items") {
+                if w.flag("is_deleted") { continue }
+                cluster := w.text("cluster_id") != "" ? clusters.get(w.text("cluster_id")) : jsonValue(null)
+                out.push(mapWorkspace(accountId, w, cluster, projectNames))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "job" {
+            jRes := fetchJobs()
+            if !jRes.flag("ok") {
+                if jRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: jRes.text("error") }
+            }
+            var out: Json[] = []
+            for j in jRes.rows("items") {
+                if j.text("archived_at") != "" { continue }
+                out.push(mapJob(accountId, j))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "service" {
+            sRes := fetchServices()
+            if !sRes.flag("ok") {
+                if sRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: sRes.text("error") }
+            }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                out.push(mapService(accountId, s))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "compute-config" {
+            ccRes := fetchComputeConfigs()
+            if !ccRes.flag("ok") {
+                if ccRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: ccRes.text("error") }
+            }
+            var out: Json[] = []
+            for c in ccRes.rows("items") {
+                if c.flag("anonymous") || c.text("archived_at") != "" { continue }
+                out.push(mapComputeConfig(accountId, c))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "budget" {
+            bRes := fetchBudgets()
+            if !bRes.flag("ok") {
+                if bRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return Json { ok: false, items: [], error: bRes.text("error") }
+            }
+            var out: Json[] = []
+            for b in bRes.rows("items") {
+                out.push(mapBudget(accountId, b))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, items: [], error: "Anyscale plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        enc := pathEncode(id)
+        if typeId == "organization" {
+            oRes := listOrganizationInternal(accountId, true)
+            if !oRes.flag("ok") { return Json { ok: false, resource: null, error: oRes.text("error") } }
+            items := oRes.rows("items")
+            if items.length > 0 { return Json { ok: true, resource: items[0] } }
+        } else if typeId == "workspace" {
+            res := anyscaleGet(cfg, httpService, "/api/v2/experimental_workspaces/" + enc, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            w := res.get("body").get("result")
+            if w.kind() == "object" {
+                var cluster = jsonValue(null)
+                cid := w.text("cluster_id")
+                if cid != "" {
+                    cRes := anyscaleGet(cfg, httpService, "/api/v2/decorated_sessions/" + pathEncode(cid), Json {})
+                    if cRes.flag("ok") && cRes.get("body").get("result").kind() == "object" {
+                        cluster = cRes.get("body").get("result")
+                    }
+                }
+                var names = Json {}
+                if cluster.kind() == "object" {
+                    p := cluster.get("project")
+                    if p.text("id") != "" && p.text("name") != "" {
+                        names = names.set(p.text("id"), jsonValue(p.text("name")))
+                    }
+                }
+                return Json { ok: true, resource: mapWorkspace(accountId, w, cluster, names) }
+            }
+        } else if typeId == "job" {
+            res := anyscaleGet(cfg, httpService, "/api/v2/decorated_ha_jobs/" + enc, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            if res.get("body").get("result").kind() == "object" {
+                return Json { ok: true, resource: mapJob(accountId, res.get("body").get("result")) }
+            }
+        } else if typeId == "service" {
+            res := anyscaleGet(cfg, httpService, "/api/v2/services-v2/" + enc, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            if res.get("body").get("result").kind() == "object" {
+                return Json { ok: true, resource: mapService(accountId, res.get("body").get("result")) }
+            }
+        } else if typeId == "budget" {
+            res := anyscaleGet(cfg, httpService, "/api/v2/instance_usage_budgets/" + enc, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            if res.get("body").get("result").kind() == "object" {
+                return Json { ok: true, resource: mapBudget(accountId, res.get("body").get("result")) }
+            }
+        } else if typeId == "compute-config" {
+            res := anyscaleGet(cfg, httpService, "/api/v2/compute_templates/" + enc, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            if res.get("body").get("result").kind() == "object" {
+                return Json { ok: true, resource: mapComputeConfig(accountId, res.get("body").get("result")) }
+            }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, resource: null, error: allRes.text("error") } }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, resource: null, error: "Anyscale plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := r.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Err("Anyscale plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            nowMs := now()
+            today := isoDay(nowMs)
+            existingOut := resource.get("resolvedOutputs")
+            var outputs = existingOut.kind() == "object" ? existingOut : Json {}
+
+            if rtId == "organization" {
+                fromDate := monthStart(nowMs)
+                byType := fetchUsageBreakdown(cfg, httpService, "cluster_type", fromDate, today)
+                byProject := fetchUsageBreakdown(cfg, httpService, "project", fromDate, today)
+                byUser := fetchUsageBreakdown(cfg, httpService, "user", fromDate, today)
+                cRes := fetchCredits(cfg, httpService)
+                if byType.flag("ok") && byProject.flag("ok") && byUser.flag("ok") {
+                    bd := Json {
+                        fromDate,
+                        toDate: today,
+                        byType: byType.get("lines"),
+                        byProject: byProject.get("lines"),
+                        byUser: byUser.get("lines")
+                    }
+                    outputs = outputs.set(breakdownKey(), jsonValue(bd.encode()))
+                }
+                if cRes.flag("ok") {
+                    summary := summarizeCredits(cRes.get("credits"))
+                    outputs = outputs.set(creditsKey(), jsonValue(summary.encode()))
+                }
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            if includes(["workspace", "job", "service"], rtId) {
+                id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+                fromDate := isoDay(nowMs - spendMetricsWindowMs())
+                wRes := fetchWorkloadSpend(cfg, httpService, resource.text("displayName"), fromDate, today)
+                if !wRes.flag("ok") { return ClientReply.Ok(resource) }
+                var dollars = 0
+                var credits = 0
+                for r in wRes.rows("items") {
+                    if r.text("workspace_id") != id && r.text("job_id") != id && r.text("service_id") != id {
+                        continue
+                    }
+                    dollars = dollars + r.num("dollar_value")
+                    credits = credits + r.num("anyscale_credits")
+                }
+                spend := Json { fromDate, dollars, credits }
+                outputs = outputs.set(spendKey(), jsonValue(spend.encode()))
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            return ClientReply.Ok(resource)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            gRes := getResourceInternal(rtId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            f := gRes.get("resource").get("fields")
+
+            if rtId == "organization" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Month to Date", value: usdWhole(f.get("monthToDate")) },
+                    Json { label: "Credit Balance", value: usdWhole(f.get("creditBalance")) }
+                ]))
+            }
+            if rtId == "cloud" {
+                cloudId := f.text("cloudId")
+                uRes := utilizationSeries(cfg, httpService, cloudId, rangeOrDefault(Json {}, defaultMetricsWindowMs()), "")
+                series := uRes.flag("ok") ? uRes.rows("series") : []
+                rRes := fetchRunningClusters()
+                var countVal = "—"
+                if rRes.flag("ok") {
+                    var cnt = 0
+                    for k in rRes.rows("items") {
+                        kCloud := k.text("cloud_id") != "" ? k.text("cloud_id") : k.get("cloud").text("id")
+                        if kCloud == cloudId { cnt = cnt + 1 }
+                    }
+                    countVal = "" + cnt
+                }
+                nhVal := series.length > 0 ? fixed(nodeHours(series), 1) : "—"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Running Clusters", value: countVal },
+                    Json { label: "Node Hours (24h)", value: nhVal }
+                ]))
+            }
+            if rtId == "workspace" {
+                st := f.text("state")
+                act := f.text("activity")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: st != "" ? st : "—" },
+                    Json {
+                        label: "Activity",
+                        value: act != "" ? act : "—",
+                        variant: f.text("idle") == "yes" ? "status-degraded" : "default"
+                    }
+                ]))
+            }
+            if rtId == "job" {
+                st := f.text("state")
+                last := f.text("lastRunStatus")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: st != "" ? st : "—" },
+                    Json { label: "Last Run", value: last != "" ? last : "—" }
+                ]))
+            }
+            if rtId == "service" {
+                st := f.text("state")
+                ver := f.text("primaryVersion")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: st != "" ? st : "—" },
+                    Json { label: "Version", value: ver != "" ? ver : "—" }
+                ]))
+            }
+            if rtId == "budget" {
+                pctField := f.get("percentUsed")
+                hasPct := pctField.present()
+                isOver := pctField.kind() == "number" && pctField.asNum() >= 100
+                period := f.text("evaluationPeriod")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Used",
+                        value: hasPct ? pctField.asText() + "%" : "—",
+                        variant: isOver ? "status-error" : "default"
+                    },
+                    Json { label: "Period", value: period != "" ? period : "—" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            id := externalIdOf(resourceId)
+
+            if rtId == "organization" {
+                res := dailySpendSeries(cfg, httpService, rangeOrDefault(timeRange, spendMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if rtId == "cloud" {
+                res := utilizationSeries(cfg, httpService, id, rangeOrDefault(timeRange, defaultMetricsWindowMs()), "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if rtId == "project" {
+                gRes := getResourceInternal("project", resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                cloudId := gRes.get("resource").get("fields").text("cloudId")
+                res := utilizationSeries(cfg, httpService, cloudId, rangeOrDefault(timeRange, defaultMetricsWindowMs()), id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            rangeObj := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchAnyscaleCostData(cfg, httpService, rangeObj)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        fetchCreditBalance: (_opts: Json) => {
+            res := fetchCredits(cfg, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(creditBalances(res.get("credits"))))
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "project" {
+                cRes := fetchClouds(true)
+                clouds := cRes.flag("ok") ? cRes.rows("items") : []
+                var defId = ""
+                var options: Json[] = []
+                for c in clouds {
+                    cid := c.text("id")
+                    if cid == "" { continue }
+                    if c.flag("is_default") && defId == "" { defId = cid }
+                    cName := c.text("name")
+                    desc := joinSubtitle([c.text("provider"), c.text("region"), c.flag("is_aioa") ? "Anyscale-hosted" : ""])
+                    options.push(Json {
+                        id: cid,
+                        label: cName != "" ? cName : cid,
+                        description: desc
+                    })
+                }
+                if defId == "" && clouds.length > 0 {
+                    defId = clouds[0].text("id")
+                }
+                var cloudField = Json {
+                    key: "cloudId",
+                    label: "Cloud",
+                    kind: "select",
+                    required: true,
+                    description: "Workloads in the project launch clusters in this cloud.",
+                    options
+                }
+                if defId != "" {
+                    cloudField = cloudField.set("defaultValue", jsonValue(defId))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "my-project" },
+                        cloudField,
+                        Json { key: "description", label: "Description", kind: "text", required: false, multiline: true }
+                    ]
+                })
+            }
+
+            if typeId == "budget" {
+                cRes := fetchClouds(true)
+                pRes := fetchProjects(true)
+                clouds := cRes.flag("ok") ? cRes.rows("items") : []
+                projects := pRes.flag("ok") ? pRes.rows("items") : []
+                var cloudName = Json {}
+                var scopeOpts: Json[] = [Json { id: "org", label: "Whole organization" }]
+                for c in clouds {
+                    cid := c.text("id")
+                    if cid == "" { continue }
+                    cLabel := c.text("name") != "" ? c.text("name") : cid
+                    cloudName = cloudName.set(cid, jsonValue(cLabel))
+                    scopeOpts.push(Json { id: "cloud:" + cid, label: "Cloud: " + cLabel })
+                }
+                for p in projects {
+                    pid := p.text("id")
+                    cid := p.text("parent_cloud_id") != "" ? p.text("parent_cloud_id") : p.text("cloud_id")
+                    if pid == "" || cid == "" { continue }
+                    pLabel := p.text("name") != "" ? p.text("name") : pid
+                    cLabel := cloudName.text(cid) != "" ? cloudName.text(cid) : cid
+                    scopeOpts.push(Json {
+                        id: "project:" + cid + ":" + pid,
+                        label: "Project: " + pLabel,
+                        description: cLabel
+                    })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Monthly cap" },
+                        Json {
+                            key: "scope",
+                            label: "Applies to",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "org",
+                            description: "Anyscale allows one daily and one monthly budget per cloud and project combination.",
+                            options: scopeOpts
+                        },
+                        Json { key: "budgetAmount", label: "Amount", kind: "number", required: true, minValue: 0, stepValue: 1 },
+                        Json {
+                            key: "budgetUnit",
+                            label: "Unit",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "DOLLARS",
+                            options: [
+                                Json { id: "DOLLARS", label: "US dollars" },
+                                Json { id: "ANYSCALE_CREDITS", label: "Anyscale credits" }
+                            ]
+                        },
+                        Json {
+                            key: "evaluationPeriod",
+                            label: "Period",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "MONTHLY",
+                            options: [
+                                Json { id: "MONTHLY", label: "Monthly", description: "Resets on the 1st, UTC" },
+                                Json { id: "DAILY", label: "Daily", description: "Resets at midnight UTC" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Anyscale plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "project" {
+                cloudId := trim(fields.text("cloudId"))
+                name := trim(fields.text("name"))
+                desc := fields.text("description")
+                var body = Json { name, description: desc }
+                if cloudId != "" {
+                    body = body.set("cloud_id", jsonValue(cloudId))
+                    body = body.set("parent_cloud_id", jsonValue(cloudId))
+                }
+                res := anyscalePost(cfg, httpService, "/api/v2/projects/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                id := res.get("body").get("result").text("id")
+                if id == "" { return ClientReply.Err("Anyscale plugin: project create returned nothing", 0) }
+
+                var merged = Json { name, description: desc }
+                if cloudId != "" { merged = merged.set("parent_cloud_id", jsonValue(cloudId)) }
+                getRes := anyscaleGet(cfg, httpService, "/api/v2/projects/" + pathEncode(id), Json {})
+                if getRes.flag("ok") && getRes.get("body").get("result").kind() == "object" {
+                    merged = merged.merge(getRes.get("body").get("result"))
+                }
+                merged = merged.set("id", jsonValue(id))
+
+                var cloudNames = Json {}
+                if cloudId != "" {
+                    cRes := fetchClouds(true)
+                    if cRes.flag("ok") {
+                        for c in cRes.rows("items") {
+                            cloudNames = cloudNames.set(c.text("id"), jsonValue(c.text("name")))
+                        }
+                    }
+                }
+                return ClientReply.Ok(mapProject(accountId, merged, cloudNames))
+            }
+
+            if typeId == "budget" {
+                scopeStr := fields.text("scope") != "" ? fields.text("scope") : "org"
+                parts := split(scopeStr, ":")
+                amtParsed := parseNumber(fields.text("budgetAmount"))
+                amt := finite(amtParsed) ? amtParsed : 0
+                unit := fields.text("budgetUnit") != "" ? fields.text("budgetUnit") : "DOLLARS"
+                period := fields.text("evaluationPeriod") != "" ? fields.text("evaluationPeriod") : "MONTHLY"
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    budget_amount: amt,
+                    budget_unit: unit,
+                    evaluation_period: period
+                }
+                if parts.length >= 2 && parts[0] == "cloud" && parts[1] != "" {
+                    body = body.set("cloud_id", jsonValue(parts[1]))
+                } else if parts.length >= 3 && parts[0] == "project" && parts[1] != "" && parts[2] != "" {
+                    body = body.set("cloud_id", jsonValue(parts[1]))
+                    body = body.set("project_id", jsonValue(parts[2]))
+                }
+                res := anyscalePost(cfg, httpService, "/api/v2/instance_usage_budgets/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                result := res.get("body").get("result")
+                if result.kind() != "object" {
+                    return ClientReply.Err("Anyscale plugin: budget create returned nothing", 0)
+                }
+                return ClientReply.Ok(mapBudget(accountId, result))
+            }
+
+            return ClientReply.Err("Anyscale plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId != "budget" {
+                return ClientReply.Err("Anyscale plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+            }
+            idRes := requireExtId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            var query = Json {}
+            if fields.text("budgetAmount") != "" { query = query.set("budget_amount", jsonValue(fields.text("budgetAmount"))) }
+            if fields.text("evaluationPeriod") != "" { query = query.set("evaluation_period", jsonValue(fields.text("evaluationPeriod"))) }
+            if fields.text("budgetUnit") != "" { query = query.set("budget_unit", jsonValue(fields.text("budgetUnit"))) }
+
+            res := anyscalePut(cfg, httpService, "/api/v2/instance_usage_budgets/" + pathEncode(idRes.text("id")), query, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            result := res.get("body").get("result")
+            if result.kind() == "object" {
+                return ClientReply.Ok(mapBudget(accountId, result))
+            }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            idRes := requireExtId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            enc := pathEncode(idRes.text("id"))
+
+            if typeId == "project" {
+                res := anyscaleDelete(cfg, httpService, "/api/v2/projects/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "compute-config" {
+                res := anyscalePost(cfg, httpService, "/api/v2/compute_templates/" + enc + "/archive", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "budget" {
+                res := anyscaleDelete(cfg, httpService, "/api/v2/instance_usage_budgets/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Anyscale plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            idRes := requireExtId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            enc := pathEncode(idRes.text("id"))
+
+            if typeId == "workspace" && (actionId == "start" || actionId == "terminate") {
+                gRes := getResourceInternal("workspace", resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                clusterId := gRes.get("resource").get("fields").text("clusterId")
+                if clusterId == "" {
+                    return ClientReply.Err("This workspace has no cluster to start or terminate.", 0)
+                }
+                session := pathEncode(clusterId)
+                if actionId == "start" {
+                    res := anyscalePost(cfg, httpService, "/api/v2/sessions/" + session + "/start", Json {}, Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                } else {
+                    res := anyscalePost(cfg, httpService, "/api/v2/sessions/" + session + "/stop", Json {}, Json {
+                        terminate: true,
+                        workers_only: false,
+                        keep_min_workers: false,
+                        take_snapshot: false
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                return ClientReply.Void
+            }
+
+            if typeId == "job" && actionId == "terminate" {
+                res := anyscalePost(cfg, httpService, "/api/v2/decorated_ha_jobs/" + enc + "/terminate", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "service" && actionId == "terminate" {
+                res := anyscalePost(cfg, httpService, "/api/v2/services-v2/" + enc + "/terminate", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "service" && actionId == "rollback" {
+                res := anyscalePost(cfg, httpService, "/api/v2/services-v2/" + enc + "/rollback", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "budget" && (actionId == "enable" || actionId == "disable") {
+                res := anyscalePost(
+                    cfg,
+                    httpService,
+                    "/api/v2/instance_usage_budgets/" + enc + "/toggle_is_enabled",
+                    Json { is_enabled: actionId == "enable" },
+                    jsonValue(null)
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Anyscale plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderAnyscaleDetail(resource, types)),
+
+        renderSidebarItem: (resource: Json) => renderAnyscaleSidebar(resource)
+    }
+}

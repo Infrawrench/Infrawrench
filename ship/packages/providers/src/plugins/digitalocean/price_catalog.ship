@@ -1,0 +1,156 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, toLower, toUpper } from "std/str"
+import { finite } from "std/math"
+import { findMatches } from "std/regex"
+import { dict } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { doGet } from "./api"
+
+export func doPriceCatalogServiceDroplets() string {
+    return "droplets"
+}
+
+const PER_PAGE = 200
+const MAX_PAGES = 10
+
+func gpuModelLabel(model: string) string {
+    var parts: string[] = []
+    for m in findMatches("[^_\\s]+", "", model).list() {
+        items := m.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(toUpper(items[0].asText()))
+        }
+    }
+    return join(parts, " ")
+}
+
+func vramGb(vram: Json) Json {
+    if vram.kind() != "object" { return jsonValue(null) }
+    amtVal := vram.get("amount")
+    if amtVal.kind() != "number" || !finite(amtVal.asNum()) { return jsonValue(null) }
+    unit := toLower(vram.text("unit"))
+    if unit == "gib" || unit == "gb" {
+        return jsonValue(amtVal.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func doSizeToProduct(size: Json) Json {
+    if !size.flag("available") { return jsonValue(null) }
+    monthlyVal := size.get("price_monthly")
+    if monthlyVal.kind() != "number" { return jsonValue(null) }
+    monthly := monthlyVal.asNum()
+    if !finite(monthly) || monthly <= 0 { return jsonValue(null) }
+
+    regions := size.rows("regions")
+    if regions.length == 0 { return jsonValue(null) }
+
+    slug := size.text("slug")
+    gpu := size.get("gpu_info")
+    isGpu := gpu.kind() == "object" && gpu.get("count").kind() == "number" && gpu.num("count") > 0
+    gpuMem := isGpu ? vramGb(gpu.get("vram")) : jsonValue(null)
+    transferVal := size.get("transfer")
+    transfer := transferVal.kind() == "number" && finite(transferVal.asNum()) ? transferVal.asNum() : 0
+
+    var specs = Json {
+        vcpus: size.num("vcpus"),
+        memoryGb: size.num("memory") / 1024,
+        storageGb: size.num("disk")
+    }
+    if transfer > 0 {
+        specs = specs.set("network", jsonValue("" + transfer + " TB transfer"))
+    }
+    if isGpu {
+        specs = specs.set("gpuCount", jsonValue(gpu.num("count")))
+        if gpu.text("model") != "" {
+            specs = specs.set("gpuModel", jsonValue(gpuModelLabel(gpu.text("model"))))
+        }
+        if gpuMem.present() {
+            specs = specs.set("gpuMemoryGb", gpuMem)
+        }
+    }
+
+    var prices: Json[] = []
+    for r in regions {
+        reg := r.asText()
+        if reg == "" { continue }
+        prices.push(Json {
+            region: reg,
+            rateType: "on-demand",
+            unit: "month",
+            amount: monthly,
+            currency: "USD"
+        })
+    }
+
+    var prod = Json {
+        sku: slug,
+        name: slug,
+        serviceId: doPriceCatalogServiceDroplets(),
+        family: isGpu ? "gpu" : "compute",
+        specs,
+        prices,
+        estimate: Json {
+            resourceTypeId: "droplet",
+            fields: Json { size: slug, region: "{region}" }
+        }
+    }
+    if size.text("description") != "" {
+        prod = prod.set("series", jsonValue(size.text("description")))
+    }
+    return prod
+}
+
+export func fetchDoSizes(cfg: Json, http: HttpHostServices) Json {
+    var sizes: Json[] = []
+    var page = 1
+    for page <= MAX_PAGES {
+        res := doGet(cfg, http, "/sizes", Json { per_page: PER_PAGE, page })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        pageRes := requireListPage(body, "DO", "/sizes", "sizes")
+        if !pageRes.flag("ok") { return pageRes }
+        batch := pageRes.rows("items")
+        for item in batch { sizes.push(item) }
+        meta := body.get("meta")
+        totalVal := meta.kind() == "object" ? meta.get("total") : jsonValue(null)
+        done := batch.length < PER_PAGE || (totalVal.kind() == "number" && sizes.length >= totalVal.asNum())
+        if done {
+            return Json { ok: true, sizes, truncated: false }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, sizes, truncated: true }
+}
+
+func normalizeProducts(items: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for item in items {
+        if item.kind() != "object" { continue }
+        sku := item.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        seen.put(sku, true)
+        out.push(item)
+    }
+    return out
+}
+
+export func fetchDoPriceCatalog(cfg: Json, http: HttpHostServices, request: Json) Json {
+    if request.text("serviceId") != doPriceCatalogServiceDroplets() {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    sizesRes := fetchDoSizes(cfg, http)
+    if !sizesRes.flag("ok") { return sizesRes }
+    var products: Json[] = []
+    for s in sizesRes.rows("sizes") {
+        prod := doSizeToProduct(s)
+        if prod.present() { products.push(prod) }
+    }
+    var result = Json { products: normalizeProducts(products) }
+    if sizesRes.flag("truncated") {
+        result = result.set("truncated", jsonValue(true))
+    }
+    return Json { ok: true, result }
+}

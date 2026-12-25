@@ -1,0 +1,186 @@
+import { jsonValue } from "std/json"
+import { fieldString, fieldNumber, tfStr, tfNum, tfRef } from "@infrawrench/ship-plugin-base"
+import { parseIntStr } from "./api"
+
+func scalewayRdbEngine(fields: Json) string {
+    engine := fieldString(fields, "engine")
+    version := fieldString(fields, "engineVersion")
+    if engine == "" { return "" }
+    if version != "" { return engine + "-" + version }
+    return engine
+}
+
+export func mapScalewayTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    extId := resource.text("externalId")
+    disp := resource.text("displayName")
+
+    if rtId == "instance" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        serverType := fieldString(fields, "commercialType")
+        image := fieldString(fields, "image")
+        if name == "" || serverType == "" || image == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            "type": tfStr(serverType),
+            image: tfStr(image)
+        }
+        zone := fieldString(fields, "zone")
+        if zone != "" { attrs = attrs.set("zone", tfStr(zone)) }
+        return Json {
+            resource: Json {
+                "type": "scaleway_instance_server",
+                name,
+                attributes: attrs,
+                importId: extId,
+                comments: [
+                    "`image` is the image label/id at create time; changing it forces replacement."
+                ]
+            }
+        }
+    }
+
+    if rtId == "block-volume" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        zone := fieldString(fields, "zone")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if name == "" || zone == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        iopsStr := fieldString(fields, "perfIops")
+        iops := iopsStr != "" ? parseIntStr(iopsStr, 5000) : 5000
+        attrs := Json {
+            name: tfStr(name),
+            zone: tfStr(zone),
+            size_in_gb: tfNum(sizeVal.asNum()),
+            iops: tfNum(iops)
+        }
+        var comments: string[] = []
+        attached := fieldString(fields, "attachedInstanceId")
+        if attached != "" {
+            comments.push("Attached to instance " + zone + "/" + attached + "; add scaleway_instance_server")
+            comments.push("additional_volume_ids or a separate attachment resource.")
+        }
+        var resObj = Json {
+            "type": "scaleway_block_volume",
+            name,
+            attributes: attrs,
+            importId: extId
+        }
+        if comments.length > 0 { resObj = resObj.set("comments", jsonValue(comments)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "object-storage-bucket" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        region := fieldString(fields, "region")
+        if region != "" { attrs = attrs.set("region", tfStr(region)) }
+        return Json {
+            resource: Json {
+                "type": "scaleway_object_bucket",
+                name,
+                attributes: attrs,
+                importId: extId != "" ? extId : name
+            }
+        }
+    }
+
+    if rtId == "rdb-instance" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        nodeType := fieldString(fields, "nodeType")
+        engine := scalewayRdbEngine(fields)
+        if name == "" || nodeType == "" || engine == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            node_type: tfStr(nodeType),
+            engine: tfStr(engine),
+            user_name: tfRef("var.scaleway_rdb_user"),
+            password: tfRef("var.scaleway_rdb_password")
+        }
+        region := fieldString(fields, "region")
+        if region != "" { attrs = attrs.set("region", tfStr(region)) }
+        return Json {
+            resource: Json {
+                "type": "scaleway_rdb_instance",
+                name,
+                attributes: attrs,
+                importId: extId,
+                comments: [
+                    "Initial user/password are required by the provider but not stored",
+                    "by Infrawrench; set var.scaleway_rdb_user / var.scaleway_rdb_password."
+                ]
+            },
+            variables: [
+                Json {
+                    name: "scaleway_rdb_user",
+                    description: "Initial RDB admin username for imported instances"
+                },
+                Json {
+                    name: "scaleway_rdb_password",
+                    description: "Initial RDB admin password for imported instances",
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if rtId == "kapsule-cluster" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        version := fieldString(fields, "version")
+        if name == "" || version == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            version: tfStr(version)
+        }
+        region := fieldString(fields, "region")
+        if region != "" { attrs = attrs.set("region", tfStr(region)) }
+        return Json {
+            resource: Json {
+                "type": "scaleway_k8s_cluster",
+                name,
+                attributes: attrs,
+                importId: extId,
+                comments: [
+                    "Node pools are separate scaleway_k8s_pool resources; recreate pools",
+                    "from nodeType/nodeCount/diskSizeGb fields after importing the cluster."
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func scalewayTerraformExport() Json {
+    return Json {
+        provider: Json { name: "scaleway", source: "scaleway/scaleway", version: "~> 2.0" },
+        providerConfig: Json {
+            access_key: tfRef("var.scaleway_access_key"),
+            secret_key: tfRef("var.scaleway_secret_key"),
+            project_id: tfRef("var.scaleway_project_id")
+        },
+        variables: [
+            Json {
+                name: "scaleway_access_key",
+                description: "Scaleway access key (SCW…)"
+            },
+            Json {
+                name: "scaleway_secret_key",
+                description: "Scaleway secret key",
+                sensitive: true
+            },
+            Json {
+                name: "scaleway_project_id",
+                description: "Scaleway project ID (UUID)"
+            }
+        ],
+        supportedResourceTypeIds: [
+            "instance",
+            "block-volume",
+            "object-storage-bucket",
+            "rdb-instance",
+            "kapsule-cluster"
+        ]
+    }
+}

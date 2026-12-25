@@ -1,0 +1,22 @@
+import { canGoBack, canGoForward, goBack, goForward } from "std/router"
+import { TitleBar } from "../components/TitleBar"
+import { Workspace } from "../state/Workspace"
+import { showPath } from "./Routing"
+
+export func WindowTitle(app: Workspace) {
+    return (
+        <TitleBar
+            isDesktop={app.desktop}
+            onBack={() => {
+                if canGoBack() {
+                    showPath(app,goBack())
+                }
+            }}
+            onForward={() => {
+                if canGoForward() {
+                    showPath(app,goForward())
+                }
+            }}
+        />
+    )
+}

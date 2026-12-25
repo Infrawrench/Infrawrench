@@ -1,0 +1,197 @@
+import { matchPath, pushPath } from "std/router"
+import { session } from "std/session"
+import { encodeUrlComponent } from "std/url"
+import { jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { nowIso } from "std/time"
+import { uuid } from "std/crypto"
+import { launchWorkflow } from "@infrawrench/ship-providers/workflows/run"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { loadSettingsRawJson, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import { workflowCheck } from "@infrawrench/ship-ui-core/workflows/check"
+import { editWorkflowAssignments } from "@infrawrench/ship-ui-core/workflows/editor"
+import {
+    cloudWorkflowHistory,
+    interruptedWorkflow,
+    loadWorkflowRuns,
+    workflowDiagnostics,
+    workflowRequest,
+} from "@infrawrench/ship-ui-core/workflows/history"
+import {
+    assignedSecretNames,
+    changeWorkflow,
+    cloudWorkflowRows,
+    loadWorkflows,
+    localSecretRequest,
+    writeWorkflowSecret,
+} from "@infrawrench/ship-ui-core/workflows/repository"
+import { Workspace } from "../state/Workspace"
+import { workflowListResponse } from "../state/actions"
+import { runCloudEditor } from "./WorkflowDebug"
+
+export func updateWorkflowSecret(app: Workspace, kind: string, id: string, name: string, value: string) {
+    if app.secrets.busy || app.workflow.busy || (app.session.orgId == "" && !app.desktop) || app.workflow.running != "" { return }
+    if kind == "reload" { app.secrets.request = ""; return }
+    if app.secrets.ids == "" || app.workflow.selectedId != app.secrets.request { return }
+    if kind == "toggle" {
+        app.secrets.ids = editWorkflowAssignments(app.secrets.ids,id,kind)
+        app.secrets.dirty = true
+        return
+    }
+    app.secrets.busy = true
+    app.secrets.issue = ""
+    oid := app.session.orgId
+    tok := app.session.token
+    rev := app.workflow.revision
+    selected := app.workflow.selectedId
+    spawn (() => {
+        local := oid == "" ? localSecretRequest(selected,kind,id,name,value) : ""
+        changed := oid == "" ? jsonField(local,"id") : writeWorkflowSecret(oid,tok,kind,id,name,value)
+        list := oid == "" ? jsonField(local,"secrets") : loadSettingsRawJson(oid,tok,"/workflow-secrets")
+        if app.workflow.revision != rev || app.session.orgId != oid { return }
+        app.secrets.busy = false
+        if app.workflow.selectedId != selected { return }
+        if workflowListResponse(list) { app.secrets.items = jsonArrayItems(list) }
+        if changed == "" {
+            app.secrets.issue = "Could not update the secret. Check its name and permissions."
+        } else if kind != "rotate" {
+            app.secrets.ids = editWorkflowAssignments(app.secrets.ids,changed,kind)
+            app.secrets.dirty = true
+        }
+        if !workflowListResponse(list) { app.secrets.issue = oid == "" ? "Could not update local secrets. Check the name and Keychain access." : "Could not refresh workflow secrets." }
+    })()
+}
+
+export func performWorkflowAction(app: Workspace, action: string, id: string, name: string, source: string, enabled: bool, trigger: string, metrics: string, signing: string) {
+    if app.workflow.busy || app.secrets.busy || app.workflow.running != "" { return }
+    if action != "new" && (id == "" || id != app.workflow.selectedId) { return }
+    assignments := action == "save" && app.secrets.dirty && id == app.secrets.request ? app.secrets.ids : ""
+    oid := app.session.orgId
+    tok := app.session.token
+    rev := app.workflow.revision
+    app.workflow.busy = true
+    app.workflow.stopWorkflow = false
+    app.workflow.debugAction = ""
+    app.workflow.debugLine = ""
+    app.workflow.pausedLine = ""
+    app.workflow.checkingWorkflow = action == "check"
+    spawn (() => {
+        if action == "check" {
+            var checkData = ""
+            if oid == "" {
+                checkInput := "{\"accountsPath\":" + jsonQuote(localAccountDbPath()) + ",\"source\":" + jsonQuote(source) + ",\"metrics\":" + metrics + ",\"names\":" + assignedSecretNames(app.secrets.items,app.secrets.ids) + "}"
+                checkData = workflowCheck(checkInput)
+            } else {
+                checkData = settingsApiPost(oid,tok,"/workflows/" + encodeUrlComponent(id) + "/check","{\"source\":" + jsonQuote(source) + "}")
+            }
+            if app.workflow.revision != rev { return }
+            app.workflow.status = "checked"
+            app.workflow.runOutput = workflowDiagnostics(checkData)
+            app.workflow.checkingWorkflow = false
+            app.workflow.busy = false
+            return
+        }
+        resultChange := changeWorkflow(oid,tok,action,id,name,source,enabled,trigger,metrics,assignments,signing)
+        if app.workflow.revision != rev { return }
+        created := jsonField(resultChange,"createdId")
+        if resultChange != "ok" && created == "" {
+            app.nav.toast = resultChange
+            app.workflow.busy = false
+            return
+        }
+        if action == "run" {
+            app.workflow.running = id
+            app.workflow.currentRunId = ""
+            app.workflow.status = "running"
+            app.workflow.runOutput = ""
+            if oid != "" {
+                runCloudEditor(app,oid,tok,id,rev)
+                if app.workflow.revision != rev { return }
+                if app.session.orgId != oid { app.workflow.running = ""; app.workflow.busy = false; return }
+                history := cloudWorkflowHistory(oid,tok,id)
+                if app.workflow.revision != rev { return }
+                if app.workflow.selectedId == id { app.workflow.history = history }
+            } else {
+                runId := uuid()
+                app.workflow.currentRunId = runId
+                started := nowIso()
+                request := workflowRequest(id,runId,source,app.workflow.breakpoints)
+                problem := launchWorkflow(request,session((line: string) => {
+                    if app.workflow.revision != rev || (app.workflow.stopWorkflow && app.workflow.status == "running") { return false }
+                    if line == "" { return true }
+                    if jsonField(line,"question") != "" {
+                        app.workflow.question = jsonField(line,"question")
+                        return true
+                    }
+                    if jsonField(line,"paused") != "" {
+                        app.workflow.pausedLine = jsonField(line,"paused")
+                        return true
+                    }
+                    state := jsonField(line,"status")
+                    if state == "" {
+                        app.workflow.runOutput = app.workflow.runOutput + jsonField(line,"log") + "\n"
+                    } else {
+                        app.workflow.status = state
+                        value := jsonField(line,"output")
+                        app.workflow.runOutput = app.workflow.runOutput + jsonField(line,"error") + value
+                    }
+                    return true
+                }, () => {
+                    if app.workflow.revision != rev { return "" }
+                    if app.workflow.question != "" && app.workflow.answer != "" {
+                        reply := app.workflow.answer
+                        app.workflow.answer = ""
+                        app.workflow.question = ""
+                        return reply
+                    }
+                    if app.workflow.pausedLine == "" || app.workflow.debugAction == "" { return "" }
+                    command := app.workflow.debugAction
+                    app.workflow.debugAction = ""
+                    app.workflow.pausedLine = ""
+                    return command
+                }))
+                if app.workflow.revision == rev {
+                    app.workflow.pausedLine = ""
+                    app.workflow.question = ""
+                    app.workflow.answer = ""
+                }
+                if problem != "" || app.workflow.status == "running" {
+                    finalState := interruptedWorkflow(id,runId,started,app.workflow.stopWorkflow || app.workflow.revision != rev)
+                    if app.workflow.revision != rev { return }
+                    app.workflow.status = finalState
+                    if finalState != "success" {
+                        app.workflow.runOutput = app.workflow.runOutput + (problem == "" ? "No run result received." : problem)
+                    }
+                }
+                if app.workflow.revision != rev { return }
+                if app.workflow.selectedId == id { app.workflow.history = loadWorkflowRuns(id) }
+            }
+            if app.workflow.selectedId != id {
+                app.workflow.status = ""
+                app.workflow.currentRunId = ""
+                app.workflow.runOutput = ""
+                app.workflow.breakpoints = ""
+            }
+            app.workflow.running = ""
+        }
+        if action == "save" {
+            app.workflow.saveCount = app.workflow.saveCount + 1
+            if assignments != "" { app.secrets.dirty = false }
+        }
+        if action == "delete" { app.nav.toast = "Deleted workflow" }
+        rows := oid == "" ? loadWorkflows() : cloudWorkflowRows(loadSettingsRawJson(oid,tok,"/workflows"))
+        if app.workflow.revision != rev { return }
+        if oid != "" && app.workflow.selectedId == id && (action == "save" || action == "run") {
+            values := loadSettingsRawJson(oid,tok,"/workflows/" + encodeUrlComponent(id) + "/metrics")
+            if app.workflow.revision != rev { return }
+            if app.workflow.selectedId == id { app.workflow.cloudValues = values }
+        }
+        app.workflow.rows = rows
+        if (action == "new" || action == "delete") && matchPath("/workflows",app.nav.route) && app.session.orgId == oid {
+            dest := created == "" ? "/workflows" : "/workflows?workflow=" + encodeUrlComponent(created)
+            app.nav.route = pushPath(dest)
+            app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Workflows")
+        }
+        app.workflow.busy = false
+    })()
+}

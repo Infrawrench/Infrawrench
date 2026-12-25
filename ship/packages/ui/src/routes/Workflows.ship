@@ -1,0 +1,150 @@
+import { performWorkflowAction, updateWorkflowSecret } from "./WorkflowActions"
+import { requestRemoval } from "../dialogs/WorkflowRemoval"
+import { githubInstallation } from "../components/githubIntegration"
+import { pushPath } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonArrayItems, jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { loadSettingsRawJson, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import {
+    WorkflowApprovals,
+    approvalPath,
+    approvalsForWorkflow,
+    pendingApprovals,
+    removeDecision,
+} from "../components/WorkflowApprovals"
+import { WorkflowsPanel } from "../components/WorkflowsPanel"
+import { workflowQuestionActive } from "../dialogs/Workflow"
+import { Workspace } from "../state/Workspace"
+import { workflowListResponse } from "../state/actions"
+
+func decideWorkflow(app: Workspace, id: string, action: string) {
+    path := approvalPath(id,action)
+    if path == "" || app.inbox.busy || app.session.orgId == "" || app.inbox.scope != app.session.orgId { return }
+    // Both copies of the card use this pending set. A late second click
+    // cannot decide an approval already removed by a successful response.
+    var pending = false
+    for row in app.inbox.rows {
+        if jsonField(row,"id") == id && jsonField(row,"status") == "pending" { pending = true }
+    }
+    if !pending { return }
+    app.inbox.decisionRevision = app.inbox.decisionRevision + 1
+    app.inbox.busy = true
+    app.inbox.issue = ""
+    oid := app.session.orgId
+    tok := app.session.token
+    epoch := app.inbox.epoch
+    spawn (() => {
+        response := settingsApiPost(oid,tok,path,"{}")
+        if epoch != app.inbox.epoch || oid != app.session.orgId { return }
+        expected := action == "approve" ? "approved" : "denied"
+        if jsonField(response,"id") == id && jsonField(response,"status") == expected {
+            app.inbox.rows = removeDecision(app.inbox.rows,id)
+        } else { app.inbox.issue = "Failed to record the decision." }
+        data := loadSettingsRawJson(oid,tok,"/workflow-approvals?status=pending")
+        if epoch != app.inbox.epoch || oid != app.session.orgId { return }
+        if workflowListResponse(data) { app.inbox.rows = pendingApprovals(data) }
+        app.inbox.busy = false
+    })()
+}
+
+export func WorkflowsRoute(app: Workspace) {
+    decide := (id: string, action: string) => { decideWorkflow(app,id,action) }
+    dialogScope := app.dialog.scope
+    sameRun := app.workflow.running == "" || app.workflow.selectedId == app.workflow.running
+    review := app.desktop && app.session.orgId == "" && workflowQuestionActive(app) && jsonField(app.workflow.question,"kind") == "provider-review" ? app.workflow.question : ""
+    return (
+        <div class="flex flex-col flex-1 min-h-0 min-w-0">
+        {app.session.orgId != "" && (app.inbox.rows.length > 0 || app.inbox.issue != "") ? (
+            <div class="flex flex-col max-h-48 overflow-y-auto shrink-0">
+                {app.inbox.issue != "" ? <span class="text-danger text-xs px-3 py-2">{app.inbox.issue}</span> : <div class="hidden" />}
+                <WorkflowApprovals items={app.inbox.rows} detail={false} busy={app.inbox.busy} decide={decide} />
+            </div>
+        ) : <div class="hidden" />}
+        <WorkflowsPanel
+            org={app.session.orgId}
+            locale={app.session.locale}
+            cloud={app.session.orgId != ""}
+            busy={app.workflow.busy || app.secrets.busy}
+            saveCount={app.workflow.saveCount}
+            secretScope={app.session.orgId + ":" + app.workflow.selectedId + ":" + app.workflow.revision}
+            secretItems={app.secrets.items}
+            assigned={app.secrets.ids}
+            secretIssue={app.secrets.issue}
+            onSecret={(kind: string, id: string, name: string, value: string) => {
+                if dialogScope != app.dialog.scope || app.dialog.kind != "" { return }
+                if kind == "delete" {
+                    requestRemoval(app,id,name,true)
+                    return
+                }
+                updateWorkflowSecret(app,kind,id,name,value)
+            }}
+            issue={app.workflow.issue}
+            onRetry={() => { app.workflow.scope = "" }}
+            approvals={approvalsForWorkflow(app.inbox.rows,app.workflow.selectedId)}
+            deciding={app.inbox.busy}
+            decide={decide}
+            history={app.workflow.history}
+            currentRun={sameRun ? app.workflow.currentRunId : ""}
+            cloudValues={app.workflow.cloudValues}
+            cloudTypes={app.workflow.cloudTypes}
+            desktop={app.desktop}
+            budgets={jsonArrayItems(app.workflow.triggerBudgets)}
+            repos={jsonSubArray(app.workflow.triggerRepos,"repos")}
+            configured={app.workflow.githubConfigured}
+            loadingOptions={app.workflow.triggerLoading}
+            onIntegration={(action: string) => {
+                if action == "refresh" { app.workflow.triggerRefresh = app.workflow.triggerRefresh + 1 }
+                if action == "connect" && app.session.orgId != "" {
+                    oid := app.session.orgId
+                    tok := app.session.token
+                    spawn (() => {
+                        setup := githubInstallation(oid,tok,"workflows")
+                        if oid != app.session.orgId || tok != app.session.token { return }
+                        if setup.text("error") != "" || !openExternalUrl(setup.text("url")) {
+                            app.nav.toast = "Could not open GitHub setup."
+                        }
+                    })()
+                }
+            }}
+            status={sameRun ? app.workflow.status : ""}
+            running={sameRun && app.workflow.running != ""}
+            checking={app.workflow.checkingWorkflow}
+            marks={sameRun ? app.workflow.breakpoints : ""}
+            pausedLine={sameRun ? app.workflow.pausedLine : ""}
+            debugLine={sameRun && app.workflow.running != "" ? app.workflow.debugLine : ""}
+            onDebug={(command: string) => {
+                if !sameRun { return }
+                if command == "clear" { app.workflow.breakpoints = "" }
+                if app.workflow.pausedLine != "" && !app.workflow.stopWorkflow && (command == "step" || command == "resume") {
+                    app.workflow.debugAction = command + ":" + app.workflow.breakpoints
+                }
+                if command == "edit" && app.workflow.status == "checked" {
+                    app.workflow.status = ""
+                    app.workflow.runOutput = ""
+                }
+            }}
+            question={review}
+            onAnswer={(answer: string) => { if workflowQuestionActive(app) && review != "" && app.workflow.question == review { app.workflow.answer = answer } }}
+            onStop={() => { if app.workflow.running == app.workflow.selectedId { app.workflow.stopWorkflow = true } }}
+            workflows={app.workflow.rows}
+            selectedWorkflowId={app.workflow.selectedId}
+            workflowRunOutput={app.workflow.runOutput}
+            onSelectWorkflow={(id: string) => {
+                dest := "/workflows?workflow=" + encodeUrlComponent(id)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Workflows")
+            }}
+            onWorkflowAction={(action: string, id: string, name: string, source: string, enabled: bool, trigger: string, metrics: string, signing: string) => {
+                if dialogScope != app.dialog.scope || app.dialog.kind != "" { return }
+                if action == "delete" {
+                    requestRemoval(app,id,name,false)
+                    return
+                }
+                performWorkflowAction(app,action,id,name,source,enabled,trigger,metrics,signing)
+            }}
+        />
+        </div>
+    )
+}

@@ -1,0 +1,322 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import {
+    join, len, substring, toLower
+} from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import {
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func apiBase() string { return "https://api.fastly.com" }
+export func realtimeBase() string { return "https://rt.fastly.com" }
+func vendorName() string { return "Fastly" }
+export func defaultMaxPages() number { return 100 }
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+func buildQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func buildForm(form: Json) string {
+    if form.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in form.keys() {
+        val := form.get(key)
+        if !val.exists() || val.kind() == "missing" { continue }
+        if val.kind() == "null" { continue }
+        s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+func errorText(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errs := parsed.rows("errors")
+        if errs.length > 0 {
+            var msgs: string[] = []
+            for e in errs {
+                var pieces: string[] = []
+                if e.text("title") != "" { pieces.push(e.text("title")) }
+                if e.text("detail") != "" { pieces.push(e.text("detail")) }
+                if pieces.length > 0 { msgs.push(join(pieces, ": ")) }
+            }
+            if msgs.length > 0 { return join(msgs, "; ") }
+        }
+        var classic: string[] = []
+        if parsed.text("msg") != "" { classic.push(parsed.text("msg")) }
+        if parsed.text("detail") != "" { classic.push(parsed.text("detail")) }
+        if classic.length > 0 { return join(classic, ": ") }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func fastlyRaw(ctx: Json, path: string, req: Json, httpService: HttpHostServices) Json {
+    base := req.text("base") != "" ? req.text("base") : apiBase()
+    qs := buildQuery(req.get("query"))
+    url := base + path + (qs != "" ? "?" + qs : "")
+    method := req.text("method") != "" ? req.text("method") : "GET"
+
+    var headers = Json {
+        Accept: "application/json",
+        "Fastly-Key": ctx.text("token")
+    }
+    extraHeaders := req.get("headers")
+    if extraHeaders.kind() == "object" {
+        for key in extraHeaders.keys() {
+            headers = headers.set(key, jsonValue(extraHeaders.text(key)))
+        }
+    }
+
+    var hasBody = false
+    var bodyStr = ""
+    if req.get("json").exists() && req.get("json").kind() != "missing" {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+        bodyStr = req.get("json").encode()
+        hasBody = true
+    } else if req.get("form").kind() == "object" {
+        headers = headers.set("Content-Type", jsonValue("application/x-www-form-urlencoded"))
+        bodyStr = buildForm(req.get("form"))
+        hasBody = true
+    } else if req.get("raw").kind() == "string" {
+        headers = headers.set("Content-Type", jsonValue("application/octet-stream"))
+        bodyStr = req.text("raw")
+        hasBody = true
+    }
+
+    caCert := ctx.text("caCert")
+    var status = 0
+    var resHeaders = Json {}
+    var text = ""
+
+    if httpService.request != null {
+        var reqObj = Json { url, method, headers }
+        if hasBody { reqObj = reqObj.set("body", jsonValue(bodyStr)) }
+        if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(reqObj)
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Fastly network error for " + path }
+        }
+        status = res.num("status")
+        resHeaders = lowerHeaders(res.get("headers"))
+        text = res.text("body")
+    } else {
+        var fetchInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            fetchInput = fetchInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+        }
+        res := fetchOnce(fetchInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Fastly network error for " + path }
+        }
+        status = res.num("status")
+        resHeaders = lowerHeaders(res.get("headers"))
+        rawBytes := fromBase64(res.text("bodyBase64"))
+        text = rawBytes.present() ? rawBytes.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            headers: resHeaders,
+            body: text,
+            error: "Fastly API error " + status + " for " + path + ": " + errorText(text)
+        }
+    }
+    return Json {
+        ok: true,
+        status,
+        headers: resHeaders,
+        body: text
+    }
+}
+
+export func fastlyFetch(ctx: Json, path: string, req: Json, httpService: HttpHostServices) Json {
+    res := fastlyRaw(ctx, path, req, httpService)
+    if !res.flag("ok") { return res }
+    rawBody := res.text("body")
+    if rawBody == "" {
+        return Json { ok: true, status: res.num("status"), headers: res.get("headers"), data: null }
+    }
+    return Json { ok: true, status: res.num("status"), headers: res.get("headers"), data: readJson(rawBody) }
+}
+
+export func fastlyList(ctx: Json, path: string, httpService: HttpHostServices) Json {
+    res := fastlyFetch(ctx, path, Json {}, httpService)
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("data"), vendorName(), path, "")
+    if !checked.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            incompleteList: true,
+            error: checked.text("error")
+        }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+export func findNextLink(linkHeader: string) string {
+    if linkHeader == "" { return "" }
+    matches := findMatches("<([^>]+)>[^,]*;\\s*rel\\s*=\\s*\"?next\"?", "i", linkHeader).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? parts[1].asText() : ""
+}
+
+export func fastlyPaged(ctx: Json, path: string, query: Json, perPage: number, maxPages: number, httpService: HttpHostServices) Json {
+    limit := maxPages > 0 ? maxPages : defaultMaxPages()
+    size := perPage > 0 ? perPage : 100
+    var out: Json[] = []
+    var page = 1
+    for page <= limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page)).set("per_page", jsonValue(size))
+        res := fastlyRaw(ctx, path, Json { query: q }, httpService)
+        if !res.flag("ok") { return res }
+        rawBody := res.text("body")
+        parsed := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+        checked := requireListPage(parsed, vendorName(), path, "")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                incompleteList: true,
+                error: checked.text("error")
+            }
+        }
+        batch := checked.rows("items")
+        for item in batch { out.push(item) }
+        nextLink := findNextLink(res.get("headers").text("link"))
+        if batch.length < size && nextLink == "" {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 200,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+export func fastlyJsonApiPaged(ctx: Json, path: string, query: Json, pageSize: number, maxPages: number, httpService: HttpHostServices) Json {
+    limit := maxPages > 0 ? maxPages : defaultMaxPages()
+    size := pageSize > 0 ? pageSize : 100
+    var data: Json[] = []
+    var included: Json[] = []
+    var page = 1
+    for page <= limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page[number]", jsonValue(page)).set("page[size]", jsonValue(size))
+        res := fastlyFetch(ctx, path, Json {
+            query: q,
+            headers: Json { Accept: "application/vnd.api+json" }
+        }, httpService)
+        if !res.flag("ok") { return res }
+        body := res.get("data")
+        checked := requireListPage(body, vendorName(), path, "data")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                incompleteList: true,
+                error: checked.text("error")
+            }
+        }
+        batch := checked.rows("items")
+        for item in batch { data.push(item) }
+        for inc in body.rows("included") { included.push(inc) }
+        totalVal := body.get("meta").get("total_pages")
+        hasTotal := totalVal.kind() == "number"
+        if hasTotal ? page >= totalVal.asNum() : batch.length < size {
+            return Json { ok: true, data, included }
+        }
+        if batch.length == 0 {
+            listPageError(vendorName(), path, "data", jsonValue(batch), body)
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                incompleteList: true,
+                error: "Fastly answered " + path + " with an empty page that says there is more. Refusing to read that as the end of the list."
+            }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, data.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 200,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+export func fastlyCursorPaged(ctx: Json, path: string, query: Json, pageLimit: number, maxPages: number, httpService: HttpHostServices) Json {
+    maxP := maxPages > 0 ? maxPages : defaultMaxPages()
+    lim := pageLimit > 0 ? pageLimit : 100
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxP {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(lim))
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := fastlyFetch(ctx, path, Json { query: q }, httpService)
+        if !res.flag("ok") { return res }
+        body := res.get("data")
+        checked := requireListPage(body, vendorName(), path, "data")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                incompleteList: true,
+                error: checked.text("error")
+            }
+        }
+        for item in checked.rows("items") { out.push(item) }
+        cursor = body.get("meta").text("next_cursor")
+        if cursor == "" {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, maxP, 0)
+    return Json {
+        ok: false,
+        status: 200,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}

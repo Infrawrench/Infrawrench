@@ -1,0 +1,170 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { copyText } from "std/app"
+import { severityTone, statusTone, incidentDetail, incidentAction } from "./model"
+import { Timeline } from "./Timeline"
+
+func ArtifactSection(view: string, write: bool, busy: bool, retry: () => void) {
+    failures := jsonSubArray(view,"failed")
+    return (
+        <div class="flex flex-col gap-1.5">
+            <div class="flex flex-wrap gap-1.5">
+                {jsonSubArray(view,"items").map((item) => (
+                    <span title={jsonField(item,"title")} class={"px-2 py-0.5 rounded-md text-[11px] " + (jsonField(item,"failure") == "true" ? "bg-red-500/15 text-danger" : jsonField(item,"status") == "closed" ? "bg-surface-sunken text-on-surface-faint" : "bg-emerald-500/15 text-success")}>{jsonField(item,"label")}</span>
+                ))}
+            </div>
+            {failures.length > 0 ? (
+                <div role="alert" class="flex flex-col rounded-lg border border-red-500/40 bg-red-500/5 px-3 py-2">
+                    <span class="text-xs text-danger">{jsonField(view,"warning")}</span>
+                    <div class="mt-1 flex flex-col gap-0.5">
+                        {failures.map((failed) => (<span class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(failed,"reason")}</span>))}
+                    </div>
+                    {write ? (
+                        <button class="mt-2 self-start px-2 py-1 rounded-lg text-xs bg-surface-sunken text-on-surface-secondary hover:bg-surface disabled:opacity-50"
+                            disabled={busy} onClick={retry}>Retry these</button>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func IncidentHeader(view: string) {
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class={"px-2 py-0.5 rounded text-xs font-semibold " + severityTone(jsonField(view,"severity"))}>{jsonField(view,"severityLabel")}</span>
+                <h2 class="text-lg font-semibold text-on-surface">{jsonField(view,"title")}</h2>
+            </div>
+            <div class="flex items-center gap-1 text-xs">
+                <span class={statusTone(jsonField(view,"status"))}>{jsonField(view,"statusLabel")}</span>
+                <span class="text-on-surface-secondary">{jsonField(view,"detail")}</span>
+            </div>
+            {jsonField(view,"summary") != "" ? (<span class="text-sm text-on-surface whitespace-normal">{jsonField(view,"summary")}</span>) : null}
+            {jsonField(view,"services") != "" ? (<span class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(view,"services")}</span>) : null}
+        </div>
+    )
+}
+
+func Toolbar(status: string, write: bool, busy: bool, act: (kind: string) => void) {
+    basic := "px-3 py-1.5 rounded-lg text-sm bg-surface-sunken text-on-surface-secondary hover:bg-surface disabled:opacity-50"
+    return (
+        <div class="flex flex-wrap gap-2">
+            {write && status == "open" ? (
+                <button disabled={busy} class="px-3 py-1.5 rounded-lg text-sm bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white" onClick={() => { act("mitigated") }}>Mark mitigated</button>
+            ) : null}
+            {write && status != "resolved" ? (
+                <button disabled={busy} class="px-3 py-1.5 rounded-lg text-sm bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white" onClick={() => { act("resolved") }}>Resolve</button>
+            ) : write ? (<button disabled={busy} class={basic} onClick={() => { act("open") }}>Reopen</button>) : null}
+            <button disabled={busy} class={basic} onClick={() => { act("postmortem") }}>Postmortem</button>
+        </div>
+    )
+}
+
+func Postmortem(markdown: string, close: () => void) {
+    var problem = false
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-on-surface">Postmortem draft</h3>
+                <div class="flex gap-2">
+                    <button class="px-2 py-1 rounded-lg text-xs bg-surface-sunken text-on-surface-secondary hover:bg-surface"
+                        onClick={() => { problem = !copyText(markdown) }}>{problem ? "Copy failed" : "Copy"}</button>
+                    <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface" onClick={close}>Close</button>
+                </div>
+            </div>
+            <textarea id="incident-postmortem" ariaLabel="Postmortem draft" readOnly value={markdown} rows={16}
+                class="w-full h-[274px] rounded-lg border border-border bg-surface-sunken px-3 py-2 font-mono text-xs text-on-surface" />
+            <span class="text-xs text-on-surface-faint whitespace-normal">Impact, root cause and action items are left blank. Paste this into your tracker and finish it there.</span>
+        </div>
+    )
+}
+
+export func IncidentDetail(org: string, token: string, context: string, id: string, write: bool, back: () => void) {
+    var current = ""
+    var generation = 0
+    var refresh = false
+    var view = ""
+    var timeline = ""
+    var note = ""
+    var markdown = ""
+    var busy = false
+    var issue = ""
+    var command = ""
+    if current != context {
+        current = context
+        view = ""
+        timeline = ""
+        note = ""
+        markdown = ""
+        refresh = true
+        busy = false
+        command = ""
+    }
+    if refresh {
+        refresh = false
+        issue = ""
+        generation = generation + 1
+        request := generation
+        busy = true
+        spawn (() => {
+            data := incidentDetail(org,token,id,false)
+            if request != generation { return }
+            busy = false
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+        spawn (() => {
+            events := incidentDetail(org,token,id,true)
+            if request == generation { timeline = events }
+        })()
+    }
+    if command != "" && !busy {
+        action := command
+        command = ""
+        if write || action == "postmortem" {
+            busy = true
+            issue = ""
+            ticket := generation
+            content := note
+            spawn (() => {
+                response := incidentAction(org,token,id,action,content)
+                if ticket != generation || current != context { return }
+                busy = false
+                issue = jsonField(response,"error")
+                if issue != "" { return }
+                if action == "postmortem" { markdown = jsonField(response,"markdown"); return }
+                if action == "note" { note = "" }
+                markdown = ""
+                refresh = true
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col gap-5">
+            <button class="self-start flex h-[21px] pt-0.5 items-center gap-1 text-xs text-on-surface-secondary hover:text-on-surface" onClick={back}>
+                <icon name="arrow-left" class="size-3" />
+                <span>All incidents</span>
+            </button>
+            {issue != "" ? (
+                <div role="alert" class="flex gap-1 text-sm text-danger">
+                    <span class="whitespace-normal">{issue}</span>
+                    {view == "" ? (<button class="underline" onClick={() => { refresh = true }}>Retry</button>) : null}
+                </div>
+            ) : null}
+            {view == "" && issue == "" ? (<span class="text-sm text-on-surface-faint">Loading incident…</span>) : null}
+            {view != "" ? (
+                <div class="flex flex-col gap-5">
+                    <IncidentHeader view={view} />
+                    {jsonSubArray(view,"items").length > 0 ? (
+                        <ArtifactSection view={view} busy={busy} write={write} retry={() => { command = "retry" }} />
+                    ) : null}
+                    <Toolbar status={jsonField(view,"status")} write={write} busy={busy} act={(action: string) => { command = action }} />
+                    {markdown != "" ? (<Postmortem markdown={markdown} close={() => { markdown = "" }} />) : null}
+                    <Timeline data={timeline} write={write} note={note} busy={busy} edit={(v: string) => { note = v }}
+                        post={() => { command = "note" }} reload={() => { refresh = true }} />
+                    {jsonField(view,"noteStatus") != "" ? (<span class="text-xs text-on-surface-faint">{jsonField(view,"noteStatus")}</span>) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

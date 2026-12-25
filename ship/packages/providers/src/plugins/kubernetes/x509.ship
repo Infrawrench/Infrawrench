@@ -1,0 +1,240 @@
+import {
+    len, substring, indexOf, join, startsWith, removeChars
+} from "std/str"
+import { floor, min, finite, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+
+func b64Chars() string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+func decodeBase64ToBytes(raw: string) number[] {
+    clean := removeChars(raw, " \t\r\n")
+    n := len(clean)
+    if n == 0 || n % 4 != 0 { return [] }
+    alpha := b64Chars()
+    var out: number[] = []
+    var i = 0
+    for i < n {
+        c0 := substring(clean, i, i + 1)
+        c1 := substring(clean, i + 1, i + 2)
+        c2 := substring(clean, i + 2, i + 3)
+        c3 := substring(clean, i + 3, i + 4)
+        v0 := indexOf(alpha, c0)
+        v1 := indexOf(alpha, c1)
+        if v0 < 0 || v1 < 0 { return [] }
+        v2 := c2 == "=" ? 0 : indexOf(alpha, c2)
+        v3 := c3 == "=" ? 0 : indexOf(alpha, c3)
+        if (c2 != "=" && v2 < 0) || (c3 != "=" && v3 < 0) { return [] }
+        triple := v0 * 262144 + v1 * 4096 + v2 * 64 + v3
+        out.push(floor(triple / 65536) % 256)
+        if c2 != "=" { out.push(floor(triple / 256) % 256) }
+        if c3 != "=" { out.push(triple % 256) }
+        i = i + 4
+    }
+    return out
+}
+
+func readTlv(b: number[], pos: number) Json {
+    if pos < 0 || pos + 1 >= b.length { return Json { ok: false } }
+    tag := b[pos]
+    lenByte := b[pos + 1]
+    var contentLen = lenByte
+    var start = pos + 2
+    if lenByte >= 128 {
+        nBytes := lenByte - 128
+        if nBytes == 0 || nBytes > 4 || start + nBytes > b.length {
+            return Json { ok: false }
+        }
+        contentLen = 0
+        var i = 0
+        for i < nBytes {
+            contentLen = contentLen * 256 + b[start + i]
+            i = i + 1
+        }
+        start = start + nBytes
+    }
+    end := start + contentLen
+    if end > b.length { return Json { ok: false } }
+    return Json { ok: true, tag, start, end }
+}
+
+func tlvChildren(b: number[], parent: Json) Json[] {
+    if !parent.flag("ok") { return [] }
+    var out: Json[] = []
+    var pos = parent.num("start")
+    endPos := parent.num("end")
+    for pos < endPos {
+        t := readTlv(b, pos)
+        if !t.flag("ok") { return [] }
+        out.push(t)
+        pos = t.num("end")
+    }
+    return out
+}
+
+func readOid(b: number[], t: Json) string {
+    if !t.flag("ok") || t.num("tag") != 6 { return "" }
+    start := t.num("start")
+    end := t.num("end")
+    if start >= end || start >= b.length { return "" }
+    first := b[start]
+    firstArc := min(floor(first / 40), 2)
+    secondArc := first - firstArc * 40
+    var arcs: string[] = ["" + firstArc, "" + secondArc]
+    var value = 0
+    var i = start + 1
+    for i < end {
+        byteVal := b[i]
+        low7 := byteVal % 128
+        value = value * 128 + low7
+        if byteVal < 128 {
+            arcs.push("" + value)
+            value = 0
+        }
+        i = i + 1
+    }
+    return join(arcs, ".")
+}
+
+func bitLenByte(val: number) number {
+    var bits = 0
+    var v = val
+    for v > 0 {
+        v = floor(v / 2)
+        bits = bits + 1
+    }
+    return bits
+}
+
+func rsaBits(b: number[], bitString: Json) number {
+    if !bitString.flag("ok") { return 0 }
+    key := readTlv(b, bitString.num("start") + 1)
+    if !key.flag("ok") { return 0 }
+    kids := tlvChildren(b, key)
+    if kids.length == 0 { return 0 }
+    modulus := kids[0]
+    if modulus.num("tag") != 2 { return 0 }
+    var start = modulus.num("start")
+    end := modulus.num("end")
+    for start < end - 1 && b[start] == 0 {
+        start = start + 1
+    }
+    if start >= end || start >= b.length { return 0 }
+    top := b[start]
+    if top <= 0 { return 0 }
+    return (end - start - 1) * 8 + bitLenByte(top)
+}
+
+func slhDsaSets() string[] {
+    return [
+        "SHA2-128s",
+        "SHA2-128f",
+        "SHA2-192s",
+        "SHA2-192f",
+        "SHA2-256s",
+        "SHA2-256f",
+        "SHAKE-128s",
+        "SHAKE-128f",
+        "SHAKE-192s",
+        "SHAKE-192f",
+        "SHAKE-256s",
+        "SHAKE-256f"
+    ]
+}
+
+func curveName(curveOid: string) string {
+    if curveOid == "1.2.840.10045.3.1.1" { return "P192" }
+    if curveOid == "1.3.132.0.33" { return "P224" }
+    if curveOid == "1.2.840.10045.3.1.7" { return "P256" }
+    if curveOid == "1.3.132.0.34" { return "P384" }
+    if curveOid == "1.3.132.0.35" { return "P521" }
+    if curveOid == "1.3.132.0.10" { return "secp256k1" }
+    return ""
+}
+
+func fixedAlgorithmName(alg: string) string {
+    if alg == "1.2.840.10040.4.1" { return "DSA" }
+    if alg == "1.2.840.10046.2.1" { return "DH" }
+    if alg == "1.3.101.110" { return "X25519" }
+    if alg == "1.3.101.111" { return "X448" }
+    if alg == "1.3.101.112" { return "Ed25519" }
+    if alg == "1.3.101.113" { return "Ed448" }
+
+    nistKem := "2.16.840.1.101.3.4.4."
+    if startsWith(alg, nistKem) {
+        arc := parseNumber(substring(alg, len(nistKem), len(alg)))
+        if arc == 1 { return "ML-KEM-512" }
+        if arc == 2 { return "ML-KEM-768" }
+        if arc == 3 { return "ML-KEM-1024" }
+        return ""
+    }
+
+    nistSig := "2.16.840.1.101.3.4.3."
+    if startsWith(alg, nistSig) {
+        arc := parseNumber(substring(alg, len(nistSig), len(alg)))
+        if arc == 17 || arc == 32 { return "ML-DSA-44" }
+        if arc == 18 || arc == 33 { return "ML-DSA-65" }
+        if arc == 19 || arc == 34 { return "ML-DSA-87" }
+        if finite(arc) && arc >= 20 && arc <= 46 {
+            sets := slhDsaSets()
+            idx := arc >= 35 ? arc - 35 : arc - 20
+            if idx >= 0 && idx < sets.length {
+                return "SLH-DSA-" + sets[idx]
+            }
+        }
+        return ""
+    }
+
+    compositePrefix := "1.3.6.1.5.5.7.6."
+    if startsWith(alg, compositePrefix) {
+        arc := parseNumber(substring(alg, len(compositePrefix), len(alg)))
+        if finite(arc) && arc >= 37 && arc <= 54 {
+            return "Composite ML-DSA"
+        }
+    }
+    return ""
+}
+
+func firstCertificateDer(pem: string) number[] {
+    matches := findMatches("-----BEGIN CERTIFICATE-----([\\s\\S]+?)-----END CERTIFICATE-----", "", pem).list()
+    if matches.length == 0 { return [] }
+    parts := matches[0].list()
+    if parts.length < 2 { return [] }
+    return decodeBase64ToBytes(parts[1].asText())
+}
+
+export func certificateKeyAlgorithm(pem: string) string {
+    der := firstCertificateDer(pem)
+    if der.length == 0 { return "" }
+    root := readTlv(der, 0)
+    if !root.flag("ok") { return "" }
+    certKids := tlvChildren(der, root)
+    if certKids.length == 0 { return "" }
+    tbs := certKids[0]
+    parts := tlvChildren(der, tbs)
+    if parts.length == 0 { return "" }
+    spkiIdx := (parts[0].num("tag") == 160 ? 1 : 0) + 5
+    if spkiIdx >= parts.length { return "" }
+    spki := parts[spkiIdx]
+    spkiKids := tlvChildren(der, spki)
+    if spkiKids.length == 0 { return "" }
+    algId := spkiKids[0]
+    hasPubKey := spkiKids.length > 1
+    algKids := tlvChildren(der, algId)
+    if algKids.length == 0 { return "" }
+    alg := readOid(der, algKids[0])
+    if alg == "" { return "" }
+
+    if includes(["1.2.840.113549.1.1.1", "1.2.840.113549.1.1.10"], alg) {
+        bits := hasPubKey ? rsaBits(der, spkiKids[1]) : 0
+        return bits > 0 ? "RSA-" + bits : "RSA"
+    }
+    if includes(["1.2.840.10045.2.1", "1.3.132.1.12", "1.3.132.1.13"], alg) {
+        curve := algKids.length > 1 ? curveName(readOid(der, algKids[1])) : ""
+        return curve != "" ? "ECDSA-" + curve : "EC"
+    }
+    fixed := fixedAlgorithmName(alg)
+    return fixed != "" ? fixed : alg
+}

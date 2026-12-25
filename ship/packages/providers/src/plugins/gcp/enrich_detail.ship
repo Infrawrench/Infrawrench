@@ -1,0 +1,209 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { lastSegment } from "./api"
+import {
+    listManagedInstances,
+    listCloudTasksQueueTasks,
+    fetchCloudRouterFull,
+    listCloudRouterRoutePolicies,
+    fetchCloudNatRouter,
+    fetchCloudNatRouterStatus,
+    listCloudRunJobExecutions
+} from "./ops_mutations"
+import {
+    fetchCloudRunServiceFull,
+    listCloudRunRevisions,
+    listEventarcTriggersForService,
+    fetchCloudRunIamBindings,
+    listCloudRunDomainMappings,
+    fetchCloudArmorPolicyFull,
+    listCloudArmorTargets
+} from "./service_handlers"
+import {
+    listFirestoreCollections,
+    listFirestoreIndexes,
+    listFirestoreBackupSchedules,
+    listFirestoreTtlConfigs,
+    listFirestoreOperations,
+    fetchFirestoreRules,
+    listFirestoreBackups,
+    fetchFirestoreDatabaseExtras,
+    fetchFirestoreUsageMetrics,
+    fetchFirestoreIamBindings
+} from "./firestore_handlers"
+
+export func enrichDetail(ctx: Json, httpService: HttpHostServices, resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    curOutputs := resource.get("resolvedOutputs").kind() == "object"
+        ? resource.get("resolvedOutputs")
+        : Json {}
+
+    if typeId == "instance-group" {
+        res := listManagedInstances(ctx, httpService, resource)
+        managed := res.flag("ok") ? res.get("items") : jsonValue([])
+        nextOutputs := curOutputs.set("managedInstances", jsonValue(managed.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-run-job" {
+        res := listCloudRunJobExecutions(ctx, httpService, resource)
+        executions := res.flag("ok")
+            ? Json { items: res.get("items") }
+            : Json { items: [], error: res.text("error") }
+        nextOutputs := curOutputs.set("executions", jsonValue(executions.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-run-service" {
+        fullService := fetchCloudRunServiceFull(ctx, httpService, resource)
+        revRes := listCloudRunRevisions(ctx, httpService, resource)
+        revisions := revRes.flag("ok") ? revRes.get("items") : jsonValue([])
+        trigRes := listEventarcTriggersForService(ctx, httpService, resource)
+        triggers := trigRes.flag("ok") ? trigRes.get("items") : jsonValue([])
+        iam := fetchCloudRunIamBindings(ctx, httpService, resource)
+        domains := listCloudRunDomainMappings(ctx, httpService, resource)
+        nextOutputs := curOutputs
+            .set("cloudRunFullService", jsonValue(fullService.encode()))
+            .set("cloudRunRevisions", jsonValue(revisions.encode()))
+            .set("cloudRunTriggers", jsonValue(triggers.encode()))
+            .set("cloudRunIam", jsonValue(iam.encode()))
+            .set("cloudRunDomainMappings", jsonValue(domains.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-function" {
+        cloudRunServiceName := curOutputs.text("cloudRunServiceName")
+        if cloudRunServiceName == "" {
+            return resource
+        }
+        runProxy := resource
+            .set("resourceTypeId", jsonValue("cloud-run-service"))
+            .set("externalId", jsonValue(cloudRunServiceName))
+        fullService := fetchCloudRunServiceFull(ctx, httpService, runProxy)
+        revRes := listCloudRunRevisions(ctx, httpService, runProxy)
+        revisions := revRes.flag("ok") ? revRes.get("items") : jsonValue([])
+        trigRes := listEventarcTriggersForService(ctx, httpService, runProxy)
+        triggers := trigRes.flag("ok") ? trigRes.get("items") : jsonValue([])
+        iam := fetchCloudRunIamBindings(ctx, httpService, runProxy)
+        domains := listCloudRunDomainMappings(ctx, httpService, runProxy)
+
+        svc := fullService.get("service")
+        var image = ""
+        var lastModifier = ""
+        var latestRevision = ""
+        var serviceUrl = ""
+        if svc.kind() == "object" {
+            containers := svc.get("template").rows("containers")
+            if containers.length > 0 {
+                image = containers[0].text("image")
+            }
+            lastModifier = svc.text("lastModifier")
+            latestRevision = lastSegment(svc.text("latestReadyRevision"))
+            serviceUrl = svc.text("uri")
+        }
+
+        curFields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        var nextFields = curFields
+        if image != "" { nextFields = nextFields.set("image", jsonValue(image)) }
+        if lastModifier != "" { nextFields = nextFields.set("lastModifier", jsonValue(lastModifier)) }
+        if latestRevision != "" { nextFields = nextFields.set("latestRevision", jsonValue(latestRevision)) }
+
+        var nextOutputs = curOutputs
+        if serviceUrl != "" { nextOutputs = nextOutputs.set("serviceUrl", jsonValue(serviceUrl)) }
+        nextOutputs = nextOutputs
+            .set("cloudRunFullService", jsonValue(fullService.encode()))
+            .set("cloudRunRevisions", jsonValue(revisions.encode()))
+            .set("cloudRunTriggers", jsonValue(triggers.encode()))
+            .set("cloudRunIam", jsonValue(iam.encode()))
+            .set("cloudRunDomainMappings", jsonValue(domains.encode()))
+
+        return resource
+            .set("fields", nextFields)
+            .set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-tasks-queue" {
+        tRes := listCloudTasksQueueTasks(ctx, httpService, resource)
+        tasks := tRes.flag("ok")
+            ? Json { items: tRes.get("items") }
+            : Json { items: [], error: tRes.text("error") }
+        nextOutputs := curOutputs.set("cloudTasksQueueTasks", jsonValue(tasks.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-router" {
+        fRes := fetchCloudRouterFull(ctx, httpService, resource)
+        full := fRes.flag("ok") ? fRes.get("data") : Json { error: fRes.text("error") }
+        pRes := listCloudRouterRoutePolicies(ctx, httpService, resource)
+        policies := pRes.flag("ok")
+            ? Json { result: pRes.get("items") }
+            : Json { result: [], error: pRes.text("error") }
+        nextOutputs := curOutputs
+            .set("cloudRouterFull", jsonValue(full.encode()))
+            .set("cloudRouterPolicies", jsonValue(policies.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-nat" {
+        rRes := fetchCloudNatRouter(ctx, httpService, resource)
+        router := rRes.flag("ok") ? rRes.get("data") : Json { error: rRes.text("error") }
+        sRes := fetchCloudNatRouterStatus(ctx, httpService, resource)
+        status := sRes.flag("ok") ? sRes.get("data") : Json { error: sRes.text("error") }
+        nextOutputs := curOutputs
+            .set("cloudNatRouter", jsonValue(router.encode()))
+            .set("cloudNatStatus", jsonValue(status.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "firestore-database" {
+        colRes := listFirestoreCollections(ctx, httpService, resource)
+        collections := colRes.flag("ok") ? colRes.get("items") : jsonValue([])
+
+        idxRes := listFirestoreIndexes(ctx, httpService, resource)
+        indexes := idxRes.flag("ok") ? idxRes.get("items") : jsonValue([])
+        indexesError := idxRes.flag("ok") ? "" : idxRes.text("error")
+
+        schedRes := listFirestoreBackupSchedules(ctx, httpService, resource)
+        schedules := schedRes.flag("ok") ? schedRes.get("items") : jsonValue([])
+
+        ttlRes := listFirestoreTtlConfigs(ctx, httpService, resource)
+        ttl := ttlRes.flag("ok") ? ttlRes.get("items") : jsonValue([])
+
+        opsRes := listFirestoreOperations(ctx, httpService, resource)
+        ops := opsRes.flag("ok") ? opsRes.get("items") : jsonValue([])
+
+        rules := fetchFirestoreRules(ctx, httpService, resource)
+
+        bkpRes := listFirestoreBackups(ctx, httpService, resource)
+        backups := bkpRes.flag("ok") ? bkpRes.get("items") : jsonValue([])
+
+        extras := fetchFirestoreDatabaseExtras(ctx, httpService, resource)
+        metrics := fetchFirestoreUsageMetrics(ctx, httpService, resource)
+        iamInfo := fetchFirestoreIamBindings(ctx, httpService, resource)
+
+        nextOutputs := curOutputs
+            .set("firestoreCollections", jsonValue(collections.encode()))
+            .set("firestoreIndexes", jsonValue(indexes.encode()))
+            .set("firestoreIndexesError", jsonValue(indexesError))
+            .set("firestoreBackupSchedules", jsonValue(schedules.encode()))
+            .set("firestoreTtl", jsonValue(ttl.encode()))
+            .set("firestoreOperations", jsonValue(ops.encode()))
+            .set("firestoreRules", jsonValue(rules.encode()))
+            .set("firestoreBackups", jsonValue(backups.encode()))
+            .set("firestoreDatabaseExtras", jsonValue(extras.encode()))
+            .set("firestoreUsageMetrics", jsonValue(metrics.encode()))
+            .set("firestoreIam", jsonValue(iamInfo.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    if typeId == "cloud-armor-policy" {
+        full := fetchCloudArmorPolicyFull(ctx, httpService, resource)
+        targets := listCloudArmorTargets(ctx, httpService, resource)
+        nextOutputs := curOutputs
+            .set("cloudArmorPolicyFull", jsonValue(full.encode()))
+            .set("cloudArmorTargets", jsonValue(targets.encode()))
+        return resource.set("resolvedOutputs", nextOutputs)
+    }
+
+    return resource
+}

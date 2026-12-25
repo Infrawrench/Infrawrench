@@ -1,0 +1,194 @@
+import { includes } from "std/collections"
+import { trim, len } from "std/str"
+import { isoMillis } from "std/time"
+import { finite, round, parseNumber } from "std/math"
+import { strings } from "../records"
+import { validDay } from "../dates"
+import { entityPath } from "./feeds"
+
+export func importerPath(id: string) string {
+    root := entityPath("/business-metrics",id)
+    return root == "" ? "" : root + "/importer"
+}
+
+export func importSchedules() Json {
+    return Json { every_6_hours: "Every 6 hours", every_12_hours: "Every 12 hours", daily: "Daily", weekly: "Weekly" }
+}
+
+export func aggregations() Json {
+    return Json { sum: "Sum", average: "Average", min: "Minimum", max: "Maximum", last: "Last value", count: "Count of points" }
+}
+
+export func sourceAccount(sources: Json[], id: string) Json {
+    for account in sources { if account.text("accountId") == id { return account } }
+    return Json {}
+}
+
+export func selectSource(draft: Json, account: Json) Json {
+    var params = Json {}
+    for item in account.get("source").rows("fields") {
+        if item.get("defaultValue").present() { params = params.set(item.text("key"),item.text("defaultValue")) }
+    }
+    return draft.set("accountId",account.text("accountId")).set("params",params)
+}
+
+export func importerDraft(current: Json, sources: Json[]) Json {
+    if current.text("id") != "" { return current }
+    initial := Json { accountId: "", params: Json {}, enabled: true, schedule: "daily", aggregation: "sum", backfillDays: 7, timezone: "UTC" }
+    return sources.length == 0 ? initial : selectSource(initial,sources[0])
+}
+
+export func changeParameter(source: Json, params: Json, key: string, value: string) Json {
+    var next = params.set(key,value)
+    for item in source.rows("fields") {
+        if !includes(strings(item.rows("dependsOn")),key) { continue }
+        name := item.text("key")
+        next = item.get("defaultValue").present() ? next.set(name,item.text("defaultValue")) : next.dropKey(name)
+    }
+    return next
+}
+
+export func dependencyValues(item: Json, params: Json) Json {
+    var values = Json {}
+    for key in strings(item.rows("dependsOn")) {
+        value := params.text(key)
+        if value == "" { return Json { blocked: true } }
+        values = values.set(key,value)
+    }
+    return Json { values }
+}
+
+export func importerInput(id: string, account: Json, draft: Json, mode: string) Json {
+    path := importerPath(id)
+    accountId := draft.text("accountId")
+    timezone := trim(draft.text("timezone"))
+    aggregation := draft.text("aggregation")
+    params := draft.get("params")
+    if path == "" { return Json { error: "Choose a metric." } }
+    if accountId == "" || account.text("accountId") != accountId { return Json { error: "Choose a connected source account." } }
+    for item in account.get("source").rows("fields") {
+        if item.flag("required") && trim(params.text(item.text("key"))) == "" { return Json { error: "Enter " + item.text("label") + "." } }
+    }
+    var cleaned = Json {}
+    for key in params.keys() {
+        value := params.text(key)
+        if value == "" { continue }
+        if len(key) > 64 || len(value) > 20000 { return Json { error: "Check the length of the source parameters." } }
+        cleaned = cleaned.set(key,value)
+    }
+    if cleaned.keys().length > 20 { return Json { error: "Use at most 20 source parameters." } }
+    if timezone == "" || aggregations().text(aggregation) == "" { return Json { error: "Choose a timezone and an aggregation." } }
+    var body = Json { accountId, params: cleaned, timezone, aggregation }
+    if mode == "preview" || mode == "dry" {
+        if mode == "dry" { body = body.set("dryRun",true) }
+        return Json { method: "POST", path: "/business-metrics/importer-preview", body }
+    }
+    days := parseNumber(draft.text("backfillDays"))
+    if !finite(days) || days != round(days) || days < 1 || days > 730 { return Json { error: "Enter from 1 to 730 whole days." } }
+    schedule := draft.text("schedule")
+    if importSchedules().text(schedule) == "" { return Json { error: "Choose a schedule." } }
+    return Json { method: "PUT", path, body: body.merge(Json { schedule, backfillDays: days, enabled: draft.flag("enabled") }) }
+}
+
+export func importerRun(id: string, first: string, last: string) Json {
+    root := importerPath(id)
+    if root == "" { return Json { error: "Choose a metric." } }
+    if (first != "" && !validDay(first)) || (last != "" && !validDay(last)) { return Json { error: "Use valid dates." } }
+    if first != "" && last != "" {
+        elapsed := (isoMillis(last)-isoMillis(first))/86400000
+        if elapsed < 0 || elapsed >= 730 { return Json { error: "Choose a period of 1 to 730 days." } }
+    }
+    var body = Json {}
+    if first != "" { body = body.set("from",first) }
+    if last != "" { body = body.set("to",last) }
+    return Json { method: "POST", path: root + "/run", body }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func scheduled_importer_settings_use_defaults_clear_dependents_and_separate_preview_from_save() {
+        option := Json {
+            key: "metric",
+            label: "Metric",
+            type: "select",
+            required: true,
+            dependsOn: ["namespace"]
+        }
+        source := Json {
+            label: "Sample",
+            fields: [
+                Json { key: "namespace", defaultValue: "core" },
+                option,
+                Json { key: "region", defaultValue: "" }
+            ]
+        }
+        accounts := [
+            Json { accountId: "one", source },
+            Json { accountId: "two", source: Json { fields: [] } }
+        ]
+        account := sourceAccount(accounts, "one")
+        draft := importerDraft(Json {}, accounts)
+        assert(draft.equivalent(Json {
+            accountId: "one",
+            params: Json { namespace: "core", region: "" },
+            schedule: "daily",
+            aggregation: "sum",
+            timezone: "UTC",
+            backfillDays: 7,
+            enabled: true
+        }))
+        assertContains(importerInput("one", account, draft, "preview").text("error"), "Metric")
+        assertEq(dependencyValues(option, Json {}).flag("blocked"), true)
+
+        params := changeParameter(source, draft.get("params"), "metric", "calls")
+        assert(dependencyValues(option, params).equivalent(Json { values: Json { namespace: "core" } }))
+        changed := changeParameter(source, params, "namespace", "edge")
+        assertEq(changed.get("metric").present(), false)
+
+        finalDraft := draft.set("params", params).set("backfillDays", "31")
+        path := "/business-metrics/m%2F1/importer"
+        preview := Json {
+            accountId: "one",
+            params: Json { namespace: "core", metric: "calls" },
+            aggregation: "sum",
+            timezone: "UTC"
+        }
+        assert(importerInput("m/1", account, finalDraft, "preview").equivalent(Json {
+            method: "POST",
+            path: "/business-metrics/importer-preview",
+            body: preview
+        }))
+        assert(importerInput("m/1", account, finalDraft, "dry").get("body").equivalent(preview.set("dryRun", true)))
+        assert(importerInput("m/1", account, finalDraft, "save").equivalent(Json {
+            method: "PUT",
+            path,
+            body: preview.merge(Json { schedule: "daily", enabled: true, backfillDays: 31 })
+        }))
+
+        for invalid in [0, 731, 1.5] {
+            assert(importerInput("m/1", account, finalDraft.set("backfillDays", invalid), "save").text("error") != "")
+        }
+        assert(selectSource(finalDraft, sourceAccount(accounts, "two")).get("params").equivalent(Json {}))
+        assertEq(importerPath(".."), "")
+        assert(importerRun("m/1", "", "").equivalent(Json {
+            method: "POST",
+            path: path + "/run",
+            body: Json {}
+        }))
+        assert(importerRun("m/1", "2026-01-02", "2026-01-10").get("body").equivalent(Json {
+            from: "2026-01-02",
+            to: "2026-01-10"
+        }))
+        badRanges := [
+            ["2025-01-01", "2024-01-01"],
+            ["2024-01-01", "2026-10-10"],
+            ["2026-02-30", ""]
+        ]
+        for pair in badRanges {
+            assert(importerRun("m/1", pair[0], pair[1]).text("error") != "")
+        }
+    }
+}

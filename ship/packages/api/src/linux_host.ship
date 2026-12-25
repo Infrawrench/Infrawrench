@@ -1,0 +1,213 @@
+import { Bytes, concatBytes } from "std/bytes"
+import { buildAad } from "std/crypto"
+import { eprintln } from "std/io"
+import { JsValue, call, jsCallback, jsDeferred, jsListener, jsObject, jsUndefined, jsValue, sync } from "std/js"
+import { jsonValue } from "std/json"
+import { createClient, fingerprint } from "std/ssh"
+import { replace, split, trim } from "std/str"
+import { readable } from "@infrawrench/ship-appstream/wire"
+import { ApiServices } from "./types"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { findRow, openSecret } from "./found"
+import { Target, storedKey, untrustedKey, untrustedText } from "./remote"
+
+// A connection to a host that runs graphical applications. Unlike a terminal
+// it carries bytes both ways, so it works with the SSH library's own channels.
+
+const HANDSHAKE_MS = 30000
+
+export struct HostLink {
+    client: JsValue
+    // Why there is none.
+    problem: string
+    // The host's key, when somebody has to accept it first.
+    trust: Json
+}
+
+export func shellQuote(value: string) string { return "'" + replace(value, "'", "'\\''") + "'" }
+
+export struct KeyFound {
+    text: string
+    // "missing" when there is no such key, or only its public half.
+    problem: string
+}
+
+export func privateKeyOf(services: ApiServices, orgId: string, keyId: string) KeyFound {
+    found := findRow(services.db, "SELECT encrypted_private_key AS sealed, private_key_iv AS iv FROM ssh_keys WHERE id = $1 AND organization_id = $2", [jsonValue(keyId), jsonValue(orgId)])
+    if found.problem != "" { return KeyFound { text: "", problem: "The SSH key could not be read" } }
+    if found.row.text("sealed") == "" || found.row.text("iv") == "" { return KeyFound { text: "", problem: "missing" } }
+    opened := openSecret(found.row.text("sealed"), found.row.text("iv"), services.encryptionKey, buildAad("sshKey", keyId, "privateKey"))
+    return KeyFound { text: opened.text, problem: opened.problem != "" ? "The SSH key could not be decrypted" : "" }
+}
+
+// `lost` is called once, when a connection that worked is gone.
+export func linkHost(services: ApiServices, orgId: string, target: Target, lost: async () => void) HostLink {
+    none := jsonValue(null)
+    client := createClient()
+    refused := (problem: string) => HostLink { client, problem, trust: none }
+    dial := dialAddress("SSH host", target.host)
+    if dial.problem != "" { return refused(dial.problem) }
+    known := storedKey(services, orgId, target.host, target.port)
+    if known.problem != "" { return refused(known.problem) }
+    var trust = none
+    var ready = false
+    var gone = false
+    done := jsDeferred()
+    check := jsCallback((args: JsValue[]) => {
+        shown := fingerprint(args[0].base64())
+        if shown != "" && shown == known.fingerprint { return jsValue(true) }
+        trust = untrustedKey(target.host, target.port, known.fingerprint, shown)
+        eprintln("[apps] host key " + trust.text("kind") + " for " + target.host + ":" + target.port)
+        return jsValue(false)
+    })
+    ignore := () => {}
+    _ready := sync(client.on("ready", jsListener((_args: JsValue[]) => {
+        ready = true
+        _told := sync(done.resolve(""))
+    }, ignore)))
+    // Without a listener an error ends the whole server.
+    _error := sync(client.on("error", jsListener((args: JsValue[]) => {
+        why := args[0].text("message")
+        _told := sync(done.resolve(why != "" ? why : "The SSH connection failed."))
+    }, ignore)))
+    _close := sync(client.on("close", jsListener((_args: JsValue[]) => {
+        _told := sync(done.resolve("The SSH connection closed."))
+        if ready && !gone {
+            gone = true
+            lost()
+        }
+    }, ignore)))
+    dialled := sync(client.connect(jsObject(["host", "port", "username", "privateKey", "hostVerifier", "readyTimeout"], [jsValue(dial.address), jsValue(target.port), jsValue(target.user), jsValue(target.privateKey), check, jsValue(HANDSHAKE_MS)])))
+    if dialled.failed() { return refused("The SSH key could not be used.") }
+    problem := call(done.wait()).asText()
+    if problem == "" { return HostLink { client, problem: "", trust: none } }
+    _over := sync(client.end())
+    if trust.present() { return HostLink { client, problem: untrustedText(trust), trust } }
+    return refused(problem)
+}
+
+export func endLink(link: HostLink) void { _over := sync(link.client.end()) }
+
+// ---- Commands ----
+
+export struct ChannelEvents {
+    heard: async (channel: Channel, data: Bytes) => void
+    complained: async (data: Bytes) => void
+    // The exit status; -1 when there is none.
+    closed: async (code: number) => void
+}
+
+export struct Channel {
+    js: JsValue
+    // Why the command did not start.
+    problem: string
+}
+
+// Starts a command. Its input stays open.
+export func startCommand(client: JsValue, command: string, events: ChannelEvents) Channel {
+    done := jsDeferred()
+    var problem = ""
+    var over = false
+    ignore := () => {}
+    ended := (code: number) => {
+        if over { return }
+        over = true
+        events.closed(code)
+    }
+    asked := sync(client.exec(command, jsCallback((args: JsValue[]) => {
+        if args[0].present() {
+            problem = args[0].text("message") != "" ? args[0].text("message") : "The command could not be started."
+            return sync(done.resolve(jsUndefined()))
+        }
+        channel := args[1]
+        whole := Channel { js: channel, problem: "" }
+        errors := channel.get("stderr")
+        _a := sync(channel.on("data", jsListener((parts: JsValue[]) => { events.heard(whole, parts[0].bytes()) }, ignore)))
+        _b := sync(errors.on("data", jsListener((parts: JsValue[]) => { events.complained(parts[0].bytes()) }, ignore)))
+        _c := sync(channel.on("close", jsListener((parts: JsValue[]) => { ended(parts.length > 0 && parts[0].asText() != "" ? parts[0].asNum() : -1) }, ignore)))
+        _d := sync(channel.on("error", jsListener((_parts: JsValue[]) => { ended(-1) }, ignore)))
+        _e := sync(errors.on("error", jsListener((_parts: JsValue[]) => {}, ignore)))
+        return sync(done.resolve(channel))
+    })))
+    if asked.failed() { return Channel { js: jsUndefined(), problem: "Not connected" } }
+    channel := call(done.wait())
+    return Channel { js: channel, problem }
+}
+
+export struct Said {
+    stdout: string
+    stderr: string
+    // -1 when there is none.
+    code: number
+    // Why it did not run.
+    problem: string
+}
+
+// How commands are run on a host: here so that checks can stand in for one.
+export struct HostShell {
+    run: async (command: string, stdin: Bytes) => Said
+    // Hands over each line of both outputs as it comes.
+    follow: async (command: string, line: (text: string) => void) => string
+}
+
+func finished(client: JsValue, command: string, stdin: Bytes, heard: (data: Bytes) => void, complained: (data: Bytes) => void) Said {
+    over := jsDeferred()
+    channel := startCommand(client, command, ChannelEvents { heard: (_channel: Channel, data: Bytes) => { heard(data) }, complained: (data: Bytes) => { complained(data) }, closed: (code: number) => { _told := sync(over.resolve(code)) } })
+    if channel.problem != "" { return Said { stdout: "", stderr: "", code: -1, problem: channel.problem } }
+    if stdin.present() { _sent := sync(channel.js.write(stdin)) }
+    _ended := sync(channel.js.end())
+    return Said { stdout: "", stderr: "", code: call(over.wait()).asNum(), problem: "" }
+}
+
+// Splits what arrives into lines, leaving out blank ones.
+export struct Lines {
+    rest: Bytes
+    line: (text: string) => void
+}
+
+export func lines(line: (text: string) => void) Lines { return Lines { rest: concatBytes([]), line } }
+
+export func feedLines(lines: Lines, data: Bytes) void {
+    all := concatBytes([lines.rest, data])
+    var start = 0
+    var i = lines.rest.size()
+    for i < all.size() {
+        if all.at(i) == 10 {
+            sayLine(lines, all.slice(start, i))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    lines.rest = all.slice(start, all.size())
+}
+
+export func sayLine(lines: Lines, data: Bytes) void {
+    text := readable(data)
+    if trim(text) != "" { lines.line(replace(text, "\r", "")) }
+}
+
+export func shellOn(link: HostLink) HostShell {
+    client := link.client
+    return HostShell {
+        run: (command: string, stdin: Bytes) => {
+            var out: Bytes[] = []
+            var errors: Bytes[] = []
+            ran := finished(client, command, stdin, (data: Bytes) => { out.push(data) }, (data: Bytes) => { errors.push(data) })
+            return Said { stdout: readable(concatBytes(out)), stderr: readable(concatBytes(errors)), code: ran.code, problem: ran.problem }
+        },
+        follow: (command: string, line: (text: string) => void) => {
+            // A piece of one output must not finish a line of the other.
+            out := lines(line)
+            errors := lines(line)
+            ran := finished(client, command, concatBytes([]), (data: Bytes) => { feedLines(out, data) }, (data: Bytes) => { feedLines(errors, data) })
+            sayLine(out, out.rest)
+            sayLine(errors, errors.rest)
+            return ran.problem
+        }
+    }
+}
+
+export func lastLine(text: string) string {
+    all := split(trim(text), "\n")
+    return all[all.length - 1]
+}

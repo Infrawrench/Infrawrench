@@ -1,0 +1,325 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, Dict, includes, sorted } from "std/collections"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { withQuery } from "./api"
+
+export func ssoTokenUrl() string { return "https://sso.dynatrace.com/sso/oauth2/token" }
+export func accountApiUrl() string { return "https://api.dynatrace.com" }
+func costMaxPages() number { return 1000 }
+func dayMs() number { return 86400000 }
+
+export func hasDpsCredentials(dps: Json) bool {
+    return dps.text("accountUuid") != "" && dps.text("clientId") != "" && dps.text("clientSecret") != ""
+}
+
+func addDays(dateStr: string, days: number) string {
+    ms := isoMillis(dateStr + "T00:00:00Z") + days * dayMs()
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func chunkRange(fromDate: string, toDate: string, size: number) Json[] {
+    step := size > 0 ? size : 31
+    var out: Json[] = []
+    var start = fromDate
+    for start <= toDate {
+        cand := addDays(start, step - 1)
+        end := cand < toDate ? cand : toDate
+        out.push(Json { fromDate: start, toDate: end })
+        start = addDays(end, 1)
+    }
+    return out
+}
+
+func overlaps(sub: Json, fromDate: string, toDate: string) bool {
+    rawStart := sub.text("startTime")
+    rawEnd := sub.text("endTime")
+    start := rawStart != "" ? substring(rawStart, 0, 10) : "0000-01-01"
+    end := rawEnd != "" ? substring(rawEnd, 0, 10) : "9999-12-31"
+    return start <= toDate && end >= fromDate
+}
+
+func accountToken(dps: Json, httpService: HttpHostServices, tokenCache: Dict<Json>) Json {
+    key := dps.text("clientId") + "|" + dps.text("accountUuid")
+    hit := tokenCache.getOr(key, jsonValue(null))
+    if hit.kind() == "object" && hit.num("expiresAt") > now() + 20000 {
+        return Json { ok: true, token: hit.text("token"), error: "" }
+    }
+    formBody := "grant_type=client_credentials" +
+        "&client_id=" + encodeUrlComponent(dps.text("clientId")) +
+        "&client_secret=" + encodeUrlComponent(dps.text("clientSecret")) +
+        "&scope=" + encodeUrlComponent("account-uac-read") +
+        "&resource=" + encodeUrlComponent("urn:dtaccount:" + dps.text("accountUuid"))
+    res := typedRestRequest(Json {
+        vendor: "Dynatrace SSO",
+        url: ssoTokenUrl(),
+        errorPath: "/sso/oauth2/token",
+        method: "POST",
+        headers: Json { Accept: "application/json" },
+        bodyType: "application/x-www-form-urlencoded",
+        body: formBody,
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 400 || status == 401 || status == 403 {
+            return Json {
+                ok: false,
+                status,
+                isSetupError: true,
+                token: "",
+                error: "Dynatrace rejected the OAuth client. Check the client id, secret and account UUID, and that the client has the account-uac-read (View usage and consumption) permission."
+            }
+        }
+        return Json { ok: false, status, token: "", error: res.text("error") }
+    }
+    body := res.get("body")
+    tok := body.text("access_token")
+    if tok == "" {
+        return Json { ok: false, status: 500, token: "", error: "Dynatrace SSO returned no access token." }
+    }
+    expiresIn := body.get("expires_in").kind() == "number" ? body.num("expires_in") : 300
+    tokenCache.put(key, Json { token: tok, expiresAt: now() + expiresIn * 1000 })
+    return Json { ok: true, token: tok, error: "" }
+}
+
+func accountFetch(dps: Json, httpService: HttpHostServices, tokenCache: Dict<Json>, path: string, query: Json) Json {
+    tokRes := accountToken(dps, httpService, tokenCache)
+    if !tokRes.flag("ok") {
+        return Json { ok: false, status: tokRes.num("status"), body: null, error: tokRes.text("error") }
+    }
+    res := typedRestRequest(Json {
+        vendor: "Dynatrace Account",
+        url: withQuery(accountApiUrl() + path, query),
+        errorPath: path,
+        method: "GET",
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + tokRes.text("token")
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: null, error: res.text("error") }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+export func listSubscriptions(dps: Json, httpService: HttpHostServices, tokenCache: Dict<Json>) Json {
+    path := "/sub/v2/accounts/" + encodeUrlComponent(dps.text("accountUuid")) + "/subscriptions"
+    res := accountFetch(dps, httpService, tokenCache, path, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    pageRes := requireListPage(res.get("body"), "Dynatrace Account", path, "data")
+    if !pageRes.flag("ok") {
+        return Json { ok: false, status: 0, items: [], error: pageRes.text("error") }
+    }
+    return Json { ok: true, status: 200, items: pageRes.get("items"), error: "" }
+}
+
+func costPath(dps: Json, subUuid: string, version: string) string {
+    return "/sub/" + version + "/accounts/" + encodeUrlComponent(dps.text("accountUuid")) +
+        "/subscriptions/" + encodeUrlComponent(subUuid) + "/environments/cost"
+}
+
+func isRouteRefusal(status: number) bool {
+    return includes([400, 403, 404, 405, 410], status)
+}
+
+func laterPageQuery(version: string, nextKey: string, query: Json) Json {
+    if version == "v2" {
+        return Json { nextPageKey: nextKey }
+    }
+    var out = Json { "page-key": nextKey }
+    envIds := query.text("environmentIds")
+    if envIds != "" { out = out.set("environmentIds", jsonValue(envIds)) }
+    return out
+}
+
+func readCostPages(
+    dps: Json,
+    httpService: HttpHostServices,
+    tokenCache: Dict<Json>,
+    subUuid: string,
+    preferred: string,
+    query: Json
+) Json {
+    var version = preferred
+    firstPath := costPath(dps, subUuid, version)
+    var res = accountFetch(dps, httpService, tokenCache, firstPath, query)
+    if !res.flag("ok") {
+        if version == "v2" || !isRouteRefusal(res.num("status")) {
+            return Json { ok: false, status: res.num("status"), route: version, envs: [], error: res.text("error") }
+        }
+        version = "v2"
+        fallbackPath := costPath(dps, subUuid, version)
+        res = accountFetch(dps, httpService, tokenCache, fallbackPath, query)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), route: version, envs: [], error: res.text("error") }
+        }
+    }
+    path := costPath(dps, subUuid, version)
+    var envs: Json[] = []
+    var page = 1
+    for true {
+        body := res.get("body")
+        pageRes := requireListPage(body, "Dynatrace Account", path, "data")
+        if !pageRes.flag("ok") {
+            return Json { ok: false, status: 0, route: version, envs: [], error: pageRes.text("error") }
+        }
+        for envItem in pageRes.rows("items") {
+            envs.push(envItem)
+        }
+        nextKey := body.text("nextPageKey")
+        if nextKey == "" {
+            return Json { ok: true, status: 200, route: version, envs, error: "" }
+        }
+        if page >= costMaxPages() {
+            truncErr := listTruncatedError("Dynatrace Account", path, envs.length, costMaxPages(), 0)
+            return Json { ok: false, status: 0, route: version, envs: [], error: truncErr.errorMessage() }
+        }
+        res = accountFetch(dps, httpService, tokenCache, path, laterPageQuery(version, nextKey, query))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), route: version, envs: [], error: res.text("error") }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, status: 200, route: version, envs, error: "" }
+}
+
+export func fetchDpsCostData(
+    dps: Json,
+    httpService: HttpHostServices,
+    rangeVal: Json,
+    tokenCache: Dict<Json>
+) Json {
+    if !hasDpsCredentials(dps) {
+        return Json {
+            ok: false,
+            isSetupError: true,
+            rows: [],
+            error: "Cost data needs a Dynatrace OAuth client. Edit the account's credentials and fill in the account UUID, client id and client secret (account-uac-read)."
+        }
+    }
+    subRes := listSubscriptions(dps, httpService, tokenCache)
+    if !subRes.flag("ok") {
+        status := subRes.num("status")
+        if status == 401 || status == 403 {
+            return Json {
+                ok: false,
+                isSetupError: true,
+                rows: [],
+                error: "The OAuth client cannot read subscriptions. Give it the account-uac-read (View usage and consumption) permission."
+            }
+        }
+        return Json { ok: false, rows: [], error: subRes.text("error") }
+    }
+
+    fromDate := rangeVal.text("fromDate")
+    toDate := rangeVal.text("toDate")
+    envIdFilter := dps.text("environmentId")
+
+    merged := dict<Json>()
+    var order: string[] = []
+    var route = "v3"
+
+    for sub in subRes.rows("items") {
+        subUuid := sub.text("uuid")
+        if subUuid == "" || !overlaps(sub, fromDate, toDate) { continue }
+        subLabel := sub.text("name") != "" ? sub.text("name") : subUuid
+        for ch in chunkRange(fromDate, toDate, 31) {
+            cFrom := ch.text("fromDate")
+            cTo := ch.text("toDate")
+            var query = Json {
+                startTime: cFrom + "T00:00:00Z",
+                endTime: addDays(cTo, 1) + "T00:00:00Z"
+            }
+            if envIdFilter != "" {
+                query = query.set("environmentIds", jsonValue(envIdFilter))
+            }
+            readRes := readCostPages(dps, httpService, tokenCache, subUuid, route, query)
+            if !readRes.flag("ok") {
+                return Json { ok: false, rows: [], error: readRes.text("error") }
+            }
+            route = readRes.text("route")
+            for envItem in readRes.rows("envs") {
+                itemEnvId := envItem.text("environmentId")
+                if envIdFilter != "" && itemEnvId != "" && itemEnvId != envIdFilter { continue }
+                for rec in envItem.rows("cost") {
+                    rawStart := rec.text("startTime")
+                    date := rawStart != "" ? substring(rawStart, 0, 10) : ""
+                    if date == "" || date < fromDate || date > toDate { continue }
+                    valNode := rec.get("value")
+                    valNum := valNode.kind() == "number" ? valNode.asNum() : parseNumber(valNode.asText())
+                    if !finite(valNum) { continue }
+                    svc := rec.text("capabilityName") != "" ? rec.text("capabilityName") : (rec.text("capabilityKey") != "" ? rec.text("capabilityKey") : "Dynatrace")
+                    currency := rec.text("currencyCode") != "" ? rec.text("currencyCode") : "USD"
+                    mKey := date + "|" + svc + "|" + currency + "|" + subUuid
+                    if merged.has(mKey) {
+                        prev := merged.getOr(mKey, Json {})
+                        merged.put(mKey, prev.set("amount", jsonValue(prev.num("amount") + valNum)))
+                    } else {
+                        order.push(mKey)
+                        merged.put(mKey, Json {
+                            date,
+                            service: svc,
+                            currency,
+                            amount: valNum,
+                            tags: Json { subscription: subLabel }
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    for k in order {
+        rows.push(merged.getOr(k, Json {}))
+    }
+    return Json { ok: true, rows, error: "" }
+}
+
+export func monthToDate(dps: Json, httpService: HttpHostServices, tokenCache: Dict<Json>) Json {
+    today := substring(isoFromMillis(now()), 0, 10)
+    firstOfMonth := substring(today, 0, 8) + "01"
+    res := fetchDpsCostData(dps, httpService, Json { fromDate: firstOfMonth, toDate: today }, tokenCache)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    rows := res.rows("rows")
+    byMap := dict<number>()
+    var capNames: string[] = []
+    var total = 0
+    var currency = "USD"
+    if rows.length > 0 && rows[0].text("currency") != "" {
+        currency = rows[0].text("currency")
+    }
+    for r in rows {
+        amt := r.num("amount")
+        total = total + amt
+        svc := r.text("service") != "" ? r.text("service") : "Dynatrace"
+        if !byMap.has(svc) { capNames.push(svc) }
+        byMap.put(svc, byMap.getOr(svc, 0) + amt)
+    }
+    var caps: Json[] = []
+    for name in capNames {
+        caps.push(Json { name, amount: byMap.getOr(name, 0) })
+    }
+    sortedCaps := sorted(caps, (a: Json, b: Json) => b.num("amount") - a.num("amount"))
+    return Json {
+        ok: true,
+        summary: Json {
+            total,
+            currency,
+            byCapability: sortedCaps
+        }
+    }
+}

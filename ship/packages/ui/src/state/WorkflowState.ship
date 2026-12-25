@@ -1,0 +1,35 @@
+import { WorkflowRow, WorkflowRunRow } from "@infrawrench/ship-ui-core/models"
+
+export struct WorkflowState {
+    rows: WorkflowRow[] = []
+    selectedId: string = ""
+    runOutput: string = ""
+    status: string = ""
+    cloudTypes: string = ""
+    currentRunId: string = ""
+    running: string = ""
+    stopWorkflow: bool = false
+    breakpoints: string = ""
+    pausedLine: string = ""
+    debugLine: string = ""
+    debugAction: string = ""
+    debugDeadline: number = 0
+    question: string = ""
+    answer: string = ""
+    checkingWorkflow: bool = false
+    historyId: string = ""
+    history: WorkflowRunRow[] = []
+    cloudValues: string = ""
+    scope: string = ""
+    triggerRepos: string = ""
+    triggerBudgets: string = ""
+    githubConfigured: bool = false
+    triggerLoading: bool = false
+    triggerRefresh: number = 0
+    loadedTriggers: number = -1
+    busy: bool = false
+    issue: string = ""
+    revision: number = 0
+    saveCount: number = 0
+    scheduleStarted: bool = false
+}

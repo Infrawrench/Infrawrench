@@ -1,0 +1,89 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+
+// Whether a resource's own page offers a terminal and its files.
+
+func kindOf(plugin: Plugin, typeId: string) Json {
+    for kind in plugin.resourceTypes { if kind.text("id") == typeId { return kind } }
+    return Json {}
+}
+
+func outputOf(resource: Json, key: string) string {
+    if key == "" { return "" }
+    resolved := resource.get("resolvedOutputs").get(key)
+    if resolved.present() { return resolved.asText() }
+    return resource.get("fields").get(key).asText()
+}
+
+func textOrNull(text: string) Json { return text == "" ? jsonValue(null) : jsonValue(text) }
+
+export func sshOffer(kind: Json, resource: Json, healthy: bool, ownSsh: bool, installer: bool) Json {
+    end := kind.get("sshEndpoint")
+    fields := resource.get("fields")
+    var host = ""
+    var privateHost = ""
+    var user = ""
+    if end.kind() == "object" {
+        when := end.get("runningWhen")
+        if !when.present() || toLower(fields.get(when.text("fieldKey")).asText()) == toLower(when.text("value")) {
+            host = outputOf(resource, end.text("hostOutputKey"))
+            privateHost = outputOf(resource, end.text("privateHostOutputKey"))
+        }
+        if host != "" {
+            if end.text("usernameFieldKey") != "" { user = fields.get(end.text("usernameFieldKey")).asText() }
+            if user == "" { user = end.text("defaultUsername") }
+        }
+    }
+    offered := healthy && (ownSsh || host != "")
+    return Json {
+        hasSshTerminal: offered,
+        hasSftpBrowser: offered,
+        supportsSshInstall: (offered || host != "") && !installer,
+        sshHost: textOrNull(host),
+        sshPrivateHost: textOrNull(privateHost),
+        defaultSshUsername: textOrNull(user)
+    }
+}
+
+export func sshOfferOf(plugin: Plugin, client: PluginClient, typeId: string, resource: Json, schema: Json) Json {
+    var own = false
+    if client.getSshConfig != null {
+        config := client.getSshConfig
+        reply := config()
+        own = replyOk(reply) && replyJson(reply).text("host") != ""
+    }
+    install := plugin.manifest.get("sshInstall")
+    // An SSH account reports no state of its own.
+    status := schema.get("status").text("status")
+    return sshOffer(kindOf(plugin, typeId), resource, status == "healthy" || (status == "" && own), own, install.present() && (install.kind() != "boolean" || install.asBool()))
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func machine(status: string) Json {
+        return Json { fields: Json { status, user: "admin" }, resolvedOutputs: Json { publicIp: "203.0.113.4", privateIp: "10.0.0.4" } }
+    }
+
+    [test]
+    func a_machine_offers_ssh_only_while_it_runs() {
+        kind := Json { sshEndpoint: Json { hostOutputKey: "publicIp", privateHostOutputKey: "privateIp", usernameFieldKey: "user", defaultUsername: "root", runningWhen: Json { fieldKey: "status", value: "Running" } } }
+        up := sshOffer(kind, machine("running"), true, false, false)
+        assertEq(up.text("sshHost") + " " + up.text("sshPrivateHost") + " " + up.text("defaultSshUsername"), "203.0.113.4 10.0.0.4 admin")
+        assert(up.flag("hasSftpBrowser") && up.flag("supportsSshInstall"), "offered")
+        starting := sshOffer(kind, machine("running"), false, false, false)
+        assert(!starting.flag("hasSshTerminal") && starting.text("sshHost") != "", "not ready yet, but its address is known")
+        down := sshOffer(kind, machine("stopped"), true, false, false)
+        assert(!down.flag("hasSshTerminal") && !down.get("sshHost").present(), "stopped")
+    }
+
+    [test]
+    func an_address_alone_is_not_ssh() {
+        database := Json { fields: Json { host: "db.example", ipAddress: "203.0.113.9" } }
+        assert(!sshOffer(Json {}, database, true, false, false).flag("hasSshTerminal"), "a database's host")
+        account := sshOffer(Json {}, database, true, true, true)
+        assert(account.flag("hasSshTerminal") && !account.flag("supportsSshInstall"), "an SSH account")
+    }
+}

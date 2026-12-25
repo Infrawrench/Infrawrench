@@ -1,0 +1,70 @@
+import { readJson, indexBy } from "std/json"
+import { trim, join } from "std/str"
+import { min } from "std/math"
+import { map } from "std/collections"
+import { invalid, nullable, textOr } from "../records"
+import { durations, accessLimits, grantDuration, roleLabel } from "./grants"
+
+func draft(p: Json, accountId: string) Json {
+    var value = Json {
+        name: "", description: "", enabled: true, accountId, targets: [],
+        maxDurationMinutes: 240, defaultDurationMinutes: 60, requestTimeoutMinutes: 60,
+        requesterUserIds: [], requesterRoleIds: [], approverUserIds: [], approverRoleIds: [],
+        approverOnCallScheduleIds: [], allowSelfApprovalDuringIncident: false,
+        requireReason: true, requireTicket: false
+    }
+    for key in value.keys() {
+        if p.get(key).present() { value = value.set(key,p.get(key)) }
+    }
+    return value
+}
+
+func choices(raw: string, people: bool) Json[] {
+    var result: Json[] = []
+    for row in readJson(raw).list() {
+        label := people ? textOr(row.text("displayName"),row.text("email")) : row.text("name")
+        result.push(Json { id: row.get("id"), label })
+    }
+    return result
+}
+
+func policyRow(p: Json, users: Json, names: Json, rotations: Json) Json {
+    var approvers: string[] = []
+    for id in p.rows("approverUserIds") { approvers.push(textOr(users.get(id.asText()).text("label"),id.asText())) }
+    for id in p.rows("approverRoleIds") { approvers.push(textOr(names.get(id.asText()).text("label"),id.asText())) }
+    for id in p.rows("approverOnCallScheduleIds") { approvers.push(textOr(rotations.get(id.asText()).text("label"),id.asText()) + " (on call)") }
+    account := textOr(p.text("accountName"),p.text("accountId"))
+    targets := account + " · " + join(map(p.rows("targets"),(t: Json) => roleLabel(t)),", ")
+    approval := p.flag("allowSelfApprovalDuringIncident") ? " · self-approval during an incident" : ""
+    summary := "Up to " + grantDuration(p.num("maxDurationMinutes")) + " · approvers: " + textOr(join(approvers,", "),"—") + approval
+    return Json { id: p.get("id"), name: p.get("name"), enabled: p.flag("enabled"), fields: draft(p,p.text("accountId")), targets, summary }
+}
+
+export func policyTable(rules: string, providers: string, people: string, groups: string, shifts: string) string {
+    accounts := readJson(providers)
+    members := choices(people,true)
+    roles := choices(groups,false)
+    schedules := choices(shifts,false)
+    users := indexBy(members,"id")
+    names := indexBy(roles,"id")
+    rotations := indexBy(schedules,"id")
+    items := map(readJson(rules).list(),(p: Json) => policyRow(p,users,names,rotations))
+    limits := accessLimits()
+    return Json {
+        items, members, roles, schedules, accounts, limits, initial: draft(Json {},accounts.at(0).text("id")),
+        durations: durations(limits.num("maxDurationMinutes"),false), timeouts: durations(limits.num("maxTimeoutMinutes"),true)
+    }.encode()
+}
+
+export func preparePolicy(fields: string) string {
+    p := draft(readJson(fields),"")
+    name := trim(p.text("name"))
+    if p.text("accountId") == "" || name == "" { return invalid("Enter a name and select a provider account.") }
+    targets := p.rows("targets")
+    if targets.length == 0 || targets.length > accessLimits().num("maxTargets") { return invalid("Choose the roles that may be requested.") }
+    if p.rows("approverUserIds").length + p.rows("approverRoleIds").length + p.rows("approverOnCallScheduleIds").length == 0 {
+        return invalid("Choose at least one approver.")
+    }
+    defaultDurationMinutes := min(p.num("defaultDurationMinutes"),p.num("maxDurationMinutes"))
+    return p.merge(Json { name, description: nullable(p.text("description")), defaultDurationMinutes }).encode()
+}

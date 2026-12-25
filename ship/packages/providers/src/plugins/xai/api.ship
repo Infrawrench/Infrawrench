@@ -1,0 +1,122 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import {
+    appendQuery,
+    buildMultipartBody
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const INFERENCE_BASE = "https://api.x.ai"
+const MANAGEMENT_BASE = "https://management-api.x.ai"
+
+export func inferenceBase() string { return INFERENCE_BASE }
+export func managementBase() string { return MANAGEMENT_BASE }
+
+export func keyCannotRead(res: Json) bool {
+    if res.flag("ok") { return false }
+    s := res.num("status")
+    return s == 401 || s == 403 || s == 404
+}
+
+export func xaiRequest(
+    vendor: string,
+    baseUrl: string,
+    token: string,
+    caCert: string,
+    path: string,
+    method: string,
+    query: Json,
+    body: Json,
+    hasBody: bool,
+    httpService: HttpHostServices
+) Json {
+    fullPath := (query.present() && query.kind() == "object" && query.keys().length > 0)
+        ? appendQuery(path, query)
+        : path
+    url := baseUrl + fullPath
+    var opts = Json {
+        vendor,
+        url,
+        errorPath: path,
+        method: method != "" ? method : "GET",
+        contentType: "with-body",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/json"
+        }
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(body.present() ? body.encode() : "{}"))
+    }
+    if caCert != "" {
+        opts = opts.set("caCert", jsonValue(caCert))
+    }
+    return typedRestRequest(opts, httpService)
+}
+
+export func xaiPostMultipart(
+    apiKey: string,
+    caCert: string,
+    path: string,
+    parts: Json[],
+    httpService: HttpHostServices
+) Json {
+    built := buildMultipartBody(parts)
+    ct := built.text("contentType")
+    b64 := built.text("bodyBase64")
+    url := INFERENCE_BASE + path
+    headers := Json {
+        Authorization: "Bearer " + apiKey,
+        Accept: "application/json",
+        "Content-Type": ct
+    }
+
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json {
+            url,
+            method: "POST",
+            headers
+        }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if httpService.requestBytes != null {
+            bodyBytes := fromBase64(b64)
+            res = httpService.requestBytes(req, bodyBytes.present() ? bodyBytes : utf8(""))
+        } else if httpService.request != null {
+            req = req.set("bodyBase64", jsonValue(b64))
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "xAI network error for " + path }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        if status < 200 || status >= 300 {
+            return Json { ok: false, status, error: "xAI API error " + status + " for " + path + ": " + rawBody }
+        }
+        return Json { ok: true, status, body: readJson(rawBody) }
+    }
+
+    res := fetchOnce(Json {
+        url,
+        method: "POST",
+        headers,
+        bodyBase64: b64,
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "xAI network error for " + path }
+    }
+    status := res.num("status")
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    if status < 200 || status >= 300 {
+        return Json { ok: false, status, error: "xAI API error " + status + " for " + path + ": " + rawBody }
+    }
+    return Json { ok: true, status, body: readJson(rawBody) }
+}

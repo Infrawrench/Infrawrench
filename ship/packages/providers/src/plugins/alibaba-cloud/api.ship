@@ -1,0 +1,416 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { readJson, jsonValue } from "std/json"
+import { sleep } from "std/time"
+import { min, pow } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { split, join, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiVersionFor, endpointFor, ossEndpoint } from "./regions"
+import { canonicalQuery, encodePath, signAcs3, signOssV4 } from "./signer"
+
+const MAX_ATTEMPTS = 4
+const CREDENTIAL_PROBLEM_RE = "^(InvalidAccessKey|SignatureDoesNotMatch|IncompleteSignature|InvalidSecurityToken|InvalidTimeStamp|RequestTimeTooSkewed|Forbidden\\.AccessKey)"
+
+export func makeApiError(status: number, code: string, serviceMessage: string, action: string, requestId: string) Json {
+    codePart := code != "" ? " " + code : ""
+    message := "Alibaba Cloud API error " + status + codePart + " for " + action + ": " + serviceMessage
+    return Json {
+        ok: false,
+        isAliApiError: true,
+        status,
+        code,
+        serviceMessage,
+        action,
+        requestId,
+        error: message
+    }
+}
+
+export func isCredentialProblemCode(code: string) bool {
+    return testPattern(CREDENTIAL_PROBLEM_RE, "i", code)
+}
+
+export func isPermissionGapResult(res: Json) bool {
+    if !res.flag("isAliApiError") { return false }
+    status := res.num("status")
+    code := res.text("code")
+    if status == 401 || isCredentialProblemCode(code) || testPattern("^Throttling", "i", code) {
+        return false
+    }
+    if status == 403 { return true }
+    return testPattern("^(Forbidden|NoPermission|Unauthorized|NotAuthorized)", "i", code)
+}
+
+export func isServiceUnavailableResult(res: Json) bool {
+    if !res.flag("isAliApiError") { return false }
+    return testPattern("NotOpen|NotActivated|ServiceNotEnabled|InvalidRegionId|UnsupportedRegion|Region\\.NotSupport|InvalidRegion|EntityNotExist\\.Role", "i", res.text("code"))
+}
+
+export func isNoDetailResult(res: Json) bool {
+    if isPermissionGapResult(res) { return true }
+    if res.flag("isAliApiError") && res.num("status") == 404 && !isCredentialProblemCode(res.text("code")) {
+        return true
+    }
+    return false
+}
+
+func isRetryableError(res: Json) bool {
+    status := res.num("status")
+    code := res.text("code")
+    return status == 429 ||
+        status == 502 ||
+        status == 503 ||
+        testPattern("^Throttling|ServiceUnavailable|SystemBusy|ServiceBusy", "i", code)
+}
+
+// Flatten RPC parameters the way Alibaba's SDKs do for repeatList and nested objects.
+export func flattenParams(params: Json) Json {
+    var out = Json {}
+    if !params.present() || params.kind() != "object" { return out }
+    out = walkFlatten("", params, out)
+    return out
+}
+
+func walkFlatten(prefix: string, val: Json, acc: Json) Json {
+    if !val.present() || val.kind() == "null" { return acc }
+    k := val.kind()
+    if k == "string" {
+        if val.asText() == "" { return acc }
+        return acc.set(prefix, jsonValue(val.asText()))
+    }
+    if k == "number" || k == "boolean" {
+        return acc.set(prefix, jsonValue(val.asText()))
+    }
+    if k == "array" {
+        var cur = acc
+        items := val.list()
+        var i = 0
+        for i < items.length {
+            cur = walkFlatten(prefix + "." + (i + 1), items[i], cur)
+            i = i + 1
+        }
+        return cur
+    }
+    if k == "object" {
+        var cur = acc
+        for key in val.keys() {
+            nextPrefix := prefix != "" ? prefix + "." + key : key
+            cur = walkFlatten(nextPrefix, val.get(key), cur)
+        }
+        return cur
+    }
+    return acc
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if !headers.present() || headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+func extractXmlTag(xml: string, tag: string) string {
+    matches := findMatches("<" + tag + ">([^<]*)</" + tag + ">", "", xml).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? parts[1].asText() : ""
+}
+
+// Send a single HTTP request via host HttpHostServices or std/host fetchOnce.
+// bodyKind: "none" | "text" | "base64"
+export func aliSend(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyKind: string,
+    bodyValue: string
+) Json {
+    caCert := apiCfg.text("caCert")
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if bodyKind == "base64" && httpService.requestBytes != null {
+            rawBytes := bodyValue != "" ? fromBase64(bodyValue) : utf8("")
+            res = httpService.requestBytes(req, rawBytes.present() ? rawBytes : utf8(""))
+        } else if httpService.request != null {
+            if bodyKind == "text" {
+                req = req.set("body", jsonValue(bodyValue))
+            } else if bodyKind == "base64" {
+                req = req.set("bodyBase64", jsonValue(bodyValue))
+            }
+            res = httpService.request(req)
+        } else {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Alibaba Cloud network error for " + url }
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Alibaba Cloud network error for " + url }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            body: res.text("body")
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if bodyKind == "text" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyValue).base64()))
+    } else if bodyKind == "base64" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(bodyValue))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Alibaba Cloud network error for " + url }
+    }
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    bodyText := rawBytes.present() ? rawBytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        body: bodyText
+    }
+}
+
+func parseJsonError(status: number, body: string, action: string) Json {
+    var code = ""
+    var msg = body
+    var reqId = ""
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        c1 := parsed.get("Code")
+        c2 := parsed.get("code")
+        if c1.present() && c1.kind() != "null" { code = c1.asText() }
+        else if c2.present() && c2.kind() != "null" { code = c2.asText() }
+
+        m1 := parsed.get("Message")
+        m2 := parsed.get("message")
+        if m1.present() && m1.kind() != "null" { msg = m1.asText() }
+        else if m2.present() && m2.kind() != "null" { msg = m2.asText() }
+
+        r1 := parsed.get("RequestId")
+        r2 := parsed.get("requestId")
+        if r1.present() && r1.kind() != "null" { reqId = r1.asText() }
+        else if r2.present() && r2.kind() != "null" { reqId = r2.asText() }
+    }
+    return makeApiError(status, code, msg, action, reqId)
+}
+
+func parseSignedJsonResponse(status: number, body: string, action: string, textAnswerAllowed: bool) Json {
+    if status >= 200 && status < 300 {
+        if body == "" {
+            return Json { ok: true, data: null }
+        }
+        parsed := readJson(body)
+        if !parsed.exists() {
+            if textAnswerAllowed {
+                return Json { ok: true, data: body }
+            }
+            return makeApiError(502, "InvalidResponse", "the answer was not JSON", action, "")
+        }
+        if parsed.kind() == "object" && parsed.get("Success").kind() == "boolean" && !parsed.flag("Success") {
+            msg := parsed.text("Message") != "" ? parsed.text("Message") : "request failed"
+            return makeApiError(400, parsed.text("Code"), msg, action, parsed.text("RequestId"))
+        }
+        return Json { ok: true, data: parsed }
+    }
+    return parseJsonError(status, body, action)
+}
+
+// Call an RPC-style action. Returns Json { ok: true, data } or AliApiError Json.
+export func aliRpc(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    product: string,
+    region: string,
+    action: string,
+    params: Json,
+    asForm: bool
+) Json {
+    host := endpointFor(product, region)
+    flat := flattenParams(params)
+    query := asForm ? Json {} : flat
+    body := asForm ? canonicalQuery(flat) : ""
+    qs := canonicalQuery(query)
+    url := "https://" + host + "/" + (qs != "" ? "?" + qs : "")
+
+    var attempt = 1
+    for attempt <= MAX_ATTEMPTS {
+        var signInput = Json {
+            method: "POST",
+            host,
+            path: "/",
+            query,
+            action,
+            version: apiVersionFor(product),
+            body
+        }
+        if asForm {
+            signInput = signInput.set("contentType", jsonValue("application/x-www-form-urlencoded"))
+        }
+        signed := signAcs3(apiCfg, signInput)
+        headers := signed.get("headers").set("accept", jsonValue("application/json"))
+        raw := aliSend(apiCfg, httpService, url, "POST", headers, asForm ? "text" : "none", body)
+        if !raw.flag("ok") {
+            return makeApiError(raw.num("status"), "", raw.text("error"), action, "")
+        }
+        parsed := parseSignedJsonResponse(raw.num("status"), raw.text("body"), action, false)
+        if parsed.flag("ok") { return parsed }
+        if isRetryableError(parsed) && attempt < MAX_ATTEMPTS {
+            sleep(min(8000, 500 * pow(2, attempt - 1)))
+            attempt = attempt + 1
+            continue
+        }
+        return parsed
+    }
+    return makeApiError(500, "", "max retries exceeded", action, "")
+}
+
+// Call a ROA-style action (ACK, Function Compute).
+// req: { product, region, action, method, path, query?, body?, hasBody? }
+export func aliRoa(apiCfg: Json, httpService: HttpHostServices, req: Json) Json {
+    product := req.text("product")
+    region := req.text("region")
+    action := req.text("action")
+    method := req.text("method")
+    path := req.text("path")
+    host := endpointFor(product, region)
+
+    var query = Json {}
+    rawQuery := req.get("query")
+    if rawQuery.kind() == "object" {
+        for k in rawQuery.keys() {
+            v := rawQuery.get(k)
+            if v.present() && v.kind() != "null" && v.asText() != "" {
+                query = query.set(k, jsonValue(v.asText()))
+            }
+        }
+    }
+
+    hasBody := req.flag("hasBody") || (req.get("body").exists() && req.get("body").kind() != "null")
+    body := hasBody ? req.get("body").encode() : ""
+    qs := canonicalQuery(query)
+    url := "https://" + host + encodePath(path) + (qs != "" ? "?" + qs : "")
+    textAllowed := method != "GET"
+
+    var attempt = 1
+    for attempt <= MAX_ATTEMPTS {
+        var signInput = Json {
+            method,
+            host,
+            path,
+            query,
+            action,
+            version: apiVersionFor(product),
+            body
+        }
+        if hasBody {
+            signInput = signInput.set("contentType", jsonValue("application/json"))
+        }
+        signed := signAcs3(apiCfg, signInput)
+        headers := signed.get("headers").set("accept", jsonValue("application/json"))
+        raw := aliSend(apiCfg, httpService, url, method, headers, hasBody ? "text" : "none", body)
+        if !raw.flag("ok") {
+            return makeApiError(raw.num("status"), "", raw.text("error"), action, "")
+        }
+        parsed := parseSignedJsonResponse(raw.num("status"), raw.text("body"), action, textAllowed)
+        if parsed.flag("ok") { return parsed }
+        if isRetryableError(parsed) && attempt < MAX_ATTEMPTS {
+            sleep(min(8000, 500 * pow(2, attempt - 1)))
+            attempt = attempt + 1
+            continue
+        }
+        return parsed
+    }
+    return makeApiError(500, "", "max retries exceeded", action, "")
+}
+
+// Send an OSS request signed with V4.
+// req: { method, region, bucket?, key?, query?, headers?, bodyText?, bodyBase64?, hasBodyText?, hasBodyBase64? }
+export func aliOss(apiCfg: Json, httpService: HttpHostServices, req: Json) Json {
+    method := req.text("method")
+    region := req.text("region")
+    bucket := req.text("bucket")
+    key := req.text("key")
+    host := bucket != "" ? bucket + "." + ossEndpoint(region) : ossEndpoint(region)
+
+    var queryParts: string[] = []
+    rawQ := req.get("query")
+    if rawQ.kind() == "object" {
+        for k in rawQ.keys() {
+            v := rawQ.get(k)
+            if !v.exists() || v.kind() == "null" { continue }
+            valText := v.asText()
+            if valText == "" {
+                queryParts.push(encodeUrlComponent(k))
+            } else {
+                queryParts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(valText))
+            }
+        }
+    }
+    rawQuery := join(queryParts, "&")
+
+    var keyPath = "/"
+    if key != "" {
+        var encodedSegs: string[] = []
+        for seg in split(key, "/") {
+            encodedSegs.push(encodeUrlComponent(seg))
+        }
+        keyPath = "/" + join(encodedSegs, "/")
+    }
+    url := "https://" + host + keyPath + (rawQuery != "" ? "?" + rawQuery : "")
+    action := "OSS " + method + " " + bucket + (key != "" ? "/" + key : "")
+
+    var bodyKind = "none"
+    var bodyVal = ""
+    if req.flag("hasBodyBase64") {
+        bodyKind = "base64"
+        bodyVal = req.text("bodyBase64")
+    } else if req.flag("hasBodyText") {
+        bodyKind = "text"
+        bodyVal = req.text("bodyText")
+    }
+
+    var attempt = 1
+    for attempt <= MAX_ATTEMPTS {
+        var signInput = Json {
+            method,
+            region,
+            rawQuery,
+            headers: req.get("headers").kind() == "object" ? req.get("headers") : Json {}
+        }
+        if bucket != "" { signInput = signInput.set("bucket", jsonValue(bucket)) }
+        if key != "" { signInput = signInput.set("key", jsonValue(key)) }
+        headers := signOssV4(apiCfg, signInput)
+        raw := aliSend(apiCfg, httpService, url, method, headers, bodyKind, bodyVal)
+        if !raw.flag("ok") {
+            return makeApiError(raw.num("status"), "", raw.text("error"), action, "")
+        }
+        status := raw.num("status")
+        if status >= 200 && status < 300 {
+            return Json { ok: true, status, headers: raw.get("headers"), body: raw.text("body") }
+        }
+        code := extractXmlTag(raw.text("body"), "Code")
+        msg := extractXmlTag(raw.text("body"), "Message")
+        if msg == "" { msg = raw.text("body") }
+        reqId := extractXmlTag(raw.text("body"), "RequestId")
+        apiErr := makeApiError(status, code, msg, action, reqId)
+        if (status == 503 || status == 429) && attempt < MAX_ATTEMPTS {
+            sleep(min(8000, 500 * pow(2, attempt - 1)))
+            attempt = attempt + 1
+            continue
+        }
+        return apiErr
+    }
+    return makeApiError(500, "", "max retries exceeded", action, "")
+}

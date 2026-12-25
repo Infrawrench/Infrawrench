@@ -1,0 +1,30 @@
+import {
+    fieldBool, remediationDateStamp, remediationField, shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+export func dopplerRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "doppler-config" { return [] }
+    fields := resource.get("fields")
+    project := remediationField(fields, "project")
+    config := remediationField(fields, "name")
+    if project == "" || config == "" { return [] }
+    if fieldBool(fields, "root") { return [] }
+    scope := "--project " + shellQuote(project) + " --config " + shellQuote(config)
+    backup := project + "-" + config + "-" + remediationDateStamp() + ".json"
+    return [
+        Json {
+            tool: "doppler",
+            command: "doppler secrets download " + scope + " --no-file --format json > " + shellQuote(backup),
+            description: "Save the config's secrets first, as plaintext JSON: keep the file somewhere safe or delete it once you are sure.",
+            destructive: false
+        },
+        Json {
+            tool: "doppler",
+            command: "doppler configs delete " + scope + " --yes",
+            description: "Delete the branch config that no application has ever fetched.",
+            destructive: true
+        }
+    ]
+}

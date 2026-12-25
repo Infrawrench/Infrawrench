@@ -1,0 +1,419 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, toLower, stripPrefix } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { nodes } from "./api"
+import { makeInstance, round2 } from "./kit"
+
+export func runState(dep: Json) string {
+    if dep.kind() != "object" { return "none" }
+    stopped := ["REMOVED", "REMOVING", "SLEEPING"]
+    if dep.flag("deploymentStopped") || includes(stopped, dep.text("status")) {
+        return "stopped"
+    }
+    return "running"
+}
+
+export func urlOf(domain: string) string {
+    return domain != "" ? "https://" + domain : ""
+}
+
+func metaString(meta: Json, key: string) string {
+    if meta.kind() != "object" { return "" }
+    val := meta.get(key)
+    return val.kind() == "string" ? val.asText() : ""
+}
+
+export func preDeployText(v: Json) string {
+    if v.kind() == "array" {
+        var parts: string[] = []
+        for item in v.list() { parts.push(item.asText()) }
+        return join(parts, " && ")
+    }
+    if v.kind() == "string" { return v.asText() }
+    return ""
+}
+
+export func mapWorkspace(w: Json, customer: Json, accountId: string) Json {
+    var fields = Json {
+        name: w.text("name"),
+        preferredRegion: w.text("preferredRegion"),
+        billingPeriodStart: "",
+        billingPeriodEnd: "",
+        customerId: ""
+    }
+    if w.text("plan") != "" { fields = fields.set("plan", jsonValue(w.text("plan"))) }
+    if w.get("has2FAEnforcement").kind() == "boolean" {
+        fields = fields.set("has2FAEnforcement", w.get("has2FAEnforcement"))
+    }
+    if w.get("members").kind() == "array" {
+        fields = fields.set("memberCount", jsonValue(w.rows("members").length))
+    }
+    if customer.kind() == "object" {
+        if customer.get("currentUsage").kind() == "number" {
+            fields = fields.set("currentUsage", jsonValue(round2(customer.num("currentUsage"))))
+        }
+        if customer.get("creditBalance").kind() == "number" {
+            fields = fields.set("creditBalance", jsonValue(round2(customer.num("creditBalance"))))
+        }
+        bp := customer.get("billingPeriod")
+        if bp.kind() == "object" {
+            fields = fields.set("billingPeriodStart", jsonValue(bp.text("start")))
+            fields = fields.set("billingPeriodEnd", jsonValue(bp.text("end")))
+        }
+        ul := customer.get("usageLimit")
+        if ul.kind() == "object" {
+            if ul.get("softLimit").kind() == "number" {
+                fields = fields.set("softLimit", ul.get("softLimit"))
+            }
+            if ul.get("hardLimit").kind() == "number" {
+                fields = fields.set("hardLimit", ul.get("hardLimit"))
+            }
+            fields = fields.set("isOverLimit", jsonValue(ul.flag("isOverLimit")))
+        }
+        fields = fields.set("customerId", jsonValue(customer.text("id")))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "workspace",
+        externalId: w.text("id"),
+        displayName: w.text("name"),
+        fields,
+        outputs: Json { workspaceId: w.text("id") }
+    }
+    if w.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(w.text("createdAt"))) }
+    return makeInstance(opts)
+}
+
+export func mapProject(p: Json, workspace: Json, accountId: string) Json {
+    wsId := p.text("workspaceId") != "" ? p.text("workspaceId") : (workspace.kind() == "object" ? workspace.text("id") : "")
+    wsName := workspace.kind() == "object" ? workspace.text("name") : ""
+    var fields = Json {
+        name: p.text("name"),
+        description: p.text("description"),
+        environmentCount: nodes(p.get("environments")).length,
+        serviceCount: nodes(p.get("services")).length,
+        workspaceId: wsId,
+        workspaceName: wsName,
+        createdAt: p.text("createdAt")
+    }
+    if p.get("prDeploys").kind() == "boolean" {
+        fields = fields.set("prDeploys", p.get("prDeploys"))
+    }
+    if p.get("isPublic").kind() == "boolean" {
+        fields = fields.set("isPublic", p.get("isPublic"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "project",
+        externalId: p.text("id"),
+        displayName: p.text("name"),
+        fields,
+        outputs: Json { projectId: p.text("id") }
+    }
+    if p.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(p.text("createdAt"))) }
+    if p.text("updatedAt") != "" { opts = opts.set("updatedAt", jsonValue(p.text("updatedAt"))) }
+    return makeInstance(opts)
+}
+
+export func mapEnvironment(e: Json, p: Json, accountId: string) Json {
+    var opts = Json {
+        accountId,
+        typeId: "environment",
+        externalId: e.text("id"),
+        displayName: p.text("name") + " / " + e.text("name"),
+        fields: Json {
+            name: e.text("name"),
+            isEphemeral: e.flag("isEphemeral"),
+            serviceCount: nodes(e.get("serviceInstances")).length,
+            volumeCount: nodes(e.get("volumeInstances")).length,
+            projectId: p.text("id"),
+            projectName: p.text("name"),
+            createdAt: e.text("createdAt")
+        },
+        outputs: Json { environmentId: e.text("id") },
+        parentTypeId: "project",
+        parentExternalId: p.text("id")
+    }
+    if e.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(e.text("createdAt"))) }
+    if e.text("updatedAt") != "" { opts = opts.set("updatedAt", jsonValue(e.text("updatedAt"))) }
+    return makeInstance(opts)
+}
+
+export func primaryDomain(si: Json) string {
+    domains := si.get("domains")
+    if domains.kind() != "object" { return "" }
+    customs := domains.rows("customDomains")
+    if customs.length > 0 && customs[0].text("domain") != "" {
+        return customs[0].text("domain")
+    }
+    svcs := domains.rows("serviceDomains")
+    if svcs.length > 0 && svcs[0].text("domain") != "" {
+        return svcs[0].text("domain")
+    }
+    return ""
+}
+
+export func mapServiceInstance(si: Json, ctx: Json, accountId: string) Json {
+    dep := si.get("latestDeployment")
+    domain := primaryDomain(si)
+    src := si.get("source").kind() == "object" ? si.get("source") : Json {}
+    depStatus := dep.kind() == "object" ? toLower(dep.text("status")) : ""
+    var fields = Json {
+        name: si.text("serviceName"),
+        status: depStatus,
+        state: runState(dep),
+        region: si.text("region"),
+        repo: src.text("repo"),
+        image: src.text("image"),
+        builder: si.text("builder"),
+        buildCommand: si.text("buildCommand"),
+        startCommand: si.text("startCommand"),
+        preDeployCommand: preDeployText(si.get("preDeployCommand")),
+        rootDirectory: si.text("rootDirectory"),
+        dockerfilePath: si.text("dockerfilePath"),
+        railwayConfigFile: si.text("railwayConfigFile"),
+        healthcheckPath: si.text("healthcheckPath"),
+        cronSchedule: si.text("cronSchedule"),
+        nextCronRunAt: si.text("nextCronRunAt"),
+        restartPolicyType: si.text("restartPolicyType"),
+        url: urlOf(domain),
+        latestDeploymentId: dep.kind() == "object" ? dep.text("id") : "",
+        serviceId: si.text("serviceId"),
+        environmentId: si.text("environmentId"),
+        environmentName: ctx.text("environmentName"),
+        projectId: ctx.text("projectId"),
+        projectName: ctx.text("projectName"),
+        createdAt: si.text("createdAt")
+    }
+    if si.get("numReplicas").kind() == "number" {
+        fields = fields.set("numReplicas", si.get("numReplicas"))
+    }
+    if si.get("healthcheckTimeout").kind() == "number" {
+        fields = fields.set("healthcheckTimeout", si.get("healthcheckTimeout"))
+    }
+    if si.get("sleepApplication").kind() == "boolean" {
+        fields = fields.set("sleepApplication", si.get("sleepApplication"))
+    }
+    if si.get("restartPolicyMaxRetries").kind() == "number" {
+        fields = fields.set("restartPolicyMaxRetries", si.get("restartPolicyMaxRetries"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "service",
+        externalId: si.text("environmentId") + "/" + si.text("serviceId"),
+        displayName: si.text("serviceName"),
+        fields,
+        outputs: Json { serviceId: si.text("serviceId"), url: urlOf(domain), hostname: domain },
+        parentTypeId: "environment",
+        parentExternalId: si.text("environmentId")
+    }
+    if si.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(si.text("createdAt"))) }
+    if si.text("updatedAt") != "" { opts = opts.set("updatedAt", jsonValue(si.text("updatedAt"))) }
+    return makeInstance(opts)
+}
+
+export func mapDeployment(d: Json, ctx: Json, accountId: string) Json {
+    meta := d.get("meta")
+    hash := metaString(meta, "commitHash")
+    fullMsg := metaString(meta, "commitMessage")
+    msgLines := split(fullMsg, "\n")
+    message := msgLines.length > 0 ? msgLines[0] : ""
+    image := metaString(meta, "image")
+    shortHash := len(hash) > 7 ? substring(hash, 0, 7) : hash
+    var nameParts: string[] = []
+    if shortHash != "" { nameParts.push(shortHash) }
+    if message != "" { nameParts.push(message) }
+    idStr := d.text("id")
+    shortId := len(idStr) > 8 ? substring(idStr, 0, 8) : idStr
+    displayName := nameParts.length > 0 ? join(nameParts, " ") : (image != "" ? image : shortId)
+    staticUrl := d.text("staticUrl")
+    depUrl := staticUrl != "" ? urlOf(staticUrl) : d.text("url")
+    var opts = Json {
+        accountId,
+        typeId: "deployment",
+        externalId: idStr,
+        displayName,
+        fields: Json {
+            status: toLower(d.text("status")),
+            reason: metaString(meta, "reason"),
+            commitHash: hash,
+            commitMessage: message,
+            branch: metaString(meta, "branch"),
+            image,
+            url: depUrl,
+            canRollback: d.flag("canRollback"),
+            canRedeploy: d.flag("canRedeploy"),
+            deploymentStopped: d.flag("deploymentStopped"),
+            serviceId: ctx.text("serviceId"),
+            serviceName: ctx.text("serviceName"),
+            environmentId: ctx.text("environmentId"),
+            projectId: ctx.text("projectId"),
+            createdAt: d.text("createdAt")
+        },
+        outputs: Json { deploymentId: idStr },
+        parentTypeId: "service",
+        parentExternalId: ctx.text("environmentId") + "/" + ctx.text("serviceId")
+    }
+    if d.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(d.text("createdAt"))) }
+    if d.text("updatedAt") != "" { opts = opts.set("updatedAt", jsonValue(d.text("updatedAt"))) }
+    return makeInstance(opts)
+}
+
+export func mapVariable(key: string, ctx: Json, accountId: string) Json {
+    return makeInstance(Json {
+        accountId,
+        typeId: "variable",
+        externalId: ctx.text("environmentId") + "/" + ctx.text("serviceId") + "/" + key,
+        displayName: key,
+        fields: Json {
+            key,
+            serviceId: ctx.text("serviceId"),
+            serviceName: ctx.text("serviceName"),
+            environmentId: ctx.text("environmentId"),
+            projectId: ctx.text("projectId")
+        },
+        outputs: Json { key },
+        parentTypeId: "service",
+        parentExternalId: ctx.text("environmentId") + "/" + ctx.text("serviceId")
+    })
+}
+
+export func mapSharedVariable(key: string, ctx: Json, accountId: string) Json {
+    return makeInstance(Json {
+        accountId,
+        typeId: "shared-variable",
+        externalId: ctx.text("environmentId") + "/" + key,
+        displayName: key,
+        fields: Json {
+            key,
+            environmentId: ctx.text("environmentId"),
+            environmentName: ctx.text("environmentName"),
+            projectId: ctx.text("projectId")
+        },
+        outputs: Json { key },
+        parentTypeId: "environment",
+        parentExternalId: ctx.text("environmentId")
+    })
+}
+
+export func mapVolume(v: Json, ctx: Json, accountId: string) Json {
+    volObj := v.get("volume").kind() == "object" ? v.get("volume") : Json {}
+    volName := volObj.text("name")
+    mountPath := v.text("mountPath")
+    var fields = Json {
+        name: volName,
+        mountPath,
+        sizeGb: round2(v.num("sizeMB") / 1000),
+        state: toLower(v.text("state")),
+        region: v.text("region"),
+        serviceId: v.text("serviceId"),
+        serviceName: ctx.text("serviceName"),
+        environmentId: v.text("environmentId"),
+        environmentName: ctx.text("environmentName"),
+        projectId: ctx.text("projectId"),
+        volumeInstanceId: v.text("id"),
+        createdAt: v.text("createdAt")
+    }
+    if v.get("currentSizeMB").kind() == "number" {
+        fields = fields.set("usedGb", jsonValue(round2(v.num("currentSizeMB") / 1000)))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "volume",
+        externalId: v.text("environmentId") + "/" + v.text("volumeId"),
+        displayName: volName != "" ? volName : mountPath,
+        fields,
+        outputs: Json { volumeId: v.text("volumeId"), mountPath }
+    }
+    if v.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(v.text("createdAt"))) }
+    return makeInstance(opts)
+}
+
+func dnsSummary(custom: Json) string {
+    st := custom.get("status")
+    if st.kind() != "object" { return "" }
+    var parts: string[] = []
+    for r in st.rows("dnsRecords") {
+        host := r.text("fqdn") != "" ? r.text("fqdn") : r.text("hostlabel")
+        line := trim(r.text("recordType") + " " + host + " → " + r.text("requiredValue"))
+        if line != "" { parts.push(line) }
+    }
+    return join(parts, "; ")
+}
+
+export func mapDomain(kind: string, domainObj: Json, ctx: Json, accountId: string) Json {
+    isCustom := kind == "custom"
+    stObj := isCustom && domainObj.get("status").kind() == "object" ? domainObj.get("status") : Json {}
+    var certExpiries: string[] = []
+    if isCustom {
+        for c in stObj.rows("certificates") {
+            exp := c.text("expiresAt")
+            if exp != "" { certExpiries.push(exp) }
+        }
+    }
+    certExpiries = sorted(certExpiries, (a: string, b: string) => compareText(a, b))
+    certExpiry := certExpiries.length > 0 ? certExpiries[0] : ""
+    certStatus := toLower(stripPrefix(stObj.text("certificateStatus"), "CERTIFICATE_STATUS_TYPE_"))
+    domName := domainObj.text("domain")
+
+    var fields = Json {
+        domain: domName,
+        kind,
+        syncStatus: toLower(domainObj.text("syncStatus")),
+        certificateStatus: certStatus,
+        certificateError: stObj.text("certificateErrorMessage"),
+        certExpiresAt: certExpiry,
+        dnsRecords: isCustom ? dnsSummary(domainObj) : "",
+        serviceId: ctx.text("serviceId"),
+        environmentId: ctx.text("environmentId"),
+        projectId: ctx.text("projectId"),
+        createdAt: domainObj.text("createdAt")
+    }
+    if domainObj.get("targetPort").kind() == "number" {
+        fields = fields.set("targetPort", domainObj.get("targetPort"))
+    }
+    if isCustom {
+        fields = fields.set("verified", jsonValue(stObj.flag("verified")))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "domain",
+        externalId: kind + "/" + domainObj.text("id"),
+        displayName: domName,
+        fields,
+        outputs: Json { hostname: domName, url: urlOf(domName) },
+        parentTypeId: "service",
+        parentExternalId: ctx.text("environmentId") + "/" + ctx.text("serviceId")
+    }
+    if domainObj.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(domainObj.text("createdAt"))) }
+    return makeInstance(opts)
+}
+
+export func mapTcpProxy(t: Json, projectId: string, accountId: string) Json {
+    domain := t.text("domain")
+    proxyPort := t.num("proxyPort")
+    appPort := t.num("applicationPort")
+    endpoint := domain + ":" + proxyPort
+    var opts = Json {
+        accountId,
+        typeId: "tcp-proxy",
+        externalId: t.text("id"),
+        displayName: endpoint + " → " + appPort,
+        fields: Json {
+            endpoint,
+            domain,
+            proxyPort,
+            applicationPort: appPort,
+            syncStatus: toLower(t.text("syncStatus")),
+            serviceId: t.text("serviceId"),
+            environmentId: t.text("environmentId"),
+            projectId,
+            createdAt: t.text("createdAt")
+        },
+        outputs: Json { endpoint, host: domain, port: "" + proxyPort },
+        parentTypeId: "service",
+        parentExternalId: t.text("environmentId") + "/" + t.text("serviceId")
+    }
+    if t.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(t.text("createdAt"))) }
+    return makeInstance(opts)
+}

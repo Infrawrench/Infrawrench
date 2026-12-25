@@ -1,0 +1,250 @@
+import { readJson } from "std/json"
+import { plain, sections, editorOptions } from "./options"
+import { efficiencyDraft, savedEfficiency, efficiencyQuery } from "./editor"
+import { efficiencyDownload } from "./download"
+import { efficiencyView } from "./presentation"
+
+export func efficiencyData(kind: string, raw: string, locale: string) string {
+    input := readJson(raw)
+    if kind == "list" { return Json { sections: sections(input.rows("reports"),input.rows("folders")) }.encode() }
+    if kind == "draft" {
+        return Json {
+            draft: efficiencyDraft(input.get("report")), options: editorOptions(input.rows("folders"),input.get("options"))
+        }.encode()
+    }
+    if kind == "values" { return Json { items: plain(input.rows("values")) }.encode() }
+    if kind == "save" { return savedEfficiency(input.get("draft")).encode() }
+    if kind == "query" { return efficiencyQuery(input.get("config"),input.rows("selected")).encode() }
+    if kind == "view" { return efficiencyView(input.get("result"),input.text("selection"),locale).encode() }
+    if kind == "export" { return efficiencyDownload(input.text("name"),input.get("result"),input.flag("perPeriod")).encode() }
+    return Json { error: "Unknown efficiency request." }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { map } from "std/collections"
+    import { contains } from "std/str"
+    import { testPattern } from "std/regex"
+    import { chartLayout } from "../charts/layout"
+
+    func runModel(kind: string, input: Json) Json {
+        return readJson(efficiencyData(kind, input.encode(), "en-GB"))
+    }
+
+    func reportFixture() Json {
+        return readJson(
+            "{\"id\":\"use\",\"name\":\"Workload efficiency\",\"description\":\"Cluster usage by namespace\"," +
+            "\"config\":{\"version\":1,\"dateRange\":{\"kind\":\"absolute\",\"from\":\"2026-12-01\",\"to\":\"2026-12-07\"},\"granularity\":\"day\",\"filters\":[],\"groupBy\":\"namespace\",\"idle\":\"separate\",\"basis\":\"total\"}," +
+            "\"folderId\":\"prod\",\"createdByUserId\":null,\"createdAt\":\"2026-12-15T10:00:00Z\",\"updatedAt\":\"2026-12-15T10:00:00Z\"}",
+        )
+    }
+
+    func reportsFixture() Json {
+        return readJson(
+            "[{\"id\":\"use\",\"name\":\"Workload efficiency\",\"description\":\"Cluster usage by namespace\"," +
+            "\"config\":{\"version\":1,\"dateRange\":{\"kind\":\"absolute\",\"from\":\"2026-12-01\",\"to\":\"2026-12-07\"},\"granularity\":\"day\",\"filters\":[],\"groupBy\":\"namespace\",\"idle\":\"separate\",\"basis\":\"total\"}," +
+            "\"folderId\":\"prod\",\"createdByUserId\":null,\"createdAt\":\"2026-12-15T10:00:00Z\",\"updatedAt\":\"2026-12-15T10:00:00Z\"}," +
+            "{\"id\":\"other\",\"name\":\"Compute breakdown\",\"description\":null," +
+            "\"config\":{\"version\":1,\"dateRange\":{\"kind\":\"absolute\",\"from\":\"2026-12-01\",\"to\":\"2026-12-07\"},\"granularity\":\"day\",\"filters\":[],\"groupBy\":\"namespace\",\"idle\":\"separate\",\"basis\":\"total\"}," +
+            "\"folderId\":null,\"createdByUserId\":null,\"createdAt\":\"2026-12-15T10:00:00Z\",\"updatedAt\":\"2026-12-15T10:00:00Z\"}]",
+        )
+    }
+
+    func foldersFixture() Json {
+        return readJson(
+            "[{\"id\":\"eng\",\"name\":\"Engineering\",\"parentFolderId\":null,\"createdAt\":\"2026-12-15T10:00:00Z\",\"updatedAt\":\"2026-12-15T10:00:00Z\"}," +
+            "{\"id\":\"prod\",\"name\":\"Platform\",\"parentFolderId\":\"eng\",\"createdAt\":\"2026-12-15T10:00:00Z\",\"updatedAt\":\"2026-12-15T10:00:00Z\"}]",
+        )
+    }
+
+    func runResultFixture() Json {
+        return readJson(
+            "{\"from\":\"2026-12-01\",\"to\":\"2026-12-07\",\"granularity\":\"day\",\"groupBy\":\"namespace\",\"idle\":\"separate\",\"basis\":\"total\"," +
+            "\"buckets\":[\"2026-12-01\",\"2026-12-02\",\"2026-12-03\",\"2026-12-04\",\"2026-12-05\",\"2026-12-06\",\"2026-12-07\"]," +
+            "\"currencies\":[" +
+                "{\"currency\":\"GBP\",\"totals\":{\"total\":225,\"used\":225,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":225,\"efficiency\":1,\"measuredShare\":1}," +
+                "\"categories\":[{\"category\":\"cpu\",\"figures\":{\"total\":225,\"used\":225,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":225,\"efficiency\":1,\"measuredShare\":1}}]," +
+                "\"points\":[{\"bucket\":\"2026-12-01\",\"total\":225,\"used\":225,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":225,\"efficiency\":1,\"measuredShare\":1}]," +
+                "\"rows\":[{\"key\":\"payments\",\"kind\":\"group\",\"label\":\"payments\",\"figures\":{\"total\":225,\"used\":225,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":225,\"efficiency\":1,\"measuredShare\":1}," +
+                "\"categories\":[{\"category\":\"cpu\",\"figures\":{\"total\":225,\"used\":225,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":225,\"efficiency\":1,\"measuredShare\":1}}]," +
+                "\"points\":[{\"bucket\":\"2026-12-01\",\"total\":225,\"used\":225,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":225,\"efficiency\":1,\"measuredShare\":1}]}]}," +
+                "{\"currency\":\"USD\",\"totals\":{\"total\":392,\"used\":231,\"unused\":49,\"unmeasured\":14,\"idle\":84,\"overhead\":14,\"allocated\":294,\"efficiency\":0.6111111111111112,\"measuredShare\":0.9642857142857143}," +
+                "\"categories\":[" +
+                    "{\"category\":\"cpu\",\"figures\":{\"total\":224,\"used\":112,\"unused\":28,\"unmeasured\":0,\"idle\":84,\"overhead\":0,\"allocated\":140,\"efficiency\":0.5,\"measuredShare\":1}}," +
+                    "{\"category\":\"memory\",\"figures\":{\"total\":140,\"used\":119,\"unused\":21,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":140,\"efficiency\":0.85,\"measuredShare\":1}}," +
+                    "{\"category\":\"gpu\",\"figures\":{\"total\":14,\"used\":0,\"unused\":0,\"unmeasured\":14,\"idle\":0,\"overhead\":0,\"allocated\":14,\"efficiency\":null,\"measuredShare\":0}}," +
+                    "{\"category\":\"control_plane\",\"figures\":{\"total\":14,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":14,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}}" +
+                "]," +
+                "\"points\":[" +
+                    "{\"bucket\":\"2026-12-01\",\"total\":47,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":3,\"overhead\":2,\"allocated\":42,\"efficiency\":0.7333333333333333,\"measuredShare\":0.9574468085106383}," +
+                    "{\"bucket\":\"2026-12-02\",\"total\":50,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":6,\"overhead\":2,\"allocated\":42,\"efficiency\":0.6875,\"measuredShare\":0.96}," +
+                    "{\"bucket\":\"2026-12-03\",\"total\":53,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":9,\"overhead\":2,\"allocated\":42,\"efficiency\":0.6470588235294118,\"measuredShare\":0.9622641509433962}," +
+                    "{\"bucket\":\"2026-12-04\",\"total\":56,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":12,\"overhead\":2,\"allocated\":42,\"efficiency\":0.6111111111111112,\"measuredShare\":0.9642857142857143}," +
+                    "{\"bucket\":\"2026-12-05\",\"total\":59,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":15,\"overhead\":2,\"allocated\":42,\"efficiency\":0.5789473684210527,\"measuredShare\":0.9661016949152542}," +
+                    "{\"bucket\":\"2026-12-06\",\"total\":62,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":18,\"overhead\":2,\"allocated\":42,\"efficiency\":0.55,\"measuredShare\":0.967741935483871}," +
+                    "{\"bucket\":\"2026-12-07\",\"total\":65,\"used\":33,\"unused\":7,\"unmeasured\":2,\"idle\":21,\"overhead\":2,\"allocated\":42,\"efficiency\":0.5238095238095238,\"measuredShare\":0.9692307692307692}" +
+                "]," +
+                "\"rows\":[" +
+                    "{\"key\":\"payments\",\"kind\":\"group\",\"label\":\"payments\",\"figures\":{\"total\":168,\"used\":140,\"unused\":28,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":168,\"efficiency\":0.8333333333333334,\"measuredShare\":1}," +
+                    "\"categories\":[{\"category\":\"cpu\",\"figures\":{\"total\":140,\"used\":112,\"unused\":28,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":140,\"efficiency\":0.8,\"measuredShare\":1}},{\"category\":\"memory\",\"figures\":{\"total\":28,\"used\":28,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":28,\"efficiency\":1,\"measuredShare\":1}}]," +
+                    "\"points\":[{\"bucket\":\"2026-12-01\",\"total\":21,\"used\":17,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":21,\"efficiency\":0.8095238095238095,\"measuredShare\":1},{\"bucket\":\"2026-12-02\",\"total\":22,\"used\":18,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":22,\"efficiency\":0.8181818181818182,\"measuredShare\":1},{\"bucket\":\"2026-12-03\",\"total\":23,\"used\":19,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":23,\"efficiency\":0.8260869565217391,\"measuredShare\":1},{\"bucket\":\"2026-12-04\",\"total\":24,\"used\":20,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":24,\"efficiency\":0.8333333333333334,\"measuredShare\":1},{\"bucket\":\"2026-12-05\",\"total\":25,\"used\":21,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":25,\"efficiency\":0.84,\"measuredShare\":1},{\"bucket\":\"2026-12-06\",\"total\":26,\"used\":22,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":26,\"efficiency\":0.8461538461538461,\"measuredShare\":1},{\"bucket\":\"2026-12-07\",\"total\":27,\"used\":23,\"unused\":4,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":27,\"efficiency\":0.8518518518518519,\"measuredShare\":1}]}," +
+                    "{\"key\":\"platform\",\"kind\":\"group\",\"label\":\"platform\",\"figures\":{\"total\":126,\"used\":91,\"unused\":21,\"unmeasured\":14,\"idle\":0,\"overhead\":0,\"allocated\":126,\"efficiency\":0.8125,\"measuredShare\":0.8888888888888888}," +
+                    "\"categories\":[{\"category\":\"memory\",\"figures\":{\"total\":112,\"used\":91,\"unused\":21,\"unmeasured\":0,\"idle\":0,\"overhead\":0,\"allocated\":112,\"efficiency\":0.8125,\"measuredShare\":1}},{\"category\":\"gpu\",\"figures\":{\"total\":14,\"used\":0,\"unused\":0,\"unmeasured\":14,\"idle\":0,\"overhead\":0,\"allocated\":14,\"efficiency\":null,\"measuredShare\":0}}]," +
+                    "\"points\":[{\"bucket\":\"2026-12-01\",\"total\":21,\"used\":16,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":21,\"efficiency\":0.8421052631578947,\"measuredShare\":0.9047619047619048},{\"bucket\":\"2026-12-02\",\"total\":20,\"used\":15,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":20,\"efficiency\":0.8333333333333334,\"measuredShare\":0.9},{\"bucket\":\"2026-12-03\",\"total\":19,\"used\":14,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":19,\"efficiency\":0.8235294117647058,\"measuredShare\":0.8947368421052632},{\"bucket\":\"2026-12-04\",\"total\":18,\"used\":13,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":18,\"efficiency\":0.8125,\"measuredShare\":0.8888888888888888},{\"bucket\":\"2026-12-05\",\"total\":17,\"used\":12,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":17,\"efficiency\":0.8,\"measuredShare\":0.8823529411764706},{\"bucket\":\"2026-12-06\",\"total\":16,\"used\":11,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":16,\"efficiency\":0.7857142857142857,\"measuredShare\":0.875},{\"bucket\":\"2026-12-07\",\"total\":15,\"used\":10,\"unused\":3,\"unmeasured\":2,\"idle\":0,\"overhead\":0,\"allocated\":15,\"efficiency\":0.7692307692307693,\"measuredShare\":0.8666666666666667}]}," +
+                    "{\"key\":\"__idle__\",\"kind\":\"idle\",\"label\":\"Idle capacity\",\"figures\":{\"total\":84,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":84,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}," +
+                    "\"categories\":[{\"category\":\"cpu\",\"figures\":{\"total\":84,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":84,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}}]," +
+                    "\"points\":[{\"bucket\":\"2026-12-01\",\"total\":3,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":3,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-02\",\"total\":6,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":6,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-03\",\"total\":9,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":9,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-04\",\"total\":12,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":12,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-05\",\"total\":15,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":15,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-06\",\"total\":18,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":18,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-07\",\"total\":21,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":21,\"overhead\":0,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}]}," +
+                    "{\"key\":\"__overhead__\",\"kind\":\"overhead\",\"label\":\"Cluster overhead\",\"figures\":{\"total\":14,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":14,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}," +
+                    "\"categories\":[{\"category\":\"control_plane\",\"figures\":{\"total\":14,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":14,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}}]," +
+                    "\"points\":[{\"bucket\":\"2026-12-01\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-02\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-03\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-04\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-05\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-06\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1},{\"bucket\":\"2026-12-07\",\"total\":2,\"used\":0,\"unused\":0,\"unmeasured\":0,\"idle\":0,\"overhead\":2,\"allocated\":0,\"efficiency\":0,\"measuredShare\":1}]}" +
+                "]}" +
+            "],\"includesLegacyRows\":false}",
+        )
+    }
+
+    [test]
+    func folders_optional_pickers_and_effective_filters_survive_round_trip() {
+        folders := foldersFixture()
+        reports := reportsFixture()
+        report := reportFixture()
+
+        listed := runModel("list", Json { reports, folders })
+        assertEq(
+            map(listed.rows("sections"), (r: Json) => r.text("label")),
+            ["PLATFORM", "NOT IN A FOLDER"],
+        )
+        assertEq(runModel("list", Json { reports }).rows("sections").length, 1)
+
+        richFilters := [
+            Json { dimension: "account", op: "in", values: ["east"] },
+            Json { dimension: "region", op: "not_in", values: ["not here"] },
+            Json { dimension: "tag", tagKey: "namespace", op: "in", values: ["workloads"] },
+            Json { dimension: "tag", tagKey: "k8s_pod_label:team", op: "in", values: ["billing"] },
+        ]
+        richReport := report.set("config", report.get("config").set("filters", richFilters))
+        var draft = runModel("draft", Json { report: richReport }).get("draft")
+        assertEq(
+            map(draft.rows("filters"), (f: Json) => f.text("kind")),
+            ["cluster", "region", "namespace", "label"],
+        )
+
+        var filterRows = draft.rows("filters")
+        filterRows.push(Json { kind: "node_pool", op: "in", labelKey: "", values: [] })
+        draft = draft.set("filters", filterRows).set(
+            "config",
+            draft.get("config").set("categories", []).set("groupByLabelKey", "stale"),
+        )
+        saved := runModel("save", Json { draft })
+        assert(saved.get("config").equivalent(
+            report.get("config").set("filters", draft.get("config").get("filters")),
+        ))
+
+        missingLabelDraft := draft.set(
+            "config",
+            draft.get("config").set("groupBy", "label").set("groupByLabelKey", ""),
+        )
+        assert(testPattern("label", "i", runModel("save", Json { draft: missingLabelDraft }).text("error")))
+
+        loaded := runModel("draft", Json { folders, report })
+        var prodLabel = ""
+        for opt in loaded.get("options").rows("folders") {
+            if opt.text("id") == "prod" { prodLabel = opt.text("label") }
+        }
+        assertEq(prodLabel, "Engineering / Platform")
+    }
+
+    [test]
+    func category_overrides_never_mutate_saved_config_and_empty_means_all() {
+        report := reportFixture()
+        original := report.get("config").set("categories", ["cpu"])
+        assert(runModel("query", Json { config: original, selected: [] }).equivalent(
+            Json { config: report.get("config") },
+        ))
+        memQuery := runModel("query", Json { config: original, selected: ["memory"] })
+        assertEq(
+            map(memQuery.get("config").rows("categories"), (c: Json) => c.asText()),
+            ["memory"],
+        )
+        assertEq(map(original.rows("categories"), (c: Json) => c.asText()), ["cpu"])
+    }
+
+    [test]
+    func currency_totals_expansion_usage_scale_and_measurement_gaps() {
+        result := runResultFixture()
+        view := runModel("view", Json { result, selection: "USD" })
+        assert(view.get("chart").present())
+        drawing := readJson(chartLayout(view.get("chart").encode(), 976, 256, "en-GB"))
+        labels := drawing.rows("labels")
+        assertEq(labels[labels.length - 1].text("text"), "US$80")
+        assertEq(
+            map(drawing.rows("rightLabels"), (v: Json) => v.text("text")),
+            ["0%", "25%", "50%", "75%", "100%"],
+        )
+        pt0Vals := drawing.rows("points")[0].rows("values")
+        assertEq(pt0Vals[pt0Vals.length - 1].text("label"), "Efficiency")
+        assertEq(view.get("total").text("total"), "US$392")
+        assertEq(view.rows("rows")[0].rows("children")[0].text("used"), "US$112")
+        assertContains(view.rows("tiles")[1].text("hint"), "96%")
+
+        pound := runModel("view", Json { result, selection: "GBP" })
+        assert(pound.get("chart").present())
+        one := readJson(chartLayout(pound.get("chart").encode(), 976, 256, "en-GB"))
+        oneLabels := one.rows("labels")
+        assertEq(oneLabels[oneLabels.length - 1].text("text"), "£240")
+        assert(!contains(one.text("svg"), "stroke=\"#b4b4bd\""))
+        assertEq(one.rows("points")[1].rows("values").length, 5)
+
+        empty := runModel("view", Json { result: result.set("currencies", []), selection: "USD" })
+        assertEq(empty.text("currency"), "")
+    }
+
+    [test]
+    func csv_covers_all_currencies_and_offers_per_period_alternative() {
+        result := runResultFixture()
+        whole := runModel("export", Json { name: " Workload efficiency! ", result, perPeriod: false })
+        period := runModel("export", Json { name: "…", result, perPeriod: true })
+        assertEq(whole.text("name"), "workload-efficiency-2026-12-01-2026-12-07.csv")
+        assertContains(whole.text("body"), "GBP")
+        assertContains(whole.text("body"), "USD")
+        assertEq(period.text("name"), "efficiency-2026-12-01-2026-12-07-by-period.csv")
+        assertContains(period.text("body"), "2026-12-03")
+    }
+
+    [test]
+    func calendar_validation_and_csv_literal_text_match_contract() {
+        report := reportFixture()
+        check := (day: string) => runModel(
+            "query",
+            Json {
+                config: report.get("config").set("dateRange", Json { kind: "absolute", from: day, to: day }),
+                selected: [],
+            },
+        )
+        assertContains(check("2026-02-29").text("error"), "YYYY-MM-DD")
+        assert(check("2024-02-29").get("config").present())
+
+        result := runResultFixture()
+        currencies := result.rows("currencies")
+        firstCurrency := currencies[0]
+        rows := firstCurrency.rows("rows")
+        mutatedRow := rows[0]
+            .set("label", "\n=1")
+            .set("figures", rows[0].get("figures").set("total", -123.0000001))
+        var updatedRows: Json[] = [mutatedRow]
+        var i = 1
+        for i < rows.length {
+            updatedRows.push(rows[i])
+            i = i + 1
+        }
+        var updatedCurrencies: Json[] = [firstCurrency.set("rows", updatedRows)]
+        var j = 1
+        for j < currencies.length {
+            updatedCurrencies.push(currencies[j])
+            j = j + 1
+        }
+        csv := runModel("export", Json { name: "use", result: result.set("currencies", updatedCurrencies) }).text("body")
+        assertContains(csv, "\"'\n=1\"")
+        assertContains(csv, ",,-123,")
+    }
+}

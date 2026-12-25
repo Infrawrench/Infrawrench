@@ -1,0 +1,182 @@
+import { indexBy } from "std/json"
+import { dict, includes, map } from "std/collections"
+import { join, toUpper, substring, len, startsWith } from "std/str"
+import { compatible, policyCounts } from "@infrawrench/ship-agents/policy/document"
+import { accountKey, accountName } from "./accounts"
+
+export func defaultsInfo(settings: Json, services: Json[]) Json {
+    ids := map(settings.rows("serviceAccountIds"),(item: Json) => item.asText())
+    var tailscale = false
+    for service in services {
+        if service.text("pluginId") == "tailscale" && includes(ids,service.text("accountId")) { tailscale = true }
+    }
+    access := tailscale && settings.text("t3Access") == "tailscale" ? "tailscale" : "t3-connect"
+    policy := settings.get("t3Policy")
+    tool := settings.text("tool") == "" ? "codex" : settings.text("tool")
+    return Json { access, tailscale, policyCounts: policyCounts(policy), conflict: !compatible(policy,tool,access) }
+}
+
+func policyState(session: Json, settings: Json) string {
+    if !settings.present() || session.text("surface") != "t3-code" || session.text("status") != "up" { return "" }
+    current := settings.get("t3Policy")
+    installed := session.get("t3Policy")
+    access := session.text("t3Access") == "tailscale" ? "tailscale" : "t3-connect"
+    if !compatible(current,session.text("tool"),access) { return "" }
+    if (!current.present() && !installed.present()) || current.equivalent(installed) {
+        return session.flag("t3PolicyRestartPending") ? "pending" : ""
+    }
+    return current.present() ? "outdated" : "removed"
+}
+
+export func agentSurface(settings: Json) string {
+    choice := settings.text("surface")
+    return includes(["t3-code","nibblets"],choice) ? choice : "terminal"
+}
+
+func displayStatus(value: string) string {
+    if value == "up" { return "Ready" }
+    if value == "setting-up" { return "Setting up" }
+    return toUpper(substring(value,0,1)) + substring(value,1,len(value))
+}
+
+func installationNames(entries: Json[], services: Json) string[] {
+    var names: string[] = []
+    for entry in entries {
+        if entry.text("address") == "" { continue }
+        label := services.get(entry.text("accountId")).get("serviceName")
+        names.push((label.present() ? label.asText() : entry.text("pluginId")) + ": " + entry.text("address"))
+    }
+    return names
+}
+
+export func sessionList(data: Json) Json {
+    // A failed refresh leaves the last usable session list on screen.
+    if data.get("sessions").kind() != "array" {
+        return Json { error: "Could not read the agent settings or session." }
+    }
+    accounts := dict<string>()
+    for account in data.rows("accounts") { accounts.put(accountKey(account),accountName(account)) }
+    services := indexBy(data.rows("services"),"accountId")
+    var list: Json[] = []
+    var servers = 0
+    for session in data.rows("sessions") {
+        resourceId := session.text("vmResourceId")
+        if resourceId == "" { continue }
+        pluginId := session.text("pluginId")
+        logs := map(session.rows("logs"),(item: Json) => item.asText())
+        last := logs.length == 0 ? "" : logs[logs.length-1]
+        status := session.text("status")
+        claude := session.text("tool") == "claude-code"
+        selected := agentSurface(session)
+        if selected == "t3-code" { servers++ }
+        var item = Json {
+            id: session.text("id"), name: session.get("projectName"), repo: session.get("repo"),
+            branch: session.get("branchName"), status, resourceId, accountId: session.get("accountId"),
+            pluginId, resourceTypeId: session.get("resourceTypeId"), surface: selected, access: session.get("t3Access"),
+            tool: claude ? "Claude Code" : "Codex", toolCommand: claude ? "claude" : "codex",
+            label: displayStatus(status), location: accounts.getOr(accountKey(session),pluginId) + " · VM " + resourceId,
+            linked: session.text("agentLinkId") != "", logs: join(logs,"\n"),
+            retry: status == "setting-up" && startsWith(last,"Setup failed:"),
+            reconcile: selected == "terminal" && !includes(["pending","provisioning","setting-up"],status),
+            organization: session.get("t3Policy").get("organization")
+        }
+        if logs.length > 0 { item = item.set("reason",last) }
+        if session.get("serviceInstalls").present() { item = item.set("installs",installationNames(session.rows("serviceInstalls"),services)) }
+        state := policyState(session,data.get("settings"))
+        if state != "" { item = item.set("policy",state) }
+        list.push(item)
+    }
+    return Json { list, servers }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    func sampleBase() Json {
+        return Json {
+            settings: Json {
+                accountId: "acct-aws",
+                pluginId: "aws",
+                resourceTypeId: "ec2",
+                tool: "codex",
+                fields: Json { location: "London", machine: "t3.medium", diskGb: "40", sshKey: "" },
+                surface: "terminal"
+            },
+            accounts: [
+                Json {
+                    accountId: "acct-aws",
+                    accountName: "Production",
+                    pluginId: "aws",
+                    pluginName: "Amazon Web Services",
+                    resourceTypeId: "ec2"
+                }
+            ],
+            services: [
+                Json {
+                    accountId: "svc-tail",
+                    displayName: "Company",
+                    pluginId: "tailscale",
+                    serviceName: "Tailscale",
+                    description: "Join the tailnet"
+                }
+            ]
+        }
+    }
+
+    [test]
+    func malformed_session_refreshes_do_not_replace_visible_rows_with_empty_list() {
+        base := sampleBase()
+        brokenPayloads := [
+            jsonValue(null),
+            Json {},
+            Json { "error": "Unavailable" }
+        ]
+        for broken in brokenPayloads {
+            result := sessionList(base.set("sessions", broken))
+            assert(result.text("error") != "")
+            assert(!result.get("list").exists())
+        }
+
+        var noSessions: Json[] = []
+        emptyResult := sessionList(base.set("sessions", noSessions))
+        assertEq(emptyResult.rows("list").length, 0)
+        assertEq(emptyResult.num("servers"), 0)
+    }
+
+    [test]
+    func detached_tailscale_service_and_tool_govern_t3_policy_compatibility() {
+        settings := Json {
+            accountId: "acct-aws",
+            pluginId: "aws",
+            resourceTypeId: "ec2",
+            tool: "codex",
+            surface: "t3-code",
+            t3Access: "tailscale",
+            t3Policy: Json {
+                organization: "Farm",
+                schemaVersion: 1,
+                limits: Json { connect: false }
+            }
+        }
+        services := [
+            Json {
+                accountId: "svc-tail",
+                displayName: "Company",
+                pluginId: "tailscale",
+                serviceName: "Tailscale",
+                description: "Join the tailnet"
+            }
+        ]
+
+        attached := defaultsInfo(settings.set("serviceAccountIds", ["svc-tail"]), services)
+        assertEq(attached.text("access"), "tailscale")
+        assertEq(attached.flag("conflict"), false)
+
+        var noIds: string[] = []
+        detached := defaultsInfo(settings.set("serviceAccountIds", noIds), services)
+        assertEq(detached.text("access"), "t3-connect")
+        assertEq(detached.flag("conflict"), true)
+    }
+}

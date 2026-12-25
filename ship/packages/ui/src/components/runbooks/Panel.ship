@@ -1,0 +1,166 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { indexed } from "../services/form"
+import { getRunbooks, submitBook, runButton, editButton } from "./model"
+import { RunbookEditor } from "./Editor"
+import { RunCard } from "./Runs"
+
+func RunbookCard(book: string, expanded: bool, busy: bool, write: bool, toggle: () => void, edit: () => void,
+    act: (op: string) => void, open: (id: string) => void) {
+    steps := indexed(jsonSubArray(book,"preview"))
+    description := jsonField(book,"description")
+    return (
+        <div class="flex flex-col shrink-0 rounded-xl border border-border p-4">
+            <div class="flex flex-wrap items-center gap-3">
+                <button ariaExpanded={expanded} class="text-sm font-medium text-on-surface hover:underline" onClick={toggle}>{jsonField(book,"name")}</button>
+                {jsonField(book,"enabled") != "true" ? (<span class="rounded-md bg-surface-overlay px-2 py-0.5 text-xs text-on-surface-faint">Not offered</span>) : null}
+                <span class="text-xs text-on-surface-tertiary">{"" + steps.length + " steps"}</span>
+                <span class="text-xs text-on-surface-faint">{jsonField(book,"history")}</span>
+                <div class="flex-1" />
+                <div class="flex gap-2 items-center">
+                    {steps.length > 0 ? (<button disabled={busy} class={runButton()} onClick={() => { act("run") }}>Run</button>) : null}
+                    {write ? (<button disabled={busy} class={editButton()} onClick={edit}>Edit</button>) : null}
+                    {write ? (<button disabled={busy} class="text-xs text-danger underline disabled:opacity-50" onClick={() => { act("delete") }}>Delete</button>) : null}
+                </div>
+            </div>
+            {description != "" ? (<span class="mt-1 text-xs text-on-surface-tertiary whitespace-normal">{description}</span>) : null}
+            {expanded ? (
+                <div class="mt-3 flex flex-col gap-1.5 text-xs">
+                    {steps.map((row) => (
+                        <div class="flex flex-col">
+                            <div class="flex items-center gap-1 flex-wrap">
+                                <span class="text-on-surface-faint">{"" + (row.index + 1) + "."}</span>
+                                <span class="text-on-surface">{jsonField(row.data,"title")}</span>
+                                <span class="text-on-surface-faint">{"(" + jsonField(row.data,"label") + ")"}</span>
+                                {jsonField(row.data,"kind") == "workflow" && jsonField(row.data,"workflowId") != "" ? (
+                                    <button class="text-on-surface-tertiary underline" onClick={() => { open(jsonField(row.data,"workflowId")) }}>open</button>
+                                ) : null}
+                            </div>
+                            {jsonField(row.data,"body") != "" ? (<span class="mt-0.5 whitespace-pre-wrap pl-4 text-on-surface-tertiary">{jsonField(row.data,"body")}</span>) : null}
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func tab(selected: bool) string {
+    return "px-3 py-1.5 text-xs " + (selected ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")
+}
+
+export func RunbooksPanel(org: string, token: string, workspace: number, write: bool, open: (id: string) => void) {
+    var scope = ""
+    var view = ""
+    var loaded = false
+    var busy = false
+    var pending = ""
+    var target = ""
+    var draft = ""
+    var expanded = ""
+    var history = false
+    var issue = ""
+    var request = 0
+    context := org + "/" + workspace
+    local := org == "" || token == ""
+    if scope != context {
+        scope = context
+        view = ""
+        draft = ""
+        loaded = false
+        busy = false
+        pending = ""
+        expanded = ""
+        history = false
+        issue = ""
+    }
+    if !local && !loaded && !busy {
+        busy = true
+        loaded = true
+        issue = ""
+        request = request + 1
+        seq := request
+        spawn (() => {
+            data := getRunbooks(org,token)
+            if context != scope || seq != request { return }
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+            busy = false
+        })()
+    }
+    if pending != "" && !busy && !local {
+        op := pending
+        id := target
+        form := draft
+        pending = ""
+        busy = true
+        issue = ""
+        request = request + 1
+        ticket := request
+        spawn (() => {
+            data := submitBook(org,token,op,id,form)
+            if context != scope || ticket != request { return }
+            issue = jsonField(data,"error")
+            busy = false
+            if issue == "" {
+                draft = ""
+                loaded = false
+                if op == "run" { history = true }
+            }
+        })()
+    }
+    books := jsonSubArray(view,"books")
+    runs := jsonSubArray(view,"runs")
+    live := jsonField(view,"live")
+    return (
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto p-6">
+            <h1 class="text-xl font-semibold mb-1 text-on-surface">Runbooks</h1>
+            <span class="text-sm text-on-surface-muted mb-6 whitespace-normal">{local ? "Runbooks are a cloud feature. Sign in to an organization to use them." : "Checklists kept where the work happens. A step can be a note to tick off, a link, or a workflow to run, and every run records who did what."}</span>
+            {view == "" && issue != "" ? (
+                <div role="alert" class="flex gap-2 text-sm text-danger">
+                    <span>{"Couldn't load the runbooks: " + issue}</span>
+                    <button class="underline" disabled={busy} onClick={() => { loaded = false }}>Retry</button>
+                </div>
+            ) : null}
+            {view == "" && busy ? (<span role="status" class="text-sm text-on-surface-faint">Loading runbooks…</span>) : null}
+            {view != "" ? (
+                <div class="flex flex-col shrink-0">
+                    {live != "0" && !history ? (
+                        <button class="mb-4 flex justify-start w-full rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-left text-sm text-on-surface" onClick={() => { history = true }}>{live + " runs in progress. Open them"}</button>
+                    ) : null}
+                    <div class="flex mb-4">
+                        <div role="tablist" ariaLabel="Runbook views" class="flex rounded-lg border border-border overflow-hidden text-xs">
+                            <button role="tab" ariaSelected={!history} class={tab(!history)} onClick={() => { history = false }}>{"Runbooks (" + books.length + ")"}</button>
+                            <button role="tab" ariaSelected={history} class={tab(history)} onClick={() => { history = true }}>{"Runs (" + runs.length + ")"}</button>
+                        </div>
+                    </div>
+                    {issue != "" ? (<span class="mb-4 text-xs text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                    {history ? (
+                        <div class="flex flex-col gap-2">
+                            {runs.length == 0 ? (<span class="text-sm text-on-surface-faint">Nothing has been run yet.</span>) : null}
+                            {runs.map((entry) => (<RunCard org={org} token={token} scope={context} entry={entry} view={view} reload={() => { if scope == context { loaded = false } }} />))}
+                        </div>
+                    ) : (
+                        <div class="flex flex-col">
+                            {write && draft == "" ? (
+                                <div class="mb-4 flex"><button class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent" disabled={busy}
+                                    onClick={() => { draft = jsonField(view,"draft") }}>New runbook</button></div>
+                            ) : null}
+                            {draft != "" && write ? (
+                                <RunbookEditor draft={draft} view={view} busy={busy} change={(data: string) => { draft = data }}
+                                    save={() => { pending = "save"; target = jsonField(draft,"id") }} cancel={() => { draft = ""; issue = "" }} />
+                            ) : null}
+                            {books.length == 0 ? (<span class="text-sm text-on-surface-faint whitespace-normal">No runbooks yet. The first one is usually the thing you explained to somebody last week.</span>) : null}
+                            <div class="flex flex-col gap-2">
+                                {books.map((book) => (
+                                    <RunbookCard book={book} expanded={expanded == jsonField(book,"id")} busy={busy} write={write} open={open}
+                                        toggle={() => { expanded = expanded == jsonField(book,"id") ? "" : jsonField(book,"id") }}
+                                        edit={() => { draft = book }} act={(op: string) => { pending = op; target = jsonField(book,"id") }} />
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            ) : null}
+        </div>
+    )
+}

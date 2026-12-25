@@ -1,0 +1,1749 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { trim, split, join, len, substring, indexOf, startsWith, replace, toLower, toUpper } from "std/str"
+import { floor, round, min, max, pow, E, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText, dateText } from "std/intl"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    buildMultipartBody,
+    externalIdOf,
+    joinSubtitle,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    apiBase,
+    jsonElevenLabsRequest,
+    listMaxPages,
+    rawElevenLabsRequest,
+    readPagedList,
+    vendorName
+} from "./api"
+import { fetchElevenLabsCostData } from "./cost_data"
+import { usageQueryBody, usageQueryPath, usageSeriesFor } from "./usage_metrics"
+import {
+    agentLanguages,
+    conversationSeries,
+    conversationStats,
+    mapAgent,
+    mapKnowledgeBaseDocument,
+    mapPhoneNumber,
+    parseTags,
+    renderAgentDetail,
+    renderKnowledgeBaseDocumentDetail,
+    renderPhoneNumberDetail
+} from "./agents"
+
+func mp3OutputFormat() string { return "mp3_44100_128" }
+func defaultTtsModel() string { return "eleven_multilingual_v2" }
+func defaultScribeModel() string { return "scribe_v2" }
+func fallbackMaxCharacters() number { return 10000 }
+func maxAudioBytes() number { return 25 * 1024 * 1024 }
+func dayMs() number { return 86400000 }
+func maxHydratedAgents() number { return 100 }
+
+func scribeModels() Json[] {
+    return [
+        Json { id: "scribe_v2", label: "Scribe v2", description: "Speech-to-text · current" },
+        Json { id: "scribe_v2_medical", label: "Scribe v2 Medical", description: "Speech-to-text · tuned for clinical audio" },
+        Json { id: "scribe_v1", label: "Scribe v1", description: "Speech-to-text · deprecated" }
+    ]
+}
+
+func unixToIso(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) || n == 0 { return "" }
+    return isoFromMillis(n * 1000)
+}
+
+func formatNumber(value: number) string {
+    return numberText(value, "en-US", "", -1, -1)
+}
+
+func titleCase(value: string) string {
+    tokens := findMatches("[^\\s_-]+", "", value).list()
+    var out: string[] = []
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length == 0 { continue }
+        w := parts[0].asText()
+        if w == "" { continue }
+        out.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+    }
+    return join(out, " ")
+}
+
+func formatLabels(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in labels.keys() {
+        v := labels.text(k)
+        if v != "" {
+            parts.push(titleCase(k) + ": " + v)
+        }
+    }
+    return join(parts, " · ")
+}
+
+func repeatChar(ch: string, count: number) string {
+    var out = ""
+    var i = 0
+    for i < count {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func meterBar(fraction: number) string {
+    clamped := max(0, min(1, fraction))
+    filled := round(clamped * 20)
+    return repeatChar("█", filled) + repeatChar("░", 20 - filled)
+}
+
+func lowerHeaderLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    want := toLower(target)
+    for k in headers.keys() {
+        if toLower(k) == want { return headers.text(k) }
+    }
+    return ""
+}
+
+func extensionForMime(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" || base == "video/webm" { return "webm" }
+    if base == "audio/mp4" || base == "audio/x-m4a" { return "m4a" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" { return "wav" }
+    if base == "audio/ogg" || base == "audio/opus" { return "ogg" }
+    if base == "audio/flac" || base == "audio/x-flac" { return "flac" }
+    if base == "audio/aac" || base == "audio/x-aac" { return "aac" }
+    return "bin"
+}
+
+func averageWordConfidence(words: Json[]) Json {
+    var total = 0
+    var count = 0
+    for w in words {
+        lpVal := w.get("logprob")
+        if lpVal.kind() != "number" || !finite(lpVal.asNum()) { continue }
+        total = total + min(1, pow(E, lpVal.asNum()))
+        count = count + 1
+    }
+    if count == 0 { return jsonValue(null) }
+    avg := parseNumber(fixed(total / count, 4))
+    return finite(avg) ? jsonValue(avg) : jsonValue(total / count)
+}
+
+export func parseDictionaryRules(fields: Json) Json {
+    ruleType := fields.text("ruleType") == "phoneme" ? "phoneme" : "alias"
+    caseSensitive := fields.text("caseSensitive") != "false"
+    alphabet := fields.text("alphabet") != "" ? fields.text("alphabet") : "ipa"
+    rawRules := replace(fields.text("rules"), "\r\n", "\n")
+    lines := split(rawRules, "\n")
+
+    var rules: Json[] = []
+    var idx = 0
+    for idx < lines.length {
+        line := trim(lines[idx])
+        if line != "" {
+            sep := indexOf(line, "=")
+            text := sep > 0 ? trim(substring(line, 0, sep)) : ""
+            replacement := sep > 0 ? trim(substring(line, sep + 1, len(line))) : ""
+            if text == "" || replacement == "" {
+                return Json {
+                    ok: false,
+                    rules: [],
+                    error: "ElevenLabs plugin: rule on line " + (idx + 1) + " must look like \"text = replacement\""
+                }
+            }
+            if ruleType == "phoneme" {
+                rules.push(Json {
+                    "type": "phoneme",
+                    string_to_replace: text,
+                    phoneme: replacement,
+                    alphabet,
+                    case_sensitive: caseSensitive
+                })
+            } else {
+                rules.push(Json {
+                    "type": "alias",
+                    string_to_replace: text,
+                    alias: replacement,
+                    case_sensitive: caseSensitive
+                })
+            }
+        }
+        idx = idx + 1
+    }
+    if rules.length == 0 {
+        return Json { ok: false, rules: [], error: "ElevenLabs plugin: add at least one rule" }
+    }
+    return Json { ok: true, rules, error: "" }
+}
+
+func mapVoice(voice: Json, accountId: string) Json {
+    labels := voice.get("labels")
+    voiceId := voice.text("voice_id")
+    name := voice.text("name") != "" ? voice.text("name") : voiceId
+    createdIso := unixToIso(voice.get("created_at_unix"))
+    createdAt := createdIso != "" ? createdIso : isoFromMillis(now())
+    fmtLabels := formatLabels(labels)
+
+    var hqModels: string[] = []
+    for m in voice.rows("high_quality_base_model_ids") { hqModels.push(m.asText()) }
+
+    var fields = Json { name, voiceId }
+    if voice.text("category") != "" { fields = fields.set("category", jsonValue(voice.text("category"))) }
+    if voice.text("description") != "" { fields = fields.set("description", jsonValue(voice.text("description"))) }
+    if fmtLabels != "" { fields = fields.set("labels", jsonValue(fmtLabels)) }
+    if labels.kind() == "object" {
+        if labels.text("accent") != "" { fields = fields.set("accent", jsonValue(labels.text("accent"))) }
+        if labels.text("gender") != "" { fields = fields.set("gender", jsonValue(labels.text("gender"))) }
+        if labels.text("age") != "" { fields = fields.set("age", jsonValue(labels.text("age"))) }
+        if labels.text("use_case") != "" { fields = fields.set("useCase", jsonValue(labels.text("use_case"))) }
+    }
+    if voice.text("preview_url") != "" { fields = fields.set("previewUrl", jsonValue(voice.text("preview_url"))) }
+    if hqModels.length > 0 { fields = fields.set("highQualityModels", jsonValue(join(hqModels, ", "))) }
+
+    return Json {
+        id: accountId + ":voice:" + voiceId,
+        pluginId: "elevenlabs",
+        resourceTypeId: "voice",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            voiceId,
+            voiceName: name,
+            previewUrl: voice.text("preview_url")
+        },
+        secretStates: [],
+        externalId: voiceId,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapModel(model: Json, accountId: string) Json {
+    modelId := model.text("model_id")
+    name := model.text("name") != "" ? model.text("name") : modelId
+    timestamp := isoFromMillis(now())
+    langs := model.rows("languages")
+    var langCodes: string[] = []
+    for l in langs {
+        code := l.text("language_id")
+        if code != "" { langCodes.push(code) }
+    }
+
+    var fields = Json {
+        name,
+        modelId,
+        canDoTextToSpeech: model.flag("can_do_text_to_speech"),
+        canDoVoiceConversion: model.flag("can_do_voice_conversion"),
+        canUseStyle: model.flag("can_use_style"),
+        canUseSpeakerBoost: model.flag("can_use_speaker_boost"),
+        requiresAlphaAccess: model.flag("requires_alpha_access"),
+        languageCount: langs.length
+    }
+    if model.text("description") != "" { fields = fields.set("description", jsonValue(model.text("description"))) }
+    maxCharsVal := model.get("maximum_text_length_per_request")
+    if maxCharsVal.kind() == "number" { fields = fields.set("maxCharacters", maxCharsVal) }
+    if langCodes.length > 0 { fields = fields.set("languages", jsonValue(join(langCodes, ", "))) }
+
+    return Json {
+        id: accountId + ":model:" + modelId,
+        pluginId: "elevenlabs",
+        resourceTypeId: "model",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            modelId,
+            maxCharacters: maxCharsVal.present() ? maxCharsVal.asText() : ""
+        },
+        secretStates: [],
+        externalId: modelId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapDictionary(dictionary: Json, accountId: string) Json {
+    dictId := dictionary.text("id")
+    name := dictionary.text("name") != "" ? dictionary.text("name") : dictId
+    createdIso := unixToIso(dictionary.get("creation_time_unix"))
+    createdAt := createdIso != "" ? createdIso : isoFromMillis(now())
+
+    var fields = Json { name, dictionaryId: dictId }
+    if dictionary.text("latest_version_id") != "" { fields = fields.set("latestVersionId", jsonValue(dictionary.text("latest_version_id"))) }
+    if dictionary.text("description") != "" { fields = fields.set("description", jsonValue(dictionary.text("description"))) }
+    if dictionary.text("permission_on_resource") != "" { fields = fields.set("permission", jsonValue(dictionary.text("permission_on_resource"))) }
+    if dictionary.text("created_by") != "" { fields = fields.set("createdBy", jsonValue(dictionary.text("created_by"))) }
+    if createdAt != "" { fields = fields.set("createdAt", jsonValue(createdAt)) }
+    if dictionary.get("latest_version_rules_num").kind() == "number" {
+        fields = fields.set("ruleCount", dictionary.get("latest_version_rules_num"))
+    }
+
+    return Json {
+        id: accountId + ":pronunciation-dictionary:" + dictId,
+        pluginId: "elevenlabs",
+        resourceTypeId: "pronunciation-dictionary",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            dictionaryId: dictId,
+            latestVersionId: dictionary.text("latest_version_id")
+        },
+        secretStates: [],
+        externalId: dictId,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapHistoryItem(item: Json, accountId: string) Json {
+    hid := item.text("history_item_id")
+    text := item.text("text")
+    preview := len(text) > 60 ? substring(text, 0, 57) + "…" : (text != "" ? text : hid)
+    createdIso := unixToIso(item.get("date_unix"))
+    createdAt := createdIso != "" ? createdIso : isoFromMillis(now())
+    fromCount := item.get("character_count_change_from").kind() == "number" ? item.num("character_count_change_from") : 0
+    toCount := item.get("character_count_change_to").kind() == "number" ? item.num("character_count_change_to") : 0
+
+    var fields = Json {
+        text,
+        historyItemId: hid,
+        characterCount: max(0, toCount - fromCount)
+    }
+    if item.text("voice_name") != "" { fields = fields.set("voiceName", jsonValue(item.text("voice_name"))) }
+    if item.text("voice_id") != "" { fields = fields.set("voiceId", jsonValue(item.text("voice_id"))) }
+    if item.text("model_id") != "" { fields = fields.set("modelId", jsonValue(item.text("model_id"))) }
+    if item.text("content_type") != "" { fields = fields.set("contentType", jsonValue(item.text("content_type"))) }
+    if item.text("state") != "" { fields = fields.set("state", jsonValue(item.text("state"))) }
+    if item.text("source") != "" { fields = fields.set("source", jsonValue(item.text("source"))) }
+    if createdAt != "" { fields = fields.set("date", jsonValue(createdAt)) }
+
+    return Json {
+        id: accountId + ":history-item:" + hid,
+        pluginId: "elevenlabs",
+        resourceTypeId: "history-item",
+        accountId,
+        displayName: preview,
+        fields,
+        resolvedOutputs: Json {
+            historyItemId: hid,
+            voiceId: item.text("voice_id"),
+            audioUrl: "/v1/history/" + hid + "/audio"
+        },
+        secretStates: [],
+        externalId: hid,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func quotaSection(quota: Json) Json {
+    used := quota.num("used")
+    limit := quota.num("limit")
+    fraction := limit > 0 ? used / limit : 0
+    percent := round(fraction * 100)
+    remaining := max(0, limit - used)
+
+    var items: Json[] = [
+        Json { key: "Used", value: formatNumber(used) + " / " + formatNumber(limit) + " characters" },
+        Json { key: "Remaining", value: formatNumber(remaining) }
+    ]
+    resetUnix := quota.num("resetUnix")
+    if resetUnix > 0 {
+        items.push(Json { key: "Resets", value: isoFromMillis(resetUnix * 1000) })
+    }
+    if quota.text("tier") != "" {
+        items.push(Json { key: "Tier", value: titleCase(quota.text("tier")) })
+    }
+    return Json {
+        kind: "section",
+        title: "Character Quota",
+        children: [
+            Json { kind: "text", content: meterBar(fraction) + "  " + percent + "%", variant: "mono" },
+            Json { kind: "key-value-list", items }
+        ]
+    }
+}
+
+func buildSpeechPanel(voiceId: string, voices: Json[], models: Json[], quota: Json) Json {
+    var voiceOptions: Json[] = []
+    for v in voices {
+        var opt = Json { id: v.text("id"), label: v.text("label") }
+        if v.text("description") != "" { opt = opt.set("description", jsonValue(v.text("description"))) }
+        voiceOptions.push(opt)
+    }
+
+    var ttsOptions: Json[] = []
+    var defaultModel = ""
+    var maxChars = fallbackMaxCharacters()
+    for m in models {
+        mid := m.text("id")
+        mMax := m.get("maxCharacters").kind() == "number" ? m.num("maxCharacters") : fallbackMaxCharacters()
+        desc := m.text("description") != "" ?
+            m.text("description") + " · up to " + formatNumber(mMax) + " chars" :
+            "Up to " + formatNumber(mMax) + " characters"
+        ttsOptions.push(Json { id: mid, label: m.text("label"), description: desc })
+        if mid == defaultTtsModel() {
+            defaultModel = mid
+            maxChars = mMax
+        }
+    }
+    if defaultModel == "" {
+        if models.length > 0 {
+            defaultModel = models[0].text("id")
+            if models[0].get("maxCharacters").kind() == "number" {
+                maxChars = models[0].num("maxCharacters")
+            }
+        } else {
+            defaultModel = defaultScribeModel()
+        }
+    }
+
+    var allModels: Json[] = []
+    for m in ttsOptions { allModels.push(m) }
+    for sm in scribeModels() { allModels.push(sm) }
+
+    var subtitleParts: string[] = ["Text-to-speech and Scribe transcription"]
+    if quota.kind() == "object" && quota.num("limit") > 0 {
+        subtitleParts.push(formatNumber(quota.num("used")) + " / " + formatNumber(quota.num("limit")) + " characters used this period")
+    }
+
+    var panel = Json {
+        modes: ["tts", "stt"],
+        subtitle: join(subtitleParts, " · "),
+        helpText: "Synthesis bills against your character quota. Transcription runs on ElevenLabs Scribe and bills per minute of audio.",
+        voiceLabel: "Voice",
+        defaultText: "The quick brown fox jumps over the lazy dog.",
+        maxCharacters: maxChars,
+        synthesizeLabel: "Synthesize",
+        models: allModels,
+        defaultModel,
+        modelLabel: "Model",
+        languages: [
+            Json { id: "auto", label: "Auto-detect" },
+            Json { id: "en", label: "English" },
+            Json { id: "es", label: "Spanish" },
+            Json { id: "fr", label: "French" },
+            Json { id: "de", label: "German" },
+            Json { id: "it", label: "Italian" },
+            Json { id: "pt", label: "Portuguese" },
+            Json { id: "pl", label: "Polish" },
+            Json { id: "nl", label: "Dutch" },
+            Json { id: "hi", label: "Hindi" },
+            Json { id: "ja", label: "Japanese" },
+            Json { id: "ko", label: "Korean" },
+            Json { id: "zh", label: "Chinese" },
+            Json { id: "ar", label: "Arabic" }
+        ],
+        defaultLanguage: "auto",
+        languageLabel: "Transcription language",
+        acceptedAudioTypes: [
+            "audio/webm",
+            "audio/mp4",
+            "audio/mpeg",
+            "audio/wav",
+            "audio/ogg",
+            "audio/flac",
+            "audio/aac",
+            "audio/x-m4a",
+            ".mp3",
+            ".wav",
+            ".m4a",
+            ".webm",
+            ".flac",
+            ".ogg"
+        ],
+        maxAudioBytes: maxAudioBytes(),
+        transcribeLabel: "Transcribe"
+    }
+    if voiceOptions.length > 0 { panel = panel.set("voices", jsonValue(voiceOptions)) }
+    if voiceId != "" { panel = panel.set("defaultVoice", jsonValue(voiceId)) }
+    return panel
+}
+
+func renderVoiceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    previewUrl := fields.text("previewUrl") != "" ? fields.text("previewUrl") : outputs.text("previewUrl")
+    voiceId := fields.text("voiceId") != "" ? fields.text("voiceId") : resource.text("externalId")
+
+    var voiceItems: Json[] = [
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : resource.text("displayName") },
+        Json { key: "Voice ID", value: voiceId, copyable: true }
+    ]
+    if fields.text("category") != "" {
+        voiceItems.push(Json { key: "Category", value: titleCase(fields.text("category")) })
+    }
+    if fields.text("description") != "" {
+        voiceItems.push(Json { key: "Description", value: fields.text("description") })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Voice",
+            children: [Json { kind: "key-value-list", items: voiceItems }]
+        }
+    ]
+
+    var labelItems: Json[] = []
+    if fields.text("accent") != "" { labelItems.push(Json { key: "Accent", value: titleCase(fields.text("accent")) }) }
+    if fields.text("gender") != "" { labelItems.push(Json { key: "Gender", value: titleCase(fields.text("gender")) }) }
+    if fields.text("age") != "" { labelItems.push(Json { key: "Age", value: titleCase(fields.text("age")) }) }
+    if fields.text("useCase") != "" { labelItems.push(Json { key: "Use Case", value: titleCase(fields.text("useCase")) }) }
+
+    if labelItems.length > 0 || fields.text("labels") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Labels",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labelItems.length > 0 ? labelItems : [Json { key: "Labels", value: fields.text("labels") }]
+                }
+            ]
+        })
+    }
+
+    var deliveryChildren: Json[] = []
+    if previewUrl != "" {
+        deliveryChildren.push(Json { kind: "link", label: "Play preview (MP3)", url: previewUrl })
+    }
+    if fields.text("highQualityModels") != "" {
+        deliveryChildren.push(Json {
+            kind: "key-value-list",
+            items: [Json { key: "High-Quality Models", value: fields.text("highQualityModels") }]
+        })
+    }
+    if deliveryChildren.length > 0 {
+        sections.push(Json { kind: "section", title: "Preview", children: deliveryChildren })
+    }
+
+    rawQuota := outputs.text("__subscription__")
+    parsedQuota := rawQuota != "" ? readJson(rawQuota) : jsonValue(null)
+    hasQuota := parsedQuota.kind() == "object" && parsedQuota.get("limit").exists()
+    if hasQuota {
+        sections.push(quotaSection(parsedQuota))
+    }
+
+    rawVoices := outputs.text("__voices__")
+    parsedVoices := rawVoices != "" ? readJson(rawVoices) : jsonValue([])
+    voices := parsedVoices.kind() == "array" ? parsedVoices.list() : []
+
+    rawModels := outputs.text("__models__")
+    parsedModels := rawModels != "" ? readJson(rawModels) : jsonValue([])
+    models := parsedModels.kind() == "array" ? parsedModels.list() : []
+
+    cat := fields.text("category") != "" ? fields.text("category") : "voice"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "ElevenLabs Voice · " + titleCase(cat),
+        status: Json { kind: "status-dot", status: "healthy", label: "Available" },
+        sections,
+        speechPanel: buildSpeechPanel(voiceId, voices, models, hasQuota ? parsedQuota : jsonValue(null)),
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() }
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    maxChars := fields.num("maxCharacters")
+    var modelItems: Json[] = [
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : resource.text("displayName") },
+        Json { key: "Model ID", value: fields.text("modelId"), copyable: true }
+    ]
+    if fields.text("description") != "" {
+        modelItems.push(Json { key: "Description", value: fields.text("description") })
+    }
+    modelItems.push(Json {
+        key: "Max Characters Per Request",
+        value: maxChars > 0 ? formatNumber(maxChars) : "Unknown"
+    })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [Json { kind: "key-value-list", items: modelItems }]
+        },
+        Json {
+            kind: "section",
+            title: "Capabilities",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Text-to-Speech", value: fields.flag("canDoTextToSpeech") ? "Yes" : "No" },
+                        Json { key: "Voice Conversion", value: fields.flag("canDoVoiceConversion") ? "Yes" : "No" },
+                        Json { key: "Style Control", value: fields.flag("canUseStyle") ? "Yes" : "No" },
+                        Json { key: "Speaker Boost", value: fields.flag("canUseSpeakerBoost") ? "Yes" : "No" },
+                        Json { key: "Requires Alpha Access", value: fields.flag("requiresAlphaAccess") ? "Yes" : "No" }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    if fields.text("languages") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Languages",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Count", value: fields.text("languageCount") },
+                        Json { key: "Codes", value: fields.text("languages") }
+                    ]
+                }
+            ]
+        })
+    }
+
+    tts := fields.flag("canDoTextToSpeech")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Speech model", fields.text("modelId")]),
+        status: Json {
+            kind: "status-dot",
+            status: tts ? "healthy" : "info",
+            label: tts ? "Text-to-speech" : "Conversion only"
+        },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() }
+    }
+}
+
+func renderDictionaryDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    rules := fields.num("ruleCount")
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : resource.text("displayName") },
+        Json { key: "Dictionary ID", value: fields.text("dictionaryId"), copyable: true }
+    ]
+    if fields.text("latestVersionId") != "" {
+        items.push(Json { key: "Latest Version ID", value: fields.text("latestVersionId"), copyable: true })
+    }
+    if fields.text("description") != "" {
+        items.push(Json { key: "Description", value: fields.text("description") })
+    }
+    if fields.text("createdBy") != "" {
+        items.push(Json { key: "Created By", value: fields.text("createdBy") })
+    }
+    if fields.text("createdAt") != "" {
+        items.push(Json { key: "Created", value: fields.text("createdAt") })
+    }
+    items.push(Json { key: "Rules", value: "" + rules })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Pronunciation Dictionary",
+        status: Json {
+            kind: "status-dot",
+            status: rules > 0 ? "healthy" : "info",
+            label: "" + rules + " rule" + (rules == 1 ? "" : "s")
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Dictionary",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderHistoryItemDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    characters := fields.num("characterCount")
+    var items: Json[] = [
+        Json { key: "History Item ID", value: fields.text("historyItemId"), copyable: true }
+    ]
+    if fields.text("voiceName") != "" { items.push(Json { key: "Voice", value: fields.text("voiceName") }) }
+    if fields.text("voiceId") != "" { items.push(Json { key: "Voice ID", value: fields.text("voiceId"), copyable: true }) }
+    if fields.text("modelId") != "" { items.push(Json { key: "Model", value: fields.text("modelId") }) }
+    items.push(Json { key: "Characters Billed", value: formatNumber(characters) })
+    if fields.text("contentType") != "" { items.push(Json { key: "Content Type", value: fields.text("contentType") }) }
+    if fields.text("state") != "" { items.push(Json { key: "State", value: fields.text("state") }) }
+    if fields.text("source") != "" { items.push(Json { key: "Source", value: fields.text("source") }) }
+    if fields.text("date") != "" { items.push(Json { key: "Generated", value: fields.text("date") }) }
+
+    vName := fields.text("voiceName") != "" ? fields.text("voiceName") : "unknown voice"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Generation · " + vName,
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: formatNumber(characters) + " characters"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Generation",
+                children: [Json { kind: "key-value-list", items }]
+            },
+            Json {
+                kind: "section",
+                title: "Text",
+                children: [Json { kind: "text", content: fields.text("text"), variant: "mono" }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            items.push(Json { key: k, value: fields.text(k) })
+        }
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+export func createElevenLabsClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    apiGet := (path: string, query: Json) => jsonElevenLabsRequest(apiKey, caCert, http, "GET", path, query, jsonValue(null), false, false)
+    apiPost := (path: string, body: Json) => jsonElevenLabsRequest(apiKey, caCert, http, "POST", path, Json {}, body, true, false)
+    apiPatch := (path: string, body: Json) => jsonElevenLabsRequest(apiKey, caCert, http, "PATCH", path, Json {}, body, true, false)
+    apiDelete := (path: string) => jsonElevenLabsRequest(apiKey, caCert, http, "DELETE", path, Json {}, jsonValue(null), false, false)
+
+    fetchVoices := (partial: bool) => readPagedList(
+        apiKey, caCert, http,
+        "/v2/voices", "voices", Json { page_size: 100 },
+        "next_page_token", "next_page_token", listMaxPages(), partial, false
+    )
+
+    fetchModels := () => {
+        res := apiGet("/v1/models", Json {})
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        checked := requireListPage(res.get("body"), vendorName(), "/v1/models", "")
+        if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+        return Json { ok: true, items: checked.rows("items"), error: "" }
+    }
+
+    fetchDictionaries := () => readPagedList(
+        apiKey, caCert, http,
+        "/v1/pronunciation-dictionaries", "pronunciation_dictionaries",
+        Json { page_size: 100, include_archived: false },
+        "cursor", "next_cursor", listMaxPages(), false, false
+    )
+
+    fetchHistory := () => readPagedList(
+        apiKey, caCert, http,
+        "/v1/history", "history", Json { page_size: 1000 },
+        "start_after_history_item_id", "last_history_item_id", 5, true, false
+    )
+
+    fetchAgents := () => readPagedList(
+        apiKey, caCert, http,
+        "/v1/convai/agents", "agents", Json { page_size: 100 },
+        "cursor", "next_cursor", listMaxPages(), false, false
+    )
+
+    fetchAgent := (agentId: string) => apiGet("/v1/convai/agents/" + pathEncode(agentId), Json {})
+
+    fetchConversations := (agentId: string, afterUnix: Json, maxPages: number, pageSize: number) => {
+        var q = Json { agent_id: agentId, page_size: pageSize }
+        if afterUnix.kind() == "number" { q = q.set("call_start_after_unix", afterUnix) }
+        return readPagedList(
+            apiKey, caCert, http,
+            "/v1/convai/conversations", "conversations", q,
+            "cursor", "next_cursor", maxPages, true, true
+        )
+    }
+
+    fetchKnowledgeBase := () => readPagedList(
+        apiKey, caCert, http,
+        "/v1/convai/knowledge-base", "documents", Json { page_size: 100 },
+        "cursor", "next_cursor", listMaxPages(), false, false
+    )
+
+    fetchAgentLlms := () => {
+        res := apiGet("/v1/convai/llm/list", Json {})
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for entry in res.get("body").rows("llms") {
+            llm := entry.text("llm")
+            if llm == "" { continue }
+            depInfo := entry.get("deprecation_info")
+            if depInfo.kind() == "object" && depInfo.flag("is_deprecated") { continue }
+            var opt = Json { id: llm, label: llm }
+            maxCtx := entry.num("max_context_limit")
+            if maxCtx > 0 {
+                opt = opt.set("description", jsonValue(formatNumber(maxCtx) + " token context"))
+            }
+            opts.push(opt)
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    fetchSubscription := () => apiGet("/v1/user/subscription", Json {})
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "voice" {
+            res := fetchVoices(false)
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for v in res.rows("items") { out.push(mapVoice(v, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "model" {
+            res := fetchModels()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapModel(m, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "pronunciation-dictionary" {
+            res := fetchDictionaries()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDictionary(d, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "history-item" {
+            res := fetchHistory()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for h in res.rows("items") { out.push(mapHistoryItem(h, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "agent" {
+            res := fetchAgents()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            summaries := res.rows("items")
+            var out: Json[] = []
+            var idx = 0
+            for idx < summaries.length {
+                s := summaries[idx]
+                var detail = jsonValue(null)
+                if idx < maxHydratedAgents() {
+                    dRes := fetchAgent(s.text("agent_id"))
+                    if dRes.flag("ok") { detail = dRes.get("body") }
+                }
+                out.push(mapAgent(s, detail, accountId))
+                idx = idx + 1
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "phone-number" {
+            res := apiGet("/v1/convai/phone-numbers", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/convai/phone-numbers", "")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for p in checked.rows("items") { out.push(mapPhoneNumber(p, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "knowledge-base-document" {
+            res := fetchKnowledgeBase()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for doc in res.rows("items") { out.push(mapKnowledgeBaseDocument(doc, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "ElevenLabs plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "voice" {
+            vRes := fetchVoices(false)
+            if !vRes.flag("ok") { return Json { ok: false, resource: null, error: vRes.text("error") } }
+            voices := vRes.rows("items")
+            var foundVoice = jsonValue(null)
+            for v in voices {
+                if v.text("voice_id") == extId {
+                    foundVoice = v
+                    break
+                }
+            }
+            if !foundVoice.present() {
+                return Json { ok: false, resource: null, error: "ElevenLabs plugin: voice " + extId + " not found" }
+            }
+            mRes := fetchModels()
+            models := mRes.flag("ok") ? mRes.rows("items") : []
+            sRes := fetchSubscription()
+            sub := sRes.flag("ok") ? sRes.get("body") : jsonValue(null)
+
+            var inst = mapVoice(foundVoice, accountId)
+            var stashedVoices: Json[] = []
+            for v in voices {
+                vid := v.text("voice_id")
+                vlabel := v.text("name") != "" ? v.text("name") : vid
+                fmtLbl := formatLabels(v.get("labels"))
+                stashedVoices.push(Json {
+                    id: vid,
+                    label: vlabel,
+                    description: fmtLbl != "" ? fmtLbl : v.text("category")
+                })
+            }
+            var stashedModels: Json[] = []
+            for m in models {
+                canTts := m.get("can_do_text_to_speech")
+                if canTts.kind() == "boolean" && !canTts.asBool() { continue }
+                mid := m.text("model_id")
+                mMax := m.get("maximum_text_length_per_request").kind() == "number" ? m.num("maximum_text_length_per_request") : fallbackMaxCharacters()
+                stashedModels.push(Json {
+                    id: mid,
+                    label: m.text("name") != "" ? m.text("name") : mid,
+                    description: m.text("description"),
+                    maxCharacters: mMax
+                })
+            }
+
+            var outputs = inst.get("resolvedOutputs")
+            outputs = outputs.set("__voices__", jsonValue(jsonValue(stashedVoices).encode()))
+            outputs = outputs.set("__models__", jsonValue(jsonValue(stashedModels).encode()))
+            if sub.kind() == "object" && sub.get("character_limit").kind() == "number" {
+                quotaObj := Json {
+                    used: sub.get("character_count").kind() == "number" ? sub.num("character_count") : 0,
+                    limit: sub.num("character_limit"),
+                    resetUnix: sub.get("next_character_count_reset_unix").kind() == "number" ? sub.num("next_character_count_reset_unix") : 0,
+                    tier: sub.text("tier")
+                }
+                outputs = outputs.set("__subscription__", jsonValue(quotaObj.encode()))
+            }
+            inst = inst.set("resolvedOutputs", outputs)
+            return Json { ok: true, resource: inst, error: "" }
+        }
+
+        if typeId == "agent" {
+            aRes := fetchAgent(extId)
+            if !aRes.flag("ok") { return Json { ok: false, resource: null, error: aRes.text("error") } }
+            cRes := fetchConversations(extId, jsonValue(null), 1, 20)
+            convs := cRes.flag("ok") ? cRes.rows("items") : []
+            var inst = mapAgent(jsonValue(null), aRes.get("body"), accountId)
+            outputs := inst.get("resolvedOutputs").set("__conversations__", jsonValue(jsonValue(convs).encode()))
+            inst = inst.set("resolvedOutputs", outputs)
+            return Json { ok: true, resource: inst, error: "" }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, resource: null, error: allRes.text("error") } }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, resource: r, error: "" } }
+        }
+        return Json { ok: false, resource: null, error: "ElevenLabs plugin: resource " + typeId + "/" + extId + " not found" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "voice" {
+            return ClientReply.Err("ElevenLabs plugin: synthesizeSpeech not supported for type \"" + typeId + "\"", 0)
+        }
+        voiceId := payload.text("voiceId") != "" ? payload.text("voiceId") : externalIdOf(resourceId)
+        if voiceId == "" { return ClientReply.Err("ElevenLabs plugin: no voice selected", 0) }
+        requested := payload.text("modelId")
+        modelId := requested != "" && !startsWith(requested, "scribe") ? requested : defaultTtsModel()
+        text := payload.text("text")
+
+        started := now()
+        path := "/v1/text-to-speech/" + encodeUrlComponent(voiceId)
+        url := apiBase() + path + "?output_format=" + mp3OutputFormat()
+        reqBody := Json { text, model_id: modelId }.encode()
+        reqHeaders := Json {
+            "xi-api-key": apiKey,
+            "Content-Type": "application/json",
+            Accept: "audio/mpeg"
+        }
+
+        var statusCode = 0
+        var audioBase64 = ""
+        var byteLength = 0
+        var charCostHeader = ""
+        var requestId = ""
+        var errText = ""
+
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: reqBody, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err("ElevenLabs network error for " + path, 0) }
+            statusCode = resVal.num("status")
+            hdrs := resVal.get("headers")
+            charCostHeader = lowerHeaderLookup(hdrs, "character-cost")
+            requestId = lowerHeaderLookup(hdrs, "request-id")
+            if statusCode < 200 || statusCode >= 300 {
+                if resVal.text("body") != "" {
+                    errText = resVal.text("body")
+                } else if resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errText = decodedErr.present() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                    decodedAudio := fromBase64(audioBase64)
+                    byteLength = decodedAudio.present() ? decodedAudio.size() : 0
+                } else {
+                    b := utf8(resVal.text("body"))
+                    audioBase64 = b.base64()
+                    byteLength = b.size()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(reqBody).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("ElevenLabs network error for " + path, 0) }
+            statusCode = res.num("status")
+            hdrs := res.get("headers")
+            charCostHeader = lowerHeaderLookup(hdrs, "character-cost")
+            requestId = lowerHeaderLookup(hdrs, "request-id")
+            audioBase64 = res.text("bodyBase64")
+            decoded := fromBase64(audioBase64)
+            byteLength = decoded.present() ? decoded.size() : 0
+            if statusCode < 200 || statusCode >= 300 {
+                errText = decoded.present() ? decoded.text() : ""
+            }
+        }
+
+        if statusCode < 200 || statusCode >= 300 {
+            return ClientReply.Err("ElevenLabs API error " + statusCode + " for " + path + ": " + errText, statusCode)
+        }
+        elapsedMs := now() - started
+        parsedCost := charCostHeader != "" ? parseNumber(charCostHeader) : -1
+        characters := charCostHeader != "" && finite(parsedCost) && parsedCost >= 0 ? parsedCost : len(text)
+        summary := join([
+            formatNumber(characters) + " characters",
+            modelId,
+            fixed(elapsedMs / 1000, 1) + "s",
+            fixed(byteLength / 1024, 0) + " KB mp3"
+        ], " · ")
+
+        var out = Json {
+            audioBase64,
+            mimeType: "audio/mpeg",
+            fileName: "elevenlabs-" + voiceId + "-" + now() + ".mp3",
+            summary,
+            characters
+        }
+        if requestId != "" { out = out.set("requestId", jsonValue(requestId)) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "voice" {
+            return ClientReply.Err("ElevenLabs plugin: transcribeAudio not supported for type \"" + typeId + "\"", 0)
+        }
+        requested := payload.text("modelId")
+        modelId := startsWith(requested, "scribe") ? requested : defaultScribeModel()
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "audio/webm"
+        fileName := payload.text("fileName") != "" ? payload.text("fileName") : "clip." + extensionForMime(mimeType)
+        language := payload.text("language")
+
+        var parts: Json[] = [
+            Json { kind: "field", name: "model_id", value: modelId },
+            Json {
+                kind: "file",
+                name: "file",
+                fileName,
+                contentType: mimeType,
+                dataBase64: payload.text("audioBase64")
+            },
+            Json { kind: "field", name: "timestamps_granularity", value: "word" },
+            Json { kind: "field", name: "diarize", value: "true" }
+        ]
+        if language != "" && language != "auto" {
+            parts.push(Json { kind: "field", name: "language_code", value: language })
+        }
+        mp := buildMultipartBody(parts)
+        bodyBytes := fromBase64(mp.text("bodyBase64"))
+        reqHeaders := Json {
+            "xi-api-key": apiKey,
+            Accept: "application/json",
+            "Content-Type": mp.text("contentType")
+        }
+        url := apiBase() + "/v1/speech-to-text"
+        started := now()
+
+        var statusCode = 0
+        var rawText = ""
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(reqObj, bodyBytes)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(mp.text("bodyBase64")))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() { return ClientReply.Err("ElevenLabs network error for /v1/speech-to-text", 0) }
+            statusCode = resVal.num("status")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawText = decodedBody.present() ? decodedBody.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: mp.text("bodyBase64"),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("ElevenLabs network error for /v1/speech-to-text", 0) }
+            statusCode = res.num("status")
+            decoded := fromBase64(res.text("bodyBase64"))
+            rawText = decoded.present() ? decoded.text() : ""
+        }
+
+        if statusCode < 200 || statusCode >= 300 {
+            return ClientReply.Err("ElevenLabs API error " + statusCode + " for /v1/speech-to-text: " + rawText, statusCode)
+        }
+        elapsedMs := now() - started
+        data := readJson(rawText)
+
+        var spoken: Json[] = []
+        var words: Json[] = []
+        for w in data.rows("words") {
+            wType := w.text("type") != "" ? w.text("type") : "word"
+            wText := w.text("text")
+            if wType != "word" || wText == "" { continue }
+            spoken.push(w)
+            var wordObj = Json { text: wText }
+            if w.get("start").kind() == "number" { wordObj = wordObj.set("start", w.get("start")) }
+            if w.get("end").kind() == "number" { wordObj = wordObj.set("end", w.get("end")) }
+            if w.text("speaker_id") != "" { wordObj = wordObj.set("speaker", jsonValue(w.text("speaker_id"))) }
+            words.push(wordObj)
+        }
+
+        confVal := averageWordConfidence(spoken)
+        var summaryParts: string[] = [modelId]
+        if data.get("audio_duration_secs").kind() == "number" {
+            summaryParts.push(fixed(data.num("audio_duration_secs"), 1) + "s audio")
+        }
+        if data.text("language_code") != "" {
+            if data.get("language_probability").kind() == "number" {
+                summaryParts.push(data.text("language_code") + " (" + round(data.num("language_probability") * 100) + "%)")
+            } else {
+                summaryParts.push(data.text("language_code"))
+            }
+        }
+        summaryParts.push(fixed(elapsedMs / 1000, 1) + "s round-trip")
+
+        var out = Json {
+            text: data.text("text"),
+            summary: join(summaryParts, " · ")
+        }
+        if data.text("language_code") != "" { out = out.set("language", jsonValue(data.text("language_code"))) }
+        if data.get("audio_duration_secs").kind() == "number" { out = out.set("durationSeconds", data.get("audio_duration_secs")) }
+        if confVal.kind() == "number" { out = out.set("confidence", confVal) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        if data.text("transcription_id") != "" { out = out.set("requestId", jsonValue(data.text("transcription_id"))) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            outputs := res.get("resource").get("resolvedOutputs")
+            if outputs.kind() == "object" && outputs.get(outputKey).exists() {
+                return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+            }
+            return ClientReply.Err("ElevenLabs plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            if extId == "" {
+                return ClientReply.Err("ElevenLabs plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+            }
+            enc := pathEncode(extId)
+            if typeId == "voice" {
+                res := apiDelete("/v1/voices/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "history-item" {
+                res := apiDelete("/v1/history/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "agent" {
+                res := apiDelete("/v1/convai/agents/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "phone-number" {
+                res := apiDelete("/v1/convai/phone-numbers/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "knowledge-base-document" {
+                res := apiDelete("/v1/convai/knowledge-base/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "pronunciation-dictionary" {
+                res := apiPatch("/v1/pronunciation-dictionaries/" + enc, Json { archived: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("ElevenLabs plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            subRes := fetchSubscription()
+            sub := subRes.flag("ok") && subRes.get("body").kind() == "object" ? subRes.get("body") : jsonValue(null)
+            rRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+            resource := rRes.flag("ok") ? rRes.get("resource") : jsonValue(null)
+
+            var stats: Json[] = []
+            if sub.kind() == "object" && sub.get("character_limit").kind() == "number" {
+                used := sub.get("character_count").kind() == "number" ? sub.num("character_count") : 0
+                limit := sub.num("character_limit")
+                fraction := limit > 0 ? used / limit : 0
+                variant := fraction >= 0.95 ? "status-error" : (fraction >= 0.8 ? "status-degraded" : "status-healthy")
+                stats.push(Json {
+                    label: "Characters Used",
+                    value: formatNumber(used) + " / " + formatNumber(limit),
+                    variant
+                })
+                stats.push(Json { label: "Quota Used", value: "" + round(fraction * 100) + "%" })
+                resetUnix := sub.num("next_character_count_reset_unix")
+                if resetUnix > 0 {
+                    stats.push(Json {
+                        label: "Resets",
+                        value: dateText(resetUnix * 1000, "short", "en-US", "UTC")
+                    })
+                }
+                if sub.text("tier") != "" {
+                    stats.push(Json { label: "Tier", value: titleCase(sub.text("tier")) })
+                }
+            }
+
+            fields := resource.kind() == "object" ? resource.get("fields") : Json {}
+            if resourceTypeId == "voice" {
+                if fields.text("category") != "" {
+                    stats.push(Json { label: "Category", value: fields.text("category") })
+                }
+                if sub.kind() == "object" && sub.get("voice_limit").kind() == "number" {
+                    vUsed := sub.get("voice_slots_used").kind() == "number" ? sub.num("voice_slots_used") : 0
+                    stats.push(Json {
+                        label: "Voice Slots",
+                        value: formatNumber(vUsed) + " / " + formatNumber(sub.num("voice_limit"))
+                    })
+                }
+            } else if resourceTypeId == "model" {
+                if fields.get("maxCharacters").kind() == "number" {
+                    stats.push(Json { label: "Max Characters", value: formatNumber(fields.num("maxCharacters")) })
+                }
+                if fields.get("languageCount").present() {
+                    stats.push(Json { label: "Languages", value: fields.text("languageCount") })
+                }
+            } else if resourceTypeId == "pronunciation-dictionary" {
+                if fields.get("ruleCount").present() {
+                    stats.push(Json { label: "Rules", value: fields.text("ruleCount") })
+                }
+            } else if resourceTypeId == "agent" {
+                agentId := externalIdOf(resourceId)
+                weekAgo := floor((now() - 7 * dayMs()) / 1000)
+                recentRes := fetchConversations(agentId, jsonValue(weekAgo), 5, 100)
+                liveRes := apiGet("/v1/convai/analytics/live-count", Json { agent_id: agentId })
+                if liveRes.flag("ok") && liveRes.get("body").get("count").kind() == "number" {
+                    stats.push(Json { label: "Live Conversations", value: formatNumber(liveRes.get("body").num("count")) })
+                }
+                if recentRes.flag("ok") {
+                    for st in conversationStats(recentRes) { stats.push(st) }
+                }
+            } else if resourceTypeId == "phone-number" {
+                agentLabel := fields.text("agentName") != "" ? fields.text("agentName") : (fields.text("agentId") != "" ? fields.text("agentId") : "Unassigned")
+                stats.push(Json { label: "Agent", value: agentLabel })
+                if fields.text("provider") != "" {
+                    stats.push(Json { label: "Provider", value: fields.text("provider") })
+                }
+            } else if resourceTypeId == "knowledge-base-document" {
+                depStr := fields.get("dependentAgents").present() ? fields.text("dependentAgents") : "0"
+                stats.push(Json { label: "Dependent Agents", value: depStr })
+                if fields.text("type") != "" {
+                    stats.push(Json { label: "Type", value: fields.text("type") })
+                }
+            } else if resourceTypeId == "history-item" {
+                if fields.get("characterCount").kind() == "number" {
+                    stats.push(Json { label: "Characters Billed", value: formatNumber(fields.num("characterCount")) })
+                }
+                if fields.text("voiceName") != "" {
+                    stats.push(Json { label: "Voice", value: fields.text("voiceName") })
+                }
+            }
+
+            return ClientReply.Ok(jsonValue(stats))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+            if resourceTypeId == "voice" || resourceTypeId == "model" {
+                group := resourceTypeId == "voice" ? "voice_id" : "model"
+                endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+                startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 30 * dayMs()
+                res := apiPost(usageQueryPath(), usageQueryBody(group, startMs, endMs))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue(usageSeriesFor(res.get("body"), group, externalIdOf(resourceId))))
+            }
+
+            if resourceTypeId != "agent" { return ClientReply.Ok(jsonValue([])) }
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 7 * dayMs()
+            convRes := fetchConversations(externalIdOf(resourceId), jsonValue(floor(startMs / 1000)), 20, 100)
+            if !convRes.flag("ok") { return ClientReply.Err(convRes.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(conversationSeries(convRes, startMs, endMs)))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchElevenLabsCostData(Json { apiKey, caCert }, http, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "pronunciation-dictionary" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "ruleType",
+                            label: "Rule Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "alias",
+                            options: [
+                                Json { id: "alias", label: "Alias", description: "Replace the text with another spelling before synthesis" },
+                                Json { id: "phoneme", label: "Phoneme", description: "Give an exact pronunciation in IPA or CMU Arpabet" }
+                            ]
+                        },
+                        Json {
+                            key: "alphabet",
+                            label: "Phonetic Alphabet",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "ipa",
+                            options: [
+                                Json { id: "ipa", label: "IPA" },
+                                Json { id: "cmu-arpabet", label: "CMU Arpabet" }
+                            ],
+                            showWhen: Json { fieldKey: "ruleType", fieldValue: "phoneme" }
+                        },
+                        Json {
+                            key: "rules",
+                            label: "Rules",
+                            kind: "text",
+                            multiline: true,
+                            required: true,
+                            description: "One rule per line, written as text = replacement. The replacement is an alias or a phoneme string, depending on the rule type.",
+                            placeholder: "ElevenLabs = Eleven Labs\nSQL = sequel"
+                        },
+                        Json {
+                            key: "caseSensitive",
+                            label: "Case Sensitive",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "true",
+                            options: [
+                                Json { id: "true", label: "Yes" },
+                                Json { id: "false", label: "No" }
+                            ]
+                        },
+                        Json {
+                            key: "workspaceAccess",
+                            label: "Workspace Access",
+                            kind: "select",
+                            required: false,
+                            description: "What everyone else in the workspace can do with this dictionary",
+                            options: [
+                                Json { id: "viewer", label: "Viewer" },
+                                Json { id: "commenter", label: "Commenter" },
+                                Json { id: "editor", label: "Editor" },
+                                Json { id: "admin", label: "Admin" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "agent" {
+                vRes := fetchVoices(true)
+                voices := vRes.flag("ok") ? vRes.rows("items") : []
+                mRes := fetchModels()
+                models := mRes.flag("ok") ? mRes.rows("items") : []
+                lRes := fetchAgentLlms()
+                llms := lRes.flag("ok") ? lRes.rows("options") : []
+
+                var voiceOpts: Json[] = []
+                for v in voices {
+                    vid := v.text("voice_id")
+                    vlabel := v.text("name") != "" ? v.text("name") : vid
+                    fmtLbl := formatLabels(v.get("labels"))
+                    desc := fmtLbl != "" ? fmtLbl : v.text("category")
+                    var opt = Json { id: vid, label: vlabel }
+                    if desc != "" { opt = opt.set("description", jsonValue(desc)) }
+                    voiceOpts.push(opt)
+                }
+
+                var modelOpts: Json[] = []
+                for m in models {
+                    canTts := m.get("can_do_text_to_speech")
+                    if canTts.kind() == "boolean" && !canTts.asBool() { continue }
+                    mid := m.text("model_id")
+                    var opt = Json { id: mid, label: m.text("name") != "" ? m.text("name") : mid }
+                    if m.text("description") != "" { opt = opt.set("description", jsonValue(m.text("description"))) }
+                    modelOpts.push(opt)
+                }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "voiceId",
+                            label: "Voice",
+                            kind: "select",
+                            required: false,
+                            description: "Leave unset for the ElevenAgents default voice",
+                            options: voiceOpts
+                        },
+                        Json {
+                            key: "ttsModelId",
+                            label: "Voice Model",
+                            kind: "select",
+                            required: false,
+                            description: "Leave unset for the agent default",
+                            options: modelOpts
+                        },
+                        Json {
+                            key: "llm",
+                            label: "LLM",
+                            kind: "select",
+                            required: false,
+                            description: "Leave unset for the agent default",
+                            options: llms
+                        },
+                        Json {
+                            key: "language",
+                            label: "Language",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "en",
+                            options: agentLanguages()
+                        },
+                        Json {
+                            key: "firstMessage",
+                            label: "First Message",
+                            kind: "text",
+                            required: false,
+                            placeholder: "Hi, how can I help you today?"
+                        },
+                        Json {
+                            key: "systemPrompt",
+                            label: "System Prompt",
+                            kind: "text",
+                            multiline: true,
+                            required: false,
+                            placeholder: "You are a friendly support agent for…"
+                        },
+                        Json { key: "tags", label: "Tags", kind: "string-list", required: false }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("ElevenLabs plugin: cannot create resources of type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "pronunciation-dictionary" {
+                parsed := parseDictionaryRules(fields)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                var body = Json {
+                    name: fields.text("name"),
+                    rules: parsed.get("rules")
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                if fields.text("workspaceAccess") != "" { body = body.set("workspace_access", jsonValue(fields.text("workspaceAccess"))) }
+
+                cRes := apiPost("/v1/pronunciation-dictionaries/add-from-rules", body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                newId := cRes.get("body").text("id")
+                gRes := getResourceInternal("pronunciation-dictionary", accountId + ":pronunciation-dictionary:" + newId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "agent" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("ElevenLabs plugin: an agent needs a name", 0) }
+                var promptObj = Json {}
+                if fields.text("systemPrompt") != "" { promptObj = promptObj.set("prompt", jsonValue(fields.text("systemPrompt"))) }
+                if fields.text("llm") != "" { promptObj = promptObj.set("llm", jsonValue(fields.text("llm"))) }
+
+                lang := fields.text("language") != "" ? fields.text("language") : "en"
+                var agentObj = Json { language: lang }
+                if fields.text("firstMessage") != "" { agentObj = agentObj.set("first_message", jsonValue(fields.text("firstMessage"))) }
+                if promptObj.keys().length > 0 { agentObj = agentObj.set("prompt", promptObj) }
+
+                var ttsObj = Json {}
+                if fields.text("voiceId") != "" { ttsObj = ttsObj.set("voice_id", jsonValue(fields.text("voiceId"))) }
+                if fields.text("ttsModelId") != "" { ttsObj = ttsObj.set("model_id", jsonValue(fields.text("ttsModelId"))) }
+
+                var convCfg = Json { agent: agentObj }
+                if ttsObj.keys().length > 0 { convCfg = convCfg.set("tts", ttsObj) }
+
+                var body = Json { name, conversation_config: convCfg }
+                tags := parseTags(fields.text("tags"))
+                if tags.length > 0 { body = body.set("tags", jsonValue(tags)) }
+
+                cRes := apiPost("/v1/convai/agents/create", body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                newId := cRes.get("body").text("agent_id")
+                dRes := fetchAgent(newId)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Ok(mapAgent(jsonValue(null), dRes.get("body"), accountId))
+            }
+
+            return ClientReply.Err("ElevenLabs plugin: cannot create resources of type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+            enc := pathEncode(extId)
+            keys := fields.keys()
+
+            if typeId == "voice" {
+                curRes := getResourceInternal("voice", resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("resource").get("fields")
+                rawName := includes(keys, "name") ? fields.text("name") : curFields.text("name")
+                name := trim(rawName)
+                if name == "" { return ClientReply.Err("ElevenLabs plugin: a voice needs a name", 0) }
+                desc := includes(keys, "description") ? fields.text("description") : curFields.text("description")
+                var parts: Json[] = [Json { kind: "field", name: "name", value: name }]
+                if desc != "" { parts.push(Json { kind: "field", name: "description", value: desc }) }
+                mp := buildMultipartBody(parts)
+                mpText := fromBase64(mp.text("bodyBase64")).text()
+                eRes := rawElevenLabsRequest(
+                    apiKey, caCert, http, "POST", "/v1/voices/" + enc + "/edit",
+                    Json {}, mpText, true, false,
+                    Json { "Content-Type": mp.text("contentType") }
+                )
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                if eRes.num("status") < 200 || eRes.num("status") >= 300 {
+                    return ClientReply.Err("ElevenLabs API error " + eRes.num("status") + " for /v1/voices/" + enc + "/edit: " + eRes.text("rawBody"), eRes.num("status"))
+                }
+                refreshed := getResourceInternal("voice", resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "agent" {
+                if includes(keys, "name") && trim(fields.text("name")) == "" {
+                    return ClientReply.Err("ElevenLabs plugin: an agent needs a name", 0)
+                }
+                var agentObj = Json {}
+                if includes(keys, "language") { agentObj = agentObj.set("language", jsonValue(fields.text("language"))) }
+                if includes(keys, "firstMessage") { agentObj = agentObj.set("first_message", jsonValue(fields.text("firstMessage"))) }
+                if includes(keys, "systemPrompt") { agentObj = agentObj.set("prompt", Json { prompt: fields.text("systemPrompt") }) }
+
+                var body = Json {}
+                if includes(keys, "name") { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+                if includes(keys, "tags") { body = body.set("tags", jsonValue(parseTags(fields.text("tags")))) }
+                if agentObj.keys().length > 0 { body = body.set("conversation_config", Json { agent: agentObj }) }
+                if body.keys().length > 0 {
+                    pRes := apiPatch("/v1/convai/agents/" + enc, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                refreshed := getResourceInternal("agent", resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "phone-number" {
+                if includes(keys, "label") {
+                    lbl := fields.text("label")
+                    body := Json { label: lbl != "" ? jsonValue(lbl) : jsonValue(null) }
+                    pRes := apiPatch("/v1/convai/phone-numbers/" + enc, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                refreshed := getResourceInternal("phone-number", resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "pronunciation-dictionary" {
+                if includes(keys, "name") {
+                    n := trim(fields.text("name"))
+                    if n == "" { return ClientReply.Err("ElevenLabs plugin: a pronunciation dictionary needs a name", 0) }
+                    pRes := apiPatch("/v1/pronunciation-dictionaries/" + enc, Json { name: n })
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                refreshed := getResourceInternal("pronunciation-dictionary", resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            return ClientReply.Err("ElevenLabs plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            if rtId == "voice" { return ClientReply.Ok(renderVoiceDetail(resource)) }
+            if rtId == "model" { return ClientReply.Ok(renderModelDetail(resource)) }
+            if rtId == "pronunciation-dictionary" { return ClientReply.Ok(renderDictionaryDetail(resource)) }
+            if rtId == "history-item" { return ClientReply.Ok(renderHistoryItemDetail(resource)) }
+            if rtId == "agent" { return ClientReply.Ok(renderAgentDetail(resource)) }
+            if rtId == "phone-number" { return ClientReply.Ok(renderPhoneNumberDetail(resource)) }
+            if rtId == "knowledge-base-document" { return ClientReply.Ok(renderKnowledgeBaseDocumentDetail(resource)) }
+            return ClientReply.Ok(renderGenericDetail(resource))
+        },
+        renderSidebarItem: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            fields := resource.get("fields")
+            rid := resource.text("id")
+            label := resource.text("displayName")
+
+            if rtId == "voice" {
+                var st = Json { kind: "status-dot", status: "healthy" }
+                if fields.text("category") != "" { st = st.set("label", jsonValue(titleCase(fields.text("category")))) }
+                return Json { id: rid, label, status: st }
+            }
+            if rtId == "model" {
+                tts := fields.flag("canDoTextToSpeech")
+                return Json {
+                    id: rid,
+                    label,
+                    status: Json {
+                        kind: "status-dot",
+                        status: tts ? "healthy" : "info",
+                        label: tts ? "Text-to-speech" : "Conversion only"
+                    }
+                }
+            }
+            if rtId == "pronunciation-dictionary" {
+                rules := fields.num("ruleCount")
+                return Json {
+                    id: rid,
+                    label,
+                    status: Json {
+                        kind: "status-dot",
+                        status: rules > 0 ? "healthy" : "info",
+                        label: "" + rules + " rule" + (rules == 1 ? "" : "s")
+                    }
+                }
+            }
+            if rtId == "history-item" {
+                state := fields.text("state")
+                var st = Json {
+                    kind: "status-dot",
+                    status: state == "created" || state == "" ? "healthy" : "info"
+                }
+                if state != "" { st = st.set("label", jsonValue(titleCase(state))) }
+                return Json { id: rid, label, status: st }
+            }
+            if rtId == "agent" {
+                archived := fields.flag("archived")
+                lang := fields.text("language") != "" ? fields.text("language") : "Active"
+                return Json {
+                    id: rid,
+                    label,
+                    status: Json {
+                        kind: "status-dot",
+                        status: archived ? "info" : "healthy",
+                        label: archived ? "Archived" : lang
+                    }
+                }
+            }
+            if rtId == "phone-number" {
+                assigned := fields.text("agentId") != ""
+                return Json {
+                    id: rid,
+                    label,
+                    status: Json {
+                        kind: "status-dot",
+                        status: assigned ? "healthy" : "info",
+                        label: assigned ? (fields.text("agentName") != "" ? fields.text("agentName") : "Assigned") : "Unassigned"
+                    }
+                }
+            }
+            if rtId == "knowledge-base-document" {
+                var st = Json {
+                    kind: "status-dot",
+                    status: fields.num("dependentAgents") > 0 ? "healthy" : "info"
+                }
+                if fields.text("type") != "" { st = st.set("label", jsonValue(fields.text("type"))) }
+                return Json { id: rid, label, status: st }
+            }
+            return Json {
+                id: rid,
+                label,
+                status: Json { kind: "status-dot", status: "info" }
+            }
+        },
+        capabilities
+    }
+}

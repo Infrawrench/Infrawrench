@@ -1,0 +1,164 @@
+import { isoMillis } from "std/time"
+import { jsonValue, indexBy } from "std/json"
+import { abs } from "std/math"
+import { includes, concat, unique, sorted, compareText } from "std/collections"
+import { join, trim, len } from "std/str"
+import { utcDate, validDay } from "../dates"
+import { bucketLabel } from "../dashboard/periods"
+import { money, seriesColor } from "../charts/values"
+import { nullable, strings, textOr } from "../records"
+
+const scenarioLimit = 10
+
+export func horizonRequest(input: Json) Json {
+    day := input.text("day")
+    level := input.num("confidenceLevel")
+    horizon := input.num("horizon")
+    if !includes([80,90,95],level) || !includes([30,90,180,365],horizon) {
+        return Json { error: "Choose a forecast horizon and interval." }
+    }
+    if day == "" || horizon == 90 { return Json {} }
+    if !validDay(day) { return Json { error: "Invalid time value" } }
+    return Json { request: Json { all: true, confidenceLevel: level, to: utcDate(isoMillis(day) + horizon*86400000) } }
+}
+
+func delta(value: number, currency: string, locale: string) string {
+    return (value >= 0 ? "+" : "−") + money(abs(value),currency,locale)
+}
+
+func key(row: Json) string {
+    return textOr(row.text("forecastId"),"__baseline__")
+}
+
+func hasBand(total: Json) bool {
+    return total.get("low").present() && total.get("high").present()
+}
+
+func comparisonRow(row: Json, i: number, stored: Json, active: number, currency: string, locale: string) Json {
+    total := row.get("total")
+    baseline := !row.get("forecastId").present()
+    var scenarios: string[] = []
+    for model in row.rows("scenarios") {
+        scenarios.push(model.text("modelName") + " (" + delta(model.num("totalDelta"),currency,locale) + ")")
+    }
+    metric := row.get("driver")
+    var driver = ""
+    if metric.present() {
+        driver = "Driven by " + metric.text("metricName")
+        if metric.get("unitCost").present() {
+            driver = driver + ": " + money(metric.num("unitCost"),currency,locale) + " per " + metric.text("metricUnit")
+        }
+    }
+    // The baseline keeps the blue forecast colour across every rotation.
+    return Json {
+        key: key(row), stored, color: seriesColor(i == 0 ? 0 : 1+(i-1)%5),
+        name: baseline ? "Automatic (trend)" : row.text("name"), expected: money(total.num("expected"),currency,locale),
+        "range": hasBand(total) ? money(total.num("low"),currency,locale) + " to " + money(total.num("high"),currency,locale) : "–",
+        delta: baseline ? "–" : delta(row.num("deltaFromBaseline"),currency,locale),
+        selected: i == active, "default": row.get("isDefault"), warnings: row.get("warnings"), scenarios: join(scenarios," → "), driver
+    }
+}
+
+func comparisonPlot(dates: string[], rows: Json[], values: Json[], active: number, level: number, currency: string, locale: string) Json {
+    var lines: Json[] = []
+    for i, row := range rows {
+        var points: Json[] = []
+        for day in dates {
+            amount := values[i].get(day).get("expected")
+            points.push(Json { x: day, y: amount.present() ? amount : jsonValue(null) })
+        }
+        lines.push(Json { key: row.get("key"), label: row.get("name"), color: row.get("color"), points })
+    }
+    var band: Json[] = []
+    var labels: string[] = []
+    for day in dates {
+        point := values[active].get(day)
+        band.push(hasBand(point) ? jsonValue([point.get("low"),point.get("high")]) : jsonValue(null))
+        labels.push(bucketLabel(day,"daily",locale))
+    }
+    cost := Json {
+        measure: "cost", currency, labels, dimension: false, drills: [], rowDrills: [], markers: [],
+        forecastSelection: active, bandLabel: "" + level + "% range", band
+    }
+    return Json { type: "line", series: lines, cost }
+}
+
+export func forecastComparison(input: Json, locale: string) Json {
+    result := input.get("result")
+    currency := textOr(result.text("currency"),"USD")
+    level := result.num("confidenceLevel")
+    forecast := result.get("forecast")
+    current := textOr(input.text("selected"),key(forecast))
+    stored := indexBy(input.rows("forecasts"),"id")
+    var series = [result.get("baseline")]
+    if result.get("forecasts").present() {
+        series = concat(series,result.rows("forecasts"))
+    } else if forecast.text("forecastId") != "" {
+        series.push(forecast)
+    }
+    var active = 0
+    var days: string[] = []
+    var values: Json[] = []
+    for i, item := range series {
+        if key(item) == current { active = i }
+        points := indexBy(item.rows("points"),"day")
+        values.push(points)
+        days = concat(days,points.keys())
+    }
+    var rows: Json[] = []
+    for i, item := range series {
+        rows.push(comparisonRow(item,i,stored.get(item.text("forecastId")),active,currency,locale))
+    }
+    last := result.text("lastObservedDay")
+    summary := last != "" ? "From " + result.text("from") + " to " + result.text("to") + ", projected from spend through " + last +
+        ". The shaded band is the " + level + "% prediction interval of the selected forecast." :
+        "No spend has been collected for this report's scope yet."
+    model := Json { summary, rows, level, empty: input.rows("forecasts").length == 0 }
+    if days.length == 0 { return model }
+    dates := sorted(unique(days),(a: string,b: string) => compareText(a,b))
+    return model.set("plot",comparisonPlot(dates,rows,values,active,level,currency,locale))
+}
+
+export func forecastOptions(input: Json) Json {
+    ids := strings(input.rows("ids"))
+    models := input.rows("models")
+    lookup := indexBy(models,"id")
+    var available: Json[] = []
+    var selected: Json[] = []
+    var metrics: Json[] = []
+    for model in models {
+        if !includes(ids,model.text("id")) { available.push(model) }
+    }
+    for i, id := range ids {
+        name := textOr(lookup.get(id).text("name"),id)
+        selected.push(Json { id, name, index: i, first: i == 0, last: i == ids.length - 1 })
+    }
+    for metric in input.rows("metrics") {
+        name := "Driven by " + metric.text("name") + " (unit cost × planned " + metric.text("unit") + ")"
+        metrics.push(Json { id: metric.get("id"), name })
+    }
+    return Json { available, limit: ids.length >= scenarioLimit, selected, metrics }
+}
+
+export func forecastSave(input: Json) Json {
+    data := input.get("input")
+    title := trim(data.text("name"))
+    description := trim(data.text("description"))
+    driverMetricId := nullable(data.text("driverMetricId"))
+    ids := data.rows("scenarioModelIds")
+    if title == "" { return Json { error: "A forecast needs a name." } }
+    if len(title) > 120 { return Json { error: "Name must be 120 characters or fewer." } }
+    if len(description) > 500 { return Json { error: "Description must be 500 characters or fewer." } }
+    if ids.length > scenarioLimit { return Json { error: "A forecast can stack at most 10 scenario models." } }
+    for id in ids {
+        if id.kind() != "string" || trim(id.asText()) == "" { return Json { error: "Every scenario model reference needs an id." } }
+    }
+    if unique(strings(ids)).length != ids.length { return Json { error: "A scenario model can only appear once in a forecast." } }
+    if ids.length == 0 && !driverMetricId.present() {
+        return Json { error: "Add a scenario model or a driver metric. Without either the forecast is the automatic one, which every report already has." }
+    }
+    return Json { body: Json {
+        name: data.get("name"), description: nullable(description), driverMetricId,
+        scenarioModelIds: data.get("scenarioModelIds"), isDefault: input.flag("toggle") != data.flag("isDefault")
+    } }
+}

@@ -1,0 +1,142 @@
+import { contains, join, replace, substring, toLower, toUpper, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { matchPath, queryParam, routeParam } from "std/router"
+import { WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { resourcePath } from "../resources/model"
+import { setText } from "../services/form"
+import { jsonField } from "std/json"
+
+// A host's applications have a tab of their own, and so does each window.
+
+const RESOURCE = "/resource/:accountId/:resourceId"
+
+export func appsPath(row: string) string { return resourcePath(setText(row, "id", jsonField(row, "resourceId"))) + "&view=apps" }
+
+export func isApps(path: string) bool { return matchPath(RESOURCE, path) && queryParam(path, "view") == "apps" }
+
+export func isAppWindow(path: string) bool { return matchPath(RESOURCE, path) && queryParam(path, "view") == "window" }
+
+// A window only means something together with the session it belongs to.
+export func windowPath(apps: string, session: string, row: Json) string {
+    base := replace(apps, "&view=apps", "")
+    appId := row.text("appId")
+    return base + "&view=window&window=" + row.num("windowId") + "&session=" + encodeUrlComponent(session) + (appId == "" ? "" : "&app=" + encodeUrlComponent(appId))
+}
+
+// The host a tab is about. Its windows share one session.
+export func hostKey(path: string) string { return routeParam(RESOURCE, path, "accountId") + "::" + routeParam(RESOURCE, path, "resourceId") }
+
+export func tabsOf(tabs: WorkspaceTab[], key: string) WorkspaceTab[] {
+    var found: WorkspaceTab[] = []
+    for tab in tabs { if (isApps(tab.path) || isAppWindow(tab.path)) && hostKey(tab.path) == key { found.push(tab) } }
+    return found
+}
+
+export func matchingApps(apps: Json[], query: string) Json[] {
+    needle := toLower(trim(query))
+    if needle == "" { return apps }
+    var found: Json[] = []
+    for app in apps {
+        var words = toLower(app.text("name") + "\n" + app.text("comment") + "\n" + app.text("id"))
+        for category in app.rows("categories") { words = words + "\n" + toLower(category.asText()) }
+        if contains(words, needle) { found.push(app) }
+    }
+    return found
+}
+
+export func aboutApp(app: Json) string {
+    if app.get("comment").present() { return app.text("comment") }
+    if !app.get("categories").present() { return app.text("id") }
+    return join(textsOf(app.rows("categories")), " · ")
+}
+
+export func textsOf(rows: Json[]) string[] {
+    var texts: string[] = []
+    for row in rows { texts.push(row.asText()) }
+    return texts
+}
+
+export func initialOf(name: string) string { return toUpper(substring(name, 0, 1)) }
+
+export struct Shown {
+    left: number
+    top: number
+    width: number
+    height: number
+}
+
+// Where a picture ends up in a box that keeps its shape: centred, with bars on
+// two sides. Clicks have to be measured from there.
+export func shownIn(width: number, height: number, boxWidth: number, boxHeight: number) Shown {
+    if width <= 0 || height <= 0 || boxWidth <= 0 || boxHeight <= 0 { return Shown { left: 0, top: 0, width: boxWidth > 1 ? boxWidth : 1, height: boxHeight > 1 ? boxHeight : 1 } }
+    scale := boxWidth / width < boxHeight / height ? boxWidth / width : boxHeight / height
+    return Shown { left: (boxWidth - width * scale) / 2, top: (boxHeight - height * scale) / 2, width: width * scale, height: height * scale }
+}
+
+// A Wayland cursor as CSS knows it.
+export func cursorFor(shape: string) string {
+    names := Json { none: "none", text: "text", xterm: "text", pointer: "pointer", hand: "pointer", grab: "grab", grabbing: "grabbing", crosshair: "crosshair", wait: "wait", watch: "wait", progress: "progress",
+        "not-allowed": "not-allowed", "col-resize": "ew-resize", "ew-resize": "ew-resize", "row-resize": "ns-resize", "ns-resize": "ns-resize" }
+    found := names.text(shape)
+    return found == "" ? "default" : found
+}
+
+export func needTitle(id: string) string {
+    return Json { gzip: "gzip", xkb: "Keyboard layout data", dbus: "Session message bus", fonts: "Fonts", mesa: "Software OpenGL", icons: "Icon theme" }.text(id)
+}
+
+export func needCopy(id: string) string {
+    return Json {
+        gzip: "Unpacks the app server after it is uploaded. Without it nothing can start at all.",
+        xkb: "Keyboard layout data. Without it the keyboard does nothing and never says why.",
+        dbus: "A session message bus. GTK applications wait for one before showing a window, and do not report that they are waiting.",
+        fonts: "Without a font installed, applications draw empty boxes or refuse to start.",
+        mesa: "Software OpenGL. Browsers and Electron applications need it; GTK and Qt are pushed onto software rendering instead.",
+        icons: "An icon theme. Without one the launcher shows initials instead of icons, and toolbar buttons come out blank."
+    }.text(id)
+}
+
+export func missingNeeds(preflight: Json, optional: bool) string[] {
+    var ids: string[] = []
+    for need in preflight.rows("requirements") { if !need.flag("ok") && (optional || need.text("severity") == "required") { ids.push(need.text("id")) } }
+    return ids
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_window_has_its_own_address_at_its_host() {
+        apps := appsPath(Json { accountId: "acct", resourceId: "vm/1", pluginId: "civo", resourceTypeId: "instance" }.encode())
+        window := windowPath(apps, "s 1", Json { windowId: 4, appId: "org.paint" })
+        assert(isApps(apps) && !isAppWindow(apps))
+        assert(isAppWindow(window) && !isApps(window))
+        assertEq(hostKey(window), hostKey(apps))
+        assertEq(queryParam(window, "window"), "4")
+        assertEq(queryParam(window, "session"), "s 1")
+        assertEq(queryParam(window, "app"), "org.paint")
+        assertEq(queryParam(window, "plugin"), queryParam(apps, "plugin"))
+        others := [WorkspaceTab { id: "a", path: apps, title: "" }, WorkspaceTab { id: "b", path: window, title: "" }, WorkspaceTab { id: "c", path: "/home", title: "" }]
+        assertEq(tabsOf(others, hostKey(apps)).length, 2)
+    }
+
+    [test]
+    func a_click_is_measured_from_the_picture_not_from_the_bars_beside_it() {
+        wide := shownIn(200, 100, 400, 400)
+        assertEq(wide.left, 0)
+        assertEq(wide.top, 100)
+        assertEq(wide.height, 200)
+        tall := shownIn(100, 200, 400, 400)
+        assertEq(tall.left, 100)
+        assertEq(tall.width, 200)
+        assertEq(shownIn(0, 0, 0, 50).width, 1)
+    }
+
+    [test]
+    func optional_pieces_can_be_left_out() {
+        host := Json { requirements: [Json { id: "gzip", ok: true, severity: "required" }, Json { id: "xkb", ok: false, severity: "required" }, Json { id: "mesa", ok: false, severity: "recommended" }] }
+        assertEq(missingNeeds(host, true), ["xkb", "mesa"])
+        assertEq(missingNeeds(host, false), ["xkb"])
+    }
+}

@@ -1,0 +1,815 @@
+// Grades services against scorecards, and the organization as a whole.
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { abs, floor, max, min, round } from "std/math"
+import { join, padStart, replace, toLower, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { accessReview } from "./access_review"
+import { backupCoverage, drillStanding } from "./backups"
+import { readOnly, wholeOrg } from "./cost_rows"
+import { Alert, appUrl, nobodyElse, routeAlert } from "./deliver"
+import { dismissalsOf } from "./dismissals"
+import { Event, publishEvent } from "./events"
+import { deadlines } from "./expiry"
+import { findRow, rowsOrLog } from "./found"
+import { Item, inventory, orNull } from "./inventory"
+import { quotaFeed } from "./quotas"
+import { dayOf, dayPlus } from "./ranges"
+import { carriesTags, tagsOf } from "./tags"
+import { ApiServices } from "./types"
+
+const DAY = 86400000
+
+type Feed = async () => Json
+type Delivery = async (days: number) => Dict<Json>
+
+export struct Rates {
+    byService: Dict<Json>
+}
+
+// The lists the checks read. Each is made once, when a check first asks.
+export struct Signals {
+    services: ApiServices
+    orgId: string
+    now: number
+    held: Dict<Json>
+    posture: Feed
+    orphans: Feed
+    vulnerabilities: Feed
+    // Delivery summaries over the last so many days, by service.
+    delivery: Delivery
+    deliveries: Dict<Rates>
+}
+
+// A service, and the resources that are part of it.
+export struct Entry {
+    service: Json
+    members: Json[]
+}
+
+struct Verdict {
+    status: string
+    detail: string
+}
+
+func pass(detail: string) Verdict { return Verdict { status: "pass", detail } }
+
+func fail(detail: string) Verdict { return Verdict { status: "fail", detail } }
+
+func skip(detail: string) Verdict { return Verdict { status: "not_applicable", detail } }
+
+func many(n: number, one: string, more: string) string { return "" + n + " " + (n == 1 ? one : more) }
+
+func once(s: Signals, key: string, make: Feed) Json {
+    if !s.held.has(key) { s.held.put(key, make()) }
+    return s.held.getOr(key, Json {})
+}
+
+func rowsOf(s: Signals, sql: string) Json { return jsonValue(rowsOrLog(s.services.db, "[scorecards]", sql, [jsonValue(s.orgId)])) }
+
+func coverage(s: Signals) Json {
+    return once(s, "backups", () => backupCoverage(inventory(s.services, s.orgId), rulesFor(s), dict<Json>(), s.now))
+}
+
+func rulesFor(s: Signals) Json[] {
+    var out: Json[] = []
+    for p in rowsOrLog(s.services.db, "[scorecards]", "SELECT * FROM backup_policies WHERE organization_id = $1 ORDER BY created_at, id", [jsonValue(s.orgId)]) {
+        out.push(Json {
+            id: p.text("id"), name: p.text("name"), resourceTypeIds: p.text("resource_type_ids"), tagKey: p.get("tag_key"), tagValue: p.get("tag_value"),
+            maxRpoHours: p.get("max_rpo_hours"), minRetentionDays: p.get("min_retention_days"), enabled: truth(p.get("enabled"))
+        })
+    }
+    return out
+}
+
+func truth(v: Json) bool { return v.kind() == "boolean" ? v.asBool() : v.asNum() == 1 }
+
+func idsOf(members: Json[]) Dict<bool> {
+    out := dict<bool>()
+    for m in members { out.put(m.text("resourceId"), true) }
+    return out
+}
+
+func textsOf(list: Json) string[] {
+    var out: string[] = []
+    if list.kind() != "array" { return out }
+    for v in list.list() { if v.kind() == "string" { out.push(v.asText()) } }
+    return out
+}
+
+func numberOr(params: Json, key: string, fallback: number) number { return params.get(key).kind() == "number" ? params.num(key) : fallback }
+
+// 1234.5 as "1234.50".
+export func twoPlaces(n: number) string {
+    cents := round(abs(n) * 100)
+    return (n < 0 && cents > 0 ? "-" : "") + floor(cents / 100) + "." + padStart("" + cents % 100, 2, "0")
+}
+
+func namesLinked(service: Json, key: string, rows: Json) Json[] {
+    wanted := textsOf(service.get(key))
+    var out: Json[] = []
+    for r in rows.list() { if includes(wanted, r.text("id")) && truth(r.get("enabled")) { out.push(r) } }
+    return out
+}
+
+func onCall(s: Signals, service: Json) Verdict {
+    id := service.text("onCallScheduleId")
+    if id == "" { return fail("No on-call schedule is linked.") }
+    row := findRow(s.services.db, "SELECT name, enabled FROM on_call_schedules WHERE organization_id = $1 AND id = $2", [jsonValue(s.orgId), jsonValue(id)]).row
+    if !row.present() || row.keys().length == 0 { return fail("The linked on-call schedule no longer exists.") }
+    return truth(row.get("enabled")) ? pass("On-call: " + row.text("name") + ".") : fail("The on-call schedule \"" + row.text("name") + "\" is disabled.")
+}
+
+func slos(s: Signals, service: Json, params: Json) Verdict {
+    if textsOf(service.get("sloIds")).length == 0 { return fail("No SLO is linked.") }
+    linked := namesLinked(service, "sloIds", once(s, "slos", () => rowsOf(s, "SELECT id, name, enabled, budget_remaining FROM slos WHERE organization_id = $1 ORDER BY name")))
+    if linked.length == 0 { return fail("No enabled SLO is linked.") }
+    least := numberOr(params, "minBudgetRemainingPercent", 0) / 100
+    var unknown = 0
+    var spent: string[] = []
+    for slo in linked {
+        left := slo.get("budget_remaining")
+        if !left.present() { unknown = unknown + 1 } else if left.asNum() <= least { spent.push(slo.text("name")) }
+    }
+    if spent.length > 0 { return fail(join(spent, ", ") + (spent.length == 1 ? " has" : " have") + " spent the error budget.") }
+    if unknown == linked.length { return fail("No linked SLO has data yet.") }
+    return pass(many(linked.length - unknown, "SLO", "SLOs") + " within budget.")
+}
+
+func runbooks(s: Signals, service: Json) Verdict {
+    if textsOf(service.get("runbookIds")).length == 0 { return fail("No runbook is linked.") }
+    live := namesLinked(service, "runbookIds", once(s, "runbooks", () => rowsOf(s, "SELECT id, enabled FROM runbooks WHERE organization_id = $1")))
+    return live.length > 0 ? pass(many(live.length, "runbook", "runbooks") + " linked.") : fail("Every linked runbook is disabled or deleted.")
+}
+
+func drillsOf(s: Signals, resourceId: string) Json[] {
+    all := once(s, "drills", () => rowsOf(s, "SELECT resource_id, performed_at, outcome FROM restore_drills WHERE organization_id = $1 ORDER BY performed_at"))
+    var out: Json[] = []
+    for d in all.list() { if d.text("resource_id") == resourceId { out.push(Json { performedAt: timeOrNull(d, "performed_at"), outcome: d.text("outcome") }) } }
+    return out
+}
+
+func backups(s: Signals, members: Json[], params: Json) Verdict {
+    days := numberOr(params, "drillWithinDays", 90)
+    ids := idsOf(members)
+    all := coverage(s)
+    var stateful: Json[] = []
+    for r in all.rows("resources") { if ids.has(r.text("resourceId")) { stateful.push(r) } }
+    if stateful.length == 0 { return skip("No member is a stateful resource.") }
+    breached := dict<bool>()
+    for f in all.rows("findings") { if ids.has(f.text("resourceId")) && f.text("kind") != "orphaned-snapshot" { breached.put(f.text("resourceId"), true) } }
+    if breached.size() > 0 { return fail(many(breached.size(), "stateful member", "stateful members") + " outside the backup policy.") }
+    var untested = 0
+    for r in stateful {
+        // Only a resource with a backup to restore can be drilled.
+        drillable := r.text("state") == "protected" || r.text("state") == "automated"
+        if !drillable || drillStanding(drillsOf(s, r.text("resourceId")), days, s.now).text("standing") != "verified" { untested = untested + 1 }
+    }
+    if untested > 0 { return fail("" + untested + " of " + stateful.length + " stateful members have no verified restore drill in " + days + " days.") }
+    return pass(many(stateful.length, "stateful member", "stateful members") + " backed up and restore-tested.")
+}
+
+func posture(s: Signals, members: Json[], params: Json) Verdict {
+    var bad: string[] = []
+    for sev in textsOf(params.get("severities")) { if !includes(bad, sev) { bad.push(sev) } }
+    if bad.length == 0 { bad = ["critical", "high"] }
+    ids := idsOf(members)
+    var hits = 0
+    for f in once(s, "posture", s.posture).rows("findings") { if ids.has(f.text("resourceId")) && includes(bad, f.text("severity")) { hits = hits + 1 } }
+    return hits == 0 ? pass("") : fail(many(hits, "open finding", "open findings") + " at " + join(bad, "/") + " severity.")
+}
+
+func orphans(s: Signals, members: Json[]) Verdict {
+    ids := idsOf(members)
+    var hits = 0
+    for group in once(s, "orphans", s.orphans).rows("accounts") { for r in group.rows("resources") { if ids.has(r.text("id")) { hits = hits + 1 } } }
+    return hits == 0 ? pass("") : fail(many(hits, "member", "members") + " flagged as orphaned.")
+}
+
+func requiredTags(s: Signals, members: Json[], params: Json) Verdict {
+    var wanted: Json[] = []
+    for key in textsOf(params.get("tags")) { wanted.push(Json { key }) }
+    if wanted.length == 0 {
+        row := findRow(s.services.db, "SELECT required_tags FROM org_tag_policies WHERE organization_id = $1", [jsonValue(s.orgId)]).row
+        policy := jsonColumn(row, "required_tags")
+        if policy.kind() == "array" { wanted = policy.list() }
+    }
+    if wanted.length == 0 { return skip("No required tags are configured.") }
+    fields := once(s, "fields", () => {
+        var out = Json {}
+        for item in inventory(s.services, s.orgId) { out = out.set(item.id, item.fields) }
+        return out
+    })
+    var taggable = 0
+    var violating = 0
+    for m in members {
+        record := fields.get(m.text("resourceId"))
+        if record.kind() != "object" || !carriesTags(record) { continue }
+        taggable = taggable + 1
+        lower := dict<string>()
+        tags := tagsOf(record)
+        for key in tags.keys() { lower.put(toLower(key), tags.getOr(key, "")) }
+        var short = false
+        for w in wanted {
+            value := lower.getOr(toLower(w.text("key")), "")
+            allowed := textsOf(w.get("allowedValues"))
+            if value == "" || (allowed.length > 0 && !includes(allowed, value)) { short = true }
+        }
+        if short { violating = violating + 1 }
+    }
+    if taggable == 0 { return skip("No member can carry tags.") }
+    if violating == 0 { return pass(many(taggable, "taggable member", "taggable members") + " carry every required tag.") }
+    return fail("" + violating + " of " + taggable + " taggable members are missing a required tag.")
+}
+
+func withinBudget(s: Signals, service: Json, members: Json[]) Verdict {
+    currency := service.text("budgetCurrency")
+    if service.get("monthlyBudget").kind() != "number" || currency == "" { return skip("The service has no monthly budget.") }
+    spend := once(s, "spend", () => {
+        today := dayOf(s.now)
+        totals := dict<number>()
+        for row in readOnly(wholeOrg(s.services.db, s.orgId), ["account_id", "resource_id", "currency"], dayPlus(today, -29), today, "", []).rows {
+            if row.text("resourceId") == "" || row.text("currency") == "" { continue }
+            key := row.text("accountId") + " " + row.text("resourceId") + " " + row.text("currency")
+            totals.put(key, totals.getOr(key, 0) + row.num("amount"))
+        }
+        var out: Json[] = []
+        for key in totals.keys() { out.push(Json { key, amount: totals.getOr(key, 0) }) }
+        return jsonValue(out)
+    })
+    prefixes := dict<bool>()
+    for m in members { if m.text("externalId") != "" { prefixes.put(m.text("accountId") + " " + m.text("externalId") + " ", true) } }
+    var total = 0
+    var elsewhere = false
+    for row in spend.list() {
+        key := row.text("key")
+        cut := key.lastIndexOf(" ") + 1
+        if !prefixes.has(key.substring(0, cut)) { continue }
+        if key.substring(cut) == currency { total = total + row.num("amount") } else { elsewhere = true }
+    }
+    budget := service.num("monthlyBudget")
+    line := twoPlaces(total) + " " + currency + " in 30 days against " + twoPlaces(budget) + (elsewhere ? " (spend in other currencies not counted)" : "") + "."
+    return total <= budget ? pass(line) : fail(line)
+}
+
+func vulnerabilities(s: Signals, members: Json[], params: Json) Verdict {
+    feed := once(s, "vulnerabilities", s.vulnerabilities)
+    var reported = false
+    for source in feed.rows("sources") { if source.get("lastCollectedAt").present() { reported = true } }
+    if !reported { return skip("No vulnerability scanner has reported for this org.") }
+    chosen := textsOf(params.get("severities"))
+    ladder := ["critical", "high", "medium", "low"]
+    var bad: string[] = []
+    var lowest = 0
+    for i, sev := range ladder {
+        if includes(chosen, sev) {
+            bad.push(sev)
+            lowest = i
+        }
+    }
+    if bad.length == 0 { bad = ["critical"] }
+    ids := idsOf(members)
+    hit := dict<bool>()
+    var found = 0
+    var advisories: string[] = []
+    for m in members {
+        // Named in the order of the list, for each member in turn.
+        for f in feed.rows("findings") {
+            if !includes(bad, f.text("severity")) { continue }
+            for r in f.rows("running") {
+                if r.text("resourceId") != m.text("resourceId") || !ids.has(r.text("resourceId")) { continue }
+                hit.put(m.text("resourceId"), true)
+                found = found + 1
+                if !includes(advisories, f.text("advisoryId")) { advisories.push(f.text("advisoryId")) }
+            }
+        }
+    }
+    if found == 0 { return pass("") }
+    var named = ""
+    if bad.length == lowest + 1 {
+        var first: string[] = []
+        for a in advisories { if first.length < 3 { first.push(a) } }
+        named = " (" + join(first, ", ") + (advisories.length > 3 ? " and " + (advisories.length - 3) + " more" : "") + ")"
+    }
+    return fail(many(hit.size(), "running member", "running members") + " with " + many(found, "open vulnerability", "open vulnerabilities") + " at " + join(bad, "/") + " severity" + named + ".")
+}
+
+func failureRate(s: Signals, service: Json, params: Json) Verdict {
+    days := max(1, round(numberOr(params, "windowDays", 30)))
+    most := numberOr(params, "maxFailureRatePercent", 15)
+    if !s.deliveries.has("" + days) { s.deliveries.put("" + days, Rates { byService: s.delivery(days) }) }
+    rate := s.deliveries.getOr("" + days, Rates { byService: dict<Json>() }).byService.getOr(service.text("id"), Json {}).get("changeFailureRate")
+    if rate.num("changes") == 0 || rate.get("value").kind() != "number" { return skip("No production change in the last " + many(days, "day", "days") + ".") }
+    share := rate.num("value") * 100
+    line := "" + rate.num("failures") + " of " + many(rate.num("changes"), "production change", "production changes") + " failed in " + many(days, "day", "days") + " (" + round(share) + "%, threshold " + most + "%)."
+    return share <= most ? pass(line) : fail(line)
+}
+
+func owned(service: Json) Verdict {
+    team := service.text("ownerTeam")
+    owners := service.rows("owners").length
+    if team != "" { return pass("Owned by " + team + ".") }
+    return owners > 0 ? pass("Owned by " + many(owners, "member", "members") + ".") : fail("No owning team or member is set.")
+}
+
+func judge(s: Signals, kind: string, entry: Entry, params: Json) Verdict {
+    return match kind {
+        "has_owner" => owned(entry.service),
+        "has_on_call" => onCall(s, entry.service),
+        "slo_within_budget" => slos(s, entry.service, params),
+        "has_runbook" => runbooks(s, entry.service),
+        "backups_verified" => backups(s, entry.members, params),
+        "no_critical_posture" => posture(s, entry.members, params),
+        "no_orphans" => orphans(s, entry.members),
+        "required_tags" => requiredTags(s, entry.members, params),
+        "cost_within_budget" => withinBudget(s, entry.service, entry.members),
+        "no_critical_vulnerabilities" => vulnerabilities(s, entry.members, params),
+        "change_failure_rate" => failureRate(s, entry.service, params),
+        _ => Verdict { status: "error", detail: "This check type is not supported." },
+    }
+}
+
+func labelOf(kind: string) string {
+    label := Json {
+        has_owner: "Has an owner", has_on_call: "Has an on-call schedule", slo_within_budget: "SLO within budget", has_runbook: "Has a runbook",
+        backups_verified: "Backed up and restore-tested", no_critical_posture: "No serious posture findings", no_orphans: "No orphaned resources",
+        required_tags: "Required tags present", cost_within_budget: "Cost within budget",
+        no_critical_vulnerabilities: "No critical vulnerabilities on running members", change_failure_rate: "Change failure rate under threshold"
+    }.text(kind)
+    return label != "" ? label : kind
+}
+
+// The highest level a score reaches, or an empty object.
+func levelFor(score: Json, levels: Json[]) Json {
+    var reached = Json {}
+    if !score.present() { return reached }
+    for l in levels { if score.asNum() >= l.num("minScore") && (reached.text("key") == "" || l.num("minScore") >= reached.num("minScore")) { reached = l } }
+    return reached
+}
+
+func rankOf(key: string, levels: Json[]) number {
+    if key == "" { return -1 }
+    var mine = -1
+    for l in levels { if l.text("key") == key { mine = l.num("minScore") } }
+    if mine < 0 { return -1 }
+    var below = 0
+    for l in levels { if l.num("minScore") < mine { below = below + 1 } }
+    return below
+}
+
+export func appliesTo(card: Json, tier: Json) bool {
+    if !truth(card.get("enabled")) { return false }
+    tiers := card.rows("applicableTiers")
+    if tiers.length == 0 { return true }
+    for t in tiers { if tier.kind() == "number" && t.asNum() == tier.asNum() { return true } }
+    return false
+}
+
+func score(s: Signals, card: Json, entry: Entry) Json {
+    var checks: Json[] = []
+    var applicable = 0
+    var passed = 0
+    for c in card.rows("checks") {
+        kind := c.text("type")
+        v := judge(s, kind, entry, c.get("params"))
+        given := trim(c.text("name"))
+        checks.push(Json { checkId: c.text("id"), "type": kind, name: given != "" ? given : labelOf(kind), weight: c.num("weight"), status: v.status, detail: orNull(v.detail) })
+        if v.status != "not_applicable" { applicable = applicable + c.num("weight") }
+        if v.status == "pass" { passed = passed + c.num("weight") }
+    }
+    total := applicable == 0 ? jsonValue(null) : jsonValue(round(passed / applicable * 1000) / 10)
+    level := levelFor(total, card.rows("levels"))
+    return Json { score: total, level: orNull(level.text("key")), levelName: orNull(level.text("name")), checks }
+}
+
+func levelName(card: Json, key: string) string {
+    for l in card.rows("levels") { if l.text("key") == key { return l.text("name") } }
+    return ""
+}
+
+func failing(result: Json) Json[] {
+    var out: Json[] = []
+    for c in result.rows("checks") { if c.text("status") == "fail" || c.text("status") == "error" { out.push(c) } }
+    return out
+}
+
+func tellOfMove(s: Signals, card: Json, service: Json, was: string, up: bool, result: Json) {
+    url := appUrl(s.services, "/org/" + s.orgId + "/services/" + service.text("id"))
+    had := levelName(card, was)
+    before := had != "" ? had : (was != "" ? was : "no level")
+    after := result.text("levelName") != "" ? result.text("levelName") : (result.text("level") != "" ? result.text("level") : "no level")
+    var names: string[] = []
+    for c in failing(result) { names.push(c.text("name")) }
+    _queued := publishEvent(s.services, s.orgId, Event {
+        kind: "scorecard.level_changed", severity: up ? "info" : "warning",
+        title: service.text("name") + (up ? " rose" : " dropped") + " from " + before + " to " + after + " on \"" + card.text("name") + "\"", url, accountId: "", environment: "",
+        data: Json {
+            scorecardId: card.text("id"), scorecardName: card.text("name"), serviceId: service.text("id"), serviceSlug: service.text("slug"), serviceName: service.text("name"),
+            direction: up ? "up" : "down", previousLevel: orNull(was), previousLevelName: orNull(had), level: result.get("level"), levelName: result.get("levelName"), score: result.get("score"), failingChecks: names
+        },
+        key: ""
+    })
+}
+
+func tellOfDrop(s: Signals, card: Json, service: Json, was: string, result: Json) {
+    had := levelName(card, was)
+    before := had != "" ? had : (was != "" ? was : "none")
+    after := result.text("levelName") != "" ? result.text("levelName") : "no level"
+    bad := failing(result)
+    var lines: string[] = []
+    for c in bad { if lines.length < 5 { lines.push("• " + c.text("name") + (c.text("detail") != "" ? ": " + c.text("detail") : "")) } }
+    _routed := routeAlert(s.services, Alert {
+        orgId: s.orgId, trigger: "scorecardAlerts", severity: "warning",
+        title: service.text("name") + " dropped from " + before + " to " + after + " on \"" + card.text("name") + "\"",
+        body: "Score " + (result.get("score").present() ? "" + round(result.num("score")) + "%" : "not scored") + "." + (lines.length > 0 ? "\nFailing checks:\n" + join(lines, "\n") : ""),
+        context: "Scorecard · " + card.text("name"), url: appUrl(s.services, "/org/" + s.orgId + "/services/" + service.text("id")),
+        pushData: Json { "type": "scorecard_level_drop", orgId: s.orgId, serviceId: service.text("id"), scorecardId: card.text("id") },
+        facts: Json { key: service.text("name"), pushBody: before + " to " + after + ": " + bad.length + " failing " + (bad.length == 1 ? "check" : "checks") }
+    }, nobodyElse(), "", false)
+}
+
+// The level before, when this server is the one that moved it; `moved` is false otherwise.
+func keep(s: Signals, card: Json, service: Json, result: Json) Json {
+    db := s.services.db
+    at := jsonValue(isoFromMillis(s.now))
+    checks := jsonValue(result.get("checks").encode())
+    had := findRow(db, "SELECT service_id, level FROM scorecard_results WHERE scorecard_id = $1 AND service_id = $2", [card.get("id"), service.get("id")]).row
+    if had.text("service_id") == "" {
+        _made := rowsOrLog(db, "[scorecards]", "INSERT INTO scorecard_results (scorecard_id, service_id, organization_id, score, level, check_results, evaluated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (scorecard_id, service_id) DO UPDATE SET score = excluded.score, level = excluded.level, check_results = excluded.check_results, evaluated_at = excluded.evaluated_at RETURNING service_id", [card.get("id"), service.get("id"), jsonValue(s.orgId), result.get("score"), result.get("level"), checks, at])
+        return Json { moved: false, was: "" }
+    }
+    won := rowsOrLog(db, "[scorecards]", "UPDATE scorecard_results SET score = $1, level = $2, check_results = $3, evaluated_at = $4 WHERE scorecard_id = $5 AND service_id = $6 AND COALESCE(level, '') = $7 RETURNING service_id", [result.get("score"), result.get("level"), checks, at, card.get("id"), service.get("id"), jsonValue(had.text("level"))])
+    return Json { moved: won.length > 0, was: had.text("level") }
+}
+
+// `cards` as the API sends them. Only enabled ones are graded.
+export func gradeServices(s: Signals, cards: Json[], entries: Entry[]) void {
+    db := s.services.db
+    for card in cards {
+        if !truth(card.get("enabled")) { continue }
+        stay := dict<bool>()
+        for entry in entries {
+            if !appliesTo(card, entry.service.get("tier")) { continue }
+            service := entry.service
+            stay.put(service.text("id"), true)
+            result := score(s, card, entry)
+            held := keep(s, card, service, result)
+            _day := rowsOrLog(db, "[scorecards]", "INSERT INTO scorecard_history (scorecard_id, service_id, organization_id, day, score, level) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (scorecard_id, service_id, day) DO UPDATE SET score = excluded.score, level = excluded.level RETURNING service_id", [card.get("id"), service.get("id"), jsonValue(s.orgId), jsonValue(dayOf(s.now)), result.get("score"), result.get("level")])
+            if !held.flag("moved") { continue }
+            was := held.text("was")
+            change := rankOf(result.text("level"), card.rows("levels")) - rankOf(was, card.rows("levels"))
+            if change == 0 { continue }
+            tellOfMove(s, card, service, was, change > 0, result)
+            if change < 0 && was != "" && truth(card.get("alertOnLevelDrop")) { tellOfDrop(s, card, service, was, result) }
+        }
+        for row in rowsOrLog(db, "[scorecards]", "SELECT service_id FROM scorecard_results WHERE scorecard_id = $1", [card.get("id")]) {
+            if stay.has(row.text("service_id")) { continue }
+            _gone := rowsOrLog(db, "[scorecards]", "DELETE FROM scorecard_results WHERE scorecard_id = $1 AND service_id = $2 RETURNING service_id", [card.get("id"), row.get("service_id")])
+        }
+        _seen := rowsOrLog(db, "[scorecards]", "UPDATE scorecards SET last_evaluated_at = $1 WHERE id = $2 RETURNING id", [jsonValue(isoFromMillis(s.now)), card.get("id")])
+    }
+}
+
+// What is wrong with a service's resources, for its page.
+export func memberFindings(s: Signals, members: Json[], drillDays: number, most: number) Json {
+    ids := idsOf(members)
+    names := dict<string>()
+    for m in members { names.put(m.text("resourceId"), m.text("resourceName")) }
+    var counts = Json { critical: 0, high: 0, medium: 0, low: 0 }
+    var open: Json[] = []
+    for f in once(s, "posture", s.posture).rows("findings") {
+        if !ids.has(f.text("resourceId")) { continue }
+        counts = counts.set(f.text("severity"), jsonValue(counts.num(f.text("severity")) + 1))
+        if open.length < most { open.push(f) }
+    }
+    var unused: Json[] = []
+    for group in once(s, "orphans", s.orphans).rows("accounts") { for r in group.rows("resources") { if ids.has(r.text("id")) { unused.push(Json { resourceId: r.text("id"), resourceName: r.text("displayName"), reason: r.text("reason") }) } } }
+    all := coverage(s)
+    var gaps: Json[] = []
+    for f in all.rows("findings") { if ids.has(f.text("resourceId")) && f.text("kind") != "orphaned-snapshot" { gaps.push(Json { resourceId: f.text("resourceId"), resourceName: f.text("displayName"), kind: f.text("kind"), detail: f.text("detail") }) } }
+    for r in all.rows("resources") {
+        id := r.text("resourceId")
+        if !ids.has(id) || (r.text("state") != "protected" && r.text("state") != "automated") { continue }
+        standing := drillStanding(drillsOf(s, id), drillDays, s.now).text("standing")
+        if standing == "verified" { continue }
+        detail := standing == "never" ? "No restore drill has been recorded." : (standing == "failed" ? "The most recent restore drill failed." : "The last verified restore drill is older than " + drillDays + " days.")
+        gaps.push(Json { resourceId: id, resourceName: names.getOr(id, r.text("displayName")), kind: "drill-" + standing, detail })
+    }
+    return Json { posture: Json { counts, items: open }, orphans: unused, backups: gaps, unavailable: [] }
+}
+
+// --------------------------------------------------- the organization's grade
+
+func percent(part: number, whole: number) number { return max(0, min(100, round(part / whole * 100))) }
+
+func fromFindings(critical: number, high: number, medium: number, low: number, population: number) number {
+    penalty := critical * 8 + high * 4 + medium * 1.5 + low * 0.5
+    return max(0, min(100, round(100 - penalty / max(10, min(population, 200)) * 100)))
+}
+
+func unread(headline: string, reason: string) Json {
+    return Json { score: jsonValue(null), headline, unassessedReason: reason, nextStep: jsonValue(null), facts: [] }
+}
+
+func reading(points: number, headline: string, nextStep: string, facts: Json[]) Json {
+    return Json { score: points, headline, unassessedReason: jsonValue(null), nextStep: orNull(nextStep), facts }
+}
+
+func plainFact(label: string, value: string) Json { return Json { label, value } }
+
+func fact(label: string, count: number) Json { return Json { label, value: "" + count, bad: count > 0 } }
+
+func postureGrade(s: Signals, population: number) Json {
+    if population == 0 { return unread("No synced resources to check", "Connect an account and let it sync before posture can be scored.") }
+    feed := once(s, "posture", s.posture)
+    counts := feed.get("counts")
+    var next = ""
+    for f in feed.rows("findings") { if next == "" { next = f.text("title") + ": " + f.text("displayName") } }
+    return reading(
+        fromFindings(counts.num("critical"), counts.num("high"), counts.num("medium"), counts.num("low"), population),
+        many(feed.num("totalCount"), "open finding", "open findings") + " across " + many(population, "resource", "resources"), next,
+        [fact("Critical", counts.num("critical")), fact("High", counts.num("high")), plainFact("Dismissed", "" + feed.num("dismissedCount"))]
+    )
+}
+
+func recoveryGrade(s: Signals) Json {
+    all := coverage(s)
+    sum := all.get("summary")
+    judged := sum.num("statefulCount") - sum.num("unknownCount")
+    if judged <= 0 {
+        return unread("Nothing stateful to protect yet", sum.num("statefulCount") == 0 ? "No synced resource declares that it needs protecting." : "Every stateful resource is unassessed: the provider's backup signal could not be read.")
+    }
+    var next = ""
+    for f in all.rows("findings") { if next == "" { next = f.text("title") + ": " + f.text("displayName") } }
+    worst := sum.get("worstRpoHours")
+    return reading(
+        percent(sum.num("protectedCount"), judged), "" + sum.num("protectedCount") + " of " + many(judged, "stateful resource", "stateful resources") + " protected", next,
+        [fact("Unprotected", sum.num("unprotectedCount")), plainFact("Worst RPO", worst.present() ? "" + round(worst.asNum()) + "h" : "n/a"), plainFact("Unassessed", "" + sum.num("unknownCount"))]
+    )
+}
+
+// `overview` is the scorecards, services and results as the API sends them.
+func servicesGrade(overview: Json) Json {
+    results := dict<Json>()
+    for r in overview.rows("results") { results.put(r.text("scorecardId") + ":" + r.text("serviceId"), r) }
+    var pairs = 0
+    var scored = 0
+    var total = 0
+    var below = 0
+    var bad = 0
+    var worst = 101
+    var next = ""
+    for card in overview.rows("scorecards") {
+        for service in overview.rows("services") {
+            if !appliesTo(card, service.get("tier")) { continue }
+            pairs = pairs + 1
+            r := results.getOr(card.text("id") + ":" + service.text("id"), Json {})
+            bad = bad + failing(r).length
+            if r.get("score").kind() != "number" { continue }
+            points := r.num("score")
+            scored = scored + 1
+            total = total + points
+            if r.text("level") == "" && card.rows("levels").length > 0 { below = below + 1 }
+            if points < worst {
+                worst = points
+                next = service.text("name") + " on " + card.text("name") + ": " + round(points) + "%"
+            }
+        }
+    }
+    if scored == 0 {
+        if overview.rows("services").length == 0 { return unread("No service scored yet", "Define a service and the scorecards will grade it within the hour.") }
+        return unread("No service scored yet", pairs == 0 ? "No enabled scorecard applies to any service." : "No scorecard check applies to any service yet, or none has been evaluated.")
+    }
+    return reading(max(0, min(100, round(total / scored))), "Mean of " + many(scored, "service grade", "service grades") + " across your scorecards", worst < 100 ? next : "", [plainFact("Graded", "" + scored), fact("Below lowest level", below), fact("Failing checks", bad)])
+}
+
+func deadlinesGrade(s: Signals, due: Json) Json {
+    total := due.num("totalCount")
+    if total == 0 { return unread("No tracked deadlines", "No synced resource declares an expiry date. Certificates, domains, keys and leases all do once their provider syncs them.") }
+    counts := due.get("counts")
+    var next = ""
+    for i in due.rows("items") { if next == "" && i.text("severity") != "ok" { next = i.text("displayName") + ": " + toLower(i.text("label")) + " in " + i.num("daysRemaining") + " days" } }
+    return reading(fromFindings(counts.num("expired") + counts.num("critical"), counts.num("warning"), 0, 0, total), many(total, "tracked deadline", "tracked deadlines"), next, [fact("Expired", counts.num("expired")), fact("Critical", counts.num("critical")), plainFact("Warning", "" + counts.num("warning"))])
+}
+
+func accessGrade(review: Json) Json {
+    people := review.rows("principals").length
+    if people == 0 { return unread("No cloud principals synced", "No connected account has synced IAM users, roles or service accounts yet.") }
+    counts := review.get("counts")
+    var next = ""
+    for f in review.rows("findings") { if next == "" { next = f.text("title") + ": " + f.get("principal").text("displayName") } }
+    return reading(
+        fromFindings(counts.num("critical"), counts.num("high"), counts.num("medium"), counts.num("low"), people),
+        many(review.num("totalCount"), "finding", "findings") + " across " + many(people, "principal", "principals"), next,
+        [fact("Critical", counts.num("critical")), fact("High", counts.num("high")), plainFact("No last-use evidence", "" + review.num("unknownActivityCount"))]
+    )
+}
+
+func headroomGrade(feed: Json) Json {
+    rows := feed.rows("rows")
+    if rows.length == 0 {
+        silent := textsOf(feed.get("unsupportedPluginIds"))
+        return unread("No quota readings", silent.length > 0 ? "No connected provider reports quotas (" + join(silent, ", ") + " do not expose them)." : "No account has reported a quota yet.")
+    }
+    var worst = rows[0]
+    var over = 0
+    for r in rows {
+        if r.num("utilization") > worst.num("utilization") { worst = r }
+        if r.num("utilization") >= feed.num("threshold") { over = over + 1 }
+    }
+    share := worst.num("utilization")
+    next := worst.text("service") + " " + worst.text("name") + " on " + worst.text("accountName") + ": " + worst.num("used") + " of " + worst.num("limit")
+    return reading(max(0, min(100, round((1 - share) * 100))), "Worst quota at " + round(share * 100) + "%: " + worst.text("name"), over > 0 ? next : "", [plainFact("Quotas tracked", "" + rows.length), fact("Over " + round(feed.num("threshold") * 100) + "%", over)])
+}
+
+func ownershipGrade(s: Signals, population: number) Json {
+    if population == 0 { return unread("No synced resources", "Connect an account and let it sync.") }
+    held := findRow(s.services.db, "SELECT COUNT(*) AS n FROM resource_ownership WHERE organization_id = $1", [jsonValue(s.orgId)]).row
+    mine := min(held.num("n"), population)
+    left := population - mine
+    return reading(percent(mine, population), "" + mine + " of " + many(population, "resource", "resources") + " with a recorded owner", left > 0 ? many(left, "resource", "resources") + " with nobody's name on them" : "", [plainFact("Owned", "" + mine), fact("Unowned", left)])
+}
+
+func letter(points: number) string {
+    if points >= 90 { return "A" }
+    if points >= 80 { return "B" }
+    if points >= 65 { return "C" }
+    return points >= 50 ? "D" : "F"
+}
+
+func setting(s: Signals, table: string, column: string, fallback: number) number {
+    v := findRow(s.services.db, "SELECT " + column + " AS v FROM " + table + " WHERE organization_id = $1", [jsonValue(s.orgId)]).row.get("v")
+    return v.present() ? v.asNum() : fallback
+}
+
+export func orgGrade(s: Signals, overview: Json) Json {
+    counted := findRow(s.services.db, "SELECT COUNT(*) AS n FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND a.deleted_at IS NULL", [jsonValue(s.orgId)]).row
+    population := counted.num("n")
+    items := inventory(s.services, s.orgId)
+    due := deadlines(s.services, s.orgId, items, s.now, setting(s, "org_expiry_settings", "lead_days", 60))
+    review := accessReview(s.services.db, s.orgId, items, due, dismissalsOf(s.services.db, s.orgId), s.now, 90)
+    quotas := quotaFeed(s.services, s.orgId, setting(s, "org_quota_settings", "threshold", 0.8))
+    pillar := (id: string, weight: number, body: Json) => Json { id, weight }.merge(body)
+    pillars := [
+        pillar("posture", 25, postureGrade(s, population)), pillar("recoverability", 20, recoveryGrade(s)), pillar("services", 15, servicesGrade(overview)),
+        pillar("deadlines", 15, deadlinesGrade(s, due)), pillar("access", 10, accessGrade(review)), pillar("headroom", 10, headroomGrade(quotas)), pillar("ownership", 5, ownershipGrade(s, population))
+    ]
+    var sum = 0
+    var weight = 0
+    for p in pillars {
+        if !p.get("score").present() { continue }
+        sum = sum + p.num("score") * p.num("weight")
+        weight = weight + p.num("weight")
+    }
+    points := weight > 0 ? round(sum / weight) : 0
+    return Json { score: weight > 0 ? jsonValue(points) : jsonValue(null), grade: weight > 0 ? jsonValue(letter(points)) : jsonValue(null), pillars, failedPillars: [], generatedAt: isoFromMillis(s.now) }
+}
+
+// Keeps the day's grade. The first of the day stands.
+export func keepGrade(s: Signals, grade: Json) void {
+    if !grade.get("score").present() { return }
+    var scores = Json {}
+    for p in grade.rows("pillars") { if p.get("score").present() { scores = scores.set(p.text("id"), p.get("score")) } }
+    _kept := rowsOrLog(s.services.db, "[scorecards]", "INSERT INTO org_scorecard_snapshots (organization_id, day, score, grade, pillars) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING day", [jsonValue(s.orgId), jsonValue(dayOf(s.now)), grade.get("score"), grade.get("grade"), jsonValue(scores.encode())])
+}
+
+// ------------------------------------------------------------------ passes
+
+type Grader = async (orgId: string) => void
+
+// Grades every organization that is due, once an hour each.
+export func gradeDue(services: ApiServices, grade: Grader) void {
+    now := currentMillis(services)
+    at := (ms: number) => jsonValue(isoFromMillis(ms))
+    due := "(next_eval_at IS NULL OR next_eval_at <= $1)"
+    for o in rowsOrLog(services.db, "[scorecards]", "SELECT organization_id FROM org_scorecard_settings WHERE " + due + " ORDER BY CASE WHEN last_eval_at IS NULL THEN 0 ELSE 1 END, last_eval_at, organization_id LIMIT 5", [at(now)]) {
+        mine := rowsOrLog(services.db, "[scorecards]", "UPDATE org_scorecard_settings SET next_eval_at = $2 WHERE organization_id = $3 AND " + due + " RETURNING organization_id", [at(now), at(now + 900000), o.get("organization_id")])
+        if mine.length == 0 { continue }
+        grade(o.text("organization_id"))
+        _next := rowsOrLog(services.db, "[scorecards]", "UPDATE org_scorecard_settings SET next_eval_at = $1, last_eval_at = $2, last_error = NULL, updated_at = $2 WHERE organization_id = $3 RETURNING organization_id", [at(now + 3600000), at(now), o.get("organization_id")])
+    }
+}
+
+// Keeps today's grade for organizations that have none yet.
+export func snapshotDue(services: ApiServices, snapshot: Grader) void {
+    today := dayOf(currentMillis(services))
+    for o in rowsOrLog(services.db, "[scorecards]", "SELECT o.id FROM organizations o WHERE NOT EXISTS (SELECT 1 FROM org_scorecard_snapshots s WHERE s.organization_id = o.id AND s.day = $1) AND EXISTS (SELECT 1 FROM accounts a WHERE a.organization_id = o.id AND a.deleted_at IS NULL) LIMIT 4", [jsonValue(today)]) { snapshot(o.text("id")) }
+}
+
+// The scorecard an organization starts with ----------------------------------
+
+export func knownCheckTypes() string[] {
+    return [
+        "has_owner",
+        "has_on_call",
+        "slo_within_budget",
+        "has_runbook",
+        "backups_verified",
+        "no_critical_posture",
+        "no_orphans",
+        "required_tags",
+        "cost_within_budget",
+        "no_critical_vulnerabilities",
+        "change_failure_rate"
+    ]
+}
+
+func checkTypeDefaultWeight(checkType: string) number {
+    if checkType == "has_owner" || checkType == "has_on_call" || checkType == "slo_within_budget" || checkType == "backups_verified" || checkType == "no_critical_posture" || checkType == "no_critical_vulnerabilities" {
+        return 2
+    }
+    return 1
+}
+
+export func checkTypeDefaultParams(checkType: string) Json {
+    if checkType == "slo_within_budget" {
+        return Json { minBudgetRemainingPercent: 0 }
+    }
+    if checkType == "backups_verified" {
+        return Json { drillWithinDays: 90 }
+    }
+    if checkType == "no_critical_posture" {
+        return Json { severities: ["critical", "high"] }
+    }
+    if checkType == "required_tags" {
+        var empty: string[] = []
+        return Json { tags: empty }
+    }
+    if checkType == "no_critical_vulnerabilities" {
+        return Json { severities: ["critical"] }
+    }
+    if checkType == "change_failure_rate" {
+        return Json { maxFailureRatePercent: 15, windowDays: 30 }
+    }
+    return Json {}
+}
+
+export func defaultScorecardLevels() Json[] {
+    return [
+        Json { key: "bronze", name: "Bronze", minScore: 50, color: "#b0793e" },
+        Json { key: "silver", name: "Silver", minScore: 75, color: "#9aa4ad" },
+        Json { key: "gold", name: "Gold", minScore: 90, color: "#d4a72c" }
+    ]
+}
+
+export func defaultScorecardChecks() Json[] {
+    var out: Json[] = []
+    for ct in knownCheckTypes() {
+        var c = Json {
+            id: ct,
+            name: jsonValue(null),
+            weight: checkTypeDefaultWeight(ct),
+            params: checkTypeDefaultParams(ct)
+        }
+        c = c.set("type", jsonValue(ct))
+        out.push(c)
+    }
+    return out
+}
+
+// Once per organization: one that deletes it does not get it back. Of several
+// at once, only the one that marks the settings adds it.
+export func ensureDefaultScorecard(services: ApiServices, orgId: string) void {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    _settings := rowsOrLog(services.db, "[scorecards]", "INSERT INTO org_scorecard_settings (organization_id, created_at, updated_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING organization_id", [jsonValue(orgId), now, now])
+    first := rowsOrLog(services.db, "[scorecards]", "UPDATE org_scorecard_settings SET default_seeded_at = $1, updated_at = $2 WHERE organization_id = $3 AND default_seeded_at IS NULL RETURNING organization_id", [now, now, jsonValue(orgId)])
+    if first.length == 0 { return }
+    _card := rowsOrLog(
+        services.db, "[scorecards]",
+        "INSERT INTO scorecards (id, organization_id, name, description, checks, levels, applicable_tiers, alert_on_level_drop, enabled, is_default, created_at, updated_at) VALUES ($1, $2, 'Production readiness', 'Ownership, reliability, recoverability, security and cost basics for every service.', $3, $4, '[]', $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(jsonValue(defaultScorecardChecks()).encode()), jsonValue(jsonValue(defaultScorecardLevels()).encode()), jsonValue(true), jsonValue(true), jsonValue(true), now, now]
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_score_reaches_the_highest_level_it_can() {
+        levels := [Json { key: "gold", minScore: 90 }, Json { key: "bronze", minScore: 50 }]
+        assertEq(levelFor(jsonValue(95), levels).text("key"), "gold")
+        assertEq(levelFor(jsonValue(50), levels).text("key"), "bronze")
+        assertEq(levelFor(jsonValue(49.9), levels).text("key"), "")
+        assert(rankOf("gold", levels) > rankOf("bronze", levels) && rankOf("bronze", levels) > rankOf("", levels), "ranked by score")
+    }
+
+    [test]
+    func money_keeps_two_places() {
+        assertEq(twoPlaces(1234.5), "1234.50")
+        assertEq(twoPlaces(0.049), "0.05")
+        assertEq(twoPlaces(-2), "-2.00")
+    }
+
+    [test]
+    func services_without_a_grade_do_not_count() {
+        card := Json { id: "c", name: "Ready", enabled: true, applicableTiers: [], levels: [Json { key: "b", minScore: 50 }] }
+        overview := Json { scorecards: [card], services: [Json { id: "a", name: "A" }, Json { id: "b", name: "B" }], results: [Json { scorecardId: "c", serviceId: "a", score: 40, checks: [Json { status: "fail" }] }] }
+        grade := servicesGrade(overview)
+        assertEq(grade.num("score"), 40)
+        assertEq(grade.text("nextStep"), "A on Ready: 40%")
+        assertEq(servicesGrade(overview.set("results", jsonValue([]))).text("headline"), "No service scored yet")
+    }
+}

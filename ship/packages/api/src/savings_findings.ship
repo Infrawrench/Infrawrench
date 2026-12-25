@@ -1,0 +1,405 @@
+import { sqlExec } from "std/sql"
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { contains, indexOf, join, len, replace, substring, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { findRows, rowsOrLog } from "./found"
+import { Event, publishEvent } from "./events"
+import { tagsOf } from "./tags"
+
+// Where a savings finding is on its way from found to dealt with. The finders
+// only say what is wasteful now; the stored row remembers since when, what
+// somebody decided about it, and how it looked when it was last seen.
+
+const PAGE = 200
+const COLUMNS: string[] = ["title", "detail", "plugin_id", "plugin_name", "account_id", "account_name", "region", "resource_id", "resource_name", "resource_type_id", "resource_type_name", "tags", "monthly_amount", "currency"]
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func isOpen(status: string) bool { return status == "ready" || status == "in_progress" }
+
+export func findingKey(kind: string, id: string) string { return kind + ":" + id }
+
+// What the finders see ----------------------------------------------------------
+
+func regionOf(fields: Json) string {
+    for key in ["region", "regionId", "region_name", "regionName", "location", "zone", "availabilityZone", "availability_zone"] {
+        if fields.get(key).kind() == "string" && trim(fields.text(key)) != "" { return trim(fields.text(key)) }
+    }
+    return ""
+}
+
+func placesOf(services: ApiServices, orgId: string, ids: string[]) Dict<Json> {
+    out := dict<Json>()
+    for at := 0; at < ids.length; at = at + PAGE {
+        args := [jsonValue(orgId)]
+        var marks: string[] = []
+        for id in slice(ids, at, at + PAGE) {
+            args.push(jsonValue(id))
+            marks.push("$" + args.length)
+        }
+        for row in rowsOrLog(services.db, "[savings-findings] resources", "SELECT id, fields_json FROM resources WHERE organization_id = $1 AND id IN (" + join(marks, ", ") + ")", args) {
+            fields := jsonColumn(row, "fields_json")
+            tags := tagsOf(fields)
+            var held = Json {}
+            for key in tags.keys() { held = held.set(key, tags.getOr(key, "")) }
+            out.put(row.text("id"), Json { region: orNull(regionOf(fields)), tags: held })
+        }
+    }
+    return out
+}
+
+func money(amount: Json, currency: Json) Json { return amount.kind() == "number" && currency.asText() != "" ? Json { monthly_amount: amount, currency } : Json { monthly_amount: jsonValue(null), currency: jsonValue(null) } }
+
+// Everything found now, as rows to store. The arguments are the four feeds.
+export func sightings(services: ApiServices, orgId: string, orphans: Json, big: Json, support: Json, seats: Json) Json[] {
+    var ids: string[] = []
+    for list in [orphans.rows("accounts"), big.rows("accounts")] { for group in list { for r in group.rows("resources") { ids.push(r.text("id")) } } }
+    for f in support.rows("findings") { ids.push(f.text("resourceId")) }
+    places := placesOf(services, orgId, ids)
+    nowhere := Json { region: jsonValue(null), tags: Json {} }
+    var out: Json[] = []
+    owner := (from_: Json) => Json { plugin_id: from_.get("pluginId"), plugin_name: from_.get("pluginName"), account_id: from_.get("accountId"), account_name: from_.get("accountName") }
+    for group in orphans.rows("accounts") {
+        for r in group.rows("resources") {
+            days := orphans.num("costWindowDays")
+            cost := r.get("cost")
+            place := places.getOr(r.text("id"), nowhere)
+            out.push(owner(group).merge(money(cost.kind() == "object" && days > 0 ? jsonValue(cost.num("amount") * 30 / days) : jsonValue(null), cost.get("currency"))).merge(Json {
+                kind: "orphan", id: r.text("id"), title: r.text("displayName") + " (" + r.text("resourceTypeName") + ") looks orphaned", detail: r.get("reason"),
+                region: place.get("region"), tags: place.get("tags"),
+                resource_id: r.get("id"), resource_name: r.get("displayName"), resource_type_id: r.get("resourceTypeId"), resource_type_name: r.get("resourceTypeName")
+            }))
+        }
+    }
+    for group in big.rows("accounts") {
+        for r in group.rows("resources") {
+            place := places.getOr(r.text("id"), nowhere)
+            out.push(owner(group.merge(Json { pluginId: r.get("pluginId") })).merge(money(r.get("monthlySaving"), r.get("currency"))).merge(Json {
+                kind: "oversized", id: r.text("id"), title: "Right-size " + r.text("displayName") + " from " + r.get("currentSize").text("label") + " to " + r.get("recommendedSize").text("label"),
+                detail: "p95 CPU " + r.num("cpuP95") + "% over " + big.num("windowDays") + " days",
+                region: r.get("region").present() ? r.get("region") : place.get("region"), tags: place.get("tags"),
+                resource_id: r.get("id"), resource_name: r.get("displayName"), resource_type_id: r.get("resourceTypeId"), resource_type_name: r.get("resourceTypeName")
+            }))
+        }
+    }
+    for f in support.rows("findings") {
+        place := places.getOr(f.text("resourceId"), nowhere)
+        out.push(owner(f).merge(money(f.get("monthlySurcharge"), f.get("currency"))).merge(Json {
+            kind: "extended_support", id: f.text("resourceId") + ":" + f.text("releaseId"), title: "Upgrade " + f.text("displayName") + " from " + f.text("currentVersion") + " to " + f.text("targetVersion"),
+            detail: f.text("product") + " standard support ends " + f.text("standardSupportEnds"),
+            region: f.get("region").present() ? f.get("region") : place.get("region"), tags: place.get("tags"),
+            resource_id: f.get("resourceId"), resource_name: f.get("displayName"), resource_type_id: f.get("resourceTypeId"), resource_type_name: f.get("resourceTypeName")
+        }))
+    }
+    byId := dict<Json>()
+    for s in seats.rows("seats") { byId.put(s.text("id"), s) }
+    for f in seats.rows("findings") {
+        seat := byId.getOr(f.text("seatId"), Json {})
+        var holder = seat.text("memberId")
+        for key in ["login", "email", "name"] { if seat.get(key).present() { holder = seat.text(key) } }
+        target := f.text("targetSeatType") != "" ? f.text("targetSeatType") : "a cheaper"
+        title := f.text("kind") == "downgrade" ? "Move " + holder + " to " + target + " " + seat.text("product") + " seat" : (f.text("kind") == "inactive" ? "Unused " : "Duplicate ") + seat.text("product") + " seat for " + holder
+        out.push(owner(seat).merge(money(f.get("monthlySaving"), f.get("currency"))).merge(Json {
+            kind: "seat", id: f.text("kind") + ":" + f.text("seatId"), title, detail: f.get("reason").present() ? f.get("reason") : seat.get("activitySource"),
+            region: jsonValue(null), tags: Json {}, resource_id: jsonValue(null), resource_name: holder, resource_type_id: jsonValue(null), resource_type_name: seat.get("product")
+        }))
+    }
+    return out
+}
+
+// What changed ----------------------------------------------------------------
+
+struct Move {
+    kind: string
+    id: string
+    before: string
+    after: string
+    resolution: string
+}
+
+export struct Plan {
+    fresh: Json[]
+    seen: Json[]
+    // Gone before and here again.
+    returned: Json[]
+    gone: Json[]
+    moves: Move[]
+}
+
+// `stored` are the rows of the kinds that were looked at. Only a full look may
+// conclude that something is gone.
+func planOf(stored: Json[], found: Json[], wholeLook: bool) Plan {
+    byKey := dict<Json>()
+    for row in stored { byKey.put(findingKey(row.text("source_kind"), row.text("source_id")), row) }
+    plan := Plan { fresh: [], seen: [], returned: [], gone: [], moves: [] }
+    here := dict<bool>()
+    for f in found {
+        key := findingKey(f.text("kind"), f.text("id"))
+        if here.has(key) { continue }
+        here.put(key, true)
+        if !byKey.has(key) {
+            plan.fresh.push(f)
+            continue
+        }
+        plan.seen.push(f)
+        row := byKey.getOr(key, Json {})
+        if !row.get("gone_at").present() { continue }
+        // Only what we completed ourselves opens again; a person's word stands.
+        back := row.text("status") == "completed" && row.text("resolution") == "resolved"
+        plan.returned.push(f.set("back", jsonValue(back)))
+        if back { plan.moves.push(Move { kind: f.text("kind"), id: f.text("id"), before: "completed", after: "ready", resolution: "" }) }
+    }
+    if !wholeLook { return plan }
+    for row in stored {
+        if row.get("gone_at").present() || here.has(findingKey(row.text("source_kind"), row.text("source_id"))) { continue }
+        plan.gone.push(row)
+        if isOpen(row.text("status")) { plan.moves.push(Move { kind: row.text("source_kind"), id: row.text("source_id"), before: row.text("status"), after: "completed", resolution: "resolved" }) }
+    }
+    return plan
+}
+
+func change(services: ApiServices, sql: string, args: Json[]) void {
+    match sqlExec(services.db, sql, args) {
+        ok(_) => {},
+        err(e) => { eprintln("[savings-findings] " + e.message) },
+    }
+}
+
+func save(services: ApiServices, orgId: string, found: Json[], refresh: bool, now: string) void {
+    for at := 0; at < found.length; at = at + PAGE {
+        var args: Json[] = []
+        var tuples: string[] = []
+        for f in slice(found, at, at + PAGE) {
+            row := [jsonValue(orgId), f.get("kind"), f.get("id"), jsonValue(now), jsonValue(now), jsonValue(true)]
+            for column in COLUMNS { row.push(column == "tags" ? jsonValue(f.get("tags").encode()) : f.get(column)) }
+            var marks: string[] = []
+            for value in row {
+                args.push(value.exists() ? value : jsonValue(null))
+                marks.push("$" + args.length)
+            }
+            tuples.push("(" + join(marks, ", ") + ")")
+        }
+        sets := ["last_seen_at = excluded.last_seen_at"]
+        for column in COLUMNS { sets.push(column + " = excluded." + column) }
+        change(services, "INSERT INTO savings_finding_states (organization_id, source_kind, source_id, first_seen_at, last_seen_at, alert_pending, " + join(COLUMNS, ", ") + ") VALUES " + join(tuples, ", ") + " ON CONFLICT (organization_id, source_kind, source_id) DO " + (refresh ? "UPDATE SET " + join(sets, ", ") : "NOTHING"), args)
+    }
+}
+
+export struct Recorded {
+    plan: Plan
+    problem: string
+}
+
+export func record(services: ApiServices, orgId: string, found: Json[], wholeLook: bool, refresh: bool, url: string) Recorded {
+    now := isoFromMillis(currentMillis(services))
+    stored := findRows(services.db, "SELECT source_kind, source_id, status, resolution, gone_at FROM savings_finding_states WHERE organization_id = $1", [jsonValue(orgId)])
+    if stored.problem != "" { return Recorded { plan: planOf([], [], false), problem: stored.problem } }
+    plan := planOf(stored.rows, found, wholeLook)
+    save(services, orgId, plan.fresh, refresh, now)
+    if refresh { save(services, orgId, plan.seen, true, now) }
+    for f in plan.returned {
+        args := [jsonValue(orgId), f.get("kind"), f.get("id")]
+        if !f.flag("back") {
+            change(services, "UPDATE savings_finding_states SET gone_at = NULL WHERE organization_id = $1 AND source_kind = $2 AND source_id = $3", args)
+            continue
+        }
+        args.push(jsonValue(now))
+        args.push(jsonValue(now))
+        change(services, "UPDATE savings_finding_states SET gone_at = NULL, status = 'ready', status_changed_at = $4, status_changed_by_user_id = NULL, status_note = NULL, resolution = NULL, first_seen_at = $5, alert_pending = TRUE WHERE organization_id = $1 AND source_kind = $2 AND source_id = $3 AND status = 'completed'", args)
+    }
+    for row in plan.gone {
+        args := [jsonValue(orgId), row.get("source_kind"), row.get("source_id"), jsonValue(now)]
+        change(services, "UPDATE savings_finding_states SET gone_at = $4, alert_pending = FALSE WHERE organization_id = $1 AND source_kind = $2 AND source_id = $3", args)
+        if isOpen(row.text("status")) {
+            change(services, "UPDATE savings_finding_states SET status = 'completed', resolution = 'resolved', status_changed_at = $4, status_changed_by_user_id = NULL, status_note = NULL WHERE organization_id = $1 AND source_kind = $2 AND source_id = $3 AND status IN ('ready', 'in_progress')", args)
+        }
+    }
+    tellMoves(services, orgId, plan.moves, "", "", url, now)
+    return Recorded { plan, problem: "" }
+}
+
+export func settled(services: ApiServices, orgId: string, kind: string, id: string) void {
+    change(services, "UPDATE savings_finding_states SET alert_pending = FALSE WHERE organization_id = $1 AND source_kind = $2 AND source_id = $3", [jsonValue(orgId), jsonValue(kind), jsonValue(id)])
+}
+
+func tellMoves(services: ApiServices, orgId: string, moves: Move[], by: string, note: string, url: string, now: string) void {
+    if moves.length == 0 { return }
+    byKey := dict<Json>()
+    for row in rowsOrLog(services.db, "[savings-findings] events", "SELECT * FROM savings_finding_states WHERE organization_id = $1", [jsonValue(orgId)]) { byKey.put(findingKey(row.text("source_kind"), row.text("source_id")), row) }
+    for m in moves {
+        key := findingKey(m.kind, m.id)
+        if !byKey.has(key) { continue }
+        row := byKey.getOr(key, Json {})
+        name := row.text("resource_name") != "" ? row.text("resource_name") : m.id
+        title := row.text("title") != "" ? row.text("title") : row.text("resource_name")
+        _queued := publishEvent(services, orgId, Event {
+            kind: "savings.finding.status_changed", severity: "info", title: title + ": " + replace(m.after, "_", " "), url, accountId: row.text("account_id"), environment: "",
+            data: Json {
+                key, kind: m.kind, title: title != "" ? title : name, resourceName: name, resourceId: row.get("resource_id"), pluginId: row.get("plugin_id"), previousStatus: m.before, status: m.after,
+                resolution: orNull(m.resolution), changedByUserId: orNull(by), note: orNull(note), monthlySavings: row.get("monthly_amount"), currency: row.get("currency"), detectedAt: timeOrNull(row, "first_seen_at")
+            },
+            key: "savings-finding:" + key + ":" + m.after + ":" + now
+        })
+    }
+}
+
+// For people ---------------------------------------------------------------------
+
+func namesOf(services: ApiServices, ids: string[]) Dict<Json> {
+    out := dict<Json>()
+    for id in ids {
+        if id == "" || out.has(id) { continue }
+        rows := rowsOrLog(services.db, "[savings-findings] people", "SELECT display_name, email FROM users WHERE id = $1", [jsonValue(id)])
+        if rows.length > 0 { out.put(id, orNull(rows[0].text("display_name") != "" ? rows[0].text("display_name") : rows[0].text("email"))) }
+    }
+    return out
+}
+
+func changedBy(id: string, names: Dict<Json>) Json { return id != "" ? Json { userId: id, name: names.getOr(id, jsonValue(null)) } : jsonValue(null) }
+
+// The saving that was booked when somebody acted on the finding.
+func realizedFor(row: Json, events: Json[]) Json {
+    booked := row.text("source_kind") == "orphan" ? "orphan_deletion" : row.text("source_kind") == "oversized" ? "rightsizing" : ""
+    if row.text("status") != "completed" || booked == "" || row.text("resource_id") == "" { return jsonValue(null) }
+    found := substring(timeOrNull(row, "first_seen_at").asText(), 0, 10)
+    for e in events {
+        if e.text("resource_id") == row.text("resource_id") && e.text("kind") == booked && compareText(substring(e.text("occurred_on"), 0, 10), found) >= 0 { return Json { eventId: e.text("id"), title: e.text("title") } }
+    }
+    return jsonValue(null)
+}
+
+func wire(row: Json, names: Dict<Json>, events: Json[]) Json {
+    id := row.text("source_id")
+    name := row.text("resource_name") != "" ? row.text("resource_name") : id
+    return Json {
+        key: findingKey(row.text("source_kind"), id), kind: row.text("source_kind"), sourceId: id, title: row.text("title") != "" ? row.text("title") : name, detail: row.get("detail"),
+        pluginId: row.get("plugin_id"), pluginName: row.get("plugin_name"), accountId: row.get("account_id"), accountName: row.get("account_name"), region: row.get("region"),
+        resourceId: row.get("resource_id"), resourceName: name, resourceTypeId: row.get("resource_type_id"), resourceTypeName: row.get("resource_type_name"),
+        tags: jsonColumn(row, "tags").kind() == "object" ? jsonColumn(row, "tags") : Json {},
+        monthlySavings: row.get("monthly_amount").present() && row.text("currency") != "" ? Json { amount: row.num("monthly_amount"), currency: row.text("currency") } : jsonValue(null),
+        status: row.text("status"), statusChangedAt: timeOrNull(row, "status_changed_at"), statusChangedBy: changedBy(row.text("status_changed_by_user_id"), names), statusNote: row.get("status_note"),
+        resolution: row.get("resolution"), detectedAt: timeOrNull(row, "first_seen_at"), lastSeenAt: timeOrNull(row, "last_seen_at"), present: !row.get("gone_at").present(), realizedSavings: realizedFor(row, events)
+    }
+}
+
+export func recorded(services: ApiServices, orgId: string, visible: (accountId: string) => bool) Json[] {
+    var rows: Json[] = []
+    var people: string[] = []
+    for row in rowsOrLog(services.db, "[savings-findings] list", "SELECT * FROM savings_finding_states WHERE organization_id = $1", [jsonValue(orgId)]) {
+        if !visible(row.text("account_id")) { continue }
+        rows.push(row)
+        people.push(row.text("status_changed_by_user_id"))
+    }
+    names := namesOf(services, people)
+    events := rowsOrLog(services.db, "[savings-findings] booked", "SELECT id, kind, resource_id, title, CAST(occurred_on AS TEXT) AS occurred_on FROM savings_events WHERE organization_id = $1 AND kind IN ('orphan_deletion', 'rightsizing') ORDER BY occurred_on DESC", [jsonValue(orgId)])
+    var out: Json[] = []
+    for row in rows { out.push(wire(row, names, events)) }
+    return out
+}
+
+export struct Marked {
+    updated: Json[]
+    missing: string[]
+    // The titles and earlier statuses, by key, for the audit log.
+    before: Dict<Json>
+}
+
+export func mark(services: ApiServices, orgId: string, keys: string[], status: string, note: string, userId: string, visible: (accountId: string) => bool, url: string) Marked {
+    now := isoFromMillis(currentMillis(services))
+    byKey := dict<Json>()
+    for row in rowsOrLog(services.db, "[savings-findings] mark", "SELECT * FROM savings_finding_states WHERE organization_id = $1", [jsonValue(orgId)]) {
+        if visible(row.text("account_id")) { byKey.put(findingKey(row.text("source_kind"), row.text("source_id")), row) }
+    }
+    out := Marked { updated: [], missing: [], before: dict<Json>() }
+    resolution := status == "completed" ? "manual" : ""
+    by := changedBy(userId, namesOf(services, [userId]))
+    var moves: Move[] = []
+    for key in keys {
+        if !byKey.has(key) {
+            out.missing.push(key)
+            continue
+        }
+        row := byKey.getOr(key, Json {})
+        kept := rowsOrLog(services.db, "[savings-findings] mark", "UPDATE savings_finding_states SET status = $4, status_changed_at = $5, status_changed_by_user_id = $6, status_note = $7, resolution = $8 WHERE organization_id = $1 AND source_kind = $2 AND source_id = $3 RETURNING source_id", [
+            jsonValue(orgId), row.get("source_kind"), row.get("source_id"), jsonValue(status), jsonValue(now), orNull(userId), orNull(note), orNull(resolution)
+        ])
+        if kept.length == 0 {
+            out.missing.push(key)
+            continue
+        }
+        out.before.put(key, Json { status: row.text("status"), title: row.text("title") != "" ? row.text("title") : row.text("resource_name") })
+        out.updated.push(Json { key, status, statusChangedAt: now, statusChangedBy: by, statusNote: orNull(note), resolution: orNull(resolution) })
+        if row.text("status") != status { moves.push(Move { kind: row.text("source_kind"), id: row.text("source_id"), before: row.text("status"), after: status, resolution }) }
+    }
+    tellMoves(services, orgId, moves, userId, note, url, now)
+    return out
+}
+
+// The finding's day, name, note and place against words somebody typed.
+export func mentions(f: Json, words: string) bool {
+    return contains(toLower(f.text("title") + "\n" + f.text("resourceName") + "\n" + f.text("accountName") + "\n" + f.text("detail")), words)
+}
+
+export func ranked(items: Json[], field: string, direction: string) Json[] {
+    way := direction == "asc" ? 1 : -1
+    byName := (a: Json, b: Json) => {
+        named := compareLabels(a.text("resourceName"), b.text("resourceName"))
+        return named != 0 ? named : compareLabels(a.text("key"), b.text("key"))
+    }
+    return sorted(items, (a: Json, b: Json) => {
+        if field == "name" { return byName(a, b) * way }
+        if field == "detected" {
+            found := compareText(a.text("detectedAt"), b.text("detectedAt"))
+            return found != 0 ? found * way : byName(a, b)
+        }
+        path := field == "savings" ? "monthlySavings" : "statusChangedAt"
+        // Unknown comes last whichever way the list runs.
+        if !a.get(path).present() || !b.get(path).present() {
+            if a.get(path).present() { return -1 }
+            return b.get(path).present() ? 1 : byName(a, b)
+        }
+        gap := field == "savings" ? a.get(path).num("amount") - b.get(path).num("amount") : compareText(a.text(path), b.text(path))
+        return gap != 0 ? gap * way : byName(a, b)
+    })
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func held(id: string, status: string, resolution: string, gone: bool) Json { return Json { source_kind: "orphan", source_id: id, status, resolution: orNull(resolution), gone_at: gone ? jsonValue("2026-01-01T00:00:00Z") : jsonValue(null) } }
+    func said(moves: Move[]) string {
+        var out = ""
+        for m in moves { out = out + m.id + ":" + m.before + ">" + m.after + " " }
+        return out
+    }
+
+    [test]
+    func only_our_own_word_is_taken_back() {
+        stored := [held("stays", "ready", "", false), held("fixed", "in_progress", "", false), held("kept", "archived", "", false), held("back", "completed", "resolved", true), held("done", "completed", "manual", true)]
+        var found: Json[] = []
+        for id in ["stays", "back", "done", "new", "new"] { found.push(Json { kind: "orphan", id }) }
+        whole := planOf(stored, found, true)
+        assertEq(said(whole.moves), "back:completed>ready fixed:in_progress>completed ")
+        assertEq("" + whole.fresh.length + whole.seen.length + whole.returned.length + whole.gone.length, "1322")
+        // A page somebody opened saw only part of it.
+        glance := planOf(stored, found, false)
+        assertEq(said(glance.moves), "back:completed>ready ")
+        assertEq(glance.gone.length, 0)
+    }
+
+    [test]
+    func a_finding_without_a_price_is_last_both_ways() {
+        items := [Json { key: "a", resourceName: "a" }, Json { key: "b", resourceName: "b", monthlySavings: Json { amount: 5 } }, Json { key: "c", resourceName: "c", monthlySavings: Json { amount: 9 } }]
+        names := (list: Json[]) => {
+            var out = ""
+            for i in list { out = out + i.text("key") }
+            return out
+        }
+        assertEq(names(ranked(items, "savings", "desc")) + names(ranked(items, "savings", "asc")), "cbabca")
+    }
+}

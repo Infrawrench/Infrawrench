@@ -1,0 +1,239 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, trimEndChars, contains, startsWith, substring, len, indexOf, stripPrefix
+} from "std/str"
+import { resolveUrl } from "std/url"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func defaultApiUrl() string {
+    return "https://api.pulumi.com"
+}
+
+export func vendorName() string {
+    return "Pulumi Cloud"
+}
+
+export func secretSig() string {
+    return "4dabf18193072939515e22adb298388d"
+}
+
+export func maxListPages() number {
+    return 200
+}
+
+export func isSecretValue(val: Json) bool {
+    if val.kind() != "object" { return false }
+    return val.text(secretSig()) == "1b47061264138c4ac30d75fd1eb44270"
+}
+
+export func normaliseApiUrl(raw: string) Json {
+    v := trimEndChars(trim(raw), "/")
+    if v == "" { return Json { ok: true, url: defaultApiUrl() } }
+    candidate := contains(v, "://") ? v : "https://" + v
+    u := resolveUrl(candidate, "")
+    if u.kind() != "object" {
+        return Json { ok: false, url: "", error: "Pulumi Cloud plugin: \"" + raw + "\" is not a URL" }
+    }
+    if u.text("scheme") != "https" {
+        return Json { ok: false, url: "", error: "Pulumi Cloud plugin: the API URL must use https" }
+    }
+    origin := u.text("origin")
+    return Json { ok: true, url: origin }
+}
+
+export func consoleUrl(apiUrl: string) string {
+    u := resolveUrl(apiUrl, "")
+    if u.kind() != "object" { return "https://app.pulumi.com" }
+    origin := u.text("origin")
+    host := stripPrefix(origin, "https://")
+    if startsWith(host, "api.") {
+        return "https://app." + substring(host, 4, len(host))
+    }
+    return "https://" + host
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" && parsed.get("message").kind() == "string" {
+        return parsed.text("message")
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func formatApiError(status: number, path: string, restError: string) string {
+    prefix := vendorName() + " API error " + status + " for " + path + ": "
+    idx := indexOf(restError, prefix)
+    if idx >= 0 {
+        rawBody := substring(restError, idx + len(prefix), len(restError))
+        return prefix + errorDetail(rawBody)
+    }
+    return restError
+}
+
+export func stackPath(org: string, project: string, stack: string) string {
+    return "/api/stacks/" + pathEncode(org) + "/" + pathEncode(project) + "/" + pathEncode(stack)
+}
+
+export func environmentPath(org: string, project: string, name: string) string {
+    return "/api/esc/environments/" + pathEncode(org) + "/" + pathEncode(project) + "/" + pathEncode(name)
+}
+
+export func puContext(token: string, apiUrl: string, caCert: string) Json {
+    return Json {
+        token,
+        apiUrl,
+        caCert,
+        headers: Json {
+            Accept: "application/vnd.pulumi+8",
+            Authorization: "token " + token
+        }
+    }
+}
+
+export func puRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    responseAs: string,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: ctx.text("apiUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: ctx.get("headers"),
+        extraHeaders,
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return Json {
+            ok: false,
+            status,
+            error: formatApiError(status, path, res.text("error"))
+        }
+    }
+    return res
+}
+
+export func puGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return puRequest(ctx, httpService, "GET", path, query, jsonValue(null), "json", Json {})
+}
+
+export func puGetText(ctx: Json, httpService: HttpHostServices, path: string, extraHeaders: Json) Json {
+    return puRequest(ctx, httpService, "GET", path, Json {}, jsonValue(null), "text", extraHeaders)
+}
+
+export func puPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return puRequest(ctx, httpService, "POST", path, query, body, "json", Json {})
+}
+
+export func puPut(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return puRequest(ctx, httpService, "PUT", path, Json {}, body, "json", Json {})
+}
+
+export func puPatch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return puRequest(ctx, httpService, "PATCH", path, Json {}, body, "json", Json {})
+}
+
+export func puDelete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    return puRequest(ctx, httpService, "DELETE", path, Json {}, jsonValue(null), "json", Json {})
+}
+
+export func puPatchEnvironmentYaml(ctx: Json, httpService: HttpHostServices, path: string, yaml: string) Json {
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: ctx.text("apiUrl") + path,
+        errorPath: path,
+        method: "PATCH",
+        headers: ctx.get("headers"),
+        body: yaml,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        bodyType: "application/x-yaml",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return Json {
+            ok: false,
+            status,
+            error: formatApiError(status, path, res.text("error"))
+        }
+    }
+    return res
+}
+
+export func puGetAllCursor(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    nextKey: string,
+    maxPages: number
+) Json {
+    limit := maxPages > 0 ? maxPages : maxListPages()
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" { q = q.set("continuationToken", jsonValue(cursor)) }
+        res := puGet(ctx, httpService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                incompleteList: false,
+                items: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, listKey)
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                incompleteList: true,
+                items: [],
+                error: checked.text("error")
+            }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        nextVal := body.kind() == "object" ? body.get(nextKey) : jsonValue(null)
+        nextCursor := nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        incompleteList: true,
+        items: [],
+        error: truncErr.errorMessage()
+    }
+}

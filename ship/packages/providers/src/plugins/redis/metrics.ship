@@ -1,0 +1,127 @@
+import { jsonValue } from "std/json"
+import { trim, split, startsWith, contains, indexOf, substring, len, stripSuffix } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { round, finite, parseNumber } from "std/math"
+import { dict, Dict } from "std/collections"
+
+export func parseRedisInfo(raw: string) Dict<string> {
+    result := dict<string>()
+    for rawLine in split(raw, "\n") {
+        line := stripSuffix(rawLine, "\r")
+        if startsWith(line, "#") || !contains(line, ":") { continue }
+        colon := indexOf(line, ":")
+        key := trim(substring(line, 0, colon))
+        val := trim(substring(line, colon + 1, len(line)))
+        result.put(key, val)
+    }
+    return result
+}
+
+export func parseKeyCount(raw: string) number {
+    matches := findMatches("(?:^|,)keys=(\\d+)(?:,|$)", "", raw).list()
+    if matches.length == 0 { return 0 }
+    group := matches[0].list()
+    if group.length < 2 { return 0 }
+    n := parseNumber(group[1].asText())
+    return finite(n) ? n : 0
+}
+
+func numField(info: Dict<string>, key: string) Json {
+    if !info.has(key) { return Json { ok: false, value: 0 } }
+    raw := trim(info.getOr(key, ""))
+    if raw == "" { return Json { ok: false, value: 0 } }
+    if !testPattern("^-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$", "", raw) {
+        return Json { ok: false, value: 0 }
+    }
+    n := parseNumber(raw)
+    if !finite(n) { return Json { ok: false, value: 0 } }
+    return Json { ok: true, value: n }
+}
+
+func pushPoint(out: Json[], label: string, value: number, timestamp: number, unit: string) void {
+    if !finite(value) { return }
+    rounded := round(value * 1000) / 1000
+    var item = Json {
+        label,
+        points: [Json { timestamp, value: rounded }]
+    }
+    if unit != "" {
+        item = item.set("unit", jsonValue(unit))
+    }
+    out.push(item)
+}
+
+export func infoSeries(info: Dict<string>, timestamp: number) Json[] {
+    var out: Json[] = []
+
+    ops := numField(info, "instantaneous_ops_per_sec")
+    if ops.flag("ok") { pushPoint(out, "Ops/sec", ops.num("value"), timestamp, "ops/s") }
+
+    clients := numField(info, "connected_clients")
+    if clients.flag("ok") { pushPoint(out, "Connected clients", clients.num("value"), timestamp, "") }
+
+    blocked := numField(info, "blocked_clients")
+    if blocked.flag("ok") { pushPoint(out, "Blocked clients", blocked.num("value"), timestamp, "") }
+
+    used := numField(info, "used_memory")
+    if used.flag("ok") {
+        pushPoint(out, "Used memory", used.num("value") / (1024 * 1024), timestamp, "MB")
+    }
+
+    maxMem := numField(info, "maxmemory")
+    if used.flag("ok") && maxMem.flag("ok") && maxMem.num("value") != 0 {
+        pushPoint(out, "Memory used of maxmemory", (used.num("value") / maxMem.num("value")) * 100, timestamp, "%")
+    }
+
+    evicted := numField(info, "evicted_keys")
+    if evicted.flag("ok") { pushPoint(out, "Evicted keys (total)", evicted.num("value"), timestamp, "") }
+
+    expired := numField(info, "expired_keys")
+    if expired.flag("ok") { pushPoint(out, "Expired keys (total)", expired.num("value"), timestamp, "") }
+
+    hits := numField(info, "keyspace_hits")
+    misses := numField(info, "keyspace_misses")
+    if hits.flag("ok") && misses.flag("ok") {
+        total := hits.num("value") + misses.num("value")
+        if total > 0 {
+            pushPoint(out, "Hit ratio", (hits.num("value") / total) * 100, timestamp, "%")
+        }
+    }
+
+    var keys = 0
+    var sawKeyspace = false
+    var calls = 0
+    var usec = 0
+    for k in info.keys() {
+        v := info.getOr(k, "")
+        if testPattern("^db\\d+$", "", k) {
+            m := findMatches("(?:^|,)keys=(\\d+)", "", v).list()
+            if m.length > 0 && m[0].list().length >= 2 {
+                n := parseNumber(m[0].list()[1].asText())
+                if finite(n) {
+                    keys = keys + n
+                    sawKeyspace = true
+                }
+            }
+        } else if startsWith(k, "cmdstat_") {
+            cm := findMatches("(?:^|,)calls=(\\d+)", "", v).list()
+            um := findMatches("(?:^|,)usec_per_call=([\\d.]+)", "", v).list()
+            if cm.length > 0 && cm[0].list().length >= 2 && um.length > 0 && um[0].list().length >= 2 {
+                c := parseNumber(cm[0].list()[1].asText())
+                u := parseNumber(um[0].list()[1].asText())
+                if finite(c) && finite(u) {
+                    calls = calls + c
+                    usec = usec + c * u
+                }
+            }
+        }
+    }
+
+    if sawKeyspace || info.has("keyspace_hits") {
+        pushPoint(out, "Keys", keys, timestamp, "")
+    }
+    if calls > 0 {
+        pushPoint(out, "Avg command latency (since restart)", usec / calls / 1000, timestamp, "ms")
+    }
+    return out
+}

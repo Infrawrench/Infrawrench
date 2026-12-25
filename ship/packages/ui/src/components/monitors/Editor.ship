@@ -1,0 +1,188 @@
+import { ProbeFields } from "./Probe"
+import { jsonField, jsonFieldKind, jsonSet, jsonSubArray, jsonStrings } from "std/json"
+import { sleep } from "std/time"
+import { setText, itemBy } from "../services/form"
+import { monitorDraft, loadSuggestions, suggestedFields, validateMonitor, updateMonitor } from "./model"
+
+func HeartbeatFields(fields: string, options: string, seed: bool, existing: bool, selection: string, suggestions: string, feedback: string, busy: bool, choose: (key: string) => void, edit: (key: string, value: string) => void) {
+    inputClass := "w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+    label := "text-xs font-medium text-on-surface-secondary mb-1"
+    jobs := jsonSubArray(suggestions,"options")
+    selected := itemBy(jobs,"key",selection)
+    cron := jsonField(fields,"kind") == "cron"
+    show := existing || selection != ""
+    return (
+        <div class="mt-4 flex flex-col gap-3">
+            {!existing ? (
+                <div class="flex flex-col">
+                    <span class={label}>Scheduled job</span>
+                    <select ariaLabel="Scheduled job" id="heartbeat-source" class={inputClass} value={selection} disabled={busy || seed} onChange={choose}>
+                        <option disabled value="">{suggestions == "" ? "Loading scheduled resources…" : jobs.length == 0 ? "No scheduled resources found" : "Pick a scheduled resource…"}</option>
+                        {jobs.map((job) => (<option value={jsonField(job,"key")}>{jsonField(job,"label")}</option>))}
+                        <option value="__custom__">Custom schedule…</option>
+                    </select>
+                    {jsonField(selected,"unreadable") == "true" ? (<span class="mt-1 text-xs text-warning whitespace-normal">This schedule could not be read automatically. Rewrite it as five-field cron.</span>) : null}
+                    {jsonField(selected,"watched") == "true" ? (<span class="mt-1 text-xs text-on-surface-faint">Already watched by another heartbeat.</span>) : null}
+                </div>
+            ) : null}
+            <div class="flex flex-col">
+                <span class={label}>Name</span>
+                <input ariaLabel="Name" id="heartbeat-name" class={inputClass} placeholder="Nightly backup" disabled={busy} value={jsonField(fields,"name")} onInput={(v: string) => { edit("name",v) }} />
+                {jsonField(feedback,"nameProblem") != "" ? (<span role="alert" class="mt-1 text-xs text-danger">{jsonField(feedback,"nameProblem")}</span>) : null}
+            </div>
+            {show ? (
+                <div class="flex flex-col gap-3">
+                    <div role="radiogroup" ariaLabel="Schedule" class="flex flex-col">
+                        <span class={label}>Schedule</span>
+                        <div class="flex gap-4 text-sm text-on-surface">
+                            <label class="flex items-center gap-1.5">
+                                <input type="radio" name="heartbeat-kind" ariaLabel="Cron" checked={cron} disabled={busy} onChange={(v: bool) => { if v { edit("kind","cron") } }} />
+                                <span>Cron</span>
+                            </label>
+                            <label class="flex items-center gap-1.5">
+                                <input type="radio" name="heartbeat-kind" ariaLabel="Fixed interval" checked={!cron} disabled={busy} onChange={(v: bool) => { if v { edit("kind","interval") } }} />
+                                <span>Fixed interval</span>
+                            </label>
+                        </div>
+                    </div>
+                    {cron ? (
+                        <div class="flex gap-3">
+                            <div class="flex-1 min-w-0 flex flex-col">
+                                <span class={label}>Cron expression</span>
+                                <input id="heartbeat-cron" ariaLabel="Cron expression" class={inputClass + " font-mono"} placeholder="0 2 * * *"
+                                    value={jsonField(fields,"cron")} disabled={busy} onInput={(v: string) => { edit("cron",v) }} />
+                            </div>
+                            <div class="flex-1 min-w-0 flex flex-col">
+                                <span class={label}>Time zone</span>
+                                <input id="heartbeat-timezone" ariaLabel="Time zone" class={inputClass} placeholder="UTC" suggestions={jsonStrings(jsonField(options,"zones"))}
+                                    value={jsonField(fields,"zone")} disabled={busy} onInput={(v: string) => { edit("zone",v) }} />
+                            </div>
+                        </div>
+                    ) : (
+                        <div class="flex flex-col">
+                            <span class={label}>Interval (minutes)</span>
+                            <input type="number" id="heartbeat-interval" ariaLabel="Interval (minutes)" class={inputClass}
+                                value={jsonField(fields,"interval")} disabled={busy} onInput={(v: string) => { edit("interval",v) }} />
+                        </div>
+                    )}
+                    {jsonField(feedback,"problem") != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal">{jsonField(feedback,"problem")}</span>) : null}
+                    {jsonField(feedback,"preview") != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(feedback,"preview")}</span>) : null}
+                    <div class="flex flex-col">
+                        <span class={label}>Grace period (minutes)</span>
+                        <input type="number" id="heartbeat-grace" ariaLabel="Grace period (minutes)" class={inputClass}
+                            value={jsonField(fields,"grace")} disabled={busy} onInput={(v: string) => { edit("grace",v) }} />
+                        {jsonField(feedback,"graceProblem") != "" ? (<span role="alert" class="mt-1 text-xs text-danger whitespace-normal">{jsonField(feedback,"graceProblem")}</span>) : null}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func MonitorEditor(probes: bool, org: string, token: string, instance: string, target: string, write: bool, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var options = ""
+    var suggestions = ""
+    var selection = ""
+    var fields = ""
+    var pending = ""
+    var feedback = ""
+    var generation = 0
+    var saving = false
+    var issue = ""
+    id := jsonField(target,"id")
+    action := jsonField(target,"action")
+    seed := jsonField(target,"seed")
+    confirm := action == "delete" || action == "rotate"
+    kind := probes ? "probe" : "heartbeat"
+    title := action == "delete" ? "Delete " + kind : action == "rotate" ? "Replace URL" : (id == "" ? "New " : "Edit ") + kind
+    submit := action == "delete" ? "Delete" : action == "rotate" ? "Replace URL" : id == "" ? "Create " + kind : "Save changes"
+    if current != instance {
+        current = instance
+        fields = ""
+        options = ""
+        suggestions = seed == "" ? "" : "{\"options\":[" + seed + "]}"
+        selection = jsonField(seed,"key")
+        pending = ""
+        feedback = ""
+        generation = generation + 1
+        saving = false
+        issue = ""
+        if !confirm {
+            spawn (() => {
+                response := monitorDraft(probes,target)
+                if current != instance { return }
+                options = response
+                fields = jsonField(response,"fields")
+                issue = jsonField(response,"error")
+                if (probes || id == "") && seed == "" {
+                    choices := loadSuggestions(probes,org,token,"")
+                    if current == instance { suggestions = choices }
+                }
+            })()
+        }
+    }
+    chosen := itemBy(jsonSubArray(suggestions,"options"),"key",selection)
+    context := selection + "/" + fields
+    if fields != "" && pending != context {
+        pending = context
+        generation = generation + 1
+        ticket := generation
+        sample := fields
+        feedback = ""
+        issue = ""
+        spawn (() => {
+            sleep(80)
+            if ticket != generation || instance != current { return }
+            result := validateMonitor(probes,sample,chosen)
+            if ticket == generation && current == instance {
+                feedback = result
+                issue = jsonField(result,"error")
+            }
+        })()
+    }
+    locked := saving || !write || (!confirm && ((id == "" && selection == "") || jsonFieldKind(feedback,"body") != "object"))
+    return (
+        <div class="absolute inset-0 bg-black/60 flex items-center justify-center" role="dialog" ariaModal ariaLabel={title}>
+            <div class="absolute inset-0" onClick={() => { if !saving { finish(false) } }} />
+            <div class={(probes ? "w-[448px]" : "w-[480px]") + " max-w-90/100 max-h-94/100 overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl flex flex-col"}>
+                <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                {confirm ? (
+                    <span class="mt-4 text-sm text-on-surface-secondary whitespace-normal">{action == "delete" ? "Delete " + kind + " \"" + jsonField(target,"name") + "\"?" : "Replace the ping URL? Jobs using the current URL stop being recorded at once."}</span>
+                ) : probes ? (
+                    <ProbeFields fields={fields} options={options} existing={id != ""} selection={selection} suggestions={suggestions}
+                        feedback={feedback} busy={saving || fields == ""} choose={(key: string) => {
+                            selection = key
+                            fields = suggestedFields(probes,fields,itemBy(jsonSubArray(suggestions,"options"),"key",key))
+                        }} edit={(key: string, value: string) => { fields = setText(fields,key,value) }} />
+                ) : (
+                    <HeartbeatFields fields={fields} options={options} seed={seed != ""} existing={id != ""} selection={selection} suggestions={suggestions}
+                        feedback={feedback} busy={saving || fields == ""} choose={(key: string) => {
+                            selection = key
+                            fields = suggestedFields(probes,fields,itemBy(jsonSubArray(suggestions,"options"),"key",key))
+                        }} edit={(key: string, value: string) => { fields = setText(fields,key,value) }} />
+                )}
+                {issue != "" ? (<span role="alert" class="mt-3 text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                <div class="mt-4 flex justify-end gap-2">
+                    <button disabled={saving} class="rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" onClick={() => { finish(false) }}>Cancel</button>
+                    <button disabled={locked} class={confirm ? "rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50" : "rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"}
+                        onClick={() => {
+                            if locked || saving || !write || (!confirm && selection + "/" + fields != pending) { return }
+                            body := jsonField(feedback,"body")
+                            saving = true
+                            changeBusy(true)
+                            issue = ""
+                            spawn (() => {
+                                response := updateMonitor(probes,org,token,action,id,body)
+                                if current != instance { return }
+                                saving = false
+                                changeBusy(false)
+                                issue = jsonField(response,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{saving ? "Saving…" : submit}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

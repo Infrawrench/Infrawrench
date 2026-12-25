@@ -1,0 +1,141 @@
+import { Session, sendEvent, readReply } from "std/session"
+import { Oneshot, oneshot, emptyOneshot } from "std/sync"
+import { readJson, jsonValue } from "std/json"
+import { toBase64, len, substring } from "std/str"
+import { floor, min } from "std/math"
+import { testPattern } from "std/regex"
+import { resolveUrl } from "std/url"
+import { initialCommand, printable, terminalOptions } from "./presentation"
+
+export struct Transport {
+    write: (data: string) => void
+    resize: (size: Json) => void
+    close: () => void
+}
+
+export struct Shell {
+    size: () => Json
+    closed: () => bool
+    finish: (problem: string) => void
+    output: (bytes: string) => void
+    connected: (transport: Transport) => void
+    review: (question: Json) => Oneshot
+}
+
+export struct Terminal {
+    receive: (event: Json) => bool
+}
+
+func validSize(value: number) bool {
+    return value >= 1 && value <= 4096 && floor(value) == value
+}
+
+func writeChunks(transport: Transport, bytes: string) {
+    // Split only on a base64 quantum, even for large clipboard pastes.
+    for i := 0; i < len(bytes); i = i + 65536 {
+        transport.write(substring(bytes,i,min(i+65536,len(bytes))))
+    }
+}
+
+export func startTerminal(input: Json, port: Session, dial: (shell: Shell) => () => void) Terminal {
+    sendEvent(port,Json { type: "options", options: terminalOptions(input) })
+    var closed = false
+    var started = false
+    var connected = false
+    var transport = Transport { write: (bytes: string) => {}, resize: (size: Json) => {}, close: () => {} }
+    var stop = () => {}
+    var pending = emptyOneshot()
+    var challenge = ""
+    var size = Json { cols: 80, rows: 24 }
+    output := (data: string) => {
+        if !closed { sendEvent(port,Json { type: "output", data }) }
+    }
+    finish := (problem: string) => {
+        if closed { return }
+        status := problem == "" ? "Connection closed" : printable(problem)
+        ending := input.text("ending") == "" ? "Connection closed" : input.text("ending")
+        line := problem == "" ? "\r\n\u001b[90m[" + ending + "]\u001b[0m\r\n" : "\r\n\u001b[31m" + status + "\u001b[0m\r\n"
+        output(toBase64(line))
+        closed = true
+        if pending.present() { pending.resolve(jsonValue("")) }
+        challenge = ""
+        stop()
+        sendEvent(port,Json { type: "closed", status })
+    }
+    review := (question: Json) => {
+        // A new ticket may be needed to reach the same session again; a host key is only asked about before the first.
+        renewal := question.flag("renewal")
+        if closed || challenge != "" || (connected && !renewal) || question.text("id") == "" { return emptyOneshot() }
+        answer := oneshot()
+        pending = answer
+        challenge = question.text("id")
+        sendEvent(port,Json { type: renewal ? "renewal" : "review", question })
+        return answer
+    }
+    ready := (next: Transport) => {
+        if closed { next.close(); return }
+        if connected || challenge != "" { return }
+        connected = true
+        transport = next
+        next.resize(size)
+        sendEvent(port,Json { type: "status", status: "Connected" })
+        command := initialCommand(input)
+        if command != "" { writeChunks(next,toBase64(command + "\n")) }
+    }
+    shell := Shell { size: () => size, closed: () => closed, finish, output, review, connected: ready }
+    receive := (event: Json) => {
+        if closed { return false }
+        kind := event.text("type")
+        if kind == "close" || kind == "error" {
+            finish("")
+        } else if kind == "ready" || kind == "resize" {
+            cols := event.num("cols")
+            rows := event.num("rows")
+            if !validSize(cols) || !validSize(rows) { return true }
+            size = Json { cols, rows }
+            if kind == "ready" && !started {
+                started = true
+                host := input.text("sshHost")
+                user := input.text("sshUsername")
+                number := input.num("port") == 0 ? 22 : input.num("port")
+                dest := host == "" || user == "" ? "SSH" : printable(user + "@" + host + ":" + number)
+                greeting := printable(input.text("greeting"))
+                output(toBase64(greeting != "" ? "\u001b[90m" + greeting + "\u001b[0m\r\n" : "\u001b[90mConnecting to \u001b[0m" + dest + "\u001b[90m…\u001b[0m\r\n"))
+                sendEvent(port,Json { type: "status", status: greeting != "" ? greeting : "Connecting to " + dest + "…" })
+                stop = dial(shell)
+                if closed { stop() }
+            } else if connected { transport.resize(size) }
+        } else if kind == "viewport" && connected {
+            // The room this window has, while somebody else's sets the size.
+            if validSize(event.num("cols")) && validSize(event.num("rows")) { transport.resize(Json { cols: event.num("cols"), rows: event.num("rows"), viewport: true }) }
+        } else if kind == "trust" && challenge != "" && event.text("id") == challenge {
+            challenge = ""
+            pending.resolve(jsonValue(event.text("ticket")))
+            pending = emptyOneshot()
+        } else if kind == "link" {
+            url := event.text("url")
+            parsed := resolveUrl(url,"")
+            if len(url) <= 8192 && testPattern("^https?://","i",url) && parsed.present() && !parsed.flag("credentials") {
+                sendEvent(port,Json { type: "link", url })
+            }
+        } else if connected && (kind == "input" || kind == "binary") && event.get("data").kind() == "string" {
+            data := event.text("data")
+            writeChunks(transport,kind == "input" ? toBase64(data) : data)
+        }
+        return !closed
+    }
+    return Terminal { receive }
+}
+
+export func drive(terminal: Terminal, port: Session) string {
+    for true {
+        frame := readReply(port)
+        event := readJson(frame)
+        if !event.present() {
+            terminal.receive(Json { type: "close" })
+            return "Invalid terminal event."
+        }
+        if !terminal.receive(event) { return "" }
+    }
+    return ""
+}

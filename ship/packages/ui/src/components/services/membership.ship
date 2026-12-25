@@ -1,0 +1,91 @@
+import { membershipWrites } from "./memberChanges"
+import { orgRequest } from "../organization"
+import { jsonArrayItems, jsonField, jsonQuote, jsonSet, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { setText, itemBy, replaceItem, addItem } from "./form"
+import { servicePath } from "./api"
+
+export struct MembershipCounts {
+    count: number
+    added: number
+    removed: number
+    status: string
+}
+
+export func membershipCounts(detail: string, pending: string) MembershipCounts {
+    var added = 0
+    var removed = 0
+    for step in jsonArrayItems(pending) {
+        if jsonField(step,"action") == "drop" {
+            removed = removed + 1
+        } else {
+            added = added + 1
+        }
+    }
+    var status = added > 0 ? "" + added + " to add" : ""
+    if removed > 0 { status = status + (status == "" ? "" : " · ") + removed + " to remove" }
+    return MembershipCounts { count: jsonSubArray(detail,"members").length + added - removed, added: added, removed: removed, status: status }
+}
+
+func memberOption(row: string) string {
+    return setText(setText(row,"id",jsonField(row,"resourceId")),"displayName",jsonField(row,"resourceName"))
+}
+
+export func memberOptions(detail: string, pending: string) string[] {
+    var rows: string[] = []
+    steps := jsonArrayItems(pending)
+    for change in steps {
+        if jsonField(change,"action") != "drop" { rows.push(change) }
+    }
+    for saved in jsonSubArray(detail,"members") { rows.push(memberOption(saved)) }
+    for saved in jsonSubArray(detail,"excluded") {
+        if itemBy(steps,"id",jsonField(saved,"resourceId")) == "" { rows.push(memberOption(saved)) }
+    }
+    return rows
+}
+
+export func memberBadge(member: string, excluded: bool, action: string) string {
+    if action == "add" { return "New" }
+    if action == "restore" { return "Will be restored" }
+    if action == "drop" { return jsonField(member,"source") == "rule" ? "Will be excluded" : "Will be removed" }
+    if excluded { return "Excluded" }
+    if jsonField(member,"source") == "rule" { return "Rule " + (parseNumber(jsonField(member,"ruleIndex")) + 1) }
+    return ""
+}
+
+export func toggleMember(detail: string, pending: string, row: string, addOnly: bool) string {
+    id := jsonField(row,"id")
+    if id == "" { return pending }
+    var at = 0
+    for step in jsonArrayItems(pending) {
+        if jsonField(step,"id") == id { return replaceItem(pending,at,"") }
+        at = at + 1
+    }
+    member := itemBy(jsonSubArray(detail,"members"),"resourceId",id)
+    if addOnly && member != "" { return pending }
+    excluded := !addOnly && itemBy(jsonSubArray(detail,"excluded"),"resourceId",id) != ""
+    return addItem(pending,setText(row,"action",member != "" ? "drop" : (excluded ? "restore" : "add")))
+}
+
+export func applyChanges(org: string, token: string, id: string, pending: string) string {
+    if pending == "[]" { return "{}" }
+    plan := membershipWrites(pending)
+    if jsonField(plan,"error") != "" { return jsonSet(plan,"failed",pending) }
+    path := servicePath(id) + "/members"
+    var failed = "["
+    var message = ""
+    for step in jsonSubArray(plan,"writes") {
+        method := jsonField(step,"method")
+        url := method == "POST" ? path : path + "/" + encodeUrlComponent(jsonField(step,"id")) + (jsonField(step,"restore") == "true" ? "?restore=1" : "")
+        result := orgRequest(org,token,method,url,jsonField(step,"body"))
+        issue := jsonField(result,"error")
+        if issue != "" {
+            if message == "" { message = issue }
+            for row in jsonSubArray(step,"changes") {
+                failed = failed + (failed == "[" ? "" : ",") + row
+            }
+        }
+    }
+    return "{\"error\":" + jsonQuote(message) + ",\"failed\":" + failed + "]}"
+}

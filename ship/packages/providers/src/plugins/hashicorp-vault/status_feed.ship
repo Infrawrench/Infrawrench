@@ -1,0 +1,21 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func isVaultIncident(title: string) bool {
+    return testPattern("\\bvault\\b", "i", title) && !testPattern("\\bradar\\b", "i", title)
+}
+
+export func parseVaultStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(
+        body,
+        "https://status.hashicorp.com",
+        (name: string) => Json { services: [name] }
+    )
+    var out: Json[] = []
+    for inc in incidents {
+        if !isVaultIncident(inc.text("title")) { continue }
+        out.push(inc.set("services", jsonValue(["HCP Vault"])))
+    }
+    return out
+}

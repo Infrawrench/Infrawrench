@@ -1,0 +1,169 @@
+import { jsonField, jsonSubArray, jsonArrayItems, jsonQuote } from "std/json"
+import { parseNumber } from "std/math"
+import { loadAccounts } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { itemBy, hasChoice, addItem, indexed } from "../services/form"
+import { changePage, impactPage, pageQuery, pinChange, providerStatus } from "./model"
+import { ProviderEvents, ChangeRow } from "./Parts"
+
+func Pager(page: number, pages: number, total: string, go: (page: number) => void) {
+    style := "px-3 py-1 text-sm border border-border-strong rounded-lg text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-30"
+    return (
+        <div class="flex items-center justify-between mt-4 shrink-0">
+            <span class="text-xs text-on-surface-muted">{total + " events"}</span>
+            <div class="flex gap-2">
+                <button class={style} ariaLabel="Previous page" disabled={page <= 1} onClick={() => { go(page - 1) }}>Previous</button>
+                <span class="px-3 py-1 text-sm text-on-surface-tertiary" ariaLabel={"Page " + page + " of " + pages}>{"" + page + " / " + pages}</span>
+                <button class={style} ariaLabel="Next page" disabled={page >= pages} onClick={() => { go(page + 1) }}>Next</button>
+            </div>
+        </div>
+    )
+}
+
+export func ChangesPanel(org: string, token: string, workspace: number, revision: number, write: bool, pin: bool,
+    moment: () => void, open: (row: string) => void, modal: (target: string) => void) {
+    var scope = ""
+    var requested = ""
+    var sequence = 0
+    var loading = false
+    var issue = ""
+    var view = ""
+    var events = ""
+    var impacts = ""
+    var kind = ""
+    var account = ""
+    var accounts: AccountRow[] = []
+    var page = 1
+    var expanded = ""
+    var marked = "[]"
+    var saving = ""
+    var annotationIssue = ""
+    context := org + "/" + workspace
+    local := org == "" || token == ""
+    if scope != context {
+        scope = context
+        requested = ""
+        view = ""
+        issue = ""
+        loading = false
+        events = ""
+        impacts = ""
+        kind = ""
+        page = 1
+        account = ""
+        expanded = ""
+        marked = "[]"
+        saving = ""
+        annotationIssue = ""
+        accounts = []
+        if !local {
+            spawn (() => {
+                options := loadAccounts(org,token)
+                if context == scope { accounts = options }
+            })()
+            spawn (() => {
+                providers := providerStatus(org,token)
+                if context == scope { events = providers }
+            })()
+        }
+    }
+    path := pageQuery(page,kind,account)
+    key := path + "/" + revision
+    if !local && requested != key {
+        requested = key
+        sequence = sequence + 1
+        ticket := sequence
+        loading = true
+        issue = ""
+        impacts = ""
+        spawn (() => {
+            data := changePage(org,token,path)
+            if context != scope || sequence != ticket { return }
+            issue = jsonField(data,"error")
+            loading = false
+            if issue != "" { return }
+            view = data
+            // Spend may be unreadable even though the change feed is available.
+            costs := impactPage(org,token,jsonField(data,"ids"))
+            if context == scope && sequence == ticket { impacts = costs }
+        })()
+    }
+    if local {
+        return (
+            <div class="flex-1 overflow-y-auto flex flex-col p-6">
+                <h1 class="text-xl font-semibold mb-1">Changes</h1>
+                <span class="text-sm text-on-surface-muted whitespace-normal">The change timeline is recorded by Infrawrench Cloud. Sign in to an organization to see it.</span>
+            </div>
+        )
+    }
+    choices := "bg-surface-overlay border border-border-strong rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary"
+    incidents := jsonSubArray(events,"rows")
+    entries := indexed(jsonSubArray(view,"rows"))
+    costs := jsonSubArray(impacts,"rows")
+    pages := parseNumber(jsonField(view,"pages"))
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6">
+            <h1 class="text-xl font-semibold mb-1">Changes</h1>
+            <span class="text-sm text-on-surface-muted mb-6 whitespace-normal">Everything the resource poller saw appear, change, or disappear across your connected providers.</span>
+            {incidents.length > 0 ? (<ProviderEvents events={incidents} />) : null}
+            <div class="flex gap-3 mb-4 shrink-0">
+                <select id="changes-kind-filter" ariaLabel="Filter by change kind" class={choices} value={kind}
+                    onChange={(value: string) => { kind = value; page = 1 }}>
+                    <option value="">All kinds</option>
+                    <option value="created">created</option>
+                    <option value="updated">updated</option>
+                    <option value="deleted">deleted</option>
+                </select>
+                <select id="changes-account-filter" ariaLabel="Filter by account" class={choices} value={account}
+                    onChange={(value: string) => { account = value; page = 1 }}>
+                    <option value="">All accounts</option>
+                    {accounts.map((item) => (<option value={item.id}>{item.displayName}</option>))}
+                </select>
+                <div class="flex-1" />
+                <button class="px-3 py-1.5 text-sm border border-border-strong rounded-lg text-on-surface-tertiary hover:text-on-surface-secondary whitespace-nowrap"
+                    title="Merge every feed around one timestamp: changes, incidents, anomalies and workflow runs" onClick={moment}>Investigate a moment</button>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex items-center gap-1 mb-4 text-sm text-danger">
+                    <span>{"Couldn't load the change feed: " + issue}</span>
+                    <button class="underline" onClick={() => { requested = "" }}>Retry</button>
+                </div>
+            ) : null}
+            <div class="border border-border rounded-xl overflow-hidden flex flex-col shrink-0">
+                {loading ? (
+                    <div role="status" class="flex justify-center px-4 py-8 text-sm text-on-surface-faint">Loading…</div>
+                ) : entries.length == 0 ? (
+                    <div class="px-4 py-12 flex flex-col items-center">
+                        <span class="text-sm text-on-surface-faint">No changes recorded yet.</span>
+                        <span class="text-xs text-on-surface-faint mt-1">Events appear here after the poller has synced your accounts at least twice.</span>
+                    </div>
+                ) : (
+                    <div class="flex flex-col">
+                        {entries.map((entry) => (
+                            <ChangeRow entry={entry.data} last={entry.index + 1 == entries.length} write={write} pin={pin}
+                                impact={itemBy(costs,"changeId",jsonField(entry.data,"id"))} expanded={expanded == jsonField(entry.data,"id")}
+                                pinned={hasChoice(jsonArrayItems(marked),jsonField(entry.data,"id"))} saving={saving == jsonField(entry.data,"id")}
+                                expand={() => { expanded = expanded == jsonField(entry.data,"id") ? "" : jsonField(entry.data,"id") }}
+                                open={() => { open(entry.data) }} preview={() => { modal(entry.data) }}
+                                annotate={() => {
+                                    if saving != "" || !pin { return }
+                                    id := jsonField(entry.data,"id")
+                                    saving = id
+                                    annotationIssue = ""
+                                    spawn (() => {
+                                        reply := pinChange(org,token,id)
+                                        if scope != context { return }
+                                        saving = ""
+                                        annotationIssue = jsonField(reply,"error")
+                                        if annotationIssue == "" && !hasChoice(jsonArrayItems(marked),id) { marked = addItem(marked,jsonQuote(id)) }
+                                    })()
+                                }} />
+                        ))}
+                    </div>
+                )}
+            </div>
+            {annotationIssue != "" ? (<span class="text-xs text-danger mt-2" role="alert">{annotationIssue}</span>) : null}
+            {pages > 1 ? (<Pager page={page} pages={pages} total={jsonField(view,"total")} go={(n: number) => { page = n }} />) : null}
+        </div>
+    )
+}

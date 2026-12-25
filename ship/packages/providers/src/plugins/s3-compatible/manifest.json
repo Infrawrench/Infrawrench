@@ -1,0 +1,101 @@
+{
+  "id": "s3-compatible",
+  "egressHosts": [],
+  "displayName": "S3-Compatible Storage",
+  "description": "Any S3-compatible object store (MinIO, Ceph RGW, Garage, SeaweedFS and others). Browse and upload objects, manage buckets, policies, versioning, Object Lock, tags, lifecycle and CORS rules, and on MinIO see cluster health, servers, drives and usage.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#475569\"/><g transform=\"translate(20,20) scale(2.5)\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><ellipse cx=\"12\" cy=\"5\" rx=\"9\" ry=\"3\"/><path d=\"M3 5V19A9 3 0 0 0 21 19V5\"/><path d=\"M3 12A9 3 0 0 0 21 12\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "endpoint",
+      "providerHost": true,
+      "tunnel": "address",
+      "providerHostSubdomains": true,
+      "label": "Endpoint URL",
+      "description": "The S3 API address of your server, with the port if it is not 443: for MinIO usually https://minio.example.com:9000 (the API port, not the console port), for Ceph the RADOS Gateway URL.",
+      "sensitive": false,
+      "placeholder": "https://minio.example.com:9000"
+    },
+    {
+      "key": "region",
+      "label": "Region",
+      "description": "The region the server signs requests for. MinIO and Garage default to us-east-1 unless you configured another (MINIO_SITE_REGION, Garage's s3_region); Ceph uses its zonegroup name.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "us-east-1",
+      "defaultValue": "us-east-1"
+    },
+    {
+      "key": "accessKey",
+      "label": "Access Key",
+      "description": "An access key for the server. On MinIO create one under Access Keys in the console (or `mc admin user svcacct add`); the root user also sees cluster health. On Ceph use `radosgw-admin user create`.",
+      "sensitive": false,
+      "placeholder": "minioadmin"
+    },
+    {
+      "key": "secretKey",
+      "label": "Secret Key",
+      "description": "The secret key paired with the access key.",
+      "sensitive": true
+    },
+    {
+      "key": "addressing",
+      "label": "Addressing",
+      "description": "Path-style (https://host/bucket) works everywhere and is the default; pick virtual-hosted (https://bucket.host) only if your server requires it and has wildcard DNS and certificates.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "defaultValue": "path",
+      "providerOptions": {
+        "dependsOn": ["endpoint"]
+      }
+    },
+    {
+      "key": "sessionToken",
+      "label": "Session Token",
+      "description": "Only for temporary STS credentials.",
+      "sensitive": true,
+      "optional": true,
+      "advanced": true
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Buckets and objects",
+        "essential": true,
+        "requiredPermissions": [
+          {
+            "id": "s3:ListAllMyBuckets",
+            "label": "List buckets"
+          }
+        ]
+      },
+      {
+        "id": "minio-admin",
+        "label": "MinIO cluster health",
+        "description": "Only on MinIO: server, drive and usage information from the admin API.",
+        "requiredPermissions": [
+          {
+            "id": "admin:ServerInfo",
+            "label": "Read server info"
+          }
+        ]
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

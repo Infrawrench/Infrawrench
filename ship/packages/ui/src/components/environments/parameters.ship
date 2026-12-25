@@ -1,0 +1,46 @@
+import { indexBy, readJson } from "std/json"
+import { map, includes } from "std/collections"
+import { finite, min, parseNumber } from "std/math"
+import { len, trim, join } from "std/str"
+import { invalid } from "../records"
+
+export func parameterIssue(template: Json, values: Json) string {
+    parameters := template.rows("parameters")
+    for p in parameters {
+        input := values.get(p.text("key"))
+        raw := input.present() ? input.asText() : p.text("defaultValue")
+        label := "Parameter \"" + p.text("label") + "\""
+        if raw == "" {
+            if p.flag("required") { return label + " is required." }
+            continue
+        }
+        if p.text("type") == "number" && !finite(parseNumber(raw)) { return label + " must be a number." }
+        if p.text("type") == "select" {
+            ids := map(p.rows("options"),(item: Json) => item.text("id"))
+            if !includes(ids,raw) { return label + " must be one of: " + join(ids,", ") + "." }
+        }
+    }
+    byKey := indexBy(parameters,"key")
+    for key in values.keys() {
+        if !byKey.get(key).present() { return "Unknown parameter \"" + key + "\"." }
+    }
+    return ""
+}
+
+export func create(raw: string) string {
+    fields := readJson(raw)
+    ttlHours := parseNumber(fields.text("ttl"))
+    if trim(fields.text("ttl")) == "" || !finite(ttlHours) { return invalid("A time-to-live is required.") }
+    parameters := fields.get("values")
+    issue := parameterIssue(fields.get("template"),parameters)
+    if issue != "" { return invalid(issue) }
+    if ttlHours < 1 { return invalid("The shortest time-to-live is 1 hour.") }
+    ceiling := min(fields.get("settings").num("maxTtlHours"),720)
+    if ttlHours > ceiling { return invalid("This organization limits ephemeral environments to " + ceiling + " hours.") }
+    name := trim(fields.text("name"))
+    note := trim(fields.text("note"))
+    if name == "" || len(name) > 60 { return invalid("Use a name of 1 to 60 characters.") }
+    if len(note) > 500 { return invalid("Notes may be up to 500 characters.") }
+    data := Json { name, parameters, ttlHours }
+    return note == "" ? data.encode() : data.set("note",note).encode()
+}

@@ -1,0 +1,104 @@
+import { map } from "std/collections"
+import { dateText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { isoMillis } from "std/time"
+import { ask, checkSignedIn } from "./cloud"
+
+export func AdminPage() {
+    var started = false
+    var loaded = false
+    var forbidden = false
+    var orgs: Json[] = []
+    var problem = ""
+    var saving = ""
+    if !started {
+        started = true
+        spawn (() => { checkSignedIn() })()
+        spawn (() => {
+            found := ask("GET", "/api/admin/organizations", Json {})
+            forbidden = found.problem == "Forbidden"
+            problem = forbidden ? "" : found.problem
+            if found.problem == "" { orgs = found.data.list(); loaded = true }
+        })()
+    }
+    toggle := (org: Json) => {
+        if saving != "" { return }
+        saving = org.text("id")
+        problem = ""
+        spawn (() => {
+            changed := ask("PUT", "/api/admin/organizations/" + encodeUrlComponent(org.text("id")) + "/complimentary", Json { complimentary: !org.flag("complimentary") })
+            problem = changed.problem
+            if changed.problem == "" {
+                orgs = map(orgs, (row: Json) => row.text("id") == changed.data.text("id") ? row.set("complimentary", changed.data.get("complimentary")) : row)
+            }
+            saving = ""
+        })()
+    }
+    if forbidden {
+        return (
+            <div class="flex h-screen items-center justify-center bg-surface text-on-surface">
+                <div class="text-center">
+                    <h1 class="text-lg font-semibold mb-2">Platform admin</h1>
+                    <p class="text-sm text-on-surface-tertiary mb-4">Your account is not on the platform admin allowlist.</p>
+                    <a href="/" class="text-sm text-info hover:underline">Back to the app</a>
+                </div>
+            </div>
+        )
+    }
+    return (
+        <div class="min-h-screen bg-surface text-on-surface px-8 py-10">
+            <div class="max-w-4xl mx-auto">
+                <div class="flex items-center justify-between mb-1">
+                    <h1 class="text-xl font-semibold">Platform admin</h1>
+                    <a href="/" class="text-sm text-info hover:underline">Back to the app</a>
+                </div>
+                <p class="text-sm text-on-surface-tertiary mb-6">Complimentary organizations get every paid feature, uncapped AI chat, and are never billed.</p>
+                {problem != "" ? <p role="alert" class="text-sm text-danger mb-3">{problem}</p> : null}
+                {!loaded ? (
+                    <p class="text-sm text-on-surface-faint">Loading…</p>
+                ) : orgs.length == 0 ? (
+                    <p class="text-sm text-on-surface-faint">No organizations yet.</p>
+                ) : (
+                    <div class="border border-border rounded-xl overflow-x-auto">
+                        <table class="w-full text-sm" ariaLabel="Organizations">
+                            <thead>
+                                <tr class="text-left text-xs text-on-surface-muted border-b border-border">
+                                    <th scope="col" class="px-4 py-3 font-medium">Organization</th>
+                                    <th scope="col" class="px-4 py-3 font-medium">Members</th>
+                                    <th scope="col" class="px-4 py-3 font-medium">Subscription</th>
+                                    <th scope="col" class="px-4 py-3 font-medium">Created</th>
+                                    <th scope="col" class="px-4 py-3 font-medium text-right">Complimentary</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {orgs.map((org, index) => (
+                                    <tr class={index + 1 == orgs.length ? "" : "border-b border-border"}>
+                                        <td class="px-4 py-3">
+                                            <div class="font-medium">{org.text("displayName")}</div>
+                                            <div class="text-xs text-on-surface-muted">{org.text("id")}</div>
+                                        </td>
+                                        <td class="px-4 py-3 text-on-surface-secondary">{org.num("memberCount")}</td>
+                                        <td class="px-4 py-3">
+                                            {org.flag("complimentary") ? (
+                                                <span class="text-xs font-medium px-2 py-1 rounded-md bg-purple-500/10 text-notice">Complimentary</span>
+                                            ) : (
+                                                <span class="text-xs text-on-surface-tertiary">{org.text("subscriptionStatus") != "" ? org.text("subscriptionStatus") : "free"}</span>
+                                            )}
+                                        </td>
+                                        <td class="px-4 py-3 text-on-surface-tertiary">{dateText(isoMillis(org.text("createdAt")), "date", "", "")}</td>
+                                        <td class="px-4 py-3 text-right">
+                                            <button type="button" disabled={saving == org.text("id")} onClick={() => { toggle(org) }} ariaLabel={(org.flag("complimentary") ? "Revoke for " : "Grant to ") + org.text("displayName")}
+                                                class={"px-3 py-1.5 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 " + (org.flag("complimentary") ? "border border-border-strong text-on-surface-secondary hover:text-on-surface" : "bg-purple-600 hover:bg-purple-500 text-white")}>
+                                                {saving == org.text("id") ? "Saving…" : org.flag("complimentary") ? "Revoke" : "Grant"}
+                                            </button>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

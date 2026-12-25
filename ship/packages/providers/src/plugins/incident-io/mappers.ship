@@ -1,0 +1,366 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite } from "std/math"
+import { testPattern } from "std/regex"
+
+export func pluginId() string {
+    return "incident-io"
+}
+
+export func openCategories() string[] {
+    return ["triage", "live", "paused"]
+}
+
+export func endedEscalationStatuses() string[] {
+    return ["resolved", "expired", "cancelled"]
+}
+
+export func resourceId(accountId: string, typeId: string, extId: string) string {
+    return accountId + ":" + typeId + ":" + extId
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for key in raw.keys() {
+        val := raw.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+func makeInstance(accountId: string, typeId: string, extId: string, displayName: string, fields: Json) Json {
+    at := isoFromMillis(now())
+    return Json {
+        id: resourceId(accountId, typeId, extId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : extId,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        createdAt: at,
+        updatedAt: at
+    }
+}
+
+func userName(u: Json) string {
+    if u.kind() != "object" { return "" }
+    if u.text("name") != "" { return u.text("name") }
+    return u.text("email")
+}
+
+export func leadOf(incident: Json) Json {
+    for assignment in incident.rows("incident_role_assignments") {
+        if assignment.get("role").text("role_type") == "lead" {
+            assignee := assignment.get("assignee")
+            if assignee.kind() == "object" { return assignee }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func pagingStatusOf(category: string) string {
+    if category == "triage" { return "triggered" }
+    if category == "live" || category == "paused" { return "acknowledged" }
+    return "resolved"
+}
+
+func optStr(obj: Json, key: string) Json {
+    val := obj.get(key)
+    if val.kind() == "string" { return val }
+    return jsonValue(null)
+}
+
+func optNum(obj: Json, key: string) Json {
+    val := obj.get(key)
+    if val.kind() == "number" { return val }
+    return jsonValue(null)
+}
+
+func optBool(obj: Json, key: string) Json {
+    val := obj.get(key)
+    if val.kind() == "boolean" { return val }
+    return jsonValue(null)
+}
+
+export func mapIncident(accountId: string, i: Json) Json {
+    id := i.text("id")
+    ref := i.text("reference")
+    name := i.text("name")
+    displayName := (ref != "" ? ref + " " : "") + (name != "" ? name : id)
+    lead := leadOf(i)
+    statusObj := i.get("incident_status")
+    sevObj := i.get("severity")
+    typeObj := i.get("incident_type")
+    var fields = Json {
+        summary: i.text("summary")
+    }
+    if i.get("name").kind() == "string" { fields = fields.set("name", i.get("name")) }
+    if i.get("reference").kind() == "string" { fields = fields.set("reference", i.get("reference")) }
+    if statusObj.get("name").kind() == "string" { fields = fields.set("status", statusObj.get("name")) }
+    if statusObj.get("id").kind() == "string" { fields = fields.set("statusId", statusObj.get("id")) }
+    if statusObj.get("category").kind() == "string" { fields = fields.set("statusCategory", statusObj.get("category")) }
+    if sevObj.get("name").kind() == "string" { fields = fields.set("severity", sevObj.get("name")) }
+    if sevObj.get("id").kind() == "string" { fields = fields.set("severityId", sevObj.get("id")) }
+    if typeObj.get("name").kind() == "string" { fields = fields.set("incidentType", typeObj.get("name")) }
+    if i.get("mode").kind() == "string" { fields = fields.set("mode", i.get("mode")) }
+    if i.get("visibility").kind() == "string" { fields = fields.set("visibility", i.get("visibility")) }
+    if lead.kind() == "object" { fields = fields.set("lead", jsonValue(userName(lead))) }
+    if i.get("slack_channel_url").kind() == "string" { fields = fields.set("slackChannelUrl", i.get("slack_channel_url")) }
+    if i.get("call_url").kind() == "string" { fields = fields.set("callUrl", i.get("call_url")) }
+    if i.get("created_at").kind() == "string" { fields = fields.set("createdAt", i.get("created_at")) }
+    if i.get("updated_at").kind() == "string" { fields = fields.set("updatedAt", i.get("updated_at")) }
+    if i.get("permalink").kind() == "string" { fields = fields.set("permalink", i.get("permalink")) }
+    return makeInstance(accountId, "incident-io-incident", id, displayName, fields)
+}
+
+export func mapSchedule(accountId: string, s: Json) Json {
+    id := s.text("id")
+    var onCallNames: string[] = []
+    for sh in s.rows("current_shifts") {
+        un := userName(sh.get("user"))
+        if un != "" { onCallNames.push(un) }
+    }
+    rotationsVal := s.get("config").get("rotations")
+    var fields = Json {
+        name: optStr(s, "name"),
+        timezone: optStr(s, "timezone"),
+        onCallNow: join(onCallNames, ", "),
+        permalink: optStr(s, "permalink")
+    }
+    if rotationsVal.kind() == "array" {
+        fields = fields.set("rotations", jsonValue(rotationsVal.list().length))
+    }
+    return makeInstance(accountId, "incident-io-schedule", id, s.text("name") != "" ? s.text("name") : id, fields)
+}
+
+export func mapEscalationPath(accountId: string, p: Json) Json {
+    id := p.text("id")
+    var responders: string[] = []
+    for u in p.rows("current_responders") {
+        un := userName(u)
+        if un != "" { responders.push(un) }
+    }
+    var levelCount = 0
+    for node in p.rows("path") {
+        if node.text("type") == "level" { levelCount = levelCount + 1 }
+    }
+    var fields = Json {
+        name: optStr(p, "name"),
+        kind: optStr(p, "kind"),
+        currentResponders: join(responders, ", ")
+    }
+    if levelCount > 0 {
+        fields = fields.set("levels", jsonValue(levelCount))
+    }
+    return makeInstance(accountId, "incident-io-escalation-path", id, p.text("name") != "" ? p.text("name") : id, fields)
+}
+
+export func mapEscalation(accountId: string, e: Json) Json {
+    id := e.text("id")
+    var alerts: string[] = []
+    for a in e.rows("related_alerts") {
+        t := a.text("title")
+        if t != "" { alerts.push(t) }
+    }
+    var incidents: string[] = []
+    for r in e.rows("related_incidents") {
+        label := r.text("reference") != "" ? r.text("reference") : r.text("name")
+        if label != "" { incidents.push(label) }
+    }
+    fields := Json {
+        title: optStr(e, "title"),
+        status: optStr(e, "status"),
+        priority: optStr(e.get("priority"), "name"),
+        escalationPathId: optStr(e, "escalation_path_id"),
+        alerts: join(alerts, ", "),
+        incidents: join(incidents, ", "),
+        createdAt: optStr(e, "created_at"),
+        updatedAt: optStr(e, "updated_at")
+    }
+    return makeInstance(accountId, "incident-io-escalation", id, e.text("title") != "" ? e.text("title") : id, fields)
+}
+
+export func mapAlertSource(accountId: string, s: Json) Json {
+    id := s.text("id")
+    fields := Json {
+        name: optStr(s, "name"),
+        sourceType: optStr(s, "source_type"),
+        autoResolveMinutes: optNum(s, "auto_resolve_timeout_minutes"),
+        hasToken: s.text("secret_token") != ""
+    }
+    return makeInstance(accountId, "incident-io-alert-source", id, s.text("name") != "" ? s.text("name") : id, fields)
+}
+
+export func mapAlertRoute(accountId: string, r: Json) Json {
+    id := r.text("id")
+    fields := Json {
+        name: optStr(r, "name"),
+        enabled: optBool(r, "enabled")
+    }
+    return makeInstance(accountId, "incident-io-alert-route", id, r.text("name") != "" ? r.text("name") : id, fields)
+}
+
+export func mapSeverity(accountId: string, s: Json) Json {
+    id := s.text("id")
+    fields := Json {
+        name: optStr(s, "name"),
+        rank: optNum(s, "rank"),
+        description: s.text("description")
+    }
+    return makeInstance(accountId, "incident-io-severity", id, s.text("name") != "" ? s.text("name") : id, fields)
+}
+
+export func mapIncidentStatus(accountId: string, s: Json) Json {
+    id := s.text("id")
+    fields := Json {
+        name: optStr(s, "name"),
+        category: optStr(s, "category"),
+        rank: optNum(s, "rank"),
+        description: s.text("description")
+    }
+    return makeInstance(accountId, "incident-io-status", id, s.text("name") != "" ? s.text("name") : id, fields)
+}
+
+export func mapCatalogType(accountId: string, t: Json) Json {
+    id := t.text("id")
+    fields := Json {
+        name: optStr(t, "name"),
+        description: t.text("description"),
+        typeName: optStr(t, "type_name"),
+        entries: optNum(t, "estimated_count"),
+        editable: optBool(t, "is_editable"),
+        syncedFrom: optStr(t, "registry_type"),
+        lastSyncedAt: optStr(t, "last_synced_at")
+    }
+    return makeInstance(accountId, "incident-io-catalog-type", id, t.text("name") != "" ? t.text("name") : id, fields)
+}
+
+export func mapWorkflow(accountId: string, w: Json) Json {
+    id := w.text("id")
+    trigObj := w.get("trigger")
+    trig := trigObj.text("label") != "" ? trigObj.text("label") : trigObj.text("name")
+    var steps: string[] = []
+    for st in w.rows("steps") {
+        lbl := st.text("label")
+        if lbl != "" { steps.push(lbl) }
+    }
+    var fields = Json {
+        name: optStr(w, "name"),
+        state: optStr(w, "state"),
+        folder: optStr(w, "folder"),
+        steps: join(steps, " → ")
+    }
+    if trig != "" { fields = fields.set("trigger", jsonValue(trig)) }
+    return makeInstance(accountId, "incident-io-workflow", id, w.text("name") != "" ? w.text("name") : id, fields)
+}
+
+export func mapStatusPage(accountId: string, p: Json) Json {
+    id := p.text("id")
+    fields := Json {
+        name: optStr(p, "name"),
+        description: p.text("description"),
+        publicUrl: optStr(p, "public_url")
+    }
+    return makeInstance(accountId, "incident-io-status-page", id, p.text("name") != "" ? p.text("name") : id, fields)
+}
+
+export func mapMaintenanceWindow(accountId: string, w: Json) Json {
+    id := w.text("id")
+    nowMs := now()
+    startMs := w.text("start_at") != "" ? isoMillis(w.text("start_at")) : 0
+    endMs := w.text("end_at") != "" ? isoMillis(w.text("end_at")) : 0
+    hasStart := w.text("start_at") != "" && finite(startMs)
+    hasEnd := w.text("end_at") != "" && finite(endMs)
+    state := (hasStart && nowMs < startMs) ? "upcoming" : (hasEnd && nowMs >= endMs) ? "past" : "active"
+    fields := Json {
+        name: optStr(w, "name"),
+        startAt: optStr(w, "start_at"),
+        endAt: optStr(w, "end_at"),
+        state,
+        message: w.text("notification_message")
+    }
+    return makeInstance(accountId, "incident-io-maintenance-window", id, w.text("name") != "" ? w.text("name") : id, fields)
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    id := u.text("id")
+    roleName := u.get("base_role").text("name") != "" ? u.get("base_role").text("name") : u.text("role")
+    seats := u.get("seats")
+    var fields = Json {
+        name: optStr(u, "name"),
+        email: optStr(u, "email"),
+        onCallSeat: optStr(seats, "on_call"),
+        responseSeat: optStr(seats, "response"),
+        active: optBool(u, "is_active")
+    }
+    if roleName != "" { fields = fields.set("role", jsonValue(roleName)) }
+    un := userName(u)
+    return makeInstance(accountId, "incident-io-user", id, un != "" ? un : id, fields)
+}
+
+export func mapTeam(accountId: string, t: Json) Json {
+    id := t.text("id")
+    membersVal := t.get("members")
+    var fields = Json {
+        name: optStr(t, "name")
+    }
+    if membersVal.kind() == "array" {
+        fields = fields.set("members", jsonValue(membersVal.list().length))
+    }
+    return makeInstance(accountId, "incident-io-team", id, t.text("name") != "" ? t.text("name") : id, fields)
+}
+
+export func toPagingIncident(i: Json) Json {
+    lead := leadOf(i)
+    statusObj := i.get("incident_status")
+    status := pagingStatusOf(statusObj.text("category"))
+    var resolvedAt = jsonValue(null)
+    if status == "resolved" {
+        var foundTs = ""
+        for tv in i.rows("incident_timestamp_values") {
+            tsName := tv.get("incident_timestamp").text("name")
+            if testPattern("resolved|closed", "i", tsName) {
+                valStr := tv.get("value").text("value")
+                if valStr != "" {
+                    foundTs = valStr
+                    break
+                }
+            }
+        }
+        if foundTs != "" {
+            resolvedAt = jsonValue(foundTs)
+        } else if i.text("updated_at") != "" {
+            resolvedAt = jsonValue(i.text("updated_at"))
+        }
+    }
+    var assignees: Json[] = []
+    if lead.kind() == "object" {
+        assignees.push(Json {
+            name: lead.text("name") != "" ? jsonValue(lead.text("name")) : jsonValue(null),
+            email: lead.text("email") != "" ? jsonValue(lead.text("email")) : jsonValue(null)
+        })
+    }
+    id := i.text("id")
+    name := i.text("name")
+    return Json {
+        id,
+        reference: i.text("reference") != "" ? jsonValue(i.text("reference")) : jsonValue(null),
+        title: name != "" ? name : id,
+        status,
+        statusLabel: statusObj.text("name") != "" ? jsonValue(statusObj.text("name")) : jsonValue(null),
+        urgency: i.get("severity").text("name") != "" ? jsonValue(i.get("severity").text("name")) : jsonValue(null),
+        url: i.text("permalink") != "" ? jsonValue(i.text("permalink")) : jsonValue(null),
+        createdAt: i.text("created_at") != "" ? i.text("created_at") : isoFromMillis(now()),
+        updatedAt: i.text("updated_at") != "" ? jsonValue(i.text("updated_at")) : jsonValue(null),
+        resolvedAt,
+        serviceName: i.get("incident_type").text("name") != "" ? jsonValue(i.get("incident_type").text("name")) : jsonValue(null),
+        assignees,
+        dedupKey: null
+    }
+}

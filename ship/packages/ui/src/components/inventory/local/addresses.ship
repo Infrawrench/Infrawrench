@@ -1,0 +1,68 @@
+import { Dict, dict, includes } from "std/collections"
+import { toLower, startsWith, endsWith, len, substring, indexOf, lastIndexOf, trim, split } from "std/str"
+import { testPattern } from "std/regex"
+import { jsonValue } from "std/json"
+import { identityFields } from "../../graph/identity"
+import { typeKey } from "./records"
+
+func domain(raw: string) string {
+    var result = toLower(trim(raw))
+    for endsWith(result,".") { result = substring(result,0,len(result)-1) }
+    return result
+}
+
+export func hostName(raw: string) string {
+    var host = toLower(trim(raw))
+    scheme := indexOf(host,"://")
+    if scheme >= 0 { host = substring(host,scheme+3,len(host)) }
+    host = split(host,"/")[0]
+    host = substring(host,lastIndexOf(host,"@")+1,len(host))
+    if startsWith(host,"[") && indexOf(host,"]") > 0 { return substring(host,1,indexOf(host,"]")) }
+    port := indexOf(host,":")
+    if port >= 0 && port == lastIndexOf(host,":") && testPattern("^[0-9]+$","",substring(host,port+1,len(host))) {
+        host = substring(host,0,port)
+    }
+    return domain(host)
+}
+
+export func qualifiedName(raw: string, zone: string) string {
+    label := domain(raw)
+    if zone == "" || label == zone || endsWith(label,"." + zone) { return label }
+    if label == "" || label == "@" { return zone }
+    return label + "." + zone
+}
+
+func remember(owners: Dict<Json>, token: string, row: Json) {
+    key := trim(toLower(token))
+    if len(key) < 3 { return }
+    if !owners.has(key) { owners.put(key,row) }
+    else if owners.getOr(key,Json {}).text("resourceId") != row.text("resourceId") {
+        owners.put(key,jsonValue(null))
+    }
+}
+
+// Only link unambiguous names in the local snapshot. Never resolve a name
+// over the network or include the resource's fields in the displayed link.
+export func localAddresses(resources: Json[], types: Json) Dict<Json> {
+    owners := dict<Json>()
+    names := identityFields()
+    for row in resources {
+        typeId := row.text("resourceTypeId")
+        kind := types.get(typeKey(row))
+        item := Json {
+            resourceId: row.text("id"), displayName: row.text("displayName"),
+            pluginId: row.text("pluginId"), resourceTypeId: typeId, accountId: row.text("accountId"),
+            resourceTypeName: kind.present() ? kind.text("displayName") : typeId
+        }
+        remember(owners,row.text("externalId"),item)
+        fields := row.get("fields")
+        for key in fields.keys() {
+            if !includes(names,toLower(key)) { continue }
+            for part in split(fields.text(key),",") {
+                remember(owners,hostName(part),item)
+                remember(owners,part,item)
+            }
+        }
+    }
+    return owners
+}

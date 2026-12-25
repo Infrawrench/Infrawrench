@@ -1,0 +1,55 @@
+export func tAccount() string { return "upstash-account" }
+export func tRedis() string { return "upstash-redis" }
+export func tVector() string { return "upstash-vector" }
+export func tSearch() string { return "upstash-search" }
+export func tQStash() string { return "upstash-qstash" }
+export func tSchedule() string { return "upstash-qstash-schedule" }
+export func tQueue() string { return "upstash-qstash-queue" }
+export func tUrlGroup() string { return "upstash-qstash-url-group" }
+export func tTeam() string { return "upstash-team" }
+
+export func redisRegions() Json[] {
+    return [
+        Json { id: "us-east-1", label: "N. Virginia, USA", platform: "aws" },
+        Json { id: "us-east-2", label: "Ohio, USA", platform: "aws" },
+        Json { id: "us-west-1", label: "N. California, USA", platform: "aws" },
+        Json { id: "us-west-2", label: "Oregon, USA", platform: "aws" },
+        Json { id: "ca-central-1", label: "Montreal, Canada", platform: "aws" },
+        Json { id: "eu-central-1", label: "Frankfurt, Germany", platform: "aws" },
+        Json { id: "eu-west-1", label: "Ireland", platform: "aws" },
+        Json { id: "eu-west-2", label: "London, UK", platform: "aws" },
+        Json { id: "sa-east-1", label: "São Paulo, Brazil", platform: "aws" },
+        Json { id: "ap-south-1", label: "Mumbai, India", platform: "aws" },
+        Json { id: "ap-northeast-1", label: "Tokyo, Japan", platform: "aws" },
+        Json { id: "ap-southeast-1", label: "Singapore", platform: "aws" },
+        Json { id: "ap-southeast-2", label: "Sydney, Australia", platform: "aws" },
+        Json { id: "af-south-1", label: "Cape Town, South Africa", platform: "aws" },
+        Json { id: "us-central1", label: "Iowa, USA", platform: "gcp" },
+        Json { id: "us-east4", label: "N. Virginia, USA", platform: "gcp" },
+        Json { id: "europe-west1", label: "Belgium", platform: "gcp" },
+        Json { id: "asia-northeast1", label: "Tokyo, Japan", platform: "gcp" }
+    ]
+}
+
+export func redisPlans() string[] {
+    return [
+        "free",
+        "payg",
+        "fixed_250mb",
+        "fixed_1gb",
+        "fixed_5gb",
+        "fixed_10gb",
+        "fixed_50gb",
+        "fixed_100gb",
+        "fixed_500gb"
+    ]
+}
+
+export func qstashPlans() string[] {
+    return [
+        "paid",
+        "qstash_fixed_1m",
+        "qstash_fixed_10m",
+        "qstash_fixed_100m"
+    ]
+}

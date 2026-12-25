@@ -1,0 +1,165 @@
+import { trim } from "std/str"
+import { indexBy, jsonValue } from "std/json"
+import { dict } from "std/collections"
+import { knownSettings } from "./schema"
+import { validatePolicy } from "./validate"
+
+export func compact(policy: Json) Json {
+    var doc = Json { schemaVersion: 1, organization: trim(policy.text("organization")) }
+    support := trim(policy.text("supportUrl"))
+    if support != "" { doc = doc.set("supportUrl",support) }
+    if policy.get("settings").keys().length > 0 { doc = doc.set("settings",policy.get("settings")) }
+    var limits = policy.get("limits")
+    var providers = limits.get("providers")
+    if providers.kind() == "object" {
+        if providers.get("instances").kind() == "object" && providers.get("instances").keys().length == 0 {
+            providers = providers.dropKey("instances")
+        }
+        // An empty allowlist must reach validation, never become unrestricted.
+        limits = providers.keys().length == 0 ? limits.dropKey("providers") : limits.set("providers",providers)
+    }
+    if limits.get("clients").kind() == "array" && limits.rows("clients").length == 0 { limits = limits.dropKey("clients") }
+    return limits.keys().length == 0 ? doc : doc.set("limits",limits)
+}
+
+export func policyCounts(policy: Json) Json {
+    if !policy.present() { return jsonValue(null) }
+    settings := policy.get("settings")
+    var locked = 0
+    for path in settings.keys() {
+        if settings.get(path).flag("locked") { locked++ }
+    }
+    return Json { lockedSettings: locked, defaultSettings: settings.keys().length - locked, limits: compact(policy).get("limits").keys().length }
+}
+
+export func compatible(policy: Json, tool: string, access: string) bool {
+    if !policy.present() { return true }
+    issues := dict<Json[]>()
+    parsed := validatePolicy(policy,Json { tool, access },issues)
+    return parsed.present() && !issues.has("error")
+}
+
+export func policyForm(policy: Json) Json {
+    known := indexBy(knownSettings(),"path")
+    settings := policy.get("settings")
+    var rows: Json[] = []
+    for index, path := range settings.keys() {
+        setting := settings.get(path)
+        value := setting.get("value")
+        var row = Json { id: index+1, path, value, locked: setting.get("locked") }
+        if !known.get(path).present() {
+            row = row.set("raw",value.present() ? value.pretty() : "null")
+        }
+        rows.push(row)
+    }
+    return Json {
+        organization: policy.text("organization"), supportUrl: policy.text("supportUrl"),
+        limits: policy.get("limits").present() ? policy.get("limits") : Json {}, rows
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func compact_trims_drops_empty_sections_and_preserves_empty_allowed_drivers() {
+        cleaned := compact(Json {
+            organization: "  Farm  ",
+            supportUrl: "   ",
+            settings: Json {},
+            limits: Json {
+                clients: [],
+                providers: Json { instances: Json {} }
+            }
+        })
+        assertEq(cleaned.num("schemaVersion"), 1)
+        assertEq(cleaned.text("organization"), "Farm")
+        assert(!cleaned.get("supportUrl").exists())
+        assert(!cleaned.get("settings").exists())
+        assert(!cleaned.get("limits").exists())
+
+        withSupport := compact(Json {
+            organization: "Farm",
+            supportUrl: "  https://help.farm.test  ",
+            limits: Json {
+                providers: Json { allowedDrivers: [], instances: Json {} }
+            }
+        })
+        assertEq(withSupport.text("supportUrl"), "https://help.farm.test")
+        providers := withSupport.get("limits").get("providers")
+        assert(!providers.get("instances").exists())
+        assertEq(providers.get("allowedDrivers").kind(), "array")
+        assertEq(providers.get("allowedDrivers").list().length, 0)
+    }
+
+    [test]
+    func policy_counts_tallies_locked_defaults_and_compacted_limits() {
+        assert(!policyCounts(jsonValue(null)).present())
+        counts := policyCounts(Json {
+            schemaVersion: 1,
+            organization: "Farm",
+            settings: Json {
+                defaultRuntimeMode: Json { value: "auto", locked: true },
+                branchNamePrefix: Json { value: "dev/", locked: false }
+            },
+            limits: Json {
+                connect: false,
+                clients: []
+            }
+        })
+        assertEq(counts.num("lockedSettings"), 1)
+        assertEq(counts.num("defaultSettings"), 1)
+        assertEq(counts.num("limits"), 1)
+    }
+
+    [test]
+    func compatible_checks_tailscale_connect_and_tool_provider() {
+        assert(compatible(jsonValue(null), "codex", "t3-connect"))
+
+        noConnect := Json {
+            organization: "Farm",
+            schemaVersion: 1,
+            limits: Json { connect: false }
+        }
+        assert(compatible(noConnect, "codex", "tailscale"))
+        assert(!compatible(noConnect, "codex", "t3-connect"))
+
+        claudeOnly := Json {
+            organization: "Farm",
+            schemaVersion: 1,
+            limits: Json { providers: Json { allowedDrivers: ["claudeAgent"] } }
+        }
+        assert(compatible(claudeOnly, "claude-code", "t3-connect"))
+        assert(!compatible(claudeOnly, "codex", "t3-connect"))
+    }
+
+    [test]
+    func policy_form_separates_known_and_custom_settings_with_raw_json() {
+        input := readJson("{\"schemaVersion\":1,\"organization\":\"Farm\",\"settings\":{\"defaultRuntimeMode\":{\"value\":\"approval-required\",\"locked\":true},\"company.locked\":{\"value\":[\"one\",1],\"locked\":false},\"company.empty\":{\"value\":null,\"locked\":true}}}")
+        form := policyForm(input)
+        assertEq(form.text("organization"), "Farm")
+        assertEq(form.text("supportUrl"), "")
+        assertEq(form.get("limits").kind(), "object")
+
+        rows := form.rows("rows")
+        assertEq(rows.length, 3)
+
+        assertEq(rows[0].num("id"), 1)
+        assertEq(rows[0].text("path"), "defaultRuntimeMode")
+        assertEq(rows[0].text("value"), "approval-required")
+        assert(rows[0].flag("locked"))
+        assert(!rows[0].get("raw").exists())
+
+        assertEq(rows[1].num("id"), 2)
+        assertEq(rows[1].text("path"), "company.locked")
+        assert(!rows[1].flag("locked"))
+        assert(rows[1].get("raw").exists())
+        assertJsonEq(readJson(rows[1].text("raw")), readJson("[\"one\",1]"))
+
+        assertEq(rows[2].num("id"), 3)
+        assertEq(rows[2].text("path"), "company.empty")
+        assertEq(rows[2].text("raw"), "null")
+    }
+}

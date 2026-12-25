@@ -1,0 +1,42 @@
+import { testPattern } from "std/regex"
+import { compareText, sorted, reversed } from "std/collections"
+import { join, substring, len } from "std/str"
+import { min, abs } from "std/math"
+import { PlotPoint, curve, num } from "./geometry"
+
+// Chart scripts can supply colours, never URLs, attributes or SVG fragments.
+export func color(index: number, requested: string) string {
+    if requested != "" && (testPattern("^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$","i",requested) ||
+        testPattern("^(?:rgb|hsl)a?\\(\\s*[0-9.% ,-]{3,50}\\)$","i",requested)) {
+        return requested
+    }
+    palette := ["#e4e4e7","#34d399","#fbbf24","#f87171","#a78bfa","#fb923c"]
+    return palette[index%palette.length]
+}
+
+export func byLabel(labels: Json[]) Json[] {
+    return sorted(labels,(a: Json,b: Json) => compareText(a.text("label"),b.text("label")))
+}
+
+export func svg(w: number, h: number, paths: string[]) string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + w + "\" height=\"" + h + "\" viewBox=\"0 0 " + w + " " + h + "\">" + join(paths,"") + "</svg>"
+}
+
+export func filledArea(line: PlotPoint[], base: PlotPoint[], paint: string) string {
+    edge := curve(reversed(base))
+    return "<path fill=\"" + paint + "\" fill-opacity=\".15\" d=\"" + curve(line) + "L" + substring(edge,1,len(edge)) + "Z\"/>"
+}
+
+export func stroke(d: string, ink: string, width: number, dash: string) string {
+    attr := dash == "" ? "" : " stroke-dasharray=\"" + dash + "\""
+    return "<path fill=\"none\" stroke=\"" + ink + "\" stroke-width=\"" + width + "\"" + attr + " d=\"" + d + "\"/>"
+}
+
+export func barPath(fill: string, left: number, width: number, a: number, b: number, stacked: bool) string {
+    r := stacked ? 0 : min(3,min(width/2,abs(a-b)/2))
+    edge := num(a + (a > b ? -r : r))
+    right := num(left+width)
+    return "<path fill=\"" + fill + "\" d=\"M" + num(left) + " " + num(b) + "V" + edge +
+        "Q" + num(left) + " " + num(a) + " " + num(left+r) + " " + num(a) + "H" + num(left+width-r) +
+        "Q" + right + " " + num(a) + " " + right + " " + edge + "V" + num(b) + "Z\"/>"
+}

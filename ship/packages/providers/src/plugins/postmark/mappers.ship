@@ -1,0 +1,328 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len } from "std/str"
+import { now, isoFromMillis } from "std/time"
+
+export func postmarkPluginId() string {
+    return "postmark"
+}
+
+export func pmResourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func cleanFields(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        v := fields.get(k)
+        if v.present() && v.kind() != "null" {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+func makePmInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    at := isoFromMillis(now())
+    var inst = Json {
+        id: pmResourceId(accountId, typeId, externalId),
+        pluginId: postmarkPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: at,
+        updatedAt: at
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func splitScoped(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    if slash < 0 {
+        return Json { serverId: "", id: externalId }
+    }
+    return Json {
+        serverId: substring(externalId, 0, slash),
+        id: substring(externalId, slash + 1, len(externalId))
+    }
+}
+
+func numIdText(obj: Json, key: string) string {
+    v := obj.get(key)
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "number" { return "" + v.asNum() }
+    return v.asText()
+}
+
+func optField(obj: Json, key: string) Json {
+    v := obj.get(key)
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    return v
+}
+
+export func mapServer(accountId: string, s: Json) Json {
+    id := numIdText(s, "ID")
+    name := s.text("Name")
+    fields := Json {
+        name: optField(s, "Name"),
+        serverId: id,
+        color: optField(s, "Color"),
+        deliveryType: optField(s, "DeliveryType"),
+        smtpApiActivated: optField(s, "SmtpApiActivated"),
+        rawEmailEnabled: optField(s, "RawEmailEnabled"),
+        trackOpens: optField(s, "TrackOpens"),
+        trackLinks: optField(s, "TrackLinks"),
+        inboundHookUrl: s.text("InboundHookUrl"),
+        inboundDomain: s.text("InboundDomain"),
+        inboundSpamThreshold: optField(s, "InboundSpamThreshold"),
+        inboundAddress: optField(s, "InboundAddress"),
+        postFirstOpenOnly: optField(s, "PostFirstOpenOnly"),
+        includeBounceContentInHook: optField(s, "IncludeBounceContentInHook"),
+        enableSmtpApiErrorHooks: optField(s, "EnableSmtpApiErrorHooks"),
+        serverLink: optField(s, "ServerLink")
+    }
+    return makePmInstance(accountId, "postmark-server", id, name != "" ? name : id, fields, "")
+}
+
+export func mapMessageStream(accountId: string, serverRef: Json, s: Json) Json {
+    streamId := s.text("ID")
+    name := s.text("Name")
+    serverId := serverRef.text("id")
+    serverName := serverRef.text("name")
+    subCfg := s.get("SubscriptionManagementConfiguration")
+    unsub := subCfg.kind() == "object" ? optField(subCfg, "UnsubscribeHandlingType") : jsonValue(null)
+    archivedAt := optField(s, "ArchivedAt")
+    fields := Json {
+        name: optField(s, "Name"),
+        streamId,
+        serverId,
+        serverName,
+        messageStreamType: optField(s, "MessageStreamType"),
+        description: s.text("Description"),
+        unsubscribeHandlingType: unsub,
+        archived: archivedAt.present() && archivedAt.asText() != "",
+        archivedAt,
+        expectedPurgeDate: optField(s, "ExpectedPurgeDate"),
+        createdAt: optField(s, "CreatedAt"),
+        updatedAt: optField(s, "UpdatedAt")
+    }
+    return makePmInstance(
+        accountId,
+        "postmark-message-stream",
+        serverId + "/" + streamId,
+        name != "" ? name : streamId,
+        fields,
+        pmResourceId(accountId, "postmark-server", serverId)
+    )
+}
+
+export func mapDomain(accountId: string, d: Json) Json {
+    id := numIdText(d, "ID")
+    name := d.text("Name")
+    fields := Json {
+        name: optField(d, "Name"),
+        domainId: id,
+        dkimVerified: optField(d, "DKIMVerified"),
+        weakDkim: optField(d, "WeakDKIM"),
+        dkimHost: optField(d, "DKIMHost"),
+        dkimUpdateStatus: optField(d, "DKIMUpdateStatus"),
+        dkimPendingHost: optField(d, "DKIMPendingHost"),
+        safeToRemoveRevokedKey: optField(d, "SafeToRemoveRevokedKeyFromDNS"),
+        returnPathDomain: d.text("ReturnPathDomain"),
+        returnPathDomainVerified: optField(d, "ReturnPathDomainVerified"),
+        spfVerified: optField(d, "SPFVerified")
+    }
+    return makePmInstance(accountId, "postmark-domain", id, name != "" ? name : id, fields, "")
+}
+
+export func requiredRecords(d: Json) Json[] {
+    var out: Json[] = []
+    if d.text("DKIMHost") != "" && d.text("DKIMTextValue") != "" {
+        out.push(Json {
+            key: "dkim",
+            purpose: "DKIM",
+            "type": "TXT",
+            name: d.text("DKIMHost"),
+            content: d.text("DKIMTextValue"),
+            verified: optField(d, "DKIMVerified")
+        })
+    }
+    if d.text("DKIMPendingHost") != "" && d.text("DKIMPendingTextValue") != "" {
+        out.push(Json {
+            key: "dkim-pending",
+            purpose: "DKIM (new key, pending)",
+            "type": "TXT",
+            name: d.text("DKIMPendingHost"),
+            content: d.text("DKIMPendingTextValue"),
+            verified: false
+        })
+    }
+    if d.text("ReturnPathDomain") != "" && d.text("ReturnPathDomainCNAMEValue") != "" {
+        out.push(Json {
+            key: "return-path",
+            purpose: "Return-Path",
+            "type": "CNAME",
+            name: d.text("ReturnPathDomain"),
+            content: d.text("ReturnPathDomainCNAMEValue"),
+            verified: optField(d, "ReturnPathDomainVerified")
+        })
+    }
+    return out
+}
+
+export func mapDnsRecords(accountId: string, d: Json) Json[] {
+    domainId := numIdText(d, "ID")
+    parent := pmResourceId(accountId, "postmark-domain", domainId)
+    var out: Json[] = []
+    for r in requiredRecords(d) {
+        out.push(makePmInstance(
+            accountId,
+            "postmark-dns-record",
+            domainId + "/" + r.text("key"),
+            r.text("purpose") + ": " + r.text("name"),
+            Json {
+                name: r.text("name"),
+                "type": r.text("type"),
+                content: r.text("content"),
+                purpose: r.text("purpose"),
+                verified: optField(r, "verified"),
+                domainName: optField(d, "Name"),
+                domainId
+            },
+            parent
+        ))
+    }
+    return out
+}
+
+export func mapSenderSignature(accountId: string, s: Json) Json {
+    id := numIdText(s, "ID")
+    email := s.text("EmailAddress")
+    fields := Json {
+        emailAddress: optField(s, "EmailAddress"),
+        name: optField(s, "Name"),
+        replyToEmailAddress: s.text("ReplyToEmailAddress"),
+        returnPathDomain: s.text("ReturnPathDomain"),
+        domain: optField(s, "Domain"),
+        confirmed: optField(s, "Confirmed"),
+        signatureId: id
+    }
+    return makePmInstance(accountId, "postmark-sender-signature", id, email != "" ? email : id, fields, "")
+}
+
+export func mapWebhook(accountId: string, serverRef: Json, w: Json) Json {
+    id := numIdText(w, "ID")
+    serverId := serverRef.text("id")
+    serverName := serverRef.text("name")
+    triggers := w.get("Triggers")
+    stream := w.text("MessageStream") != "" ? w.text("MessageStream") : "outbound"
+    url := w.text("Url")
+    httpAuth := w.get("HttpAuth")
+    fields := Json {
+        url: optField(w, "Url"),
+        serverId,
+        serverName,
+        messageStream: optField(w, "MessageStream"),
+        delivery: triggers.get("Delivery").flag("Enabled"),
+        bounce: triggers.get("Bounce").flag("Enabled"),
+        bounceIncludeContent: triggers.get("Bounce").flag("IncludeContent"),
+        spamComplaint: triggers.get("SpamComplaint").flag("Enabled"),
+        spamIncludeContent: triggers.get("SpamComplaint").flag("IncludeContent"),
+        open: triggers.get("Open").flag("Enabled"),
+        postFirstOpenOnly: triggers.get("Open").flag("PostFirstOpenOnly"),
+        click: triggers.get("Click").flag("Enabled"),
+        subscriptionChange: triggers.get("SubscriptionChange").flag("Enabled"),
+        httpAuthUsername: httpAuth.kind() == "object" ? httpAuth.text("Username") : "",
+        headerCount: w.rows("HttpHeaders").length,
+        webhookId: id
+    }
+    return makePmInstance(
+        accountId,
+        "postmark-webhook",
+        serverId + "/" + id,
+        stream + ": " + (url != "" ? url : id),
+        fields,
+        pmResourceId(accountId, "postmark-server", serverId)
+    )
+}
+
+export func mapTemplate(accountId: string, serverRef: Json, t: Json) Json {
+    id := numIdText(t, "TemplateId")
+    serverId := serverRef.text("id")
+    serverName := serverRef.text("name")
+    name := t.text("Name")
+    alias := t.text("Alias")
+    display := name != "" ? name : alias != "" ? alias : id
+    fields := Json {
+        name: optField(t, "Name"),
+        alias,
+        templateType: optField(t, "TemplateType"),
+        layoutTemplate: t.text("LayoutTemplate"),
+        subject: optField(t, "Subject"),
+        htmlBody: optField(t, "HtmlBody"),
+        textBody: optField(t, "TextBody"),
+        active: optField(t, "Active"),
+        serverId,
+        serverName,
+        templateId: id
+    }
+    return makePmInstance(
+        accountId,
+        "postmark-template",
+        serverId + "/" + id,
+        display,
+        fields,
+        pmResourceId(accountId, "postmark-server", serverId)
+    )
+}
+
+export func mapInboundRule(accountId: string, serverRef: Json, r: Json) Json {
+    id := numIdText(r, "ID")
+    serverId := serverRef.text("id")
+    serverName := serverRef.text("name")
+    rule := r.text("Rule")
+    return makePmInstance(
+        accountId,
+        "postmark-inbound-rule",
+        serverId + "/" + id,
+        rule != "" ? rule : id,
+        Json {
+            rule: optField(r, "Rule"),
+            serverId,
+            serverName
+        },
+        pmResourceId(accountId, "postmark-server", serverId)
+    )
+}
+
+func isOn(values: Json, key: string) bool {
+    v := values.get(key)
+    if v.kind() == "boolean" { return v.asBool() }
+    if v.kind() == "string" { return v.asText() == "true" }
+    return false
+}
+
+export func triggersFrom(values: Json) Json {
+    return Json {
+        Open: Json { Enabled: isOn(values, "open"), PostFirstOpenOnly: isOn(values, "postFirstOpenOnly") },
+        Click: Json { Enabled: isOn(values, "click") },
+        Delivery: Json { Enabled: isOn(values, "delivery") },
+        Bounce: Json { Enabled: isOn(values, "bounce"), IncludeContent: isOn(values, "bounceIncludeContent") },
+        SpamComplaint: Json { Enabled: isOn(values, "spamComplaint"), IncludeContent: isOn(values, "spamIncludeContent") },
+        SubscriptionChange: Json { Enabled: isOn(values, "subscriptionChange") }
+    }
+}

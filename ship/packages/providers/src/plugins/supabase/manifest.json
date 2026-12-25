@@ -1,0 +1,145 @@
+{
+  "id": "supabase",
+  "egressHosts": ["api.supabase.com", "*.supabase.co"],
+  "displayName": "Supabase",
+  "description": "Supabase projects, branches, Edge Functions, Storage, Auth, API keys, backups and database settings through the Management API.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#1C1C1C\"/>\n  <g transform=\"translate(20,20) scale(2.5)\" fill=\"#3ECF8E\">\n    <path d=\"M11.9 1.036c-.015-.986-1.26-1.41-1.874-.637L.764 12.05C-.33 13.427.65 15.455 2.409 15.455h9.579l.113 7.51c.014.985 1.259 1.408 1.873.636l9.262-11.653c1.093-1.375.113-3.403-1.645-3.403h-9.642z\"/>\n  </g>\n</svg>",
+  "tokenFormats": [
+    {
+      "id": "access-token",
+      "label": "Supabase personal access token",
+      "scannerTypes": ["supabase_personal_access_token", "supabase_scoped_personal_access_token"],
+      "credentialFields": ["accessToken"],
+      "manageUrl": "https://supabase.com/dashboard/account/tokens"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "accessToken",
+      "label": "Access Token",
+      "description": "A Supabase personal access token, or use Connect with Supabase above. Create one in the Supabase dashboard under Account > Access Tokens. A classic token works across every organization you belong to; a scoped token needs at least organizations:read and projects:read, plus secrets, edge_functions, database, storage, auth and analytics read/write scopes for the matching features.",
+      "sensitive": true,
+      "placeholder": "sbp_...",
+      "helpLink": {
+        "label": "Create an access token",
+        "url": "https://supabase.com/dashboard/account/tokens"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 2
+  },
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 1,
+    "restatementDays": 1,
+    "estimated": true,
+    "focus": {
+      "default": {
+        "category": "Databases",
+        "subcategory": "Relational Databases"
+      }
+    }
+  },
+  "quotas": {
+    "label": "Database disk",
+    "partial": true,
+    "increaseUrl": "https://supabase.com/docs/guides/platform/compute-and-disk"
+  },
+  "statusFeed": {
+    "url": "https://status.supabase.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.supabase.com"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "inventory",
+        "label": "List organizations and projects",
+        "description": "Organizations, projects, branches, backups and configuration.",
+        "requiredPermissions": [
+          {
+            "id": "organizations:read",
+            "label": "organizations:read"
+          },
+          {
+            "id": "projects:read",
+            "label": "projects:read"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "keys",
+        "label": "API keys and Storage",
+        "description": "Project API keys (and the connection outputs built from them), and buckets through the Storage API.",
+        "requiredPermissions": [
+          {
+            "id": "secrets:read",
+            "label": "secrets:read (API keys)"
+          }
+        ]
+      },
+      {
+        "id": "functions",
+        "label": "Edge Functions",
+        "description": "List, deploy and configure Edge Functions.",
+        "requiredPermissions": [
+          {
+            "id": "edge_functions:read",
+            "label": "edge_functions:read"
+          }
+        ]
+      },
+      {
+        "id": "database",
+        "label": "SQL editor and database settings",
+        "description": "Run SQL through the Management API and edit Postgres and pooler settings.",
+        "requiredPermissions": [
+          {
+            "id": "database:read",
+            "label": "database:read / database:write"
+          }
+        ]
+      },
+      {
+        "id": "observability",
+        "product": "observability",
+        "label": "Logs and metrics",
+        "description": "Unified logs, request counts and the Prometheus metrics endpoint.",
+        "requiredPermissions": [
+          {
+            "id": "analytics:read",
+            "label": "analytics:read (logs and metrics)"
+          }
+        ]
+      }
+    ]
+  },
+  "oauth": {
+    "authorizeUrl": "https://api.supabase.com/v1/oauth/authorize",
+    "tokenUrl": "https://api.supabase.com/v1/oauth/token",
+    "scopes": [],
+    "tokenField": "accessToken",
+    "clients": {
+      "server": {
+        "auth": "client_secret_basic",
+        "pkce": true
+      }
+    },
+    "access": "read-write",
+    "refresh": "rotating",
+    "docsUrl": "https://supabase.com/docs/guides/integrations/build-a-supabase-oauth-integration"
+  }
+}

@@ -1,0 +1,216 @@
+import { dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { len, replace, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { finite, parseNumber } from "std/math"
+import { SqlDb } from "std/sql"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { realDay } from "./config_rules"
+import { Outcome, broken, done, refused } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+
+// Exchange rates from a spreadsheet: one stated rate a line, matched to its
+// columns by name.
+
+const MOST_RATES = 2000
+const MOST_LETTERS = 524288
+const COLUMNS = ["from", "to", "rate", "effective_from", "effective_to", "billing_period"]
+// How else each column may be headed, letters and digits only.
+const HEADINGS = [
+    ["from", "fromcurrency", "source", "sourcecurrency", "base", "basecurrency"],
+    ["to", "tocurrency", "target", "targetcurrency", "quote", "quotecurrency"],
+    ["rate", "exchangerate", "fxrate", "value"],
+    ["effectivefrom", "effectivedate", "date", "fromdate", "startdate", "start", "validfrom"],
+    ["effectiveto", "todate", "enddate", "end", "until", "validto", "validuntil"],
+    ["billingperiod", "period", "month", "billingmonth"]
+]
+
+export struct RateFile {
+    // `line`, and either `rate` or `error`.
+    rows: Json[]
+    // Nothing can be read when the file itself is wrong.
+    problem: string
+}
+
+func delimiterOf(text: string) string {
+    first := split(replace(text, "\r", "\n"), "\n")[0]
+    var best = ","
+    var most = 0
+    for candidate in [",", ";", "\t", "|"] {
+        var count = 0
+        for i, part := range split(first, "\"") { if i % 2 == 0 { count = count + split(part, candidate).length - 1 } }
+        if count > most { best = candidate; most = count }
+    }
+    return best
+}
+
+// The filled lines of a file. Line breaks and separators inside quotes belong
+// to the cell.
+func linesOf(raw: string) string[][] {
+    text := startsWith(raw, "\uFEFF") ? substring(raw, 1, len(raw)) : raw
+    delimiter := delimiterOf(text)
+    var out: string[][] = []
+    var line: string[] = []
+    var cell = ""
+    var quoted = false
+    var i = 0
+    finish := () => {
+        line.push(cell)
+        var filled = false
+        for c in line { if trim(c) != "" { filled = true } }
+        if filled { out.push(line) }
+        line = []
+        cell = ""
+    }
+    for i < len(text) {
+        ch := substring(text, i, i + 1)
+        next := substring(text, i + 1, i + 2)
+        if quoted {
+            if ch != "\"" { cell = cell + ch }
+            else if next == "\"" { cell = cell + "\""; i = i + 1 }
+            else { quoted = false }
+        }
+        else if ch == "\"" && cell == "" { quoted = true }
+        else if ch == delimiter { line.push(cell); cell = "" }
+        else if ch == "\n" || ch == "\r" {
+            if ch == "\r" && next == "\n" { i = i + 1 }
+            finish()
+        }
+        else { cell = cell + ch }
+        i = i + 1
+    }
+    if cell != "" || line.length > 0 { finish() }
+    return out
+}
+
+func plainHeading(raw: string) string {
+    var out = ""
+    for ch in split(toLower(raw), "") { if testPattern("^[a-z0-9]$", "", ch) { out = out + ch } }
+    return out
+}
+
+// A decimal as it is stored, or "". A lone comma is a decimal comma; with
+// anything else it could be thousands, which is not guessed at.
+func decimalOf(raw: string) string {
+    text := testPattern("^\\d+,\\d+$", "", raw) ? replace(raw, ",", ".") : raw
+    if !testPattern("^\\d+(\\.\\d+)?$", "", text) || !finite(parseNumber(text)) { return "" }
+    parts := split(text, ".")
+    var whole = parts[0]
+    for len(whole) > 1 && startsWith(whole, "0") { whole = substring(whole, 1, len(whole)) }
+    var fraction = parts.length > 1 ? substring(parts[1], 0, 10) : ""
+    for len(fraction) > 0 && substring(fraction, len(fraction) - 1, len(fraction)) == "0" { fraction = substring(fraction, 0, len(fraction) - 1) }
+    return fraction != "" ? whole + "." + fraction : whole
+}
+
+func lastDayOf(month: string) string {
+    for day in ["31", "30", "29"] { if realDay(month + "-" + day) { return month + "-" + day } }
+    return month + "-28"
+}
+
+func judged(cells: string[]) Json {
+    no := (error: string) => Json { error }
+    codeProblem := (raw: string, column: string) => testPattern("^[A-Z]{3}$", "", toUpper(raw)) ? "" : (raw == "" ? column + " is empty" : "\"" + raw + "\" is not a three-letter currency code")
+    wrong := codeProblem(cells[0], "from") != "" ? codeProblem(cells[0], "from") : codeProblem(cells[1], "to")
+    if wrong != "" { return no(wrong) }
+    fromCurrency := toUpper(cells[0])
+    toCurrency := toUpper(cells[1])
+    if fromCurrency == toCurrency { return no("a rate from " + fromCurrency + " to itself has no meaning") }
+    if cells[2] == "" { return no("rate is empty") }
+    rate := decimalOf(cells[2])
+    if rate == "" { return no("\"" + cells[2] + "\" is not a decimal number") }
+    if parseNumber(rate) < 0.0000000001 { return no("rate must be greater than 0") }
+    if parseNumber(rate) > 1000000000 { return no("rate must be at most 1000000000") }
+    first := cells[3]
+    last := cells[4]
+    month := cells[5]
+    stated := (effectiveFrom: string, effectiveTo: Json) => Json { rate: Json { fromCurrency, toCurrency, rate, effectiveFrom, effectiveTo } }
+    if month != "" {
+        if first != "" || last != "" { return no("give either a billing period or effective dates, not both") }
+        if !realDay(month + "-01") { return no("\"" + month + "\" is not a billing period (expected YYYY-MM)") }
+        return stated(month + "-01", jsonValue(lastDayOf(month)))
+    }
+    if first == "" { return no("needs an effective_from date or a billing_period") }
+    if !realDay(first) { return no("\"" + first + "\" is not a date (expected YYYY-MM-DD)") }
+    if last != "" && !realDay(last) { return no("\"" + last + "\" is not a date (expected YYYY-MM-DD)") }
+    if last != "" && last < first { return no("effective_to is before effective_from") }
+    return stated(first, last != "" ? jsonValue(last) : jsonValue(null))
+}
+
+export func rateKey(rate: Json) string { return rate.text("fromCurrency") + ">" + rate.text("toCurrency") + "@" + rate.text("effectiveFrom") }
+
+// Keeps every one of these rates or none. A rate for the same pair and day
+// replaces the one before it. `tooMany` words the refusal when there is no room.
+export func storeRates(db: SqlDb, orgId: string, rates: Json[], userId: string, nowMs: number, most: number, tooMany: (created: number, stored: number) => string) Outcome {
+    var full = ""
+    now := jsonValue(isoFromMillis(nowMs))
+    failed := together(db, (batch: Batch) => {
+        takeTurn(batch, "exchange-rates:" + orgId)
+        held := dict<bool>()
+        for row in rowsIn(batch, "SELECT from_currency, to_currency, CAST(effective_from AS TEXT) AS effective_from FROM org_exchange_rates WHERE organization_id = $1", [jsonValue(orgId)]) { held.put(row.text("from_currency") + ">" + row.text("to_currency") + "@" + row.text("effective_from"), true) }
+        var created = 0
+        for rate in rates { if !held.has(rateKey(rate)) { created = created + 1 } }
+        if created > 0 && held.size() + created > most {
+            full = tooMany(created, held.size())
+            return
+        }
+        for rate in rates {
+            changeIn(
+                batch,
+                "INSERT INTO org_exchange_rates (id, organization_id, from_currency, to_currency, rate, effective_from, effective_to, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) ON CONFLICT (organization_id, from_currency, to_currency, effective_from) DO UPDATE SET rate = excluded.rate, effective_to = excluded.effective_to, created_by = excluded.created_by, updated_at = excluded.updated_at",
+                [jsonValue(uuid()), jsonValue(orgId), rate.get("fromCurrency"), rate.get("toCurrency"), rate.get("rate"), rate.get("effectiveFrom"), rate.text("effectiveTo") != "" ? rate.get("effectiveTo") : jsonValue(null), userId != "" ? jsonValue(userId) : jsonValue(null), now]
+            )
+        }
+    })
+    if full != "" { return refused(400, full) }
+    return failed != "" ? broken("[currency] rates", failed) : done(Json {})
+}
+
+export func ratesIn(text: string) RateFile {
+    no := (problem: string) => RateFile { rows: [], problem }
+    if len(text) > MOST_LETTERS { return no("The file is larger than 512 KB; split it into smaller files.") }
+    lines := linesOf(text)
+    if lines.length == 0 { return no("The file is empty.") }
+    var places = [-1, -1, -1, -1, -1, -1]
+    for i, heading := range lines[0] {
+        plain := plainHeading(heading)
+        for c, _ := range COLUMNS { if places[c] < 0 && includes(HEADINGS[c], plain) { places[c] = i; break } }
+    }
+    var missing = ""
+    for c, _ := range ["from", "to", "rate"] { if places[c] < 0 { missing = missing + (missing != "" ? ", " : "") + COLUMNS[c] } }
+    if missing != "" { return no("Missing column" + (split(missing, ", ").length > 1 ? "s" : "") + ": " + missing + ". The header row needs from, to, rate, and effective_from or billing_period.") }
+    if places[3] < 0 && places[5] < 0 { return no("Missing column: the header row needs effective_from or billing_period.") }
+    if lines.length == 1 { return no("The file has a header row but no rates.") }
+    if lines.length - 1 > MOST_RATES { return no("The file has " + (lines.length - 1) + " rates; one upload takes at most " + MOST_RATES + ".") }
+    seen := dict<number>()
+    var rows: Json[] = []
+    for i, line := range lines {
+        if i == 0 { continue }
+        var cells: string[] = []
+        for at in places { cells.push(at >= 0 && at < line.length ? trim(line[at]) : "") }
+        var row = judged(cells)
+        // The table holds one rate a pair a day.
+        if row.get("rate").exists() {
+            key := rateKey(row.get("rate"))
+            if seen.has(key) { row = Json { error: "duplicates line " + seen.getOr(key, 0) + " (same pair and effective date)" } }
+            else { seen.put(key, i + 1) }
+        }
+        rows.push((Json { line: i + 1 }).merge(row))
+    }
+    return RateFile { rows, problem: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_file_from_a_spreadsheet_is_read() {
+        file := ratesIn("From Currency;To;FX rate;Month;Note\r\neur;usd;\"01,0850\";2026-02;\"a;\n\"\"b\"\"\"\r\n\r\nEUR;USD;2;2026-02;\r\nEUR;USD;1,2,3;2026-03;\r\n")
+        assertEq(file.problem, "")
+        assertEq(file.rows[0].get("rate").encode(), "{\"fromCurrency\":\"EUR\",\"toCurrency\":\"USD\",\"rate\":\"1.085\",\"effectiveFrom\":\"2026-02-01\",\"effectiveTo\":\"2026-02-28\"}")
+        assertEq(file.rows[1].text("error"), "duplicates line 2 (same pair and effective date)")
+        assertEq(file.rows[2].text("error"), "\"1,2,3\" is not a decimal number")
+        assertEq(ratesIn("a,b\n1,2").problem, "Missing columns: from, to, rate. The header row needs from, to, rate, and effective_from or billing_period.")
+    }
+}

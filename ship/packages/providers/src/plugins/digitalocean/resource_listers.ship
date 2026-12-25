@@ -1,0 +1,1193 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, trim } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { Dict, dict } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+import {
+    doExternalRequest,
+    doGet,
+    doGetAll,
+    failedWithStatus,
+    idSegment,
+    orEmptyWhenAbsent,
+    rowsOf
+} from "./api"
+import { spacesRegions } from "./constants"
+import { listDoServiceResources } from "./service_listers"
+
+export func nfsMount(share: Json) Json {
+    mountTarget := share.text("host")
+    directory := share.text("name") != "" ? share.text("name") : share.text("id")
+    mountPath := share.text("mount_path")
+    mountCommand := mountTarget != "" && mountPath != "" ? "sudo mount -t nfs -o nfsvers=4.1 " + mountTarget + ":" + mountPath + " /mnt/" + directory : ""
+    return Json { mountTarget, mountCommand }
+}
+
+func attachedKnowledgeBases(cfg: Json, http: HttpHostServices, agent: Json, uuid: string) Json[] {
+    if agent.get("knowledge_bases").kind() == "array" {
+        return agent.rows("knowledge_bases")
+    }
+    if uuid == "" { return [] }
+    seg := idSegment(uuid)
+    if !seg.flag("ok") { return [] }
+    full := doGet(cfg, http, "/gen-ai/agents/" + seg.text("value"), Json {})
+    if !full.flag("ok") { return [] }
+    return full.get("body").get("agent").rows("knowledge_bases")
+}
+
+export func countDataSources(cfg: Json, http: HttpHostServices, uuid: string) number {
+    if uuid == "" { return 0 }
+    seg := idSegment(uuid)
+    if !seg.flag("ok") { return 0 }
+    res := doGet(cfg, http, "/gen-ai/knowledge_bases/" + seg.text("value") + "/data_sources", Json { per_page: 1 })
+    if !res.flag("ok") { return 0 }
+    body := res.get("body")
+    meta := body.get("meta")
+    if meta.kind() == "object" && meta.get("total").kind() == "number" {
+        return meta.num("total")
+    }
+    return body.rows("knowledge_base_data_sources").length
+}
+
+func modelRef(m: Json) Json {
+    if m.kind() == "string" {
+        return Json { id: m.asText(), name: "" }
+    }
+    return Json { id: m.text("uuid"), name: m.text("name") }
+}
+
+export func autoscaleNodes(pools: Json[]) Json {
+    var count = 0
+    var maxTotal = 0
+    for pool in pools {
+        if !pool.flag("auto_scale") { continue }
+        maxVal := pool.get("max_nodes")
+        if maxVal.kind() != "number" || maxVal.asNum() <= 0 {
+            return Json {}
+        }
+        cntVal := pool.get("count")
+        if cntVal.kind() == "number" { count = count + cntVal.asNum() }
+        maxTotal = maxTotal + maxVal.asNum()
+    }
+    if maxTotal > 0 {
+        return Json { autoscaleNodeCount: count, autoscaleMaxNodes: maxTotal }
+    }
+    return Json {}
+}
+
+func parentForUrn(accountId: string, urn: string, projectMap: Dict<string>) string {
+    pid := projectMap.getOr(urn, "")
+    return pid != "" ? accountId + ":project:" + pid : ""
+}
+
+export func mapDroplet(d: Json, accountId: string, projectMap: Dict<string>) Json {
+    nets := d.get("networks")
+    v4 := nets.kind() == "object" ? nets.rows("v4") : []
+    v6 := nets.kind() == "object" ? nets.rows("v6") : []
+    var ipv4 = ""
+    var ipv4Private = ""
+    for n in v4 {
+        if n.text("type") == "public" && ipv4 == "" { ipv4 = n.text("ip_address") }
+        if n.text("type") == "private" && ipv4Private == "" { ipv4Private = n.text("ip_address") }
+    }
+    var ipv6 = ""
+    for n in v6 {
+        if n.text("type") == "public" && ipv6 == "" { ipv6 = n.text("ip_address") }
+    }
+
+    var backupIds: string[] = []
+    for b in d.rows("backup_ids") { backupIds.push(b.asText()) }
+    var snapshotIds: string[] = []
+    for s in d.rows("snapshot_ids") { snapshotIds.push(s.asText()) }
+    var volumeIds: string[] = []
+    for v in d.rows("volume_ids") { volumeIds.push(v.asText()) }
+    var tags: string[] = []
+    for t in d.rows("tags") { tags.push(t.asText()) }
+    var features: string[] = []
+    for f in d.rows("features") { features.push(f.asText()) }
+
+    sizeObj := d.get("size")
+    nextWin := d.get("next_backup_window")
+    nextBackupStart := nextWin.kind() == "object" ? nextWin.text("start") : ""
+    idStr := d.text("id")
+    parentId := parentForUrn(accountId, "do:droplet:" + idStr, projectMap)
+    nowStr := isoFromMillis(now())
+    createdAt := d.text("created_at") != "" ? d.text("created_at") : nowStr
+
+    var outputs = Json {}
+    if ipv4 != "" { outputs = outputs.set("ipv4", jsonValue(ipv4)) }
+    if ipv4Private != "" { outputs = outputs.set("ipv4Private", jsonValue(ipv4Private)) }
+    if ipv6 != "" { outputs = outputs.set("ipv6", jsonValue(ipv6)) }
+
+    var inst = Json {
+        id: accountId + ":droplet:" + idStr,
+        pluginId: "digitalocean",
+        resourceTypeId: "droplet",
+        accountId,
+        displayName: d.text("name"),
+        fields: Json {
+            name: d.text("name"),
+            region: d.get("region").text("slug"),
+            size: sizeObj.kind() == "object" ? sizeObj.text("slug") : "",
+            image: d.get("image").text("slug"),
+            status: d.text("status"),
+            memoryMb: d.num("memory"),
+            vcpus: d.num("vcpus"),
+            diskGb: d.num("disk"),
+            priceMonthly: sizeObj.kind() == "object" ? sizeObj.num("price_monthly") : 0,
+            tags: join(tags, ","),
+            backupIds: join(backupIds, ","),
+            snapshotIds: join(snapshotIds, ","),
+            volumeIds: join(volumeIds, ","),
+            features: join(features, ","),
+            nextBackupStart,
+            vpcUuid: d.text("vpc_uuid")
+        },
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId: idStr,
+        createdAt,
+        updatedAt: createdAt
+    }
+    if parentId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentId))
+    }
+    return inst
+}
+
+func listGenAiAgents(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := orEmptyWhenAbsent(doGetAll(cfg, http, "/gen-ai/agents", "agents", Json {}))
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for a in res.rows("items") {
+        uuid := a.text("uuid") != "" ? a.text("uuid") : a.text("id")
+        model := a.get("model")
+        router := a.get("model_router")
+        deployment := a.get("deployment")
+        kbs := attachedKnowledgeBases(cfg, http, a, uuid)
+        var kbUuids: string[] = []
+        for kb in kbs {
+            u := kb.text("uuid")
+            if u != "" { kbUuids.push(u) }
+        }
+        deploymentUrl := deployment.kind() == "object" ? deployment.text("url") : ""
+        var outputs = Json {}
+        if deploymentUrl != "" {
+            outputs = outputs.set("deploymentUrl", jsonValue(deploymentUrl))
+            outputs = outputs.set("agentEndpoint", jsonValue(deploymentUrl))
+        }
+        status := deployment.kind() == "object" && deployment.text("status") != "" ? deployment.text("status") : a.text("status")
+        createdAt := a.text("created_at") != "" ? a.text("created_at") : nowStr
+        updatedAt := a.text("updated_at") != "" ? a.text("updated_at") : createdAt
+        out.push(Json {
+            id: accountId + ":gen-ai-agent:" + uuid,
+            pluginId: "digitalocean",
+            resourceTypeId: "gen-ai-agent",
+            accountId,
+            displayName: a.text("name") != "" ? a.text("name") : uuid,
+            fields: Json {
+                name: a.text("name"),
+                region: a.text("region"),
+                description: a.text("description"),
+                instruction: a.text("instruction"),
+                modelUuid: model.kind() == "object" ? model.text("uuid") : "",
+                modelName: model.kind() == "object" ? model.text("name") : "",
+                modelRouterUuid: router.kind() == "object" ? router.text("uuid") : "",
+                modelRouterName: router.kind() == "object" ? router.text("name") : "",
+                projectId: a.text("project_id"),
+                temperature: a.num("temperature"),
+                maxTokens: a.num("max_tokens"),
+                k: a.num("k"),
+                status,
+                deploymentVisibility: deployment.kind() == "object" ? deployment.text("visibility") : "",
+                knowledgeBaseCount: kbs.length,
+                knowledgeBaseUuids: join(kbUuids, ", "),
+                deploymentUrl
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: uuid,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listGenAiKnowledgeBases(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := orEmptyWhenAbsent(doGetAll(cfg, http, "/gen-ai/knowledge_bases", "knowledge_bases", Json {}))
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for kb in res.rows("items") {
+        uuid := kb.text("uuid") != "" ? kb.text("uuid") : kb.text("id")
+        lastJob := kb.get("last_indexing_job")
+        var tags: string[] = []
+        for t in kb.rows("tags") { tags.push(t.asText()) }
+        dsCount := countDataSources(cfg, http, uuid)
+        var outputs = Json {}
+        if uuid != "" {
+            outputs = outputs.set("retrievalEndpoint", jsonValue("https://kbaas.do-ai.run/v1/" + uuid + "/retrieve"))
+        }
+        createdAt := kb.text("created_at") != "" ? kb.text("created_at") : nowStr
+        updatedAt := kb.text("updated_at") != "" ? kb.text("updated_at") : createdAt
+        out.push(Json {
+            id: accountId + ":gen-ai-knowledge-base:" + uuid,
+            pluginId: "digitalocean",
+            resourceTypeId: "gen-ai-knowledge-base",
+            accountId,
+            displayName: kb.text("name") != "" ? kb.text("name") : uuid,
+            fields: Json {
+                name: kb.text("name"),
+                region: kb.text("region"),
+                embeddingModelUuid: kb.text("embedding_model_uuid"),
+                databaseId: kb.text("database_id"),
+                projectId: kb.text("project_id"),
+                isPublic: kb.flag("is_public") ? "yes" : "no",
+                lastIndexingStatus: lastJob.kind() == "object" ? lastJob.text("status") : "",
+                dataSourceCount: dsCount,
+                tags: join(tags, ",")
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: uuid,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listGenAiModelRouters(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := orEmptyWhenAbsent(doGetAll(cfg, http, "/gen-ai/models/routers", "model_routers", Json {}))
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for r in res.rows("items") {
+        uuid := r.text("uuid") != "" ? r.text("uuid") : r.text("id")
+        var regions: string[] = []
+        for reg in r.rows("regions") { regions.push(reg.asText()) }
+        config := r.get("config")
+        var fallback: Json[] = []
+        var fallbackLabels: string[] = []
+        if config.kind() == "object" {
+            for fm in config.rows("fallback_models") {
+                mr := modelRef(fm)
+                fallback.push(mr)
+                fallbackLabels.push(mr.text("name") != "" ? mr.text("name") : mr.text("id"))
+            }
+        }
+        var policies: Json[] = []
+        if config.kind() == "object" {
+            for p in config.rows("policies") {
+                var models: Json[] = []
+                for m in p.rows("models") { models.push(modelRef(m)) }
+                custom := p.get("custom_task")
+                sel := p.get("selection_policy")
+                task := p.text("task_slug") != "" ? p.text("task_slug") : (custom.kind() == "object" && custom.text("name") != "" ? custom.text("name") : (custom.kind() == "object" ? custom.text("slug") : ""))
+                policies.push(Json {
+                    task,
+                    prefer: sel.kind() == "object" ? sel.text("prefer") : "",
+                    models
+                })
+            }
+        }
+        createdAt := r.text("created_at") != "" ? r.text("created_at") : nowStr
+        updatedAt := r.text("updated_at") != "" ? r.text("updated_at") : createdAt
+        out.push(Json {
+            id: accountId + ":gen-ai-model-router:" + uuid,
+            pluginId: "digitalocean",
+            resourceTypeId: "gen-ai-model-router",
+            accountId,
+            displayName: r.text("name") != "" ? r.text("name") : uuid,
+            fields: Json {
+                name: r.text("name"),
+                description: r.text("description"),
+                regions: join(regions, ","),
+                fallbackModels: join(fallbackLabels, ", "),
+                policyCount: policies.length
+            },
+            resolvedOutputs: Json {
+                __policies__: jsonValue(policies).encode(),
+                __fallbackModels__: jsonValue(fallback).encode()
+            },
+            secretStates: [],
+            externalId: uuid,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listDedicatedInferences(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := orEmptyWhenAbsent(doGetAll(cfg, http, "/dedicated-inferences", "dedicated_inferences", Json {}))
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for d in res.rows("items") {
+        id := d.text("id")
+        spec := d.get("spec").kind() == "object" ? d.get("spec") : d.get("pending_deployment_spec")
+        deployments := spec.kind() == "object" ? spec.rows("model_deployments") : []
+        endpoints := d.get("endpoints")
+        publicEndpoint := endpoints.kind() == "object" ? endpoints.text("public_endpoint_fqdn") : ""
+        privateEndpoint := endpoints.kind() == "object" ? endpoints.text("private_endpoint_fqdn") : ""
+        var modelNames: string[] = []
+        for m in deployments {
+            label := m.text("model_slug") != "" ? m.text("model_slug") : (m.text("model_id") != "" ? m.text("model_id") : (m.text("model_uuid") != "" ? m.text("model_uuid") : m.text("model_name")))
+            if label != "" { modelNames.push(label) }
+        }
+        var outputs = Json {}
+        if publicEndpoint != "" { outputs = outputs.set("publicEndpointUrl", jsonValue(publicEndpoint)) }
+        if privateEndpoint != "" { outputs = outputs.set("privateEndpointUrl", jsonValue(privateEndpoint)) }
+        createdAt := d.text("created_at") != "" ? d.text("created_at") : nowStr
+        updatedAt := d.text("updated_at") != "" ? d.text("updated_at") : createdAt
+        name := spec.kind() == "object" ? spec.text("name") : ""
+        out.push(Json {
+            id: accountId + ":dedicated-inference:" + id,
+            pluginId: "digitalocean",
+            resourceTypeId: "dedicated-inference",
+            accountId,
+            displayName: name != "" ? name : id,
+            fields: Json {
+                name,
+                region: d.text("region"),
+                vpcUuid: d.text("vpc_uuid"),
+                enablePublicEndpoint: spec.kind() == "object" && spec.flag("enable_public_endpoint") ? "yes" : "no",
+                modelCount: deployments.length,
+                modelSummary: join(modelNames, ", "),
+                publicEndpoint,
+                privateEndpoint,
+                status: d.text("status")
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: id,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listInferenceBatches(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doExternalRequest(
+        http,
+        "GET",
+        "https://inference.do-ai.run/v1/batches?limit=100",
+        "/v1/batches",
+        Json { Authorization: "Bearer " + cfg.text("token") },
+        "",
+        "json"
+    )
+    if !res.flag("ok") {
+        if failedWithStatus(res, [403, 404]) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    pageRes := requireListPage(res.get("body"), "DO", "/v1/batches", "data")
+    if !pageRes.flag("ok") { return pageRes }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for b in pageRes.rows("items") {
+        batchId := b.text("batch_id") != "" ? b.text("batch_id") : b.text("id")
+        counts := b.get("request_counts")
+        createdAt := b.text("created_at") != "" ? b.text("created_at") : nowStr
+        updatedAt := b.text("updated_at") != "" ? b.text("updated_at") : createdAt
+        out.push(Json {
+            id: accountId + ":inference-batch:" + batchId,
+            pluginId: "digitalocean",
+            resourceTypeId: "inference-batch",
+            accountId,
+            displayName: batchId,
+            fields: Json {
+                provider: b.text("provider"),
+                endpoint: b.text("endpoint"),
+                completionWindow: b.text("completion_window") != "" ? b.text("completion_window") : "24h",
+                inputFileId: b.text("input_file_id"),
+                outputFileId: b.text("output_file_id"),
+                errorFileId: b.text("error_file_id"),
+                status: b.text("status"),
+                totalRequests: counts.kind() == "object" ? counts.num("total") : 0,
+                completedRequests: counts.kind() == "object" ? counts.num("completed") : 0,
+                failedRequests: counts.kind() == "object" ? counts.num("failed") : 0
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: batchId,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listModelApiKeys(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := orEmptyWhenAbsent(doGetAll(cfg, http, "/gen-ai/models/api_keys", "api_key_infos", Json {}))
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for k in res.rows("items") {
+        uuid := k.text("uuid") != "" ? k.text("uuid") : k.text("id")
+        createdAt := k.text("created_at") != "" ? k.text("created_at") : nowStr
+        out.push(Json {
+            id: accountId + ":model-api-key:" + uuid,
+            pluginId: "digitalocean",
+            resourceTypeId: "model-api-key",
+            accountId,
+            displayName: k.text("name") != "" ? k.text("name") : uuid,
+            fields: Json {
+                name: k.text("name"),
+                createdBy: k.text("created_by"),
+                createdAt: k.text("created_at")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: uuid,
+            createdAt,
+            updatedAt: createdAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listAgentApiKeys(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    agentsRes := orEmptyWhenAbsent(doGetAll(cfg, http, "/gen-ai/agents", "agents", Json {}))
+    if !agentsRes.flag("ok") { return agentsRes }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for a in agentsRes.rows("items") {
+        agentUuid := a.text("uuid") != "" ? a.text("uuid") : a.text("id")
+        if agentUuid == "" { continue }
+        seg := idSegment(agentUuid)
+        if !seg.flag("ok") { continue }
+        keysRes := orEmptyWhenAbsent(doGetAll(cfg, http, "/gen-ai/agents/" + seg.text("value") + "/api_keys", "api_key_infos", Json {}))
+        if !keysRes.flag("ok") { return keysRes }
+        for k in keysRes.rows("items") {
+            keyUuid := k.text("uuid") != "" ? k.text("uuid") : k.text("id")
+            extId := agentUuid + "/" + keyUuid
+            createdAt := k.text("created_at") != "" ? k.text("created_at") : nowStr
+            out.push(Json {
+                id: accountId + ":agent-api-key:" + extId,
+                pluginId: "digitalocean",
+                resourceTypeId: "agent-api-key",
+                accountId,
+                displayName: k.text("name") != "" ? k.text("name") : keyUuid,
+                fields: Json {
+                    name: k.text("name"),
+                    createdBy: k.text("created_by"),
+                    agentUuid
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                parentResourceId: accountId + ":gen-ai-agent:" + agentUuid,
+                createdAt,
+                updatedAt: createdAt
+            })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+func listProjects(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGetAll(cfg, http, "/projects", "projects", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for p in res.rows("items") {
+        pid := p.text("id")
+        createdAt := p.text("created_at") != "" ? p.text("created_at") : nowStr
+        updatedAt := p.text("updated_at") != "" ? p.text("updated_at") : nowStr
+        out.push(Json {
+            id: accountId + ":project:" + pid,
+            pluginId: "digitalocean",
+            resourceTypeId: "project",
+            accountId,
+            displayName: p.text("name"),
+            fields: Json {
+                name: p.text("name"),
+                purpose: p.text("purpose"),
+                description: p.text("description"),
+                environment: p.text("environment")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: pid,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listSnapshots(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGetAll(cfg, http, "/snapshots", "snapshots", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for s in res.rows("items") {
+        sid := s.text("id")
+        var regs: string[] = []
+        for r in s.rows("regions") { regs.push(r.asText()) }
+        createdAt := s.text("created_at") != "" ? s.text("created_at") : nowStr
+        out.push(Json {
+            id: accountId + ":snapshot:" + sid,
+            pluginId: "digitalocean",
+            resourceTypeId: "snapshot",
+            accountId,
+            displayName: s.text("name") != "" ? s.text("name") : sid,
+            fields: Json {
+                name: s.text("name"),
+                resourceType: s.text("resource_type"),
+                resourceId: s.text("resource_id"),
+                regions: join(regs, ","),
+                sizeGb: s.num("size_gigabytes"),
+                minDiskSize: s.num("min_disk_size")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: sid,
+            createdAt,
+            updatedAt: createdAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listImages(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGetAll(cfg, http, "/images", "images", Json { query: Json { private: true } })
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for img in res.rows("items") {
+        iid := img.text("id")
+        var regs: string[] = []
+        for r in img.rows("regions") { regs.push(r.asText()) }
+        createdAt := img.text("created_at") != "" ? img.text("created_at") : nowStr
+        out.push(Json {
+            id: accountId + ":image:" + iid,
+            pluginId: "digitalocean",
+            resourceTypeId: "image",
+            accountId,
+            displayName: img.text("name") != "" ? img.text("name") : iid,
+            fields: Json {
+                name: img.text("name"),
+                "type": img.text("type"),
+                distribution: img.text("distribution"),
+                slug: img.text("slug"),
+                regions: join(regs, ","),
+                sizeGb: img.num("size_gigabytes"),
+                minDiskSize: img.num("min_disk_size"),
+                status: img.text("status")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: iid,
+            createdAt,
+            updatedAt: createdAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func nfsShares(cfg: Json, http: HttpHostServices, region: string) Json {
+    q := region != "" ? Json { region } : Json {}
+    res := doGet(cfg, http, "/nfs", q)
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    if body.get("nfs").kind() == "array" {
+        return Json { ok: true, items: body.rows("nfs") }
+    }
+    return rowsOf(body, "shares", "/nfs")
+}
+
+func everyNfsShare(cfg: Json, http: HttpHostServices) Json {
+    first := nfsShares(cfg, http, "")
+    if first.flag("ok") { return first }
+    if failedWithStatus(first, [403, 404]) {
+        return Json { ok: true, items: [] }
+    }
+    if !failedWithStatus(first, [400, 422]) {
+        return first
+    }
+    regsRes := doGetAll(cfg, http, "/regions", "regions", Json {})
+    if !regsRes.flag("ok") { return regsRes }
+    var all: Json[] = []
+    for r in regsRes.rows("items") {
+        slug := r.text("slug")
+        if slug == "" { continue }
+        part := nfsShares(cfg, http, slug)
+        if !part.flag("ok") {
+            if failedWithStatus(part, [400, 403, 404, 422]) { continue }
+            return part
+        }
+        for s in part.rows("items") { all.push(s) }
+    }
+    return Json { ok: true, items: all }
+}
+
+func listNfsShares(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := everyNfsShare(cfg, http)
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for s in res.rows("items") {
+        region := s.text("region")
+        sid := s.text("id")
+        extId := region + "/" + sid
+        mnt := nfsMount(s)
+        mountTarget := mnt.text("mountTarget")
+        mountCommand := mnt.text("mountCommand")
+        var vpcIds: string[] = []
+        for v in s.rows("vpc_ids") { vpcIds.push(v.asText()) }
+        var outputs = Json {}
+        if mountTarget != "" { outputs = outputs.set("mountTarget", jsonValue(mountTarget)) }
+        if mountCommand != "" { outputs = outputs.set("mountCommand", jsonValue(mountCommand)) }
+        createdAt := s.text("created_at") != "" ? s.text("created_at") : nowStr
+        out.push(Json {
+            id: accountId + ":nfs-share:" + extId,
+            pluginId: "digitalocean",
+            resourceTypeId: "nfs-share",
+            accountId,
+            displayName: s.text("name") != "" ? s.text("name") : sid,
+            fields: Json {
+                name: s.text("name"),
+                region,
+                sizeGib: s.num("size_gib"),
+                performanceTier: s.text("performance_tier") != "" ? s.text("performance_tier") : "standard",
+                vpcIds: join(vpcIds, ","),
+                mountTarget,
+                status: s.text("status")
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: extId,
+            createdAt,
+            updatedAt: createdAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listDOKSClusters(cfg: Json, http: HttpHostServices, accountId: string, projectMap: Dict<string>) Json {
+    res := doGetAll(cfg, http, "/kubernetes/clusters", "kubernetes_clusters", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for c in res.rows("items") {
+        cid := c.text("id")
+        pools := c.rows("node_pools")
+        firstPool := pools.length > 0 ? pools[0] : Json {}
+        parentId := parentForUrn(accountId, "do:kubernetes:" + cid, projectMap)
+        statusObj := c.get("status")
+        var fields = Json {
+            name: c.text("name"),
+            region: c.text("region"),
+            version: c.text("version"),
+            nodePoolSize: firstPool.text("size"),
+            nodeCount: firstPool.num("count"),
+            status: statusObj.kind() == "object" ? statusObj.text("state") : ""
+        }
+        auto := autoscaleNodes(pools)
+        if auto.get("autoscaleNodeCount").present() {
+            fields = fields.set("autoscaleNodeCount", auto.get("autoscaleNodeCount"))
+            fields = fields.set("autoscaleMaxNodes", auto.get("autoscaleMaxNodes"))
+        }
+        createdAt := c.text("created_at") != "" ? c.text("created_at") : nowStr
+        updatedAt := c.text("updated_at") != "" ? c.text("updated_at") : nowStr
+        var inst = Json {
+            id: accountId + ":doks-cluster:" + cid,
+            pluginId: "digitalocean",
+            resourceTypeId: "doks-cluster",
+            accountId,
+            displayName: c.text("name"),
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: cid,
+            createdAt,
+            updatedAt
+        }
+        if parentId != "" { inst = inst.set("parentResourceId", jsonValue(parentId)) }
+        out.push(inst)
+    }
+    return Json { ok: true, items: out }
+}
+
+func listManagedDatabases(cfg: Json, http: HttpHostServices, accountId: string, projectMap: Dict<string>) Json {
+    res := doGet(cfg, http, "/databases", Json {})
+    if !res.flag("ok") { return res }
+    rowsRes := rowsOf(res.get("body"), "databases", "/databases")
+    if !rowsRes.flag("ok") { return rowsRes }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for db in rowsRes.rows("items") {
+        dbId := db.text("id")
+        parentId := parentForUrn(accountId, "do:dbaas:" + dbId, projectMap)
+        numNodes := db.get("num_nodes").kind() == "number" ? db.num("num_nodes") : 1
+        createdAt := db.text("created_at") != "" ? db.text("created_at") : nowStr
+        var inst = Json {
+            id: accountId + ":managed-database:" + dbId,
+            pluginId: "digitalocean",
+            resourceTypeId: "managed-database",
+            accountId,
+            displayName: db.text("name"),
+            fields: Json {
+                name: db.text("name"),
+                engine: db.text("engine"),
+                version: db.text("version"),
+                region: db.text("region"),
+                size: db.text("size"),
+                nodeCount: numNodes,
+                status: db.text("status")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: dbId,
+            createdAt,
+            updatedAt: createdAt
+        }
+        if parentId != "" { inst = inst.set("parentResourceId", jsonValue(parentId)) }
+        out.push(inst)
+    }
+    return Json { ok: true, items: out }
+}
+
+func listDatabaseUsers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGet(cfg, http, "/databases", Json {})
+    if !res.flag("ok") { return res }
+    rowsRes := rowsOf(res.get("body"), "databases", "/databases")
+    if !rowsRes.flag("ok") { return rowsRes }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for db in rowsRes.rows("items") {
+        clusterId := db.text("id")
+        if clusterId == "" { continue }
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { continue }
+        path := "/databases/" + seg.text("value") + "/users"
+        uRes := doGet(cfg, http, path, Json {})
+        if !uRes.flag("ok") {
+            if failedWithStatus(uRes, [403, 404, 409]) { continue }
+            return uRes
+        }
+        uRows := rowsOf(uRes.get("body"), "users", path)
+        if !uRows.flag("ok") { return uRows }
+        createdAt := db.text("created_at") != "" ? db.text("created_at") : nowStr
+        for u in uRows.rows("items") {
+            uname := u.text("name")
+            out.push(Json {
+                id: accountId + ":db-user:" + clusterId + ":" + uname,
+                pluginId: "digitalocean",
+                resourceTypeId: "db-user",
+                accountId,
+                displayName: uname != "" ? uname : "(unnamed)",
+                fields: Json {
+                    name: uname,
+                    role: u.text("role"),
+                    databaseId: clusterId
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: uname,
+                parentResourceId: accountId + ":managed-database:" + clusterId,
+                createdAt,
+                updatedAt: createdAt
+            })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSpacesBuckets(
+    credentials: Json,
+    http: HttpHostServices,
+    accountId: string,
+    projectMap: Dict<string>,
+    spacesBucketRegions: Dict<string>
+) Json {
+    accessKeyId := credentials.text("spacesAccessKeyId")
+    secretAccessKey := credentials.text("spacesSecretAccessKey")
+    if accessKeyId == "" || secretAccessKey == "" {
+        return Json { ok: true, items: [] }
+    }
+
+    var entries: Json[] = []
+    for region in spacesRegions() {
+        host := region + ".digitaloceanspaces.com"
+        res := typedSignedS3Fetch(Json {
+            accessKey: accessKeyId,
+            secretKey: secretAccessKey,
+            region,
+            method: "GET",
+            url: "https://" + host + "/"
+        }, http)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st >= 500 || st == 429 {
+                return Json { ok: false, items: [], error: "Spaces " + region + " returned " + st }
+            }
+            continue
+        }
+        xml := res.text("bodyText")
+        for block in findMatches("<Bucket\\b[^>]*>([\\s\\S]*?)</Bucket>", "", xml).list() {
+            parts := block.list()
+            if parts.length < 2 { continue }
+            inner := parts[1].asText()
+            nMatch := findMatches("<Name>\\s*([^<]+?)\\s*</Name>", "", inner).list()
+            cMatch := findMatches("<CreationDate>\\s*([^<]+?)\\s*</CreationDate>", "", inner).list()
+            if nMatch.length > 0 && nMatch[0].list().length > 1 && cMatch.length > 0 && cMatch[0].list().length > 1 {
+                bName := trim(nMatch[0].list()[1].asText())
+                bCreated := trim(cMatch[0].list()[1].asText())
+                if bName != "" && bCreated != "" {
+                    entries.push(Json { name: bName, createdAt: bCreated, region })
+                }
+            }
+        }
+    }
+
+    seen := dict<bool>()
+    var buckets: Json[] = []
+    for entry in entries {
+        name := entry.text("name")
+        createdAt := entry.text("createdAt")
+        region := entry.text("region")
+        if name == "" || createdAt == "" || seen.has(name) { continue }
+        seen.put(name, true)
+        spacesBucketRegions.put(name, region)
+        parentId := parentForUrn(accountId, "do:space:" + name, projectMap)
+        var inst = Json {
+            id: accountId + ":spaces-bucket:" + name,
+            pluginId: "digitalocean",
+            resourceTypeId: "spaces-bucket",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                accessControl: "private"
+            },
+            resolvedOutputs: Json {
+                endpoint: "https://" + name + "." + region + ".digitaloceanspaces.com",
+                bucketRef: name + "|" + region
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt,
+            updatedAt: createdAt
+        }
+        if parentId != "" { inst = inst.set("parentResourceId", jsonValue(parentId)) }
+        buckets.push(inst)
+    }
+    return Json { ok: true, items: buckets }
+}
+
+func listContainerRegistry(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGet(cfg, http, "/registry", Json {})
+    if !res.flag("ok") {
+        if failedWithStatus(res, [404]) { return Json { ok: true, items: [] } }
+        return res
+    }
+    r := res.get("body").get("registry")
+    if r.kind() != "object" { return Json { ok: true, items: [] } }
+    name := r.text("name")
+    subRes := doGet(cfg, http, "/registry/subscription", Json {})
+    var repoRes = Json { ok: false }
+    if name != "" {
+        seg := idSegment(name)
+        if seg.flag("ok") {
+            repoRes = doGet(cfg, http, "/registry/" + seg.text("value") + "/repositoriesV2", Json { per_page: 1 })
+        }
+    }
+    nowStr := isoFromMillis(now())
+    sub := subRes.flag("ok") ? subRes.get("body").get("subscription") : jsonValue(null)
+    tier := sub.kind() == "object" ? sub.get("tier") : jsonValue(null)
+    var fields = Json {
+        name,
+        subscriptionTier: tier.kind() == "object" ? tier.text("slug") : "",
+        region: r.text("region"),
+        createdAt: r.text("created_at")
+    }
+    if r.get("storage_usage_bytes").present() {
+        fields = fields.set("storageUsageBytes", r.get("storage_usage_bytes"))
+    }
+    if tier.kind() == "object" && tier.get("included_storage_bytes").present() {
+        fields = fields.set("includedStorageBytes", tier.get("included_storage_bytes"))
+    }
+    if repoRes.flag("ok") {
+        meta := repoRes.get("body").get("meta")
+        if meta.kind() == "object" && meta.get("total").kind() == "number" {
+            fields = fields.set("repositoryCount", meta.get("total"))
+        }
+    }
+    if tier.kind() == "object" && tier.get("included_repositories").kind() == "number" && tier.num("included_repositories") > 0 {
+        fields = fields.set("includedRepositories", tier.get("included_repositories"))
+    }
+    createdAt := r.text("created_at") != "" ? r.text("created_at") : nowStr
+    return Json {
+        ok: true,
+        items: [
+            Json {
+                id: accountId + ":container-registry:" + name,
+                pluginId: "digitalocean",
+                resourceTypeId: "container-registry",
+                accountId,
+                displayName: name,
+                fields,
+                resolvedOutputs: Json {
+                    endpoint: "registry.digitalocean.com/" + name,
+                    serverUrl: "registry.digitalocean.com"
+                },
+                secretStates: [],
+                externalId: name,
+                createdAt,
+                updatedAt: nowStr
+            }
+        ]
+    }
+}
+
+func listDomains(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGetAll(cfg, http, "/domains", "domains", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for d in res.rows("items") {
+        dName := d.text("name")
+        ttl := d.get("ttl").kind() == "number" ? d.num("ttl") : 1800
+        out.push(Json {
+            id: accountId + ":domain:" + dName,
+            pluginId: "digitalocean",
+            resourceTypeId: "domain",
+            accountId,
+            displayName: dName,
+            fields: Json {
+                name: dName,
+                ttl,
+                zoneFile: d.text("zone_file")
+            },
+            resolvedOutputs: Json {
+                nameservers: "ns1.digitalocean.com, ns2.digitalocean.com, ns3.digitalocean.com"
+            },
+            secretStates: [],
+            externalId: dName,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func listAllDnsRecords(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    domRes := listDomains(cfg, http, accountId)
+    if !domRes.flag("ok") { return domRes }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for domain in domRes.rows("items") {
+        domainName := domain.get("fields").text("name")
+        seg := idSegment(domainName)
+        if !seg.flag("ok") { continue }
+        recRes := doGetAll(cfg, http, "/domains/" + seg.text("value") + "/records", "domain_records", Json {})
+        if !recRes.flag("ok") {
+            if failedWithStatus(recRes, [403, 404]) { continue }
+            return recRes
+        }
+        for r in recRes.rows("items") {
+            recType := r.text("type")
+            rawName := r.text("name") != "" ? r.text("name") : "@"
+            dispName := rawName == "@" ? domainName : rawName + "." + domainName
+            recId := r.text("id")
+            ttl := r.get("ttl").kind() == "number" ? r.num("ttl") : 1800
+            var fields = Json {
+                "type": recType,
+                name: dispName,
+                data: r.text("data"),
+                ttl,
+                domainName
+            }
+            if r.get("priority").present() { fields = fields.set("priority", jsonValue(r.num("priority"))) }
+            if r.get("port").present() { fields = fields.set("port", jsonValue(r.num("port"))) }
+            if r.get("weight").present() { fields = fields.set("weight", jsonValue(r.num("weight"))) }
+            if r.get("flags").present() { fields = fields.set("flags", jsonValue(r.num("flags"))) }
+            if r.text("tag") != "" { fields = fields.set("tag", jsonValue(r.text("tag"))) }
+            extId := domainName + "/" + recId
+            out.push(Json {
+                id: accountId + ":dns-record:" + extId,
+                pluginId: "digitalocean",
+                resourceTypeId: "dns-record",
+                accountId,
+                displayName: recType + " " + dispName,
+                fields,
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                parentResourceId: accountId + ":domain:" + domainName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+func listVolumes(cfg: Json, http: HttpHostServices, accountId: string, projectMap: Dict<string>) Json {
+    res := doGetAll(cfg, http, "/volumes", "volumes", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for v in res.rows("items") {
+        vid := v.text("id")
+        var dIds: string[] = []
+        for did in v.rows("droplet_ids") { dIds.push(did.asText()) }
+        parentId := parentForUrn(accountId, "do:volume:" + vid, projectMap)
+        createdAt := v.text("created_at") != "" ? v.text("created_at") : nowStr
+        var inst = Json {
+            id: accountId + ":volume:" + vid,
+            pluginId: "digitalocean",
+            resourceTypeId: "volume",
+            accountId,
+            displayName: v.text("name") != "" ? v.text("name") : vid,
+            fields: Json {
+                name: v.text("name"),
+                region: v.get("region").text("slug"),
+                sizeGb: v.num("size_gigabytes"),
+                filesystemType: v.text("filesystem_type"),
+                dropletIds: join(dIds, ",")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: vid,
+            createdAt,
+            updatedAt: createdAt
+        }
+        if parentId != "" { inst = inst.set("parentResourceId", jsonValue(parentId)) }
+        out.push(inst)
+    }
+    return Json { ok: true, items: out }
+}
+
+func listReservedIps(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGetAll(cfg, http, "/reserved_ips", "reserved_ips", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for r in res.rows("items") {
+        ip := r.text("ip")
+        droplet := r.get("droplet")
+        dropletId := droplet.kind() == "object" && droplet.get("id").present() ? droplet.text("id") : ""
+        dropletName := droplet.kind() == "object" ? droplet.text("name") : ""
+        projectId := r.text("project_id")
+        var outputs = Json {}
+        if ip != "" { outputs = outputs.set("ip", jsonValue(ip)) }
+        var inst = Json {
+            id: accountId + ":reserved-ip:" + ip,
+            pluginId: "digitalocean",
+            resourceTypeId: "reserved-ip",
+            accountId,
+            displayName: ip,
+            fields: Json {
+                ip,
+                region: r.get("region").text("slug"),
+                dropletId,
+                dropletName,
+                locked: r.flag("locked"),
+                projectId
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: ip,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+        if projectId != "" {
+            inst = inst.set("parentResourceId", jsonValue(accountId + ":project:" + projectId))
+        }
+        out.push(inst)
+    }
+    return Json { ok: true, items: out }
+}
+
+func listVpcs(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := doGetAll(cfg, http, "/vpcs", "vpcs", Json {})
+    if !res.flag("ok") { return res }
+    nowStr := isoFromMillis(now())
+    var out: Json[] = []
+    for v in res.rows("items") {
+        id := v.text("id")
+        createdAt := v.text("created_at") != "" ? v.text("created_at") : nowStr
+        var outputs = Json {}
+        if id != "" { outputs = outputs.set("vpcId", jsonValue(id)) }
+        out.push(Json {
+            id: accountId + ":vpc:" + id,
+            pluginId: "digitalocean",
+            resourceTypeId: "vpc",
+            accountId,
+            displayName: v.text("name") != "" ? v.text("name") : id,
+            fields: Json {
+                name: v.text("name"),
+                region: v.text("region"),
+                ipRange: v.text("ip_range"),
+                description: v.text("description"),
+                isDefault: v.flag("default"),
+                createdAt
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: id,
+            createdAt,
+            updatedAt: createdAt
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDoResources(
+    cfg: Json,
+    credentials: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    getProjectUrnMap: () => Dict<string>,
+    spacesBucketRegions: Dict<string>
+) Json {
+    if typeId == "project" { return listProjects(cfg, http, accountId) }
+    if typeId == "droplet" {
+        res := doGetAll(cfg, http, "/droplets", "droplets", Json {})
+        if !res.flag("ok") { return res }
+        pmap := getProjectUrnMap()
+        var out: Json[] = []
+        for d in res.rows("items") { out.push(mapDroplet(d, accountId, pmap)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "doks-cluster" { return listDOKSClusters(cfg, http, accountId, getProjectUrnMap()) }
+    if typeId == "managed-database" { return listManagedDatabases(cfg, http, accountId, getProjectUrnMap()) }
+    if typeId == "spaces-bucket" { return listSpacesBuckets(credentials, http, accountId, getProjectUrnMap(), spacesBucketRegions) }
+    if typeId == "container-registry" { return listContainerRegistry(cfg, http, accountId) }
+    if typeId == "domain" { return listDomains(cfg, http, accountId) }
+    if typeId == "dns-record" { return listAllDnsRecords(cfg, http, accountId) }
+    if typeId == "volume" { return listVolumes(cfg, http, accountId, getProjectUrnMap()) }
+    if typeId == "vpc" { return listVpcs(cfg, http, accountId) }
+    if typeId == "reserved-ip" { return listReservedIps(cfg, http, accountId) }
+    if typeId == "snapshot" { return listSnapshots(cfg, http, accountId) }
+    if typeId == "image" { return listImages(cfg, http, accountId) }
+    if typeId == "nfs-share" { return listNfsShares(cfg, http, accountId) }
+    if typeId == "db-user" { return listDatabaseUsers(cfg, http, accountId) }
+    if typeId == "gen-ai-agent" { return listGenAiAgents(cfg, http, accountId) }
+    if typeId == "gen-ai-knowledge-base" { return listGenAiKnowledgeBases(cfg, http, accountId) }
+    if typeId == "gen-ai-model-router" { return listGenAiModelRouters(cfg, http, accountId) }
+    if typeId == "dedicated-inference" { return listDedicatedInferences(cfg, http, accountId) }
+    if typeId == "inference-batch" { return listInferenceBatches(cfg, http, accountId) }
+    if typeId == "model-api-key" { return listModelApiKeys(cfg, http, accountId) }
+    if typeId == "agent-api-key" { return listAgentApiKeys(cfg, http, accountId) }
+
+    svcRes := listDoServiceResources(cfg, http, typeId, accountId)
+    if !svcRes.flag("ok") { return svcRes }
+    if svcRes.flag("handled") { return Json { ok: true, items: svcRes.rows("items") } }
+    return Json { ok: false, error: "DigitalOcean plugin: unknown resource type \"" + typeId + "\"" }
+}

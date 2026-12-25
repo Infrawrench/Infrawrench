@@ -1,0 +1,343 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes } from "std/bytes"
+import { ceil, max, min } from "std/math"
+import { endsWith, startsWith, substring } from "std/str"
+import { sleep } from "std/time"
+import { resolveUrl } from "std/url"
+import { Dict } from "std/collections"
+import { ciComputeKey, ciJobTag } from "@infrawrench/ship-plugin-base"
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { herokuListAll, herokuRequest } from "./api"
+import { slugArchive } from "./ci_slug"
+import { enc, sendBinaryRequest } from "./kit"
+
+export func ciDefaultSize() string { return "standard-1X" }
+export func ciDefaultStack() string { return "heroku-24" }
+export func ciDefaultRegion() string { return "us" }
+export func ciTagsVar() string { return "INFRAWRENCH_CI_TAGS" }
+func appPrefix() string { return "iwci-" }
+func scriptName() string { return "iwci-job.sh" }
+func maxTtl() number { return 86400 }
+
+func kindError(kind: string) string {
+    if kind != "container" {
+        return "Heroku runs CI jobs of kind `container` (a one-off dyno), not `" + kind + "`."
+    }
+    return ""
+}
+
+// The job's app name: 30 characters, the most Heroku allows.
+export func appName(spec: Json) string {
+    return appPrefix() + substring(ciComputeKey(spec), 0, 25)
+}
+
+export func dynoCommand() string {
+    return "sh /app/" + scriptName()
+}
+
+export func dynoBody(spec: Json) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultSize()
+    maxSecs := spec.num("maxSeconds")
+    ttl := min(maxTtl(), max(60, ceil(maxSecs)))
+    return Json {
+        command: dynoCommand(),
+        "type": "run",
+        attach: false,
+        size: machine,
+        time_to_live: ttl
+    }
+}
+
+func handleOf(app: string, dyno: Json, region: string) Json {
+    dynoName := dyno.text("name") != "" ? dyno.text("name") : "run"
+    var data = Json { app }
+    if dyno.text("id") != "" {
+        data = data.set("dyno", jsonValue(dyno.text("id")))
+    }
+    return Json {
+        id: app,
+        region,
+        label: "heroku dyno " + dynoName + " on " + app,
+        data
+    }
+}
+
+func parseTagsJson(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for key in parsed.keys() {
+        val := parsed.get(key)
+        if val.kind() == "string" {
+            out = out.set(key, val)
+        }
+    }
+    return out
+}
+
+func findApp(token: string, caCert: string, services: HostServices, poolState: Dict<number>, name: string) Json {
+    res := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, found: false, app: null }
+        }
+        return res
+    }
+    return Json { ok: true, found: true, app: res.get("data") }
+}
+
+func appTags(token: string, caCert: string, services: HostServices, poolState: Dict<number>, name: string) Json {
+    res := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/config-vars", Json {})
+    if !res.flag("ok") { return res }
+    vars := res.get("data")
+    raw := vars.kind() == "object" ? vars.text(ciTagsVar()) : ""
+    return Json { ok: true, tags: parseTagsJson(raw) }
+}
+
+func uploadSlug(services: HostServices, url: string, payload: Bytes) Json {
+    parsed := resolveUrl(url, "")
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Heroku handed back an unexpected slug upload URL (" + url + ")." }
+    }
+    scheme := parsed.text("scheme")
+    hostname := parsed.text("hostname")
+    if scheme != "https" || !endsWith(hostname, ".amazonaws.com") {
+        return Json { ok: false, error: "Heroku handed back an unexpected slug upload URL (" + hostname + ")." }
+    }
+    res := sendBinaryRequest(services, url, "PUT", payload)
+    if !res.flag("ok") { return res }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json { ok: false, error: "Uploading the job's slug failed with HTTP " + status + "." }
+    }
+    return Json { ok: true }
+}
+
+func waitForRelease(token: string, caCert: string, services: HostServices, poolState: Dict<number>, app: string, releaseId: string) Json {
+    var i = 0
+    for i < 30 {
+        res := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(app) + "/releases/" + enc(releaseId), Json {})
+        if !res.flag("ok") { return res }
+        status := res.get("data").text("status")
+        if status == "succeeded" { return Json { ok: true } }
+        if status == "failed" || status == "expired" {
+            return Json { ok: false, error: "Heroku could not release the job's slug (" + status + ")." }
+        }
+        sleep(1000)
+        i = i + 1
+    }
+    return Json { ok: false, error: "Heroku did not finish releasing the job's slug within 30 seconds." }
+}
+
+export func herokuCiPreflight(token: string, caCert: string, team: string, services: HostServices, poolState: Dict<number>, kind: string, region: string) Json {
+    kErr := kindError(kind)
+    if kErr != "" { return Json { ok: false, error: kErr } }
+
+    var problems: string[] = []
+    accRes := herokuRequest(token, caCert, services, poolState, "/account", Json {})
+    if accRes.flag("ok") {
+        acc := accRes.get("data")
+        if acc.get("verified").kind() == "boolean" && !acc.flag("verified") {
+            problems.push("This Heroku account is not verified, and Heroku only lets verified accounts create apps and run dynos. Add a payment method to the account.")
+        }
+    } else if accRes.num("status") == 403 {
+        problems.push("The API key cannot read its own account. Use a key with the global scope (the account's API key, or `heroku authorizations:create` with no scope).")
+    } else {
+        problems.push("Infrawrench could not read the Heroku account: " + accRes.text("error"))
+    }
+
+    appsPath := team != "" ? "/teams/" + enc(team) + "/apps" : "/apps"
+    listRes := herokuRequest(token, caCert, services, poolState, appsPath, Json {
+        headers: Json { Range: "id ..; max=1;" }
+    })
+    if !listRes.flag("ok") {
+        problems.push("Infrawrench could not list this account's apps: " + listRes.text("error"))
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: problems.length == 0,
+            missing: [],
+            problems,
+            region: region != "" ? region : ciDefaultRegion()
+        }
+    }
+}
+
+export func herokuCiStart(token: string, caCert: string, team: string, services: HostServices, poolState: Dict<number>, spec: Json) Json {
+    kErr := kindError(spec.text("kind"))
+    if kErr != "" { return Json { ok: false, error: kErr } }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Heroku dynos have no GPUs." }
+    }
+
+    name := appName(spec)
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    stack := spec.text("image") != "" ? spec.text("image") : ciDefaultStack()
+    body := dynoBody(spec)
+    tags := spec.get("tags")
+    jobTagKey := ciJobTag()
+
+    foundRes := findApp(token, caCert, services, poolState, name)
+    if !foundRes.flag("ok") { return foundRes }
+
+    var appObj = Json {}
+    if foundRes.flag("found") {
+        appObj = foundRes.get("app")
+        tagsRes := appTags(token, caCert, services, poolState, name)
+        if !tagsRes.flag("ok") { return tagsRes }
+        existingTags := tagsRes.get("tags")
+        if existingTags.kind() != "object" || existingTags.text(jobTagKey) != tags.text(jobTagKey) {
+            return Json { ok: false, error: "A Heroku app named " + name + " already exists and is not this CI job's." }
+        }
+        dynosRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/dynos", Json {})
+        if !dynosRes.flag("ok") { return dynosRes }
+        for d in dynosRes.get("data").list() {
+            if d.text("type") == "run" {
+                appRegion := appObj.get("region").text("name")
+                return Json { ok: true, handle: handleOf(name, d, appRegion != "" ? appRegion : region) }
+            }
+        }
+    } else {
+        createPath := team != "" ? "/teams/apps" : "/apps"
+        var createBody = Json { name, region, stack }
+        if team != "" { createBody = createBody.set("team", jsonValue(team)) }
+        createRes := herokuRequest(token, caCert, services, poolState, createPath, Json {
+            method: "POST",
+            body: createBody
+        })
+        if !createRes.flag("ok") { return createRes }
+        appObj = createRes.get("data")
+
+        var cvBody = Json {}
+        cvBody = cvBody.set(ciTagsVar(), jsonValue(tags.encode()))
+        cvRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/config-vars", Json {
+            method: "PATCH",
+            body: cvBody
+        })
+        if !cvRes.flag("ok") { return cvRes }
+    }
+
+    slugRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/slugs", Json {
+        method: "POST",
+        body: Json {
+            process_types: Json { ci: dynoCommand() },
+            stack
+        }
+    })
+    if !slugRes.flag("ok") { return slugRes }
+    slug := slugRes.get("data")
+    slugId := slug.text("id")
+    blobUrl := slug.get("blob").text("url")
+    if slugId == "" || blobUrl == "" {
+        return Json { ok: false, error: "Heroku did not return a slug to upload." }
+    }
+
+    archiveBytes := slugArchive(scriptName(), spec.text("bootstrap"))
+    if !archiveBytes.present() {
+        return Json { ok: false, error: "Heroku plugin: failed to build slug archive." }
+    }
+    upRes := uploadSlug(services, blobUrl, archiveBytes)
+    if !upRes.flag("ok") { return upRes }
+
+    relRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/releases", Json {
+        method: "POST",
+        body: Json {
+            slug: slugId,
+            description: "Infrawrench CI job"
+        }
+    })
+    if !relRes.flag("ok") { return relRes }
+    release := relRes.get("data")
+    if release.text("id") != "" && release.text("status") != "succeeded" {
+        waitRes := waitForRelease(token, caCert, services, poolState, name, release.text("id"))
+        if !waitRes.flag("ok") { return waitRes }
+    }
+
+    dynoRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/dynos", Json {
+        method: "POST",
+        body
+    })
+    if !dynoRes.flag("ok") { return dynoRes }
+
+    appRegion := appObj.get("region").text("name")
+    return Json {
+        ok: true,
+        handle: handleOf(name, dynoRes.get("data"), appRegion != "" ? appRegion : region)
+    }
+}
+
+export func herokuCiStatus(token: string, caCert: string, services: HostServices, poolState: Dict<number>, handle: Json) Json {
+    data := handle.get("data")
+    app := data.text("app") != "" ? data.text("app") : handle.text("id")
+    dynoId := data.text("dyno")
+    if dynoId != "" {
+        res := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(app) + "/dynos/" + enc(dynoId), Json {})
+        if res.flag("ok") {
+            state := res.get("data").text("state")
+            if state == "starting" { return Json { ok: true, status: Json { state: "starting" } } }
+            if state == "up" { return Json { ok: true, status: Json { state: "running" } } }
+            label := state != "" ? state : "down"
+            return Json { ok: true, status: Json { state: "stopped", detail: "The dyno is " + label + "." } }
+        }
+        if res.num("status") != 404 { return res }
+    }
+    foundRes := findApp(token, caCert, services, poolState, app)
+    if !foundRes.flag("ok") { return foundRes }
+    if foundRes.flag("found") {
+        return Json { ok: true, status: Json { state: "stopped", detail: "The dyno has exited." } }
+    }
+    return Json { ok: true, status: Json { state: "gone" } }
+}
+
+export func herokuCiTeardown(token: string, caCert: string, services: HostServices, poolState: Dict<number>, handle: Json) Json {
+    data := handle.get("data")
+    app := data.text("app") != "" ? data.text("app") : handle.text("id")
+    res := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(app), Json { method: "DELETE" })
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+export func herokuCiListTagged(token: string, caCert: string, team: string, services: HostServices, poolState: Dict<number>, tagKey: string) Json {
+    appsPath := team != "" ? "/teams/" + enc(team) + "/apps" : "/apps"
+    appsRes := herokuListAll(token, caCert, services, poolState, appsPath, jsonValue(null))
+    if !appsRes.flag("ok") { return appsRes }
+    var out: Json[] = []
+    for app in appsRes.rows("items") {
+        name := app.text("name")
+        if !startsWith(name, appPrefix()) { continue }
+        tagsRes := appTags(token, caCert, services, poolState, name)
+        if !tagsRes.flag("ok") {
+            if tagsRes.num("status") == 404 { continue }
+            return tagsRes
+        }
+        tags := tagsRes.get("tags")
+        if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+        dynosRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(name) + "/dynos", Json {})
+        if !dynosRes.flag("ok") {
+            if dynosRes.num("status") == 404 { continue }
+            return dynosRes
+        }
+        dynos := dynosRes.get("data").list()
+        var runDyno = Json {}
+        for d in dynos {
+            if d.text("type") == "run" {
+                runDyno = d
+                break
+            }
+        }
+        appRegion := app.get("region").text("name")
+        var entry = Json {
+            handle: handleOf(name, runDyno, appRegion != "" ? appRegion : ciDefaultRegion()),
+            tags,
+            live: dynos.length > 0
+        }
+        if app.text("created_at") != "" {
+            entry = entry.set("createdAt", jsonValue(app.text("created_at")))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}

@@ -1,0 +1,18 @@
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapComponent(name: string) Json {
+    if testPattern("^[a-z]{2}-[a-z]+\\d+$", "", name) {
+        return Json {
+            regions: [name, name + "-a", name + "-b", name + "-c"]
+        }
+    }
+    if name == "API" || name == "UI" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseCrusoeStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.crusoecloud.com", mapComponent)
+}

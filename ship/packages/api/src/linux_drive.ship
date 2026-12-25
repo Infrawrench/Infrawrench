@@ -1,0 +1,354 @@
+import { Bytes } from "std/bytes"
+import { dict, includes } from "std/collections"
+import { JsValue, construct, jsGlobal, sync } from "std/js"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { len, replace, split, startsWith, toLower, trim, contains, substring } from "std/str"
+import { Oneshot, awaitOneshotTimeout, oneshot } from "std/sync"
+import { now, sleep } from "std/time"
+import { AppClient, ClientEvents, askTree, clientEnded, clientHeard, hangUp, sendInput, startClient, tell, windowOf } from "@infrawrench/ship-appstream/client"
+import { Sound } from "@infrawrench/ship-appstream/audio"
+import { InputEvent, axisEvent, buttonEvent, buttonNamed, evdevFromCode, fixedPoint, keyEvent, motionEvent } from "@infrawrench/ship-appstream/input"
+import { KeyPress, keyState, pressKey, releaseKey } from "@infrawrench/ship-appstream/keys"
+import { Picture, Surface, applyPicture } from "@infrawrench/ship-appstream/pixels"
+import { Channel, HostLink } from "./linux_host"
+import { endChannel, startServing, writeTo } from "./linux_serve"
+import { pngOf } from "./png"
+
+// Applications on a host used without a screen: started, looked at and
+// operated by an agent.
+
+const WIDTH = 1280
+const HEIGHT = 800
+const HELLO_MS = 30000
+const LIST_MS = 30000
+const LAUNCH_MS = 45000
+const TREE_MS = 15000
+// A window counts as drawn once it has been still this long.
+const QUIET_MS = 250
+const SHOT_MS = 10000
+
+struct Canvas {
+    // A Uint8Array.
+    pixels: JsValue
+    width: number
+    height: number
+    drawnAt: number
+    problem: string
+}
+
+struct AppsWaiter {
+    found: Json[]
+    answer: Oneshot
+}
+
+struct WindowWaiter {
+    known: number[]
+    answer: Oneshot
+}
+
+export struct Drive {
+    client: AppClient | null
+    canvases: Dict<Canvas>
+    attached: number[]
+    listing: AppsWaiter[]
+    launching: WindowWaiter[]
+    greeted: Oneshot
+    startedAt: number
+    over: bool
+    // The last thing the host complained about.
+    complaint: string
+}
+
+export struct Driven {
+    value: Json
+    problem: string
+}
+
+func drove(value: Json) Driven { return Driven { value, problem: "" } }
+
+func failed(problem: string) Driven { return Driven { value: jsonValue(null), problem } }
+
+func ids(client: AppClient) number[] {
+    var out: number[] = []
+    for row in client.windows { out.push(row.num("windowId")) }
+    return out
+}
+
+func paint(drive: Drive, windowId: number, picture: Picture) void {
+    old := drive.canvases.getOr("" + windowId, Canvas { pixels: sync(jsGlobal("Object")()), width: -1, height: -1, drawnAt: 0, problem: "" })
+    canvas := old.width == picture.width && old.height == picture.height ? old : Canvas { pixels: construct(jsGlobal("Uint8Array")(picture.width * picture.height * 4)), width: picture.width, height: picture.height, drawnAt: 0, problem: "" }
+    drive.canvases.put("" + windowId, canvas)
+    problem := applyPicture(picture, Surface {
+        width: canvas.width,
+        height: canvas.height,
+        read: (start: number, end: number) => sync(canvas.pixels.slice(start, end)).bytes(),
+        write: (at: number, data: Bytes) => { _set := sync(canvas.pixels.set(data, at)) }
+    })
+    if problem != "" { canvas.problem = problem } else { canvas.drawnAt = now() }
+}
+
+func windowSeen(drive: Drive, row: Json) void {
+    if row.get("parentWindowId").exists() { return }
+    var rest: WindowWaiter[] = []
+    for waiter in drive.launching { if includes(waiter.known, row.num("windowId")) { rest.push(waiter) } else { waiter.answer.resolve(row) } }
+    drive.launching = rest
+}
+
+func launchFailed(drive: Drive, why: string) void {
+    waiting := drive.launching
+    drive.launching = []
+    for waiter in waiting { waiter.answer.resolve(Json { "error": why != "" ? why : "launch failed" }) }
+}
+
+func appsSeen(drive: Drive, found: Json[], complete: bool) void {
+    waiting := drive.listing
+    if complete { drive.listing = [] }
+    for waiter in waiting {
+        for app in found { waiter.found.push(app) }
+        if complete { waiter.answer.resolve(jsonValue(waiter.found)) }
+    }
+}
+
+struct Begun {
+    drive: Drive
+    problem: string
+}
+
+// `ended` is called when a session that worked is over.
+export func startDrive(link: HostLink, sessionId: string, idleSeconds: number, line: (text: string) => void, ended: () => void) Begun {
+    var attached: number[] = []
+    var listing: AppsWaiter[] = []
+    var launching: WindowWaiter[] = []
+    drive := Drive { client: null, canvases: dict<Canvas>(), attached, listing, launching, greeted: oneshot(), startedAt: now(), over: false, complaint: "" }
+    note := (text: string) => {
+        plain := trim(startsWith(text, "iwappd:") ? substring(text, 7, len(text)) : text)
+        if plain != "" { drive.complaint = plain }
+        line(text)
+    }
+    channel := startServing(link, sessionId, idleSeconds, note, (_source: Channel, data: Bytes) => {
+        match drive.client {
+            client: AppClient => clientHeard(client, data),
+            _ => {},
+        }
+    }, () => {
+        drive.over = true
+        match drive.client {
+            client: AppClient => clientEnded(client),
+            _ => {},
+        }
+        drive.greeted.resolve(jsonValue("the app server closed before greeting"))
+        ended()
+    })
+    if channel.problem != "" { return Begun { drive, problem: channel.problem } }
+    drive.client = startClient(ClientEvents {
+        send: (data: Bytes) => { writeTo(channel, data) },
+        hangUp: () => { endChannel(channel) },
+        ready: () => { drive.greeted.resolve(jsonValue("")) },
+        apps: (found: Json[], complete: bool) => { appsSeen(drive, found, complete) },
+        window: (row: Json) => { windowSeen(drive, row) },
+        gone: (windowId: number, _reason: string) => {
+            drive.canvases.remove("" + windowId)
+            var rest: number[] = []
+            for id in drive.attached { if id != windowId { rest.push(id) } }
+            drive.attached = rest
+        },
+        picture: (windowId: number, picture: Picture) => { paint(drive, windowId, picture) },
+        cursor: (_windowId: number, _shape: string) => {},
+        clipboard: (_mimeType: string, _data: Bytes) => {},
+        sound: (_sound: Sound) => {},
+        launched: (fine: bool, message: string) => { if !fine { launchFailed(drive, message) } },
+        problem: (message: string) => {
+            line(message)
+            drive.greeted.resolve(jsonValue(message))
+        }
+    }, Json { vp9: false, webp: false, zstd: true, jpeg: false, delta: true, audio: false, maxFrameBytes: 33554432 }, 1)
+    if drive.over { drive.greeted.resolve(jsonValue("the app server closed before greeting")) }
+    answer := awaitOneshotTimeout(drive.greeted, HELLO_MS)
+    problem := answer.kind() == "string" ? answer.asText() : "the app server did not answer the handshake"
+    if problem == "" { return Begun { drive, problem: "" } }
+    // The reason comes by another way, and may be a moment behind.
+    sleep(250)
+    endChannel(channel)
+    detail := drive.complaint
+    return Begun { drive, problem: detail == "" || contains(problem, detail) ? problem : problem + " (the host said: " + detail + ")" }
+}
+
+export func endDrive(drive: Drive) void {
+    match drive.client {
+        client: AppClient => hangUp(client),
+        _ => {},
+    }
+}
+
+func attach(drive: Drive, client: AppClient, windowId: number) void {
+    if !includes(drive.attached, windowId) { drive.attached.push(windowId) }
+    tell(client, Json { "type": "attach", windowId, width: WIDTH, height: HEIGHT, scale: 1 })
+}
+
+func listApps(drive: Drive, client: AppClient) Driven {
+    var found: Json[] = []
+    waiter := AppsWaiter { found, answer: oneshot() }
+    drive.listing.push(waiter)
+    tell(client, Json { "type": "listApps", refresh: false })
+    answer := awaitOneshotTimeout(waiter.answer, LIST_MS)
+    if answer.kind() == "array" { return drove(answer) }
+    var rest: AppsWaiter[] = []
+    for other in drive.listing { if other.answer != waiter.answer { rest.push(other) } }
+    drive.listing = rest
+    return failed("timed out listing applications")
+}
+
+func launch(drive: Drive, client: AppClient, wanted: Json) Driven {
+    waiter := WindowWaiter { known: ids(client), answer: oneshot() }
+    drive.launching.push(waiter)
+    var asked = Json { "type": "launch" }
+    for key in ["appId", "exec"] { if wanted.get(key).kind() == "string" { asked = asked.set(key, wanted.get(key)) } }
+    tell(client, asked)
+    answer := awaitOneshotTimeout(waiter.answer, LAUNCH_MS)
+    if answer.text("error") != "" { return failed(answer.text("error")) }
+    if answer.present() {
+        attach(drive, client, answer.num("windowId"))
+        return drove(answer)
+    }
+    var rest: WindowWaiter[] = []
+    for other in drive.launching { if other.answer != waiter.answer { rest.push(other) } }
+    drive.launching = rest
+    return failed("the application did not open a window in time. It may need something the host is missing (check the host's preflight)")
+}
+
+func screenshot(drive: Drive, client: AppClient, windowId: number) Driven {
+    if !windowOf(client, windowId).present() { return failed("no window " + windowId) }
+    if !includes(drive.attached, windowId) { attach(drive, client, windowId) }
+    until := now() + SHOT_MS
+    for true {
+        canvas := drive.canvases.getOr("" + windowId, Canvas { pixels: sync(jsGlobal("Object")()), width: 0, height: 0, drawnAt: 0, problem: "" })
+        if canvas.problem != "" { return failed("could not reconstruct the window's pixels: " + canvas.problem) }
+        late := now() >= until
+        if canvas.drawnAt > 0 && (late || now() - canvas.drawnAt >= QUIET_MS) {
+            return drove(Json { png: pngOf(canvas.pixels, canvas.width, canvas.height).base64(), width: canvas.width, height: canvas.height })
+        }
+        if late { break }
+        sleep(25)
+    }
+    return failed("the window never painted a frame")
+}
+
+func click(windowId: number, wanted: Json, t: number, client: AppClient) void {
+    button := buttonNamed(wanted.text("button"))
+    var events = [motionEvent(t, fixedPoint(wanted.num("x")), fixedPoint(wanted.num("y")))]
+    clicks := wanted.num("clicks") > 0 ? wanted.num("clicks") : 1
+    var i = 0
+    for i < clicks {
+        events.push(buttonEvent(t + i * 40, button, true))
+        events.push(buttonEvent(t + i * 40 + 20, button, false))
+        i = i + 1
+    }
+    sendInput(client, windowId, events)
+}
+
+const NAMED = Json {
+    enter: "Enter", "return": "Enter", tab: "Tab", space: "Space", escape: "Escape", esc: "Escape", backspace: "Backspace", "delete": "Delete",
+    home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown", up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight",
+    f1: "F1", f2: "F2", f3: "F3", f4: "F4", f5: "F5", f6: "F6", f7: "F7", f8: "F8", f9: "F9", f10: "F10", f11: "F11", f12: "F12"
+}
+
+const MODIFIERS = Json { ctrl: "ControlLeft", control: "ControlLeft", shift: "ShiftLeft", alt: "AltLeft", meta: "MetaLeft", super: "MetaLeft", cmd: "MetaLeft" }
+
+func tapped(out: InputEvent[], key: KeyPress, t: number) void {
+    state := keyState()
+    for event in pressKey(state, key, t) { out.push(event) }
+    for event in releaseKey(state, key.code, t + 8) { out.push(event) }
+}
+
+export func typed(text: string, start: number) InputEvent[] {
+    var out: InputEvent[] = []
+    var t = start
+    for character in split(text, "") {
+        name := character == "\n" || character == "\r" ? "Enter" : (character == "\t" ? "Tab" : "")
+        tapped(out, KeyPress { code: name, key: name != "" ? name : character, shift: false, capsLock: false }, t)
+        t = t + 16
+    }
+    return out
+}
+
+struct Chord {
+    events: InputEvent[]
+    problem: string
+}
+
+// "ctrl+s": the last part is the key, the others are held meanwhile.
+export func chord(combination: string, start: number) Chord {
+    var events: InputEvent[] = []
+    var tokens: string[] = []
+    for token in split(combination, "+") { if trim(token) != "" { tokens.push(trim(token)) } }
+    if tokens.length == 0 { return Chord { events, problem: "empty key combination" } }
+    var held: number[] = []
+    for i, token := range tokens {
+        if i == tokens.length - 1 { break }
+        code := evdevFromCode(MODIFIERS.text(toLower(token)))
+        if code == 0 { return Chord { events, problem: "unknown modifier \"" + token + "\"" } }
+        held.push(code)
+    }
+    var t = start
+    for code in held {
+        events.push(keyEvent(t, code, true))
+        t = t + 4
+    }
+    token := tokens[tokens.length - 1]
+    name := NAMED.text(toLower(token))
+    single := split(token, "").length == 1
+    // With a modifier the letter is the key itself: ctrl+L is ctrl+l.
+    key := name != "" ? name : (single && held.length > 0 ? toLower(token) : token)
+    tapped(events, KeyPress { code: name != "" ? name : (single ? "" : token), key, shift: false, capsLock: false }, t)
+    t = t + 16
+    var i = held.length - 1
+    for i >= 0 {
+        events.push(keyEvent(t, held[i], false))
+        t = t + 4
+        i = i - 1
+    }
+    return Chord { events, problem: "" }
+}
+
+func needed(op: string) string[] {
+    if op == "click" { return ["windowId", "x", "y"] }
+    if op == "scroll" { return ["windowId", "x", "y", "notches"] }
+    return includes(["screenshot", "a11yTree", "typeText", "pressKeys", "closeWindow"], op) ? ["windowId"] : []
+}
+
+export func driveOps() string[] { return ["listApps", "launch", "windows", "screenshot", "a11yTree", "click", "typeText", "pressKeys", "scroll", "closeWindow", "end"] }
+
+// One operation on a session that is running.
+export func operate(drive: Drive, op: string, wanted: Json) Driven {
+    for key in needed(op) { if wanted.get(key).kind() != "number" { return failed(key + " must be a number") } }
+    word := op == "typeText" ? "text" : (op == "pressKeys" ? "combo" : "")
+    if word != "" && wanted.get(word).kind() != "string" { return failed(word + " must be a string") }
+    return match drive.client {
+        client: AppClient => act(drive, client, op, wanted),
+        _ => failed("session closed"),
+    }
+}
+
+func act(drive: Drive, client: AppClient, op: string, wanted: Json) Driven {
+    if drive.over || client.closed { return failed("session closed") }
+    windowId := wanted.num("windowId")
+    t := floor(now() - drive.startedAt)
+    if op == "listApps" { return listApps(drive, client) }
+    if op == "launch" { return launch(drive, client, wanted) }
+    if op == "windows" { return drove(jsonValue(client.windows)) }
+    if op == "screenshot" { return screenshot(drive, client, windowId) }
+    if op == "a11yTree" {
+        tree := askTree(client, windowId, TREE_MS)
+        return tree.text("error") != "" ? failed(tree.text("error")) : drove(tree)
+    }
+    if op == "click" { click(windowId, wanted, t, client) } else if op == "typeText" { sendInput(client, windowId, typed(wanted.text("text"), t)) } else if op == "pressKeys" {
+        pressed := chord(wanted.text("combo"), t)
+        if pressed.problem != "" { return failed(pressed.problem) }
+        sendInput(client, windowId, pressed.events)
+    } else if op == "scroll" {
+        amount := fixedPoint(floor(wanted.num("notches") * 10 + 0.5))
+        sendInput(client, windowId, [motionEvent(t, fixedPoint(wanted.num("x")), fixedPoint(wanted.num("y"))), axisEvent(t, wanted.flag("horizontal") ? amount : 0, wanted.flag("horizontal") ? 0 : amount)])
+    } else if op == "closeWindow" { tell(client, Json { "type": "closeWindow", windowId }) }
+    return drove(jsonValue(null))
+}

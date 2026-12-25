@@ -1,0 +1,163 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, toLower, contains } from "std/str"
+import { fieldBool, fieldString, tfStr, tfBool, tfRef, tfList } from "@infrawrench/ship-plugin-base"
+
+func projectIdFromParent(parentResourceId: string) string {
+    if parentResourceId == "" { return "" }
+    prefix := ":vercel-project:"
+    idx := indexOf(parentResourceId, prefix)
+    if idx < 0 { return "" }
+    return substring(parentResourceId, idx + len(prefix), len(parentResourceId))
+}
+
+func parseEnvTargets(raw: string) string[] {
+    normalized := toLower(raw)
+    var targets: string[] = []
+    if contains(normalized, "production") { targets.push("production") }
+    if contains(normalized, "preview") { targets.push("preview") }
+    if contains(normalized, "development") { targets.push("development") }
+    return targets
+}
+
+export func mapVercelTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "vercel-project" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        framework := fieldString(fields, "framework")
+        if framework != "" { attributes = attributes.set("framework", tfStr(framework)) }
+        rootDir := fieldString(fields, "rootDirectory")
+        if rootDir != "" { attributes = attributes.set("root_directory", tfStr(rootDir)) }
+        buildCmd := fieldString(fields, "buildCommand")
+        if buildCmd != "" { attributes = attributes.set("build_command", tfStr(buildCmd)) }
+        outDir := fieldString(fields, "outputDirectory")
+        if outDir != "" { attributes = attributes.set("output_directory", tfStr(outDir)) }
+        region := fieldString(fields, "serverlessFunctionRegion")
+        if region != "" { attributes = attributes.set("serverless_function_region", tfStr(region)) }
+        if fieldBool(fields, "live") {
+            attributes = attributes.set("auto_assign_custom_domains", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "vercel_project",
+                name,
+                attributes,
+                importId: resource.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "vercel-domain" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        projectId := projectIdFromParent(resource.text("parentResourceId"))
+        if projectId == "" {
+            return Json {
+                resource: Json {
+                    "type": "vercel_project_domain",
+                    name,
+                    attributes: Json {
+                        domain: tfStr(name),
+                        project_id: tfRef("var.vercel_project_id")
+                    },
+                    importId: name,
+                    comments: [
+                        "This domain is listed at the account level; attach it to a project",
+                        "with vercel_project_domain.project_id. Set var.vercel_project_id or replace",
+                        "the reference with vercel_project.<name>.id."
+                    ]
+                },
+                variables: [
+                    Json {
+                        name: "vercel_project_id",
+                        description: "Vercel project ID (prj_…) that owns this domain"
+                    }
+                ]
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": "vercel_project_domain",
+                name,
+                attributes: Json {
+                    domain: tfStr(name),
+                    project_id: tfStr(projectId)
+                },
+                importId: projectId + "/" + name
+            }
+        }
+    }
+
+    if typeId == "vercel-env-var" {
+        key := fieldString(fields, "key")
+        projectId := projectIdFromParent(resource.text("parentResourceId"))
+        if key == "" || projectId == "" { return jsonValue(null) }
+        var attributes = Json {
+            project_id: tfStr(projectId),
+            key: tfStr(key),
+            value: tfRef("var.vercel_env_value"),
+            sensitive: tfBool(fieldString(fields, "type") == "secret")
+        }
+        targetRaw := fieldString(fields, "target")
+        targets := targetRaw != "" ? parseEnvTargets(targetRaw) : ["production", "preview", "development"]
+        if targets.length > 0 {
+            var targetVals: Json[] = []
+            for t in targets { targetVals.push(tfStr(t)) }
+            attributes = attributes.set("target", tfList(targetVals))
+        }
+        gitBranch := fieldString(fields, "gitBranch")
+        if gitBranch != "" { attributes = attributes.set("git_branch", tfStr(gitBranch)) }
+        extId := resource.text("externalId")
+        importId := contains(extId, "/") ? projectId + "/" + extId : projectId + "/" + key
+        return Json {
+            resource: Json {
+                "type": "vercel_project_environment_variable",
+                name: key + " env",
+                attributes,
+                importId,
+                comments: [
+                    "Set var.vercel_env_value to the desired value before apply; exported",
+                    "configs never embed secret env values from Infrawrench."
+                ]
+            },
+            variables: [
+                Json {
+                    name: "vercel_env_value",
+                    description: "Value for Vercel env var " + key,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func vercelTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "vercel",
+            source: "vercel/vercel",
+            version: "~> 4.0"
+        },
+        providerConfig: Json {
+            api_token: tfRef("var.vercel_api_token"),
+            team: tfRef("var.vercel_team_id")
+        },
+        variables: [
+            Json {
+                name: "vercel_api_token",
+                description: "Vercel access token (Account → Tokens)",
+                sensitive: true
+            },
+            Json {
+                name: "vercel_team_id",
+                description: "Optional Vercel team slug or ID when resources are team-scoped"
+            }
+        ],
+        supportedResourceTypeIds: ["vercel-project", "vercel-domain", "vercel-env-var"]
+    }
+}

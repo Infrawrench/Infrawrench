@@ -1,0 +1,125 @@
+import { splitOrEmpty } from "std/str"
+import { jsonField, jsonSet, jsonSubArray, jsonQuote, jsonStrings } from "std/json"
+import { parseNumber } from "std/math"
+import { hasChoice, addItem, indexed, withItem } from "../services/form"
+import { inputClass, EstimateLabel } from "../migration/Common"
+import { MultiSelect } from "../MultiSelect"
+import { TagCondition } from "./TagCondition"
+
+func eligibleOptions(options: string, field: string, providers: string[]) string[] {
+    var result: string[] = []
+    for row in jsonSubArray(options,field) {
+        plugin := jsonField(row,"provider")
+        if providers.length == 0 || plugin == "" || hasChoice(providers,plugin) { result.push(row) }
+    }
+    return result
+}
+
+func selectedTypes(filters: string) string {
+    var values = "["
+    for row in jsonSubArray(filters,"resourceTypes") {
+        values = values + (values == "[" ? "" : ",") + jsonQuote(jsonField(row,"pluginId") + "/" + jsonField(row,"resourceTypeId"))
+    }
+    return values + "]"
+}
+
+func typeObjects(ids: string) string {
+    var values = "["
+    for id in jsonStrings(ids) {
+        parts := splitOrEmpty(id,"/")
+        if parts.length >= 2 {
+            typeId := parts[1]
+            var more = ""
+            var index = 0
+            for part in parts {
+                if index > 1 { more = more + "/" + part }
+                index = index + 1
+            }
+            values = values + (values == "[" ? "" : ",") + "{\"pluginId\":" + jsonQuote(parts[0]) + ",\"resourceTypeId\":" + jsonQuote(typeId + more) + "}"
+        }
+    }
+    return values + "]"
+}
+
+func FilterPicker(field: string, label: string, filters: string, options: string, active: string,
+    expand: (field: string) => void, change: (filters: string) => void) {
+    providers := jsonSubArray(filters,"pluginIds")
+    rows := eligibleOptions(options,field,providers)
+    value := field == "resourceTypes" ? selectedTypes(filters) : jsonField(filters,field)
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <span class="text-xs font-medium text-on-surface-secondary mb-1">{label}</span>
+            <MultiSelect id={"report-" + field} label={label} hint="Any" options={rows} value={value}
+                expanded={active == field} status={options == "" ? "Loading values…" : ""}
+                expand={(opened: bool) => { expand(opened ? field : "") }}
+                change={(next: string) => { change(jsonSet(filters,field,field == "resourceTypes" ? typeObjects(next) : next)) }} />
+        </div>
+    )
+}
+
+func optionalText(data: string, key: string, value: string) string {
+    return jsonSet(data,key,value == "" ? "null" : jsonQuote(value))
+}
+
+export func ReportFilters(instance: string, org: string, token: string, filters: string, options: string,
+    edit: (value: string) => void) {
+    var active = ""
+    var loaded = ""
+    if loaded != instance { loaded = instance; active = "" }
+    limits := jsonField(options,"limits")
+    tags := jsonSubArray(filters,"tags")
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class="text-xs text-on-surface-faint mb-4 whitespace-normal">A resource is in the report when it matches every filter you set. An empty filter matches everything.</span>
+            <div class="flex flex-col gap-3">
+                <div class="flex gap-3">
+                    <FilterPicker field="pluginIds" label="Providers" filters={filters} options={options} active={active} expand={(v: string) => { active = v }} change={edit} />
+                    <FilterPicker field="accountIds" label="Accounts" filters={filters} options={options} active={active} expand={(v: string) => { active = v }} change={edit} />
+                </div>
+                <div class="flex gap-3">
+                    <FilterPicker field="resourceTypes" label="Resource types" filters={filters} options={options} active={active} expand={(v: string) => { active = v }} change={edit} />
+                </div>
+                <div class="flex gap-3">
+                    <FilterPicker field="regions" label="Regions" filters={filters} options={options} active={active} expand={(v: string) => { active = v }} change={edit} />
+                    <FilterPicker field="statuses" label="Statuses" filters={filters} options={options} active={active} expand={(v: string) => { active = v }} change={edit} />
+                </div>
+                <div class="flex flex-col">
+                    <EstimateLabel id="report-contains" text="Name contains" />
+                    <input class={inputClass() + " w-full"} id="report-contains" ariaLabel="Name contains" maxLength={parseNumber(jsonField(limits,"maxNameContainsLength"))}
+                        value={jsonField(filters,"nameContains")} onFocus={() => { active = "" }}
+                        onInput={(v: string) => { edit(optionalText(filters,"nameContains",v)) }} />
+                </div>
+                <div class="flex gap-3">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <EstimateLabel id="report-createdFrom" text="Created on or after" />
+                        <input class={inputClass() + " w-full"} type="date" id="report-createdFrom" ariaLabel="Created on or after" value={jsonField(filters,"createdFrom")}
+                            onFocus={() => { active = "" }} onInput={(v: string) => { edit(optionalText(filters,"createdFrom",v)) }} />
+                    </div>
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <EstimateLabel id="report-createdTo" text="Created on or before" />
+                        <input class={inputClass() + " w-full"} type="date" id="report-createdTo" ariaLabel="Created on or before" value={jsonField(filters,"createdTo")}
+                            onFocus={() => { active = "" }} onInput={(v: string) => { edit(optionalText(filters,"createdTo",v)) }} />
+                    </div>
+                </div>
+            </div>
+            <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{"Created is the provider's creation time when the resource reports one, otherwise when it was first synced."}</span>
+            <div class="flex flex-col mt-4">
+                <span class="text-xs font-medium text-on-surface-secondary mb-1">Tags</span>
+                <div class="flex flex-col gap-2">
+                    {indexed(tags).map((row) => (
+                        <TagCondition id={"report-tag-" + row.index} instance={instance} org={org} token={token} tag={row.data} options={options}
+                            expanded={active == "tag-" + row.index} expand={(opened: bool) => { active = opened ? "tag-" + row.index : "" }}
+                            edit={(next: string) => { edit(withItem(filters,"tags",row.index,next)) }} />
+                    ))}
+                </div>
+                <div class="flex mt-2">
+                    <button class="text-sm text-info hover:underline disabled:opacity-50" disabled={tags.length >= parseNumber(jsonField(limits,"maxTagFilters"))}
+                        onClick={() => {
+                            active = ""
+                            edit(jsonSet(filters,"tags",addItem(jsonField(filters,"tags"),"{\"source\":\"tag\",\"key\":\"\",\"op\":\"in\",\"values\":[]}")))
+                        }}>Add tag condition</button>
+                </div>
+            </div>
+        </div>
+    )
+}

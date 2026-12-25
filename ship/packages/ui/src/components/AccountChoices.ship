@@ -1,0 +1,267 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { splitOrEmpty, trim, containsText } from "std/str"
+import { sleep } from "std/time"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { accountCredentialsRequest } from "./accounts/credentials"
+import { inspectAccount } from "@infrawrench/ship-ui-core/account-capabilities"
+import { PluginCredField } from "@infrawrench/ship-plugins/credentials"
+import { hasChoice } from "./AccountProducts"
+
+export struct AccountOption {
+    id: string
+    label: string
+}
+
+func parseOptions(data: string) AccountOption[] {
+    var out: AccountOption[] = []
+    for row in jsonSubArray(data,"options") {
+        id := jsonField(row,"id")
+        label := jsonField(row,"label")
+        description := jsonField(row,"description")
+        if id != "" {
+            out.push(AccountOption {
+                id: id,
+                label: (label == "" ? id : label) + (description != "" && description != label ? " (" + description + ")" : "")
+            })
+        }
+    }
+    return out
+}
+
+export func accountReferences(accounts: AccountRow[], target: string) AccountOption[] {
+    var out: AccountOption[] = []
+    for row in accounts {
+        if row.pluginId == target { out.push(AccountOption { id: row.id, label: row.displayName }) }
+    }
+    return out
+}
+
+func pickedValues(value: string, multiple: bool) string[] {
+    var out: string[] = []
+    if !multiple {
+        if value != "" { out.push(value) }
+        return out
+    }
+    for line in splitOrEmpty(value,"\n") {
+        for part in splitOrEmpty(line,",") {
+            id := trim(part)
+            if id != "" && !hasChoice(out,id) { out.push(id) }
+        }
+    }
+    return out
+}
+
+func toggleChoice(picked: string[], id: string, multiple: bool) string {
+    if !multiple { return id }
+    var result = ""
+    for item in picked {
+        if item != id { result = result + (result == "" ? "" : ", ") + item }
+    }
+    if !hasChoice(picked,id) { result = result + (result == "" ? "" : ", ") + id }
+    return result
+}
+
+func optionLabel(options: AccountOption[], id: string) string {
+    for item in options {
+        if item.id == id { return item.label }
+    }
+    return ""
+}
+
+func selectable(options: AccountOption[], picked: string[], multiple: bool, empty: string, query: string) AccountOption[] {
+    var list: AccountOption[] = []
+    if !multiple && empty != "" && containsText(empty,query) { list.push(AccountOption { id: "", label: empty }) }
+    for id in picked {
+        if optionLabel(options,id) == "" && containsText(id,query) { list.push(AccountOption { id: id, label: id }) }
+    }
+    for item in options {
+        if containsText(item.label,query) || containsText(item.id,query) { list.push(item) }
+    }
+    return list
+}
+
+func selectedLabels(options: AccountOption[], picked: string[]) AccountOption[] {
+    var out: AccountOption[] = []
+    for id in picked {
+        label := optionLabel(options,id)
+        if out.length < 4 { out.push(AccountOption { id: id, label: label == "" ? id : label }) }
+    }
+    return out
+}
+
+export func AccountPicker(
+    scope: string, fieldKey: string, label: string, options: AccountOption[], value: string,
+    multiple: bool, empty: string, disabled: bool, change: (key: string, value: string) => void,
+) {
+    var opened = false
+    var search = ""
+    var active = 0
+    var current = ""
+    if current != scope + fieldKey || (opened && disabled) {
+        current = scope + fieldKey
+        opened = false
+        active = 0
+        search = ""
+    }
+    control := "add-account-field-" + fieldKey
+    picked := pickedValues(value,multiple)
+    chips := selectedLabels(options,picked)
+    visible := selectable(options,picked,multiple,empty,search)
+    count := visible.length
+    if active >= count && active != 0 { active = 0 }
+    index := active < count ? active : 0
+    highlight := count == 0 ? "" : visible[index].id
+    caption := empty != "" ? empty : "Choose…"
+    return (
+        <div class="flex flex-col min-w-0 shrink-0" onClickOutside={() => { opened = false; search = "" }}>
+            <div class={multiple ? "flex flex-wrap items-center gap-1 border border-border bg-surface-sunken rounded-lg px-2 py-1.5" : "flex items-center border border-border-strong bg-surface-overlay rounded-lg"}>
+                {multiple ? (
+                    chips.map((choice) => (
+                        <button ariaLabel={"Remove " + choice.label} disabled={disabled}
+                            class="flex items-center gap-1 rounded border border-border bg-surface-raised px-1.5 py-0.5 text-xs"
+                            onClick={() => { if !disabled { change(fieldKey,toggleChoice(picked,choice.id,true)) } }}>
+                            <span class="truncate">{choice.label}</span>
+                            <icon name="x" class="size-3 text-on-surface-faint" />
+                        </button>
+                    ))
+                ) : <div class="hidden" />}
+                {picked.length > 4 ? <span class="text-xs text-on-surface-secondary">{"+" + (picked.length - 4) + " more"}</span> : <div class="hidden" />}
+                <button id={control} ariaLabel={label} ariaHasPopup="listbox" ariaExpanded={opened} disabled={disabled}
+                    class={multiple ? "flex min-w-12 flex-1 justify-between items-center text-sm" : "flex min-w-0 flex-1 justify-between items-center text-sm text-on-surface-secondary px-3 py-2"}
+                    onClick={() => { if !disabled { opened = !opened; search = ""; active = 0 } }}>
+                    <span class="truncate">{picked.length == 0 ? caption : multiple ? "" : chips[0].label}</span>
+                    <icon name="chevron-down" class="size-3.5 text-on-surface-faint shrink-0" />
+                </button>
+            </div>
+            {opened ? (
+                <div class="mt-1 flex flex-col gap-1 p-1.5 rounded-lg border border-border bg-surface-raised shadow-card shrink-0">
+                    <input autoFocus listNavigation id={control + "-search"} ariaLabel={"Search " + label} role="combobox"
+                        ariaControls={control + "-options"} ariaExpanded={true}
+                        class="w-full text-sm px-2 py-1 rounded border border-border bg-surface-sunken" placeholder="Type to filter…" value={search}
+                        onInput={(v: string) => { search = v; active = 0 }}
+                        onKeyDown={(key: string) => {
+                            if key == "escape" { opened = false; search = ""; return }
+                            if key == "backspace" && multiple && search == "" && picked.length > 0 {
+                                change(fieldKey,toggleChoice(picked,picked[picked.length - 1],true))
+                            }
+                            if count > 0 {
+                                if key == "down" { active = (index + 1) % count }
+                                if key == "up" { active = (index + count - 1) % count }
+                                if key == "home" { active = 0 }
+                                if key == "end" { active = count - 1 }
+                            }
+                        }}
+                        onSubmit={() => {
+                            if count > 0 && !disabled {
+                                change(fieldKey,toggleChoice(picked,highlight,multiple))
+                                if !multiple { opened = false; search = "" }
+                            }
+                        }}
+                    />
+                    {multiple ? (
+                        <div class="flex items-center justify-between px-1 text-2xs text-on-surface-faint">
+                            <span>{picked.length > 0 ? "" + picked.length + " selected" : "" + options.length + " available"}</span>
+                            {picked.length > 0 ? <button class="text-info" onClick={() => { change(fieldKey,"") }}>Clear</button> : <div class="hidden" />}
+                        </div>
+                    ) : <div class="hidden" />}
+                    <div role="listbox" id={control + "-options"} ariaLabel={label} ariaMultiSelectable={multiple} class="flex flex-col max-h-48 overflow-y-auto">
+                        {visible.map((choice) => (
+                            <button role="option" ariaLabel={choice.label} ariaSelected={hasChoice(picked,choice.id) || (choice.id == "" && value == "")}
+                                class={highlight == choice.id ? "flex items-center gap-2 text-sm px-2 py-1 bg-surface-overlay rounded shrink-0" : "flex items-center gap-2 text-sm px-2 py-1 hover:bg-surface rounded shrink-0"}
+                                onClick={() => {
+                                    if !disabled {
+                                        change(fieldKey,toggleChoice(picked,choice.id,multiple))
+                                        if !multiple { opened = false; search = "" }
+                                    }
+                                }}>
+                                {multiple ? <icon name={hasChoice(picked,choice.id) ? "square-check" : "square"} class="size-3.5 shrink-0" /> : <div class="hidden" />}
+                                <span class="truncate">{choice.label}</span>
+                            </button>
+                        ))}
+                        {count == 0 ? <span class="text-xs text-on-surface-muted">{search == "" ? "Nothing to choose from" : "No matches for “" + search + "”"}</span> : <div class="hidden" />}
+                    </div>
+                </div>
+            ) : <div class="hidden" />}
+        </div>
+    )
+}
+
+export func ProviderChoices(
+    scope: string, plugin: string, accountId: string, desktop: bool, org: string, token: string, credentials: string,
+    dependencies: string, field: PluginCredField, value: string, saving: bool, edit: (key: string, value: string) => void,
+) {
+    var manual = false
+    var loading = false
+    var failed = false
+    var attempt = 0
+    var options: AccountOption[] = []
+    var request = ""
+    var generation = 0
+    var current = ""
+    var canChoose = false
+    multiple := jsonField(field.providerOptions,"multiple") == "true"
+    empty := jsonField(field.providerOptions,"emptyLabel")
+    available := dependencies != "" && (desktop || (org != "" && token != ""))
+    identity := scope + ":" + field.key
+    if current != identity {
+        current = identity
+        manual = false
+        attempt = 0
+    }
+    canChoose = value == "" && !saving && !manual
+    next := identity + ":" + (available ? dependencies : "") + ":" + attempt
+    if request != next {
+        request = next
+        generation = generation + 1
+        options = []
+        failed = false
+        loading = available
+        if available {
+            mine := generation
+            spawn (() => {
+                sleep(400)
+                if mine == generation {
+                    result := accountId == "" ? inspectAccount(desktop,org,token,plugin,field.key,credentials) : accountCredentialsRequest("choices",org,token,accountId,plugin,field.key,credentials)
+                    if mine == generation {
+                        loaded := parseOptions(result)
+                        options = loaded
+                        failed = jsonField(result,"options") == ""
+                        loading = false
+                        if canChoose && !multiple && empty == "" && loaded.length == 1 { edit(field.key,loaded[0].id) }
+                    }
+                }
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col shrink-0">
+            {!available || manual || failed ? (
+                <div class="flex flex-col gap-1">
+                    <input id={"add-account-field-" + field.key} ariaLabel={field.label}
+                        type={field.sensitive ? "password" : "text"} value={value} disabled={saving} autoComplete="off" spellCheck={false}
+                        placeholder={field.placeholder} onInput={(v: string) => { edit(field.key,v) }}
+                        class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm text-on-surface-secondary" />
+                    {!available ? (
+                        <span class="text-xs text-on-surface-faint">Fill in the fields above to choose from a list.</span>
+                    ) : (
+                        <div class="flex items-center gap-2">
+                            {failed ? <span class="text-xs text-danger flex-1">Could not load choices.</span> : <div class="hidden" />}
+                            <button class="text-xs text-info hover:text-info-strong"
+                                onClick={() => { manual = false; if failed { attempt = attempt + 1 } }}>
+                                {failed ? "Retry" : "Choose from list"}
+                            </button>
+                        </div>
+                    )}
+                </div>
+            ) : loading ? (
+                <button disabled={true} ariaLabel={field.label} class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm text-on-surface-secondary">Loading…</button>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <AccountPicker scope={scope} fieldKey={field.key} label={field.label} options={options} value={value}
+                        multiple={multiple} empty={empty} disabled={saving} change={edit} />
+                    <button class="text-xs text-info hover:text-info-strong" onClick={() => { manual = true }}>Enter manually</button>
+                </div>
+            )}
+        </div>
+    )
+}

@@ -1,0 +1,266 @@
+import { jsonValue } from "std/json"
+import { split, join } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func uuidOf(r: Json) string {
+    ext := r.text("externalId")
+    parts := split(ext, "/")
+    if parts.length <= 1 { return ext }
+    var rest: string[] = []
+    var i = 1
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    joined := join(rest, "/")
+    return joined != "" ? joined : ext
+}
+
+func regionOf(r: Json) string {
+    parts := split(r.text("externalId"), "/")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+func withRegion(r: Json, attrs: Json) Json {
+    reg := regionOf(r)
+    if reg != "" {
+        return attrs.set("region", tfStr(reg))
+    }
+    return attrs
+}
+
+func makeBlock(tfType: string, r: Json, attributes: Json, importId: string, comments: string[]) Json {
+    disp := r.text("displayName")
+    ext := r.text("externalId")
+    name := disp != "" ? disp : (ext != "" ? ext : tfType)
+    var resObj = Json {
+        "type": tfType,
+        name,
+        attributes,
+        importId
+    }
+    if comments.length > 0 {
+        resObj = resObj.set("comments", jsonValue(comments))
+    }
+    return Json { resource: resObj }
+}
+
+export func mapCivoTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    disp := r.text("displayName")
+    ext := r.text("externalId")
+
+    if rtId == "instance" {
+        size := fieldString(fields, "size")
+        if size == "" { return jsonValue(null) }
+        hostname := fieldString(fields, "hostname") != "" ? fieldString(fields, "hostname") : disp
+        var attrs = Json {
+            hostname: tfStr(hostname),
+            size: tfStr(size)
+        }
+        fw := fieldString(fields, "firewallId")
+        if fw != "" { attrs = attrs.set("firewall_id", tfStr(fw)) }
+        net := fieldString(fields, "networkId")
+        if net != "" { attrs = attrs.set("network_id", tfStr(net)) }
+        notes := fieldString(fields, "notes")
+        if notes != "" { attrs = attrs.set("notes", tfStr(notes)) }
+        return makeBlock("civo_instance", r, withRegion(r, attrs), uuidOf(r), [
+            "Set disk_image to the image id the instance was built from; changing it rebuilds the instance."
+        ])
+    }
+
+    if rtId == "volume" {
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if sizeVal.kind() != "number" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        var attrs = Json {
+            name: tfStr(name),
+            size_gb: tfNum(sizeVal.asNum())
+        }
+        net := fieldString(fields, "networkId")
+        if net != "" { attrs = attrs.set("network_id", tfStr(net)) }
+        return makeBlock("civo_volume", r, withRegion(r, attrs), uuidOf(r), [])
+    }
+
+    if rtId == "kubernetes-cluster" {
+        size := fieldString(fields, "nodeSize")
+        if size == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        ncVal := fieldNumber(fields, "nodeCount")
+        nodeCount := ncVal.kind() == "number" ? ncVal.asNum() : 1
+        var attrs = Json {
+            name: tfStr(name),
+            pools: tfBlock(Json {
+                size: tfStr(size),
+                node_count: tfNum(nodeCount)
+            })
+        }
+        fw := fieldString(fields, "firewallId")
+        if fw != "" { attrs = attrs.set("firewall_id", tfStr(fw)) }
+        cType := fieldString(fields, "clusterType")
+        if cType != "" { attrs = attrs.set("cluster_type", tfStr(cType)) }
+        ver := fieldString(fields, "version")
+        if ver != "" { attrs = attrs.set("kubernetes_version", tfStr(ver)) }
+        return makeBlock("civo_kubernetes_cluster", r, withRegion(r, attrs), uuidOf(r), [
+            "pools describes the first pool only; add civo_kubernetes_node_pool resources for the others."
+        ])
+    }
+
+    if rtId == "node-pool" {
+        parts := split(ext, "/")
+        if parts.length < 3 || parts[1] == "" || parts[2] == "" { return jsonValue(null) }
+        clusterId := parts[1]
+        poolId := parts[2]
+        cntVal := fieldNumber(fields, "count")
+        cnt := cntVal.kind() == "number" ? cntVal.asNum() : 1
+        attrs := withRegion(r, Json {
+            cluster_id: tfStr(clusterId),
+            size: tfStr(fieldString(fields, "size")),
+            node_count: tfNum(cnt)
+        })
+        return makeBlock("civo_kubernetes_node_pool", r, attrs, clusterId + ":" + poolId, [])
+    }
+
+    if rtId == "database" {
+        engine := fieldString(fields, "engine")
+        size := fieldString(fields, "size")
+        if engine == "" || size == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        nodesVal := fieldNumber(fields, "nodes")
+        nodes := nodesVal.kind() == "number" ? nodesVal.asNum() : 1
+        var attrs = Json {
+            name: tfStr(name),
+            engine: tfStr(engine),
+            version: tfStr(fieldString(fields, "version")),
+            size: tfStr(size),
+            nodes: tfNum(nodes)
+        }
+        fw := fieldString(fields, "firewallId")
+        if fw != "" { attrs = attrs.set("firewall_id", tfStr(fw)) }
+        net := fieldString(fields, "networkId")
+        if net != "" { attrs = attrs.set("network_id", tfStr(net)) }
+        return makeBlock("civo_database", r, withRegion(r, attrs), uuidOf(r), [])
+    }
+
+    if rtId == "firewall" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        var attrs = Json {
+            name: tfStr(name),
+            create_default_rules: tfBool(false)
+        }
+        net := fieldString(fields, "networkId")
+        if net != "" { attrs = attrs.set("network_id", tfStr(net)) }
+        return makeBlock("civo_firewall", r, withRegion(r, attrs), uuidOf(r), [
+            "Add ingress_rule / egress_rule blocks for the rules; they are not part of the synced inventory."
+        ])
+    }
+
+    if rtId == "network" {
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        return makeBlock("civo_network", r, withRegion(r, Json { label: tfStr(label) }), uuidOf(r), [])
+    }
+
+    if rtId == "reserved-ip" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock("civo_reserved_ip", r, withRegion(r, Json { name: tfStr(name) }), uuidOf(r), [])
+    }
+
+    if rtId == "domain" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock("civo_dns_domain_name", r, Json { name: tfStr(name) }, name, [])
+    }
+
+    if rtId == "dns-record" {
+        parts := split(ext, "/")
+        if parts.length < 2 || parts[0] == "" || parts[1] == "" { return jsonValue(null) }
+        domainId := parts[0]
+        recordId := parts[1]
+        recType := fieldString(fields, "type")
+        recName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : "@"
+        ttlVal := fieldNumber(fields, "ttl")
+        ttl := ttlVal.kind() == "number" && ttlVal.asNum() != 0 ? ttlVal.asNum() : 600
+        var attrs = Json {
+            domain_id: tfStr(domainId),
+            "type": tfStr(recType),
+            name: tfStr(recName),
+            value: tfStr(fieldString(fields, "value")),
+            ttl: tfNum(ttl)
+        }
+        if recType == "MX" || recType == "SRV" {
+            prioVal := fieldNumber(fields, "priority")
+            prio := prioVal.kind() == "number" ? prioVal.asNum() : 10
+            attrs = attrs.set("priority", tfNum(prio))
+        }
+        return makeBlock("civo_dns_domain_record", r, attrs, domainId + ":" + recordId, [])
+    }
+
+    if rtId == "object-store" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        maxVal := fieldNumber(fields, "maxSizeGb")
+        maxGb := maxVal.kind() == "number" ? maxVal.asNum() : 500
+        return makeBlock(
+            "civo_object_store",
+            r,
+            withRegion(r, Json { name: tfStr(name), max_size_gb: tfNum(maxGb) }),
+            uuidOf(r),
+            []
+        )
+    }
+
+    if rtId == "object-store-credential" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock(
+            "civo_object_store_credential",
+            r,
+            withRegion(r, Json { name: tfStr(name) }),
+            uuidOf(r),
+            []
+        )
+    }
+
+    if rtId == "ssh-key" {
+        key := fieldString(fields, "publicKey")
+        if key == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock(
+            "civo_ssh_key",
+            r,
+            Json { name: tfStr(name), public_key: tfStr(key) },
+            ext,
+            []
+        )
+    }
+
+    return jsonValue(null)
+}
+
+export func civoTerraformExport() Json {
+    return Json {
+        provider: Json { name: "civo", source: "civo/civo", version: "~> 1.1" },
+        providerConfig: Json {},
+        variables: [],
+        supportedResourceTypeIds: [
+            "instance",
+            "volume",
+            "kubernetes-cluster",
+            "node-pool",
+            "database",
+            "firewall",
+            "network",
+            "reserved-ip",
+            "domain",
+            "dns-record",
+            "object-store",
+            "object-store-credential",
+            "ssh-key"
+        ]
+    }
+}

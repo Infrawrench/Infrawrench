@@ -1,0 +1,298 @@
+import { readJson, jsonValue } from "std/json"
+import { split, join } from "std/str"
+import { slice, filter, map } from "std/collections"
+import { textOr, strings } from "../records"
+import { streamKey } from "./queries"
+import { visibleLines, logSearch } from "./search"
+
+func linesOf(text: string) string[] {
+    rows := split(text,"\n")
+    if rows.length > 0 && rows[rows.length - 1] == "" { return slice(rows,0,rows.length - 1) }
+    return rows
+}
+
+// Find the longest suffix of the old tail that starts the new one. A prefix
+// table keeps repeated lines linear even when the entire buffer is identical.
+export func overlap(old: string[], next: string[]) number {
+    if old.length == 0 || next.length == 0 { return 0 }
+    var prefix: number[] = []
+    prefix.push(0)
+    var matched = 0
+    var i = 1
+    for i < next.length {
+        for matched > 0 && next[i] != next[matched] { matched = prefix[matched - 1] }
+        if next[i] == next[matched] { matched = matched + 1 }
+        prefix.push(matched)
+        i = i + 1
+    }
+    matched = 0
+    for line in old {
+        for matched > 0 && (matched == next.length || line != next[matched]) { matched = prefix[matched - 1] }
+        if line == next[matched] { matched = matched + 1 }
+    }
+    return matched
+}
+
+func pane(stream: Json, tail: Json, merged: Json[], visible: Json[], separate: bool) Json {
+    key := streamKey(stream.get("selector"))
+    var lines: string[] = []
+    if separate {
+        for row in visible {
+            if row.text("key") == key { lines.push(row.text("text")) }
+        }
+    }
+    var empty = ""
+    if lines.length == 0 {
+        empty = tail.present() ? "<no output yet>" : "Loading…"
+        if tail.present() {
+            for line in merged {
+                if line.text("key") == key { empty = "<no lines match the search>"; break }
+            }
+        }
+    }
+    return Json {
+        id: stream.text("id"), color: stream.num("color"), label: stream.text("label"),
+        containers: tail.rows("containers"), error: tail.get("error"), text: join(lines,"\n"), empty
+    }
+}
+
+func project(streams: Json[], active: Json, tails: Json, merged: Json[], query: string, separate: bool) Json {
+    search := logSearch(query)
+    filtering := search.get("terms").present() || search.get("pattern").present()
+    visible := visibleLines(search,merged)
+    var panes: Json[] = []
+    for stream in streams {
+        panes.push(pane(stream,tails.get(streamKey(stream.get("selector"))),merged,visible,separate))
+    }
+    var interleaved: Json[] = []
+    if !separate {
+        for line in visible {
+            stream := active.get(line.text("key"))
+            interleaved.push(Json { color: stream.num("color"), prefix: "[" + stream.text("label") + "] ", text: line.text("text") })
+        }
+    }
+    return Json {
+        panes, interleaved, warning: search.get("error").present() ? search.get("error") : jsonValue(null),
+        "match": filtering ? "" + visible.length + " of " + merged.length + " lines match" : "",
+        empty: merged.length > 0 ? "<no lines match the search>" : "<no output yet>"
+    }
+}
+
+// The selector includes the container captured at the start of the poll.
+// Ignore any late sample after a stream is removed or a container changes.
+export func projectLogs(selected: string, previous: string, batch: string, query: string, separate: bool) string {
+    streams := readJson(selected).list()
+    history := readJson(previous)
+    var active = Json {}
+    for stream in streams { active = active.set(streamKey(stream.get("selector")),stream) }
+    var tails = Json {}
+    for tail in history.rows("tails") {
+        key := tail.text("key")
+        if active.get(key).present() { tails = tails.set(key,tail) }
+    }
+    var merged = filter(history.rows("merged"),(line: Json) => active.get(line.text("key")).present())
+    for sample in readJson(batch).list() {
+        key := streamKey(sample.get("selector"))
+        if !active.get(key).present() { continue }
+        prior := tails.get(key)
+        response := sample.get("response")
+        if response.text("error") != "" || response.get("text").kind() != "string" {
+            issue := textOr(response.text("error"),"Unable to read this stream.")
+            tails = tails.set(key,Json { key, containers: prior.rows("containers"), lines: prior.rows("lines"), error: issue })
+            continue
+        }
+        lines := linesOf(response.text("text"))
+        start := overlap(strings(prior.rows("lines")),lines)
+        tails = tails.set(key,Json { key, lines, containers: response.rows("containers") })
+        for text in slice(lines,start,lines.length) { merged.push(Json { key, text }) }
+    }
+    if merged.length > 3000 { merged = slice(merged,-3000,merged.length) }
+    updated := Json { tails: map(tails.keys(),(key: string) => tails.get(key)), merged }
+    content := project(streams,active,tails,merged,query,separate)
+    return Json { history: updated, content }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { min } from "std/math"
+    import { directory, queryInput, logQueries } from "./queries"
+    import { repeatedGroup } from "./search"
+
+    func sampleOptions() Json[] {
+        resources := [
+            Json {
+                displayName: "one",
+                accountName: "Test",
+                accountId: "a",
+                pluginId: "example",
+                resourceTypeId: "job",
+                resourceId: "a:job:one"
+            },
+            Json {
+                displayName: "two",
+                accountName: "Test",
+                accountId: "a",
+                pluginId: "example",
+                resourceTypeId: "job",
+                resourceId: "a:job:two"
+            }
+        ]
+        return readJson(directory(jsonValue(resources).encode())).rows("options")
+    }
+
+    func runProject(streams: Json[], batch: Json[], query: string, separate: bool, history: Json) Json {
+        return readJson(projectLogs(jsonValue(streams).encode(), history.encode(), jsonValue(batch).encode(), query, separate))
+    }
+
+    [test]
+    func sliding_tails_append_once_in_response_order_remove_stale_streams_and_filter_across_panes() {
+        options := sampleOptions()
+        streamA := options[0].get("stream")
+        streamB := options[1].get("stream")
+
+        first := runProject(
+            [streamA, streamB],
+            [
+                Json { selector: streamA.get("selector"), response: Json { text: "line one\nline two\n" } },
+                Json { selector: streamB.get("selector"), response: Json { text: "warning\n", containers: ["app", "db"] } }
+            ],
+            "",
+            false,
+            Json {}
+        )
+        next := runProject(
+            [streamA, streamB],
+            [
+                Json { selector: streamA.get("selector"), response: Json { text: "line two\nwarning second\n" } },
+                Json { selector: streamB.get("selector"), response: Json { text: "warning\n", containers: ["app", "db"] } }
+            ],
+            "warning -second",
+            true,
+            first.get("history")
+        )
+        mergedTexts := map(next.get("history").rows("merged"), (line: Json) => line.text("text"))
+        assertEq(mergedTexts, ["line one", "line two", "warning", "warning second"])
+        assertEq(next.get("content").text("match"), "1 of 4 lines match")
+        assertContains(next.get("content").rows("panes")[0].text("empty"), "no lines match")
+        assertEq(next.get("content").rows("panes")[1].text("text"), "warning")
+
+        swapped := streamB.set("selector", streamB.get("selector").set("container", "db"))
+        other := runProject(
+            [swapped],
+            [
+                Json { selector: streamB.get("selector"), response: Json { text: "old" } },
+                Json { selector: streamA.get("selector"), response: Json { text: "late" } },
+                Json { selector: swapped.get("selector"), response: Json { text: "replacement" } }
+            ],
+            "/[/",
+            false,
+            next.get("history")
+        )
+        assert(other.get("content").text("warning") != "")
+        interleavedTexts := map(other.get("content").rows("interleaved"), (row: Json) => row.text("text"))
+        assertEq(interleavedTexts, ["replacement"])
+        assertEq(other.get("history").rows("tails").length, 1)
+
+        failed := runProject(
+            [swapped],
+            [Json { selector: swapped.get("selector"), response: Json { "error": "Offline" } }],
+            "",
+            true,
+            other.get("history")
+        )
+        pane0 := failed.get("content").rows("panes")[0]
+        assertEq(pane0.text("text"), "replacement")
+        assertEq(pane0.text("error"), "Offline")
+    }
+
+    [test]
+    func bound_the_merged_history_reject_unfiltered_alerts_and_keep_selector_fields_on_round_trip() {
+        options := sampleOptions()
+        streamA := options[0].get("stream")
+
+        var rawLines: string[] = []
+        var n = 0
+        for n < 3050 {
+            rawLines.push("" + n)
+            n = n + 1
+        }
+        recent := runProject(
+            [streamA],
+            [Json { selector: streamA.get("selector"), response: Json { text: join(rawLines, "\n") } }],
+            "",
+            false,
+            Json {}
+        )
+        merged := recent.get("history").rows("merged")
+        assertEq(merged.length, 3000)
+        assertEq(merged[0].text("text"), "50")
+
+        blankAlert := readJson(queryInput(jsonValue([streamA]).encode(), " Test ", " ", true))
+        assert(blankAlert.text("error") != "")
+
+        saved := readJson(queryInput(jsonValue([streamA]).encode(), " Test ", "failure", true))
+        body := saved.get("body")
+        expectedBody := Json {
+            name: "Test",
+            resources: [streamA.get("selector")],
+            alertEnabled: true,
+            search: "failure"
+        }
+        assert(body.equivalent(expectedBody))
+
+        rows := readJson(logQueries(jsonValue([body.set("id", "test")]).encode(), jsonValue(options).encode())).rows("queries")
+        firstStream := rows[0].rows("streams")[0]
+        assertEq(firstStream.text("label"), "one")
+        assert(firstStream.get("selector").equivalent(streamA.get("selector")))
+    }
+
+    [test]
+    func log_search_handles_quotes_exclusions_regex_flags_and_server_limits() {
+        options := sampleOptions()
+        streamA := options[0].get("stream")
+        batch := [
+            Json {
+                selector: streamA.get("selector"),
+                response: Json { text: "HTTP 500\nconnection reset health\nConnection Reset\nok" }
+            }
+        ]
+        quoted := runProject([streamA], batch, "\"connection reset\" -health", true, Json {})
+        assertEq(quoted.get("content").rows("panes")[0].text("text"), "Connection Reset")
+
+        regexed := runProject([streamA], batch, "/http [45]\\d\\d/i", true, Json {})
+        assertEq(regexed.get("content").rows("panes")[0].text("text"), "HTTP 500")
+
+        for bad in ["(a+)+", "(a?){25}", "(?:(?:x{2,})){3,}", "(a|aa)*", "(?<word>(?:x?y)){2,}"] {
+            assertEq(repeatedGroup(bad), true)
+        }
+        for good in ["(?:foo)+", "(a|b)c+", "\\(a+\\)+", "[+*?]+", "(a?){1}"] {
+            assertEq(repeatedGroup(good), false)
+        }
+    }
+
+    [test]
+    func overlap_handles_duplicates_and_arbitrary_resets() {
+        var emptyList: string[] = []
+        examples := [
+            jsonValue(emptyList),
+            jsonValue(["a"]),
+            jsonValue(["a", "a"]),
+            jsonValue(["a", "b", "a"]),
+            jsonValue(["b", "a", "b"]),
+            jsonValue(["a", "a", "a", "a"]),
+            jsonValue(["c", "b", "a", "b", "c"])
+        ]
+        for prevJson in examples {
+            prev := strings(prevJson.list())
+            for nextJson in examples {
+                next := strings(nextJson.list())
+                var expected = min(prev.length, next.length)
+                for expected > 0 && join(slice(prev, prev.length - expected, prev.length), ",") != join(slice(next, 0, expected), ",") {
+                    expected = expected - 1
+                }
+                assertEq(overlap(prev, next), expected)
+            }
+        }
+    }
+}

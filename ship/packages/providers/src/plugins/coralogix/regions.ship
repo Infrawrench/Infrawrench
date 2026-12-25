@@ -1,0 +1,173 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, endsWith, startsWith, len, substring, indexOf, join } from "std/str"
+import { sorted } from "std/collections"
+
+export func defaultRegionId() string {
+    return "eu1"
+}
+
+export func coralogixRegions() Json[] {
+    return [
+        Json {
+            id: "eu1",
+            label: "EU1",
+            domain: "eu1.coralogix.com",
+            teamHostSuffix: "coralogix.com",
+            apiUrl: "https://api.eu1.coralogix.com",
+            apiHost: "api.eu1.coralogix.com",
+            location: "AWS eu-west-1 (Ireland)",
+            flag: "🇮🇪"
+        },
+        Json {
+            id: "eu2",
+            label: "EU2",
+            domain: "eu2.coralogix.com",
+            teamHostSuffix: "app.eu2.coralogix.com",
+            apiUrl: "https://api.eu2.coralogix.com",
+            apiHost: "api.eu2.coralogix.com",
+            location: "AWS eu-north-1 (Stockholm)",
+            flag: "🇸🇪"
+        },
+        Json {
+            id: "us1",
+            label: "US1",
+            domain: "us1.coralogix.com",
+            teamHostSuffix: "app.coralogix.us",
+            apiUrl: "https://api.us1.coralogix.com",
+            apiHost: "api.us1.coralogix.com",
+            location: "AWS us-east-2 (Ohio)",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "us2",
+            label: "US2",
+            domain: "us2.coralogix.com",
+            teamHostSuffix: "app.cx498.coralogix.com",
+            apiUrl: "https://api.us2.coralogix.com",
+            apiHost: "api.us2.coralogix.com",
+            location: "AWS us-west-2 (Oregon)",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "us3",
+            label: "US3",
+            domain: "us3.coralogix.com",
+            teamHostSuffix: "app.us3.coralogix.com",
+            apiUrl: "https://api.us3.coralogix.com",
+            apiHost: "api.us3.coralogix.com",
+            location: "GCP us-central1 (Iowa)",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "ap1",
+            label: "AP1",
+            domain: "ap1.coralogix.com",
+            teamHostSuffix: "app.coralogix.in",
+            apiUrl: "https://api.ap1.coralogix.com",
+            apiHost: "api.ap1.coralogix.com",
+            location: "AWS ap-south-1 (Mumbai)",
+            flag: "🇮🇳"
+        },
+        Json {
+            id: "ap2",
+            label: "AP2",
+            domain: "ap2.coralogix.com",
+            teamHostSuffix: "app.coralogixsg.com",
+            apiUrl: "https://api.ap2.coralogix.com",
+            apiHost: "api.ap2.coralogix.com",
+            location: "AWS ap-southeast-1 (Singapore)",
+            flag: "🇸🇬"
+        },
+        Json {
+            id: "ap3",
+            label: "AP3",
+            domain: "ap3.coralogix.com",
+            teamHostSuffix: "app.ap3.coralogix.com",
+            apiUrl: "https://api.ap3.coralogix.com",
+            apiHost: "api.ap3.coralogix.com",
+            location: "AWS ap-southeast-3 (Jakarta)",
+            flag: "🇮🇩"
+        },
+        Json {
+            id: "gov1",
+            label: "GOV1",
+            domain: "gov1.coralogixgov.us",
+            teamHostSuffix: "app.gov1.coralogixgov.us",
+            apiUrl: "https://api.gov1.coralogixgov.us",
+            apiHost: "api.gov1.coralogixgov.us",
+            location: "AWS GovCloud us-gov-west-1",
+            flag: "🇺🇸",
+            government: true
+        }
+    ]
+}
+
+export func coralogixApiHosts() string[] {
+    var hosts: string[] = []
+    for r in coralogixRegions() {
+        hosts.push(r.text("apiHost"))
+    }
+    return hosts
+}
+
+func legacyRegionId(value: string) string {
+    if value == "coralogix.com" || value == "api.coralogix.com" { return "eu1" }
+    if value == "coralogix.us" || value == "api.coralogix.us" { return "us1" }
+    if value == "cx498.coralogix.com" || value == "api.cx498.coralogix.com" { return "us2" }
+    if value == "coralogix.in" || value == "api.coralogix.in" { return "ap1" }
+    if value == "coralogixsg.com" || value == "api.coralogixsg.com" { return "ap2" }
+    return ""
+}
+
+func stripSchemeAndPath(raw: string) string {
+    var value = toLower(trim(raw))
+    if startsWith(value, "https://") {
+        value = substring(value, 8, len(value))
+    } else if startsWith(value, "http://") {
+        value = substring(value, 7, len(value))
+    }
+    slash := indexOf(value, "/")
+    if slash >= 0 {
+        value = substring(value, 0, slash)
+    }
+    return value
+}
+
+export func resolveRegion(raw: string) Json {
+    regions := coralogixRegions()
+    value := stripSchemeAndPath(raw)
+    if value == "" {
+        return Json { ok: true, region: regions[0] }
+    }
+    for r in regions {
+        if r.text("id") == value ||
+            toLower(r.text("label")) == value ||
+            r.text("domain") == value ||
+            r.text("apiHost") == value {
+            return Json { ok: true, region: r }
+        }
+    }
+    leg := legacyRegionId(value)
+    if leg != "" {
+        for r in regions {
+            if r.text("id") == leg {
+                return Json { ok: true, region: r }
+            }
+        }
+    }
+    byLongest := sorted(regions, (a: Json, b: Json) => len(b.text("teamHostSuffix")) - len(a.text("teamHostSuffix")))
+    for r in byLongest {
+        if endsWith(value, "." + r.text("teamHostSuffix")) {
+            return Json { ok: true, region: r }
+        }
+    }
+    var labels: string[] = []
+    for r in regions {
+        labels.push(r.text("label"))
+    }
+    return Json {
+        ok: false,
+        region: jsonValue(null),
+        error: "Coralogix plugin: unknown region \"" + raw + "\". Pick one of " + join(labels, ", ") + "."
+    }
+}

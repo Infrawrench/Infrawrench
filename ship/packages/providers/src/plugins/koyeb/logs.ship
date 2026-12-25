@@ -1,0 +1,75 @@
+import { jsonValue } from "std/json"
+import { join, trimStart, substring, len } from "std/str"
+import { min, max } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes, reversed } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { koyebRequest } from "./api"
+
+export func koyebLogStreams() string[] {
+    return ["Runtime logs", "Build logs", "System logs"]
+}
+
+export func formatLog(entry: Json) string {
+    labels := entry.get("labels")
+    instId := labels.kind() == "object" ? labels.text("instance_id") : ""
+    inst := instId != "" ? "[" + (len(instId) > 8 ? substring(instId, 0, 8) : instId) + "]" : ""
+    rawStream := labels.kind() == "object" ? labels.text("stream") : ""
+    stream := rawStream != "" && rawStream != "stdout" ? rawStream : ""
+    var prefixParts: string[] = []
+    if entry.text("created_at") != "" { prefixParts.push(entry.text("created_at")) }
+    if stream != "" { prefixParts.push(stream) }
+    if inst != "" { prefixParts.push(inst) }
+    return trimStart(join(prefixParts, " ") + " " + entry.text("msg"))
+}
+
+export func fetchKoyebLogs(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    scope: Json,
+    tailLines: number,
+    stream: string
+) Json {
+    streams := koyebLogStreams()
+    active := stream != "" && includes(streams, stream) ? stream : streams[0]
+    endMs := now()
+    startMs := endMs - 24 * 3600000
+    lim := min(1000, max(1, tailLines > 0 ? tailLines : 200))
+
+    var query = Json {
+        "type": active == "Build logs" ? "build" : "runtime",
+        start: isoFromMillis(startMs),
+        end: isoFromMillis(endMs),
+        order: "desc",
+        limit: "" + lim
+    }
+    if scope.kind() == "object" {
+        for k in scope.keys() {
+            query = query.set(k, scope.get(k))
+        }
+    }
+    if active == "System logs" {
+        query = query.set("streams", jsonValue(["koyeb"]))
+    } else if active == "Runtime logs" {
+        query = query.set("streams", jsonValue(["stdout", "stderr"]))
+    }
+
+    res := koyebRequest(token, caCert, http, "GET", "/v1/streams/logs/query", query, jsonValue(null))
+    if !res.flag("ok") {
+        return res
+    }
+    rawData := res.get("body").kind() == "object" ? res.get("body").rows("data") : []
+    var formatted: string[] = []
+    for entry in reversed(rawData) {
+        formatted.push(formatLog(entry) + "\n")
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            text: join(formatted, ""),
+            containers: streams,
+            activeContainer: active
+        }
+    }
+}

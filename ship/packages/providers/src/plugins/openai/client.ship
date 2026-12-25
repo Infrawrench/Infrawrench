@@ -1,0 +1,1923 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import {
+    trim, len, substring, startsWith, contains, replace, toLower, toUpper, join
+} from "std/str"
+import { floor, ceil, max, min, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, sorted, reversed, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    withAiCostTags,
+    buildMultipartBody
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    apiBase,
+    orgScope,
+    adminKeyRequiredMessage,
+    costSetupErrorMessage,
+    openaiRequest,
+    openaiGetAll,
+    openaiBucketsGetAll,
+    optNum,
+    isoOfUnix,
+    dayStartUnix,
+    splitApiKeyId,
+    spendLimitPath,
+    spendAlertsPath,
+    spendAlertPath,
+    parseRecipients,
+    dollarsToCents,
+    buildSpendAlertBody,
+    isRefusedStatus,
+    parentProjectId,
+    parseOpenAiLineItem,
+    formatNumberCommas,
+    isWholeNumber
+} from "./api"
+import {
+    autoLanguage,
+    defaultSttModel,
+    defaultTtsModel,
+    defaultVoice,
+    diarizeModel,
+    verboseJsonModel,
+    isTtsModel,
+    isSttModel,
+    isLegacyTtsModel,
+    audioFileName
+} from "./speech"
+import {
+    mapModel,
+    mapFineTuningJob,
+    mapBatch,
+    mapFile,
+    mapVectorStore,
+    mapContainer,
+    mapEval,
+    mapProject,
+    mapProjectApiKey,
+    mapOrganizationUser,
+    mapInvite,
+    mapProjectUser,
+    mapProjectServiceAccount,
+    mapProjectRateLimit,
+    mapSpendLimit,
+    mapSpendAlert,
+    mapAdminApiKey,
+    formatAuditLog,
+    usageEndpoints,
+    usageSeries
+} from "./mappers"
+import {
+    formatByteValue,
+    statVariant,
+    renderOpenAiDetail,
+    renderOpenAiSidebarItem
+} from "./render"
+
+func projectResidencies() Json[] {
+    return [
+        Json { id: "GLOBAL", label: "Global (default)" },
+        Json { id: "US_STORAGE_PROCESSING", label: "United States: storage and processing" },
+        Json { id: "EU_STORAGE_PROCESSING", label: "Europe: storage and processing" },
+        Json { id: "JP_STORAGE", label: "Japan: storage" },
+        Json { id: "KR_STORAGE", label: "South Korea: storage" },
+        Json { id: "CA_STORAGE", label: "Canada: storage" },
+        Json { id: "SG_STORAGE", label: "Singapore: storage" },
+        Json { id: "IN_STORAGE", label: "India: storage" },
+        Json { id: "AU_STORAGE", label: "Australia: storage" },
+        Json { id: "GB_STORAGE", label: "United Kingdom: storage" },
+        Json { id: "AE_STORAGE", label: "UAE: storage" },
+        Json { id: "AE_STORAGE_PROCESSING", label: "UAE: storage and processing" }
+    ]
+}
+
+func rateLimitFieldPairs() Json[] {
+    return [
+        Json { field: "maxRequestsPerMinute", apiKey: "max_requests_per_1_minute" },
+        Json { field: "maxTokensPerMinute", apiKey: "max_tokens_per_1_minute" },
+        Json { field: "maxImagesPerMinute", apiKey: "max_images_per_1_minute" },
+        Json { field: "maxAudioMegabytesPerMinute", apiKey: "max_audio_megabytes_per_1_minute" },
+        Json { field: "maxRequestsPerDay", apiKey: "max_requests_per_1_day" },
+        Json { field: "batchMaxInputTokensPerDay", apiKey: "batch_1_day_max_input_tokens" }
+    ]
+}
+
+func outputFieldFor(typeId: string, outputKey: string) string {
+    key := typeId + ":" + outputKey
+    if key == "model:ownedBy" { return "ownedBy" }
+    if key == "fine-tuning-job:fineTunedModel" { return "fineTunedModel" }
+    if key == "fine-tuning-job:trainingFile" { return "trainingFile" }
+    if key == "batch:outputFileId" { return "outputFileId" }
+    if key == "batch:errorFileId" { return "errorFileId" }
+    if key == "file:filename" { return "filename" }
+    if key == "vector-store:name" { return "name" }
+    if key == "container:name" { return "name" }
+    if key == "eval:name" { return "name" }
+    if key == "project:projectName" { return "name" }
+    if key == "project-api-key:redactedValue" { return "redactedValue" }
+    if key == "organization-user:email" { return "email" }
+    if key == "project-user:email" { return "email" }
+    if key == "project-rate-limit:model" { return "model" }
+    if key == "spend-limit:amountUsd" { return "amountUsd" }
+    if key == "admin-api-key:redactedValue" { return "redactedValue" }
+    if key == "invite:email" { return "email" }
+    return ""
+}
+
+func dashStr(s: string) string {
+    return s == "" ? "—" : s
+}
+
+func numOrZero(val: Json) number {
+    n := optNum(val)
+    return n.kind() == "number" ? n.asNum() : 0
+}
+
+func lowerHeaderLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    want := toLower(target)
+    for k in headers.keys() {
+        if toLower(k) == want { return headers.text(k) }
+    }
+    return ""
+}
+
+func detectedLanguage(result: Json) string {
+    lang := result.text("language")
+    if lang != "" { return lang }
+    langs := result.rows("languages")
+    if langs.length == 0 { return "" }
+    first := langs[0]
+    if first.kind() == "string" { return first.asText() }
+    if first.kind() == "object" { return first.text("code") }
+    return ""
+}
+
+func keyNameStamp() string {
+    iso := isoFromMillis(now())
+    head := len(iso) >= 19 ? substring(iso, 0, 19) : iso
+    return "infrawrench-" + replace(replace(head, ":", ""), "T", "")
+}
+
+export func createOpenAiClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    adminApiKey := credentials.text("adminApiKey")
+    hasAdminKey := adminApiKey != ""
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    adminGuard := adminKeyRequiredMessage()
+
+    dataReq := (method: string, path: string, query: Json, body: Json) => {
+        return openaiRequest(apiKey, "", http, caCert, method, path, query, body)
+    }
+
+    adminReq := (method: string, path: string, query: Json, body: Json) => {
+        return openaiRequest(adminApiKey, adminGuard, http, caCert, method, path, query, body)
+    }
+
+    dataGetAll := (path: string, query: Json, pageSize: number, maxPages: number, partial: bool) => {
+        return openaiGetAll(apiKey, "", http, caCert, path, query, pageSize, maxPages, partial)
+    }
+
+    adminGetAll := (path: string, query: Json, pageSize: number, maxPages: number, partial: bool) => {
+        return openaiGetAll(adminApiKey, adminGuard, http, caCert, path, query, pageSize, maxPages, partial)
+    }
+
+    adminBuckets := (path: string, query: Json, maxPages: number, partial: bool) => {
+        return openaiBucketsGetAll(adminApiKey, adminGuard, http, caCert, path, query, maxPages, partial)
+    }
+
+    fetchModels := () => {
+        res := dataReq("GET", "/models", Json {}, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        checked := requireListPage(res.get("body"), "OpenAI", "/models", "data")
+        if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+        return Json { ok: true, items: checked.get("items") }
+    }
+
+    fetchProjects := () => {
+        return adminGetAll("/organization/projects", Json { include_archived: true }, 100, 500, false)
+    }
+
+    fetchActiveProjects := () => {
+        res := fetchProjects()
+        if !res.flag("ok") { return res }
+        var active: Json[] = []
+        for p in res.rows("items") {
+            if p.text("status") != "archived" { active.push(p) }
+        }
+        return Json { ok: true, items: active }
+    }
+
+    fetchOrganizationUsers := () => {
+        return adminGetAll("/organization/users", Json {}, 100, 500, false)
+    }
+
+    scopeName := (scope: string) => {
+        if scope == orgScope() { return Json { ok: true, name: "Organization" } }
+        res := adminReq("GET", "/organization/projects/" + pathEncode(scope), Json {}, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, name: "", error: res.text("error") } }
+        pName := res.get("body").text("name")
+        return Json { ok: true, name: pName != "" ? pName : scope }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        nowIso := isoFromMillis(now())
+
+        if typeId == "model" {
+            res := fetchModels()
+            if !res.flag("ok") { return res }
+            ordered := sorted(res.rows("items"), (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+            var out: Json[] = []
+            for m in ordered { out.push(mapModel(accountId, m, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "fine-tuning-job" {
+            res := dataGetAll("/fine_tuning/jobs", Json {}, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for job in res.rows("items") { out.push(mapFineTuningJob(accountId, job, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "batch" {
+            res := dataGetAll("/batches", Json {}, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for b in res.rows("items") { out.push(mapBatch(accountId, b, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "file" {
+            res := dataGetAll("/files", Json { order: "desc" }, 10000, 5, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for f in res.rows("items") { out.push(mapFile(accountId, f, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "vector-store" {
+            res := dataGetAll("/vector_stores", Json { order: "desc" }, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapVectorStore(accountId, s, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "container" {
+            res := dataGetAll("/containers", Json { order: "desc" }, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.rows("items") { out.push(mapContainer(accountId, c, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "eval" {
+            res := dataGetAll("/evals", Json { order: "desc" }, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for e in res.rows("items") { out.push(mapEval(accountId, e, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project" {
+            res := fetchProjects()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapProject(accountId, p, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project-api-key" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for proj in pRes.rows("items") {
+                pid := proj.text("id")
+                pname := proj.text("name")
+                kRes := adminGetAll("/organization/projects/" + pathEncode(pid) + "/api_keys", Json {}, 100, 500, false)
+                if !kRes.flag("ok") { return kRes }
+                for k in kRes.rows("items") {
+                    out.push(mapProjectApiKey(accountId, pid, pname, k, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "organization-user" {
+            res := fetchOrganizationUsers()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for u in res.rows("items") { out.push(mapOrganizationUser(accountId, u, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "invite" {
+            res := adminGetAll("/organization/invites", Json {}, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for inv in res.rows("items") { out.push(mapInvite(accountId, inv, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project-user" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for proj in pRes.rows("items") {
+                pid := proj.text("id")
+                pname := proj.text("name")
+                uRes := adminGetAll("/organization/projects/" + pathEncode(pid) + "/users", Json {}, 100, 500, false)
+                if !uRes.flag("ok") { return uRes }
+                for u in uRes.rows("items") {
+                    out.push(mapProjectUser(accountId, pid, pname, u, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project-service-account" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for proj in pRes.rows("items") {
+                pid := proj.text("id")
+                pname := proj.text("name")
+                sRes := adminGetAll("/organization/projects/" + pathEncode(pid) + "/service_accounts", Json {}, 100, 500, false)
+                if !sRes.flag("ok") { return sRes }
+                for sa in sRes.rows("items") {
+                    out.push(mapProjectServiceAccount(accountId, pid, pname, sa, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project-rate-limit" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for proj in pRes.rows("items") {
+                pid := proj.text("id")
+                pname := proj.text("name")
+                rRes := adminGetAll("/organization/projects/" + pathEncode(pid) + "/rate_limits", Json {}, 100, 500, false)
+                if !rRes.flag("ok") { return rRes }
+                for rl in rRes.rows("items") {
+                    out.push(mapProjectRateLimit(accountId, pid, pname, rl, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "spend-limit" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return pRes }
+            var scopes: Json[] = [Json { scope: orgScope(), name: "Organization" }]
+            for proj in pRes.rows("items") {
+                pid := proj.text("id")
+                pname := proj.text("name") != "" ? proj.text("name") : pid
+                scopes.push(Json { scope: pid, name: pname })
+            }
+            var out: Json[] = []
+            for sc in scopes {
+                sKey := sc.text("scope")
+                lRes := adminReq("GET", spendLimitPath(sKey), Json {}, jsonValue(null))
+                if !lRes.flag("ok") {
+                    if lRes.num("status") == 404 { continue }
+                    return Json { ok: false, items: [], error: lRes.text("error") }
+                }
+                out.push(mapSpendLimit(accountId, sKey, sc.text("name"), lRes.get("body"), nowIso))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "spend-alert" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return pRes }
+            var scopes: Json[] = [Json { scope: orgScope(), name: "Organization" }]
+            for proj in pRes.rows("items") {
+                pid := proj.text("id")
+                pname := proj.text("name") != "" ? proj.text("name") : pid
+                scopes.push(Json { scope: pid, name: pname })
+            }
+            var out: Json[] = []
+            for sc in scopes {
+                sKey := sc.text("scope")
+                aRes := adminGetAll(spendAlertsPath(sKey), Json {}, 100, 500, false)
+                if !aRes.flag("ok") { return aRes }
+                for al in aRes.rows("items") {
+                    out.push(mapSpendAlert(accountId, sKey, sc.text("name"), al, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "admin-api-key" {
+            res := adminGetAll("/organization/admin_api_keys", Json { order: "desc" }, 100, 500, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapAdminApiKey(accountId, k, nowIso)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, items: [], error: "OpenAI plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        encId := pathEncode(extId)
+        nowIso := isoFromMillis(now())
+
+        if typeId == "model" {
+            res := dataReq("GET", "/models/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapModel(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "fine-tuning-job" {
+            res := dataReq("GET", "/fine_tuning/jobs/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapFineTuningJob(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "batch" {
+            res := dataReq("GET", "/batches/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapBatch(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "file" {
+            res := dataReq("GET", "/files/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapFile(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "vector-store" {
+            res := dataReq("GET", "/vector_stores/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapVectorStore(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "container" {
+            res := dataReq("GET", "/containers/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapContainer(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "eval" {
+            res := dataReq("GET", "/evals/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapEval(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "project" {
+            res := adminReq("GET", "/organization/projects/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapProject(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "project-api-key" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            kid := sp.text("keyId")
+            kRes := adminReq("GET", "/organization/projects/" + pathEncode(pid) + "/api_keys/" + pathEncode(kid), Json {}, jsonValue(null))
+            if !kRes.flag("ok") { return kRes }
+            pRes := adminReq("GET", "/organization/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return pRes }
+            return Json { ok: true, resource: mapProjectApiKey(accountId, pid, pRes.get("body").text("name"), kRes.get("body"), nowIso) }
+        }
+        if typeId == "organization-user" {
+            res := adminReq("GET", "/organization/users/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapOrganizationUser(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "invite" {
+            res := adminReq("GET", "/organization/invites/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapInvite(accountId, res.get("body"), nowIso) }
+        }
+        if typeId == "project-user" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            uid := sp.text("keyId")
+            uRes := adminReq("GET", "/organization/projects/" + pathEncode(pid) + "/users/" + pathEncode(uid), Json {}, jsonValue(null))
+            if !uRes.flag("ok") { return uRes }
+            pRes := adminReq("GET", "/organization/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return pRes }
+            return Json { ok: true, resource: mapProjectUser(accountId, pid, pRes.get("body").text("name"), uRes.get("body"), nowIso) }
+        }
+        if typeId == "project-service-account" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            saId := sp.text("keyId")
+            sRes := adminReq("GET", "/organization/projects/" + pathEncode(pid) + "/service_accounts/" + pathEncode(saId), Json {}, jsonValue(null))
+            if !sRes.flag("ok") { return sRes }
+            pRes := adminReq("GET", "/organization/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return pRes }
+            return Json { ok: true, resource: mapProjectServiceAccount(accountId, pid, pRes.get("body").text("name"), sRes.get("body"), nowIso) }
+        }
+        if typeId == "project-rate-limit" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            rlId := sp.text("keyId")
+            rRes := adminGetAll("/organization/projects/" + pathEncode(pid) + "/rate_limits", Json {}, 100, 500, false)
+            if !rRes.flag("ok") { return rRes }
+            pRes := adminReq("GET", "/organization/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return pRes }
+            for item in rRes.rows("items") {
+                if item.text("id") == rlId {
+                    return Json { ok: true, resource: mapProjectRateLimit(accountId, pid, pRes.get("body").text("name"), item, nowIso) }
+                }
+            }
+            return Json { ok: false, error: "OpenAI plugin: rate limit " + rlId + " not found in " + pid }
+        }
+        if typeId == "spend-limit" {
+            lRes := adminReq("GET", spendLimitPath(extId), Json {}, jsonValue(null))
+            if !lRes.flag("ok") { return lRes }
+            nRes := scopeName(extId)
+            if !nRes.flag("ok") { return nRes }
+            return Json { ok: true, resource: mapSpendLimit(accountId, extId, nRes.text("name"), lRes.get("body"), nowIso) }
+        }
+        if typeId == "spend-alert" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return sp }
+            sc := sp.text("projectId")
+            alId := sp.text("keyId")
+            aRes := adminReq("GET", spendAlertPath(sc, alId), Json {}, jsonValue(null))
+            if !aRes.flag("ok") { return aRes }
+            nRes := scopeName(sc)
+            if !nRes.flag("ok") { return nRes }
+            return Json { ok: true, resource: mapSpendAlert(accountId, sc, nRes.text("name"), aRes.get("body"), nowIso) }
+        }
+        if typeId == "admin-api-key" {
+            res := adminReq("GET", "/organization/admin_api_keys/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapAdminApiKey(accountId, res.get("body"), nowIso) }
+        }
+        return Json { ok: false, error: "OpenAI plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+
+        if outputKey == "modelId" && typeId == "model" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "jobId" && typeId == "fine-tuning-job" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "batchId" && typeId == "batch" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "fileId" && typeId == "file" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "vectorStoreId" && typeId == "vector-store" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "containerId" && typeId == "container" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "evalId" && typeId == "eval" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "projectId" && typeId == "project" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "userId" && typeId == "organization-user" { return ClientReply.Ok(jsonValue(extId)) }
+        if outputKey == "inviteId" && typeId == "invite" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "project-api-key" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            if outputKey == "apiKeyId" { return ClientReply.Ok(jsonValue(sp.text("keyId"))) }
+            if outputKey == "projectId" { return ClientReply.Ok(jsonValue(sp.text("projectId"))) }
+        }
+        if typeId == "project-user" || typeId == "project-service-account" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            if outputKey == "projectId" { return ClientReply.Ok(jsonValue(sp.text("projectId"))) }
+            if outputKey == "userId" || outputKey == "serviceAccountId" { return ClientReply.Ok(jsonValue(sp.text("keyId"))) }
+        }
+        if typeId == "project-rate-limit" && outputKey == "rateLimitId" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(sp.text("keyId")))
+        }
+        if typeId == "spend-alert" && outputKey == "alertId" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(sp.text("keyId")))
+        }
+        if typeId == "admin-api-key" && outputKey == "adminKeyId" { return ClientReply.Ok(jsonValue(extId)) }
+
+        gRes := getResourceInternal(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        fKey := outputFieldFor(typeId, outputKey)
+        if fKey != "" {
+            return ClientReply.Ok(jsonValue(gRes.get("resource").get("fields").text(fKey)))
+        }
+        return ClientReply.Err("OpenAI plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        gRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        fields := gRes.get("resource").get("fields")
+
+        if resourceTypeId == "fine-tuning-job" {
+            st := fields.text("status")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: dashStr(st), variant: statVariant(st) },
+                Json { label: "Base Model", value: dashStr(fields.text("model")) },
+                Json { label: "Trained Tokens", value: formatNumberCommas(numOrZero(fields.get("trainedTokens"))) }
+            ]))
+        }
+        if resourceTypeId == "batch" {
+            st := fields.text("status")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: dashStr(st), variant: statVariant(st) },
+                Json { label: "Requests", value: "" + numOrZero(fields.get("requestsCompleted")) + " / " + numOrZero(fields.get("requestsTotal")) },
+                Json { label: "Failed", value: "" + numOrZero(fields.get("requestsFailed")) }
+            ]))
+        }
+        if resourceTypeId == "vector-store" {
+            st := fields.text("status")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: dashStr(st), variant: statVariant(st) },
+                Json { label: "Files", value: "" + numOrZero(fields.get("filesTotal")) },
+                Json { label: "Storage", value: formatByteValue(fields.get("usageBytes")) }
+            ]))
+        }
+        if resourceTypeId == "file" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Purpose", value: dashStr(fields.text("purpose")) },
+                Json { label: "Size", value: formatByteValue(fields.get("bytes")) }
+            ]))
+        }
+        if resourceTypeId == "project" {
+            st := fields.text("status")
+            created := dashStr(fields.text("createdAt"))
+            createdDay := len(created) >= 10 ? substring(created, 0, 10) : created
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: dashStr(st), variant: statVariant(st) },
+                Json { label: "Created", value: createdDay }
+            ]))
+        }
+        if resourceTypeId == "project-rate-limit" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Requests / min", value: formatNumberCommas(numOrZero(fields.get("maxRequestsPerMinute"))) },
+                Json { label: "Tokens / min", value: formatNumberCommas(numOrZero(fields.get("maxTokensPerMinute"))) }
+            ]))
+        }
+        if resourceTypeId == "spend-limit" {
+            enf := fields.text("enforcement")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Monthly Limit", value: "$" + formatNumberCommas(numOrZero(fields.get("amountUsd"))) },
+                Json {
+                    label: "Enforcement",
+                    value: dashStr(enf),
+                    variant: enf == "enforcing" ? "status-error" : "status-healthy"
+                }
+            ]))
+        }
+        if resourceTypeId == "spend-alert" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Threshold", value: "$" + formatNumberCommas(numOrZero(fields.get("thresholdUsd"))) },
+                Json { label: "Recipients", value: "" + parseRecipients(fields.text("recipients")).length }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderOpenAiDetail(resource))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderOpenAiSidebarItem(resource)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentResId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+
+        if typeId == "fine-tuning-job" {
+            mRes := fetchModels()
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            fRes := dataGetAll("/files", Json { purpose: "fine-tune", order: "desc" }, 1000, 3, true)
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+
+            var rawBase: Json[] = []
+            for m in mRes.rows("items") {
+                mid := m.text("id")
+                if !startsWith(mid, "ft:") {
+                    rawBase.push(Json { id: mid, label: mid })
+                }
+            }
+            baseModels := sorted(rawBase, (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+
+            var fileOptions: Json[] = []
+            for f in fRes.rows("items") {
+                fid := f.text("id")
+                fname := f.text("filename") != "" ? f.text("filename") : fid
+                fileOptions.push(Json { id: fid, label: fname + " (" + formatByteValue(f.get("bytes")) + ")" })
+            }
+
+            var modelField = Json {
+                key: "model",
+                label: "Base Model",
+                kind: "select",
+                required: true,
+                options: baseModels,
+                description: "Model to fine-tune. Not every base model is eligible."
+            }
+            if baseModels.length > 0 { modelField = modelField.set("defaultValue", jsonValue(baseModels[0].text("id"))) }
+
+            var trainField = Json {
+                key: "training_file",
+                label: "Training File",
+                kind: "select",
+                required: true,
+                options: fileOptions,
+                description: "A JSONL file already uploaded with purpose `fine-tune`. Upload one from the OpenAI dashboard if the list is empty."
+            }
+            if fileOptions.length > 0 { trainField = trainField.set("defaultValue", jsonValue(fileOptions[0].text("id"))) }
+
+            var valOpts: Json[] = [Json { id: "", label: "None" }]
+            for fo in fileOptions { valOpts.push(fo) }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    modelField,
+                    trainField,
+                    Json {
+                        key: "validation_file",
+                        label: "Validation File",
+                        kind: "select",
+                        required: false,
+                        options: valOpts,
+                        defaultValue: ""
+                    },
+                    Json {
+                        key: "suffix",
+                        label: "Model Name Suffix",
+                        kind: "text",
+                        required: false,
+                        description: "Appended to the resulting model id. Up to 64 characters.",
+                        placeholder: "support-bot"
+                    },
+                    Json {
+                        key: "seed",
+                        label: "Seed",
+                        kind: "number",
+                        required: false,
+                        description: "Set for reproducible runs. Left blank, OpenAI picks one."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "batch" {
+            fRes := dataGetAll("/files", Json { purpose: "batch", order: "desc" }, 1000, 3, true)
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            var fileOptions: Json[] = []
+            for f in fRes.rows("items") {
+                fid := f.text("id")
+                fname := f.text("filename") != "" ? f.text("filename") : fid
+                fileOptions.push(Json { id: fid, label: fname + " (" + formatByteValue(f.get("bytes")) + ")" })
+            }
+            var inField = Json {
+                key: "input_file_id",
+                label: "Input File",
+                kind: "select",
+                required: true,
+                options: fileOptions,
+                description: "A JSONL file uploaded with purpose `batch`, up to 200 MB."
+            }
+            if fileOptions.length > 0 { inField = inField.set("defaultValue", jsonValue(fileOptions[0].text("id"))) }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    inField,
+                    Json {
+                        key: "endpoint",
+                        label: "Endpoint",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "/v1/chat/completions",
+                        options: [
+                            Json { id: "/v1/responses", label: "/v1/responses" },
+                            Json { id: "/v1/chat/completions", label: "/v1/chat/completions" },
+                            Json { id: "/v1/embeddings", label: "/v1/embeddings" },
+                            Json { id: "/v1/completions", label: "/v1/completions" },
+                            Json { id: "/v1/moderations", label: "/v1/moderations" },
+                            Json { id: "/v1/images/generations", label: "/v1/images/generations" },
+                            Json { id: "/v1/images/edits", label: "/v1/images/edits" },
+                            Json { id: "/v1/videos", label: "/v1/videos" }
+                        ],
+                        description: "Every request in the file must target this endpoint."
+                    },
+                    Json {
+                        key: "completion_window",
+                        label: "Completion Window",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "24h",
+                        options: [Json { id: "24h", label: "24 hours" }],
+                        description: "24h is the only window the API accepts today."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "vector-store" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "support-faq" },
+                    Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "What this store is for" },
+                    Json {
+                        key: "expires_after_days",
+                        label: "Expire After (days idle)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        maxValue: 365,
+                        description: "Deletes the store this many days after it was last used. Leave blank to keep it forever."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "container" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "analysis-sandbox" },
+                    Json {
+                        key: "memory_limit",
+                        label: "Memory Limit",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "1g",
+                        options: [
+                            Json { id: "1g", label: "1 GB" },
+                            Json { id: "4g", label: "4 GB" },
+                            Json { id: "16g", label: "16 GB" },
+                            Json { id: "64g", label: "64 GB" }
+                        ]
+                    },
+                    Json {
+                        key: "expires_after_minutes",
+                        label: "Idle Expiry (minutes)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        description: "Minutes of inactivity before the container is torn down."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "project" {
+            var resOpts: Json[] = [Json { id: "", label: "Organization default" }]
+            for r in projectResidencies() { resOpts.push(r) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Project Name",
+                        kind: "text",
+                        required: true,
+                        description: "Appears in usage and cost reports. Projects can be archived, never deleted.",
+                        placeholder: "production"
+                    },
+                    Json {
+                        key: "residency",
+                        label: "Data Residency",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        options: resOpts,
+                        description: "Where the project's data is stored and processed. Your organization must have access to the region, and it cannot be changed after creation."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "project-user" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            uRes := fetchOrganizationUsers()
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            parentPid := parentProjectId(parentResId)
+
+            var projOpts: Json[] = []
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                pname := p.text("name") != "" ? p.text("name") : pid
+                projOpts.push(Json { id: pid, label: pname, description: pid })
+            }
+            projField := parentPid != "" ?
+                Json { key: "project_id", label: "Project", kind: "text", required: true, hidden: true, defaultValue: parentPid } :
+                Json { key: "project_id", label: "Project", kind: "select", required: true, options: projOpts }
+
+            var userOpts: Json[] = []
+            for u in uRes.rows("items") {
+                if u.get("is_service_account").kind() == "boolean" && u.flag("is_service_account") { continue }
+                uid := u.text("id")
+                uname := u.text("name") != "" ? u.text("name") : (u.text("email") != "" ? u.text("email") : uid)
+                var opt = Json { id: uid, label: uname }
+                if u.text("email") != "" { opt = opt.set("description", jsonValue(u.text("email"))) }
+                userOpts.push(opt)
+            }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    projField,
+                    Json {
+                        key: "user_id",
+                        label: "Member",
+                        kind: "select",
+                        required: true,
+                        options: userOpts,
+                        description: "Only existing organization members can be added. Invite new people from Invites first."
+                    },
+                    Json {
+                        key: "role",
+                        label: "Project Role",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "member",
+                        options: [
+                            Json { id: "member", label: "Member" },
+                            Json { id: "owner", label: "Owner" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "spend-limit" || typeId == "spend-alert" {
+            pRes := fetchActiveProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            var scopeOpts: Json[] = [Json { id: orgScope(), label: "Whole organization" }]
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                pname := p.text("name") != "" ? p.text("name") : pid
+                scopeOpts.push(Json { id: pid, label: pname, description: pid })
+            }
+            parentPid := parentProjectId(parentResId)
+            defaultScope := parentPid != "" ? parentPid : orgScope()
+
+            if typeId == "spend-limit" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "scope",
+                            label: "Applies To",
+                            kind: "select",
+                            required: true,
+                            defaultValue: defaultScope,
+                            options: scopeOpts,
+                            description: "One hard limit per organization and per project. Creating one where a limit already exists replaces it."
+                        },
+                        Json {
+                            key: "amount_usd",
+                            label: "Monthly Limit (USD)",
+                            kind: "number",
+                            required: true,
+                            minValue: 0.01,
+                            stepValue: 1,
+                            placeholder: "500",
+                            description: "Requests are refused once spend reaches this amount in a calendar month."
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "scope",
+                        label: "Applies To",
+                        kind: "select",
+                        required: true,
+                        defaultValue: defaultScope,
+                        options: scopeOpts
+                    },
+                    Json {
+                        key: "threshold_usd",
+                        label: "Threshold (USD)",
+                        kind: "number",
+                        required: true,
+                        minValue: 0,
+                        stepValue: 1,
+                        placeholder: "250",
+                        description: "Email when spend for the calendar month crosses this amount."
+                    },
+                    Json {
+                        key: "recipients",
+                        label: "Recipients",
+                        kind: "string-list",
+                        required: true,
+                        placeholder: "finance@example.com",
+                        addLabel: "+ Add recipient"
+                    },
+                    Json {
+                        key: "subject_prefix",
+                        label: "Subject Prefix",
+                        kind: "text",
+                        required: false,
+                        placeholder: "[OpenAI]"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "invite" {
+            var projOpts: Json[] = [Json { id: "", label: "Default project" }]
+            if hasAdminKey {
+                pRes := fetchActiveProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                for p in pRes.rows("items") {
+                    pid := p.text("id")
+                    pname := p.text("name") != "" ? p.text("name") : pid
+                    projOpts.push(Json { id: pid, label: pname })
+                }
+            }
+            parentPid := parentProjectId(parentResId)
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "email", label: "Email", kind: "text", required: true, placeholder: "teammate@example.com" },
+                    Json {
+                        key: "role",
+                        label: "Organization Role",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "reader",
+                        options: [
+                            Json { id: "reader", label: "Reader" },
+                            Json { id: "owner", label: "Owner" }
+                        ]
+                    },
+                    Json {
+                        key: "project_id",
+                        label: "Grant Access To",
+                        kind: "select",
+                        required: false,
+                        defaultValue: parentPid,
+                        options: projOpts,
+                        description: "Project membership granted the moment the invite is accepted. Leave on the default project to keep OpenAI's legacy behaviour."
+                    },
+                    Json {
+                        key: "project_role",
+                        label: "Project Role",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "member",
+                        options: [
+                            Json { id: "member", label: "Member" },
+                            Json { id: "owner", label: "Owner" }
+                        ],
+                        showWhen: Json { fieldKey: "project_id", fieldValuesNot: [""] }
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("OpenAI plugin: no create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        nowIso := isoFromMillis(now())
+
+        if typeId == "fine-tuning-job" {
+            var body = Json {
+                model: fields.text("model"),
+                training_file: fields.text("training_file")
+            }
+            if fields.text("validation_file") != "" { body = body.set("validation_file", jsonValue(fields.text("validation_file"))) }
+            if fields.text("suffix") != "" { body = body.set("suffix", jsonValue(fields.text("suffix"))) }
+            seedVal := optNum(fields.get("seed"))
+            if seedVal.kind() == "number" { body = body.set("seed", seedVal) }
+            res := dataReq("POST", "/fine_tuning/jobs", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapFineTuningJob(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "batch" {
+            win := fields.text("completion_window") != "" ? fields.text("completion_window") : "24h"
+            body := Json {
+                input_file_id: fields.text("input_file_id"),
+                endpoint: fields.text("endpoint"),
+                completion_window: win
+            }
+            res := dataReq("POST", "/batches", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBatch(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "vector-store" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            daysVal := optNum(fields.get("expires_after_days"))
+            if daysVal.kind() == "number" && daysVal.asNum() > 0 {
+                body = body.set("expires_after", Json { anchor: "last_active_at", days: daysVal.asNum() })
+            }
+            res := dataReq("POST", "/vector_stores", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVectorStore(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "container" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("memory_limit") != "" { body = body.set("memory_limit", jsonValue(fields.text("memory_limit"))) }
+            minsVal := optNum(fields.get("expires_after_minutes"))
+            if minsVal.kind() == "number" && minsVal.asNum() > 0 {
+                body = body.set("expires_after", Json { anchor: "last_active_at", minutes: minsVal.asNum() })
+            }
+            res := dataReq("POST", "/containers", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapContainer(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "project" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("residency") != "" { body = body.set("residency", jsonValue(fields.text("residency"))) }
+            res := adminReq("POST", "/organization/projects", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapProject(accountId, res.get("body"), nowIso))
+        }
+
+        if typeId == "project-user" {
+            pid := fields.text("project_id")
+            uid := fields.text("user_id")
+            if pid == "" || uid == "" { return ClientReply.Err("Pick a project and a member", 0) }
+            role := fields.text("role") != "" ? fields.text("role") : "member"
+            uRes := adminReq("POST", "/organization/projects/" + pathEncode(pid) + "/users", Json {}, Json { user_id: uid, role })
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            pRes := adminReq("GET", "/organization/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapProjectUser(accountId, pid, pRes.get("body").text("name"), uRes.get("body"), nowIso))
+        }
+
+        if typeId == "spend-limit" {
+            sc := fields.text("scope") != "" ? fields.text("scope") : orgScope()
+            centsRes := dollarsToCents(fields.text("amount_usd"), "Monthly limit")
+            if !centsRes.flag("ok") { return ClientReply.Err(centsRes.text("error"), 0) }
+            lRes := adminReq("POST", spendLimitPath(sc), Json {}, Json {
+                threshold_amount: centsRes.num("cents"),
+                currency: "USD",
+                interval: "month"
+            })
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            nRes := scopeName(sc)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            return ClientReply.Ok(mapSpendLimit(accountId, sc, nRes.text("name"), lRes.get("body"), nowIso))
+        }
+
+        if typeId == "spend-alert" {
+            sc := fields.text("scope") != "" ? fields.text("scope") : orgScope()
+            bRes := buildSpendAlertBody(fields.text("threshold_usd"), fields.text("recipients"), fields.text("subject_prefix"))
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            aRes := adminReq("POST", spendAlertsPath(sc), Json {}, bRes.get("body"))
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            nRes := scopeName(sc)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            return ClientReply.Ok(mapSpendAlert(accountId, sc, nRes.text("name"), aRes.get("body"), nowIso))
+        }
+
+        if typeId == "invite" {
+            role := fields.text("role") != "" ? fields.text("role") : "reader"
+            var body = Json { email: fields.text("email"), role }
+            pid := fields.text("project_id")
+            if pid != "" {
+                pRole := fields.text("project_role") != "" ? fields.text("project_role") : "member"
+                body = body.set("projects", jsonValue([Json { id: pid, role: pRole }]))
+            }
+            res := adminReq("POST", "/organization/invites", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapInvite(accountId, res.get("body"), nowIso))
+        }
+
+        return ClientReply.Err("OpenAI plugin: cannot create type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        extId := externalIdOf(resourceId)
+        encId := pathEncode(extId)
+        nowIso := isoFromMillis(now())
+
+        if typeId == "vector-store" {
+            res := dataReq("POST", "/vector_stores/" + encId, Json {}, Json { name: fields.text("name") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVectorStore(accountId, res.get("body"), nowIso))
+        }
+        if typeId == "eval" {
+            res := dataReq("POST", "/evals/" + encId, Json {}, Json { name: fields.text("name") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapEval(accountId, res.get("body"), nowIso))
+        }
+        if typeId == "project" {
+            res := adminReq("POST", "/organization/projects/" + encId, Json {}, Json { name: fields.text("name") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapProject(accountId, res.get("body"), nowIso))
+        }
+        if typeId == "organization-user" {
+            res := adminReq("POST", "/organization/users/" + encId, Json {}, Json { role: fields.text("role") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganizationUser(accountId, res.get("body"), nowIso))
+        }
+        if typeId == "project-user" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pRes := adminReq("POST", "/organization/projects/" + pathEncode(sp.text("projectId")) + "/users/" + pathEncode(sp.text("keyId")), Json {}, Json { role: fields.text("role") })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+        if typeId == "project-service-account" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            role := fields.text("role")
+            if role == "member" || role == "owner" { body = body.set("role", jsonValue(role)) }
+            pRes := adminReq("POST", "/organization/projects/" + pathEncode(sp.text("projectId")) + "/service_accounts/" + pathEncode(sp.text("keyId")), Json {}, body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+        if typeId == "project-rate-limit" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            rlId := sp.text("keyId")
+            var body = Json {}
+            for pair in rateLimitFieldPairs() {
+                fKey := pair.text("field")
+                rawVal := fields.get(fKey)
+                if !rawVal.present() || rawVal.kind() == "null" { continue }
+                rawStr := trim(rawVal.asText())
+                if rawStr == "" { continue }
+                if !isWholeNumber(rawStr) {
+                    return ClientReply.Err("OpenAI plugin: " + fKey + " must be a whole number", 0)
+                }
+                n := parseNumber(rawStr)
+                if !finite(n) || n < 0 {
+                    return ClientReply.Err("OpenAI plugin: " + fKey + " must be a whole number", 0)
+                }
+                body = body.set(pair.text("apiKey"), jsonValue(n))
+            }
+            uRes := adminReq("POST", "/organization/projects/" + pathEncode(pid) + "/rate_limits/" + pathEncode(rlId), Json {}, body)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            pRes := adminReq("GET", "/organization/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapProjectRateLimit(accountId, pid, pRes.get("body").text("name"), uRes.get("body"), nowIso))
+        }
+        if typeId == "spend-limit" {
+            centsRes := dollarsToCents(fields.text("amountUsd"), "Monthly limit")
+            if !centsRes.flag("ok") { return ClientReply.Err(centsRes.text("error"), 0) }
+            lRes := adminReq("POST", spendLimitPath(extId), Json {}, Json {
+                threshold_amount: centsRes.num("cents"),
+                currency: "USD",
+                interval: "month"
+            })
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            nRes := scopeName(extId)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            return ClientReply.Ok(mapSpendLimit(accountId, extId, nRes.text("name"), lRes.get("body"), nowIso))
+        }
+        if typeId == "spend-alert" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            sc := sp.text("projectId")
+            alId := sp.text("keyId")
+            bRes := buildSpendAlertBody(fields.text("thresholdUsd"), fields.text("recipients"), fields.text("subjectPrefix"))
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            aRes := adminReq("POST", spendAlertPath(sc, alId), Json {}, bRes.get("body"))
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            nRes := scopeName(sc)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            return ClientReply.Ok(mapSpendAlert(accountId, sc, nRes.text("name"), aRes.get("body"), nowIso))
+        }
+
+        return ClientReply.Err("OpenAI plugin: cannot update type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        extId := externalIdOf(resourceId)
+        encId := pathEncode(extId)
+
+        if typeId == "file" {
+            res := dataReq("DELETE", "/files/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "vector-store" {
+            res := dataReq("DELETE", "/vector_stores/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "container" {
+            res := dataReq("DELETE", "/containers/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "eval" {
+            res := dataReq("DELETE", "/evals/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "invite" {
+            res := adminReq("DELETE", "/organization/invites/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "organization-user" {
+            res := adminReq("DELETE", "/organization/users/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-api-key" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := adminReq("DELETE", "/organization/projects/" + pathEncode(sp.text("projectId")) + "/api_keys/" + pathEncode(sp.text("keyId")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-user" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := adminReq("DELETE", "/organization/projects/" + pathEncode(sp.text("projectId")) + "/users/" + pathEncode(sp.text("keyId")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-service-account" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := adminReq("DELETE", "/organization/projects/" + pathEncode(sp.text("projectId")) + "/service_accounts/" + pathEncode(sp.text("keyId")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "spend-limit" {
+            res := adminReq("DELETE", spendLimitPath(extId), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "spend-alert" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := adminReq("DELETE", spendAlertPath(sp.text("projectId"), sp.text("keyId")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "admin-api-key" {
+            res := adminReq("DELETE", "/organization/admin_api_keys/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("OpenAI plugin: cannot delete type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        encId := pathEncode(extId)
+
+        if typeId == "fine-tuning-job" {
+            verb := actionId == "cancel-fine-tuning-job" ? "cancel" :
+                (actionId == "pause-fine-tuning-job" ? "pause" :
+                (actionId == "resume-fine-tuning-job" ? "resume" : ""))
+            if verb != "" {
+                res := dataReq("POST", "/fine_tuning/jobs/" + encId + "/" + verb, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "batch" && actionId == "cancel-batch" {
+            res := dataReq("POST", "/batches/" + encId + "/cancel", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "model" && actionId == "delete-fine-tuned-model" {
+            if !startsWith(extId, "ft:") {
+                return ClientReply.Err("OpenAI plugin: \"" + extId + "\" is a base model. Only fine-tuned models (ft:…) owned by your organization can be deleted.", 0)
+            }
+            res := dataReq("DELETE", "/models/" + encId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project" && actionId == "archive-project" {
+            res := adminReq("POST", "/organization/projects/" + encId + "/archive", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("OpenAI plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if !hasAdminKey { return ClientReply.Err(adminGuard, 0) }
+
+        endMsVal := optNum(timeRange.get("endMs"))
+        endMs := endMsVal.kind() == "number" ? endMsVal.asNum() : now()
+        startMsVal := optNum(timeRange.get("startMs"))
+        startMs := startMsVal.kind() == "number" ? startMsVal.asNum() : endMs - 7 * 24 * 60 * 60 * 1000
+        startTime := floor(startMs / 1000)
+        endTime := ceil(endMs / 1000)
+        spanDays := max(1, ceil((endTime - startTime) / 86400))
+        extId := externalIdOf(resourceId)
+
+        var filterName = ""
+        var filterVal = ""
+        if resourceTypeId == "model" {
+            filterName = "models"
+            filterVal = extId
+        } else if resourceTypeId == "project-api-key" {
+            filterName = "api_key_ids"
+            if contains(extId, ":") {
+                sp := splitApiKeyId(extId)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                filterVal = sp.text("keyId")
+            } else {
+                filterVal = extId
+            }
+        } else if resourceTypeId == "organization-user" {
+            filterName = "user_ids"
+            filterVal = extId
+        } else if resourceTypeId == "project" {
+            filterName = "project_ids"
+            filterVal = extId
+        } else if resourceTypeId == "vector-store" {
+            filterName = "vector_store_ids"
+            filterVal = extId
+        }
+        if filterName == "" { return ClientReply.Ok(jsonValue([])) }
+
+        hourly := spanDays <= 7
+        bucketWidth := hourly ? "1h" : "1d"
+        limitVal := hourly ? min(168, spanDays * 24) : min(31, spanDays)
+        query := Json {
+            start_time: startTime,
+            end_time: endTime,
+            bucket_width: bucketWidth,
+            limit: limitVal
+        }.set(filterName, jsonValue([filterVal]))
+
+        var matching: Json[] = []
+        for ep in usageEndpoints() {
+            var accepts = false
+            for flt in ep.rows("filters") {
+                if flt.asText() == filterName { accepts = true }
+            }
+            if accepts { matching.push(ep) }
+        }
+
+        var usage: Json[] = []
+        for ep in matching {
+            primary := ep.flag("core") || matching.length == 1
+            bRes := adminBuckets("/organization/usage/" + ep.text("path"), query, 10, true)
+            if !bRes.flag("ok") {
+                if primary { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                continue
+            }
+            for s in usageSeries(ep, bRes.rows("items"), primary) {
+                usage.push(s)
+            }
+        }
+
+        if resourceTypeId == "project" {
+            cQuery := Json {
+                start_time: startTime,
+                end_time: endTime,
+                bucket_width: "1d",
+                limit: min(180, spanDays),
+                project_ids: [extId]
+            }
+            cRes := adminBuckets("/organization/costs", cQuery, 10, true)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            var pts: Json[] = []
+            for bucket in cRes.rows("items") {
+                var total = 0
+                for item in bucket.rows("results") {
+                    amtObj := item.get("amount")
+                    if amtObj.kind() == "object" {
+                        v := optNum(amtObj.get("value"))
+                        if v.kind() == "number" { total = total + v.asNum() }
+                    }
+                }
+                pts.push(Json { timestamp: numOrZero(bucket.get("start_time")) * 1000, value: total })
+            }
+            var out: Json[] = [Json { label: "Cost", unit: "USD", points: pts }]
+            for s in usage { out.push(s) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        return ClientReply.Ok(jsonValue(usage))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+        params := options.kind() == "object" ? options : Json {}
+        extId := externalIdOf(resourceId)
+        tailVal := optNum(params.get("tailLines"))
+        tail := tailVal.kind() == "number" ? tailVal.asNum() : 100
+        limitVal := min(max(tail, 1), 100)
+
+        var query = Json { limit: limitVal }
+        if typeId == "project" {
+            query = query.set("project_ids[]", jsonValue([extId]))
+        } else if typeId == "organization-user" {
+            query = query.set("actor_ids[]", jsonValue([extId]))
+        } else if typeId == "project-service-account" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            query = query.set("actor_ids[]", jsonValue([sp.text("keyId")]))
+        } else if typeId == "project-api-key" {
+            var keyId = extId
+            if contains(extId, ":") {
+                sp := splitApiKeyId(extId)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                keyId = sp.text("keyId")
+            }
+            query = query.set("resource_ids[]", jsonValue([keyId]))
+        } else {
+            return ClientReply.Err("OpenAI plugin: no audit log for type \"" + typeId + "\"", 0)
+        }
+
+        res := adminReq("GET", "/organization/audit_logs", query, jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 400 || st == 403 {
+                msg := "OpenAI did not return the audit log. Audit logging has to be enabled once by an organization owner under Settings → Organization → Data controls → Audit logging, and only events after that are recorded.\n" + res.text("error") + "\n"
+                return ClientReply.Ok(Json {
+                    text: msg,
+                    containers: ["audit log"],
+                    activeContainer: "audit log"
+                })
+            }
+            return ClientReply.Err(res.text("error"), st)
+        }
+
+        checked := requireListPage(res.get("body"), "OpenAI", "/organization/audit_logs", "data")
+        if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+        events := reversed(checked.rows("items"))
+        var lines: string[] = []
+        for ev in events { lines.push(formatAuditLog(ev)) }
+        if lines.length == 0 {
+            lines.push("No audit log events for this resource.")
+        }
+        return ClientReply.Ok(Json {
+            text: join(lines, "\n") + "\n",
+            containers: ["audit log"],
+            activeContainer: "audit log"
+        })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        if !hasAdminKey {
+            return ClientReply.Err(costSetupErrorMessage(), 0)
+        }
+        startTime := dayStartUnix(costRange.text("fromDate"))
+        endTime := dayStartUnix(costRange.text("toDate")) + 86400
+        days := max(1, round((endTime - startTime) / 86400))
+        baseQuery := Json {
+            start_time: startTime,
+            end_time: endTime,
+            bucket_width: "1d",
+            limit: min(180, days)
+        }
+        groupedQuery := baseQuery.set("group_by", jsonValue(["line_item", "project_id"]))
+        var res = adminBuckets("/organization/costs", groupedQuery, 400, false)
+        if !res.flag("ok") {
+            if isRefusedStatus(res.num("status")) {
+                res = adminBuckets("/organization/costs", baseQuery, 400, false)
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+
+        var rows: Json[] = []
+        for bucket in res.rows("items") {
+            iso := isoFromMillis(numOrZero(bucket.get("start_time")) * 1000)
+            date := len(iso) >= 10 ? substring(iso, 0, 10) : ""
+            for item in bucket.rows("results") {
+                amtObj := item.get("amount")
+                if amtObj.kind() != "object" { continue }
+                amtVal := optNum(amtObj.get("value"))
+                if amtVal.kind() != "number" || amtVal.asNum() == 0 { continue }
+                curr := amtObj.text("currency") != "" ? toUpper(amtObj.text("currency")) : "USD"
+                var row = Json {
+                    date,
+                    currency: curr,
+                    amount: amtVal.asNum()
+                }
+                lineItem := item.text("line_item")
+                if lineItem != "" { row = row.set("service", jsonValue(lineItem)) }
+                projId := item.text("project_id")
+                if projId != "" { row = row.set("tags", Json { project_id: projId }) }
+                parsed := parseOpenAiLineItem(lineItem)
+                var aiTags = Json { provider: "openai" }
+                if parsed.text("model") != "" { aiTags = aiTags.set("model", jsonValue(parsed.text("model"))) }
+                if parsed.text("tokenType") != "" { aiTags = aiTags.set("tokenType", jsonValue(parsed.text("tokenType"))) }
+                rows.push(withAiCostTags(row, aiTags))
+            }
+        }
+        return ClientReply.Ok(jsonValue(rows))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        extId := externalIdOf(resourceId)
+
+        if typeId == "project-service-account" && formatId == "service-account-api-key" {
+            sp := splitApiKeyId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            saId := sp.text("keyId")
+            name := keyNameStamp()
+            res := adminReq("POST", "/organization/projects/" + pathEncode(pid) + "/service_accounts/" + pathEncode(saId) + "/api_keys", Json {}, Json { name })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            created := res.get("body")
+            val := created.text("value")
+            if val == "" { return ClientReply.Err("OpenAI plugin: the API key was created but no value came back.", 0) }
+            exp := isoOfUnix(created.get("expires_at"))
+            return ClientReply.Ok(Json {
+                content: val,
+                filename: "openai-" + saId + "-api-key.txt",
+                mimeType: "text/plain",
+                fields: [
+                    Json { label: "API Key ID", value: created.text("id") },
+                    Json { label: "Name", value: created.text("name") != "" ? created.text("name") : name },
+                    Json { label: "Expires", value: exp != "" ? exp : "never" },
+                    Json { label: "API Key", value: val, sensitive: true, hint: "Only shown once" }
+                ],
+                warning: "Save this key now. OpenAI never returns it again; the key list only ever shows a redacted value."
+            })
+        }
+
+        if typeId != "project" || formatId != "service-account-key" {
+            return ClientReply.Err("OpenAI plugin: no credential format \"" + formatId + "\" for type \"" + typeId + "\"", 0)
+        }
+
+        name := keyNameStamp()
+        res := adminReq("POST", "/organization/projects/" + pathEncode(extId) + "/service_accounts", Json {}, Json { name })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        created := res.get("body")
+        keyObj := created.get("api_key")
+        val := keyObj.kind() == "object" ? keyObj.text("value") : ""
+        if val == "" {
+            return ClientReply.Err("OpenAI plugin: the service account was created but no API key came back. Check the project's key settings in the OpenAI dashboard.", 0)
+        }
+        return ClientReply.Ok(Json {
+            content: val,
+            filename: "openai-" + extId + "-service-account-key.txt",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Service Account", value: created.text("name") != "" ? created.text("name") : name },
+                Json { label: "Service Account ID", value: created.text("id") },
+                Json { label: "API Key ID", value: keyObj.text("id") },
+                Json { label: "API Key", value: val, sensitive: true, hint: "Only shown once" }
+            ],
+            warning: "Save this key now. OpenAI never shows it again."
+        })
+    })
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != "model" {
+            return ClientReply.Err("OpenAI plugin: cannot synthesize speech for type \"" + typeId + "\"", 0)
+        }
+        requested := payload.text("modelId") != "" ? payload.text("modelId") : externalIdOf(resourceId)
+        model := isTtsModel(requested) ? requested : defaultTtsModel()
+        voice := payload.text("voiceId") != "" ? payload.text("voiceId") : defaultVoice()
+        text := payload.text("text")
+
+        var body = Json {
+            model,
+            input: text,
+            voice,
+            response_format: "mp3"
+        }
+        if !isLegacyTtsModel(model) {
+            body = body.set("instructions", jsonValue("Speak clearly and naturally at a normal conversational pace."))
+        }
+
+        started := now()
+        url := apiBase() + "/audio/speech"
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json",
+            Accept: "audio/mpeg"
+        }
+        bodyStr := body.encode()
+
+        var status = 0
+        var audioBase64 = ""
+        var requestId = ""
+        var errText = ""
+
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: bodyStr, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err("OpenAI network error for /audio/speech", 0) }
+            status = resVal.num("status")
+            requestId = lowerHeaderLookup(resVal.get("headers"), "x-request-id")
+            if status < 200 || status >= 300 {
+                if resVal.text("body") != "" {
+                    errText = resVal.text("body")
+                } else if resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errText = decodedErr.present() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                } else {
+                    audioBase64 = utf8(resVal.text("body")).base64()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(bodyStr).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("OpenAI network error for /audio/speech", 0) }
+            status = res.num("status")
+            requestId = lowerHeaderLookup(res.get("headers"), "x-request-id")
+            audioBase64 = res.text("bodyBase64")
+            if status < 200 || status >= 300 {
+                decoded := fromBase64(audioBase64)
+                errText = decoded.present() ? decoded.text() : ""
+            }
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("OpenAI API error " + status + " for /audio/speech: " + errText, status)
+        }
+
+        elapsedMs := now() - started
+        characters := len(text)
+        note := isTtsModel(requested) ? "" : " · " + requested + " can't synthesize, used " + model
+        var out = Json {
+            audioBase64,
+            mimeType: "audio/mpeg",
+            fileName: "openai-" + voice + ".mp3",
+            summary: model + " · " + voice + " · " + formatNumberCommas(characters) + " characters · mp3 · " + elapsedMs + " ms" + note,
+            characters
+        }
+        if requestId != "" { out = out.set("requestId", jsonValue(requestId)) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != "model" {
+            return ClientReply.Err("OpenAI plugin: cannot transcribe audio for type \"" + typeId + "\"", 0)
+        }
+
+        requested := payload.text("modelId") != "" ? payload.text("modelId") : externalIdOf(resourceId)
+        model := isSttModel(requested) ? requested : defaultSttModel()
+        wantsVerbose := model == verboseJsonModel()
+        wantsDiarized := model == diarizeModel()
+        responseFormat := wantsVerbose ? "verbose_json" : (wantsDiarized ? "diarized_json" : "json")
+
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "audio/webm"
+        fileName := payload.text("fileName") != "" ? payload.text("fileName") : audioFileName(mimeType)
+        language := payload.text("language")
+
+        var parts: Json[] = [
+            Json {
+                kind: "file",
+                name: "file",
+                fileName,
+                contentType: mimeType,
+                dataBase64: payload.text("audioBase64")
+            },
+            Json { kind: "field", name: "model", value: model },
+            Json { kind: "field", name: "response_format", value: responseFormat }
+        ]
+        if language != "" && language != autoLanguage() {
+            parts.push(Json { kind: "field", name: "language", value: language })
+        }
+        if wantsVerbose {
+            parts.push(Json { kind: "field", name: "timestamp_granularities[]", value: "segment" })
+            parts.push(Json { kind: "field", name: "timestamp_granularities[]", value: "word" })
+        }
+
+        built := buildMultipartBody(parts)
+        bodyBytes := fromBase64(built.text("bodyBase64"))
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": built.text("contentType")
+        }
+        url := apiBase() + "/audio/transcriptions"
+
+        started := now()
+        var status = 0
+        var rawText = ""
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(reqObj, bodyBytes)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(built.text("bodyBase64")))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() { return ClientReply.Err("OpenAI network error for /audio/transcriptions", 0) }
+            status = resVal.num("status")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawText = decodedBody.present() ? decodedBody.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: built.text("bodyBase64"),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("OpenAI network error for /audio/transcriptions", 0) }
+            status = res.num("status")
+            decoded := fromBase64(res.text("bodyBase64"))
+            rawText = decoded.present() ? decoded.text() : ""
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("OpenAI API error " + status + " for /audio/transcriptions: " + rawText, status)
+        }
+        elapsedMs := now() - started
+        result := readJson(rawText)
+
+        var words: Json[] = []
+        if wantsVerbose {
+            for w in result.rows("words") {
+                if w.get("word").kind() != "string" { continue }
+                var wObj = Json { text: w.text("word") }
+                if w.get("start").kind() == "number" { wObj = wObj.set("start", w.get("start")) }
+                if w.get("end").kind() == "number" { wObj = wObj.set("end", w.get("end")) }
+                words.push(wObj)
+            }
+        }
+        if wantsDiarized {
+            for seg in result.rows("segments") {
+                if seg.get("text").kind() != "string" { continue }
+                var sObj = Json { text: seg.text("text") }
+                if seg.get("start").kind() == "number" { sObj = sObj.set("start", seg.get("start")) }
+                if seg.get("end").kind() == "number" { sObj = sObj.set("end", seg.get("end")) }
+                if seg.text("speaker") != "" { sObj = sObj.set("speaker", jsonValue(seg.text("speaker"))) }
+                words.push(sObj)
+            }
+        }
+
+        usageObj := result.get("usage")
+        usedSec := usageObj.kind() == "object" && usageObj.text("type") == "duration" ? optNum(usageObj.get("seconds")) : jsonValue(null)
+        durVal := result.get("duration").kind() == "number" ? result.get("duration") : usedSec
+        hasDuration := durVal.kind() == "number"
+        detLang := detectedLanguage(result)
+
+        var summaryParts: string[] = [model]
+        if hasDuration { summaryParts.push(fixed(durVal.asNum(), 1) + " s of audio") }
+        if wantsVerbose && words.length > 0 { summaryParts.push("" + words.length + " word timings") }
+        if wantsDiarized && words.length > 0 { summaryParts.push("" + words.length + " speaker segments") }
+        if !wantsVerbose && !wantsDiarized { summaryParts.push("no timings (only whisper-1 returns them)") }
+        summaryParts.push("" + elapsedMs + " ms")
+
+        var out = Json {
+            text: result.text("text"),
+            summary: join(summaryParts, " · ")
+        }
+        if detLang != "" { out = out.set("language", jsonValue(detLang)) }
+        if hasDuration { out = out.set("durationSeconds", durVal) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

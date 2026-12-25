@@ -1,0 +1,65 @@
+import { includes } from "std/collections"
+import { strings } from "../../records"
+import { grantDuration } from "../../jit/grants"
+import { inputStyle, labelStyle, primary, secondary } from "../styles"
+import { toggleItem } from "../costs/form"
+import { pressedStyle } from "../operations"
+import { allowedDurations, requestBody } from "./model"
+
+export func AccessForm(instance: string, catalog: Json, busy: bool, submit: (body: string) => void, cancel: () => void) {
+    var owner = ""
+    var selected: string[] = []
+    var reason = ""
+    var duration = 60
+    durations := allowedDurations(catalog)
+    if owner != instance {
+        owner = instance
+        selected = []
+        reason = ""
+        duration = 60
+    }
+    if durations.length > 0 && !includes(durations,duration) { duration = durations[0] }
+    held := strings(catalog.rows("held"))
+    permissions := strings(catalog.rows("permissions"))
+    body := requestBody(catalog,selected,reason,duration)
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col">
+                <span class={labelStyle()}>Permissions</span>
+                <div class="max-h-48 overflow-y-auto border border-border rounded-lg p-2 grid grid-cols-2 gap-1">
+                    {permissions.map((permission,i) => (
+                        <label for={"access-permission-" + i} title={includes(held,permission) ? "Your role already grants this" : ""}
+                            class={"flex items-center gap-2 text-xs " + (includes(held,permission) ? "text-on-surface-faint" : "text-on-surface-secondary")}>
+                            <input id={"access-permission-" + i} ariaLabel={permission} type="checkbox" class="size-[13px] shrink-0"
+                                disabled={busy || includes(held,permission)} checked={includes(selected,permission)}
+                                onChange={(checked: bool) => {
+                                    if !busy && !includes(held,permission) && checked != includes(selected,permission) { selected = toggleItem(selected,permission) }
+                                }} />
+                            <span class="font-mono whitespace-normal">{permission}</span>
+                        </label>
+                    ))}
+                </div>
+            </div>
+            <div class="flex flex-col pb-1.5">
+                <label class={labelStyle()} for="access-reason">Why (this is what the approver reads, and what a reviewer reads later)</label>
+                <textarea id="access-reason" class={inputStyle()} rows={2} minLength={10} value={reason} disabled={busy}
+                    placeholder={"Restoring the prod database from last night's snapshot (INC-4417)"} onInput={(value: string) => { reason = value }} />
+            </div>
+            <div class="flex flex-col">
+                <span class={labelStyle()}>For how long</span>
+                <div class="flex items-center gap-1 flex-wrap">
+                    {durations.map((minutes) => (
+                        <button class={pressedStyle(duration == minutes)} ariaPressed={duration == minutes} disabled={busy}
+                            onClick={() => { duration = minutes }}>{grantDuration(minutes)}</button>
+                    ))}
+                </div>
+            </div>
+            <div class="flex items-center gap-2">
+                <button class={primary()} disabled={busy || body == ""} onClick={() => { if !busy && body != "" { submit(body) } }}>
+                    {busy ? "Requesting…" : "Request"}
+                </button>
+                <button class={secondary()} disabled={busy} onClick={cancel}>Cancel</button>
+            </div>
+        </div>
+    )
+}

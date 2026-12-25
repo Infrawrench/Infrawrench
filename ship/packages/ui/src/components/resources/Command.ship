@@ -1,0 +1,99 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { focusControl } from "std/app"
+import { ProviderField } from "./ProviderField"
+import { ResourceInput, changeInput, inputError, inputPayload, inputValue, resourceInputs, visibleInputs } from "./form"
+import { executeResourceCommand } from "./actions"
+
+export func Command(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, close: (refresh: bool, message: string) => void) {
+    var current = ""
+    var inputs: ResourceInput[] = []
+    var saving = false
+    var submit = false
+    var issue = ""
+    node := jsonField(target,"node")
+    account := jsonField(target,"accountId")
+    action := jsonField(node,"action")
+    plugin := jsonField(action,"type") == "plugin-action"
+    blocked := jsonField(action,"blocked") == "true"
+    danger := jsonField(action,"danger") == "true" || jsonField(action,"destructive") == "true" || jsonField(node,"variant") == "danger"
+    title := plugin ? jsonField(node,"label") : (jsonField(action,"title") == "" ? jsonField(action,"command") : jsonField(action,"title"))
+    description := plugin ? jsonField(action,"confirmMessage") : jsonField(action,"description")
+    confirm := plugin ? "Confirm" : (jsonField(action,"submitLabel") == "" ? "Submit" : jsonField(action,"submitLabel"))
+    if current != instance {
+        current = instance
+        saving = false
+        issue = ""
+        inputs = resourceInputs(jsonSubArray(action,"fields"),"")
+        submit = plugin && !danger && description == "" && !blocked
+        initial := visibleInputs(inputs,false)
+        if initial.length > 0 && !blocked { focusControl("resource-field-" + initial[0].key) }
+    }
+    if submit && !blocked && !saving {
+        submit = false
+        problem := inputError(inputs)
+        if problem != "" {
+            issue = problem
+        } else {
+            issue = ""
+            saving = true
+            changeBusy(true)
+            values := inputPayload(inputs,false)
+            spawn (() => {
+                responseIssue := executeResourceCommand(org,token,target,values)
+                if current != instance { return }
+                saving = false
+                changeBusy(false)
+                if responseIssue != "" {
+                    issue = responseIssue
+                } else {
+                    inputs = []
+                    close(true,jsonField(action,"successMessage"))
+                }
+            })()
+        }
+    }
+    regular := visibleInputs(inputs,false)
+    code := visibleInputs(inputs,true)
+    split := !blocked && code.length > 0
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center p-4">
+            <div class="absolute inset-0" onClick={() => { if !saving { inputs = []; close(false,"") } }} />
+            <div class={split ? "bg-surface border border-border-strong rounded-lg shadow-xl flex flex-col w-[1100px] h-[640px] max-w-full max-h-full overflow-hidden" : "bg-surface border border-border-strong rounded-lg shadow-xl flex flex-col w-[576px] max-w-full max-h-full"}>
+                <div class={blocked || (regular.length == 0 && !split) ? "px-5 py-4 shrink-0 flex flex-col" : "px-5 py-4 shrink-0 border-b border-border/60 flex flex-col"}>
+                    <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                    {description != "" ? (
+                        <span class={jsonField(action,"descriptionVariant") == "error" ? "mt-2 rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger whitespace-normal" : "text-xs text-on-surface-muted mt-1.5 whitespace-normal"}>{description}</span>
+                    ) : null}
+                </div>
+                {!blocked && (regular.length > 0 || split) ? (
+                    <div class={split ? "flex flex-1 min-h-0 overflow-hidden" : "flex min-h-0 overflow-y-auto"}>
+                        {regular.length > 0 ? (
+                            <div class={split ? "w-[440px] shrink-0 overflow-y-auto px-5 py-4 border-r border-border flex flex-col gap-4" : "flex-1 px-5 py-4 flex flex-col gap-4"}>
+                                {regular.map((item) => (
+                                    <ProviderField prices="" filter={inputValue(inputs,jsonField(item.field,"filterByFieldKey"))} instance={instance} org={org} token={token} account={account} input={item} region={inputValue(inputs,jsonField(item.field,"scopeFromFieldKey"))} locked={saving}
+                                        edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
+                                ))}
+                            </div>
+                        ) : null}
+                        {split ? (
+                            <div class="flex flex-col flex-1 min-w-0 min-h-0">
+                                {code.map((item) => (
+                                    <ProviderField prices="" filter={inputValue(inputs,jsonField(item.field,"filterByFieldKey"))} instance={instance} org={org} token={token} account={account} input={item} region="" locked={saving}
+                                        edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
+                                ))}
+                            </div>
+                        ) : null}
+                    </div>
+                ) : null}
+                {issue != "" ? (<span class="text-xs text-danger px-5 py-2 whitespace-normal" role="alert">{issue}</span>) : null}
+                <div class="flex items-center justify-end gap-2 px-5 py-3 border-t border-border shrink-0">
+                    <button disabled={saving} class="px-3 py-1.5 rounded text-xs text-on-surface-secondary hover:bg-surface-overlay" onClick={() => { inputs = []; close(false,"") }}>{blocked ? "Close" : "Cancel"}</button>
+                    {!blocked ? (
+                        <button disabled={saving} class={danger ? "px-3 py-1.5 rounded text-xs bg-danger text-white hover:bg-danger/80" : "px-3 py-1.5 rounded text-xs bg-accent text-on-accent hover:bg-accent-hover"}
+                            onClick={() => { if !saving { submit = true } }}>{saving ? "Working…" : confirm}</button>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

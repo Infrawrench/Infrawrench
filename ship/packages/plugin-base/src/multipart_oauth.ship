@@ -1,0 +1,275 @@
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { randomBytesHex } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { finite } from "std/math"
+import { trim, split, join, len, substring, startsWith, endsWith, replace, toLower } from "std/str"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { includes } from "std/collections"
+
+func sanitizeHeaderValue(value: string) string {
+    var out = replace(value, "\"", "")
+    out = replace(out, "\r", "")
+    return replace(out, "\n", "")
+}
+
+// Encode parts into a multipart/form-data body returning Json { contentType, bodyBase64 }.
+export func buildMultipartBody(parts: Json[]) Json {
+    boundary := "----infrawrench" + randomBytesHex(12)
+    var chunks: Bytes[] = []
+
+    for part in parts {
+        if part.kind() != "object" { continue }
+        name := sanitizeHeaderValue(part.text("name"))
+        if part.text("kind") == "field" {
+            chunks.push(utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + part.text("value") + "\r\n"))
+            continue
+        }
+
+        fileName := sanitizeHeaderValue(part.text("fileName"))
+        contentType := sanitizeHeaderValue(part.text("contentType") != "" ? part.text("contentType") : "application/octet-stream")
+        chunks.push(utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"; filename=\"" + fileName + "\"\r\nContent-Type: " + contentType + "\r\n\r\n"))
+        if part.get("dataBase64").kind() == "string" {
+            decoded := fromBase64(part.text("dataBase64"))
+            chunks.push(decoded.present() ? decoded : utf8(""))
+        } else if part.get("data").kind() == "string" {
+            chunks.push(utf8(part.text("data")))
+        } else {
+            chunks.push(utf8(part.text("value")))
+        }
+        chunks.push(utf8("\r\n"))
+    }
+
+    chunks.push(utf8("--" + boundary + "--\r\n"))
+    body := concatBytes(chunks)
+    return Json {
+        contentType: "multipart/form-data; boundary=" + boundary,
+        bodyBase64: body.present() ? body.base64() : ""
+    }
+}
+
+// Reserved credential key holding serialized OAuthGrantState.
+export func oauthCredentialKey() string {
+    return "__oauth"
+}
+
+// Parse the OAuth grant state out of a credential set, or null for pasted credentials.
+export func readOAuthGrantState(credentials: Json) Json {
+    if credentials.kind() != "object" { return jsonValue(null) }
+    rawVal := credentials.get(oauthCredentialKey())
+    if !rawVal.present() { return jsonValue(null) }
+    if rawVal.kind() == "object" {
+        if rawVal.get("v").kind() == "number" && rawVal.num("v") == 1 {
+            return rawVal
+        }
+        return jsonValue(null)
+    }
+    if rawVal.kind() != "string" { return jsonValue(null) }
+    raw := rawVal.asText()
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() == "object" && parsed.get("v").kind() == "number" && parsed.num("v") == 1 {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+// Normalize an OAuth token endpoint JSON response.
+export func parseOAuthTokenResponse(body: Json, nowMs: number) Json {
+    if body.kind() != "object" || body.get("access_token").kind() != "string" || body.text("access_token") == "" {
+        return Json {
+            error: "The provider's token response had no access token.",
+            status: 200,
+            invalidGrant: false
+        }
+    }
+    accessToken := body.text("access_token")
+    var out = Json { accessToken, raw: body }
+
+    refreshVal := body.get("refresh_token")
+    if refreshVal.kind() == "string" && refreshVal.asText() != "" {
+        out = out.set("refreshToken", jsonValue(refreshVal.asText()))
+    }
+
+    expVal := body.get("expires_in")
+    var expiresIn = 0
+    if expVal.kind() == "number" {
+        expiresIn = expVal.asNum()
+    } else if expVal.kind() == "string" && trim(expVal.asText()) != "" {
+        parsedExp := readJson(trim(expVal.asText()))
+        if parsedExp.kind() == "number" {
+            expiresIn = parsedExp.asNum()
+        }
+    }
+    if finite(expiresIn) && expiresIn > 0 {
+        baseNow := finite(nowMs) ? nowMs : now()
+        out = out.set("expiresAt", jsonValue(baseNow + expiresIn * 1000))
+    }
+
+    scopeVal := body.get("scope")
+    if scopeVal.kind() == "string" {
+        out = out.set("scope", jsonValue(scopeVal.asText()))
+    } else if scopeVal.kind() == "array" {
+        var scopes: string[] = []
+        for item in scopeVal.list() {
+            scopes.push(item.asText())
+        }
+        out = out.set("scope", jsonValue(join(scopes, " ")))
+    }
+
+    tokenTypeVal := body.get("token_type")
+    if tokenTypeVal.kind() == "string" {
+        out = out.set("tokenType", jsonValue(tokenTypeVal.asText()))
+    }
+
+    return out
+}
+
+// Deploy field descriptor helper.
+export func deployField(key: string, label: string, opts: Json) Json {
+    kind := opts.text("kind") == "" ? "string" : opts.text("kind")
+    required := opts.get("required").kind() == "boolean" ? opts.flag("required") : false
+    base := Json { key, label, kind, required }
+    return opts.kind() == "object" ? opts.merge(base) : base
+}
+
+// Deploy output descriptor helper.
+export func deployOutput(key: string, label: string, opts: Json) Json {
+    sensitive := opts.get("sensitive").kind() == "boolean" ? opts.flag("sensitive") : false
+    base := Json { key, label, sensitive }
+    return opts.kind() == "object" ? opts.merge(base) : base
+}
+
+// Normalize a timestamp value (ISO string, epoch seconds, or epoch ms) to an ISO string, or "".
+export func deployTime(raw: Json) string {
+    if !raw.present() { return "" }
+    if raw.kind() == "number" {
+        val := raw.asNum()
+        if !finite(val) { return "" }
+        millis := val < 1000000000000 ? val * 1000 : val
+        return isoFromMillis(millis)
+    }
+    if raw.kind() == "string" {
+        text := trim(raw.asText())
+        if text == "" { return "" }
+        millis := isoMillis(text)
+        if !finite(millis) { return "" }
+        return isoFromMillis(millis)
+    }
+    return ""
+}
+
+// Normalize a provider deploy status string into one of: success, failure, canceled, in_progress.
+export func deployStatusFrom(raw: string) string {
+    s := toLower(trim(raw))
+    if includes([
+        "success", "succeeded", "successful", "ready", "live", "active",
+        "deployed", "passed", "finished", "completed", "complete",
+        "applied", "healthy", "ok", "deactivated"
+    ], s) {
+        return "success"
+    }
+    if includes([
+        "failure", "failed", "error", "errored", "erroring", "crashed",
+        "rejected", "unhealthy", "expired", "timed_out", "timeout"
+    ], s) {
+        return "failure"
+    }
+    if includes([
+        "canceled", "cancelled", "discarded", "skipped", "aborted",
+        "stopped", "terminated"
+    ], s) {
+        return "canceled"
+    }
+    return "in_progress"
+}
+
+// Strip brackets WHATWG URL keeps around an IPv6 literal hostname.
+export func unbracketHost(host: string) string {
+    if startsWith(host, "[") && endsWith(host, "]") && len(host) >= 2 {
+        return substring(host, 1, len(host) - 1)
+    }
+    return host
+}
+
+// Extract the dial target from a URL-shaped connection string.
+export func urlDialTarget(rawUrl: string, defaultPort: number) Json {
+    parsed := resolveUrl(trim(rawUrl), "")
+    if !parsed.present() || parsed.kind() != "object" {
+        return Json { kind: "local", reason: "invalid URL" }
+    }
+    host := unbracketHost(parsed.text("hostname"))
+    scheme := parsed.text("scheme")
+    if host == "" {
+        proto := scheme != "" ? scheme + ":" : "URL"
+        return Json { kind: "local", reason: proto + " URL has no host" }
+    }
+    portText := trim(parsed.text("port"))
+    var port = defaultPort
+    if portText != "" {
+        portVal := readJson(portText)
+        if portVal.kind() == "number" && finite(portVal.asNum()) {
+            port = portVal.asNum()
+        }
+    }
+    return Json { kind: "host", host, port }
+}
+
+// Parse an OpenAI-compatible SSE stream body into delta and terminal done events.
+export func parseOpenAiSseChunks(rawText: string) Json[] {
+    var events: Json[] = []
+    var assembled = ""
+    var hasUsage = false
+    var usage = Json {}
+
+    normalized := replace(rawText, "\r\n", "\n")
+    for block in split(normalized, "\n\n") {
+        for rawLine in split(block, "\n") {
+            line := trim(rawLine)
+            if !startsWith(line, "data:") { continue }
+            payload := trim(substring(line, 5, len(line)))
+            if payload == "" || payload == "[DONE]" { continue }
+            parsed := readJson(payload)
+            if parsed.kind() != "object" { continue }
+
+            choices := parsed.rows("choices")
+            if choices.length > 0 {
+                deltaObj := choices[0].get("delta")
+                if deltaObj.kind() == "object" {
+                    contentVal := deltaObj.get("content")
+                    if contentVal.kind() == "string" && contentVal.asText() != "" {
+                        deltaText := contentVal.asText()
+                        assembled = assembled + deltaText
+                        events.push(Json { kind: "delta", text: deltaText })
+                    }
+                }
+            }
+
+            usageObj := parsed.get("usage")
+            if usageObj.kind() == "object" {
+                var nextUsage = Json {}
+                if usageObj.get("prompt_tokens").kind() == "number" {
+                    nextUsage = nextUsage.set("inputTokens", jsonValue(usageObj.num("prompt_tokens")))
+                }
+                if usageObj.get("completion_tokens").kind() == "number" {
+                    nextUsage = nextUsage.set("outputTokens", jsonValue(usageObj.num("completion_tokens")))
+                }
+                if usageObj.get("total_tokens").kind() == "number" {
+                    nextUsage = nextUsage.set("totalTokens", jsonValue(usageObj.num("total_tokens")))
+                }
+                usage = nextUsage
+                hasUsage = true
+            }
+        }
+    }
+
+    var doneEvent = Json {
+        kind: "done",
+        message: Json { role: "assistant", content: assembled }
+    }
+    if hasUsage {
+        doneEvent = doneEvent.set("usage", usage)
+    }
+    events.push(doneEvent)
+    return events
+}

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Infrawrench</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #fff;
+        color: #111;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #111;
+          color: #eee;
+        }
+      }
+      main {
+        max-width: 28rem;
+        padding: 1.5rem;
+        text-align: center;
+      }
+      h1 {
+        font-size: 1.25rem;
+      }
+      p {
+        line-height: 1.5;
+        opacity: 0.8;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>{{}}</h1>
+      <p>{{}}</p>
+    </main>
+    <script>
+      (function () {
+        var payload = {{}};
+        var origin = {{}};
+        if (window.opener && !window.opener.closed) {
+          try { window.opener.postMessage(payload, origin); } catch (e) {}
+          window.close();
+          return;
+        }
+        // A provider with a strict Cross-Origin-Opener-Policy severs the opener;
+        // the app listens on a same-origin channel as well.
+        if (typeof BroadcastChannel === "function") {
+          try {
+            var channel = new BroadcastChannel("infrawrench:provider-oauth");
+            channel.postMessage(payload);
+            channel.close();
+            window.close();
+          } catch (e) {}
+        }
+      })();
+    </script>
+  </body>
+</html>

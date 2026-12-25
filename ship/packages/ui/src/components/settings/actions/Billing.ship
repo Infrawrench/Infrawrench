@@ -1,0 +1,232 @@
+import { readJson } from "std/json"
+import { floor } from "std/math"
+import { openExternalUrl } from "std/app"
+import { queryParam } from "std/router"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { Workspace } from "../../../state/Workspace"
+import { externalLink } from "../../records"
+import { SettingsRequest, currentRequest } from "./Request"
+
+func verification(path: string) bool { return path == "/billing/open-source/verify" }
+func installation(path: string) bool { return path == "/github/install-url?return=settings/billing" }
+
+// Validate a still-current plan and selected installation at dispatch, even
+// when a button callback was retained from a previous render.
+export func billingActionAllowed(grants: string[], page: Json, method: string, path: string, input: Json) bool {
+    plan := page.get("status")
+    capacity := plan.get("capacity")
+    if capacity.get("seats").kind() != "number" { return false }
+    complimentary := plan.flag("complimentary") || plan.get("openSource").text("githubLogin") != ""
+    if installation(path) || verification(path) {
+        program := page.get("program")
+        if !program.flag("githubAppConfigured") || (complimentary && plan.get("openSource").text("githubLogin") == "") { return false }
+        if installation(path) { return method == "GET" && hasOrgPermission(grants,"dashboards:write") }
+        if method != "POST" || !hasOrgPermission(grants,"billing:write") || input.get("installationId").kind() != "number" { return false }
+        for org in program.rows("githubOrganizations") {
+            if org.num("installationId") > 0 && org.num("installationId") == input.num("installationId") { return true }
+        }
+        return false
+    }
+    if method != "POST" { return false }
+    status := plan.get("subscription").text("status")
+    monthly := status == "active" || status == "trialing" || status == "past_due"
+    if path == "/billing/portal" { return monthly || (!complimentary && capacity.num("seats") > 0) }
+    if complimentary { return false }
+    if path == "/billing/checkout" { return !monthly }
+    if path != "/billing/capacity/checkout" || !capacity.flag("purchasable") || capacity.num("priceUsd") <= 0 { return false }
+    quantity := input.num("quantity")
+    return input.get("quantity").kind() == "number" && quantity >= 1 && quantity <= 25 && floor(quantity) == quantity
+}
+
+export func beginBilling(app: Workspace, method: string, path: string, body: string) bool {
+    if app.settings.billingBusy || app.settings.loading || queryParam(app.nav.route,"section") != "billing" ||
+        app.settings.loaded != app.session.orgId + ":billing" { return false }
+    var page = readJson(app.settings.rawJson)
+    if !billingActionAllowed(app.session.grants,page,method,path,readJson(body)) { return false }
+    if verification(path) { page = page.dropKey("verification") }
+    page = page.dropKey(verification(path) || installation(path) ? "programIssue" : "billingIssue")
+    app.settings.billingBusy = true
+    app.settings.rawJson = page.set("billingAction",path).encode()
+    return true
+}
+
+export func mergeVerification(page: Json, result: Json, program: Json, status: Json) Json {
+    var next = page.set("verification",result)
+    if program.get("criteria").present() {
+        next = next.set("program",program)
+    } else {
+        next = next.set("programIssue",program.text("error") == "" ? "Failed to load the open source plan" : program.text("error"))
+    }
+    if result.flag("granted") {
+        if status.get("capacity").present() {
+            next = next.set("status",status)
+        } else {
+            next = next.set("billingIssue",status.text("error") == "" ? "Failed to load billing status." : status.text("error"))
+        }
+    }
+    return next
+}
+
+export func finishBilling(app: Workspace, job: SettingsRequest, response: string) {
+    if !currentRequest(app,job) { return }
+    result := readJson(response)
+    var page = readJson(app.settings.rawJson)
+    if page.text("billingAction") != job.path { return }
+    var issue = result.text("error")
+    var url = ""
+    if issue == "" && verification(job.path) {
+        if result.get("granted").kind() != "boolean" {
+            issue = "Verification failed"
+        } else {
+            // Re-read the program even when no repository qualified. A grant
+            // also changes the parent plan and available payment actions.
+            program := readJson(loadSettingsRawJson(job.orgId,job.token,"/billing/open-source"))
+            if !currentRequest(app,job) { return }
+            var status = Json {}
+            if result.flag("granted") {
+                status = readJson(loadSettingsRawJson(job.orgId,job.token,"/billing/status"))
+                if !currentRequest(app,job) { return }
+            }
+            page = mergeVerification(page,result,program,status)
+        }
+    } else if issue == "" {
+        url = externalLink(result.text("url"))
+        if url == "" { issue = "Could not open the billing link." }
+    }
+    if issue != "" { page = page.set(installation(job.path) || verification(job.path) ? "programIssue" : "billingIssue",issue) }
+    app.settings.rawJson = page.dropKey("billingAction").encode()
+    app.settings.billingBusy = false
+    if url != "" { openExternalUrl(url) }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { AccountState } from "../../../state/AccountState"
+    import { DashboardState } from "../../../state/DashboardState"
+    import { NavState } from "../../../state/NavState"
+    import { SessionState } from "../../../state/SessionState"
+    import { SettingsState } from "../../../state/SettingsState"
+
+    [test]
+    func dispatch_guard_rejects_stale_malformed_or_ineligible_checkout_requests() {
+        prepaid := Json {
+            subscription: null,
+            capacity: Json { seats: 4, purchasable: true, slots: [], termMonths: 24, priceUsd: 100 }
+        }
+        monthly := Json {
+            subscription: Json {
+                status: "active",
+                seatCount: 3,
+                currentPeriodEnd: "2027-01-01T12:00:00Z"
+            },
+            capacity: Json { seats: 2, purchasable: false, slots: [], termMonths: 12, priceUsd: 50 }
+        }
+        free := Json {
+            subscription: null,
+            capacity: Json { seats: 0, purchasable: false, slots: [], termMonths: 24, priceUsd: 100 }
+        }
+        page := Json {
+            status: free,
+            program: Json {
+                githubAppConfigured: true,
+                githubOrganizations: [
+                    Json { installationId: 42, login: "example" },
+                    Json { installationId: 67, login: null }
+                ],
+                program: null,
+                criteria: Json { minStars: 100, minContributors: 5, activeWithinDays: 90 }
+            }
+        }
+        purchase := "/billing/capacity/checkout"
+        source := Json { status: prepaid }
+
+        badQuantities := [jsonValue(0), jsonValue(26), jsonValue(-2), jsonValue(1.5), jsonValue("3"), jsonValue(null)]
+        for qty in badQuantities {
+            assertEq(billingActionAllowed([], source, "POST", purchase, Json { quantity: qty }), false)
+        }
+        assertEq(billingActionAllowed([], source, "POST", purchase, Json { quantity: 3 }), true)
+        assertEq(billingActionAllowed([], page, "POST", purchase, Json { quantity: 3 }), false)
+        assertEq(billingActionAllowed([], page, "POST", "/billing/portal", Json {}), false)
+        assertEq(billingActionAllowed([], Json { status: monthly }, "POST", "/billing/checkout", Json {}), false)
+        assertEq(billingActionAllowed([], source, "DELETE", purchase, Json { quantity: 3 }), false)
+
+        app := Workspace {
+            desktop: true,
+            initialOrg: "fixture",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "fixture",
+                orgName: "",
+                token: "",
+                locale: "en",
+                shellInstalled: true,
+                restoreBrowser: false,
+                revision: 3,
+                grants: []
+            },
+            nav: NavState {
+                route: "/settings?section=billing",
+                tabs: [],
+                expandedApps: [],
+                recentScope: "",
+                recentTabs: []
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" },
+            settings: SettingsState {
+                revision: 9,
+                rawJson: source.encode(),
+                billingBusy: false,
+                loading: false,
+                loaded: "fixture:billing"
+            }
+        }
+        body := Json { quantity: 3 }.encode()
+        job := SettingsRequest {
+            orgId: "fixture",
+            token: "",
+            section: "billing",
+            workspace: 3,
+            revision: 9,
+            method: "POST",
+            path: purchase,
+            body,
+            lookup: 0,
+            notice: ""
+        }
+
+        assertEq(beginBilling(app, "POST", purchase, body), true)
+        assertEq(beginBilling(app, "POST", purchase, body), false)
+
+        finishBilling(app, job, Json { error: "Simulated checkout stopped" }.encode())
+        assertEq(app.settings.billingBusy, false)
+        assert(readJson(app.settings.rawJson).equivalent(Json {
+            status: prepaid,
+            billingIssue: "Simulated checkout stopped"
+        }))
+
+        assertEq(beginBilling(app, "POST", purchase, body), true)
+        assert(!readJson(app.settings.rawJson).get("billingIssue").exists())
+
+        finishBilling(app, job, "{}")
+        assertEq(readJson(app.settings.rawJson).text("billingIssue"), "Could not open the billing link.")
+
+        assertEq(beginBilling(app, "POST", purchase, body), true)
+        app.settings.revision = 10
+        app.settings.rawJson = page.encode()
+        app.settings.billingBusy = false
+        finishBilling(app, job, Json { error: "Unrelated previous visit" }.encode())
+        assertEq(app.settings.rawJson, page.encode())
+
+        app.nav.route = "/settings?section=team"
+        assertEq(beginBilling(app, "POST", purchase, body), false)
+    }
+}

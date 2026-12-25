@@ -1,0 +1,24 @@
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func axiomStatusPageUrl() string {
+    return "https://status.axiom.co"
+}
+
+export func mapAxiomStatusComponent(name: string) Json {
+    if name == "API" || name == "App" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseAxiomStatusFeed(body: string) Json[] {
+    all := parseStatuspageIncidents(body, axiomStatusPageUrl(), (name: string) => mapAxiomStatusComponent(name))
+    var active: Json[] = []
+    for inc in all {
+        if inc.text("state") == "resolved" || inc.text("resolvedAt") != "" {
+            continue
+        }
+        active.push(inc)
+    }
+    return active
+}

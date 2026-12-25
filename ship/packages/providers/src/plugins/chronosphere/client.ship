@@ -1,0 +1,570 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, replace, endsWith, startsWith, toUpper, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes, slice, dict } from "std/collections"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    normalizeOrg,
+    isConfigType,
+    listConfig,
+    readConfig,
+    createConfig,
+    updateConfig,
+    deleteConfig
+} from "./api"
+import { makeInstance, mapConfig, parseMatchers } from "./mappers"
+import { verifyChronoCredentials } from "./preflight"
+import { promPath, instantQuery, queryRange, rangeOrDefault, metricsWindowMs } from "./prom"
+import { baseKey, renderChronoDetail, renderChronoSidebar } from "./render"
+
+func csvList(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func extractExternalId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+func slugOf(resourceId: string) Json {
+    ext := extractExternalId(resourceId)
+    slug := ext != "" ? ext : resourceId
+    if trim(slug) == "" || endsWith(slug, ":") {
+        return Json { ok: false, slug: "", error: "Chronosphere plugin: this resource has no id to act on" }
+    }
+    return Json { ok: true, slug }
+}
+
+func withoutTimestamps(obj: Json) Json {
+    var out = Json {}
+    for k in obj.keys() {
+        if k == "created_at" || k == "updated_at" { continue }
+        out = out.set(k, obj.get(k))
+    }
+    return out
+}
+
+func jsonFieldText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "boolean" { return val.asBool() ? "true" : "false" }
+    return ""
+}
+
+export func seriesConditions(fields: Json) Json {
+    sustainRaw := fields.text("sustainSecs")
+    sustain := sustainRaw != "" ? parseNumber(sustainRaw) : 0
+    op := fields.text("op") != "" ? fields.text("op") : "GT"
+
+    var defaults = Json {}
+    var hasAny = false
+
+    for sev in ["warn", "critical"] {
+        raw := fields.text(sev + "Value")
+        if trim(raw) == "" { continue }
+        val := parseNumber(raw)
+        if !finite(val) {
+            return Json { ok: false, error: "The " + sev + " threshold must be a number." }
+        }
+        var cond = Json { op, value: val }
+        if finite(sustain) && sustain != 0 {
+            cond = cond.set("sustain_secs", jsonValue(sustain))
+        }
+        defaults = defaults.set(sev, Json { conditions: [cond] })
+        hasAny = true
+    }
+
+    if !hasAny {
+        return Json { ok: false, error: "Set a warn or a critical threshold." }
+    }
+    return Json { ok: true, value: Json { defaults } }
+}
+
+func applyEdits(typeId: string, obj: Json, fields: Json) Json {
+    var next = obj
+    keys := fields.keys()
+    name := trim(fields.text("name"))
+    if name != "" { next = next.set("name", jsonValue(name)) }
+    if includes(keys, "description") {
+        next = next.set("description", jsonValue(fields.text("description")))
+    }
+
+    if typeId == "monitor" {
+        q := trim(fields.text("query"))
+        if q != "" {
+            if obj.text("prometheus_query") == "" {
+                return Json { ok: false, error: "Only PromQL monitors can have their query edited here." }
+            }
+            next = next.set("prometheus_query", jsonValue(q))
+        }
+        iv := fields.text("intervalSecs")
+        if iv != "" { next = next.set("interval_secs", jsonValue(parseNumber(iv))) }
+        return Json { ok: true, value: next }
+    }
+    if typeId == "notifier" {
+        if includes(keys, "skipResolved") {
+            next = next.set("skip_resolved", jsonValue(fields.text("skipResolved") == "true"))
+        }
+        return Json { ok: true, value: next }
+    }
+    if typeId == "team" {
+        if includes(keys, "userEmails") {
+            next = next.set("user_emails", jsonValue(csvList(fields.text("userEmails"))))
+        }
+        return Json { ok: true, value: next }
+    }
+    if typeId == "slo" {
+        objStr := fields.text("objective")
+        if objStr != "" {
+            def := next.get("definition").kind() == "object" ? next.get("definition") : Json {}
+            next = next.set("definition", def.set("objective", jsonValue(parseNumber(objStr))))
+        }
+        return Json { ok: true, value: next }
+    }
+    if typeId == "recording-rule" {
+        expr := trim(fields.text("expr"))
+        if expr != "" { next = next.set("prometheus_expr", jsonValue(expr)) }
+        iv := fields.text("intervalSecs")
+        if iv != "" { next = next.set("interval_secs", jsonValue(parseNumber(iv))) }
+        return Json { ok: true, value: next }
+    }
+    if typeId == "muting-rule" {
+        if includes(keys, "comment") {
+            next = next.set("comment", jsonValue(fields.text("comment")))
+        }
+        return Json { ok: true, value: next }
+    }
+    return Json { ok: true, value: next }
+}
+
+export func createChronosphereClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    org := normalizeOrg(credentials.text("org"))
+    token := trim(credentials.text("apiToken"))
+    if org == "" { return null }
+    if token == "" { return null }
+    caCert := credentials.text("caCert")
+    baseUrl := "https://" + org + ".chronosphere.io"
+    http := httpOf(services)
+    ctx := Json { org, baseUrl, token, caCert }
+
+    tenantResource := (accountId: string) => {
+        var monitorCount = jsonValue(null)
+        var collectionCount = jsonValue(null)
+        var dashboardCount = jsonValue(null)
+        var sloCount = jsonValue(null)
+
+        mRes := listConfig(ctx, http, "monitor", false)
+        if mRes.flag("incomplete") { return Json { ok: false, status: mRes.num("status"), error: mRes.text("error") } }
+        if mRes.flag("ok") { monitorCount = jsonValue(mRes.rows("items").length) }
+
+        cRes := listConfig(ctx, http, "collection", false)
+        if cRes.flag("incomplete") { return Json { ok: false, status: cRes.num("status"), error: cRes.text("error") } }
+        if cRes.flag("ok") { collectionCount = jsonValue(cRes.rows("items").length) }
+
+        dRes := listConfig(ctx, http, "dashboard", false)
+        if dRes.flag("incomplete") { return Json { ok: false, status: dRes.num("status"), error: dRes.text("error") } }
+        if dRes.flag("ok") { dashboardCount = jsonValue(dRes.rows("items").length) }
+
+        sRes := listConfig(ctx, http, "slo", false)
+        if sRes.flag("incomplete") { return Json { ok: false, status: sRes.num("status"), error: sRes.text("error") } }
+        if sRes.flag("ok") { sloCount = jsonValue(sRes.rows("items").length) }
+
+        return Json {
+            ok: true,
+            resource: makeInstance(accountId, "tenant", org, org, Json {
+                org,
+                url: baseUrl,
+                monitorCount,
+                collectionCount,
+                dashboardCount,
+                sloCount
+            }, Json {
+                url: baseUrl,
+                promUrl: baseUrl + promPath()
+            })
+        }
+    }
+
+    pickerOptions := (typeId: string) => {
+        res := listConfig(ctx, http, typeId, true)
+        if res.flag("incomplete") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+        var opts: Json[] = []
+        if res.flag("ok") {
+            for o in res.rows("items") {
+                slug := o.text("slug")
+                if slug == "" { continue }
+                label := o.text("name") != "" ? o.text("name") : slug
+                opts.push(Json { id: slug, label })
+            }
+        }
+        return Json { ok: true, items: opts }
+    }
+
+    patchConfig := (typeId: string, slug: string, mutate: (obj: Json) => Json) => {
+        curRes := readConfig(ctx, http, typeId, slug)
+        if !curRes.flag("ok") { return Json { ok: false, status: curRes.num("status"), error: curRes.text("error") } }
+        current := curRes.get("item")
+        if current.keys().length == 0 {
+            return Json { ok: false, status: 0, error: "Chronosphere plugin: reading " + typeId + " \"" + slug + "\" did not return it" }
+        }
+        baseObj := withoutTimestamps(current).set("slug", jsonValue(slug))
+        mutated := mutate(baseObj)
+        if !mutated.flag("ok") { return Json { ok: false, status: 0, error: mutated.text("error") } }
+        return updateConfig(ctx, http, typeId, slug, mutated.get("value"))
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "tenant" { return tenantResource(accountId) }
+        if !isConfigType(typeId) {
+            return Json { ok: false, status: 0, error: "Chronosphere plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        sRes := slugOf(resourceId)
+        if !sRes.flag("ok") { return Json { ok: false, status: 0, error: sRes.text("error") } }
+        rRes := readConfig(ctx, http, typeId, sRes.text("slug"))
+        if !rRes.flag("ok") { return Json { ok: false, status: rRes.num("status"), error: rRes.text("error") } }
+        return Json { ok: true, resource: mapConfig(accountId, typeId, rRes.get("item"), baseUrl) }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        sql := args.length > 2 ? args[2].asText() : (args.length > 0 ? args[0].asText() : "")
+        started := now()
+        qRes := instantQuery(ctx, http, trim(sql))
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        return ClientReply.Ok(Json {
+            rows: qRes.get("rows"),
+            durationMs: now() - started
+        })
+    })
+
+    capabilities.put("introspectResource", (_args: Json[]) => {
+        return ClientReply.Ok(jsonValue([]))
+    })
+
+    return PluginClient {
+        verifyCredentials: () => {
+            return ClientReply.Ok(verifyChronoCredentials(ctx, http))
+        },
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "tenant" {
+                tRes := tenantResource(accountId)
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                return ClientReply.Ok(jsonValue([tRes.get("resource")]))
+            }
+            if !isConfigType(typeId) {
+                return ClientReply.Err("Chronosphere plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            res := listConfig(ctx, http, typeId, false)
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            var out: Json[] = []
+            for o in res.rows("items") {
+                if o.text("slug") != "" {
+                    out.push(mapConfig(accountId, typeId, o, baseUrl))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "tenant" {
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(baseUrl)) }
+                if outputKey == "promUrl" { return ClientReply.Ok(jsonValue(baseUrl + promPath())) }
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() && outVal.kind() != "null" { return ClientReply.Ok(jsonValue(jsonFieldText(outVal))) }
+            fieldVal := r.get("fields").get(outputKey)
+            if fieldVal.present() && fieldVal.kind() != "null" { return ClientReply.Ok(jsonValue(jsonFieldText(fieldVal))) }
+            return ClientReply.Err("Chronosphere plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "monitor" && typeId != "recording-rule" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fields := res.get("resource").get("fields")
+            query := typeId == "monitor"
+                ? (fields.text("queryType") == "PromQL" ? fields.text("query") : "")
+                : fields.text("expr")
+            if query == "" { return ClientReply.Ok(jsonValue([])) }
+            qRes := queryRange(ctx, http, query, rangeOrDefault(timeRange, metricsWindowMs()))
+            if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+            return ClientReply.Ok(qRes.get("series"))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "monitor" {
+                colRes := pickerOptions("collection")
+                if !colRes.flag("ok") { return ClientReply.Err(colRes.text("error"), colRes.num("status")) }
+                polRes := pickerOptions("notification-policy")
+                if !polRes.flag("ok") { return ClientReply.Err(polRes.text("error"), polRes.num("status")) }
+                collections := colRes.rows("items")
+                var policyOpts: Json[] = [Json { id: "", label: "Collection default" }]
+                for p in polRes.rows("items") { policyOpts.push(p) }
+                var colField = Json {
+                    key: "collectionSlug",
+                    label: "Collection",
+                    kind: "select",
+                    required: true,
+                    options: collections
+                }
+                if collections.length > 0 {
+                    colField = colField.set("defaultValue", jsonValue(collections[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "High error rate" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        colField,
+                        Json {
+                            key: "query",
+                            label: "PromQL query",
+                            kind: "code",
+                            required: true,
+                            defaultValue: "sum by (service) (rate(http_requests_total{code=~\"5..\"}[5m]))"
+                        },
+                        Json {
+                            key: "op",
+                            label: "Fire when the value is",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "GT",
+                            options: [
+                                Json { id: "GT", label: "Above" },
+                                Json { id: "GEQ", label: "At or above" },
+                                Json { id: "LT", label: "Below" },
+                                Json { id: "LEQ", label: "At or below" },
+                                Json { id: "EQ", label: "Equal to" },
+                                Json { id: "NEQ", label: "Not equal to" }
+                            ]
+                        },
+                        Json { key: "warnValue", label: "Warn threshold", kind: "number", required: false },
+                        Json { key: "criticalValue", label: "Critical threshold", kind: "number", required: false },
+                        Json { key: "sustainSecs", label: "For (seconds)", kind: "number", required: false, defaultValue: "300", minValue: 0 },
+                        Json { key: "intervalSecs", label: "Evaluate every (seconds)", kind: "number", required: false, defaultValue: "60", minValue: 15 },
+                        Json {
+                            key: "notificationPolicySlug",
+                            label: "Notification policy",
+                            kind: "select",
+                            required: false,
+                            description: "Leave empty to use the collection's default policy.",
+                            options: policyOpts
+                        }
+                    ]
+                })
+            }
+            if typeId == "collection" || typeId == "bucket" {
+                teamRes := pickerOptions("team")
+                if !teamRes.flag("ok") { return ClientReply.Err(teamRes.text("error"), teamRes.num("status")) }
+                polRes := pickerOptions("notification-policy")
+                if !polRes.flag("ok") { return ClientReply.Err(polRes.text("error"), polRes.num("status")) }
+                var teamOpts: Json[] = [Json { id: "", label: "None" }]
+                for t in teamRes.rows("items") { teamOpts.push(t) }
+                var polOpts: Json[] = [Json { id: "", label: "None" }]
+                for p in polRes.rows("items") { polOpts.push(p) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "teamSlug", label: "Team", kind: "select", required: false, options: teamOpts },
+                        Json { key: "notificationPolicySlug", label: "Default notification policy", kind: "select", required: false, options: polOpts }
+                    ]
+                })
+            }
+            if typeId == "team" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "userEmails", label: "Members", kind: "string-list", required: false, description: "Email addresses of the team's members." }
+                    ]
+                })
+            }
+            if typeId == "muting-rule" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Deploy window" },
+                        Json {
+                            key: "matchers",
+                            label: "Match alerts with labels",
+                            kind: "text",
+                            required: true,
+                            multiline: true,
+                            placeholder: "service=checkout, env!=dev",
+                            description: "One per line or comma-separated: label=value, label!=value, label=~regex or label!~regex."
+                        },
+                        Json { key: "startsAt", label: "Starts", kind: "datetime", required: true },
+                        Json { key: "endsAt", label: "Ends", kind: "datetime", required: true },
+                        Json { key: "comment", label: "Comment", kind: "text", required: false }
+                    ]
+                })
+            }
+            return ClientReply.Err("Chronosphere plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            name := trim(fields.text("name"))
+
+            if typeId == "monitor" {
+                condRes := seriesConditions(fields)
+                if !condRes.flag("ok") { return ClientReply.Err(condRes.text("error"), 0) }
+                var body = Json {
+                    name,
+                    prometheus_query: trim(fields.text("query")),
+                    series_conditions: condRes.get("value")
+                }
+                desc := trim(fields.text("description"))
+                if desc != "" { body = body.set("description", jsonValue(desc)) }
+                if includes(fields.keys(), "collectionSlug") {
+                    body = body.set("collection_slug", jsonValue(fields.text("collectionSlug")))
+                }
+                if fields.text("intervalSecs") != "" {
+                    body = body.set("interval_secs", jsonValue(parseNumber(fields.text("intervalSecs"))))
+                }
+                if fields.text("notificationPolicySlug") != "" {
+                    body = body.set("notification_policy_slug", jsonValue(fields.text("notificationPolicySlug")))
+                }
+                cRes := createConfig(ctx, http, "monitor", body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapConfig(accountId, "monitor", cRes.get("item"), baseUrl))
+            }
+
+            if typeId == "collection" || typeId == "bucket" {
+                var body = Json { name }
+                desc := trim(fields.text("description"))
+                if desc != "" { body = body.set("description", jsonValue(desc)) }
+                if fields.text("teamSlug") != "" { body = body.set("team_slug", jsonValue(fields.text("teamSlug"))) }
+                if fields.text("notificationPolicySlug") != "" {
+                    body = body.set("notification_policy_slug", jsonValue(fields.text("notificationPolicySlug")))
+                }
+                cRes := createConfig(ctx, http, typeId, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapConfig(accountId, typeId, cRes.get("item"), baseUrl))
+            }
+
+            if typeId == "team" {
+                body := Json {
+                    name,
+                    description: fields.text("description"),
+                    user_emails: csvList(fields.text("userEmails"))
+                }
+                cRes := createConfig(ctx, http, "team", body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapConfig(accountId, "team", cRes.get("item"), baseUrl))
+            }
+
+            if typeId == "muting-rule" {
+                mRes := parseMatchers(fields.text("matchers"))
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                startMs := isoMillis(fields.text("startsAt"))
+                endMs := isoMillis(fields.text("endsAt"))
+                if !finite(startMs) || !finite(endMs) {
+                    return ClientReply.Err("Chronosphere plugin: invalid startsAt or endsAt timestamp", 0)
+                }
+                var body = Json {
+                    name,
+                    label_matchers: mRes.get("items"),
+                    starts_at: isoFromMillis(startMs),
+                    ends_at: isoFromMillis(endMs)
+                }
+                comment := trim(fields.text("comment"))
+                if comment != "" { body = body.set("comment", jsonValue(comment)) }
+                cRes := createConfig(ctx, http, "muting-rule", body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapConfig(accountId, "muting-rule", cRes.get("item"), baseUrl))
+            }
+
+            return ClientReply.Err("Chronosphere plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if !isConfigType(typeId) {
+                return ClientReply.Err("Chronosphere plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            sRes := slugOf(resourceId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            pRes := patchConfig(typeId, sRes.text("slug"), (o: Json) => applyEdits(typeId, o, fields))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapConfig(accountId, typeId, pRes.get("item"), baseUrl))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId == "tenant" || typeId == "service" {
+                return ClientReply.Err("Chronosphere plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+            }
+            if !isConfigType(typeId) {
+                return ClientReply.Err("Chronosphere plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            sRes := slugOf(resourceId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            dRes := deleteConfig(ctx, http, typeId, sRes.text("slug"))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := resource.text("externalId")
+            sRes := resourceId != ""
+                ? slugOf(resourceId)
+                : (extId != "" ? Json { ok: true, slug: extId } : Json { ok: false, slug: "", error: "Chronosphere plugin: this resource has no id to act on" })
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            slug := sRes.text("slug")
+
+            if typeId == "drop-rule" && startsWith(actionId, "mode-") {
+                mode := toUpper(substring(actionId, 5, len(actionId)))
+                if mode != "ENABLED" && mode != "DISABLED" && mode != "PREVIEW" {
+                    return ClientReply.Err("Chronosphere plugin: " + typeId + " cannot be " + mode, 0)
+                }
+                pRes := patchConfig(typeId, slug, (o: Json) => Json { ok: true, value: o.set("mode", jsonValue(mode)) })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "rollup-rule" && startsWith(actionId, "mode-") {
+                mode := toUpper(substring(actionId, 5, len(actionId)))
+                if mode != "ENABLED" && mode != "PREVIEW" {
+                    return ClientReply.Err("Chronosphere plugin: " + typeId + " cannot be " + mode, 0)
+                }
+                pRes := patchConfig(typeId, slug, (o: Json) => Json { ok: true, value: o.set("mode", jsonValue(mode)) })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "muting-rule" && actionId == "end" {
+                endIso := isoFromMillis(now())
+                pRes := patchConfig(typeId, slug, (o: Json) => Json { ok: true, value: o.set("ends_at", jsonValue(endIso)) })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Chronosphere plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => {
+            resolved := resource.get("resolvedOutputs")
+            withBase := resource.set("resolvedOutputs", resolved.set(baseKey(), jsonValue(baseUrl)))
+            return ClientReply.Ok(renderChronoDetail(withBase, resourceTypes))
+        },
+        renderSidebarItem: (resource: Json) => {
+            return renderChronoSidebar(resource, resourceTypes)
+        },
+        capabilities
+    }
+}

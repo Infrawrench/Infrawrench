@@ -1,0 +1,61 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { remove } from "./model"
+import { Stamp } from "./Stamp"
+import { Capture } from "./Capture"
+
+export func EnvironmentEditor(org: string, token: string, instance: string, target: string, edit: bool, destroy: bool,
+    changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    op := jsonField(target,"action")
+    row := jsonField(target,"row")
+    capture := op == "capture"
+    stamp := op == "stamp"
+    title := capture ? "Capture an environment template" : stamp ? "Stamp out" : op == "teardown" ? "Tear down" : "Delete template"
+    allowed := op == "teardown" ? destroy : edit && (!stamp || destroy)
+    var current = ""
+    var busy = false
+    var issue = ""
+    if current != instance {
+        current = instance
+        busy = false
+        issue = ""
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 flex items-center justify-center bg-black/50">
+            <div class={"flex flex-col max-w-95/100 max-h-85/100 overflow-y-auto rounded-xl border border-border bg-surface-raised p-5 " + (capture ? "w-[672px]" : "w-[512px]")}>
+                {!allowed ? (
+                    <div class="flex flex-col gap-3">
+                        <span role="alert" class="text-sm">You do not have permission for this operation.</span>
+                        <button class="self-end text-sm" onClick={() => { finish(false) }}>Close</button>
+                    </div>
+                ) : capture ? (
+                    <Capture org={org} token={token} instance={instance} accounts={jsonSubArray(target,"accounts")} changeBusy={changeBusy} finish={finish} />
+                ) : stamp ? (
+                    <Stamp org={org} token={token} instance={instance} target={target} changeBusy={changeBusy} finish={finish} />
+                ) : (
+                    <div class="flex flex-col gap-4">
+                        <p class="text-sm whitespace-normal">{jsonField(row,"confirmation")}</p>
+                        {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+                        <div class="flex gap-2 justify-end">
+                            <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken" disabled={busy} onClick={() => { finish(false) }}>Cancel</button>
+                            <button class="rounded-lg px-3 py-1.5 text-sm text-danger border border-danger/30 hover:bg-danger/10 disabled:opacity-50"
+                                disabled={busy} onClick={() => {
+                                    if busy || !allowed { return }
+                                    busy = true
+                                    changeBusy(true)
+                                    issue = ""
+                                    spawn (() => {
+                                        result := remove(org,token,op,row)
+                                        if current != instance { return }
+                                        busy = false
+                                        changeBusy(false)
+                                        issue = jsonField(result,"error")
+                                        if issue == "" { finish(true) }
+                                    })()
+                                }}>{busy ? "Working…" : title}</button>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

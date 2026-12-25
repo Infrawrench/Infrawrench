@@ -1,0 +1,107 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { itemBy } from "../services/form"
+import { loadInventory, filtered, badge } from "./model"
+import { Zones, Records } from "./Inventory"
+
+func Skipped(rows: string[]) {
+    return (
+        <div class="mt-6 flex flex-col shrink-0">
+            <h2 class="text-sm font-medium text-on-surface mb-2">Not checked</h2>
+            <p class="text-xs text-on-surface-faint mb-2 whitespace-normal">{"Records pointing into these provider namespaces show as external, not dangling, because there isn't enough data to tell."}</p>
+            <div class="flex flex-col gap-1">
+                {rows.map((item) => (
+                    <div class="flex items-start text-xs">
+                        <span class="text-on-surface-secondary">{jsonField(item,"label")}</span>
+                        <span class="text-on-surface-tertiary whitespace-normal">{": " + jsonField(item,"reason")}</span>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func Inventory(view: string, filter: string, update: (name: string) => void, open: (row: string) => void) {
+    zones := jsonSubArray(view,"zones")
+    entries := jsonSubArray(view,"records")
+    records := filtered(entries,filter)
+    notes := jsonSubArray(view,"skippedNamespaces")
+    filters := jsonSubArray(view,"filters")
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex flex-wrap items-center gap-2 mb-6">
+                {jsonSubArray(view,"badges").map((item) => (
+                    <div class={"flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium " + badge(jsonField(item,"status"))}>
+                        <span class="tabular-nums">{jsonField(item,"count")}</span>
+                        <span>{jsonField(item,"label")}</span>
+                    </div>
+                ))}
+            </div>
+            {zones.length == 0 && entries.length == 0 ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">No DNS zones synced. Connect a DNS provider (Cloudflare, Route 53, Cloud DNS, DigitalOcean, Netlify, Azure DNS or Vercel) and zones appear after the next sync.</p>
+            ) : (
+                <div class="flex flex-col">
+                    {zones.length > 0 ? (<Zones rows={zones} open={open} />) : null}
+                    <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+                        <h2 class="text-sm font-medium text-on-surface">Records</h2>
+                        <div role="group" ariaLabel="Filter records by status" class="flex text-xs rounded-lg border border-border overflow-hidden">
+                            {filters.map((item) => (
+                                <button ariaPressed={filter == jsonField(item,"key")}
+                                    class={"px-2.5 py-1 " + (filter == jsonField(item,"key") ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")}
+                                    onClick={() => { update(jsonField(item,"key")) }}>{jsonField(item,"label")}</button>
+                            ))}
+                        </div>
+                    </div>
+                    {records.length == 0 ? (
+                        <p class="text-sm text-on-surface-faint whitespace-normal">{jsonField(itemBy(filters,"key",filter),"empty")}</p>
+                    ) : (<Records rows={records} open={open} />)}
+                    {notes.length > 0 ? (<Skipped rows={notes} />) : null}
+                    <p class="mt-4 text-xs text-on-surface-faint whitespace-normal">A dangling record points at a provider name nothing synced claims, the sign of a possible subdomain takeover. These also show on Posture as high-severity findings.</p>
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func DnsPanel(org: string, token: string, workspace: number, revision: number, desktop: bool, open: (row: string) => void) {
+    var scope = ""
+    var requested = ""
+    var refresh = 0
+    var view = ""
+    var issue = ""
+    var filter = "all"
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        view = ""
+        issue = ""
+        filter = "all"
+    }
+    key := context + "/" + revision + "/" + refresh
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            data := loadInventory(org,token,desktop)
+            if scope != context || requested != key { return }
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6">
+            <h1 class="text-xl font-semibold mb-1">Domains</h1>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal">Every DNS zone and record across your providers, with each target checked against your workspace. From synced data; nothing here resolves DNS.</p>
+            {issue != "" && view == "" ? (
+                <div class="flex gap-1 items-center text-sm text-danger" role="alert">
+                    <span>{"Couldn't load the DNS inventory: " + issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (<p class="text-sm text-on-surface-faint" role="status">Reading synced zones and records…</p>) : (
+                <div class="flex flex-col shrink-0">
+                    {issue != "" ? (<p class="mb-4 text-xs text-danger" role="alert">{"Couldn't refresh; showing the last loaded inventory. " + issue}</p>) : null}
+                    <Inventory view={view} filter={filter} update={(name: string) => { filter = name }} open={open} />
+                </div>
+            )}
+        </div>
+    )
+}

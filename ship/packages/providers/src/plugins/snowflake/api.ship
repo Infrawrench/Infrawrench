@@ -1,0 +1,484 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8, Bytes } from "std/bytes"
+import { gunzip } from "std/archive"
+import { bytesToHex, uuid } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, replace, split, join, substring, len, words } from "std/str"
+import { abs, floor, round, min, max, pow, finite, parseNumber } from "std/math"
+import { now, sleep, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, slice } from "std/collections"
+import { pathEncode, requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { authHeaders } from "./auth"
+
+const DEFAULT_TIMEOUT_SEC = 120
+const DEFAULT_MAX_ROWS = 50000
+const MAX_POLL_MS = 600000
+const MAX_ATTEMPTS = 4
+const MAX_GUNZIP_BYTES = 67108864
+
+export func queryTag() string { return "infrawrench" }
+
+export func ident(name: string) string {
+    return "\"" + replace(name, "\"", "\"\"") + "\""
+}
+
+export func qualified(parts: string[]) string {
+    var quoted: string[] = []
+    for p in parts { quoted.push(ident(p)) }
+    return join(quoted, ".")
+}
+
+export func literal(value: string) string {
+    var escaped = replace(value, "\\", "\\\\")
+    escaped = replace(escaped, "'", "''")
+    return "'" + escaped + "'"
+}
+
+export func isNotAuthorized(res: Json) bool {
+    if !res.flag("isSnowflakeError") { return false }
+    status := res.num("status")
+    if status == 401 || status == 403 { return true }
+    code := res.text("code")
+    if code == "002003" || code == "003001" || code == "002037" { return true }
+    return testPattern("does not exist or not authorized|insufficient privileges|not authorized", "i", res.text("error"))
+}
+
+export func isPrivilegeDenied(res: Json) bool {
+    if !res.flag("isSnowflakeError") { return false }
+    status := res.num("status")
+    if status == 401 || status == 403 { return false }
+    return isNotAuthorized(res)
+}
+
+export func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+export func numVal(v: Json) Json {
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    raw := trim(v.asText())
+    if raw == "" { return jsonValue(null) }
+    n := parseNumber(raw)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+export func boolVal(v: Json) Json {
+    if v.kind() == "boolean" { return v }
+    if v.kind() != "string" { return jsonValue(null) }
+    s := toLower(trim(v.asText()))
+    if s == "true" || s == "y" || s == "yes" { return jsonValue(true) }
+    if s == "false" || s == "n" || s == "no" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+export func decodeCell(value: Json, column: Json) Json {
+    if !value.present() || value.kind() == "null" { return jsonValue(null) }
+    raw := value.asText()
+    colType := toLower(column.text("type"))
+    scale := column.get("scale").kind() == "number" ? column.num("scale") : 0
+
+    if colType == "fixed" {
+        n := parseNumber(raw)
+        if scale > 0 {
+            return finite(n) ? jsonValue(n) : jsonValue(raw)
+        }
+        if finite(n) && n == floor(n) && abs(n) <= 9007199254740991 {
+            return jsonValue(n)
+        }
+        return jsonValue(raw)
+    }
+    if colType == "real" {
+        n := parseNumber(raw)
+        return finite(n) ? jsonValue(n) : jsonValue(raw)
+    }
+    if colType == "boolean" {
+        return jsonValue(toLower(raw) == "true")
+    }
+    if colType == "date" {
+        days := parseNumber(raw)
+        if !finite(days) { return jsonValue(raw) }
+        iso := isoFromMillis(days * 86400000)
+        return iso != "" ? jsonValue(substring(iso, 0, 10)) : jsonValue(raw)
+    }
+    if colType == "time" {
+        secs := parseNumber(raw)
+        if !finite(secs) { return jsonValue(raw) }
+        iso := isoFromMillis(secs * 1000)
+        return iso != "" ? jsonValue(substring(iso, 11, 19)) : jsonValue(raw)
+    }
+    if colType == "timestamp_ltz" || colType == "timestamp_ntz" || colType == "timestamp_tz" {
+        first := split(raw, " ")[0]
+        secs := parseNumber(first)
+        if !finite(secs) { return jsonValue(raw) }
+        iso := isoFromMillis(round(secs * 1000))
+        return iso != "" ? jsonValue(iso) : jsonValue(raw)
+    }
+    return jsonValue(raw)
+}
+
+func decodeBytesText(rawBytes: Bytes) string {
+    if !rawBytes.present() { return "" }
+    if rawBytes.size() >= 2 && bytesToHex(rawBytes.slice(0, 2)) == "1f8b" {
+        unzipped := gunzip(rawBytes, MAX_GUNZIP_BYTES)
+        if unzipped.present() { return unzipped.text() }
+    }
+    return rawBytes.text()
+}
+
+func sendRawRequest(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, method: string, url: string, bodyText: string) Json {
+    authRes := authHeaders(
+        ctx.get("credential"),
+        ctx.get("account").text("jwtAccount"),
+        ctx.text("user"),
+        authCache
+    )
+    if !authRes.flag("ok") {
+        return Json { ok: false, status: 0, text: "", error: authRes.text("error"), isSnowflakeError: false }
+    }
+    var headers = authRes.get("headers")
+    headers = headers.set("Accept", jsonValue("application/json"))
+    headers = headers.set("User-Agent", jsonValue("Infrawrench/1.0"))
+    if bodyText != "" {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    caCert := ctx.text("caCert")
+
+    if httpService.request != null {
+        var req = Json { url, method, headers, responseEncoding: "binary" }
+        if bodyText != "" { req = req.set("body", jsonValue(bodyText)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                text: "",
+                error: "Snowflake network error",
+                isSnowflakeError: false
+            }
+        }
+        status := res.num("status")
+        b64 := res.text("bodyBase64")
+        var text = ""
+        if b64 != "" {
+            rawBytes := fromBase64(b64)
+            text = rawBytes.present() ? decodeBytesText(rawBytes) : res.text("body")
+        } else {
+            text = res.text("body")
+        }
+        return Json { ok: true, status, text, error: "" }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: MAX_GUNZIP_BYTES, timeoutMs: 120000 }
+    if bodyText != "" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, text: "", error: "Snowflake network error", isSnowflakeError: false }
+    }
+    status := res.num("status")
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    text := rawBytes.present() ? decodeBytesText(rawBytes) : ""
+    return Json { ok: true, status, text, error: "" }
+}
+
+func isRetriedStatus(status: number) bool {
+    return status == 429 || status == 503 || status == 504
+}
+
+func requestWithRetries(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, method: string, baseUrl: string, reqId: string, isSubmit: bool, bodyText: string) Json {
+    var attempt = 0
+    for true {
+        url := isSubmit ? baseUrl + "?requestId=" + reqId + (attempt > 0 ? "&retry=true" : "") : baseUrl
+        res := sendRawRequest(ctx, httpService, authCache, method, url, bodyText)
+        if !res.flag("ok") { return res }
+        status := res.num("status")
+        if !isRetriedStatus(status) || attempt == MAX_ATTEMPTS - 1 {
+            return res
+        }
+        sleep(1000 * pow(2, attempt))
+        attempt = attempt + 1
+    }
+    return Json { ok: false, status: 0, text: "", error: "Snowflake request failed" }
+}
+
+func parseBody(text: string) Json {
+    if text == "" { return Json {} }
+    parsed := readJson(text)
+    if parsed.kind() == "object" { return parsed }
+    return Json { message: substring(text, 0, 500) }
+}
+
+func snowflakeErrorFor(status: number, body: Json) Json {
+    code := body.text("code")
+    sqlState := body.text("sqlState")
+    msg := body.text("message")
+    var errText = ""
+    if status == 401 {
+        errText = "Snowflake rejected the credentials (401): " + (msg != "" ? msg : "check the account identifier, user and key or token") + "."
+    } else if status == 403 {
+        errText = "Snowflake refused the request (403): " + (msg != "" ? msg : "a network policy or role restriction may be blocking it") + "."
+    } else if status == 408 {
+        errText = "Snowflake: the statement timed out."
+    } else {
+        errText = "Snowflake: " + (msg != "" ? msg : "request failed with status " + status)
+    }
+    return Json {
+        ok: false,
+        status,
+        code,
+        sqlState,
+        error: errText,
+        isSnowflakeError: true,
+        isIncompleteList: false
+    }
+}
+
+func decodeRows(data: Json[], columns: Json[], keepCase: bool) Json[] {
+    var keys: string[] = []
+    for c in columns {
+        keys.push(keepCase ? c.text("name") : toLower(c.text("name")))
+    }
+    var out: Json[] = []
+    for rawRow in data {
+        cells := rawRow.list()
+        var obj = Json {}
+        var i = 0
+        for i < columns.length {
+            cell := i < cells.length ? cells[i] : jsonValue(null)
+            obj = obj.set(keys[i], decodeCell(cell, columns[i]))
+            i = i + 1
+        }
+        out.push(obj)
+    }
+    return out
+}
+
+func placePathOf(statement: string) string {
+    collapsed := join(words(statement), " ")
+    return len(collapsed) > 80 ? substring(collapsed, 0, 80) : collapsed
+}
+
+export func runSql(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, opts: Json) Json {
+    hasBindings := opts.get("bindings").kind() == "object"
+    hasMulti := opts.get("multiStatementCount").kind() == "number"
+    if hasBindings && hasMulti {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Snowflake: bind variables are not supported in multi-statement requests.",
+            isSnowflakeError: false
+        }
+    }
+
+    wh := opts.text("warehouse") != "" ? opts.text("warehouse") : ctx.text("warehouse")
+    role := opts.text("role") != "" ? opts.text("role") : ctx.text("role")
+    timeoutSec := opts.get("timeoutSec").kind() == "number" && opts.num("timeoutSec") > 0 ? opts.num("timeoutSec") : DEFAULT_TIMEOUT_SEC
+
+    var parameters = Json { timezone: "UTC", query_tag: queryTag() }
+    if hasMulti {
+        parameters = parameters.set("MULTI_STATEMENT_COUNT", jsonValue("" + opts.num("multiStatementCount")))
+    }
+    extraParams := opts.get("parameters")
+    if extraParams.kind() == "object" {
+        for pk in extraParams.keys() {
+            parameters = parameters.set(pk, extraParams.get(pk))
+        }
+    }
+
+    var body = Json { statement, timeout: timeoutSec, parameters }
+    if wh != "" { body = body.set("warehouse", jsonValue(wh)) }
+    if role != "" { body = body.set("role", jsonValue(role)) }
+    if opts.text("database") != "" { body = body.set("database", jsonValue(opts.text("database"))) }
+    if opts.text("schema") != "" { body = body.set("schema", jsonValue(opts.text("schema"))) }
+    if hasBindings { body = body.set("bindings", opts.get("bindings")) }
+
+    host := ctx.get("account").text("host")
+    baseUrl := "https://" + host + "/api/v2/statements"
+    reqId := uuid()
+    bodyJson := body.encode()
+    placePath := placePathOf(statement)
+
+    submitRes := requestWithRetries(
+        ctx,
+        httpService,
+        authCache,
+        "POST",
+        baseUrl,
+        reqId,
+        true,
+        bodyJson
+    )
+    if !submitRes.flag("ok") { return submitRes }
+
+    var status = submitRes.num("status")
+    var parsed = parseBody(submitRes.text("text"))
+    var statementHandle = parsed.text("statementHandle")
+
+    started := now()
+    var delay = 500
+    maxPoll := max(MAX_POLL_MS, timeoutSec * 1000)
+    for status == 202 {
+        if statementHandle == "" {
+            return Json {
+                ok: false,
+                status: 202,
+                error: "Snowflake: statement accepted without a handle.",
+                isSnowflakeError: true
+            }
+        }
+        if now() - started > maxPoll {
+            return Json {
+                ok: false,
+                status: 408,
+                error: "Snowflake: gave up waiting for the statement to finish.",
+                isSnowflakeError: true
+            }
+        }
+        sleep(delay)
+        delay = min(delay * 2, 5000)
+        pollUrl := baseUrl + "/" + pathEncode(statementHandle)
+        pollRes := requestWithRetries(
+            ctx,
+            httpService,
+            authCache,
+            "GET",
+            pollUrl,
+            "",
+            false,
+            ""
+        )
+        if !pollRes.flag("ok") { return pollRes }
+        status = pollRes.num("status")
+        parsed = parseBody(pollRes.text("text"))
+        if parsed.text("statementHandle") != "" {
+            statementHandle = parsed.text("statementHandle")
+        }
+        if status != 200 && status != 202 {
+            return snowflakeErrorFor(status, parsed)
+        }
+    }
+    if status != 200 {
+        return snowflakeErrorFor(status, parsed)
+    }
+
+    meta := parsed.get("resultSetMetaData")
+    var columns: Json[] = []
+    if meta.kind() == "object" {
+        for c in meta.rows("rowType") {
+            var col = Json { name: c.text("name"), "type": c.text("type") }
+            if c.get("scale").kind() == "number" {
+                col = col.set("scale", c.get("scale"))
+            }
+            columns.push(col)
+        }
+    }
+
+    maxRows := opts.get("maxRows").kind() == "number" && opts.num("maxRows") > 0 ? opts.num("maxRows") : DEFAULT_MAX_ROWS
+    keepCase := opts.flag("keepColumnCase")
+    everyRow := opts.flag("everyRow")
+    numRowsIsZero := meta.kind() == "object" && meta.get("numRows").kind() == "number" && meta.num("numRows") == 0
+
+    var firstPage: Json[] = []
+    if everyRow && !numRowsIsZero {
+        check := requireListPage(parsed, "Snowflake", placePath, "data")
+        if !check.flag("ok") {
+            return Json {
+                ok: false,
+                status: 200,
+                error: check.text("error"),
+                isSnowflakeError: false,
+                isIncompleteList: true
+            }
+        }
+        firstPage = check.rows("items")
+    } else {
+        firstPage = parsed.rows("data")
+    }
+
+    var rows = decodeRows(firstPage, columns, keepCase)
+    partInfo := meta.kind() == "object" ? meta.rows("partitionInfo") : []
+    partitions := partInfo.length > 0 ? partInfo.length : 1
+    var truncated = false
+    var p = 1
+    for p < partitions {
+        if rows.length >= maxRows {
+            truncated = true
+            break
+        }
+        if statementHandle == "" {
+            return Json {
+                ok: false,
+                status,
+                error: "Snowflake: the result has " + partitions + " partitions and no statement handle to read them by.",
+                isSnowflakeError: true
+            }
+        }
+        partUrl := baseUrl + "/" + pathEncode(statementHandle) + "?partition=" + p
+        partRes := requestWithRetries(
+            ctx,
+            httpService,
+            authCache,
+            "GET",
+            partUrl,
+            "",
+            false,
+            ""
+        )
+        if !partRes.flag("ok") { return partRes }
+        partBody := parseBody(partRes.text("text"))
+        if partRes.num("status") != 200 {
+            return snowflakeErrorFor(partRes.num("status"), partBody)
+        }
+        partRowZero := p < partInfo.length && partInfo[p].get("rowCount").kind() == "number" && partInfo[p].num("rowCount") == 0
+        var partData: Json[] = []
+        if partRowZero {
+            partData = partBody.rows("data")
+        } else {
+            pCheck := requireListPage(partBody, "Snowflake", placePath, "data")
+            if !pCheck.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: 200,
+                    error: pCheck.text("error"),
+                    isSnowflakeError: false,
+                    isIncompleteList: true
+                }
+            }
+            partData = pCheck.rows("items")
+        }
+        for decoded in decodeRows(partData, columns, keepCase) {
+            rows.push(decoded)
+        }
+        p = p + 1
+    }
+
+    if rows.length > maxRows {
+        rows = slice(rows, 0, maxRows)
+        truncated = true
+    }
+    if truncated && everyRow {
+        truncErr := listTruncatedError("Snowflake", placePath, rows.length, 0, maxRows)
+        return Json {
+            ok: false,
+            status: 200,
+            error: truncErr.errorMessage(),
+            isSnowflakeError: false,
+            isIncompleteList: true
+        }
+    }
+
+    var out = Json { ok: true, columns, rows, truncated, error: "" }
+    if statementHandle != "" {
+        out = out.set("statementHandle", jsonValue(statementHandle))
+    }
+    return out
+}

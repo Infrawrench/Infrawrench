@@ -1,0 +1,83 @@
+import { readJson, jsonValue } from "std/json"
+import { trim, substring, len } from "std/str"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func unplannedState(raw: string) string {
+    if raw == "investigating" { return "investigating" }
+    if raw == "identified" { return "identified" }
+    if raw == "recovering" { return "monitoring" }
+    if raw == "resolved" || raw == "false_alarm" { return "resolved" }
+    return "investigating"
+}
+
+func isReported(n: Json) bool {
+    timeline := n.text("timeline_state")
+    kind := n.text("type")
+    if kind == "planned" {
+        return n.text("state") == "underway" || timeline == "present"
+    }
+    if kind == "unplanned" {
+        return timeline == "present" || timeline == "past_recent"
+    }
+    return timeline == "present"
+}
+
+export func parsePostmarkStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if !parsed.exists() || parsed.kind() != "object" || parsed.get("notices").kind() != "array" {
+        return Json {
+            ok: false,
+            items: [],
+            error: "Postmark status feed: expected a { notices: [...] } document"
+        }
+    }
+    var out: Json[] = []
+    for n in parsed.rows("notices") {
+        idVal := n.get("id")
+        if !idVal.present() || idVal.kind() == "null" { continue }
+        if !isReported(n) { continue }
+        extId := idVal.kind() == "number" ? "" + idVal.asNum() : idVal.asText()
+        planned := n.text("type") == "planned"
+        rawState := n.text("state")
+        var state = ""
+        if planned {
+            state = (rawState == "complete" || rawState == "cancelled") ? "resolved" : "monitoring"
+        } else {
+            state = unplannedState(rawState)
+        }
+        startedAt := n.text("began_at") != "" ? n.text("began_at")
+            : n.text("created_at") != "" ? n.text("created_at")
+            : n.text("updated_at") != "" ? n.text("updated_at")
+            : "1970-01-01T00:00:00.000Z"
+        latest := n.get("latest_update")
+        rawContent := latest.kind() == "object" ? latest.text("content") : ""
+        cleanText := rawContent != "" ? trim(stripStatusHtml(rawContent)) : ""
+        title := n.text("subject") != "" ? n.text("subject") : "Postmark notice"
+
+        var item = Json {
+            externalId: extId,
+            title,
+            state,
+            impact: planned ? "maintenance" : "major",
+            startedAt,
+            regions: [],
+            services: ["Postmark"],
+            providerWide: true
+        }
+        if n.text("url") != "" {
+            item = item.set("url", jsonValue(n.text("url")))
+        }
+        if state == "resolved" && n.text("ended_at") != "" {
+            item = item.set("resolvedAt", jsonValue(n.text("ended_at")))
+        }
+        if n.text("updated_at") != "" {
+            item = item.set("lastUpdateAt", jsonValue(n.text("updated_at")))
+        }
+        if cleanText != "" {
+            clipped := len(cleanText) > 2000 ? substring(cleanText, 0, 2000) : cleanText
+            item = item.set("lastUpdateText", jsonValue(clipped))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out }
+}

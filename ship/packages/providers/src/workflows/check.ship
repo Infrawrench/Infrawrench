@@ -1,0 +1,34 @@
+import { generateInfraDts } from "./dts"
+import { checkSource } from "./checker"
+import { compilerLibraries } from "./compilerLibraries"
+import { readJson } from "std/json"
+import { accountPlugins } from "../registry"
+import { directory, workflowPlugins } from "../metadata"
+import { listLocalAccounts } from "@infrawrench/ship-storage"
+import { metricDefinitions, declaredSecrets, draftDeclarations } from "./declarations"
+import { validCheck, feedback, checkOptions, failure } from "./feedback"
+
+func localDeclarations(input: Json, plugins: Json[]) string {
+    config := Json {
+        plugins, metrics: metricDefinitions(input), secrets: declaredSecrets(input),
+        interactive: true, approvals: false, costs: false, ai: false
+    }
+    return generateInfraDts(config)
+}
+
+export func check(input: Json, plugins: Json[]) Json {
+    if !validCheck(input) { return failure(input) }
+    types := input.get("cloudTypes").exists() ? draftDeclarations(input) : localDeclarations(input,plugins)
+    if types == "" { return failure(input) }
+    options := checkOptions(input,types)
+    return feedback(input,checkSource(options,readJson(compilerLibraries())))
+}
+
+// Load account names and manifest schemas only. Type checks never open
+// provider clients or retrieve stored secret values.
+[host]
+export func checkWorkflow(input: Json) Json {
+    path := input.text("accountsPath")
+    if input.get("cloudTypes").exists() || listLocalAccounts(path).length == 0 { return check(input,[]) }
+    return check(input,workflowPlugins(directory(path,accountPlugins(path))))
+}

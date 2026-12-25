@@ -1,0 +1,138 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { loadCoverage, save, Cards } from "./model"
+import { Coverage, Gaps } from "./Table"
+import { Policies } from "./Policies"
+import { Drills } from "./Drills"
+import { setText } from "../services/form"
+
+func Body(view: string, tab: string, kind: string, policy: string, drill: string, expanded: bool, busy: bool, issue: string, problem: string,
+    choose: (id: string) => void, filter: (kind: string) => void, open: (row: string) => void, toggle: () => void,
+    edit: (draft: string) => void, record: (draft: string) => void, submit: (op: string, draft: string) => void) {
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex flex-col mb-5"><Cards cards={jsonSubArray(view,"cards")} /></div>
+            <div class="mb-4 flex self-start text-xs border border-border rounded-lg overflow-hidden" role="tablist" ariaLabel="Backup views">
+                {jsonSubArray(view,"tabs").map((entry) => (
+                    <button class={"px-3 py-1.5 " + (tab == jsonField(entry,"id") ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")}
+                        role="tab" ariaSelected={tab == jsonField(entry,"id")} onClick={() => { choose(jsonField(entry,"id")) }}>{jsonField(entry,"label")}</button>
+                ))}
+            </div>
+            {issue != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{issue}</p>) : null}
+            {tab == "gaps" ? (
+                <Gaps view={view} kind={kind} pick={filter} open={open} />
+            ) : tab == "coverage" ? (
+                <Coverage rows={jsonSubArray(view,"resources")} open={open} />
+            ) : tab == "policies" ? (
+                <Policies view={view} draft={policy} busy={busy} change={edit} submit={submit} />
+            ) : (
+                <Drills view={view} draft={drill} issue={problem} busy={busy} expanded={expanded} toggle={toggle} change={record} submit={submit} open={open} />
+            )}
+        </div>
+    )
+}
+
+export func BackupsPanel(org: string, token: string, workspace: number, revision: number, open: (row: string) => void) {
+    var scope = ""
+    var requested = ""
+    var refresh = 0
+    var sequence = 0
+    var view = ""
+    var failed = ""
+    var issue = ""
+    var busy = false
+    var tab = "gaps"
+    var kind = "all"
+    var policy = ""
+    var drill = ""
+    var expanded = false
+    var problem = ""
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        requested = ""
+        view = ""
+        tab = "gaps"
+        kind = "all"
+        policy = ""
+        drill = "{\"outcome\":\"verified\"}"
+        expanded = false
+        failed = ""
+        issue = ""
+        busy = false
+        problem = ""
+    }
+    if org == "" {
+        return (
+            <div class="p-6 overflow-y-auto flex-1 flex flex-col">
+                <h1 class="text-xl font-semibold mb-1">Backups</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Backup coverage is a cloud feature. Sign in to an organization to see which resources are recoverable.</p>
+            </div>
+        )
+    }
+    key := context + "/" + revision + "/" + refresh
+    if requested != key {
+        requested = key
+        sequence = sequence + 1
+        current := sequence
+        failed = ""
+        spawn (() => {
+            result := loadCoverage(org,token)
+            if sequence != current || scope != context { return }
+            failed = jsonField(result,"error")
+            if failed == "" { view = result }
+        })()
+    }
+    return (
+        <div class="flex-1 overflow-y-auto p-6 flex flex-col min-w-0 min-h-0">
+            <h1 class="text-xl font-semibold mb-1">Backups</h1>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal shrink-0">{"What is recoverable across every provider: which stateful resources have a backup, how old it is, and which backups outlived their resource. From synced data only."}</p>
+            {view == "" && failed == "" ? (<p role="status" class="text-sm text-on-surface-faint">Scanning synced resources…</p>) : null}
+            {failed != "" ? (
+                <div role="alert" class={"flex flex-wrap gap-1 mb-4 text-danger " + (view == "" ? "text-sm" : "text-xs")}>
+                    <p class="whitespace-normal">{(view == "" ? "Couldn't load the backup coverage: " : "Couldn't refresh; showing the last loaded coverage. ") + failed}</p>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : null}
+            {view != "" ? (
+                <Body view={view} tab={tab} kind={kind} policy={policy} drill={drill} expanded={expanded} busy={busy} issue={issue} problem={problem}
+                    choose={(v: string) => {
+                        if tab != v && tab == "drills" {
+                            expanded = false
+                            drill = "{\"outcome\":\"verified\"}"
+                            problem = ""
+                        }
+                        tab = v
+                    }}
+                    filter={(v: string) => { kind = v }} open={open} toggle={() => { expanded = !expanded }}
+                    edit={(v: string) => {
+                        if v == "" || policy == "" || jsonField(v,"id") != jsonField(policy,"id") { issue = "" }
+                        policy = v
+                    }}
+                    record={(v: string) => {
+                        if jsonField(drill,"resourceId") != jsonField(v,"resourceId") { problem = "" }
+                        drill = v
+                    }}
+                    submit={(op: string, draft: string) => {
+                        if busy { return }
+                        busy = true
+                        issue = ""
+                        problem = ""
+                        spawn (() => {
+                            result := save(org,token,op,draft)
+                            if scope != context { return }
+                            busy = false
+                            message := jsonField(result,"error")
+                            if op == "drill" {
+                                problem = message
+                                if message == "" { drill = setText("{}","outcome",jsonField(draft,"outcome")) }
+                            } else {
+                                issue = message
+                                if message == "" { policy = "" }
+                            }
+                            if message == "" { refresh = refresh + 1 }
+                        })()
+                    }} />
+            ) : null}
+        </div>
+    )
+}

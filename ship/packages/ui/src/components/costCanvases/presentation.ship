@@ -1,0 +1,79 @@
+import { kpiValue } from "../dashboard/kpi/card"
+import { bucketLabel } from "../dashboard/periods"
+import { dimensionLabel } from "../dashboard/query/dimensions"
+import { money } from "../charts/values"
+import { fixed } from "std/math"
+import { join } from "std/str"
+import { map } from "std/collections"
+import { strings, textOr } from "../records"
+
+func calendarRange(row: Json) string {
+    if row.text("from") == "" || row.text("to") == "" { return "" }
+    return row.text("from") + " to " + row.text("to")
+}
+
+func kpiBlock(kpi: Json, locale: string) Json {
+    percent := kpi.num("changePercent")
+    change := kpi.get("changePercent").kind() == "number" ? (percent >= 0 ? "+" : "") + fixed(percent,1) + "%" : ""
+    return Json {
+        value: kpiValue(kpi,kpi.get("value"),locale), change, up: percent > 0,
+        "range": calendarRange(kpi), note: kpi.text("note")
+    }
+}
+
+func tableBlock(query: Json, table: Json, locale: string) Json {
+    if !table.present() { return Json { empty: true } }
+    binning := query.text("binning")
+    dimension := query.text("groupBy")
+    label := dimension == "tag" ? query.text("groupByTagKey") : dimensionLabel(dimension)
+    currency := textOr(table.text("currency"),"USD")
+    var columns: string[] = []
+    if binning != "none" {
+        columns = map(table.rows("columns"),(col: Json) => bucketLabel(col.asText(),binning,locale))
+    }
+    var rows: Json[] = []
+    for row in table.rows("rows") {
+        var values: string[] = []
+        if binning != "none" {
+            values = map(row.rows("values"),(v: Json) => money(v.asNum(),currency,locale))
+        }
+        name := row.text("key") == "__other__" ? "Other" : row.text("label")
+        rows.push(Json { label: name, values, total: money(row.num("total"),currency,locale) })
+    }
+    return Json { label, "range": calendarRange(table), columns, rows, other: join(strings(table.rows("otherCurrencies")),", ") }
+}
+
+func anomaliesBlock(result: Json, locale: string) Json {
+    var anomalies: Json[] = []
+    if !result.flag("withheld") {
+        for item in result.rows("anomalies") {
+            label := item.text("day") + " · " + dimensionLabel(item.text("dimension")) + ": " + item.text("dimensionKey")
+            currency := item.text("currency")
+            value := money(item.num("actualCents")/100,currency,locale)
+            baseline := item.text("kind") == "new_source" ? "" : money(item.num("baselineCents")/100,currency,locale)
+            anomalies.push(Json { label, value, baseline })
+        }
+    }
+    return Json { withheld: result.get("withheld"), anomalies }
+}
+
+export func displayBlock(block: Json, result: Json, locale: string) Json {
+    kind := block.text("kind")
+    if kind == "chart" { return Json { config: block.get("config") } }
+    if !result.present() || result.text("kind") != kind { return Json { loading: true } }
+    if result.text("error") != "" { return Json { error: result.text("error") } }
+    if kind == "text" { return Json { text: result.get("text") } }
+    if kind == "kpi" { return kpiBlock(result.get("kpi"),locale) }
+    if kind == "table" { return tableBlock(block.get("query"),result.get("table"),locale) }
+    if kind == "anomalies" { return anomaliesBlock(result,locale) }
+    if kind == "budgets" { return Json { budgets: result.get("budgets"), missing: result.rows("missing").length } }
+    if kind == "custom_graph" {
+        title := textOr(block.text("title"),result.get("graph").text("name"))
+        return Json { title, spec: result.get("spec") }
+    }
+    if kind == "cost_report" && result.get("report").present() {
+        report := result.get("report")
+        return Json { title: textOr(block.text("title"),report.text("name")), config: report.get("config") }
+    }
+    return Json { empty: true }
+}

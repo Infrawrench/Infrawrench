@@ -1,0 +1,102 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import { fieldString, fieldBool, tfStr, tfBool, tfRef, tfList } from "@infrawrench/ship-plugin-base"
+
+export func mapPostHogTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    projectId := fieldString(fields, "projectId")
+    extId := resource.text("externalId")
+    if projectId == "" || extId == "" { return jsonValue(null) }
+
+    rtId := resource.text("resourceTypeId")
+    description := fieldString(fields, "description")
+    rawTags := fieldString(fields, "tags")
+    var tagItems: Json[] = []
+    if rawTags != "" {
+        for t in split(rawTags, ", ") {
+            if t != "" { tagItems.push(tfStr(t)) }
+        }
+    }
+
+    var attributes = Json { project_id: tfStr(projectId) }
+    var tfType = ""
+
+    if rtId == "feature-flag" {
+        tfType = "posthog_feature_flag"
+        attributes = attributes.set("key", tfStr(fieldString(fields, "key")))
+        name := fieldString(fields, "name")
+        if name != "" { attributes = attributes.set("name", tfStr(name)) }
+        attributes = attributes.set("active", tfBool(fieldBool(fields, "active")))
+        filters := fieldString(fields, "filtersJson")
+        if filters != "" { attributes = attributes.set("filters", tfStr(filters)) }
+    } else if rtId == "dashboard" {
+        tfType = "posthog_dashboard"
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        attributes = attributes.set("name", tfStr(name))
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        attributes = attributes.set("pinned", tfBool(fieldBool(fields, "pinned")))
+    } else if rtId == "cohort" {
+        tfType = "posthog_cohort"
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        attributes = attributes.set("name", tfStr(name))
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        attributes = attributes.set("is_static", tfBool(fieldBool(fields, "isStatic")))
+        filters := fieldString(fields, "filtersJson")
+        if filters != "" { attributes = attributes.set("filters", tfStr(filters)) }
+    } else if rtId == "action" {
+        tfType = "posthog_action"
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        attributes = attributes.set("name", tfStr(name))
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        steps := fieldString(fields, "stepsJson")
+        if steps != "" { attributes = attributes.set("steps_json", tfStr(steps)) }
+    } else {
+        return jsonValue(null)
+    }
+
+    if tagItems.length > 0 && rtId != "cohort" {
+        attributes = attributes.set("tags", tfList(tagItems))
+    }
+
+    var comments: string[] = []
+    if rtId == "cohort" && fieldBool(fields, "isStatic") {
+        comments.push("Static cohort members are not exported; only the cohort itself is.")
+    }
+
+    resName := fieldString(fields, "key") != "" ? fieldString(fields, "key") : resource.text("displayName")
+    return Json {
+        resource: Json {
+            "type": tfType,
+            name: resName,
+            attributes,
+            importId: extId,
+            comments
+        }
+    }
+}
+
+export func posthogTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "posthog",
+            source: "PostHog/posthog",
+            version: "~> 1.0"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.posthog_api_key"),
+            host: tfRef("var.posthog_host")
+        },
+        variables: [
+            Json {
+                name: "posthog_api_key",
+                description: "PostHog personal API key",
+                sensitive: true
+            },
+            Json {
+                name: "posthog_host",
+                description: "PostHog API host, e.g. https://us.posthog.com"
+            }
+        ],
+        supportedResourceTypeIds: ["feature-flag", "dashboard", "cohort", "action"]
+    }
+}

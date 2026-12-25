@@ -1,0 +1,67 @@
+import { Dict, dict, includes, compareText, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { CostView, readCosts, ruleClaims, ruleKeys, withTags } from "./cost_rows"
+import { Adjustments, moveOf } from "./adjust"
+
+// Spend summed into the lines a customer's price is worked out from. How finely
+// it is summed matters: tiers and expressions see one line at a time.
+
+export struct Lines {
+    rows: Json[]
+    problem: string
+}
+
+export func accountBucket(id: string) string { return "acct:" + id }
+
+// Everything on an account goes to it, unless an earlier rule claimed it.
+export func accountRule(id: string) Json { return Json { cost_centre_id: accountBucket(id), "match": { accountId: id } } }
+
+func columnFor(basis: string) string { return basis == "amortized" ? "amortizedAmount" : (basis == "blended" ? "blendedAmount" : "amount") }
+
+// `buckets` picks what to keep; `everything` keeps all of it.
+export func pricingLines(view: CostView, rules: Json[], adjustments: Adjustments, first: string, last: string, basis: string, tagKeys: string[], buckets: string[], everything: bool) Lines {
+    var out: Json[] = []
+    if !everything && buckets.length == 0 { return Lines { rows: out, problem: "" } }
+    read := readCosts(view, first, last, true)
+    if read.problem != "" { return Lines { rows: out, problem: read.problem } }
+    ready := withTags(view, read.rows, ruleKeys(rules), first, last)
+    if ready.problem != "" { return Lines { rows: out, problem: ready.problem } }
+    column := columnFor(basis)
+    sums := dict<Json>()
+    for row in ready.rows {
+        var bucket = ""
+        for rule in rules {
+            if ruleClaims(rule.get("match"), row) {
+                bucket = rule.text("cost_centre_id")
+                break
+            }
+        }
+        target := moveOf(adjustments, row)
+        if target.text("kind") == "cost_centre" { bucket = target.text("id") }
+        if !everything && !includes(buckets, bucket) { continue }
+        var tags = Json {}
+        for key in tagKeys { if row.get("tags").get(key).exists() { tags = tags.set(key, row.get("tags").get(key)) } }
+        about := Json {
+            bucket, currency: row.text("currency"), month: substring(row.text("date"), 0, 7), accountId: row.text("accountId"), pluginId: row.text("pluginId"),
+            service: row.text("service"), region: row.text("region"), chargeType: row.text("chargeType"), unit: row.text("usageUnit"), tags
+        }
+        key := about.encode()
+        sum := sums.getOr(key, about)
+        cost := row.num(column)
+        listed := row.flag("listed")
+        sums.put(key, sum.merge(Json {
+            usage: sum.num("usage") + row.num("usageAmount"), collected: sum.num("collected") + cost,
+            listedCollected: sum.num("listedCollected") + (listed ? cost : 0), listAmount: sum.num("listAmount") + row.num("listPrice")
+        }))
+    }
+    // The same order every time, whatever order the rows came in.
+    for key in sorted(sums.keys(), (a: string, b: string) => compareText(a, b)) { out.push(sums.getOr(key, Json {})) }
+    return Lines { rows: out, problem: "" }
+}
+
+export func namedLines(lines: Json[], names: Json) Json[] {
+    var out: Json[] = []
+    for line in lines { out.push(line.set("accountName", names.get(line.text("accountId")).exists() ? names.get(line.text("accountId")) : line.get("accountId"))) }
+    return out
+}

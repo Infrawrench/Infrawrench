@@ -1,0 +1,497 @@
+import { Bytes } from "std/bytes"
+import { dict, Dict } from "std/collections"
+import { jsonValue } from "std/json"
+
+export enum ClientReply {
+    Ok(value: Json)
+    Void
+    Err(message: string, status: number)
+}
+
+export struct SshExecHost {
+    exec: async (script: string) => ClientReply
+}
+
+export struct HttpHostServices {
+    request?: async (req: Json) => Json
+    requestBytes?: async (req: Json, body: Bytes) => Json
+}
+
+export struct SqlHostServices {
+    query?: async (sql: string, params: Json[]) => ClientReply
+    execute?: async (sql: string, params: Json[]) => ClientReply
+    queryReadOnly?: async (sql: string, params: Json[]) => ClientReply
+}
+
+export struct KvHostServices {
+    command?: async (args: Json[]) => ClientReply
+}
+
+export struct DockerHostServices {
+    command?: async (op: string, params: Json) => ClientReply
+}
+
+export struct SshHostServices {
+    exec?: async (command: string, opts: Json) => ClientReply
+    hostKey?: async () => ClientReply
+    pinnedHostKey?: async (host: string, port: number) => ClientReply
+}
+
+// For an account connected with OAuth: a token that is valid right now.
+export struct OAuthHostServices {
+    getAccessToken?: async () => ClientReply
+}
+
+// Values kept for a resource: null when there is none, and an error for one
+// that is there and cannot be read.
+export struct SecretHostServices {
+    getPlaintext?: async (resourceId: string, fieldKey: string) => ClientReply
+    setPlaintext?: async (resourceId: string, fieldKey: string, value: string) => ClientReply
+    // Around creating something: writes wait until `flush`, which says what
+    // could not be kept.
+    hold?: () => void
+    flush?: async () => string
+}
+
+// One read-only statement for the instance pricing warehouse: { columns, rows },
+// or null when it could not answer.
+export struct InstancePricingHostServices {
+    query?: async (sql: string, maxRows: number) => Json
+}
+
+export struct HostServices {
+    http?: HttpHostServices
+    secrets?: SecretHostServices
+    instancePricing?: InstancePricingHostServices
+    oauth?: OAuthHostServices
+    sql?: SqlHostServices
+    kv?: KvHostServices
+    docker?: DockerHostServices
+    ssh?: SshHostServices
+}
+
+export func httpOf(services: HostServices) HttpHostServices {
+    return services.http ?? HttpHostServices {}
+}
+
+export func oauthOf(services: HostServices) OAuthHostServices {
+    return services.oauth ?? OAuthHostServices {}
+}
+
+export func sqlOf(services: HostServices) SqlHostServices {
+    return services.sql ?? SqlHostServices {}
+}
+
+export func kvOf(services: HostServices) KvHostServices {
+    return services.kv ?? KvHostServices {}
+}
+
+export func dockerOf(services: HostServices) DockerHostServices {
+    return services.docker ?? DockerHostServices {}
+}
+
+export func sshOf(services: HostServices) SshHostServices {
+    return services.ssh ?? SshHostServices {}
+}
+
+export struct PluginClient {
+    listResources: async (typeId: string, accountId: string) => ClientReply
+    getResource: async (typeId: string, resourceId: string, accountId: string) => ClientReply
+    renderDetail: async (resource: Json) => ClientReply
+    enrichDetail?: async (resource: Json) => ClientReply
+    resolveOutput?: async (typeId: string, resourceId: string, outputKey: string, accountId: string) => ClientReply
+    getCreateConfig?: async (typeId: string, parentResourceId: Json) => ClientReply
+    createResource?: async (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => ClientReply
+    updateResource?: async (typeId: string, resourceId: string, accountId: string, fields: Json) => ClientReply
+    deleteResource?: async (typeId: string, resourceId: string, accountId: string) => ClientReply
+    estimateCost?: async (typeId: string, fields: Json) => ClientReply
+    getCreateSizePricing?: async (typeId: string, request: Json) => ClientReply
+    verifyCredentials?: async () => ClientReply
+    getLogs?: async (typeId: string, resourceId: string, accountId: string, options: Json) => ClientReply
+    getSshConfig?: async () => ClientReply
+    listStorageObjects?: async (bucket: string, prefix: Json) => ClientReply
+    getStorageAccessToken?: async () => ClientReply
+    installOnSsh?: async (host: SshExecHost) => ClientReply
+    releaseSshInstall?: async (refVal: Json) => ClientReply
+    invokeAction?: async (actionId: string, resource: Json, args: Json) => ClientReply
+    renderSidebarItem?: (resource: Json) => Json
+    fetchMetricSeries?: async (opts: Json) => ClientReply
+    fetchCostData?: async (opts: Json) => ClientReply
+    fetchDashboardStats?: async (opts: Json) => ClientReply
+    fetchQuotas?: async (opts: Json) => ClientReply
+    fetchCreditBalance?: async (opts: Json) => ClientReply
+    capabilities?: Dict<async (args: Json[]) => ClientReply>
+    // Set by the host, not by the plugin: where this client keeps secrets.
+    secrets?: SecretHostServices
+}
+
+export struct Plugin {
+    manifest: Json
+    resourceTypes: Json[]
+    createClient: async (credentials: Json, services: HostServices) => PluginClient | null
+    testCredentials?: Json
+    parseStatusFeed?: async (body: string) => Json[]
+    fetchPriceCatalog?: async (request: Json, services: HostServices) => ClientReply
+    policyTemplate?: async (capabilityIds: Json[]) => ClientReply
+    verifyPagingWebhook?: (req: Json) => ClientReply
+    listCredentialOptions?: async (fieldKey: string, credentials: Json) => ClientReply
+    remediationCommands?: (opts: Json) => Json[]
+    seatRemediationCommands?: (opts: Json) => Json[]
+    validateServerCredentials?: async (creds: Json, services: HostServices) => ClientReply
+    // "Connect with" for a provider whose flow is not the standard one, and
+    // what a new connection already says about the account.
+    completeOAuthConnection?: async (tokens: Json, http: HttpHostServices) => Json
+    exchangeOAuthCode?: async (request: Json, http: HttpHostServices) => ClientReply
+    buildOAuthAuthorizeUrl?: (params: Json) => string
+    registerOAuthClient?: async (request: Json, http: HttpHostServices) => ClientReply
+    extra?: Dict<async (args: Json[]) => ClientReply>
+}
+
+// Trait-based plugin client with cross-target default implementations for optional operations.
+export interface PluginClientProvider {
+    async listResources(self, typeId: string, accountId: string) ClientReply
+    async getResource(self, typeId: string, resourceId: string, accountId: string) ClientReply
+    async renderDetail(self, resource: Json) ClientReply
+    async enrichDetail(self, resource: Json) ClientReply {
+        return ClientReply.Ok(resource)
+    }
+    async resolveOutput(self, typeId: string, resourceId: string, outputKey: string, accountId: string) ClientReply {
+        return ClientReply.Err("resolveOutput not supported", 0)
+    }
+    async verifyCredentials(self) ClientReply {
+        return ClientReply.Err("verifyCredentials not supported", 0)
+    }
+}
+
+export func clientFromProvider(p: PluginClientProvider) PluginClient {
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => p.listResources(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => p.getResource(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => p.renderDetail(resource),
+        enrichDetail: (resource: Json) => p.enrichDetail(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => p.resolveOutput(typeId, resourceId, outputKey, accountId),
+        verifyCredentials: () => p.verifyCredentials()
+    }
+}
+
+export func replyJson(reply: ClientReply) Json {
+    return match reply {
+        ClientReply.Ok(val) => val,
+        ClientReply.Void => jsonValue(null),
+        ClientReply.Err(_, _) => jsonValue(null),
+    }
+}
+
+export func replyOk(reply: ClientReply) bool {
+    return match reply {
+        ClientReply.Ok(_) => true,
+        ClientReply.Void => true,
+        ClientReply.Err(_, _) => false,
+    }
+}
+
+export func replyError(reply: ClientReply) string {
+    return match reply {
+        ClientReply.Ok(_) => "",
+        ClientReply.Void => "",
+        ClientReply.Err(msg, _) => msg,
+    }
+}
+
+export func emptyClient() PluginClient {
+    return PluginClient {
+        listResources: (_t: string, _a: string) => ClientReply.Err("No client", 0),
+        getResource: (_t: string, _r: string, _a: string) => ClientReply.Err("No client", 0),
+        renderDetail: (_r: Json) => ClientReply.Err("No client", 0)
+    }
+}
+
+export func emptyPlugin() Plugin {
+    return Plugin {
+        manifest: Json {},
+        resourceTypes: [],
+        createClient: (_c: Json, _s: HostServices) => null
+    }
+}
+
+func isDeclared(manifest: Json, path: string[]) bool {
+    var current = manifest
+    for segment in path {
+        if current.kind() != "object" { return false }
+        current = current.get(segment)
+        if !current.present() { return false }
+        if current.kind() == "boolean" && !current.asBool() { return false }
+        if current.kind() == "string" && current.asText() == "" { return false }
+    }
+    return true
+}
+
+export func validateTypedPluginContract(plugin: Plugin) string[] {
+    var problems: string[] = []
+    manifest := plugin.manifest
+    priceCatalog := manifest.get("priceCatalog")
+    if priceCatalog.kind() == "object" && !priceCatalog.flag("requiresCredentials") {
+        if plugin.fetchPriceCatalog == null {
+            problems.push("manifest.priceCatalog is public but the plugin has no fetchPriceCatalog()")
+        }
+    }
+    if isDeclared(manifest, ["statusFeed"]) && plugin.parseStatusFeed == null {
+        problems.push("manifest.statusFeed is declared but the plugin has no parseStatusFeed()")
+    }
+    if isDeclared(manifest, ["preflight", "templateFormat"]) && plugin.policyTemplate == null {
+        problems.push("manifest.preflight.templateFormat is declared but the plugin has no policyTemplate()")
+    }
+    if isDeclared(manifest, ["paging", "webhook"]) && plugin.verifyPagingWebhook == null {
+        problems.push("manifest.paging.webhook is declared but the plugin has no verifyPagingWebhook()")
+    }
+    return problems
+}
+
+export func buildTypedAssociationCatalog(plugins: Plugin[]) Dict<Json[]> {
+    catalog := dict<Json[]>()
+    for plugin in plugins {
+        pluginId := plugin.manifest.text("id")
+        if pluginId == "" { continue }
+        for kind in plugin.resourceTypes {
+            typeId := kind.text("id")
+            for output in kind.rows("outputs") {
+                dnsVal := output.text("dnsValue")
+                if dnsVal == "" { continue }
+                role := "dns-" + dnsVal
+                var list = catalog.getOr(role, [])
+                list.push(Json {
+                    pluginId,
+                    resourceTypeId: typeId,
+                    outputKey: output.text("key")
+                })
+                catalog.put(role, list)
+            }
+        }
+    }
+    return catalog
+}
+
+func resolveAssociationRoles(config: Json, catalog: Dict<Json[]>) Json {
+    if !config.present() || config.kind() != "object" { return config }
+    rawFields := config.rows("fields")
+    var changed = false
+    var outFields: Json[] = []
+    for field in rawFields {
+        role := field.text("associationRole")
+        if role != "" && catalog.has(role) {
+            sources := catalog.getOr(role, [])
+            outFields.push(field.set("associationSources", jsonValue(sources)))
+            changed = true
+        } else {
+            outFields.push(field)
+        }
+    }
+    if !changed { return config }
+    return config.set("fields", jsonValue(outFields))
+}
+
+func wrapClientWithCatalog(client: PluginClient, catalog: Dict<Json[]>) PluginClient {
+    if client.getCreateConfig == null { return client }
+    origGetCfg := client.getCreateConfig
+    return PluginClient {
+        listResources: client.listResources,
+        getResource: client.getResource,
+        renderDetail: client.renderDetail,
+        enrichDetail: client.enrichDetail,
+        resolveOutput: client.resolveOutput,
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            if origGetCfg == null { return ClientReply.Err("getCreateConfig not supported", 0) }
+            return match origGetCfg(typeId, parentResourceId) {
+                ClientReply.Ok(cfg) => ClientReply.Ok(resolveAssociationRoles(cfg, catalog)),
+                ClientReply.Void => ClientReply.Void,
+                ClientReply.Err(msg, st) => ClientReply.Err(msg, st),
+            }
+        },
+        createResource: client.createResource,
+        updateResource: client.updateResource,
+        deleteResource: client.deleteResource,
+        estimateCost: client.estimateCost,
+        getCreateSizePricing: client.getCreateSizePricing,
+        verifyCredentials: client.verifyCredentials,
+        getLogs: client.getLogs,
+        getSshConfig: client.getSshConfig,
+        listStorageObjects: client.listStorageObjects,
+        getStorageAccessToken: client.getStorageAccessToken,
+        installOnSsh: client.installOnSsh,
+        releaseSshInstall: client.releaseSshInstall,
+        invokeAction: client.invokeAction,
+        renderSidebarItem: client.renderSidebarItem,
+        fetchMetricSeries: client.fetchMetricSeries,
+        fetchCostData: client.fetchCostData,
+        fetchDashboardStats: client.fetchDashboardStats,
+        fetchQuotas: client.fetchQuotas,
+        fetchCreditBalance: client.fetchCreditBalance,
+        capabilities: client.capabilities
+    }
+}
+
+export func hostTypedPlugin(plugin: Plugin, catalog: Dict<Json[]>) Plugin {
+    origCreate := plugin.createClient
+    return Plugin {
+        manifest: plugin.manifest,
+        resourceTypes: plugin.resourceTypes,
+        createClient: (credentials: Json, services: HostServices) => {
+            return match origCreate(credentials, services) {
+                c: PluginClient => wrapClientWithCatalog(c, catalog),
+                null => null,
+            }
+        },
+        testCredentials: plugin.testCredentials,
+        parseStatusFeed: plugin.parseStatusFeed,
+        fetchPriceCatalog: plugin.fetchPriceCatalog,
+        policyTemplate: plugin.policyTemplate,
+        verifyPagingWebhook: plugin.verifyPagingWebhook,
+        listCredentialOptions: plugin.listCredentialOptions,
+        remediationCommands: plugin.remediationCommands,
+        seatRemediationCommands: plugin.seatRemediationCommands,
+        validateServerCredentials: plugin.validateServerCredentials,
+        completeOAuthConnection: plugin.completeOAuthConnection,
+        exchangeOAuthCode: plugin.exchangeOAuthCode,
+        buildOAuthAuthorizeUrl: plugin.buildOAuthAuthorizeUrl,
+        registerOAuthClient: plugin.registerOAuthClient,
+        extra: plugin.extra
+    }
+}
+
+export func hostTypedPlugins(plugins: Plugin[]) Plugin[] {
+    catalog := buildTypedAssociationCatalog(plugins)
+    var out: Plugin[] = []
+    for plugin in plugins {
+        out.push(hostTypedPlugin(plugin, catalog))
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func client_reply_and_host_service_accessors() {
+        okReply := ClientReply.Ok(Json { count: 3 })
+        assert(replyOk(okReply), "Ok reply should be ok")
+        assertEq(replyJson(okReply).num("count"), 3)
+        assertEq(replyError(okReply), "")
+
+        voidReply := ClientReply.Void
+        assert(replyOk(voidReply), "Void reply should be ok")
+        assertEq(replyJson(voidReply).kind(), "null")
+        assertEq(replyError(voidReply), "")
+
+        errReply := ClientReply.Err("denied", 403)
+        assert(!replyOk(errReply), "Err reply should not be ok")
+        assertEq(replyJson(errReply).kind(), "null")
+        assertEq(replyError(errReply), "denied")
+
+        emptySvc := HostServices {}
+        assert(httpOf(emptySvc).request == null, "default http service has null request")
+        assert(sqlOf(emptySvc).query == null, "default sql service has null query")
+        assert(kvOf(emptySvc).command == null, "default kv service has null command")
+        assert(dockerOf(emptySvc).command == null, "default docker service has null command")
+        assert(sshOf(emptySvc).exec == null, "default ssh service has null exec")
+
+        client := emptyClient()
+        listRes := client.listResources("vm", "acc1")
+        assert(!replyOk(listRes), "emptyClient listResources returns Err")
+        assertEq(replyError(listRes), "No client")
+    }
+
+    [test]
+    func validate_typed_plugin_contract_checks_declared_capabilities() {
+        base := emptyPlugin()
+        assertEq(validateTypedPluginContract(base).length, 0)
+
+        broken := Plugin {
+            manifest: Json {
+                id: "broken",
+                priceCatalog: Json { requiresCredentials: false },
+                statusFeed: Json { url: "https://status.test/rss" },
+                preflight: Json { templateFormat: "iam-json" },
+                paging: Json { webhook: true }
+            },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => null
+        }
+        problems := validateTypedPluginContract(broken)
+        assertEq(problems.length, 4)
+        assertContains(problems[0], "fetchPriceCatalog")
+        assertContains(problems[1], "parseStatusFeed")
+        assertContains(problems[2], "policyTemplate")
+        assertContains(problems[3], "verifyPagingWebhook")
+
+        authCatalogOnly := Plugin {
+            manifest: Json {
+                id: "auth-only",
+                priceCatalog: Json { requiresCredentials: true }
+            },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => null
+        }
+        assertEq(validateTypedPluginContract(authCatalogOnly).length, 0)
+    }
+
+    [test]
+    func build_association_catalog_and_host_typed_plugins_resolves_roles() {
+        computePlugin := Plugin {
+            manifest: Json { id: "my-cloud" },
+            resourceTypes: [
+                Json {
+                    id: "droplet",
+                    outputs: [
+                        Json { key: "publicIp", dnsValue: "ipv4" },
+                        Json { key: "hostname", dnsValue: "hostname" }
+                    ]
+                }
+            ],
+            createClient: (_c: Json, _s: HostServices) => null
+        }
+        dnsPlugin := Plugin {
+            manifest: Json { id: "my-dns" },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                getCreateConfig: (_t: string, _p: Json) => ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "target", associationRole: "dns-ipv4" },
+                        Json { key: "name", kind: "string" }
+                    ]
+                })
+            }
+        }
+
+        catalog := buildTypedAssociationCatalog([computePlugin, dnsPlugin])
+        assert(catalog.has("dns-ipv4"), "catalog should include dns-ipv4")
+        assertEq(catalog.getOr("dns-ipv4", []).length, 1)
+        assertEq(catalog.getOr("dns-ipv4", [])[0].text("pluginId"), "my-cloud")
+        assertEq(catalog.getOr("dns-ipv4", [])[0].text("outputKey"), "publicIp")
+
+        hosted := hostTypedPlugins([computePlugin, dnsPlugin])
+        assertEq(hosted.length, 2)
+        created := hosted[1].createClient(Json {}, HostServices {})
+        match created {
+            client: PluginClient => {
+                getCfg := client.getCreateConfig
+                assert(getCfg != null, "hosted client should retain getCreateConfig")
+                if getCfg != null {
+                    reply := getCfg("record", jsonValue(null))
+                    assert(replyOk(reply), "wrapped getCreateConfig should succeed")
+                    fields := replyJson(reply).rows("fields")
+                    assertEq(fields.length, 2)
+                    sources := fields[0].rows("associationSources")
+                    assertEq(sources.length, 1)
+                    assertEq(sources[0].text("resourceTypeId"), "droplet")
+                }
+            },
+            null => {
+                assert(false, "expected hosted PluginClient")
+            },
+        }
+    }
+}

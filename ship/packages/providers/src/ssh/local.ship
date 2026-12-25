@@ -1,0 +1,436 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { SshClient, sshOpenShell } from "std/ssh"
+import { awaitOneshot } from "std/sync"
+import { Session } from "std/session"
+import { replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, directory } from "../metadata"
+import { accountPlugins } from "../registry"
+import { currentResource } from "../resource"
+import { sshTarget } from "../details"
+import { agentStore, selectRows } from "../agents/store"
+import { privatePart } from "./keys"
+import { sshDirectory } from "./systemKeys"
+import { HostReview, validEndpoint } from "./trust"
+import { connect } from "./connection"
+import { Terminal, Shell, Transport, startTerminal, drive } from "./terminal"
+
+// Resolve the current VM and its account again when the tab actually
+// connects. An old selection or URL is never authority to use a key.
+export func terminalEndpoint(catalog: Directory, input: Json) Json {
+    resource := currentResource(catalog,input)
+    row := resource.row
+    kind := resource.kind
+    if !row.present() || !kind.present() { return Json { error: "Resource not found." } }
+    target := sshTarget(kind,row)
+    key := input.text("sshKeyId")
+    managed := input.flag("agent")
+    if managed {
+        store := agentStore(catalog.path)
+        attached := selectRows(store,sql`SELECT 1 FROM ${AgentSession}
+            WHERE id=${input.text("agentSession")} AND account_id=${row.text("accountId")}
+            AND plugin_id=${row.text("pluginId")} AND resource_type_id=${kind.text("id")} AND vm_resource_id=${row.text("id")}`)
+        if attached.list().length != 1 || key == "" || input.text("command") == "" { return Json { error: "Agent target changed." } }
+    } else if input.text("command") != "" || input.text("cwd") != "" || input.text("agentSession") != "" {
+        return Json { error: "Unexpected launch command." }
+    }
+    if key != "" {
+        host := target.text("sshHost")
+        username := input.text("sshUsername")
+        if host == "" || host != input.text("sshHost") || username == "" || (managed && username != target.text("defaultSshUsername")) {
+            return Json { error: "SSH target changed." }
+        }
+        secret := privatePart(catalog.path,key,sshDirectory(),managed)
+        if secret == "" { return Json { error: "The selected SSH key is unavailable." } }
+        return Json { host,port: 22,username,privateKey: secret }
+    }
+    if !kind.flag("supportsTerminal") || input.text("sshHost") != "" || input.flag("agentForward") {
+        return Json { error: "SSH unavailable." }
+    }
+    config := resource.client.getSshConfig != null ? replyJson(resource.client.getSshConfig()) : Json {}
+    if !validEndpoint(config) { return Json { error: "No native SSH credentials." } }
+    return Json { host: config.text("host"),port: config.num("port"),username: config.text("username"),privateKey: config.text("privateKey") }
+}
+
+func openShell(client: SshClient, shell: Shell) {
+    fail := () => { shell.finish("Remote shell disconnected.") }
+    size := shell.size()
+    channel := sshOpenShell(
+        client,
+        size.num("cols"),
+        size.num("rows"),
+        "xterm-256color",
+        (b64: string) => { if !shell.closed() { shell.output(b64) } },
+        () => { shell.finish("") },
+        fail
+    )
+    if !channel.present() {
+        shell.finish("Could not open a remote shell.")
+        return
+    }
+    if shell.closed() {
+        channel.destroy()
+        return
+    }
+    transport := Transport {
+        write: (bytes: string) => {
+            if shell.closed() { return }
+            if channel.writableLength() > 8388608 {
+                shell.finish("SSH connection is not accepting input.")
+                return
+            }
+            if !channel.writeBase64(bytes) { fail() }
+        },
+        resize: (nextSize: Json) => {
+            if shell.closed() { return }
+            if !channel.resize(nextSize.num("rows"), nextSize.num("cols")) { fail() }
+        },
+        close: () => { shell.finish("") }
+    }
+    shell.connected(transport)
+}
+
+export func localTerminal(path: string, input: Json, config: Json, port: Session) Terminal {
+    target := input.merge(Json { sshHost: config.text("host"),sshUsername: config.text("username"),port: config.num("port") })
+    return startTerminal(target,port,(shell: Shell) => {
+        review := HostReview { ask: (q: Json) => awaitOneshot(shell.review(q)).asText() }
+        link := connect(path,config,input.flag("agentForward"),review,(client: SshClient) => { openShell(client,shell) },shell.finish)
+        return () => { link.finish("") }
+    })
+}
+
+[channel]
+export func localSession(input: Json, port: Session) string {
+    path := input.text("path")
+    config := terminalEndpoint(directory(path,accountPlugins(path)),input)
+    if config.text("error") != "" { return config.text("error") }
+    if !validEndpoint(config) { return "Invalid SSH endpoint." }
+    return drive(localTerminal(path,input,config,port),port)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { jsonValue, readJson } from "std/json"
+    import { tempFolder, createFile, realPath, fileExists } from "std/fs"
+    import { utf8, fromBase64, utf8Decoder } from "std/bytes"
+    import { execFile } from "std/process"
+    import { get as envGet } from "std/env"
+    import { session } from "std/session"
+    import { readRows } from "std/sqlite"
+    import { generateEd25519 } from "std/ssh"
+    import { contains } from "std/str"
+    import { sleep } from "std/time"
+    import { HostServices, Plugin, PluginClient, ClientReply } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+    import { keyRegistry, ensureAgentKey } from "./keys"
+
+    func findSshFixture() string {
+        candidates := [
+            "scripts/ssh-fixture.cjs",
+            "../../scripts/ssh-fixture.cjs",
+            "ship/scripts/ssh-fixture.cjs"
+        ]
+        for candidate in candidates {
+            if fileExists(candidate) {
+                resolved := realPath(candidate)
+                if resolved != "" { return resolved }
+            }
+        }
+        return ""
+    }
+
+    func startSshPeer(dirPath: string) Json {
+        fixture := findSshFixture()
+        assert(fixture != "", "scripts/ssh-fixture.cjs must exist")
+        daemonPath := dirPath + "/peer-daemon.cjs"
+        launcherPath := dirPath + "/peer-launch.cjs"
+        infoPath := dirPath + "/peer-info.json"
+
+        daemonScript := "const fs = require('node:fs');\n" +
+            "const cp = require('node:child_process');\n" +
+            "const [fixture, infoPath] = process.argv.slice(2);\n" +
+            "const peer = cp.spawn(process.execPath, [fixture], { stdio: ['pipe', 'pipe', 'ignore'] });\n" +
+            "let buf = '';\n" +
+            "let wrote = false;\n" +
+            "peer.stdout.on('data', (chunk) => {\n" +
+            "  buf += chunk.toString();\n" +
+            "  const nl = buf.indexOf('\\n');\n" +
+            "  if (!wrote && nl !== -1) {\n" +
+            "    wrote = true;\n" +
+            "    const parsed = JSON.parse(buf.slice(0, nl));\n" +
+            "    parsed.pid = String(process.pid);\n" +
+            "    fs.writeFileSync(infoPath + '.tmp', JSON.stringify(parsed));\n" +
+            "    fs.renameSync(infoPath + '.tmp', infoPath);\n" +
+            "  }\n" +
+            "});\n" +
+            "const stop = () => {\n" +
+            "  try { peer.stdin.end(); peer.kill(); } catch {}\n" +
+            "  process.exit(0);\n" +
+            "};\n" +
+            "peer.on('exit', () => process.exit(0));\n" +
+            "process.on('SIGTERM', stop);\n" +
+            "process.on('SIGINT', stop);\n" +
+            "setTimeout(stop, 12000);\n"
+
+        launcherScript := "const fs = require('node:fs');\n" +
+            "const cp = require('node:child_process');\n" +
+            "const [daemonPath, fixture, infoPath] = process.argv.slice(2);\n" +
+            "const child = cp.spawn(process.execPath, [daemonPath, fixture, infoPath], { detached: true, stdio: 'ignore' });\n" +
+            "child.unref();\n" +
+            "const deadline = Date.now() + 5000;\n" +
+            "while (!fs.existsSync(infoPath) && Date.now() < deadline) {\n" +
+            "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);\n" +
+            "}\n" +
+            "if (!fs.existsSync(infoPath)) process.exit(1);\n" +
+            "process.stdout.write(fs.readFileSync(infoPath, 'utf8'));\n"
+
+        assert(createFile(daemonPath, utf8(daemonScript), false))
+        assert(createFile(launcherPath, utf8(launcherScript), false))
+        out := execFile(
+            "node",
+            [launcherPath, daemonPath, fixture, infoPath],
+            utf8(""),
+            Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 8000, maxBuffer: 65536 }
+        )
+        assert(out.present(), "failed to start loopback SSH peer")
+        peer := readJson(out.text())
+        assert(peer.num("port") > 0)
+        assert(peer.text("privateKey") != "")
+        return peer
+    }
+
+    func stopSshPeer(peer: Json) void {
+        pid := peer.text("pid")
+        if pid != "" {
+            execFile(
+                "kill",
+                ["-TERM", pid],
+                utf8(""),
+                Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 5000, maxBuffer: 4096 }
+            )
+        }
+    }
+
+    func makeVmCatalog(path: string, accountId: string, resourceId: string, nativePeer: Json) Directory {
+        hasNative := nativePeer.present() && nativePeer.num("port") > 0
+        row := Json {
+            accountId,
+            id: resourceId,
+            resourceTypeId: "vm",
+            pluginId: "test",
+            displayName: "work",
+            secretStates: [],
+            createdAt: "2026-01-01",
+            updatedAt: "2026-01-01",
+            fields: Json {
+                status: "Running",
+                username: "ops",
+                password: "secret password",
+                unknown: "private value"
+            },
+            resolvedOutputs: Json {
+                host: "example.invalid",
+                privateKey: "secret private key"
+            }
+        }
+        var vmType = Json {
+            id: "vm",
+            displayName: "Machine",
+            supportsTerminal: hasNative,
+            fields: [
+                Json { kind: "password", key: "password" },
+                Json { kind: "string", key: "status" },
+                Json { kind: "string", key: "username" }
+            ],
+            outputs: [
+                Json { key: "host", sensitive: false },
+                Json { key: "privateKey", sensitive: true }
+            ]
+        }
+        if !hasNative {
+            vmType = vmType.set("sshEndpoint", Json {
+                hostOutputKey: "host",
+                runningWhen: Json { fieldKey: "status", value: "RUNNING" },
+                usernameFieldKey: "username"
+            })
+        }
+        testPlugin := Plugin {
+            manifest: Json { id: "test", displayName: "Test" },
+            resourceTypes: [vmType],
+            createClient: (creds: Json, _services: HostServices) => {
+                if creds.text("token") != "secret token" { return null }
+                return PluginClient {
+                    listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([row])),
+                    getResource: (_t: string, id: string, _a: string) => {
+                        if id != resourceId { return ClientReply.Err("Wrong VM", 404) }
+                        return ClientReply.Ok(row)
+                    },
+                    enrichDetail: (r: Json) => ClientReply.Ok(r.set("displayName", jsonValue("Live VM"))),
+                    renderDetail: (r: Json) => ClientReply.Ok(Json {
+                        title: r.text("displayName"),
+                        fields: r.get("fields"),
+                        resolvedOutputs: r.get("resolvedOutputs")
+                    }),
+                    getSshConfig: () => ClientReply.Ok(Json {
+                        host: "127.0.0.1",
+                        username: "fixture",
+                        port: nativePeer.num("port"),
+                        privateKey: nativePeer.text("privateKey")
+                    })
+                }
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("test", testPlugin)
+        return directory(path, plugins)
+    }
+
+    [test]
+    func terminal_rechecks_vm_host_key_type_username_and_command_before_dialing() {
+        testVaultReset()
+        dir := tempFolder("ship-ssh-local-end-")
+        path := dir.path() + "/data.db"
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        resourceId := accountId + ":vm:test"
+        catalog := makeVmCatalog(path, accountId, resourceId, jsonValue(null))
+
+        privateKey := match generateEd25519("test") {
+            ok(pair) => pair.privateKey,
+            err(_) => ""
+        }
+        assert(privateKey != "")
+
+        saved := keyRegistry(path, Json { action: "save", name: "work", privateKey }, "")
+        keyId := saved.text("id")
+        assert(keyId != "")
+        agent := ensureAgentKey(path)
+        agentId := agent.text("id")
+        assert(agentId != "")
+
+        input := Json {
+            accountId,
+            resourceId,
+            sshHost: "example.invalid",
+            sshUsername: "ops",
+            sshKeyId: keyId
+        }
+        refusedChanges := [
+            Json { sshHost: "elsewhere" },
+            Json { command: "unexpected" },
+            Json { cwd: "~" },
+            Json { sshKeyId: agentId },
+            Json { agent: true, command: "go", agentSession: "unknown", sshKeyId: agentId },
+            Json { accountId: "wrong" },
+            Json { sshUsername: "" }
+        ]
+        for change in refusedChanges {
+            refused := terminalEndpoint(catalog, input.merge(change))
+            assert(refused.text("error") != "")
+            assert(!contains(refused.encode(), privateKey))
+        }
+
+        config := terminalEndpoint(catalog, input)
+        assertEq(config.text("host"), "example.invalid")
+        assertEq(config.text("username"), "ops")
+        assertEq(config.num("port"), 22)
+        assertEq(config.text("privateKey"), privateKey)
+
+        badEndpoints := [
+            Json { host: "host\n" },
+            Json { port: 0 },
+            Json { port: 1.5 },
+            Json { port: "22" },
+            Json { port: 65536 },
+            Json { username: "user a" },
+            Json { host: "host\u202e" }
+        ]
+        for bad in badEndpoints {
+            assertEq(validEndpoint(config.merge(bad)), false)
+        }
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func loopback_shell_waits_for_approval_then_exchanges_window_changes_and_unicode() {
+        testVaultReset()
+        dir := tempFolder("ship-ssh-local-pty-")
+        path := dir.path() + "/data.db"
+        peer := startSshPeer(dir.path())
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        resourceId := accountId + ":vm:test"
+        catalog := makeVmCatalog(path, accountId, resourceId, peer)
+        input := Json { accountId, resourceId }
+        config := terminalEndpoint(catalog, input)
+        assertEq(config.text("error"), "")
+
+        for cancel in [true, false] {
+            var replies: Json[] = []
+            var screen = ""
+            dec := utf8Decoder()
+            port := session(
+                (line: string) => {
+                    event := readJson(line)
+                    replies.push(event)
+                    if event.text("data") != "" {
+                        screen = screen + dec.decode(fromBase64(event.text("data")))
+                    }
+                    return true
+                },
+                () => ""
+            )
+            waitFor := (pred: () => bool) => {
+                for i := 0; i < 200; i++ {
+                    if pred() { return true }
+                    if replies.length > 0 && replies[replies.length - 1].text("type") == "closed" { return false }
+                    sleep(15)
+                }
+                return false
+            }
+
+            term := localTerminal(path, input, config, port)
+            term.receive(Json { type: "ready", cols: 95, rows: 34 })
+            assert(waitFor(() => replies.length > 0 && replies[replies.length - 1].get("question").present()), "expected host key review prompt")
+            promptId := replies[replies.length - 1].get("question").text("id")
+            assert(promptId != "")
+
+            term.receive(Json { type: "trust", id: "expired", ticket: promptId })
+            sleep(50)
+            assert(!contains(screen, "connected 95"))
+
+            if cancel {
+                term.receive(Json { type: "close" })
+                term.receive(Json { type: "trust", id: promptId, ticket: promptId })
+                sleep(20)
+                assertEq(readRows(path, sql`SELECT * FROM local_ssh_host_keys`).rows("rows").length, 0)
+                continue
+            }
+
+            term.receive(Json { type: "trust", id: promptId, ticket: promptId })
+            assert(waitFor(() => contains(screen, "connected 95x34")), "expected connected 95x34")
+            term.receive(Json { type: "resize", cols: 124, rows: 42 })
+            assert(waitFor(() => contains(screen, "124x42")), "expected 124x42")
+            term.receive(Json { type: "input", data: "testing — café" })
+            assert(waitFor(() => contains(screen, "testing — café")), "expected unicode echo")
+            term.receive(Json { type: "close" })
+            assertEq(replies[replies.length - 1].text("type"), "closed")
+            assert(!contains(jsonValue(replies).encode(), "PRIVATE KEY"))
+        }
+
+        stopSshPeer(peer)
+        dir.close()
+        testVaultReset()
+    }
+}

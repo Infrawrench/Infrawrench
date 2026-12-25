@@ -1,0 +1,160 @@
+import { encodeUrlComponent } from "std/url"
+import { dateDaysAgo } from "std/time"
+import { join } from "std/str"
+import { upcomingDays } from "./anomalyFeedback"
+import { readJson } from "std/json"
+import { textOr } from "../records"
+import { orgRequest } from "../organization"
+import { removeRecord } from "./feeds"
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { suppressionDraft, suppressionInput, suppressionScopes, recurrences, reasons } from "./alertSettings"
+import { primary, secondary, field, Empty } from "./Labels"
+
+func ScopeValue(org: string, token: string, scope: string, tag: string, label: string, value: string, change: (next: string) => void) {
+    var owner = ""
+    var loading = false
+    var choices = Json {}
+    blocked := scope == "tag" && tag == ""
+    path := scope == "cost_centre" ? "/cost-centres" : "/costs/dimensions?dimension=" + encodeUrlComponent(scope) +
+        (scope == "tag" ? "&tagKey=" + encodeUrlComponent(tag) : "")
+    key := org + path
+    if owner != key {
+        owner = key
+        choices = Json {}
+        loading = false
+        if !blocked && org != "" && token != "" {
+            loading = true
+            spawn (() => {
+                result := readJson(orgRequest(org,token,"GET",path,""))
+                if owner != key { return }
+                var values = Json {}
+                if scope == "cost_centre" {
+                    for centre in result.list() { values = values.set(centre.text("id"),centre.text("name")) }
+                } else {
+                    for item in result.rows("values") {
+                        id := item.kind() == "string" ? item.asText() : item.text("value")
+                        if id != "" { values = values.set(id,textOr(item.text("label"),id)) }
+                    }
+                }
+                loading = false
+                choices = values
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <span>{label}</span>
+            {choices.keys().length == 0 ? <input class={field()} ariaLabel={label} disabled={loading || blocked} placeholder={loading ? "Loading…" : label}
+                value={value} onInput={(next) => { change(next) }} /> : (
+                <select class={field()} ariaLabel={label} value={value} onChange={(next: string) => { change(next) }}>
+                    <option value="">Choose…</option>
+                    {value != "" && choices.text(value) == "" ? <option value={value}>{value}</option> : null}
+                    {choices.keys().map((id) => (<option value={id}>{choices.text(id)}</option>))}
+                </select>
+            )}
+        </div>
+    )
+}
+
+export func SuppressionScope(org: string, token: string, draft: Json, change: (next: Json) => void) {
+    scopes := suppressionScopes()
+    return (
+        <div class="grid grid-cols-2 gap-3">
+            <div class="flex flex-col gap-1 text-xs">
+                <span>Covers</span>
+                <select ariaLabel="Covers" class={field()} value={draft.text("scope")}
+                    onChange={(next: string) => { change(draft.set("scope",next).set("scopeKey","").set("tagKey","")) }}>
+                    {scopes.keys().map((key) => (<option value={key}>{scopes.text(key)}</option>))}
+                </select>
+            </div>
+            {draft.text("scope") == "tag" ? <ScopeValue org={org} token={token} scope="tag-keys" tag="" label="Tag key" value={draft.text("tagKey")}
+                change={(value: string) => { change(draft.set("tagKey",value).set("scopeKey","")) }} /> : null}
+            <ScopeValue org={org} token={token} scope={draft.text("scope")} tag={draft.text("tagKey")} label={draft.text("scope") == "tag" ? "Tag value" : scopes.text(draft.text("scope"))}
+                value={draft.text("scopeKey")} change={(value: string) => { change(draft.set("scopeKey",value)) }} />
+        </div>
+    )
+}
+
+export func UpcomingDays(pattern: Json) {
+    dates := upcomingDays(pattern,dateDaysAgo(0))
+    return <span class="text-xs text-on-surface-faint">{dates.length == 0 ? "Covers no future days." : "Next covered: " + join(dates,", ")}</span>
+}
+
+func SuppressionEditor(org: string, token: string, original: Json, save: (job: Json) => void, cancel: () => void) {
+    var initialized = false
+    var problem = ""
+    var draft = Json {}
+    if !initialized { initialized = true; draft = suppressionDraft(original) }
+    repeats := recurrences()
+    labels := reasons()
+    dates := Json { anchorDay: "Anchor day", startsOn: "Starts on", expiresOn: "Expires on" }
+    job := suppressionInput(draft)
+    return (
+        <div class="flex flex-col gap-3">
+            <h3 class="font-semibold text-base">{original.text("id") == "" ? "Add suppression" : "Edit suppression"}</h3>
+            <p class="text-xs whitespace-normal">On covered days, spend in this scope is ignored by detection. Spend beyond it still alerts.</p>
+            <SuppressionScope org={org} token={token} draft={draft} change={(next: Json) => { draft = next }} />
+            <div class="grid grid-cols-2 gap-3">
+                <div class="flex flex-col gap-1 text-xs">
+                    <span>Repeats</span>
+                    <select ariaLabel="Repeats" class={field()} value={draft.text("recurrence")} onChange={(v: string) => { draft = draft.set("recurrence",v) }}>
+                        {repeats.keys().map((key) => (<option value={key}>{repeats.text(key)}</option>))}
+                    </select>
+                </div>
+                {dates.keys().map((key) => (
+                    <div class="flex flex-col gap-1 text-xs">
+                        <span>{dates.text(key)}</span>
+                        <input ariaLabel={dates.text(key)} type="date" class={field()} value={draft.text(key)} onInput={(next) => { draft = draft.set(key,next) }} />
+                    </div>
+                ))}
+                <div class="flex flex-col gap-1 text-xs">
+                    <span>Reason</span>
+                    <select ariaLabel="Reason" class={field()} value={draft.text("reason")} onChange={(next: string) => { draft = draft.set("reason",next) }}>
+                        <option value="">None</option>
+                        {labels.keys().map((key) => (<option value={key}>{labels.text(key)}</option>))}
+                    </select>
+                </div>
+            </div>
+            <UpcomingDays pattern={draft} />
+            <textarea rows={3} ariaLabel="Note" placeholder="Note (optional)" maxLength={500} class={field()} value={draft.text("note")}
+                onInput={(v) => { draft = draft.set("note",v) }} />
+            {draft.text("scopeKey") != "" && job.text("error") != "" ? <span role="alert" class="text-danger text-sm">{job.text("error")}</span> : null}
+            {problem != "" ? <span role="alert" class="text-danger text-sm">{problem}</span> : null}
+            <div class="flex gap-2 justify-end">
+                <button class={secondary()} onClick={cancel}>Cancel</button>
+                <button class={primary()} disabled={job.text("error") != ""} onClick={() => {
+                    if org == "" || token == "" { problem = costsSignIn(); return }
+                    save(job)
+                }}>Save</button>
+            </div>
+        </div>
+    )
+}
+
+export func Suppressions(org: string, token: string, data: Json, save: (job: Json) => void) {
+    var editing = false
+    var selected = Json {}
+    if editing { return <SuppressionEditor org={org} token={token} original={selected} save={save} cancel={() => { editing = false }} /> }
+    return (
+        <div class="flex flex-col gap-2">
+            <button class={secondary()+" self-end"} onClick={() => { selected = Json {}; editing = true }}>Add suppression</button>
+            <p class="text-xs text-on-surface-faint">Patterns marked as expected. They won't alert again until they expire.</p>
+            {data.text("error") != "" ? <span role="alert" class="text-sm text-danger">{data.text("error")}</span> :
+                data.rows("suppressions").length == 0 ? <Empty text="No suppressions. Mark an anomaly as expected with a recurrence to create one." /> : null}
+            {data.rows("suppressions").map((item) => (
+                <div class="flex items-center gap-3 text-sm">
+                    <div class="flex flex-col gap-1 flex-1">
+                        <span>{textOr(item.text("scopeLabel"),item.text("scopeKey")) + " · " + recurrences().text(item.text("recurrence"))}</span>
+                        <span class="text-xs text-on-surface-faint">{item.text("startsOn") + " → " + item.text("expiresOn") + " · " + item.text("suppressedCount") + " suppressed"}</span>
+                        <UpcomingDays pattern={item} />
+                        {item.text("note") != "" ? <span class="text-xs whitespace-normal">{item.text("note")}</span> : null}
+                    </div>
+                    <button class="text-xs underline" onClick={() => { selected = item; editing = true }}>Edit</button>
+                    <button class="text-xs underline hover:text-danger" onClick={() => {
+                        save(removeRecord("/costs/anomaly-suppressions",item,"Delete this suppression for " + textOr(item.text("scopeLabel"),item.text("scopeKey")) + "?"))
+                    }}>Delete</button>
+                </div>
+            ))}
+        </div>
+    )
+}

@@ -1,0 +1,378 @@
+import { readJson, jsonValue } from "std/json"
+import { trim, split, substring, len } from "std/str"
+import { numberText } from "std/intl"
+import { analyticsApiDocs, dashboardUrl } from "./api"
+import { numVal } from "./usage"
+
+func strField(f: Json, key: string) string {
+    return f.text(key)
+}
+
+func usdText(v: Json) string {
+    return "$" + numberText(numVal(v), "en-US", "", 2, 2)
+}
+
+func countText(v: Json) string {
+    return numberText(numVal(v), "en-US", "", -1, -1)
+}
+
+func limitText(v: Json) string {
+    if !v.present() { return "None" }
+    if v.kind() == "string" && v.asText() == "" { return "None" }
+    return usdText(v)
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func dashboardAction() Json {
+    return Json {
+        kind: "action",
+        label: "Open Cursor dashboard",
+        action: Json { "type": "open-url", url: dashboardUrl() },
+        variant: "ghost"
+    }
+}
+
+func kvSection(title: string, items: Json[], extra: Json[]) Json {
+    var children: Json[] = [Json { kind: "key-value-list", items }]
+    for node in extra { children.push(node) }
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func seatStatusDot(status: string) Json {
+    if status == "active" {
+        return Json { kind: "status-dot", status: "healthy", label: "active" }
+    }
+    if status == "idle" {
+        return Json { kind: "status-dot", status: "degraded", label: "idle seat" }
+    }
+    if status == "removed" {
+        return Json { kind: "status-dot", status: "unknown", label: "removed" }
+    }
+    return Json { kind: "status-dot", status: "info", label: "unpaid admin" }
+}
+
+func parseMemberRows(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func memberTableNode(rows: Json[], withSpend: bool) Json {
+    var columns: Json[] = [
+        Json { key: "name", label: "Name" },
+        Json { key: "email", label: "Email", mono: true },
+        Json { key: "joined", label: "Joined", width: "narrow" }
+    ]
+    if withSpend {
+        columns.push(Json { key: "spend", label: "Spend this cycle", width: "narrow" })
+    }
+    columns.push(Json { key: "remove", label: "", width: "narrow" })
+
+    var tableRows: Json[] = []
+    for m in rows {
+        joinedRaw := m.text("joinedAt")
+        joined := len(joinedRaw) >= 10 ? substring(joinedRaw, 0, 10) : (joinedRaw != "" ? joinedRaw : "—")
+        mName := m.text("name")
+        mEmail := m.text("email")
+        who := mEmail != "" ? mEmail : mName
+        var cells = Json {
+            name: mName != "" ? mName : "—",
+            email: mEmail,
+            joined
+        }
+        if withSpend {
+            cells = cells.set("spend", jsonValue(usdText(m.get("spendUsd"))))
+        }
+        cells = cells.set("remove", Json {
+            kind: "action",
+            label: "Remove",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "remove-from-group:" + m.text("userId"),
+                confirmMessage: "Remove " + who + " from this group?",
+                successMessage: "Member removed from the group",
+                destructive: true
+            }
+        })
+        tableRows.push(Json { cells })
+    }
+
+    return Json { kind: "table", columns, rows: tableRows }
+}
+
+func renderTeam(r: Json) Json {
+    f := r.get("fields")
+    idle := numVal(f.get("idleSeats"))
+    hasAnalytics := f.flag("analyticsApi")
+    var analyticsExtra: Json[] = []
+    if !hasAnalytics {
+        analyticsExtra.push(mutedNode("Agent edit and Tab acceptance, active users by surface and AI-attributed commit lines come from Cursor's Enterprise-only Analytics API. The metrics here use the daily usage data every team plan has."))
+        analyticsExtra.push(Json { kind: "link", label: "About the Analytics API", url: analyticsApiDocs() })
+    }
+    cycleStart := strField(f, "cycleStart")
+    return Json {
+        title: "Cursor team",
+        subtitle: countText(f.get("members")) + " members · " + countText(f.get("paidSeats")) + " paid seats",
+        status: Json {
+            kind: "status-dot",
+            status: idle > 0 ? "degraded" : "healthy",
+            label: idle > 0 ? "" + idle + " idle seats" : "all seats active"
+        },
+        sections: [
+            kvSection("Seats", [
+                Json { key: "Members", value: countText(f.get("members")) },
+                Json { key: "Paid seats", value: countText(f.get("paidSeats")) },
+                Json { key: "Unpaid admins", value: countText(f.get("unpaidAdmins")) },
+                Json { key: "Idle seats (no activity in 30 days)", value: countText(f.get("idleSeats")) },
+                Json { key: "Active users (30 days)", value: countText(f.get("activeUsers30d")) }
+            ], []),
+            kvSection("Billing", [
+                Json { key: "Billing cycle start", value: cycleStart != "" ? cycleStart : "—" },
+                Json { key: "Usage-based spend this cycle", value: usdText(f.get("cycleSpendUsd")) },
+                Json { key: "Estimated seat cost per month", value: usdText(f.get("estimatedSeatCostUsd")) }
+            ], [
+                mutedNode("Seat cost is an estimate: Cursor's API does not report seat prices, so it uses the seat prices set on this account. Change them in the account settings.")
+            ]),
+            kvSection("Analytics", [
+                Json {
+                    key: "Analytics and AI Code Tracking API",
+                    value: hasAnalytics ? "Available" : "Not available"
+                }
+            ], analyticsExtra)
+        ],
+        headerActions: [refreshAction(), dashboardAction()],
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderMember(r: Json) Json {
+    f := r.get("fields")
+    role := strField(f, "role")
+    lastActive := strField(f, "lastActiveAt")
+    clientVer := strField(f, "clientVersion")
+    mostModel := strField(f, "mostUsedModel")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: strField(f, "email"),
+        status: seatStatusDot(strField(f, "seatStatus")),
+        sections: [
+            kvSection("Member", [
+                Json { key: "User ID", value: r.text("externalId"), copyable: true },
+                Json { key: "Email", value: strField(f, "email"), copyable: true },
+                Json { key: "Role", value: role != "" ? role : "—" },
+                Json { key: "Seat", value: strField(f, "seat") },
+                Json { key: "Last active", value: lastActive != "" ? lastActive : "Not in the last 30 days" },
+                Json { key: "Client version", value: clientVer != "" ? clientVer : "—" }
+            ], []),
+            kvSection("Last 30 days", [
+                Json { key: "Active days", value: countText(f.get("activeDays30d")) },
+                Json { key: "Requests", value: countText(f.get("requests30d")) },
+                Json { key: "Accepted lines", value: countText(f.get("acceptedLines30d")) },
+                Json { key: "Most used model", value: mostModel != "" ? mostModel : "—" }
+            ], []),
+            kvSection("Spend", [
+                Json { key: "Spend this cycle", value: usdText(f.get("spendThisCycleUsd")) },
+                Json { key: "Premium requests this cycle", value: countText(f.get("premiumRequests")) },
+                Json { key: "Member spend limit", value: limitText(f.get("spendLimitDollars")) },
+                Json { key: "Team default limit", value: limitText(f.get("teamLimitDollars")) },
+                Json { key: "Effective limit", value: limitText(f.get("effectiveLimitDollars")) }
+            ], [
+                mutedNode("Edit this member to set or clear their spend limit. Removing a member frees the seat at the end of the billing cycle.")
+            ])
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderModel(r: Json) Json {
+    f := r.get("fields")
+    lastUsed := strField(f, "lastUsedAt")
+    note := f.flag("sampled") ?
+        "Token cost is an estimate at the model's token prices; only usage-based requests are billed on top of the plan. These totals cover the most recent 20,000 of this team's events in 30 days; the Costs page reads every event." :
+        "Token cost is what the requests would cost at the model's token prices; only usage-based requests are billed on top of the plan."
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Model · last 30 days",
+        status: Json { kind: "status-dot", status: "healthy", label: countText(f.get("requests30d")) + " requests" },
+        sections: [
+            kvSection("Requests", [
+                Json { key: "Requests", value: countText(f.get("requests30d")) },
+                Json { key: "Included in plan", value: countText(f.get("includedRequests30d")) },
+                Json { key: "Usage-based", value: countText(f.get("usageBasedRequests30d")) },
+                Json { key: "Max Mode", value: countText(f.get("maxModeRequests30d")) },
+                Json { key: "Members using it", value: countText(f.get("users30d")) },
+                Json { key: "Last used", value: lastUsed != "" ? lastUsed : "—" }
+            ], []),
+            kvSection("Tokens and spend", [
+                Json { key: "Input tokens", value: countText(f.get("inputTokens30d")) },
+                Json { key: "Output tokens", value: countText(f.get("outputTokens30d")) },
+                Json { key: "Cache read tokens", value: countText(f.get("cacheReadTokens30d")) },
+                Json { key: "Cache write tokens", value: countText(f.get("cacheWriteTokens30d")) },
+                Json { key: "Token cost", value: usdText(f.get("tokenCostUsd30d")) },
+                Json { key: "Usage-based spend", value: usdText(f.get("usageBasedSpendUsd30d")) }
+            ], [mutedNode(note)])
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderBillingGroup(r: Json) Json {
+    f := r.get("fields")
+    members := parseMemberRows(strField(f, "memberTable"))
+    dirGroup := strField(f, "directoryGroup")
+    createdAt := strField(f, "createdAt")
+    var groupItems: Json[] = [
+        Json { key: "Group ID", value: r.text("externalId"), copyable: true },
+        Json { key: "Spend this cycle", value: usdText(f.get("spendThisCycleUsd")) },
+        Json { key: "Members", value: countText(f.get("memberCount")) }
+    ]
+    if dirGroup != "" {
+        groupItems.push(Json { key: "Synced from directory group", value: dirGroup })
+    }
+    groupItems.push(Json { key: "Created", value: createdAt != "" ? createdAt : "—" })
+    memberChild := members.length > 0 ?
+        memberTableNode(members, true) :
+        mutedNode("No members yet. Edit the group to add members by email.")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Billing group",
+        status: Json { kind: "status-dot", status: "info", label: countText(f.get("memberCount")) + " members" },
+        sections: [
+            kvSection("Group", groupItems, []),
+            Json { kind: "section", title: "Members", children: [memberChild] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderDirectoryGroup(r: Json) Json {
+    f := r.get("fields")
+    members := parseMemberRows(strField(f, "memberTable"))
+    createdAt := strField(f, "createdAt")
+    updatedAt := strField(f, "updatedAt")
+    memberChild := members.length > 0 ?
+        memberTableNode(members, false) :
+        mutedNode("No members yet. Edit the group to add members by email.")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Member group",
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: "limit " + limitText(f.get("monthlySpendingLimitDollars"))
+        },
+        sections: [
+            kvSection("Group", [
+                Json { key: "Group ID", value: r.text("externalId"), copyable: true },
+                Json { key: "Members", value: countText(f.get("memberCount")) },
+                Json { key: "Monthly spending limit", value: limitText(f.get("monthlySpendingLimitDollars")) },
+                Json { key: "Created", value: createdAt != "" ? createdAt : "—" },
+                Json { key: "Updated", value: updatedAt != "" ? updatedAt : "—" }
+            ], []),
+            Json { kind: "section", title: "Members", children: [memberChild] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderBlocklist(r: Json) Json {
+    f := r.get("fields")
+    var patterns: string[] = []
+    for rawPat in split(strField(f, "patterns"), ",") {
+        p := trim(rawPat)
+        if p != "" { patterns.push(p) }
+    }
+    var patRows: Json[] = []
+    for pat in patterns {
+        patRows.push(Json { cells: Json { pattern: pat } })
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Repository blocklist",
+        status: Json { kind: "status-dot", status: "healthy", label: "" + patterns.length + " patterns" },
+        sections: [
+            kvSection("Repository", [
+                Json { key: "URL", value: strField(f, "url"), copyable: true },
+                Json { key: "Blocklist ID", value: r.text("externalId"), copyable: true }
+            ], []),
+            Json {
+                kind: "section",
+                title: "Blocked patterns",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [Json { key: "pattern", label: "Pattern", mono: true }],
+                        rows: patRows
+                    },
+                    mutedNode("Cursor will not index these files or send them to a model.")
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderCursorDetail(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    if rtId == "team" { return renderTeam(r) }
+    if rtId == "team-member" { return renderMember(r) }
+    if rtId == "model" { return renderModel(r) }
+    if rtId == "billing-group" { return renderBillingGroup(r) }
+    if rtId == "directory-group" { return renderDirectoryGroup(r) }
+    if rtId == "repo-blocklist" { return renderBlocklist(r) }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: rtId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [Json { kind: "section", title: "Details", children: [] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderCursorSidebarItem(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "team-member" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: seatStatusDot(strField(f, "seatStatus"))
+        }
+    }
+    if rtId == "model" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: "healthy", label: countText(f.get("requests30d")) + " req" }
+        }
+    }
+    if rtId == "team" {
+        idle := numVal(f.get("idleSeats"))
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: idle > 0 ? "degraded" : "healthy",
+                label: countText(f.get("paidSeats")) + " seats"
+            }
+        }
+    }
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

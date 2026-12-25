@@ -1,0 +1,108 @@
+import { schedules } from "./scheduleData"
+import { jsonField, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { target, scheduleTarget, schedulePath } from "./model"
+
+func tone(status: string) string {
+    if status == "succeeded" { return "text-success" }
+    if status == "partial" || status == "failed" || status == "no_targets" { return "text-danger" }
+    return "text-on-surface-faint"
+}
+
+func Row(row: string, busy: bool, edit: () => void, remove: () => void, send: () => void) {
+    action := "underline hover:text-on-surface-secondary disabled:opacity-50"
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised px-4 py-3 flex items-start justify-between gap-3 shrink-0">
+            <div class="min-w-0 flex flex-col">
+                <div class="flex items-center">
+                    <span class="text-sm font-medium text-on-surface">{jsonField(row,"label")}</span>
+                    {jsonField(row,"enabled") != "true" ? (<span class="ml-2 text-xs text-on-surface-faint">paused</span>) : null}
+                </div>
+                <span class="mt-0.5 truncate text-xs text-on-surface-faint">{jsonField(row,"targets")}</span>
+                <span class={"mt-0.5 text-xs " + tone(jsonField(row,"lastStatus"))}>{jsonField(row,"last")}</span>
+                {jsonField(row,"lastError") != "" ? (<span role="alert" class="mt-0.5 text-xs text-danger whitespace-normal">{jsonField(row,"lastError")}</span>) : null}
+            </div>
+            <div class="flex shrink-0 items-center gap-2 text-xs text-on-surface-faint">
+                <button disabled={busy} class={action} onClick={send}>Send now</button>
+                <button disabled={busy} class={action} onClick={edit}>Edit</button>
+                <button disabled={busy} class="underline hover:text-danger disabled:opacity-50" onClick={remove}>Delete</button>
+            </div>
+        </div>
+    )
+}
+
+export func Schedules(org: string, token: string, context: string, frameworks: string, framework: string, revision: number, modal: (payload: string) => void) {
+    var scope = ""
+    var requested = ""
+    var refresh = 0
+    var view = ""
+    var issue = ""
+    var sending = ""
+    var result = ""
+    if scope != context {
+        scope = context
+        view = ""
+        sending = ""
+        result = ""
+    }
+    key := context + "/" + refresh + "/" + revision
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            reply := orgRequest(org,token,"GET",schedulePath("") + "?framework=" + encodeUrlComponent(framework),"")
+            records := schedules(reply)
+            if requested != key { return }
+            issue = jsonField(records,"error")
+            if issue == "" { view = records }
+        })()
+    }
+    items := jsonSubArray(view,"items")
+    return (
+        <div class="mt-8 flex flex-col gap-2 shrink-0">
+            <div class="flex items-center justify-between gap-3">
+                <div class="flex flex-col min-w-0">
+                    <h2 class="text-sm font-semibold text-on-surface">Pack schedules</h2>
+                    <p class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">Each delivery builds the pack for the previous month or quarter and sends it to the destinations below.</p>
+                </div>
+                <button class="shrink-0 rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong"
+                    onClick={() => { result = ""; modal(scheduleTarget(frameworks,framework,"")) }}>New schedule</button>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex gap-1 text-sm text-danger">
+                    <span class="whitespace-normal">{issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : null}
+            {result != "" ? (<div role="status" class="text-xs text-success">{result}</div>) : null}
+            {view == "" && issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading schedules…</p>) : null}
+            {view != "" && items.length == 0 ? (<p class="text-sm text-on-surface-faint">No scheduled packs for this framework.</p>) : null}
+            <div class="flex flex-col gap-2">
+                {items.map((row) => (
+                    <Row row={row} busy={sending != ""}
+                        edit={() => { result = ""; modal(scheduleTarget(frameworks,framework,row)) }}
+                        remove={() => { result = ""; modal(target("delete",framework,jsonField(row,"id"))) }}
+                        send={() => {
+                            if sending != "" { return }
+                            id := jsonField(row,"id")
+                            if id == "" { return }
+                            sending = id
+                            result = ""
+                            issue = ""
+                            spawn (() => {
+                                reply := orgRequest(org,token,"POST",schedulePath(id) + "/send","")
+                                if scope != context || sending != id { return }
+                                sending = ""
+                                issue = jsonField(reply,"error")
+                                if issue == "" {
+                                    result = "Sent to " + jsonField(reply,"succeeded") + " of " + jsonField(reply,"attempted") + " destination(s)."
+                                    refresh = refresh + 1
+                                }
+                            })()
+                        }} />
+                ))}
+            </div>
+        </div>
+    )
+}

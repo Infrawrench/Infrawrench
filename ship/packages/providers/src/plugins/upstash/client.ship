@@ -1,0 +1,1772 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, replace, startsWith, substring, len, toUpper, toLower
+} from "std/str"
+import { round, finite, min, max, pow, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, reversed } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    tAccount, tRedis, tVector, tSearch, tQStash, tSchedule, tQueue, tUrlGroup, tTeam,
+    redisRegions, redisPlans
+} from "./constants"
+import {
+    qstashBase,
+    devFetch,
+    qstashFetch,
+    qstashPostRaw,
+    listOf
+} from "./api"
+import {
+    iso,
+    redisHost,
+    redisPlatform,
+    redisConnectionString,
+    splitChild,
+    mapAccount,
+    mapRedis,
+    mapVector,
+    mapSearch,
+    mapQStash,
+    mapSchedule,
+    mapQueue,
+    mapUrlGroup,
+    mapTeam,
+    pointsToSeries
+} from "./mappers"
+import { fetchUpstashCostData } from "./cost_data"
+import {
+    enrichBackups,
+    enrichTeams,
+    enrichStats,
+    enrichMembers,
+    enrichDlq,
+    enrichCounts,
+    metricsWindowMs,
+    renderUpstashDetail,
+    renderUpstashSidebar
+} from "./render"
+
+func cacheTtlMs() number { return 20000 }
+func qstashLogPage() number { return 100 }
+
+func optBool(fields: Json, key: string) Json {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "boolean" { return v }
+    s := v.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true" || s == "1" || s == "yes")
+}
+
+func optNum(fields: Json, key: string) Json {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v : jsonValue(null)
+    }
+    s := trim(v.asText())
+    if s == "" { return jsonValue(null) }
+    n := parseNumber(s)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func parseList(raw: string) string[] {
+    s := trim(raw)
+    if s == "" { return [] }
+    if startsWith(s, "[") {
+        parsed := readJson(s)
+        if parsed.exists() && parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                t := item.asText()
+                if t != "" { out.push(t) }
+            }
+            return out
+        }
+    }
+    norm := replace(s, "\n", ",")
+    var out: string[] = []
+    for part in split(norm, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func stamp(val: Json) string {
+    s := iso(val)
+    if s == "" { return "" }
+    spaced := replace(s, "T", " ")
+    return len(spaced) >= 19 ? substring(spaced, 0, 19) : spaced
+}
+
+func padRight(s: string, width: number) string {
+    var out = s
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+export func statsPeriod(rangeMs: number) string {
+    h := 3600000
+    if rangeMs <= h { return "1h" }
+    if rangeMs <= 3 * h { return "3h" }
+    if rangeMs <= 12 * h { return "12h" }
+    if rangeMs <= 24 * h { return "1d" }
+    if rangeMs <= 72 * h { return "3d" }
+    if rangeMs <= 168 * h { return "7d" }
+    return "30d"
+}
+
+export func destinationPath(destination: string) string {
+    if testPattern("^https?://", "", destination) {
+        return destination
+    }
+    return encodeUrlComponent(destination)
+}
+
+func findRedisRegion(id: string) Json {
+    for r in redisRegions() {
+        if r.text("id") == id { return r }
+    }
+    return jsonValue(null)
+}
+
+func hasKey(obj: Json, key: string) bool {
+    return obj.kind() == "object" && obj.get(key).exists()
+}
+
+export func createUpstashClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    email := trim(credentials.text("email"))
+    apiKey := trim(credentials.text("apiKey"))
+    if email == "" || apiKey == "" { return null }
+    ctx := Json {
+        email,
+        apiKey,
+        caCert: trim(credentials.text("caCert"))
+    }
+    http := httpOf(services)
+
+    var cache = Json {}
+
+    invalidateCache := () => {
+        cache = Json {}
+    }
+
+    readCache := (key: string) => {
+        entry := cache.get(key)
+        if entry.kind() == "object" && (now() - entry.num("at")) < cacheTtlMs() {
+            return entry.get("value")
+        }
+        return jsonValue(null)
+    }
+
+    writeCache := (key: string, res: Json) => {
+        if res.flag("ok") {
+            cache = cache.set(key, Json { at: now(), value: res })
+        }
+        return res
+    }
+
+    devGet := (path: string, query: Json) => devFetch(ctx, http, "GET", path, query, jsonValue(null))
+    devPost := (path: string, body: Json) => devFetch(ctx, http, "POST", path, Json {}, body)
+    devPatch := (path: string, body: Json) => devFetch(ctx, http, "PATCH", path, Json {}, body)
+    devDelete := (path: string, body: Json) => devFetch(ctx, http, "DELETE", path, Json {}, body)
+
+    redisList := () => {
+        hit := readCache("redis")
+        if hit.present() { return hit }
+        return writeCache("redis", listOf("Upstash", "/redis/databases", devGet("/redis/databases", Json {})))
+    }
+    vectorList := () => {
+        hit := readCache("vector")
+        if hit.present() { return hit }
+        return writeCache("vector", listOf("Upstash", "/vector/index", devGet("/vector/index", Json {})))
+    }
+    searchList := () => {
+        hit := readCache("search")
+        if hit.present() { return hit }
+        return writeCache("search", listOf("Upstash", "/search", devGet("/search", Json {})))
+    }
+    teamsList := () => {
+        hit := readCache("teams")
+        if hit.present() { return hit }
+        return writeCache("teams", listOf("Upstash", "/teams", devGet("/teams", Json {})))
+    }
+    qstashUsers := () => {
+        hit := readCache("qstash")
+        if hit.present() { return hit }
+        res := listOf("Upstash", "/qstash/users", devGet("/qstash/users", Json {}))
+        if !res.flag("ok") { return res }
+        var active: Json[] = []
+        for u in res.rows("items") {
+            dt := u.get("deletion_time")
+            isDeleted := (dt.kind() == "number" && dt.asNum() != 0) || (dt.kind() == "string" && dt.asText() != "")
+            if !isDeleted { active.push(u) }
+        }
+        return writeCache("qstash", Json { ok: true, items: active })
+    }
+
+    findQStashAccount := (id: string) => {
+        res := qstashUsers()
+        if !res.flag("ok") { return res }
+        for u in res.rows("items") {
+            if u.text("id") == id && u.text("token") != "" {
+                return Json { ok: true, account: u }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Upstash plugin: QStash account " + id + " not found" }
+    }
+
+    qCall := (qstashId: string, method: string, path: string, query: Json, body: Json) => {
+        acctRes := findQStashAccount(qstashId)
+        if !acctRes.flag("ok") { return acctRes }
+        return qstashFetch(ctx, http, acctRes.get("account"), method, path, query, body)
+    }
+
+    qPostRaw := (qstashId: string, path: string, rawBody: string, extraHeaders: Json) => {
+        acctRes := findQStashAccount(qstashId)
+        if !acctRes.flag("ok") { return acctRes }
+        return qstashPostRaw(ctx, http, acctRes.get("account"), path, rawBody, extraHeaders)
+    }
+
+    perQStash := (path: string) => {
+        usersRes := qstashUsers()
+        if !usersRes.flag("ok") { return usersRes }
+        var out: Json[] = []
+        for u in usersRes.rows("items") {
+            uid := u.text("id")
+            if uid == "" { continue }
+            res := listOf("QStash", path, qCall(uid, "GET", path, Json {}, jsonValue(null)))
+            if !res.flag("ok") { return res }
+            for item in res.rows("items") {
+                out.push(Json { qstashId: uid, item })
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    schedulesList := () => {
+        hit := readCache("schedules")
+        if hit.present() { return hit }
+        return writeCache("schedules", perQStash("/v2/schedules"))
+    }
+    queuesList := () => {
+        hit := readCache("queues")
+        if hit.present() { return hit }
+        return writeCache("queues", perQStash("/v2/queues"))
+    }
+    urlGroupsList := () => {
+        hit := readCache("groups")
+        if hit.present() { return hit }
+        return writeCache("groups", perQStash("/v2/topics"))
+    }
+
+    redisStats := (encodedId: string, period: string) => {
+        res := devGet("/redis/stats/" + encodedId, Json { period })
+        if !res.flag("ok") {
+            st := res.num("status")
+            if period == "30d" && st >= 400 && st < 500 {
+                return devGet("/redis/stats/" + encodedId, Json { period: "7d" })
+            }
+        }
+        return res
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == tAccount() {
+            var counts = Json {}
+            rRes := redisList()
+            if !rRes.flag("ok") && rRes.flag("incomplete") { return rRes }
+            if rRes.flag("ok") { counts = counts.set("redisCount", jsonValue(rRes.rows("items").length)) }
+
+            vRes := vectorList()
+            if !vRes.flag("ok") && vRes.flag("incomplete") { return vRes }
+            if vRes.flag("ok") { counts = counts.set("vectorCount", jsonValue(vRes.rows("items").length)) }
+
+            sRes := searchList()
+            if !sRes.flag("ok") && sRes.flag("incomplete") { return sRes }
+            if sRes.flag("ok") { counts = counts.set("searchCount", jsonValue(sRes.rows("items").length)) }
+
+            tRes := teamsList()
+            if !tRes.flag("ok") && tRes.flag("incomplete") { return tRes }
+            if tRes.flag("ok") { counts = counts.set("teamCount", jsonValue(tRes.rows("items").length)) }
+
+            return Json { ok: true, items: [mapAccount(accountId, email, counts)] }
+        }
+        if typeId == tRedis() {
+            res := redisList()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapRedis(accountId, d)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tVector() {
+            res := vectorList()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for v in res.rows("items") { out.push(mapVector(accountId, v)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tSearch() {
+            res := searchList()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSearch(accountId, s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tQStash() {
+            res := qstashUsers()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for u in res.rows("items") { out.push(mapQStash(accountId, u)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tSchedule() {
+            res := schedulesList()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for entry in res.rows("items") {
+                out.push(mapSchedule(accountId, entry.text("qstashId"), entry.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tQueue() {
+            res := queuesList()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for entry in res.rows("items") {
+                out.push(mapQueue(accountId, entry.text("qstashId"), entry.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tUrlGroup() {
+            res := urlGroupsList()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for entry in res.rows("items") {
+                out.push(mapUrlGroup(accountId, entry.text("qstashId"), entry.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tTeam() {
+            tRes := teamsList()
+            if !tRes.flag("ok") { return tRes }
+            var out: Json[] = []
+            lowerEmail := toLower(email)
+            for t in tRes.rows("items") {
+                tid := t.text("team_id")
+                mRes := devGet("/teams/" + pathEncode(tid), Json {})
+                var memberCount = jsonValue(null)
+                var myRole = ""
+                if mRes.flag("ok") && mRes.get("body").kind() == "array" {
+                    members := mRes.get("body").list()
+                    memberCount = jsonValue(members.length)
+                    for m in members {
+                        if toLower(m.text("member_email")) == lowerEmail {
+                            myRole = m.text("member_role")
+                            break
+                        }
+                    }
+                }
+                out.push(mapTeam(accountId, t, memberCount, myRole))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Upstash plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tRedis() {
+            res := devGet("/redis/database/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapRedis(accountId, res.get("body")) }
+        }
+        if typeId == tVector() {
+            res := devGet("/vector/index/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapVector(accountId, res.get("body")) }
+        }
+        if typeId == tSearch() {
+            res := devGet("/search/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapSearch(accountId, res.get("body")) }
+        }
+        if typeId == tSchedule() {
+            sp := splitChild(ext)
+            if !sp.flag("ok") { return sp }
+            res := qCall(sp.text("qstashId"), "GET", "/v2/schedules/" + pathEncode(sp.text("key")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapSchedule(accountId, sp.text("qstashId"), res.get("body")) }
+        }
+        if typeId == tQueue() {
+            sp := splitChild(ext)
+            if !sp.flag("ok") { return sp }
+            res := qCall(sp.text("qstashId"), "GET", "/v2/queues/" + pathEncode(sp.text("key")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapQueue(accountId, sp.text("qstashId"), res.get("body")) }
+        }
+        if typeId == tUrlGroup() {
+            sp := splitChild(ext)
+            if !sp.flag("ok") { return sp }
+            res := qCall(sp.text("qstashId"), "GET", "/v2/topics/" + pathEncode(sp.text("key")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapUrlGroup(accountId, sp.text("qstashId"), res.get("body")) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Upstash plugin: " + typeId + "/" + ext + " not found" }
+    }
+
+    qstashField := (parentResourceId: string) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        uRes := qstashUsers()
+        if !uRes.flag("ok") { return uRes }
+        users := uRes.rows("items")
+        var opts: Json[] = []
+        for u in users {
+            uid := u.text("id")
+            opts.push(Json {
+                id: uid,
+                label: u.text("region") != "" ? u.text("region") : uid,
+                description: u.text("type")
+            })
+        }
+        defVal := users.length > 0 ? users[0].text("id") : ""
+        return Json {
+            ok: true,
+            fields: [
+                Json {
+                    key: "qstashId",
+                    label: "QStash region",
+                    kind: "select",
+                    required: true,
+                    options: opts,
+                    defaultValue: defVal
+                }
+            ]
+        }
+    }
+
+    qstashOf := (fields: Json, parentResourceId: string) => {
+        id := fields.text("qstashId") != "" ? fields.text("qstashId") : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+        if id == "" { return Json { ok: false, id: "", error: "Pick a QStash region." } }
+        return Json { ok: true, id }
+    }
+
+    teamOptions := () => {
+        tRes := teamsList()
+        if !tRes.flag("ok") { return jsonValue(null) }
+        var out: Json[] = []
+        for t in tRes.rows("items") {
+            tid := t.text("team_id")
+            out.push(Json {
+                id: tid,
+                label: t.text("team_name") != "" ? t.text("team_name") : tid
+            })
+        }
+        return jsonValue(out)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        form := decodePromptArgs(rawArgs)
+        ext := externalIdOf(resourceId)
+        enc := pathEncode(ext)
+        invalidateCache()
+
+        if command == "move-to-team" {
+            teamId := form.text("teamId")
+            if teamId == "" { return ClientReply.Err("Pick a team.", 0) }
+            if typeId == tRedis() {
+                r := devPost("/redis/move-to-team", Json { team_id: teamId, database_id: ext })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == tVector() {
+                r := devPost("/vector/index/" + enc + "/transfer", Json { target_account: teamId })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == tSearch() {
+                r := devPost("/search/" + enc + "/transfer", Json { target_account: teamId })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == tQStash() {
+                r := devPost("/qstash/move-to-team", Json { qstash_id: ext, target_team_id: teamId })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else {
+                return ClientReply.Err("This resource cannot be moved.", 0)
+            }
+            return ClientReply.Ok(Json { ok: true, message: "Moved to the team." })
+        }
+
+        combo := typeId + ":" + command
+        if combo == tRedis() + ":change-plan" {
+            plan := form.text("plan")
+            if plan == "" { return ClientReply.Err("Pick a plan.", 0) }
+            r := devPost("/redis/" + enc + "/change-plan", Json { plan_name: plan })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Plan changed." })
+        }
+        if combo == tRedis() + ":update-regions" {
+            dbRes := devGet("/redis/database/" + enc, Json {})
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            primary := dbRes.get("body").text("primary_region")
+            platform := redisPlatform(primary)
+            var regions: string[] = []
+            var wrong: string[] = []
+            for r in parseList(form.text("readRegions")) {
+                if r == primary { continue }
+                regions.push(r)
+                if redisPlatform(r) != platform { wrong.push(r) }
+            }
+            if wrong.length > 0 {
+                return ClientReply.Err("Read regions must be on the primary's cloud: " + join(wrong, ", ") + ".", 0)
+            }
+            r := devPost("/redis/update-regions/" + enc, Json { read_regions: regions })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Read regions updated." })
+        }
+        if combo == tRedis() + ":backup" {
+            bName := form.text("name") != "" ? form.text("name") : "backup-" + now()
+            r := devPost("/redis/create-backup/" + enc, Json { name: bName })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Backup started." })
+        }
+        if combo == tRedis() + ":restore" {
+            bid := form.text("backupId")
+            if bid == "" { return ClientReply.Err("Pick a backup.", 0) }
+            r := devPost("/redis/restore-backup/" + enc, Json { backup_id: bid })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Restore started." })
+        }
+        if combo == tRedis() + ":delete-backup" {
+            bid := form.text("backupId")
+            if bid == "" { return ClientReply.Err("Pick a backup.", 0) }
+            r := devDelete("/redis/delete-backup/" + enc + "/" + pathEncode(bid), jsonValue(null))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Backup deleted." })
+        }
+        if combo == tVector() + ":set-plan" {
+            plan := form.text("plan")
+            if plan == "" { return ClientReply.Err("Pick a plan.", 0) }
+            r := devPost("/vector/index/" + enc + "/setplan", Json { target_plan: plan })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Plan changed." })
+        }
+        if combo == tQStash() + ":set-plan" {
+            plan := form.text("plan")
+            if plan == "" { return ClientReply.Err("Pick a plan.", 0) }
+            r := devPost("/qstash/set-plan/" + enc, Json { plan_name: plan })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Plan changed." })
+        }
+        if combo == tTeam() + ":add-member" {
+            memEmail := form.text("email")
+            if memEmail == "" { return ClientReply.Err("Give an email.", 0) }
+            role := form.text("role") != "" ? form.text("role") : "dev"
+            r := devPost("/teams/member", Json { team_id: ext, member_email: memEmail, member_role: role })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Member added." })
+        }
+
+        return ClientReply.Err("Upstash plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        ext := externalIdOf(resourceId)
+        extras := payload.get("extras")
+        bodyText := payload.text("body")
+
+        var headers = Json { "Content-Type": "application/json" }
+        delay := trim(extras.text("delay"))
+        if delay != "" { headers = headers.set("Upstash-Delay", jsonValue(delay)) }
+        retries := trim(extras.text("retries"))
+        if retries != "" { headers = headers.set("Upstash-Retries", jsonValue(retries)) }
+        fwd := extras.get("headers")
+        if fwd.kind() == "object" {
+            for k in fwd.keys() {
+                if k != "" {
+                    headers = headers.set("Upstash-Forward-" + k, jsonValue(fwd.text(k)))
+                }
+            }
+        }
+        if trim(bodyText) != "" {
+            parsed := readJson(bodyText)
+            if !parsed.exists() {
+                headers = headers.set("Content-Type", jsonValue("text/plain"))
+            }
+        }
+
+        var qstashId = ""
+        var path = ""
+        if typeId == tUrlGroup() {
+            sp := splitChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            qstashId = sp.text("qstashId")
+            path = "/v2/publish/" + encodeUrlComponent(sp.text("key"))
+        } else {
+            destination := trim(extras.text("destination"))
+            if !testPattern("^https?://", "", destination) {
+                return ClientReply.Err("Give a destination URL starting with https://.", 0)
+            }
+            if typeId == tQueue() {
+                sp := splitChild(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                qstashId = sp.text("qstashId")
+                path = "/v2/enqueue/" + encodeUrlComponent(sp.text("key")) + "/" + destination
+            } else if typeId == tQStash() {
+                qstashId = ext
+                path = "/v2/publish/" + destination
+            } else {
+                return ClientReply.Err("Upstash plugin: this resource cannot publish messages.", 0)
+            }
+        }
+
+        res := qPostRaw(qstashId, path, bodyText, headers)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        ans := res.get("body")
+        if ans.kind() == "array" {
+            items := ans.list()
+            plural := items.length == 1 ? "" : "s"
+            var out = Json { summary: "Published to " + items.length + " endpoint" + plural + "." }
+            if items.length > 0 && items[0].text("messageId") != "" {
+                out = out.set("id", jsonValue(items[0].text("messageId")))
+            }
+            return ClientReply.Ok(out)
+        }
+        var out = Json { summary: "Message accepted by QStash." }
+        if ans.kind() == "object" && ans.text("messageId") != "" {
+            out = out.set("id", jsonValue(ans.text("messageId")))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            if typeId == tRedis() {
+                res := devGet("/redis/database/" + pathEncode(ext), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                db := res.get("body")
+                host := redisHost(db.text("endpoint"))
+                port := db.get("port").kind() == "number" ? "" + db.num("port") : "6379"
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(host)) }
+                if outputKey == "port" { return ClientReply.Ok(jsonValue(port)) }
+                if outputKey == "password" { return ClientReply.Ok(jsonValue(db.text("password"))) }
+                if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(redisConnectionString(db))) }
+                if outputKey == "restUrl" { return ClientReply.Ok(jsonValue(host != "" ? "https://" + host : "")) }
+                if outputKey == "restToken" { return ClientReply.Ok(jsonValue(db.text("rest_token"))) }
+                if outputKey == "readOnlyRestToken" { return ClientReply.Ok(jsonValue(db.text("read_only_rest_token"))) }
+            } else if typeId == tVector() || typeId == tSearch() {
+                path := typeId == tVector() ? "/vector/index/" + pathEncode(ext) : "/search/" + pathEncode(ext)
+                res := devGet(path, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                idx := res.get("body")
+                host := idx.text("endpoint")
+                restUrl := host != "" ? (startsWith(host, "http") ? host : "https://" + host) : ""
+                if outputKey == "restUrl" { return ClientReply.Ok(jsonValue(restUrl)) }
+                if outputKey == "token" { return ClientReply.Ok(jsonValue(idx.text("token"))) }
+                if outputKey == "readOnlyToken" { return ClientReply.Ok(jsonValue(idx.text("read_only_token"))) }
+            } else if typeId == tQStash() {
+                acctRes := findQStashAccount(ext)
+                if !acctRes.flag("ok") { return ClientReply.Err(acctRes.text("error"), acctRes.num("status")) }
+                acct := acctRes.get("account")
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(qstashBase(acct.text("region")))) }
+                if outputKey == "token" { return ClientReply.Ok(jsonValue(acct.text("token"))) }
+                if outputKey == "readOnlyToken" { return ClientReply.Ok(jsonValue(acct.text("read_only_token"))) }
+                if outputKey == "currentSigningKey" || outputKey == "nextSigningKey" {
+                    kRes := qCall(ext, "GET", "/v2/keys", Json {}, jsonValue(null))
+                    if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                    keys := kRes.get("body")
+                    return ClientReply.Ok(jsonValue(outputKey == "currentSigningKey" ? keys.text("current") : keys.text("next")))
+                }
+            }
+            return ClientReply.Err("Upstash plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            var outputs = resource.get("resolvedOutputs")
+            if outputs.kind() != "object" { outputs = Json {} }
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            typeId := resource.text("resourceTypeId")
+
+            if typeId == tRedis() {
+                stRes := devGet("/redis/stats/" + pathEncode(ext), Json {})
+                if stRes.flag("ok") && stRes.get("body").kind() == "object" {
+                    s := stRes.get("body")
+                    stObj := Json {
+                        storage: s.get("current_storage"),
+                        monthlyRequests: s.get("total_monthly_requests"),
+                        monthlyBandwidth: s.get("total_monthly_bandwidth"),
+                        monthlyCost: s.get("total_monthly_billing"),
+                        todayCommands: s.get("daily_net_commands")
+                    }
+                    outputs = outputs.set(enrichStats(), jsonValue(stObj.encode()))
+                }
+                bkRes := devGet("/redis/list-backup/" + pathEncode(ext), Json {})
+                if bkRes.flag("ok") && bkRes.get("body").kind() == "array" {
+                    ordered := sorted(bkRes.get("body").list(), (a: Json, b: Json) => b.num("creation_time") - a.num("creation_time"))
+                    var rows: Json[] = []
+                    for b in ordered {
+                        bid := b.text("backup_id")
+                        sz := b.get("backup_size").kind() == "number" && b.num("backup_size") != 0 ? "" + round(b.num("backup_size") / 1024) + " KB" : ""
+                        rows.push(Json {
+                            id: bid,
+                            name: b.text("name") != "" ? b.text("name") : bid,
+                            state: b.text("state"),
+                            created: stamp(b.get("creation_time")),
+                            size: sz
+                        })
+                    }
+                    outputs = outputs.set(enrichBackups(), jsonValue(jsonValue(rows).encode()))
+                }
+                tOpts := teamOptions()
+                if tOpts.present() { outputs = outputs.set(enrichTeams(), jsonValue(tOpts.encode())) }
+            } else if typeId == tVector() || typeId == tSearch() {
+                enc := pathEncode(ext)
+                stPath := typeId == tVector() ? "/vector/index/" + enc + "/stats" : "/search/" + enc + "/stats"
+                stRes := devGet(stPath, Json { period: "1d" })
+                if stRes.flag("ok") && stRes.get("body").kind() == "object" {
+                    s := stRes.get("body")
+                    stObj := Json {
+                        count: s.get("current_vector_count"),
+                        pending: s.get("pending_index_count"),
+                        dailyQueries: s.get("daily_query_count"),
+                        monthlyQueries: s.get("monthly_query_count"),
+                        monthlyUpdates: s.get("monthly_update_count"),
+                        bandwidth: s.get("monthly_bandwidth_usage"),
+                        storage: s.get("storage_usage"),
+                        monthlyCost: s.get("monthly_cost")
+                    }
+                    outputs = outputs.set(enrichStats(), jsonValue(stObj.encode()))
+                }
+                tOpts := teamOptions()
+                if tOpts.present() { outputs = outputs.set(enrichTeams(), jsonValue(tOpts.encode())) }
+            } else if typeId == tQStash() {
+                dlqRes := qCall(ext, "GET", "/v2/dlq", Json { count: 25 }, jsonValue(null))
+                if dlqRes.flag("ok") && dlqRes.get("body").get("messages").kind() == "array" {
+                    var msgs: Json[] = []
+                    for m in dlqRes.get("body").rows("messages") {
+                        var src = ""
+                        if m.text("scheduleId") != "" {
+                            src = "schedule " + m.text("scheduleId")
+                        } else if m.text("queueName") != "" {
+                            src = "queue " + m.text("queueName")
+                        } else if m.text("topicName") != "" {
+                            src = "group " + m.text("topicName")
+                        }
+                        msgs.push(Json {
+                            id: m.text("dlqId"),
+                            url: m.text("url"),
+                            status: m.get("responseStatus").present() ? m.get("responseStatus").asText() : "",
+                            created: stamp(m.get("createdAt")),
+                            source: src
+                        })
+                    }
+                    outputs = outputs.set(enrichDlq(), jsonValue(jsonValue(msgs).encode()))
+                }
+                var counts = Json {}
+                scRes := qCall(ext, "GET", "/v2/schedules", Json {}, jsonValue(null))
+                if scRes.flag("ok") && scRes.get("body").kind() == "array" {
+                    counts = counts.set("schedules", jsonValue(scRes.get("body").list().length))
+                }
+                quRes := qCall(ext, "GET", "/v2/queues", Json {}, jsonValue(null))
+                if quRes.flag("ok") && quRes.get("body").kind() == "array" {
+                    counts = counts.set("queues", jsonValue(quRes.get("body").list().length))
+                }
+                grRes := qCall(ext, "GET", "/v2/topics", Json {}, jsonValue(null))
+                if grRes.flag("ok") && grRes.get("body").kind() == "array" {
+                    counts = counts.set("groups", jsonValue(grRes.get("body").list().length))
+                }
+                outputs = outputs.set(enrichCounts(), jsonValue(counts.encode()))
+                tOpts := teamOptions()
+                if tOpts.present() { outputs = outputs.set(enrichTeams(), jsonValue(tOpts.encode())) }
+                stRes := devGet("/qstash/stats/" + pathEncode(ext), Json { period: "30d" })
+                if stRes.flag("ok") && stRes.get("body").get("daily_billings").kind() == "array" {
+                    billings := stRes.get("body").rows("daily_billings")
+                    if billings.length > 0 {
+                        var sumCost = 0
+                        for p in billings {
+                            if p.get("y").kind() == "number" { sumCost = sumCost + p.num("y") }
+                        }
+                        outputs = outputs.set(enrichStats(), jsonValue(Json { monthlyCost: sumCost }.encode()))
+                    }
+                }
+            } else if typeId == tTeam() {
+                mRes := devGet("/teams/" + pathEncode(ext), Json {})
+                if mRes.flag("ok") && mRes.get("body").kind() == "array" {
+                    var mems: Json[] = []
+                    for m in mRes.get("body").list() {
+                        mems.push(Json { email: m.text("member_email"), role: m.text("member_role") })
+                    }
+                    outputs = outputs.set(enrichMembers(), jsonValue(jsonValue(mems).encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderUpstashDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderUpstashSidebar(resource),
+
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+
+            if typeId == tRedis() {
+                var regOpts: Json[] = []
+                var readPols: Json[] = []
+                for r in redisRegions() {
+                    regOpts.push(Json {
+                        id: r.text("id"),
+                        label: r.text("id"),
+                        location: r.text("label"),
+                        availableFor: [r.text("platform")]
+                    })
+                    readPols.push(Json {
+                        id: r.text("id"),
+                        label: r.text("id"),
+                        description: r.text("label"),
+                        category: toUpper(r.text("platform"))
+                    })
+                }
+                var planOpts: Json[] = []
+                for p in redisPlans() {
+                    lbl := p == "payg" ? "Pay as you go" : (p == "free" ? "Free" : "Fixed " + toUpper(replace(p, "fixed_", "")))
+                    planOpts.push(Json { id: p, label: lbl })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "my-cache" },
+                        Json {
+                            key: "platform",
+                            label: "Cloud",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "aws",
+                            options: [
+                                Json { id: "aws", label: "AWS" },
+                                Json { id: "gcp", label: "Google Cloud" }
+                            ]
+                        },
+                        Json {
+                            key: "region",
+                            label: "Primary region",
+                            kind: "region-picker",
+                            required: true,
+                            regions: regOpts,
+                            filterByFieldKey: "platform",
+                            defaultValue: "us-east-1"
+                        },
+                        Json {
+                            key: "readRegions",
+                            label: "Read regions (optional)",
+                            kind: "policy-picker",
+                            required: false,
+                            description: "Replicas that serve reads near your users. Must be on the same cloud as the primary.",
+                            policies: readPols
+                        },
+                        Json {
+                            key: "plan",
+                            label: "Plan",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "payg",
+                            options: planOpts
+                        },
+                        Json {
+                            key: "budget",
+                            label: "Monthly budget (USD)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "20",
+                            showWhen: Json { fieldKey: "plan", fieldValue: "payg" }
+                        },
+                        Json {
+                            key: "eviction",
+                            label: "When full",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "Reject writes" },
+                                Json { id: "true", label: "Evict keys (cache)" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            if typeId == tVector() {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "embeddings" },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "us-east-1",
+                            options: [
+                                Json { id: "us-east-1", label: "AWS us-east-1" },
+                                Json { id: "eu-west-1", label: "AWS eu-west-1" },
+                                Json { id: "us-central1", label: "GCP us-central1" }
+                            ]
+                        },
+                        Json {
+                            key: "indexType",
+                            label: "Index type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "DENSE",
+                            options: [
+                                Json { id: "DENSE", label: "Dense" },
+                                Json { id: "SPARSE", label: "Sparse" },
+                                Json { id: "HYBRID", label: "Hybrid (dense + sparse)" }
+                            ]
+                        },
+                        Json {
+                            key: "embeddingModel",
+                            label: "Embedding model",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            description: "Let Upstash embed plain text for you, or bring your own vectors.",
+                            options: [
+                                Json { id: "", label: "Bring my own vectors" },
+                                Json { id: "BGE_SMALL_EN_V1_5", label: "BGE small en v1.5 (384 dims)" },
+                                Json { id: "BGE_BASE_EN_V1_5", label: "BGE base en v1.5 (768 dims)" },
+                                Json { id: "BGE_LARGE_EN_V1_5", label: "BGE large en v1.5 (1024 dims)" },
+                                Json { id: "BGE_M3", label: "BGE M3 (1024 dims)" }
+                            ],
+                            showWhen: Json { fieldKey: "indexType", fieldValues: ["DENSE", "HYBRID"] }
+                        },
+                        Json {
+                            key: "sparseEmbeddingModel",
+                            label: "Sparse embedding model",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: [
+                                Json { id: "", label: "Bring my own sparse vectors" },
+                                Json { id: "BM25", label: "BM25" },
+                                Json { id: "BGE_M3", label: "BGE M3" }
+                            ],
+                            showWhen: Json { fieldKey: "indexType", fieldValues: ["SPARSE", "HYBRID"] }
+                        },
+                        Json {
+                            key: "dimensions",
+                            label: "Dimensions",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "1536",
+                            description: "Ignored when Upstash embeds for you (the model fixes it).",
+                            minValue: 1
+                        },
+                        Json {
+                            key: "similarity",
+                            label: "Similarity",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "COSINE",
+                            options: [
+                                Json { id: "COSINE", label: "Cosine" },
+                                Json { id: "EUCLIDEAN", label: "Euclidean" },
+                                Json { id: "DOT_PRODUCT", label: "Dot product" }
+                            ]
+                        },
+                        Json {
+                            key: "plan",
+                            label: "Plan",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "payg",
+                            options: [
+                                Json { id: "payg", label: "Pay as you go" },
+                                Json { id: "fixed", label: "Fixed" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            if typeId == tSearch() {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "docs" },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "us-central1",
+                            options: [
+                                Json { id: "us-central1", label: "GCP us-central1" },
+                                Json { id: "eu-west-1", label: "AWS eu-west-1" }
+                            ]
+                        },
+                        Json {
+                            key: "plan",
+                            label: "Plan",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "payg",
+                            options: [
+                                Json { id: "free", label: "Free" },
+                                Json { id: "payg", label: "Pay as you go" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            if typeId == tSchedule() {
+                qfRes := qstashField(parentResourceId)
+                if !qfRes.flag("ok") { return ClientReply.Err(qfRes.text("error"), qfRes.num("status")) }
+                var groupNames: string[] = []
+                if parentResourceId != "" {
+                    gRes := urlGroupsList()
+                    if gRes.flag("ok") {
+                        pid := externalIdOf(parentResourceId)
+                        for g in gRes.rows("items") {
+                            if g.text("qstashId") == pid {
+                                gname := g.get("item").text("name")
+                                if gname != "" { groupNames.push(gname) }
+                            }
+                        }
+                    }
+                }
+                destDesc := groupNames.length > 0 ?
+                    "A URL, or one of this account's URL groups: " + join(groupNames, ", ") + "." :
+                    "A URL, or the name of a URL group."
+                var fields: Json[] = []
+                for f in qfRes.rows("fields") { fields.push(f) }
+                fields.push(Json { key: "destination", label: "Destination", kind: "text", required: true, placeholder: "https://example.com/api/cron", description: destDesc })
+                fields.push(Json { key: "cron", label: "Cron", kind: "text", required: true, defaultValue: "0 * * * *", description: "In UTC. Prefix with CRON_TZ=Europe/Berlin to use a time zone." })
+                fields.push(Json {
+                    key: "method",
+                    label: "Method",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "POST",
+                    options: [
+                        Json { id: "POST", label: "POST" },
+                        Json { id: "GET", label: "GET" },
+                        Json { id: "PUT", label: "PUT" },
+                        Json { id: "PATCH", label: "PATCH" },
+                        Json { id: "DELETE", label: "DELETE" }
+                    ]
+                })
+                fields.push(Json { key: "body", label: "Body", kind: "code", codeLanguage: "json", required: false })
+                fields.push(Json { key: "retries", label: "Retries", kind: "number", required: false, minValue: 0, placeholder: "3" })
+                fields.push(Json { key: "delay", label: "Delay", kind: "text", required: false, placeholder: "30s" })
+                fields.push(Json { key: "callback", label: "Callback URL", kind: "text", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tQueue() {
+                qfRes := qstashField(parentResourceId)
+                if !qfRes.flag("ok") { return ClientReply.Err(qfRes.text("error"), qfRes.num("status")) }
+                var fields: Json[] = []
+                for f in qfRes.rows("fields") { fields.push(f) }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "emails" })
+                fields.push(Json { key: "parallelism", label: "Parallelism", kind: "number", required: true, defaultValue: "1", minValue: 1 })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tUrlGroup() {
+                qfRes := qstashField(parentResourceId)
+                if !qfRes.flag("ok") { return ClientReply.Err(qfRes.text("error"), qfRes.num("status")) }
+                var fields: Json[] = []
+                for f in qfRes.rows("fields") { fields.push(f) }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "order-events" })
+                fields.push(Json { key: "endpoints", label: "Endpoint URLs", kind: "string-list", required: true, placeholder: "https://example.com/api/hook" })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tTeam() {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "copyCard",
+                            label: "Payment",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "true",
+                            options: [
+                                Json { id: "true", label: "Copy my card to the team" },
+                                Json { id: "false", label: "Add a card later" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Upstash plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+            invalidateCache()
+
+            if typeId == tRedis() {
+                platform := fields.text("platform") == "gcp" ? "gcp" : "aws"
+                region := fields.text("region")
+                regDef := findRedisRegion(region)
+                if !regDef.present() { return ClientReply.Err("Pick a primary region.", 0) }
+                if regDef.text("platform") != platform {
+                    return ClientReply.Err(region + " is not a " + toUpper(platform) + " region.", 0)
+                }
+                var reads: string[] = []
+                var wrong: string[] = []
+                for r in parseList(fields.text("readRegions")) {
+                    if r == region { continue }
+                    reads.push(r)
+                    rd := findRedisRegion(r)
+                    if !rd.present() || rd.text("platform") != platform {
+                        wrong.push(r)
+                    }
+                }
+                if wrong.length > 0 {
+                    return ClientReply.Err("Read regions must be on " + toUpper(platform) + ": " + join(wrong, ", ") + ".", 0)
+                }
+                ev := optBool(fields, "eviction")
+                var body = Json {
+                    database_name: fields.text("name"),
+                    platform,
+                    primary_region: region,
+                    plan: fields.text("plan") != "" ? fields.text("plan") : "payg",
+                    eviction: ev.present() ? ev.asBool() : false,
+                    tls: true
+                }
+                if reads.length > 0 { body = body.set("read_regions", jsonValue(reads)) }
+                bVal := optNum(fields, "budget")
+                if bVal.present() { body = body.set("budget", bVal) }
+                res := devPost("/redis/database", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRedis(accountId, res.get("body")))
+            }
+
+            if typeId == tVector() {
+                indexType := fields.text("indexType") != "" ? fields.text("indexType") : "DENSE"
+                model := fields.text("embeddingModel")
+                var dims = 0
+                var hasDims = false
+                if model != "" {
+                    hasDims = true
+                    dims = model == "BGE_SMALL_EN_V1_5" ? 384 : (model == "BGE_BASE_EN_V1_5" ? 768 : 1024)
+                } else {
+                    dVal := optNum(fields, "dimensions")
+                    if dVal.present() && dVal.asNum() > 0 {
+                        hasDims = true
+                        dims = dVal.asNum()
+                    }
+                }
+                if indexType != "SPARSE" && !hasDims {
+                    return ClientReply.Err("Give the vector dimensions.", 0)
+                }
+                var body = Json {
+                    name: fields.text("name"),
+                    region: fields.text("region"),
+                    similarity_function: fields.text("similarity") != "" ? fields.text("similarity") : "COSINE",
+                    dimension_count: dims,
+                    "type": fields.text("plan") != "" ? fields.text("plan") : "payg",
+                    index_type: indexType
+                }
+                if model != "" && indexType != "SPARSE" {
+                    body = body.set("embedding_model", jsonValue(model))
+                }
+                spModel := fields.text("sparseEmbeddingModel")
+                if spModel != "" && indexType != "DENSE" {
+                    body = body.set("sparse_embedding_model", jsonValue(spModel))
+                }
+                res := devPost("/vector/index", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVector(accountId, res.get("body")))
+            }
+
+            if typeId == tSearch() {
+                body := Json {
+                    name: fields.text("name"),
+                    region: fields.text("region"),
+                    "type": fields.text("plan") != "" ? fields.text("plan") : "payg"
+                }
+                res := devPost("/search", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSearch(accountId, res.get("body")))
+            }
+
+            if typeId == tSchedule() {
+                qRes := qstashOf(fields, parentResourceId)
+                if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), 0) }
+                qstashId := qRes.text("id")
+                destination := trim(fields.text("destination"))
+                if destination == "" { return ClientReply.Err("Give a destination.", 0) }
+                if fields.text("cron") == "" { return ClientReply.Err("Give a cron expression.", 0) }
+                var headers = Json {
+                    "Upstash-Cron": fields.text("cron"),
+                    "Content-Type": "application/json"
+                }
+                if fields.text("method") != "" { headers = headers.set("Upstash-Method", jsonValue(fields.text("method"))) }
+                retVal := optNum(fields, "retries")
+                if retVal.present() { headers = headers.set("Upstash-Retries", jsonValue("" + retVal.asNum())) }
+                if fields.text("delay") != "" { headers = headers.set("Upstash-Delay", jsonValue(fields.text("delay"))) }
+                if fields.text("callback") != "" { headers = headers.set("Upstash-Callback", jsonValue(fields.text("callback"))) }
+                res := qPostRaw(qstashId, "/v2/schedules/" + destinationPath(destination), fields.text("body"), headers)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                schedId := res.get("body").text("scheduleId")
+                if schedId == "" { return ClientReply.Err("QStash did not return the new schedule's id.", 0) }
+                got := getResourceInternal(tSchedule(), accountId + ":" + tSchedule() + ":" + qstashId + "/" + schedId, accountId)
+                return got.flag("ok") ? ClientReply.Ok(got.get("resource")) : ClientReply.Err(got.text("error"), got.num("status"))
+            }
+
+            if typeId == tQueue() {
+                qRes := qstashOf(fields, parentResourceId)
+                if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), 0) }
+                qstashId := qRes.text("id")
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Give the queue a name.", 0) }
+                pVal := optNum(fields, "parallelism")
+                par := pVal.present() ? pVal.asNum() : 1
+                res := qCall(qstashId, "POST", "/v2/queues", Json {}, Json { queueName: name, parallelism: par })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(tQueue(), accountId + ":" + tQueue() + ":" + qstashId + "/" + name, accountId)
+                return got.flag("ok") ? ClientReply.Ok(got.get("resource")) : ClientReply.Err(got.text("error"), got.num("status"))
+            }
+
+            if typeId == tUrlGroup() {
+                qRes := qstashOf(fields, parentResourceId)
+                if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), 0) }
+                qstashId := qRes.text("id")
+                name := trim(fields.text("name"))
+                urls := parseList(fields.text("endpoints"))
+                if name == "" || urls.length == 0 {
+                    return ClientReply.Err("Give a name and at least one endpoint URL.", 0)
+                }
+                var eps: Json[] = []
+                for u in urls { eps.push(Json { url: u }) }
+                res := qCall(qstashId, "POST", "/v2/topics/" + pathEncode(name) + "/endpoints", Json {}, Json { endpoints: eps })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(tUrlGroup(), accountId + ":" + tUrlGroup() + ":" + qstashId + "/" + name, accountId)
+                return got.flag("ok") ? ClientReply.Ok(got.get("resource")) : ClientReply.Err(got.text("error"), got.num("status"))
+            }
+
+            if typeId == tTeam() {
+                res := devPost("/team", Json {
+                    team_name: fields.text("name"),
+                    copy_cc: fields.text("copyCard") != "false"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                tObj := res.get("body").kind() == "object" ? res.get("body") : Json { team_name: fields.text("name") }
+                return ClientReply.Ok(mapTeam(accountId, tObj, jsonValue(1), "owner"))
+            }
+
+            return ClientReply.Err("Upstash plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            ext := externalIdOf(resourceId)
+            enc := pathEncode(ext)
+            invalidateCache()
+
+            if typeId == tRedis() {
+                name := fields.text("name")
+                if name != "" {
+                    r := devPost("/redis/rename/" + enc, Json { name })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                bVal := optNum(fields, "budget")
+                if bVal.present() {
+                    r := devPatch("/redis/update-budget/" + enc, Json { budget: bVal })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                ev := optBool(fields, "eviction")
+                if ev.present() {
+                    p := ev.asBool() ? "/redis/enable-eviction/" + enc : "/redis/disable-eviction/" + enc
+                    r := devPost(p, jsonValue(null))
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                au := optBool(fields, "autoUpgrade")
+                if au.present() {
+                    p := au.asBool() ? "/redis/enable-autoupgrade/" + enc : "/redis/disable-autoupgrade/" + enc
+                    r := devPost(p, jsonValue(null))
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                bk := optBool(fields, "dailyBackup")
+                if bk.present() {
+                    p := bk.asBool() ? "/redis/enable-dailybackup/" + enc : "/redis/disable-dailybackup/" + enc
+                    r := devPatch(p, jsonValue(null))
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tVector() {
+                name := fields.text("name")
+                if name != "" {
+                    r := devPost("/vector/index/" + enc + "/rename", Json { name })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tSearch() {
+                name := fields.text("name")
+                if name != "" {
+                    r := devPost("/search/" + enc + "/rename", Json { name })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tQStash() {
+                bVal := optNum(fields, "budget")
+                if bVal.present() {
+                    b := bVal.asNum()
+                    if b != 0 && (b < 20 || b > 10000) {
+                        return ClientReply.Err("Budget must be 0 (no limit) or 20 to 10000.", 0)
+                    }
+                    r := devPatch("/qstash/update-budget/" + enc, Json { budget: b })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tQueue() {
+                sp := splitChild(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                pVal := optNum(fields, "parallelism")
+                if pVal.present() {
+                    p := pVal.asNum()
+                    if p < 1 { return ClientReply.Err("Parallelism must be at least 1.", 0) }
+                    r := qCall(sp.text("qstashId"), "POST", "/v2/queues", Json {}, Json { queueName: sp.text("key"), parallelism: p })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tUrlGroup() {
+                sp := splitChild(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                if hasKey(fields, "endpoints") {
+                    want := parseList(fields.text("endpoints"))
+                    if want.length == 0 {
+                        return ClientReply.Err("A URL group needs at least one endpoint; delete the group instead.", 0)
+                    }
+                    groupEnc := pathEncode(sp.text("key"))
+                    curRes := qCall(sp.text("qstashId"), "GET", "/v2/topics/" + groupEnc, Json {}, jsonValue(null))
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    var have: string[] = []
+                    for e in curRes.get("body").rows("endpoints") {
+                        u := e.text("url")
+                        if u != "" { have.push(u) }
+                    }
+                    var addEps: Json[] = []
+                    for u in want {
+                        if !includes(have, u) { addEps.push(Json { url: u }) }
+                    }
+                    var remEps: Json[] = []
+                    for u in have {
+                        if !includes(want, u) { remEps.push(Json { url: u }) }
+                    }
+                    if addEps.length > 0 {
+                        r := qCall(sp.text("qstashId"), "POST", "/v2/topics/" + groupEnc + "/endpoints", Json {}, Json { endpoints: addEps })
+                        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                    }
+                    if remEps.length > 0 {
+                        r := qCall(sp.text("qstashId"), "DELETE", "/v2/topics/" + groupEnc + "/endpoints", Json {}, Json { endpoints: remEps })
+                        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                    }
+                }
+            } else {
+                return ClientReply.Err("Upstash plugin: updating \"" + typeId + "\" is not supported", 0)
+            }
+
+            invalidateCache()
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("resource")) : ClientReply.Err(got.text("error"), got.num("status"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            enc := pathEncode(ext)
+            invalidateCache()
+
+            if typeId == tRedis() {
+                r := devDelete("/redis/database/" + enc, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == tVector() {
+                r := devDelete("/vector/index/" + enc, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == tSearch() {
+                r := devDelete("/search/" + enc, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == tTeam() {
+                r := devDelete("/team/" + enc, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == tSchedule() {
+                sp := splitChild(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                r := qCall(sp.text("qstashId"), "DELETE", "/v2/schedules/" + pathEncode(sp.text("key")), Json {}, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == tQueue() {
+                sp := splitChild(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                r := qCall(sp.text("qstashId"), "DELETE", "/v2/queues/" + pathEncode(sp.text("key")), Json {}, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == tUrlGroup() {
+                sp := splitChild(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                r := qCall(sp.text("qstashId"), "DELETE", "/v2/topics/" + pathEncode(sp.text("key")), Json {}, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            return ClientReply.Err("Upstash plugin: deleting \"" + typeId + "\" is not supported", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+            enc := pathEncode(ext)
+            invalidateCache()
+
+            if typeId == tRedis() {
+                if actionId == "reset-password" {
+                    r := devPost("/redis/reset-password/" + enc, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "enable-tls" {
+                    r := devPost("/redis/enable-tls/" + enc, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            } else if typeId == tVector() {
+                if actionId == "reset-password" {
+                    r := devPost("/vector/index/" + enc + "/reset-password", jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            } else if typeId == tSearch() {
+                if actionId == "reset-password" {
+                    r := devPost("/search/" + enc + "/reset-password", jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            } else if typeId == tQStash() {
+                if actionId == "reset-token" {
+                    r := devPost("/qstash/rotate-token/" + enc, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "enable-prodpack" {
+                    r := devPost("/qstash/enable-prodpack/" + enc, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "disable-prodpack" {
+                    r := devPost("/qstash/disable-prodpack/" + enc, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "rotate-keys" {
+                    r := qCall(ext, "POST", "/v2/keys/rotate", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "dlq-retry-all" {
+                    r := qCall(ext, "POST", "/v2/dlq/retry", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "dlq-purge" {
+                    r := qCall(ext, "DELETE", "/v2/dlq", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                m := findMatches("^dlq-(retry|delete):(.+)$", "", actionId).list()
+                if m.length > 0 && m[0].list().length >= 3 {
+                    op := m[0].list()[1].asText()
+                    dlqId := pathEncode(m[0].list()[2].asText())
+                    if op == "retry" {
+                        r := qCall(ext, "POST", "/v2/dlq/retry/" + dlqId, Json {}, jsonValue(null))
+                        return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                    }
+                    r := qCall(ext, "DELETE", "/v2/dlq/" + dlqId, Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            } else if typeId == tSchedule() {
+                if actionId == "pause" || actionId == "resume" {
+                    sp := splitChild(ext)
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                    sched := pathEncode(sp.text("key"))
+                    r := qCall(sp.text("qstashId"), "POST", "/v2/schedules/" + sched + "/" + actionId, Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            } else if typeId == tQueue() {
+                if actionId == "pause" || actionId == "resume" {
+                    sp := splitChild(ext)
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                    qName := pathEncode(sp.text("key"))
+                    r := qCall(sp.text("qstashId"), "POST", "/v2/queues/" + qName + "/" + actionId, Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            } else if typeId == tTeam() {
+                m := findMatches("^remove-member:(.+)$", "", actionId).list()
+                if m.length > 0 && m[0].list().length >= 2 {
+                    memberEmail := m[0].list()[1].asText()
+                    r := devDelete("/teams/member", Json { team_id: ext, member_email: memberEmail })
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            }
+            return ClientReply.Err("Upstash plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            enc := pathEncode(externalIdOf(resourceId))
+            rangeMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" ?
+                timeRange.num("endMs") - timeRange.num("startMs") :
+                metricsWindowMs()
+            period := statsPeriod(rangeMs)
+            var out: Json[] = []
+
+            addSeries := (label: string, pts: Json[], unit: string) => {
+                built := pointsToSeries(label, pts, unit)
+                if built.present() { out.push(built) }
+            }
+
+            if resourceTypeId == tRedis() {
+                res := redisStats(enc, period)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                addSeries("Throughput", s.rows("throughput"), "ops/s")
+                addSeries("Reads", s.rows("read"), "")
+                addSeries("Writes", s.rows("write"), "")
+                addSeries("Connections", s.rows("connection_count"), "")
+                addSeries("Keys", s.rows("keyspace"), "")
+                addSeries("Disk used", s.rows("diskusage"), "bytes")
+                addSeries("Mean latency", s.rows("latencymean"), "µs")
+                addSeries("P99 latency", s.rows("latency_99"), "µs")
+                addSeries("Cache hits", s.rows("hits"), "")
+                addSeries("Cache misses", s.rows("misses"), "")
+                addSeries("Bandwidth", s.rows("bandwidths"), "bytes")
+            } else if resourceTypeId == tVector() || resourceTypeId == tSearch() {
+                path := resourceTypeId == tVector() ? "/vector/index/" + enc + "/stats" : "/search/" + enc + "/stats"
+                res := devGet(path, Json { period })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                addSeries("Query throughput", s.rows("query_throughput"), "")
+                addSeries("Update throughput", s.rows("update_throughput"), "")
+                addSeries("Mean query latency", s.rows("query_latency_mean"), "ms")
+                addSeries("P99 query latency", s.rows("query_latency_99"), "ms")
+                addSeries("Mean update latency", s.rows("update_latency_mean"), "ms")
+                addSeries(resourceTypeId == tVector() ? "Vectors" : "Documents", s.rows("vector_count"), "")
+                addSeries("Data size", s.rows("data_size"), "bytes")
+            } else if resourceTypeId == tQStash() {
+                res := devGet("/qstash/stats/" + enc, Json { period })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                s := res.get("body")
+                addSeries("Messages", s.rows("daily_used"), "")
+            }
+
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+            tail := min(max(rawTail, 1), 1000)
+            ext := externalIdOf(resourceId)
+
+            if typeId == tAccount() {
+                res := devGet("/auditlogs", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                entries := res.get("body").list()
+                ordered := sorted(entries, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+                startIdx := ordered.length > tail ? ordered.length - tail : 0
+                var lines: string[] = []
+                var i = startIdx
+                for i < ordered.length {
+                    l := ordered[i]
+                    msg := l.text("readable_format") != "" ? l.text("readable_format") : l.text("action_string")
+                    ipPart := l.text("ip") != "" ? "  [" + l.text("ip") + "]" : ""
+                    lines.push(stamp(l.get("timestamp")) + "  " + l.text("actor") + "  " + msg + ipPart + "\n")
+                    i = i + 1
+                }
+                text := lines.length > 0 ? join(lines, "") : "No audit log entries.\n"
+                return ClientReply.Ok(Json {
+                    text,
+                    containers: ["Audit log"],
+                    activeContainer: "Audit log"
+                })
+            }
+
+            if typeId == tQStash() {
+                var collected: Json[] = []
+                var cursor = ""
+                var first = true
+                for first || (cursor != "" && collected.length < tail) {
+                    first = false
+                    var q = Json { count: min(tail - collected.length, qstashLogPage()) }
+                    if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+                    res := qCall(ext, "GET", "/v2/logs", q, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    body := res.get("body")
+                    logsField := body.kind() == "object" && body.get("logs").exists() ? body.get("logs") : jsonValue([])
+                    check := requireListPage(logsField, "QStash", "/v2/logs", "")
+                    if !check.flag("ok") { return ClientReply.Err(check.text("error"), 0) }
+                    rows := check.rows("items")
+                    if rows.length == 0 { break }
+                    for r in rows { collected.push(r) }
+                    cursor = body.kind() == "object" ? body.text("cursor") : ""
+                }
+                ordered := reversed(collected)
+                var lines: string[] = []
+                for l in ordered {
+                    dest := l.text("url") != "" ? l.text("url") : l.text("topicName")
+                    httpPart := l.get("responseStatus").kind() == "number" && l.num("responseStatus") != 0 ? "  HTTP " + l.num("responseStatus") : ""
+                    errPart := l.text("error") != "" ? "  " + l.text("error") : ""
+                    lines.push(stamp(l.get("time")) + "  " + padRight(l.text("state"), 9) + "  " + l.text("messageId") + "  " + dest + httpPart + errPart + "\n")
+                }
+                text := lines.length > 0 ? join(lines, "") : "No message logs.\n"
+                return ClientReply.Ok(Json {
+                    text,
+                    containers: ["Messages"],
+                    activeContainer: "Messages"
+                })
+            }
+
+            return ClientReply.Err("Upstash plugin: logs are available for the account (audit log) and QStash (message log).", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            got := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            f := got.get("resource").get("fields")
+            if resourceTypeId == tRedis() {
+                st := f.text("state")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "State",
+                        value: st,
+                        variant: st == "active" ? "status-healthy" : "status-degraded"
+                    },
+                    Json { label: "Plan", value: f.text("plan") },
+                    Json { label: "Region", value: f.text("region") }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Plan", value: f.text("plan") }
+            ]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchUpstashCostData(ctx, http, dateRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("result"))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            var out: Json[] = []
+            uRes := qstashUsers()
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            sRes := schedulesList()
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            qRes := queuesList()
+            if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+            gRes := urlGroupsList()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+
+            scheds := sRes.rows("items")
+            queues := qRes.rows("items")
+            groups := gRes.rows("items")
+
+            countFor := (items: Json[], uid: string) => {
+                var n = 0
+                for item in items {
+                    if item.text("qstashId") == uid { n = n + 1 }
+                }
+                return n
+            }
+
+            for u in uRes.rows("items") {
+                uid := u.text("id")
+                if uid == "" { continue }
+                reg := u.text("region")
+                specs := [
+                    Json { key: "schedules", name: "Schedules", limit: u.get("max_schedules"), used: countFor(scheds, uid) },
+                    Json { key: "queues", name: "Queues", limit: u.get("max_queues"), used: countFor(queues, uid) },
+                    Json { key: "url-groups", name: "URL groups", limit: u.get("max_topics"), used: countFor(groups, uid) }
+                ]
+                for sp in specs {
+                    limVal := sp.get("limit")
+                    if limVal.kind() != "number" || limVal.asNum() <= 0 { continue }
+                    var qObj = Json {
+                        id: "qstash/" + uid + "/" + sp.text("key"),
+                        service: "qstash",
+                        name: sp.text("name"),
+                        limit: limVal.asNum(),
+                        used: sp.num("used")
+                    }
+                    if reg != "" { qObj = qObj.set("region", jsonValue(reg)) }
+                    out.push(qObj)
+                }
+            }
+
+            rRes := redisList()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            gb := pow(1024, 3)
+            for db in rRes.rows("items") {
+                dbId := db.text("database_id")
+                thresh := db.get("db_disk_threshold")
+                if dbId == "" || thresh.kind() != "number" || thresh.asNum() <= 0 { continue }
+                stRes := devGet("/redis/stats/" + pathEncode(dbId), Json {})
+                if !stRes.flag("ok") { continue }
+                curStor := stRes.get("body").get("current_storage")
+                if curStor.kind() != "number" { continue }
+                dbName := db.text("database_name") != "" ? db.text("database_name") : dbId
+                var qObj = Json {
+                    id: "redis/" + dbId + "/storage",
+                    service: "redis",
+                    name: "Storage (" + dbName + ")",
+                    limit: round((thresh.asNum() / gb) * 1000) / 1000,
+                    used: round((curStor.asNum() / gb) * 1000) / 1000,
+                    unit: "GB"
+                }
+                if db.text("primary_region") != "" {
+                    qObj = qObj.set("region", jsonValue(db.text("primary_region")))
+                }
+                out.push(qObj)
+            }
+
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        capabilities
+    }
+}

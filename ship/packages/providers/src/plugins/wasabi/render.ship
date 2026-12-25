@@ -1,0 +1,409 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { endpointFor } from "./regions"
+import { defaultMetricsWindowMs, pricingAsOf, usdPerTbMonth } from "./usage"
+
+const CONSOLE_URL = "https://console.wasabisys.com"
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    var textVal = ""
+    if val.kind() == "boolean" {
+        textVal = val.asBool() ? "Yes" : "No"
+    } else {
+        textVal = val.asText()
+    }
+    if textVal == "" { return jsonValue(null) }
+    var item = Json { key, value: textVal }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvStr(key: string, val: string, copyable: bool) Json {
+    if val == "" { return jsonValue(null) }
+    var item = Json { key, value: val }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(candidates: Json[]) Json {
+    var items: Json[] = []
+    for item in candidates {
+        if item.present() && item.kind() == "object" {
+            items.push(item)
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", content, variant: "muted" }
+}
+
+func linkAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func renderAccount(r: Json) Json {
+    f := r.get("fields")
+    today := substring(isoFromMillis(now()), 0, 10)
+    activeStr := f.get("activeStorageGib").present() ? f.get("activeStorageGib").asText() + " GiB" : ""
+    deletedStr := f.get("deletedStorageGib").present() ? f.get("deletedStorageGib").asText() + " GiB" : ""
+    estStr := f.get("estimatedMonthlyUsd").present() ? "$" + f.get("estimatedMonthlyUsd").asText() : ""
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Wasabi account",
+        sections: [
+            sectionNode("Usage", [
+                kvList([
+                    kvItem("Account number", f.get("acctNum"), true),
+                    kvItem("Buckets", f.get("bucketCount"), false),
+                    kvStr("Active storage", activeStr, false),
+                    kvStr("Timed deleted storage", deletedStr, false),
+                    kvItem("Objects", f.get("objects"), false),
+                    kvStr("Estimated monthly cost", estStr, false),
+                    kvItem("As of", f.get("utilizationDate"), false),
+                    kvItem("Account Control (sub-accounts)", f.get("subAccounts"), false)
+                ]),
+                mutedNode("Estimated at pay-as-you-go list price, $" + usdPerTbMonth(today) + "/TB per month (1 TB = 1,024 GiB), with no egress or API fees (rates as of " + pricingAsOf() + "). Reserved Capacity Storage is billed differently.")
+            ])
+        ],
+        headerActions: [
+            linkAction("Open console", CONSOLE_URL),
+            linkAction("Billing", CONSOLE_URL + "/#/billing")
+        ]
+    }
+}
+
+func renderBucket(r: Json) Json {
+    f := r.get("fields")
+    name := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    region := f.text("region")
+    var retentionStr = ""
+    if f.flag("objectLock") {
+        mode := f.text("retentionMode")
+        if mode != "" && mode != "none" {
+            retentionStr = mode + ", " + f.get("retentionDays").asText() + " days"
+        } else {
+            retentionStr = "None"
+        }
+    }
+    activeStr := f.get("activeStorageGib").present() ? f.get("activeStorageGib").asText() + " GiB" : ""
+
+    return Json {
+        title: name,
+        subtitle: joinSubtitle(["Wasabi bucket", region]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Bucket", [
+                kvList([
+                    kvStr("Region", region, false),
+                    kvItem("Created", f.get("createdAt"), false),
+                    kvItem("Versioning", f.get("versioning"), false),
+                    kvItem("Object Lock", f.get("objectLock"), false),
+                    kvStr("Default retention", retentionStr, false),
+                    kvItem("Tags", f.get("tags"), false),
+                    kvStr("Active storage", activeStr, false),
+                    kvItem("Objects", f.get("objects"), false)
+                ])
+            ]),
+            sectionNode("S3 access", [
+                kvList([
+                    kvStr("Endpoint", endpointFor(region), true),
+                    kvStr("Region", region, true),
+                    kvStr("Bucket", name, true)
+                ]),
+                mutedNode("Use Get credentials to create an IAM user and access key limited to this bucket.")
+            ])
+        ],
+        customTabs: [
+            Json { id: "rules", label: "Rules", childResourceTypeIds: ["lifecycle-rule", "cors-rule"] }
+        ],
+        childTables: [
+            Json {
+                title: "Lifecycle rules",
+                typeId: "lifecycle-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "id", label: "Rule", source: Json { kind: "field", fieldKey: "ruleId" } },
+                    Json { key: "prefix", label: "Prefix", source: Json { kind: "field", fieldKey: "prefix" }, format: "mono" },
+                    Json { key: "exp", label: "Expire after (days)", source: Json { kind: "field", fieldKey: "expirationDays" } },
+                    Json { key: "nc", label: "Previous versions (days)", source: Json { kind: "field", fieldKey: "noncurrentDays" } },
+                    Json { key: "on", label: "Enabled", source: Json { kind: "field", fieldKey: "enabled" }, format: "boolean-yesno" }
+                ]
+            },
+            Json {
+                title: "CORS rules",
+                typeId: "cors-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "id", label: "Rule", source: Json { kind: "field", fieldKey: "ruleId" } },
+                    Json { key: "origins", label: "Origins", source: Json { kind: "field", fieldKey: "allowedOrigins" } },
+                    Json { key: "methods", label: "Methods", source: Json { kind: "field", fieldKey: "allowedMethods" } }
+                ]
+            }
+        ],
+        storageBrowser: Json { bucketName: name },
+        bucketPolicyEditor: Json { bucketArn: "arn:aws:s3:::" + name, bucketName: name, vendor: "aws-s3" },
+        headerActions: [
+            linkAction("Open in console", CONSOLE_URL + "/#/file_manager/" + encodeUrlComponent(name))
+        ]
+    }
+}
+
+func renderLifecycle(r: Json) Json {
+    f := r.get("fields")
+    isDisabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+    prefix := f.text("prefix")
+    appliesTo := prefix != "" ? "Objects starting with " + prefix : "Every object"
+    expStr := f.get("expirationDays").present() ? f.get("expirationDays").asText() + " days" : "Never"
+    ncStr := f.get("noncurrentDays").present() ? f.get("noncurrentDays").asText() + " days" : "Never"
+    abortStr := f.get("abortMultipartDays").present() ? f.get("abortMultipartDays").asText() + " days" : "Never"
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Lifecycle rule", f.text("bucket")]),
+        status: Json {
+            kind: "status-dot",
+            status: isDisabled ? "info" : "healthy",
+            label: isDisabled ? "Disabled" : "Enabled"
+        },
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvItem("Bucket", f.get("bucket"), false),
+                    kvStr("Applies to", appliesTo, false),
+                    kvStr("Expire current versions after", expStr, false),
+                    kvStr("Expire previous versions after", ncStr, false),
+                    kvStr("Abort incomplete uploads after", abortStr, false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderCors(r: Json) Json {
+    f := r.get("fields")
+    maxAgeStr := f.get("maxAgeSeconds").present() ? f.get("maxAgeSeconds").asText() + " s" : ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["CORS rule", f.text("bucket")]),
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvItem("Bucket", f.get("bucket"), false),
+                    kvItem("Allowed origins", f.get("allowedOrigins"), false),
+                    kvItem("Allowed methods", f.get("allowedMethods"), false),
+                    kvItem("Allowed headers", f.get("allowedHeaders"), false),
+                    kvItem("Exposed headers", f.get("exposeHeaders"), false),
+                    kvStr("Max age", maxAgeStr, false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderUser(r: Json) Json {
+    f := r.get("fields")
+    policiesStr := f.text("policies") != "" ? f.text("policies") : "None"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "IAM user",
+        sections: [
+            sectionNode("User", [
+                kvList([
+                    kvItem("ARN", f.get("arn"), true),
+                    kvItem("User ID", f.get("userId"), true),
+                    kvItem("Created", f.get("createdAt"), false),
+                    kvStr("Attached policies", policiesStr, false),
+                    kvItem("Inline policies", f.get("inlinePolicies"), false),
+                    kvItem("Groups", f.get("groups"), false),
+                    kvItem("Access keys", f.get("accessKeyCount"), false)
+                ]),
+                mutedNode("Get credentials creates a new access key; Wasabi shows its secret only once.")
+            ])
+        ],
+        headerActions: [linkAction("Open in console", CONSOLE_URL + "/#/users")]
+    }
+}
+
+func renderKey(r: Json) Json {
+    f := r.get("fields")
+    st := f.text("status")
+    active := st == "Active"
+    lastUsed := f.text("lastUsedAt") != "" ? f.text("lastUsedAt") : "Never"
+
+    var actionBtn = Json {
+        kind: "action",
+        label: "Activate",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "activate",
+            successMessage: "Access key activated"
+        }
+    }
+    if active {
+        actionBtn = Json {
+            kind: "action",
+            label: "Deactivate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "deactivate",
+                confirmMessage: "Deactivate this access key? Anything using it stops authenticating until it is activated again.",
+                successMessage: "Access key deactivated"
+            }
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Access key", f.text("userName")]),
+        status: Json {
+            kind: "status-dot",
+            status: active ? "healthy" : "info",
+            label: st != "" ? st : "Unknown"
+        },
+        sections: [
+            sectionNode("Key", [
+                kvList([
+                    kvItem("Access key ID", f.get("accessKeyId"), true),
+                    kvItem("User", f.get("userName"), false),
+                    kvItem("Status", f.get("status"), false),
+                    kvItem("Created", f.get("createdAt"), false),
+                    kvStr("Last used", lastUsed, false)
+                ])
+            ])
+        ],
+        headerActions: [actionBtn]
+    }
+}
+
+func renderSubAccount(r: Json) Json {
+    f := r.get("fields")
+    inactive := f.flag("inactive")
+    isTrial := f.flag("isTrial")
+    var label = "Active"
+    if inactive {
+        label = "Inactive"
+    } else if isTrial {
+        label = "Trial"
+    }
+    trialExp := isTrial ? f.text("trialExpiry") : ""
+    quotaStr := isTrial && f.num("quotaGb") > 0 ? f.get("quotaGb").asText() + " GB" : ""
+
+    var actions: Json[] = []
+    if isTrial {
+        actions.push(Json {
+            kind: "action",
+            label: "Convert to paid",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "convert-to-paid",
+                confirmMessage: "Convert this trial sub-account to a paid account? This cannot be undone.",
+                successMessage: "Converted to a paid account"
+            }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Reset access keys",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "reset-access-keys",
+            destructive: true,
+            confirmMessage: "Invalidate every access key of this sub-account and generate a new root key pair? Applications using the old keys stop working.",
+            successMessage: "Access keys reset"
+        }
+    })
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Sub-account", f.get("acctNum").asText()]),
+        status: Json {
+            kind: "status-dot",
+            status: inactive ? "info" : "healthy",
+            label
+        },
+        sections: [
+            sectionNode("Sub-account", [
+                kvList([
+                    kvItem("Account number", f.get("acctNum"), true),
+                    kvItem("Root user", f.get("acctName"), false),
+                    kvItem("Trial", f.get("isTrial"), false),
+                    kvStr("Trial expires", trialExp, false),
+                    kvStr("Trial quota", quotaStr, false),
+                    kvItem("Inactive", f.get("inactive"), false),
+                    kvItem("FTP/FTPS", f.get("enableFtp"), false),
+                    kvItem("MFA", f.get("mfa"), false),
+                    kvItem("Created", f.get("createdAt"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+export func renderWasabiDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    if rtId == "account" {
+        schema = renderAccount(r)
+    } else if rtId == "bucket" {
+        schema = renderBucket(r)
+    } else if rtId == "lifecycle-rule" {
+        schema = renderLifecycle(r)
+    } else if rtId == "cors-rule" {
+        schema = renderCors(r)
+    } else if rtId == "iam-user" {
+        schema = renderUser(r)
+    } else if rtId == "access-key" {
+        schema = renderKey(r)
+    } else if rtId == "sub-account" {
+        schema = renderSubAccount(r)
+    } else {
+        f := r.get("fields")
+        var fallbackItems: Json[] = []
+        if f.kind() == "object" {
+            for k in f.keys() {
+                fallbackItems.push(kvItem(k, f.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(fallbackItems)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricsWindowMs())
+}
+
+export func renderWasabiSidebar(r: Json) Json {
+    id := r.text("id")
+    disp := r.text("displayName")
+    if r.text("resourceTypeId") == "access-key" {
+        st := r.get("fields").text("status") == "Active" ? "healthy" : "info"
+        return Json {
+            id,
+            label: disp != "" ? disp : id,
+            status: Json { kind: "status-dot", status: st }
+        }
+    }
+    var label = disp
+    if label == "" { label = r.text("externalId") }
+    if label == "" { label = id }
+    return Json { id, label }
+}

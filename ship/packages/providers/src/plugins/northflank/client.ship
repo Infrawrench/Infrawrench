@@ -1,0 +1,2705 @@
+import { jsonValue } from "std/json"
+import {
+    contains, join, len, replace, split, substring, toLower, toUpper, trim
+} from "std/str"
+import { clamp, floor, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, utcMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, reversed, slice, sorted, compareText } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { nfFetch, nfList } from "./api"
+import {
+    northflankCiListTagged,
+    northflankCiPreflight,
+    northflankCiStart,
+    northflankCiStatus,
+    northflankCiTeardown
+} from "./ci_executor"
+import { fetchDailyUsage, fetchNorthflankCostData } from "./cost_data"
+import { fanOutWindow, maxFanoutReads, readPerParent, reportUnreadParents } from "./fan_out"
+import {
+    addonConnection,
+    mapAccount,
+    mapAddon,
+    mapCluster,
+    mapDomain,
+    mapJob,
+    mapPipeline,
+    mapProject,
+    mapSecretGroup,
+    mapService,
+    mapSubdomain,
+    mapVolume,
+    publicPorts
+} from "./mappers"
+import {
+    addonMetrics,
+    jobMetrics,
+    logLinesToText,
+    metricBlocksToSeries,
+    metricsWindowMs,
+    serviceMetrics
+} from "./metrics"
+import {
+    enrichBackups,
+    enrichBuilds,
+    enrichDeployments,
+    enrichEnvKeys,
+    enrichInvoices,
+    enrichNodes,
+    enrichPipelineObjects,
+    enrichPlans,
+    enrichPools,
+    enrichPorts,
+    enrichPortTargets,
+    enrichReleaseRuns,
+    enrichRuns,
+    enrichServices,
+    enrichUpgrades,
+    enrichUsage,
+    renderNorthflankDetail,
+    renderNorthflankSidebar
+} from "./render"
+import {
+    tAccount, tProject, tService, tJob, tAddon, tSecretGroup,
+    tVolume, tPipeline, tDomain, tSubdomain, tCluster,
+    formatStampStr, parseCsvList, parseEnvLinesResult,
+    parseOptionalBool, parseOptionalNum, projectChildId,
+    splitProjectChild, splitSubdomain
+} from "./types"
+
+func putEnrich(outs: Json, key: string, val: Json) Json {
+    if !val.present() { return outs }
+    return outs.set(key, jsonValue(val.encode()))
+}
+
+const CACHE_MS = 30000
+const MAX_SUBDOMAIN_DETAILS = 25
+
+export func parseEnvLines(raw: string) Json {
+    return parseEnvLinesResult(raw)
+}
+
+func projPath(projectId: string, rest: string) string {
+    return "/v1/projects/" + pathEncode(projectId) + rest
+}
+
+func guessVcs(url: string) string {
+    if testPattern("gitlab", "i", url) { return "gitlab" }
+    if testPattern("bitbucket", "i", url) { return "bitbucket" }
+    if testPattern("dev\\.azure|visualstudio", "i", url) { return "azure" }
+    return "github"
+}
+
+func extractKeyList(raw: Json) string[] {
+    if raw.kind() == "array" {
+        var out: string[] = []
+        for item in raw.list() {
+            t := trim(item.asText())
+            if t != "" { out.push(t) }
+        }
+        return out
+    }
+    return parseCsvList(raw.asText())
+}
+
+func workloadBase(typeId: string, ext: string) Json {
+    seg := typeId == tService() ? "services" :
+        typeId == tJob() ? "jobs" :
+        typeId == tAddon() ? "addons" : ""
+    if seg == "" { return Json { ok: true, base: "" } }
+    sp := splitProjectChild(ext)
+    if !sp.flag("ok") { return Json { ok: false, error: sp.text("error") } }
+    return Json {
+        ok: true,
+        base: projPath(sp.text("projectId"), "/" + seg + "/" + pathEncode(sp.text("id")))
+    }
+}
+
+export func listNorthflankCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "teamId" { return ClientReply.Ok(jsonValue([])) }
+    token := trim(creds.text("apiToken"))
+    if token == "" { return ClientReply.Ok(jsonValue([])) }
+    caCert := trim(creds.text("caCert"))
+    var ctx = Json { token }
+    if caCert != "" { ctx = ctx.set("caCert", jsonValue(caCert)) }
+    httpSvc := httpOf(services)
+
+    authRes := nfFetch(ctx, httpSvc, "GET", "/v1/auth", Json { teamScoped: false })
+    if !authRes.flag("ok") { return ClientReply.Err(authRes.text("error"), authRes.num("status")) }
+    authData := authRes.get("body").kind() == "object" ? authRes.get("body").get("data") : Json {}
+    if authData.kind() != "object" || authData.text("entityType") != "org" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    teamsRes := nfList(ctx, httpSvc, "/v1/teams", "teams", Json { teamScoped: false })
+    if !teamsRes.flag("ok") { return ClientReply.Err(teamsRes.text("error"), teamsRes.num("status")) }
+    var out: Json[] = []
+    for t in teamsRes.rows("items") {
+        tid := t.text("id")
+        lbl := t.text("name") != "" ? t.text("name") : tid
+        var opt = Json { id: tid, label: lbl }
+        if t.text("description") != "" {
+            opt = opt.set("description", jsonValue(t.text("description")))
+        }
+        out.push(opt)
+    }
+    return ClientReply.Ok(jsonValue(out))
+}
+
+export func createNorthflankClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := trim(creds.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    teamId := trim(creds.text("teamId"))
+    caCert := trim(creds.text("caCert"))
+    var ctx = Json { token }
+    if teamId != "" { ctx = ctx.set("teamId", jsonValue(teamId)) }
+    if caCert != "" { ctx = ctx.set("caCert", jsonValue(caCert)) }
+    httpSvc := httpOf(services)
+
+    cache := dict<Json>()
+
+    invalidate := () => {
+        for k in cache.keys() {
+            cache.remove(k)
+        }
+    }
+
+    getCached := (key: string) => {
+        if cache.has(key) {
+            entry := cache.getOr(key, Json {})
+            if entry.kind() == "object" && (now() - entry.num("at")) < CACHE_MS {
+                return entry.get("value")
+            }
+        }
+        return jsonValue(null)
+    }
+
+    putCached := (key: string, val: Json) => {
+        if val.kind() == "object" && val.flag("ok") {
+            cache.put(key, Json { at: now(), value: val })
+        }
+        return val
+    }
+
+    nfGet := (path: string, query: Json, teamScoped: bool) => {
+        var opts = Json { teamScoped }
+        if query.kind() == "object" { opts = opts.set("query", query) }
+        return nfFetch(ctx, httpSvc, "GET", path, opts)
+    }
+
+    nfPost := (path: string, body: Json) => {
+        payload := body.kind() == "object" ? body : Json {}
+        return nfFetch(ctx, httpSvc, "POST", path, Json { body: payload })
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared listings
+    // -----------------------------------------------------------------------
+
+    projectList := () => {
+        hit := getCached("project-list")
+        if hit.kind() == "object" { return hit }
+        res := nfList(ctx, httpSvc, "/v1/projects", "projects", Json {})
+        return putCached("project-list", res)
+    }
+
+    loadProjects := (whole: bool) => {
+        cacheKey := whole ? "projects:whole" : "projects"
+        hit := getCached(cacheKey)
+        if hit.kind() == "object" { return hit }
+        listRes := projectList()
+        if !listRes.flag("ok") { return listRes }
+        items := listRes.rows("items")
+        limit := whole ? (items.length + 1) : maxFanoutReads()
+        win := fanOutWindow(items, (p: Json) => p.text("id"), limit)
+        nowItems := win.rows("now")
+        laterItems := win.rows("later")
+
+        detailed := dict<Json>()
+        for p in nowItems {
+            pid := p.text("id")
+            if pid == "" { continue }
+            res := nfGet(projPath(pid, ""), jsonValue(null), true)
+            if res.flag("ok") {
+                d := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+                merged := d.kind() == "object" ? p.merge(d) : p
+                detailed.put(pid, merged)
+            } else {
+                st := res.num("status")
+                if st != 403 && st != 404 {
+                    return Json { ok: false, status: st, error: res.text("error") }
+                }
+            }
+        }
+
+        var all: Json[] = []
+        for p in items {
+            pid := p.text("id")
+            all.push(detailed.has(pid) ? detailed.getOr(pid, p) : p)
+        }
+        var unread: string[] = []
+        for lp in laterItems {
+            unread.push(lp.text("id"))
+        }
+        return putCached(cacheKey, Json { ok: true, all, unread })
+    }
+
+    perProject := (key: string, subPath: string, listKey: string, listOpts: Json, whole: bool) => {
+        cacheKey := whole ? (key + ":whole") : key
+        hit := getCached(cacheKey)
+        if hit.kind() == "object" { return hit }
+        listRes := projectList()
+        if !listRes.flag("ok") { return listRes }
+        var projects: Json[] = []
+        for p in listRes.rows("items") {
+            if p.text("id") != "" { projects.push(p) }
+        }
+        res := readPerParent(
+            projects,
+            (p: Json) => p.text("id"),
+            (p: Json) => {
+                pid := p.text("id")
+                r := nfList(ctx, httpSvc, projPath(pid, subPath), listKey, listOpts)
+                if !r.flag("ok") { return r }
+                var wrapped: Json[] = []
+                for item in r.rows("items") {
+                    wrapped.push(Json { projectId: pid, item })
+                }
+                return Json { ok: true, items: wrapped, status: 200, error: "" }
+            },
+            whole
+        )
+        return putCached(cacheKey, res)
+    }
+
+    projectChildren := (accountId: string, key: string, subPath: string, listKey: string, listOpts: Json) => {
+        parentId := (id: string) => accountId + ":" + tProject() + ":" + id
+        readRes := perProject(key, subPath, listKey, listOpts, false)
+        if !readRes.flag("ok") { return readRes }
+        rep := reportUnreadParents(readRes, parentId)
+        if !rep.flag("ok") { return Json { ok: false, status: rep.num("status"), error: rep.text("error") } }
+        if rep.flag("tracked") { return Json { ok: true, rows: readRes.rows("rows") } }
+
+        wholeRes := perProject(key, subPath, listKey, listOpts, true)
+        if !wholeRes.flag("ok") { return wholeRes }
+        repWhole := reportUnreadParents(wholeRes, parentId)
+        if !repWhole.flag("ok") { return Json { ok: false, status: repWhole.num("status"), error: repWhole.text("error") } }
+        return Json { ok: true, rows: wholeRes.rows("rows") }
+    }
+
+    loadServices := () => {
+        res := perProject("services", "/services", "services", Json {}, false)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, rows: res.rows("rows") }
+    }
+
+    loadPlans := () => {
+        hit := getCached("plans")
+        if hit.kind() == "object" { return hit }
+        res := nfGet("/v1/plans", jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        data := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+        plans := data.kind() == "object" ? data.rows("plans") : []
+        return putCached("plans", Json { ok: true, items: plans })
+    }
+
+    planOptions := () => {
+        res := loadPlans()
+        if !res.flag("ok") { return res }
+        ordered := sorted(res.rows("items"), (a: Json, b: Json) => a.num("amountPerMonth") - b.num("amountPerMonth"))
+        var opts: Json[] = []
+        for p in ordered {
+            pid := p.text("id")
+            lbl := p.text("name") != "" ? p.text("name") : pid
+            var descParts: string[] = []
+            if p.get("cpuResource").kind() == "number" {
+                descParts.push("" + p.num("cpuResource") + " vCPU")
+            }
+            if p.get("ramResource").kind() == "number" {
+                descParts.push("" + p.num("ramResource") + " MB")
+            }
+            if p.get("amountPerMonth").kind() == "number" {
+                cur := toUpper(p.text("currency") != "" ? p.text("currency") : "USD")
+                descParts.push("~" + fixed(p.num("amountPerMonth"), 2) + " " + cur + "/mo")
+            }
+            opts.push(Json {
+                id: pid,
+                label: lbl,
+                description: join(descParts, " · ")
+            })
+        }
+        return Json { ok: true, options: opts }
+    }
+
+    loadAddonTypes := () => {
+        hit := getCached("addon-types")
+        if hit.kind() == "object" { return hit }
+        res := nfGet("/v1/addon-types", jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        data := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+        typesArr := data.kind() == "object" && data.get("addonTypes").kind() == "array" ?
+            data.rows("addonTypes") : []
+        return putCached("addon-types", Json { ok: true, items: typesArr })
+    }
+
+    loadDomains := (whole: bool) => {
+        cacheKey := whole ? "domains:whole" : "domains"
+        hit := getCached(cacheKey)
+        if hit.kind() == "object" { return hit }
+        listRes := nfList(ctx, httpSvc, "/v1/domains", "domains", Json {})
+        if !listRes.flag("ok") { return listRes }
+        items := listRes.rows("items")
+        limit := whole ? (items.length + 1) : maxFanoutReads()
+        win := fanOutWindow(items, (d: Json) => d.text("name"), limit)
+        inWindow := dict<bool>()
+        for nd in win.rows("now") { inWindow.put(nd.text("name"), true) }
+
+        var all: Json[] = []
+        var refusedError = ""
+        var refusedStatus = 0
+        for d in items {
+            dname := d.text("name")
+            if !inWindow.has(dname) {
+                all.push(Json { domain: d, detailed: false })
+                continue
+            }
+            res := nfGet("/v1/domains/" + pathEncode(dname), jsonValue(null), true)
+            if res.flag("ok") {
+                det := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+                merged := det.kind() == "object" ? d.merge(det) : d
+                all.push(Json { domain: merged, detailed: true })
+            } else {
+                st := res.num("status")
+                if st == 404 { continue }
+                if st != 403 {
+                    return Json { ok: false, status: st, error: res.text("error") }
+                }
+                refusedError = res.text("error")
+                refusedStatus = st
+                all.push(Json { domain: d, detailed: false })
+            }
+        }
+        var unread: string[] = []
+        for ld in win.rows("later") { unread.push(ld.text("name")) }
+        return putCached(cacheKey, Json { ok: true, all, unread, refusedError, refusedStatus })
+    }
+
+    loadSubdomains := (accountId: string, whole: bool) => {
+        domRes := loadDomains(whole)
+        if !domRes.flag("ok") { return domRes }
+        var out: Json[] = []
+        var unread: string[] = []
+        for entry in domRes.rows("all") {
+            d := entry.get("domain")
+            dname := d.text("name")
+            if !entry.flag("detailed") {
+                unread.push(dname)
+                continue
+            }
+            subs := d.rows("subdomains")
+            var i = 0
+            for i < subs.length {
+                s := subs[i]
+                var detail = s
+                if i < MAX_SUBDOMAIN_DETAILS {
+                    subRes := nfGet(
+                        "/v1/domains/" + pathEncode(dname) + "/subdomains/" + pathEncode(s.text("name")),
+                        jsonValue(null),
+                        true
+                    )
+                    if subRes.flag("ok") {
+                        sd := subRes.get("body").kind() == "object" ? subRes.get("body").get("data") : Json {}
+                        if sd.kind() == "object" { detail = detail.merge(sd) }
+                    }
+                }
+                out.push(mapSubdomain(accountId, dname, detail))
+                i = i + 1
+            }
+        }
+        fanObj := Json {
+            rows: out,
+            unread,
+            refusalError: domRes.text("refusedError"),
+            refusalStatus: domRes.num("refusedStatus")
+        }
+        rep := reportUnreadParents(fanObj, (name: string) => accountId + ":" + tDomain() + ":" + name)
+        if !rep.flag("ok") {
+            return Json { ok: false, status: rep.num("status"), error: rep.text("error") }
+        }
+        if rep.flag("tracked") || whole {
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, retryWhole: true, items: [] }
+    }
+
+    servicePorts := (projectId: string, serviceId: string) => {
+        res := nfGet(projPath(projectId, "/services/" + pathEncode(serviceId) + "/ports"), jsonValue(null), true)
+        if !res.flag("ok") { return res }
+        data := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+        return Json { ok: true, ports: data.kind() == "object" ? data.rows("ports") : [] }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal readResources & getResourceImpl
+    // -----------------------------------------------------------------------
+
+    readResources := (typeId: string, accountId: string) => {
+        if typeId == tAccount() {
+            res := nfGet("/v1/auth", jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+            return Json { ok: true, items: [mapAccount(accountId, data, teamId)] }
+        }
+        if typeId == tProject() {
+            var pRes = loadProjects(false)
+            if !pRes.flag("ok") { return pRes }
+            var unreadList = pRes.rows("unread")
+            if unreadList.length > 0 {
+                var prefixes: string[] = []
+                for u in unreadList {
+                    prefixes.push(accountId + ":" + tProject() + ":" + u.asText())
+                }
+                if !reportUnreadListPart(Json { idPrefixes: prefixes }) {
+                    pRes = loadProjects(true)
+                    if !pRes.flag("ok") { return pRes }
+                    unreadList = pRes.rows("unread")
+                }
+            }
+            unreadSet := dict<bool>()
+            for u in unreadList { unreadSet.put(u.asText(), true) }
+            var out: Json[] = []
+            for p in pRes.rows("all") {
+                if !unreadSet.has(p.text("id")) {
+                    out.push(mapProject(accountId, p))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tService() {
+            res := projectChildren(accountId, "services", "/services", "services", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                out.push(mapService(accountId, r.text("projectId"), r.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tJob() {
+            res := projectChildren(accountId, "jobs", "/jobs", "jobs", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                out.push(mapJob(accountId, r.text("projectId"), r.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tAddon() {
+            res := projectChildren(accountId, "addons", "/addons", "addons", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                out.push(mapAddon(accountId, r.text("projectId"), r.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tSecretGroup() {
+            res := projectChildren(accountId, "secrets", "/secrets", "secrets", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                out.push(mapSecretGroup(accountId, r.text("projectId"), r.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tVolume() {
+            res := projectChildren(accountId, "volumes", "/volumes", "", Json { alsoKey: "volumes" })
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                out.push(mapVolume(accountId, r.text("projectId"), r.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tPipeline() {
+            res := projectChildren(accountId, "pipelines", "/pipelines", "pipelines", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                out.push(mapPipeline(accountId, r.text("projectId"), r.get("item")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tDomain() {
+            var dRes = loadDomains(false)
+            if !dRes.flag("ok") { return dRes }
+            var unreadList = dRes.rows("unread")
+            if unreadList.length > 0 {
+                var prefixes: string[] = []
+                for u in unreadList {
+                    prefixes.push(accountId + ":" + tDomain() + ":" + u.asText())
+                }
+                if !reportUnreadListPart(Json { idPrefixes: prefixes }) {
+                    dRes = loadDomains(true)
+                    if !dRes.flag("ok") { return dRes }
+                    unreadList = dRes.rows("unread")
+                }
+            }
+            unreadSet := dict<bool>()
+            for u in unreadList { unreadSet.put(u.asText(), true) }
+            var out: Json[] = []
+            for entry in dRes.rows("all") {
+                dom := entry.get("domain")
+                if !unreadSet.has(dom.text("name")) {
+                    out.push(mapDomain(accountId, dom))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tSubdomain() {
+            subRes := loadSubdomains(accountId, false)
+            if !subRes.flag("ok") { return subRes }
+            if subRes.flag("retryWhole") {
+                return loadSubdomains(accountId, true)
+            }
+            return subRes
+        }
+        if typeId == tCluster() {
+            res := nfList(ctx, httpSvc, "/v1/cloud-providers/clusters", "clusters", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.rows("items") {
+                out.push(mapCluster(accountId, c))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, status: 0, error: "Northflank plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        res := readResources(typeId, accountId)
+        if !res.flag("ok") {
+            if res.num("status") == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        return res
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tProject() {
+            res := nfGet(projPath(ext, ""), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { id: ext }
+            return Json { ok: true, resource: mapProject(accountId, data) }
+        }
+        if typeId == tService() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            svcRes := nfGet(projPath(pid, "/services/" + pathEncode(id)), jsonValue(null), true)
+            if !svcRes.flag("ok") { return svcRes }
+            var svcData = svcRes.get("body").kind() == "object" && svcRes.get("body").get("data").kind() == "object" ?
+                svcRes.get("body").get("data") : Json { id }
+            portsRes := servicePorts(pid, id)
+            if portsRes.flag("ok") {
+                svcData = svcData.set("ports", portsRes.get("ports"))
+            }
+            return Json { ok: true, resource: mapService(accountId, pid, svcData) }
+        }
+        if typeId == tJob() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            res := nfGet(projPath(pid, "/jobs/" + pathEncode(id)), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { id }
+            return Json { ok: true, resource: mapJob(accountId, pid, data) }
+        }
+        if typeId == tAddon() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            res := nfGet(projPath(pid, "/addons/" + pathEncode(id)), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { id }
+            return Json { ok: true, resource: mapAddon(accountId, pid, data) }
+        }
+        if typeId == tSecretGroup() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            res := nfGet(projPath(pid, "/secrets/" + pathEncode(id)), Json { show: "this" }, true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { id }
+            return Json { ok: true, resource: mapSecretGroup(accountId, pid, data) }
+        }
+        if typeId == tVolume() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            res := nfGet(projPath(pid, "/volumes/" + pathEncode(id)), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { id }
+            return Json { ok: true, resource: mapVolume(accountId, pid, data) }
+        }
+        if typeId == tPipeline() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return sp }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            res := nfGet(projPath(pid, "/pipelines/" + pathEncode(id)), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            rawData := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json {}
+            data := (Json { id }).merge(rawData)
+            return Json { ok: true, resource: mapPipeline(accountId, pid, data) }
+        }
+        if typeId == tDomain() {
+            res := nfGet("/v1/domains/" + pathEncode(ext), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { name: ext }
+            return Json { ok: true, resource: mapDomain(accountId, data) }
+        }
+        if typeId == tSubdomain() {
+            ss := splitSubdomain(ext)
+            if !ss.flag("ok") { return ss }
+            dom := ss.text("domain")
+            sub := ss.text("sub")
+            res := nfGet("/v1/domains/" + pathEncode(dom) + "/subdomains/" + pathEncode(sub), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { name: sub }
+            return Json { ok: true, resource: mapSubdomain(accountId, dom, data) }
+        }
+        if typeId == tCluster() {
+            res := nfGet("/v1/cloud-providers/clusters/" + pathEncode(ext), jsonValue(null), true)
+            if !res.flag("ok") { return res }
+            data := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data") : Json { id: ext }
+            return Json { ok: true, resource: mapCluster(accountId, data) }
+        }
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json {
+            ok: false,
+            status: 404,
+            error: "Northflank plugin: resource " + typeId + "/" + ext + " not found"
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper builders for getCreateConfig
+    // -----------------------------------------------------------------------
+
+    projectField := (parentResourceId: string) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        pRes := loadProjects(false)
+        if !pRes.flag("ok") { return pRes }
+        var opts: Json[] = []
+        for p in pRes.rows("all") {
+            pid := p.text("id")
+            lbl := p.text("name") != "" ? p.text("name") : pid
+            dep := p.get("deployment")
+            cl := p.get("cluster")
+            desc := dep.kind() == "object" && dep.text("region") != "" ? dep.text("region") :
+                (cl.kind() == "object" ? cl.text("name") : "")
+            var opt = Json { id: pid, label: lbl }
+            if desc != "" { opt = opt.set("description", jsonValue(desc)) }
+            opts.push(opt)
+        }
+        return Json {
+            ok: true,
+            fields: [
+                Json {
+                    key: "projectId",
+                    label: "Project",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                }
+            ]
+        }
+    }
+
+    projectOf := (fields: Json, parentResourceId: string) => {
+        pid := fields.text("projectId") != "" ? fields.text("projectId") :
+            (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+        if pid == "" { return Json { ok: false, error: "Pick a project." } }
+        return Json { ok: true, projectId: pid }
+    }
+
+    planSelect := (defaultPlan: string) => {
+        optsRes := planOptions()
+        opts := optsRes.flag("ok") ? optsRes.rows("options") : []
+        if opts.length > 0 {
+            var hasDefault = false
+            for o in opts {
+                if o.text("id") == defaultPlan {
+                    hasDefault = true
+                    break
+                }
+            }
+            return Json {
+                key: "deploymentPlan",
+                label: "Compute plan",
+                kind: "select",
+                required: true,
+                options: opts,
+                defaultValue: hasDefault ? defaultPlan : opts[0].text("id")
+            }
+        }
+        return Json {
+            key: "deploymentPlan",
+            label: "Compute plan",
+            kind: "text",
+            required: true,
+            defaultValue: defaultPlan
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Client callbacks
+    // -----------------------------------------------------------------------
+
+    ciPreflightFn := (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := northflankCiPreflight(ctx, httpSvc, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    ciStartFn := (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := northflankCiStart(ctx, httpSvc, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    ciStatusFn := (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := northflankCiStatus(ctx, httpSvc, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    ciTeardownFn := (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := northflankCiTeardown(ctx, httpSvc, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    }
+
+    ciListTaggedFn := (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := northflankCiListTagged(ctx, httpSvc, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+        ext := externalIdOf(resourceId)
+
+        if typeId == tService() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            if outputKey == "internalHost" { return ClientReply.Ok(jsonValue(id)) }
+            if outputKey == "publicUrl" {
+                pRes := servicePorts(pid, id)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                pub := publicPorts(pRes.get("ports"))
+                if pub.length == 0 { return ClientReply.Err("This service has no public port.", 0) }
+                return ClientReply.Ok(jsonValue("https://" + pub[0].text("dns")))
+            }
+        }
+        if typeId == tAddon() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            addonRes := nfGet(projPath(pid, "/addons/" + pathEncode(id)), jsonValue(null), true)
+            if !addonRes.flag("ok") { return ClientReply.Err(addonRes.text("error"), addonRes.num("status")) }
+            credsRes := nfGet(projPath(pid, "/addons/" + pathEncode(id) + "/credentials"), jsonValue(null), true)
+            if !credsRes.flag("ok") { return ClientReply.Err(credsRes.text("error"), credsRes.num("status")) }
+
+            aData := addonRes.get("body").kind() == "object" ? addonRes.get("body").get("data") : Json {}
+            aSpec := aData.kind() == "object" ? aData.get("spec") : Json {}
+            aCfg := aSpec.kind() == "object" ? aSpec.get("config") : Json {}
+            aNet := aCfg.kind() == "object" ? aCfg.get("networking") : Json {}
+            external := aNet.kind() == "object" && aNet.flag("externalAccessEnabled")
+
+            cData := credsRes.get("body").kind() == "object" ? credsRes.get("body").get("data") : Json {}
+            conn := addonConnection(cData, external)
+            val := conn.text(outputKey)
+            if val != "" { return ClientReply.Ok(jsonValue(val)) }
+            if outputKey == "connectionString" {
+                return ClientReply.Err(external ?
+                    "Northflank returned no connection string for this addon." :
+                    "This addon is only reachable inside Northflank. Turn on TLS and public access (Edit) to connect from here.",
+                    0
+                )
+            }
+            return ClientReply.Ok(jsonValue(""))
+        }
+        return ClientReply.Err("Northflank plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        var outs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        rtId := resource.text("resourceTypeId")
+
+        if rtId == tAccount() {
+            nowMs := now()
+            nowIso := isoFromMillis(nowMs)
+            year := parseNumber(substring(nowIso, 0, 4))
+            month := parseNumber(substring(nowIso, 5, 7))
+            monthStart := floor(utcMillis(year, month, 1) / 1000)
+
+            invRes := nfGet("/v1/billing/invoices", Json { perPage: 12 }, true)
+            if invRes.flag("ok") {
+                invData := invRes.get("body").kind() == "object" ? invRes.get("body").get("data") : Json {}
+                if invData.kind() == "object" && invData.get("invoices").kind() == "array" {
+                    var invList: Json[] = []
+                    for i in invData.rows("invoices") {
+                        per := i.get("period")
+                        var row = Json {
+                            id: i.text("id"),
+                            status: i.text("status"),
+                            currency: i.text("currency")
+                        }
+                        if per.kind() == "object" && per.get("start").kind() == "number" {
+                            row = row.set("start", per.get("start"))
+                        }
+                        if per.kind() == "object" && per.get("end").kind() == "number" {
+                            row = row.set("end", per.get("end"))
+                        }
+                        if i.get("total").kind() == "number" {
+                            row = row.set("total", i.get("total"))
+                        }
+                        invList.push(row)
+                    }
+                    outs = putEnrich(outs, enrichInvoices(), jsonValue(invList))
+                }
+            }
+
+            useRes := nfGet("/v1/billing/usage", Json {
+                granularity: "total",
+                startTime: monthStart,
+                endTime: floor(nowMs / 1000),
+                removeLegacyFields: true
+            }, true)
+            if useRes.flag("ok") {
+                uData := useRes.get("body").kind() == "object" ? useRes.get("body").get("data") : Json {}
+                uRows := uData.kind() == "object" ? uData.rows("usage") : []
+                if uRows.length > 0 {
+                    u := uRows[0]
+                    var parts: Json[] = []
+                    for spec in [
+                        Json { label: "Workloads (PaaS)", key: "paas" },
+                        Json { label: "BYOC", key: "byoc" },
+                        Json { label: "Egress IPs", key: "egressIp" },
+                        Json { label: "Load balancers", key: "loadBalancer" }
+                    ] {
+                        sObj := u.get(spec.text("key"))
+                        pObj := sObj.kind() == "object" ? sObj.get("price") : Json {}
+                        if pObj.kind() == "object" && pObj.get("total").kind() == "number" && pObj.num("total") != 0 {
+                            parts.push(jsonValue([jsonValue(spec.text("label")), pObj.get("total")]))
+                        }
+                    }
+                    var uSummary = Json { currency: u.text("currency"), parts }
+                    if u.get("total").kind() == "number" {
+                        uSummary = uSummary.set("total", u.get("total"))
+                    }
+                    outs = putEnrich(outs, enrichUsage(), uSummary)
+                }
+            }
+        } else if rtId == tService() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            base := projPath(pid, "/services/" + pathEncode(id))
+            svcType := resource.get("fields").text("serviceType")
+
+            pOpts := planOptions()
+            if pOpts.flag("ok") { outs = putEnrich(outs, enrichPlans(), jsonValue(pOpts.rows("options"))) }
+
+            if svcType != "deployment" {
+                bRes := nfGet(base + "/build", Json { per_page: 10 }, true)
+                if bRes.flag("ok") {
+                    bData := bRes.get("body").kind() == "object" ? bRes.get("body").get("data") : Json {}
+                    if bData.kind() == "object" && bData.get("builds").kind() == "array" {
+                        var bRows: Json[] = []
+                        for b in bData.rows("builds") {
+                            sha := b.text("sha")
+                            bRows.push(Json {
+                                created: formatStampStr(b.text("createdAt")),
+                                status: b.text("status"),
+                                branch: b.text("branch"),
+                                sha: len(sha) > 8 ? substring(sha, 0, 8) : sha
+                            })
+                        }
+                        outs = putEnrich(outs, enrichBuilds(), jsonValue(bRows))
+                    }
+                }
+            }
+
+            if svcType != "build" {
+                dRes := nfGet(base + "/deployments", Json { per_page: 10 }, true)
+                if dRes.flag("ok") {
+                    dData := dRes.get("body").kind() == "object" ? dRes.get("body").get("data") : Json {}
+                    if dData.kind() == "object" && dData.get("deployments").kind() == "array" {
+                        var dRows: Json[] = []
+                        for d in dData.rows("deployments") {
+                            imgObj := d.get("image")
+                            var imgStr = ""
+                            if imgObj.kind() == "object" {
+                                if imgObj.text("imagePath") != "" {
+                                    imgStr = imgObj.text("imagePath")
+                                } else {
+                                    var iparts: string[] = []
+                                    if imgObj.text("image") != "" { iparts.push(imgObj.text("image")) }
+                                    if imgObj.text("tag") != "" { iparts.push(imgObj.text("tag")) }
+                                    imgStr = join(iparts, ":")
+                                }
+                            }
+                            cObj := d.get("commit")
+                            cSha := cObj.kind() == "object" ? cObj.text("sha") : ""
+                            dRows.push(Json {
+                                created: formatStampStr(d.text("createdAt")),
+                                active: d.flag("active") ? "Yes" : "No",
+                                image: imgStr,
+                                commit: len(cSha) > 8 ? substring(cSha, 0, 8) : cSha
+                            })
+                        }
+                        outs = putEnrich(outs, enrichDeployments(), jsonValue(dRows))
+                    }
+                }
+
+                eRes := nfGet(base + "/runtime-environment", Json { show: "this" }, true)
+                if eRes.flag("ok") {
+                    eData := eRes.get("body").kind() == "object" ? eRes.get("body").get("data") : Json {}
+                    if eData.kind() == "object" {
+                        reObj := eData.get("runtimeEnvironment")
+                        envKeys := reObj.kind() == "object" ? sorted(reObj.keys(), compareText) : []
+                        outs = putEnrich(outs, enrichEnvKeys(), jsonValue(envKeys))
+                    }
+                }
+
+                ptRes := servicePorts(pid, id)
+                if ptRes.flag("ok") {
+                    var pRows: Json[] = []
+                    for pt in ptRes.rows("ports") {
+                        var domNames: string[] = []
+                        for dm in pt.rows("domains") {
+                            if dm.text("name") != "" { domNames.push(dm.text("name")) }
+                        }
+                        var row = Json {
+                            name: pt.text("name"),
+                            protocol: pt.text("protocol"),
+                            public: pt.flag("public"),
+                            dns: pt.text("dns"),
+                            domains: join(domNames, ", ")
+                        }
+                        if pt.get("internalPort").kind() == "number" {
+                            row = row.set("internalPort", pt.get("internalPort"))
+                        }
+                        pRows.push(row)
+                    }
+                    outs = putEnrich(outs, enrichPorts(), jsonValue(pRows))
+                }
+            }
+        } else if rtId == tJob() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            base := projPath(pid, "/jobs/" + pathEncode(id))
+
+            pOpts := planOptions()
+            if pOpts.flag("ok") { outs = putEnrich(outs, enrichPlans(), jsonValue(pOpts.rows("options"))) }
+
+            rRes := nfGet(base + "/runs", Json { per_page: 10 }, true)
+            if rRes.flag("ok") {
+                rData := rRes.get("body").kind() == "object" ? rRes.get("body").get("data") : Json {}
+                if rData.kind() == "object" && rData.get("runs").kind() == "array" {
+                    var rRows: Json[] = []
+                    for r in rData.rows("runs") {
+                        rRows.push(Json {
+                            name: r.text("runName") != "" ? r.text("runName") : r.text("id"),
+                            status: r.text("status"),
+                            started: formatStampStr(r.text("startedAt")),
+                            concluded: formatStampStr(r.text("concludedAt"))
+                        })
+                    }
+                    outs = putEnrich(outs, enrichRuns(), jsonValue(rRows))
+                }
+            }
+
+            eRes := nfGet(base + "/runtime-environment", Json { show: "this" }, true)
+            if eRes.flag("ok") {
+                eData := eRes.get("body").kind() == "object" ? eRes.get("body").get("data") : Json {}
+                if eData.kind() == "object" {
+                    reObj := eData.get("runtimeEnvironment")
+                    envKeys := reObj.kind() == "object" ? sorted(reObj.keys(), compareText) : []
+                    outs = putEnrich(outs, enrichEnvKeys(), jsonValue(envKeys))
+                }
+            }
+        } else if rtId == tAddon() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            base := projPath(pid, "/addons/" + pathEncode(id))
+
+            pOpts := planOptions()
+            if pOpts.flag("ok") { outs = putEnrich(outs, enrichPlans(), jsonValue(pOpts.rows("options"))) }
+
+            bRes := nfGet(base + "/backups", Json { per_page: 10 }, true)
+            if bRes.flag("ok") {
+                bData := bRes.get("body").kind() == "object" ? bRes.get("body").get("data") : Json {}
+                if bData.kind() == "object" && bData.get("backups").kind() == "array" {
+                    var bRows: Json[] = []
+                    for b in bData.rows("backups") {
+                        cfg := b.get("config")
+                        src := cfg.kind() == "object" ? cfg.get("source") : Json {}
+                        rawSize := cfg.kind() == "object" ? cfg.text("size") : ""
+                        sizeNum := rawSize != "" ? parseNumber(rawSize) : 0
+                        sizeStr := rawSize != "" && finite(sizeNum) ? ("" + round(sizeNum / 1048576) + " MB") : ""
+                        bRows.push(Json {
+                            name: b.text("name") != "" ? b.text("name") : b.text("id"),
+                            "type": src.kind() == "object" ? src.text("type") : "",
+                            status: b.text("status"),
+                            created: formatStampStr(b.text("createdAt")),
+                            size: sizeStr
+                        })
+                    }
+                    outs = putEnrich(outs, enrichBackups(), jsonValue(bRows))
+                }
+            }
+
+            vRes := nfGet(base + "/version", jsonValue(null), true)
+            if vRes.flag("ok") {
+                vData := vRes.get("body").kind() == "object" ? vRes.get("body").get("data") : Json {}
+                if vData.kind() == "object" && vData.get("upgradeTo").kind() == "array" {
+                    outs = putEnrich(outs, enrichUpgrades(), vData.get("upgradeTo"))
+                }
+            }
+        } else if rtId == tVolume() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+
+            svcsRes := loadServices()
+            if svcsRes.flag("ok") {
+                var svcOpts: Json[] = []
+                for s in svcsRes.rows("rows") {
+                    item := s.get("item")
+                    if s.text("projectId") == pid && item.text("serviceType") != "build" {
+                        sid := item.text("id")
+                        svcOpts.push(Json { id: sid, label: item.text("name") != "" ? item.text("name") : sid })
+                    }
+                }
+                outs = putEnrich(outs, enrichServices(), jsonValue(svcOpts))
+            }
+
+            bRes := nfGet(projPath(pid, "/volumes/" + pathEncode(id) + "/backups"), jsonValue(null), true)
+            if bRes.flag("ok") {
+                bData := bRes.get("body").kind() == "object" ? bRes.get("body").get("data") : jsonValue(null)
+                var list: Json[] = []
+                var hasList = false
+                if bData.kind() == "array" {
+                    list = bData.list()
+                    hasList = true
+                } else if bData.kind() == "object" && bData.get("backups").kind() == "array" {
+                    list = bData.rows("backups")
+                    hasList = true
+                }
+                if hasList {
+                    var bRows: Json[] = []
+                    for b in list {
+                        bRows.push(Json {
+                            name: b.text("name") != "" ? b.text("name") : b.text("id"),
+                            status: b.text("status"),
+                            created: formatStampStr(b.text("createdAt"))
+                        })
+                    }
+                    outs = putEnrich(outs, enrichBackups(), jsonValue(bRows))
+                }
+            }
+        } else if rtId == tPipeline() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+
+            pRes := nfGet(projPath(pid, "/pipelines/" + pathEncode(id)), jsonValue(null), true)
+            pData := pRes.flag("ok") && pRes.get("body").kind() == "object" ? pRes.get("body").get("data") : Json {}
+            objs := pData.kind() == "object" ? pData.rows("nfObjects") : []
+            var objRows: Json[] = []
+            var stages: string[] = []
+            for o in objs {
+                st := o.text("stage")
+                objRows.push(Json { stage: st, "type": o.text("type"), id: o.text("id") })
+                if st != "" && !includes(stages, st) { stages.push(st) }
+            }
+            outs = putEnrich(outs, enrichPipelineObjects(), jsonValue(objRows))
+
+            var allRuns: Json[] = []
+            for stage in stages {
+                rRes := nfGet(
+                    projPath(pid, "/pipelines/" + pathEncode(id) + "/release-flows/" + pathEncode(stage) + "/runs"),
+                    Json { per_page: 5 },
+                    true
+                )
+                if !rRes.flag("ok") { continue }
+                rData := rRes.get("body").kind() == "object" ? rRes.get("body").get("data") : Json {}
+                for x in rData.rows("runs") {
+                    allRuns.push(Json {
+                        stage,
+                        name: x.text("name") != "" ? x.text("name") : x.text("id"),
+                        status: x.text("status"),
+                        created: formatStampStr(x.text("createdAt")),
+                        at: x.text("createdAt")
+                    })
+                }
+            }
+            sortedRuns := sorted(allRuns, (a: Json, b: Json) => compareText(b.text("at"), a.text("at")))
+            var topRuns: Json[] = []
+            var ri = 0
+            for ri < sortedRuns.length && ri < 15 {
+                r := sortedRuns[ri]
+                topRuns.push(Json {
+                    stage: r.text("stage"),
+                    name: r.text("name"),
+                    status: r.text("status"),
+                    created: r.text("created")
+                })
+                ri = ri + 1
+            }
+            outs = putEnrich(outs, enrichReleaseRuns(), jsonValue(topRuns))
+        } else if rtId == tSubdomain() {
+            svcsRes := loadServices()
+            var targets: Json[] = []
+            if svcsRes.flag("ok") {
+                var checked = 0
+                for s in svcsRes.rows("rows") {
+                    if checked >= 30 { break }
+                    item := s.get("item")
+                    if item.text("serviceType") == "build" { continue }
+                    checked = checked + 1
+                    spid := s.text("projectId")
+                    sid := item.text("id")
+                    sname := item.text("name") != "" ? item.text("name") : sid
+                    ptRes := servicePorts(spid, sid)
+                    if !ptRes.flag("ok") { continue }
+                    for port in ptRes.rows("ports") {
+                        if !port.flag("public") || !testPattern("HTTP", "i", port.text("protocol")) {
+                            continue
+                        }
+                        pname := port.text("name")
+                        pnum := port.get("internalPort").present() ? port.get("internalPort").asText() : ""
+                        targets.push(Json {
+                            id: spid + "/" + sid + "/" + pname,
+                            label: sname + " : " + pname + " (" + pnum + ")",
+                            description: spid
+                        })
+                    }
+                }
+            }
+            outs = putEnrich(outs, enrichPortTargets(), jsonValue(targets))
+        } else if rtId == tCluster() {
+            cRes := nfGet("/v1/cloud-providers/clusters/" + pathEncode(ext), jsonValue(null), true)
+            if cRes.flag("ok") {
+                cData := cRes.get("body").kind() == "object" ? cRes.get("body").get("data") : Json {}
+                if cData.kind() == "object" && cData.get("nodePools").kind() == "array" {
+                    var pRows: Json[] = []
+                    for pool in cData.rows("nodePools") {
+                        auto := pool.get("autoscaling")
+                        autoStr := auto.kind() == "object" && auto.flag("enabled") ?
+                            ((auto.get("min").present() ? auto.get("min").asText() : "?") + " to " + (auto.get("max").present() ? auto.get("max").asText() : "?")) :
+                            "Off"
+                        pRows.push(Json {
+                            id: pool.text("id"),
+                            nodeType: pool.text("nodeType"),
+                            nodes: pool.get("nodeCount").present() ? pool.get("nodeCount").asText() : "",
+                            autoscaling: autoStr
+                        })
+                    }
+                    outs = putEnrich(outs, enrichPools(), jsonValue(pRows))
+                }
+            }
+
+            nRes := nfList(ctx, httpSvc, "/v1/cloud-providers/clusters/" + pathEncode(ext) + "/nodes", "nodes", Json {
+                query: Json { status: "RUNNING" },
+                maxPages: 3,
+                partial: true
+            })
+            if nRes.flag("ok") {
+                var nRows: Json[] = []
+                for n in nRes.rows("items") {
+                    nid := n.text("nodeId") != "" ? n.text("nodeId") : n.text("nodeName")
+                    nname := n.text("nodeName") != "" ? n.text("nodeName") : n.text("nodeId")
+                    nRows.push(Json {
+                        id: nid,
+                        name: nname,
+                        pool: n.text("nodePool"),
+                        status: n.text("status"),
+                        zone: n.text("zone"),
+                        "type": n.text("instanceType")
+                    })
+                }
+                outs = putEnrich(outs, enrichNodes(), jsonValue(nRows))
+            }
+        }
+
+        return ClientReply.Ok(resource.set("resolvedOutputs", outs))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderNorthflankDetail(resource)
+        wrapped := withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), metricsWindowMs())
+        return ClientReply.Ok(wrapped)
+    }
+
+    renderSidebarItemFn := (resource: Json) => renderNorthflankSidebar(resource)
+
+    // -----------------------------------------------------------------------
+    // Create config & createResource
+    // -----------------------------------------------------------------------
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+
+        if typeId == tProject() {
+            regRes := nfGet("/v1/regions", jsonValue(null), false)
+            regions := regRes.flag("ok") && regRes.get("body").kind() == "object" && regRes.get("body").get("data").kind() == "object" ?
+                regRes.get("body").get("data").rows("regions") : []
+            clRes := nfList(ctx, httpSvc, "/v1/cloud-providers/clusters", "clusters", Json { maxPages: 10, partial: true })
+            clusters := clRes.flag("ok") ? clRes.rows("items") : []
+
+            var placementOpts: Json[] = [Json { id: "region", label: "Northflank's cloud" }]
+            if clusters.length > 0 {
+                placementOpts.push(Json { id: "cluster", label: "My BYOC cluster" })
+            }
+            var regionOpts: Json[] = []
+            for r in regions {
+                rid := r.text("id")
+                regionOpts.push(Json {
+                    id: rid,
+                    label: r.text("name") != "" ? r.text("name") : rid,
+                    description: r.text("regionName")
+                })
+            }
+            var clusterOpts: Json[] = []
+            for c in clusters {
+                cid := c.text("id")
+                var cDescParts: string[] = []
+                if c.text("provider") != "" { cDescParts.push(c.text("provider")) }
+                if c.text("region") != "" { cDescParts.push(c.text("region")) }
+                clusterOpts.push(Json {
+                    id: cid,
+                    label: c.text("name") != "" ? c.text("name") : cid,
+                    description: join(cDescParts, " · ")
+                })
+            }
+            defaultReg := regions.length > 0 && regions[0].text("id") != "" ? regions[0].text("id") : "europe-west"
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "my-project" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "placement",
+                        label: "Deploy to",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "region",
+                        options: placementOpts
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "select",
+                        required: false,
+                        options: regionOpts,
+                        defaultValue: defaultReg,
+                        showWhen: Json { fieldKey: "placement", fieldValue: "region" }
+                    },
+                    Json {
+                        key: "clusterId",
+                        label: "Cluster",
+                        kind: "select",
+                        required: false,
+                        options: clusterOpts,
+                        showWhen: Json { fieldKey: "placement", fieldValue: "cluster" }
+                    },
+                    Json { key: "color", label: "Colour", kind: "text", required: false, placeholder: "#EF233C" }
+                ]
+            })
+        }
+
+        if typeId == tService() {
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            plan := planSelect("nf-compute-20")
+            reposRes := nfList(ctx, httpSvc, "/v1/integrations/vcs/repos", "repos", Json { maxPages: 5, partial: true })
+            repos := reposRes.flag("ok") ? reposRes.rows("items") : []
+
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "api" })
+            fields.push(Json {
+                key: "kind",
+                label: "Source",
+                kind: "select",
+                required: true,
+                defaultValue: "deployment",
+                options: [
+                    Json { id: "deployment", label: "Container image", description: "Deploy an image from a registry" },
+                    Json { id: "combined", label: "Git repository", description: "Build with a Dockerfile and deploy" }
+                ]
+            })
+            fields.push(Json {
+                key: "imagePath",
+                label: "Image",
+                kind: "text",
+                required: false,
+                placeholder: "nginx:1.27 or ghcr.io/org/app:tag",
+                showWhen: Json { fieldKey: "kind", fieldValue: "deployment" }
+            })
+            if repos.length > 0 {
+                var repoOpts: Json[] = []
+                for r in repos {
+                    vcs := r.text("vcsService") != "" ? r.text("vcsService") : "github"
+                    repoOpts.push(Json {
+                        id: vcs + "|" + r.text("url") + "|" + r.text("accountLogin"),
+                        label: r.text("full_name") != "" ? r.text("full_name") : r.text("url"),
+                        description: r.text("vcsService")
+                    })
+                }
+                fields.push(Json {
+                    key: "repo",
+                    label: "Repository",
+                    kind: "select",
+                    required: false,
+                    options: repoOpts,
+                    showWhen: Json { fieldKey: "kind", fieldValue: "combined" }
+                })
+            } else {
+                fields.push(Json {
+                    key: "repo",
+                    label: "Repository URL",
+                    kind: "text",
+                    required: false,
+                    placeholder: "https://github.com/org/repo",
+                    description: "Link a Git account in Northflank to pick repositories here.",
+                    showWhen: Json { fieldKey: "kind", fieldValue: "combined" }
+                })
+            }
+            fields.push(Json {
+                key: "branch",
+                label: "Branch",
+                kind: "text",
+                required: false,
+                defaultValue: "main",
+                showWhen: Json { fieldKey: "kind", fieldValue: "combined" }
+            })
+            fields.push(Json {
+                key: "dockerfile",
+                label: "Dockerfile path",
+                kind: "text",
+                required: false,
+                defaultValue: "/Dockerfile",
+                showWhen: Json { fieldKey: "kind", fieldValue: "combined" }
+            })
+            fields.push(plan)
+            fields.push(Json { key: "instances", label: "Instances", kind: "number", required: false, defaultValue: "1", minValue: 0 })
+            fields.push(Json {
+                key: "port",
+                label: "HTTP port (optional)",
+                kind: "number",
+                required: false,
+                placeholder: "8080",
+                description: "The port the container listens on. Leave empty for a worker with no port."
+            })
+            fields.push(Json {
+                key: "public",
+                label: "Expose publicly",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Public HTTPS address" },
+                    Json { id: "false", label: "Private to the project" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tJob() {
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            plan := planSelect("nf-compute-20")
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "nightly-report" })
+            fields.push(Json {
+                key: "jobType",
+                label: "Trigger",
+                kind: "select",
+                required: true,
+                defaultValue: "cron",
+                options: [
+                    Json { id: "cron", label: "On a schedule (cron)" },
+                    Json { id: "manual", label: "Manually" }
+                ]
+            })
+            fields.push(Json {
+                key: "schedule",
+                label: "Schedule",
+                kind: "text",
+                required: false,
+                defaultValue: "0 3 * * *",
+                description: "Cron expression in UTC.",
+                showWhen: Json { fieldKey: "jobType", fieldValue: "cron" }
+            })
+            fields.push(Json {
+                key: "concurrencyPolicy",
+                label: "If the last run is still going",
+                kind: "select",
+                required: false,
+                defaultValue: "forbid",
+                options: [
+                    Json { id: "forbid", label: "Skip the new run" },
+                    Json { id: "replace", label: "Replace the running one" },
+                    Json { id: "allow", label: "Run both" }
+                ],
+                showWhen: Json { fieldKey: "jobType", fieldValue: "cron" }
+            })
+            fields.push(Json { key: "imagePath", label: "Image", kind: "text", required: true, placeholder: "alpine:3.20" })
+            fields.push(Json { key: "command", label: "Command (optional)", kind: "text", required: false, placeholder: "sh -c 'echo hello'" })
+            fields.push(plan)
+            fields.push(Json { key: "backoffLimit", label: "Retries", kind: "number", required: false, defaultValue: "0", minValue: 0 })
+            fields.push(Json { key: "activeDeadlineSeconds", label: "Timeout (s)", kind: "number", required: false, defaultValue: "600", minValue: 1 })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tAddon() {
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            plan := planSelect("nf-compute-20")
+            atRes := loadAddonTypes()
+            typesList := atRes.flag("ok") ? atRes.rows("items") : []
+
+            var perType: Json[] = []
+            var typeOpts: Json[] = []
+            var hasPg = false
+            for t in typesList {
+                tKey := t.text("type")
+                if tKey == "postgresql" { hasPg = true }
+                typeOpts.push(Json {
+                    id: tKey,
+                    label: t.text("name") != "" ? t.text("name") : tKey,
+                    description: t.text("description")
+                })
+                if tKey == "" { continue }
+                whenCond := Json { fieldKey: "addonType", fieldValue: tKey }
+                var verOpts: Json[] = [Json { id: "latest", label: "Latest" }]
+                for v in reversed(t.rows("versions")) {
+                    vs := v.asText()
+                    verOpts.push(Json { id: vs, label: vs })
+                }
+                perType.push(Json {
+                    key: "version__" + tKey,
+                    label: "Version",
+                    kind: "select",
+                    required: false,
+                    options: verOpts,
+                    defaultValue: "latest",
+                    showWhen: whenCond
+                })
+
+                resObj := t.get("resources")
+                stObj := resObj.kind() == "object" ? resObj.get("storage") : Json {}
+                stOptsRaw := stObj.kind() == "object" ? stObj.rows("options") : []
+                if stOptsRaw.length > 0 {
+                    var stOpts: Json[] = []
+                    for m in stOptsRaw {
+                        mbv := m.asNum()
+                        lbl := mbv >= 1024 ? ("" + (round((mbv / 1024) * 10) / 10) + " GB") : ("" + mbv + " MB")
+                        stOpts.push(Json { id: "" + mbv, label: lbl })
+                    }
+                    defSt := stObj.get("default").present() ? stObj.get("default").asText() : stOptsRaw[0].asText()
+                    perType.push(Json {
+                        key: "storage__" + tKey,
+                        label: "Storage",
+                        kind: "select",
+                        required: false,
+                        options: stOpts,
+                        defaultValue: defSt,
+                        showWhen: whenCond
+                    })
+                }
+
+                repObj := resObj.kind() == "object" ? resObj.get("replicas") : Json {}
+                repOptsRaw := repObj.kind() == "object" ? repObj.rows("options") : []
+                feats := t.get("features")
+                if repOptsRaw.length > 0 && feats.kind() == "object" && feats.flag("scaleReplicas") {
+                    var repOpts: Json[] = []
+                    for r in repOptsRaw {
+                        rs := r.asText()
+                        repOpts.push(Json { id: rs, label: rs })
+                    }
+                    defRep := repObj.get("default").present() ? repObj.get("default").asText() : "1"
+                    perType.push(Json {
+                        key: "replicas__" + tKey,
+                        label: "Replicas",
+                        kind: "select",
+                        required: false,
+                        options: repOpts,
+                        defaultValue: defRep,
+                        showWhen: whenCond
+                    })
+                }
+            }
+
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "database" })
+            fields.push(Json {
+                key: "addonType",
+                label: "Type",
+                kind: "select",
+                required: true,
+                options: typeOpts,
+                defaultValue: hasPg ? "postgresql" : (typesList.length > 0 ? typesList[0].text("type") : "")
+            })
+            for f in perType { fields.push(f) }
+            fields.push(plan)
+            fields.push(Json {
+                key: "tlsEnabled",
+                label: "TLS",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Enabled" },
+                    Json { id: "false", label: "Disabled" }
+                ]
+            })
+            fields.push(Json {
+                key: "externalAccessEnabled",
+                label: "Public access",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                description: "Needed to open the addon's database console from Infrawrench. Requires TLS.",
+                options: [
+                    Json { id: "false", label: "Private to the project" },
+                    Json { id: "true", label: "Reachable from the internet" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tSecretGroup() {
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "app-secrets" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "secretType",
+                label: "Inject into",
+                kind: "select",
+                required: true,
+                defaultValue: "environment-arguments",
+                options: [
+                    Json { id: "environment-arguments", label: "Runtime variables and build arguments" },
+                    Json { id: "environment", label: "Runtime variables only" },
+                    Json { id: "arguments", label: "Build arguments only" }
+                ]
+            })
+            fields.push(Json { key: "priority", label: "Priority", kind: "number", required: false, defaultValue: "10" })
+            fields.push(Json {
+                key: "variables",
+                label: "Variables",
+                kind: "text",
+                multiline: true,
+                required: false,
+                placeholder: "DATABASE_URL=postgres://…\nAPI_KEY=…",
+                description: "One KEY=value per line."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tVolume() {
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            svcsRes := loadServices()
+            if !svcsRes.flag("ok") { return ClientReply.Err(svcsRes.text("error"), svcsRes.num("status")) }
+            parentPid := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            var attachOpts: Json[] = []
+            for s in svcsRes.rows("rows") {
+                spid := s.text("projectId")
+                if parentPid != "" && spid != parentPid { continue }
+                item := s.get("item")
+                if item.text("serviceType") == "build" { continue }
+                sid := item.text("id")
+                attachOpts.push(Json {
+                    id: spid + "/" + sid,
+                    label: item.text("name") != "" ? item.text("name") : sid,
+                    description: spid
+                })
+            }
+            var sizeOpts: Json[] = []
+            for m in [1024, 5120, 10240, 20480, 51200, 102400, 204800, 512000] {
+                sizeOpts.push(Json { id: "" + m, label: "" + (m / 1024) + " GB" })
+            }
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "data" })
+            fields.push(Json {
+                key: "storageSizeMb",
+                label: "Size",
+                kind: "select",
+                required: true,
+                defaultValue: "5120",
+                options: sizeOpts
+            })
+            fields.push(Json { key: "containerMountPath", label: "Mount path", kind: "text", required: true, defaultValue: "/data" })
+            fields.push(Json {
+                key: "attachTo",
+                label: "Attach to service (optional)",
+                kind: "select",
+                required: false,
+                options: attachOpts
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tDomain() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "domain", label: "Domain", kind: "text", required: true, placeholder: "example.com" }
+                ]
+            })
+        }
+
+        if typeId == tSubdomain() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                domRes := loadDomains(false)
+                if !domRes.flag("ok") { return ClientReply.Err(domRes.text("error"), domRes.num("status")) }
+                var domOpts: Json[] = []
+                for entry in domRes.rows("all") {
+                    d := entry.get("domain")
+                    dname := d.text("name")
+                    domOpts.push(Json { id: dname, label: dname, description: d.text("status") })
+                }
+                fields.push(Json {
+                    key: "domain",
+                    label: "Domain",
+                    kind: "select",
+                    required: true,
+                    options: domOpts
+                })
+            }
+            fields.push(Json {
+                key: "subdomain",
+                label: "Subdomain",
+                kind: "text",
+                required: true,
+                placeholder: "app",
+                description: "Use -default for the bare domain."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Northflank plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+        invalidate()
+
+        if typeId == tProject() {
+            var body = Json { name: fields.text("name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.text("color") != "" { body = body.set("color", jsonValue(fields.text("color"))) }
+            if fields.text("placement") == "cluster" {
+                if fields.text("clusterId") == "" { return ClientReply.Err("Pick a cluster.", 0) }
+                body = body.set("clusterId", jsonValue(fields.text("clusterId")))
+            } else {
+                reg := fields.text("region") != "" ? fields.text("region") : "europe-west"
+                body = body.set("region", jsonValue(reg))
+            }
+            res := nfPost("/v1/projects", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            id := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data").text("id") : ""
+            if id == "" { return ClientReply.Err("Northflank did not return the new project's id.", 0) }
+            got := getResourceInternal(tProject(), accountId + ":" + tProject() + ":" + id, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tService() {
+            pRes := projectOf(fields, parentResourceId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            projectId := pRes.text("projectId")
+            kind := fields.text("kind") == "combined" ? "combined" : "deployment"
+            planId := fields.text("deploymentPlan") != "" ? fields.text("deploymentPlan") : "nf-compute-20"
+            var body = Json {
+                name: fields.text("name"),
+                billing: Json { deploymentPlan: planId }
+            }
+            portVal := parseOptionalNum(fields.get("port"))
+            if portVal.kind() == "number" && portVal.asNum() != 0 {
+                body = body.set("ports", jsonValue([
+                    Json {
+                        name: "p01",
+                        internalPort: portVal.asNum(),
+                        public: fields.text("public") != "false",
+                        protocol: "HTTP"
+                    }
+                ]))
+            }
+            instVal := parseOptionalNum(fields.get("instances"))
+            instances := instVal.kind() == "number" ? instVal.asNum() : 1
+            if kind == "deployment" {
+                img := fields.text("imagePath")
+                if img == "" { return ClientReply.Err("Give an image to deploy.", 0) }
+                body = body.set("deployment", Json { instances, external: Json { imagePath: img } })
+            } else {
+                repoRaw := fields.text("repo")
+                var vcs = ""
+                var url = ""
+                var login = ""
+                if contains(repoRaw, "|") {
+                    parts := split(repoRaw, "|")
+                    vcs = parts.length > 0 ? parts[0] : ""
+                    url = parts.length > 1 ? parts[1] : ""
+                    login = parts.length > 2 ? parts[2] : ""
+                } else {
+                    vcs = guessVcs(repoRaw)
+                    url = repoRaw
+                }
+                if url == "" { return ClientReply.Err("Pick a repository.", 0) }
+                body = body.set("deployment", Json { instances })
+                var vcsData = Json {
+                    projectUrl: url,
+                    projectType: vcs != "" ? vcs : "github",
+                    projectBranch: fields.text("branch") != "" ? fields.text("branch") : "main"
+                }
+                if login != "" { vcsData = vcsData.set("accountLogin", jsonValue(login)) }
+                body = body.set("vcsData", vcsData)
+                body = body.set("buildSettings", Json {
+                    dockerfile: Json {
+                        buildEngine: "buildkit",
+                        dockerFilePath: fields.text("dockerfile") != "" ? fields.text("dockerfile") : "/Dockerfile",
+                        dockerWorkDir: "/"
+                    }
+                })
+            }
+            res := nfPost(projPath(projectId, "/services/" + kind), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            id := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data").text("id") : ""
+            if id == "" { return ClientReply.Err("Northflank did not return the new service's id.", 0) }
+            got := getResourceInternal(tService(), accountId + ":" + tService() + ":" + projectChildId(projectId, id), accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tJob() {
+            pRes := projectOf(fields, parentResourceId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            projectId := pRes.text("projectId")
+            isCron := fields.text("jobType") != "manual"
+            if fields.text("imagePath") == "" { return ClientReply.Err("Give an image to run.", 0) }
+            planId := fields.text("deploymentPlan") != "" ? fields.text("deploymentPlan") : "nf-compute-20"
+            var dep = Json { external: Json { imagePath: fields.text("imagePath") } }
+            if fields.text("command") != "" {
+                dep = dep.set("docker", Json { configType: "customCommand", customCommand: fields.text("command") })
+            }
+            boVal := parseOptionalNum(fields.get("backoffLimit"))
+            dlVal := parseOptionalNum(fields.get("activeDeadlineSeconds"))
+            var body = Json {
+                name: fields.text("name"),
+                billing: Json { deploymentPlan: planId },
+                deployment: dep,
+                backoffLimit: boVal.kind() == "number" ? boVal.asNum() : 0,
+                activeDeadlineSeconds: dlVal.kind() == "number" ? dlVal.asNum() : 600
+            }
+            if isCron {
+                if fields.text("schedule") == "" { return ClientReply.Err("Give a cron schedule.", 0) }
+                body = body.set("schedule", jsonValue(fields.text("schedule")))
+                cp := fields.text("concurrencyPolicy") != "" ? fields.text("concurrencyPolicy") : "forbid"
+                body = body.set("concurrencyPolicy", jsonValue(cp))
+            }
+            res := nfPost(projPath(projectId, isCron ? "/jobs/cron" : "/jobs/manual"), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            id := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data").text("id") : ""
+            if id == "" { return ClientReply.Err("Northflank did not return the new job's id.", 0) }
+            got := getResourceInternal(tJob(), accountId + ":" + tJob() + ":" + projectChildId(projectId, id), accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tAddon() {
+            pRes := projectOf(fields, parentResourceId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            projectId := pRes.text("projectId")
+            aType := fields.text("addonType")
+            if aType == "" { return ClientReply.Err("Pick an addon type.", 0) }
+            atRes := loadAddonTypes()
+            typesList := atRes.flag("ok") ? atRes.rows("items") : []
+            var defObj = Json {}
+            for t in typesList {
+                if t.text("type") == aType {
+                    defObj = t
+                    break
+                }
+            }
+            resObj := defObj.get("resources")
+            defStorage := resObj.kind() == "object" && resObj.get("storage").kind() == "object" && resObj.get("storage").get("default").kind() == "number" ?
+                resObj.get("storage").num("default") : 4096
+            defReplicas := resObj.kind() == "object" && resObj.get("replicas").kind() == "object" && resObj.get("replicas").get("default").kind() == "number" ?
+                resObj.get("replicas").num("default") : 1
+            stVal := parseOptionalNum(fields.get("storage__" + aType))
+            repVal := parseOptionalNum(fields.get("replicas__" + aType))
+            storage := stVal.kind() == "number" ? stVal.asNum() : defStorage
+            replicas := repVal.kind() == "number" ? repVal.asNum() : defReplicas
+            tls := fields.text("tlsEnabled") != "false"
+            external := fields.text("externalAccessEnabled") == "true"
+            if external && !tls { return ClientReply.Err("Public access needs TLS.", 0) }
+            ver := fields.text("version__" + aType) != "" ? fields.text("version__" + aType) : "latest"
+            planId := fields.text("deploymentPlan") != "" ? fields.text("deploymentPlan") : "nf-compute-20"
+            res := nfPost(projPath(projectId, "/addons"), Json {
+                name: fields.text("name"),
+                "type": aType,
+                version: ver,
+                billing: Json {
+                    deploymentPlan: planId,
+                    storage,
+                    replicas
+                },
+                tlsEnabled: tls,
+                externalAccessEnabled: external
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            id := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data").text("id") : ""
+            if id == "" { return ClientReply.Err("Northflank did not return the new addon's id.", 0) }
+            got := getResourceInternal(tAddon(), accountId + ":" + tAddon() + ":" + projectChildId(projectId, id), accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tSecretGroup() {
+            pRes := projectOf(fields, parentResourceId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            projectId := pRes.text("projectId")
+            envParsed := parseEnvLinesResult(fields.text("variables"))
+            if !envParsed.flag("ok") { return ClientReply.Err(envParsed.text("error"), 0) }
+            prioVal := parseOptionalNum(fields.get("priority"))
+            var body = Json {
+                name: fields.text("name"),
+                secretType: fields.text("secretType") != "" ? fields.text("secretType") : "environment-arguments",
+                priority: prioVal.kind() == "number" ? prioVal.asNum() : 10,
+                "type": "secret",
+                secrets: Json { variables: envParsed.get("vars") }
+            }
+            if fields.text("description") != "" {
+                body = body.set("description", jsonValue(fields.text("description")))
+            }
+            res := nfPost(projPath(projectId, "/secrets"), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            id := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data").text("id") : ""
+            if id == "" { return ClientReply.Err("Northflank did not return the new secret group's id.", 0) }
+            got := getResourceInternal(tSecretGroup(), accountId + ":" + tSecretGroup() + ":" + projectChildId(projectId, id), accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tVolume() {
+            attachRaw := fields.text("attachTo")
+            var hasAttach = false
+            var attachPid = ""
+            var attachSvcId = ""
+            if attachRaw != "" {
+                sp := splitProjectChild(attachRaw)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                hasAttach = true
+                attachPid = sp.text("projectId")
+                attachSvcId = sp.text("id")
+            }
+            var projectId = ""
+            if hasAttach {
+                projectId = attachPid
+            } else {
+                pRes := projectOf(fields, parentResourceId)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                projectId = pRes.text("projectId")
+            }
+            if fields.text("projectId") != "" && hasAttach && attachPid != fields.text("projectId") {
+                return ClientReply.Err("The service must be in the same project as the volume.", 0)
+            }
+            szVal := parseOptionalNum(fields.get("storageSizeMb"))
+            mountPath := fields.text("containerMountPath") != "" ? fields.text("containerMountPath") : "/data"
+            var body = Json {
+                name: fields.text("name"),
+                mounts: [Json { containerMountPath: mountPath }],
+                spec: Json {
+                    accessMode: "ReadWriteOnce",
+                    storageSize: szVal.kind() == "number" ? szVal.asNum() : 5120
+                }
+            }
+            if hasAttach {
+                body = body.set("attachedObjects", jsonValue([Json { id: attachSvcId, "type": "service" }]))
+            }
+            res := nfPost(projPath(projectId, "/volumes"), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            id := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                res.get("body").get("data").text("id") : ""
+            if id == "" { return ClientReply.Err("Northflank did not return the new volume's id.", 0) }
+            got := getResourceInternal(tVolume(), accountId + ":" + tVolume() + ":" + projectChildId(projectId, id), accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tDomain() {
+            dom := toLower(trim(fields.text("domain")))
+            if dom == "" { return ClientReply.Err("Give a domain.", 0) }
+            res := nfPost("/v1/domains", Json { domain: dom })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(tDomain(), accountId + ":" + tDomain() + ":" + dom, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        if typeId == tSubdomain() {
+            dom := fields.text("domain") != "" ? fields.text("domain") :
+                (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            if dom == "" { return ClientReply.Err("Pick a domain.", 0) }
+            sub := toLower(trim(fields.text("subdomain")))
+            if sub == "" { return ClientReply.Err("Give a subdomain.", 0) }
+            res := nfPost("/v1/domains/" + pathEncode(dom) + "/subdomains", Json { subdomain: sub })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(tSubdomain(), accountId + ":" + tSubdomain() + ":" + dom + "/" + sub, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        }
+
+        return ClientReply.Err("Northflank plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Update / delete
+    // -----------------------------------------------------------------------
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == tProject() {
+            var body = Json {}
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.get("color").exists() { body = body.set("color", jsonValue(fields.text("color"))) }
+            if body.keys().length > 0 {
+                res := nfFetch(ctx, httpSvc, "PATCH", projPath(ext, ""), Json { body })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == tService() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            curRes := getResourceInternal(tService(), resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            kind := curRes.get("resource").get("fields").text("serviceType")
+            if kind == "" { kind = "deployment" }
+            if fields.get("description").exists() {
+                res := nfFetch(ctx, httpSvc, "PATCH", projPath(pid, "/services/" + kind + "/" + pathEncode(id)), Json {
+                    body: Json { description: fields.text("description") }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            instVal := parseOptionalNum(fields.get("instances"))
+            if instVal.kind() == "number" && kind != "build" {
+                res := nfPost(projPath(pid, "/services/" + pathEncode(id) + "/scale"), Json { instances: instVal.asNum() })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == tJob() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            base := projPath(pid, "/jobs/" + pathEncode(id))
+            if fields.get("description").exists() {
+                res := nfFetch(ctx, httpSvc, "PATCH", base, Json {
+                    body: Json { description: fields.text("description") }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            var settings = Json {}
+            if fields.text("schedule") != "" { settings = settings.set("schedule", jsonValue(fields.text("schedule"))) }
+            if fields.text("concurrencyPolicy") != "" { settings = settings.set("concurrencyPolicy", jsonValue(fields.text("concurrencyPolicy"))) }
+            boVal := parseOptionalNum(fields.get("backoffLimit"))
+            if boVal.kind() == "number" { settings = settings.set("backoffLimit", boVal) }
+            dlVal := parseOptionalNum(fields.get("activeDeadlineSeconds"))
+            if dlVal.kind() == "number" { settings = settings.set("activeDeadlineSeconds", dlVal) }
+            if settings.keys().length > 0 {
+                res := nfPost(base + "/settings", settings)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == tAddon() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            base := projPath(pid, "/addons/" + pathEncode(id))
+            if fields.get("description").exists() {
+                res := nfFetch(ctx, httpSvc, "PATCH", base, Json {
+                    body: Json { description: fields.text("description") }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            var net = Json {}
+            tlsVal := parseOptionalBool(fields.get("tlsEnabled"))
+            extVal := parseOptionalBool(fields.get("externalAccessEnabled"))
+            if tlsVal.kind() == "boolean" { net = net.set("tlsEnabled", tlsVal) }
+            if extVal.kind() == "boolean" { net = net.set("externalAccessEnabled", extVal) }
+            if extVal.kind() == "boolean" && extVal.asBool() && tlsVal.kind() != "boolean" {
+                net = net.set("tlsEnabled", jsonValue(true))
+            }
+            if extVal.kind() == "boolean" && extVal.asBool() && tlsVal.kind() == "boolean" && !tlsVal.asBool() {
+                return ClientReply.Err("Public access needs TLS.", 0)
+            }
+            if net.keys().length > 0 {
+                res := nfPost(base + "/network-settings", net)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == tSecretGroup() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            var body = Json {}
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.text("secretType") != "" { body = body.set("secretType", jsonValue(fields.text("secretType"))) }
+            prioVal := parseOptionalNum(fields.get("priority"))
+            if prioVal.kind() == "number" { body = body.set("priority", prioVal) }
+            if body.keys().length > 0 {
+                res := nfFetch(ctx, httpSvc, "PATCH", projPath(pid, "/secrets/" + pathEncode(id)), Json { body })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == tVolume() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pid := sp.text("projectId")
+            id := sp.text("id")
+            szVal := parseOptionalNum(fields.get("storageSizeMb"))
+            if szVal.kind() == "number" {
+                res := nfPost(projPath(pid, "/volumes/" + pathEncode(id)), Json {
+                    spec: Json { storageSize: szVal.asNum() }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else {
+            return ClientReply.Err("Northflank plugin: updating \"" + typeId + "\" is not supported", 0)
+        }
+
+        invalidate()
+        got := getResourceInternal(typeId, resourceId, accountId)
+        if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+        return ClientReply.Ok(got.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        var path = ""
+        if typeId == tProject() {
+            path = projPath(ext, "")
+        } else if typeId == tService() || typeId == tJob() || typeId == tAddon() || typeId == tSecretGroup() || typeId == tVolume() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            seg := typeId == tService() ? "services" :
+                typeId == tJob() ? "jobs" :
+                typeId == tAddon() ? "addons" :
+                typeId == tSecretGroup() ? "secrets" : "volumes"
+            path = projPath(sp.text("projectId"), "/" + seg + "/" + pathEncode(sp.text("id")))
+        } else if typeId == tDomain() {
+            path = "/v1/domains/" + pathEncode(ext)
+        } else if typeId == tSubdomain() {
+            ss := splitSubdomain(ext)
+            if !ss.flag("ok") { return ClientReply.Err(ss.text("error"), 0) }
+            path = "/v1/domains/" + pathEncode(ss.text("domain")) + "/subdomains/" + pathEncode(ss.text("sub"))
+        } else if typeId == tCluster() {
+            path = "/v1/cloud-providers/clusters/" + pathEncode(ext)
+        } else {
+            return ClientReply.Err("Northflank plugin: deleting \"" + typeId + "\" is not supported", 0)
+        }
+
+        res := nfFetch(ctx, httpSvc, "DELETE", path, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    // -----------------------------------------------------------------------
+    // Actions & prompt commands
+    // -----------------------------------------------------------------------
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == tService() || typeId == tAddon() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            seg := typeId == tService() ? "services" : "addons"
+            base := projPath(sp.text("projectId"), "/" + seg + "/" + pathEncode(sp.text("id")))
+            if actionId == "pause" || actionId == "resume" || actionId == "restart" {
+                res := nfPost(base + "/" + actionId, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == tService() {
+                if actionId == "clear-build-cache" {
+                    res := nfFetch(ctx, httpSvc, "DELETE", base + "/build-cache", Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "deploy-latest" {
+                    svcRes := getResourceInternal(tService(), resourceId, accountId)
+                    if !svcRes.flag("ok") { return ClientReply.Err(svcRes.text("error"), svcRes.num("status")) }
+                    svcFields := svcRes.get("resource").get("fields")
+                    buildSvcId := svcFields.text("buildServiceId")
+                    if buildSvcId == "" {
+                        return ClientReply.Err("This service does not deploy from a build service.", 0)
+                    }
+                    br := svcFields.text("branch") != "" ? svcFields.text("branch") : "main"
+                    res := nfPost(base + "/deployment", Json {
+                        internal: Json {
+                            id: buildSvcId,
+                            branch: br,
+                            buildSHA: "latest"
+                        }
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            } else {
+                if actionId == "rotate-secrets" {
+                    res := nfPost(base + "/secret-rotation", Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "finalise-rotation" {
+                    res := nfPost(base + "/secret-rotation/finalise", Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+        }
+
+        if typeId == tJob() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            base := projPath(sp.text("projectId"), "/jobs/" + pathEncode(sp.text("id")))
+            if actionId == "run" {
+                res := nfPost(base + "/runs", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "suspend" {
+                res := nfPost(base + "/suspend", Json { suspended: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "unsuspend" {
+                res := nfPost(base + "/suspend", Json { suspended: false })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == tVolume() && actionId == "detach" {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := nfPost(projPath(sp.text("projectId"), "/volumes/" + pathEncode(sp.text("id")) + "/detach"), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == tDomain() && actionId == "verify" {
+            res := nfPost("/v1/domains/" + pathEncode(ext) + "/verify", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == tSubdomain() {
+            ss := splitSubdomain(ext)
+            if !ss.flag("ok") { return ClientReply.Err(ss.text("error"), 0) }
+            base := "/v1/domains/" + pathEncode(ss.text("domain")) + "/subdomains/" + pathEncode(ss.text("sub"))
+            if actionId == "verify" {
+                res := nfPost(base + "/verify", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "unassign" {
+                res := nfFetch(ctx, httpSvc, "DELETE", base + "/assign", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "cdn-enable" {
+                res := nfPost(base + "/cdn/enable", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "cdn-disable" {
+                res := nfPost(base + "/cdn/disable", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "cdn-purge" {
+                res := nfPost(base + "/cdn/purge", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == tCluster() {
+            nodeMatch := findMatches("^node-(cordon|uncordon|drain):(.+)$", "", actionId).list()
+            if nodeMatch.length > 0 && nodeMatch[0].list().length >= 3 {
+                op := nodeMatch[0].list()[1].asText()
+                nodeId := nodeMatch[0].list()[2].asText()
+                res := nfPost("/v1/cloud-providers/clusters/" + pathEncode(ext) + "/nodes/" + pathEncode(nodeId) + "/" + op, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        return ClientReply.Err("Northflank plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    executeNoSqlCommandFn := (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : Json {}
+        form := decodePromptArgs(rawCmdArgs)
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == tService() || typeId == tJob() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            seg := typeId == tService() ? "services" : "jobs"
+            base := projPath(sp.text("projectId"), "/" + seg + "/" + pathEncode(sp.text("id")))
+
+            if command == "scale" {
+                var body = Json {}
+                instVal := parseOptionalNum(form.get("instances"))
+                if instVal.kind() == "number" && typeId == tService() {
+                    body = body.set("instances", instVal)
+                }
+                if form.text("deploymentPlan") != "" {
+                    body = body.set("deploymentPlan", jsonValue(form.text("deploymentPlan")))
+                }
+                if body.keys().length == 0 { return ClientReply.Err("Nothing to change.", 0) }
+                payload := typeId == tService() ? body : Json { deploymentPlan: form.text("deploymentPlan") }
+                res := nfPost(base + "/scale", payload)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Scaling." })
+            }
+            if command == "build" {
+                var body = Json {}
+                if form.text("branch") != "" { body = body.set("branch", jsonValue(form.text("branch"))) }
+                if form.text("sha") != "" { body = body.set("sha", jsonValue(form.text("sha"))) }
+                res := nfPost(base + "/build", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                bid := res.get("body").kind() == "object" && res.get("body").get("data").kind() == "object" ?
+                    res.get("body").get("data").text("id") : ""
+                msg := replace("Build " + bid + " started.", "  ", " ")
+                return ClientReply.Ok(Json { ok: true, message: msg })
+            }
+            if command == "deploy-image" {
+                if form.text("imagePath") == "" { return ClientReply.Err("Give an image.", 0) }
+                res := nfPost(base + "/deployment", Json { external: Json { imagePath: form.text("imagePath") } })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Deploying." })
+            }
+            if command == "set-env" || command == "unset-env" {
+                curRes := nfGet(base + "/runtime-environment", Json { show: "this" }, true)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curData := curRes.get("body").kind() == "object" ? curRes.get("body").get("data") : Json {}
+                var env = curData.kind() == "object" && curData.get("runtimeEnvironment").kind() == "object" ?
+                    curData.get("runtimeEnvironment") : Json {}
+                if command == "set-env" {
+                    parsed := parseEnvLinesResult(form.text("variables"))
+                    if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                    vars := parsed.get("vars")
+                    if vars.keys().length == 0 { return ClientReply.Err("Give at least one KEY=value.", 0) }
+                    env = env.merge(vars)
+                } else {
+                    keys := extractKeyList(form.get("keys"))
+                    var missingCount = 0
+                    for k in keys {
+                        if !env.get(k).exists() { missingCount = missingCount + 1 }
+                    }
+                    if missingCount == keys.length {
+                        return ClientReply.Err("None of " + join(keys, ", ") + " are set here.", 0)
+                    }
+                    for k in keys {
+                        env = env.dropKey(k)
+                    }
+                }
+                saveRes := nfPost(base + "/runtime-environment", Json { runtimeEnvironment: env })
+                if !saveRes.flag("ok") { return ClientReply.Err(saveRes.text("error"), saveRes.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Variables saved." })
+            }
+        }
+
+        if typeId == tAddon() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            base := projPath(sp.text("projectId"), "/addons/" + pathEncode(sp.text("id")))
+            if command == "scale" {
+                var body = Json {}
+                if form.text("deploymentPlan") != "" { body = body.set("deploymentPlan", jsonValue(form.text("deploymentPlan"))) }
+                stVal := parseOptionalNum(form.get("storage"))
+                repVal := parseOptionalNum(form.get("replicas"))
+                if stVal.kind() == "number" { body = body.set("storage", stVal) }
+                if repVal.kind() == "number" { body = body.set("replicas", repVal) }
+                if body.keys().length == 0 { return ClientReply.Err("Nothing to change.", 0) }
+                res := nfPost(base + "/scale", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Scaling." })
+            }
+            if command == "backup" {
+                var body = Json {
+                    backupType: form.text("backupType") == "dump" ? "dump" : "snapshot"
+                }
+                if form.text("name") != "" { body = body.set("name", jsonValue(form.text("name"))) }
+                res := nfPost(base + "/backups", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Backup started." })
+            }
+            if command == "upgrade" {
+                if form.text("version") == "" { return ClientReply.Err("Pick a version.", 0) }
+                res := nfPost(base + "/version", Json { version: form.text("version") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Upgrade started." })
+            }
+        }
+
+        if typeId == tSecretGroup() && (command == "set-vars" || command == "unset-vars") {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            path := projPath(sp.text("projectId"), "/secrets/" + pathEncode(sp.text("id")))
+            curRes := nfGet(path, Json { show: "this" }, true)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            curData := curRes.get("body").kind() == "object" ? curRes.get("body").get("data") : Json {}
+            curSecrets := curData.kind() == "object" ? curData.get("secrets") : Json {}
+            var vars = curSecrets.kind() == "object" && curSecrets.get("variables").kind() == "object" ?
+                curSecrets.get("variables") : Json {}
+            if command == "set-vars" {
+                parsed := parseEnvLinesResult(form.text("variables"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                add := parsed.get("vars")
+                if add.keys().length == 0 { return ClientReply.Err("Give at least one KEY=value.", 0) }
+                vars = vars.merge(add)
+            } else {
+                for k in extractKeyList(form.get("keys")) {
+                    vars = vars.dropKey(k)
+                }
+            }
+            saveRes := nfFetch(ctx, httpSvc, "PATCH", path, Json {
+                body: Json { secrets: Json { variables: vars } }
+            })
+            if !saveRes.flag("ok") { return ClientReply.Err(saveRes.text("error"), saveRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Variables saved." })
+        }
+
+        if typeId == tVolume() {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            base := projPath(sp.text("projectId"), "/volumes/" + pathEncode(sp.text("id")))
+            if command == "backup" {
+                bName := form.text("name") != "" ? form.text("name") : "backup-" + substring(isoFromMillis(now()), 0, 10)
+                res := nfPost(base + "/backups", Json { name: bName })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Backup started." })
+            }
+            if command == "attach" {
+                if form.text("serviceId") == "" { return ClientReply.Err("Pick a service.", 0) }
+                if form.text("containerMountPath") != "" {
+                    mRes := nfPost(base, Json {
+                        mounts: [Json { containerMountPath: form.text("containerMountPath") }]
+                    })
+                    if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                }
+                aRes := nfPost(base + "/attach", Json {
+                    nfObject: Json { id: form.text("serviceId"), "type": "service" }
+                })
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Attached." })
+            }
+        }
+
+        if typeId == tPipeline() && command == "run-release" {
+            sp := splitProjectChild(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            stage := form.text("stage")
+            if stage == "" { return ClientReply.Err("Pick a stage.", 0) }
+            var body = Json {}
+            if form.text("name") != "" { body = body.set("name", jsonValue(form.text("name"))) }
+            res := nfPost(
+                projPath(sp.text("projectId"), "/pipelines/" + pathEncode(sp.text("id")) + "/release-flows/" + pathEncode(stage) + "/runs"),
+                body
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Release flow started." })
+        }
+
+        if typeId == tSubdomain() && command == "assign" {
+            ss := splitSubdomain(ext)
+            if !ss.flag("ok") { return ClientReply.Err(ss.text("error"), 0) }
+            parts := split(form.text("target"), "/")
+            if parts.length < 3 { return ClientReply.Err("Pick a service port.", 0) }
+            pid := parts[0]
+            sid := parts[1]
+            portName := join(slice(parts, 2, parts.length), "/")
+            res := nfPost(
+                "/v1/domains/" + pathEncode(ss.text("domain")) + "/subdomains/" + pathEncode(ss.text("sub")) + "/assign",
+                Json { projectId: pid, serviceId: sid, portName }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Assigned." })
+        }
+
+        return ClientReply.Err("Northflank plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Observability & costs
+    // -----------------------------------------------------------------------
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+
+        wb := workloadBase(rtId, externalIdOf(resourceId))
+        if !wb.flag("ok") { return ClientReply.Err(wb.text("error"), 0) }
+        base := wb.text("base")
+        if base == "" { return ClientReply.Ok(jsonValue([])) }
+
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+            timeRange.num("endMs") : now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+            timeRange.num("startMs") : (endMs - metricsWindowMs())
+        mTypes := rtId == tService() ? serviceMetrics() :
+            (rtId == tJob() ? jobMetrics() : addonMetrics())
+
+        res := nfGet(base + "/metrics", Json {
+            queryType: "range",
+            metricTypes: mTypes,
+            startTime: isoFromMillis(startMs),
+            endTime: isoFromMillis(endMs)
+        }, true)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        data := res.get("body").kind() == "object" ? res.get("body").get("data") : Json {}
+        return ClientReply.Ok(jsonValue(metricBlocksToSeries(data)))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        wb := workloadBase(typeId, externalIdOf(resourceId))
+        if !wb.flag("ok") { return ClientReply.Err(wb.text("error"), 0) }
+        base := wb.text("base")
+        if base == "" {
+            return ClientReply.Err("Northflank plugin: logs are available for services, jobs and addons.", 0)
+        }
+        containers := typeId == tAddon() ? ["Runtime"] : ["Runtime", "Build"]
+        reqContainer := params.kind() == "object" ? params.text("container") : ""
+        active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "Runtime"
+        rawLines := params.kind() == "object" && params.get("tailLines").kind() == "number" ?
+            params.num("tailLines") : 200
+        lineLimit := clamp(rawLines, 1, 1000)
+
+        path := active == "Build" ? (base + "/build-logs") : (base + "/logs")
+        var lines: Json[] = []
+        res := nfGet(path, Json {
+            queryType: "range",
+            lineLimit,
+            direction: "backward",
+            duration: 24 * 60 * 60
+        }, true)
+        if res.flag("ok") {
+            data := res.get("body").kind() == "object" ? res.get("body").get("data") : jsonValue(null)
+            if data.kind() == "array" { lines = data.list() }
+        } else if res.num("status") != 404 {
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+
+        rendered := logLinesToText(lines)
+        fallback := active == "Build" ?
+            "No build logs in the last 24 hours.\n" :
+            "No log lines in the last 24 hours.\n"
+        return ClientReply.Ok(Json {
+            text: rendered != "" ? rendered : fallback,
+            containers,
+            activeContainer: active
+        })
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        got := getResourceInternal(rtId, resourceId, accountId)
+        if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+        f := got.get("resource").get("fields")
+
+        variantOf := (raw: string) => {
+            v := toLower(raw)
+            if includes(["running", "completed", "verified"], v) { return "status-healthy" }
+            if testPattern("fail|error", "", v) { return "status-error" }
+            return "status-degraded"
+        }
+
+        if rtId == tService() {
+            st := f.text("state")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: st, variant: variantOf(st) },
+                Json { label: "Instances", value: f.get("instances").present() ? f.get("instances").asText() : "" },
+                Json { label: "Plan", value: f.text("deploymentPlan") },
+                Json { label: "Build", value: f.text("buildStatus") }
+            ]))
+        }
+        if rtId == tAddon() {
+            st := f.text("status")
+            mbStr := f.get("storageMb").present() ? (f.get("storageMb").asText() + " MB") : ""
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant: variantOf(st) },
+                Json { label: "Version", value: f.text("version") },
+                Json { label: "Plan", value: f.text("deploymentPlan") },
+                Json { label: "Storage", value: mbStr }
+            ]))
+        }
+        if rtId == tJob() {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Type", value: f.text("jobType") },
+                Json { label: "Schedule", value: f.text("schedule") },
+                Json { label: "Suspended", value: f.flag("suspended") ? "Yes" : "No" }
+            ]))
+        }
+        st := f.text("status") != "" ? f.text("status") : f.text("state")
+        return ClientReply.Ok(jsonValue([Json { label: "Status", value: st }]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchNorthflankCostData(ctx, httpSvc, costRange, () => projectList())
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    dailyUsageFn := (args: Json[]) => {
+        startTime := args.length > 0 ? args[0].asNum() : 0
+        endTime := args.length > 1 ? args[1].asNum() : 0
+        res := fetchDailyUsage(ctx, httpSvc, startTime, endTime, "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+    caps.put("ciPreflight", ciPreflightFn)
+    caps.put("ciStart", ciStartFn)
+    caps.put("ciStatus", ciStatusFn)
+    caps.put("ciTeardown", ciTeardownFn)
+    caps.put("ciListTagged", ciListTaggedFn)
+    caps.put("executeNoSqlCommand", executeNoSqlCommandFn)
+    caps.put("dailyUsage", dailyUsageFn)
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: renderDetailFn,
+        enrichDetail: enrichDetailFn,
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        getLogs: getLogsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: renderSidebarItemFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        capabilities: caps
+    }
+}

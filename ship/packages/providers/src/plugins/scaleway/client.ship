@@ -1,0 +1,2729 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, lastIndexOf,
+    endsWith, replace, toUpper, padStart
+} from "std/str"
+import { floor, round, min, max, trunc, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { fromBase64, utf8 } from "std/bytes"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import {
+    reportUnreadListPart,
+    listPageError,
+    joinSubtitle,
+    labeledFieldItems,
+    withDetailMetricsCapability,
+    pathEncode,
+    externalIdOf
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest, typedJsonRestFetch } from "@infrawrench/ship-plugin-base/typed_http"
+import {
+    typedSignedS3Fetch,
+    typedListS3Objects,
+    typedUploadS3Object,
+    typedMakeS3Folder,
+    typedDeleteS3Object,
+    typedGetS3BucketPolicy,
+    typedPutS3BucketPolicy
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { scwZones, scwBlockZones, scwRegions, zoneOptions, regionOptions } from "./locations"
+import {
+    scwGet,
+    scwGetText,
+    scwPost,
+    scwPatch,
+    scwPatchText,
+    scwDelete,
+    scwListAll,
+    scwFanOut,
+    isDeniedStatus,
+    isRefusalStatus,
+    makeResourceBase,
+    splitScoped,
+    splitTags,
+    parseNumOr,
+    parseIntStr
+} from "./api"
+import { fetchScalewayPriceCatalog } from "./price_catalog"
+import { fetchScalewayCostData } from "./cost_data"
+import {
+    listLoadBalancers,
+    loadBalancerCreateConfig,
+    createLoadBalancer,
+    updateLoadBalancer,
+    deleteLoadBalancer,
+    listPrivateNetworks,
+    createPrivateNetwork,
+    renamePrivateNetwork,
+    deletePrivateNetwork,
+    listContainers,
+    updateContainer,
+    redeployContainer,
+    deleteContainer,
+    listFunctions,
+    updateFunction,
+    deployFunction,
+    deleteFunction,
+    listRegistryNamespaces,
+    createRegistryNamespace,
+    updateRegistryNamespace,
+    deleteRegistryNamespace,
+    listSecrets,
+    deleteSecret,
+    listDnsZones,
+    listDnsRecords,
+    dnsRecordCreateConfig,
+    createDnsRecord,
+    updateDnsRecord,
+    deleteDnsRecord,
+    createDnsZone,
+    deleteDnsZone
+} from "./products"
+import {
+    scalewayCiPreflight,
+    scalewayCiStart,
+    scalewayCiStatus,
+    scalewayCiTeardownWithDelay,
+    scalewayCiListTagged
+} from "./ci_executor"
+
+func isInstanceAction(actionId: string) bool {
+    return includes(["poweron", "poweroff", "reboot", "stop_in_place", "backup"], actionId)
+}
+
+func isSimpleOutputType(typeId: string) bool {
+    return includes([
+        "flexible-ip",
+        "load-balancer",
+        "private-network",
+        "serverless-container",
+        "serverless-function",
+        "registry-namespace",
+        "dns-zone"
+    ], typeId)
+}
+
+func isLogType(typeId: string) bool {
+    return includes(["serverless-function", "serverless-container", "rdb-instance"], typeId)
+}
+
+func rdbMetricLabel(name: string) string {
+    if name == "cpu_usage_percent" { return "CPU Usage" }
+    if name == "mem_usage_percent" { return "Memory Usage" }
+    if name == "disk_usage_percent" { return "Disk Usage" }
+    if name == "total_connections" { return "Connections" }
+    if name == "total_connections_percent" { return "Connection Usage" }
+    var base = name
+    if endsWith(base, "_percent") {
+        base = substring(base, 0, len(base) - 8)
+    } else if endsWith(base, "_bytes") {
+        base = substring(base, 0, len(base) - 6)
+    }
+    text := join(split(base, "_"), " ")
+    if len(text) == 0 { return "" }
+    return toUpper(substring(text, 0, 1)) + substring(text, 1, len(text))
+}
+
+func rdbMetricUnit(name: string) string {
+    if endsWith(name, "_percent") { return "%" }
+    if endsWith(name, "_bytes") { return "bytes" }
+    return "count"
+}
+
+func mapInstance(s: Json, zone: string, accountId: string) Json {
+    pubObj := s.get("public_ip")
+    publicIp := pubObj.kind() == "object" ? pubObj.text("address") : ""
+    privateIp := s.text("private_ip")
+    imgObj := s.get("image")
+    imageName := imgObj.kind() == "object" ? imgObj.text("name") : ""
+    sgObj := s.get("security_group")
+    sgId := sgObj.kind() == "object" ? sgObj.text("id") : ""
+    var tags: string[] = []
+    for t in s.rows("tags") { tags.push(t.asText()) }
+    fields := Json {
+        name: s.text("name"),
+        zone,
+        commercialType: s.text("commercial_type"),
+        image: imageName,
+        state: s.text("state"),
+        protected: s.flag("protected"),
+        securityGroupId: sgId,
+        tags: join(tags, ", ")
+    }
+    return makeResourceBase(
+        accountId,
+        "instance",
+        zone + "/" + s.text("id"),
+        s.text("name"),
+        fields,
+        Json { publicIp, privateIp },
+        s.text("creation_date"),
+        s.text("modification_date")
+    )
+}
+
+func mapFlexibleIp(ip: Json, zone: string, accountId: string) Json {
+    ipZone := ip.text("zone") != "" ? ip.text("zone") : zone
+    address := ip.text("address") != "" ? ip.text("address") : ip.text("prefix")
+    srvObj := ip.get("server")
+    serverId := srvObj.kind() == "object" ? srvObj.text("id") : ""
+    var tags: string[] = []
+    for t in ip.rows("tags") { tags.push(t.asText()) }
+    fields := Json {
+        address,
+        zone: ipZone,
+        "type": ip.text("type"),
+        state: ip.text("state"),
+        serverId,
+        reverse: ip.text("reverse"),
+        tags: join(tags, ", ")
+    }
+    return makeResourceBase(
+        accountId,
+        "flexible-ip",
+        ipZone + "/" + ip.text("id"),
+        address != "" ? address : ip.text("id"),
+        fields,
+        Json { address },
+        "",
+        ""
+    )
+}
+
+func mapKapsuleCluster(
+    c: Json,
+    region: string,
+    accountId: string,
+    firstPool: Json,
+    nodeCount: number,
+    poolCount: number
+) Json {
+    cRegion := c.text("region") != "" ? c.text("region") : region
+    nodeType := firstPool.kind() == "object" ? firstPool.text("node_type") : ""
+    rootBytes := firstPool.kind() == "object" ? firstPool.num("root_volume_size") : 0
+    diskSizeGb := rootBytes > 0 ? round(rootBytes / 1073741824) : 0
+    fields := Json {
+        name: c.text("name"),
+        region: cRegion,
+        version: c.text("version"),
+        nodeType,
+        nodeCount,
+        diskSizeGb,
+        status: c.text("status"),
+        upgradeAvailable: c.flag("upgrade_available"),
+        poolCount,
+        cni: c.text("cni")
+    }
+    return makeResourceBase(
+        accountId,
+        "kapsule-cluster",
+        region + "/" + c.text("id"),
+        c.text("name"),
+        fields,
+        Json { clusterUrl: c.text("cluster_url") },
+        c.text("created_at"),
+        c.text("updated_at")
+    )
+}
+
+func mapManagedDatabase(db: Json, region: string, accountId: string) Json {
+    engine := db.text("engine")
+    dash := indexOf(engine, "-")
+    engineName := dash >= 0 ? substring(engine, 0, dash) : engine
+    engineVersion := dash >= 0 ? substring(engine, dash + 1, len(engine)) : ""
+    dbRegion := db.text("region") != "" ? db.text("region") : region
+    vol := db.get("volume")
+    volType := vol.kind() == "object" ? vol.text("type") : ""
+    volBytes := vol.kind() == "object" ? vol.num("size") : 0
+    volGb := volBytes > 0 ? round(volBytes / 1000000000) : 0
+    bs := db.get("backup_schedule")
+    backupsEnabled := bs.kind() == "object" ? !bs.flag("disabled") : false
+    backupRetentionDays := bs.kind() == "object" && !bs.flag("disabled") ? bs.num("retention") : 0
+    fields := Json {
+        name: db.text("name"),
+        engine: engineName,
+        engineVersion,
+        region: dbRegion,
+        nodeType: db.text("node_type"),
+        status: db.text("status"),
+        isHaCluster: db.flag("is_ha_cluster"),
+        volumeType: volType,
+        volumeSizeGb: volGb,
+        backupsEnabled,
+        backupRetentionDays
+    }
+    return makeResourceBase(
+        accountId,
+        "rdb-instance",
+        region + "/" + db.text("id"),
+        db.text("name"),
+        fields,
+        Json {},
+        db.text("created_at"),
+        db.text("created_at")
+    )
+}
+
+func mapBlockVolume(v: Json, zone: string, accountId: string) Json {
+    var attached = ""
+    for ref in v.rows("references") {
+        if ref.text("product_resource_type") == "instance_server" {
+            attached = ref.text("product_resource_id")
+            break
+        }
+    }
+    specs := v.get("specs")
+    perfIops := specs.kind() == "object" && specs.get("perf_iops").present() ? specs.text("perf_iops") : ""
+    vName := v.text("name")
+    fields := Json {
+        name: vName,
+        zone,
+        sizeGb: round(v.num("size") / 1000000000),
+        perfIops,
+        status: v.text("status"),
+        attachedInstanceId: attached
+    }
+    return makeResourceBase(
+        accountId,
+        "block-volume",
+        zone + "/" + v.text("id"),
+        vName != "" ? vName : v.text("id"),
+        fields,
+        Json {},
+        v.text("created_at"),
+        v.text("updated_at")
+    )
+}
+
+func serverTypesToSizes(serversObj: Json) Json[] {
+    if serversObj.kind() != "object" { return [] }
+    byCat := dict<Json[]>()
+    var catOrder: string[] = []
+    for slug in serversObj.keys() {
+        info := serversObj.get(slug)
+        if info.kind() != "object" { continue }
+        dash := indexOf(slug, "-")
+        category := dash >= 0 ? substring(slug, 0, dash) : slug
+        if !byCat.has(category) {
+            catOrder.push(category)
+            byCat.put(category, [])
+        }
+        var opt = Json {
+            id: slug,
+            label: slug,
+            vcpus: info.num("ncpus"),
+            memoryMb: round(info.num("ram") / 1048576),
+            diskGb: 0,
+            category
+        }
+        var hasPrice = false
+        var monthly = 0
+        if info.get("monthly_price").kind() == "number" {
+            monthly = info.num("monthly_price")
+            hasPrice = true
+        } else if info.get("hourly_price").kind() == "number" && info.num("hourly_price") != 0 {
+            monthly = info.num("hourly_price") * 730
+            hasPrice = true
+        }
+        if hasPrice {
+            opt = opt.set("priceMonthly", jsonValue(round(monthly * 100) / 100))
+        }
+        bucket := byCat.getOr(category, [])
+        bucket.push(opt)
+        byCat.put(category, bucket)
+    }
+    var out: Json[] = []
+    for cat in catOrder {
+        for item in byCat.getOr(cat, []) {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+func regionFromZone(zone: string) string {
+    matches := findMatches("-\\d+$", "", zone).list()
+    if matches.length == 0 || matches[0].list().length == 0 { return zone }
+    tail := matches[0].list()[0].asText()
+    if tail == "" || !endsWith(zone, tail) { return zone }
+    return substring(zone, 0, len(zone) - len(tail))
+}
+
+func tryParseNum(raw: Json) Json {
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? Json { ok: true, value: n } : Json { ok: false, value: 0 }
+    }
+    if raw.kind() == "string" {
+        t := trim(raw.asText())
+        if t == "" { return Json { ok: false, value: 0 } }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return Json { ok: true, value: parsed.asNum() }
+        }
+    }
+    return Json { ok: false, value: 0 }
+}
+
+func parseRdbPointTimestamp(raw: Json) number {
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? n : -1
+    }
+    if raw.kind() == "string" && raw.asText() != "" {
+        ms := isoMillis(raw.asText())
+        return finite(ms) ? ms : -1
+    }
+    return -1
+}
+
+export func createScalewayClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    secretKey := credentials.text("secretKey")
+    if secretKey == "" {
+        return null
+    }
+    accessKey := credentials.text("accessKey")
+    defaultProjectId := credentials.text("defaultProjectId")
+    cockpitQueryToken := credentials.text("cockpitQueryToken")
+    http := httpOf(services)
+
+    cockpitDataSourceCache := dict<string>()
+    objectStorageBucketRegions := dict<string>()
+
+    assertS3Credentials := () => {
+        if accessKey == "" {
+            return Json {
+                ok: false,
+                error: "Scaleway plugin: Object Storage operations require an Access Key. Please add your Scaleway Access Key (SCW...) in the account credentials."
+            }
+        }
+        return Json { ok: true }
+    }
+
+    objectStorageFetch := (method: string, host: string, path: string, region: string) => {
+        credCheck := assertS3Credentials()
+        if !credCheck.flag("ok") { return credCheck }
+        url := "https://" + host + path
+        res := typedSignedS3Fetch(
+            Json {
+                accessKey,
+                secretKey,
+                region,
+                service: "s3",
+                method,
+                url
+            },
+            http
+        )
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 0 {
+                return Json { ok: false, status: 0, error: res.text("error") }
+            }
+            return Json {
+                ok: false,
+                status: st,
+                error: "Scaleway S3 error " + st + " for " + method + " " + url + ": " + res.text("bodyText")
+            }
+        }
+        return Json { ok: true, status: res.num("status"), bodyText: res.text("bodyText") }
+    }
+
+    getObjectStorageConfig := (bucket: string) => {
+        credCheck := assertS3Credentials()
+        if !credCheck.flag("ok") { return credCheck }
+        var region = objectStorageBucketRegions.getOr(bucket, "")
+        if region == "" {
+            var transportError = ""
+            for candidate in scwRegions() {
+                res := typedSignedS3Fetch(
+                    Json {
+                        accessKey,
+                        secretKey,
+                        region: candidate,
+                        service: "s3",
+                        method: "HEAD",
+                        url: "https://s3." + candidate + ".scw.cloud/" + bucket
+                    },
+                    http
+                )
+                if res.flag("ok") || res.num("status") == 403 {
+                    region = candidate
+                    break
+                }
+                if res.num("status") == 0 && transportError == "" {
+                    transportError = res.text("error")
+                }
+            }
+            if region == "" {
+                if transportError != "" {
+                    return Json { ok: false, error: transportError }
+                }
+                return Json {
+                    ok: false,
+                    error: "Scaleway plugin: could not locate Object Storage bucket \"" + bucket + "\" in any known region. Verify the bucket exists and the account credentials have read access."
+                }
+            }
+            objectStorageBucketRegions.put(bucket, region)
+        }
+        return Json {
+            ok: true,
+            cfg: Json {
+                accessKey,
+                secretKey,
+                region,
+                endpoint: "s3." + region + ".scw.cloud",
+                pathStyle: true
+            }
+        }
+    }
+
+    listAllPools := (region: string, clusterId: string) => {
+        return scwListAll(
+            secretKey,
+            http,
+            "/k8s/v1/regions/" + region + "/clusters/" + clusterId + "/pools",
+            "pools",
+            "page_size",
+            true
+        )
+    }
+
+    listInstances := (accountId: string) => {
+        projQs := defaultProjectId != "" ? "?project=" + pathEncode(defaultProjectId) : ""
+        return scwFanOut(scwZones(), "instances", (zone: string) => {
+            res := scwListAll(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + zone + "/servers" + projQs,
+                "servers",
+                "per_page",
+                true
+            )
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") {
+                out.push(mapInstance(s, zone, accountId))
+            }
+            return Json { ok: true, status: 200, items: out }
+        })
+    }
+
+    listFlexibleIps := (accountId: string) => {
+        projQs := defaultProjectId != "" ? "?project=" + pathEncode(defaultProjectId) : ""
+        return scwFanOut(scwZones(), "flexible IPs", (zone: string) => {
+            res := scwListAll(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + zone + "/ips" + projQs,
+                "ips",
+                "per_page",
+                true
+            )
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for ip in res.rows("items") {
+                out.push(mapFlexibleIp(ip, zone, accountId))
+            }
+            return Json { ok: true, status: 200, items: out }
+        })
+    }
+
+    listKapsuleClusters := (accountId: string) => {
+        projQs := defaultProjectId != "" ? "?project_id=" + pathEncode(defaultProjectId) : ""
+        return scwFanOut(scwRegions(), "Kapsule clusters", (region: string) => {
+            res := scwListAll(
+                secretKey,
+                http,
+                "/k8s/v1/regions/" + region + "/clusters" + projQs,
+                "clusters",
+                "page_size",
+                true
+            )
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.rows("items") {
+                var pools: Json[] = []
+                pRes := listAllPools(region, c.text("id"))
+                if pRes.flag("ok") {
+                    pools = pRes.rows("items")
+                } else if !isRefusalStatus(pRes.num("status")) {
+                    return pRes
+                }
+                var totalNodes = 0
+                for p in pools { totalNodes = totalNodes + p.num("size") }
+                firstPool := pools.length > 0 ? pools[0] : jsonValue(null)
+                out.push(mapKapsuleCluster(c, region, accountId, firstPool, totalNodes, pools.length))
+            }
+            return Json { ok: true, status: 200, items: out }
+        })
+    }
+
+    listManagedDatabases := (accountId: string) => {
+        projQs := defaultProjectId != "" ? "?project_id=" + pathEncode(defaultProjectId) : ""
+        return scwFanOut(scwRegions(), "managed databases", (region: string) => {
+            res := scwListAll(
+                secretKey,
+                http,
+                "/rdb/v1/regions/" + region + "/instances" + projQs,
+                "instances",
+                "page_size",
+                true
+            )
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for db in res.rows("items") {
+                out.push(mapManagedDatabase(db, region, accountId))
+            }
+            return Json { ok: true, status: 200, items: out }
+        })
+    }
+
+    listBlockVolumes := (accountId: string) => {
+        projAmp := defaultProjectId != "" ? "&project_id=" + pathEncode(defaultProjectId) : ""
+        return scwFanOut(scwBlockZones(), "block volumes", (zone: string) => {
+            res := scwListAll(
+                secretKey,
+                http,
+                "/block/v1/zones/" + zone + "/volumes?include_deleted=false" + projAmp,
+                "volumes",
+                "page_size",
+                true
+            )
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for v in res.rows("items") {
+                out.push(mapBlockVolume(v, zone, accountId))
+            }
+            return Json { ok: true, status: 200, items: out }
+        })
+    }
+
+    listObjectStorageBuckets := (accountId: string) => {
+        credCheck := assertS3Credentials()
+        if !credCheck.flag("ok") { return credCheck }
+        return scwFanOut(scwRegions(), "Object Storage buckets", (region: string) => {
+            res := objectStorageFetch("GET", "s3." + region + ".scw.cloud", "/", region)
+            if !res.flag("ok") { return res }
+            xml := res.text("bodyText")
+            if !testPattern("<(ListAllMyBucketsResult|Buckets)\\b", "", xml) {
+                errJs := listPageError(
+                    "Scaleway",
+                    "s3." + region + ".scw.cloud/",
+                    "ListAllMyBucketsResult",
+                    jsonValue(null),
+                    jsonValue(xml)
+                )
+                return Json { ok: false, status: 0, items: [], error: errJs.errorMessage() }
+            }
+            var out: Json[] = []
+            matches := findMatches(
+                "<Bucket>\\s*<Name>([^<]+)</Name>\\s*<CreationDate>([^<]+)</CreationDate>\\s*</Bucket>",
+                "",
+                xml
+            ).list()
+            for m in matches {
+                parts := m.list()
+                if parts.length < 3 { continue }
+                bName := parts[1].asText()
+                createdAt := parts[2].asText()
+                objectStorageBucketRegions.put(bName, region)
+                out.push(makeResourceBase(
+                    accountId,
+                    "object-storage-bucket",
+                    region + "/" + bName,
+                    bName,
+                    Json { name: bName, region },
+                    Json { endpoint: "https://s3." + region + ".scw.cloud" },
+                    createdAt,
+                    createdAt
+                ))
+            }
+            return Json { ok: true, status: 200, items: out }
+        })
+    }
+
+    listTypeInternal := (typeId: string, accountId: string) => {
+        if typeId == "instance" { return listInstances(accountId) }
+        if typeId == "kapsule-cluster" { return listKapsuleClusters(accountId) }
+        if typeId == "rdb-instance" { return listManagedDatabases(accountId) }
+        if typeId == "object-storage-bucket" { return listObjectStorageBuckets(accountId) }
+        if typeId == "block-volume" { return listBlockVolumes(accountId) }
+        if typeId == "flexible-ip" { return listFlexibleIps(accountId) }
+        if typeId == "load-balancer" {
+            return listLoadBalancers(secretKey, defaultProjectId, http, scwZones(), accountId)
+        }
+        if typeId == "private-network" {
+            return listPrivateNetworks(secretKey, defaultProjectId, http, scwRegions(), accountId)
+        }
+        if typeId == "serverless-container" {
+            return listContainers(secretKey, defaultProjectId, http, scwRegions(), accountId)
+        }
+        if typeId == "serverless-function" {
+            return listFunctions(secretKey, defaultProjectId, http, scwRegions(), accountId)
+        }
+        if typeId == "registry-namespace" {
+            return listRegistryNamespaces(secretKey, defaultProjectId, http, scwRegions(), accountId)
+        }
+        if typeId == "secret" {
+            return listSecrets(secretKey, defaultProjectId, http, scwRegions(), accountId)
+        }
+        if typeId == "dns-zone" {
+            return listDnsZones(secretKey, defaultProjectId, http, accountId)
+        }
+        if typeId == "dns-record" {
+            return listDnsRecords(secretKey, defaultProjectId, http, accountId)
+        }
+        return Json { ok: false, status: 0, error: "Scaleway plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        res := listTypeInternal(typeId, accountId)
+        if !res.flag("ok") {
+            if isDeniedStatus(res.num("status")) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        return res
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, error: "Scaleway plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    getInstanceCreateConfig := () => {
+        zOpts := zoneOptions(scwZones())
+        var sizes: Json[] = []
+        stRes := scwGet(secretKey, http, "/instance/v1/zones/fr-par-1/products/servers")
+        if stRes.flag("ok") {
+            sizes = serverTypesToSizes(stRes.get("body").get("servers"))
+        }
+        if sizes.length == 0 {
+            sizes = [
+                Json { id: "DEV1-S", label: "DEV1-S", vcpus: 2, memoryMb: 2048, diskGb: 0, category: "DEV1" },
+                Json { id: "DEV1-M", label: "DEV1-M", vcpus: 3, memoryMb: 4096, diskGb: 0, category: "DEV1" },
+                Json { id: "DEV1-L", label: "DEV1-L", vcpus: 4, memoryMb: 8192, diskGb: 0, category: "DEV1" },
+                Json { id: "GP1-XS", label: "GP1-XS", vcpus: 4, memoryMb: 16384, diskGb: 0, category: "GP1" },
+                Json { id: "GP1-S", label: "GP1-S", vcpus: 8, memoryMb: 32768, diskGb: 0, category: "GP1" },
+                Json { id: "GP1-M", label: "GP1-M", vcpus: 16, memoryMb: 65536, diskGb: 0, category: "GP1" },
+                Json { id: "PRO2-XXS", label: "PRO2-XXS", vcpus: 2, memoryMb: 8192, diskGb: 0, category: "PRO2" },
+                Json { id: "PRO2-XS", label: "PRO2-XS", vcpus: 4, memoryMb: 16384, diskGb: 0, category: "PRO2" },
+                Json { id: "PRO2-S", label: "PRO2-S", vcpus: 8, memoryMb: 32768, diskGb: 0, category: "PRO2" }
+            ]
+        }
+
+        var images: Json[] = []
+        imgRes := scwGet(secretKey, http, "/instance/v1/zones/fr-par-1/images?per_page=100&public=true")
+        if imgRes.flag("ok") {
+            byDistro := dict<Json[]>()
+            var distroOrder: string[] = []
+            for img in imgRes.get("body").rows("images") {
+                if img.text("arch") != "x86_64" { continue }
+                imgName := img.text("name")
+                nameParts := split(imgName, " ")
+                cat := nameParts.length > 0 && nameParts[0] != "" ? nameParts[0] : "Other"
+                if !byDistro.has(cat) {
+                    distroOrder.push(cat)
+                    byDistro.put(cat, [])
+                }
+                bucket := byDistro.getOr(cat, [])
+                bucket.push(Json { id: img.text("id"), label: imgName, category: cat })
+                byDistro.put(cat, bucket)
+            }
+            for cat in distroOrder {
+                for item in byDistro.getOr(cat, []) {
+                    images.push(item)
+                }
+            }
+        }
+        if images.length == 0 {
+            images = [
+                Json { id: "ubuntu_jammy", label: "Ubuntu 22.04 Jammy Jellyfish", category: "Ubuntu" },
+                Json { id: "ubuntu_noble", label: "Ubuntu 24.04 Noble Numbat", category: "Ubuntu" },
+                Json { id: "debian_bookworm", label: "Debian 12 Bookworm", category: "Debian" }
+            ]
+        }
+
+        var defaultImage = images.length > 0 ? images[0].text("id") : ""
+        for img in images {
+            if img.text("category") == "Ubuntu" {
+                defaultImage = img.text("id")
+                break
+            }
+        }
+        firstZone := zOpts.length > 0 ? zOpts[0].text("id") : ""
+        firstSize := sizes.length > 0 ? sizes[0].text("id") : ""
+
+        var zField = Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zOpts }
+        if firstZone != "" { zField = zField.set("defaultValue", jsonValue(firstZone)) }
+        var sField = Json { key: "commercialType", label: "Size", kind: "size-picker", required: true, sizes }
+        if firstSize != "" { sField = sField.set("defaultValue", jsonValue(firstSize)) }
+        var iField = Json { key: "image", label: "Image", kind: "image-picker", required: true, images }
+        if defaultImage != "" { iField = iField.set("defaultValue", jsonValue(defaultImage)) }
+
+        return Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                zField,
+                sField,
+                iField,
+                Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false }
+            ]
+        }
+    }
+
+    getKapsuleCreateConfig := () => {
+        rOpts := regionOptions()
+        var versions: Json[] = []
+        vRes := scwGet(secretKey, http, "/k8s/v1/regions/fr-par/versions")
+        if vRes.flag("ok") {
+            for v in vRes.get("body").rows("versions") {
+                vName := v.text("name")
+                if vName != "" { versions.push(Json { id: vName, label: vName }) }
+            }
+        }
+        if versions.length == 0 {
+            versions = [Json { id: "1.30.2", label: "1.30.2" }]
+        }
+
+        var sizes: Json[] = []
+        stRes := scwGet(secretKey, http, "/instance/v1/zones/fr-par-1/products/servers")
+        if stRes.flag("ok") {
+            sizes = serverTypesToSizes(stRes.get("body").get("servers"))
+        }
+        if sizes.length == 0 {
+            sizes = [
+                Json { id: "DEV1-M", label: "DEV1-M", vcpus: 3, memoryMb: 4096, diskGb: 0, category: "DEV1" },
+                Json { id: "GP1-XS", label: "GP1-XS", vcpus: 4, memoryMb: 16384, diskGb: 0, category: "GP1" },
+                Json { id: "GP1-S", label: "GP1-S", vcpus: 8, memoryMb: 32768, diskGb: 0, category: "GP1" }
+            ]
+        }
+
+        var rField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: rOpts }
+        if rOpts.length > 0 { rField = rField.set("defaultValue", jsonValue(rOpts[0].text("id"))) }
+        var vField = Json { key: "version", label: "Kubernetes Version", kind: "select", required: true, options: versions }
+        if versions.length > 0 { vField = vField.set("defaultValue", jsonValue(versions[0].text("id"))) }
+        var sField = Json { key: "nodeType", label: "Node Pool Size", kind: "size-picker", required: true, sizes }
+        if sizes.length > 0 { sField = sField.set("defaultValue", jsonValue(sizes[0].text("id"))) }
+
+        return Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                rField,
+                vField,
+                sField,
+                Json {
+                    key: "nodeCount",
+                    label: "Node Count",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "3",
+                    minValue: 1,
+                    stepValue: 1,
+                    description: "Initial number of nodes in the default pool."
+                }
+            ]
+        }
+    }
+
+    getRdbCreateConfig := () => {
+        var engines: Json[] = []
+        eRes := scwGet(secretKey, http, "/rdb/v1/regions/fr-par/database-engines")
+        if eRes.flag("ok") {
+            for eng in eRes.get("body").rows("engines") {
+                eName := eng.text("name")
+                for v in eng.rows("versions") {
+                    if v.flag("disabled") { continue }
+                    ver := v.text("version")
+                    id := eName + "-" + ver
+                    lbl := eName + " " + ver + (v.flag("beta") ? " (beta)" : "")
+                    engines.push(Json { id, label: lbl })
+                }
+            }
+        }
+        if engines.length == 0 {
+            engines = [
+                Json { id: "PostgreSQL-16", label: "PostgreSQL 16" },
+                Json { id: "PostgreSQL-15", label: "PostgreSQL 15" },
+                Json { id: "MySQL-8", label: "MySQL 8" }
+            ]
+        }
+
+        var nodeTypes: Json[] = []
+        nRes := scwGet(secretKey, http, "/rdb/v1/regions/fr-par/node-types?include_disabled_types=false")
+        if nRes.flag("ok") {
+            for n in nRes.get("body").rows("node_types") {
+                if n.flag("disabled") || n.text("stock_status") == "out_of_stock" { continue }
+                nName := n.text("name")
+                gen := n.text("generation")
+                nodeTypes.push(Json {
+                    id: nName,
+                    label: nName,
+                    vcpus: n.num("vcpus"),
+                    memoryMb: round(n.num("memory") / 1048576),
+                    diskGb: 0,
+                    category: gen != "" ? gen : "Other"
+                })
+            }
+        }
+
+        var defaultEngine = engines[0].text("id")
+        for eng in engines {
+            eid := eng.text("id")
+            elbl := eng.text("label")
+            if indexOf(eid, "PostgreSQL") == 0 && indexOf(elbl, "beta") < 0 {
+                defaultEngine = eid
+                break
+            }
+        }
+        var defaultNodeType = nodeTypes.length > 0 ? nodeTypes[0].text("id") : ""
+        for nt in nodeTypes {
+            if toUpper(nt.text("id")) == "DB-DEV-S" {
+                defaultNodeType = nt.text("id")
+                break
+            }
+        }
+
+        var nodeField = Json {
+            key: "nodeType",
+            label: "Node Type",
+            kind: "text",
+            required: true,
+            defaultValue: "DB-DEV-S",
+            description: "Node type identifier, e.g. DB-DEV-S, db-pro2-xxs (varies by region)."
+        }
+        if nodeTypes.length > 0 {
+            nodeField = Json {
+                key: "nodeType",
+                label: "Node Type",
+                kind: "size-picker",
+                required: true,
+                sizes: nodeTypes,
+                description: "Availability varies by region; listed for fr-par."
+            }
+            if defaultNodeType != "" {
+                nodeField = nodeField.set("defaultValue", jsonValue(defaultNodeType))
+            }
+        }
+
+        return Json {
+            fields: [
+                Json { key: "name", label: "Instance Name", kind: "text", required: true },
+                Json {
+                    key: "engine",
+                    label: "Engine",
+                    kind: "select",
+                    required: true,
+                    options: engines,
+                    defaultValue: defaultEngine
+                },
+                Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: regionOptions(),
+                    defaultValue: "fr-par"
+                },
+                nodeField,
+                Json {
+                    key: "isHaCluster",
+                    label: "High Availability",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "false", label: "Standalone" },
+                        Json { id: "true", label: "HA Cluster" }
+                    ],
+                    defaultValue: "false"
+                },
+                Json {
+                    key: "disableBackup",
+                    label: "Backups",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "false", label: "Enabled" },
+                        Json { id: "true", label: "Disabled" }
+                    ],
+                    defaultValue: "false"
+                },
+                Json {
+                    key: "userName",
+                    label: "Admin Username",
+                    kind: "text",
+                    required: true,
+                    defaultValue: "admin"
+                },
+                Json { key: "password", label: "Admin Password", kind: "password", required: true }
+            ]
+        }
+    }
+
+    createInstance := (accountId: string, fields: Json) => {
+        zone := fields.text("zone") != "" ? fields.text("zone") : "fr-par-1"
+        var body = Json {
+            name: fields.text("name"),
+            commercial_type: fields.text("commercialType"),
+            image: fields.text("image"),
+            dynamic_ip_required: true,
+            protected: false
+        }
+        if defaultProjectId != "" { body = body.set("project", jsonValue(defaultProjectId)) }
+        cRes := scwPost(secretKey, http, "/instance/v1/zones/" + zone + "/servers", body)
+        if !cRes.flag("ok") { return cRes }
+        server := cRes.get("body").get("server")
+        if server.kind() != "object" || server.text("id") == "" {
+            return Json { ok: false, error: "Scaleway plugin: createServer returned no server" }
+        }
+        serverId := server.text("id")
+
+        sshKey := trim(fields.text("sshPublicKey"))
+        if sshKey != "" {
+            cloudInit := "#cloud-config\nssh_authorized_keys:\n  - " + sshKey + "\n"
+            udRes := scwPatchText(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + zone + "/servers/" + pathEncode(serverId) + "/user_data/cloud-init",
+                cloudInit
+            )
+            if !udRes.flag("ok") {
+                return Json {
+                    ok: false,
+                    error: "Scaleway plugin: instance " + serverId + " was created but attaching the SSH key failed: " + udRes.text("error")
+                }
+            }
+        }
+
+        // Non-fatal poweron
+        scwPost(
+            secretKey,
+            http,
+            "/instance/v1/zones/" + zone + "/servers/" + pathEncode(serverId) + "/action",
+            Json { action: "poweron" }
+        )
+
+        pubObj := server.get("public_ip")
+        publicIp := pubObj.kind() == "object" ? pubObj.text("address") : ""
+        imgObj := server.get("image")
+        imgName := imgObj.kind() == "object" && imgObj.text("name") != "" ? imgObj.text("name") : fields.text("image")
+        cType := server.text("commercial_type") != "" ? server.text("commercial_type") : fields.text("commercialType")
+        state := server.text("state") != "" ? server.text("state") : "starting"
+        sName := server.text("name")
+        return Json {
+            ok: true,
+            item: makeResourceBase(
+                accountId,
+                "instance",
+                zone + "/" + serverId,
+                sName,
+                Json {
+                    name: sName,
+                    zone,
+                    commercialType: cType,
+                    image: imgName,
+                    state
+                },
+                Json { publicIp, privateIp: "" },
+                server.text("creation_date"),
+                server.text("creation_date")
+            )
+        }
+    }
+
+    createKapsuleCluster := (accountId: string, fields: Json) => {
+        region := fields.text("region") != "" ? fields.text("region") : "fr-par"
+        reqNodes := parseIntStr(fields.text("nodeCount"), 3)
+        nodeCount := reqNodes > 0 ? reqNodes : 3
+        rawName := trim(fields.text("name"))
+        poolNameBase := rawName != "" ? rawName : "cluster"
+        nodeType := fields.text("nodeType") != "" ? fields.text("nodeType") : "DEV1-M"
+        version := fields.text("version") != "" ? fields.text("version") : "1.30.2"
+        poolZone := region + "-1"
+
+        var body = Json {
+            "type": "kapsule",
+            name: fields.text("name"),
+            description: "",
+            version,
+            cni: "cilium",
+            pools: [
+                Json {
+                    name: poolNameBase + "-default-pool",
+                    node_type: nodeType,
+                    size: nodeCount,
+                    autoscaling: false,
+                    autohealing: true,
+                    container_runtime: "containerd",
+                    tags: [],
+                    kubelet_args: Json {},
+                    zone: poolZone,
+                    root_volume_type: "sbs_5k",
+                    public_ip_disabled: false,
+                    labels: Json {},
+                    taints: [],
+                    startup_taints: []
+                }
+            ]
+        }
+        if defaultProjectId != "" { body = body.set("project_id", jsonValue(defaultProjectId)) }
+        cRes := scwPost(secretKey, http, "/k8s/v1/regions/" + region + "/clusters", body)
+        if !cRes.flag("ok") { return cRes }
+        cluster := cRes.get("body")
+        cName := cluster.text("name") != "" ? cluster.text("name") : fields.text("name")
+        cVer := cluster.text("version") != "" ? cluster.text("version") : fields.text("version")
+        cStatus := cluster.text("status") != "" ? cluster.text("status") : "creating"
+        return Json {
+            ok: true,
+            item: makeResourceBase(
+                accountId,
+                "kapsule-cluster",
+                region + "/" + cluster.text("id"),
+                cName,
+                Json {
+                    name: cName,
+                    region,
+                    version: cVer,
+                    nodeType,
+                    nodeCount,
+                    status: cStatus
+                },
+                Json { clusterUrl: cluster.text("cluster_url") },
+                cluster.text("created_at"),
+                cluster.text("created_at")
+            )
+        }
+    }
+
+    updateInstance := (current: Json, fields: Json) => {
+        scoped := splitScoped(current.text("id"))
+        if !scoped.flag("ok") { return scoped }
+        zone := scoped.text("location")
+        id := scoped.text("id")
+        var body = Json {}
+        if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+        if fields.text("commercialType") != "" { body = body.set("commercial_type", jsonValue(fields.text("commercialType"))) }
+        if fields.get("protected").exists() { body = body.set("protected", jsonValue(fields.text("protected") == "true")) }
+        if fields.get("tags").exists() { body = body.set("tags", jsonValue(splitTags(fields.text("tags")))) }
+        res := scwPatch(secretKey, http, "/instance/v1/zones/" + zone + "/servers/" + id, body)
+        if !res.flag("ok") { return res }
+        srv := res.get("body").get("server")
+        if srv.kind() == "object" {
+            return Json { ok: true, item: mapInstance(srv, zone, current.text("accountId")) }
+        }
+        return Json { ok: true, item: current }
+    }
+
+    updateRdbInstance := (current: Json, fields: Json) => {
+        scoped := splitScoped(current.text("id"))
+        if !scoped.flag("ok") { return scoped }
+        region := scoped.text("location")
+        id := scoped.text("id")
+        var failures: string[] = []
+        var latest = jsonValue(null)
+        if fields.text("name") != "" {
+            r := scwPatch(secretKey, http, "/rdb/v1/regions/" + region + "/instances/" + id, Json { name: fields.text("name") })
+            if r.flag("ok") { latest = r.get("body") } else { failures.push("rename failed: " + r.text("error")) }
+        }
+        if fields.text("nodeType") != "" {
+            r := scwPost(secretKey, http, "/rdb/v1/regions/" + region + "/instances/" + id + "/upgrade", Json { node_type: fields.text("nodeType") })
+            if r.flag("ok") { latest = r.get("body") } else { failures.push("node type upgrade failed: " + r.text("error")) }
+        }
+        if fields.text("volumeSizeGb") != "" {
+            sizeBytes := parseNumOr(fields.get("volumeSizeGb"), 0) * 1000000000
+            r := scwPost(secretKey, http, "/rdb/v1/regions/" + region + "/instances/" + id + "/upgrade", Json { volume_size: sizeBytes })
+            if r.flag("ok") { latest = r.get("body") } else { failures.push("volume resize failed: " + r.text("error")) }
+        }
+        if failures.length > 0 {
+            return Json { ok: false, error: "Scaleway RDB update: " + join(failures, "; ") }
+        }
+        if latest.kind() == "object" {
+            return Json { ok: true, item: mapManagedDatabase(latest, region, current.text("accountId")) }
+        }
+        return Json { ok: true, item: current }
+    }
+
+    updateKapsuleCluster := (current: Json, fields: Json) => {
+        scoped := splitScoped(current.text("id"))
+        if !scoped.flag("ok") { return scoped }
+        region := scoped.text("location")
+        id := scoped.text("id")
+        var failures: string[] = []
+        if fields.text("version") != "" {
+            uRes := scwPost(
+                secretKey,
+                http,
+                "/k8s/v1/regions/" + region + "/clusters/" + id + "/upgrade",
+                Json { version: fields.text("version"), upgrade_pools: true }
+            )
+            if !uRes.flag("ok") {
+                failures.push("upgrade failed: " + uRes.text("error"))
+            }
+        }
+        if fields.text("nodeCount") != "" {
+            pRes := listAllPools(region, id)
+            if !pRes.flag("ok") {
+                failures.push("resize failed: " + pRes.text("error"))
+            } else {
+                pools := pRes.rows("items")
+                if pools.length == 0 {
+                    failures.push("resize failed: the cluster has no node pool")
+                } else {
+                    var others = 0
+                    var i = 1
+                    for i < pools.length {
+                        others = others + pools[i].num("size")
+                        i = i + 1
+                    }
+                    targetNodes := parseNumOr(fields.get("nodeCount"), -1)
+                    size := targetNodes - others
+                    if !finite(size) || size < 0 {
+                        failures.push("resize failed: the other pools already hold " + others + " nodes")
+                    } else {
+                        patchRes := scwPatch(
+                            secretKey,
+                            http,
+                            "/k8s/v1/regions/" + region + "/pools/" + pools[0].text("id"),
+                            Json { size }
+                        )
+                        if !patchRes.flag("ok") {
+                            failures.push("resize failed: " + patchRes.text("error"))
+                        }
+                    }
+                }
+            }
+        }
+        if failures.length > 0 {
+            return Json { ok: false, error: "Scaleway Kapsule update: " + join(failures, "; ") }
+        }
+        var nextFields = current.get("fields")
+        if fields.text("version") != "" {
+            nextFields = nextFields.set("version", jsonValue(fields.text("version")))
+            nextFields = nextFields.set("status", jsonValue("updating"))
+        }
+        if fields.text("nodeCount") != "" {
+            nextFields = nextFields.set("nodeCount", jsonValue(parseNumOr(fields.get("nodeCount"), 0)))
+        }
+        return Json {
+            ok: true,
+            item: current.set("fields", nextFields).set("updatedAt", jsonValue(isoFromMillis(now())))
+        }
+    }
+
+    getCockpitDataSource := (region: string, dsType: string) => {
+        cacheKey := dsType == "metrics" ? region : dsType + ":" + region
+        if cockpitDataSourceCache.has(cacheKey) {
+            return cockpitDataSourceCache.getOr(cacheKey, "")
+        }
+        qs := defaultProjectId != "" ?
+            "project_id=" + defaultProjectId + "&types=" + dsType + "&origin=scaleway" :
+            "types=" + dsType + "&origin=scaleway"
+        res := typedJsonRestFetch(
+            Json {
+                vendor: "Scaleway",
+                url: "https://api.scaleway.com/cockpit/v1/regions/" + region + "/data-sources?" + qs,
+                errorPath: "/cockpit/v1/regions/" + region + "/data-sources",
+                headers: Json { "X-Auth-Token": secretKey }
+            },
+            http
+        )
+        if !res.flag("ok") { return "" }
+        sources := res.get("body").rows("data_sources")
+        if sources.length == 0 { return "" }
+        dsUrl := sources[0].text("url")
+        if dsUrl != "" {
+            cockpitDataSourceCache.put(cacheKey, dsUrl)
+        }
+        return dsUrl
+    }
+
+    queryCockpitRange := (dsUrl: string, promql: string, startUnix: number, endUnix: number, label: string, unit: string) => {
+        if cockpitQueryToken == "" { return jsonValue(null) }
+        formBody := "query=" + pathEncode(promql) +
+            "&start=" + startUnix +
+            "&end=" + endUnix +
+            "&step=60s"
+        res := typedRestRequest(
+            Json {
+                vendor: "Scaleway",
+                url: dsUrl + "/prometheus/api/v1/query_range",
+                errorPath: "/prometheus/api/v1/query_range",
+                method: "POST",
+                bodyType: "application/x-www-form-urlencoded",
+                headers: Json { Authorization: "Bearer " + cockpitQueryToken },
+                body: formBody
+            },
+            http
+        )
+        if !res.flag("ok") { return jsonValue(null) }
+        results := res.get("body").get("data").rows("result")
+        if results.length == 0 { return jsonValue(null) }
+        values := results[0].rows("values")
+        if values.length == 0 { return jsonValue(null) }
+        var points: Json[] = []
+        for pair in values {
+            pairList := pair.list()
+            if pairList.length < 2 { continue }
+            tsSec := parseNumOr(pairList[0], 0)
+            valNum := parseNumOr(pairList[1], 0)
+            points.push(Json { timestamp: tsSec * 1000, value: valNum })
+        }
+        if points.length == 0 { return jsonValue(null) }
+        return Json { label, unit, points }
+    }
+
+    fetchRdbMetrics := (resourceId: string, timeRange: Json) => {
+        extId := externalIdOf(resourceId)
+        slash := indexOf(extId, "/")
+        if slash < 0 { return [] }
+        region := substring(extId, 0, slash)
+        instanceId := substring(extId, slash + 1, len(extId))
+        if region == "" || instanceId == "" { return [] }
+        nowMs := now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+            timeRange.num("startMs") :
+            nowMs - 3600000
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+            timeRange.num("endMs") :
+            nowMs
+        qs := "start_date=" + pathEncode(isoFromMillis(startMs)) + "&end_date=" + pathEncode(isoFromMillis(endMs))
+        res := scwGet(secretKey, http, "/rdb/v1/regions/" + region + "/instances/" + instanceId + "/metrics?" + qs)
+        if !res.flag("ok") { return [] }
+        timeseries := res.get("body").rows("timeseries")
+        var distinctNodes: string[] = []
+        for t in timeseries {
+            meta := t.get("metadata")
+            node := meta.kind() == "object" ? meta.text("node") : ""
+            if !includes(distinctNodes, node) { distinctNodes.push(node) }
+        }
+        var out: Json[] = []
+        for t in timeseries {
+            var points: Json[] = []
+            for p in t.rows("points") {
+                var pTs = -1
+                var pVal = 0
+                var hasVal = false
+                if p.kind() == "array" {
+                    pList := p.list()
+                    if pList.length >= 2 {
+                        pTs = parseRdbPointTimestamp(pList[0])
+                        vRes := tryParseNum(pList[1])
+                        if vRes.flag("ok") {
+                            pVal = vRes.num("value")
+                            hasVal = true
+                        }
+                    }
+                } else if p.kind() == "object" {
+                    pTs = parseRdbPointTimestamp(p.get("timestamp"))
+                    vRes := tryParseNum(p.get("value"))
+                    if vRes.flag("ok") {
+                        pVal = vRes.num("value")
+                        hasVal = true
+                    }
+                }
+                if pTs >= 0 && hasVal && finite(pVal) {
+                    points.push(Json { timestamp: pTs, value: pVal })
+                }
+            }
+            if points.length == 0 { continue }
+            meta := t.get("metadata")
+            node := meta.kind() == "object" ? meta.text("node") : ""
+            tName := t.text("name")
+            base := rdbMetricLabel(tName)
+            label := distinctNodes.length > 1 && node != "" ? base + " (" + node + ")" : base
+            out.push(Json {
+                label,
+                unit: rdbMetricUnit(tName),
+                points
+            })
+        }
+        return out
+    }
+
+    renderDetailInner := (resource: Json) => {
+        fields := resource.get("fields")
+        rtId := resource.text("resourceTypeId")
+        state := fields.text("state") != "" ? fields.text("state") : fields.text("status")
+        var statusKind = "info"
+        if state == "running" || state == "ready" {
+            statusKind = "healthy"
+        } else if state == "starting" || state == "stopping" || state == "provisioning" || state == "creating" {
+            statusKind = "provisioning"
+        } else if state == "stopped" || state == "error" || state == "locked" || state == "deleting" {
+            statusKind = "error"
+        }
+
+        loc := fields.text("zone") != "" ? fields.text("zone") : fields.text("region")
+        var headerActions: Json[] = [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+
+        if rtId == "instance" {
+            if state == "running" {
+                headerActions = [
+                    Json {
+                        kind: "action",
+                        label: "Back up",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "backup",
+                            confirmMessage: "Snapshot every volume of this instance into a new image? Snapshots are billed per GB until deleted.",
+                            successMessage: "Backup requested."
+                        }
+                    },
+                    Json {
+                        kind: "action",
+                        label: "Reboot",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "reboot",
+                            confirmMessage: "Reboot this instance?",
+                            successMessage: "Reboot requested."
+                        }
+                    },
+                    Json {
+                        kind: "action",
+                        label: "Stop in place",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "stop_in_place",
+                            confirmMessage: "Stop this instance but keep it allocated on its hypervisor? It boots faster afterwards, but compute keeps billing.",
+                            successMessage: "Stop in place requested."
+                        }
+                    },
+                    Json {
+                        kind: "action",
+                        label: "Power off",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "poweroff",
+                            confirmMessage: "Power off this instance? Compute billing stops while it is powered off; volumes and reserved IPs keep billing.",
+                            successMessage: "Power off requested."
+                        },
+                        variant: "danger"
+                    },
+                    Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+                ]
+            } else if state == "stopped" || state == "stopped in place" {
+                headerActions = [
+                    Json {
+                        kind: "action",
+                        label: "Back up",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "backup",
+                            confirmMessage: "Snapshot every volume of this instance into a new image? Snapshots are billed per GB until deleted.",
+                            successMessage: "Backup requested."
+                        }
+                    },
+                    Json {
+                        kind: "action",
+                        label: "Power on",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "poweron",
+                            successMessage: "Power on requested."
+                        }
+                    },
+                    Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+                ]
+            } else {
+                headerActions = [
+                    Json {
+                        kind: "action",
+                        label: "Back up",
+                        action: Json {
+                            "type": "plugin-action",
+                            actionId: "backup",
+                            confirmMessage: "Snapshot every volume of this instance into a new image? Snapshots are billed per GB until deleted.",
+                            successMessage: "Backup requested."
+                        }
+                    },
+                    Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+                ]
+            }
+        } else if rtId == "serverless-container" {
+            headerActions = [
+                Json {
+                    kind: "action",
+                    label: "Redeploy",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "redeploy",
+                        confirmMessage: "Redeploy this container? Running instances are replaced.",
+                        successMessage: "Redeploy requested."
+                    }
+                },
+                Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+            ]
+        } else if rtId == "serverless-function" {
+            headerActions = [
+                Json {
+                    kind: "action",
+                    label: "Deploy",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "deploy",
+                        successMessage: "Deploy requested."
+                    }
+                },
+                Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+            ]
+        }
+
+        var detail = Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle([rtId, loc]),
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: labeledFieldItems(fields, resourceTypes, rtId)
+                        }
+                    ]
+                }
+            ],
+            headerActions
+        }
+
+        if rtId == "object-storage-bucket" {
+            bucketName := fields.text("name")
+            if bucketName != "" {
+                detail = detail.set("storageBrowser", Json { bucketName })
+                detail = detail.set("bucketPolicyEditor", Json {
+                    bucketArn: "arn:aws:s3:::" + bucketName,
+                    bucketName,
+                    vendor: "scaleway-os"
+                })
+            }
+        } else {
+            detail = detail.set("status", Json { kind: "status-dot", status: statusKind })
+        }
+
+        if isLogType(rtId) {
+            detail = detail.set("logs", Json { defaultTailLines: 200 })
+        }
+
+        return detail
+    }
+
+    // ── Exported client methods ──────────────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "nodeHourlyRates" {
+            return ClientReply.Ok(jsonValue(""))
+        }
+
+        if typeId == "kapsule-cluster" && outputKey == "kubeconfig" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwGetText(
+                secretKey,
+                http,
+                "/k8s/v1/regions/" + scoped.text("location") + "/clusters/" + scoped.text("id") + "/kubeconfig"
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            raw := res.text("body")
+            parsed := readJson(raw)
+            if parsed.kind() == "object" {
+                contentVal := parsed.get("content")
+                if contentVal.kind() == "string" {
+                    decoded := fromBase64(contentVal.asText())
+                    return ClientReply.Ok(jsonValue(decoded.present() ? decoded.text() : ""))
+                }
+                return ClientReply.Ok(jsonValue(""))
+            }
+            return ClientReply.Ok(jsonValue(raw))
+        }
+
+        if typeId == "rdb-instance" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwGet(
+                secretKey,
+                http,
+                "/rdb/v1/regions/" + scoped.text("location") + "/instances/" + scoped.text("id")
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            eps := res.get("body").rows("endpoints")
+            ep := eps.length > 0 ? eps[0] : Json {}
+            if outputKey == "host" {
+                ip := ep.text("ip")
+                return ClientReply.Ok(jsonValue(ip != "" ? ip : ep.text("hostname")))
+            }
+            if outputKey == "port" {
+                return ClientReply.Ok(jsonValue(ep.get("port").present() ? ep.text("port") : ""))
+            }
+            if outputKey == "username" { return ClientReply.Ok(jsonValue("")) }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue("")) }
+            if outputKey == "dbName" { return ClientReply.Ok(jsonValue("rdb")) }
+        }
+
+        if typeId == "object-storage-bucket" {
+            if outputKey == "endpoint" {
+                rRes := getResourceInternal(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                reg := rRes.get("item").get("fields").text("region")
+                return ClientReply.Ok(jsonValue("https://s3." + (reg != "" ? reg : "fr-par") + ".scw.cloud"))
+            }
+            if outputKey == "accessKeyId" { return ClientReply.Ok(jsonValue(accessKey)) }
+            if outputKey == "secretAccessKey" { return ClientReply.Ok(jsonValue(secretKey)) }
+        }
+
+        if isSimpleOutputType(typeId) {
+            rRes := getResourceInternal(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            val := rRes.get("item").get("resolvedOutputs").get(outputKey)
+            if val.exists() { return ClientReply.Ok(jsonValue(val.asText())) }
+        }
+
+        return ClientReply.Err("Scaleway plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+        if typeId == "instance" { return ClientReply.Ok(getInstanceCreateConfig()) }
+
+        if typeId == "flexible-ip" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "zone",
+                        label: "Zone",
+                        kind: "region-picker",
+                        required: true,
+                        regions: zoneOptions(scwZones()),
+                        defaultValue: "fr-par-1"
+                    },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "routed_ipv4",
+                        options: [
+                            Json { id: "routed_ipv4", label: "IPv4" },
+                            Json { id: "routed_ipv6", label: "IPv6 (/64)" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "load-balancer" {
+            return ClientReply.Ok(loadBalancerCreateConfig(secretKey, http, zoneOptions(scwZones())))
+        }
+
+        if typeId == "private-network" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: regionOptions(),
+                        defaultValue: "fr-par"
+                    },
+                    Json {
+                        key: "subnets",
+                        label: "Subnets",
+                        kind: "string-list",
+                        required: false,
+                        description: "Private CIDR ranges, e.g. 172.16.0.0/22. Leave empty to let Scaleway pick one"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "registry-namespace" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Lowercase letters, digits and hyphens; unique across Scaleway"
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: regionOptions(),
+                        defaultValue: "fr-par"
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "isPublic",
+                        label: "Visibility",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Private" },
+                            Json { id: "true", label: "Public (anyone can pull)" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "dns-zone" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "domain",
+                        label: "Domain",
+                        kind: "text",
+                        required: true,
+                        placeholder: "example.com",
+                        description: "A domain registered with Scaleway or an external domain you added"
+                    },
+                    Json {
+                        key: "subdomain",
+                        label: "Subdomain",
+                        kind: "text",
+                        required: true,
+                        description: "Creates the zone <subdomain>.<domain>"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "dns-record" {
+            return ClientReply.Ok(dnsRecordCreateConfig(secretKey, defaultProjectId, http, parentId))
+        }
+
+        if typeId == "kapsule-cluster" { return ClientReply.Ok(getKapsuleCreateConfig()) }
+        if typeId == "rdb-instance" { return ClientReply.Ok(getRdbCreateConfig()) }
+
+        if typeId == "object-storage-bucket" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Bucket Name", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: regionOptions(),
+                        defaultValue: "fr-par"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "block-volume" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Volume Name", kind: "text", required: true },
+                    Json {
+                        key: "zone",
+                        label: "Zone",
+                        kind: "region-picker",
+                        required: true,
+                        regions: zoneOptions(scwBlockZones()),
+                        defaultValue: "fr-par-1"
+                    },
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 1,
+                        maxGb: 10000,
+                        defaultGb: 100,
+                        stepGb: 1
+                    },
+                    Json {
+                        key: "perfIops",
+                        label: "Performance (IOPS)",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "5000",
+                        options: [
+                            Json { id: "5000", label: "5,000 IOPS" },
+                            Json { id: "15000", label: "15,000 IOPS" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("No create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+        if typeId == "instance" {
+            res := createInstance(accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+
+        if typeId == "flexible-ip" {
+            zone := fields.text("zone") != "" ? fields.text("zone") : "fr-par-1"
+            var body = Json {
+                "type": fields.text("type") != "" ? fields.text("type") : "routed_ipv4"
+            }
+            if defaultProjectId != "" { body = body.set("project", jsonValue(defaultProjectId)) }
+            cRes := scwPost(secretKey, http, "/instance/v1/zones/" + zone + "/ips", body)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            ipObj := cRes.get("body").get("ip")
+            if ipObj.kind() != "object" { return ClientReply.Err("Scaleway plugin: createIp returned no IP", 0) }
+            return ClientReply.Ok(mapFlexibleIp(ipObj, zone, accountId))
+        }
+
+        if typeId == "load-balancer" {
+            res := createLoadBalancer(secretKey, defaultProjectId, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "private-network" {
+            res := createPrivateNetwork(secretKey, defaultProjectId, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "registry-namespace" {
+            res := createRegistryNamespace(secretKey, defaultProjectId, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "dns-zone" {
+            res := createDnsZone(secretKey, defaultProjectId, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "dns-record" {
+            res := createDnsRecord(secretKey, http, accountId, fields, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "kapsule-cluster" {
+            res := createKapsuleCluster(accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+
+        if typeId == "rdb-instance" {
+            region := fields.text("region") != "" ? fields.text("region") : "fr-par"
+            engine := fields.text("engine") != "" ? fields.text("engine") : "PostgreSQL-16"
+            nodeType := fields.text("nodeType") != "" ? fields.text("nodeType") : "DB-DEV-S"
+            var body = Json {
+                name: fields.text("name"),
+                engine,
+                node_type: nodeType,
+                is_ha_cluster: fields.text("isHaCluster") == "true",
+                disable_backup: fields.text("disableBackup") == "true",
+                user_name: fields.text("userName") != "" ? fields.text("userName") : "admin",
+                password: fields.text("password"),
+                volume_size: 0,
+                backup_same_region: false
+            }
+            if defaultProjectId != "" { body = body.set("project_id", jsonValue(defaultProjectId)) }
+            cRes := scwPost(secretKey, http, "/rdb/v1/regions/" + region + "/instances", body)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            created := cRes.get("body")
+            dash := indexOf(engine, "-")
+            engineName := dash >= 0 ? substring(engine, 0, dash) : engine
+            engineVersion := dash >= 0 ? substring(engine, dash + 1, len(engine)) : ""
+            return ClientReply.Ok(makeResourceBase(
+                accountId,
+                "rdb-instance",
+                region + "/" + created.text("id"),
+                created.text("name"),
+                Json {
+                    name: created.text("name"),
+                    engine: engineName,
+                    engineVersion,
+                    region,
+                    nodeType,
+                    status: created.text("status") != "" ? created.text("status") : "provisioning"
+                },
+                Json {},
+                created.text("created_at"),
+                created.text("created_at")
+            ))
+        }
+
+        if typeId == "object-storage-bucket" {
+            region := fields.text("region") != "" ? fields.text("region") : "fr-par"
+            bucketName := fields.text("name")
+            s3Res := objectStorageFetch("PUT", bucketName + ".s3." + region + ".scw.cloud", "/", region)
+            if !s3Res.flag("ok") { return ClientReply.Err(s3Res.text("error"), s3Res.num("status")) }
+            return ClientReply.Ok(makeResourceBase(
+                accountId,
+                "object-storage-bucket",
+                region + "/" + bucketName,
+                bucketName,
+                Json { name: bucketName, region },
+                Json { endpoint: "https://s3." + region + ".scw.cloud" },
+                "",
+                ""
+            ))
+        }
+
+        if typeId == "block-volume" {
+            zone := fields.text("zone") != "" ? fields.text("zone") : "fr-par-1"
+            sizeGb := parseNumOr(fields.get("sizeGb"), 100)
+            perfIops := parseNumOr(fields.get("perfIops"), 5000)
+            var body = Json {
+                name: fields.text("name"),
+                perf_iops: perfIops,
+                from_empty: Json { size: sizeGb * 1000000000 }
+            }
+            if defaultProjectId != "" { body = body.set("project_id", jsonValue(defaultProjectId)) }
+            cRes := scwPost(secretKey, http, "/block/v1/zones/" + zone + "/volumes", body)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            created := cRes.get("body")
+            vName := created.text("name") != "" ? created.text("name") : fields.text("name")
+            return ClientReply.Ok(makeResourceBase(
+                accountId,
+                "block-volume",
+                zone + "/" + created.text("id"),
+                vName != "" ? vName : created.text("id"),
+                Json {
+                    name: vName,
+                    zone,
+                    sizeGb: round(created.num("size") / 1000000000),
+                    perfIops: "" + perfIops,
+                    status: created.text("status") != "" ? created.text("status") : "creating",
+                    attachedInstanceId: ""
+                },
+                Json {},
+                created.text("created_at"),
+                isoFromMillis(now())
+            ))
+        }
+
+        return ClientReply.Err("Scaleway plugin: createResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        curRes := getResourceInternal(typeId, resourceId, accountId)
+        if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+        current := curRes.get("item")
+
+        if typeId == "instance" {
+            res := updateInstance(current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "rdb-instance" {
+            res := updateRdbInstance(current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "kapsule-cluster" {
+            res := updateKapsuleCluster(current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "flexible-ip" {
+            scoped := splitScoped(current.text("id"))
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            zone := scoped.text("location")
+            id := scoped.text("id")
+            var body = Json {}
+            if fields.get("reverse").exists() {
+                rev := fields.text("reverse")
+                body = body.set("reverse", rev != "" ? jsonValue(rev) : jsonValue(null))
+            }
+            if fields.get("tags").exists() {
+                body = body.set("tags", jsonValue(splitTags(fields.text("tags"))))
+            }
+            res := scwPatch(secretKey, http, "/instance/v1/zones/" + zone + "/ips/" + id, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            ipObj := res.get("body").get("ip")
+            if ipObj.kind() == "object" {
+                return ClientReply.Ok(mapFlexibleIp(ipObj, zone, accountId))
+            }
+            return ClientReply.Ok(current)
+        }
+        if typeId == "load-balancer" {
+            res := updateLoadBalancer(secretKey, http, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "private-network" {
+            res := renamePrivateNetwork(secretKey, http, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "serverless-container" {
+            res := updateContainer(secretKey, http, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "serverless-function" {
+            res := updateFunction(secretKey, http, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "registry-namespace" {
+            res := updateRegistryNamespace(secretKey, http, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "dns-record" {
+            res := updateDnsRecord(secretKey, http, current, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        return ClientReply.Err("Scaleway plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        if typeId == "instance" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwPost(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + scoped.text("location") + "/servers/" + scoped.text("id") + "/action",
+                Json { action: "terminate" }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "kapsule-cluster" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwDelete(
+                secretKey,
+                http,
+                "/k8s/v1/regions/" + scoped.text("location") + "/clusters/" + scoped.text("id") + "?with_additional_resources=true"
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "rdb-instance" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwDelete(
+                secretKey,
+                http,
+                "/rdb/v1/regions/" + scoped.text("location") + "/instances/" + scoped.text("id")
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "object-storage-bucket" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            region := scoped.text("location")
+            bucketName := scoped.text("id")
+            res := objectStorageFetch("DELETE", bucketName + ".s3." + region + ".scw.cloud", "/", region)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "block-volume" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwDelete(
+                secretKey,
+                http,
+                "/block/v1/zones/" + scoped.text("location") + "/volumes/" + scoped.text("id")
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "flexible-ip" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := scwDelete(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + scoped.text("location") + "/ips/" + scoped.text("id")
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "load-balancer" {
+            res := deleteLoadBalancer(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "private-network" {
+            res := deletePrivateNetwork(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "serverless-container" {
+            res := deleteContainer(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "serverless-function" {
+            res := deleteFunction(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "registry-namespace" {
+            res := deleteRegistryNamespace(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "secret" {
+            res := deleteSecret(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "dns-zone" {
+            res := deleteDnsZone(secretKey, defaultProjectId, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "dns-record" {
+            res := deleteDnsRecord(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Scaleway plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+
+        if typeId == "instance" && isInstanceAction(actionId) {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            var body = Json { action: actionId }
+            if actionId == "backup" {
+                stamp := replace(substring(isoFromMillis(now()), 0, 19), ":", "-")
+                body = body.set("name", jsonValue("infrawrench-" + stamp))
+            }
+            res := scwPost(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + scoped.text("location") + "/servers/" + scoped.text("id") + "/action",
+                body
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "serverless-container" && actionId == "redeploy" {
+            res := redeployContainer(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "serverless-function" && actionId == "deploy" {
+            res := deployFunction(secretKey, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Scaleway plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resObj := opts.get("resource")
+        var rtId = opts.text("resourceTypeId")
+        if rtId == "" { rtId = opts.text("typeId") }
+        if rtId == "" { rtId = resObj.text("resourceTypeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        if resourceId == "" { resourceId = resObj.text("id") }
+        var accountId = opts.text("accountId")
+        if accountId == "" { accountId = resObj.text("accountId") }
+
+        rRes := getResourceInternal(rtId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        resource := rRes.get("item")
+        f := resource.get("fields")
+        ro := resource.get("resolvedOutputs")
+
+        if rtId == "instance" {
+            state := f.text("state") != "" ? f.text("state") : "unknown"
+            variant := state == "running" ? "status-healthy" : (state == "stopped" || state == "off" ? "status-error" : "status-degraded")
+            var stats: Json[] = [
+                Json { label: "State", value: state, variant },
+                Json { label: "Type", value: f.text("commercialType") },
+                Json { label: "Zone", value: f.text("zone") }
+            ]
+            if ro.text("publicIp") != "" {
+                stats.push(Json { label: "Public IP", value: ro.text("publicIp") })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "kapsule-cluster" {
+            status := f.text("status") != "" ? f.text("status") : "unknown"
+            variant := status == "ready" || status == "running" ? "status-healthy" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: status, variant },
+                Json { label: "Version", value: f.text("version") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Nodes", value: "" + f.num("nodeCount") }
+            ]))
+        }
+        if rtId == "rdb-instance" {
+            status := f.text("status") != "" ? f.text("status") : "unknown"
+            variant := status == "ready" || status == "running" ? "status-healthy" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: status, variant },
+                Json { label: "Engine", value: f.text("engine") },
+                Json { label: "Node Type", value: f.text("nodeType") },
+                Json { label: "Region", value: f.text("region") }
+            ]))
+        }
+        if rtId == "object-storage-bucket" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Name", value: f.text("name") },
+                Json { label: "Region", value: f.text("region") }
+            ]))
+        }
+        if rtId == "load-balancer" {
+            ip := ro.text("ipv4") != "" ? ro.text("ipv4") : ro.text("ipv6")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "Status",
+                    value: f.text("status"),
+                    variant: f.text("status") == "ready" ? "status-healthy" : "status-degraded"
+                },
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Frontends", value: "" + f.num("frontendCount") },
+                Json { label: "Backends", value: "" + f.num("backendCount") },
+                Json { label: "IP", value: ip }
+            ]))
+        }
+        if rtId == "flexible-ip" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Address", value: f.text("address") },
+                Json { label: "State", value: f.text("state") },
+                Json { label: "Zone", value: f.text("zone") }
+            ]))
+        }
+        if rtId == "serverless-container" || rtId == "serverless-function" {
+            status := f.text("status")
+            variant := status == "ready" ? "status-healthy" : (status == "error" ? "status-error" : "status-degraded")
+            var stats: Json[] = [
+                Json { label: "Status", value: status, variant },
+                Json { label: "Scale", value: "" + f.num("minScale") + "-" + f.num("maxScale") },
+                Json { label: "Memory", value: "" + f.num("memoryMb") + " MB" }
+            ]
+            if ro.text("endpoint") != "" {
+                stats.push(Json { label: "Endpoint", value: ro.text("endpoint") })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "registry-namespace" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Images", value: "" + f.num("imageCount") },
+                Json { label: "Size", value: "" + f.num("sizeGb") + " GB" },
+                Json { label: "Visibility", value: f.flag("isPublic") ? "Public" : "Private" }
+            ]))
+        }
+        if rtId == "dns-zone" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: f.text("status") },
+                Json { label: "Nameservers", value: f.text("nameservers") }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchScalewayCostData(secretKey, defaultProjectId, http, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resObj := opts.get("resource")
+        var rtId = opts.text("resourceTypeId")
+        if rtId == "" { rtId = opts.text("typeId") }
+        if rtId == "" { rtId = resObj.text("resourceTypeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        if resourceId == "" { resourceId = resObj.text("id") }
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+        if rtId == "rdb-instance" {
+            return ClientReply.Ok(jsonValue(fetchRdbMetrics(resourceId, timeRange)))
+        }
+        if cockpitQueryToken == "" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+
+        nowMs := now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+            timeRange.num("startMs") :
+            nowMs - 3600000
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+            timeRange.num("endMs") :
+            nowMs
+        startUnix := floor(startMs / 1000)
+        endUnix := floor(endMs / 1000)
+
+        if rtId == "instance" {
+            extId := externalIdOf(resourceId)
+            slash := indexOf(extId, "/")
+            if slash < 0 { return ClientReply.Ok(jsonValue([])) }
+            zone := substring(extId, 0, slash)
+            serverId := substring(extId, slash + 1, len(extId))
+            if zone == "" || serverId == "" { return ClientReply.Ok(jsonValue([])) }
+            region := regionFromZone(zone)
+            dsUrl := getCockpitDataSource(region, "metrics")
+            if dsUrl == "" { return ClientReply.Ok(jsonValue([])) }
+
+            queries := [
+                Json {
+                    promql: "100 * rate(instance_server_cpu_seconds_total{resource_id=\"" + serverId + "\"}[1m]) / instance_server_vcpu_count{resource_id=\"" + serverId + "\"}",
+                    label: "CPU Usage",
+                    unit: "%"
+                },
+                Json {
+                    promql: "rate(instance_server_network_bytes_total{resource_id=\"" + serverId + "\",direction=\"rx\"}[1m])",
+                    label: "Network In",
+                    unit: "bytes/s"
+                },
+                Json {
+                    promql: "rate(instance_server_network_bytes_total{resource_id=\"" + serverId + "\",direction=\"tx\"}[1m])",
+                    label: "Network Out",
+                    unit: "bytes/s"
+                }
+            ]
+            var out: Json[] = []
+            for q in queries {
+                s := queryCockpitRange(dsUrl, q.text("promql"), startUnix, endUnix, q.text("label"), q.text("unit"))
+                if s.present() { out.push(s) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if rtId == "kapsule-cluster" {
+            extId := externalIdOf(resourceId)
+            slash := indexOf(extId, "/")
+            if slash < 0 { return ClientReply.Ok(jsonValue([])) }
+            region := substring(extId, 0, slash)
+            clusterId := substring(extId, slash + 1, len(extId))
+            if region == "" || clusterId == "" { return ClientReply.Ok(jsonValue([])) }
+            dsUrl := getCockpitDataSource(region, "metrics")
+            if dsUrl == "" { return ClientReply.Ok(jsonValue([])) }
+
+            cRes := scwGet(secretKey, http, "/k8s/v1/regions/" + region + "/clusters/" + clusterId)
+            if !cRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            clusterName := cRes.get("body").text("name")
+            if clusterName == "" { return ClientReply.Ok(jsonValue([])) }
+            byName := "resource_name=\"" + clusterName + "\""
+            apiServer := "component=\"api-server\"," + byName
+
+            queries := [
+                Json { promql: "sum(kubernetes_cluster_k8s_shoot_nodes{" + byName + "})", label: "Nodes", unit: "count" },
+                Json { promql: "sum(kubernetes_cluster_k8s_shoot_nodes_ready{" + byName + "})", label: "Nodes Ready", unit: "count" },
+                Json { promql: "sum(kubernetes_cluster_k8s_shoot_nodes_pods_usage_total{" + byName + "})", label: "Pods Running", unit: "count" },
+                Json {
+                    promql: "100 * max(kubernetes_cluster_k8s_shoot_controlplane_cpu_usage{" + apiServer + "}) / sum(kubernetes_cluster_k8s_shoot_controlplane_cpu_limit{" + apiServer + "})",
+                    label: "API Server CPU",
+                    unit: "%"
+                },
+                Json {
+                    promql: "100 * max(kubernetes_cluster_k8s_shoot_controlplane_memory_usage_bytes{" + apiServer + "}) / sum(kubernetes_cluster_k8s_shoot_controlplane_memory_limit_bytes{" + apiServer + "})",
+                    label: "API Server Memory",
+                    unit: "%"
+                }
+            ]
+            var out: Json[] = []
+            for q in queries {
+                s := queryCockpitRange(dsUrl, q.text("promql"), startUnix, endUnix, q.text("label"), q.text("unit"))
+                if s.present() { out.push(s) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if rtId == "serverless-function" || rtId == "serverless-container" {
+            extId := externalIdOf(resourceId)
+            slash := indexOf(extId, "/")
+            if slash < 0 { return ClientReply.Ok(jsonValue([])) }
+            region := substring(extId, 0, slash)
+            id := substring(extId, slash + 1, len(extId))
+            if region == "" || id == "" { return ClientReply.Ok(jsonValue([])) }
+            dsUrl := getCockpitDataSource(region, "metrics")
+            if dsUrl == "" { return ClientReply.Ok(jsonValue([])) }
+
+            prefix := rtId == "serverless-function" ? "serverless_function" : "serverless_container"
+            sel := "{resource_id=\"" + id + "\"}"
+            queries := [
+                Json { promql: "avg(" + prefix + "_cpu_usage_ratio" + sel + ")", label: "CPU Usage", unit: "%" },
+                Json { promql: "avg(" + prefix + "_memory_usage_bytes" + sel + ")", label: "Memory Usage", unit: "bytes" },
+                Json {
+                    promql: "100 * sum(" + prefix + "_memory_usage_bytes" + sel + ") / sum(" + prefix + "_memory_limit_bytes" + sel + ")",
+                    label: "Memory Utilization",
+                    unit: "%"
+                },
+                Json { promql: "count(" + prefix + "_memory_usage_bytes" + sel + ")", label: "Instances", unit: "count" }
+            ]
+            var out: Json[] = []
+            for q in queries {
+                s := queryCockpitRange(dsUrl, q.text("promql"), startUnix, endUnix, q.text("label"), q.text("unit"))
+                if s.present() { out.push(s) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        empty := (text: string) => Json { text, containers: [], activeContainer: "" }
+        if !isLogType(typeId) { return ClientReply.Ok(empty("")) }
+        if cockpitQueryToken == "" {
+            return ClientReply.Ok(empty("Logs are read from Scaleway Cockpit. Add a Cockpit token with logs query access to this account's credentials to see them here.\n"))
+        }
+        extId := externalIdOf(resourceId)
+        slash := indexOf(extId, "/")
+        if slash < 0 { return ClientReply.Ok(empty("")) }
+        region := substring(extId, 0, slash)
+        id := substring(extId, slash + 1, len(extId))
+        if region == "" || id == "" { return ClientReply.Ok(empty("")) }
+
+        dsUrl := getCockpitDataSource(region, "logs")
+        if dsUrl == "" {
+            return ClientReply.Ok(empty("No Scaleway logs data source found in Cockpit for this region.\n"))
+        }
+
+        tailRaw := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        limit := min(max(trunc(tailRaw), 1), 5000)
+        endMs := trunc(now())
+        startMs := endMs - 86400000
+        endNsStr := "" + endMs + "000000"
+        startNsStr := "" + startMs + "000000"
+
+        qs := "query=" + pathEncode("{resource_id=\"" + id + "\"}") +
+            "&limit=" + limit +
+            "&start=" + startNsStr +
+            "&end=" + endNsStr +
+            "&direction=backward"
+        res := typedJsonRestFetch(
+            Json {
+                vendor: "Scaleway",
+                url: dsUrl + "/loki/api/v1/query_range?" + qs,
+                errorPath: "/loki/api/v1/query_range",
+                headers: Json { Authorization: "Bearer " + cockpitQueryToken }
+            },
+            http
+        )
+        if !res.flag("ok") {
+            return ClientReply.Ok(empty("Could not read logs from Cockpit: " + res.text("error") + "\n"))
+        }
+
+        var entries: Json[] = []
+        for stream in res.get("body").get("data").rows("result") {
+            for pair in stream.rows("values") {
+                pairList := pair.list()
+                if pairList.length < 2 { continue }
+                nsStr := pairList[0].asText()
+                line := pairList[1].asText()
+                entries.push(Json {
+                    sortKey: padStart(nsStr, 24, "0"),
+                    nsStr,
+                    line
+                })
+            }
+        }
+        ordered := sorted(entries, (a: Json, b: Json) => compareText(a.text("sortKey"), b.text("sortKey")))
+        startIdx := ordered.length > limit ? ordered.length - limit : 0
+        var lines: string[] = []
+        var i = startIdx
+        for i < ordered.length {
+            e := ordered[i]
+            nsStr := e.text("nsStr")
+            msStr := len(nsStr) > 6 ? substring(nsStr, 0, len(nsStr) - 6) : "0"
+            msVal := parseNumOr(jsonValue(msStr), 0)
+            lines.push(isoFromMillis(msVal) + "  " + e.text("line"))
+            i = i + 1
+        }
+        text := lines.length > 0 ? join(lines, "\n") + "\n" : "No log lines in Cockpit for the last 24 hours.\n"
+        return ClientReply.Ok(empty(text))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderDetailInner(resource)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 3600000))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        fields := resource.get("fields")
+        state := fields.text("state") != "" ? fields.text("state") : fields.text("status")
+        var status = "info"
+        if state == "running" || state == "ready" {
+            status = "healthy"
+        } else if state == "starting" || state == "stopping" || state == "provisioning" {
+            status = "provisioning"
+        } else if state == "stopped" || state == "error" || state == "locked" {
+            status = "error"
+        }
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status }
+        }
+    }
+
+    listStorageObjectsFn := (bucket: string, prefixArg: Json) => {
+        prefix := prefixArg.present() && prefixArg.kind() == "string" ? prefixArg.asText() : ""
+        cfgRes := getObjectStorageConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedListS3Objects(cfgRes.get("cfg"), bucket, prefix, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("objects"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchPriceCatalog", (args: Json[]) => {
+        request := args.length > 0 ? args[0] : Json {}
+        res := fetchScalewayPriceCatalog(secretKey, http, request)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "block-volume" && targetTypeId == "instance" {
+            vRes := getResourceInternal(sourceTypeId, sourceResourceId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            iRes := getResourceInternal(targetTypeId, targetResourceId, accountId)
+            if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+            volume := vRes.get("item")
+            instance := iRes.get("item")
+            volZone := volume.get("fields").text("zone")
+            instZone := instance.get("fields").text("zone")
+            if volZone != "" && instZone != "" && volZone != instZone {
+                return ClientReply.Err("Volume zone " + volZone + " does not match instance zone " + instZone + ". Block volumes must be in the same AZ as the instance.", 0)
+            }
+            instExt := instance.text("externalId")
+            instSlash := lastIndexOf(instExt, "/")
+            serverId := instSlash >= 0 ? substring(instExt, instSlash + 1, len(instExt)) : instExt
+            volExt := volume.text("externalId")
+            volSlash := lastIndexOf(volExt, "/")
+            volumeId := volSlash >= 0 ? substring(volExt, volSlash + 1, len(volExt)) : volExt
+            if serverId == "" || volumeId == "" || instZone == "" {
+                return ClientReply.Err("Cannot determine zone/instance/volume id for attachment", 0)
+            }
+            attRes := scwPost(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + instZone + "/servers/" + serverId + "/attach-volume",
+                Json { volume_id: volumeId }
+            )
+            if !attRes.flag("ok") { return ClientReply.Err(attRes.text("error"), attRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        if sourceTypeId == "flexible-ip" && targetTypeId == "instance" {
+            iRes := getResourceInternal(targetTypeId, targetResourceId, accountId)
+            if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+            instance := iRes.get("item")
+            ipScoped := splitScoped(sourceResourceId)
+            if !ipScoped.flag("ok") { return ClientReply.Err(ipScoped.text("error"), 0) }
+            ipZone := ipScoped.text("location")
+            instZone := instance.get("fields").text("zone")
+            if instZone != "" && instZone != ipZone {
+                return ClientReply.Err("Flexible IP zone " + ipZone + " does not match instance zone " + instZone + ".", 0)
+            }
+            instExt := instance.text("externalId")
+            instSlash := lastIndexOf(instExt, "/")
+            serverId := instSlash >= 0 ? substring(instExt, instSlash + 1, len(instExt)) : instExt
+            if serverId == "" { return ClientReply.Err("Cannot determine instance id for the flexible IP", 0) }
+            updRes := scwPatch(
+                secretKey,
+                http,
+                "/instance/v1/zones/" + ipZone + "/ips/" + ipScoped.text("id"),
+                Json { server: serverId }
+            )
+            if !updRes.flag("ok") { return ClientReply.Err(updRes.text("error"), updRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Scaleway plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        cfgRes := getObjectStorageConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            contentType = file.text("type") != "" ? file.text("type") : file.text("contentType")
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        res := typedUploadS3Object(cfgRes.get("cfg"), bucket, key, bodyBase64, contentType, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        cfgRes := getObjectStorageConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedMakeS3Folder(cfgRes.get("cfg"), bucket, key, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        cfgRes := getObjectStorageConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedDeleteS3Object(cfgRes.get("cfg"), bucket, key, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId != "object-storage-bucket" {
+            return ClientReply.Err("Scaleway plugin: getManifest not supported for type \"" + typeId + "\"", 0)
+        }
+        extId := externalIdOf(resourceId)
+        slash := indexOf(extId, "/")
+        bucket := slash >= 0 ? substring(extId, slash + 1, len(extId)) : extId
+        cfgRes := getObjectStorageConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedGetS3BucketPolicy(cfgRes.get("cfg"), bucket, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        raw := res.text("policy")
+        if raw == "" { return ClientReply.Ok(jsonValue("")) }
+        parsed := readJson(raw)
+        return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : raw))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifest := args.length > 2 ? args[2].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId != "object-storage-bucket" {
+            return ClientReply.Err("Scaleway plugin: applyManifest not supported for type \"" + typeId + "\"", 0)
+        }
+        extId := externalIdOf(resourceId)
+        slash := indexOf(extId, "/")
+        bucket := slash >= 0 ? substring(extId, slash + 1, len(extId)) : extId
+        cfgRes := getObjectStorageConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedPutS3BucketPolicy(cfgRes.get("cfg"), bucket, manifest, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := scalewayCiPreflight(secretKey, defaultProjectId, accessKey, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := scalewayCiStart(secretKey, defaultProjectId, accessKey, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := scalewayCiStatus(secretKey, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        delayMs := args.length > 1 && args[1].kind() == "number" ? args[1].asNum() : 5000
+        res := scalewayCiTeardownWithDelay(secretKey, http, handle, delayMs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        rawRegions := args.length > 1 ? args[1].list() : []
+        var regions: string[] = []
+        for r in rawRegions {
+            s := r.asText()
+            if s != "" { regions.push(s) }
+        }
+        res := scalewayCiListTagged(secretKey, defaultProjectId, accessKey, http, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}

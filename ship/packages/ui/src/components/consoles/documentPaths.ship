@@ -1,0 +1,33 @@
+import { indexOf, lastIndexOf, len, substring } from "std/str"
+
+const MARK = "/documents/"
+
+// How commands name a document: its path below its database, or, in a table,
+// its key. "" when it has neither.
+export func documentPath(doc: Json, table: bool) string {
+    name := doc.text("_name")
+    if table { return name }
+    at := indexOf(name, MARK)
+    return at < 0 ? "" : substring(name, at + len(MARK), len(name))
+}
+
+export func documentId(doc: Json, table: bool) string {
+    name := doc.text("_name")
+    if table { return name }
+    return substring(name, lastIndexOf(name, "/") + 1, len(name))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_document_is_named_by_the_end_of_its_path() {
+        doc := Json { _name: "projects/p/databases/(default)/documents/users/ada/pets/rex" }
+        assertEq(documentPath(doc, false), "users/ada/pets/rex")
+        assertEq(documentId(doc, false), "rex")
+        assertEq(documentPath(Json { _name: "rex" }, false), "")
+        assertEq(documentPath(Json { _name: "a/b::7" }, true), "a/b::7")
+        assertEq(documentId(Json { _name: "a/b::7" }, true), "a/b::7")
+    }
+}

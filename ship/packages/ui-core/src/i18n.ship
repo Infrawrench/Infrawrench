@@ -1,0 +1,11 @@
+import { embed } from "std/embed"
+import { registerUiTranslations, setUiLocale } from "std/intl"
+
+export func initI18n(initialLocale: string) {
+    registerUiTranslations("es", embed("./locales/es.tsv"))
+    registerUiTranslations("fr", embed("./locales/fr.tsv"))
+    registerUiTranslations("de", embed("./locales/de.tsv"))
+    registerUiTranslations("ja", embed("./locales/ja.tsv"))
+    registerUiTranslations("zh", embed("./locales/zh.tsv"))
+    if initialLocale != "" { setUiLocale(initialLocale) }
+}

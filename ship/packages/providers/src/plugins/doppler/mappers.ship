@@ -1,0 +1,334 @@
+import { jsonValue } from "std/json"
+import { split, join } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, slice } from "std/collections"
+
+export func dopplerPluginId() string { return "doppler" }
+
+export func joinId(parts: string[]) string {
+    return join(parts, ".")
+}
+
+export func splitId(id: string, n: number) Json {
+    parts := split(id, ".")
+    if parts.length < n {
+        return Json { ok: false, error: "Doppler plugin: \"" + id + "\" is not a valid id" }
+    }
+    var out: string[] = []
+    var i = 0
+    for i < n - 1 {
+        out.push(parts[i])
+        i = i + 1
+    }
+    tail := slice(parts, n - 1, parts.length)
+    out.push(join(tail, "."))
+    return Json { ok: true, parts: out }
+}
+
+export func parentRef(accountId: string, typeId: string, id: string) string {
+    return accountId + ":" + typeId + ":" + id
+}
+
+export func projectKey(p: Json) string {
+    return p.text("slug") != "" ? p.text("slug") : p.text("name")
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, extra: Json) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.present() && v.kind() != "null" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    base := Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: dopplerPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+export func mapWorkplace(accountId: string, w: Json) Json {
+    wid := w.text("id")
+    wname := w.text("name")
+    return makeInstance(accountId, "doppler-workplace", wid, wname != "" ? wname : wid, Json {
+        workplaceId: wid,
+        name: wname,
+        billingEmail: w.text("billing_email"),
+        securityEmail: w.text("security_email")
+    }, Json {})
+}
+
+export func mapProject(accountId: string, p: Json, counts: Json) Json {
+    key := projectKey(p)
+    var fields = Json {
+        name: p.text("name"),
+        slug: key,
+        projectId: p.text("id"),
+        description: p.text("description")
+    }
+    if p.get("created_at").present() { fields = fields.set("createdAt", p.get("created_at")) }
+    if counts.kind() == "object" {
+        if counts.get("environments").kind() == "number" {
+            fields = fields.set("environments", counts.get("environments"))
+        }
+        if counts.get("configs").kind() == "number" {
+            fields = fields.set("configs", counts.get("configs"))
+        }
+    }
+    return makeInstance(accountId, "doppler-project", key, p.text("name"), fields, Json {
+        resolvedOutputs: Json { project: key }
+    })
+}
+
+export func mapEnvironment(accountId: string, project: string, e: Json) Json {
+    slug := e.text("slug") != "" ? e.text("slug") : e.text("id")
+    ename := e.text("name") != "" ? e.text("name") : slug
+    var fields = Json {
+        project,
+        slug,
+        name: ename
+    }
+    if e.get("personal_configs").kind() == "boolean" {
+        fields = fields.set("personalConfigs", e.get("personal_configs"))
+    }
+    if e.get("initial_fetch_at").present() {
+        fields = fields.set("initialFetchAt", e.get("initial_fetch_at"))
+    }
+    if e.get("created_at").present() {
+        fields = fields.set("createdAt", e.get("created_at"))
+    }
+    return makeInstance(accountId, "doppler-environment", joinId([project, slug]), ename, fields, Json {
+        parentResourceId: parentRef(accountId, "doppler-project", project)
+    })
+}
+
+export func mapConfig(accountId: string, project: string, c: Json, secretsCount: Json) Json {
+    cname := c.text("name")
+    var inheritsParts: string[] = []
+    for inh in c.rows("inherits") {
+        inheritsParts.push(inh.text("project") + "." + inh.text("config"))
+    }
+    var inheritedByParts: string[] = []
+    for inh in c.rows("inheritedBy") {
+        inheritedByParts.push(inh.text("project") + "." + inh.text("config"))
+    }
+    hasLastFetch := c.get("last_fetch_at").present() && c.text("last_fetch_at") != ""
+
+    var fields = Json {
+        project,
+        name: cname,
+        neverFetched: !hasLastFetch
+    }
+    if c.get("environment").present() { fields = fields.set("environment", c.get("environment")) }
+    if c.get("root").kind() == "boolean" { fields = fields.set("root", c.get("root")) }
+    if c.get("locked").kind() == "boolean" { fields = fields.set("locked", c.get("locked")) }
+    if c.get("inheritable").kind() == "boolean" { fields = fields.set("inheritable", c.get("inheritable")) }
+    if inheritsParts.length > 0 { fields = fields.set("inherits", jsonValue(join(inheritsParts, ", "))) }
+    if inheritedByParts.length > 0 { fields = fields.set("inheritedBy", jsonValue(join(inheritedByParts, ", "))) }
+    if secretsCount.kind() == "number" { fields = fields.set("secrets", secretsCount) }
+    if c.get("initial_fetch_at").present() { fields = fields.set("initialFetchAt", c.get("initial_fetch_at")) }
+    if hasLastFetch { fields = fields.set("lastFetchAt", c.get("last_fetch_at")) }
+    if c.get("created_at").present() { fields = fields.set("createdAt", c.get("created_at")) }
+
+    return makeInstance(accountId, "doppler-config", joinId([project, cname]), cname, fields, Json {
+        parentResourceId: parentRef(accountId, "doppler-project", project),
+        resolvedOutputs: Json { project, config: cname }
+    })
+}
+
+export func mapSecret(accountId: string, project: string, config: string, name: string, v: Json) Json {
+    rawVis := v.get("rawVisibility").text("type")
+    compVis := v.get("computedVisibility").text("type")
+    visibility := rawVis != "" ? rawVis : compVis
+    rawVal := v.get("raw")
+    hasRaw := rawVal.present() && rawVal.kind() != "null"
+
+    var fields = Json {
+        project,
+        config,
+        name,
+        note: v.text("note")
+    }
+    if visibility != "" { fields = fields.set("visibility", jsonValue(visibility)) }
+    if hasRaw {
+        rawStr := rawVal.asText()
+        fields = fields.set("referencesOthers", jsonValue(testPattern("\\$\\{[^}]+\\}", "", rawStr)))
+        fields = fields.set("empty", jsonValue(rawStr == ""))
+    }
+    return makeInstance(accountId, "doppler-secret", joinId([project, config, name]), name, fields, Json {
+        parentResourceId: parentRef(accountId, "doppler-config", joinId([project, config]))
+    })
+}
+
+export func mapServiceToken(accountId: string, project: string, config: string, t: Json) Json {
+    slug := t.text("slug")
+    tname := t.text("name")
+    hasExp := t.get("expires_at").present() && t.text("expires_at") != ""
+    var fields = Json {
+        project,
+        config,
+        name: tname,
+        access: t.text("access") != "" ? t.text("access") : "read",
+        neverExpires: !hasExp
+    }
+    if t.get("environment").present() { fields = fields.set("environment", t.get("environment")) }
+    if t.get("created_at").present() { fields = fields.set("createdAt", t.get("created_at")) }
+    if hasExp { fields = fields.set("expiresAt", t.get("expires_at")) }
+    return makeInstance(accountId, "doppler-service-token", joinId([project, config, slug]), tname != "" ? tname : slug, fields, Json {
+        parentResourceId: parentRef(accountId, "doppler-config", joinId([project, config]))
+    })
+}
+
+export func mapIntegration(accountId: string, integ: Json) Json {
+    slug := integ.text("slug")
+    iname := integ.text("name")
+    var fields = Json {
+        name: iname,
+        "type": integ.text("type"),
+        kind: integ.text("kind")
+    }
+    if integ.get("enabled").kind() == "boolean" {
+        fields = fields.set("enabled", integ.get("enabled"))
+    }
+    if integ.get("syncs").kind() == "array" {
+        fields = fields.set("syncs", jsonValue(integ.rows("syncs").length))
+    }
+    return makeInstance(accountId, "doppler-integration", slug, iname != "" ? iname : slug, fields, Json {})
+}
+
+export func mapSync(accountId: string, s: Json, integ: Json) Json {
+    project := s.text("project")
+    config := s.text("config")
+    slug := s.text("slug")
+    integSlug := s.text("integration")
+    integName := integ.kind() == "object" ? integ.text("name") : ""
+    integType := integ.kind() == "object" ? integ.text("type") : ""
+    targetLabel := integName != "" ? integName : (integSlug != "" ? integSlug : "integration")
+
+    var fields = Json { project, config }
+    if integSlug != "" { fields = fields.set("integration", jsonValue(integSlug)) }
+    if integName != "" { fields = fields.set("integrationName", jsonValue(integName)) }
+    if integType != "" { fields = fields.set("integrationType", jsonValue(integType)) }
+    if s.get("enabled").kind() == "boolean" { fields = fields.set("enabled", s.get("enabled")) }
+    if s.get("lastSyncedAt").present() { fields = fields.set("lastSyncedAt", s.get("lastSyncedAt")) }
+
+    var extra = Json {}
+    if integSlug != "" {
+        extra = extra.set("parentResourceId", jsonValue(parentRef(accountId, "doppler-integration", integSlug)))
+    }
+    return makeInstance(accountId, "doppler-sync", joinId([project, config, slug]), project + "/" + config + " → " + targetLabel, fields, extra)
+}
+
+export func mapWebhook(accountId: string, project: string, w: Json) Json {
+    wid := w.text("id")
+    wname := w.text("name")
+    wurl := w.text("url")
+    display := wname != "" ? wname : (wurl != "" ? wurl : wid)
+    var cfgNames: string[] = []
+    for c in w.rows("enabledConfigs") {
+        cfgNames.push(c.asText())
+    }
+    var fields = Json {
+        project,
+        name: wname,
+        url: wurl,
+        enabledConfigs: join(cfgNames, ", ")
+    }
+    if w.get("enabled").kind() == "boolean" { fields = fields.set("enabled", w.get("enabled")) }
+    if w.get("hasSecret").kind() == "boolean" { fields = fields.set("hasSecret", w.get("hasSecret")) }
+    authType := w.get("authentication").text("type")
+    if authType != "" { fields = fields.set("authentication", jsonValue(authType)) }
+    return makeInstance(accountId, "doppler-webhook", joinId([project, wid]), display, fields, Json {
+        parentResourceId: parentRef(accountId, "doppler-project", project)
+    })
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    uid := u.text("id")
+    userObj := u.get("user")
+    uname := userObj.text("name")
+    email := userObj.text("email")
+    display := uname != "" ? uname : (email != "" ? email : uid)
+    var fields = Json {
+        email,
+        access: u.text("access")
+    }
+    if userObj.get("name").present() { fields = fields.set("name", userObj.get("name")) }
+    if userObj.get("username").present() { fields = fields.set("username", userObj.get("username")) }
+    if u.get("created_at").present() { fields = fields.set("createdAt", u.get("created_at")) }
+    return makeInstance(accountId, "doppler-user", uid, display, fields, Json {})
+}
+
+export func mapGroup(accountId: string, g: Json, users: Dict<string>) Json {
+    slug := g.text("slug")
+    gname := g.text("name")
+    var fields = Json { name: gname }
+    roleId := g.get("default_project_role").text("identifier")
+    if roleId != "" { fields = fields.set("defaultProjectRole", jsonValue(roleId)) }
+    if g.get("members").kind() == "array" {
+        var memberLabels: string[] = []
+        for m in g.rows("members") {
+            mslug := m.text("slug")
+            if mslug == "" { continue }
+            memberLabels.push(users.has(mslug) ? users.getOr(mslug, mslug) : mslug)
+        }
+        fields = fields.set("memberCount", jsonValue(memberLabels.length))
+        fields = fields.set("members", jsonValue(join(memberLabels, ", ")))
+    }
+    if g.get("projects").kind() == "array" {
+        var projLabels: string[] = []
+        for p in g.rows("projects") {
+            pname := p.text("name") != "" ? p.text("name") : p.text("slug")
+            prole := p.get("role").text("identifier")
+            projLabels.push(pname + " (" + (prole != "" ? prole : "?") + ")")
+        }
+        fields = fields.set("projects", jsonValue(join(projLabels, ", ")))
+    }
+    if g.get("created_at").present() { fields = fields.set("createdAt", g.get("created_at")) }
+    return makeInstance(accountId, "doppler-group", slug, gname, fields, Json {})
+}
+
+export func mapServiceAccount(accountId: string, s: Json) Json {
+    slug := s.text("slug")
+    sname := s.text("name")
+    var fields = Json { name: sname }
+    wr := s.get("workplace_role")
+    roleVal := wr.text("identifier") != "" ? wr.text("identifier") : wr.text("name")
+    if roleVal != "" { fields = fields.set("workplaceRole", jsonValue(roleVal)) }
+    if s.get("created_at").present() { fields = fields.set("createdAt", s.get("created_at")) }
+    return makeInstance(accountId, "doppler-service-account", slug, sname, fields, Json {})
+}
+
+export func mapApiToken(accountId: string, sa: Json, t: Json) Json {
+    saSlug := sa.text("slug")
+    saName := sa.text("name")
+    tslug := t.text("slug")
+    tname := t.text("name")
+    hasExp := t.get("expires_at").present() && t.text("expires_at") != ""
+    var fields = Json {
+        serviceAccount: saSlug,
+        serviceAccountName: saName,
+        name: tname,
+        neverExpires: !hasExp
+    }
+    if t.get("created_at").present() { fields = fields.set("createdAt", t.get("created_at")) }
+    if t.get("last_seen_at").present() { fields = fields.set("lastUsedAt", t.get("last_seen_at")) }
+    if hasExp { fields = fields.set("expiresAt", t.get("expires_at")) }
+    return makeInstance(accountId, "doppler-service-account-token", joinId([saSlug, tslug]), tname != "" ? tname : tslug, fields, Json {
+        parentResourceId: parentRef(accountId, "doppler-service-account", saSlug)
+    })
+}

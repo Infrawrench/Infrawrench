@@ -1,0 +1,324 @@
+import { jsonValue } from "std/json"
+import {
+    len, substring, indexOf, startsWith, endsWith, toLower, toUpper
+} from "std/str"
+import { max, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { atlasGet, atlasGetAll } from "./api"
+
+export func defaultMetricsWindowMs() number { return 86400000 }
+export func costMetricsWindowMs() number { return 2592000000 }
+export func cpuSeriesLabel() string { return "CPU (normalized, max across nodes)" }
+export func memorySeriesLabel() string { return "Memory used (max across nodes)" }
+export func connectionsMaxNodeLabel() string { return "Connections (max node)" }
+export func diskPercentLabel() string { return "Disk used (max node)" }
+
+export func rangeOrDefault(range: Json, windowMs: number) Json {
+    if range.present() && range.kind() == "object" {
+        startMs := range.num("startMs")
+        endMs := range.num("endMs")
+        if endMs > startMs {
+            return Json { startMs, endMs }
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func stripSrvScheme(srv: string) string {
+    var rest = srv
+    if startsWith(rest, "mongodb+srv://") {
+        rest = substring(rest, 14, len(rest))
+    } else if startsWith(rest, "mongodb://") {
+        rest = substring(rest, 10, len(rest))
+    }
+    var end = len(rest)
+    for sep in ["/", "?", ","] {
+        idx := indexOf(rest, sep)
+        if idx >= 0 && idx < end { end = idx }
+    }
+    return substring(rest, 0, end)
+}
+
+export func processesForCluster(processes: Json[], standardSrv: string) Json[] {
+    host := stripSrvScheme(standardSrv)
+    dot := indexOf(host, ".")
+    if dot <= 0 { return [] }
+    label := toLower(substring(host, 0, dot))
+    domain := toLower(substring(host, dot + 1, len(host)))
+    prefix := label + "-"
+    suffix := "." + domain
+    var out: Json[] = []
+    for p in processes {
+        alias := toLower(p.text("userAlias"))
+        hName := toLower(p.text("hostname"))
+        matchAlias := alias != "" && startsWith(alias, prefix) && endsWith(alias, suffix)
+        matchHost := hName != "" && startsWith(hName, prefix) && endsWith(hName, suffix)
+        if matchAlias || matchHost {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+export func granularityFor(range: Json) string {
+    span := range.num("endMs") - range.num("startMs")
+    if span <= 6 * 3600000 { return "PT1M" }
+    if span <= 48 * 3600000 { return "PT5M" }
+    if span <= 31 * 86400000 { return "PT1H" }
+    return "P1D"
+}
+
+func toApiIso(ms: number) string {
+    iso := isoFromMillis(ms)
+    dot := indexOf(iso, ".")
+    return dot >= 0 ? substring(iso, 0, dot) + "Z" : iso
+}
+
+func fullMetricsSet() string[] {
+    return [
+        "CONNECTIONS",
+        "OPCOUNTER_QUERY",
+        "OPCOUNTER_INSERT",
+        "OPCOUNTER_UPDATE",
+        "OPCOUNTER_DELETE",
+        "OPCOUNTER_GETMORE",
+        "OPCOUNTER_CMD",
+        "SYSTEM_NORMALIZED_CPU_USER",
+        "SYSTEM_NORMALIZED_CPU_KERNEL",
+        "SYSTEM_MEMORY_USED",
+        "STORAGE_READ_IOPS",
+        "STORAGE_WRITE_IOPS",
+        "OPLOG_SLAVE_LAG_MASTER_TIME",
+        "NETWORK_BYTES_IN",
+        "NETWORK_BYTES_OUT",
+        "QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED"
+    ]
+}
+
+func fullPlusStorageSet() string[] {
+    var out: string[] = []
+    for m in fullMetricsSet() { out.push(m) }
+    out.push("STORAGE_SPACE_PERCENT_USED")
+    return out
+}
+
+func coreMetricsSet() string[] {
+    return [
+        "CONNECTIONS",
+        "OPCOUNTER_QUERY",
+        "OPCOUNTER_INSERT",
+        "OPCOUNTER_UPDATE",
+        "OPCOUNTER_DELETE",
+        "SYSTEM_NORMALIZED_CPU_USER",
+        "SYSTEM_NORMALIZED_CPU_KERNEL",
+        "OPLOG_SLAVE_LAG_MASTER_TIME"
+    ]
+}
+
+func measurementsFor(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    groupId: string,
+    processId: string,
+    range: Json,
+    httpService: HttpHostServices
+) Json[] {
+    path := "/groups/" + pathEncode(groupId) + "/processes/" + pathEncode(processId) + "/measurements"
+    gran := granularityFor(range)
+    startIso := toApiIso(range.num("startMs"))
+    endIso := toApiIso(range.num("endMs"))
+
+    sets := [fullPlusStorageSet(), fullMetricsSet(), coreMetricsSet()]
+    var idx = 0
+    for idx < sets.length {
+        res := atlasGet(ctx, tokenCache, digestCache, path, Json {
+            query: Json {
+                m: sets[idx],
+                granularity: gran,
+                start: startIso,
+                end: endIso
+            }
+        }, httpService)
+        if res.flag("ok") {
+            return res.get("body").rows("measurements")
+        }
+        if res.num("status") != 400 || idx == sets.length - 1 {
+            return []
+        }
+        idx = idx + 1
+    }
+    return []
+}
+
+func toBytesUnit(value: number, units: string) number {
+    u := toUpper(units)
+    if u == "KILOBYTES" { return value * 1024 }
+    if u == "MEGABYTES" { return value * 1048576 }
+    if u == "GIGABYTES" { return value * 1073741824 }
+    return value
+}
+
+func combineMeasurements(perProcess: Json[], names: string[], how: string, asBytes: bool) Json[] {
+    byTs := dict<number>()
+    tsNums := dict<number>()
+    for procEntry in perProcess {
+        local := dict<number>()
+        for m in procEntry.list() {
+            mName := m.text("name")
+            if !includes(names, mName) { continue }
+            mUnits := m.text("units")
+            for p in m.rows("dataPoints") {
+                valNode := p.get("value")
+                tsStr := p.text("timestamp")
+                if valNode.kind() != "number" || tsStr == "" { continue }
+                tsMs := isoMillis(tsStr)
+                if !finite(tsMs) { continue }
+                tKey := "" + tsMs
+                tsNums.put(tKey, tsMs)
+                v := asBytes ? toBytesUnit(valNode.asNum(), mUnits) : valNode.asNum()
+                local.put(tKey, local.getOr(tKey, 0) + v)
+            }
+        }
+        for tKey in local.keys() {
+            v := local.getOr(tKey, 0)
+            if !byTs.has(tKey) {
+                byTs.put(tKey, v)
+            } else {
+                prev := byTs.getOr(tKey, 0)
+                byTs.put(tKey, how == "sum" ? prev + v : max(prev, v))
+            }
+        }
+    }
+    keys := sorted(byTs.keys(), (a: string, b: string) => tsNums.getOr(a, 0) - tsNums.getOr(b, 0))
+    var out: Json[] = []
+    for k in keys {
+        out.push(Json { timestamp: tsNums.getOr(k, 0), value: byTs.getOr(k, 0) })
+    }
+    return out
+}
+
+export func clusterSeries(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    groupId: string,
+    standardSrv: string,
+    range: Json,
+    httpService: HttpHostServices
+) Json {
+    if standardSrv == "" { return Json { ok: true, series: [], error: "" } }
+    procRes := atlasGetAll(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/processes", "results", Json {}, httpService)
+    if !procRes.flag("ok") {
+        return Json { ok: false, series: [], error: procRes.text("error") }
+    }
+    matched := processesForCluster(procRes.rows("items"), standardSrv)
+    var procs: Json[] = []
+    for p in matched {
+        if p.text("id") != "" { procs.push(p) }
+    }
+    if procs.length == 0 { return Json { ok: true, series: [], error: "" } }
+
+    var perProcess: Json[] = []
+    var secondaries: Json[] = []
+    for p in procs {
+        ms := measurementsFor(ctx, tokenCache, digestCache, groupId, p.text("id"), range, httpService)
+        entry := jsonValue(ms)
+        perProcess.push(entry)
+        if testPattern("SECONDARY", "", p.text("typeName")) {
+            secondaries.push(entry)
+        }
+    }
+    lagSource := secondaries.length > 0 ? secondaries : perProcess
+
+    defs := [
+        Json { label: cpuSeriesLabel(), unit: "%", names: ["SYSTEM_NORMALIZED_CPU_USER", "SYSTEM_NORMALIZED_CPU_KERNEL"], how: "max", asBytes: false, useLag: false },
+        Json { label: memorySeriesLabel(), unit: "bytes", names: ["SYSTEM_MEMORY_USED"], how: "max", asBytes: true, useLag: false },
+        Json { label: "Connections", unit: "", names: ["CONNECTIONS"], how: "sum", asBytes: false, useLag: false },
+        Json { label: connectionsMaxNodeLabel(), unit: "", names: ["CONNECTIONS"], how: "max", asBytes: false, useLag: false },
+        Json { label: diskPercentLabel(), unit: "%", names: ["STORAGE_SPACE_PERCENT_USED"], how: "max", asBytes: false, useLag: false },
+        Json { label: "Queries", unit: "ops/s", names: ["OPCOUNTER_QUERY"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Inserts", unit: "ops/s", names: ["OPCOUNTER_INSERT"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Updates", unit: "ops/s", names: ["OPCOUNTER_UPDATE"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Deletes", unit: "ops/s", names: ["OPCOUNTER_DELETE"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Getmores", unit: "ops/s", names: ["OPCOUNTER_GETMORE"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Commands", unit: "ops/s", names: ["OPCOUNTER_CMD"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Disk read IOPS (max node)", unit: "IOPS", names: ["STORAGE_READ_IOPS"], how: "max", asBytes: false, useLag: false },
+        Json { label: "Disk write IOPS (max node)", unit: "IOPS", names: ["STORAGE_WRITE_IOPS"], how: "max", asBytes: false, useLag: false },
+        Json { label: "Replication lag (max secondary)", unit: "s", names: ["OPLOG_SLAVE_LAG_MASTER_TIME"], how: "max", asBytes: false, useLag: true },
+        Json { label: "Network in", unit: "bytes/s", names: ["NETWORK_BYTES_IN"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Network out", unit: "bytes/s", names: ["NETWORK_BYTES_OUT"], how: "sum", asBytes: false, useLag: false },
+        Json { label: "Query targeting (scanned objects per returned, max node)", unit: "", names: ["QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED"], how: "max", asBytes: false, useLag: false }
+    ]
+
+    var out: Json[] = []
+    for d in defs {
+        var nameList: string[] = []
+        for nItem in d.rows("names") { nameList.push(nItem.asText()) }
+        src := d.flag("useLag") ? lagSource : perProcess
+        pts := combineMeasurements(src, nameList, d.text("how"), d.flag("asBytes"))
+        if pts.length == 0 { continue }
+        var sObj = Json { label: d.text("label"), points: pts }
+        if d.text("unit") != "" { sObj = sObj.set("unit", jsonValue(d.text("unit"))) }
+        out.push(sObj)
+    }
+    return Json { ok: true, series: out, error: "" }
+}
+
+func dayMapToPoints(dayMap: Json) Json[] {
+    days := sorted(dayMap.keys(), (a: string, b: string) => compareText(a, b))
+    var out: Json[] = []
+    for d in days {
+        out.push(Json {
+            timestamp: isoMillis(d + "T00:00:00Z"),
+            value: round(dayMap.num(d) * 100) / 100
+        })
+    }
+    return out
+}
+
+export func spendSeries(rows: Json[], range: Json, topServices: number) Json[] {
+    startDay := substring(isoFromMillis(range.num("startMs")), 0, 10)
+    endDay := substring(isoFromMillis(range.num("endMs")), 0, 10)
+    var totalMap = Json {}
+    var byService = Json {}
+    serviceTotals := dict<number>()
+
+    for r in rows {
+        d := r.text("date")
+        if d < startDay || d > endDay { continue }
+        amt := r.num("amount")
+        prevTot := totalMap.get(d).kind() == "number" ? totalMap.num(d) : 0
+        totalMap = totalMap.set(d, jsonValue(prevTot + amt))
+        svc := r.text("service") != "" ? r.text("service") : "Other"
+        serviceTotals.put(svc, serviceTotals.getOr(svc, 0) + amt)
+        var sMap = byService.get(svc).kind() == "object" ? byService.get(svc) : Json {}
+        prevSvc := sMap.get(d).kind() == "number" ? sMap.num(d) : 0
+        sMap = sMap.set(d, jsonValue(prevSvc + amt))
+        byService = byService.set(svc, sMap)
+    }
+
+    var svcEntries: Json[] = []
+    for k in serviceTotals.keys() {
+        v := serviceTotals.getOr(k, 0)
+        if v > 0 { svcEntries.push(Json { service: k, total: v }) }
+    }
+    sortedSvcs := sorted(svcEntries, (a: Json, b: Json) => b.num("total") - a.num("total"))
+
+    var out: Json[] = []
+    if totalMap.keys().length > 0 {
+        out.push(Json { label: "Daily charges", unit: "USD", points: dayMapToPoints(totalMap) })
+    }
+    var i = 0
+    for i < sortedSvcs.length && i < topServices {
+        sName := sortedSvcs[i].text("service")
+        out.push(Json { label: "Daily charges: " + sName, unit: "USD", points: dayMapToPoints(byService.get(sName)) })
+        i = i + 1
+    }
+    return out
+}

@@ -1,0 +1,512 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, indexOf, substring, len, startsWith, trimEndChars
+} from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict } from "std/collections"
+import { testPattern } from "std/regex"
+
+export func pluginId() string {
+    return "grafana-cloud"
+}
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func cleanFields(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        v := fields.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+func cleanOutputs(outputs: Json) Json {
+    var out = Json {}
+    if outputs.kind() != "object" { return out }
+    for k in outputs.keys() {
+        v := outputs.text(k)
+        if v != "" {
+            out = out.set(k, jsonValue(v))
+        }
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: cleanOutputs(outputs),
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func formatLabels(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in labels.keys() {
+        parts.push(k + "=" + labels.text(k))
+    }
+    return join(parts, ", ")
+}
+
+export func parseLabels(raw: string) Json {
+    var out = Json {}
+    if trim(raw) == "" {
+        return Json { ok: true, labels: out }
+    }
+    for part in split(raw, ",") {
+        trimmed := trim(part)
+        if trimmed == "" { continue }
+        eq := indexOf(trimmed, "=")
+        if eq <= 0 {
+            return Json { ok: false, error: "Label \"" + trimmed + "\" must be written key=value." }
+        }
+        k := trim(substring(trimmed, 0, eq))
+        v := trim(substring(trimmed, eq + 1, len(trimmed)))
+        out = out.set(k, jsonValue(v))
+    }
+    return Json { ok: true, labels: out }
+}
+
+func idText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "number" {
+        if val.asNum() == 0 { return "" }
+        return "" + val.asNum()
+    }
+    t := val.asText()
+    return t == "0" ? "" : t
+}
+
+func applyIncludedUsage(fields: Json, bill: Json) Json {
+    if bill.kind() != "object" { return fields }
+    var out = fields
+    dims := [
+        Json { id: "hm", usedKey: "metricsSeries", includedKey: "metricsSeriesIncluded" },
+        Json { id: "hl", usedKey: "logsIngestedGb", includedKey: "logsIncludedGb" },
+        Json { id: "hg", usedKey: "grafanaUsers", includedKey: "grafanaUsersIncluded" }
+    ]
+    products := bill.rows("products")
+    for dim in dims {
+        dimId := dim.text("id")
+        for p in products {
+            if p.text("dimensionId") == dimId {
+                if p.get("usage").kind() == "number" {
+                    out = out.set(dim.text("usedKey"), p.get("usage"))
+                }
+                if p.get("included").kind() == "number" {
+                    out = out.set(dim.text("includedKey"), p.get("included"))
+                }
+                break
+            }
+        }
+    }
+    if bill.text("periodStart") != "" {
+        out = out.set("billingPeriodStart", jsonValue(bill.text("periodStart")))
+    }
+    if bill.text("periodEnd") != "" {
+        out = out.set("billingPeriodEnd", jsonValue(bill.text("periodEnd")))
+    }
+    return out
+}
+
+export func mapOrganization(accountId: string, org: Json, extra: Json) Json {
+    slug := org.text("slug") != "" ? org.text("slug") : org.text("id")
+    subs := org.get("subscriptions")
+    current := subs.kind() == "object" ? subs.get("current") : Json {}
+    plan := current.text("publicName") != "" ? current.text("publicName") : (current.text("product") != "" ? current.text("product") : current.text("plan"))
+    isTrial := current.flag("isTrial")
+    trialEnds := isTrial ? (current.text("endDate") != "" ? current.text("endDate") : org.text("trialEndDate")) : ""
+    orgIdStr := idText(org.get("id"))
+    var fields = Json {
+        name: org.text("name") != "" ? org.text("name") : slug,
+        slug,
+        plan,
+        contractType: org.text("contractType"),
+        createdAt: org.text("createdAt"),
+        orgId: orgIdStr
+    }
+    if isTrial {
+        fields = fields.set("trial", jsonValue(true))
+        if trialEnds != "" { fields = fields.set("trialEndsAt", jsonValue(trialEnds)) }
+    }
+    if extra.get("monthToDate").kind() == "number" {
+        fields = fields.set("monthToDate", extra.get("monthToDate"))
+    }
+    if extra.get("stackCount").kind() == "number" {
+        fields = fields.set("stackCount", extra.get("stackCount"))
+    }
+    if extra.get("bill").kind() == "object" {
+        fields = applyIncludedUsage(fields, extra.get("bill"))
+    }
+    return makeInstance(
+        accountId,
+        "organization",
+        slug,
+        org.text("name") != "" ? org.text("name") : slug,
+        fields,
+        Json { slug, orgId: orgIdStr },
+        ""
+    )
+}
+
+export func mapStack(accountId: string, s: Json, connected: bool) Json {
+    slug := s.text("slug") != "" ? s.text("slug") : s.text("id")
+    plan := s.text("planName") != "" ? s.text("planName") : s.text("plan")
+    version := s.text("runningVersion") != "" ? s.text("runningVersion") : s.text("version")
+    stackIdStr := idText(s.get("id"))
+    promId := idText(s.get("hmInstancePromId"))
+    logsId := idText(s.get("hlInstanceId"))
+    tracesId := idText(s.get("htInstanceId"))
+    orgIdStr := idText(s.get("orgId"))
+    var fields = Json {
+        name: s.text("name") != "" ? s.text("name") : slug,
+        description: s.text("description"),
+        labels: formatLabels(s.get("labels")),
+        deleteProtection: s.flag("deleteProtection"),
+        slug,
+        url: s.text("url"),
+        region: s.text("regionSlug"),
+        regionName: s.text("regionPublicName"),
+        provider: s.text("provider"),
+        status: s.text("status"),
+        plan,
+        version,
+        connected,
+        stackId: stackIdStr,
+        createdAt: s.text("createdAt"),
+        promInstanceId: promId,
+        logsInstanceId: logsId,
+        tracesInstanceId: tracesId,
+        smApiUrl: s.text("regionSyntheticMonitoringApiUrl"),
+        orgId: orgIdStr
+    }
+    if s.get("dashboardCnt").kind() == "number" { fields = fields.set("dashboards", s.get("dashboardCnt")) }
+    if s.get("alertCnt").kind() == "number" { fields = fields.set("alerts", s.get("alertCnt")) }
+    if s.get("currentActiveUsers").kind() == "number" { fields = fields.set("activeUsers", s.get("currentActiveUsers")) }
+    if s.get("hmInstancePromCurrentActiveSeries").kind() == "number" { fields = fields.set("activeSeries", s.get("hmInstancePromCurrentActiveSeries")) }
+    if s.get("hlInstanceCurrentUsage").kind() == "number" { fields = fields.set("logsUsage", s.get("hlInstanceCurrentUsage")) }
+    if s.get("htInstanceCurrentUsage").kind() == "number" { fields = fields.set("tracesUsage", s.get("htInstanceCurrentUsage")) }
+    if s.get("hpInstanceCurrentUsage").kind() == "number" { fields = fields.set("profilesUsage", s.get("hpInstanceCurrentUsage")) }
+
+    outputs := Json {
+        url: s.text("url"),
+        prometheusUrl: s.text("hmInstancePromUrl"),
+        prometheusUser: promId,
+        lokiUrl: s.text("hlInstanceUrl"),
+        lokiUser: logsId,
+        tempoUrl: s.text("htInstanceUrl"),
+        tempoUser: tracesId,
+        pyroscopeUrl: s.text("hpInstanceUrl"),
+        alertmanagerUrl: s.text("amInstanceUrl"),
+        stackId: stackIdStr
+    }
+    return makeInstance(
+        accountId,
+        "stack",
+        slug,
+        s.text("name") != "" ? s.text("name") : slug,
+        fields,
+        outputs,
+        ""
+    )
+}
+
+export func mapStackPlugin(accountId: string, stackSlug: string, p: Json) Json {
+    pluginSlug := p.text("pluginSlug") != "" ? p.text("pluginSlug") : p.text("pluginId")
+    version := p.text("version")
+    latest := p.text("latestVersion")
+    pName := p.text("pluginName") != "" ? p.text("pluginName") : pluginSlug
+    return makeInstance(
+        accountId,
+        "stack-plugin",
+        stackSlug + "/" + pluginSlug,
+        pName,
+        Json {
+            pluginName: pName,
+            pluginSlug,
+            version,
+            latestVersion: latest,
+            updateAvailable: version != "" && latest != "" && version != latest,
+            stack: stackSlug,
+            installedAt: p.text("createdAt")
+        },
+        Json {},
+        resourceIdFor(accountId, "stack", stackSlug)
+    )
+}
+
+func describeRealms(p: Json, stackNames: Dict<string>) string {
+    var parts: string[] = []
+    for r in p.rows("realms") {
+        if r.text("type") == "org" {
+            parts.push("Whole organization")
+        } else {
+            id := r.text("identifier")
+            parts.push("Stack " + stackNames.getOr(id, id))
+        }
+    }
+    return join(parts, ", ")
+}
+
+func stringArrayJoin(items: Json[]) string {
+    var parts: string[] = []
+    for item in items {
+        parts.push(item.asText())
+    }
+    return join(parts, ", ")
+}
+
+export func mapAccessPolicy(accountId: string, region: string, p: Json, stackNames: Dict<string>) Json {
+    id := p.text("id")
+    display := p.text("displayName") != "" ? p.text("displayName") : p.text("name")
+    conds := p.get("conditions")
+    subnets := conds.kind() == "object" ? stringArrayJoin(conds.rows("allowedSubnets")) : ""
+    return makeInstance(
+        accountId,
+        "access-policy",
+        region + "/" + id,
+        display != "" ? display : id,
+        Json {
+            displayName: display,
+            status: p.text("status"),
+            name: p.text("name"),
+            scopes: stringArrayJoin(p.rows("scopes")),
+            realms: describeRealms(p, stackNames),
+            allowedSubnets: subnets,
+            region,
+            createdAt: p.text("createdAt"),
+            updatedAt: p.text("updatedAt"),
+            policyId: id
+        },
+        Json { policyId: id },
+        ""
+    )
+}
+
+export func mapToken(accountId: string, region: string, t: Json, policyNames: Dict<string>) Json {
+    id := t.text("id")
+    policyId := t.text("accessPolicyId")
+    display := t.text("displayName") != "" ? t.text("displayName") : t.text("name")
+    return makeInstance(
+        accountId,
+        "access-policy-token",
+        region + "/" + id,
+        display != "" ? display : id,
+        Json {
+            displayName: display,
+            name: t.text("name"),
+            policyName: policyNames.getOr(policyId, ""),
+            policyId: policyId != "" ? region + "/" + policyId : "",
+            expiresAt: t.text("expiresAt"),
+            firstUsedAt: t.text("firstUsedAt"),
+            lastUsedAt: t.text("lastUsedAt"),
+            region,
+            createdAt: t.text("createdAt")
+        },
+        Json {},
+        ""
+    )
+}
+
+export func mapMember(accountId: string, m: Json) Json {
+    username := m.text("userUsername") != "" ? m.text("userUsername") : m.text("userId")
+    display := m.text("userName") != "" ? m.text("userName") : (m.text("userEmail") != "" ? m.text("userEmail") : username)
+    var fields = Json {
+        role: m.text("role"),
+        name: m.text("userName"),
+        email: m.text("userEmail"),
+        username,
+        joinedAt: m.text("createdAt")
+    }
+    if m.get("mfaEnabled").kind() == "boolean" {
+        fields = fields.set("mfaEnabled", m.get("mfaEnabled"))
+    }
+    return makeInstance(accountId, "member", username, display, fields, Json {}, "")
+}
+
+func absoluteUrl(baseUrl: string, path: string) string {
+    if path == "" { return "" }
+    if testPattern("^https?://", "", path) { return path }
+    cleanBase := trimEndChars(baseUrl, "/")
+    sep := startsWith(path, "/") ? "" : "/"
+    return cleanBase + sep + path
+}
+
+export func mapDashboard(accountId: string, stackSlug: string, stackUrl: string, d: Json) Json {
+    uid := d.text("uid") != "" ? d.text("uid") : d.text("id")
+    url := absoluteUrl(stackUrl, d.text("url"))
+    title := d.text("title") != "" ? d.text("title") : uid
+    return makeInstance(
+        accountId,
+        "dashboard",
+        stackSlug + "/" + uid,
+        title,
+        Json {
+            title,
+            folder: d.text("folderTitle"),
+            tags: stringArrayJoin(d.rows("tags")),
+            starred: d.flag("isStarred"),
+            url,
+            uid,
+            stack: stackSlug
+        },
+        Json { url },
+        resourceIdFor(accountId, "stack", stackSlug)
+    )
+}
+
+export func mapAlertRule(accountId: string, stackSlug: string, stackUrl: string, r: Json, folders: Dict<string>) Json {
+    uid := r.text("uid") != "" ? r.text("uid") : r.text("id")
+    title := r.text("title") != "" ? r.text("title") : uid
+    folderUid := r.text("folderUID")
+    folderName := folderUid != "" ? folders.getOr(folderUid, folderUid) : ""
+    anns := r.get("annotations")
+    summary := anns.kind() == "object" ? anns.text("summary") : ""
+    return makeInstance(
+        accountId,
+        "alert-rule",
+        stackSlug + "/" + uid,
+        title,
+        Json {
+            title,
+            folder: folderName,
+            ruleGroup: r.text("ruleGroup"),
+            paused: r.flag("isPaused"),
+            pendingPeriod: r.text("for"),
+            noDataState: r.text("noDataState"),
+            execErrState: r.text("execErrState"),
+            labels: formatLabels(r.get("labels")),
+            summary,
+            provenance: r.text("provenance"),
+            updatedAt: r.text("updated"),
+            url: absoluteUrl(stackUrl, "/alerting/grafana/" + encodeUrlComponent(uid) + "/view"),
+            uid,
+            stack: stackSlug,
+            folderUid
+        },
+        Json {},
+        resourceIdFor(accountId, "stack", stackSlug)
+    )
+}
+
+export func mapContactPoint(accountId: string, stackSlug: string, stackUrl: string, c: Json) Json {
+    uid := c.text("uid")
+    cName := c.text("name")
+    cType := c.text("type")
+    display := cName != "" ? (cType != "" ? cName + " (" + cType + ")" : cName) : uid
+    return makeInstance(
+        accountId,
+        "contact-point",
+        stackSlug + "/" + uid,
+        display,
+        Json {
+            name: cName,
+            "type": cType,
+            disableResolveMessage: c.flag("disableResolveMessage"),
+            provenance: c.text("provenance"),
+            uid,
+            stack: stackSlug
+        },
+        Json {},
+        resourceIdFor(accountId, "stack", stackSlug)
+    )
+}
+
+export func mapDatasource(accountId: string, stackSlug: string, stackUrl: string, d: Json) Json {
+    uid := d.text("uid") != "" ? d.text("uid") : d.text("id")
+    dName := d.text("name") != "" ? d.text("name") : uid
+    dType := d.text("typeName") != "" ? d.text("typeName") : d.text("type")
+    return makeInstance(
+        accountId,
+        "datasource",
+        stackSlug + "/" + uid,
+        dName,
+        Json {
+            name: dName,
+            "type": dType,
+            url: d.text("url"),
+            access: d.text("access"),
+            isDefault: d.flag("isDefault"),
+            readOnly: d.flag("readOnly"),
+            grafanaUrl: absoluteUrl(stackUrl, "/connections/datasources/edit/" + encodeUrlComponent(uid)),
+            uid,
+            stack: stackSlug
+        },
+        Json {},
+        resourceIdFor(accountId, "stack", stackSlug)
+    )
+}
+
+export func checkType(c: Json) string {
+    settings := c.get("settings")
+    if settings.kind() != "object" { return "" }
+    ks := settings.keys()
+    return ks.length > 0 ? ks[0] : ""
+}
+
+export func mapSyntheticCheck(accountId: string, stackSlug: string, stackUrl: string, c: Json, probeNames: Dict<string>) Json {
+    id := c.text("id")
+    var probeList: string[] = []
+    for p in c.rows("probes") {
+        pid := p.asText()
+        probeList.push(probeNames.getOr(pid, pid))
+    }
+    var labelList: string[] = []
+    for lbl in c.rows("labels") {
+        labelList.push(lbl.text("name") + "=" + lbl.text("value"))
+    }
+    var fields = Json {
+        job: c.text("job"),
+        target: c.text("target"),
+        "type": checkType(c),
+        enabled: c.flag("enabled"),
+        probes: join(probeList, ", "),
+        labels: join(labelList, ", "),
+        checkId: id,
+        stack: stackSlug
+    }
+    if c.get("frequency").kind() == "number" {
+        fields = fields.set("frequencySeconds", jsonValue(c.num("frequency") / 1000))
+    }
+    if c.get("timeout").kind() == "number" {
+        fields = fields.set("timeoutSeconds", jsonValue(c.num("timeout") / 1000))
+    }
+    return makeInstance(
+        accountId,
+        "synthetic-check",
+        stackSlug + "/" + id,
+        c.text("job") != "" ? c.text("job") : id,
+        fields,
+        Json {},
+        resourceIdFor(accountId, "stack", stackSlug)
+    )
+}

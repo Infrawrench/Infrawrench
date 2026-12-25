@@ -1,0 +1,926 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64 } from "std/bytes"
+import { trim, split, join, len, substring, replace, toLower, words } from "std/str"
+import { floor, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, slice } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { transcriptHost, agentsBaseUrl, llmBaseUrl, aaiReq, uploadRawAudio } from "./api"
+import {
+    voiceAgentType, isVoiceAgentType, listVoiceResources, getVoiceResource,
+    getVoiceCreateConfig, createVoiceResource, updateVoiceResource, deleteVoiceResource,
+    voiceStats, voiceAgentMetrics, voiceAccountMetrics, renderVoiceDetail, renderVoiceSidebar
+} from "./voice_agents"
+
+func pluginId() string { return "assemblyai" }
+func accountType() string { return "account" }
+func accountIdValue() string { return "default" }
+func transcriptType() string { return "transcript" }
+
+func sampleLimit() number { return 100 }
+func recentActivityTitle() string { return "Recent activity (last 30 days)" }
+func recentActivityNote() string {
+    return "AssemblyAI has no usage or billing API. This counts the newest 100 jobs at most from the last 30 days, not billed usage."
+}
+func jobPageSize() number { return 200 }
+func maxTranscriptPages() number { return 250 }
+func maxJobPages() number { return 10 }
+func maxRowLookupPages() number { return 5 }
+func hydrateLimit() number { return 100 }
+func pollIntervalMs() number { return 3000 }
+func pollTimeoutMs() number { return 120000 }
+func maxAudioBytes() number { return 26214400 }
+func dayMs() number { return 86400000 }
+func defaultModel() string { return "universal-3-5-pro" }
+func autoLanguage() string { return "auto" }
+
+func speechModels() Json[] {
+    return [
+        Json {
+            id: "universal-3-5-pro",
+            label: "Universal-3.5 Pro",
+            description: "Highest accuracy, 18 languages, keyterm prompts up to 1000 terms. First entry of AssemblyAI's own default model list."
+        },
+        Json {
+            id: "universal-2",
+            label: "Universal-2",
+            description: "Broadest coverage (99 languages), and the fallback when Universal-3.5 Pro cannot serve a request."
+        }
+    ]
+}
+
+func languagesList() Json[] {
+    return [
+        Json { id: "auto", label: "Auto-detect", description: "Sets language_detection instead of pinning a code." },
+        Json { id: "en", label: "English (global)" },
+        Json { id: "en_us", label: "English (US)" },
+        Json { id: "en_uk", label: "English (UK)" },
+        Json { id: "en_au", label: "English (Australia)" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "zh", label: "Chinese" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "vi", label: "Vietnamese" },
+        Json { id: "da", label: "Danish" },
+        Json { id: "fi", label: "Finnish" },
+        Json { id: "he", label: "Hebrew" },
+        Json { id: "no", label: "Norwegian" },
+        Json { id: "sv", label: "Swedish" },
+        Json { id: "ko", label: "Korean", description: "Universal-2 only." },
+        Json { id: "pl", label: "Polish", description: "Universal-2 only." },
+        Json { id: "ru", label: "Russian", description: "Universal-2 only." },
+        Json { id: "uk", label: "Ukrainian", description: "Universal-2 only." },
+        Json { id: "id", label: "Indonesian", description: "Universal-2 only." },
+        Json { id: "th", label: "Thai", description: "Universal-2 only." }
+    ]
+}
+
+func speechPanelConfig() Json {
+    return Json {
+        modes: ["stt"],
+        tabLabel: "Speech",
+        subtitle: "Record or upload a clip and AssemblyAI transcribes it.",
+        helpText: "Uploads the clip, submits it, then polls every 3 seconds until it completes. It gives up after 120 seconds, so submit long recordings from the dashboard. Punctuation, formatting and speaker diarization are on. The size limit is lower than the API's 2.2 GB because the clip travels base64-encoded in a JSON request.",
+        models: speechModels(),
+        defaultModel: defaultModel(),
+        modelLabel: "Speech model",
+        languages: languagesList(),
+        defaultLanguage: autoLanguage(),
+        languageLabel: "Language",
+        acceptedAudioTypes: ["audio/*", "video/*"],
+        maxAudioBytes: maxAudioBytes(),
+        transcribeLabel: "Transcribe"
+    }
+}
+
+func padBase64(input: string) string {
+    var cleaned = replace(input, "\r", "")
+    cleaned = replace(cleaned, "\n", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    rem := len(cleaned) % 4
+    if rem == 2 { return cleaned + "==" }
+    if rem == 3 { return cleaned + "=" }
+    return cleaned
+}
+
+func transcriptIdOf(resourceId: string) Json {
+    parts := split(resourceId, ":")
+    id := parts.length > 2 ? join(slice(parts, 2, parts.length), ":") : resourceId
+    if id == "" {
+        return Json { ok: false, error: "AssemblyAI plugin: cannot parse transcript id from \"" + resourceId + "\"" }
+    }
+    return Json { ok: true, id }
+}
+
+func withListRow(record: Json, row: Json) Json {
+    if row.kind() != "object" { return record }
+    var out = record
+    if !out.get("created").present() && row.get("created").present() {
+        out = out.set("created", row.get("created"))
+    }
+    if !out.get("completed").present() && row.get("completed").present() {
+        out = out.set("completed", row.get("completed"))
+    }
+    if !out.get("resource_url").present() && row.get("resource_url").present() {
+        out = out.set("resource_url", row.get("resource_url"))
+    }
+    return out
+}
+
+func modelOf(t: Json) string {
+    used := t.text("speech_model_used")
+    if used != "" { return used }
+    models := t.rows("speech_models")
+    if models.length > 0 && models[0].asText() != "" { return models[0].asText() }
+    return t.text("speech_model")
+}
+
+func buildDisplayName(t: Json, text: string) string {
+    ws := words(trim(text))
+    if ws.length > 0 {
+        first8 := ws.length > 8 ? slice(ws, 0, 8) : ws
+        snippet := join(first8, " ")
+        return len(snippet) > 60 ? substring(snippet, 0, 60) + "…" : snippet
+    }
+    created := t.text("created")
+    if created != "" {
+        return "Transcript " + replace(substring(created, 0, 19), "T", " ")
+    }
+    return "Transcript " + substring(t.text("id"), 0, 8)
+}
+
+func statusDot(st: string) string {
+    if st == "completed" { return "healthy" }
+    if st == "error" { return "error" }
+    if st == "queued" || st == "processing" { return "provisioning" }
+    return "unknown"
+}
+
+export func formatDuration(seconds: number) string {
+    if !finite(seconds) || seconds <= 0 { return "—" }
+    if seconds < 60 {
+        return fixed(seconds, seconds < 10 ? 1 : 0) + "s"
+    }
+    minutes := floor(seconds / 60)
+    rest := round(seconds % 60)
+    if minutes < 60 { return "" + minutes + "m " + rest + "s" }
+    return "" + floor(minutes / 60) + "h " + (minutes % 60) + "m"
+}
+
+func formatAudioBytes(bytes: number) string {
+    if bytes < 1024 { return "" + bytes + " B" }
+    if bytes < 1048576 { return fixed(bytes / 1024, 1) + " KB" }
+    return fixed(bytes / 1048576, 1) + " MB"
+}
+
+func parseRecentActivity(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    return Json {
+        sampled: parsed.num("sampled"),
+        completed: parsed.num("completed"),
+        error: parsed.num("error"),
+        pending: parsed.num("pending")
+    }
+}
+
+// AssemblyAI timestamps carry no zone designator; they are UTC.
+export func parseApiTime(value: string) number {
+    if value == "" { return -1 }
+    zoned := testPattern("(?:Z|[+-]\\d{2}:?\\d{2})$", "", value) ? value : value + "Z"
+    ms := isoMillis(zoned)
+    return finite(ms) ? ms : -1
+}
+
+func renderAccountDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    sampled := fields.num("sampledTranscripts")
+    oldest := fields.text("oldestSampledAt")
+    region := fields.text("region") != "" ? fields.text("region") : "us"
+    reachable := fields.text("reachable") != "" ? fields.text("reachable") : "yes"
+    statusObj := reachable == "no"
+        ? Json { kind: "status-dot", status: "error", label: "Could not reach AssemblyAI" }
+        : Json { kind: "status-dot", status: "healthy", label: "Connected" }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "AssemblyAI account · " + region + " region",
+        status: statusObj,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Endpoint",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "API Base", value: fields.text("endpoint"), copyable: true },
+                            Json { key: "Region", value: fields.text("region") },
+                            Json { key: "Auth Header", value: "authorization: <key> (no Bearer prefix)" }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Transcripts live on the host they were created against, so an EU account cannot see ones submitted through the default host, and vice versa.",
+                        variant: "muted"
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: recentActivityTitle(),
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Transcripts sampled", value: "" + sampled },
+                            Json { key: "Completed", value: "" + fields.num("completedTranscripts") },
+                            Json { key: "Failed", value: "" + fields.num("erroredTranscripts") },
+                            Json { key: "Queued / processing", value: "" + fields.num("pendingTranscripts") },
+                            Json { key: "Oldest sampled", value: oldest != "" ? oldest : "—" }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: recentActivityNote(),
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() },
+        speechPanel: speechPanelConfig()
+    }
+}
+
+func renderTranscriptDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    st := fields.text("status") != "" ? fields.text("status") : "unknown"
+    duration := fields.num("audioDuration")
+    confidence := fields.num("confidence")
+    model := fields.text("speechModel")
+    extId := resource.text("externalId")
+    if extId == "" {
+        tid := transcriptIdOf(resource.text("id"))
+        extId = tid.flag("ok") ? tid.text("id") : resource.text("id")
+    }
+
+    var sourceItems: Json[] = [
+        Json { key: "Audio URL", value: fields.text("audioUrl") != "" ? fields.text("audioUrl") : "—", copyable: true },
+        Json { key: "Created", value: fields.text("created") != "" ? fields.text("created") : "—" },
+        Json { key: "Completed", value: fields.text("completed") != "" ? fields.text("completed") : "—" }
+    ]
+    if fields.text("errorMessage") != "" {
+        sourceItems.push(Json { key: "Error", value: fields.text("errorMessage") })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Transcript",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Transcript ID", value: extId, copyable: true },
+                    Json { key: "Status", value: st },
+                    Json { key: "Speech Model", value: model != "" ? model : "—" },
+                    Json { key: "Language", value: fields.text("languageCode") != "" ? fields.text("languageCode") : "—" },
+                    Json { key: "Audio Duration", value: formatDuration(duration) },
+                    Json { key: "Confidence", value: confidence > 0 ? fixed(confidence * 100, 1) + "%" : "—" },
+                    Json { key: "Words", value: "" + fields.num("wordCount") },
+                    Json { key: "Speaker Labels", value: fields.flag("speakerLabels") ? "Enabled" : "Disabled" }
+                ]
+            }]
+        },
+        Json {
+            kind: "section",
+            title: "Source",
+            children: [Json { kind: "key-value-list", items: sourceItems }]
+        }
+    ]
+
+    preview := fields.text("textPreview")
+    if preview != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Text",
+            children: [Json { kind: "text", content: preview, copyable: true }]
+        })
+    }
+
+    activity := parseRecentActivity(resource.get("resolvedOutputs").text("__recentActivity__"))
+    if activity.present() {
+        sections.push(Json {
+            kind: "section",
+            title: recentActivityTitle(),
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Transcripts sampled", value: "" + activity.num("sampled") },
+                        Json { key: "Completed", value: "" + activity.num("completed") },
+                        Json { key: "Failed", value: "" + activity.num("error") },
+                        Json { key: "Queued / processing", value: "" + activity.num("pending") }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    content: recentActivityNote(),
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: model != "" ? "AssemblyAI transcript · " + model : "AssemblyAI transcript",
+        status: Json { kind: "status-dot", status: statusDot(st), label: st },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        speechPanel: speechPanelConfig()
+    }
+}
+
+export func createAssemblyAiClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    rawRegion := toLower(credentials.text("region"))
+    region := rawRegion == "eu" ? "eu" : "us"
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    baseUrl := transcriptHost(region)
+    ctx := Json {
+        apiKey,
+        region,
+        baseUrl,
+        agentsUrl: agentsBaseUrl(),
+        llmUrl: llmBaseUrl(region),
+        caCert
+    }
+
+    recentTranscripts := () => {
+        res := aaiReq(baseUrl, apiKey, caCert, http, "GET", "/v2/transcript", Json { limit: sampleLimit() }, jsonValue(null), true)
+        if !res.flag("ok") { return res }
+        req := requireListPage(res.get("body"), "AssemblyAI", "/v2/transcript", "transcripts")
+        if !req.flag("ok") { return Json { ok: false, incomplete: true, error: req.text("error") } }
+        return Json { ok: true, items: req.get("items") }
+    }
+
+    transcriptPage := (before: string) => {
+        var q = Json { limit: jobPageSize() }
+        if before != "" { q = q.set("before_id", jsonValue(before)) }
+        res := aaiReq(baseUrl, apiKey, caCert, http, "GET", "/v2/transcript", q, jsonValue(null), true)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        req := requireListPage(body, "AssemblyAI", "/v2/transcript", "transcripts")
+        if !req.flag("ok") { return Json { ok: false, incomplete: true, error: req.text("error") } }
+        rows := req.rows("items")
+        prevUrl := body.get("page_details").text("prev_url")
+        more := prevUrl != "" || rows.length == jobPageSize()
+        nextId := rows.length > 0 && more ? rows[rows.length - 1].text("id") : ""
+        return Json { ok: true, rows, next: nextId }
+    }
+
+    allTranscripts := () => {
+        var out: Json[] = []
+        var before = ""
+        var page = 0
+        for page < maxTranscriptPages() {
+            pRes := transcriptPage(before)
+            if !pRes.flag("ok") { return pRes }
+            for row in pRes.rows("rows") { out.push(row) }
+            nextId := pRes.text("next")
+            if nextId == "" { return Json { ok: true, items: out } }
+            before = nextId
+            page = page + 1
+        }
+        return Json {
+            ok: false,
+            incomplete: true,
+            error: "AssemblyAI: /v2/transcript has more than Infrawrench reads. It stopped at " + maxTranscriptPages() + " pages (" + out.length + (out.length == 1 ? " item" : " items") + "), and a partial list would read the rest as deleted, so this one was not used."
+        }
+    }
+
+    getTranscript := (id: string) => {
+        return aaiReq(baseUrl, apiKey, caCert, http, "GET", "/v2/transcript/" + pathEncode(id), Json {}, jsonValue(null), true)
+    }
+
+    findListRow := (id: string) => {
+        var before = ""
+        var page = 0
+        for page < maxRowLookupPages() {
+            pRes := transcriptPage(before)
+            if !pRes.flag("ok") { return jsonValue(null) }
+            for r in pRes.rows("rows") {
+                if r.text("id") == id { return r }
+            }
+            nextId := pRes.text("next")
+            if nextId == "" { return jsonValue(null) }
+            before = nextId
+            page = page + 1
+        }
+        return jsonValue(null)
+    }
+
+    mapTranscript := (t: Json, accountId: string) => {
+        st := t.text("status") != "" ? t.text("status") : "queued"
+        text := t.text("text")
+        created := t.text("created")
+        completed := t.text("completed")
+        tid := t.text("id")
+        resUrl := t.text("resource_url") != "" ? t.text("resource_url") : baseUrl + "/v2/transcript/" + tid
+        preview := len(text) > 500 ? substring(text, 0, 500) + "…" : text
+        return Json {
+            id: accountId + ":" + transcriptType() + ":" + tid,
+            pluginId: pluginId(),
+            resourceTypeId: transcriptType(),
+            accountId,
+            displayName: buildDisplayName(t, text),
+            fields: Json {
+                status: st,
+                speechModel: modelOf(t),
+                audioDuration: t.num("audio_duration"),
+                languageCode: t.text("language_code"),
+                confidence: t.num("confidence"),
+                wordCount: t.rows("words").length,
+                speakerLabels: t.flag("speaker_labels"),
+                audioUrl: t.text("audio_url"),
+                textPreview: preview,
+                errorMessage: t.text("error"),
+                created,
+                completed
+            },
+            resolvedOutputs: Json {
+                transcriptId: tid,
+                resourceUrl: resUrl,
+                audioUrl: t.text("audio_url"),
+                languageCode: t.text("language_code"),
+                text
+            },
+            secretStates: [],
+            externalId: tid,
+            createdAt: created,
+            updatedAt: completed != "" ? completed : created
+        }
+    }
+
+    buildAccount := (accountId: string) => {
+        var items: Json[] = []
+        var reachable = true
+        rRes := recentTranscripts()
+        if !rRes.flag("ok") {
+            if rRes.flag("incomplete") { return rRes }
+            reachable = false
+        } else {
+            items = rRes.rows("items")
+        }
+        var completed = 0
+        var errored = 0
+        var pending = 0
+        var oldest = ""
+        for item in items {
+            st := item.text("status")
+            if st == "completed" {
+                completed = completed + 1
+            } else if st == "error" {
+                errored = errored + 1
+            } else {
+                pending = pending + 1
+            }
+            cr := item.text("created")
+            if cr != "" && (oldest == "" || cr < oldest) { oldest = cr }
+        }
+        stamp := isoFromMillis(now())
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":" + accountType() + ":" + accountIdValue(),
+                pluginId: pluginId(),
+                resourceTypeId: accountType(),
+                accountId,
+                displayName: "AssemblyAI",
+                fields: Json {
+                    reachable: reachable ? "yes" : "no",
+                    endpoint: baseUrl,
+                    region,
+                    sampledTranscripts: items.length,
+                    completedTranscripts: completed,
+                    erroredTranscripts: errored,
+                    pendingTranscripts: pending,
+                    oldestSampledAt: oldest
+                },
+                resolvedOutputs: Json { endpoint: baseUrl, region },
+                secretStates: [],
+                externalId: accountIdValue(),
+                createdAt: stamp,
+                updatedAt: stamp
+            }
+        }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == accountType() { return buildAccount(accountId) }
+        if isVoiceAgentType(typeId) { return getVoiceResource(ctx, http, typeId, resourceId, accountId) }
+        if typeId != transcriptType() {
+            return Json { ok: false, error: "AssemblyAI plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        tid := transcriptIdOf(resourceId)
+        if !tid.flag("ok") { return tid }
+        id := tid.text("id")
+        res := getTranscript(id)
+        if !res.flag("ok") { return res }
+        data := res.get("body")
+        if data.text("created") != "" {
+            return Json { ok: true, resource: mapTranscript(data, accountId) }
+        }
+        row := findListRow(id)
+        return Json { ok: true, resource: mapTranscript(withListRow(data, row), accountId) }
+    }
+
+    transcriptJobSeries := (timeRange: Json) => {
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 30 * dayMs()
+        var items: Json[] = []
+        var before = ""
+        var page = 0
+        for page < maxJobPages() {
+            pRes := transcriptPage(before)
+            if !pRes.flag("ok") { return pRes }
+            rows := pRes.rows("rows")
+            for r in rows { items.push(r) }
+            nextId := pRes.text("next")
+            if nextId == "" { break }
+            if rows.length > 0 {
+                oldest := parseApiTime(rows[rows.length - 1].text("created"))
+                if oldest >= 0 && oldest < startMs { break }
+            }
+            before = nextId
+            page = page + 1
+        }
+
+        jobs := dict<number>()
+        failed := dict<number>()
+        tSum := dict<number>()
+        tCount := dict<number>()
+        var stamps: number[] = []
+        var t = floor(startMs / dayMs()) * dayMs()
+        for t <= endMs {
+            k := "" + t
+            jobs.put(k, 0)
+            failed.put(k, 0)
+            tSum.put(k, 0)
+            tCount.put(k, 0)
+            stamps.push(t)
+            t = t + dayMs()
+        }
+        for item in items {
+            created := parseApiTime(item.text("created"))
+            if created < 0 || created < startMs || created > endMs { continue }
+            k := "" + (floor(created / dayMs()) * dayMs())
+            if !jobs.has(k) { continue }
+            jobs.put(k, jobs.getOr(k, 0) + 1)
+            st := item.text("status")
+            if st == "error" { failed.put(k, failed.getOr(k, 0) + 1) }
+            completed := parseApiTime(item.text("completed"))
+            if st == "completed" && completed >= 0 && completed >= created {
+                tSum.put(k, tSum.getOr(k, 0) + (completed - created) / 1000)
+                tCount.put(k, tCount.getOr(k, 0) + 1)
+            }
+        }
+
+        var jobPts: Json[] = []
+        var failPts: Json[] = []
+        var turnPts: Json[] = []
+        for st in stamps {
+            k := "" + st
+            jobPts.push(Json { timestamp: st, value: jobs.getOr(k, 0) })
+            failPts.push(Json { timestamp: st, value: failed.getOr(k, 0) })
+            cnt := tCount.getOr(k, 0)
+            if cnt > 0 {
+                avg := parseNumber(fixed(tSum.getOr(k, 0) / cnt, 1))
+                turnPts.push(Json { timestamp: st, value: finite(avg) ? avg : 0 })
+            }
+        }
+        var series: Json[] = [
+            Json { label: "Transcripts", unit: "count", points: jobPts },
+            Json { label: "Failed transcripts", unit: "count", points: failPts }
+        ]
+        if turnPts.length > 0 {
+            series.push(Json { label: "Avg turnaround", unit: "seconds", points: turnPts })
+        }
+        return Json { ok: true, series }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported client callbacks
+    // -------------------------------------------------------------------------
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+
+    caps.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != accountType() && typeId != transcriptType() {
+            return ClientReply.Err("AssemblyAI plugin: transcribeAudio not supported for type \"" + typeId + "\"", 0)
+        }
+        startedAt := now()
+        audio := fromBase64(padBase64(payload.text("audioBase64")))
+        if !audio.present() || audio.size() == 0 {
+            return ClientReply.Err("AssemblyAI plugin: empty audio payload", 0)
+        }
+        if audio.size() > maxAudioBytes() {
+            return ClientReply.Err("AssemblyAI plugin: clip is " + formatAudioBytes(audio.size()) + ", above this panel's " + formatAudioBytes(maxAudioBytes()) + " limit.", 0)
+        }
+
+        upRes := uploadRawAudio(baseUrl, apiKey, caCert, http, audio)
+        if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+        audioUrl := upRes.text("uploadUrl")
+
+        model := payload.text("modelId") != "" ? payload.text("modelId") : defaultModel()
+        language := payload.text("language") != "" ? payload.text("language") : autoLanguage()
+        modelsArr := model == defaultModel() ? [defaultModel(), "universal-2"] : [model]
+
+        var submitBody = Json {
+            audio_url: audioUrl,
+            speech_models: modelsArr,
+            punctuate: true,
+            format_text: true,
+            speaker_labels: true
+        }
+        if language == autoLanguage() {
+            submitBody = submitBody.set("language_detection", jsonValue(true))
+        } else {
+            submitBody = submitBody.set("language_code", jsonValue(language))
+        }
+
+        subRes := aaiReq(baseUrl, apiKey, caCert, http, "POST", "/v2/transcript", Json {}, submitBody, true)
+        if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+        jobId := subRes.get("body").text("id")
+        if jobId == "" {
+            return ClientReply.Err("AssemblyAI plugin: /v2/transcript returned no job id", 0)
+        }
+
+        deadline := now() + pollTimeoutMs()
+        var finished = Json {}
+        var done = false
+        for !done {
+            curRes := getTranscript(jobId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            curSt := cur.text("status")
+            if curSt == "completed" {
+                finished = cur
+                done = true
+            } else if curSt == "error" {
+                errDetail := cur.text("error") != "" ? cur.text("error") : "no error message returned"
+                return ClientReply.Err("AssemblyAI transcription failed: " + errDetail + " (transcript " + jobId + ")", 0)
+            } else if now() + pollIntervalMs() > deadline {
+                shownSt := curSt != "" ? curSt : "queued"
+                return ClientReply.Err("AssemblyAI transcription did not finish within " + (pollTimeoutMs() / 1000) + "s. Transcript " + jobId + " is still \"" + shownSt + "\" and will appear in this account's transcript list once it completes.", 0)
+            } else {
+                sleep(pollIntervalMs())
+            }
+        }
+
+        elapsedSeconds := (now() - startedAt) / 1000
+        var wordItems: Json[] = []
+        for w in finished.rows("words") {
+            var wi = Json { text: w.text("text") }
+            if w.get("start").kind() == "number" { wi = wi.set("start", jsonValue(w.num("start") / 1000)) }
+            if w.get("end").kind() == "number" { wi = wi.set("end", jsonValue(w.num("end") / 1000)) }
+            if w.text("speaker") != "" { wi = wi.set("speaker", jsonValue(w.text("speaker"))) }
+            wordItems.push(wi)
+        }
+
+        durVal := finished.get("audio_duration")
+        hasDur := durVal.kind() == "number"
+        confVal := finished.get("confidence")
+        hasConf := confVal.kind() == "number"
+        usedModel := modelOf(finished) != "" ? modelOf(finished) : model
+
+        var summaryParts: string[] = ["Model " + usedModel]
+        if hasDur { summaryParts.push(formatDuration(durVal.asNum()) + " of audio") }
+        summaryParts.push("" + wordItems.length + " words")
+        if hasConf { summaryParts.push(fixed(confVal.asNum() * 100, 1) + "% confidence") }
+        summaryParts.push(fixed(elapsedSeconds, 1) + "s round trip")
+
+        var result = Json {
+            text: finished.text("text"),
+            summary: join(summaryParts, " · "),
+            requestId: finished.text("id")
+        }
+        if finished.text("language_code") != "" {
+            result = result.set("language", jsonValue(finished.text("language_code")))
+        }
+        if hasDur { result = result.set("durationSeconds", durVal) }
+        if hasConf { result = result.set("confidence", confVal) }
+        if wordItems.length > 0 { result = result.set("words", jsonValue(wordItems)) }
+        return ClientReply.Ok(result)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == accountType() {
+                aRes := buildAccount(accountId)
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                return ClientReply.Ok(jsonValue([aRes.get("resource")]))
+            }
+            if isVoiceAgentType(typeId) {
+                vRes := listVoiceResources(ctx, http, typeId, accountId)
+                if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                return ClientReply.Ok(vRes.get("items"))
+            }
+            if typeId != transcriptType() {
+                return ClientReply.Err("AssemblyAI plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            allRes := allTranscripts()
+            if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+            items := allRes.rows("items")
+            var out: Json[] = []
+            var i = 0
+            for i < items.length {
+                item := items[i]
+                if i < hydrateLimit() {
+                    gRes := getTranscript(item.text("id"))
+                    if gRes.flag("ok") {
+                        out.push(mapTranscript(withListRow(gRes.get("body"), item), accountId))
+                    } else {
+                        out.push(mapTranscript(item, accountId))
+                    }
+                } else {
+                    out.push(mapTranscript(item, accountId))
+                }
+                i = i + 1
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId != transcriptType() && typeId != accountType() && !isVoiceAgentType(typeId) {
+                return ClientReply.Err("AssemblyAI plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            val := res.get("resource").get("resolvedOutputs").get(outputKey)
+            if !val.exists() {
+                return ClientReply.Err("AssemblyAI plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+            }
+            return ClientReply.Ok(jsonValue(val.asText()))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if isVoiceAgentType(typeId) {
+                res := deleteVoiceResource(ctx, http, typeId, resourceId)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId != transcriptType() {
+                return ClientReply.Err("AssemblyAI plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+            }
+            tid := transcriptIdOf(resourceId)
+            if !tid.flag("ok") { return ClientReply.Err(tid.text("error"), 0) }
+            res := aaiReq(baseUrl, apiKey, caCert, http, "DELETE", "/v2/transcript/" + pathEncode(tid.text("id")), Json {}, jsonValue(null), true)
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("resource")
+            if isVoiceAgentType(typeId) {
+                return ClientReply.Ok(jsonValue(voiceStats(resource)))
+            }
+            fields := resource.get("fields")
+            if typeId == accountType() {
+                failed := fields.num("erroredTranscripts")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Transcripts sampled", value: "" + fields.num("sampledTranscripts") },
+                    Json { label: "Completed", value: "" + fields.num("completedTranscripts") },
+                    Json { label: "Failed", value: "" + failed, variant: failed > 0 ? "status-degraded" : "default" },
+                    Json { label: "Region", value: fields.text("region") }
+                ]))
+            }
+            st := fields.text("status")
+            variant := st == "completed" ? "status-healthy" : (st == "error" ? "status-error" : "status-degraded")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant },
+                Json { label: "Model", value: fields.text("speechModel") != "" ? fields.text("speechModel") : "—" },
+                Json { label: "Duration", value: formatDuration(fields.num("audioDuration")) },
+                Json { label: "Language", value: fields.text("languageCode") != "" ? fields.text("languageCode") : "—" }
+            ]))
+        },
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != transcriptType() {
+                return ClientReply.Ok(resource)
+            }
+            rRes := recentTranscripts()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            items := rRes.rows("items")
+            var completed = 0
+            var errored = 0
+            var pending = 0
+            for item in items {
+                st := item.text("status")
+                if st == "completed" {
+                    completed = completed + 1
+                } else if st == "error" {
+                    errored = errored + 1
+                } else {
+                    pending = pending + 1
+                }
+            }
+            activityJson := Json { sampled: items.length, completed, error: errored, pending }.encode()
+            outs := resource.get("resolvedOutputs").set("__recentActivity__", jsonValue(activityJson))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outs))
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == accountType() { return ClientReply.Ok(renderAccountDetail(resource)) }
+            if isVoiceAgentType(typeId) { return ClientReply.Ok(renderVoiceDetail(resource)) }
+            return ClientReply.Ok(renderTranscriptDetail(resource))
+        },
+        renderSidebarItem: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if isVoiceAgentType(typeId) { return renderVoiceSidebar(resource) }
+            if typeId == accountType() {
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json { kind: "status-dot", status: "info", label: "Account" }
+                }
+            }
+            st := resource.get("fields").text("status") != "" ? resource.get("fields").text("status") : "unknown"
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: statusDot(st), label: st }
+            }
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            res := getVoiceCreateConfig(ctx, http, typeId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            res := createVoiceResource(ctx, http, typeId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateVoiceResource(ctx, http, typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId == accountType() {
+                jRes := transcriptJobSeries(timeRange)
+                if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), jRes.num("status")) }
+                var out: Json[] = []
+                for s in jRes.rows("series") { out.push(s) }
+                sRes := voiceAccountMetrics(ctx, http, timeRange)
+                if sRes.flag("ok") {
+                    for s in sRes.rows("series") {
+                        var nonZero = false
+                        for pt in s.rows("points") {
+                            if pt.num("value") != 0 {
+                                nonZero = true
+                                break
+                            }
+                        }
+                        if nonZero { out.push(s) }
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == voiceAgentType() {
+                vRes := voiceAgentMetrics(ctx, http, resourceId, timeRange)
+                if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                return ClientReply.Ok(vRes.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        capabilities: caps
+    }
+}

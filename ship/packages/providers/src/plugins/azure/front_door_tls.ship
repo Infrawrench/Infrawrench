@@ -1,0 +1,135 @@
+import { jsonValue } from "std/json"
+import { join, split, toLower, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes } from "std/collections"
+import { armBase } from "./http"
+
+export func frontDoorApiVersion() string {
+    return "2026-07-01"
+}
+
+export func frontDoorDefaultGroupPolicy() string {
+    return "Standard"
+}
+
+export func frontDoorTlsGroups() string[] {
+    return [
+        "SecP256r1MLKEM768",
+        "SecP384r1MLKEM1024",
+        "X25519MLKEM768",
+        "prime256v1",
+        "secp384r1",
+        "secp521r1",
+        "X25519"
+    ]
+}
+
+export func frontDoorGroupPolicies() string[] {
+    return ["Standard", "Enhanced", "Custom"]
+}
+
+export func frontDoorEffectiveGroups(policy: string, customGroups: Json) string {
+    if policy == "Standard" {
+        return "SecP256r1MLKEM768,X25519MLKEM768,prime256v1,secp384r1,secp521r1"
+    }
+    if policy == "Enhanced" {
+        return "SecP256r1MLKEM768,prime256v1,secp384r1,secp521r1"
+    }
+    if policy != "Custom" || customGroups.kind() != "array" {
+        return ""
+    }
+    var out: string[] = []
+    for item in customGroups.list() {
+        if item.kind() == "string" && item.asText() != "" {
+            out.push(item.asText())
+        }
+    }
+    return join(out, ",")
+}
+
+export func frontDoorChildPath(subscriptionId: string, collection: string, externalId: string) Json {
+    parts := split(externalId, "/")
+    rg := parts.length > 0 ? parts[0] : ""
+    profile := parts.length > 1 ? parts[1] : ""
+    name := parts.length > 2 ? parts[2] : ""
+    if rg == "" || profile == "" || name == "" {
+        return Json {
+            ok: false,
+            error: "Cannot determine the Front Door profile and name for this resource"
+        }
+    }
+    path := "/subscriptions/" + subscriptionId +
+        "/resourceGroups/" + encodeUrlComponent(rg) +
+        "/providers/Microsoft.Cdn/profiles/" + encodeUrlComponent(profile) +
+        "/" + collection + "/" + encodeUrlComponent(name)
+    return Json { ok: true, path }
+}
+
+export func parseFrontDoorGroups(value: string) Json {
+    byLower := dict<string>()
+    for g in frontDoorTlsGroups() {
+        byLower.put(toLower(g), g)
+    }
+    var groups: string[] = []
+    for part in split(value, ",") {
+        typed := trim(part)
+        if typed == "" { continue }
+        group := byLower.getOr(toLower(typed), "")
+        if group == "" {
+            return Json {
+                ok: false,
+                error: "\"" + typed + "\" is not a Front Door key exchange group. Choose from " + join(frontDoorTlsGroups(), ", ") + "."
+            }
+        }
+        if !includes(groups, group) {
+            groups.push(group)
+        }
+    }
+    return Json { ok: true, groups }
+}
+
+export func updateFrontDoorDomain(
+    armGetFn: (url: string) => Json,
+    armPatchFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    resource: Json,
+    fields: Json
+) Json {
+    policy := fields.text("serverTlsGroupPolicy")
+    if policy == "" {
+        return Json { ok: false, error: "Choose a key exchange policy" }
+    }
+    if !includes(frontDoorGroupPolicies(), policy) {
+        return Json { ok: false, error: "\"" + policy + "\" is not a Front Door key exchange policy" }
+    }
+    var groups: string[] = []
+    if policy == "Custom" {
+        parsed := parseFrontDoorGroups(fields.text("serverTlsGroups"))
+        if !parsed.flag("ok") { return parsed }
+        for g in parsed.rows("groups") { groups.push(g.asText()) }
+        if groups.length == 0 {
+            return Json { ok: false, error: "A Custom key exchange policy needs at least one key exchange group" }
+        }
+    }
+    pathRes := frontDoorChildPath(subscriptionId, "customDomains", resource.text("externalId"))
+    if !pathRes.flag("ok") { return pathRes }
+    url := armBase() + pathRes.text("path") + "?api-version=" + frontDoorApiVersion()
+    curRes := armGetFn(url)
+    if !curRes.flag("ok") { return curRes }
+    tls := curRes.get("body").get("properties").get("tlsSettings")
+    if tls.kind() != "object" || tls.text("certificateType") == "" {
+        return Json {
+            ok: false,
+            error: "This domain has no HTTPS settings yet, so it has no key exchange policy"
+        }
+    }
+    var nextTls = tls.dropKey("serverTlsGroups").set("serverTlsGroupPolicy", jsonValue(policy))
+    if policy == "Custom" {
+        nextTls = nextTls.set("serverTlsGroups", jsonValue(groups))
+    }
+    return armPatchFn(url, Json {
+        properties: Json {
+            tlsSettings: nextTls
+        }
+    })
+}

@@ -1,0 +1,200 @@
+import { indexBy } from "std/json"
+import { includes, concat } from "std/collections"
+import { join, trim } from "std/str"
+import { strings, textOr, countLabel } from "../../records"
+import { optionalNumber } from "./form"
+
+export func newDestination(kind: string, sink: Json) Json {
+    if kind == "warehouse" {
+        accounts := sink.rows("accounts")
+        return Json { kind, pluginId: sink.text("pluginId"), accountId: accounts.length == 1 ? accounts[0].text("id") : "", target: Json {} }
+    }
+    if kind == "http" { return Json { kind, method: "POST", urlHint: "" } }
+    return Json { kind: "s3", bucket: "", prefix: "infrawrench", region: "us-east-1", endpoint: "", forcePathStyle: false }
+}
+
+export func exportDraft(row: Json, zone: string) Json {
+    if row.text("id") == "" {
+        return Json { name: "", format: "csv", schema: "native", enabled: true, cadence: "daily", hour: 4,
+            timezone: textOr(zone,"UTC"), restatementDays: 7, destination: newDestination("s3",Json {}),
+            query: Json { version: 1, dimensions: ["provider","account","service","region"], tagKeys: [], filters: [] } }
+    }
+    var draft = Json {}
+    for key in ["name","format","schema","query","cadence","hour","timezone","restatementDays","enabled","destination"] {
+        draft = draft.set(key,row.get(key))
+    }
+    return draft
+}
+
+export func editWindow(draft: Json, raw: string) Json {
+    days := optionalNumber(raw)
+    return days.present() ? draft.set("restatementDays",days) : draft
+}
+
+export func exportInput(draft: Json) Json {
+    if trim(draft.text("name")) == "" { return Json { error: "Enter an export name." } }
+    days := draft.num("restatementDays")
+    if days < 0 || days > 90 || days%1 != 0 { return Json { error: "Enter a whole number of days from 0 to 90." } }
+    if trim(draft.text("timezone")) == "" { return Json { error: "Enter a timezone." } }
+    // Credentials are write-only. A blank field on edit must not replace a
+    // stored key. Never include the previous destination's credential type.
+    kind := draft.get("destination").text("kind")
+    var body = draft.dropKey("accessKeyId").dropKey("secretAccessKey").dropKey("url")
+    if kind == "warehouse" { body = body.set("schema","native") }
+    if kind == "s3" {
+        for field in ["accessKeyId","secretAccessKey"] {
+            if draft.text(field) != "" { body = body.set(field,draft.text(field)) }
+        }
+    }
+    if kind == "http" && draft.text("url") != "" { body = body.set("url",draft.text("url")) }
+    return Json { body }
+}
+
+export func virtualOptions(options: Json[], selected: string[]) Json[] {
+    known := indexBy(options,"value")
+    var missing: Json[] = []
+    for item in selected { if !known.get(item).present() { missing.push(Json { value: item, label: item }) } }
+    return concat(options,missing)
+}
+
+export func warehouseTarget(fields: Json[], target: Json, key: string, value: string) Json {
+    if target.text(key) == value { return target }
+    var next = value == "" ? target.dropKey(key) : target.set(key,value)
+    // A database switch invalidates both its schema and all dependent tables.
+    var changed = [key]
+    var seen = [key]
+    for changed.length > 0 {
+        field := changed.popOr("")
+        for child in fields {
+            name := child.text("key")
+            if name != "" && !includes(seen,name) && includes(strings(child.rows("dependsOn")),field) {
+                seen.push(name)
+                next = next.dropKey(name)
+                changed.push(name)
+            }
+        }
+    }
+    return next
+}
+
+export func warehouseLookup(account: string, field: Json, target: Json) Json {
+    var deps = Json {}
+    for key in strings(field.rows("dependsOn")) {
+        if target.text(key) == "" { return Json {} }
+        deps = deps.set(key,target.text(key))
+    }
+    return Json { accountId: account, field: field.text("key"), target: deps }
+}
+
+export func exportRunResult(row: Json, result: Json) Json {
+    prefix := "\"" + row.text("name") + "\" "
+    if result.text("status") == "failed" { return Json { error: prefix + "failed: " + textOr(result.text("error"),"unknown error") } }
+    if result.text("error") != "" { return result }
+    if result.get("objects").kind() != "array" || !result.get("rowCount").present() {
+        return Json { error: "Couldn’t confirm the export run." }
+    }
+    count := result.rows("objects").length
+    rows := countLabel(result.num("rowCount"))
+    if row.get("destination").text("kind") == "warehouse" {
+        return Json { notice: prefix + "loaded " + rows + " rows into " + count + " period(s)." }
+    }
+    return Json { notice: prefix + "wrote " + count + (count == 1 ? " object (" : " objects (") + rows + " rows)." }
+}
+
+export func destinationSummary(dest: Json, sinks: Json[]) string {
+    kind := dest.text("kind")
+    if kind == "http" { return dest.text("method") + " " + dest.text("urlHint") }
+    if kind == "s3" { return "s3://" + dest.text("bucket") + "/" + dest.text("prefix") }
+    sink := indexBy(sinks,"pluginId").get(dest.text("pluginId"))
+    name := textOr(sink.text("displayName"),dest.text("pluginId"))
+    account := indexBy(sink.rows("accounts"),"id").get(dest.text("accountId")).text("name")
+    var fields: string[] = []
+    for key in ["database","catalog","schema","table"] {
+        value := dest.get("target").text(key)
+        if value != "" { fields.push(value) }
+    }
+    return name + (account == "" ? "" : " (" + account + ")") + ": " + join(fields,".")
+}
+
+export func cadenceLabel(key: string) string {
+    return key == "weekly" ? "Weekly (Monday)" : key == "monthly" ? "Monthly (1st)" : "Daily"
+}
+
+export func layoutLabel(key: string) string {
+    return key == "focus-1.4" ? "FOCUS 1.4" : key == "focus-1.3" ? "FOCUS 1.3" : "Infrawrench columns"
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func export_destination_changes_do_not_carry_credentials_or_discard_stored_secret() {
+        empty := Json {}
+        draft := exportDraft(empty, "Europe/London").merge(Json {
+            name: "Charges",
+            schema: "focus-1.4",
+            url: "https://example.invalid",
+            accessKeyId: "demo",
+            secretAccessKey: ""
+        })
+        body := exportInput(draft).get("body")
+        assertEq(body.text("timezone"), "Europe/London")
+        assertEq(body.text("accessKeyId"), "demo")
+        assert(!body.get("url").exists())
+        assert(!body.get("secretAccessKey").exists())
+
+        httpBody := exportInput(draft.set("destination", newDestination("http", empty))).get("body")
+        assertEq(httpBody.text("url"), "https://example.invalid")
+        assert(!httpBody.get("accessKeyId").exists())
+
+        sink := newDestination("warehouse", Json { pluginId: "example", accounts: [Json { id: "a" }] })
+        whBody := exportInput(draft.set("destination", sink)).get("body")
+        assertEq(whBody.text("schema"), "native")
+        assertEq(whBody.get("destination").text("accountId"), "a")
+        assert(!whBody.get("url").exists())
+        assert(!whBody.get("accessKeyId").exists())
+        assertContains(exportInput(draft.set("restatementDays", 91)).text("error"), "90")
+    }
+
+    [test]
+    func warehouse_lookups_use_only_declared_dependencies_and_invalidate_descendants() {
+        fields := [
+            Json { key: "table", dependsOn: ["schema"] },
+            Json { key: "schema", dependsOn: ["database"] },
+            Json { key: "database" }
+        ]
+        target := Json {
+            database: "old",
+            schema: "private",
+            table: "costs",
+            warehouse: "unchanged"
+        }
+        assert(warehouseLookup("a", fields[0], target).equivalent(Json {
+            accountId: "a",
+            field: "table",
+            target: Json { schema: "private" }
+        }))
+        next := warehouseTarget(fields, target, "database", "new")
+        assert(next.equivalent(Json { database: "new", warehouse: "unchanged" }))
+        assert(warehouseLookup("a", fields[0], next).equivalent(Json {}))
+        assert(warehouseTarget(fields, target.dropKey("schema"), "database", "new").equivalent(next))
+    }
+
+    [test]
+    func manual_exports_distinguish_destination_notices_api_failures_and_incomplete_responses() {
+        row := Json { name: "Finance", destination: Json { kind: "http" } }
+        result := Json { status: "succeeded", rowCount: 42, objects: [Json {}] }
+        assertEq(exportRunResult(row, result).text("notice"), "\"Finance\" wrote 1 object (42 rows).")
+        assertEq(
+            exportRunResult(row.set("destination", Json { kind: "warehouse" }), result).text("notice"),
+            "\"Finance\" loaded 42 rows into 1 period(s)."
+        )
+        assertEq(
+            exportRunResult(row, Json { status: "failed", error: "denied" }).text("error"),
+            "\"Finance\" failed: denied"
+        )
+        assertEq(exportRunResult(row, Json { error: "offline" }).text("error"), "offline")
+        assert(exportRunResult(row, Json {}).text("error") != "")
+    }
+}

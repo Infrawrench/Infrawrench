@@ -1,0 +1,733 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { includes } from "std/collections"
+import { formatBytes } from "@infrawrench/ship-plugin-base"
+import { optNum, formatNumberCommas } from "./api"
+import {
+    acceptedAudioTypes,
+    autoLanguage,
+    defaultTtsModel,
+    defaultVoice,
+    isSttModel,
+    isTtsModel,
+    maxAudioBytes,
+    maxTtsCharacters,
+    speechModels,
+    sttLanguages,
+    ttsVoices
+} from "./speech"
+
+func dashVal(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "—" }
+    s := val.asText()
+    return s == "" ? "—" : s
+}
+
+func dashStr(s: string) string {
+    return s == "" ? "—" : s
+}
+
+func numOrZero(val: Json) number {
+    n := optNum(val)
+    return n.kind() == "number" ? n.asNum() : 0
+}
+
+export func formatByteValue(val: Json) string {
+    n := optNum(val)
+    if n.kind() != "number" { return "—" }
+    return formatBytes(n.asNum())
+}
+
+export func statusOf(raw: string) string {
+    s := toLower(raw)
+    if s == "succeeded" || s == "completed" || s == "active" { return "healthy" }
+    if includes([
+        "running", "in_progress", "queued", "validating",
+        "validating_files", "finalizing", "cancelling", "pending"
+    ], s) {
+        return "provisioning"
+    }
+    if s == "paused" || s == "expired" || s == "archived" || s == "cancelled" { return "degraded" }
+    if s == "failed" { return "error" }
+    return "info"
+}
+
+export func statVariant(raw: string) string {
+    mapped := statusOf(raw)
+    if mapped == "healthy" { return "status-healthy" }
+    if mapped == "error" { return "status-error" }
+    if mapped == "degraded" { return "status-degraded" }
+    return "default"
+}
+
+func statusDot(raw: string) Json {
+    var dot = Json { kind: "status-dot", status: statusOf(raw) }
+    if raw != "" { dot = dot.set("label", jsonValue(raw)) }
+    return dot
+}
+
+func kvSection(title: string, items: Json[]) Json {
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "key-value-list", items }]
+    }
+}
+
+func refreshActions() Json[] {
+    return [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    modelId := fields.text("modelId") != "" ? fields.text("modelId") : resource.text("displayName")
+    isFineTuned := fields.get("isFineTuned").kind() == "boolean" && fields.flag("isFineTuned")
+    speechCapable := isTtsModel(modelId) || isSttModel(modelId)
+
+    var headerActions = refreshActions()
+    if isFineTuned {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Delete fine-tuned model",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "delete-fine-tuned-model",
+                destructive: true,
+                confirmMessage: "Permanently delete " + modelId + "? Anything still calling this model id will start failing. Only fine-tuned models can be deleted, and only by an organization Owner.",
+                successMessage: "Fine-tuned model deleted."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: isFineTuned ? "OpenAI fine-tuned model" : "OpenAI model",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            kvSection("Model", [
+                Json { key: "Model ID", value: modelId, copyable: true },
+                Json { key: "Owned By", value: dashVal(fields.get("ownedBy")) },
+                Json { key: "Created", value: dashVal(fields.get("created")) },
+                Json { key: "Fine-tuned", value: isFineTuned ? "Yes" : "No" }
+            ]),
+            kvSection("Speech support", [
+                Json { key: "Text-to-speech", value: isTtsModel(modelId) ? "Yes (/v1/audio/speech)" : "No" },
+                Json { key: "Transcription", value: isSttModel(modelId) ? "Yes (/v1/audio/transcriptions)" : "No" }
+            ])
+        ],
+        headerActions,
+        metricsCapability: Json { defaultTimeRangeMs: 7 * 24 * 60 * 60 * 1000 },
+        speechPanel: Json {
+            modes: ["tts", "stt"],
+            tabLabel: "Speech",
+            subtitle: speechCapable ?
+                modelId + " · mp3 out, 4,096 characters per request · 25 MB per clip in" :
+                modelId + " can't do audio. Pick a speech model below.",
+            helpText: "One picker drives both halves; synthesis falls back to gpt-4o-mini-tts and transcription to gpt-4o-transcribe if the model can't do that half. Word timings need whisper-1; speaker labels need gpt-4o-transcribe-diarize.",
+            voices: ttsVoices(),
+            defaultVoice: defaultVoice(),
+            voiceLabel: "Voice",
+            models: speechModels(),
+            defaultModel: speechCapable ? modelId : defaultTtsModel(),
+            modelLabel: "Model",
+            languages: sttLanguages(),
+            defaultLanguage: autoLanguage(),
+            languageLabel: "Language",
+            acceptedAudioTypes: acceptedAudioTypes(),
+            maxCharacters: maxTtsCharacters(),
+            maxAudioBytes: maxAudioBytes(),
+            synthesizeLabel: "Synthesize",
+            transcribeLabel: "Transcribe"
+        }
+    }
+}
+
+func renderFineTuningJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    terminal := includes(["succeeded", "failed", "cancelled"], status)
+    errMsg := fields.text("errorMessage")
+
+    var headerActions = refreshActions()
+    if !terminal {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Pause",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "pause-fine-tuning-job",
+                successMessage: "Fine-tuning job paused."
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Resume",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "resume-fine-tuning-job",
+                successMessage: "Fine-tuning job resumed."
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel-fine-tuning-job",
+                confirmMessage: "Cancel this fine-tuning job? Tokens already trained are still billed and the run cannot be restarted.",
+                successMessage: "Fine-tuning job cancelled."
+            }
+        })
+    }
+
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    var sections: Json[] = [
+        kvSection("Run", [
+            Json { key: "Job ID", value: extId, copyable: true },
+            Json { key: "Status", value: dashStr(status) },
+            Json { key: "Base Model", value: dashVal(fields.get("model")) },
+            Json { key: "Fine-tuned Model", value: dashVal(fields.get("fineTunedModel")), copyable: true },
+            Json { key: "Method", value: dashVal(fields.get("method")) },
+            Json { key: "Seed", value: dashVal(fields.get("seed")) }
+        ]),
+        kvSection("Data", [
+            Json { key: "Training File", value: dashVal(fields.get("trainingFile")) },
+            Json { key: "Validation File", value: dashVal(fields.get("validationFile")) },
+            Json { key: "Trained Tokens", value: formatNumberCommas(numOrZero(fields.get("trainedTokens"))) }
+        ]),
+        kvSection("Timeline", [
+            Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+            Json { key: "Estimated Finish", value: dashVal(fields.get("estimatedFinish")) },
+            Json { key: "Finished", value: dashVal(fields.get("finishedAt")) }
+        ])
+    ]
+    if errMsg != "" {
+        sections.push(kvSection("Failure", [Json { key: "Error", value: errMsg }]))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI fine-tuning job · " + dashVal(fields.get("model")),
+        status: statusDot(status),
+        sections,
+        headerActions
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    cancellable := includes(["validating", "in_progress", "finalizing"], status)
+    var headerActions = refreshActions()
+    if cancellable {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel batch",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel-batch",
+                confirmMessage: "Cancel this batch? Requests that already completed stay billed and their output file is still produced.",
+                successMessage: "Batch cancellation requested."
+            }
+        })
+    }
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI batch · " + dashVal(fields.get("endpoint")),
+        status: statusDot(status),
+        sections: [
+            kvSection("Batch", [
+                Json { key: "Batch ID", value: extId, copyable: true },
+                Json { key: "Status", value: dashStr(status) },
+                Json { key: "Endpoint", value: dashVal(fields.get("endpoint")) },
+                Json { key: "Model", value: dashVal(fields.get("model")) },
+                Json { key: "Completion Window", value: dashVal(fields.get("completionWindow")) }
+            ]),
+            kvSection("Progress", [
+                Json { key: "Total Requests", value: "" + numOrZero(fields.get("requestsTotal")) },
+                Json { key: "Completed", value: "" + numOrZero(fields.get("requestsCompleted")) },
+                Json { key: "Failed", value: "" + numOrZero(fields.get("requestsFailed")) }
+            ]),
+            kvSection("Files", [
+                Json { key: "Input File", value: dashVal(fields.get("inputFileId")), copyable: true },
+                Json { key: "Output File", value: dashVal(fields.get("outputFileId")), copyable: true },
+                Json { key: "Error File", value: dashVal(fields.get("errorFileId")), copyable: true }
+            ]),
+            kvSection("Timeline", [
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Completed", value: dashVal(fields.get("completedAt")) },
+                Json { key: "Expires", value: dashVal(fields.get("expiresAt")) }
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI file · " + dashVal(fields.get("purpose")),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            kvSection("File", [
+                Json { key: "File ID", value: extId, copyable: true },
+                Json { key: "Filename", value: dashVal(fields.get("filename")) },
+                Json { key: "Purpose", value: dashVal(fields.get("purpose")) },
+                Json { key: "Size", value: formatByteValue(fields.get("bytes")) },
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Expires", value: dashVal(fields.get("expiresAt")) }
+            ])
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderVectorStoreDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI vector store",
+        status: statusDot(status),
+        sections: [
+            kvSection("Store", [
+                Json { key: "Vector Store ID", value: extId, copyable: true },
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Status", value: dashStr(status) },
+                Json { key: "Storage Used", value: formatByteValue(fields.get("usageBytes")) }
+            ]),
+            kvSection("Files", [
+                Json { key: "Total", value: "" + numOrZero(fields.get("filesTotal")) },
+                Json { key: "Ready", value: "" + numOrZero(fields.get("filesCompleted")) },
+                Json { key: "Processing", value: "" + numOrZero(fields.get("filesInProgress")) },
+                Json { key: "Failed", value: "" + numOrZero(fields.get("filesFailed")) }
+            ]),
+            kvSection("Timeline", [
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Last Active", value: dashVal(fields.get("lastActiveAt")) },
+                Json { key: "Expires", value: dashVal(fields.get("expiresAt")) }
+            ])
+        ],
+        headerActions: refreshActions(),
+        metricsCapability: Json { defaultTimeRangeMs: 7 * 24 * 60 * 60 * 1000 }
+    }
+}
+
+func renderContainerDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    mins := numOrZero(fields.get("expiresAfterMinutes"))
+    idleStr := mins > 0 ? "" + mins + " minutes after last activity" : "—"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI code-interpreter container",
+        status: statusDot(status),
+        sections: [
+            kvSection("Container", [
+                Json { key: "Container ID", value: extId, copyable: true },
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Status", value: dashStr(status) },
+                Json { key: "Memory Limit", value: dashVal(fields.get("memoryLimit")) },
+                Json { key: "Network Policy", value: dashVal(fields.get("networkPolicy")) },
+                Json { key: "Idle Expiry", value: idleStr }
+            ]),
+            kvSection("Timeline", [
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Last Active", value: dashVal(fields.get("lastActiveAt")) }
+            ])
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderEvalDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI eval",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            kvSection("Eval", [
+                Json { key: "Eval ID", value: extId, copyable: true },
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Data Source", value: dashVal(fields.get("dataSourceType")) },
+                Json { key: "Graders", value: "" + numOrZero(fields.get("testingCriteria")) },
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) }
+            ])
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderProjectDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var headerActions = refreshActions()
+    if status != "archived" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Archive project",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "archive-project",
+                confirmMessage: "Archive this project? Every API key scoped to it stops working, and it cannot be unarchived.",
+                successMessage: "Project archived."
+            }
+        })
+    }
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    var projItems: Json[] = [
+        Json { key: "Project ID", value: extId, copyable: true },
+        Json { key: "Name", value: dashVal(fields.get("name")) },
+        Json { key: "Status", value: dashStr(status) },
+        Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+        Json { key: "Archived", value: dashVal(fields.get("archivedAt")) },
+        Json { key: "Data Residency", value: fields.text("residency") != "" ? fields.text("residency") : "GLOBAL" }
+    ]
+    if fields.text("externalKeyId") != "" {
+        projItems.push(Json { key: "Encryption Key", value: fields.text("externalKeyId") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI project",
+        status: Json { kind: "status-dot", status: statusOf(status != "" ? status : "active") },
+        sections: [
+            kvSection("Project", projItems),
+            Json {
+                kind: "section",
+                title: "API keys",
+                children: [Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "User-owned project keys can be listed and revoked but not created. Use “Get credentials” to create a service account key; it is shown once."
+                }]
+            }
+        ],
+        headerActions,
+        metricsCapability: Json { defaultTimeRangeMs: 30 * 24 * 60 * 60 * 1000 },
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderProjectApiKeyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI project API key · " + dashVal(fields.get("projectName")),
+        status: Json {
+            kind: "status-dot",
+            status: fields.text("ownerProjectAccess") == "inactive" ? "degraded" : "healthy"
+        },
+        sections: [
+            kvSection("Key", [
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Redacted Value", value: dashVal(fields.get("redactedValue")) },
+                Json { key: "Owner", value: dashVal(fields.get("ownerName")) },
+                Json { key: "Owner Type", value: dashVal(fields.get("ownerType")) },
+                Json { key: "Owner Access", value: dashVal(fields.get("ownerProjectAccess")) }
+            ]),
+            kvSection("Project", [
+                Json { key: "Project", value: dashVal(fields.get("projectName")) },
+                Json { key: "Project ID", value: dashVal(fields.get("projectId")), copyable: true }
+            ]),
+            kvSection("Usage", [
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Expires", value: fields.text("expiresAt") != "" ? fields.text("expiresAt") : "never" },
+                Json { key: "Last Used", value: dashVal(fields.get("lastUsedAt")) }
+            ])
+        ],
+        headerActions: refreshActions(),
+        metricsCapability: Json { defaultTimeRangeMs: 7 * 24 * 60 * 60 * 1000 },
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderOrganizationUserDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    isSa := fields.get("isServiceAccount").kind() == "boolean" && fields.flag("isServiceAccount")
+    isScim := fields.get("isScimManaged").kind() == "boolean" && fields.flag("isScimManaged")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI organization member · " + dashVal(fields.get("role")),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            kvSection("Member", [
+                Json { key: "User ID", value: extId, copyable: true },
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Email", value: dashVal(fields.get("email")) },
+                Json { key: "Role", value: dashVal(fields.get("role")) },
+                Json { key: "Added", value: dashVal(fields.get("addedAt")) }
+            ]),
+            kvSection("Account type", [
+                Json { key: "Service Account", value: isSa ? "Yes" : "No" },
+                Json { key: "SCIM Managed", value: isScim ? "Yes" : "No" },
+                Json { key: "API Key Last Used", value: dashVal(fields.get("apiKeyLastUsedAt")) }
+            ])
+        ],
+        headerActions: refreshActions(),
+        metricsCapability: Json { defaultTimeRangeMs: 7 * 24 * 60 * 60 * 1000 },
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderInviteDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI invite · " + dashVal(fields.get("role")),
+        status: statusDot(status),
+        sections: [
+            kvSection("Invite", [
+                Json { key: "Invite ID", value: extId, copyable: true },
+                Json { key: "Email", value: dashVal(fields.get("email")) },
+                Json { key: "Role", value: dashVal(fields.get("role")) },
+                Json { key: "Status", value: dashStr(status) },
+                Json { key: "Projects", value: dashVal(fields.get("projects")) }
+            ]),
+            kvSection("Timeline", [
+                Json { key: "Sent", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Expires", value: dashVal(fields.get("expiresAt")) },
+                Json { key: "Accepted", value: dashVal(fields.get("acceptedAt")) }
+            ])
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderProjectUserDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI project member · " + dashVal(fields.get("projectName")),
+        status: Json { kind: "status-dot", status: "healthy", label: fields.text("role") },
+        sections: [
+            kvSection("Member", [
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Email", value: dashVal(fields.get("email")), copyable: true },
+                Json { key: "User ID", value: dashVal(fields.get("userId")), copyable: true },
+                Json { key: "Project Role", value: dashVal(fields.get("role")) },
+                Json { key: "Added", value: dashVal(fields.get("addedAt")) }
+            ]),
+            kvSection("Project", [
+                Json { key: "Project", value: dashVal(fields.get("projectName")) },
+                Json { key: "Project ID", value: dashVal(fields.get("projectId")), copyable: true }
+            ])
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderProjectServiceAccountDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outs := resource.get("resolvedOutputs")
+    saId := outs.text("serviceAccountId") != "" ? outs.text("serviceAccountId") : dashVal(resource.get("externalId"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI service account · " + dashVal(fields.get("projectName")),
+        status: Json { kind: "status-dot", status: "healthy", label: fields.text("role") },
+        sections: [
+            kvSection("Service account", [
+                Json { key: "Service Account ID", value: saId, copyable: true },
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Project Role", value: dashVal(fields.get("role")) },
+                Json { key: "Project", value: dashVal(fields.get("projectName")) },
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) }
+            ]),
+            Json {
+                kind: "section",
+                title: "Keys",
+                children: [Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Use Get credentials to mint another API key for this account; the secret is shown once. Its existing keys are listed under the project's API keys. Deleting the service account revokes all of them."
+                }]
+            }
+        ],
+        headerActions: refreshActions(),
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderProjectRateLimitDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Requests / min", value: formatNumberCommas(numOrZero(fields.get("maxRequestsPerMinute"))) },
+        Json { key: "Tokens / min", value: formatNumberCommas(numOrZero(fields.get("maxTokensPerMinute"))) }
+    ]
+    if fields.text("maxImagesPerMinute") != "" {
+        items.push(Json { key: "Images / min", value: formatNumberCommas(numOrZero(fields.get("maxImagesPerMinute"))) })
+    }
+    if fields.text("maxAudioMegabytesPerMinute") != "" {
+        items.push(Json { key: "Audio MB / min", value: formatNumberCommas(numOrZero(fields.get("maxAudioMegabytesPerMinute"))) })
+    }
+    if fields.text("maxRequestsPerDay") != "" {
+        items.push(Json { key: "Requests / day", value: formatNumberCommas(numOrZero(fields.get("maxRequestsPerDay"))) })
+    }
+    if fields.text("batchMaxInputTokensPerDay") != "" {
+        items.push(Json { key: "Batch input tokens / day", value: formatNumberCommas(numOrZero(fields.get("batchMaxInputTokensPerDay"))) })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI project rate limit · " + dashVal(fields.get("projectName")),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            kvSection("Limits", items),
+            Json {
+                kind: "section",
+                title: "About",
+                children: [Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Edit to lower this project's limits for the model. A project can never exceed the organization's own limit for that model, which comes from your usage tier."
+                }]
+            }
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderSpendLimitDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    enforcing := fields.text("enforcement") == "enforcing"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI hard spend limit · " + dashVal(fields.get("scope")),
+        status: Json {
+            kind: "status-dot",
+            status: enforcing ? "error" : "healthy",
+            label: enforcing ? "Enforcing" : "Within limit"
+        },
+        sections: [
+            kvSection("Limit", [
+                Json { key: "Applies To", value: dashVal(fields.get("scope")) },
+                Json { key: "Monthly Limit", value: "$" + formatNumberCommas(numOrZero(fields.get("amountUsd"))) },
+                Json { key: "Interval", value: dashVal(fields.get("interval")) },
+                Json { key: "Enforcement", value: dashVal(fields.get("enforcement")) }
+            ]),
+            Json {
+                kind: "section",
+                title: "About",
+                children: [Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Once spend reaches this amount in a calendar month, API requests are refused until the month rolls over or the limit is raised. Deleting it removes the cap."
+                }]
+            }
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderSpendAlertDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI spend alert · " + dashVal(fields.get("scope")),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            kvSection("Alert", [
+                Json { key: "Applies To", value: dashVal(fields.get("scope")) },
+                Json { key: "Threshold", value: "$" + formatNumberCommas(numOrZero(fields.get("thresholdUsd"))) },
+                Json { key: "Interval", value: dashVal(fields.get("interval")) },
+                Json { key: "Recipients", value: dashVal(fields.get("recipients")) },
+                Json { key: "Subject Prefix", value: dashVal(fields.get("subjectPrefix")) }
+            ])
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+func renderAdminApiKeyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    extId := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenAI admin API key",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            kvSection("Key", [
+                Json { key: "Key ID", value: extId, copyable: true },
+                Json { key: "Name", value: dashVal(fields.get("name")) },
+                Json { key: "Redacted Value", value: dashVal(fields.get("redactedValue")) },
+                Json { key: "Owner", value: dashVal(fields.get("ownerName")) }
+            ]),
+            kvSection("Lifecycle", [
+                Json { key: "Created", value: dashVal(fields.get("createdAt")) },
+                Json { key: "Expires", value: fields.text("expiresAt") != "" ? fields.text("expiresAt") : "never" },
+                Json { key: "Last Used", value: dashVal(fields.get("lastUsedAt")) }
+            ]),
+            Json {
+                kind: "section",
+                title: "About",
+                children: [Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Admin keys can reach every organization setting. Deleting the key this account uses locks Infrawrench out of the admin sections until you paste a new one."
+                }]
+            }
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+export func renderOpenAiDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "model" { return renderModelDetail(resource) }
+    if rtId == "fine-tuning-job" { return renderFineTuningJobDetail(resource) }
+    if rtId == "batch" { return renderBatchDetail(resource) }
+    if rtId == "file" { return renderFileDetail(resource) }
+    if rtId == "vector-store" { return renderVectorStoreDetail(resource) }
+    if rtId == "container" { return renderContainerDetail(resource) }
+    if rtId == "eval" { return renderEvalDetail(resource) }
+    if rtId == "project" { return renderProjectDetail(resource) }
+    if rtId == "project-api-key" { return renderProjectApiKeyDetail(resource) }
+    if rtId == "organization-user" { return renderOrganizationUserDetail(resource) }
+    if rtId == "invite" { return renderInviteDetail(resource) }
+    if rtId == "project-user" { return renderProjectUserDetail(resource) }
+    if rtId == "project-service-account" { return renderProjectServiceAccountDetail(resource) }
+    if rtId == "project-rate-limit" { return renderProjectRateLimitDetail(resource) }
+    if rtId == "spend-limit" { return renderSpendLimitDetail(resource) }
+    if rtId == "spend-alert" { return renderSpendAlertDetail(resource) }
+    if rtId == "admin-api-key" { return renderAdminApiKeyDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: rtId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [],
+        headerActions: refreshActions()
+    }
+}
+
+export func renderOpenAiSidebarItem(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var st = "info"
+    if includes([
+        "model", "file", "project-user",
+        "project-service-account", "spend-alert", "admin-api-key"
+    ], rtId) {
+        st = "healthy"
+    } else if rtId == "spend-limit" {
+        st = fields.text("enforcement") == "enforcing" ? "error" : "healthy"
+    } else {
+        st = statusOf(fields.text("status"))
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: st }
+    }
+}

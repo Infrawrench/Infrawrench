@@ -1,0 +1,398 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, contains, replace, toLower, substring, len, join } from "std/str"
+import { findMatches } from "std/regex"
+import { decodePromptArgs, pathEncode } from "@infrawrench/ship-plugin-base"
+import {
+    linodeGet,
+    linodePost,
+    linodePut,
+    linodeDelete,
+    trailingId,
+    listValue,
+    parseIntOr,
+    parseIntOpt,
+    randomRootPassword,
+    splitSlashPair
+} from "./api"
+
+func sanitizeSlug(raw: string, maxLen: number) string {
+    matches := findMatches("[0-9a-zA-Z]+", "", raw).list()
+    var parts: string[] = []
+    for m in matches {
+        items := m.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    joined := join(parts, "-")
+    return len(joined) > maxLen ? substring(joined, 0, maxLen) : joined
+}
+
+export func deleteResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    id := trailingId(resourceId)
+    if id == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    pair := splitSlashPair(id)
+    a := pair.text("first")
+    b := pair.text("second")
+
+    if typeId == "linode" {
+        return linodeDelete(cfg, http, "/linode/instances/" + id, Json {}, Json {})
+    }
+    if typeId == "volume" {
+        volRes := linodeGet(cfg, http, "/volumes/" + id, Json {}, Json {})
+        if !volRes.flag("ok") { return volRes }
+        if volRes.get("body").get("linode_id").present() && volRes.get("body").get("linode_id").kind() != "null" {
+            return Json { ok: false, error: "Detach the volume from its Linode before deleting it." }
+        }
+        return linodeDelete(cfg, http, "/volumes/" + id, Json {}, Json {})
+    }
+    if typeId == "nodebalancer" {
+        return linodeDelete(cfg, http, "/nodebalancers/" + id, Json {}, Json {})
+    }
+    if typeId == "lke-cluster" {
+        return linodeDelete(cfg, http, "/lke/clusters/" + id, Json {}, Json {})
+    }
+    if typeId == "lke-node-pool" {
+        return linodeDelete(cfg, http, "/lke/clusters/" + a + "/pools/" + b, Json {}, Json {})
+    }
+    if typeId == "bucket" {
+        return linodeDelete(cfg, http, "/object-storage/buckets/" + a + "/" + pathEncode(b), Json {}, Json {})
+    }
+    if typeId == "database" {
+        return linodeDelete(cfg, http, "/databases/" + a + "/instances/" + b, Json {}, Json {})
+    }
+    if typeId == "firewall" {
+        return linodeDelete(cfg, http, "/networking/firewalls/" + id, Json {}, Json {})
+    }
+    if typeId == "domain" {
+        return linodeDelete(cfg, http, "/domains/" + id, Json {}, Json {})
+    }
+    if typeId == "domain-record" {
+        return linodeDelete(cfg, http, "/domains/" + a + "/records/" + b, Json {}, Json {})
+    }
+    if typeId == "vpc" {
+        return linodeDelete(cfg, http, "/vpcs/" + id, Json {}, Json {})
+    }
+    if typeId == "image" {
+        return linodeDelete(cfg, http, "/images/" + pathEncode(id), Json {}, Json {})
+    }
+    if typeId == "stackscript" {
+        return linodeDelete(cfg, http, "/linode/stackscripts/" + id, Json {}, Json {})
+    }
+    if typeId == "reserved-ip" {
+        return linodeDelete(cfg, http, "/networking/reserved/ips/" + id, Json {}, Json {})
+    }
+    return Json { ok: false, error: "Linode plugin: \"" + typeId + "\" cannot be deleted here" }
+}
+
+export func attachResource(
+    cfg: Json,
+    http: HttpHostServices,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string
+) Json {
+    source := trailingId(sourceResourceId)
+    target := parseIntOr(trailingId(targetResourceId), 0)
+    if sourceTypeId == "volume" && targetTypeId == "linode" {
+        return linodePost(cfg, http, "/volumes/" + source + "/attach", Json {}, Json {
+            linode_id: target,
+            persist_across_boots: true
+        }, Json {})
+    }
+    if sourceTypeId == "firewall" && (targetTypeId == "linode" || targetTypeId == "nodebalancer") {
+        return linodePost(cfg, http, "/networking/firewalls/" + source + "/devices", Json {}, Json {
+            id: target,
+            "type": targetTypeId
+        }, Json {})
+    }
+    if sourceTypeId == "reserved-ip" && targetTypeId == "linode" {
+        ipRes := linodeGet(cfg, http, "/networking/reserved/ips/" + source, Json {}, Json {})
+        if !ipRes.flag("ok") { return ipRes }
+        return linodePost(cfg, http, "/networking/ips/assign", Json {}, Json {
+            region: ipRes.get("body").text("region"),
+            assignments: [Json { address: source, linode_id: target }]
+        }, Json {})
+    }
+    return Json { ok: false, error: "Linode plugin: cannot attach " + sourceTypeId + " to " + targetTypeId }
+}
+
+export func invokeAction(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, actionId: string) Json {
+    id := trailingId(resourceId)
+    if id == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+
+    if typeId == "linode" {
+        if actionId == "snapshot" {
+            iso := substring(isoFromMillis(now()), 0, 16)
+            stamp := replace(replace(iso, ":", "-"), "T", "-")
+            return linodePost(cfg, http, "/linode/instances/" + id + "/backups", Json {}, Json {
+                label: "infrawrench-" + stamp
+            }, Json {})
+        }
+        if actionId == "boot" || actionId == "shutdown" || actionId == "reboot" {
+            return linodePost(cfg, http, "/linode/instances/" + id + "/" + actionId, Json {}, Json {}, Json {})
+        }
+        if actionId == "enable_backups" {
+            return linodePost(cfg, http, "/linode/instances/" + id + "/backups/enable", Json {}, Json {}, Json {})
+        }
+        if actionId == "cancel_backups" {
+            return linodePost(cfg, http, "/linode/instances/" + id + "/backups/cancel", Json {}, Json {}, Json {})
+        }
+    }
+
+    if typeId == "volume" && actionId == "detach" {
+        return linodePost(cfg, http, "/volumes/" + id + "/detach", Json {}, Json {}, Json {})
+    }
+
+    if typeId == "lke-cluster" {
+        if actionId == "recycle" {
+            return linodePost(cfg, http, "/lke/clusters/" + id + "/recycle", Json {}, Json {}, Json {})
+        }
+        if actionId == "regenerate_kubeconfig" {
+            return linodePost(cfg, http, "/lke/clusters/" + id + "/regenerate", Json {}, Json { kubeconfig: true }, Json {})
+        }
+    }
+
+    if typeId == "lke-node-pool" && actionId == "recycle" {
+        pair := splitSlashPair(id)
+        return linodePost(cfg, http, "/lke/clusters/" + pair.text("first") + "/pools/" + pair.text("second") + "/recycle", Json {}, Json {}, Json {})
+    }
+
+    if typeId == "database" {
+        pair := splitSlashPair(id)
+        eng := pair.text("first")
+        dbId := pair.text("second")
+        if actionId == "suspend" || actionId == "resume" || actionId == "patch" {
+            return linodePost(cfg, http, "/databases/" + eng + "/instances/" + dbId + "/" + actionId, Json {}, Json {}, Json {})
+        }
+        if actionId == "reset_credentials" {
+            return linodePost(cfg, http, "/databases/" + eng + "/instances/" + dbId + "/credentials/reset", Json {}, Json {}, Json {})
+        }
+    }
+
+    return Json { ok: false, error: "Linode plugin: action \"" + actionId + "\" is not available for " + typeId }
+}
+
+func makeFirewallRule(values: Json) Json {
+    sources := listValue(values.text("addresses"))
+    var ipv4: string[] = []
+    var ipv6: string[] = []
+    for s in sources {
+        if contains(s, ":") { ipv6.push(s) } else { ipv4.push(s) }
+    }
+    protocol := values.text("protocol") != "" ? values.text("protocol") : "TCP"
+    actionVal := values.text("action") != "" ? values.text("action") : "ACCEPT"
+    portsStr := values.text("ports")
+    fallbackLabel := toLower(protocol) + "-" + sanitizeSlug(portsStr != "" ? portsStr : "all", 32)
+    label := values.text("label") != "" ? values.text("label") :
+        (len(fallbackLabel) > 32 ? substring(fallbackLabel, 0, 32) : fallbackLabel)
+    addresses := sources.length == 0 ?
+        Json { ipv4: ["0.0.0.0/0"], ipv6: ["::/0"] } :
+        Json { ipv4, ipv6 }
+
+    var out = Json {
+        label,
+        action: actionVal,
+        protocol,
+        addresses
+    }
+    if protocol != "ICMP" && protocol != "IPENCAP" && portsStr != "" {
+        out = out.set("ports", jsonValue(portsStr))
+    }
+    return out
+}
+
+export func executeCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    args: Json
+) Json {
+    id := trailingId(resourceId)
+    if id == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    values := decodePromptArgs(args)
+
+    if typeId == "linode" {
+        if command == "resize" {
+            newType := values.text("type")
+            if newType == "" { return Json { ok: false, error: "Pick a plan." } }
+            curRes := linodeGet(cfg, http, "/linode/instances/" + id, Json {}, Json {})
+            if !curRes.flag("ok") { return curRes }
+            if curRes.get("body").get("lke_cluster_id").present() && curRes.get("body").get("lke_cluster_id").kind() != "null" {
+                return Json { ok: false, error: "This Linode is an LKE worker node; resize its node pool instead." }
+            }
+            res := linodePost(cfg, http, "/linode/instances/" + id + "/resize", Json {}, Json {
+                "type": newType,
+                allow_auto_disk_resize: values.text("autoDiskResize") != "false",
+                migration_type: values.text("migrationType") == "warm" ? "warm" : "cold"
+            }, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "rebuild" {
+            img := values.text("image")
+            if img == "" { return Json { ok: false, error: "Pick an image." } }
+            sshKey := trim(values.text("sshPublicKey"))
+            var body = Json {
+                image: img,
+                root_pass: values.text("rootPass") != "" ? values.text("rootPass") : randomRootPassword()
+            }
+            if sshKey != "" { body = body.set("authorized_keys", jsonValue([sshKey])) }
+            res := linodePost(cfg, http, "/linode/instances/" + id + "/rebuild", Json {}, body, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "snapshot-named" {
+            lbl := values.text("label") != "" ? values.text("label") : "snapshot"
+            res := linodePost(cfg, http, "/linode/instances/" + id + "/backups", Json {}, Json { label: lbl }, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "restore-backup" {
+            backupId := values.text("backupId")
+            if backupId == "" { return Json { ok: false, error: "Pick a backup." } }
+            res := linodePost(cfg, http, "/linode/instances/" + id + "/backups/" + backupId + "/restore", Json {}, Json {
+                linode_id: parseIntOr(id, 0),
+                overwrite: values.text("overwrite") == "true"
+            }, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+    }
+
+    if typeId == "volume" && command == "attach" {
+        lid := parseIntOr(values.text("linodeId"), 0)
+        if lid == 0 { return Json { ok: false, error: "Pick a Linode." } }
+        res := linodePost(cfg, http, "/volumes/" + id + "/attach", Json {}, Json {
+            linode_id: lid,
+            persist_across_boots: true
+        }, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, result: Json { ok: true } }
+    }
+
+    if typeId == "nodebalancer" {
+        if command == "add-port" {
+            port := parseIntOr(values.text("port"), 0)
+            if port == 0 { return Json { ok: false, error: "Enter a port." } }
+            proto := values.text("protocol") != "" ? values.text("protocol") : "http"
+            check := values.text("check") != "" ? values.text("check") : "connection"
+            var body = Json {
+                port,
+                protocol: proto,
+                algorithm: values.text("algorithm") != "" ? values.text("algorithm") : "roundrobin",
+                stickiness: values.text("stickiness") != "" ? values.text("stickiness") : "none",
+                check
+            }
+            if check == "http" || check == "http_body" {
+                body = body.set("check_path", jsonValue(values.text("checkPath") != "" ? values.text("checkPath") : "/"))
+            }
+            if proto == "https" {
+                body = body.set("ssl_cert", jsonValue(values.text("sslCert"))).set("ssl_key", jsonValue(values.text("sslKey")))
+            }
+            res := linodePost(cfg, http, "/nodebalancers/" + id + "/configs", Json {}, body, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "remove-port" {
+            res := linodeDelete(cfg, http, "/nodebalancers/" + id + "/configs/" + values.text("configId"), Json {}, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "add-node" {
+            addr := trim(values.text("address"))
+            cfgId := values.text("configId")
+            if cfgId == "" || addr == "" {
+                return Json { ok: false, error: "Pick a port and a backend Linode." }
+            }
+            var port = parseIntOr(values.text("port"), 80)
+            if port == 0 { port = 80 }
+            var weight = parseIntOr(values.text("weight"), 100)
+            if weight == 0 { weight = 100 }
+            rawLbl := values.text("label") != "" ? values.text("label") : sanitizeSlug(addr, 32)
+            lbl := len(rawLbl) > 32 ? substring(rawLbl, 0, 32) : rawLbl
+            res := linodePost(cfg, http, "/nodebalancers/" + id + "/configs/" + cfgId + "/nodes", Json {}, Json {
+                label: lbl,
+                address: addr + ":" + port,
+                weight,
+                mode: values.text("mode") != "" ? values.text("mode") : "accept"
+            }, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "remove-node" {
+            res := linodeDelete(cfg, http, "/nodebalancers/" + id + "/configs/" + values.text("configId") + "/nodes/" + values.text("nodeId"), Json {}, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+    }
+
+    if typeId == "firewall" {
+        if command == "remove-device" {
+            res := linodeDelete(cfg, http, "/networking/firewalls/" + id + "/devices/" + values.text("deviceId"), Json {}, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        curRes := linodeGet(cfg, http, "/networking/firewalls/" + id + "/rules", Json {}, Json {})
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+        isOut := values.text("direction") == "outbound"
+        var inbound: Json[] = []
+        for r in cur.rows("inbound") { inbound.push(r) }
+        var outbound: Json[] = []
+        for r in cur.rows("outbound") { outbound.push(r) }
+
+        if command == "add-rule" {
+            newRule := makeFirewallRule(values)
+            if isOut { outbound.push(newRule) } else { inbound.push(newRule) }
+        } else if command == "remove-rule" {
+            idxOpt := parseIntOpt(values.text("index"))
+            targetList := isOut ? outbound : inbound
+            if idxOpt.kind() != "number" || idxOpt.asNum() < 0 || idxOpt.asNum() >= targetList.length {
+                return Json { ok: false, error: "That rule no longer exists." }
+            }
+            rmIdx := idxOpt.asNum()
+            var nextList: Json[] = []
+            var i = 0
+            for i < targetList.length {
+                if i != rmIdx { nextList.push(targetList[i]) }
+                i = i + 1
+            }
+            if isOut { outbound = nextList } else { inbound = nextList }
+        } else {
+            return Json { ok: false, error: "Linode plugin: unknown firewall command \"" + command + "\"" }
+        }
+
+        putRes := linodePut(cfg, http, "/networking/firewalls/" + id + "/rules", Json {}, Json {
+            inbound,
+            outbound,
+            inbound_policy: cur.text("inbound_policy"),
+            outbound_policy: cur.text("outbound_policy")
+        }, Json {})
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, result: Json { ok: true } }
+    }
+
+    if typeId == "vpc" {
+        if command == "add-subnet" {
+            ipv4 := values.text("ipv4")
+            if ipv4 == "" { return Json { ok: false, error: "Enter an IPv4 range." } }
+            lbl := values.text("label") != "" ? values.text("label") : "subnet"
+            res := linodePost(cfg, http, "/vpcs/" + id + "/subnets", Json {}, Json { label: lbl, ipv4 }, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+        if command == "remove-subnet" {
+            res := linodeDelete(cfg, http, "/vpcs/" + id + "/subnets/" + values.text("subnetId"), Json {}, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, result: Json { ok: true } }
+        }
+    }
+
+    return Json { ok: false, error: "Linode plugin: unknown command \"" + command + "\" for " + typeId }
+}

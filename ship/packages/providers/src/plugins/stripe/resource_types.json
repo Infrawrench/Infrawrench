@@ -1,0 +1,1336 @@
+[
+  {
+    "id": "stripe-account",
+    "description": "The Stripe account the API key belongs to: country, currency, payouts and charges state, outstanding verification requirements, balance by currency, a subscriptions overview, failing webhook deliveries, Stripe fees and payment volume per day, and the event stream as logs.",
+    "expiryFields": [
+      {
+        "fieldKey": "requirementsDeadline",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Verification information due"
+      }
+    ],
+    "accountRoot": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "country",
+        "label": "Country",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultCurrency",
+        "label": "Default Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "businessType",
+        "label": "Business Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargesEnabled",
+        "label": "Charges Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "payoutsEnabled",
+        "label": "Payouts Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "detailsSubmitted",
+        "label": "Details Submitted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementsDue",
+        "label": "Requirements Due",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementsPastDue",
+        "label": "Requirements Past Due",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementsDeadline",
+        "label": "Requirements Deadline",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledReason",
+        "label": "Disabled Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availableBalance",
+        "label": "Available Balance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingBalance",
+        "label": "Pending Balance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "payoutSchedule",
+        "label": "Payout Schedule",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statementDescriptor",
+        "label": "Statement Descriptor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "sensitive": false
+      },
+      {
+        "key": "dashboardUrl",
+        "label": "Dashboard URL",
+        "sensitive": false
+      },
+      {
+        "key": "apiVersion",
+        "label": "Pinned API Version",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-connected-account",
+    "description": "A Connect account on your platform: who controls its dashboard and requirement collection, whether it can take charges and receive payouts, and what verification information is due and by when. Platforms only; other accounts list none.",
+    "expiryFields": [
+      {
+        "fieldKey": "requirementsDeadline",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Verification information due"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Connected Account",
+    "pluralDisplayName": "Connected Accounts",
+    "fields": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "country",
+        "label": "Country",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultCurrency",
+        "label": "Default Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "dashboard",
+        "label": "Dashboard Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementCollection",
+        "label": "Requirement Collection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lossesPayer",
+        "label": "Losses Liability",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "feesPayer",
+        "label": "Fees Payer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chargesEnabled",
+        "label": "Charges Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "payoutsEnabled",
+        "label": "Payouts Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "detailsSubmitted",
+        "label": "Details Submitted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementsDue",
+        "label": "Requirements Due",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementsPastDue",
+        "label": "Requirements Past Due",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requirementsDeadline",
+        "label": "Requirements Deadline",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledReason",
+        "label": "Disabled Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "sensitive": false
+      },
+      {
+        "key": "dashboardUrl",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-webhook-endpoint",
+    "apiDocsUrl": "https://docs.stripe.com/api/webhook_endpoints/create",
+    "description": "A URL Stripe posts events to. Create one with an event picker, change its URL, description and events, enable or disable it, or delete it. The signing secret is kept as a sensitive output when the endpoint is created here, because Stripe only returns it once.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "secretExportTemplates": [
+      {
+        "id": "stripe-webhook-secret",
+        "displayName": "Webhook signing secret",
+        "entries": [
+          {
+            "envKey": "STRIPE_WEBHOOK_SECRET",
+            "outputKey": "signingSecret"
+          }
+        ]
+      }
+    ],
+    "iconKey": "webhook",
+    "displayName": "Webhook Endpoint",
+    "pluralDisplayName": "Webhook Endpoints",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true,
+        "description": "HTTPS URL Stripe delivers events to."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabledEvents",
+        "label": "Enabled Events",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated event types, for example `checkout.session.completed, invoice.paid`. `*` subscribes to every event."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled"],
+        "description": "Disabled endpoints keep their configuration but receive nothing."
+      },
+      {
+        "key": "apiVersion",
+        "label": "API Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connect",
+        "label": "Connected Accounts' Events",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "application",
+        "label": "Connect Application",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      },
+      {
+        "key": "signingSecret",
+        "label": "Signing Secret",
+        "sensitive": true,
+        "description": "The whsec_… secret for verifying signatures. Only available for endpoints created from Infrawrench; Stripe never returns it again."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-event-destination",
+    "description": "A v2 event destination: a webhook endpoint, Amazon EventBridge source or Azure Event Grid topic receiving snapshot or thin events, from this account or the accounts it manages. Create, rename, change events, enable, disable, ping or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "secretExportTemplates": [
+      {
+        "id": "stripe-webhook-secret",
+        "displayName": "Webhook signing secret",
+        "entries": [
+          {
+            "envKey": "STRIPE_WEBHOOK_SECRET",
+            "outputKey": "signingSecret"
+          }
+        ]
+      }
+    ],
+    "iconKey": "webhook",
+    "displayName": "Event Destination",
+    "pluralDisplayName": "Event Destinations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "eventPayload",
+        "label": "Payload",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabledEvents",
+        "label": "Enabled Events",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated event types, for example `v1.billing.meter.error_report_triggered`."
+      },
+      {
+        "key": "eventsFrom",
+        "label": "Events From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "Only for webhook destinations."
+      },
+      {
+        "key": "snapshotApiVersion",
+        "label": "Snapshot API Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "disabledReason",
+        "label": "Disabled Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsAccountId",
+        "label": "AWS Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsRegion",
+        "label": "AWS Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsEventSourceArn",
+        "label": "EventBridge Event Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsEventSourceStatus",
+        "label": "EventBridge Source Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "azureSubscriptionId",
+        "label": "Azure Subscription",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "azureResourceGroup",
+        "label": "Azure Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "azureRegion",
+        "label": "Azure Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "azurePartnerTopicName",
+        "label": "Azure Partner Topic",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "azurePartnerTopicStatus",
+        "label": "Azure Partner Topic Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationId",
+        "label": "Destination ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "destinationId",
+        "label": "Destination ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Webhook URL",
+        "sensitive": false
+      },
+      {
+        "key": "awsEventSourceArn",
+        "label": "EventBridge Event Source ARN",
+        "sensitive": false
+      },
+      {
+        "key": "signingSecret",
+        "label": "Signing Secret",
+        "sensitive": true,
+        "description": "The webhook signing secret. Only available for webhook destinations created from Infrawrench; Stripe never returns it again."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-product",
+    "apiDocsUrl": "https://docs.stripe.com/api/products/create",
+    "description": "Something you sell. Create, edit, archive and unarchive it; its prices are listed underneath. A product that has prices cannot be deleted, only archived.",
+    "dependsOn": [
+      {
+        "fieldKey": "defaultPrice",
+        "targetTypeId": "stripe-price",
+        "label": "sells at"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "app",
+    "displayName": "Product",
+    "pluralDisplayName": "Products",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "unitLabel",
+        "label": "Unit Label",
+        "kind": "string",
+        "required": false,
+        "description": "Shown on receipts and invoices, for example `seat` or `GB`."
+      },
+      {
+        "key": "statementDescriptor",
+        "label": "Statement Descriptor",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 22 characters shown on card statements for subscription payments."
+      },
+      {
+        "key": "taxCode",
+        "label": "Tax Code",
+        "kind": "string",
+        "required": false,
+        "description": "A Stripe tax code id, for example `txcd_10000000` (general electronically supplied services)."
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultPrice",
+        "label": "Default Price",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "productId",
+        "label": "Product ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "productId",
+        "label": "Product ID",
+        "sensitive": false
+      },
+      {
+        "key": "dashboardUrl",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-price",
+    "parentTypeId": "stripe-product",
+    "showInSidebar": true,
+    "description": "How much and how often a product costs: one-time, recurring per seat, or metered against a billing meter. Create one with a product and meter picker; rename it, change its lookup key or archive it. Amounts are fixed once created.",
+    "dependsOn": [
+      {
+        "fieldKey": "productId",
+        "targetTypeId": "stripe-product",
+        "label": "prices"
+      },
+      {
+        "fieldKey": "meterId",
+        "targetTypeId": "stripe-meter",
+        "label": "bills usage from"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "tag",
+    "displayName": "Price",
+    "pluralDisplayName": "Prices",
+    "fields": [
+      {
+        "key": "nickname",
+        "label": "Nickname",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "productId",
+        "label": "Product",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "amount",
+        "label": "Amount",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unitAmount",
+        "label": "Unit Amount (minor units)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingScheme",
+        "label": "Billing Scheme",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "interval",
+        "label": "Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "intervalCount",
+        "label": "Interval Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "usageType",
+        "label": "Usage Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "meterId",
+        "label": "Meter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lookupKey",
+        "label": "Lookup Key",
+        "kind": "string",
+        "required": false,
+        "description": "A stable name your code can fetch this price by, instead of its id."
+      },
+      {
+        "key": "taxBehavior",
+        "label": "Tax Behavior",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["unspecified", "inclusive", "exclusive"],
+        "description": "Can only be set once: after inclusive or exclusive it cannot change."
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "priceId",
+        "label": "Price ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "priceId",
+        "label": "Price ID",
+        "sensitive": false
+      },
+      {
+        "key": "lookupKey",
+        "label": "Lookup Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-meter",
+    "description": "A usage meter for usage-based billing: which event name it counts, how it aggregates (sum, count or last) and which payload keys carry the customer and the value. Charts usage per day for the customers subscribed to its prices. Rename, deactivate or reactivate it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "dashboard",
+    "displayName": "Billing Meter",
+    "pluralDisplayName": "Billing Meters",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "eventName",
+        "label": "Event Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aggregation",
+        "label": "Aggregation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "customerPayloadKey",
+        "label": "Customer Payload Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "valuePayloadKey",
+        "label": "Value Payload Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "eventTimeWindow",
+        "label": "Pre-aggregation Window",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "deactivatedAt",
+        "label": "Deactivated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "meterId",
+        "label": "Meter ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "meterId",
+        "label": "Meter ID",
+        "sensitive": false
+      },
+      {
+        "key": "eventName",
+        "label": "Event Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stripe-payout",
+    "description": "A transfer of your Stripe balance to your bank account or debit card. Each is listed with status, arrival date and failure reason; a pending manual payout can be cancelled.",
+    "supportsDelete": false,
+    "iconKey": "stream",
+    "displayName": "Payout",
+    "pluralDisplayName": "Payouts",
+    "fields": [
+      {
+        "key": "payoutId",
+        "label": "Payout ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "amount",
+        "label": "Amount",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "arrivalDate",
+        "label": "Arrival Date",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "method",
+        "label": "Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Destination Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "automatic",
+        "label": "Automatic",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reconciliationStatus",
+        "label": "Reconciliation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failureCode",
+        "label": "Failure Code",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failureMessage",
+        "label": "Failure Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statementDescriptor",
+        "label": "Statement Descriptor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "payoutId",
+        "label": "Payout ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "stripe-report-run",
+    "description": "A financial report run from the Reporting API (balance summaries, itemized balance changes, payout reconciliation, fees). Start one with a report type picker and a date range; the 100 most recent runs are listed.",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "file",
+    "displayName": "Report Run",
+    "pluralDisplayName": "Report Runs",
+    "fields": [
+      {
+        "key": "reportType",
+        "label": "Report Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "intervalStart",
+        "label": "From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "intervalEnd",
+        "label": "To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileId",
+        "label": "Result File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileSize",
+        "label": "Result Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "succeededAt",
+        "label": "Succeeded",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reportRunId",
+        "label": "Report Run ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "reportRunId",
+        "label": "Report Run ID",
+        "sensitive": false
+      },
+      {
+        "key": "fileId",
+        "label": "Result File ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "stripe-sigma-query-run",
+    "description": "A run of a scheduled Stripe Sigma query: its SQL, status, data freshness and result file. Accounts without Sigma list none.",
+    "supportsDelete": false,
+    "iconKey": "database",
+    "displayName": "Sigma Query Run",
+    "pluralDisplayName": "Sigma Query Runs",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sql",
+        "label": "SQL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataLoadTime",
+        "label": "Data As Of",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resultAvailableUntil",
+        "label": "Result Available Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileId",
+        "label": "Result File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileSize",
+        "label": "Result Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "sensitive": false
+      },
+      {
+        "key": "fileId",
+        "label": "Result File ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

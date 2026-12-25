@@ -1,0 +1,247 @@
+import { withTimeout } from "std/time"
+import { len } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { ClientReply, PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, directory } from "./metadata"
+import { accountPlugins } from "./registry"
+import { resolveClient } from "./clients"
+import { streams } from "./logStreams"
+
+func unavailable() Json {
+    return Json { "error": "Could not read local logs. Check the connection and retry." }
+}
+
+export func localLogs(catalog: Directory, request: Json) Json {
+    if request.text("action") == "list" { return streams(catalog) }
+    if request.text("action") != "fetch" { return unavailable() }
+    selection := request.get("selector")
+    count := request.num("tailLines")
+    if request.get("tailLines").kind() != "number" || !includes([100,500,1000],count) { return unavailable() }
+    var options = Json { tailLines: count }
+    if selection.get("container").exists() {
+        name := selection.text("container")
+        if selection.get("container").kind() != "string" || len(name) > 256 || testPattern("[\\x00-\\x1f]","",name) { return unavailable() }
+        if name != "" { options = options.set("container",name) }
+    }
+    account := selection.text("accountId")
+    kind := selection.text("resourceTypeId")
+    id := selection.text("resourceId")
+    return match resolveClient(catalog,account,selection.text("pluginId"),kind,id,selection.text("parentResourceId")) {
+        client: PluginClient => {
+            if client.getLogs == null { return unavailable() }
+            getLogsFn := client.getLogs
+            reply: ClientReply = withTimeout(
+                30000,
+                () => getLogsFn(kind, id, account, options),
+                ClientReply.Err("Timed out", 0)
+            )
+            result := replyJson(reply)
+            if result.get("text").kind() != "string" { return unavailable() }
+            return Json {
+                text: result.get("text"), containers: result.get("containers"),
+                activeContainer: result.get("activeContainer")
+            }
+        },
+        null => unavailable(),
+    }
+}
+
+[host]
+export func readLogs(request: Json) Json {
+    return localLogs(directory(request.text("path"),accountPlugins(request.text("path"))),request)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { jsonValue } from "std/json"
+    import { tempFolder } from "std/fs"
+    import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+
+    func repeatChar(ch: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + ch
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func native_log_discovery_parent_credential_mapping_scoped_reads_and_rejected_redirects() {
+        testVaultReset()
+        dir := tempFolder("ship-logs-")
+        path := dir.path() + "/data.db"
+        accountId := manageAccount(
+            path,
+            "create",
+            Json {
+                pluginId: "fixture",
+                displayName: "Lab",
+                credentials: Json { key: "secret" }
+            }.encode()
+        )
+        assert(accountId != "")
+
+        parentId := accountId + ":node:test"
+        instanceId := accountId + ":app:demo"
+        var parentState = "ready"
+        var trace: string[] = []
+
+        parentRow := () => Json {
+            id: parentId,
+            resourceTypeId: "node",
+            pluginId: "fixture",
+            displayName: "Host",
+            accountId,
+            fields: Json { state: parentState }
+        }
+        instanceRow := () => Json {
+            id: instanceId,
+            resourceTypeId: "app",
+            pluginId: "peer",
+            displayName: "Agent",
+            accountId,
+            fields: Json { state: parentState }
+        }
+
+        var emptyArr: Json[] = []
+        fixturePlugin := Plugin {
+            manifest: Json { id: "fixture", displayName: "fixture" },
+            resourceTypes: [
+                Json {
+                    id: "node",
+                    outputs: emptyArr,
+                    fields: emptyArr,
+                    peerIntegrations: [
+                        Json {
+                            pluginId: "peer",
+                            showWhen: Json { fieldKey: "state", equals: "ready" },
+                            credentialMappings: [Json { outputKey: "url", credentialKey: "address" }]
+                        }
+                    ]
+                }
+            ],
+            createClient: (creds: Json, _services: HostServices) => {
+                assert(creds.equivalent(Json { key: "secret" }))
+                return PluginClient {
+                    listResources: (_typeId: string, _acct: string) => {
+                        row := parentRow()
+                        return ClientReply.Ok(jsonValue([row, row.set("id", "other:node:wrong")]))
+                    },
+                    getResource: (_typeId: string, _rid: string, _acct: string) => ClientReply.Ok(parentRow()),
+                    resolveOutput: (typeId: string, resId: string, outKey: string, _acct: string) => {
+                        assertEq(typeId, "node")
+                        assertEq(resId, parentId)
+                        assertEq(outKey, "url")
+                        return ClientReply.Ok(jsonValue("mapped"))
+                    },
+                    renderDetail: (_r: Json) => ClientReply.Ok(Json { logs: Json {} }),
+                    getLogs: (typeId: string, rid: string, acct: string, opts: Json) => {
+                        trace.push(typeId + "/" + rid + "/" + acct + "/" + opts.num("tailLines") + "/" + opts.text("container"))
+                        return ClientReply.Ok(Json {
+                            text: "ok",
+                            containers: ["db"],
+                            activeContainer: "db",
+                            privateValue: "secret"
+                        })
+                    }
+                }
+            }
+        }
+
+        peerPlugin := Plugin {
+            manifest: Json { id: "peer", displayName: "peer" },
+            resourceTypes: [
+                Json {
+                    id: "app",
+                    outputs: emptyArr,
+                    fields: emptyArr,
+                    peerIntegrations: emptyArr
+                }
+            ],
+            createClient: (creds: Json, _services: HostServices) => {
+                assert(creds.equivalent(Json { address: "mapped" }))
+                return PluginClient {
+                    listResources: (_typeId: string, _acct: string) => {
+                        row := instanceRow()
+                        return ClientReply.Ok(jsonValue([row, row.set("id", "other:node:wrong")]))
+                    },
+                    getResource: (_typeId: string, _rid: string, _acct: string) => ClientReply.Ok(instanceRow()),
+                    renderDetail: (_r: Json) => ClientReply.Ok(Json { logs: Json {} }),
+                    getLogs: (typeId: string, rid: string, acct: string, opts: Json) => {
+                        trace.push(typeId + "/" + rid + "/" + acct + "/" + opts.num("tailLines") + "/" + opts.text("container"))
+                        return ClientReply.Ok(Json {
+                            text: "ok",
+                            containers: ["db"],
+                            activeContainer: "db",
+                            privateValue: "secret"
+                        })
+                    }
+                }
+            }
+        }
+
+        plugins := dict<Plugin>()
+        plugins.put("fixture", fixturePlugin)
+        plugins.put("peer", peerPlugin)
+
+        callLogs := (req: Json) => localLogs(directory(path, plugins), req)
+
+        listed := callLogs(Json { action: "list" })
+        resources := listed.rows("resources")
+        assertEq(resources.length, 2)
+        host := resources[0]
+        agent := resources[1]
+        assertEq(host.text("displayName"), "Host")
+        assertEq(agent.text("displayName"), "Agent")
+        assertEq(agent.text("parentResourceId"), parentId)
+
+        fetchLogs := (sel: Json, tailLines: number) => callLogs(Json {
+            action: "fetch",
+            selector: sel.set("container", "db"),
+            tailLines
+        })
+
+        agentReply := fetchLogs(agent, 500)
+        assert(agentReply.equivalent(Json { text: "ok", containers: ["db"], activeContainer: "db" }))
+        hostReply := fetchLogs(host, 100)
+        assertEq(hostReply.text("error"), "")
+        assertEq(trace, [
+            "app/" + instanceId + "/" + accountId + "/500/db",
+            "node/" + parentId + "/" + accountId + "/100/db"
+        ])
+
+        assert(fetchLogs(host.set("resourceId", "other:node:x"), 500).text("error") != "")
+        assert(fetchLogs(host.set("pluginId", "peer"), 500).text("error") != "")
+        assert(fetchLogs(agent, 50000).text("error") != "")
+
+        for badContainer in ["bad\nname", repeatChar("x", 257)] {
+            badRes := callLogs(Json {
+                action: "fetch",
+                selector: agent.set("container", badContainer),
+                tailLines: 500
+            })
+            assert(badRes.text("error") != "")
+        }
+        boolContainer := callLogs(Json {
+            action: "fetch",
+            selector: agent.set("container", false),
+            tailLines: 500
+        })
+        assert(boolContainer.text("error") != "")
+
+        assert(fetchLogs(agent.set("parentResourceId", "wrong:node:test"), 500).text("error") != "")
+        parentState = "disabled"
+        assert(fetchLogs(agent, 500).text("error") != "")
+        assertEq(trace.length, 2)
+
+        dir.close()
+        testVaultReset()
+    }
+}

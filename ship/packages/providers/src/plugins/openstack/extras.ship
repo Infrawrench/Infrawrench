@@ -1,0 +1,179 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict } from "std/collections"
+import { osGet, osHasService } from "./api"
+import { osProjectId, osServers } from "./cache"
+import { measuresToPoints, parseOptionalNum } from "./mappers"
+
+func neutronLabel(key: string) string {
+    if key == "network" { return "Networks" }
+    if key == "subnet" { return "Subnets" }
+    if key == "port" { return "Ports" }
+    if key == "router" { return "Routers" }
+    if key == "floatingip" { return "Floating IPs" }
+    if key == "security_group" { return "Security groups" }
+    if key == "security_group_rule" { return "Security group rules" }
+    if key == "rbac_policy" { return "RBAC policies" }
+    if key == "subnetpool" { return "Subnet pools" }
+    return key
+}
+
+func numValOrNull(v: Json) Json {
+    if v.kind() == "number" && finite(v.asNum()) { return jsonValue(v.asNum()) }
+    if v.kind() == "string" { return parseOptionalNum(v.asText()) }
+    return jsonValue(null)
+}
+
+func pushQuota(
+    out: Json[],
+    region: string,
+    service: string,
+    key: string,
+    name: string,
+    limitVal: Json,
+    usedVal: Json,
+    unit: string
+) void {
+    l := numValOrNull(limitVal)
+    u := numValOrNull(usedVal)
+    if l.kind() != "number" || l.asNum() <= 0 || u.kind() != "number" {
+        return
+    }
+    var item = Json {
+        id: service + "/" + key,
+        service,
+        name,
+        limit: l.asNum(),
+        used: u.asNum(),
+        adjustable: true
+    }
+    if unit != "" { item = item.set("unit", jsonValue(unit)) }
+    if region != "" { item = item.set("region", jsonValue(region)) }
+    out.push(item)
+}
+
+export func fetchOpenStackQuotas(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices) Json {
+    var out: Json[] = []
+    region := cfg.text("region")
+
+    novaRes := osGet(cfg, tokenCache, http, "compute", "/limits", Json {})
+    if !novaRes.flag("ok") { return novaRes }
+    abs := novaRes.get("body").get("limits").get("absolute")
+    pushQuota(out, region, "compute", "instances", "Instances", abs.get("maxTotalInstances"), abs.get("totalInstancesUsed"), "")
+    pushQuota(out, region, "compute", "cores", "vCPUs", abs.get("maxTotalCores"), abs.get("totalCoresUsed"), "vCPUs")
+    pushQuota(out, region, "compute", "ram", "RAM", abs.get("maxTotalRAMSize"), abs.get("totalRAMUsed"), "MiB")
+    pushQuota(out, region, "compute", "server_groups", "Server groups", abs.get("maxServerGroups"), abs.get("totalServerGroupsUsed"), "")
+
+    hasCinder := osHasService(cfg, tokenCache, http, "block-storage")
+    if !hasCinder.flag("ok") { return hasCinder }
+    if hasCinder.flag("present") {
+        cinderRes := osGet(cfg, tokenCache, http, "block-storage", "/limits", Json {})
+        if !cinderRes.flag("ok") { return cinderRes }
+        a := cinderRes.get("body").get("limits").get("absolute")
+        pushQuota(out, region, "block-storage", "volumes", "Volumes", a.get("maxTotalVolumes"), a.get("totalVolumesUsed"), "")
+        pushQuota(out, region, "block-storage", "gigabytes", "Volume storage", a.get("maxTotalVolumeGigabytes"), a.get("totalGigabytesUsed"), "GiB")
+        pushQuota(out, region, "block-storage", "snapshots", "Snapshots", a.get("maxTotalSnapshots"), a.get("totalSnapshotsUsed"), "")
+        pushQuota(out, region, "block-storage", "backups", "Backups", a.get("maxTotalBackups"), a.get("totalBackupsUsed"), "")
+        pushQuota(out, region, "block-storage", "backup_gigabytes", "Backup storage", a.get("maxTotalBackupGigabytes"), a.get("totalBackupGigabytesUsed"), "GiB")
+    }
+
+    pRes := osProjectId(cfg, tokenCache, http)
+    if !pRes.flag("ok") { return pRes }
+    pid := pRes.text("projectId")
+    neutronRes := osGet(cfg, tokenCache, http, "network", "/v2.0/quotas/" + encodeUrlComponent(pid) + "/details.json", Json {})
+    if !neutronRes.flag("ok") { return neutronRes }
+    qObj := neutronRes.get("body").get("quota")
+    if qObj.kind() == "object" {
+        for key in qObj.keys() {
+            q := qObj.get(key)
+            pushQuota(out, region, "network", key, neutronLabel(key), q.get("limit"), q.get("used"), "")
+        }
+    }
+
+    return Json { ok: true, quotas: out }
+}
+
+export func fetchServerMetrics(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    serverId: string,
+    timeRange: Json
+) Json[] {
+    hasMetric := osHasService(cfg, tokenCache, http, "metric")
+    if !hasMetric.flag("ok") || !hasMetric.flag("present") {
+        return []
+    }
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 3600000
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    startIso := isoFromMillis(startMs)
+    stopIso := isoFromMillis(endMs)
+
+    resRes := osGet(cfg, tokenCache, http, "metric", "/v1/resource/instance/" + encodeUrlComponent(serverId), Json {})
+    metrics := resRes.flag("ok") ? resRes.get("body").get("metrics") : Json {}
+    if metrics.kind() != "object" { return [] }
+
+    var vcpus = 1
+    srvRes := osServers(cfg, tokenCache, cache, http)
+    if srvRes.flag("ok") {
+        for s in srvRes.rows("items") {
+            if s.text("id") == serverId {
+                v := s.get("flavor").num("vcpus")
+                if v > 0 { vcpus = v }
+                break
+            }
+        }
+    }
+
+    var series: Json[] = []
+    cpuId := metrics.text("cpu")
+    if cpuId != "" {
+        cpuRes := osGet(cfg, tokenCache, http, "metric", "/v1/metric/" + encodeUrlComponent(cpuId) + "/measures", Json {
+            start: startIso,
+            stop: stopIso,
+            aggregation: "rate:mean"
+        })
+        if cpuRes.flag("ok") && cpuRes.get("body").kind() == "array" {
+            var pts: Json[] = []
+            for m in cpuRes.get("body").list() {
+                parts := m.list()
+                if parts.length < 3 { continue }
+                tMs := isoMillis(parts[0].asText())
+                gran := parts[1].asNum()
+                v := parts[2].asNum()
+                denom := gran * 1000000000 * vcpus
+                if denom != 0 {
+                    pct := (v / denom) * 100
+                    if finite(tMs) && finite(pct) {
+                        pts.push(Json { timestamp: tMs, value: pct })
+                    }
+                }
+            }
+            if pts.length > 0 {
+                series.push(Json { label: "CPU Utilization", unit: "%", points: pts })
+            }
+        }
+    }
+
+    memId := metrics.text("memory.usage")
+    if memId != "" {
+        memRes := osGet(cfg, tokenCache, http, "metric", "/v1/metric/" + encodeUrlComponent(memId) + "/measures", Json {
+            start: startIso,
+            stop: stopIso,
+            aggregation: "mean"
+        })
+        if memRes.flag("ok") && memRes.get("body").kind() == "array" {
+            memPts := measuresToPoints(memRes.get("body").list(), 1)
+            if memPts.length > 0 {
+                series.push(Json { label: "Memory Used", unit: "MB", points: memPts })
+            }
+        }
+    }
+
+    return series
+}

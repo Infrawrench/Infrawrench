@@ -1,0 +1,242 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, replace, indexOf, substring, len, startsWith, padStart, stripPrefix } from "std/str"
+import { floor, max, round, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { vendorName, puGet } from "./api"
+
+export func defaultPlan() string {
+    return "pro"
+}
+
+export func plans() Json[] {
+    return [
+        Json {
+            id: "individual",
+            label: "Individual (free)",
+            summary: "No charge",
+            resourceHour: 0,
+            secretHour: 0,
+            deploymentMinute: 0
+        },
+        Json {
+            id: "essentials",
+            label: "Essentials",
+            summary: "$0.00025 per resource-hour",
+            resourceHour: 0.00025,
+            secretHour: 0.000685,
+            deploymentMinute: 0.01
+        },
+        Json {
+            id: "pro",
+            label: "Pro",
+            summary: "$0.0005 per resource-hour",
+            resourceHour: 0.0005,
+            secretHour: 0.001,
+            deploymentMinute: 0.01
+        },
+        Json {
+            id: "enterprise",
+            label: "Enterprise",
+            summary: "From $0.00075 per resource-hour",
+            resourceHour: 0.00075,
+            secretHour: 0.00137,
+            deploymentMinute: 0.01
+        }
+    ]
+}
+
+func parseNonNegativeNumber(raw: string) Json {
+    s := trim(raw)
+    if s == "" { return jsonValue(0) }
+    var norm = s
+    if startsWith(norm, "+") {
+        norm = stripPrefix(norm, "+")
+    }
+    if startsWith(norm, ".") {
+        norm = "0" + norm
+    }
+    parsed := readJson(norm)
+    if parsed.kind() != "number" { return jsonValue(null) }
+    n := parsed.asNum()
+    if !finite(n) || n < 0 { return jsonValue(null) }
+    return jsonValue(n)
+}
+
+export func ratesFor(planId: string, overrides: string) Json {
+    want := planId != "" ? planId : defaultPlan()
+    allPlans := plans()
+    var base = allPlans[2]
+    for p in allPlans {
+        if p.text("id") == want {
+            base = p
+            break
+        }
+    }
+    var out = base
+    normalized := replace(replace(overrides, "\r\n", "\n"), ",", "\n")
+    for rawPart in split(normalized, "\n") {
+        eq := indexOf(rawPart, "=")
+        if eq < 0 { continue }
+        k := trim(substring(rawPart, 0, eq))
+        v := trim(substring(rawPart, eq + 1, len(rawPart)))
+        if k == "" { continue }
+        numVal := parseNonNegativeNumber(v)
+        if numVal.kind() != "number" {
+            return Json {
+                ok: false,
+                error: "Pulumi Cloud plugin: rate override \"" + trim(rawPart) + "\" is not a number"
+            }
+        }
+        if k == "resourceHour" || k == "secretHour" || k == "deploymentMinute" {
+            out = out.set(k, numVal)
+        } else {
+            return Json {
+                ok: false,
+                error: "Pulumi Cloud plugin: unknown rate override \"" + k + "\""
+            }
+        }
+    }
+    return Json { ok: true, rates: out }
+}
+
+export func fetchSummary(ctx: Json, httpService: HttpHostServices, org: string, kind: string, sinceMs: number) Json {
+    floorMs := now() - 364 * 24 * 3600 * 1000
+    startSec := floor(max(sinceMs, floorMs) / 1000)
+    path := "/api/orgs/" + pathEncode(org) + "/" + kind + "/summary"
+    res := puGet(ctx, httpService, path, Json { granularity: "daily", lookbackStart: startSec })
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            incompleteList: false,
+            days: [],
+            error: res.text("error")
+        }
+    }
+    parsed := res.get("body")
+    if !parsed.present() || parsed.kind() == "null" {
+        return Json { ok: true, days: [] }
+    }
+    checked := requireListPage(parsed, vendorName(), path, "summary")
+    if !checked.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            incompleteList: true,
+            days: [],
+            error: checked.text("error")
+        }
+    }
+    var out: Json[] = []
+    for r in checked.rows("items") {
+        yearVal := r.get("year")
+        monthVal := r.get("month")
+        dayVal := r.get("day")
+        if yearVal.kind() != "number" || monthVal.kind() != "number" || dayVal.kind() != "number" { continue }
+        y := yearVal.asNum()
+        m := monthVal.asNum()
+        d := dayVal.asNum()
+        if y == 0 || m == 0 || d == 0 { continue }
+        date := "" + y + "-" + padStart("" + m, 2, "0") + "-" + padStart("" + d, 2, "0")
+        val := r.get("resourceHours").kind() == "number" ? r.num("resourceHours") : 0
+        var row = Json { date, value: val }
+        if r.get("resources").kind() == "number" {
+            row = row.set("resources", r.get("resources"))
+        }
+        out.push(row)
+    }
+    return Json { ok: true, days: out }
+}
+
+func buildCostRows(
+    days: Json[],
+    fromMs: number,
+    toMs: number,
+    service: string,
+    unit: string,
+    rate: number,
+    planId: string
+) Json[] {
+    var out: Json[] = []
+    for d in days {
+        dateStr := d.text("date")
+        dayMs := isoMillis(dateStr + "T00:00:00Z")
+        val := d.num("value")
+        if !finite(dayMs) || dayMs < fromMs || dayMs > toMs || val <= 0 { continue }
+        out.push(Json {
+            date: dateStr,
+            service,
+            currency: "USD",
+            amount: round(val * rate * 1000000) / 1000000,
+            usageAmount: val,
+            usageUnit: unit,
+            tags: Json { plan: planId }
+        })
+    }
+    return out
+}
+
+export func fetchUsageCost(ctx: Json, httpService: HttpHostServices, org: string, rates: Json, dateRange: Json) Json {
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    fromMs := isoMillis(fromDate + "T00:00:00Z")
+    toMs := isoMillis(toDate + "T00:00:00Z")
+    resSummary := fetchSummary(ctx, httpService, org, "resources", fromMs)
+    if !resSummary.flag("ok") { return Json { ok: false, error: resSummary.text("error") } }
+    depSummary := fetchSummary(ctx, httpService, org, "deployments", fromMs)
+    if !depSummary.flag("ok") { return Json { ok: false, error: depSummary.text("error") } }
+    secSummary := fetchSummary(ctx, httpService, org, "secrets", fromMs)
+    if !secSummary.flag("ok") { return Json { ok: false, error: secSummary.text("error") } }
+
+    var rows: Json[] = []
+    planId := rates.text("id")
+    for r in buildCostRows(resSummary.rows("days"), fromMs, toMs, "IaC resources", "resource-hours", rates.num("resourceHour"), planId) {
+        rows.push(r)
+    }
+    for r in buildCostRows(depSummary.rows("days"), fromMs, toMs, "Deployments", "minutes", rates.num("deploymentMinute"), planId) {
+        rows.push(r)
+    }
+    for r in buildCostRows(secSummary.rows("days"), fromMs, toMs, "ESC secrets", "secret-hours", rates.num("secretHour"), planId) {
+        rows.push(r)
+    }
+    return Json { ok: true, rows }
+}
+
+func usagePoints(days: Json[], fieldKey: string, startMs: number, endMs: number) Json[] {
+    var pts: Json[] = []
+    for d in days {
+        val := d.get(fieldKey)
+        if val.kind() != "number" { continue }
+        timestamp := isoMillis(d.text("date") + "T00:00:00Z")
+        if !finite(timestamp) { continue }
+        if timestamp >= startMs - 86400000 && timestamp <= endMs {
+            pts.push(Json { timestamp, value: val.asNum() })
+        }
+    }
+    return pts
+}
+
+export func usageSeries(ctx: Json, httpService: HttpHostServices, org: string, startMs: number, endMs: number) Json[] {
+    resSummary := fetchSummary(ctx, httpService, org, "resources", startMs)
+    depSummary := fetchSummary(ctx, httpService, org, "deployments", startMs)
+    secSummary := fetchSummary(ctx, httpService, org, "secrets", startMs)
+    resources := resSummary.flag("ok") ? resSummary.rows("days") : []
+    deployments := depSummary.flag("ok") ? depSummary.rows("days") : []
+    secrets := secSummary.flag("ok") ? secSummary.rows("days") : []
+
+    candidates := [
+        Json { label: "Resources under management", unit: "resources", points: usagePoints(resources, "resources", startMs, endMs) },
+        Json { label: "Resource-hours", unit: "hours", points: usagePoints(resources, "value", startMs, endMs) },
+        Json { label: "Deployment minutes", unit: "minutes", points: usagePoints(deployments, "value", startMs, endMs) },
+        Json { label: "ESC secret-hours", unit: "hours", points: usagePoints(secrets, "value", startMs, endMs) }
+    ]
+    var out: Json[] = []
+    for s in candidates {
+        if s.rows("points").length > 0 {
+            out.push(s)
+        }
+    }
+    return out
+}

@@ -1,0 +1,347 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, indexOf, lastIndexOf, toLower, contains, replace } from "std/str"
+import { floor, round, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, slice } from "std/collections"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func truncatedListMessage(path: string, items: number, maxPages: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    capText := maxPages > 0
+        ? "" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + read + ")"
+        : read
+    return "OpenAI: " + path + " has more than Infrawrench reads. It stopped at " + capText + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func apiBase() string {
+    return "https://api.openai.com/v1"
+}
+
+export func orgScope() string {
+    return "organization"
+}
+
+export func adminKeyRequiredMessage() string {
+    return "OpenAI plugin: this needs the account's \"Admin API key\". Organization projects, members, invites, usage and costs live under /v1/organization/* and only an admin key (sk-admin-…) can reach them; a project key (sk-… / sk-proj-…) gets a 403. Edit this account and paste an admin key from https://platform.openai.com/settings/organization/admin-keys."
+}
+
+export func costSetupErrorMessage() string {
+    return "OpenAI cost collection needs an Admin API key. /v1/organization/costs rejects project keys with a 403, so add an admin key (sk-admin-…) to this account."
+}
+
+export func openaiRequest(
+    key: string,
+    guardMsg: string,
+    http: HttpHostServices,
+    caCert: string,
+    method: string,
+    path: string,
+    query: Json,
+    bodyJson: Json
+) Json {
+    if guardMsg != "" && key == "" {
+        return Json { ok: false, status: 0, error: guardMsg }
+    }
+    fullPath := appendQuery(path, query)
+    encodedBody := bodyJson.present() && bodyJson.kind() != "null" ? bodyJson.encode() : ""
+    headers := Json {
+        Authorization: "Bearer " + key,
+        Accept: "application/json"
+    }
+    return typedRestRequest(Json {
+        vendor: "OpenAI",
+        url: apiBase() + fullPath,
+        errorPath: path,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        caCert
+    }, http)
+}
+
+export func openaiGetAll(
+    key: string,
+    guardMsg: string,
+    http: HttpHostServices,
+    caCert: string,
+    path: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    limitPages := maxPages > 0 ? maxPages : 500
+    limitSize := pageSize > 0 ? pageSize : 100
+
+    for pages < limitPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(limitSize))
+        if cursor != "" {
+            q = q.set("after", jsonValue(cursor))
+        }
+        res := openaiRequest(key, guardMsg, http, caCert, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "OpenAI", path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error") }
+        }
+        rows := checked.rows("items")
+        for row in rows {
+            all.push(row)
+        }
+        if !body.flag("has_more") {
+            return Json { ok: true, items: all }
+        }
+        lastId := body.text("last_id")
+        nextCursor := lastId != "" ? lastId : (rows.length > 0 ? rows[rows.length - 1].text("id") : "")
+        if nextCursor == "" {
+            return Json { ok: false, status: res.num("status"), items: [], error: truncatedListMessage("this list", all.length, 0) }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    return Json { ok: false, status: 200, items: [], error: truncatedListMessage(path, all.length, limitPages) }
+}
+
+export func openaiBucketsGetAll(
+    key: string,
+    guardMsg: string,
+    http: HttpHostServices,
+    caCert: string,
+    path: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    limitPages := maxPages > 0 ? maxPages : 400
+
+    for pages < limitPages {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" {
+            q = q.set("page", jsonValue(cursor))
+        }
+        res := openaiRequest(key, guardMsg, http, caCert, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "OpenAI", path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error") }
+        }
+        rows := checked.rows("items")
+        for row in rows {
+            all.push(row)
+        }
+        if !body.flag("has_more") {
+            return Json { ok: true, items: all }
+        }
+        nextPage := body.text("next_page")
+        if nextPage == "" {
+            return Json { ok: false, status: res.num("status"), items: [], error: truncatedListMessage("this list", all.length, 0) }
+        }
+        cursor = nextPage
+        pages = pages + 1
+    }
+
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    return Json { ok: false, status: 200, items: [], error: truncatedListMessage(path, all.length, limitPages) }
+}
+
+export func optNum(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        n := parseNumber(t)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func isoOfUnix(val: Json) string {
+    nVal := optNum(val)
+    if nVal.kind() != "number" { return "" }
+    n := nVal.asNum()
+    if !finite(n) || n <= 0 { return "" }
+    return isoFromMillis(n * 1000)
+}
+
+export func dayStartUnix(isoDate: string) number {
+    ms := isoMillis(isoDate + "T00:00:00Z")
+    return finite(ms) ? floor(ms / 1000) : 0
+}
+
+export func splitApiKeyId(externalId: string) Json {
+    idx := indexOf(externalId, ":")
+    if idx < 0 {
+        return Json {
+            ok: false,
+            projectId: "",
+            keyId: "",
+            error: "OpenAI plugin: malformed project API key id \"" + externalId + "\" (expected \"proj_…:key_…\")"
+        }
+    }
+    return Json {
+        ok: true,
+        projectId: substring(externalId, 0, idx),
+        keyId: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func spendLimitPath(scope: string) string {
+    if scope == orgScope() { return "/organization/spend_limit" }
+    return "/organization/projects/" + pathEncode(scope) + "/spend_limit"
+}
+
+export func spendAlertsPath(scope: string) string {
+    if scope == orgScope() { return "/organization/spend_alerts" }
+    return "/organization/projects/" + pathEncode(scope) + "/spend_alerts"
+}
+
+export func spendAlertPath(scope: string, alertId: string) string {
+    if scope == orgScope() { return "/organization/spend_alerts/" + pathEncode(alertId) }
+    return "/organization/projects/" + pathEncode(scope) + "/spend_alerts/" + pathEncode(alertId)
+}
+
+export func parseRecipients(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    seen := dict<bool>()
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        email := trim(part)
+        if email != "" && !seen.has(email) {
+            seen.put(email, true)
+            out.push(email)
+        }
+    }
+    return out
+}
+
+export func dollarsToCents(raw: string, label: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" {
+        return Json { ok: false, cents: 0, error: "OpenAI plugin: " + label + " must be a dollar amount" }
+    }
+    n := parseNumber(trimmed)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, cents: 0, error: "OpenAI plugin: " + label + " must be a dollar amount" }
+    }
+    return Json { ok: true, cents: round(n * 100) }
+}
+
+export func centsToDollars(val: Json) number {
+    nVal := optNum(val)
+    return nVal.kind() == "number" ? nVal.asNum() / 100 : 0
+}
+
+export func buildSpendAlertBody(thresholdUsd: string, recipients: string, subjectPrefix: string) Json {
+    emails := parseRecipients(recipients)
+    if emails.length == 0 {
+        return Json { ok: false, error: "OpenAI plugin: a spend alert needs at least one recipient" }
+    }
+    centsRes := dollarsToCents(thresholdUsd, "Threshold")
+    if !centsRes.flag("ok") {
+        return Json { ok: false, error: centsRes.text("error") }
+    }
+    var channel = Json {
+        "type": "email",
+        recipients: emails
+    }
+    prefix := trim(subjectPrefix)
+    if prefix != "" {
+        channel = channel.set("subject_prefix", jsonValue(prefix))
+    }
+    return Json {
+        ok: true,
+        body: Json {
+            threshold_amount: centsRes.num("cents"),
+            currency: "USD",
+            interval: "month",
+            notification_channel: channel
+        }
+    }
+}
+
+export func isRefusedStatus(status: number) bool {
+    return status >= 400 && status < 500 && status != 408 && status != 425 && status != 429
+}
+
+export func parentProjectId(parentResourceId: string) string {
+    if parentResourceId == "" { return "" }
+    parts := split(parentResourceId, ":")
+    if parts.length < 3 || parts[1] != "project" { return "" }
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+export func parseOpenAiLineItem(lineItem: string) Json {
+    if lineItem == "" { return Json {} }
+    comma := lastIndexOf(lineItem, ",")
+    if comma <= 0 { return Json {} }
+    model := trim(substring(lineItem, 0, comma))
+    kind := toLower(trim(substring(lineItem, comma + 1, len(lineItem))))
+    var tokenType = ""
+    if contains(kind, "cached") {
+        tokenType = "cache_read"
+    } else if contains(kind, "reasoning") {
+        tokenType = "reasoning"
+    } else if contains(kind, "output") {
+        tokenType = "output"
+    } else if contains(kind, "input") {
+        tokenType = "input"
+    }
+    if tokenType == "" { return Json {} }
+    return Json { model, tokenType }
+}
+
+export func formatNumberCommas(n: number) string {
+    if !finite(n) { return "0" }
+    neg := n < 0
+    absVal := neg ? -n : n
+    raw := "" + absVal
+    dotIdx := indexOf(raw, ".")
+    intPart := dotIdx < 0 ? raw : substring(raw, 0, dotIdx)
+    fracPart := dotIdx < 0 ? "" : substring(raw, dotIdx, len(raw))
+    intLen := len(intPart)
+    var out = ""
+    var i = 0
+    for i < intLen {
+        if i > 0 && (intLen - i) % 3 == 0 {
+            out = out + ","
+        }
+        out = out + substring(intPart, i, i + 1)
+        i = i + 1
+    }
+    return (neg ? "-" : "") + out + fracPart
+}
+
+export func isWholeNumber(raw: string) bool {
+    return testPattern("^[0-9]+$", "", trim(raw))
+}

@@ -1,0 +1,49 @@
+import { encodeUrlComponent } from "std/url"
+import { join, contains, split } from "std/str"
+
+export func buildQuery(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.kind() == "number" ? "" + item.asNum() : item.kind() == "boolean" ? (item.asBool() ? "true" : "false") : item.asText()
+                parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+export func appendQuery(path: string, params: Json) string {
+    qs := buildQuery(params)
+    if qs == "" { return path }
+    if contains(path, "?") { return path + "&" + split(qs, "?")[1] }
+    return path + qs
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson, jsonValue } from "std/json"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func build_query_handles_scalars_arrays_and_nulls() {
+        assertEq(buildQuery(readJson("{\"page\":2,\"tag\":[\"a\",\"b\"]}")), "?page=2&tag=a&tag=b")
+        assertEq(buildQuery(Json { active: true, skipped: null, q: "hello world" }), "?active=true&q=hello%20world")
+        assertEq(buildQuery(Json {}), "")
+        assertEq(buildQuery(jsonValue("not-an-object")), "")
+    }
+
+    [test]
+    func append_query_handles_existing_query_strings() {
+        assertEq(appendQuery("/items", Json { page: 1 }), "/items?page=1")
+        assertEq(appendQuery("/items?active=1", Json { page: 2 }), "/items?active=1&page=2")
+        assertEq(appendQuery("/items", Json {}), "/items")
+    }
+}

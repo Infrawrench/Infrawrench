@@ -1,0 +1,190 @@
+import { floor, round, finite, fixed, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { dict, slice } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { rpcListBuilds, getUsage, listAllPages } from "./api"
+import { normalizeUsage } from "./cost_data"
+
+func dayMs() number { return 86400000 }
+func maxUsageDays() number { return 31 }
+export func depotMetricsCapability() Json {
+    return Json { defaultTimeRangeMs: 14 * 86400000 }
+}
+
+func roundPlaces(n: number, places: number) number {
+    if !finite(n) { return 0 }
+    s := fixed(n, places)
+    if s == "" { return round(n) }
+    p := parseNumber(s)
+    return finite(p) ? p : round(n)
+}
+
+func resolveWindow(timeRange: Json) Json {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 14 * dayMs()
+    return Json { startMs, endMs }
+}
+
+export func dayBuckets(startMs: number, endMs: number, maxDays: number) number[] {
+    var days: number[] = []
+    var d = floor(startMs / dayMs()) * dayMs()
+    for d < endMs {
+        days.push(d)
+        d = d + dayMs()
+    }
+    if maxDays > 0 && days.length > maxDays {
+        return slice(days, days.length - maxDays, days.length)
+    }
+    return days
+}
+
+export func listBuildsSince(transport: Json, httpService: HttpHostServices, projectId: string, sinceMs: number, maxPages: number) Json {
+    pages := maxPages > 0 ? maxPages : 10
+    stopFn := (items: Json[]) => {
+        for b in items {
+            created := isoMillis(b.text("createdAt"))
+            if finite(created) && created < sinceMs { return true }
+        }
+        return false
+    }
+    res := listAllPages(
+        transport,
+        httpService,
+        rpcListBuilds(),
+        Json { projectId },
+        "builds",
+        100,
+        pages,
+        true,
+        stopFn
+    )
+    if !res.flag("ok") { return res }
+    var kept: Json[] = []
+    for b in res.rows("items") {
+        created := isoMillis(b.text("createdAt"))
+        if finite(created) && created >= sinceMs {
+            kept.push(b)
+        }
+    }
+    return Json { ok: true, items: kept, error: "" }
+}
+
+export func buildSeries(builds: Json[], days: number[]) Json[] {
+    indexMap := dict<number>()
+    var count: number[] = []
+    var minutes: number[] = []
+    var saved: number[] = []
+    var failed: number[] = []
+    var cached: number[] = []
+    var steps: number[] = []
+
+    var i = 0
+    for i < days.length {
+        indexMap.put("" + days[i], i)
+        count.push(0)
+        minutes.push(0)
+        saved.push(0)
+        failed.push(0)
+        cached.push(0)
+        steps.push(0)
+        i = i + 1
+    }
+
+    for b in builds {
+        created := isoMillis(b.text("createdAt"))
+        if !finite(created) { continue }
+        bucketKey := "" + (floor(created / dayMs()) * dayMs())
+        if !indexMap.has(bucketKey) { continue }
+        idx := indexMap.getOr(bucketKey, -1)
+        if idx < 0 { continue }
+        count[idx] = count[idx] + 1
+        minutes[idx] = minutes[idx] + b.num("buildDurationSeconds") / 60
+        saved[idx] = saved[idx] + b.num("savedDurationSeconds") / 60
+        cached[idx] = cached[idx] + b.num("cachedSteps")
+        steps[idx] = steps[idx] + b.num("totalSteps")
+        st := b.text("status")
+        if st == "STATUS_FAILED" || st == "STATUS_ERROR" {
+            failed[idx] = failed[idx] + 1
+        }
+    }
+
+    mkSeries := (label: string, unit: string, vals: number[]) => {
+        var pts: Json[] = []
+        var j = 0
+        for j < days.length {
+            pts.push(Json { timestamp: days[j], value: roundPlaces(vals[j], 2) })
+            j = j + 1
+        }
+        return Json { label, unit, points: pts }
+    }
+
+    var hitPts: Json[] = []
+    var k = 0
+    for k < days.length {
+        if steps[k] > 0 {
+            hitPts.push(Json {
+                timestamp: days[k],
+                value: roundPlaces((cached[k] / steps[k]) * 100, 1)
+            })
+        }
+        k = k + 1
+    }
+    hitRate := Json { label: "Cache hit rate", unit: "%", points: hitPts }
+
+    return [
+        mkSeries("Build minutes", "min", minutes),
+        mkSeries("Builds", "builds", count),
+        hitRate,
+        mkSeries("Minutes saved by cache", "min", saved),
+        mkSeries("Failed builds", "builds", failed)
+    ]
+}
+
+export func fetchProjectMetrics(transport: Json, httpService: HttpHostServices, projectId: string, timeRange: Json) Json {
+    win := resolveWindow(timeRange)
+    days := dayBuckets(win.num("startMs"), win.num("endMs"), 0)
+    if days.length == 0 { return Json { ok: true, series: [], error: "" } }
+    res := listBuildsSince(transport, httpService, projectId, days[0], 10)
+    if !res.flag("ok") { return Json { ok: false, series: [], error: res.text("error") } }
+    return Json { ok: true, series: buildSeries(res.rows("items"), days), error: "" }
+}
+
+export func fetchRepoMetrics(transport: Json, httpService: HttpHostServices, repo: string, timeRange: Json) Json {
+    win := resolveWindow(timeRange)
+    days := dayBuckets(win.num("startMs"), win.num("endMs"), maxUsageDays())
+    var billedPts: Json[] = []
+    var elapsedPts: Json[] = []
+    var jobsPts: Json[] = []
+
+    for d in days {
+        uRes := getUsage(transport, httpService, d, d + dayMs())
+        if !uRes.flag("ok") {
+            // One failed day leaves a gap rather than blanking the chart.
+            continue
+        }
+        usage := normalizeUsage(uRes.get("usage"))
+        var billed = 0
+        var elapsed = 0
+        var jobs = 0
+        for a in usage.rows("actions") {
+            if a.text("repo") == repo {
+                billed = billed + a.num("billed")
+                elapsed = elapsed + a.num("elapsed")
+                jobs = jobs + a.num("jobs")
+            }
+        }
+        billedPts.push(Json { timestamp: d, value: roundPlaces(billed, 2) })
+        elapsedPts.push(Json { timestamp: d, value: roundPlaces(elapsed, 2) })
+        jobsPts.push(Json { timestamp: d, value: roundPlaces(jobs, 2) })
+    }
+
+    return Json {
+        ok: true,
+        series: [
+            Json { label: "Billed minutes", unit: "min", points: billedPts },
+            Json { label: "Elapsed minutes", unit: "min", points: elapsedPts },
+            Json { label: "Jobs", unit: "jobs", points: jobsPts }
+        ],
+        error: ""
+    }
+}

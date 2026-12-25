@@ -1,0 +1,32 @@
+import { loadAccountWarning } from "./summary"
+
+// Says when one of the account's credentials was found in code. Shown above the
+// account's page, whichever page that is.
+export func LeakBanner(org: string, token: string, accountId: string, scope: string, review: () => void) {
+    var current = ""
+    var warning = Json {}
+    key := scope + "/" + accountId
+    if current != key {
+        current = key
+        warning = Json {}
+        mine := key
+        id := accountId
+        if org != "" {
+            spawn (() => {
+                notice := loadAccountWarning(org,token,id)
+                if current == mine { warning = notice }
+            })()
+        }
+    }
+    return warning.text("title") != "" ? (
+        <div class="px-6 pt-4 shrink-0">
+            <div role="alert" class="flex flex-col mb-4 rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-on-surface">
+                <p class="font-medium text-danger">{warning.text("title")}</p>
+                <div class="flex flex-wrap gap-1 mt-0.5 text-xs text-on-surface-secondary">
+                    <span class="whitespace-normal">{warning.text("description")}</span>
+                    <button class="text-xs underline" onClick={review}>Review in Posture</button>
+                </div>
+            </div>
+        </div>
+    ) : <div class="hidden" />
+}

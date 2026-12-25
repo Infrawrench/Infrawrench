@@ -1,0 +1,338 @@
+import { jsonValue } from "std/json"
+import { join, len, substring, contains, toUpper } from "std/str"
+import { floor, round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { dict, Dict, sorted } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { vendorName, atlasGet, atlasGetAll, isPermissionStatus } from "./api"
+
+const DAY_MS = 86400000
+
+func hasAny(haystack: string, needles: string[]) bool {
+    for w in needles {
+        if contains(haystack, w) { return true }
+    }
+    return false
+}
+
+export func skuService(sku: string) string {
+    s := toUpper(sku)
+    if hasAny(s, ["CREDIT"]) { return "Credits" }
+    if hasAny(s, ["SUPPORT"]) { return "Support" }
+    if hasAny(s, ["SERVERLESS"]) { return "Serverless Instances" }
+    if hasAny(s, ["STREAM"]) { return "Atlas Stream Processing" }
+    if hasAny(s, ["DATA_LAKE", "DATA_FEDERATION", "ONLINE_ARCHIVE", "NDS_ADL", "ADL_"]) {
+        return "Atlas Data Federation"
+    }
+    if hasAny(s, ["STITCH", "REALM", "APP_SERVICES", "DEVICE_SYNC"]) { return "App Services" }
+    if hasAny(s, ["CHARTS"]) { return "Charts" }
+    if hasAny(s, ["BI_CONNECTOR"]) { return "BI Connector" }
+    if hasAny(s, ["VOYAGE", "EMBEDDING", "RERANK", "AI_MODEL"]) { return "AI Model APIs" }
+    if hasAny(s, ["BACKUP", "SNAPSHOT", "PIT_RESTORE", "RESTORE", "OPLOG"]) { return "Backup" }
+    if hasAny(s, ["DATA_TRANSFER", "PRIVATE_ENDPOINT", "PRIVATELINK", "PEERING"]) { return "Data Transfer" }
+    if hasAny(s, ["ADVANCED_SECURITY", "AUDITING", "ENTERPRISE", "ENCRYPTION", "PREMIUM"]) {
+        return "Premium Features"
+    }
+    if hasAny(s, ["CLASSIC", "MMS", "CLOUD_MANAGER"]) { return "Cloud Manager" }
+    if hasAny(s, ["STORAGE", "IOPS", "DISK"]) { return "Storage" }
+    if hasAny(s, ["INSTANCE", "NVME", "FLEX", "FREE_TIER", "SHARED"]) { return "Clusters" }
+    return "Atlas"
+}
+
+func chargeTypeOf(sku: string, cents: number) string {
+    s := toUpper(sku)
+    if contains(s, "CREDIT") { return "credit" }
+    if contains(s, "SUPPORT") { return "support" }
+    if cents < 0 && (contains(s, "ADJUST") || contains(s, "REFUND")) { return "adjustment" }
+    return "usage"
+}
+
+func dayOfMs(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func startOfUtcDay(ms: number) number {
+    return floor(ms / DAY_MS) * DAY_MS
+}
+
+export func daysCovered(startIso: string, endIso: string) string[] {
+    if startIso == "" { return [] }
+    start := isoMillis(startIso)
+    if !finite(start) { return [] }
+    first := startOfUtcDay(start)
+    if endIso == "" { return [dayOfMs(first)] }
+    end := isoMillis(endIso)
+    if !finite(end) || end <= start { return [dayOfMs(first)] }
+    lastExclusive := end == startOfUtcDay(end) ? end : startOfUtcDay(end) + DAY_MS
+    var days: string[] = []
+    var t = first
+    for t < lastExclusive && days.length < 400 {
+        days.push(dayOfMs(t))
+        t = t + DAY_MS
+    }
+    return days.length > 0 ? days : [dayOfMs(first)]
+}
+
+export func invoiceToRows(invoice: Json, range: Json) Json[] {
+    fromDate := range.text("fromDate")
+    toDate := range.text("toDate")
+    rowsMap := dict<Json>()
+    var keyOrder: string[] = []
+
+    addRow := (row: Json) => {
+        tags := row.get("tags")
+        key := row.text("date") + "|" + row.text("service") + "|" + row.text("resourceId") + "|" + row.text("chargeType") + "|" + row.text("usageUnit") + "|" + tags.encode()
+        if rowsMap.has(key) {
+            existing := rowsMap.getOr(key, Json {})
+            var updated = existing.set("amount", jsonValue(existing.num("amount") + row.num("amount")))
+            if row.get("usageAmount").kind() == "number" {
+                prevUsage := existing.get("usageAmount").kind() == "number" ? existing.num("usageAmount") : 0
+                updated = updated.set("usageAmount", jsonValue(prevUsage + row.num("usageAmount")))
+            }
+            rowsMap.put(key, updated)
+        } else {
+            keyOrder.push(key)
+            rowsMap.put(key, row)
+        }
+    }
+
+    for item in invoice.rows("lineItems") {
+        sku := item.text("sku")
+        cents := item.num("totalPriceCents") - item.num("discountCents")
+        days := daysCovered(item.text("startDate"), item.text("endDate"))
+        hasQty := item.get("quantity").kind() == "number" && item.num("quantity") != 0
+        if days.length == 0 || (cents == 0 && !hasQty) { continue }
+        share := 1 / days.length
+        var tags = Json { sku }
+        if item.text("groupName") != "" { tags = tags.set("project", jsonValue(item.text("groupName"))) }
+        if item.text("groupId") != "" { tags = tags.set("projectId", jsonValue(item.text("groupId"))) }
+        if item.text("clusterName") != "" { tags = tags.set("cluster", jsonValue(item.text("clusterName"))) }
+        if item.text("cloudProvider") != "" { tags = tags.set("cloudProvider", jsonValue(item.text("cloudProvider"))) }
+        if item.text("stitchAppName") != "" { tags = tags.set("appServicesApp", jsonValue(item.text("stitchAppName"))) }
+        itemTags := item.get("tags")
+        if itemTags.kind() == "object" {
+            for tk in itemTags.keys() {
+                tv := itemTags.get(tk)
+                if tv.kind() == "string" || tv.kind() == "number" {
+                    tags = tags.set("tag:" + tk, jsonValue(tv.asText()))
+                } else if tv.kind() == "array" {
+                    var vals: string[] = []
+                    for el in tv.list() { vals.push(el.asText()) }
+                    if vals.length > 0 {
+                        tags = tags.set("tag:" + tk, jsonValue(join(vals, ",")))
+                    }
+                }
+            }
+        }
+        groupId := item.text("groupId")
+        clusterName := item.text("clusterName")
+        resourceId := (groupId != "" && clusterName != "") ? (groupId + "/" + clusterName) : groupId
+        chargeType := chargeTypeOf(sku, cents)
+
+        for d in days {
+            if d < fromDate || d > toDate { continue }
+            var row = Json {
+                date: d,
+                service: skuService(sku),
+                tags,
+                currency: "USD",
+                amount: (cents / 100) * share
+            }
+            if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+            if item.get("quantity").kind() == "number" {
+                row = row.set("usageAmount", jsonValue(item.num("quantity") * share))
+                if item.text("unit") != "" {
+                    row = row.set("usageUnit", jsonValue(item.text("unit")))
+                }
+            }
+            if chargeType != "usage" {
+                row = row.set("chargeType", jsonValue(chargeType))
+            }
+            addRow(row)
+        }
+    }
+
+    tax := invoice.num("salesTaxCents")
+    if tax != 0 && invoice.text("statusName") != "PENDING" && invoice.text("endDate") != "" {
+        endMs := isoMillis(invoice.text("endDate"))
+        if finite(endMs) {
+            d := dayOfMs(endMs == startOfUtcDay(endMs) ? endMs - DAY_MS : endMs)
+            if d >= fromDate && d <= toDate {
+                addRow(Json {
+                    date: d,
+                    service: "Tax",
+                    tags: Json {},
+                    currency: "USD",
+                    amount: tax / 100,
+                    chargeType: "tax"
+                })
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for k in keyOrder {
+        r := rowsMap.getOr(k, Json {})
+        rounded := round(r.num("amount") * 1000000) / 1000000
+        out.push(r.set("amount", jsonValue(rounded)))
+    }
+    return out
+}
+
+func overlaps(invoice: Json, range: Json) bool {
+    startRaw := invoice.text("startDate")
+    if len(startRaw) < 10 { return false }
+    start := substring(startRaw, 0, 10)
+    endRaw := invoice.text("endDate")
+    var lastDay = ""
+    if endRaw != "" {
+        endMs := isoMillis(endRaw)
+        if finite(endMs) { lastDay = dayOfMs(endMs - 1) }
+    }
+    return start <= range.text("toDate") && (lastDay == "" || lastDay >= range.text("fromDate"))
+}
+
+export func fetchInvoices(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    orgId: string,
+    range: Json,
+    httpService: HttpHostServices
+) Json {
+    org := pathEncode(orgId)
+    pendPath := "/orgs/" + org + "/invoices/pending"
+    pendRes := atlasGet(ctx, tokenCache, digestCache, pendPath, Json {}, httpService)
+    if !pendRes.flag("ok") {
+        return Json { ok: false, status: pendRes.num("status"), invoices: [], error: pendRes.text("error") }
+    }
+    checked := requireListPage(pendRes.get("body"), vendorName(), "/orgs/" + orgId + "/invoices/pending", "results")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, invoices: [], error: checked.text("error") }
+    }
+    var out: Json[] = []
+    seen := dict<bool>()
+    for inv in checked.rows("items") {
+        iid := inv.text("id")
+        if iid != "" { seen.put(iid, true) }
+        if overlaps(inv, range) { out.push(inv) }
+    }
+
+    metaRes := atlasGetAll(ctx, tokenCache, digestCache, "/orgs/" + org + "/invoices", "results", Json {
+        query: Json { sortBy: "START_DATE", orderBy: "desc" },
+        stopBeforeEndDate: range.text("fromDate")
+    }, httpService)
+    if !metaRes.flag("ok") {
+        return Json { ok: false, status: metaRes.num("status"), invoices: [], error: metaRes.text("error") }
+    }
+    for meta in metaRes.rows("items") {
+        iid := meta.text("id")
+        if iid == "" || seen.has(iid) || !overlaps(meta, range) { continue }
+        seen.put(iid, true)
+        fullRes := atlasGet(ctx, tokenCache, digestCache, "/orgs/" + org + "/invoices/" + pathEncode(iid), Json {}, httpService)
+        if !fullRes.flag("ok") {
+            return Json { ok: false, status: fullRes.num("status"), invoices: [], error: fullRes.text("error") }
+        }
+        full := fullRes.get("body")
+        if !full.present() || full.kind() != "object" {
+            return Json { ok: false, status: 0, invoices: [], error: "Atlas sent nothing for invoice " + iid }
+        }
+        out.push(full)
+    }
+    return Json { ok: true, status: 200, invoices: out, error: "" }
+}
+
+export func fetchAtlasCostData(
+    ctx: Json,
+    tokenCache: Dict<Json>,
+    digestCache: Dict<Json>,
+    orgId: string,
+    range: Json,
+    httpService: HttpHostServices
+) Json {
+    invRes := fetchInvoices(ctx, tokenCache, digestCache, orgId, range, httpService)
+    if !invRes.flag("ok") {
+        if isPermissionStatus(invRes.num("status")) {
+            return Json {
+                ok: false,
+                status: invRes.num("status"),
+                rows: [],
+                error: "MongoDB Atlas refused to show invoices for this organization. Give the service account or API key the Organization Billing Viewer role (or Organization Billing Admin or Owner)."
+            }
+        }
+        return Json { ok: false, status: invRes.num("status"), rows: [], error: invRes.text("error") }
+    }
+    var rows: Json[] = []
+    for inv in invRes.rows("invoices") {
+        for r in invoiceToRows(inv, range) {
+            rows.push(r)
+        }
+    }
+    return Json { ok: true, status: 200, rows, error: "" }
+}
+
+export func summarizeInvoice(invoice: Json) Json {
+    byServiceMap := dict<number>()
+    byProjectMap := dict<number>()
+    byClusterMap := dict<Json>()
+    var total = 0
+
+    for item in invoice.rows("lineItems") {
+        cents := item.num("totalPriceCents") - item.num("discountCents")
+        total = total + cents
+        svc := skuService(item.text("sku"))
+        byServiceMap.put(svc, byServiceMap.getOr(svc, 0) + cents)
+        proj := item.text("groupName") != "" ? item.text("groupName") : (item.text("groupId") != "" ? item.text("groupId") : "Organization")
+        byProjectMap.put(proj, byProjectMap.getOr(proj, 0) + cents)
+        cName := item.text("clusterName")
+        if cName != "" {
+            ckey := item.text("groupId") + "/" + cName
+            if byClusterMap.has(ckey) {
+                existing := byClusterMap.getOr(ckey, Json {})
+                byClusterMap.put(ckey, existing.set("cents", jsonValue(existing.num("cents") + cents)))
+            } else {
+                byClusterMap.put(ckey, Json { cluster: cName, project: proj, cents })
+            }
+        }
+    }
+
+    var svcRows: Json[] = []
+    for k in byServiceMap.keys() { svcRows.push(Json { service: k, cents: byServiceMap.getOr(k, 0) }) }
+    var projRows: Json[] = []
+    for k in byProjectMap.keys() { projRows.push(Json { project: k, cents: byProjectMap.getOr(k, 0) }) }
+
+    startRaw := invoice.text("startDate")
+    month := len(startRaw) >= 7 ? substring(startRaw, 0, 7) : startRaw
+    return Json {
+        month,
+        totalCents: total,
+        byService: sorted(svcRows, (a: Json, b: Json) => b.num("cents") - a.num("cents")),
+        byProject: sorted(projRows, (a: Json, b: Json) => b.num("cents") - a.num("cents")),
+        byCluster: sorted(byClusterMap.values(), (a: Json, b: Json) => b.num("cents") - a.num("cents"))
+    }
+}
+
+export func instanceRates(invoices: Json[], clusterRegions: Dict<string>) Dict<number> {
+    rates := dict<number>()
+    for inv in invoices {
+        for item in inv.rows("lineItems") {
+            sku := item.text("sku")
+            m := findMatches("_INSTANCE_((?:M|R)\\d+(?:_NVME)?(?:_GEN_2)?)$", "", sku).list()
+            if m.length == 0 || m[0].list().length < 2 { continue }
+            unitPrice := item.num("unitPriceDollars")
+            gid := item.text("groupId")
+            cName := item.text("clusterName")
+            if unitPrice <= 0 || gid == "" || cName == "" { continue }
+            region := clusterRegions.getOr(gid + "/" + cName, "")
+            if region == "" { continue }
+            tier := m[0].list()[1].asText()
+            key := region + "|" + tier
+            if !rates.has(key) {
+                rates.put(key, unitPrice)
+            }
+        }
+    }
+    return rates
+}

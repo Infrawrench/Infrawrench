@@ -1,0 +1,1028 @@
+[
+  {
+    "id": "model",
+    "description": "A Baseten model: a named container for its deployments and environments",
+    "iconKey": "model",
+    "supportsUpdate": true,
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renaming keeps the model ID, endpoints and deployments. Update model_name in config.yaml afterwards so pushes target this model."
+      },
+      {
+        "key": "teamName",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentsCount",
+        "label": "Deployments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "productionDeploymentId",
+        "label": "Production Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "developmentDeploymentId",
+        "label": "Development Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Production Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false
+      },
+      {
+        "key": "productionUrl",
+        "label": "Production Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deployment",
+    "description": "A deployment (version) of a Baseten model, with its own replicas and autoscaling",
+    "dependsOn": [
+      {
+        "fieldKey": "modelId",
+        "targetTypeId": "model",
+        "label": "version of"
+      },
+      {
+        "fieldKey": "instanceType",
+        "targetTypeId": "instance-type",
+        "targetKey": "name",
+        "label": "runs on"
+      }
+    ],
+    "parentTypeId": "model",
+    "showInSidebar": true,
+    "iconKey": "deployment",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "activate",
+      "stopActionId": "deactivate",
+      "statusFieldKey": "status",
+      "runningValues": [
+        "ACTIVE",
+        "SCALED_TO_ZERO",
+        "WAKING_UP",
+        "UPDATING",
+        "UNHEALTHY",
+        "LOADING_MODEL"
+      ],
+      "stoppedValues": ["INACTIVE"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "idle",
+          "when": "equals",
+          "value": "yes"
+        }
+      ],
+      "reason": "Deployment keeps min replicas warm, billed per minute, but served no inference requests in the last 7 days. Lower min replicas to 0 so it scales to zero, or deactivate it."
+    },
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "modelName",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "BUILDING",
+          "DEPLOYING",
+          "DEPLOY_FAILED",
+          "LOADING_MODEL",
+          "ACTIVE",
+          "UNHEALTHY",
+          "BUILD_FAILED",
+          "BUILD_STOPPED",
+          "DEACTIVATING",
+          "INACTIVE",
+          "FAILED",
+          "UPDATING",
+          "SCALED_TO_ZERO",
+          "WAKING_UP"
+        ],
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The environment this deployment currently serves, if any"
+      },
+      {
+        "key": "isProduction",
+        "label": "Production",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDevelopment",
+        "label": "Development",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Development deployments are limited to 0 or 1 replica"
+      },
+      {
+        "key": "activeReplicas",
+        "label": "Active Replicas",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minReplica",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Replicas kept running even with no traffic. Each one is billed per minute; 0 lets the deployment scale to zero."
+      },
+      {
+        "key": "maxReplica",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Upper bound the autoscaler can scale to. At least 1 and never below min replicas."
+      },
+      {
+        "key": "concurrencyTarget",
+        "label": "Concurrency Target",
+        "kind": "number",
+        "required": false,
+        "description": "In-flight requests per replica before the autoscaler adds another replica."
+      },
+      {
+        "key": "targetUtilization",
+        "label": "Target Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Share of the concurrency target to aim for, 1 to 100. Lower values leave headroom."
+      },
+      {
+        "key": "autoscalingWindow",
+        "label": "Autoscaling Window (s)",
+        "kind": "number",
+        "required": false,
+        "description": "How far back traffic is averaged before a scaling decision, 10 to 3600 seconds."
+      },
+      {
+        "key": "scaleDownDelay",
+        "label": "Scale-Down Delay (s)",
+        "kind": "number",
+        "required": false,
+        "description": "How long traffic must stay low before replicas are removed, 0 to 3600 seconds."
+      },
+      {
+        "key": "targetInFlightTokens",
+        "label": "Target In-Flight Tokens",
+        "kind": "number",
+        "required": false,
+        "description": "Token-based autoscaling target for BIS-LLM deployments. Leave blank otherwise."
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs per Replica",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pricePerHour",
+        "label": "Price per Replica-Hour (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Baseten's published per-minute price for the instance type, times 60"
+      },
+      {
+        "key": "minReplicaMonthlyCost",
+        "label": "Min-Replica Floor (USD/month)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "What the min replicas cost if they run all month (730 hours) with no other traffic"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "backpressurePolicy",
+        "label": "When Full",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "QUEUE_ON_FULL queues requests above capacity; REJECT_ON_FULL returns 429"
+      },
+      {
+        "key": "requests7d",
+        "label": "Requests (7 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Inference requests Baseten billed against this deployment over the last 7 days"
+      },
+      {
+        "key": "minutes7d",
+        "label": "Billed Minutes (7 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cost7d",
+        "label": "Cost (7 days, USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idle",
+        "label": "Idle With Warm Replicas",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "yes when min replicas are above 0 and the deployment served no requests in 7 days. Only set when the API key can read billing usage."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "predictUrl",
+        "label": "Predict Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "environment",
+    "description": "A stable endpoint for a Baseten model (production, staging, ...) that deployments are promoted into",
+    "dependsOn": [
+      {
+        "fieldKey": "modelId",
+        "targetTypeId": "model",
+        "label": "endpoint of"
+      },
+      {
+        "fieldKey": "currentDeploymentId",
+        "matchTemplate": "{modelId}/{currentDeploymentId}",
+        "targetTypeId": "deployment",
+        "label": "served by"
+      }
+    ],
+    "parentTypeId": "model",
+    "showInSidebar": true,
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "activate",
+      "stopActionId": "deactivate",
+      "statusFieldKey": "status",
+      "runningValues": [
+        "ACTIVE",
+        "SCALED_TO_ZERO",
+        "WAKING_UP",
+        "UPDATING",
+        "UNHEALTHY",
+        "LOADING_MODEL"
+      ],
+      "stoppedValues": ["INACTIVE"]
+    },
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Lowercase letters, numbers and hyphens. production exists on every model."
+      },
+      {
+        "key": "modelName",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "currentDeploymentId",
+        "label": "Current Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentDeploymentName",
+        "label": "Current Deployment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "BUILDING",
+          "DEPLOYING",
+          "DEPLOY_FAILED",
+          "LOADING_MODEL",
+          "ACTIVE",
+          "UNHEALTHY",
+          "BUILD_FAILED",
+          "BUILD_STOPPED",
+          "DEACTIVATING",
+          "INACTIVE",
+          "FAILED",
+          "UPDATING",
+          "SCALED_TO_ZERO",
+          "WAKING_UP"
+        ],
+        "editable": false,
+        "description": "Status of the deployment currently serving the environment"
+      },
+      {
+        "key": "activeReplicas",
+        "label": "Active Replicas",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "candidateDeploymentName",
+        "label": "Promoting",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "promotionStatus",
+        "label": "Promotion Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trafficToCandidate",
+        "label": "Traffic to New Version (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minReplica",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Replicas kept running even with no traffic. Each one is billed per minute; 0 lets the deployment scale to zero."
+      },
+      {
+        "key": "maxReplica",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Upper bound the autoscaler can scale to. At least 1 and never below min replicas."
+      },
+      {
+        "key": "concurrencyTarget",
+        "label": "Concurrency Target",
+        "kind": "number",
+        "required": false,
+        "description": "In-flight requests per replica before the autoscaler adds another replica."
+      },
+      {
+        "key": "targetUtilization",
+        "label": "Target Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Share of the concurrency target to aim for, 1 to 100. Lower values leave headroom."
+      },
+      {
+        "key": "autoscalingWindow",
+        "label": "Autoscaling Window (s)",
+        "kind": "number",
+        "required": false,
+        "description": "How far back traffic is averaged before a scaling decision, 10 to 3600 seconds."
+      },
+      {
+        "key": "scaleDownDelay",
+        "label": "Scale-Down Delay (s)",
+        "kind": "number",
+        "required": false,
+        "description": "How long traffic must stay low before replicas are removed, 0 to 3600 seconds."
+      },
+      {
+        "key": "targetInFlightTokens",
+        "label": "Target In-Flight Tokens",
+        "kind": "number",
+        "required": false,
+        "description": "Token-based autoscaling target for BIS-LLM deployments. Leave blank otherwise."
+      },
+      {
+        "key": "promotionCleanup",
+        "label": "After Promotion",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["KEEP", "SCALE_TO_ZERO", "DEACTIVATE"],
+        "description": "What happens to the previous deployment once a promotion finishes"
+      },
+      {
+        "key": "rollingDeploy",
+        "label": "Rolling Deploy",
+        "kind": "boolean",
+        "required": false,
+        "description": "Shift traffic replica by replica instead of all at once"
+      },
+      {
+        "key": "backpressurePolicy",
+        "label": "When Full",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["QUEUE_ON_FULL", "REJECT_ON_FULL"],
+        "description": "Queue requests above capacity, or reject them with 429"
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scheduleCount",
+        "label": "Autoscaling Schedules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "predictUrl",
+        "label": "Predict Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "chain",
+    "description": "A Baseten Chain: a multi-step inference pipeline of chainlets",
+    "iconKey": "pipeline",
+    "displayName": "Chain",
+    "pluralDisplayName": "Chains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "teamName",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentsCount",
+        "label": "Deployments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model-api",
+    "description": "A token-priced hosted model your workspace has added from Baseten's Model APIs catalog",
+    "iconKey": "model",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "displayName": "Model API",
+    "pluralDisplayName": "Model APIs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Slug",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "family",
+        "label": "Family",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length (tokens)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "inputPricePerMillion",
+        "label": "Input Price (USD / 1M tokens)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "outputPricePerMillion",
+        "label": "Output Price (USD / 1M tokens)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "releaseDate",
+        "label": "Released",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "addedAt",
+        "label": "Added to Workspace",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "invokeUrl",
+        "label": "Invoke URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "training-project",
+    "description": "A Baseten training project grouping training jobs and their checkpoints",
+    "iconKey": "project",
+    "displayName": "Training Project",
+    "pluralDisplayName": "Training Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "teamName",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestJobId",
+        "label": "Latest Job",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestJobStatus",
+        "label": "Latest Job Status",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "created",
+          "pending",
+          "deploying",
+          "running",
+          "completed",
+          "failed",
+          "deploy_failed",
+          "stopped",
+          "preempted"
+        ],
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "training-job",
+    "description": "A Baseten training run on dedicated or spot GPUs",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "training-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "instanceType",
+        "targetTypeId": "instance-type",
+        "targetKey": "name",
+        "label": "runs on"
+      }
+    ],
+    "parentTypeId": "training-project",
+    "showInSidebar": true,
+    "iconKey": "job",
+    "supportsMetrics": true,
+    "displayName": "Training Job",
+    "pluralDisplayName": "Training Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "created",
+          "pending",
+          "deploying",
+          "running",
+          "completed",
+          "failed",
+          "deploy_failed",
+          "stopped",
+          "preempted"
+        ],
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs per Node",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "totalGpus",
+        "label": "Total GPUs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availability",
+        "label": "Capacity",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "dedicated (on-demand, never preempted) or spot"
+      },
+      {
+        "key": "priority",
+        "label": "Queue Priority",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret",
+    "description": "A Baseten workspace secret, readable by models and training jobs at runtime",
+    "iconKey": "secret",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Leave blank to keep the current value; Baseten never returns it."
+      },
+      {
+        "key": "teamName",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "instance-type",
+    "description": "A Baseten hardware option with its published per-minute price",
+    "iconKey": "cpu",
+    "supportsDelete": false,
+    "displayName": "Instance Type",
+    "pluralDisplayName": "Instance Types",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "gpuMemoryGib",
+        "label": "GPU Memory (GiB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "memoryGib",
+        "label": "Memory (GiB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "pricePerMinute",
+        "label": "Price per Minute (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "pricePerHour",
+        "label": "Price per Hour (USD)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,1437 @@
+import { jsonValue } from "std/json"
+import { contains, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { armBase } from "./http"
+import { extractName, keyVaultApiVersion, makeResourceId, mapKeyVaultKey, nowIsoStr, propsOf } from "./listers_shared"
+
+func numOr(fields: Json, key: string, fallback: number) number {
+    raw := fields.text(key)
+    if raw == "" { return fallback }
+    n := parseNumber(raw)
+    return finite(n) ? n : fallback
+}
+
+func strOr(fields: Json, key: string, fallback: string) string {
+    v := fields.text(key)
+    return v != "" ? v : fallback
+}
+
+func createSimpleResource(
+    armPutFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    accountId: string,
+    typeId: string,
+    fields: Json,
+    provider: string,
+    apiVersion: string
+) Json {
+    name := fields.text("name")
+    rg := fields.text("resourceGroup")
+    location := fields.text("region")
+    res := armPutFn(
+        armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+        "/providers/" + provider + "/" + name + "?api-version=" + apiVersion,
+        Json { location, properties: Json {} }
+    )
+    if !res.flag("ok") { return res }
+    props := propsOf(res.get("body"))
+    nowStr := nowIsoStr()
+    return Json {
+        ok: true,
+        item: Json {
+            id: makeResourceId(accountId, typeId, rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: typeId,
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location,
+                provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+}
+
+func createFlexibleDb(
+    armPutFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    accountId: string,
+    fields: Json,
+    typeId: string,
+    provider: string,
+    apiVersion: string
+) Json {
+    name := fields.text("name")
+    rg := fields.text("resourceGroup")
+    location := fields.text("region")
+    version := fields.text("version")
+    sku := fields.text("sku")
+    storageSizeGb := numOr(fields, "storageSizeGb", 128)
+    adminUsername := strOr(fields, "adminUsername", "adminuser")
+    adminPassword := fields.text("adminPassword")
+    tier := startsWith(sku, "Standard_B") ? "Burstable" : (startsWith(sku, "Standard_E") ? "MemoryOptimized" : "GeneralPurpose")
+    res := armPutFn(
+        armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+        "/providers/" + provider + "/" + name + "?api-version=" + apiVersion,
+        Json {
+            location,
+            sku: Json { name: sku, tier },
+            properties: Json {
+                version,
+                administratorLogin: adminUsername,
+                administratorLoginPassword: adminPassword,
+                storage: Json { storageSizeGB: storageSizeGb },
+                backup: Json { backupRetentionDays: 7 }
+            }
+        }
+    )
+    if !res.flag("ok") { return res }
+    props := propsOf(res.get("body"))
+    nowStr := nowIsoStr()
+    return Json {
+        ok: true,
+        item: Json {
+            id: makeResourceId(accountId, typeId, rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: typeId,
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location,
+                state: props.text("state") != "" ? props.text("state") : "Creating",
+                version,
+                sku,
+                tier,
+                storageSizeGb,
+                haEnabled: false,
+                backupRetentionDays: 7
+            },
+            resolvedOutputs: Json {
+                fqdn: props.text("fullyQualifiedDomainName"),
+                administratorLogin: adminUsername
+            },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+}
+
+func createMessagingNamespace(
+    armPutFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    accountId: string,
+    fields: Json,
+    typeId: string,
+    provider: string,
+    apiVersion: string
+) Json {
+    name := fields.text("name")
+    rg := fields.text("resourceGroup")
+    location := fields.text("region")
+    sku := strOr(fields, "sku", "Standard")
+    res := armPutFn(
+        armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+        "/providers/" + provider + "/" + name + "?api-version=" + apiVersion,
+        Json { location, sku: Json { name: sku, tier: sku }, properties: Json {} }
+    )
+    if !res.flag("ok") { return res }
+    props := propsOf(res.get("body"))
+    nowStr := nowIsoStr()
+    return Json {
+        ok: true,
+        item: Json {
+            id: makeResourceId(accountId, typeId, rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: typeId,
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location,
+                sku,
+                provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                status: props.text("status")
+            },
+            resolvedOutputs: Json { serviceBusEndpoint: props.text("serviceBusEndpoint") },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+}
+
+func sanitizeSecretName(loginServer: string) string {
+    first := split(loginServer, ".")[0]
+    lower := toLower(first)
+    var out = ""
+    var i = 0
+    n := len(lower)
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if testPattern("[a-z0-9-]", "", ch) { out = out + ch }
+        i = i + 1
+    }
+    return "acr-" + out
+}
+
+export func createAzureResource(
+    armGetFn: (url: string) => Json,
+    armPostFn: (url: string, body: Json) => Json,
+    armPutFn: (url: string, body: Json) => Json,
+    graphPostFn: (path: string, body: Json) => Json,
+    graphDelFn: (path: string) => Json,
+    creds: Json,
+    typeId: string,
+    accountId: string,
+    fields: Json
+) Json {
+    subId := creds.text("subscriptionId")
+    tenantId := creds.text("tenantId")
+    nowStr := nowIsoStr()
+
+    if typeId == "azure-app-registration" {
+        disp := fields.text("displayName")
+        if disp == "" { return Json { ok: false, error: "displayName is required" } }
+        appRes := graphPostFn("/applications", Json { displayName: disp })
+        if !appRes.flag("ok") { return appRes }
+        app := appRes.get("body")
+        objectId := app.text("id")
+        appId := app.text("appId")
+        if objectId == "" || appId == "" { return Json { ok: false, error: "Graph returned an empty application" } }
+        spRes := graphPostFn("/servicePrincipals", Json { appId })
+        if !spRes.flag("ok") {
+            delRes := graphDelFn("/applications/" + objectId)
+            cleanupNote := delRes.flag("ok") ? "" : " (cleanup of orphaned app " + objectId + " also failed: " + delRes.text("error") + ")"
+            return Json { ok: false, error: "Service principal creation failed" + cleanupNote + ": " + spRes.text("error") }
+        }
+        spId := spRes.get("body").text("id")
+        createdAt := app.text("createdDateTime") != "" ? app.text("createdDateTime") : nowStr
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-app-registration", objectId),
+                pluginId: "azure",
+                resourceTypeId: "azure-app-registration",
+                accountId,
+                displayName: disp,
+                fields: Json {
+                    displayName: disp,
+                    appId,
+                    objectId,
+                    servicePrincipalId: spId,
+                    signInAudience: app.text("signInAudience"),
+                    createdDateTime: createdAt
+                },
+                resolvedOutputs: Json { appId, tenantId },
+                secretStates: [],
+                externalId: objectId,
+                createdAt,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-resource-group" {
+        name := fields.text("name")
+        location := fields.text("region")
+        res := armPutFn(armBase() + "/subscriptions/" + subId + "/resourcegroups/" + name + "?api-version=2022-09-01", Json { location })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        props := propsOf(body)
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-resource-group", name),
+                pluginId: "azure",
+                resourceTypeId: "azure-resource-group",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    location,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Succeeded"
+                },
+                resolvedOutputs: Json { resourceId: body.text("id") },
+                secretStates: [],
+                externalId: name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-managed-identity" {
+        return createSimpleResource(armPutFn, subId, accountId, typeId, fields, "Microsoft.ManagedIdentity/userAssignedIdentities", "2023-01-31")
+    }
+    if typeId == "azure-dns-zone" {
+        return createSimpleResource(armPutFn, subId, accountId, typeId, fields.set("region", jsonValue("global")), "Microsoft.Network/dnszones", "2023-07-01-preview")
+    }
+    if typeId == "azure-nsg" {
+        return createSimpleResource(armPutFn, subId, accountId, typeId, fields, "Microsoft.Network/networkSecurityGroups", "2023-09-01")
+    }
+    if typeId == "azure-postgres-flexible" {
+        return createFlexibleDb(armPutFn, subId, accountId, fields, typeId, "Microsoft.DBforPostgreSQL/flexibleServers", "2023-06-01-preview")
+    }
+    if typeId == "azure-mysql-flexible" {
+        return createFlexibleDb(armPutFn, subId, accountId, fields, typeId, "Microsoft.DBforMySQL/flexibleServers", "2023-06-30")
+    }
+    if typeId == "azure-service-bus" {
+        return createMessagingNamespace(armPutFn, subId, accountId, fields, typeId, "Microsoft.ServiceBus/namespaces", "2022-10-01-preview")
+    }
+    if typeId == "azure-event-hub" {
+        return createMessagingNamespace(armPutFn, subId, accountId, fields, typeId, "Microsoft.EventHub/namespaces", "2022-10-01-preview")
+    }
+
+    if typeId == "azure-vm" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        vmSize := fields.text("size")
+        adminUsername := strOr(fields, "adminUsername", "azureuser")
+        sshKey := fields.text("sshKey")
+        bootDiskSizeGb := numOr(fields, "bootDiskSizeGb", 64)
+        imgParts := split(fields.text("image"), ":")
+        pub := imgParts.length > 0 ? imgParts[0] : ""
+        offer := imgParts.length > 1 ? imgParts[1] : ""
+        sku := imgParts.length > 2 ? imgParts[2] : ""
+        ver := imgParts.length > 3 && imgParts[3] != "" ? imgParts[3] : "latest"
+        imageRef := Json { publisher: pub, offer, sku, version: ver }
+        isLinux := !contains(toLower(pub), "windows")
+
+        vnetName := name + "-vnet"
+        subnetName := "default"
+        vnetRes := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/virtualNetworks/" + vnetName + "?api-version=2023-09-01",
+            Json {
+                location,
+                properties: Json {
+                    addressSpace: Json { addressPrefixes: ["10.0.0.0/16"] },
+                    subnets: [Json { name: subnetName, properties: Json { addressPrefix: "10.0.0.0/24" } }]
+                }
+            }
+        )
+        if !vnetRes.flag("ok") { return vnetRes }
+        subnetId := armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/virtualNetworks/" + vnetName + "/subnets/" + subnetName
+
+        pipRes := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/publicIPAddresses/" + name + "-pip?api-version=2023-09-01",
+            Json { location, sku: Json { name: "Standard" }, properties: Json { publicIPAllocationMethod: "Static" } }
+        )
+        if !pipRes.flag("ok") { return pipRes }
+        pipId := pipRes.get("body").text("id")
+
+        var nsgId = trim(fields.text("securityGroup"))
+        if nsgId == "" {
+            ruleName := isLinux ? "AllowSSH" : "AllowRDP"
+            destPort := isLinux ? "22" : "3389"
+            nsgRes := armPutFn(
+                armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/networkSecurityGroups/" + name + "-nsg?api-version=2023-09-01",
+                Json {
+                    location,
+                    properties: Json {
+                        securityRules: [Json {
+                            name: ruleName,
+                            properties: Json {
+                                protocol: "Tcp",
+                                sourceAddressPrefix: "*",
+                                destinationAddressPrefix: "*",
+                                sourcePortRange: "*",
+                                destinationPortRange: destPort,
+                                access: "Allow",
+                                priority: 1000,
+                                direction: "Inbound"
+                            }
+                        }]
+                    }
+                }
+            )
+            if !nsgRes.flag("ok") { return nsgRes }
+            nsgId = nsgRes.get("body").text("id")
+        }
+
+        nicRes := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/networkInterfaces/" + name + "-nic?api-version=2023-09-01",
+            Json {
+                location,
+                properties: Json {
+                    networkSecurityGroup: Json { id: nsgId },
+                    ipConfigurations: [Json {
+                        name: "ipconfig1",
+                        properties: Json {
+                            subnet: Json { id: subnetId },
+                            publicIPAddress: Json { id: pipId },
+                            privateIPAllocationMethod: "Dynamic"
+                        }
+                    }]
+                }
+            }
+        )
+        if !nicRes.flag("ok") { return nicRes }
+        nicId := nicRes.get("body").text("id")
+
+        var storageProfile = Json {
+            imageReference: imageRef,
+            osDisk: Json {
+                createOption: "FromImage",
+                diskSizeGB: bootDiskSizeGb,
+                managedDisk: Json { storageAccountType: "Premium_LRS" }
+            }
+        }
+        if fields.text("addExtraDisk") == "true" {
+            storageProfile = storageProfile.set("dataDisks", jsonValue([Json {
+                lun: 0,
+                name: name + "-data",
+                createOption: "Empty",
+                diskSizeGB: numOr(fields, "extraDiskSizeGb", 128),
+                managedDisk: Json { storageAccountType: strOr(fields, "extraDiskSku", "Premium_LRS") }
+            }]))
+        }
+        var osProfile = Json { computerName: name, adminUsername }
+        if isLinux && sshKey != "" {
+            osProfile = osProfile.set("linuxConfiguration", Json {
+                disablePasswordAuthentication: true,
+                ssh: Json {
+                    publicKeys: [Json {
+                        path: "/home/" + adminUsername + "/.ssh/authorized_keys",
+                        keyData: sshKey
+                    }]
+                }
+            })
+        }
+        vmRes := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Compute/virtualMachines/" + name + "?api-version=2024-03-01",
+            Json {
+                location,
+                properties: Json {
+                    hardwareProfile: Json { vmSize },
+                    storageProfile,
+                    osProfile,
+                    networkProfile: Json {
+                        networkInterfaces: [Json { id: nicId, properties: Json { primary: true } }]
+                    }
+                }
+            }
+        )
+        if !vmRes.flag("ok") { return vmRes }
+        props := propsOf(vmRes.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-vm", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-vm",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    vmSize,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    powerState: "",
+                    osType: isLinux ? "Linux" : "Windows",
+                    imageReference: pub + "/" + offer + "/" + sku,
+                    osDiskSizeGb: bootDiskSizeGb,
+                    sshUsername: adminUsername
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-aks-cluster" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        k8sVer := fields.text("kubernetesVersion")
+        nodeSize := fields.text("nodeSize")
+        nodeCount := numOr(fields, "nodeCount", 2)
+        netPlugin := strOr(fields, "networkPlugin", "azure")
+        var pool = Json {
+            name: "nodepool1",
+            count: nodeCount,
+            vmSize: nodeSize,
+            osType: "Linux",
+            mode: "System"
+        }
+        if fields.text("osDiskSizeGb") != "" {
+            pool = pool.set("osDiskSizeGB", jsonValue(numOr(fields, "osDiskSizeGb", 100)))
+        }
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.ContainerService/managedClusters/" + name + "?api-version=2024-01-01",
+            Json {
+                location,
+                properties: Json {
+                    kubernetesVersion: k8sVer,
+                    dnsPrefix: name + "-dns",
+                    agentPoolProfiles: [pool],
+                    networkProfile: Json { networkPlugin: netPlugin }
+                },
+                identity: Json { "type": "SystemAssigned" }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-aks-cluster", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-aks-cluster",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    kubernetesVersion: k8sVer,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    powerState: "Running",
+                    nodeCount,
+                    nodePoolCount: 1,
+                    networkPlugin: netPlugin,
+                    tier: "Free"
+                },
+                resolvedOutputs: Json { fqdn: props.text("fqdn") },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-storage-account" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "Standard_LRS")
+        kind := strOr(fields, "kind", "StorageV2")
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Storage/storageAccounts/" + name + "?api-version=2023-01-01",
+            Json { location, kind, sku: Json { name: sku }, properties: Json { supportsHttpsTrafficOnly: true, accessTier: "Hot" } }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        blobEp := props.get("primaryEndpoints").text("blob")
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-storage-account", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-storage-account",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    kind,
+                    sku,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Succeeded",
+                    accessTier: "Hot",
+                    httpsOnly: true,
+                    primaryLocation: location,
+                    statusOfPrimary: "available"
+                },
+                resolvedOutputs: Json {
+                    primaryBlobEndpoint: blobEp != "" ? blobEp : "https://" + name + ".blob.core.windows.net/"
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-cosmos-db" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        kind := strOr(fields, "kind", "GlobalDocumentDB")
+        consLevel := strOr(fields, "consistencyLevel", "Session")
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.DocumentDB/databaseAccounts/" + name + "?api-version=2023-11-15",
+            Json {
+                location,
+                kind,
+                properties: Json {
+                    databaseAccountOfferType: "Standard",
+                    locations: [Json { locationName: location, failoverPriority: 0 }],
+                    consistencyPolicy: Json { defaultConsistencyLevel: consLevel }
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        docEp := props.text("documentEndpoint")
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-cosmos-db", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-cosmos-db",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    kind,
+                    databaseAccountOfferType: "Standard",
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    consistencyLevel: consLevel,
+                    enableAutomaticFailover: false,
+                    enableMultipleWriteLocations: false,
+                    readLocations: location,
+                    writeLocations: location
+                },
+                resolvedOutputs: Json {
+                    documentEndpoint: docEp != "" ? docEp : "https://" + name + ".documents.azure.com:443/"
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-redis-cache" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        skuName := strOr(fields, "sku", "Basic")
+        capacity := numOr(fields, "capacity", 0)
+        skuFamily := skuName == "Premium" ? "P" : "C"
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Cache/redis/" + name + "?api-version=2023-08-01",
+            Json {
+                location,
+                properties: Json {
+                    sku: Json { name: skuName, family: skuFamily, capacity },
+                    enableNonSslPort: false,
+                    redisVersion: "6"
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-redis-cache", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-redis-cache",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    sku: skuName,
+                    capacity,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    redisVersion: "6",
+                    nonSslPort: false,
+                    shardCount: 0
+                },
+                resolvedOutputs: Json {
+                    hostName: props.text("hostName") != "" ? props.text("hostName") : name + ".redis.cache.windows.net",
+                    port: "6380"
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-log-analytics" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "PerGB2018")
+        retention := numOr(fields, "retentionInDays", 30)
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.OperationalInsights/workspaces/" + name + "?api-version=2022-10-01",
+            Json { location, properties: Json { sku: Json { name: sku }, retentionInDays: retention } }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-log-analytics", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-log-analytics",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    sku,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    retentionInDays: retention,
+                    dailyQuotaGb: -1
+                },
+                resolvedOutputs: Json { customerId: props.text("customerId") },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-vnet" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        addressSpace := strOr(fields, "addressSpace", "10.0.0.0/16")
+        subnetName := strOr(fields, "subnetName", "default")
+        subnetPrefix := strOr(fields, "subnetPrefix", "10.0.0.0/24")
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/virtualNetworks/" + name + "?api-version=2023-09-01",
+            Json {
+                location,
+                properties: Json {
+                    addressSpace: Json { addressPrefixes: [addressSpace] },
+                    subnets: [Json { name: subnetName, properties: Json { addressPrefix: subnetPrefix } }]
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-vnet", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-vnet",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    addressSpace,
+                    subnetCount: 1,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-key-vault" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "standard")
+        enableSoftDelete := fields.text("enableSoftDelete") != "false"
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.KeyVault/vaults/" + name + "?api-version=2023-07-01",
+            Json {
+                location,
+                properties: Json {
+                    tenantId,
+                    sku: Json { family: "A", name: sku },
+                    enableSoftDelete,
+                    enableRbacAuthorization: true,
+                    accessPolicies: []
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        vaultUri := props.text("vaultUri") != "" ? props.text("vaultUri") : "https://" + name + ".vault.azure.net/"
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-key-vault", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-key-vault",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    sku,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    vaultUri,
+                    enableSoftDelete
+                },
+                resolvedOutputs: Json { vaultUri },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-key-vault-key" {
+        vParts := split(fields.text("vault"), "/")
+        rg := vParts.length > 0 ? vParts[0] : ""
+        vaultName := vParts.length > 1 ? vParts[1] : ""
+        name := fields.text("name")
+        if rg == "" || vaultName == "" { return Json { ok: false, error: "Choose the Key Vault to create the key in" } }
+        if !testPattern("^[0-9a-zA-Z-]{1,127}$", "", name) {
+            return Json { ok: false, error: "A key name is 1-127 letters, digits and hyphens" }
+        }
+        kindKey := strOr(fields, "keyKind", "RSA-3072")
+        var baseKty = ""
+        var keySize = 0
+        var curve = ""
+        if kindKey == "RSA-2048" { baseKty = "RSA"; keySize = 2048 }
+        else if kindKey == "RSA-3072" { baseKty = "RSA"; keySize = 3072 }
+        else if kindKey == "RSA-4096" { baseKty = "RSA"; keySize = 4096 }
+        else if kindKey == "EC-P-256" { baseKty = "EC"; curve = "P-256" }
+        else if kindKey == "EC-P-384" { baseKty = "EC"; curve = "P-384" }
+        else if kindKey == "EC-P-521" { baseKty = "EC"; curve = "P-521" }
+        else if kindKey == "EC-P-256K" { baseKty = "EC"; curve = "P-256K" }
+        if baseKty == "" { return Json { ok: false, error: "Unknown key type \"" + kindKey + "\"" } }
+        kty := fields.text("protection") == "hsm" ? baseKty + "-HSM" : baseKty
+        var reqProps = Json { kty }
+        if keySize > 0 { reqProps = reqProps.set("keySize", jsonValue(keySize)) }
+        if curve != "" { reqProps = reqProps.set("curveName", jsonValue(curve)) }
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg +
+            "/providers/Microsoft.KeyVault/vaults/" + vaultName + "/keys/" + name + "?api-version=" + keyVaultApiVersion(),
+            Json { properties: reqProps }
+        )
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        mergedProps := reqProps.merge(propsOf(body))
+        keyRow := body.set("name", jsonValue(name)).set("properties", mergedProps)
+        return Json { ok: true, item: mapKeyVaultKey(accountId, rg, vaultName, keyRow, jsonValue(null)) }
+    }
+
+    if typeId == "azure-container-registry" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "Basic")
+        adminEnabled := fields.text("adminEnabled") != "false"
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.ContainerRegistry/registries/" + name + "?api-version=2023-07-01",
+            Json { location, sku: Json { name: sku }, properties: Json { adminUserEnabled: adminEnabled } }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        loginServer := props.text("loginServer") != "" ? props.text("loginServer") : toLower(name) + ".azurecr.io"
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-container-registry", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-container-registry",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    sku,
+                    loginServer,
+                    adminEnabled,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating"
+                },
+                resolvedOutputs: Json { loginServer },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-container-instance" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        image := fields.text("image")
+        osType := strOr(fields, "osType", "Linux")
+        cpu := numOr(fields, "cpu", 1)
+        memoryGb := numOr(fields, "memoryGb", 1.5)
+        port := numOr(fields, "port", 80)
+        restartPolicy := strOr(fields, "restartPolicy", "Always")
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.ContainerInstance/containerGroups/" + name + "?api-version=2023-05-01",
+            Json {
+                location,
+                properties: Json {
+                    osType,
+                    restartPolicy,
+                    containers: [Json {
+                        name,
+                        properties: Json {
+                            image,
+                            resources: Json { requests: Json { cpu, memoryInGB: memoryGb } },
+                            ports: [Json { port, protocol: "TCP" }]
+                        }
+                    }],
+                    ipAddress: Json { "type": "Public", ports: [Json { port, protocol: "TCP" }] }
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        ipAddr := props.get("ipAddress")
+        ipStr := ipAddr.kind() == "object" ? ipAddr.text("ip") : ""
+        fqdnStr := ipAddr.kind() == "object" ? ipAddr.text("fqdn") : ""
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-container-instance", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-container-instance",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    osType,
+                    restartPolicy,
+                    containers: 1,
+                    ipAddress: ipStr,
+                    fqdn: fqdnStr
+                },
+                resolvedOutputs: Json { ipAddress: ipStr, fqdn: fqdnStr },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-public-ip" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "Standard")
+        alloc := strOr(fields, "allocationMethod", "Static")
+        ipVer := strOr(fields, "ipVersion", "IPv4")
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/publicIPAddresses/" + name + "?api-version=2023-09-01",
+            Json {
+                location,
+                sku: Json { name: sku },
+                properties: Json { publicIPAllocationMethod: alloc, publicIPAddressVersion: ipVer }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        dns := props.get("dnsSettings")
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-public-ip", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-public-ip",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    sku,
+                    allocationMethod: alloc,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    ipVersion: ipVer
+                },
+                resolvedOutputs: Json {
+                    ipAddress: props.text("ipAddress"),
+                    fqdn: dns.kind() == "object" ? dns.text("fqdn") : ""
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-disk" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "Premium_LRS")
+        diskSizeGb := numOr(fields, "diskSizeGb", 128)
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Compute/disks/" + name + "?api-version=2023-10-02",
+            Json {
+                location,
+                sku: Json { name: sku },
+                properties: Json { diskSizeGB: diskSizeGb, creationData: Json { createOption: "Empty" } }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-disk", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-disk",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    diskSizeGb,
+                    diskState: "Unattached",
+                    sku,
+                    osType: "",
+                    managedBy: "",
+                    encryption: props.text("encryption")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-app-service" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        runtime := strOr(fields, "runtime", "NODE|20-lts")
+        sku := strOr(fields, "sku", "B1")
+        planName := name + "-plan"
+        pRes := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Web/serverfarms/" + planName + "?api-version=2023-01-01",
+            Json { location, kind: "linux", properties: Json { reserved: true }, sku: Json { name: sku } }
+        )
+        if !pRes.flag("ok") { return pRes }
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Web/sites/" + name + "?api-version=2023-01-01",
+            Json {
+                location,
+                kind: "app,linux",
+                properties: Json {
+                    serverFarmId: "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Web/serverfarms/" + planName,
+                    siteConfig: Json { linuxFxVersion: runtime },
+                    httpsOnly: true
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-app-service", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-app-service",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    state: props.text("state") != "" ? props.text("state") : "Running",
+                    kind: "app,linux",
+                    appServicePlan: planName,
+                    httpsOnly: true,
+                    linuxFxVersion: runtime
+                },
+                resolvedOutputs: Json {
+                    defaultHostName: props.text("defaultHostName") != "" ? props.text("defaultHostName") : name + ".azurewebsites.net",
+                    outboundIpAddresses: props.text("outboundIpAddresses")
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-function-app" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        runtime := strOr(fields, "runtime", "node")
+        runtimeVer := strOr(fields, "runtimeVersion", "~4")
+        saParts := split(fields.text("storageAccount"), "/")
+        storageRg := saParts.length > 0 ? saParts[0] : ""
+        storageName := saParts.length > 1 ? saParts[1] : ""
+        sku := strOr(fields, "sku", "Y1")
+        planName := name + "-plan"
+        var skuObj = Json { name: sku }
+        if sku == "Y1" { skuObj = skuObj.set("tier", jsonValue("Dynamic")) }
+        pRes := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Web/serverfarms/" + planName + "?api-version=2023-01-01",
+            Json { location, kind: "functionapp", properties: Json { reserved: true }, sku: skuObj }
+        )
+        if !pRes.flag("ok") { return pRes }
+        kRes := armPostFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + storageRg + "/providers/Microsoft.Storage/storageAccounts/" + storageName + "/listKeys?api-version=2023-01-01",
+            Json {}
+        )
+        if !kRes.flag("ok") { return kRes }
+        keys := kRes.get("body").rows("keys")
+        sKey := keys.length > 0 ? keys[0].text("value") : ""
+        connStr := "DefaultEndpointsProtocol=https;AccountName=" + storageName + ";AccountKey=" + sKey + ";EndpointSuffix=core.windows.net"
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Web/sites/" + name + "?api-version=2023-01-01",
+            Json {
+                location,
+                kind: "functionapp,linux",
+                properties: Json {
+                    serverFarmId: "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Web/serverfarms/" + planName,
+                    siteConfig: Json {
+                        linuxFxVersion: "",
+                        appSettings: [
+                            Json { name: "FUNCTIONS_EXTENSION_VERSION", value: runtimeVer },
+                            Json { name: "FUNCTIONS_WORKER_RUNTIME", value: runtime },
+                            Json { name: "AzureWebJobsStorage", value: connStr }
+                        ]
+                    },
+                    httpsOnly: true
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-function-app", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-function-app",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    state: props.text("state") != "" ? props.text("state") : "Running",
+                    kind: "functionapp,linux",
+                    runtime,
+                    runtimeVersion: runtimeVer,
+                    appServicePlan: planName,
+                    httpsOnly: true
+                },
+                resolvedOutputs: Json {
+                    defaultHostName: props.text("defaultHostName") != "" ? props.text("defaultHostName") : name + ".azurewebsites.net",
+                    outboundIpAddresses: props.text("outboundIpAddresses")
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-sql-database" {
+        dbName := fields.text("databaseName")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        existingSrv := fields.text("existingServer")
+        skuName := strOr(fields, "sku", "Basic")
+        maxSizeGb := numOr(fields, "maxSizeGb", 2)
+        var serverName = ""
+        var serverRg = ""
+        if existingSrv != "" {
+            ep := split(existingSrv, "/")
+            serverRg = ep.length > 0 ? ep[0] : ""
+            serverName = ep.length > 1 ? ep[1] : ""
+        } else {
+            serverName = fields.text("serverName")
+            serverRg = rg
+            sRes := armPutFn(
+                armBase() + "/subscriptions/" + subId + "/resourceGroups/" + serverRg + "/providers/Microsoft.Sql/servers/" + serverName + "?api-version=2023-05-01-preview",
+                Json {
+                    location,
+                    properties: Json {
+                        administratorLogin: strOr(fields, "adminUsername", "sqladmin"),
+                        administratorLoginPassword: fields.text("adminPassword")
+                    }
+                }
+            )
+            if !sRes.flag("ok") { return sRes }
+        }
+        isVCore := startsWith(skuName, "GP_") || startsWith(skuName, "BC_") || startsWith(skuName, "HS_")
+        tier := skuName == "Basic" ? "Basic" : (
+            startsWith(skuName, "S") ? "Standard" : (
+                startsWith(skuName, "P") ? "Premium" : (
+                    startsWith(skuName, "BC_") ? "BusinessCritical" : "GeneralPurpose"
+                )
+            )
+        )
+        var dbProps = Json { collation: "SQL_Latin1_General_CP1_CI_AS" }
+        if !isVCore { dbProps = dbProps.set("maxSizeBytes", jsonValue(maxSizeGb * 1073741824)) }
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + serverRg +
+            "/providers/Microsoft.Sql/servers/" + serverName + "/databases/" + dbName + "?api-version=2023-05-01-preview",
+            Json { location, sku: Json { name: skuName, tier }, properties: dbProps }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-sql-database", serverRg + "/" + serverName + "/" + dbName),
+                pluginId: "azure",
+                resourceTypeId: "azure-sql-database",
+                accountId,
+                displayName: serverName + "/" + dbName,
+                fields: Json {
+                    name: dbName,
+                    serverName,
+                    resourceGroup: serverRg,
+                    location,
+                    status: props.text("status") != "" ? props.text("status") : "Creating",
+                    edition: tier,
+                    serviceLevelObjective: skuName,
+                    maxSizeBytes: maxSizeGb * 1073741824,
+                    collation: "SQL_Latin1_General_CP1_CI_AS",
+                    zoneRedundant: false
+                },
+                resolvedOutputs: Json { serverFqdn: serverName + ".database.windows.net" },
+                secretStates: [],
+                externalId: serverRg + "/" + serverName + "/" + dbName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-load-balancer" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        location := fields.text("region")
+        sku := strOr(fields, "sku", "Standard")
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/loadBalancers/" + name + "?api-version=2023-09-01",
+            Json { location, sku: Json { name: sku }, properties: Json {} }
+        )
+        if !res.flag("ok") { return res }
+        props := propsOf(res.get("body"))
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-load-balancer", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-load-balancer",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    sku,
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "Creating",
+                    frontendIpCount: 0,
+                    backendPoolCount: 0,
+                    ruleCount: 0
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "azure-container-app" {
+        name := fields.text("name")
+        rg := fields.text("resourceGroup")
+        envId := fields.text("environmentId")
+        image := fields.text("image")
+        szParts := split(strOr(fields, "size", "0.5|1Gi"), "|")
+        cpu := parseNumber(szParts.length > 0 ? szParts[0] : "0.5")
+        memory := szParts.length > 1 ? szParts[1] : "1Gi"
+        ingressMode := strOr(fields, "ingress", "external")
+        targetPort := numOr(fields, "targetPort", 80)
+        minReplicas := numOr(fields, "minReplicas", 0)
+        maxReplicas := numOr(fields, "maxReplicas", 10)
+
+        envRes := armGetFn(armBase() + envId + "?api-version=2025-07-01")
+        if !envRes.flag("ok") { return envRes }
+        location := envRes.get("body").text("location")
+
+        var cfgObj = Json { activeRevisionsMode: "Single" }
+        if ingressMode != "none" {
+            cfgObj = cfgObj.set("ingress", Json {
+                external: ingressMode == "external",
+                targetPort,
+                transport: "auto"
+            })
+        }
+        regId := fields.text("registryId")
+        if regId != "" {
+            regRes := armGetFn(armBase() + regId + "?api-version=2023-07-01")
+            if !regRes.flag("ok") { return regRes }
+            loginServer := propsOf(regRes.get("body")).text("loginServer")
+            cRes := armPostFn(armBase() + regId + "/listCredentials?api-version=2023-07-01", Json {})
+            if !cRes.flag("ok") { return cRes }
+            username := cRes.get("body").text("username")
+            pws := cRes.get("body").rows("passwords")
+            pw := pws.length > 0 ? pws[0].text("value") : ""
+            if username == "" || pw == "" {
+                return Json {
+                    ok: false,
+                    error: "The admin user is disabled on registry \"" + loginServer + "\", so the app cannot pull from it with credentials. Enable the admin user on the registry, or leave the registry empty and grant the app's managed identity AcrPull."
+                }
+            }
+            secName := sanitizeSecretName(loginServer)
+            cfgObj = cfgObj.set("registries", jsonValue([Json { server: loginServer, username, passwordSecretRef: secName }]))
+            cfgObj = cfgObj.set("secrets", jsonValue([Json { name: secName, value: pw }]))
+        }
+
+        res := armPutFn(
+            armBase() + "/subscriptions/" + subId + "/resourceGroups/" + rg + "/providers/Microsoft.App/containerApps/" + name + "?api-version=2025-07-01",
+            Json {
+                location,
+                properties: Json {
+                    environmentId: envId,
+                    configuration: cfgObj,
+                    template: Json {
+                        containers: [Json { name, image, resources: Json { cpu, memory } }],
+                        scale: Json { minReplicas, maxReplicas }
+                    }
+                }
+            }
+        )
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        props := propsOf(body)
+        ing := props.get("configuration").get("ingress")
+        fqdn := ing.kind() == "object" ? ing.text("fqdn") : ""
+        return Json {
+            ok: true,
+            item: Json {
+                id: makeResourceId(accountId, "azure-container-app", rg + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-container-app",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    resourceGroup: rg,
+                    location,
+                    environment: extractName(envId),
+                    provisioningState: props.text("provisioningState") != "" ? props.text("provisioningState") : "InProgress",
+                    runningStatus: props.text("runningStatus"),
+                    image,
+                    cpu,
+                    memory,
+                    minReplicas,
+                    maxReplicas,
+                    ingress: ingressMode == "none" ? "Disabled" : (ingressMode == "external" ? "External" : "Internal"),
+                    targetPort: ingressMode == "none" ? 0 : targetPort,
+                    activeRevisionsMode: "Single",
+                    containerCount: 1
+                },
+                resolvedOutputs: Json {
+                    fqdn,
+                    url: fqdn != "" ? "https://" + fqdn : "",
+                    resourceId: body.text("id")
+                },
+                secretStates: [],
+                externalId: rg + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Azure plugin: createResource not supported for type \"" + typeId + "\"" }
+}
+
+export func updateContainerApp(
+    armGetFn: (url: string) => Json,
+    armPatchFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    resource: Json,
+    fields: Json
+) Json {
+    parts := split(resource.text("externalId"), "/")
+    rg := parts.length > 0 ? parts[0] : ""
+    name := parts.length > 1 ? parts[1] : ""
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine resource group/name for container app" }
+    }
+    url := armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.App/containerApps/" + name + "?api-version=2025-07-01"
+    curRes := armGetFn(url)
+    if !curRes.flag("ok") { return curRes }
+    rawTpl := propsOf(curRes.get("body")).get("template")
+    var tpl = rawTpl.kind() == "object" ? rawTpl : Json {}
+    containers := tpl.rows("containers")
+    if containers.length == 0 {
+        return Json { ok: false, error: "Container app \"" + name + "\" has no containers to edit" }
+    }
+    var first = containers[0]
+    if fields.text("image") != "" { first = first.set("image", jsonValue(fields.text("image"))) }
+    if fields.text("cpu") != "" || fields.text("memory") != "" {
+        rawR := first.get("resources")
+        var resObj = rawR.kind() == "object" ? rawR : Json {}
+        if fields.text("cpu") != "" { resObj = resObj.set("cpu", jsonValue(parseNumber(fields.text("cpu")))) }
+        if fields.text("memory") != "" { resObj = resObj.set("memory", jsonValue(fields.text("memory"))) }
+        first = first.set("resources", resObj)
+    }
+    var nextContainers: Json[] = [first]
+    var ci = 1
+    for ci < containers.length {
+        nextContainers.push(containers[ci])
+        ci = ci + 1
+    }
+    tpl = tpl.set("containers", jsonValue(nextContainers))
+
+    if fields.get("minReplicas").exists() || fields.get("maxReplicas").exists() {
+        rawScale := tpl.get("scale")
+        var scale = rawScale.kind() == "object" ? rawScale : Json {}
+        if fields.get("minReplicas").exists() && fields.text("minReplicas") != "" {
+            scale = scale.set("minReplicas", jsonValue(parseNumber(fields.text("minReplicas"))))
+        }
+        if fields.get("maxReplicas").exists() && fields.text("maxReplicas") != "" {
+            scale = scale.set("maxReplicas", jsonValue(parseNumber(fields.text("maxReplicas"))))
+        }
+        minVal := scale.get("minReplicas").kind() == "number" ? scale.num("minReplicas") : 0
+        maxVal := scale.get("maxReplicas").kind() == "number" ? scale.num("maxReplicas") : 10
+        if minVal > maxVal {
+            return Json { ok: false, error: "Min replicas cannot exceed max replicas" }
+        }
+        tpl = tpl.set("scale", scale)
+    }
+    return armPatchFn(url, Json { properties: Json { template: tpl } })
+}

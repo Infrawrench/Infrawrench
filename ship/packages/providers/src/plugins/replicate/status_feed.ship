@@ -1,0 +1,43 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { readJson, jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func replicateComponentId() string { return "fvgfcmy66tdr" }
+func replicateComponentName() string { return "Replicate" }
+func statusPageUrl() string { return "https://www.replicatestatus.com" }
+
+func isReplicateComponent(comp: Json) bool {
+    return comp.text("id") == replicateComponentId() || comp.text("name") == replicateComponentName()
+}
+
+func mapComponent(name: string) Json {
+    return Json { services: [name], providerWide: true }
+}
+
+export func parseStatusFeedResult(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" || parsed.get("incidents").kind() != "array" {
+        return Json { ok: false, error: "statuspage feed: missing incidents array" }
+    }
+    var kept: Json[] = []
+    for incident in parsed.rows("incidents") {
+        var matched = false
+        for comp in incident.rows("components") {
+            if isReplicateComponent(comp) {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            kept.push(incident.set("components", jsonValue([Json { name: replicateComponentName() }])))
+        }
+    }
+    filteredBody := Json { incidents: kept }.encode()
+    incidents := parseStatuspageIncidents(filteredBody, statusPageUrl(), mapComponent)
+    return Json { ok: true, incidents }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    res := parseStatusFeedResult(body)
+    return feedRows(res)
+}

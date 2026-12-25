@@ -1,0 +1,411 @@
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { floor, max, min, finite } from "std/math"
+import { trim, substring, len, join, replace } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { dict, sorted, slice } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ddGet } from "./api"
+import { productLabel } from "./products"
+
+export func DEFAULT_METRICS_WINDOW_MS() number { return 24 * 60 * 60 * 1000 }
+export func USAGE_METRICS_WINDOW_MS() number { return 7 * 24 * 60 * 60 * 1000 }
+
+export func rangeOrDefault(rangeObj: Json, windowMs: number) Json {
+    if rangeObj.kind() == "object" &&
+        rangeObj.get("startMs").kind() == "number" &&
+        rangeObj.get("endMs").kind() == "number" {
+        return rangeObj
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func querySeries(
+    cfg: Json,
+    httpService: HttpHostServices,
+    query: string,
+    label: string,
+    rangeObj: Json,
+    unit: string
+) Json {
+    res := ddGet(cfg, httpService, "/api/v1/query", Json {
+        from: floor(rangeObj.num("startMs") / 1000),
+        to: floor(rangeObj.num("endMs") / 1000),
+        query
+    })
+    if !res.flag("ok") { return res }
+    series := res.get("body").rows("series")
+    var out: Json[] = []
+    for s in series {
+        var points: Json[] = []
+        for pair in s.rows("pointlist") {
+            pairList := pair.list()
+            if pairList.length < 2 { continue }
+            tNode := pairList[0]
+            vNode := pairList[1]
+            if tNode.kind() == "number" && vNode.kind() == "number" && finite(vNode.asNum()) {
+                points.push(Json { timestamp: tNode.asNum(), value: vNode.asNum() })
+            }
+        }
+        if points.length == 0 { continue }
+        var resolvedUnit = unit
+        if resolvedUnit == "" {
+            units := s.rows("unit")
+            if units.length > 0 {
+                u0 := units[0]
+                resolvedUnit = u0.text("short_name") != "" ? u0.text("short_name") : u0.text("name")
+            }
+        }
+        scope := s.text("scope")
+        grouped := series.length > 1 && scope != "" ? " (" + scope + ")" : ""
+        var item = Json { label: label + grouped, points }
+        if resolvedUnit != "" { item = item.set("unit", jsonValue(resolvedUnit)) }
+        out.push(item)
+    }
+    return Json { ok: true, series: out }
+}
+
+func hostScope(host: string) string {
+    var out = replace(host, " ", "_")
+    out = replace(out, "\t", "_")
+    out = replace(out, "\n", "_")
+    out = replace(out, ",", "_")
+    out = replace(out, "{", "_")
+    out = replace(out, "}", "_")
+    return "host:" + out
+}
+
+export func hostSeries(cfg: Json, httpService: HttpHostServices, host: string, rangeObj: Json) Json {
+    scope := hostScope(host)
+    charts := [
+        Json { q: "avg:system.cpu.user{" + scope + "}", label: "CPU user", unit: "%" },
+        Json { q: "avg:system.cpu.system{" + scope + "}", label: "CPU system", unit: "%" },
+        Json { q: "avg:system.cpu.iowait{" + scope + "}", label: "CPU I/O wait", unit: "%" },
+        Json { q: "avg:system.load.1{" + scope + "}", label: "Load (1m)", unit: "" },
+        Json { q: "avg:system.mem.pct_usable{" + scope + "}*100", label: "Memory usable", unit: "%" },
+        Json { q: "max:system.disk.in_use{" + scope + "}*100", label: "Disk in use (fullest)", unit: "%" },
+        Json { q: "sum:system.net.bytes_rcvd{" + scope + "}", label: "Network in", unit: "B/s" },
+        Json { q: "sum:system.net.bytes_sent{" + scope + "}", label: "Network out", unit: "B/s" }
+    ]
+    var out: Json[] = []
+    var anyOk = false
+    var firstErr = jsonValue(null)
+    for c in charts {
+        res := querySeries(cfg, httpService, c.text("q"), c.text("label"), rangeObj, c.text("unit"))
+        if res.flag("ok") {
+            anyOk = true
+            for s in res.rows("series") { out.push(s) }
+        } else if !firstErr.present() {
+            firstErr = res
+        }
+    }
+    if !anyOk && firstErr.present() {
+        return firstErr
+    }
+    return Json { ok: true, series: out }
+}
+
+export func chartableMonitorQuery(mType: string, query: string) string {
+    if mType != "metric alert" && mType != "query alert" { return "" }
+    evalMatches := findMatches("^\\s*[a-z_]+\\([^)]*\\)\\s*:", "i", query).list()
+    compMatches := findMatches("\\s*(>=|<=|>|<|==|!=)\\s*-?\\d+(?:\\.\\d+)?\\s*$", "", query).list()
+    if evalMatches.length == 0 || compMatches.length == 0 { return "" }
+    prefix := evalMatches[0].list()[0].asText()
+    suffix := compMatches[0].list()[0].asText()
+    start := len(prefix)
+    end := len(query) - len(suffix)
+    if end <= start { return "" }
+    return trim(substring(query, start, end))
+}
+
+export func monitorSeries(
+    cfg: Json,
+    httpService: HttpHostServices,
+    mType: string,
+    query: string,
+    thresholdsJson: string,
+    rangeObj: Json
+) Json {
+    chartable := chartableMonitorQuery(mType, query)
+    if chartable == "" { return Json { ok: true, series: [] } }
+    res := querySeries(cfg, httpService, chartable, "Value", rangeObj, "")
+    if !res.flag("ok") { return res }
+    series := res.rows("series")
+    if series.length == 0 { return Json { ok: true, series: [] } }
+    parsed := thresholdsJson != "" ? readJson(thresholdsJson) : Json {}
+    thresholds := parsed.kind() == "object" ? parsed : Json {}
+    firstPts := series[0].rows("points")
+    var out: Json[] = []
+    for s in series { out.push(s) }
+    if firstPts.length > 0 {
+        t0 := firstPts[0].num("timestamp")
+        t1 := firstPts[firstPts.length - 1].num("timestamp")
+        crit := thresholds.get("critical")
+        if crit.kind() == "number" {
+            out.push(Json {
+                label: "Critical threshold",
+                points: [
+                    Json { timestamp: t0, value: crit.asNum() },
+                    Json { timestamp: t1, value: crit.asNum() }
+                ]
+            })
+        }
+        warn := thresholds.get("warning")
+        if warn.kind() == "number" {
+            out.push(Json {
+                label: "Warning threshold",
+                points: [
+                    Json { timestamp: t0, value: warn.asNum() },
+                    Json { timestamp: t1, value: warn.asNum() }
+                ]
+            })
+        }
+    }
+    return Json { ok: true, series: out }
+}
+
+export func sloSeries(cfg: Json, httpService: HttpHostServices, sloId: string, rangeObj: Json) Json {
+    res := ddGet(cfg, httpService, "/api/v1/slo/" + pathEncode(sloId) + "/history", Json {
+        from_ts: floor(rangeObj.num("startMs") / 1000),
+        to_ts: floor(rangeObj.num("endMs") / 1000)
+    })
+    if !res.flag("ok") { return res }
+    data := res.get("body").get("data")
+    var out: Json[] = []
+    sObj := data.get("series")
+    times := sObj.rows("times")
+    numVals := sObj.get("numerator").rows("values")
+    denVals := sObj.get("denominator").rows("values")
+    if times.length > 0 && denVals.length > 0 {
+        var sli: Json[] = []
+        var good: Json[] = []
+        var bad: Json[] = []
+        var i = 0
+        for i < times.length {
+            t := times[i].asNum()
+            nNode := i < numVals.length ? numVals[i] : jsonValue(null)
+            dNode := i < denVals.length ? denVals[i] : jsonValue(null)
+            i = i + 1
+            if nNode.kind() != "number" || dNode.kind() != "number" { continue }
+            n := nNode.asNum()
+            d := dNode.asNum()
+            if d > 0 { sli.push(Json { timestamp: t, value: (n / d) * 100 }) }
+            good.push(Json { timestamp: t, value: n })
+            bad.push(Json { timestamp: t, value: max(0, d - n) })
+        }
+        if sli.length > 0 { out.push(Json { label: "SLI", unit: "%", points: sli }) }
+        if good.length > 0 { out.push(Json { label: "Good events", points: good }) }
+        if bad.length > 0 { out.push(Json { label: "Bad events", points: bad }) }
+    }
+    history := data.get("overall").rows("history")
+    if history.length > 0 {
+        var upPts: Json[] = []
+        for pair in history {
+            pl := pair.list()
+            if pl.length < 2 { continue }
+            tNode := pl[0]
+            vNode := pl[1]
+            if tNode.kind() == "number" && vNode.kind() == "number" {
+                v := vNode.asNum()
+                if v == 0 || v == 1 {
+                    upPts.push(Json { timestamp: tNode.asNum() * 1000, value: v == 0 ? 100 : 0 })
+                }
+            }
+        }
+        out.push(Json { label: "Up", unit: "%", points: upPts })
+    }
+    return Json { ok: true, series: out }
+}
+
+func sortPoints(pts: Json[]) Json[] {
+    return sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+}
+
+func hasNonZero(pts: Json[]) bool {
+    for p in pts {
+        if p.num("value") > 0 { return true }
+    }
+    return false
+}
+
+func apiTestSeries(results: Json[]) Json[] {
+    runs := dict<Json>()
+    var locOrder: string[] = []
+    var failures: Json[] = []
+    for item in results {
+        tNode := item.get("check_time")
+        if tNode.kind() != "number" { continue }
+        timestamp := tNode.asNum()
+        res := item.get("result")
+        totalNode := res.get("timings").get("total")
+        if totalNode.kind() == "number" {
+            loc := item.text("probe_dc") != "" ? item.text("probe_dc") : "all"
+            if !runs.has(loc) {
+                runs.put(loc, jsonValue([]))
+                locOrder.push(loc)
+            }
+            var arr: Json[] = []
+            for p in runs.getOr(loc, jsonValue([])).list() { arr.push(p) }
+            arr.push(Json { timestamp, value: totalNode.asNum() })
+            runs.put(loc, jsonValue(arr))
+        }
+        failed := res.get("passed").kind() == "boolean" && !res.flag("passed")
+        failures.push(Json { timestamp, value: failed ? 1 : 0 })
+    }
+    var out: Json[] = []
+    for loc in locOrder {
+        pts := sortPoints(runs.getOr(loc, jsonValue([])).list())
+        out.push(Json { label: "Response time (" + loc + ")", unit: "ms", points: pts })
+    }
+    if hasNonZero(failures) {
+        out.push(Json { label: "Failed runs", points: sortPoints(failures) })
+    }
+    return out
+}
+
+func browserTestSeries(results: Json[]) Json[] {
+    durations := dict<Json>()
+    var locOrder: string[] = []
+    var errs: Json[] = []
+    var failures: Json[] = []
+    for item in results {
+        tNode := item.get("check_time")
+        if tNode.kind() != "number" { continue }
+        timestamp := tNode.asNum()
+        res := item.get("result")
+        durNode := res.get("duration")
+        if durNode.kind() == "number" {
+            loc := item.text("probe_dc") != "" ? item.text("probe_dc") : "all"
+            if !durations.has(loc) {
+                durations.put(loc, jsonValue([]))
+                locOrder.push(loc)
+            }
+            var arr: Json[] = []
+            for p in durations.getOr(loc, jsonValue([])).list() { arr.push(p) }
+            arr.push(Json { timestamp, value: durNode.asNum() })
+            durations.put(loc, jsonValue(arr))
+        }
+        errNode := res.get("errorCount")
+        if errNode.kind() == "number" {
+            errs.push(Json { timestamp, value: errNode.asNum() })
+        }
+        comp := res.get("stepCountCompleted")
+        tot := res.get("stepCountTotal")
+        failed := comp.kind() == "number" && tot.kind() == "number" && comp.asNum() < tot.asNum()
+        failures.push(Json { timestamp, value: failed ? 1 : 0 })
+    }
+    var out: Json[] = []
+    for loc in locOrder {
+        pts := sortPoints(durations.getOr(loc, jsonValue([])).list())
+        out.push(Json { label: "Duration (" + loc + ")", unit: "ms", points: pts })
+    }
+    if hasNonZero(errs) {
+        out.push(Json { label: "Errors", points: sortPoints(errs) })
+    }
+    if hasNonZero(failures) {
+        out.push(Json { label: "Failed runs", points: sortPoints(failures) })
+    }
+    return out
+}
+
+export func syntheticsSeries(
+    cfg: Json,
+    httpService: HttpHostServices,
+    publicId: string,
+    testType: string,
+    rangeObj: Json
+) Json {
+    query := Json { from_ts: rangeObj.num("startMs"), to_ts: rangeObj.num("endMs") }
+    id := pathEncode(publicId)
+    if testType == "browser" {
+        res := ddGet(cfg, httpService, "/api/v1/synthetics/tests/browser/" + id + "/results", query)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, series: browserTestSeries(res.get("body").rows("results")) }
+    }
+    res := ddGet(cfg, httpService, "/api/v1/synthetics/tests/" + id + "/results", query)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, series: apiTestSeries(res.get("body").rows("results")) }
+}
+
+export func usageSeries(cfg: Json, httpService: HttpHostServices, publicId: string, rangeObj: Json) Json {
+    families := join([
+        "infra_hosts", "indexed_logs", "logs", "indexed_spans", "ingested_spans",
+        "timeseries", "synthetics_api", "synthetics_browser", "rum", "serverless"
+    ], ",")
+    startHour := substring(isoFromMillis(rangeObj.num("startMs")), 0, 13)
+    endHour := substring(isoFromMillis(rangeObj.num("endMs")), 0, 13)
+
+    byType := dict<Json>()
+    var typeOrder: string[] = []
+    var cursor = ""
+    var page = 0
+    for page < 10 {
+        var query = Json {
+            "filter[timestamp][start]": startHour,
+            "filter[timestamp][end]": endHour,
+            "filter[product_families]": families,
+            "filter[include_descendants]": true,
+            "page[limit]": 500
+        }
+        if cursor != "" { query = query.set("page[next_record_id]", jsonValue(cursor)) }
+        res := ddGet(cfg, httpService, "/api/v2/usage/hourly_usage", query)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        for row in body.rows("data") {
+            a := row.get("attributes")
+            rowPid := a.text("public_id")
+            if publicId != "" && rowPid != "" && rowPid != publicId { continue }
+            timestamp := isoMillis(a.text("timestamp"))
+            if !finite(timestamp) { continue }
+            tsKey := "" + timestamp
+            for m in a.rows("measurements") {
+                uType := m.text("usage_type")
+                vNode := m.get("value")
+                if uType == "" || vNode.kind() != "number" { continue }
+                if !byType.has(uType) {
+                    byType.put(uType, Json {})
+                    typeOrder.push(uType)
+                }
+                ptsObj := byType.getOr(uType, Json {})
+                prev := ptsObj.get(tsKey).kind() == "number" ? ptsObj.num(tsKey) : 0
+                byType.put(uType, ptsObj.set(tsKey, jsonValue(prev + vNode.asNum())))
+            }
+        }
+        cursor = body.get("meta").get("pagination").text("next_record_id")
+        if cursor == "" { break }
+        page = page + 1
+    }
+
+    var built: Json[] = []
+    for uType in typeOrder {
+        ptsObj := byType.getOr(uType, Json {})
+        var pts: Json[] = []
+        var peak = 0
+        for tsKey in ptsObj.keys() {
+            t := readJson(tsKey).asNum()
+            v := ptsObj.num(tsKey)
+            if v > peak { peak = v }
+            pts.push(Json { timestamp: t, value: v })
+        }
+        if peak <= 0 { continue }
+        sortedPts := sortPoints(pts)
+        built.push(Json { usageType: uType, peak, points: sortedPts })
+    }
+    ordered := sorted(built, (a: Json, b: Json) => b.num("peak") - a.num("peak"))
+    capped := slice(ordered, 0, min(16, ordered.length))
+    var out: Json[] = []
+    for s in capped {
+        uType := s.text("usageType")
+        var item = Json {
+            label: productLabel(uType),
+            points: s.get("points")
+        }
+        if testPattern("bytes", "", uType) {
+            item = item.set("unit", jsonValue("bytes"))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, series: out }
+}

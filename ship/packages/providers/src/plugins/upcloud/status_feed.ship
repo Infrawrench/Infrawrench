@@ -1,0 +1,71 @@
+import { jsonValue } from "std/json"
+import { trim, replace, toLower, lastIndexOf, substring, len, contains } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.upcloud.com"
+}
+
+export func zoneOf(name: string) string {
+    matches := findMatches("^([A-Z]{2})[-:_]([A-Z]{3}\\d)\\b", "i", trim(name)).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 3 { return "" }
+    return toLower(parts[1].asText() + "-" + parts[2].asText())
+}
+
+func productTypes(text: string) string[] {
+    if testPattern("cloud servers", "i", text) { return ["server"] }
+    if testPattern("storage backends", "i", text) { return ["storage", "backup", "template"] }
+    if testPattern("network connections|nat gateways|vpn gateways", "i", text) {
+        return ["network", "router", "floating-ip"]
+    }
+    if testPattern("managed databases", "i", text) { return ["database", "database-user", "database-db"] }
+    if testPattern("managed load balancer", "i", text) { return ["load-balancer"] }
+    if testPattern("managed kubernetes", "i", text) { return ["kubernetes-cluster", "node-group"] }
+    if testPattern("managed object storage", "i", text) {
+        return ["object-storage", "bucket", "object-storage-user"]
+    }
+    return []
+}
+
+export func mapComponent(name: string) Json {
+    clean := trim(replace(name, "\u00a0", " "))
+    product := contains(clean, ":") ? trim(substring(clean, lastIndexOf(clean, ":") + 1, len(clean))) : ""
+    label := product != "" ? product : clean
+    zone := zoneOf(clean)
+
+    var osRegion = ""
+    regMatches := findMatches("\\b(EUROPE|US|APAC)-(\\d)\\b", "i", clean).list()
+    if regMatches.length > 0 && regMatches[0].list().length >= 3 {
+        osRegion = toLower(regMatches[0].list()[1].asText() + "-" + regMatches[0].list()[2].asText())
+    }
+
+    types := productTypes(label)
+    if types.length > 0 {
+        region := testPattern("object storage", "i", clean) && osRegion != "" ? osRegion : zone
+        var out = Json {
+            services: [label],
+            resourceTypes: types
+        }
+        if region != "" {
+            out = out.set("regions", jsonValue([region]))
+        }
+        return out
+    }
+    if zone != "" {
+        return Json { regions: [zone], services: [label] }
+    }
+    if testPattern("^api$", "i", clean) || testPattern("control panel", "i", clean) {
+        return Json { services: [clean], providerWide: true }
+    }
+    if testPattern("website", "i", clean) {
+        return jsonValue(null)
+    }
+    return Json { services: [clean] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), (name: string) => mapComponent(name))
+}

@@ -1,0 +1,116 @@
+import { includes, concat, filter } from "std/collections"
+import { jsonValue } from "std/json"
+import { statusKeys, priorityKeys, statusName, priorityLabel, sourceName } from "./labels"
+import { ReadinessHost, sources, loadAssets, getInventory, repositoryPath, changeDismissal, accountOptions } from "./model"
+import { localAssets } from "./local"
+import { AssetRows } from "./AssetRows"
+
+func emptyText(held: bool, dismissed: bool, filtered: bool) string {
+    if dismissed { return "Nothing is dismissed." }
+    if filtered { return "Nothing matches these filters." }
+    return held ? "No held keys." : "No public-key cryptography was found on synced resources."
+}
+
+export func Assets(host: ReadinessHost, revision: number, held: bool, repository: string, local: Json, open: (location: string) => void, changed: () => void) {
+    var owner = ""
+    var requested = ""
+    var generation = 0
+    var status = ""
+    var priority = ""
+    var source = ""
+    var account = ""
+    var dismissed = false
+    var accounts: Json[] = []
+    var data = jsonValue(null)
+    var issue = ""
+    var actionIssue = ""
+    var editing = ""
+    var pending: string[] = []
+    cloud := host.org != ""
+    code := repository != ""
+    scope := host.scope + (code ? "/code/" + repository : held ? "/keys" : "/resources")
+    if owner != scope {
+        owner = scope
+        requested = ""
+        data = jsonValue(null)
+        status = ""; priority = ""; source = ""; account = ""; dismissed = false
+        accounts = []; editing = ""; pending = []; issue = ""; actionIssue = ""
+    }
+    id := code ? "readiness-files-" : held ? "readiness-held-" : "readiness-resources-"
+    filters := Json { status, priority, source, accountId: account, dismissed }
+    version := cloud ? "" + revision : local.text("generatedAt")
+    key := scope + "/" + version + "/" + filters.encode()
+    if requested != key && (cloud || local.present()) {
+        requested = key
+        generation = generation + 1
+        before := generation
+        issue = ""
+        spawn (() => {
+            answer := code ? getInventory(host,repositoryPath(repository,filters)) : cloud ? loadAssets(host,held,filters) : localAssets(local,held,filters)
+            if requested != key || generation != before { return }
+            if answer.text("error") != "" { issue = answer.text("error"); return }
+            accounts = accountOptions(accounts,answer.rows("assets"))
+            data = answer
+        })()
+    }
+    edit := (next: string) => { actionIssue = ""; editing = next }
+    submit := (asset: string, reason: string, restore: bool) => {
+        if owner != scope || !host.write || asset == "" || includes(pending,asset) { return }
+        actionIssue = ""
+        pending = concat(pending,[asset])
+        spawn (() => {
+            failure := changeDismissal(host,repository,asset,reason,restore)
+            if owner != scope { return }
+            pending = filter(pending,(entry: string) => entry != asset)
+            if failure != "" { actionIssue = failure; return }
+            if editing == asset { editing = "" }
+            changed()
+        })()
+    }
+    rows := data.rows("assets")
+    choices := sources(held,cloud,"")
+    filtered := status != "" || priority != "" || source != "" || account != ""
+    pick := "h-[26px] rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface-secondary"
+    return (
+        <div class={code ? "flex flex-col border-t border-border bg-surface-raised/40 px-3 py-3" : "flex flex-col mb-8 shrink-0"}>
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-3">
+                {code ? <div /> : (<div class="flex items-center gap-2">
+                    <h2 class="text-sm font-medium text-on-surface">{held ? "Held keys" : "Infrastructure assets"}</h2>
+                    {data.present() ? (<span class="text-sm text-on-surface-faint">{"" + data.num("totalCount")}</span>) : null}
+                </div>)}
+                <div class="flex flex-wrap items-center gap-2">
+                    <select id={id + "status"} ariaLabel="Filter by status" class={pick + " w-[118px]"} value={status} onChange={(v: string) => { status = v }}>
+                        <option value="">Any status</option>
+                        {statusKeys().map((key) => (<option value={key}>{statusName(key)}</option>))}
+                    </select>
+                    {!code ? (<select id={id + "priority"} ariaLabel="Filter by priority" class={pick + " w-[299px]"} value={priority} onChange={(v: string) => { priority = v }}>
+                        <option value="">Any priority</option>
+                        {priorityKeys().map((key) => (<option value={key}>{priorityLabel(key)}</option>))}
+                    </select>) : null}
+                    {!code && choices.length > 1 ? (
+                        <select id={id + "source"} ariaLabel="Filter by source" class={pick + " w-[134px]"} value={source} onChange={(v: string) => { source = v }}>
+                            <option value="">Any source</option>
+                            {choices.map((key) => (<option value={key}>{sourceName(key)}</option>))}
+                        </select>
+                    ) : null}
+                    {!held && accounts.length > 0 ? (
+                        <select id={id + "account"} ariaLabel="Filter by account" class={pick + " w-36"} value={account} onChange={(v: string) => { account = v }}>
+                            <option value="">Any account</option>
+                            {accounts.map((item) => (<option value={item.text("id")}>{item.text("label")}</option>))}
+                        </select>
+                    ) : null}
+                    <label class="flex items-center gap-1.5 text-xs text-on-surface-secondary">
+                        <input class="size-[13px]" id={id + "dismissed"} ariaLabel="Show dismissed" type="checkbox" checked={dismissed} onChange={(v: bool) => { dismissed = v }} />
+                        <span>Show dismissed</span>
+                    </label>
+                </div>
+            </div>
+            {issue != "" ? (<p class="mb-2 text-xs text-danger whitespace-normal" role="alert">{(data.present() ? "Couldn't refresh; showing the last loaded assets. " : "Couldn't load the assets: ") + issue}</p>) : null}
+            {actionIssue != "" ? (<p class="mb-2 text-xs text-danger whitespace-normal" role="alert">{actionIssue}</p>) : null}
+            {!data.present() && issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading…</p>) : null}
+            {data.present() && rows.length == 0 ? (<p class="text-sm text-on-surface-faint">{code && !dismissed && !filtered ? "No public-key cryptography was found in this repository." : emptyText(held,dismissed,filtered)}</p>) : null}
+            {rows.length > 0 ? (<AssetRows rows={rows} file={code} write={host.write} editing={editing} pending={pending} open={open} edit={edit} submit={submit} />) : null}
+            {data.num("totalCount") > rows.length ? (<p class="mt-2 text-xs text-on-surface-tertiary">{"Showing the " + rows.length + " most urgent of " + data.num("totalCount") + "."}</p>) : null}
+        </div>
+    )
+}

@@ -1,0 +1,409 @@
+import { split, join, len, substring, indexOf, trim, stripPrefix } from "std/str"
+import { isoFromMillis, nowIso } from "std/time"
+import { jsonValue } from "std/json"
+
+export func pluginId() string {
+    return "spacelift"
+}
+
+export func stackFieldsGql() string {
+    return "id name description space spaceDetails { id name } repository branch projectRoot provider namespace administrative autodeploy autoretry labels state stateSetAt isDisabled deleting lockedBy lockNote lockedAt managesStateFile protectFromDeletion runnerImage terraformVersion createdAt workerPool { id name } vendorConfig { __typename } trackedCommit { hash message authorName url timestamp } blocker { id }"
+}
+
+export func runFieldsGql() string {
+    return "id type state title createdAt triggeredBy branch canConfirm canRetry needsApproval driftDetection expired isMostRecent commit { hash authorName message } delta { addCount changeCount deleteCount resources }"
+}
+
+export func cleanFields(input: Json) Json {
+    var out = Json {}
+    if input.kind() != "object" { return out }
+    for k in input.keys() {
+        v := input.get(k)
+        if !v.present() { continue }
+        vk := v.kind()
+        if vk == "string" || vk == "number" || vk == "boolean" {
+            out = out.set(k, v)
+        } else {
+            out = out.set(k, jsonValue(v.encode()))
+        }
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string,
+    createdAt: string
+) Json {
+    nowStr := nowIso()
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                resolved = resolved.set(k, v)
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func unixIso(val: Json) string {
+    if val.kind() != "number" { return "" }
+    v := val.asNum()
+    if v == 0 { return "" }
+    ms := v < 1000000000000 ? v * 1000 : v
+    return isoFromMillis(ms)
+}
+
+export func splitFirst(id: string) string[] {
+    idx := indexOf(id, "/")
+    if idx < 0 { return [id, ""] }
+    return [substring(id, 0, idx), substring(id, idx + 1, len(id))]
+}
+
+export func vendorName(typename: string) string {
+    t := stripPrefix(typename, "StackConfigVendor")
+    return t == "OpenTofu" ? "OpenTofu" : t
+}
+
+func joinLabels(arr: Json[]) string {
+    var parts: string[] = []
+    for item in arr {
+        parts.push(item.asText())
+    }
+    return join(parts, ", ")
+}
+
+func firstLine(s: string) string {
+    if s == "" { return "" }
+    parts := split(s, "\n")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+export func labelList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func mapStack(accountId: string, s: Json, url: string) Json {
+    sid := s.text("id")
+    sName := s.text("name")
+    spaceId := s.text("space")
+    spaceDetails := s.get("spaceDetails")
+    workerPool := s.get("workerPool")
+    vendorCfg := s.get("vendorConfig")
+    commit := s.get("trackedCommit")
+    blocker := s.get("blocker")
+
+    rawHash := commit.kind() == "object" ? commit.text("hash") : ""
+    shortHash := len(rawHash) > 12 ? substring(rawHash, 0, 12) : rawHash
+    commitMsg := commit.kind() == "object" && commit.get("message").kind() == "string" ? jsonValue(firstLine(commit.text("message"))) : jsonValue(null)
+    lockedBy := s.get("lockedBy")
+    isLocked := lockedBy.present() && lockedBy.asText() != ""
+    isBlocked := blocker.kind() == "object" && blocker.text("id") != ""
+    createdIso := unixIso(s.get("createdAt"))
+
+    var fields = Json {
+        name: sName,
+        description: s.get("description").present() ? s.text("description") : "",
+        space: spaceId,
+        spaceName: spaceDetails.kind() == "object" ? spaceDetails.get("name") : jsonValue(null),
+        repository: s.get("repository"),
+        branch: s.get("branch"),
+        projectRoot: s.get("projectRoot").present() ? s.text("projectRoot") : "",
+        provider: s.get("provider"),
+        namespace: s.get("namespace"),
+        vendor: vendorName(vendorCfg.kind() == "object" ? vendorCfg.text("__typename") : ""),
+        state: s.get("state"),
+        stateSetAt: unixIso(s.get("stateSetAt")),
+        administrative: s.get("administrative"),
+        autodeploy: s.get("autodeploy"),
+        autoretry: s.get("autoretry"),
+        protectFromDeletion: s.get("protectFromDeletion"),
+        disabled: s.get("isDisabled"),
+        locked: isLocked,
+        lockedBy: lockedBy.present() ? lockedBy : jsonValue(null),
+        lockNote: s.get("lockNote").present() ? s.get("lockNote") : jsonValue(null),
+        managesState: s.get("managesStateFile"),
+        runnerImage: s.get("runnerImage").present() ? s.text("runnerImage") : "",
+        toolVersion: s.get("terraformVersion").present() ? s.get("terraformVersion") : jsonValue(null),
+        labels: joinLabels(s.rows("labels")),
+        workerPoolId: workerPool.kind() == "object" ? workerPool.get("id") : jsonValue(null),
+        workerPool: workerPool.kind() == "object" ? workerPool.get("name") : jsonValue(null),
+        commit: shortHash != "" ? jsonValue(shortHash) : jsonValue(null),
+        commitMessage: commitMsg,
+        commitAuthor: commit.kind() == "object" ? commit.get("authorName") : jsonValue(null),
+        blocked: isBlocked,
+        createdAt: createdIso,
+        stackId: sid
+    }
+
+    return makeInstance(
+        accountId,
+        "stack",
+        sid,
+        sName,
+        fields,
+        Json { stackId: sid, url },
+        "space",
+        spaceId,
+        createdIso
+    )
+}
+
+export func mapRun(
+    accountId: string,
+    stackId: string,
+    stackName: string,
+    r: Json,
+    url: string
+) Json {
+    rid := r.text("id")
+    commit := r.get("commit")
+    delta := r.get("delta")
+    rawTitle := r.text("title") != "" ? r.text("title") : (commit.kind() == "object" ? commit.text("message") : "")
+    title := firstLine(rawTitle)
+    shortTitle := len(title) > 60 ? substring(title, 0, 57) + "..." : (title != "" ? title : rid)
+    rawHash := commit.kind() == "object" ? commit.text("hash") : ""
+    shortHash := len(rawHash) > 12 ? substring(rawHash, 0, 12) : rawHash
+    createdIso := unixIso(r.get("createdAt"))
+
+    fields := Json {
+        state: r.get("state"),
+        "type": r.get("type"),
+        title,
+        stackName,
+        stackId,
+        branch: r.get("branch"),
+        commit: shortHash != "" ? jsonValue(shortHash) : jsonValue(null),
+        author: commit.kind() == "object" ? commit.get("authorName") : jsonValue(null),
+        triggeredBy: r.get("triggeredBy").present() ? r.get("triggeredBy") : jsonValue(null),
+        drift: r.get("driftDetection"),
+        needsApproval: r.get("needsApproval"),
+        canConfirm: r.get("canConfirm"),
+        canRetry: r.get("canRetry"),
+        expired: r.get("expired"),
+        toAdd: delta.kind() == "object" ? delta.get("addCount") : jsonValue(null),
+        toChange: delta.kind() == "object" ? delta.get("changeCount") : jsonValue(null),
+        toDelete: delta.kind() == "object" ? delta.get("deleteCount") : jsonValue(null),
+        resources: delta.kind() == "object" ? delta.get("resources") : jsonValue(null),
+        createdAt: createdIso,
+        runId: rid
+    }
+
+    return makeInstance(
+        accountId,
+        "run",
+        stackId + "/" + rid,
+        stackName + ": " + shortTitle,
+        fields,
+        Json { runId: rid, url },
+        "stack",
+        stackId,
+        createdIso
+    )
+}
+
+export func mapSpace(accountId: string, s: Json) Json {
+    sid := s.text("id")
+    sName := s.text("name")
+    return makeInstance(
+        accountId,
+        "space",
+        sid,
+        sName,
+        Json {
+            name: sName,
+            description: s.get("description").present() ? s.text("description") : "",
+            parentSpace: s.get("parentSpace").present() ? s.text("parentSpace") : "",
+            inheritEntities: s.get("inheritEntities"),
+            labels: joinLabels(s.rows("labels")),
+            spaceId: sid
+        },
+        Json { spaceId: sid },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapContext(accountId: string, c: Json, extra: Json) Json {
+    cid := c.text("id")
+    cName := c.text("name")
+    createdIso := unixIso(c.get("createdAt"))
+    var fields = Json {
+        name: cName,
+        description: c.get("description").present() ? c.text("description") : "",
+        labels: joinLabels(c.rows("labels")),
+        space: c.get("space"),
+        updatedAt: unixIso(c.get("updatedAt")),
+        contextId: cid
+    }
+    if extra.kind() == "object" {
+        if extra.get("variableCount").present() {
+            fields = fields.set("variableCount", extra.get("variableCount"))
+        }
+        if extra.get("attachedStacks").present() {
+            fields = fields.set("attachedStacks", extra.get("attachedStacks"))
+        }
+    }
+    return makeInstance(
+        accountId,
+        "context",
+        cid,
+        cName,
+        fields,
+        Json { contextId: cid },
+        "",
+        "",
+        createdIso
+    )
+}
+
+export func mapConfig(
+    accountId: string,
+    contextId: string,
+    contextName: string,
+    e: Json
+) Json {
+    eid := e.text("id")
+    secret := e.flag("writeOnly")
+    valText := e.get("value").present() ? e.text("value") : ""
+    var outputs = Json { name: eid }
+    if !secret {
+        outputs = outputs.set("value", jsonValue(valText))
+    }
+    return makeInstance(
+        accountId,
+        "context-variable",
+        contextId + "/" + eid,
+        eid,
+        Json {
+            name: eid,
+            "type": e.text("type") == "FILE_MOUNT" ? "file" : "env",
+            value: secret ? jsonValue(null) : jsonValue(valText),
+            writeOnly: secret,
+            description: e.get("description").present() ? e.text("description") : "",
+            checksum: e.get("checksum"),
+            contextName,
+            contextId
+        },
+        outputs,
+        "context",
+        contextId,
+        ""
+    )
+}
+
+export func mapPolicy(accountId: string, p: Json) Json {
+    pid := p.text("id")
+    pName := p.text("name")
+    bodyStr := p.text("body")
+    linesCount := bodyStr != "" ? jsonValue(split(bodyStr, "\n").length) : jsonValue(null)
+    createdIso := unixIso(p.get("createdAt"))
+    return makeInstance(
+        accountId,
+        "policy",
+        pid,
+        pName,
+        Json {
+            name: pName,
+            "type": p.get("type"),
+            description: p.get("description").present() ? p.text("description") : "",
+            labels: joinLabels(p.rows("labels")),
+            space: p.get("space"),
+            lines: linesCount,
+            body: p.get("body"),
+            updatedAt: unixIso(p.get("updatedAt")),
+            policyId: pid
+        },
+        Json { policyId: pid },
+        "",
+        "",
+        createdIso
+    )
+}
+
+export func mapModule(accountId: string, m: Json) Json {
+    mid := m.text("id")
+    mName := m.text("name")
+    createdIso := unixIso(m.get("createdAt"))
+    return makeInstance(
+        accountId,
+        "module",
+        mid,
+        mName,
+        Json {
+            name: mName,
+            description: m.get("description").present() ? m.text("description") : "",
+            terraformProvider: m.get("terraformProvider"),
+            namespace: m.get("namespace"),
+            repository: m.get("repository"),
+            provider: m.get("provider"),
+            branch: m.get("branch"),
+            administrative: m.get("administrative"),
+            labels: joinLabels(m.rows("labels")),
+            space: m.get("space"),
+            moduleId: mid
+        },
+        Json { moduleId: mid },
+        "",
+        "",
+        createdIso
+    )
+}
+
+export func mapWorkerPool(accountId: string, w: Json, extra: Json) Json {
+    wid := w.text("id")
+    wName := w.text("name")
+    createdIso := unixIso(w.get("createdAt"))
+    var fields = Json {
+        name: wName,
+        description: w.get("description").present() ? w.text("description") : "",
+        labels: joinLabels(w.rows("labels")),
+        space: w.get("space"),
+        workerPoolId: wid
+    }
+    if extra.kind() == "object" {
+        if extra.get("workers").present() { fields = fields.set("workers", extra.get("workers")) }
+        if extra.get("busy").present() { fields = fields.set("busyWorkers", extra.get("busy")) }
+    }
+    return makeInstance(
+        accountId,
+        "worker-pool",
+        wid,
+        wName,
+        fields,
+        Json { workerPoolId: wid },
+        "",
+        "",
+        createdIso
+    )
+}

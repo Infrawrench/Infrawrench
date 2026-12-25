@@ -1,0 +1,82 @@
+import { jsonValue } from "std/json"
+import { substring, len, toUpper, split } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { finite, round, parseNumber } from "std/math"
+import { dict } from "std/collections"
+
+export func coveredMonthStart(invoiceDate: string) string {
+    ms := isoMillis(invoiceDate)
+    if !finite(ms) { return "" }
+    prevIso := isoFromMillis(ms - 86400000)
+    if len(prevIso) < 7 { return "" }
+    return substring(prevIso, 0, 7) + "-01"
+}
+
+func jsonAmount(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" { return parseNumber(val.asText()) }
+    return 0
+}
+
+export func fetchXataCostData(org: Json, invoices: Json[], upcoming: Json, range: Json) Json[] {
+    fromDate := range.text("fromDate")
+    fromMonth := (len(fromDate) >= 7 ? substring(fromDate, 0, 7) : fromDate) + "-01"
+    toDate := range.text("toDate")
+
+    totals := dict<Json>()
+    var order: string[] = []
+
+    for inv in invoices {
+        status := inv.text("status")
+        if status == "void" || status == "draft" { continue }
+        date := coveredMonthStart(inv.text("invoice_date"))
+        currency := toUpper(inv.text("currency") != "" ? inv.text("currency") : "USD")
+        amount := jsonAmount(inv.get("amount_due"))
+        if date == "" || date < fromMonth || date > toDate { continue }
+        if !finite(amount) || amount == 0 { continue }
+        key := date + "|" + currency
+        if totals.has(key) {
+            cur := totals.getOr(key, Json {})
+            totals.put(key, cur.set("amount", jsonValue(cur.num("amount") + amount)))
+        } else {
+            order.push(key)
+            totals.put(key, Json { currency, amount, status })
+        }
+    }
+
+    if upcoming.kind() == "object" && upcoming.text("target_date") != "" {
+        date := coveredMonthStart(upcoming.text("target_date"))
+        currency := toUpper(upcoming.text("currency") != "" ? upcoming.text("currency") : "USD")
+        rawAmt := upcoming.get("total").present() ? upcoming.get("total") : upcoming.get("amount_due")
+        amount := jsonAmount(rawAmt)
+        if date != "" && date >= fromMonth && date <= toDate && finite(amount) && amount != 0 {
+            key := date + "|" + currency
+            if totals.has(key) {
+                cur := totals.getOr(key, Json {})
+                totals.put(key, cur.set("amount", jsonValue(cur.num("amount") + amount)))
+            } else {
+                order.push(key)
+                totals.put(key, Json { currency, amount, status: "upcoming" })
+            }
+        }
+    }
+
+    var out: Json[] = []
+    orgName := org.text("name")
+    for key in order {
+        v := totals.getOr(key, Json {})
+        keyParts := split(key, "|")
+        date := keyParts.length > 0 ? keyParts[0] : ""
+        out.push(Json {
+            date,
+            service: "Xata",
+            currency: v.text("currency"),
+            amount: round(v.num("amount") * 100) / 100,
+            tags: Json {
+                organization: orgName,
+                invoiceStatus: v.text("status")
+            }
+        })
+    }
+    return out
+}

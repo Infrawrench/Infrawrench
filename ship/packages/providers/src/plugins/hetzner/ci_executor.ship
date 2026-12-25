@@ -1,0 +1,439 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, indexOf, startsWith, toLower
+} from "std/str"
+import { max, ceil, floor } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { Bytes, utf8, fromBase64, concatBytes, noBytes } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import {
+    ciComputeKey,
+    ciJobTag,
+    ciThrowawaySshKey,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { hetznerGet, hetznerGetAll, hetznerPost, hetznerDelete, parseIntOr } from "./api"
+
+export func ciDefaultMachine() string { return "cpx22" }
+export func ciDefaultImage() string { return "ubuntu-24.04" }
+export func ciDefaultRegion() string { return "fsn1" }
+
+func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+func hexToBytes(hex: string) Bytes {
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    n := len(hex)
+    if n == 0 || n % 2 != 0 { return noBytes() }
+    var byteVals: number[] = []
+    var i = 0
+    for i + 1 < n {
+        hi := hexNibble(substring(hex, i, i + 1))
+        lo := hexNibble(substring(hex, i + 1, i + 2))
+        if hi < 0 || lo < 0 { return noBytes() }
+        byteVals.push(hi * 16 + lo)
+        i = i + 2
+    }
+    var b64 = ""
+    var j = 0
+    total := byteVals.length
+    for j < total {
+        b0 := byteVals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := byteVals[j + 1]
+            b2 := byteVals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := byteVals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return fromBase64(b64)
+}
+
+export func encodeTagValue(value: string) string {
+    chars := split(value, "")
+    var out = ""
+    var i = 0
+    for i < chars.length {
+        ch := chars[i]
+        isEdge := i == 0 || i == chars.length - 1
+        isSafe := isEdge ? testPattern("^[A-Za-z0-9]$", "", ch) : testPattern("^[A-Za-z0-9-]$", "", ch)
+        if isSafe {
+            out = out + ch
+        } else {
+            hex := bytesToHex(utf8(ch))
+            var j = 0
+            hexLen := len(hex)
+            for j + 2 <= hexLen {
+                out = out + "_" + substring(hex, j, j + 2)
+                j = j + 2
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func decodeTagValue(text: string) string {
+    chars := split(text, "")
+    var parts: Bytes[] = []
+    var hexBuf = ""
+    var i = 0
+    for i < chars.length {
+        if chars[i] == "_" && i + 2 < chars.length {
+            h1 := chars[i + 1]
+            h2 := chars[i + 2]
+            if hexNibble(h1) >= 0 && hexNibble(h2) >= 0 {
+                hexBuf = hexBuf + h1 + h2
+                i = i + 3
+                continue
+            }
+        }
+        if hexBuf != "" {
+            decoded := hexToBytes(hexBuf)
+            if decoded.present() { parts.push(decoded) }
+            hexBuf = ""
+        }
+        parts.push(utf8(chars[i]))
+        i = i + 1
+    }
+    if hexBuf != "" {
+        decoded := hexToBytes(hexBuf)
+        if decoded.present() { parts.push(decoded) }
+    }
+    if parts.length == 0 { return "" }
+    combined := concatBytes(parts)
+    return combined.present() ? combined.text() : ""
+}
+
+export func hetznerCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func labelsOf(tags: Json) Json {
+    var out = Json {}
+    if tags.kind() != "object" { return out }
+    for key in tags.keys() {
+        out = out.set(key, jsonValue(encodeTagValue(tags.text(key))))
+    }
+    return out
+}
+
+func tagsOf(labels: Json, tagKey: string) Json {
+    var out = Json {}
+    if labels.kind() != "object" { return out }
+    for key in labels.keys() {
+        if key == tagKey || startsWith(key, "infrawrench-ci") {
+            out = out.set(key, jsonValue(decodeTagValue(labels.text(key))))
+        }
+    }
+    return out
+}
+
+func locationOf(server: Json, fallback: string) string {
+    loc := server.get("location")
+    if loc.kind() == "object" && loc.text("name") != "" { return loc.text("name") }
+    dc := server.get("datacenter")
+    if dc.kind() == "object" {
+        dcLoc := dc.get("location")
+        if dcLoc.kind() == "object" && dcLoc.text("name") != "" { return dcLoc.text("name") }
+    }
+    return fallback
+}
+
+func serverHandle(server: Json, location: string, primaryIp: Json) Json {
+    id := server.text("id")
+    var data = Json { kind: "server" }
+    if primaryIp.present() && primaryIp.asText() != "" {
+        data = data.set("primaryIp", jsonValue(primaryIp.asText()))
+    }
+    return Json {
+        id,
+        region: location,
+        label: "hetzner server " + id + " (" + location + ")",
+        data
+    }
+}
+
+export func hetznerCiPreflight(cloudCfg: Json, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "Hetzner Cloud runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    readRes := hetznerGet(cloudCfg, http, "/servers", Json { per_page: 1 })
+    if !readRes.flag("ok") {
+        if readRes.num("status") == 403 {
+            missing.push(Json { permission: "Read", label: "Follow the job's server and find leftovers" })
+        } else {
+            problems.push("Hetzner Cloud refused a read: " + readRes.text("error"))
+        }
+    }
+
+    writeRes := hetznerDelete(cloudCfg, http, "/ssh_keys/" + pathEncode("0"), Json {})
+    if !writeRes.flag("ok") && writeRes.num("status") == 403 {
+        missing.push(Json {
+            permission: "Read & Write",
+            label: "Create, label and delete the job's server, its address and its SSH key"
+        })
+    }
+
+    locRes := hetznerGet(cloudCfg, http, "/locations", Json { name: where })
+    if locRes.flag("ok") {
+        if locRes.get("body").rows("locations").length == 0 {
+            problems.push("Hetzner Cloud has no location `" + where + "`. Name one such as fsn1, nbg1, hel1, ash, hil or sin.")
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+func findServer(cloudCfg: Json, http: HttpHostServices, spec: Json) Json {
+    tags := spec.get("tags")
+    job := tags.kind() == "object" ? tags.text(ciJobTag()) : ""
+    query := job != "" ?
+        Json { label_selector: ciJobTag() + "==" + encodeTagValue(job) } :
+        Json { name: hetznerCiMachineName(spec) }
+    res := hetznerGet(cloudCfg, http, "/servers", query)
+    if !res.flag("ok") { return res }
+    for s in res.get("body").rows("servers") {
+        if s.text("status") != "deleting" {
+            return Json { ok: true, found: true, server: s }
+        }
+    }
+    return Json { ok: true, found: false, server: Json {} }
+}
+
+func ensurePrimaryIp(cloudCfg: Json, http: HttpHostServices, spec: Json, location: string) Json {
+    name := hetznerCiMachineName(spec)
+    gRes := hetznerGet(cloudCfg, http, "/primary_ips", Json { name })
+    if !gRes.flag("ok") { return gRes }
+    existing := gRes.get("body").rows("primary_ips")
+    if existing.length > 0 {
+        return Json { ok: true, id: existing[0].num("id") }
+    }
+    cRes := hetznerPost(cloudCfg, http, "/primary_ips", Json {}, Json {
+        name,
+        "type": "ipv4",
+        location,
+        auto_delete: true,
+        labels: labelsOf(spec.get("tags"))
+    })
+    if !cRes.flag("ok") { return cRes }
+    return Json { ok: true, id: cRes.get("body").get("primary_ip").num("id") }
+}
+
+func ensureSshKey(cloudCfg: Json, http: HttpHostServices, spec: Json) Json {
+    name := hetznerCiMachineName(spec)
+    gRes := hetznerGet(cloudCfg, http, "/ssh_keys", Json { name })
+    if !gRes.flag("ok") { return gRes }
+    existing := gRes.get("body").rows("ssh_keys")
+    if existing.length > 0 {
+        return Json { ok: true, id: existing[0].num("id") }
+    }
+    keyRes := ciThrowawaySshKey(name)
+    if !keyRes.flag("ok") { return Json { ok: false, error: keyRes.text("error") } }
+    cRes := hetznerPost(cloudCfg, http, "/ssh_keys", Json {}, Json {
+        name,
+        public_key: keyRes.text("publicKey"),
+        labels: labelsOf(spec.get("tags"))
+    })
+    if !cRes.flag("ok") { return cRes }
+    return Json { ok: true, id: cRes.get("body").get("ssh_key").num("id") }
+}
+
+export func serverBody(spec: Json, sshKeyId: number, primaryIpId: number) Json {
+    return Json {
+        name: hetznerCiMachineName(spec),
+        server_type: spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine(),
+        image: spec.text("image") != "" ? spec.text("image") : ciDefaultImage(),
+        location: spec.text("region") != "" ? spec.text("region") : ciDefaultRegion(),
+        user_data: ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds")),
+        labels: labelsOf(spec.get("tags")),
+        ssh_keys: [sshKeyId],
+        public_net: Json { enable_ipv4: true, ipv4: primaryIpId, enable_ipv6: false },
+        start_after_create: true
+    }
+}
+
+func makeServer(cloudCfg: Json, http: HttpHostServices, spec: Json, sshKey: number, primaryIp: number, location: string) Json {
+    cRes := hetznerPost(cloudCfg, http, "/servers", Json {}, serverBody(spec, sshKey, primaryIp))
+    if !cRes.flag("ok") {
+        if cRes.num("status") == 409 {
+            racedRes := findServer(cloudCfg, http, spec)
+            if racedRes.flag("ok") && racedRes.flag("found") {
+                raced := racedRes.get("server")
+                return Json { ok: true, handle: serverHandle(raced, locationOf(raced, location), jsonValue(primaryIp)) }
+            }
+        }
+        hetznerDelete(cloudCfg, http, "/primary_ips/" + pathEncode("" + primaryIp), Json {})
+        return cRes
+    }
+    created := cRes.get("body").get("server")
+    return Json { ok: true, handle: serverHandle(created, locationOf(created, location), jsonValue(primaryIp)) }
+}
+
+export func hetznerCiStart(cloudCfg: Json, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "Hetzner Cloud runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Hetzner Cloud servers have no GPUs to attach; leave `cloud.gpu` out." }
+    }
+    location := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+
+    foundRes := findServer(cloudCfg, http, spec)
+    if !foundRes.flag("ok") { return foundRes }
+    if foundRes.flag("found") {
+        srv := foundRes.get("server")
+        pubNet := srv.get("public_net")
+        ipv4 := pubNet.kind() == "object" ? pubNet.get("ipv4") : jsonValue(null)
+        ipId := ipv4.kind() == "object" ? ipv4.get("id") : jsonValue(null)
+        return Json { ok: true, handle: serverHandle(srv, locationOf(srv, location), ipId) }
+    }
+
+    ipRes := ensurePrimaryIp(cloudCfg, http, spec, location)
+    if !ipRes.flag("ok") { return ipRes }
+    primaryIp := ipRes.num("id")
+
+    keyRes := ensureSshKey(cloudCfg, http, spec)
+    if !keyRes.flag("ok") { return keyRes }
+    sshKey := keyRes.num("id")
+
+    made := makeServer(cloudCfg, http, spec, sshKey, primaryIp, location)
+    // The server has its copy of the key; the project needs none.
+    hetznerDelete(cloudCfg, http, "/ssh_keys/" + pathEncode("" + sshKey), Json {})
+    return made
+}
+
+export func hetznerCiStatus(cloudCfg: Json, http: HttpHostServices, handle: Json) Json {
+    data := handle.get("data")
+    if data.kind() == "object" && data.text("kind") == "primary-ip" {
+        return Json { ok: true, status: Json { state: "stopped", detail: "unassigned address" } }
+    }
+    idNum := parseIntOr(handle.text("id"), 0)
+    res := hetznerGet(cloudCfg, http, "/servers/" + pathEncode("" + idNum), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    srv := res.get("body").get("server")
+    status := srv.text("status")
+    var state = "stopped"
+    if status == "initializing" || status == "starting" {
+        state = "starting"
+    } else if status == "running" || status == "migrating" || status == "rebuilding" {
+        state = "running"
+    } else if status == "deleting" {
+        state = "gone"
+    }
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+export func hetznerCiTeardown(cloudCfg: Json, http: HttpHostServices, handle: Json) Json {
+    data := handle.get("data")
+    idNum := parseIntOr(handle.text("id"), 0)
+    if data.kind() == "object" && data.text("kind") == "primary-ip" {
+        dRes := hetznerDelete(cloudCfg, http, "/primary_ips/" + pathEncode("" + idNum), Json {})
+        if !dRes.flag("ok") && dRes.num("status") != 404 { return dRes }
+        return Json { ok: true }
+    }
+    sRes := hetznerDelete(cloudCfg, http, "/servers/" + pathEncode("" + idNum), Json {})
+    if !sRes.flag("ok") && sRes.num("status") != 404 { return sRes }
+    if data.kind() == "object" && data.text("primaryIp") != "" {
+        ipNum := parseIntOr(data.text("primaryIp"), 0)
+        hetznerDelete(cloudCfg, http, "/primary_ips/" + pathEncode("" + ipNum), Json {})
+    }
+    return Json { ok: true }
+}
+
+export func hetznerCiListTagged(cloudCfg: Json, http: HttpHostServices, tagKey: string) Json {
+    var out: Json[] = []
+    sRes := hetznerGetAll(cloudCfg, http, "/servers", "servers", Json { label_selector: tagKey })
+    if !sRes.flag("ok") { return sRes }
+    for server in sRes.rows("items") {
+        status := server.text("status")
+        if status == "deleting" { continue }
+        loc := locationOf(server, "")
+        pubNet := server.get("public_net")
+        ipv4 := pubNet.kind() == "object" ? pubNet.get("ipv4") : jsonValue(null)
+        ipId := ipv4.kind() == "object" ? ipv4.get("id") : jsonValue(null)
+        var item = Json {
+            handle: serverHandle(server, loc, ipId),
+            tags: tagsOf(server.get("labels"), tagKey),
+            live: status != "off" && status != "stopping"
+        }
+        if server.text("created") != "" { item = item.set("createdAt", jsonValue(server.text("created"))) }
+        out.push(item)
+    }
+
+    pRes := hetznerGetAll(cloudCfg, http, "/primary_ips", "primary_ips", Json { label_selector: tagKey })
+    if !pRes.flag("ok") { return pRes }
+    for ip in pRes.rows("items") {
+        if ip.get("assignee_id").present() { continue }
+        locObj := ip.get("location")
+        loc := locObj.kind() == "object" ? locObj.text("name") : ""
+        var item = Json {
+            handle: Json {
+                id: ip.text("id"),
+                region: loc,
+                label: "hetzner primary ip " + ip.text("ip") + " (" + loc + ")",
+                data: Json { kind: "primary-ip" }
+            },
+            tags: tagsOf(ip.get("labels"), tagKey),
+            live: false
+        }
+        if ip.text("created") != "" { item = item.set("createdAt", jsonValue(ip.text("created"))) }
+        out.push(item)
+    }
+
+    return Json { ok: true, items: out }
+}

@@ -1,0 +1,31 @@
+// What several of these pages are made of.
+
+export func primaryClass() string { return "px-4 py-3 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg transition-colors" }
+
+export func Loading() {
+    return (
+        <div class="flex h-screen items-center justify-center bg-surface text-on-surface-tertiary">
+            <div class="animate-pulse text-sm">Loading…</div>
+        </div>
+    )
+}
+
+export func Mistake(problem: string) {
+    return problem != "" ? <p role="alert" class="text-xs text-danger mb-4">{problem}</p> : null
+}
+
+// Asks for the code an agent or a platform showed someone.
+export func CodeForm(id: string, title: string, about: string, code: string, busy: bool, problem: string, edit: (code: string) => void, send: () => void) {
+    return (
+        <div class="flex flex-col">
+            <h1 class="text-2xl font-bold mb-2">{title}</h1>
+            <p class="text-sm text-on-surface-tertiary mb-8">{about}</p>
+            <label htmlFor={id} class="block text-xs text-on-surface-secondary mb-2">Code</label>
+            <input id={id} value={code} onInput={(typed: string) => { edit(typed) }} onSubmit={() => { if code != "" && !busy { send() } }}
+                placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false"
+                class="w-full px-3 py-2 mb-4 font-mono tracking-widest uppercase bg-surface-raised border border-outline rounded-lg text-on-surface" />
+            <Mistake problem={problem} />
+            <button type="button" disabled={busy || code == ""} class={"w-full " + primaryClass()} onClick={() => { send() }}>{busy ? "Checking…" : "Continue"}</button>
+        </div>
+    )
+}

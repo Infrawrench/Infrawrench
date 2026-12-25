@@ -1,0 +1,99 @@
+import { jsonArrayItems, jsonField, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { newCanvas } from "./model"
+
+func CanvasSummary(canvas: string, open: (id: string) => void) {
+    count := jsonSubArray(jsonField(canvas,"spec"),"blocks").length
+    boards := jsonSubArray(canvas,"placements").length
+    description := jsonField(canvas,"description") == "" ? jsonField(canvas,"prompt") : jsonField(canvas,"description")
+    return (
+        <button class="flex flex-col w-full text-left rounded-xl border border-border bg-surface-raised px-4 py-3 hover:border-border-strong shrink-0" onClick={() => { open(jsonField(canvas,"id")) }}>
+            <div class="flex items-center gap-3 w-full">
+                <span class="flex-1 truncate text-sm font-medium text-on-surface">{jsonField(canvas,"name")}</span>
+                <span class="shrink-0 text-[11px] text-on-surface-faint">{"" + count + " blocks" + (boards > 0 ? " · on " + boards + " dashboard(s)" : "")}</span>
+            </div>
+            {description != "" ? (<span class="truncate text-xs text-on-surface-faint mt-0.5">{description}</span>) : null}
+        </button>
+    )
+}
+
+export func CanvasList(org: string, token: string, scope: string, open: (id: string) => void) {
+    var loaded = ""
+    var view = ""
+    var errorText = ""
+    var issue = ""
+    var prompt = ""
+    var busy = false
+    var submit = false
+    if loaded != scope {
+        loaded = scope
+        view = ""
+        issue = ""
+        errorText = ""
+        prompt = ""
+        busy = false
+        submit = false
+        spawn (() => {
+            data := orgRequest(org,token,"GET","/cost-canvases","")
+            if scope != loaded { return }
+            errorText = jsonField(data,"error")
+            if errorText == "" { view = data }
+        })()
+    }
+    if submit {
+        submit = false
+        if !busy && trim(prompt) != "" {
+            busy = true
+            issue = ""
+            text := prompt
+            spawn (() => {
+                created := newCanvas(org,token,text)
+                if loaded != scope { return }
+                busy = false
+                if jsonField(created,"id") != "" { open(jsonField(created,"id")) } else { issue = jsonField(created,"error") == "" ? "Couldn’t start the canvas." : jsonField(created,"error") }
+            })()
+        }
+    }
+    examples := ["Monthly AI spend by team for the last 6 months, with cost per active user","This month's spend so far, the month-end forecast, and our budgets","Top services by spend over the last 30 days, with any anomalies"]
+    disabled := busy || trim(prompt) == ""
+    return (
+        <div id="canvas-list" class="flex flex-col flex-1 min-h-0 overflow-y-auto">
+            <div class="mx-auto w-full max-w-5xl p-6 flex flex-col gap-6 shrink-0">
+                {errorText != "" ? (
+                    <div role="alert" class="flex gap-1 text-sm text-danger">
+                        <span class="whitespace-normal">{"Couldn’t load canvases: " + errorText}</span>
+                        <button class="underline" onClick={() => { loaded = "" }}>Retry</button>
+                    </div>
+                ) : null}
+                <div class="flex flex-col">
+                    <span role="heading" class="text-sm font-semibold text-on-surface">Canvases</span>
+                    <span class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">Describe a report and the assistant builds it from your cost data and connected tools. Canvases re-run their queries, so they stay current.</span>
+                </div>
+                <div class="rounded-2xl border border-border bg-surface-raised p-4 flex flex-col gap-3 shadow-card">
+                    <span class="text-xs font-medium text-on-surface-muted">What should the report show?</span>
+                    <textarea id="canvas-prompt" ariaLabel="What should the report show?" value={prompt} maxLength={4000} rows={3}
+                        placeholder="e.g. Monthly AI spend by team for the last 6 months" onInput={(v) => { prompt = v }}
+                        onKeyDown={(key: string) => { if key == "cmd+enter" || key == "ctrl+enter" { submit = true } }}
+                        class="bg-surface-overlay border border-border rounded-lg px-3 py-2 text-sm h-[78px] focus:ring-1 focus:ring-accent-subtle resize-none" />
+                    <div class="flex flex-wrap gap-2">
+                        {examples.map((example) => (
+                            <button class="rounded-md border border-border px-2.5 py-1 text-[11px] text-on-surface-muted hover:text-on-surface hover:border-border-strong" onClick={() => { prompt = example }}>{example}</button>
+                        ))}
+                    </div>
+                    {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                    <div class="flex justify-end">
+                        <button class="px-4 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
+                            disabled={disabled} onClick={() => { submit = true }}>{busy ? "Starting…" : "Build canvas"}</button>
+                    </div>
+                </div>
+                {view == "" ? (<span role="status" class="text-sm text-on-surface-faint">Loading canvases…</span>) :
+                jsonArrayItems(view).length == 0 ? (<span class="text-sm text-on-surface-faint">No canvases yet.</span>) : (
+                    <div class="flex flex-col gap-2">
+                        {jsonArrayItems(view).map((item) => (<CanvasSummary canvas={item} open={open} />))}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,9 @@
+
+export struct StarsState {
+    request: string = ""
+    kind: string = ""
+    name: string = ""
+    items: string[] = []
+    saving: bool = false
+    ready: bool = false
+}

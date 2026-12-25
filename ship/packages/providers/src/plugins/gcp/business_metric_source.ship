@@ -1,0 +1,574 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, len, substring, contains, replace, toLower
+} from "std/str"
+import { min, max, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis, dayInZone } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, Dict, sorted, compareText } from "std/collections"
+import { fetchAccessToken, gcpRawHttp } from "./api"
+
+const BQ_BASE = "https://bigquery.googleapis.com/bigquery/v2"
+export const BIGQUERY_METRIC_MAX_BYTES_BILLED = 107374182400
+const PAGE_SIZE = 10000
+const POLL_WAIT_MS = 10000
+const MAX_OPTION_PAGES = 10
+const MAX_SQL_LENGTH = 20000
+const DEFAULT_MAX_ROWS = 50000
+const MAX_LABEL_LENGTH = 120
+const DAY_MS = 86400000
+
+func stripSqlComments(sql: string) string {
+    n := len(sql)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        next := i + 1 < n ? substring(sql, i + 1, i + 2) : ""
+        if ch == "/" && next == "*" {
+            i = i + 2
+            for i < n {
+                c1 := substring(sql, i, i + 1)
+                c2 := i + 1 < n ? substring(sql, i + 1, i + 2) : ""
+                if c1 == "*" && c2 == "/" {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            out = out + " "
+            continue
+        }
+        if ch == "-" && next == "-" {
+            i = i + 2
+            for i < n && substring(sql, i, i + 1) != "\n" {
+                i = i + 1
+            }
+            out = out + " "
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return trim(out)
+}
+
+func stripSqlStringLiterals(sql: string) string {
+    n := len(sql)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        if ch == "'" || ch == "\"" || ch == "`" {
+            quote := ch
+            i = i + 1
+            for i < n {
+                cur := substring(sql, i, i + 1)
+                if cur == "\\" && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if cur == quote {
+                    if quote != "`" && i + 1 < n && substring(sql, i + 1, i + 2) == quote {
+                        i = i + 2
+                        continue
+                    }
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            out = out + quote + quote
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func trimTrailingSemicolon(sql: string) string {
+    t := trim(sql)
+    if len(t) > 0 && substring(t, len(t) - 1, len(t)) == ";" {
+        return substring(t, 0, len(t) - 1)
+    }
+    return t
+}
+
+func leadingKeyword(sql: string) string {
+    n := len(sql)
+    var i = 0
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "(" {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    start := i
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "(" {
+            break
+        }
+        i = i + 1
+    }
+    return toLower(substring(sql, start, i))
+}
+
+export func businessMetricSqlProblem(sql: string) string {
+    if len(sql) > MAX_SQL_LENGTH {
+        return "The query is longer than " + MAX_SQL_LENGTH + " characters."
+    }
+    normalized := stripSqlComments(sql)
+    if normalized == "" { return "The query is empty." }
+    withoutTrailing := trimTrailingSemicolon(normalized)
+    withoutStrings := stripSqlStringLiterals(withoutTrailing)
+    if contains(withoutStrings, ";") {
+        return "An importer runs one statement. Remove the extra statements."
+    }
+    firstWord := leadingKeyword(withoutTrailing)
+    if firstWord != "select" && firstWord != "with" {
+        return "An importer may only run SELECT or WITH statements: it runs unattended, on a schedule, with the account's credentials."
+    }
+    return ""
+}
+
+func isBusinessMetricDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    ms := isoMillis(day + "T00:00:00Z")
+    if !finite(ms) { return false }
+    return substring(isoFromMillis(ms), 0, 10) == day
+}
+
+func isValidTimezone(tz: string) bool {
+    if !testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", tz) { return false }
+    return dayInZone(0, tz) != ""
+}
+
+func nextBusinessMetricDay(day: string) string {
+    ms := isoMillis(day + "T00:00:00Z") + DAY_MS
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func bindBusinessMetricSqlRange(sql: string, fromDay: string, toDay: string, timezone: string) Json {
+    if !isBusinessMetricDay(fromDay) || !isBusinessMetricDay(toDay) {
+        return Json { ok: false, sql: "", error: "The import window must be two YYYY-MM-DD days." }
+    }
+    if !isValidTimezone(timezone) {
+        return Json { ok: false, sql: "", error: "Unknown timezone \"" + timezone + "\"." }
+    }
+    toExclusive := nextBusinessMetricDay(toDay)
+    n := len(sql)
+    var out = ""
+    var i = 0
+    for i < n {
+        if i + 1 < n && substring(sql, i, i + 2) == "{{" {
+            var j = i + 2
+            for j + 1 < n && substring(sql, j, j + 2) != "}}" {
+                j = j + 1
+            }
+            if j + 1 < n && substring(sql, j, j + 2) == "}}" {
+                name := trim(substring(sql, i + 2, j))
+                if name == "from" { out = out + "'" + fromDay + "'"; i = j + 2; continue }
+                if name == "to" { out = out + "'" + toDay + "'"; i = j + 2; continue }
+                if name == "to_exclusive" { out = out + "'" + toExclusive + "'"; i = j + 2; continue }
+                if name == "timezone" { out = out + "'" + timezone + "'"; i = j + 2; continue }
+            }
+        }
+        out = out + substring(sql, i, i + 1)
+        i = i + 1
+    }
+    return Json { ok: true, sql: out, error: "" }
+}
+
+func coerceDay(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "object" && val.get("value").present() { return coerceDay(val.get("value")) }
+    text := trim(val.asText())
+    if len(text) < 10 { return "" }
+    day := substring(text, 0, 10)
+    return isBusinessMetricDay(day) ? day : ""
+}
+
+func coerceNumber(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return Json { ok: false, value: 0 } }
+    if val.kind() == "object" && val.get("value").present() { return coerceNumber(val.get("value")) }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? Json { ok: true, value: n } : Json { ok: false, value: 0 }
+    }
+    text := trim(val.asText())
+    if text == "" { return Json { ok: false, value: 0 } }
+    parsed := parseNumber(text)
+    return finite(parsed) ? Json { ok: true, value: parsed } : Json { ok: false, value: 0 }
+}
+
+export func rowsToBusinessMetricPoints(rows: Json[], maxRows: number) Json {
+    limit := maxRows > 0 ? maxRows : DEFAULT_MAX_ROWS
+    if rows.length > limit {
+        return Json {
+            ok: false,
+            points: [],
+            error: "The query returned more than " + limit + " rows. Group by day in the query so it returns one row per day (and label)."
+        }
+    }
+    if rows.length == 0 { return Json { ok: true, points: [], error: "" } }
+    cols := rows[0].keys()
+    var dayCol = ""
+    var valueCol = ""
+    var labelCol = ""
+    for col in cols {
+        lower := toLower(col)
+        if dayCol == "" && (lower == "day" || lower == "date") { dayCol = col }
+        if valueCol == "" && lower == "value" { valueCol = col }
+        if labelCol == "" && lower == "label" { labelCol = col }
+    }
+    if dayCol == "" || valueCol == "" {
+        got := cols.length > 0 ? join(cols, ", ") : "none"
+        return Json {
+            ok: false,
+            points: [],
+            error: "The query must return a \"day\" column and a \"value\" column (got: " + got + ")."
+        }
+    }
+    var points: Json[] = []
+    var idx = 0
+    for row in rows {
+        rawDay := row.get(dayCol)
+        date := coerceDay(rawDay)
+        if date == "" {
+            return Json { ok: false, points: [], error: "Row " + (idx + 1) + ": \"" + dayCol + "\" is not a date (" + rawDay.asText() + ")." }
+        }
+        rawVal := row.get(valueCol)
+        numRes := coerceNumber(rawVal)
+        if !numRes.flag("ok") {
+            return Json { ok: false, points: [], error: "Row " + (idx + 1) + ": \"" + valueCol + "\" is not a number (" + rawVal.asText() + ")." }
+        }
+        var pt = Json { date, value: numRes.num("value") }
+        if labelCol != "" {
+            rawLabel := row.get(labelCol)
+            if rawLabel.present() && rawLabel.kind() != "null" {
+                rt := rawLabel.asText()
+                lbl := len(rt) > MAX_LABEL_LENGTH ? substring(rt, 0, MAX_LABEL_LENGTH) : rt
+                if lbl != "" { pt = pt.set("label", jsonValue(lbl)) }
+            }
+        }
+        points.push(pt)
+        idx = idx + 1
+    }
+    return Json { ok: true, points, error: "" }
+}
+
+func bqFormatBytes(bytes: number) string {
+    units := ["B", "KB", "MB", "GB", "TB", "PB"]
+    var value = bytes
+    var unit = 0
+    for value >= 1024 && unit < units.length - 1 {
+        value = value / 1024
+        unit = unit + 1
+    }
+    return (unit == 0 ? "" + value : fixed(value, 1)) + " " + units[unit]
+}
+
+func bigQueryErrorMessage(status: number, text: string) string {
+    parsed := readJson(text)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        msg := errObj.text("message")
+        if msg == "" {
+            errs := errObj.rows("errors")
+            if errs.length > 0 { msg = errs[0].text("message") }
+        }
+        if msg != "" { return "BigQuery: " + msg }
+    }
+    t := len(text) > 500 ? substring(text, 0, 500) : text
+    return "BigQuery error " + status + ": " + t
+}
+
+func bqCall(ctx: Json, httpService: HttpHostServices, method: string, url: string, body: Json, hasBody: bool) Json {
+    tokRes := fetchAccessToken(ctx.get("key"), httpService)
+    if !tokRes.flag("ok") { return tokRes }
+    var hdrs = Json { Authorization: "Bearer " + tokRes.text("token") }
+    if hasBody { hdrs = hdrs.set("Content-Type", jsonValue("application/json")) }
+    res := gcpRawHttp(httpService, method, url, hdrs, hasBody ? body.encode() : "", hasBody)
+    if !res.flag("ok") {
+        if res.num("status") == 0 { return Json { ok: false, error: res.text("error") } }
+        return Json { ok: false, error: bigQueryErrorMessage(res.num("status"), res.text("rawBody")) }
+    }
+    return Json { ok: true, data: readJson(res.text("rawBody")) }
+}
+
+func bqListPaged(ctx: Json, httpService: HttpHostServices, baseUrl: string, key: string) Json {
+    var out: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_OPTION_PAGES {
+        var url = baseUrl + "?maxResults=1000"
+        if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+        res := bqCall(ctx, httpService, "GET", url, Json {}, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for item in data.rows(key) { out.push(item) }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        page = page + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listGcpBusinessMetricOptions(ctx: Json, httpService: HttpHostServices, fieldKey: string, params: Json) Json {
+    accountProject := ctx.text("project")
+    pickedProject := trim(params.text("project")) != "" ? trim(params.text("project")) : accountProject
+
+    if fieldKey == "project" {
+        var options: Dict<Json> = dict<Json>()
+        res := bqListPaged(ctx, httpService, BQ_BASE + "/projects", "projects")
+        if res.flag("ok") {
+            for p in res.rows("items") {
+                id := p.get("projectReference").text("projectId") != "" ? p.get("projectReference").text("projectId") : p.text("id")
+                if id == "" { continue }
+                fn := trim(p.text("friendlyName"))
+                label := fn != "" && fn != id ? fn + " (" + id + ")" : id
+                options.put(id, Json { id, label })
+            }
+        }
+        if !options.has(accountProject) {
+            options.put(accountProject, Json { id: accountProject, label: accountProject, description: "Account project" })
+        }
+        vals := sorted(options.values(), (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+        return Json { ok: true, options: vals }
+    }
+
+    if fieldKey == "dataset" {
+        res := bqListPaged(ctx, httpService, BQ_BASE + "/projects/" + encodeUrlComponent(pickedProject) + "/datasets", "datasets")
+        if !res.flag("ok") { return res }
+        var opts: Json[] = []
+        for d in res.rows("items") {
+            id := d.get("datasetReference").text("datasetId")
+            if id == "" { continue }
+            var item = Json { id, label: id }
+            if d.text("location") != "" { item = item.set("description", jsonValue(d.text("location"))) }
+            opts.push(item)
+        }
+        return Json { ok: true, options: sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label"))) }
+    }
+
+    if fieldKey == "table" {
+        dataset := trim(params.text("dataset"))
+        if dataset == "" { return Json { ok: true, options: [] } }
+        res := bqListPaged(ctx, httpService, BQ_BASE + "/projects/" + encodeUrlComponent(pickedProject) + "/datasets/" + encodeUrlComponent(dataset) + "/tables", "tables")
+        if !res.flag("ok") { return res }
+        var opts: Json[] = []
+        for t in res.rows("items") {
+            id := t.get("tableReference").text("tableId")
+            if id == "" { continue }
+            var item = Json { id, label: id }
+            if t.text("type") != "" {
+                item = item.set("description", jsonValue(replace(toLower(t.text("type")), "_", " ")))
+            }
+            opts.push(item)
+        }
+        return Json { ok: true, options: sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label"))) }
+    }
+
+    return Json { ok: true, options: [] }
+}
+
+export func bigQueryRowsToRecords(fields: Json[], rows: Json[]) Json[] {
+    var out: Json[] = []
+    for row in rows {
+        var rec = Json {}
+        fArr := row.rows("f")
+        var i = 0
+        for fld in fields {
+            name := fld.text("name") != "" ? fld.text("name") : "" + i
+            var val = i < fArr.length ? fArr[i].get("v") : jsonValue(null)
+            if fld.text("type") == "TIMESTAMP" && val.kind() == "string" && testPattern("^-?\\d+(\\.\\d+)?(e[+-]?\\d+)?$", "i", val.asText()) {
+                secs := parseNumber(val.asText())
+                if finite(secs) {
+                    val = jsonValue(isoFromMillis(secs * 1000))
+                }
+            }
+            rec = rec.set(name, val)
+            i = i + 1
+        }
+        out.push(rec)
+    }
+    return out
+}
+
+func prepareBqQuery(ctx: Json, params: Json, dateRange: Json) Json {
+    rawSql := params.text("sql")
+    prob := businessMetricSqlProblem(rawSql)
+    if prob != "" { return Json { ok: false, error: prob } }
+    dataset := trim(params.text("dataset"))
+    if dataset == "" { return Json { ok: false, error: "Pick the dataset the query runs against." } }
+    fromDay := dateRange.text("fromDate") != "" ? dateRange.text("fromDate") : dateRange.text("from")
+    toDay := dateRange.text("toDate") != "" ? dateRange.text("toDate") : dateRange.text("to")
+    tz := dateRange.text("timezone") != "" ? dateRange.text("timezone") : "UTC"
+    bound := bindBusinessMetricSqlRange(rawSql, fromDay, toDay, tz)
+    if !bound.flag("ok") { return bound }
+    proj := trim(params.text("project")) != "" ? trim(params.text("project")) : ctx.text("project")
+    return Json { ok: true, project: proj, dataset, sql: bound.text("sql") }
+}
+
+func bqDryRunJob(ctx: Json, httpService: HttpHostServices, q: Json) Json {
+    url := BQ_BASE + "/projects/" + encodeUrlComponent(q.text("project")) + "/jobs"
+    res := bqCall(ctx, httpService, "POST", url, Json {
+        configuration: Json {
+            dryRun: true,
+            query: Json {
+                query: q.text("sql"),
+                useLegacySql: false,
+                defaultDataset: Json { projectId: q.text("project"), datasetId: q.text("dataset") }
+            }
+        }
+    }, true)
+    if !res.flag("ok") { return res }
+    stats := res.get("data").get("statistics")
+    qStats := stats.get("query")
+    stType := qStats.text("statementType")
+    rawBytes := qStats.text("totalBytesProcessed") != "" ? qStats.text("totalBytesProcessed") : stats.text("totalBytesProcessed")
+    bytes := rawBytes != "" ? parseNumber(rawBytes) : -1
+    var out = Json { ok: true, statementType: stType }
+    if finite(bytes) && bytes >= 0 { out = out.set("bytesProcessed", jsonValue(bytes)) }
+    return out
+}
+
+func notSelectMessage(stType: string) string {
+    return "BigQuery reports this as a " + (stType != "" ? stType : "non-query") + " statement. An importer only runs SELECT queries."
+}
+
+export func runGcpBusinessMetricSource(ctx: Json, httpService: HttpHostServices, params: Json, dateRange: Json) Json {
+    q := prepareBqQuery(ctx, params, dateRange)
+    if !q.flag("ok") { return q }
+    dry := bqDryRunJob(ctx, httpService, q)
+    if !dry.flag("ok") { return dry }
+    if dry.text("statementType") != "SELECT" {
+        return Json { ok: false, error: notSelectMessage(dry.text("statementType")) }
+    }
+
+    maxRows := dateRange.get("maxRows").kind() == "number" && dateRange.num("maxRows") > 0 ? dateRange.num("maxRows") : DEFAULT_MAX_ROWS
+    timeoutMs := dateRange.get("timeoutMs").kind() == "number" && dateRange.num("timeoutMs") > 0 ? dateRange.num("timeoutMs") : 30000
+    deadline := now() + timeoutMs
+    proj := q.text("project")
+    dataset := q.text("dataset")
+
+    firstRes := bqCall(ctx, httpService, "POST", BQ_BASE + "/projects/" + encodeUrlComponent(proj) + "/queries", Json {
+        query: q.text("sql"),
+        useLegacySql: false,
+        defaultDataset: Json { projectId: proj, datasetId: dataset },
+        timeoutMs: max(1000, min(POLL_WAIT_MS, timeoutMs)),
+        jobTimeoutMs: "" + timeoutMs,
+        maxResults: min(PAGE_SIZE, maxRows + 1),
+        maximumBytesBilled: "" + BIGQUERY_METRIC_MAX_BYTES_BILLED,
+        formatOptions: Json { timestampOutputFormat: "ISO8601_STRING" },
+        labels: Json { infrawrench: "business-metric-import" }
+    }, true)
+    if !firstRes.flag("ok") { return firstRes }
+    var page = firstRes.get("data")
+    ref := page.get("jobReference")
+    jobId := ref.text("jobId")
+    refProj := ref.text("projectId") != "" ? ref.text("projectId") : proj
+    refLoc := ref.text("location")
+
+    makeResultsUrl := (pt: string) => {
+        var u = BQ_BASE + "/projects/" + encodeUrlComponent(refProj) + "/queries/" + encodeUrlComponent(jobId) +
+            "?maxResults=" + min(PAGE_SIZE, maxRows + 1) +
+            "&timeoutMs=" + max(1000, min(POLL_WAIT_MS, deadline - now())) +
+            "&formatOptions.timestampOutputFormat=ISO8601_STRING"
+        if refLoc != "" { u = u + "&location=" + encodeUrlComponent(refLoc) }
+        if pt != "" { u = u + "&pageToken=" + encodeUrlComponent(pt) }
+        return u
+    }
+
+    for !page.flag("jobComplete") {
+        if now() >= deadline {
+            return Json { ok: false, error: "BigQuery did not finish within " + round(timeoutMs / 1000) + "s." }
+        }
+        if jobId == "" {
+            return Json { ok: false, error: "BigQuery did not return a job reference for the query." }
+        }
+        pRes := bqCall(ctx, httpService, "GET", makeResultsUrl(""), Json {}, false)
+        if !pRes.flag("ok") { return pRes }
+        page = page.merge(pRes.get("data"))
+    }
+
+    errs := page.rows("errors")
+    if page.flag("jobComplete") && errs.length > 0 && errs[0].text("message") != "" {
+        return Json { ok: false, error: "BigQuery: " + errs[0].text("message") }
+    }
+    if page.text("totalRows") != "" && parseNumber(page.text("totalRows")) > maxRows {
+        return Json { ok: false, error: "The query returned more than " + maxRows + " rows. Group by day in the query so it returns one row per day (and label)." }
+    }
+
+    fields := page.get("schema").rows("fields")
+    var records = bigQueryRowsToRecords(fields, page.rows("rows"))
+    var pageToken = page.text("pageToken")
+    for pageToken != "" {
+        if records.length > maxRows {
+            return Json { ok: false, error: "The query returned more than " + maxRows + " rows. Group by day in the query so it returns one row per day (and label)." }
+        }
+        if jobId == "" { return Json { ok: false, error: "BigQuery did not return a job reference for the query." } }
+        nRes := bqCall(ctx, httpService, "GET", makeResultsUrl(pageToken), Json {}, false)
+        if !nRes.flag("ok") { return nRes }
+        nextData := nRes.get("data")
+        for rec in bigQueryRowsToRecords(fields, nextData.rows("rows")) {
+            records.push(rec)
+        }
+        pageToken = nextData.text("pageToken")
+    }
+
+    ptsRes := rowsToBusinessMetricPoints(records, maxRows)
+    if !ptsRes.flag("ok") { return ptsRes }
+
+    var notes: string[] = []
+    if page.flag("cacheHit") {
+        notes.push("Served from the BigQuery cache")
+    } else if page.text("totalBytesProcessed") != "" {
+        proc := parseNumber(page.text("totalBytesProcessed"))
+        if finite(proc) { notes.push("Scanned " + bqFormatBytes(proc)) }
+    }
+    if page.text("totalBytesBilled") != "" {
+        billed := parseNumber(page.text("totalBytesBilled"))
+        if finite(billed) && billed > 0 { notes.push("Billed " + bqFormatBytes(billed)) }
+    }
+    notes.push("" + records.length + " row" + (records.length == 1 ? "" : "s"))
+
+    return Json { ok: true, result: Json { points: ptsRes.rows("points"), notes } }
+}
+
+export func dryRunGcpBusinessMetricSource(ctx: Json, httpService: HttpHostServices, params: Json, dateRange: Json) Json {
+    q := prepareBqQuery(ctx, params, dateRange)
+    if !q.flag("ok") {
+        return Json { valid: false, message: q.text("error") }
+    }
+    dry := bqDryRunJob(ctx, httpService, q)
+    if !dry.flag("ok") {
+        return Json { valid: false, message: dry.text("error") }
+    }
+    hasBytes := dry.get("bytesProcessed").kind() == "number"
+    bytes := hasBytes ? dry.num("bytesProcessed") : 0
+    if dry.text("statementType") != "SELECT" {
+        var r = Json { valid: false, message: notSelectMessage(dry.text("statementType")) }
+        if hasBytes { r = r.set("bytesProcessed", jsonValue(bytes)) }
+        return r
+    }
+    if hasBytes && bytes > BIGQUERY_METRIC_MAX_BYTES_BILLED {
+        return Json {
+            valid: false,
+            message: "The query would scan " + bqFormatBytes(bytes) + ", over the 100 GiB a scheduled run may bill. Filter on a partition column or select fewer columns.",
+            bytesProcessed: bytes
+        }
+    }
+    var out = Json {
+        valid: true,
+        message: hasBytes ? "Valid query. A run over this window would scan " + bqFormatBytes(bytes) + "." : "Valid query."
+    }
+    if hasBytes { out = out.set("bytesProcessed", jsonValue(bytes)) }
+    return out
+}

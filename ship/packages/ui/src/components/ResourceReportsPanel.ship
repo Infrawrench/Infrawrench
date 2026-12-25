@@ -1,0 +1,45 @@
+import { queryParam } from "std/router"
+import { ReportList } from "./reports/List"
+import { ReportDetail } from "./reports/Detail"
+
+export func ResourceReportsPanel(org: string, token: string, route: string, workspace: number, revision: number, update: string,
+    open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    var owner = ""
+    var creating = false
+    var visit = 0
+    routeKey := "" + workspace + "/" + org + "/" + route + "/" + revision
+    if owner != routeKey {
+        owner = routeKey
+        creating = false
+        visit = visit + 1
+    }
+    scope := routeKey + "/" + visit
+    id := queryParam(route,"report")
+    if org == "" {
+        return (
+            <div class="flex flex-1 items-center justify-center px-8 text-center text-sm text-on-surface-faint whitespace-normal">
+                Resource reports live in Infrawrench Cloud. Sign in and pick an organization to see them.
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-y-auto" id={"report-page-" + scope}>
+            <div class="w-full p-6 max-w-[1400px] mx-auto flex flex-col shrink-0">
+                {id == "" && !creating ? (
+                    <ReportList org={org} token={token} scope={scope} open={open} create={() => {
+                        visit = visit + 1
+                        creating = true
+                    }} />
+                ) : (
+                    <ReportDetail org={org} token={token} scope={scope} id={id} update={update} open={open} modal={modal}
+                        back={() => {
+                            if id == "" {
+                                visit = visit + 1
+                                creating = false
+                            } else { open("/resource-reports","Resource reports") }
+                        }} />
+                )}
+            </div>
+        </div>
+    )
+}

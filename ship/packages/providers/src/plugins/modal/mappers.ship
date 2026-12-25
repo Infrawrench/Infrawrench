@@ -1,0 +1,293 @@
+import { jsonValue } from "std/json"
+import { round, finite } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { join, endsWith, substring, len } from "std/str"
+
+export func pluginId() string { return "modal" }
+
+export func objectUrl(objectId: string) string {
+    return objectId != "" ? "https://modal.com/id/" + encodeUrlComponent(objectId) : ""
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for key in raw.keys() {
+        val := raw.get(key)
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "number" && !finite(val.asNum()) { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+func cleanOutputs(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for key in raw.keys() {
+        text := raw.text(key)
+        if text != "" {
+            out = out.set(key, jsonValue(text))
+        }
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    nowStr := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: cleanOutputs(outputs),
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func isoOpt(msVal: Json) Json {
+    if msVal.kind() != "number" { return jsonValue(null) }
+    return jsonValue(isoFromMillis(msVal.asNum()))
+}
+
+func centsOpt(numVal: Json) Json {
+    if numVal.kind() != "number" || !finite(numVal.asNum()) { return jsonValue(null) }
+    return jsonValue(round(numVal.asNum() * 100) / 100)
+}
+
+func describeOneGpu(g: Json) string {
+    c := g.num("count")
+    t := g.text("type")
+    return c > 1 ? "" + c + " x " + t : t
+}
+
+export func describeGpus(gpus: Json[]) string {
+    if gpus.length == 0 { return "" }
+    first := describeOneGpu(gpus[0])
+    if gpus.length == 1 { return first }
+    var rest: string[] = []
+    var i = 1
+    for i < gpus.length {
+        rest.push(describeOneGpu(gpus[i]))
+        i = i + 1
+    }
+    return first + " (fallbacks: " + join(rest, ", ") + ")"
+}
+
+export func mapWorkspace(
+    accountId: string,
+    name: string,
+    environmentCount: number,
+    summary: Json,
+    url: string
+) Json {
+    metered := summary.kind() == "object" ? centsOpt(summary.get("metered")) : jsonValue(null)
+    billed := summary.kind() == "object" ? centsOpt(summary.get("billed")) : jsonValue(null)
+    return makeInstance(
+        accountId,
+        "workspace",
+        name != "" ? name : "workspace",
+        name != "" ? name : "Modal workspace",
+        Json {
+            name,
+            environmentCount,
+            monthMetered: metered,
+            monthBilled: billed
+        },
+        Json { name, url }
+    )
+}
+
+export func mapEnvironment(accountId: string, e: Json) Json {
+    extId := e.text("id") != "" ? e.text("id") : e.text("name")
+    effLimit := e.num("effectiveSpendLimit")
+    return makeInstance(
+        accountId,
+        "environment",
+        extId,
+        e.text("name"),
+        Json {
+            name: e.text("name"),
+            webhookSuffix: e.text("webhookSuffix"),
+            maxConcurrentTasks: e.get("maxConcurrentTasks"),
+            maxConcurrentGpus: e.get("maxConcurrentGpus"),
+            isDefault: e.flag("isDefault"),
+            currentConcurrentTasks: e.num("currentConcurrentTasks"),
+            currentConcurrentGpus: e.num("currentConcurrentGpus"),
+            cycleUsage: centsOpt(e.get("currentCycleUsage")),
+            spendLimit: effLimit > 0 ? centsOpt(jsonValue(effLimit)) : jsonValue(null),
+            cycleBudget: centsOpt(e.get("cycleBudget")),
+            spendLimitReached: e.flag("spendLimitReached"),
+            createdAt: isoOpt(e.get("createdAt")),
+            environmentId: e.text("id")
+        },
+        Json { name: e.text("name"), environmentId: e.text("id") }
+    )
+}
+
+export func mapApp(accountId: string, a: Json) Json {
+    appId := a.text("appId")
+    name := a.text("name")
+    desc := a.text("description")
+    return makeInstance(
+        accountId,
+        "app",
+        appId,
+        name != "" ? name : appId,
+        Json {
+            name,
+            state: a.text("state"),
+            environment: a.text("environment"),
+            runningTasks: a.num("runningTasks"),
+            description: desc != name ? desc : "",
+            version: a.get("version"),
+            createdAt: isoOpt(a.get("createdAt")),
+            createdBy: a.text("createdBy"),
+            deployedAt: isoOpt(a.get("deployedAt")),
+            deployedBy: a.text("deployedBy"),
+            stoppedAt: isoOpt(a.get("stoppedAt")),
+            stoppedBy: a.text("stoppedBy"),
+            appId
+        },
+        Json { appId, url: objectUrl(appId) }
+    )
+}
+
+export func functionKind(s: Json) string {
+    if s.flag("isServer") { return "Server" }
+    if endsWith(s.text("tag"), ".*") { return "Class" }
+    if s.flag("webFunction") { return "Web endpoint" }
+    return "Function"
+}
+
+export func mapFunction(accountId: string, typeId: string, app: Json, s: Json) Json {
+    tag := s.text("tag")
+    name := endsWith(tag, ".*") ? substring(tag, 0, len(tag) - 2) : tag
+    fnId := s.text("functionId")
+    appId := app.text("appId")
+    appName := app.text("name")
+    sched := s.get("schedule")
+    schedDesc := sched.kind() == "object" ? sched.text("description") : ""
+    var fields = Json {
+        name,
+        app: appName,
+        environment: app.text("environment"),
+        gpu: describeGpus(s.rows("gpus")),
+        schedule: schedDesc,
+        appId,
+        functionId: fnId
+    }
+    if typeId == "function" {
+        fields = fields.set("kind", jsonValue(functionKind(s)))
+        fields = fields.set("webEndpoint", jsonValue(s.flag("webFunction")))
+    }
+    inst := makeInstance(
+        accountId,
+        typeId,
+        fnId,
+        appName + "." + name,
+        fields,
+        Json { functionId: fnId, url: objectUrl(fnId) }
+    )
+    return inst.set("parentResourceId", jsonValue(accountId + ":app:" + appId))
+}
+
+export func mapVolume(accountId: string, v: Json) Json {
+    volId := v.text("volumeId")
+    name := v.text("name")
+    return makeInstance(
+        accountId,
+        "volume",
+        volId,
+        name,
+        Json {
+            name,
+            environment: v.text("environment"),
+            version: v.text("version"),
+            createdAt: isoOpt(v.get("createdAt")),
+            createdBy: v.text("createdBy"),
+            volumeId: volId
+        },
+        Json { name, volumeId: volId }
+    )
+}
+
+export func mapSecret(accountId: string, s: Json) Json {
+    secId := s.text("secretId")
+    name := s.text("name")
+    var keyList: string[] = []
+    for k in s.rows("keys") {
+        keyList.push(k.asText())
+    }
+    return makeInstance(
+        accountId,
+        "secret",
+        secId,
+        name,
+        Json {
+            name,
+            environment: s.text("environment"),
+            keys: join(keyList, ", "),
+            keyCount: keyList.length,
+            lastUsedAt: isoOpt(s.get("lastUsedAt")),
+            createdAt: isoOpt(s.get("createdAt")),
+            createdBy: s.text("createdBy"),
+            secretId: secId
+        },
+        Json { name, secretId: secId }
+    )
+}
+
+export func mapDict(accountId: string, d: Json) Json {
+    dictId := d.text("dictId")
+    name := d.text("name")
+    return makeInstance(
+        accountId,
+        "dict",
+        dictId,
+        name,
+        Json {
+            name,
+            environment: d.text("environment"),
+            createdAt: isoOpt(d.get("createdAt")),
+            createdBy: d.text("createdBy"),
+            dictId
+        },
+        Json { name, dictId }
+    )
+}
+
+export func mapQueue(accountId: string, q: Json) Json {
+    qId := q.text("queueId")
+    name := q.text("name")
+    return makeInstance(
+        accountId,
+        "queue",
+        qId,
+        name,
+        Json {
+            name,
+            environment: q.text("environment"),
+            partitions: q.num("partitions"),
+            totalSize: q.num("totalSize"),
+            createdAt: isoOpt(q.get("createdAt")),
+            createdBy: q.text("createdBy"),
+            queueId: qId
+        },
+        Json { name, queueId: qId }
+    )
+}

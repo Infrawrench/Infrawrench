@@ -1,0 +1,126 @@
+import { trim, split } from "std/str"
+import { testPattern } from "std/regex"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func isId(value: string) bool {
+    return testPattern("^\\d+$", "", value)
+}
+
+func hostPlaceholder() Json {
+    return Json {
+        name: "GITLAB_HOST",
+        description: "The GitLab host this account uses, e.g. gitlab.com or gitlab.example.com"
+    }
+}
+
+func apiCmd(method: string, endpoint: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "glab",
+        command: "glab api -X " + method + " --hostname \"$GITLAB_HOST\" " + shellQuote(endpoint),
+        description,
+        destructive,
+        placeholders: [hostPlaceholder()]
+    }
+}
+
+export func gitlabRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    extId := trim(resource.text("externalId"))
+    parts := split(extId, "/")
+    scope := parts.length > 0 ? parts[0] : ""
+    id := parts.length > 1 ? parts[1] : ""
+    single := parts.length == 1 && isId(scope)
+    scoped := parts.length == 2 && isId(scope) && isId(id)
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "project" {
+        if !single { return [] }
+        return [
+            apiCmd(
+                "POST",
+                "projects/" + scope + "/export",
+                "Schedule a full export of the project first; download it from projects/:id/export/download once it finishes.",
+                false
+            ),
+            apiCmd(
+                "DELETE",
+                "projects/" + scope,
+                "Delete the archived project with its repository, artifacts, packages and images (GitLab marks it for deletion and removes it after the retention period, 30 days on GitLab.com).",
+                true
+            )
+        ]
+    }
+    if rtId == "environment" {
+        if !scoped { return [] }
+        return [
+            apiCmd(
+                "DELETE",
+                "projects/" + scope + "/environments/" + id,
+                "Delete the stopped environment and its deployment history.",
+                true
+            )
+        ]
+    }
+    if rtId == "container-repository" {
+        if !scoped { return [] }
+        return [
+            apiCmd(
+                "DELETE",
+                "projects/" + scope + "/registry/repositories/" + id,
+                "Delete the empty container repository (GitLab removes it asynchronously).",
+                true
+            )
+        ]
+    }
+    if rtId == "deploy-token" || rtId == "group-deploy-token" {
+        if !scoped { return [] }
+        owner := rtId == "deploy-token" ? "projects" : "groups"
+        return [
+            apiCmd(
+                "DELETE",
+                owner + "/" + scope + "/deploy_tokens/" + id,
+                "Delete the expired deploy token.",
+                true
+            )
+        ]
+    }
+    if rtId == "runner" {
+        if !single { return [] }
+        return [
+            apiCmd(
+                "DELETE",
+                "runners/" + scope,
+                "Delete the stale runner's registration; the machine behind it, if any, keeps running until you remove it separately.",
+                true
+            )
+        ]
+    }
+    return []
+}
+
+export func gitlabSeatRemediationCommands(finding: Json) Json[] {
+    if finding.text("reason") == "downgrade" { return [] }
+    seat := finding.get("seat")
+    if seat.kind() != "object" { return [] }
+    ctx := seat.get("context")
+    groupId := ctx.kind() == "object" && ctx.text("groupId") != "" ? ctx.text("groupId") : seat.text("seatKey")
+    memberId := seat.text("memberId")
+    if !isId(groupId) || !isId(memberId) { return [] }
+    path := "groups/" + groupId + "/billable_members/" + memberId
+    return [
+        Json {
+            tool: "glab",
+            command: "glab api --hostname gitlab.com " + shellQuote(path + "/memberships"),
+            description: "List the groups and projects the member belongs to directly.",
+            destructive: false
+        },
+        Json {
+            tool: "glab",
+            command: "glab api -X DELETE --hostname gitlab.com " + shellQuote(path),
+            description: "Remove the member from the group and all its subgroups and projects (GitLab finishes it in the background); they can be invited again later.",
+            destructive: true
+        }
+    ]
+}

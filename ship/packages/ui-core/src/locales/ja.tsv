@@ -1,0 +1,1998 @@
+(optional)	（任意）
+> actions	> アクション
+API Keys	API キー
+APPS & TOOLS	アプリとツール
+Access review	アクセスレビュー
+Account name	アカウント名
+Accounts, resources and how they connect.	アカウント、リソース、それらのつながり。
+Across every app	すべてのアプリ共通
+Active	有効
+Add	追加
+Add account	アカウントを追加
+Add resource	リソースを追加
+Add {provider} account	{provider} アカウントを追加
+Advanced options	詳細オプション
+Agent Credentials	エージェント資格情報
+Agents	エージェント
+Agents and workflows.	エージェントとワークフロー。
+Alerts	アラート
+Alerts when a scheduled job stops checking in.	スケジュールされたジョブの応答が途絶えたときにアラートを送信します。
+Apps	アプリ
+Ask one assistant that can use the tools of every app.	すべてのアプリのツールを使えるアシスタントに質問できます。
+Audit Log	監査ログ
+Automation	オートメーション
+Backups	バックアップ
+Bastions	踏み台サーバー
+Billing	請求
+Budget	予算
+CI	CI
+CI, environments and delivery metrics.	CI、環境、デリバリー指標。
+Calendar	カレンダー
+Cancel	キャンセル
+Canvases	キャンバス
+Certificates, domains, tokens and passwords that are running out.	期限が近い証明書、ドメイン、トークン、パスワード。
+Changes	変更
+Chat	チャット
+Checklists you run step by step.	手順ごとに実行するチェックリスト。
+Click to add a resource	クリックしてリソースを追加
+Click to add to this dashboard	クリックしてこのダッシュボードに追加
+Coding agents running on cloud machines.	クラウドマシン上で動くコーディングエージェント。
+Comes from {provider}, where you sign in.	サインイン元の {provider} から取得されています。
+Compliance	コンプライアンス
+Config as Code	コードとしての設定
+Configure	設定
+Connected	接続済み
+Connected accounts	連携アカウント
+Controls, the evidence for them and the gaps.	コントロール、その証跡、不足している点。
+Copy	コピー
+Cost graph	コストグラフ
+Cost graphs saved by name.	名前を付けて保存したコストグラフ。
+Cost reports the assistant builds from a description.	説明からアシスタントが作成するコストレポート。
+Costs	コスト
+Create dashboard	ダッシュボードを作成
+Create organization	組織を作成
+Custom graph	カスタムグラフ
+DNS only	DNSのみ
+Dashboard	ダッシュボード
+Dashboard name…	ダッシュボード名…
+Dashboards	ダッシュボード
+Declare an incident, follow its timeline and write the postmortem.	インシデントを宣言し、タイムラインを追い、ポストモーテムを書きます。
+Default	デフォルト
+Delete	削除
+Delete account	アカウントを削除
+Delivery	配信
+Disabled	無効
+Domains	ドメイン
+Download PDF	PDF をダウンロード
+Each project's environment variables, committed as references.	各プロジェクトの環境変数を、参照としてコミットします。
+Edit	編集
+Email	メールアドレス
+Enabled	有効
+Engine	エンジン
+Env diff	環境差分
+Environment files	環境ファイル
+Environments	環境
+Every DNS zone and record, with takeover risks flagged.	すべての DNS ゾーンとレコード。乗っ取りリスクも表示します。
+Every resource that appeared, changed or disappeared.	追加、変更、削除されたすべてのリソース。
+Everything that is wrong right now, readable from across the room.	今起きている問題をすべて、離れた場所からでも読み取れます。
+Everything tied to someone who is leaving, with a way to revoke each.	退職する人に紐づくすべてのものと、それぞれを取り消す手段。
+Expiring	期限切れ間近
+External ID	外部ID
+Fan-out	ファンアウト
+First name	名
+Forecast	予測
+Freezes, expiries, scheduled runs and incidents on one calendar.	凍結、期限、スケジュール実行、インシデントを1つのカレンダーに。
+General	一般
+Graph	グラフ
+Graphs, budgets and savings for your cloud spend.	クラウド支出のグラフ、予算、節約額。
+Heartbeats	ハートビート
+Home	ホーム
+How close each account is to its provider limits.	各アカウントがプロバイダーの上限にどこまで近づいているか。
+How much of your clusters' cost bought capacity you used.	クラスターのコストのうち、実際に使った容量に対する割合。
+How often, how fast and how safely you ship.	リリースの頻度、速さ、安全性。
+How your resources are wired together, and what depends on what.	リソース同士のつながりと依存関係を確認できます。
+ID	ID
+IaC	IaC
+Incident response	インシデント対応
+Incidents	インシデント
+Incidents, status pages, runbooks and the calendar.	インシデント、ステータスページ、ランブック、カレンダー。
+Infrastructure	インフラストラクチャ
+Install shell command	シェルコマンドをインストール
+Instance types and list prices compared across providers.	プロバイダー間でインスタンスタイプと定価を比較します。
+Invoices	請求書
+Invoices for the cloud spend you bill on to customers.	顧客に再請求するクラウド支出の請求書。
+Just-in-time access	ジャストインタイムアクセス
+Known vulnerabilities, next to what is running them.	既知の脆弱性を、それが動作しているものと並べて表示します。
+Kubernetes efficiency	Kubernetes 効率
+Language	言語
+Last 30 days	過去 30 日間
+Last name	姓
+Last sign-in	最終サインイン
+Last synced	最終同期
+Loading…	読み込み中…
+Local	ローカル
+Local resources	ローカルリソース
+Logs	ログ
+Logs from several resources in one searchable pane.	複数のリソースのログを、検索できる1つの画面に。
+Logs, alerts, probes and SLOs.	ログ、アラート、プローブ、SLOs。
+Manage accounts	アカウントを管理
+Manual	手動
+Member since	登録日
+Migration estimates	移行の見積もり
+Needs a cloud organization	クラウド組織が必要です
+No accounts connected yet.	接続済みのアカウントはまだありません。
+No cost data for this period	この期間のコストデータはありません
+No resources synced yet.	同期されたリソースはまだありません。
+Notifications	通知
+Objectives, error budgets and burn-rate alerts.	目標、エラーバジェット、バーンレートアラート。
+Observability	オブザーバビリティ
+Offboarding	オフボーディング
+One command across many hosts, with the odd one out diffed.	複数のホストで1つのコマンドを実行し、異なるものを差分表示します。
+Organization	組織
+Organization ID	組織 ID
+Overview	概要
+Permanently delete your personal user account and revoke all active sessions.	個人ユーザーアカウントを完全に削除し、すべてのアクティブなセッションを取り消します。
+Pin resources, cost graphs, budgets and notes from any app to one grid.	あらゆるアプリのリソース、コストグラフ、予算、メモを1つのグリッドにピン留めできます。
+Pinned	ピン留め済み
+Pinned resource	ピン留めリソース
+Pipelines on every push and pull request.	プッシュとプルリクエストごとに実行されるパイプライン。
+Posture	ポスチャー
+Posture, vulnerabilities, compliance and access.	ポスチャ、脆弱性、コンプライアンス、アクセス。
+Price catalog	価格カタログ
+Probes	プローブ
+Profile	プロフィール
+Protect your account with TOTP or passkey verification.	TOTPまたはパスキー認証でアカウントを保護します。
+Proxied	プロキシ済み
+Public pages that show the state of your probes.	プローブの状態を表示する公開ページ。
+Quantum readiness	量子対応状況
+Query monitors	クエリモニター
+Quotas	割り当て
+Region	リージョン
+Reports	レポート
+Resource ID	リソース ID
+Resource reports	リソースレポート
+Resources grouped into the services you run, graded against your own bar.	稼働中のサービスごとにリソースをまとめ、独自の基準で評価します。
+Resources will appear after the first sync.	最初の同期後にリソースが表示されます。
+Roles	ロール
+Roles granted for a set time, with an approver.	承認者付きで、期間を限定して付与するロール。
+Run	実行
+Runbooks	ランブック
+Running graph…	グラフを実行中…
+SLOs	SLO
+SSH Keys	SSH キー
+Save	保存
+Save changes	変更を保存
+Saved tables of resources with the columns you choose.	選択した列でリソースを表にして保存します。
+Schedule delivery	配信をスケジュール
+Scheduled SQL queries with a threshold and an alert.	しきい値とアラートを設定した、スケジュール実行の SQL クエリ。
+Scripts that act across all your accounts.	すべてのアカウントにまたがって動作するスクリプト。
+Search apps and tools...	アプリやツールを検索…
+Search apps and tools…	アプリとツールを検索…
+Search plugins...	プラグインを検索…
+Search plugins…	プラグインを検索...
+Search sections or resources...	セクションまたはリソースを検索...
+Security	セキュリティ
+Security checks across your accounts, ranked by severity.	アカウント全体のセキュリティチェックを重大度順に表示します。
+Select a cloud organization	クラウド組織を選択
+Services	サービス
+Set as organization default	組織のデフォルトに設定
+Set as personal default	個人のデフォルトに設定
+Settings	設定
+Share	共有
+Short-lived copies of an environment, made from a template.	テンプレートから作る、短期間だけ使う環境のコピー。
+Show	表示
+Sign in to a cloud organization to use this app.	このアプリを使うには、クラウド組織にサインインしてください。
+Sign in to a cloud organization to use this tool.	このツールを使用するにはクラウド組織にサインインしてください。
+Sign in to cloud	クラウドにサインイン
+Sign out	サインアウト
+Spend, budgets, reports and invoices.	支出、予算、レポート、請求書。
+Status pages	ステータスページ
+Synced	同期済み
+Tag Policy	タグポリシー
+Team	チーム
+The address you sign in with.	サインインに使用しているアドレスです。
+Threshold rules on the metrics we collect.	収集したメトリクスに対するしきい値ルール。
+Total	合計
+Trusted SSH Hosts	信頼済みSSHホスト
+Two accounts compared side by side.	2つのアカウントを並べて比較します。
+Two-factor authentication	二要素認証
+Uptime and latency checks from outside your infrastructure.	インフラの外部からの稼働状況とレイテンシーの確認。
+Usage	使用量
+Verified	確認済み
+Vulnerabilities	脆弱性
+Wallboard	ウォールボード
+What Terraform manages, what drifted and what it does not know about.	Terraform が管理しているもの、ドリフトしたもの、把握していないもの。
+What is recoverable, and how old the newest backup is.	復旧可能なものと、最新バックアップの経過時間。
+What your services would cost on another provider.	サービスを別のプロバイダーで運用した場合のコスト。
+Where RSA and elliptic-curve cryptography is used, most urgent first.	RSA と楕円曲線暗号が使われている場所を、緊急度の高い順に表示します。
+Who has access to what, with stale and unowned access flagged.	誰が何にアクセスできるか。古いアクセスや所有者不明のアクセスも表示します。
+Workflows	ワークフロー
+Your personal account. These settings follow you across every organization you belong to.	個人アカウント。これらの設定は、所属するすべての組織に適用されます。
+account	アカウント
+apps	アプリ
+changes	変更
+down	減少
+failed	失敗
+members	メンバー
+name	名前
+of	/
+or enter credentials manually	または認証情報を手動で入力
+pending	保留中
+range	範囲
+resource	リソース
+settings	設定
+team	チーム
+up	増加
+usage	使用量
+used	使用済み
+↑↓ navigate	↑↓ 移動
+↵ open	↵ 開く
+⚠ Alert	⚠ アラート
+The language of the app on this device. Anything not translated yet falls back to English.	このデバイスでのアプリの言語。まだ翻訳されていない部分は英語で表示されます。
+Search sections or resources...	セクションまたはリソースを検索...
+Update credentials	認証情報を更新
+Export to Terraform	Terraformにエクスポート
+Rename	名前を変更
+No resources synced yet.	同期されたリソースはまだありません。
+Resources will appear after the first sync.	最初の同期後にリソースが表示されます。
+EC2 Instance	EC2インスタンス
+EC2 Instances	EC2インスタンス
+Lambda Function	Lambda関数
+Lambda Functions	Lambda関数
+ECS Service	ECSサービス
+ECS Services	ECSサービス
+EKS Cluster	EKSクラスター
+EKS Clusters	EKSクラスター
+App Runner Service	App Runner サービス
+App Runner Services	App Runner サービス
+Auto Scaling Group	Auto Scaling グループ
+Auto Scaling Groups	Auto Scaling グループ
+Batch Job Queue	バッチジョブキュー
+Batch Job Queues	バッチジョブキュー
+S3 Bucket	S3 バケット
+S3 Buckets	S3 バケット
+EBS Volume	EBSボリューム
+EBS Volumes	EBSボリューム
+EFS File System	EFSファイルシステム
+EFS File Systems	EFSファイルシステム
+RDS Instance	RDS インスタンス
+RDS Instances	RDS インスタンス
+Aurora Cluster	Aurora クラスター
+Aurora Clusters	Aurora クラスター
+DynamoDB Table	DynamoDBテーブル
+DynamoDB Tables	DynamoDBテーブル
+ElastiCache Cluster	ElastiCacheクラスター
+ElastiCache Clusters	ElastiCacheクラスター
+ElastiCache Serverless Caches	ElastiCache Serverless Cache
+Redshift Cluster	Redshift クラスター
+Redshift Clusters	Redshift クラスター
+OpenSearch Domain	OpenSearch ドメイン
+OpenSearch Domains	OpenSearch ドメイン
+Neptune Cluster	Neptune クラスター
+Neptune Clusters	Neptune クラスター
+DocumentDB Cluster	DocumentDBクラスター
+DocumentDB Clusters	DocumentDBクラスター
+DB Subnet Group	DBサブネットグループ
+DB Subnet Groups	DBサブネットグループ
+VPCs	VPC
+Subnet	サブネット
+Subnets	サブネット
+Route Table	ルートテーブル
+Route Tables	ルートテーブル
+Security Group	セキュリティグループ
+Security Groups	セキュリティグループ
+Load Balancer	ロードバランサー
+Load Balancers	ロードバランサー
+Classic Load Balancers	Classic Load Balancer
+Target Group	ターゲットグループ
+Target Groups	ターゲットグループ
+NAT Gateway	NAT ゲートウェイ
+NAT Gateways	NAT ゲートウェイ
+Elastic IPs	Elastic IP
+Route 53 Hosted Zone	Route 53 ホストゾーン
+Route 53 Hosted Zones	Route 53 ホストゾーン
+Route 53 Record	Route 53 レコード
+Route 53 Records	Route 53 レコード
+CloudFront Distribution	CloudFront ディストリビューション
+CloudFront Distributions	CloudFront ディストリビューション
+API Gateways	API Gateway
+Internet Gateway	インターネットゲートウェイ
+Internet Gateways	インターネットゲートウェイ
+SQS Queue	SQS キュー
+SQS Queues	SQS キュー
+SNS Topic	SNS トピック
+SNS Topics	SNS トピック
+EventBridge Rule	EventBridgeルール
+EventBridge Rules	EventBridgeルール
+Kinesis Stream	Kinesis ストリーム
+Kinesis Streams	Kinesis ストリーム
+MSK Cluster	MSK クラスター
+MSK Clusters	MSK クラスター
+MQ Broker	MQ ブローカー
+MQ Brokers	MQ ブローカー
+ECR Repository	ECRリポジトリ
+ECR Repositories	ECRリポジトリ
+IAM User	IAMユーザー
+IAM Users	IAMユーザー
+IAM Role	IAMロール
+IAM Roles	IAMロール
+Secret	シークレット
+Secrets	シークレット
+SSM Parameter	SSM パラメーター
+SSM Parameters	SSM パラメーター
+ACM Certificate	ACM証明書
+ACM Certificates	ACM証明書
+WAF Web ACLs	WAF Web ACL
+CodeBuild Project	CodeBuild プロジェクト
+CodeBuild Projects	CodeBuild プロジェクト
+CodePipelines	CodePipeline
+CloudFormation Stack	CloudFormation スタック
+CloudFormation Stacks	CloudFormation スタック
+CloudWatch Alarm	CloudWatch アラーム
+CloudWatch Alarms	CloudWatch アラーム
+CloudWatch Log Group	CloudWatch ロググループ
+CloudWatch Log Groups	CloudWatch ロググループ
+Glue Database	Glue データベース
+Glue Databases	Glue データベース
+CloudTrail Trail	CloudTrail トレイル
+CloudTrail Trails	CloudTrail トレイル
+SageMaker Endpoint	SageMaker エンドポイント
+SageMaker Endpoints	SageMaker エンドポイント
+Bedrock Model	Bedrock モデル
+Bedrock Models	Bedrock モデル
+Route 53 Health Check	Route 53 ヘルスチェック
+Route 53 Health Checks	Route 53 ヘルスチェック
+Cognito User Pool	Cognito ユーザープール
+Cognito User Pools	Cognito ユーザープール
+Backup Vault	バックアップボールト
+Backup Vaults	バックアップボールト
+KMS Key	KMSキー
+KMS Keys	KMSキー
+EC2 Key Pair	EC2 キーペア
+EC2 Key Pairs	EC2 キーペア
+IAM Server Certificate	IAM サーバー証明書
+IAM Server Certificates	IAM サーバー証明書
+Transfer Family Server	Transfer Family サーバー
+Transfer Family Servers	Transfer Family サーバー
+API Gateway Custom Domain	API Gateway カスタムドメイン
+API Gateway Custom Domains	API Gateway カスタムドメイン
+Zone	ゾーン
+Zones	ゾーン
+DNS Record	DNSレコード
+DNS Records	DNSレコード
+Worker	ワーカー
+Workers	ワーカー
+R2 Bucket	R2 バケット
+R2 Buckets	R2 バケット
+KV Namespace	KV名前空間
+KV Namespaces	KV名前空間
+Queue	キュー
+Queues	キュー
+Tunnel	トンネル
+Tunnels	トンネル
+SSL Certificate	SSL 証明書
+SSL Certificates	SSL 証明書
+Page Rule	ページルール
+Page Rules	ページルール
+WAF Custom Rule	WAFカスタムルール
+WAF Custom Rules	WAFカスタムルール
+Access Application	アクセスアプリケーション
+Access Applications	アクセスアプリケーション
+Access Policy	アクセスポリシー
+Access Policies	アクセスポリシー
+Worker Route	ワーカールート
+Worker Routes	ワーカールート
+Custom Hostname	カスタムホスト名
+Custom Hostnames	カスタムホスト名
+Hyperdrive Configs	Hyperdrive 設定
+Email Routing Rule	メールルーティングルール
+Email Routing Rules	メールルーティングルール
+Waiting Room	ウェイティングルーム
+Waiting Rooms	ウェイティングルーム
+Spectrum Application	Spectrum アプリケーション
+Spectrum Applications	Spectrum アプリケーション
+Logpush Job	Logpush ジョブ
+Logpush Jobs	Logpush ジョブ
+Workers AI Model	Workers AIモデル
+Workers AI Models	Workers AIモデル
+Rate Limiting Rule	レート制限ルール
+Rate Limiting Rules	レート制限ルール
+Redirect Rule	リダイレクトルール
+Redirect Rules	リダイレクトルール
+Cache Rule	キャッシュルール
+Cache Rules	キャッシュルール
+IP Access Rule	IPアクセスルール
+IP Access Rules	IPアクセスルール
+Turnstile Widget	Turnstileウィジェット
+Turnstile Widgets	Turnstileウィジェット
+Health Check	ヘルスチェック
+Health Checks	ヘルスチェック
+Notification Policy	通知ポリシー
+Notification Policies	通知ポリシー
+Vectorize Index	Vectorizeインデックス
+Vectorize Indexes	Vectorizeインデックス
+AI Gateways	AI Gateway
+Durable Object Namespace	Durable Objectネームスペース
+Durable Object Namespaces	Durable Objectネームスペース
+Workflow	ワークフロー
+Workflows	ワークフロー
+Secrets Store Secret	Secrets Store シークレット
+Secrets Store Secrets	Secrets Store シークレット
+Basin Stream	Basin ストリーム
+Basin Streams	Basin ストリーム
+Basin Sink	Basin シンク
+Basin Sinks	Basin シンク
+Basin Table	Basin テーブル
+Basin Tables	Basin テーブル
+Analytics Engine Dataset	Analytics Engine データセット
+Analytics Engine Datasets	Analytics Engine データセット
+Project	プロジェクト
+Projects	プロジェクト
+DOKS Cluster	DOKSクラスター
+DOKS Clusters	DOKSクラスター
+Managed Database	マネージドデータベース
+Managed Databases	マネージドデータベース
+Database user	データベースユーザー
+DB Users	DBユーザー
+Spaces Bucket	Spaces バケット
+Spaces Buckets	Spaces バケット
+Container Registry	コンテナレジストリ
+Container Registries	コンテナレジストリ
+Domain	ドメイン
+Domains	ドメイン
+Volume	ボリューム
+Volumes	ボリューム
+Reserved IP	予約済み IP
+Reserved IPs	予約済み IP
+VPC Peering	VPC ピアリング
+VPC Peerings	VPC ピアリング
+Firewall	ファイアウォール
+Firewalls	ファイアウォール
+Certificate	証明書
+Certificates	証明書
+CDN Endpoint	CDNエンドポイント
+CDN Endpoints	CDNエンドポイント
+App	アプリ
+Apps	アプリ
+Autoscale Pool	オートスケールプール
+Autoscale Pools	オートスケールプール
+Uptime Check	稼働チェック
+Uptime Checks	稼働チェック
+Snapshot	スナップショット
+Snapshots	スナップショット
+Image	イメージ
+Images	イメージ
+NFS Share	NFS 共有
+NFS Shares	NFS 共有
+Agent	エージェント
+Agents	エージェント
+Knowledge Base	ナレッジベース
+Knowledge Bases	ナレッジベース
+Inference Router	推論ルーター
+Inference Routers	推論ルーター
+Dedicated Inference	専有推論
+Dedicated Inferences	専有推論
+Batch Inference Job	バッチ推論ジョブ
+Batch Inference Jobs	バッチ推論ジョブ
+Model API Key	モデル API キー
+Model API Keys	モデル API キー
+Endpoint Access Key	エンドポイントアクセスキー
+Endpoint Access Keys	エンドポイントアクセスキー
+Container	コンテナ
+Containers	コンテナ
+Network	ネットワーク
+Networks	ネットワーク
+VM Instance	VMインスタンス
+VM Instances	VMインスタンス
+Persistent Disk	永続ディスク
+Persistent Disks	永続ディスク
+Instance Template	インスタンステンプレート
+Instance Templates	インスタンステンプレート
+Instance Group	インスタンスグループ
+Instance Groups	インスタンスグループ
+GKE Cluster	GKEクラスター
+GKE Clusters	GKEクラスター
+Cloud SQL Instance	Cloud SQL インスタンス
+Cloud SQL Instances	Cloud SQL インスタンス
+Spanner Instance	Spanner インスタンス
+Spanner Instances	Spanner インスタンス
+Spanner Database	Spanner データベース
+Databases	データベース
+Spanner Backup	Spanner バックアップ
+Backups	バックアップ
+Bigtable Instance	Bigtable インスタンス
+Bigtable Instances	Bigtable インスタンス
+Firestore Database	Firestore データベース
+Firestore Databases	Firestore データベース
+Memorystore Redis Instances	Memorystore Redis インスタンス
+Memorystore Valkey Instances	Memorystore Valkey インスタンス
+AlloyDB Cluster	AlloyDBクラスター
+AlloyDB Clusters	AlloyDBクラスター
+AlloyDB Instance	AlloyDBインスタンス
+AlloyDB Instances	AlloyDBインスタンス
+Cloud Storage Bucket	Cloud Storage バケット
+Cloud Storage Buckets	Cloud Storage バケット
+Filestore Instance	Filestore インスタンス
+Filestore Instances	Filestore インスタンス一覧
+Pub/Sub Topic	Pub/Sub トピック
+Pub/Sub Topics	Pub/Sub トピック
+Pub/Sub Subscription	Pub/Sub サブスクリプション
+Pub/Sub Subscriptions	Pub/Sub サブスクリプション
+Cloud Run Service	Cloud Run サービス
+Cloud Run Services	Cloud Run サービス
+Cloud Run Job	Cloud Runジョブ
+Cloud Run Jobs	Cloud Runジョブ
+App Engine Service	App Engine サービス
+App Engine Services	App Engine サービス
+VPC Network	VPCネットワーク
+VPC Networks	VPCネットワーク
+Static IP	静的 IP
+Static IPs	静的 IP
+Cloud Routers	Cloud Router
+Cloud NATs	Cloud NAT
+Cloud Armor Policy	Cloud Armor ポリシー
+Cloud Armor Policies	Cloud Armor ポリシー
+Backend Service	バックエンドサービス
+Backend Services	バックエンドサービス
+Forwarding Rule	転送ルール
+Forwarding Rules	転送ルール
+SSL Policy	SSL ポリシー
+SSL Policies	SSL ポリシー
+Certificate Manager Certificate	Certificate Manager 証明書
+Certificate Manager Certificates	Certificate Manager 証明書
+CA Pool	CA プール
+CA Pools	CA プール
+Certificate Authority	認証局
+Certificate Authorities	認証局
+Cloud DNS Zone	Cloud DNS ゾーン
+Cloud DNS Zones	Cloud DNS ゾーン
+DNS Record Set	DNSレコードセット
+DNS Record Sets	DNSレコードセット
+BigQuery Dataset	BigQuery データセット
+BigQuery Datasets	BigQuery データセット
+BigQuery Table	BigQuery テーブル
+Tables	テーブル
+Dataflow Job	Dataflowジョブ
+Dataflow Jobs	Dataflowジョブ
+Cloud Build Trigger	Cloud Build トリガー
+Cloud Build Triggers	Cloud Build トリガー
+Cloud Deploy Pipeline	Cloud Deploy パイプライン
+Cloud Deploy Pipelines	Cloud Deploy パイプライン
+Cloud Scheduler Job	Cloud Scheduler ジョブ
+Cloud Scheduler Jobs	Cloud Scheduler ジョブ
+Cloud Tasks Queue	Cloud Tasks キュー
+Cloud Tasks Queues	Cloud Tasks キュー
+Composer Environment	Composer環境
+Composer Environments	Composer環境
+Vertex AI Endpoint	Vertex AIエンドポイント
+Vertex AI Endpoints	Vertex AIエンドポイント
+Gemini Model	Gemini モデル
+Gemini Models	Gemini モデル
+Artifact Registry Repository	Artifact Registry リポジトリ
+Artifact Registry Repositories	Artifact Registry リポジトリ
+Service Account	サービスアカウント
+Service Accounts	サービスアカウント
+Secret Manager Secret	Secret Manager シークレット
+Secret Manager Secrets	Secret Manager シークレット
+KMS Key Ring	KMSキーリング
+KMS Key Rings	KMSキーリング
+Log Sink	ログシンク
+Log Sinks	ログシンク
+Alert Policy	アラートポリシー
+Alert Policies	アラートポリシー
+Server	サーバー
+Servers	サーバー
+Floating IP	フローティングIP
+Floating IPs	フローティングIP
+Primary IP	プライマリ IP
+Primary IPs	プライマリ IP
+SSH Key	SSH キー
+SSH Keys	SSH キー
+Placement Group	配置グループ
+Placement Groups	配置グループ
+DNS Zone	DNSゾーン
+DNS Zones	DNSゾーン
+Storage Boxs	Storage Box
+Kafka Cluster	Kafkaクラスター
+Kafka Clusters	Kafkaクラスター
+Topic	トピック
+Topics	トピック
+Consumer Group	コンシューマーグループ
+Consumer Groups	コンシューマーグループ
+Kubernetes Cluster	Kubernetesクラスター
+Kubernetes Clusters	Kubernetesクラスター
+Namespaces	Namespace
+Node	ノード
+Nodes	ノード
+Pods	Pod
+Deployment	デプロイメント
+Deployments	デプロイメント
+Service	サービス
+Services	サービス
+StatefulSets	StatefulSet
+Job	ジョブ
+Jobs	ジョブ
+Ingresses	Ingress
+Linodes	Linode
+Node Pool	ノードプール
+Node Pools	ノードプール
+Bucket	バケット
+Buckets	バケット
+Billing Account	請求アカウント
+Billing Accounts	請求アカウント
+Invoice	請求書
+Invoices	請求書
+Memcached Instance	Memcached インスタンス
+Memcached Instances	Memcached インスタンス
+MongoDB Database	MongoDB データベース
+MongoDB Databases	MongoDB データベース
+Organization	組織
+Organizations	組織
+Cluster	クラスター
+Clusters	クラスター
+Flex Cluster	Flex クラスター
+Flex Clusters	Flex クラスター
+Database User	データベースユーザー
+Database Users	データベースユーザー
+IP Access List Entry	IP アクセスリストのエントリ
+IP Access List	IP アクセスリスト
+Backup Snapshot	バックアップスナップショット
+Backup Snapshots	バックアップスナップショット
+Backup Policy	バックアップポリシー
+Backup Policies	バックアップポリシー
+Alert	アラート
+Alerts	アラート
+Alert Configuration	アラート設定
+Alert Configurations	アラート設定
+Search Index	検索インデックス
+Search Indexes	検索インデックス
+Online Archive	オンラインアーカイブ
+Online Archives	オンラインアーカイブ
+Private Endpoint Service	プライベートエンドポイントサービス
+Private Endpoint Services	プライベートエンドポイントサービス
+MySQL Database	MySQL データベース
+MySQL Databases	MySQL データベース
+SQL Server Database	SQL Server データベース
+SQL Server Databases	SQL Server データベース
+Branch	ブランチ
+Branches	ブランチ
+Endpoint	エンドポイント
+Endpoints	エンドポイント
+Database	データベース
+Role	ロール
+Roles	ロール
+Data API	データAPI
+Data APIs	データAPI
+Credential	認証情報
+Credentials	認証情報
+Function	関数
+Functions	関数
+Auth	認証
+OAuth Provider	OAuth プロバイダー
+OAuth Providers	OAuth プロバイダー
+Trusted Domain	信頼済みドメイン
+Trusted Domains	信頼済みドメイン
+APM Application	APM アプリケーション
+APM Applications	APM アプリケーション
+Browser Application	ブラウザアプリケーション
+Browser Applications	ブラウザアプリケーション
+Host	ホスト
+Hosts	ホスト
+Synthetic Monitor	シンセティックモニター
+Synthetic Monitors	シンセティックモニター
+Dashboard	ダッシュボード
+Dashboards	ダッシュボード
+Workload	ワークロード
+Workloads	ワークロード
+Alert Condition	アラート条件
+Alert Conditions	アラート条件
+Customer	顧客
+Customers	顧客
+Billable Metric	課金対象メトリクス
+Billable Metrics	課金対象メトリクス
+Tenancy	テナンシー
+Tenancies	テナンシ
+Compartment	コンパートメント
+Compartments	コンパートメント
+Compute Instance	コンピュートインスタンス
+Compute Instances	コンピュートインスタンス
+Boot Volume	ブートボリューム
+Boot Volumes	ブートボリューム
+Block Volume	ブロックボリューム
+Block Volumes	ブロックボリューム
+VCNs	VCN
+Security List	セキュリティリスト
+Security Lists	セキュリティリスト
+Autonomous Databases	Autonomous Database
+OKE Cluster	OKE クラスター
+OKE Clusters	OKE クラスター
+Budget	予算
+Budgets	予算
+Budget Alert Rule	予算アラートルール
+Budget Alert Rules	予算アラートルール
+Managed Kubernetes	マネージド Kubernetes
+Object Storage Bucket	オブジェクトストレージバケット
+Object Storage Buckets	オブジェクトストレージバケット
+Private Network	プライベートネットワーク
+Private Networks	プライベートネットワーク
+Gateway	ゲートウェイ
+Gateways	ゲートウェイ
+Public Cloud Load Balancer	Public Cloud ロードバランサー
+Public Cloud Load Balancers	Public Cloud ロードバランサー
+Volume Snapshot	ボリュームスナップショット
+Volume Snapshots	ボリュームスナップショット
+PostgreSQL Database	PostgreSQL データベース
+PostgreSQL Databases	PostgreSQL データベース
+Schema	スキーマ
+Schemas	スキーマ
+Redis Instance	Redis インスタンス
+Redis Instances	Redis インスタンス
+Kapsule Cluster	Kapsule クラスター
+Kapsule Clusters	Kapsule クラスター
+Flexible IPs	Flexible IP
+Serverless Container	サーバーレスコンテナ
+Serverless Containers	サーバーレスコンテナ
+Serverless Function	サーバーレス関数
+Serverless Functions	サーバーレス関数
+Registry Namespace	レジストリ名前空間
+Registry Namespaces	レジストリ名前空間
+Team	チーム
+Teams	チーム
+Release	リリース
+Releases	リリース
+Issues	Issue
+Client Key (DSN)	クライアントキー（DSN）
+Client Keys (DSN)	クライアントキー（DSN）
+Monitor	モニター
+Monitors	モニター
+Cron Monitor	Cron モニター
+Cron Monitors	Cron モニター
+Uptime Monitor	稼働監視モニター
+Uptime Monitors	稼働監視モニター
+SSH Server	SSH サーバー
+SSH Servers	SSH サーバー
+Tailnets	Tailnet
+Device	デバイス
+Devices	デバイス
+User	ユーザー
+Users	ユーザー
+User invite	ユーザー招待
+User invites	ユーザー招待
+Key	キー
+Keys	キー
+Webhooks	Webhook
+Posture integration	ポスチャー連携
+Posture integrations	ポスチャー連携
+SQL Warehouse	SQL ウェアハウス
+SQL Warehouses	SQL ウェアハウス
+Pipeline	パイプライン
+Pipelines	パイプライン
+Cluster Policy	クラスターポリシー
+Cluster Policies	クラスターポリシー
+Node Type	ノードタイプ
+Node Types	ノードタイプ
+Workspace Object	ワークスペースオブジェクト
+Workspace Objects	ワークスペースオブジェクト
+Git Folder	Gitフォルダー
+Git Folders	Gitフォルダー
+AI/BI Dashboard	AI/BIダッシュボード
+AI/BI Dashboards	AI/BIダッシュボード
+SQL Query	SQL クエリ
+SQL Queries	SQL クエリ
+Catalog	カタログ
+Catalogs	カタログ
+Table	テーブル
+Registered Model	登録済みモデル
+Registered Models	登録済みモデル
+Model Version	モデルバージョン
+Model Versions	モデルバージョン
+Model Serving Endpoint	モデルサービングエンドポイント
+Model Serving Endpoints	モデルサービングエンドポイント
+Vector Search Endpoint	Vector Searchエンドポイント
+Vector Search Endpoints	Vector Searchエンドポイント
+Vector Search Index	Vector Searchインデックス
+Vector Search Indexes	Vector Searchインデックス
+Secret Scope	シークレットスコープ
+Secret Scopes	シークレットスコープ
+Lakebase Project	Lakebase プロジェクト
+Lakebase Projects	Lakebase プロジェクト
+Lakebase Branch	Lakebase ブランチ
+Lakebase Branches	Lakebase ブランチ
+Account	アカウント
+Accounts	アカウント
+Warehouse	ウェアハウス
+Warehouses	ウェアハウス
+Resource Monitor	リソースモニター
+Resource Monitors	リソースモニター
+Task	タスク
+Tasks	タスク
+Pipe	パイプ
+Pipes	パイプ
+Dynamic Table	動的テーブル
+Dynamic Tables	動的テーブル
+Build	ビルド
+Builds	ビルド
+Project Token	プロジェクトトークン
+Project Tokens	プロジェクトトークン
+Trust Relationship	信頼関係
+Trust Relationships	信頼関係
+Registry Image	レジストリイメージ
+Registry Images	レジストリイメージ
+GitHub Actions Repository	GitHub Actions リポジトリ
+GitHub Actions Repositories	GitHub Actions リポジトリ
+CKS Cluster	CKS クラスター
+CKS Clusters	CKS クラスター
+Instance Type	インスタンスタイプ
+Instance Types	インスタンスタイプ
+Object Storage Access Key	Object Storage アクセスキー
+Object Storage Access Keys	Object Storage アクセスキー
+Group	グループ
+Groups	グループ
+Database Instance	データベースインスタンス
+Database Instances	データベースインスタンス
+Location	ロケーション
+Locations	ロケーション
+API Token	API トークン
+API Tokens	API トークン
+Organization Member	組織メンバー
+Organization Members	組織メンバー
+Organization Invite	組織招待
+Organization Invites	組織招待
+Password	パスワード
+Passwords	パスワード
+Postgres Role	Postgres ロール
+Postgres Roles	Postgres ロール
+Deploy Request	デプロイリクエスト
+Deploy Requests	デプロイリクエスト
+Backup	バックアップ
+Subscription	サブスクリプション
+Subscriptions	サブスクリプション
+Transit Gateways	Transit Gateway
+Private Service Connect Endpoint	Private Service Connect エンドポイント
+Private Service Connect Endpoints	Private Service Connect エンドポイント
+ACL Rule	ACL ルール
+ACL Rules	ACL ルール
+ACL Role	ACL ロール
+ACL Roles	ACL ロール
+ACL User	ACL ユーザー
+ACL Users	ACL ユーザー
+Cloud Account	クラウドアカウント
+Cloud Accounts	クラウドアカウント
+Resource Group	リソースグループ
+Resource Groups	リソースグループ
+Virtual Machine	仮想マシン
+Virtual Machines	仮想マシン
+Managed Disk	マネージドディスク
+Managed Disks	マネージドディスク
+Virtual Network	仮想ネットワーク
+Virtual Networks	仮想ネットワーク
+AKS Cluster	AKSクラスター
+AKS Clusters	AKSクラスター
+SQL Database	SQL データベース
+SQL Databases	SQL データベース
+Cosmos DB Account	Cosmos DBアカウント
+Cosmos DB Accounts	Cosmos DBアカウント
+Storage Account	ストレージアカウント
+Storage Accounts	ストレージアカウント
+Function Apps	Function App
+App Services	App Service
+App Service Plan	App Service プラン
+App Service Plans	App Service プラン
+Container Instance	コンテナインスタンス
+Container Instances	コンテナインスタンス
+Key Vaults	Key Vault
+Redis Cache	Redis キャッシュ
+Redis Caches	Redis キャッシュ
+Service Bus Namespace	Service Bus 名前空間
+Service Bus Namespaces	Service Bus 名前空間
+Private DNS Zone	プライベート DNS ゾーン
+Private DNS Zones	プライベート DNS ゾーン
+Network Security Group	ネットワークセキュリティグループ
+Network Security Groups	ネットワークセキュリティグループ
+Public IP Address	パブリック IP アドレス
+Public IP Addresses	パブリック IP アドレス
+PostgreSQL Flexible Servers	PostgreSQL Flexible Server
+MySQL Flexible Servers	MySQL Flexible Server
+Event Hub Namespace	Event Hubネームスペース
+Event Hub Namespaces	Event Hubネームスペース
+Application Gateways	Application Gateway
+Log Analytics Workspace	Log Analytics ワークスペース
+Log Analytics Workspaces	Log Analytics ワークスペース
+Managed Identity	マネージド ID
+Managed Identities	マネージド ID
+App Registration	アプリ登録
+App Registrations	アプリ登録
+Container Apps Environment	Container Appsエンバイロメント
+Container Apps Environments	Container Appsエンバイロメント
+Container Apps Job	Container Appsジョブ
+Container Apps Jobs	Container Appsジョブ
+Managed Rediss	Managed Redis
+AI Services Account	AI Servicesアカウント
+AI Services Accounts	AI Servicesアカウント
+Key Vault Key	Key Vault キー
+Key Vault Keys	Key Vault キー
+Front Door Profile	Front Door プロファイル
+Front Door Profiles	Front Door プロファイル
+Front Door Endpoint	Front Door エンドポイント
+Front Door Endpoints	Front Door エンドポイント
+Front Door Custom Domain	Front Door カスタムドメイン
+Front Door Custom Domains	Front Door カスタムドメイン
+Machine	マシン
+Machines	マシン
+IP Allocation	IP割り当て
+IP Allocations	IP割り当て
+Managed Postgress	Managed Postgres
+Copilot Seat	Copilot シート
+Copilot Seats	Copilot シート
+Larger Runner	ラージランナー
+Larger Runners	ラージランナー
+Self-Hosted Runner	セルフホスト型ランナー
+Self-Hosted Runners	セルフホスト型ランナー
+Actions Cache	Actions キャッシュ
+Actions Caches	Actions キャッシュ
+Cost Center	コストセンター
+Cost Centers	コストセンター
+Deploy Key	デプロイキー
+Deploy Keys	デプロイキー
+Member SSH Key	メンバー SSH キー
+Member SSH Keys	メンバー SSH キー
+Environment Variable	環境変数
+Environment Variables	環境変数
+Site	サイト
+Sites	サイト
+Deploy	デプロイ
+Deploys	デプロイ
+Form	フォーム
+Forms	フォーム
+Build Hook	ビルドフック
+Build Hooks	ビルドフック
+Deploy Notification	デプロイ通知
+Deploy Notifications	デプロイ通知
+Snippet	スニペット
+Snippets	スニペット
+Product Environment	プロダクト環境
+Product Environments	プロダクト環境
+Folder	フォルダー
+Folders	フォルダー
+Media Asset	メディアアセット
+Media Assets	メディアアセット
+Upload Preset	アップロードプリセット
+Upload Presets	アップロードプリセット
+Transformation	変換
+Transformations	変換
+Upload Mapping	アップロードマッピング
+Upload Mappings	アップロードマッピング
+Webhook Notification	Webhook 通知
+Webhook Notifications	Webhook 通知
+Context	コンテキスト
+Contexts	コンテキスト
+Context Variable	コンテキスト変数
+Context Variables	コンテキスト変数
+Project Variable	プロジェクト変数
+Project Variables	プロジェクト変数
+Schedule	スケジュール
+Schedules	スケジュール
+Runner Resource Class	ランナーリソースクラス
+Runner Resource Classes	ランナーリソースクラス
+API Key	API キー
+API Keys	API キー
+Member	メンバー
+Members	メンバー
+VMs	VM
+Disk	ディスク
+Disks	ディスク
+VPC Subnet	VPC サブネット
+VPC Subnets	VPC サブネット
+Reservation	予約
+Reservations	予約
+Model	モデル
+Models	モデル
+Environment	環境
+Environments	環境
+Training Project	トレーニングプロジェクト
+Training Projects	トレーニングプロジェクト
+Training Job	トレーニングジョブ
+Training Jobs	トレーニングジョブ
+OpenSearch Cluster	OpenSearch クラスター
+OpenSearch Clusters	OpenSearch クラスター
+Traffic Filter	トラフィックフィルター
+Traffic Filters	トラフィックフィルター
+Serverless Traffic Filter	サーバーレストラフィックフィルター
+Serverless Traffic Filters	サーバーレストラフィックフィルター
+Extension	拡張機能
+Extensions	拡張機能
+Message Batch	メッセージバッチ
+Message Batches	メッセージバッチ
+File	ファイル
+Files	ファイル
+Skill	スキル
+Skills	スキル
+Workspace	ワークスペース
+Workspaces	ワークスペース
+Workspace Member	ワークスペースメンバー
+Workspace Members	ワークスペースメンバー
+Invite	招待
+Invites	招待
+Rate Limit	レート制限
+Rate Limits	レート制限
+Cloud	クラウド
+Clouds	クラウド
+Compute Config	コンピュート設定
+Compute Configs	コンピュート設定一覧
+Transcript	文字起こし
+Transcripts	文字起こし
+Voice Agent	ボイスエージェント
+Voice Agents	ボイスエージェント
+Agent Session	エージェントセッション
+Agent Sessions	エージェントセッション
+Webhook Subscription	Webhook サブスクリプション
+Webhook Subscriptions	Webhook サブスクリプション
+LLM Gateway Model	LLM Gateway モデル
+LLM Gateway Models	LLM Gateway モデル
+Voice	音声
+Voices	音声
+Pronunciation Dictionary	発音辞書
+Pronunciation Dictionaries	発音辞書
+Phone Number	電話番号
+Phone Numbers	電話番号
+Dataset	データセット
+Datasets	データセット
+Fine-tuned Model	ファインチューニング済みモデル
+Fine-tuned Models	ファインチューニング済みモデル
+Embed Job	埋め込みジョブ
+Embed Jobs	埋め込みジョブ
+Batch	バッチ
+Batches	バッチ
+TCO Policy	TCO ポリシー
+TCO Policies	TCO ポリシー一覧
+Parsing Rule Group	パースルールグループ
+Parsing Rule Groups	パースルールグループ一覧
+Enrichment	エンリッチメント
+Enrichments	エンリッチメント
+Custom Enrichment	カスタムエンリッチメント
+Custom Enrichments	カスタムエンリッチメント
+Outbound Webhook	アウトバウンド Webhook
+Outbound Webhooks	アウトバウンド Webhook 一覧
+Quota Rule	クォータルール
+Quota Rules	クォータルール一覧
+Events2Metrics Rule	Events2Metrics ルール
+Events2Metrics Rules	Events2Metrics ルール一覧
+Team Member	チームメンバー
+Team Members	チームメンバー
+Billing Group	請求グループ
+Billing Groups	請求グループ
+Member Group	メンバーグループ
+Member Groups	メンバーグループ
+Repository Blocklist	リポジトリブロックリスト
+Repository Blocklists	リポジトリブロックリスト
+Downtime	ダウンタイム
+Downtimes	ダウンタイム
+SLOs	SLO
+Synthetic Test	Synthetic テスト
+Synthetic Tests	Synthetic テスト
+Application Key	アプリケーションキー
+Application Keys	アプリケーションキー
+Balance	残高
+Balances	残高
+Agent Configuration	エージェント構成
+Agent Configurations	エージェント構成
+Agent Variable	エージェント変数
+Agent Variables	エージェント変数
+Purchase	購入
+Purchases	購入
+Distribution Credential	配信認証情報
+Distribution Credentials	配信認証情報
+Session	セッション
+Sessions	セッション
+Playbook	プレイブック
+Playbooks	プレイブック
+Knowledge Note	ナレッジノート
+Knowledge Notes	ナレッジノート
+Automation	オートメーション
+Automations	オートメーション
+History Item	履歴項目
+History Items	履歴項目
+Knowledge Base Document	ナレッジベースドキュメント
+Knowledge Base Documents	ナレッジベースドキュメント
+Service Version	サービスバージョン
+Service Versions	サービスバージョン
+Backend	バックエンド
+Backends	バックエンド
+Logging Endpoint	ログエンドポイント
+Logging Endpoints	ログエンドポイント
+Edge Dictionaries	Edge Dictionary
+KV Stores	KV Store
+Config Stores	Config Store
+Secret Stores	Secret Store
+TLS Certificate	TLS 証明書
+TLS Certificates	TLS 証明書
+TLS Subscription	TLS サブスクリプション
+TLS Subscriptions	TLS サブスクリプション
+Router	ルーター
+Routers	ルーター
+Deployed Model	デプロイ済みモデル
+Deployed Models	デプロイ済みモデル
+Fine-Tuning Job	ファインチューニングジョブ
+Fine-Tuning Jobs	ファインチューニングジョブ
+DPO Job	DPOジョブ
+DPO Jobs	DPOジョブ
+Quota	割り当て
+Quotas	割り当て
+Connector	コネクター
+Connectors	コネクター
+Flink Compute Pool	Flink コンピュートプール
+Flink Compute Pools	Flink コンピュートプール一覧
+ksqlDB Cluster	ksqlDB クラスター
+ksqlDB Clusters	ksqlDB クラスター一覧
+Schema Registries	Schema Registry 一覧
+Private Network Connection	プライベートネットワーク接続
+Private Network Connections	プライベートネットワーク接続一覧
+Encryption Key	暗号化キー
+Encryption Keys	暗号化キー
+Tuned Model	チューニング済みモデル
+Tuned Models	チューニング済みモデル
+Cached Content	キャッシュされたコンテンツ
+Cached Contents	キャッシュされたコンテンツ
+File Search Store	File Search ストア
+File Search Stores	File Search ストア
+File Search Document	File Search ドキュメント
+File Search Documents	File Search ドキュメント
+Transcription	文字起こし
+Transcriptions	文字起こし
+Live Session	ライブセッション
+Live Sessions	ライブセッション
+Stack	スタック
+Stacks	スタック
+Installed Plugin	インストール済みプラグイン
+Installed Plugins	インストール済みプラグイン
+Access Policy Token	アクセスポリシートークン
+Access Policy Tokens	アクセスポリシートークン
+Alert Rule	アラートルール
+Alert Rules	アラートルール
+Contact Point	連絡先
+Contact Points	連絡先
+Data Source	データソース
+Data Sources	データソース
+Synthetic Check	合成チェック
+Synthetic Checks	合成チェック
+Fine-Tuning	ファインチューニング
+Fine-Tunings	ファインチューニング
+Library	ライブラリ
+Libraries	ライブラリ
+Batch Job	バッチジョブ
+Batch Jobs	バッチジョブ
+Scheduled Function	スケジュール済み関数
+Scheduled Functions	スケジュール済み関数
+Fine-tuning Job	ファインチューニングジョブ
+Fine-tuning Jobs	ファインチューニングジョブ
+Vector Store	ベクトルストア
+Vector Stores	ベクトルストア
+Eval	評価
+Evals	評価
+Project API Key	プロジェクト API キー
+Project API Keys	プロジェクト API キー
+Project Member	プロジェクトメンバー
+Project Members	プロジェクトメンバー
+Project Service Account	プロジェクトサービスアカウント
+Project Service Accounts	プロジェクトサービスアカウント
+Project Rate Limit	プロジェクトレート制限
+Project Rate Limits	プロジェクトレート制限
+Spend Limit	支出上限
+Spend Limits	支出上限
+Spend Alert	支出アラート
+Spend Alerts	支出アラート
+Admin API Key	Admin APIキー
+Admin API Keys	Admin APIキー
+Model Endpoint	モデルエンドポイント
+Model Endpoints	モデルエンドポイント
+Provider	プロバイダー
+Providers	プロバイダー
+Guardrail	ガードレール
+Guardrails	ガードレール
+BYOK Credential	BYOK認証情報
+BYOK Credentials	BYOK認証情報
+Prediction	予測
+Predictions	予測
+Training	トレーニング
+Trainings	トレーニング
+Collection	コレクション
+Collections	コレクション
+Hardware	ハードウェア
+Custom Vocabulary	カスタム語彙
+Custom Vocabularies	カスタム語彙
+Language Identification Job	言語識別ジョブ
+Language Identification Jobs	言語識別ジョブ
+Sentiment Analysis Job	感情分析ジョブ
+Sentiment Analysis Jobs	感情分析ジョブ
+Topic Extraction Job	トピック抽出ジョブ
+Topic Extraction Jobs	トピック抽出ジョブ
+Forced Alignment Job	強制アライメントジョブ
+Forced Alignment Jobs	強制アライメントジョブ
+Export Sink	エクスポート先
+Export Sinks	エクスポート先
+Nexus Endpoint	Nexus エンドポイント
+Nexus Endpoints	Nexus エンドポイント
+Connectivity Rule	接続ルール
+Connectivity Rules	接続ルール
+Dedicated Endpoint	専有エンドポイント
+Dedicated Endpoints	専有エンドポイント
+Managed Endpoint	マネージドエンドポイント
+Managed Endpoints	マネージドエンドポイント
+Fine-Tune	ファインチューニング
+Fine-Tunes	ファインチューニング
+Evaluation	評価
+Evaluations	評価
+GPU Cluster	GPU クラスター
+GPU Clusters	GPU クラスター
+Shared Volume	共有ボリューム
+Shared Volumes	共有ボリューム
+Collection Document	コレクションドキュメント
+Collection Documents	コレクションドキュメント
+Audit Event	監査イベント
+Audit Events	監査イベント
+Spending Limit	支出上限
+Spending Limits	支出上限
+Membership	メンバーシップ
+Memberships	メンバーシップ
+Invitation	招待
+Invitations	招待
+SSO Connection	SSO 接続
+SSO Connections	SSO 接続
+Directory	ディレクトリ
+Directories	ディレクトリ
+Directory User	ディレクトリユーザー
+Directory Users	ディレクトリユーザー
+Webhook Endpoint	Webhookエンドポイント
+Webhook Endpoints	Webhookエンドポイント
+Organization Domain	組織ドメイン
+Organization Domains	組織ドメイン
+Organization Role	組織ロール
+Organization Roles	組織ロール
+Permission	権限
+Permissions	権限
+Organization API Key	組織 API キー
+Organization API Keys	組織 API キー
+Feature Flag	機能フラグ
+Feature Flags	機能フラグ
+Subaccount	サブアカウント
+Subaccounts	サブアカウント
+Messaging Service	メッセージングサービス
+Messaging Services	メッセージングサービス
+Verify Service	Verify サービス
+Verify Services	Verify サービス
+TwiML App	TwiML アプリ
+TwiML Apps	TwiML アプリ
+Usage Trigger	使用量トリガー
+Usage Triggers	使用量トリガー
+Message Stream	メッセージストリーム
+Message Streams	メッセージストリーム
+Sending Domain	送信ドメイン
+Sending Domains	送信ドメイン
+Required DNS Record	必要なDNSレコード
+Required DNS Records	必要なDNSレコード
+Sender Signature	送信者署名
+Sender Signatures	送信者署名
+Template	テンプレート
+Templates	テンプレート
+Inbound Rule	受信ルール
+Inbound Rules	インバウンドルール
+Serverless Endpoint	Serverlessエンドポイント
+Serverless Endpoints	Serverlessエンドポイント
+Network Volume	ネットワークボリューム
+Network Volumes	ネットワークボリューム
+Container Registry Credential	コンテナーレジストリ認証情報
+Container Registry Credentials	コンテナーレジストリ認証情報
+Custom Domain	カスタムドメイン
+Custom Domains	カスタムドメイン
+Postgres Databases	Postgresデータベース
+Key Value	キーの値
+Key Value Instances	Key Valueインスタンス
+Environment Group	環境グループ
+Environment Groups	環境グループ
+Group Variable	グループ変数
+Group Variables	グループ変数
+Blueprints	Blueprint
+Maintenance Run	メンテナンス実行
+Maintenance Runs	メンテナンス実行
+Connected Account	接続済みアカウント
+Connected Accounts	接続済みアカウント
+Event Destination	イベント宛先
+Event Destinations	イベント宛先
+Product	プロダクト
+Products	製品
+Price	価格
+Prices	価格
+Billing Meter	課金メーター
+Billing Meters	課金メーター
+Payout	入金
+Payouts	入金
+Report Run	レポート実行
+Report Runs	レポート実行
+Sigma Query Run	Sigmaクエリ実行
+Sigma Query Runs	Sigmaクエリ実行
+Edge Function Secret	Edge Functionシークレット
+Edge Function Secrets	Edge Functionシークレット
+Storage Bucket	ストレージバケット
+Storage Buckets	ストレージバケット
+Read Replica	リードレプリカ
+Read Replicas	リードレプリカ
+SSO Provider	SSOプロバイダー
+SSO Providers	SSOプロバイダー
+Third-Party Auth	サードパーティ認証
+Third-Party Auth Integrations	サードパーティ認証連携
+JWT Signing Key	JWT署名キー
+JWT Signing Keys	JWT署名キー
+Bare Metal Server	ベアメタルサーバー
+Bare Metal Servers	ベアメタルサーバー
+Block Storage	ブロックストレージ
+Block Storage Volumes	ブロックストレージボリューム
+Logical Database	論理データベース
+Logical Databases	論理データベース
+Firewall Group	ファイアウォールグループ
+Firewall Groups	ファイアウォールグループ
+Object Storage	オブジェクトストレージ
+Object Storage Subscriptions	オブジェクトストレージサブスクリプション
+Startup Script	起動スクリプト
+Startup Scripts	起動スクリプト
+Email	メールアドレス
+Emails	メール
+Broadcast	一斉送信
+Broadcasts	一斉送信
+Segment	セグメント
+Segments	セグメント
+Contact	連絡先
+Contacts	連絡先
+Contact Property	連絡先プロパティ
+Contact Properties	連絡先プロパティ
+Suppression	抑制
+Suppressions	抑制
+OAuth Grant	OAuthグラント
+OAuth Grants	OAuthグラント
+Default Environment Variable	デフォルトの環境変数
+Default Environment Variables	デフォルトの環境変数
+Preview Deploy Key	プレビューデプロイキー
+Preview Deploy Keys	プレビューデプロイキー
+Log Stream	ログストリーム
+Log Streams	ログストリーム
+Usage Limit	使用量制限
+Usage Limits	使用量制限
+Custom Role	カスタムロール
+Custom Roles	カスタムロール
+Team Access Token	チームアクセストークン
+Team Access Tokens	チームアクセストークン
+Variable	変数
+Variables	変数
+Shared Variable	共有変数
+Shared Variables	共有変数
+TCP Proxy	TCPプロキシ
+TCP Proxys	TCPプロキシ
+Protected Branch	保護されたブランチ
+Protected Branches	保護されたブランチ
+Pipeline Schedule	パイプラインスケジュール
+Pipeline Schedules	パイプラインスケジュール
+Container Repository	コンテナーリポジトリ
+Container Repositories	コンテナーリポジトリ
+Package	パッケージ
+Packages	パッケージ
+Deploy Token	デプロイトークン
+Deploy Tokens	デプロイトークン
+Group Deploy Token	グループデプロイトークン
+Group Deploy Tokens	グループデプロイトークン
+Project Webhook	プロジェクトWebhook
+Project Webhooks	プロジェクトWebhook
+Group Webhook	グループWebhook
+Group Webhooks	グループWebhook
+Group Member	グループメンバー
+Group Members	グループメンバー
+Instance Snapshot	インスタンススナップショット
+Instance Snapshots	インスタンススナップショット
+Database Backup	データベースバックアップ
+Database Backups	データベースバックアップ
+Object Store	オブジェクトストア
+Object Stores	オブジェクトストア
+Object Store Credential	オブジェクトストア認証情報
+Object Store Credentials	オブジェクトストア認証情報
+Process Type	プロセスタイプ
+Process Types	プロセスタイプ
+Dynos	Dyno
+Config Var	設定変数
+Config Vars	設定変数
+Add-on	アドオン
+Add-ons	アドオン
+Log Drain	ログドレイン
+Log Drains	ログドレイン
+Pipeline App	パイプラインアプリ
+Pipeline Apps	パイプラインアプリ
+Review App	レビューアプリ
+Review Apps	レビューアプリ
+Private Spaces	Private Space
+Escalation Policy	エスカレーションポリシー
+Escalation Policies	エスカレーションポリシー
+Incident	インシデント
+Incidents	インシデント
+Maintenance Window	メンテナンスウィンドウ
+Maintenance Windows	メンテナンスウィンドウ
+Business Service	ビジネスサービス
+Business Services	ビジネスサービス
+Event Orchestration	イベントオーケストレーション
+Event Orchestrations	イベントオーケストレーション
+Repository	リポジトリ
+Repositories	リポジトリ
+Repository Variable	リポジトリ変数
+Repository Variables	リポジトリ変数
+Workspace Variable	ワークスペース変数
+Workspace Variables	ワークスペース変数
+Deployment Variable	デプロイメント変数
+Deployment Variables	デプロイメント変数
+Branch Restriction	ブランチ制限
+Branch Restrictions	ブランチ制限
+Repository Webhook	リポジトリWebhook
+Repository Webhooks	リポジトリWebhook
+Workspace Webhook	ワークスペースWebhook
+Workspace Webhooks	ワークスペースWebhook
+Project Deploy Key	プロジェクトデプロイキー
+Project Deploy Keys	プロジェクトデプロイキー
+Pipeline Cache	パイプラインキャッシュ
+Pipeline Caches	パイプラインキャッシュ
+SQL User	SQLユーザー
+SQL Users	SQLユーザー
+Allowlist Entry	許可リストのエントリ
+IP Allowlist	IP許可リスト
+Restore Job	復元ジョブ
+Restore Jobs	復元ジョブ
+Log Export	ログエクスポート
+Log Exports	ログエクスポート
+Metric Export	メトリクスエクスポート
+Metric Exports	メトリクスエクスポート
+Blackout Window	ブラックアウトウィンドウ
+Blackout Windows	ブラックアウトウィンドウ
+Egress Rule	エグレスルール
+Egress Rules	エグレスルール
+Addon	アドオン
+Addons	アドオン
+Secret Group	シークレットグループ
+Secret Groups	シークレットグループ
+Subdomain	サブドメイン
+Subdomains	サブドメイン
+BYOC Cluster	BYOCクラスター
+BYOC Clusters	BYOCクラスター
+Storage	ストレージ
+Storages	ストレージ
+Node Group	ノードグループ
+Node Groups	ノードグループ
+Object Storage User	オブジェクトストレージユーザー
+Object Storage Users	オブジェクトストレージユーザー
+Escalation	エスカレーション
+Escalations	エスカレーション
+Alert Source	アラートソース
+Alert Sources	アラートソース
+Alert Route	アラートルート
+Alert Routes	アラートルート
+Escalation Path	エスカレーションパス
+Escalation Paths	エスカレーションパス
+Severity	重大度
+Severities	重大度
+Incident Status	インシデントの状態
+Incident Statuses	インシデントの状態
+Catalog Type	カタログタイプ
+Catalog Types	カタログタイプ
+Status Page	ステータスページ
+Status Pages	ステータスページ
+Authenticated Domain	認証済みドメイン
+Authenticated Domains	認証済みドメイン
+Link Branding	リンクブランディング
+Link Brandings	リンクブランディング
+Reverse DNS	逆引き DNS
+Reverse DNSs	リバースDNS
+Dedicated IP	専用IP
+Dedicated IPs	専用IP
+IP Pool	IPプール
+IP Pools	IPプール
+Subuser	サブユーザー
+Subusers	サブユーザー
+Event Webhook	イベントWebhook
+Event Webhooks	イベントWebhook
+Inbound Parses	Inbound Parse
+Unsubscribe Group	配信停止グループ
+Unsubscribe Groups	配信停止グループ
+Verified Sender	検証済み送信者
+Verified Senders	検証済み送信者
+Filesystem	ファイルシステム
+Filesystems	ファイルシステム
+Firewall Ruleset	ファイアウォールルールセット
+Firewall Rulesets	ファイアウォールルールセット
+Global Firewall Rules	グローバルファイアウォールルール
+Redis Database	Redisデータベース
+Redis Databases	Redisデータベース
+Vector Index	ベクトルインデックス
+Vector Indexs	ベクトルインデックス
+Search Indexs	検索インデックス
+QStash Accounts	QStashアカウント
+URL Group	URLグループ
+URL Groups	URLグループ
+Domain Webhook	ドメインWebhook
+Domain Webhooks	ドメインWebhook
+Account Webhook	アカウントWebhook
+Account Webhooks	アカウントWebhook
+Route	ルート
+Routes	ルート
+Mailing List	メーリングリスト
+Mailing Lists	メーリングリスト
+SMTP Credential	SMTP認証情報
+SMTP Credentials	SMTP認証情報
+IP Address	IPアドレス
+IP Addresss	IPアドレス
+Tag	タグ
+Tags	タグ
+Read Replica Set	リードレプリカセット
+Read Replica Sets	リードレプリカセット
+Exporter	エクスポーター
+Exporters	エクスポーター
+IP Allow List	IP許可リスト
+IP Allow Lists	IP許可リスト
+SKS Cluster	SKSクラスター
+SKS Clusters	SKSクラスター
+SKS Node Pool	SKSノードプール
+SKS Node Pools	SKSノードプール
+Network Load Balancers	Network Load Balancer
+Instance Pool	インスタンスプール
+Instance Pools	インスタンスプール
+DNS Domain	DNS ドメイン
+DNS Domains	DNSドメイン
+Anti-Affinity Group	アンチアフィニティグループ
+Anti-Affinity Groups	アンチアフィニティグループ
+ECS Instance	ECSインスタンス
+ECS Instances	ECSインスタンス
+vSwitchs	vSwitch
+OSS Bucket	OSSバケット
+OSS Buckets	OSSバケット
+ACK Cluster	ACKクラスター
+ACK Clusters	ACKクラスター
+RAM User	RAMユーザー
+RAM Users	RAMユーザー
+Index	インデックス
+Indexes	インデックス
+Backup Schedule	バックアップスケジュール
+Backup Schedules	バックアップスケジュール
+Assistant	アシスタント
+Assistants	アシスタント
+Workergroup	ワーカーグループ
+Workergroups	ワーカーグループ
+Service User	サービスユーザー
+Service Users	サービスユーザー
+Connection Pool	コネクションプール
+Connection Pools	コネクションプール
+Kafka Topic	Kafkaトピック
+Kafka Topics	Kafkaトピック
+Kafka ACLs	Kafka ACL
+Kafka Connector	Kafkaコネクター
+Kafka Connectors	Kafkaコネクター
+Schema Subject	スキーマサブジェクト
+Schema Subjects	スキーマサブジェクト
+Service Integration	サービス連携
+Service Integrations	サービス連携
+Project VPC	プロジェクトVPC
+Project VPCs	プロジェクトVPC
+Lifecycle Rule	ライフサイクルルール
+Lifecycle Rules	ライフサイクルルール
+CORS Rule	CORSルール
+CORS Rules	CORSルール
+Replication Rule	レプリケーションルール
+Replication Rules	レプリケーションルール
+Event Notification	イベント通知
+Event Notifications	イベント通知
+Shared Drive	共有ドライブ
+Shared Drives	共有ドライブ
+Custom Template	カスタムテンプレート
+Custom Templates	カスタムテンプレート
+Public IP	パブリック IP
+Public IPs	パブリック IP
+Region	リージョン
+Regions	リージョン
+Keyspace	キースペース
+Keyspaces	キースペース
+Access List Entry	アクセスリストのエントリ
+Access List Entries	アクセスリストのエントリ
+CDC Table	CDCテーブル
+CDC Tables	CDCテーブル
+Private Endpoint	プライベートエンドポイント
+Private Endpoints	プライベートエンドポイント
+PCU Group	PCUグループ
+PCU Groups	PCUグループ
+Streaming Tenant	ストリーミングテナント
+Streaming Tenants	ストリーミングテナント
+Application Token	アプリケーショントークン
+Application Tokens	アプリケーショントークン
+Database API Key	データベースAPIキー
+Database API Keys	データベースAPIキー
+Backup Restore	バックアップの復元
+Backup Restores	バックアップの復元
+Hybrid Cloud Environment	ハイブリッドクラウド環境
+Hybrid Cloud Environments	ハイブリッドクラウド環境
+Column	列
+Columns	列
+Derived Column	派生列
+Derived Columns	派生列
+Burn Alert	バーンアラート
+Burn Alerts	バーンアラート
+Board	ボード
+Boards	ボード
+Board View	ボードビュー
+Board Views	ボードビュー
+Marker	マーカー
+Markers	マーカー
+Marker Setting	マーカー設定
+Marker Settings	マーカー設定
+Saved Query	保存済みクエリ
+Saved Queries	保存済みクエリ
+Recipient	受信者
+Recipients	受信者
+Signal	シグナル
+Signals	シグナル
+Worker Pool	ワーカープール
+Worker Pools	ワーカープール
+Code Engine Project	Code Engineプロジェクト
+Code Engine Projects	Code Engineプロジェクト
+Code Engine App	Code Engineアプリ
+Code Engine Apps	Code Engineアプリ
+Service Instance	サービスインスタンス
+Service Instances	サービスインスタンス
+Process Group	プロセスグループ
+Process Groups	プロセスグループ
+Web Application	Webアプリケーション
+Web Applications	Webアプリケーション
+Problem	問題
+Problems	問題
+Alerting Profile	アラートプロファイル
+Alerting Profiles	アラートプロファイル
+Sub-Account	サブアカウント
+Sub-Accounts	サブアカウント
+Tenant	テナント
+Tenants	テナント
+Alias	エイリアス
+Aliases	エイリアス
+MinIO Server	MinIOサーバー
+MinIO Servers	MinIOサーバー
+Scope	スコープ
+Scopes	スコープ
+Database Credential	データベース認証情報
+Database Credentials	データベース認証情報
+Allowed CIDR	許可CIDR
+Allowed CIDRs	許可CIDR
+XDCR Replication	XDCRレプリケーション
+XDCR Replications	XDCRレプリケーション
+Network Peer	ネットワークピア
+Network Peers	ネットワークピア
+Field	フィールド
+Fields	フィールド
+Virtual Field	仮想フィールド
+Virtual Fields	仮想フィールド
+Notifier	ノーティファイアー
+Notifiers	ノーティファイアー
+View	表示
+Views	ビュー
+Annotation	アノテーション
+Annotations	注釈
+A/B Test	A/Bテスト
+A/B Tests	A/Bテスト
+Crawler	クローラー
+Crawlers	クローラー
+Detector	ディテクター
+Detectors	ディテクター
+Muting Rule	ミューティングルール
+Muting Rules	ミューティングルール
+Dashboard Group	ダッシュボードグループ
+Dashboard Groups	ダッシュボードグループ
+Chart	チャート
+Charts	チャート
+Integration	インテグレーション
+Integrations	インテグレーション
+Access Token	アクセストークン
+Access Tokens	アクセストークン
+Agent Token	エージェントトークン
+Agent Tokens	エージェントトークン
+Cluster Secret	クラスターシークレット
+Cluster Secrets	クラスターシークレット
+Pipeline Template	パイプラインテンプレート
+Pipeline Templates	パイプラインテンプレート
+Test Suite	テストスイート
+Test Suites	テストスイート
+Flaky Test	不安定なテスト
+Flaky Tests	不安定なテスト
+Check	チェック
+Checks	チェック
+Notification Rule	通知ルール
+Notification Rules	通知ルール
+Notification Endpoint	通知エンドポイント
+Notification Endpoints	通知エンドポイント
+Telegraf Configuration	Telegraf設定
+Telegraf Configurations	Telegraf設定
+Dedicated Database	専用データベース
+Dedicated Databases	専用データベース
+Dedicated Database Token	専用データベーストークン
+Dedicated Database Tokens	専用データベーストークン
+Pull Zone	プルゾーン
+Pull Zones	プルゾーン
+Hostname	ホスト名
+Hostnames	ホスト名
+Edge Rule	エッジルール
+Edge Rules	エッジルール
+Storage Zone	ストレージゾーン
+Storage Zones	ストレージゾーン
+Stream Library	Streamライブラリ
+Stream Librarys	Streamライブラリ
+Magic Containers App	Magic Containersアプリ
+Magic Containers Apps	Magic Containersアプリ
+Platform	プラットフォーム
+Platforms	プラットフォーム
+Build Run	ビルド実行
+Build Runs	ビルド実行
+Xray Watch	Xray watch
+Xray Watchs	Xray watch
+Xray Policy	Xrayポリシー
+Xray Policies	Xrayポリシー
+Xray Violation	Xray違反
+Xray Violations	Xray違反
+Dynamic Secret	動的シークレット
+Dynamic Secrets	動的シークレット
+Secret Sync	シークレット同期
+Secret Syncs	シークレット同期
+Machine Identity	マシンアイデンティティ
+Machine Identities	マシンアイデンティティ
+Monitor Group	モニターグループ
+Monitor Groups	モニターグループ
+Heartbeat	ハートビート
+Heartbeats	ハートビート
+Heartbeat Group	ハートビートグループ
+Heartbeat Groups	ハートビートグループ
+Status Page Section	ステータスページセクション
+Status Page Sections	ステータスページセクション
+Status Page Resource	ステータスページリソース
+Status Page Resources	ステータスページリソース
+Status Report	ステータスレポート
+Status Reports	ステータスレポート
+On-Call Calendar	オンコールカレンダー
+On-Call Calendars	オンコールカレンダー
+Escalation Policys	エスカレーションポリシー
+Source	ソース
+Sources	ソース
+Source Group	ソースグループ
+Source Groups	ソースグループ
+Telemetry Alert	Telemetryアラート
+Telemetry Alerts	Telemetryアラート
+Rollup Rule	ロールアップルール
+Rollup Rules	ロールアップルール
+Drop Rule	ドロップルール
+Drop Rules	ドロップルール
+Recording Rule	レコーディングルール
+Recording Rules	レコーディングルール
+Personal Access Token	個人アクセストークン
+Personal Access Tokens	パーソナルアクセストークン
+Organization Access Token	組織アクセストークン
+Organization Access Tokens	組織アクセストークン
+Experiment	実験
+Experiments	実験
+Cohort	コホート
+Cohorts	コホート
+Insight	インサイト
+Insights	インサイト
+Action	アクション
+Actions	アクション
+Destination	宛先
+Destinations	宛先
+Batch Export	バッチエクスポート
+Batch Exports	バッチエクスポート
+Run	実行
+Runs	実行数
+State Output	状態出力
+State Outputs	状態出力
+Variable Set	変数セット
+Variable Sets	変数セット
+Variable Set Variable	変数セットの変数
+Variable Set Variables	変数セットの変数
+Agent Pool	エージェントプール
+Agent Pools	エージェントプール
+Policy Set	ポリシーセット
+Policy Sets	ポリシーセット
+Run Task	実行タスク
+Run Tasks	実行タスク
+Registry Module	レジストリモジュール
+Registry Modules	レジストリモジュール
+Registry Provider	レジストリプロバイダー
+Registry Providers	レジストリプロバイダー
+Okta Org	Okta組織
+Okta Orgs	Okta組織
+Authorization Server	認可サーバー
+Authorization Servers	認可サーバー
+Policy	ポリシー
+Policies	ポリシー
+Network Zone	ネットワークゾーン
+Network Zones	ネットワークゾーン
+Event Hook	イベントフック
+Event Hooks	イベントフック
+Trusted Origin	信頼するオリジン
+Trusted Origins	信頼するオリジン
+Check Group	チェックグループ
+Check Groups	チェックグループ
+Alert Channel	アラートチャンネル
+Alert Channels	アラートチャンネル
+Private Location	プライベートロケーション
+Private Locations	プライベートロケーション
+Inference Endpoint	推論エンドポイント
+Inference Endpoints	推論エンドポイント
+Space	スペース
+Spaces	スペース
+Scheduled Job	スケジュールジョブ
+Scheduled Jobs	スケジュールジョブ
+Inference Provider Model	推論プロバイダーモデル
+Inference Provider Models	推論プロバイダーモデル
+Member Access Token	メンバーアクセストークン
+Member Access Tokens	メンバーアクセストークン
+Backup Job	バックアップジョブ
+Backup Jobs	バックアップジョブ
+Pool	プール
+Pools	プール
+HA Resource	HAリソース
+HA Resources	HAリソース
+HA Rule	HAルール
+HA Rules	HAルール
+Firewall Rule	ファイアウォールルール
+Firewall Rules	ファイアウォールルール
+Firewall Alias	ファイアウォールエイリアス
+Firewall Aliases	ファイアウォールエイリアス
+IP Set	IPセット
+IP Sets	IPセット
+Secrets Engine	シークレットエンジン
+Secrets Engines	シークレットエンジン
+KV Secret	KVシークレット
+KV Secrets	KVシークレット
+Auth Method	認証方式
+Auth Methods	認証方式
+PKI Role	PKIロール
+PKI Roles	PKIロール
+PKI Certificate	PKI証明書
+PKI Certificates	PKI証明書
+Transit Key	Transit キー
+Transit Keys	Transit キー
+Lease	リース
+Leases	リース
+Token	トークン
+Tokens	トークン
+Audit Device	監査デバイス
+Audit Devices	監査デバイス
+APIs	API
+Stack Output	スタック出力
+Stack Outputs	スタック出力
+Organization Token	組織トークン
+Organization Tokens	組織トークン
+Policy Pack	ポリシーパック
+Policy Packs	ポリシーパック
+Policy Group	ポリシーグループ
+Policy Groups	ポリシーグループ
+vCenter Servers	vCenter Server
+Datacenter	データセンター
+Datacenters	データセンター
+ESXi Host	ESXiホスト
+ESXi Hosts	ESXiホスト
+Datastore	データストア
+Datastores	データストア
+Resource Pool	リソースプール
+Resource Pools	リソースプール
+Content Library	コンテンツライブラリ
+Content Libraries	コンテンツライブラリ
+Library Item	ライブラリアイテム
+Library Items	ライブラリアイテム
+Tag Category	タグカテゴリ
+Tag Categories	タグカテゴリ
+Customization Spec	カスタマイズ仕様
+Customization Specs	カスタマイズ仕様
+JWT Template	JWTテンプレート
+JWT Templates	JWTテンプレート
+OAuth Application	OAuthアプリケーション
+OAuth Applications	OAuthアプリケーション
+Enterprise Connection	エンタープライズ接続
+Enterprise Connections	エンタープライズ接続
+Allowlist	許可リスト
+Blocklist Entry	ブロックリストのエントリ
+Blocklist	ブロックリスト
+Redirect URL	リダイレクトURL
+Redirect URLs	リダイレクトURL
+Sonar Model	Sonarモデル
+Sonar Models	Sonarモデル
+Agent API Model	Agent APIモデル
+Agent API Models	Agent APIモデル
+Router Model	ルーターモデル
+Router Models	ルーターモデル
+Workplace	ワークプレイス
+Workplaces	ワークプレイス
+Config	設定
+Configs	設定
+Service Token	サービストークン
+Service Tokens	サービストークン
+Secrets Sync	シークレット同期
+Secrets Syncs	シークレット同期
+Service Account Token	サービスアカウントトークン
+Service Account Tokens	サービスアカウントトークン
+Serverless App	Serverlessアプリ
+Serverless Apps	Serverlessアプリ
+Module	モジュール
+Modules	モジュール
+Flavor	フレーバー
+Flavors	フレーバー
+Key Pair	キーペア
+Key Pairs	キーペア
+Volume Backup	ボリュームバックアップ
+Volume Backups	ボリュームバックアップ
+Security Group Rule	セキュリティグループルール
+Security Group Rules	セキュリティグループルール
+Listener	リスナー
+Listeners	リスナー
+Record Set	レコードセット
+Record Sets	レコードセット
+Virtual Host	仮想ホスト
+Virtual Hosts	仮想ホスト
+Exchange	エクスチェンジ
+Exchanges	エクスチェンジ
+Binding	バインディング
+Bindings	バインディング
+Operator Policy	オペレーターポリシー
+Operator Policies	オペレーターポリシー
+Topic Permission	トピック権限
+Topic Permissions	トピック権限
+Connection	接続
+Connections	接続
+Channel	チャンネル
+Channels	チャンネル
+Shovel	シャベル
+Shovels	シャベル
+Federation Upstream	フェデレーションアップストリーム
+Federation Upstreams	フェデレーションアップストリーム
+Scrape Pool	スクレイププール
+Scrape Pools	スクレイププール
+Target	ターゲット
+Targets	ターゲット
+Rule Group	ルールグループ
+Rule Groups	ルールグループ
+Rule	ルール
+Rules	ルール
+Alertmanagers	Alertmanager
+Silence	サイレンス
+Silences	サイレンス
+Notified Alert	通知済みアラート
+Notified Alerts	通知済みアラート
+Receiver	レシーバー
+Receivers	レシーバー
+Allocation	割り当て
+Allocations	アロケーション
+ACL Policy	ACLポリシー
+ACL Policies	ACLポリシー
+ACL Token	ACLトークン
+ACL Tokens	ACLトークン
+CSI Plugin	CSIプラグイン
+CSI Plugins	CSIプラグイン
+Intention	インテンション
+Intentions	インテンション
+Config Entry	設定エントリ
+Config Entries	設定エントリ
+Peering	ピアリング
+Peerings	ピアリング
+Admin Partition	管理パーティション
+Admin Partitions	管理パーティション
+Peer	ピア
+Peers	ピア
+Stream	ストリーム
+Streams	ストリーム
+Consumer	コンシューマー
+Consumers	コンシューマー
+Key-Value Bucket	キーバリューバケット
+Key-Value Buckets	キーバリューバケット
+Sandbox	サンドボックス
+Sandboxes	サンドボックス
+Saved Snapshot	保存済みスナップショット
+Saved Snapshots	保存済みスナップショット
+Member since {value}	登録日 {value}
+Last sign-in {value}	最終サインイン {value}
+of {value}	/ {value}
+range {value}	範囲 {value}
+Forecast {value}	予測 {value}
+{value} used	{value} 使用済み

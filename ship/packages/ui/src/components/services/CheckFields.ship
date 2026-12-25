@@ -1,0 +1,120 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { toLower } from "std/str"
+import { indexed, itemBy, hasChoice, checkedChoices, withItem, addItem, setText, serviceInput, serviceLimit, secondary } from "./form"
+import { severities } from "./definitions"
+
+func addCheck(draft: string, kind: string) string {
+    definition := itemBy(jsonSubArray(draft,"definitions"),"type",kind)
+    if definition == "" { return draft }
+    checks := jsonSubArray(draft,"checks")
+    var id = kind
+    var n = 2
+    for unused in checks {
+        if itemBy(checks,"id",id) != "" {
+            id = kind + "-" + n
+            n = n + 1
+        }
+    }
+    item := setText(jsonField(definition,"initial"),"id",id)
+    return jsonSet(draft,"checks",addItem(jsonField(draft,"checks"),item))
+}
+
+func CheckParameter(prefix: string, definition: string, params: string, busy: bool, change: (v: string) => void) {
+    key := jsonField(definition,"key")
+    kind := jsonField(definition,"kind")
+    value := jsonField(params,key)
+    label := jsonField(definition,"label")
+    id := prefix + "-" + key
+    labels := ["Critical","High","Medium","Low"]
+    chosen := jsonSubArray(params,key)
+    return (
+        <div class="flex flex-col shrink-0">
+            {kind == "severity_list" ? (
+                <div role="group" ariaLabel={label} class="flex flex-col">
+                    <span class="text-xs font-medium text-on-surface-secondary mb-1">{label}</span>
+                    <div class="flex items-center flex-wrap gap-3">
+                        {labels.map((name) => (
+                            <label class="flex items-center gap-1.5 text-sm text-on-surface">
+                                <input id={id + "-" + toLower(name)} type="checkbox" ariaLabel={name} disabled={busy}
+                                    checked={hasChoice(chosen,toLower(name))} onChange={(v: bool) => { change(jsonSet(params,key,checkedChoices(chosen,severities(),toLower(name),v))) }} />
+                                <span>{name}</span>
+                            </label>
+                        ))}
+                    </div>
+                </div>
+            ) : (
+                <div class="flex flex-col">
+                    <label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor={id}>{label}</label>
+                    <input id={id} type={kind == "number" ? "number" : "text"} ariaLabel={label} ariaDescribedBy={id + "-hint"} class={serviceInput()} readOnly={busy}
+                        min={jsonField(definition,"min")} max={jsonField(definition,"max")} placeholder={kind == "string_list" ? "Comma-separated, e.g. owner, env" : ""}
+                        value={value} onInput={(v: string) => { change(setText(params,key,v)) }} />
+                </div>
+            )}
+            <span id={id + "-hint"} class="text-[11px] text-on-surface-faint mt-0.5 whitespace-normal">{jsonField(definition,"description")}</span>
+        </div>
+    )
+}
+
+func CheckFields(item: string, definition: string, limits: string, busy: bool, edit: (v: string) => void) {
+    prefix := "score-check-" + jsonField(item,"id")
+    label := jsonField(definition,"label") == "" ? jsonField(item,"type") : jsonField(definition,"label")
+    return (
+        <div class="flex flex-col gap-2 shrink-0 rounded-lg border border-border bg-surface-raised shadow-card p-2.5" role="group" ariaLabel={label}>
+            <div class="flex items-start gap-2">
+                <div class="flex flex-col min-w-0 flex-1">
+                    <span class="text-sm font-medium text-on-surface">{label}</span>
+                    {definition != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(definition,"description")}</span>) : null}
+                </div>
+                <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken shrink-0" ariaLabel={"Remove check " + label}
+                    disabled={busy} onClick={() => { edit("") }}>Remove</button>
+            </div>
+            <div class="flex gap-2">
+                <div class="flex flex-col min-w-0 flex-1">
+                    <label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor={prefix + "-name"}>Name override (optional)</label>
+                    <input id={prefix + "-name"} ariaLabel="Name override (optional)" placeholder={label} class={serviceInput()} readOnly={busy}
+                        value={jsonField(item,"name")} maxLength={serviceLimit(limits,"checkNameMaxLength")} onInput={(v: string) => { edit(setText(item,"name",v)) }} />
+                </div>
+                <div class="flex flex-col w-24">
+                    <label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor={prefix + "-weight"}>Weight</label>
+                    <input id={prefix + "-weight"} type="number" ariaLabel="Weight" class={serviceInput()} value={jsonField(item,"weight")} readOnly={busy}
+                        min={serviceLimit(limits,"minWeight")} max={serviceLimit(limits,"maxWeight")} step={1} onInput={(v: string) => { edit(setText(item,"weight",v)) }} />
+                </div>
+            </div>
+            {jsonSubArray(definition,"params").map((param) => (
+                <CheckParameter prefix={prefix} definition={param} params={jsonField(item,"params")} busy={busy}
+                    change={(p: string) => { edit(jsonSet(item,"params",p)) }} />
+            ))}
+        </div>
+    )
+}
+
+export func CheckList(instance: string, draft: string, busy: bool, change: (v: string) => void) {
+    var loaded = ""
+    var selected = ""
+    definitions := jsonSubArray(draft,"definitions")
+    checks := indexed(jsonSubArray(draft,"checks"))
+    if loaded != instance && definitions.length > 0 {
+        loaded = instance
+        selected = jsonField(definitions[0],"type")
+    }
+    return (
+        <div role="group" ariaLabel="Checks" class="flex flex-col shrink-0">
+            <span class="text-xs font-medium text-on-surface-secondary mb-1">Checks</span>
+            <div class="flex flex-col gap-2">
+                {checks.map((row) => (
+                    <CheckFields item={row.data} definition={itemBy(definitions,"type",jsonField(row.data,"type"))} limits={draft} busy={busy}
+                        edit={(v: string) => { change(withItem(draft,"checks",row.index,v)) }} />
+                ))}
+            </div>
+            <div class="flex items-center gap-2 mt-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <select class={serviceInput()} ariaLabel="Check to add" id="score-check-type" value={selected} disabled={busy} onChange={(v: string) => { selected = v }}>
+                        {definitions.map((def) => (<option value={jsonField(def,"type")}>{jsonField(def,"label")}</option>))}
+                    </select>
+                </div>
+                <button class={secondary()} disabled={busy || selected == "" || checks.length >= serviceLimit(draft,"maxChecks")}
+                    onClick={() => { change(addCheck(draft,selected)) }}>Add check</button>
+            </div>
+        </div>
+    )
+}

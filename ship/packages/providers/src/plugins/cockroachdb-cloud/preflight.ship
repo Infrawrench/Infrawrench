@@ -1,0 +1,84 @@
+import { substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { crdbGet, crdbGetAll } from "./api"
+
+func helpUrl() string {
+    return "https://cockroachlabs.cloud/access"
+}
+
+func permMember() Json {
+    return Json { id: "ORG_MEMBER", label: "Any organization role (ORG_MEMBER)" }
+}
+
+func permCluster() Json {
+    return Json {
+        id: "CLUSTER_ADMIN",
+        label: "CLUSTER_ADMIN or CLUSTER_OPERATOR_WRITER (organization or folder scope)"
+    }
+}
+
+func permBilling() Json {
+    return Json {
+        id: "BILLING_COORDINATOR",
+        label: "BILLING_COORDINATOR or CLUSTER_ADMIN (organization scope)"
+    }
+}
+
+func permOrg() Json {
+    return Json { id: "ORG_ADMIN", label: "ORG_ADMIN" }
+}
+
+func probeResult(capabilityId: string, perms: Json[], res: Json) Json {
+    if res.flag("ok") {
+        return Json { capabilityId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 401 || status == 403 {
+        return Json {
+            capabilityId,
+            status: "missing",
+            missingPermissions: perms,
+            helpLink: Json { label: "Access management", url: helpUrl() }
+        }
+    }
+    return Json {
+        capabilityId,
+        status: "unknown",
+        message: res.text("error")
+    }
+}
+
+export func verifyCockroachCredentials(ctx: Json, http: HttpHostServices) Json {
+    clustersRes := crdbGetAll(ctx, http, "/api/v1/clusters", "clusters", Json {}, false)
+    var firstCluster = ""
+    if clustersRes.flag("ok") {
+        rows := clustersRes.rows("items")
+        if rows.length > 0 {
+            firstCluster = rows[0].text("id")
+        }
+    }
+    inventory := probeResult("inventory", [permMember()], clustersRes)
+
+    var manage = Json {
+        capabilityId: "manage",
+        status: "unknown",
+        message: "No cluster to test against."
+    }
+    if firstCluster != "" {
+        manageRes := crdbGet(ctx, http, "/api/v1/clusters/" + pathEncode(firstCluster) + "/sql-users", Json {})
+        manage = probeResult("manage", [permCluster()], manageRes)
+    }
+
+    monthStart := substring(isoFromMillis(now()), 0, 7) + "-01T00:00:00Z"
+    costsRes := crdbGet(ctx, http, "/api/v1/invoices", Json { start_time: monthStart })
+    costs := probeResult("costs", [permBilling()], costsRes)
+
+    accessRes := crdbGet(ctx, http, "/api/v1/service-accounts", Json { "pagination.limit": 1 })
+    access := probeResult("access", [permOrg()], accessRes)
+
+    return Json {
+        checks: [inventory, manage, costs, access]
+    }
+}

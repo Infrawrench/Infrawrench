@@ -1,0 +1,247 @@
+import { includes, sorted } from "std/collections"
+import { fromBase64, utf8 } from "std/bytes"
+import { fileExists, homeDir, platform, readBytes } from "std/fs"
+import { fetchOnce } from "std/host"
+import { jsonValue, readJson } from "std/json"
+import { floor, finite, parseNumber } from "std/math"
+import { execFile } from "std/process"
+import { testPattern } from "std/regex"
+import { split, toLower, trim } from "std/str"
+import { isoFromMillis, isoMillis, now } from "std/time"
+import { resolveUrl } from "std/url"
+
+// Announcements read from a file on the website and shown once each. One is
+// skipped, not shown in part, when this version can't understand all of it, so
+// that newer files can add conditions.
+
+const MANIFEST_MAX = 262144
+const MARKDOWN_MAX = 65536
+
+struct Viewer {
+    installedAt: number
+    at: number
+    completed: Json
+    os: string
+    version: string
+    signedIn: bool
+    locale: string
+}
+
+func numbers(version: string) number[] {
+    var out: number[] = []
+    for part in split(split(version, "-")[0], ".") {
+        n := parseNumber(part)
+        out.push(finite(n) ? n : 0)
+    }
+    for i := out.length; i < 3; i++ { out.push(0) }
+    return out
+}
+
+export func compareVersions(a: string, b: string) number {
+    left := numbers(a)
+    right := numbers(b)
+    for i := 0; i < 3; i++ { if left[i] != right[i] { return left[i] - right[i] } }
+    return 0
+}
+
+// Absent, or words.
+func words(entry: Json, key: string) bool {
+    value := entry.get(key)
+    return !value.exists() || (value.kind() == "string" && value.asText() != "")
+}
+
+func version(when: Json, key: string) bool {
+    value := when.get(key)
+    return !value.exists() || (value.kind() == "string" && testPattern("^\\d+(\\.\\d+){0,2}$", "", value.asText()))
+}
+
+func holds(entry: Json, viewer: Viewer) bool {
+    if entry.get("action").text("type") == "sign-in" && viewer.signedIn { return false }
+    when := entry.get("when")
+    if !when.exists() { return true }
+    if when.kind() != "object" { return false }
+    for key in when.keys() { if !includes(["os", "account", "minAppVersion", "maxAppVersion"], key) { return false } }
+    if !version(when, "minAppVersion") || !version(when, "maxAppVersion") { return false }
+    if when.get("os").exists() {
+        if when.get("os").kind() != "array" { return false }
+        var here = false
+        for one in when.rows("os") {
+            if !includes(["mac", "windows", "linux"], one.asText()) { return false }
+            if one.asText() == viewer.os { here = true }
+        }
+        if !here { return false }
+    }
+    if when.get("account").exists() && when.text("account") != (viewer.signedIn ? "cloud" : "local") { return false }
+    if when.text("minAppVersion") != "" && compareVersions(viewer.version, when.text("minAppVersion")) < 0 { return false }
+    return when.text("maxAppVersion") == "" || compareVersions(viewer.version, when.text("maxAppVersion")) <= 0
+}
+
+func wellFormed(entry: Json) bool {
+    if entry.kind() != "object" || entry.get("id").kind() != "string" || entry.text("id") == "" { return false }
+    if entry.get("addedAt").kind() != "string" || !finite(isoMillis(entry.text("addedAt"))) { return false }
+    if entry.get("expiresAt").exists() && (entry.get("expiresAt").kind() != "string" || !finite(isoMillis(entry.text("expiresAt")))) { return false }
+    action := entry.get("action")
+    if action.text("type") == "url" {
+        address := resolveUrl(action.text("url"), "")
+        if address.text("scheme") != "https" && address.text("scheme") != "http" { return false }
+    } else if action.text("type") != "sign-in" { return false }
+    if entry.get("layout").exists() && !includes(["stacked", "side-by-side"], entry.text("layout")) { return false }
+    translations := entry.get("translations")
+    if translations.exists() && translations.kind() != "object" { return false }
+    var texts = [entry]
+    for key in translations.keys() { texts.push(translations.get(key)) }
+    for text in texts {
+        if text.kind() != "object" { return false }
+        for key in ["markdown", "markdownFile", "actionLabel", "dismissLabel"] { if !words(text, key) { return false } }
+    }
+    return true
+}
+
+// The exact locale, or else any of the same language.
+func translated(entry: Json, locale: string) Json {
+    translations := entry.get("translations")
+    wanted := toLower(locale)
+    language := split(wanted, "-")[0]
+    for key in translations.keys() { if toLower(key) == wanted { return translations.get(key) } }
+    for key in translations.keys() { if toLower(key) == language { return translations.get(key) } }
+    for key in translations.keys() { if split(toLower(key), "-")[0] == language { return translations.get(key) } }
+    return Json {}
+}
+
+func eitherOf(first: Json, second: Json, key: string) string { return first.text(key) != "" ? first.text(key) : second.text(key) }
+
+// What to show now, oldest first, with where each one's text comes from.
+export func selectCalls(entries: Json[], viewer: Viewer) Json[] {
+    var out: Json[] = []
+    var seen: string[] = []
+    for entry in entries {
+        if !wellFormed(entry) || includes(seen, entry.text("id")) { continue }
+        seen.push(entry.text("id"))
+        added := isoMillis(entry.text("addedAt"))
+        if viewer.completed.get(entry.text("id")).present() || added <= viewer.installedAt || added > viewer.at { continue }
+        if entry.get("expiresAt").present() && isoMillis(entry.text("expiresAt")) <= viewer.at { continue }
+        if !holds(entry, viewer) { continue }
+        own := translated(entry, viewer.locale)
+        // A translation with a text of its own replaces the text, whichever form it takes.
+        body := own.text("markdown") != "" || own.text("markdownFile") != "" ? own : entry
+        if body.text("markdown") == "" && body.text("markdownFile") == "" { continue }
+        out.push(Json {
+            id: entry.text("id"), added, markdown: body.text("markdown"), markdownFile: body.text("markdown") == "" ? body.text("markdownFile") : "", action: entry.get("action"),
+            actionLabel: eitherOf(own, entry, "actionLabel"), dismissLabel: eitherOf(own, entry, "dismissLabel"), layout: entry.text("layout") == "" ? "stacked" : entry.text("layout")
+        })
+    }
+    return sorted(out, (a: Json, b: Json) => a.num("added") - b.num("added"))
+}
+
+// The text's address, or nothing when it is on another site: it is shown as ours.
+export func textUrl(manifest: string, file: string) string {
+    found := resolveUrl(file, manifest)
+    return found.present() && found.text("origin") == resolveUrl(manifest, "").text("origin") ? found.text("href") : ""
+}
+
+func fetched(url: string, most: number) string {
+    reply := fetchOnce(Json { url, method: "GET", headers: Json {}, maxBytes: most, timeoutMs: 10000 })
+    if reply.num("status") < 200 || reply.num("status") >= 300 { return "" }
+    body := fromBase64(reply.text("bodyBase64"))
+    return body.present() ? body.text() : ""
+}
+
+func bornAt(path: string) number {
+    if platform() != "darwin" || !fileExists(path) { return 0 }
+    out := execFile("/usr/bin/stat", ["-f", "%B", path], utf8(""), Json { "env": Json {}, timeout: 2000, maxBuffer: 1024 })
+    seconds := out.present() ? parseNumber(trim(out.text())) : 0
+    return finite(seconds) ? seconds * 1000 : 0
+}
+
+// What this install knows on its first check. The older app's record counts, and
+// failing that the age of the databases, so that an announcement still reaches
+// somebody who had the app before it could show any.
+func firstRecord(folder: string) Json {
+    before := readBytes(folder + "/calls-to-action.json", MANIFEST_MAX)
+    older := before.present() ? readJson(before.text()) : jsonValue(null)
+    if finite(isoMillis(older.text("installedAt"))) && older.get("completed").kind() == "object" { return Json { installedAt: older.get("installedAt"), completed: older.get("completed") } }
+    var first = now()
+    for name in ["infrawrench.db", "ship-accounts.db"] {
+        born := bornAt(folder + "/" + name)
+        if born > 0 && born < first { first = born }
+    }
+    return Json { installedAt: isoFromMillis(floor(first)), completed: Json {} }
+}
+
+export func callsFor(input: Json, folder: string, osName: string) Json {
+    kept := finite(isoMillis(input.get("kept").text("installedAt"))) ? input.get("kept") : firstRecord(folder)
+    fresh := input.get("kept").text("installedAt") == kept.text("installedAt") ? jsonValue(null) : kept
+    var calls: Json[] = []
+    manifest := readJson(fetched(input.text("url"), MANIFEST_MAX))
+    viewer := Viewer { installedAt: isoMillis(kept.text("installedAt")), at: now(), completed: kept.get("completed"), os: osName, version: input.text("version"), signedIn: input.flag("signedIn"), locale: input.text("locale") }
+    for one in selectCalls(manifest.rows("callsToAction"), viewer) {
+        var text = one.text("markdown")
+        if text == "" {
+            address := textUrl(input.text("url"), one.text("markdownFile"))
+            if address != "" { text = fetched(address, MARKDOWN_MAX) }
+        }
+        // One whose text can't be read is left for the next check.
+        if text != "" { calls.push(one.set("markdown", text).dropKey("markdownFile").dropKey("added")) }
+    }
+    return Json { calls, fresh }
+}
+
+[host]
+export func pendingCalls(input: Json) Json {
+    here := platform()
+    return callsFor(input, homeDir() + "/Library/Application Support/Infrawrench", here == "darwin" ? "mac" : here == "win32" ? "windows" : "linux")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { map } from "std/collections"
+    import { createFile, tempFolder } from "std/fs"
+    import { join } from "std/str"
+
+    func viewer() Viewer {
+        return Viewer { installedAt: isoMillis("2026-01-01T00:00:00Z"), at: isoMillis("2026-06-01T00:00:00Z"), completed: Json { done: "x" }, os: "mac", version: "2.8.0", signedIn: false, locale: "pt-BR" }
+    }
+
+    func ids(entries: Json[], who: Viewer) string { return join(map(selectCalls(entries, who), (one: Json) => one.text("id")), " ") }
+
+    [test]
+    func only_what_applies_here_is_shown() {
+        base := Json { id: "a", addedAt: "2026-03-01T00:00:00Z", action: Json { type: "url", url: "https://example.com" }, markdown: "# Hi" }
+        but := (id: string, change: Json) => base.set("id", id).merge(change)
+        assertEq(ids([
+            but("later", Json { addedAt: "2026-04-01T00:00:00Z" }), base, base, but("done", Json {}), but("old", Json { addedAt: "2025-12-01T00:00:00Z" }), but("scheduled", Json { addedAt: "2026-07-01T00:00:00Z" }),
+            but("expired", Json { expiresAt: "2026-05-01T00:00:00Z" }), but("odd-date", Json { addedAt: "soon" }), but("scheme", Json { action: Json { type: "url", url: "javascript:alert(1)" } }), but("unknown-action", Json { action: Json { type: "call" } }),
+            but("no-text", Json { markdown: "" }), but("layout", Json { layout: "wide" })
+        ], viewer()), "a later")
+        when := (id: string, rule: Json) => but(id, Json { when: rule })
+        assertEq(ids([
+            when("mac", Json { os: ["mac", "linux"] }), when("windows", Json { os: ["windows"] }), when("odd-os", Json { os: ["mac", "beos"] }), when("local", Json { account: "local" }), when("cloud", Json { account: "cloud" }),
+            when("new", Json { minAppVersion: "2.8" }), when("newer", Json { minAppVersion: "2.8.1" }), when("past", Json { maxAppVersion: "2.7.9" }), when("odd-version", Json { minAppVersion: "two" }), when("newer-rule", Json { os: ["mac"], plan: "pro" })
+        ], viewer()), "mac local new")
+    }
+
+    [test]
+    func the_text_follows_the_language() {
+        entry := Json { id: "a", addedAt: "2026-03-01T00:00:00Z", action: Json { type: "sign-in" }, markdown: "Hello", actionLabel: "Go", translations: Json { pt: Json { markdownFile: "ola.md" }, fr: Json { markdown: "Salut" } } }
+        shown := selectCalls([entry], viewer())[0]
+        assertEq(shown.text("markdown") + shown.text("markdownFile") + shown.text("actionLabel"), "ola.mdGo")
+        assertEq(selectCalls([entry], Viewer { installedAt: viewer().installedAt, at: viewer().at, completed: Json {}, os: "mac", version: "1", signedIn: true, locale: "fr" }).length, 0)
+    }
+
+    [test]
+    func the_older_apps_record_is_kept() {
+        folder := tempFolder("iw-calls-")
+        assert(isoMillis(firstRecord(folder.path()).text("installedAt")) > now() - 60000)
+        assert(createFile(folder.path() + "/calls-to-action.json", utf8("{\"installedAt\":\"2026-01-01T00:00:00.000Z\",\"completed\":{\"a\":\"x\"}}"), false))
+        assertEq(firstRecord(folder.path()).encode(), "{\"installedAt\":\"2026-01-01T00:00:00.000Z\",\"completed\":{\"a\":\"x\"}}")
+        folder.close()
+    }
+
+    [test]
+    func a_text_file_stays_on_the_site() {
+        assertEq(textUrl("https://example.com/desktop/index.json", "a.md"), "https://example.com/desktop/a.md")
+        for outside in ["https://elsewhere.example/a.md", "//elsewhere.example/a.md", "http://example.com/a.md"] { assertEq(textUrl("https://example.com/desktop/index.json", outside), "") }
+        assert(compareVersions("2.8.0-beta.1", "2.8") == 0 && compareVersions("2.10.0", "2.9.9") > 0)
+    }
+}

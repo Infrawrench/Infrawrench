@@ -1,0 +1,1376 @@
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, toLower
+} from "std/str"
+import { floor, ceil, round, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { dict, reversed } from "std/collections"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+import {
+    appendQuery,
+    formatBytes,
+    externalIdOf,
+    reportUnreadListPart,
+    requireListPage,
+    listPageError,
+    listTruncatedError,
+    withAiCostTags
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { anthropicTokenType } from "./ai_rates"
+import { analyticsEvidence, analyticsWindow, buildClaudeSeats } from "./seats"
+import {
+    assignableRoles,
+    workspaceRoles,
+    inferenceGeos,
+    allowedGeoOptions,
+    workspaceRoleLabel,
+    toNum,
+    parseTags,
+    residencyBody,
+    splitMemberId,
+    formatActivity,
+    mapModel,
+    mapBatch,
+    mapFile,
+    mapWorkspace,
+    mapUser,
+    mapInvite,
+    mapApiKey,
+    mapWorkspaceMember,
+    mapRateLimit,
+    mapSkill
+} from "./mappers"
+import { renderAnthropicDetail, renderAnthropicSidebar } from "./render"
+
+func baseUrl() string { return "https://api.anthropic.com" }
+func anthropicVersion() string { return "2023-06-01" }
+func pageSize() number { return 1000 }
+func maxListPages() number { return 100 }
+func maxClaudeCodeDays() number { return 31 }
+func dayMs() number { return 86400000 }
+
+func adminKeyHint() string {
+    return "This section needs an Anthropic Admin API key (sk-ant-admin…). Add one to this account; a standard sk-ant-api key returns 401."
+}
+
+func addDays(isoDate: string, days: number) string {
+    ms := isoMillis(isoDate + "T00:00:00Z") + days * dayMs()
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+func dateSlice(s: string) string {
+    return len(s) >= 10 ? substring(s, 0, 10) : s
+}
+
+func fmtInt(n: number) string {
+    return numberText(n, "en-US", "", -1, -1)
+}
+
+export func createAnthropicClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    adminApiKey := credentials.text("adminApiKey")
+    analyticsApiKey := trim(credentials.text("analyticsApiKey"))
+    caCert := credentials.text("caCert")
+    hasAdminKey := len(adminApiKey) > 0
+    http := httpOf(services)
+
+    apiFetch := (path: string, method: string, body: Json, useAdmin: bool, useAnalytics: bool, beta: string) => {
+        if useAdmin && !hasAdminKey {
+            return Json {
+                ok: false,
+                status: 0,
+                body: null,
+                error: "Anthropic plugin: " + path + " requires an Admin API key. " + adminKeyHint()
+            }
+        }
+        keyVal := useAnalytics ? analyticsApiKey : (useAdmin ? adminApiKey : apiKey)
+        var headers = Json {
+            "x-api-key": keyVal,
+            "anthropic-version": anthropicVersion(),
+            Accept: "application/json"
+        }
+        if beta != "" {
+            headers = headers.set("anthropic-beta", jsonValue(beta))
+        }
+        hasBody := body.present() && body.kind() != "null"
+        var reqOpts = Json {
+            vendor: "Anthropic",
+            url: baseUrl() + path,
+            errorPath: path,
+            method: method != "" ? method : "GET",
+            headers,
+            contentType: "with-body",
+            caCert
+        }
+        if hasBody {
+            reqOpts = reqOpts.set("body", jsonValue(body.encode()))
+        }
+        return typedRestRequest(reqOpts, http)
+    }
+
+    listPaginated := (path: string, params: Json, useAdmin: bool, beta: string) => {
+        var out: Json[] = []
+        var afterId = ""
+        var pageIdx = 0
+        for pageIdx < maxListPages() {
+            var q = params.kind() == "object" ? params : Json {}
+            q = q.set("limit", jsonValue(pageSize()))
+            if afterId != "" { q = q.set("after_id", jsonValue(afterId)) }
+            res := apiFetch(appendQuery(path, q), "GET", jsonValue(null), useAdmin, false, beta)
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+            }
+            body := res.get("body")
+            page := requireListPage(body, "Anthropic", path, "data")
+            if !page.flag("ok") {
+                return Json { ok: false, status: 0, items: [], error: page.text("error") }
+            }
+            rows := page.rows("items")
+            for row in rows { out.push(row) }
+            if !body.flag("has_more") {
+                return Json { ok: true, status: res.num("status"), items: out }
+            }
+            lastId := body.text("last_id")
+            if lastId == "" {
+                errObj := listPageError("Anthropic", path, "data", jsonValue(rows), body)
+                return Json { ok: false, status: 0, items: [], error: errObj.errorMessage() }
+            }
+            afterId = lastId
+            pageIdx = pageIdx + 1
+        }
+        trunc := listTruncatedError("Anthropic", path, out.length, maxListPages(), 0)
+        return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+    }
+
+    listByPage := (path: string, params: Json, useAdmin: bool, useAnalytics: bool, limitSize: number) => {
+        var out: Json[] = []
+        var pageToken = ""
+        var pageIdx = 0
+        for pageIdx < maxListPages() {
+            var q = params.kind() == "object" ? params : Json {}
+            if limitSize > 0 { q = q.set("limit", jsonValue(limitSize)) }
+            if pageToken != "" { q = q.set("page", jsonValue(pageToken)) }
+            res := apiFetch(appendQuery(path, q), "GET", jsonValue(null), useAdmin, useAnalytics, "")
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+            }
+            body := res.get("body")
+            page := requireListPage(body, "Anthropic", path, "data")
+            if !page.flag("ok") {
+                return Json { ok: false, status: 0, items: [], error: page.text("error") }
+            }
+            for row in page.rows("items") { out.push(row) }
+            nextPage := body.text("next_page")
+            if nextPage == "" {
+                return Json { ok: true, status: res.num("status"), items: out }
+            }
+            pageToken = nextPage
+            pageIdx = pageIdx + 1
+        }
+        trunc := listTruncatedError("Anthropic", path, out.length, maxListPages(), 0)
+        return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+    }
+
+    handleAdminListResult := (res: Json) => {
+        if res.flag("ok") { return res }
+        is403 := res.num("status") == 403 || testPattern("API error 403\\b", "", res.text("error"))
+        if !is403 { return res }
+        if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return res
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    fetchModels := () => listPaginated("/v1/models", Json {}, false, "")
+    fetchBatches := () => listPaginated("/v1/messages/batches", Json {}, false, "")
+    fetchFiles := () => listByPage("/v1/files", Json {}, false, false, pageSize())
+    fetchSkills := () => listByPage("/v1/skills", Json {}, false, false, pageSize())
+
+    fetchWorkspaces := () => {
+        if !hasAdminKey { return Json { ok: true, items: [] } }
+        return listPaginated("/v1/organizations/workspaces", Json { include_archived: "true" }, true, "")
+    }
+
+    fetchUsers := () => {
+        if !hasAdminKey { return Json { ok: true, items: [] } }
+        return listPaginated("/v1/organizations/users", Json {}, true, "")
+    }
+
+    fetchInvites := () => {
+        if !hasAdminKey { return Json { ok: true, items: [] } }
+        return listPaginated("/v1/organizations/invites", Json {}, true, "")
+    }
+
+    fetchApiKeys := () => {
+        if !hasAdminKey { return Json { ok: true, items: [] } }
+        return listPaginated("/v1/organizations/api_keys", Json {}, true, "")
+    }
+
+    fetchRateLimits := () => {
+        if !hasAdminKey { return Json { ok: true, items: [] } }
+        return listByPage("/v1/organizations/rate_limits", Json {}, true, false, 0)
+    }
+
+    fetchWorkspaceRateLimits := (workspaceId: string) => {
+        return listByPage(
+            "/v1/organizations/workspaces/" + encodeUrlComponent(workspaceId) + "/rate_limits",
+            Json { include_inherited: "true" },
+            true,
+            false,
+            0
+        )
+    }
+
+    fetchWorkspaceMembers := (workspaceId: string) => {
+        return listPaginated(
+            "/v1/organizations/workspaces/" + encodeUrlComponent(workspaceId) + "/members",
+            Json {},
+            true,
+            ""
+        )
+    }
+
+    listWorkspaceMembers := (accountId: string) => {
+        if !hasAdminKey { return Json { ok: true, items: [] } }
+        wsRes := fetchWorkspaces()
+        if !wsRes.flag("ok") { return wsRes }
+        uRes := fetchUsers()
+        if !uRes.flag("ok") { return uRes }
+        var usersById = Json {}
+        for u in uRes.rows("items") {
+            uid := u.text("id")
+            if uid != "" { usersById = usersById.set(uid, u) }
+        }
+        var out: Json[] = []
+        for w in wsRes.rows("items") {
+            if w.text("archived_at") != "" { continue }
+            mRes := fetchWorkspaceMembers(w.text("id"))
+            if !mRes.flag("ok") { return mRes }
+            for m in mRes.rows("items") {
+                out.push(mapWorkspaceMember(accountId, m, usersById.get(m.text("user_id")), w))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "model" {
+            res := fetchModels()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapModel(accountId, m)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "message-batch" {
+            res := fetchBatches()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for b in res.rows("items") { out.push(mapBatch(accountId, b)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "file" {
+            res := fetchFiles()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for f in res.rows("items") { out.push(mapFile(accountId, f)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "skill" {
+            res := fetchSkills()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for sk in res.rows("items") { out.push(mapSkill(accountId, sk)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "workspace" {
+            res := fetchWorkspaces()
+            if !res.flag("ok") { return handleAdminListResult(res) }
+            var out: Json[] = []
+            for w in res.rows("items") { out.push(mapWorkspace(accountId, w)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "organization-user" {
+            res := fetchUsers()
+            if !res.flag("ok") { return handleAdminListResult(res) }
+            var out: Json[] = []
+            for u in res.rows("items") { out.push(mapUser(accountId, u)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "invite" {
+            res := fetchInvites()
+            if !res.flag("ok") { return handleAdminListResult(res) }
+            var out: Json[] = []
+            for i in res.rows("items") { out.push(mapInvite(accountId, i)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "api-key" {
+            res := fetchApiKeys()
+            if !res.flag("ok") { return handleAdminListResult(res) }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapApiKey(accountId, k)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "workspace-member" {
+            res := listWorkspaceMembers(accountId)
+            return handleAdminListResult(res)
+        }
+        if typeId == "rate-limit" {
+            res := fetchRateLimits()
+            if !res.flag("ok") { return handleAdminListResult(res) }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapRateLimit(accountId, r)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Anthropic plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resId: string, accountId: string) => {
+        ext := externalIdOf(resId)
+        if typeId == "message-batch" {
+            res := apiFetch("/v1/messages/batches/" + encodeUrlComponent(ext), "GET", jsonValue(null), false, false, "")
+            if !res.flag("ok") { return res }
+            return Json { ok: true, instance: mapBatch(accountId, res.get("body")) }
+        }
+        if typeId == "file" {
+            res := apiFetch("/v1/files/" + encodeUrlComponent(ext), "GET", jsonValue(null), false, false, "")
+            if !res.flag("ok") { return res }
+            return Json { ok: true, instance: mapFile(accountId, res.get("body")) }
+        }
+        if typeId == "skill" {
+            res := apiFetch("/v1/skills/" + encodeUrlComponent(ext), "GET", jsonValue(null), false, false, "")
+            if !res.flag("ok") { return res }
+            return Json { ok: true, instance: mapSkill(accountId, res.get("body")) }
+        }
+        if typeId == "workspace-member" {
+            sp := splitMemberId(ext)
+            if !sp.flag("ok") { return sp }
+            wsId := sp.text("workspaceId")
+            userId := sp.text("userId")
+            mRes := apiFetch(
+                "/v1/organizations/workspaces/" + encodeUrlComponent(wsId) + "/members/" + encodeUrlComponent(userId),
+                "GET",
+                jsonValue(null),
+                true,
+                false,
+                ""
+            )
+            if !mRes.flag("ok") { return mRes }
+
+            uRes := apiFetch("/v1/organizations/users/" + encodeUrlComponent(userId), "GET", jsonValue(null), true, false, "")
+            var userObj = jsonValue(null)
+            if uRes.flag("ok") {
+                userObj = uRes.get("body")
+            } else {
+                ust := uRes.num("status")
+                if ust != 403 && ust != 404 { return uRes }
+            }
+
+            wRes := apiFetch("/v1/organizations/workspaces/" + encodeUrlComponent(wsId), "GET", jsonValue(null), true, false, "")
+            var wsObj = jsonValue(null)
+            if wRes.flag("ok") {
+                wsObj = wRes.get("body")
+            } else {
+                wst := wRes.num("status")
+                if wst != 403 && wst != 404 { return wRes }
+            }
+
+            return Json { ok: true, instance: mapWorkspaceMember(accountId, mRes.get("body"), userObj, wsObj) }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resId {
+                return Json { ok: true, instance: item }
+            }
+        }
+        return Json { ok: false, error: "Anthropic plugin: resource " + typeId + "/" + resId + " not found" }
+    }
+
+    fetchTokenSeries := (filterKey: string, filterVal: string, startMs: number, endMs: number) => {
+        spanMs := max(endMs - startMs, 60000)
+        useHourly := spanMs <= 7 * dayMs()
+        baseQuery := Json {
+            bucket_width: useHourly ? "1h" : "1d",
+            limit: useHourly ? "168" : "31",
+            starting_at: isoFromMillis(startMs),
+            ending_at: isoFromMillis(endMs)
+        }.set(filterKey, jsonValue([filterVal]))
+
+        var buckets: Json[] = []
+        var pageToken = ""
+        var i = 0
+        for i < 5 {
+            var q = baseQuery
+            if pageToken != "" { q = q.set("page", jsonValue(pageToken)) }
+            res := apiFetch(appendQuery("/v1/organizations/usage_report/messages", q), "GET", jsonValue(null), true, false, "")
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            for b in body.rows("data") { buckets.push(b) }
+            if !body.flag("has_more") || body.text("next_page") == "" { break }
+            pageToken = body.text("next_page")
+            i = i + 1
+        }
+
+        var inputPoints: Json[] = []
+        var outputPoints: Json[] = []
+        var cacheReadPoints: Json[] = []
+        var cacheWritePoints: Json[] = []
+        var webSearchPoints: Json[] = []
+
+        for bucket in buckets {
+            timestamp := isoMillis(bucket.text("starting_at"))
+            if !finite(timestamp) { continue }
+            var inp = 0
+            var outp = 0
+            var cacheRead = 0
+            var cacheWrite = 0
+            var webSearch = 0
+            for result in bucket.rows("results") {
+                inp = inp + toNum(result.get("uncached_input_tokens"))
+                outp = outp + toNum(result.get("output_tokens"))
+                cacheRead = cacheRead + toNum(result.get("cache_read_input_tokens"))
+                cc := result.get("cache_creation")
+                if cc.kind() == "object" {
+                    cacheWrite = cacheWrite + toNum(cc.get("ephemeral_1h_input_tokens")) + toNum(cc.get("ephemeral_5m_input_tokens"))
+                }
+                stu := result.get("server_tool_use")
+                if stu.kind() == "object" {
+                    webSearch = webSearch + toNum(stu.get("web_search_requests"))
+                }
+            }
+            inputPoints.push(Json { timestamp, value: inp })
+            outputPoints.push(Json { timestamp, value: outp })
+            cacheReadPoints.push(Json { timestamp, value: cacheRead })
+            cacheWritePoints.push(Json { timestamp, value: cacheWrite })
+            webSearchPoints.push(Json { timestamp, value: webSearch })
+        }
+
+        return Json {
+            ok: true,
+            series: [
+                Json { label: "Input tokens (uncached)", unit: "tokens", points: inputPoints },
+                Json { label: "Output tokens", unit: "tokens", points: outputPoints },
+                Json { label: "Cache read tokens", unit: "tokens", points: cacheReadPoints },
+                Json { label: "Cache write tokens", unit: "tokens", points: cacheWritePoints },
+                Json { label: "Web search requests", unit: "requests", points: webSearchPoints }
+            ]
+        }
+    }
+
+    fetchWorkspaceCostSeries := (workspaceId: string, startMs: number, endMs: number) => {
+        firstDay := floor(startMs / dayMs()) * dayMs()
+        lastDay := min(ceil(endMs / dayMs()) * dayMs(), floor(now() / dayMs()) * dayMs())
+        if firstDay >= lastDay {
+            return Json { ok: true, series: Json { label: "Cost", unit: "USD", points: [] } }
+        }
+        baseQuery := Json {
+            starting_at: isoFromMillis(firstDay),
+            ending_at: isoFromMillis(lastDay),
+            bucket_width: "1d",
+            limit: "31",
+            "group_by[]": ["workspace_id"]
+        }
+        var points: Json[] = []
+        var pageToken = ""
+        var i = 0
+        for i < 5 {
+            var q = baseQuery
+            if pageToken != "" { q = q.set("page", jsonValue(pageToken)) }
+            res := apiFetch(appendQuery("/v1/organizations/cost_report", q), "GET", jsonValue(null), true, false, "")
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            for bucket in body.rows("data") {
+                timestamp := isoMillis(bucket.text("starting_at"))
+                if !finite(timestamp) { continue }
+                var cents = 0
+                for result in bucket.rows("results") {
+                    if result.text("workspace_id") != workspaceId { continue }
+                    amtVal := result.get("amount")
+                    amt := amtVal.kind() == "number" ? amtVal.asNum() : parseNumber(result.text("amount"))
+                    if finite(amt) { cents = cents + amt }
+                }
+                points.push(Json { timestamp, value: round(cents) / 100 })
+            }
+            if !body.flag("has_more") || body.text("next_page") == "" { break }
+            pageToken = body.text("next_page")
+            i = i + 1
+        }
+        return Json { ok: true, series: Json { label: "Cost", unit: "USD", points } }
+    }
+
+    fetchClaudeCodeSeries := (matchMode: string, matchValue: string, startMs: number, endMs: number) => {
+        lastDay := floor(endMs / dayMs()) * dayMs()
+        firstDay := max(floor(startMs / dayMs()) * dayMs(), lastDay - (maxClaudeCodeDays() - 1) * dayMs())
+
+        var sessionsPts: Json[] = []
+        var addedPts: Json[] = []
+        var removedPts: Json[] = []
+        var commitsPts: Json[] = []
+        var prsPts: Json[] = []
+        var acceptPts: Json[] = []
+        var costPts: Json[] = []
+
+        var day = firstDay
+        for day <= lastDay {
+            date := dateSlice(isoFromMillis(day))
+            var sessions = 0
+            var added = 0
+            var removed = 0
+            var commits = 0
+            var prs = 0
+            var accepted = 0
+            var rejected = 0
+            var cost = 0
+
+            var pageToken = ""
+            var i = 0
+            for i < 5 {
+                var q = Json { starting_at: date, limit: "1000" }
+                if pageToken != "" { q = q.set("page", jsonValue(pageToken)) }
+                res := apiFetch(appendQuery("/v1/organizations/usage_report/claude_code", q), "GET", jsonValue(null), true, false, "")
+                if !res.flag("ok") { return res }
+                body := res.get("body")
+                for record in body.rows("data") {
+                    actor := record.get("actor")
+                    var matched = false
+                    if actor.kind() == "object" {
+                        if matchMode == "api_key_name" {
+                            matched = actor.text("type") == "api_actor" && actor.text("api_key_name") == matchValue
+                        } else {
+                            matched = toLower(actor.text("email_address")) == matchValue
+                        }
+                    }
+                    if !matched { continue }
+                    core := record.get("core_metrics")
+                    if core.kind() == "object" {
+                        sessions = sessions + toNum(core.get("num_sessions"))
+                        loc := core.get("lines_of_code")
+                        if loc.kind() == "object" {
+                            added = added + toNum(loc.get("added"))
+                            removed = removed + toNum(loc.get("removed"))
+                        }
+                        commits = commits + toNum(core.get("commits_by_claude_code"))
+                        prs = prs + toNum(core.get("pull_requests_by_claude_code"))
+                    }
+                    toolActions := record.get("tool_actions")
+                    if toolActions.kind() == "object" {
+                        for tk in toolActions.keys() {
+                            tool := toolActions.get(tk)
+                            if tool.kind() == "object" {
+                                accepted = accepted + toNum(tool.get("accepted"))
+                                rejected = rejected + toNum(tool.get("rejected"))
+                            }
+                        }
+                    }
+                    for modelBreak in record.rows("model_breakdown") {
+                        est := modelBreak.get("estimated_cost")
+                        if est.kind() == "object" {
+                            cost = cost + toNum(est.get("amount")) / 100
+                        }
+                    }
+                }
+                if !body.flag("has_more") || body.text("next_page") == "" { break }
+                pageToken = body.text("next_page")
+                i = i + 1
+            }
+
+            sessionsPts.push(Json { timestamp: day, value: sessions })
+            addedPts.push(Json { timestamp: day, value: added })
+            removedPts.push(Json { timestamp: day, value: removed })
+            commitsPts.push(Json { timestamp: day, value: commits })
+            prsPts.push(Json { timestamp: day, value: prs })
+            acceptVal := accepted + rejected > 0 ? round((accepted / (accepted + rejected)) * 1000) / 10 : 0
+            acceptPts.push(Json { timestamp: day, value: acceptVal })
+            costPts.push(Json { timestamp: day, value: round(cost * 100) / 100 })
+            day = day + dayMs()
+        }
+
+        return Json {
+            ok: true,
+            series: [
+                Json { label: "Claude Code sessions", unit: "sessions", points: sessionsPts },
+                Json { label: "Claude Code lines added", unit: "lines", points: addedPts },
+                Json { label: "Claude Code lines removed", unit: "lines", points: removedPts },
+                Json { label: "Claude Code commits", unit: "commits", points: commitsPts },
+                Json { label: "Claude Code pull requests", unit: "PRs", points: prsPts },
+                Json { label: "Claude Code edit acceptance", unit: "%", points: acceptPts },
+                Json { label: "Claude Code estimated cost", unit: "USD", points: costPts }
+            ]
+        }
+    }
+
+    fetchCostBuckets := (baseQuery: Json) => {
+        path := "/v1/organizations/cost_report"
+        var buckets: Json[] = []
+        var pageToken = ""
+        var i = 0
+        for i < maxListPages() {
+            var q = baseQuery
+            if pageToken != "" { q = q.set("page", jsonValue(pageToken)) }
+            res := apiFetch(appendQuery(path, q), "GET", jsonValue(null), true, false, "")
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            page := requireListPage(body, "Anthropic", path, "data")
+            if !page.flag("ok") {
+                return Json { ok: false, status: 0, buckets: [], error: page.text("error") }
+            }
+            rows := page.rows("items")
+            for row in rows { buckets.push(row) }
+            if !body.flag("has_more") {
+                return Json { ok: true, buckets }
+            }
+            nextPage := body.text("next_page")
+            if nextPage == "" {
+                errObj := listPageError("Anthropic", path, "data", jsonValue(rows), body)
+                return Json { ok: false, status: 0, buckets: [], error: errObj.errorMessage() }
+            }
+            pageToken = nextPage
+            i = i + 1
+        }
+        trunc := listTruncatedError("Anthropic", path, buckets.length, maxListPages(), 0)
+        return Json { ok: false, status: 0, buckets: [], error: trunc.errorMessage() }
+    }
+
+    // ---- Exported client methods & capabilities ----
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchSeats", (args: Json[]) => {
+        options := args.length > 1 ? args[1] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if !hasAdminKey { return ClientReply.Ok(jsonValue([])) }
+        uRes := listPaginated("/v1/organizations/users", Json {}, true, "")
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        users := uRes.rows("items")
+        hasAnalytics := len(analyticsApiKey) > 0
+        initial := buildClaudeSeats(users, jsonValue(null), hasAnalytics)
+        if initial.length == 0 || !hasAnalytics {
+            return ClientReply.Ok(jsonValue(initial))
+        }
+        lookback := options.get("lookbackDays").kind() == "number" ? options.num("lookbackDays") : 30
+        win := analyticsWindow(lookback, now())
+        aRes := listByPage(
+            "/v1/organizations/analytics/users",
+            Json {
+                starting_date: win.text("startingDate"),
+                ending_date: win.text("endingDate")
+            },
+            false,
+            true,
+            pageSize()
+        )
+        if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+        ev := analyticsEvidence(aRes.rows("items"), win.num("windowDays"))
+        return ClientReply.Ok(jsonValue(buildClaudeSeats(users, ev, true)))
+    })
+
+    capabilities.put("removeSeat", (args: Json[]) => {
+        seat := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        memberId := seat.text("memberId")
+        res := apiFetch(
+            "/v1/organizations/users/" + encodeUrlComponent(memberId),
+            "DELETE",
+            jsonValue(null),
+            true,
+            false,
+            ""
+        )
+        if !res.flag("ok") {
+            msg := res.text("error")
+            st := res.num("status")
+            if st == 400 || testPattern("API error 400\\b", "", msg) {
+                return ClientReply.Err("Anthropic refused to remove this member. Owners and admins are removed in claude.ai organization settings, and members provisioned by SCIM are removed in your identity provider.", st)
+            }
+            if st == 401 || st == 403 || testPattern("API error (401|403)\\b", "", msg) {
+                return ClientReply.Err("Anthropic refused the request. Removing members needs an Admin API key with the write:members scope.", st)
+            }
+            return ClientReply.Err(msg, st)
+        }
+        return ClientReply.Ok(Json {
+            effective: "end-of-cycle",
+            message: "Removed. The seat is back in your organization's pool; lower the seat count in claude.ai billing to stop paying for it."
+        })
+    })
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("instance"))
+    }
+
+    resolveOutputFn := (typeId: string, resId: string, outputKey: string, accountId: string) => {
+        rRes := getResourceInternal(typeId, resId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        outputs := rRes.get("instance").get("resolvedOutputs")
+        if outputs.kind() == "object" && outputs.get(outputKey).exists() && outputs.get(outputKey).kind() != "null" {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        return ClientReply.Err("Anthropic plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        if typeId == "workspace" {
+            var geoOpts: Json[] = []
+            for g in inferenceGeos() { geoOpts.push(Json { id: g, label: g }) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Workspace Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "Production",
+                        description: "Shown in the Console workspace switcher. Up to 40 characters, and up to 100 workspaces per organization; archived ones don't count."
+                    },
+                    Json {
+                        key: "displayColor",
+                        label: "Display Color",
+                        kind: "text",
+                        required: false,
+                        placeholder: "#6C5BB9",
+                        description: "Hex colour for the workspace in the Console. Leave blank for the default."
+                    },
+                    Json {
+                        key: "allowedInferenceGeos",
+                        label: "Allowed Inference Geos",
+                        kind: "select",
+                        required: false,
+                        options: allowedGeoOptions(),
+                        defaultValue: "unrestricted",
+                        description: "Where requests from this workspace are allowed to run."
+                    },
+                    Json {
+                        key: "defaultInferenceGeo",
+                        label: "Default Inference Geo",
+                        kind: "select",
+                        required: false,
+                        options: geoOpts,
+                        defaultValue: "global",
+                        description: "Used when a request omits inference_geo. Must be one of the allowed geos. Data is stored in the us workspace geo, which cannot be changed later."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "workspace-member" {
+            wsRes := fetchWorkspaces()
+            if !wsRes.flag("ok") { return ClientReply.Err(wsRes.text("error"), wsRes.num("status")) }
+            uRes := fetchUsers()
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            parentWorkspace := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            var fields: Json[] = []
+            if parentWorkspace != "" {
+                fields.push(Json {
+                    key: "workspaceId",
+                    label: "Workspace",
+                    kind: "text",
+                    required: true,
+                    hidden: true,
+                    defaultValue: parentWorkspace
+                })
+            } else {
+                var wsOpts: Json[] = []
+                for w in wsRes.rows("items") {
+                    if w.text("archived_at") != "" { continue }
+                    wid := w.text("id")
+                    wsOpts.push(Json {
+                        id: wid,
+                        label: w.text("name") != "" ? w.text("name") : wid,
+                        description: wid
+                    })
+                }
+                fields.push(Json {
+                    key: "workspaceId",
+                    label: "Workspace",
+                    kind: "select",
+                    required: true,
+                    options: wsOpts,
+                    description: "The Default Workspace has no id and cannot be managed here: every organization member can already use it."
+                })
+            }
+            var userOpts: Json[] = []
+            for u in uRes.rows("items") {
+                uid := u.text("id")
+                email := u.text("email")
+                role := u.text("role")
+                lbl := u.text("name") != "" ? u.text("name") : (email != "" ? email : uid)
+                var descParts: string[] = []
+                if email != "" { descParts.push(email) }
+                if role != "" { descParts.push(role) }
+                userOpts.push(Json {
+                    id: uid,
+                    label: lbl,
+                    description: join(descParts, " · ")
+                })
+            }
+            fields.push(Json {
+                key: "userId",
+                label: "Member",
+                kind: "select",
+                required: true,
+                options: userOpts,
+                description: "Only existing organization members can be added. Invite new people first."
+            })
+            fields.push(Json {
+                key: "workspaceRole",
+                label: "Workspace Role",
+                kind: "select",
+                required: true,
+                options: workspaceRoles(),
+                defaultValue: "workspace_developer",
+                description: "Workspace Billing cannot be assigned when adding a member; set it afterwards by editing the membership."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "invite" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "email",
+                        label: "Email",
+                        kind: "text",
+                        required: true,
+                        placeholder: "teammate@example.com"
+                    },
+                    Json {
+                        key: "role",
+                        label: "Role",
+                        kind: "select",
+                        required: true,
+                        options: assignableRoles(),
+                        defaultValue: "user",
+                        description: "The admin role cannot be assigned through the API. On seat-based plans the invite consumes a seat from the lowest tier with availability and fails when none is free."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "api-key" {
+            return ClientReply.Err("Anthropic plugin: API keys cannot be created through the API. Create them in the Claude Console under Settings → API keys.", 0)
+        }
+
+        return ClientReply.Err("Anthropic plugin: no create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId == "workspace" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Workspace name is required", 0) }
+            var body = Json { name }
+            color := trim(fields.text("displayColor"))
+            if color != "" { body = body.set("display_color", jsonValue(color)) }
+            resRes := residencyBody(fields)
+            if !resRes.flag("ok") { return ClientReply.Err(resRes.text("error"), 0) }
+            if resRes.flag("present") {
+                body = body.set("data_residency", resRes.get("residency"))
+            }
+            res := apiFetch("/v1/organizations/workspaces", "POST", body, true, false, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWorkspace(accountId, res.get("body")))
+        }
+
+        if typeId == "workspace-member" {
+            workspaceId := trim(fields.text("workspaceId"))
+            userId := trim(fields.text("userId"))
+            workspaceRole := fields.text("workspaceRole") != "" ? fields.text("workspaceRole") : "workspace_developer"
+            if workspaceId == "" || userId == "" {
+                return ClientReply.Err("Pick a workspace and a member", 0)
+            }
+            if workspaceRole == "workspace_billing" {
+                return ClientReply.Err("Anthropic plugin: workspace_billing cannot be assigned when adding a member. Add them with another role, then edit the membership.", 0)
+            }
+            res := apiFetch(
+                "/v1/organizations/workspaces/" + encodeUrlComponent(workspaceId) + "/members",
+                "POST",
+                Json { user_id: userId, workspace_role: workspaceRole },
+                true,
+                false,
+                ""
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWorkspaceMember(accountId, res.get("body"), jsonValue(null), jsonValue(null)))
+        }
+
+        if typeId == "invite" {
+            email := trim(fields.text("email"))
+            role := fields.text("role") != "" ? fields.text("role") : "user"
+            if email == "" { return ClientReply.Err("Invite email is required", 0) }
+            res := apiFetch("/v1/organizations/invites", "POST", Json { email, role }, true, false, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapInvite(accountId, res.get("body")))
+        }
+
+        return ClientReply.Err("Anthropic plugin: createResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resId)
+
+        if typeId == "workspace" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            color := trim(fields.text("displayColor"))
+            if color != "" { body = body.set("display_color", jsonValue(color)) }
+            if fields.get("tags").exists() {
+                tRes := parseTags(fields.text("tags"))
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+                body = body.set("tags", tRes.get("tags"))
+            }
+            resRes := residencyBody(fields)
+            if !resRes.flag("ok") { return ClientReply.Err(resRes.text("error"), 0) }
+            if resRes.flag("present") {
+                body = body.set("data_residency", resRes.get("residency"))
+            }
+            res := apiFetch("/v1/organizations/workspaces/" + encodeUrlComponent(ext), "POST", body, true, false, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWorkspace(accountId, res.get("body")))
+        }
+
+        if typeId == "workspace-member" {
+            workspaceRole := fields.text("workspaceRole")
+            if workspaceRole == "" {
+                return ClientReply.Err("Anthropic plugin: workspace role is the only editable field on a member", 0)
+            }
+            sp := splitMemberId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := apiFetch(
+                "/v1/organizations/workspaces/" + encodeUrlComponent(sp.text("workspaceId")) + "/members/" + encodeUrlComponent(sp.text("userId")),
+                "POST",
+                Json { workspace_role: workspaceRole },
+                true,
+                false,
+                ""
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWorkspaceMember(accountId, res.get("body"), jsonValue(null), jsonValue(null)))
+        }
+
+        if typeId == "organization-user" {
+            role := fields.text("role")
+            if role == "" {
+                return ClientReply.Err("Anthropic plugin: role is the only editable field on a member", 0)
+            }
+            res := apiFetch(
+                "/v1/organizations/users/" + encodeUrlComponent(ext),
+                "POST",
+                Json { role },
+                true,
+                false,
+                ""
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapUser(accountId, res.get("body")))
+        }
+
+        if typeId == "api-key" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("status").exists() {
+                status := fields.text("status")
+                if status == "expired" {
+                    return ClientReply.Err("Anthropic plugin: \"expired\" is a state the API reports, not one you can set. Use active, inactive or archived.", 0)
+                }
+                body = body.set("status", jsonValue(status))
+            }
+            res := apiFetch("/v1/organizations/api_keys/" + encodeUrlComponent(ext), "POST", body, true, false, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapApiKey(accountId, res.get("body")))
+        }
+
+        return ClientReply.Err("Anthropic plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resId: string, _accountId: string) => {
+        ext := externalIdOf(resId)
+
+        if typeId == "message-batch" {
+            res := apiFetch("/v1/messages/batches/" + encodeUrlComponent(ext), "DELETE", jsonValue(null), false, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "file" {
+            res := apiFetch("/v1/files/" + encodeUrlComponent(ext), "DELETE", jsonValue(null), false, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "skill" {
+            res := apiFetch("/v1/skills/" + encodeUrlComponent(ext), "DELETE", jsonValue(null), false, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "workspace-member" {
+            sp := splitMemberId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := apiFetch(
+                "/v1/organizations/workspaces/" + encodeUrlComponent(sp.text("workspaceId")) + "/members/" + encodeUrlComponent(sp.text("userId")),
+                "DELETE",
+                jsonValue(null),
+                true,
+                false,
+                ""
+            )
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "organization-user" {
+            res := apiFetch("/v1/organizations/users/" + encodeUrlComponent(ext), "DELETE", jsonValue(null), true, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "invite" {
+            res := apiFetch("/v1/organizations/invites/" + encodeUrlComponent(ext), "DELETE", jsonValue(null), true, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "api-key" {
+            return ClientReply.Err("Anthropic plugin: API keys cannot be deleted through the API. Use the \"Deactivate key\" action instead, which revokes the key.", 0)
+        }
+        if typeId == "workspace" {
+            return ClientReply.Err("Anthropic plugin: workspaces cannot be deleted. Use the \"Archive workspace\" action. Archiving is irreversible and revokes every API key in the workspace.", 0)
+        }
+        return ClientReply.Err("Anthropic plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+
+        if typeId == "message-batch" && actionId == "cancel-batch" {
+            res := apiFetch("/v1/messages/batches/" + encodeUrlComponent(ext) + "/cancel", "POST", jsonValue(null), false, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "workspace" && actionId == "archive-workspace" {
+            res := apiFetch("/v1/organizations/workspaces/" + encodeUrlComponent(ext) + "/archive", "POST", jsonValue(null), true, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "api-key" && (actionId == "deactivate-key" || actionId == "activate-key") {
+            status := actionId == "deactivate-key" ? "inactive" : "active"
+            res := apiFetch("/v1/organizations/api_keys/" + encodeUrlComponent(ext), "POST", Json { status }, true, false, "")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Err("Anthropic plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if !hasAdminKey { return ClientReply.Ok(jsonValue([])) }
+
+        var filterKey = ""
+        if resourceTypeId == "model" {
+            filterKey = "models[]"
+        } else if resourceTypeId == "workspace" {
+            filterKey = "workspace_ids[]"
+        } else if resourceTypeId == "api-key" {
+            filterKey = "api_key_ids[]"
+        } else if resourceTypeId == "organization-user" {
+            filterKey = "account_ids[]"
+        } else {
+            return ClientReply.Ok(jsonValue([]))
+        }
+
+        ext := externalIdOf(resId)
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 7 * dayMs()
+
+        tokRes := fetchTokenSeries(filterKey, ext, startMs, endMs)
+        if !tokRes.flag("ok") { return ClientReply.Err(tokRes.text("error"), tokRes.num("status")) }
+        tokenSeries := tokRes.rows("series")
+
+        if resourceTypeId == "workspace" {
+            costRes := fetchWorkspaceCostSeries(ext, startMs, endMs)
+            if !costRes.flag("ok") { return ClientReply.Err(costRes.text("error"), costRes.num("status")) }
+            var out: Json[] = [costRes.get("series")]
+            for s in tokenSeries { out.push(s) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if resourceTypeId == "api-key" {
+            kRes := apiFetch("/v1/organizations/api_keys/" + encodeUrlComponent(ext), "GET", jsonValue(null), true, false, "")
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            keyName := kRes.get("body").kind() == "object" ? kRes.get("body").text("name") : ""
+            if keyName == "" { return ClientReply.Ok(jsonValue(tokenSeries)) }
+            ccRes := fetchClaudeCodeSeries("api_key_name", keyName, startMs, endMs)
+            if !ccRes.flag("ok") { return ClientReply.Err(ccRes.text("error"), ccRes.num("status")) }
+            var out: Json[] = []
+            for s in tokenSeries { out.push(s) }
+            for s in ccRes.rows("series") { out.push(s) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if resourceTypeId != "organization-user" {
+            return ClientReply.Ok(jsonValue(tokenSeries))
+        }
+
+        uRes := apiFetch("/v1/organizations/users/" + encodeUrlComponent(ext), "GET", jsonValue(null), true, false, "")
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        email := uRes.get("body").kind() == "object" ? toLower(uRes.get("body").text("email")) : ""
+        if email == "" { return ClientReply.Ok(jsonValue(tokenSeries)) }
+        ccRes := fetchClaudeCodeSeries("email", email, startMs, endMs)
+        if !ccRes.flag("ok") { return ClientReply.Err(ccRes.text("error"), ccRes.num("status")) }
+        var out: Json[] = []
+        for s in tokenSeries { out.push(s) }
+        for s in ccRes.rows("series") { out.push(s) }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getLogsFn := (typeId: string, resId: string, _accountId: string, params: Json) => {
+        if typeId != "organization-user" {
+            return ClientReply.Err("Anthropic plugin: no logs for type \"" + typeId + "\"", 0)
+        }
+        container := "activity"
+        wrapLines := (lines: string[]) => {
+            var text = ""
+            for line in lines { text = text + line + "\n" }
+            return Json { text, containers: [container], activeContainer: container }
+        }
+        if !hasAdminKey {
+            return ClientReply.Ok(wrapLines([adminKeyHint()]))
+        }
+        rawTail := params.kind() == "object" && params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+        tailLimit := min(max(rawTail, 1), 1000)
+        q := Json {
+            limit: "" + tailLimit,
+            "actor_ids[]": [externalIdOf(resId)]
+        }
+        res := apiFetch(appendQuery("/v1/compliance/activities", q), "GET", jsonValue(null), true, false, "")
+        if !res.flag("ok") {
+            if res.num("status") == 403 || testPattern(" 403 ", "", res.text("error")) {
+                return ClientReply.Ok(wrapLines([
+                    "The Activity Feed is not available to this Admin API key. Turn on the Compliance API in Claude Console → Settings → Security, then create a new Admin API key: keys made before the Compliance API was enabled never gain access to the feed."
+                ]))
+            }
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        var rawRows: Json[] = []
+        if res.get("body").kind() == "object" {
+            rawRows = res.get("body").rows("data")
+        }
+        revRows := reversed(rawRows)
+        var lines: string[] = []
+        for act in revRows {
+            lines.push(formatActivity(act))
+        }
+        return ClientReply.Ok(wrapLines(lines.length > 0 ? lines : ["No activity recorded for this member."]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        if !hasAdminKey {
+            return ClientReply.Err("Anthropic cost reporting needs an Admin API key (sk-ant-admin…). Add one to this account; a standard API key returns 401.", 0)
+        }
+        fromDate := costRange.text("fromDate")
+        toDate := costRange.text("toDate")
+        today := dateSlice(isoFromMillis(now()))
+        exclusiveEnd := addDays(toDate, 1)
+        endingDay := exclusiveEnd > today ? today : exclusiveEnd
+        if fromDate >= endingDay {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        baseQuery := Json {
+            starting_at: fromDate + "T00:00:00Z",
+            ending_at: endingDay + "T00:00:00Z",
+            bucket_width: "1d",
+            limit: "31",
+            "group_by[]": ["description", "workspace_id"]
+        }
+        bRes := fetchCostBuckets(baseQuery)
+        if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+
+        var rows: Json[] = []
+        for bucket in bRes.rows("buckets") {
+            date := dateSlice(bucket.text("starting_at"))
+            if len(date) != 10 { continue }
+            resPage := requireListPage(bucket, "Anthropic", "/v1/organizations/cost_report", "results")
+            if !resPage.flag("ok") { return ClientReply.Err(resPage.text("error"), 0) }
+            for result in resPage.rows("items") {
+                amtVal := result.get("amount")
+                cents := amtVal.kind() == "number" ? amtVal.asNum() : parseNumber(result.text("amount"))
+                if !finite(cents) { continue }
+                service := result.text("description") != ""
+                    ? result.text("description")
+                    : (result.text("cost_type") != "" ? result.text("cost_type") : "Claude API usage")
+                resWorkspace := result.text("workspace_id") != "" ? result.text("workspace_id") : "default-workspace"
+                currency := result.text("currency") != "" ? result.text("currency") : "USD"
+                baseRow := Json {
+                    date,
+                    service,
+                    resourceId: resWorkspace,
+                    currency,
+                    amount: cents / 100
+                }
+                var tagSpec = Json { provider: "anthropic" }
+                if result.text("cost_type") == "tokens" {
+                    if result.text("model") != "" {
+                        tagSpec = tagSpec.set("model", jsonValue(result.text("model")))
+                    }
+                    tt := anthropicTokenType(result.text("token_type"))
+                    if tt != "" {
+                        tagSpec = tagSpec.set("tokenType", jsonValue(tt))
+                    }
+                }
+                rows.push(withAiCostTags(baseRow, tagSpec))
+            }
+        }
+        return ClientReply.Ok(jsonValue(rows))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        gRes := getResourceInternal(resourceTypeId, resId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        fields := gRes.get("instance").get("fields")
+
+        if resourceTypeId == "model" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Context", value: fmtInt(toNum(fields.get("maxInputTokens"))) + " tok" },
+                Json { label: "Max output", value: fmtInt(toNum(fields.get("maxTokens"))) + " tok" },
+                Json { label: "Vision", value: fields.flag("vision") ? "Yes" : "No" }
+            ]))
+        }
+        if resourceTypeId == "message-batch" {
+            status := fields.text("processingStatus")
+            errored := toNum(fields.get("errored"))
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: status, variant: status == "ended" ? "status-healthy" : "default" },
+                Json { label: "Succeeded", value: "" + toNum(fields.get("succeeded")) },
+                Json { label: "Errored", value: "" + errored, variant: errored > 0 ? "status-error" : "default" }
+            ]))
+        }
+        if resourceTypeId == "file" {
+            mime := fields.text("mimeType")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Size", value: formatBytes(toNum(fields.get("sizeBytes"))) },
+                Json { label: "Type", value: mime != "" ? mime : "unknown" }
+            ]))
+        }
+        if resourceTypeId == "workspace" {
+            archived := fields.text("archivedAt") != ""
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "State",
+                    value: archived ? "Archived" : "Active",
+                    variant: archived ? "status-degraded" : "status-healthy"
+                },
+                Json { label: "Created", value: dateSlice(fields.text("createdAt")) }
+            ]))
+        }
+        if resourceTypeId == "organization-user" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Role", value: fields.text("role") },
+                Json { label: "Joined", value: dateSlice(fields.text("addedAt")) }
+            ]))
+        }
+        if resourceTypeId == "invite" {
+            status := fields.text("status")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "Status",
+                    value: status,
+                    variant: status == "pending" ? "default" : "status-degraded"
+                },
+                Json { label: "Expires", value: dateSlice(fields.text("expiresAt")) }
+            ]))
+        }
+        if resourceTypeId == "api-key" {
+            status := fields.text("status")
+            hint := fields.text("partialKeyHint")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "Status",
+                    value: status,
+                    variant: status == "active" ? "status-healthy" : "status-degraded"
+                },
+                Json { label: "Hint", value: hint != "" ? hint : "—" }
+            ]))
+        }
+        if resourceTypeId == "workspace-member" {
+            wsLabel := fields.text("workspaceName") != "" ? fields.text("workspaceName") : fields.text("workspaceId")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Role", value: workspaceRoleLabel(fields.text("workspaceRole")) },
+                Json { label: "Workspace", value: wsLabel }
+            ]))
+        }
+        if resourceTypeId == "rate-limit" {
+            var stats: Json[] = []
+            rpm := toNum(fields.get("requestsPerMinute"))
+            ipm := toNum(fields.get("inputTokensPerMinute"))
+            opm := toNum(fields.get("outputTokensPerMinute"))
+            if rpm != 0 { stats.push(Json { label: "Requests / min", value: fmtInt(rpm) }) }
+            if ipm != 0 { stats.push(Json { label: "Input tok / min", value: fmtInt(ipm) }) }
+            if opm != 0 { stats.push(Json { label: "Output tok / min", value: fmtInt(opm) }) }
+            stats.push(Json { label: "Group", value: fields.text("groupType") })
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if resourceTypeId == "skill" {
+            upd := dateSlice(fields.text("updatedAt"))
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Source", value: fields.text("source") },
+                Json { label: "Updated", value: upd != "" ? upd : "—" }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        typeId := resource.text("resourceTypeId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+
+        if typeId == "workspace" && hasAdminKey {
+            if resource.get("fields").text("archivedAt") != "" {
+                return ClientReply.Ok(resource)
+            }
+            lRes := fetchWorkspaceRateLimits(ext)
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs.set("__rateLimits__", jsonValue(lRes.get("items").encode()))))
+        }
+        if typeId == "skill" {
+            vRes := apiFetch("/v1/skills/" + encodeUrlComponent(ext) + "/versions?limit=20", "GET", jsonValue(null), false, false, "")
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            body := vRes.get("body")
+            data := body.kind() == "object" && body.get("data").kind() == "array" ? body.get("data") : jsonValue([])
+            outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs.set("__versions__", jsonValue(data.encode()))))
+        }
+        return ClientReply.Ok(resource)
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: (resource: Json) => ClientReply.Ok(renderAnthropicDetail(resource)),
+        enrichDetail: enrichDetailFn,
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        getLogs: getLogsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: (resource: Json) => renderAnthropicSidebar(resource),
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        capabilities
+    }
+}

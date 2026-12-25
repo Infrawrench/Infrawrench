@@ -1,0 +1,216 @@
+import { costAmount } from "../charts/values"
+import { round } from "std/math"
+import { numberText, systemLocale } from "std/intl"
+import { textOr } from "../records"
+import { actionLabels } from "../dashboard/kpi/labels"
+import { removeRecord } from "./feeds"
+import { SavingsBreakdown } from "./SavingsOptions"
+
+func estimate(value: number, currency: string) string {
+    digits := round(value) == value ? 0 : 2
+    return numberText(value,systemLocale(),currency,digits,digits)
+}
+
+export func savingShortfall(item: Json) string {
+    shortfall := item.get("shortfall")
+    if !shortfall.present() { return "" }
+    code := textOr(item.text("realizedCurrency"),textOr(item.text("currency"),"USD"))
+    daily := estimate(shortfall.num("realizedPerDay"),code) + "/day"
+    if shortfall.text("kind") == "grew_back" { return "Spend is back above the pre-action baseline (" + daily + ")" }
+    return "Realizing " + daily + (shortfall.get("projectedPerDay").present() ? " of a projected " + estimate(shortfall.num("projectedPerDay"),code) + "/day" : "")
+}
+
+export func removeSaving(item: Json) Json {
+    if item.text("editable") != "full" && item.text("editable") != "annotate" {
+        return Json { error: "This saving cannot be removed." }
+    }
+    job := removeRecord("/savings/events",item,"Remove “" + item.text("title") + "” from realized savings?")
+    return job.text("error") == "" ? job.set("confirm","Remove") : job
+}
+
+func Summary(item: Json) {
+    code := item.text("currency")
+    projected := item.num("projected")
+    realized := item.num("realized")
+    return (
+        <div class="flex flex-col rounded-xl border border-border bg-surface-raised p-3">
+            <span class="text-xs text-on-surface-faint">{"Realized (" + code + ")"}</span>
+            <span class="text-lg font-semibold text-on-surface">{costAmount(realized,code)}</span>
+            <span class="text-xs text-on-surface-secondary">{projected > 0 ? "" + round(realized/projected*100) + "% of " + costAmount(projected,code) +
+                " projected" : "No projection on record"}</span>
+        </div>
+    )
+}
+
+func Event(item: Json, edit: (row: Json) => void, save: (job: Json) => void) {
+    sources := Json { in_app: "In Infrawrench", detected: "Detected on sync", manual: "Manual entry", derived: "From billing" }
+    bases := Json { billing: "Measured from billing", estimate: "Estimated from list prices", manual: "As logged", unmeasured: "Not measurable yet" }
+    states := Json { pending: "Waiting for billing", accruing: "Accruing", complete: "Horizon reached", ended: "Ended" }
+    code := item.text("currency")
+    realizedCode := textOr(item.text("realizedCurrency"),textOr(code,"USD"))
+    projected := item.get("projectedMonthlyAmount").present() && code != ""
+    shortfall := savingShortfall(item)
+    removal := removeSaving(item)
+    return (
+        <div class="flex gap-3 items-start px-3 py-2 border-t border-border text-xs">
+            <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                <span class="text-sm text-on-surface whitespace-normal">{item.text("title")}</span>
+                <span class="text-on-surface-faint whitespace-normal">{actionLabels().text(item.text("kind")) + " · " + sources.text(item.text("source")) +
+                    (item.text("accountName") == "" ? "" : " · " + item.text("accountName")) +
+                    (item.text("attributedCostCentreName") == "" ? "" : " · " + item.text("attributedCostCentreName"))}</span>
+                <span class="text-on-surface-faint whitespace-normal">{bases.text(item.text("basis")) + " · " + states.text(item.text("status"))}</span>
+                {item.text("note") != "" ? <p class="text-on-surface-secondary whitespace-normal">{item.text("note")}</p> : null}
+                {shortfall != "" ? (
+                    <p class="text-warning whitespace-normal">{(item.get("shortfall").text("kind") == "grew_back" ? "" : "Falling short of the projection. ") + shortfall}</p>
+                ) : null}
+            </div>
+            <div class="flex flex-col w-24 text-on-surface-secondary">
+                <span>{item.text("occurredOn")}</span>
+                {item.text("endedOn") != "" ? <span class="text-on-surface-faint">{"→ " + item.text("endedOn")}</span> : null}
+            </div>
+            <span class="w-28 text-right text-on-surface-secondary">{projected ? estimate(round(item.num("projectedMonthlyAmount")*100)/100,code) + "/mo" : "-"}</span>
+            <div class="w-32 flex flex-col items-end text-on-surface">
+                {item.get("realizedInRange").present() ? (
+                    <div class="flex flex-col items-end">
+                        <span>{costAmount(item.num("realizedInRange"),realizedCode)}</span>
+                        {item.get("projectedInRange").present() && code != "" ? (
+                            <span class="text-on-surface-faint">{"of " + costAmount(item.num("projectedInRange"),code)}</span>
+                        ) : null}
+                    </div>
+                ) : <span class="text-on-surface-faint">not measured</span>}
+            </div>
+            <div class="flex justify-end gap-2 w-24">
+                {removal.text("error") == "" ? (
+                    <div class="flex gap-2">
+                        <button class="underline text-on-surface-secondary" onClick={() => { edit(item) }}>Edit</button>
+                        <button class="underline text-on-surface-faint hover:text-danger" onClick={() => { save(removal) }}>Remove</button>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func SavingsEvents(data: Json, edit: (row: Json) => void, save: (job: Json) => void) {
+    short := data.num("shortfallCount")
+    unknown := data.num("unmeasuredCount")
+    return (
+        <div class="flex flex-col gap-3">
+            {data.rows("totals").length > 0 ? (
+                <div class="grid grid-cols-3 gap-3">
+                    {data.rows("totals").map((item) => (<Summary item={item} />))}
+                </div>
+            ) : null}
+            {data.rows("totals").length > 0 ? <SavingsBreakdown data={data} /> : null}
+            {short > 0 || unknown > 0 ? (
+                <p class="text-xs text-warning whitespace-normal">
+                    {(short > 0 ? "" + short + " action(s) are realizing less than projected. " : "") +
+                        (unknown > 0 ? "" + unknown + " action(s) have nothing to measure against yet and are not counted." : "")}
+                </p>
+            ) : null}
+            <div class="flex flex-col rounded-xl border border-border">
+                <div class="flex items-center gap-3 px-3 py-2 text-xs font-medium text-on-surface-faint">
+                    <span class="flex-1">Action</span>
+                    <span class="w-24">Since</span>
+                    <span class="w-28 text-right">Projected</span>
+                    <span class="w-32 text-right">Realized</span>
+                    <div class="w-24" />
+                </div>
+                {data.rows("events").map((item) => (<Event item={item} edit={edit} save={save} />))}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { split } from "std/str"
+    import { assert, assertEq, assertContains, fail, renderHtml } from "std/testing"
+
+    [test]
+    func realized_rows_distinguish_measured_and_missing_amounts_and_guard_removals() {
+        shortfall := Json { kind: "below_projection", realizedPerDay: 0.5, projectedPerDay: 1 }
+        base := Json {
+            id: "action/42",
+            kind: "rightsizing",
+            source: "detected",
+            title: "Resize",
+            basis: "billing",
+            status: "accruing",
+            note: "Entered by QA",
+            accountName: "Demo",
+            attributedCostCentreName: "Labs",
+            projectedMonthlyAmount: 17.25,
+            occurredOn: "2024-03-02",
+            endedOn: "2024-03-31",
+            realizedInRange: 8.5,
+            projectedInRange: 17,
+            currency: "USD",
+            realizedCurrency: "USD",
+            shortfall,
+        }
+        readOnly := base.merge(Json {
+            id: "read-only",
+            title: "Credit",
+            editable: "none",
+            realizedInRange: null,
+            shortfall: null,
+        })
+
+        marker := renderHtml(SavingsEvents(
+            Json {
+                events: [base.set("editable", "annotate"), readOnly],
+                totals: [Json { realized: 8.5, projected: 17, currency: "USD" }],
+                unmeasuredCount: 1,
+                shortfallCount: 1,
+            },
+            (_row: Json) => { fail("Unexpected edit") },
+            (_job: Json) => { fail("Unexpected mutation") },
+        ))
+        for text in [
+            "Right-sizing",
+            "Detected on sync",
+            "Demo",
+            "Labs",
+            "Measured from billing",
+            "Accruing",
+            "Entered by QA",
+            "17.25/mo",
+            "50% of",
+            "not measured",
+            "Falling short of the projection.",
+            "2024-03-31",
+        ] {
+            assertContains(marker, text)
+        }
+        assertEq(split(marker, ">Remove<").length - 1, 1)
+        assertEq(split(marker, ">Edit<").length - 1, 1)
+
+        for editable in ["full", "annotate"] {
+            job := removeSaving(base.set("editable", editable))
+            assertEq(job.text("path"), "/savings/events/action%2F42")
+            assertEq(job.text("method"), "DELETE")
+            assertEq(job.text("confirm"), "Remove")
+            assertContains(job.text("prompt"), "Resize")
+        }
+        for editable in ["none", "unknown", ""] {
+            assert(removeSaving(base.set("editable", editable)).text("error") != "")
+        }
+
+        halfUsd := numberText(0.5, systemLocale(), "USD", 2, 2)
+        oneUsd := numberText(1, systemLocale(), "USD", 0, 0)
+        minusFourUsd := numberText(-4, systemLocale(), "USD", 0, 0)
+        assertEq(
+            savingShortfall(base.set("shortfall", shortfall)),
+            "Realizing " + halfUsd + "/day of a projected " + oneUsd + "/day",
+        )
+        assertEq(
+            savingShortfall(base.set("shortfall", Json { kind: "grew_back", realizedPerDay: -4, projectedPerDay: null })),
+            "Spend is back above the pre-action baseline (" + minusFourUsd + "/day)",
+        )
+        assertEq(
+            savingShortfall(base.set("shortfall", shortfall.set("projectedPerDay", null))),
+            "Realizing " + halfUsd + "/day",
+        )
+    }
+}

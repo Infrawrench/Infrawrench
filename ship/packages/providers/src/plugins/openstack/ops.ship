@@ -1,0 +1,589 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { noBytes } from "std/bytes"
+import { split, join, len, substring, startsWith, contains, replace } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { Dict, includes } from "std/collections"
+import { decodePromptArgs } from "@infrawrench/ship-plugin-base"
+import { osGet, osJson, osRequest } from "./api"
+import { invalidateCache, osSecurityGroups, osVolumes } from "./cache"
+import {
+    rtContainer,
+    rtDnsRecordset,
+    rtDnsZone,
+    rtFloatingIp,
+    rtImage,
+    rtKeypair,
+    rtLbListener,
+    rtLbPool,
+    rtLoadBalancer,
+    rtNetwork,
+    rtRouter,
+    rtSecurityGroup,
+    rtServer,
+    rtSgRule,
+    rtStack,
+    rtSubnet,
+    rtVolume,
+    rtVolumeBackup,
+    rtVolumeSnapshot
+} from "./constants"
+import { numOr, parseOptionalNum, ruleBody, splitCsv, strVal } from "./mappers"
+
+func serverActionBody(actionId: string) Json {
+    if actionId == "start" { return Json { "os-start": null } }
+    if actionId == "stop" { return Json { "os-stop": null } }
+    if actionId == "reboot-soft" { return Json { reboot: Json { "type": "SOFT" } } }
+    if actionId == "reboot-hard" { return Json { reboot: Json { "type": "HARD" } } }
+    if actionId == "pause" { return Json { pause: null } }
+    if actionId == "unpause" { return Json { unpause: null } }
+    if actionId == "suspend" { return Json { suspend: null } }
+    if actionId == "resume" { return Json { resume: null } }
+    if actionId == "shelve" { return Json { shelve: null } }
+    if actionId == "unshelve" { return Json { unshelve: null } }
+    if actionId == "lock" { return Json { lock: null } }
+    if actionId == "unlock" { return Json { unlock: null } }
+    if actionId == "confirm-resize" { return Json { confirmResize: null } }
+    if actionId == "revert-resize" { return Json { revertResize: null } }
+    return jsonValue(null)
+}
+
+func serverAction(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, id: string, body: Json) Json {
+    return osJson(cfg, tokenCache, http, "compute", "POST", "/servers/" + encodeUrlComponent(id) + "/action", Json { body })
+}
+
+func serverPort(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, serverId: string) Json {
+    res := osGet(cfg, tokenCache, http, "network", "/v2.0/ports", Json { device_id: serverId })
+    if !res.flag("ok") { return res }
+    ports := res.get("body").rows("ports")
+    var chosen = ""
+    for p in ports {
+        for ip in p.rows("fixed_ips") {
+            addr := ip.text("ip_address")
+            if addr != "" && !contains(addr, ":") {
+                chosen = p.text("id")
+                break
+            }
+        }
+        if chosen != "" { break }
+    }
+    if chosen == "" && ports.length > 0 {
+        chosen = ports[0].text("id")
+    }
+    if chosen == "" {
+        return Json { ok: false, status: 409, error: "The server has no network port to associate a floating IP with." }
+    }
+    return Json { ok: true, portId: chosen }
+}
+
+func stackPath(ext: string) string {
+    var segs: string[] = []
+    for part in split(ext, "/") {
+        segs.push(encodeUrlComponent(part))
+    }
+    return "/stacks/" + join(segs, "/")
+}
+
+export func openstackInvokeAction(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    ext: string,
+    actionId: string
+) Json {
+    var res = jsonValue(null)
+    if typeId == rtServer() {
+        body := serverActionBody(actionId)
+        if body.present() {
+            res = serverAction(cfg, tokenCache, http, ext, body)
+        } else if startsWith(actionId, "fip-disassociate:") {
+            fipId := substring(actionId, 17, len(actionId))
+            res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/floatingips/" + encodeUrlComponent(fipId), Json {
+                body: Json { floatingip: Json { port_id: null } }
+            })
+        }
+    } else if typeId == rtVolume() && actionId == "detach" {
+        volsRes := osVolumes(cfg, tokenCache, cache, http)
+        if !volsRes.flag("ok") {
+            invalidateCache(cache)
+            return volsRes
+        }
+        var serverId = ""
+        for v in volsRes.rows("items") {
+            if v.text("id") == ext {
+                atts := v.rows("attachments")
+                if atts.length > 0 { serverId = atts[0].text("server_id") }
+                break
+            }
+        }
+        if serverId == "" {
+            invalidateCache(cache)
+            return Json { ok: false, status: 409, error: "The volume is not attached." }
+        }
+        res = osRequest(
+            cfg,
+            tokenCache,
+            http,
+            "compute",
+            "DELETE",
+            "/servers/" + encodeUrlComponent(serverId) + "/os-volume_attachments/" + encodeUrlComponent(ext),
+            Json {},
+            noBytes(),
+            false
+        )
+    } else if typeId == rtSecurityGroup() && startsWith(actionId, "rule-delete:") {
+        ruleId := substring(actionId, 12, len(actionId))
+        res = osRequest(
+            cfg,
+            tokenCache,
+            http,
+            "network",
+            "DELETE",
+            "/v2.0/security-group-rules/" + encodeUrlComponent(ruleId),
+            Json {},
+            noBytes(),
+            false
+        )
+    } else if typeId == rtFloatingIp() && actionId == "disassociate" {
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/floatingips/" + encodeUrlComponent(ext), Json {
+            body: Json { floatingip: Json { port_id: null } }
+        })
+    } else if typeId == rtLoadBalancer() && actionId == "failover" {
+        res = osRequest(
+            cfg,
+            tokenCache,
+            http,
+            "load-balancer",
+            "PUT",
+            "/v2/lbaas/loadbalancers/" + encodeUrlComponent(ext) + "/failover",
+            Json {},
+            noBytes(),
+            false
+        )
+    } else if typeId == rtLbPool() && startsWith(actionId, "member-delete:") {
+        memberId := substring(actionId, 14, len(actionId))
+        res = osRequest(
+            cfg,
+            tokenCache,
+            http,
+            "load-balancer",
+            "DELETE",
+            "/v2/lbaas/pools/" + encodeUrlComponent(ext) + "/members/" + encodeUrlComponent(memberId),
+            Json {},
+            noBytes(),
+            false
+        )
+    } else if typeId == rtStack() && startsWith(actionId, "stack-") {
+        verb := replace(substring(actionId, 6, len(actionId)), "-", "_")
+        if !includes(["suspend", "resume", "check", "cancel_update"], verb) {
+            invalidateCache(cache)
+            return Json { ok: false, error: "unknown stack action " + verb }
+        }
+        var body = Json {}
+        body = body.set(verb, jsonValue(null))
+        res = osJson(cfg, tokenCache, http, "orchestration", "POST", stackPath(ext) + "/actions", Json { body })
+    }
+
+    invalidateCache(cache)
+    if !res.present() {
+        return Json { ok: false, error: "OpenStack plugin: action \"" + actionId + "\" is not supported for " + typeId }
+    }
+    return res
+}
+
+export func openstackPrompt(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    ext: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    v := decodePromptArgs(rawArgs)
+    var res = jsonValue(null)
+
+    if typeId == rtServer() {
+        if command == "resize" {
+            if v.text("flavorRef") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a flavor." }
+            }
+            res = serverAction(cfg, tokenCache, http, ext, Json { resize: Json { flavorRef: v.text("flavorRef") } })
+        } else if command == "create-image" {
+            imgName := v.text("name") != "" ? v.text("name") : ext + "-snapshot"
+            res = serverAction(cfg, tokenCache, http, ext, Json { createImage: Json { name: imgName } })
+        } else if command == "fip-associate" {
+            if v.text("floatingIpId") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a floating IP." }
+            }
+            pRes := serverPort(cfg, tokenCache, http, ext)
+            if !pRes.flag("ok") {
+                invalidateCache(cache)
+                return pRes
+            }
+            res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/floatingips/" + encodeUrlComponent(v.text("floatingIpId")), Json {
+                body: Json { floatingip: Json { port_id: pRes.text("portId") } }
+            })
+        } else if command == "attach-volume" {
+            if v.text("volumeId") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a volume." }
+            }
+            res = osJson(cfg, tokenCache, http, "compute", "POST", "/servers/" + encodeUrlComponent(ext) + "/os-volume_attachments", Json {
+                body: Json { volumeAttachment: Json { volumeId: v.text("volumeId") } }
+            })
+        } else if command == "add-sg" || command == "remove-sg" {
+            if v.text("name") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a security group." }
+            }
+            key := command == "add-sg" ? "addSecurityGroup" : "removeSecurityGroup"
+            var body = Json {}
+            body = body.set(key, Json { name: v.text("name") })
+            res = serverAction(cfg, tokenCache, http, ext, body)
+        }
+    } else if typeId == rtVolume() {
+        if command == "extend" {
+            sz := parseOptionalNum(v.text("newSize"))
+            if sz.kind() != "number" || sz.asNum() <= 0 {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Enter the new size in GiB." }
+            }
+            res = osJson(cfg, tokenCache, http, "block-storage", "POST", "/volumes/" + encodeUrlComponent(ext) + "/action", Json {
+                body: Json { "os-extend": Json { new_size: sz.asNum() } }
+            })
+        } else if command == "snapshot" {
+            var snap = Json {
+                volume_id: ext,
+                force: v.text("force") == "true"
+            }
+            if v.text("name") != "" { snap = snap.set("name", jsonValue(v.text("name"))) }
+            res = osJson(cfg, tokenCache, http, "block-storage", "POST", "/snapshots", Json { body: Json { snapshot: snap } })
+        } else if command == "backup" {
+            var bkp = Json {
+                volume_id: ext,
+                incremental: v.text("incremental") == "true",
+                force: true
+            }
+            if v.text("name") != "" { bkp = bkp.set("name", jsonValue(v.text("name"))) }
+            res = osJson(cfg, tokenCache, http, "block-storage", "POST", "/backups", Json { body: Json { backup: bkp } })
+        }
+    } else if typeId == rtSecurityGroup() && command == "rule-add" {
+        res = osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/security-group-rules", Json { body: ruleBody(ext, v) })
+    } else if typeId == rtRouter() {
+        if command == "router-add-interface" || command == "router-remove-interface" {
+            if v.text("subnetId") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a subnet." }
+            }
+            op := command == "router-add-interface" ? "add" : "remove"
+            res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/routers/" + encodeUrlComponent(ext) + "/" + op + "_router_interface", Json {
+                body: Json { subnet_id: v.text("subnetId") }
+            })
+        } else if command == "router-gateway" {
+            gwInfo := v.text("networkId") != "" ? Json { network_id: v.text("networkId") } : jsonValue(null)
+            res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/routers/" + encodeUrlComponent(ext), Json {
+                body: Json { router: Json { external_gateway_info: gwInfo } }
+            })
+        }
+    } else if typeId == rtLbPool() && command == "member-add" {
+        if v.text("address") == "" || v.text("port") == "" {
+            invalidateCache(cache)
+            return Json { ok: false, status: 400, error: "An address and a port are required." }
+        }
+        var member = Json {
+            address: v.text("address"),
+            protocol_port: numOr(v.get("port"), 80)
+        }
+        if v.text("subnetId") != "" { member = member.set("subnet_id", jsonValue(v.text("subnetId"))) }
+        if v.text("weight") != "" { member = member.set("weight", jsonValue(numOr(v.get("weight"), 1))) }
+        res = osJson(cfg, tokenCache, http, "load-balancer", "POST", "/v2/lbaas/pools/" + encodeUrlComponent(ext) + "/members", Json {
+            body: Json { member }
+        })
+    }
+
+    invalidateCache(cache)
+    if !res.present() {
+        return Json { ok: false, error: "OpenStack plugin: command \"" + command + "\" is not supported for " + typeId }
+    }
+    if !res.flag("ok") { return res }
+    return Json { ok: true, result: Json { ok: true } }
+}
+
+export func openstackDelete(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    ext: string
+) Json {
+    var res = jsonValue(null)
+    if typeId == rtServer() {
+        res = osRequest(cfg, tokenCache, http, "compute", "DELETE", "/servers/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtImage() {
+        res = osRequest(cfg, tokenCache, http, "image", "DELETE", "/v2/images/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtKeypair() {
+        res = osRequest(cfg, tokenCache, http, "compute", "DELETE", "/os-keypairs/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtVolume() {
+        res = osRequest(cfg, tokenCache, http, "block-storage", "DELETE", "/volumes/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtVolumeSnapshot() {
+        res = osRequest(cfg, tokenCache, http, "block-storage", "DELETE", "/snapshots/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtVolumeBackup() {
+        res = osRequest(cfg, tokenCache, http, "block-storage", "DELETE", "/backups/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtNetwork() {
+        res = osRequest(cfg, tokenCache, http, "network", "DELETE", "/v2.0/networks/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtSubnet() {
+        res = osRequest(cfg, tokenCache, http, "network", "DELETE", "/v2.0/subnets/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtRouter() {
+        res = osRequest(cfg, tokenCache, http, "network", "DELETE", "/v2.0/routers/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtFloatingIp() {
+        res = osRequest(cfg, tokenCache, http, "network", "DELETE", "/v2.0/floatingips/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtSecurityGroup() {
+        res = osRequest(cfg, tokenCache, http, "network", "DELETE", "/v2.0/security-groups/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtSgRule() {
+        res = osRequest(cfg, tokenCache, http, "network", "DELETE", "/v2.0/security-group-rules/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtLoadBalancer() {
+        res = osRequest(cfg, tokenCache, http, "load-balancer", "DELETE", "/v2/lbaas/loadbalancers/" + encodeUrlComponent(ext), Json { query: Json { cascade: "true" } }, noBytes(), false)
+    } else if typeId == rtLbListener() {
+        res = osRequest(cfg, tokenCache, http, "load-balancer", "DELETE", "/v2/lbaas/listeners/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtLbPool() {
+        res = osRequest(cfg, tokenCache, http, "load-balancer", "DELETE", "/v2/lbaas/pools/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtContainer() {
+        res = osRequest(cfg, tokenCache, http, "object-store", "DELETE", "/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+        if !res.flag("ok") && res.num("status") == 409 {
+            return Json { ok: false, status: 409, error: "Swift only deletes empty containers. Delete its objects in the Storage tab first." }
+        }
+    } else if typeId == rtDnsZone() {
+        res = osRequest(cfg, tokenCache, http, "dns", "DELETE", "/v2/zones/" + encodeUrlComponent(ext), Json {}, noBytes(), false)
+    } else if typeId == rtDnsRecordset() {
+        parts := split(ext, "/")
+        zone := parts.length > 0 ? parts[0] : ""
+        recId := parts.length > 1 ? parts[1] : ""
+        res = osRequest(cfg, tokenCache, http, "dns", "DELETE", "/v2/zones/" + encodeUrlComponent(zone) + "/recordsets/" + encodeUrlComponent(recId), Json {}, noBytes(), false)
+    } else if typeId == rtStack() {
+        res = osRequest(cfg, tokenCache, http, "orchestration", "DELETE", stackPath(ext), Json {}, noBytes(), false)
+    } else {
+        return Json { ok: false, error: "OpenStack plugin: " + typeId + " cannot be deleted" }
+    }
+
+    if !res.flag("ok") { return res }
+    invalidateCache(cache)
+    return Json { ok: true }
+}
+
+func setStrIf(dst: Json, fields: Json, formKey: string, apiKey: string) Json {
+    if fields.get(formKey).exists() {
+        return dst.set(apiKey, jsonValue(fields.text(formKey)))
+    }
+    return dst
+}
+
+func setBoolIf(dst: Json, fields: Json, formKey: string, apiKey: string) Json {
+    if fields.get(formKey).exists() {
+        return dst.set(apiKey, jsonValue(fields.text(formKey) == "true"))
+    }
+    return dst
+}
+
+func setNumIf(dst: Json, fields: Json, formKey: string, apiKey: string) Json {
+    if fields.get(formKey).exists() && fields.text(formKey) != "" {
+        parsed := parseOptionalNum(fields.text(formKey))
+        if parsed.kind() == "number" {
+            return dst.set(apiKey, parsed)
+        }
+    }
+    return dst
+}
+
+export func openstackUpdate(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    ext: string,
+    fields: Json
+) Json {
+    var res = Json { ok: true }
+
+    if typeId == rtServer() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        res = osJson(cfg, tokenCache, http, "compute", "PUT", "/servers/" + encodeUrlComponent(ext), Json { body: Json { server: body } })
+    } else if typeId == rtImage() {
+        var ops: Json[] = []
+        if fields.get("name").exists() { ops.push(Json { op: "replace", path: "/name", value: fields.text("name") }) }
+        if fields.get("visibility").exists() { ops.push(Json { op: "replace", path: "/visibility", value: fields.text("visibility") }) }
+        if fields.get("protected").exists() { ops.push(Json { op: "replace", path: "/protected", value: fields.text("protected") == "true" }) }
+        if fields.get("minDiskGb").exists() { ops.push(Json { op: "replace", path: "/min_disk", value: numOr(fields.get("minDiskGb"), 0) }) }
+        if fields.get("minRamMb").exists() { ops.push(Json { op: "replace", path: "/min_ram", value: numOr(fields.get("minRamMb"), 0) }) }
+        if ops.length > 0 {
+            res = osRequest(
+                cfg,
+                tokenCache,
+                http,
+                "image",
+                "PATCH",
+                "/v2/images/" + encodeUrlComponent(ext),
+                Json {
+                    rawBody: jsonValue(ops).encode(),
+                    headers: Json { "Content-Type": "application/openstack-images-v2.1-json-patch" }
+                },
+                noBytes(),
+                false
+            )
+        }
+    } else if typeId == rtVolume() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        if body.keys().length > 0 {
+            res = osJson(cfg, tokenCache, http, "block-storage", "PUT", "/volumes/" + encodeUrlComponent(ext), Json { body: Json { volume: body } })
+            if !res.flag("ok") { return res }
+        }
+        if fields.get("sizeGb").exists() && fields.text("sizeGb") != "" {
+            res = osJson(cfg, tokenCache, http, "block-storage", "POST", "/volumes/" + encodeUrlComponent(ext) + "/action", Json {
+                body: Json { "os-extend": Json { new_size: numOr(fields.get("sizeGb"), 0) } }
+            })
+        }
+    } else if typeId == rtVolumeSnapshot() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        res = osJson(cfg, tokenCache, http, "block-storage", "PUT", "/snapshots/" + encodeUrlComponent(ext), Json { body: Json { snapshot: body } })
+    } else if typeId == rtNetwork() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        body = setBoolIf(body, fields, "adminStateUp", "admin_state_up")
+        body = setNumIf(body, fields, "mtu", "mtu")
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/networks/" + encodeUrlComponent(ext), Json { body: Json { network: body } })
+    } else if typeId == rtSubnet() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        body = setBoolIf(body, fields, "enableDhcp", "enable_dhcp")
+        if fields.get("gatewayIp").exists() {
+            gw := fields.text("gatewayIp")
+            body = body.set("gateway_ip", gw != "" ? jsonValue(gw) : jsonValue(null))
+        }
+        if fields.get("dnsNameservers").exists() {
+            body = body.set("dns_nameservers", jsonValue(splitCsv(fields.text("dnsNameservers"))))
+        }
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/subnets/" + encodeUrlComponent(ext), Json { body: Json { subnet: body } })
+    } else if typeId == rtRouter() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        body = setBoolIf(body, fields, "adminStateUp", "admin_state_up")
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/routers/" + encodeUrlComponent(ext), Json { body: Json { router: body } })
+    } else if typeId == rtFloatingIp() {
+        var body = Json {}
+        body = setStrIf(body, fields, "description", "description")
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/floatingips/" + encodeUrlComponent(ext), Json { body: Json { floatingip: body } })
+    } else if typeId == rtSecurityGroup() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/security-groups/" + encodeUrlComponent(ext), Json { body: Json { security_group: body } })
+    } else if typeId == rtLoadBalancer() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "description", "description")
+        body = setBoolIf(body, fields, "adminStateUp", "admin_state_up")
+        res = osJson(cfg, tokenCache, http, "load-balancer", "PUT", "/v2/lbaas/loadbalancers/" + encodeUrlComponent(ext), Json { body: Json { loadbalancer: body } })
+    } else if typeId == rtLbListener() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setNumIf(body, fields, "connectionLimit", "connection_limit")
+        body = setBoolIf(body, fields, "adminStateUp", "admin_state_up")
+        res = osJson(cfg, tokenCache, http, "load-balancer", "PUT", "/v2/lbaas/listeners/" + encodeUrlComponent(ext), Json { body: Json { listener: body } })
+    } else if typeId == rtLbPool() {
+        var body = Json {}
+        body = setStrIf(body, fields, "name", "name")
+        body = setStrIf(body, fields, "lbAlgorithm", "lb_algorithm")
+        res = osJson(cfg, tokenCache, http, "load-balancer", "PUT", "/v2/lbaas/pools/" + encodeUrlComponent(ext), Json { body: Json { pool: body } })
+    } else if typeId == rtContainer() {
+        if fields.get("publicRead").exists() {
+            hdrs := fields.text("publicRead") == "true" ? Json { "X-Container-Read": ".r:*,.rlistings" } : Json { "X-Remove-Container-Read": "x" }
+            res = osRequest(cfg, tokenCache, http, "object-store", "POST", "/" + encodeUrlComponent(ext), Json { headers: hdrs }, noBytes(), false)
+        }
+    } else if typeId == rtDnsZone() {
+        var body = Json {}
+        body = setStrIf(body, fields, "email", "email")
+        body = setStrIf(body, fields, "description", "description")
+        body = setNumIf(body, fields, "ttl", "ttl")
+        res = osJson(cfg, tokenCache, http, "dns", "PATCH", "/v2/zones/" + encodeUrlComponent(ext), Json { body })
+    } else if typeId == rtDnsRecordset() {
+        parts := split(ext, "/")
+        zone := parts.length > 0 ? parts[0] : ""
+        recId := parts.length > 1 ? parts[1] : ""
+        var body = Json {}
+        body = setStrIf(body, fields, "description", "description")
+        body = setNumIf(body, fields, "ttl", "ttl")
+        if fields.get("content").exists() {
+            body = body.set("records", jsonValue(splitCsv(fields.text("content"))))
+        }
+        res = osJson(cfg, tokenCache, http, "dns", "PUT", "/v2/zones/" + encodeUrlComponent(zone) + "/recordsets/" + encodeUrlComponent(recId), Json { body })
+    } else {
+        return Json { ok: false, error: "OpenStack plugin: " + typeId + " cannot be edited" }
+    }
+
+    if !res.flag("ok") { return res }
+    invalidateCache(cache)
+    return Json { ok: true }
+}
+
+export func openstackAttach(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    sourceTypeId: string,
+    sourceId: string,
+    targetTypeId: string,
+    targetId: string
+) Json {
+    if targetTypeId != rtServer() {
+        return Json { ok: false, error: "OpenStack plugin: only servers accept attachments" }
+    }
+    var res = jsonValue(null)
+    if sourceTypeId == rtVolume() {
+        res = osJson(cfg, tokenCache, http, "compute", "POST", "/servers/" + encodeUrlComponent(targetId) + "/os-volume_attachments", Json {
+            body: Json { volumeAttachment: Json { volumeId: sourceId } }
+        })
+    } else if sourceTypeId == rtFloatingIp() {
+        pRes := serverPort(cfg, tokenCache, http, targetId)
+        if !pRes.flag("ok") {
+            invalidateCache(cache)
+            return pRes
+        }
+        res = osJson(cfg, tokenCache, http, "network", "PUT", "/v2.0/floatingips/" + encodeUrlComponent(sourceId), Json {
+            body: Json { floatingip: Json { port_id: pRes.text("portId") } }
+        })
+    } else if sourceTypeId == rtSecurityGroup() {
+        sgsRes := osSecurityGroups(cfg, tokenCache, cache, http)
+        var sgName = sourceId
+        if sgsRes.flag("ok") {
+            for g in sgsRes.rows("items") {
+                if g.text("id") == sourceId && g.text("name") != "" {
+                    sgName = strVal(g.get("name"))
+                    break
+                }
+            }
+        }
+        res = serverAction(cfg, tokenCache, http, targetId, Json { addSecurityGroup: Json { name: sgName } })
+    }
+    invalidateCache(cache)
+    if !res.present() {
+        return Json { ok: false, error: "OpenStack plugin: " + sourceTypeId + " cannot be attached to a server" }
+    }
+    return res
+}

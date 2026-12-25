@@ -1,0 +1,87 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { trim } from "std/str"
+import { max, parseNumber } from "std/math"
+import { primary, inputStyle } from "../settings/styles"
+
+export func Progress(value: string) {
+    return (
+        <div class="flex items-center gap-2 min-w-[140px]">
+            <div class="h-1.5 flex-1 rounded-full bg-surface-overlay overflow-hidden" role="progressbar" ariaLabel="Progress">
+                <div class="h-full bg-accent rounded-full" percentWidth={parseNumber(jsonField(value,"percent"))} />
+            </div>
+            <span class="text-xs text-on-surface-tertiary tabular-nums whitespace-nowrap">{jsonField(value,"label")}</span>
+        </div>
+    )
+}
+
+func Records(rows: string[], pick: (id: string) => void) {
+    var person = 32 + measureText("Person",12,500)
+    var state = 24 + measureText("Status",12,500)
+    var date = 24 + measureText("Started",12,500)
+    for item in rows {
+        person = max(person,32 + max(measureText(jsonField(item,"name"),14,500),measureText(jsonField(item,"subtitle"),12,400)))
+        state = max(state,24 + measureText(jsonField(item,"status"),12,400))
+        if jsonField(item,"directory") == "true" { state = max(state,24 + measureText("From the directory",12,400)) }
+        date = max(date,24 + max(measureText(jsonField(item,"started"),12,400),measureText(jsonField(item,"by"),12,400)))
+    }
+    total := person + state + date + 164
+    unit := 100 / total
+    return (
+        <div class="flex flex-col border border-border rounded-xl overflow-x-auto shrink-0" role="table">
+            <div class="flex flex-col" pixelMinWidth={total}>
+                <div role="row" class="py-2 flex border-b border-border text-xs font-medium text-on-surface-faint">
+                    <span role="columnheader" class="px-4" percentWidth={person * unit}>Person</span>
+                    <span role="columnheader" class="px-3" percentWidth={state * unit}>Status</span>
+                    <span role="columnheader" class="px-3" percentWidth={164 * unit}>Progress</span>
+                    <span role="columnheader" class="px-3" percentWidth={date * unit}>Started</span>
+                </div>
+                {rows.map((row,i) => (
+                    <div role="row" tabIndex={0} ariaLabel={jsonField(row,"name")} onClick={() => { pick(jsonField(row,"id")) }}
+                        class={"flex items-center py-2.5 cursor-pointer hover:bg-surface-raised " + (i + 1 < rows.length ? "border-b border-border" : "")}>
+                        <div role="cell" class="px-4 flex flex-col" percentWidth={person * unit}>
+                            <span class="text-sm font-medium text-on-surface-secondary">{jsonField(row,"name")}</span>
+                            {jsonField(row,"subtitle") != "" ? (<span class="text-xs text-on-surface-faint">{jsonField(row,"subtitle")}</span>) : null}
+                        </div>
+                        <div role="cell" class="px-3 flex flex-col text-xs text-on-surface-tertiary" percentWidth={state * unit}>
+                            <span>{jsonField(row,"status")}</span>
+                            {jsonField(row,"directory") == "true" ? (<span class="text-on-surface-faint">From the directory</span>) : null}
+                        </div>
+                        <div role="cell" class="px-3 flex flex-col" percentWidth={164 * unit}>
+                            <Progress value={jsonField(row,"progress")} />
+                        </div>
+                        <div role="cell" class="px-3 flex flex-col text-xs text-on-surface-tertiary" percentWidth={date * unit}>
+                            <span>{jsonField(row,"started")}</span>
+                            {jsonField(row,"by") != "" ? (<span class="text-on-surface-faint">{jsonField(row,"by")}</span>) : null}
+                        </div>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func Offboardings(view: string, issue: string, busy: bool, email: string, aliases: string, pick: (id: string) => void,
+    address: (value: string) => void, names: (value: string) => void, submit: () => void) {
+    rows := jsonSubArray(view,"items")
+    return (
+        <div class="flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto p-6">
+            <h1 class="text-xl font-semibold mb-4">Offboarding</h1>
+            <div class="flex items-end flex-wrap gap-2 mb-6 shrink-0">
+                <div class="flex flex-col gap-1 min-w-[240px] flex-1 max-w-[384px]">
+                    <label class="text-xs text-on-surface-tertiary" htmlFor="offboard-email">Email</label>
+                    <input type="email" id="offboard-email" ariaLabel="Email" class={inputStyle()} placeholder="jane@example.com" value={email} onInput={address} onSubmit={submit} />
+                </div>
+                <div class="flex flex-col gap-1 min-w-[240px] flex-1 max-w-[384px]">
+                    <label class="text-xs text-on-surface-tertiary" htmlFor="offboard-aliases">Aliases</label>
+                    <input id="offboard-aliases" ariaLabel="Aliases" class={inputStyle()} placeholder="GitHub login, other addresses" value={aliases} onInput={names} onSubmit={submit} />
+                </div>
+                <button class={primary()} disabled={busy || trim(email) == ""} onClick={submit}>{busy ? "Sweeping…" : "Start offboarding"}</button>
+            </div>
+            {issue != "" ? (<p role="alert" class="mb-4 text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            {view == "" && issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading…</p>) : null}
+            {view != "" && rows.length == 0 ? (<p class="text-sm text-on-surface-faint">No offboardings yet.</p>) : null}
+            {rows.length > 0 ? (<Records rows={rows} pick={pick} />) : null}
+        </div>
+    )
+}

@@ -1,0 +1,252 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, split, replace } from "std/str"
+import { round, min, finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import { withAiCostTags } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dayMs, getTeamMembers, getTeamSpend, getUsageEvents, isoDay, splitRange } from "./api"
+
+export func defaultStandardSeatPrice() number { return 40 }
+export func defaultPremiumSeatPrice() number { return 120 }
+func collectorMaxPages() number { return 2000 }
+
+func parsePrice(raw: string, fallback: number) number {
+    trimmed := trim(raw)
+    if trimmed == "" { return fallback }
+    v := parseNumber(trimmed)
+    return finite(v) && v >= 0 ? v : fallback
+}
+
+func splitEmailTokens(raw: string) string[] {
+    var normalized = replace(raw, "\r", " ")
+    normalized = replace(normalized, "\n", " ")
+    normalized = replace(normalized, "\t", " ")
+    normalized = replace(normalized, ",", " ")
+    normalized = replace(normalized, ";", " ")
+    var out: string[] = []
+    for part in split(normalized, " ") {
+        e := toLower(trim(part))
+        if e != "" && !includes(out, e) { out.push(e) }
+    }
+    return out
+}
+
+export func parseSeatPricing(credentials: Json) Json {
+    return Json {
+        standardMonthly: parsePrice(credentials.text("seatPriceMonthly"), defaultStandardSeatPrice()),
+        premiumMonthly: parsePrice(credentials.text("premiumSeatPriceMonthly"), defaultPremiumSeatPrice()),
+        premiumEmails: splitEmailTokens(credentials.text("premiumSeatEmails"))
+    }
+}
+
+export func isPaidSeat(member: Json) bool {
+    return toLower(member.text("role")) != "free-owner"
+}
+
+export func seatTier(member: Json, pricing: Json) string {
+    if !isPaidSeat(member) { return "none" }
+    email := toLower(member.text("email"))
+    var premiums: string[] = []
+    for item in pricing.rows("premiumEmails") { premiums.push(item.asText()) }
+    return includes(premiums, email) ? "premium" : "standard"
+}
+
+export func seatMonthlyPrice(tier: string, pricing: Json) number {
+    if tier == "premium" { return pricing.num("premiumMonthly") }
+    if tier == "standard" { return pricing.num("standardMonthly") }
+    return 0
+}
+
+export func isUsageBased(event: Json) bool {
+    if event.get("isChargeable").kind() == "boolean" && !event.flag("isChargeable") {
+        return false
+    }
+    return testPattern("usage[\\s_-]*based|on[\\s_-]*demand", "i", event.text("kind"))
+}
+
+export func eventCents(event: Json) number {
+    chargedVal := event.get("chargedCents")
+    if chargedVal.kind() == "number" && finite(chargedVal.asNum()) {
+        return chargedVal.asNum()
+    }
+    if chargedVal.kind() == "string" && trim(chargedVal.asText()) != "" {
+        parsed := parseNumber(chargedVal.asText())
+        if finite(parsed) { return parsed }
+    }
+    tu := event.get("tokenUsage")
+    if tu.kind() == "object" {
+        tokVal := tu.get("totalCents")
+        if tokVal.kind() == "number" && finite(tokVal.asNum()) {
+            return tokVal.asNum()
+        }
+        if tokVal.kind() == "string" && trim(tokVal.asText()) != "" {
+            parsed := parseNumber(tokVal.asText())
+            if finite(parsed) { return parsed }
+        }
+    }
+    return 0
+}
+
+export func eventDay(event: Json) string {
+    tsVal := event.get("timestamp")
+    var ms = 0
+    if tsVal.kind() == "number" {
+        ms = tsVal.asNum()
+    } else if tsVal.kind() == "string" && trim(tsVal.asText()) != "" {
+        ms = parseNumber(tsVal.asText())
+    }
+    if !finite(ms) || ms <= 0 { return "" }
+    return isoDay(ms)
+}
+
+export func memberIdIndex(members: Json[]) Json {
+    var out = Json {}
+    for m in members {
+        email := toLower(m.text("email"))
+        id := m.text("id")
+        if email != "" && id != "" {
+            out = out.set(email, jsonValue(id))
+        }
+    }
+    return out
+}
+
+func round6(amount: number) number {
+    return round(amount * 1000000) / 1000000
+}
+
+func nextDay(day: string) string {
+    return isoDay(isoMillis(day + "T00:00:00Z") + dayMs())
+}
+
+func maxDay(a: string, b: string) string {
+    return a > b ? a : b
+}
+
+func minDay(a: string, b: string) string {
+    return a < b ? a : b
+}
+
+export func usageRows(events: Json[], memberIds: Json, costRange: Json) Json[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    buckets := dict<Json>()
+    var order: string[] = []
+    for event in events {
+        if !isUsageBased(event) { continue }
+        date := eventDay(event)
+        if date == "" || date < fromDate || date > toDate { continue }
+        cents := eventCents(event)
+        if cents == 0 { continue }
+        email := toLower(event.text("userEmail"))
+        modelTrim := trim(event.text("model"))
+        model := modelTrim != "" ? modelTrim : "unknown"
+        maxMode := event.flag("maxMode") ? "true" : "false"
+        key := date + "\u0000" + model + "\u0000" + email + "\u0000" + maxMode
+        if !buckets.has(key) {
+            resId := memberIds.text(email) != "" ? memberIds.text(email) : (email != "" ? email : "unattributed")
+            var baseRow = Json {
+                date,
+                service: model,
+                resourceId: resId,
+                tags: Json {
+                    user: email != "" ? email : "unattributed",
+                    model,
+                    maxMode,
+                    charge: "usage-based"
+                },
+                currency: "USD",
+                amount: 0,
+                usageAmount: 0,
+                usageUnit: "requests"
+            }
+            aiTags := model == "unknown" ? Json { provider: "cursor" } : Json { provider: "cursor", model }
+            baseRow = withAiCostTags(baseRow, aiTags)
+            buckets.put(key, baseRow)
+            order.push(key)
+        }
+        cur := buckets.getOr(key, Json {})
+        nextAmt := cur.num("amount") + cents / 100
+        nextUsage := cur.num("usageAmount") + 1
+        buckets.put(key, cur.set("amount", jsonValue(nextAmt)).set("usageAmount", jsonValue(nextUsage)))
+    }
+    var out: Json[] = []
+    for k in order {
+        row := buckets.getOr(k, Json {})
+        out.push(row.set("amount", jsonValue(round6(row.num("amount")))))
+    }
+    return out
+}
+
+export func seatRows(members: Json[], pricing: Json, costRange: Json, hasCycleStart: bool, cycleStartMs: number, today: string) Json[] {
+    if !hasCycleStart { return [] }
+    firstDay := maxDay(costRange.text("fromDate"), isoDay(cycleStartMs))
+    lastDay := minDay(costRange.text("toDate"), today)
+    if firstDay > lastDay { return [] }
+    var rows: Json[] = []
+    for member in members {
+        if member.flag("isRemoved") { continue }
+        tier := seatTier(member, pricing)
+        monthly := seatMonthlyPrice(tier, pricing)
+        if monthly <= 0 { continue }
+        daily := round6((monthly * 12) / 365)
+        email := toLower(member.text("email"))
+        resId := member.text("id") != "" ? member.text("id") : email
+        var day = firstDay
+        for day <= lastDay {
+            baseRow := Json {
+                date: day,
+                service: tier == "premium" ? "Premium seat" : "Standard seat",
+                resourceId: resId,
+                tags: Json {
+                    user: email,
+                    seat: tier,
+                    charge: "seat"
+                },
+                currency: "USD",
+                amount: daily,
+                usageAmount: 1,
+                usageUnit: "seat-days"
+            }
+            rows.push(withAiCostTags(baseRow, Json { provider: "cursor" }))
+            day = nextDay(day)
+        }
+    }
+    return rows
+}
+
+export func fetchCursorCostData(cfg: Json, httpService: HttpHostServices, pricing: Json, costRange: Json, nowMs: number) Json {
+    effectiveNow := nowMs > 0 ? nowMs : now()
+    today := isoDay(effectiveNow)
+    startMs := isoMillis(costRange.text("fromDate") + "T00:00:00Z")
+    endMs := min(isoMillis(costRange.text("toDate") + "T00:00:00Z") + dayMs() - 1, effectiveNow)
+    if !finite(startMs) || !finite(endMs) || !(startMs <= endMs) {
+        return Json { ok: true, rows: [] }
+    }
+
+    membersRes := getTeamMembers(cfg, httpService)
+    if !membersRes.flag("ok") { return membersRes }
+    spendRes := getTeamSpend(cfg, httpService)
+    if !spendRes.flag("ok") { return spendRes }
+
+    members := membersRes.rows("items")
+    memberIds := memberIdIndex(members)
+
+    var events: Json[] = []
+    windows := splitRange(startMs, endMs, 30)
+    for win in windows {
+        evRes := getUsageEvents(cfg, httpService, win.num("startMs"), win.num("endMs"), "", collectorMaxPages(), false)
+        if !evRes.flag("ok") { return evRes }
+        for ev in evRes.rows("events") { events.push(ev) }
+    }
+
+    var allRows: Json[] = []
+    for r in usageRows(events, memberIds, costRange) { allRows.push(r) }
+    hasCycleStart := spendRes.get("cycleStartMs").kind() == "number"
+    cycleStartMs := hasCycleStart ? spendRes.num("cycleStartMs") : 0
+    for r in seatRows(members, pricing, costRange, hasCycleStart, cycleStartMs, today) { allRows.push(r) }
+
+    return Json { ok: true, rows: allRows }
+}

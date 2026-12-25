@@ -1,0 +1,62 @@
+import { slice } from "std/collections"
+import { endsWith, join, len, split, startsWith, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+
+// Folders of a bucket are the starts of its keys: "" is the bucket itself,
+// and any other ends with "/".
+
+// The most the server puts into one download.
+const BATCH = 100
+
+export func asFolder(key: string) string { return key == "" || endsWith(key, "/") ? key : key + "/" }
+
+export func shownPath(bucket: string, folder: string) string { return folder == "" ? bucket : bucket + "/" + substring(folder, 0, len(folder) - 1) }
+
+// The folder that somebody typed, with or without the bucket before it.
+export func typedFolder(bucket: string, text: string) string {
+    if text == bucket { return "" }
+    rest := startsWith(text, bucket + "/") ? substring(text, len(bucket) + 1, len(text)) : text
+    return asFolder(startsWith(rest, "/") ? substring(rest, 1, len(rest)) : rest)
+}
+
+export func folderAbove(folder: string) string {
+    var parts: string[] = []
+    for part in split(folder, "/") { if part != "" { parts.push(part) } }
+    return parts.length < 2 ? "" : join(slice(parts, 0, parts.length - 1), "/") + "/"
+}
+
+export func batches(keys: string[]) string[][] {
+    var all: string[][] = []
+    for i := 0; i < keys.length; i = i + BATCH { all.push(slice(keys, i, i + BATCH)) }
+    return all
+}
+
+export func downloadPath(accountId: string, bucket: string, keys: string[]) string {
+    return "/v1/storage/download?accountId=" + encodeUrlComponent(accountId) + "&bucket=" + encodeUrlComponent(bucket) + "&keys=" + encodeUrlComponent(Json { keys }.get("keys").encode())
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_typed_path_may_name_the_bucket() {
+        assertEq(typedFolder("logs", "logs"), "")
+        assertEq(typedFolder("logs", "logs/2026/01"), "2026/01/")
+        assertEq(typedFolder("logs", "/2026/"), "2026/")
+        assertEq(shownPath("logs", "2026/01/"), "logs/2026/01")
+        assertEq(shownPath("logs", ""), "logs")
+        assertEq(folderAbove("2026/01/"), "2026/")
+        assertEq(folderAbove("2026/"), "")
+    }
+
+    [test]
+    func a_large_selection_is_downloaded_in_parts() {
+        var keys: string[] = []
+        for i := 0; i < 201; i++ { keys.push("k" + i) }
+        parts := batches(keys)
+        assertEq(parts.length, 3)
+        assertEq(parts[2][0], "k200")
+        assertEq(downloadPath("a", "b", ["x y"]), "/v1/storage/download?accountId=a&bucket=b&keys=%5B%22x%20y%22%5D")
+    }
+}

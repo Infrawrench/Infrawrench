@@ -1,0 +1,324 @@
+import { SqlDb } from "std/sql"
+import { includes } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { startsWith } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Found, Outcome, broken, done, findRow, refused } from "./found"
+import { withAccount } from "./provider_call"
+
+// Puts back what a recorded change altered. The provider is asked for the
+// resource first, so a newer value is never overwritten.
+
+const CLAIM_MS = 300000
+
+export func readChange(db: SqlDb, orgId: string, id: string) Outcome {
+    read := findRow(db, "SELECT * FROM resource_changes WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    if read.problem != "" { return broken("Change", read.problem) }
+    return read.row.text("id") != "" ? done(read.row) : refused(404, "Change not found")
+}
+
+// ---------------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------------
+
+func same(a: Json, b: Json) bool { return a.exists() == b.exists() && (!a.exists() || a.equivalent(b)) }
+
+// A value as an edit form would send it, or null.
+func formValue(value: Json) Json {
+    if value.kind() == "string" { return value }
+    if value.kind() == "number" { return finite(value.asNum()) ? jsonValue("" + value.asNum()) : jsonValue(null) }
+    return value.kind() == "boolean" ? jsonValue(value.asBool() ? "true" : "false") : jsonValue(null)
+}
+
+func planField(change: Json, held: Json, editable: string[]) Json {
+    field := change.text("field")
+    before := change.get("from")
+    current := held.get(field)
+    planned := (status: string, reason: string) => Json { field, revertTo: before, changedTo: change.get("to"), current: status == "provider-derived" ? Json {}.get("none") : current, status, reason }
+    if startsWith(field, "outputs.") { return planned("provider-derived", "Provider-derived output; it follows the resource's state rather than setting it.") }
+    if same(current, before) { return planned("already-reverted", "Already back at the previous value; nothing to do.") }
+    if !includes(editable, field) { return planned("not-writable", "This plugin's edit form doesn't offer this field, so Infrawrench can't set it.") }
+    if !formValue(before).present() {
+        return planned("not-writable", before.present() ? "The previous value isn't a plain value the edit form can submit." : "The field had no value before this change, and the edit form can't unset a field.")
+    }
+    if !same(current, change.get("to")) { return planned("conflict", "Changed again since this event; reverting would discard the newer value.") }
+    return planned("revertible", "Still holds the value this change set; the revert writes the previous one back.")
+}
+
+func planOfFields(fields: Json[], reason: string) Json {
+    var revertible: string[] = []
+    for f in fields { if f.text("status") == "revertible" { revertible.push(f.text("field")) } }
+    return Json { fields, revertibleFields: revertible, revertible: revertible.length > 0, blockedReason: revertible.length > 0 ? jsonValue(null) : jsonValue(reason) }
+}
+
+func blocked(reason: string) Json {
+    var none: Json[] = []
+    return planOfFields(none, reason)
+}
+
+export func planRevert(diff: Json[], held: Json, editable: string[]) Json {
+    var fields: Json[] = []
+    var back = 0
+    var newer = 0
+    for change in diff {
+        f := planField(change, held, editable)
+        if f.text("status") == "already-reverted" { back = back + 1 }
+        if f.text("status") == "conflict" { newer = newer + 1 }
+        fields.push(f)
+    }
+    if back == fields.length { return planOfFields(fields, "Every changed field is already back at its previous value.") }
+    return planOfFields(fields, newer > 0 ? "Every field this change touched has changed again since; reverting would discard the newer values." : "None of the fields this change touched can be written through the plugin's edit form.")
+}
+
+// {fields}, or empty when the type cannot be edited at all.
+func editableFields(plugin: Plugin, typeId: string) Json {
+    for kind in plugin.resourceTypes {
+        if kind.text("id") != typeId || !kind.flag("supportsUpdate") { continue }
+        var out: string[] = []
+        for f in kind.rows("fields") {
+            fixed := f.get("editable").kind() == "boolean" && !f.flag("editable")
+            if !fixed && f.text("kind") != "secret" && f.text("kind") != "association" { out.push(f.text("key")) }
+        }
+        return Json { fields: out }
+    }
+    return Json {}
+}
+
+// Gives the plan, or a 404 or 502.
+export func revertPlan(services: ApiServices, orgId: string, change: Json) Outcome {
+    diff := jsonColumn(change, "diff").list()
+    kind := change.text("change_kind")
+    if change.get("reverted_at").present() { return done(blocked("This change has already been reverted.")) }
+    if kind == "created" { return done(blocked("Only changed resources can be reverted. Undoing an appearance means deleting the resource, which you do from the resource itself.")) }
+    if kind != "updated" { return done(blocked("Only changed resources can be reverted. A resource that disappeared upstream has to be recreated, not reverted.")) }
+    if diff.length == 0 { return done(blocked("This change recorded no field-level differences to invert.")) }
+    typeId := change.text("resource_type_id")
+    accountId := change.text("account_id")
+    reply := withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        fields := editableFields(plugin, typeId)
+        if !fields.get("fields").exists() || client.updateResource == null { return ClientReply.Ok(blocked("This plugin can't edit this resource type, so there is no way to write it back.")) }
+        live := client.getResource(typeId, change.text("resource_id"), accountId)
+        if !replyOk(live) { return ClientReply.Err(replyError(live), 502) }
+        held := replyJson(live).get("fields")
+        return ClientReply.Ok(planRevert(diff, held.exists() ? held : Json {}, stringsOf(fields.get("fields"))))
+    })
+    return match reply {
+        Err(message, status) => status == 404
+            ? refused(404, "The account this change belongs to no longer exists")
+            : refused(502, "Couldn't read the resource's current state, so a revert can't be planned safely, " + message),
+        _ => done(replyJson(reply)),
+    }
+}
+
+export func revertPreview(services: ApiServices, orgId: string, id: string) Outcome {
+    change := readChange(services.db, orgId, id)
+    if change.problem != "" { return change }
+    plan := revertPlan(services, orgId, change.value)
+    if plan.problem != "" { return plan }
+    row := change.value
+    return done(Json {
+        changeId: row.text("id"), resourceId: row.text("resource_id"), displayName: row.text("display_name"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"),
+        accountId: row.text("account_id"), plan: plan.value, revertedAt: timeOrNull(row, "reverted_at")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Doing it
+// ---------------------------------------------------------------------------
+
+func conflict(problem: string, more: Json) Outcome { return Outcome { value: Json {}, status: 409, problem, more } }
+
+const TAKEN = Json { code: "change_revert_conflict" }
+
+// Whoever holds the claim may write. It lapses, so a crash can't block a change
+// for good.
+struct Claim {
+    services: ApiServices
+    orgId: string
+    id: string
+    owner: string
+}
+
+func holding(c: Claim, set: string, args: Json[]) Found {
+    var all = [jsonValue(c.id), jsonValue(c.orgId), jsonValue(c.owner)]
+    for arg in args { all.push(arg) }
+    return findRow(c.services.db, "UPDATE resource_changes SET " + set + " WHERE id = $1 AND organization_id = $2 AND revert_claim_owner = $3 RETURNING id", all)
+}
+
+func release(c: Claim) void {
+    let_go := holding(c, "revert_claimed_at = NULL, revert_claim_owner = NULL, reverted_by_user_id = NULL", [])
+    if let_go.problem != "" { eprintln("[change-revert] Failed to release the revert claim: " + let_go.problem) }
+}
+
+func finish(c: Claim, at: string) Found { return holding(c, "reverted_at = $4, revert_claimed_at = NULL, revert_claim_owner = NULL, revert_write_attempted_at = NULL", [jsonValue(at)]) }
+
+// `record` writes the audit entry: what came of it, and which fields.
+export func revertChange(services: ApiServices, orgId: string, change: Json, userId: string, record: (string, string[]) => void) Outcome {
+    if change.get("reverted_at").present() { return conflict("This change has already been reverted.", TAKEN) }
+    id := change.text("id")
+    now := currentMillis(services)
+    claim := Claim { services, orgId, id, owner: uuid() }
+    claimed := findRow(services.db,
+        "UPDATE resource_changes SET revert_claimed_at = $3, revert_claim_owner = $4, reverted_by_user_id = $5 WHERE id = $1 AND organization_id = $2 AND reverted_at IS NULL AND (revert_claimed_at IS NULL OR revert_claimed_at < $6) RETURNING id",
+        [jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(now)), jsonValue(claim.owner), userId != "" ? jsonValue(userId) : jsonValue(null), jsonValue(isoFromMillis(now - CLAIM_MS))])
+    if claimed.problem != "" { return broken("Revert", claimed.problem) }
+    if claimed.row.text("id") == "" { return conflict("Another revert of this change is already in flight or has completed.", TAKEN) }
+
+    planned := revertPlan(services, orgId, change)
+    if planned.problem != "" {
+        release(claim)
+        return planned
+    }
+    plan := planned.value
+    var patch = Json {}
+    var applied: string[] = []
+    var back = false
+    var open = false
+    for f in plan.rows("fields") {
+        if f.text("status") == "revertible" {
+            patch = patch.set(f.text("field"), formValue(f.get("revertTo")))
+            applied.push(f.text("field"))
+        }
+        if f.text("status") == "already-reverted" { back = true }
+        if f.text("status") == "conflict" { open = true }
+    }
+    at := () => isoFromMillis(currentMillis(services))
+    answer := (fields: string[], when: string) => Json { changeId: id, resourceId: change.text("resource_id"), appliedFields: fields, plan, revertedAt: when }
+
+    if applied.length == 0 {
+        // An earlier attempt may have reached the provider and then failed here.
+        if change.get("revert_write_attempted_at").present() && back && !open {
+            when := at()
+            saved := finish(claim, when)
+            if saved.problem != "" {
+                eprintln("[change-revert] Failed to record a reconciled revert: " + saved.problem)
+                release(claim)
+                return refused(500, "This change was already applied to the provider by an earlier attempt, but recording that against the event failed. The resource is correct; the timeline will catch up when the revert is retried.")
+            }
+            if saved.row.text("id") != "" {
+                record("reconciled", applied)
+                return done(answer(applied, when).set("reconciled", jsonValue(true)))
+            }
+        }
+        release(claim)
+        return conflict(plan.text("blockedReason") != "" ? plan.text("blockedReason") : "Nothing about this change can be reverted.", Json { plan })
+    }
+
+    // Noted before the write, so a crash after it can be told apart.
+    noted := holding(claim, "revert_write_attempted_at = $4", [jsonValue(at())])
+    if noted.problem != "" {
+        release(claim)
+        return broken("Revert", noted.problem)
+    }
+    if noted.row.text("id") == "" { return conflict("Another revert of this change took over while this one was being planned, so it was not applied. Re-check the resource before retrying.", TAKEN) }
+
+    accountId := change.text("account_id")
+    written := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.updateResource == null { return ClientReply.Err("The account this change belongs to no longer exists", 404) }
+        update := client.updateResource
+        return update(change.text("resource_type_id"), change.text("resource_id"), accountId, patch)
+    })
+    if !replyOk(written) {
+        release(claim)
+        return refused(400, replyError(written) != "" ? replyError(written) : "The revert failed")
+    }
+
+    when := at()
+    saved := finish(claim, when)
+    if saved.problem != "" {
+        eprintln("[change-revert] Provider write landed but could not be recorded: " + saved.problem)
+        release(claim)
+        record("unrecorded", applied)
+        return Outcome { value: Json {}, status: 500, problem: "The revert was applied to the provider, but recording it against this change failed. The resource has been put back; the timeline will catch up when the revert is retried.", more: Json { appliedFields: applied } }
+    }
+    kept := saved.row.text("id") != ""
+    record(kept ? "recorded" : "superseded", applied)
+    if !kept {
+        return conflict("The revert was applied to the provider, but this attempt ran longer than its lease and another revert of the same change took over in the meantime, so it isn't recorded against this event. Re-check the resource before retrying.", TAKEN.set("appliedFields", jsonValue(applied)))
+    }
+    return done(answer(applied, when))
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { openSql, sqlClose } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    func status(before: Json, after: Json, held: Json) string {
+        plan := planRevert([Json { field: "size", "from": before, to: after }], held.exists() ? Json { size: held } : Json {}, ["size"])
+        return plan.rows("fields")[0].text("status")
+    }
+
+    [test]
+    func only_a_value_nobody_touched_since_is_put_back() {
+        small := jsonValue("s")
+        large := jsonValue("l")
+        assertEq(status(small, large, large), "revertible")
+        assertEq(status(small, large, small), "already-reverted")
+        assertEq(status(small, large, jsonValue("xl")), "conflict")
+        assertEq(status(jsonValue(null), large, large), "not-writable")
+        fixed := planRevert([Json { field: "arn", "from": "a", to: "b" }, Json { field: "outputs.ip", "from": "1", to: "2" }], Json { arn: "b" }, ["size"])
+        assertEq(fixed.flag("revertible"), false)
+        assertEq(fixed.text("blockedReason"), "None of the fields this change touched can be written through the plugin's edit form.")
+    }
+
+    [test]
+    func a_revert_is_written_once_and_a_lost_record_is_caught_up() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        run := (sql: string, args: Json[]) => { assertEq(findRow(db, sql, args).problem, "") }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        run("INSERT INTO resource_changes (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, display_name, change_kind, diff) VALUES ('c', 'o', 'a', 'd1', 'fake', 'disk', 'Disk', 'updated', '[{\"field\":\"size\",\"from\":1,\"to\":2}]')", [])
+        var held = Json { size: 2 }
+        var writes = 0
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake" },
+            resourceTypes: [Json { id: "disk", supportsUpdate: true, fields: [{ key: "size", kind: "number" }] }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void,
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json { fields: held }),
+                renderDetail: (_r: Json) => ClientReply.Void,
+                updateResource: (_t: string, _r: string, _a: string, patch: Json) => {
+                    writes = writes + 1
+                    assertEq(patch.text("size"), "1")
+                    held = Json { size: 1 }
+                    return ClientReply.Void
+                }
+            }
+        })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => 1767654000 }
+        var said = ""
+        go := () => revertChange(services, "o", readChange(db, "o", "c").value, "u", (outcome: string, _fields: string[]) => { said = said + outcome + " " })
+
+        run("UPDATE resource_changes SET revert_claimed_at = $1, revert_claim_owner = 'someone'", [jsonValue(isoFromMillis(1767653990000))])
+        assertEq(go().status, 409)
+        run("UPDATE resource_changes SET revert_claimed_at = NULL, revert_claim_owner = NULL", [])
+        first := go()
+        assertEq(first.problem, "")
+        assertEq(first.value.rows("appliedFields")[0].asText(), "size")
+        assertEq(go().status, 409)
+
+        // The provider was written to, but we never got to say so.
+        run("UPDATE resource_changes SET reverted_at = NULL, revert_write_attempted_at = $1", [jsonValue(isoFromMillis(1767653990000))])
+        assert(go().value.flag("reconciled"))
+        assertEq(writes, 1)
+        assertEq(said, "recorded reconciled ")
+    }
+}

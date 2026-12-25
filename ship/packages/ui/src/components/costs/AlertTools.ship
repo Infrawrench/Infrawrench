@@ -1,0 +1,224 @@
+import { readJson } from "std/json"
+import { round } from "std/math"
+import { join } from "std/str"
+import { strings } from "../records"
+import { EmailRecipients } from "../EmailRecipients"
+import { entryRows, emailBody } from "./AlertEditor"
+import { orgRequest } from "../organization"
+import { alertToolPath } from "./alerts"
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { Suppressions } from "./Suppressions"
+import { tuningDraft, tuningInput, reasons } from "./alertSettings"
+import { AmountRow, Empty, field, primary } from "./Labels"
+
+func tuningHint(id: string) string {
+    return Json {
+        sigmas: "Deviations above a key's own average before a day is a spike. Lower catches more, and alerts more. Default 3.",
+        minDeltaCents: "A spike must also be this much above the baseline. Keeps penny-scale jumps quiet. Default $10.",
+        newSourceMinCents: "A provider or service with no prior spend alerts once it bills this much in a day. Default $25.",
+        commitmentIdleThresholdPercent: "Averaged over the whole window, so a weekday-only workload (about 71%) stays quiet. Default 70%.",
+        commitmentIdleWindowDays: "Trailing days measured. Default 30.",
+        commitmentIdleMinMeasuredDays: "Days in the window that need cost data before anything is judged. Default 14.",
+        commitmentIdleMinWasteCents: "The floor is on the money, not the percentage. Default $50.",
+        unitCostThresholdPercent: "Versus the prior window. Default 20%.",
+        unitCostWindowDays: "Two adjacent windows of this length are compared. Default 14.",
+        unitCostMinReportedDays: "Required in each window; days with no value are gaps, not zeros. Default 10.",
+        unitCostMinSpendCents: "A scope spending less than this can't move a unit cost readably. Default $100.",
+        feedbackTuning: "Raises a provider or service's spike threshold (by up to one deviation) when it keeps being marked expected, within 90 days.",
+        commitmentExpiryAlertOnExpired: "Covers commitments that lapsed in the last 90 days before collection began."
+    }.text(id)
+}
+
+func Tune(org: string, token: string, mode: string, data: Json, save: (job: Json) => void) {
+    var draft = Json {}
+    var key = ""
+    var horizons = ""
+    var entries: string[] = []
+    var members = ""
+    instance := org + "/" + mode
+    if key != instance {
+        key = instance
+        draft = tuningDraft(data)
+        horizons = join(strings(data.rows("commitmentExpiryHorizonDays")),", ")
+        entries = entryRows(data.get("emailRecipients"))
+        if org != "" {
+            spawn (() => {
+                response := orgRequest(org,token,"GET","/alert-email","")
+                if key == instance { members = response }
+            })()
+        }
+    }
+    job := tuningInput(mode,draft,horizons)
+    efficiency := mode == "Tune alerts"
+    switches := efficiency ? Json { commitmentExpiryEnabled: "Commitment expiry", commitmentExpiryAlertOnExpired: "Alert on expired commitments",
+        commitmentIdleEnabled: "Idle commitments", unitCostRegressionEnabled: "Unit-cost regression" } : Json { feedbackTuning: "Tune detection using feedback" }
+    values := efficiency ? Json { commitmentIdleThresholdPercent: "Minimum utilization (%)", commitmentIdleWindowDays: "Utilization window (days)",
+        commitmentIdleMinMeasuredDays: "Minimum measured days", commitmentIdleMinWasteCents: "Minimum waste (USD)",
+        unitCostThresholdPercent: "Unit cost increase (%)", unitCostWindowDays: "Unit cost window (days)", unitCostMinReportedDays: "Minimum reported days",
+        unitCostMinSpendCents: "Minimum spend (USD)" } : Json { sigmas: "Standard deviations", minDeltaCents: "Minimum rise (USD)", newSourceMinCents: "New source minimum (USD)" }
+    return (
+        <div class="flex flex-col gap-3">
+            {switches.keys().map((id) => (
+                <div class="flex items-center gap-2 text-sm">
+                    <input type="checkbox" ariaLabel={switches.text(id)} checked={draft.flag(id)}
+                        onChange={(v: bool) => { draft = draft.set(id,v) }} />
+                    <div class="flex flex-col">
+                        <span>{switches.text(id)}</span>
+                        {tuningHint(id) != "" ? <span class="text-xs text-on-surface-faint whitespace-normal">{tuningHint(id)}</span> : null}
+                    </div>
+                </div>
+            ))}
+            {efficiency ? (
+                <div class="flex flex-col gap-1 text-xs">
+                    <span>Expiry notice (days)</span>
+                    <input ariaLabel="Expiry notice (days)" placeholder="60, 30, 7" value={horizons} class={field()} onInput={(v) => { horizons = v }} />
+                </div>
+            ) : null}
+            <div class="grid grid-cols-2 gap-2">
+                {values.keys().map((id) => (
+                    <div class="flex flex-col gap-1 text-xs">
+                        <span>{values.text(id)}</span>
+                        <input type="number" ariaLabel={values.text(id)} class={field()} min={0} value={draft.text(id)}
+                            onInput={(v) => { draft = draft.set(id,v) }} />
+                        <span class="text-on-surface-faint whitespace-normal">{tuningHint(id)}</span>
+                    </div>
+                ))}
+            </div>
+            {!efficiency ? (
+                <select class={field()} ariaLabel="SMS alerts" value={draft.text("smsAlerts")} disabled={!data.flag("smsConfigured")}
+                    onChange={(v: string) => { draft = draft.set("smsAlerts",v) }}>
+                    <option value="off">Off</option><option value="new_source">New sources only</option><option value="all">All anomalies</option>
+                </select>
+            ) : null}
+            {!efficiency ? <Sensitivity org={org} token={token} /> : null}
+            <EmailRecipients instance={instance} prefix={efficiency ? "efficiency" : "anomaly"} description={efficiency ? "Emailed when an efficiency alert fires." : "Emailed for each cost anomaly."}
+                options={members} entries={entries} change={(next: string[]) => { entries = next; draft = draft.set("emailRecipients",emailBody(next)) }} />
+            {job.text("error") != "" ? <span role="alert" class="text-sm text-danger">{job.text("error")}</span> : null}
+            <button class={primary()+" self-end"} disabled={job.text("error") != ""} onClick={() => { save(job) }}>Save</button>
+        </div>
+    )
+}
+
+func Sensitivity(org: string, token: string) {
+    var owner = ""
+    var data = Json {}
+    if org != "" && token != "" && org != owner {
+        owner = org
+        data = Json {}
+        spawn (() => {
+            result := readJson(orgRequest(org,token,"GET","/costs/anomaly-sensitivity",""))
+            if owner == org { data = result }
+        })()
+    }
+    if data.text("error") != "" { return <span role="alert" class="text-sm text-danger">{"Couldn't load learned sensitivity: " + data.text("error")}</span> }
+    if !data.get("adjustments").present() { return <div class="hidden" /> }
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <span class="font-medium">Learned from feedback</span>
+            {data.rows("adjustments").length == 0 ? <span>{"No verdicts in the last " + data.text("windowDays") + " days, so every key uses the threshold above."}</span> : null}
+            {data.rows("adjustments").map((item) => (
+                <AmountRow label={item.text("dimensionKey")} detail={item.text("explanation")}
+                    value={item.text("baseSigmas") + "σ → " + item.text(data.flag("enabled") ? "sigmas" : "baseSigmas") + "σ"}
+                    note={item.text("expectedCount") + " expected · " + item.text("unexpectedCount") + " unexpected"} />
+            ))}
+            {!data.flag("enabled") ? <span>Learning from feedback is off, so none of these adjustments apply.</span> : null}
+        </div>
+    )
+}
+
+func precisionLabel(row: Json) string {
+    return row.get("precision").present() ? "" + round(row.num("precision")*100) + "%" : "n/a"
+}
+
+export func Precision(data: Json) {
+    labels := reasons()
+    totals := data.get("totals")
+    var notes: string[] = []
+    for row in data.rows("reasons") { notes.push(labels.text(row.text("reason")) + " " + row.text("count")) }
+    return (
+        <div class="flex flex-col gap-2 text-xs">
+            {data.rows("periods").map((period) => (
+                <div class="flex items-center gap-3">
+                    <span class="w-16">{period.text("month")}</span>
+                    <div class="flex-1 h-2 rounded-full overflow-hidden bg-surface-sunken">
+                        <div class="h-2 rounded-full bg-accent" percentWidth={round(period.num("precision")*100)} />
+                    </div>
+                    <span>{precisionLabel(period) + " (" + period.text("unexpected") + " of " + (period.num("expected")+period.num("unexpected")) +
+                        " reviewed, " + period.text("detected") + " found, " + period.text("suppressed") + " suppressed)"}</span>
+                </div>
+            ))}
+            <span>{"Overall: " + precisionLabel(totals) + " across " + (totals.num("expected")+totals.num("unexpected")) + " reviewed anomalies."}</span>
+            {notes.length > 0 ? <span class="text-on-surface-faint">{"Reasons given: " + join(notes,", ")}</span> : null}
+        </div>
+    )
+}
+
+export func AlertTools(org: string, token: string, mode: string, save: (job: Json) => void) {
+    var current = ""
+    var loaded = false
+    var data = Json {}
+    var months = "6"
+    var version = 0
+    precision := mode == "Precision"
+    local := org == "" || token == ""
+    path := precision ? "/costs/anomaly-precision?months=" + months : alertToolPath(mode)
+    key := org + "/" + path
+    if current != key {
+        current = key
+        version = version+1
+        ticket := version
+        loaded = local
+        data = local ? Json { error: costsSignIn() } : Json {}
+        if !local {
+            spawn (() => {
+                result := readJson(orgRequest(org,token,"GET",path,""))
+                if current == key && version == ticket { data = result; loaded = true }
+            })()
+        }
+    }
+    failure := data.text("error")
+    errorPrefix := mode == "Tune detection" ? "Couldn't load detection settings: " : mode == "Tune alerts" ? "Couldn’t load alert settings: " : ""
+    if local && errorPrefix != "" { return <span role="alert" class="text-sm text-danger">{errorPrefix + failure}</span> }
+    return (
+        <div class="flex flex-col gap-2 bg-surface-raised rounded-xl p-4 border border-border">
+            <div class="flex gap-2 items-center justify-between">
+                <h3 class="text-sm font-medium">{precision ? "Detection precision" : mode}</h3>
+                {precision ? (
+                    <select class={field()} ariaLabel="Months to show" value={months} onChange={(next: string) => { months = next }}>
+                        {["3","6","12","24"].map((value) => (<option value={value}>{value + " months"}</option>))}
+                    </select>
+                ) : null}
+            </div>
+            {precision ? <p class="text-xs text-on-surface-faint whitespace-normal">Of the anomalies somebody marked, the share that were unexpected (real problems). Suppressed findings never alerted and are counted separately.</p> : null}
+            {!loaded ? <Empty text="Loading…" /> : mode == "Suppressions" ? <Suppressions org={org} token={token} data={data} save={save} /> :
+                failure != "" ? (
+                <div role="alert" class="flex gap-2 text-danger text-sm">
+                    <span>{errorPrefix + failure}</span>
+                    {!local ? <button class="underline" onClick={() => { current = "" }}>Retry</button> : null}
+                </div>
+            ) : precision ? <Precision data={data} /> : <Tune org={org} token={token} mode={mode} data={data} save={save} />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertContains, renderHtml } from "std/testing"
+
+    [test]
+    func precision_report_preserves_unreviewed_periods_totals_and_reasons() {
+        totals := Json { precision: 0.75, expected: 1, unexpected: 3, detected: 8, suppressed: 1 }
+        panel := renderHtml(<Precision data={Json {
+            periods: [
+                totals.set("month", "2024-03"),
+                totals.set("month", "2024-04").set("precision", null),
+            ],
+            totals,
+            reasons: [Json { reason: "planned_launch", count: 1 }],
+        }} />)
+        assertContains(panel, "3 of 4 reviewed, 8 found, 1 suppressed")
+        assertContains(panel, "n/a")
+        assertContains(panel, "75% across 4 reviewed anomalies.")
+        assertContains(panel, "Planned launch 1")
+    }
+}

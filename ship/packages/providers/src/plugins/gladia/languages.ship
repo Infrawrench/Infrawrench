@@ -1,0 +1,167 @@
+import { includes } from "std/collections"
+
+export func gladiaAutoLanguage() string { return "auto" }
+export func gladiaDefaultModel() string { return "solaria-1" }
+
+export func solaria3LanguageIds() string[] {
+    return ["en", "fr", "de", "it", "es"]
+}
+
+export func gladiaLanguages() Json[] {
+    return [
+        Json { code: "af", name: "Afrikaans" },
+        Json { code: "sq", name: "Albanian" },
+        Json { code: "am", name: "Amharic" },
+        Json { code: "ar", name: "Arabic" },
+        Json { code: "hy", name: "Armenian" },
+        Json { code: "as", name: "Assamese" },
+        Json { code: "az", name: "Azerbaijani" },
+        Json { code: "ba", name: "Bashkir" },
+        Json { code: "eu", name: "Basque" },
+        Json { code: "be", name: "Belarusian" },
+        Json { code: "bn", name: "Bengali" },
+        Json { code: "bs", name: "Bosnian" },
+        Json { code: "br", name: "Breton" },
+        Json { code: "bg", name: "Bulgarian" },
+        Json { code: "ca", name: "Catalan" },
+        Json { code: "zh", name: "Chinese" },
+        Json { code: "hr", name: "Croatian" },
+        Json { code: "cs", name: "Czech" },
+        Json { code: "da", name: "Danish" },
+        Json { code: "nl", name: "Dutch" },
+        Json { code: "en", name: "English" },
+        Json { code: "et", name: "Estonian" },
+        Json { code: "fo", name: "Faroese" },
+        Json { code: "fi", name: "Finnish" },
+        Json { code: "fr", name: "French" },
+        Json { code: "gl", name: "Galician" },
+        Json { code: "ka", name: "Georgian" },
+        Json { code: "de", name: "German" },
+        Json { code: "el", name: "Greek" },
+        Json { code: "gu", name: "Gujarati" },
+        Json { code: "ht", name: "Haitian Creole" },
+        Json { code: "ha", name: "Hausa" },
+        Json { code: "haw", name: "Hawaiian" },
+        Json { code: "he", name: "Hebrew" },
+        Json { code: "hi", name: "Hindi" },
+        Json { code: "hu", name: "Hungarian" },
+        Json { code: "is", name: "Icelandic" },
+        Json { code: "id", name: "Indonesian" },
+        Json { code: "it", name: "Italian" },
+        Json { code: "ja", name: "Japanese" },
+        Json { code: "jw", name: "Javanese" },
+        Json { code: "kn", name: "Kannada" },
+        Json { code: "kk", name: "Kazakh" },
+        Json { code: "km", name: "Khmer" },
+        Json { code: "ko", name: "Korean" },
+        Json { code: "lo", name: "Lao" },
+        Json { code: "la", name: "Latin" },
+        Json { code: "lv", name: "Latvian" },
+        Json { code: "ln", name: "Lingala" },
+        Json { code: "lt", name: "Lithuanian" },
+        Json { code: "lb", name: "Luxembourgish" },
+        Json { code: "mk", name: "Macedonian" },
+        Json { code: "mg", name: "Malagasy" },
+        Json { code: "ms", name: "Malay" },
+        Json { code: "ml", name: "Malayalam" },
+        Json { code: "mt", name: "Maltese" },
+        Json { code: "mi", name: "Maori" },
+        Json { code: "mr", name: "Marathi" },
+        Json { code: "mn", name: "Mongolian" },
+        Json { code: "my", name: "Myanmar" },
+        Json { code: "ne", name: "Nepali" },
+        Json { code: "no", name: "Norwegian" },
+        Json { code: "nn", name: "Nynorsk" },
+        Json { code: "oc", name: "Occitan" },
+        Json { code: "ps", name: "Pashto" },
+        Json { code: "fa", name: "Persian" },
+        Json { code: "pl", name: "Polish" },
+        Json { code: "pt", name: "Portuguese" },
+        Json { code: "pa", name: "Punjabi" },
+        Json { code: "ro", name: "Romanian" },
+        Json { code: "ru", name: "Russian" },
+        Json { code: "sa", name: "Sanskrit" },
+        Json { code: "sr", name: "Serbian" },
+        Json { code: "sn", name: "Shona" },
+        Json { code: "sd", name: "Sindhi" },
+        Json { code: "si", name: "Sinhala" },
+        Json { code: "sk", name: "Slovak" },
+        Json { code: "sl", name: "Slovenian" },
+        Json { code: "so", name: "Somali" },
+        Json { code: "es", name: "Spanish" },
+        Json { code: "su", name: "Sundanese" },
+        Json { code: "sw", name: "Swahili" },
+        Json { code: "sv", name: "Swedish" },
+        Json { code: "tl", name: "Tagalog" },
+        Json { code: "tg", name: "Tajik" },
+        Json { code: "ta", name: "Tamil" },
+        Json { code: "tt", name: "Tatar" },
+        Json { code: "te", name: "Telugu" },
+        Json { code: "th", name: "Thai" },
+        Json { code: "bo", name: "Tibetan" },
+        Json { code: "tr", name: "Turkish" },
+        Json { code: "tk", name: "Turkmen" },
+        Json { code: "uk", name: "Ukrainian" },
+        Json { code: "ur", name: "Urdu" },
+        Json { code: "uz", name: "Uzbek" },
+        Json { code: "vi", name: "Vietnamese" },
+        Json { code: "cy", name: "Welsh" },
+        Json { code: "yi", name: "Yiddish" },
+        Json { code: "yo", name: "Yoruba" }
+    ]
+}
+
+export func gladiaLanguageOptions() Json[] {
+    var out: Json[] = [
+        Json {
+            id: gladiaAutoLanguage(),
+            label: "Auto-detect",
+            description: "Let Gladia pick the language from the audio. Solaria-3 is documented to need one named language"
+        }
+    ]
+    for lang in gladiaLanguages() {
+        code := lang.text("code")
+        out.push(Json {
+            id: code,
+            label: lang.text("name"),
+            description: code
+        })
+    }
+    return out
+}
+
+export func gladiaModelOptions() Json[] {
+    return [
+        Json {
+            id: "solaria-1",
+            label: "Solaria-1",
+            description: "Gladia's default model, 100+ languages"
+        },
+        Json {
+            id: "solaria-3",
+            label: "Solaria-3",
+            description: "Latest generation, pre-recorded only. One language at a time: English, French, German, Spanish or Italian",
+            languageIds: solaria3LanguageIds()
+        },
+        Json {
+            id: "solaria-fusion",
+            label: "Solaria Fusion",
+            description: "Pre-recorded (async) only"
+        }
+    ]
+}
+
+export func solaria3LanguageError(model: string, language: string) string {
+    if model != "solaria-3" { return "" }
+    if language != "" && includes(solaria3LanguageIds(), language) { return "" }
+    asked := language == "" || language == gladiaAutoLanguage()
+        ? "auto-detect"
+        : "language \"" + language + "\""
+    return "Gladia plugin: Solaria-3 transcribes one named language, English (en), French (fr), German (de), Italian (it) or Spanish (es), and does not support " + asked + ". Pick one of those five, or use Solaria-1 for auto-detect and other languages."
+}
+
+export func undocumentedLanguageNote(model: string, language: string) string {
+    if model != "solaria-3" { return "" }
+    if language != "" && includes(solaria3LanguageIds(), language) { return "" }
+    return "Gladia documents Solaria-3 for one named language out of English, French, German, Italian and Spanish. Pick one of those, or use Solaria-1."
+}

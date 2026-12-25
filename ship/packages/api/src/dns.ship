@@ -1,0 +1,366 @@
+// The zones and records an organization has synced, and where each record
+// leads: to something it owns, to somebody else, or to a hosting name nobody
+// claims any more, which a stranger could register.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { finite, trunc, parseNumber } from "std/math"
+import { findMatches, patternError, testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { contains, endsWith, indexOf, lastIndexOf, len, split, startsWith, stripSuffix, substring, toLower, toUpper, trim } from "std/str"
+import { Item, connectedProviders, declaredTypes, identity, orNull, written } from "./inventory"
+import { ApiServices } from "./types"
+
+// Fields that name the resource itself.
+const NAMES = ["id", "uuid", "arn", "urn", "name", "slug", "identifier", "externalid", "selflink", "endpoint", "host", "hostname", "fqdn", "domain", "address", "ip", "ipv4", "ipv6", "publicip", "publicipv4", "privateip"]
+
+export func namesItself(key: string) bool { return includes(NAMES, toLower(key)) }
+
+func undotted(host: string) string {
+    var out = host
+    for endsWith(out, ".") { out = stripSuffix(out, ".") }
+    return out
+}
+
+export func hostOf(value: string) string {
+    var host = toLower(trim(value))
+    scheme := indexOf(host, "://")
+    if scheme >= 0 { host = substring(host, scheme + 3, len(host)) }
+    slash := indexOf(host, "/")
+    if slash >= 0 { host = substring(host, 0, slash) }
+    at := lastIndexOf(host, "@")
+    if at >= 0 { host = substring(host, at + 1, len(host)) }
+    if startsWith(host, "[") {
+        close := indexOf(host, "]")
+        if close >= 0 { host = substring(host, 1, close) }
+    } else {
+        // More than one colon is an IPv6 address, not a port.
+        colon := indexOf(host, ":")
+        if colon >= 0 && colon == lastIndexOf(host, ":") && testPattern("^\\d+$", "", substring(host, colon + 1, len(host))) { host = substring(host, 0, colon) }
+    }
+    return undotted(host)
+}
+
+func isAddress(value: string) bool {
+    return testPattern("^(?:\\d{1,3}\\.){3}\\d{1,3}$", "", value) || testPattern("^[0-9a-f:]*:[0-9a-f:]*:[0-9a-f.:]*$", "", value)
+}
+
+func field(item: Item, role: Json, key: string, fallback: string) Json {
+    named := role.text(key) != "" ? role.text(key) : fallback
+    return named == "" ? jsonValue(null) : item.fields.get(named)
+}
+
+func numeric(value: Json) Json {
+    text := value.kind() == "object" || value.kind() == "array" || value.kind() == "boolean" ? "" : trim(written(value))
+    n := text != "" ? parseNumber(text) : 0
+    return text != "" && finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func truthy(value: Json) bool {
+    if value.kind() == "boolean" { return value.asBool() }
+    if value.kind() == "number" { return value.asNum() != 0 }
+    return value.kind() == "string" && includes(["true", "1", "yes", "enabled"], toLower(trim(value.asText())))
+}
+
+func plain(value: Json) string { return value.kind() == "array" ? "" : trim(written(value)) }
+
+func target(item: Item) Json {
+    return Json { resourceId: item.id, displayName: item.name, pluginId: item.pluginId, resourceTypeId: item.typeId, resourceTypeName: item.typeName, accountId: item.accountId }
+}
+
+struct Claims {
+    owner: Dict<Json>
+    shared: Dict<bool>
+}
+
+func claim(claims: Claims, raw: string, item: Item) {
+    token := toLower(trim(raw))
+    if len(token) < 3 { return }
+    if !claims.owner.has(token) {
+        claims.owner.put(token, target(item))
+    } else if claims.owner.getOr(token, Json {}).text("resourceId") != item.id {
+        claims.shared.put(token, true)
+    }
+}
+
+func claimsOf(items: Item[]) Claims {
+    claims := Claims { owner: dict<Json>(), shared: dict<bool>() }
+    for item in items {
+        claim(claims, item.externalId, item)
+        if item.fields.kind() != "object" { continue }
+        for key in item.fields.keys() {
+            if !namesItself(key) { continue }
+            value := item.fields.get(key)
+            if value.kind() == "array" { continue }
+            for part in split(written(value), ",") {
+                claim(claims, hostOf(part), item)
+                claim(claims, part, item)
+            }
+        }
+    }
+    return claims
+}
+
+struct Hosting {
+    pluginId: string
+    pluginName: string
+    typeId: string
+    rule: Json
+    pattern: string
+    byHost: Dict<Json>
+    byName: Dict<Json>
+}
+
+struct Hostings {
+    active: Hosting[]
+    skipped: Json[]
+}
+
+// What a connected provider hosts under names anyone could claim. Without an
+// account, or with nothing synced, a name cannot be told from somebody else's.
+func hostingsOf(items: Item[], declared: Json[], connected: Dict<bool>) Hostings {
+    byType := dict<Item[]>()
+    for item in items {
+        var held: Item[] = []
+        for i in byType.getOr(item.pluginId + ":" + item.typeId, held) { held.push(i) }
+        held.push(item)
+        byType.put(item.pluginId + ":" + item.typeId, held)
+    }
+    var active: Hosting[] = []
+    skipped := dict<Json>()
+    for d in declared {
+        plugin := d.text("pluginId")
+        name := d.text("pluginName")
+        for rule in d.get("type").rows("dnsServiceHosts") {
+            var none: Item[] = []
+            own := byType.getOr(plugin + ":" + d.get("type").text("id"), none)
+            var why = ""
+            if !connected.has(plugin) {
+                why = "No " + name + " account is connected, so a record pointing here can't be told apart from one you legitimately don't own."
+            } else if own.length == 0 {
+                why = "No " + d.get("type").text("displayName") + " has synced yet; an account with none is indistinguishable from one whose credentials can't list them."
+            }
+            if why != "" {
+                key := plugin + "|" + rule.text("label")
+                if !skipped.has(key) { skipped.put(key, Json { pluginId: plugin, pluginName: name, label: rule.text("label"), reason: why }) }
+                continue
+            }
+            pattern := "^(?:" + rule.text("hostPattern") + ")$"
+            if patternError(pattern, "i") != "" { continue }
+            byHost := dict<Json>()
+            byName := dict<Json>()
+            for item in own {
+                for key in rule.rows("hostKeys") {
+                    host := hostOf(plain(item.fields.get(key.asText())))
+                    if host != "" { byHost.put(host, target(item)) }
+                }
+                for called in [item.externalId, plain(item.fields.get("name")), item.name] {
+                    clean := toLower(trim(called))
+                    if clean != "" { byName.put(clean, target(item)) }
+                }
+            }
+            active.push(Hosting { pluginId: plugin, pluginName: name, typeId: d.get("type").text("id"), rule, pattern, byHost, byName })
+        }
+    }
+    return Hostings { active, skipped: sorted(skipped.values(), (a: Json, b: Json) => {
+        named := compareLabels(a.text("pluginName"), b.text("pluginName"))
+        return named != 0 ? named : compareLabels(a.text("label"), b.text("label"))
+    }) }
+}
+
+func led(value: string, classification: string, resource: Json, service: Json) Json { return Json { value, classification, resource, service } }
+
+func classify(value: string, kind: string, hidden: bool, claims: Claims, hostings: Hosting[]) Json {
+    nothing := jsonValue(null)
+    if !includes(["A", "AAAA", "CNAME", "ALIAS", "ANAME", "NS"], kind) { return led(value, "not-analysed", nothing, nothing) }
+    if claims.owner.has(value) && !claims.shared.has(value) { return led(value, "owned", claims.owner.getOr(value, nothing), nothing) }
+    if kind == "A" || kind == "AAAA" || isAddress(value) || hidden { return led(value, "external", nothing, nothing) }
+    for h in hostings {
+        found := findMatches(h.pattern, "i", value).list()
+        if found.length == 0 { continue }
+        label := toLower(found[0].at(1).asText())
+        if h.byHost.has(value) { return led(value, "owned", h.byHost.getOr(value, nothing), nothing) }
+        if h.rule.text("labelIs") != "opaque" && h.byName.has(label) { return led(value, "owned", h.byName.getOr(label, nothing), nothing) }
+        // Several resources go by this name, so somebody here owns it.
+        if claims.shared.has(value) { return led(value, "external", nothing, nothing) }
+        return led(value, "dangling", nothing, Json {
+            pluginId: h.pluginId, pluginName: h.pluginName, resourceTypeId: h.typeId, ruleId: h.rule.text("id"), label: h.rule.text("label"),
+            severity: h.rule.text("severity") != "" ? h.rule.text("severity") : "high", reason: h.rule.text("reason"), claimLabel: label
+        })
+    }
+    return led(value, "external", nothing, nothing)
+}
+
+func rank(status: string) number { return status == "dangling" ? 0 : status == "external" ? 1 : status == "owned" ? 2 : 3 }
+
+func fullName(raw: string, domain: string) string {
+    name := undotted(toLower(trim(raw)))
+    if domain == "" { return name }
+    if name == "" || name == "@" { return domain }
+    return name == domain || endsWith(name, "." + domain) ? name : name + "." + domain
+}
+
+struct Zone {
+    item: Item
+    role: Json
+    domain: string
+    hidden: bool
+    records: number
+    dangling: number
+}
+
+func zoneOf(item: Item, role: Json) Zone {
+    named := hostOf(plain(field(item, role, "domainKey", "name")))
+    said := field(item, role, "privateKey", "")
+    var hidden = role.flag("isPrivate")
+    if role.get("privateValues").present() {
+        for v in role.rows("privateValues") { if toLower(v.asText()) == toLower(plain(said)) { hidden = true } }
+    } else if truthy(said) { hidden = true }
+    return Zone { item, role, domain: named != "" ? named : hostOf(item.name), hidden, records: 0, dangling: 0 }
+}
+
+// `declared` lists every kind of resource any provider offers, as
+// {pluginId, pluginName, type}; `connected` holds the providers with an account.
+export func dnsInventory(items: Item[], declared: Json[], connected: Dict<bool>, now: number) Json {
+    claims := claimsOf(items)
+    hostings := hostingsOf(items, declared, connected)
+    var zones: Zone[] = []
+    byId := dict<Zone>()
+    byKey := dict<Zone>()
+    for item in items {
+        role := item.declared.get("dnsRole")
+        if role.text("role") != "zone" || !item.connected { continue }
+        zone := zoneOf(item, role)
+        zones.push(zone)
+        byId.put(item.id, zone)
+        for key in [item.externalId, zone.domain] { if key != "" { byKey.put(item.pluginId + "|" + toLower(trim(key)), zone) } }
+    }
+    var records: Json[] = []
+    for item in items {
+        role := item.declared.get("dnsRole")
+        if role.text("role") != "record" || !item.connected { continue }
+        var domain = ""
+        var zoneId = ""
+        var hidden = false
+        named := item.pluginId + "|" + toLower(plain(field(item, role, "zoneKey", "")))
+        zone := byId.has(item.parentId) ? byId.getOr(item.parentId, zoneOf(item, role)) : byKey.getOr(named, zoneOf(item, role))
+        found := byId.has(item.parentId) || byKey.has(named)
+        if found {
+            domain = zone.domain
+            zoneId = zone.item.id
+            hidden = zone.hidden
+        }
+        kind := toUpper(plain(field(item, role, "typeKey", "type")))
+        var targets: Json[] = []
+        var status = "not-analysed"
+        for part in split(plain(field(item, role, "contentKey", "content")), ",") {
+            value := hostOf(part)
+            if value == "" { continue }
+            t := classify(value, kind, hidden, claims, hostings.active)
+            targets.push(t)
+            if rank(t.text("classification")) < rank(status) { status = t.text("classification") }
+        }
+        if found {
+            zone.records = zone.records + 1
+            if status == "dangling" { zone.dangling = zone.dangling + 1 }
+        }
+        records.push(identity(item).dropKey("displayName").dropKey("externalId").merge(Json {
+            zoneResourceId: orNull(zoneId), zoneDomain: found ? jsonValue(domain) : jsonValue(null),
+            name: fullName(plain(field(item, role, "nameKey", "name")), domain), "type": kind,
+            ttl: numeric(field(item, role, "ttlKey", "ttl")), priority: numeric(field(item, role, "priorityKey", "")),
+            proxied: truthy(field(item, role, "proxiedKey", "")), targets: jsonValue(targets), status
+        }))
+    }
+    var listed: Json[] = []
+    for z in zones {
+        count := numeric(field(z.item, z.role, "recordCountKey", ""))
+        listed.push(identity(z.item).dropKey("displayName").dropKey("externalId").merge(Json {
+            domain: z.domain, status: orNull(plain(field(z.item, z.role, "statusKey", ""))), isPrivate: z.hidden, recordCount: z.records,
+            providerRecordCount: count.present() ? jsonValue(trunc(count.asNum())) : jsonValue(null), danglingCount: z.dangling
+        }))
+    }
+    zonesOut := sorted(listed, (a: Json, b: Json) => {
+        by := compareLabels(a.text("domain"), b.text("domain"))
+        return by != 0 ? by : compareLabels(a.text("accountName"), b.text("accountName"))
+    })
+    recordsOut := sorted(records, (a: Json, b: Json) => {
+        if rank(a.text("status")) != rank(b.text("status")) { return rank(a.text("status")) - rank(b.text("status")) }
+        by := compareLabels(a.text("name"), b.text("name"))
+        return by != 0 ? by : compareLabels(a.text("type"), b.text("type"))
+    })
+    var counts = Json { zones: zonesOut.length, records: recordsOut.length, owned: 0, dangling: 0, external: 0, notAnalysed: 0 }
+    for r in recordsOut {
+        key := r.text("status") == "not-analysed" ? "notAnalysed" : r.text("status")
+        counts = counts.set(key, jsonValue(counts.num(key) + 1))
+    }
+    return Json { zones: jsonValue(zonesOut), records: jsonValue(recordsOut), counts, skippedNamespaces: jsonValue(hostings.skipped), generatedAt: isoFromMillis(now) }
+}
+
+export func dnsOf(services: ApiServices, orgId: string, items: Item[], now: number) Json {
+    return dnsInventory(items, declaredTypes(services), connectedProviders(services.db, orgId), now)
+}
+
+func severityRank(severity: string) number { return severity == "critical" ? 0 : severity == "high" ? 1 : severity == "medium" ? 2 : 3 }
+
+// Dangling records as security findings.
+export func danglingFindings(inventory: Json) Json[] {
+    var out: Json[] = []
+    for record in inventory.rows("records") {
+        var worst = Json {}
+        var count = 0
+        for t in record.rows("targets") {
+            if t.text("classification") != "dangling" { continue }
+            count = count + 1
+            if count == 1 || severityRank(t.get("service").text("severity")) < severityRank(worst.get("service").text("severity")) { worst = t }
+        }
+        if count == 0 { continue }
+        service := worst.get("service")
+        provider := service.text("pluginName")
+        label := service.text("label")
+        others := count > 1 ? " (and " + (count - 1) + " more target(s) on this record)" : ""
+        out.push(Json {
+            resourceId: record.get("resourceId"), pluginId: record.get("pluginId"), pluginName: record.get("pluginName"), resourceTypeId: record.get("resourceTypeId"), resourceTypeName: record.get("resourceTypeName"),
+            accountId: record.get("accountId"), accountName: record.get("accountName"), displayName: record.get("name"), externalId: jsonValue(null),
+            ruleId: "dns-dangling-target", title: "Dangling DNS record: subdomain takeover risk", severity: service.text("severity"), category: "public-exposure",
+            reason: record.text("type") + " " + record.text("name") + " points at " + worst.text("value") + ", a " + label + ", but no synced " + provider + " resource claims \"" + service.text("claimLabel") + "\"" + others + ". " + service.text("reason") + " Delete the record or repoint it. If the " + label + " lives in a " + provider + " account you haven't connected here, connect it to clear this finding."
+        })
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { danglingFindings, dnsInventory, hostOf } from "./dns"
+    import { Item } from "./inventory"
+    import { dict } from "std/collections"
+    import { assertEq } from "std/testing"
+
+    func thing(id: string, typeId: string, parentId: string, declared: Json, fields: Json) Item {
+        return Item { id, pluginId: "p", pluginName: "P", typeId, typeName: typeId, declared, accountId: "a", accountName: "A", connected: true, name: id, externalId: "", parentId, fields, outputs: Json {} }
+    }
+
+    [test]
+    func a_host_is_read_out_of_a_url() {
+        assertEq(hostOf("https://user@App.Example.com:8443/x"), "app.example.com")
+        assertEq(hostOf("2001:db8::1"), "2001:db8::1")
+        assertEq(hostOf("[2001:db8::1]:443"), "2001:db8::1")
+    }
+
+    [test]
+    func a_hosting_name_nobody_claims_is_dangling() {
+        site := Json { id: "site", displayName: "Site", dnsServiceHosts: [Json { id: "h", label: "site", hostPattern: "([^.]+)\\.pages\\.test", reason: "Anyone can take it." }] }
+        record := Json { dnsRole: Json { role: "record" } }
+        items := [
+            thing("example.com", "zone", "", Json { dnsRole: Json { role: "zone" } }, Json {}), thing("mine", "site", "", site, Json {}),
+            thing("r1", "record", "example.com", record, Json { name: "www", type: "CNAME", content: "mine.pages.test." }),
+            thing("r2", "record", "example.com", record, Json { name: "old", type: "CNAME", content: "gone.pages.test" })
+        ]
+        connected := dict<bool>()
+        connected.put("p", true)
+        found := dnsInventory(items, [Json { pluginId: "p", pluginName: "P", "type": site }], connected, 0)
+        assertEq(found.get("counts").num("dangling"), 1)
+        assertEq(found.get("counts").num("owned"), 1)
+        assertEq(found.rows("zones")[0].num("danglingCount"), 1)
+        assertEq(danglingFindings(found)[0].text("displayName"), "old.example.com")
+    }
+}

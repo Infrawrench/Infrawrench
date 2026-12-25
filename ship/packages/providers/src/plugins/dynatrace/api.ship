@@ -1,0 +1,249 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, trimEndChars, toLower, split, join, contains, indexOf, substring, len } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { resolveUrl, encodeUrlComponent } from "std/url"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func makeContext(
+    envUrl: string,
+    platformUrl: string,
+    environmentId: string,
+    apiToken: string,
+    platformToken: string,
+    caCert: string
+) Json {
+    return Json {
+        envUrl,
+        platformUrl,
+        environmentId,
+        apiToken,
+        platformToken,
+        caCert
+    }
+}
+
+export func withQuery(url: string, query: Json) string {
+    if query.kind() != "object" { return url }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+        if text == "" { continue }
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(text))
+    }
+    if parts.length == 0 { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + join(parts, "&")
+}
+
+export func resolveUrls(raw: string) Json {
+    var input = trim(raw)
+    if input == "" {
+        return Json { envUrl: "", platformUrl: "", environmentId: "" }
+    }
+    if !testPattern("^https?://", "i", input) {
+        input = "https://" + input
+    }
+    parsed := resolveUrl(input, "")
+    if parsed.kind() != "object" {
+        return Json { envUrl: trimEndChars(input, "/"), platformUrl: "", environmentId: "" }
+    }
+    origin := parsed.text("origin")
+    pathVal := parsed.text("path")
+    managed := findMatches("/e/([^/]+)", "", pathVal).list()
+    if managed.length > 0 && managed[0].list().length > 1 {
+        envId := managed[0].list()[1].asText()
+        if envId != "" {
+            return Json {
+                envUrl: origin + "/e/" + envId,
+                platformUrl: "",
+                environmentId: envId
+            }
+        }
+    }
+    host := toLower(parsed.text("hostname"))
+    prod := findMatches("^([a-z0-9-]+)\\.(?:live|apps)\\.dynatrace\\.com$", "", host).list()
+    if prod.length > 0 && prod[0].list().length > 1 {
+        id := prod[0].list()[1].asText()
+        return Json {
+            envUrl: "https://" + id + ".live.dynatrace.com",
+            platformUrl: "https://" + id + ".apps.dynatrace.com",
+            environmentId: id
+        }
+    }
+    labs := findMatches("^([a-z0-9-]+)\\.(sprint|dev)\\.(?:apps\\.)?dynatracelabs\\.com$", "", host).list()
+    if labs.length > 0 && labs[0].list().length > 2 {
+        id := labs[0].list()[1].asText()
+        stage := labs[0].list()[2].asText()
+        return Json {
+            envUrl: "https://" + id + "." + stage + ".dynatracelabs.com",
+            platformUrl: "https://" + id + "." + stage + ".apps.dynatracelabs.com",
+            environmentId: id
+        }
+    }
+    hostParts := split(host, ".")
+    first := hostParts.length > 0 ? hostParts[0] : ""
+    return Json { envUrl: origin, platformUrl: "", environmentId: first }
+}
+
+func friendlyError(status: number, rawMessage: string) string {
+    sep := indexOf(rawMessage, ": ")
+    if sep < 0 { return rawMessage }
+    bodyText := substring(rawMessage, sep + 2, len(rawMessage))
+    parsed := readJson(bodyText)
+    if parsed.kind() != "object" { return rawMessage }
+    errObj := parsed.get("error")
+    if errObj.kind() != "object" { return rawMessage }
+    detail := errObj.text("message")
+    if detail == "" { return rawMessage }
+    var violations: string[] = []
+    for v in errObj.rows("constraintViolations") {
+        vPath := v.text("path")
+        vMsg := v.text("message")
+        if vPath != "" && vMsg != "" {
+            violations.push(vPath + ": " + vMsg)
+        } else if vPath != "" {
+            violations.push(vPath)
+        } else if vMsg != "" {
+            violations.push(vMsg)
+        }
+    }
+    suffix := violations.length > 0 ? " (" + join(violations, "; ") + ")" : ""
+    return "Dynatrace API error " + status + ": " + detail + suffix
+}
+
+func callDynatrace(
+    vendor: string,
+    url: string,
+    authorization: string,
+    method: string,
+    query: Json,
+    body: Json,
+    caCert: string,
+    httpService: HttpHostServices,
+    errorPath: string
+) Json {
+    fullUrl := withQuery(url, query)
+    encodedBody := body.present() && body.kind() != "null" ? (body.kind() == "string" ? body.asText() : body.encode()) : ""
+    res := typedRestRequest(Json {
+        vendor,
+        url: fullUrl,
+        errorPath,
+        method: method != "" ? method : "GET",
+        headers: Json {
+            Accept: "application/json",
+            Authorization: authorization
+        },
+        body: encodedBody,
+        caCert,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        msg := status > 0 ? friendlyError(status, rawErr) : rawErr
+        return Json { ok: false, status, body: null, error: msg }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+export func envFetch(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    method: string,
+    query: Json,
+    body: Json
+) Json {
+    return callDynatrace(
+        "Dynatrace",
+        ctx.text("envUrl") + path,
+        "Api-Token " + ctx.text("apiToken"),
+        method,
+        query,
+        body,
+        ctx.text("caCert"),
+        httpService,
+        path
+    )
+}
+
+export func platformFetch(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    method: string,
+    query: Json,
+    body: Json
+) Json {
+    platformUrl := ctx.text("platformUrl")
+    if platformUrl == "" {
+        return Json {
+            ok: false,
+            status: 400,
+            body: null,
+            error: "This environment has no Dynatrace platform (Grail) address. DQL needs a SaaS environment."
+        }
+    }
+    platformToken := ctx.text("platformToken")
+    if platformToken == "" {
+        return Json {
+            ok: false,
+            status: 401,
+            body: null,
+            error: "Add a platform token to this account (Edit credentials) to run DQL against Grail."
+        }
+    }
+    return callDynatrace(
+        "Dynatrace platform",
+        platformUrl + path,
+        "Bearer " + platformToken,
+        method,
+        query,
+        body,
+        ctx.text("caCert"),
+        httpService,
+        path
+    )
+}
+
+export func pagedList(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    itemsKey: string,
+    query: Json,
+    maxPages: number
+) Json {
+    limit := maxPages > 0 ? maxPages : 200
+    var out: Json[] = []
+    var nextKey = ""
+    var page = 0
+    for page < limit {
+        reqQuery := nextKey != "" ? Json { nextPageKey: nextKey } : query
+        res := envFetch(ctx, httpService, path, "GET", reqQuery, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        pageRes := requireListPage(body, "Dynatrace", path, itemsKey)
+        if !pageRes.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: pageRes.text("error") }
+        }
+        for item in pageRes.rows("items") {
+            out.push(item)
+        }
+        nextVal := body.get("nextPageKey")
+        nextKey = nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextKey == "" {
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Dynatrace", path, out.length, limit, 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage() }
+}

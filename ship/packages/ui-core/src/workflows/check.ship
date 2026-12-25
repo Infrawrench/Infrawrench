@@ -1,0 +1,70 @@
+import { checkWorkflow } from "@infrawrench/ship-providers/workflows/check"
+import { browserFeedback } from "@infrawrench/ship-providers/workflows/browser"
+import { readJson } from "std/json"
+
+export func workflowFeedback(desktop: bool, request: string) string {
+    input := readJson(request)
+    if desktop { return checkWorkflow(input).encode() }
+    task := spawn browserFeedback(input)
+    return task.result().encode()
+}
+
+export func workflowCheck(request: string) string {
+    return checkWorkflow(readJson(request)).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func workflow_check_reports_line_and_column_without_evaluating() {
+        valid := readJson(workflowCheck(Json {
+            source: "infra.log(\"hello\");\nawait infra.output(infra.event.kind);"
+        }.encode()))
+        assertEq(valid.rows("diagnostics").length, 0)
+
+        invalid := readJson(workflowCheck(Json {
+            source: "throw Error('never run');\ninfra.unknown()"
+        }.encode()))
+        diags := invalid.rows("diagnostics")
+        assert(diags.length >= 1)
+        assertEq(diags[0].num("line"), 2)
+        assertEq(diags[0].num("column"), 7)
+        assertEq(diags[0].num("code"), 2339)
+    }
+
+    [test]
+    func draft_metrics_and_declared_secrets_narrow_diagnostics() {
+        metrics := [Json { key: "replicas", "type": "number" }]
+        wrongType := readJson(workflowCheck(Json {
+            source: "infra.metrics.replicas = \"wrong\";",
+            metrics
+        }.encode()))
+        assertEq(wrongType.flag("hasErrors"), true)
+
+        rightType := readJson(workflowCheck(Json {
+            source: "infra.metrics.replicas = 3;",
+            metrics
+        }.encode()))
+        assertEq(rightType.flag("hasErrors"), false)
+
+        secretSrc := "infra.log(infra.secrets.stripe.apiKey); await infra.output(infra.secrets.stripe.apiKey);"
+        withSecret := readJson(workflowCheck(Json {
+            source: secretSrc,
+            names: ["stripe.apiKey"]
+        }.encode()))
+        assertEq(withSecret.flag("hasErrors"), false)
+
+        withoutSecret := readJson(workflowCheck(Json {
+            source: secretSrc
+        }.encode()))
+        assertEq(withoutSecret.flag("hasErrors"), true)
+
+        readonlyAssign := readJson(workflowCheck(Json {
+            source: "infra.secrets.stripe.apiKey = \"bad\"",
+            names: ["stripe.apiKey"]
+        }.encode()))
+        assertEq(readonlyAssign.flag("hasErrors"), true)
+    }
+}

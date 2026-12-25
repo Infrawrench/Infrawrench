@@ -1,0 +1,94 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { logTail, logSample, streamColor } from "./model"
+
+export func LogStream(org: string, token: string, instance: string, row: string, pane: string, tail: string, refresh: number,
+    sample: (data: string) => void, container: (id: string) => void, remove: () => void, open: (selector: string, label: string) => void) {
+    var current = ""
+    var busy = false
+    var ticket = 0
+    var last = -1
+    selector := jsonField(row,"selector")
+    key := instance + "/" + selector
+    name := jsonField(row,"label")
+    problem := jsonField(pane,"error")
+    containers := jsonStrings(jsonField(pane,"containers"))
+    picked := jsonField(selector,"container")
+    peer := jsonField(selector,"parentResourceId") != ""
+    if current != key {
+        current = key
+        last = -1
+        busy = false
+    }
+    if !busy && last != refresh {
+        last = refresh
+        busy = true
+        ticket = ticket + 1
+        request := ticket
+        spawn (() => {
+            data := logTail(org,token,selector,tail)
+            if key != current || ticket != request { return }
+            sample(logSample(selector,data))
+            busy = false
+        })()
+    }
+    return (
+        <div class="flex items-center gap-1.5 text-xs bg-surface-overlay border border-border rounded-md pl-2 pr-1 py-0.5">
+            {peer ? (
+                <span class={"font-medium " + streamColor(row)} title={jsonField(selector,"resourceId")}>{name}</span>
+            ) : (
+                <button class={"font-medium hover:underline " + streamColor(row)} title={jsonField(selector,"resourceId")} onClick={() => { open(selector,name) }}>{name}</button>
+            )}
+            {containers.length > 1 ? (
+                <select id={"log-container-" + jsonField(row,"id")} ariaLabel={"Container for " + name}
+                    class="text-xs bg-surface text-on-surface border border-border rounded px-1" title="Container"
+                    value={picked == "" ? containers[0] : picked} onChange={container}>
+                    {containers.map((c) => (<option value={c}>{c}</option>))}
+                </select>
+            ) : null}
+            {problem != "" ? (<span class="text-danger" title={problem} ariaLabel={problem}>!</span>) : null}
+            <button class="text-on-surface-faint hover:text-on-surface px-1" ariaLabel={"Remove " + name} onClick={remove}>
+                <icon name="x" class="size-3" />
+            </button>
+        </div>
+    )
+}
+
+func LogPane(pane: string, follow: string) {
+    problem := jsonField(pane,"error")
+    empty := jsonField(pane,"empty")
+    return (
+        <div class="flex-1 min-h-32 flex flex-col border-b border-border">
+            <div class="px-3 py-1 bg-surface border-b border-border text-xs shrink-0 flex items-center gap-2">
+                <span class={"font-semibold " + streamColor(pane)}>{jsonField(pane,"label")}</span>
+                {problem != "" ? (<span class="text-danger font-mono truncate" title={problem}>{problem}</span>) : null}
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto bg-surface-sunken/40 text-on-surface text-xs font-mono leading-[19.5px] px-4 py-2 flex flex-col" scrollEndKey={follow}>
+                {empty != "" ? (<span class="text-on-surface-faint">{empty}</span>) : (
+                    <pre class="whitespace-pre-wrap font-mono text-xs leading-[19.5px]">{jsonField(pane,"text")}</pre>
+                )}
+            </div>
+        </div>
+    )
+}
+
+export func LogOutput(content: string, split: bool, follow: string) {
+    lines := jsonSubArray(content,"interleaved")
+    if split {
+        return (
+            <div class="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                {jsonSubArray(content,"panes").map((pane) => (<LogPane pane={pane} follow={follow} />))}
+            </div>
+        )
+    }
+    return (
+        <div role="log" ariaLabel="Interleaved logs" class="flex-1 min-h-0 overflow-y-auto bg-surface-sunken/40 text-on-surface text-xs font-mono leading-[19.5px] p-4 flex flex-col" scrollEndKey={follow}>
+            {lines.length == 0 ? (<span class="text-on-surface-faint">{jsonField(content,"empty")}</span>) : null}
+            {lines.map((line) => (
+                <div class="flex items-start min-h-[19.5px] shrink-0">
+                    <span class={"font-mono text-xs leading-[19.5px] whitespace-pre " + streamColor(line)}>{jsonField(line,"prefix")}</span>
+                    <pre class="flex-1 min-w-0 font-mono text-xs leading-[19.5px] whitespace-pre-wrap">{jsonField(line,"text")}</pre>
+                </div>
+            ))}
+        </div>
+    )
+}

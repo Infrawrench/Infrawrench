@@ -1,0 +1,518 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, startsWith, indexOf, substring, len, words, trimEndChars
+} from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import { k8sFetch, k8sFetchText } from "./shared"
+
+export func gpuHistoryWindow() string {
+    return "7d"
+}
+
+export func describeTarget(target: Json) string {
+    return target.text("namespace") + "/" + target.text("service") + ":" +
+        target.text("port") + target.text("prefix")
+}
+
+export func parseGpuMetricsSetting(raw: string) Json {
+    text := trim(raw)
+    if text == "" { return Json { kind: "empty" } }
+    if testPattern("^(none|off|disabled)$", "i", text) {
+        return Json { kind: "disabled" }
+    }
+    matches := findMatches("^([a-z0-9-]+)/([a-z0-9-]+)(?::([a-z0-9-]+))?(/.*)?$", "i", text).list()
+    if matches.length == 0 { return Json { kind: "invalid" } }
+    g := matches[0].list()
+    if g.length < 3 { return Json { kind: "invalid" } }
+    port := g.length > 3 && g[3].asText() != "" ? g[3].asText() : "9090"
+    rawPrefix := g.length > 4 ? g[4].asText() : ""
+    prefix := trimEndChars(rawPrefix, "/")
+    return Json {
+        kind: "target",
+        target: Json {
+            namespace: g[1].asText(),
+            service: g[2].asText(),
+            port,
+            prefix
+        }
+    }
+}
+
+export func discoverPrometheus(servicesList: Json[]) Json[] {
+    excludePat := "alertmanager|node-exporter|pushgateway|operator|adapter|blackbox|kube-state|grafana|thanos-sidecar"
+    var scored: Json[] = []
+    for svc in servicesList {
+        meta := svc.get("metadata")
+        name := meta.text("name")
+        labels := meta.get("labels")
+        if testPattern(excludePat, "", name) { continue }
+        var score = 0
+        if name == "prometheus-operated" {
+            score = 4
+        } else if testPattern("prometheus-server$", "", name) {
+            score = 3
+        } else if labels.text("app.kubernetes.io/name") == "prometheus" {
+            score = 2
+        } else if labels.text("app") == "prometheus" || testPattern("(^|-)prometheus$", "", name) {
+            score = 1
+        }
+        if score == 0 { continue }
+
+        ports := svc.get("spec").rows("ports")
+        var pickedPort = jsonValue(null)
+        for p in ports {
+            pn := p.text("name")
+            if pn == "web" || pn == "http-web" {
+                pickedPort = p
+                break
+            }
+        }
+        if !pickedPort.present() {
+            for p in ports {
+                if p.num("port") == 9090 {
+                    pickedPort = p
+                    break
+                }
+            }
+        }
+        if !pickedPort.present() {
+            for p in ports {
+                if p.text("name") == "http" {
+                    pickedPort = p
+                    break
+                }
+            }
+        }
+        if !pickedPort.present() && ports.length > 0 {
+            pickedPort = ports[0]
+        }
+        if !pickedPort.present() { continue }
+
+        portName := pickedPort.text("name")
+        portStr := portName != "" ? portName : "" + pickedPort.num("port")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        scored.push(Json {
+            score,
+            target: Json { namespace: ns, service: name, port: portStr, prefix: "" }
+        })
+    }
+
+    ordered := sorted(scored, (a: Json, b: Json) => {
+        diff := b.num("score") - a.num("score")
+        if diff != 0 { return diff }
+        return compareText(describeTarget(a.get("target")), describeTarget(b.get("target")))
+    })
+    var out: Json[] = []
+    for item in ordered {
+        out.push(item.get("target"))
+    }
+    return out
+}
+
+func podKeyOf(labels: Json) string {
+    var pod = labels.text("exported_pod")
+    if pod == "" { pod = labels.text("pod") }
+    if pod == "" { pod = labels.text("pod_name") }
+    var ns = labels.text("exported_namespace")
+    if ns == "" { ns = labels.text("namespace") }
+    if ns == "" { ns = labels.text("pod_namespace") }
+    return (pod != "" && ns != "") ? ns + "/" + pod : ""
+}
+
+func deviceKeyOf(labels: Json) string {
+    var device = labels.text("UUID")
+    if device == "" { device = labels.text("uuid") }
+    if device == "" { device = labels.text("gpu_uuid") }
+    if device == "" { device = labels.text("gpu_id") }
+    if device == "" { device = labels.text("gpu") }
+    var host = labels.text("hostname")
+    if host == "" { host = labels.text("Hostname") }
+    if host == "" { host = labels.text("instance") }
+    var part = labels.text("GPU_I_ID")
+    if part == "" { part = labels.text("gpu_partition_id") }
+    return host + "|" + device + "|" + part
+}
+
+func isMigInstance(labels: Json) bool {
+    return labels.text("GPU_I_PROFILE") != "" || labels.text("GPU_I_ID") != ""
+}
+
+func clamp01(v: number) number {
+    return min(1, max(0, v))
+}
+
+func absorb(
+    readings: Dict<Json>,
+    samples: Json[],
+    field: string,
+    mode: string,
+    filterMode: string
+) void {
+    for sample in samples {
+        labels := sample.get("labels")
+        if filterMode == "mig" && !isMigInstance(labels) { continue }
+        if filterMode == "whole" && isMigInstance(labels) { continue }
+        pod := podKeyOf(labels)
+        rawVal := sample.num("value")
+        if pod == "" || !finite(rawVal) { continue }
+        var val = rawVal
+        if mode == "clamp01" {
+            val = clamp01(rawVal)
+        } else if mode == "pct" {
+            val = clamp01(rawVal / 100)
+        }
+        key := deviceKeyOf(labels)
+        if readings.has(key) {
+            existing := readings.getOr(key, Json {})
+            if existing.get(field).kind() != "number" {
+                readings.put(key, existing.set(field, jsonValue(val)))
+            }
+        } else {
+            var entry = Json {
+                pod,
+                busy: null,
+                memoryUsed: null,
+                p95: null,
+                peakMemory: null
+            }
+            entry = entry.set(field, jsonValue(val))
+            readings.put(key, entry)
+        }
+    }
+}
+
+func foldDevices(readings: Dict<Json>) Json {
+    byPod := dict<Json[]>()
+    for key in readings.keys() {
+        r := readings.getOr(key, Json {})
+        pod := r.text("pod")
+        var list = byPod.getOr(pod, [])
+        list.push(r)
+        byPod.put(pod, list)
+    }
+    var out = Json {}
+    for pod in byPod.keys() {
+        list := byPod.getOr(pod, [])
+        var busySum = 0
+        var busyCount = 0
+        var memSum = 0
+        var memCount = 0
+        var hasP95 = false
+        var p95Max = 0
+        var hasPeak = false
+        var peakMax = 0
+        for r in list {
+            if r.get("busy").kind() == "number" {
+                busySum = busySum + r.num("busy")
+                busyCount = busyCount + 1
+            }
+            if r.get("memoryUsed").kind() == "number" {
+                memSum = memSum + r.num("memoryUsed")
+                memCount = memCount + 1
+            }
+            if r.get("p95").kind() == "number" {
+                v := r.num("p95")
+                p95Max = hasP95 ? max(p95Max, v) : v
+                hasP95 = true
+            }
+            if r.get("peakMemory").kind() == "number" {
+                v := r.num("peakMemory")
+                peakMax = hasPeak ? max(peakMax, v) : v
+                hasPeak = true
+            }
+        }
+        out = out.set(pod, Json {
+            utilization: busyCount > 0 ? jsonValue(busySum / busyCount) : jsonValue(null),
+            memoryUsedMiB: memCount > 0 ? jsonValue(memSum) : jsonValue(null),
+            p95Utilization: hasP95 ? jsonValue(p95Max) : jsonValue(null),
+            peakMemoryMiB: hasPeak ? jsonValue(peakMax) : jsonValue(null),
+            devices: list.length
+        })
+    }
+    return out
+}
+
+func promQuery(parsed: Json, services: HostServices, target: Json, query: string) Json {
+    path := "/api/v1/namespaces/" + encodeUrlComponent(target.text("namespace")) + "/services/" +
+        encodeUrlComponent(target.text("service")) + ":" + encodeUrlComponent(target.text("port")) +
+        "/proxy" + target.text("prefix") + "/api/v1/query?query=" + encodeUrlComponent(query)
+    res := k8sFetch(parsed, services, path, Json {})
+    if !res.flag("ok") { return Json { ok: false, samples: [] } }
+    body := res.get("data")
+    if body.text("status") != "success" {
+        return Json { ok: false, samples: [] }
+    }
+    var samples: Json[] = []
+    for row in body.get("data").rows("result") {
+        valArr := row.rows("value")
+        valStr := valArr.length > 1 ? valArr[1].asText() : ""
+        v := parseNumber(valStr)
+        if !finite(v) { continue }
+        metric := row.get("metric").kind() == "object" ? row.get("metric") : Json {}
+        samples.push(Json { labels: metric, value: v })
+    }
+    return Json { ok: true, samples }
+}
+
+func promQueryOptional(parsed: Json, services: HostServices, target: Json, query: string) Json[] {
+    res := promQuery(parsed, services, target, query)
+    return res.flag("ok") ? res.rows("samples") : []
+}
+
+func readPrometheus(parsed: Json, services: HostServices, target: Json) Json {
+    w := gpuHistoryWindow()
+    utilRes := promQuery(parsed, services, target, "avg_over_time(DCGM_FI_DEV_GPU_UTIL[1h])")
+    if !utilRes.flag("ok") {
+        return Json { reached: false }
+    }
+    util := utilRes.rows("samples")
+    engine := promQueryOptional(parsed, services, target, "avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE[1h])")
+    fbUsed := promQueryOptional(parsed, services, target, "avg_over_time(DCGM_FI_DEV_FB_USED[1h])")
+    utilP95 := promQueryOptional(parsed, services, target, "quantile_over_time(0.95, DCGM_FI_DEV_GPU_UTIL[" + w + "])")
+    enginePeak := promQueryOptional(parsed, services, target, "quantile_over_time(0.95, DCGM_FI_PROF_GR_ENGINE_ACTIVE[" + w + "])")
+    fbPeak := promQueryOptional(parsed, services, target, "max_over_time(DCGM_FI_DEV_FB_USED[" + w + "])")
+    amdUtil := promQueryOptional(parsed, services, target, "avg_over_time(gpu_gfx_activity[1h])")
+    amdP95 := promQueryOptional(parsed, services, target, "quantile_over_time(0.95, gpu_gfx_activity[" + w + "])")
+    amdVram := promQueryOptional(parsed, services, target, "avg_over_time(gpu_used_vram[1h])")
+    amdVramPeak := promQueryOptional(parsed, services, target, "max_over_time(gpu_used_vram[" + w + "])")
+
+    if util.length == 0 && engine.length == 0 && amdUtil.length == 0 {
+        return Json { reached: true, found: false }
+    }
+
+    readings := dict<Json>()
+    absorb(readings, engine, "busy", "clamp01", "mig")
+    absorb(readings, util, "busy", "pct", "whole")
+    absorb(readings, engine, "busy", "clamp01", "all")
+    absorb(readings, amdUtil, "busy", "pct", "all")
+    absorb(readings, fbUsed, "memoryUsed", "raw", "all")
+    absorb(readings, amdVram, "memoryUsed", "raw", "all")
+    absorb(readings, enginePeak, "p95", "clamp01", "mig")
+    absorb(readings, utilP95, "p95", "pct", "whole")
+    absorb(readings, amdP95, "p95", "pct", "all")
+    absorb(readings, fbPeak, "peakMemory", "raw", "all")
+    absorb(readings, amdVramPeak, "peakMemory", "raw", "all")
+
+    history := utilP95.length > 0 || enginePeak.length > 0 || amdP95.length > 0
+    return Json {
+        reached: true,
+        found: true,
+        pods: foldDevices(readings),
+        history
+    }
+}
+
+export func parseExposition(text: string, wanted: string[]) Json {
+    outMap := dict<Json[]>()
+    for rawLine in split(text, "\n") {
+        line := trim(rawLine)
+        if line == "" || startsWith(line, "#") { continue }
+        brace := indexOf(line, "{")
+        space := indexOf(line, " ")
+        nameEnd := brace >= 0 && (space < 0 || brace < space) ? brace : space
+        if nameEnd <= 0 { continue }
+        name := substring(line, 0, nameEnd)
+        if !includes(wanted, name) { continue }
+
+        var labels = Json {}
+        var rest = substring(line, nameEnd, len(line))
+        if startsWith(rest, "{") {
+            var i = 1
+            rLen := len(rest)
+            for i < rLen && substring(rest, i, i + 1) != "}" {
+                eq := indexOf(substring(rest, i, rLen), "=")
+                if eq < 0 { break }
+                eqAbs := i + eq
+                var key = trim(substring(rest, i, eqAbs))
+                if startsWith(key, ",") { key = trim(substring(key, 1, len(key))) }
+                var j = eqAbs + 1
+                if j >= rLen || substring(rest, j, j + 1) != "\"" { break }
+                j = j + 1
+                var val = ""
+                for j < rLen && substring(rest, j, j + 1) != "\"" {
+                    ch := substring(rest, j, j + 1)
+                    if ch == "\\" && j + 1 < rLen {
+                        nxt := substring(rest, j + 1, j + 2)
+                        val = val + (nxt == "n" ? "\n" : nxt)
+                        j = j + 2
+                    } else {
+                        val = val + ch
+                        j = j + 1
+                    }
+                }
+                if key != "" { labels = labels.set(key, jsonValue(val)) }
+                i = j + 1
+                for i < rLen && (substring(rest, i, i + 1) == "," || substring(rest, i, i + 1) == " ") {
+                    i = i + 1
+                }
+            }
+            rest = i + 1 <= rLen ? substring(rest, i + 1, rLen) : ""
+        }
+
+        toks := words(trim(rest))
+        if toks.length == 0 { continue }
+        valNum := parseNumber(toks[0])
+        if !finite(valNum) { continue }
+        var list = outMap.getOr(name, [])
+        list.push(Json { labels, value: valNum })
+        outMap.put(name, list)
+    }
+
+    var out = Json {}
+    for k in outMap.keys() {
+        out = out.set(k, jsonValue(outMap.getOr(k, [])))
+    }
+    return out
+}
+
+func isDcgmExporterPod(pod: Json) bool {
+    if pod.get("status").text("phase") != "Running" { return false }
+    labels := pod.get("metadata").get("labels")
+    return labels.text("app") == "nvidia-dcgm-exporter" ||
+        labels.text("app.kubernetes.io/name") == "dcgm-exporter" ||
+        labels.text("app") == "dcgm-exporter"
+}
+
+func exporterPort(pod: Json) number {
+    for c in pod.get("spec").rows("containers") {
+        for p in c.rows("ports") {
+            pn := p.text("name")
+            cp := p.num("containerPort")
+            if pn == "gpu-metrics" || pn == "metrics" || cp == 9400 {
+                return cp
+            }
+        }
+    }
+    return 9400
+}
+
+func scrapeExporters(parsed: Json, services: HostServices, podItems: Json[]) Json {
+    var exporters: Json[] = []
+    for pod in podItems {
+        if isDcgmExporterPod(pod) { exporters.push(pod) }
+    }
+    if exporters.length == 0 { return Json { found: false } }
+
+    wanted := [
+        "DCGM_FI_DEV_GPU_UTIL",
+        "DCGM_FI_PROF_GR_ENGINE_ACTIVE",
+        "DCGM_FI_DEV_FB_USED"
+    ]
+    readings := dict<Json>()
+    var scraped = 0
+    for pod in exporters {
+        meta := pod.get("metadata")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        path := "/api/v1/namespaces/" + encodeUrlComponent(ns) + "/pods/" +
+            encodeUrlComponent(meta.text("name")) + ":" + exporterPort(pod) + "/proxy/metrics"
+        res := k8sFetchText(parsed, services, path)
+        if !res.flag("ok") { continue }
+        exp := parseExposition(res.text("text"), wanted)
+        util := exp.rows("DCGM_FI_DEV_GPU_UTIL")
+        engine := exp.rows("DCGM_FI_PROF_GR_ENGINE_ACTIVE")
+        fbUsed := exp.rows("DCGM_FI_DEV_FB_USED")
+        absorb(readings, engine, "busy", "clamp01", "mig")
+        absorb(readings, util, "busy", "pct", "whole")
+        absorb(readings, engine, "busy", "clamp01", "all")
+        absorb(readings, fbUsed, "memoryUsed", "raw", "all")
+        scraped = scraped + 1
+    }
+    if scraped == 0 { return Json { found: false } }
+    firstNs := exporters[0].get("metadata").text("namespace")
+    return Json {
+        found: true,
+        pods: foldDevices(readings),
+        scraped,
+        namespace: firstNs != "" ? firstNs : "default"
+    }
+}
+
+export func fetchGpuUtilization(
+    parsed: Json,
+    services: HostServices,
+    settingRaw: string,
+    svcItems: Json[],
+    podItems: Json[]
+) Json {
+    setting := parseGpuMetricsSetting(settingRaw)
+    if setting.text("kind") == "disabled" {
+        return Json {
+            source: Json { kind: "none", reason: "disabled" },
+            pods: Json {}
+        }
+    }
+
+    var candidates: Json[] = []
+    if setting.text("kind") == "target" {
+        candidates = [setting.get("target")]
+    } else {
+        candidates = slice(discoverPrometheus(svcItems), 0, 3)
+    }
+
+    var anyUnreachable = false
+    for target in candidates {
+        prom := readPrometheus(parsed, services, target)
+        if !prom.flag("reached") {
+            anyUnreachable = true
+            continue
+        }
+        if prom.flag("found") {
+            return Json {
+                source: Json {
+                    kind: "prometheus",
+                    target: describeTarget(target),
+                    history: prom.flag("history")
+                },
+                pods: prom.get("pods")
+            }
+        }
+    }
+
+    scraped := scrapeExporters(parsed, services, podItems)
+    if scraped.flag("found") {
+        return Json {
+            source: Json {
+                kind: "exporter",
+                target: scraped.text("namespace") + "/nvidia-dcgm-exporter",
+                scraped: scraped.num("scraped")
+            },
+            pods: scraped.get("pods")
+        }
+    }
+
+    reason := (setting.text("kind") == "target" || anyUnreachable) ? "unreachable" : "not-found"
+    return Json {
+        source: Json { kind: "none", reason },
+        pods: Json {}
+    }
+}
+
+export func describeGpuMetricsSource(source: Json) string {
+    kind := source.text("kind")
+    w := gpuHistoryWindow()
+    if kind == "prometheus" {
+        if source.flag("history") {
+            return "GPU utilization from Prometheus (" + source.text("target") + "): last hour for idle, " + w + " p95 for right-sizing."
+        }
+        return "GPU utilization from Prometheus (" + source.text("target") + "), last hour. No " + w + " history yet, so no right-sizing suggestions."
+    }
+    if kind == "exporter" {
+        cnt := source.num("scraped")
+        return "GPU utilization sampled directly from " + cnt + " DCGM exporter pod" +
+            (cnt == 1 ? "" : "s") + " (" + source.text("target") +
+            "). An instant sample: enough to show idle GPUs, not enough to suggest a smaller one. Point the account's GPU metrics source at a Prometheus that scrapes the exporter for " +
+            w + " history."
+    }
+    reason := source.text("reason")
+    if reason == "disabled" {
+        return "GPU metrics are turned off on this account, so GPU cost is allocated by requests alone."
+    }
+    if reason == "unreachable" {
+        return "A GPU metrics source was found but did not answer through the Kubernetes API proxy. GPU cost is allocated by requests alone."
+    }
+    return "No GPU metrics found (no NVIDIA DCGM or AMD exporter, or Prometheus scraping one). GPU cost is allocated by requests alone."
+}

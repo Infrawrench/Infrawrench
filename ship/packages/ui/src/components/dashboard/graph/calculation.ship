@@ -1,0 +1,78 @@
+import { indexBy } from "std/json"
+import { concat, includes, map } from "std/collections"
+import { strings, textOr } from "../../records"
+import { choice, field, grid, withCurrent } from "./fields"
+
+export func calculationName(c: Json) string {
+    if c.text("unitCostMetricId") != "" { return textOr(c.text("unitCostMode"),"unit_cost") }
+    return c.text("unitCostMode") == "usage_unit_cost" ? "usage_unit_cost" : ""
+}
+
+export func description(mode: string) string {
+    if mode == "unit_cost" { return "Spend divided by the metric." }
+    if mode == "margin" { return "Revenue minus spend, as a percentage of revenue and as an amount." }
+    if mode == "usage_unit_cost" { return "Spend divided by the usage quantity providers report, in one unit." }
+    if mode == "raw_metric" { return "The metric itself, plotted beside spend." }
+    return ""
+}
+
+export func labels(c: Json, data: Json) Json[] {
+    item := c.get("unitCostLabelFilters").at(0)
+    active := indexBy(data.rows("labels"),"key").get(item.text("key"))
+    selected := strings(item.rows("values"))
+    return map(strings(active.rows("values")),(value: string) => Json { value, checked: includes(selected,value) })
+}
+
+func modes(metrics: Json[]) Json[] {
+    var items = [choice("","None (show spend)",false)]
+    if metrics.length > 0 {
+        var revenue = false
+        for metric in metrics { if metric.text("kind") == "currency" { revenue = true } }
+        items.push(choice("unit_cost","Cost per unit",false))
+        items.push(choice("margin","Gross margin",!revenue))
+    }
+    items.push(choice("usage_unit_cost","Cost per usage unit",false))
+    if metrics.length > 0 { items.push(choice("raw_metric","Raw metric",false)) }
+    return items
+}
+
+func metricChoice(metric: Json, margin: bool) Json {
+    return choice(metric.text("id"),metric.text("name")+" (per "+metric.text("unit")+")",margin && metric.text("kind") != "currency")
+}
+
+export func calculationFields(c: Json, data: Json, mode: string) Json[] {
+    metrics := data.rows("metrics")
+    var fields = [field("calculation","Calculation",mode,modes(metrics),"",false)]
+    if mode == "" { return grid(fields) }
+    usage := mode == "usage_unit_cost"
+    if usage {
+        units := map(data.rows("units"),(u: Json) => choice(u.text("unit"),u.text("unit"),false))
+        current := c.text("unitCostUsageUnit")
+        options := withCurrent(concat([choice("","Choose a unit",false)],units),current)
+        fields.push(field("unitCostUsageUnit","Usage unit",current,options,"",false))
+    } else {
+        current := c.text("unitCostMetricId")
+        options := map(metrics,(m: Json) => metricChoice(m,mode == "margin"))
+        fields.push(field("unitCostMetricId","Business metric",current,withCurrent(options,current),"",false))
+    }
+    if mode != "margin" {
+        scales := [choice("1","Per unit",false),choice("100","Per hundred",false),choice("1000","Per thousand",false),
+            choice("1000000","Per million",false),choice("1000000000","Per billion",false)]
+        fields.push(field("unitCostScale",mode == "raw_metric" ? "Show in" : "Scale",textOr(c.text("unitCostScale"),"1"),scales,"",false))
+    }
+    if !usage && data.rows("labels").length > 0 {
+        var opts: Json[] = []
+        for label in data.rows("labels") {
+            disabled := mode != "raw_metric" && label.get("mapping").kind() == "null"
+            key := label.text("key")
+            opts.push(choice(key,key+(disabled ? " (not mapped to spend)" : ""),disabled))
+        }
+        item := c.get("unitCostLabelFilters").at(0)
+        fields.push(field("unitCostGroupByLabel","Split by label",c.text("unitCostGroupByLabel"),concat([choice("","No split",false)],opts),"",false))
+        fields.push(field("filterLabel","Only label",item.text("key"),concat([choice("","All values",false)],opts),"",false))
+        if item.present() {
+            fields.push(field("labelOp","Label filter operator",item.text("op"),[choice("in","is",false),choice("not_in","is not",false)],"",false))
+        }
+    }
+    return grid(fields)
+}

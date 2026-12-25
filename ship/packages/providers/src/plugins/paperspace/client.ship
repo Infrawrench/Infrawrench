@@ -1,0 +1,632 @@
+import { jsonValue } from "std/json"
+import { trim, replace, substring } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep } from "std/time"
+import { dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { makePaperspaceRequest, listAll } from "./api"
+import {
+    externalOf,
+    mapCustomTemplate,
+    mapDeployment,
+    mapMachine,
+    mapNetwork,
+    mapProject,
+    mapPublicIp,
+    mapRegistry,
+    mapSharedDrive,
+    mapSnapshot,
+    mapStartupScript
+} from "./mappers"
+import { buildCreateConfig, noneSentinel } from "./create_config"
+import { fetchDeploymentMetrics } from "./metrics"
+import { renderPaperspaceDetail, renderPaperspaceSidebarItem } from "./render"
+import {
+    paperspaceCiListTagged,
+    paperspaceCiPreflight,
+    paperspaceCiStart,
+    paperspaceCiStatus,
+    paperspaceCiTeardown
+} from "./ci_executor"
+
+func eventPollMs() number { return 2000 }
+func eventTimeoutMs() number { return 90000 }
+
+func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+func picked(v: Json) string {
+    s := strVal(v)
+    return s == noneSentinel() ? "" : s
+}
+
+func boolVal(v: Json) Json {
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "boolean" { return v }
+    s := v.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true")
+}
+
+func numVal(v: Json) Json {
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v : jsonValue(null)
+    }
+    s := trim(v.asText())
+    if s == "" { return jsonValue(null) }
+    n := parseNumber(s)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func buildMachineBody(fields: Json) Json {
+    network := picked(fields.get("networkId"))
+    script := picked(fields.get("startupScriptId"))
+    autoShutVal := boolVal(fields.get("autoShutdownEnabled"))
+    autoShutdown := autoShutVal.kind() == "boolean" ? autoShutVal.asBool() : false
+    startVal := boolVal(fields.get("startOnCreate"))
+    startOnCreate := startVal.kind() == "boolean" ? startVal.asBool() : true
+    diskN := numVal(fields.get("diskSize"))
+    diskSize := diskN.kind() == "number" ? diskN.asNum() : 100
+    ipType := strVal(fields.get("publicIpType"))
+    var body = Json {
+        name: strVal(fields.get("name")),
+        region: strVal(fields.get("region")),
+        machineType: strVal(fields.get("machineType")),
+        templateId: strVal(fields.get("templateId")),
+        diskSize,
+        publicIpType: ipType != "" ? ipType : "dynamic",
+        startOnCreate,
+        autoShutdownEnabled: autoShutdown
+    }
+    if autoShutdown {
+        timeoutN := numVal(fields.get("autoShutdownTimeout"))
+        body = body.set("autoShutdownTimeout", jsonValue(timeoutN.kind() == "number" ? timeoutN.asNum() : 8))
+    }
+    if network != "" {
+        body = body.set("networkId", jsonValue(network))
+    }
+    if script != "" {
+        body = body.set("startupScriptId", jsonValue(script))
+    }
+    return body
+}
+
+export func createPaperspaceClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := strVal(credentials.get("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    httpService := httpOf(services)
+
+    req := (method: string, path: string, query: Json, body: Json) => {
+        return makePaperspaceRequest(apiKey, caCert, httpService, method, path, query, body)
+    }
+
+    awaitEvent := (eventObj: Json) => {
+        if !eventObj.present() || eventObj.kind() != "object" { return Json { ok: true } }
+        evId := eventObj.text("id")
+        if evId == "" { return Json { ok: true } }
+        var current = eventObj
+        deadline := now() + eventTimeoutMs()
+        for (current.text("state") == "new" || current.text("state") == "in progress") && now() < deadline {
+            sleep(eventPollMs())
+            pollRes := req("GET", "/machine-events/" + pathEncode(evId), Json {}, jsonValue(null))
+            if !pollRes.flag("ok") { return pollRes }
+            current = pollRes.get("body")
+        }
+        if current.text("state") == "error" {
+            opName := current.text("name") != "" ? current.text("name") : "operation"
+            reason := current.text("error") != "" ? current.text("error") : "no reason given"
+            return Json { ok: false, error: "Paperspace " + opName + " failed: " + reason }
+        }
+        return Json { ok: true }
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        raw := externalOf(resourceId)
+        id := pathEncode(raw)
+        if typeId == "project" {
+            res := req("GET", "/projects/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapProject(res.get("body"), accountId) }
+        }
+        if typeId == "machine" {
+            res := req("GET", "/machines/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapMachine(res.get("body"), accountId) }
+        }
+        if typeId == "shared-drive" {
+            res := req("GET", "/shared-drives/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapSharedDrive(res.get("body"), accountId) }
+        }
+        if typeId == "snapshot" {
+            res := req("GET", "/snapshots/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapSnapshot(res.get("body"), accountId, "") }
+        }
+        if typeId == "custom-template" {
+            res := req("GET", "/custom-templates/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapCustomTemplate(res.get("body"), accountId) }
+        }
+        if typeId == "private-network" {
+            res := req("GET", "/private-networks/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            net := res.get("body")
+            if !net.present() || net.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Paperspace plugin: private network " + raw + " not found" }
+            }
+            return Json { ok: true, item: mapNetwork(net, accountId) }
+        }
+        if typeId == "public-ip" {
+            listRes := listAll(apiKey, caCert, httpService, "/public-ips", Json {}, false)
+            if !listRes.flag("ok") { return listRes }
+            for p in listRes.rows("items") {
+                if p.text("ip") == raw {
+                    return Json { ok: true, item: mapPublicIp(p, accountId) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Paperspace plugin: public IP " + raw + " not found" }
+        }
+        if typeId == "startup-script" {
+            res := req("GET", "/startup-scripts/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapStartupScript(res.get("body"), accountId) }
+        }
+        if typeId == "deployment" {
+            res := req("GET", "/deployments/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDeployment(res.get("body"), accountId) }
+        }
+        if typeId == "container-registry" {
+            res := req("GET", "/container-registries/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapRegistry(res.get("body"), accountId) }
+        }
+        return Json { ok: false, error: "Paperspace plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        var path = ""
+        if typeId == "project" { path = "/projects" }
+        else if typeId == "machine" { path = "/machines" }
+        else if typeId == "shared-drive" { path = "/shared-drives" }
+        else if typeId == "snapshot" { path = "/snapshots" }
+        else if typeId == "custom-template" { path = "/custom-templates" }
+        else if typeId == "private-network" { path = "/private-networks" }
+        else if typeId == "public-ip" { path = "/public-ips" }
+        else if typeId == "startup-script" { path = "/startup-scripts" }
+        else if typeId == "deployment" { path = "/deployments" }
+        else if typeId == "container-registry" { path = "/container-registries" }
+        else { return ClientReply.Err("Paperspace plugin: unknown resource type \"" + typeId + "\"", 0) }
+
+        res := listAll(apiKey, caCert, httpService, path, Json {}, false)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        var out: Json[] = []
+        for row in res.rows("items") {
+            if typeId == "project" { out.push(mapProject(row, accountId)) }
+            else if typeId == "machine" { out.push(mapMachine(row, accountId)) }
+            else if typeId == "shared-drive" { out.push(mapSharedDrive(row, accountId)) }
+            else if typeId == "snapshot" { out.push(mapSnapshot(row, accountId, "")) }
+            else if typeId == "custom-template" { out.push(mapCustomTemplate(row, accountId)) }
+            else if typeId == "private-network" { out.push(mapNetwork(row, accountId)) }
+            else if typeId == "public-ip" { out.push(mapPublicIp(row, accountId)) }
+            else if typeId == "startup-script" { out.push(mapStartupScript(row, accountId)) }
+            else if typeId == "deployment" { out.push(mapDeployment(row, accountId)) }
+            else if typeId == "container-registry" { out.push(mapRegistry(row, accountId)) }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOne(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "shared-drive" && outputKey == "password" {
+            res := req("GET", "/shared-drives/" + pathEncode(externalOf(resourceId)), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.get("body").text("password")))
+        }
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        return ClientReply.Ok(jsonValue(loaded.get("item").get("resolvedOutputs").text(outputKey)))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        res := buildCreateConfig(apiKey, caCert, httpService, typeId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        name := strVal(fields.get("name"))
+
+        if typeId == "project" {
+            res := req("POST", "/projects", Json {}, Json { name })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapProject(res.get("body"), accountId))
+        }
+        if typeId == "machine" {
+            res := req("POST", "/machines", Json {}, buildMachineBody(fields))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("body").get("data")
+            if !data.present() || data.kind() != "object" {
+                return ClientReply.Err("Paperspace plugin: machine create returned no machine", 0)
+            }
+            return ClientReply.Ok(mapMachine(data, accountId))
+        }
+        if typeId == "shared-drive" {
+            networkId := strVal(fields.get("networkId"))
+            netsRes := listAll(apiKey, caCert, httpService, "/private-networks", Json {}, false)
+            if !netsRes.flag("ok") { return ClientReply.Err(netsRes.text("error"), netsRes.num("status")) }
+            var region = ""
+            for n in netsRes.rows("items") {
+                if n.text("id") == networkId {
+                    region = n.text("region")
+                    break
+                }
+            }
+            if region == "" {
+                return ClientReply.Err("Paperspace plugin: choose a private network", 0)
+            }
+            sizeN := numVal(fields.get("size"))
+            size := sizeN.kind() == "number" ? sizeN.asNum() : 100
+            res := req("POST", "/shared-drives", Json {}, Json { name, size, region, networkId })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSharedDrive(res.get("body"), accountId))
+        }
+        if typeId == "snapshot" {
+            res := req("POST", "/snapshots", Json {}, Json { name, machineId: strVal(fields.get("machineId")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            evRes := awaitEvent(body.get("event"))
+            if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), evRes.num("status")) }
+            data := body.get("data")
+            if !data.present() || data.kind() != "object" {
+                return ClientReply.Err("Paperspace plugin: snapshot create returned nothing", 0)
+            }
+            return ClientReply.Ok(mapSnapshot(data, accountId, body.get("event").text("dtCreated")))
+        }
+        if typeId == "custom-template" {
+            res := req("POST", "/custom-templates", Json {}, Json { name, machineId: strVal(fields.get("machineId")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            evRes := awaitEvent(body.get("event"))
+            if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), evRes.num("status")) }
+            data := body.get("data")
+            if !data.present() || data.kind() != "object" {
+                return ClientReply.Err("Paperspace plugin: custom-template create returned nothing", 0)
+            }
+            return ClientReply.Ok(mapCustomTemplate(data, accountId))
+        }
+        if typeId == "private-network" {
+            migVal := boolVal(fields.get("migrateMachines"))
+            migrateMachines := migVal.kind() == "boolean" ? migVal.asBool() : false
+            res := req("POST", "/private-networks", Json {}, Json {
+                name,
+                region: strVal(fields.get("region")),
+                migrateMachines
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapNetwork(res.get("body"), accountId))
+        }
+        if typeId == "public-ip" {
+            res := req("POST", "/public-ips", Json {}, Json { region: strVal(fields.get("region")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPublicIp(res.get("body"), accountId))
+        }
+        if typeId == "startup-script" {
+            roVal := boolVal(fields.get("runOnce"))
+            isRunOnce := roVal.kind() == "boolean" ? roVal.asBool() : false
+            res := req("POST", "/startup-scripts", Json {}, Json {
+                name,
+                script: fields.text("script"),
+                isRunOnce
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStartupScript(res.get("body"), accountId))
+        }
+        if typeId == "container-registry" {
+            kindStr := strVal(fields.get("kind"))
+            res := req("POST", "/container-registries", Json {}, Json {
+                name,
+                kind: kindStr != "" ? kindStr : "other",
+                url: strVal(fields.get("url")),
+                namespace: strVal(fields.get("namespace")),
+                username: strVal(fields.get("username")),
+                password: fields.text("password")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapRegistry(res.get("body"), accountId))
+        }
+        return ClientReply.Err("Paperspace plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := pathEncode(externalOf(resourceId))
+        hasName := fields.get("name").exists()
+        renamed := hasName ? Json { name: strVal(fields.get("name")) } : Json {}
+
+        if typeId == "machine" {
+            var body = renamed
+            if fields.get("machineType").exists() && strVal(fields.get("machineType")) != "" {
+                body = body.set("machineType", jsonValue(strVal(fields.get("machineType"))))
+            }
+            if fields.get("publicIpType").exists() && strVal(fields.get("publicIpType")) != "" {
+                body = body.set("publicIpType", jsonValue(strVal(fields.get("publicIpType"))))
+            }
+            for bk in ["autoShutdownEnabled", "autoShutdownForce", "autoSnapshotEnabled"] {
+                if fields.get(bk).exists() {
+                    bv := boolVal(fields.get(bk))
+                    body = body.set(bk, jsonValue(bv.kind() == "boolean" ? bv.asBool() : false))
+                }
+            }
+            for nk in ["autoShutdownTimeout", "autoSnapshotSaveCount"] {
+                nv := numVal(fields.get(nk))
+                if nv.kind() == "number" && nv.asNum() > 0 {
+                    body = body.set(nk, nv)
+                }
+            }
+            if fields.get("autoSnapshotFrequency").exists() && strVal(fields.get("autoSnapshotFrequency")) != "" {
+                body = body.set("autoSnapshotFrequency", jsonValue(strVal(fields.get("autoSnapshotFrequency"))))
+            }
+            res := req("PUT", "/machines/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            evRes := awaitEvent(res.get("body").get("event"))
+            if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), evRes.num("status")) }
+            reread := loadOne(typeId, resourceId, accountId)
+            if !reread.flag("ok") { return ClientReply.Err(reread.text("error"), reread.num("status")) }
+            return ClientReply.Ok(reread.get("item"))
+        }
+
+        if typeId == "startup-script" {
+            var body = renamed
+            if strVal(fields.get("script")) != "" {
+                body = body.set("script", jsonValue(fields.text("script")))
+            }
+            if fields.get("enabled").exists() {
+                bv := boolVal(fields.get("enabled"))
+                body = body.set("isEnabled", jsonValue(bv.kind() == "boolean" ? bv.asBool() : true))
+            }
+            if fields.get("runOnce").exists() {
+                bv := boolVal(fields.get("runOnce"))
+                body = body.set("isRunOnce", jsonValue(bv.kind() == "boolean" ? bv.asBool() : false))
+            }
+            if body.keys().length == 0 {
+                reread := loadOne(typeId, resourceId, accountId)
+                if !reread.flag("ok") { return ClientReply.Err(reread.text("error"), reread.num("status")) }
+                return ClientReply.Ok(reread.get("item"))
+            }
+            res := req("PUT", "/startup-scripts/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStartupScript(res.get("body"), accountId))
+        }
+
+        if typeId == "container-registry" {
+            var body = renamed
+            for rk in ["kind", "url", "namespace", "username"] {
+                if fields.get(rk).exists() && strVal(fields.get(rk)) != "" {
+                    body = body.set(rk, jsonValue(strVal(fields.get(rk))))
+                }
+            }
+            if fields.text("password") != "" {
+                body = body.set("password", jsonValue(fields.text("password")))
+            }
+            if body.keys().length == 0 {
+                reread := loadOne(typeId, resourceId, accountId)
+                if !reread.flag("ok") { return ClientReply.Err(reread.text("error"), reread.num("status")) }
+                return ClientReply.Ok(reread.get("item"))
+            }
+            res := req("PUT", "/container-registries/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapRegistry(res.get("body"), accountId))
+        }
+
+        if typeId == "project" || typeId == "shared-drive" || typeId == "snapshot" || typeId == "custom-template" || typeId == "private-network" {
+            if !hasName {
+                reread := loadOne(typeId, resourceId, accountId)
+                if !reread.flag("ok") { return ClientReply.Err(reread.text("error"), reread.num("status")) }
+                return ClientReply.Ok(reread.get("item"))
+            }
+            var endpoint = ""
+            if typeId == "project" { endpoint = "/projects/" + id }
+            else if typeId == "shared-drive" { endpoint = "/shared-drives/" + id }
+            else if typeId == "snapshot" { endpoint = "/snapshots/" + id }
+            else if typeId == "custom-template" { endpoint = "/custom-templates/" + id }
+            else { endpoint = "/private-networks/" + id }
+            res := req("PUT", endpoint, Json {}, renamed)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            b := res.get("body")
+            if typeId == "project" { return ClientReply.Ok(mapProject(b, accountId)) }
+            if typeId == "shared-drive" { return ClientReply.Ok(mapSharedDrive(b, accountId)) }
+            if typeId == "snapshot" { return ClientReply.Ok(mapSnapshot(b, accountId, "")) }
+            if typeId == "custom-template" { return ClientReply.Ok(mapCustomTemplate(b, accountId)) }
+            return ClientReply.Ok(mapNetwork(b, accountId))
+        }
+
+        return ClientReply.Err("Paperspace plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := pathEncode(externalOf(resourceId))
+        var path = ""
+        if typeId == "project" { path = "/projects/" + id }
+        else if typeId == "machine" { path = "/machines/" + id }
+        else if typeId == "shared-drive" { path = "/shared-drives/" + id }
+        else if typeId == "snapshot" { path = "/snapshots/" + id }
+        else if typeId == "custom-template" { path = "/custom-templates/" + id }
+        else if typeId == "private-network" { path = "/private-networks/" + id }
+        else if typeId == "public-ip" { path = "/public-ips/" + id }
+        else if typeId == "startup-script" { path = "/startup-scripts/" + id }
+        else if typeId == "deployment" { path = "/deployments/" + id }
+        else if typeId == "container-registry" { path = "/container-registries/" + id }
+        else { return ClientReply.Err("Paperspace plugin: cannot delete \"" + typeId + "\"", 0) }
+
+        res := req("DELETE", path, Json {}, jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        var accountId = resource.text("accountId")
+        if accountId == "" { accountId = args.text("accountId") }
+        var raw = resource.text("externalId")
+        if raw == "" { raw = externalOf(resourceId) }
+        id := pathEncode(raw)
+        key := typeId + ":" + actionId
+
+        if key == "machine:start" || key == "machine:stop" || key == "machine:restart" {
+            res := req("PATCH", "/machines/" + id + "/" + actionId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "machine:snapshot" {
+            loaded := loadOne("machine", resourceId != "" ? resourceId : raw, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+            mName := loaded.get("item").get("fields").text("name")
+            baseName := mName != "" ? mName : raw
+            iso := substring(isoFromMillis(now()), 0, 16)
+            stamp := replace(replace(iso, ":", "-"), "T", "-")
+            res := req("POST", "/snapshots", Json {}, Json {
+                name: baseName + "-" + stamp,
+                machineId: raw
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "snapshot:restore" {
+            res := req("POST", "/snapshots/" + id + "/restore", Json {}, Json {
+                createSnapshotBeforeRestore: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "startup-script:unassign-all" {
+            getRes := req("GET", "/startup-scripts/" + id, Json {}, jsonValue(null))
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            for mid in getRes.get("body").rows("assignedMachineIds") {
+                uRes := req("POST", "/startup-scripts/" + id + "/unassign", Json {}, Json { machineId: mid.asText() })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+            return ClientReply.Void
+        }
+        if key == "container-registry:test-connection" {
+            res := req("GET", "/container-registries/" + id + "/test-connection", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            if !body.flag("success") {
+                reason := body.text("error") != "" ? body.text("error") : "unknown error"
+                return ClientReply.Err("Paperspace could not reach the registry: " + reason, 0)
+            }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Paperspace plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resObj := opts.get("resource")
+        var resourceTypeId = opts.text("resourceTypeId")
+        if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+        if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        if resourceId == "" { resourceId = resObj.text("id") }
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if resourceTypeId != "deployment" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        var depId = resObj.text("externalId")
+        if depId == "" { depId = externalOf(resourceId) }
+        series := fetchDeploymentMetrics(apiKey, caCert, httpService, depId, timeRange)
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        if targetTypeId != "machine" {
+            return ClientReply.Err("Paperspace plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        machineId := externalOf(targetResourceId)
+        source := pathEncode(externalOf(sourceResourceId))
+        if sourceTypeId == "public-ip" {
+            res := req("PUT", "/public-ips/" + source, Json {}, Json { machineId })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if sourceTypeId == "startup-script" {
+            res := req("POST", "/startup-scripts/" + source + "/assign", Json {}, Json { machineId })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Paperspace plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := paperspaceCiPreflight(apiKey, caCert, httpService, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := paperspaceCiStart(apiKey, caCert, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := paperspaceCiStatus(apiKey, caCert, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := paperspaceCiTeardown(apiKey, caCert, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := paperspaceCiListTagged(apiKey, caCert, httpService, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderPaperspaceDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderPaperspaceSidebarItem(resource),
+        capabilities
+    }
+}

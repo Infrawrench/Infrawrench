@@ -1,0 +1,122 @@
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { join, replace, substring } from "std/str"
+import { ApiServices, RouteContext } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { Alert, appUrl, nobodyElse, pushToPerson, routeAlert, settleSlackMessages } from "./deliver"
+import { findRow } from "./found"
+import { buttonsFor, outcomeLine } from "./workflow_pages"
+
+// Asking people to approve somebody's access, and saying how it ended.
+
+export struct Ask {
+    orgId: string
+    // "access" or "jit": what the Slack buttons decide.
+    kind: string
+    id: string
+    title: string
+    message: string
+    lines: string[]
+    context: string
+    page: string
+    push: Json
+    // The first line of the message, for Slack and for Teams.
+    slackLead: string
+    teamsLead: string
+}
+
+// "expires in 60 minutes (2026-01-31 12:00 UTC)"
+export func expiryText(expiresAt: string, minutes: number) string {
+    return "expires in " + minutes + (minutes == 1 ? " minute" : " minutes") + " (" + substring(replace(expiresAt, "T", " "), 0, 16) + " UTC)"
+}
+
+func headed(title: string) string { return "Approval needed: " + title }
+
+// How a request ended, or "" while it waits.
+func endOf(kind: string, status: string) string {
+    if status == "" || status == "pending" { return "" }
+    if status == "denied" { return "denied" }
+    if kind == "access" { return status == "approved" ? "approved" : "expired" }
+    return status == "timed_out" || status == "cancelled" ? "expired" : "approved"
+}
+
+// Take the buttons off a request's Slack messages.
+export func closeAsk(services: ApiServices, orgId: string, kind: string, id: string, title: string, message: string, decision: string, name: string, via: string) void {
+    settleSlackMessages(services, orgId, kind, id, headed(title), message, outcomeLine(decision, name, via))
+}
+
+export func askForApproval(services: ApiServices, ask: Ask) void {
+    detail := ask.message + "\n\n" + join(ask.lines, "\n")
+    routed := routeAlert(services, Alert {
+        orgId: ask.orgId, trigger: "workflowPages", severity: "critical", title: headed(ask.title), body: ask.slackLead + "\n\n" + detail, context: ask.context,
+        url: appUrl(services, "/org/" + ask.orgId + ask.page), pushData: ask.push,
+        facts: Json { key: ask.kind, pushBody: ask.message, teamsBody: ask.teamsLead + "\n\n" + detail, slackButtons: buttonsFor(ask.kind, ask.id, ask.orgId) }
+    }, nobodyElse(), "", true)
+    for m in routed.slackMessages {
+        kept := findRow(
+            services.db,
+            "INSERT INTO slack_approval_messages (id, organization_id, kind, approval_id, installation_id, channel_id, message_ts, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+            [jsonValue(uuid()), jsonValue(ask.orgId), jsonValue(ask.kind), jsonValue(ask.id), m.get("installationId"), m.get("channelId"), m.get("ts"), jsonValue(isoAt(currentUnixSec(services)))]
+        )
+        if kept.problem != "" { eprintln("[approvals] Slack message: " + kept.problem) }
+    }
+    if routed.slackMessages.length == 0 { return }
+    // Somebody may have decided before the messages were noted down.
+    table := ask.kind == "access" ? "access_requests" : "jit_access_requests"
+    row := findRow(services.db, "SELECT status, decided_by_name FROM " + table + " WHERE id = $1", [jsonValue(ask.id)]).row
+    end := endOf(ask.kind, row.text("status"))
+    if end != "" { closeAsk(services, ask.orgId, ask.kind, ask.id, ask.title, ask.message, end, end == "expired" ? "" : row.text("decided_by_name"), "") }
+}
+
+// Which app a request came from, for the audit log.
+export func cameFrom(ctx: RouteContext) string {
+    if ctx.req.queryParam("via") == "slack" { return "Slack" }
+    client := ctx.req.header("x-infrawrench-client")
+    if client == "mobile" { return "the mobile app" }
+    if client == "cli" { return "the CLI" }
+    if client == "desktop" { return "the desktop app" }
+    return ctx.req.header("authorization") != "" ? "a signed-in app (desktop, mobile or the CLI)" : "the web app"
+}
+
+// Provider roles for a while ---------------------------------------------------
+
+func orMember(row: Json) string { return row.text("userName") != "" ? row.text("userName") : "A member" }
+
+func whatFor(row: Json) string { return row.text("roleName") + " on " + row.text("scopeName") + (row.text("accountName") != "" ? " (" + row.text("accountName") + ")" : "") }
+
+func jitTitle(row: Json) string { return orMember(row) + " is requesting " + row.text("roleName") + " on " + row.text("scopeName") }
+
+func jitPush(orgId: string, row: Json, actionable: bool) Json {
+    return Json { type: "jit_access_request", orgId, requestId: row.text("id"), requestedByName: orMember(row), summary: whatFor(row), durationMinutes: row.num("durationMinutes"), actionable }
+}
+
+export func askForJit(services: ApiServices, orgId: string, row: Json, timeoutMinutes: number) void {
+    who := orMember(row)
+    minutes := row.num("durationMinutes")
+    expiry := expiryText(row.text("requestExpiresAt"), timeoutMinutes)
+    var lines = [
+        "Role: " + row.text("roleName"),
+        "Where: " + row.text("scopeName") + (row.text("accountName") != "" ? " on " + row.text("accountName") : ""),
+        "Granted to: " + row.text("principalName") + (row.flag("principalMatched") ? "" : " (NOT resolved from the requester's own email)"),
+        "Duration if approved: " + minutes + " minutes"
+    ]
+    if row.text("ticket") != "" { lines.push("Ticket: " + row.text("ticket")) }
+    lines.push("Timeout: " + expiry + "; no decision counts as a denial.")
+    askForApproval(services, Ask {
+        orgId, kind: "jit", id: row.text("id"), title: jitTitle(row), message: row.text("reason"), lines, context: whatFor(row) + " · " + minutes + "m · " + expiry, page: "/jit-access", push: jitPush(orgId, row, true),
+        slackLead: "*" + who + "* is asking for `" + row.text("roleName") + "` on `" + row.text("scopeName") + "` for " + minutes + " minutes.",
+        teamsLead: who + " is asking for " + row.text("roleName") + " on " + row.text("scopeName") + " for " + minutes + " minutes."
+    })
+}
+
+export func closeJit(services: ApiServices, orgId: string, row: Json, decision: string, via: string) void {
+    closeAsk(services, orgId, "jit", row.text("id"), jitTitle(row), row.text("reason"), decision, row.text("decidedByName"), via)
+}
+
+export func tellRequester(services: ApiServices, orgId: string, row: Json, outcome: string) void {
+    _told := pushToPerson(services, row.text("userId"), Alert {
+        orgId, trigger: "workflowPages", severity: "info", title: "Just-in-time access " + outcome, body: whatFor(row) + (row.text("decidedByName") != "" ? ", by " + row.text("decidedByName") : ""),
+        context: "", url: "", pushData: jitPush(orgId, row, false), facts: Json {}
+    })
+}

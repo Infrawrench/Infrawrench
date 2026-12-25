@@ -1,0 +1,547 @@
+import { jsonValue } from "std/json"
+import { dict, slice, sorted } from "std/collections"
+import { abs, round } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { eprintln } from "std/io"
+import { join, substring, trim } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { readCosts, wholeOrg } from "./cost_rows"
+import { convertRows, currencySettings, openBook } from "./currency"
+import { escapeHtml } from "./deliver"
+import { moneyText, monthDay, pageHtml } from "./parcels"
+import { inventory } from "./inventory"
+import { deadlines } from "./expiry"
+import { postureFeed } from "./domains/wave5_security_posture"
+import { quotaFeed } from "./quotas"
+import { accessReview } from "./access_review"
+import { dismissalsOf } from "./dismissals"
+import { weekCoverage } from "./backup_routes"
+import { asStrings, priceOf } from "./carbon"
+import { withAccount } from "./provider_call"
+import { costImpacts, impactBasis, impactDays } from "./change_impact"
+import { servicesByResource } from "./service_members"
+import { idleSettings } from "./account_poll"
+import { everySeat } from "./seats"
+import { realizedReport } from "./realized"
+import { Window } from "./ranges"
+import { doraFigure, doraSettings, loadDora, summarizeDora } from "./dora"
+import { aiConfigured, askOnce } from "./claude"
+
+// What the weekly digest says about a week. A part that cannot be read is
+// logged and left out; without the spend there is no digest.
+
+const DAY_MS = 86400000
+const MOST_MOVERS = 3
+const MOST_CHANGES = 200
+const MOST_PRICED = 250
+const MOST_ACCOUNTS = 12
+
+export struct Line {
+    // Shown bold, before the rest.
+    strong: string
+    rest: string
+}
+
+export struct Digest {
+    title: string
+    lines: Line[]
+    // What Claude is told, to write the opening paragraph from.
+    facts: Json
+    problem: string
+}
+
+struct Week {
+    services: ApiServices
+    orgId: string
+    first: string
+    last: string
+    start: string
+    end: string
+}
+
+export func shift(day: string, days: number) string { return substring(isoFromMillis(isoMillis(day + "T00:00:00.000Z") + days * DAY_MS), 0, 10) }
+
+func plain(rest: string) Line { return Line { strong: "", rest } }
+
+func none() Line { return plain("") }
+
+func signed(amount: number, currency: string) string { return (amount >= 0 ? "+" : "") + moneyText(amount, currency) }
+
+func many(count: number, noun: string) string { return count + " " + noun + (count == 1 ? "" : "s") }
+
+// ---------------------------------------------------------------------------
+// Spend
+// ---------------------------------------------------------------------------
+
+struct Moved {
+    key: string
+    currency: string
+    current: number
+    previous: number
+}
+
+func change(m: Moved) number { return m.current - m.previous }
+
+func moved(rows: Json[], weekStart: string, keyOf: (row: Json) => string) Moved[] {
+    places := dict<number>()
+    var out: Moved[] = []
+    for row in rows {
+        id := row.text("currency") + "\t" + keyOf(row)
+        if !places.has(id) {
+            places.put(id, out.length)
+            out.push(Moved { key: keyOf(row), currency: row.text("currency"), current: 0, previous: 0 })
+        }
+        at := places.getOr(id, 0)
+        if row.text("date") >= weekStart { out[at].current = out[at].current + row.num("amount") } else { out[at].previous = out[at].previous + row.num("amount") }
+    }
+    return out
+}
+
+func topMovers(groups: Moved[], currency: string) Moved[] {
+    var out: Moved[] = []
+    for m in sorted(groups, (a: Moved, b: Moved) => abs(change(b)) - abs(change(a))) {
+        if m.currency == currency && m.key != "" && abs(change(m)) >= 0.01 && out.length < MOST_MOVERS { out.push(m) }
+    }
+    return out
+}
+
+func moverLines(title: string, found: Moved[]) Line[] {
+    var lines: Line[] = []
+    if found.length > 0 {
+        lines.push(none())
+        lines.push(Line { strong: title, rest: "" })
+    }
+    for m in found { lines.push(plain("• " + m.key + ": " + moneyText(m.current, m.currency) + " (" + signed(change(m), m.currency) + " vs last week)")) }
+    return lines
+}
+
+func moverFacts(found: Moved[]) Json[] {
+    var out: Json[] = []
+    for m in found { out.push(Json { name: m.key, spend: moneyText(m.current, m.currency), change: moneyText(change(m), m.currency) }) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Everything else, a line each
+// ---------------------------------------------------------------------------
+
+func counted(w: Week, what: string, sql: string) number {
+    rows := rowsOrLog(w.services.db, "Digest " + what, sql, [jsonValue(w.orgId), jsonValue(w.start), jsonValue(w.end)])
+    return rows.length > 0 ? rows[0].num("n") : 0
+}
+
+func setting(w: Week, table: string, column: string, fallback: number) number {
+    held := findRow(w.services.db, "SELECT " + column + " AS v FROM " + table + " WHERE organization_id = $1", [jsonValue(w.orgId)]).row.get("v")
+    return held.present() ? held.asNum() : fallback
+}
+
+func atRisk(rows: Json[]) number {
+    var n = 0
+    for row in rows { if row.text("severity") != "ok" { n = n + 1 } }
+    return n
+}
+
+func standing(w: Week) Line[] {
+    services := w.services
+    now := currentMillis(services)
+    var lines: Line[] = []
+    add := (strong: string, rest: string) => { lines.push(Line { strong, rest }) }
+    upstream := counted(w, "provider incidents", "SELECT COUNT(*) AS n FROM provider_status_incidents WHERE plugin_id IN (SELECT plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL) AND (resolved_at IS NULL OR resolved_at >= $2) AND started_at < $3")
+    if upstream > 0 { add("Provider incidents", ": " + many(upstream, "upstream incident") + " affected your providers") }
+
+    items := inventory(services, w.orgId)
+    expiring := atRisk(deadlines(services, w.orgId, items, now, setting(w, "org_expiry_settings", "lead_days", 60)).rows("items"))
+    if expiring > 0 { add("Expiring soon", ": " + many(expiring, "deadline") + " within your lead time") }
+
+    quotas := atRisk(quotaFeed(services, w.orgId, setting(w, "org_quota_settings", "threshold", 0.8)).rows("rows"))
+    if quotas > 0 { add("Quotas", ": " + many(quotas, "provider limit") + " at or heading for exhaustion") }
+
+    weak := postureFeed(services, w.orgId).get("counts")
+    severe := weak.num("critical") + weak.num("high")
+    if severe > 0 { add("Posture", ": " + weak.num("critical") + " critical, " + weak.num("high") + " high " + (severe == 1 ? "finding" : "findings")) }
+
+    access := accessReview(services.db, w.orgId, items, deadlines(services, w.orgId, items, now, 0), dismissalsOf(services.db, w.orgId), now, 90)
+    open := access.num("totalCount")
+    if open > 0 { add("Access review", ": " + open + " open " + (open == 1 ? "finding" : "findings") + " on cloud principals (" + (access.get("counts").num("critical") + access.get("counts").num("high")) + " critical or high)") }
+
+    kinds := weekCoverage(services, w.orgId, items).get("kindCounts")
+    if kinds.num("unprotected") + kinds.num("rpo-breach") > 0 { add("Backups", ": " + kinds.num("unprotected") + " unprotected, " + kinds.num("rpo-breach") + " past their RPO") }
+    return lines
+}
+
+struct Priced {
+    currency: string
+    monthly: number
+    priced: number
+    unpriced: number
+    truncated: bool
+    known: bool
+}
+
+func pricesOf(w: Week, accountId: string, rows: Json[]) Json[] {
+    said := withAccount(w.services, w.orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        var out: Json[] = []
+        for row in rows { out.push(priceOf(client, row.text("resource_type_id"), asStrings(jsonColumn(row, "fields_json")))) }
+        return ClientReply.Ok(Json { prices: out })
+    })
+    return replyOk(said) ? replyJson(said).rows("prices") : []
+}
+
+// What the resources a week added, or removed, cost a month at list price.
+func pricedChange(w: Week, column: string) Priced {
+    var out = Priced { currency: "USD", monthly: 0, priced: 0, unpriced: 0, truncated: false, known: false }
+    found := rowsOrLog(
+        w.services.db, "Digest projection",
+        "SELECT id, account_id, resource_type_id, fields_json FROM resources WHERE organization_id = $1 AND " + column + " >= $2 AND " + column + " < $3 LIMIT " + (MOST_PRICED + 1),
+        [jsonValue(w.orgId), jsonValue(w.start), jsonValue(w.end)]
+    )
+    if found.length == 0 { return out }
+    out.known = true
+    out.truncated = found.length > MOST_PRICED
+    byAccount := dict<Json[]>()
+    rows := slice(found, 0, MOST_PRICED)
+    for row in rows {
+        var held = byAccount.getOr(row.text("account_id"), [])
+        held.push(row)
+        byAccount.put(row.text("account_id"), held)
+    }
+    accounts := byAccount.keys()
+    if accounts.length > MOST_ACCOUNTS { out.truncated = true }
+    amounts := dict<number>()
+    counts := dict<number>()
+    var priced = 0
+    for accountId in slice(accounts, 0, MOST_ACCOUNTS) {
+        for price in pricesOf(w, accountId, byAccount.getOr(accountId, [])) {
+            if price.kind() != "object" { continue }
+            currency := price.text("currency")
+            amounts.put(currency, amounts.getOr(currency, 0) + price.num("monthlyAmount"))
+            counts.put(currency, counts.getOr(currency, 0) + 1)
+            priced = priced + 1
+        }
+    }
+    // Money in two currencies has no sum: the larger is told, and the rest
+    // counts as not priced.
+    var best = ""
+    for currency in amounts.keys() { if best == "" || amounts.getOr(currency, 0) > amounts.getOr(best, 0) { best = currency } }
+    if best != "" {
+        out.currency = best
+        out.monthly = round(amounts.getOr(best, 0) * 100) / 100
+        out.priced = counts.getOr(best, 0)
+    }
+    out.unpriced = rows.length - out.priced
+    return out
+}
+
+func projection(w: Week) Line {
+    added := pricedChange(w, "created_at")
+    removed := pricedChange(w, "deleted_at")
+    currency := added.known ? added.currency : removed.currency
+    var plus = 0
+    var minus = 0
+    var unpriced = 0
+    var truncated = false
+    for part in [added, removed] {
+        if !part.known { continue }
+        if part.currency != currency {
+            unpriced = unpriced + part.priced + part.unpriced
+            continue
+        }
+        unpriced = unpriced + part.unpriced
+        if part.truncated { truncated = true }
+    }
+    if added.known { plus = added.monthly }
+    if removed.known && removed.currency == currency { minus = removed.monthly }
+    if plus == 0 && minus == 0 { return none() }
+    var parts: string[] = []
+    if plus > 0 { parts.push(moneyText(plus, currency) + "/mo added") }
+    if minus > 0 { parts.push(moneyText(minus, currency) + "/mo removed") }
+    var caveats: string[] = []
+    if truncated { caveats.push("at least") }
+    if unpriced > 0 { caveats.push(many(unpriced, "resource") + " could not be priced") }
+    return Line { strong: "Projected spend", rest: ": " + signed(plus - minus, currency) + "/month from last week's changes" + (parts.length > 0 ? " (" + join(parts, ", ") + ")" : "") + (caveats.length > 0 ? ": " + join(caveats, "; ") : "") }
+}
+
+func biggestMove(w: Week) Line {
+    changes := rowsOrLog(
+        w.services.db, "Digest cost move",
+        "SELECT id, resource_id, display_name, change_kind FROM resource_changes WHERE organization_id = $1 AND created_at >= $2 AND created_at < $3 ORDER BY created_at DESC LIMIT " + MOST_CHANGES,
+        [jsonValue(w.orgId), jsonValue(w.start), jsonValue(w.end)]
+    )
+    if changes.length == 0 { return none() }
+    var ids: string[] = []
+    byId := dict<Json>()
+    for c in changes {
+        ids.push(c.text("id"))
+        byId.put(c.text("id"), c)
+    }
+    basis := impactBasis(jsonValue(null))
+    found := costImpacts(w.services, wholeOrg(w.services.db, w.orgId), ids, impactDays(jsonValue(null)), basis)
+    if found.problem != "" { return none() }
+    impacts := dict<Json>()
+    for entry in found.value.list() { impacts.put(entry.text("changeId"), entry.get("impact")) }
+    var most = 0
+    var best = Json {}
+    var impact = Json {}
+    var series = Json {}
+    // The newest change wins a tie.
+    for id in ids {
+        measured := impacts.getOr(id, Json {})
+        if measured.text("status") != "measured" || measured.text("confidence") == "none" { continue }
+        for s in measured.rows("series") {
+            if abs(s.num("deltaPerDay")) <= most { continue }
+            most = abs(s.num("deltaPerDay"))
+            best = byId.getOr(id, Json {})
+            impact = measured
+            series = s
+        }
+    }
+    if most <= 0 { return none() }
+    var names: string[] = []
+    for ref in servicesByResource(w.services.db, w.orgId, currentMillis(w.services)).getOr(best.text("resource_id"), []) { names.push(ref.text("name")) }
+    label := basis == "blended" ? "blended basis" : (basis == "amortized" ? "amortized basis" : "cash basis")
+    return Line {
+        strong: "Biggest cost move",
+        rest: ": " + best.text("display_name") + (names.length > 0 ? " in " + join(names, ", ") : "") + " (" + best.text("change_kind") + "): " + signed(series.num("deltaPerDay"), series.text("currency")) + "/day (" + label + ", " + impact.num("effectiveWindowDays") + "d before/after" + (impact.num("overlappingChanges") > 0 ? "; other changes overlapped" : "") + ")"
+    }
+}
+
+func seatLine(w: Week) Line {
+    held := everySeat(w.services, w.orgId)
+    if held.problem != "" { return none() }
+    found := held.value.rows("findings").length
+    if found == 0 { return none() }
+    inactive := held.value.get("counts").num("inactive")
+    savings := held.value.rows("savingsMonthly")
+    worth := savings.length > 0 && savings[0].num("monthly") > 0 ? ", " + moneyText(savings[0].num("monthly"), savings[0].text("currency")) + "/mo to save" : ""
+    return Line { strong: "Seats", rest: ": " + many(found, "paid seat") + " to review" + (inactive > 0 ? ", " + inactive + " inactive" : "") + worth }
+}
+
+func idleLine(w: Week) Line {
+    settings := idleSettings(w.services, w.orgId)
+    if !settings.enabled { return none() }
+    var found = 0
+    sums := dict<number>()
+    for f in rowsOrLog(w.services.db, "Digest idle resources", "SELECT f.plugin_id, f.rule_id, f.estimate FROM account_idle_findings f LEFT JOIN resources r ON r.id = f.resource_id AND r.deleted_at IS NULL WHERE f.organization_id = $1 AND (f.resource_id IS NULL OR r.id IS NOT NULL)", [jsonValue(w.orgId)]) {
+        rule := settings.rules.get(f.text("plugin_id") + ":" + f.text("rule_id"))
+        if rule.get("enabled").kind() == "boolean" && !rule.flag("enabled") { continue }
+        found = found + 1
+        estimate := jsonColumn(f, "estimate")
+        if estimate.kind() == "object" { sums.put(estimate.text("currency"), sums.getOr(estimate.text("currency"), 0) + estimate.num("monthlyAmount")) }
+    }
+    if found == 0 { return none() }
+    var best = ""
+    for currency in sums.keys() { if best == "" || sums.getOr(currency, 0) > sums.getOr(best, 0) { best = currency } }
+    worth := best != "" && sums.getOr(best, 0) > 0 ? ", about " + moneyText(sums.getOr(best, 0), best) + "/mo at list price" : ""
+    return Line { strong: "Idle resources", rest: ": " + many(found, "resource") + " flagged from metrics" + worth }
+}
+
+func savedLine(w: Week) Line {
+    view := wholeOrg(w.services.db, w.orgId)
+    row := findRow(w.services.db, "SELECT horizon_months, shortfall_threshold_percent, baseline_window_days FROM org_savings_settings WHERE organization_id = $1", [jsonValue(w.orgId)]).row
+    settings := Json {
+        horizonMonths: row.present() ? row.num("horizon_months") : 12,
+        shortfallThresholdPercent: row.present() ? row.num("shortfall_threshold_percent") : 70,
+        baselineWindowDays: row.present() ? row.num("baseline_window_days") : 14
+    }
+    now := currentMillis(w.services)
+    newYear := substring(w.last, 0, 4) + "-01-01"
+    year := realizedReport(view, Window { first: newYear <= w.first ? newYear : w.first, last: w.last }, settings, now)
+    totals := year.rows("totals")
+    if totals.length == 0 || totals[0].num("realized") == 0 { return none() }
+    currency := totals[0].text("currency")
+    var week = 0
+    for t in realizedReport(view, Window { first: w.first, last: w.last }, settings, now).rows("totals") { if t.text("currency") == currency { week = t.num("realized") } }
+    short := year.num("shortfallCount")
+    planned := totals[0].num("projected")
+    return Line { strong: "Realized savings", rest: ": " + moneyText(week, currency) + " last week, " + moneyText(totals[0].num("realized"), currency) + " this year" + (planned > 0 ? ", vs " + moneyText(planned, currency) + " projected" : "") + (short > 0 ? "; " + many(short, "action") + " short of projection" : "") }
+}
+
+func deliveryLine(w: Week) Line {
+    db := w.services.db
+    settings := doraSettings(db, w.orgId)
+    if settings.problem != "" || !settings.value.flag("digestEnabled") { return none() }
+    from_ := isoMillis(w.start)
+    to := isoMillis(w.end)
+    loaded := loadDora(db, w.orgId, from_, to, currentMillis(w.services))
+    if loaded.problem != "" {
+        eprintln("Digest delivery: " + loaded.problem)
+        return none()
+    }
+    now := summarizeDora(loaded.analysis, from_, to)
+    deploys := now.get("deploymentFrequency").num("deploys")
+    before := summarizeDora(loaded.analysis, from_ - (to - from_), from_).get("deploymentFrequency").num("deploys")
+    if deploys == 0 && before == 0 { return none() }
+    var parts = [many(deploys, "production deploy") + " (" + before + " the week before)"]
+    told := (label: string, key: string, metric: string) => {
+        value := now.get(key).get("value")
+        if value.present() { parts.push(label + " " + doraFigure(metric, value.asNum())) }
+    }
+    told("lead time", "leadTime", "lead_time")
+    told("change failure rate", "changeFailureRate", "change_failure_rate")
+    told("time to restore", "timeToRestore", "time_to_restore")
+    return Line { strong: "Delivery", rest: ": " + join(parts, ", ") }
+}
+
+// ---------------------------------------------------------------------------
+// The digest
+// ---------------------------------------------------------------------------
+
+export func writeDigest(services: ApiServices, orgId: string, weekStart: string) Digest {
+    last := shift(weekStart, 6)
+    w := Week { services, orgId, first: weekStart, last, start: weekStart + "T00:00:00.000Z", end: shift(last, 1) + "T00:00:00.000Z" }
+    title := "Weekly digest · " + monthDay(weekStart) + " – " + monthDay(last)
+    var lines: Line[] = []
+    before := shift(weekStart, -7)
+    spent := readCosts(wholeOrg(services.db, orgId), before, last, false)
+    if spent.problem != "" { return Digest { title, lines, facts: Json {}, problem: spent.problem } }
+    settings := currencySettings(services.db, orgId)
+    shown := settings.text("displayCurrency")
+    rows := shown != "" ? convertRows(openBook(services.db, orgId, settings, before, last), spent.rows, shown, (day: string) => day).rows : spent.rows
+
+    var totals: Moved[] = []
+    for t in sorted(moved(rows, weekStart, (_row: Json) => ""), (a: Moved, b: Moved) => b.current - a.current) {
+        if t.current != 0 || t.previous != 0 { totals.push(t) }
+    }
+    var providers: Moved[] = []
+    var products: Moved[] = []
+    var spend: Json[] = []
+    if totals.length == 0 {
+        lines.push(plain("No cost data was recorded for last week. Connect a provider account with cost collection to see spend here."))
+    } else {
+        for t in totals {
+            percent := t.previous == 0 ? jsonValue(null) : jsonValue(change(t) * 100 / t.previous)
+            told := percent.present() ? (percent.asNum() >= 0 ? "+" : "") + numberText(percent.asNum(), "en-US", "", 1, 1) + "%" : "new"
+            lines.push(Line {
+                strong: "Spend" + (totals.length > 1 ? " (" + t.currency + ")" : "") + ": " + moneyText(t.current, t.currency),
+                rest: ", " + signed(change(t), t.currency) + " (" + told + ") vs " + moneyText(t.previous, t.currency) + " the week before"
+            })
+            spend.push(Json {
+                currency: t.currency, thisWeek: moneyText(t.current, t.currency), lastWeek: moneyText(t.previous, t.currency), change: moneyText(change(t), t.currency),
+                changePercent: percent.present() ? jsonValue(round(percent.asNum() * 10) / 10) : percent
+            })
+        }
+        providers = topMovers(moved(rows, weekStart, (row: Json) => row.text("pluginId")), totals[0].currency)
+        products = topMovers(moved(rows, weekStart, (row: Json) => row.text("service")), totals[0].currency)
+        for line in moverLines("Top movers by provider", providers) { lines.push(line) }
+        for line in moverLines("Top movers by service", products) { lines.push(line) }
+    }
+
+    incidents := counted(w, "incidents", "SELECT COUNT(*) AS n FROM paging_incidents WHERE organization_id = $1 AND opened_at >= $2 AND opened_at < $3")
+    added := counted(w, "new resources", "SELECT COUNT(*) AS n FROM resources WHERE organization_id = $1 AND created_at >= $2 AND created_at < $3")
+    removed := counted(w, "removed resources", "SELECT COUNT(*) AS n FROM resources WHERE organization_id = $1 AND deleted_at >= $2 AND deleted_at < $3")
+    lines.push(none())
+    lines.push(Line { strong: "Reliability", rest: ": " + many(incidents, "sync incident") + " opened" })
+    for line in standing(w) { lines.push(line) }
+    lines.push(Line { strong: "Resources", rest: ": " + added + " added, " + removed + " removed" })
+    for line in [projection(w), biggestMove(w), seatLine(w), idleLine(w), savedLine(w), deliveryLine(w)] { if line.strong != "" { lines.push(line) } }
+    facts := Json {
+        weekOf: weekStart + " to " + last, spend, topProviderMovers: moverFacts(providers), topServiceMovers: moverFacts(products),
+        syncIncidentsOpened: incidents, resourcesAdded: added, resourcesRemoved: removed
+    }
+    return Digest { title, lines, facts, problem: "" }
+}
+
+const MODEL = "claude-opus-5-5"
+const ASKED = [
+    "You write the opening paragraph of an infrastructure cost digest that an engineering team reads on a Monday morning.",
+    "",
+    "You are given a JSON summary of one organization's week: spend totals per currency with the change against the previous week, the biggest week-over-week movers by cloud provider and by service, how many sync incidents opened, and how many resources were added or removed.",
+    "",
+    "Write ONE paragraph of at most three sentences that says what actually mattered. Lead with the thing a reader would want to know first, usually the direction and size of the spend change, or the single mover that explains it. Name the specific provider or service responsible when the numbers point at one. If the week was unremarkable, say so plainly in a sentence rather than manufacturing significance.",
+    "",
+    "Rules:",
+    "- Plain prose. No markdown, no headings, no bullet points, no emoji.",
+    "- No HTML, XML or any other markup, and no tags of any kind: the paragraph is rendered as literal text, so anything that looks like a tag is shown to the reader verbatim.",
+    "- Do not restate every number; the exact figures are printed directly beneath your paragraph, so repeating them wastes the reader's time. Cite a figure only when it carries the point.",
+    "- Do not speculate about causes you cannot see in the data. You do not know what the team deployed, and guessing reads as noise.",
+    "- Do not give advice, recommend actions, or ask questions.",
+    "- Do not open with a greeting, a preamble, or a restatement of the task. Output the paragraph and nothing else."
+]
+
+// The digest with an opening paragraph, or as it was when there is none.
+export func withOpening(services: ApiServices, digest: Digest) Digest {
+    if !aiConfigured() {
+        eprintln("The digest was to open with a paragraph by Claude, which this server is not set up for")
+        return digest
+    }
+    said := askOnce(services, Json { model: MODEL, max_tokens: 512, system: join(ASKED, "\n"), output_config: Json { effort: "low" }, messages: [Json { role: "user", content: digest.facts.encode() }] }, 30000, 2)
+    if said.problem != "" || said.message.text("stop_reason") == "refusal" {
+        eprintln("The digest goes out without its opening paragraph: " + (said.problem != "" ? said.problem : "Claude declined"))
+        return digest
+    }
+    var text = ""
+    for block in said.message.rows("content") { if block.text("type") == "text" { text = text + block.text("text") } }
+    if trim(text) == "" { return digest }
+    var lines = [plain(trim(text)), none()]
+    for line in digest.lines { lines.push(line) }
+    return Digest { title: digest.title, lines, facts: digest.facts, problem: digest.problem }
+}
+
+export func textLines(digest: Digest, mark: string) string[] {
+    var out: string[] = []
+    for line in digest.lines { out.push((line.strong != "" ? mark + line.strong + mark : "") + line.rest) }
+    return out
+}
+
+export func digestHtml(digest: Digest, url: string) string {
+    var out: string[] = []
+    for line in digest.lines { out.push((line.strong != "" ? "<strong>" + escapeHtml(line.strong) + "</strong>" : "") + escapeHtml(line.rest)) }
+    return pageHtml(digest.title, out, url)
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { jsonValue } from "std/json"
+    import { openSql, sqlExec } from "std/sql"
+    import { isoMillis } from "std/time"
+    import { parseNumber } from "std/math"
+    import { ClientReply, HostServices, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+    import { ApiServices } from "./types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_week_says_what_its_changes_will_cost() {
+        db := openSql(":memory:", Json {})
+        initCoreSchema(db)
+        key := generateKey()
+        run := (sql: string, params: Json[]) => { match sqlExec(db, sql, params) { ok(_) => {}, err(e) => assertEq(e.message, ""), } }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        add := (id: string, size: string, created: string, deleted: Json) => run(
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, created_at, deleted_at) VALUES ($1, 'o', 'a', 'fake', 'vm', $1, 'VM', $2, $3, $4)",
+            [jsonValue(id), jsonValue(Json { size }.encode()), jsonValue(created), deleted]
+        )
+        add("one", "40", "2026-06-02T00:00:00.000Z", jsonValue(null))
+        add("two", "20.5", "2026-06-07T23:59:59.000Z", jsonValue(null))
+        add("unknown", "", "2026-06-03T00:00:00.000Z", jsonValue(null))
+        add("late", "999", "2026-06-08T00:00:00.000Z", jsonValue(null))
+        add("gone", "10", "2026-01-01T00:00:00.000Z", jsonValue("2026-06-04T00:00:00.000Z"))
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake" },
+            resourceTypes: [Json { id: "vm" }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void,
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Void,
+                renderDetail: (_r: Json) => ClientReply.Void,
+                estimateCost: (_t: string, f: Json) => f.text("size") == "" ? ClientReply.Void : ClientReply.Ok(Json { monthlyAmount: parseNumber(f.text("size")), currency: "EUR" })
+            }
+        })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => isoMillis("2026-06-09T00:00:00Z") / 1000 }
+        digest := writeDigest(services, "o", "2026-06-01")
+        assertEq(digest.problem, "")
+        var told = ""
+        for line in textLines(digest, "*") { if substring(line, 0, 10) == "*Projected" { told = line } }
+        assertEq(told, "*Projected spend*: +€50.50/month from last week's changes (€60.50/mo added, €10.00/mo removed): 1 resource could not be priced")
+    }
+}

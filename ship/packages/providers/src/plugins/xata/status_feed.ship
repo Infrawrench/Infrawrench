@@ -1,0 +1,32 @@
+import { trim, toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapXataComponent(name: string) Json {
+    trimmed := trim(name)
+    matches := findMatches("^Database connectivity \\((\\w+)\\s+([a-z0-9-]+)\\)$", "i", trimmed).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length >= 3 {
+            cloud := toLower(parts[1].asText())
+            region := parts[2].asText()
+            return Json {
+                regions: [region, cloud + "-" + region],
+                services: ["Database connectivity"],
+                resourceTypes: ["xata-branch"]
+            }
+        }
+    }
+    return Json { services: [trimmed], providerWide: true }
+}
+
+export func parseXataStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, "https://www.xatastatus.com", mapXataComponent)
+    var active: Json[] = []
+    for inc in incidents {
+        if inc.text("state") != "resolved" && inc.text("resolvedAt") == "" {
+            active.push(inc)
+        }
+    }
+    return active
+}

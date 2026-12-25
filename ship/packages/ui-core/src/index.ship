@@ -1,0 +1,41 @@
+import { fileExists, homeDir } from "std/fs"
+import { pageOrigin } from "std/app"
+import { initializeDesktop } from "./desktop/schema"
+
+// In a browser, the server that sent the page: production, staging or local.
+export func cloudBaseUrl() string {
+    page := pageOrigin()
+    return page != "" ? page : "https://app.infrawrench.com"
+}
+
+// Announcements for people who already had the app (`desktop/calls-to-action` on
+// the website).
+export func callsToActionUrl() string { return "https://infrawrench.com/desktop/calls-to-action/index.json" }
+
+// As in apps/desktop/ship.toml.
+export func appVersion() string { return "0.1.0" }
+
+export func workosClientId() string {
+    return "client_01KY8MAZ7NCYMN6K44G9FFZ5KS"
+}
+
+export func workosApiUrl() string {
+    return "https://auth-api.infrawrench.com"
+}
+
+export func infrawrenchDbPath() string {
+    primary := homeDir() + "/Library/Application Support/Infrawrench/infrawrench.db"
+    if fileExists(primary) {
+        return primary
+    }
+    fallback := homeDir() + "/Library/Application Support/com.infrawrench.desktop/infrawrench.db"
+    if fileExists(fallback) {
+        return fallback
+    }
+    return primary
+}
+
+export func initializeLocalWorkspace() bool {
+    path := infrawrenchDbPath()
+    return fileExists(path) || initializeDesktop(path) || fileExists(path)
+}

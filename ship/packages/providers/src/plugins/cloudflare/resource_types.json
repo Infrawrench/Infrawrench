@@ -1,0 +1,3280 @@
+[
+  {
+    "id": "zone",
+    "description": "A Cloudflare DNS zone (domain)",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "statusKey": "status"
+    },
+    "secretExportTemplates": [
+      {
+        "id": "zone-id",
+        "displayName": "Zone ID",
+        "description": "Zone ID for Cloudflare API / wrangler operations",
+        "entries": [
+          {
+            "envKey": "CLOUDFLARE_ZONE_ID",
+            "outputKey": "zoneId"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "cloudflare-zone-paused",
+        "title": "Zone paused, proxy bypassed",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "paused",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The zone is paused: traffic goes straight to your origin, bypassing Cloudflare's proxy, WAF and DDoS protection, and exposing origin IPs."
+      }
+    ],
+    "displayName": "Zone",
+    "pluralDisplayName": "Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Zone Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "originTlsCompliance",
+        "label": "Origin Compliance Requirements",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Key agreement requirements for connections to the origin: pqh allows only hybrid post-quantum key agreement, fips only FIPS ones, none allows hybrid and classical",
+        "crypto": {
+          "role": "kex-setting",
+          "values": {
+            "none": ["X25519MLKEM768", "ECDH"],
+            "pqh": "X25519MLKEM768"
+          }
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "sensitive": false
+      },
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false,
+        "description": "Cloudflare nameservers assigned to this zone"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A DNS record within a Cloudflare zone",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "dnsRole": {
+      "role": "record",
+      "zoneKey": "zoneName",
+      "priorityKey": "priority",
+      "proxiedKey": "proxied"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns-record",
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "content",
+        "label": "Content",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "proxied",
+        "label": "Proxied",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "worker",
+    "description": "A Cloudflare Worker script",
+    "dependsOn": [
+      {
+        "fieldKey": "tailConsumers",
+        "targetTypeId": "worker",
+        "label": "sends logs to"
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "workers-dev",
+        "label": "workers.dev subdomain",
+        "hostPattern": "([a-z0-9][a-z0-9-]*)\\.[a-z0-9-]+\\.workers\\.dev",
+        "reason": "Anyone who can deploy a Worker on that account subdomain can claim the name, and Cloudflare will serve their script under your hostname."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "worker",
+    "displayName": "Worker",
+    "pluralDisplayName": "Workers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedOn",
+        "label": "Modified",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "compatibilityDate",
+        "label": "Compat Date",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "routes",
+        "label": "Routes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tailConsumers",
+        "label": "Tail Consumers",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workerName",
+        "label": "Worker Name",
+        "sensitive": false,
+        "description": "Identifier used in `wrangler` commands and binding strings"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "r2-bucket",
+    "description": "A Cloudflare R2 object storage bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsStorageBrowser": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "r2-s3-credentials",
+        "displayName": "R2 S3-compatible Credentials",
+        "description": "S3-compatible endpoint and bucket name for connecting to R2",
+        "entries": [
+          {
+            "envKey": "R2_BUCKET_NAME",
+            "outputKey": "bucketName",
+            "description": "R2 bucket name"
+          },
+          {
+            "envKey": "R2_S3_ENDPOINT",
+            "outputKey": "s3Endpoint",
+            "description": "S3-compatible endpoint URL"
+          }
+        ]
+      }
+    ],
+    "iconKey": "storage",
+    "displayName": "R2 Bucket",
+    "pluralDisplayName": "R2 Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location Hint",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageClass",
+        "label": "Default Storage Class",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["Standard", "InfrequentAccess"],
+        "description": "Storage class new uploads get. Infrequent Access stores data for less but bills retrieval and has a 30-day minimum. Existing objects keep their class."
+      },
+      {
+        "key": "jurisdiction",
+        "label": "Jurisdiction",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3-compatible Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "publicDevUrl",
+        "label": "Public r2.dev URL",
+        "sensitive": false,
+        "description": "The bucket's r2.dev development URL, when public access is enabled"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kv-namespace",
+    "description": "A Cloudflare Workers KV namespace",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "kv",
+    "secretExportTemplates": [
+      {
+        "id": "kv-binding",
+        "displayName": "KV Binding",
+        "description": "Namespace ID for wrangler `[[kv_namespaces]]` bindings.",
+        "entries": [
+          {
+            "envKey": "KV_NAMESPACE_ID",
+            "outputKey": "namespaceId"
+          }
+        ]
+      }
+    ],
+    "displayName": "KV Namespace",
+    "pluralDisplayName": "KV Namespaces",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "supportsUrlEncoding",
+        "label": "URL Encoding",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "namespaceId",
+        "label": "Namespace ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "d1-database",
+    "description": "A Cloudflare D1 SQLite database at the edge",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "resourceSqlDriver": {
+      "driver": "d1",
+      "connectionStringOutputKey": "databaseId"
+    },
+    "iconKey": "database",
+    "secretExportTemplates": [
+      {
+        "id": "d1-binding",
+        "displayName": "D1 Binding",
+        "description": "Database ID for wrangler bindings (`[[d1_databases]]` in wrangler.toml).",
+        "entries": [
+          {
+            "envKey": "D1_DATABASE_ID",
+            "outputKey": "databaseId"
+          }
+        ]
+      }
+    ],
+    "displayName": "D1 Database",
+    "pluralDisplayName": "D1 Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "numTables",
+        "label": "Tables",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "fileSize",
+        "label": "File Size",
+        "kind": "string",
+        "required": false,
+        "usage": {
+          "limit": {
+            "constant": 10000000000
+          },
+          "unit": "bytes",
+          "label": "Database Size"
+        }
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "queue",
+    "description": "A Cloudflare Queue for message passing between Workers",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Backlog Bytes",
+        "limit": {
+          "constant": 25000000000
+        },
+        "unit": "bytes",
+        "label": "Backlog"
+      }
+    ],
+    "iconKey": "queue",
+    "secretExportTemplates": [
+      {
+        "id": "queue-binding",
+        "displayName": "Queue Binding",
+        "description": "Queue ID and name for wrangler `[[queues.producers]]` bindings.",
+        "entries": [
+          {
+            "envKey": "QUEUE_ID",
+            "outputKey": "queueId"
+          },
+          {
+            "envKey": "QUEUE_NAME",
+            "outputKey": "queueName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Queue",
+    "pluralDisplayName": "Queues",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "producersTotal",
+        "label": "Producers",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "consumersTotal",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "deliveryDelay",
+        "label": "Delivery Delay (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "deliveryPaused",
+        "label": "Delivery Paused",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "messageRetentionPeriod",
+        "label": "Retention (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedOn",
+        "label": "Modified",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "queueId",
+        "label": "Queue ID",
+        "sensitive": false
+      },
+      {
+        "key": "queueName",
+        "label": "Queue Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tunnel",
+    "description": "A Cloudflare Tunnel for secure origin connections",
+    "supportsCreate": true,
+    "sshTunnelAttachSource": true,
+    "credentialFormats": [
+      {
+        "id": "tunnel-token",
+        "label": "Tunnel Token",
+        "description": "Run token for cloudflared. Pass to `cloudflared tunnel run --token <token>`. Only works for remotely-managed tunnels.",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}.token"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "tunnel-token",
+        "displayName": "Tunnel Token",
+        "description": "Token for running cloudflared tunnel",
+        "entries": [
+          {
+            "envKey": "TUNNEL_TOKEN",
+            "outputKey": "tunnelToken",
+            "description": "Cloudflare Tunnel token"
+          },
+          {
+            "envKey": "TUNNEL_ID",
+            "outputKey": "tunnelId",
+            "description": "Cloudflare Tunnel ID"
+          }
+        ]
+      }
+    ],
+    "iconKey": "tunnel",
+    "displayName": "Tunnel",
+    "pluralDisplayName": "Tunnels",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "tunnelType",
+        "label": "Tunnel Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "remoteConfig",
+        "label": "Remote Config",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "connectionsCount",
+        "label": "Active Connections",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tunnelId",
+        "label": "Tunnel ID",
+        "sensitive": false
+      },
+      {
+        "key": "tunnelToken",
+        "label": "Tunnel Token",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssl-certificate",
+    "description": "An SSL/TLS certificate managed by Cloudflare",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresOn",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "iconKey": "certificate",
+    "displayName": "SSL Certificate",
+    "pluralDisplayName": "SSL Certificates",
+    "fields": [
+      {
+        "key": "hosts",
+        "label": "Hosts",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresOn",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "signature",
+        "label": "Signature Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The algorithm the certificate is signed with. Cloudflare reports no key type, so this is the issuer's algorithm, which is usually the certificate's own",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "page-rule",
+    "description": "A Cloudflare Page Rule for URL-based settings",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "rule",
+    "displayName": "Page Rule",
+    "pluralDisplayName": "Page Rules",
+    "fields": [
+      {
+        "key": "targets",
+        "label": "URL Pattern",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "actions",
+        "label": "Actions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modifiedOn",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "firewall-rule",
+    "description": "A Cloudflare WAF custom rule (firewall rule)",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "postureChecks": [
+      {
+        "id": "cloudflare-firewall-rule-disabled",
+        "title": "Firewall rule disabled",
+        "severity": "low",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "enabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "This custom firewall rule is disabled and filters no traffic; re-enable it or delete it so the zone's protections match what is actually configured."
+      }
+    ],
+    "displayName": "WAF Custom Rule",
+    "pluralDisplayName": "WAF Custom Rules",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expression",
+        "label": "Expression",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "access-application",
+    "description": "A Cloudflare Zero Trust Access application",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "access",
+    "displayName": "Access Application",
+    "pluralDisplayName": "Access Applications",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sessionDuration",
+        "label": "Session Duration",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "aud",
+        "label": "Application AUD",
+        "sensitive": false,
+        "description": "The AUD tag for this Access application"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "access-policy",
+    "description": "A policy within a Cloudflare Zero Trust Access application",
+    "dependsOn": [
+      {
+        "fieldKey": "applicationId",
+        "targetTypeId": "access-application",
+        "label": "policy for"
+      }
+    ],
+    "parentTypeId": "access-application",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "policy",
+    "displayName": "Access Policy",
+    "pluralDisplayName": "Access Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "decision",
+        "label": "Decision",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "precedence",
+        "label": "Precedence",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "includeRules",
+        "label": "Include Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "excludeRules",
+        "label": "Exclude Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requireRules",
+        "label": "Require Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applicationId",
+        "label": "Application",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "load-balancer",
+    "description": "A Cloudflare Load Balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "load-balancer",
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "fallbackPool",
+        "label": "Fallback Pool",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultPools",
+        "label": "Default Pools",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "proxied",
+        "label": "Proxied",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "steeringPolicy",
+        "label": "Steering Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modifiedOn",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "worker-route",
+    "description": "A route mapping a URL pattern to a Cloudflare Worker",
+    "dependsOn": [
+      {
+        "fieldKey": "script",
+        "targetTypeId": "worker",
+        "label": "routes to"
+      },
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "iconKey": "route",
+    "displayName": "Worker Route",
+    "pluralDisplayName": "Worker Routes",
+    "fields": [
+      {
+        "key": "pattern",
+        "label": "Pattern",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "script",
+        "label": "Worker Script",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "custom-hostname",
+    "description": "A custom hostname (SSL for SaaS) on a Cloudflare zone",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hostname",
+    "displayName": "Custom Hostname",
+    "pluralDisplayName": "Custom Hostnames",
+    "fields": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sslStatus",
+        "label": "SSL Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslMethod",
+        "label": "SSL Method",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sslType",
+        "label": "SSL Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "hyperdrive",
+    "description": "A Cloudflare Hyperdrive connection cache configuration",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "hyperdrive",
+    "secretExportTemplates": [
+      {
+        "id": "hyperdrive-connection",
+        "displayName": "Hyperdrive Binding",
+        "description": "Hyperdrive config id for a Worker `[[hyperdrive]]` binding",
+        "entries": [
+          {
+            "envKey": "HYPERDRIVE_ID",
+            "outputKey": "hyperdriveId"
+          }
+        ]
+      }
+    ],
+    "displayName": "Hyperdrive",
+    "pluralDisplayName": "Hyperdrive Configs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "originHost",
+        "label": "Origin Host",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "originPort",
+        "label": "Origin Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "originScheme",
+        "label": "Scheme",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Database password. Leave blank to keep the current one."
+      },
+      {
+        "key": "cachingDisabled",
+        "label": "Caching Disabled",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hyperdriveId",
+        "label": "Hyperdrive ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "email-routing-rule",
+    "description": "A Cloudflare Email Routing rule",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "email",
+    "displayName": "Email Routing Rule",
+    "pluralDisplayName": "Email Routing Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "matchers",
+        "label": "Matchers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "actions",
+        "label": "Actions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "waiting-room",
+    "apiDocsUrl": "https://developers.cloudflare.com/api/resources/waiting_rooms/methods/create/",
+    "description": "A Cloudflare Waiting Room for managing traffic surges",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "waiting-room",
+    "displayName": "Waiting Room",
+    "pluralDisplayName": "Waiting Rooms",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "totalActiveUsers",
+        "label": "Total Active Users",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "newUsersPerMinute",
+        "label": "New Users/Minute",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "queueingMethod",
+        "label": "Queueing Method",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sessionDuration",
+        "label": "Session Duration",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "suspended",
+        "label": "Suspended",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "spectrum-application",
+    "description": "A Cloudflare Spectrum application for TCP/UDP proxy",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "spectrum",
+    "displayName": "Spectrum Application",
+    "pluralDisplayName": "Spectrum Applications",
+    "fields": [
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dns",
+        "label": "DNS Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "originDirect",
+        "label": "Origin Direct",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "originDns",
+        "label": "Origin DNS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "originPort",
+        "label": "Origin Port",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipFirewall",
+        "label": "IP Firewall",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "proxyProtocol",
+        "label": "Proxy Protocol",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tls",
+        "label": "TLS",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modifiedOn",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "logpush-job",
+    "description": "A Cloudflare Logpush job for streaming logs to a destination",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "logs",
+    "displayName": "Logpush Job",
+    "pluralDisplayName": "Logpush Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "destinationType",
+        "label": "Destination Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frequency",
+        "label": "Frequency",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "logpullOptions",
+        "label": "Logpull Options",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastComplete",
+        "label": "Last Complete",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastError",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "workers-ai-model",
+    "description": "A Cloudflare Workers AI text-generation model you can chat with",
+    "iconKey": "function",
+    "displayName": "Workers AI Model",
+    "pluralDisplayName": "Workers AI Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Model",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "task",
+        "label": "Task",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rate-limit-rule",
+    "description": "A Cloudflare rate limiting rule (rulesets http_ratelimit phase)",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "displayName": "Rate Limiting Rule",
+    "pluralDisplayName": "Rate Limiting Rules",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expression",
+        "label": "Expression",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "requestsPerPeriod",
+        "label": "Requests",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "period",
+        "label": "Period (s)",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "characteristics",
+        "label": "Characteristics",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "redirect-rule",
+    "description": "A Cloudflare single redirect rule (rulesets http_request_dynamic_redirect phase)",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns",
+    "displayName": "Redirect Rule",
+    "pluralDisplayName": "Redirect Rules",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expression",
+        "label": "Expression",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "target",
+        "label": "Target URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "statusCode",
+        "label": "Status",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "preserveQuery",
+        "label": "Preserve Query",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cache-rule",
+    "description": "A Cloudflare cache rule (rulesets http_request_cache_settings phase)",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "cache",
+    "displayName": "Cache Rule",
+    "pluralDisplayName": "Cache Rules",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expression",
+        "label": "Expression",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "cache",
+        "label": "Cache",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "edgeTtl",
+        "label": "Edge TTL (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ip-access-rule",
+    "description": "A Cloudflare IP Access Rule (allow/block/challenge by IP, CIDR, ASN, or country)",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "displayName": "IP Access Rule",
+    "pluralDisplayName": "IP Access Rules",
+    "fields": [
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "notes",
+        "label": "Notes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "turnstile-widget",
+    "description": "A Cloudflare Turnstile widget (CAPTCHA alternative) sitekey/secret pair",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "firewall",
+    "secretExportTemplates": [
+      {
+        "id": "turnstile-keys",
+        "displayName": "Turnstile Keys",
+        "description": "Turnstile sitekey + secret for client embed and server verification",
+        "entries": [
+          {
+            "envKey": "TURNSTILE_SITE_KEY",
+            "outputKey": "siteKey"
+          },
+          {
+            "envKey": "TURNSTILE_SECRET_KEY",
+            "outputKey": "secretKey"
+          }
+        ]
+      }
+    ],
+    "displayName": "Turnstile Widget",
+    "pluralDisplayName": "Turnstile Widgets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "botFightMode",
+        "label": "Bot Fight Mode",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "clearanceLevel",
+        "label": "Clearance Level",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "offlabel",
+        "label": "Hide Cloudflare Branding",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "siteKey",
+        "label": "Site Key",
+        "sensitive": false,
+        "description": "Public Turnstile sitekey"
+      },
+      {
+        "key": "secretKey",
+        "label": "Secret Key",
+        "sensitive": true,
+        "description": "Turnstile secret used by the siteverify endpoint"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "healthcheck",
+    "description": "A Cloudflare standalone health check (active origin monitor)",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Health Check",
+    "pluralDisplayName": "Health Checks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "suspended",
+        "label": "Suspended",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "interval",
+        "label": "Interval (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "timeout",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "retries",
+        "label": "Retries",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "consecutiveFails",
+        "label": "Consecutive Fails",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consecutiveSuccesses",
+        "label": "Consecutive Successes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "notification-policy",
+    "description": "A Cloudflare account notification (alerting) policy",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "logs",
+    "displayName": "Notification Policy",
+    "pluralDisplayName": "Notification Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "alertType",
+        "label": "Alert Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mechanisms",
+        "label": "Delivers To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vectorize-index",
+    "description": "A Cloudflare Vectorize vector database index",
+    "supportsCreate": true,
+    "iconKey": "database",
+    "secretExportTemplates": [
+      {
+        "id": "vectorize-index",
+        "displayName": "Vectorize Index",
+        "description": "Vectorize index name for Worker bindings",
+        "entries": [
+          {
+            "envKey": "VECTORIZE_INDEX",
+            "outputKey": "indexName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Vectorize Index",
+    "pluralDisplayName": "Vectorize Indexes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "dimensions",
+        "label": "Dimensions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metric",
+        "label": "Distance Metric",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "indexName",
+        "label": "Index Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ai-gateway",
+    "description": "A Cloudflare AI Gateway: caching, rate limiting, logging and analytics in front of your model providers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "secretExportTemplates": [
+      {
+        "id": "ai-gateway",
+        "displayName": "AI Gateway",
+        "description": "AI Gateway id for routing model calls through the gateway",
+        "entries": [
+          {
+            "envKey": "AI_GATEWAY_ID",
+            "outputKey": "gatewayId"
+          }
+        ]
+      }
+    ],
+    "displayName": "AI Gateway",
+    "pluralDisplayName": "AI Gateways",
+    "fields": [
+      {
+        "key": "id",
+        "label": "Gateway ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cacheTtl",
+        "label": "Cache TTL (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cacheInvalidateOnUpdate",
+        "label": "Invalidate Cache on Update",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "collectLogs",
+        "label": "Collect Logs",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "rateLimitingLimit",
+        "label": "Rate Limit (requests)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "rateLimitingInterval",
+        "label": "Rate Limit Window (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "rateLimitingTechnique",
+        "label": "Rate Limit Technique",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "authentication",
+        "label": "Authenticated Gateway",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "logpush",
+        "label": "Logpush",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "gatewayId",
+        "label": "Gateway ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ai-search",
+    "description": "A Cloudflare AI Search (AutoRAG) instance: managed retrieval-augmented generation over your data source",
+    "iconKey": "function",
+    "displayName": "AI Search",
+    "pluralDisplayName": "AI Search",
+    "fields": [
+      {
+        "key": "id",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "aiSearchModel",
+        "label": "Generation Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "embeddingModel",
+        "label": "Embedding Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "vectorizeName",
+        "label": "Vectorize Index",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "lastActivity",
+        "label": "Last Activity",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "instanceId",
+        "label": "Instance Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "durable-object-namespace",
+    "description": "A Cloudflare Workers Durable Object namespace (defined by a deployed Worker class)",
+    "dependsOn": [
+      {
+        "fieldKey": "script",
+        "targetTypeId": "worker",
+        "label": "defined by"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "compute",
+    "displayName": "Durable Object Namespace",
+    "pluralDisplayName": "Durable Object Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "class",
+        "label": "Class",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "script",
+        "label": "Worker Script",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "useSqlite",
+        "label": "SQLite Storage",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "namespaceId",
+        "label": "Namespace ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workflow",
+    "description": "A Cloudflare Workflow: a durable, multi-step execution declared by a Worker",
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "secretExportTemplates": [
+      {
+        "id": "workflow-binding",
+        "displayName": "Workflow Binding",
+        "description": "Workflow name for a wrangler `[[workflows]]` binding",
+        "entries": [
+          {
+            "envKey": "WORKFLOW_NAME",
+            "outputKey": "workflowName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Workflow",
+    "pluralDisplayName": "Workflows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "className",
+        "label": "Class",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scriptName",
+        "label": "Worker Script",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "running",
+        "label": "Running",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "queued",
+        "label": "Queued",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "waiting",
+        "label": "Waiting",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "errored",
+        "label": "Errored",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "complete",
+        "label": "Complete",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "terminated",
+        "label": "Terminated",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "schedules",
+        "label": "Cron Schedules",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron"
+      },
+      {
+        "key": "nextScheduledRun",
+        "label": "Next Scheduled Run",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastTriggered",
+        "label": "Last Triggered",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workflowId",
+        "label": "Workflow ID",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workflowName",
+        "label": "Workflow Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secrets-store-secret",
+    "description": "An account-level secret in Cloudflare Secrets Store, shared across services",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "secretExportTemplates": [
+      {
+        "id": "secrets-store-binding",
+        "displayName": "Secrets Store Binding",
+        "description": "Store id and secret name for a wrangler `[[secrets_store_secrets]]` binding",
+        "entries": [
+          {
+            "envKey": "SECRETS_STORE_ID",
+            "outputKey": "storeId"
+          },
+          {
+            "envKey": "SECRET_NAME",
+            "outputKey": "secretName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Secrets Store Secret",
+    "pluralDisplayName": "Secrets Store Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "storeName",
+        "label": "Store",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Secret value. Cloudflare never returns it; leave blank to keep the current one."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scopeWorkers",
+        "label": "Usable by Workers",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scopeAiGateway",
+        "label": "Usable by AI Gateway",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scopeAccess",
+        "label": "Usable by Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scopeContainers",
+        "label": "Usable by Containers",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scopeDex",
+        "label": "Usable by Digital Experience Monitoring",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scopeWebsearch",
+        "label": "Usable by Web Search",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modified",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secretName",
+        "label": "Secret Name",
+        "sensitive": false
+      },
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "basin-pipeline",
+    "description": "A Cloudflare Basin Pipelines SQL pipeline that reads a stream, transforms it with SQL, and writes to a sink",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "queue",
+    "displayName": "Basin Pipeline",
+    "pluralDisplayName": "Basin Pipelines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "streams",
+        "label": "Source Streams",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sinks",
+        "label": "Destination Sinks",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sql",
+        "label": "SQL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "failureReason",
+        "label": "Failure Reason",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "sensitive": false
+      },
+      {
+        "key": "pipelineName",
+        "label": "Pipeline Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "basin-stream",
+    "apiDocsUrl": "https://developers.cloudflare.com/api/resources/pipelines/subresources/streams/methods/create/",
+    "description": "A Cloudflare Basin Pipelines stream: a durable buffer that ingests events over HTTP or a Worker binding",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "queue",
+    "secretExportTemplates": [
+      {
+        "id": "pipeline-stream-binding",
+        "displayName": "Stream Binding",
+        "description": "Stream ID for a wrangler `[[pipelines]]` binding (`stream = ...`)",
+        "entries": [
+          {
+            "envKey": "PIPELINE_STREAM_ID",
+            "outputKey": "streamId"
+          }
+        ]
+      },
+      {
+        "id": "pipeline-stream-endpoint",
+        "displayName": "HTTP Ingest Endpoint",
+        "description": "The stream's HTTP endpoint for posting events",
+        "entries": [
+          {
+            "envKey": "PIPELINE_ENDPOINT",
+            "outputKey": "endpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "Basin Stream",
+    "pluralDisplayName": "Basin Streams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "HTTP Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "httpEnabled",
+        "label": "HTTP Ingest",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "httpAuthentication",
+        "label": "Require Token on HTTP Ingest",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "corsOrigins",
+        "label": "CORS Origins",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated browser origins allowed to POST to the endpoint"
+      },
+      {
+        "key": "workerBinding",
+        "label": "Worker Binding",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schemaFieldCount",
+        "label": "Schema Fields",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "streamId",
+        "label": "Stream ID",
+        "sensitive": false
+      },
+      {
+        "key": "streamName",
+        "label": "Stream Name",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "HTTP Endpoint",
+        "sensitive": false,
+        "description": "POST JSON events here"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "basin-sink",
+    "apiDocsUrl": "https://developers.cloudflare.com/api/resources/pipelines/subresources/sinks/methods/create/",
+    "description": "A Cloudflare Basin Pipelines sink: where a pipeline writes, either a Basin Catalog (Iceberg) table or files in R2",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "storage",
+    "displayName": "Basin Sink",
+    "pluralDisplayName": "Basin Sinks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "bucket",
+        "label": "R2 Bucket",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "tableName",
+        "label": "Table",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "path",
+        "label": "Path Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "partitioning",
+        "label": "Partitioning",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "jurisdiction",
+        "label": "Jurisdiction",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "compression",
+        "label": "Compression",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "rollIntervalSeconds",
+        "label": "Roll Interval (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "rollSizeMb",
+        "label": "Roll Size (MB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sinkId",
+        "label": "Sink ID",
+        "sensitive": false
+      },
+      {
+        "key": "sinkName",
+        "label": "Sink Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "basin-catalog",
+    "description": "A Cloudflare Basin Catalog: the managed Apache Iceberg REST catalog enabled on an R2 bucket, queryable with Basin SQL",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "database",
+    "secretExportTemplates": [
+      {
+        "id": "iceberg-catalog",
+        "displayName": "Iceberg Catalog",
+        "description": "Catalog URI and warehouse for PyIceberg, Spark, DuckDB, Trino or Snowflake",
+        "entries": [
+          {
+            "envKey": "ICEBERG_CATALOG_URI",
+            "outputKey": "catalogUri"
+          },
+          {
+            "envKey": "ICEBERG_WAREHOUSE",
+            "outputKey": "warehouseName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Basin Catalog",
+    "pluralDisplayName": "Basin Catalogs",
+    "fields": [
+      {
+        "key": "bucket",
+        "label": "R2 Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "warehouseName",
+        "label": "Warehouse",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "catalogUri",
+        "label": "Catalog URI",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "credentialStatus",
+        "label": "Maintenance Credential",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "compaction",
+        "label": "Compaction",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"],
+        "description": "Runs as a background job using the stored service token (see Maintenance Token)"
+      },
+      {
+        "key": "targetSizeMb",
+        "label": "Compaction Target File Size (MB)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["64", "128", "256", "512"]
+      },
+      {
+        "key": "snapshotExpiration",
+        "label": "Snapshot Expiration",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"],
+        "description": "Runs as a background job using the stored service token (see Maintenance Token)"
+      },
+      {
+        "key": "maxSnapshotAge",
+        "label": "Max Snapshot Age",
+        "kind": "string",
+        "required": false,
+        "description": "Expire snapshots older than this, e.g. \"30d\" or \"12h\" (a bare number is days)"
+      },
+      {
+        "key": "minSnapshotsToKeep",
+        "label": "Min Snapshots to Keep",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maintenanceToken",
+        "label": "Maintenance Token",
+        "kind": "password",
+        "required": false,
+        "description": "API token maintenance jobs use (needs R2 Storage and Data Catalog write). Leave blank to keep the stored one; if none is stored, this account's token is used."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "warehouseName",
+        "label": "Warehouse Name",
+        "sensitive": false
+      },
+      {
+        "key": "catalogUri",
+        "label": "Catalog URI",
+        "sensitive": false,
+        "description": "Iceberg REST catalog URI"
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "basin-table",
+    "description": "An Apache Iceberg table in a Cloudflare Basin Catalog, queryable with Basin SQL",
+    "parentTypeId": "basin-catalog",
+    "showInSidebar": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "database",
+    "displayName": "Basin Table",
+    "pluralDisplayName": "Basin Tables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "bucket",
+        "label": "R2 Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tableUuid",
+        "label": "Table UUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "metadataLocation",
+        "label": "Metadata Location",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "compaction",
+        "label": "Compaction",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "targetSizeMb",
+        "label": "Compaction Target File Size (MB)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["64", "128", "256", "512"]
+      },
+      {
+        "key": "snapshotExpiration",
+        "label": "Snapshot Expiration",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "maxSnapshotAge",
+        "label": "Max Snapshot Age",
+        "kind": "string",
+        "required": false,
+        "description": "Expire snapshots older than this, e.g. \"30d\" or \"12h\" (a bare number is days)"
+      },
+      {
+        "key": "minSnapshotsToKeep",
+        "label": "Min Snapshots to Keep",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tableName",
+        "label": "Qualified Table Name",
+        "sensitive": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "analytics-engine-dataset",
+    "description": "A Workers Analytics Engine dataset: time-series data points written by a Worker binding, queried with SQL",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "logs",
+    "secretExportTemplates": [
+      {
+        "id": "analytics-engine-binding",
+        "displayName": "Analytics Engine Binding",
+        "description": "Dataset name for a wrangler `[[analytics_engine_datasets]]` binding",
+        "entries": [
+          {
+            "envKey": "ANALYTICS_ENGINE_DATASET",
+            "outputKey": "datasetName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Analytics Engine Dataset",
+    "pluralDisplayName": "Analytics Engine Datasets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "datasetName",
+        "label": "Dataset Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

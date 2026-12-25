@@ -1,0 +1,102 @@
+import { min, max, floor, finite, round, parseNumber } from "std/math"
+import { utcMillis, now, isoMillis } from "std/time"
+import { dateText, systemLocale } from "std/intl"
+import { substring } from "std/str"
+import { compareText } from "std/collections"
+import { utcDate, validDay } from "../../dates"
+
+func year(day: string) number { return parseNumber(substring(day,0,4)) }
+func month(day: string) number { return parseNumber(substring(day,5,7)) }
+func dayOfMonth(day: string) number { return parseNumber(substring(day,8,10)) }
+
+// Explicit periods follow the editor's month-long default. Start immediately
+// after the preceding end date, preserving UTC month rollover and leap days.
+export func draftPeriod(previousEnd: string, today: string) Json {
+    start := validDay(previousEnd) ? utcDate(isoMillis(previousEnd)+86400000) : today
+    end := utcDate(utcMillis(year(start),month(start)+1,dayOfMonth(start)-1))
+    return Json { start, end }
+}
+
+export func cadenceCount(value: string) string {
+    n := parseNumber(value)
+    return finite(n) ? "" + min(365,max(1,round(n))) : "1"
+}
+
+// Always use the original day so a cadence starting on the 31st recovers
+// after February and other short months.
+func anchored(start: string, offset: number) string {
+    m := month(start)+offset
+    y := year(start)
+    last := dayOfMonth(utcDate(utcMillis(y,m+1,0)))
+    return utcDate(utcMillis(y,m,min(dayOfMonth(start),last)))
+}
+
+export func nextStart(period: Json, today: string) string {
+    if period.text("kind") == "explicit" {
+        var next = ""
+        for entry in period.rows("periods") {
+            start := entry.text("start")
+            if compareText(start,today) > 0 && (next == "" || compareText(start,next) < 0) { next = start }
+        }
+        return next
+    }
+    start := period.text("startDate")
+    if !validDay(start) { return "" }
+    if compareText(today,start) < 0 { return start }
+    interval := max(1,period.num("interval"))
+    unit := period.text("unit")
+    if unit == "day" || unit == "week" {
+        step := interval*(unit == "week" ? 7 : 1)*86400000
+        origin := isoMillis(start)
+        return utcDate(origin+(floor((isoMillis(today)-origin)/step)+1)*step)
+    }
+    step := interval*(unit == "month" ? 1 : unit == "quarter" ? 3 : 12)
+    months := (year(today)-year(start))*12+month(today)-month(start)
+    offset := floor(months/step)*step
+    candidate := anchored(start,offset)
+    return compareText(candidate,today) > 0 ? candidate : anchored(start,offset+step)
+}
+
+func dayLabel(day: string, style: string, locale: string) string {
+    time := isoMillis(day)
+    return finite(time) ? dateText(time,style,locale,"UTC") : day
+}
+
+export func periodLabel(budget: Json, locale: string) string {
+    period := budget.get("period")
+    if !period.present() {
+        stamp := isoMillis(budget.text("month")+"-01")
+        return finite(stamp) ? dateText(stamp,"month-long",locale,"UTC") : budget.text("month")
+    }
+    start := budget.text("periodStart")
+    end := budget.text("periodEnd")
+    if start == "" || end == "" {
+        next := nextStart(period,utcDate(now()))
+        return "No active period" + (next == "" ? "" : " · next starts " + next)
+    }
+    return periodWindow(start,end)
+}
+
+export func periodWindow(start: string, end: string) string {
+    last := dayLabel(end,"short",systemLocale())
+    if start == end { return last }
+    return dayLabel(start,year(start) == year(end) ? "month-day" : "short",systemLocale()) + " – " + last
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { map } from "std/collections"
+
+    [test]
+    func explicit_periods_follow_utc_month_rollover_including_leap_years_and_cadence_limits() {
+        assert(draftPeriod("", "2024-02-01").equivalent(Json { start: "2024-02-01", end: "2024-02-29" }))
+        assert(draftPeriod("2024-02-29", "2024-01-01").equivalent(Json { start: "2024-03-01", end: "2024-03-31" }))
+        assert(draftPeriod("2024-12-31", "2024-01-01").equivalent(Json { start: "2025-01-01", end: "2025-01-31" }))
+        assertEq(draftPeriod("", "2024-01-31").text("end"), "2024-03-01")
+        assertEq(
+            map(["", "0", "-1", "3.7", "365", "999"], (v: string) => cadenceCount(v)),
+            ["1", "1", "1", "4", "365", "365"],
+        )
+    }
+}

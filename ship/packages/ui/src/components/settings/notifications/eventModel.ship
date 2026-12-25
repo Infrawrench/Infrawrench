@@ -1,0 +1,206 @@
+import { includes } from "std/collections"
+import { indexBy, jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { len, toLower, trim, startsWith, split, join, contains } from "std/str"
+import { encodeUrlComponent, validExternalUrl } from "std/url"
+import { strings, textOr } from "../../records"
+import { optionLabel } from "./rules"
+
+export func subscriptionPath(id: string) string {
+    return "/event-subscriptions/" + encodeUrlComponent(id)
+}
+
+export func deliveriesPath(id: string) string {
+    return "/event-subscriptions/deliveries?subscriptionId=" + encodeUrlComponent(id) + "&limit=50"
+}
+
+func safePart(part: string) bool {
+    return part != "" && part != "." && part != ".." && !contains(part,"/") && !contains(part,"?") && !contains(part,"&") && !contains(part,"#") && !contains(part,"\\")
+}
+
+export func eventOperation(method: string, path: string) bool {
+    if method == "POST" && path == "/event-subscriptions" { return true }
+    parts := split(path,"/")
+    if parts.length < 3 || parts[0] != "" || parts[1] != "event-subscriptions" { return false }
+    if method == "GET" {
+        query := split(parts[2],"deliveries?subscriptionId=")
+        if parts.length != 3 || query.length != 2 || query[0] != "" { return false }
+        value := split(query[1],"&limit=50")
+        return value.length == 2 && value[1] == "" && safePart(value[0])
+    }
+    if method == "PUT" || method == "DELETE" { return parts.length == 3 && safePart(parts[2]) }
+    if method != "POST" { return false }
+    if parts.length == 5 { return parts[2] == "deliveries" && safePart(parts[3]) && parts[4] == "redeliver" }
+    return parts.length == 4 && safePart(parts[2]) && (parts[3] == "test" || parts[3] == "reroll-secret")
+}
+
+export func initialSubscription(row: Json) Json {
+    var empty: string[] = []
+    if !row.present() || row.text("id") == "" {
+        return Json { name: "", enabled: true, destination: Json { kind: "webhook", url: "" },
+            eventTypes: empty, minSeverity: jsonValue(null), accountIds: empty, environments: empty }
+    }
+    return Json { name: row.text("name"), enabled: row.flag("enabled"), destination: row.get("destination"),
+        eventTypes: row.rows("eventTypes"), minSeverity: row.text("minSeverity") == "" ? jsonValue(null) : row.get("minSeverity"),
+        accountIds: row.rows("accountIds"), environments: row.rows("environments") }
+}
+
+export func subscriptionProblem(input: Json, catalog: Json[], allowCosts: bool) string {
+    name := trim(input.text("name"))
+    if name == "" { return "Give the subscription a name." }
+    if len(name) > 120 { return "Keep the name under 120 characters." }
+    items := indexBy(catalog,"type")
+    var denied = false
+    for id in strings(input.rows("eventTypes")) {
+        event := items.get(id)
+        if !event.present() || event.flag("internal") { return "Unknown event type \"" + id + "\"." }
+        if !allowCosts && event.flag("carriesCost") { denied = true }
+    }
+    if input.get("minSeverity").present() && !includes(["info","warning","critical"],input.text("minSeverity")) {
+        return "Minimum severity must be info, warning or critical."
+    }
+    for field in ["eventTypes","accountIds","environments"] {
+        if input.rows(field).length > 100 { return "A filter takes at most 100 values." }
+    }
+    for env in strings(input.rows("environments")) { if trim(env) == "" { return "Environment names cannot be blank." } }
+    target := input.get("destination")
+    if target.text("kind") == "webhook" {
+        address := trim(target.text("url"))
+        if !testPattern("^[A-Za-z][A-Za-z0-9+.\\-]*://[^/?#\\s]+","",address) { return "Enter a full https:// URL." }
+        if !startsWith(toLower(address),"https://") { return "Webhook URLs must use https." }
+        if testPattern("^[^:]+://[^/?#]+@","",address) { return "Put credentials in your receiver, not the URL." }
+        if !validExternalUrl(toLower(address)) { return "Enter a full https:// URL." }
+        if len(target.text("url")) > 2048 { return "That URL is too long." }
+    } else if target.text("kind") == "publish" {
+        if target.text("accountId") == "" || target.text("resourceTypeId") == "" || target.text("resourceId") == "" {
+            return "Pick an account and a resource to publish to."
+        }
+    } else { return "Unknown destination." }
+    if !allowCosts && input.rows("eventTypes").length == 0 {
+        return "Receiving every event includes cost events, which needs the costs:read permission. Pick event types instead."
+    }
+    if denied { return "Receiving cost events needs the costs:read permission." }
+    return ""
+}
+
+export func eventGroups(catalog: Json[]) Json[] {
+    var categories: string[] = []
+    var groups = Json {}
+    for item in catalog {
+        if item.flag("internal") { continue }
+        category := item.text("category")
+        if !includes(categories,category) { categories.push(category) }
+        var events = groups.rows(category)
+        events.push(item)
+        groups = groups.set(category,events)
+    }
+    var result: Json[] = []
+    for name in categories {
+        label := optionLabel(["cost|Cost","security|Security","reliability|Reliability","access|Access","operations|Operations","system|System"],name)
+        result.push(Json { label, events: groups.rows(name) })
+    }
+    return result
+}
+
+export func permittedTypes(catalog: Json[], allowCosts: bool) string[] {
+    var ids: string[] = []
+    for item in catalog {
+        if !item.flag("internal") && (allowCosts || !item.flag("carriesCost")) { ids.push(item.text("type")) }
+    }
+    return ids
+}
+
+export func sinkValue(target: Json) string {
+    if target.text("accountId") == "" { return "" }
+    return target.text("accountId") + "|" + target.text("resourceTypeId") + "|" + target.text("resourceId")
+}
+
+export func sinkChoice(sinks: Json[], id: string) Json {
+    for item in sinks {
+        if sinkValue(item) == id && id != "" {
+            return Json { kind: "publish", accountId: item.text("accountId"), resourceTypeId: item.text("resourceTypeId"), resourceId: item.text("resourceId") }
+        }
+    }
+    return Json { kind: "publish", accountId: "", resourceTypeId: "", resourceId: "" }
+}
+
+export func eventSummary(row: Json, catalog: Json[]) string {
+    byType := indexBy(catalog,"type")
+    var labels: string[] = []
+    for id in strings(row.rows("eventTypes")) { labels.push(textOr(byType.get(id).text("label"),id)) }
+    var result = labels.length == 0 ? "Every event" : join(labels,", ")
+    if row.text("minSeverity") != "" { result = result + " · severity " + row.text("minSeverity") + " and above" }
+    if row.rows("accountIds").length > 0 { result = result + " · " + row.rows("accountIds").length + " account(s)" }
+    if row.rows("environments").length > 0 { result = result + " · " + join(strings(row.rows("environments")),", ") }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func repeatStr(ch: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + ch
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func event_subscription_shape_url_validation_and_cost_permissions_mirror_the_client() {
+        initial := initialSubscription(jsonValue(null))
+        valid := initial.set("name", "Fixture").set("destination", Json { kind: "webhook", url: "https://fixture.invalid/receive" })
+        catalog := [
+            Json { "type": "incident.declared" },
+            Json { "type": "cost.anomaly.detected", carriesCost: true },
+            Json { "type": "infrawrench.test", internal: true }
+        ]
+
+        var tooManyAccounts: string[] = []
+        var i = 0
+        for i < 101 {
+            tooManyAccounts.push("a")
+            i = i + 1
+        }
+
+        assertEq(subscriptionProblem(initial, catalog, true), "Give the subscription a name.")
+        assertEq(subscriptionProblem(valid, catalog, true), "")
+        assertEq(subscriptionProblem(valid.set("name", repeatStr("a", 121)), catalog, true), "Keep the name under 120 characters.")
+        assertEq(subscriptionProblem(valid.set("eventTypes", ["unknown"]), catalog, true), "Unknown event type \"unknown\".")
+        assertEq(subscriptionProblem(valid.set("eventTypes", ["infrawrench.test"]), catalog, true), "Unknown event type \"infrawrench.test\".")
+        assertEq(subscriptionProblem(valid.set("eventTypes", ["incident.declared"]), catalog, true), "")
+        assertEq(subscriptionProblem(valid.set("minSeverity", "unknown"), catalog, true), "Minimum severity must be info, warning or critical.")
+        assertEq(subscriptionProblem(valid.set("environments", [""]), catalog, true), "Environment names cannot be blank.")
+        assertEq(subscriptionProblem(valid.set("accountIds", tooManyAccounts), catalog, true), "A filter takes at most 100 values.")
+
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "webhook", url: "" }), catalog, true), "Enter a full https:// URL.")
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "webhook", url: "bad" }), catalog, true), "Enter a full https:// URL.")
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "webhook", url: "http://example.invalid/receive" }), catalog, true), "Webhook URLs must use https.")
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "webhook", url: "https://example.invalid/" + repeatStr("x", 2049) }), catalog, true), "That URL is too long.")
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "webhook", url: "https://user@example.invalid/test" }), catalog, true), "Put credentials in your receiver, not the URL.")
+
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "publish", resourceId: "id" }), catalog, true), "Pick an account and a resource to publish to.")
+        assertEq(subscriptionProblem(valid.set("destination", Json { kind: "publish", resourceId: "id", resourceTypeId: "t", accountId: "a" }), catalog, true), "")
+
+        assertEq(permittedTypes(catalog, true), ["incident.declared", "cost.anomaly.detected"])
+        assertEq(permittedTypes(catalog, false), ["incident.declared"])
+        assertContains(subscriptionProblem(valid, catalog, false), "costs:read")
+        assertContains(subscriptionProblem(valid.set("eventTypes", ["cost.anomaly.detected"]), catalog, false), "costs:read")
+        assertEq(subscriptionProblem(valid.set("eventTypes", ["incident.declared"]), catalog, false), "")
+
+        sink := Json {
+            accountId: "a",
+            resourceTypeId: "type",
+            resourceId: "id|rest",
+            displayName: "Never in payload"
+        }
+        expectedSink := Json { kind: "publish", accountId: "a", resourceTypeId: "type", resourceId: "id|rest" }
+        assert(sinkChoice([sink], sinkValue(sink)).equivalent(expectedSink))
+
+        stripped := initialSubscription(valid.set("id", "one").set("secretHint", "never").set("disabledReason", "omit"))
+        assert(stripped.equivalent(valid))
+    }
+}

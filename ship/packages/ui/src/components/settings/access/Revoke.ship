@@ -1,0 +1,31 @@
+import { secondary } from "../styles"
+
+export func Revoke(row: Json, pin: bool, busy: bool, problem: string, close: () => void, confirm: () => void) {
+    title := pin ? "Revoke trusted host" : "Revoke this bastion?"
+    message := pin ? "The next connection to " + row.text("host") + ":" + row.text("port") + " will prompt for fingerprint re-verification."
+        : "Accounts that route through " + row.text("name") + " will revert to direct egress."
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6"
+            onKeyDown={(key: string) => { if key == "escape" && !busy { close() } }}>
+            <div class="bg-surface-raised border border-border-strong rounded-xl w-full max-w-md shadow-2xl flex flex-col"
+                onClickOutside={() => { if !busy { close() } }}>
+                <h2 class="px-5 py-4 border-b border-border text-sm font-semibold text-on-surface-secondary">{title}</h2>
+                <div class="flex flex-col gap-3 p-5">
+                    <p class="text-sm text-on-surface-tertiary whitespace-normal break-words">{message}</p>
+                    {pin ? (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-xs text-on-surface-muted">Currently trusted fingerprint</span>
+                            <span class="bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 font-mono text-xs text-on-surface-secondary whitespace-normal break-all select-all">{row.text("fingerprint")}</span>
+                        </div>
+                    ) : null}
+                    {problem != "" ? <p role="alert" class="text-sm text-danger whitespace-normal">{problem}</p> : null}
+                    <div class="flex gap-2 justify-end pt-2">
+                        <button autoFocus class={secondary()} disabled={busy} onClick={close}>Cancel</button>
+                        <button class="px-3 py-1.5 text-sm font-medium bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white rounded-lg"
+                            disabled={busy} onClick={confirm}>{busy ? "Revoking…" : pin ? "Revoke pin" : "Revoke"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

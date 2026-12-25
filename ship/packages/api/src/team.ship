@@ -1,0 +1,640 @@
+import { jsonValue, readJson } from "std/json"
+import { HttpReply, httpJson } from "std/http"
+import { accepted, requestOwn } from "./outbound"
+import { randomToken, sha256, uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { max } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, isoMillis } from "std/time"
+import { contains, startsWith, trim } from "std/str"
+import { sqlExec, sqlQuery, sqlQueryOne } from "std/sql"
+import { stripe } from "./stripe"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, currentUnixSec, hasPermission, isoAt, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { systemRoleId } from "./identity"
+import { allPermissions, isSubsetOf, isSystemRole, systemRolePermissions } from "./permissions"
+
+func none() Json { return jsonValue(null) }
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : none() }
+
+func one(services: ApiServices, sql: string, params: Json[]) Json {
+    return match sqlQueryOne(services.db, sql, params) {
+        ok(row) => row,
+        err(e) => {
+            eprintln("Team query failed: " + e.message)
+            return none()
+        },
+    }
+}
+
+func many(services: ApiServices, sql: string, params: Json[]) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(services.db, sql, params) {
+        ok(rows) => rows,
+        err(e) => {
+            eprintln("Team query failed: " + e.message)
+            return empty
+        },
+    }
+}
+
+// The rows changed, or -1.
+func change(services: ApiServices, sql: string, params: Json[]) number {
+    return match sqlExec(services.db, sql, params) {
+        ok(info) => info.num("rowCount"),
+        err(e) => {
+            eprintln("Team change failed: " + e.message)
+            return -1
+        },
+    }
+}
+
+func nowIso(services: ApiServices) string { return isoAt(currentUnixSec(services)) }
+
+// SQLite keeps a boolean as 0 or 1.
+export func isTrue(row: Json, column: string) bool { return row.flag(column) || row.num(column) == 1 }
+
+func roleJson(row: Json) Json {
+    system := isTrue(row, "is_system")
+    key := row.text("system_key")
+    return Json {
+        id: row.text("id"),
+        name: row.text("name"),
+        description: orNull(row.text("description")),
+        isSystem: system,
+        systemKey: orNull(key),
+        permissions: system && isSystemRole(key) ? systemRolePermissions(key) : stringsOf(jsonColumn(row, "permissions"))
+    }
+}
+
+// Every role of the organization, its three system roles included.
+export func listRoles(services: ApiServices, orgId: string) Json[] {
+    _owner := systemRoleId(services, orgId, "owner")
+    var out: Json[] = []
+    for row in many(services, "SELECT id, name, description, is_system, system_key, permissions FROM roles WHERE organization_id = $1", [jsonValue(orgId)]) { out.push(roleJson(row)) }
+    return out
+}
+
+// One role, or null.
+export func findRole(services: ApiServices, orgId: string, roleId: string) Json {
+    row := one(services, "SELECT id, name, description, is_system, system_key, permissions FROM roles WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(roleId)])
+    return row.text("id") != "" ? roleJson(row) : none()
+}
+
+// The role a member holds, or null for a membership older than roles.
+export func roleOfMember(services: ApiServices, orgId: string, userId: string) Json {
+    row := one(
+        services,
+        "SELECT r.id, r.name, r.description, r.is_system, r.system_key, r.permissions FROM organization_members m INNER JOIN roles r ON r.id = m.role_id WHERE m.organization_id = $1 AND m.user_id = $2",
+        [jsonValue(orgId), jsonValue(userId)]
+    )
+    return row.text("id") != "" ? roleJson(row) : none()
+}
+
+export func ownersOf(services: ApiServices, orgId: string) string[] {
+    var out: string[] = []
+    // A role of one's own that has no system key counts by the older column.
+    for row in many(services, "SELECT m.user_id FROM organization_members m LEFT JOIN roles r ON r.id = m.role_id WHERE m.organization_id = $1 AND COALESCE(r.system_key, m.role) = 'owner'", [jsonValue(orgId)]) {
+        if !startsWith(row.text("user_id"), "agent_") { out.push(row.text("user_id")) }
+    }
+    return out
+}
+
+export func isOwner(services: ApiServices, orgId: string, userId: string) bool {
+    for owner in ownersOf(services, orgId) {
+        if owner == userId { return true }
+    }
+    return false
+}
+
+// Only a person signed in as an owner. A key never counts, whoever made it.
+export func callerIsOwner(ctx: RouteContext) bool {
+    return ctx.principal.kind != "api_key" && ctx.principal.role == "owner"
+}
+
+struct TargetRole {
+    id: string
+    legacy: string
+    permissions: string[]
+    // Why the role can't be used, or empty.
+    problem: string
+}
+
+func targetRole(ctx: RouteContext, orgId: string) TargetRole {
+    var nothing: string[] = []
+    roleId := ctx.bodyJson.text("roleId")
+    key := ctx.bodyJson.text("role")
+    if roleId != "" {
+        role := findRole(ctx.services, orgId, roleId)
+        if !role.present() { return TargetRole { id: "", legacy: "", permissions: nothing, problem: "Role not found" } }
+        return TargetRole { id: roleId, legacy: isSystemRole(role.text("systemKey")) ? role.text("systemKey") : "member", permissions: stringsOf(role.get("permissions")), problem: "" }
+    }
+    if isSystemRole(key) {
+        return TargetRole { id: systemRoleId(ctx.services, orgId, key), legacy: key, permissions: systemRolePermissions(key), problem: "" }
+    }
+    return TargetRole { id: "", legacy: key != "" ? key : "member", permissions: nothing, problem: "" }
+}
+
+export struct Plan {
+    paid: bool
+    // "complimentary", "trial", "subscription", "capacity_slot", "none" or "inactive".
+    reason: string
+    status: string
+    trialEnds: string
+}
+
+func prepaidSeats(services: ApiServices, orgId: string) number {
+    return one(services, "SELECT COALESCE(SUM(quantity), 0) AS seats FROM capacity_slots WHERE organization_id = $1 AND status = 'active' AND expires_at > $2", [jsonValue(orgId), jsonValue(nowIso(services))]).num("seats")
+}
+
+export func planOf(services: ApiServices, orgId: string) Plan {
+    org := one(services, "SELECT complimentary, trial_expires_at FROM organizations WHERE id = $1", [jsonValue(orgId)])
+    if isTrue(org, "complimentary") { return Plan { paid: true, reason: "complimentary", status: "", trialEnds: "" } }
+    ends := org.text("trial_expires_at")
+    if ends != "" && isoMillis(ends) > currentUnixSec(services) * 1000 { return Plan { paid: true, reason: "trial", status: "", trialEnds: ends } }
+    subs := many(services, "SELECT status, stripe_subscription_id FROM subscriptions WHERE organization_id = $1", [jsonValue(orgId)])
+    var lapsed = ""
+    for sub in subs {
+        status := sub.text("status")
+        linked := sub.text("stripe_subscription_id") != ""
+        if status == "active" || status == "past_due" || (status == "trialing" && linked) {
+            return Plan { paid: true, reason: "subscription", status, trialEnds: "" }
+        }
+        if lapsed == "" && (linked || (status != "incomplete" && status != "trialing")) { lapsed = status }
+    }
+    if prepaidSeats(services, orgId) > 0 { return Plan { paid: true, reason: "capacity_slot", status: "", trialEnds: "" } }
+    return Plan { paid: false, reason: lapsed != "" ? "inactive" : "none", status: lapsed, trialEnds: "" }
+}
+
+func liveSubscription(services: ApiServices, orgId: string) Json {
+    return one(services, "SELECT id, stripe_subscription_id, seat_count FROM subscriptions WHERE organization_id = $1 AND stripe_subscription_id IS NOT NULL AND status <> 'canceled'", [jsonValue(orgId)])
+}
+
+func peopleIn(services: ApiServices, orgId: string) number {
+    return one(services, "SELECT COUNT(*) AS cnt FROM organization_members WHERE organization_id = $1 AND user_id NOT LIKE 'agent!_%' ESCAPE '!'", [jsonValue(orgId)]).num("cnt")
+}
+
+// Move the paid seat count by one. Taking one away never charges or refunds.
+func moveSeats(services: ApiServices, orgId: string, by: number) bool {
+    sub := liveSubscription(services, orgId)
+    if sub.text("id") == "" { return false }
+    for item in stripe(services, "GET", "subscriptions/" + encodeUrlComponent(sub.text("stripe_subscription_id")), [], "").value.get("items").rows("data") {
+        if !item.get("quantity").present() { continue }
+        current := item.num("quantity")
+        monthly := peopleIn(services, orgId) - prepaidSeats(services, orgId)
+        target := by > 0 ? current + 1 : max(1, max(monthly, current - 1))
+        if by < 0 && target >= current { return true }
+        var fields = [["quantity", "" + target]]
+        if by < 0 { fields.push(["proration_behavior", "none"]) }
+        if !stripe(services, "POST", "subscription_items/" + encodeUrlComponent(item.text("id")), fields, "").done { return false }
+        return change(services, "UPDATE subscriptions SET seat_count = $1, updated_at = $2 WHERE id = $3", [jsonValue(target), jsonValue(nowIso(services)), jsonValue(sub.text("id"))]) > 0
+    }
+    return false
+}
+
+export func releaseSeat(services: ApiServices, orgId: string) bool { return moveSeats(services, orgId, -1) }
+
+// False when it may still be billed.
+export func cancelSubscription(services: ApiServices, orgId: string) bool {
+    return match sqlQuery(services.db, "SELECT stripe_subscription_id FROM subscriptions WHERE organization_id = $1 AND stripe_subscription_id IS NOT NULL AND status <> 'canceled'", [jsonValue(orgId)]) {
+        err(_) => false,
+        ok(rows) => {
+            for row in rows {
+                if stripe(services, "DELETE", "subscriptions/" + encodeUrlComponent(row.text("stripe_subscription_id")), [], "").value.text("status") != "canceled" { return false }
+            }
+            return true
+        },
+    }
+}
+
+// Take someone out of an organization, with their keys and cost limits.
+export func removeMember(services: ApiServices, orgId: string, userId: string) string[] {
+    who := [jsonValue(orgId), jsonValue(userId)]
+    var revoked: string[] = []
+    if change(services, "DELETE FROM organization_members WHERE organization_id = $1 AND user_id = $2", who) < 0 { return revoked }
+    _scopes := change(services, "DELETE FROM cost_visibility_scopes WHERE organization_id = $1 AND principal_kind = 'member' AND principal_id = $2", who)
+    for key in many(services, "SELECT id FROM api_keys WHERE organization_id = $1 AND user_id = $2 AND revoked_at IS NULL", who) { revoked.push(key.text("id")) }
+    _keys := change(services, "UPDATE api_keys SET revoked_at = $3 WHERE organization_id = $1 AND user_id = $2 AND revoked_at IS NULL", [jsonValue(orgId), jsonValue(userId), jsonValue(nowIso(services))])
+    _lent := change(services, "DELETE FROM ci_ssh_key_access WHERE organization_id = $1 AND ssh_key_id IN (SELECT id FROM ssh_keys WHERE organization_id = $1 AND user_id = $2)", who)
+    return revoked
+}
+
+func elevationsOf(ctx: RouteContext, orgId: string) Json[] {
+    var out: Json[] = []
+    if ctx.principal.kind == "api_key" { return out }
+    rows := many(
+        ctx.services,
+        "SELECT id, permissions, reason, grant_expires_at FROM access_requests WHERE organization_id = $1 AND user_id = $2 AND status = 'approved' AND revoked_at IS NULL AND grant_expires_at > $3",
+        [jsonValue(orgId), jsonValue(ctx.principal.userId), jsonValue(nowIso(ctx.services))]
+    )
+    for row in rows {
+        out.push(Json { requestId: row.text("id"), permissions: stringsOf(jsonColumn(row, "permissions")), expiresAt: timeOrNull(row, "grant_expires_at"), reason: row.text("reason") })
+    }
+    return out
+}
+
+// The scopes that limit what costs the caller sees. Owners are never limited.
+func costLimits(ctx: RouteContext, orgId: string, role: Json) Json {
+    var sources: Json[] = []
+    if !callerIsOwner(ctx) {
+        rows := many(
+            ctx.services,
+            "SELECT principal_kind, principal_id FROM cost_visibility_scopes WHERE organization_id = $1 AND ((principal_kind = 'role' AND principal_id = $2) OR (principal_kind = 'member' AND principal_id = $3) OR (principal_kind = 'api_key' AND principal_id = $4))",
+            [jsonValue(orgId), jsonValue(role.text("id")), jsonValue(ctx.principal.userId), jsonValue(ctx.principal.apiKeyId)]
+        )
+        for row in rows { sources.push(jsonValue(row.text("principal_kind"))) }
+    }
+    return Json { restricted: sources.length > 0, sources }
+}
+
+func audit(ctx: RouteContext, orgId: string, action: string, kind: string, id: string, details: Json) {
+    recordAuditEvent(ctx.services, orgId, ctx.principal, action, kind, id, details)
+}
+
+func reply(body: Json) HttpReply { return httpJson(200, body, Json {}) }
+func done() HttpReply { return reply(Json { ok: true }) }
+
+func route(method: string, path: string, permission: string, handler: (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId/team" + path, auth: "org", permission, handler }
+}
+
+// Why nobody more can be invited, as a status and body, or null.
+func seatProblem(ctx: RouteContext, orgId: string) Json {
+    services := ctx.services
+    sub := liveSubscription(services, orgId)
+    capacity := sub.num("seat_count") + prepaidSeats(services, orgId)
+    pending := one(services, "SELECT COUNT(*) AS cnt FROM invitations WHERE organization_id = $1 AND accepted_at IS NULL AND expires_at > $2", [jsonValue(orgId), jsonValue(nowIso(services))]).num("cnt")
+    used := peopleIn(services, orgId) + pending
+    if capacity == 0 || used < capacity { return none() }
+    canAdd := sub.text("id") != ""
+    if !canAdd || !ctx.bodyJson.flag("addSeat") {
+        message := canAdd
+            ? "All " + capacity + " seats are in use. Add a seat to send this invitation."
+            : "All " + capacity + " prepaid seats are in use. Buy another capacity slot under Settings → Billing to invite more teammates."
+        return Json { status: 409, body: Json { error: message, code: "seat_limit_reached", seatCount: capacity, seatsUsed: used, canAddSeat: canAdd } }
+    }
+    if !hasPermission(ctx.principal, "billing:write") { return Json { status: 403, body: Json { error: "Missing permission: billing:write" } } }
+    if !moveSeats(services, orgId, 1) { return Json { status: 502, body: Json { error: "Adding a seat failed, so the invitation was not sent." } } }
+    return Json { seatAdded: true }
+}
+
+export func teamRoutes() Route[] {
+    return [
+        route("GET", "/me", "", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            held := ctx.principal.kind == "api_key" ? none() : roleOfMember(ctx.services, orgId, ctx.principal.userId)
+            role := held.present() ? Json { id: held.text("id"), name: held.text("name"), description: held.get("description"), isSystem: held.flag("isSystem"), systemKey: held.get("systemKey") } : none()
+            return reply(Json {
+                userId: ctx.principal.userId,
+                email: ctx.principal.email,
+                role,
+                permissions: ctx.principal.permissions,
+                elevations: elevationsOf(ctx, orgId),
+                costVisibility: costLimits(ctx, orgId, held),
+                gitEnabled: true
+            })
+        }),
+        route("GET", "/permissions", "team:read", (ctx: RouteContext) => {
+            return reply(Json { permissions: allPermissions() })
+        }),
+        route("GET", "/roles", "team:read", (ctx: RouteContext) => {
+            return reply(jsonValue(listRoles(ctx.services, paramOf(ctx, "orgId"))))
+        }),
+        route("POST", "/roles", "team:role:write", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            name := trim(ctx.bodyJson.text("name"))
+            if name == "" { return jsonError(400, "Name is required") }
+            permissions := stringsOf(ctx.bodyJson.get("permissions"))
+            if !isSubsetOf(permissions, ctx.principal.permissions) { return jsonError(403, "Cannot grant permissions you do not hold yourself") }
+            id := uuid()
+            saved := change(
+                ctx.services,
+                "INSERT INTO roles (id, organization_id, name, description, is_system, permissions) VALUES ($1, $2, $3, $4, $5, $6)",
+                [jsonValue(id), jsonValue(orgId), jsonValue(name), orNull(trim(ctx.bodyJson.text("description"))), jsonValue(false), jsonValue(jsonValue(permissions).encode())]
+            )
+            if saved < 1 { return jsonError(500, "Failed to create role") }
+            audit(ctx, orgId, "role.create", "role", id, Json { name, permissions })
+            return reply(findRole(ctx.services, orgId, id))
+        }),
+        route("PATCH", "/roles/:id", "team:role:write", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            id := paramOf(ctx, "id")
+            role := findRole(ctx.services, orgId, id)
+            if !role.present() { return jsonError(404, "Role not found") }
+            if role.flag("isSystem") { return jsonError(422, "System roles cannot be edited") }
+            body := ctx.bodyJson
+            name := trim(body.text("name")) != "" ? trim(body.text("name")) : role.text("name")
+            description := body.get("description").exists() ? trim(body.text("description")) : role.text("description")
+            permissions := stringsOf(body.get("permissions").kind() == "array" ? body.get("permissions") : role.get("permissions"))
+            if body.get("permissions").kind() == "array" && !isSubsetOf(permissions, ctx.principal.permissions) {
+                return jsonError(403, "Cannot grant permissions you do not hold yourself")
+            }
+            saved := change(
+                ctx.services,
+                "UPDATE roles SET name = $1, description = $2, permissions = $3, updated_at = $4 WHERE id = $5 AND organization_id = $6",
+                [jsonValue(name), orNull(description), jsonValue(jsonValue(permissions).encode()), jsonValue(nowIso(ctx.services)), jsonValue(id), jsonValue(orgId)]
+            )
+            if saved < 1 { return jsonError(500, "Failed to update role") }
+            audit(ctx, orgId, "role.update", "role", id, Json { updates: Json { name, description: orNull(description), permissions } })
+            return reply(findRole(ctx.services, orgId, id))
+        }),
+        route("DELETE", "/roles/:id", "team:role:write", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            id := paramOf(ctx, "id")
+            role := findRole(ctx.services, orgId, id)
+            if !role.present() { return jsonError(404, "Role not found") }
+            if role.flag("isSystem") { return jsonError(422, "System roles cannot be deleted") }
+            held := one(ctx.services, "SELECT (SELECT COUNT(*) FROM organization_members WHERE role_id = $1) AS members, (SELECT COUNT(*) FROM invitations WHERE role_id = $1 AND accepted_at IS NULL) AS invites", [jsonValue(id)])
+            // Unknown is not unused.
+            if !held.present() { return jsonError(500, "Failed to delete role") }
+            if held.num("members") > 0 { return jsonError(409, "Role is assigned to one or more members. Reassign them before deleting.") }
+            if held.num("invites") > 0 { return jsonError(409, "Role is referenced by pending invitations. Cancel them before deleting.") }
+            if change(ctx.services, "DELETE FROM roles WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]) < 1 { return jsonError(500, "Failed to delete role") }
+            _scopes := change(ctx.services, "DELETE FROM cost_visibility_scopes WHERE organization_id = $1 AND principal_kind = 'role' AND principal_id = $2", [jsonValue(orgId), jsonValue(id)])
+            audit(ctx, orgId, "role.delete", "role", id, Json {})
+            return done()
+        }),
+        route("GET", "/members", "team:read", (ctx: RouteContext) => {
+            var out: Json[] = []
+            for row in many(ctx.services, "SELECT u.id, u.email, u.display_name, m.role, m.role_id, r.name AS role_name, r.system_key, m.created_at FROM organization_members m INNER JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id WHERE m.organization_id = $1", [jsonValue(paramOf(ctx, "orgId"))]) {
+                out.push(Json {
+                    id: row.text("id"),
+                    email: row.text("email"),
+                    displayName: orNull(row.text("display_name")),
+                    role: row.text("role"),
+                    roleId: orNull(row.text("role_id")),
+                    roleName: orNull(row.text("role_name")),
+                    roleSystemKey: orNull(row.text("system_key")),
+                    createdAt: timeOrNull(row, "created_at")
+                })
+            }
+            return reply(jsonValue(out))
+        }),
+        route("DELETE", "/members/:id", "team:remove", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            userId := paramOf(ctx, "id")
+            if isOwner(ctx.services, orgId, userId) {
+                if !callerIsOwner(ctx) { return jsonError(403, "Only an owner can remove another owner") }
+                if ownersOf(ctx.services, orgId).length <= 1 { return jsonError(400, "Cannot remove the last owner") }
+            }
+            revokedApiKeyIds := removeMember(ctx.services, orgId, userId)
+            audit(ctx, orgId, "member.remove", "member", userId, Json { revokedApiKeyIds })
+            if liveSubscription(ctx.services, orgId).text("id") != "" && !moveSeats(ctx.services, orgId, -1) {
+                eprintln("Releasing a seat failed for organization " + orgId)
+            }
+            return done()
+        }),
+        route("PATCH", "/members/:id/role", "team:role:write", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            userId := paramOf(ctx, "id")
+            target := targetRole(ctx, orgId)
+            if target.problem != "" { return jsonError(404, target.problem) }
+            if target.id == "" { return jsonError(400, "Provide roleId or a system role name") }
+            if !isSubsetOf(target.permissions, ctx.principal.permissions) { return jsonError(403, "Cannot assign a role with permissions you do not hold") }
+            wasOwner := isOwner(ctx.services, orgId, userId)
+            becomesOwner := target.legacy == "owner"
+            if (wasOwner || becomesOwner) && !callerIsOwner(ctx) { return jsonError(403, "Only an owner can change an owner's role or grant the owner role") }
+            if wasOwner && !becomesOwner && ownersOf(ctx.services, orgId).length <= 1 { return jsonError(400, "Cannot remove the last owner") }
+            if change(ctx.services, "UPDATE organization_members SET role = $1, role_id = $2 WHERE user_id = $3 AND organization_id = $4", [jsonValue(target.legacy), jsonValue(target.id), jsonValue(userId), jsonValue(orgId)]) < 0 {
+                return jsonError(500, "Failed to change role")
+            }
+            audit(ctx, orgId, "member.role_change", "member", userId, Json { newRoleId: target.id, legacyRole: target.legacy })
+            return done()
+        }),
+        route("GET", "/invitations", "team:read", (ctx: RouteContext) => {
+            var out: Json[] = []
+            for row in many(ctx.services, "SELECT i.id, i.email, i.role, i.role_id, r.name AS role_name, i.accepted_at, i.expires_at, i.created_at FROM invitations i LEFT JOIN roles r ON r.id = i.role_id WHERE i.organization_id = $1", [jsonValue(paramOf(ctx, "orgId"))]) {
+                out.push(Json {
+                    id: row.text("id"),
+                    email: row.text("email"),
+                    role: row.text("role"),
+                    roleId: orNull(row.text("role_id")),
+                    roleName: orNull(row.text("role_name")),
+                    acceptedAt: timeOrNull(row, "accepted_at"),
+                    expiresAt: timeOrNull(row, "expires_at"),
+                    createdAt: timeOrNull(row, "created_at")
+                })
+            }
+            return reply(jsonValue(out))
+        }),
+        route("POST", "/invitations", "team:invite", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            email := ctx.bodyJson.text("email")
+            if ctx.bodyJson.get("email").kind() != "string" { return jsonError(400, "Invalid invitation") }
+            plan := planOf(ctx.services, orgId)
+            if !plan.paid {
+                return jsonError(402, plan.reason == "inactive"
+                    ? "This organization's subscription is " + plan.status + ". Reactivate it under Settings → Billing to invite teammates."
+                    : "The free plan includes 1 user. Upgrade to Pro to invite your team.")
+            }
+            target := targetRole(ctx, orgId)
+            if target.problem != "" { return jsonError(404, target.problem) }
+            if !isSubsetOf(target.permissions, ctx.principal.permissions) { return jsonError(403, "Cannot invite with a role granting permissions you do not hold") }
+            if target.legacy == "owner" && !callerIsOwner(ctx) { return jsonError(403, "Only an owner can invite someone as an owner") }
+            full := seatProblem(ctx, orgId)
+            if full.num("status") > 0 { return httpJson(full.num("status"), full.get("body"), Json {}) }
+            seatAdded := full.flag("seatAdded")
+
+            // An invitation into a trial must not outlast it.
+            week := isoFromMillis(currentMillis(ctx.services) + 604800000)
+            expires := plan.trialEnds != "" && isoMillis(plan.trialEnds) < isoMillis(week) ? plan.trialEnds : week
+            token := randomToken("", 32)
+            id := uuid()
+            saved := change(
+                ctx.services,
+                "INSERT INTO invitations (id, organization_id, email, role, role_id, invited_by_user_id, hashed_token, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                [jsonValue(id), jsonValue(orgId), jsonValue(email), jsonValue(target.legacy), orNull(target.id), jsonValue(ctx.principal.userId), jsonValue(sha256(token)), jsonValue(expires), jsonValue(nowIso(ctx.services))]
+            )
+            if saved < 1 { return jsonError(500, "Failed to create invitation") }
+            audit(ctx, orgId, "member.invite", "member", id, Json { email, role: target.legacy, roleId: orNull(target.id), seatAdded })
+            return reply(Json { id, token })
+        }),
+        route("DELETE", "/invitations/:id", "team:invite", (ctx: RouteContext) => {
+            _gone := change(ctx.services, "DELETE FROM invitations WHERE id = $1 AND organization_id = $2 AND accepted_at IS NULL", [jsonValue(paramOf(ctx, "id")), jsonValue(paramOf(ctx, "orgId"))])
+            return done()
+        })
+    ]
+}
+
+func openInvitation(services: ApiServices, token: string) Json {
+    return one(
+        services,
+        "SELECT i.id, i.email, i.role, i.role_id, i.expires_at, i.organization_id, o.display_name FROM invitations i INNER JOIN organizations o ON o.id = i.organization_id WHERE i.hashed_token = $1 AND i.accepted_at IS NULL AND i.expires_at > $2",
+        [jsonValue(sha256(token)), jsonValue(nowIso(services))]
+    )
+}
+
+// Whether the provider has checked the person's address: "yes", "no" or "unknown".
+func emailChecked(services: ApiServices, userId: string) string {
+    if services.identity == null { return "unknown" }
+    provider := services.identity
+    reply := requestOwn(services, "GET", provider.url + "/user_management/users/" + encodeUrlComponent(userId), Json { authorization: "Bearer " + provider.apiKey }, "")
+    if !accepted(reply) { return "unknown" }
+    return readJson(reply.text("body")).flag("email_verified") ? "yes" : "no"
+}
+
+export func invitationRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/invitations/by-token/:token",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                invite := openInvitation(ctx.services, paramOf(ctx, "token"))
+                if invite.text("id") == "" { return jsonError(404, "Invitation not found") }
+                return reply(Json {
+                    id: invite.text("id"),
+                    email: invite.text("email"),
+                    role: invite.text("role"),
+                    expiresAt: timeOrNull(invite, "expires_at"),
+                    acceptedAt: none(),
+                    organizationId: invite.text("organization_id"),
+                    organizationName: invite.text("display_name")
+                })
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/invitations/accept",
+            auth: "session",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                services := ctx.services
+                invite := openInvitation(services, ctx.bodyJson.text("token"))
+                if invite.text("id") == "" { return jsonError(400, "Invalid or expired invitation") }
+                if invite.text("email") != ctx.principal.email { return jsonError(403, "This invitation was sent to a different email address") }
+                checked := emailChecked(services, ctx.principal.userId)
+                if checked == "no" { return jsonError(403, "Email address must be verified before accepting invitations") }
+                if checked != "yes" { return jsonError(403, "Unable to verify account status") }
+                orgId := invite.text("organization_id")
+                key := isSystemRole(invite.text("role")) ? invite.text("role") : "member"
+                roleId := invite.text("role_id") != "" ? invite.text("role_id") : systemRoleId(services, orgId, key)
+                joined := change(
+                    services,
+                    "INSERT INTO organization_members (id, user_id, organization_id, role, role_id, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                    [jsonValue(uuid()), jsonValue(ctx.principal.userId), jsonValue(orgId), jsonValue(invite.text("role")), jsonValue(roleId), jsonValue(nowIso(services))]
+                )
+                if joined < 0 { return jsonError(500, "Failed to join organization") }
+                _used := change(services, "UPDATE invitations SET accepted_at = $1 WHERE id = $2", [jsonValue(nowIso(services)), jsonValue(invite.text("id"))])
+                return reply(Json { organization: Json { id: orgId, displayName: invite.text("display_name") } })
+            }
+        }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { makeHttpRequest } from "std/http"
+    import { openSql } from "std/sql"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { Domain } from "./types"
+    import { initCoreSchema } from "./schema_sql"
+    import { addMember, addOrganization, addUser, issueApiKey } from "./identity"
+    import { ApiRouter, makeApiRouter } from "./router"
+
+    const NOW = 1750000000
+    const SECRET = "a-test-secret-that-is-long-enough-000"
+
+    func setUp() ApiServices {
+        services := ApiServices {
+            db: openSql(":memory:", Json {}),
+            production: true,
+            encryptionKey: generateKey(),
+            sessionSecret: SECRET,
+            adminEmails: [],
+            baseUrl: "https://app.test",
+            hostServices: HostServices {},
+            nowSec: () => NOW
+        }
+        assert(initCoreSchema(services.db) && addOrganization(services, "org", "Org", NOW + 3600))
+        for name in ["owner", "admin", "member"] {
+            assert(addUser(services, "user_" + name, name + "@app.test", "") && addMember(services, "org", "user_" + name, name))
+        }
+        return services
+    }
+
+    func routerFor(services: ApiServices) ApiRouter {
+        var routes = teamRoutes()
+        for r in invitationRoutes() { routes.push(r) }
+        return makeApiRouter([Domain { name: "team", routes }], services)
+    }
+
+    func call(router: ApiRouter, who: string, method: string, path: string, body: Json) HttpReply {
+        token := startsWith(who, "iwk_") ? who : jwtSignHs256(Json { sub: "user_" + who, email: who + "@app.test", exp: NOW + 60 }, SECRET, Json {})
+        return router.handle(makeHttpRequest(method, "https://app.test/api/org/org/team" + path, Json { authorization: "Bearer " + token, "content-type": "application/json" }, body.encode()))
+    }
+
+    func said(reply: HttpReply) string { return reply.status() + " " + readJson(reply.bodyText()).text("error") }
+
+    [test]
+    func nobody_can_raise_themselves() {
+        services := setUp()
+        router := routerFor(services)
+        assertEq(said(call(router, "admin", "PATCH", "/members/user_admin/role", Json { role: "owner" })), "403 Cannot assign a role with permissions you do not hold")
+        assertEq(said(call(router, "admin", "POST", "/roles", Json { name: "All", permissions: ["*"] })), "403 Cannot grant permissions you do not hold yourself")
+        assertEq(said(call(router, "member", "POST", "/roles", Json { name: "x" })), "403 Missing permission: team:role:write")
+        assertEq(said(call(router, "admin", "DELETE", "/members/user_owner", Json {})), "403 Only an owner can remove another owner")
+        assertEq(said(call(router, "owner", "PATCH", "/members/user_owner/role", Json { role: "member" })), "400 Cannot remove the last owner")
+        // A role's name is only a name.
+        named := readJson(call(router, "owner", "POST", "/roles", Json { name: "owner", permissions: ["team:*"] }).bodyText())
+        assertEq(call(router, "owner", "PATCH", "/members/user_member/role", Json { roleId: named.text("id") }).status(), 200)
+        assertEq(said(call(router, "member", "DELETE", "/members/user_owner", Json {})), "403 Only an owner can remove another owner")
+        // Nor does an owner's key count as the owner.
+        key := issueApiKey(services, "org", "user_owner", "k", ["*"], 0).token
+        assert(call(router, key, "DELETE", "/members/user_owner", Json {}).status() == 403)
+    }
+
+    [test]
+    func roles_can_be_managed_until_in_use() {
+        router := routerFor(setUp())
+        assertEq(readJson(call(router, "member", "GET", "/me", Json {}).bodyText()).get("role").text("systemKey"), "member")
+        role := readJson(call(router, "owner", "POST", "/roles", Json { name: " Ops ", permissions: ["costs:read"] }).bodyText())
+        assertEq(role.text("name"), "Ops")
+        path := "/roles/" + role.text("id")
+        assertEq(readJson(call(router, "owner", "PATCH", path, Json { description: "d" }).bodyText()).get("permissions").encode(), "[\"costs:read\"]")
+        assertEq(call(router, "owner", "PATCH", "/members/user_member/role", Json { roleId: role.text("id") }).status(), 200)
+        assertEq(said(call(router, "owner", "DELETE", path, Json {})), "409 Role is assigned to one or more members. Reassign them before deleting.")
+        assertEq(call(router, "owner", "PATCH", "/members/user_member/role", Json { role: "member" }).status(), 200)
+        assertEq(call(router, "owner", "DELETE", path, Json {}).status(), 200)
+        var system = ""
+        for r in listRoles(setUp(), "org") { if r.text("systemKey") == "admin" { system = r.text("id") } }
+        assert(system != "")
+    }
+
+    [test]
+    func removing_someone_revokes_their_keys() {
+        services := setUp()
+        router := routerFor(services)
+        key := issueApiKey(services, "org", "user_admin", "k", ["*"], 0).token
+        assertEq(call(router, key, "GET", "/members", Json {}).status(), 200)
+        _key := change(services, "INSERT INTO ssh_keys (id, organization_id, name, encrypted_public_key, public_key_iv, user_id) VALUES ('k1', 'org', 'laptop', 'x', 'x', 'user_admin')", [])
+        assertEq(change(services, "INSERT INTO ci_ssh_key_access (id, organization_id, ssh_key_id, ci_name) VALUES ('a1', 'org', 'k1', 'deploy')", []), 1)
+        assertEq(call(router, "owner", "DELETE", "/members/user_admin", Json {}).status(), 200)
+        assertEq(one(services, "SELECT COUNT(*) AS n FROM ci_ssh_key_access", []).num("n"), 0)
+        assertEq(call(router, key, "GET", "/members", Json {}).status(), 401)
+        assertEq(one(services, "SELECT revoked_at FROM api_keys WHERE user_id = $1", [jsonValue("user_admin")]).text("revoked_at"), isoAt(NOW))
+    }
+
+    [test]
+    func invitations_need_a_plan_and_a_checked_address() {
+        services := setUp()
+        router := routerFor(services)
+        invited := readJson(call(router, "admin", "POST", "/invitations", Json { email: "new@app.test", role: "member" }).bodyText())
+        assert(invited.text("token") != "")
+        listed := call(router, "member", "GET", "/invitations", Json {}).bodyText()
+        // The trial ends first, and the token is never shown again.
+        assert(contains(listed, isoAt(NOW + 3600)) && !contains(listed, invited.text("token")))
+        found := router.handle(makeHttpRequest("GET", "https://app.test/api/invitations/by-token/" + invited.text("token"), Json {}, ""))
+        assertEq(readJson(found.bodyText()).text("organizationName"), "Org")
+        for who in ["new", "member"] {
+            token := jwtSignHs256(Json { sub: "user_" + who, email: who + "@app.test", exp: NOW + 60 }, SECRET, Json {})
+            reply := router.handle(makeHttpRequest("POST", "https://app.test/api/invitations/accept", Json { authorization: "Bearer " + token, "content-type": "application/json" }, Json { token: invited.text("token") }.encode()))
+            assertEq(said(reply), who == "new" ? "403 Unable to verify account status" : "403 This invitation was sent to a different email address")
+        }
+        _ended := change(services, "UPDATE organizations SET trial_expires_at = NULL", [])
+        assertEq(call(router, "admin", "POST", "/invitations", Json { email: "b@app.test" }).status(), 402)
+    }
+}

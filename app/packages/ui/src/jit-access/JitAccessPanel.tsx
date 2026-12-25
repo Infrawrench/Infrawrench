@@ -414,7 +414,8 @@ function RequestRow({
               className={SECONDARY_BUTTON}
               disabled={busy}
               onClick={() => {
-                const note = window.prompt(gt("Why are you denying this? (optional)")) ?? undefined;
+                const note = window.prompt(gt("Why are you denying this? (optional)"));
+                if (note === null) return;
                 void onAct(r.id, "deny", note ? { note } : {});
               }}
             >

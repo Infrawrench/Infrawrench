@@ -1,0 +1,13 @@
+
+export struct AllocationState {
+    rules: string = ""
+    scopeSaving: bool = false
+    scopeFailure: string = ""
+    policyReport: string = ""
+    policySaving: bool = false
+    policyVersion: number = 0
+    policyError: string = ""
+    busy: bool = false
+    added: string = ""
+    virtualRequest: number = 0
+}

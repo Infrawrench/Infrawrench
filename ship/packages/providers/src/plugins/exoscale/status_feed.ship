@@ -1,0 +1,163 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { trim, replace, toLower, substring, len } from "std/str"
+import { finite } from "std/math"
+import { includes } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func decodeEntities(s: string) string {
+    var out = replace(s, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&#39;", "'")
+    out = replace(out, "&amp;", "&")
+    return out
+}
+
+func extractTag(item: string, name: string) string {
+    matches := findMatches("<" + name + ">([\\s\\S]*?)</" + name + ">", "", item).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? trim(parts[1].asText()) : ""
+}
+
+func extractDomainCategory(item: string, domainName: string) string {
+    matches := findMatches("domain=\"" + domainName + "\">([^<]+)<", "", item).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? trim(parts[1].asText()) : ""
+}
+
+export func zonesIn(text: string) string[] {
+    matches := findMatches("\\b([A-Z]{2})-([A-Z]{2,3})-(\\d)\\b", "", text).list()
+    var out: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length < 4 { continue }
+        z := toLower(parts[1].asText() + "-" + parts[2].asText() + "-" + parts[3].asText())
+        if !includes(out, z) { out.push(z) }
+    }
+    return out
+}
+
+func stripTitlePrefix(title: string) string {
+    matches := findMatches("^\\[[^\\]]+\\]\\s*", "", title).list()
+    if matches.length == 0 { return title }
+    parts := matches[0].list()
+    if parts.length == 0 { return title }
+    prefix := parts[0].asText()
+    stripped := substring(title, len(prefix), len(title))
+    return stripped != "" ? stripped : title
+}
+
+export func parseStatusFeedResult(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) {
+        return Json { ok: false, error: "Exoscale status feed: not an RSS document" }
+    }
+    var out: Json[] = []
+    items := findMatches("<item>([\\s\\S]*?)</item>", "", body).list()
+    for m in items {
+        mParts := m.list()
+        if mParts.length < 2 { continue }
+        item := mParts[1].asText()
+        title := decodeEntities(extractTag(item, "title"))
+        desc := decodeEntities(extractTag(item, "description"))
+        guidTag := extractTag(item, "guid")
+        linkTag := extractTag(item, "link")
+        guid := guidTag != "" ? guidTag : (linkTag != "" ? linkTag : title)
+        pub := isoMillis(extractTag(item, "pubDate"))
+        start := isoMillis(extractDomainCategory(item, "event:start"))
+        end := isoMillis(extractDomainCategory(item, "event:end"))
+
+        latestMatches := findMatches("<small>[\\s\\S]*?</small>[\\s\\S]*?<strong>([^<]+)</strong>", "", desc).list()
+        var latest = ""
+        if latestMatches.length > 0 && latestMatches[0].list().length > 1 {
+            latest = toLower(trim(latestMatches[0].list()[1].asText()))
+        }
+        if latest == "resolved" || latest == "completed" { continue }
+        if finite(end) && end < nowMs { continue }
+        if !finite(end) && finite(pub) && nowMs - pub > 14 * 86400000 { continue }
+
+        descHead200 := len(desc) > 200 ? substring(desc, 0, 200) : desc
+        maintenance := testPattern("maintenance", "i", descHead200) || testPattern("maintenance", "i", title)
+        if maintenance && finite(start) && start - nowMs > 86400000 { continue }
+
+        descHead400 := len(desc) > 400 ? substring(desc, 0, 400) : desc
+        text := title + " " + descHead400
+        regions := zonesIn(text)
+
+        var services: string[] = []
+        var types: string[] = []
+        if testPattern("sks|kubernetes", "i", title) {
+            services.push("SKS")
+            types.push("sks-cluster")
+            types.push("sks-nodepool")
+        }
+        if testPattern("dbaas|database", "i", title) {
+            services.push("DBaaS")
+            types.push("dbaas")
+            types.push("dbaas-user")
+            types.push("dbaas-database")
+        }
+        if testPattern("\\bsos\\b|object storage", "i", title) {
+            services.push("Object Storage")
+            types.push("bucket")
+        }
+        if testPattern("block storage", "i", title) {
+            services.push("Block Storage")
+            types.push("block-storage")
+            types.push("block-storage-snapshot")
+        }
+        if testPattern("\\bnlb\\b|load balanc", "i", title) {
+            services.push("Network Load Balancer")
+            types.push("nlb")
+        }
+        if testPattern("\\bdns\\b", "i", title) {
+            services.push("DNS")
+            types.push("dns-domain")
+            types.push("dns-record")
+        }
+
+        state := latest == "monitoring" ? "monitoring" :
+            (latest == "identified" ? "identified" : "investigating")
+        impact := maintenance ? "maintenance" :
+            (testPattern("outage|unavailable|down", "i", text) ? "major" : "minor")
+
+        strippedDesc := stripStatusHtml(desc)
+        update := len(strippedDesc) > 500 ? substring(strippedDesc, 0, 500) : strippedDesc
+        startedMs := finite(start) ? start : (finite(pub) ? pub : nowMs)
+
+        var incident = Json {
+            externalId: guid,
+            title: stripTitlePrefix(title),
+            state,
+            impact,
+            url: linkTag != "" ? linkTag : "https://exoscalestatus.com",
+            startedAt: isoFromMillis(startedMs),
+            regions,
+            services
+        }
+        if update != "" {
+            incident = incident.set("lastUpdateText", jsonValue(update))
+        }
+        if types.length > 0 {
+            incident = incident.set("resourceTypes", jsonValue(types))
+        }
+        if regions.length == 0 && types.length == 0 {
+            incident = incident.set("providerWide", jsonValue(true))
+        }
+        out.push(incident)
+    }
+    return Json { ok: true, incidents: out }
+}
+
+export func parseStatusFeedAt(body: string, nowMs: number) Json[] {
+    res := parseStatusFeedResult(body, nowMs)
+    return feedRows(res)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatusFeedAt(body, now())
+}

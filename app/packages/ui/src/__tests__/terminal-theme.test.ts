@@ -13,7 +13,7 @@ describe("getTerminalTheme", () => {
     expect(theme.foreground).toBe("#d4d4d4");
     expect(theme.cursor).toBe("#d4d4d4");
     expect(theme.cursorAccent).toBe("#0d0d0d");
-    expect(theme.selectionBackground).toBe("#264f78");
+    expect(theme.selectionBackground).toBe("#4a4a51");
   });
 
   it("reads CSS variables when present", () => {

@@ -1,0 +1,70 @@
+import { readJson } from "std/json"
+import { includes, map } from "std/collections"
+import { orgRequest } from "../organization"
+import { dependencyValues } from "./metricImporterModel"
+import { field } from "./Labels"
+
+func Selector(org: string, token: string, account: string, params: Json, item: Json, change: (value: string) => void) {
+    var owner = ""
+    var loading = false
+    var data = Json {}
+    var version = 0
+    key := item.text("key")
+    value := params.text(key)
+    deps := dependencyValues(item,params)
+    fixed := item.get("options").present()
+    blocked := deps.flag("blocked")
+    request := Json { accountId: account, fieldKey: key, params }
+    id := account + "/" + key + "/" + deps.encode()
+    if owner != id {
+        owner = id
+        version = version + 1
+        data = Json {}
+        loading = false
+        if !fixed && !blocked && account != "" && org != "" {
+            ticket := version
+            loading = true
+            spawn (() => {
+                result := readJson(orgRequest(org,token,"POST","/business-metrics/importer-options",request.encode()))
+                if ticket == version && owner == id { loading = false; data = result }
+            })()
+        }
+    }
+    rows := fixed ? item.rows("options") : data.rows("options")
+    ids := map(rows,(option: Json) => option.text("id"))
+    return (
+        <div class="flex flex-col gap-1">
+            <select class={field()} ariaLabel={item.text("label")} disabled={blocked || loading} value={value}
+                onChange={(next: string) => { change(next) }}>
+                {!includes(ids,"") ? <option value="">{blocked ? "Choose the fields above first" : loading ? "Loading…" : "Choose…"}</option> : null}
+                {value != "" && !includes(ids,value) ? <option value={value}>{value}</option> : null}
+                {rows.map((option) => (
+                    <option value={option.text("id")}>{option.text("label") + (option.text("description") == "" ? "" : " (" + option.text("description") + ")")}</option>
+                ))}
+            </select>
+            {item.flag("allowCustom") ? <input class={field()} disabled={blocked} ariaLabel={"Custom " + item.text("label")} placeholder={item.text("placeholder")}
+                value={value} onInput={(next) => { change(next) }} /> : null}
+            {data.text("error") != "" ? (
+                <div class="flex gap-2 text-xs text-danger" role="alert">
+                    <span class="whitespace-normal">{"Couldn’t load choices: " + data.text("error")}</span>
+                    <button class="underline" onClick={() => { owner = "" }}>Retry</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func ImporterField(org: string, token: string, account: string, item: Json, params: Json, change: (value: string) => void) {
+    value := params.text(item.text("key"))
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <span>{item.text("label") + (item.flag("required") ? " *" : "")}</span>
+            {item.text("type") == "select" ? <Selector org={org} token={token} account={account} params={params} item={item} change={change} /> :
+                item.text("type") == "sql" ? <textarea class={field()+" font-mono"} rows={6} value={value} ariaLabel={item.text("label")}
+                    placeholder={item.text("placeholder")} onInput={(v) => { change(v) }} /> :
+                <input class={field()} value={value} type={item.text("type") == "number" ? "number" : "text"} ariaLabel={item.text("label")}
+                    placeholder={item.text("placeholder")} onInput={(v) => { change(v) }} />}
+            {item.text("description") != "" ? <span class="whitespace-normal text-on-surface-faint">{item.text("description")}</span> : null}
+        </div>
+    )
+}

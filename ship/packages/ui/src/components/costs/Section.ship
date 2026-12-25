@@ -1,0 +1,186 @@
+import { includes } from "std/collections"
+import { readJson } from "std/json"
+import { uuid } from "std/crypto"
+import { orgRequest } from "../organization"
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { LoadError } from "./LoadError"
+import { visibleSources, loadFeed } from "./feeds"
+import { CarbonSection } from "./Carbon"
+import { AlertSections } from "./AlertSections"
+import { Allocation } from "./Allocation"
+import { NetworkFlows } from "./Network"
+import { KubernetesNetwork, clusterChoices } from "./KubernetesNetwork"
+import { CreditBurndown } from "./Credits"
+import { Commitments } from "./Commitments"
+import { SavedReports } from "./SavedReports"
+import { Findings } from "./Findings"
+import { FindingState } from "../../state/FindingState"
+import { Savings } from "./Savings"
+
+func Content(org: string, token: string, trackers: Json, topic: string, data: Json, save: (job: Json) => void, reload: (path: string) => void) {
+    if topic == "carbon" { return <CarbonSection data={data} /> }
+    if topic == "credits" { return <CreditBurndown data={data} /> }
+    if topic == "commitments" { return <Commitments data={data} /> }
+    if topic == "network" { return <NetworkFlows data={data} save={save} /> }
+    if topic == "kubernetes" { return <KubernetesNetwork org={org} token={token} data={data} save={save} /> }
+    if topic == "anomalies" || topic == "alerts" || topic == "alertEvents" || topic == "efficiency" {
+        return <AlertSections org={org} token={token} trackers={trackers} data={data} topic={topic} save={save} />
+    }
+    if topic == "metrics" || topic == "filters" || topic == "scenarios" || topic == "tags" {
+        return <Allocation org={org} token={token} data={data} topic={topic} save={save} />
+    }
+    return <Savings org={org} token={token} trackers={trackers} topic={topic} data={data} save={save} reload={reload} />
+}
+
+func Section(org: string, token: string, scope: string, spec: Json, trackers: Json, reportChange: Json, act: (request: Json) => void) {
+    topic := spec.text("key")
+    report := topic == "commitmentReports" || topic == "networkReports"
+    changed := report && reportChange.text("org") == org && reportChange.text("revision") == scope &&
+        reportChange.flag("network") == (topic == "networkReports")
+    key := scope + "/" + org + "/" + topic + (changed ? "/"+reportChange.text("instance") : "")
+    var owner = ""
+    var path = ""
+    var data = Json {}
+    var issue = ""
+    var notice = ""
+    var saving = false
+    var loading = false
+    var pending = Json {}
+    var version = 0
+    var waitingEditor = ""
+    refresh := (next: string) => {
+        if saving { return }
+        path = next == "" ? spec.text("path") : next
+        url := path
+        version = version+1
+        ticket := version
+        pending = Json {}
+        waitingEditor = ""
+        loading = true
+        issue = ""
+        spawn (() => {
+            result := loadFeed(org,token,spec,url)
+            if ticket != version || owner != key { return }
+            loading = false
+            data = report ? result.set("revision",key).set("openReport",changed ? reportChange.text("id") : "") : result
+            if report && waitingEditor != "" && result.text("error") == "" {
+                act(Json { action: "saved-cost-report-options", org, waitingEditor, network: topic == "networkReports",
+                    options: result.get("options"), folders: result.get("folders") })
+            }
+            waitingEditor = ""
+        })()
+    }
+    if owner != key {
+        owner = key
+        notice = ""
+        saving = false
+        data = Json {}
+        refresh("")
+    }
+    submit := (job: Json) => {
+        if saving || owner != key { return }
+        if loading {
+            // The report header remains usable while its folders and filters load.
+            if report && job.text("action") == "saved-cost-report" && job.text("mode") == "create" {
+                waitingEditor = uuid()
+                act(job.set("waitingEditor",waitingEditor))
+            }
+            return
+        }
+        notice = ""
+        if job.text("action") != "" { act(job); return }
+        issue = job.text("error")
+        if issue != "" { return }
+        if job.text("prompt") != "" { pending = job; return }
+        if job.text("path") == "" { return }
+        if org == "" || token == "" { issue = costsSignIn(); return }
+        saving = true
+        pending = Json {}
+        ticket := version
+        spawn (() => {
+            body := job.get("body")
+            result := readJson(orgRequest(org,token,job.text("method"),job.text("path"),body.present() ? body.encode() : ""))
+            if ticket != version || owner != key { return }
+            if job.text("path") == "/cost-reports" && result.text("error") == "" {
+                reportId := result.text("id")
+                if reportId == "" { saving = false; issue = "The saved report has no id."; return }
+                // The report is durable even if we cannot pin its day annotation.
+                marker := job.get("annotation").set("costReportId",reportId)
+                orgRequest(org,token,"POST","/cost-annotations",marker.encode())
+                if ticket != version || owner != key { return }
+                saving = false
+                act(Json { action: "report", id: reportId, name: body.text("name") })
+                return
+            }
+            saving = false
+            issue = result.text("error")
+            if issue == "" {
+                notice = job.text("notice")
+                if job.text("path") == "/seats/refresh" {
+                    notice = result.num("queued") > 0 ? "Collecting seats again. This takes a few minutes." : "Seats are collected for new accounts within minutes."
+                }
+                if job.text("confirm") == "Remove seat" {
+                    if result.text("message") != "" { notice = result.text("message") }
+                    else if result.text("effective") == "end-of-cycle" { notice = "Removed. The provider bills it until the end of the cycle." }
+                }
+                refresh(path)
+            }
+        })()
+    }
+    failure := data.text("error")
+    // Recent firings are supplemental. A failed history read must leave the change-alert list usable.
+    if topic == "alertEvents" && (failure != "" || data.rows("items").length == 0) { return <div class="hidden" /> }
+    if topic == "kubernetes" && !loading && failure == "" && clusterChoices(data).length == 0 { return <div class="hidden" /> }
+    if !loading && failure == "" {
+        if data.flag("noSources") { return <div class="hidden" /> }
+        if topic == "credits" && data.rows("pots").length + data.rows("failures").length == 0 { return <div class="hidden" /> }
+        if topic == "commitments" && data.rows("holdings").length + data.rows("failures").length +
+            data.rows("pendingAccountIds").length + data.get("planner").rows("recommendations").length == 0 { return <div class="hidden" /> }
+    }
+    ownsError := includes(["anomalies","alerts","efficiency","realized"],topic)
+    detailedError := includes(["network","kubernetes","commitments","credits"],topic)
+    ownsTitle := ownsError || includes(["metrics","scenarios","filters","findings","support","rightsizing","orphans","seats","schedules","network","commitments","credits"],topic)
+    showTitle := !report && (loading || (failure != "" ? !ownsError && !detailedError : !ownsTitle))
+    carbon := topic == "carbon"
+    return (
+        <div role="region" ariaLabel={spec.text("title")} class={carbon ? "flex flex-col gap-5" : "flex flex-col gap-3"}>
+            {showTitle ? <div class="flex flex-col gap-1">
+                <h2 class={carbon ? "text-lg font-semibold" : "text-sm font-semibold text-on-surface"}>{spec.text("title")}</h2>
+                {carbon ? <p class="text-sm text-on-surface-muted">Processor emissions from published grid figures. Not measured.</p> : null}
+            </div> : null}
+            {report ? (
+                <SavedReports org={org} token={token} network={topic == "networkReports"} save={submit}
+                    data={loading ? Json { loading: true } : data} retry={() => { refresh(path) }} />
+            ) : loading ? <span role="status" class="text-sm text-on-surface-faint">{carbon ? "Estimating…" : "Loading…"}</span> :
+                failure != "" && !ownsError ? (
+                    <LoadError topic={topic} title={spec.text("title")} reason={failure} retry={() => { refresh(path) }} />
+                ) : <Content org={org} token={token} trackers={trackers} topic={topic} data={data} save={submit} reload={refresh} />}
+            {pending.text("prompt") != "" ? (
+                <div role="alertdialog" ariaLabel="Confirm action" class="flex flex-col items-start gap-2 rounded-xl p-3 bg-surface-raised border border-border">
+                    <p class="text-sm whitespace-normal">{pending.text("prompt")}</p>
+                    <div class="flex gap-3 text-xs">
+                        <button class="underline" onClick={() => { pending = Json {} }}>Cancel</button>
+                        <button class="text-danger underline" onClick={() => { submit(pending.dropKey("prompt")) }}>
+                            {pending.text("confirm") == "" ? "Delete" : pending.text("confirm")}
+                        </button>
+                    </div>
+                </div>
+            ) : null}
+            {issue != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span> : null}
+            {notice != "" ? <span role="status" class="text-sm text-on-surface-secondary whitespace-normal">{notice}</span> : null}
+            {saving ? <span role="status" class="text-sm text-on-surface-faint">Saving…</span> : null}
+        </div>
+    )
+}
+
+export func CostSections(findings: FindingState, reportChange: Json, org: string, token: string, scope: string, section: string, trackers: Json, act: (request: Json) => void) {
+    return (
+        <div class={section == "Allocation" ? "flex flex-col gap-9" : "flex flex-col gap-6"}>
+            {visibleSources(section,org != "").map((spec) => (
+                spec.text("key") == "findings" ?
+                    <Findings state={findings} org={org} token={token} scope={scope} spec={spec} act={act} /> :
+                    <Section org={org} token={token} scope={scope} spec={spec} trackers={trackers} reportChange={reportChange} act={act} />
+            ))}
+        </div>
+    )
+}

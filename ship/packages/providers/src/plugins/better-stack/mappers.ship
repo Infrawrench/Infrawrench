@@ -1,0 +1,496 @@
+import { jsonValue } from "std/json"
+import {
+    join, indexOf, substring, len
+} from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { decodeUrlComponent } from "std/url"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+
+export func pluginId() string { return "better-stack" }
+export func invitationPrefix() string { return "invitation:" }
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func decodeComponent(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+func optStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    s := v.asText()
+    return s
+}
+
+func optNum(v: Json) Json {
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if v.kind() == "string" {
+        t := v.asText()
+        if t == "" { return jsonValue(null) }
+        n := parseNumber(t)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+func optBool(v: Json) Json {
+    if v.kind() == "boolean" { return jsonValue(v.asBool()) }
+    return jsonValue(null)
+}
+
+func isTruthy(v: Json) bool {
+    if !v.present() || v.kind() == "null" { return false }
+    k := v.kind()
+    if k == "boolean" { return v.asBool() }
+    if k == "number" { return v.asNum() != 0 }
+    if k == "string" { return v.asText() != "" }
+    return true
+}
+
+func setClean(fields: Json, key: string, v: Json) Json {
+    if !v.present() || v.kind() == "null" { return fields }
+    if v.kind() == "string" && v.asText() == "" { return fields }
+    return fields.set(key, v)
+}
+
+func setStr(fields: Json, key: string, s: string) Json {
+    if s == "" { return fields }
+    return fields.set(key, jsonValue(s))
+}
+
+func buildInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string,
+    resolvedOutputs: Json
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    for k in fields.keys() {
+        v := fields.get(k)
+        clean = setClean(clean, k, v)
+    }
+    outs := resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {}
+    var inst = Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: outs,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func mapMonitor(accountId: string, m: Json) Json {
+    a := m.get("attributes")
+    extId := m.text("id")
+    url := optStr(a.get("url"))
+    name := optStr(a.get("pronounceable_name"))
+    status := optStr(a.get("status"))
+    paused := status == "paused" || isTruthy(a.get("paused_at"))
+
+    var regionsStr = ""
+    if a.get("regions").kind() == "array" {
+        var rParts: string[] = []
+        for r in a.rows("regions") { rParts.push(r.asText()) }
+        regionsStr = join(rParts, ", ")
+    }
+
+    var fields = Json { paused }
+    fields = setStr(fields, "name", name)
+    fields = setStr(fields, "url", url)
+    fields = setStr(fields, "monitorType", optStr(a.get("monitor_type")))
+    fields = setClean(fields, "checkFrequency", optNum(a.get("check_frequency")))
+    fields = setClean(fields, "requestTimeout", optNum(a.get("request_timeout")))
+    fields = setStr(fields, "requiredKeyword", optStr(a.get("required_keyword")))
+    fields = setClean(fields, "verifySsl", optBool(a.get("verify_ssl")))
+    fields = setClean(fields, "confirmationPeriod", optNum(a.get("confirmation_period")))
+    fields = setClean(fields, "recoveryPeriod", optNum(a.get("recovery_period")))
+    fields = setStr(fields, "status", status)
+    fields = setStr(fields, "regions", regionsStr)
+    fields = setStr(fields, "lastCheckedAt", optStr(a.get("last_checked_at")))
+    fields = setStr(fields, "policyId", optStr(a.get("policy_id")))
+    fields = setStr(fields, "monitorGroupId", optStr(a.get("monitor_group_id")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    fields = setStr(fields, "createdAt", optStr(a.get("created_at")))
+
+    var outs = Json { monitorId: extId }
+    if url != "" { outs = outs.set("url", jsonValue(url)) }
+    disp := name != "" ? name : (url != "" ? url : extId)
+    return buildInstance(accountId, "monitor", extId, disp, fields, "", outs)
+}
+
+export func mapGroup(accountId: string, typeId: string, g: Json) Json {
+    a := g.get("attributes")
+    extId := g.text("id")
+    name := optStr(a.get("name"))
+    var fields = Json { paused: isTruthy(a.get("paused")) }
+    fields = setStr(fields, "name", name)
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    return buildInstance(accountId, typeId, extId, name != "" ? name : extId, fields, "", Json {})
+}
+
+export func mapHeartbeat(accountId: string, h: Json) Json {
+    a := h.get("attributes")
+    extId := h.text("id")
+    url := optStr(a.get("url"))
+    name := optStr(a.get("name"))
+    status := optStr(a.get("status"))
+    paused := status == "paused" || isTruthy(a.get("paused_at"))
+
+    var fields = Json { paused }
+    fields = setStr(fields, "name", name)
+    fields = setClean(fields, "period", optNum(a.get("period")))
+    fields = setClean(fields, "grace", optNum(a.get("grace")))
+    fields = setStr(fields, "status", status)
+    fields = setStr(fields, "heartbeatGroupId", optStr(a.get("heartbeat_group_id")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    fields = setStr(fields, "createdAt", optStr(a.get("created_at")))
+
+    var outs = Json {}
+    if url != "" { outs = outs.set("pingUrl", jsonValue(url)) }
+    return buildInstance(accountId, "heartbeat", extId, name != "" ? name : extId, fields, "", outs)
+}
+
+export func statusPageUrl(a: Json) string {
+    custom := optStr(a.get("custom_domain"))
+    if custom != "" { return "https://" + custom }
+    sub := optStr(a.get("subdomain"))
+    return sub != "" ? "https://" + sub + ".betteruptime.com" : ""
+}
+
+export func mapStatusPage(accountId: string, p: Json) Json {
+    a := p.get("attributes")
+    extId := p.text("id")
+    url := statusPageUrl(a)
+    company := optStr(a.get("company_name"))
+    sub := optStr(a.get("subdomain"))
+
+    var fields = Json {}
+    fields = setStr(fields, "companyName", company)
+    fields = setStr(fields, "subdomain", sub)
+    fields = setStr(fields, "customDomain", optStr(a.get("custom_domain")))
+    fields = setStr(fields, "companyUrl", optStr(a.get("company_url")))
+    fields = setStr(fields, "timezone", optStr(a.get("timezone")))
+    fields = setClean(fields, "history", optNum(a.get("history")))
+    fields = setClean(fields, "published", optBool(a.get("published")))
+    fields = setStr(fields, "aggregateState", optStr(a.get("aggregate_state")))
+    fields = setStr(fields, "url", url)
+    fields = setClean(fields, "passwordEnabled", optBool(a.get("password_enabled")))
+    fields = setClean(fields, "subscribable", optBool(a.get("subscribable")))
+    fields = setStr(fields, "createdAt", optStr(a.get("created_at")))
+
+    var outs = Json {}
+    if url != "" { outs = outs.set("url", jsonValue(url)) }
+    disp := company != "" ? company : (sub != "" ? sub : extId)
+    return buildInstance(accountId, "status-page", extId, disp, fields, "", outs)
+}
+
+export func mapSection(accountId: string, pageId: string, x: Json) Json {
+    a := x.get("attributes")
+    extId := pageId + "/" + x.text("id")
+    name := optStr(a.get("name"))
+    var fields = Json { statusPageId: pageId }
+    fields = setStr(fields, "name", name)
+    fields = setClean(fields, "position", optNum(a.get("position")))
+    return buildInstance(
+        accountId,
+        "status-page-section",
+        extId,
+        name != "" ? name : "Section",
+        fields,
+        resourceIdFor(accountId, "status-page", pageId),
+        Json {}
+    )
+}
+
+export func mapPageResource(accountId: string, pageId: string, x: Json) Json {
+    a := x.get("attributes")
+    xId := x.text("id")
+    extId := pageId + "/" + xId
+    pubName := optStr(a.get("public_name"))
+    avail := optNum(a.get("availability"))
+
+    var fields = Json { statusPageId: pageId }
+    fields = setStr(fields, "publicName", pubName)
+    fields = setStr(fields, "explanation", optStr(a.get("explanation")))
+    fields = setStr(fields, "widgetType", optStr(a.get("widget_type")))
+    fields = setStr(fields, "resourceType", optStr(a.get("resource_type")))
+    fields = setStr(fields, "resourceId", optStr(a.get("resource_id")))
+    fields = setStr(fields, "sectionId", optStr(a.get("status_page_section_id")))
+    fields = setStr(fields, "status", optStr(a.get("status")))
+    if avail.kind() == "number" {
+        fields = fields.set("availability", jsonValue(round(avail.asNum() * 100000) / 1000))
+    }
+    return buildInstance(
+        accountId,
+        "status-page-resource",
+        extId,
+        pubName != "" ? pubName : xId,
+        fields,
+        resourceIdFor(accountId, "status-page", pageId),
+        Json {}
+    )
+}
+
+export func mapReport(accountId: string, pageId: string, x: Json) Json {
+    a := x.get("attributes")
+    xId := x.text("id")
+    extId := pageId + "/" + xId
+    title := optStr(a.get("title"))
+
+    var fields = Json { statusPageId: pageId }
+    fields = setStr(fields, "title", title)
+    fields = setStr(fields, "reportType", optStr(a.get("report_type")))
+    fields = setStr(fields, "aggregateState", optStr(a.get("aggregate_state")))
+    fields = setStr(fields, "startsAt", optStr(a.get("starts_at")))
+    fields = setStr(fields, "endsAt", optStr(a.get("ends_at")))
+    return buildInstance(
+        accountId,
+        "status-report",
+        extId,
+        title != "" ? title : xId,
+        fields,
+        resourceIdFor(accountId, "status-page", pageId),
+        Json {}
+    )
+}
+
+export func mapOnCall(accountId: string, c: Json, included: Json[]) Json {
+    a := c.get("attributes")
+    extId := c.text("id")
+    rels := c.get("relationships")
+    users := rels.kind() == "object" ? rels.get("on_call_users").rows("data") : []
+
+    var names: string[] = []
+    for u in users {
+        uId := u.text("id")
+        var fullName = ""
+        for inc in included {
+            if inc.text("type") == "user" && inc.text("id") == uId {
+                ia := inc.get("attributes")
+                var nameParts: string[] = []
+                first := optStr(ia.get("first_name"))
+                last := optStr(ia.get("last_name"))
+                if first != "" { nameParts.push(first) }
+                if last != "" { nameParts.push(last) }
+                fullName = join(nameParts, " ")
+                break
+            }
+        }
+        if fullName == "" {
+            meta := u.get("meta")
+            if meta.kind() == "object" && meta.text("email") != "" {
+                fullName = meta.text("email")
+            } else {
+                fullName = uId
+            }
+        }
+        if fullName != "" { names.push(fullName) }
+    }
+
+    attrName := optStr(a.get("name"))
+    dispName := attrName != "" ? attrName : (isTruthy(a.get("default_calendar")) ? "Primary calendar" : extId)
+    onCallNow := names.length > 0 ? join(names, ", ") : "Nobody"
+
+    var fields = Json {
+        name: attrName != "" ? attrName : dispName,
+        onCallNow
+    }
+    fields = setClean(fields, "defaultCalendar", optBool(a.get("default_calendar")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    return buildInstance(accountId, "on-call-calendar", extId, dispName, fields, "", Json {})
+}
+
+export func mapIncident(accountId: string, inc: Json) Json {
+    a := inc.get("attributes")
+    extId := inc.text("id")
+    rels := inc.get("relationships")
+    monitorId := rels.kind() == "object" ? rels.get("monitor").get("data").text("id") : ""
+    heartbeatId := rels.kind() == "object" ? rels.get("heartbeat").get("data").text("id") : ""
+
+    var status = optStr(a.get("status"))
+    if status == "" { status = "Started" }
+    if isTruthy(a.get("acknowledged_at")) { status = "Acknowledged" }
+    if isTruthy(a.get("resolved_at")) { status = "Resolved" }
+
+    name := optStr(a.get("name"))
+    var fields = Json { status }
+    fields = setStr(fields, "name", name)
+    fields = setStr(fields, "cause", optStr(a.get("cause")))
+    fields = setStr(fields, "startedAt", optStr(a.get("started_at")))
+    fields = setStr(fields, "acknowledgedAt", optStr(a.get("acknowledged_at")))
+    fields = setStr(fields, "acknowledgedBy", optStr(a.get("acknowledged_by")))
+    fields = setStr(fields, "resolvedAt", optStr(a.get("resolved_at")))
+    fields = setStr(fields, "resolvedBy", optStr(a.get("resolved_by")))
+    fields = setStr(fields, "monitorId", monitorId)
+    fields = setStr(fields, "heartbeatId", heartbeatId)
+    fields = setStr(fields, "url", optStr(a.get("url")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    return buildInstance(accountId, "incident", extId, name != "" ? name : extId, fields, "", Json {})
+}
+
+export func describeSteps(stepsVal: Json) string {
+    if stepsVal.kind() != "array" { return "" }
+    var out: string[] = []
+    steps := stepsVal.list()
+    var idx = 0
+    for idx < steps.length {
+        st := steps[idx]
+        waitNum := optNum(st.get("wait_before"))
+        wait := waitNum.kind() == "number" ? waitNum.asNum() : 0
+        var members = ""
+        if st.get("step_members").kind() == "array" {
+            var mTypes: string[] = []
+            for m in st.rows("step_members") {
+                mTypes.push(m.text("type"))
+            }
+            members = join(mTypes, " + ")
+        } else {
+            at := st.text("action_type")
+            members = at != "" ? at : st.text("type")
+        }
+        out.push("" + (idx + 1) + ". after " + round(wait / 60) + "m: " + members)
+        idx = idx + 1
+    }
+    return join(out, "; ")
+}
+
+export func mapPolicy(accountId: string, p: Json) Json {
+    a := p.get("attributes")
+    extId := p.text("id")
+    name := optStr(a.get("name"))
+
+    var fields = Json {}
+    fields = setStr(fields, "name", name)
+    fields = setClean(fields, "repeatCount", optNum(a.get("repeat_count")))
+    fields = setClean(fields, "repeatDelay", optNum(a.get("repeat_delay")))
+    fields = setStr(fields, "steps", describeSteps(a.get("steps")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    return buildInstance(accountId, "escalation-policy", extId, name != "" ? name : extId, fields, "", Json { policyId: extId })
+}
+
+export func mapSource(accountId: string, x: Json) Json {
+    a := x.get("attributes")
+    extId := x.text("id")
+    host := optStr(a.get("ingesting_host"))
+    name := optStr(a.get("name"))
+
+    var fields = Json { ingestingPaused: isTruthy(a.get("ingesting_paused")) }
+    fields = setStr(fields, "name", name)
+    fields = setClean(fields, "logsRetention", optNum(a.get("logs_retention")))
+    fields = setClean(fields, "metricsRetention", optNum(a.get("metrics_retention")))
+    fields = setStr(fields, "platform", optStr(a.get("platform")))
+    fields = setStr(fields, "dataRegion", optStr(a.get("data_region")))
+    fields = setStr(fields, "tableName", optStr(a.get("table_name")))
+    fields = setStr(fields, "sourceGroupId", optStr(a.get("source_group_id")))
+    fields = setStr(fields, "teamId", optStr(a.get("team_id")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    fields = setStr(fields, "createdAt", optStr(a.get("created_at")))
+
+    var outs = Json {}
+    if host != "" { outs = outs.set("ingestingHost", jsonValue(host)) }
+    return buildInstance(accountId, "source", extId, name != "" ? name : extId, fields, "", outs)
+}
+
+export func mapSimple(accountId: string, typeId: string, x: Json) Json {
+    a := x.get("attributes")
+    extId := x.text("id")
+    name := optStr(a.get("name"))
+    var fields = Json {}
+    fields = setStr(fields, "name", name)
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    return buildInstance(accountId, typeId, extId, name != "" ? name : extId, fields, "", Json {})
+}
+
+export func mapDashboard(accountId: string, x: Json) Json {
+    a := x.get("attributes")
+    extId := x.text("id")
+    name := optStr(a.get("name"))
+    var fields = Json {}
+    fields = setStr(fields, "name", name)
+    fields = setClean(fields, "refreshInterval", optNum(a.get("refresh_interval")))
+    fields = setStr(fields, "dateRangeFrom", optStr(a.get("date_range_from")))
+    fields = setStr(fields, "dateRangeTo", optStr(a.get("date_range_to")))
+    fields = setStr(fields, "dashboardGroupId", optStr(a.get("dashboard_group_id")))
+    fields = setStr(fields, "team", optStr(a.get("team_name")))
+    fields = setStr(fields, "updatedAt", optStr(a.get("updated_at")))
+    return buildInstance(accountId, "dashboard", extId, name != "" ? name : extId, fields, "", Json {})
+}
+
+export func mapAlert(accountId: string, x: Json) Json {
+    a := x.get("attributes")
+    extId := x.text("id")
+    name := optStr(a.get("name"))
+    var fields = Json {}
+    fields = setStr(fields, "name", name)
+    fields = setStr(fields, "operator", optStr(a.get("operator")))
+    fields = setClean(fields, "value", optNum(a.get("value")))
+    fields = setClean(fields, "checkPeriod", optNum(a.get("check_period")))
+    fields = setStr(fields, "alertType", optStr(a.get("alert_type")))
+    return buildInstance(accountId, "telemetry-alert", extId, name != "" ? name : extId, fields, "", Json {})
+}
+
+export func memberExternalId(team: string, userId: string) string {
+    return pathEncode(team) + "/" + userId
+}
+
+export func parseMemberExternalId(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    if slash < 0 {
+        return Json { userId: externalId, hasTeam: false, team: "" }
+    }
+    return Json {
+        userId: substring(externalId, slash + 1, len(externalId)),
+        hasTeam: true,
+        team: decodeComponent(substring(externalId, 0, slash))
+    }
+}
+
+export func mapMember(accountId: string, x: Json, team: string) Json {
+    a := x.get("attributes")
+    xId := x.text("id")
+    var nameParts: string[] = []
+    first := optStr(a.get("first_name"))
+    last := optStr(a.get("last_name"))
+    if first != "" { nameParts.push(first) }
+    if last != "" { nameParts.push(last) }
+    email := optStr(a.get("email"))
+    fullName := join(nameParts, " ")
+    name := fullName != "" ? fullName : (email != "" ? email : xId)
+
+    key := x.text("type") == "team_member_invitation" ? invitationPrefix() + xId : xId
+    extId := team == "" ? key : memberExternalId(team, key)
+
+    role := optStr(a.get("role"))
+    if role == "" { role = optStr(a.get("role_name")) }
+    teamVal := team != "" ? team : optStr(a.get("team_name"))
+
+    var fields = Json { name }
+    fields = setStr(fields, "email", email)
+    fields = setStr(fields, "role", role)
+    fields = setStr(fields, "team", teamVal)
+    fields = setStr(fields, "invitedAt", optStr(a.get("invited_at")))
+
+    var outs = Json {}
+    if email != "" { outs = outs.set("email", jsonValue(email)) }
+    return buildInstance(accountId, "team-member", extId, name, fields, "", outs)
+}

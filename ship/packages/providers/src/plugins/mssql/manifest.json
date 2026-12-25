@@ -1,0 +1,20 @@
+{
+  "id": "mssql",
+  "egressHosts": [],
+  "displayName": "SQL Server",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#A91D22\"/><text x=\"50\" y=\"62\" text-anchor=\"middle\" font-family=\"system-ui,Arial\" font-weight=\"700\" font-size=\"36\" fill=\"white\">SQL</text></svg>",
+  "credentialFields": [
+    {
+      "key": "connectionString",
+      "tunnel": "address",
+      "label": "Connection String",
+      "description": "SQL Server connection URI.",
+      "sensitive": true,
+      "placeholder": "mssql://user:pass@host:1433/dbname?encrypt=true&trustServerCertificate=false"
+    }
+  ],
+  "sqlDriver": {
+    "driver": "mssql",
+    "credentialKey": "connectionString"
+  }
+}

@@ -1,0 +1,183 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { mailgunFetch } from "./api"
+
+export func metricsWindowMs() number {
+    return 2592000000
+}
+
+export func rangeOrDefault(timeRange: Json) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - metricsWindowMs(), endMs }
+}
+
+// RFC 2822 UTC date accepted by the Mailgun Metrics API, e.g. "Tue, 07 Oct 2026 00:00:00 +0000".
+export func rfc2822(ms: number) string {
+    iso := isoFromMillis(ms)
+    if len(iso) < 19 { return "" }
+    yyyy := substring(iso, 0, 4)
+    mmStr := substring(iso, 5, 7)
+    dd := substring(iso, 8, 10)
+    hhmmss := substring(iso, 11, 19)
+
+    dayNum := floor(ms / 86400000)
+    // 1970-01-01 was Thursday (index 4 in Sun..Sat).
+    dowIdx := ((dayNum % 7) + 11) % 7
+    dows := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    months := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    monNum := parseNumber(mmStr)
+    monIdx := finite(monNum) && monNum >= 1 && monNum <= 12 ? floor(monNum) - 1 : 0
+    return dows[dowIdx] + ", " + dd + " " + months[monIdx] + " " + yyyy + " " + hhmmss + " +0000"
+}
+
+func seriesSpecs() Json[] {
+    return [
+        Json { label: "Accepted", metric: "accepted_outgoing_count", unit: "emails" },
+        Json { label: "Delivered", metric: "delivered_count", unit: "emails" },
+        Json { label: "Temporary failures", metric: "temporary_failed_count", unit: "emails" },
+        Json { label: "Permanent failures", metric: "permanent_failed_count", unit: "emails" },
+        Json { label: "Complaints", metric: "complained_count", unit: "emails" },
+        Json { label: "Unsubscribes", metric: "unsubscribed_count", unit: "emails" },
+        Json { label: "Unique opens", metric: "unique_opened_count", unit: "opens" },
+        Json { label: "Unique clicks", metric: "unique_clicked_count", unit: "clicks" }
+    ]
+}
+
+export func metricNames() string[] {
+    var out: string[] = []
+    for s in seriesSpecs() {
+        out.push(s.text("metric"))
+    }
+    return out
+}
+
+export func queryMetrics(
+    ctx: Json,
+    http: HttpHostServices,
+    region: string,
+    timeRange: Json,
+    domain: string
+) Json {
+    var payload = Json {
+        start: rfc2822(timeRange.num("startMs")),
+        end: rfc2822(timeRange.num("endMs")),
+        resolution: "day",
+        dimensions: ["time"],
+        metrics: metricNames(),
+        include_subaccounts: false
+    }
+    if domain != "" {
+        payload = payload.set("filter", Json {
+            AND: [
+                Json {
+                    attribute: "domain",
+                    comparator: "=",
+                    values: [Json { label: domain, value: domain }]
+                }
+            ]
+        })
+    }
+    res := mailgunFetch(ctx, http, region, "/v1/analytics/metrics", Json { json: payload })
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    body := res.get("body")
+    var items: Json[] = []
+    if body.kind() == "object" {
+        items = body.rows("items")
+    }
+    return Json { ok: true, status: res.num("status"), items }
+}
+
+func numericMetric(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func seriesFromItems(items: Json[]) Json[] {
+    byDay := dict<Json>()
+    var dayList: number[] = []
+    for item in items {
+        if item.kind() != "object" { continue }
+        var when = ""
+        for dim in item.rows("dimensions") {
+            if dim.text("dimension") == "time" {
+                when = dim.text("value")
+                break
+            }
+        }
+        if when == "" { continue }
+        timestamp := isoMillis(when)
+        if !finite(timestamp) { continue }
+        day := floor(timestamp / 86400000) * 86400000
+        dayKey := "" + day
+        var row = byDay.getOr(dayKey, Json {})
+        if !byDay.has(dayKey) {
+            dayList.push(day)
+        }
+        metricsObj := item.get("metrics")
+        if metricsObj.kind() == "object" {
+            for k in metricsObj.keys() {
+                nv := numericMetric(metricsObj.get(k))
+                if nv.kind() == "number" {
+                    prev := row.get(k).kind() == "number" ? row.num(k) : 0
+                    row = row.set(k, jsonValue(prev + nv.asNum()))
+                }
+            }
+        }
+        byDay.put(dayKey, row)
+    }
+
+    if dayList.length == 0 { return [] }
+    orderedDays := sorted(dayList, (a: number, b: number) => a - b)
+
+    var out: Json[] = []
+    for spec in seriesSpecs() {
+        metricKey := spec.text("metric")
+        var points: Json[] = []
+        for d in orderedDays {
+            row := byDay.getOr("" + d, Json {})
+            val := row.get(metricKey).kind() == "number" ? row.num(metricKey) : 0
+            points.push(Json { timestamp: d, value: val })
+        }
+        out.push(Json {
+            label: spec.text("label"),
+            unit: spec.text("unit"),
+            points
+        })
+    }
+    return out
+}
+
+export func metricTotals(items: Json[]) Json {
+    var out = Json {}
+    for item in items {
+        if item.kind() != "object" { continue }
+        metricsObj := item.get("metrics")
+        if metricsObj.kind() != "object" { continue }
+        for k in metricsObj.keys() {
+            nv := numericMetric(metricsObj.get(k))
+            if nv.kind() == "number" {
+                prev := out.get(k).kind() == "number" ? out.num(k) : 0
+                out = out.set(k, jsonValue(prev + nv.asNum()))
+            }
+        }
+    }
+    return out
+}

@@ -1,0 +1,159 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { primary, secondary } from "../settings/styles"
+import { hasMember } from "./transfer"
+
+func link() string {
+    return "text-xs text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50"
+}
+
+func Details(row: string, open: (resource: string) => void) {
+    confidence := jsonField(row,"confidence")
+    return (
+        <div class="flex-1 flex flex-col min-w-[220px]">
+            <div class="flex items-center flex-wrap gap-2">
+                {jsonField(row,"resourceId") != "" && jsonField(row,"accountId") != "" ? (
+                    <button class="text-base font-medium text-on-surface-secondary hover:underline text-left" onClick={() => { open(row) }}>{jsonField(row,"title")}</button>
+                ) : (<span class="text-base font-medium text-on-surface-secondary">{jsonField(row,"title")}</span>)}
+                <span class="text-xs text-on-surface-faint">{jsonField(row,"kind")}</span>
+            </div>
+            {jsonField(row,"detail") != "" ? (<p class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"detail")}</p>) : null}
+            <div class="flex flex-wrap items-center gap-1">
+                <span class={"rounded border px-1.5 text-[11px] leading-[15px] " + (confidence == "Possible" ? "border-amber-500/50 text-warning" : "border-border text-on-surface-tertiary")}>{confidence}</span>
+                <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"reason")}</span>
+            </div>
+            {jsonField(row,"failure") != "" ? (<p role="alert" class="text-xs text-danger whitespace-normal">{jsonField(row,"failure")}</p>) : null}
+            {jsonField(row,"resolution") != "" ? (<p class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"resolution")}</p>) : null}
+        </div>
+    )
+}
+
+func selectorWidth(entries: Json[]) number {
+    var width = measureText("Choose a member",14,400)
+    for member in entries { width = max(width,measureText(member.text("label"),14,400)) }
+    return width + 34
+}
+
+func Transfer(item: string, members: Json, action: string, target: string, busy: bool, pick: (id: string) => void,
+    confirm: () => void, cancel: () => void, retry: () => void) {
+    entries := members.rows("members")
+    ready := members.get("members").present()
+    allowed := !busy && hasMember(members,target)
+    return (
+        <div class="flex items-center flex-wrap gap-2">
+            {members.text("error") != "" ? (
+                <div class="flex items-center gap-2">
+                    <span class="text-xs text-danger whitespace-normal" role="alert">{members.text("error")}</span>
+                    <button class={secondary()} disabled={busy} onClick={retry}>Retry</button>
+                </div>
+            ) : (
+                <div class="flex items-center gap-2">
+                    <select id={"offboard-owner-" + item} ariaLabel="Who takes it over" value={target}
+                        pixelWidth={selectorWidth(entries)} onChange={pick} disabled={busy || !ready || entries.length == 0}
+                        class="bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm">
+                        <option value="">{!ready ? "Loading…" : entries.length == 0 ? "No members available" : "Choose a member"}</option>
+                        {entries.map((member) => (<option value={member.text("id")}>{member.text("label")}</option>))}
+                    </select>
+                    <button class={primary()} disabled={!allowed} onClick={() => { if allowed { confirm() } }}>{jsonField(action,"label")}</button>
+                </div>
+            )}
+            <button class={secondary()} onClick={cancel}>Cancel</button>
+        </div>
+    )
+}
+
+func Row(row: string, last: bool, busy: bool, transfer: Json, members: Json,
+    open: (resource: string) => void, choose: (row: string, action: string) => void, pick: (item: string, id: string) => void,
+    change: (op: string, row: string, value: string) => void) {
+    item := jsonField(row,"id")
+    handing := transfer.flag("open")
+    action := transfer.text("action")
+    target := transfer.text("target")
+    return (
+        <div class={"flex flex-wrap items-start gap-x-4 gap-y-2 px-4 py-3 shrink-0 " + (last ? "" : "border-b border-border")}>
+            <Details row={row} open={open} />
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+                {jsonField(row,"confirm") == "true" ? (
+                    <div class="flex gap-2">
+                        <button disabled={busy} class={secondary()} onClick={() => { change("matchState",row,"confirmed") }}>{"It's them"}</button>
+                        <button disabled={busy} class={secondary()} onClick={() => { change("matchState",row,"rejected") }}>Not them</button>
+                    </div>
+                ) : null}
+                {jsonField(row,"actionable") == "true" && !handing ? (
+                    <div class="flex flex-wrap items-center gap-2">
+                        {jsonSubArray(row,"actions").map((choice) => (
+                            <button disabled={busy} class={jsonField(choice,"transfer") == "true" ? secondary() : "px-3 py-1.5 text-sm font-medium rounded-lg border border-red-500/40 text-danger hover:bg-red-500/10 disabled:opacity-50"}
+                                onClick={() => { choose(row,choice) }}>{jsonField(choice,"label")}</button>
+                        ))}
+                        <button disabled={busy} class={link()} onClick={() => { change("status",row,"done") }}>Mark done</button>
+                        <button disabled={busy} class={link()} onClick={() => { change("status",row,"skipped") }}>Skip</button>
+                    </div>
+                ) : null}
+                {jsonField(row,"actionable") == "true" && handing ? (
+                    <Transfer item={item} members={members} target={target} action={action} busy={busy} pick={(id: string) => { pick(item,id) }}
+                        confirm={() => { change(jsonField(action,"id"),row,target) }} cancel={() => { choose(row,"") }}
+                        retry={() => { choose(row,action) }} />
+                ) : null}
+                {jsonField(row,"reopen") == "true" ? (<button class={link()} disabled={busy} onClick={() => { change("status",row,"open") }}>Reopen</button>) : null}
+                {busy ? (<span class="text-on-surface-faint">Working…</span>) : null}
+            </div>
+        </div>
+    )
+}
+
+func Group(group: string, busy: string, transfers: Json, members: Json,
+    open: (resource: string) => void, choose: (row: string, action: string) => void, pick: (item: string, id: string) => void,
+    change: (op: string, row: string, value: string) => void) {
+    items := jsonSubArray(group,"items")
+    return (
+        <div class="mb-5 flex flex-col shrink-0">
+            <div class="mb-2 flex gap-1 items-center">
+                <h2 class="text-sm font-semibold">{jsonField(group,"title")}</h2>
+                <span class="text-xs text-on-surface-faint">{"" + items.length}</span>
+            </div>
+            <div class="border border-border rounded-xl overflow-hidden flex flex-col">
+                {items.map((row,i) => (
+                    <Row row={row} last={i + 1 == items.length} busy={busy == jsonField(row,"id")} transfer={transfers.get(jsonField(row,"id"))}
+                        members={members} open={open} choose={choose} pick={pick} change={change} />
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func Items(view: string, busy: string, transfers: Json, members: Json, expanded: bool,
+    open: (resource: string) => void, choose: (row: string, action: string) => void, pick: (item: string, id: string) => void,
+    toggle: () => void, change: (op: string, row: string, value: string) => void) {
+    groups := jsonSubArray(view,"groups")
+    rejected := jsonSubArray(view,"rejected")
+    return (
+        <div class="flex flex-col shrink-0">
+            {groups.length == 0 ? (<p class="text-sm text-on-surface-faint">Nothing found for this person. Add the names providers know them by as aliases.</p>) : null}
+            {groups.map((group) => (
+                <Group group={group} busy={busy} transfers={transfers} members={members} open={open}
+                    choose={choose} pick={pick} change={change} />
+            ))}
+            {rejected.length > 0 ? (
+                <div class="flex flex-col mb-5 shrink-0">
+                    <button ariaExpanded={expanded} onClick={toggle} class={"self-start py-1 " + link()}>{"Not them (" + rejected.length + ")"}</button>
+                    {expanded ? (
+                        <div class="mt-2 border border-border rounded-xl overflow-hidden flex flex-col">
+                            {rejected.map((row,i) => (
+                                <div class={"px-4 py-2 flex items-center justify-between gap-3 " + (i + 1 < rejected.length ? "border-b border-border" : "")}>
+                                    <div class="flex items-center">
+                                        <span class="text-sm text-on-surface-tertiary">{jsonField(row,"title")}</span>
+                                        <span class="text-xs text-on-surface-faint">{"\u00a0· " + jsonField(row,"place")}</span>
+                                    </div>
+                                    {jsonField(view,"closed") != "true" ? (
+                                        <button disabled={busy == jsonField(row,"id")} class={link()} onClick={() => { change("matchState",row,"unconfirmed") }}>Restore</button>
+                                    ) : null}
+                                </div>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

@@ -1,0 +1,591 @@
+import { httpJson, HttpReply } from "std/http"
+import { dict, includes } from "std/collections"
+import { nextCronRun, nextCronRuns, parseCron } from "std/cron"
+import { buildAad, encrypt, uuid } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { finite } from "std/math"
+import { join, startsWith, trim, utf8Length } from "std/str"
+import { isoFromMillis, timeZones } from "std/time"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { hasDay } from "./ci_schedules"
+import { cronProblem } from "./cron_text"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { isSecretName, secretNameRule } from "./secret_names"
+import { isTrue } from "./team"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { checkWorkflow, nobodyWatching, runWorkflow, runsOf, workflowTypings } from "./workflow_run"
+
+// Workflows, the schedule each may have, and the secrets they are given.
+
+const MOST_SECRET_BYTES = 1048576
+const RUNS_SHOWN = 3
+
+func textOrNull(row: Json, column: string) Json { return row.text(column) == "" ? jsonValue(null) : row.get(column) }
+
+// The secret that signs a git webhook is only ever said to be there.
+func shown(row: Json) Json {
+    return Json {
+        id: row.get("id"), organizationId: row.get("organization_id"), name: row.get("name"), description: row.get("description"), source: row.text("source"),
+        trigger: jsonColumn(row, "trigger"), metricDefs: jsonColumn(row, "metric_defs"), enabled: isTrue(row, "enabled"),
+        webhookToken: textOrNull(row, "webhook_token"), hasWebhookSecret: row.text("webhook_secret") != "",
+        gitLastSha: textOrNull(row, "git_last_sha"), budgetLastFiredKey: textOrNull(row, "budget_last_fired_key"),
+        nextRunAt: timeOrNull(row, "next_run_at"), lastRunAt: timeOrNull(row, "last_run_at"),
+        createdByUserId: textOrNull(row, "created_by_user_id"), sourceAuthorUserId: textOrNull(row, "source_author_user_id"),
+        syncVersion: row.num("sync_version"), deletedAt: timeOrNull(row, "deleted_at"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func workflowRow(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT * FROM workflows WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+func gone(id: string) Outcome { return refused(404, "Workflow not found: " + id) }
+
+// ---------------------------------------------------------------------------
+// Triggers
+// ---------------------------------------------------------------------------
+
+struct Checked {
+    value: Json
+    status: number
+    problem: string
+}
+
+func wrong(problem: string) Checked { return Checked { value: Json {}, status: 400, problem } }
+
+func right(value: Json) Checked { return Checked { value, status: 200, problem: "" } }
+
+func cronTrigger(raw: Json) Checked {
+    line := trim(raw.text("expression"))
+    if line == "" { return wrong("A cron trigger needs an expression (5 fields, e.g. '0 9 * * 1').") }
+    problem := cronProblem(line)
+    if problem != "" { return wrong("Invalid cron expression: " + problem) }
+    given := raw.get("timezone")
+    if given.present() && given.kind() != "string" { return wrong("`timezone` must be a string or null.") }
+    zone := trim(given.asText())
+    if zone != "" && !includes(timeZones(), zone) { return wrong("Unknown timezone \"" + zone + "\"; use an IANA name like \"Europe/London\".") }
+    out := Json { kind: "cron", expression: line }
+    return right(zone != "" ? out.set("timezone", jsonValue(zone)) : out)
+}
+
+// The watcher makes tokens for whatever installation is stored here, so one
+// that isn't this organization's would read somebody else's repository.
+func gitTrigger(services: ApiServices, orgId: string, raw: Json) Checked {
+    for key in ["provider", "repo", "branch"] { if raw.get(key).present() && raw.get(key).kind() != "string" { return wrong("Git trigger " + key + " must be a string.") } }
+    if raw.get("events").present() {
+        if raw.get("events").kind() != "array" { return wrong("Git trigger events must be a list of event names.") }
+        for event in raw.rows("events") { if event.kind() != "string" { return wrong("Git trigger events must be a list of event names.") } }
+    }
+    installation := raw.get("installationId")
+    if installation.present() {
+        mine := installation.kind() == "number" ? findRow(services.db, "SELECT id FROM github_installations WHERE organization_id = $1 AND installation_id = $2 AND deleted_at IS NULL", [jsonValue(orgId), installation]).row : Json {}
+        if mine.text("id") == "" { return wrong("GitHub installation " + (installation.kind() == "string" ? installation.asText() : installation.encode()) + " is not connected to this organization. Connect GitHub and pick a repository from its list.") }
+    }
+    return right(raw)
+}
+
+func budgetTrigger(services: ApiServices, orgId: string, raw: Json) Checked {
+    if raw.text("budgetId") == "" { return wrong("A budget trigger needs a budgetId. Call list_budgets to find one.") }
+    if findRow(services.db, "SELECT id FROM budgets WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [raw.get("budgetId"), jsonValue(orgId)]).row.text("id") == "" {
+        return Checked { value: Json {}, status: 404, problem: "Budget not found: " + raw.text("budgetId") }
+    }
+    percent := raw.get("percent").present() ? raw.get("percent") : jsonValue(100)
+    if percent.kind() != "number" || !(percent.asNum() > 0) { return wrong("Budget trigger percent must be greater than 0.") }
+    metric := raw.get("metric").present() ? raw.get("metric") : jsonValue("actual")
+    if !includes(["actual", "forecast"], metric.asText()) { return wrong("Budget trigger metric must be \"actual\" or \"forecast\".") }
+    return right(Json { kind: "budget", budgetId: raw.get("budgetId"), percent, metric })
+}
+
+func triggerFrom(services: ApiServices, orgId: string, raw: Json) Checked {
+    return match raw.text("kind") {
+        "manual" => right(raw),
+        "cron" => cronTrigger(raw),
+        "git" => gitTrigger(services, orgId, raw),
+        "budget" => budgetTrigger(services, orgId, raw),
+        _ => wrong("trigger.kind must be one of: manual, cron, git, budget"),
+    }
+}
+
+// Looking for the next run of a line no day matches, like 30 February, throws
+// what cannot be caught here.
+func everRuns(trigger: Json, after: number) bool {
+    line := trigger.text("expression")
+    return trigger.text("kind") == "cron" && (match parseCron(line) { ok(_) => true, err(_) => false }) && hasDay(line, after)
+}
+
+// When a cron trigger runs next, or "" when it never does.
+export func computeNextCronIso(trigger: Json, enabled: bool, stamp: number) string {
+    if !enabled || !everRuns(trigger, stamp * 1000) { return "" }
+    at := nextCronRun(trigger.text("expression"), stamp * 1000, trigger.text("timezone") != "" ? trigger.text("timezone") : "UTC")
+    return finite(at) && at > 0 ? isoFromMillis(at) : ""
+}
+
+func scheduleOf(services: ApiServices, row: Json) Json {
+    trigger := jsonColumn(row, "trigger")
+    if trigger.text("kind") != "cron" { return jsonValue(null) }
+    var next: string[] = []
+    if everRuns(trigger, currentMillis(services)) {
+        for at in nextCronRuns(trigger.text("expression"), RUNS_SHOWN, currentMillis(services), trigger.text("timezone") != "" ? trigger.text("timezone") : "UTC") { next.push(isoFromMillis(at)) }
+    }
+    return Json {
+        expression: trigger.get("expression"), timezone: textOrNull(trigger, "timezone"), enabled: isTrue(row, "enabled"),
+        lastRunAt: timeOrNull(row, "last_run_at"), nextRunAt: timeOrNull(row, "next_run_at"), nextRuns: next
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secrets
+// ---------------------------------------------------------------------------
+
+func secretShown(row: Json) Json {
+    return Json {
+        id: row.get("id"), name: row.get("name"), description: row.get("description"),
+        hasValue: row.text("encrypted_value") != "" && row.text("encrypted_value_iv") != "",
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func secretRow(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT * FROM workflow_secrets WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+func secretGone(id: string) Outcome { return refused(404, "Workflow secret not found: " + id) }
+
+func assignedTo(services: ApiServices, orgId: string, workflowId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[workflows] secrets", "SELECT s.* FROM workflow_secret_assignments a JOIN workflow_secrets s ON s.id = a.secret_id WHERE a.workflow_id = $1 AND s.organization_id = $2 ORDER BY s.name", [jsonValue(workflowId), jsonValue(orgId)]) { out.push(secretShown(row)) }
+    return out
+}
+
+func idsOf(rows: Json[]) string[] {
+    var out: string[] = []
+    for row in rows { out.push(row.text("id")) }
+    return out
+}
+
+// `secrets.a` is either a value or holds others, so one run cannot be given
+// both `a` and `a.b`.
+func clash(names: string[]) string {
+    for name in names {
+        for other in names { if startsWith(name, other + ".") { return "Workflow secret names \"" + other + "\" and \"" + name + "\" cannot coexist." } }
+    }
+    return ""
+}
+
+// A list of secret ids, each once and each the organization's own.
+func secretsFrom(services: ApiServices, orgId: string, raw: Json, shape: string) Checked {
+    if raw.kind() != "array" { return wrong(shape) }
+    seen := dict<bool>()
+    var ids: string[] = []
+    for id in raw.list() {
+        if id.kind() != "string" { return wrong(shape) }
+        if seen.has(id.asText()) { continue }
+        seen.put(id.asText(), true)
+        ids.push(id.asText())
+    }
+    if ids.length == 0 { return right(jsonValue(ids)) }
+    var marks: string[] = []
+    var args: Json[] = [jsonValue(orgId)]
+    for id in ids {
+        args.push(jsonValue(id))
+        marks.push("$" + args.length)
+    }
+    found := findRows(services.db, "SELECT id, name FROM workflow_secrets WHERE organization_id = $1 AND id IN (" + join(marks, ", ") + ")", args)
+    if found.problem != "" { return Checked { value: Json {}, status: 500, problem: "Could not read the workflow secrets" } }
+    if found.rows.length != ids.length { return Checked { value: Json {}, status: 404, problem: "One or more workflow secrets do not exist in this organization." } }
+    var names: string[] = []
+    for row in found.rows { names.push(row.text("name")) }
+    conflict := clash(names)
+    return conflict != "" ? Checked { value: Json {}, status: 409, problem: conflict } : right(jsonValue(ids))
+}
+
+func assignIn(batch: Batch, workflowId: string, ids: Json) void {
+    changeIn(batch, "DELETE FROM workflow_secret_assignments WHERE workflow_id = $1", [jsonValue(workflowId)])
+    for id in ids.list() { changeIn(batch, "INSERT INTO workflow_secret_assignments (workflow_id, secret_id) VALUES ($1, $2)", [jsonValue(workflowId), id]) }
+}
+
+func sameIds(a: Json, held: string[]) bool {
+    if a.list().length != held.length { return false }
+    for id in a.list() { if !includes(held, id.asText()) { return false } }
+    return true
+}
+
+func readsSecrets(ctx: RouteContext) bool { return hasPermission(ctx.principal, "secrets:read") }
+
+func noSecrets() HttpReply { return jsonError(403, "Insufficient permissions: secrets:read required") }
+
+func auditAssigned(ctx: RouteContext, orgId: string, id: string, ids: Json) void {
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "workflow.secrets_assign", "workflow", id, Json { secretIds: ids })
+}
+
+// ---------------------------------------------------------------------------
+// Saving a workflow
+// ---------------------------------------------------------------------------
+
+func bodyProblem(body: Json) string {
+    for key in ["name", "source"] { if body.get(key).present() && body.get(key).kind() != "string" { return key + " must be a string." } }
+    for key in ["description", "webhookSecret"] { if body.get(key).present() && body.get(key).kind() != "string" { return key + " must be a string or null." } }
+    if body.get("enabled").present() && body.get("enabled").kind() != "boolean" { return "enabled must be a boolean." }
+    if body.get("trigger").present() && body.get("trigger").kind() != "object" { return "trigger must be an object." }
+    if body.get("metrics").present() {
+        if body.get("metrics").kind() != "array" { return "metrics must be an array." }
+        for metric in body.rows("metrics") { if metric.kind() != "object" { return "Each metric definition must be an object." } }
+    }
+    return ""
+}
+
+// `existing` is the stored row, or an empty object for a new workflow. Only a
+// change to what runs makes later runs act for whoever saved it.
+func save(services: ApiServices, orgId: string, existing: Json, body: Json, userId: string) Outcome {
+    isNew := existing.text("id") == ""
+    id := isNew ? uuid() : existing.text("id")
+    problem := bodyProblem(body)
+    if problem != "" { return refused(400, problem) }
+    var secrets = jsonValue(null)
+    if body.get("secretIds").present() {
+        chosen := secretsFrom(services, orgId, body.get("secretIds"), "secretIds must be an array of strings.")
+        if chosen.problem != "" { return refused(chosen.status, chosen.problem) }
+        secrets = chosen.value
+    }
+    before := isNew ? Json { kind: "manual" } : jsonColumn(existing, "trigger")
+    // One that was saved stays as it is, even if its budget has gone since.
+    trigger := body.get("trigger").present() ? triggerFrom(services, orgId, body.get("trigger")) : right(before)
+    if trigger.problem != "" { return refused(trigger.status, trigger.problem) }
+
+    held := isNew ? [] : idsOf(assignedTo(services, orgId, id))
+    enabled := body.get("enabled").present() ? body.flag("enabled") : isNew || isTrue(existing, "enabled")
+    source := body.get("source").present() ? body.text("source") : existing.text("source")
+    name := trim(body.text("name")) != "" ? trim(body.text("name")) : (isNew ? "Untitled workflow" : existing.text("name"))
+    metrics := body.get("metrics").present() ? body.get("metrics") : (isNew ? jsonValue([]) : jsonColumn(existing, "metric_defs"))
+    var signing = existing.text("webhook_secret")
+    if body.get("webhookSecret").exists() { signing = trim(body.text("webhookSecret")) }
+    // Kept when the trigger changes, so going back to git needs no new address.
+    var token = existing.text("webhook_token")
+    if token == "" && trigger.value.text("kind") == "git" { token = uuid() }
+    next := computeNextCronIso(trigger.value, enabled, currentMillis(services) / 1000)
+    runsDifferently := isNew || source != existing.text("source") || !trigger.value.equivalent(before) || (secrets.present() && !sameIds(secrets, held))
+    author := runsDifferently ? userId : existing.text("source_author_user_id")
+    orNull := (text: string) => text == "" ? jsonValue(null) : jsonValue(text)
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    values := [
+        jsonValue(id), jsonValue(orgId), jsonValue(name), body.get("description").present() ? body.get("description") : (isNew ? jsonValue(null) : existing.get("description")), jsonValue(source),
+        jsonValue(trigger.value.encode()), jsonValue(metrics.encode()), jsonValue(enabled), orNull(token), orNull(signing), orNull(next), orNull(author), now
+    ]
+    failed := together(services.db, (batch: Batch) => {
+        if isNew {
+            values.push(orNull(userId))
+            changeIn(batch, "INSERT INTO workflows (id, organization_id, name, description, source, trigger, metric_defs, enabled, webhook_token, webhook_secret, next_run_at, source_author_user_id, created_at, updated_at, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14)", values)
+        } else {
+            changeIn(batch, "UPDATE workflows SET name = $3, description = $4, source = $5, trigger = $6, metric_defs = $7, enabled = $8, webhook_token = $9, webhook_secret = $10, next_run_at = $11, source_author_user_id = $12, updated_at = $13 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", values)
+        }
+        if secrets.present() { assignIn(batch, id, secrets) }
+    })
+    if failed != "" { return broken("[workflows] save", failed) }
+    row := workflowRow(services, orgId, id)
+    return row.text("id") == "" ? gone(id) : done(row)
+}
+
+func saveFrom(ctx: RouteContext, isNew: bool) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Body must be a JSON object.") }
+    choosing := body.get("secretIds").present()
+    if choosing && !readsSecrets(ctx) { return noSecrets() }
+    id := isNew ? "" : paramOf(ctx, "id")
+    if !isNew && !choosing && !readsSecrets(ctx) && assignedTo(ctx.services, orgId, id).length > 0 { return noSecrets() }
+    existing := isNew ? Json {} : workflowRow(ctx.services, orgId, id)
+    if !isNew && existing.text("id") == "" { return refusal(gone(id)) }
+    saved := save(ctx.services, orgId, existing, body, ctx.principal.userId)
+    if saved.problem != "" { return refusal(saved) }
+    if choosing { auditAssigned(ctx, orgId, saved.value.text("id"), body.get("secretIds")) }
+    return httpJson(isNew ? 201 : 200, shown(saved.value), Json {})
+}
+
+func setSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    body := ctx.bodyJson
+    if body.kind() != "object" || body.get("expression").kind() != "string" { return jsonError(400, "Body must be JSON with an `expression` string.") }
+    if body.get("enabled").exists() && body.get("enabled").kind() != "boolean" { return jsonError(400, "`enabled` must be a boolean.") }
+    if body.get("timezone").present() && body.get("timezone").kind() != "string" { return jsonError(400, "`timezone` must be a string or null.") }
+    if !readsSecrets(ctx) && assignedTo(ctx.services, orgId, id).length > 0 { return noSecrets() }
+    existing := workflowRow(ctx.services, orgId, id)
+    if existing.text("id") == "" { return refusal(gone(id)) }
+    change := Json { trigger: Json { kind: "cron", expression: body.get("expression"), timezone: body.get("timezone").present() ? body.get("timezone") : jsonValue(null) } }
+    saved := save(ctx.services, orgId, existing, body.get("enabled").exists() ? change.set("enabled", body.get("enabled")) : change, ctx.principal.userId)
+    return saved.problem != "" ? refusal(saved) : httpJson(200, Json { schedule: scheduleOf(ctx.services, saved.value) }, Json {})
+}
+
+func clearSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    existing := workflowRow(ctx.services, orgId, paramOf(ctx, "id"))
+    if existing.text("id") == "" { return refusal(gone(paramOf(ctx, "id"))) }
+    if jsonColumn(existing, "trigger").text("kind") == "cron" {
+        saved := save(ctx.services, orgId, existing, Json { trigger: Json { kind: "manual" } }, ctx.principal.userId)
+        if saved.problem != "" { return refusal(saved) }
+    }
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func assign(ctx: RouteContext) HttpReply {
+    if !readsSecrets(ctx) { return noSecrets() }
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    shape := "Body must include a secretIds string array."
+    if ctx.bodyJson.get("secretIds").kind() != "array" { return jsonError(400, shape) }
+    for item in ctx.bodyJson.rows("secretIds") { if item.kind() != "string" { return jsonError(400, shape) } }
+    existing := workflowRow(ctx.services, orgId, id)
+    if existing.text("id") == "" { return refusal(gone(id)) }
+    saved := save(ctx.services, orgId, existing, Json { secretIds: ctx.bodyJson.get("secretIds") }, ctx.principal.userId)
+    if saved.problem != "" { return refusal(saved) }
+    secrets := assignedTo(ctx.services, orgId, id)
+    auditAssigned(ctx, orgId, id, jsonValue(idsOf(secrets)))
+    // In the order they were given, unlike the secrets themselves.
+    var ids: string[] = []
+    for item in ctx.bodyJson.rows("secretIds") { if !includes(ids, item.asText()) { ids.push(item.asText()) } }
+    return httpJson(200, Json { secretIds: ids, secrets }, Json {})
+}
+
+func metricShown(row: Json) Json {
+    return Json {
+        id: row.get("id"), organizationId: row.get("organization_id"), workflowId: row.get("workflow_id"), key: row.get("key"), label: row.get("label"), unit: textOrNull(row, "unit"),
+        value: row.text("value_json") != "" ? readJson(row.text("value_json")) : jsonValue(null), syncVersion: row.num("sync_version"), deletedAt: jsonValue(null), updatedAt: timeOrNull(row, "updated_at")
+    }.set("type", row.get("type"))
+}
+
+// ---------------------------------------------------------------------------
+// Writing secrets
+// ---------------------------------------------------------------------------
+
+func describedAs(value: Json) Json { return trim(value.asText()) == "" ? jsonValue(null) : jsonValue(trim(value.asText())) }
+
+// `id` is "" for a new one. Names are checked and taken in one turn, or two
+// people could each be told that theirs is free.
+func writeSecret(services: ApiServices, orgId: string, id: string, body: Json) Outcome {
+    if id != "" && secretRow(services, orgId, id).text("id") == "" { return secretGone(id) }
+    naming := body.get("name").exists()
+    name := trim(body.text("name"))
+    if naming && !isSecretName(name) { return refused(400, secretNameRule()) }
+    at := id != "" ? id : uuid()
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    var conflict = ""
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "workflow-secrets:" + orgId)
+        if naming {
+            for row in rowsIn(batch, "SELECT id, name FROM workflow_secrets WHERE organization_id = $1", [jsonValue(orgId)]) {
+                other := row.text("name")
+                if conflict == "" && row.text("id") != id && (other == name || startsWith(other, name + ".") || startsWith(name, other + ".")) { conflict = other }
+            }
+            if conflict != "" { return }
+        }
+        if id == "" {
+            changeIn(batch, "INSERT INTO workflow_secrets (id, organization_id, name, description, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)", [jsonValue(at), jsonValue(orgId), jsonValue(name), describedAs(body.get("description")), now])
+            return
+        }
+        if naming { changeIn(batch, "UPDATE workflow_secrets SET name = $1, updated_at = $2 WHERE id = $3", [jsonValue(name), now, jsonValue(id)]) }
+        if body.get("description").exists() { changeIn(batch, "UPDATE workflow_secrets SET description = $1, updated_at = $2 WHERE id = $3", [describedAs(body.get("description")), now, jsonValue(id)]) }
+    })
+    if conflict != "" { return refused(409, "Workflow secret \"" + name + "\" conflicts with existing secret \"" + conflict + "\".") }
+    if alreadyThere(problem) { return refused(409, "A workflow secret with that name already exists.") }
+    if problem != "" { return broken("[workflow secrets] save", problem) }
+    return done(secretRow(services, orgId, at))
+}
+
+func secretBody(ctx: RouteContext, isNew: bool) string {
+    body := ctx.bodyJson
+    if isNew && body.get("name").kind() != "string" { return "Body must include a name string." }
+    if !body.get("name").exists() && !body.get("description").exists() { return "Body must include name or description." }
+    if body.get("name").exists() && body.get("name").kind() != "string" { return "name must be a string." }
+    return body.get("description").present() && body.get("description").kind() != "string" ? "description must be a string or null." : ""
+}
+
+func saveSecret(ctx: RouteContext, isNew: bool) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    problem := secretBody(ctx, isNew)
+    if problem != "" { return jsonError(400, problem) }
+    saved := writeSecret(ctx.services, orgId, isNew ? "" : paramOf(ctx, "id"), ctx.bodyJson)
+    if saved.problem != "" { return refusal(saved) }
+    out := secretShown(saved.value)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, isNew ? "workflow_secret.create" : "workflow_secret.update", "workflow_secret", out.text("id"), isNew ? Json { name: out.get("name") } : Json { name: out.get("name"), hasValue: out.get("hasValue") })
+    return httpJson(isNew ? 201 : 200, out, Json {})
+}
+
+func saveValue(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    value := ctx.bodyJson.get("value")
+    if value.kind() != "string" { return jsonError(400, "Body must include a value string.") }
+    if value.asText() == "" || utf8Length(value.asText()) > MOST_SECRET_BYTES { return jsonError(400, "Secret value must be between 1 byte and 1 MiB.") }
+    if secretRow(ctx.services, orgId, id).text("id") == "" { return refusal(secretGone(id)) }
+    kept := match encrypt(value.asText(), ctx.services.encryptionKey, buildAad("workflowSecret", id, "value")) {
+        err(e) => e.message != "" ? e.message : "It could not be encrypted",
+        ok(sealed) => findRow(ctx.db, "UPDATE workflow_secrets SET encrypted_value = $1, encrypted_value_iv = $2, updated_at = $3 WHERE id = $4 AND organization_id = $5 RETURNING id", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv), jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(id), jsonValue(orgId)]).problem,
+    }
+    if kept != "" { return refusal(broken("[workflow secrets] value", kept)) }
+    out := secretShown(secretRow(ctx.services, orgId, id))
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "workflow_secret.value_write", "workflow_secret", id, Json { name: out.get("name") })
+    return httpJson(200, out, Json {})
+}
+
+func deleteSecret(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    existing := secretRow(ctx.services, orgId, id)
+    if existing.text("id") == "" { return refusal(secretGone(id)) }
+    problem := together(ctx.db, (batch: Batch) => {
+        changeIn(batch, "DELETE FROM workflow_secret_assignments WHERE secret_id = $1", [jsonValue(id)])
+        changeIn(batch, "DELETE FROM workflow_secrets WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    })
+    if problem != "" { return refusal(broken("[workflow secrets] delete", problem)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "workflow_secret.delete", "workflow_secret", id, Json { name: existing.get("name"), hadValue: secretShown(existing).get("hasValue") })
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId" + path, auth: "org", permission, handler }
+}
+
+// The workflow in the address, or a 404.
+func onWorkflow(ctx: RouteContext, use: async (row: Json) => HttpReply) HttpReply {
+    row := workflowRow(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+    return row.text("id") == "" ? jsonError(404, "Not found") : use(row)
+}
+
+func each(rows: Json[], show: (row: Json) => Json) HttpReply {
+    var out: Json[] = []
+    for row in rows { out.push(show(row)) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+export func workflowRoutes() Route[] {
+    return [
+        route("GET", "/workflow-secrets", "secrets:read", (ctx: RouteContext) => each(rowsOrLog(ctx.db, "[workflow secrets]", "SELECT * FROM workflow_secrets WHERE organization_id = $1 ORDER BY name", [jsonValue(paramOf(ctx, "orgId"))]), secretShown)),
+        route("POST", "/workflow-secrets", "secrets:write", (ctx: RouteContext) => saveSecret(ctx, true)),
+        route("PATCH", "/workflow-secrets/:id", "secrets:write", (ctx: RouteContext) => saveSecret(ctx, false)),
+        route("DELETE", "/workflow-secrets/:id", "secrets:write", (ctx: RouteContext) => deleteSecret(ctx)),
+        route("PUT", "/workflow-secrets/:id/value", "secrets:write", (ctx: RouteContext) => saveValue(ctx)),
+        route("GET", "/workflows", "workflows:read", (ctx: RouteContext) => each(rowsOrLog(ctx.db, "[workflows]", "SELECT * FROM workflows WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY updated_at DESC", [jsonValue(paramOf(ctx, "orgId"))]), shown)),
+        route("POST", "/workflows", "workflows:write", (ctx: RouteContext) => saveFrom(ctx, true)),
+        route("GET", "/workflows/:id", "workflows:read", (ctx: RouteContext) => onWorkflow(ctx, (row: Json) => httpJson(200, shown(row), Json {}))),
+        route("PUT", "/workflows/:id", "workflows:write", (ctx: RouteContext) => saveFrom(ctx, false)),
+        route("DELETE", "/workflows/:id", "workflows:write", (ctx: RouteContext) => {
+            id := paramOf(ctx, "id")
+            removed := findRow(ctx.db, "UPDATE workflows SET deleted_at = $1, updated_at = $1 WHERE id = $2 AND organization_id = $3 AND deleted_at IS NULL RETURNING id", [jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(id), jsonValue(paramOf(ctx, "orgId"))])
+            if removed.problem != "" { return refusal(broken("[workflows] delete", removed.problem)) }
+            return removed.row.text("id") == "" ? refusal(gone(id)) : httpJson(200, Json { ok: true }, Json {})
+        }),
+        route("POST", "/workflows/:id/check", "workflows:read", (ctx: RouteContext) => {
+            if !readsSecrets(ctx) { return noSecrets() }
+            return onWorkflow(ctx, (row: Json) => {
+                wf := shown(row)
+                checked := checkWorkflow(ctx.services, paramOf(ctx, "orgId"), wf, ctx.bodyJson.get("source").kind() == "string" ? ctx.bodyJson.text("source") : wf.text("source"))
+                return checked.problem != "" ? jsonError(500, checked.problem) : httpJson(200, checked.value, Json {})
+            })
+        }),
+        route("GET", "/workflows/:id/typings", "workflows:read", (ctx: RouteContext) => {
+            if !readsSecrets(ctx) { return noSecrets() }
+            return onWorkflow(ctx, (row: Json) => {
+                written := workflowTypings(ctx.services, paramOf(ctx, "orgId"), shown(row), includes(["1", "true"], ctx.req.queryParam("enrich")))
+                return written.problem != "" ? jsonError(500, written.problem) : httpJson(200, Json { dts: written.value }, Json {})
+            })
+        }),
+        route("GET", "/workflows/:id/metrics", "workflows:read", (ctx: RouteContext) => onWorkflow(ctx, (row: Json) => each(rowsOrLog(ctx.db, "[workflows] metrics", "SELECT *, CAST(value AS TEXT) AS value_json FROM workflow_metrics WHERE workflow_id = $1 AND deleted_at IS NULL", [row.get("id")]), metricShown))),
+        route("POST", "/workflows/:id/run", "workflows:write", (ctx: RouteContext) => onWorkflow(ctx, (row: Json) => {
+            if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+            ran := runWorkflow(ctx.services, paramOf(ctx, "orgId"), row.text("id"), "manual", ctx.principal.userId, jsonValue(null), nobodyWatching())
+            return ran.problem != "" ? jsonError(500, ran.problem) : httpJson(200, Json { runId: ran.runId, result: ran.result }, Json {})
+        })),
+        route("GET", "/workflows/:id/runs", "workflows:read", (ctx: RouteContext) => onWorkflow(ctx, (row: Json) => httpJson(200, jsonValue(runsOf(ctx.services, row.text("id"))), Json {}))),
+        route("GET", "/workflows/:id/schedule", "workflows:read", (ctx: RouteContext) => onWorkflow(ctx, (row: Json) => httpJson(200, Json { schedule: scheduleOf(ctx.services, row) }, Json {}))),
+        route("PUT", "/workflows/:id/schedule", "workflows:write", (ctx: RouteContext) => setSchedule(ctx)),
+        route("DELETE", "/workflows/:id/schedule", "workflows:write", (ctx: RouteContext) => clearSchedule(ctx)),
+        route("GET", "/workflows/:id/secrets", "secrets:read", (ctx: RouteContext) => {
+            id := paramOf(ctx, "id")
+            if workflowRow(ctx.services, paramOf(ctx, "orgId"), id).text("id") == "" { return refusal(gone(id)) }
+            secrets := assignedTo(ctx.services, paramOf(ctx, "orgId"), id)
+            return httpJson(200, Json { secretIds: idsOf(secrets), secrets }, Json {})
+        }),
+        route("PUT", "/workflows/:id/secrets", "workflows:write", (ctx: RouteContext) => assign(ctx))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { Plugin, HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    // 6 January 2026.
+    const STAMP = 1767654000
+
+    func lab() ApiServices {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org'), ('other', 'Other')",
+            "INSERT INTO users (id, email) VALUES ('ann', 'ann@example.test'), ('ben', 'ben@example.test')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        return ApiServices { db, production: false, encryptionKey: generateKey(), sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins: dict<Plugin>(), nowSec: () => STAMP }
+    }
+
+    func made(services: ApiServices, body: Json) Json {
+        saved := save(services, "o", Json {}, body, "ann")
+        assertEq(saved.problem, "")
+        return saved.value
+    }
+
+    [test]
+    func a_schedule_no_day_matches_is_kept_and_never_runs() {
+        services := lab()
+        defer sqlClose(services.db)
+        never := made(services, Json { trigger: Json { kind: "cron", expression: "0 0 30 2 *" } })
+        assert(!never.get("next_run_at").present())
+        assertEq(scheduleOf(services, never).rows("nextRuns").length, 0)
+        leapDay := made(services, Json { trigger: Json { kind: "cron", expression: "0 0 29 2 *" } })
+        assertEq(scheduleOf(services, leapDay).rows("nextRuns")[0].asText(), "2028-02-29T00:00:00.000Z")
+    }
+
+    [test]
+    func an_unknown_secret_saves_nothing() {
+        services := lab()
+        defer sqlClose(services.db)
+        mine := writeSecret(services, "o", "", Json { name: "TOKEN" }).value.text("id")
+        theirs := writeSecret(services, "other", "", Json { name: "TOKEN" }).value.text("id")
+        flow := made(services, Json { name: "Before", secretIds: [mine] })
+        refusedFor := save(services, "o", flow, Json { name: "After", secretIds: [mine, theirs] }, "ann")
+        assertEq(refusedFor.status, 404)
+        assertEq(workflowRow(services, "o", flow.text("id")).text("name"), "Before")
+        assertEq(assignedTo(services, "o", flow.text("id")).length, 1)
+    }
+
+    [test]
+    func the_author_changes_only_with_what_runs() {
+        services := lab()
+        defer sqlClose(services.db)
+        flow := made(services, Json { source: "a", trigger: Json { kind: "git", repo: "a/b" } })
+        renamed := save(services, "o", flow, Json { name: "New", trigger: Json { repo: "a/b", kind: "git" } }, "ben").value
+        assertEq(renamed.text("source_author_user_id"), "ann")
+        edited := save(services, "o", renamed, Json { source: "b" }, "ben").value
+        assertEq(edited.text("source_author_user_id"), "ben")
+        // The address a repository was given still works after a detour.
+        manual := save(services, "o", edited, Json { trigger: Json { kind: "manual" } }, "ben").value
+        assertEq(manual.text("webhook_token"), flow.text("webhook_token"))
+    }
+
+    [test]
+    func a_secret_name_cannot_hold_and_be_held() {
+        services := lab()
+        defer sqlClose(services.db)
+        first := writeSecret(services, "o", "", Json { name: "stripe.key" })
+        assertEq(writeSecret(services, "o", "", Json { name: "stripe" }).status, 409)
+        assertEq(writeSecret(services, "o", "", Json { name: "stripe.key" }).status, 409)
+        assertEq(writeSecret(services, "o", first.value.text("id"), Json { name: "stripe" }).problem, "")
+    }
+}

@@ -1,0 +1,116 @@
+import { jsonValue } from "std/json"
+import { split, trim, startsWith, len, substring } from "std/str"
+import { finite, round, max, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+
+func unescapeLabelValue(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            out = out + substring(raw, i + 1, i + 2)
+            i = i + 2
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+export func parsePrometheusText(body: string) Json[] {
+    var samples: Json[] = []
+    for rawLine in split(body, "\n") {
+        line := trim(rawLine)
+        if line == "" || startsWith(line, "#") { continue }
+        matches := findMatches("^([a-zA-Z_:][a-zA-Z0-9_:]*)(\\{(.*)\\})?\\s+(\\S+)(\\s+\\d+)?$", "", line).list()
+        if matches.length == 0 { continue }
+        parts := matches[0].list()
+        if parts.length < 5 { continue }
+        name := parts[1].asText()
+        labelsRaw := parts[3].kind() == "string" ? parts[3].asText() : ""
+        val := parseNumber(parts[4].asText())
+        if !finite(val) { continue }
+        var labels = Json {}
+        if labelsRaw != "" {
+            pairs := findMatches("([a-zA-Z_][a-zA-Z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\"", "", labelsRaw).list()
+            for pair in pairs {
+                p := pair.list()
+                if p.length >= 3 {
+                    labels = labels.set(p[1].asText(), jsonValue(unescapeLabelValue(p[2].asText())))
+                }
+            }
+        }
+        samples.push(Json { name, labels, value: val })
+    }
+    return samples
+}
+
+export func databaseMetricPicks() Json[] {
+    return [
+        Json { name: "astra_billing_report_tenant_requests_total:rate1m", label: "Requests", unit: "req/s", scale: 1 },
+        Json { name: "astra_cql_org_apache_cassandra_metrics_Client_connectedNativeClients:rate1m", label: "CQL connections", unit: "connections", scale: 1 },
+        Json { name: "astra_db_read_latency_seconds_P99:rate1m", label: "Read latency p99", unit: "ms", scale: 1000 },
+        Json { name: "astra_db_read_latency_seconds_P50:rate1m", label: "Read latency p50", unit: "ms", scale: 1000 },
+        Json { name: "astra_db_write_latency_seconds_P99:rate1m", label: "Write latency p99", unit: "ms", scale: 1000 },
+        Json { name: "astra_db_write_latency_seconds_P50:rate1m", label: "Write latency p50", unit: "ms", scale: 1000 },
+        Json { name: "astra_db_range_latency_seconds_P99:rate1m", label: "Range read latency p99", unit: "ms", scale: 1000 },
+        Json { name: "astra_db_read_requests_failures:rate1m", label: "Read failures", unit: "/s", scale: 1 },
+        Json { name: "astra_db_write_requests_failures:rate1m", label: "Write failures", unit: "/s", scale: 1 },
+        Json { name: "astra_db_read_requests_timeouts:rate1m", label: "Read timeouts", unit: "/s", scale: 1 },
+        Json { name: "astra_db_write_requests_timeouts:rate1m", label: "Write timeouts", unit: "/s", scale: 1 },
+        Json { name: "astra_db_rate_limited_requests:rate1m", label: "Rate-limited requests", unit: "/s", scale: 1 },
+        Json { name: "astra_db_read_failure_tombstone:rate1m", label: "Tombstone read failures", unit: "/s", scale: 1 }
+    ]
+}
+
+export func pcuMetricPicks() Json[] {
+    return [
+        Json { name: "astra_pcu_group_cpu_utilization", label: "CPU utilization", unit: "%", scale: 1 },
+        Json { name: "astra_pcu_group_cache_utilization", label: "Cache utilization", unit: "%", scale: 1 },
+        Json { name: "astra_pcu_group_read_latency_ms", label: "Read latency (median)", unit: "ms", scale: 1 },
+        Json { name: "astra_pcu_group_actual_pcu", label: "PCUs in use", unit: "PCU", scale: 1 },
+        Json { name: "astra_pcu_group_current_rcu", label: "Reserved capacity units in use", unit: "RCU", scale: 1 },
+        Json { name: "astra_pcu_group_current_hcu", label: "Hourly capacity units in use", unit: "HCU", scale: 1 },
+        Json { name: "astra_pcu_group_reserved_pcu_count", label: "Reserved PCUs", unit: "PCU", scale: 1 },
+        Json { name: "astra_pcu_group_max_pcu_count", label: "Maximum PCUs", unit: "PCU", scale: 1 }
+    ]
+}
+
+export func samplesToSeries(samples: Json[], picks: Json[], nowMs: number) Json[] {
+    var out: Json[] = []
+    for pick in picks {
+        pickName := pick.text("name")
+        var values: number[] = []
+        for s in samples {
+            if s.text("name") == pickName {
+                values.push(s.num("value"))
+            }
+        }
+        if values.length == 0 { continue }
+        isLatency := pick.text("unit") == "ms"
+        var combined = values[0]
+        if isLatency {
+            for v in values {
+                combined = max(combined, v)
+            }
+        } else {
+            combined = 0
+            for v in values {
+                combined = combined + v
+            }
+        }
+        scale := pick.get("scale").kind() == "number" ? pick.num("scale") : 1
+        out.push(Json {
+            label: pick.text("label"),
+            unit: pick.text("unit"),
+            points: [Json {
+                timestamp: nowMs,
+                value: round(combined * scale * 1000) / 1000
+            }]
+        })
+    }
+    return out
+}

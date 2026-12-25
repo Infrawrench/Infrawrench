@@ -1,0 +1,84 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, substring, len, toBase64 } from "std/str"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func tigerApiUrl() string {
+    return "https://console.cloud.tigerdata.com/public/api/v1"
+}
+
+export func friendlyError(status: number, raw: string) string {
+    if status == 401 {
+        return "Tiger Cloud API error 401: the access key or secret key was rejected. Create a new client credential under Project settings in the Tiger Cloud console."
+    }
+    jsonStart := indexOf(raw, "{")
+    if jsonStart >= 0 {
+        parsed := readJson(substring(raw, jsonStart, len(raw)))
+        if parsed.kind() == "object" {
+            msg := parsed.text("message")
+            if msg != "" {
+                details := parsed.text("details")
+                suffix := details != "" ? " (" + details + ")" : ""
+                return "Tiger Cloud API error " + status + ": " + msg + suffix
+            }
+        }
+    }
+    return raw
+}
+
+export func isUnavailable(status: number) bool {
+    return status == 403 || status == 404 || status == 405 || status == 501
+}
+
+export func tigerRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    base := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : tigerApiUrl()
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    auth := "Basic " + toBase64(ctx.text("accessKey") + ":" + ctx.text("secretKey"))
+    res := typedRestRequest(Json {
+        vendor: "Tiger Cloud",
+        url: base + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: auth
+        },
+        body: encodedBody,
+        contentType: "with-body"
+    }, httpService)
+    if !res.flag("ok") {
+        st := res.num("status")
+        msg := st >= 100 && st <= 999 ? friendlyError(st, res.text("error")) : res.text("error")
+        return Json { ok: false, status: st, error: msg }
+    }
+    return res
+}
+
+export func tigerGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return tigerRequest(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func tigerPost(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return tigerRequest(ctx, httpService, "POST", path, Json {}, body)
+}
+
+export func tigerPut(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return tigerRequest(ctx, httpService, "PUT", path, Json {}, body)
+}
+
+export func tigerPatch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return tigerRequest(ctx, httpService, "PATCH", path, Json {}, body)
+}
+
+export func tigerDelete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    return tigerRequest(ctx, httpService, "DELETE", path, Json {}, jsonValue(null))
+}

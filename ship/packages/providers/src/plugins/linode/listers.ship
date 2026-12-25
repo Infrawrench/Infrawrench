@@ -1,0 +1,836 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, utcMillis } from "std/time"
+import { trim, join, substring, len, endsWith, indexOf } from "std/str"
+import { round, finite } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, dict, includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { linodeGet, linodeGetAll, xFilter, parseIntOr, parseNum } from "./api"
+
+export func pluginId() string { return "linode" }
+export func accountExternalId() string { return "account" }
+
+func joinTags(arr: Json[]) string {
+    var parts: string[] = []
+    for item in arr { parts.push(item.asText()) }
+    return join(parts, ", ")
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    created: string,
+    updated: string
+) Json {
+    stamp := isoFromMillis(now())
+    cAt := created != "" ? created : stamp
+    uAt := updated != "" ? updated : cAt
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: cAt,
+        updatedAt: uAt
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+export func isPrivateIpv4(ip: string) bool {
+    return testPattern("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)", "", ip)
+}
+
+func stripIpv6Prefix(raw: string) string {
+    if raw == "" { return "" }
+    slash := indexOf(raw, "/")
+    if slash < 0 { return raw }
+    tail := substring(raw, slash + 1, len(raw))
+    if testPattern("^\\d+$", "", tail) {
+        return substring(raw, 0, slash)
+    }
+    return raw
+}
+
+export func firewallIndex(firewalls: Json[]) Dict<string[]> {
+    index := dict<string[]>()
+    for fw in firewalls {
+        fwId := fw.text("id")
+        for e in fw.rows("entities") {
+            eType := e.text("type")
+            if !e.get("id").present() || eType == "" { continue }
+            key := eType + ":" + e.text("id")
+            var list = index.getOr(key, [])
+            list.push(fwId)
+            index.put(key, list)
+        }
+    }
+    return index
+}
+
+func firewallsOrNull(cfg: Json, http: HttpHostServices) Json {
+    res := linodeGetAll(cfg, http, "/networking/firewalls", "data", Json {}, Json {}, false)
+    if res.flag("ok") {
+        return Json { ok: true, hasFirewalls: true, items: res.rows("items") }
+    }
+    if res.flag("incompleteList") {
+        return res
+    }
+    return Json { ok: true, hasFirewalls: false, items: [] }
+}
+
+// --- Linodes ---
+
+export func mapLinode(l: Json, accountId: string, hasFwIds: bool, fwIds: string[]) Json {
+    var publicIp = ""
+    var privateIp = ""
+    for ipVal in l.rows("ipv4") {
+        ip := ipVal.asText()
+        if ip == "" { continue }
+        if isPrivateIpv4(ip) {
+            if privateIp == "" { privateIp = ip }
+        } else {
+            if publicIp == "" { publicIp = ip }
+        }
+    }
+    specs := l.get("specs")
+    backups := l.get("backups")
+    pg := l.get("placement_group")
+    vcpus := specs.kind() == "object" ? specs.num("vcpus") : 0
+    memoryMb := specs.kind() == "object" ? specs.num("memory") : 0
+    diskMb := specs.kind() == "object" ? specs.num("disk") : 0
+    backupsEnabled := backups.kind() == "object" && backups.flag("enabled")
+    lastBackup := backups.kind() == "object" ? backups.text("last_successful") : ""
+    lkeClusterId := l.get("lke_cluster_id").present() ? l.text("lke_cluster_id") : ""
+    placementGroup := pg.kind() == "object" ? pg.text("label") : ""
+    wdField := l.get("watchdog_enabled")
+    watchdogEnabled := !(wdField.kind() == "boolean" && !wdField.asBool())
+
+    var fields = Json {
+        label: l.text("label"),
+        status: l.text("status"),
+        "type": l.text("type"),
+        region: l.text("region"),
+        image: l.text("image"),
+        vcpus,
+        memoryMb,
+        diskGb: round(diskMb / 1024),
+        backupsEnabled,
+        lastBackup,
+        lkeClusterId,
+        placementGroup,
+        watchdogEnabled,
+        tags: joinTags(l.rows("tags")),
+        created: l.text("created")
+    }
+    if hasFwIds {
+        fields = fields.set("firewallIds", jsonValue(join(fwIds, ", ")))
+    }
+    id := l.text("id")
+    outputs := Json {
+        ipv4: publicIp,
+        ipv4Private: privateIp,
+        ipv6: stripIpv6Prefix(l.text("ipv6")),
+        linodeId: id
+    }
+    return makeInstance(accountId, "linode", id, l.text("label"), fields, outputs, "", l.text("created"), l.text("updated"))
+}
+
+export func listLinodes(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/linode/instances", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    fwRes := firewallsOrNull(cfg, http)
+    if !fwRes.flag("ok") { return fwRes }
+    hasFw := fwRes.flag("hasFirewalls")
+    idx := hasFw ? firewallIndex(fwRes.rows("items")) : dict<string[]>()
+
+    var out: Json[] = []
+    for l in res.rows("items") {
+        fwIds := hasFw ? idx.getOr("linode:" + l.text("id"), []) : []
+        out.push(mapLinode(l, accountId, hasFw, fwIds))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Volumes ---
+
+export func mapVolume(v: Json, accountId: string) Json {
+    id := v.text("id")
+    fsPath := v.text("filesystem_path")
+    fields := Json {
+        label: v.text("label"),
+        sizeGb: v.num("size"),
+        region: v.text("region"),
+        status: v.text("status"),
+        linodeId: v.get("linode_id").present() ? v.text("linode_id") : "",
+        linodeLabel: v.text("linode_label"),
+        filesystemPath: fsPath,
+        hardwareType: v.text("hardware_type"),
+        encryption: v.text("encryption"),
+        tags: joinTags(v.rows("tags"))
+    }
+    return makeInstance(accountId, "volume", id, v.text("label"), fields, Json { filesystemPath: fsPath }, "", v.text("created"), "")
+}
+
+export func listVolumes(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/volumes", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for v in res.rows("items") { out.push(mapVolume(v, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+// --- NodeBalancers ---
+
+export func mapNodeBalancer(
+    nb: Json,
+    accountId: string,
+    hasConfigs: bool,
+    configs: Json[],
+    hasFwIds: bool,
+    fwIds: string[]
+) Json {
+    transfer := nb.get("transfer")
+    lkeCluster := nb.get("lke_cluster")
+    nbType := nb.text("type") != "" ? nb.text("type") : "common"
+    var fields = Json {
+        label: nb.text("label"),
+        region: nb.text("region"),
+        nbType,
+        hostname: nb.text("hostname"),
+        ipv4: nb.text("ipv4"),
+        ipv6: nb.text("ipv6"),
+        clientConnThrottle: nb.num("client_conn_throttle"),
+        transferMb: round(transfer.kind() == "object" ? transfer.num("total") : 0),
+        lkeClusterId: lkeCluster.kind() == "object" && lkeCluster.get("id").present() ? lkeCluster.text("id") : "",
+        tags: joinTags(nb.rows("tags"))
+    }
+    if hasConfigs {
+        var up = 0
+        var down = 0
+        for c in configs {
+            ns := c.get("nodes_status")
+            if ns.kind() == "object" {
+                up = up + ns.num("up")
+                down = down + ns.num("down")
+            }
+        }
+        fields = fields
+            .set("configCount", jsonValue(configs.length))
+            .set("nodesUp", jsonValue(up))
+            .set("nodesDown", jsonValue(down))
+            .set("nodeCount", jsonValue(up + down))
+    }
+    if hasFwIds {
+        fields = fields.set("firewallIds", jsonValue(join(fwIds, ", ")))
+    }
+    id := nb.text("id")
+    outputs := Json {
+        ipv4: nb.text("ipv4"),
+        ipv6: nb.text("ipv6"),
+        hostname: nb.text("hostname")
+    }
+    return makeInstance(accountId, "nodebalancer", id, nb.text("label"), fields, outputs, "", nb.text("created"), "")
+}
+
+export func listNodeBalancers(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/nodebalancers", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    fwRes := firewallsOrNull(cfg, http)
+    if !fwRes.flag("ok") { return fwRes }
+    hasFw := fwRes.flag("hasFirewalls")
+    idx := hasFw ? firewallIndex(fwRes.rows("items")) : dict<string[]>()
+
+    var out: Json[] = []
+    for nb in res.rows("items") {
+        nbId := nb.text("id")
+        cfgRes := linodeGetAll(cfg, http, "/nodebalancers/" + nbId + "/configs", "data", Json {}, Json {}, false)
+        if !cfgRes.flag("ok") && cfgRes.flag("incompleteList") {
+            return cfgRes
+        }
+        hasCfgs := cfgRes.flag("ok")
+        cfgs := hasCfgs ? cfgRes.rows("items") : []
+        fwIds := hasFw ? idx.getOr("nodebalancer:" + nbId, []) : []
+        out.push(mapNodeBalancer(nb, accountId, hasCfgs, cfgs, hasFw, fwIds))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- LKE ---
+
+export func mapLkeCluster(c: Json, accountId: string, hasPools: bool, pools: Json[]) Json {
+    cp := c.get("control_plane")
+    tier := c.text("tier") != "" ? c.text("tier") : "standard"
+    var fields = Json {
+        label: c.text("label"),
+        region: c.text("region"),
+        k8sVersion: c.text("k8s_version"),
+        tier,
+        highAvailability: cp.kind() == "object" && cp.flag("high_availability"),
+        tags: joinTags(c.rows("tags")),
+        created: c.text("created")
+    }
+    if hasPools {
+        var totalNodes = 0
+        var biggestType = ""
+        var biggestCount = -1
+        for p in pools {
+            cnt := p.num("count")
+            totalNodes = totalNodes + cnt
+            if cnt > biggestCount {
+                biggestCount = cnt
+                biggestType = p.text("type")
+            }
+        }
+        fields = fields
+            .set("poolCount", jsonValue(pools.length))
+            .set("nodeCount", jsonValue(totalNodes))
+            .set("nodeType", jsonValue(biggestType))
+    }
+    id := c.text("id")
+    return makeInstance(accountId, "lke-cluster", id, c.text("label"), fields, Json {}, "", c.text("created"), "")
+}
+
+export func mapLkePool(p: Json, cluster: Json, accountId: string) Json {
+    var ready = 0
+    for n in p.rows("nodes") {
+        if n.text("status") == "ready" { ready = ready + 1 }
+    }
+    auto := p.get("autoscaler")
+    cId := cluster.text("id")
+    pId := p.text("id")
+    lbl := p.text("label")
+    disp := lbl != "" ? lbl : p.text("type") + " pool " + pId
+    fields := Json {
+        label: lbl,
+        "type": p.text("type"),
+        count: p.num("count"),
+        autoscalerEnabled: auto.kind() == "object" && auto.flag("enabled"),
+        autoscalerMin: auto.kind() == "object" ? auto.num("min") : 0,
+        autoscalerMax: auto.kind() == "object" ? auto.num("max") : 0,
+        nodesReady: ready,
+        clusterId: cId,
+        region: cluster.text("region"),
+        tags: joinTags(p.rows("tags"))
+    }
+    return makeInstance(
+        accountId,
+        "lke-node-pool",
+        cId + "/" + pId,
+        disp,
+        fields,
+        Json {},
+        accountId + ":lke-cluster:" + cId,
+        "",
+        ""
+    )
+}
+
+export func listLkeClusters(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/lke/clusters", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for cluster in res.rows("items") {
+        pRes := linodeGetAll(cfg, http, "/lke/clusters/" + cluster.text("id") + "/pools", "data", Json {}, Json {}, false)
+        if !pRes.flag("ok") && pRes.flag("incompleteList") {
+            return pRes
+        }
+        hasPools := pRes.flag("ok")
+        pools := hasPools ? pRes.rows("items") : []
+        out.push(mapLkeCluster(cluster, accountId, hasPools, pools))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listLkePools(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/lke/clusters", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for cluster in res.rows("items") {
+        pRes := linodeGetAll(cfg, http, "/lke/clusters/" + cluster.text("id") + "/pools", "data", Json {}, Json {}, false)
+        if !pRes.flag("ok") {
+            if !pRes.flag("incompleteList") && pRes.num("status") == 404 {
+                continue
+            }
+            return pRes
+        }
+        for p in pRes.rows("items") {
+            out.push(mapLkePool(p, cluster, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Object Storage ---
+
+export func bucketRegion(b: Json) string {
+    reg := b.text("region")
+    if reg != "" { return reg }
+    cluster := b.text("cluster")
+    if cluster == "" { return "" }
+    matches := findMatches("-\\d+$", "", cluster).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        tail := matches[0].list()[0].asText()
+        if tail != "" && endsWith(cluster, tail) {
+            return substring(cluster, 0, len(cluster) - len(tail))
+        }
+    }
+    return cluster
+}
+
+export func mapBucket(b: Json, accountId: string, hasAccess: bool, access: Json) Json {
+    region := bucketRegion(b)
+    label := b.text("label")
+    var fields = Json {
+        name: label,
+        region,
+        hostname: b.text("hostname"),
+        s3Endpoint: b.text("s3_endpoint"),
+        endpointType: b.text("endpoint_type"),
+        objects: b.num("objects"),
+        sizeBytes: b.num("size"),
+        created: b.text("created")
+    }
+    if hasAccess && access.kind() == "object" {
+        fields = fields
+            .set("acl", jsonValue(access.text("acl")))
+            .set("corsEnabled", jsonValue(access.flag("cors_enabled")))
+    }
+    outputs := Json {
+        hostname: b.text("hostname"),
+        s3Endpoint: b.text("s3_endpoint")
+    }
+    return makeInstance(accountId, "bucket", region + "/" + label, label, fields, outputs, "", b.text("created"), "")
+}
+
+export func listBuckets(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/object-storage/buckets", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for b in res.rows("items") {
+        reg := bucketRegion(b)
+        lbl := b.text("label")
+        accRes := linodeGet(cfg, http, "/object-storage/buckets/" + reg + "/" + pathEncode(lbl) + "/access", Json {}, Json {})
+        hasAcc := accRes.flag("ok")
+        out.push(mapBucket(b, accountId, hasAcc, hasAcc ? accRes.get("body") : Json {}))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Managed Databases ---
+
+export func mapDatabase(d: Json, accountId: string) Json {
+    engine := d.text("engine")
+    hosts := d.get("hosts")
+    primaryHost := hosts.kind() == "object" ? hosts.text("primary") : ""
+    secondaryHost := hosts.kind() == "object" ? hosts.text("secondary") : ""
+    portVal := d.get("port")
+    portNum := portVal.kind() == "number" ? portVal.asNum() : 0
+    var allowParts: string[] = []
+    for a in d.rows("allow_list") { allowParts.push(a.asText()) }
+    cSize := d.get("cluster_size").kind() == "number" ? d.num("cluster_size") : 1
+
+    var fields = Json {
+        label: d.text("label"),
+        engine,
+        version: d.text("version"),
+        region: d.text("region"),
+        status: d.text("status"),
+        "type": d.text("type"),
+        clusterSize: cSize,
+        allowList: join(allowParts, ", "),
+        primaryHost,
+        secondaryHost,
+        port: portNum,
+        platform: d.text("platform"),
+        managedBackups: true,
+        created: d.text("created")
+    }
+    if d.get("used_disk_size_gb").present() && d.get("used_disk_size_gb").kind() != "null" {
+        fields = fields.set("diskUsedGb", d.get("used_disk_size_gb"))
+    }
+    if d.get("total_disk_size_gb").present() && d.get("total_disk_size_gb").kind() != "null" {
+        fields = fields.set("diskTotalGb", d.get("total_disk_size_gb"))
+    }
+    outputs := Json {
+        host: primaryHost,
+        port: portNum != 0 ? "" + portNum : ""
+    }
+    return makeInstance(accountId, "database", engine + "/" + d.text("id"), d.text("label"), fields, outputs, "", d.text("created"), "")
+}
+
+export func listDatabases(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/databases/instances", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.rows("items") { out.push(mapDatabase(d, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+// --- Firewalls ---
+
+export func mapFirewall(fw: Json, accountId: string) Json {
+    entities := fw.rows("entities")
+    rules := fw.get("rules")
+    var devParts: string[] = []
+    for e in entities {
+        el := e.text("label") != "" ? e.text("label") : e.text("id")
+        devParts.push(el + " (" + e.text("type") + ")")
+    }
+    id := fw.text("id")
+    fields := Json {
+        label: fw.text("label"),
+        status: fw.text("status"),
+        inboundPolicy: rules.kind() == "object" ? rules.text("inbound_policy") : "",
+        outboundPolicy: rules.kind() == "object" ? rules.text("outbound_policy") : "",
+        inboundRuleCount: rules.kind() == "object" ? rules.rows("inbound").length : 0,
+        outboundRuleCount: rules.kind() == "object" ? rules.rows("outbound").length : 0,
+        deviceCount: entities.length,
+        devices: join(devParts, ", "),
+        tags: joinTags(fw.rows("tags"))
+    }
+    return makeInstance(accountId, "firewall", id, fw.text("label"), fields, Json { firewallId: id }, "", fw.text("created"), "")
+}
+
+export func listFirewalls(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/networking/firewalls", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for fw in res.rows("items") {
+        if fw.text("status") == "deleted" { continue }
+        out.push(mapFirewall(fw, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- VPCs ---
+
+export func mapVpc(v: Json, accountId: string) Json {
+    subnets := v.rows("subnets")
+    var subParts: string[] = []
+    var linodeCount = 0
+    for s in subnets {
+        sLabel := s.text("label") != "" ? s.text("label") : s.text("id")
+        subParts.push(trim(sLabel + " " + s.text("ipv4")))
+        linodeCount = linodeCount + s.rows("linodes").length
+    }
+    id := v.text("id")
+    fields := Json {
+        label: v.text("label"),
+        region: v.text("region"),
+        description: v.text("description"),
+        subnetCount: subnets.length,
+        subnets: join(subParts, ", "),
+        linodeCount,
+        created: v.text("created")
+    }
+    return makeInstance(accountId, "vpc", id, v.text("label"), fields, Json { vpcId: id }, "", v.text("created"), "")
+}
+
+export func listVpcs(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/vpcs", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for v in res.rows("items") { out.push(mapVpc(v, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+// --- Reserved IPs ---
+
+export func mapReservedIp(ip: Json, accountId: string) Json {
+    entity := ip.get("assigned_entity")
+    hasEntity := entity.kind() == "object"
+    var entityId = ""
+    if hasEntity && entity.get("id").present() {
+        entityId = entity.text("id")
+    } else if ip.get("linode_id").present() {
+        entityId = ip.text("linode_id")
+    }
+    var entityType = ""
+    if hasEntity && entity.text("type") != "" {
+        entityType = entity.text("type")
+    } else if ip.get("linode_id").present() {
+        entityType = "linode"
+    }
+    addr := ip.text("address")
+    fields := Json {
+        address: addr,
+        region: ip.text("region"),
+        assignedEntityId: entityId,
+        assignedEntityType: entityType,
+        assignedEntityLabel: hasEntity ? entity.text("label") : "",
+        rdns: ip.text("rdns"),
+        tags: joinTags(ip.rows("tags"))
+    }
+    return makeInstance(accountId, "reserved-ip", addr, addr, fields, Json { ip: addr }, "", "", "")
+}
+
+export func listReservedIps(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/networking/reserved/ips", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for ip in res.rows("items") { out.push(mapReservedIp(ip, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+// --- Domains ---
+
+export func mapDomain(d: Json, accountId: string, hasRecordCount: bool, recordCount: number) Json {
+    var masterParts: string[] = []
+    for m in d.rows("master_ips") { masterParts.push(m.asText()) }
+    var fields = Json {
+        domain: d.text("domain"),
+        "type": d.text("type"),
+        status: d.text("status"),
+        soaEmail: d.text("soa_email"),
+        ttlSec: d.num("ttl_sec"),
+        masterIps: join(masterParts, ", "),
+        description: d.text("description"),
+        tags: joinTags(d.rows("tags"))
+    }
+    if hasRecordCount {
+        fields = fields.set("recordCount", jsonValue(recordCount))
+    }
+    outputs := Json {
+        nameservers: "ns1.linode.com, ns2.linode.com, ns3.linode.com, ns4.linode.com, ns5.linode.com"
+    }
+    return makeInstance(accountId, "domain", d.text("id"), d.text("domain"), fields, outputs, "", "", "")
+}
+
+export func mapDomainRecord(r: Json, domain: Json, accountId: string) Json {
+    recName := r.text("name") != "" ? r.text("name") : "@"
+    recType := r.text("type")
+    dId := domain.text("id")
+    rId := r.text("id")
+    fields := Json {
+        "type": recType,
+        name: recName,
+        target: r.text("target"),
+        ttlSec: r.num("ttl_sec"),
+        priority: r.num("priority"),
+        weight: r.num("weight"),
+        port: r.num("port"),
+        service: r.text("service"),
+        protocol: r.text("protocol"),
+        tag: r.text("tag"),
+        domainName: domain.text("domain")
+    }
+    return makeInstance(
+        accountId,
+        "domain-record",
+        dId + "/" + rId,
+        trim(recType + " " + recName),
+        fields,
+        Json {},
+        accountId + ":domain:" + dId,
+        "",
+        ""
+    )
+}
+
+export func listDomains(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/domains", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for domain in res.rows("items") {
+        rRes := linodeGetAll(cfg, http, "/domains/" + domain.text("id") + "/records", "data", Json {}, Json {}, false)
+        if !rRes.flag("ok") && rRes.flag("incompleteList") {
+            return rRes
+        }
+        hasRecs := rRes.flag("ok")
+        cnt := hasRecs ? rRes.rows("items").length : 0
+        out.push(mapDomain(domain, accountId, hasRecs, cnt))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDomainRecords(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/domains", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for domain in res.rows("items") {
+        rRes := linodeGetAll(cfg, http, "/domains/" + domain.text("id") + "/records", "data", Json {}, Json {}, false)
+        if !rRes.flag("ok") {
+            if !rRes.flag("incompleteList") && rRes.num("status") == 404 {
+                continue
+            }
+            return rRes
+        }
+        for r in rRes.rows("items") {
+            out.push(mapDomainRecord(r, domain, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Images and StackScripts ---
+
+export func mapImage(img: Json, accountId: string) Json {
+    var regParts: string[] = []
+    for r in img.rows("regions") {
+        rv := r.text("region")
+        if rv != "" { regParts.push(rv) }
+    }
+    var caps: string[] = []
+    for c in img.rows("capabilities") { caps.push(c.asText()) }
+    id := img.text("id")
+    disp := img.text("label") != "" ? img.text("label") : id
+    fields := Json {
+        label: img.text("label"),
+        description: img.text("description"),
+        status: img.text("status"),
+        "type": img.text("type"),
+        sizeMb: img.num("size"),
+        totalSizeBytes: img.num("total_size"),
+        regions: join(regParts, ", "),
+        cloudInit: includes(caps, "cloud-init"),
+        expiry: img.text("expiry"),
+        tags: joinTags(img.rows("tags")),
+        created: img.text("created")
+    }
+    return makeInstance(accountId, "image", id, disp, fields, Json { imageId: id }, "", img.text("created"), "")
+}
+
+export func listImages(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/images", "data", Json {}, xFilter(Json { is_public: false }), false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for img in res.rows("items") {
+        if img.get("is_public").kind() == "boolean" && img.flag("is_public") { continue }
+        out.push(mapImage(img, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapStackScript(s: Json, accountId: string) Json {
+    var imgParts: string[] = []
+    for im in s.rows("images") { imgParts.push(im.asText()) }
+    id := s.text("id")
+    fields := Json {
+        label: s.text("label"),
+        description: s.text("description"),
+        images: join(imgParts, ", "),
+        script: s.text("script"),
+        revNote: s.text("rev_note"),
+        isPublic: s.flag("is_public"),
+        deploymentsActive: s.num("deployments_active"),
+        deploymentsTotal: s.num("deployments_total"),
+        updated: s.text("updated")
+    }
+    return makeInstance(accountId, "stackscript", id, s.text("label"), fields, Json { stackscriptId: id }, "", s.text("created"), "")
+}
+
+export func listStackScripts(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := linodeGetAll(cfg, http, "/linode/stackscripts", "data", Json {}, xFilter(Json { mine: true }), false)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        if s.get("mine").kind() == "boolean" && !s.flag("mine") { continue }
+        out.push(mapStackScript(s, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Billing ---
+
+export func mapAccount(a: Json, hasTransfer: bool, transfer: Json, accountId: string) Json {
+    promos := a.rows("active_promotions")
+    var promoRemaining = 0
+    for p in promos {
+        remField := p.get("credit_remaining")
+        if remField.kind() == "number" && finite(remField.asNum()) {
+            promoRemaining = promoRemaining + remField.asNum()
+        } else if remField.kind() == "string" {
+            parsed := parseNum(remField.asText())
+            if parsed.kind() == "number" { promoRemaining = promoRemaining + parsed.asNum() }
+        }
+    }
+    var fields = Json {
+        company: a.text("company"),
+        email: a.text("email"),
+        balance: a.num("balance"),
+        uninvoiced: a.num("balance_uninvoiced"),
+        promotionCount: promos.length,
+        promotionCreditRemaining: round(promoRemaining * 100) / 100,
+        billingSource: a.text("billing_source"),
+        activeSince: a.text("active_since")
+    }
+    if hasTransfer && transfer.kind() == "object" {
+        fields = fields
+            .set("transferUsedGb", jsonValue(transfer.num("used")))
+            .set("transferQuotaGb", jsonValue(transfer.num("quota")))
+            .set("transferBillableGb", jsonValue(transfer.num("billable")))
+    }
+    disp := a.text("company") != "" ? a.text("company") :
+        (a.text("email") != "" ? a.text("email") : "Akamai Cloud account")
+    return makeInstance(accountId, "account", accountExternalId(), disp, fields, Json {}, "", "", "")
+}
+
+export func listAccount(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    accRes := linodeGet(cfg, http, "/account", Json {}, Json {})
+    if !accRes.flag("ok") { return accRes }
+    trRes := linodeGet(cfg, http, "/account/transfer", Json {}, Json {})
+    hasTr := trRes.flag("ok")
+    return Json {
+        ok: true,
+        items: [mapAccount(accRes.get("body"), hasTr, hasTr ? trRes.get("body") : Json {}, accountId)]
+    }
+}
+
+export func mapInvoice(inv: Json, accountId: string) Json {
+    id := inv.text("id")
+    lbl := inv.text("label") != "" ? inv.text("label") : "Invoice #" + id
+    dateRaw := inv.text("date")
+    dateDay := len(dateRaw) >= 10 ? substring(dateRaw, 0, 10) : dateRaw
+    fields := Json {
+        label: lbl,
+        date: dateDay,
+        subtotal: inv.num("subtotal"),
+        tax: inv.num("tax"),
+        total: inv.num("total")
+    }
+    return makeInstance(
+        accountId,
+        "invoice",
+        id,
+        lbl,
+        fields,
+        Json {},
+        accountId + ":account:" + accountExternalId(),
+        dateRaw,
+        ""
+    )
+}
+
+export func listInvoices(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    nowIso := isoFromMillis(now())
+    year := parseIntOr(substring(nowIso, 0, 4), 2026)
+    month := parseIntOr(substring(nowIso, 5, 7), 1)
+    since := substring(isoFromMillis(utcMillis(year - 2, month, 1)), 0, 19)
+    res := linodeGetAll(
+        cfg,
+        http,
+        "/account/invoices",
+        "data",
+        Json {},
+        xFilter(Json { date: Json { "+gte": since }, "+order_by": "date", "+order": "desc" }),
+        false
+    )
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for inv in res.rows("items") { out.push(mapInvoice(inv, accountId)) }
+    return Json { ok: true, items: out }
+}

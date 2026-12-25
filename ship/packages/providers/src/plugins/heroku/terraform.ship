@@ -1,0 +1,229 @@
+import { jsonValue } from "std/json"
+import { contains, split } from "std/str"
+import { testPattern } from "std/regex"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+export func mapHerokuTerraformResource(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    appId := fieldString(fields, "appId")
+    appName := fieldString(fields, "appName")
+
+    if typeId == "app" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+        region := fieldString(fields, "region")
+        if name == "" || region == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            region: tfStr(region)
+        }
+        stack := fieldString(fields, "buildStack") != "" ? fieldString(fields, "buildStack") : fieldString(fields, "stack")
+        if stack != "" { attributes = attributes.set("stack", tfStr(stack)) }
+        team := fieldString(fields, "team")
+        if team != "" {
+            var org = Json { name: tfStr(team) }
+            space := fieldString(fields, "space")
+            if space != "" { org = org.set("space", tfStr(space)) }
+            attributes = attributes.set("organization", tfBlock(org))
+        }
+        return Json {
+            resource: Json {
+                "type": "heroku_app",
+                name,
+                attributes,
+                importId: name,
+                comments: [
+                    "Config vars are not exported; add config_vars or heroku_config before applying."
+                ]
+            }
+        }
+    }
+
+    if typeId == "formation" {
+        procType := fieldString(fields, "type")
+        quantity := fieldNumber(fields, "quantity")
+        size := fieldString(fields, "size")
+        if appId == "" || procType == "" || quantity.kind() != "number" || size == "" {
+            return jsonValue(null)
+        }
+        importPrefix := appName != "" ? appName : appId
+        return Json {
+            resource: Json {
+                "type": "heroku_formation",
+                name: appName + " " + procType,
+                attributes: Json {
+                    app_id: tfStr(appId),
+                    "type": tfStr(procType),
+                    quantity: tfNum(quantity.asNum()),
+                    size: tfStr(size)
+                },
+                importId: importPrefix + ":" + procType
+            }
+        }
+    }
+
+    if typeId == "add-on" {
+        service := fieldString(fields, "service")
+        plan := fieldString(fields, "plan")
+        if appId == "" || service == "" || plan == "" { return jsonValue(null) }
+        planId := contains(plan, ":") ? plan : service + ":" + plan
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+        return Json {
+            resource: Json {
+                "type": "heroku_addon",
+                name,
+                attributes: Json {
+                    app_id: tfStr(appId),
+                    plan: tfStr(planId)
+                },
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "domain" {
+        hostname := fieldString(fields, "hostname")
+        if appId == "" || hostname == "" || fieldString(fields, "kind") == "heroku" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            app_id: tfStr(appId),
+            hostname: tfStr(hostname)
+        }
+        sni := fieldString(fields, "sniEndpointId")
+        if sni != "" { attributes = attributes.set("sni_endpoint_id", tfStr(sni)) }
+        importPrefix := appName != "" ? appName : appId
+        return Json {
+            resource: Json {
+                "type": "heroku_domain",
+                name: hostname,
+                attributes,
+                importId: importPrefix + ":" + hostname
+            }
+        }
+    }
+
+    if typeId == "pipeline" {
+        ownerId := fieldString(fields, "ownerId")
+        ownerType := fieldString(fields, "ownerType")
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+        if ownerId == "" || ownerType == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "heroku_pipeline",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    owner: tfBlock(Json {
+                        id: tfStr(ownerId),
+                        "type": tfStr(ownerType)
+                    })
+                },
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "pipeline-coupling" {
+        pipeline := fieldString(fields, "pipelineId")
+        stage := fieldString(fields, "stage")
+        if appId == "" || pipeline == "" || stage == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "heroku_pipeline_coupling",
+                name: appName + " " + stage,
+                attributes: Json {
+                    app_id: tfStr(appId),
+                    pipeline: tfStr(pipeline),
+                    stage: tfStr(stage)
+                },
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "space" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+        team := fieldString(fields, "team")
+        region := fieldString(fields, "region")
+        if team == "" || region == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            organization: tfStr(team),
+            region: tfStr(region)
+        }
+        if fieldBool(fields, "shield") {
+            attributes = attributes.set("shield", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "heroku_space",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    if typeId == "log-drain" {
+        url := fieldString(fields, "url")
+        if appId == "" || url == "" || fieldString(fields, "addon") != "" || testPattern("//[^/]*@", "", url) {
+            return jsonValue(null)
+        }
+        extParts := split(r.text("externalId"), "/")
+        drainId := extParts.length > 0 ? extParts[extParts.length - 1] : ""
+        importPrefix := appName != "" ? appName : appId
+        return Json {
+            resource: Json {
+                "type": "heroku_drain",
+                name: appName + " drain",
+                attributes: Json {
+                    app_id: tfStr(appId),
+                    url: tfStr(url)
+                },
+                importId: importPrefix + ":" + drainId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func herokuTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "heroku",
+            source: "heroku/heroku",
+            version: "~> 5.4"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.heroku_api_key")
+        },
+        variables: [
+            Json {
+                name: "heroku_api_key",
+                description: "Heroku API key (Account settings, API Key, or heroku authorizations:create)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "app",
+            "formation",
+            "add-on",
+            "domain",
+            "pipeline",
+            "pipeline-coupling",
+            "space",
+            "log-drain"
+        ]
+    }
+}

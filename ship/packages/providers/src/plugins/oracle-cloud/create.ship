@@ -1,0 +1,1378 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, startsWith, contains, len
+} from "std/str"
+import { max, round, finite } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, dict, includes } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociRequest, ociListAll } from "./api"
+import {
+    invHomeRegion, invRegions, invCompartments, invAvailabilityDomains, invRegionOfOcid
+} from "./inventory"
+import {
+    bucketExternalId, getBucket, getInstance, makeResource, mapAlertRule,
+    mapAutonomousDatabase, mapBudget, mapVolume, objectStorageNamespace, parseSizeId
+} from "./listers"
+import { priceRates, sizeOptionsFromShapes } from "./pricing"
+import { regionInfo } from "./regions"
+
+func parseNum(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    p := readJson(t)
+    if p.kind() == "number" && finite(p.asNum()) { return p }
+    return jsonValue(null)
+}
+
+func boolField(fields: Json, key: string, fallback: bool) bool {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    if v.kind() == "boolean" { return v.asBool() }
+    s := v.asText()
+    if s == "" { return fallback }
+    return s == "true"
+}
+
+func recipientsOf(raw: string) string {
+    matches := findMatches("[^,;\\s]+", "", raw).list()
+    var out: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && trim(parts[0].asText()) != "" {
+            out.push(trim(parts[0].asText()))
+        }
+    }
+    return join(out, ", ")
+}
+
+func regionField(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    home := invHomeRegion(inv)
+    regRes := invRegions(apiCfg, inv, http)
+    var regionIds: string[] = []
+    if regRes.flag("ok") {
+        for r in regRes.rows("regions") { regionIds.push(r.asText()) }
+    } else {
+        regionIds.push(home)
+    }
+    var options: Json[] = []
+    for id in regionIds {
+        info := regionInfo(id)
+        var opt = Json {
+            id,
+            label: info.kind() == "object" ? info.text("label") : id
+        }
+        if info.kind() == "object" {
+            opt = opt.set("location", jsonValue(info.text("location")))
+            opt = opt.set("flag", jsonValue(info.text("flag")))
+        }
+        options.push(opt)
+    }
+    return Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: options,
+        defaultValue: regionIds.length > 0 ? regionIds[0] : home
+    }
+}
+
+func compartmentOptions(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    cRes := invCompartments(apiCfg, inv, http)
+    if !cRes.flag("ok") {
+        return Json { ok: false, options: [], error: cRes.text("error") }
+    }
+    var opts: Json[] = []
+    for c in cRes.rows("compartments") {
+        var opt = Json { id: c.text("id"), label: c.text("path") }
+        if c.text("description") != "" {
+            opt = opt.set("description", jsonValue(c.text("description")))
+        }
+        opts.push(opt)
+    }
+    return Json { ok: true, options: opts }
+}
+
+func compartmentField(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, key: string, label: string) Json {
+    optRes := compartmentOptions(apiCfg, inv, http)
+    if !optRes.flag("ok") { return optRes }
+    return Json {
+        ok: true,
+        field: Json {
+            key,
+            label,
+            kind: "select",
+            required: true,
+            options: optRes.get("options"),
+            defaultValue: apiCfg.text("tenancyOcid")
+        }
+    }
+}
+
+func adField() Json {
+    return Json {
+        key: "availabilityDomain",
+        label: "Availability Domain",
+        kind: "select",
+        required: true,
+        defaultValue: "1",
+        description: "Single-AD regions only have AD 1",
+        options: [
+            Json { id: "1", label: "AD 1" },
+            Json { id: "2", label: "AD 2" },
+            Json { id: "3", label: "AD 3" }
+        ]
+    }
+}
+
+func nameField(label: string) Json {
+    return Json {
+        key: "name",
+        label: label != "" ? label : "Name",
+        kind: "text",
+        required: true
+    }
+}
+
+func vpuOptions() Json[] {
+    return [
+        Json { id: "0", label: "Lower Cost (0 VPU/GB)" },
+        Json { id: "10", label: "Balanced (10 VPU/GB)" },
+        Json { id: "20", label: "Higher Performance (20 VPU/GB)" },
+        Json { id: "30", label: "Ultra High Performance (30 VPU/GB)" },
+        Json { id: "60", label: "Ultra High Performance (60 VPU/GB)" },
+        Json { id: "120", label: "Ultra High Performance (120 VPU/GB)" }
+    ]
+}
+
+export func listShapes(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    return ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region: invHomeRegion(inv),
+        path: "/20160918/shapes",
+        query: Json { compartmentId: apiCfg.text("tenancyOcid"), limit: 1000 }
+    }, 100)
+}
+
+func instanceImages(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json[] {
+    res := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region: invHomeRegion(inv),
+        path: "/20160918/images",
+        query: Json {
+            compartmentId: apiCfg.text("tenancyOcid"),
+            lifecycleState: "AVAILABLE",
+            sortBy: "TIMECREATED",
+            sortOrder: "DESC",
+            limit: 1000
+        }
+    }, 5)
+    if !res.flag("ok") { return [] }
+    seen := dict<bool>()
+    var out: Json[] = []
+    for img in res.rows("items") {
+        os := img.text("operatingSystem")
+        ver := img.text("operatingSystemVersion")
+        if os == "" || ver == "" { continue }
+        if testPattern("GPU|aarch64", "i", img.text("displayName")) { continue }
+        id := os + "|" + ver
+        if seen.has(id) { continue }
+        seen.put(id, true)
+        out.push(Json { id, label: os + " " + ver, category: os })
+    }
+    return out
+}
+
+func costTrackingTagOptions(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json[] {
+    res := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: invHomeRegion(inv),
+        path: "/20160918/tagNamespaces/actions/listCostTrackingTags",
+        query: Json { compartmentId: apiCfg.text("tenancyOcid"), limit: 1000 }
+    }, 100)
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for t in res.rows("items") {
+        ns := t.text("tagNamespaceName")
+        n := t.text("name")
+        if ns == "" || n == "" { continue }
+        var opt = Json { id: ns + "." + n, label: ns + "." + n }
+        if t.text("description") != "" {
+            opt = opt.set("description", jsonValue(t.text("description")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+export func getCreateConfig(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "compartment" {
+        cf := compartmentField(apiCfg, inv, http, "parentId", "Parent Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    Json { key: "description", label: "Description", kind: "text", required: true },
+                    cf.get("field")
+                ]
+            }
+        }
+    }
+
+    if typeId == "instance" {
+        reg := regionField(apiCfg, inv, http)
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        shRes := listShapes(apiCfg, inv, http)
+        if !shRes.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: shRes.text("error") } }
+        images := instanceImages(apiCfg, inv, http)
+        rates := priceRates(inv, http)
+        sizes := sizeOptionsFromShapes(shRes.rows("items"), rates)
+        var defaultSize = sizes.length > 0 ? sizes[0].text("id") : ""
+        for s in sizes {
+            if s.text("id") == "VM.Standard.E4.Flex/1/16" {
+                defaultSize = s.text("id")
+                break
+            }
+        }
+        var defaultImage = images.length > 0 ? images[0].text("id") : ""
+        var foundUbuntu = false
+        for img in images {
+            if img.text("id") == "Canonical Ubuntu|24.04" {
+                defaultImage = img.text("id")
+                foundUbuntu = true
+                break
+            }
+        }
+        if !foundUbuntu {
+            for img in images {
+                if img.text("category") == "Oracle Linux" {
+                    defaultImage = img.text("id")
+                    break
+                }
+            }
+        }
+        var sizeField = Json {
+            key: "size",
+            label: "Shape",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            description: "Flexible shapes are shown at common OCPU counts with OCI's default memory per OCPU. 1 OCPU is 2 vCPUs on x86 and 1 vCPU on Ampere A1."
+        }
+        if defaultSize != "" { sizeField = sizeField.set("defaultValue", jsonValue(defaultSize)) }
+        var imageField = Json {
+            key: "image",
+            label: "Image",
+            kind: "image-picker",
+            required: true,
+            images
+        }
+        if defaultImage != "" { imageField = imageField.set("defaultValue", jsonValue(defaultImage)) }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    reg,
+                    cf.get("field"),
+                    adField(),
+                    sizeField,
+                    imageField,
+                    Json {
+                        key: "bootVolumeSizeGb",
+                        label: "Boot Volume",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 50,
+                        maxGb: 32768,
+                        defaultGb: 50,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "subnetId",
+                        label: "Subnet",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Leave empty to use the first public subnet in the region (the Create VCN wizard's default network)",
+                        associationSources: [Json { pluginId: "oracle-cloud", resourceTypeId: "subnet", outputKey: "id" }],
+                        scopeFromFieldKey: "region"
+                    },
+                    Json {
+                        key: "assignPublicIp",
+                        label: "Public IP",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Assign a public IPv4 address" },
+                            Json { id: "false", label: "Private only" }
+                        ]
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "block-volume" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    regionField(apiCfg, inv, http),
+                    cf.get("field"),
+                    adField(),
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 50,
+                        maxGb: 32768,
+                        defaultGb: 50,
+                        stepGb: 50
+                    },
+                    Json {
+                        key: "vpusPerGb",
+                        label: "Performance",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "10",
+                        options: vpuOptions()
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "vcn" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    regionField(apiCfg, inv, http),
+                    cf.get("field"),
+                    Json {
+                        key: "cidrBlock",
+                        label: "IPv4 CIDR Block",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "10.0.0.0/16",
+                        placeholder: "10.0.0.0/16"
+                    },
+                    Json {
+                        key: "dnsLabel",
+                        label: "DNS Label",
+                        kind: "text",
+                        required: false,
+                        description: "Letters and numbers, starting with a letter, up to 15 characters"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "subnet" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    regionField(apiCfg, inv, http),
+                    Json {
+                        key: "vcnId",
+                        label: "VCN",
+                        kind: "resource-picker",
+                        required: true,
+                        associationSources: [Json { pluginId: "oracle-cloud", resourceTypeId: "vcn", outputKey: "id" }],
+                        scopeFromFieldKey: "region"
+                    },
+                    cf.get("field"),
+                    Json {
+                        key: "cidrBlock",
+                        label: "IPv4 CIDR Block",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "10.0.0.0/24",
+                        placeholder: "10.0.0.0/24"
+                    },
+                    Json {
+                        key: "access",
+                        label: "Access",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "public",
+                        options: [
+                            Json { id: "public", label: "Public (VNICs may have public IPs)" },
+                            Json { id: "private", label: "Private (no public IPs)" }
+                        ]
+                    },
+                    Json { key: "dnsLabel", label: "DNS Label", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [nameField("Name"), regionField(apiCfg, inv, http), cf.get("field")]
+            }
+        }
+    }
+
+    if typeId == "load-balancer" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    regionField(apiCfg, inv, http),
+                    cf.get("field"),
+                    Json {
+                        key: "subnetId",
+                        label: "Subnet",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "A regional subnet; public load balancers need a public subnet",
+                        associationSources: [Json { pluginId: "oracle-cloud", resourceTypeId: "subnet", outputKey: "id" }],
+                        scopeFromFieldKey: "region"
+                    },
+                    Json {
+                        key: "isPrivate",
+                        label: "Visibility",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Public" },
+                            Json { id: "true", label: "Private" }
+                        ]
+                    },
+                    Json {
+                        key: "minBandwidthMbps",
+                        label: "Minimum Bandwidth (Mbps)",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "10",
+                        minValue: 10,
+                        maxValue: 8000
+                    },
+                    Json {
+                        key: "maxBandwidthMbps",
+                        label: "Maximum Bandwidth (Mbps)",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "100",
+                        minValue: 10,
+                        maxValue: 8000
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "bucket" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Bucket Name"),
+                    regionField(apiCfg, inv, http),
+                    cf.get("field"),
+                    Json {
+                        key: "storageTier",
+                        label: "Storage Tier",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Standard",
+                        options: [
+                            Json { id: "Standard", label: "Standard" },
+                            Json { id: "Archive", label: "Archive (cannot be changed later)" }
+                        ]
+                    },
+                    Json {
+                        key: "autoTiering",
+                        label: "Auto-Tiering",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "Disabled",
+                        options: [
+                            Json { id: "Disabled", label: "Off" },
+                            Json { id: "InfrequentAccess", label: "Move cold objects to Infrequent Access" }
+                        ]
+                    },
+                    Json {
+                        key: "publicAccessType",
+                        label: "Public Access",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "NoPublicAccess",
+                        options: [
+                            Json { id: "NoPublicAccess", label: "Private" },
+                            Json { id: "ObjectReadWithoutList", label: "Public read, no listing" },
+                            Json { id: "ObjectRead", label: "Public read and list" }
+                        ]
+                    },
+                    Json {
+                        key: "versioning",
+                        label: "Versioning",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "Disabled",
+                        options: [
+                            Json { id: "Disabled", label: "Off" },
+                            Json { id: "Enabled", label: "On" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "autonomous-database" {
+        cf := compartmentField(apiCfg, inv, http, "compartmentId", "Compartment")
+        if !cf.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cf.text("error") } }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Display Name"),
+                    Json {
+                        key: "dbName",
+                        label: "Database Name",
+                        kind: "text",
+                        required: true,
+                        description: "Letters and numbers only, starting with a letter, up to 30 characters"
+                    },
+                    regionField(apiCfg, inv, http),
+                    cf.get("field"),
+                    Json {
+                        key: "workload",
+                        label: "Workload",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "OLTP",
+                        options: [
+                            Json { id: "OLTP", label: "Transaction Processing" },
+                            Json { id: "DW", label: "Lakehouse (Data Warehouse)" },
+                            Json { id: "AJD", label: "JSON Database" },
+                            Json { id: "APEX", label: "APEX" }
+                        ]
+                    },
+                    Json {
+                        key: "freeTier",
+                        label: "Always Free",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Paid" },
+                            Json { id: "true", label: "Always Free (fixed size, two per tenancy)" }
+                        ]
+                    },
+                    Json {
+                        key: "computeCount",
+                        label: "ECPUs",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "2",
+                        minValue: 2,
+                        showWhen: Json { fieldKey: "freeTier", fieldValue: "false" }
+                    },
+                    Json {
+                        key: "storageTb",
+                        label: "Storage (TB)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "1",
+                        minValue: 1,
+                        showWhen: Json { fieldKey: "freeTier", fieldValue: "false" }
+                    },
+                    Json {
+                        key: "autoScaling",
+                        label: "Compute Auto Scaling",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "On" },
+                            Json { id: "false", label: "Off" }
+                        ],
+                        showWhen: Json { fieldKey: "freeTier", fieldValue: "false" }
+                    },
+                    Json {
+                        key: "licenseModel",
+                        label: "License",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "LICENSE_INCLUDED",
+                        options: [
+                            Json { id: "LICENSE_INCLUDED", label: "License included" },
+                            Json { id: "BRING_YOUR_OWN_LICENSE", label: "Bring your own license" }
+                        ],
+                        showWhen: Json { fieldKey: "freeTier", fieldValue: "false" }
+                    },
+                    Json {
+                        key: "adminPassword",
+                        label: "ADMIN Password",
+                        kind: "password",
+                        required: true,
+                        description: "12 to 30 characters with an uppercase letter, a lowercase letter and a number; no double quotes and not the word admin"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "budget" {
+        cOpts := compartmentOptions(apiCfg, inv, http)
+        if !cOpts.flag("ok") { return Json { ok: false, config: Json { fields: [] }, error: cOpts.text("error") } }
+        tags := costTrackingTagOptions(apiCfg, inv, http)
+        var trackOptions: Json[] = [
+            Json { id: "COMPARTMENT", label: "A compartment (and everything under it)" }
+        ]
+        if tags.length > 0 {
+            trackOptions.push(Json { id: "TAG", label: "A cost-tracking tag value" })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name"),
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "amount",
+                        label: "Monthly Amount",
+                        kind: "number",
+                        required: true,
+                        minValue: 1,
+                        description: "Whole number, in the tenancy's billing currency"
+                    },
+                    Json {
+                        key: "targetType",
+                        label: "Track",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "COMPARTMENT",
+                        options: trackOptions
+                    },
+                    Json {
+                        key: "targetCompartmentId",
+                        label: "Compartment",
+                        kind: "select",
+                        required: false,
+                        options: cOpts.get("options"),
+                        defaultValue: apiCfg.text("tenancyOcid"),
+                        showWhen: Json { fieldKey: "targetType", fieldValue: "COMPARTMENT" }
+                    },
+                    Json {
+                        key: "targetTagKey",
+                        label: "Cost-Tracking Tag",
+                        kind: "select",
+                        required: false,
+                        options: tags,
+                        showWhen: Json { fieldKey: "targetType", fieldValue: "TAG" }
+                    },
+                    Json {
+                        key: "targetTagValue",
+                        label: "Tag Value",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "targetType", fieldValue: "TAG" }
+                    },
+                    Json {
+                        key: "processingPeriodType",
+                        label: "Budget Period",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "MONTH",
+                        options: [
+                            Json { id: "MONTH", label: "Calendar month" },
+                            Json { id: "INVOICE", label: "Invoice period" }
+                        ]
+                    },
+                    Json {
+                        key: "alertThresholdPercent",
+                        label: "Alert At (% of budget)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        maxValue: 10000,
+                        description: "Optional: also create an alert rule on actual spend at this percentage"
+                    },
+                    Json {
+                        key: "alertRecipients",
+                        label: "Alert Recipients",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "Add email"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "budget-alert-rule" {
+        var fields: Json[] = [nameField("Name")]
+        if parentResourceId == "" {
+            fields.push(Json {
+                key: "budgetId",
+                label: "Budget",
+                kind: "resource-picker",
+                required: true,
+                associationSources: [Json { pluginId: "oracle-cloud", resourceTypeId: "budget", outputKey: "id" }]
+            })
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Spend Type",
+            kind: "select",
+            required: true,
+            defaultValue: "ACTUAL",
+            options: [
+                Json { id: "ACTUAL", label: "Actual spend" },
+                Json { id: "FORECAST", label: "Forecast spend" }
+            ]
+        })
+        fields.push(Json {
+            key: "thresholdType",
+            label: "Threshold Type",
+            kind: "select",
+            required: true,
+            defaultValue: "PERCENTAGE",
+            options: [
+                Json { id: "PERCENTAGE", label: "Percent of budget" },
+                Json { id: "ABSOLUTE", label: "Absolute amount" }
+            ]
+        })
+        fields.push(Json {
+            key: "threshold",
+            label: "Threshold",
+            kind: "number",
+            required: true,
+            defaultValue: "80"
+        })
+        fields.push(Json {
+            key: "recipients",
+            label: "Recipients",
+            kind: "string-list",
+            required: false,
+            addLabel: "Add email"
+        })
+        fields.push(Json { key: "message", label: "Message", kind: "text", required: false, multiline: true })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    return Json { ok: true, config: Json { fields: [] } }
+}
+
+func resolveAd(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string, value: string) Json {
+    adRes := invAvailabilityDomains(apiCfg, inv, http, region)
+    if !adRes.flag("ok") { return Json { ok: false, ad: "", error: adRes.text("error") } }
+    var ads: string[] = []
+    for a in adRes.rows("ads") { ads.push(a.asText()) }
+    if value != "" && !testPattern("^\\d$", "", value) && includes(ads, value) {
+        return Json { ok: true, ad: value, error: "" }
+    }
+    numVal := parseNum(value)
+    idx := max(1, numVal.kind() == "number" ? numVal.asNum() : 1) - 1
+    if idx < 0 || idx >= ads.length {
+        plural := ads.length == 1 ? "" : "s"
+        pick := ads.length == 1 ? "1" : "1 to " + ads.length
+        return Json {
+            ok: false,
+            ad: "",
+            error: region + " has " + ads.length + " availability domain" + plural + "; pick AD " + pick + "."
+        }
+    }
+    return Json { ok: true, ad: ads[idx], error: "" }
+}
+
+func firstPublicSubnet(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string) Json {
+    cRes := invCompartments(apiCfg, inv, http)
+    if !cRes.flag("ok") { return Json { ok: false, subnetId: "", error: cRes.text("error") } }
+    for c in cRes.rows("compartments") {
+        sRes := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/subnets",
+            query: Json { compartmentId: c.text("id"), limit: 100 }
+        }, 100)
+        if !sRes.flag("ok") { continue }
+        for s in sRes.rows("items") {
+            if s.text("lifecycleState") == "AVAILABLE" && !s.flag("prohibitPublicIpOnVnic") {
+                return Json { ok: true, subnetId: s.text("id"), error: "" }
+            }
+        }
+    }
+    return Json {
+        ok: false,
+        subnetId: "",
+        error: "No public subnet found in " + region + ". Create a VCN with a public subnet there first, or pick a subnet."
+    }
+}
+
+export func resolveImage(apiCfg: Json, http: HttpHostServices, region: string, image: string, shape: string) Json {
+    if startsWith(image, "ocid1.image.") {
+        return Json { ok: true, imageId: image, error: "" }
+    }
+    parts := split(image, "|")
+    os := parts.length > 0 ? parts[0] : ""
+    ver := parts.length > 1 ? parts[1] : ""
+    res := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/images",
+        query: Json {
+            compartmentId: apiCfg.text("tenancyOcid"),
+            operatingSystem: os,
+            operatingSystemVersion: ver,
+            shape,
+            lifecycleState: "AVAILABLE",
+            sortBy: "TIMECREATED",
+            sortOrder: "DESC",
+            limit: 1
+        }
+    }, 1)
+    if !res.flag("ok") {
+        return Json { ok: false, imageId: "", error: res.text("error") }
+    }
+    items := res.rows("items")
+    if items.length == 0 {
+        return Json {
+            ok: false,
+            imageId: "",
+            error: "No " + os + " " + ver + " image for " + shape + " in " + region + "."
+        }
+    }
+    return Json { ok: true, imageId: items[0].text("id"), error: "" }
+}
+
+export func createResource(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    home := invHomeRegion(inv)
+    tenancy := apiCfg.text("tenancyOcid")
+    region := fields.text("region") != "" ? fields.text("region") : home
+    compartmentId := fields.text("compartmentId") != "" ? fields.text("compartmentId") : tenancy
+    name := trim(fields.text("name"))
+
+    if typeId == "compartment" {
+        parentId := fields.text("parentId") != "" ? fields.text("parentId") : tenancy
+        desc := fields.text("description") != "" ? fields.text("description") : name
+        res := ociRequest(apiCfg, http, Json {
+            service: "identity",
+            region: home,
+            method: "POST",
+            path: "/20160918/compartments",
+            body: Json { compartmentId: parentId, name, description: desc }
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        c := res.get("data")
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "compartment",
+                c.text("id"),
+                c.text("name"),
+                Json {
+                    name: c.text("name"),
+                    description: c.text("description"),
+                    parentId: c.text("compartmentId"),
+                    path: "",
+                    status: c.text("lifecycleState")
+                },
+                Json { id: c.text("id") },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "instance" {
+        sizeStr := fields.text("size") != "" ? fields.text("size") : "VM.Standard.E4.Flex/1/16"
+        parsed := parseSizeId(sizeStr)
+        shape := parsed.text("shape")
+        adRes := resolveAd(apiCfg, inv, http, region, fields.text("availabilityDomain") != "" ? fields.text("availabilityDomain") : "1")
+        if !adRes.flag("ok") { return Json { ok: false, resource: null, error: adRes.text("error") } }
+        ad := adRes.text("ad")
+
+        var subnetId = fields.text("subnetId")
+        if subnetId == "" {
+            subRes := firstPublicSubnet(apiCfg, inv, http, region)
+            if !subRes.flag("ok") { return Json { ok: false, resource: null, error: subRes.text("error") } }
+            subnetId = subRes.text("subnetId")
+        }
+        imgSpec := fields.text("image") != "" ? fields.text("image") : "Canonical Ubuntu|24.04"
+        imgRes := resolveImage(apiCfg, http, region, imgSpec, shape)
+        if !imgRes.flag("ok") { return Json { ok: false, resource: null, error: imgRes.text("error") } }
+        imageId := imgRes.text("imageId")
+
+        var srcDetails = Json { sourceType: "image", imageId }
+        bootVal := parseNum(fields.text("bootVolumeSizeGb"))
+        if bootVal.kind() == "number" && bootVal.asNum() > 0 {
+            srcDetails = srcDetails.set("bootVolumeSizeInGBs", bootVal)
+        }
+        var body = Json {
+            availabilityDomain: ad,
+            compartmentId,
+            displayName: name,
+            shape,
+            sourceDetails: srcDetails,
+            createVnicDetails: Json {
+                subnetId,
+                assignPublicIp: boolField(fields, "assignPublicIp", true)
+            }
+        }
+        if parsed.get("ocpus").kind() == "number" && parsed.get("memoryGb").kind() == "number" {
+            body = body.set("shapeConfig", Json {
+                ocpus: parsed.num("ocpus"),
+                memoryInGBs: parsed.num("memoryGb")
+            })
+        }
+        sshKey := trim(fields.text("sshPublicKey"))
+        if sshKey != "" {
+            body = body.set("metadata", Json { ssh_authorized_keys: sshKey })
+        }
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/instances",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        inst := res.get("data")
+        fetched := getInstance(apiCfg, inv, http, accountId, inst.text("id"))
+        if fetched.flag("ok") { return fetched }
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "instance",
+                inst.text("id"),
+                inst.text("displayName"),
+                Json {
+                    name: inst.text("displayName"),
+                    region,
+                    availabilityDomain: ad,
+                    compartmentId,
+                    size: sizeStr,
+                    shape,
+                    status: inst.text("lifecycleState")
+                },
+                Json { id: inst.text("id") },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "block-volume" {
+        adRes := resolveAd(apiCfg, inv, http, region, fields.text("availabilityDomain") != "" ? fields.text("availabilityDomain") : "1")
+        if !adRes.flag("ok") { return Json { ok: false, resource: null, error: adRes.text("error") } }
+        sizeVal := parseNum(fields.text("sizeGb"))
+        vpuVal := parseNum(fields.text("vpusPerGb"))
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/volumes",
+            body: Json {
+                availabilityDomain: adRes.text("ad"),
+                compartmentId,
+                displayName: name,
+                sizeInGBs: sizeVal.kind() == "number" && sizeVal.asNum() > 0 ? sizeVal.asNum() : 50,
+                vpusPerGB: vpuVal.kind() == "number" ? vpuVal.asNum() : 10
+            }
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        return Json {
+            ok: true,
+            resource: mapVolume(accountId, "block-volume", region, res.get("data"), dict<string>(), true, [])
+        }
+    }
+
+    if typeId == "vcn" {
+        cidr := fields.text("cidrBlock") != "" ? fields.text("cidrBlock") : "10.0.0.0/16"
+        var body = Json {
+            compartmentId,
+            displayName: name,
+            cidrBlocks: [cidr]
+        }
+        if fields.text("dnsLabel") != "" { body = body.set("dnsLabel", jsonValue(fields.text("dnsLabel"))) }
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/vcns",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        v := res.get("data")
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "vcn",
+                v.text("id"),
+                v.text("displayName"),
+                Json {
+                    name: v.text("displayName"),
+                    region,
+                    compartmentId,
+                    cidrBlocks: cidr,
+                    status: v.text("lifecycleState")
+                },
+                Json { id: v.text("id") },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "subnet" {
+        vcnId := fields.text("vcnId")
+        if vcnId == "" { return Json { ok: false, resource: null, error: "Pick the VCN the subnet goes in." } }
+        subnetRegion := invRegionOfOcid(apiCfg, inv, http, vcnId)
+        cidr := fields.text("cidrBlock") != "" ? fields.text("cidrBlock") : "10.0.0.0/24"
+        isPrivate := fields.text("access") == "private"
+        var body = Json {
+            compartmentId,
+            vcnId,
+            displayName: name,
+            cidrBlock: cidr,
+            prohibitPublicIpOnVnic: isPrivate
+        }
+        if fields.text("dnsLabel") != "" { body = body.set("dnsLabel", jsonValue(fields.text("dnsLabel"))) }
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region: subnetRegion,
+            method: "POST",
+            path: "/20160918/subnets",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        s := res.get("data")
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "subnet",
+                s.text("id"),
+                s.text("displayName"),
+                Json {
+                    name: s.text("displayName"),
+                    region: subnetRegion,
+                    compartmentId,
+                    vcnId: s.text("vcnId"),
+                    cidrBlock: s.text("cidrBlock"),
+                    access: isPrivate ? "private" : "public",
+                    status: s.text("lifecycleState")
+                },
+                Json { id: s.text("id") },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/publicIps",
+            body: Json { compartmentId, lifetime: "RESERVED", displayName: name }
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        ip := res.get("data")
+        ipAddr := ip.text("ipAddress")
+        disp := ip.text("displayName") != "" ? ip.text("displayName") : ipAddr
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "reserved-ip",
+                ip.text("id"),
+                disp,
+                Json {
+                    name: ip.text("displayName") != "" ? ip.text("displayName") : name,
+                    region,
+                    compartmentId,
+                    ipAddress: ipAddr,
+                    status: ip.text("lifecycleState"),
+                    assignedEntityId: ""
+                },
+                Json { ipAddress: ipAddr, id: ip.text("id") },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "load-balancer" {
+        minBwVal := parseNum(fields.text("minBandwidthMbps"))
+        maxBwVal := parseNum(fields.text("maxBandwidthMbps"))
+        minBw := minBwVal.kind() == "number" && minBwVal.asNum() > 0 ? minBwVal.asNum() : 10
+        maxBw := maxBwVal.kind() == "number" && maxBwVal.asNum() > 0 ? maxBwVal.asNum() : 100
+        var subIds: string[] = []
+        if fields.text("subnetId") != "" { subIds.push(fields.text("subnetId")) }
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20170115/loadBalancers",
+            body: Json {
+                compartmentId,
+                displayName: name,
+                shapeName: "flexible",
+                shapeDetails: Json {
+                    minimumBandwidthInMbps: minBw,
+                    maximumBandwidthInMbps: maxBw
+                },
+                subnetIds: subIds,
+                isPrivate: boolField(fields, "isPrivate", false)
+            }
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        workRequestId := res.get("headers").text("opc-work-request-id")
+        var lbId = ""
+        var i = 0
+        for workRequestId != "" && i < 10 && lbId == "" {
+            wrRes := ociGet(apiCfg, http, "iaas", region, "/20170115/loadBalancerWorkRequests/" + workRequestId, Json {})
+            if wrRes.flag("ok") {
+                wr := wrRes.get("data")
+                if wr.text("lifecycleState") == "FAILED" {
+                    errs := wr.rows("errorDetails")
+                    errMsg := errs.length > 0 && errs[0].text("message") != "" ? errs[0].text("message") : "OCI rejected the load balancer."
+                    return Json { ok: false, resource: null, error: errMsg }
+                }
+                lbId = wr.text("loadBalancerId")
+            }
+            if lbId == "" { sleep(1500) }
+            i = i + 1
+        }
+        if lbId == "" {
+            return Json {
+                ok: false,
+                resource: null,
+                error: "OCI accepted the load balancer but has not assigned it an id yet. It will appear on the next refresh."
+            }
+        }
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "load-balancer",
+                lbId,
+                name,
+                Json {
+                    name,
+                    region,
+                    compartmentId,
+                    shape: "flexible",
+                    minBandwidthMbps: minBw,
+                    maxBandwidthMbps: maxBw,
+                    backendSetCount: 0,
+                    status: "CREATING"
+                },
+                Json { id: lbId },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "bucket" {
+        nsRes := objectStorageNamespace(apiCfg, inv, http, region)
+        if !nsRes.flag("ok") { return Json { ok: false, resource: null, error: nsRes.text("error") } }
+        ns := nsRes.text("namespace")
+        var body = Json {
+            name,
+            compartmentId,
+            storageTier: fields.text("storageTier") != "" ? fields.text("storageTier") : "Standard",
+            publicAccessType: fields.text("publicAccessType") != "" ? fields.text("publicAccessType") : "NoPublicAccess",
+            versioning: fields.text("versioning") != "" ? fields.text("versioning") : "Disabled"
+        }
+        if fields.text("autoTiering") != "" {
+            body = body.set("autoTiering", jsonValue(fields.text("autoTiering")))
+        }
+        res := ociRequest(apiCfg, http, Json {
+            service: "objectstorage",
+            region,
+            method: "POST",
+            path: "/n/" + encodeUrlComponent(ns) + "/b",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        fetched := getBucket(apiCfg, inv, http, accountId, region, name, dict<string>(), false)
+        if fetched.flag("ok") { return fetched }
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "bucket",
+                bucketExternalId(region, name),
+                name,
+                Json { name, region, compartmentId, namespace: ns },
+                Json {},
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "autonomous-database" {
+        free := boolField(fields, "freeTier", false)
+        var body = Json {
+            compartmentId,
+            displayName: name,
+            dbName: fields.text("dbName"),
+            adminPassword: fields.text("adminPassword"),
+            dbWorkload: fields.text("workload") != "" ? fields.text("workload") : "OLTP"
+        }
+        if free {
+            body = body.set("isFreeTier", jsonValue(true))
+        } else {
+            ccVal := parseNum(fields.text("computeCount"))
+            stVal := parseNum(fields.text("storageTb"))
+            body = body.set("computeModel", jsonValue("ECPU"))
+            body = body.set("computeCount", jsonValue(ccVal.kind() == "number" && ccVal.asNum() > 0 ? ccVal.asNum() : 2))
+            body = body.set("dataStorageSizeInTBs", jsonValue(stVal.kind() == "number" && stVal.asNum() > 0 ? stVal.asNum() : 1))
+            body = body.set("isAutoScalingEnabled", jsonValue(boolField(fields, "autoScaling", true)))
+            body = body.set("licenseModel", jsonValue(fields.text("licenseModel") != "" ? fields.text("licenseModel") : "LICENSE_INCLUDED"))
+        }
+        res := ociRequest(apiCfg, http, Json {
+            service: "database",
+            region,
+            method: "POST",
+            path: "/20160918/autonomousDatabases",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        return Json {
+            ok: true,
+            resource: mapAutonomousDatabase(accountId, region, res.get("data"), dict<string>())
+        }
+    }
+
+    if typeId == "budget" {
+        targetType := fields.text("targetType") == "TAG" ? "TAG" : "COMPARTMENT"
+        if targetType == "TAG" && (fields.text("targetTagKey") == "" || trim(fields.text("targetTagValue")) == "") {
+            return Json { ok: false, resource: null, error: "Pick a cost-tracking tag and enter the value to track." }
+        }
+        var target = fields.text("targetCompartmentId") != "" ? fields.text("targetCompartmentId") : tenancy
+        if targetType == "TAG" {
+            target = fields.text("targetTagKey") + "." + trim(fields.text("targetTagValue"))
+        }
+        amtVal := parseNum(fields.text("amount"))
+        amount := amtVal.kind() == "number" ? round(amtVal.asNum()) : 0
+        if !(amount > 0) {
+            return Json { ok: false, resource: null, error: "The budget amount must be a whole number above zero." }
+        }
+        var body = Json {
+            compartmentId: tenancy,
+            displayName: name,
+            amount,
+            resetPeriod: "MONTHLY",
+            processingPeriodType: fields.text("processingPeriodType") != "" ? fields.text("processingPeriodType") : "MONTH",
+            targetType,
+            targets: [target]
+        }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        res := ociRequest(apiCfg, http, Json {
+            service: "usage",
+            region: home,
+            method: "POST",
+            path: "/20190111/budgets",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        var b = res.get("data")
+        threshVal := parseNum(fields.text("alertThresholdPercent"))
+        if threshVal.kind() == "number" && threshVal.asNum() > 0 {
+            thresh := threshVal.asNum()
+            rRes := ociRequest(apiCfg, http, Json {
+                service: "usage",
+                region: home,
+                method: "POST",
+                path: "/20190111/budgets/" + b.text("id") + "/alertRules",
+                body: Json {
+                    displayName: name + " " + thresh + "%",
+                    "type": "ACTUAL",
+                    thresholdType: "PERCENTAGE",
+                    threshold: thresh,
+                    recipients: recipientsOf(fields.text("alertRecipients"))
+                }
+            })
+            if !rRes.flag("ok") { return Json { ok: false, resource: null, error: rRes.text("error") } }
+            prevCount := b.get("alertRuleCount").kind() == "number" ? b.num("alertRuleCount") : 0
+            b = b.set("alertRuleCount", jsonValue(prevCount + 1))
+        }
+        return Json { ok: true, resource: mapBudget(accountId, b) }
+    }
+
+    if typeId == "budget-alert-rule" {
+        budgetId := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("budgetId")
+        if budgetId == "" { return Json { ok: false, resource: null, error: "Pick the budget this alert belongs to." } }
+        threshVal := parseNum(fields.text("threshold"))
+        var body = Json {
+            "type": fields.text("type") != "" ? fields.text("type") : "ACTUAL",
+            thresholdType: fields.text("thresholdType") != "" ? fields.text("thresholdType") : "PERCENTAGE",
+            threshold: threshVal.kind() == "number" ? threshVal.asNum() : 80,
+            recipients: recipientsOf(fields.text("recipients"))
+        }
+        if name != "" { body = body.set("displayName", jsonValue(name)) }
+        if fields.text("message") != "" { body = body.set("message", jsonValue(fields.text("message"))) }
+        res := ociRequest(apiCfg, http, Json {
+            service: "usage",
+            region: home,
+            method: "POST",
+            path: "/20190111/budgets/" + budgetId + "/alertRules",
+            body
+        })
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        r := res.get("data")
+        ruleObj := r.text("budgetId") != "" ? r : r.set("budgetId", jsonValue(budgetId))
+        return Json { ok: true, resource: mapAlertRule(accountId, ruleObj) }
+    }
+
+    return Json { ok: false, resource: null, error: "Oracle Cloud plugin: cannot create \"" + typeId + "\"" }
+}

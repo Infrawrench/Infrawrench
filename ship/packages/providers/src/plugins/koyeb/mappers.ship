@@ -1,0 +1,491 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, replace, toLower, substring, len } from "std/str"
+import { finite, round, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { Dict } from "std/collections"
+
+export func strVal(v: Json) string {
+    if !v.present() { return "" }
+    return trim(v.asText())
+}
+
+export func parseNumVal(v: Json) Json {
+    if !v.present() { return jsonValue(null) }
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if v.kind() == "string" {
+        raw := trim(v.asText())
+        if raw == "" { return jsonValue(null) }
+        n := parseNumber(raw)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func makeKoyebInstance(opts: Json) Json {
+    timestamp := isoFromMillis(now())
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    externalId := opts.text("externalId")
+    displayName := opts.text("displayName") != "" ? opts.text("displayName") : externalId
+    rawFields := opts.get("fields")
+    var fields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            val := rawFields.get(k)
+            if val.present() && val.kind() != "null" {
+                fields = fields.set(k, val)
+            }
+        }
+    }
+    outputs := opts.get("outputs").kind() == "object" ? opts.get("outputs") : Json {}
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : timestamp
+    updatedAt := opts.text("updatedAt") != "" ? opts.text("updatedAt") : createdAt
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "koyeb",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt,
+        lastSyncedAt: timestamp
+    }
+    parentTypeId := opts.text("parentTypeId")
+    parentExternalId := opts.text("parentExternalId")
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func appHost(app: Json) string {
+    if app.kind() != "object" { return "" }
+    domains := app.rows("domains")
+    for d in domains {
+        if d.text("type") == "CUSTOM" && d.text("status") == "ACTIVE" {
+            return d.text("name")
+        }
+    }
+    return domains.length > 0 ? domains[0].text("name") : ""
+}
+
+func joinStrings(items: Json[], sep: string) string {
+    var parts: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, sep)
+}
+
+export func mapOrganization(o: Json, extra: Json, accountId: string) Json {
+    var fields = Json {
+        name: o.text("name"),
+        plan: o.text("plan"),
+        status: o.text("status"),
+        statusMessage: o.text("status_message"),
+        trialEndsAt: o.flag("trialing") ? o.text("trial_ends_at") : ""
+    }
+    if o.get("has_payment_method").kind() == "boolean" {
+        fields = fields.set("hasPaymentMethod", jsonValue(o.flag("has_payment_method")))
+    }
+    if extra.kind() == "object" {
+        budgetVal := parseNumVal(extra.get("budgetCents"))
+        if budgetVal.kind() == "number" {
+            fields = fields.set("spendingAlert", jsonValue(budgetVal.asNum() / 100))
+        }
+        appsVal := parseNumVal(extra.get("apps"))
+        if appsVal.kind() == "number" {
+            fields = fields.set("apps", appsVal)
+        }
+        servicesVal := parseNumVal(extra.get("services"))
+        if servicesVal.kind() == "number" {
+            fields = fields.set("services", servicesVal)
+        }
+        instancesVal := parseNumVal(extra.get("instances"))
+        if instancesVal.kind() == "number" {
+            fields = fields.set("instances", instancesVal)
+        }
+    }
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "organization",
+        externalId: o.text("id"),
+        displayName: o.text("name"),
+        fields,
+        outputs: Json { organizationId: o.text("id") }
+    })
+}
+
+export func mapProject(p: Json, accountId: string) Json {
+    var fields = Json {
+        name: p.text("name"),
+        description: p.text("description"),
+        createdAt: p.text("created_at")
+    }
+    sc := parseNumVal(p.get("service_count"))
+    if sc.kind() == "number" {
+        fields = fields.set("serviceCount", sc)
+    }
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "project",
+        externalId: p.text("id"),
+        displayName: p.text("name"),
+        fields,
+        outputs: Json { projectId: p.text("id") },
+        createdAt: p.text("created_at")
+    })
+}
+
+export func mapApp(a: Json, accountId: string) Json {
+    host := appHost(a)
+    var domNames: string[] = []
+    for d in a.rows("domains") {
+        domNames.push(d.text("name"))
+    }
+    fields := Json {
+        name: a.text("name"),
+        status: a.text("status"),
+        domains: join(domNames, ", "),
+        messages: joinStrings(a.rows("messages"), "; "),
+        pausedAt: a.text("status") == "PAUSED" ? a.text("paused_at") : "",
+        createdAt: a.text("created_at")
+    }
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "app",
+        externalId: a.text("id"),
+        displayName: a.text("name"),
+        fields,
+        outputs: Json {
+            appId: a.text("id"),
+            hostname: host,
+            url: host != "" ? "https://" + host : ""
+        },
+        createdAt: a.text("created_at"),
+        updatedAt: a.text("updated_at")
+    })
+}
+
+func scalingOf(defObj: Json) Json {
+    scalings := defObj.kind() == "object" ? defObj.rows("scalings") : []
+    var chosen = jsonValue(null)
+    for sc in scalings {
+        if sc.rows("scopes").length == 0 {
+            chosen = sc
+            break
+        }
+    }
+    if !chosen.present() && scalings.length > 0 {
+        chosen = scalings[0]
+    }
+    var out = Json {}
+    if chosen.kind() == "object" {
+        minVal := parseNumVal(chosen.get("min"))
+        maxVal := parseNumVal(chosen.get("max"))
+        if minVal.kind() == "number" { out = out.set("min", minVal) }
+        if maxVal.kind() == "number" { out = out.set("max", maxVal) }
+    }
+    return out
+}
+
+export func mapService(s: Json, app: Json, latest: Json, accountId: string) Json {
+    defObj := latest.kind() == "object" ? latest.get("definition") : Json {}
+    sc := scalingOf(defObj)
+    db := defObj.kind() == "object" ? defObj.get("database").get("neon_postgres") : Json {}
+    dbInfo := latest.kind() == "object" ? latest.get("database_info").get("neon_postgres") : Json {}
+    host := appHost(app)
+    routesList := defObj.kind() == "object" ? defObj.rows("routes") : []
+    routePath := routesList.length > 0 && routesList[0].text("path") != "" ? routesList[0].text("path") : "/"
+    url := s.text("type") == "WEB" && host != "" ?
+        "https://" + host + (routePath == "/" ? "" : routePath) :
+        ""
+
+    var regions: string[] = []
+    if defObj.kind() == "object" && defObj.get("regions").kind() == "array" {
+        for r in defObj.rows("regions") {
+            regions.push(r.asText())
+        }
+    } else if db.kind() == "object" && db.text("region") != "" {
+        regions.push(db.text("region"))
+    }
+
+    instTypes := defObj.kind() == "object" ? defObj.rows("instance_types") : []
+    instType := instTypes.length > 0 && instTypes[0].text("type") != "" ?
+        instTypes[0].text("type") :
+        (db.kind() == "object" ? db.text("instance_type") : "")
+
+    gitObj := defObj.kind() == "object" ? defObj.get("git") : Json {}
+    dockerObj := defObj.kind() == "object" ? defObj.get("docker") : Json {}
+    bpObj := gitObj.kind() == "object" ? gitObj.get("buildpack") : Json {}
+    buildCmd := bpObj.text("build_command") != "" ? bpObj.text("build_command") : gitObj.text("build_command")
+    runCmd := bpObj.text("run_command") != "" ?
+        bpObj.text("run_command") :
+        (gitObj.text("run_command") != "" ? gitObj.text("run_command") : dockerObj.text("command"))
+
+    var portParts: string[] = []
+    if defObj.kind() == "object" {
+        for p in defObj.rows("ports") {
+            proto := p.text("protocol") != "" ? p.text("protocol") : "http"
+            portParts.push(p.text("port") + "/" + proto)
+        }
+    }
+    var routeParts: string[] = []
+    for r in routesList {
+        rp := r.text("path") != "" ? r.text("path") : "/"
+        routeParts.push(rp + " → " + r.text("port"))
+    }
+
+    var fields = Json {
+        name: s.text("name"),
+        "type": s.text("type"),
+        status: s.text("status"),
+        region: regions.length > 0 ? regions[0] : "",
+        regions: join(regions, ", "),
+        instanceType: instType,
+        image: dockerObj.text("image"),
+        repository: gitObj.text("repository"),
+        branch: gitObj.text("branch"),
+        buildCommand: buildCmd,
+        runCommand: runCmd,
+        ports: join(portParts, ", "),
+        routes: join(routeParts, ", "),
+        dbHost: dbInfo.kind() == "object" ? dbInfo.text("server_host") : "",
+        dbState: dbInfo.kind() == "object" ? dbInfo.text("endpoint_state") : "",
+        activeDeploymentId: s.text("active_deployment_id"),
+        latestDeploymentId: s.text("latest_deployment_id"),
+        appId: s.text("app_id"),
+        appName: app.kind() == "object" ? app.text("name") : "",
+        messages: joinStrings(s.rows("messages"), "; "),
+        createdAt: s.text("created_at")
+    }
+    if sc.get("min").kind() == "number" { fields = fields.set("minScale", sc.get("min")) }
+    if sc.get("max").kind() == "number" { fields = fields.set("maxScale", sc.get("max")) }
+    if defObj.kind() == "object" && defObj.get("env").kind() == "array" {
+        fields = fields.set("envCount", jsonValue(defObj.rows("env").length))
+    }
+    pgVer := db.kind() == "object" ? parseNumVal(db.get("pg_version")) : jsonValue(null)
+    if pgVer.kind() == "number" && pgVer.asNum() > 0 {
+        fields = fields.set("pgVersion", pgVer)
+    }
+    sizeBytes := dbInfo.kind() == "object" ? parseNumVal(dbInfo.get("default_branch_logical_size")) : jsonValue(null)
+    if sizeBytes.kind() == "number" {
+        fields = fields.set("dbSizeMb", jsonValue(round(sizeBytes.asNum() / 1048576)))
+    }
+
+    appNameStr := app.kind() == "object" ? app.text("name") : ""
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "service",
+        externalId: s.text("id"),
+        displayName: s.text("name"),
+        fields,
+        outputs: Json {
+            serviceId: s.text("id"),
+            url,
+            privateHost: appNameStr != "" ? s.text("name") + "." + appNameStr + ".internal" : ""
+        },
+        parentTypeId: "app",
+        parentExternalId: s.text("app_id"),
+        createdAt: s.text("created_at"),
+        updatedAt: s.text("updated_at")
+    })
+}
+
+export func mapDeployment(d: Json, activeId: string, accountId: string) Json {
+    prov := d.get("provisioning_info")
+    trig := d.get("metadata").get("trigger")
+    trigGit := trig.get("git")
+    defObj := d.get("definition")
+    defGit := defObj.get("git")
+
+    sha := prov.text("sha") != "" ?
+        prov.text("sha") :
+        (trigGit.text("sha") != "" ? trigGit.text("sha") : defGit.text("sha"))
+    rawMsg := trigGit.text("message")
+    msgLines := split(rawMsg, "\n")
+    commitMsg := msgLines.length > 0 ? msgLines[0] : ""
+    image := prov.text("image") != "" ? prov.text("image") : defObj.get("docker").text("image")
+
+    shortSha := len(sha) > 7 ? substring(sha, 0, 7) : sha
+    var nameParts: string[] = []
+    if shortSha != "" { nameParts.push(shortSha) }
+    if commitMsg != "" { nameParts.push(commitMsg) }
+    var displayName = join(nameParts, " ")
+    if displayName == "" { displayName = image }
+    if displayName == "" && d.text("version") != "" { displayName = "v" + d.text("version") }
+    if displayName == "" { displayName = d.text("id") }
+
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "deployment",
+        externalId: d.text("id"),
+        displayName,
+        fields: Json {
+            status: d.text("status"),
+            trigger: toLower(trig.text("type")),
+            sha,
+            commitMessage: commitMsg,
+            image,
+            active: d.text("id") == activeId,
+            messages: joinStrings(d.rows("messages"), "; "),
+            serviceId: d.text("service_id"),
+            appId: d.text("app_id"),
+            createdAt: d.text("created_at"),
+            succeededAt: d.text("succeeded_at")
+        },
+        outputs: Json { deploymentId: d.text("id") },
+        parentTypeId: "service",
+        parentExternalId: d.text("service_id"),
+        createdAt: d.text("created_at")
+    })
+}
+
+export func mapInstance(inst: Json, accountId: string) Json {
+    instType := inst.text("type") != "" ? inst.text("type") : "instance"
+    reg := inst.text("region")
+    repVal := parseNumVal(inst.get("replica_index"))
+    repNum := repVal.kind() == "number" ? repVal.asNum() : 0
+    displayName := trim(instType + " " + reg + " #" + repNum)
+    var fields = Json {
+        status: inst.text("status"),
+        "type": inst.text("type"),
+        region: reg,
+        datacenter: inst.text("datacenter"),
+        messages: joinStrings(inst.rows("messages"), "; "),
+        serviceId: inst.text("service_id"),
+        createdAt: inst.text("created_at")
+    }
+    if repVal.kind() == "number" {
+        fields = fields.set("replicaIndex", repVal)
+    }
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "instance",
+        externalId: inst.text("id"),
+        displayName,
+        fields,
+        parentTypeId: "service",
+        parentExternalId: inst.text("service_id"),
+        createdAt: inst.text("created_at")
+    })
+}
+
+func registryOf(s: Json) string {
+    if s.get("docker_hub_registry").kind() == "object" { return "Docker Hub" }
+    if s.get("github_registry").kind() == "object" { return "GitHub" }
+    if s.get("gitlab_registry").kind() == "object" { return "GitLab" }
+    if s.get("digital_ocean_registry").kind() == "object" { return "DigitalOcean" }
+    if s.get("gcp_container_registry").kind() == "object" { return "Google Artifact Registry" }
+    if s.get("azure_container_registry").kind() == "object" { return "Azure Container Registry" }
+    if s.get("private_registry").kind() == "object" {
+        u := s.get("private_registry").text("url")
+        return u != "" ? u : "Private registry"
+    }
+    return ""
+}
+
+export func mapSecret(s: Json, accountId: string) Json {
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "secret",
+        externalId: s.text("id"),
+        displayName: s.text("name"),
+        fields: Json {
+            name: s.text("name"),
+            "type": s.text("type"),
+            registry: registryOf(s),
+            createdAt: s.text("created_at"),
+            updatedAt: s.text("updated_at")
+        },
+        outputs: Json { secretName: s.text("name") },
+        createdAt: s.text("created_at")
+    })
+}
+
+export func mapDomain(d: Json, appNames: Dict<string>, accountId: string) Json {
+    appId := d.text("app_id")
+    appName := appId != "" ? appNames.getOr(appId, "") : ""
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "domain",
+        externalId: d.text("id"),
+        displayName: d.text("name"),
+        fields: Json {
+            name: d.text("name"),
+            "type": d.text("type"),
+            status: d.text("status"),
+            intendedCname: d.text("intended_cname"),
+            appId,
+            appName,
+            verifiedAt: d.text("verified_at"),
+            messages: joinStrings(d.rows("messages"), "; "),
+            createdAt: d.text("created_at")
+        },
+        outputs: Json {
+            hostname: d.text("name"),
+            url: "https://" + d.text("name"),
+            cnameTarget: d.text("intended_cname")
+        },
+        createdAt: d.text("created_at")
+    })
+}
+
+export func mapVolume(v: Json, accountId: string) Json {
+    statusStr := toLower(replace(v.text("status"), "PERSISTENT_VOLUME_STATUS_", ""))
+    var fields = Json {
+        name: v.text("name"),
+        region: v.text("region"),
+        status: statusStr,
+        serviceId: v.text("service_id"),
+        snapshotId: v.text("snapshot_id"),
+        createdAt: v.text("created_at")
+    }
+    maxSz := parseNumVal(v.get("max_size"))
+    if maxSz.kind() == "number" { fields = fields.set("sizeGb", maxSz) }
+    curSz := parseNumVal(v.get("cur_size"))
+    if curSz.kind() == "number" { fields = fields.set("usedGb", curSz) }
+    if v.get("read_only").kind() == "boolean" {
+        fields = fields.set("readOnly", jsonValue(v.flag("read_only")))
+    }
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "volume",
+        externalId: v.text("id"),
+        displayName: v.text("name"),
+        fields,
+        outputs: Json { volumeId: v.text("id") },
+        createdAt: v.text("created_at")
+    })
+}
+
+export func mapSnapshot(s: Json, accountId: string) Json {
+    statusStr := toLower(replace(s.text("status"), "SNAPSHOT_STATUS_", ""))
+    typeStr := toLower(replace(s.text("type"), "SNAPSHOT_TYPE_", ""))
+    var fields = Json {
+        name: s.text("name"),
+        status: statusStr,
+        "type": typeStr,
+        region: s.text("region"),
+        parentVolumeId: s.text("parent_volume_id"),
+        createdAt: s.text("created_at")
+    }
+    sz := parseNumVal(s.get("size"))
+    if sz.kind() == "number" { fields = fields.set("size", sz) }
+    return makeKoyebInstance(Json {
+        accountId,
+        typeId: "snapshot",
+        externalId: s.text("id"),
+        displayName: s.text("name") != "" ? s.text("name") : s.text("id"),
+        fields,
+        createdAt: s.text("created_at")
+    })
+}

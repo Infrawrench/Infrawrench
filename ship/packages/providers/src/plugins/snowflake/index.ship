@@ -1,0 +1,186 @@
+import { embed } from "std/embed"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { parseAccount } from "./account"
+import { isNotAuthorized, runSql, strVal } from "./api"
+import { parseCredential } from "./auth"
+import { createSnowflakeClient } from "./client"
+import { snowflakeRemediationCommands } from "./remediation"
+import { parseSnowflakeStatusFeed } from "./status_feed"
+import { mapSnowflakeTerraformResource, snowflakeTerraformExport } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listSnowflakeCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "role" && fieldKey != "warehouse" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    acctRes := parseAccount(creds.text("account"))
+    if !acctRes.flag("ok") { return ClientReply.Err(acctRes.text("error"), 0) }
+    account := acctRes.get("account")
+
+    user := trim(creds.text("user"))
+    if user == "" { return ClientReply.Err("Enter the user first.", 0) }
+
+    credRes := parseCredential(creds.text("credential"))
+    if !credRes.flag("ok") { return ClientReply.Err(credRes.text("error"), 0) }
+
+    caCert := creds.text("caCert")
+    role := trim(creds.text("role"))
+    httpService := httpOf(services)
+
+    var ctx = Json {
+        account,
+        credential: credRes.get("credential"),
+        user
+    }
+    if fieldKey == "warehouse" && role != "" {
+        ctx = ctx.set("role", jsonValue(role))
+    }
+    if caCert != "" {
+        ctx = ctx.set("caCert", jsonValue(caCert))
+    }
+
+    authCache := dict<Json>()
+    if fieldKey == "role" {
+        res := runSql(ctx, httpService, authCache, "SELECT CURRENT_AVAILABLE_ROLES() AS ROLES", Json {})
+        if !res.flag("ok") {
+            if isNotAuthorized(res) {
+                return ClientReply.Err("Snowflake rejected the connection to " + account.text("display") + ". Check the account identifier, that the user is spelled as in Snowflake, and that the public key is registered (or the token is valid).", 0)
+            }
+            return ClientReply.Err(res.text("error"), 0)
+        }
+        rows := res.rows("rows")
+        rawStr := rows.length > 0 ? strVal(rows[0].get("roles")) : "[]"
+        parsed := readJson(rawStr != "" ? rawStr : "[]")
+        var roleNames: string[] = []
+        if parsed.kind() == "array" {
+            for item in parsed.list() { roleNames.push(item.asText()) }
+        }
+        ordered := sorted(roleNames, compareText)
+        var opts: Json[] = []
+        for r in ordered { opts.push(Json { id: r, label: r }) }
+        return ClientReply.Ok(jsonValue(opts))
+    }
+
+    res := runSql(ctx, httpService, authCache, "SHOW WAREHOUSES", Json {})
+    if !res.flag("ok") {
+        if isNotAuthorized(res) {
+            return ClientReply.Err("Snowflake rejected the connection to " + account.text("display") + ". Check the account identifier, that the user is spelled as in Snowflake, and that the public key is registered (or the token is valid).", 0)
+        }
+        return ClientReply.Err(res.text("error"), 0)
+    }
+    var opts: Json[] = []
+    for w in res.rows("rows") {
+        nm := strVal(w.get("name"))
+        opts.push(Json {
+            id: nm,
+            label: nm,
+            description: strVal(w.get("size")) + ", " + toLower(strVal(w.get("state")))
+        })
+    }
+    return ClientReply.Ok(jsonValue(opts))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(snowflakeTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapSnowflakeTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createSnowflakeClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseSnowflakeStatusFeed(body),
+        remediationCommands: (finding: Json) => snowflakeRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listSnowflakeCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "snowflake")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "snowflake manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"code\":\"090001\",\"statementHandle\":\"h1\",\"resultSetMetaData\":{\"numRows\":0,\"rowType\":[]},\"data\":[]}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":acct_1",
+                    pluginId: "snowflake",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "acct_1",
+                    displayName: "Snowflake Account",
+                    name: "Snowflake Account",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(snowflake-account) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "snowflake should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

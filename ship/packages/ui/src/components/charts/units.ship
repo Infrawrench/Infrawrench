@@ -1,0 +1,37 @@
+import { abs, log10, log, pow, min, floor, fixed } from "std/math"
+import { trim, startsWith } from "std/str"
+import { compactText, numberText } from "std/intl"
+
+export func metricValue(n: number, raw: string, peak: number, locale: string) string {
+    if raw == "bytes" || raw == "bytes/s" {
+        units := ["B","KiB","MiB","GiB","TiB","PiB"]
+        exponent := peak < 1024 ? 0 : min(floor(log(peak)/log(1024)),units.length-1)
+        scaled := n/pow(1024,exponent)
+        precision := exponent == 0 ? 0 : abs(scaled) < 10 ? 2 : abs(scaled) < 100 ? 1 : 0
+        return fixed(scaled,precision) + " " + units[exponent] + (raw == "bytes/s" ? "/s" : "")
+    }
+    unit := trim(raw)
+    glued := unit == "" || startsWith(unit,"%") || startsWith(unit,"‰") || startsWith(unit,"°") || startsWith(unit,"/")
+    precision := abs(n) > 0 && abs(n) < 1 ? min(100,2-floor(log10(abs(n)))) : 2
+    text := peak >= 1000 ? compactText(n,locale,1) : numberText(n,locale,"",0,precision)
+    return text + (glued ? "" : " ") + unit
+}
+
+export struct TimeLabels {
+    tick: string
+    tooltip: string
+    zone: string
+}
+
+export func timeLabels(times: number[]) TimeLabels {
+    day := 86400000
+    var daily = times.length > 1
+    var midnight = true
+    for i, time := range times {
+        if i > 0 && time-times[i-1] < day { daily = false }
+        if time%day != 0 { midnight = false }
+    }
+    if daily { return TimeLabels { tick: "month-day", tooltip: "short", zone: midnight ? "UTC" : "" } }
+    span := times.length > 1 ? times[times.length-1]-times[0] : 0
+    return TimeLabels { tick: span < 93600000 ? "time-24" : "short-time-24", tooltip: "short-time-24", zone: "" }
+}

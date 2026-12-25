@@ -1,0 +1,117 @@
+import { jsonValue } from "std/json"
+import { fieldBool, fieldString, tfStr, tfBool, tfRef } from "@infrawrench/ship-plugin-base"
+
+export func mapSupabaseTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "supabase-project" {
+        ref := fieldString(fields, "ref") != "" ? fieldString(fields, "ref") : resource.text("externalId")
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        org := fieldString(fields, "organizationSlug")
+        region := fieldString(fields, "region")
+        if ref == "" || org == "" || region == "" { return jsonValue(null) }
+        varName := "supabase_db_password_" + ref
+        var attributes = Json {
+            organization_id: tfStr(org),
+            name: tfStr(name),
+            region: tfStr(region),
+            database_password: tfRef("var." + varName)
+        }
+        size := fieldString(fields, "computeSize")
+        if size != "" {
+            attributes = attributes.set("instance_size", tfStr(size))
+        }
+        return Json {
+            resource: Json {
+                "type": "supabase_project",
+                name,
+                attributes,
+                importId: ref,
+                comments: [
+                    "database_password is only used at create time; after an import, set it",
+                    "to the project's current password or Terraform will not change it."
+                ]
+            },
+            variables: [
+                Json {
+                    name: varName,
+                    description: "Database password for " + name,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if typeId == "supabase-branch" {
+        parent := fieldString(fields, "parentRef")
+        gitBranch := fieldString(fields, "gitBranch")
+        if parent == "" || gitBranch == "" || fieldBool(fields, "isDefault") {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            parent_project_ref: tfStr(parent),
+            git_branch: tfStr(gitBranch)
+        }
+        if fieldBool(fields, "persistent") {
+            attributes = attributes.set("persistent", tfBool(true))
+        }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        return Json {
+            resource: Json {
+                "type": "supabase_branch",
+                name,
+                attributes,
+                comments: ["Import with the branch UUID from `supabase branches list`."]
+            }
+        }
+    }
+
+    if typeId == "supabase-api-key" {
+        ref := fieldString(fields, "projectRef")
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        keyType := fieldString(fields, "type")
+        if ref == "" || name == "" || keyType == "legacy" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            project_ref: tfStr(ref),
+            name: tfStr(name)
+        }
+        description := fieldString(fields, "description")
+        if description != "" {
+            attributes = attributes.set("description", tfStr(description))
+        }
+        return Json {
+            resource: Json {
+                "type": "supabase_apikey",
+                name,
+                attributes,
+                importId: ref + "/" + name
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func supabaseTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "supabase",
+            source: "supabase/supabase",
+            version: "~> 1.11"
+        },
+        providerConfig: Json {
+            access_token: tfRef("var.supabase_access_token")
+        },
+        variables: [
+            Json {
+                name: "supabase_access_token",
+                description: "Supabase personal access token (sbp_…)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["supabase-project", "supabase-branch", "supabase-api-key"]
+    }
+}

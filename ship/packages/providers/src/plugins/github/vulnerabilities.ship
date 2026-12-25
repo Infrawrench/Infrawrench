@@ -1,0 +1,210 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, startsWith } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    listTruncatedError,
+    normalizeVulnerabilityFindings,
+    normalizeVulnerabilitySeverity,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dependabotAlertsPage, nextLinkAfterCursor, ownerBase, statusOf } from "./api"
+
+export func dependabotMaxPages() number {
+    return 1000
+}
+
+func isValidCvss(c: Json) bool {
+    return c.kind() == "object" && c.get("score").kind() == "number" && c.num("score") > 0 && c.text("vector_string") != ""
+}
+
+func pickCvss(advisory: Json) Json {
+    sev := advisory.get("cvss_severities")
+    if sev.kind() == "object" {
+        v3 := sev.get("cvss_v3")
+        if isValidCvss(v3) { return v3 }
+        v4 := sev.get("cvss_v4")
+        if isValidCvss(v4) { return v4 }
+    }
+    legacy := advisory.get("cvss")
+    if isValidCvss(legacy) { return legacy }
+    return jsonValue(null)
+}
+
+func severityFromScore(score: number) string {
+    if score >= 9 { return "critical" }
+    if score >= 7 { return "high" }
+    if score >= 4 { return "medium" }
+    if score > 0 { return "low" }
+    return "unknown"
+}
+
+export func mapDependabotAlert(alert: Json) Json {
+    repoObj := alert.get("repository")
+    repo := repoObj.kind() == "object" ? repoObj.text("full_name") : ""
+    advisory := alert.get("security_advisory")
+    numVal := alert.get("number")
+    if repo == "" || numVal.kind() != "number" || advisory.kind() != "object" {
+        return jsonValue(null)
+    }
+    if advisory.text("withdrawn_at") != "" {
+        return jsonValue(null)
+    }
+    cve := advisory.text("cve_id")
+    ghsa := advisory.text("ghsa_id")
+    advisoryId := cve != "" ? cve : ghsa
+    if advisoryId == "" { return jsonValue(null) }
+
+    var aliases: string[] = []
+    if ghsa != "" && ghsa != advisoryId {
+        aliases.push(ghsa)
+    }
+    for ident in advisory.rows("identifiers") {
+        v := ident.text("value")
+        if v != "" && v != advisoryId && !includes(aliases, v) {
+            aliases.push(v)
+        }
+    }
+
+    cvss := pickCvss(advisory)
+    vuln := alert.get("security_vulnerability")
+    dep := alert.get("dependency")
+    pkg := dep.kind() == "object" && dep.get("package").kind() == "object"
+        ? dep.get("package")
+        : (vuln.kind() == "object" ? vuln.get("package") : jsonValue(null))
+    patched := vuln.kind() == "object" ? vuln.get("first_patched_version") : jsonValue(null)
+
+    rawSev := vuln.kind() == "object" && vuln.text("severity") != ""
+        ? vuln.text("severity")
+        : advisory.text("severity")
+    var severity = rawSev != "" ? normalizeVulnerabilitySeverity(rawSev) : "unknown"
+    if severity == "unknown" && cvss.kind() == "object" {
+        severity = severityFromScore(cvss.num("score"))
+    }
+
+    var artifact = Json { kind: "repository", name: repo }
+    if repoObj.text("html_url") != "" {
+        artifact = artifact.set("url", jsonValue(repoObj.text("html_url")))
+    }
+
+    var finding = Json {
+        id: repo + "#" + numVal.asNum(),
+        advisoryId,
+        severity,
+        artifact
+    }
+    if aliases.length > 0 { finding = finding.set("aliases", jsonValue(aliases)) }
+    if advisory.text("summary") != "" { finding = finding.set("title", jsonValue(advisory.text("summary"))) }
+    if cvss.kind() == "object" {
+        finding = finding.set("cvssScore", cvss.get("score"))
+        finding = finding.set("cvssVector", jsonValue(cvss.text("vector_string")))
+    }
+    if pkg.kind() == "object" {
+        if pkg.text("name") != "" { finding = finding.set("packageName", jsonValue(pkg.text("name"))) }
+        if pkg.text("ecosystem") != "" { finding = finding.set("packageEcosystem", jsonValue(pkg.text("ecosystem"))) }
+    }
+    patchedId := patched.kind() == "object" ? patched.text("identifier") : ""
+    if patchedId != "" {
+        finding = finding.set("fixedVersion", jsonValue(patchedId))
+    }
+    if vuln.kind() == "object" && vuln.get("first_patched_version").exists() {
+        finding = finding.set("fixAvailable", jsonValue(patchedId != ""))
+    }
+    if alert.text("created_at") != "" {
+        finding = finding.set("firstSeenAt", jsonValue(alert.text("created_at")))
+    }
+    if alert.text("html_url") != "" {
+        finding = finding.set("url", jsonValue(alert.text("html_url")))
+    }
+    return finding
+}
+
+func stripApiPrefix(msg: string) string {
+    if !startsWith(msg, "GitHub API error ") { return msg }
+    idx := indexOf(msg, ": ")
+    if idx < 0 { return msg }
+    return substring(msg, idx + 2, len(msg))
+}
+
+func accessError(ctx: Json, errRes: Json) Json {
+    st := statusOf(errRes)
+    if st != 403 && st != 404 {
+        return jsonValue(null)
+    }
+    detail := stripApiPrefix(errRes.text("error"))
+    owner := ctx.get("owner")
+    isOrg := owner.text("kind") == "org"
+    who := isOrg
+        ? "the " + owner.text("slug") + " organization"
+        : "the " + owner.text("slug") + " enterprise"
+    if testPattern("disabled", "i", detail) {
+        return Json {
+            ok: false,
+            accessError: true,
+            helpLink: Json {
+                label: "Enable Dependabot alerts",
+                url: "https://docs.github.com/en/code-security/dependabot/dependabot-alerts/configuring-dependabot-alerts"
+            },
+            error: "Dependabot alerts are turned off for " + who + ". Turn them on under Settings, Advanced Security (or Code security), then sync again."
+        }
+    }
+    tokenHint := isOrg
+        ? "a fine-grained token needs the repository permission \"Dependabot alerts\" (read) on all repositories, or a classic token the security_events scope"
+        : "a classic token needs the repo or security_events scope"
+    detailPart := detail != "" ? " (" + detail + ")" : ""
+    return Json {
+        ok: false,
+        accessError: true,
+        helpLink: Json {
+            label: "Dependabot alert permissions",
+            url: "https://docs.github.com/en/rest/dependabot/alerts#list-dependabot-alerts-for-an-organization"
+        },
+        error: "This token cannot read Dependabot alerts for " + who + detailPart + ". The user must be an owner or security manager, and " + tokenHint + "."
+    }
+}
+
+export func fetchDependabotFindings(ctx: Json, httpService: HttpHostServices) Json {
+    path := ownerBase(ctx.get("owner")) + "/dependabot/alerts"
+    apiUrl := ctx.get("host").text("apiUrl")
+    var out: Json[] = []
+    var afterCursor = ""
+    var page = 0
+    maxPages := dependabotMaxPages()
+    for page < maxPages {
+        res := dependabotAlertsPage(ctx, httpService, afterCursor)
+        if !res.flag("ok") {
+            accErr := accessError(ctx, res)
+            if accErr.kind() == "object" { return accErr }
+            return res
+        }
+        checked := requireListPage(res.get("body"), "GitHub", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, incompleteList: true, error: checked.text("error") }
+        }
+        for alert in checked.rows("items") {
+            f := mapDependabotAlert(alert)
+            if f.kind() == "object" { out.push(f) }
+        }
+        linkHeader := res.get("headers").text("link")
+        linkInfo := nextLinkAfterCursor(linkHeader, apiUrl)
+        if !linkInfo.flag("hasNext") {
+            return Json { ok: true, findings: normalizeVulnerabilityFindings(out) }
+        }
+        next := linkInfo.text("after")
+        if next == "" || next == afterCursor {
+            return Json {
+                ok: false,
+                error: "GitHub named a next page of " + path + " that gives no new cursor, so the rest cannot be read."
+            }
+        }
+        afterCursor = next
+        page = page + 1
+    }
+    truncErr := listTruncatedError("GitHub", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}

@@ -1,0 +1,169 @@
+import { jsonValue, readJson } from "std/json"
+import { min, max, floor, ceil, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { dict, includes, sorted } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { vendorName, tfRaw, relId } from "./api"
+import { runFinalStatuses, runDuration, strVal } from "./mappers"
+
+export func defaultMetricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+export func maxRunPages() number {
+    return 5
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func percentile(values: number[], p: number) Json {
+    if values.length == 0 { return jsonValue(null) }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    rank := min(ordered.length - 1, max(0, ceil((p / 100) * ordered.length) - 1))
+    return jsonValue(ordered[rank])
+}
+
+export func runSeries(runs: Json[], plans: Json, bucketMs: number) Json[] {
+    var bucketMap = dict<Json[]>()
+    var bucketKeys: number[] = []
+
+    for r in runs {
+        created := strVal(r.get("attributes").get("created-at"))
+        if created == "" { continue }
+        t := isoMillis(created)
+        if !finite(t) { continue }
+        bKey := floor(t / bucketMs) * bucketMs
+        kStr := "" + bKey
+        if !bucketMap.has(kStr) {
+            bucketKeys.push(bKey)
+            bucketMap.put(kStr, [r])
+        } else {
+            var existing = bucketMap.getOr(kStr, [])
+            existing.push(r)
+            bucketMap.put(kStr, existing)
+        }
+    }
+
+    orderedKeys := sorted(bucketKeys, (a: number, b: number) => a - b)
+    finals := runFinalStatuses()
+
+    var countPts: Json[] = []
+    var erroredPts: Json[] = []
+    var appliedPts: Json[] = []
+    var p50Pts: Json[] = []
+    var p95Pts: Json[] = []
+    var addedPts: Json[] = []
+    var changedPts: Json[] = []
+    var destroyedPts: Json[] = []
+
+    for timestamp in orderedKeys {
+        group := bucketMap.getOr("" + timestamp, [])
+        countPts.push(Json { timestamp, value: group.length })
+        var errCount = 0
+        var appCount = 0
+        var durations: number[] = []
+        var add = 0
+        var chg = 0
+        var del = 0
+        var seenPlan = false
+
+        for r in group {
+            attrs := r.get("attributes")
+            st := strVal(attrs.get("status"))
+            if st == "errored" { errCount = errCount + 1 }
+            if st == "applied" {
+                appCount = appCount + 1
+                pid := relId(r, "plan")
+                if pid != "" && plans.kind() == "object" {
+                    pAttrs := plans.get(pid)
+                    if pAttrs.kind() == "object" {
+                        seenPlan = true
+                        add = add + (pAttrs.get("resource-additions").kind() == "number" ? pAttrs.num("resource-additions") : 0)
+                        chg = chg + (pAttrs.get("resource-changes").kind() == "number" ? pAttrs.num("resource-changes") : 0)
+                        del = del + (pAttrs.get("resource-destructions").kind() == "number" ? pAttrs.num("resource-destructions") : 0)
+                    }
+                }
+            }
+            if includes(finals, st) {
+                d := runDuration(attrs)
+                if d.kind() == "number" { durations.push(d.asNum()) }
+            }
+        }
+
+        erroredPts.push(Json { timestamp, value: errCount })
+        appliedPts.push(Json { timestamp, value: appCount })
+        aVal := percentile(durations, 50)
+        cVal := percentile(durations, 95)
+        if aVal.kind() == "number" { p50Pts.push(Json { timestamp, value: aVal.asNum() }) }
+        if cVal.kind() == "number" { p95Pts.push(Json { timestamp, value: cVal.asNum() }) }
+        if seenPlan {
+            addedPts.push(Json { timestamp, value: add })
+            changedPts.push(Json { timestamp, value: chg })
+            destroyedPts.push(Json { timestamp, value: del })
+        }
+    }
+
+    var out: Json[] = []
+    if countPts.length > 0 { out.push(Json { label: "Runs", unit: "runs", points: countPts }) }
+    if erroredPts.length > 0 { out.push(Json { label: "Errored runs", unit: "runs", points: erroredPts }) }
+    if appliedPts.length > 0 { out.push(Json { label: "Applied runs", unit: "runs", points: appliedPts }) }
+    if p50Pts.length > 0 { out.push(Json { label: "Run duration p50", unit: "s", points: p50Pts }) }
+    if p95Pts.length > 0 { out.push(Json { label: "Run duration p95", unit: "s", points: p95Pts }) }
+    if addedPts.length > 0 { out.push(Json { label: "Resources added", unit: "resources", points: addedPts }) }
+    if changedPts.length > 0 { out.push(Json { label: "Resources changed", unit: "resources", points: changedPts }) }
+    if destroyedPts.length > 0 { out.push(Json { label: "Resources destroyed", unit: "resources", points: destroyedPts }) }
+    return out
+}
+
+export func runMetrics(ctx: Json, httpService: HttpHostServices, path: string, timeRange: Json) Json {
+    var runs: Json[] = []
+    var plans = Json {}
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    var page = 1
+
+    for page <= maxRunPages() {
+        res := tfRaw(ctx, httpService, path, Json {
+            query: Json { include: "plan", "page[size]": 100, "page[number]": page }
+        })
+        if !res.flag("ok") { return res }
+        parsed := readJson(res.text("text"))
+        for inc in parsed.rows("included") {
+            if inc.text("type") == "plans" {
+                plans = plans.set(inc.text("id"), inc.get("attributes"))
+            }
+        }
+        checked := requireListPage(parsed, vendorName(), path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        var older = false
+        for r in checked.rows("items") {
+            t := isoMillis(strVal(r.get("attributes").get("created-at")))
+            if t < startMs {
+                older = true
+                continue
+            }
+            if t <= endMs {
+                runs.push(r)
+            }
+        }
+        nextPage := parsed.get("meta").get("pagination").get("next-page")
+        if older || nextPage.kind() != "number" || nextPage.asNum() <= 0 {
+            break
+        }
+        page = page + 1
+    }
+
+    dayMs := 24 * 60 * 60 * 1000
+    hourMs := 60 * 60 * 1000
+    bucketMs := endMs - startMs <= 2 * dayMs ? hourMs : dayMs
+    return Json { ok: true, series: runSeries(runs, plans, bucketMs) }
+}

@@ -1,0 +1,12 @@
+import { watch } from "std/signal"
+import { toolKeyFromPath } from "@infrawrench/ship-ui-core/routes"
+import { Workspace } from "../state/Workspace"
+
+export func watchTools(app: Workspace) {
+    watch(() => {
+        if app.tools.createTarget != "" && app.tools.createTarget != toolKeyFromPath(app.nav.route) {
+            app.tools.create = ""
+            app.tools.createTarget = ""
+        }
+    })
+}

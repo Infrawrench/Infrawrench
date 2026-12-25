@@ -1,0 +1,354 @@
+import { costAmount } from "../charts/values"
+import { join } from "std/str"
+import { map } from "std/collections"
+import { round } from "std/math"
+import { FindingState } from "../../state/FindingState"
+import { FindingControls, findingInput } from "./FindingControls"
+import { FindingRows } from "./FindingRows"
+import { selectedStatus, visibleFindings, findingOptions, potential } from "./findingFilters"
+import { statusLabels } from "./savingsModel"
+import { savedView, openFindingView } from "./findingViews"
+import { loadFeed } from "./feeds"
+import { Heading, secondary } from "./Labels"
+
+func totals(rows: Json[]) string {
+    return rows.length > 0 ? costAmount(rows[0].num("amount"),rows[0].text("currency")) : "None"
+}
+
+func Summary(label: string, value: string, caption: string) {
+    return (
+        <div class="flex flex-col rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+            <span class="text-xs text-on-surface-secondary">{label}</span>
+            <span class="mt-1 text-lg font-semibold tabular-nums text-on-surface">{value}</span>
+            <span class="text-[11px] leading-4 text-on-surface-faint whitespace-normal">{caption}</span>
+        </div>
+    )
+}
+
+func ViewPicker(state: FindingState, act: (request: Json) => void) {
+    active := savedView(state)
+    return (
+        <div class="flex flex-wrap items-center gap-2">
+            <label htmlFor="finding-view" class="text-xs font-medium text-on-surface-secondary">View</label>
+            <select id="finding-view" ariaLabel="View" class={findingInput()} value={state.viewId} onChange={(id: string) => { openFindingView(state,id) }}>
+                <option value="">All findings</option>
+                {state.data.rows("views").map((view) => (<option value={view.text("id")}>{view.text("name")}</option>))}
+            </select>
+            <button class={secondary()} onClick={() => { act(Json { action: "finding", mode: "create" }) }}>
+                {active.text("id") == "" ? "Save view" : "Save as new view"}
+            </button>
+            {active.text("id") != "" ? (
+                <div class="flex flex-wrap gap-2 items-center">
+                    <button class={secondary()} onClick={() => { act(Json { action: "finding", mode: "update" }) }}>Update view</button>
+                    <button class={secondary()} onClick={() => { act(Json { action: "finding", mode: "share" }) }}>Share</button>
+                    <button class="text-sm text-on-surface-tertiary underline hover:text-danger" onClick={() => { act(Json { action: "finding", mode: "delete" }) }}>Delete view</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func StatusTab(active: bool, text: string, change: () => void) {
+    base := "-mb-px px-3 py-1.5 text-sm border-b-2 "
+    return (
+        <button role="tab" ariaLabel={text} ariaSelected={active} onClick={change}
+            class={base + (active ? "border-accent text-on-surface" : "border-transparent text-on-surface-tertiary hover:text-on-surface")}>{text}</button>
+    )
+}
+
+func FindingsList(state: FindingState, act: (request: Json) => void) {
+    data := state.data
+    active := savedView(state)
+    status := state.status
+    terms := state.terms
+    order := state.order
+    kinds := findingOptions([],"kinds","")
+    unavailable := map(data.rows("unavailable"),(entry: Json) => kinds.text(entry.text("kind")))
+    summary := data.get("summary")
+    rate := summary.get("savingsRate").at(0)
+    labels := statusLabels()
+    matches := visibleFindings(data.rows("items"),terms,order)
+    rows := selectedStatus(matches,status)
+    ready := selectedStatus(matches,"ready").length
+    progress := selectedStatus(matches,"in_progress").length
+    filtering := terms.keys().length > 0
+    stats := filtering ? potential(matches) : summary
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="grid grid-cols-4 gap-3">
+                <Summary label={filtering ? "Potential (filtered)" : "Potential savings"} value={totals(stats.rows("potentialMonthly"))}
+                    caption={stats.num("unpricedOpenCount") > 0 ? "per month, plus " + stats.text("unpricedOpenCount") + " unpriced" : "per month, open findings"} />
+                <Summary label="Realized savings" value={summary.get("realized").present() ? totals(summary.rows("realized")) : "No access"} caption={"last " + summary.text("realizedWindowDays") + " days"} />
+                <Summary label="Savings rate" value={rate.present() ? "" + round(rate.num("rate")*100) + "%" : "-"} caption="realized ÷ (realized + potential)" />
+                <Summary label="Open findings" value={"" + (ready+progress)} caption={"" + ready + " ready, " + progress + " in progress"} />
+            </div>
+            {unavailable.length > 0 ? <p role="status" class="text-xs text-warning whitespace-normal">{"Some finders could not run just now (" + join(unavailable,", ") + "); their findings are shown as last recorded."}</p> : null}
+            <ViewPicker state={state} act={act} />
+            {active.text("description") != "" ? <p class="text-xs text-on-surface-faint whitespace-normal">{active.text("description")}</p> : null}
+            <FindingControls items={data.rows("items")} terms={terms} order={order}
+                update={(next: Json) => { state.terms = next; state.selected = [] }} sort={(next: Json) => { state.order = next }} />
+            <div role="tablist" ariaLabel="Finding status" class="flex flex-wrap gap-1 border-b border-border">
+                {["open","ready","in_progress","completed","archived","all"].map((id) => (
+                    <StatusTab active={status == id} change={() => { state.status = id; state.selected = [] }}
+                        text={(id == "open" ? "Open" : id == "all" ? "All" : labels.text(id)) + " " + selectedStatus(matches,id).length} />
+                ))}
+            </div>
+            {state.notice != "" ? <p role="status" class="text-xs text-warning whitespace-normal">{state.notice}</p> : null}
+            <FindingRows state={state} rows={rows} act={act} />
+        </div>
+    )
+}
+
+export func Findings(state: FindingState, org: string, token: string, scope: string, spec: Json, act: (request: Json) => void) {
+    key := scope + "/" + org
+    var owner = ""
+    refresh := (force: bool) => {
+        state.version = state.version + 1
+        ticket := state.version
+        state.failure = ""
+        spawn (() => {
+            response := loadFeed(org,token,spec,force ? "/savings/findings?refresh=true" : "/savings/findings")
+            if state.version != ticket { return }
+            state.failure = response.text("error")
+            if state.failure != "" { return }
+            state.data = response
+            state.selected = []
+            if state.viewId != "" && savedView(state).text("id") == "" { openFindingView(state,"") }
+        })()
+    }
+    if owner != key {
+        owner = key
+        state.data = Json {}
+        openFindingView(state,"")
+        refresh(false)
+    }
+    return <FindingsPanel state={state} refresh={refresh} act={act} />
+}
+
+export func FindingsPanel(state: FindingState, refresh: (force: bool) => void, act: (request: Json) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-3">
+                <Heading title="Findings" summary="Every savings finding in one list. Move each from Ready for review to In progress and Completed, or archive it. Findings that disappear are completed automatically." />
+                <button class={secondary()} onClick={() => { refresh(true) }}>Refresh</button>
+            </div>
+            {state.failure != "" ? (
+                <div role="alert" class="flex flex-wrap gap-1 text-sm text-danger">
+                    <span class="whitespace-normal">{"Could not load savings findings: " + state.failure}</span>
+                    <button class="underline" onClick={() => { refresh(false) }}>Retry</button>
+                </div>
+            ) : null}
+            {state.data.get("items").present() ? <FindingsList state={state} act={act} /> :
+                state.failure == "" ? <p role="status" class="text-sm text-on-surface-faint">Loading savings findings…</p> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, renderHtml } from "std/testing"
+    import { applyFindingResult, findingJob } from "./findingViews"
+    import { findingChange } from "./savingsModel"
+
+    func emptyFindingsSnapshot() Json {
+        return Json {
+            items: [],
+            findings: [],
+            summary: Json {
+                counts: Json { ready: 0, in_progress: 0, completed: 0, archived: 0 },
+                potentialMonthly: [],
+                unpricedOpenCount: 0,
+                realized: [],
+                realizedWindowDays: 30,
+                savingsRate: jsonValue(null)
+            },
+            unavailable: []
+        }
+    }
+
+    func populatedFindingsSnapshot() Json {
+        items := [
+            Json {
+                key: "oversized:worker",
+                kind: "oversized",
+                sourceId: "worker",
+                title: "Downsize worker",
+                detail: "CPU peaks at 12%.",
+                pluginId: "aws",
+                pluginName: "AWS",
+                accountId: "example",
+                accountName: "Example services",
+                region: "eu-west-1",
+                resourceId: "worker",
+                resourceName: "worker",
+                resourceTypeId: "instance",
+                resourceTypeName: "Compute",
+                tags: Json { team: "ops" },
+                monthlySavings: Json { currency: "USD", amount: 81.5 },
+                status: "ready",
+                statusChangedAt: jsonValue(null),
+                statusChangedBy: jsonValue(null),
+                statusNote: jsonValue(null),
+                resolution: jsonValue(null),
+                detectedAt: "2026-10-02T09:00:00Z",
+                lastSeenAt: "2026-12-22T08:00:00Z",
+                present: true,
+                realizedSavings: jsonValue(null)
+            },
+            Json {
+                key: "orphan:cache",
+                kind: "orphan",
+                sourceId: "cache",
+                title: "Idle cache",
+                detail: "No recent connections.",
+                pluginId: "aws",
+                pluginName: "AWS",
+                accountId: "example",
+                accountName: "Example services",
+                region: "eu-west-1",
+                resourceId: "cache",
+                resourceName: "cache",
+                resourceTypeId: "instance",
+                resourceTypeName: "Compute",
+                tags: Json { team: "core" },
+                monthlySavings: Json { currency: "USD", amount: 40 },
+                status: "in_progress",
+                statusChangedAt: "2026-10-09T12:00:00Z",
+                statusChangedBy: Json { name: "Rae" },
+                statusNote: "Capacity review",
+                resolution: jsonValue(null),
+                detectedAt: "2026-10-02T09:00:00Z",
+                lastSeenAt: "2026-12-22T08:00:00Z",
+                present: true,
+                realizedSavings: jsonValue(null)
+            }
+        ]
+        return Json {
+            items,
+            findings: items,
+            summary: Json {
+                counts: Json { ready: 1, in_progress: 1, completed: 0, archived: 0 },
+                potentialMonthly: [Json { amount: 121.5, currency: "USD" }],
+                unpricedOpenCount: 0,
+                realized: [],
+                realizedWindowDays: 30,
+                savingsRate: jsonValue(null)
+            },
+            unavailable: []
+        }
+    }
+
+    [test]
+    func findings_panel_exposes_controls_alongside_meaningful_empty_state() {
+        state := FindingState {
+            data: emptyFindingsSnapshot().set("views", [Json { id: "team", name: "Core team" }])
+        }
+        html := renderHtml(FindingsPanel(state, (_force: bool) => {}, (_req: Json) => {}))
+        for label in [
+            "Findings",
+            "Refresh",
+            "Potential savings",
+            "Realized savings",
+            "Savings rate",
+            "Open findings",
+            "All findings",
+            "Core team",
+            "Save view",
+            "Any provider",
+            "Any account",
+            "Any region",
+            "Any tag",
+            "Any kind",
+            "Min. monthly savings",
+            "Detected from",
+            "Detected to",
+            "Search",
+            "Savings, highest first",
+            "Ready for review 0",
+            "Archived 0",
+            "No savings findings yet."
+        ] {
+            assertContains(html, label)
+        }
+    }
+
+    [test]
+    func saved_finding_view_preserves_filters_and_sort_on_edit_and_resets_after_deletion() {
+        state := FindingState { data: emptyFindingsSnapshot() }
+        state.terms = Json { tags: [Json { key: "team", values: ["ops"] }] }
+        state.order = Json { field: "detected", direction: "asc" }
+        state.status = "ready"
+
+        job := findingJob(state, Json { mode: "create" }, "  Core ", "  ")
+        assert(job.equivalent(Json {
+            method: "POST",
+            path: "/savings-views",
+            body: Json {
+                name: "Core",
+                description: jsonValue(null),
+                filter: Json { tags: [Json { key: "team", values: ["ops"] }] },
+                sort: Json { field: "detected", direction: "asc" },
+                status: "ready"
+            }
+        }))
+        assertEq(applyFindingResult(state, "create", job.get("body").set("id", "a/b")), "")
+        assertEq(state.viewId, "a/b")
+        openFindingView(state, "")
+        assertEq(state.status, "open")
+        openFindingView(state, "a/b")
+        assertEq(state.status, "ready")
+
+        assert(findingJob(state, Json { mode: "update" }, "Core", " New ").equivalent(Json {
+            method: "PUT",
+            path: "/savings-views/a%2Fb",
+            body: job.get("body").set("description", "New")
+        }))
+        assertEq(applyFindingResult(state, "delete", Json { error: "Not allowed" }), "Not allowed")
+        assertEq(state.viewId, "a/b")
+        assertEq(applyFindingResult(state, "delete", Json { "ok": true }), "")
+        assertEq(state.viewId, "")
+        assert(state.terms.equivalent(Json {}))
+        assertEq(state.status, "open")
+    }
+
+    [test]
+    func bulk_status_updates_only_reported_findings_and_preserves_notes_and_selection_on_failure() {
+        snapshot := populatedFindingsSnapshot()
+        keys := ["oversized:worker", "orphan:cache"]
+        state := FindingState { data: snapshot, selected: keys }
+        page := () => renderHtml(FindingsPanel(state, (_force: bool) => {}, (_req: Json) => {}))
+        assertContains(page(), "Status of worker")
+        assertContains(page(), "2 selected")
+
+        job := findingJob(state, Json { mode: "status", keys, status: "archived" }, "", " ")
+        assert(job.get("body").equivalent(Json { keys, status: "archived", note: jsonValue(null) }))
+        assertEq(applyFindingResult(state, "status", Json { error: "Try again" }), "Try again")
+        assertEq(state.selected, keys)
+
+        var tooMany: string[] = []
+        var i = 0
+        for i < 501 { tooMany.push("a"); i = i + 1 }
+        assertContains(findingChange(tooMany, "ready", "").text("error"), "500")
+        var longNote = ""
+        var j = 0
+        for j < 100 { longNote = longNote + "aaaaaaaaaa"; j = j + 1 }
+        longNote = longNote + "a"
+        assertContains(findingChange(["a"], "ready", longNote).text("error"), "1000")
+
+        updated := [Json { key: keys[0], status: "archived", statusNote: "Confirmed", title: "invalid" }]
+        assertEq(applyFindingResult(state, "status", Json { updated, missing: [keys[1]] }), "")
+        changed := state.data
+        assertEq(changed.rows("items")[0].text("status"), "archived")
+        assertEq(changed.rows("items")[0].text("statusNote"), "Confirmed")
+        assertEq(changed.rows("items")[0].text("title"), "Downsize worker")
+        assert(changed.rows("items")[1].equivalent(snapshot.rows("items")[1]))
+        assert(changed.get("summary").get("potentialMonthly").equivalent(jsonValue([Json { amount: 40, currency: "USD" }])))
+        assertEq(state.selected.length, 0)
+        assertContains(state.notice, "1 finding(s)")
+        assert(!contains(page(), "Downsize worker"))
+        state.status = "archived"
+        assertContains(page(), "Confirmed")
+    }
+}

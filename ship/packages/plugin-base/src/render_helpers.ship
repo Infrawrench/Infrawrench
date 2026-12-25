@@ -1,0 +1,412 @@
+import { trim, split, join, len, substring, contains, startsWith, replace, toLower, toUpper, stripPrefix } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+
+func isAsciiLower(ch: string) bool {
+    return len(ch) == 1 && contains("abcdefghijklmnopqrstuvwxyz", ch)
+}
+
+func isAsciiUpper(ch: string) bool {
+    return len(ch) == 1 && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+}
+
+func isWordChar(ch: string) bool {
+    return len(ch) == 1 && contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch)
+}
+
+func isKnownAcronym(word: string) bool {
+    return includes(["id", "ip", "url", "uri", "dns", "ssl", "tls", "cpu", "ram", "vpc", "arn", "ami"], toLower(word))
+}
+
+func capitalizeFirst(text: string) string {
+    if len(text) == 0 { return "" }
+    return toUpper(substring(text, 0, 1)) + substring(text, 1, len(text))
+}
+
+func findResourceType(resourceTypes: Json[], resourceTypeId: string) Json {
+    for rt in resourceTypes {
+        if rt.kind() == "object" && rt.text("id") == resourceTypeId {
+            return rt
+        }
+    }
+    return jsonValue(null)
+}
+
+func fieldValueText(value: Json, declaredBoolean: bool) string {
+    if value.kind() == "boolean" {
+        return value.asBool() ? "Yes" : "No"
+    }
+    if declaredBoolean && value.kind() == "string" {
+        text := value.asText()
+        if text == "true" { return "Yes" }
+        if text == "false" { return "No" }
+    }
+    return value.asText()
+}
+
+// Convert a camelCase or kebab-case key to a human-readable title.
+export func camelToTitle(key: string) string {
+    if contains(key, "-") {
+        var words: string[] = []
+        for part in split(key, "-") {
+            words.push(capitalizeFirst(part))
+        }
+        return join(words, " ")
+    }
+    var spaced = ""
+    n := len(key)
+    var i = 0
+    for i < n {
+        ch := substring(key, i, i + 1)
+        if i > 0 {
+            prev := substring(key, i - 1, i)
+            if isAsciiLower(prev) && isAsciiUpper(ch) {
+                spaced = spaced + " "
+            } else if isAsciiUpper(prev) && isAsciiUpper(ch) && i + 1 < n {
+                next := substring(key, i + 1, i + 2)
+                if isAsciiLower(next) {
+                    spaced = spaced + " "
+                }
+            }
+        }
+        spaced = spaced + ch
+        i = i + 1
+    }
+    var titled = ""
+    sn := len(spaced)
+    var j = 0
+    for j < sn {
+        ch := substring(spaced, j, j + 1)
+        if isWordChar(ch) {
+            var k = j + 1
+            for k < sn && isWordChar(substring(spaced, k, k + 1)) {
+                k = k + 1
+            }
+            word := substring(spaced, j, k)
+            titled = titled + (isKnownAcronym(word) ? toUpper(word) : word)
+            j = k
+        } else {
+            titled = titled + ch
+            j = j + 1
+        }
+    }
+    return capitalizeFirst(titled)
+}
+
+// Read a string field from a fields object, returning "" when absent or non-primitive.
+export func fieldString(fields: Json, key: string) string {
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return val.asText()
+}
+
+// Read a numeric field from a fields object, returning null when absent or non-numeric.
+export func fieldNumber(fields: Json, key: string) Json {
+    if fields.kind() != "object" { return jsonValue(null) }
+    val := fields.get(key)
+    if !val.present() { return jsonValue(null) }
+    kind := val.kind()
+    if kind == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if kind == "string" {
+        var raw = trim(val.asText())
+        if raw == "" { return jsonValue(null) }
+        if testPattern("^\\+[0-9.]", "", raw) {
+            raw = stripPrefix(raw, "+")
+        }
+        if startsWith(raw, ".") {
+            raw = "0" + raw
+        } else if startsWith(raw, "-.") {
+            raw = "-0" + substring(raw, 1, len(raw))
+        }
+        parsed := readJson(raw)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return jsonValue(parsed.asNum())
+        }
+    }
+    return jsonValue(null)
+}
+
+// Read a boolean field from a fields object (true or "true").
+export func fieldBool(fields: Json, key: string) bool {
+    if fields.kind() != "object" { return false }
+    val := fields.get(key)
+    if val.kind() == "boolean" { return val.asBool() }
+    if val.kind() == "string" { return val.asText() == "true" }
+    return false
+}
+
+// Build labeled KVItems for a resource's fields using labels from the type definition.
+export func labeledFieldItems(fields: Json, resourceTypes: Json[], resourceTypeId: string) Json[] {
+    if fields.kind() != "object" { return [] }
+    typeDef := findResourceType(resourceTypes, resourceTypeId)
+    var labelMap = Json {}
+    var booleanKeys: string[] = []
+    if typeDef.kind() == "object" {
+        for fieldDef in typeDef.rows("fields") {
+            fKey := fieldDef.text("key")
+            if fKey == "" { continue }
+            if fieldDef.get("label").kind() == "string" {
+                labelMap = labelMap.set(fKey, jsonValue(fieldDef.text("label")))
+            }
+            if fieldDef.text("kind") == "boolean" {
+                booleanKeys.push(fKey)
+            }
+        }
+    }
+    var items: Json[] = []
+    for key in fields.keys() {
+        val := fields.get(key)
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        labelVal := labelMap.get(key)
+        label := labelVal.kind() == "string" ? labelVal.asText() : camelToTitle(key)
+        items.push(Json {
+            key: label,
+            value: fieldValueText(val, includes(booleanKeys, key))
+        })
+    }
+    return items
+}
+
+// Build labeled KVItems for a resource's resolved outputs using labels from the type definition.
+export func labeledOutputItems(resolvedOutputs: Json, resourceTypes: Json[], resourceTypeId: string) Json[] {
+    if resolvedOutputs.kind() != "object" { return [] }
+    typeDef := findResourceType(resourceTypes, resourceTypeId)
+    var labelMap = Json {}
+    var hiddenKeys: string[] = []
+    if typeDef.kind() == "object" {
+        for outDef in typeDef.rows("outputs") {
+            oKey := outDef.text("key")
+            if oKey == "" { continue }
+            if outDef.get("label").kind() == "string" {
+                labelMap = labelMap.set(oKey, jsonValue(outDef.text("label")))
+            }
+            if outDef.flag("hidden") {
+                hiddenKeys.push(oKey)
+            }
+        }
+    }
+    var items: Json[] = []
+    for key in resolvedOutputs.keys() {
+        if includes(hiddenKeys, key) { continue }
+        val := resolvedOutputs.get(key)
+        labelVal := labelMap.get(key)
+        label := labelVal.kind() == "string" ? labelVal.asText() : camelToTitle(key)
+        items.push(Json {
+            key: label,
+            value: val.asText(),
+            copyable: true
+        })
+    }
+    return items
+}
+
+// Look up a resource type's displayName by its ID, falling back to camelToTitle.
+export func resourceTypeDisplayName(resourceTypes: Json[], resourceTypeId: string) string {
+    typeDef := findResourceType(resourceTypes, resourceTypeId)
+    if typeDef.kind() == "object" && typeDef.get("displayName").kind() == "string" {
+        return typeDef.text("displayName")
+    }
+    return camelToTitle(resourceTypeId)
+}
+
+// True when the host will fetch metric series for this resource type.
+export func resourceTypeHasMetrics(typeDef: Json) bool {
+    if typeDef.kind() != "object" { return false }
+    if typeDef.flag("supportsMetrics") { return true }
+    for peer in typeDef.rows("peerIntegrations") {
+        if peer.flag("exposeMetricsToParent") { return true }
+    }
+    return false
+}
+
+// Declare metricsCapability on a DetailViewSchema when the resource type has metrics.
+export func withDetailMetricsCapability(schema: Json, resourceTypes: Json[], resourceTypeId: string, defaultTimeRangeMs: number) Json {
+    if schema.kind() != "object" { return schema }
+    if schema.get("metricsCapability").kind() == "object" { return schema }
+    typeDef := findResourceType(resourceTypes, resourceTypeId)
+    if !resourceTypeHasMetrics(typeDef) { return schema }
+    hasOwnWindow := typeDef.flag("supportsMetrics") && finite(defaultTimeRangeMs) && defaultTimeRangeMs > 0
+    capability := hasOwnWindow ? Json { defaultTimeRangeMs } : Json {}
+    return schema.set("metricsCapability", capability)
+}
+
+// Quote one value for a POSIX shell; safe-character values pass through unquoted.
+export func shellQuote(value: string) string {
+    if value != "" && testPattern("^[A-Za-z0-9_\\-.,/:=@+%]+$", "", value) {
+        return value
+    }
+    return "'" + replace(value, "'", "'\"'\"'") + "'"
+}
+
+// Build a stable remediation identifier from a prefix and resource identifier.
+export func remediationId(prefix: string, resourceId: string) string {
+    p := trim(prefix)
+    r := trim(resourceId)
+    if p == "" { return r }
+    if r == "" { return p }
+    return p + "-" + r
+}
+
+// Today's UTC date formatted as YYYYMMDD for snapshot names.
+export func remediationDateStamp() string {
+    iso := isoFromMillis(now())
+    return replace(substring(iso, 0, 10), "-", "")
+}
+
+// Read a field as a trimmed string ("" when absent or non-primitive).
+export func remediationField(fields: Json, key: string) string {
+    return trim(fieldString(fields, key))
+}
+
+// Parse JSON-encoded form-values payload from args[0] (or a JSON string/object), returning {} on failure.
+export func decodePromptArgs(raw: Json) Json {
+    if raw.kind() == "array" {
+        first := raw.at(0)
+        if first.kind() == "string" {
+            parsed := readJson(first.asText())
+            return parsed.kind() == "object" ? parsed : Json {}
+        }
+        if first.kind() == "object" { return first }
+        return Json {}
+    }
+    if raw.kind() == "string" {
+        parsed := readJson(raw.asText())
+        return parsed.kind() == "object" ? parsed : Json {}
+    }
+    if raw.kind() == "object" { return raw }
+    return Json {}
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func camel_to_title_and_field_extractors() {
+        assertEq(camelToTitle("instanceType"), "Instance Type")
+        assertEq(camelToTitle("vpcId"), "VPC ID")
+        assertEq(camelToTitle("publicIPAddress"), "Public IP Address")
+        assertEq(camelToTitle("load-balancer"), "Load Balancer")
+
+        fields := Json {
+            name: "web-1",
+            port: 8080,
+            strNum: "42",
+            plusFrac: "+.5",
+            negFrac: "-.25",
+            badNum: "abc",
+            enabled: true,
+            strBool: "true",
+            disabled: false
+        }
+        assertEq(fieldString(fields, "name"), "web-1")
+        assertEq(fieldString(fields, "missing"), "")
+        assertEq(fieldNumber(fields, "port").asNum(), 8080)
+        assertEq(fieldNumber(fields, "strNum").asNum(), 42)
+        assertEq(fieldNumber(fields, "plusFrac").asNum(), 0.5)
+        assertEq(fieldNumber(fields, "negFrac").asNum(), -0.25)
+        assertEq(fieldNumber(fields, "badNum").kind(), "null")
+        assert(fieldBool(fields, "enabled"), "boolean true should return true")
+        assert(fieldBool(fields, "strBool"), "string true should return true")
+        assert(!fieldBool(fields, "disabled"), "boolean false should return false")
+    }
+
+    [test]
+    func labeled_field_and_output_items() {
+        resTypes := [
+            Json {
+                id: "db",
+                displayName: "Managed DB",
+                fields: [
+                    Json { key: "region", label: "AWS Region", kind: "string" },
+                    Json { key: "multiAz", label: "Multi-AZ", kind: "boolean" }
+                ],
+                outputs: [
+                    Json { key: "host", label: "DB Host" },
+                    Json { key: "internalSecret", label: "Secret", hidden: true }
+                ]
+            }
+        ]
+        fieldItems := labeledFieldItems(
+            Json { region: "us-east-1", multiAz: "true", emptyField: "", vpcId: "vpc-1" },
+            resTypes,
+            "db"
+        )
+        assertEq(fieldItems.length, 3)
+        assertEq(fieldItems[0].text("key"), "AWS Region")
+        assertEq(fieldItems[0].text("value"), "us-east-1")
+        assertEq(fieldItems[1].text("key"), "Multi-AZ")
+        assertEq(fieldItems[1].text("value"), "Yes")
+        assertEq(fieldItems[2].text("key"), "VPC ID")
+
+        outItems := labeledOutputItems(
+            Json { host: "db.internal", internalSecret: "shh", publicUrl: "https://db.test" },
+            resTypes,
+            "db"
+        )
+        assertEq(outItems.length, 2)
+        assertEq(outItems[0].text("key"), "DB Host")
+        assert(outItems[0].flag("copyable"), "outputs should be copyable")
+        assertEq(outItems[1].text("key"), "Public URL")
+    }
+
+    [test]
+    func resource_type_display_and_detail_metrics_capability() {
+        resTypes := [
+            Json { id: "vm", displayName: "Virtual Machine", supportsMetrics: true },
+            Json {
+                id: "cluster",
+                displayName: "Cluster",
+                peerIntegrations: [Json { exposeMetricsToParent: true }]
+            },
+            Json { id: "bucket", displayName: "Bucket" }
+        ]
+        assertEq(resourceTypeDisplayName(resTypes, "vm"), "Virtual Machine")
+        assertEq(resourceTypeDisplayName(resTypes, "customKey"), "Custom Key")
+
+        assert(resourceTypeHasMetrics(resTypes[0]), "supportsMetrics should be true")
+        assert(resourceTypeHasMetrics(resTypes[1]), "peer exposeMetricsToParent should be true")
+        assert(!resourceTypeHasMetrics(resTypes[2]), "bucket without metrics should be false")
+
+        withOwn := withDetailMetricsCapability(Json { title: "VM" }, resTypes, "vm", 3600000)
+        assertEq(withOwn.get("metricsCapability").num("defaultTimeRangeMs"), 3600000)
+
+        withPeer := withDetailMetricsCapability(Json { title: "Cluster" }, resTypes, "cluster", 3600000)
+        assertEq(withPeer.get("metricsCapability").kind(), "object")
+        assert(!withPeer.get("metricsCapability").get("defaultTimeRangeMs").present(), "peer-only metrics should not set defaultTimeRangeMs")
+
+        withoutMetrics := withDetailMetricsCapability(Json { title: "Bucket" }, resTypes, "bucket", 3600000)
+        assert(!withoutMetrics.get("metricsCapability").present(), "non-metrics type should not add metricsCapability")
+    }
+
+    [test]
+    func shell_quote_remediation_and_decode_prompt_args() {
+        assertEq(shellQuote("plain-value_1.txt"), "plain-value_1.txt")
+        assertEq(shellQuote("hello world"), "'hello world'")
+        assertEq(shellQuote("it's"), "'it'\"'\"'s'")
+        assertEq(shellQuote(""), "''")
+
+        assertEq(remediationId("snap", "vol-1"), "snap-vol-1")
+        assertEq(remediationId("", "vol-1"), "vol-1")
+        assertEq(remediationId("snap", ""), "snap")
+        assertEq(len(remediationDateStamp()), 8)
+        assertEq(remediationField(Json { name: "  db-1  " }, "name"), "db-1")
+
+        fromArr := decodePromptArgs(jsonValue(["{\"size\":20}"]))
+        assertEq(fromArr.num("size"), 20)
+        fromStr := decodePromptArgs(jsonValue("{\"region\":\"eu\"}"))
+        assertEq(fromStr.text("region"), "eu")
+        fromObj := decodePromptArgs(Json { ok: true })
+        assert(fromObj.flag("ok"), "object should pass through")
+        fromBad := decodePromptArgs(jsonValue("not-json"))
+        assertEq(fromBad.keys().length, 0)
+    }
+}

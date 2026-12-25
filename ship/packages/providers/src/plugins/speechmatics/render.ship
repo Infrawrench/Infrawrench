@@ -1,0 +1,544 @@
+import { jsonValue, readJson } from "std/json"
+import { join } from "std/str"
+import { floor, round, fixed, finite } from "std/math"
+import { sorted, compareText } from "std/collections"
+
+export func discoveryStashKey() string { return "__discovery__" }
+export func usageStashKey() string { return "__usage__" }
+export func meliaModel() string { return "melia-1" }
+export func multilingualLanguage() string { return "multi" }
+export func defaultTtsVoice() string { return "sarah" }
+export func defaultLogLines() number { return 500 }
+export func maxAudioBytes() number { return 26214400 }
+export func usageWindowDays() number { return 30 }
+
+export func ttsVoices() Json[] {
+    return [
+        Json { id: "sarah", label: "Sarah", description: "English female (UK)" },
+        Json { id: "theo", label: "Theo", description: "English male (UK)" },
+        Json { id: "megan", label: "Megan", description: "English female (US)" },
+        Json { id: "jack", label: "Jack", description: "English male (US)" }
+    ]
+}
+
+export func acceptedAudioTypes() string[] {
+    return [
+        ".wav",
+        ".mp3",
+        ".aac",
+        ".ogg",
+        ".mpeg",
+        ".amr",
+        ".m4a",
+        ".mp4",
+        ".flac",
+        "audio/wav",
+        "audio/mpeg",
+        "audio/aac",
+        "audio/ogg",
+        "audio/amr",
+        "audio/mp4",
+        "audio/flac",
+        "video/mp4"
+    ]
+}
+
+export func modelOptions() Json[] {
+    return [
+        Json { id: "enhanced", label: "Enhanced", description: "Highest accuracy. The usual default." },
+        Json { id: "standard", label: "Standard", description: "Faster and cheaper, lower accuracy." },
+        Json {
+            id: meliaModel(),
+            label: "Melia-1",
+            description: "Batch only, and requires the \"Multilingual\" language.",
+            languageIds: [multilingualLanguage()]
+        }
+    ]
+}
+
+export func fallbackLanguages() Json[] {
+    return [
+        Json { id: "en", label: "English (en)" },
+        Json { id: "de", label: "German (de)" },
+        Json { id: "es", label: "Spanish (es)" },
+        Json { id: "fr", label: "French (fr)" },
+        Json { id: "it", label: "Italian (it)" },
+        Json { id: "nl", label: "Dutch (nl)" },
+        Json { id: "pt", label: "Portuguese (pt)" },
+        Json { id: "ja", label: "Japanese (ja)" },
+        Json { id: "ko", label: "Korean (ko)" },
+        Json { id: "cmn", label: "Mandarin (cmn)" },
+        Json { id: multilingualLanguage(), label: "Multilingual (multi)" }
+    ]
+}
+
+export func formatDuration(seconds: number) string {
+    if !finite(seconds) || seconds <= 0 { return "—" }
+    whole := round(seconds)
+    h := floor(whole / 3600)
+    m := floor((whole % 3600) / 60)
+    s := whole % 60
+    if h > 0 { return "" + h + "h " + m + "m " + s + "s" }
+    if m > 0 { return "" + m + "m " + s + "s" }
+    return "" + s + "s"
+}
+
+export func jobStatusDot(status: string) string {
+    if status == "done" { return "healthy" }
+    if status == "running" { return "provisioning" }
+    if status == "rejected" { return "error" }
+    if status == "expired" { return "degraded" }
+    if status == "deleted" { return "unknown" }
+    return "info"
+}
+
+export func condenseDiscovery(data: Json) Json {
+    packInfo := data.get("metadata").get("language_pack_info")
+    batchList := data.get("batch").rows("transcription")
+    var ids: string[] = []
+    if batchList.length > 0 {
+        for item in batchList[0].rows("languages") {
+            s := item.asText()
+            if s != "" { ids.push(s) }
+        }
+    }
+    if ids.length == 0 && packInfo.kind() == "object" {
+        for k in packInfo.keys() {
+            ids.push(k)
+        }
+    }
+
+    var languages: Json[] = []
+    for id in ids {
+        desc := packInfo.kind() == "object" ? packInfo.get(id).text("language_description") : ""
+        label := desc != "" ? desc + " (" + id + ")" : id
+        languages.push(Json { id, label })
+    }
+
+    if languages.length == 0 {
+        return Json { languages: fallbackLanguages(), models: modelOptions() }
+    }
+
+    sortedLangs := sorted(languages, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    sortedLangs.push(Json {
+        id: multilingualLanguage(),
+        label: "Multilingual (multi)",
+        description: "Required by the melia-1 model."
+    })
+    return Json { languages: sortedLangs, models: modelOptions() }
+}
+
+export func parseStashedDiscovery(raw: string) Json {
+    if raw == "" {
+        return Json { languages: fallbackLanguages(), models: modelOptions() }
+    }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" {
+        return Json { languages: fallbackLanguages(), models: modelOptions() }
+    }
+    langs := parsed.rows("languages")
+    models := parsed.rows("models")
+    return Json {
+        languages: langs.length > 0 ? langs : fallbackLanguages(),
+        models: models.length > 0 ? models : modelOptions()
+    }
+}
+
+export func parseStashedUsage(raw: string) Json {
+    empty := Json { ok: false, since: "—", until: "—", hours: 0, jobs: 0, rows: [] }
+    if raw == "" { return empty }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return empty }
+    okVal := parsed.get("ok")
+    isReachable := okVal.kind() == "boolean" ? okVal.asBool() : true
+    since := parsed.text("since") != "" ? parsed.text("since") : "—"
+    until := parsed.text("until") != "" ? parsed.text("until") : "—"
+    hours := parsed.get("hours").kind() == "number" ? parsed.num("hours") : 0
+    jobs := parsed.get("jobs").kind() == "number" ? parsed.num("jobs") : 0
+    rows := parsed.rows("rows")
+    return Json { ok: isReachable, since, until, hours, jobs, rows }
+}
+
+func speechPanel(discovery: Json, region: string) Json {
+    knownModels := modelOptions()
+    var models: Json[] = []
+    for model in discovery.rows("models") {
+        var nextModel = model
+        if model.get("languageIds").kind() != "array" {
+            for known in knownModels {
+                if known.text("id") == model.text("id") && known.get("languageIds").kind() == "array" {
+                    nextModel = nextModel.set("languageIds", known.get("languageIds"))
+                    break
+                }
+            }
+        }
+        models.push(nextModel)
+    }
+
+    return Json {
+        modes: ["stt", "tts"],
+        tabLabel: "Speech",
+        subtitle: "Speechmatics batch transcription · " + region + " · results are kept for 7 days",
+        helpText: "Record or upload a clip and it is submitted as a batch job with ?wait=60, so the transcript comes back in the same request. Longer clips fall back to polling, capped at two minutes. Melia-1 is multilingual only, so it forces the language to “multi”. Synthesis uses Speechmatics' text-to-speech preview, which answers 16 kHz WAV and needs a key that is allowed to call text to speech.",
+        voices: ttsVoices(),
+        defaultVoice: defaultTtsVoice(),
+        voiceLabel: "Voice",
+        defaultText: "Speechmatics turns this sentence into speech.",
+        synthesizeLabel: "Synthesize",
+        languages: discovery.get("languages"),
+        defaultLanguage: "en",
+        languageLabel: "Language pack",
+        models,
+        defaultModel: "enhanced",
+        modelLabel: "Model",
+        acceptedAudioTypes: acceptedAudioTypes(),
+        maxAudioBytes: maxAudioBytes(),
+        transcribeLabel: "Transcribe"
+    }
+}
+
+func renderAccountDetail(resource: Json, defaultRegion: string, defaultBaseUrl: string) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    region := fields.text("region") != "" ? fields.text("region") : defaultRegion
+    discovery := parseStashedDiscovery(outputs.text(discoveryStashKey()))
+    usage := parseStashedUsage(outputs.text(usageStashKey()))
+    hasManagementToken := fields.flag("managementToken")
+    endpoint := fields.text("endpoint") != "" ? fields.text("endpoint") : defaultBaseUrl
+
+    var usageItems: Json[] = [
+        Json { key: "Transcription hours", value: fixed(usage.num("hours"), 3) },
+        Json { key: "Billable jobs", value: "" + usage.num("jobs") }
+    ]
+    for row in usage.rows("rows") {
+        rowLabel := row.text("label") != "" ? row.text("label") : "Unlabelled"
+        cnt := row.num("count")
+        hrs := row.num("hours")
+        jobWord := cnt == 1 ? "job" : "jobs"
+        usageItems.push(Json {
+            key: rowLabel,
+            value: "" + cnt + " " + jobWord + " · " + fixed(hrs, 3) + " h"
+        })
+    }
+
+    var modelIds: string[] = []
+    for m in discovery.rows("models") {
+        modelIds.push(m.text("id"))
+    }
+
+    var mgmtText = "No management token is set, so the Projects and API Keys lists stay empty. Jobs, usage and the Speech tab are unaffected. Add one from Portal › Manage workspace › Management tokens."
+    if hasManagementToken {
+        mgmtText = "Projects and API keys are read from the Management API (https://mp.speechmatics.com/v1) with this account's management token, a separate credential on a different host from the batch API key."
+    }
+
+    sections := [
+        Json {
+            kind: "section",
+            title: "Account",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Region", value: region },
+                        Json { key: "Batch API", value: endpoint, copyable: true },
+                        Json { key: "Management API", value: hasManagementToken ? "Configured" : "Not configured" }
+                    ]
+                },
+                Json { kind: "text", variant: "muted", content: mgmtText }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Usage (" + usage.text("since") + " → " + usage.text("until") + ")",
+            children: [
+                Json { kind: "key-value-list", items: usageItems },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Read from GET /v2/usage, which takes inclusive calendar dates rather than a granularity. Usage is region-scoped; this is " + region + " only."
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Language packs",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Packs offered", value: "" + discovery.rows("languages").length },
+                        Json { key: "Models", value: join(modelIds, ", ") }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "The Speech tab's pickers come from GET /v1/discovery/features on this region, which needs no authentication, so they fill in before the API key is validated. “multi” is added because melia-1 requires it."
+                }
+            ]
+        }
+    ]
+
+    usageReachable := fields.text("usageReachable") != "" ? fields.text("usageReachable") : "yes"
+    var statusObj = Json { kind: "status-dot", status: "healthy", label: region }
+    if usageReachable == "no" {
+        statusObj = Json { kind: "status-dot", status: "error", label: "Could not reach Speechmatics" }
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Speechmatics account · " + region,
+        status: statusObj,
+        sections,
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open Speechmatics Portal",
+                action: Json { "type": "open-url", url: "https://portal.speechmatics.com/" },
+                variant: "ghost"
+            }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: usageWindowDays() * 86400000 },
+        speechPanel: speechPanel(discovery, region)
+    }
+}
+
+func renderJobDetail(resource: Json, defaultRegion: string, defaultBaseUrl: string) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    status := fields.text("status")
+    region := fields.text("region") != "" ? fields.text("region") : defaultRegion
+    model := fields.text("model")
+    language := fields.text("language")
+    durationSeconds := fields.num("durationSeconds")
+    jobId := fields.text("jobId") != "" ? fields.text("jobId") : resource.text("externalId")
+    var transcriptUrl = outputs.text("transcriptUrl")
+    if transcriptUrl == "" {
+        transcriptUrl = defaultBaseUrl + "/jobs/" + jobId + "/transcript?format=txt"
+    }
+
+    discovery := parseStashedDiscovery(outputs.text(discoveryStashKey()))
+
+    var jobChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Job ID", value: fields.text("jobId"), copyable: true },
+                Json { key: "Status", value: status != "" ? status : "unknown" },
+                Json { key: "Type", value: fields.text("jobType") != "" ? fields.text("jobType") : "transcription" },
+                Json { key: "Audio file", value: fields.text("dataName") != "" ? fields.text("dataName") : "—" },
+                Json { key: "Duration", value: durationSeconds > 0 ? formatDuration(durationSeconds) : "—" },
+                Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" }
+            ]
+        }
+    ]
+    if status == "rejected" {
+        jobChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "This job was accepted but later could not be processed by the transcriber. The job log (GET /v2/jobs/{id}/log) usually explains why."
+        })
+    }
+
+    sections := [
+        Json {
+            kind: "section",
+            title: "Job",
+            children: jobChildren
+        },
+        Json {
+            kind: "section",
+            title: "Transcription",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Language", value: language != "" ? language : "—" },
+                        Json { key: "Model", value: model != "" ? model : "—" },
+                        Json { key: "Region", value: region }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Jobs are region-scoped: this job can only be read from the " + region + " endpoint. Audio, transcript and config are kept for 7 days, after which the transcript endpoints return HTTP 404 and the job reports status “expired”."
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Transcript",
+            children: [
+                Json { kind: "text", variant: "mono", content: transcriptUrl, copyable: true },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Append ?format=txt, ?format=srt or ?format=json-v2. The format is a query parameter, not an Accept header."
+                }
+            ]
+        }
+    ]
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Speechmatics batch job · " + region,
+        status: Json { kind: "status-dot", status: jobStatusDot(status), label: status != "" ? status : "unknown" },
+        sections,
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open Speechmatics Portal",
+                action: Json { "type": "open-url", url: "https://portal.speechmatics.com/" },
+                variant: "ghost"
+            }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * 86400000 },
+        logs: Json { defaultTailLines: defaultLogLines() },
+        speechPanel: speechPanel(discovery, region)
+    }
+}
+
+func renderProjectDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    isActiveVal := fields.get("isActive")
+    isActive := isActiveVal.kind() == "boolean" ? isActiveVal.asBool() : true
+    isDefault := fields.flag("isDefault")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Speechmatics project",
+        status: Json {
+            kind: "status-dot",
+            status: !isActive ? "degraded" : "healthy",
+            label: isDefault ? "Default" : "Active"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Project",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Project ID", value: fields.text("projectId"), copyable: true },
+                            Json { key: "Name", value: fields.text("name") },
+                            Json { key: "Description", value: fields.text("description") != "" ? fields.text("description") : "—" },
+                            Json { key: "Default project", value: isDefault ? "Yes" : "No" },
+                            Json { key: "Active", value: !isActive ? "No" : "Yes" },
+                            Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Projects isolate API keys, transcripts and usage from each other. They are managed through the Management API (https://mp.speechmatics.com/v1) using the account's management token; the batch API key cannot see them. Only the name can be changed after creation, and Speechmatics refuses to delete a project while the workspace has outstanding payments."
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    secret := resource.get("resolvedOutputs").text("apiKey")
+
+    var items: Json[] = [
+        Json { key: "Key ID", value: fields.text("apiKeyId"), copyable: true },
+        Json { key: "Name", value: fields.text("name") }
+    ]
+    projLabel := fields.text("projectName") != "" ? fields.text("projectName") : fields.text("projectId")
+    if projLabel != "" {
+        items.push(Json { key: "Project", value: projLabel })
+    }
+    if fields.text("product") != "" {
+        items.push(Json { key: "Product", value: fields.text("product") })
+    }
+    items.push(Json { key: "Client reference", value: fields.text("clientRef") != "" ? fields.text("clientRef") : "—" })
+    items.push(Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" })
+
+    var keyNotice = "Speechmatics only reveals the key value once, when it is created, so only metadata is shown here. Deleting a key takes effect immediately for every client using it."
+    if secret != "" {
+        keyNotice = "The key below is shown once. Speechmatics never returns it again, so copy it now."
+    }
+    var children: Json[] = [
+        Json { kind: "key-value-list", items },
+        Json {
+            kind: "text",
+            variant: "muted",
+            content: keyNotice
+        }
+    ]
+    if secret != "" {
+        children.push(Json { kind: "text", content: secret, variant: "mono", copyable: true })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Speechmatics API key",
+        status: Json { kind: "status-dot", status: "info", label: "API key" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "API key",
+                children
+            }
+        ]
+    }
+}
+
+export func renderSpeechmaticsDetail(resource: Json, defaultRegion: string, defaultBaseUrl: string) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "account" { return renderAccountDetail(resource, defaultRegion, defaultBaseUrl) }
+    if rtId == "job" { return renderJobDetail(resource, defaultRegion, defaultBaseUrl) }
+    if rtId == "project" { return renderProjectDetail(resource) }
+    if rtId == "api-key" { return renderApiKeyDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        sections: [Json { kind: "section", title: "Overview", children: [] }]
+    }
+}
+
+export func renderSpeechmaticsSidebar(resource: Json, defaultRegion: string) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if rtId == "account" {
+        region := fields.text("region") != "" ? fields.text("region") : defaultRegion
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info", label: region }
+        }
+    }
+    if rtId == "job" {
+        status := fields.text("status")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: jobStatusDot(status), label: status != "" ? status : "unknown" }
+        }
+    }
+    if rtId == "project" {
+        isDefault := fields.flag("isDefault")
+        isActiveVal := fields.get("isActive")
+        isActive := isActiveVal.kind() == "boolean" ? isActiveVal.asBool() : true
+        lbl := isDefault ? "Default" : (isActive ? "Active" : "Inactive")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: isActive ? "healthy" : "degraded", label: lbl }
+        }
+    }
+    if rtId == "api-key" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info", label: "API key" }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

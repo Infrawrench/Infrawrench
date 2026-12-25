@@ -1,0 +1,130 @@
+import { trim, startsWith } from "std/str"
+import { testPattern } from "std/regex"
+import { compareLabels } from "std/intl"
+import { sorted, dict } from "std/collections"
+import { HostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { dotcomGet, formatOwner, ghGraphql, resolveHost } from "./api"
+import { installationOwners, isOAuthConnected } from "./oauth"
+
+const OWNERS_QUERY = "query {\n  viewer {\n    organizations(first: 100) { nodes { login name } }\n    enterprises(first: 100) { nodes { slug name } }\n  }\n}"
+
+func sortOwnerOptions(items: Json[]) Json[] {
+    return sorted(items, (a: Json, b: Json) => {
+        ea := startsWith(a.text("id"), "enterprise:") ? 0 : 1
+        eb := startsWith(b.text("id"), "enterprise:") ? 0 : 1
+        if ea != eb { return ea - eb }
+        return compareLabels(a.text("label"), b.text("label"))
+    })
+}
+
+export func listOwnerOptions(credentials: Json, services: HostServices) Json {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return Json { ok: false, error: "Enter a personal access token first." }
+    }
+    hostRes := resolveHost(credentials.text("host"))
+    if !hostRes.flag("ok") {
+        return Json { ok: false, error: hostRes.text("error") }
+    }
+    ctx := Json {
+        token,
+        host: hostRes,
+        caCert: credentials.text("caCert")
+    }
+    httpService := httpOf(services)
+
+    if isOAuthConnected(credentials) {
+        var installations: Json[] = []
+        var page = 1
+        for page <= 10 {
+            res := dotcomGet(ctx, httpService, "/user/installations", Json { per_page: 100, page })
+            if !res.flag("ok") {
+                return Json { ok: false, error: res.text("error") }
+            }
+            batch := res.get("body").rows("installations")
+            for inst in batch {
+                installations.push(inst)
+            }
+            if batch.length < 100 { break }
+            page = page + 1
+        }
+        owners := installationOwners(installations)
+        if owners.length == 0 {
+            return Json {
+                ok: false,
+                error: "The Infrawrench GitHub App is not installed on any organization or enterprise you can see. Install it on the organization whose bill to read, then reopen this list."
+            }
+        }
+        return Json { ok: true, options: sortOwnerOptions(owners) }
+    }
+
+    options := dict<Json>()
+    var errors: string[] = []
+
+    restRes := dotcomGet(ctx, httpService, "/user/orgs", Json { per_page: 100 })
+    graphRes := ghGraphql(ctx, httpService, OWNERS_QUERY)
+
+    if graphRes.flag("ok") {
+        viewer := graphRes.get("body").get("data").get("viewer")
+        if viewer.kind() == "object" {
+            for e in viewer.get("enterprises").rows("nodes") {
+                slug := e.text("slug")
+                if slug == "" { continue }
+                id := formatOwner(Json { kind: "enterprise", slug })
+                name := e.text("name")
+                options.put(id, Json {
+                    id,
+                    label: name != "" ? name : slug,
+                    description: "Enterprise " + slug
+                })
+            }
+            for o in viewer.get("organizations").rows("nodes") {
+                login := o.text("login")
+                if login == "" { continue }
+                id := formatOwner(Json { kind: "org", slug: login })
+                name := o.text("name")
+                options.put(id, Json {
+                    id,
+                    label: name != "" ? name : login,
+                    description: "Organization " + login
+                })
+            }
+        }
+    } else {
+        errors.push(graphRes.text("error"))
+    }
+
+    if restRes.flag("ok") {
+        for o in restRes.get("body").list() {
+            login := o.text("login")
+            if login == "" { continue }
+            id := formatOwner(Json { kind: "org", slug: login })
+            if !options.has(id) {
+                options.put(id, Json {
+                    id,
+                    label: login,
+                    description: "Organization " + login
+                })
+            }
+        }
+    } else {
+        errors.push(restRes.text("error"))
+    }
+
+    vals := options.values()
+    if vals.length == 0 {
+        for e in errors {
+            if testPattern("\\b401\\b", "", e) {
+                return Json {
+                    ok: false,
+                    error: "GitHub rejected the token on " + hostRes.text("host") + ". Check it has not expired."
+                }
+            }
+        }
+        return Json {
+            ok: false,
+            error: "This token cannot list your organizations or enterprises. Type the organization name, or enterprise:<slug> for an enterprise."
+        }
+    }
+    return Json { ok: true, options: sortOwnerOptions(vals) }
+}

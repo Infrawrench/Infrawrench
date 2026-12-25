@@ -1,0 +1,267 @@
+import { jsonValue } from "std/json"
+import { split, contains } from "std/str"
+import { testPattern } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    defaultZone,
+    exoGet,
+    exoPut,
+    exoSettle,
+    byId,
+    intOr,
+    intOpt,
+    labelsFromText,
+    listValue,
+    trailingId,
+    zonal,
+    strVal
+} from "./api"
+import { recordBody } from "./create"
+import { dbaasPath } from "./listers"
+
+func hasKey(fields: Json, key: string) bool {
+    return fields.kind() == "object" && fields.get(key).exists()
+}
+
+// Resolve `family.size` (or a UUID) to an instance type id.
+export func instanceTypeId(cfg: Json, http: HttpHostServices, value: string) Json {
+    if testPattern("^[0-9a-f-]{36}$", "i", value) {
+        return Json { ok: true, id: value }
+    }
+    res := exoGet(cfg, http, defaultZone(), "/instance-type")
+    if !res.flag("ok") { return res }
+    var family = "standard"
+    var size = value
+    if contains(value, ".") {
+        parts := split(value, ".")
+        family = parts[0]
+        size = parts.length > 1 ? parts[1] : ""
+    }
+    for t in res.get("body").rows("instance-types") {
+        if strVal(t.get("family")) == family && strVal(t.get("size")) == size {
+            return Json { ok: true, id: strVal(t.get("id")) }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "Exoscale has no instance type \"" + value + "\"; use family.size, e.g. standard.medium."
+    }
+}
+
+export func applyUpdate(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, fields: Json) Json {
+    zp := zonal(resourceId)
+    zone := zp.text("zone")
+    id := zp.text("id")
+    gz := defaultZone()
+
+    if typeId == "instance" {
+        if hasKey(fields, "name") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        if hasKey(fields, "instanceType") && fields.text("instanceType") != "" {
+            tRes := instanceTypeId(cfg, http, fields.text("instanceType"))
+            if !tRes.flag("ok") { return tRes }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":scale", Json {
+                "instance-type": byId(tRes.text("id"))
+            }))
+            if !res.flag("ok") { return res }
+        }
+        if hasKey(fields, "diskGb") {
+            var body = Json {}
+            dVal := intOpt(fields.text("diskGb"))
+            if dVal.kind() == "number" { body = body.set("disk-size", dVal) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":resize-disk", body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "block-storage" {
+        if hasKey(fields, "name") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/block-storage/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        if hasKey(fields, "sizeGb") {
+            var body = Json {}
+            sVal := intOpt(fields.text("sizeGb"))
+            if sVal.kind() == "number" { body = body.set("size", sVal) }
+            res := exoPut(cfg, http, zone, "/block-storage/" + id + ":resize-volume", body)
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "block-storage-snapshot" {
+        if hasKey(fields, "name") {
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/block-storage-snapshot/" + id, Json {
+                name: fields.text("name")
+            }))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "template" {
+        if hasKey(fields, "name") || hasKey(fields, "description") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/template/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "private-network" {
+        if hasKey(fields, "name") || hasKey(fields, "description") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/private-network/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "elastic-ip" {
+        if hasKey(fields, "description") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/elastic-ip/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "sks-cluster" {
+        if hasKey(fields, "name") || hasKey(fields, "description") || hasKey(fields, "autoUpgrade") || hasKey(fields, "allowedNetworks") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey(fields, "autoUpgrade") { body = body.set("auto-upgrade", jsonValue(fields.text("autoUpgrade") == "true")) }
+            if hasKey(fields, "allowedNetworks") { body = body.set("allowed-networks", jsonValue(listValue(fields.text("allowedNetworks")))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/sks-cluster/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "sks-nodepool" {
+        parts := split(id, "/")
+        clusterId := parts.length > 0 ? parts[0] : ""
+        poolId := parts.length > 1 ? parts[1] : ""
+        poolPath := "/sks-cluster/" + clusterId + "/nodepool/" + poolId
+        if hasKey(fields, "name") || hasKey(fields, "description") || hasKey(fields, "diskGb") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey(fields, "diskGb") {
+                dVal := intOpt(fields.text("diskGb"))
+                if dVal.kind() == "number" { body = body.set("disk-size", dVal) }
+            }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, poolPath, body))
+            if !res.flag("ok") { return res }
+        }
+        if hasKey(fields, "size") {
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, poolPath + ":scale", Json {
+                size: intOr(fields.text("size"), 1)
+            }))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "nlb" {
+        if hasKey(fields, "name") || hasKey(fields, "description") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/load-balancer/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "instance-pool" {
+        if hasKey(fields, "name") || hasKey(fields, "description") || hasKey(fields, "labels") {
+            var body = Json {}
+            if hasKey(fields, "name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey(fields, "description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey(fields, "labels") { body = body.set("labels", labelsFromText(fields.text("labels"))) }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance-pool/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        if hasKey(fields, "size") {
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance-pool/" + id + ":scale", Json {
+                size: intOr(fields.text("size"), 1)
+            }))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "dbaas" {
+        svcRes := exoGet(cfg, http, gz, "/dbaas-service")
+        if !svcRes.flag("ok") { return svcRes }
+        var dbType = ""
+        for s in svcRes.get("body").rows("dbaas-services") {
+            if strVal(s.get("name")) == id {
+                dbType = strVal(s.get("type"))
+                break
+            }
+        }
+        if dbType == "" {
+            return Json { ok: false, error: "That database service no longer exists." }
+        }
+        if hasKey(fields, "plan") || hasKey(fields, "ipFilter") || hasKey(fields, "terminationProtection") || hasKey(fields, "maintenanceDow") || hasKey(fields, "maintenanceTime") {
+            var body = Json {}
+            if hasKey(fields, "plan") { body = body.set("plan", jsonValue(fields.text("plan"))) }
+            if hasKey(fields, "ipFilter") { body = body.set("ip-filter", jsonValue(listValue(fields.text("ipFilter")))) }
+            if hasKey(fields, "terminationProtection") {
+                body = body.set("termination-protection", jsonValue(fields.text("terminationProtection") == "true"))
+            }
+            if hasKey(fields, "maintenanceDow") || hasKey(fields, "maintenanceTime") {
+                dow := fields.text("maintenanceDow") != "" ? fields.text("maintenanceDow") : "sunday"
+                mTime := fields.text("maintenanceTime") != "" ? fields.text("maintenanceTime") : "03:00:00"
+                body = body.set("maintenance", Json { dow, time: mTime })
+            }
+            res := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/dbaas-" + dbaasPath(dbType) + "/" + id, body))
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "dns-record" {
+        parts := split(trailingId(resourceId), "/")
+        domainId := parts.length > 0 ? parts[0] : ""
+        recordId := parts.length > 1 ? parts[1] : ""
+        recPath := "/dns-domain/" + domainId + "/record/" + recordId
+        curRes := exoGet(cfg, http, gz, recPath)
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+        merged := Json {
+            "type": strVal(cur.get("type")),
+            name: strVal(cur.get("name")),
+            content: strVal(cur.get("content")),
+            ttl: strVal(cur.get("ttl")),
+            priority: strVal(cur.get("priority"))
+        }.merge(fields)
+        res := exoSettle(cfg, http, gz, exoPut(cfg, http, gz, recPath, recordBody(merged, false)))
+        if !res.flag("ok") { return res }
+        return Json { ok: true }
+    }
+
+    return Json { ok: false, error: "Exoscale plugin: \"" + typeId + "\" cannot be edited" }
+}

@@ -1,0 +1,168 @@
+import { split, lastIndexOf, substring } from "std/str"
+import { Dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRoa } from "./api"
+import {
+    getInstance,
+    listAccount,
+    listAlbs,
+    listBuckets,
+    listClusters,
+    listDisks,
+    listDomains,
+    listEips,
+    listRedis,
+    listSecurityGroups,
+    listSlbs,
+    listSnapshots,
+    listVSwitches,
+    listVpcs,
+    mapFunction,
+    mapRds,
+    nodePoolsOf,
+    notFoundResult,
+    ramUserResource,
+    rdsAttribute,
+    recordsOf,
+    splitRegional
+} from "./listers"
+
+func findByExternalId(items: Json[], typeId: string, externalId: string) Json {
+    for r in items {
+        if r.text("externalId") == externalId {
+            return Json { ok: true, resource: r }
+        }
+    }
+    return notFoundResult(typeId, externalId)
+}
+
+export func getResourceByExternalId(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    typeId: string,
+    externalId: string
+) Json {
+    if typeId == "account" {
+        res := listAccount(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId)
+        if !res.flag("ok") { return res }
+        items := res.rows("items")
+        if items.length == 0 { return notFoundResult(typeId, externalId) }
+        return Json { ok: true, resource: items[0] }
+    }
+    if typeId == "ecs-instance" {
+        sr := splitRegional(externalId)
+        if !sr.flag("ok") { return sr }
+        return getInstance(apiCfg, httpService, accountId, sr.text("region"), sr.text("id"))
+    }
+    if typeId == "rds-instance" {
+        sr := splitRegional(externalId)
+        if !sr.flag("ok") { return sr }
+        attrRes := rdsAttribute(apiCfg, httpService, sr.text("region"), sr.text("id"))
+        if !attrRes.flag("ok") { return attrRes }
+        attr := attrRes.get("attr")
+        if attr.kind() != "object" { return notFoundResult(typeId, externalId) }
+        return Json { ok: true, resource: mapRds(accountId, sr.text("region"), attr) }
+    }
+    if typeId == "fc-function" {
+        sr := splitRegional(externalId)
+        if !sr.flag("ok") { return sr }
+        res := aliRoa(apiCfg, httpService, Json {
+            product: "fc",
+            region: sr.text("region"),
+            action: "GetFunction",
+            method: "GET",
+            path: "/2023-03-30/functions/" + sr.text("id")
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapFunction(accountId, sr.text("region"), res.get("data")) }
+    }
+    if typeId == "ack-node-pool" {
+        parts := split(externalId, "/")
+        if parts.length < 3 { return notFoundResult(typeId, externalId) }
+        pRes := nodePoolsOf(apiCfg, httpService, accountId, parts[0], parts[1])
+        if !pRes.flag("ok") { return pRes }
+        return findByExternalId(pRes.rows("items"), typeId, externalId)
+    }
+    if typeId == "dns-domain" {
+        dRes := listDomains(apiCfg, httpService, accountId)
+        if !dRes.flag("ok") { return dRes }
+        return findByExternalId(dRes.rows("items"), typeId, externalId)
+    }
+    if typeId == "dns-record" {
+        slash := lastIndexOf(externalId, "/")
+        if slash < 0 { return notFoundResult(typeId, externalId) }
+        domain := substring(externalId, 0, slash)
+        rRes := recordsOf(apiCfg, httpService, accountId, domain)
+        if !rRes.flag("ok") { return rRes }
+        return findByExternalId(rRes.rows("items"), typeId, externalId)
+    }
+    if typeId == "ram-user" {
+        return ramUserResource(apiCfg, httpService, accountId, Json { UserName: externalId }, false)
+    }
+
+    sr := splitRegional(externalId)
+    if !sr.flag("ok") { return sr }
+    region := sr.text("region")
+
+    if typeId == "disk" {
+        res := listDisks(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "snapshot" {
+        res := listSnapshots(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "vpc" {
+        res := listVpcs(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "vswitch" {
+        res := listVSwitches(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "security-group" {
+        res := listSecurityGroups(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "eip" {
+        res := listEips(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "slb" {
+        res := listSlbs(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "alb" {
+        res := listAlbs(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "redis-instance" {
+        res := listRedis(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "oss-bucket" {
+        res := listBuckets(apiCfg, httpService, homeRegion, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+    if typeId == "ack-cluster" {
+        res := listClusters(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, region)
+        if !res.flag("ok") { return res }
+        return findByExternalId(res.rows("items"), typeId, externalId)
+    }
+
+    return Json { ok: false, status: 400, error: "Alibaba Cloud plugin: unknown resource type \"" + typeId + "\"" }
+}

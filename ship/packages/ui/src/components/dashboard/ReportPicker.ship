@@ -1,0 +1,84 @@
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { orgRequest } from "../organization"
+import { readJson, jsonField, jsonQuote, jsonSubArray, jsonArrayItems } from "std/json"
+import { includes } from "std/collections"
+import { dimensionLabel } from "./query/dimensions"
+import { saveWidget } from "./WidgetApi"
+
+func reportChoices(org: string, token: string, cards: DashboardCardItem[]) string {
+    reports := orgRequest(org,token,"GET","/cost-reports","")
+    if jsonField(reports,"error") != "" { return reports }
+    if jsonArrayItems(reports).length == 0 { return "{\"empty\":true}" }
+    var used: string[] = []
+    for card in cards {
+        if card.kind == "cost_report" { used.push(jsonField(card.config,"reportId")) }
+    }
+    var choices: Json[] = []
+    for report in readJson(reports).list() {
+        if includes(used,report.text("id")) { continue }
+        group := report.get("config").text("groupBy")
+        summary := group == "none" ? "ungrouped" : "by " + dimensionLabel(group)
+        choices.push(Json { id: report.get("id"), name: report.get("name"), summary })
+    }
+    return Json { choices }.encode()
+}
+
+export func ReportPicker(org: string, token: string, instance: string, dashboard: string, cards: DashboardCardItem[], close: () => void, saved: () => void) {
+    var loaded = ""
+    var result = ""
+    var issue = ""
+    var busy = false
+    if loaded != instance {
+        loaded = instance
+        result = ""
+        issue = ""
+        busy = false
+        spawn (() => {
+            next := reportChoices(org,token,cards)
+            if loaded == instance {
+                result = next
+                issue = jsonField(next,"error")
+            }
+        })()
+    }
+    choices := jsonSubArray(result,"choices")
+    return (
+        <div role="dialog" ariaModal ariaLabel="Add a saved cost report" class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !busy { close() } }} />
+            <div class="relative bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[420px] max-w-full p-6 flex flex-col">
+                <span role="heading" class="text-base font-semibold text-on-surface mb-1">Add a saved report</span>
+                <span class="text-xs text-on-surface-faint mb-4 whitespace-normal">Shows a card for an existing report. Removing the card leaves the report alone.</span>
+                {issue != "" ? (<span role="alert" class="mb-3 text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                {result == "" ? (<span role="status" class="text-sm text-on-surface-faint">Loading reports…</span>) : choices.length == 0 && issue == "" ? (
+                    <span class="text-sm text-on-surface-faint whitespace-normal">{jsonField(result,"empty") == "true" ? "This org has no saved reports yet. Add a cost graph instead, or save one from the Reports page." : "Every report is already on this dashboard."}</span>
+                ) : null}
+                <div class="flex flex-col gap-1 max-h-80 overflow-y-auto">
+                    {choices.map((item) => (
+                        <button class="w-full text-left rounded-lg px-3 py-2 hover:bg-surface-overlay disabled:opacity-50 flex items-center justify-between gap-3 shrink-0"
+                            disabled={busy} ariaLabel={jsonField(item,"name")} onClick={() => {
+                                if busy { return }
+                                issue = ""
+                                busy = true
+                                body := "{\"version\":1,\"reportId\":" + jsonQuote(jsonField(item,"id")) + "}"
+                                name := jsonField(item,"name")
+                                spawn (() => {
+                                    message := saveWidget(org,token,dashboard,"","cost_report",name,body)
+                                    if loaded == instance {
+                                        busy = false
+                                        issue = message
+                                        if message == "" { saved() }
+                                    }
+                                })()
+                            }}>
+                            <span class="truncate text-sm text-on-surface">{jsonField(item,"name")}</span>
+                            <span class="text-xs text-on-surface-faint shrink-0">{jsonField(item,"summary")}</span>
+                        </button>
+                    ))}
+                </div>
+                <div class="mt-5 flex justify-end">
+                    <button class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" disabled={busy} onClick={close}>Cancel</button>
+                </div>
+            </div>
+        </div>
+    )
+}

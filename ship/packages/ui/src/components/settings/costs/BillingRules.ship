@@ -1,0 +1,173 @@
+import { indexBy } from "std/json"
+import { invoiceButton } from "../../invoices/model"
+import { compactInput, Alert } from "./controls"
+import { billingDraft, billingInput, billingToggle, reorderRules, invoiceOnly, ruleLabel, customerLabel } from "./billing"
+import { Adjustment, AppliesTo } from "./BillingFields"
+import { TierEditor, ExpressionEditor, Customers } from "./PricingEditor"
+import { BillingPreview } from "./BillingPreview"
+
+func RuleList(page: Json, edit: (row: Json) => void, onAction: (job: Json) => void) {
+    rows := page.rows("items")
+    busy := page.text("pending") != ""
+    link := "text-xs text-on-surface-secondary hover:text-on-surface underline"
+    move := "text-xs text-on-surface-secondary hover:text-on-surface disabled:opacity-30"
+    return (
+        <div class="flex flex-col gap-2">
+            {rows.map((row,i) => (
+                <div class="flex items-start gap-3 text-sm border-b border-border/50 pb-2">
+                    <span class="text-xs text-on-surface-muted w-10 pt-0.5">{"#" + row.text("priority")}</span>
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <span class={row.flag("enabled") ? "text-on-surface" : "text-on-surface-muted line-through"}>{row.text("name")}</span>
+                        <span class="text-on-surface-muted whitespace-normal">{ruleLabel(row,page)}</span>
+                        {invoiceOnly(row.get("adjustment").text("kind")) ? (
+                            <span class="text-xs text-info whitespace-normal">{customerLabel(row,page.rows("customers"))}</span>
+                        ) : null}
+                        {row.text("description") != "" ? <span class="text-xs text-on-surface-muted whitespace-normal">{row.text("description")}</span> : null}
+                        {!row.flag("enabled") ? <span class="text-xs text-on-surface-muted">Disabled; affects nothing.</span> : null}
+                    </div>
+                    {page.flag("write") ? (
+                        <div class="flex items-center gap-2">
+                            <button class={move} ariaLabel="Move up" disabled={busy || i == 0} onClick={() => { onAction(reorderRules(rows,i,-1)) }}>↑</button>
+                            <button class={move} ariaLabel="Move down" disabled={busy || i+1 == rows.length} onClick={() => { onAction(reorderRules(rows,i,1)) }}>↓</button>
+                            <button class={link} disabled={busy} onClick={() => { edit(row) }}>Edit</button>
+                            <button class={link} disabled={busy} onClick={() => { onAction(billingToggle(row)) }}>{row.flag("enabled") ? "Disable" : "Enable"}</button>
+                            <button class="text-xs text-danger hover:text-danger-strong" disabled={busy} onClick={() => {
+                                onAction(Json { action: "delete", row, question: "Delete the billing rule \"" + row.text("name") + "\"?\n\nCollected spend is unaffected. Adjusted figures will recompute without it." })
+                            }}>Remove</button>
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+            <p class="text-xs text-on-surface-muted whitespace-normal">Lower numbers evaluate first. Matching markups and discounts all apply and compound (two 10% markups make 21%). Reallocation is first-match-wins. Tiered and expression rules price managed-account invoices only.</p>
+        </div>
+    )
+}
+
+export func BillingRules(org: string, token: string, page: Json, manage: () => void, onAction: (job: Json) => void) {
+    var owner = ""
+    var editing = ""
+    var draft = Json {}
+    var done = ""
+    rows := page.rows("items")
+    saved := page.get("saved")
+    edit := (row: Json) => {
+        editing = row.text("id")
+        draft = billingDraft(row)
+    }
+    if owner != page.text("scope") {
+        owner = page.text("scope"); done = ""
+        edit(Json {})
+    }
+    if done != saved.text("ticket") {
+        done = saved.text("ticket")
+        if saved.text("action") == "add" || saved.text("action") == "update" || (editing != "" && saved.text("removed") == editing) { edit(Json {}) }
+    }
+    existing := indexBy(rows,"id").get(editing)
+    if editing != "" && page.flag("loaded") && !existing.present() { edit(Json {}) }
+    kind := draft.text("kind")
+    input := billingInput(draft,existing,rows)
+    busy := page.text("pending") != ""
+    link := "text-xs text-on-surface-secondary hover:text-on-surface underline"
+    return (
+        <div class="flex flex-col gap-4 max-w-3xl w-full shrink-0">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-base font-semibold text-on-surface">Billing rules</h2>
+                <p class="text-sm text-on-surface-secondary whitespace-normal">Markups, discounts, fixed charges and reallocations applied to spend in internal reports.</p>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Rules apply at report time and never change collected spend, so it still reconciles against the invoice.</p>
+            </div>
+            <Alert page={page} onAction={onAction} />
+            {page.flag("loaded") && rows.length == 0 ? (
+                <p class="text-sm text-on-surface-muted whitespace-normal">No billing rules. Every figure the organisation reports is exactly what the providers charged.</p>
+            ) : rows.length > 0 ? <RuleList page={page} edit={edit} onAction={onAction} /> : null}
+            {page.flag("write") ? (
+                <div class="flex flex-col gap-2 pt-3 border-t border-border">
+                    <h3 class="text-sm font-medium text-on-surface">{editing == "" ? "Add a rule" : "Edit “" + existing.text("name") + "”"}</h3>
+                    <Adjustment page={page} draft={draft} change={(next: Json) => { draft = next }} />
+                    {kind == "tiered" ? (
+                        <TierEditor tiers={draft.rows("tiers")} change={(tiers: Json[]) => { draft = draft.set("tiers",tiers) }} />
+                    ) : kind == "expression" ? (
+                        <ExpressionEditor page={page} value={draft.text("expression")} change={(v: string) => { draft = draft.set("expression",v) }} />
+                    ) : null}
+                    {invoiceOnly(kind) ? (
+                        <Customers page={page} ids={draft.rows("managedAccountIds")} change={(ids: string[]) => { draft = draft.set("managedAccountIds",ids) }} />
+                    ) : null}
+                    <AppliesTo page={page} criteria={draft.get("match")} change={(next: Json) => { draft = draft.set("match",next) }} />
+                    <input class={compactInput()} ariaLabel="Description" placeholder="Description (optional)" value={draft.text("description")}
+                        onInput={(v) => { draft = draft.set("description",v) }} />
+                    <div class="flex flex-wrap items-center gap-3">
+                        <button class={invoiceButton()} disabled={busy || !page.flag("loaded") || input.text("error") != ""} onClick={() => { onAction(input) }}>
+                            {editing == "" ? "Add rule" : "Save rule"}
+                        </button>
+                        {editing != "" ? <button class={link} disabled={busy} onClick={() => { edit(Json {}) }}>Cancel</button> : null}
+                        {input.text("error") != "" && draft.text("name") != "" ? <span class="text-xs text-warning whitespace-normal">{input.text("error")}</span> : null}
+                        <button class={link} onClick={manage}>Manage cost centres →</button>
+                    </div>
+                    <BillingPreview org={org} token={token} instance={owner + "/" + editing} kind={kind} input={input} customers={page.rows("customers")} />
+                </div>
+            ) : page.flag("loaded") ? (
+                <p class="text-xs text-on-surface-muted whitespace-normal">Changing these needs the org:settings:write permission.</p>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml, controlHtml, controlClick, controlInput, controlChange } from "std/testing"
+
+    [test]
+    func billing_edits_gate_preview_and_save_and_strip_inactive_adjustment_fields() {
+        var jobs: Json[] = []
+        page := BillingRules(
+            "",
+            "",
+            Json { scope: "fixture", loaded: true, write: true, items: [] },
+            () => {},
+            (job: Json) => { jobs.push(job) },
+        )
+
+        assertContains(controlHtml(page, "Add rule"), " disabled")
+        controlInput(page, "Rule name", "Customer discount")
+        controlInput(page, "Percent", "0")
+        assertContains(controlHtml(page, "Preview"), " disabled")
+        assertContains(renderHtml(page), "0% changes nothing")
+
+        controlInput(page, "Percent", "-5")
+        previewHtml := controlHtml(page, "Preview")
+        assert(!contains(previewHtml, " disabled>") && !contains(previewHtml, " disabled "))
+        controlClick(page, "Add rule")
+
+        controlChange(page, "Adjustment", "tiered")
+        controlInput(page, "Tier 1 upper bound", "70000")
+        assertContains(controlHtml(page, "Add rule"), " disabled")
+        controlInput(page, "Tier 1 upper bound", "10000")
+        controlClick(page, "Add rule")
+
+        controlChange(page, "Adjustment", "expression")
+        controlInput(page, "Pricing expression", "cost *")
+        assertContains(controlHtml(page, "Add rule"), " disabled")
+        controlInput(page, "Pricing expression", "cost * 0.8")
+        addHtml := controlHtml(page, "Add rule")
+        assert(!contains(addHtml, " disabled>") && !contains(addHtml, " disabled "))
+        controlClick(page, "Add rule")
+
+        assertEq(jobs.length, 3)
+        adj0 := jobs[0].get("body").get("adjustment")
+        assertEq(adj0.text("kind"), "percentage")
+        assertEq(adj0.num("percent"), -5)
+        assert(!adj0.get("tiers").present())
+        assert(!adj0.get("expression").present())
+
+        adj1 := jobs[1].get("body").get("adjustment")
+        assertEq(adj1.text("kind"), "tiered")
+        assert(!adj1.get("percent").present())
+        assert(!adj1.get("expression").present())
+
+        adj2 := jobs[2].get("body").get("adjustment")
+        assertEq(adj2.text("kind"), "expression")
+        assertEq(adj2.text("expression"), "cost * 0.8")
+        assert(!adj2.get("percent").present())
+        assert(!adj2.get("tiers").present())
+    }
+}

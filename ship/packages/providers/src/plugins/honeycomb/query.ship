@@ -1,0 +1,215 @@
+import { jsonValue, readJson } from "std/json"
+import { join, trim } from "std/str"
+import { min, max, floor, round, abs, finite } from "std/math"
+import { now, sleep, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { v1Get, v1Post } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+export func maxQueryWindowMs() number {
+    return 7 * 24 * 60 * 60 * 1000
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func clampQueryRange(timeRange: Json, nowMs: number) Json {
+    currentNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    endMs := min(timeRange.num("endMs"), currentNow)
+    startMs := max(timeRange.num("startMs"), currentNow - maxQueryWindowMs() + 60000)
+    return Json { startMs: min(startMs, endMs - 60000), endMs }
+}
+
+export func granularityFor(timeRange: Json) number {
+    seconds := max(60, floor((timeRange.num("endMs") - timeRange.num("startMs")) / 1000))
+    g := max(60, round(seconds / 120 / 60) * 60)
+    return min(g, seconds)
+}
+
+export func calculationKey(c: Json) string {
+    if c.text("name") != "" { return c.text("name") }
+    op := c.text("op") != "" ? c.text("op") : "COUNT"
+    col := c.text("column")
+    return col != "" ? op + "(" + col + ")" : op
+}
+
+export func respec(spec: Json, timeRange: Json) Json {
+    var out = Json {}
+    if spec.kind() == "object" {
+        for key in spec.keys() {
+            if key == "id" || key == "time_range" || key == "start_time" || key == "end_time" || key == "granularity" {
+                continue
+            }
+            out = out.set(key, spec.get(key))
+        }
+    }
+    out = out.set("start_time", jsonValue(floor(timeRange.num("startMs") / 1000)))
+    out = out.set("end_time", jsonValue(floor(timeRange.num("endMs") / 1000)))
+    out = out.set("granularity", jsonValue(granularityFor(timeRange)))
+    return out
+}
+
+export func runSavedQuery(ctx: Json, key: string, httpService: HttpHostServices, dataset: string, queryId: string) Json {
+    startedRes := v1Post(
+        ctx,
+        key,
+        httpService,
+        "/1/query_results/" + pathEncode(dataset),
+        Json { query_id: queryId, disable_series: false, limit: 1000 }
+    )
+    if !startedRes.flag("ok") { return startedRes }
+    var result = startedRes.get("body")
+    var attemptIdx = 0
+    for attemptIdx < 24 && !result.flag("complete") {
+        rid := result.text("id")
+        if rid == "" { break }
+        sleep(500)
+        pollRes := v1Get(
+            ctx,
+            key,
+            httpService,
+            "/1/query_results/" + pathEncode(dataset) + "/" + pathEncode(rid),
+            Json {}
+        )
+        if !pollRes.flag("ok") { return pollRes }
+        result = pollRes.get("body")
+        attemptIdx = attemptIdx + 1
+    }
+    if result.text("error") != "" {
+        return Json { ok: false, status: 0, error: "Honeycomb query failed: " + result.text("error") }
+    }
+    if !result.flag("complete") {
+        return Json { ok: false, status: 0, error: "Honeycomb query did not finish within the API's 10-second limit" }
+    }
+    return Json { ok: true, result }
+}
+
+export func runQuery(ctx: Json, key: string, httpService: HttpHostServices, dataset: string, spec: Json) Json {
+    qRes := v1Post(ctx, key, httpService, "/1/queries/" + pathEncode(dataset), spec)
+    if !qRes.flag("ok") { return qRes }
+    queryId := qRes.get("body").text("id")
+    if queryId == "" {
+        return Json { ok: false, status: 0, error: "Honeycomb did not return a query id" }
+    }
+    return runSavedQuery(ctx, key, httpService, dataset, queryId)
+}
+
+func numericVal(raw: Json) Json {
+    if !raw.present() || raw.kind() == "null" { return jsonValue(null) }
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if raw.kind() == "string" {
+        trimmed := trim(raw.asText())
+        if trimmed == "" { return jsonValue(null) }
+        parsed := readJson(trimmed)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return jsonValue(parsed.asNum())
+        }
+    }
+    return jsonValue(null)
+}
+
+export func resultSeries(result: Json, wanted: Json[], breakdowns: string[]) Json[] {
+    rows := result.get("data").rows("series")
+    var order: string[] = []
+    var entries = dict<Json>()
+
+    for row in rows {
+        timeStr := row.text("time")
+        if timeStr == "" { continue }
+        timestamp := isoMillis(timeStr)
+        if !finite(timestamp) { continue }
+        data := row.get("data")
+        var groupParts: string[] = []
+        for bd in breakdowns {
+            v := data.get(bd)
+            if v.present() && v.kind() != "null" && v.asText() != "" {
+                groupParts.push(v.asText())
+            }
+        }
+        group := join(groupParts, ", ")
+
+        for spec in wanted {
+            raw := data.get(spec.text("key"))
+            numVal := numericVal(raw)
+            if numVal.kind() != "number" { continue }
+            val := numVal.asNum()
+            label := group != "" ? spec.text("label") + " (" + group + ")" : spec.text("label")
+            if !entries.has(label) {
+                order.push(label)
+                entries.put(label, Json {
+                    label,
+                    unit: spec.text("unit"),
+                    total: 0,
+                    points: []
+                })
+            }
+            entry := entries.getOr(label, Json {})
+            var pts = entry.rows("points")
+            pts.push(Json { timestamp, value: val })
+            entries.put(label, Json {
+                label,
+                unit: entry.text("unit"),
+                total: entry.num("total") + abs(val),
+                points: pts
+            })
+        }
+    }
+
+    var allEntries: Json[] = []
+    for lbl in order {
+        allEntries.push(entries.getOr(lbl, Json {}))
+    }
+
+    if breakdowns.length > 0 {
+        allEntries = sorted(allEntries, (a: Json, b: Json) => b.num("total") - a.num("total"))
+        cap := 8 * wanted.length
+        if allEntries.length > cap {
+            var trimmedEntries: Json[] = []
+            var idx = 0
+            for idx < cap {
+                trimmedEntries.push(allEntries[idx])
+                idx = idx + 1
+            }
+            allEntries = trimmedEntries
+        }
+    }
+
+    var out: Json[] = []
+    for e in allEntries {
+        pts := sorted(e.rows("points"), (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        var item = Json {
+            label: e.text("label"),
+            points: pts
+        }
+        if e.text("unit") != "" {
+            item = item.set("unit", jsonValue(e.text("unit")))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+export func specSeries(spec: Json) Json[] {
+    calcs := spec.rows("calculations")
+    var list = calcs.length > 0 ? calcs : [Json { op: "COUNT" }]
+    var out: Json[] = []
+    for c in list {
+        if c.text("op") == "HEATMAP" { continue }
+        ck := calculationKey(c)
+        out.push(Json { key: ck, label: ck })
+    }
+    return out
+}

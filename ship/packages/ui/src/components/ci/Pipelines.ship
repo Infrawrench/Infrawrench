@@ -1,0 +1,143 @@
+import { scheduleRows } from "./runData"
+import { jsonField, jsonSubArray, jsonSet, jsonStrings } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { card, subtitle, Issue, Pending } from "./Common"
+import { request } from "./model"
+
+func inputs(pipeline: string) string {
+    var names = ""
+    for input in jsonSubArray(pipeline,"inputs") {
+        names = names + (names == "" ? "" : ", ") + jsonField(input,"name")
+    }
+    return names
+}
+
+func ScheduleRow(pipeline: string) {
+    return (
+        <div role="row" class="flex border-t border-border py-1.5 items-start text-xs">
+            <div role="cell" class="flex flex-col min-w-0" percentWidth={46.5}>
+                <span>{jsonField(pipeline,"name")}</span>
+                <span class="font-mono text-[10px] text-on-surface-faint truncate">{jsonField(pipeline,"file")}</span>
+            </div>
+            <div role="cell" class="flex flex-col font-mono text-on-surface-muted" percentWidth={20.6}>
+                {jsonStrings(jsonField(pipeline,"cron")).map((entry) => (<span>{entry}</span>))}
+            </div>
+            <span role="cell" class="text-on-surface-muted flex-1">{jsonField(pipeline,"when") == "" ? "Never" : jsonField(pipeline,"when")}</span>
+        </div>
+    )
+}
+
+func Scheduled(repo: string) {
+    jobs := jsonSubArray(repo,"pipelines")
+    return (
+        <div class="flex flex-col text-xs">
+            <div class="flex items-center gap-1">
+                <span class="font-medium text-on-surface-secondary">{jsonField(repo,"repoFullName") + " on " + jsonField(repo,"defaultBranch")}</span>
+                {jsonField(repo,"short") != "" ? <span class="font-mono text-on-surface-faint">{jsonField(repo,"short")}</span> : null}
+            </div>
+            {jsonField(repo,"error") != "" ? <Issue text={"The last read failed: " + jsonField(repo,"error")} /> : null}
+            {jobs.length > 0 ? (
+                <div role="table" ariaLabel={"Scheduled pipelines of " + jsonField(repo,"repoFullName")} class="mt-1 flex flex-col text-xs">
+                    <div role="row" class="flex py-1 font-bold text-on-surface-faint">
+                        <span role="columnheader" percentWidth={46.5}>Pipeline</span>
+                        <span role="columnheader" percentWidth={20.6}>Cron (UTC)</span>
+                        <span role="columnheader" class="flex-1">Next run</span>
+                    </div>
+                    {jobs.map((pipeline) => (<ScheduleRow pipeline={pipeline} />))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+struct ManualColumns {
+    name: number
+    button: number
+}
+
+func manualColumns(jobs: string[]) ManualColumns {
+    var description = 0
+    var params = 0
+    for pipeline in jobs {
+        description = max(description,max(jsonField(pipeline,"file").length * 6.02,measureText(jsonField(pipeline,"name"),12,400)))
+        params = max(params,inputs(pipeline).length * 7.225)
+    }
+    unit := 100 / (description + params + 41)
+    return ManualColumns { name: description * unit, button: 41 * unit }
+}
+
+func Manual(repo: string, canStart: bool, modal: (payload: string) => void) {
+    jobs := jsonSubArray(repo,"pipelines")
+    sizes := manualColumns(jobs)
+    return (
+        <div role="table" ariaLabel={jsonField(repo,"repoFullName")} class="flex flex-col text-xs">
+            <span class="mb-1 text-left font-medium text-on-surface-secondary">{jsonField(repo,"repoFullName")}</span>
+            {jobs.map((pipeline) => (
+                <div class="flex items-center border-t border-border py-1.5" role="row">
+                    <div class="flex flex-col min-w-0" role="cell" percentWidth={sizes.name}>
+                        <span>{jsonField(pipeline,"name")}</span>
+                        <span class="font-mono text-[10px] text-on-surface-faint truncate">{jsonField(pipeline,"file")}</span>
+                    </div>
+                    <span role="cell" class="flex-1 min-w-0 font-mono text-on-surface-muted whitespace-normal">{inputs(pipeline)}</span>
+                    <div role="cell" class="flex min-w-[41px] justify-end" percentWidth={sizes.button}>
+                        <button class="rounded border border-border px-2 py-0.5 text-xs text-on-surface hover:bg-surface-sunken disabled:opacity-50"
+                            title={canStart ? "Start " + jsonField(pipeline,"name") + " on a branch" : "Starting a run takes permission to approve CI runs."}
+                            disabled={!canStart} onClick={() => {
+                                if canStart {
+                                    modal(jsonSet(jsonSet("{\"kind\":\"manual\"}","repo",repo),"pipeline",pipeline))
+                                }
+                            }}>Run</button>
+                    </div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Pipelines(org: string, token: string, workspace: number, canStart: bool, modal: (payload: string) => void) {
+    var current = ""
+    var manual = ""
+    var schedules = ""
+    scope := org + "/" + workspace
+    if current != scope {
+        current = scope
+        manual = ""
+        schedules = ""
+        spawn (() => {
+            choices := request(org,token,"/manual")
+            if current == scope { manual = choices }
+        })()
+        spawn (() => {
+            raw := request(org,token,"/schedules")
+            data := jsonField(raw,"error") == "" ? scheduleRows(raw) : raw
+            if current == scope { schedules = data }
+        })()
+    }
+    repos := jsonSubArray(manual,"repositories")
+    scheduled := jsonSubArray(schedules,"rows")
+    return (
+        <div class="flex flex-col shrink-0 gap-6">
+            <div class={card()}>
+                <h3 class={subtitle()}>Manual runs</h3>
+                {manual == "" ? <Pending /> : jsonField(manual,"error") != "" ? <Issue text={jsonField(manual,"error")} /> : repos.length == 0 ? (
+                    <p class="text-xs text-on-surface-muted">No pipeline on a default branch can be started by hand.</p>
+                ) : (
+                    <div class="flex flex-col gap-3">
+                        {repos.map((repo) => (<Manual repo={repo} canStart={canStart} modal={modal} />))}
+                    </div>
+                )}
+            </div>
+            <div class={card()}>
+                <h3 class={subtitle()}>Schedules</h3>
+                {schedules == "" ? <Pending /> : jsonField(schedules,"error") != "" ? <Issue text={jsonField(schedules,"error")} /> : scheduled.length == 0 ? (
+                    <p class="text-xs text-on-surface-muted">No pipeline on a default branch has a schedule.</p>
+                ) : (
+                    <div class="flex flex-col gap-3">
+                        {scheduled.map((repo) => (<Scheduled repo={repo} />))}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

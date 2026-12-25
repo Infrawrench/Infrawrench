@@ -1,0 +1,72 @@
+import { readJson } from "std/json"
+import { now, utcMillis, isoMillis } from "std/time"
+import { toLower, substring } from "std/str"
+import { abs, clamp, max, round, finite, parseNumber } from "std/math"
+import { map } from "std/collections"
+import { dateText } from "std/intl"
+import { money } from "../../charts/values"
+import { utcDate } from "../../dates"
+import { textOr } from "../../records"
+import { field, grid } from "../graph/fields"
+import { options, actionLabels } from "./labels"
+
+func savingDates(months: number) Json {
+    today := utcDate(now())
+    y := parseNumber(substring(today,0,4))
+    m := parseNumber(substring(today,5,7))
+    start := utcMillis(y,m+1-clamp(round(months),1,36),1)
+    return Json { from: utcDate(start), to: utcDate(max(start,isoMillis(today)-86400000)) }
+}
+
+func rowLabel(group: string, row: Json, locale: string) string {
+    if group == "month" {
+        month := row.text("month")
+        stamp := isoMillis(month+"-01")
+        return finite(stamp) ? dateText(stamp,"month",locale,"UTC") : month
+    }
+    key := row.text("key")
+    if group == "kind" { return textOr(actionLabels().text(key),row.text("label")) }
+    if key == "" { return group == "account" ? "No account" : "Unallocated" }
+    return row.text("label")
+}
+
+export func savingsRows(report: Json, group: string, currency: string, locale: string) Json[] {
+    key := group == "month" ? "byMonth" : group == "kind" ? "byKind" : group == "costCentre" ? "byCostCentre" : "byAccount"
+    var items: Json[] = []
+    var peak = 1
+    for row in report.rows(key) {
+        if row.text("currency") != currency { continue }
+        peak = max(peak,max(abs(row.num("realized")),row.num("projected")))
+        items.push(row)
+    }
+    var result: Json[] = []
+    for item in items {
+        actual := item.num("realized")
+        target := item.num("projected")
+        result.push(Json { label: rowLabel(group,item,locale), actual: money(actual,currency,locale),
+            target: target > 0 ? money(target,currency,locale) : "", width: 100*max(0,actual)/peak, outline: 100*max(0,target)/peak })
+    }
+    return result
+}
+
+export func savingsView(raw: string, data: string, locale: string) string {
+    input := readJson(raw)
+    config := input.present() ? input : Json { version: 1, grouping: "month", months: 12 }
+    group := config.text("grouping")
+    months := config.num("months")
+    groups := Json { month: "Month", kind: "Action type", costCentre: "Cost centre", account: "Account" }
+    summary := "Last " + months + " months, by " + toLower(groups.text(group))
+    base := savingDates(months).merge(Json { config, summary })
+    report := readJson(data)
+    if !report.present() {
+        monthsBack := map(["1","3","6","12","24","36"],(v: string) => Json { value: v, label: v })
+        fields := [field("grouping","Break down by",group,options(groups),"",false),field("months","Months back",""+months,monthsBack,"",false)]
+        return base.set("grid",grid(fields)).encode()
+    }
+    primary := report.get("totals").at(0)
+    if !primary.present() { return base.set("empty",true).encode() }
+    currency := primary.text("currency")
+    shortfall := report.num("shortfallCount")
+    projected := "realized of "+money(primary.num("projected"),currency,locale)+" projected"+(shortfall > 0 ? " · "+shortfall+" short" : "")
+    return base.merge(Json { value: money(primary.num("realized"),currency,locale), projected, rows: savingsRows(report,group,currency,locale) }).encode()
+}

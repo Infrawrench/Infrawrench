@@ -1,0 +1,36 @@
+import { includes } from "std/collections"
+import { isoFromMillis, utcMillis, timeZones, isoMillis } from "std/time"
+import { substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+
+export func utcDate(ms: number) string {
+    return substring(isoFromMillis(ms),0,10)
+}
+
+export func validDay(day: string) bool {
+    if len(day) != 10 { return false }
+    time := isoMillis(day)
+    return finite(time) && utcDate(time) == day
+}
+
+// Get a whole previous month, quarter or year, including leap days.
+export func previousPeriod(time: number, months: number) Json {
+    today := utcDate(time)
+    year := parseNumber(substring(today,0,4))
+    month := parseNumber(substring(today,5,7))
+    start := 1 + floor((month-1)/months)*months
+    return Json { from: utcDate(utcMillis(year,start-months,1)), to: utcDate(utcMillis(year,start,0)) }
+}
+
+export func hourLabel(hour: number) string {
+    return (hour < 10 ? "0" : "") + hour + ":00"
+}
+
+export func zoneChoices(active: string) string[] {
+    var zones = ["UTC"]
+    for zone in timeZones() {
+        if zone != "UTC" { zones.push(zone) }
+    }
+    if active != "" && !includes(zones,active) { zones.push(active) }
+    return zones
+}

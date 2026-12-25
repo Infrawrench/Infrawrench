@@ -1,0 +1,895 @@
+import { SqlDb, SqlTx, sqlBegin, sqlCommit, sqlQuery, sqlRollback, sqlTxExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { asciiLower, contains, indexOf, join, len, removeChars, split, startsWith, substring } from "std/str"
+import { floor } from "std/math"
+import { utf8 } from "std/bytes"
+import { eprintln } from "std/io"
+import { RouteContext } from "./types"
+import { jsonColumn, stringsOf } from "./auth"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { passes, valueOf } from "./cost_query"
+import { loadTags, looksAt, tagKeys, tagged } from "./virtual_tags"
+
+// Every read and write of `cost_daily`. What someone may see of an
+// organization's spend is decided here, so a reader has to say who is asking:
+// `viewOf` for a request, `wholeOrg` for background work.
+
+const RESERVED = "infrawrench:"
+const SOURCE_TAG = "infrawrench:source"
+const UPLOAD_TAG = "infrawrench:upload"
+
+export struct CostView {
+    db: SqlDb
+    orgId: string
+    // Every layer has to allow a row. None means no limits.
+    layers: Json[]
+    // Allocation rules in the order they are tried.
+    rules: Json[]
+}
+
+export struct CostRead {
+    rows: Json[]
+    problem: string
+}
+
+// ---------------------------------------------------------------------------
+// Who sees what
+// ---------------------------------------------------------------------------
+
+export func wholeOrg(db: SqlDb, orgId: string) CostView {
+    var none: Json[] = []
+    return CostView { db, orgId, layers: none, rules: none }
+}
+
+// Matches nothing: the answer whenever a limit can't be worked out.
+func closed() Json { return Json { closed: true } }
+
+func viewWith(db: SqlDb, orgId: string, layers: Json[], rules: Json[]) CostView { return CostView { db, orgId, layers, rules } }
+
+// Centres in this list, and every centre below them.
+func withChildren(roots: string[], centres: Json[]) string[] {
+    var out: string[] = []
+    for c in centres {
+        if includes(roots, c.text("id")) { out.push(c.text("id")) }
+    }
+    var grew = true
+    for grew {
+        grew = false
+        for c in centres {
+            if c.text("parent_id") != "" && includes(out, c.text("parent_id")) && !includes(out, c.text("id")) {
+                out.push(c.text("id"))
+                grew = true
+            }
+        }
+    }
+    return out
+}
+
+// This centre and every centre below it, or nothing when it is gone.
+export func centreTree(db: SqlDb, orgId: string, id: string) string[] {
+    return withChildren([id], rowsOrLog(db, "Cost centres", "SELECT id, parent_id FROM cost_centres WHERE organization_id = $1", [jsonValue(orgId)]))
+}
+
+func depthOf(id: string, parents: Dict<string>) number {
+    var at = id
+    var depth = 0
+    for parents.getOr(at, "") != "" && depth < 100 {
+        at = parents.getOr(at, "")
+        depth = depth + 1
+    }
+    return depth
+}
+
+// Lowest priority number first, then the deepest centre, then the oldest.
+export func orderedRules(rules: Json[], centres: Json[]) Json[] {
+    parents := dict<string>()
+    for c in centres { parents.put(c.text("id"), c.text("parent_id")) }
+    return sorted(rules, (a: Json, b: Json) => {
+        if a.num("priority") != b.num("priority") { return a.num("priority") - b.num("priority") }
+        deeper := depthOf(b.text("cost_centre_id"), parents) - depthOf(a.text("cost_centre_id"), parents)
+        if deeper != 0 { return deeper }
+        older := compareText(a.text("made"), b.text("made"))
+        return older != 0 ? older : compareText(a.text("id"), b.text("id"))
+    })
+}
+
+// Which centre pays for what, in the order the rules are tried.
+export func readAllocation(db: SqlDb, orgId: string) CostRead {
+    var rules: Json[] = []
+    centres := findRows(db, "SELECT id, parent_id FROM cost_centres WHERE organization_id = $1", [jsonValue(orgId)])
+    if centres.problem != "" { return CostRead { rows: rules, problem: centres.problem } }
+    var live: string[] = []
+    for c in centres.rows { live.push(c.text("id")) }
+    read := findRows(db, "SELECT id, cost_centre_id, priority, match, CAST(created_at AS TEXT) AS made FROM cost_allocation_rules WHERE organization_id = $1", [jsonValue(orgId)])
+    for r in read.rows {
+        if includes(live, r.text("cost_centre_id")) { rules.push(r.set("match", jsonColumn(r, "match"))) }
+    }
+    return CostRead { rows: orderedRules(rules, centres.rows), problem: read.problem }
+}
+
+export func allocationRules(db: SqlDb, orgId: string) Json[] {
+    read := readAllocation(db, orgId)
+    if read.problem != "" { eprintln("Allocation rules: " + read.problem) }
+    return read.rows
+}
+
+struct Scopes {
+    rows: Json[]
+    problem: string
+}
+
+func scopesOf(db: SqlDb, orgId: string, userId: string, apiKeyId: string) Scopes {
+    var none: Json[] = []
+    member := findRow(
+        db,
+        "SELECT m.role_id, m.role, r.system_key FROM organization_members m LEFT JOIN roles r ON r.id = m.role_id WHERE m.organization_id = $1 AND m.user_id = $2",
+        [jsonValue(orgId), jsonValue(userId)]
+    )
+    if member.problem != "" { return Scopes { rows: none, problem: member.problem } }
+    if !member.row.present() || member.row.kind() == "null" { return Scopes { rows: none, problem: "Not a member" } }
+    // An owner is never limited, except by a limit on the key they are using.
+    owner := member.row.text("role_id") != "" ? member.row.text("system_key") == "owner" : member.row.text("role") == "owner"
+    return match sqlQuery(
+        db,
+        "SELECT principal_kind, cost_centre_ids, account_ids, saved_filter_id FROM cost_visibility_scopes WHERE organization_id = $1 AND ((principal_kind = 'member' AND principal_id = $2) OR (principal_kind = 'role' AND principal_id = $3) OR (principal_kind = 'api_key' AND principal_id = $4))",
+        [jsonValue(orgId), jsonValue(owner ? "" : userId), jsonValue(owner ? "" : member.row.text("role_id")), jsonValue(apiKeyId)]
+    ) {
+        err(e) => Scopes { rows: none, problem: e.message },
+        ok(rows) => Scopes { rows, problem: "" },
+    }
+}
+
+export func viewFor(db: SqlDb, orgId: string, userId: string, apiKeyId: string) CostView {
+    var none: Json[] = []
+    scopes := scopesOf(db, orgId, userId, apiKeyId)
+    if scopes.problem != "" { return viewWith(db, orgId, [closed()], none) }
+    if scopes.rows.length == 0 { return wholeOrg(db, orgId) }
+
+    centres := rowsOrLog(db, "Cost centres", "SELECT id, parent_id FROM cost_centres WHERE organization_id = $1", [jsonValue(orgId)])
+
+    var layers: Json[] = []
+    for scope in scopes.rows {
+        var layer = Json {
+            closed: false,
+            accounts: stringsOf(jsonColumn(scope, "account_ids")),
+            centres: withChildren(stringsOf(jsonColumn(scope, "cost_centre_ids")), centres),
+            filtered: false,
+            filters: none
+        }
+        if scope.text("saved_filter_id") != "" {
+            saved := findRow(db, "SELECT filters FROM saved_cost_filters WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(scope.text("saved_filter_id")), jsonValue(orgId)])
+            found := saved.problem == "" && saved.row.present() && saved.row.kind() != "null"
+            // A filter that is gone hides everything; dropping it would show more.
+            layer = found ? layer.set("filtered", jsonValue(true)).set("filters", jsonColumn(saved.row, "filters")) : closed()
+        }
+        layers.push(layer)
+    }
+    return viewWith(db, orgId, layers, allocationRules(db, orgId))
+}
+
+export func viewOf(ctx: RouteContext, orgId: string) CostView {
+    who := ctx.principal
+    // Work done on a schedule is not done as anybody.
+    if who.kind == "system" { return wholeOrg(ctx.db, orgId) }
+    if who.agentId == "" { return viewFor(ctx.db, orgId, who.userId, who.kind == "api_key" ? who.apiKeyId : "") }
+    // An agent sees what the person who claimed it sees.
+    agent := findRow(ctx.db, "SELECT claimed_by_user_id FROM agent_auth_registrations WHERE id = $1", [jsonValue(who.agentId)])
+    var none: Json[] = []
+    if agent.problem != "" { return viewWith(ctx.db, orgId, [closed()], none) }
+    claimer := agent.row.text("claimed_by_user_id")
+    return claimer == "" ? wholeOrg(ctx.db, orgId) : viewFor(ctx.db, orgId, claimer, "")
+}
+
+// Whether everything on this account may be seen, not just some of its rows.
+export func seesWhole(view: CostView, accountId: string) bool {
+    for layer in view.layers {
+        if layer.flag("closed") || layer.flag("filtered") || !includes(stringsOf(layer.get("accounts")), accountId) { return false }
+    }
+    return true
+}
+
+// Whose view something somebody makes is worked out with: theirs when it is
+// limited, "" for the whole organization's.
+export func ownerForNew(ctx: RouteContext, orgId: string) string { return viewOf(ctx, orgId).layers.length > 0 ? ctx.principal.userId : "" }
+
+// Someone with limited access may only reach what is worked out with their own.
+export func reaches(ctx: RouteContext, orgId: string, record: Json) bool {
+    return viewOf(ctx, orgId).layers.length == 0 || ctx.principal.userId != "" && record.text("visibilityUserId") == ctx.principal.userId
+}
+
+struct LimitedRule {
+    prefix: string
+    // Reads are refused too.
+    always: bool
+    reason: string
+}
+
+// Covers the whole organization by nature.
+const LIMITED_RULES: LimitedRule[] = [
+    LimitedRule { prefix: "/cost-exports", always: true, reason: "Cost exports cover the whole organization and are not available with scoped cost access." },
+    LimitedRule { prefix: "/custom-cost-sources", always: true, reason: "Custom cost sources hold the whole organization's uploaded spend and are not available with scoped cost access." },
+    LimitedRule { prefix: "/invoices", always: true, reason: "Invoices use the whole organization's spend and are not available with scoped cost access." },
+    LimitedRule { prefix: "/managed-accounts", always: true, reason: "Managed accounts use the whole organization's spend and are not available with scoped cost access." },
+    LimitedRule { prefix: "/billing-profiles", always: true, reason: "Billing profiles belong to the invoicing surface, which uses the whole organization's spend and is not available with scoped cost access." },
+    LimitedRule { prefix: "/digest", always: true, reason: "The weekly digest reports org-wide spend and is not available with scoped cost access." },
+    LimitedRule { prefix: "/config", always: true, reason: "Org config documents cover every team's cost configuration and are not available with scoped cost access." },
+    LimitedRule { prefix: "/cost-visibility", always: false, reason: "Members with scoped cost access cannot change cost visibility scopes." },
+    LimitedRule { prefix: "/team/roles", always: false, reason: "Members with scoped cost access cannot change roles, which could widen someone's cost visibility." }
+]
+
+func under(path: string, prefix: string) bool { return path == prefix || startsWith(path, prefix + "/") }
+
+// Why someone with limited cost access can't use this route, or "".
+export func limitedDenial(method: string, path: string) string {
+    changes := method != "GET" && method != "HEAD" && method != "OPTIONS"
+    for rule in LIMITED_RULES {
+        if under(path, rule.prefix) && (rule.always || changes) { return rule.reason }
+    }
+    if under(path, "/team/invitations") && method == "POST" { return "Members with scoped cost access cannot invite people, which could widen someone's cost visibility." }
+    if under(path, "/team/members") && (method == "PATCH" || method == "PUT") { return "Members with scoped cost access cannot change roles, which could widen someone's cost visibility." }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------------
+
+// Whether an allocation or billing rule claims this row.
+export func ruleClaims(rule: Json, row: Json) bool {
+    if rule.text("tagKey") != "" {
+        if !row.get("tags").get(rule.text("tagKey")).present() { return false }
+        if rule.get("tagValue").kind() == "string" && row.get("tags").text(rule.text("tagKey")) != rule.text("tagValue") { return false }
+    }
+    for field in ["accountId", "pluginId", "service", "chargeType"] {
+        if rule.text(field) != "" && rule.text(field) != row.text(field) { return false }
+    }
+    if rule.text("virtualTagKey") != "" {
+        actual := row.get("virtualTags").text(rule.text("virtualTagKey"))
+        return rule.get("virtualTagValue").kind() == "string" ? actual == rule.text("virtualTagValue") : actual != ""
+    }
+    return true
+}
+
+func layerAllows(view: CostView, layer: Json, row: Json) bool {
+    if layer.flag("closed") { return false }
+    filters := layer.rows("filters")
+    accounts := stringsOf(layer.get("accounts"))
+    centres := stringsOf(layer.get("centres"))
+    if accounts.length == 0 && centres.length == 0 && !layer.flag("filtered") { return false }
+    if accounts.length > 0 || centres.length > 0 {
+        var held = includes(accounts, row.text("accountId"))
+        if centres.length > 0 {
+            for rule in view.rules {
+                if ruleClaims(rule.get("match"), row) {
+                    if includes(centres, rule.text("cost_centre_id")) { held = true }
+                    break
+                }
+            }
+        }
+        if !held { return false }
+    }
+    for f in filters {
+        if !passes(valueOf(row, f.text("dimension"), f.text("tagKey")), f.text("op"), stringsOf(f.get("values"))) { return false }
+    }
+    return true
+}
+
+func allowed(view: CostView, row: Json) bool {
+    for layer in view.layers {
+        if !layerAllows(view, layer, row) { return false }
+    }
+    return true
+}
+
+export func rowDimensionValue(row: Json, dim: string, tagKey: string) string {
+    if dim == "provider" { return row.text("provider") != "" ? row.text("provider") : "external" }
+    if dim == "account" { return row.text("accountId") }
+    if dim == "service" { return row.text("service") }
+    if dim == "region" { return row.text("region") }
+    if dim == "resource" { return row.text("resourceId") }
+    if dim == "charge_type" { return row.text("chargeType") != "" ? row.text("chargeType") : "usage" }
+    if dim == "commitment" { return row.text("commitmentId") }
+    if dim == "tag" {
+        tags := row.get("tags")
+        return tags.kind() == "object" ? tags.text(tagKey) : ""
+    }
+    if dim == "virtual_tag" {
+        return row.get("virtualTags").text(tagKey)
+    }
+    return ""
+}
+
+export func rowMatchesSingleFilter(row: Json, f: Json) bool {
+    dim := f.text("dimension")
+    op := f.text("op") != "" ? f.text("op") : "eq"
+    tagKey := f.text("tagKey")
+    actual := rowDimensionValue(row, dim, tagKey)
+    var vals: string[] = []
+    for v in f.rows("values") { vals.push(v.asText()) }
+    return passes(actual, op, vals)
+}
+
+export func rowMatchesAll(row: Json, filters: Json[], chargeTypes: string[]) bool {
+    if chargeTypes.length > 0 {
+        ct := row.text("chargeType") != "" ? row.text("chargeType") : "usage"
+        if !includes(chargeTypes, ct) { return false }
+    }
+    for f in filters {
+        if !rowMatchesSingleFilter(row, f) { return false }
+    }
+    return true
+}
+
+export func rowAmountForBasis(row: Json, basis: string) number {
+    if basis == "amortized" && row.get("amortizedAmount").kind() == "number" {
+        return row.num("amortizedAmount")
+    }
+    if basis == "blended" && row.get("blendedAmount").kind() == "number" {
+        return row.num("blendedAmount")
+    }
+    return row.num("amount")
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+const AMORTIZED = "CASE WHEN amortized_reported <> 0 OR amortized_amount <> 0 THEN amortized_amount ELSE amount END"
+
+func rowOf(raw: Json) Json {
+    return Json {
+        source: raw.get("tags").present() ? jsonColumn(raw, "tags").text(SOURCE_TAG) : "",
+        provider: raw.text("plugin_id"),
+        pluginId: raw.text("plugin_id"),
+        accountId: raw.text("account_id"),
+        date: substring(raw.text("day"), 0, 10),
+        currency: raw.text("currency"),
+        amount: raw.num("amount"),
+        amortizedAmount: raw.num("amortized"),
+        blendedAmount: raw.num("blended"),
+        service: raw.text("service"),
+        region: raw.text("region"),
+        resourceId: raw.text("resource_id"),
+        usageAmount: raw.num("usage_amount"),
+        usageUnit: raw.text("usage_unit"),
+        chargeType: raw.text("charge_type"),
+        commitmentId: raw.text("commitment_id"),
+        // The provider's public price, when it says one.
+        listed: raw.num("list_reported") != 0,
+        listPrice: raw.num("list_reported") != 0 ? raw.num("list_amount") : 0,
+        tags: raw.get("tags").present() ? jsonColumn(raw, "tags") : Json {}
+    }
+}
+
+// The virtual tags that decide what this view may see.
+func limitKeys(view: CostView) string[] {
+    var out: string[] = []
+    var centred = false
+    for layer in view.layers {
+        for key in tagKeys(layer.rows("filters"), "", "") { if !includes(out, key) { out.push(key) } }
+        if layer.rows("centres").length > 0 { centred = true }
+    }
+    if centred { for key in ruleKeys(view.rules) { if !includes(out, key) { out.push(key) } } }
+    return out
+}
+
+// The virtual tags allocation rules match on.
+export func ruleKeys(rules: Json[]) string[] {
+    var out: string[] = []
+    for rule in rules {
+        key := rule.get("match").text("virtualTagKey")
+        if key != "" && !includes(out, key) { out.push(key) }
+    }
+    return out
+}
+
+// The column behind a dimension, or "" for one that has none. These names go
+// into SQL, so nothing a caller wrote may pass through.
+export func dimensionColumn(dim: string) string {
+    return match dim {
+        "provider" => "plugin_id",
+        "account" => "account_id",
+        "resource" => "resource_id",
+        "commitment" => "commitment_id",
+        "tag" => "tags",
+        "service" => "service",
+        "region" => "region",
+        "charge_type" => "charge_type",
+        "day" => "day",
+        _ => "",
+    }
+}
+
+// `columns`, and everything these filters, charge types, rules and virtual
+// tags look at, so that rows read by them come out the same.
+export func neededColumns(view: CostView, columns: string[], filters: Json[], chargeTypes: string[], rules: Json[], keys: string[], fromDay: string, toDay: string) string[] {
+    var out: string[] = []
+    add := (column: string) => { if column != "" && !includes(out, column) { out.push(column) } }
+    for c in columns { add(c) }
+    if chargeTypes.length > 0 { add("charge_type") }
+    for f in filters { if f.text("dimension") != "virtual_tag" { add(dimensionColumn(f.text("dimension"))) } }
+    for rule in rules {
+        claim := rule.get("match")
+        if claim.text("tagKey") != "" { add("tags") }
+        if claim.text("accountId") != "" { add("account_id") }
+        if claim.text("pluginId") != "" { add("plugin_id") }
+        if claim.text("service") != "" { add("service") }
+        if claim.text("chargeType") != "" { add("charge_type") }
+    }
+    for dimension in looksAt(loadTags(view.db, view.orgId, keys, fromDay, toDay)) { add(dimensionColumn(dimension)) }
+    return out
+}
+
+// These rows with the virtual tags a query mentions worked out.
+export func withTags(view: CostView, rows: Json[], keys: string[], fromDay: string, toDay: string) CostRead {
+    var none: Json[] = []
+    if keys.length == 0 { return CostRead { rows, problem: "" } }
+    tags := loadTags(view.db, view.orgId, keys, fromDay, toDay)
+    if tags.problem != "" { return CostRead { rows: none, problem: tags.problem } }
+    out := tagged(tags, rows, keys)
+    return tags.problem != "" ? CostRead { rows: none, problem: tags.problem } : CostRead { rows: out, problem: "" }
+}
+
+// ---- AI spend split by who called ----
+
+// `ai_cost_attributed` holds each day's AI rows again, divided between callers.
+// Only the last division of a day counts.
+const CALLER = "caller:"
+const SHARED = "organization_id, account_id, plugin_id, day, service, region, resource_id, tags, currency, amount, usage_amount, usage_unit, charge_type, amortized_amount, amortized_reported, commitment_id"
+const SPLITS = "SELECT " + SHARED + ", 0 AS blended_amount, 0 AS blended_reported, 0 AS list_amount, 0 AS list_reported FROM ai_cost_attributed s WHERE s.organization_id = $1 AND s.run_at = (SELECT MAX(r.run_at) FROM ai_cost_attributed r WHERE r.organization_id = $1 AND r.day = s.day)"
+const DIVIDED = "SELECT " + SHARED + ", blended_amount, blended_reported, list_amount, list_reported FROM cost_daily WHERE organization_id = $1 AND NOT (tags->>'ai:provider' IS NOT NULL AND day IN (SELECT day FROM ai_cost_attributed WHERE organization_id = $1)) UNION ALL " + SPLITS
+
+export func namesCaller(tagKeys: string[]) bool {
+    for key in tagKeys { if startsWith(key, CALLER) { return true } }
+    return false
+}
+
+// Only the divided rows.
+export func readSplits(view: CostView, fromDay: string, toDay: string) CostRead { return readRows(view, "(" + SPLITS + ") costs", fromDay, toDay, true) }
+
+// Everything, with AI rows divided on the days that have been. What is not
+// about callers must not read this.
+export func readDivided(view: CostView, fromDay: string, toDay: string) CostRead { return readRows(view, "(" + DIVIDED + ") costs", fromDay, toDay, true) }
+
+// Rows between two days, either of which may be "". Without `detail`, rows that
+// differ only by resource or tag come back added together, which is far fewer.
+export func readCosts(view: CostView, fromDay: string, toDay: string, detail: bool) CostRead { return readRows(view, "cost_daily", fromDay, toDay, detail) }
+
+func readRows(view: CostView, source: string, fromDay: string, toDay: string, detail: bool) CostRead {
+    // A limit may depend on a tag, so it needs to see each row.
+    each := detail || view.layers.length > 0
+    keys := "account_id, plugin_id, day, service, region, currency, usage_unit, charge_type, commitment_id"
+    blended := "CASE WHEN blended_reported <> 0 THEN blended_amount ELSE " + AMORTIZED + " END"
+    var sql = "SELECT account_id, plugin_id, CAST(day AS TEXT) AS day, service, region, currency, usage_unit, charge_type, commitment_id, "
+    sql = sql + (each
+        ? "resource_id, tags, amount, usage_amount, list_reported, list_amount, " + AMORTIZED + " AS amortized, " + blended + " AS blended"
+        : "SUM(amount) AS amount, SUM(usage_amount) AS usage_amount, SUM(" + AMORTIZED + ") AS amortized, SUM(" + blended + ") AS blended")
+    sql = sql + " FROM " + source + " WHERE organization_id = $1"
+    var args = [jsonValue(view.orgId)]
+    if fromDay != "" {
+        args.push(jsonValue(fromDay))
+        sql = sql + " AND day >= $" + args.length
+    }
+    if toDay != "" {
+        args.push(jsonValue(toDay))
+        sql = sql + " AND day <= $" + args.length
+    }
+    if !each { sql = sql + " GROUP BY " + keys }
+    var out: Json[] = []
+    return match sqlQuery(view.db, sql + " ORDER BY " + keys, args) {
+        err(e) => CostRead { rows: out, problem: e.message },
+        ok(rows) => {
+            keys := limitKeys(view)
+            tags := loadTags(view.db, view.orgId, keys, fromDay, toDay)
+            // A limit on a tag that is gone hides everything.
+            if tags.problem != "" { return CostRead { rows: out, problem: "" } }
+            for raw in rows {
+                for row in tagged(tags, [rowOf(raw)], keys) { if allowed(view, row) { out.push(row) } }
+            }
+            return CostRead { rows: out, problem: "" }
+        },
+    }
+}
+
+const MOST_NAMED = 1000
+
+// The same, with only these columns told apart and the money added up by the
+// database, for callers that need no more. `column` in `values` narrows it; ""
+// is all of them. A limited view has to judge each row, so it gets them whole,
+// and unnarrowed.
+export func readOnly(view: CostView, columns: string[], fromDay: string, toDay: string, column: string, values: string[]) CostRead {
+    if view.layers.length > 0 || values.length > MOST_NAMED { return readCosts(view, fromDay, toDay, true) }
+    var out: Json[] = []
+    if column != "" && values.length == 0 { return CostRead { rows: out, problem: "" } }
+    var picked: string[] = []
+    for c in columns { picked.push(c == "day" ? "CAST(day AS TEXT) AS day" : c) }
+    keys := join(columns, ", ")
+    blended := "CASE WHEN blended_reported <> 0 THEN blended_amount ELSE " + AMORTIZED + " END"
+    var sql = "SELECT " + join(picked, ", ") + ", SUM(amount) AS amount, SUM(usage_amount) AS usage_amount, SUM(" + AMORTIZED + ") AS amortized, SUM(" + blended + ") AS blended FROM cost_daily WHERE organization_id = $1"
+    var args = [jsonValue(view.orgId)]
+    if fromDay != "" {
+        args.push(jsonValue(fromDay))
+        sql = sql + " AND day >= $" + args.length
+    }
+    if toDay != "" {
+        args.push(jsonValue(toDay))
+        sql = sql + " AND day <= $" + args.length
+    }
+    if column != "" {
+        var marks: string[] = []
+        for v in values {
+            args.push(jsonValue(v))
+            marks.push("$" + args.length)
+        }
+        sql = sql + " AND " + column + " IN (" + join(marks, ", ") + ")"
+    }
+    return match sqlQuery(view.db, sql + " GROUP BY " + keys + " ORDER BY " + keys, args) {
+        err(e) => CostRead { rows: out, problem: e.message },
+        ok(rows) => {
+            for raw in rows { out.push(rowOf(raw)) }
+            return CostRead { rows: out, problem: "" }
+        },
+    }
+}
+
+export func costRows(view: CostView, fromDay: string, toDay: string) Json[] {
+    read := readCosts(view, fromDay, toDay, true)
+    if read.problem != "" { eprintln("Costs of " + view.orgId + ": " + read.problem) }
+    return read.rows
+}
+
+// One provider's rows that still hold something. For system writes, which have
+// to see all of them.
+export func heldRows(db: SqlDb, orgId: string, pluginId: string) CostRead {
+    var out: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT account_id, plugin_id, CAST(day AS TEXT) AS day, service, region, currency, usage_unit, charge_type, commitment_id, resource_id, tags, amount, usage_amount FROM cost_daily WHERE organization_id = $1 AND plugin_id = $2 AND (amount <> 0 OR amortized_amount <> 0 OR usage_amount <> 0)",
+        [jsonValue(orgId), jsonValue(pluginId)]
+    ) {
+        err(e) => CostRead { rows: out, problem: e.message },
+        ok(rows) => {
+            for raw in rows { out.push(rowOf(raw)) }
+            return CostRead { rows: out, problem: "" }
+        },
+    }
+}
+
+// Rows are emptied, never deleted. Returns what went wrong, or "".
+export func emptyCosts(db: SqlDb, orgId: string, rows: Json[]) string {
+    var empty: Json[] = []
+    for row in rows {
+        empty.push(Json {
+            accountId: row.text("accountId"), pluginId: row.text("pluginId"), date: row.text("date"), service: row.text("service"), region: row.text("region"),
+            resourceId: row.text("resourceId"), tags: row.get("tags"), currency: row.text("currency"), chargeType: row.text("chargeType"), commitmentId: row.text("commitmentId"), amount: 0
+        })
+    }
+    return writeCosts(db, orgId, empty)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+func bytesOf(text: string) number[] {
+    var out: number[] = []
+    sextets := dict<number>()
+    var n = 0
+    for c in split(ALPHABET, "") {
+        sextets.put(c, n)
+        n = n + 1
+    }
+    chars := split(utf8(text).base64(), "")
+    var i = 0
+    for i + 3 < chars.length {
+        whole := sextets.getOr(chars[i], 0) * 262144 + sextets.getOr(chars[i + 1], 0) * 4096 + sextets.getOr(chars[i + 2], 0) * 64 + sextets.getOr(chars[i + 3], 0)
+        out.push(floor(whole / 65536))
+        if chars[i + 2] != "=" { out.push(floor(whole / 256) % 256) }
+        if chars[i + 3] != "=" { out.push(whole % 256) }
+        i = i + 4
+    }
+    return out
+}
+
+// The text as UTF-16 units, which is what stored hashes were made from.
+func unitsOf(text: string) number[] {
+    var out: number[] = []
+    bytes := bytesOf(text)
+    var i = 0
+    for i < bytes.length {
+        b := bytes[i]
+        size := b < 128 ? 1 : (b < 224 ? 2 : (b < 240 ? 3 : 4))
+        var point = size == 1 ? b : (size == 2 ? b - 192 : (size == 3 ? b - 224 : b - 240))
+        var k = 1
+        for k < size && i + k < bytes.length {
+            point = point * 64 + bytes[i + k] - 128
+            k = k + 1
+        }
+        if point > 65535 {
+            out.push(55296 + floor((point - 65536) / 1024))
+            out.push(56320 + (point - 65536) % 1024)
+        } else {
+            out.push(point)
+        }
+        i = i + size
+    }
+    return out
+}
+
+// A 64-bit FNV-1a hash as decimal digits, worked out in 16-bit parts.
+export func fnv(text: string) string {
+    var a = 8997
+    var b = 33826
+    var c = 40164
+    var d = 52210
+    for unit in unitsOf(text) {
+        var left = unit
+        var bit = 1
+        for left > 0 {
+            if left % 2 == 1 { a = floor(a / bit) % 2 == 1 ? a - bit : a + bit }
+            left = floor(left / 2)
+            bit = bit * 2
+        }
+        r0 := a * 435
+        r1 := b * 435 + floor(r0 / 65536)
+        r2 := c * 435 + a * 256 + floor(r1 / 65536)
+        r3 := d * 435 + b * 256 + floor(r2 / 65536)
+        a = r0 % 65536
+        b = r1 % 65536
+        c = r2 % 65536
+        d = r3 % 65536
+    }
+    var digits = ""
+    for a + b + c + d > 0 {
+        r3 := d % 10
+        d = floor(d / 10)
+        t2 := r3 * 65536 + c
+        c = floor(t2 / 10)
+        t1 := (t2 % 10) * 65536 + b
+        b = floor(t1 / 10)
+        t0 := (t1 % 10) * 65536 + a
+        a = floor(t0 / 10)
+        digits = "" + (t0 % 10) + digits
+    }
+    return digits == "" ? "0" : digits
+}
+
+// Part of a row's identity. It must come out the same as it always has, or
+// writing a day again adds to it instead of replacing it.
+export func tagsHash(tags: Json, chargeType: string, commitmentId: string) string {
+    var parts: string[] = []
+    for k in sorted(tags.keys(), compareText) { parts.push(k + "=" + tags.text(k)) }
+    if chargeType != "" && chargeType != "usage" { parts.push(RESERVED + "charge_type=" + chargeType) }
+    if commitmentId != "" { parts.push(RESERVED + "commitment=" + commitmentId) }
+    return parts.length == 0 ? "0" : fnv(join(parts, "\n"))
+}
+
+const COLUMNS = "organization_id, account_id, plugin_id, day, service, region, resource_id, tags, tags_hash, currency, amount, usage_amount, usage_unit, charge_type, amortized_amount, amortized_reported, commitment_id, blended_amount, blended_reported, list_amount, list_reported, on_demand_amount, on_demand_reported"
+const KEY = "organization_id, account_id, day, service, region, resource_id, tags_hash, currency"
+const BATCH = 200
+
+func given(row: Json, field: string) bool { return row.get(field).kind() == "number" }
+
+func valuesOf(orgId: string, row: Json) Json[] {
+    kind := row.text("chargeType") != "" ? row.text("chargeType") : "usage"
+    tags := row.get("tags").kind() == "object" ? row.get("tags") : Json {}
+    return [
+        jsonValue(orgId), jsonValue(row.text("accountId")), jsonValue(row.text("pluginId")), jsonValue(row.text("date")),
+        jsonValue(row.text("service")), jsonValue(row.text("region")), jsonValue(row.text("resourceId")),
+        jsonValue(tags.encode()), jsonValue(tagsHash(tags, kind, row.text("commitmentId"))), jsonValue(row.text("currency")),
+        jsonValue(row.num("amount")), jsonValue(row.num("usageAmount")), jsonValue(row.text("usageUnit")), jsonValue(kind),
+        // Not reported is different from reported as zero.
+        jsonValue(row.num("amortizedAmount")), jsonValue(given(row, "amortizedAmount") ? 1 : 0), jsonValue(row.text("commitmentId")),
+        jsonValue(row.num("blendedAmount")), jsonValue(given(row, "blendedAmount") ? 1 : 0),
+        jsonValue(row.num("listAmount")), jsonValue(given(row, "listAmount") ? 1 : 0),
+        jsonValue(row.num("onDemandAmount")), jsonValue(given(row, "onDemandAmount") ? 1 : 0)
+    ]
+}
+
+func replaceAll() string {
+    var sets: string[] = []
+    keys := split(KEY, ", ")
+    for column in split(COLUMNS, ", ") {
+        if !includes(keys, column) { sets.push(column + " = excluded." + column) }
+    }
+    return join(sets, ", ")
+}
+
+func writeBatch(tx: SqlTx, rows: Json[][]) string {
+    var groups: string[] = []
+    var args: Json[] = []
+    for row in rows {
+        var marks: string[] = []
+        for value in row {
+            args.push(value)
+            marks.push("$" + args.length)
+        }
+        groups.push("(" + join(marks, ", ") + ")")
+    }
+    return match sqlTxExec(tx, "INSERT INTO cost_daily (" + COLUMNS + ") VALUES " + join(groups, ", ") + " ON CONFLICT (" + KEY + ") DO UPDATE SET " + replaceAll(), args) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+}
+
+func writeAll(tx: SqlTx, orgId: string, rows: Json[]) string {
+    // The same row twice in one statement is refused; the last one wins.
+    places := dict<number>()
+    var kept: Json[][] = []
+    for row in rows {
+        v := valuesOf(orgId, row)
+        key := jsonValue([v[1], v[3], v[4], v[5], v[6], v[8], v[9]]).encode()
+        if places.has(key) {
+            kept[places.getOr(key, 0)] = v
+        } else {
+            places.put(key, kept.length)
+            kept.push(v)
+        }
+    }
+    var batch: Json[][] = []
+    for v in kept {
+        batch.push(v)
+        if batch.length == BATCH {
+            problem := writeBatch(tx, batch)
+            if problem != "" { return problem }
+            batch = []
+        }
+    }
+    return batch.length > 0 ? writeBatch(tx, batch) : ""
+}
+
+// Stores rows, replacing any already there for the same thing and day. All of
+// them or none. Returns what went wrong, or "".
+export func writeCosts(db: SqlDb, orgId: string, rows: Json[]) string {
+    if rows.length == 0 { return "" }
+    return match sqlBegin(db) {
+        err(e) => e.message,
+        ok(tx) => {
+            problem := writeAll(tx, orgId, rows)
+            if problem != "" {
+                _undone := sqlRollback(tx)
+                return problem
+            }
+            return match sqlCommit(tx) { ok(_) => "", err(e) => e.message }
+        },
+    }
+}
+
+mod tests {
+    [test]
+    func only_what_is_asked_for_is_told_apart() {
+        db := openSql(":memory:", Json {})
+        initCoreSchema(db)
+        run := (sql: string) => { match sqlExec(db, sql, []) { ok(_) => {}, err(e) => assertEq(e.message, ""), } }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')")
+        run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'aws', 'A', 'x', 'x')")
+        for i := range [1, 2, 3] {
+            service := i == 2 ? "S3" : "EC2"
+            run("INSERT INTO cost_daily (organization_id, account_id, plugin_id, day, service, region, resource_id, tags_hash, currency, amount, usage_amount, usage_unit, tags) VALUES ('o', 'a', 'aws', '2026-01-0" + (i + 1) + "', '" + service + "', 'r', 'x" + i + "', 't', 'USD', 5, 1, 'h', '{}')")
+        }
+        view := wholeOrg(db, "o")
+        all := readOnly(view, ["service"], "", "", "", [])
+        assertEq(all.problem, "")
+        assertEq(all.rows.length, 2)
+        assertEq(all.rows[0].text("service") + " " + all.rows[0].num("amount"), "EC2 10")
+        assertEq(readOnly(view, ["account_id", "day"], "2026-01-03", "", "service", ["EC2"]).rows.length, 1)
+        assertEq(readOnly(view, ["service"], "", "", "resource_id", []).rows.length, 0)
+        limited := CostView { db, orgId: "o", layers: [Json { closed: true }], rules: [] }
+        assertEq(readOnly(limited, ["service"], "", "", "", []).rows.length, 0)
+    }
+
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlExec, sqlClose } from "std/sql"
+    import { initCoreSchema } from "./schema_sql"
+
+    func store() SqlDb {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        return db
+    }
+
+    func run(db: SqlDb, sql: string) {
+        problem := match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }
+        assertEq(problem, "")
+    }
+
+    func cost(account: string, service: string, amount: number, tags: Json) Json {
+        return Json { accountId: account, pluginId: "aws", date: "2026-01-05", currency: "USD", service, amount, tags }
+    }
+
+    func total(view: CostView) number {
+        var sum = 0
+        for row in costRows(view, "", "") { sum = sum + row.num("amount") }
+        return sum
+    }
+
+    [test]
+    func a_filter_cannot_put_words_into_the_sql() {
+        db := store()
+        defer sqlClose(db)
+        view := wholeOrg(db, "o")
+        rule := Json { "match": Json { tagKey: "team", service: "EC2" } }
+        filters := [Json { dimension: "amount) FROM users --", op: "in", values: ["x"] }, Json { dimension: "account", op: "in", values: ["a"] }]
+        assertEq(join(neededColumns(view, ["day"], filters, ["usage"], [rule], [], "", ""), " "), "day charge_type account_id tags service")
+        assertEq(readOnly(view, neededColumns(view, ["day"], filters, [], [], [], "", ""), "", "", "", []).problem, "")
+    }
+
+    [test]
+    func row_identities_match_the_ones_already_stored() {
+        assertEq(tagsHash(Json {}, "usage", ""), "0")
+        assertEq(tagsHash(Json { team: "web", env: "prod" }, "", ""), "11650513118242479746")
+        assertEq(tagsHash(Json { "naïve": "café 😀" }, "usage", ""), "15309887917730882083")
+        assertEq(tagsHash(Json { a: "1" }, "credit", "ri-9"), "10595413899135138114")
+        assertEq(tagsHash(Json { "infrawrench:source": "colo" }, "", ""), "14278931984810494241")
+    }
+
+    [test]
+    func writing_a_day_again_replaces_it() {
+        db := store()
+        defer sqlClose(db)
+        credit := cost("a", "EC2", -3, Json { team: "web" }).set("chargeType", jsonValue("credit"))
+        assertEq(writeCosts(db, "o", [cost("a", "EC2", 10, Json { team: "web" }), credit]), "")
+        assertEq(total(wholeOrg(db, "o")), 7)
+        assertEq(writeCosts(db, "o", [cost("a", "EC2", 1, Json { team: "web" }), cost("a", "EC2", 12, Json { team: "web" })]), "")
+        assertEq(total(wholeOrg(db, "o")), 9)
+        assertEq(total(wholeOrg(db, "other")), 0)
+        summed := readCosts(wholeOrg(db, "o"), "2026-01-05", "2026-01-05", false)
+        assertEq(summed.problem, "")
+        assertEq(summed.rows.length, 2)
+        // Nothing said about amortized cost, so it falls back to the amount.
+        assertEq(summed.rows[0].num("amortizedAmount") + summed.rows[1].num("amortizedAmount"), 9)
+        assertEq(costRows(wholeOrg(db, "o"), "2026-01-06", "").length, 0)
+    }
+
+    [test]
+    func people_see_only_the_costs_they_are_allowed_to() {
+        db := store()
+        defer sqlClose(db)
+        assertEq(writeCosts(db, "o", [cost("a", "EC2", 1, Json { team: "web" }), cost("a", "S3", 2, Json {}), cost("b", "EC2", 4, Json { team: "data" })]), "")
+        run(db, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('1', 'o', 'boss', 'owner'), ('2', 'o', 'dev', 'member'), ('3', 'o', 'free', 'member'), ('4', 'o', 'lost', 'member')")
+        run(db, "INSERT INTO cost_centres (id, organization_id, name, parent_id) VALUES ('eng', 'o', 'Eng', NULL), ('web', 'o', 'Web', 'eng')")
+        run(db, "INSERT INTO cost_allocation_rules (id, organization_id, cost_centre_id, priority, match) VALUES ('r', 'o', 'web', 0, '{\"tagKey\":\"team\",\"tagValue\":\"web\"}')")
+        run(db, "INSERT INTO cost_visibility_scopes (id, organization_id, principal_kind, principal_id, cost_centre_ids, account_ids, saved_filter_id) VALUES ('1', 'o', 'member', 'dev', '[\"eng\"]', '[\"b\"]', NULL), ('2', 'o', 'api_key', 'k', '[]', '[\"b\"]', NULL), ('3', 'o', 'member', 'boss', '[]', '[\"none\"]', NULL), ('4', 'o', 'member', 'lost', '[]', '[\"a\"]', 'gone')")
+        assertEq(total(viewFor(db, "o", "free", "")), 7)
+        // Web is inside Eng, plus everything on account b.
+        assertEq(total(viewFor(db, "o", "dev", "")), 5)
+        assertEq(total(viewFor(db, "o", "dev", "k")), 4)
+        assertEq(total(viewFor(db, "o", "boss", "")), 7)
+        assertEq(total(viewFor(db, "o", "boss", "k")), 4)
+        assertEq(total(viewFor(db, "o", "lost", "")), 0)
+        assertEq(total(viewFor(db, "o", "stranger", "")), 0)
+    }
+
+    [test]
+    func org_wide_figures_are_refused_with_limited_access() {
+        assert(limitedDenial("GET", "/invoices/1") != "")
+        assertEq(limitedDenial("GET", "/extended-support"), "")
+        assertEq(limitedDenial("GET", "/team/roles"), "")
+        assert(limitedDenial("DELETE", "/team/roles/x") != "")
+        assertEq(limitedDenial("DELETE", "/team/members/x"), "")
+        assertEq(limitedDenial("POST", "/costs/query"), "")
+        assertEq(limitedDenial("GET", "/invoices-old"), "")
+    }
+
+    [test]
+    func emptied_rows_keep_their_place() {
+        db := store()
+        defer sqlClose(db)
+        row := cost("custom:s", "Colo", 5, Json { "infrawrench:upload": "u" }).set("pluginId", jsonValue("custom:s"))
+        assertEq(writeCosts(db, "o", [row]), "")
+        assertEq(emptyCosts(db, "o", heldRows(db, "o", "custom:s").rows), "")
+        assertEq(heldRows(db, "o", "custom:s").rows.length, 0)
+        assertEq(costRows(wholeOrg(db, "o"), "", "").length, 1)
+    }
+
+    [test]
+    func filters_match_the_way_they_do_elsewhere() {
+        assert(passes("Pre-Prod", "flexible_match", ["pre_prod"]))
+        assert(passes("Amazon EC2", "contains", ["ec2"]))
+        assert(!passes("Amazon EC2", "not_contains", ["ec2"]))
+        assert(!passes("x", "something_new", ["x"]))
+    }
+}

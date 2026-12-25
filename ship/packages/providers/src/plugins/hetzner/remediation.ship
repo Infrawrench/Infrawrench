@@ -1,0 +1,102 @@
+import { trim } from "std/str"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func extractResourceId(resource: Json) string {
+    return trim(resource.text("externalId"))
+}
+
+export func hetznerRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+    id := extractResourceId(resource)
+    if id == "" { return [] }
+
+    if kind == "oversized" {
+        if rtId != "server" { return [] }
+        targetSize := finding.text("targetSize")
+        if targetSize == "" { return [] }
+        return [
+            Json {
+                tool: "hcloud",
+                command: "hcloud server shutdown --wait --wait-timeout 5m " + shellQuote(id),
+                description: "Gracefully shut the server down; Hetzner requires it powered off to change type, which causes downtime.",
+                destructive: false
+            },
+            Json {
+                tool: "hcloud",
+                command: "hcloud server change-type --keep-disk " + shellQuote(id) + " " + shellQuote(targetSize),
+                description: "Change the server type to " + targetSize + ", keeping the current disk so the change can be reverted.",
+                destructive: false
+            },
+            Json {
+                tool: "hcloud",
+                command: "hcloud server poweron " + shellQuote(id),
+                description: "Power the server back on.",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId != "server" { return [] }
+        return [
+            Json {
+                tool: "hcloud",
+                command: "hcloud server poweroff " + shellQuote(id),
+                description: "Power the server off (Hetzner keeps billing a powered-off server; only deleting it stops charges).",
+                destructive: false
+            },
+            Json {
+                tool: "hcloud",
+                command: "hcloud server poweron " + shellQuote(id),
+                description: "Power the server back on.",
+                destructive: false
+            }
+        ]
+    }
+
+    if rtId == "volume" {
+        return [
+            Json {
+                tool: "hcloud",
+                command: "hcloud volume delete " + shellQuote(id),
+                description: "Delete the detached volume and all of its data; Hetzner volumes cannot be snapshotted, so copy anything you need first.",
+                destructive: true
+            }
+        ]
+    }
+    if rtId == "floating-ip" {
+        return [
+            Json {
+                tool: "hcloud",
+                command: "hcloud floating-ip delete " + shellQuote(id),
+                description: "Release the unassigned floating IP; the address cannot be got back.",
+                destructive: true
+            }
+        ]
+    }
+    if rtId == "primary-ip" {
+        return [
+            Json {
+                tool: "hcloud",
+                command: "hcloud primary-ip delete " + shellQuote(id),
+                description: "Release the unassigned primary IP; the address cannot be got back.",
+                destructive: true
+            }
+        ]
+    }
+    if rtId == "certificate" {
+        return [
+            Json {
+                tool: "hcloud",
+                command: "hcloud certificate delete " + shellQuote(id),
+                description: "Delete the certificate that no load balancer uses.",
+                destructive: true
+            }
+        ]
+    }
+    return []
+}

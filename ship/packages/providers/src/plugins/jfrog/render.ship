@@ -1,0 +1,620 @@
+import { jsonValue, readJson } from "std/json"
+import { join, toLower } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import {
+    joinSubtitle, labeledFieldItems, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { reindexPath } from "./reindex"
+
+export func repoStorageKey() string { return "__repoStorage__" }
+export func policyRulesKey() string { return "__rules__" }
+export func permissionKey() string { return "__permission__" }
+export func buildModulesKey() string { return "__modules__" }
+
+func fmtNum(n: number) string {
+    return numberText(n, "en-US", "", -1, -1)
+}
+
+func valText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    if val.kind() == "number" { return "" + val.asNum() }
+    return val.asText()
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        t := valText(e.get("val"))
+        if t == "" { continue }
+        var item = Json { key: e.text("key"), value: t }
+        if e.flag("copyable") {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    return Json { key, val, copyable }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func pluginAction(label: string, actionId: string, successMessage: string, confirmMsg: string, destructive: bool, variant: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func allFieldsNode(r: Json, resourceTypes: Json[], skip: string[]) Json {
+    rawFields := r.get("fields")
+    var filtered = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !includes(skip, k) {
+                filtered = filtered.set(k, rawFields.get(k))
+            }
+        }
+    }
+    rawItems := labeledFieldItems(filtered, resourceTypes, r.text("resourceTypeId"))
+    var items: Json[] = []
+    for item in rawItems {
+        v := item.text("value")
+        if v == "true" {
+            items.push(item.set("value", jsonValue("Yes")))
+        } else if v == "false" {
+            items.push(item.set("value", jsonValue("No")))
+        } else {
+            items.push(item)
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func severityStatus(severity: string) string {
+    s := toLower(severity)
+    if s == "critical" || s == "high" { return "error" }
+    if s == "medium" { return "degraded" }
+    return "info"
+}
+
+func renderPlatform(r: Json, baseUrl: string) Json {
+    f := r.get("fields")
+    ro := r.get("resolvedOutputs")
+    reposRaw := ro.text(repoStorageKey())
+    reposParsed := reposRaw != "" ? readJson(reposRaw) : jsonValue([])
+    repos := reposParsed.kind() == "array" ? reposParsed.list() : []
+
+    artCount := f.get("artifactsCount").kind() == "number" ? fmtNum(f.num("artifactsCount")) : ""
+    binCount := f.get("binariesCount").kind() == "number" ? fmtNum(f.num("binariesCount")) : ""
+
+    var sections: Json[] = [
+        makeSection("Platform", [
+            kvList([
+                kvEntry("URL", f.get("baseUrl"), true),
+                kvEntry("Artifactory version", f.get("version"), false),
+                kvEntry("Revision", f.get("revision"), false),
+                kvEntry("License", f.get("license"), false),
+                kvEntry("Add-ons", f.get("addons"), false)
+            ])
+        ]),
+        makeSection("Storage", [
+            kvList([
+                kvEntry("Repositories", f.get("repositories"), false),
+                kvEntry("Artifacts", jsonValue(artCount), false),
+                kvEntry("Artifacts size", f.get("artifactsSize"), false),
+                kvEntry("Binaries", jsonValue(binCount), false),
+                kvEntry("Binaries size", f.get("binariesSize"), false),
+                kvEntry("Deduplication savings", f.get("optimization"), false),
+                kvEntry("File store", f.get("storageType"), false),
+                kvEntry("Capacity", f.get("totalSpace"), false),
+                kvEntry("Used", f.get("usedSpace"), false),
+                kvEntry("Free", f.get("freeSpace"), false)
+            ]),
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Artifactory recalculates this summary periodically. Use Refresh storage summary to schedule a recalculation now; the new figures appear a few minutes later."
+            }
+        ])
+    ]
+
+    if repos.length > 0 {
+        var rows: Json[] = []
+        for row in repos {
+            filesText := row.get("filesCount").kind() == "number" ? fmtNum(row.num("filesCount")) : ""
+            rows.push(Json {
+                cells: Json {
+                    repo: row.text("repoKey"),
+                    "type": toLower(row.text("repoType")),
+                    pkg: row.text("packageType"),
+                    files: filesText,
+                    used: row.text("usedSpace"),
+                    share: row.text("percentage")
+                }
+            })
+        }
+        sections.push(makeSection("Largest repositories", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "repo", label: "Repository", width: "wide", mono: true },
+                    Json { key: "type", label: "Class" },
+                    Json { key: "pkg", label: "Package type" },
+                    Json { key: "files", label: "Files" },
+                    Json { key: "used", label: "Used space" },
+                    Json { key: "share", label: "Share" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    ver := f.text("version")
+    lic := f.text("license")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["JFrog Platform", ver != "" ? "Artifactory " + ver : ""]),
+        status: Json { kind: "status-dot", status: "healthy", label: lic != "" ? lic : "Connected" },
+        sections,
+        headerActions: [
+            openUrlAction("Open in JFrog", baseUrl + "/ui/"),
+            pluginAction("Refresh storage summary", "refresh-storage", "Storage recalculation scheduled", "", false, "")
+        ]
+    }
+}
+
+func renderRepository(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    ro := r.get("resolvedOutputs")
+    key := f.text("key") != "" ? f.text("key") : r.text("displayName")
+    rclass := f.text("rclass")
+    pkg := f.text("packageType")
+
+    var actions: Json[] = [
+        openUrlAction("Open in JFrog", baseUrl + "/ui/repos/tree/General/" + encodeUrlComponent(key))
+    ]
+    if rclass == "remote" {
+        actions.push(pluginAction(
+            "Zap cache",
+            "zap-cache",
+            "Cached metadata invalidated",
+            "Invalidate the cached metadata of " + key + "? Artifactory refetches it from the upstream on the next request.",
+            false,
+            ""
+        ))
+    }
+    if reindexPath(pkg, key) != "" {
+        actions.push(pluginAction(
+            "Recalculate index",
+            "reindex",
+            "Index recalculation scheduled",
+            "Recalculate the " + pkg + " index of " + key + "? Large repositories can take a while; clients keep resolving meanwhile.",
+            false,
+            ""
+        ))
+    }
+
+    usage := kvList([
+        kvEntry("Files", f.get("filesCount"), false),
+        kvEntry("Folders", f.get("foldersCount"), false),
+        kvEntry("Used space", f.get("usedSpace"), false),
+        kvEntry("Share of storage", f.get("storagePercentage"), false)
+    ])
+
+    blackedOut := f.get("blackedOut").kind() == "boolean" && f.flag("blackedOut")
+    offline := f.get("offline").kind() == "boolean" && f.flag("offline")
+    st := blackedOut ? "degraded" : (offline ? "info" : "healthy")
+    stLabel := blackedOut ? "Blacked out" : (offline ? "Offline" : "Active")
+
+    var schema = Json {
+        title: key,
+        subtitle: joinSubtitle([rclass != "" ? rclass : "repository", pkg, f.text("projectKey")]),
+        status: Json { kind: "status-dot", status: st, label: stLabel },
+        sections: [
+            makeSection("Repository", [
+                allFieldsNode(r, resourceTypes, [
+                    "filesCount", "foldersCount", "itemsCount",
+                    "usedSpace", "usedSpaceBytes", "storagePercentage"
+                ]),
+                kvList([kvEntry("URL", ro.get("url"), true)])
+            ]),
+            makeSection("Storage", [usage])
+        ],
+        headerActions: actions
+    }
+    if rclass == "local" || rclass == "federated" || rclass == "remote" || rclass == "virtual" {
+        schema = schema.set("storageBrowser", Json { bucketName: key })
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), 0)
+}
+
+func renderBuild(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    name := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    runsText := f.get("runs").present() ? valText(f.get("runs")) + " runs" : ""
+    return Json {
+        title: name,
+        subtitle: joinSubtitle(["Build", runsText]),
+        sections: [makeSection("Build", [allFieldsNode(r, resourceTypes, [])])],
+        headerActions: [openUrlAction("Open in JFrog", baseUrl + "/ui/builds/" + encodeUrlComponent(name))]
+    }
+}
+
+func renderBuildRun(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    ro := r.get("resolvedOutputs")
+    modsRaw := ro.text(buildModulesKey())
+    modsParsed := modsRaw != "" ? readJson(modsRaw) : jsonValue([])
+    modules := modsParsed.kind() == "array" ? modsParsed.list() : []
+
+    var sections: Json[] = [makeSection("Run", [allFieldsNode(r, resourceTypes, [])])]
+    if modules.length > 0 {
+        var modRows: Json[] = []
+        var artRows: Json[] = []
+        for m in modules {
+            arts := m.rows("artifacts")
+            deps := m.rows("dependencies")
+            modRows.push(Json {
+                cells: Json {
+                    id: m.text("id"),
+                    "type": m.text("type"),
+                    artifacts: "" + arts.length,
+                    dependencies: "" + deps.length
+                }
+            })
+            for a in arts {
+                if artRows.length < 50 {
+                    artRows.push(Json {
+                        cells: Json {
+                            name: a.text("name"),
+                            "type": a.text("type"),
+                            path: a.text("path")
+                        }
+                    })
+                }
+            }
+        }
+        sections.push(makeSection("Modules", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "id", label: "Module", width: "wide", mono: true },
+                    Json { key: "type", label: "Type" },
+                    Json { key: "artifacts", label: "Artifacts" },
+                    Json { key: "dependencies", label: "Dependencies" }
+                ],
+                rows: modRows
+            }
+        ]))
+        if artRows.length > 0 {
+            sections.push(makeSection("Artifacts", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Name", width: "wide", mono: true },
+                        Json { key: "type", label: "Type" },
+                        Json { key: "path", label: "Path", mono: true }
+                    ],
+                    rows: artRows
+                }
+            ]))
+        }
+    }
+
+    name := f.text("buildName")
+    numStr := f.text("number")
+    var actions: Json[] = []
+    if name != "" && numStr != "" {
+        actions.push(openUrlAction("Open in JFrog", baseUrl + "/ui/builds/" + encodeUrlComponent(name) + "/" + encodeUrlComponent(numStr)))
+    }
+    ciUrl := f.text("ciUrl")
+    if ciUrl != "" {
+        actions.push(openUrlAction("Open CI run", ciUrl))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Build run", f.text("vcsBranch"), f.text("started")]),
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderWatch(r: Json, resourceTypes: Json[]) Json {
+    active := r.get("fields").get("active").kind() == "boolean" && r.get("fields").flag("active")
+    actionNode := active ?
+        pluginAction("Disable", "disable", "Watch disabled", "Disable this watch? Xray stops scanning its resources against its policies.", false, "") :
+        pluginAction("Enable", "enable", "Watch enabled", "", false, "")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Xray watch",
+        status: Json {
+            kind: "status-dot",
+            status: active ? "healthy" : "degraded",
+            label: active ? "Active" : "Disabled"
+        },
+        sections: [makeSection("Watch", [allFieldsNode(r, resourceTypes, [])])],
+        headerActions: [actionNode]
+    }
+}
+
+func renderPolicy(r: Json, resourceTypes: Json[]) Json {
+    ro := r.get("resolvedOutputs")
+    rulesRaw := ro.text(policyRulesKey())
+    rulesParsed := rulesRaw != "" ? readJson(rulesRaw) : jsonValue([])
+    rules := rulesParsed.kind() == "array" ? rulesParsed.list() : []
+
+    var sections: Json[] = [makeSection("Policy", [allFieldsNode(r, resourceTypes, [])])]
+    if rules.length > 0 {
+        var rows: Json[] = []
+        for rule in rules {
+            c := rule.get("criteria")
+            var cParts: string[] = []
+            if c.kind() == "object" {
+                if c.text("min_severity") != "" {
+                    cParts.push("severity ≥ " + c.text("min_severity"))
+                }
+                cvssR := c.get("cvss_range")
+                if cvssR.kind() == "object" {
+                    cParts.push("CVSS " + valText(cvssR.get("from")) + "–" + valText(cvssR.get("to")))
+                }
+                if c.get("banned_licenses").kind() == "array" {
+                    var bl: string[] = []
+                    for x in c.rows("banned_licenses") { bl.push(x.asText()) }
+                    cParts.push("banned: " + join(bl, ", "))
+                }
+                if c.get("allowed_licenses").kind() == "array" {
+                    var al: string[] = []
+                    for x in c.rows("allowed_licenses") { al.push(x.asText()) }
+                    cParts.push("allowed: " + join(al, ", "))
+                }
+            }
+            a := rule.get("actions")
+            var aParts: string[] = []
+            if a.kind() == "object" {
+                if a.get("block_download").flag("active") { aParts.push("block download") }
+                if a.flag("fail_build") { aParts.push("fail build") }
+                if a.flag("notify_deployer") { aParts.push("notify deployer") }
+                if a.flag("notify_watch_recipients") { aParts.push("notify recipients") }
+            }
+            rows.push(Json {
+                cells: Json {
+                    priority: valText(rule.get("priority")),
+                    name: rule.text("name"),
+                    criteria: cParts.length > 0 ? join(cParts, "; ") : "any",
+                    actions: aParts.length > 0 ? join(aParts, ", ") : "report only"
+                }
+            })
+        }
+        sections.push(makeSection("Rules", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "priority", label: "Priority", width: "narrow" },
+                    Json { key: "name", label: "Rule", width: "wide" },
+                    Json { key: "criteria", label: "Criteria" },
+                    Json { key: "actions", label: "Actions" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Xray policy", r.get("fields").text("type")]),
+        sections
+    }
+}
+
+func renderViolation(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    sev := f.text("severity")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Xray violation", f.text("type"), sev]),
+        status: Json { kind: "status-dot", status: severityStatus(sev), label: sev != "" ? sev : "Unknown" },
+        sections: [makeSection("Violation", [allFieldsNode(r, resourceTypes, [])])]
+    }
+}
+
+func renderToken(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    expires := f.text("expiresAt")
+    expMs := expires != "" ? isoMillis(expires) : 0
+    expired := expires != "" && finite(expMs) && expMs < now()
+    neverExp := f.get("neverExpires").kind() == "boolean" && f.flag("neverExpires")
+    who := f.text("username") != "" ? f.text("username") : f.text("subject")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Access token", who]),
+        status: Json {
+            kind: "status-dot",
+            status: expired ? "error" : (neverExp ? "degraded" : "healthy"),
+            label: expired ? "Expired" : (neverExp ? "Never expires" : "Valid")
+        },
+        sections: [makeSection("Token", [allFieldsNode(r, resourceTypes, [])])],
+        headerActions: [
+            pluginAction(
+                "Revoke",
+                "revoke",
+                "Token revoked",
+                "Revoke this token? Anything using it stops authenticating immediately.",
+                true,
+                "danger"
+            )
+        ]
+    }
+}
+
+func renderPermission(r: Json, resourceTypes: Json[]) Json {
+    ro := r.get("resolvedOutputs")
+    grantsRaw := ro.text(permissionKey())
+    grants := grantsRaw != "" ? readJson(grantsRaw) : jsonValue(null)
+    var sections: Json[] = [makeSection("Permission", [allFieldsNode(r, resourceTypes, [])])]
+
+    if grants.kind() == "object" {
+        var rows: Json[] = []
+        var targetRows: Json[] = []
+        for rType in grants.keys() {
+            res := grants.get(rType)
+            if res.kind() != "object" { continue }
+            actions := res.get("actions")
+            if actions.kind() == "object" {
+                usersObj := actions.get("users")
+                if usersObj.kind() == "object" {
+                    for who in usersObj.keys() {
+                        var acts: string[] = []
+                        for a in usersObj.rows(who) { acts.push(a.asText()) }
+                        rows.push(Json {
+                            cells: Json {
+                                resource: rType,
+                                principal: "user: " + who,
+                                actions: join(acts, ", ")
+                            }
+                        })
+                    }
+                }
+                groupsObj := actions.get("groups")
+                if groupsObj.kind() == "object" {
+                    for who in groupsObj.keys() {
+                        var acts: string[] = []
+                        for a in groupsObj.rows(who) { acts.push(a.asText()) }
+                        rows.push(Json {
+                            cells: Json {
+                                resource: rType,
+                                principal: "group: " + who,
+                                actions: join(acts, ", ")
+                            }
+                        })
+                    }
+                }
+            }
+            targetsObj := res.get("targets")
+            if targetsObj.kind() == "object" {
+                for tKey in targetsObj.keys() {
+                    p := targetsObj.get(tKey)
+                    var inc: string[] = []
+                    var exc: string[] = []
+                    for x in p.rows("include_patterns") { inc.push(x.asText()) }
+                    for x in p.rows("exclude_patterns") { exc.push(x.asText()) }
+                    targetRows.push(Json {
+                        cells: Json {
+                            resource: rType,
+                            target: tKey,
+                            include: join(inc, ", "),
+                            exclude: join(exc, ", ")
+                        }
+                    })
+                }
+            }
+        }
+        if targetRows.length > 0 {
+            sections.push(makeSection("Targets", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "resource", label: "Resource" },
+                        Json { key: "target", label: "Target", mono: true },
+                        Json { key: "include", label: "Include", mono: true },
+                        Json { key: "exclude", label: "Exclude", mono: true }
+                    ],
+                    rows: targetRows
+                }
+            ]))
+        }
+        if rows.length > 0 {
+            sections.push(makeSection("Grants", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "resource", label: "Resource" },
+                        Json { key: "principal", label: "Who", width: "wide" },
+                        Json { key: "actions", label: "Actions", width: "wide" }
+                    ],
+                    rows
+                }
+            ]))
+        }
+    }
+
+    return Json { title: r.text("displayName"), subtitle: "Permission", sections }
+}
+
+func renderSimple(r: Json, subtitle: string, resourceTypes: Json[]) Json {
+    return Json {
+        title: r.text("displayName"),
+        subtitle,
+        sections: [makeSection(subtitle, [allFieldsNode(r, resourceTypes, [])])]
+    }
+}
+
+export func renderJfrogDetail(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    if rtId == "jfrog-platform" {
+        return withDetailMetricsCapability(renderPlatform(r, baseUrl), resourceTypes, rtId, 0)
+    }
+    if rtId == "jfrog-repository" { return renderRepository(r, baseUrl, resourceTypes) }
+    if rtId == "jfrog-build" { return renderBuild(r, baseUrl, resourceTypes) }
+    if rtId == "jfrog-build-run" { return renderBuildRun(r, baseUrl, resourceTypes) }
+    if rtId == "jfrog-xray-watch" { return renderWatch(r, resourceTypes) }
+    if rtId == "jfrog-xray-policy" { return renderPolicy(r, resourceTypes) }
+    if rtId == "jfrog-xray-violation" { return renderViolation(r, resourceTypes) }
+    if rtId == "jfrog-access-token" { return renderToken(r, resourceTypes) }
+    if rtId == "jfrog-permission" { return renderPermission(r, resourceTypes) }
+    if rtId == "jfrog-user" {
+        f := r.get("fields")
+        isAdmin := f.get("admin").kind() == "boolean" && f.flag("admin")
+        s := renderSimple(r, "User", resourceTypes)
+        return s.set("subtitle", jsonValue(joinSubtitle(["User", f.text("realm"), isAdmin ? "admin" : ""])))
+    }
+    if rtId == "jfrog-group" { return renderSimple(r, "Group", resourceTypes) }
+    return renderSimple(r, "JFrog", resourceTypes)
+}
+
+export func renderJfrogSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    var st = ""
+    if rtId == "jfrog-xray-watch" {
+        isActive := f.get("active").kind() == "boolean" && f.flag("active")
+        st = isActive ? "healthy" : "degraded"
+    } else if rtId == "jfrog-xray-violation" {
+        st = severityStatus(f.text("severity"))
+    } else if rtId == "jfrog-repository" {
+        if f.get("blackedOut").kind() == "boolean" && f.flag("blackedOut") {
+            st = "degraded"
+        }
+    }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var item = Json { id: r.text("id"), label }
+    if st != "" {
+        item = item.set("status", Json { kind: "status-dot", status: st })
+    }
+    return item
+}

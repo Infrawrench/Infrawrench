@@ -1,0 +1,161 @@
+import { encodeUrlComponent } from "std/url"
+import { now, isoMillis, formatNumericDateTime } from "std/time"
+import { substring } from "std/str"
+import { readJson, jsonArrayItems, jsonField } from "std/json"
+import { countdown } from "./jit/grants"
+import { textOr } from "./records"
+
+export func removeDecision(rows: string[], id: string) string[] {
+    var remaining: string[] = []
+    for item in rows {
+        if jsonField(item,"id") != id { remaining.push(item) }
+    }
+    return remaining
+}
+
+export func pendingApprovals(raw: string) string[] {
+    var rows: string[] = []
+    for row in jsonArrayItems(raw) {
+        if jsonField(row,"status") == "pending" && jsonField(row,"id") != "" {
+            rows.push(row)
+        }
+    }
+    return rows
+}
+
+export func approvalPath(id: string, action: string) string {
+    if id == "" || id == "." || id == ".." || (action != "approve" && action != "deny") { return "" }
+    return "/workflow-approvals/" + encodeUrlComponent(id) + "/" + action
+}
+
+export func approvalsForWorkflow(rows: string[], id: string) string[] {
+    var matches: string[] = []
+    if id == "" { return matches }
+    for item in rows {
+        if jsonField(item,"workflowId") == id && jsonField(item,"status") == "pending" && jsonField(item,"id") != "" {
+            matches.push(item)
+        }
+    }
+    return matches
+}
+
+export func ApprovalCard(item: string, canDecide: bool, busy: bool, link: bool,
+    onOpen: () => void, decide: (id: string, action: string) => void) {
+    return <Approval item={item} canDecide={canDecide} busy={busy} detail={false} link={link} onOpen={onOpen} decide={decide} />
+}
+
+func Approval(item: string, canDecide: bool, busy: bool, detail: bool, link: bool,
+    onOpen: () => void, decide: (id: string, action: string) => void) {
+    row := readJson(item)
+    id := row.text("id")
+    run := row.text("runId")
+    expires := row.text("expiresAt")
+    current := now()
+    expired := isoMillis(expires) <= current
+    name := textOr(row.text("workflowName"),"Deleted workflow")
+    created := formatNumericDateTime(row.text("createdAt"))
+    return (
+        <div class="shrink-0 px-3 py-2 flex items-start gap-3 border-b border-on-surface/5">
+            <div class="flex-1 flex flex-col min-w-0">
+                <div class="flex flex-wrap items-center gap-2 text-xs text-warning">
+                    <span class="font-semibold">{"Approval needed: " + row.text("title")}</span>
+                    <span title={formatNumericDateTime(expires)} class={expired ? "text-danger" : "opacity-60"}>{countdown(expires,current)}</span>
+                </div>
+                {!detail ? <div class="flex gap-1.5 flex-wrap text-[11px] opacity-60 mt-0.5">
+                    {link ? <button class="underline underline-offset-2 hover:opacity-80" onClick={onOpen}>{name}</button> : <span>{name}</span>}
+                    <span>·</span>
+                    <span title={run}>{"run " + substring(run,0,8)}</span>
+                    <span>·</span>
+                    <span title={created}>{"requested " + created}</span>
+                </div> : null}
+                <span class="text-xs opacity-80 whitespace-pre-wrap break-words">{row.text("message")}</span>
+            </div>
+            {canDecide ? (
+                <div class="flex items-center gap-2 shrink-0">
+                    <button disabled={busy} class="px-2 py-1 text-xs rounded bg-green-500/20 text-success hover:bg-green-500/30 disabled:opacity-50"
+                        onClick={() => { if !busy { decide(id,"approve") } }}>Approve</button>
+                    <button disabled={busy} class="px-2 py-1 text-xs rounded bg-red-500/20 text-danger hover:bg-red-500/30 disabled:opacity-50"
+                        onClick={() => { if !busy { decide(id,"deny") } }}>Deny</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func WorkflowApprovals(items: string[], busy: bool, detail: bool, decide: (id: string, action: string) => void) {
+    return (
+        <div class="flex flex-col border-t border-amber-400/30 bg-amber-400/5">
+            {items.map((row: string) => (
+                <Approval item={row} canDecide={true} busy={busy} detail={detail} link={false} onOpen={() => {}} decide={decide} />
+            ))}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml, controlClick } from "std/testing"
+
+    [test]
+    func approval_responses_keep_only_undecided_rows_and_drop_by_id() {
+        one := Json { id: "decision/1", status: "pending" }
+        two := Json { id: "2", status: "pending" }
+        denied := Json { id: "3", status: "denied" }
+        raw := jsonValue([one, denied, two]).encode()
+
+        rows := pendingApprovals(raw)
+        assertEq(rows.length, 2)
+        assert(readJson(rows[0]).equivalent(one))
+        assert(readJson(rows[1]).equivalent(two))
+
+        remaining := removeDecision(rows, "decision/1")
+        assertEq(remaining.length, 1)
+        assert(readJson(remaining[0]).equivalent(two))
+
+        assertEq(approvalPath("decision/1", "deny"), "/workflow-approvals/decision%2F1/deny")
+        assertEq(approvalPath("2", "approve"), "/workflow-approvals/2/approve")
+        assertEq(approvalPath("2", "withdraw"), "")
+    }
+
+    [test]
+    func editor_lists_pending_approvals_only_for_selected_workflow() {
+        target := Json {
+            id: "one",
+            workflowId: "build",
+            workflowName: "Release task",
+            title: "Deploy?",
+            message: "Details",
+            status: "pending",
+            createdAt: "2026-12-15T12:00:00Z",
+            expiresAt: "2026-12-31T12:00:00Z",
+        }
+        rows := [
+            target.encode(),
+            target.merge(Json { id: "two", workflowId: "another" }).encode(),
+            target.merge(Json { id: "three", status: "approved" }).encode(),
+        ]
+        items := approvalsForWorkflow(rows, "build")
+        assertEq(items, [rows[0]])
+        assertEq(approvalsForWorkflow(rows, "").length, 0)
+
+        var actions: string[] = []
+        listView := WorkflowApprovals(items, false, false, (id: string, action: string) => {
+            actions.push(id + "=" + action)
+        })
+        detailView := WorkflowApprovals(items, false, true, (id: string, action: string) => {
+            actions.push(id + "=" + action)
+        })
+        busyDetailView := WorkflowApprovals(items, true, true, (id: string, action: string) => {
+            actions.push(id + "=" + action)
+        })
+
+        assertContains(renderHtml(listView), "Release task")
+        assert(!contains(renderHtml(detailView), "Release task"))
+        controlClick(detailView, "Deny")
+        controlClick(busyDetailView, "Approve")
+        controlClick(listView, "Approve")
+        assertEq(actions, ["one=deny", "one=approve"])
+    }
+}

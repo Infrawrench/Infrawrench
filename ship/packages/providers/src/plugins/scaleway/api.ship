@@ -1,0 +1,306 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, len, substring, indexOf, contains } from "std/str"
+import { finite, trunc } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import {
+    requireListPage,
+    listPageError,
+    listTruncatedError,
+    reportUnreadListPart,
+    externalIdOf
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func scwVendor() string { return "Scaleway" }
+export func scwBaseUrl() string { return "https://api.scaleway.com" }
+export func scwPageSize() number { return 100 }
+export func scwMaxPages() number { return 1000 }
+
+export func isDeniedStatus(status: number) bool {
+    return status == 403
+}
+
+export func isRefusalStatus(status: number) bool {
+    if status == 501 { return true }
+    return status >= 400 && status < 500 && status != 401 && status != 408 && status != 429
+}
+
+export func parseNumOr(val: Json, fallback: number) number {
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : fallback
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return fallback }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed.asNum()
+        }
+    }
+    return fallback
+}
+
+export func parseIntStr(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    parsed := readJson(t)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return trunc(parsed.asNum())
+    }
+    return fallback
+}
+
+export func isoOrNow(raw: string) string {
+    return raw != "" ? raw : isoFromMillis(now())
+}
+
+export func splitTags(value: string) string[] {
+    var out: string[] = []
+    for part in split(value, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func splitScoped(resourceId: string) Json {
+    extId := externalIdOf(resourceId)
+    slash := indexOf(extId, "/")
+    if slash < 0 {
+        return Json { ok: false, error: "Cannot parse Scaleway resource ID \"" + resourceId + "\"" }
+    }
+    return Json {
+        ok: true,
+        location: substring(extId, 0, slash),
+        id: substring(extId, slash + 1, len(extId))
+    }
+}
+
+export func makeResourceBase(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    createdAt: string,
+    updatedAt: string
+) Json {
+    created := isoOrNow(createdAt)
+    updated := updatedAt != "" ? updatedAt : created
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "scaleway",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+export func scwRequest(
+    secretKey: string,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    extraHeaders: Json,
+    body: string,
+    hasBody: bool,
+    responseAs: string
+) Json {
+    qIdx := indexOf(path, "?")
+    route := qIdx >= 0 ? substring(path, 0, qIdx) : path
+    var opts = Json {
+        vendor: scwVendor(),
+        url: scwBaseUrl() + path,
+        errorPath: route,
+        method,
+        contentType: "with-body",
+        headers: Json { "X-Auth-Token": secretKey }
+    }
+    if extraHeaders.kind() == "object" {
+        opts = opts.set("extraHeaders", extraHeaders)
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(body))
+    }
+    if responseAs != "" {
+        opts = opts.set("responseAs", jsonValue(responseAs))
+    }
+    return typedRestRequest(opts, http)
+}
+
+export func scwGet(secretKey: string, http: HttpHostServices, path: string) Json {
+    return scwRequest(secretKey, http, "GET", path, Json {}, "", false, "")
+}
+
+export func scwGetText(secretKey: string, http: HttpHostServices, path: string) Json {
+    return scwRequest(secretKey, http, "GET", path, Json {}, "", false, "text")
+}
+
+export func scwPost(secretKey: string, http: HttpHostServices, path: string, body: Json) Json {
+    return scwRequest(secretKey, http, "POST", path, Json {}, body.encode(), true, "")
+}
+
+export func scwPut(secretKey: string, http: HttpHostServices, path: string, body: Json) Json {
+    return scwRequest(secretKey, http, "PUT", path, Json {}, body.encode(), true, "")
+}
+
+export func scwPatch(secretKey: string, http: HttpHostServices, path: string, body: Json) Json {
+    return scwRequest(secretKey, http, "PATCH", path, Json {}, body.encode(), true, "")
+}
+
+export func scwPatchText(secretKey: string, http: HttpHostServices, path: string, content: string) Json {
+    return scwRequest(
+        secretKey,
+        http,
+        "PATCH",
+        path,
+        Json { "Content-Type": "text/plain" },
+        content,
+        true,
+        "text"
+    )
+}
+
+export func scwDelete(secretKey: string, http: HttpHostServices, path: string) Json {
+    return scwRequest(secretKey, http, "DELETE", path, Json {}, "", false, "")
+}
+
+func extractTotalCount(body: Json, headers: Json) Json {
+    if body.kind() == "object" && body.get("total_count").exists() && body.get("total_count").present() {
+        n := parseNumOr(body.get("total_count"), -1)
+        if n >= 0 {
+            return Json { has: true, total: trunc(n) }
+        }
+    }
+    if headers.kind() == "object" && headers.text("x-total-count") != "" {
+        n := parseNumOr(headers.get("x-total-count"), -1)
+        if n >= 0 {
+            return Json { has: true, total: trunc(n) }
+        }
+    }
+    return Json { has: false, total: 0 }
+}
+
+// Reads every page of a Scaleway list endpoint (`page` + `page_size` or `per_page`).
+// When `requireTotalOnFullPage` is true (Instance/Block/K8S/RDB SDK-equivalent endpoints),
+// a full page with no total_count / x-total-count header is refused as an invalid list page,
+// and an answer claiming total_count > 0 with no rows is refused.
+export func scwListAll(
+    secretKey: string,
+    http: HttpHostServices,
+    path: string,
+    rootKey: string,
+    sizeParam: string,
+    requireTotalOnFullPage: bool
+) Json {
+    qIdx := indexOf(path, "?")
+    route := qIdx >= 0 ? substring(path, 0, qIdx) : path
+    pageSize := scwPageSize()
+    maxPages := scwMaxPages()
+    maxItems := pageSize * maxPages
+    var out: Json[] = []
+
+    var page = 1
+    for page <= maxPages {
+        sep := contains(path, "?") ? "&" : "?"
+        urlPath := path + sep + "page=" + page + "&" + sizeParam + "=" + pageSize
+        res := scwGet(secretKey, http, urlPath)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        data := res.get("body")
+        headers := res.get("headers")
+        tc := extractTotalCount(data, headers)
+        hasTotal := tc.flag("has")
+        total := tc.num("total")
+
+        if page == 1 && hasTotal && total > maxItems {
+            errJs := listTruncatedError(scwVendor(), route, 0, 0, maxItems)
+            return Json { ok: false, status: 0, items: [], error: errJs.errorMessage() }
+        }
+
+        // An answer that counts nothing is empty whether or not it spells out the key.
+        countsNone := data.kind() == "object" && !data.get(rootKey).exists() && hasTotal && total == 0
+        var batch: Json[] = []
+        if !countsNone {
+            req := requireListPage(data, scwVendor(), route, rootKey)
+            if !req.flag("ok") {
+                return Json { ok: false, status: 0, items: [], error: req.text("error") }
+            }
+            batch = req.rows("items")
+        }
+
+        for item in batch {
+            out.push(item)
+        }
+
+        if requireTotalOnFullPage && !hasTotal && batch.length >= pageSize {
+            errJs := listPageError(scwVendor(), route, "total_count", jsonValue(null), data)
+            return Json { ok: false, status: 0, items: [], error: errJs.errorMessage() }
+        }
+
+        if hasTotal && total > 0 && out.length == 0 {
+            errJs := listPageError(scwVendor(), route, "total_count", jsonValue(total), data)
+            return Json { ok: false, status: 0, items: [], error: errJs.errorMessage() }
+        }
+
+        done := hasTotal && total > 0 ? out.length >= total : batch.length < pageSize
+        if batch.length == 0 || done {
+            return Json { ok: true, status: 200, items: out }
+        }
+        page = page + 1
+    }
+
+    errJs := listTruncatedError(scwVendor(), route, out.length, maxPages, 0)
+    return Json { ok: false, status: 0, items: [], error: errJs.errorMessage() }
+}
+
+export func scwFanOut(
+    locations: string[],
+    what: string,
+    readFn: (loc: string) => Json
+) Json {
+    var rows: Json[] = []
+    var refusals: Json[] = []
+    for loc in locations {
+        res := readFn(loc)
+        if res.flag("ok") {
+            for item in res.rows("items") {
+                rows.push(item)
+            }
+        } else if isRefusalStatus(res.num("status")) {
+            refusals.push(res)
+        } else {
+            return res
+        }
+    }
+    if locations.length > 0 && refusals.length == locations.length {
+        var anyDenied = false
+        for r in refusals {
+            if isDeniedStatus(r.num("status")) {
+                anyDenied = true
+                break
+            }
+        }
+        if anyDenied && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, status: 200, items: [] }
+        }
+        first := refusals[0]
+        return Json {
+            ok: false,
+            status: first.num("status"),
+            items: [],
+            error: "Scaleway refused " + what + " in every location. The first answer: " + first.text("error")
+        }
+    }
+    return Json { ok: true, status: 200, items: rows }
+}

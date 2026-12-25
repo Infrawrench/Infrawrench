@@ -1,0 +1,252 @@
+import { HttpReply, httpJson, httpRedirect, httpText } from "std/http"
+import { Plugin, PluginClient, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { includes } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { join, len, split, startsWith, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { AuthOutcome, Domain, Route, RouteContext, emptyPrincipal, jsonError, paramOf } from "../types"
+import { authenticatePerson, currentUnixSec, isoAt, memberAccess, recordAuditEvent, timeOrNull } from "../auth"
+import { appUrl } from "../deliver"
+import { grants } from "../permissions"
+import { withResource } from "../provider_call"
+import { findRow, findRows } from "../found"
+import { githubAuthorizeUrl, githubOwnership, githubSignInConfigured, installState, linkInstallation, readInstallState } from "../github"
+import { allowedInstallReturnPages } from "./wave6_git_hosting"
+
+// Routes our own web and desktop apps use, which the public API does not list.
+
+// SSH host keys --------------------------------------------------------------
+
+func pin(ctx: RouteContext, orgId: string, host: string, port: number) Json {
+    return findRow(ctx.db, "SELECT id, fingerprint FROM ssh_host_keys WHERE organization_id = $1 AND host = $2 AND port = $3", [jsonValue(orgId), jsonValue(host), jsonValue(port)]).row
+}
+
+func hostKeyRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/ssh-host-keys",
+            auth: "org",
+            permission: "accounts:read",
+            handler: (ctx: RouteContext) => {
+                found := findRows(ctx.db, "SELECT id, host, port, fingerprint, created_at FROM ssh_host_keys WHERE organization_id = $1 ORDER BY host", [jsonValue(paramOf(ctx, "orgId"))])
+                if found.problem != "" { return jsonError(500, "Internal server error") }
+                var pins: Json[] = []
+                for row in found.rows { pins.push(Json { id: row.text("id"), host: row.text("host"), port: row.num("port"), fingerprint: row.text("fingerprint"), createdAt: timeOrNull(row, "created_at") }) }
+                return httpJson(200, Json { pins }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-host-keys/trust",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                b := ctx.bodyJson
+                host := b.text("host")
+                port := b.num("port")
+                shown := b.text("fingerprint")
+                sound := b.get("host").kind() == "string" && len(host) >= 1 && len(host) <= 253 && b.get("port").kind() == "number" && floor(port) == port && port >= 1 && port <= 65535
+                if !sound || !testPattern("^SHA256:[A-Za-z0-9+/]+$", "", shown) || (b.get("previousFingerprint").present() && b.get("previousFingerprint").kind() != "string") { return jsonError(400, "invalid_body") }
+                now := jsonValue(isoAt(currentUnixSec(ctx.services)))
+                held := pin(ctx, orgId, host, port)
+                if held.text("id") == "" {
+                    made := findRow(ctx.db, "INSERT INTO ssh_host_keys (id, organization_id, host, port, fingerprint, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id", [jsonValue(uuid()), jsonValue(orgId), jsonValue(host), jsonValue(port), jsonValue(shown), now])
+                    if made.problem != "" {
+                        // Somebody else answered the same question a moment ago.
+                        raced := pin(ctx, orgId, host, port).text("fingerprint")
+                        if raced == "" { return jsonError(500, "Internal server error") }
+                        if raced != shown {
+                            return httpJson(409, Json {
+                                error: "ssh_host_key_trust_required",
+                                message: "SSH host key for " + host + ":" + port + " changed (stored=" + raced + ", presented=" + shown + "). Confirm the new key before connecting.",
+                                kind: "mismatch",
+                                host,
+                                port,
+                                presentedFingerprint: shown,
+                                storedFingerprint: raced
+                            }, Json {})
+                        }
+                    }
+                } else if held.text("fingerprint") != shown {
+                    saved := findRow(ctx.db, "UPDATE ssh_host_keys SET fingerprint = $1 WHERE id = $2 RETURNING id", [jsonValue(shown), held.get("id")])
+                    if saved.row.text("id") == "" { return jsonError(500, "Internal server error") }
+                }
+                previous := b.text("previousFingerprint")
+                details := Json { host, port, fingerprint: shown }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, previous != "" ? "ssh_host_key.replaced" : "ssh_host_key.trusted", "ssh_host_key", host + ":" + port, previous != "" ? details.set("previousFingerprint", previous) : details)
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/ssh-host-keys/:id",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                gone := findRow(ctx.db, "DELETE FROM ssh_host_keys WHERE id = $1 AND organization_id = $2 RETURNING host, port, fingerprint", [jsonValue(paramOf(ctx, "id")), jsonValue(orgId)])
+                if gone.problem != "" { return jsonError(500, "Internal server error") }
+                if gone.row.text("host") == "" { return jsonError(404, "not_found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh_host_key.removed", "ssh_host_key", gone.row.text("host") + ":" + gone.row.num("port"), Json { host: gone.row.text("host"), port: gone.row.num("port"), fingerprint: gone.row.text("fingerprint") })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// What only some providers can do --------------------------------------------
+
+func textsGiven(body: Json, names: string[]) bool {
+    for name in names { if body.get(name).kind() != "string" { return false } }
+    return true
+}
+
+// `rest` are the arguments after the resource type, resource and account.
+func onResource(ctx: RouteContext, pluginId: string, name: string, unsupported: string, fallback: string, rest: Json[], done: (value: Json) => HttpReply) HttpReply {
+    b := ctx.bodyJson
+    accountId := b.text("accountId")
+    said := withResource(ctx.services, paramOf(ctx, "orgId"), accountId, pluginId, b.text("parentResourceId"), (_plugin: Plugin, client: PluginClient) => {
+        missing := ClientReply.Err(unsupported, 400)
+        if client.capabilities == null { return missing }
+        capabilities := client.capabilities
+        if !capabilities.has(name) { return missing }
+        run := capabilities.getOr(name, (_args: Json[]) => missing)
+        var args = [b.get("resourceTypeId"), b.get("resourceId"), jsonValue(accountId)]
+        for a in rest { args.push(a) }
+        return run(args)
+    })
+    if replyOk(said) { return done(replyJson(said)) }
+    gone := match said {
+        Err(_, status) => status == 404,
+        _ => false,
+    }
+    problem := replyError(said)
+    return jsonError(gone ? 404 : 400, problem != "" ? problem : fallback)
+}
+
+func kvRoute(action: string, permission: string, needed: string[], run: async (ctx: RouteContext) => HttpReply) Route {
+    return Route {
+        method: "POST",
+        pattern: "/api/org/:orgId/kv-browser/" + action,
+        auth: "org",
+        permission,
+        handler: (ctx: RouteContext) => {
+            if !textsGiven(ctx.bodyJson, ["accountId", "resourceTypeId", "resourceId"]) || !textsGiven(ctx.bodyJson, needed) { return jsonError(400, "Invalid request") }
+            return run(ctx)
+        }
+    }
+}
+
+func fine(_value: Json) HttpReply { return httpJson(200, Json { ok: true }, Json {}) }
+
+func kvRoutes() Route[] {
+    return [
+        kvRoute("list", "resources:read", [], (ctx: RouteContext) => {
+            var wanted = Json {}
+            for name in ["prefix", "cursor"] { if ctx.bodyJson.get(name).kind() == "string" { wanted = wanted.set(name, ctx.bodyJson.get(name)) } }
+            if ctx.bodyJson.get("limit").kind() == "number" { wanted = wanted.set("limit", ctx.bodyJson.get("limit")) }
+            return onResource(ctx, "", "listKvKeys", "Plugin does not support KV listing", "Listing failed", [wanted], (v: Json) => httpJson(200, v, Json {}))
+        }),
+        kvRoute("get", "resources:read", ["key"], (ctx: RouteContext) => onResource(ctx, "", "getKvValue", "Plugin does not support KV reads", "Reading failed", [ctx.bodyJson.get("key")], (v: Json) => httpJson(200, Json { value: v }, Json {}))),
+        kvRoute("put", "resources:execute", ["key", "value"], (ctx: RouteContext) => onResource(ctx, "", "putKvValue", "Plugin does not support KV writes", "Writing failed", [ctx.bodyJson.get("key"), ctx.bodyJson.get("value")], fine)),
+        kvRoute("delete", "resources:execute", ["key"], (ctx: RouteContext) => onResource(ctx, "", "deleteKvKey", "Plugin does not support KV deletes", "Deleting failed", [ctx.bodyJson.get("key")], fine))
+    ]
+}
+
+func payloadRoute(path: string, name: string, unsupported: string, fallback: string, needed: string[]) Route {
+    return Route {
+        method: "POST",
+        pattern: "/api/org/:orgId/resources/" + path,
+        auth: "org",
+        permission: "resources:execute",
+        handler: (ctx: RouteContext) => {
+            b := ctx.bodyJson
+            if !textsGiven(b, ["pluginId", "accountId", "resourceTypeId", "resourceId"]) || !textsGiven(b.get("payload"), needed) { return jsonError(400, "Invalid request") }
+            return onResource(ctx, b.text("pluginId"), name, unsupported, fallback, [b.get("payload")], (v: Json) => httpJson(200, Json { result: v }, Json {}))
+        }
+    }
+}
+
+func modelRoutes() Route[] {
+    return [
+        payloadRoute("publish-message", "publishMessage", "Plugin does not support publishing", "Publish failed", ["body"]),
+        payloadRoute("synthesize-speech", "synthesizeSpeech", "Plugin does not support speech synthesis", "Synthesis failed", ["text"]),
+        payloadRoute("transcribe-audio", "transcribeAudio", "Plugin does not support transcription", "Transcription failed", ["audioBase64", "mimeType"]),
+        // One event a line. The provider's whole answer is read first, so the
+        // lines arrive together.
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/chat-stream",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                b := ctx.bodyJson
+                if !textsGiven(b, ["pluginId", "accountId", "resourceTypeId", "resourceId"]) || b.get("messages").kind() != "array" { return jsonError(400, "Invalid request") }
+                for m in b.rows("messages") { if !includes(["system", "user", "assistant"], m.text("role")) || m.get("content").kind() != "string" { return jsonError(400, "Invalid request") } }
+                options := b.text("model") != "" ? Json { model: b.text("model") } : Json {}
+                return onResource(ctx, b.text("pluginId"), "streamChatMessage", "Plugin does not support chat", "Chat failed", [b.get("messages"), options], (v: Json) => {
+                    var lines = ""
+                    for event in v.list() { lines = lines + event.encode() + "\n" }
+                    return httpText(200, lines, Json { "content-type": "application/x-ndjson", "cache-control": "no-cache, no-store" })
+                })
+            }
+        }
+    ]
+}
+
+// Connecting GitHub ----------------------------------------------------------
+
+func setupProblem(problem: string) string {
+    if problem != "" { eprintln("[github] setup callback: " + problem) }
+    return problem == "" ? "connected" : "error"
+}
+
+func githubSetup(ctx: RouteContext) HttpReply {
+    home := (path: string) => httpRedirect(302, appUrl(ctx.services, path), Json {})
+    asked := readInstallState(ctx.services, ctx.req.queryParam("state"))
+    // Without it the organization is not known, so the start page has to do.
+    if asked.text("o") == "" { return home("/?github=error") }
+    orgId := asked.text("o")
+    page := includes(allowedInstallReturnPages(), asked.text("r")) ? asked.text("r") : "agents"
+    back := (result: string) => home("/org/" + orgId + "/" + page + "?github=" + result)
+    // Somebody who may not install apps can only ask an owner to.
+    if ctx.req.queryParam("setup_action") == "request" { return back("requested") }
+    // Only the person who started this may finish it, signed in here.
+    if ctx.req.cookie("wos-session") == "" {
+        var parts: string[] = []
+        for name in ["installation_id", "setup_action", "code", "state"] { if ctx.req.queryParam(name) != "" { parts.push(name + "=" + encodeUrlComponent(ctx.req.queryParam(name))) } }
+        here := "/api/github/setup?" + join(parts, "&")
+        return len(here) <= 512 ? httpRedirect(302, "/api/auth/sign-in?return_to=" + encodeUrlComponent(here), Json {}) : back("error")
+    }
+    person := match authenticatePerson(ctx.req, ctx.services) {
+        Allowed(p) => p,
+        Refused(_, _) => emptyPrincipal(),
+    }
+    if person.userId == "" || person.userId != asked.text("u") { return back(setupProblem("the session is not the one that asked, for organization " + orgId)) }
+    // They may have been removed or demoted since they asked.
+    access := memberAccess(ctx.services, orgId, person.userId, true)
+    if !grants(access.permissions, "dashboards:write") { return back("error") }
+    if !githubSignInConfigured() { return back(setupProblem("GITHUB_APP_CLIENT_ID / GITHUB_APP_CLIENT_SECRET are not set, so the installation's owner cannot be verified.")) }
+    given := ctx.req.queryParam("installation_id")
+    id := asked.num("i") > 0 ? asked.num("i") : (testPattern("^[0-9]{1,15}$", "", given) ? parseNumber(given) : 0)
+    if id <= 0 { return back("error") }
+    here := appUrl(ctx.services, "/api/github/setup")
+    code := ctx.req.queryParam("code")
+    // First GitHub says who they are; the installation travels in the state.
+    if code == "" { return httpRedirect(302, githubAuthorizeUrl(here, installState(ctx.services, orgId, person.userId, asked.text("r"), id)), Json {}) }
+    refused := githubOwnership(ctx.services, code, here, id)
+    return back(setupProblem(refused != "" ? refused : linkInstallation(ctx.services, orgId, person.userId, id)))
+}
+
+export func app_onlyDomain() Domain {
+    var routes: Route[] = []
+    for group in [hostKeyRoutes(), kvRoutes(), modelRoutes()] { for r in group { routes.push(r) } }
+    routes.push(Route { method: "GET", pattern: "/api/github/setup", auth: "public", permission: "", handler: githubSetup })
+    return Domain { name: "app_only", routes }
+}

@@ -1,0 +1,141 @@
+import { jsonValue } from "std/json"
+import { includes, groupBy, map } from "std/collections"
+import { split, join, len } from "std/str"
+import { textOr } from "../records"
+import { validKey, serialize, kindName } from "./syntax"
+import { parseFile } from "./parse"
+import { visibleRows, own } from "./scopes"
+import { variables, describe } from "./templates"
+import { toggled, editorKind } from "./references"
+
+func duplicates(rows: Json[]) Json {
+    var repeated = Json {}
+    for group in groupBy(rows,(r: Json) => r.text("key")) {
+        if group.length > 1 { repeated = repeated.set(group[0].text("key"),true) }
+    }
+    return repeated
+}
+
+func keyProblem(key: string, repeated: Json, vars: bool) string {
+    noun := vars ? "substitution" : "variable"
+    if key == "" { return "Name the " + noun }
+    if !validKey(key) { return "Use letters, digits and _, not starting with a digit" }
+    if repeated.flag(key) { return "This " + noun + " is set twice here" }
+    return ""
+}
+
+func valueProblem(v: Json) string {
+    kind := v.text("kind")
+    if kind == "secret" && v.text("name") == "" { return "Pick a secret" }
+    if kind == "resource" && (v.text("resourceId") == "" || v.text("output") == "") { return "Pick a resource output" }
+    if kind == "named-resource" {
+        m := v.get("match")
+        if m.text("pluginId") == "" || m.text("resourceTypeId") == "" || m.text("name") == "" || v.text("output") == "" { return "Pick a resource output" }
+        if m.get("account").present() && m.text("account") == "" { return "Pick a resource output" }
+    }
+    return ""
+}
+
+func invalidRows(rows: Json[], vars: bool) bool {
+    repeated := duplicates(rows)
+    for row in rows {
+        if keyProblem(row.text("key"),repeated,vars) != "" || (!vars && valueProblem(row.get("value")) != "") { return true }
+    }
+    return false
+}
+
+func blocked(doc: Json) bool {
+    if invalidRows(doc.rows("shared"),false) || invalidRows(doc.rows("vars"),true) { return true }
+    for env in doc.rows("environments") {
+        if invalidRows(env.rows("entries"),false) || invalidRows(env.rows("vars"),true) { return true }
+    }
+    return false
+}
+
+func summary(entry: Json, details: Json) string {
+    v := entry.get("value")
+    kind := v.text("kind")
+    if kind == "literal" { return textOr(v.text("value"),"(empty)") }
+    if kind == "secret" { return v.text("name") }
+    hit := details.get("hit")
+    if hit.flag("found") && hit.text("displayName") != "" {
+        var parts: string[] = []
+        if hit.text("pluginName") != "" { parts.push(hit.text("pluginName")) }
+        parts.push(hit.text("displayName"))
+        if kind == "named-resource" && hit.text("accountName") != "" { parts.push(hit.text("accountName")) }
+        label := textOr(hit.text("outputLabel"),v.text("output"))
+        if label != "" { parts.push(label) }
+        return join(parts," · ")
+    }
+    if entry.get("comment").exists() { return entry.text("comment") }
+    if kind == "resource" { return v.text("resourceId") + " · " + v.text("output") }
+    shown := details.get("value")
+    target := shown.get("match")
+    return kindName(target) + " · " + target.text("name") + " · " + shown.text("output")
+}
+
+func visible(row: Json, repeated: Json, vars: bool, values: Json, typed: number[], described: Json) Json {
+    index := row.num("index")
+    item := row.get("item")
+    key := item.text("key")
+    v := item.get("value")
+    base := row.dropKey("item").set("key",key)
+    issue := index < 0 ? "" : keyProblem(key,repeated,vars)
+    if vars { return base.merge(Json { value: v, problem: issue }) }
+    kind := editorKind(v)
+    details := describe(v,values,described)
+    templated := kind == "secret" && details.flag("templated")
+    pinned := v.text("kind") == "resource"
+    target := v.get("match")
+    problem := issue != "" || index < 0 ? issue : valueProblem(v)
+    result := base.merge(Json {
+        kind, kindLabel: kind == "resource" ? "Resource output" : kind == "literal" ? "Value" : "Secret",
+        value: kind == "literal" ? v.text("value") : kind == "secret" ? v.text("name") : target.text("name"),
+        picked: pinned ? v.text("resourceId") != "" : target.text("pluginId") != "", pinned,
+        canToggle: toggled(v,details.get("hit")).present(), summary: summary(item,details), typed: templated || includes(typed,index),
+        templated, problem, warning: details.text("warning")
+    })
+    if problem == "" && key != "" { return result }
+    return result.set("keyInvalid",key != "" && issue != "")
+}
+
+func listRows(state: Json, vars: bool, described: Json) Json[] {
+    doc := state.get("doc")
+    scope := state.text("scope")
+    repeated := duplicates(own(doc,scope,vars))
+    values := variables(doc,scope)
+    typed := map(state.rows("typed"),(n: Json) => n.asNum())
+    var rows: Json[] = []
+    for row in visibleRows(doc,scope,vars) { rows.push(visible(row,repeated,vars,values,typed,described)) }
+    return rows
+}
+
+func filename(path: string) string {
+    var last = ".infraenv"
+    for part in split(path,"/") {
+        if part != "" { last = part }
+    }
+    return last
+}
+
+export func present(state: Json, details: Json) string {
+    doc := state.get("doc")
+    loaded := state.get("loaded")
+    saved := serialize(doc)
+    editing := state.get("draft").present()
+    text := editing ? state.text("draft") : saved
+    described := details.text("source") == text ? details : jsonValue(null)
+    var problems: Json[] = []
+    if editing { problems = parseFile(text).rows("problems") }
+    invalid := problems.length > 0
+    dirty := saved != state.text("baseline") || invalid
+    tooLong := len(text) > 262144
+    location := loaded.present() ? loaded.text("repo") + " · " + loaded.text("branch") + " · " + loaded.text("path") : "Not saved to a repository"
+    scopes := map(doc.rows("environments"),(env: Json) => Json { name: env.get("name") })
+    return Json {
+        state, text, filename: filename(loaded.text("path")), dirty, scope: state.get("scope"), notice: state.get("notice"),
+        mode: editing ? "file" : "variables", target: loaded, location, scopes, rows: listRows(state,false,described),
+        invalid, blocked: tooLong || invalid || blocked(doc), problems: invalid ? problems : described.rows("problems"),
+        tooLong, vars: listRows(state,true,described)
+    }.encode()
+}

@@ -1,0 +1,17 @@
+import { toLower } from "std/str"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func cursorStatusPageUrl() string {
+    return "https://status.cursor.com"
+}
+
+export func mapCursorStatusComponent(name: string) Json {
+    if toLower(name) == "cursor.com" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseCursorStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, cursorStatusPageUrl(), (name: string) => mapCursorStatusComponent(name))
+}

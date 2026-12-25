@@ -1,0 +1,9 @@
+import { encodeUrlComponent } from "std/url"
+
+export func servicePath(id: string) string {
+    return "/services/" + encodeUrlComponent(id)
+}
+
+export func serviceRoute(id: string) string {
+    return id == "" ? "/services" : "/services?service=" + encodeUrlComponent(id)
+}

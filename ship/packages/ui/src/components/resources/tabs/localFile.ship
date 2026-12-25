@@ -1,0 +1,170 @@
+import { fromBase64 } from "std/bytes"
+import { readJson } from "std/json"
+import { endsWith, indexOf, len, substring, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { pickLocalFiles, readLocalFile, saveLocalFile } from "@infrawrench/ship-providers/live/localFiles"
+import { hostRequest } from "../../ssh/transfer"
+[cfg(target = "ts")]
+import { JsValue, call, construct, jsCallback, jsDeferred, jsGlobal, jsUndefined, jsValue, sync } from "std/js"
+
+// Files somebody chooses on their own computer.
+
+export struct LocalFile {
+    // With its folders, when a whole folder was chosen.
+    name: string
+    problem: string
+    // {data, type} in base64, or {error}.
+    read: async () => Json
+    // Sends it to the server with these fields. Returns why it could not, or "".
+    upload: async (org: string, token: string, path: string, fields: Json, progress: (percent: number) => void) => string
+}
+
+func typeOf(name: string) string {
+    kinds := Json {
+        ".txt": "text/plain", ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".csv": "text/csv", ".svg": "image/svg+xml", ".png": "image/png",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg", ".flac": "audio/flac", ".webm": "audio/webm", ".mp4": "video/mp4"
+    }
+    for ending in kinds.keys() { if endsWith(toLower(name), ending) { return kinds.text(ending) } }
+    return "application/octet-stream"
+}
+
+func readDisk(entry: Json) Json {
+    held := readLocalFile(entry)
+    return held.text("error") != "" ? held : held.set("type", typeOf(entry.text("name")))
+}
+
+func fromDisk() LocalFile[] {
+    chosen := pickLocalFiles(Json {})
+    if chosen.text("error") != "" { return [LocalFile { name: "", problem: chosen.text("error"), read: () => chosen, upload: (_org: string, _token: string, _path: string, _fields: Json, _progress: (percent: number) => void) => "" }] }
+    var files: LocalFile[] = []
+    for file in chosen.rows("files") {
+        entry := file
+        files.push(LocalFile { name: entry.text("name"), problem: "", read: () => readDisk(entry), upload: (org: string, token: string, path: string, fields: Json, _progress: (percent: number) => void) => {
+            held := readDisk(entry)
+            if held.text("error") != "" { return held.text("error") }
+            return hostRequest(org, token, "POST", path, fields.merge(Json { bodyBase64: held.get("data"), contentType: held.get("type") }), 600).text("error")
+        } })
+    }
+    return files
+}
+
+export func canChooseFolder() bool { return inBrowser() }
+
+// A chosen file's text, or the problem.
+export func textOf(held: Json) Json {
+    if held.text("error") != "" { return held }
+    if held.text("data") == "" { return Json { text: "" } }
+    body := fromBase64(held.text("data"))
+    return body.present() ? Json { text: body.text() } : Json { "error": "Could not read the file." }
+}
+
+[cfg(target = "ts")]
+func inBrowser() bool { return jsGlobal("document").present() }
+
+[cfg(not(target = "ts"))]
+func inBrowser() bool { return false }
+
+[cfg(target = "ts")]
+func readInBrowser(file: JsValue) Json {
+    reader := construct(jsGlobal("FileReader")())
+    done := jsDeferred()
+    finished := jsCallback((_args: JsValue[]) => { sync(done.resolve(true)); return jsUndefined() })
+    sync(reader.addEventListener("loadend", finished))
+    sync(reader.readAsDataURL(file))
+    call(done.wait())
+    url := reader.text("result")
+    at := indexOf(url, ",")
+    if at < 0 { return Json { "error": "Could not read the file." } }
+    kind := file.text("type")
+    return Json { data: substring(url, at + 1, len(url)), "type": kind != "" ? kind : typeOf(file.text("name")) }
+}
+
+// The browser signs this with its own session.
+[cfg(target = "ts")]
+func sendInBrowser(file: JsValue, org: string, path: string, fields: Json, progress: (percent: number) => void) string {
+    form := construct(jsGlobal("FormData")())
+    for key in fields.keys() { sync(form.append(key, fields.text(key))) }
+    sync(form.append("file", file))
+    request := construct(jsGlobal("XMLHttpRequest")())
+    done := jsDeferred()
+    finished := jsCallback((_args: JsValue[]) => { sync(done.resolve(true)); return jsUndefined() })
+    sync(request.addEventListener("loadend", finished))
+    sync(request.get("upload").addEventListener("progress", jsCallback((args: JsValue[]) => {
+        whole := args[0].num("total")
+        if whole > 0 { progress(args[0].num("loaded") / whole * 100) }
+        return jsUndefined()
+    })))
+    sync(request.open("POST", cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + path))
+    sync(request.send(form))
+    call(done.wait())
+    status := request.num("status")
+    if status == 0 { return "The upload was interrupted." }
+    if status >= 200 && status < 300 { return "" }
+    said := readJson(request.text("responseText")).text("error")
+    return said != "" ? said : "Upload failed: " + request.text("statusText")
+}
+
+// `accept` is as an input's; `many` lets several be chosen, `folder` a whole folder.
+[cfg(target = "ts")]
+export func chooseFiles(accept: string, many: bool, folder: bool) LocalFile[] {
+    if !inBrowser() { return fromDisk() }
+    picker := sync(jsGlobal("document").createElement("input"))
+    done := jsDeferred()
+    set := (name: string, value: JsValue) => { sync(jsGlobal("Reflect").set(picker, name, value)) }
+    set("type", jsValue("file"))
+    set("multiple", jsValue(many))
+    set("webkitdirectory", jsValue(folder))
+    if accept != "" { set("accept", jsValue(accept)) }
+    finished := jsCallback((_args: JsValue[]) => { sync(done.resolve(true)); return jsUndefined() })
+    sync(picker.addEventListener("change", finished))
+    sync(picker.addEventListener("cancel", finished))
+    sync(picker.click())
+    call(done.wait())
+    var files: LocalFile[] = []
+    chosen := sync(jsGlobal("Array").from(picker.get("files")))
+    for file in chosen.list() {
+        entry := file
+        within := entry.text("webkitRelativePath")
+        files.push(LocalFile {
+            name: within != "" ? within : entry.text("name"), problem: "", read: () => readInBrowser(entry),
+            upload: (org: string, _token: string, path: string, fields: Json, progress: (percent: number) => void) => sendInBrowser(entry, org, path, fields, progress)
+        })
+    }
+    return files
+}
+
+[cfg(not(target = "ts"))]
+export func chooseFiles(_accept: string, _many: bool, _folder: bool) LocalFile[] { return fromDisk() }
+
+// Saves an answer of the server that is a file. Returns why it could not, or "".
+[cfg(target = "ts")]
+export func saveAnswer(org: string, token: string, path: string, name: string) string {
+    if !inBrowser() { return saveHere(org, token, path) }
+    fetch := jsGlobal("fetch")
+    response := call(fetch(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + path, jsValue(Json { credentials: "same-origin" })))
+    if response.failed() { return "The download was interrupted." }
+    if !response.flag("ok") {
+        said := readJson(call(response.text()).asText()).text("error")
+        return said != "" ? said : "The download failed."
+    }
+    blob := call(response.blob())
+    if blob.failed() { return "The download was interrupted." }
+    url := sync(jsGlobal("URL").createObjectURL(blob))
+    link := sync(jsGlobal("document").createElement("a"))
+    sync(jsGlobal("Reflect").set(link, "href", url))
+    sync(jsGlobal("Reflect").set(link, "download", name))
+    sync(link.click())
+    later := jsGlobal("setTimeout")
+    sync(later(jsCallback((_args: JsValue[]) => sync(jsGlobal("URL").revokeObjectURL(url))), 10000))
+    return ""
+}
+
+[cfg(not(target = "ts"))]
+export func saveAnswer(org: string, token: string, path: string, _name: string) string { return saveHere(org, token, path) }
+
+func saveHere(org: string, token: string, path: string) string {
+    loaded := hostRequest(org, token, "GET", path + "&encoding=base64", Json {}, 600)
+    return loaded.text("error") != "" ? loaded.text("error") : saveLocalFile(loaded.get("data")).text("error")
+}

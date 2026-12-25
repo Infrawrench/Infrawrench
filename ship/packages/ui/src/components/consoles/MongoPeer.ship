@@ -1,0 +1,78 @@
+import { loadPref, savePref } from "std/app"
+import { readJson } from "std/json"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localDocumentAccounts } from "@infrawrench/ship-providers/live/documents"
+import { orgRequest } from "../organization"
+import { MongoBrowser } from "./MongoBrowser"
+import { Target, accountNamed, documentAccounts } from "./model"
+
+// The remembered account, or the only one there is.
+func stillLinked(accounts: Json[], id: string) string {
+    for a in accounts { if a.text("id") == id { return id } }
+    return accounts.length == 1 ? accounts[0].text("id") : ""
+}
+
+// Firestore Enterprise speaks MongoDB's protocol, so its documents are read
+// through a MongoDB account that points at it. This device remembers which.
+export func MongoPeer(target: Target, scope: string, database: string) {
+    var current = ""
+    var accounts: Json[] = []
+    var loaded = false
+    var problem = ""
+    var linked = ""
+    remembered := "firestore:mongoPeer:" + target.resourceId
+    if current != scope {
+        current = scope
+        accounts = []
+        loaded = false
+        problem = ""
+        linked = loadPref(remembered)
+        ticket := scope
+        to := target
+        spawn (() => {
+            if to.org == "" {
+                found := localDocumentAccounts(Json { path: localAccountDbPath() })
+                if current != ticket { return }
+                loaded = true
+                problem = found.present() ? "" : "Could not read the accounts on this computer."
+                accounts = found.rows("accounts")
+                linked = stillLinked(accounts, linked)
+                return
+            }
+            rows := readJson(orgRequest(to.org, to.token, "GET", "/accounts", ""))
+            catalog := rows.kind() == "array" ? readJson(orgRequest(to.org, to.token, "GET", "/accounts/plugins", "")) : rows
+            if current != ticket { return }
+            loaded = true
+            problem = catalog.kind() == "array" ? "" : catalog.text("error")
+            accounts = documentAccounts(rows.list(), catalog.list())
+            if problem == "" { linked = stillLinked(accounts, linked) }
+        })()
+    }
+    if !loaded { return <div role="status" class="flex-1 flex items-center justify-center text-on-surface-faint text-sm">Loading MongoDB accounts…</div> }
+    if linked == "" || problem != "" {
+        return (
+            <div class="flex-1 flex items-center justify-center p-6 border-t border-border">
+                <div class="max-w-md w-full flex flex-col gap-3">
+                    <span class="text-sm text-on-surface-secondary font-medium">Link a MongoDB account to browse this Enterprise database</span>
+                    <p class="text-xs text-on-surface-muted whitespace-normal">Firestore Enterprise databases with MongoDB compatibility are accessed over the MongoDB wire protocol. Pick an account with a connection string pointing at this Firestore database.</p>
+                    {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                    {accounts.length == 0 && problem == "" ? <span class="text-xs text-on-surface-muted">No MongoDB accounts. Add one from the sidebar first.</span> : null}
+                    {accounts.map((a) => (
+                        <button class="w-full text-left px-3 py-2 rounded border border-border-strong bg-surface-overlay hover:bg-surface-sunken text-sm text-on-surface-secondary" onClick={() => { linked = a.text("id"); savePref(remembered, linked) }}>{a.text("name")}</button>
+                    ))}
+                </div>
+            </div>
+        )
+    }
+    through := Target { org: target.org, token: target.token, accountId: linked, typeId: "", resourceId: "", pluginId: "", parentId: "" }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden border-t border-border">
+            <div class="flex items-center gap-1 px-3 py-1.5 bg-surface border-b border-border/60 shrink-0">
+                <span class="text-xs text-on-surface-muted">Linked:</span>
+                <span class="text-xs text-on-surface-secondary flex-1">{accountNamed(accounts, linked)}</span>
+                <button class="text-xs text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { savePref(remembered, ""); linked = "" }}>Unlink</button>
+            </div>
+            <MongoBrowser target={through} scope={scope + "/" + linked} database={database} />
+        </div>
+    )
+}

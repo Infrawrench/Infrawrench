@@ -1,0 +1,201 @@
+import { jsonValue } from "std/json"
+import { substring, len, join } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { parseNumber } from "std/math"
+import { Dict, includes, sorted, compareText } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cloudGet } from "./api"
+import { listStacks, orgKeyFor, orgSlugOf, policyRegions, resolveOrg } from "./account"
+
+func perm(id: string) Json {
+    return Json { id, label: id }
+}
+
+func probeDefs() Json[] {
+    return [
+        Json {
+            id: "org",
+            probed: true,
+            requiredPermissions: [perm("orgs:read")]
+        },
+        Json {
+            id: "costs",
+            probed: true,
+            requiredPermissions: [perm("orgs:read")]
+        },
+        Json {
+            id: "stacks",
+            probed: true,
+            requiredPermissions: [perm("stacks:read"), perm("stacks:write"), perm("stacks:delete")]
+        },
+        Json {
+            id: "plugins",
+            probed: true,
+            requiredPermissions: [perm("stack-plugins:read"), perm("stack-plugins:write"), perm("stack-plugins:delete")]
+        },
+        Json {
+            id: "access-policies",
+            probed: true,
+            requiredPermissions: [perm("accesspolicies:read"), perm("accesspolicies:write"), perm("accesspolicies:delete")]
+        },
+        Json {
+            id: "members",
+            probed: true,
+            requiredPermissions: [perm("org-members:read"), perm("org-members:write"), perm("org-members:delete")]
+        },
+        Json {
+            id: "connect",
+            probed: false,
+            requiredPermissions: [perm("stack-service-accounts:write")]
+        },
+        Json {
+            id: "usage-metrics",
+            probed: false,
+            requiredPermissions: [perm("billing-metrics:read")]
+        }
+    ]
+}
+
+func currentMonthQuery() Json {
+    iso := isoFromMillis(now())
+    return Json {
+        month: parseNumber(substring(iso, 5, 7)),
+        year: parseNumber(substring(iso, 0, 4))
+    }
+}
+
+func checkFromFailure(cap: Json, res: Json) Json {
+    st := res.num("status")
+    if st == 403 {
+        return Json {
+            capabilityId: cap.text("id"),
+            status: "missing",
+            missingPermissions: cap.get("requiredPermissions"),
+            message: "The token's access policy does not grant this."
+        }
+    }
+    msg := res.text("error")
+    shortMsg := len(msg) > 300 ? substring(msg, 0, 300) : msg
+    return Json {
+        capabilityId: cap.text("id"),
+        status: "unknown",
+        message: shortMsg
+    }
+}
+
+func runProbe(capId: string, ctx: Json, httpService: HttpHostServices, orgSlug: string, cache: Dict<Json>) Json {
+    if capId == "org" {
+        return cloudGet(ctx, httpService, "/orgs/" + pathEncode(orgKeyFor(ctx, orgSlug)), Json {})
+    }
+    if capId == "costs" {
+        slugRes := orgSlugOf(ctx, httpService, orgSlug, cache)
+        if !slugRes.flag("ok") { return slugRes }
+        return cloudGet(ctx, httpService, "/orgs/" + pathEncode(slugRes.text("slug")) + "/billed-usage", currentMonthQuery())
+    }
+    if capId == "stacks" {
+        return listStacks(ctx, httpService, orgSlug, cache)
+    }
+    if capId == "plugins" {
+        stacksRes := listStacks(ctx, httpService, orgSlug, cache)
+        if !stacksRes.flag("ok") { return stacksRes }
+        var firstId = ""
+        for s in stacksRes.rows("items") {
+            if s.get("id").present() {
+                firstId = s.get("id").asText()
+                break
+            }
+        }
+        if firstId == "" { return Json { ok: true } }
+        return cloudGet(ctx, httpService, "/instances/" + firstId + "/plugins", Json {})
+    }
+    if capId == "access-policies" {
+        regRes := policyRegions(ctx, httpService, orgSlug, cache)
+        if !regRes.flag("ok") { return regRes }
+        regs := regRes.rows("regions")
+        if regs.length == 0 { return Json { ok: true } }
+        return cloudGet(ctx, httpService, "/v1/accesspolicies", Json { region: regs[0].asText(), pageSize: 1 })
+    }
+    if capId == "members" {
+        slugRes := orgSlugOf(ctx, httpService, orgSlug, cache)
+        if !slugRes.flag("ok") { return slugRes }
+        return cloudGet(ctx, httpService, "/orgs/" + pathEncode(slugRes.text("slug")) + "/members", Json {})
+    }
+    return Json { ok: true }
+}
+
+export func verifyGrafanaCredentials(
+    ctx: Json,
+    httpService: HttpHostServices,
+    orgSlug: string,
+    cache: Dict<Json>
+) Json {
+    defs := probeDefs()
+    var identity = ""
+    orgRes := resolveOrg(ctx, httpService, orgSlug, cache)
+    if !orgRes.flag("ok") {
+        if orgRes.num("status") == 401 {
+            var unauthorizedChecks: Json[] = []
+            for d in defs {
+                unauthorizedChecks.push(Json {
+                    capabilityId: d.text("id"),
+                    status: "unknown",
+                    message: "Grafana Cloud rejected the token (401). Check that it is a cloud access policy token (glc_…) that has not expired or been revoked."
+                })
+            }
+            return Json { checks: unauthorizedChecks }
+        }
+    } else {
+        org := orgRes.get("org")
+        orgName := org.text("name")
+        slug := org.text("slug")
+        identity = orgName != "" ? orgName + " (" + slug + ")" : slug
+    }
+
+    var checks: Json[] = []
+    for d in defs {
+        if !d.flag("probed") {
+            checks.push(Json {
+                capabilityId: d.text("id"),
+                status: "unknown",
+                message: "Write scopes cannot be checked without making a change."
+            })
+            continue
+        }
+        res := runProbe(d.text("id"), ctx, httpService, orgSlug, cache)
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: d.text("id"), status: "ok" })
+        } else {
+            checks.push(checkFromFailure(d, res))
+        }
+    }
+
+    var result = Json { checks }
+    if identity != "" {
+        result = result.set("identity", jsonValue(identity))
+    }
+    return result
+}
+
+export func grafanaPolicyTemplate(capabilityIds: string[]) Json {
+    var scopes: string[] = []
+    for d in probeDefs() {
+        if !includes(capabilityIds, d.text("id")) { continue }
+        for p in d.rows("requiredPermissions") {
+            pid := p.text("id")
+            if pid != "" && !includes(scopes, pid) {
+                scopes.push(pid)
+            }
+        }
+    }
+    return Json {
+        formatLabel: "Access policy scopes",
+        language: "text",
+        document: join(sorted(scopes, compareText), "\n"),
+        instructions: "In the Grafana Cloud portal open Security, Access policies, create a policy with the organization as its realm and these scopes, then add a token to it and paste the token here.",
+        helpLink: Json {
+            label: "Create an access policy",
+            url: "https://grafana.com/docs/grafana-cloud/security-and-account-management/authentication-and-permissions/access-policies/create-access-policies/"
+        }
+    }
+}

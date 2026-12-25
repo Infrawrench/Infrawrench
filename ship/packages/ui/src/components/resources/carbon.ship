@@ -1,0 +1,110 @@
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { findMatches } from "std/regex"
+import { trim, toLower, replace, join, words } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { intensity } from "./factors"
+
+func siteKey(grid: string, region: string) string {
+    raw := toLower(trim(region))
+    if grid == "azure" { return replace(replace(join(words(raw),""),"_",""),"-","") }
+    patterns := Json {
+        gcp: "^([a-z]+-[a-z]+[0-9]+)-[a-z]$",
+        aws: "^([a-z]{2}(-gov)?-[a-z]+-[0-9])[a-z]$",
+        hetzner: "^(.+)-dc[0-9]+$",
+        scaleway: "^([a-z]{2}-[a-z]{3})-[0-9]$",
+        ovh: "^(.+?)-?[0-9]+$"
+    }
+    if !patterns.get(grid).present() { return raw }
+    site := findMatches(patterns.text(grid),"",raw).at(0).at(1)
+    return site.present() ? site.asText() : raw
+}
+
+func powerUsage(grid: string, region: string) number {
+    // Some providers publish per-zone values. Preserve the zone for this
+    // lookup even when several zones share the same electricity grid.
+    overrides := Json {
+        gcp: Json {
+            "us-east4": 1.08, "us-central1": 1.11, "us-central2": 1.11,
+            "europe-west1": 1.09, "europe-west4": 1.07, "europe-north1": 1.09,
+            "asia-east1": 1.12, "asia-southeast1": 1.13
+        },
+        hetzner: Json { ash: 1.54, hil: 1.54, sin: 1.54 },
+        scaleway: Json {
+            "fr-par-1": 1.45, "fr-par-2": 1.16, "fr-par-3": 1.44,
+            "nl-ams-1": 1.38, "nl-ams-2": 1.4, "nl-ams-3": 1.2,
+            "pl-waw-1": 1.5, "pl-waw-2": 1.24, "pl-waw-3": 1.5
+        }
+    }
+    regional := overrides.get(grid)
+    zone := regional.get(toLower(trim(region)))
+    if zone.present() { return zone.asNum() }
+    site := regional.get(siteKey(grid,region))
+    if site.present() { return site.asNum() }
+    fleet := Json { aws: 1.135, gcp: 1.1, azure: 1.185, hetzner: 1.13, ovh: 1.24, scaleway: 1.375 }
+    return fleet.get(grid).present() ? fleet.num(grid) : 1.54
+}
+
+func location(grid: string, region: string) Json {
+    if grid != "auto" {
+        figure := intensity(grid,siteKey(grid,region))
+        if !figure.present() { return jsonValue(null) }
+        return figure.set("grid",grid)
+    }
+    provider := findMatches("^(aws|gcp|azure)-(.+)$","i",region).at(0)
+    if provider.present() { return location(toLower(provider.at(1).asText()),provider.at(2).asText()) }
+    for candidate in ["aws","gcp","azure"] {
+        found := location(candidate,region)
+        if found.present() { return found }
+    }
+    return jsonValue(null)
+}
+
+export func regionKey(hint: Json, fields: Json[]) Json {
+    if hint.get("regionFieldKey").present() { return hint.get("regionFieldKey") }
+    for field in fields {
+        if field.text("kind") == "region-picker" { return field.get("key") }
+    }
+    for field in fields {
+        if includes(["region","zone","location"],field.text("key")) { return field.get("key") }
+    }
+    return hint.get("regionFieldKey")
+}
+
+export func selectedSize(fields: Json[], values: Json, key: string) Json {
+    for field in fields {
+        if field.text("kind") != "size-picker" || field.rows("sizes").length == 0 { continue }
+        if key != "" && field.text("key") != key { continue }
+        id := values.text(field.text("key"))
+        for size in field.rows("sizes") {
+            if size.text("id") == id && id != "" { return size }
+        }
+        break
+    }
+    return jsonValue(null)
+}
+
+export func forecast(hint: Json, fields: Json[], values: Json) Json {
+    if !hint.present() { return jsonValue(null) }
+    size := selectedSize(fields,values,hint.text("sizeFieldKey"))
+    vcpus := size.num("vcpus")
+    if size.get("vcpus").kind() != "number" || vcpus <= 0 || !finite(vcpus) { return jsonValue(null) }
+    region := trim(values.text(regionKey(hint,fields).asText()))
+    if region == "" { return jsonValue(null) }
+    figure := location(hint.text("grid"),region)
+    if !figure.present() { return jsonValue(null) }
+    raw := values.get(hint.text("countFieldKey"))
+    requested := !raw.present() ? 1 : trim(raw.asText()) == "" ? 0 : parseNumber(raw.asText())
+    count := finite(requested) && requested >= 0 ? floor(requested) : 1
+    grid := figure.text("grid")
+    pue := powerUsage(grid,region)
+    idle := grid == "gcp" ? 0.68 : 0.74
+    peak := grid == "gcp" ? 4.11 : grid == "azure" ? 3.54 : 3.5
+    watts := idle + 0.5 * (peak - idle)
+    kwh := vcpus * count * watts * 730 * pue / 1000
+    return Json {
+        vcpus, count, region, grid, pue, kwh,
+        gridIntensity: figure.num("gPerKwh"), gridBasis: figure.text("basis"),
+        gridZone: figure.text("zone"), kgCo2e: kwh * figure.num("gPerKwh") / 1000
+    }
+}

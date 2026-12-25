@@ -1,0 +1,127 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { encodeUrlComponent } from "std/url"
+import { SettingsHost, readSettings, writeSettings } from "./operations"
+import { freezePayload, freezeLoadIssue } from "./freezes/model"
+import { FreezeRows } from "./freezes/Rows"
+
+func FreezeField(label: string, fieldId: string, value: string, hint: string, date: bool, disabled: bool, onInputValue: (v: string) => void) {
+    return (
+        <div class="flex flex-1 min-w-0 flex-col gap-1 pt-2">
+            <span class="text-xs text-on-surface-muted">{label}</span>
+            <input id={fieldId} ariaLabel={label} type={date ? "datetime-local" : "text"} value={value} placeholder={hint}
+                disabled={disabled} onInput={(v) => { onInputValue(v) }}
+                class="w-full px-3 py-1.5 text-sm bg-surface border border-border rounded-lg focus:outline-none focus:border-border-strong" />
+        </div>
+    )
+}
+
+export func FreezesSettingsSection(host: SettingsHost, changed: () => void) {
+    scope := host.scope
+    canWrite := hasOrgPermission(host.grants,"freezes:write")
+    var owner = ""
+    var refresh = 0
+    var requested = ""
+    var rows: Json[] = []
+    var loading = true
+    var loadError = ""
+    var issue = ""
+    var pending = Json {}
+    var creating = false
+    var submitting = false
+    var draft = Json {}
+    var problem = ""
+    if owner != scope {
+        owner = scope; requested = ""
+        rows = []; loading = true; loadError = ""; issue = ""; pending = Json {}
+        creating = false; submitting = false; draft = Json {}; problem = ""
+    }
+    key := scope + "/" + refresh
+    if requested != key {
+        requested = key
+        ticket := key
+        loadError = ""
+        spawn (() => {
+            result := readSettings(host,"/change-freezes")
+            if requested != ticket { return }
+            loading = false
+            loadError = freezeLoadIssue(result)
+            if loadError == "" { rows = result.list() }
+        })()
+    }
+    submit := () => {
+        if owner != scope || !canWrite || !creating || submitting { return }
+        payload := freezePayload(draft)
+        problem = payload.text("error")
+        if problem != "" { return }
+        submitting = true
+        spawn (() => {
+            result := writeSettings(host,"POST","/change-freezes",payload.encode())
+            if owner != scope { return }
+            submitting = false
+            problem = result.text("error")
+            if problem != "" { return }
+            creating = false; draft = Json {}; issue = ""
+            refresh = refresh + 1
+            changed()
+        })()
+    }
+    update := (id: string, ended: bool) => {
+        if owner != scope || !canWrite || id == "" || pending.flag(id) { return }
+        issue = ""
+        pending = pending.set(id,true)
+        path := "/change-freezes/" + encodeUrlComponent(id) + (ended ? "" : "/end")
+        spawn (() => {
+            result := writeSettings(host,ended ? "DELETE" : "POST",path,"")
+            if owner != scope { return }
+            pending = pending.set(id,false)
+            if result.text("error") != "" { issue = result.text("error"); return }
+            refresh = refresh + 1
+            changed()
+        })()
+    }
+    actionStyle := "shrink-0 px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg disabled:opacity-50"
+    return (
+        <div class="flex flex-col w-full min-w-0">
+            <div class="flex w-full gap-4 items-start justify-between mb-6">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <h1 class="text-xl font-semibold">Change Freezes</h1>
+                    <p class="text-sm text-on-surface-muted whitespace-normal">During a freeze, destructive actions (deletes, destructive plugin actions, rollbacks) are blocked for everyone. Admins can override individual actions, and overrides are audit-logged.</p>
+                </div>
+                {canWrite ? (
+                    <button class={actionStyle} disabled={submitting} onClick={() => {
+                        creating = !creating; draft = Json {}; problem = ""
+                    }}>{creating ? "Cancel" : "Declare freeze"}</button>
+                ) : null}
+            </div>
+            {loadError != "" || issue != "" ? (
+                <div class="mb-4 px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg flex gap-3 items-center">
+                    <span role="alert" class="flex-1 whitespace-normal">{issue != "" ? issue : loadError}</span>
+                    {loadError != "" ? <button class="text-info hover:text-info-strong underline" onClick={() => {
+                        loading = true; issue = ""; refresh = refresh + 1
+                    }}>Retry</button> : null}
+                </div>
+            ) : null}
+            {creating && canWrite ? (
+                <div class="flex flex-col gap-3 mb-6 border border-border rounded-xl p-4 bg-surface-raised/50">
+                    <div class="flex gap-3">
+                        <FreezeField label="Name" fieldId="freeze-title" value={draft.text("name")} hint="Holiday freeze" date={false} disabled={submitting} onInputValue={(v: string) => { draft = draft.set("name",v) }} />
+                        <FreezeField label="Reason (optional)" fieldId="freeze-reason" value={draft.text("reason")} hint="No production changes over the holidays." date={false} disabled={submitting} onInputValue={(v: string) => { draft = draft.set("reason",v) }} />
+                    </div>
+                    <div class="flex gap-3">
+                        <FreezeField label="Starts (optional, defaults to now)" fieldId="freeze-start" value={draft.text("startsAt")} hint="" date={true} disabled={submitting} onInputValue={(v: string) => { draft = draft.set("startsAt",v) }} />
+                        <FreezeField label="Ends (optional, open-ended if blank)" fieldId="freeze-end" value={draft.text("endsAt")} hint="" date={true} disabled={submitting} onInputValue={(v: string) => { draft = draft.set("endsAt",v) }} />
+                    </div>
+                    {problem != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{problem}</span> : null}
+                    <button class={actionStyle + " self-end"} disabled={submitting} onClick={submit}>{submitting ? "Declaring…" : "Declare freeze"}</button>
+                </div>
+            ) : null}
+            {loading ? (
+                <span role="status" class="text-sm text-on-surface-faint">Loading…</span>
+            ) : rows.length > 0 ? (
+                <FreezeRows rows={rows} canWrite={canWrite} pending={pending} onAction={update} />
+            ) : loadError == "" ? (
+                <p class="text-sm text-on-surface-muted whitespace-normal">No freeze windows yet. Declare one before a holiday weekend, a big launch, or an incident review to keep destructive changes out of production.</p>
+            ) : null}
+        </div>
+    )
+}

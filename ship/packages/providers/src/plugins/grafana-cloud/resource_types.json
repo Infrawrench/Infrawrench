@@ -1,0 +1,1168 @@
+[
+  {
+    "id": "organization",
+    "description": "The Grafana Cloud organization the access policy token belongs to: its plan and this month's bill by product and by stack. The Metrics tab charts the monthly bill by product.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "trial",
+        "label": "Trial",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trialEndsAt",
+        "label": "Trial Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contractType",
+        "label": "Contract",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Billed This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackCount",
+        "label": "Stacks",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "metricsSeries",
+        "label": "Metrics Series",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "metricsSeriesIncluded"
+          },
+          "unit": "series",
+          "cycle": {
+            "period": "monthly",
+            "startField": "billingPeriodStart",
+            "endField": "billingPeriodEnd"
+          },
+          "label": "Included metrics series"
+        }
+      },
+      {
+        "key": "metricsSeriesIncluded",
+        "label": "Metrics Series Included",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logsIngestedGb",
+        "label": "Logs Ingested (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "logsIncludedGb"
+          },
+          "unit": "GB",
+          "cycle": {
+            "period": "monthly",
+            "startField": "billingPeriodStart",
+            "endField": "billingPeriodEnd"
+          },
+          "label": "Included logs"
+        }
+      },
+      {
+        "key": "logsIncludedGb",
+        "label": "Logs Included (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grafanaUsers",
+        "label": "Grafana Users",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "grafanaUsersIncluded"
+          },
+          "unit": "users",
+          "cycle": {
+            "period": "monthly",
+            "startField": "billingPeriodStart",
+            "endField": "billingPeriodEnd"
+          },
+          "label": "Included Grafana users"
+        }
+      },
+      {
+        "key": "grafanaUsersIncluded",
+        "label": "Grafana Users Included",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodStart",
+        "label": "Billing Period Start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodEnd",
+        "label": "Billing Period End",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Organization Slug",
+        "sensitive": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stack",
+    "apiDocsUrl": "https://grafana.com/docs/grafana-cloud/developer-resources/api-reference/cloud-api/#create-stack",
+    "description": "A Grafana Cloud stack: a hosted Grafana with metrics, logs, traces and profiles backends in one region. Create, rename, relabel, restart or delete it, and chart active series, ingest and discarded samples. Connect it with a service account token to list dashboards, alert rules, contact points and data sources; add a Synthetic Monitoring token to list checks.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "displayName": "Stack",
+    "pluralDisplayName": "Stacks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Display name of the stack."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs, for example team=platform, env=prod. Up to 10."
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "While on, the stack cannot be deleted."
+      },
+      {
+        "key": "serviceAccountToken",
+        "label": "Service Account Token",
+        "kind": "password",
+        "required": false,
+        "description": "A service account token (glsa_…) from this stack's Administration, Service accounts page. Lets Infrawrench list the stack's dashboards, alert rules, contact points and data sources. Admin role for everything, Viewer for dashboards and data sources only. Or use Connect stack to create one."
+      },
+      {
+        "key": "syntheticMonitoringToken",
+        "label": "Synthetic Monitoring Access Token",
+        "kind": "password",
+        "required": false,
+        "description": "An access token from this stack's Testing & synthetics, Synthetics, Config page. Lets Infrawrench list and toggle the stack's synthetic checks."
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "regionName",
+        "label": "Region Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Grafana Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dashboards",
+        "label": "Dashboards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alerts",
+        "label": "Alerts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeUsers",
+        "label": "Active Users",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeSeries",
+        "label": "Active Series",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logsUsage",
+        "label": "Logs Usage (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tracesUsage",
+        "label": "Traces Usage (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "profilesUsage",
+        "label": "Profiles Usage (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connected",
+        "label": "Connected",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Grafana URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "prometheusUrl",
+        "label": "Prometheus URL",
+        "sensitive": false
+      },
+      {
+        "key": "prometheusUser",
+        "label": "Prometheus User ID",
+        "sensitive": false
+      },
+      {
+        "key": "lokiUrl",
+        "label": "Loki URL",
+        "sensitive": false
+      },
+      {
+        "key": "lokiUser",
+        "label": "Loki User ID",
+        "sensitive": false
+      },
+      {
+        "key": "tempoUrl",
+        "label": "Tempo URL",
+        "sensitive": false
+      },
+      {
+        "key": "tempoUser",
+        "label": "Tempo User ID",
+        "sensitive": false
+      },
+      {
+        "key": "pyroscopeUrl",
+        "label": "Pyroscope URL",
+        "sensitive": false
+      },
+      {
+        "key": "alertmanagerUrl",
+        "label": "Alertmanager URL",
+        "sensitive": false
+      },
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stack-plugin",
+    "description": "A plugin installed on a stack from the Grafana catalog. Update it to the latest version or uninstall it.",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "stack",
+        "targetTypeId": "stack",
+        "label": "installed on"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Installed Plugin",
+    "pluralDisplayName": "Installed Plugins",
+    "fields": [
+      {
+        "key": "pluginName",
+        "label": "Plugin",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "pluginSlug",
+        "label": "Plugin ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updateAvailable",
+        "label": "Update Available",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "installedAt",
+        "label": "Installed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "access-policy",
+    "description": "A Grafana Cloud access policy: a named set of scopes on the org or on particular stacks, which tokens are minted from. Rename it, turn it off and on, or delete it with its tokens.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Access Policy",
+    "pluralDisplayName": "Access Policies",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive"],
+        "description": "An inactive policy's tokens are rejected until it is turned back on."
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "realms",
+        "label": "Applies To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedSubnets",
+        "label": "Allowed Subnets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "access-policy-token",
+    "description": "A token minted from an access policy. Grafana only shows the secret once, so this is metadata: expiry, first and last use. Rename it or revoke it.",
+    "dependsOn": [
+      {
+        "fieldKey": "policyId",
+        "targetTypeId": "access-policy",
+        "label": "minted from"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expires"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "secret",
+    "displayName": "Access Policy Token",
+    "pluralDisplayName": "Access Policy Tokens",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "policyName",
+        "label": "Access Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policyId",
+        "label": "Access Policy ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "firstUsedAt",
+        "label": "First Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "member",
+    "description": "A member of the Grafana Cloud organization. Change their org role or remove them.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Admin", "Editor", "Viewer", "None"],
+        "description": "Org role on grafana.com. Stack roles are managed inside each stack."
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mfaEnabled",
+        "label": "MFA",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "joinedAt",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A dashboard on a connected stack. Open it in Grafana or delete it.",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "stack",
+        "targetTypeId": "stack",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "starred",
+        "label": "Starred",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uid",
+        "label": "UID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alert-rule",
+    "description": "A Grafana-managed alert rule on a connected stack. Pause and resume it, or delete it.",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "stack",
+        "targetTypeId": "stack",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "search",
+    "displayName": "Alert Rule",
+    "pluralDisplayName": "Alert Rules",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleGroup",
+        "label": "Evaluation Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingPeriod",
+        "label": "Pending Period",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "noDataState",
+        "label": "No Data State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "execErrState",
+        "label": "Error State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "summary",
+        "label": "Summary",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provenance",
+        "label": "Provisioned By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uid",
+        "label": "UID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "contact-point",
+    "description": "Where a connected stack's alert notifications go: an integration such as email, Slack, PagerDuty or a webhook. One row per integration.",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "stack",
+        "targetTypeId": "stack",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Contact Point",
+    "pluralDisplayName": "Contact Points",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Integration",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "disableResolveMessage",
+        "label": "Resolved Messages Off",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provenance",
+        "label": "Provisioned By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uid",
+        "label": "UID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "datasource",
+    "description": "A data source configured on a connected stack. Test its connection, open it in Grafana, or delete it.",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "stack",
+        "targetTypeId": "stack",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "Data Source",
+    "pluralDisplayName": "Data Sources",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "access",
+        "label": "Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readOnly",
+        "label": "Read-Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grafanaUrl",
+        "label": "Grafana URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uid",
+        "label": "UID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "synthetic-check",
+    "description": "A Synthetic Monitoring check on a stack that has a Synthetic Monitoring access token. Turn it off and on, or delete it.",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "stack",
+        "targetTypeId": "stack",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "search",
+    "displayName": "Synthetic Check",
+    "pluralDisplayName": "Synthetic Checks",
+    "fields": [
+      {
+        "key": "job",
+        "label": "Job",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frequencySeconds",
+        "label": "Frequency (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeoutSeconds",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "probes",
+        "label": "Probes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checkId",
+        "label": "Check ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

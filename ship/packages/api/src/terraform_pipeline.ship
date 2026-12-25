@@ -1,0 +1,170 @@
+import { embed } from "std/embed"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { contains, join, len, replace, split, startsWith, substring, toLower, trim, trimEndChars, trimStart } from "std/str"
+
+// The CI pipeline a Terraform workspace runs. It is written here and never
+// read from the repository, so nobody who can push can change an apply. It
+// names secrets and never holds one, and nothing of the workspace is written
+// into its script: every value reaches it through the environment.
+
+const TOKEN_SECRET = "IW_GIT_JOB_TOKEN"
+const CACHE = "/root/.cache/infrawrench-terraform"
+const APPLY = "\"$tf\" apply -input=false -no-color -lock-timeout=\"$IW_TF_LOCK_TIMEOUT\" \"$out/tfplan\""
+
+export func tokenSecret() string { return TOKEN_SECRET }
+
+// The releases a run may download, the default of each product first, with the
+// SHA-256 of their Linux archives from the publishers' own lists.
+const RELEASES = [
+    ["terraform", "1.15.8", "d25ce7b6902013ad905db3d2eab0be4cd905887fe88b81a6171b8d5503c31f3d", "8891e9dcedc9e3b8950bc6af9d4d8af1f4cfade3062f53b9dc403a89f6ce8c9c"],
+    ["terraform", "1.17.2", "e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b", "858e08c181a76b6b223e8c767a8e983922eebe2d062db949a2de66ce040c368c"],
+    ["opentofu", "1.13.10", "c1f0d6b34d8328f963d3b1ad10896fae30a6c6890596190ffef477dab991090f", "e8febf96590c59f40bda6a3ea152847eebea8ec5efe7a39ba1d53a979e230cb3"]
+]
+
+export struct Pipeline {
+    text: string
+    // Why the workspace's settings make no pipeline, or "".
+    problem: string
+}
+
+export struct PipelineInput {
+    // "plan" or "apply".
+    kind: string
+    workspace: string
+    rootPath: string
+    stateUrl: string
+    planUrl: string
+    product: string
+    version: string
+    // The branch whose merges apply.
+    branch: string
+    connections: string[]
+    secretFiles: string[]
+    variables: Json
+    // Variable to the name of the CI secret it is read from.
+    secretVariables: Json
+}
+
+// The release for a workspace's choice, or an empty list. A version that is
+// not pinned is said, never replaced by a near one.
+func releaseFor(product: string, version: string) string[] {
+    var wanted = trim(version)
+    if startsWith(wanted, "=") || startsWith(wanted, "v") { wanted = trimStart(substring(wanted, 1, len(wanted))) }
+    for r in RELEASES { if r[0] == product && (trim(version) == "" || r[1] == wanted) { return r } }
+    return []
+}
+
+func versionsOf(product: string) string {
+    var out: string[] = []
+    for r in RELEASES { if r[0] == product { out.push(r[1]) } }
+    return join(out, ", ")
+}
+
+func quoted(text: string) string { return jsonValue(text).encode() }
+
+// Plain only where no YAML reader could take it for anything but text.
+func scalar(text: string) string {
+    words := ["true", "false", "yes", "no", "on", "off", "null", "y", "n"]
+    return testPattern("^[A-Za-z_][A-Za-z0-9_./-]*$", "", text) && !includes(words, toLower(text)) ? text : quoted(text)
+}
+
+func isName(text: string) bool { return testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", text) }
+
+func pathFits(path: string) bool {
+    if !testPattern("^[A-Za-z0-9._/-]+$", "", path) { return false }
+    for part in split(path, "/") { if part == "" || part == "." || part == ".." { return false } }
+    return true
+}
+
+func addressFits(url: string) bool { return testPattern("^https?://[^\\s\"'`$\\\\/?#@]+(/[^\\s\"'`$\\\\?#]*)?$", "i", url) }
+
+func problemsOf(input: PipelineInput) string[] {
+    var out: string[] = []
+    if !testPattern("^[a-z0-9][a-z0-9_-]{0,62}$", "", input.workspace) { out.push("The workspace name is not valid.") }
+    if input.rootPath != "" && !pathFits(input.rootPath) { out.push("The root path is not valid.") }
+    if !addressFits(input.stateUrl) { out.push("The state URL is not a plain http(s) URL.") }
+    if !addressFits(input.planUrl) { out.push("The plan URL is not a plain http(s) URL.") }
+    if !testPattern("^[A-Za-z0-9._/][A-Za-z0-9._/-]*$", "", input.branch) { out.push("The default branch name is not valid.") }
+    for name in input.connections { if name == "" || len(name) > 256 || testPattern("[\\n\\r]", "", name) || contains(name, "${{") { out.push("The connection name " + quoted(name) + " is not valid.") } }
+    if input.connections.length > 16 { out.push("A job is lent at most 16 connections.") }
+    for path in input.secretFiles { if !pathFits(path) { out.push("The secret file " + quoted(path) + " is not a path in the repository.") } }
+    if input.secretFiles.length > 32 { out.push("A job is lent at most 32 secret files.") }
+    for name in input.variables.keys() {
+        if !isName(name) { out.push("The variable name " + quoted(name) + " is not valid.") }
+        // The runners would read an expression in it.
+        if contains(input.variables.text(name), "${{") { out.push("The variable " + name + " holds an expression.") }
+    }
+    for name in input.secretVariables.keys() {
+        if !isName(name) { out.push("The variable name " + quoted(name) + " is not valid.") }
+        if !isName(input.secretVariables.text(name)) { out.push("The secret name " + quoted(input.secretVariables.text(name)) + " is not valid.") }
+    }
+    return out
+}
+
+func listed(out: string[], name: string, items: string[]) void {
+    if items.length == 0 { return }
+    out.push("    " + name + ":")
+    for item in items { out.push("      - " + scalar(item)) }
+}
+
+func environment(input: PipelineInput, release: string[]) Json {
+    var env = Json {
+        TF_HTTP_ADDRESS: input.stateUrl,
+        TF_HTTP_LOCK_ADDRESS: input.stateUrl + "/lock",
+        TF_HTTP_UNLOCK_ADDRESS: input.stateUrl + "/lock",
+        TF_HTTP_LOCK_METHOD: "POST",
+        TF_HTTP_UNLOCK_METHOD: "DELETE",
+        TF_HTTP_USERNAME: "infrawrench-ci",
+        TF_HTTP_PASSWORD: "${{ secrets." + TOKEN_SECRET + " }}",
+        TF_IN_AUTOMATION: "1",
+        TF_INPUT: "0",
+        CHECKPOINT_DISABLE: "1",
+        IW_TF_PRODUCT: release[0],
+        IW_TF_VERSION: release[1],
+        IW_TF_SHA256_AMD64: release[2],
+        IW_TF_SHA256_ARM64: release[3],
+        IW_TF_CACHE: CACHE,
+        IW_TF_PLAN_URL: input.planUrl,
+        IW_TF_LOCK_TIMEOUT: "10m"
+    }
+    for name in input.variables.keys() { env = env.set("TF_VAR_" + name, jsonValue(input.variables.text(name))) }
+    for name in input.secretVariables.keys() { env = env.set("TF_VAR_" + name, jsonValue("${{ secrets." + input.secretVariables.text(name) + " }}")) }
+    return env
+}
+
+export func workspacePipeline(input: PipelineInput) Pipeline {
+    release := releaseFor(input.product, input.version)
+    if release.length == 0 { return Pipeline { text: "", problem: input.product + " " + input.version + " has no pinned release here. Choose one of " + versionsOf(input.product) + ", or leave the version empty." } }
+    problems := problemsOf(input)
+    if problems.length > 0 { return Pipeline { text: "", problem: join(problems, " ") } }
+    plans := input.kind == "plan"
+    var out = ["name: " + scalar("Terraform " + input.kind + ": " + input.workspace), "on:"]
+    if plans { out.push("  pull-request: {}") } else { for line in ["  push:", "    branches:", "      - " + scalar(input.branch)] { out.push(line) } }
+    // One apply of a workspace at a time, never cancelled half way. A newer
+    // commit's plan replaces the older one of the same page.
+    group := "terraform-" + input.workspace + (plans ? "-plan-${{ pull-request.number }}-${{ commit.branch }}" : "-apply")
+    for line in [
+        "  manual: {}",
+        "concurrency:",
+        "  group: " + scalar(group),
+        "  cancel-in-progress: " + (plans ? "true" : "false"),
+        "jobs:",
+        "  " + input.kind + ":",
+        "    name: " + scalar((plans ? "Plan " : "Apply ") + input.workspace),
+        "    platform: linux",
+        "    cwd: " + scalar(input.rootPath == "" ? "/app" : "/app/" + input.rootPath),
+        "    timeout: \"60m\"",
+        "    memory: \"4GiB\""
+    ] { out.push(line) }
+    listed(out, "connections", input.connections)
+    listed(out, "secret-files", input.secretFiles)
+    out.push("    env:")
+    env := environment(input, release)
+    for name in env.keys() { out.push("      " + name + ": " + scalar(env.text(name))) }
+    for line in ["    cache:", "      key: " + scalar("infrawrench-terraform-" + release[0] + "-" + release[1]), "      paths:", "        - " + scalar(CACHE), "    run: |"] { out.push(line) }
+    script := trimEndChars(embed<string>("./terraform_plan.sh"), "\n") + "\n\n" + (plans ? "" : APPLY + "\n\n") + "rm -rf \"$out\""
+    for line in split(script, "\n") { out.push(line == "" ? "" : "      " + line) }
+    return Pipeline { text: join(out, "\n") + "\n", problem: "" }
+}

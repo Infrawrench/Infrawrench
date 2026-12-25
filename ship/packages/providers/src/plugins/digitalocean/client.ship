@@ -1,0 +1,1800 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import {
+    contains, indexOf, join, lastIndexOf, len, split, substring, trim
+} from "std/str"
+import { finite, fixed, floor } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    buildCostEstimate,
+    joinSubtitle,
+    labeledFieldItems,
+    renderDnsRecordSidebar,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { SecretHostServices, ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    typedDeleteS3Object,
+    typedGetS3BucketPolicy,
+    typedListS3Objects,
+    typedMakeS3Folder,
+    typedPutS3BucketPolicy,
+    typedSignedS3Fetch,
+    typedUploadS3Object
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+import {
+    doApiConfig,
+    doDelete,
+    doExternalRequest,
+    doGet,
+    doGetAll,
+    doPatch,
+    doPost,
+    doPut,
+    failedWithStatus,
+    idSegment,
+    pickerOpts,
+    tailExternalId
+} from "./api"
+import { spacesRegions } from "./constants"
+import { doStatusDot } from "./status_dots"
+import { fetchDoQuotas } from "./quotas"
+import { fetchDoCostData } from "./cost_data"
+import { fetchDoPriceCatalog } from "./price_catalog"
+import {
+    doCiListTagged,
+    doCiPreflight,
+    doCiStart,
+    doCiStatus,
+    doCiTeardown
+} from "./ci_executor"
+import { fetchDoksStatusMessages, fetchDropletInsightsLogs } from "./insights_logs"
+import { fetchDoMetricSeries } from "./metric_series"
+import { isServiceTypeId } from "./service_listers"
+import {
+    countDataSources,
+    listDoResources,
+    listSpacesBuckets,
+    mapDroplet
+} from "./resource_listers"
+import {
+    applyDoAppSpec,
+    deleteDoServiceResource,
+    enrichDoServiceDetail,
+    executeDoServiceCommand,
+    fetchDoAppLogs,
+    fetchDoServiceMetrics,
+    getDoAppSpec,
+    invokeDoServiceAction,
+    updateDoServiceResource
+} from "./service_ops"
+import {
+    invokeDropletAction,
+    invokeReservedIpAction,
+    invokeVolumeAction
+} from "./actions"
+import { enrichDoDetail } from "./enrich_detail"
+import { executeDoNoSqlCommand, runDoChatEvents } from "./nosql_console"
+import { estimateDoDatabaseMonthlyPrice } from "./create_database"
+import { doCreateResource, doGetCreateConfig } from "./create_handlers"
+import { applyDropletDetail } from "./render_droplet"
+import {
+    applyGenAiAgentDetail,
+    applyGenAiKnowledgeBaseDetail,
+    applyGenAiModelRouterDetail
+} from "./render_genai"
+import {
+    applyAppDetail,
+    applyAutoscalePoolDetail,
+    applyCdnEndpointDetail,
+    applyFirewallDetail,
+    applyLoadBalancerDetail,
+    applyUptimeCheckDetail,
+    applyVpcNatGatewayDetail
+} from "./render_services"
+import {
+    applyDatabaseUserDetail,
+    applyImageDetail,
+    applyManagedDatabaseDetail,
+    applyNfsShareDetail,
+    applyReservedIpDetail,
+    applySnapshotDetail,
+    applyVolumeDetail,
+    renderDnsRecordDetail,
+    renderDomainDetail
+} from "./render_other"
+
+func firstAuthorityEnd(remainder: string) number {
+    var i = 0
+    n := len(remainder)
+    for i < n {
+        ch := substring(remainder, i, i + 1)
+        if ch == "/" || ch == "?" || ch == "#" { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+export func ensureUriCredentials(uri: string, user: string, password: string) string {
+    if uri == "" || (user == "" && password == "") { return uri }
+    matches := findMatches("^([a-z][a-z0-9+.-]*://)(.*)$", "i", uri).list()
+    if matches.length == 0 || matches[0].list().length < 3 { return uri }
+    scheme := matches[0].list()[1].asText()
+    remainder := matches[0].list()[2].asText()
+    authEnd := firstAuthorityEnd(remainder)
+    authority := authEnd < 0 ? remainder : substring(remainder, 0, authEnd)
+    tail := authEnd < 0 ? "" : substring(remainder, authEnd, len(remainder))
+    atIdx := lastIndexOf(authority, "@")
+    userinfo := atIdx < 0 ? "" : substring(authority, 0, atIdx)
+    host := atIdx < 0 ? authority : substring(authority, atIdx + 1, len(authority))
+    colonIdx := indexOf(userinfo, ":")
+    if colonIdx >= 0 && len(userinfo) > colonIdx + 1 { return uri }
+    encodedUser := user != "" ? encodeUrlComponent(user) : ""
+    encodedPass := password != "" ? encodeUrlComponent(password) : ""
+    return scheme + encodedUser + ":" + encodedPass + "@" + host + tail
+}
+
+export func uriHasPassword(uri: string) bool {
+    if uri == "" { return false }
+    matches := findMatches("^[a-z][a-z0-9+.-]*://(.*)$", "i", uri).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return false }
+    remainder := matches[0].list()[1].asText()
+    authEnd := firstAuthorityEnd(remainder)
+    authority := authEnd < 0 ? remainder : substring(remainder, 0, authEnd)
+    atIdx := lastIndexOf(authority, "@")
+    if atIdx < 0 { return false }
+    userinfo := substring(authority, 0, atIdx)
+    colonIdx := indexOf(userinfo, ":")
+    return colonIdx >= 0 && len(userinfo) > colonIdx + 1
+}
+
+func parseMemoryGbFromSlug(slug: string) number {
+    matches := findMatches("(\\d+)gb", "i", slug).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return 0 }
+    parsed := readJson(matches[0].list()[1].asText())
+    return parsed.kind() == "number" ? parsed.asNum() : 0
+}
+
+func parseOptionalNum(raw: Json) Json {
+    if !raw.exists() || !raw.present() { return jsonValue(null) }
+    if raw.kind() == "number" { return finite(raw.asNum()) ? raw : jsonValue(null) }
+    t := trim(raw.asText())
+    if t == "" { return jsonValue(null) }
+    p := readJson(t)
+    return p.kind() == "number" && finite(p.asNum()) ? p : jsonValue(null)
+}
+
+export func createDigitalOceanClient(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices
+) PluginClient | null {
+    return createDigitalOceanClientWithSecrets(credentials, resourceTypes, services, secretsOf(services))
+}
+
+export func createDigitalOceanClientWithSecrets(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secrets: SecretHostServices
+) PluginClient | null {
+    token := credentials.text("apiToken")
+    if token == "" {
+        return null
+    }
+    http := httpOf(services)
+    cfg := doApiConfig(token)
+
+    spacesBucketRegions := dict<string>()
+    catalogCache := dict<Json>()
+    playgroundKeyCache := dict<string>()
+    var projectUrnMap = dict<string>()
+    var projectUrnExpiresAt = 0
+
+    getProjectUrnMap := () => {
+        nowMs := now()
+        if projectUrnExpiresAt > nowMs {
+            return projectUrnMap
+        }
+        nextMap := dict<string>()
+        projRes := doGetAll(cfg, http, "/projects", "projects", Json {})
+        if projRes.flag("ok") {
+            for p in projRes.rows("items") {
+                pid := p.text("id")
+                seg := idSegment(pid)
+                if !seg.flag("ok") { continue }
+                rRes := doGetAll(cfg, http, "/projects/" + seg.text("value") + "/resources", "resources", Json {})
+                if rRes.flag("ok") {
+                    for r in rRes.rows("items") {
+                        urn := r.text("urn")
+                        if urn != "" { nextMap.put(urn, pid) }
+                    }
+                }
+            }
+        }
+        projectUrnMap = nextMap
+        projectUrnExpiresAt = nowMs + 5000
+        return projectUrnMap
+    }
+
+    listSpacesForEnrich := (accountId: string) => {
+        return listSpacesBuckets(credentials, http, accountId, getProjectUrnMap(), spacesBucketRegions)
+    }
+
+    listSpacesOrigins := () => {
+        res := listSpacesBuckets(credentials, http, "", getProjectUrnMap(), spacesBucketRegions)
+        var origins: string[] = []
+        if res.flag("ok") {
+            for b in res.rows("items") {
+                ext := b.text("externalId")
+                reg := b.get("fields").text("region")
+                if ext != "" && reg != "" {
+                    origins.push(ext + "." + reg + ".digitaloceanspaces.com")
+                }
+            }
+        }
+        return origins
+    }
+
+    loadList := (typeId: string, accountId: string) => {
+        return listDoResources(cfg, credentials, http, typeId, accountId, getProjectUrnMap, spacesBucketRegions)
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        externalId := tailExternalId(resourceId)
+        if typeId == "droplet" && externalId != "" {
+            seg := idSegment(externalId)
+            if seg.flag("ok") {
+                dRes := doGet(cfg, http, "/droplets/" + seg.text("value"), Json {})
+                if dRes.flag("ok") {
+                    pmap := getProjectUrnMap()
+                    return Json { ok: true, item: mapDroplet(dRes.get("body").get("droplet"), accountId, pmap) }
+                }
+                if !failedWithStatus(dRes, [404]) { return dRes }
+            }
+        }
+
+        if typeId == "spaces-bucket" && externalId != "" {
+            accessKeyId := credentials.text("spacesAccessKeyId")
+            secretAccessKey := credentials.text("spacesSecretAccessKey")
+            if accessKeyId != "" && secretAccessKey != "" {
+                cachedReg := spacesBucketRegions.getOr(externalId, "")
+                var probeRegions: string[] = []
+                if cachedReg != "" { probeRegions.push(cachedReg) }
+                for r in spacesRegions() {
+                    if r != cachedReg { probeRegions.push(r) }
+                }
+                for region in probeRegions {
+                    url := "https://" + externalId + "." + region + ".digitaloceanspaces.com/"
+                    headRes := typedSignedS3Fetch(Json {
+                        accessKey: accessKeyId,
+                        secretKey: secretAccessKey,
+                        region,
+                        method: "HEAD",
+                        url
+                    }, http)
+                    if headRes.flag("ok") {
+                        spacesBucketRegions.put(externalId, region)
+                        pmap := getProjectUrnMap()
+                        pid := pmap.getOr("do:space:" + externalId, "")
+                        nowStr := isoFromMillis(now())
+                        var inst = Json {
+                            id: accountId + ":spaces-bucket:" + externalId,
+                            pluginId: "digitalocean",
+                            resourceTypeId: "spaces-bucket",
+                            accountId,
+                            displayName: externalId,
+                            fields: Json { name: externalId, region, accessControl: "private" },
+                            resolvedOutputs: Json { endpoint: "https://" + externalId + "." + region + ".digitaloceanspaces.com" },
+                            secretStates: [],
+                            externalId,
+                            createdAt: nowStr,
+                            updatedAt: nowStr
+                        }
+                        if pid != "" { inst = inst.set("parentResourceId", jsonValue(accountId + ":project:" + pid)) }
+                        return Json { ok: true, item: inst }
+                    }
+                }
+            }
+        }
+
+        allRes := loadList(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, error: "DigitalOcean plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    getSpacesConfig := (bucket: string) => {
+        accessKey := credentials.text("spacesAccessKeyId")
+        secretKey := credentials.text("spacesSecretAccessKey")
+        if accessKey == "" || secretKey == "" {
+            return Json {
+                ok: false,
+                error: "DigitalOcean plugin: Spaces storage requires S3-compatible credentials (\"spacesAccessKeyId\" and \"spacesSecretAccessKey\"). Generate these in the DigitalOcean console under API > Spaces Keys."
+            }
+        }
+        var region = spacesBucketRegions.getOr(bucket, "")
+        if region == "" {
+            sRegs := spacesRegions()
+            probeRegion := sRegs.length > 0 ? sRegs[0] : "nyc3"
+            probeRes := typedSignedS3Fetch(Json {
+                accessKey,
+                secretKey,
+                region: probeRegion,
+                method: "HEAD",
+                url: "https://" + bucket + "." + probeRegion + ".digitaloceanspaces.com/"
+            }, http)
+            reported := probeRes.get("headers").text("x-amz-bucket-region")
+            region = reported != "" ? reported : probeRegion
+            spacesBucketRegions.put(bucket, region)
+        }
+        return Json {
+            ok: true,
+            s3Cfg: Json {
+                accessKey,
+                secretKey,
+                region,
+                host: region + ".digitaloceanspaces.com"
+            }
+        }
+    }
+
+    resolveCaCertificate := (clusterId: string) => {
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { return seg }
+        caRes := doGet(cfg, http, "/databases/" + seg.text("value") + "/ca", Json {})
+        if !caRes.flag("ok") { return caRes }
+        raw := caRes.get("body").get("ca").text("certificate")
+        if contains(raw, "-----BEGIN") {
+            return Json { ok: true, value: raw }
+        }
+        decoded := fromBase64(raw)
+        if decoded.present() && decoded.validUtf8() {
+            return Json { ok: true, value: decoded.text() }
+        }
+        return Json { ok: true, value: raw }
+    }
+
+    findMintedDatabaseUser := (clusterId: string, accountId: string) => {
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { return jsonValue(null) }
+        uRes := doGet(cfg, http, "/databases/" + seg.text("value") + "/users", Json {})
+        if !uRes.flag("ok") { return jsonValue(null) }
+        for u in uRes.get("body").rows("users") {
+            uname := u.text("name")
+            if uname == "" { continue }
+            uid := accountId + ":db-user:" + clusterId + ":" + uname
+            var found = Json {}
+            for field in ["password", "accessCert", "accessKey"] {
+                kept := readKept(secrets, uid, field)
+                if !kept.flag("ok") { return Json { problem: kept.text("error") } }
+                found = found.set(field, kept.get("value"))
+            }
+            pw := found.text("password")
+            cert := found.text("accessCert")
+            key := found.text("accessKey")
+            if pw != "" || (cert != "" && key != "") {
+                var out = Json { name: uname, password: pw }
+                if cert != "" { out = out.set("accessCert", jsonValue(cert)) }
+                if key != "" { out = out.set("accessKey", jsonValue(key)) }
+                return out
+            }
+        }
+        return jsonValue(null)
+    }
+
+    doksNodeHourlyRates := (clusterId: string) => {
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { return "" }
+        cRes := doGet(cfg, http, "/kubernetes/clusters/" + seg.text("value"), Json {})
+        if !cRes.flag("ok") { return "" }
+        sRes := doGetAll(cfg, http, "/sizes", "sizes", pickerOpts())
+        if !sRes.flag("ok") { return "" }
+        used := dict<bool>()
+        for pool in cRes.get("body").get("kubernetes_cluster").rows("node_pools") {
+            slug := pool.text("size")
+            if slug != "" { used.put(slug, true) }
+        }
+        if used.keys().length == 0 { return "" }
+        var byType = Json {}
+        var count = 0
+        for sz in sRes.rows("items") {
+            slug := sz.text("slug")
+            price := sz.num("price_hourly")
+            if used.has(slug) && finite(price) && price > 0 {
+                byType = byType.set(slug, jsonValue(price))
+                count = count + 1
+            }
+        }
+        if count == 0 { return "" }
+        return Json {
+            currency: "USD",
+            source: "billed",
+            byInstanceType: byType,
+            byNodeName: Json {}
+        }.encode()
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := loadList(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOne(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        externalId := tailExternalId(resourceId)
+
+        if outputKey == "nodeHourlyRates" {
+            if typeId != "doks-cluster" { return ClientReply.Ok(jsonValue("")) }
+            return ClientReply.Ok(jsonValue(doksNodeHourlyRates(externalId)))
+        }
+
+        if typeId == "doks-cluster" && outputKey == "kubeconfig" {
+            seg := idSegment(externalId)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            path := "/kubernetes/clusters/" + seg.text("value") + "/kubeconfig"
+            res := doExternalRequest(
+                http,
+                "GET",
+                cfg.text("baseUrl") + path,
+                path,
+                Json { Authorization: "Bearer " + token, Accept: "application/yaml" },
+                "",
+                "text"
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("body")))
+        }
+
+        if typeId == "managed-database" {
+            seg := idSegment(externalId)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            dbRes := doGet(cfg, http, "/databases/" + seg.text("value"), Json {})
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            db := dbRes.get("body").get("database")
+            conn := db.get("connection")
+            engine := db.text("engine")
+
+            if outputKey == "connectionString" {
+                if engine == "kafka" {
+                    host := conn.text("host")
+                    port := conn.text("port")
+                    authority := host != "" && port != "" ? host + ":" + port : host
+                    if authority == "" {
+                        return ClientReply.Err("DigitalOcean returned no broker endpoint (host/port) for this Kafka cluster.", 0)
+                    }
+                    minted := findMintedDatabaseUser(externalId, accountId)
+                    if minted.text("problem") != "" { return ClientReply.Err(minted.text("problem"), 0) }
+                    hasMintedPw := minted.present() && minted.text("password") != ""
+                    user := hasMintedPw ? minted.text("name") : conn.text("user")
+                    password := hasMintedPw ? minted.text("password") : conn.text("password")
+                    if user != "" && password != "" {
+                        caRes := resolveCaCertificate(externalId)
+                        ca := caRes.flag("ok") ? caRes.text("value") : ""
+                        qs := "sasl=scram-sha-256&ssl=true"
+                        if ca != "" {
+                            qs = qs + "&ssl_ca=" + encodeUrlComponent(utf8(ca).base64())
+                        }
+                        return ClientReply.Ok(jsonValue("kafka://" + encodeUrlComponent(user) + ":" + encodeUrlComponent(password) + "@" + authority + "?" + qs))
+                    }
+                    hadCertOnly := minted.present() && minted.text("accessCert") != "" && minted.text("accessKey") != ""
+                    if hadCertOnly {
+                        return ClientReply.Err("This Kafka user was created with an mTLS certificate but no SASL password, so Infrawrench can't connect: DigitalOcean serves mTLS on a separate port it doesn't expose via the API. Regenerate your DO API token with the `database:view_credentials` scope ticked (it's NOT in “Full Access” by default), then click “Make connection user” again so DO returns the SASL password.", 0)
+                    }
+                    return ClientReply.Err("DigitalOcean doesn't expose a password for this Kafka cluster. Click “Make connection user” on the cluster detail page. With the `database:view_credentials` token scope, Infrawrench captures the SASL password.", 0)
+                }
+
+                var uri = ensureUriCredentials(conn.text("uri"), conn.text("user"), conn.text("password"))
+                captureFromDefault := engine == "pg" || engine == "mysql"
+                if captureFromDefault && !uriHasPassword(uri) && conn.text("user") != "" {
+                    uRes := doGet(cfg, http, "/databases/" + seg.text("value") + "/users", Json {})
+                    if !uRes.flag("ok") {
+                        return ClientReply.Err("DigitalOcean's `/databases/{id}/users` endpoint failed. This usually means the API token lacks the `database:view_credentials` scope. In the DO token UI, regenerate the token and explicitly tick that scope (it's *not* included by default in \"Full Access\"). Underlying error: " + uRes.text("error"), uRes.num("status"))
+                    }
+                    for u in uRes.get("body").rows("users") {
+                        if u.text("name") == conn.text("user") && u.text("password") != "" {
+                            uri = ensureUriCredentials(conn.text("uri"), conn.text("user"), u.text("password"))
+                            break
+                        }
+                    }
+                }
+                if !uriHasPassword(uri) {
+                    minted := findMintedDatabaseUser(externalId, accountId)
+                    if minted.text("problem") != "" { return ClientReply.Err(minted.text("problem"), 0) }
+                    if minted.present() {
+                        uri = ensureUriCredentials(conn.text("uri"), minted.text("name"), minted.text("password"))
+                    }
+                }
+                if !uriHasPassword(uri) {
+                    if captureFromDefault {
+                        return ClientReply.Err("DigitalOcean returned no password for this database's default user. Use the “Make connection user” button on the cluster detail page (or the DB Users section) and Infrawrench will capture and store the credential.", 0)
+                    }
+                    return ClientReply.Err("DigitalOcean doesn't expose a password for " + engine + " clusters' default user. Click “Make connection user” on the cluster detail page. Infrawrench creates a user and stores the credential DO returns once.", 0)
+                }
+                return ClientReply.Ok(jsonValue(uri))
+            }
+            if outputKey == "host" { return ClientReply.Ok(jsonValue(conn.text("host"))) }
+            if outputKey == "port" { return ClientReply.Ok(jsonValue(conn.text("port"))) }
+            if outputKey == "username" { return ClientReply.Ok(jsonValue(conn.text("user"))) }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue(conn.text("password"))) }
+            if outputKey == "database" { return ClientReply.Ok(jsonValue(conn.text("database"))) }
+            if outputKey == "caCertificate" {
+                caRes := resolveCaCertificate(externalId)
+                if !caRes.flag("ok") { return ClientReply.Err(caRes.text("error"), caRes.num("status")) }
+                return ClientReply.Ok(jsonValue(caRes.text("value")))
+            }
+        }
+
+        if typeId == "spaces-bucket" {
+            if outputKey == "endpoint" {
+                loaded := loadOne(typeId, resourceId, accountId)
+                if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                reg := loaded.get("item").get("fields").text("region")
+                return ClientReply.Ok(jsonValue("https://" + (reg != "" ? reg : "nyc3") + ".digitaloceanspaces.com"))
+            }
+            if outputKey == "accessKeyId" { return ClientReply.Ok(jsonValue(credentials.text("spacesAccessKeyId"))) }
+            if outputKey == "secretAccessKey" { return ClientReply.Ok(jsonValue(credentials.text("spacesSecretAccessKey"))) }
+        }
+
+        if typeId == "container-registry" {
+            if outputKey == "endpoint" { return ClientReply.Ok(jsonValue("registry.digitalocean.com/" + externalId)) }
+            if outputKey == "serverUrl" { return ClientReply.Ok(jsonValue("registry.digitalocean.com")) }
+            if outputKey == "dockerConfigJson" || outputKey == "username" || outputKey == "password" {
+                docRes := doGet(cfg, http, "/registry/docker-credentials", Json { read_write: true })
+                if !docRes.flag("ok") { return ClientReply.Err(docRes.text("error"), docRes.num("status")) }
+                doc := docRes.get("body")
+                if outputKey == "dockerConfigJson" { return ClientReply.Ok(jsonValue(doc.encode())) }
+                auth := doc.get("auths").get("registry.digitalocean.com").text("auth")
+                if auth == "" { return ClientReply.Err("DigitalOcean returned no docker credentials for the registry.", 0) }
+                decBytes := fromBase64(auth)
+                decoded := decBytes.present() ? decBytes.text() : ""
+                sep := indexOf(decoded, ":")
+                if sep < 0 { return ClientReply.Err("DigitalOcean returned malformed docker credentials (no user:pass).", 0) }
+                return ClientReply.Ok(jsonValue(outputKey == "username" ? substring(decoded, 0, sep) : substring(decoded, sep + 1, len(decoded))))
+            }
+        }
+
+        if isServiceTypeId(typeId) {
+            loaded := loadOne(typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+            val := loaded.get("item").get("resolvedOutputs").get(outputKey)
+            if val.exists() && val.kind() != "null" { return ClientReply.Ok(jsonValue(val.asText())) }
+        }
+
+        if typeId == "vpc" && outputKey == "vpcId" { return ClientReply.Ok(jsonValue(externalId)) }
+        if typeId == "domain" && outputKey == "nameservers" {
+            return ClientReply.Ok(jsonValue("ns1.digitalocean.com, ns2.digitalocean.com, ns3.digitalocean.com"))
+        }
+        if typeId == "db-user" && outputKey == "password" {
+            kept := readKept(secrets, resourceId, "password")
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            val := kept.text("value")
+            if val == "" {
+                return ClientReply.Err("No stored password for this user. Passwords are only captured at create time; DigitalOcean doesn't expose existing user passwords after the fact.", 0)
+            }
+            return ClientReply.Ok(jsonValue(val))
+        }
+
+        return ClientReply.Err("DigitalOcean plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object" ? opts.get("costRange") : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchDoCostData(cfg, http, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := fetchDoQuotas(cfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("quotas")))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+        res := doGetCreateConfig(cfg, http, listSpacesOrigins, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        if typeId == "managed-database" {
+            slug := fields.text("size")
+            memGb := parseMemoryGbFromSlug(slug)
+            perNode := estimateDoDatabaseMonthlyPrice(slug, memGb)
+            if perNode <= 0 { return ClientReply.Ok(jsonValue(null)) }
+            ncParsed := parseOptionalNum(fields.get("nodeCount"))
+            nodes := ncParsed.present() && floor(ncParsed.asNum()) >= 1 ? floor(ncParsed.asNum()) : 1
+            perNodeDisp := readJson(fixed(perNode, 2)).asNum()
+            label := nodes == 1 ? "Database node (" + slug + ")" : "Database nodes (" + nodes + " × " + slug + ")"
+            note := nodes > 1 ? "Standby nodes are billed at the same rate as the primary." : "Adding a standby node doubles this."
+            est := buildCostEstimate(
+                [
+                    Json {
+                        label,
+                        monthlyAmount: perNode * nodes,
+                        detail: "" + nodes + " × $" + perNodeDisp + "/month",
+                        quantity: nodes,
+                        unit: nodes == 1 ? "node" : "nodes"
+                    }
+                ],
+                "USD",
+                note
+            )
+            return ClientReply.Ok(est)
+        }
+        return ClientReply.Ok(jsonValue(null))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        svcDel := deleteDoServiceResource(cfg, http, typeId, resourceId)
+        if !svcDel.flag("ok") { return ClientReply.Err(svcDel.text("error"), svcDel.num("status")) }
+        if svcDel.flag("handled") { return ClientReply.Void }
+
+        if typeId == "db-user" {
+            parts := split(resourceId, ":")
+            if parts.length < 4 { return ClientReply.Err("Cannot parse db-user resource ID", 0) }
+            username := parts[parts.length - 1]
+            clusterId := parts[parts.length - 2]
+            if username == "" || clusterId == "" { return ClientReply.Err("Cannot parse db-user resource ID", 0) }
+            cSeg := idSegment(clusterId)
+            uSeg := idSegment(username)
+            if !cSeg.flag("ok") { return ClientReply.Err(cSeg.text("error"), 0) }
+            if !uSeg.flag("ok") { return ClientReply.Err(uSeg.text("error"), 0) }
+            res := doDelete(cfg, http, "/databases/" + cSeg.text("value") + "/users/" + uSeg.text("value"), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        externalId := tailExternalId(resourceId)
+        if externalId == "" { return ClientReply.Err("Cannot parse resource ID", 0) }
+
+        if typeId == "spaces-bucket" {
+            accessKeyId := credentials.text("spacesAccessKeyId")
+            secretAccessKey := credentials.text("spacesSecretAccessKey")
+            if accessKeyId == "" || secretAccessKey == "" {
+                return ClientReply.Err("DigitalOcean plugin: Spaces management requires S3-compatible credentials (\"spacesAccessKeyId\" and \"spacesSecretAccessKey\"). Generate these in the DigitalOcean console under API > Spaces Keys.", 0)
+            }
+            var bucketRegion = "nyc3"
+            loaded := loadOne("spaces-bucket", resourceId, accountId)
+            if loaded.flag("ok") && loaded.get("item").get("fields").text("region") != "" {
+                bucketRegion = loaded.get("item").get("fields").text("region")
+            }
+            delRes := typedSignedS3Fetch(Json {
+                accessKey: accessKeyId,
+                secretKey: secretAccessKey,
+                region: bucketRegion,
+                method: "DELETE",
+                url: "https://" + externalId + "." + bucketRegion + ".digitaloceanspaces.com/"
+            }, http)
+            if !delRes.flag("ok") {
+                return ClientReply.Err("Spaces S3 API error " + delRes.num("status") + " deleting bucket \"" + externalId + "\": " + delRes.text("bodyText"), delRes.num("status"))
+            }
+            return ClientReply.Void
+        }
+
+        if typeId == "container-registry" {
+            curRes := doGet(cfg, http, "/registry", Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            currentName := curRes.get("body").get("registry").text("name")
+            if currentName != externalId {
+                return ClientReply.Err("DigitalOcean plugin: the account's registry is \"" + currentName + "\", not \"" + externalId + "\"; refusing to delete it.", 0)
+            }
+            delRes := doDelete(cfg, http, "/registry", Json {})
+            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "dns-record" {
+            parts := split(externalId, "/")
+            if parts.length < 2 { return ClientReply.Err("Cannot parse dns-record resource ID", 0) }
+            dSeg := idSegment(parts[0])
+            rSeg := idSegment(parts[1])
+            if !dSeg.flag("ok") { return ClientReply.Err(dSeg.text("error"), 0) }
+            if !rSeg.flag("ok") { return ClientReply.Err(rSeg.text("error"), 0) }
+            res := doDelete(cfg, http, "/domains/" + dSeg.text("value") + "/records/" + rSeg.text("value"), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "nfs-share" {
+            parts := split(externalId, "/")
+            if parts.length < 2 { return ClientReply.Err("Cannot parse nfs-share resource ID", 0) }
+            sSeg := idSegment(parts[1])
+            if !sSeg.flag("ok") { return ClientReply.Err(sSeg.text("error"), 0) }
+            res := doDelete(cfg, http, "/nfs/" + sSeg.text("value"), Json { region: parts[0] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "agent-api-key" {
+            parts := split(externalId, "/")
+            if parts.length < 2 { return ClientReply.Err("Cannot parse agent-api-key resource ID", 0) }
+            aSeg := idSegment(parts[0])
+            kSeg := idSegment(parts[1])
+            if !aSeg.flag("ok") { return ClientReply.Err(aSeg.text("error"), 0) }
+            if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+            res := doDelete(cfg, http, "/gen-ai/agents/" + aSeg.text("value") + "/api_keys/" + kSeg.text("value"), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        seg := idSegment(externalId)
+        if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+        sVal := seg.text("value")
+
+        if typeId == "inference-batch" {
+            res := doExternalRequest(
+                http,
+                "POST",
+                "https://inference.do-ai.run/v1/batches/" + sVal + "/cancel",
+                "/v1/batches/" + sVal + "/cancel",
+                Json { Authorization: "Bearer " + token },
+                "",
+                "text"
+            )
+            if !res.flag("ok") && res.num("status") != 404 {
+                return ClientReply.Err("DO API error " + res.num("status") + " cancelling batch " + externalId, res.num("status"))
+            }
+            return ClientReply.Void
+        }
+
+        var path = ""
+        if typeId == "droplet" { path = "/droplets/" + sVal }
+        else if typeId == "doks-cluster" { path = "/kubernetes/clusters/" + sVal }
+        else if typeId == "managed-database" { path = "/databases/" + sVal }
+        else if typeId == "domain" { path = "/domains/" + sVal }
+        else if typeId == "project" { path = "/projects/" + sVal }
+        else if typeId == "vpc" { path = "/vpcs/" + sVal }
+        else if typeId == "volume" { path = "/volumes/" + sVal }
+        else if typeId == "reserved-ip" { path = "/reserved_ips/" + sVal }
+        else if typeId == "snapshot" { path = "/snapshots/" + sVal }
+        else if typeId == "image" { path = "/images/" + sVal }
+        else if typeId == "gen-ai-agent" { path = "/gen-ai/agents/" + sVal }
+        else if typeId == "gen-ai-knowledge-base" { path = "/gen-ai/knowledge_bases/" + sVal }
+        else if typeId == "gen-ai-model-router" { path = "/gen-ai/models/routers/" + sVal }
+        else if typeId == "dedicated-inference" { path = "/dedicated-inferences/" + sVal }
+        else if typeId == "model-api-key" { path = "/gen-ai/models/api_keys/" + sVal }
+        if path == "" {
+            return ClientReply.Err("DigitalOcean plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        }
+        res := doDelete(cfg, http, path, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        if isServiceTypeId(typeId) {
+            svcUp := updateDoServiceResource(cfg, http, typeId, resourceId, accountId, fields)
+            if !svcUp.flag("ok") { return ClientReply.Err(svcUp.text("error"), svcUp.num("status")) }
+            if svcUp.flag("handled") { return ClientReply.Ok(svcUp.get("item")) }
+        }
+
+        externalId := tailExternalId(resourceId)
+        seg := idSegment(externalId)
+
+        if typeId == "gen-ai-agent" {
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            routerTouched := fields.get("modelRouterUuid").exists()
+            modelTouched := fields.get("modelUuid").exists()
+            useRouter := routerTouched && fields.text("modelRouterUuid") != ""
+            useModel := !useRouter && ((modelTouched && fields.text("modelUuid") != "") || (routerTouched && fields.text("modelRouterUuid") == "" && fields.text("modelUuid") != ""))
+
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            if fields.get("instruction").exists() { body = body.set("instruction", jsonValue(fields.text("instruction"))) }
+            temp := parseOptionalNum(fields.get("temperature"))
+            if temp.present() { body = body.set("temperature", temp) }
+            maxTok := parseOptionalNum(fields.get("maxTokens"))
+            if maxTok.present() { body = body.set("max_tokens", maxTok) }
+            kNum := parseOptionalNum(fields.get("k"))
+            if kNum.present() { body = body.set("k", kNum) }
+            if useRouter { body = body.set("model_router_uuid", jsonValue(fields.text("modelRouterUuid"))) }
+            if useModel { body = body.set("model_uuid", jsonValue(fields.text("modelUuid"))) }
+
+            putRes := doPut(cfg, http, "/gen-ai/agents/" + seg.text("value"), Json {}, body)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            a := putRes.get("body").get("agent")
+            uuid := a.text("uuid") != "" ? a.text("uuid") : externalId
+            model := a.get("model")
+            router := a.get("model_router")
+            dep := a.get("deployment")
+            depUrl := dep.kind() == "object" ? dep.text("url") : ""
+            kbs := a.rows("knowledge_bases")
+            var kbUuids: string[] = []
+            for kb in kbs {
+                if kb.text("uuid") != "" { kbUuids.push(kb.text("uuid")) }
+            }
+            nowStr := isoFromMillis(now())
+            var outputs = Json {}
+            if depUrl != "" { outputs = Json { deploymentUrl: depUrl, agentEndpoint: depUrl } }
+            return ClientReply.Ok(Json {
+                id: accountId + ":gen-ai-agent:" + uuid,
+                pluginId: "digitalocean",
+                resourceTypeId: "gen-ai-agent",
+                accountId,
+                displayName: a.text("name") != "" ? a.text("name") : uuid,
+                fields: Json {
+                    name: a.text("name"),
+                    region: a.text("region"),
+                    description: a.text("description"),
+                    instruction: a.text("instruction"),
+                    modelUuid: model.kind() == "object" ? model.text("uuid") : "",
+                    modelName: model.kind() == "object" ? model.text("name") : "",
+                    modelRouterUuid: router.kind() == "object" ? router.text("uuid") : "",
+                    modelRouterName: router.kind() == "object" ? router.text("name") : "",
+                    projectId: a.text("project_id"),
+                    temperature: a.num("temperature"),
+                    maxTokens: a.num("max_tokens"),
+                    k: a.num("k"),
+                    status: dep.kind() == "object" && dep.text("status") != "" ? dep.text("status") : a.text("status"),
+                    deploymentVisibility: dep.kind() == "object" ? dep.text("visibility") : "",
+                    knowledgeBaseCount: kbs.length,
+                    knowledgeBaseUuids: join(kbUuids, ", "),
+                    deploymentUrl: depUrl
+                },
+                resolvedOutputs: outputs,
+                secretStates: [],
+                externalId: uuid,
+                createdAt: a.text("created_at") != "" ? a.text("created_at") : nowStr,
+                updatedAt: a.text("updated_at") != "" ? a.text("updated_at") : nowStr
+            })
+        }
+
+        if typeId == "gen-ai-knowledge-base" {
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            var body = Json { uuid: externalId }
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("projectId").exists() { body = body.set("project_id", jsonValue(fields.text("projectId"))) }
+            if fields.get("databaseId").exists() { body = body.set("database_id", jsonValue(fields.text("databaseId"))) }
+            if fields.get("tags").exists() {
+                var tagList: string[] = []
+                for t in split(fields.text("tags"), ",") {
+                    tt := trim(t)
+                    if tt != "" { tagList.push(tt) }
+                }
+                body = body.set("tags", jsonValue(tagList))
+            }
+            putRes := doPut(cfg, http, "/gen-ai/knowledge_bases/" + seg.text("value"), Json {}, body)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            kb := putRes.get("body").get("knowledge_base")
+            uuid := kb.text("uuid") != "" ? kb.text("uuid") : externalId
+            lastJob := kb.get("last_indexing_job")
+            var tags: string[] = []
+            for t in kb.rows("tags") { tags.push(t.asText()) }
+            dsCount := countDataSources(cfg, http, uuid)
+            nowStr := isoFromMillis(now())
+            var outputs = Json {}
+            if uuid != "" { outputs = Json { retrievalEndpoint: "https://kbaas.do-ai.run/v1/" + uuid + "/retrieve" } }
+            return ClientReply.Ok(Json {
+                id: accountId + ":gen-ai-knowledge-base:" + uuid,
+                pluginId: "digitalocean",
+                resourceTypeId: "gen-ai-knowledge-base",
+                accountId,
+                displayName: kb.text("name") != "" ? kb.text("name") : uuid,
+                fields: Json {
+                    name: kb.text("name"),
+                    region: kb.text("region"),
+                    embeddingModelUuid: kb.text("embedding_model_uuid"),
+                    databaseId: kb.text("database_id"),
+                    projectId: kb.text("project_id"),
+                    isPublic: kb.flag("is_public") ? "yes" : "no",
+                    lastIndexingStatus: lastJob.kind() == "object" ? lastJob.text("status") : "",
+                    dataSourceCount: dsCount,
+                    tags: join(tags, ",")
+                },
+                resolvedOutputs: outputs,
+                secretStates: [],
+                externalId: uuid,
+                createdAt: kb.text("created_at") != "" ? kb.text("created_at") : nowStr,
+                updatedAt: kb.text("updated_at") != "" ? kb.text("updated_at") : nowStr
+            })
+        }
+
+        if typeId == "dns-record" {
+            parts := split(externalId, "/")
+            if parts.length < 2 { return ClientReply.Err("Cannot parse dns-record resource ID", 0) }
+            domainName := parts[0]
+            recordId := parts[1]
+            dSeg := idSegment(domainName)
+            rSeg := idSegment(recordId)
+            if !dSeg.flag("ok") { return ClientReply.Err(dSeg.text("error"), 0) }
+            if !rSeg.flag("ok") { return ClientReply.Err(rSeg.text("error"), 0) }
+            var body = Json {}
+            if fields.get("type").exists() { body = body.set("type", jsonValue(fields.text("type"))) }
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("data").exists() { body = body.set("data", jsonValue(fields.text("data"))) }
+            ttlNum := parseOptionalNum(fields.get("ttl"))
+            if ttlNum.present() { body = body.set("ttl", ttlNum) }
+            prioNum := parseOptionalNum(fields.get("priority"))
+            if prioNum.present() { body = body.set("priority", prioNum) }
+            putRes := doPut(cfg, http, "/domains/" + dSeg.text("value") + "/records/" + rSeg.text("value"), Json {}, body)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            r := putRes.get("body").get("domain_record")
+            recType := r.text("type") != "" ? r.text("type") : fields.text("type")
+            rawName := r.text("name") != "" ? r.text("name") : "@"
+            dispName := rawName == "@" ? domainName : rawName + "." + domainName
+            nowStr := isoFromMillis(now())
+            var outFields = Json {
+                "type": recType,
+                name: dispName,
+                data: r.text("data") != "" ? r.text("data") : fields.text("data"),
+                ttl: r.get("ttl").kind() == "number" ? r.num("ttl") : 1800,
+                domainName
+            }
+            if r.get("priority").present() { outFields = outFields.set("priority", jsonValue(r.num("priority"))) }
+            return ClientReply.Ok(Json {
+                id: resourceId,
+                pluginId: "digitalocean",
+                resourceTypeId: "dns-record",
+                accountId,
+                displayName: recType + " " + dispName,
+                fields: outFields,
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId,
+                parentResourceId: accountId + ":domain:" + domainName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "droplet" {
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            var failures: string[] = []
+            newName := fields.text("name")
+            if newName != "" {
+                rRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+                    "type": "rename",
+                    name: newName
+                })
+                if !rRes.flag("ok") { failures.push("rename failed: " + rRes.text("error")) }
+            }
+            newSize := fields.text("size")
+            if newSize != "" {
+                sRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+                    "type": "resize",
+                    size: newSize,
+                    disk: false
+                })
+                if !sRes.flag("ok") { failures.push("resize failed: " + sRes.text("error")) }
+            }
+            if failures.length > 0 {
+                return ClientReply.Err("DigitalOcean droplet update: " + join(failures, "; "), 0)
+            }
+            refreshedRes := loadOne(typeId, resourceId, accountId)
+            if !refreshedRes.flag("ok") { return ClientReply.Err(refreshedRes.text("error"), refreshedRes.num("status")) }
+            var refreshed = refreshedRes.get("item")
+            var rf = refreshed.get("fields")
+            if newName != "" {
+                rf = rf.set("name", jsonValue(newName))
+                refreshed = refreshed.set("displayName", jsonValue(newName))
+            }
+            if newSize != "" { rf = rf.set("size", jsonValue(newSize)) }
+            return ClientReply.Ok(refreshed.set("fields", rf).set("updatedAt", jsonValue(isoFromMillis(now()))))
+        }
+
+        if typeId != "project" {
+            return ClientReply.Err("DigitalOcean plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        }
+        if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+        var body = Json {}
+        if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+        if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+        if fields.get("purpose").exists() { body = body.set("purpose", jsonValue(fields.text("purpose"))) }
+        if fields.get("environment").exists() { body = body.set("environment", jsonValue(fields.text("environment"))) }
+        patchRes := doPatch(cfg, http, "/projects/" + seg.text("value"), Json {}, body)
+        if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+        p := patchRes.get("body").get("project")
+        pid := p.text("id")
+        nowStr := isoFromMillis(now())
+        return ClientReply.Ok(Json {
+            id: accountId + ":project:" + pid,
+            pluginId: "digitalocean",
+            resourceTypeId: "project",
+            accountId,
+            displayName: p.text("name"),
+            fields: Json {
+                name: p.text("name"),
+                purpose: p.text("purpose"),
+                description: p.text("description"),
+                environment: p.text("environment")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: pid,
+            createdAt: p.text("created_at") != "" ? p.text("created_at") : nowStr,
+            updatedAt: p.text("updated_at") != "" ? p.text("updated_at") : nowStr
+        })
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+        res := doCreateResource(cfg, credentials, http, typeId, accountId, fields, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+
+        if typeId == "droplet" {
+            res := invokeDropletAction(cfg, http, loadOne, resourceId, accountId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" {
+            res := invokeVolumeAction(cfg, http, loadOne, resourceId, accountId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "reserved-ip" {
+            res := invokeReservedIpAction(cfg, http, loadOne, resourceId, accountId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        svcAct := invokeDoServiceAction(cfg, http, typeId, resourceId, actionId)
+        if !svcAct.flag("ok") { return ClientReply.Err(svcAct.text("error"), svcAct.num("status")) }
+        if svcAct.flag("handled") { return ClientReply.Void }
+
+        if typeId == "gen-ai-agent" {
+            agentUuid := tailExternalId(resourceId)
+            if actionId == "make-public" || actionId == "make-private" {
+                seg := idSegment(agentUuid)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                vis := actionId == "make-public" ? "VISIBILITY_PUBLIC" : "VISIBILITY_PRIVATE"
+                res := doPut(cfg, http, "/gen-ai/agents/" + seg.text("value") + "/deployment_visibility", Json {}, Json { visibility: vis })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "regenerate-key" { return ClientReply.Void }
+        }
+
+        if typeId == "agent-api-key" && actionId == "regenerate" {
+            parts := split(tailExternalId(resourceId), "/")
+            if parts.length < 2 { return ClientReply.Err("Cannot parse agent-api-key resource ID", 0) }
+            aSeg := idSegment(parts[0])
+            kSeg := idSegment(parts[1])
+            if !aSeg.flag("ok") { return ClientReply.Err(aSeg.text("error"), 0) }
+            if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+            res := doPut(cfg, http, "/gen-ai/agents/" + aSeg.text("value") + "/api_keys/" + kSeg.text("value") + "/regenerate", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("DigitalOcean plugin: invokeAction not supported for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        loaded := loadOne(rtId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        resource := loaded.get("item")
+        f := resource.get("fields")
+        out := resource.get("resolvedOutputs")
+
+        if rtId == "droplet" {
+            var stats: Json[] = [
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Size", value: f.text("size") }
+            ]
+            if out.text("ipv4") != "" { stats.push(Json { label: "IPv4", value: out.text("ipv4") }) }
+            if f.num("vcpus") > 0 { stats.push(Json { label: "vCPU", value: "" + f.num("vcpus") }) }
+            memMb := f.num("memoryMb")
+            if memMb > 0 {
+                gbStr := fixed(memMb / 1024, memMb >= 1024 ? 0 : 1)
+                stats.push(Json { label: "Memory", value: gbStr + " GB" })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "snapshot" {
+            var stats: Json[] = [Json { label: "Source", value: f.text("resourceType") }]
+            if f.num("sizeGb") > 0 { stats.push(Json { label: "Size", value: "" + f.num("sizeGb") + " GB" }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "image" {
+            var stats: Json[] = [Json { label: "Type", value: f.text("type") }]
+            if f.text("distribution") != "" { stats.push(Json { label: "Distribution", value: f.text("distribution") }) }
+            if f.num("sizeGb") > 0 { stats.push(Json { label: "Size", value: "" + f.num("sizeGb") + " GB" }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "nfs-share" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Size", value: "" + f.num("sizeGib") + " GiB" },
+                Json { label: "Tier", value: f.text("performanceTier") }
+            ]))
+        }
+        if rtId == "volume" {
+            var stats: Json[] = [
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Size", value: "" + f.num("sizeGb") + " GB" }
+            ]
+            if f.text("dropletIds") != "" { stats.push(Json { label: "Attached", value: "Yes" }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "reserved-ip" {
+            assigned := f.text("dropletId") != "" ? (f.text("dropletName") != "" ? f.text("dropletName") : f.text("dropletId")) : "No (billed while idle)"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "IP", value: f.text("ip") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Assigned", value: assigned }
+            ]))
+        }
+        if rtId == "doks-cluster" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Version", value: f.text("version") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Nodes", value: "" + f.num("nodeCount") }
+            ]))
+        }
+        if rtId == "managed-database" {
+            nc := f.get("nodeCount").kind() == "number" ? f.num("nodeCount") : 1
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Engine", value: f.text("engine") },
+                Json { label: "Version", value: f.text("version") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Nodes", value: "" + nc }
+            ]))
+        }
+        if rtId == "domain" {
+            ttl := f.get("ttl").kind() == "number" ? f.num("ttl") : 1800
+            return ClientReply.Ok(jsonValue([Json { label: "TTL", value: "" + ttl }]))
+        }
+        if rtId == "dns-record" {
+            var stats: Json[] = [
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Name", value: f.text("name") },
+                Json { label: "Data", value: f.text("data") }
+            ]
+            if f.get("ttl").present() { stats.push(Json { label: "TTL", value: f.get("ttl").asText() }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "project" {
+            var stats: Json[] = [Json { label: "Name", value: f.text("name") }]
+            if f.text("environment") != "" { stats.push(Json { label: "Environment", value: f.text("environment") }) }
+            if f.text("purpose") != "" { stats.push(Json { label: "Purpose", value: f.text("purpose") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "load-balancer" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "IP", value: out.text("ip") != "" ? out.text("ip") : "Pending" },
+                Json { label: "Region", value: f.text("region") != "" ? f.text("region") : "Global" },
+                Json { label: "Nodes", value: f.text("sizeUnit") },
+                Json { label: "Rules", value: f.text("forwardingRules") }
+            ]))
+        }
+        if rtId == "firewall" {
+            var dCount = 0
+            for part in split(f.text("dropletIds"), ",") {
+                if part != "" { dCount = dCount + 1 }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Inbound", value: "" + f.num("inboundRuleCount") },
+                Json { label: "Outbound", value: "" + f.num("outboundRuleCount") },
+                Json { label: "Droplets", value: "" + dCount }
+            ]))
+        }
+        if rtId == "certificate" {
+            notAfter := f.text("notAfter")
+            exp := len(notAfter) >= 10 ? substring(notAfter, 0, 10) : notAfter
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Type", value: f.text("type") == "lets_encrypt" ? "Let's Encrypt" : "Custom" },
+                Json { label: "State", value: f.text("state") },
+                Json { label: "Expires", value: exp }
+            ]))
+        }
+        if rtId == "cdn-endpoint" {
+            host := f.text("customDomain") != "" ? f.text("customDomain") : f.text("endpoint")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Hostname", value: host },
+                Json { label: "TTL", value: f.text("ttl") + " s" }
+            ]))
+        }
+        if rtId == "uptime-check" {
+            enVal := f.get("enabled")
+            isFalse := enVal.kind() == "boolean" && !enVal.asBool()
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Target", value: f.text("target") },
+                Json { label: "Enabled", value: isFalse ? "No" : "Yes" }
+            ]))
+        }
+        if rtId == "vpc-nat-gateway" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Size", value: f.text("size") },
+                Json { label: "Egress IP", value: f.text("egressIp") }
+            ]))
+        }
+        if rtId == "vpc-peering" {
+            return ClientReply.Ok(jsonValue([Json { label: "Status", value: f.text("status") }]))
+        }
+        if rtId == "app" {
+            var stats: Json[] = [
+                Json { label: "Phase", value: f.text("phase") },
+                Json { label: "Region", value: f.text("region") }
+            ]
+            if f.text("liveUrl") != "" { stats.push(Json { label: "URL", value: f.text("liveUrl") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "autoscale-pool" {
+            rng := f.text("mode") == "static" ? "fixed " + f.text("targetNumberInstances") : f.text("minInstances") + "-" + f.text("maxInstances")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Droplets", value: f.text("activeResourcesCount") != "" ? f.text("activeResourcesCount") : "0" },
+                Json { label: "Range", value: rng },
+                Json { label: "Size", value: f.text("size") }
+            ]))
+        }
+        if rtId == "spaces-bucket" {
+            var stats: Json[] = [
+                Json { label: "Name", value: f.text("name") },
+                Json { label: "Region", value: f.text("region") }
+            ]
+            if f.text("accessControl") != "" { stats.push(Json { label: "Access", value: f.text("accessControl") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, accountId: string, params: Json) => {
+        if typeId == "app" {
+            return ClientReply.Ok(fetchDoAppLogs(cfg, http, resourceId, params))
+        }
+        if typeId == "droplet" {
+            dRes := loadOne(typeId, resourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Ok(fetchDropletInsightsLogs(cfg, http, dRes.get("item"), params))
+        }
+        if typeId == "doks-cluster" {
+            return ClientReply.Ok(fetchDoksStatusMessages(cfg, http, tailExternalId(resourceId), params))
+        }
+        if typeId != "managed-database" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        seg := idSegment(tailExternalId(resourceId))
+        if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+        evRes := doGet(cfg, http, "/databases/" + seg.text("value") + "/events", Json {})
+        if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), evRes.num("status")) }
+        events := evRes.get("body").rows("events")
+        tail := params.num("tailLines") > 0 ? params.num("tailLines") : 200
+        startIdx := events.length > tail ? events.length - tail : 0
+        var lines: string[] = []
+        var i = startIdx
+        for i < events.length {
+            e := events[i]
+            ct := e.text("create_time") != "" ? e.text("create_time") : "?"
+            et := e.text("event_type") != "" ? e.text("event_type") : "unknown"
+            lines.push(ct + "  " + et + "  " + e.text("cluster_name") + "  (" + e.text("id") + ")")
+            i = i + 1
+        }
+        text := lines.length > 0 ? join(lines, "\n") + "\n" : "No cluster events yet. DO emits events for create, scale, maintenance, and power-cycle actions.\n"
+        return ClientReply.Ok(Json { text, containers: ["events"], activeContainer: "events" })
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+        if isServiceTypeId(rtId) {
+            var resObj = jsonValue(null)
+            if rtId == "app" {
+                loaded := loadOne(rtId, resourceId, accountId)
+                if loaded.flag("ok") { resObj = loaded.get("item") }
+            }
+            svcRes := fetchDoServiceMetrics(cfg, http, rtId, resourceId, resObj, timeRange)
+            if svcRes.flag("handled") {
+                return ClientReply.Ok(svcRes.get("series"))
+            }
+        }
+
+        var resObj = jsonValue(null)
+        if rtId == "droplet" || rtId == "managed-database" {
+            loaded := loadOne(rtId, resourceId, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+            resObj = loaded.get("item")
+        }
+        series := fetchDoMetricSeries(cfg, http, rtId, resourceId, resObj, timeRange)
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        if isServiceTypeId(rtId) {
+            return ClientReply.Ok(enrichDoServiceDetail(cfg, http, resource))
+        }
+        return ClientReply.Ok(enrichDoDetail(cfg, http, catalogCache, listSpacesForEnrich, resource))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        if rtId == "domain" { return ClientReply.Ok(renderDomainDetail(resource)) }
+        if rtId == "dns-record" { return ClientReply.Ok(renderDnsRecordDetail(resource)) }
+        fields := resource.get("fields")
+        var detail = Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle([
+                resourceTypeDisplayName(resourceTypes, rtId),
+                fields.text("region")
+            ]),
+            status: doStatusDot(resource),
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: labeledFieldItems(fields, resourceTypes, rtId)
+                        }
+                    ]
+                }
+            ],
+            headerActions: [
+                Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+            ]
+        }
+
+        if rtId == "droplet" { detail = applyDropletDetail(detail, resource) }
+        else if rtId == "volume" { detail = applyVolumeDetail(detail, resource) }
+        else if rtId == "snapshot" { detail = applySnapshotDetail(detail, resource) }
+        else if rtId == "image" { detail = applyImageDetail(detail, resource) }
+        else if rtId == "nfs-share" { detail = applyNfsShareDetail(detail, resource) }
+        else if rtId == "reserved-ip" { detail = applyReservedIpDetail(detail, resource) }
+        else if rtId == "load-balancer" { detail = applyLoadBalancerDetail(detail, resource) }
+        else if rtId == "firewall" { detail = applyFirewallDetail(detail, resource) }
+        else if rtId == "cdn-endpoint" { detail = applyCdnEndpointDetail(detail, resource) }
+        else if rtId == "uptime-check" { detail = applyUptimeCheckDetail(detail, resource) }
+        else if rtId == "vpc-nat-gateway" { detail = applyVpcNatGatewayDetail(detail, resource) }
+        else if rtId == "app" { detail = applyAppDetail(detail, resource) }
+        else if rtId == "autoscale-pool" { detail = applyAutoscalePoolDetail(detail, resource) }
+        else if rtId == "doks-cluster" { detail = detail.set("logs", Json { defaultTailLines: 200 }) }
+
+        if rtId == "spaces-bucket" {
+            bucketName := resource.text("externalId") != "" ? resource.text("externalId") : (fields.text("name") != "" ? fields.text("name") : resource.text("displayName"))
+            detail = detail.set("storageBrowser", Json { bucketName })
+            detail = detail.set("bucketPolicyEditor", Json {
+                bucketArn: "arn:aws:s3:::" + bucketName,
+                bucketName,
+                vendor: "do-spaces"
+            })
+        }
+
+        if rtId == "managed-database" { detail = applyManagedDatabaseDetail(detail, resource) }
+        else if rtId == "db-user" { detail = applyDatabaseUserDetail(detail, resource) }
+        else if rtId == "gen-ai-agent" { detail = applyGenAiAgentDetail(detail, resource) }
+        else if rtId == "gen-ai-knowledge-base" { detail = applyGenAiKnowledgeBaseDetail(detail, resource) }
+        else if rtId == "gen-ai-model-router" { detail = applyGenAiModelRouterDetail(detail, resource) }
+
+        return ClientReply.Ok(withDetailMetricsCapability(detail, resourceTypes, rtId, 3600000))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        if resource.text("resourceTypeId") == "dns-record" {
+            return renderDnsRecordSidebar(resource)
+        }
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: doStatusDot(resource)
+        }
+    }
+
+    listStorageObjectsFn := (bucket: string, prefix: Json) => {
+        prefixStr := prefix.present() ? prefix.asText() : ""
+        cfgRes := getSpacesConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+        res := typedListS3Objects(cfgRes.get("s3Cfg"), bucket, prefixStr, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("objects"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchPriceCatalog", (args: Json[]) => {
+        request := args.length > 0 ? args[0] : Json {}
+        res := fetchDoPriceCatalog(cfg, http, request)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId == "spaces-bucket" {
+            loaded := loadOne(typeId, resourceId, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+            resObj := loaded.get("item")
+            bucketName := resObj.get("fields").text("name") != "" ? resObj.get("fields").text("name") : resObj.text("externalId")
+            region := resObj.get("fields").text("region") != "" ? resObj.get("fields").text("region") : "nyc3"
+            if bucketName == "" { return ClientReply.Err("Cannot determine Spaces bucket name", 0) }
+            permission := formatId == "bucket-scoped-ro" ? "read" : (formatId == "bucket-scoped-rw" ? "readwrite" : "")
+            if permission == "" {
+                return ClientReply.Err("DigitalOcean plugin: unknown spaces key format \"" + formatId + "\"", 0)
+            }
+            postRes := doPost(cfg, http, "/spaces/keys", Json {}, Json {
+                name: "infrawrench-" + bucketName + "-" + now(),
+                grants: [Json { bucket: bucketName, permission }]
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            k := postRes.get("body").get("key")
+            ak := k.text("access_key")
+            sk := k.text("secret_key")
+            if ak == "" || sk == "" { return ClientReply.Err("DigitalOcean returned an empty Spaces key", 0) }
+            endpoint := "https://" + region + ".digitaloceanspaces.com"
+            ini := "[default]\naws_access_key_id=" + ak + "\naws_secret_access_key=" + sk + "\n# endpoint=" + endpoint + "\n# bucket=" + bucketName + "\n# permission=" + permission + "\n"
+            return ClientReply.Ok(Json {
+                content: ini,
+                filename: bucketName + ".credentials",
+                mimeType: "text/plain",
+                fields: [
+                    Json { label: "Access Key ID", value: ak },
+                    Json { label: "Secret Access Key", value: sk, sensitive: true, hint: "Only shown once" },
+                    Json { label: "Endpoint", value: endpoint },
+                    Json { label: "Bucket", value: bucketName },
+                    Json { label: "Permission", value: permission }
+                ],
+                warning: "Save this now. The secret key cannot be re-fetched. It is scoped to a single bucket; delete it from the DO console when no longer needed."
+            })
+        }
+        return ClientReply.Err("DigitalOcean plugin: exportCredential not supported for type \"" + typeId + "\" / format \"" + formatId + "\"", 0)
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "volume" && targetTypeId == "droplet" {
+            vRes := loadOne(sourceTypeId, sourceResourceId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            dRes := loadOne(targetTypeId, targetResourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            vol := vRes.get("item")
+            drop := dRes.get("item")
+            vReg := vol.get("fields").text("region")
+            dReg := drop.get("fields").text("region")
+            if vReg != "" && dReg != "" && vReg != dReg {
+                return ClientReply.Err("Volume region " + vReg + " does not match droplet region " + dReg + ". Volumes must be in the same region as the droplet.", 0)
+            }
+            volId := vol.text("externalId") != "" ? vol.text("externalId") : tailExternalId(sourceResourceId)
+            dIdStr := drop.text("externalId") != "" ? drop.text("externalId") : tailExternalId(targetResourceId)
+            dIdNum := readJson(dIdStr)
+            if volId == "" || dIdNum.kind() != "number" {
+                return ClientReply.Err("Cannot determine volume or droplet id for attachment", 0)
+            }
+            seg := idSegment(volId)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            postRes := doPost(cfg, http, "/volumes/" + seg.text("value") + "/actions", Json {}, Json {
+                "type": "attach",
+                droplet_id: dIdNum.asNum(),
+                region: vReg
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        if sourceTypeId == "reserved-ip" && targetTypeId == "droplet" {
+            ipRes := loadOne(sourceTypeId, sourceResourceId, accountId)
+            if !ipRes.flag("ok") { return ClientReply.Err(ipRes.text("error"), ipRes.num("status")) }
+            dRes := loadOne(targetTypeId, targetResourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            rip := ipRes.get("item")
+            drop := dRes.get("item")
+            ipReg := rip.get("fields").text("region")
+            dReg := drop.get("fields").text("region")
+            if ipReg != "" && dReg != "" && ipReg != dReg {
+                return ClientReply.Err("Reserved IP region " + ipReg + " does not match droplet region " + dReg + ". Reserved IPs can only be assigned to Droplets in their own region.", 0)
+            }
+            ip := rip.text("externalId") != "" ? rip.text("externalId") : tailExternalId(sourceResourceId)
+            dIdStr := drop.text("externalId") != "" ? drop.text("externalId") : tailExternalId(targetResourceId)
+            dIdNum := readJson(dIdStr)
+            if ip == "" || dIdNum.kind() != "number" {
+                return ClientReply.Err("Cannot determine reserved IP or droplet id for assignment", 0)
+            }
+            seg := idSegment(ip)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            postRes := doPost(cfg, http, "/reserved_ips/" + seg.text("value") + "/actions", Json {}, Json {
+                "type": "assign",
+                droplet_id: dIdNum.asNum()
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        if sourceTypeId == "nfs-share" && targetTypeId == "droplet" {
+            sRes := loadOne(sourceTypeId, sourceResourceId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            dRes := loadOne(targetTypeId, targetResourceId, accountId)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            share := sRes.get("item")
+            drop := dRes.get("item")
+            sReg := share.get("fields").text("region")
+            dReg := drop.get("fields").text("region")
+            if sReg != "" && dReg != "" && sReg != dReg {
+                return ClientReply.Err("NFS share region " + sReg + " does not match droplet region " + dReg + ". Droplets can only mount shares in their own region.", 0)
+            }
+            dropletVpc := drop.get("fields").text("vpcUuid")
+            if dropletVpc == "" {
+                return ClientReply.Err("Couldn't determine the droplet's VPC. Refresh the droplet and try again.", 0)
+            }
+            if includes(split(share.get("fields").text("vpcIds"), ","), dropletVpc) {
+                return ClientReply.Void
+            }
+            shareExt := share.text("externalId") != "" ? share.text("externalId") : tailExternalId(sourceResourceId)
+            parts := split(shareExt, "/")
+            shareId := parts.length > 1 ? parts[1] : shareExt
+            seg := idSegment(shareId)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            postRes := doPost(cfg, http, "/nfs/" + seg.text("value") + "/actions", Json {}, Json {
+                "type": "attach",
+                region: sReg,
+                params: Json { vpc_id: dropletVpc }
+            })
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        if sourceTypeId == "gen-ai-knowledge-base" && targetTypeId == "gen-ai-agent" {
+            kbUuid := tailExternalId(sourceResourceId)
+            agentUuid := tailExternalId(targetResourceId)
+            if kbUuid == "" || agentUuid == "" {
+                return ClientReply.Err("Cannot determine knowledge base or agent UUID for attachment.", 0)
+            }
+            aSeg := idSegment(agentUuid)
+            kSeg := idSegment(kbUuid)
+            if !aSeg.flag("ok") { return ClientReply.Err(aSeg.text("error"), 0) }
+            if !kSeg.flag("ok") { return ClientReply.Err(kSeg.text("error"), 0) }
+            postRes := doPost(cfg, http, "/gen-ai/agents/" + aSeg.text("value") + "/knowledge_bases/" + kSeg.text("value"), Json {}, jsonValue(null))
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("DigitalOcean plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    capabilities.put("executeFieldAction", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        actionId := args.length > 2 ? args[2].asText() : ""
+        af := args.length > 5 ? args[5] : Json {}
+
+        if typeId == "gen-ai-agent" && actionId == "create-workspace" {
+            name := trim(af.text("name"))
+            if name == "" { return ClientReply.Err("Workspace name is required.", 0) }
+            var body = Json { name }
+            if af.text("description") != "" { body = body.set("description", jsonValue(af.text("description"))) }
+            postRes := doPost(cfg, http, "/gen-ai/workspaces", Json {}, body)
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            w := postRes.get("body").get("workspace")
+            uuid := w.text("uuid")
+            if uuid == "" { return ClientReply.Err("DigitalOcean did not return a workspace UUID.", 0) }
+            return ClientReply.Ok(Json {
+                value: uuid,
+                option: Json { id: uuid, label: w.text("name") != "" ? w.text("name") : name }
+            })
+        }
+
+        if typeId == "gen-ai-agent" && actionId == "create-inference-router" {
+            name := trim(af.text("name"))
+            if name == "" { return ClientReply.Err("Router name is required.", 0) }
+            var fallback: string[] = []
+            for t in split(af.text("fallbackModels"), ",") {
+                tt := trim(t)
+                if tt != "" { fallback.push(tt) }
+            }
+            var body = Json { name }
+            if af.text("description") != "" { body = body.set("description", jsonValue(af.text("description"))) }
+            if fallback.length > 0 { body = body.set("fallback_models", jsonValue(fallback)) }
+            postRes := doPost(cfg, http, "/gen-ai/models/routers", Json {}, body)
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            r := postRes.get("body").get("model_router")
+            uuid := r.text("uuid")
+            if uuid == "" { return ClientReply.Err("DigitalOcean did not return a router UUID.", 0) }
+            return ClientReply.Ok(Json {
+                value: uuid,
+                option: Json { id: uuid, label: r.text("name") != "" ? r.text("name") : name }
+            })
+        }
+
+        return ClientReply.Err("DigitalOcean plugin: executeFieldAction not supported for \"" + typeId + "\" / \"" + actionId + "\".", 0)
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+
+        if isServiceTypeId(typeId) {
+            svcRes := executeDoServiceCommand(cfg, http, typeId, resourceId, command, cmdArgs)
+            if !svcRes.flag("ok") { return ClientReply.Err(svcRes.text("error"), svcRes.num("status")) }
+            if svcRes.flag("handled") { return ClientReply.Ok(svcRes.get("body")) }
+        }
+
+        res := executeDoNoSqlCommand(cfg, http, secrets, loadOne, typeId, resourceId, accountId, command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("body"))
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        return ClientReply.Ok(jsonValue(runDoChatEvents(cfg, http, secrets, playgroundKeyCache, typeId, resourceId, messages)))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        cfgRes := getSpacesConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            contentType = file.text("type") != "" ? file.text("type") : file.text("contentType")
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        res := typedUploadS3Object(cfgRes.get("s3Cfg"), bucket, key, bodyBase64, contentType, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        cfgRes := getSpacesConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+        res := typedMakeS3Folder(cfgRes.get("s3Cfg"), bucket, key, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        cfgRes := getSpacesConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+        res := typedDeleteS3Object(cfgRes.get("s3Cfg"), bucket, key, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId == "app" {
+            res := getDoAppSpec(cfg, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("manifest")))
+        }
+        if typeId != "spaces-bucket" {
+            return ClientReply.Err("DigitalOcean plugin: getManifest not supported for type \"" + typeId + "\"", 0)
+        }
+        bucket := tailExternalId(resourceId)
+        cfgRes := getSpacesConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+        polRes := typedGetS3BucketPolicy(cfgRes.get("s3Cfg"), bucket, http)
+        if !polRes.flag("ok") { return ClientReply.Err(polRes.text("error"), polRes.num("status")) }
+        raw := polRes.text("policy")
+        if raw == "" { return ClientReply.Ok(jsonValue("")) }
+        parsed := readJson(raw)
+        return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : raw))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifest := args.length > 2 ? args[2].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId == "app" {
+            res := applyDoAppSpec(cfg, http, resourceId, manifest)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId != "spaces-bucket" {
+            return ClientReply.Err("DigitalOcean plugin: applyManifest not supported for type \"" + typeId + "\"", 0)
+        }
+        bucket := tailExternalId(resourceId)
+        cfgRes := getSpacesConfig(bucket)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+        putRes := typedPutS3BucketPolicy(cfgRes.get("s3Cfg"), bucket, manifest, http)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := doCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := doCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := doCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := doCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := doCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: renderDetailFn,
+        enrichDetail: enrichDetailFn,
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        estimateCost: estimateCostFn,
+        getLogs: getLogsFn,
+        listStorageObjects: listStorageObjectsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: renderSidebarItemFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        fetchQuotas: fetchQuotasFn,
+        capabilities
+    }
+}

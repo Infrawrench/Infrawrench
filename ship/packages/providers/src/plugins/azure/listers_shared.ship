@@ -1,0 +1,281 @@
+import { jsonValue, readJson } from "std/json"
+import { contains, endsWith, join, len, split, substring, toLower, trim } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { findMatches, testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { frontDoorDefaultGroupPolicy, frontDoorEffectiveGroups } from "./front_door_tls"
+
+export func keyVaultApiVersion() string {
+    return "2023-07-01"
+}
+
+export func makeResourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func nowIsoStr() string {
+    return isoFromMillis(now())
+}
+
+export func extractResourceGroup(azureId: string) string {
+    matches := findMatches("resourceGroups/([^/]+)", "i", azureId).list()
+    if matches.length > 0 && matches[0].list().length >= 2 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func extractName(azureId: string) string {
+    if azureId == "" { return "" }
+    parts := split(azureId, "/")
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+export func propsOf(node: Json) Json {
+    if node.kind() != "object" { return Json {} }
+    p := node.get("properties")
+    return p.kind() == "object" ? p : Json {}
+}
+
+export func refId(parent: Json, key: string) string {
+    if parent.kind() != "object" { return "" }
+    ref := parent.get(key)
+    return ref.kind() == "object" ? ref.text("id") : ""
+}
+
+export func subnetRef(subnetId: string) string {
+    matches := findMatches(
+        "resourceGroups/([^/]+)/providers/Microsoft\\.Network/virtualNetworks/([^/]+)/subnets/([^/]+)",
+        "i",
+        subnetId
+    ).list()
+    if matches.length == 0 || matches[0].list().length < 4 { return "" }
+    return matches[0].list()[1].asText() + "/" + matches[0].list()[2].asText() + "/" + matches[0].list()[3].asText()
+}
+
+export func extractVaultName(uri: string) string {
+    matches := findMatches("^https://([^./]+)\\.vault\\.azure\\.net", "i", uri).list()
+    if matches.length > 0 && matches[0].list().length >= 2 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func registryHost(fxVersion: string) string {
+    image := contains(fxVersion, "|") ? (split(fxVersion, "|").length > 1 ? split(fxVersion, "|")[1] : "") : fxVersion
+    parts := split(image, "/")
+    host := parts.length > 0 ? parts[0] : ""
+    return contains(host, ".") ? host : ""
+}
+
+export func siteContainerImage(site: Json) string {
+    props := propsOf(site)
+    siteConfig := props.get("siteConfig")
+    sitePropsObj := props.get("siteProperties")
+    var fromSiteProps = ""
+    if sitePropsObj.kind() == "object" {
+        for p in sitePropsObj.rows("properties") {
+            if toLower(p.text("name")) == "linuxfxversion" {
+                fromSiteProps = p.text("value")
+                break
+            }
+        }
+    }
+    fx := siteConfig.kind() == "object" && siteConfig.text("linuxFxVersion") != "" ? siteConfig.text("linuxFxVersion") : fromSiteProps
+    matches := findMatches("^docker\\|(.+)$", "i", trim(fx)).list()
+    if matches.length > 0 && matches[0].list().length >= 2 {
+        return trim(matches[0].list()[1].asText())
+    }
+    return ""
+}
+
+export func joinRefs(values: string[]) string {
+    seen := dict<bool>()
+    var out: string[] = []
+    for v in values {
+        if v == "" || seen.has(v) { continue }
+        seen.put(v, true)
+        out.push(v)
+    }
+    return join(out, ", ")
+}
+
+export func templateImages(containers: Json[]) string {
+    var imgs: string[] = []
+    for c in containers {
+        if c.kind() == "object" {
+            imgs.push(c.text("image"))
+        }
+    }
+    return joinRefs(imgs)
+}
+
+export func userAssignedIdentityNames(resource: Json) string[] {
+    identity := resource.get("identity")
+    if identity.kind() != "object" { return [] }
+    assigned := identity.get("userAssignedIdentities")
+    if assigned.kind() != "object" { return [] }
+    var out: string[] = []
+    for id in assigned.keys() {
+        out.push(extractName(id))
+    }
+    return out
+}
+
+export func flexibleSkuVCores(sku: string) number {
+    matches := findMatches("^Standard_[A-Z]+?(\\d+)", "i", trim(sku)).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return 0 }
+    parsed := readJson(matches[0].list()[1].asText())
+    return parsed.kind() == "number" ? parsed.asNum() : 0
+}
+
+export func keyVaultKeyAlgorithm(kty: string, keySize: Json, curveName: string) string {
+    var family = kty
+    if len(family) >= 4 && toLower(substring(family, len(family) - 4, len(family))) == "-hsm" {
+        family = substring(family, 0, len(family) - 4)
+    }
+    size := keySize.kind() == "number" && keySize.asNum() > 0 ? "-" + keySize.asText() : ""
+    if family == "RSA" { return "RSA" + size }
+    if family == "EC" {
+        if curveName == "P-256" { return "ECDSA-P256" }
+        if curveName == "P-384" { return "ECDSA-P384" }
+        if curveName == "P-521" { return "ECDSA-P521" }
+        if curveName == "P-256K" { return "ECDSA-secp256k1" }
+        return curveName != "" ? "EC-" + curveName : "EC"
+    }
+    if family == "oct" { return "AES" + size }
+    return kty
+}
+
+func epochSecondsIso(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    return isoFromMillis(val.asNum() * 1000)
+}
+
+func keyRotates(rotationPolicy: Json) bool {
+    if rotationPolicy.kind() != "object" { return false }
+    for entry in rotationPolicy.rows("lifetimeActions") {
+        act := entry.get("action")
+        if act.kind() == "object" && toLower(act.text("type")) == "rotate" {
+            return true
+        }
+    }
+    return false
+}
+
+export func mapKeyVaultKey(
+    accountId: string,
+    rg: string,
+    vaultName: string,
+    keyObj: Json,
+    details: Json
+) Json {
+    name := keyObj.text("name")
+    props := propsOf(keyObj)
+    detailProps := details.present() ? propsOf(details) : Json {}
+    attrs := detailProps.get("attributes").kind() == "object" ? detailProps.get("attributes") : props.get("attributes")
+    extId := rg + "/" + vaultName + "/" + name
+    nowStr := nowIsoStr()
+
+    var fields = Json {
+        name,
+        vaultName,
+        resourceGroup: rg,
+        location: keyObj.text("location")
+    }
+    srcProps := props.text("kty") != "" ? props : detailProps
+    kty := srcProps.text("kty")
+    if kty != "" {
+        curve := srcProps.text("curveName")
+        keySize := srcProps.get("keySize")
+        var ops: string[] = []
+        for op in srcProps.rows("keyOps") {
+            if op.asText() != "" { ops.push(op.asText()) }
+        }
+        fields = fields.set("keyAlgorithm", jsonValue(keyVaultKeyAlgorithm(kty, keySize, curve)))
+        fields = fields.set("keyType", jsonValue(kty))
+        fields = fields.set("keySize", keySize.kind() == "number" ? keySize : jsonValue(""))
+        fields = fields.set("curve", jsonValue(curve))
+        fields = fields.set("hsmBacked", jsonValue(testPattern("-hsm$", "i", kty)))
+        fields = fields.set("keyOps", jsonValue(join(ops, ", ")))
+        fields = fields.set("autoRotate", jsonValue(keyRotates(srcProps.get("rotationPolicy"))))
+    }
+    enabledVal := attrs.kind() == "object" ? attrs.get("enabled") : jsonValue(null)
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+    fields = fields.set("enabled", jsonValue(enabled))
+    fields = fields.set("expiresAt", jsonValue(attrs.kind() == "object" ? epochSecondsIso(attrs.get("exp")) : ""))
+    fields = fields.set("notBefore", jsonValue(attrs.kind() == "object" ? epochSecondsIso(attrs.get("nbf")) : ""))
+
+    keyUri := detailProps.text("keyUri") != "" ? detailProps.text("keyUri") : props.text("keyUri")
+    keyUriVer := detailProps.text("keyUriWithVersion") != "" ? detailProps.text("keyUriWithVersion") : props.text("keyUriWithVersion")
+    createdStr := attrs.kind() == "object" ? epochSecondsIso(attrs.get("created")) : ""
+
+    return Json {
+        id: makeResourceId(accountId, "azure-key-vault-key", extId),
+        pluginId: "azure",
+        resourceTypeId: "azure-key-vault-key",
+        accountId,
+        displayName: vaultName + "/" + name,
+        fields,
+        resolvedOutputs: Json {
+            keyUri,
+            keyUriWithVersion: keyUriVer
+        },
+        secretStates: [],
+        externalId: extId,
+        createdAt: createdStr != "" ? createdStr : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+export func mapFrontDoorDomain(
+    accountId: string,
+    rg: string,
+    profileName: string,
+    row: Json
+) Json {
+    typeId := "azure-front-door-domain"
+    name := row.text("name")
+    props := propsOf(row)
+    tls := props.get("tlsSettings")
+    policyRaw := tls.kind() == "object" ? tls.text("serverTlsGroupPolicy") : ""
+    policy := policyRaw != "" ? policyRaw : frontDoorDefaultGroupPolicy()
+    hostName := props.text("hostName")
+    extId := rg + "/" + profileName + "/" + name
+    nowStr := nowIsoStr()
+    return Json {
+        id: makeResourceId(accountId, typeId, extId),
+        pluginId: "azure",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: hostName != "" ? hostName : profileName + "/" + name,
+        fields: Json {
+            name,
+            profileName,
+            resourceGroup: rg,
+            domainValidationState: props.text("domainValidationState"),
+            provisioningState: props.text("provisioningState"),
+            deploymentStatus: props.text("deploymentStatus"),
+            certificateType: tls.kind() == "object" ? tls.text("certificateType") : "",
+            minimumTlsVersion: tls.kind() == "object" ? tls.text("minimumTlsVersion") : "",
+            cipherSuiteSetType: tls.kind() == "object" ? tls.text("cipherSuiteSetType") : "",
+            serverTlsGroupPolicy: policy,
+            serverTlsGroups: frontDoorEffectiveGroups(policy, tls.kind() == "object" ? tls.get("serverTlsGroups") : jsonValue(null))
+        },
+        resolvedOutputs: Json {
+            hostName,
+            resourceId: row.text("id")
+        },
+        secretStates: [],
+        externalId: extId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+export func isFrontDoorProfile(profile: Json) bool {
+    sku := profile.get("sku")
+    skuName := sku.kind() == "object" ? sku.text("name") : ""
+    return endsWith(toLower(skuName), "_azurefrontdoor")
+}

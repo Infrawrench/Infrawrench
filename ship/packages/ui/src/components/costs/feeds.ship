@@ -1,0 +1,248 @@
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { filter, includes } from "std/collections"
+import { loadLocalSavings } from "./local/savings"
+import { readJson } from "std/json"
+import { savingsPeriod } from "./realizedModel"
+import { dateDaysAgo } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+
+func source(key: string, title: string, path: string, list: string) Json {
+    return Json { key, title, path, list }
+}
+
+// Fetch only the selected view. Each section has its own request and retry,
+// so a failed provider or a denied setting cannot hide its neighbours.
+export func costSources(section: string) Json[] {
+    if section == "Alerts" {
+        return [
+            source("anomalies","Anomalies","/costs/anomalies?days=30","anomalies"),
+            source("alerts","Change alerts","/cost-alerts","alerts"),
+            source("alertEvents","Recent firings","/cost-alerts/events?limit=20","events"),
+            source("efficiency","Commitment & unit-cost alerts","/costs/efficiency-alerts?limit=25","events")
+        ]
+    }
+    if section == "Savings" {
+        return [
+            source("findings","Findings","/savings/findings","findings"),
+            source("orphans","Potential savings","/orphans",""),
+            source("rightsizing","Oversized","/rightsizing",""),
+            source("support","Extended support","/extended-support",""),
+            source("seats","Seats","/seats",""),
+            source("schedules","Sleep schedules","/schedules",""),
+            source("realized","Realized savings",savingsPeriod(12,dateDaysAgo(0)),"totals")
+        ]
+    }
+    if section == "Commitments & credits" {
+        return [
+            source("credits","Credit burndown","/credits","pots"),
+            source("commitments","Commitments","/commitments","holdings"),
+            source("commitmentReports","Commitment reports","/commitments/reports","[]")
+        ]
+    }
+    if section == "Network" {
+        return [
+            source("network","Network costs","/network-flows","scopes"),
+            source("networkReports","Network flow reports","/network-flows/reports","[]"),
+            source("kubernetes","Kubernetes network costs","/network-flows?limit=1","accounts")
+        ]
+    }
+    if section == "Carbon" { return [source("carbon","Estimated carbon","/carbon","rows")] }
+    if section == "Allocation" {
+        return [
+            source("metrics","Unit costs","/business-metrics","metrics"),
+            source("filters","Saved filters","/saved-cost-filters","[]"),
+            source("scenarios","Scenario models","/cost-scenarios","models"),
+            source("tags","Tags & allocation","/costs/showback","centres")
+        ]
+    }
+    return []
+}
+
+export func visibleSources(section: string, cloud: bool) Json[] {
+    sources := costSources(section)
+    if cloud { return sources }
+    cloudOnly := ["findings","seats","rightsizing","schedules","alertEvents","networkReports","commitmentReports"]
+    return filter(sources,(item: Json) => !includes(cloudOnly,item.text("key")))
+}
+
+export func feedData(spec: Json, raw: string) Json {
+    result := readJson(raw)
+    field := spec.text("list")
+    if result.text("error") != "" { return result }
+    if field == "[]" && result.kind() == "array" { return Json { items: result } }
+    if result.kind() == "object" && (field == "" || result.get(field).kind() == "array") {
+        return field == "" ? result : result.set("items",result.rows(field))
+    }
+    return Json { error: result.text("message") == "" ? "Invalid response from the server." : result.text("message") }
+}
+
+export func loadFeed(org: string, token: string, spec: Json, path: string) Json {
+    topic := spec.text("key")
+    var result = Json {}
+    if org == "" {
+        // The local host offers empty allocation pickers and can classify
+        // its own inventory. Billing and metrics still require cloud mode.
+        if topic == "orphans" || topic == "support" { return loadLocalSavings(topic) }
+        if topic == "metrics" || topic == "filters" || topic == "scenarios" { return Json { items: [] } }
+        result = Json { error: costsSignIn() }
+    } else {
+        result = feedData(spec,orgRequest(org,token,"GET",path,""))
+    }
+    if topic == "realized" {
+        for months in [3,6,12,24] {
+            if path == savingsPeriod(months,dateDaysAgo(0)) { return result.set("months",months) }
+        }
+    }
+    if result.text("error") != "" { return result }
+    if topic == "findings" {
+        views := readJson(orgRequest(org,token,"GET","/savings-views",""))
+        return result.set("views",views.list())
+    }
+    if topic == "networkReports" || topic == "commitmentReports" {
+        network := topic == "networkReports"
+        options := readJson(orgRequest(org,token,"GET",network ? "/network-flows/report-options" : "/commitments/report-options",""))
+        if options.text("error") != "" { return options }
+        empty := result.rows("items").length == 0 && options.rows(network ? "accounts" : "providers").length == 0
+        if empty { return result.set("options",options).set("noSources",true) }
+        // Folder access is optional. A failed folder read must leave the reports usable.
+        folders := readJson(orgRequest(org,token,"GET","/cost-report-folders",""))
+        return result.set("options",options).set("folders",folders.list())
+    }
+    if topic != "tags" { return result }
+    policy := readJson(orgRequest(org,token,"GET","/tag-policy/compliance",""))
+    if policy.text("error") != "" { return policy }
+    spend := readJson(orgRequest(org,token,"GET","/costs/untagged",""))
+    if spend.text("error") != "" { return spend }
+    return result.set("compliance",policy).set("untagged",spend)
+}
+
+export func entityPath(collection: string, id: string) string {
+    if id == "" || id == "." || id == ".." { return "" }
+    return collection + "/" + encodeUrlComponent(id)
+}
+
+export func saveRecord(collection: string, id: string, body: Json) Json {
+    if body.text("error") != "" { return body }
+    path := id == "" ? collection : entityPath(collection,id)
+    if path == "" { return Json { error: "Invalid selection." } }
+    return Json { path, body, method: id == "" ? "POST" : "PUT" }
+}
+
+export func removeRecord(collection: string, item: Json, prompt: string) Json {
+    path := entityPath(collection,item.text("id"))
+    if path == "" { return Json { error: "Invalid selection." } }
+    return Json { method: "DELETE", path, prompt }
+}
+
+[cfg(test)]
+mod tests {
+    import { unique } from "std/collections"
+    import { split, startsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    func sectionFixtures() Json {
+        return Json {
+            "/costs/anomalies": Json { anomalies: [] },
+            "/cost-alerts": Json { alerts: [] },
+            "/cost-alerts/events": Json { events: [] },
+            "/costs/efficiency-alerts": Json { events: [] },
+            "/savings/findings": Json { findings: [], summary: Json { counts: Json {}, potentialMonthly: [] } },
+            "/orphans": Json { accounts: [] },
+            "/rightsizing": Json { accounts: [] },
+            "/extended-support": Json { findings: [] },
+            "/seats": Json { seats: [], findings: [] },
+            "/schedules": Json { schedules: [] },
+            "/savings/realized": Json { totals: [] },
+            "/credits": Json { pots: [] },
+            "/commitments": Json {
+                holdings: [],
+                planner: Json { recommendations: [Json { service: "Compute", region: "eu-west-1" }] }
+            },
+            "/commitments/reports": [],
+            "/network-flows": Json {
+                scopes: [],
+                accounts: [],
+                topFlows: [Json { scope: "cross_zone", bytes: 76000000000 }]
+            },
+            "/network-flows/reports": [],
+            "/carbon": Json { rows: [] },
+            "/business-metrics": Json { metrics: [] },
+            "/saved-cost-filters": [],
+            "/cost-scenarios": Json { models: [] },
+            "/costs/showback": Json { centres: [] }
+        }
+    }
+
+    [test]
+    func each_costs_section_has_independent_read_with_failures_distinguishable_from_empty() {
+        fixtures := sectionFixtures()
+        sections := ["Alerts", "Savings", "Commitments & credits", "Network", "Carbon", "Allocation"]
+        var specs: Json[] = []
+        var keys: string[] = []
+        for section in sections {
+            for spec in costSources(section) {
+                specs.push(spec)
+                keys.push(spec.text("key"))
+            }
+        }
+        assertEq(unique(keys).length, specs.length)
+        assertEq(costSources("Overview").length, 0)
+
+        var commitmentsFeed = Json {}
+        var networkFeed = Json {}
+        var filtersFeed = Json {}
+        for spec in specs {
+            path := spec.text("path")
+            assert(startsWith(path, "/"))
+            basePath := split(path, "?")[0]
+            loaded := feedData(spec, fixtures.get(basePath).encode())
+            assertEq(loaded.text("error"), "")
+            assertEq(feedData(spec, "{\"error\":\"Permission denied\"}").text("error"), "Permission denied")
+            assert(feedData(spec, "null").text("error") != "")
+            if spec.text("key") == "commitments" { commitmentsFeed = loaded }
+            if spec.text("key") == "network" { networkFeed = loaded }
+            if spec.text("key") == "filters" { filtersFeed = loaded }
+        }
+
+        var alertPaths: string[] = []
+        for item in costSources("Alerts") { alertPaths.push(item.text("path")) }
+        assertEq(alertPaths, [
+            "/costs/anomalies?days=30",
+            "/cost-alerts",
+            "/cost-alerts/events?limit=20",
+            "/costs/efficiency-alerts?limit=25"
+        ])
+        var carbonPaths: string[] = []
+        for item in costSources("Carbon") { carbonPaths.push(item.text("path")) }
+        assertEq(carbonPaths, ["/carbon"])
+
+        assertEq(commitmentsFeed.get("planner").rows("recommendations").length, 1)
+        assertEq(networkFeed.rows("topFlows").length, 1)
+        assertEq(filtersFeed.rows("items").length, 0)
+    }
+
+    [test]
+    func all_cost_mutations_distinguish_create_replace_confirmed_delete_and_encode_ids() {
+        assertEq(entityPath("/metric", "a/b"), "/metric/a%2Fb")
+        for id in ["", ".", ".."] {
+            assertEq(entityPath("/metric", id), "")
+            assert(removeRecord("/metric", Json { id }, "Are you sure?").text("error") != "")
+        }
+        assert(saveRecord("/metric", "", Json { name: "API" }).equivalent(Json {
+            method: "POST",
+            path: "/metric",
+            body: Json { name: "API" }
+        }))
+        assert(saveRecord("/metric", "a/b", Json { name: "API" }).equivalent(Json {
+            method: "PUT",
+            path: "/metric/a%2Fb",
+            body: Json { name: "API" }
+        }))
+        assert(removeRecord("/metric", Json { id: "a/b" }, "Remove?").equivalent(Json {
+            method: "DELETE",
+            path: "/metric/a%2Fb",
+            prompt: "Remove?"
+        }))
+    }
+}

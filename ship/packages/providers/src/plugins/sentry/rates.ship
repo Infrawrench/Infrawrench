@@ -1,0 +1,155 @@
+import { jsonValue } from "std/json"
+import { trim, replace, startsWith, len, substring } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+
+const GB = 1000000000
+const HOUR_MS = 3600000
+
+export func servicePlan() string { return "Plan" }
+export func serviceCronMonitors() string { return "Cron monitors" }
+export func serviceUptimeMonitors() string { return "Uptime monitors" }
+
+export func defaultRates() Json {
+    return Json {
+        planFee: "26",
+        errorPrice: "0.0003625",
+        errorsIncluded: "50000",
+        spanPrice: "0.000002",
+        spansIncluded: "5000000",
+        replayPrice: "0.00375",
+        replaysIncluded: "50",
+        attachmentPricePerGb: "0.3125",
+        attachmentGbIncluded: "1",
+        logPricePerGb: "0.50",
+        logGbIncluded: "5",
+        continuousProfilingPricePerHour: "0.0315",
+        uiProfilingPricePerHour: "0.25",
+        cronMonitorPrice: "0.78",
+        cronMonitorsIncluded: "1",
+        uptimeMonitorPrice: "1.00",
+        uptimeMonitorsIncluded: "1"
+    }
+}
+
+func parseOneRate(credentials: Json, key: string, label: string, defaults: Json) Json {
+    var raw = trim(credentials.text(key))
+    if startsWith(raw, "$") {
+        raw = substring(raw, 1, len(raw))
+    }
+    raw = replace(raw, ",", "")
+    var valueStr = raw
+    var hasVal = raw != ""
+    if !hasVal {
+        defVal := defaults.get(key)
+        if defVal.kind() == "string" {
+            valueStr = defVal.asText()
+            hasVal = true
+        }
+    }
+    if !hasVal {
+        return Json { ok: true, hasValue: false, value: 0, error: "" }
+    }
+    n := parseNumber(valueStr)
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            hasValue: false,
+            value: 0,
+            error: "Sentry plugin: \"" + label + "\" must be a non-negative number, got \"" + raw + "\"."
+        }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+func makeCategoryRate(priceRes: Json, includedRes: Json) Json {
+    inc := includedRes.flag("hasValue") ? includedRes.num("value") : 0
+    var out = Json { included: inc }
+    if priceRes.flag("hasValue") {
+        out = out.set("price", jsonValue(priceRes.num("value")))
+    }
+    return out
+}
+
+export func parseRates(credentials: Json) Json {
+    defaults := defaultRates()
+    pPlan := parseOneRate(credentials, "planFee", "Plan fee", defaults)
+    if !pPlan.flag("ok") { return pPlan }
+    pErr := parseOneRate(credentials, "errorPrice", "Price per error", defaults)
+    if !pErr.flag("ok") { return pErr }
+    pErrInc := parseOneRate(credentials, "errorsIncluded", "Errors included", defaults)
+    if !pErrInc.flag("ok") { return pErrInc }
+    pSpan := parseOneRate(credentials, "spanPrice", "Price per span", defaults)
+    if !pSpan.flag("ok") { return pSpan }
+    pSpanInc := parseOneRate(credentials, "spansIncluded", "Spans included", defaults)
+    if !pSpanInc.flag("ok") { return pSpanInc }
+    pTxn := parseOneRate(credentials, "transactionPrice", "Price per transaction", defaults)
+    if !pTxn.flag("ok") { return pTxn }
+    pRep := parseOneRate(credentials, "replayPrice", "Price per replay", defaults)
+    if !pRep.flag("ok") { return pRep }
+    pRepInc := parseOneRate(credentials, "replaysIncluded", "Replays included", defaults)
+    if !pRepInc.flag("ok") { return pRepInc }
+    pAtt := parseOneRate(credentials, "attachmentPricePerGb", "Attachment price per GB", defaults)
+    if !pAtt.flag("ok") { return pAtt }
+    pAttInc := parseOneRate(credentials, "attachmentGbIncluded", "Attachment GB included", defaults)
+    if !pAttInc.flag("ok") { return pAttInc }
+    pLog := parseOneRate(credentials, "logPricePerGb", "Log price per GB", defaults)
+    if !pLog.flag("ok") { return pLog }
+    pLogInc := parseOneRate(credentials, "logGbIncluded", "Log GB included", defaults)
+    if !pLogInc.flag("ok") { return pLogInc }
+    pCont := parseOneRate(credentials, "continuousProfilingPricePerHour", "Continuous profiling price per hour", defaults)
+    if !pCont.flag("ok") { return pCont }
+    pUi := parseOneRate(credentials, "uiProfilingPricePerHour", "UI profiling price per hour", defaults)
+    if !pUi.flag("ok") { return pUi }
+    pCron := parseOneRate(credentials, "cronMonitorPrice", "Price per cron monitor", defaults)
+    if !pCron.flag("ok") { return pCron }
+    pCronInc := parseOneRate(credentials, "cronMonitorsIncluded", "Cron monitors included", defaults)
+    if !pCronInc.flag("ok") { return pCronInc }
+    pUp := parseOneRate(credentials, "uptimeMonitorPrice", "Price per uptime monitor", defaults)
+    if !pUp.flag("ok") { return pUp }
+    pUpInc := parseOneRate(credentials, "uptimeMonitorsIncluded", "Uptime monitors included", defaults)
+    if !pUpInc.flag("ok") { return pUpInc }
+
+    zeroInc := Json { hasValue: true, value: 0 }
+    return Json {
+        ok: true,
+        rates: Json {
+            planFee: pPlan.flag("hasValue") ? pPlan.num("value") : 0,
+            errors: makeCategoryRate(pErr, pErrInc),
+            spans: makeCategoryRate(pSpan, pSpanInc),
+            transactions: makeCategoryRate(pTxn, zeroInc),
+            replays: makeCategoryRate(pRep, pRepInc),
+            attachments: makeCategoryRate(pAtt, pAttInc),
+            logs: makeCategoryRate(pLog, pLogInc),
+            continuousProfiling: makeCategoryRate(pCont, zeroInc),
+            uiProfiling: makeCategoryRate(pUi, zeroInc),
+            cronMonitors: makeCategoryRate(pCron, pCronInc),
+            uptimeMonitors: makeCategoryRate(pUp, pUpInc)
+        },
+        error: ""
+    }
+}
+
+export func usageCategories() Json[] {
+    return [
+        Json { key: "errors", service: "Errors", sentryCategories: ["error", "default", "security"], divisor: 1, unit: "Events" },
+        Json { key: "spans", service: "Spans", sentryCategories: ["span"], divisor: 1, unit: "Spans" },
+        Json { key: "transactions", service: "Transactions", sentryCategories: ["transaction"], divisor: 1, unit: "Transactions" },
+        Json { key: "replays", service: "Replays", sentryCategories: ["replay"], divisor: 1, unit: "Replays" },
+        Json { key: "attachments", service: "Attachments", sentryCategories: ["attachment"], divisor: GB, unit: "GB" },
+        Json { key: "logs", service: "Logs", sentryCategories: ["log_byte"], divisor: GB, unit: "GB" },
+        Json { key: "continuousProfiling", service: "Continuous profiling", sentryCategories: ["profile_duration"], divisor: HOUR_MS, unit: "Hours" },
+        Json { key: "uiProfiling", service: "UI profiling", sentryCategories: ["profile_duration_ui"], divisor: HOUR_MS, unit: "Hours" }
+    ]
+}
+
+export func usageCategoryOf(sentryCategory: string) Json {
+    for cat in usageCategories() {
+        var names: string[] = []
+        for s in cat.rows("sentryCategories") { names.push(s.asText()) }
+        if includes(names, sentryCategory) {
+            return cat
+        }
+    }
+    return jsonValue(null)
+}

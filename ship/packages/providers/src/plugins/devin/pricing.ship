@@ -1,0 +1,47 @@
+import { trim, replace, stripPrefix } from "std/str"
+import { finite, round, pow, parseNumber } from "std/math"
+
+export func defaultAcuPrice() string {
+    return "2.25"
+}
+
+export func acuPriceKey() string {
+    return "acuPrice"
+}
+
+export func parseAcuPrice(credentials: Json) Json {
+    rawOriginal := trim(credentials.text(acuPriceKey()))
+    cleaned := replace(stripPrefix(rawOriginal, "$"), ",", "")
+    value := cleaned == "" ? defaultAcuPrice() : cleaned
+    n := parseNumber(value)
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            price: 0,
+            error: "Devin plugin: \"Price per ACU\" must be a non-negative number, got \"" + cleaned + "\"."
+        }
+    }
+    return Json { ok: true, price: n, error: "" }
+}
+
+export func productKeys() string[] {
+    return ["devin", "automation", "cascade", "terminal", "review"]
+}
+
+export func productLabel(key: string) string {
+    if key == "devin" { return "Devin sessions" }
+    if key == "automation" { return "Automations" }
+    if key == "cascade" { return "Cascade" }
+    if key == "terminal" { return "Terminal" }
+    if key == "review" { return "Devin Review" }
+    return key
+}
+
+export func roundMoney(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+export func roundDigits(n: number, digits: number) number {
+    factor := pow(10, digits)
+    return round(n * factor) / factor
+}

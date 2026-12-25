@@ -1,0 +1,1221 @@
+[
+  {
+    "id": "astra-database",
+    "description": "An Astra DB Serverless database, vector or non-vector, in one or more regions",
+    "dependsOn": [
+      {
+        "fieldKey": "pcuGroupIds",
+        "targetTypeId": "astra-pcu-group",
+        "label": "runs on"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "astra-data-api",
+        "displayName": "Data API",
+        "description": "ASTRA_DB_API_ENDPOINT and ASTRA_DB_KEYSPACE for the Data API clients",
+        "entries": [
+          {
+            "envKey": "ASTRA_DB_API_ENDPOINT",
+            "outputKey": "apiEndpoint"
+          },
+          {
+            "envKey": "ASTRA_DB_KEYSPACE",
+            "outputKey": "keyspace"
+          },
+          {
+            "envKey": "ASTRA_DB_ID",
+            "outputKey": "databaseId"
+          },
+          {
+            "envKey": "ASTRA_DB_REGION",
+            "outputKey": "region"
+          }
+        ]
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["astra-snapshot"]
+    },
+    "postureChecks": [
+      {
+        "id": "astra-db-open-public-endpoint",
+        "title": "Public endpoint open to any address",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "accessListEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The database's access list is not enforced, so any address with a valid token can reach its Data API and CQL endpoints. Add the networks your applications run in and enforce the list."
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "HIBERNATED"
+        }
+      ],
+      "reason": "Hibernated after a long idle period. On the Free plan hibernated databases are scheduled for deletion; resume it if it is still needed, or terminate it."
+    },
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dbType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Primary Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "keyspace",
+        "label": "Default Keyspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyspaces",
+        "label": "Keyspaces",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "replicationFactor",
+        "label": "Replication Factor",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalStorageGb",
+        "label": "Storage Limit (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedStorageGb",
+        "label": "Storage Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "totalStorageGb"
+          },
+          "unit": "GB",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "accessListEnabled",
+        "label": "Access List Enforced",
+        "kind": "boolean",
+        "required": false,
+        "description": "When on, only the addresses on the database's access list can reach its public endpoints."
+      },
+      {
+        "key": "accessListEntries",
+        "label": "Access List Entries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pcuGroupIds",
+        "label": "PCU Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataEndpointUrl",
+        "label": "API Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "cqlshUrl",
+        "label": "CQL Console",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grafanaUrl",
+        "label": "Grafana",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false,
+        "description": "Data API endpoint of the primary region"
+      },
+      {
+        "key": "keyspace",
+        "label": "Default Keyspace",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Primary Region",
+        "sensitive": false
+      },
+      {
+        "key": "secureBundleUrl",
+        "label": "Secure Connect Bundle URL",
+        "sensitive": true,
+        "description": "Download link for the CQL driver bundle; valid for about five minutes"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "astra-region",
+    "description": "One region (datacenter) of a database, with its endpoints and PCU group",
+    "parentTypeId": "astra-database",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "astra-database",
+        "label": "region of"
+      },
+      {
+        "fieldKey": "pcuGroupId",
+        "targetTypeId": "astra-pcu-group",
+        "label": "runs on"
+      }
+    ],
+    "iconKey": "globe",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Region",
+    "pluralDisplayName": "Regions",
+    "fields": [
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "datacenterId",
+        "label": "Datacenter ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "classification",
+        "label": "Classification",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pcuGroupId",
+        "label": "PCU Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataEndpointUrl",
+        "label": "API Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "privateLinkService",
+        "label": "Private Link Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedPrincipals",
+        "label": "Private Link Principals",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "astra-keyspace",
+    "description": "A keyspace (namespace) of a database",
+    "parentTypeId": "astra-database",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "astra-database",
+        "label": "in"
+      }
+    ],
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Keyspace",
+    "pluralDisplayName": "Keyspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "astra-collection",
+    "description": "A Data API collection, optionally holding vectors",
+    "parentTypeId": "astra-keyspace",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "keyspace",
+        "targetTypeId": "astra-keyspace",
+        "matchTemplate": "{databaseId}/{keyspace}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "table",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "keyspace",
+        "label": "Keyspace",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "vectorDimension",
+        "label": "Vector Dimension",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vectorMetric",
+        "label": "Similarity Metric",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vectorize",
+        "label": "Embedding Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lexical",
+        "label": "Lexical Search",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rerank",
+        "label": "Reranking",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultIdType",
+        "label": "Default ID Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "astra-access-entry",
+    "description": "An address or CIDR range allowed to reach a database's public endpoints",
+    "parentTypeId": "astra-database",
+    "iconKey": "shield",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "postureChecks": [
+      {
+        "id": "astra-access-entry-open-world",
+        "title": "Access list allows every address",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "address",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          },
+          {
+            "fieldKey": "enabled",
+            "when": "truthy"
+          }
+        ],
+        "reason": "An enabled 0.0.0.0/0 entry makes the access list allow the whole internet."
+      }
+    ],
+    "displayName": "Access List Entry",
+    "pluralDisplayName": "Access List Entries",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "astra-cdc",
+    "description": "Change data capture from a table into an Astra Streaming tenant",
+    "parentTypeId": "astra-database",
+    "iconKey": "stream",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "CDC Table",
+    "pluralDisplayName": "CDC Tables",
+    "fields": [
+      {
+        "key": "table",
+        "label": "Table",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "keyspace",
+        "label": "Keyspace",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tenants",
+        "label": "Streaming Tenants",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "astra-private-endpoint",
+    "description": "A private link endpoint from your cloud network into a database region",
+    "parentTypeId": "astra-region",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Private Endpoint",
+    "pluralDisplayName": "Private Endpoints",
+    "fields": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "datacenterId",
+        "label": "Datacenter ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "linkId",
+        "label": "Link ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "astra-snapshot",
+    "description": "An automatic backup snapshot of a database, usable as a clone source",
+    "parentTypeId": "astra-database",
+    "iconKey": "backup",
+    "supportsDelete": false,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "databaseId"
+    },
+    "displayName": "Snapshot",
+    "pluralDisplayName": "Snapshots",
+    "fields": [
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Taken",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "astra-pcu-group",
+    "description": "Provisioned capacity units: reserved and burst compute that databases in a region run on",
+    "iconKey": "cpu",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "unpark",
+      "stopActionId": "park",
+      "statusFieldKey": "status",
+      "runningValues": ["ACTIVE"],
+      "stoppedValues": ["PARKED", "PARKING"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "datacenters",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "ACTIVE"
+        }
+      ],
+      "reason": "Active PCU group with no database associated: its reserved capacity is billed for nothing."
+    },
+    "displayName": "PCU Group",
+    "pluralDisplayName": "PCU Groups",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "pcuGroupId",
+        "label": "PCU Group ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "provisionType",
+        "label": "Provision Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reserved",
+        "label": "Reserved PCUs",
+        "kind": "number",
+        "required": false,
+        "description": "Committed capacity. Raising it raises the committed bill."
+      },
+      {
+        "key": "min",
+        "label": "Minimum PCUs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "max",
+        "label": "Maximum PCUs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "datacenters",
+        "label": "Databases",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "astra-streaming-tenant",
+    "description": "An Astra Streaming (Apache Pulsar) tenant on a streaming cluster",
+    "iconKey": "stream",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "secretExportTemplates": [
+      {
+        "id": "pulsar-urls",
+        "displayName": "Pulsar URLs",
+        "description": "Broker and admin URLs for Pulsar clients",
+        "entries": [
+          {
+            "envKey": "PULSAR_SERVICE_URL",
+            "outputKey": "brokerServiceUrl"
+          },
+          {
+            "envKey": "PULSAR_WEB_SERVICE_URL",
+            "outputKey": "webServiceUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Streaming Tenant",
+    "pluralDisplayName": "Streaming Tenants",
+    "fields": [
+      {
+        "key": "tenantName",
+        "label": "Tenant",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pulsarVersion",
+        "label": "Pulsar Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "brokerServiceUrl",
+        "label": "Broker URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "webServiceUrl",
+        "label": "Admin URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "websocketUrl",
+        "label": "WebSocket URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userMetricsUrl",
+        "label": "Metrics URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "brokerServiceUrl",
+        "label": "Broker Service URL",
+        "sensitive": false
+      },
+      {
+        "key": "webServiceUrl",
+        "label": "Web Service URL",
+        "sensitive": false
+      },
+      {
+        "key": "websocketUrl",
+        "label": "WebSocket URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "astra-role",
+    "description": "An organization role: a policy of permissions over resources",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Role",
+    "pluralDisplayName": "Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "roleId",
+        "label": "Role ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resources",
+        "label": "Resources",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "custom",
+        "label": "Custom",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "astra-user",
+    "description": "A member of the organization and the roles they hold",
+    "dependsOn": [
+      {
+        "fieldKey": "roleIds",
+        "targetTypeId": "astra-role",
+        "label": "has role"
+      }
+    ],
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "isAdmin"
+    },
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roleIds",
+        "label": "Role IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isAdmin",
+        "label": "Organization Administrator",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "astra-token",
+    "description": "An application token (client id and secret) and the roles it carries",
+    "dependsOn": [
+      {
+        "fieldKey": "roleIds",
+        "targetTypeId": "astra-role",
+        "label": "has role"
+      }
+    ],
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Token due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "isAdmin",
+      "revokeActionId": "revoke"
+    },
+    "displayName": "Application Token",
+    "pluralDisplayName": "Application Tokens",
+    "fields": [
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roleIds",
+        "label": "Role IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Generated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isAdmin",
+        "label": "Organization Administrator",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "AstraCS token; only available right after creation"
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

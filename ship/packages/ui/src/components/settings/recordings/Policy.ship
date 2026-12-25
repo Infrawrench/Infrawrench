@@ -1,0 +1,75 @@
+import { inputStyle, labelStyle } from "../styles"
+import { retentionDays, usageLabel } from "./format"
+
+export func RecordingPolicy(policy: Json, write: bool, busy: bool, save: (patch: Json) => void) {
+    var draft = ""
+    var previous = 0
+    days := policy.num("retentionDays")
+    if previous != days { previous = days; draft = "" + days }
+    locked := busy || !write
+    commit := () => {
+        next := retentionDays(draft,days)
+        draft = "" + next
+        if !locked && next != days { save(Json { retentionDays: next }) }
+    }
+    return (
+        <div class="flex flex-col gap-4 shrink-0 border border-border rounded-xl p-5">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-sm font-semibold text-on-surface-secondary">Recording policy</h2>
+                <p class="text-xs text-on-surface-muted whitespace-normal">Applies to SSH sessions opened through Infrawrench Cloud (web terminal and desktop cloud mode). Direct desktop sessions are not recorded.</p>
+            </div>
+            <label class="flex items-start gap-3" for="recording-enabled">
+                <input type="checkbox" class="mt-0.5 size-[13px] shrink-0" id="recording-enabled" ariaLabel="Record SSH sessions" disabled={locked} checked={policy.flag("enabled")}
+                    onChange={(value: bool) => { if !locked { save(Json { enabled: value }) } }} />
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class="text-sm text-on-surface-secondary">Record SSH sessions</span>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">Captures what the host printed, as an asciinema cast. Off by default.</span>
+                </div>
+            </label>
+            <label class="flex items-start gap-3" for="recording-input">
+                <input type="checkbox" class="mt-0.5 size-[13px] shrink-0" id="recording-input" ariaLabel="Also capture keystrokes" checked={policy.flag("captureInput")}
+                    disabled={locked || !policy.flag("enabled")} onChange={(value: bool) => { if !locked && policy.flag("enabled") { save(Json { captureInput: value }) } }} />
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class="text-sm text-on-surface-secondary">Also capture keystrokes</span>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">Records what operators type, including input the host doesn’t echo, such as sudo passwords and pasted tokens.</span>
+                </div>
+            </label>
+            <div class="flex flex-col max-w-48">
+                <label class={labelStyle()} for="recording-retention">Keep recordings for (days)</label>
+                <input id="recording-retention" ariaLabel="Keep recordings for (days)" class={inputStyle()} type="number" min={1} max={3650} value={draft} disabled={locked}
+                    onInput={(value: string) => { draft = value }} onBlur={commit} onSubmit={commit} />
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{usageLabel(policy.get("usage"))}</p>
+            {!write ? <p class="text-xs text-on-surface-muted">Changing the policy needs session-recordings:write.</p> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, hasControl, controlHtml, controlChange, controlInput, controlBlur } from "std/testing"
+
+    func verifyLockedPolicy(writeFlag: bool, busyFlag: bool) {
+        var changes: Json[] = []
+        policy := Json { enabled: true, captureInput: false, retentionDays: 14, usage: Json {} }
+        view := RecordingPolicy(policy, writeFlag, busyFlag, (patch: Json) => {
+            changes.push(patch)
+        })
+        for fieldId in ["recording-enabled", "recording-input", "recording-retention"] {
+            assert(hasControl(view, fieldId))
+            assert(contains(controlHtml(view, fieldId), " disabled"))
+        }
+        controlChange(view, "recording-enabled", false)
+        controlChange(view, "recording-input", true)
+        controlInput(view, "recording-retention", "21")
+        controlBlur(view, "recording-retention")
+        assertEq(changes.length, 0)
+    }
+
+    [test]
+    func locked_recording_controls_refuse_changes_even_when_invoked_directly() {
+        verifyLockedPolicy(false, false)
+        verifyLockedPolicy(true, true)
+    }
+}

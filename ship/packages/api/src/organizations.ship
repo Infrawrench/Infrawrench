@@ -1,0 +1,45 @@
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { findRow, findRows } from "./found"
+import { addMember } from "./identity"
+import { ensureDefaultScorecard } from "./scorecards"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+export struct Organization {
+    // False when an earlier call had already made it.
+    created: bool
+    // The id is an organization this person is not in. Nothing was written.
+    taken: bool
+    problem: string
+}
+
+// Makes an organization with everything one starts with. Repeating it for one
+// id only adds what is missing, so a call that stopped part way, or two at
+// once, end with one organization, one owner and one Home.
+export func createOrganization(services: ApiServices, id: string, displayName: string, ownerId: string) Organization {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    fresh := [false]
+    failed := together(services.db, (batch: Batch) => {
+        made := rowsIn(batch, "INSERT INTO organizations (id, display_name, created_at, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id", [jsonValue(id), jsonValue(displayName), now, now])
+        if made.length == 0 { return }
+        changeIn(batch, "INSERT INTO dashboards (id, organization_id, name, is_default, created_at, updated_at) VALUES ($1, $2, 'Home', $3, $4, $5)", [jsonValue(uuid()), jsonValue(id), jsonValue(true), now, now])
+        fresh[0] = true
+    })
+    if failed != "" { return Organization { created: false, taken: false, problem: failed } }
+    if !fresh[0] {
+        members := findRows(services.db, "SELECT user_id FROM organization_members WHERE organization_id = $1", [jsonValue(id)])
+        if members.problem != "" { return Organization { created: false, taken: false, problem: members.problem } }
+        var theirs = members.rows.length == 0
+        for member in members.rows { if member.text("user_id") == ownerId { theirs = true } }
+        if !theirs { return Organization { created: false, taken: true, problem: "" } }
+    }
+    addMember(services, id, ownerId, "owner")
+    owner := findRow(services.db, "SELECT id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [jsonValue(id), jsonValue(ownerId)])
+    if owner.problem != "" || !owner.row.present() { return Organization { created: fresh[0], taken: false, problem: owner.problem != "" ? owner.problem : "The owner could not be added" } }
+    // Without it the first read adds it.
+    ensureDefaultScorecard(services, id)
+    return Organization { created: fresh[0], taken: false, problem: "" }
+}

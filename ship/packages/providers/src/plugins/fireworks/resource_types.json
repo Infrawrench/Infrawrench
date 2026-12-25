@@ -1,0 +1,1278 @@
+[
+  {
+    "id": "deployment",
+    "description": "Dedicated GPU capacity serving one base model, with its own replica window and accelerator type",
+    "dependsOn": [
+      {
+        "fieldKey": "baseModel",
+        "targetTypeId": "model",
+        "targetKey": "modelName",
+        "label": "serves"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "deployment",
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "deploymentId",
+        "label": "Deployment ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "acceleratorType",
+        "label": "Accelerator",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "acceleratorCount",
+        "label": "Accelerators / Replica",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "replicaCount",
+        "label": "Replicas Running",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "desiredReplicaCount",
+        "label": "Replicas Desired",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "minReplicaCount",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxReplicaCount",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "readyReplicaCount",
+        "label": "Replicas Ready",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "precision",
+        "label": "Precision",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scaleToZeroWindow",
+        "label": "Scale-to-zero Window",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deploymentName",
+        "label": "Deployment Resource Name",
+        "sensitive": false,
+        "description": "`accounts/{account}/deployments/{id}`"
+      },
+      {
+        "key": "deploymentId",
+        "label": "Deployment ID",
+        "sensitive": false
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "sensitive": false,
+        "description": "The model string to pass as `model` on an inference call"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "router",
+    "description": "A traffic router that spreads requests for one model string across several deployments",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "targetKey": "modelName",
+        "label": "routes"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "router",
+    "displayName": "Router",
+    "pluralDisplayName": "Routers",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "routerId",
+        "label": "Router ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deployments",
+        "label": "Deployments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "strategy",
+        "label": "Routing Strategy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["weightedRandom", "evenLoad"],
+        "description": "weightedRandom weights each deployment by its replica count; evenLoad keeps per-replica load balanced across deployments."
+      },
+      {
+        "key": "public",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "description": "When on, any Fireworks account can query the workload behind this router."
+      },
+      {
+        "key": "aliases",
+        "label": "Aliases",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoGenerated",
+        "label": "System-generated",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "routerName",
+        "label": "Router Resource Name",
+        "sensitive": false,
+        "description": "`accounts/{account}/routers/{id}`: pass this as `model` to route through it"
+      },
+      {
+        "key": "routerId",
+        "label": "Router ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model",
+    "description": "A base model or LoRA add-on visible to this Fireworks account",
+    "supportsMetrics": true,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "parameterCount",
+        "label": "Parameters",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "public",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportsServerless",
+        "label": "Serverless",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportsLora",
+        "label": "LoRA Add-ons",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportsImageInput",
+        "label": "Image Input",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportsTools",
+        "label": "Tool Calling",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "huggingFaceUrl",
+        "label": "Hugging Face",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "githubUrl",
+        "label": "GitHub",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deprecationDate",
+        "label": "Deprecation Date",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelName",
+        "label": "Model Resource Name",
+        "sensitive": false,
+        "description": "`accounts/{account}/models/{id}`, the inference `model` string"
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deployed-model",
+    "description": "A model attached to a deployment, typically a LoRA add-on on a base-model deployment",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "targetKey": "modelName",
+        "label": "serves"
+      },
+      {
+        "fieldKey": "deployment",
+        "targetTypeId": "deployment",
+        "targetKey": "deploymentName",
+        "label": "loaded onto"
+      }
+    ],
+    "iconKey": "model",
+    "displayName": "Deployed Model",
+    "pluralDisplayName": "Deployed Models",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "deployedModelId",
+        "label": "Deployed Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "deployment",
+        "label": "Deployment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "public",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "serverless",
+        "label": "Fireworks-managed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deployedModelName",
+        "label": "Deployed Model Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "model",
+        "label": "Model String",
+        "sensitive": false,
+        "description": "Pass this as `model` to route inference at the add-on"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dataset",
+    "description": "A JSONL dataset uploaded for fine-tuning, evaluation or batch inference",
+    "iconKey": "storage",
+    "displayName": "Dataset",
+    "pluralDisplayName": "Datasets",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "datasetId",
+        "label": "Dataset ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "exampleCount",
+        "label": "Examples",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "estimatedTokenCount",
+        "label": "Estimated Tokens",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "averageTurnCount",
+        "label": "Average Turns",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "datasetName",
+        "label": "Dataset Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "datasetId",
+        "label": "Dataset ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supervised-fine-tuning-job",
+    "description": "A supervised fine-tuning run that produces a LoRA add-on or a full model",
+    "dependsOn": [
+      {
+        "fieldKey": "baseModel",
+        "targetTypeId": "model",
+        "targetKey": "modelName",
+        "label": "trained from"
+      },
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "targetKey": "datasetName",
+        "label": "trains on"
+      },
+      {
+        "fieldKey": "evaluationDataset",
+        "targetTypeId": "dataset",
+        "targetKey": "datasetName",
+        "label": "evaluates on"
+      }
+    ],
+    "iconKey": "pipeline",
+    "displayName": "Fine-Tuning Job",
+    "pluralDisplayName": "Fine-Tuning Jobs",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "evaluationDataset",
+        "label": "Evaluation Dataset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputModel",
+        "label": "Output Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "epochs",
+        "label": "Epochs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "learningRate",
+        "label": "Learning Rate",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "loraRank",
+        "label": "LoRA Rank",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "batchSizeSamples",
+        "label": "Batch Size",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "progressPercent",
+        "label": "Progress (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "estimatedCost",
+        "label": "Estimated Cost (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedTime",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobName",
+        "label": "Job Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "outputModel",
+        "label": "Output Model Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dpo-job",
+    "description": "A preference fine-tuning run (DPO or ORPO) trained on chosen/rejected response pairs",
+    "dependsOn": [
+      {
+        "fieldKey": "baseModel",
+        "targetTypeId": "model",
+        "targetKey": "modelName",
+        "label": "trained from"
+      },
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "targetKey": "datasetName",
+        "label": "trains on"
+      }
+    ],
+    "iconKey": "pipeline",
+    "displayName": "DPO Job",
+    "pluralDisplayName": "DPO Jobs",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "outputModel",
+        "label": "Output Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lossMethod",
+        "label": "Loss Method",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "klBeta",
+        "label": "KL Beta",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "epochs",
+        "label": "Epochs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "learningRate",
+        "label": "Learning Rate",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "loraRank",
+        "label": "LoRA Rank",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "batchSizeSamples",
+        "label": "Batch Size",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "wandbUrl",
+        "label": "Weights & Biases Run",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedTime",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobName",
+        "label": "Job Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "outputModel",
+        "label": "Output Model Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch-inference-job",
+    "description": "An offline batch inference run over an input dataset",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "targetKey": "modelName",
+        "label": "runs"
+      },
+      {
+        "fieldKey": "inputDatasetId",
+        "targetTypeId": "dataset",
+        "targetKey": "datasetName",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputDatasetId",
+        "targetTypeId": "dataset",
+        "targetKey": "datasetName",
+        "label": "writes"
+      }
+    ],
+    "iconKey": "queue",
+    "displayName": "Batch Inference Job",
+    "pluralDisplayName": "Batch Inference Jobs",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "inputDatasetId",
+        "label": "Input Dataset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputDatasetId",
+        "label": "Output Dataset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "progressPercent",
+        "label": "Progress (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "totalInputRequests",
+        "label": "Input Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "successfullyProcessedRequests",
+        "label": "Succeeded",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "failedRequests",
+        "label": "Failed",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "runStartTime",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "endTime",
+        "label": "Ended",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Deadline",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobName",
+        "label": "Job Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "outputDatasetId",
+        "label": "Output Dataset ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "A member or service account of this Fireworks account, with its role",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["admin", "user", "contributor", "inference-user", "custom"],
+        "description": "admin, user, contributor or inference-user; custom defers to the permission preset."
+      },
+      {
+        "key": "permissionPreset",
+        "label": "Permission Preset",
+        "kind": "string",
+        "required": false,
+        "description": "Only used when the role is custom."
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Service Account",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userName",
+        "label": "User Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An API key belonging to a user in this Fireworks account. The plaintext value is returned once, at creation, and never again.",
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createTime",
+      "parentKey": "email"
+    },
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "userId",
+        "label": "User",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Owner Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "prefix",
+        "label": "Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "secure",
+        "label": "Plaintext Unknown to Fireworks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "lastUsed",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "prefix",
+        "label": "Key Prefix",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret",
+    "description": "An account-scoped secret Fireworks jobs can reference by key name (e.g. a Weights & Biases token). Values are write-only and never returned.",
+    "supportsCreate": true,
+    "iconKey": "secret",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "keyName",
+        "label": "Key Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secretName",
+        "label": "Secret Resource Name",
+        "sensitive": false
+      },
+      {
+        "key": "keyName",
+        "label": "Key Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "quota",
+    "description": "An accelerator quota granted to this Fireworks account, per accelerator and region",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "scaling",
+    "displayName": "Quota",
+    "pluralDisplayName": "Quotas",
+    "fields": [
+      {
+        "key": "quotaId",
+        "label": "Quota ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Enforced Limit",
+        "kind": "number",
+        "required": false,
+        "description": "Lower it below the approved maximum to cap spend."
+      },
+      {
+        "key": "maxValue",
+        "label": "Approved Maximum",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usage",
+        "label": "In Use",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "quotaId",
+        "label": "Quota ID",
+        "sensitive": false
+      },
+      {
+        "key": "quotaName",
+        "label": "Quota Resource Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

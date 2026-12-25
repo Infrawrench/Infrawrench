@@ -1,0 +1,229 @@
+import { Bytes, bytesOf, noBytes } from "std/bytes"
+import { floor, max, min } from "std/math"
+import { u16, u32 } from "./wire"
+import { unzstd } from "./zstd"
+
+// A picture, or what changed in it:
+//
+//   u8 codec | u8 flags | u16 rectangles | u32 sequence | u16 width | u16 height
+//   per rectangle: u16 x, y, width, height | u8 what | u32 colour
+//   the pixels, as the codec has them
+
+const HEADER = 12
+const RECT = 13
+
+const CODECS = ["raw", "zstd", "vp9", "webp", "jpeg"]
+const SOLID = 1
+const DELTA = 2
+
+export struct PixelRect {
+    x: number
+    y: number
+    w: number
+    h: number
+    // 0 pixels, 1 one colour, 2 the difference from what is there
+    op: number
+    // Blue in the lowest byte, then green, red and alpha.
+    colour: number
+}
+
+export struct Picture {
+    codec: string
+    keyframe: bool
+    seq: number
+    width: number
+    height: number
+    rects: PixelRect[]
+    blob: Bytes
+    problem: string
+}
+
+export func decodePicture(data: Bytes) Picture {
+    var rects: PixelRect[] = []
+    bad := (problem: string) => Picture { codec: "", keyframe: false, seq: 0, width: 0, height: 0, rects, blob: noBytes(), problem }
+    if data.size() < HEADER { return bad("payload is " + data.size() + " bytes, shorter than the header") }
+    if data.at(0) >= CODECS.length { return bad("unknown codec " + data.at(0)) }
+    count := u16(data, 2)
+    end := HEADER + count * RECT
+    if data.size() < end { return bad("rect table claims " + count + " rects, payload holds " + data.size() + " bytes") }
+    var at = HEADER
+    for at < end {
+        op := data.at(at + 8)
+        if op > DELTA { return bad("unknown rect op " + op) }
+        rects.push(PixelRect { x: u16(data, at), y: u16(data, at + 2), w: u16(data, at + 4), h: u16(data, at + 6), op, colour: u32(data, at + 9) })
+        at = at + RECT
+    }
+    return Picture { codec: CODECS[data.at(0)], keyframe: data.at(1) % 2 == 1, seq: u32(data, 4), width: u16(data, 8), height: u16(data, 10), rects, blob: data.slice(end, data.size()), problem: "" }
+}
+
+// How many bytes the rectangles that carry pixels need.
+export func pixelBytes(picture: Picture) number {
+    var total = 0
+    for rect in picture.rects { if rect.op != SOLID { total = total + rect.w * rect.h * 4 } }
+    return total
+}
+
+export struct Tiles {
+    images: Bytes[]
+    problem: string
+}
+
+// The images of a tiled codec, one for each rectangle that carries pixels,
+// each after its u32 length.
+export func imageTiles(picture: Picture) Tiles {
+    var images: Bytes[] = []
+    var at = 0
+    for rect in picture.rects {
+        if rect.op == SOLID { continue }
+        if at + 4 > picture.blob.size() { return Tiles { images, problem: "tile table ends after " + images.length + " of " + picture.rects.length } }
+        length := u32(picture.blob, at)
+        at = at + 4
+        if at + length > picture.blob.size() { return Tiles { images, problem: "tile " + images.length + " claims " + length + " bytes past the blob" } }
+        images.push(picture.blob.slice(at, at + length))
+        at = at + length
+    }
+    return Tiles { images, problem: "" }
+}
+
+// What a picture touches, so that only this much has to be drawn. Nothing when
+// the width is 0.
+export func touched(picture: Picture) PixelRect {
+    var x0 = 65536
+    var y0 = 65536
+    var x1 = 0
+    var y1 = 0
+    for rect in picture.rects {
+        if rect.w == 0 || rect.h == 0 { continue }
+        x0 = min(x0, rect.x)
+        y0 = min(y0, rect.y)
+        x1 = max(x1, rect.x + rect.w)
+        y1 = max(y1, rect.y + rect.h)
+    }
+    if x1 <= x0 { return PixelRect { x: 0, y: 0, w: 0, h: 0, op: 0, colour: 0 } }
+    return PixelRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0, op: 0, colour: 0 }
+}
+
+// Where the picture is kept: red, green, blue and alpha, row after row.
+export struct Surface {
+    width: number
+    height: number
+    read: (start: number, end: number) => Bytes
+    write: (at: number, data: Bytes) => void
+}
+
+func plainNumbers(data: Bytes) number[] {
+    var out: number[] = []
+    size := data.size()
+    var i = 0
+    for i < size {
+        out.push(data.at(i))
+        i = i + 1
+    }
+    return out
+}
+
+func fits(rect: PixelRect, surface: Surface) string {
+    if rect.x + rect.w <= surface.width && rect.y + rect.h <= surface.height { return "" }
+    return "rect " + rect.x + "," + rect.y + " " + rect.w + "x" + rect.h + " does not fit a " + surface.width + "x" + surface.height + " canvas"
+}
+
+// Rows as wide as the surface go in one piece.
+func put(surface: Surface, rect: PixelRect, pixels: number[]) void {
+    if rect.w == 0 || rect.h == 0 { return }
+    data := bytesOf(pixels)
+    if rect.w == surface.width { return surface.write(rect.y * surface.width * 4, data) }
+    stride := rect.w * 4
+    var row = 0
+    for row < rect.h {
+        surface.write(((rect.y + row) * surface.width + rect.x) * 4, data.slice(row * stride, (row + 1) * stride))
+        row = row + 1
+    }
+}
+
+func filled(rect: PixelRect) number[] {
+    var out: number[] = []
+    blue := rect.colour % 256
+    green := floor(rect.colour / 256) % 256
+    red := floor(rect.colour / 65536) % 256
+    alpha := floor(rect.colour / 16777216)
+    var left = rect.w * rect.h
+    for left > 0 {
+        out.push(red)
+        out.push(green)
+        out.push(blue)
+        out.push(alpha)
+        left = left - 1
+    }
+    return out
+}
+
+// The host has blue first; a canvas wants red first.
+func swapped(pixels: number[], start: number, end: number) number[] {
+    var out: number[] = []
+    var at = start
+    for at < end {
+        out.push(pixels[at + 2])
+        out.push(pixels[at + 1])
+        out.push(pixels[at])
+        out.push(pixels[at + 3])
+        at = at + 4
+    }
+    return out
+}
+
+func added(surface: Surface, rect: PixelRect, pixels: number[], start: number) number[] {
+    var out: number[] = []
+    var at = start
+    var row = 0
+    for row < rect.h {
+        first := ((rect.y + row) * surface.width + rect.x) * 4
+        old := surface.read(first, first + rect.w * 4)
+        var i = 0
+        for i < rect.w * 4 {
+            out.push((old.at(i) + pixels[at + 2]) & 255)
+            out.push((old.at(i + 1) + pixels[at + 1]) & 255)
+            out.push((old.at(i + 2) + pixels[at]) & 255)
+            out.push((old.at(i + 3) + pixels[at + 3]) & 255)
+            at = at + 4
+            i = i + 4
+        }
+        row = row + 1
+    }
+    return out
+}
+
+// Draws the solid rectangles of a picture whose pixels are images.
+export func applySolids(picture: Picture, surface: Surface) string {
+    for rect in picture.rects {
+        if rect.op != SOLID { continue }
+        problem := fits(rect, surface)
+        if problem != "" { return problem }
+        put(surface, rect, filled(rect))
+    }
+    return ""
+}
+
+// Draws a picture. Gives why it could not, or "".
+export func applyPicture(picture: Picture, surface: Surface) string {
+    expected := pixelBytes(picture)
+    var pixels: number[] = []
+    if picture.codec == "raw" { pixels = plainNumbers(picture.blob) } else if picture.codec == "zstd" {
+        plain := unzstd(picture.blob, expected)
+        if plain.problem != "" { return plain.problem }
+        pixels = plain.data
+    } else { return "a " + picture.codec + " picture is not made of plain pixels" }
+    if pixels.length != expected { return "blob is " + pixels.length + " bytes, expected " + expected }
+    var at = 0
+    for rect in picture.rects {
+        problem := fits(rect, surface)
+        if problem != "" { return problem }
+        if rect.op == SOLID {
+            put(surface, rect, filled(rect))
+            continue
+        }
+        end := at + rect.w * rect.h * 4
+        put(surface, rect, rect.op == DELTA ? added(surface, rect, pixels, at) : swapped(pixels, at, end))
+        at = end
+    }
+    return ""
+}

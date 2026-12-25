@@ -1,0 +1,667 @@
+import { SshClient, sshExec } from "std/ssh"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { Dict, dict, map, slice } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { contains, indexOf, join, len, replace, split, stripSuffix, substring, toLower, trim } from "std/str"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { isoFromMillis, now, sleep } from "std/time"
+import { Plugin, PluginClient, ClientReply, SshExecHost, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { cloudBootstrap } from "@infrawrench/ship-providers/agents/commands/bootstrap"
+import { installCloudServer } from "@infrawrench/ship-providers/agents/commands/server"
+import { installLinked, nibbletsLinks, writeLinks } from "@infrawrench/ship-providers/agents/commands/nibblets"
+import { branchPrompt, writeCredential, writePrompt } from "@infrawrench/ship-providers/agents/commands/branch"
+import { applyPolicy, policyFailure } from "@infrawrench/ship-providers/agents/commands/policy"
+import { logout } from "@infrawrench/ship-providers/agents/commands/authorize"
+import { quotedContent } from "@infrawrench/ship-providers/agents/commands/shared"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { everyType, syncResources } from "./account_sync"
+import { Ran, Target, connectHost } from "./remote"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { keyText } from "./ssh_hosts"
+import { issueLinkCredential } from "./agents"
+import { connectedTo, githubConfigured, githubRepos, githubToken } from "./github"
+import { Work, branchToken, onForge, sessionWork } from "./git_tokens"
+import { checkPolicy, storedPolicy } from "./t3_policy"
+
+// Turns a new machine into an agent server: waits for it, runs the setup over
+// SSH and writes each step into the session's log.
+
+// The name of the key every agent server of an organization accepts.
+export func keyName() string { return "infrawrench-agent" }
+const COMPLETE = "Agent VM setup complete."
+const STEP = "INFRAWRENCH_AGENT_STEP:"
+const SETUP_MS = 900000
+const LEASE_MS = 1200000
+const RETRY_MS = 5000
+const LONGEST_COMMAND_MS = 3600000
+const SHORT_COMMAND_MS = 240000
+const INSTALL_MS = 300000
+const OUTPUT_LIMIT = 16777216
+
+// Sessions this server is setting up right now, and those it has picked up again.
+const busy = dict<bool>()
+const resumed = dict<bool>()
+
+export func surfaceOf(text: string) string { return text == "t3-code" || text == "nibblets" ? text : "terminal" }
+
+export func accessOf(text: string) string { return text == "tailscale" ? "tailscale" : "t3-connect" }
+
+export func toolOf(text: string) string { return text == "claude-code" ? "claude-code" : "codex" }
+
+export func logsOf(row: Json) string[] { return stringsOf(jsonColumn(row, "logs")) }
+
+export func setupDone(row: Json) bool {
+    for line in logsOf(row) { if line == COMPLETE { return true } }
+    return false
+}
+
+// What a session is doing, given what its machine is doing.
+export func statusFor(done: bool, machine: string) string {
+    if machine == "up" { return done ? "up" : "setting-up" }
+    return machine == "setting-up" && done ? "stopped" : machine
+}
+
+export func isTrue(row: Json, column: string) bool { return row.flag(column) || row.num(column) == 1 }
+
+export func stampOf(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+export func policyValue(policy: Json) Json { return policy.kind() == "object" ? jsonValue(policy.encode()) : jsonValue(null) }
+
+export func loadSession(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT * FROM agent_sessions WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+// Credentials inside addresses and tokens never reach a log people read.
+export func withoutSecrets(text: string) string {
+    var out = text
+    for found in findMatches("//([^/@:\\s]+):([^@\\s]+)@", "", out).list() { out = replace(out, found.at(0).asText(), "//" + found.at(1).asText() + ":***@") }
+    for found in findMatches("iwj_[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)?", "", out).list() { out = replace(out, found.at(0).asText(), "iwj_***") }
+    return out
+}
+
+// Adds a line to a session's log. An empty status keeps the one it has.
+export func addLog(services: ApiServices, id: string, said: string, status: string) void {
+    line := withoutSecrets(said)
+    row := findRow(services.db, "SELECT logs, status FROM agent_sessions WHERE id = $1", [jsonValue(id)]).row
+    if !row.present() { return }
+    var logs = logsOf(row)
+    if logs.length == 0 || logs[logs.length - 1] != line { logs.push(line) }
+    kept := findRow(services.db, "UPDATE agent_sessions SET logs = $1, status = $2, updated_at = $3 WHERE id = $4 RETURNING id", [
+        jsonValue(jsonValue(logs).encode()), jsonValue(status != "" ? status : row.text("status")), stampOf(services), jsonValue(id)
+    ])
+    if kept.problem != "" { eprintln("[agents] could not log a step of " + id + ": " + kept.problem) }
+}
+
+// ---------------------------------------------------------------------------
+// The machine
+// ---------------------------------------------------------------------------
+
+export func typeIn(plugin: Plugin, typeId: string) Json {
+    for kind in plugin.resourceTypes { if kind.text("id") == typeId { return kind } }
+    return Json {}
+}
+
+export func missingThere(message: string, status: number) bool {
+    if status > 0 { return status == 404 }
+    return testPattern("\\bAPI error 404\\b", "", message) || testPattern("\\bresource\\b[^\\n]*\\bnot found\\b", "i", message)
+}
+
+export func machineStatus(kind: Json, resource: Json) string {
+    when := kind.get("sshEndpoint").get("runningWhen")
+    if !when.present() { return "up" }
+    shown := resource.get("fields").get(when.text("fieldKey"))
+    return toLower(shown.present() ? shown.asText() : "") == toLower(when.text("value")) ? "up" : "setting-up"
+}
+
+export struct Machine {
+    problem: string
+    // How the provider refused, when it did: 0 when it was never asked.
+    status: number
+    gone: bool
+    kind: Json
+    resource: Json
+}
+
+// Asks the provider about a session's machine and keeps what it says.
+export func readMachine(services: ApiServices, orgId: string, row: Json) Machine {
+    var found = Machine { problem: "Agent session account is no longer available", status: 0, gone: false, kind: Json {}, resource: Json {} }
+    reply := withAccount(services, orgId, row.text("account_id"), (plugin: Plugin, client: PluginClient) => {
+        if plugin.manifest.text("id") != row.text("plugin_id") { return ClientReply.Void }
+        get := client.getResource
+        answer := get(row.text("resource_type_id"), row.text("vm_resource_id"), row.text("account_id"))
+        kind := typeIn(plugin, row.text("resource_type_id"))
+        found = match answer {
+            ClientReply.Err(message, status) => Machine { problem: message != "" ? message : "The provider did not answer", status, gone: missingThere(message, status), kind, resource: Json {} },
+            _ => Machine { problem: "", status: 200, gone: false, kind, resource: replyJson(answer) },
+        }
+        return ClientReply.Void
+    })
+    if !replyOk(reply) { return Machine { problem: replyError(reply), status: 0, gone: false, kind: Json {}, resource: Json {} } }
+    if found.problem == "" { keepMachine(services, orgId, row.text("vm_resource_id"), found.resource) }
+    return found
+}
+
+func keepMachine(services: ApiServices, orgId: string, id: string, resource: Json) void {
+    objectOr := (value: Json) => jsonValue((value.kind() == "object" ? value : Json {}).encode())
+    textOr := (key: string) => resource.text(key) != "" ? resource.get(key) : jsonValue(null)
+    outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : resource.get("outputs")
+    name := resource.text("displayName")
+    kept := findRow(services.db, "UPDATE resources SET display_name = CASE WHEN $1 = '' THEN display_name ELSE $2 END, external_id = $3, fields_json = $4, outputs_json = $5, parent_resource_id = $6, updated_at = $7 WHERE id = $8 AND organization_id = $9 RETURNING id", [
+        jsonValue(name), jsonValue(name), textOr("externalId"), objectOr(resource.get("fields")), objectOr(outputs), textOr("parentResourceId"), stampOf(services), jsonValue(id), jsonValue(orgId)
+    ])
+    if kept.problem != "" { eprintln("[agents] could not refresh a machine: " + kept.problem) }
+}
+
+struct Place {
+    problem: string
+    target: Target
+}
+
+func nowhere(problem: string) Place { return Place { problem, target: Target { host: "", port: 22, user: "", privateKey: "" } } }
+
+func placeOf(machine: Machine) Place {
+    end := machine.kind.get("sshEndpoint")
+    if end.kind() != "object" { return nowhere("Agent VM resource type does not expose an SSH endpoint") }
+    key := end.text("hostOutputKey")
+    fields := machine.resource.get("fields")
+    outputs := machine.resource.get("resolvedOutputs").kind() == "object" ? machine.resource.get("resolvedOutputs") : machine.resource.get("outputs")
+    shown := outputs.get(key).present() ? outputs.get(key) : fields.get(key)
+    host := trim(shown.present() ? shown.asText() : "")
+    if host == "" { return nowhere("Agent VM has no SSH host yet (" + key + ")") }
+    var user = end.text("defaultUsername")
+    if user == "" { user = machine.kind.get("agentVm").text("defaultUsername") }
+    if user == "" { user = "root" }
+    if end.text("usernameFieldKey") != "" && trim(fields.text(end.text("usernameFieldKey"))) != "" { user = trim(fields.text(end.text("usernameFieldKey"))) }
+    return Place { problem: "", target: Target { host, port: 22, user, privateKey: "" } }
+}
+
+struct Key {
+    text: string
+    problem: string
+}
+
+func agentKey(services: ApiServices, orgId: string) Key {
+    row := findRow(services.db, "SELECT id FROM ssh_keys WHERE organization_id = $1 AND name = $2 LIMIT 1", [jsonValue(orgId), jsonValue(keyName())]).row
+    if row.text("id") == "" { return Key { text: "", problem: "Agent SSH key \"" + keyName() + "\" not found for this organization" } }
+    read := keyText(services, orgId, row.text("id"))
+    return Key { text: read.text, problem: read.problem }
+}
+
+func withKey(target: Target, privateKey: string) Target { return Target { host: target.host, port: target.port, user: target.user, privateKey } }
+
+// Where the machine is at this moment, if it can be reached at all.
+func placeNow(services: ApiServices, orgId: string, row: Json) Place {
+    machine := readMachine(services, orgId, row)
+    if machine.problem != "" { return nowhere(machine.problem) }
+    place := placeOf(machine)
+    if place.problem != "" { return place }
+    key := agentKey(services, orgId)
+    return key.problem != "" ? nowhere(key.problem) : Place { problem: "", target: withKey(place.target, key.text) }
+}
+
+func broken(problem: string) Ran { return Ran { problem, code: -1, stdout: "", stderr: "", trust: jsonValue(null) } }
+
+// Runs one command there. The machine is minutes old and its provider's API
+// gave the address, so there is no key of its host to compare with yet.
+func runThere(services: ApiServices, orgId: string, target: Target, command: string, stdin: string, longestMs: number, heard: async (text: string) => void) Ran {
+    dial := dialAddress("SSH host", target.host)
+    if dial.problem != "" { return broken(dial.problem) }
+    var before: SshClient[] = []
+    done := oneshot()
+    link := connectHost(services, orgId, "any", before, dial.address, target, Json {}, () => { done.resolve(Json { lost: true }) })
+    if link.problem != "" { return broken("SSH connection failed: " + link.problem) }
+    finish := () => {
+        done.resolve(sshExec(link.client, command, stdin, stdin != "", OUTPUT_LIMIT, (text: string) => {
+            heard(text)
+            return true
+        }))
+    }
+    _running := spawn finish()
+    result := awaitOneshotTimeout(done, longestMs)
+    link.client.destroy()
+    if !result.present() { return broken("The command did not finish in time") }
+    if result.flag("lost") || result.text("error") != "" || result.num("code") < 0 { return broken("SSH connection failed: the connection closed before the command finished") }
+    return Ran { problem: "", code: result.num("code"), stdout: result.text("stdout"), stderr: result.text("stderr"), trust: jsonValue(null) }
+}
+
+func quiet(_text: string) void {}
+
+func linesOf(text: string) string[] { return split(replace(text, "\r\n", "\n"), "\n") }
+
+// Why a command failed: its last 40 lines, which is where the reason is.
+export func failureText(code: number, stdout: string, stderr: string) string {
+    source := trim(stderr) != "" ? stderr : stdout
+    var lines: string[] = []
+    for line in linesOf(source) { if trim(line) != "" { lines.push(line) } }
+    var shown = lines
+    if lines.length > 40 {
+        shown = ["… (" + (lines.length - 40) + " earlier lines omitted)"]
+        for line in slice(lines, lines.length - 40, lines.length) { shown.push(line) }
+    }
+    output := trim(join(shown, "\n"))
+    return "Agent VM setup command failed with exit " + code + (output != "" ? ": " + output : "")
+}
+
+func checked(ran: Ran) string {
+    if ran.problem != "" { return ran.problem }
+    return ran.code != 0 ? failureText(ran.code, ran.stdout, ran.stderr) : ""
+}
+
+export func worthRetrying(problem: string) bool {
+    return testPattern("ssh connection failed|timed out|timeout|econnrefused|connection refused|handshake|ready timeout|all configured authentication methods failed|could not get lock|dpkg[^\\n]*lock|lock[^\\n]*/var/lib/(dpkg|apt)|command failed with exit 124\\b", "i", problem)
+}
+
+// ---------------------------------------------------------------------------
+// The setup
+// ---------------------------------------------------------------------------
+
+func waitForMachine(services: ApiServices, orgId: string, row: Json) Place {
+    started := now()
+    var last = "VM is not ready for SSH yet"
+    for now() - started < SETUP_MS {
+        machine := readMachine(services, orgId, row)
+        if machine.gone { return nowhere(machine.problem) }
+        if machine.problem != "" { last = machine.problem }
+        else if machineStatus(machine.kind, machine.resource) != "up" { last = "VM is still provisioning" }
+        else {
+            place := placeOf(machine)
+            if place.problem == "" { return place }
+            last = place.problem
+        }
+        sleep(RETRY_MS)
+    }
+    return nowhere("Timed out waiting for the agent VM SSH endpoint: " + last)
+}
+
+struct Steps {
+    rest: string
+    last: string
+}
+
+func stepLine(services: ApiServices, id: string, steps: Steps, line: string) void {
+    at := indexOf(line, STEP)
+    if at < 0 { return }
+    said := trim(substring(line, at + len(STEP), len(line)))
+    if said == "" || said == steps.last { return }
+    steps.last = said
+    addLog(services, id, said, "setting-up")
+}
+
+func heardSteps(services: ApiServices, id: string, steps: Steps, text: string) void {
+    lines := split(steps.rest + text, "\n")
+    steps.rest = lines[lines.length - 1]
+    for line in slice(lines, 0, lines.length - 1) { stepLine(services, id, steps, line) }
+}
+
+func finished(output: string) bool { return contains(output, STEP + "Bootstrap complete.") || contains(output, STEP + "Bootstrap already complete.") }
+
+func bootstrapOn(services: ApiServices, orgId: string, id: string, target: Target, command: string) Ran {
+    started := now()
+    steps := Steps { rest: "", last: "" }
+    var last = "SSH did not become reachable"
+    for now() - started < SETUP_MS {
+        ran := runThere(services, orgId, target, command, "", LONGEST_COMMAND_MS, (text: string) => { heardSteps(services, id, steps, text) })
+        stepLine(services, id, steps, steps.rest)
+        steps.rest = ""
+        if ran.problem == "" && ran.code == 0 { return ran }
+        if ran.problem == "" && finished(ran.stderr + "\n" + ran.stdout) {
+            stepLine(services, id, steps, STEP + "Bootstrap reported completion despite exit " + ran.code + "; treating the VM as set up.")
+            return Ran { problem: "", code: 0, stdout: ran.stdout, stderr: ran.stderr, trust: ran.trust }
+        }
+        last = checked(ran)
+        if !worthRetrying(last) { return broken(last) }
+        first := linesOf(last)[0]
+        stepLine(services, id, steps, STEP + "Retrying VM setup: " + (len(first) > 140 ? substring(first, 0, 140) + "…" : first))
+        sleep(RETRY_MS)
+    }
+    return broken("Timed out connecting to the agent VM over SSH: " + last)
+}
+
+func warningIn(stderr: string) string {
+    for line in linesOf(stderr) {
+        if contains(line, "git clone failed") || contains(line, "workspace is not a git") || contains(line, "nibblets needs a restart") { return trim(line) }
+    }
+    return ""
+}
+
+// The same address with a short-lived token in it, for a private repository
+// the organization has connected. "" when there is none.
+func cloneAddress(services: ApiServices, orgId: string, repo: string) string {
+    found := findMatches("^https://(www[.])?github[.]com/([^/]+)/([^/]+?)([.]git)?/?$", "i", trim(repo)).list()
+    if found.length == 0 || !githubConfigured() { return "" }
+    name := found[0].at(2).asText() + "/" + found[0].at(3).asText()
+    for install in connectedTo(services, orgId) {
+        repos := githubRepos(services, install.num("id"))
+        if !repos.done { continue }
+        for one in repos.value.list() {
+            if toLower(one.text("fullName")) != toLower(name) { continue }
+            token := githubToken(services, install.num("id"))
+            return token != "" ? "https://x-access-token:" + token + "@github.com/" + name + ".git" : ""
+        }
+    }
+    return ""
+}
+
+func handLink(services: ApiServices, orgId: string, row: Json, target: Target) Key {
+    none := Key { text: "", problem: "" }
+    if row.text("agent_link_id") == "" { return none }
+    secret := issueLinkCredential(services, row.text("agent_link_id"))
+    if secret == "" { return none }
+    base := services.baseUrl != "" ? stripSuffix(services.baseUrl, "/") : "https://app.infrawrench.com"
+    problem := checked(runThere(services, orgId, target, writeLinks(), nibbletsLinks(base, secret), SHORT_COMMAND_MS, quiet))
+    if problem != "" { return Key { text: "", problem } }
+    addLog(services, row.text("id"), "Handed the server its link to this organization.", "setting-up")
+    return Key { text: "linked", problem: "" }
+}
+
+// Gives the machine what it needs to push its branch, and at first also the
+// branch's page as its prompt.
+func handBranch(services: ApiServices, orgId: string, row: Json, target: Target, prompt: bool) string {
+    if surfaceOf(row.text("surface")) != "terminal" || !onForge(row.text("repo")) { return "" }
+    return match sessionWork(services, orgId, row.text("id")) {
+        work: Work => handWork(services, orgId, row.text("id"), work, target, prompt),
+        _ => "",
+    }
+}
+
+func handWork(services: ApiServices, orgId: string, id: string, work: Work, target: Target, prompt: bool) string {
+    token := branchToken(services, work.repositoryId, "agent:" + id, work.ref, 21600)
+    if token.problem != "" {
+        addLog(services, id, "Warning: no credential for the branch: " + token.problem, "setting-up")
+        return ""
+    }
+    unwritten := checked(runThere(services, orgId, target, writeCredential(work.page.forgeOrigin), token.token, SHORT_COMMAND_MS, quiet))
+    if unwritten != "" || !prompt { return unwritten }
+    unsent := checked(runThere(services, orgId, target, writePrompt(), branchPrompt(work.page, id), SHORT_COMMAND_MS, quiet))
+    if unsent != "" { return unsent }
+    addLog(services, id, "Handed the VM a credential that pushes " + work.page.branch + " for 6 hours, and the branch page as its first prompt.", "setting-up")
+    return ""
+}
+
+export func refreshInstaller(services: ApiServices, orgId: string, accountId: string) void {
+    var all: string[] = []
+    read := syncResources(services, orgId, accountId, all, everyType)
+    if read.problem != "" { eprintln("[agents] could not refresh account " + accountId + " after an install: " + read.problem) }
+}
+
+// Lets an installer run its scripts on a machine.
+export func scriptHost(run: async (script: string) => Ran) SshExecHost {
+    return SshExecHost {
+        exec: (script: string) => {
+            ran := run(script)
+            if ran.problem != "" { return ClientReply.Err(ran.problem, 0) }
+            if ran.code != 0 { return ClientReply.Err(trim(ran.stderr) != "" ? trim(ran.stderr) : "SSH installation failed (exit " + ran.code + ").", 0) }
+            return ClientReply.Ok(jsonValue(ran.stdout))
+        }
+    }
+}
+
+func installService(services: ApiServices, orgId: string, id: string, accountId: string, target: Target) string {
+    var name = ""
+    var result = Json {}
+    var pluginId = ""
+    reply := withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        if client.installOnSsh == null || !plugin.manifest.get("sshInstall").present() { return ClientReply.Void }
+        name = plugin.manifest.text("displayName")
+        pluginId = plugin.manifest.text("id")
+        addLog(services, id, "Installing " + name + " on the VM.", "setting-up")
+        install := client.installOnSsh
+        done := install(scriptHost((script: string) => runThere(services, orgId, target, "sh -s", script, INSTALL_MS, quiet)))
+        if replyOk(done) { result = replyJson(done) }
+        return done
+    })
+    if name == "" {
+        addLog(services, id, "Skipped an attached service: its account is gone or cannot install over SSH.", "setting-up")
+        return ""
+    }
+    if !replyOk(reply) { return name + " installation failed: " + replyError(reply) }
+    addLog(services, id, name + ": " + result.text("message"), "setting-up")
+    if result.text("address") != "" { addLog(services, id, name + " address: " + result.text("address"), "setting-up") }
+    for warning in result.rows("warnings") { addLog(services, id, "Warning: " + name + ": " + warning.asText(), "setting-up") }
+
+    var installs: Json[] = []
+    held := findRow(services.db, "SELECT service_installs_json FROM agent_sessions WHERE id = $1", [jsonValue(id)]).row
+    for one in jsonColumn(held, "service_installs_json").list() { if one.text("accountId") != accountId { installs.push(one) } }
+    var made = Json { accountId, pluginId, message: result.text("message") }
+    for key in ["address", "ref"] { if result.text(key) != "" { made = made.set(key, result.get(key)) } }
+    installs.push(made)
+    kept := findRow(services.db, "UPDATE agent_sessions SET service_installs_json = $1, updated_at = $2 WHERE id = $3 RETURNING id", [jsonValue(jsonValue(installs).encode()), stampOf(services), jsonValue(id)])
+    if kept.problem != "" { return "The installation of " + name + " could not be recorded" }
+    refreshInstaller(services, orgId, accountId)
+    return ""
+}
+
+// Undoes what attached services keep about a machine that is going away.
+export func releaseServices(services: ApiServices, orgId: string, row: Json) void {
+    for install in jsonColumn(row, "service_installs_json").list() {
+        if install.text("ref") == "" { continue }
+        released := withAccount(services, orgId, install.text("accountId"), (_plugin: Plugin, client: PluginClient) => {
+            if client.releaseSshInstall == null { return ClientReply.Void }
+            release := client.releaseSshInstall
+            return release(install.get("ref"))
+        })
+        if replyOk(released) { refreshInstaller(services, orgId, install.text("accountId")) }
+    }
+}
+
+func setupCommand(services: ApiServices, orgId: string, row: Json, linked: bool) string {
+    surface := surfaceOf(row.text("surface"))
+    if surface == "nibblets" { return installLinked(linked) }
+    tool := toolOf(row.text("tool"))
+    if surface == "t3-code" { return installCloudServer(tool, row.text("workspace_name"), storedPolicy(jsonColumn(row, "t3_policy"))) }
+    return cloudBootstrap(tool, row.text("workspace_name"), row.text("branch_name"), row.text("repo"), readJson(row.text("setup_plan_json")), cloneAddress(services, orgId, row.text("repo")))
+}
+
+// "" once the machine is ready.
+func runSetup(services: ApiServices, orgId: string, row: Json, readyToken: string) string {
+    id := row.text("id")
+    if row.text("vm_resource_id") == "" { return "Agent session has no VM" }
+    addLog(services, id, setupDone(row) ? "Refreshing agent workspace and tool configuration." : "Preparing VM for coding session.", "setting-up")
+    key := agentKey(services, orgId)
+    if key.problem != "" { return key.problem }
+    place := waitForMachine(services, orgId, row)
+    if place.problem != "" { return place.problem }
+    target := withKey(place.target, key.text)
+    addLog(services, id, "Waiting for VM SSH to become available.", "setting-up")
+    surface := surfaceOf(row.text("surface"))
+    addLog(services, id, surface == "nibblets" ? "Installing the Nibblets server." : (surface == "t3-code" ? "Installing the T3 Code server and its agent CLI." : "Installing coding tools and preparing workspace."), "setting-up")
+
+    reached := waitForSsh(services, orgId, id, target)
+    if reached != "" { return reached }
+    var linked = false
+    if surface == "nibblets" {
+        link := handLink(services, orgId, row, target)
+        if link.problem != "" { return link.problem }
+        linked = link.text != ""
+    }
+    unhanded := handBranch(services, orgId, row, target, true)
+    if unhanded != "" { return unhanded }
+
+    ran := bootstrapOn(services, orgId, id, target, setupCommand(services, orgId, row, linked))
+    if ran.problem != "" { return ran.problem }
+    warning := warningIn(ran.stderr)
+    if warning != "" { addLog(services, id, "Warning: " + warning, "setting-up") }
+    for accountId in stringsOf(jsonColumn(row, "service_account_ids")) {
+        problem := installService(services, orgId, id, accountId, target)
+        if problem != "" { return problem }
+    }
+    if readyToken != "" {
+        ready := "$HOME/.infrawrench-agent/launch-ready"
+        problem := checked(runThere(services, orgId, target, "mkdir -p \"" + ready + "\" && touch \"" + ready + "/" + quotedContent(readyToken) + "\"", "", SHORT_COMMAND_MS, quiet))
+        if problem != "" { return problem }
+    }
+    addLog(services, id, COMPLETE, "up")
+    return ""
+}
+
+// A machine reports itself running before it accepts connections. A link or a
+// credential is only made once somebody is there to receive it.
+func waitForSsh(services: ApiServices, orgId: string, id: string, target: Target) string {
+    started := now()
+    var last = ""
+    for now() - started < SETUP_MS {
+        last = checked(runThere(services, orgId, target, "true", "", SHORT_COMMAND_MS, quiet))
+        if last == "" { return "" }
+        if !worthRetrying(last) { return last }
+        first := linesOf(last)[0]
+        addLog(services, id, "Retrying VM setup: " + (len(first) > 140 ? substring(first, 0, 140) + "…" : first), "setting-up")
+        sleep(RETRY_MS)
+    }
+    return "Timed out connecting to the agent VM over SSH: " + last
+}
+
+// Sets a machine up unless that is done or under way. `again` does it even
+// when it is done, after any setup already running here.
+export func setUp(services: ApiServices, orgId: string, id: string, again: bool, readyToken: string) void {
+    for busy.has(id) {
+        if !again { return }
+        sleep(250)
+    }
+    busy.put(id, true)
+    claimSetup(services, orgId, id, again, readyToken)
+    busy.remove(id)
+}
+
+func claimSetup(services: ApiServices, orgId: string, id: string, again: bool, readyToken: string) void {
+    row := loadSession(services, orgId, id)
+    if row.text("id") == "" || (setupDone(row) && !again) { return }
+    at := currentMillis(services)
+    claimed := findRow(services.db, "UPDATE agent_sessions SET setup_lease_until = $1 WHERE id = $2 AND organization_id = $3 AND (setup_lease_until IS NULL OR setup_lease_until <= $4) RETURNING id", [
+        jsonValue(isoFromMillis(at + LEASE_MS)), jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(at))
+    ])
+    // Another server is at it.
+    if claimed.row.text("id") == "" { return }
+    problem := runSetup(services, orgId, row, readyToken)
+    if problem != "" { addLog(services, id, "Setup failed: " + problem, "setting-up") }
+    freed := findRow(services.db, "UPDATE agent_sessions SET setup_lease_until = NULL WHERE id = $1 RETURNING id", [jsonValue(id)])
+    if freed.problem != "" { eprintln("[agents] could not release the setup of " + id + ": " + freed.problem) }
+}
+
+// Picks up a setup that a restart of this server cut short, once.
+export func resumeSetup(services: ApiServices, orgId: string, row: Json) void {
+    id := row.text("id")
+    if row.text("vm_resource_id") == "" || row.text("status") == "failed" || setupDone(row) || resumed.has(id) { return }
+    resumed.put(id, true)
+    _work := spawn setUp(services, orgId, id, false, "")
+}
+
+// ---------------------------------------------------------------------------
+// A machine that is already set up
+// ---------------------------------------------------------------------------
+
+export func renewCredential(services: ApiServices, orgId: string, id: string) void {
+    row := loadSession(services, orgId, id)
+    if row.text("vm_resource_id") == "" || surfaceOf(row.text("surface")) != "terminal" || !onForge(row.text("repo")) { return }
+    place := placeNow(services, orgId, row)
+    if place.problem != "" { return }
+    problem := handBranch(services, orgId, row, place.target, false)
+    if problem != "" { eprintln("[agents] could not renew the credential of " + id + ": " + withoutSecrets(problem)) }
+}
+
+export func signOutT3(services: ApiServices, orgId: string, row: Json) void {
+    if row.text("vm_resource_id") == "" || surfaceOf(row.text("surface")) != "t3-code" || accessOf(row.text("t3_access")) == "tailscale" { return }
+    place := placeNow(services, orgId, row)
+    if place.problem != "" { return }
+    ran := runThere(services, orgId, place.target, logout(), "", SHORT_COMMAND_MS, quiet)
+    if ran.problem == "" { addLog(services, row.text("id"), "Revoked the T3 Connect environment link.", "") }
+}
+
+export func samePolicy(a: Json, b: Json) bool { return a.kind() == "object" ? a.equivalent(b) : b.kind() != "object" }
+
+func applyTo(services: ApiServices, orgId: string, row: Json, policy: Json, restart: bool) Json {
+    base := Json { sessionId: row.text("id"), projectName: row.text("project_name") }
+    said := (outcome: string, message: string) => message != "" ? base.merge(Json { outcome, message }) : base.set("outcome", jsonValue(outcome))
+    if policy.kind() == "object" {
+        fit := checkPolicy(policy, toolOf(row.text("tool")), accessOf(row.text("t3_access")))
+        if !fit.valid { return said("skipped", fit.first) }
+    }
+    if samePolicy(policy, storedPolicy(jsonColumn(row, "t3_policy"))) && !(restart && isTrue(row, "t3_policy_restart_pending")) { return said("unchanged", "") }
+    id := row.text("id")
+    if !setupDone(row) {
+        problem := keepPolicy(services, id, policy, false)
+        return problem != "" ? said("failed", problem) : said("setting-up", "")
+    }
+    place := placeNow(services, orgId, row)
+    if place.problem != "" { return said("failed", "The server could not be reached. Is the VM running?") }
+    ran := runThere(services, orgId, place.target, applyPolicy(policy, restart), "", SHORT_COMMAND_MS, quiet)
+    if ran.problem != "" { return said("failed", ran.problem) }
+    if ran.code != 0 {
+        message := applyProblem(ran.code, ran.stderr)
+        addLog(services, id, "Could not apply the T3 Code policy: " + message, "")
+        return said("failed", message)
+    }
+    unkept := keepPolicy(services, id, policy, !restart)
+    if unkept != "" { return said("failed", unkept) }
+    there := policy.kind() == "object"
+    addLog(services, id, there ? (restart ? "Applied the organization's T3 Code policy and restarted T3 Code." : "Installed the organization's T3 Code policy; it applies when T3 Code next restarts.") : (restart ? "Removed the T3 Code policy and restarted T3 Code." : "Removed the T3 Code policy; T3 Code keeps enforcing it until it next restarts."), "")
+    return said(restart ? "applied" : "installed", "")
+}
+
+// The machine's own last words, where it has any.
+export func applyProblem(code: number, stderr: string) string {
+    if code == 3 || code == 124 { return policyFailure(code) }
+    var last = ""
+    for line in linesOf(trim(stderr)) { if line != "" { last = line } }
+    return last != "" ? last : policyFailure(code)
+}
+
+// "" once it is stored with the session.
+export func keepPolicy(services: ApiServices, id: string, policy: Json, pending: bool) string {
+    kept := findRow(services.db, "UPDATE agent_sessions SET t3_policy = $1, t3_policy_restart_pending = $2, updated_at = $3 WHERE id = $4 RETURNING id", [policyValue(policy), jsonValue(pending), stampOf(services), jsonValue(id)])
+    if kept.problem != "" { eprintln("[agents] could not store the policy of " + id + ": " + kept.problem) }
+    return kept.problem != "" ? "The policy could not be recorded" : ""
+}
+
+// Brings T3 Code servers in line with the organization's policy, four at a
+// time. An empty id means all of them.
+export func applyToServers(services: ApiServices, orgId: string, policy: Json, restart: bool, only: string) Json[] {
+    var rows: Json[] = []
+    for row in rowsOrLog(services.db, "agents", "SELECT * FROM agent_sessions WHERE organization_id = $1 ORDER BY created_at, id", [jsonValue(orgId)]) {
+        if (only == "" || row.text("id") == only) && surfaceOf(row.text("surface")) == "t3-code" && row.text("vm_resource_id") != "" { rows.push(row) }
+    }
+    answers := dict<Json>()
+    var at = 0
+    for at < rows.length {
+        var work: Task<void>[] = []
+        for row in slice(rows, at, at + 4) { work.push(spawn applyInto(answers, services, orgId, row, policy, restart)) }
+        for one in work { one.result() }
+        at = at + 4
+    }
+    return map(rows, (row: Json) => answers.getOr(row.text("id"), Json {}))
+}
+
+func applyInto(answers: Dict<Json>, services: ApiServices, orgId: string, row: Json, policy: Json, restart: bool) void {
+    answers.put(row.text("id"), applyTo(services, orgId, row, policy, restart))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_setup_log_never_shows_credentials() {
+        assertEq(withoutSecrets("clone https://x-access-token:ghs_1@github.com/a/b.git with iwj_ab-c.d_e now"), "clone https://x-access-token:***@github.com/a/b.git with iwj_*** now")
+    }
+
+    [test]
+    func only_passing_trouble_is_tried_again() {
+        assertEq(worthRetrying("SSH connection failed: refused"), true)
+        assertEq(worthRetrying("Agent VM setup command failed with exit 124"), true)
+        assertEq(worthRetrying("Agent VM setup command failed with exit 1: no space"), false)
+        assertEq(failureText(2, "out", " \n"), "Agent VM setup command failed with exit 2: out")
+    }
+
+    [test]
+    func a_machine_that_stops_after_its_setup_is_stopped() {
+        assertEq(statusFor(false, "up"), "setting-up")
+        assertEq(statusFor(true, "up"), "up")
+        assertEq(statusFor(true, "setting-up"), "stopped")
+        kind := Json { sshEndpoint: Json { runningWhen: Json { fieldKey: "status", value: "Running" } } }
+        assertEq(machineStatus(kind, Json { fields: Json { status: "running" } }), "up")
+        assertEq(machineStatus(kind, Json { fields: Json { status: "off" } }), "setting-up")
+    }
+}

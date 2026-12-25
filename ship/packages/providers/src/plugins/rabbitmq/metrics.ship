@@ -1,0 +1,88 @@
+import { jsonValue } from "std/json"
+import { min, max, round } from "std/math"
+import { now } from "std/time"
+import { sorted } from "std/collections"
+
+const MAX_WINDOW_S = 86400
+const DEFAULT_WINDOW_MS = 3600000
+
+export func maxWindowSeconds() number { return MAX_WINDOW_S }
+export func defaultWindowMs() number { return DEFAULT_WINDOW_MS }
+
+export func sampleQuery(timeRange: Json, kinds: string[]) Json {
+    var ageMs = DEFAULT_WINDOW_MS
+    if timeRange.kind() == "object" {
+        startMs := timeRange.num("startMs")
+        endMs := timeRange.num("endMs")
+        if endMs > startMs {
+            ageMs = now() - startMs
+        }
+    }
+    age := min(MAX_WINDOW_S, max(60, round(ageMs / 1000)))
+    incr := age <= 600 ? 5 : age <= 3600 ? 60 : age <= 28800 ? 600 : 1800
+    var out = Json {}
+    for k in kinds {
+        out = out.set(k + "_age", jsonValue(age))
+        out = out.set(k + "_incr", jsonValue(incr))
+    }
+    return out
+}
+
+func samplePoints(details: Json) Json[] {
+    if details.kind() != "object" { return [] }
+    var raw: Json[] = []
+    for s in details.rows("samples") {
+        if s.get("timestamp").kind() == "number" && s.get("sample").kind() == "number" {
+            raw.push(Json {
+                timestamp: s.num("timestamp"),
+                value: s.num("sample")
+            })
+        }
+    }
+    return sorted(raw, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+}
+
+export func gauge(label: string, unit: string, details: Json) Json {
+    pts := samplePoints(details)
+    if pts.length == 0 { return jsonValue(null) }
+    return Json { label, unit, points: pts }
+}
+
+export func counterRate(label: string, details: Json, unit: string) Json {
+    u := unit != "" ? unit : "msg/s"
+    pts := samplePoints(details)
+    var out: Json[] = []
+    var i = 1
+    for i < pts.length {
+        dt := (pts[i].num("timestamp") - pts[i - 1].num("timestamp")) / 1000
+        dv := pts[i].num("value") - pts[i - 1].num("value")
+        if dt > 0 && dv >= 0 {
+            out.push(Json {
+                timestamp: pts[i].num("timestamp"),
+                value: dv / dt
+            })
+        }
+        i = i + 1
+    }
+    if out.length == 0 { return jsonValue(null) }
+    return Json { label, unit: u, points: out }
+}
+
+export func compactSeries(seriesList: Json[]) Json[] {
+    var out: Json[] = []
+    for s in seriesList {
+        if s.present() && s.kind() == "object" {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+export func snapshotMetric(label: string, unit: string, val: Json) Json {
+    if val.kind() != "number" { return jsonValue(null) }
+    return Json {
+        label,
+        unit,
+        points: [Json { timestamp: now(), value: val.asNum() }]
+    }
+}

@@ -1,0 +1,219 @@
+import { sha256 } from "std/crypto"
+import { indexBy, readJson } from "std/json"
+import { join, substring } from "std/str"
+import { nowIso } from "std/time"
+import { inventoryFields } from "@infrawrench/ship-plugins/catalog"
+import { inventoryRows, saveDismissal } from "@infrawrench/ship-storage/inventory"
+import { infrawrenchDbPath } from "../index"
+import { labelIndex, priorityFor, readings, unknown, usageFor } from "./metadata"
+
+// Location and provider rule identify a dismissal across syncs and title
+// edits. Keep the same persisted key as the Electron workspace.
+export func assetId(row: Json) string {
+    loc := row.get("location")
+    kind := loc.text("kind")
+    var parts = [kind,row.text("source"),row.text("ruleId"),row.text("algorithm"),row.text("usage")]
+    if kind == "resource" {
+        for field in ["pluginId","accountId","resourceTypeId","resourceId","field"] { parts.push(loc.text(field)) }
+    } else if kind == "held-key" {
+        parts.push(loc.text("store"))
+        parts.push(loc.text("id"))
+    } else { return "" }
+    separator := readJson("\"\\u001f\"").asText()
+    return "ca1_" + substring(sha256(join(parts,separator)),0,40)
+}
+
+func identify(row: Json, dismissed: Json) Json {
+    key := assetId(row)
+    priority := priorityFor(row.text("usage"),row.text("status"))
+    var item = row.set("key",key).set("priority",priority)
+    if dismissed.get(key).present() { item = item.set("dismissal",dismissed.get(key)) }
+    return item
+}
+
+func heldItem(info: Json) Json {
+    store := info.text("store")
+    host := store == "trusted-ssh-hosts"
+    location := Json { kind: "held-key", store, id: info.text("id"), label: info.text("label") }
+    usage := host ? "ssh-host-key" : "ssh-user-key"
+    row := unknown(host ? "Only the host key's fingerprint is stored." : "The key is stored encrypted and is not read for the inventory.")
+    var detail = row.get("detail")
+    if host && info.text("fingerprint") != "" { detail = detail.set("fingerprint",info.text("fingerprint")) }
+    return row.merge(Json { source: "held-key", ruleId: "held-key." + store, usage, location, detail })
+}
+
+func resourceItems(resource: Json, spec: Json, accounts: Json, labels: Json) Json[] {
+    accountId := resource.text("accountId")
+    accountName := accounts.get(accountId).text("displayName")
+    context := Json { pluginName: spec.text("pluginName"), resourceTypeName: spec.text("resourceTypeName"), accountName }
+    location := Json { kind: "resource", accountId, resourceId: resource.text("id"), pluginId: resource.text("pluginId"),
+        resourceTypeId: resource.text("resourceTypeId"), displayName: resource.text("displayName") }
+    var items: Json[] = []
+    for field in spec.rows("fields") {
+        value := readJson(resource.text(field.text("from"))).get(field.text("key"))
+        role := field.text("role")
+        for reading in readings(value,field,labels) {
+            detail := reading.get("detail").merge(context).set("fieldLabel",field.text("label"))
+            items.push(reading.merge(Json { source: "infrastructure", ruleId: "infrastructure." + role, usage: usageFor(role),
+                location: location.set("field",field.text("key")), detail }))
+        }
+    }
+    return items
+}
+
+export func workspaceAssets(input: Json) Json {
+    if input.text("error") != "" { return input }
+    dismissed := indexBy(input.rows("dismissals"),"assetKey")
+    var assets: Json[] = []
+    for item in input.rows("held") { assets.push(identify(heldItem(item),dismissed)) }
+    resources := input.rows("resources")
+    if resources.length > 0 {
+        specs := inventoryFields()
+        labels := labelIndex()
+        accounts := indexBy(input.rows("accounts"),"id")
+        var seen = Json {}
+        for resource in resources {
+            spec := specs.get(resource.text("pluginId") + ":" + resource.text("resourceTypeId"))
+            if !spec.present() { continue }
+            for item in resourceItems(resource,spec,accounts,labels) {
+                asset := identify(item,dismissed)
+                key := asset.text("key")
+                if !seen.flag(key) { assets.push(asset); seen = seen.set(key,true) }
+            }
+        }
+    }
+    return Json { assets, generatedAt: nowIso() }
+}
+
+export func localInventory() Json {
+    return workspaceAssets(inventoryRows(infrawrenchDbPath()))
+}
+
+export func localDismissal(key: string, reason: string, restore: bool) string {
+    return saveDismissal(infrawrenchDbPath(),key,reason,restore)
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { sql, writeRows } from "std/sqlite"
+    import { contains, startsWith } from "std/str"
+    import { assert, assertEq, assertNe } from "std/testing"
+    import { initializeDesktop } from "../desktop/schema"
+    import { inventoryDocument } from "./export"
+
+    [test]
+    func workspace_inventory_uses_public_fields_and_dismissals_persist_under_electron_keys() {
+        dir := tempFolder("ship-inventory-")
+        path := dir.path() + "/local.db"
+        assertEq(initializeDesktop(path), true)
+
+        accIns := writeRows(
+            path,
+            sql`INSERT INTO accounts(id,plugin_id,display_name,encrypted_credentials,credentials_iv)
+                VALUES ('acc','hetzner','Example','secret-account','secret-iv')`
+        )
+        assertEq(accIns.text("error"), "")
+
+        fieldsJson := Json { privateKey: "secret-resource" }.encode()
+        outputsJson := Json { publicKey: "ssh-ed25519 discarded-body", hidden: "secret-output" }.encode()
+        resIns := writeRows(
+            path,
+            sql`INSERT INTO resources(id,plugin_id,resource_type_id,account_id,display_name,fields_json,outputs_json)
+                VALUES ('r','hetzner','ssh-key','acc','Demo',${fieldsJson},${outputsJson})`
+        )
+        assertEq(resIns.text("error"), "")
+
+        keyIns := writeRows(
+            path,
+            sql`INSERT INTO ssh_keys(id,name,encrypted_key,key_iv)
+                VALUES ('agent','Example key','secret-key','secret-iv')`
+        )
+        assertEq(keyIns.text("error"), "")
+
+        hostIns := writeRows(
+            path,
+            sql`INSERT INTO ssh_host_keys(id,host,port,fingerprint)
+                VALUES ('host','example.invalid',22,'example-fingerprint')`
+        )
+        assertEq(hostIns.text("error"), "")
+
+        rawRows := inventoryRows(path)
+        assert(!contains(rawRows.encode(), "secret-key"))
+        assert(!contains(rawRows.encode(), "secret-account"))
+
+        state := workspaceAssets(rawRows)
+        assert(!contains(state.encode(), "secret-"))
+        assert(!contains(state.encode(), "discarded-body"))
+
+        assets := state.rows("assets")
+        assertEq(assets.length, 3)
+
+        var infraAsset = Json {}
+        var heldCount = 0
+        for item in assets {
+            key := item.text("key")
+            assert(startsWith(key, "ca1_"))
+            assertEq(key, assetId(item))
+            if item.text("source") == "infrastructure" {
+                infraAsset = item
+            } else if item.text("source") == "held-key" {
+                heldCount = heldCount + 1
+            }
+        }
+        assertEq(heldCount, 2)
+        assertEq(infraAsset.get("location").text("displayName"), "Demo")
+        assertEq(infraAsset.get("detail").text("accountName"), "Example")
+        assertNe(infraAsset.text("algorithm"), "unknown")
+
+        targetKey := infraAsset.text("key")
+        assertEq(saveDismissal(path, targetKey, "  reason  ", false), "")
+
+        snap := workspaceAssets(inventoryRows(path))
+        var dismissedReason = ""
+        for item in snap.rows("assets") {
+            if item.text("key") == targetKey {
+                dismissedReason = item.get("dismissal").text("reason")
+            }
+        }
+        assertEq(dismissedReason, "reason")
+
+        doc := inventoryDocument(snap)
+        docText := doc.encode()
+        for privateText in ["secret-", "discarded-body", "reason", "example.invalid", "Example key"] {
+            assert(!contains(docText, privateText))
+        }
+        assertEq(doc.text("bomFormat"), "CycloneDX")
+        assertEq(doc.text("specVersion"), "1.7")
+        assertEq(doc.num("version"), 1)
+        assertEq(doc.get("metadata").text("timestamp"), snap.text("generatedAt"))
+        assertEq(doc.get("metadata").get("component").text("name"), "Local workspace")
+        assertEq(doc.get("metadata").get("component").text("bom-ref"), "subject/local-workspace")
+        assert(doc.rows("components").length >= 4)
+        assertEq(doc.rows("dependencies").length, 3)
+
+        assertEq(saveDismissal(path, targetKey, "updated", false), "")
+        updatedSnap := workspaceAssets(inventoryRows(path))
+        var updatedReason = ""
+        for item in updatedSnap.rows("assets") {
+            if item.text("key") == targetKey {
+                updatedReason = item.get("dismissal").text("reason")
+            }
+        }
+        assertEq(updatedReason, "updated")
+
+        assertEq(saveDismissal(path, targetKey, "", true), "")
+        restoredSnap := workspaceAssets(inventoryRows(path))
+        var dismissedAfterRestore = 0
+        for item in restoredSnap.rows("assets") {
+            if item.get("dismissal").present() {
+                dismissedAfterRestore = dismissedAfterRestore + 1
+            }
+        }
+        assertEq(dismissedAfterRestore, 0)
+        assertEq(restoredSnap.rows("assets").length, 3)
+        assertNe(saveDismissal(path, targetKey, "", true), "")
+
+        dir.close()
+    }
+}

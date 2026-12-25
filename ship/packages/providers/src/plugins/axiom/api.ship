@@ -1,0 +1,170 @@
+import { jsonValue, readJson } from "std/json"
+import { startsWith, contains, join, split, indexOf, substring, len } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func axiomApiUrl() string { return "https://api.axiom.co" }
+func offsetPageSize() number { return 1000 }
+func offsetMaxPages() number { return 50 }
+
+export func edgeDeploymentLabel(id: string) string {
+    if id == "cloud.us-east-1.aws" { return "US East 1 (AWS)" }
+    if id == "cloud.eu-central-1.aws" { return "EU Central 1 (AWS)" }
+    return ""
+}
+
+export func edgeDeploymentHost(id: string) string {
+    if id == "cloud.us-east-1.aws" { return "us-east-1.aws.edge.axiom.co" }
+    if id == "cloud.eu-central-1.aws" { return "eu-central-1.aws.edge.axiom.co" }
+    return ""
+}
+
+export func isPersonalToken(token: string) bool {
+    return startsWith(token, "xapt-")
+}
+
+export func makeAxiomConfig(token: string, orgId: string, caCert: string) Json {
+    return Json { token, orgId, caCert }
+}
+
+export func orgRefusedApiToken(token: string, status: number) bool {
+    if isPersonalToken(token) { return false }
+    return status >= 400 && status < 500 && status != 429
+}
+
+func serializeAxiomQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        s := val.kind() == "number" ? "" + val.asNum() :
+            val.kind() == "boolean" ? (val.asBool() ? "true" : "false") :
+            val.asText()
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func extractAxiomMessage(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        if parsed.text("message") != "" { return parsed.text("message") }
+        if parsed.text("error") != "" { return parsed.text("error") }
+    }
+    return rawBody
+}
+
+export func axiomRequest(
+    cfg: Json,
+    httpService: HttpHostServices,
+    baseUrl: string,
+    version: string,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    useTargetForError: bool
+) Json {
+    qs := serializeAxiomQuery(query)
+    target := qs != "" ? (contains(path, "?") ? path + "&" + qs : path + "?" + qs) : path
+    errPath := version + (useTargetForError ? target : split(path, "?")[0])
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + cfg.text("token")
+    }
+    if cfg.text("orgId") != "" {
+        headers = headers.set("x-axiom-org-id", jsonValue(cfg.text("orgId")))
+    }
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Axiom",
+        url: baseUrl + version + target,
+        errorPath: errPath,
+        method,
+        headers,
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status >= 100 && status <= 999 {
+            prefix := "Axiom API error " + status + " for " + errPath + ": "
+            rawErr := res.text("error")
+            idx := indexOf(rawErr, prefix)
+            if idx >= 0 {
+                rawBody := substring(rawErr, idx + len(prefix), len(rawErr))
+                return res.set("error", jsonValue(prefix + extractAxiomMessage(rawBody)))
+            }
+        }
+    }
+    return res
+}
+
+export func mgmtGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return axiomRequest(cfg, httpService, axiomApiUrl(), "/v2", "GET", path, query, jsonValue(null), false)
+}
+
+export func mgmtGetTarget(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return axiomRequest(cfg, httpService, axiomApiUrl(), "/v2", "GET", path, query, jsonValue(null), true)
+}
+
+export func mgmtPost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return axiomRequest(cfg, httpService, axiomApiUrl(), "/v2", "POST", path, query, body, false)
+}
+
+export func mgmtPut(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return axiomRequest(cfg, httpService, axiomApiUrl(), "/v2", "PUT", path, query, body, false)
+}
+
+export func mgmtDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return axiomRequest(cfg, httpService, axiomApiUrl(), "/v2", "DELETE", path, query, jsonValue(null), false)
+}
+
+export func legacyQueryPost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return axiomRequest(cfg, httpService, axiomApiUrl(), "/v1", "POST", path, query, body, false)
+}
+
+export func edgeQueryPost(cfg: Json, httpService: HttpHostServices, edgeBase: string, path: string, query: Json, body: Json) Json {
+    return axiomRequest(cfg, httpService, edgeBase, "/v1", "POST", path, query, body, false)
+}
+
+export func axiomListOf(body: Json, path: string) Json {
+    if body.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    return requireListPage(body, "Axiom", path, "")
+}
+
+export func mgmtListOffset(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    var all: Json[] = []
+    var offset = 0
+    var page = 0
+    for page < offsetMaxPages() {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("offset", jsonValue(offset)).set("limit", jsonValue(offsetPageSize()))
+        res := mgmtGet(cfg, httpService, path, q)
+        if !res.flag("ok") { return res }
+        checked := axiomListOf(res.get("body"), path)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+        if rows.length < offsetPageSize() {
+            return Json { ok: true, items: all }
+        }
+        offset = offset + offsetPageSize()
+        page = page + 1
+    }
+    errObj := listTruncatedError("Axiom", path, all.length, offsetMaxPages(), 0)
+    return Json { ok: false, status: 0, error: errObj.errorMessage() }
+}

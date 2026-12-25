@@ -1,0 +1,113 @@
+import { jsonValue, readJson } from "std/json"
+import { substring, len, stripPrefix } from "std/str"
+import { ClientReply, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { apiBase, appBase } from "./api"
+
+export func registerCircleCIClient(reqJson: Json, httpService: HttpHostServices) ClientReply {
+    if !reqJson.present() || reqJson.kind() != "object" {
+        return ClientReply.Err("CircleCI OAuth registration requires a request object", 0)
+    }
+    redirectUri := reqJson.text("redirectUri")
+    bodyStr := Json {
+        client_name: "Infrawrench",
+        redirect_uris: [redirectUri],
+        grant_types: ["authorization_code"],
+        response_types: ["code"]
+    }.encode()
+
+    res := typedRestRequest(Json {
+        vendor: "CircleCI",
+        url: appBase() + "/oauth/register",
+        errorPath: "/oauth/register",
+        method: "POST",
+        headers: Json {
+            Accept: "application/json"
+        },
+        body: bodyStr,
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return ClientReply.Err("CircleCI OAuth client registration request failed", 0)
+        }
+        prefix := "CircleCI API error " + status + " for /oauth/register: "
+        rawText := stripPrefix(res.text("error"), prefix)
+        parsed := readJson(rawText)
+        bodyObj := parsed.kind() == "object" ? parsed : Json {}
+        var detail = ""
+        if bodyObj.get("error_description").kind() == "string" && bodyObj.text("error_description") != "" {
+            detail = bodyObj.text("error_description")
+        } else if bodyObj.get("error").kind() == "string" && bodyObj.text("error") != "" {
+            detail = bodyObj.text("error")
+        } else {
+            detail = len(rawText) > 200 ? substring(rawText, 0, 200) : rawText
+        }
+        suffix := detail != "" ? ": " + detail : ""
+        return ClientReply.Err("CircleCI refused to register Infrawrench for sign-in (HTTP " + status + ")" + suffix, status)
+    }
+
+    rawText := res.text("body")
+    parsed := readJson(rawText)
+    bodyObj := parsed.kind() == "object" ? parsed : Json {}
+    clientIdVal := bodyObj.get("client_id")
+    clientId := clientIdVal.kind() == "string" ? clientIdVal.asText() : ""
+    if clientId == "" {
+        status := res.num("status")
+        var detail = ""
+        if bodyObj.get("error_description").kind() == "string" && bodyObj.text("error_description") != "" {
+            detail = bodyObj.text("error_description")
+        } else if bodyObj.get("error").kind() == "string" && bodyObj.text("error") != "" {
+            detail = bodyObj.text("error")
+        } else {
+            detail = len(rawText) > 200 ? substring(rawText, 0, 200) : rawText
+        }
+        suffix := detail != "" ? ": " + detail : ""
+        return ClientReply.Err("CircleCI refused to register Infrawrench for sign-in (HTTP " + status + ")" + suffix, status)
+    }
+    return ClientReply.Ok(Json { clientId })
+}
+
+func fetchCircleJson(httpService: HttpHostServices, token: string, path: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "CircleCI",
+        url: apiBase() + path,
+        errorPath: path,
+        method: "GET",
+        headers: Json {
+            "Circle-Token": token,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return jsonValue(null) }
+    return res.get("body")
+}
+
+export func completeCircleCIOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    me := fetchCircleJson(httpService, accessToken, "/me")
+    orgs := fetchCircleJson(httpService, accessToken, "/me/collaborations")
+    var result = Json {}
+    if orgs.kind() == "array" {
+        orgList := orgs.list()
+        if orgList.length == 1 {
+            org := orgList[0]
+            id := org.text("id") != "" ? org.text("id") : org.text("slug")
+            if id != "" {
+                result = result.set("credentials", Json { organization: id })
+            }
+        }
+    }
+    if me.kind() == "object" {
+        who := me.text("login") != "" ? me.text("login") : me.text("name")
+        if who != "" {
+            result = result.set("accountName", jsonValue("CircleCI (" + who + ")"))
+        }
+    }
+    return result
+}

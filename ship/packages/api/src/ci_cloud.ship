@@ -1,0 +1,780 @@
+import { get as envGet } from "std/env"
+import { Dict, dict, includes } from "std/collections"
+import { buildAad, encrypt, randomBytesHex, sha256, uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { ceil, max, min, pow, round } from "std/math"
+import { testPattern } from "std/regex"
+import { join, replace, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, isoMillis } from "std/time"
+import { Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, jsonColumn } from "./auth"
+import { recordSystemEvent } from "./ci_audit"
+import { Ci, ciConfigured, ciGave, ciRefused, proxyRead } from "./ci_base"
+import { Reached, accountClient, can, peerClient, perform } from "./ci_peers"
+import { gitHome } from "./ci_runs"
+import { accessOfJob, branchCovered, grantCoversRepo } from "./ci_scope"
+import { bootstrapScript, jobScript, parseFinishBody } from "./ci_scripts"
+import { appUrl } from "./deliver"
+import { findRow, findRows, openSecret, rowsOrLog } from "./found"
+import { archiveLink } from "./git_tokens"
+import { githubArchiveLink } from "./github"
+import { accountPlugin } from "./provider_call"
+import { isTrue } from "./team"
+import { ApiServices } from "./types"
+
+// Jobs that run on a customer's own cloud account (`cloud:` in a pipeline).
+// The runners list them and wait; this claims each one, starts a machine
+// through the connection's provider, relays what the machine says, and takes
+// the machine down. The secret part of a job is kept encrypted, only until
+// the job ends.
+
+// A machine that has not called back in this long after the claim never will.
+const BOOT_MS = 900000
+const MOST_CLAIMS = 6
+const MOST_TEARDOWNS = 20
+// Tagged compute younger than this may belong to a job still being recorded.
+const REAP_GRACE_MS = 600000
+const REAP_EVERY_MS = 600000
+const WEEK_MS = 604800000
+
+// How long a server has a job to itself while it claims or takes one down.
+const TURN_MS = 120000
+
+const TAG = "infrawrench-ci"
+const RUN_TAG = "infrawrench-ci-run"
+const JOB_TAG = "infrawrench-ci-job"
+
+func none() Json { return jsonValue(null) }
+
+func empty() Json[] {
+    var items: Json[] = []
+    return items
+}
+
+func at(ms: number) Json { return jsonValue(isoFromMillis(ms)) }
+
+func now(services: ApiServices) Json { return at(currentMillis(services)) }
+
+func cut(text: string, most: number) string { return substring(text, 0, most) }
+
+// The job id as one path segment: everything but `A-Za-z0-9-_.~` encoded.
+func jobSegment(job: string) string {
+    var out = encodeUrlComponent(job)
+    for pair in [["!", "%21"], ["'", "%27"], ["(", "%28"], [")", "%29"], ["*", "%2A"]] { out = replace(out, pair[0], pair[1]) }
+    return out
+}
+
+func jobPath(proxyRunId: string, job: string, tail: string) string { return "/v1/runs/" + encodeUrlComponent(proxyRunId) + "/jobs/" + jobSegment(job) + tail }
+
+func claimAad(id: string) string { return buildAad("ciCloudJob", id, "claim") }
+
+func over(answer: Ci) bool { return answer.status == 409 || answer.status == 404 }
+
+func log(problem: string) void { eprintln("[ci-cloud] " + problem) }
+
+// A change to a job, logged when it could not be made.
+func change(services: ApiServices, sql: string, args: Json[]) Json[] { return rowsOrLog(services.db, "[ci-cloud]", sql, args) }
+
+// Fails a job nobody can run, without claiming it.
+func refuseJob(services: ApiServices, proxyRunId: string, job: string, reason: string) void {
+    said := proxyRead(services, "POST", jobPath(proxyRunId, job, "/finish"), Json { status: "error", "error": cut(reason, 4000) }.encode())
+    if said.problem != "" && !over(said) { log("could not refuse " + job + " of " + proxyRunId + ": " + said.problem) }
+}
+
+// ---------------------------------------------------------------------------
+// Which connection runs a job
+// ---------------------------------------------------------------------------
+
+struct Match {
+    candidates: Json[]
+    // Why none can run it, or "".
+    refuse: string
+}
+
+func ticked(items: string[]) string {
+    var out: string[] = []
+    for item in items { out.push("`" + item + "`") }
+    return join(out, ", ")
+}
+
+func texts(value: Json) string[] {
+    var out: string[] = []
+    if value.kind() == "array" { for one in value.list() { out.push(one.asText()) } }
+    return out
+}
+
+// `rows` are connections and granted resources: {accountId, name, pluginId,
+// peerResourceId, jobRegions, jobsEnabled, jobKinds, repos, branchPattern,
+// maxConcurrentJobs, maxJobMinutes}. `jobRegions` is what `cloud.region` may
+// name by kind, or null for any.
+export func matchConnections(run: Json, personal: bool, spec: Json, rows: Json[]) Match {
+    var nobody: Json[] = []
+    no := (why: string) => Match { candidates: nobody, refuse: why }
+    cloud := spec.get("cloud")
+    provider := cloud.text("provider")
+    kind := cloud.text("kind")
+    connection := cloud.text("connection")
+    called := connection != "" ? " called `" + connection + "`" : ""
+    var offered: Json[] = []
+    var own = false
+    var peers = false
+    for r in rows {
+        if r.text("pluginId") != provider || connection != "" && r.text("name") != connection { continue }
+        offered.push(r)
+        if r.text("peerResourceId") != "" { peers = true } else { own = true }
+    }
+    if offered.length == 0 { return no("No `" + provider + "` connection" + called + " is opted in to cloud jobs. Turn one on in CI, CI access.") }
+    if connection != "" && own && peers { return no("A connection and a resource granted as one are both called `" + connection + "`; rename one so a pipeline can tell them apart.") }
+    var enabled: Json[] = []
+    for r in offered { if r.flag("jobsEnabled") && includes(texts(r.get("jobKinds")), kind) { enabled.push(r) } }
+    if enabled.length == 0 { return no("No `" + provider + "` connection" + called + " is opted in to `" + kind + "` cloud jobs. Turn it on in CI, CI access.") }
+    var scoped: Json[] = []
+    for r in enabled { if grantCoversRepo(r.get("repos"), run, personal) && branchCovered(r.get("branchPattern"), run.text("head_ref")) { scoped.push(r) } }
+    if scoped.length == 0 { return no("No `" + provider + "` connection" + called + " runs cloud jobs for " + run.text("repo_full_name") + " on " + run.text("head_ref") + ".") }
+    region := cloud.text("region")
+    var placed: Json[] = []
+    var allowed: string[] = []
+    for r in scoped {
+        regions := texts(r.get("jobRegions").get(kind))
+        if region == "" || !r.get("jobRegions").present() || includes(regions, region) { placed.push(r) }
+        for one in regions { if !includes(allowed, one) { allowed.push(one) } }
+    }
+    if placed.length == 0 {
+        return no("No `" + provider + "` connection" + called + " may run `" + kind + "` jobs in `" + region + "` (`cloud.region`)" + (allowed.length > 0 ? "; it may in " + ticked(allowed) : "") + ". Add it to the grant in CI, CI access.")
+    }
+    var long: Json[] = []
+    var most = 0
+    for r in placed {
+        most = max(most, r.num("maxJobMinutes"))
+        if spec.num("timeout_secs") <= r.num("maxJobMinutes") * 60 { long.push(r) }
+    }
+    if long.length == 0 { return no("The job's timeout (" + ceil(spec.num("timeout_secs") / 60) + " minutes) is over what its connection allows a cloud job (" + most + " minutes). Lower `timeout:` or raise the limit in CI, CI access.") }
+    return Match { candidates: long, refuse: "" }
+}
+
+// Where each kind of a grant's jobs may run: where it was checked, and the
+// places the grant adds.
+func regionsOf(row: Json) Json {
+    var out = Json {}
+    for kind in texts(jsonColumn(row, "job_kinds")) {
+        home := jsonColumn(row, "peer_preflight").get(kind).text("region")
+        var places: string[] = []
+        if home != "" { places.push(home) }
+        for one in texts(jsonColumn(row, "peer_job_regions")) { if !includes(places, one) { places.push(one) } }
+        out = out.set(kind, jsonValue(places))
+    }
+    return out
+}
+
+func offerOf(row: Json, peer: bool) Json {
+    kinds := jsonColumn(row, "job_kinds")
+    return Json {
+        accountId: row.text("account_id"), name: row.text("name"), pluginId: row.text("plugin_id"),
+        peerResourceId: peer ? row.get("resource_id") : none(), jobRegions: peer ? regionsOf(row) : none(),
+        jobsEnabled: peer ? texts(kinds).length > 0 : isTrue(row, "jobs_enabled"), jobKinds: kinds,
+        repos: jsonColumn(row, "job_repos"), branchPattern: row.get("job_branch_pattern"),
+        maxConcurrentJobs: row.num("max_concurrent_jobs"), maxJobMinutes: row.num("max_job_minutes")
+    }
+}
+
+func slotKey(accountId: string, resourceId: string) string { return accountId + "\n" + resourceId }
+
+// The first candidate with room, or null when all are busy.
+func freeOne(services: ApiServices, orgId: string, candidates: Json[]) Json {
+    live := dict<number>()
+    found := findRows(services.db, "SELECT account_id, peer_resource_id, CAST(COUNT(*) AS double precision) AS n FROM ci_cloud_jobs WHERE organization_id = $1 AND state <> 'done' GROUP BY account_id, peer_resource_id", [jsonValue(orgId)])
+    if found.problem != "" {
+        log("could not count the jobs under way: " + found.problem)
+        return none()
+    }
+    for row in found.rows { live.put(slotKey(row.text("account_id"), row.text("peer_resource_id")), row.num("n")) }
+    for one in candidates { if live.getOr(slotKey(one.text("accountId"), one.text("peerResourceId")), 0) < one.num("maxConcurrentJobs") { return one } }
+    return none()
+}
+
+// ---------------------------------------------------------------------------
+// Claiming and starting
+// ---------------------------------------------------------------------------
+
+// The client that starts and takes down a job's compute. For a resource
+// granted as its peer it comes from the resource and not from the grant, so a
+// job whose grant was removed while it ran is still taken down.
+func executorOf(services: ApiServices, orgId: string, accountId: string, resourceId: string, pluginId: string, use: string) Reached {
+    if resourceId == "" { return accountClient(services, orgId, accountId) }
+    resource := findRow(services.db, "SELECT resource_type_id FROM resources WHERE id = $1 AND organization_id = $2", [jsonValue(resourceId), jsonValue(orgId)])
+    return peerClient(services, orgId, Json { id: resourceId, accountId, typeId: resource.row.text("resource_type_id") }, pluginId, use)
+}
+
+func executorFor(services: ApiServices, row: Json, use: string) Reached { return executorOf(services, row.text("organization_id"), row.text("account_id"), row.text("peer_resource_id"), row.text("plugin_id"), use) }
+
+func refusalOf(got: Reached) string { return got.refused != "" ? got.refused : got.failure }
+
+// Claims and starts one waiting cloud job, or refuses it.
+func startCloudJob(services: ApiServices, run: Json, spec: Json) void {
+    orgId := run.text("organization_id")
+    proxyRunId := run.text("proxy_run_id")
+    job := spec.text("job")
+    // The runners never list a fork's cloud jobs; this is belt and braces.
+    if isTrue(run, "from_fork") {
+        refuseJob(services, proxyRunId, job, "Cloud jobs only run for trusted runs.")
+        return
+    }
+    var personal = false
+    if run.text("git_repository_id") != "" {
+        home := gitHome(services, run.text("git_repository_id"))
+        if home.problem != "" {
+            log("could not read where " + run.text("repo_full_name") + " runs: " + home.problem)
+            return
+        }
+        if home.value.text("organizationId") != orgId {
+            refuseJob(services, proxyRunId, job, "This repository no longer runs CI in this organization.")
+            return
+        }
+        personal = home.value.flag("personal")
+    }
+    own := findRows(services.db, "SELECT a.id AS account_id, a.display_name AS name, a.plugin_id, c.jobs_enabled, c.job_kinds, c.job_repos, c.job_branch_pattern, c.max_concurrent_jobs, c.max_job_minutes FROM ci_connection_access c JOIN accounts a ON a.id = c.account_id WHERE c.organization_id = $1 ORDER BY a.display_name", [jsonValue(orgId)])
+    // Only while the resource the grant was made for is still there, and not
+    // another one made since under its id.
+    peers := findRows(services.db, "SELECT g.account_id, g.ci_name AS name, g.peer_plugin_id AS plugin_id, g.resource_id, g.peer_job_kinds AS job_kinds, g.repos AS job_repos, g.branch_pattern AS job_branch_pattern, g.peer_max_concurrent_jobs AS max_concurrent_jobs, g.peer_max_job_minutes AS max_job_minutes, g.peer_job_regions, g.peer_preflight FROM ci_resource_grants g JOIN resources r ON r.id = g.resource_id AND r.organization_id = g.organization_id AND r.deleted_at IS NULL AND r.incarnation = g.resource_incarnation WHERE g.organization_id = $1 AND g.peer_plugin_id = $2 ORDER BY g.ci_name", [jsonValue(orgId), jsonValue(spec.get("cloud").text("provider"))])
+    if own.problem != "" || peers.problem != "" {
+        log("could not read what may run " + job + ": " + own.problem + peers.problem)
+        return
+    }
+    var offers: Json[] = []
+    for row in own.rows { offers.push(offerOf(row, false)) }
+    for row in peers.rows { offers.push(offerOf(row, true)) }
+    found := matchConnections(run, personal, spec, offers)
+    if found.refuse != "" {
+        refuseJob(services, proxyRunId, job, found.refuse)
+        return
+    }
+    // When every one is busy the job waits; the runners fail it when nothing
+    // frees one within its timeout.
+    chosen := freeOne(services, orgId, found.candidates)
+    if !chosen.present() { return }
+    cloud := spec.get("cloud")
+    when := now(services)
+    // The hash is replaced with the real token's when the claim succeeds. A
+    // second server's insert does nothing, so one of them goes on.
+    kept := change(services, "INSERT INTO ci_cloud_jobs (id, organization_id, run_id, proxy_run_id, job_id, job_name, pipeline, account_id, peer_resource_id, plugin_id, kind, machine, image, region, state, callback_token_hash, timeout_seconds, claimed_at, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'claiming', $15, $16, $17, $18, $17, $17) ON CONFLICT DO NOTHING RETURNING *", [
+        jsonValue(uuid()), jsonValue(orgId), run.get("id"), jsonValue(proxyRunId), jsonValue(job), jsonValue(spec.text("name")), jsonValue(spec.text("pipeline")),
+        chosen.get("accountId"), chosen.get("peerResourceId"), cloud.get("provider"), cloud.get("kind"), textOrNull(cloud, "machine"), textOrNull(cloud, "image"), textOrNull(cloud, "region"),
+        jsonValue(sha256(randomBytesHex(32))), spec.get("timeout_secs"), when, at(currentMillis(services) + TURN_MS)
+    ])
+    if kept.length > 0 { claimAndStart(services, kept[0], run, spec, chosen.text("name")) }
+}
+
+func textOrNull(value: Json, key: string) Json { return value.get(key).kind() == "string" ? value.get(key) : none() }
+
+func holders(from_: number, count: number) string {
+    var out: string[] = []
+    var i = 0
+    for i < count {
+        out.push("$" + (from_ + i))
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+
+// The programs a job's machine needs for what the job is lent, each once. One
+// that cannot be worked out is left to the machine's image.
+func lentTools(services: ApiServices, run: Json, spec: Json) Json[] {
+    access := jsonColumn(run, "access")
+    var out: Json[] = []
+    if access.kind() != "array" { return out }
+    entries := accessOfJob(access.list(), spec.text("job"), spec.text("pipeline"))
+    var names: string[] = []
+    for entry in entries { for c in entry.rows("connections") { if !includes(names, c.text("name")) { names.push(c.text("name")) } } }
+    var plugins: Json[] = []
+    if names.length > 0 {
+        var args = [run.get("organization_id")]
+        for name in names { args.push(jsonValue(name)) }
+        some := holders(2, names.length)
+        for row in rowsOrLog(services.db, "[ci-cloud]", "SELECT display_name AS name, plugin_id FROM accounts WHERE organization_id = $1 AND display_name IN (" + some + ")", args) { plugins.push(row) }
+        for row in rowsOrLog(services.db, "[ci-cloud]", "SELECT ci_name AS name, peer_plugin_id AS plugin_id FROM ci_resource_grants WHERE organization_id = $1 AND ci_name IN (" + some + ") AND peer_plugin_id IS NOT NULL", args) { plugins.push(row) }
+    }
+    var have: string[] = []
+    for entry in entries {
+        for c in entry.rows("connections") {
+            for row in plugins {
+                if row.text("name") != c.text("name") { continue }
+                tools := match accountPlugin(services, row.text("plugin_id")) { plugin: Plugin => plugin.manifest.get("ciCredential").rows("tools"), _ => empty(), }
+                for tool in tools {
+                    if includes(have, tool.text("command")) { continue }
+                    have.push(tool.text("command"))
+                    out.push(tool)
+                }
+            }
+        }
+        if entry.rows("sshKeys").length > 0 && !includes(have, "ssh") {
+            have.push("ssh")
+            out.push(Json { command: "ssh", packages: Json { apt: "openssh-client", apk: "openssh-client", dnf: "openssh-clients", zypper: "openssh-clients", pacman: "openssh" } })
+        }
+    }
+    return out
+}
+
+// {claim, env, files, inputsUrl, artifacts, script, cwd, cloneInto, changes,
+// repoFullName, sha, tools}
+func sealedPart(claim: Json, run: Json, tools: Json[]) Json {
+    files := claim.get("files").kind() == "array" ? claim.get("files") : jsonValue(empty())
+    artifacts := claim.get("artifacts")
+    return Json {
+        claim: claim.get("claim"), env: claim.get("env").kind() == "object" ? claim.get("env") : Json {}, files,
+        inputsUrl: textOrNull(claim.get("inputs"), "url"),
+        artifacts: artifacts.text("url") != "" && artifacts.rows("paths").length > 0 ? Json { url: artifacts.get("url"), paths: artifacts.get("paths") } : none(),
+        script: claim.get("script"), cwd: claim.get("cwd"), cloneInto: textOrNull(claim.get("clone"), "into"),
+        changes: claim.text("changes") == "fail" ? "fail" : "ignore", repoFullName: run.get("repo_full_name"), sha: run.get("sha"), tools
+    }
+}
+
+func kindOf(got: Reached, kind: string) Json {
+    if got.plugins.length > 0 { for k in got.plugins[0].manifest.get("ciExecutor").rows("kinds") { if k.text("kind") == kind { return k } } }
+    return none()
+}
+
+// Claims a job its row was made for, and starts it. A claim the runners refuse
+// ends the row, since nothing was started. Anything else is tried again later.
+func claimAndStart(services: ApiServices, row: Json, run: Json, spec: Json, name: string) void {
+    id := row.get("id")
+    cloud := spec.get("cloud")
+    kind := cloud.text("kind")
+    got := executorFor(services, row, "run")
+    info := kindOf(got, kind)
+    provider := got.plugins.length > 0 && got.plugins[0].manifest.text("displayName") != "" ? got.plugins[0].manifest.text("displayName") : cloud.text("provider")
+    said := proxyRead(services, "POST", jobPath(row.text("proxy_run_id"), spec.text("job"), "/claim"), Json { executor: cut(provider + " " + kind + " on " + name, 200) }.encode())
+    if said.problem != "" && over(said) {
+        _done := change(services, "UPDATE ci_cloud_jobs SET state = 'done', outcome = 'skipped', reason = $1, finished_at = $2, updated_at = $2 WHERE id = $3 AND state = 'claiming'", [jsonValue(cut("not claimed: " + said.problem, 2000)), now(services), id])
+        return
+    }
+    if said.problem != "" {
+        claimFailed(services, row, said.problem)
+        return
+    }
+    token := randomBytesHex(32)
+    claim := said.value.text("claim")
+    secret := encrypt(sealedPart(said.value, run, lentTools(services, run, spec)).encode(), services.encryptionKey, claimAad(id.asText()))
+    held := match secret {
+        ok(box) => change(services, "UPDATE ci_cloud_jobs SET state = 'starting', callback_token_hash = $1, encrypted_claim = $2, claim_iv = $3, claimed_at = $4, reason = NULL, updated_at = $4 WHERE id = $5 RETURNING id", [jsonValue(sha256(token)), jsonValue(box.ciphertext), jsonValue(box.iv), now(services), id]).length > 0,
+        err(_) => false,
+    }
+    // Claimed but not recorded: the runners take it back when nobody answers
+    // for it, and no machine is started that nothing would take down.
+    if !held {
+        log("could not record the claim of " + spec.text("job"))
+        return
+    }
+    if !can(got, "ciStart") || !info.present() {
+        why := refusalOf(got)
+        failJob(services, row, claim, "The connection " + name + " can no longer run `" + kind + "` jobs" + (why != "" ? ": " + why : "") + ".")
+        return
+    }
+    callback := appUrl(services, "/api/ci-jobs")
+    if callback == "" {
+        failJob(services, row, claim, name + " could not start the job's " + info.text("label") + ": APP_URL is not set, so a cloud job's machine cannot call back.")
+        return
+    }
+    var wanted = Json { kind }
+    for key in ["machine", "image", "region"] {
+        chosen := cloud.get(key).kind() == "string" ? cloud.text(key) : info.get("defaults").text(key)
+        if chosen != "" { wanted = wanted.set(key, jsonValue(chosen)) }
+    }
+    if cloud.text("gpu") != "" { wanted = wanted.set("gpu", cloud.get("gpu")) }
+    wanted = wanted.merge(Json {
+        // A `host` job's machine is someone's server: nothing is installed on it.
+        bootstrap: bootstrapScript(callback, token, kind != "host"),
+        tags: Json {}.set(TAG, jsonValue("org-" + run.text("organization_id"))).set(RUN_TAG, run.get("id")).set(JOB_TAG, id),
+        name: cut("infrawrench-ci-" + spec.text("name"), 120),
+        maxSeconds: spec.num("timeout_secs") + 600
+    })
+    reply := perform(got, "ciStart", [wanted])
+    if !replyOk(reply) {
+        failJob(services, row, claim, name + " could not start the job's " + info.text("label") + ": " + replyError(reply))
+        return
+    }
+    handle := replyJson(reply)
+    _saved := change(services, "UPDATE ci_cloud_jobs SET handle = $1, region = $2, updated_at = $3 WHERE id = $4", [jsonValue(handle.encode()), handle.get("region").kind() == "string" ? handle.get("region") : row.get("region"), now(services), id])
+    recordSystemEvent(services, row.text("organization_id"), "ci.cloud_job.start", "ci_cloud_job", id.asText(), Json {
+        runId: run.get("id"), job: spec.text("job"), accountId: row.get("account_id"), provider: cloud.get("provider"), kind,
+        machine: wanted.get("machine").present() ? wanted.get("machine") : none(), executor: handle.get("label")
+    })
+}
+
+func failJob(services: ApiServices, row: Json, claim: string, reason: string) void {
+    problem := finishOnRunner(services, row, claim, Json { status: "error", "error": reason })
+    if problem != "" {
+        log("could not report " + row.text("job_id") + ": " + problem)
+        return
+    }
+    close(services, row.text("id"), "error", reason)
+}
+
+// How long to wait after claim attempt `n`, counted from 1.
+func claimBackoff(n: number) number { return min(15000 * pow(2, max(0, n - 1)), 300000) }
+
+func claimFailed(services: ApiServices, row: Json, problem: string) void {
+    attempts := row.num("claim_attempts") + 1
+    if attempts >= MOST_CLAIMS {
+        reason := "Infrawrench could not claim the job after " + attempts + " attempts: " + problem
+        refuseJob(services, row.text("proxy_run_id"), row.text("job_id"), reason)
+        _done := change(services, "UPDATE ci_cloud_jobs SET state = 'done', outcome = 'error', reason = $1, finished_at = $2, updated_at = $2 WHERE id = $3", [jsonValue(cut(reason, 2000)), now(services), row.get("id")])
+        return
+    }
+    _later := change(services, "UPDATE ci_cloud_jobs SET claim_attempts = $1, reason = $2, next_attempt_at = $3, updated_at = $4 WHERE id = $5", [jsonValue(attempts), jsonValue(cut("claim failed, retrying: " + problem, 2000)), at(currentMillis(services) + claimBackoff(attempts)), now(services), row.get("id")])
+}
+
+func skip(services: ApiServices, id: Json, reason: Json) void {
+    _done := change(services, "UPDATE ci_cloud_jobs SET state = 'done', outcome = 'skipped', reason = COALESCE($1, reason), finished_at = $2, updated_at = $2 WHERE id = $3 AND state = 'claiming'", [reason, now(services), id])
+}
+
+func retryClaims(services: ApiServices) void {
+    due := rowsOrLog(services.db, "[ci-cloud]", "SELECT j.*, (SELECT a.display_name FROM accounts a WHERE a.id = j.account_id) AS account_name, (SELECT MIN(g.ci_name) FROM ci_resource_grants g WHERE g.organization_id = j.organization_id AND g.resource_id = j.peer_resource_id AND g.peer_plugin_id = j.plugin_id) AS peer_name FROM ci_cloud_jobs j WHERE j.state = 'claiming' AND j.next_attempt_at <= $1 LIMIT 20", [now(services)])
+    for one in due {
+        // One server at a time: the claim itself can take a while.
+        turn := change(services, "UPDATE ci_cloud_jobs SET next_attempt_at = $1 WHERE id = $2 AND state = 'claiming' AND next_attempt_at <= $3 RETURNING id", [at(currentMillis(services) + TURN_MS), one.get("id"), now(services)])
+        if turn.length == 0 { continue }
+        run := findRow(services.db, "SELECT * FROM ci_runs WHERE id = $1", [one.get("run_id")])
+        if run.problem != "" { continue }
+        // A run that has ended took its jobs with it.
+        if run.row.text("status") != "running" {
+            skip(services, one.get("id"), jsonValue("the run ended before the job was claimed"))
+            continue
+        }
+        said := proxyRead(services, "GET", jobPath(one.text("proxy_run_id"), one.text("job_id"), ""), "")
+        if said.problem != "" {
+            if over(said) { skip(services, one.get("id"), none()) } else { claimFailed(services, one, said.problem) }
+            continue
+        }
+        if said.value.text("state") != "external" {
+            skip(services, one.get("id"), jsonValue("the job is " + said.value.text("state")))
+            continue
+        }
+        named := one.text("peer_resource_id") != "" && one.text("peer_name") != "" ? one.text("peer_name") : one.text("account_name")
+        claimAndStart(services, one, run.row, said.value, named != "" ? named : one.text("plugin_id"))
+    }
+}
+
+// Why the runners could not be told, or "". A job they have already ended
+// needs no telling.
+func finishOnRunner(services: ApiServices, row: Json, claim: string, body: Json) string {
+    said := proxyRead(services, "POST", jobPath(row.text("proxy_run_id"), row.text("job_id"), "/finish"), Json { claim }.merge(body).encode())
+    return said.problem == "" || over(said) ? "" : said.problem
+}
+
+// Ends a job here: its secret part goes, and its machine is next.
+func close(services: ApiServices, id: string, outcome: string, reason: string) void {
+    _closed := change(services, "UPDATE ci_cloud_jobs SET state = 'tearing_down', outcome = $1, reason = $2, encrypted_claim = NULL, claim_iv = NULL, finished_at = $3, next_attempt_at = $3, updated_at = $3 WHERE id = $4 AND state IN ('starting', 'running')", [jsonValue(outcome), reason != "" ? jsonValue(cut(reason, 2000)) : none(), now(services), jsonValue(id)])
+}
+
+// The secret part of a job, or null when it is gone.
+func unseal(services: ApiServices, row: Json) Json {
+    if row.text("encrypted_claim") == "" || row.text("claim_iv") == "" { return none() }
+    opened := openSecret(row.text("encrypted_claim"), row.text("claim_iv"), services.encryptionKey, claimAad(row.text("id")))
+    if opened.problem != "" {
+        log("could not read the claim of " + row.text("id") + ": " + opened.problem)
+        return none()
+    }
+    return readJson(opened.text)
+}
+
+// ---------------------------------------------------------------------------
+// The machine's calls. An answer's status is 404 or 409 for a refusal, and 500
+// when something here did not work.
+// ---------------------------------------------------------------------------
+
+const NO_JOB = "No such job."
+const ENDED = "The job has ended."
+
+func byToken(services: ApiServices, token: string) Ci {
+    if !testPattern("^[0-9a-f]{64}$", "", token) { return ciRefused(NO_JOB, 404) }
+    found := findRow(services.db, "SELECT * FROM ci_cloud_jobs WHERE callback_token_hash = $1", [jsonValue(sha256(token))])
+    if found.problem != "" { return ciRefused(found.problem, 500) }
+    if !found.row.present() { return ciRefused(NO_JOB, 404) }
+    return includes(["starting", "running"], found.row.text("state")) ? ciGave(found.row) : ciRefused(ENDED, 409)
+}
+
+// Served once. The script reports with a token of its own that is only ever
+// inside it: the one the machine started with sits in its user data for as
+// long as the provider keeps it, so it is spent here.
+export func cloudJobScript(services: ApiServices, token: string) Ci {
+    job := byToken(services, token)
+    if job.problem != "" { return job }
+    row := job.value
+    session := randomBytesHex(32)
+    taken := findRow(services.db, "UPDATE ci_cloud_jobs SET state = 'running', callback_token_hash = $1, last_seen_at = $2, updated_at = $2 WHERE id = $3 AND state = 'starting' RETURNING id", [jsonValue(sha256(session)), now(services), row.get("id")])
+    if taken.problem != "" { return ciRefused(taken.problem, 500) }
+    if !taken.row.present() { return ciRefused("The job script was already fetched.", 409) }
+    held := unseal(services, row)
+    if !held.present() { return ciRefused(ENDED, 409) }
+    proxyUrl := envGet("CI_PROXY_URL")
+    return ciGave(jsonValue(jobScript(held.merge(Json {
+        callbackUrl: appUrl(services, "/api/ci-jobs"), token: session, proxyUrl: proxyUrl != null ? proxyUrl : "",
+        name: row.text("job_name"), timeoutSecs: row.num("timeout_seconds"),
+        // A `host` job runs on a machine that outlives it, in a root of its own
+        // that goes with the job. Every other kind gets fresh compute.
+        isolate: row.text("kind") == "host"
+    }))))
+}
+
+// Where the machine downloads the commit: a short-lived link that is good for
+// nothing else. No credential of ours reaches the machine.
+export func cloudJobSource(services: ApiServices, token: string) Ci {
+    job := byToken(services, token)
+    if job.problem != "" { return job }
+    held := unseal(services, job.value)
+    if !held.present() { return ciRefused(ENDED, 409) }
+    run := findRow(services.db, "SELECT id, installation_id, git_repository_id, repo_full_name FROM ci_runs WHERE id = $1", [job.value.get("run_id")])
+    if run.problem != "" { return ciRefused(run.problem, 500) }
+    if !run.row.present() { return ciRefused(NO_JOB, 404) }
+    link := run.row.text("git_repository_id") != ""
+        ? archiveLink(services, run.row.text("git_repository_id"), run.row.text("repo_full_name"), held.text("sha"), run.row.text("id"))
+        : githubArchiveLink(services, run.row.num("installation_id"), held.text("repoFullName"), held.text("sha"))
+    return link.text("problem") != "" ? ciRefused(link.text("problem"), 500) : ciGave(link.get("url"))
+}
+
+// Relays what the machine printed, or only that it is still there.
+export func cloudJobLog(services: ApiServices, token: string, stream: string, text: string) Ci {
+    job := byToken(services, token)
+    if job.problem != "" { return job }
+    row := job.value
+    held := unseal(services, row)
+    if !held.present() { return ciRefused(ENDED, 409) }
+    _seen := change(services, "UPDATE ci_cloud_jobs SET last_seen_at = $1, state = 'running' WHERE id = $2 AND state IN ('starting', 'running')", [now(services), row.get("id")])
+    body := Json { claim: held.get("claim"), stream }
+    said := proxyRead(services, "POST", jobPath(row.text("proxy_run_id"), row.text("job_id"), "/log"), (text != "" ? body.set("text", jsonValue(text)) : body).encode())
+    if said.problem != "" && over(said) {
+        close(services, row.text("id"), "cancelled", "The runner ended the job.")
+        return ciRefused(ENDED, 409)
+    }
+    return said.problem != "" ? ciRefused(said.problem, 500) : said
+}
+
+// Relays how the job ended. `status` is "passed", "failed" or "error".
+export func cloudJobFinish(services: ApiServices, token: string, status: string, exitCode: number, timedOut: bool, sent: string) Ci {
+    job := byToken(services, token)
+    if job.problem != "" { return job }
+    row := job.value
+    held := unseal(services, row)
+    if !held.present() { return ciRefused(ENDED, 409) }
+    read := parseFinishBody(sent)
+    var body = Json { status }
+    if status != "error" { body = body.set("exit_code", jsonValue(exitCode)) }
+    if read.text("output") != "" { body = body.set("output", read.get("output")) }
+    if timedOut { body = body.set("timed_out", jsonValue(true)).set("error", jsonValue("timed out after " + row.num("timeout_seconds") + "s")) }
+    if status == "error" { body = body.set("error", jsonValue("The job could not run on its machine; its log says why.")) }
+    if held.text("changes") == "fail" && read.rows("changes").length > 0 { body = body.set("changes", read.get("changes")) }
+    problem := finishOnRunner(services, row, held.text("claim"), body)
+    if problem != "" { return ciRefused(problem, 500) }
+    close(services, row.text("id"), status == "passed" ? "passed" : timedOut ? "timed-out" : status, "")
+    recordSystemEvent(services, row.text("organization_id"), "ci.cloud_job.finish", "ci_cloud_job", row.text("id"), Json { job: row.text("job_id"), status, exitCode })
+    return ciGave(none())
+}
+
+// ---------------------------------------------------------------------------
+// The pass
+// ---------------------------------------------------------------------------
+
+func claimWaiting(services: ApiServices, run: Json) void {
+    proxyRunId := run.text("proxy_run_id")
+    said := proxyRead(services, "GET", "/v1/runs/" + encodeUrlComponent(proxyRunId) + "/jobs", "")
+    if said.problem != "" {
+        if !over(said) { log("run " + run.text("id") + ": " + said.problem) }
+        return
+    }
+    var waiting: Json[] = []
+    for spec in said.value.rows("jobs") { if spec.text("state") == "external" { waiting.push(spec) } }
+    if waiting.length == 0 { return }
+    known := findRows(services.db, "SELECT job_id FROM ci_cloud_jobs WHERE proxy_run_id = $1", [jsonValue(proxyRunId)])
+    if known.problem != "" { return }
+    var seen: string[] = []
+    for row in known.rows { seen.push(row.text("job_id")) }
+    for spec in waiting { if !includes(seen, spec.text("job")) { startCloudJob(services, run, spec) } }
+}
+
+// Keeps a job alive while its machine boots, and ends one out of time.
+func followLive(services: ApiServices, row: Json) void {
+    ms := currentMillis(services)
+    claimed := isoMillis(row.text("claimed_at"))
+    limit := row.num("timeout_seconds") + 600
+    id := row.text("id")
+    if ms > claimed + limit * 1000 {
+        close(services, id, "timed-out", "No result " + round(limit / 60) + " minutes after it was claimed.")
+        return
+    }
+    if row.text("state") == "starting" {
+        held := unseal(services, row)
+        if ms > claimed + BOOT_MS {
+            reason := "Its machine never called back. Check that it can reach Infrawrench over HTTPS."
+            if held.present() { _told := finishOnRunner(services, row, held.text("claim"), Json { status: "error", "error": reason }) }
+            close(services, id, "error", reason)
+            return
+        }
+        if !held.present() { return }
+        // In the machine's place until it calls back itself.
+        said := proxyRead(services, "POST", jobPath(row.text("proxy_run_id"), row.text("job_id"), "/log"), Json { claim: held.get("claim") }.encode())
+        if said.problem != "" && over(said) { close(services, id, "cancelled", "The runner ended the job.") }
+        return
+    }
+    // The machine's own calls keep a running job. One that has gone quiet is
+    // looked up with the runners, which end it as lost after a while.
+    if row.text("last_seen_at") != "" && ms - isoMillis(row.text("last_seen_at")) > 300000 {
+        said := proxyRead(services, "GET", jobPath(row.text("proxy_run_id"), row.text("job_id"), ""), "")
+        if said.status == 404 { close(services, id, "lost", "The runner no longer has the run.") }
+        if said.problem == "" && includes(["cancelled", "finished", "lost", "timed-out"], said.value.text("state")) { close(services, id, said.value.text("state"), "The runner ended the job.") }
+    }
+}
+
+func tearDown(services: ApiServices, row: Json) void {
+    done := (problem: Json) => { _done := change(services, "UPDATE ci_cloud_jobs SET state = 'done', teardown_error = $1, updated_at = $2 WHERE id = $3", [problem, now(services), row.get("id")]) }
+    handle := jsonColumn(row, "handle")
+    if handle.kind() != "object" || row.text("account_id") == "" {
+        done(none())
+        return
+    }
+    got := executorFor(services, row, "teardown")
+    var problem = refusalOf(got)
+    if problem == "" && !can(got, "ciTeardown") { problem = "the connection can no longer tear it down" }
+    if problem == "" {
+        reply := perform(got, "ciTeardown", [handle])
+        if replyOk(reply) {
+            done(none())
+            return
+        }
+        problem = replyError(reply)
+    }
+    attempts := row.num("teardown_attempts") + 1
+    if attempts >= MOST_TEARDOWNS {
+        done(jsonValue("Gave up after " + attempts + " attempts: " + problem))
+        return
+    }
+    _later := change(services, "UPDATE ci_cloud_jobs SET teardown_attempts = $1, teardown_error = $2, next_attempt_at = $3, updated_at = $4 WHERE id = $5", [jsonValue(attempts), jsonValue(cut(problem, 2000)), at(currentMillis(services) + min(15000 * pow(2, attempts), 900000)), now(services), row.get("id")])
+}
+
+// Takes down compute tagged for an organization's CI that no live job owns, on
+// every connection that ran one in the last week: what a lost row, a crash
+// between start and save, or a failed teardown left.
+export func reapTagged(services: ApiServices) number {
+    ms := currentMillis(services)
+    used := rowsOrLog(services.db, "[ci-cloud]", "SELECT DISTINCT account_id, organization_id, peer_resource_id, plugin_id, region FROM ci_cloud_jobs WHERE account_id IS NOT NULL AND created_at >= $1", [at(ms - WEEK_MS)])
+    // A connection's own jobs are one group whatever the provider is said to
+    // be: its client lists everything tagged on it once.
+    groups := dict<Json>()
+    for row in used {
+        resourceId := row.text("peer_resource_id")
+        key := row.text("account_id") + (resourceId != "" ? "\n" + resourceId + "\n" + row.text("plugin_id") : "")
+        group := groups.getOr(key, row.set("regions", jsonValue(empty())))
+        var regions = texts(group.get("regions"))
+        if row.text("region") != "" && !includes(regions, row.text("region")) { regions.push(row.text("region")) }
+        groups.put(key, group.set("regions", jsonValue(regions)))
+    }
+    var removed = 0
+    for group in groups.values() { removed = removed + reapOn(services, group, ms) }
+    return removed
+}
+
+func reapOn(services: ApiServices, group: Json, ms: number) number {
+    orgId := group.text("organization_id")
+    accountId := group.text("account_id")
+    got := executorOf(services, orgId, accountId, group.text("peer_resource_id"), group.text("plugin_id"), "teardown")
+    if !can(got, "ciListTagged") || !can(got, "ciTeardown") { return 0 }
+    listed := perform(got, "ciListTagged", [jsonValue(TAG), group.get("regions")])
+    if !replyOk(listed) {
+        log("listing tagged compute on " + accountId + " failed: " + replyError(listed))
+        return 0
+    }
+    var removed = 0
+    for one in replyJson(listed).list() {
+        if one.get("tags").text(TAG) != "org-" + orgId { continue }
+        job := one.get("tags").text(JOB_TAG)
+        if job != "" {
+            owner := findRow(services.db, "SELECT id FROM ci_cloud_jobs WHERE id = $1 AND state IN ('starting', 'running')", [jsonValue(job)])
+            // Not knowing is no reason to take a running job's machine.
+            if owner.problem != "" || owner.row.present() { continue }
+        }
+        created := one.text("createdAt") != "" ? isoMillis(one.text("createdAt")) : 0
+        if ms - created < REAP_GRACE_MS { continue }
+        handle := one.get("handle")
+        gone := perform(got, "ciTeardown", [handle])
+        if !replyOk(gone) {
+            log("removing " + handle.text("label") + " failed: " + replyError(gone))
+            continue
+        }
+        removed = removed + 1
+        recordSystemEvent(services, orgId, "ci.cloud_job.reap", "ci_cloud_job", job != "" ? job : handle.text("id"), Json { accountId, executor: handle.get("label") })
+    }
+    return removed
+}
+
+const reaped = dict<number>()
+
+func asksForCloud(run: Json) bool {
+    access := jsonColumn(run, "access")
+    if access.kind() == "array" { for one in access.list() { if one.get("cloud").exists() { return true } } }
+    return false
+}
+
+// Claims and starts what waits, keeps what is starting alive, ends what is out
+// of time, takes down what has ended, and now and then what nothing owns.
+export func runCloudJobs(services: ApiServices) void {
+    if !ciConfigured() { return }
+    var going = 0
+    for run in rowsOrLog(services.db, "[ci-cloud]", "SELECT * FROM ci_runs WHERE status = 'running' AND proxy_run_id IS NOT NULL AND from_fork = FALSE AND CAST(access AS text) LIKE '%\"cloud\"%' ORDER BY started_at", []) {
+        if going >= 50 || !asksForCloud(run) { continue }
+        going = going + 1
+        claimWaiting(services, run)
+    }
+    retryClaims(services)
+    for row in rowsOrLog(services.db, "[ci-cloud]", "SELECT * FROM ci_cloud_jobs WHERE state IN ('starting', 'running') LIMIT 200", []) { followLive(services, row) }
+    for due in rowsOrLog(services.db, "[ci-cloud]", "SELECT id FROM ci_cloud_jobs WHERE state = 'tearing_down' AND next_attempt_at <= $1 LIMIT 50", [now(services)]) {
+        for row in change(services, "UPDATE ci_cloud_jobs SET next_attempt_at = $1 WHERE id = $2 AND state = 'tearing_down' AND next_attempt_at <= $3 RETURNING *", [at(currentMillis(services) + TURN_MS), due.get("id"), now(services)]) { tearDown(services, row) }
+    }
+    ms := currentMillis(services)
+    if ms - reaped.getOr("at", 0) > REAP_EVERY_MS {
+        reaped.put("at", ms)
+        _removed := reapTagged(services)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { generateKey } from "std/crypto"
+    import { openSql } from "std/sql"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addOrganization } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    func withJob(token: string) ApiServices {
+        services := ApiServices { db: openSql(":memory:", Json {}), production: true, encryptionKey: generateKey(), sessionSecret: "x", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => 1800000000 }
+        assert(initCoreSchema(services.db) && addOrganization(services, "org", "Org", 1800003600))
+        match encrypt(Json { claim: "c", env: Json {}, files: empty(), script: "true", cwd: ".", changes: "ignore", repoFullName: "a/b", sha: "s" }.encode(), services.encryptionKey, claimAad("j")) {
+            ok(box) => { _made := change(services, "INSERT INTO ci_cloud_jobs (id, organization_id, run_id, proxy_run_id, job_id, job_name, pipeline, plugin_id, kind, state, callback_token_hash, encrypted_claim, claim_iv, timeout_seconds, claimed_at, next_attempt_at, created_at, updated_at) VALUES ('j', 'org', 'r', 'p', 'a', 'a', 'ci.yml', 'hetzner', 'vm', 'starting', $1, $2, $3, 600, $4, $4, $4, $4) RETURNING id", [jsonValue(sha256(token)), jsonValue(box.ciphertext), jsonValue(box.iv), now(services)]) },
+            err(_) => {},
+        }
+        return services
+    }
+
+    [test]
+    func a_machine_gets_its_script_once() {
+        token := sha256("machine")
+        services := withJob(token)
+        first := cloudJobScript(services, token)
+        assertEq(first.problem, "")
+        // What the provider keeps in the machine's user data opens nothing now.
+        assertEq(cloudJobScript(services, token).status, 404)
+        assertEq(cloudJobLog(services, token, "stdout", "x").status, 404)
+        assertEq(findRow(services.db, "SELECT state FROM ci_cloud_jobs", []).row.text("state"), "running")
+    }
+
+    [test]
+    func an_ended_job_keeps_no_secret_and_answers_no_one() {
+        token := sha256("machine")
+        services := withJob(token)
+        close(services, "j", "cancelled", "The runner ended the job.")
+        row := findRow(services.db, "SELECT * FROM ci_cloud_jobs", []).row
+        assertEq(row.text("state") + row.text("encrypted_claim") + row.text("claim_iv"), "tearing_down")
+        assertEq(cloudJobScript(services, token).status, 409)
+    }
+}

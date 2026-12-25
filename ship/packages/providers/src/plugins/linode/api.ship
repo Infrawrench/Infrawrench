@@ -1,0 +1,322 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, replace, substring, len, indexOf, toLower } from "std/str"
+import { finite, floor, min } from "std/math"
+import { fromBase64 } from "std/bytes"
+import { randomBytesHex } from "std/crypto"
+import { includes, slice } from "std/collections"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+export func linodeApiBase() string {
+    return "https://api.linode.com/v4"
+}
+
+export func linodeMonitorBase() string {
+    return "https://monitor-api.linode.com/v2beta"
+}
+
+export func pageSize() number {
+    return 500
+}
+
+export func maxPages() number {
+    return 200
+}
+
+export func makeApiConfig(token: string, caCert: string, baseUrl: string) Json {
+    var headers = Json { Accept: "application/json" }
+    if token != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + token))
+    }
+    return Json {
+        vendor: "Linode",
+        baseUrl: baseUrl != "" ? baseUrl : linodeApiBase(),
+        monitorBaseUrl: linodeMonitorBase(),
+        headers,
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func makeMonitorConfig(cfg: Json, monitorToken: string) Json {
+    base := cfg.text("monitorBaseUrl") != "" ? cfg.text("monitorBaseUrl") : linodeMonitorBase()
+    return Json {
+        vendor: "Linode",
+        baseUrl: base,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + monitorToken
+        },
+        caCert: cfg.text("caCert"),
+        contentType: "with-body"
+    }
+}
+
+export func xFilter(filterObj: Json) Json {
+    return Json { "X-Filter": filterObj.encode() }
+}
+
+func summariseErrorBody(raw: string) string {
+    parsed := readJson(raw)
+    if parsed.kind() == "object" {
+        errs := parsed.get("errors")
+        if errs.kind() == "array" && errs.list().length > 0 {
+            var parts: string[] = []
+            for e in errs.list() {
+                field := e.text("field")
+                reason := e.text("reason")
+                if field != "" {
+                    parts.push(field + ": " + reason)
+                } else {
+                    parts.push(reason)
+                }
+            }
+            return join(parts, "; ")
+        }
+    }
+    return len(raw) > 500 ? substring(raw, 0, 500) : raw
+}
+
+func formatApiError(res: Json, path: string) Json {
+    status := res.num("status")
+    rawErr := res.text("error")
+    prefix := "Linode API error " + status + " for " + path + ": "
+    if status > 0 && startsWith(rawErr, prefix) {
+        bodyText := substring(rawErr, len(prefix), len(rawErr))
+        return res.set("error", jsonValue(prefix + summariseErrorBody(bodyText)))
+    }
+    return res
+}
+
+export func linodeRequest(
+    cfg: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    var opts = Json {
+        vendor: "Linode",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    if extraHeaders.kind() == "object" {
+        opts = opts.set("extraHeaders", extraHeaders)
+    }
+    res := typedRestRequest(opts, http)
+    if !res.flag("ok") {
+        return formatApiError(res, path)
+    }
+    resBody := res.get("body")
+    if !resBody.present() || resBody.kind() == "null" {
+        return res.set("body", Json {})
+    }
+    return res
+}
+
+export func linodeGet(cfg: Json, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return linodeRequest(cfg, http, "GET", path, query, jsonValue(null), extraHeaders)
+}
+
+export func linodePost(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    return linodeRequest(cfg, http, "POST", path, query, body, extraHeaders)
+}
+
+export func linodePut(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    return linodeRequest(cfg, http, "PUT", path, query, body, extraHeaders)
+}
+
+export func linodeDelete(cfg: Json, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return linodeRequest(cfg, http, "DELETE", path, query, jsonValue(null), extraHeaders)
+}
+
+export func linodeGetAll(
+    cfg: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    extraHeaders: Json,
+    partial: bool
+) Json {
+    pSize := pageSize()
+    maxP := maxPages()
+    var all: Json[] = []
+    var page = 1
+    for page <= maxP {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page)).set("page_size", jsonValue(pSize))
+        res := linodeGet(cfg, http, path, q, extraHeaders)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Linode", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+
+        pagesField := body.get("pages")
+        if !pagesField.exists() {
+            return Json { ok: true, items: all }
+        }
+        if pagesField.kind() == "number" && finite(pagesField.asNum()) {
+            if page >= pagesField.asNum() {
+                return Json { ok: true, items: all }
+            }
+        } else if pagesField.kind() == "string" {
+            parsedPages := parseNum(pagesField.asText())
+            if parsedPages.kind() == "number" && page >= parsedPages.asNum() {
+                return Json { ok: true, items: all }
+            }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("Linode", path, all.length, maxP, 0)
+    return Json { ok: false, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func trailingId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length > 2 {
+        joined := join(slice(parts, 2, parts.length), ":")
+        if joined != "" { return joined }
+    }
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+export func formBool(val: string) Json {
+    if val == "true" { return jsonValue(true) }
+    if val == "false" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+export func parseNum(raw: string) Json {
+    var t = trim(raw)
+    if t == "" { return jsonValue(null) }
+    if startsWith(t, "+") { t = substring(t, 1, len(t)) }
+    if startsWith(t, ".") { t = "0" + t }
+    if startsWith(t, "-.") { t = "-0" + substring(t, 1, len(t)) }
+    var neg = false
+    if startsWith(t, "-") {
+        neg = true
+        t = substring(t, 1, len(t))
+    }
+    dot := indexOf(t, ".")
+    intPart := dot < 0 ? t : substring(t, 0, dot)
+    fracPart := dot < 0 ? "" : substring(t, dot, len(t))
+    var i = 0
+    for i < len(intPart) - 1 && substring(intPart, i, i + 1) == "0" {
+        i = i + 1
+    }
+    norm := (neg ? "-" : "") + substring(intPart, i, len(intPart)) + fracPart
+    parsed := readJson(norm)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return jsonValue(parsed.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func parseIntOr(raw: string, fallback: number) number {
+    p := parseNum(raw)
+    return p.kind() == "number" ? floor(p.asNum()) : fallback
+}
+
+export func parseIntOpt(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    p := parseNum(raw)
+    return p.kind() == "number" ? jsonValue(floor(p.asNum())) : jsonValue(null)
+}
+
+export func splitList(raw: string) string[] {
+    if raw == "" { return [] }
+    var norm = replace(raw, "\r\n", "\n")
+    norm = replace(norm, "\n", ",")
+    var out: string[] = []
+    for part in split(norm, ",") {
+        t := trim(part)
+        if t != "" && !includes(out, t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+export func listValue(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitList(t)
+}
+
+export func decodeBase64Text(b64: string) string {
+    var cleaned = replace(b64, "\r", "")
+    cleaned = replace(cleaned, "\n", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    if cleaned == "" { return "" }
+    decoded := fromBase64(cleaned)
+    return decoded.present() ? decoded.text() : ""
+}
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+export func randomRootPassword() string {
+    alphabet := "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^*-_=+"
+    alphaLen := len(alphabet)
+    hex := randomBytesHex(32)
+    var out = ""
+    var i = 0
+    for i + 1 < len(hex) && len(out) < 32 {
+        hi := hexNibble(substring(hex, i, i + 1))
+        lo := hexNibble(substring(hex, i + 1, i + 2))
+        b := (hi >= 0 ? hi : 0) * 16 + (lo >= 0 ? lo : 0)
+        idx := b % alphaLen
+        out = out + substring(alphabet, idx, idx + 1)
+        i = i + 2
+    }
+    // Guarantee uppercase, lowercase, digit, symbol
+    return "Aa1!" + substring(out, 0, min(28, len(out)))
+}
+
+export func splitSlashPair(raw: string) Json {
+    idx := indexOf(raw, "/")
+    if idx < 0 {
+        return Json { first: raw, second: "" }
+    }
+    return Json {
+        first: substring(raw, 0, idx),
+        second: substring(raw, idx + 1, len(raw))
+    }
+}

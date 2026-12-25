@@ -1,0 +1,117 @@
+import { jsonField, jsonFieldKind, jsonSet, jsonRemove, jsonSubArray, jsonArrayItems, jsonEntries } from "std/json"
+import { splitCols } from "std/sqlite"
+import { indexed, withItem, setText, itemBy, addItem, hasChoice, toggleChoice } from "../services/form"
+import { policyField, heading, Check, optional, obj } from "./PolicyFields"
+
+func remaining(drivers: string[], instances: string) string[] {
+    var result: string[] = []
+    for driver in drivers {
+        if jsonFieldKind(instances,jsonField(driver,"id")) == "" { result.push(driver) }
+    }
+    return result
+}
+
+func pinned(drivers: string[], instances: string) string[] {
+    var rows: string[] = []
+    for entry in jsonEntries(instances) {
+        pieces := splitCols(entry)
+        if pieces.length > 1 {
+            name := pieces[0]
+            driver := itemBy(drivers,"id",name)
+            rows.push(setText(setText("{}","id",name),"label",driver == "" ? name : jsonField(driver,"label")))
+        }
+    }
+    return rows
+}
+
+func Provider(driver: string, instance: string, narrow: bool, change: (value: string) => void) {
+    id := "policy-provider-" + jsonField(driver,"id")
+    locked := jsonField(instance,"locked") == "true"
+    env := jsonField(instance,"environment")
+    input := "rounded border border-border bg-surface px-2 py-1.5 font-mono text-xs text-on-surface placeholder:text-on-surface-faint min-w-0"
+    return (
+        <div class="flex flex-col gap-2 rounded-lg border border-border p-2 shrink-0">
+            <div class="flex items-center gap-2">
+                <span class="flex-1 text-sm font-medium text-on-surface">{jsonField(driver,"label")}</span>
+                <label htmlFor={id} class="flex items-center gap-1 text-xs text-on-surface-secondary">
+                    <input id={id} type="checkbox" ariaLabel="Locked" checked={locked} onChange={(v: bool) => { change(jsonSet(instance,"locked",v ? "true" : "false")) }} />
+                    <span>Locked</span>
+                </label>
+                <button ariaLabel="Remove provider settings" class="rounded px-2 py-1 text-xs text-on-surface-muted hover:bg-surface-sunken" onClick={() => { change("") }}>Remove</button>
+            </div>
+            <span class="text-xs text-on-surface-faint">{locked ? "Users cannot change the fields set here." : "These fill in only what users left empty."}</span>
+            {indexed(jsonArrayItems(env)).map((row) => (
+                <div class="flex gap-2">
+                    <input id={id + "-name-" + row.index} value={jsonField(row.data,"name")} ariaLabel="Variable name" placeholder="ANTHROPIC_BASE_URL"
+                        class={input + " flex-1"} onInput={(v: string) => { change(withItem(instance,"environment",row.index,setText(row.data,"name",v))) }} />
+                    <input id={id + "-value-" + row.index} value={jsonField(row.data,"value")} ariaLabel="Variable value" placeholder="Value"
+                        class={input + " flex-1"} onInput={(v: string) => { change(withItem(instance,"environment",row.index,setText(row.data,"value",v))) }} />
+                    <button ariaLabel="Remove variable" class="shrink-0 rounded px-2 text-xs text-on-surface-muted hover:bg-surface-sunken"
+                        onClick={() => { change(withItem(instance,"environment",row.index,"")) }}>×</button>
+                </div>
+            ))}
+            <button class="self-start text-xs text-accent underline"
+                onClick={() => { change(jsonSet(instance,"environment",addItem(env,"{\"name\":\"\",\"value\":\"\"}"))) }}>Add environment variable</button>
+            <div class="grid gap-2" gridColumns={narrow ? 1 : 2}>
+                <input id={id + "-binary"} ariaLabel="Binary path" placeholder="Binary path (optional)" value={jsonField(instance,"binaryPath")}
+                    class={input + " w-full"} onInput={(v: string) => { change(optional(instance,"binaryPath",v)) }} />
+                <input id={id + "-args"} ariaLabel="Launch arguments" placeholder="Launch arguments (optional)" value={jsonField(instance,"launchArgs")}
+                    class={input + " w-full"} onInput={(v: string) => { change(optional(instance,"launchArgs",v)) }} />
+            </div>
+        </div>
+    )
+}
+
+export func Providers(limits: string, catalog: string, narrow: bool, change: (next: string) => void) {
+    providers := obj(limits,"providers")
+    ids := jsonField(providers,"allowedDrivers")
+    drivers := jsonSubArray(catalog,"drivers")
+    instances := obj(providers,"instances")
+    update := (next: string) => {
+        change(jsonEntries(next).length == 0 ? jsonRemove(limits,"providers") : jsonSet(limits,"providers",next))
+    }
+    setInstance := (driver: string, value: string) => {
+        items := value == "" ? jsonRemove(instances,driver) : jsonSet(instances,driver,value)
+        update(jsonEntries(items).length == 0 ? jsonRemove(providers,"instances") : jsonSet(providers,"instances",items))
+    }
+    return (
+        <div class="flex flex-col shrink-0 gap-3">
+            <h3 class={heading()}>PROVIDERS</h3>
+            <Check id="policy-providers" label="Allow every provider" detail="" checked={ids == ""} disabled={false}
+                toggle={(v: bool) => { update(v ? jsonRemove(providers,"allowedDrivers") : jsonSet(providers,"allowedDrivers",jsonField(catalog,"all"))) }} />
+            {ids != "" ? (
+                <div class="grid gap-1 rounded-lg border border-border p-2" gridColumns={narrow ? 2 : 3}>
+                    {drivers.map((driver) => (
+                        <label class="flex items-center gap-2 text-sm text-on-surface-secondary" htmlFor={"driver-" + jsonField(driver,"id")}>
+                            <input type="checkbox" id={"driver-" + jsonField(driver,"id")} ariaLabel={jsonField(driver,"label")}
+                                checked={hasChoice(jsonArrayItems(ids),jsonField(driver,"id"))} onChange={(v: bool) => {
+                                    update(jsonSet(providers,"allowedDrivers",toggleChoice(jsonArrayItems(ids),jsonField(driver,"id"))))
+                                }} />
+                            <span>{jsonField(driver,"label")}</span>
+                            {jsonField(driver,"id") == jsonField(catalog,"current") ? (<span class="text-xs text-on-surface-faint">(this Tool)</span>) : null}
+                        </label>
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex flex-col gap-2">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-medium text-on-surface-secondary">Provider settings</span>
+                    <select id="policy-pin" ariaLabel="Pin settings for a provider" value="" class="rounded border border-border bg-surface px-2 py-1 text-xs"
+                        onChange={(driver: string) => {
+                            if itemBy(remaining(drivers,instances),"id",driver) != "" { setInstance(driver,"{\"locked\":true,\"environment\":[]}") }
+                        }}>
+                        <option value="">Pin settings for…</option>
+                        {remaining(drivers,instances).map((driver) => (
+                            <option value={jsonField(driver,"id")}>{jsonField(driver,"label")}</option>
+                        ))}
+                    </select>
+                </div>
+                <span class="text-xs text-on-surface-faint whitespace-normal">Environment variables, binary and launch arguments set on every instance of a provider, such as a company gateway URL. Not for credentials: every user on the server can read the policy.</span>
+                {pinned(drivers,instances).map((driver) => (
+                    <Provider driver={driver} instance={obj(instances,jsonField(driver,"id"))} narrow={narrow}
+                        change={(v: string) => { setInstance(jsonField(driver,"id"),v) }} />
+                ))}
+            </div>
+        </div>
+    )
+}

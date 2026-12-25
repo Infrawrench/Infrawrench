@@ -1,0 +1,401 @@
+import { Bytes, bytesOf, noBytes } from "std/bytes"
+import { floor } from "std/math"
+import { sleep } from "std/time"
+
+// Unpacks an .xz file: LZMA2 without the filters made for one kind of
+// processor, which `tar -J` never uses. Its check is checked, for what comes
+// out is a program that will run on somebody's machine.
+
+export struct Unpacked {
+    data: Bytes
+    problem: string
+}
+
+const TOP = 16777216
+const HALF = 1024
+
+func filled(count: number, value: number) number[] {
+    var out: number[] = []
+    var i = 0
+    for i < count {
+        out.push(value)
+        i = i + 1
+    }
+    return out
+}
+
+func little(src: Bytes, at: number, count: number) number {
+    var value = 0
+    var i = count - 1
+    for i >= 0 {
+        value = value * 256 + src.at(at + i)
+        i = i - 1
+    }
+    return value
+}
+
+// How long a match is: 8, 8 or 256 ways to say it.
+struct Lengths {
+    choice: number[]
+    low: number[]
+    middle: number[]
+    high: number[]
+}
+
+func newLengths() Lengths { return Lengths { choice: filled(2, HALF), low: filled(128, HALF), middle: filled(128, HALF), high: filled(256, HALF) } }
+
+struct Lzma {
+    src: Bytes
+    at: number
+    span: number
+    code: number
+    out: number[]
+    // Where the block at hand starts: it knows nothing of what came before.
+    first: number
+    lc: number
+    lp: number
+    pb: number
+    state: number
+    reps: number[]
+    literals: number[]
+    isMatch: number[]
+    isRep: number[]
+    isRep0: number[]
+    isRep0Long: number[]
+    isRep1: number[]
+    isRep2: number[]
+    slots: number[]
+    distances: number[]
+    align: number[]
+    matchLengths: Lengths
+    repLengths: Lengths
+}
+
+func newLzma(src: Bytes) Lzma {
+    var out: number[] = []
+    var none: number[] = []
+    z := Lzma {
+        src, at: 0, span: 0, code: 0, out, first: 0, lc: 0, lp: 0, pb: 0, state: 0, reps: [0, 0, 0, 0], literals: none, isMatch: none, isRep: none, isRep0: none,
+        isRep0Long: none, isRep1: none, isRep2: none, slots: none, distances: none, align: none, matchLengths: newLengths(), repLengths: newLengths()
+    }
+    return z
+}
+
+func startOver(z: Lzma) void {
+    z.state = 0
+    z.reps = [0, 0, 0, 0]
+    z.literals = filled(768 << (z.lc + z.lp), HALF)
+    z.isMatch = filled(192, HALF)
+    z.isRep = filled(12, HALF)
+    z.isRep0 = filled(12, HALF)
+    z.isRep0Long = filled(192, HALF)
+    z.isRep1 = filled(12, HALF)
+    z.isRep2 = filled(12, HALF)
+    z.slots = filled(256, HALF)
+    z.distances = filled(128, HALF)
+    z.align = filled(16, HALF)
+    z.matchLengths = newLengths()
+    z.repLengths = newLengths()
+}
+
+func more(z: Lzma) void {
+    z.span = z.span * 256
+    z.code = z.code * 256 + z.src.at(z.at)
+    z.at = z.at + 1
+}
+
+func bit(z: Lzma, chances: number[], index: number) number {
+    if z.span < TOP { more(z) }
+    chance := chances[index]
+    bound := floor(z.span / 2048) * chance
+    if z.code < bound {
+        z.span = bound
+        chances[index] = chance + ((2048 - chance) >> 5)
+        return 0
+    }
+    z.span = z.span - bound
+    z.code = z.code - bound
+    chances[index] = chance - (chance >> 5)
+    return 1
+}
+
+func evenBits(z: Lzma, count: number) number {
+    var value = 0
+    var i = 0
+    for i < count {
+        if z.span < TOP { more(z) }
+        z.span = floor(z.span / 2)
+        value = value * 2
+        if z.code >= z.span {
+            z.code = z.code - z.span
+            value = value + 1
+        }
+        i = i + 1
+    }
+    return value
+}
+
+// `count` bits, highest first, from the tree that starts at `base`.
+func tree(z: Lzma, chances: number[], base: number, count: number) number {
+    var node = 1
+    var i = 0
+    for i < count {
+        node = node * 2 + bit(z, chances, base + node)
+        i = i + 1
+    }
+    return node - (1 << count)
+}
+
+func lowestFirst(z: Lzma, chances: number[], base: number, count: number) number {
+    var node = 1
+    var value = 0
+    var i = 0
+    for i < count {
+        one := bit(z, chances, base + node)
+        node = node * 2 + one
+        value = value + (one << i)
+        i = i + 1
+    }
+    return value
+}
+
+func lengthOf(z: Lzma, lengths: Lengths, place: number) number {
+    if bit(z, lengths.choice, 0) == 0 { return 2 + tree(z, lengths.low, place * 8, 3) }
+    if bit(z, lengths.choice, 1) == 0 { return 10 + tree(z, lengths.middle, place * 8, 3) }
+    return 18 + tree(z, lengths.high, 0, 8)
+}
+
+func literal(z: Lzma) void {
+    out := z.out
+    place := out.length - z.first
+    before := place > 0 ? out[out.length - 1] : 0
+    base := 768 * (((place & ((1 << z.lp) - 1)) << z.lc) + (before >> (8 - z.lc)))
+    var node = 1
+    if z.state >= 7 {
+        // After a match: the byte the match would have gone on with is a hint.
+        var hint = out[out.length - z.reps[0] - 1]
+        for node < 256 {
+            expected := (hint >> 7) & 1
+            hint = hint << 1
+            one := bit(z, z.literals, base + ((1 + expected) << 8) + node)
+            node = node * 2 + one
+            if one != expected { break }
+        }
+    }
+    for node < 256 { node = node * 2 + bit(z, z.literals, base + node) }
+    out.push(node - 256)
+    z.state = z.state < 4 ? 0 : (z.state < 10 ? z.state - 3 : z.state - 6)
+}
+
+func distanceOf(z: Lzma, length: number) number {
+    slot := tree(z, z.slots, (length < 6 ? length - 2 : 3) * 64, 6)
+    if slot < 4 { return slot }
+    count := (slot >> 1) - 1
+    base := (2 + (slot & 1)) * (1 << count)
+    if slot < 14 { return base + lowestFirst(z, z.distances, base - slot, count) }
+    return base + evenBits(z, count - 4) * 16 + lowestFirst(z, z.align, 0, 4)
+}
+
+// Until `end` bytes are out. False when the data makes no sense.
+func decode(z: Lzma, end: number) bool {
+    out := z.out
+    reps := z.reps
+    for out.length < end {
+        place := (out.length - z.first) & ((1 << z.pb) - 1)
+        if bit(z, z.isMatch, z.state * 16 + place) == 0 {
+            literal(z)
+            continue
+        }
+        var length = 0
+        if bit(z, z.isRep, z.state) == 0 {
+            reps[3] = reps[2]
+            reps[2] = reps[1]
+            reps[1] = reps[0]
+            length = lengthOf(z, z.matchLengths, place)
+            z.state = z.state < 7 ? 7 : 10
+            reps[0] = distanceOf(z, length)
+        } else {
+            if bit(z, z.isRep0, z.state) == 0 {
+                if bit(z, z.isRep0Long, z.state * 16 + place) == 0 {
+                    z.state = z.state < 7 ? 9 : 11
+                    length = 1
+                }
+            } else {
+                var distance = reps[1]
+                if bit(z, z.isRep1, z.state) == 1 {
+                    if bit(z, z.isRep2, z.state) == 0 { distance = reps[2] } else {
+                        distance = reps[3]
+                        reps[3] = reps[2]
+                    }
+                    reps[2] = reps[1]
+                }
+                reps[1] = reps[0]
+                reps[0] = distance
+            }
+            if length == 0 {
+                length = lengthOf(z, z.repLengths, place)
+                z.state = z.state < 7 ? 8 : 11
+            }
+        }
+        var source = out.length - reps[0] - 1
+        if source < z.first || out.length + length > end { return false }
+        stop := source + length
+        for source < stop {
+            out.push(out[source])
+            source = source + 1
+        }
+    }
+    if z.span < TOP { more(z) }
+    return true
+}
+
+// Gives where the block's data ends, or -1.
+func lzma2(z: Lzma, start: number, limit: number) number {
+    src := z.src
+    size := src.size()
+    var at = start
+    z.first = z.out.length
+    for at < size {
+        control := src.at(at)
+        if control == 0 { return at + 1 }
+        if control < 128 {
+            if control > 2 || at + 3 > size { return -1 }
+            if control == 1 { z.first = z.out.length }
+            length := src.at(at + 1) * 256 + src.at(at + 2) + 1
+            at = at + 3
+            if at + length > size || z.out.length + length > limit { return -1 }
+            var i = 0
+            for i < length {
+                z.out.push(src.at(at + i))
+                i = i + 1
+            }
+            at = at + length
+            continue
+        }
+        if at + 6 > size { return -1 }
+        length := (control & 31) * 65536 + src.at(at + 1) * 256 + src.at(at + 2) + 1
+        packed := src.at(at + 3) * 256 + src.at(at + 4) + 1
+        reset := (control >> 5) & 3
+        at = at + 5
+        if reset == 3 { z.first = z.out.length }
+        if reset >= 2 {
+            var props = src.at(at)
+            at = at + 1
+            if props > 224 { return -1 }
+            z.lc = props % 9
+            props = floor(props / 9)
+            z.lp = props % 5
+            z.pb = floor(props / 5)
+            if z.lc + z.lp > 4 { return -1 }
+        }
+        if reset >= 1 { startOver(z) }
+        if z.isMatch.length == 0 || packed < 5 || at + packed > size || z.out.length + length > limit { return -1 }
+        z.span = 4294967295
+        z.code = src.at(at + 1) * 16777216 + src.at(at + 2) * 65536 + src.at(at + 3) * 256 + src.at(at + 4)
+        z.at = at + 5
+        if !decode(z, z.out.length + length) || z.at != at + packed || z.code != 0 { return -1 }
+        at = at + packed
+        // Megabytes take a while; let other requests through.
+        sleep(0)
+    }
+    return -1
+}
+
+// ---- Checks ----
+
+func unsigned(value: number) number { return value < 0 ? value + 4294967296 : value }
+
+// The reflected CRC of 32 or 64 bits, as [high, low].
+func crc(size: number, byteAt: (index: number) => number, high: number, low: number) number[] {
+    var tableHigh: number[] = []
+    var tableLow: number[] = []
+    var n = 0
+    for n < 256 {
+        var h = 0
+        var l = n
+        var k = 0
+        for k < 8 {
+            odd := l & 1
+            l = floor(unsigned(l) / 2) + (h & 1) * 2147483648
+            h = floor(unsigned(h) / 2)
+            if odd == 1 {
+                l = unsigned(l ^ low)
+                h = unsigned(h ^ high)
+            }
+            k = k + 1
+        }
+        tableHigh.push(h)
+        tableLow.push(l)
+        n = n + 1
+    }
+    var h = high == 0 ? 0 : 4294967295
+    var l = 4294967295
+    var i = 0
+    for i < size {
+        index := (l & 255) ^ byteAt(i)
+        l = unsigned((floor(l / 256) + (h & 255) * 16777216) ^ tableLow[index])
+        h = unsigned(floor(h / 256) ^ tableHigh[index])
+        i = i + 1
+    }
+    return [high == 0 ? 0 : 4294967295 - h, 4294967295 - l]
+}
+
+func crc32At(src: Bytes, start: number, end: number) number {
+    return crc(end - start, (i: number) => src.at(start + i), 0, 3988292384)[1]
+}
+
+struct Varint {
+    value: number
+    end: number
+}
+
+func varint(src: Bytes, start: number) Varint {
+    var value = 0
+    var scale = 1
+    var at = start
+    for at < start + 7 {
+        byte := src.at(at)
+        value = value + (byte & 127) * scale
+        at = at + 1
+        if byte < 128 { return Varint { value, end: at } }
+        scale = scale * 128
+    }
+    return Varint { value: -1, end: at }
+}
+
+export func unxz(src: Bytes, limit: number) Unpacked {
+    bad := (problem: string) => Unpacked { data: noBytes(), problem }
+    size := src.size()
+    broken := "The archive is damaged."
+    if size < 32 || little(src, 0, 4) != 1484404733 || src.at(4) != 90 || src.at(5) != 0 { return bad("This is not an xz archive.") }
+    if crc32At(src, 6, 8) != little(src, 8, 4) { return bad(broken) }
+    check := src.at(7)
+    checkSize := check == 0 ? 0 : (check == 1 ? 4 : 8)
+    if check != 0 && check != 1 && check != 4 { return bad("The archive uses a check this server cannot make.") }
+    z := newLzma(src)
+    var at = 12
+    // An index follows the last block, and starts with a zero.
+    for at < size && src.at(at) != 0 {
+        head := at
+        headEnd := at + (src.at(at) + 1) * 4
+        if headEnd > size || crc32At(src, head, headEnd - 4) != little(src, headEnd - 4, 4) { return bad(broken) }
+        flags := src.at(at + 1)
+        at = at + 2
+        if (flags & 64) != 0 { at = varint(src, at).end }
+        if (flags & 128) != 0 { at = varint(src, at).end }
+        if (flags & 63) != 0 || src.at(at) != 33 { return bad("The archive uses a filter this server does not have.") }
+        first := z.out.length
+        end := lzma2(z, headEnd, limit)
+        if end < 0 { return bad(broken) }
+        at = end
+        for (at - head) % 4 != 0 { at = at + 1 }
+        if at + checkSize > size { return bad(broken) }
+        if check != 0 {
+            sums := crc(z.out.length - first, (i: number) => z.out[first + i], check == 1 ? 0 : 3379320725, check == 1 ? 3988292384 : 3615952706)
+            if sums[1] != little(src, at, 4) || (check == 4 && sums[0] != little(src, at + 4, 4)) { return bad(broken) }
+        }
+        at = at + checkSize
+    }
+    if at >= size { return bad(broken) }
+    return Unpacked { data: bytesOf(z.out), problem: "" }
+}

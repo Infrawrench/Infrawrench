@@ -1,0 +1,232 @@
+import { jsonValue } from "std/json"
+import { listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aivenGet, aivenListOf, enc } from "./api"
+
+export func isRemovedStatus(status: number) bool {
+    return status == 404 || status == 405 || status == 410
+}
+
+export func fetchOrganizations(cfg: Json, httpService: HttpHostServices) Json {
+    res := aivenGet(cfg, httpService, "/organizations", Json {})
+    if !res.flag("ok") { return res }
+    return aivenListOf(res.get("body"), "/organizations", "organizations")
+}
+
+export func listProjects(cfg: Json, httpService: HttpHostServices) Json {
+    oldRes := aivenGet(cfg, httpService, "/project", Json {})
+    if oldRes.flag("ok") {
+        return aivenListOf(oldRes.get("body"), "/project", "projects")
+    }
+    if !isRemovedStatus(oldRes.num("status")) {
+        return oldRes
+    }
+    orgsRes := fetchOrganizations(cfg, httpService)
+    if !orgsRes.flag("ok") { return orgsRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    for org in orgsRes.rows("items") {
+        orgId := org.text("organization_id")
+        path := "/organization/" + enc(orgId) + "/projects"
+        pRes := aivenGet(cfg, httpService, path, Json {})
+        if !pRes.flag("ok") {
+            if pRes.num("status") == 403 {
+                refusal = pRes
+                continue
+            }
+            return pRes
+        }
+        listRes := aivenListOf(pRes.get("body"), path, "projects")
+        if !listRes.flag("ok") { return listRes }
+        answered = true
+        for p in listRes.rows("items") {
+            var row = Json {
+                project_name: p.text("project_id"),
+                organization_id: orgId,
+                tags: p.get("tags"),
+                tech_emails: p.get("tech_emails")
+            }
+            bgId := p.text("billing_group_id")
+            if bgId != "" {
+                row = row.set("billing_group_id", jsonValue(bgId))
+            }
+            out.push(row)
+        }
+    }
+    if !answered && refusal.present() {
+        return refusal
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBillingGroups(cfg: Json, httpService: HttpHostServices) Json {
+    oldRes := aivenGet(cfg, httpService, "/billing-group", Json {})
+    if oldRes.flag("ok") {
+        return aivenListOf(oldRes.get("body"), "/billing-group", "billing_groups")
+    }
+    if !isRemovedStatus(oldRes.num("status")) {
+        return oldRes
+    }
+    orgsRes := fetchOrganizations(cfg, httpService)
+    if !orgsRes.flag("ok") { return orgsRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    for org in orgsRes.rows("items") {
+        orgId := org.text("organization_id")
+        orgName := org.text("organization_name")
+        path := "/organization/" + enc(orgId) + "/billing-groups"
+        gRes := aivenGet(cfg, httpService, path, Json {})
+        if !gRes.flag("ok") {
+            if gRes.num("status") == 403 {
+                refusal = gRes
+                continue
+            }
+            return gRes
+        }
+        body := gRes.get("body")
+        listRes := aivenListOf(body, path, "billing_groups")
+        if !listRes.flag("ok") { return listRes }
+        rows := listRes.rows("items")
+        if body.get("next").present() && body.text("next") != "" {
+            errVal := listTruncatedError("Aiven", path, rows.length, 1, 0)
+            return Json {
+                ok: false,
+                incompleteList: true,
+                status: 0,
+                error: errVal.errorMessage()
+            }
+        }
+        answered = true
+        for g in rows {
+            var row = Json {
+                billing_group_id: g.text("billing_group_id"),
+                billing_group_name: g.text("billing_group_name"),
+                billing_emails: g.get("billing_emails"),
+                organization_id: g.text("organization_id"),
+                account_name: orgName
+            }
+            pm := g.get("payment_method")
+            if pm.kind() == "object" && pm.text("payment_method_type") != "" {
+                row = row.set("billing_type", jsonValue(pm.text("payment_method_type")))
+            }
+            out.push(row)
+        }
+    }
+    if !answered && refusal.present() {
+        return refusal
+    }
+    return Json { ok: true, items: out }
+}
+
+export func organizationOf(cfg: Json, httpService: HttpHostServices, group: Json) Json {
+    orgId := group.text("organization_id")
+    if orgId != "" {
+        return Json { ok: true, organizationId: orgId }
+    }
+    acctId := group.text("account_id")
+    if acctId == "" {
+        return Json { ok: true, organizationId: "" }
+    }
+    orgsRes := fetchOrganizations(cfg, httpService)
+    if !orgsRes.flag("ok") { return orgsRes }
+    for o in orgsRes.rows("items") {
+        if o.text("account_id") == acctId {
+            return Json { ok: true, organizationId: o.text("organization_id") }
+        }
+    }
+    return Json { ok: true, organizationId: "" }
+}
+
+export func listInvoices(cfg: Json, httpService: HttpHostServices, group: Json) Json {
+    id := group.text("billing_group_id")
+    oldPath := "/billing-group/" + enc(id) + "/invoice"
+    oldRes := aivenGet(cfg, httpService, oldPath, Json {})
+    if oldRes.flag("ok") {
+        return aivenListOf(oldRes.get("body"), oldPath, "invoices")
+    }
+    if !isRemovedStatus(oldRes.num("status")) {
+        return oldRes
+    }
+    orgRes := organizationOf(cfg, httpService, group)
+    if !orgRes.flag("ok") { return orgRes }
+    org := orgRes.text("organizationId")
+    if org == "" {
+        return oldRes
+    }
+    path := "/organization/" + enc(org) + "/invoices"
+    invRes := aivenGet(cfg, httpService, path, Json {})
+    if !invRes.flag("ok") { return invRes }
+    listRes := aivenListOf(invRes.get("body"), path, "invoices")
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for inv in listRes.rows("items") {
+        if inv.text("billing_group_id") != id { continue }
+        period := inv.get("invoice_period")
+        out.push(Json {
+            invoice_number: inv.text("invoice_number"),
+            period_begin: period.text("begin_time"),
+            period_end: period.text("end_time"),
+            state: inv.text("state"),
+            currency: inv.text("currency"),
+            total_inc_vat: inv.get("total"),
+            organization_id: org
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func organizationLines(cfg: Json, httpService: HttpHostServices, org: string, invoiceNumber: string) Json {
+    path := "/organization/" + enc(org) + "/invoice/" + enc(invoiceNumber) + "/lines"
+    res := aivenGet(cfg, httpService, path, Json {})
+    if !res.flag("ok") { return res }
+    listRes := aivenListOf(res.get("body"), path, "lines")
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for line in listRes.rows("items") {
+        var row = Json {
+            line_type: line.text("line_type"),
+            line_total_usd: line.get("total_usd"),
+            timestamp_begin: line.text("begin_time"),
+            timestamp_end: line.text("end_time"),
+            cloud_name: line.text("cloud"),
+            service_plan: line.text("plan"),
+            project_name: line.text("project_id"),
+            service_name: line.text("service_id"),
+            service_type: line.text("service_type"),
+            description: line.text("description")
+        }
+        if line.get("tags").kind() == "object" {
+            row = row.set("tags", line.get("tags"))
+        }
+        out.push(row)
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listInvoiceLines(cfg: Json, httpService: HttpHostServices, group: Json, invoice: Json) Json {
+    invNum := invoice.text("invoice_number")
+    invOrg := invoice.text("organization_id")
+    if invOrg != "" {
+        return organizationLines(cfg, httpService, invOrg, invNum)
+    }
+    bgId := group.text("billing_group_id")
+    oldPath := "/billing-group/" + enc(bgId) + "/invoice/" + enc(invNum) + "/lines"
+    oldRes := aivenGet(cfg, httpService, oldPath, Json {})
+    if oldRes.flag("ok") {
+        body := oldRes.get("body")
+        lines := body.get("lines").kind() == "array" ? body.rows("lines") : []
+        return Json { ok: true, items: lines }
+    }
+    if !isRemovedStatus(oldRes.num("status")) {
+        return oldRes
+    }
+    orgRes := organizationOf(cfg, httpService, group)
+    if !orgRes.flag("ok") { return orgRes }
+    org := orgRes.text("organizationId")
+    if org == "" {
+        return oldRes
+    }
+    return organizationLines(cfg, httpService, org, invNum)
+}

@@ -1,0 +1,314 @@
+import { includes } from "std/collections"
+import { readJson, jsonField } from "std/json"
+import { min, max, round, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { split, trim } from "std/str"
+import { dateLabel, strings } from "../../records"
+import { zoneChoices } from "../../dates"
+import { Notice } from "./Common"
+import { digestStatus, digestHistory } from "./digest"
+import { secondary } from "../styles"
+
+func percentage(field: string) bool {
+    return field == "threshold" || field == "allowanceThreshold"
+}
+
+func alertDisplay(field: string, raw: string) string {
+    return percentage(field) && raw != "" ? "" + round(parseNumber(raw) * 100) : raw
+}
+
+export func alertSetting(path: string, field: string, input: string) Json {
+    value := trim(input)
+    n := parseNumber(value)
+    valid := value != "" && finite(n)
+    whole := valid && n % 1 == 0
+    if field == "leadDays" {
+        if path == "/extended-support/settings" && (!whole || n < 1 || n > 365) {
+            return Json { "error": "Enter a whole number of days from 1 to 365." }
+        }
+        return Json { value: whole ? min(365,max(1,n)) : 60 }
+    }
+    if field == "cooldownMinutes" { return Json { value: whole ? min(1440,max(5,n)) : 5 } }
+    if field == "minChanges" { return Json { value: whole ? min(1000,max(1,n)) : 1 } }
+    if !valid { return Json {} }
+    if percentage(field) { return Json { value: min(99,max(50,round(n))) / 100 } }
+    if field == "runwayDays" { return Json { value: min(90,max(1,round(n))) } }
+    return Json {}
+}
+
+func AlertNumber(raw: string, path: string, field: string, label: string, hint: string, feedback: Json,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    initial := alertDisplay(field,jsonField(raw,field))
+    busy := feedback.text("pending") != ""
+    var previous = initial
+    var draft = initial
+    var problem = ""
+    var submitted = false
+    if previous != initial || (submitted && !busy && feedback.text("error") != "") {
+        previous = initial; draft = initial; problem = ""; submitted = false
+    }
+    commit := () => {
+        if busy || draft == initial { return }
+        result := alertSetting(path,field,draft)
+        problem = result.text("error")
+        if problem != "" { return }
+        if !result.get("value").present() { draft = initial; return }
+        draft = alertDisplay(field,result.text("value"))
+        if draft != initial {
+            submitted = true
+            onAction("PUT",path,Json {}.set(field,result.get("value")).encode(),"")
+        }
+    }
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <label htmlFor={path + field} class="text-xs mb-1 text-on-surface-tertiary whitespace-normal">{label}</label>
+            <input id={path + field} ariaLabel={label} type="number" inputMode="decimal" value={draft} disabled={busy}
+                onInput={(v: string) => { draft = v; problem = ""; submitted = false }} onSubmit={commit} onBlur={commit}
+                class="rounded-lg px-3 py-2 text-sm w-full bg-surface-overlay border border-border-strong text-on-surface-secondary" />
+            {hint != "" ? <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">{hint}</p> : null}
+            {problem != "" ? <p role="alert" class="mt-1 text-xs text-danger whitespace-normal">{problem}</p> : null}
+        </div>
+    )
+}
+
+func AlertSwitch(raw: string, path: string, field: string, label: string, feedback: Json, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    enabled := jsonField(raw,field) == "true"
+    busy := feedback.text("pending") != ""
+    return (
+        <label class="flex items-center gap-2 text-sm text-on-surface-secondary" htmlFor={path + field}>
+            <input type="checkbox" class="size-[13px] shrink-0" id={path + field} ariaLabel={label} checked={enabled} disabled={busy}
+                onChange={(v: bool) => { if v != enabled && !busy { onAction("PUT",path,Json {}.set(field,v).encode(),"") } }} />
+            <span>{label}</span>
+        </label>
+    )
+}
+
+func DriftAccounts(data: Json, busy: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    accounts := data.rows("/accounts")
+    selected := strings(data.get("/changes/alert-settings").rows("accountIds"))
+    return (
+        <div class="flex flex-col gap-2">
+            <p class="text-xs text-on-surface-tertiary whitespace-normal">{"Accounts to watch. Leave every box unchecked to watch all " + accounts.length + "."}</p>
+            <div class="flex flex-wrap gap-x-5 gap-y-2">
+                {accounts.map((account) => (
+                    <label class="flex items-center gap-2 text-sm text-on-surface-secondary" htmlFor={"watch-account-" + account.text("id")}>
+                        <input id={"watch-account-" + account.text("id")} class="size-[13px]" type="checkbox"
+                            ariaLabel={account.text("displayName")} disabled={busy || account.text("id") == ""} checked={includes(selected,account.text("id"))}
+                            onChange={(v: bool) => {
+                                id := account.text("id")
+                                var next: string[] = []
+                                for key in selected { if key != id { next.push(key) } }
+                                if v { next.push(id) }
+                                if !busy { onAction("PUT","/changes/alert-settings",Json { accountIds: next }.encode(),"") }
+                            }} />
+                        <span>{account.text("displayName")}</span>
+                    </label>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func AlertsAndDigest(data: string, feedback: Json, navigate: (target: string) => void, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    settings := readJson(data)
+    busy := feedback.text("pending") != ""
+    return (
+        <div class="flex flex-col gap-6 w-full">
+            <div class="grid grid-cols-2 gap-6">
+                {settings.get("/changes/alert-settings").present() ? (
+                    <div class="flex flex-col gap-4 rounded-xl border border-border p-5 min-w-0">
+                        <div class="flex flex-col gap-1">
+                            <span class="text-sm font-semibold">{"Resource drift alerts"}</span>
+                            <p class="text-xs text-on-surface-muted whitespace-normal">One batched digest of the <button class="underline" onClick={() => { navigate("changes") }}>change timeline</button> per cooldown window, not one message per change. Off by default; turn the <strong>Drift</strong> trigger on for a channel or your phone above to receive it.</p>
+                        </div>
+                        <div class="flex flex-wrap gap-x-6 gap-y-2">
+                            <AlertSwitch raw={jsonField(data,"/changes/alert-settings")} path="/changes/alert-settings" field="notifyCreated" label="Resources appearing" feedback={feedback} onAction={onAction} />
+                            <AlertSwitch raw={jsonField(data,"/changes/alert-settings")} path="/changes/alert-settings" field="notifyDeleted" label="Resources disappearing" feedback={feedback} onAction={onAction} />
+                            <AlertSwitch raw={jsonField(data,"/changes/alert-settings")} path="/changes/alert-settings" field="notifyUpdated" label="Field changes" feedback={feedback} onAction={onAction} />
+                        </div>
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{"Field changes are off by default; they are high-volume and usually provider noise."}</span>
+                        <div class="flex gap-3 items-start">
+                            <AlertNumber raw={jsonField(data,"/changes/alert-settings")} path="/changes/alert-settings" field="cooldownMinutes" label="Cooldown (minutes)" hint="At most one drift message per 5–1440 minute window." feedback={feedback} onAction={onAction} />
+                            <AlertNumber raw={jsonField(data,"/changes/alert-settings")} path="/changes/alert-settings" field="minChanges" label="Minimum changes" hint="Skip windows smaller than this." feedback={feedback} onAction={onAction} />
+                        </div>
+                        {settings.rows("/accounts").length > 0 ? <DriftAccounts data={settings} busy={busy} onAction={onAction} /> : null}
+                        {settings.get("/changes/alert-settings").text("lastNotifiedAt") != "" ? <p class="text-xs text-on-surface-tertiary whitespace-normal">{"Last drift digest sent " + dateLabel(settings.get("/changes/alert-settings").text("lastNotifiedAt"),"instant") + "."}</p> : null}
+                    </div>
+                ) : null}
+                {settings.get("/expiring/settings").present() ? (
+                    <div class="flex flex-col gap-4 rounded-xl border border-border p-5 min-w-0">
+                        <div class="flex flex-col gap-1">
+                            <span class="text-sm font-semibold">{"Expiry radar"}</span>
+                            <p class="text-xs text-on-surface-muted whitespace-normal">Alerts for certificates, domains, tokens and keys nearing expiry (see the <button class="underline" onClick={() => { navigate("expiring") }}>Expiring screen</button>). Turn the <strong>Expiry alerts</strong> trigger on for a channel or your phone above to route them.</p>
+                        </div>
+                        <div class="flex flex-wrap gap-3">
+                            <AlertSwitch raw={jsonField(data,"/expiring/settings")} path="/expiring/settings" field="enabled" label="Send expiry alerts" feedback={feedback} onAction={onAction} />
+                        </div>
+                        <div class="grid grid-cols-2 gap-4">
+                            <AlertNumber raw={jsonField(data,"/expiring/settings")} path="/expiring/settings" field="leadDays" label="Lead time (days)" hint="How early a deadline counts as upcoming and becomes alertable, 1–365." feedback={feedback} onAction={onAction} />
+                        </div>
+                        {settings.get("/expiring/settings").text("lastNotifiedAt") != "" ? <p class="text-xs text-on-surface-tertiary whitespace-normal">{"Last expiry alert sent " + dateLabel(settings.get("/expiring/settings").text("lastNotifiedAt"),"instant") + "."}</p> : null}
+                    </div>
+                ) : null}
+                {settings.get("/extended-support/settings").present() ? (
+                    <div class="flex flex-col gap-4 rounded-xl border border-border p-5 min-w-0">
+                        <div class="flex flex-col gap-1">
+                            <span class="text-sm font-semibold">{"Extended support"}</span>
+                            <span class="text-xs text-on-surface-muted whitespace-normal">A weekly alert listing resources on paid extended support or past end of support, with upgrade savings. Turn the <strong>Extended support</strong> trigger on for a channel or your phone above to route it.</span>
+                        </div>
+                        <div class="flex flex-wrap gap-3">
+                            <AlertSwitch raw={jsonField(data,"/extended-support/settings")} path="/extended-support/settings" field="enabled" label="Send the weekly extended support alert" feedback={feedback} onAction={onAction} />
+                        </div>
+                        <div class="grid grid-cols-2 gap-4">
+                            <AlertNumber raw={jsonField(data,"/extended-support/settings")} path="/extended-support/settings" field="leadDays" label="List upcoming surcharges (days ahead)" hint="How early a surcharge that has not started yet is listed, 1–365." feedback={feedback} onAction={onAction} />
+                        </div>
+                        {settings.get("/extended-support/settings").text("lastNotifiedAt") != "" ? <p class="text-xs text-on-surface-tertiary whitespace-normal">{"Last extended support alert sent " + dateLabel(settings.get("/extended-support/settings").text("lastNotifiedAt"),"instant") + "."}</p> : null}
+                    </div>
+                ) : null}
+                {settings.get("/quotas/settings").present() ? (
+                    <div class="flex flex-col gap-4 rounded-xl border border-border p-5 min-w-0">
+                        <div class="flex flex-col gap-1">
+                            <span class="text-sm font-semibold">{"Quotas & capacity runway"}</span>
+                            <span class="text-xs text-on-surface-muted whitespace-normal">Routed by the <strong>Quotas</strong> trigger above.</span>
+                        </div>
+                        <div class="flex flex-wrap gap-3">
+                            <AlertSwitch raw={jsonField(data,"/quotas/settings")} path="/quotas/settings" field="enabled" label="Send quota and runway alerts" feedback={feedback} onAction={onAction} />
+                        </div>
+                        <div class="flex gap-3 items-start">
+                            <AlertNumber raw={jsonField(data,"/quotas/settings")} path="/quotas/settings" field="threshold" label="Quota threshold (%)" hint="" feedback={feedback} onAction={onAction} />
+                            <AlertNumber raw={jsonField(data,"/quotas/settings")} path="/quotas/settings" field="runwayDays" label="Runway alert (days)" hint="" feedback={feedback} onAction={onAction} />
+                            <AlertNumber raw={jsonField(data,"/quotas/settings")} path="/quotas/settings" field="allowanceThreshold" label="Monthly allowance (%)" hint="" feedback={feedback} onAction={onAction} />
+                        </div>
+                        {settings.get("/quotas/settings").text("lastNotifiedAt") != "" ? <p class="text-xs text-on-surface-tertiary whitespace-normal">{"Last quota alert sent " + dateLabel(settings.get("/quotas/settings").text("lastNotifiedAt"),"instant") + "."}</p> : null}
+                    </div>
+                ) : null}
+            </div>
+            {settings.get("/digest").present() ? <WeeklyDigest data={settings} feedback={feedback} onAction={onAction} /> : <p role="alert" class="text-sm text-danger">Failed to load digest settings</p>}
+        </div>
+    )
+}
+
+func DigestSelect(field: string, label: string, options: string[], value: string, disabled: bool, onChange: (v: string) => void) {
+    return (
+        <label class={field == "digest-zone" ? "flex flex-col flex-1 gap-1 min-w-0" : "flex flex-col gap-1"} htmlFor={field}>
+            <span class="text-xs text-on-surface-muted">{label}</span>
+            <select ariaLabel={label} id={field} disabled={disabled} value={value}
+                class={"px-2 py-1.5 text-sm bg-surface-overlay border border-border rounded-lg text-on-surface-secondary " + (field == "digest-day" ? "w-28" : field == "digest-hour" ? "w-[77px]" : "w-full")}
+                onChange={(v: string) => { if v != value && !disabled { onChange(v) } }}>
+                {options.map((option) => (
+                    <option value={split(option,"|")[0]}>{field == "digest-zone" ? option : split(option,"|")[1]}</option>
+                ))}
+            </select>
+        </label>
+    )
+}
+
+func WeeklyDigest(data: Json, feedback: Json, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    raw := data.get("/digest")
+    recipients := data.get("/digest/recipients").rows("recipients")
+    days := ["1|Monday","2|Tuesday","3|Wednesday","4|Thursday","5|Friday","6|Saturday","7|Sunday"]
+    hours := ["0|00:00","1|01:00","2|02:00","3|03:00","4|04:00","5|05:00","6|06:00","7|07:00","8|08:00","9|09:00","10|10:00","11|11:00","12|12:00","13|13:00","14|14:00","15|15:00","16|16:00","17|17:00","18|18:00","19|19:00","20|20:00","21|21:00","22|22:00","23|23:00"]
+    day := raw.num("sendDay") >= 1 && raw.num("sendDay") <= 7 ? raw.num("sendDay") : 1
+    hour := raw.num("sendHour") >= 0 && raw.num("sendHour") <= 23 ? raw.num("sendHour") : 0
+    zone := raw.text("timezone") == "" ? "UTC" : raw.text("timezone")
+    pending := feedback.text("pending")
+    busy := pending != ""
+    status := raw.text("lastStatus")
+    history := digestHistory(raw)
+    tone := status == "failed" ? "text-danger" : status == "succeeded" ? "text-success" : status == "pending" ? "text-on-surface-tertiary" : "text-warning"
+    var email = ""
+    add := () => {
+        if !busy && trim(email) != "" { onAction("POST","/digest/recipients",Json { email: trim(email) }.encode(),"") }
+    }
+    return (
+        <div class="flex flex-col gap-4 rounded-xl border border-border p-5 min-w-0">
+            <h2 class="text-sm font-semibold text-on-surface-secondary">Weekly digest</h2>
+            <p class="text-xs text-on-surface-muted whitespace-normal">Last week’s spend and top movers, sync incidents, and resource changes. Sent to channels above with <strong>Weekly digest</strong> ticked and to any email recipients below.</p>
+            <AlertSwitch raw={raw.encode()} path="/digest" field="enabled" label="Send a weekly digest" feedback={feedback} onAction={onAction} />
+            <div class="flex flex-wrap gap-3 items-end">
+                <DigestSelect field="digest-day" label="Send on" options={days} value={"" + day} disabled={busy} onChange={(v: string) => {
+                    onAction("PUT","/digest",Json { sendDay: parseNumber(v) }.encode(),"")
+                }} />
+                <DigestSelect field="digest-hour" label="at" options={hours} value={"" + hour} disabled={busy} onChange={(v: string) => {
+                    onAction("PUT","/digest",Json { sendHour: parseNumber(v) }.encode(),"")
+                }} />
+                <DigestSelect field="digest-zone" label="Time zone" options={zoneChoices(zone)} value={zone} disabled={busy} onChange={(v: string) => {
+                    onAction("PUT","/digest",Json { timezone: v }.encode(),"")
+                }} />
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{"Sends every " + split(days[day - 1],"|")[1] + " at " + split(hours[hour],"|")[1] + " " + zone + ", adjusted for daylight saving."}</p>
+            <div class="flex flex-col gap-1">
+                {raw.flag("narrativeAvailable") ? (
+                    <AlertSwitch raw={raw.encode()} path="/digest" field="narrativeEnabled" label="Add an AI-written summary paragraph" feedback={feedback} onAction={onAction} />
+                ) : (
+                    <label class="flex items-center gap-2 text-sm opacity-50" htmlFor="digest-disabled-narrative">
+                        <input id="digest-disabled-narrative" ariaLabel="Add an AI-written summary paragraph" type="checkbox" class="size-[13px]" checked={false} disabled={true} />
+                        <span>Add an AI-written summary paragraph</span>
+                    </label>
+                )}
+                <p class="text-xs text-on-surface-muted whitespace-normal">{raw.flag("narrativeAvailable") ? "A short paragraph on what changed. Only the digest's figures are sent to the model, never resource or credential data." : "Unavailable: this deployment has no LLM API key configured."}</p>
+            </div>
+            <div class="flex flex-col gap-2 border-t border-border pt-4">
+                <h3 class="text-xs font-semibold">Email recipients</h3>
+                {!raw.flag("emailAvailable") ? <p class="text-xs text-warning whitespace-normal">This deployment has no mail provider configured, so email recipients will not receive anything.</p> : null}
+                {recipients.length == 0 ? <p class="text-xs text-on-surface-muted">No email recipients. Any address works, including non-users.</p> : (
+                    <div class="flex flex-col">
+                        {recipients.map((person) => (
+                            <div class="flex items-center justify-between text-sm">
+                                <span>{person.text("email")}</span>
+                                <button disabled={busy || person.text("id") == ""} class="text-xs text-on-surface-tertiary hover:text-danger" onClick={() => {
+                                    onAction("DELETE","/digest/recipients/" + encodeUrlComponent(person.text("id")),"","")
+                                }}>Remove</button>
+                            </div>
+                        ))}
+                    </div>
+                )}
+                <div class="flex gap-2">
+                    <input id="digest-recipient" ariaLabel="Email recipient to add" placeholder="finance@example.com" type="email" value={email} disabled={busy}
+                        class="flex-1 px-2 py-1.5 text-sm bg-surface-overlay border border-border rounded-lg"
+                        onInput={(v: string) => { email = v }} onSubmit={add} />
+                    <button class={secondary()} disabled={busy || trim(email) == ""} onClick={add}>{pending == "/digest/recipients" ? "Adding…" : "Add"}</button>
+                </div>
+            </div>
+            {digestStatus(status) != "" ? (
+                <div class="flex flex-col pt-4 border-t border-border gap-1 text-xs">
+                    <span role="status" class={"font-medium " + tone}>{digestStatus(status)}</span>
+                    {raw.text("lastError") != "" ? <p class="text-on-surface-muted whitespace-normal">{raw.text("lastError")}</p> : null}
+                    <p class="text-on-surface-tertiary whitespace-normal">{history}</p>
+                </div>
+            ) : history != "" ? <p class="text-xs text-on-surface-tertiary whitespace-normal">{history}</p> : null}
+            <div class="flex gap-3 items-center justify-end">
+                {feedback.text("path") == "/digest/send" ? <Notice result={feedback} /> : null}
+                <button class={secondary()} disabled={busy} onClick={() => { if !busy { onAction("POST","/digest/send","","") } }}>{pending == "/digest/send" ? "Sending…" : "Send now"}</button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func quota_percentages_expiry_and_drift_inputs_follow_each_editors_limits() {
+        assert(alertSetting("/quotas/settings", "threshold", "72.8").equivalent(Json { value: 0.73 }))
+        assert(alertSetting("/quotas/settings", "threshold", "0").equivalent(Json { value: 0.5 }))
+        assert(alertSetting("/quotas/settings", "allowanceThreshold", "100").equivalent(Json { value: 0.99 }))
+        assert(alertSetting("/quotas/settings", "runwayDays", "0").equivalent(Json { value: 1 }))
+        assert(alertSetting("/quotas/settings", "runwayDays", "1000").equivalent(Json { value: 90 }))
+        assert(alertSetting("/changes/alert-settings", "cooldownMinutes", "").equivalent(Json { value: 5 }))
+        assert(alertSetting("/changes/alert-settings", "cooldownMinutes", "1441").equivalent(Json { value: 1440 }))
+        assert(alertSetting("/changes/alert-settings", "minChanges", "3000").equivalent(Json { value: 1000 }))
+        assert(alertSetting("/changes/alert-settings", "minChanges", "1.2").equivalent(Json { value: 1 }))
+        assert(alertSetting("/expiring/settings", "leadDays", "").equivalent(Json { value: 60 }))
+        assert(alertSetting("/expiring/settings", "leadDays", "900").equivalent(Json { value: 365 }))
+        assert(alertSetting("/expiring/settings", "leadDays", "0").equivalent(Json { value: 1 }))
+        assert(alertSetting("/extended-support/settings", "leadDays", "30").equivalent(Json { value: 30 }))
+
+        expectedErr := Json { "error": "Enter a whole number of days from 1 to 365." }
+        for bad in ["", "30.5", "366", "0", "bad"] {
+            assert(alertSetting("/extended-support/settings", "leadDays", bad).equivalent(expectedErr))
+        }
+        assert(alertSetting("/quotas/settings", "threshold", "").equivalent(Json {}))
+    }
+}

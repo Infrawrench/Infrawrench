@@ -1,0 +1,255 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, substring, len, startsWith, endsWith, stripPrefix, trimEndChars, toLower, contains } from "std/str"
+import { floor, round, finite, parseNumber } from "std/math"
+import { resolveUrl } from "std/url"
+import { findMatches } from "std/regex"
+import {
+    appendQuery,
+    unbracketHost,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiHost() string { return "https://api.cloud.qdrant.io" }
+export func vendor() string { return "Qdrant Cloud" }
+export func clusterHostsLabel() string { return "Hybrid Cluster Endpoints" }
+
+export func isQdrantCloudHost(host: string) bool {
+    h := trimEndChars(toLower(host), ".")
+    return h == "cloud.qdrant.io" || endsWith(h, ".cloud.qdrant.io")
+}
+
+export func endpointHost(rawUrl: string) string {
+    parsed := resolveUrl(rawUrl, "")
+    if parsed.kind() != "object" { return "" }
+    h := unbracketHost(parsed.text("hostname"))
+    return trimEndChars(toLower(h), ".")
+}
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        msg := parsed.get("message")
+        if msg.kind() == "string" && msg.asText() != "" {
+            return msg.asText()
+        }
+        st := parsed.get("status")
+        if st.kind() == "object" {
+            errField := st.get("error")
+            if errField.kind() == "string" && errField.asText() != "" {
+                return errField.asText()
+            }
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func formatApiError(status: number, path: string, rawBody: string) string {
+    return vendor() + " API error " + status + " for " + path + ": " + summarizeBody(rawBody)
+}
+
+func extractRawBody(res: Json, errPath: string) string {
+    errText := res.text("error")
+    prefix := vendor() + " API error " + res.num("status") + " for " + errPath + ": "
+    if startsWith(errText, prefix) {
+        return stripPrefix(errText, prefix)
+    }
+    return errText
+}
+
+func cleanQuery(query: Json) Json {
+    if query.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        out = out.set(k, val)
+    }
+    return out
+}
+
+func qdrantRawRequest(
+    baseUrl: string,
+    path: string,
+    method: string,
+    headers: Json,
+    query: Json,
+    body: Json,
+    caCert: string,
+    httpService: HttpHostServices,
+    explainBastion: bool
+) Json {
+    fullPath := appendQuery(path, cleanQuery(query))
+    fullUrl := trimEndChars(baseUrl, "/") + fullPath
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendor(),
+        url: fullUrl,
+        errorPath: fullPath,
+        method,
+        headers,
+        body: encodedBody,
+        caCert,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        errText := res.text("error")
+        if explainBastion && (contains(errText, "not allowed for this account") || contains(errText, "not allowlisted")) {
+            host := endpointHost(fullUrl)
+            if host != "" && !isQdrantCloudHost(host) {
+                return Json {
+                    ok: false,
+                    status,
+                    body: null,
+                    error: "The bastion refused Qdrant cluster endpoint " + host + ": " + errText + ". A bastion lets through Qdrant Cloud's own hosts and the hosts picked under " + clusterHostsLabel() + " (Advanced options on the account), so pick " + host + " there."
+                }
+            }
+        }
+        rawBody := extractRawBody(res, fullPath)
+        msg := status > 0 ? formatApiError(status, fullPath, rawBody) : errText
+        return Json { ok: false, status, body: null, error: msg }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+export func cloudRequest(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    return qdrantRawRequest(
+        apiHost(),
+        path,
+        method,
+        Json {
+            Accept: "application/json",
+            Authorization: "apikey " + apiKey
+        },
+        query,
+        body,
+        caCert,
+        httpService,
+        false
+    )
+}
+
+export func databaseRequest(
+    baseUrl: string,
+    dbKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    return qdrantRawRequest(
+        baseUrl,
+        path,
+        method,
+        Json {
+            Accept: "application/json",
+            "api-key": dbKey
+        },
+        query,
+        body,
+        caCert,
+        httpService,
+        true
+    )
+}
+
+export func listItems(page: Json, path: string) Json {
+    if page.kind() == "object" && !page.get("items").exists() {
+        return Json { ok: true, items: [], error: "" }
+    }
+    return requireListPage(page, vendor(), path, "items")
+}
+
+export func cloudGetAll(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string
+) Json {
+    maxPages := 500
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = Json { pageSize: 100 }
+        if cursor != "" {
+            q = q.set("pageToken", jsonValue(cursor))
+        }
+        res := cloudRequest(apiKey, caCert, httpService, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        var pageItems: Json[] = []
+        if body.kind() == "object" && !body.get(listKey).exists() {
+            pageItems = []
+        } else {
+            checked := requireListPage(body, vendor(), path, listKey)
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+            }
+            pageItems = checked.rows("items")
+        }
+        for item in pageItems {
+            all.push(item)
+        }
+        nextCursor := body.kind() == "object" ? body.text("nextPageToken") : ""
+        pages = pages + 1
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, status: 200, items: all, error: "" }
+        }
+        cursor = nextCursor
+    }
+    trunc := listTruncatedError(vendor(), path, all.length, maxPages, 0)
+    return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+}
+
+export func durationToDays(d: string) Json {
+    t := trim(d)
+    if t == "" { return jsonValue(null) }
+    matches := findMatches("^(\\d+(?:\\.\\d+)?)s$", "", t).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return jsonValue(null) }
+    n := parseNumber(matches[0].list()[1].asText())
+    if !finite(n) { return jsonValue(null) }
+    return jsonValue(floor(n / 86400))
+}
+
+export func daysToDuration(days: number) string {
+    return "" + round(days * 86400) + "s"
+}
+
+export func enumTail(value: string, prefix: string) string {
+    if value == "" { return "" }
+    return startsWith(value, prefix) ? stripPrefix(value, prefix) : value
+}
+
+export func millicents(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n / 100000 : 0
+    }
+    if val.kind() == "string" {
+        raw := trim(val.asText())
+        if raw == "" { return 0 }
+        n := parseNumber(raw)
+        return finite(n) ? n / 100000 : 0
+    }
+    return 0
+}

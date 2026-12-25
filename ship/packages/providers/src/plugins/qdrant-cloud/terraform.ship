@@ -1,0 +1,148 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func accountRef() Json { return tfRef("var.qdrant_cloud_account_id") }
+
+func enumTfStr(prefix: string, raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    return tfStr(prefix + raw)
+}
+
+export func mapQdrantTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "cluster" {
+        provider := fieldString(fields, "cloudProvider")
+        region := fieldString(fields, "region")
+        packageId := fieldString(fields, "packageId")
+        nodes := fieldNumber(fields, "nodes")
+        if provider == "" || region == "" || packageId == "" || nodes.kind() != "number" {
+            return jsonValue(null)
+        }
+        var configuration = Json {
+            number_of_nodes: tfNum(nodes.asNum()),
+            node_configuration: tfBlock(Json { package_id: tfStr(packageId) })
+        }
+        version := fieldString(fields, "version")
+        if version != "" { configuration = configuration.set("version", tfStr(version)) }
+        var rangeVals: Json[] = []
+        for part in split(fieldString(fields, "allowedIpSourceRanges"), ",") {
+            r := trim(part)
+            if r != "" { rangeVals.push(tfStr(r)) }
+        }
+        if rangeVals.length > 0 {
+            configuration = configuration.set("allowed_ip_source_ranges", tfList(rangeVals))
+        }
+        restart := enumTfStr("CLUSTER_CONFIGURATION_RESTART_POLICY_", fieldString(fields, "restartPolicy"))
+        if restart.present() { configuration = configuration.set("restart_policy", restart) }
+        rebalance := enumTfStr("CLUSTER_CONFIGURATION_REBALANCE_STRATEGY_", fieldString(fields, "rebalanceStrategy"))
+        if rebalance.present() { configuration = configuration.set("rebalance_strategy", rebalance) }
+        tier := enumTfStr("STORAGE_TIER_TYPE_", fieldString(fields, "storageTier"))
+        if tier.present() {
+            configuration = configuration.set("cluster_storage_configuration", tfBlock(Json { storage_tier_type: tier }))
+        }
+
+        var comments: string[] = []
+        extraDisk := fieldNumber(fields, "additionalDiskGib")
+        if extraDisk.kind() == "number" && extraDisk.asNum() > 0 {
+            comments.push("The cluster has " + extraDisk.asNum() + " GiB of extra disk per node; set it under node_configuration.resource_configurations.")
+        }
+        labelsText := fieldString(fields, "labels")
+        if labelsText != "" {
+            comments.push("Labels not exported, add them as labels blocks: " + labelsText)
+        }
+        comments.push("Import first and review `terraform plan` before applying.")
+
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        importId := fieldString(fields, "clusterId") != "" ? fieldString(fields, "clusterId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "qdrant-cloud_accounts_cluster",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    account_id: accountRef(),
+                    cloud_provider: tfStr(provider),
+                    cloud_region: tfStr(region),
+                    configuration: tfBlock(configuration)
+                },
+                importId,
+                comments
+            }
+        }
+    }
+
+    if typeId == "backup-schedule" {
+        clusterId := fieldString(fields, "clusterId")
+        cron := fieldString(fields, "schedule")
+        if clusterId == "" || cron == "" { return jsonValue(null) }
+        var attributes = Json {
+            account_id: accountRef(),
+            cluster_id: tfStr(clusterId),
+            cron_expression: tfStr(cron)
+        }
+        days := fieldNumber(fields, "retentionDays")
+        if days.kind() == "number" {
+            attributes = attributes.set("retention_period", tfStr("" + (days.asNum() * 24) + "h"))
+        }
+        schedId := fieldString(fields, "scheduleId") != "" ? fieldString(fields, "scheduleId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "qdrant-cloud_accounts_backup_schedule",
+                name: resource.text("displayName"),
+                attributes,
+                importId: clusterId + "/" + schedId
+            }
+        }
+    }
+
+    if typeId == "hybrid-environment" {
+        ns := fieldString(fields, "namespace")
+        if ns == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        envId := fieldString(fields, "environmentId") != "" ? fieldString(fields, "environmentId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "qdrant-cloud_accounts_hybrid_cloud_environment",
+                name: resource.text("displayName"),
+                attributes: Json {
+                    name: tfStr(name),
+                    account_id: accountRef(),
+                    configuration: tfBlock(Json { namespace: tfStr(ns) })
+                },
+                importId: envId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func qdrantTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "qdrant-cloud",
+            source: "qdrant/qdrant-cloud",
+            version: "~> 1.29"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.qdrant_cloud_api_key"),
+            account_id: accountRef()
+        },
+        variables: [
+            Json { name: "qdrant_cloud_api_key", description: "Qdrant Cloud management key", sensitive: true },
+            Json { name: "qdrant_cloud_account_id", description: "Qdrant Cloud account ID" }
+        ],
+        supportedResourceTypeIds: ["cluster", "backup-schedule", "hybrid-environment"]
+    }
+}

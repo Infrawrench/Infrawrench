@@ -1,0 +1,81 @@
+import { trim, len } from "std/str"
+import { sorted, compareText, filter, includes } from "std/collections"
+import { FindingState } from "../../state/FindingState"
+import { nullable, strings } from "../records"
+import { findingOrder, potential } from "./findingFilters"
+import { findingChange, statusLabels } from "./savingsModel"
+import { saveRecord, removeRecord } from "./feeds"
+
+export func savedView(state: FindingState) Json {
+    for view in state.data.rows("views") { if view.text("id") == state.viewId { return view } }
+    return Json {}
+}
+
+export func openFindingView(state: FindingState, id: string) {
+    state.viewId = id
+    view := savedView(state)
+    state.selected = []
+    state.terms = view.get("filter").present() ? view.get("filter") : Json {}
+    state.order = view.get("sort").present() ? view.get("sort") : findingOrder("")
+    state.status = view.text("status") == "" ? "open" : view.text("status")
+    state.notice = ""
+}
+
+export func findingJob(state: FindingState, request: Json, name: string, description: string) Json {
+    mode := request.text("mode")
+    if mode == "status" {
+        return findingChange(strings(request.rows("keys")),request.text("status"),description)
+    }
+    active := savedView(state)
+    if mode != "create" && active.text("id") == "" { return Json { error: "The selected view is no longer available." } }
+    if mode == "delete" { return removeRecord("/savings-views",active,"") }
+    if mode != "create" && mode != "update" { return Json { error: "Unknown view action." } }
+    if trim(name) == "" || len(trim(name)) > 120 { return Json { error: "Name must be between 1 and 120 characters." } }
+    if len(trim(description)) > 2000 { return Json { error: "Description must be at most 2000 characters." } }
+    body := Json { name: trim(name), description: nullable(description), status: state.status, filter: state.terms, sort: state.order }
+    return saveRecord("/savings-views",mode == "create" ? "" : active.text("id"),body)
+}
+
+// A bulk response can omit rows that disappeared or became inaccessible.
+// Only copy status fields, preserving the original resource and price data.
+export func applyFindingChanges(data: Json, changes: Json[]) Json {
+    var byKey = Json {}
+    for change in changes {
+        if change.text("key") == "" || !includes(statusLabels().keys(),change.text("status")) { continue }
+        byKey = byKey.set(change.text("key"),change)
+    }
+    var rows: Json[] = []
+    for item in data.rows("items") {
+        change := byKey.get(item.text("key"))
+        if !change.present() { rows.push(item); continue }
+        rows.push(item.merge(Json { status: change.text("status"), statusChangedAt: change.get("statusChangedAt"),
+            statusChangedBy: change.get("statusChangedBy"), statusNote: change.get("statusNote"), resolution: change.get("resolution") }))
+    }
+    return data.set("items",rows).set("summary",data.get("summary").merge(potential(rows)))
+}
+
+export func applyFindingResult(state: FindingState, mode: string, result: Json) string {
+    if result.text("error") != "" { return result.text("error") }
+    if mode == "status" {
+        if result.get("updated").kind() != "array" || result.get("missing").kind() != "array" { return "Invalid finding status response." }
+        state.data = applyFindingChanges(state.data,result.rows("updated"))
+        state.selected = []
+        count := result.rows("missing").length
+        state.notice = count == 0 ? "" : "" + count + " finding(s) could not be changed; they may have been removed."
+    } else {
+        id := mode == "delete" ? state.viewId : result.text("id")
+        if id == "" || (mode == "update" && id != state.viewId) { return "The server did not return the saved view." }
+        var views = filter(state.data.rows("views"),(view: Json) => view.text("id") != id)
+        if mode == "delete" {
+            state.data = state.data.set("views",views)
+            openFindingView(state,"")
+        } else {
+            views.push(result)
+            ordered := sorted(views,(a: Json,b: Json) => compareText(a.text("name"),b.text("name")))
+            state.data = state.data.set("views",ordered)
+            state.viewId = id
+        }
+    }
+    state.version = state.version + 1
+    return ""
+}

@@ -1,0 +1,123 @@
+import { Bytes, utf8, fromBase64, concatBytes, noBytes } from "std/bytes"
+import { gzip } from "std/archive"
+import { bytesToHex } from "std/crypto"
+import { floor } from "std/math"
+import { indexOf, len, padStart, substring, toLower } from "std/str"
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+func bytesFromNums(vals: number[]) Bytes {
+    if vals.length == 0 { return utf8("") }
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var b64 = ""
+    var j = 0
+    total := vals.length
+    for j < total {
+        b0 := vals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := vals[j + 1]
+            b2 := vals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := vals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return fromBase64(b64)
+}
+
+func zeroNums(count: number) number[] {
+    var out: number[] = []
+    var i = 0
+    for i < count {
+        out.push(0)
+        i = i + 1
+    }
+    return out
+}
+
+func toOctal(value: number) string {
+    if value <= 0 { return "0" }
+    digits := "01234567"
+    var n = floor(value)
+    var out = ""
+    for n > 0 {
+        rem := n % 8
+        out = substring(digits, rem, rem + 1) + out
+        n = floor(n / 8)
+    }
+    return out
+}
+
+func octalField(value: number, width: number) string {
+    return padStart(toOctal(value), width - 1, "0") + "\u0000"
+}
+
+func putTextBytes(block: number[], text: string, at: number) void {
+    hex := bytesToHex(utf8(text))
+    n := len(hex)
+    var i = 0
+    var pos = at
+    for i + 1 < n && pos < block.length {
+        hi := hexNibble(substring(hex, i, i + 1))
+        lo := hexNibble(substring(hex, i + 1, i + 2))
+        block[pos] = hi * 16 + lo
+        pos = pos + 1
+        i = i + 2
+    }
+}
+
+func headerBlock(name: string, size: number, mode: number, typeFlag: string) Bytes {
+    if utf8(name).size() > 100 { return noBytes() }
+    var block = zeroNums(512)
+    putTextBytes(block, name, 0)
+    putTextBytes(block, octalField(mode, 8), 100)
+    putTextBytes(block, octalField(0, 8), 108)
+    putTextBytes(block, octalField(0, 8), 116)
+    putTextBytes(block, octalField(size, 12), 124)
+    putTextBytes(block, octalField(0, 12), 136)
+    putTextBytes(block, "        ", 148)
+    putTextBytes(block, typeFlag, 156)
+    putTextBytes(block, "ustar\u000000", 257)
+    var checksum = 0
+    for b in block {
+        checksum = checksum + b
+    }
+    putTextBytes(block, padStart(toOctal(checksum), 6, "0") + "\u0000 ", 148)
+    return bytesFromNums(block)
+}
+
+// An uncompressed ustar tar of `./app/` with `./app/<file>` (mode 0755) in it.
+export func slugTar(file: string, content: string) Bytes {
+    dirHdr := headerBlock("./app/", 0, 493, "5")
+    body := utf8(content)
+    fileHdr := headerBlock("./app/" + file, body.size(), 493, "0")
+    if !dirHdr.present() || !fileHdr.present() { return noBytes() }
+    var parts: Bytes[] = [dirHdr, fileHdr, body]
+    padLen := (512 - (body.size() % 512)) % 512
+    if padLen > 0 {
+        parts.push(bytesFromNums(zeroNums(padLen)))
+    }
+    parts.push(bytesFromNums(zeroNums(1024)))
+    return concatBytes(parts)
+}
+
+// The slug for a job: `./app/<file>` holding `script`, as a `.tgz`.
+export func slugArchive(file: string, script: string) Bytes {
+    tarBytes := slugTar(file, script)
+    if !tarBytes.present() { return noBytes() }
+    return gzip(tarBytes)
+}

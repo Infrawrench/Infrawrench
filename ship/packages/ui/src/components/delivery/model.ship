@@ -1,0 +1,245 @@
+import { jsonField, jsonSubArray, jsonQuote } from "std/json"
+import { localTimeZone, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { finite, parseNumber } from "std/math"
+import { replace, splitOrEmpty, trim } from "std/str"
+import { dateLabel } from "../records"
+import { settingsApiDelete, settingsApiPost, settingsApiPut } from "@infrawrench/ship-ui-core/settings-api"
+
+export func scheduleField(row: string, key: string, fallback: string) string {
+    value := jsonField(row,key)
+    if value == "" || value == "null" { return fallback }
+    return value
+}
+
+export func deliveryZone(row: string) string {
+    return scheduleField(row,"timezone",localTimeZone())
+}
+
+export func destinationIds(row: string, key: string) string[] {
+    var results: string[] = []
+    for value in jsonSubArray(row,key) {
+        id := jsonField("{\"id\":" + value + "}","id")
+        if id != "" { results.push(id) }
+    }
+    return results
+}
+
+export func deliveryEmails(row: string) string {
+    var emails = ""
+    for address in destinationIds(row,"emailRecipients") {
+        emails = emails + (emails == "" ? "" : ", ") + address
+    }
+    return emails
+}
+
+export func deliverySelected(ids: string[], id: string) bool {
+    for item in ids {
+        if id == item { return true }
+    }
+    return false
+}
+
+export func setDestination(ids: string[], id: string, checked: bool) string[] {
+    var result: string[] = []
+    for item in ids {
+        if id != item { result.push(item) }
+    }
+    if checked && id != "" { result.push(id) }
+    return result
+}
+
+func serializeIds(ids: string[]) string {
+    var list = "["
+    for id in ids {
+        list = list + (list == "[" ? "" : ",") + jsonQuote(id)
+    }
+    return list + "]"
+}
+
+func recipients(text: string) string[] {
+    var values: string[] = []
+    var address = ""
+    for c in splitOrEmpty(text,"") {
+        if c == ";" || c == "," || trim(c) == "" {
+            if address != "" { values.push(address); address = "" }
+        } else {
+            address = address + c
+        }
+    }
+    if address != "" { values.push(address) }
+    return values
+}
+
+export func scheduleNumbers(start: number, count: number) string[] {
+    var out: string[] = []
+    var n = start
+    for n < start + count {
+        out.push("" + n)
+        n = n + 1
+    }
+    return out
+}
+
+export func deliveryHour(n: string) string {
+    return (n.length == 1 ? "0" : "") + n + ":00"
+}
+
+export func weekday(n: string) string {
+    if n == "2" { return "Tuesday" }
+    if n == "3" { return "Wednesday" }
+    if n == "4" { return "Thursday" }
+    if n == "5" { return "Friday" }
+    if n == "6" { return "Saturday" }
+    if n == "7" { return "Sunday" }
+    return "Monday"
+}
+
+export func deliveryPayload(cadence: string, day: string, monthDay: string, hour: string, zone: string,
+    slack: string[], teams: string[], emails: string, enabled: bool, pdf: bool) string {
+    if !deliverySelected(scheduleNumbers(1,7),day) || !deliverySelected(scheduleNumbers(1,31),monthDay) || !deliverySelected(scheduleNumbers(0,24),hour) { return "" }
+    if cadence != "daily" && cadence != "weekly" && cadence != "monthly" { return "" }
+    tz := trim(zone)
+    return "{\"cadence\":" + jsonQuote(cadence) + ",\"sendDay\":" + day + ",\"sendDayOfMonth\":" + monthDay +
+        ",\"hour\":" + hour + ",\"timezone\":" + jsonQuote(tz == "" ? "UTC" : tz) +
+        ",\"slackChannelIds\":" + serializeIds(slack) + ",\"teamsWebhookIds\":" + serializeIds(teams) +
+        ",\"emailRecipients\":" + serializeIds(recipients(emails)) +
+        ",\"enabled\":" + (enabled ? "true" : "false") + ",\"attachPdf\":" + (pdf ? "true" : "false") + "}"
+}
+
+export func saveDelivery(org: string, token: string, path: string, id: string, payload: string) string {
+    if payload == "" { return "Choose a cadence, day and hour." }
+    row := id == "" ? settingsApiPost(org,token,path,payload) : settingsApiPut(org,token,path + "/" + encodeUrlComponent(id),payload)
+    if jsonField(row,"id") == "" || (id != "" && jsonField(row,"id") != id) {
+        return scheduleField(row,"error","Could not save the delivery schedule.")
+    }
+    return ""
+}
+
+export func changeDelivery(org: string, token: string, path: string, id: string, action: string) string {
+    target := path + "/" + encodeUrlComponent(id)
+    if id != "" && action == "send" { return settingsApiPost(org,token,target + "/send","{}") }
+    if id != "" && action == "delete" { return settingsApiDelete(org,token,target) }
+    return ""
+}
+
+export func scheduleTitle(row: string) string {
+    mode := jsonField(row,"cadence")
+    time := deliveryHour(jsonField(row,"hour")) + " " + jsonField(row,"timezone")
+    if mode == "monthly" { return "Monthly · day " + jsonField(row,"sendDayOfMonth") + " " + time }
+    if mode == "weekly" { return "Weekly · " + weekday(jsonField(row,"sendDay")) + " " + time }
+    return "Daily · " + time
+}
+
+func appendCount(text: string, count: number, label: string) string {
+    if count == 0 { return text }
+    return text + (text == "" ? "" : ", ") + count + " " + label + (count == 1 ? "" : "s")
+}
+
+export func deliveryTargets(row: string, supportsPdf: bool) string {
+    slack := appendCount("",jsonSubArray(row,"slackChannelIds").length,"Slack channel")
+    teams := appendCount(slack,jsonSubArray(row,"teamsWebhookIds").length,"Teams webhook")
+    total := appendCount(teams,jsonSubArray(row,"emailRecipients").length,"email")
+    return "To " + (total == "" ? "no destinations" : total) + (supportsPdf && jsonField(row,"attachPdf") == "true" ? " · PDF attached" : "")
+}
+
+func deliveryTime(iso: string) string {
+    if iso == "" || !finite(isoMillis(iso)) { return "" }
+    return replace(dateLabel(iso,"short-time")," at ",", ")
+}
+
+export func scheduleStatus(row: string) string {
+    status := scheduleField(row,"lastStatus","")
+    var text = status == "" ? "Not sent yet" : status
+    if status == "pending" { text = "Sending…" }
+    if status == "succeeded" { text = "Delivered" }
+    if status == "partial" { text = "Partially delivered" }
+    if status == "failed" { text = "Failed" }
+    if status == "no_targets" { text = "No live destinations" }
+    last := deliveryTime(scheduleField(row,"lastSentAt",""))
+    upcoming := deliveryTime(scheduleField(row,"nextSendAt",""))
+    if status != "" && status != "failed" && last != "" { text = text + " · last sent " + last }
+    if upcoming != "" && jsonField(row,"enabled") == "true" { text = text + " · next " + upcoming }
+    return text
+}
+
+export func deliveryTone(row: string) string {
+    status := jsonField(row,"lastStatus")
+    if status == "succeeded" { return "text-xs text-success whitespace-normal" }
+    if status == "partial" || status == "failed" || status == "no_targets" { return "text-xs text-danger whitespace-normal" }
+    return "text-xs text-on-surface-faint whitespace-normal"
+}
+
+export func deliveryResult(row: string, response: string) string {
+    sent := "Sent to " + jsonField(response,"succeeded") + " of " + jsonField(response,"attempted") + " destination(s)."
+    if jsonField(response,"pdfAttached") != "true" { return sent }
+    missing := jsonSubArray(row,"slackChannelIds").length - parseNumber(scheduleField(response,"slackFilesUploaded","0"))
+    if missing > 0 { return sent + " The PDF did not reach " + missing + " Slack channel(s); reconnect Slack to grant file uploads." }
+    return sent + " PDF attached."
+}
+
+[cfg(test)]
+mod tests {
+    import { dateText, systemLocale } from "std/intl"
+    import { jsonValue } from "std/json"
+    import { assertEq, assertNe } from "std/testing"
+
+    func shortStamp(iso: string) string {
+        return replace(dateText(isoMillis(iso), "short-time", systemLocale(), ""), " at ", ", ")
+    }
+
+    [test]
+    func report_schedules_keep_wall_times_in_configured_zone_and_deliveries_in_local_zone() {
+        earlier := "2026-12-21T08:30:00.000Z"
+        later := "2027-06-01T23:30:00.000Z"
+        earlierShort := shortStamp(earlier)
+        laterShort := shortStamp(later)
+        assertNe(earlierShort, "")
+        assertNe(laterShort, "")
+
+        schedule := Json {
+            cadence: "weekly",
+            timezone: "Asia/Kathmandu",
+            sendDay: 7,
+            hour: 8,
+            enabled: true,
+            lastSentAt: earlier,
+            nextSendAt: later,
+            lastStatus: "succeeded",
+        }
+        assertEq(scheduleTitle(schedule.encode()), "Weekly · Sunday 08:00 Asia/Kathmandu")
+        assertEq(
+            scheduleStatus(schedule.encode()),
+            "Delivered · last sent " + earlierShort + " · next " + laterShort,
+        )
+        assertEq(
+            scheduleStatus(schedule.merge(Json { lastStatus: "failed" }).encode()),
+            "Failed · next " + laterShort,
+        )
+        assertEq(
+            scheduleStatus(schedule.merge(Json { lastStatus: jsonValue(null) }).encode()),
+            "Not sent yet · next " + laterShort,
+        )
+        assertEq(
+            scheduleStatus(schedule.merge(Json { lastStatus: "partial", enabled: false }).encode()),
+            "Partially delivered · last sent " + earlierShort,
+        )
+        assertEq(
+            scheduleStatus(schedule.merge(Json { nextSendAt: "bad", lastSentAt: "?" }).encode()),
+            "Delivered",
+        )
+        assertEq(
+            scheduleStatus(schedule.merge(Json { lastStatus: "no_targets", enabled: false, lastSentAt: jsonValue(null) }).encode()),
+            "No live destinations",
+        )
+    }
+
+    [test]
+    func schedule_targets_label_pdf_only_when_supported_and_attached() {
+        row := Json { emailRecipients: ["synthetic@example.test"] }
+        assertEq(deliveryTargets(row.encode(), true), "To 1 email")
+        assertEq(deliveryTargets(row.set("attachPdf", false).encode(), true), "To 1 email")
+        assertEq(deliveryTargets(row.set("attachPdf", true).encode(), false), "To 1 email")
+        assertEq(deliveryTargets(row.set("attachPdf", true).encode(), true), "To 1 email · PDF attached")
+    }
+}

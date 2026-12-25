@@ -25,7 +25,7 @@ interface ConnectResourceModalProps {
 }
 
 interface TemplateResponse {
-  templates: SecretExportTemplate[];
+  templates: Array<Omit<SecretExportTemplate, "displayName"> & { label: string }>;
   effectiveResourceTypeId: string;
   supportsSecretImport: boolean;
   namespaces: string[];
@@ -91,7 +91,7 @@ export function ConnectResourceModal({
   const [selectedKeyId, setSelectedKeyId] = useState<string | null>(null);
   const [sshUsername, setSshUsername] = useState(defaultSshUsername ?? "root");
   const [format, setFormat] = useState<"dotenv" | "profile">("dotenv");
-  const [filePath, setFilePath] = useState("~/.env");
+  const [filePath, setFilePath] = useState(".env");
   const [append, setAppend] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
@@ -112,7 +112,10 @@ export function ConnectResourceModal({
         const base = {
           forKey: templatesKey,
           loading: false,
-          templates: data.templates,
+          templates: data.templates.map(({ label, ...template }) => ({
+            ...template,
+            displayName: label,
+          })),
           effectiveTypeId: data.effectiveResourceTypeId,
           supportsSecretImport: data.supportsSecretImport,
           namespaces: data.namespaces,

@@ -1,0 +1,296 @@
+import { jsonValue } from "std/json"
+import { sleep } from "std/time"
+import { join } from "std/str"
+import { ceil, max } from "std/math"
+import { testPattern } from "std/regex"
+import { includes, slice } from "std/collections"
+import { ciComputeKey, parseCiContainerSize } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc, isPermissionGapResult } from "./api"
+import {
+    clientToken,
+    defaultVpc,
+    ensureSecurityGroup,
+    listAvailableVSwitches,
+    noDefaultVpcMessage,
+    tagParams,
+    tagsFrom
+} from "./ci_shared"
+import { stripShebang } from "./ci_ecs"
+
+export func eciDefaultMachine() string { return "2vcpu-4gb" }
+export func eciDefaultImage() string { return "docker.io/library/buildpack-deps:noble-curl" }
+const EIP_BANDWIDTH = 100
+
+export func eciPermission(key: string) Json {
+    if key == "create" { return Json { permission: "eci:CreateContainerGroup", label: "Start the job's container group" } }
+    if key == "describe" { return Json { permission: "eci:DescribeContainerGroups", label: "Follow it and find leftovers" } }
+    if key == "delete" { return Json { permission: "eci:DeleteContainerGroup", label: "Delete it when the job ends" } }
+    if key == "eips" { return Json { permission: "vpc:DescribeEipAddresses", label: "Find the group's public address at teardown" } }
+    if key == "release" { return Json { permission: "vpc:ReleaseEipAddress", label: "Release that address if ECI leaves it behind" } }
+    if key == "linkedRole" { return Json { permission: "ram:CreateServiceLinkedRole", label: "Create ECI's service-linked role (AliyunServiceRoleForECI), once" } }
+    return Json { permission: key, label: key }
+}
+
+export func eciGroupName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func eciSize(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if size.kind() == "object" {
+        return Json { ok: true, Cpu: size.num("vcpus"), Memory: size.num("memoryGb") }
+    }
+    return Json {
+        ok: false,
+        error: "An ECI `machine` is `<vCPUs>vcpu-<GB>gb` (e.g. " + eciDefaultMachine() + " or 4vcpu-8gb), not `" + machine + "`."
+    }
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func eciGroupParams(spec: Json, region: string, network: Json) Json {
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "ECI container groups here have no GPUs: use the `vm` kind with a GPU instance type for a GPU job."
+        }
+    }
+    machine := spec.text("machine") != "" ? spec.text("machine") : eciDefaultMachine()
+    sz := eciSize(machine)
+    if !sz.flag("ok") { return sz }
+    argv := ciContainerCommand(ciBootstrapWithTools(spec.text("bootstrap")), spec.num("maxSeconds"))
+    var vSwitchIds: string[] = []
+    for sw in network.rows("vSwitchIds") { vSwitchIds.push(sw.asText()) }
+    img := spec.text("image") != "" ? spec.text("image") : eciDefaultImage()
+    return Json {
+        ok: true,
+        params: Json {
+            RegionId: region,
+            VSwitchId: join(vSwitchIds, ","),
+            SecurityGroupId: network.text("securityGroupId"),
+            ContainerGroupName: eciGroupName(spec),
+            RestartPolicy: "Never",
+            Cpu: sz.num("Cpu"),
+            Memory: sz.num("Memory"),
+            Container: [
+                Json {
+                    Name: "job",
+                    Image: img,
+                    Command: [argv[0], argv[1]],
+                    Arg: slice(argv, 2, argv.length)
+                }
+            ],
+            Tag: tagParams(spec.get("tags"), 64),
+            ClientToken: clientToken(spec, "eci"),
+            AutoCreateEip: true,
+            EipBandwidth: EIP_BANDWIDTH,
+            ActiveDeadlineSeconds: max(60, ceil(spec.num("maxSeconds")))
+        }
+    }
+}
+
+func eciHandleOf(id: string, region: string) Json {
+    return Json {
+        id,
+        region,
+        label: "alibaba eci " + id + " (" + region + ")",
+        data: Json { kind: "container" }
+    }
+}
+
+export func eciNetwork(apiCfg: Json, httpService: HttpHostServices, region: string) Json {
+    vpcRes := defaultVpc(apiCfg, httpService, region)
+    if !vpcRes.flag("ok") { return vpcRes }
+    vpcId := vpcRes.text("vpcId")
+    if vpcId == "" {
+        return Json { ok: false, error: noDefaultVpcMessage(region) }
+    }
+    swRes := listAvailableVSwitches(apiCfg, httpService, region, vpcId)
+    if !swRes.flag("ok") { return swRes }
+    switches := swRes.rows("items")
+    if switches.length == 0 {
+        return Json { ok: false, error: region + "'s default VPC has no vSwitch for a container group to join." }
+    }
+    sgRes := ensureSecurityGroup(apiCfg, httpService, region, vpcId)
+    if !sgRes.flag("ok") { return sgRes }
+    var ids: string[] = []
+    var i = 0
+    for i < switches.length && i < 10 {
+        ids.push(switches[i].text("VSwitchId"))
+        i = i + 1
+    }
+    return Json {
+        ok: true,
+        network: Json { vSwitchIds: ids, securityGroupId: sgRes.text("id") }
+    }
+}
+
+export func eciStart(apiCfg: Json, httpService: HttpHostServices, region: string, spec: Json) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : eciDefaultMachine()
+    sz := eciSize(machine)
+    if !sz.flag("ok") { return sz }
+    netRes := eciNetwork(apiCfg, httpService, region)
+    if !netRes.flag("ok") { return netRes }
+    pRes := eciGroupParams(spec, region, netRes.get("network"))
+    if !pRes.flag("ok") { return pRes }
+    cRes := aliRpc(apiCfg, httpService, "eci", region, "CreateContainerGroup", pRes.get("params"), false)
+    if !cRes.flag("ok") { return cRes }
+    cgId := cRes.get("data").text("ContainerGroupId")
+    if cgId == "" {
+        return Json { ok: false, error: "ECI started no container group" }
+    }
+    return Json { ok: true, handle: eciHandleOf(cgId, region) }
+}
+
+export func eciStatus(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    res := aliRpc(apiCfg, httpService, "eci", region, "DescribeContainerGroups", Json {
+        RegionId: region,
+        ContainerGroupIds: jsonValue([handle.text("id")]).encode()
+    }, false)
+    if !res.flag("ok") { return res }
+    groups := res.get("data").rows("ContainerGroups")
+    if groups.length == 0 {
+        return Json { ok: true, status: Json { state: "gone" } }
+    }
+    group := groups[0]
+    st := group.text("Status")
+    state := (st == "Pending" || st == "Scheduling" || st == "Restarting") ? "starting" :
+        ((st == "Running" || st == "Updating") ? "running" : "stopped")
+    var detail = st
+    for ev in group.rows("Events") {
+        if ev.text("Type") == "Warning" && ev.text("Message") != "" {
+            detail = st + ": " + ev.text("Message")
+            break
+        }
+    }
+    return Json { ok: true, status: Json { state, detail } }
+}
+
+func eipsOf(apiCfg: Json, httpService: HttpHostServices, region: string, extra: Json) Json {
+    var params = Json { RegionId: region, PageSize: 50 }
+    if extra.kind() == "object" {
+        for k in extra.keys() { params = params.set(k, extra.get(k)) }
+    }
+    res := aliRpc(apiCfg, httpService, "vpc", region, "DescribeEipAddresses", params, false)
+    if !res.flag("ok") { return res }
+    eObj := res.get("data").get("EipAddresses")
+    items := eObj.kind() == "object" ? eObj.rows("EipAddress") : []
+    return Json { ok: true, items }
+}
+
+export func eciTeardown(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    eipRes := eipsOf(apiCfg, httpService, region, Json { AssociatedInstanceId: handle.text("id") })
+    var eips: Json[] = []
+    if eipRes.flag("ok") {
+        eips = eipRes.rows("items")
+    } else if !isPermissionGapResult(eipRes) {
+        return eipRes
+    }
+
+    delRes := aliRpc(apiCfg, httpService, "eci", region, "DeleteContainerGroup", Json {
+        RegionId: region,
+        ContainerGroupId: handle.text("id")
+    }, false)
+    if !delRes.flag("ok") && !testPattern("NotFound|NotExist", "i", delRes.text("code")) {
+        return delRes
+    }
+
+    for eip in eips {
+        allocId := eip.text("AllocationId")
+        if allocId == "" { continue }
+        var attempt = 0
+        for attempt < 10 {
+            chkRes := eipsOf(apiCfg, httpService, region, Json { AllocationId: allocId })
+            if !chkRes.flag("ok") { return chkRes }
+            found := chkRes.rows("items")
+            if found.length == 0 { break }
+            if found[0].text("Status") == "Available" {
+                relRes := aliRpc(apiCfg, httpService, "vpc", region, "ReleaseEipAddress", Json {
+                    RegionId: region,
+                    AllocationId: allocId
+                }, false)
+                if !relRes.flag("ok") { return relRes }
+                break
+            }
+            sleep(3000)
+            attempt = attempt + 1
+        }
+    }
+    return Json { ok: true }
+}
+
+export func eciListTagged(apiCfg: Json, httpService: HttpHostServices, tagKey: string, region: string) Json {
+    var out: Json[] = []
+    var nextTok = ""
+    var done = false
+    for !done {
+        var params = Json {
+            RegionId: region,
+            Tag: [Json { Key: tagKey }],
+            Limit: 20
+        }
+        if nextTok != "" { params = params.set("NextToken", jsonValue(nextTok)) }
+        res := aliRpc(apiCfg, httpService, "eci", region, "DescribeContainerGroups", params, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for group in data.rows("ContainerGroups") {
+            cgId := group.text("ContainerGroupId")
+            if cgId == "" { continue }
+            tags := tagsFrom(group.rows("Tags"))
+            if !tags.get(tagKey).exists() { continue }
+            st := group.text("Status")
+            isTerminal := includes(["Succeeded", "Failed", "ScheduleFailed", "Expired", "Terminating"], st)
+            var item = Json {
+                handle: eciHandleOf(cgId, region),
+                tags,
+                live: !isTerminal
+            }
+            if group.text("CreationTime") != "" {
+                item = item.set("createdAt", jsonValue(group.text("CreationTime")))
+            }
+            out.push(item)
+        }
+        nextTok = data.text("NextToken")
+        if nextTok == "" { done = true }
+    }
+    return Json { ok: true, items: out }
+}

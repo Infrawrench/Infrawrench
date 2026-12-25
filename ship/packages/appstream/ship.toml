@@ -1,0 +1,6 @@
+[package]
+name = "@infrawrench/ship-appstream"
+version = "0.1.0"
+kind = "lib"
+entry = "src/client.ship"
+target = "ts"

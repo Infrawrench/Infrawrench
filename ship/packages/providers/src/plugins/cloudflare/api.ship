@@ -1,0 +1,844 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, contains, startsWith, endsWith,
+    indexOf, lastIndexOf, replace, toLower, toUpper
+} from "std/str"
+import { finite, floor } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, Dict, includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    appendQuery,
+    requireListPage,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func cfBaseUrl() string {
+    return "https://api.cloudflare.com/client/v4"
+}
+
+export func nowIso() string {
+    return isoFromMillis(now())
+}
+
+export func strVal(v: Json) string {
+    if !v.present() { return "" }
+    k := v.kind()
+    if k == "null" { return "" }
+    if k == "string" { return v.asText() }
+    if k == "number" { return "" + v.asNum() }
+    if k == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.asText()
+}
+
+export func numVal(v: Json, fallback: number) number {
+    if !v.present() { return fallback }
+    k := v.kind()
+    if k == "number" {
+        n := v.asNum()
+        return finite(n) ? n : fallback
+    }
+    if k == "string" {
+        t := trim(v.asText())
+        if t == "" { return fallback }
+        p := readJson(t)
+        if p.kind() == "number" && finite(p.asNum()) { return p.asNum() }
+    }
+    return fallback
+}
+
+export func parseNumJson(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    p := readJson(t)
+    if p.kind() == "number" && finite(p.asNum()) { return p }
+    return jsonValue(null)
+}
+
+export func boolVal(v: Json, fallback: bool) bool {
+    if !v.present() { return fallback }
+    k := v.kind()
+    if k == "boolean" { return v.asBool() }
+    if k == "string" {
+        t := v.asText()
+        if t == "" { return fallback }
+        return t == "true"
+    }
+    if k == "number" { return v.asNum() != 0 }
+    return fallback
+}
+
+export func splitCsv(raw: string) string[] {
+    if trim(raw) == "" { return [] }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func splitSlash2(extId: string) Json {
+    idx := indexOf(extId, "/")
+    if idx <= 0 || idx >= len(extId) - 1 {
+        return Json { ok: false, first: "", second: "" }
+    }
+    return Json {
+        ok: true,
+        first: substring(extId, 0, idx),
+        second: substring(extId, idx + 1, len(extId))
+    }
+}
+
+export func splitSlash3(extId: string) Json {
+    parts := split(extId, "/")
+    if parts.length < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+        return Json { ok: false, first: "", second: "", third: "" }
+    }
+    return Json {
+        ok: true,
+        first: parts[0],
+        second: parts[1],
+        third: parts[2]
+    }
+}
+
+export func sliceAfterSecondColon(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return resourceId }
+    rest := substring(resourceId, first + 1, len(resourceId))
+    second := indexOf(rest, ":")
+    if second < 0 { return rest }
+    return substring(rest, second + 1, len(rest))
+}
+
+export func typeFromResourceId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    return parts.length > 1 ? parts[1] : ""
+}
+
+export func lastColonSegment(resourceId: string) string {
+    idx := lastIndexOf(resourceId, ":")
+    if idx < 0 { return resourceId }
+    return substring(resourceId, idx + 1, len(resourceId))
+}
+
+export func isRetryableStatus(status: number) bool {
+    return status == 408 || status == 425 || status == 429 || status >= 500
+}
+
+func stripErrorCodePrefix(message: string) string {
+    if !testPattern("^[a-z][a-z0-9_]*(\\.[a-z0-9_]+){2,}:\\s+", "", message) {
+        return message
+    }
+    idx := indexOf(message, ":")
+    if idx < 0 { return message }
+    return trim(substring(message, idx + 1, len(message)))
+}
+
+export func formatErrorsArray(errorsVal: Json) string {
+    if errorsVal.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in errorsVal.list() {
+        if item.kind() == "string" {
+            if item.asText() != "" { parts.push(item.asText()) }
+            continue
+        }
+        if item.kind() != "object" { continue }
+        rawMsg := item.text("message")
+        msg := rawMsg != "" ? stripErrorCodePrefix(rawMsg) : ""
+        if msg == "" { continue }
+        codeVal := item.get("code")
+        if codeVal.present() && codeVal.kind() != "null" {
+            parts.push(msg + " (code " + strVal(codeVal) + ")")
+        } else {
+            parts.push(msg)
+        }
+    }
+    return join(parts, "; ")
+}
+
+func collectErrorCodes(errObj: Json) number[] {
+    var codes: number[] = []
+    errorsVal := errObj.get("errors")
+    if errorsVal.kind() == "array" {
+        for item in errorsVal.list() {
+            if item.kind() == "object" && item.get("code").kind() == "number" {
+                codes.push(item.num("code"))
+            }
+        }
+    }
+    rawMsg := errObj.text("error")
+    if rawMsg != "" {
+        brace := indexOf(rawMsg, "{")
+        if brace >= 0 {
+            parsed := readJson(substring(rawMsg, brace, len(rawMsg)))
+            if parsed.kind() == "object" && parsed.get("errors").kind() == "array" {
+                for item in parsed.rows("errors") {
+                    if item.kind() == "object" && item.get("code").kind() == "number" {
+                        codes.push(item.num("code"))
+                    }
+                }
+            }
+        }
+    }
+    return codes
+}
+
+export func formatCfErrorObj(errObj: Json) string {
+    if errObj.flag("isMissingPermission") {
+        return errObj.text("error")
+    }
+    fromTop := formatErrorsArray(errObj.get("errors"))
+    if fromTop != "" { return fromTop }
+    raw := errObj.text("error")
+    brace := indexOf(raw, "{")
+    if brace >= 0 {
+        parsed := readJson(substring(raw, brace, len(raw)))
+        if parsed.kind() == "object" {
+            fromBody := formatErrorsArray(parsed.get("errors"))
+            if fromBody != "" { return fromBody }
+        }
+    }
+    return raw != "" ? raw : "Cloudflare request failed"
+}
+
+export func missingPermissionMessage(resourceLabel: string, scope: string) string {
+    return "This API token doesn't have the " + scope + " permission, so " + resourceLabel +
+        " can't be loaded. Add it in Cloudflare → My Profile → API Tokens (edit the token, add the " +
+        scope + " permission, save) and try again."
+}
+
+export func makeMissingPermissionErr(resourceLabel: string, scope: string) Json {
+    return Json {
+        ok: false,
+        status: 403,
+        isMissingPermission: true,
+        resourceLabel,
+        scope,
+        error: missingPermissionMessage(resourceLabel, scope)
+    }
+}
+
+export func isCloudflareAuthErr(errObj: Json) bool {
+    status := errObj.num("status")
+    if isRetryableStatus(status) { return false }
+    codes := collectErrorCodes(errObj)
+    for c in codes {
+        if c == 10000 || c == 9109 { return true }
+    }
+    if codes.length > 0 { return false }
+    if status == 401 || status == 403 { return true }
+    raw := errObj.text("error")
+    if testPattern("error\\s+40[13]", "i", raw) { return true }
+    if contains(raw, "Authentication error") { return true }
+    return false
+}
+
+export func isCredentialRejectedErr(errObj: Json) bool {
+    if errObj.num("status") == 401 { return true }
+    msg := formatCfErrorObj(errObj)
+    return testPattern("\\binvalid\\s+(?:access\\s+|api\\s+)?token\\b|\\bexpired\\b", "i", msg)
+}
+
+export func applyAuthErrorHint(errObj: Json, resourceLabel: string, scope: string) Json {
+    if errObj.flag("incompleteList") { return errObj }
+    if errObj.flag("isMissingPermission") { return errObj }
+    if isCloudflareAuthErr(errObj) && !isCredentialRejectedErr(errObj) {
+        return makeMissingPermissionErr(resourceLabel, scope)
+    }
+    return Json {
+        ok: false,
+        status: errObj.num("status"),
+        error: formatCfErrorObj(errObj),
+        errors: errObj.get("errors").present() ? errObj.get("errors") : jsonValue([])
+    }
+}
+
+export func refusalOf(errObj: Json) string {
+    if isCloudflareAuthErr(errObj) { return "denied" }
+    status := errObj.num("status")
+    if status < 400 || status >= 500 { return "" }
+    if isRetryableStatus(status) { return "" }
+    if status == 403 || status == 404 { return "unavailable" }
+    msg := formatCfErrorObj(errObj)
+    if testPattern("\\bnot\\s+(?:been\\s+)?(?:enabled|entitled|available|supported|allowed|activated|purchased)\\b|\\bentitle|\\bupgrade\\b|\\bsubscription\\b|\\bplan\\b", "i", msg) {
+        return "unavailable"
+    }
+    return "unclear"
+}
+
+export func refusedBesideAnswer(errObj: Json) bool {
+    return !isCredentialRejectedErr(errObj) && refusalOf(errObj) != ""
+}
+
+// Create mutable state container for a CloudflareClient instance.
+export func createCfApiState(apiToken: string) Dict<Json> {
+    state := dict<Json>()
+    state.put("apiToken", jsonValue(apiToken))
+    state.put("cfAccountId", jsonValue(""))
+    state.put("zonesLoaded", jsonValue(false))
+    state.put("zones", jsonValue([]))
+    state.put("tokenInactiveChecked", jsonValue(false))
+    state.put("tokenInactive", jsonValue(false))
+    state.put("billableInfoLoaded", jsonValue(false))
+    state.put("billableInfo", jsonValue(null))
+    return state
+}
+
+export func cfToken(state: Dict<Json>) string {
+    return state.getOr("apiToken", jsonValue("")).asText()
+}
+
+export func cfSetAccountId(state: Dict<Json>, accountId: string) void {
+    if accountId != "" {
+        state.put("cfAccountId", jsonValue(accountId))
+    }
+}
+
+func isFailedEnvelope(body: Json) bool {
+    if body.kind() != "object" { return false }
+    if body.get("success").kind() != "boolean" || body.flag("success") { return false }
+    errs := body.get("errors")
+    if errs.kind() != "array" || errs.list().length == 0 { return false }
+    resVal := body.get("result")
+    return !resVal.present() || resVal.kind() == "null"
+}
+
+func makeErrorResult(status: number, rawBody: string, path: string, bodyJson: Json) Json {
+    var errs = jsonValue([])
+    if bodyJson.kind() == "object" && bodyJson.get("errors").kind() == "array" {
+        errs = bodyJson.get("errors")
+    } else if rawBody != "" {
+        parsed := readJson(rawBody)
+        if parsed.kind() == "object" && parsed.get("errors").kind() == "array" {
+            errs = parsed.get("errors")
+        }
+    }
+    errMsg := "Cloudflare API error " + status + " for " + path + ": " + rawBody
+    return Json {
+        ok: false,
+        status,
+        error: errMsg,
+        errors: errs,
+        rawBody
+    }
+}
+
+// Low-level HTTP request supporting custom URLs, binary/text/json bodies, and host HttpHostServices.
+// Returns Json { ok, status, headers, body, rawBody, error, errors }
+export func cfRawHttp(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    errorPath: string,
+    extraHeaders: Json,
+    bodyStr: string,
+    bodyBase64: string,
+    responseAs: string
+) Json {
+    var headers = Json {
+        Authorization: "Bearer " + cfToken(state)
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    if (bodyBase64 != "" && httpService.requestBytes != null) || httpService.request != null {
+        var req = Json { url, method, headers }
+        var res = Json {}
+        if bodyBase64 != "" && httpService.requestBytes != null {
+            decoded := fromBase64(bodyBase64)
+            res = httpService.requestBytes(req, decoded.present() ? decoded : utf8(""))
+        } else if httpService.request != null {
+            if bodyBase64 != "" {
+                req = req.set("bodyBase64", jsonValue(bodyBase64))
+            } else if bodyStr != "" {
+                req = req.set("body", jsonValue(bodyStr))
+            }
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Cloudflare request failed", errors: [] }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        if status < 200 || status >= 300 {
+            return makeErrorResult(status, rawBody, errorPath, jsonValue(null))
+        }
+        if responseAs == "text" {
+            return Json { ok: true, status, headers: res.get("headers"), body: rawBody, rawBody }
+        }
+        if status == 204 || rawBody == "" {
+            return Json { ok: true, status, headers: res.get("headers"), body: null, rawBody: "" }
+        }
+        parsed := readJson(rawBody)
+        return Json { ok: true, status, headers: res.get("headers"), body: parsed, rawBody }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if bodyBase64 != "" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(bodyBase64))
+    } else if bodyStr != "" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "Cloudflare network error for " + errorPath, errors: [] }
+    }
+    status := res.num("status")
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    if status < 200 || status >= 300 {
+        return makeErrorResult(status, rawBody, errorPath, jsonValue(null))
+    }
+    if responseAs == "text" {
+        return Json { ok: true, status, headers: res.get("headers"), body: rawBody, rawBody }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, headers: res.get("headers"), body: null, rawBody: "" }
+    }
+    parsed := readJson(rawBody)
+    return Json { ok: true, status, headers: res.get("headers"), body: parsed, rawBody }
+}
+
+// Standard Cloudflare v4 JSON envelope request.
+// Returns Json { ok, status, result, resultInfo, envelope, error, errors }
+export func cfRequest(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    url := cfBaseUrl() + fullPath
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    var hdrs = Json {
+        Authorization: "Bearer " + cfToken(state)
+    }
+    if encodedBody != "" {
+        hdrs = hdrs.set("Content-Type", jsonValue("application/json"))
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            hdrs = hdrs.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    res := typedRestRequest(Json {
+        vendor: "Cloudflare",
+        url,
+        errorPath: path,
+        method,
+        headers: hdrs,
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+
+    if !res.flag("ok") {
+        rawErr := res.text("error")
+        var errs = jsonValue([])
+        brace := indexOf(rawErr, "{")
+        if brace >= 0 {
+            parsed := readJson(substring(rawErr, brace, len(rawErr)))
+            if parsed.kind() == "object" && parsed.get("errors").kind() == "array" {
+                errs = parsed.get("errors")
+            }
+        }
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: rawErr,
+            errors: errs
+        }
+    }
+
+    env := res.get("body")
+    if method == "GET" && isFailedEnvelope(env) {
+        return Json {
+            ok: false,
+            status: 502,
+            error: "Cloudflare API error for " + path + ": " + formatErrorsArray(env.get("errors")),
+            errors: env.get("errors")
+        }
+    }
+    if env.kind() == "object" && env.get("success").kind() == "boolean" && !env.flag("success") {
+        errs := env.get("errors")
+        msg := formatErrorsArray(errs)
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: msg != "" ? msg : "Cloudflare API error for " + path,
+            errors: errs.kind() == "array" ? errs : jsonValue([])
+        }
+    }
+
+    if env.kind() == "object" && env.get("result").present() {
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            result: env.get("result"),
+            resultInfo: env.get("result_info"),
+            envelope: env
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        result: env,
+        resultInfo: Json {},
+        envelope: env
+    }
+}
+
+export func cfGet(state: Dict<Json>, httpService: HttpHostServices, path: string, query: Json) Json {
+    return cfRequest(state, httpService, "GET", path, query, jsonValue(null), Json {})
+}
+
+export func cfPost(state: Dict<Json>, httpService: HttpHostServices, path: string, body: Json) Json {
+    return cfRequest(state, httpService, "POST", path, Json {}, body, Json {})
+}
+
+export func cfPut(state: Dict<Json>, httpService: HttpHostServices, path: string, body: Json) Json {
+    return cfRequest(state, httpService, "PUT", path, Json {}, body, Json {})
+}
+
+export func cfPatch(state: Dict<Json>, httpService: HttpHostServices, path: string, body: Json) Json {
+    return cfRequest(state, httpService, "PATCH", path, Json {}, body, Json {})
+}
+
+export func cfDelete(state: Dict<Json>, httpService: HttpHostServices, path: string) Json {
+    return cfRequest(state, httpService, "DELETE", path, Json {}, jsonValue(null), Json {})
+}
+
+// Page-numbered pagination for standard Cloudflare v4 list endpoints.
+// Follows result_info.total_pages / page or stops on empty/short page.
+export func cfListPaged(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    perPage: number,
+    maxPages: number
+) Json {
+    var all: Json[] = []
+    var page = 1
+    limit := maxPages > 0 ? maxPages : 100
+    pageSize := perPage > 0 ? perPage : 50
+    for page <= limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page))
+        if perPage > 0 {
+            q = q.set("per_page", jsonValue(perPage))
+        }
+        res := cfGet(state, httpService, path, q)
+        if !res.flag("ok") { return res }
+        resVal := res.get("result")
+        if resVal.kind() != "array" {
+            // Some endpoints return null/empty result on last page
+            if page == 1 && !resVal.present() {
+                return Json { ok: true, items: [] }
+            }
+            if resVal.kind() == "null" {
+                return Json { ok: true, items: all }
+            }
+            return Json { ok: true, items: all }
+        }
+        rows := resVal.list()
+        for row in rows { all.push(row) }
+        ri := res.get("resultInfo")
+        if ri.kind() == "object" && ri.get("total_pages").kind() == "number" {
+            totalPages := ri.num("total_pages")
+            if page >= totalPages || rows.length == 0 {
+                return Json { ok: true, items: all }
+            }
+        } else {
+            if rows.length == 0 || rows.length < pageSize {
+                return Json { ok: true, items: all }
+            }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, items: all }
+}
+
+// Cursor-based pagination for Cloudflare endpoints using result_info.cursor.
+export func cfListCursor(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    extraHeaders: Json,
+    maxPages: number
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    limit := maxPages > 0 ? maxPages : 100
+    for page < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := cfRequest(state, httpService, "GET", path, q, jsonValue(null), extraHeaders)
+        if !res.flag("ok") { return res }
+        resVal := res.get("result")
+        rows := resVal.kind() == "array" ? resVal.list() : []
+        for row in rows { all.push(row) }
+        ri := res.get("resultInfo")
+        nextCursor := ri.kind() == "object" ? ri.text("cursor") : ""
+        if nextCursor == "" || nextCursor == cursor || rows.length == 0 {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    return Json { ok: true, items: all, truncated: true }
+}
+
+export func cfGraphql(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    queryStr: string,
+    variables: Json
+) Json {
+    body := Json { query: queryStr, variables }
+    res := typedRestRequest(Json {
+        vendor: "Cloudflare",
+        url: cfBaseUrl() + "/graphql",
+        errorPath: "/graphql",
+        method: "POST",
+        headers: Json {
+            Authorization: "Bearer " + cfToken(state),
+            "Content-Type": "application/json"
+        },
+        body: body.encode(),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    return res
+}
+
+export func isTokenInactive(state: Dict<Json>, httpService: HttpHostServices) bool {
+    if state.getOr("tokenInactiveChecked", jsonValue(false)).asBool() {
+        return state.getOr("tokenInactive", jsonValue(false)).asBool()
+    }
+    res := cfGet(state, httpService, "/user/tokens/verify", Json {})
+    var inactive = false
+    if res.flag("ok") {
+        statusStr := res.get("result").text("status")
+        if statusStr != "" && statusStr != "active" {
+            inactive = true
+        }
+    }
+    state.put("tokenInactiveChecked", jsonValue(true))
+    state.put("tokenInactive", jsonValue(inactive))
+    return inactive
+}
+
+export func isScopeRefusal(state: Dict<Json>, httpService: HttpHostServices, errObj: Json) bool {
+    refused := errObj.flag("isMissingPermission") ||
+        (isCloudflareAuthErr(errObj) && !isCredentialRejectedErr(errObj))
+    if !refused { return false }
+    return !isTokenInactive(state, httpService)
+}
+
+// Fetch and cache full zone list for this client.
+export func listZonesRaw(state: Dict<Json>, httpService: HttpHostServices) Json {
+    if state.getOr("zonesLoaded", jsonValue(false)).asBool() {
+        return Json { ok: true, items: state.getOr("zones", jsonValue([])).list() }
+    }
+    res := cfListPaged(state, httpService, "/zones", Json {}, 50, 100)
+    if !res.flag("ok") { return res }
+    zones := res.rows("items")
+    state.put("zones", jsonValue(zones))
+    state.put("zonesLoaded", jsonValue(true))
+    if state.getOr("cfAccountId", jsonValue("")).asText() == "" && zones.length > 0 {
+        acctId := zones[0].get("account").text("id")
+        if acctId != "" { cfSetAccountId(state, acctId) }
+    }
+    return Json { ok: true, items: zones }
+}
+
+// Resolve and cache the Cloudflare account ID from /zones?per_page=1 or /accounts?per_page=1.
+export func getAccountId(state: Dict<Json>, httpService: HttpHostServices) Json {
+    cached := state.getOr("cfAccountId", jsonValue("")).asText()
+    if cached != "" { return Json { ok: true, accountId: cached } }
+
+    zonesRes := cfGet(state, httpService, "/zones", Json { per_page: 1 })
+    if zonesRes.flag("ok") {
+        zones := zonesRes.get("result").list()
+        if zones.length > 0 {
+            acctId := zones[0].get("account").text("id")
+            if acctId == "" {
+                return Json { ok: false, status: 500, error: "Cloudflare plugin: could not determine account ID from zone" }
+            }
+            cfSetAccountId(state, acctId)
+            return Json { ok: true, accountId: acctId }
+        }
+    } else if !isCloudflareAuthErr(zonesRes) || isCredentialRejectedErr(zonesRes) {
+        // If /zones returned a hard error (not a missing scope or empty), try /accounts only on scope denial
+        if !isCloudflareAuthErr(zonesRes) {
+            return zonesRes
+        }
+        return zonesRes
+    }
+
+    acctRes := cfGet(state, httpService, "/accounts", Json { per_page: 1 })
+    if acctRes.flag("ok") {
+        accts := acctRes.get("result").list()
+        if accts.length > 0 {
+            acctId := accts[0].text("id")
+            if acctId != "" {
+                cfSetAccountId(state, acctId)
+                return Json { ok: true, accountId: acctId }
+            }
+        }
+    } else {
+        return applyAuthErrorHint(acctRes, "account-scoped resources", "Account · Account Settings:Read")
+    }
+    return makeMissingPermissionErr("account-scoped resources", "Account · Account Settings:Read")
+}
+
+export func resolveZoneName(state: Dict<Json>, httpService: HttpHostServices, zoneId: string) string {
+    res := listZonesRaw(state, httpService)
+    if !res.flag("ok") { return "" }
+    for z in res.rows("items") {
+        if z.text("id") == zoneId { return z.text("name") }
+    }
+    return ""
+}
+
+export func getZoneOptions(state: Dict<Json>, httpService: HttpHostServices) Json {
+    res := listZonesRaw(state, httpService)
+    if !res.flag("ok") { return res }
+    var opts: Json[] = []
+    for z in res.rows("items") {
+        opts.push(Json { id: z.text("id"), label: z.text("name") })
+    }
+    return Json { ok: true, options: opts }
+}
+
+export func getAccessAppOptions(state: Dict<Json>, httpService: HttpHostServices) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    res := cfListPaged(state, httpService, "/accounts/" + cfAccountId + "/access/apps", Json {}, 50, 50)
+    if !res.flag("ok") { return res }
+    var opts: Json[] = []
+    for app in res.rows("items") {
+        id := app.text("id")
+        label := app.text("name") != "" ? app.text("name") : (app.text("domain") != "" ? app.text("domain") : id)
+        opts.push(Json { id, label })
+    }
+    return Json { ok: true, options: opts }
+}
+
+// One list read per parent with Cloudflare's exact refusal semantics.
+export func collectPerParent(
+    parents: Json[],
+    readFn: (parent: Json) => Json,
+    resourceLabel: string,
+    scope: string
+) Json {
+    var results: Json[] = []
+    var answered = 0
+    var denied = false
+    var hasUnclear = false
+    var unclearErr = Json {}
+
+    for parent in parents {
+        part := readFn(parent)
+        if part.flag("ok") {
+            for item in part.rows("items") { results.push(item) }
+            answered = answered + 1
+            continue
+        }
+        if part.flag("incompleteList") || isCredentialRejectedErr(part) {
+            return part
+        }
+        refusal := refusalOf(part)
+        if refusal == "" {
+            return Json {
+                ok: false,
+                status: part.num("status"),
+                error: formatCfErrorObj(part),
+                errors: part.get("errors").present() ? part.get("errors") : jsonValue([])
+            }
+        }
+        if refusal == "denied" { denied = true }
+        if refusal == "unclear" && !hasUnclear {
+            hasUnclear = true
+            unclearErr = part
+        }
+    }
+    if answered == 0 && denied {
+        return makeMissingPermissionErr(resourceLabel, scope)
+    }
+    if answered == 0 && hasUnclear {
+        return unclearErr
+    }
+    return Json { ok: true, items: results }
+}
+
+export func collectPerZone(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    perZone: (zoneId: string, zoneName: string) => Json,
+    resourceLabel: string,
+    scope: string
+) Json {
+    zonesRes := listZonesRaw(state, httpService)
+    if !zonesRes.flag("ok") {
+        return applyAuthErrorHint(zonesRes, "zones", "Zone · Zone:Read")
+    }
+    zones := zonesRes.rows("items")
+    return collectPerParent(
+        zones,
+        (z: Json) => perZone(z.text("id"), z.text("name")),
+        resourceLabel,
+        scope
+    )
+}
+
+export func listPageCheck(val: Json, path: string, key: string) Json {
+    checked := requireListPage(val, "Cloudflare", path, key)
+    if !checked.flag("ok") {
+        return Json { ok: false, incompleteList: true, error: checked.text("error") }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+export func listCapCheck(items: Json[], maxItems: number, path: string) Json {
+    checked := withinListCap(items, maxItems, "Cloudflare", path)
+    if !checked.flag("ok") {
+        return Json { ok: false, incompleteList: true, error: checked.text("error") }
+    }
+    return Json { ok: true }
+}
+
+export func formatIsoDate(msVal: number) string {
+    return substring(isoFromMillis(msVal), 0, 10)
+}
+
+export func formatFixed1(v: number) string {
+    scaled := floor(v * 10 + 0.5)
+    whole := floor(scaled / 10)
+    frac := scaled - whole * 10
+    return "" + whole + "." + frac
+}
+
+export func formatFixed2(v: number) string {
+    scaled := floor(v * 100 + 0.5)
+    whole := floor(scaled / 100)
+    frac := scaled - whole * 100
+    fracStr := frac < 10 ? "0" + frac : "" + frac
+    return "" + whole + "." + fracStr
+}

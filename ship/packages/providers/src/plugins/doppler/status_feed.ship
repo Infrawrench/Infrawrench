@@ -1,0 +1,55 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string { return "https://www.dopplerstatus.com" }
+
+func integrationTypes() string[] {
+    return ["doppler-integration", "doppler-sync"]
+}
+
+func integrationComponents() string[] {
+    return [
+        "Vercel",
+        "Heroku",
+        "AWS Parameter Store",
+        "AWS Secrets Manager",
+        "Azure App Service",
+        "Azure Key Vault",
+        "Azure Dev Ops",
+        "CircleCI",
+        "Codefresh",
+        "Fly.io",
+        "GCP Secret Manager",
+        "GitHub",
+        "Laravel Forge",
+        "Netlify",
+        "Railway",
+        "Render",
+        "AWS IAM Dynamic Secrets",
+        "AWS MySQL Rotation",
+        "AWS User Key Rotation",
+        "SendGrid Rotation",
+        "Twilio Rotation",
+        "Splunk",
+        "Integrations"
+    ]
+}
+
+export func mapDopplerStatusComponent(name: string) Json {
+    if testPattern("^API\\b", "", name) || testPattern("^Dashboard\\b", "", name) {
+        return Json { services: [name], providerWide: true }
+    }
+    if includes(integrationComponents(), name) {
+        return Json { services: [name], resourceTypes: integrationTypes() }
+    }
+    if testPattern("^Cloudflare", "", name) {
+        return Json { services: [name] }
+    }
+    return jsonValue(null)
+}
+
+export func parseDopplerStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapDopplerStatusComponent)
+}

@@ -1,0 +1,115 @@
+import { readJson } from "std/json"
+import { orgRequest } from "../organization"
+import { EmailRecipients } from "../EmailRecipients"
+import { dimensions, dimensionLabel, keyed } from "../dashboard/query/dimensions"
+import { alertDraft, alertInput } from "./alerts"
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { CostTerms } from "./Filters"
+import { field, primary, secondary } from "./Labels"
+
+export func entryRows(email: Json) string[] {
+    var entries: string[] = []
+    for id in email.rows("userIds") { entries.push(Json { id, kind: "member" }.encode()) }
+    for id in email.rows("addresses") { entries.push(Json { id, kind: "address" }.encode()) }
+    return entries
+}
+
+export func emailBody(entries: string[]) Json {
+    var userIds: string[] = []
+    var addresses: string[] = []
+    for entry in entries {
+        item := readJson(entry)
+        if item.text("kind") == "member" { userIds.push(item.text("id")) }
+        else { addresses.push(item.text("id")) }
+    }
+    return Json { userIds, addresses }
+}
+
+export func AlertEditor(org: string, token: string, original: Json, cancel: () => void, save: (job: Json) => void) {
+    var draft = Json {}
+    var percent = ""
+    var amount = ""
+    var invalid = false
+    var owner = ""
+    var members = ""
+    var problem = ""
+    local := org == "" || token == ""
+    var emails: string[] = []
+    key := org + "/alert/" + original.text("id")
+    if owner != key {
+        owner = key
+        draft = alertDraft(original)
+        percent = draft.text("thresholdPercent")
+        amount = draft.get("thresholdAmountCents").present() ? "" + draft.num("thresholdAmountCents")/100 : ""
+        emails = entryRows(draft.get("emailRecipients"))
+        invalid = false
+        problem = ""
+        members = local ? "{}" : ""
+        if !local {
+            spawn (() => {
+                response := orgRequest(org,token,"GET","/alert-email","")
+                if owner == key { members = response }
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col gap-3 p-4 border border-border rounded-xl bg-surface-raised">
+            <h3 class="text-lg font-semibold">Change alert</h3>
+            <p class="text-xs text-on-surface-faint whitespace-normal">Fires when spend on this scope moves past the threshold versus the prior period. Each period fires at most once per watched group.</p>
+            <span class="text-xs text-on-surface-secondary">Name</span>
+            <input id="cost-alert-name" ariaLabel="Name" autoFocus placeholder="e.g. Weekly AWS movement" value={draft.text("name")} class={field()}
+                maxLength={120} onInput={(v) => { draft = draft.set("name",v) }} />
+            <div class="flex items-center gap-2 text-sm">
+                <span>Cadence</span>
+                <select ariaLabel="Cadence" class={field()+" flex-1"} value={draft.text("cadence")} onChange={(v: string) => { draft = draft.set("cadence",v) }}>
+                    <option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option>
+                </select>
+                <span>Direction</span>
+                <select ariaLabel="Direction" class={field()+" flex-1"} value={draft.text("direction")} onChange={(v: string) => { draft = draft.set("direction",v) }}>
+                    <option value="increase">Increases only</option><option value="decrease">Decreases only</option><option value="both">Either direction</option>
+                </select>
+            </div>
+            <div class="flex gap-3 text-xs">
+                <div class="flex-1 flex flex-col gap-1">
+                    <span>Moves at least (%)</span>
+                    <input type="number" min={1} max={10000} ariaLabel="Moves at least (%)" class={field()} value={percent} onInput={(v) => { percent = v }} />
+                </div>
+                <div class="flex-1 flex flex-col gap-1">
+                    <span>And at least (amount)</span>
+                    <input type="number" min={0} step="0.01" ariaLabel="And at least (amount)" class={field()} value={amount} onInput={(v) => { amount = v }} />
+                </div>
+            </div>
+            <p class="text-xs text-on-surface-faint whitespace-normal">Set one or both. With both, a change must clear both. New spend counts as an infinite percent change.</p>
+            <span class="text-xs text-on-surface-secondary">Watch</span>
+            <select ariaLabel="Watch" class={field()} value={draft.text("groupBy")}
+                onChange={(v: string) => { draft = draft.set("groupBy",v).dropKey("groupByTagKey") }}>
+                <option value="">The scope's one total</option>
+                {dimensions().map((dim) => (<option value={dim}>{"Each " + dimensionLabel(dim) + " separately"}</option>))}
+            </select>
+            {keyed(draft.text("groupBy")) ? (
+                <input ariaLabel="Tag key" placeholder="Tag key, e.g. team" class={field()} value={draft.text("groupByTagKey")} onInput={(v) => { draft = draft.set("groupByTagKey",v) }} />
+            ) : null}
+            {draft.text("groupBy") != "" ? <span class="text-xs text-on-surface-faint">Each group is compared to its own prior window and fires its own alert.</span> : null}
+            <CostTerms org={org} token={token} instance={key} rows={draft.get("filters").encode()} label="Scope (all spend when empty)"
+                change={(rows: string, blocked: bool) => { invalid = blocked; draft = draft.set("filters",readJson(rows)) }} />
+            <div class="flex items-center gap-2 text-sm">
+                <input type="checkbox" ariaLabel="Enabled" checked={draft.flag("enabled")} onChange={(v: bool) => { draft = draft.set("enabled",v) }} />
+                <span>Enabled</span>
+            </div>
+            <EmailRecipients instance={key} prefix="change-alert" description="Emailed each time this alert fires, in addition to your alert routing rules." options={members} entries={emails}
+                change={(next: string[]) => { emails = next; draft = draft.set("emailRecipients",emailBody(next)) }} />
+            {problem != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{problem}</span> : null}
+            <div class="flex justify-end gap-2">
+                <button class={secondary()} onClick={cancel}>Cancel</button>
+                <button class={primary()} disabled={invalid} onClick={() => {
+                    if invalid { return }
+                    job := alertInput(draft,percent,amount)
+                    problem = job.text("error")
+                    if problem != "" { return }
+                    if local { problem = costsSignIn(); return }
+                    save(job)
+                }}>Save</button>
+            </div>
+        </div>
+    )
+}

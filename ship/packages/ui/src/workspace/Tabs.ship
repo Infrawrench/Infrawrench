@@ -1,0 +1,60 @@
+import { readJson } from "std/json"
+import { pushPath, replacePath } from "std/router"
+import { uuid } from "std/crypto"
+import {
+    activeTabAfterClose,
+    closeWorkspaceTab,
+    findTab,
+    insertNewTab,
+    moveTab,
+    navigateActiveTab,
+} from "@infrawrench/ship-ui-core/navigation"
+import { droppedTab } from "../components/tabTargets"
+import { GlobalTabBar } from "../components/GlobalTabBar"
+import { Workspace } from "../state/Workspace"
+
+export func WindowTabs(app: Workspace) {
+    return (
+        <GlobalTabBar
+            tabs={app.nav.tabs}
+            activeTabId={app.nav.activeTab}
+            onSelectTab={(tabId: string, path: string) => {
+                app.nav.activeTab = tabId
+                app.nav.route = pushPath(path)
+            }}
+            onCloseTab={(tabId: string) => {
+                nextActive := activeTabAfterClose(app.nav.tabs, tabId, app.nav.activeTab)
+                nextTabs := closeWorkspaceTab(app.nav.tabs, tabId)
+                app.nav.tabs = nextTabs
+                if tabId == app.nav.activeTab {
+                    app.nav.activeTab = nextActive
+                    app.nav.route = replacePath(findTab(nextTabs, nextActive).path)
+                }
+            }}
+            onDropItem={(dragged: string, targetId: string) => {
+                item := readJson(dragged)
+                if item.text("kind") == "tab" {
+                    app.nav.tabs = moveTab(app.nav.tabs,item.text("id"),targetId)
+                    return
+                }
+                target := droppedTab(item,app.session.orgId,app.nav.tabs,app.nav.activeTab)
+                if target.path == "" { return }
+                if target.id == "" {
+                    id := "tab-" + uuid()
+                    app.nav.tabs = insertNewTab(app.nav.tabs,app.nav.activeTab,id,target.path,target.title)
+                    app.nav.activeTab = id
+                } else {
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs,target.id,target.path,target.title)
+                    app.nav.activeTab = target.id
+                }
+                app.nav.route = pushPath(target.path)
+            }}
+            onNewTab={() => {
+                newId := "tab-" + uuid()
+                app.nav.tabs = insertNewTab(app.nav.tabs, app.nav.activeTab, newId, "/home", "Home")
+                app.nav.activeTab = newId
+                app.nav.route = pushPath("/home")
+            }}
+        />
+    )
+}

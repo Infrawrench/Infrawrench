@@ -1,0 +1,271 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { indexOf, substring, len, endsWith } from "std/str"
+import { includes } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { linodeGet, linodePost, pageSize, maxPages } from "./api"
+
+export func splitBucket(bucket: string) Json {
+    i := indexOf(bucket, "/")
+    if i <= 0 || i == len(bucket) - 1 {
+        return Json {
+            ok: false,
+            error: "Linode plugin: bucket reference \"" + bucket + "\" is not region/name"
+        }
+    }
+    return Json {
+        ok: true,
+        region: substring(bucket, 0, i),
+        name: substring(bucket, i + 1, len(bucket))
+    }
+}
+
+func listRaw(cfg: Json, http: HttpHostServices, bucket: string, prefix: string, withDelimiter: bool) Json {
+    sp := splitBucket(bucket)
+    if !sp.flag("ok") { return sp }
+    region := sp.text("region")
+    bName := pathEncode(sp.text("name"))
+    placePath := "/object-storage/buckets/{regionId}/{bucket}/object-list"
+    reqPath := "/object-storage/buckets/" + region + "/" + bName + "/object-list"
+
+    var out: Json[] = []
+    var marker = ""
+    maxP := maxPages()
+    var page = 0
+    for page < maxP {
+        var q = Json { page_size: pageSize() }
+        if prefix != "" { q = q.set("prefix", jsonValue(prefix)) }
+        if withDelimiter { q = q.set("delimiter", jsonValue("/")) }
+        if marker != "" { q = q.set("marker", jsonValue(marker)) }
+
+        res := linodeGet(cfg, http, reqPath, q, Json {})
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Linode", placePath, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        for r in rows { out.push(r) }
+        if !body.flag("is_truncated") {
+            return Json { ok: true, items: out }
+        }
+        var nextM = body.text("next_marker")
+        if nextM == "" && rows.length > 0 {
+            nextM = rows[rows.length - 1].text("name")
+        }
+        if nextM == "" {
+            truncErr := listTruncatedError("Linode", placePath, out.length, 0, 0)
+            return Json { ok: false, error: truncErr.errorMessage(), incompleteList: true }
+        }
+        marker = nextM
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Linode", placePath, out.length, maxP, 0)
+    return Json { ok: false, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func listObjects(cfg: Json, http: HttpHostServices, bucket: string, prefix: string) Json {
+    res := listRaw(cfg, http, bucket, prefix, true)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for o in res.rows("items") {
+        name := o.text("name")
+        if name == prefix { continue }
+        sizeField := o.get("size")
+        isDir := endsWith(name, "/") && (!sizeField.present() || sizeField.kind() == "null")
+        var trimmed = len(name) >= len(prefix) ? substring(name, len(prefix), len(name)) : name
+        if endsWith(trimmed, "/") {
+            trimmed = substring(trimmed, 0, len(trimmed) - 1)
+        }
+        out.push(Json {
+            key: name,
+            name: trimmed != "" ? trimmed : name,
+            size: sizeField.kind() == "number" ? sizeField.asNum() : 0,
+            lastModified: o.text("last_modified"),
+            isDirectory: isDir
+        })
+    }
+    return Json { ok: true, objects: out }
+}
+
+func signedUrl(cfg: Json, http: HttpHostServices, bucket: string, name: string, method: string, contentType: string) Json {
+    sp := splitBucket(bucket)
+    if !sp.flag("ok") { return sp }
+    region := sp.text("region")
+    bName := pathEncode(sp.text("name"))
+    var body = Json {
+        name,
+        method,
+        expires_in: 600
+    }
+    if contentType != "" {
+        body = body.set("content_type", jsonValue(contentType))
+    }
+    res := linodePost(cfg, http, "/object-storage/buckets/" + region + "/" + bName + "/object-url", Json {}, body, Json {})
+    if !res.flag("ok") { return res }
+    url := res.get("body").text("url")
+    if url == "" {
+        return Json { ok: false, error: "Linode did not return a signed URL" }
+    }
+    return Json { ok: true, url }
+}
+
+func sendSignedRequest(
+    cfg: Json,
+    http: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    hasBytes: bool,
+    bodyBytes: Bytes,
+    hasText: bool,
+    bodyText: string
+) Json {
+    caCert := cfg.text("caCert")
+    if http.requestBytes != null || http.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if hasBytes && http.requestBytes != null {
+            res = http.requestBytes(req, bodyBytes)
+        } else if http.request != null {
+            if hasBytes {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            } else if hasText {
+                req = req.set("body", jsonValue(bodyText))
+            }
+            res = http.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, bodyText: "", error: "HTTP request failed for " + url }
+        }
+        status := res.num("status")
+        txt := res.text("body")
+        return Json { ok: status >= 200 && status < 300, status, bodyText: txt }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBytes {
+        reqInput = reqInput.set("bodyBase64", jsonValue(bodyBytes.base64()))
+    } else if hasText {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, bodyText: "", error: "Network error" }
+    }
+    status := res.num("status")
+    b := fromBase64(res.text("bodyBase64"))
+    txt := b.present() ? b.text() : ""
+    return Json { ok: status >= 200 && status < 300, status, bodyText: txt }
+}
+
+export func uploadObject(cfg: Json, http: HttpHostServices, bucket: string, key: string, file: Json) Json {
+    var contentType = ""
+    var data = utf8("")
+    if file.kind() == "object" {
+        contentType = file.text("type") != "" ? file.text("type") : file.text("contentType")
+        if file.text("bodyBase64") != "" {
+            decoded := fromBase64(file.text("bodyBase64"))
+            data = decoded.present() ? decoded : utf8("")
+        } else if file.text("contentBase64") != "" {
+            decoded := fromBase64(file.text("contentBase64"))
+            data = decoded.present() ? decoded : utf8("")
+        } else if file.get("body").kind() == "string" {
+            data = utf8(file.text("body"))
+        } else if file.get("content").kind() == "string" {
+            data = utf8(file.text("content"))
+        }
+    } else if file.kind() == "string" {
+        decoded := fromBase64(file.asText())
+        data = decoded.present() ? decoded : utf8(file.asText())
+    }
+    if contentType == "" { contentType = "application/octet-stream" }
+    urlRes := signedUrl(cfg, http, bucket, key, "PUT", contentType)
+    if !urlRes.flag("ok") { return urlRes }
+
+    putRes := sendSignedRequest(
+        cfg,
+        http,
+        urlRes.text("url"),
+        "PUT",
+        Json { "Content-Type": contentType },
+        true,
+        data,
+        false,
+        ""
+    )
+    if !putRes.flag("ok") {
+        return Json { ok: false, error: "Upload failed: " + putRes.num("status") + " " + putRes.text("bodyText") }
+    }
+    return Json { ok: true }
+}
+
+export func makeFolder(cfg: Json, http: HttpHostServices, bucket: string, key: string) Json {
+    name := endsWith(key, "/") ? key : key + "/"
+    urlRes := signedUrl(cfg, http, bucket, name, "PUT", "application/x-directory")
+    if !urlRes.flag("ok") { return urlRes }
+
+    putRes := sendSignedRequest(
+        cfg,
+        http,
+        urlRes.text("url"),
+        "PUT",
+        Json { "Content-Type": "application/x-directory" },
+        false,
+        utf8(""),
+        true,
+        ""
+    )
+    if !putRes.flag("ok") {
+        return Json { ok: false, error: "Creating the folder failed: " + putRes.num("status") }
+    }
+    return Json { ok: true }
+}
+
+export func deleteObject(cfg: Json, http: HttpHostServices, bucket: string, key: string) Json {
+    if key == "" {
+        return Json { ok: false, error: "Linode plugin: no object was named to delete" }
+    }
+    var names: string[] = []
+    if endsWith(key, "/") {
+        rawRes := listRaw(cfg, http, bucket, key, false)
+        if !rawRes.flag("ok") { return rawRes }
+        for o in rawRes.rows("items") {
+            n := o.text("name")
+            if n != "" { names.push(n) }
+        }
+        if !includes(names, key) { names.push(key) }
+    } else {
+        names.push(key)
+    }
+
+    for name in names {
+        urlRes := signedUrl(cfg, http, bucket, name, "DELETE", "")
+        if !urlRes.flag("ok") { return urlRes }
+        delRes := sendSignedRequest(
+            cfg,
+            http,
+            urlRes.text("url"),
+            "DELETE",
+            Json {},
+            false,
+            utf8(""),
+            false,
+            ""
+        )
+        if !delRes.flag("ok") && delRes.num("status") != 404 {
+            return Json { ok: false, error: "Deleting " + name + " failed: " + delRes.num("status") }
+        }
+    }
+    return Json { ok: true }
+}

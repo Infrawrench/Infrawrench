@@ -1,0 +1,258 @@
+import { httpJson, HttpReply } from "std/http"
+import { includes } from "std/collections"
+import { buildAad } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { sqlExec } from "std/sql"
+import { Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, jsonError } from "./types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { hasCapacity } from "./capacity"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { consoleFlags, peerPanes, peerStubs, queried, shownLinks, withEditor } from "./resource_consoles"
+import { sshOfferOf } from "./ssh_offer"
+import { terraformTypes } from "./terraform"
+
+// Everything a resource's page shows.
+
+func kindOf(plugin: Plugin, typeId: string) Json {
+    for kind in plugin.resourceTypes { if kind.text("id") == typeId { return kind } }
+    return Json {}
+}
+
+func offers(client: PluginClient, name: string) bool {
+    if client.capabilities == null { return false }
+    all := client.capabilities
+    return all.has(name)
+}
+
+// What was typed or minted for the resource and kept here: a provider's list
+// never says a password again.
+func storedSecrets(services: ApiServices, resourceId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[resource detail]", "SELECT * FROM secret_field_states WHERE resource_id = $1", [jsonValue(resourceId)]) {
+        key := row.text("field_key")
+        if row.text("resolution_kind") != "literal" {
+            out.push(Json { fieldKey: key, resolution: Json {
+                kind: "output-ref",
+                sourcePluginId: row.text("source_plugin_id"), sourceResourceTypeId: row.text("source_resource_type_id"),
+                sourceResourceId: row.text("source_resource_id"), sourceAccountId: row.text("source_account_id"),
+                outputKey: row.text("source_output_key")
+            } })
+            continue
+        }
+        var value = ""
+        if row.text("encrypted_value") != "" && row.text("value_iv") != "" {
+            opened := openSecret(row.text("encrypted_value"), row.text("value_iv"), services.encryptionKey, buildAad("secretField", resourceId + ":" + key, "value"))
+            if opened.problem != "" { eprintln("[resource detail] Could not read " + key + " of " + resourceId + ": " + opened.problem) }
+            value = opened.text
+        }
+        out.push(Json { fieldKey: key, resolution: Json { kind: "plaintext", value } })
+    }
+    return out
+}
+
+func withSecrets(resource: Json, stored: Json[]) Json {
+    var states: Json[] = resource.rows("secretStates")
+    var had: string[] = []
+    for state in states { had.push(state.text("fieldKey")) }
+    for state in stored { if !includes(had, state.text("fieldKey")) { states.push(state) } }
+    return resource.set("secretStates", jsonValue(states))
+}
+
+func storedInstance(row: Json) Json {
+    var out = Json {
+        id: row.get("id"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), accountId: row.get("account_id"), displayName: row.get("display_name"),
+        fields: jsonColumn(row, "fields_json").merge(Json {}),
+        resolvedOutputs: jsonColumn(row, "outputs_json").merge(Json {}),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+    if row.text("external_id") != "" { out = out.set("externalId", row.get("external_id")) }
+    if row.text("parent_resource_id") != "" { out = out.set("parentResourceId", row.get("parent_resource_id")) }
+    return out
+}
+
+func now(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+// Whoever opens the page sees what the provider says now, so it is kept.
+func keep(services: ApiServices, orgId: string, accountId: string, pluginId: string, typeId: string, live: Json) void {
+    outputs := live.get("resolvedOutputs").kind() == "object" ? live.get("resolvedOutputs") : Json {}
+    fields := live.get("fields").kind() == "object" ? live.get("fields") : Json {}
+    match sqlExec(
+        services.db,
+        "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json, parent_resource_id, last_synced_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, last_synced_at = excluded.last_synced_at, updated_at = excluded.last_synced_at, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id",
+        [
+            live.get("id"), jsonValue(orgId), jsonValue(accountId), jsonValue(pluginId), jsonValue(typeId),
+            live.text("externalId") != "" ? live.get("externalId") : jsonValue(null), live.get("displayName"),
+            jsonValue(fields.encode()), jsonValue(outputs.encode()),
+            live.text("parentResourceId") != "" ? live.get("parentResourceId") : jsonValue(null), now(services)
+        ]
+    ) {
+        ok(_) => {},
+        err(e) => { eprintln("[resource detail] Could not save " + live.text("id") + ": " + e.message) },
+    }
+}
+
+func tileFields(kind: Json) Json[] {
+    var out: Json[] = []
+    for f in kind.rows("fields") { if f.flag("showcase") { out.push(Json { key: f.get("key"), label: f.get("label") }) } }
+    return out
+}
+
+// The types listed under this one: its children and, on the account's own
+// page, everything that has no parent.
+func childKinds(plugin: Plugin, typeId: string) Json[] {
+    var root = ""
+    for kind in plugin.resourceTypes { if root == "" && kind.flag("accountRoot") && kind.text("parentTypeId") == "" { root = kind.text("id") } }
+    var out: Json[] = []
+    for kind in plugin.resourceTypes {
+        child := kind.text("parentTypeId") == typeId
+        top := !child && root == typeId && kind.text("parentTypeId") == "" && kind.text("id") != typeId
+        if !child && !top { continue }
+        var one = Json { id: kind.get("id"), displayName: kind.get("displayName"), pluralDisplayName: kind.get("pluralDisplayName"), showcase: tileFields(kind), supportsCreate: kind.flag("supportsCreate") }
+        if kind.text("iconKey") != "" { one = one.set("iconKey", kind.get("iconKey")) }
+        if kind.flag("supportsUpdate") { one = one.set("fields", kind.get("fields")) }
+        out.push(top ? one.set("topLevel", jsonValue(true)) : one)
+    }
+    return out
+}
+
+func childrenOf(client: PluginClient, kinds: Json[], schema: Json, pluginId: string, accountId: string, resourceId: string) Json[] {
+    var whole: string[] = []
+    for table in schema.rows("childTables") { whole.push(table.text("typeId")) }
+    var out: Json[] = []
+    for kind in kinds {
+        listed := client.listResources(kind.text("id"), accountId)
+        if !replyOk(listed) { continue }
+        for r in replyJson(listed).list() {
+            belongs := kind.flag("topLevel") ? r.text("parentResourceId") == "" : r.text("parentResourceId") == resourceId
+            if !belongs { continue }
+            var fields = r.get("fields").kind() == "object" ? r.get("fields") : Json {}
+            // A table needs every field; a tile only what it shows.
+            if !includes(whole, kind.text("id")) {
+                var few = Json {}
+                for f in kind.rows("showcase") { if includes(fields.keys(), f.text("key")) { few = few.set(f.text("key"), fields.get(f.text("key"))) } }
+                fields = few
+            }
+            var one = Json { id: r.get("id"), displayName: r.get("displayName"), resourceTypeId: kind.get("id"), pluginId, accountId, fields }
+            if client.renderSidebarItem != null {
+                side := client.renderSidebarItem
+                status := side(r).get("status")
+                if status.present() { one = one.set("status", status) }
+            }
+            out.push(one)
+        }
+    }
+    return out
+}
+
+func editable(kind: Json) Json[] {
+    var out: Json[] = []
+    for f in kind.rows("fields") {
+        if f.get("editable").kind() == "boolean" && !f.flag("editable") { continue }
+        if includes(["secret", "association"], f.text("kind")) { continue }
+        var one = Json { key: f.get("key"), label: f.get("label"), kind: f.get("kind"), required: f.flag("required") }
+        if f.text("description") != "" { one = one.set("description", f.get("description")) }
+        if f.get("enumValues").present() { one = one.set("enumValues", f.get("enumValues")) }
+        out.push(one)
+    }
+    return out
+}
+
+func scheduled(kind: Json) bool {
+    for part in ["fields", "outputs"] { for f in kind.rows(part) { if f.text("schedule") == "cron" { return true } } }
+    return false
+}
+
+func chartsHere(kind: Json, client: PluginClient) bool {
+    if kind.flag("supportsMetrics") && client.fetchMetricSeries != null { return true }
+    for link in kind.rows("peerIntegrations") { if link.flag("exposeMetricsToParent") { return true } }
+    return false
+}
+
+export func storedRow(services: ApiServices, orgId: string, pluginId: string, typeId: string, resourceId: string) Json {
+    return findRow(
+        services.db,
+        "SELECT * FROM resources WHERE id = $1 AND organization_id = $2 AND plugin_id = $3 AND resource_type_id = $4 AND deleted_at IS NULL",
+        [jsonValue(resourceId), jsonValue(orgId), jsonValue(pluginId), jsonValue(typeId)]
+    ).row
+}
+
+// `row` is what is stored of it, or an empty object. A resource reached
+// through another one's credentials (`peer`) is never stored.
+export func resourceDetail(services: ApiServices, orgId: string, plugin: Plugin, client: PluginClient, typeId: string, resourceId: string, accountId: string, row: Json, peer: bool, panes: bool) HttpReply {
+    pluginId := plugin.manifest.text("id")
+    known := row.text("id") != ""
+    listed := client.listResources(typeId, accountId)
+    if !replyOk(listed) { eprintln("[resource detail] " + pluginId + " could not list " + typeId + ": " + replyError(listed)) }
+    var live = Json {}
+    if replyOk(listed) { for r in replyJson(listed).list() { if r.text("id") == resourceId { live = r } } }
+    var resource = Json {}
+    if live.text("id") != "" {
+        resource = peer ? live : withSecrets(live, storedSecrets(services, resourceId))
+        if !peer { keep(services, orgId, accountId, pluginId, typeId, live) }
+    } else if known && replyOk(listed) && row.text("last_synced_at") != "" {
+        // It was there at the last sync, so someone removed it elsewhere.
+        match sqlExec(services.db, "UPDATE resources SET deleted_at = $1 WHERE id = $2 AND organization_id = $3", [now(services), jsonValue(resourceId), jsonValue(orgId)]) {
+            ok(_) => {},
+            err(e) => { eprintln("[resource detail] Could not mark " + resourceId + " as gone: " + e.message) },
+        }
+        return jsonError(404, "Resource not found")
+    } else if known {
+        resource = withSecrets(storedInstance(row), storedSecrets(services, resourceId))
+    } else {
+        return jsonError(404, "Resource not found")
+    }
+
+    kind := kindOf(plugin, typeId)
+    seen := queried(services, plugin, client, typeId, resourceId, accountId, resource)
+    var shown = seen.resource
+    if client.enrichDetail != null {
+        enrich := client.enrichDetail
+        enriched := enrich(shown)
+        if replyOk(enriched) && replyJson(enriched).kind() == "object" { shown = replyJson(enriched) }
+    }
+    page := client.renderDetail(shown)
+    if !replyOk(page) { return jsonError(500, replyError(page) != "" ? replyError(page) : "This resource's page could not be drawn") }
+    schema := withEditor(replyJson(page).kind() == "object" ? replyJson(page) : Json {}, plugin, typeId, seen)
+    fields := shown.get("fields").kind() == "object" ? shown.get("fields") : Json {}
+    links := shownLinks(plugin, typeId, fields)
+    kinds := childKinds(plugin, typeId)
+    var none: Json[] = []
+    canEdit := client.updateResource != null && kind.flag("supportsUpdate")
+    container := resource.get("resolvedOutputs").text("containerId")
+    versions := offers(client, "listSecretVersions") && offers(client, "accessSecretVersion") && offers(client, "addSecretVersion") && offers(client, "modifySecretVersion")
+
+    return httpJson(200, Json {
+        detailSchema: schema,
+        childResources: childrenOf(client, kinds, schema, pluginId, accountId, resourceId),
+        childTypes: kinds,
+        pluginId,
+        pluginLogoSvg: plugin.manifest.text("logoSvg"),
+        resourceId,
+        accountId,
+        resourceTypeId: typeId,
+        peerPanes: panes ? peerPanes(services, plugin, client, typeId, resourceId, accountId, links, fields) : none,
+        peerIntegrationStubs: panes ? none : peerStubs(services, links),
+        canDelete: client.deleteResource != null && !(kind.get("supportsDelete").kind() == "boolean" && !kind.flag("supportsDelete")),
+        canEdit,
+        editableFields: canEdit ? editable(kind) : none,
+        credentialFormats: offers(client, "exportCredential") ? kind.rows("credentialFormats") : none,
+        supportsTerraformExport: includes(terraformTypes(plugin), typeId),
+        hasManifestEditor: schema.get("manifestEditor").present() && offers(client, "getManifest"),
+        hasSecretVersions: schema.get("secretVersions").present() && versions,
+        resourceDisplayName: resource.get("displayName"),
+        resourceTypeLabel: kind.text("displayName") != "" ? kind.text("displayName") : "Resource",
+        resourceFields: fields,
+        hasStorageBrowser: schema.get("storageBrowser").present(),
+        hasArtifactRegistry: schema.get("artifactRegistry").present() && offers(client, "listArtifacts"),
+        hasDockerActions: plugin.manifest.get("dockerDriver").present(),
+        containerId: container != "" ? container : resource.text("externalId"),
+        storageBucketName: schema.get("storageBrowser").text("bucketName"),
+        supportsMetrics: chartsHere(kind, client),
+        schedulable: kind.get("lifecycle").present() && client.invokeAction != null,
+        hasSchedule: scheduled(kind),
+        hasCapacityRunway: hasCapacity(pluginId, typeId)
+    }.merge(consoleFlags(plugin, client, typeId, schema, fields)).merge(sshOfferOf(plugin, client, typeId, shown, schema)))
+}

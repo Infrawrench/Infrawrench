@@ -1,0 +1,123 @@
+import { jsonField, jsonArrayItems } from "std/json"
+import { now, isoMillis } from "std/time"
+import { floor, round, parseNumber } from "std/math"
+import { WorkflowRunRow } from "@infrawrench/ship-ui-core/models"
+
+func triggerLabel(kind: string) string {
+    if kind == "manual" { return "Manual" }
+    if kind == "cron" { return "Schedule" }
+    if kind == "git" { return "Git push" }
+    if kind == "budget" { return "Budget" }
+    if kind == "api" { return "API" }
+    return kind
+}
+
+export func elapsedLabel(start: string) string {
+    ms := isoMillis(start)
+    if ms != ms { return "—" }
+    seconds := round((now() - ms) / 1000)
+    if seconds < 60 { return "just now" }
+    minutes := round(seconds / 60)
+    if minutes < 60 { return "" + minutes + "m ago" }
+    hours := round(minutes / 60)
+    if hours < 24 { return "" + hours + "h ago" }
+    return "" + round(hours / 24) + "d ago"
+}
+
+export func durationLabel(run: WorkflowRunRow) string {
+    if run.status == "running" || run.status == "pending" { return "in progress" }
+    ms := parseNumber(run.duration)
+    if ms != ms || ms < 0 { return "—" }
+    if ms < 1000 { return "" + round(ms) + "ms" }
+    if ms < 60000 {
+        tenths := round(ms / 100)
+        whole := floor(tenths / 10)
+        return "" + whole + "." + (tenths - whole * 10) + "s"
+    }
+    total := round(ms / 1000)
+    minutes := floor(total / 60)
+    seconds := total - minutes * 60
+    return "" + minutes + "m " + (seconds < 10 ? "0" : "") + seconds + "s"
+}
+
+export func WorkflowOutcome(run: WorkflowRunRow) {
+    logs := jsonArrayItems(run.logs)
+    message := jsonField(run.error,"message")
+    return (
+        <div class="flex flex-col text-[11px] leading-[18px] font-mono">
+            {logs.length == 0 && run.error == "" && run.output == "" ? <span class="text-on-surface-muted">This run logged nothing.</span> : <div />}
+            {logs.map((entry) => (
+                <span class={jsonField(entry,"level") == "error" ? "text-danger whitespace-normal" : jsonField(entry,"level") == "warn" ? "text-warning whitespace-normal" : "text-on-surface whitespace-normal"}>{jsonField(entry,"message")}</span>
+            ))}
+            {run.error != "" ? <span class="text-danger whitespace-normal">{"Error: " + (message == "" ? run.error : message)}</span> : <div />}
+            {run.output != "" ? <span class="pt-2 text-on-surface-secondary whitespace-normal">{run.output}</span> : <div />}
+        </div>
+    )
+}
+
+func visibleHistory(rows: WorkflowRunRow[], all: bool) WorkflowRunRow[] {
+    var list: WorkflowRunRow[] = []
+    for row in rows {
+        if list.length < 10 || all { list.push(row) }
+    }
+    return list
+}
+
+export func WorkflowHistory(workflow: string, rows: WorkflowRunRow[], current: string, live: bool) {
+    var previous = ""
+    var collapsed = false
+    var showAll = false
+    var expanded = ""
+    if previous != workflow {
+        previous = workflow
+        // Keep the user’s collapsed history preference across selections.
+        expanded = ""
+        showAll = false
+    }
+    visible := visibleHistory(rows,showAll)
+    return (
+        <div class="flex flex-col shrink-0 border-t border-border text-xs">
+            <button ariaExpanded={!collapsed} class="w-full px-3 py-1.5 flex items-center gap-2 text-on-surface-secondary" onClick={() => { collapsed = !collapsed }}>
+                <icon name={collapsed ? "chevron-right" : "chevron-down"} class="size-3" />
+                <span class="font-semibold">Run history</span>
+                <span class="text-on-surface-muted">{(rows.length >= 50 ? "(latest " : "(") + rows.length + ")"}</span>
+            </button>
+            {!collapsed ? (
+                <div class="max-h-48 flex flex-col overflow-y-auto">
+                    {rows.length == 0 ? (
+                        <span class="px-3 pb-2 text-on-surface-muted">{live ? "The first run is in progress. Its logs are streaming above." : "No runs yet. Press Run, or wait for this workflow’s trigger to fire."}</span>
+                    ) : (
+                        <div class="flex items-center shrink-0 px-3 py-1 border-b border-border text-[10px] leading-4 tracking-wide opacity-50">
+                            <span class="flex-1">STATUS</span>
+                            <span class="flex-1">STARTED</span>
+                            <span class="flex-1">DURATION</span>
+                            <span class="flex-1">TRIGGER</span>
+                            <div class="w-36" />
+                        </div>
+                    )}
+                    {visible.map((row) => (
+                        <div class="flex flex-col shrink-0 border-b border-border">
+                            <div class={row.id == current ? "flex items-center px-3 py-1 bg-surface-raised" : "flex items-center px-3 py-1"}>
+                                <span class={row.status == "success" ? "flex-1 text-success" : row.status == "failed" || row.status == "failure" ? "flex-1 text-danger" : row.status == "running" || row.status == "pending" ? "flex-1 text-warning" : "flex-1 text-on-surface-secondary"}>{row.status}</span>
+                                <span class="flex-1 text-on-surface-secondary">{elapsedLabel(row.startedAt)}</span>
+                                <span class="flex-1 text-on-surface-secondary">{durationLabel(row)}</span>
+                                <span class="flex-1 text-on-surface-secondary">{triggerLabel(row.triggerSource)}</span>
+                                <div class="w-36 flex justify-end">
+                                    {row.id == current ? (
+                                        <span class="text-on-surface-muted">{live ? "streaming above" : "shown above"}</span>
+                                    ) : (
+                                        <button ariaExpanded={expanded == row.id} class="px-2 py-0.5 rounded bg-surface-overlay" onClick={() => { expanded = expanded == row.id ? "" : row.id }}>{expanded == row.id ? "Hide logs" : "Logs"}</button>
+                                    )}
+                                </div>
+                            </div>
+                            {expanded == row.id && row.id != current ? (
+                                <div class="px-3 py-2 max-h-40 overflow-y-auto bg-surface-inset"><WorkflowOutcome run={row} /></div>
+                            ) : <div />}
+                        </div>
+                    ))}
+                    {rows.length > 10 ? <button class="shrink-0 px-3 py-2 text-on-surface-secondary" onClick={() => { showAll = !showAll }}>{showAll ? "Show fewer" : "Show " + (rows.length - 10) + " more"}</button> : <div />}
+                </div>
+            ) : <div />}
+        </div>
+    )
+}

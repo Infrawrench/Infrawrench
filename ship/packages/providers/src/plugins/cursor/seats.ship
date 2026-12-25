@@ -1,0 +1,166 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { ceil, min, max, finite, parseNumber } from "std/math"
+import { dict } from "std/collections"
+import { isoDay } from "./api"
+import {
+    defaultStandardSeatPrice,
+    defaultPremiumSeatPrice,
+    isPaidSeat,
+    seatTier
+} from "./cost_data"
+
+export func seatProduct() string { return "Cursor" }
+export func minSeatWindowDays() number { return 30 }
+export func maxSeatWindowDays() number { return 90 }
+
+func standardListNote() string { return "cursor.com/pricing, 2026-10 (Teams, billed monthly)" }
+func premiumListNote() string { return "cursor.com/docs/account/teams/members, 2026-10 (Teams, billed monthly)" }
+
+export func seatWindowDays(lookbackDays: number) number {
+    wanted := finite(lookbackDays) ? ceil(lookbackDays) : minSeatWindowDays()
+    return min(maxSeatWindowDays(), max(minSeatWindowDays(), wanted))
+}
+
+func differsFromDefault(raw: string, fallback: number) bool {
+    trimmed := trim(raw)
+    if trimmed == "" { return false }
+    value := parseNumber(trimmed)
+    return finite(value) && value >= 0 && value != fallback
+}
+
+export func configuredSeatPrices(credentials: Json) Json {
+    return Json {
+        standard: differsFromDefault(credentials.text("seatPriceMonthly"), defaultStandardSeatPrice()),
+        premium: differsFromDefault(credentials.text("premiumSeatPriceMonthly"), defaultPremiumSeatPrice())
+    }
+}
+
+func rowDay(row: Json) string {
+    if row.text("day") != "" { return row.text("day") }
+    dateVal := row.get("date")
+    if dateVal.kind() == "number" && finite(dateVal.asNum()) {
+        return isoDay(dateVal.asNum())
+    }
+    return ""
+}
+
+export func memberEvidence(rows: Json[]) Json {
+    evidence := dict<Json>()
+    for row in rows {
+        email := toLower(trim(row.text("email")))
+        day := rowDay(row)
+        if email == "" || day == "" { continue }
+        cur := evidence.getOr(email, Json { firstDay: day, lastActiveDay: null })
+        var firstDay = cur.text("firstDay")
+        if day < firstDay { firstDay = day }
+        var lastActive = cur.get("lastActiveDay")
+        if row.get("isActive").kind() == "boolean" && row.flag("isActive") {
+            if !lastActive.present() || day > lastActive.asText() {
+                lastActive = jsonValue(day)
+            }
+        }
+        evidence.put(email, Json { firstDay, lastActiveDay: lastActive })
+    }
+    var out = Json {}
+    for k in evidence.keys() {
+        out = out.set(k, evidence.getOr(k, Json {}))
+    }
+    return out
+}
+
+func isAdminMember(member: Json) bool {
+    role := toLower(member.text("role"))
+    return role == "owner" || role == "free-owner"
+}
+
+func seatPriceFor(tier: string, pricing: Json, configured: Json, enterprise: bool) Json {
+    premium := tier == "premium"
+    isConfigured := premium ? configured.flag("premium") : configured.flag("standard")
+    if isConfigured {
+        return Json {
+            monthly: premium ? pricing.num("premiumMonthly") : pricing.num("standardMonthly"),
+            currency: "USD",
+            source: "configured"
+        }
+    }
+    if enterprise { return jsonValue(null) }
+    return Json {
+        monthly: premium ? defaultPremiumSeatPrice() : defaultStandardSeatPrice(),
+        currency: "USD",
+        source: "list-price",
+        note: premium ? premiumListNote() : standardListNote()
+    }
+}
+
+export func buildCursorSeats(input: Json) Json[] {
+    members := input.rows("members")
+    usage := input.rows("usage")
+    windowStartDay := input.text("windowStartDay")
+    windowDays := input.num("windowDays")
+    pricing := input.get("pricing")
+    configured := input.get("configured")
+    enterprise := input.flag("enterprise")
+
+    var current: Json[] = []
+    var paid: Json[] = []
+    var admins = 0
+    for m in members {
+        if m.flag("isRemoved") { continue }
+        current.push(m)
+        if isPaidSeat(m) { paid.push(m) }
+        if isAdminMember(m) { admins = admins + 1 }
+    }
+
+    evidence := memberEvidence(usage)
+    var out: Json[] = []
+    for member in paid {
+        email := toLower(trim(member.text("email")))
+        idTrim := trim(member.text("id"))
+        memberId := idTrim != "" ? idTrim : email
+        if memberId == "" { continue }
+        tier := seatTier(member, pricing) == "premium" ? "premium" : "standard"
+        ev := email != "" ? evidence.get(email) : jsonValue(null)
+        hasEv := ev.kind() == "object"
+
+        var blocker = ""
+        if !enterprise {
+            blocker = "Cursor's API removes members on Enterprise plans only; remove them from the Members page of the team dashboard."
+        } else if paid.length <= 1 {
+            blocker = "Cursor keeps at least one paid member on the team."
+        } else if isAdminMember(member) && admins <= 1 {
+            blocker = "This is the team's only admin, and Cursor keeps at least one."
+        }
+
+        nameTrim := trim(member.text("name"))
+        activity := hasEv ? Json {
+            basis: "usage-window",
+            lastActiveAt: ev.get("lastActiveDay"),
+            windowDays,
+            source: "Cursor daily usage (editor, agent, Tab or Bugbot activity)"
+        } : Json {
+            basis: "none",
+            lastActiveAt: null,
+            source: "No daily usage reported for this member yet"
+        }
+        assignedAt := hasEv && ev.text("firstDay") > windowStartDay ? jsonValue(ev.text("firstDay")) : jsonValue(null)
+        removalNote := blocker != "" ? blocker : "Removes the member from the team. A member who used credits this cycle keeps the seat billed until the cycle ends."
+
+        out.push(Json {
+            memberId,
+            name: nameTrim != "" ? jsonValue(nameTrim) : jsonValue(null),
+            email: email != "" ? jsonValue(email) : jsonValue(null),
+            product: seatProduct(),
+            category: "ai-coding",
+            seatType: tier == "premium" ? "Premium" : "Standard",
+            price: seatPriceFor(tier, pricing, configured, enterprise),
+            activity,
+            assignedAt,
+            removable: blocker == "",
+            removalNote,
+            downgrade: null,
+            resource: Json { resourceTypeId: "team-member", externalId: memberId }
+        })
+    }
+    return out
+}

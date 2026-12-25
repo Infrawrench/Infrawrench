@@ -1,0 +1,79 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { jsonValue } from "std/json"
+import { compatible, compact } from "@infrawrench/ship-agents/policy/document"
+import { AgentContext, exclusive, rows, save, unavailable, notify } from "./context"
+import { settings, accessSettings, policyValue } from "./settings"
+import { sessionRow, completed, logStep } from "./sessions"
+import { endpoint, run, success } from "./transport"
+import { applyPolicy, policyFailure } from "./commands/policy"
+
+func savePolicy(ctx: AgentContext, row: Json, policy: Json, pending: bool) bool {
+    return save(ctx,sql`UPDATE ${AgentSession} SET t3_policy_json=${policyValue(policy)},
+        t3_policy_restart_pending=${pending}, updated_at=datetime('now')
+        WHERE id=${row.get("id")} AND surface='t3-code'`)
+}
+
+export func decision(row: Json, policy: Json, restart: bool) Json {
+    access := accessSettings(row)
+    if !compatible(policy,access.text("tool"),access.text("t3Access")) {
+        return Json { outcome: "skipped",message: "The policy does not fit this server." }
+    }
+    installed := compact(access.get("t3Policy")).equivalent(compact(policy))
+    if installed && !(restart && row.num("t3_policy_restart_pending") != 0) { return Json { outcome: "unchanged" } }
+    if !completed(row) { return Json { outcome: "setting-up" } }
+    return Json { outcome: restart ? "applied" : "installed" }
+}
+
+export func applyOne(ctx: AgentContext, id: string, policy: Json, restart: bool) Json {
+    row := sessionRow(ctx,id)
+    if row.text("surface") != "t3-code" || row.text("vm_resource_id") == "" { return Json { error: "Agent session not found." } }
+    step := decision(row,policy,restart)
+    outcome := step.text("outcome")
+    if outcome == "skipped" || outcome == "unchanged" { return step }
+    if outcome == "setting-up" {
+        if !savePolicy(ctx,row,policy,false) { return unavailable() }
+        return step
+    }
+    config := endpoint(ctx,row,false)
+    if config.text("error") != "" { return config }
+    notify(ctx,"Applying the T3 Code policy on " + row.text("project_name") + "…")
+    result := run(ctx,config,applyPolicy(policy,restart),300000)
+    if !success(result) {
+        message := result.text("error") != "" ? result.text("error") : policyFailure(result.num("code"))
+        if result.num("code") == 5 && !savePolicy(ctx,row,policy,true) { return unavailable() }
+        logStep(ctx,id,"Could not apply the T3 Code policy: " + message,"")
+        return Json { error: message }
+    }
+    if !savePolicy(ctx,row,policy,!restart) { return unavailable() }
+    verb := policy.present() ? (restart ? "Applied" : "Installed") : "Removed"
+    next := restart ? " and restarted T3 Code." : policy.present() ?
+        ". It applies when T3 Code next restarts." : ". T3 Code keeps enforcing it until it next restarts."
+    logStep(ctx,id,verb + " the T3 Code policy" + next,"")
+    return step
+}
+
+export func rollout(ctx: AgentContext, input: Json) Json {
+    id := input.text("sessionId")
+    if input.get("restart").kind() != "boolean" || (input.get("sessionId").exists() && (input.get("sessionId").kind() != "string" || id == "")) {
+        return Json { error: "Choose a server to update." }
+    }
+    current := settings(ctx)
+    if current.text("error") != "" { return current }
+    policy := current.get("t3Policy").present() ? current.get("t3Policy") : jsonValue(null)
+    records := rows(ctx,sql`SELECT id, project_name FROM ${AgentSession}
+        WHERE surface='t3-code' AND vm_resource_id IS NOT NULL AND (${id}='' OR id=${id})`)
+    if !records.present() { return unavailable() }
+    // An operation has one approval dialog. Finish each host's review
+    // before moving to the next one so decisions cannot cross servers.
+    var servers: Json[] = []
+    for record in records.list() {
+        sessionId := record.text("id")
+        result := exclusive(ctx,sessionId,() => applyOne(ctx,sessionId,policy,input.flag("restart")))
+        item := Json { sessionId,projectName: record.text("project_name") }
+        if result.text("error") != "" {
+            servers.push(item.merge(Json { outcome: "failed",message: result.text("error") }))
+        } else { servers.push(item.merge(result)) }
+    }
+    return Json { servers }
+}

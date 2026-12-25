@@ -1,0 +1,67 @@
+import { levelKey } from "./scoreDraft"
+import { map } from "std/collections"
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { toLower } from "std/str"
+import { setText, withItem, addItem, indexed, serviceInput, serviceLimit } from "./form"
+
+func nextKey(name: string, levels: string[]) string {
+    return levelKey(name,map(levels,(row: string) => jsonField(row,"key")))
+}
+
+func Level(index: number, item: string, levels: string[], limit: number, busy: bool, edit: (v: string) => void) {
+    n := index + 1
+    label := "Level " + n
+    id := "score-level-" + n
+    color := jsonField(item,"color")
+    return (
+        <div class="flex items-center gap-2 shrink-0">
+            <div class="flex flex-col min-w-0 flex-1">
+                <input id={id + "-name"} ariaLabel={label + " name"} placeholder="Gold" class={serviceInput()} maxLength={limit} readOnly={busy}
+                    value={jsonField(item,"name")} onInput={(v: string) => { edit(setText(item,"name",v)) }}
+                    onBlur={() => {
+                        if !busy && jsonField(item,"key") == "" { edit(setText(item,"key",nextKey(jsonField(item,"name"),levels))) }
+                    }} />
+            </div>
+            <div class="flex flex-col w-32">
+                <input id={id + "-key"} ariaLabel={label + " key"} placeholder="key" class={serviceInput() + " font-mono"} maxLength={40} readOnly={busy}
+                    value={jsonField(item,"key")} onInput={(v: string) => { edit(setText(item,"key",toLower(v))) }} />
+            </div>
+            <div class="flex flex-col w-20">
+                <input type="number" id={id + "-min"} ariaLabel={label + " minimum score"} class={serviceInput()} min={0} max={100} readOnly={busy}
+                    value={jsonField(item,"minScore")} onInput={(v: string) => { edit(setText(item,"minScore",v)) }} />
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+                <input type="color" id={id + "-color"} ariaLabel={label + " colour"} disabled={busy} class="h-8 w-8 rounded border border-border bg-surface-sunken"
+                    value={color == "" ? "#9aa4ad" : color} onChange={(v: string) => { edit(setText(item,"color",v)) }} />
+                {color != "" ? (
+                    <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken" ariaLabel={"Clear level " + n + " colour"}
+                        disabled={busy} onClick={() => { edit(jsonSet(item,"color","null")) }}>Clear</button>
+                ) : null}
+            </div>
+            <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken" ariaLabel={"Remove level " + n}
+                disabled={busy} onClick={() => { edit("") }}>Remove</button>
+        </div>
+    )
+}
+
+export func Levels(draft: string, busy: bool, change: (v: string) => void) {
+    levels := jsonSubArray(draft,"levels")
+    rows := indexed(levels)
+    return (
+        <div class="flex flex-col shrink-0" role="group" ariaLabel="Levels">
+            <div class="flex items-center justify-between mb-1">
+                <span class="text-xs font-medium text-on-surface-secondary">Levels</span>
+                <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50"
+                    disabled={busy || rows.length >= serviceLimit(draft,"maxLevels")}
+                    onClick={() => { change(jsonSet(draft,"levels",addItem(jsonField(draft,"levels"),"{\"key\":\"\",\"name\":\"\",\"minScore\":\"100\",\"color\":null}"))) }}>Add level</button>
+            </div>
+            <span class="text-xs text-on-surface-faint mb-1.5 whitespace-normal">Name, key, minimum score (0 to 100) and colour. A service reaches the highest level whose minimum its score meets.</span>
+            <div class="flex flex-col gap-1.5 overflow-x-auto">
+                {rows.map((row) => (
+                    <Level index={row.index} item={row.data} levels={levels} limit={serviceLimit(draft,"levelNameMaxLength")} busy={busy}
+                        edit={(v: string) => { change(withItem(draft,"levels",row.index,v)) }} />
+                ))}
+            </div>
+        </div>
+    )
+}

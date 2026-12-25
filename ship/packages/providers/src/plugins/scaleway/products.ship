@@ -1,0 +1,1003 @@
+import { jsonValue } from "std/json"
+import { trim, join, startsWith, contains, toLower } from "std/str"
+import { round } from "std/math"
+import { pathEncode, externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    scwGet,
+    scwPost,
+    scwPut,
+    scwPatch,
+    scwDelete,
+    scwListAll,
+    scwFanOut,
+    makeResourceBase,
+    splitScoped,
+    splitTags,
+    parseNumOr
+} from "./api"
+
+func projectQuery(projectId: string) string {
+    return projectId != "" ? "?project_id=" + pathEncode(projectId) : ""
+}
+
+// ── Load Balancer (zonal) ────────────────────────────────────────────────────
+
+export func mapLb(lb: Json, zone: string, accountId: string) Json {
+    lbZone := lb.text("zone") != "" ? lb.text("zone") : zone
+    var ips: string[] = []
+    var ipv4 = ""
+    var ipv6 = ""
+    for ipObj in lb.rows("ip") {
+        addr := ipObj.text("ip_address")
+        if addr == "" { continue }
+        ips.push(addr)
+        if !contains(addr, ":") && ipv4 == "" { ipv4 = addr }
+        if contains(addr, ":") && ipv6 == "" { ipv6 = addr }
+    }
+    var tags: string[] = []
+    for t in lb.rows("tags") { tags.push(t.asText()) }
+    fields := Json {
+        name: lb.text("name"),
+        description: lb.text("description"),
+        zone: lbZone,
+        "type": lb.text("type"),
+        status: lb.text("status"),
+        ipAddresses: join(ips, ", "),
+        frontendCount: lb.num("frontend_count"),
+        backendCount: lb.num("backend_count"),
+        privateNetworkCount: lb.num("private_network_count"),
+        sslCompatibilityLevel: lb.text("ssl_compatibility_level"),
+        tags: join(tags, ", ")
+    }
+    return makeResourceBase(
+        accountId,
+        "load-balancer",
+        lbZone + "/" + lb.text("id"),
+        lb.text("name"),
+        fields,
+        Json { ipv4, ipv6 },
+        lb.text("created_at"),
+        lb.text("updated_at")
+    )
+}
+
+export func listLoadBalancers(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    zones: string[],
+    accountId: string
+) Json {
+    return scwFanOut(zones, "load balancers", (zone: string) => {
+        res := scwListAll(
+            secretKey,
+            http,
+            "/lb/v1/zones/" + zone + "/lbs" + projectQuery(projectId),
+            "lbs",
+            "page_size",
+            false
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for lb in res.rows("items") {
+            out.push(mapLb(lb, zone, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func loadBalancerCreateConfig(
+    secretKey: string,
+    http: HttpHostServices,
+    zoneOpts: Json[]
+) Json {
+    var options: Json[] = []
+    res := scwGet(secretKey, http, "/lb/v1/zones/fr-par-1/lb-types")
+    if res.flag("ok") {
+        for t in res.get("body").rows("lb_types") {
+            if t.text("stock_status") == "out_of_stock" { continue }
+            tName := t.text("name")
+            desc := t.text("description")
+            options.push(Json {
+                id: tName,
+                label: desc != "" ? tName + " · " + desc : tName
+            })
+        }
+    }
+    if options.length == 0 {
+        options = [
+            Json { id: "LB-S", label: "LB-S" },
+            Json { id: "LB-GP-M", label: "LB-GP-M" },
+            Json { id: "LB-GP-L", label: "LB-GP-L" }
+        ]
+    }
+    var defaultType = options[0].text("id")
+    for opt in options {
+        if opt.text("id") == "LB-S" {
+            defaultType = "LB-S"
+            break
+        }
+    }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json {
+                key: "zone",
+                label: "Zone",
+                kind: "region-picker",
+                required: true,
+                regions: zoneOpts,
+                defaultValue: "fr-par-1"
+            },
+            Json {
+                key: "type",
+                label: "Type",
+                kind: "select",
+                required: true,
+                options,
+                defaultValue: defaultType
+            },
+            Json {
+                key: "assignIpv6",
+                label: "Public IPv6",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "IPv4 only" },
+                    Json { id: "true", label: "IPv4 and IPv6" }
+                ]
+            }
+        ]
+    }
+}
+
+export func createLoadBalancer(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    zone := fields.text("zone") != "" ? fields.text("zone") : "fr-par-1"
+    var body = Json {
+        name: fields.text("name"),
+        description: fields.text("description"),
+        "type": fields.text("type") != "" ? fields.text("type") : "LB-S",
+        assign_flexible_ip: true,
+        assign_flexible_ipv6: fields.text("assignIpv6") == "true",
+        ip_ids: [],
+        tags: []
+    }
+    if projectId != "" { body = body.set("project_id", jsonValue(projectId)) }
+    res := scwPost(secretKey, http, "/lb/v1/zones/" + zone + "/lbs", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapLb(res.get("body"), zone, accountId) }
+}
+
+export func updateLoadBalancer(
+    secretKey: string,
+    http: HttpHostServices,
+    current: Json,
+    fields: Json
+) Json {
+    scoped := splitScoped(current.text("id"))
+    if !scoped.flag("ok") { return scoped }
+    zone := scoped.text("location")
+    id := scoped.text("id")
+    curFields := current.get("fields")
+    name := fields.get("name").exists() ? fields.text("name") : curFields.text("name")
+    description := fields.get("description").exists() ? fields.text("description") : curFields.text("description")
+    tagsRaw := fields.get("tags").exists() ? fields.text("tags") : curFields.text("tags")
+    var sslLevel = fields.text("sslCompatibilityLevel")
+    if sslLevel == "" { sslLevel = curFields.text("sslCompatibilityLevel") }
+    if sslLevel == "" { sslLevel = "ssl_compatibility_level_intermediate" }
+    body := Json {
+        name,
+        description,
+        tags: splitTags(tagsRaw),
+        ssl_compatibility_level: sslLevel
+    }
+    res := scwPut(secretKey, http, "/lb/v1/zones/" + zone + "/lbs/" + id, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapLb(res.get("body"), zone, current.text("accountId")) }
+}
+
+export func deleteLoadBalancer(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwDelete(
+        secretKey,
+        http,
+        "/lb/v1/zones/" + scoped.text("location") + "/lbs/" + scoped.text("id") + "?release_ip=false"
+    )
+}
+
+// ── Private Networks (regional, VPC v2) ─────────────────────────────────────
+
+export func mapPrivateNetwork(pn: Json, region: string, accountId: string) Json {
+    pnRegion := pn.text("region") != "" ? pn.text("region") : region
+    var subnets: string[] = []
+    for s in pn.rows("subnets") {
+        sub := s.text("subnet")
+        if sub != "" { subnets.push(sub) }
+    }
+    var tags: string[] = []
+    for t in pn.rows("tags") { tags.push(t.asText()) }
+    fields := Json {
+        name: pn.text("name"),
+        region: pnRegion,
+        subnets: join(subnets, ", "),
+        vpcId: pn.text("vpc_id"),
+        dhcpEnabled: pn.flag("dhcp_enabled"),
+        tags: join(tags, ", ")
+    }
+    return makeResourceBase(
+        accountId,
+        "private-network",
+        pnRegion + "/" + pn.text("id"),
+        pn.text("name"),
+        fields,
+        Json { privateNetworkId: pn.text("id") },
+        pn.text("created_at"),
+        pn.text("updated_at")
+    )
+}
+
+export func listPrivateNetworks(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    regions: string[],
+    accountId: string
+) Json {
+    return scwFanOut(regions, "private networks", (region: string) => {
+        res := scwListAll(
+            secretKey,
+            http,
+            "/vpc/v2/regions/" + region + "/private-networks" + projectQuery(projectId),
+            "private_networks",
+            "page_size",
+            false
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for pn in res.rows("items") {
+            out.push(mapPrivateNetwork(pn, region, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func createPrivateNetwork(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    region := fields.text("region") != "" ? fields.text("region") : "fr-par"
+    var body = Json {
+        name: fields.text("name"),
+        tags: [],
+        subnets: splitTags(fields.text("subnets")),
+        default_route_propagation_enabled: false
+    }
+    if projectId != "" { body = body.set("project_id", jsonValue(projectId)) }
+    res := scwPost(secretKey, http, "/vpc/v2/regions/" + region + "/private-networks", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapPrivateNetwork(res.get("body"), region, accountId) }
+}
+
+export func renamePrivateNetwork(
+    secretKey: string,
+    http: HttpHostServices,
+    current: Json,
+    fields: Json
+) Json {
+    scoped := splitScoped(current.text("id"))
+    if !scoped.flag("ok") { return scoped }
+    name := fields.text("name")
+    if name == "" { return Json { ok: true, item: current } }
+    region := scoped.text("location")
+    id := scoped.text("id")
+    res := scwPatch(
+        secretKey,
+        http,
+        "/vpc/v2/regions/" + region + "/private-networks/" + id,
+        Json { name }
+    )
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapPrivateNetwork(res.get("body"), region, current.text("accountId")) }
+}
+
+export func deletePrivateNetwork(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwDelete(
+        secretKey,
+        http,
+        "/vpc/v2/regions/" + scoped.text("location") + "/private-networks/" + scoped.text("id")
+    )
+}
+
+// ── Serverless Containers (regional, v1) ────────────────────────────────────
+
+export func mapContainer(c: Json, region: string, accountId: string) Json {
+    cRegion := c.text("region") != "" ? c.text("region") : region
+    pubEp := c.text("public_endpoint")
+    endpoint := pubEp != "" ? (startsWith(pubEp, "http") ? pubEp : "https://" + pubEp) : ""
+    memBytes := c.num("memory_limit_bytes")
+    mvcpu := c.num("mvcpu_limit")
+    fields := Json {
+        name: c.text("name"),
+        region: cRegion,
+        status: c.text("status"),
+        image: c.text("image"),
+        minScale: c.num("min_scale"),
+        maxScale: c.num("max_scale"),
+        memoryMb: memBytes > 0 ? round(memBytes / 1000000) : 0,
+        vcpu: mvcpu > 0 ? mvcpu / 1000 : 0,
+        port: c.num("port"),
+        privacy: c.text("privacy"),
+        errorMessage: c.text("error_message"),
+        namespaceId: c.text("namespace_id")
+    }
+    return makeResourceBase(
+        accountId,
+        "serverless-container",
+        cRegion + "/" + c.text("id"),
+        c.text("name"),
+        fields,
+        Json { endpoint },
+        c.text("created_at"),
+        c.text("updated_at")
+    )
+}
+
+export func listContainers(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    regions: string[],
+    accountId: string
+) Json {
+    return scwFanOut(regions, "serverless containers", (region: string) => {
+        res := scwListAll(
+            secretKey,
+            http,
+            "/containers/v1/regions/" + region + "/containers" + projectQuery(projectId),
+            "containers",
+            "page_size",
+            false
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for c in res.rows("items") {
+            out.push(mapContainer(c, region, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func updateContainer(
+    secretKey: string,
+    http: HttpHostServices,
+    current: Json,
+    fields: Json
+) Json {
+    scoped := splitScoped(current.text("id"))
+    if !scoped.flag("ok") { return scoped }
+    region := scoped.text("location")
+    id := scoped.text("id")
+    var body = Json {}
+    if fields.text("image") != "" { body = body.set("image", jsonValue(fields.text("image"))) }
+    if fields.text("minScale") != "" { body = body.set("min_scale", jsonValue(parseNumOr(fields.get("minScale"), 0))) }
+    if fields.text("maxScale") != "" { body = body.set("max_scale", jsonValue(parseNumOr(fields.get("maxScale"), 0))) }
+    if fields.text("memoryMb") != "" { body = body.set("memory_limit_bytes", jsonValue(parseNumOr(fields.get("memoryMb"), 0) * 1000000)) }
+    if fields.text("vcpu") != "" { body = body.set("mvcpu_limit", jsonValue(round(parseNumOr(fields.get("vcpu"), 0) * 1000))) }
+    if fields.text("port") != "" { body = body.set("port", jsonValue(parseNumOr(fields.get("port"), 0))) }
+    if body.keys().length == 0 { return Json { ok: true, item: current } }
+    res := scwPatch(secretKey, http, "/containers/v1/regions/" + region + "/containers/" + id, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapContainer(res.get("body"), region, current.text("accountId")) }
+}
+
+export func redeployContainer(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwPost(
+        secretKey,
+        http,
+        "/containers/v1/regions/" + scoped.text("location") + "/containers/" + scoped.text("id") + "/redeploy",
+        Json {}
+    )
+}
+
+export func deleteContainer(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwDelete(
+        secretKey,
+        http,
+        "/containers/v1/regions/" + scoped.text("location") + "/containers/" + scoped.text("id")
+    )
+}
+
+// ── Serverless Functions (regional, v1beta1) ────────────────────────────────
+
+export func mapFunction(fn: Json, region: string, accountId: string) Json {
+    fRegion := fn.text("region") != "" ? fn.text("region") : region
+    domainName := fn.text("domain_name")
+    fields := Json {
+        name: fn.text("name"),
+        region: fRegion,
+        status: fn.text("status"),
+        runtime: fn.text("runtime"),
+        handler: fn.text("handler"),
+        minScale: fn.num("min_scale"),
+        maxScale: fn.num("max_scale"),
+        memoryMb: fn.num("memory_limit"),
+        privacy: fn.text("privacy"),
+        errorMessage: fn.text("error_message"),
+        namespaceId: fn.text("namespace_id")
+    }
+    return makeResourceBase(
+        accountId,
+        "serverless-function",
+        fRegion + "/" + fn.text("id"),
+        fn.text("name"),
+        fields,
+        Json { endpoint: domainName != "" ? "https://" + domainName : "" },
+        fn.text("created_at"),
+        fn.text("updated_at")
+    )
+}
+
+export func listFunctions(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    regions: string[],
+    accountId: string
+) Json {
+    return scwFanOut(regions, "serverless functions", (region: string) => {
+        res := scwListAll(
+            secretKey,
+            http,
+            "/functions/v1beta1/regions/" + region + "/functions" + projectQuery(projectId),
+            "functions",
+            "page_size",
+            false
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for fn in res.rows("items") {
+            out.push(mapFunction(fn, region, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func updateFunction(
+    secretKey: string,
+    http: HttpHostServices,
+    current: Json,
+    fields: Json
+) Json {
+    scoped := splitScoped(current.text("id"))
+    if !scoped.flag("ok") { return scoped }
+    region := scoped.text("location")
+    id := scoped.text("id")
+    var body = Json {}
+    if fields.text("minScale") != "" { body = body.set("min_scale", jsonValue(parseNumOr(fields.get("minScale"), 0))) }
+    if fields.text("maxScale") != "" { body = body.set("max_scale", jsonValue(parseNumOr(fields.get("maxScale"), 0))) }
+    if fields.text("memoryMb") != "" { body = body.set("memory_limit", jsonValue(parseNumOr(fields.get("memoryMb"), 0))) }
+    if fields.text("handler") != "" { body = body.set("handler", jsonValue(fields.text("handler"))) }
+    if body.keys().length == 0 { return Json { ok: true, item: current } }
+    res := scwPatch(secretKey, http, "/functions/v1beta1/regions/" + region + "/functions/" + id, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapFunction(res.get("body"), region, current.text("accountId")) }
+}
+
+export func deployFunction(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwPost(
+        secretKey,
+        http,
+        "/functions/v1beta1/regions/" + scoped.text("location") + "/functions/" + scoped.text("id") + "/deploy",
+        Json {}
+    )
+}
+
+export func deleteFunction(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwDelete(
+        secretKey,
+        http,
+        "/functions/v1beta1/regions/" + scoped.text("location") + "/functions/" + scoped.text("id")
+    )
+}
+
+// ── Container Registry namespaces (regional) ────────────────────────────────
+
+export func mapRegistryNamespace(ns: Json, region: string, accountId: string) Json {
+    nsRegion := ns.text("region") != "" ? ns.text("region") : region
+    rawSize := ns.num("size")
+    sizeGb := rawSize > 0 ? round((rawSize / 1000000000) * 100) / 100 : 0
+    fields := Json {
+        name: ns.text("name"),
+        region: nsRegion,
+        description: ns.text("description"),
+        status: ns.text("status"),
+        isPublic: ns.flag("is_public"),
+        imageCount: ns.num("image_count"),
+        sizeGb
+    }
+    return makeResourceBase(
+        accountId,
+        "registry-namespace",
+        nsRegion + "/" + ns.text("id"),
+        ns.text("name"),
+        fields,
+        Json { endpoint: ns.text("endpoint") },
+        ns.text("created_at"),
+        ns.text("updated_at")
+    )
+}
+
+export func listRegistryNamespaces(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    regions: string[],
+    accountId: string
+) Json {
+    return scwFanOut(regions, "registry namespaces", (region: string) => {
+        res := scwListAll(
+            secretKey,
+            http,
+            "/registry/v1/regions/" + region + "/namespaces" + projectQuery(projectId),
+            "namespaces",
+            "page_size",
+            false
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for ns in res.rows("items") {
+            out.push(mapRegistryNamespace(ns, region, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func createRegistryNamespace(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    region := fields.text("region") != "" ? fields.text("region") : "fr-par"
+    var body = Json {
+        name: fields.text("name"),
+        description: fields.text("description"),
+        is_public: fields.text("isPublic") == "true"
+    }
+    if projectId != "" { body = body.set("project_id", jsonValue(projectId)) }
+    res := scwPost(secretKey, http, "/registry/v1/regions/" + region + "/namespaces", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapRegistryNamespace(res.get("body"), region, accountId) }
+}
+
+export func updateRegistryNamespace(
+    secretKey: string,
+    http: HttpHostServices,
+    current: Json,
+    fields: Json
+) Json {
+    scoped := splitScoped(current.text("id"))
+    if !scoped.flag("ok") { return scoped }
+    region := scoped.text("location")
+    id := scoped.text("id")
+    var body = Json {}
+    if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+    if fields.get("isPublic").exists() { body = body.set("is_public", jsonValue(fields.text("isPublic") == "true")) }
+    if body.keys().length == 0 { return Json { ok: true, item: current } }
+    res := scwPatch(secretKey, http, "/registry/v1/regions/" + region + "/namespaces/" + id, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapRegistryNamespace(res.get("body"), region, current.text("accountId")) }
+}
+
+export func deleteRegistryNamespace(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwDelete(
+        secretKey,
+        http,
+        "/registry/v1/regions/" + scoped.text("location") + "/namespaces/" + scoped.text("id")
+    )
+}
+
+// ── Secret Manager (regional) ────────────────────────────────────────────────
+
+export func mapSecret(s: Json, region: string, accountId: string) Json {
+    sRegion := s.text("region") != "" ? s.text("region") : region
+    pathVal := s.text("path") != "" ? s.text("path") : "/"
+    fields := Json {
+        name: s.text("name"),
+        region: sRegion,
+        path: pathVal,
+        "type": s.text("type"),
+        status: s.text("status"),
+        versionCount: s.num("version_count"),
+        description: s.text("description"),
+        protected: s.flag("protected"),
+        managed: s.flag("managed"),
+        updatedAt: s.text("updated_at")
+    }
+    return makeResourceBase(
+        accountId,
+        "secret",
+        sRegion + "/" + s.text("id"),
+        s.text("name"),
+        fields,
+        Json {},
+        s.text("created_at"),
+        s.text("updated_at")
+    )
+}
+
+export func listSecrets(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    regions: string[],
+    accountId: string
+) Json {
+    return scwFanOut(regions, "secrets", (region: string) => {
+        res := scwListAll(
+            secretKey,
+            http,
+            "/secret-manager/v1beta1/regions/" + region + "/secrets" + projectQuery(projectId),
+            "secrets",
+            "page_size",
+            false
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for s in res.rows("items") {
+            out.push(mapSecret(s, region, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func deleteSecret(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return scwDelete(
+        secretKey,
+        http,
+        "/secret-manager/v1beta1/regions/" + scoped.text("location") + "/secrets/" + scoped.text("id")
+    )
+}
+
+// ── Domains & DNS (global) ───────────────────────────────────────────────────
+
+func zoneFqdn(z: Json) string {
+    sub := z.text("subdomain")
+    dom := z.text("domain")
+    return sub != "" ? sub + "." + dom : dom
+}
+
+export func mapDnsZone(z: Json, accountId: string) Json {
+    fqdn := zoneFqdn(z)
+    var nsList: string[] = []
+    for n in z.rows("ns") { nsList.push(n.asText()) }
+    ns := join(nsList, ", ")
+    fields := Json {
+        name: fqdn,
+        domain: z.text("domain"),
+        subdomain: z.text("subdomain"),
+        status: z.text("status"),
+        nameservers: ns,
+        message: z.text("message")
+    }
+    return makeResourceBase(
+        accountId,
+        "dns-zone",
+        fqdn,
+        fqdn,
+        fields,
+        Json { nameservers: ns },
+        z.text("updated_at"),
+        z.text("updated_at")
+    )
+}
+
+export func mapDnsRecord(r: Json, zone: string, accountId: string) Json {
+    rName := r.text("name")
+    rType := r.text("type")
+    fqdn := rName != "" ? rName + "." + zone : zone
+    ttlVal := r.get("ttl").kind() == "number" ? r.num("ttl") : 3600
+    var fields = Json {
+        name: rName != "" ? rName : "@",
+        "type": rType,
+        content: r.text("data"),
+        ttl: ttlVal,
+        comment: r.text("comment"),
+        zoneName: zone
+    }
+    if r.get("priority").kind() == "number" && r.num("priority") != 0 {
+        fields = fields.set("priority", r.get("priority"))
+    }
+    return makeResourceBase(
+        accountId,
+        "dns-record",
+        zone + "/" + r.text("id"),
+        rType + " " + fqdn,
+        fields,
+        Json {},
+        "",
+        ""
+    ).set("parentResourceId", jsonValue(accountId + ":dns-zone:" + zone))
+}
+
+func listZonesRaw(secretKey: string, projectId: string, http: HttpHostServices) Json {
+    return scwListAll(
+        secretKey,
+        http,
+        "/domain/v2beta1/dns-zones" + projectQuery(projectId),
+        "dns_zones",
+        "page_size",
+        false
+    )
+}
+
+export func listDnsZones(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    accountId: string
+) Json {
+    res := listZonesRaw(secretKey, projectId, http)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for z in res.rows("items") {
+        out.push(mapDnsZone(z, accountId))
+    }
+    return Json { ok: true, status: 200, items: out }
+}
+
+export func listDnsRecords(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    accountId: string
+) Json {
+    zRes := listZonesRaw(secretKey, projectId, http)
+    if !zRes.flag("ok") { return zRes }
+    var fqdns: string[] = []
+    for z in zRes.rows("items") {
+        fqdns.push(zoneFqdn(z))
+    }
+    return scwFanOut(fqdns, "DNS records", (zone: string) => {
+        rRes := scwListAll(
+            secretKey,
+            http,
+            "/domain/v2beta1/dns-zones/" + pathEncode(zone) + "/records",
+            "records",
+            "page_size",
+            false
+        )
+        if !rRes.flag("ok") { return rRes }
+        var out: Json[] = []
+        for r in rRes.rows("items") {
+            if r.text("type") == "SOA" { continue }
+            out.push(mapDnsRecord(r, zone, accountId))
+        }
+        return Json { ok: true, status: 200, items: out }
+    })
+}
+
+export func scwDnsRecordTypes() string[] {
+    return [
+        "A", "AAAA", "CNAME", "TXT", "SRV", "TLSA", "MX",
+        "NS", "PTR", "CAA", "ALIAS", "LOC", "SVCB", "HTTPS"
+    ]
+}
+
+export func dnsRecordCreateConfig(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    parentResourceId: string
+) Json {
+    var fields: Json[] = []
+    if parentResourceId == "" {
+        var options: Json[] = []
+        zRes := listZonesRaw(secretKey, projectId, http)
+        if zRes.flag("ok") {
+            for z in zRes.rows("items") {
+                fqdn := zoneFqdn(z)
+                options.push(Json { id: fqdn, label: fqdn })
+            }
+        }
+        var zField = Json {
+            key: "zoneName",
+            label: "Zone",
+            kind: "select",
+            required: true,
+            options
+        }
+        if options.length > 0 {
+            zField = zField.set("defaultValue", jsonValue(options[0].text("id")))
+        }
+        fields.push(zField)
+    }
+    var typeOptions: Json[] = []
+    for t in scwDnsRecordTypes() {
+        typeOptions.push(Json { id: t, label: t })
+    }
+    fields.push(Json {
+        key: "type",
+        label: "Record Type",
+        kind: "select",
+        required: true,
+        options: typeOptions,
+        defaultValue: "A"
+    })
+    fields.push(Json {
+        key: "name",
+        label: "Name",
+        kind: "text",
+        required: false,
+        description: "Relative to the zone, e.g. www. Leave empty for the zone apex"
+    })
+    fields.push(Json { key: "content", label: "Value", kind: "text", required: true })
+    fields.push(Json {
+        key: "ttl",
+        label: "TTL",
+        kind: "number",
+        required: false,
+        defaultValue: "3600",
+        minValue: 60
+    })
+    fields.push(Json {
+        key: "priority",
+        label: "Priority",
+        kind: "number",
+        required: false,
+        showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] }
+    })
+    return Json { fields }
+}
+
+func recordBody(fields: Json, current: Json) Json {
+    curFields := current.kind() == "object" ? current.get("fields") : Json {}
+    pick := (k: string) => {
+        if fields.get(k).exists() { return fields.text(k) }
+        return curFields.text(k)
+    }
+    rawName := pick("name")
+    rType := pick("type")
+    ttlRaw := pick("ttl")
+    prioRaw := pick("priority")
+    return Json {
+        name: rawName == "@" ? "" : rawName,
+        "type": rType != "" ? rType : "A",
+        data: pick("content"),
+        ttl: ttlRaw != "" ? parseNumOr(jsonValue(ttlRaw), 3600) : 3600,
+        priority: prioRaw != "" ? parseNumOr(jsonValue(prioRaw), 0) : 0
+    }
+}
+
+func patchRecords(secretKey: string, http: HttpHostServices, zone: string, changes: Json[]) Json {
+    return scwPatch(
+        secretKey,
+        http,
+        "/domain/v2beta1/dns-zones/" + pathEncode(zone) + "/records",
+        Json {
+            changes,
+            return_all_records: false,
+            disallow_new_zone_creation: true
+        }
+    )
+}
+
+export func createDnsRecord(
+    secretKey: string,
+    http: HttpHostServices,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    zone := fields.text("zoneName") != "" ?
+        fields.text("zoneName") :
+        (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+    if zone == "" {
+        return Json { ok: false, error: "Scaleway plugin: a DNS zone is required to create a record" }
+    }
+    rec := recordBody(fields, jsonValue(null))
+    res := patchRecords(secretKey, http, zone, [Json { add: Json { records: [rec] } }])
+    if !res.flag("ok") { return res }
+    records := res.get("body").rows("records")
+    var created = jsonValue(null)
+    for r in records {
+        if r.text("type") == rec.text("type") && r.text("data") == rec.text("data") {
+            created = r
+            break
+        }
+    }
+    if !created.present() && records.length > 0 {
+        created = records[0]
+    }
+    if !created.present() {
+        return Json { ok: false, error: "Scaleway plugin: the DNS API returned no record" }
+    }
+    return Json { ok: true, item: mapDnsRecord(created, zone, accountId) }
+}
+
+export func updateDnsRecord(
+    secretKey: string,
+    http: HttpHostServices,
+    current: Json,
+    fields: Json
+) Json {
+    scoped := splitScoped(current.text("id"))
+    if !scoped.flag("ok") { return scoped }
+    zone := scoped.text("location")
+    id := scoped.text("id")
+    rec := recordBody(fields, current)
+    res := patchRecords(secretKey, http, zone, [Json { set: Json { id, records: [rec] } }])
+    if !res.flag("ok") { return res }
+    records := res.get("body").rows("records")
+    if records.length > 0 {
+        return Json { ok: true, item: mapDnsRecord(records[0], zone, current.text("accountId")) }
+    }
+    return Json { ok: true, item: current }
+}
+
+export func deleteDnsRecord(secretKey: string, http: HttpHostServices, resourceId: string) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    return patchRecords(
+        secretKey,
+        http,
+        scoped.text("location"),
+        [Json { "delete": Json { id: scoped.text("id") } }]
+    )
+}
+
+export func createDnsZone(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    body := Json {
+        domain: toLower(trim(fields.text("domain"))),
+        subdomain: toLower(trim(fields.text("subdomain"))),
+        project_id: projectId
+    }
+    res := scwPost(secretKey, http, "/domain/v2beta1/dns-zones", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapDnsZone(res.get("body"), accountId) }
+}
+
+export func deleteDnsZone(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    resourceId: string
+) Json {
+    zone := externalIdOf(resourceId)
+    qs := projectId != "" ? "?project_id=" + pathEncode(projectId) : ""
+    return scwDelete(secretKey, http, "/domain/v2beta1/dns-zones/" + pathEncode(zone) + qs)
+}

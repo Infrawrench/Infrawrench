@@ -1,0 +1,274 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, contains, toLower } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { gcpPost, gcpPaginatePlain } from "./api"
+
+var cachedPredefinedRoles: Json[] = []
+var cachedPredefinedRolesAt: number = 0
+
+func isBasicRole(roleId: string) bool {
+    return roleId == "roles/owner" || roleId == "roles/editor" || roleId == "roles/viewer"
+}
+
+export func jitGrantName(grantId: string) Json {
+    matches := findMatches("[a-z0-9]+", "", toLower(grantId)).list()
+    var parts: string[] = []
+    for m in matches {
+        g := m.list()
+        if g.length > 0 && g[0].asText() != "" { parts.push(g[0].asText()) }
+    }
+    compact := join(parts, "")
+    if compact == "" {
+        return Json { ok: false, error: "jitGrantName: empty grant id" }
+    }
+    trimmed := len(compact) > 48 ? substring(compact, 0, 48) : compact
+    return Json { ok: true, name: "iw-jit-" + trimmed }
+}
+
+func crmUrl(project: string, op: string) string {
+    return "https://cloudresourcemanager.googleapis.com/v3/projects/" + encodeUrlComponent(project) + ":" + op
+}
+
+export func expiryExpression(expiresAtRaw: Json) string {
+    var iso = ""
+    if expiresAtRaw.kind() == "string" {
+        iso = expiresAtRaw.asText()
+    } else if expiresAtRaw.kind() == "number" {
+        iso = isoFromMillis(expiresAtRaw.asNum())
+    }
+    m := findMatches("^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2})", "", iso).list()
+    if m.length > 0 && m[0].list().length > 1 {
+        iso = m[0].list()[1].asText() + "Z"
+    }
+    return "request.time < timestamp(\"" + iso + "\")"
+}
+
+func memberFor(principal: Json) string {
+    id := principal.text("id")
+    if testPattern("^(user|group|serviceAccount|domain):", "", id) { return id }
+    prefix := principal.text("kind") == "group" ? "group:" : "user:"
+    return prefix + id
+}
+
+export func listGcpJitScopes(ctx: Json, httpService: HttpHostServices) Json {
+    project := ctx.text("project")
+    res := gcpPaginatePlain(ctx, httpService, "https://cloudresourcemanager.googleapis.com/v1/projects", "projects", Json { filter: "lifecycleState:ACTIVE" })
+    if !res.flag("ok") {
+        return Json { ok: true, scopes: [Json { id: project, name: project, description: project }] }
+    }
+    var scopes: Json[] = []
+    var hasOwn = false
+    for p in res.rows("items") {
+        pid := p.text("projectId")
+        if pid == "" { continue }
+        if pid == project { hasOwn = true }
+        pName := p.text("name") != "" ? p.text("name") : pid
+        pNum := p.text("projectNumber")
+        desc := pNum != "" ? pid + " (" + pNum + ")" : pid
+        scopes.push(Json { id: pid, name: pName, description: desc })
+    }
+    if !hasOwn {
+        scopes.push(Json { id: project, name: project, description: project })
+    }
+    return Json { ok: true, scopes: sorted(scopes, (a: Json, b: Json) => compareText(a.text("name"), b.text("name"))) }
+}
+
+export func listGcpJitRoles(ctx: Json, httpService: HttpHostServices, scopeId: string) Json {
+    if cachedPredefinedRoles.length == 0 || now() - cachedPredefinedRolesAt > 3600000 {
+        preRes := gcpPaginatePlain(ctx, httpService, "https://iam.googleapis.com/v1/roles", "roles", Json { pageSize: "1000" })
+        if !preRes.flag("ok") { return preRes }
+        cachedPredefinedRoles = preRes.rows("items")
+        cachedPredefinedRolesAt = now()
+    }
+    customRes := gcpPaginatePlain(ctx, httpService, "https://iam.googleapis.com/v1/projects/" + encodeUrlComponent(scopeId) + "/roles", "roles", Json { pageSize: "1000" })
+    var combined: Json[] = []
+    if customRes.flag("ok") {
+        for r in customRes.rows("items") { combined.push(r) }
+    }
+    for r in cachedPredefinedRoles { combined.push(r) }
+
+    var out: Json[] = []
+    for r in combined {
+        rName := r.text("name")
+        if rName == "" || r.flag("deleted") || r.text("stage") == "DISABLED" { continue }
+        if isBasicRole(rName) { continue }
+        title := r.text("title") != "" ? r.text("title") : rName
+        desc := r.text("description") != "" ? rName + ": " + r.text("description") : rName
+        priv := testPattern("admin|owner|\\.editor$", "i", rName)
+        out.push(Json { id: rName, name: title, description: desc, privileged: priv })
+    }
+    return Json { ok: true, roles: sorted(out, (a: Json, b: Json) => compareText(a.text("name"), b.text("name"))) }
+}
+
+export func resolveGcpJitPrincipal(identity: Json) Json {
+    email := toLower(trim(identity.text("email")))
+    if email == "" { return jsonValue(null) }
+    name := identity.text("name") != "" ? identity.text("name") : email
+    return Json { id: "user:" + email, name, kind: "user", email }
+}
+
+func getIamPolicy(ctx: Json, httpService: HttpHostServices, project: string) Json {
+    return gcpPost(ctx, httpService, crmUrl(project, "getIamPolicy"), Json {
+        options: Json { requestedPolicyVersion: 3 }
+    })
+}
+
+export func listGcpJitPrincipals(ctx: Json, httpService: HttpHostServices, query: string) Json {
+    polRes := getIamPolicy(ctx, httpService, ctx.text("project"))
+    if !polRes.flag("ok") { return polRes }
+    policy := polRes.get("data")
+    needle := toLower(trim(query))
+    var seen: Dict<Json> = dict<Json>()
+    for b in policy.rows("bindings") {
+        for mVal in b.rows("members") {
+            m := mVal.asText()
+            matched := findMatches("^(user|group):(.+)$", "", m).list()
+            if matched.length == 0 || matched[0].list().length < 3 { continue }
+            kindStr := matched[0].list()[1].asText()
+            email := matched[0].list()[2].asText()
+            if needle != "" && !contains(toLower(email), needle) { continue }
+            seen.put(m, Json {
+                id: m,
+                name: email,
+                kind: kindStr == "group" ? "group" : "user",
+                email
+            })
+        }
+    }
+    return Json { ok: true, principals: sorted(seen.values(), (a: Json, b: Json) => compareText(a.text("name"), b.text("name"))) }
+}
+
+func isOursBinding(binding: Json, roleId: string, title: string) bool {
+    return binding.text("role") == roleId && binding.get("condition").text("title") == title
+}
+
+export func grantGcpJitAccess(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    roleId := spec.text("roleId")
+    if isBasicRole(roleId) {
+        return Json {
+            ok: false,
+            error: roleId + " is a basic role, and Google Cloud does not allow IAM Conditions on basic roles. Pick a predefined or custom role instead."
+        }
+    }
+    titleRes := jitGrantName(spec.text("grantId"))
+    if !titleRes.flag("ok") { return titleRes }
+    title := titleRes.text("name")
+    member := memberFor(spec.get("principal"))
+    expr := expiryExpression(spec.get("expiresAt"))
+    scopeId := spec.text("scopeId")
+    reason := spec.text("reason")
+    rawDesc := "Infrawrench just-in-time access" + (reason != "" ? ": " + reason : "")
+    desc := len(rawDesc) > 256 ? substring(rawDesc, 0, 256) : rawDesc
+
+    var attempt = 0
+    for attempt < 5 {
+        polRes := getIamPolicy(ctx, httpService, scopeId)
+        if !polRes.flag("ok") { return polRes }
+        var policy = polRes.get("data")
+        bindings := policy.rows("bindings")
+        var changed = false
+        var found = false
+        var newBindings: Json[] = []
+        for b in bindings {
+            if !found && isOursBinding(b, roleId, title) {
+                found = true
+                var members: string[] = []
+                for m in b.rows("members") { members.push(m.asText()) }
+                hasMember := includes(members, member)
+                sameExpr := b.get("condition").text("expression") == expr
+                if hasMember && sameExpr {
+                    newBindings.push(b)
+                } else {
+                    if !hasMember { members.push(member) }
+                    cond := b.get("condition").merge(Json { title, expression: expr })
+                    newBindings.push(b.set("members", jsonValue(members)).set("condition", cond))
+                    changed = true
+                }
+            } else {
+                newBindings.push(b)
+            }
+        }
+        if !found {
+            newBindings.push(Json {
+                role: roleId,
+                members: [member],
+                condition: Json { title, description: desc, expression: expr }
+            })
+            changed = true
+        }
+        if !changed { break }
+        policy = policy.set("version", jsonValue(3)).set("bindings", jsonValue(newBindings))
+        setRes := gcpPost(ctx, httpService, crmUrl(scopeId, "setIamPolicy"), Json {
+            policy,
+            updateMask: "bindings,etag"
+        })
+        if setRes.flag("ok") { break }
+        if setRes.num("status") == 409 && attempt < 4 {
+            attempt = attempt + 1
+            continue
+        }
+        return setRes
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ref: title,
+            url: "https://console.cloud.google.com/iam-admin/iam?project=" + encodeUrlComponent(scopeId)
+        }
+    }
+}
+
+export func revokeGcpJitAccess(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    titleRes := jitGrantName(spec.text("grantId"))
+    if !titleRes.flag("ok") { return titleRes }
+    title := titleRes.text("name")
+    roleId := spec.text("roleId")
+    scopeId := spec.text("scopeId")
+
+    var attempt = 0
+    for attempt < 5 {
+        polRes := getIamPolicy(ctx, httpService, scopeId)
+        if !polRes.flag("ok") { return polRes }
+        var policy = polRes.get("data")
+        bindings := policy.rows("bindings")
+        var newBindings: Json[] = []
+        for b in bindings {
+            if !isOursBinding(b, roleId, title) {
+                newBindings.push(b)
+            }
+        }
+        if newBindings.length == bindings.length { break }
+        policy = policy.set("version", jsonValue(3)).set("bindings", jsonValue(newBindings))
+        setRes := gcpPost(ctx, httpService, crmUrl(scopeId, "setIamPolicy"), Json {
+            policy,
+            updateMask: "bindings,etag"
+        })
+        if setRes.flag("ok") { break }
+        if setRes.num("status") == 409 && attempt < 4 {
+            attempt = attempt + 1
+            continue
+        }
+        return setRes
+    }
+    return Json { ok: true }
+}
+
+export func checkGcpJitAccess(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    titleRes := jitGrantName(spec.text("grantId"))
+    if !titleRes.flag("ok") { return titleRes }
+    title := titleRes.text("name")
+    roleId := spec.text("roleId")
+    polRes := getIamPolicy(ctx, httpService, spec.text("scopeId"))
+    if !polRes.flag("ok") { return polRes }
+    for b in polRes.get("data").rows("bindings") {
+        if isOursBinding(b, roleId, title) {
+            return Json { ok: true, presence: "present" }
+        }
+    }
+    return Json { ok: true, presence: "absent" }
+}

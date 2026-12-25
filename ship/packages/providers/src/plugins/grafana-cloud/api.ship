@@ -1,0 +1,323 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, startsWith, replace, len, substring, trimEndChars, split
+} from "std/str"
+import { fromBase64 } from "std/bytes"
+import { uuid } from "std/crypto"
+import { findMatches } from "std/regex"
+import {
+    appendQuery,
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func cloudApiUrl() string {
+    return "https://grafana.com/api"
+}
+
+export func searchPageSize() number {
+    return 5000
+}
+
+export func searchMaxPages() number {
+    return 10
+}
+
+export func smMaxPages() number {
+    return 1000
+}
+
+export func requestIdHeaders() Json {
+    return Json { "x-request-id": uuid() }
+}
+
+func cleanQuery(query: Json) Json {
+    if query.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        out = out.set(k, val)
+    }
+    return out
+}
+
+export func cloudRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, cleanQuery(query))
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Grafana Cloud",
+        url: cloudApiUrl() + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + ctx.text("token")
+        },
+        extraHeaders,
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body"
+    }, httpService)
+}
+
+export func cloudGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return cloudRequest(ctx, httpService, "GET", path, query, jsonValue(null), Json {})
+}
+
+export func cloudPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    return cloudRequest(ctx, httpService, "POST", path, query, body, extraHeaders)
+}
+
+export func cloudDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return cloudRequest(ctx, httpService, "DELETE", path, query, jsonValue(null), extraHeaders)
+}
+
+export func cloudItems(page: Json, path: string) Json {
+    return requireListPage(page, "Grafana Cloud", path, "items")
+}
+
+export func stackRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    baseUrl: string,
+    saToken: string,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    cleanBase := trimEndChars(baseUrl, "/")
+    fullPath := appendQuery(path, cleanQuery(query))
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Grafana stack",
+        url: cleanBase + "/api" + fullPath,
+        errorPath: "/api" + path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + saToken
+        },
+        extraHeaders,
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body"
+    }, httpService)
+}
+
+export func stackGet(ctx: Json, httpService: HttpHostServices, baseUrl: string, saToken: string, path: string, query: Json) Json {
+    return stackRequest(ctx, httpService, baseUrl, saToken, "GET", path, query, jsonValue(null), Json {})
+}
+
+export func stackPut(ctx: Json, httpService: HttpHostServices, baseUrl: string, saToken: string, path: string, body: Json, extraHeaders: Json) Json {
+    return stackRequest(ctx, httpService, baseUrl, saToken, "PUT", path, Json {}, body, extraHeaders)
+}
+
+export func stackDelete(ctx: Json, httpService: HttpHostServices, baseUrl: string, saToken: string, path: string) Json {
+    return stackRequest(ctx, httpService, baseUrl, saToken, "DELETE", path, Json {}, jsonValue(null), Json {})
+}
+
+export func stackGetAllSearch(
+    ctx: Json,
+    httpService: HttpHostServices,
+    baseUrl: string,
+    saToken: string,
+    searchType: string,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var page = 1
+    maxPages := searchMaxPages()
+    pageSize := searchPageSize()
+    for page <= maxPages {
+        res := stackGet(ctx, httpService, baseUrl, saToken, "/search", Json {
+            "type": searchType,
+            page,
+            limit: pageSize
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+        }
+        checked := requireListPage(res.get("body"), "Grafana stack", "/search", "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), incompleteList: true, items: [] }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+        if rows.length < pageSize {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("Grafana stack", "/search", all.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incompleteList: true, items: [] }
+}
+
+export func smRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    apiUrl: string,
+    smToken: string,
+    method: string,
+    path: string,
+    body: Json
+) Json {
+    cleanBase := trimEndChars(apiUrl, "/")
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Grafana Synthetic Monitoring",
+        url: cleanBase + path,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + smToken
+        },
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body"
+    }, httpService)
+}
+
+func extractNextLink(linkHeader: string) string {
+    if linkHeader == "" { return "" }
+    parts := split(linkHeader, ",")
+    for part in parts {
+        m := findMatches("<([^>]+)>[^,]*;\\s*rel=[\"']?next[\"']?", "i", part).list()
+        if m.length > 0 && m[0].list().length > 1 {
+            return m[0].list()[1].asText()
+        }
+    }
+    return ""
+}
+
+export func smGetAll(
+    ctx: Json,
+    httpService: HttpHostServices,
+    apiUrl: string,
+    smToken: string,
+    path: string
+) Json {
+    cleanBase := trimEndChars(apiUrl, "/")
+    var currentUrl = cleanBase + path
+    var all: Json[] = []
+    var page = 0
+    maxPages := smMaxPages()
+    for page < maxPages {
+        res := typedRestRequest(Json {
+            vendor: "Grafana Synthetic Monitoring",
+            url: currentUrl,
+            errorPath: path,
+            method: "GET",
+            headers: Json {
+                Accept: "application/json",
+                Authorization: "Bearer " + smToken
+            },
+            caCert: ctx.text("caCert"),
+            contentType: "with-body"
+        }, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+        }
+        checked := requireListPage(res.get("body"), "Grafana Synthetic Monitoring", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), incompleteList: true, items: [] }
+        }
+        for row in checked.rows("items") { all.push(row) }
+        nextHref := extractNextLink(res.get("headers").text("link"))
+        if nextHref == "" {
+            return Json { ok: true, items: all }
+        }
+        followed := followableLink(nextHref, currentUrl, "Grafana Synthetic Monitoring", path, [])
+        if !followed.flag("ok") {
+            return Json { ok: false, status: 0, error: followed.text("error"), incompleteList: true, items: [] }
+        }
+        nextUrl := followed.text("url")
+        if nextUrl == "" || nextUrl == currentUrl {
+            return Json { ok: true, items: all }
+        }
+        currentUrl = nextUrl
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Grafana Synthetic Monitoring", path, all.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incompleteList: true, items: [] }
+}
+
+export func isRouteRefusal(status: number) bool {
+    return status >= 400 && status < 500 && status != 401 && status != 429
+}
+
+export func isPermissionError(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func promGet(
+    ctx: Json,
+    httpService: HttpHostServices,
+    vendor: string,
+    url: string,
+    errorPath: string,
+    authorization: string
+) Json {
+    return typedRestRequest(Json {
+        vendor,
+        url,
+        errorPath,
+        method: "GET",
+        headers: Json {
+            Accept: "application/json",
+            Authorization: authorization
+        },
+        caCert: ctx.text("caCert"),
+        contentType: "with-body"
+    }, httpService)
+}
+
+export func decodeCloudToken(token: string) Json {
+    if !startsWith(token, "glc_") { return Json {} }
+    raw := substring(token, 4, len(token))
+    if raw == "" { return Json {} }
+    var normalized = replace(replace(raw, "-", "+"), "_", "/")
+    rem := len(normalized) % 4
+    if rem == 2 {
+        normalized = normalized + "=="
+    } else if rem == 3 {
+        normalized = normalized + "="
+    } else if rem == 1 {
+        return Json {}
+    }
+    decodedBytes := fromBase64(normalized)
+    if !decodedBytes.present() { return Json {} }
+    parsed := readJson(decodedBytes.text())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    oVal := parsed.get("o")
+    if oVal.present() && oVal.asText() != "" {
+        out = out.set("orgId", jsonValue(oVal.asText()))
+    }
+    mVal := parsed.get("m")
+    if mVal.kind() == "object" {
+        rVal := mVal.get("r")
+        if rVal.kind() == "string" && rVal.asText() != "" {
+            out = out.set("region", jsonValue(rVal.asText()))
+        }
+    }
+    return out
+}

@@ -1,0 +1,65 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { jsonValue } from "std/json"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatusFeedXml, stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func impactOf(title: string) string {
+    if testPattern("maintenance", "i", title) { return "maintenance" }
+    if testPattern("service disruption", "i", title) { return "major" }
+    return "minor"
+}
+
+export func parseOktaStatusFeedResult(body: string) Json {
+    if !testPattern("<feed|<rss", "i", body) {
+        return Json { "ok": false, items: [], "error": "okta status feed: not an Atom/RSS document" }
+    }
+    entryBlocks := findMatches("<entry[\\s>][\\s\\S]*?</entry>", "i", body).list()
+    items := parseStatusFeedXml(body)
+    var out: Json[] = []
+    var idx = 0
+    for item in items {
+        title := item.text("title")
+        if testPattern("^resolved\\b|^completed?\\b", "i", title) {
+            idx = idx + 1
+            continue
+        }
+        var content = ""
+        if idx < entryBlocks.length {
+            block := entryBlocks[idx].list()[0].asText()
+            cMatches := findMatches("<content[^>]*>([\\s\\S]*?)</content>", "i", block).list()
+            if cMatches.length > 0 && cMatches[0].list().length > 1 {
+                content = cMatches[0].list()[1].asText()
+            }
+        }
+        if content == "" {
+            content = item.text("description")
+        }
+        text := stripStatusHtml(content)
+        publishedAt := item.text("publishedAt")
+        startedAt := publishedAt != "" ? publishedAt : "1970-01-01T00:00:00.000Z"
+
+        var incident = Json {
+            externalId: item.text("guid"),
+            title,
+            state: "investigating",
+            impact: impactOf(title),
+            startedAt,
+            regions: [],
+            services: [],
+            providerWide: true
+        }
+        link := item.text("link")
+        if link != "" { incident = incident.set("url", jsonValue(link)) }
+        if publishedAt != "" { incident = incident.set("lastUpdateAt", jsonValue(publishedAt)) }
+        if text != "" { incident = incident.set("lastUpdateText", jsonValue(text)) }
+        out.push(incident)
+        idx = idx + 1
+    }
+    return Json { "ok": true, items: out }
+}
+
+export func parseOktaStatusFeed(body: string) Json[] {
+    res := parseOktaStatusFeedResult(body)
+    if !res.flag("ok") { return feedRows(res) }
+    return res.rows("items")
+}

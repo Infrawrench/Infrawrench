@@ -1,0 +1,418 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower, len, substring, contains, trim } from "std/str"
+import { round, finite } from "std/math"
+import { includes } from "std/collections"
+
+export func tfStr(v: string) Json {
+    return Json { kind: "string", value: v }
+}
+
+export func tfNum(v: number) Json {
+    return Json { kind: "number", value: v }
+}
+
+export func tfBool(v: bool) Json {
+    return Json { kind: "bool", value: v }
+}
+
+export func tfRef(expr: string) Json {
+    return Json { kind: "ref", expr }
+}
+
+export func tfList(items: Json[]) Json {
+    return Json { kind: "list", items }
+}
+
+export func tfMap(entries: Json) Json {
+    mapEntries := entries.kind() == "object" ? entries : Json {}
+    return Json { kind: "map", entries: mapEntries }
+}
+
+export func tfBlock(attributes: Json) Json {
+    attrs := attributes.kind() == "object" ? attributes : Json {}
+    return Json { kind: "block", attributes: attrs }
+}
+
+export func sanitizeTerraformName(raw: string) string {
+    lower := toLower(raw)
+    var out = ""
+    var pendingSep = false
+    var i = 0
+    n := len(lower)
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789", ch) {
+            if pendingSep && out != "" {
+                out = out + "_"
+            }
+            out = out + ch
+            pendingSep = false
+        } else {
+            pendingSep = true
+        }
+        i = i + 1
+    }
+    if out == "" { return "resource" }
+    first := substring(out, 0, 1)
+    if contains("0123456789", first) { return "r_" + out }
+    return out
+}
+
+func dnsPickerField(key: string, typeKey: string, modeKey: string, required: bool, recordType: string, associationRole: string, pickerLabel: string, description: string) Json {
+    return Json {
+        key,
+        label: pickerLabel,
+        kind: "resource-picker",
+        required,
+        referenceMode: true,
+        associationRole,
+        description,
+        showWhen: Json {
+            allOf: [
+                Json { fieldKey: typeKey, fieldValue: recordType },
+                Json { fieldKey: modeKey, fieldValue: "picker" }
+            ]
+        }
+    }
+}
+
+export func dnsContentField(opts: Json) Json[] {
+    key := opts.text("key")
+    label := opts.text("label") != "" ? opts.text("label") : "Value"
+    required := opts.get("required").kind() == "boolean" ? opts.flag("required") : true
+    typeKey := opts.text("recordTypeFieldKey") != "" ? opts.text("recordTypeFieldKey") : "type"
+    modeKey := key + "__mode"
+    pickable := ["A", "AAAA", "CNAME"]
+
+    modeField := Json {
+        key: modeKey,
+        label: "Value source",
+        kind: "select",
+        required: false,
+        transient: true,
+        defaultValue: "picker",
+        options: [
+            Json { id: "picker", label: "Pick a resource" },
+            Json { id: "custom", label: "Use custom value" }
+        ],
+        description: "Point this record at an existing resource, or enter a value manually.",
+        showWhen: Json { fieldKey: typeKey, fieldValues: pickable }
+    }
+
+    aPicker := dnsPickerField(
+        key,
+        typeKey,
+        modeKey,
+        required,
+        "A",
+        "dns-ipv4",
+        label + ": pick an IPv4 resource",
+        "The record will track this resource's public IPv4 address."
+    )
+    aaaaPicker := dnsPickerField(
+        key,
+        typeKey,
+        modeKey,
+        required,
+        "AAAA",
+        "dns-ipv6",
+        label + ": pick an IPv6 resource",
+        "The record will track this resource's public IPv6 address."
+    )
+    cnamePicker := dnsPickerField(
+        key,
+        typeKey,
+        modeKey,
+        required,
+        "CNAME",
+        "dns-hostname",
+        label + ": pick a hostname resource",
+        "The record will track this resource's hostname."
+    )
+
+    var textField = Json {
+        key,
+        label,
+        kind: "text",
+        required,
+        showWhen: Json {
+            anyOf: [
+                Json { fieldKey: modeKey, fieldValue: "custom" },
+                Json { fieldKey: typeKey, fieldValuesNot: pickable }
+            ]
+        }
+    }
+    placeholder := opts.text("placeholder")
+    if placeholder != "" {
+        textField = textField.set("placeholder", jsonValue(placeholder))
+    }
+    description := opts.text("description")
+    if description != "" {
+        textField = textField.set("description", jsonValue(description))
+    }
+
+    return [modeField, aPicker, aaaaPicker, cnamePicker, textField]
+}
+
+export func dnsZoneStatus(raw: string) Json {
+    if raw == "active" { return jsonValue("healthy") }
+    if raw == "pending" || raw == "initializing" { return jsonValue("provisioning") }
+    if raw == "moved" { return jsonValue("degraded") }
+    if raw == "deleted" || raw == "deactivated" { return jsonValue("error") }
+    return jsonValue("info")
+}
+
+export func formatDnsTtl(ttl: number) string {
+    if !finite(ttl) || ttl <= 0 { return "Default" }
+    if ttl == 1 { return "Auto" }
+    if ttl < 60 { return "" + ttl + "s" }
+    if ttl < 3600 { return "" + round(ttl / 60) + "m" }
+    if ttl < 86400 { return "" + round(ttl / 3600) + "h" }
+    return "" + round(ttl / 86400) + "d"
+}
+
+export func dnsRecordBadgeColor(recordType: string) string {
+    if recordType == "A" || recordType == "AAAA" { return "blue" }
+    if includes(["CNAME", "PTR", "HTTPS", "SVCB", "URI"], recordType) { return "green" }
+    if includes(["MX", "SRV", "NAPTR"], recordType) { return "yellow" }
+    if includes(["CAA", "DNSKEY", "DS", "TLSA", "CERT", "SMIMEA", "SSHFP"], recordType) { return "red" }
+    return "gray"
+}
+
+func jsonToNumber(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" {
+        trimmed := trim(val.asText())
+        if trimmed != "" {
+            parsed := readJson(trimmed)
+            if parsed.kind() == "number" { return parsed.asNum() }
+        }
+    }
+    return 0
+}
+
+func jsonTruthy(val: Json) bool {
+    if !val.present() { return false }
+    k := val.kind()
+    if k == "boolean" { return val.asBool() }
+    if k == "number" { return val.asNum() != 0 }
+    if k == "string" { return val.asText() != "" }
+    return true
+}
+
+export func renderDnsRecordDetail(resource: Json, extra: Json) Json {
+    fields := resource.get("fields")
+    recordType := fields.text("type")
+    name := fields.text("name")
+    contentVal := fields.get("content").present() ? fields.get("content") : fields.get("data")
+    content := contentVal.asText()
+    ttl := jsonToNumber(fields.get("ttl"))
+    proxied := jsonTruthy(fields.get("proxied"))
+    priorityVal := fields.get("priority")
+    comment := fields.text("comment")
+    zoneVal := fields.get("zoneName").present() ? fields.get("zoneName") : fields.get("domainName")
+    zoneName := zoneVal.asText()
+
+    var infoItems: Json[] = [
+        Json { key: "Type", value: recordType },
+        Json { key: "Name", value: name, copyable: true },
+        Json { key: "Content", value: content, copyable: true },
+        Json { key: "TTL", value: formatDnsTtl(ttl) }
+    ]
+    if priorityVal.present() {
+        infoItems.push(Json { key: "Priority", value: "" + jsonToNumber(priorityVal) })
+    }
+    if comment != "" {
+        infoItems.push(Json { key: "Comment", value: comment })
+    }
+    if zoneName != "" {
+        infoItems.push(Json { key: "Zone", value: zoneName })
+    }
+    if extra.kind() == "object" {
+        for item in extra.rows("extraInfoItems") {
+            infoItems.push(item)
+        }
+    }
+
+    var children: Json[] = [
+        Json { kind: "badge", label: recordType, color: dnsRecordBadgeColor(recordType) }
+    ]
+    if proxied {
+        children.push(Json { kind: "badge", label: "Proxied", color: "green" })
+    } else if includes(["A", "AAAA", "CNAME"], recordType) {
+        children.push(Json { kind: "badge", label: "DNS Only", color: "gray" })
+    }
+    children.push(Json { kind: "key-value-list", items: infoItems })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Record Details",
+            children
+        }
+    ]
+    if proxied {
+        sections.push(Json {
+            kind: "section",
+            title: "Cloudflare Proxy",
+            children: [
+                Json {
+                    kind: "text",
+                    content: "Traffic to this record is routed through Cloudflare's network, providing DDoS protection, SSL, and caching.",
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+    if extra.kind() == "object" {
+        for sec in extra.rows("extraSections") {
+            sections.push(sec)
+        }
+    }
+
+    shortContent := len(content) > 50 ? substring(content, 0, 47) + "..." : content
+    subtitle := recordType + " → " + shortContent
+
+    return Json {
+        title: name,
+        subtitle,
+        status: Json {
+            kind: "status-dot",
+            status: proxied ? "healthy" : "info",
+            label: proxied ? "Proxied" : "DNS Only"
+        },
+        sections,
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Refresh",
+                action: Json { "type": "refresh-resource" }
+            }
+        ]
+    }
+}
+
+export func renderDnsRecordSidebar(resource: Json) Json {
+    fields := resource.get("fields")
+    recordType := fields.text("type")
+    name := fields.text("name")
+    shortName := len(name) > 30 ? substring(name, 0, 27) + "..." : name
+    proxied := jsonTruthy(fields.get("proxied"))
+
+    var item = Json {
+        id: resource.text("id"),
+        label: recordType + "  " + shortName
+    }
+    if proxied {
+        item = item.set("status", Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: "Proxied"
+        })
+    }
+    return item
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func tf_value_constructors_and_sanitize_terraform_name() {
+        assertJsonEq(tfStr("us-east-1"), Json { kind: "string", value: "us-east-1" })
+        assertJsonEq(tfNum(3), Json { kind: "number", value: 3 })
+        assertJsonEq(tfBool(true), Json { kind: "bool", value: true })
+        assertJsonEq(tfRef("aws_vpc.main.id"), Json { kind: "ref", expr: "aws_vpc.main.id" })
+        assertEq(tfList([tfStr("a")]).rows("items").length, 1)
+        assertEq(tfMap(Json { env: tfStr("prod") }).get("entries").get("env").text("value"), "prod")
+        assertEq(tfBlock(Json { port: tfNum(80) }).get("attributes").get("port").num("value"), 80)
+
+        assertEq(sanitizeTerraformName("My-Web Server #1!"), "my_web_server_1")
+        assertEq(sanitizeTerraformName("123-db"), "r_123_db")
+        assertEq(sanitizeTerraformName("---"), "resource")
+    }
+
+    [test]
+    func dns_helpers_content_field_status_ttl_and_badge_color() {
+        fields := dnsContentField(Json {
+            key: "content",
+            label: "Target",
+            placeholder: "1.2.3.4",
+            description: "Record value"
+        })
+        assertEq(fields.length, 5)
+        assertEq(fields[0].text("key"), "content__mode")
+        assertEq(fields[1].text("associationRole"), "dns-ipv4")
+        assertEq(fields[2].text("associationRole"), "dns-ipv6")
+        assertEq(fields[3].text("associationRole"), "dns-hostname")
+        assertEq(fields[4].text("placeholder"), "1.2.3.4")
+        assertEq(fields[4].text("description"), "Record value")
+
+        assertEq(dnsZoneStatus("active").asText(), "healthy")
+        assertEq(dnsZoneStatus("pending").asText(), "provisioning")
+        assertEq(dnsZoneStatus("moved").asText(), "degraded")
+        assertEq(dnsZoneStatus("deleted").asText(), "error")
+        assertEq(dnsZoneStatus("other").asText(), "info")
+
+        assertEq(formatDnsTtl(0), "Default")
+        assertEq(formatDnsTtl(1), "Auto")
+        assertEq(formatDnsTtl(30), "30s")
+        assertEq(formatDnsTtl(300), "5m")
+        assertEq(formatDnsTtl(7200), "2h")
+        assertEq(formatDnsTtl(86400), "1d")
+
+        assertEq(dnsRecordBadgeColor("A"), "blue")
+        assertEq(dnsRecordBadgeColor("CNAME"), "green")
+        assertEq(dnsRecordBadgeColor("MX"), "yellow")
+        assertEq(dnsRecordBadgeColor("CAA"), "red")
+        assertEq(dnsRecordBadgeColor("TXT"), "gray")
+    }
+
+    [test]
+    func render_dns_record_detail_and_sidebar() {
+        proxiedRecord := Json {
+            id: "rec-1",
+            fields: Json {
+                "type": "A",
+                name: "api.example.com",
+                content: "203.0.113.10",
+                ttl: 1,
+                proxied: true,
+                comment: "Primary API",
+                zoneName: "example.com"
+            }
+        }
+        detail := renderDnsRecordDetail(proxiedRecord, Json {
+            extraInfoItems: [Json { key: "Extra", value: "Yes" }]
+        })
+        assertEq(detail.text("title"), "api.example.com")
+        assertEq(detail.text("subtitle"), "A → 203.0.113.10")
+        assertEq(detail.get("status").text("label"), "Proxied")
+        assertEq(detail.rows("sections").length, 2)
+
+        sidebar := renderDnsRecordSidebar(proxiedRecord)
+        assertEq(sidebar.text("id"), "rec-1")
+        assertEq(sidebar.text("label"), "A  api.example.com")
+        assertEq(sidebar.get("status").text("label"), "Proxied")
+
+        longRecord := Json {
+            id: "rec-2",
+            fields: Json {
+                "type": "TXT",
+                name: "very-long-subdomain-name-that-exceeds-thirty-chars.example.com",
+                content: "v=spf1 include:_spf.example.com include:_spf2.example.com ~all",
+                ttl: 300,
+                proxied: false,
+                priority: 10
+            }
+        }
+        longDetail := renderDnsRecordDetail(longRecord, Json {})
+        assertEq(longDetail.get("status").text("label"), "DNS Only")
+        assertEq(longDetail.rows("sections").length, 1)
+        assertEq(longDetail.text("subtitle"), "TXT → v=spf1 include:_spf.example.com include:_spf2.e...")
+
+        longSidebar := renderDnsRecordSidebar(longRecord)
+        assertEq(longSidebar.text("label"), "TXT  very-long-subdomain-name-th...")
+        assert(!longSidebar.get("status").present(), "unproxied sidebar item omits status")
+    }
+}

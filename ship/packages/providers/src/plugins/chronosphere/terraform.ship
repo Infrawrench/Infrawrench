@@ -1,0 +1,92 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+
+func tfStr(value: string) Json {
+    return Json { kind: "string", value }
+}
+
+func tfRef(expr: string) Json {
+    return Json { kind: "ref", expr }
+}
+
+func tfList(items: Json[]) Json {
+    return Json { kind: "list", items }
+}
+
+func terraformTypeFor(resourceTypeId: string) string {
+    if resourceTypeId == "team" { return "chronosphere_team" }
+    if resourceTypeId == "bucket" { return "chronosphere_bucket" }
+    if resourceTypeId == "collection" { return "chronosphere_collection" }
+    return ""
+}
+
+export func mapChronosphereTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    tfType := terraformTypeFor(typeId)
+    if tfType == "" { return jsonValue(null) }
+
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    slug := fields.text("slug") != "" ? fields.text("slug") : resource.text("externalId")
+    if name == "" || slug == "" { return jsonValue(null) }
+
+    var attributes = Json {
+        name: tfStr(name),
+        slug: tfStr(slug)
+    }
+    description := fields.text("description")
+    if description != "" {
+        attributes = attributes.set("description", tfStr(description))
+    }
+    if typeId == "team" {
+        rawEmails := fields.text("userEmails")
+        var emailItems: Json[] = []
+        if rawEmails != "" {
+            for e in split(rawEmails, ", ") {
+                if e != "" { emailItems.push(tfStr(e)) }
+            }
+        }
+        if emailItems.length > 0 {
+            attributes = attributes.set("user_emails", tfList(emailItems))
+        }
+    } else {
+        team := fields.text("teamSlug")
+        if team != "" { attributes = attributes.set("team_id", tfStr(team)) }
+        policy := fields.text("notificationPolicySlug")
+        if policy != "" { attributes = attributes.set("notification_policy_id", tfStr(policy)) }
+    }
+    return Json {
+        resource: Json {
+            type: tfType,
+            name: slug,
+            attributes,
+            importId: slug
+        }
+    }
+}
+
+export func chronosphereTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "chronosphere",
+            source: "chronosphereio/chronosphere",
+            version: "~> 1.38"
+        },
+        providerConfig: Json {
+            org: tfRef("var.chronosphere_org"),
+            api_token: tfRef("var.chronosphere_api_token")
+        },
+        variables: [
+            Json {
+                name: "chronosphere_org",
+                description: "Chronosphere organization (the <org> in <org>.chronosphere.io)"
+            },
+            Json {
+                name: "chronosphere_api_token",
+                description: "Chronosphere API token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["team", "bucket", "collection"]
+    }
+}

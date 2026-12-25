@@ -1,0 +1,139 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { decodeUrlComponent } from "./api"
+import { rtCluster, rtAppService, rtBucket, rtUser } from "./catalog"
+
+func apiBase() string { return "https://cloudapi.cloud.couchbase.com" }
+func orgBase() string { return apiBase() + "/v4/organizations/$CAPELLA_ORG_ID" }
+
+func placeholders() Json[] {
+    return [
+        Json {
+            name: "CAPELLA_API_KEY",
+            description: "A Capella Management API key token for this organization"
+        },
+        Json {
+            name: "CAPELLA_ORG_ID",
+            description: "The Capella organization id this account is connected to"
+        }
+    ]
+}
+
+func enc(v: string) string { return encodeUrlComponent(v) }
+func projectBase(p: string) string { return orgBase() + "/projects/" + enc(p) }
+
+func extractIds(resource: Json, keys: string[]) string[] {
+    fields := resource.get("fields")
+    parts := split(resource.text("externalId"), "/")
+    var out: string[] = []
+    var i = 0
+    for i < keys.length {
+        fromField := remediationField(fields, keys[i])
+        if fromField != "" {
+            out.push(fromField)
+        } else if i < parts.length {
+            out.push(trim(decodeUrlComponent(parts[i])))
+        } else {
+            out.push("")
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func makeCurlCommand(method: string, url: string, description: string, body: Json, destructive: bool) Json {
+    var cmd = "curl -sS -X " + method + " \"" + url + "\" -H \"Authorization: Bearer $CAPELLA_API_KEY\""
+    if body.present() && body.kind() == "object" {
+        cmd = cmd + " -H 'Content-Type: application/json' -d " + shellQuote(body.encode())
+    }
+    return Json {
+        tool: "curl",
+        command: cmd,
+        description,
+        destructive,
+        placeholders: placeholders()
+    }
+}
+
+func sleepScheduleCommands(resource: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if typeId == rtCluster() {
+        ids := extractIds(resource, ["projectId", "clusterId"])
+        p := ids[0]
+        c := ids[1]
+        if p == "" || c == "" { return [] }
+        ftVal := fields.get("freeTier")
+        free := (ftVal.kind() == "boolean" && ftVal.asBool()) || (ftVal.kind() == "string" && ftVal.asText() == "true")
+        url := projectBase(p) + "/clusters/" + (free ? "freeTier/" : "") + enc(c) + "/activationState"
+        return [
+            makeCurlCommand("DELETE", url, "Turn the cluster off; compute stops billing while storage is kept.", jsonValue(null), false),
+            makeCurlCommand(
+                "POST",
+                url,
+                free ? "Turn the cluster on again." : "Turn the cluster on again, with its linked App Service.",
+                free ? jsonValue(null) : Json { turnOnLinkedAppService: true },
+                false
+            )
+        ]
+    }
+    if typeId == rtAppService() {
+        ids := extractIds(resource, ["projectId", "clusterId", "appServiceId"])
+        p := ids[0]
+        c := ids[1]
+        a := ids[2]
+        if p == "" || c == "" || a == "" { return [] }
+        url := projectBase(p) + "/clusters/" + enc(c) + "/appservices/" + enc(a) + "/activationState"
+        return [
+            makeCurlCommand("DELETE", url, "Turn the App Service off.", jsonValue(null), false),
+            makeCurlCommand("POST", url, "Turn the App Service on again (its cluster must be on).", jsonValue(null), false)
+        ]
+    }
+    return []
+}
+
+func orphanCommands(resource: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if typeId == rtBucket() {
+        ids := extractIds(resource, ["projectId", "clusterId", "bucketId"])
+        p := ids[0]
+        c := ids[1]
+        b := ids[2]
+        if p == "" || c == "" || b == "" { return [] }
+        return [
+            makeCurlCommand(
+                "DELETE",
+                projectBase(p) + "/clusters/" + enc(c) + "/buckets/" + enc(b),
+                "Delete the empty bucket, releasing its memory quota on the cluster. On a free-tier cluster the path is buckets/freeTier/{bucketId}.",
+                jsonValue(null),
+                true
+            )
+        ]
+    }
+    if typeId == rtUser() {
+        fId := remediationField(fields, "userId")
+        userId := fId != "" ? fId : trim(resource.text("externalId"))
+        if userId == "" { return [] }
+        return [
+            makeCurlCommand(
+                "DELETE",
+                orgBase() + "/users/" + enc(userId),
+                "Remove the inactive user from the Capella organization.",
+                jsonValue(null),
+                true
+            )
+        ]
+    }
+    return []
+}
+
+export func capellaRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    if kind == "sleep-schedule" { return sleepScheduleCommands(resource) }
+    if kind == "orphan" { return orphanCommands(resource) }
+    return []
+}

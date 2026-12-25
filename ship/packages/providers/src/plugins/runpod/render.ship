@@ -1,0 +1,211 @@
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+
+export func resourceStatus(resource: Json) string {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "pod" {
+        st := fields.text("status")
+        if st == "running" {
+            return fields.text("maintenance") != "" ? "degraded" : "healthy"
+        }
+        if st == "starting" { return "provisioning" }
+        if st == "stopped" { return "info" }
+        if st == "error" { return "error" }
+        if st == "terminated" { return "unknown" }
+        return "unknown"
+    }
+    if typeId == "serverless-endpoint" {
+        if fields.num("workersUnhealthy") > 0 { return "degraded" }
+        if fields.num("workersThrottled") > 0 && fields.num("jobsInQueue") > 0 {
+            return "degraded"
+        }
+        return "healthy"
+    }
+    if typeId == "network-volume" {
+        return fields.text("attachedTo") != "" ? "healthy" : "info"
+    }
+    return "info"
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, isDanger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if isDanger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func headerActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+
+    if typeId == "pod" {
+        status := fields.text("status")
+        locked := fields.get("locked").kind() == "boolean" && fields.flag("locked")
+        if (status == "running" || status == "starting") && !locked {
+            actions.push(makeAction(
+                "Stop",
+                "stop",
+                "Stop this pod? GPU billing stops and the container disk is wiped; the pod volume is kept and keeps billing. When it starts again Runpod may not have a GPU free on the same host.",
+                "Stop requested.",
+                true
+            ))
+        }
+        if status == "running" && !locked {
+            actions.push(makeAction(
+                "Restart",
+                "restart",
+                "Restart this pod? Running processes are killed and the container disk is wiped.",
+                "Restart requested.",
+                false
+            ))
+        }
+        if status == "stopped" || status == "error" {
+            actions.push(makeAction("Start", "start", "", "Start requested.", false))
+        }
+        if status != "terminated" {
+            if locked {
+                actions.push(makeAction("Unlock", "unlock", "", "Pod unlocked.", false))
+            } else {
+                actions.push(makeAction(
+                    "Lock",
+                    "lock",
+                    "Lock this pod? It cannot be stopped until it is unlocked.",
+                    "Pod locked.",
+                    false
+                ))
+            }
+        }
+    }
+
+    if typeId == "serverless-endpoint" && fields.text("endpointType") != "LOAD_BALANCER" {
+        actions.push(makeAction(
+            "Purge Queue",
+            "purge-queue",
+            "Remove every job waiting in this endpoint's queue? Jobs already running are not affected.",
+            "Queue purged.",
+            true
+        ))
+    }
+
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+func declaredFields(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return Json {} }
+    typeId := resource.text("resourceTypeId")
+    var declaredKeys: string[] = []
+    var foundType = false
+    for rt in resourceTypes {
+        if rt.text("id") == typeId {
+            foundType = true
+            for fDef in rt.rows("fields") {
+                k := fDef.text("key")
+                if k != "" { declaredKeys.push(k) }
+            }
+            break
+        }
+    }
+    if !foundType { return fields }
+    var out = Json {}
+    for k in fields.keys() {
+        if includes(declaredKeys, k) {
+            out = out.set(k, fields.get(k))
+        }
+    }
+    return out
+}
+
+export func renderRunpodDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    filteredFields := declaredFields(resource, resourceTypes)
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(filteredFields, resourceTypes, typeId)
+                }
+            ]
+        }
+    ]
+
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: typeId == "pod" ? "Connect" : "Endpoints",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: outputs
+                }
+            ]
+        })
+    }
+
+    gpuType := fields.text("gpuType")
+    gpuCount := fields.num("gpuCount")
+    gpuLabel := gpuType != "" ? (gpuCount > 1 ? "" + gpuCount + "× " + gpuType : gpuType) : ""
+    loc := fields.text("region") != "" ? fields.text("region") : fields.text("dataCenters")
+    var subParts: string[] = [resourceTypeDisplayName(resourceTypes, typeId)]
+    if typeId == "pod" && gpuLabel != "" { subParts.push(gpuLabel) }
+    if loc != "" { subParts.push(loc) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(subParts),
+        status: Json {
+            kind: "status-dot",
+            status: resourceStatus(resource)
+        },
+        sections,
+        headerActions: headerActions(resource)
+    }
+}
+
+export func renderRunpodSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json {
+            kind: "status-dot",
+            status: resourceStatus(resource)
+        }
+    }
+}

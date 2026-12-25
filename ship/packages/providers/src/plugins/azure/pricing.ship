@@ -1,0 +1,808 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { len, replace, startsWith, stripPrefix, toLower, toUpper } from "std/str"
+import { finite, fixed, floor, max, round, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches, testPattern } from "std/regex"
+import { Dict, dict, includes } from "std/collections"
+import { buildCostEstimate, followableLink } from "@infrawrench/ship-plugin-base"
+import { azureRequest } from "./http"
+
+const RETAIL_PRICES_ENDPOINT = "https://prices.azure.com/api/retail/prices"
+const HOURS_PER_MONTH = 730
+const HOURS_PER_YEAR = 8760
+const DEFAULT_DISK_SKU = "Premium_LRS"
+const AKS_NODE_DISK_GB = 128
+const PRICE_CATALOG_CACHE_MS = 24 * 3600000
+
+export func hoursPerMonth() number {
+    return HOURS_PER_MONTH
+}
+
+func roundTo(n: number, decimals: number) number {
+    if !finite(n) { return 0 }
+    f := fixed(n, decimals)
+    p := readJson(f)
+    return p.kind() == "number" ? p.asNum() : n
+}
+
+func moneyStr(usd: number) string {
+    return "$" + roundTo(usd, 5)
+}
+
+export func fetchRetailPrices(filter: string, http: HttpHostServices, maxPages: number) Json {
+    var items: Json[] = []
+    var url = RETAIL_PRICES_ENDPOINT +
+        "?api-version=2023-01-01-preview&currencyCode=USD&%24filter=" +
+        encodeUrlComponent(filter)
+    var page = 0
+    for page < maxPages && url != "" {
+        res := azureRequest(http, "GET", url, Json {}, "", false)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                error: "Azure Retail Prices " + res.num("status") + ": " + res.text("rawBody")
+            }
+        }
+        body := res.get("body")
+        for item in body.rows("Items") {
+            items.push(item)
+        }
+        nextLink := body.text("NextPageLink")
+        if nextLink != "" {
+            linkRes := followableLink(nextLink, url, "Azure Retail Prices", "/api/retail/prices", [])
+            if !linkRes.flag("ok") { return linkRes }
+            url = linkRes.text("url")
+        } else {
+            url = ""
+        }
+        page = page + 1
+    }
+    return Json { ok: true, items, truncated: url != "" }
+}
+
+func fetchPageItems(filter: string, http: HttpHostServices) Json[] {
+    res := fetchRetailPrices(filter, http, 20)
+    return res.flag("ok") ? res.rows("items") : []
+}
+
+func parseVmRates(items: Json[]) Json {
+    rates := dict<number>()
+    for item in items {
+        if item.text("type") != "Consumption" { continue }
+        armSku := item.text("armSkuName")
+        if armSku == "" { continue }
+        if testPattern("Windows", "i", item.text("productName")) { continue }
+        if testPattern("Spot|Low Priority", "i", item.text("meterName")) ||
+            testPattern("Spot|Low Priority", "i", item.text("skuName")) {
+            continue
+        }
+        if !testPattern("Hour", "i", item.text("unitOfMeasure")) { continue }
+        price := item.num("retailPrice")
+        if !rates.has(armSku) || price < rates.getOr(armSku, 0) {
+            rates.put(armSku, price)
+        }
+    }
+    var out = Json {}
+    for k in rates.keys() {
+        out = out.set(k, jsonValue(rates.getOr(k, 0)))
+    }
+    return out
+}
+
+func parseDiskRates(items: Json[]) Json {
+    specs := [
+        Json { sku: "Standard_LRS", prod: "Standard HDD Managed Disks", skuPat: "^S10 LRS", unitPat: "", div: 128 },
+        Json { sku: "StandardSSD_LRS", prod: "Standard SSD Managed Disks", skuPat: "^E10 LRS", unitPat: "", div: 128 },
+        Json { sku: "Premium_LRS", prod: "Premium SSD Managed Disks", skuPat: "^P10 LRS", unitPat: "", div: 128 },
+        Json { sku: "PremiumV2_LRS", prod: "Premium SSD v2", skuPat: "LRS", unitPat: "GiB/Month|GB/Month", div: 1 },
+        Json { sku: "UltraSSD_LRS", prod: "Ultra Disks", skuPat: "LRS", unitPat: "GiB/Hour|GB/Hour", div: 1 }
+    ]
+    var out = Json {}
+    for spec in specs {
+        unitPat := spec.text("unitPat")
+        for item in items {
+            if item.text("type") != "Consumption" { continue }
+            if !testPattern(spec.text("prod"), "i", item.text("productName")) { continue }
+            if !testPattern(spec.text("skuPat"), "i", item.text("skuName")) { continue }
+            if unitPat != "" && !testPattern(unitPat, "i", item.text("unitOfMeasure")) { continue }
+            var monthly = item.num("retailPrice") / spec.num("div")
+            if testPattern("Hour", "i", item.text("unitOfMeasure")) {
+                monthly = monthly * HOURS_PER_MONTH
+            }
+            if monthly > 0 {
+                out = out.set(spec.text("sku"), jsonValue(roundTo(monthly, 4)))
+            }
+            break
+        }
+    }
+    return out
+}
+
+func parseRedisRates(items: Json[]) Json {
+    rates := dict<number>()
+    for item in items {
+        if item.text("type") != "Consumption" { continue }
+        matches := findMatches("\\b([CP]\\d+)\\b", "", item.text("skuName")).list()
+        if matches.length == 0 || matches[0].list().length < 2 { continue }
+        code := matches[0].list()[1].asText()
+        price := item.num("retailPrice")
+        hourly := testPattern("Hour", "i", item.text("unitOfMeasure")) ? price : price / HOURS_PER_MONTH
+        monthly := roundTo(hourly * HOURS_PER_MONTH, 2)
+        if !rates.has(code) || monthly < rates.getOr(code, 0) {
+            rates.put(code, monthly)
+        }
+    }
+    var out = Json {}
+    for k in rates.keys() {
+        out = out.set(k, jsonValue(rates.getOr(k, 0)))
+    }
+    return out
+}
+
+func parseAppServiceRates(items: Json[]) Json {
+    appRates := dict<number>()
+    fnRates := dict<number>()
+    for item in items {
+        if item.text("type") != "Consumption" { continue }
+        if testPattern("Windows", "i", item.text("skuName")) || testPattern("Windows", "i", item.text("productName")) {
+            continue
+        }
+        matches := findMatches("\\b(F1|D1|B\\d|S\\d|P\\d(?:v\\d)?|I\\d(?:v\\d)?|EP\\d|Y1)\\b", "", item.text("skuName")).list()
+        if matches.length == 0 || matches[0].list().length < 2 { continue }
+        code := matches[0].list()[1].asText()
+        price := item.num("retailPrice")
+        unit := item.text("unitOfMeasure")
+        hourly := testPattern("Hour", "i", unit) ? price : (testPattern("Month", "i", unit) ? price / HOURS_PER_MONTH : price)
+        monthly := roundTo(hourly * HOURS_PER_MONTH, 2)
+        isFn := testPattern("Functions", "i", item.text("productName")) || code == "Y1"
+        if isFn {
+            if !fnRates.has(code) || monthly < fnRates.getOr(code, 0) { fnRates.put(code, monthly) }
+        } else {
+            if !appRates.has(code) || monthly < appRates.getOr(code, 0) { appRates.put(code, monthly) }
+        }
+    }
+    if appRates.has("F1") { appRates.put("F1", 0) }
+    if fnRates.has("Y1") { fnRates.put("Y1", 0) }
+    var appOut = Json {}
+    for k in appRates.keys() { appOut = appOut.set(k, jsonValue(appRates.getOr(k, 0))) }
+    var fnOut = Json {}
+    for k in fnRates.keys() { fnOut = fnOut.set(k, jsonValue(fnRates.getOr(k, 0))) }
+    return Json { appService: appOut, functionApp: fnOut }
+}
+
+func parseContainerRegistryRates(items: Json[]) Json {
+    var out = Json {}
+    for item in items {
+        if item.text("type") != "Consumption" || item.text("unitOfMeasure") != "1/Day" { continue }
+        skuName := item.text("skuName")
+        if item.text("meterName") != skuName + " Registry Unit" { continue }
+        out = out.set(skuName, jsonValue((item.num("retailPrice") * HOURS_PER_MONTH) / 24))
+    }
+    return out
+}
+
+func matchSqlSku(item: Json) string {
+    sku := item.text("skuName")
+    product := item.text("productName")
+    if testPattern("SQL Database Single Basic", "i", product) && testPattern("^Basic$", "i", sku) {
+        return "Basic"
+    }
+    if testPattern("SQL Database Single Standard", "i", product) {
+        m := findMatches("^(S\\d+)", "i", sku).list()
+        if m.length > 0 && m[0].list().length >= 2 { return toUpper(m[0].list()[1].asText()) }
+    }
+    if testPattern("SQL Database Single Premium", "i", product) {
+        m := findMatches("^(P\\d+)", "i", sku).list()
+        if m.length > 0 && m[0].list().length >= 2 { return toUpper(m[0].list()[1].asText()) }
+    }
+    if testPattern("Serverless", "i", product) && testPattern("Gen5", "i", sku) {
+        m := findMatches("(\\d+)\\s*vCore", "i", sku).list()
+        if m.length > 0 && m[0].list().length >= 2 { return "GP_S_Gen5_" + m[0].list()[1].asText() }
+    }
+    if testPattern("General Purpose", "i", product) && testPattern("Gen5", "i", sku) && !testPattern("Serverless", "i", product) {
+        m := findMatches("(\\d+)\\s*vCore", "i", sku).list()
+        if m.length > 0 && m[0].list().length >= 2 { return "GP_Gen5_" + m[0].list()[1].asText() }
+    }
+    return ""
+}
+
+func parseSqlDbRates(items: Json[]) Json {
+    rates := dict<number>()
+    for item in items {
+        if item.text("type") != "Consumption" { continue }
+        code := matchSqlSku(item)
+        if code == "" { continue }
+        price := item.num("retailPrice")
+        unit := item.text("unitOfMeasure")
+        hourly := testPattern("Hour", "i", unit) ? price : (testPattern("Month", "i", unit) ? price / HOURS_PER_MONTH : price)
+        monthly := roundTo(hourly * HOURS_PER_MONTH, 2)
+        if !rates.has(code) || monthly < rates.getOr(code, 0) {
+            rates.put(code, monthly)
+        }
+    }
+    var out = Json {}
+    for k in rates.keys() { out = out.set(k, jsonValue(rates.getOr(k, 0))) }
+    return out
+}
+
+func parseContainerInstanceRates(items: Json[]) Json {
+    var hasVcpu = false
+    var vcpu = 0
+    var hasMem = false
+    var mem = 0
+    for item in items {
+        if item.text("type") != "Consumption" { continue }
+        if testPattern("Windows", "i", item.text("productName")) || testPattern("Windows", "i", item.text("skuName")) {
+            continue
+        }
+        unit := item.text("unitOfMeasure")
+        price := item.num("retailPrice")
+        var perSec = 0
+        var validUnit = false
+        if testPattern("Second", "i", unit) {
+            perSec = price
+            validUnit = true
+        } else if testPattern("Hour", "i", unit) {
+            perSec = price / 3600
+            validUnit = true
+        }
+        if !validUnit { continue }
+        meter := item.text("meterName")
+        if testPattern("vCPU|Core", "i", meter) && !hasVcpu {
+            vcpu = perSec
+            hasVcpu = true
+        } else if testPattern("Memory", "i", meter) && !hasMem {
+            mem = perSec
+            hasMem = true
+        }
+    }
+    if !hasVcpu || !hasMem { return jsonValue(null) }
+    return Json { vcpuPerSecondUsd: vcpu, memoryGbPerSecondUsd: mem }
+}
+
+export func fetchAzurePricingRates(region: string, http: HttpHostServices) Json {
+    regionFilter := "armRegionName eq '" + replace(region, "'", "") + "'"
+    vmItems := fetchPageItems("serviceName eq 'Virtual Machines' and " + regionFilter, http)
+    diskItems := fetchPageItems("serviceFamily eq 'Storage' and " + regionFilter + " and serviceName eq 'Storage'", http)
+    redisItems := fetchPageItems("serviceName eq 'Redis Cache' and " + regionFilter, http)
+    appSvcItems := fetchPageItems("serviceName eq 'Azure App Service' and " + regionFilter, http)
+    sqlItems := fetchPageItems("serviceName eq 'SQL Database' and " + regionFilter, http)
+    aciItems := fetchPageItems("serviceName eq 'Container Instances' and " + regionFilter, http)
+    acrItems := fetchPageItems("serviceName eq 'Container Registry' and " + regionFilter, http)
+    parsedApp := parseAppServiceRates(appSvcItems)
+
+    return Json {
+        vmHourlyUsd: parseVmRates(vmItems),
+        diskGbMonthUsd: parseDiskRates(diskItems),
+        redisMonthlyUsd: parseRedisRates(redisItems),
+        appServiceMonthlyUsd: parsedApp.get("appService"),
+        functionAppMonthlyUsd: parsedApp.get("functionApp"),
+        sqlDbMonthlyUsd: parseSqlDbRates(sqlItems),
+        containerRegistryMonthlyUsd: parseContainerRegistryRates(acrItems),
+        containerInstance: parseContainerInstanceRates(aciItems)
+    }
+}
+
+export func estimateVmMonthlyPrices(sizes: Json[], rates: Json) Json {
+    vmRates := rates.get("vmHourlyUsd")
+    var out = Json {}
+    for sz in sizes {
+        id := sz.text("id")
+        if id == "" { continue }
+        val := vmRates.get(id)
+        if val.kind() == "number" {
+            out = out.set(id, jsonValue(roundTo(val.asNum() * HOURS_PER_MONTH, 2)))
+        }
+    }
+    return out
+}
+
+// ─── Pricing estimates (pricing-estimates.ts) ───────────────────────────────
+
+export func azureSupportsSizePricing(typeId: string) bool {
+    return typeId == "azure-vm" ||
+        typeId == "azure-aks-cluster" ||
+        typeId == "azure-postgres-flexible" ||
+        typeId == "azure-mysql-flexible"
+}
+
+export func getAzureCreateSizePricing(rates: Json, request: Json) Json {
+    return estimateVmMonthlyPrices(request.rows("sizes"), rates)
+}
+
+func pickField(fields: Json, keys: string[]) string {
+    for k in keys {
+        v := fields.text(k)
+        if v != "" { return v }
+    }
+    return ""
+}
+
+func positiveNum(raw: string, fallback: number) number {
+    if raw == "" { return fallback }
+    n := parseNumber(raw)
+    return finite(n) && n > 0 ? n : 0
+}
+
+func redisRateKey(fields: Json) string {
+    raw := pickField(fields, ["capacity"])
+    if testPattern("^[CP]\\d+$", "i", raw) { return toUpper(raw) }
+    sku := pickField(fields, ["sku"])
+    family := toLower(sku != "" ? sku : "Basic") == "premium" ? "P" : "C"
+    if raw == "" { return family + "0" }
+    n := parseNumber(raw)
+    if !finite(n) || n < 0 { return family + "0" }
+    return family + floor(n)
+}
+
+func makeEstimate(items: Json[], note: string, isPartial: bool) Json {
+    est := buildCostEstimate(items, "USD", note)
+    if !est.present() { return jsonValue(null) }
+    if isPartial {
+        return est.set("partial", jsonValue(true))
+    }
+    return est
+}
+
+export func estimateAzureCost(typeId: string, fields: Json, rates: Json) Json {
+    vmRates := rates.get("vmHourlyUsd")
+    diskRates := rates.get("diskGbMonthUsd")
+
+    if typeId == "azure-vm" {
+        sizeId := pickField(fields, ["size", "vmSize"])
+        hourlyVal := vmRates.get(sizeId)
+        diskGb := positiveNum(pickField(fields, ["bootDiskSizeGb", "osDiskSizeGb"]), 64)
+        var items: Json[] = []
+        hasCompute := hourlyVal.kind() == "number"
+        if hasCompute {
+            h := hourlyVal.asNum()
+            items.push(Json {
+                label: "Virtual machine (" + sizeId + ")",
+                monthlyAmount: h * HOURS_PER_MONTH,
+                detail: moneyStr(h) + "/hour × " + HOURS_PER_MONTH + " h"
+            })
+        }
+        perGbVal := diskRates.get(DEFAULT_DISK_SKU)
+        hasDisk := perGbVal.kind() == "number" && diskGb > 0
+        if hasDisk {
+            perGb := perGbVal.asNum()
+            items.push(Json {
+                label: "OS disk",
+                monthlyAmount: diskGb * perGb,
+                detail: "" + diskGb + " GB × " + moneyStr(perGb) + "/GB-month (" + DEFAULT_DISK_SKU + ")",
+                quantity: diskGb,
+                unit: "GB"
+            })
+        }
+        return makeEstimate(
+            items,
+            "Pay-as-you-go Linux rate. Bandwidth and public IPs are billed separately.",
+            !hasCompute || (diskGb > 0 && !hasDisk)
+        )
+    }
+
+    if typeId == "azure-aks-cluster" {
+        sizeId := pickField(fields, ["nodeSize", "vmSize"])
+        hourlyVal := vmRates.get(sizeId)
+        nodeCount := max(1, floor(positiveNum(pickField(fields, ["nodeCount"]), 3)))
+        perNodeDiskVal := diskRates.get(DEFAULT_DISK_SKU)
+        var items: Json[] = []
+        hasNodes := hourlyVal.kind() == "number"
+        if hasNodes {
+            nodes := hourlyVal.asNum() * HOURS_PER_MONTH
+            items.push(Json {
+                label: "Nodes (" + nodeCount + " × " + sizeId + ")",
+                monthlyAmount: nodes * nodeCount,
+                detail: "" + nodeCount + " × " + moneyStr(nodes) + "/month",
+                quantity: nodeCount,
+                unit: "nodes"
+            })
+        }
+        hasDisk := perNodeDiskVal.kind() == "number"
+        if hasDisk {
+            perGb := perNodeDiskVal.asNum()
+            items.push(Json {
+                label: "Node OS disks",
+                monthlyAmount: perGb * AKS_NODE_DISK_GB * nodeCount,
+                detail: "" + nodeCount + " × " + AKS_NODE_DISK_GB + " GB × " + moneyStr(perGb) + "/GB-month",
+                quantity: nodeCount * AKS_NODE_DISK_GB,
+                unit: "GB"
+            })
+        }
+        return makeEstimate(
+            items,
+            "The Free tier control plane costs nothing; Standard tier is billed per cluster.",
+            !hasNodes || !hasDisk
+        )
+    }
+
+    if typeId == "azure-container-instance" {
+        aci := rates.get("containerInstance")
+        if aci.kind() != "object" || !aci.present() { return jsonValue(null) }
+        cpu := positiveNum(pickField(fields, ["cpu"]), 1)
+        memoryGb := positiveNum(pickField(fields, ["memoryGb"]), 1.5)
+        secsPerMonth := HOURS_PER_MONTH * 3600
+        return makeEstimate(
+            [
+                Json {
+                    label: "vCPU",
+                    monthlyAmount: cpu * aci.num("vcpuPerSecondUsd") * secsPerMonth,
+                    detail: "" + cpu + " vCPU × " + HOURS_PER_MONTH + " h",
+                    quantity: cpu,
+                    unit: "vCPU"
+                },
+                Json {
+                    label: "Memory",
+                    monthlyAmount: memoryGb * aci.num("memoryGbPerSecondUsd") * secsPerMonth,
+                    detail: "" + memoryGb + " GB × " + HOURS_PER_MONTH + " h",
+                    quantity: memoryGb,
+                    unit: "GB"
+                }
+            ],
+            "Billed per second while the container group runs; assumes it runs all month.",
+            false
+        )
+    }
+
+    if typeId == "azure-redis-cache" {
+        code := redisRateKey(fields)
+        val := rates.get("redisMonthlyUsd").get(code)
+        if val.kind() != "number" { return jsonValue(null) }
+        return makeEstimate([Json { label: "Cache (" + code + ")", monthlyAmount: val.asNum(), detail: "Published monthly rate" }], "", false)
+    }
+
+    if typeId == "azure-app-service" {
+        sku := pickField(fields, ["sku"])
+        s := sku != "" ? sku : "B1"
+        val := rates.get("appServiceMonthlyUsd").get(s)
+        if val.kind() != "number" { return jsonValue(null) }
+        return makeEstimate([Json { label: "App Service plan (" + s + ")", monthlyAmount: val.asNum(), detail: "Published monthly rate" }], "", false)
+    }
+
+    if typeId == "azure-function-app" {
+        sku := pickField(fields, ["sku"])
+        s := sku != "" ? sku : "Y1"
+        val := rates.get("functionAppMonthlyUsd").get(s)
+        if val.kind() != "number" { return jsonValue(null) }
+        note := s == "Y1" ? "Consumption plan; executions beyond the free grant are billed on top." : ""
+        return makeEstimate([Json { label: "Plan (" + s + ")", monthlyAmount: val.asNum(), detail: "Published monthly rate" }], note, false)
+    }
+
+    if typeId == "azure-sql-database" {
+        sku := pickField(fields, ["sku"])
+        s := sku != "" ? sku : "Basic"
+        val := rates.get("sqlDbMonthlyUsd").get(s)
+        if val.kind() != "number" { return jsonValue(null) }
+        return makeEstimate([Json { label: "Database (" + s + ")", monthlyAmount: val.asNum(), detail: "Published monthly rate" }], "", false)
+    }
+
+    if typeId == "azure-container-registry" {
+        sku := pickField(fields, ["sku"])
+        s := sku != "" ? sku : "Basic"
+        val := rates.get("containerRegistryMonthlyUsd").get(s)
+        if val.kind() != "number" { return jsonValue(null) }
+        return makeEstimate(
+            [Json { label: "Registry (" + s + ")", monthlyAmount: val.asNum(), detail: "Published monthly rate" }],
+            "Storage over the tier's allowance, task minutes and data transfer are not included.",
+            false
+        )
+    }
+
+    if typeId == "azure-disk" {
+        diskSizeGb := positiveNum(pickField(fields, ["diskSizeGb", "sizeGb"]), 128)
+        skuRaw := pickField(fields, ["sku"])
+        sku := skuRaw != "" ? skuRaw : DEFAULT_DISK_SKU
+        perGbVal := diskRates.get(sku)
+        if perGbVal.kind() != "number" || diskSizeGb <= 0 { return jsonValue(null) }
+        perGb := perGbVal.asNum()
+        return makeEstimate(
+            [Json {
+                label: "Managed disk (" + sku + ")",
+                monthlyAmount: diskSizeGb * perGb,
+                detail: "" + diskSizeGb + " GB × " + moneyStr(perGb) + "/GB-month (" + sku + ")",
+                quantity: diskSizeGb,
+                unit: "GB"
+            }],
+            "",
+            false
+        )
+    }
+
+    return jsonValue(null)
+}
+
+// ─── Price Catalog (price-catalog.ts) ───────────────────────────────────────
+
+func knownVmSizeSpec(armSkuName: string) Json {
+    specs := Json {
+        Standard_B1ls: Json { vcpus: 1, memoryGb: 0.5, storageGb: 4 },
+        Standard_B1s: Json { vcpus: 1, memoryGb: 1, storageGb: 4 },
+        Standard_B1ms: Json { vcpus: 1, memoryGb: 2, storageGb: 4 },
+        Standard_B2s: Json { vcpus: 2, memoryGb: 4, storageGb: 8 },
+        Standard_B2ms: Json { vcpus: 2, memoryGb: 8, storageGb: 16 },
+        Standard_B4ms: Json { vcpus: 4, memoryGb: 16, storageGb: 32 },
+        Standard_B8ms: Json { vcpus: 8, memoryGb: 32, storageGb: 64 },
+        Standard_B12ms: Json { vcpus: 12, memoryGb: 48, storageGb: 96 },
+        Standard_B16ms: Json { vcpus: 16, memoryGb: 64, storageGb: 128 },
+        Standard_B20ms: Json { vcpus: 20, memoryGb: 80, storageGb: 160 },
+        Standard_D2s_v5: Json { vcpus: 2, memoryGb: 8 },
+        Standard_D4s_v5: Json { vcpus: 4, memoryGb: 16 },
+        Standard_D8s_v5: Json { vcpus: 8, memoryGb: 32 },
+        Standard_D16s_v5: Json { vcpus: 16, memoryGb: 64 },
+        Standard_D32s_v5: Json { vcpus: 32, memoryGb: 128 },
+        Standard_D48s_v5: Json { vcpus: 48, memoryGb: 192 },
+        Standard_D64s_v5: Json { vcpus: 64, memoryGb: 256 },
+        Standard_D96s_v5: Json { vcpus: 96, memoryGb: 384 },
+        Standard_D2ds_v5: Json { vcpus: 2, memoryGb: 8, storageGb: 75 },
+        Standard_D4ds_v5: Json { vcpus: 4, memoryGb: 16, storageGb: 150 },
+        Standard_D8ds_v5: Json { vcpus: 8, memoryGb: 32, storageGb: 300 },
+        Standard_D16ds_v5: Json { vcpus: 16, memoryGb: 64, storageGb: 600 },
+        Standard_D32ds_v5: Json { vcpus: 32, memoryGb: 128, storageGb: 1200 },
+        Standard_D48ds_v5: Json { vcpus: 48, memoryGb: 192, storageGb: 1800 },
+        Standard_D64ds_v5: Json { vcpus: 64, memoryGb: 256, storageGb: 2400 },
+        Standard_D96ds_v5: Json { vcpus: 96, memoryGb: 384, storageGb: 3600 },
+        Standard_D2as_v5: Json { vcpus: 2, memoryGb: 8 },
+        Standard_D4as_v5: Json { vcpus: 4, memoryGb: 16 },
+        Standard_D8as_v5: Json { vcpus: 8, memoryGb: 32 },
+        Standard_D16as_v5: Json { vcpus: 16, memoryGb: 64 },
+        Standard_D32as_v5: Json { vcpus: 32, memoryGb: 128 },
+        Standard_D48as_v5: Json { vcpus: 48, memoryGb: 192 },
+        Standard_D64as_v5: Json { vcpus: 64, memoryGb: 256 },
+        Standard_D96as_v5: Json { vcpus: 96, memoryGb: 384 },
+        Standard_E2s_v5: Json { vcpus: 2, memoryGb: 16 },
+        Standard_E4s_v5: Json { vcpus: 4, memoryGb: 32 },
+        Standard_E8s_v5: Json { vcpus: 8, memoryGb: 64 },
+        Standard_E16s_v5: Json { vcpus: 16, memoryGb: 128 },
+        Standard_E20s_v5: Json { vcpus: 20, memoryGb: 160 },
+        Standard_E32s_v5: Json { vcpus: 32, memoryGb: 256 },
+        Standard_E48s_v5: Json { vcpus: 48, memoryGb: 384 },
+        Standard_E64s_v5: Json { vcpus: 64, memoryGb: 512 },
+        Standard_E96s_v5: Json { vcpus: 96, memoryGb: 672 },
+        Standard_E104is_v5: Json { vcpus: 104, memoryGb: 672 },
+        Standard_E2as_v5: Json { vcpus: 2, memoryGb: 16 },
+        Standard_E4as_v5: Json { vcpus: 4, memoryGb: 32 },
+        Standard_E8as_v5: Json { vcpus: 8, memoryGb: 64 },
+        Standard_E16as_v5: Json { vcpus: 16, memoryGb: 128 },
+        Standard_E20as_v5: Json { vcpus: 20, memoryGb: 160 },
+        Standard_E32as_v5: Json { vcpus: 32, memoryGb: 256 },
+        Standard_E48as_v5: Json { vcpus: 48, memoryGb: 384 },
+        Standard_E64as_v5: Json { vcpus: 64, memoryGb: 512 },
+        Standard_E96as_v5: Json { vcpus: 96, memoryGb: 672 },
+        Standard_E112ias_v5: Json { vcpus: 112, memoryGb: 672 },
+        Standard_F2s_v2: Json { vcpus: 2, memoryGb: 4, storageGb: 16 },
+        Standard_F4s_v2: Json { vcpus: 4, memoryGb: 8, storageGb: 32 },
+        Standard_F8s_v2: Json { vcpus: 8, memoryGb: 16, storageGb: 64 },
+        Standard_F16s_v2: Json { vcpus: 16, memoryGb: 32, storageGb: 128 },
+        Standard_F32s_v2: Json { vcpus: 32, memoryGb: 64, storageGb: 256 },
+        Standard_F48s_v2: Json { vcpus: 48, memoryGb: 96, storageGb: 384 },
+        Standard_F64s_v2: Json { vcpus: 64, memoryGb: 128, storageGb: 512 },
+        Standard_F72s_v2: Json { vcpus: 72, memoryGb: 144, storageGb: 576 },
+        Standard_NC4as_T4_v3: Json { vcpus: 4, memoryGb: 28, storageGb: 176, gpuCount: 1, gpuModel: "NVIDIA T4", gpuMemoryGb: 16 },
+        Standard_NC8as_T4_v3: Json { vcpus: 8, memoryGb: 56, storageGb: 352, gpuCount: 1, gpuModel: "NVIDIA T4", gpuMemoryGb: 16 },
+        Standard_NC16as_T4_v3: Json { vcpus: 16, memoryGb: 110, storageGb: 352, gpuCount: 1, gpuModel: "NVIDIA T4", gpuMemoryGb: 16 },
+        Standard_NC64as_T4_v3: Json { vcpus: 64, memoryGb: 440, storageGb: 2816, gpuCount: 4, gpuModel: "NVIDIA T4", gpuMemoryGb: 16 },
+        Standard_NC24ads_A100_v4: Json { vcpus: 24, memoryGb: 220, storageGb: 64, gpuCount: 1, gpuModel: "NVIDIA A100 PCIe", gpuMemoryGb: 80 },
+        Standard_NC48ads_A100_v4: Json { vcpus: 48, memoryGb: 440, storageGb: 128, gpuCount: 2, gpuModel: "NVIDIA A100 PCIe", gpuMemoryGb: 80 },
+        Standard_NC96ads_A100_v4: Json { vcpus: 96, memoryGb: 880, storageGb: 256, gpuCount: 4, gpuModel: "NVIDIA A100 PCIe", gpuMemoryGb: 80 },
+        Standard_ND96isr_H100_v5: Json { vcpus: 96, memoryGb: 1900, storageGb: 1024, gpuCount: 8, gpuModel: "NVIDIA H100", gpuMemoryGb: 80 },
+        Standard_NV6ads_A10_v5: Json { vcpus: 6, memoryGb: 55, storageGb: 180, gpuModel: "NVIDIA A10" },
+        Standard_NV12ads_A10_v5: Json { vcpus: 12, memoryGb: 110, storageGb: 360, gpuModel: "NVIDIA A10" },
+        Standard_NV18ads_A10_v5: Json { vcpus: 18, memoryGb: 220, storageGb: 720, gpuModel: "NVIDIA A10" },
+        Standard_NV36ads_A10_v5: Json { vcpus: 36, memoryGb: 440, storageGb: 1440, gpuCount: 1, gpuModel: "NVIDIA A10", gpuMemoryGb: 24 },
+        Standard_NV36adms_A10_v5: Json { vcpus: 36, memoryGb: 880, storageGb: 2880, gpuCount: 1, gpuModel: "NVIDIA A10", gpuMemoryGb: 24 },
+        Standard_NV72ads_A10_v5: Json { vcpus: 72, memoryGb: 880, storageGb: 2880, gpuCount: 2, gpuModel: "NVIDIA A10", gpuMemoryGb: 24 }
+    }
+    return specs.get(armSkuName)
+}
+
+export func vcpusFromSizeName(armSkuName: string) Json {
+    matches := findMatches("^Standard_([A-Z]+)(\\d+)(?:-(\\d+))?[a-z]*(?:_.*?)??(?:_v(\\d+))?$", "", armSkuName).list()
+    if matches.length == 0 || matches[0].list().length < 5 { return jsonValue(null) }
+    parts := matches[0].list()
+    family := parts[1].asText()
+    verText := parts[4].asText()
+    version := verText != "" ? readJson(verText).asNum() : 1
+    if family == "A" && verText == "" { return jsonValue(null) }
+    if includes(["D", "DS", "G", "GS"], family) && version <= 2 { return jsonValue(null) }
+    constrained := parts[3].asText()
+    numStr := constrained != "" ? constrained : parts[2].asText()
+    parsed := readJson(numStr)
+    if parsed.kind() == "number" && finite(parsed.asNum()) && parsed.asNum() > 0 {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+func specsForVmSku(armSkuName: string) Json {
+    isArm := testPattern("^Standard_[A-Z]+\\d+(?:-\\d+)?[a-z]*p[a-z]*_", "", armSkuName)
+    arch := isArm ? "arm64" : "x86_64"
+    known := knownVmSizeSpec(armSkuName)
+    if known.kind() == "object" {
+        var out = Json {
+            vcpus: known.num("vcpus"),
+            memoryGb: known.num("memoryGb"),
+            architecture: arch
+        }
+        if known.get("gpuCount").kind() == "number" { out = out.set("gpuCount", known.get("gpuCount")) }
+        if known.text("gpuModel") != "" { out = out.set("gpuModel", known.get("gpuModel")) }
+        if known.get("gpuMemoryGb").kind() == "number" { out = out.set("gpuMemoryGb", known.get("gpuMemoryGb")) }
+        if known.get("storageGb").kind() == "number" {
+            out = out.set("storageGb", known.get("storageGb"))
+            out = out.set("storageType", jsonValue("ssd"))
+        }
+        return out
+    }
+    vc := vcpusFromSizeName(armSkuName)
+    var out = Json { architecture: arch }
+    if vc.kind() == "number" { out = out.set("vcpus", vc) }
+    return out
+}
+
+func catalogTermOf(raw: string) string {
+    if raw == "1 Year" { return "1yr" }
+    if raw == "3 Years" { return "3yr" }
+    return ""
+}
+
+func sortStrings(items: string[]) string[] {
+    var out: string[] = []
+    for item in items {
+        var inserted = false
+        var next: string[] = []
+        for existing in out {
+            if !inserted && item < existing {
+                next.push(item)
+                inserted = true
+            }
+            next.push(existing)
+        }
+        if !inserted { next.push(item) }
+        out = next
+    }
+    return out
+}
+
+export func mapVmCatalogRows(items: Json[], region: string) Json[] {
+    seriesBySku := dict<string>()
+    pricesBySku := dict<Json>()
+
+    for item in items {
+        sku := item.text("armSkuName")
+        if !startsWith(sku, "Standard_") { continue }
+        if testPattern("Windows", "i", item.text("productName")) { continue }
+        itemRegion := item.text("armRegionName")
+        if itemRegion != "" && itemRegion != region { continue }
+        if !testPattern("Hour", "i", item.text("unitOfMeasure")) { continue }
+        label := item.text("skuName") + " " + item.text("meterName")
+        if testPattern("Low Priority", "i", label) { continue }
+
+        currency := item.text("currencyCode") != "" ? item.text("currencyCode") : "USD"
+        effDate := item.text("effectiveStartDate")
+        itemType := item.text("type")
+
+        var candidates: Json[] = []
+        if itemType == "Consumption" {
+            isSpot := testPattern("Spot", "i", label)
+            var p = Json {
+                region,
+                unit: "hour",
+                currency,
+                rateType: isSpot ? "spot" : "on-demand",
+                amount: item.num("retailPrice")
+            }
+            if effDate != "" { p = p.set("effectiveDate", jsonValue(effDate)) }
+            candidates.push(p)
+            if !isSpot {
+                for plan in item.rows("savingsPlan") {
+                    term := catalogTermOf(plan.text("term"))
+                    if term == "" { continue }
+                    candidates.push(Json {
+                        region,
+                        unit: "hour",
+                        currency,
+                        rateType: "savings-plan",
+                        term,
+                        amount: plan.num("retailPrice")
+                    })
+                }
+            }
+        } else if itemType == "Reservation" {
+            term := catalogTermOf(item.text("reservationTerm"))
+            if term != "" {
+                hrs := term == "1yr" ? HOURS_PER_YEAR : 3 * HOURS_PER_YEAR
+                var p = Json {
+                    region,
+                    unit: "hour",
+                    currency,
+                    rateType: "reserved",
+                    term,
+                    amount: item.num("retailPrice") / hrs
+                }
+                if effDate != "" { p = p.set("effectiveDate", jsonValue(effDate)) }
+                candidates.push(p)
+            }
+        }
+
+        if candidates.length == 0 { continue }
+
+        if !seriesBySku.has(sku) {
+            sm := findMatches("^Virtual Machines (.+?) Series", "", item.text("productName")).list()
+            if sm.length > 0 && sm[0].list().length >= 2 && sm[0].list()[1].asText() != "" {
+                seriesBySku.put(sku, sm[0].list()[1].asText())
+            }
+        }
+
+        var priceMap = pricesBySku.getOr(sku, Json {})
+        for cand in candidates {
+            key := cand.text("rateType") + "|" + cand.text("term")
+            existing := priceMap.get(key)
+            if existing.kind() != "object" || cand.num("amount") < existing.num("amount") {
+                priceMap = priceMap.set(key, cand)
+            }
+        }
+        pricesBySku.put(sku, priceMap)
+    }
+
+    var products: Json[] = []
+    for sku in sortStrings(pricesBySku.keys()) {
+        priceMap := pricesBySku.getOr(sku, Json {})
+        var validPrices: Json[] = []
+        for k in priceMap.keys() {
+            p := priceMap.get(k)
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 && len(curr) == 3 && reg != "" {
+                validPrices.push(p)
+            }
+        }
+        if validPrices.length == 0 { continue }
+        isGpu := startsWith(sku, "Standard_N")
+        var prod = Json {
+            sku,
+            name: stripPrefix(sku, "Standard_"),
+            serviceId: "virtual-machines",
+            family: isGpu ? "gpu" : "compute",
+            specs: specsForVmSku(sku),
+            prices: validPrices,
+            estimate: Json {
+                resourceTypeId: "azure-vm",
+                fields: Json { region: "{region}", size: sku }
+            }
+        }
+        sName := seriesBySku.getOr(sku, "")
+        if sName != "" { prod = prod.set("series", jsonValue(sName)) }
+        products.push(prod)
+    }
+    return products
+}
+
+export func fetchAzurePriceCatalog(request: Json, http: HttpHostServices, cache: Dict<Json>) Json {
+    if request.text("serviceId") != "virtual-machines" {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    regionRaw := request.text("region")
+    region := regionRaw != "" ? regionRaw : "eastus"
+    if !testPattern("^[a-z0-9]+$", "", region) {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    nowMs := now()
+    if cache.has(region) {
+        hit := cache.getOr(region, Json {})
+        if nowMs - hit.num("at") < PRICE_CATALOG_CACHE_MS {
+            return Json { ok: true, result: hit.get("result") }
+        }
+    }
+    res := fetchRetailPrices(
+        "serviceName eq 'Virtual Machines' and armRegionName eq '" + region + "' and priceType ne 'DevTestConsumption'",
+        http,
+        40
+    )
+    if !res.flag("ok") { return res }
+    var result = Json { products: mapVmCatalogRows(res.rows("items"), region) }
+    if res.flag("truncated") { result = result.set("truncated", jsonValue(true)) }
+    cache.put(region, Json { at: nowMs, result })
+    return Json { ok: true, result }
+}

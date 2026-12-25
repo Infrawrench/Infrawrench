@@ -1,0 +1,280 @@
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { floor, max } from "std/math"
+import { compareText, dict, includes, sorted } from "std/collections"
+import { join, substring } from "std/str"
+import { sqlQuery } from "std/sql"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, memberAccess, secondsOf, stringsOf, timeOrNull } from "./auth"
+import { expandPermission, grants } from "./permissions"
+import { isTrue } from "./team"
+
+// Credentials nobody uses, and access nobody needs. The audit log only records
+// writes, so nothing here ever judges a read permission.
+
+const DAY = 86400
+const HISTORY_NEEDED = 30
+const NEW_KEY_GRACE = 14
+
+// The permission an audit action is evidence of, or "".
+func permissionShownBy(action: string) string {
+    if includes(["access_request.approve", "access_request.deny", "access_request.revoke"], action) { return "access:approve" }
+    if includes(["access_request.create", "access_request.withdraw"], action) { return "access:request" }
+    if includes(["ssh_host_key.trusted", "ssh_host_key.replaced", "ssh_host_key.removed"], action) { return "accounts:write" }
+    if includes(["api_key.create", "api_key.revoke"], action) { return "apikeys:write" }
+    if includes(["bastion.create", "bastion.revoke"], action) { return "bastions:write" }
+    if includes(["budget.create", "budget.update", "budget.delete"], action) { return "budgets:write" }
+    if includes(["cost_centre.create", "cost_centre.update", "cost_centre.delete", "cost_allocation_rule.create", "cost_allocation_rule.update", "cost_allocation_rule.delete", "cost_allocation_rule.swap", "costs.push"], action) { return "costs:write" }
+    if includes(["change_freeze.override"], action) { return "freezes:override" }
+    if includes(["change_freeze.create", "change_freeze.update", "change_freeze.delete", "change_freeze.end"], action) { return "freezes:write" }
+    if includes(["tag_policy.update", "tag_key_settings.update", "billing_rule.create", "billing_rule.update", "billing_rule.delete"], action) { return "org:settings:write" }
+    if includes(["page.raise", "page.clear"], action) { return "pages:write" }
+    if includes(["resource.delete"], action) { return "resources:delete" }
+    if includes(["resource.invoke_action", "ssh.exec", "ssh.fanout.run", "ssh.session.opened", "ssh.session.chain_opened", "ssh.agent.session_opened", "sql.execute", "kv.command", "docker.command"], action) { return "resources:execute" }
+    if includes(["resource.create", "resource.update", "resource.attach", "resource.apply_manifest", "resource_lease.create", "resource_lease.update", "resource_lease.cancel", "resource_lease.delete", "resource_schedule.create", "resource_schedule.update", "resource_schedule.delete", "probe.create", "probe.update", "probe.delete", "slo.create", "slo.update", "slo.delete", "log_workspace_query.create", "log_workspace_query.update", "log_workspace_query.delete"], action) { return "resources:write" }
+    if includes(["account.credentials.read", "credential.export", "secret.access"], action) { return "secrets:read" }
+    if includes(["secret.add_version", "secret_version.destroy"], action) { return "secrets:write" }
+    if includes(["session_recording.view"], action) { return "session-recordings:read" }
+    if includes(["session_recording.delete", "session_recording.settings.update"], action) { return "session-recordings:write" }
+    if includes(["ssh.snippet.create", "ssh.snippet.update", "ssh.snippet.delete"], action) { return "ssh-keys:write" }
+    if includes(["storage.delete", "storage.mkdir"], action) { return "storage:write" }
+    if includes(["tag_policy.override"], action) { return "tag-policy:override" }
+    if includes(["member.invite"], action) { return "team:invite" }
+    if includes(["member.remove"], action) { return "team:remove" }
+    if includes(["member.role_change", "role.create", "role.update", "role.delete"], action) { return "team:role:write" }
+    if includes(["workflow.run", "workflow.delete"], action) { return "workflows:write" }
+    return ""
+}
+
+func witnessed() string[] {
+    return ["access:approve", "access:request", "accounts:write", "apikeys:write", "bastions:write", "budgets:write", "costs:write", "freezes:override", "freezes:write", "org:settings:write", "pages:write", "resources:delete", "resources:execute", "resources:write", "secrets:read", "secrets:write", "session-recordings:read", "session-recordings:write", "ssh-keys:write", "storage:write", "tag-policy:override", "team:invite", "team:remove", "team:role:write", "workflows:write"]
+}
+
+func rows(services: ApiServices, sql: string, args: Json[]) Json[] {
+    var none: Json[] = []
+    return match sqlQuery(services.db, sql, args) {
+        ok(found) => found,
+        err(e) => {
+            eprintln("Credential hygiene could not read: " + e.message)
+            return none
+        },
+    }
+}
+
+func daysSince(then: number, now: number) number { return max(0, floor((now - then) / DAY)) }
+
+func usedPermissions(actions: string[]) string[] {
+    var out: string[] = []
+    for permission in witnessed() {
+        for action in actions {
+            if permissionShownBy(action) == permission {
+                out.push(permission)
+                break
+            }
+        }
+    }
+    return out
+}
+
+// What was granted, can be seen in the audit log, and never was.
+func unusedOf(granted: string[], used: string[]) string[] {
+    var held: string[] = []
+    for entry in granted {
+        for permission in expandPermission(entry) { held.push(permission) }
+    }
+    var out: string[] = []
+    for permission in witnessed() {
+        if includes(held, permission) && !grants(used, permission) { out.push(permission) }
+    }
+    return out
+}
+
+func actionsBy(services: ApiServices, orgId: string, column: string, extra: string, since: string) Dict<string[]> {
+    out := dict<string[]>()
+    for row in rows(services, "SELECT DISTINCT " + column + " AS who, action FROM audit_logs WHERE organization_id = $1 AND created_at >= $2 AND " + column + " IS NOT NULL" + extra, [jsonValue(orgId), jsonValue(since)]) {
+        var none: string[] = []
+        var actions = out.getOr(row.text("who"), none)
+        actions.push(row.text("action"))
+        out.put(row.text("who"), actions)
+    }
+    return out
+}
+
+func ownerOf(row: Json) string {
+    if row.text("owner_name") != "" { return row.text("owner_name") }
+    return row.text("owner_email") != "" ? row.text("owner_email") : "an unknown owner"
+}
+
+func finding(entity: string, id: string, name: string, what: string, kind: string, severity: string, title: string, detail: string, advice: string, facts: Json) Json {
+    return Json {
+        entityType: entity,
+        entityId: id,
+        entityName: name,
+        id: entity + ":" + id + ":" + what,
+        kind,
+        severity,
+        title,
+        detail,
+        recommendation: advice,
+        facts
+    }
+}
+
+func apiKeyFindings(services: ApiServices, orgId: string, now: number, window: number) Json[] {
+    var out: Json[] = []
+    since := now - window * DAY
+    acted := actionsBy(services, orgId, "api_key_id", "", isoAt(since))
+    for key in rows(services, "SELECT k.id, k.name, k.prefix, k.scopes, k.last_used_at, k.expires_at, k.created_at, u.email AS owner_email, u.display_name AS owner_name FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.organization_id = $1 AND k.revoked_at IS NULL", [jsonValue(orgId)]) {
+        id := key.text("id")
+        owner := ownerOf(key)
+        label := key.text("name") + " (" + key.text("prefix") + "…)"
+        scopes := stringsOf(jsonColumn(key, "scopes"))
+        expires := secondsOf(key, "expires_at")
+        if expires > 0 && expires <= now {
+            ago := daysSince(expires, now)
+            out.push(finding("api-key", id, label, "expired", "api_key_expired_not_revoked", "low",
+                "Expired API key still listed: " + label,
+                "Expired " + ago + " days ago and has not been revoked. It can no longer authenticate.",
+                "Revoke it so the key list reflects what is actually live.",
+                Json { owner, expiredDaysAgo: ago, scopes: join(scopes, ", ") }))
+            continue
+        }
+        anything := includes(scopes, "*")
+        if anything {
+            out.push(finding("api-key", id, label, "wildcard", "api_key_wildcard_scope", "high",
+                "API key with unrestricted scope: " + label,
+                "Held by " + owner + " with the `*` scope, so it can do anything its owner can, including deleting resources and reading credentials.",
+                "Re-mint it with the specific scopes the integration needs. A key is bounded by its owner's role, but `*` means it inherits every widening of that role too.",
+                Json { owner, scopes: "*", lastUsedAt: timeOrNull(key, "last_used_at") }))
+        }
+        used := secondsOf(key, "last_used_at")
+        if used == 0 {
+            age := daysSince(secondsOf(key, "created_at"), now)
+            if age >= NEW_KEY_GRACE {
+                out.push(finding("api-key", id, label, "never-used", "api_key_never_used", "medium",
+                    "API key never used: " + label,
+                    "Created " + age + " days ago by " + owner + " and has never authenticated.",
+                    "Revoke it. A credential that has never been used is one nobody will notice the loss of.",
+                    Json { owner, createdDaysAgo: age, scopes: join(scopes, ", ") }))
+            }
+            continue
+        }
+        if used < since {
+            idle := daysSince(used, now)
+            out.push(finding("api-key", id, label, "idle", "api_key_idle", "medium",
+                "API key unused for " + idle + " days: " + label,
+                "Held by " + owner + "; last authenticated " + substring(isoAt(used), 0, 10) + ".",
+                "Revoke it, or find out what stopped calling. Either answer is better than the current one.",
+                Json { owner, idleDays: idle, scopes: join(scopes, ", ") }))
+            continue
+        }
+        if anything { continue }
+        var none: string[] = []
+        exercised := usedPermissions(acted.getOr(id, none))
+        unused := unusedOf(scopes, exercised)
+        if unused.length == 0 { continue }
+        did := exercised.length > 0 ? "" + exercised.length : "none"
+        out.push(finding("api-key", id, label, "unused-scopes", "api_key_unused_scopes", "low",
+            "API key carries " + unused.length + " scope" + (unused.length == 1 ? "" : "s") + " it never uses: " + label,
+            "In the last " + window + " days this key exercised " + did + " of its write scopes. Unused: " + join(unused, ", ") + ".",
+            "Narrow the key to what it actually calls. Only write-shaped scopes are judged here; reads leave no audit trail, so nothing is concluded about them.",
+            Json { owner, unusedScopes: join(unused, ", "), windowDays: window }))
+    }
+    return out
+}
+
+func sshKeyFindings(services: ApiServices, orgId: string, now: number, window: number) Json[] {
+    var out: Json[] = []
+    since := now - window * DAY
+    var seen: string[] = []
+    for row in rows(services, "SELECT DISTINCT metadata->>'sshKeyId' AS id FROM audit_logs WHERE organization_id = $1 AND created_at >= $2 AND metadata->>'sshKeyId' IS NOT NULL", [jsonValue(orgId), jsonValue(isoAt(since))]) {
+        seen.push(row.text("id"))
+    }
+    for key in rows(services, "SELECT k.id, k.name, k.is_imported, CASE WHEN k.encrypted_private_key IS NULL THEN 0 ELSE 1 END AS stored, k.created_at, u.email AS owner_email, u.display_name AS owner_name FROM ssh_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.organization_id = $1", [jsonValue(orgId)]) {
+        added := secondsOf(key, "created_at")
+        if added > since || includes(seen, key.text("id")) { continue }
+        owner := ownerOf(key)
+        stored := key.num("stored") == 1
+        half := stored ? "Its private half is stored server-side, so this is a live credential nobody is using." : "Public key only."
+        out.push(finding("ssh-key", key.text("id"), key.text("name"), "unused", "ssh_key_never_used", stored ? "medium" : "low",
+            "SSH key unused for at least " + window + " days: " + key.text("name"),
+            "Held by " + owner + ", added " + substring(isoAt(added), 0, 10) + ". " + half + " Recorded uses cover terminal sessions, fan-out runs, agent forwarding and the ssh_exec tool.",
+            "Delete it, or remove the corresponding entry from the hosts' authorized_keys. Deleting it here does not revoke it on the host.",
+            Json { owner, addedDaysAgo: daysSince(added, now), privateKeyStored: stored, imported: isTrue(key, "is_imported") }))
+    }
+    return out
+}
+
+func memberFindings(services: ApiServices, orgId: string, now: number, window: number) Json[] {
+    var out: Json[] = []
+    acted := actionsBy(services, orgId, "user_id", " AND api_key_id IS NULL", isoAt(now - window * DAY))
+    for member in rows(services, "SELECT m.user_id, r.name AS role_name, u.email, u.display_name FROM organization_members m LEFT JOIN roles r ON r.id = m.role_id LEFT JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1", [jsonValue(orgId)]) {
+        id := member.text("user_id")
+        access := memberAccess(services, orgId, id, false)
+        if access.role == "owner" || access.permissions.length == 0 { continue }
+        var none: string[] = []
+        exercised := usedPermissions(acted.getOr(id, none))
+        unused := unusedOf(access.permissions, exercised)
+        granted := unusedOf(access.permissions, none).length
+        if unused.length == 0 { continue }
+        var name = member.text("display_name")
+        if name == "" { name = member.text("email") != "" ? member.text("email") : id }
+        role := member.text("role_name") != "" ? member.text("role_name") : access.role
+        var shown: string[] = []
+        for permission in unused {
+            if shown.length < 8 { shown.push(permission) }
+        }
+        more := unused.length > 8 ? ", and " + (unused.length - 8) + " more" : ""
+        out.push(finding("member", id, name, "unused-permissions", "member_unused_permissions", unused.length == granted && granted >= 5 ? "medium" : "low",
+            name + " has not used " + unused.length + " of " + granted + " write permissions " + role + " grants",
+            "Over the last " + window + " days: " + exercised.length + " exercised, " + unused.length + " never seen: " + join(shown, ", ") + more + ".",
+            "Consider a narrower role, with break-glass access for the occasional exception. Only write-shaped permissions are judged: reads leave no audit trail, so nothing here says anything about what they can see.",
+            Json { role, exercised: join(exercised, ", "), unused: join(unused, ", "), windowDays: window }))
+    }
+    return out
+}
+
+func rank(severity: string) number {
+    if severity == "high" { return 0 }
+    return severity == "medium" ? 1 : 2
+}
+
+export func hygieneReport(services: ApiServices, orgId: string, window: number) Json {
+    now := currentUnixSec(services)
+    var history = -1
+    for row in rows(services, "SELECT MIN(created_at) AS oldest FROM audit_logs WHERE organization_id = $1", [jsonValue(orgId)]) {
+        if row.get("oldest").present() { history = daysSince(secondsOf(row, "oldest"), now) }
+    }
+    enough := history >= HISTORY_NEEDED
+    var found = apiKeyFindings(services, orgId, now, window)
+    for item in sshKeyFindings(services, orgId, now, window) { found.push(item) }
+    if enough {
+        for item in memberFindings(services, orgId, now, window) { found.push(item) }
+    }
+    ordered := sorted(found, (a: Json, b: Json) => {
+        gap := rank(a.text("severity")) - rank(b.text("severity"))
+        return gap != 0 ? gap : compareText(a.text("title"), b.text("title"))
+    })
+    counted := [0, 0, 0]
+    for item in ordered { counted[rank(item.text("severity"))] = counted[rank(item.text("severity"))] + 1 }
+    return Json {
+        generatedAt: isoAt(now),
+        windowDays: window,
+        auditHistoryDays: history >= 0 ? jsonValue(history) : jsonValue(null),
+        permissionFindingsWithheld: !enough,
+        findings: jsonValue(ordered),
+        counts: Json { high: counted[0], medium: counted[1], low: counted[2], total: ordered.length }
+    }
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func only_write_permissions_are_judged() {
+        var none: string[] = []
+        assertEq(unusedOf(["resources:read"], none).length, 0)
+        assertEq(join(unusedOf(["resources:*"], usedPermissions(["resource.delete", "sync.push"])), " "), "resources:execute resources:write")
+        assertEq(unusedOf(["*"], none).length, witnessed().length)
+    }
+}

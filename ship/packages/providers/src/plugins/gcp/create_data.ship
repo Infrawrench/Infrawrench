@@ -1,0 +1,1831 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, trimEnd, split, join, len, substring, indexOf,
+    startsWith, contains, replace, stripPrefix
+} from "std/str"
+import { floor, max } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    gcpPost, gcpRawHttp, makeResourceId, nowIso, lastSegment, parseNumOr
+} from "./api"
+import { gcpRegions, regionOption, engineInfoFromVersion } from "./regions"
+
+const DATA_CREATE_TYPES = [
+    "cloudsql-instance",
+    "alloydb-cluster",
+    "alloydb-instance",
+    "spanner-instance",
+    "spanner-database",
+    "spanner-backup",
+    "bigtable-instance",
+    "firestore-database",
+    "memorystore-redis",
+    "memorystore-memcached",
+    "memorystore-valkey",
+    "bigquery-dataset",
+    "bigquery-table"
+]
+
+const VALKEY_ENGINE_VERSIONS = [
+    "VALKEY_9_1",
+    "VALKEY_9_0",
+    "VALKEY_8_0",
+    "VALKEY_7_2"
+]
+
+export func handlesDataCreate(typeId: string) bool {
+    return includes(DATA_CREATE_TYPES, typeId)
+}
+
+func fieldStr(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    return v.asText()
+}
+
+func fieldNonEmpty(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    s := v.asText()
+    return s != "" ? s : fallback
+}
+
+func apiFailMsg(prefix: string, res: Json) string {
+    if res.num("status") == 0 {
+        return res.text("error")
+    }
+    return prefix + " " + res.num("status") + ": " + res.text("rawBody")
+}
+
+func tailAfterColon2(resourceId: string) string {
+    if resourceId == "" { return "" }
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    var tail: string[] = []
+    var idx = 2
+    for idx < parts.length {
+        tail.push(parts[idx])
+        idx = idx + 1
+    }
+    return join(tail, ":")
+}
+
+func resolveNetworkPath(project: string, network: string) string {
+    projectsIdx := indexOf(network, "projects/")
+    if projectsIdx >= 0 {
+        return substring(network, projectsIdx, len(network))
+    }
+    return "projects/" + project + "/global/networks/" + network
+}
+
+// Parse the `authorizedNetworks` create-form field into the Cloud SQL API
+// shape `[{ name, value: "<cidr>" }, ...]`.
+func parseAuthorizedNetworks(raw: string) Json {
+    if raw == "" {
+        return Json { ok: true, networks: [] }
+    }
+    normalized := replace(raw, ",", "\n")
+    parts := split(normalized, "\n")
+    var out: Json[] = []
+    for part in parts {
+        cidr := trim(part)
+        if cidr == "" { continue }
+        if !testPattern("^[0-9a-fA-F:.]+/[0-9]{1,3}$", "", cidr) {
+            return Json {
+                ok: false,
+                error: "Invalid CIDR in Authorized Networks: \"" + cidr + "\". Use forms like 1.2.3.4/32 or 10.0.0.0/8."
+            }
+        }
+        out.push(Json {
+            name: "infrawrench-" + (out.length + 1),
+            value: cidr
+        })
+    }
+    return Json { ok: true, networks: out }
+}
+
+// Look up this machine's current public IP via a public echo service. Used
+// by the Authorized Networks field's "Detect my IP" action.
+export func detectMyPublicIp(httpService: HttpHostServices, existing: string) Json {
+    res := gcpRawHttp(
+        httpService,
+        "GET",
+        "https://api.ipify.org?format=text",
+        Json {},
+        "",
+        false
+    )
+    if !res.flag("ok") {
+        if res.num("status") == 0 {
+            return Json { ok: false, error: "Couldn't detect public IP (" + res.text("error") + ")" }
+        }
+        return Json { ok: false, error: "Couldn't detect public IP (" + res.num("status") + ")" }
+    }
+    ip := trim(res.text("rawBody"))
+    if !testPattern("^[0-9.]+$", "", ip) && !testPattern("^[0-9a-fA-F:]+$", "", ip) {
+        return Json { ok: false, error: "Public-IP service returned an unexpected value: " + ip }
+    }
+    cidr := contains(ip, ":") ? (ip + "/128") : (ip + "/32")
+    trimmed := trimEnd(existing)
+    if trimmed == "" {
+        return Json { ok: true, value: cidr }
+    }
+    existingParts := split(replace(trimmed, ",", "\n"), "\n")
+    for seg in existingParts {
+        if trim(seg) == cidr {
+            return Json { ok: true, value: trimmed }
+        }
+    }
+    return Json { ok: true, value: trimmed + "\n" + cidr }
+}
+
+// ---------------------------------------------------------------------------
+// Config builders
+// ---------------------------------------------------------------------------
+
+func cloudSqlConfig() Json {
+    return Json {
+        fields: [
+            Json { key: "name", label: "Instance Name", kind: "text", required: true },
+            Json {
+                key: "databaseVersion",
+                label: "Database Version",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "POSTGRES_18", label: "PostgreSQL 18" },
+                    Json { id: "POSTGRES_17", label: "PostgreSQL 17" },
+                    Json { id: "POSTGRES_16", label: "PostgreSQL 16" },
+                    Json { id: "POSTGRES_15", label: "PostgreSQL 15" },
+                    Json { id: "POSTGRES_14", label: "PostgreSQL 14" },
+                    Json { id: "MYSQL_8_4", label: "MySQL 8.4" },
+                    Json { id: "MYSQL_8_0", label: "MySQL 8.0" },
+                    Json { id: "MYSQL_5_7", label: "MySQL 5.7" },
+                    Json { id: "SQLSERVER_2022_ENTERPRISE", label: "SQL Server 2022 Enterprise" },
+                    Json { id: "SQLSERVER_2022_STANDARD", label: "SQL Server 2022 Standard" },
+                    Json { id: "SQLSERVER_2022_EXPRESS", label: "SQL Server 2022 Express" },
+                    Json { id: "SQLSERVER_2022_WEB", label: "SQL Server 2022 Web" },
+                    Json { id: "SQLSERVER_2019_ENTERPRISE", label: "SQL Server 2019 Enterprise" },
+                    Json { id: "SQLSERVER_2019_STANDARD", label: "SQL Server 2019 Standard" },
+                    Json { id: "SQLSERVER_2019_EXPRESS", label: "SQL Server 2019 Express" },
+                    Json { id: "SQLSERVER_2019_WEB", label: "SQL Server 2019 Web" },
+                    Json { id: "SQLSERVER_2017_ENTERPRISE", label: "SQL Server 2017 Enterprise" },
+                    Json { id: "SQLSERVER_2017_STANDARD", label: "SQL Server 2017 Standard" },
+                    Json { id: "SQLSERVER_2017_EXPRESS", label: "SQL Server 2017 Express" },
+                    Json { id: "SQLSERVER_2017_WEB", label: "SQL Server 2017 Web" }
+                ],
+                defaultValue: "POSTGRES_18"
+            },
+            Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "tier",
+                label: "Machine Tier",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "db-f1-micro", label: "db-f1-micro (shared, 0.6 GB)" },
+                    Json { id: "db-g1-small", label: "db-g1-small (shared, 1.7 GB)" },
+                    Json { id: "db-n1-standard-1", label: "db-n1-standard-1 (1 vCPU, 3.75 GB)" },
+                    Json { id: "db-n1-standard-2", label: "db-n1-standard-2 (2 vCPU, 7.5 GB)" },
+                    Json { id: "db-n1-standard-4", label: "db-n1-standard-4 (4 vCPU, 15 GB)" },
+                    Json { id: "db-n1-highmem-2", label: "db-n1-highmem-2 (2 vCPU, 13 GB)" }
+                ],
+                defaultValue: "db-f1-micro"
+            },
+            Json {
+                key: "diskSizeGb",
+                label: "Disk Size (GB)",
+                kind: "number",
+                required: false,
+                defaultValue: "10",
+                minValue: 10,
+                maxValue: 65536
+            },
+            Json {
+                key: "rootPassword",
+                label: "Root Password",
+                kind: "password",
+                required: true,
+                description: "Password for the default admin user (postgres / root / sqlserver)"
+            },
+            Json {
+                key: "publicIp",
+                label: "Public IP",
+                kind: "select",
+                required: true,
+                description: "Makes the instance reachable from the internet. Disable for private IP only, which needs VPC reachability (VPN, Cloud Run/GCE in the VPC, IAP tunnel).",
+                options: [
+                    Json { id: "true", label: "Enabled (recommended for desktop access)" },
+                    Json { id: "false", label: "Disabled (private IP only)" }
+                ],
+                defaultValue: "true"
+            },
+            Json {
+                key: "authorizedNetworks",
+                label: "Authorized Networks",
+                kind: "text",
+                multiline: true,
+                required: false,
+                description: "One CIDR per line. Connections from other IPs are dropped. 0.0.0.0/0 allows any IP (insecure). Leave empty to deny all public access.",
+                placeholder: "1.2.3.4/32\n10.0.0.0/8",
+                showWhen: Json { fieldKey: "publicIp", fieldValue: "true" },
+                actions: [
+                    Json {
+                        id: "detect-my-ip",
+                        label: "Detect my IP",
+                        description: "Look up this machine's current public IP and append it as a /32 entry."
+                    }
+                ]
+            },
+            Json {
+                key: "network",
+                label: "VPC Network",
+                kind: "resource-picker",
+                required: false,
+                description: "VPC network used for the private IP. Required when public IP is disabled; optional alongside public IP to enable both.",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                ]
+            }
+        ]
+    }
+}
+
+func alloyDbClusterConfig() Json {
+    var pgOptions: Json[] = []
+    for v in ["18", "17", "16", "15", "14"] {
+        pgOptions.push(Json { id: "POSTGRES_" + v, label: "PostgreSQL " + v })
+    }
+    return Json {
+        fields: [
+            Json {
+                key: "clusterId",
+                label: "Cluster ID",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "location",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "network",
+                label: "VPC Network",
+                kind: "resource-picker",
+                required: true,
+                description: "VPC network for private service access",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                ]
+            },
+            Json {
+                key: "databaseVersion",
+                label: "PostgreSQL Version",
+                kind: "select",
+                required: true,
+                options: pgOptions,
+                defaultValue: "POSTGRES_17"
+            },
+            Json {
+                key: "rootPassword",
+                label: "Postgres Password",
+                kind: "password",
+                required: true,
+                description: "Password for the default 'postgres' user"
+            }
+        ]
+    }
+}
+
+func alloyDbInstanceConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "instanceId",
+                label: "Instance ID",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "instanceType",
+                label: "Instance Type",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "PRIMARY", label: "Primary" },
+                    Json { id: "READ_POOL", label: "Read pool" }
+                ],
+                defaultValue: "PRIMARY",
+                description: "A cluster needs exactly one PRIMARY before it can be reached. Add READ_POOL instances for read scaling."
+            },
+            Json {
+                key: "cpuCount",
+                label: "vCPU Count",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "2", label: "2 vCPU" },
+                    Json { id: "4", label: "4 vCPU" },
+                    Json { id: "8", label: "8 vCPU" },
+                    Json { id: "16", label: "16 vCPU" },
+                    Json { id: "32", label: "32 vCPU" },
+                    Json { id: "64", label: "64 vCPU" }
+                ],
+                defaultValue: "2"
+            }
+        ]
+    }
+}
+
+func spannerInstanceConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Instance Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "displayName",
+                label: "Display Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "config",
+                label: "Instance Config",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "regional-us-central1", label: "Regional US Central1" },
+                    Json { id: "regional-us-east1", label: "Regional US East1" },
+                    Json { id: "regional-us-west1", label: "Regional US West1" },
+                    Json { id: "regional-europe-west1", label: "Regional Europe West1" },
+                    Json { id: "regional-asia-east1", label: "Regional Asia East1" },
+                    Json { id: "nam6", label: "Multi-region NAM6" },
+                    Json { id: "nam-eur-asia1", label: "Multi-region NAM-EUR-ASIA1" }
+                ],
+                defaultValue: "regional-us-central1"
+            },
+            Json {
+                key: "nodeCount",
+                label: "Node Count",
+                kind: "number",
+                required: true,
+                defaultValue: "1",
+                minValue: 1,
+                stepValue: 1
+            }
+        ]
+    }
+}
+
+func spannerDatabaseConfig(parentResourceId: string) Json {
+    var fields: Json[] = []
+    if parentResourceId == "" {
+        fields.push(Json {
+            key: "instance",
+            label: "Instance",
+            kind: "text",
+            required: true,
+            description: "The parent Spanner instance ID."
+        })
+    }
+    fields.push(Json {
+        key: "name",
+        label: "Database Name",
+        kind: "text",
+        required: true,
+        description: "Between 2 and 30 characters, starting with a letter. Lowercase letters, numbers, hyphens, and underscores allowed."
+    })
+    fields.push(Json {
+        key: "dialect",
+        label: "Dialect",
+        kind: "select",
+        required: true,
+        options: [
+            Json { id: "GOOGLE_STANDARD_SQL", label: "Google Standard SQL" },
+            Json { id: "POSTGRESQL", label: "PostgreSQL" }
+        ],
+        defaultValue: "GOOGLE_STANDARD_SQL"
+    })
+    fields.push(Json {
+        key: "ddl",
+        label: "Schema (DDL)",
+        kind: "text",
+        required: false,
+        multiline: true,
+        description: "Optional Data Definition Language statements separated by semicolons. Leave blank to create an empty database.",
+        placeholder: "CREATE TABLE Users (\n  UserId STRING(36) NOT NULL,\n  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),\n) PRIMARY KEY (UserId);"
+    })
+    return Json { fields }
+}
+
+func spannerBackupConfig(parentResourceId: string) Json {
+    var fields: Json[] = []
+    if parentResourceId == "" {
+        fields.push(Json {
+            key: "instance",
+            label: "Instance",
+            kind: "text",
+            required: true,
+            description: "The parent Spanner instance ID."
+        })
+    }
+    fields.push(Json {
+        key: "name",
+        label: "Backup ID",
+        kind: "text",
+        required: true,
+        description: "A unique name for the backup within the instance."
+    })
+    fields.push(Json {
+        key: "database",
+        label: "Source Database",
+        kind: "text",
+        required: true,
+        description: "The database ID to back up."
+    })
+    fields.push(Json {
+        key: "expireTime",
+        label: "Expire Time",
+        kind: "datetime",
+        datetimeMode: "datetime",
+        required: true,
+        description: "When the backup should expire. Must be 6 hours to 1 year from now."
+    })
+    return Json { fields }
+}
+
+func bigtableInstanceConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "instanceId",
+                label: "Instance ID",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "displayName",
+                label: "Display Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "instanceType",
+                label: "Instance Type",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "PRODUCTION", label: "Production" },
+                    Json { id: "DEVELOPMENT", label: "Development" }
+                ],
+                defaultValue: "PRODUCTION"
+            },
+            Json {
+                key: "clusterLocation",
+                label: "Cluster Location",
+                kind: "region-picker",
+                required: true,
+                regions: [
+                    regionOption("us-central1-b", ""),
+                    regionOption("us-east1-c", ""),
+                    regionOption("us-west1-b", ""),
+                    regionOption("europe-west1-b", ""),
+                    regionOption("asia-east1-a", "")
+                ],
+                defaultValue: "us-central1-b"
+            }
+        ]
+    }
+}
+
+func firestoreDatabaseConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Database ID",
+                kind: "text",
+                required: true,
+                description: "Database ID (use '(default)' for the default database)"
+            },
+            Json {
+                key: "databaseEdition",
+                label: "Edition",
+                kind: "select",
+                required: true,
+                options: [
+                    Json {
+                        id: "STANDARD",
+                        label: "Standard (simple query engine, automatic indexing)"
+                    },
+                    Json {
+                        id: "ENTERPRISE",
+                        label: "Enterprise (Firestore Native + MongoDB-compatible access)"
+                    }
+                ],
+                defaultValue: "STANDARD"
+            },
+            Json {
+                key: "locationId",
+                label: "Location",
+                kind: "region-picker",
+                required: true,
+                regions: [
+                    Json { id: "nam5", label: "United States (nam5)" },
+                    Json { id: "eur3", label: "Europe (eur3)" },
+                    regionOption("us-central1", ""),
+                    regionOption("us-east1", ""),
+                    regionOption("europe-west1", ""),
+                    regionOption("asia-east1", "")
+                ],
+                defaultValue: "nam5"
+            },
+            Json {
+                key: "type",
+                label: "Mode",
+                kind: "select",
+                required: true,
+                description: "Presets that determine how you structure and interact with your data.",
+                options: [
+                    Json { id: "FIRESTORE_NATIVE", label: "Firestore in Native mode (Firestore SDKs)" },
+                    Json {
+                        id: "DATASTORE_MODE",
+                        label: "Datastore mode (legacy Datastore compatibility)"
+                    }
+                ],
+                defaultValue: "FIRESTORE_NATIVE",
+                showWhen: Json { fieldKey: "databaseEdition", fieldValue: "STANDARD" }
+            },
+            Json {
+                key: "enterpriseMode",
+                label: "Mode",
+                kind: "select",
+                required: true,
+                description: "Presets that determine how you structure and interact with your data.",
+                options: [
+                    Json {
+                        id: "mongodb",
+                        label: "Firestore with MongoDB compatibility"
+                    },
+                    Json {
+                        id: "native",
+                        label: "Firestore in Native mode (Firestore SDKs + Pipeline queries)"
+                    }
+                ],
+                defaultValue: "mongodb",
+                showWhen: Json { fieldKey: "databaseEdition", fieldValue: "ENTERPRISE" }
+            }
+        ]
+    }
+}
+
+func memorystoreRedisConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Instance Name",
+                kind: "text",
+                required: true
+            },
+            Json {
+                key: "location",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "tier",
+                label: "Tier",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "BASIC", label: "Basic" },
+                    Json { id: "STANDARD_HA", label: "Standard (HA)" }
+                ],
+                defaultValue: "BASIC"
+            },
+            Json {
+                key: "memorySizeGb",
+                label: "Memory (GB)",
+                kind: "number",
+                required: true,
+                defaultValue: "1",
+                minValue: 1,
+                maxValue: 300
+            }
+        ]
+    }
+}
+
+func memorystoreMemcachedConfig() Json {
+    return Json {
+        fields: [
+            Json { key: "name", label: "Instance Name", kind: "text", required: true },
+            Json {
+                key: "location",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "nodeCount",
+                label: "Node Count",
+                kind: "number",
+                required: true,
+                defaultValue: "1"
+            },
+            Json {
+                key: "cpuCount",
+                label: "vCPUs Per Node",
+                kind: "number",
+                required: true,
+                defaultValue: "1"
+            },
+            Json {
+                key: "memorySizeMb",
+                label: "Memory Per Node (MB)",
+                kind: "number",
+                required: true,
+                defaultValue: "1024"
+            },
+            Json {
+                key: "memcacheVersion",
+                label: "Memcached Version",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "MEMCACHE_1_5", label: "1.5" },
+                    Json { id: "MEMCACHE_1_6_15", label: "1.6.15" }
+                ],
+                defaultValue: "MEMCACHE_1_5"
+            }
+        ]
+    }
+}
+
+func memorystoreValkeyConfig() Json {
+    var versionOptions: Json[] = []
+    for v in VALKEY_ENGINE_VERSIONS {
+        ver := replace(stripPrefix(v, "VALKEY_"), "_", ".")
+        suffix := v == "VALKEY_9_1" ? " (Preview)" : ""
+        versionOptions.push(Json { id: v, label: "Valkey " + ver + suffix })
+    }
+    return Json {
+        fields: [
+            Json {
+                key: "name",
+                label: "Instance ID",
+                kind: "text",
+                required: true,
+                description: "4-63 lowercase letters, digits and hyphens, starting with a letter"
+            },
+            Json {
+                key: "location",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: gcpRegions(),
+                defaultValue: "us-central1"
+            },
+            Json {
+                key: "network",
+                label: "VPC Network",
+                kind: "resource-picker",
+                required: true,
+                description: "Network the instance's Private Service Connect endpoints are created in. It needs a service connection policy for Memorystore in this region",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                ]
+            },
+            Json {
+                key: "mode",
+                label: "Mode",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "CLUSTER_DISABLED", label: "Cluster mode disabled (single shard)" },
+                    Json { id: "CLUSTER", label: "Cluster mode enabled (sharded)" }
+                ],
+                defaultValue: "CLUSTER_DISABLED"
+            },
+            Json {
+                key: "shardCount",
+                label: "Shards",
+                kind: "number",
+                required: true,
+                defaultValue: "3",
+                minValue: 1,
+                maxValue: 250,
+                showWhen: Json { fieldKey: "mode", fieldValue: "CLUSTER" }
+            },
+            Json {
+                key: "replicaCount",
+                label: "Replicas Per Shard",
+                kind: "number",
+                required: true,
+                defaultValue: "1",
+                minValue: 0,
+                maxValue: 5
+            },
+            Json {
+                key: "nodeType",
+                label: "Node Type",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "SHARED_CORE_NANO", label: "shared-core-nano: 0.5 vCPU, 1.4 GB (dev/test only)" },
+                    Json { id: "CUSTOM_PICO", label: "custom-pico: 2 vCPU, 1.25 GB" },
+                    Json { id: "CUSTOM_MICRO", label: "custom-micro: 2 vCPU, 2.5 GB" },
+                    Json { id: "CUSTOM_MINI", label: "custom-mini: 2 vCPU, 3.75 GB" },
+                    Json { id: "STANDARD_SMALL", label: "standard-small: 2 vCPU, 6.5 GB" },
+                    Json { id: "HIGHMEM_MEDIUM", label: "highmem-medium: 2 vCPU, 13 GB" },
+                    Json { id: "HIGHCPU_MEDIUM", label: "highcpu-medium: 8 vCPU, 13 GB" },
+                    Json { id: "STANDARD_LARGE", label: "standard-large: 8 vCPU, 26 GB" },
+                    Json { id: "HIGHMEM_XLARGE", label: "highmem-xlarge: 8 vCPU, 58 GB" },
+                    Json { id: "HIGHMEM_2XLARGE", label: "highmem-2xlarge: 16 vCPU, 110 GB" }
+                ],
+                defaultValue: "HIGHMEM_MEDIUM"
+            },
+            Json {
+                key: "engineVersion",
+                label: "Valkey Version",
+                kind: "select",
+                required: true,
+                options: versionOptions,
+                defaultValue: "VALKEY_9_0"
+            },
+            Json {
+                key: "authorizationMode",
+                label: "Authentication",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "AUTH_DISABLED", label: "Disabled" },
+                    Json { id: "IAM_AUTH", label: "IAM authentication" }
+                ],
+                defaultValue: "AUTH_DISABLED"
+            },
+            Json {
+                key: "transitEncryptionMode",
+                label: "In-transit Encryption",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "TRANSIT_ENCRYPTION_DISABLED", label: "Disabled" },
+                    Json { id: "SERVER_AUTHENTICATION", label: "TLS (server authentication)" }
+                ],
+                defaultValue: "TRANSIT_ENCRYPTION_DISABLED"
+            },
+            Json {
+                key: "deletionProtectionEnabled",
+                label: "Deletion protection",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "false", label: "Off" },
+                    Json { id: "true", label: "On" }
+                ],
+                defaultValue: "false"
+            }
+        ]
+    }
+}
+
+func bigqueryDatasetConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "datasetId",
+                label: "Dataset ID",
+                kind: "text",
+                required: true,
+                description: "Letters, numbers, underscores (e.g. my_dataset)"
+            },
+            Json {
+                key: "location",
+                label: "Location",
+                kind: "region-picker",
+                required: true,
+                regions: [
+                    Json { id: "US", label: "US (multi-region)" },
+                    Json { id: "EU", label: "EU (multi-region)" },
+                    regionOption("us-central1", ""),
+                    regionOption("us-east1", ""),
+                    regionOption("europe-west1", ""),
+                    regionOption("europe-west4", ""),
+                    regionOption("asia-east1", "")
+                ],
+                defaultValue: "US"
+            }
+        ]
+    }
+}
+
+func bigqueryTableConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "datasetId",
+                label: "Dataset ID",
+                kind: "text",
+                required: true,
+                description: "The parent dataset. When creating from a dataset's detail view, this is prefilled."
+            },
+            Json {
+                key: "tableId",
+                label: "Table ID",
+                kind: "text",
+                required: true,
+                description: "Letters, numbers, underscores (e.g. events)"
+            },
+            Json {
+                key: "schemaJson",
+                label: "Schema (JSON)",
+                kind: "text",
+                required: false,
+                multiline: true,
+                description: "BigQuery schema as a JSON array of fields. Leave blank to create an empty table.",
+                placeholder: "[\n  {\"name\": \"id\", \"type\": \"STRING\", \"mode\": \"REQUIRED\"},\n  {\"name\": \"created_at\", \"type\": \"TIMESTAMP\"}\n]"
+            },
+            Json {
+                key: "description",
+                label: "Description",
+                kind: "text",
+                required: false
+            },
+            Json {
+                key: "expirationMs",
+                label: "Table expiration (blank = never)",
+                kind: "datetime",
+                datetimeMode: "epoch-ms",
+                required: false
+            }
+        ]
+    }
+}
+
+export func dataGetCreateConfig(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "cloudsql-instance" {
+        return Json { ok: true, config: cloudSqlConfig() }
+    }
+    if typeId == "alloydb-cluster" {
+        return Json { ok: true, config: alloyDbClusterConfig() }
+    }
+    if typeId == "alloydb-instance" {
+        return Json { ok: true, config: alloyDbInstanceConfig() }
+    }
+    if typeId == "spanner-instance" {
+        return Json { ok: true, config: spannerInstanceConfig() }
+    }
+    if typeId == "spanner-database" {
+        return Json { ok: true, config: spannerDatabaseConfig(parentResourceId) }
+    }
+    if typeId == "spanner-backup" {
+        return Json { ok: true, config: spannerBackupConfig(parentResourceId) }
+    }
+    if typeId == "bigtable-instance" {
+        return Json { ok: true, config: bigtableInstanceConfig() }
+    }
+    if typeId == "firestore-database" {
+        return Json { ok: true, config: firestoreDatabaseConfig() }
+    }
+    if typeId == "memorystore-redis" {
+        return Json { ok: true, config: memorystoreRedisConfig() }
+    }
+    if typeId == "memorystore-memcached" {
+        return Json { ok: true, config: memorystoreMemcachedConfig() }
+    }
+    if typeId == "memorystore-valkey" {
+        return Json { ok: true, config: memorystoreValkeyConfig() }
+    }
+    if typeId == "bigquery-dataset" {
+        return Json { ok: true, config: bigqueryDatasetConfig() }
+    }
+    if typeId == "bigquery-table" {
+        return Json { ok: true, config: bigqueryTableConfig() }
+    }
+    return Json { ok: false, error: "Unsupported data resource type: " + typeId }
+}
+
+// ---------------------------------------------------------------------------
+// Resource creation handlers
+// ---------------------------------------------------------------------------
+
+func createCloudSqlInstance(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    databaseVersion := fieldStr(fields, "databaseVersion", "POSTGRES_18")
+    region := fieldStr(fields, "region", "us-central1")
+    tier := fieldStr(fields, "tier", "db-f1-micro")
+    diskSizeGb := fieldStr(fields, "diskSizeGb", "10")
+    rootPassword := fieldStr(fields, "rootPassword", "")
+    network := fieldStr(fields, "network", "")
+    publicIpEnabled := fieldStr(fields, "publicIp", "") != "false"
+    engine := engineInfoFromVersion(databaseVersion)
+
+    if !publicIpEnabled && network == "" {
+        return Json {
+            ok: false,
+            error: "Cloud SQL: when public IP is disabled, a VPC network is required for the instance to be reachable."
+        }
+    }
+
+    var ipConfig = Json { ipv4Enabled: publicIpEnabled }
+    if network != "" {
+        ipConfig = ipConfig.set("privateNetwork", jsonValue(resolveNetworkPath(p, network)))
+    }
+    if publicIpEnabled {
+        parsedNets := parseAuthorizedNetworks(fieldStr(fields, "authorizedNetworks", ""))
+        if !parsedNets.flag("ok") {
+            return Json { ok: false, error: parsedNets.text("error") }
+        }
+        nets := parsedNets.rows("networks")
+        if nets.length > 0 {
+            ipConfig = ipConfig.set("authorizedNetworks", jsonValue(nets))
+        }
+    }
+
+    body := Json {
+        name,
+        databaseVersion,
+        region,
+        rootPassword,
+        settings: Json {
+            tier,
+            edition: "ENTERPRISE",
+            dataDiskSizeGb: diskSizeGb,
+            ipConfiguration: ipConfig
+        }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://sqladmin.googleapis.com/v1/projects/" + p + "/instances",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Cloud SQL API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "cloudsql-instance", name),
+            pluginId: "gcp",
+            resourceTypeId: "cloudsql-instance",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                databaseVersion,
+                region,
+                tier,
+                state: "PENDING_CREATE",
+                availabilityType: "ZONAL"
+            },
+            resolvedOutputs: Json {
+                connectionName: p + ":" + region + ":" + name,
+                ipAddress: "",
+                connectionUrl: "",
+                username: engine.text("username"),
+                port: engine.text("port")
+            },
+            secretStates: [
+                Json {
+                    fieldKey: "rootPassword",
+                    resolution: Json { kind: "plaintext", value: rootPassword }
+                }
+            ],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createAlloyDbCluster(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    clusterId := fieldStr(fields, "clusterId", "")
+    location := fieldStr(fields, "location", "")
+    network := fieldStr(fields, "network", "")
+    rootPassword := fieldStr(fields, "rootPassword", "")
+    databaseVersion := fieldNonEmpty(fields, "databaseVersion", "POSTGRES_17")
+    networkPath := resolveNetworkPath(p, network)
+
+    body := Json {
+        network: networkPath,
+        databaseVersion,
+        initialUser: Json { user: "postgres", password: rootPassword }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://alloydb.googleapis.com/v1/projects/" + p + "/locations/" + location + "/clusters?clusterId=" + clusterId,
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("AlloyDB API", res) }
+    }
+    tsNow := nowIso()
+    fullName := "projects/" + p + "/locations/" + location + "/clusters/" + clusterId
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "alloydb-cluster", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "alloydb-cluster",
+            accountId,
+            displayName: clusterId,
+            fields: Json {
+                name: clusterId,
+                location,
+                databaseVersion,
+                state: "CREATING",
+                clusterType: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [
+                Json {
+                    fieldKey: "rootPassword",
+                    resolution: Json { kind: "plaintext", value: rootPassword }
+                }
+            ],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createAlloyDbInstance(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    instanceId := fieldStr(fields, "instanceId", "")
+    instanceType := fieldNonEmpty(fields, "instanceType", "PRIMARY")
+    parsedCpu := floor(parseNumOr(fieldStr(fields, "cpuCount", "2"), 2))
+    cpuCount := parsedCpu != 0 ? parsedCpu : 2
+
+    if parentResourceId == "" {
+        return Json { ok: false, error: "AlloyDB instance creation requires a parent cluster" }
+    }
+    clusterFullName := tailAfterColon2(parentResourceId)
+    if !startsWith(clusterFullName, "projects/") {
+        return Json { ok: false, error: "Invalid AlloyDB cluster reference: " + parentResourceId }
+    }
+
+    body := Json {
+        instanceType,
+        machineConfig: Json { cpuCount }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://alloydb.googleapis.com/v1/" + clusterFullName + "/instances?instanceId=" + instanceId,
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("AlloyDB API", res) }
+    }
+    tsNow := nowIso()
+    fullName := clusterFullName + "/instances/" + instanceId
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "alloydb-instance", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "alloydb-instance",
+            accountId,
+            parentResourceId,
+            displayName: instanceId,
+            fields: Json {
+                name: instanceId,
+                instanceType,
+                state: "CREATING",
+                cpuCount,
+                ipAddress: "",
+                availabilityType: ""
+            },
+            resolvedOutputs: Json { ipAddress: "" },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createSpannerInstance(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    displayName := fieldStr(fields, "displayName", "")
+    config := fieldStr(fields, "config", "regional-us-central1")
+    nodeCount := max(1, parseNumOr(fieldStr(fields, "nodeCount", "1"), 1))
+
+    body := Json {
+        instanceId: name,
+        instance: Json {
+            displayName,
+            config: "projects/" + p + "/instanceConfigs/" + config,
+            nodeCount
+        }
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://spanner.googleapis.com/v1/projects/" + p + "/instances",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Spanner API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "spanner-instance", name),
+            pluginId: "gcp",
+            resourceTypeId: "spanner-instance",
+            accountId,
+            displayName: displayName != "" ? displayName : name,
+            fields: Json {
+                name,
+                displayName,
+                config,
+                nodeCount,
+                processingUnits: 0,
+                state: "CREATING"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createSpannerDatabase(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+    parentParts := split(parentResourceId, ":")
+    parentInst := parentParts.length > 2 ? parentParts[2] : ""
+    instance := fieldNonEmpty(fields, "instance", parentInst)
+    name := fieldStr(fields, "name", "")
+    dialect := fieldStr(fields, "dialect", "GOOGLE_STANDARD_SQL")
+    ddlRaw := fieldStr(fields, "ddl", "")
+    if instance == "" || name == "" {
+        return Json { ok: false, error: "Spanner database creation requires an instance and a name" }
+    }
+
+    var extraStatements: string[] = []
+    for stmt in split(ddlRaw, ";") {
+        trimmed := trim(stmt)
+        if trimmed != "" {
+            extraStatements.push(trimmed)
+        }
+    }
+
+    createStatement := dialect == "POSTGRESQL" ? ("CREATE DATABASE \"" + name + "\"") : ("CREATE DATABASE `" + name + "`")
+
+    var body = Json {
+        createStatement,
+        databaseDialect: dialect
+    }
+    if extraStatements.length > 0 {
+        body = body.set("extraStatements", jsonValue(extraStatements))
+    }
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + instance + "/databases",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Spanner API", res) }
+    }
+    tsNow := nowIso()
+    externalId := instance + "/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "spanner-database", externalId),
+            pluginId: "gcp",
+            resourceTypeId: "spanner-database",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "spanner-instance", instance),
+            fields: Json {
+                name,
+                instance,
+                state: "CREATING",
+                dialect,
+                versionRetentionPeriod: "",
+                earliestVersionTime: "",
+                createTime: tsNow,
+                enableDropProtection: false,
+                encryptionConfig: "",
+                defaultLeader: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createSpannerBackup(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+    parentParts := split(parentResourceId, ":")
+    parentInst := parentParts.length > 2 ? parentParts[2] : ""
+    instance := fieldNonEmpty(fields, "instance", parentInst)
+    name := fieldStr(fields, "name", "")
+    database := fieldStr(fields, "database", "")
+    expireTime := fieldStr(fields, "expireTime", "")
+    if instance == "" || name == "" || database == "" || expireTime == "" {
+        return Json {
+            ok: false,
+            error: "Spanner backup creation requires instance, name, source database, and expire time"
+        }
+    }
+
+    body := Json {
+        database: "projects/" + p + "/instances/" + instance + "/databases/" + database,
+        expireTime
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + instance + "/backups?backupId=" + encodeUrlComponent(name),
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Spanner API", res) }
+    }
+    tsNow := nowIso()
+    externalId := instance + "/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "spanner-backup", externalId),
+            pluginId: "gcp",
+            resourceTypeId: "spanner-backup",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "spanner-instance", instance),
+            fields: Json {
+                name,
+                instance,
+                database,
+                state: "CREATING",
+                sizeBytes: "0",
+                createTime: tsNow,
+                expireTime,
+                versionTime: "",
+                backupSchedules: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createBigtableInstance(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    instanceId := fieldStr(fields, "instanceId", "")
+    displayName := fieldStr(fields, "displayName", "")
+    instanceType := fieldStr(fields, "instanceType", "PRODUCTION")
+    clusterLocation := fieldStr(fields, "clusterLocation", "us-central1-b")
+
+    var clusterBody = Json {
+        defaultStorageType: "SSD",
+        location: "projects/" + p + "/locations/" + clusterLocation
+    }
+    if instanceType == "PRODUCTION" {
+        clusterBody = clusterBody.set("serveNodes", jsonValue(3))
+    }
+
+    clusters := Json {}.set(instanceId + "-cluster", clusterBody)
+    body := Json {
+        instanceId,
+        instance: Json { displayName, "type": instanceType },
+        clusters
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://bigtableadmin.googleapis.com/v2/projects/" + p + "/instances",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Bigtable API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "bigtable-instance", instanceId),
+            pluginId: "gcp",
+            resourceTypeId: "bigtable-instance",
+            accountId,
+            displayName: displayName != "" ? displayName : instanceId,
+            fields: Json {
+                name: instanceId,
+                displayName,
+                "type": instanceType,
+                state: "CREATING"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: instanceId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createFirestoreDatabase(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    locationId := fieldStr(fields, "locationId", "")
+    databaseEdition := fieldStr(fields, "databaseEdition", "STANDARD")
+    dbType := databaseEdition == "ENTERPRISE" ? "FIRESTORE_NATIVE" : fieldStr(fields, "type", "FIRESTORE_NATIVE")
+
+    var body = Json { locationId, "type": dbType }
+    if databaseEdition == "ENTERPRISE" {
+        body = body.set("databaseEdition", jsonValue("ENTERPRISE"))
+        if fieldStr(fields, "enterpriseMode", "") == "native" {
+            body = body.set("firestoreDataAccessMode", jsonValue("DATA_ACCESS_MODE_ENABLED"))
+            body = body.set("mongodbCompatibleDataAccessMode", jsonValue("DATA_ACCESS_MODE_DISABLED"))
+        }
+    }
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://firestore.googleapis.com/v1/projects/" + p + "/databases?databaseId=" + name,
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Firestore API", res) }
+    }
+    tsNow := nowIso()
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "firestore-database", p + "/" + name),
+            pluginId: "gcp",
+            resourceTypeId: "firestore-database",
+            accountId,
+            displayName: name == "(default)" ? (p + " (default)") : name,
+            fields: Json {
+                name,
+                locationId,
+                "type": dbType,
+                databaseEdition,
+                concurrencyMode: "",
+                state: "CREATING"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createMemorystoreRedis(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "")
+    tier := fieldStr(fields, "tier", "BASIC")
+    memorySizeGb := parseNumOr(fieldNonEmpty(fields, "memorySizeGb", "1"), 1)
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://redis.googleapis.com/v1/projects/" + p + "/locations/" + location + "/instances?instanceId=" + name,
+        Json { tier, memorySizeGb }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Memorystore Redis API", res) }
+    }
+    tsNow := nowIso()
+    fullName := "projects/" + p + "/locations/" + location + "/instances/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "memorystore-redis", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "memorystore-redis",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: location,
+                tier,
+                memorySizeGb,
+                redisVersion: "",
+                state: "CREATING"
+            },
+            resolvedOutputs: Json {
+                host: "",
+                port: "6379"
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createMemorystoreMemcached(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "us-central1")
+    nodeCount := parseNumOr(fieldStr(fields, "nodeCount", "1"), 1)
+    cpuCount := parseNumOr(fieldStr(fields, "cpuCount", "1"), 1)
+    memorySizeMb := parseNumOr(fieldStr(fields, "memorySizeMb", "1024"), 1024)
+    memcacheVersion := fieldStr(fields, "memcacheVersion", "MEMCACHE_1_5")
+
+    body := Json {
+        nodeCount,
+        nodeConfig: Json { cpuCount, memorySizeMb },
+        memcacheVersion
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://memcache.googleapis.com/v1/projects/" + p + "/locations/" + location + "/instances?instanceId=" + encodeUrlComponent(name),
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Memorystore Memcached create failed:", res) }
+    }
+    tsNow := nowIso()
+    externalId := p + "/" + location + "/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "memorystore-memcached", externalId),
+            pluginId: "gcp",
+            resourceTypeId: "memorystore-memcached",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location,
+                state: "CREATING",
+                nodeCount,
+                cpuCount,
+                memorySizeMb,
+                memcacheVersion,
+                discoveryEndpoint: ""
+            },
+            resolvedOutputs: Json { discoveryEndpoint: "" },
+            secretStates: [],
+            externalId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createMemorystoreValkey(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    name := fieldStr(fields, "name", "")
+    location := fieldStr(fields, "location", "")
+    network := fieldStr(fields, "network", "")
+    if name == "" || location == "" || network == "" {
+        return Json { ok: false, error: "Instance ID, region and VPC network are required" }
+    }
+    networkPath := resolveNetworkPath(p, network)
+    mode := fieldNonEmpty(fields, "mode", "CLUSTER_DISABLED")
+    shardCount := mode == "CLUSTER" ? parseNumOr(fieldNonEmpty(fields, "shardCount", "3"), 3) : 1
+    replicaCount := parseNumOr(fieldStr(fields, "replicaCount", "1"), 1)
+    nodeType := fieldNonEmpty(fields, "nodeType", "HIGHMEM_MEDIUM")
+    engineVersion := fieldNonEmpty(fields, "engineVersion", "VALKEY_9_0")
+    authorizationMode := fieldNonEmpty(fields, "authorizationMode", "AUTH_DISABLED")
+    transitEncryptionMode := fieldNonEmpty(fields, "transitEncryptionMode", "TRANSIT_ENCRYPTION_DISABLED")
+    deletionProtectionEnabled := fieldStr(fields, "deletionProtectionEnabled", "") == "true"
+
+    body := Json {
+        mode,
+        shardCount,
+        replicaCount,
+        nodeType,
+        engineVersion,
+        authorizationMode,
+        transitEncryptionMode,
+        deletionProtectionEnabled,
+        endpoints: [
+            Json {
+                connections: [
+                    Json {
+                        pscAutoConnection: Json {
+                            network: networkPath,
+                            projectId: p
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://memorystore.googleapis.com/v1/projects/" + p + "/locations/" + location + "/instances?instanceId=" + encodeUrlComponent(name),
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("Memorystore for Valkey API", res) }
+    }
+    tsNow := nowIso()
+    fullName := "projects/" + p + "/locations/" + location + "/instances/" + name
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "memorystore-valkey", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "memorystore-valkey",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region: location,
+                mode,
+                nodeType,
+                engineVersion,
+                shardCount,
+                replicaCount,
+                deletionProtectionEnabled,
+                state: "CREATING",
+                authorizationMode,
+                transitEncryptionMode,
+                network: lastSegment(networkPath)
+            },
+            resolvedOutputs: Json { host: "", port: "", readerHost: "", valkeyUrl: "" },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createBigQueryDataset(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    datasetId := fieldStr(fields, "datasetId", "")
+    location := fieldStr(fields, "location", "US")
+
+    body := Json {
+        datasetReference: Json { projectId: p, datasetId },
+        location
+    }
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("BigQuery API", res) }
+    }
+    tsNow := nowIso()
+    externalId := p + ":" + datasetId
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "bigquery-dataset", externalId),
+            pluginId: "gcp",
+            resourceTypeId: "bigquery-dataset",
+            accountId,
+            displayName: datasetId,
+            fields: Json {
+                name: datasetId,
+                location,
+                description: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+func createBigQueryTable(
+    ctx: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    fields: Json
+) Json {
+    p := ctx.text("project")
+    datasetId := fieldStr(fields, "datasetId", "")
+    tableId := fieldStr(fields, "tableId", "")
+    description := fieldStr(fields, "description", "")
+    schemaJson := fieldStr(fields, "schemaJson", "")
+    expirationMs := fieldStr(fields, "expirationMs", "")
+    if datasetId == "" || tableId == "" {
+        return Json { ok: false, error: "BigQuery table creation requires datasetId and tableId" }
+    }
+
+    var body = Json {
+        tableReference: Json { projectId: p, datasetId, tableId }
+    }
+    if description != "" {
+        body = body.set("description", jsonValue(description))
+    }
+    if expirationMs != "" {
+        body = body.set("expirationTime", jsonValue(expirationMs))
+    }
+    if trim(schemaJson) != "" {
+        parsed := readJson(schemaJson)
+        if parsed.kind() == "missing" {
+            return Json { ok: false, error: "Schema JSON is not valid JSON" }
+        }
+        if parsed.kind() != "array" {
+            return Json { ok: false, error: "Schema JSON must be an array of field definitions" }
+        }
+        body = body.set("schema", Json { fields: parsed })
+    }
+
+    res := gcpPost(
+        ctx,
+        httpService,
+        "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets/" + datasetId + "/tables",
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: apiFailMsg("BigQuery API", res) }
+    }
+    tsNow := nowIso()
+    externalId := p + ":" + datasetId + "/" + tableId
+    return Json {
+        ok: true,
+        resource: Json {
+            id: makeResourceId(accountId, "bigquery-table", externalId),
+            pluginId: "gcp",
+            resourceTypeId: "bigquery-table",
+            accountId,
+            displayName: tableId,
+            parentResourceId: makeResourceId(accountId, "bigquery-dataset", p + ":" + datasetId),
+            fields: Json {
+                name: tableId,
+                "type": "TABLE",
+                description
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        }
+    }
+}
+
+export func dataCreateResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "cloudsql-instance" {
+        return createCloudSqlInstance(ctx, httpService, accountId, fields)
+    }
+    if typeId == "alloydb-cluster" {
+        return createAlloyDbCluster(ctx, httpService, accountId, fields)
+    }
+    if typeId == "alloydb-instance" {
+        return createAlloyDbInstance(ctx, httpService, accountId, fields, parentResourceId)
+    }
+    if typeId == "spanner-instance" {
+        return createSpannerInstance(ctx, httpService, accountId, fields)
+    }
+    if typeId == "spanner-database" {
+        return createSpannerDatabase(ctx, httpService, accountId, fields, parentResourceId)
+    }
+    if typeId == "spanner-backup" {
+        return createSpannerBackup(ctx, httpService, accountId, fields, parentResourceId)
+    }
+    if typeId == "bigtable-instance" {
+        return createBigtableInstance(ctx, httpService, accountId, fields)
+    }
+    if typeId == "firestore-database" {
+        return createFirestoreDatabase(ctx, httpService, accountId, fields)
+    }
+    if typeId == "memorystore-redis" {
+        return createMemorystoreRedis(ctx, httpService, accountId, fields)
+    }
+    if typeId == "memorystore-memcached" {
+        return createMemorystoreMemcached(ctx, httpService, accountId, fields)
+    }
+    if typeId == "memorystore-valkey" {
+        return createMemorystoreValkey(ctx, httpService, accountId, fields)
+    }
+    if typeId == "bigquery-dataset" {
+        return createBigQueryDataset(ctx, httpService, accountId, fields)
+    }
+    if typeId == "bigquery-table" {
+        return createBigQueryTable(ctx, httpService, accountId, fields)
+    }
+    return Json { ok: false, error: "Unsupported data resource type: " + typeId }
+}

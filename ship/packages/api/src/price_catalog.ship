@@ -1,0 +1,687 @@
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { abs, finite, floor, max, min, parseNumber } from "std/math"
+import { SqlDb } from "std/sql"
+import { contains, join, len, replace, split, substring, toLower, trim, words } from "std/str"
+import { isoFromMillis, sleep } from "std/time"
+import { Plugin, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { currentMillis } from "./auth"
+import { currencySettings, openBook, rateOn } from "./currency"
+import { rowsOrLog } from "./found"
+import { hostFor } from "./hosts"
+import { callProvider } from "./provider_call"
+import { dayOf } from "./ranges"
+import { HttpReply, httpJson } from "std/http"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+
+// What each provider publishes as its prices, fetched from the provider itself
+// and kept for as long as it says they hold.
+
+const HOURS_A_MONTH = 730
+const ERROR_MS = 300000
+const WAIT_MS = 20000
+const MOST_HELD = 2000
+const USUAL_AREA = "north-america"
+
+func nothing() Json { return jsonValue(null) }
+
+func orNothing(value: Json) Json { return value.present() ? value : nothing() }
+
+func texts(items: Json[]) string[] {
+    var out: string[] = []
+    for i in items { out.push(i.asText()) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Fetching
+// ---------------------------------------------------------------------------
+
+struct Held {
+    fetchedAt: number
+    expiresAt: number
+    // The provider's answer, or null.
+    result: Json
+    problem: string
+    busy: bool
+}
+
+struct Loaded {
+    result: Json
+    problem: string
+    fetchedAt: number
+    // "ready", "no-account", "loading" or "error"
+    state: string
+}
+
+export struct Fetched {
+    declared: Json
+    status: Json
+    products: Json[]
+}
+
+const held = dict<Held | null>()
+
+export func accountIds(db: SqlDb, orgId: string, pluginId: string) string[] {
+    var out: string[] = []
+    for a in rowsOrLog(db, "[prices]", "SELECT id FROM accounts WHERE organization_id = $1 AND plugin_id = $2 AND deleted_at IS NULL ORDER BY created_at LIMIT 5", [jsonValue(orgId), jsonValue(pluginId)]) { out.push(a.text("id")) }
+    return out
+}
+
+func shortened(text: string) string { return len(text) > 300 ? substring(text, 0, 297) + "..." : text }
+
+func fetchOnce(services: ApiServices, orgId: string, plugin: Plugin, ids: string[], request: Json) ClientReply {
+    if !plugin.manifest.get("priceCatalog").flag("requiresCredentials") {
+        if plugin.fetchPriceCatalog == null { return ClientReply.Err("This plugin declares a catalog it cannot fetch.", 0) }
+        ask := plugin.fetchPriceCatalog
+        return ask(request, hostFor(services, "", plugin.manifest, Json {}))
+    }
+    var said = ClientReply.Err("This account's plugin cannot fetch prices.", 0)
+    var i = 0
+    for i < ids.length && i < 2 {
+        said = callProvider(services, orgId, ids[i], "fetchPriceCatalog", [request])
+        if replyOk(said) { return said }
+        i = i + 1
+    }
+    return said
+}
+
+func refresh(services: ApiServices, orgId: string, plugin: Plugin, ids: string[], request: Json, entry: Held) void {
+    said := fetchOnce(services, orgId, plugin, ids, request)
+    now := currentMillis(services)
+    if replyOk(said) {
+        entry.result = replyJson(said)
+        entry.problem = ""
+        entry.fetchedAt = now
+        entry.expiresAt = now + plugin.manifest.get("priceCatalog").num("refreshHours") * 3600000
+    } else {
+        entry.problem = shortened(replyError(said))
+        entry.expiresAt = now + ERROR_MS
+        if !entry.result.present() { entry.fetchedAt = now }
+    }
+    entry.busy = false
+}
+
+func makeRoom() void {
+    if held.size() < MOST_HELD { return }
+    var oldest = ""
+    var at = 0
+    for key in held.keys() {
+        match held.getOr(key, null) {
+            h: Held => {
+                if !h.busy && (oldest == "" || h.fetchedAt < at) {
+                    oldest = key
+                    at = h.fetchedAt
+                }
+            },
+            _ => {},
+        }
+    }
+    if oldest != "" { held.remove(oldest) }
+}
+
+func asLoaded(h: Held, state: string) Loaded { return Loaded { result: h.result, problem: h.problem, fetchedAt: h.fetchedAt, state } }
+
+func load(services: ApiServices, orgId: string, plugin: Plugin, serviceId: string, region: string) Loaded {
+    declared := plugin.manifest.get("priceCatalog")
+    pluginId := plugin.manifest.text("id")
+    private_ := declared.flag("requiresCredentials")
+    var ids: string[] = []
+    if private_ {
+        ids = accountIds(services.db, orgId, pluginId)
+        if ids.length == 0 { return Loaded { result: nothing(), problem: "", fetchedAt: 0, state: "no-account" } }
+    }
+    regional := !(declared.get("regionScoped").present() && !declared.flag("regionScoped"))
+    key := join([pluginId, serviceId, regional && region != "" ? region : "*", private_ ? orgId + ":" + ids[0] : "public"], "|")
+    if !held.has(key) {
+        makeRoom()
+        held.put(key, Held { fetchedAt: 0, expiresAt: 0, result: nothing(), problem: "", busy: false })
+    }
+    return match held.getOr(key, null) {
+        entry: Held => waitFor(services, orgId, plugin, ids, regional && region != "" ? Json { serviceId, region } : Json { serviceId }, entry),
+        _ => Loaded { result: nothing(), problem: "Prices could not be kept.", fetchedAt: 0, state: "error" },
+    }
+}
+
+func waitFor(services: ApiServices, orgId: string, plugin: Plugin, ids: string[], request: Json, entry: Held) Loaded {
+    if !entry.busy && currentMillis(services) < entry.expiresAt { return asLoaded(entry, entry.result.present() ? "ready" : "error") }
+    if !entry.busy {
+        entry.busy = true
+        _work := spawn refresh(services, orgId, plugin, ids, request, entry)
+    }
+    // Old prices are better than none while new ones arrive.
+    if entry.result.present() { return asLoaded(entry, "ready") }
+    var waited = 0
+    for entry.busy && waited < WAIT_MS {
+        sleep(20)
+        waited = waited + 20
+    }
+    if entry.busy { return Loaded { result: nothing(), problem: "", fetchedAt: 0, state: "loading" } }
+    return asLoaded(entry, entry.result.present() ? "ready" : "error")
+}
+
+func regionFor(regions: Json[], region: string, area: string) Json {
+    if region != "" { for r in regions { if r.text("id") == region { return r } } }
+    for r in regions { if r.text("area") == area { return r } }
+    return nothing()
+}
+
+func statusOf(manifest: Json) Json {
+    d := manifest.get("priceCatalog")
+    return Json {
+        pluginId: manifest.text("id"),
+        pluginName: manifest.text("displayName"),
+        requiresCredentials: d.flag("requiresCredentials"),
+        permission: orNothing(d.get("permission")),
+        source: d.get("source"),
+        refreshHours: d.get("refreshHours"),
+        services: d.get("services"),
+        regions: d.get("regions"),
+        state: "ready",
+        region: nothing(),
+        error: nothing(),
+        fetchedAt: nothing(),
+        truncated: false
+    }
+}
+
+// Providers in the order people know them; any other follows by name.
+const FIRST = ["aws", "digitalocean", "gcp", "hetzner", "linode", "oracle-cloud", "scaleway", "coreweave", "azure"]
+
+func placeIn(id: string) number {
+    for i, one := range FIRST { if one == id { return i } }
+    return FIRST.length
+}
+
+func catalogPlugins() Plugin[] {
+    var out: Plugin[] = []
+    for p in installedPlugins().values() { if p.manifest.get("priceCatalog").kind() == "object" { out.push(p) } }
+    return sorted(out, (a: Plugin, b: Plugin) => {
+        left := a.manifest.text("id")
+        right := b.manifest.text("id")
+        return placeIn(left) != placeIn(right) ? placeIn(left) - placeIn(right) : compareText(left, right)
+    })
+}
+
+func fetchProvider(services: ApiServices, orgId: string, plugin: Plugin, serviceIds: string[], wanted: string, area: string, at: number, out: Dict<Fetched | null>) void {
+    declared := plugin.manifest.get("priceCatalog")
+    var status = statusOf(plugin.manifest)
+    var products: Json[] = []
+    region := regionFor(declared.rows("regions"), wanted, area)
+    if !region.present() {
+        out.put("" + at, Fetched { declared, status: status.set("state", "no-region"), products })
+        return
+    }
+    status = status.set("region", region.text("id"))
+    var states: string[] = []
+    var problem = ""
+    var fetchedAt = 0
+    for s in declared.rows("services") {
+        if serviceIds.length > 0 && !includes(serviceIds, s.text("id")) { continue }
+        got := load(services, orgId, plugin, s.text("id"), region.text("id"))
+        states.push(got.state)
+        if problem == "" { problem = got.problem }
+        if !got.result.present() { continue }
+        for p in got.result.rows("products") { products.push(p) }
+        if got.result.flag("truncated") { status = status.set("truncated", true) }
+        fetchedAt = fetchedAt == 0 ? got.fetchedAt : min(fetchedAt, got.fetchedAt)
+    }
+    var allReady = true
+    for s in states { if s != "ready" { allReady = false } }
+    state := includes(states, "no-account") ? "no-account" : (products.length > 0 || allReady ? "ready" : (includes(states, "loading") ? "loading" : "error"))
+    status = status.merge(Json { state, error: problem != "" ? jsonValue(problem) : nothing(), fetchedAt: fetchedAt > 0 ? jsonValue(isoFromMillis(fetchedAt)) : nothing() })
+    out.put("" + at, Fetched { declared, status, products })
+}
+
+// Every provider asked for, at once. No ids means all of them.
+export func fetchProviders(services: ApiServices, orgId: string, pluginIds: string[], serviceIds: string[], region: string, area: string) Fetched[] {
+    done := dict<Fetched | null>()
+    work := []
+    var n = 0
+    for p in catalogPlugins() {
+        if pluginIds.length > 0 && !includes(pluginIds, p.manifest.text("id")) { continue }
+        work.push(spawn fetchProvider(services, orgId, p, serviceIds, region, area, n, done))
+        n = n + 1
+    }
+    for one in work { one.result() }
+    var out: Fetched[] = []
+    var i = 0
+    for i < n {
+        match done.getOr("" + i, null) {
+            f: Fetched => out.push(f),
+            _ => {},
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+// Turns money into the currency an organization reads, or null without a rate.
+export struct Converter {
+    shown: string
+    convert: (amount: number, currency: string) => Json
+}
+
+export func converterFor(services: ApiServices, orgId: string) Converter {
+    settings := currencySettings(services.db, orgId)
+    shown := settings.text("displayCurrency")
+    if shown == "" { return Converter { shown, convert: (amount: number, currency: string) => Json { amount, currency } } }
+    today := dayOf(currentMillis(services))
+    book := openBook(services.db, orgId, settings, today, today)
+    return Converter { shown, convert: (amount: number, currency: string) => {
+        if currency == shown { return Json { amount, currency } }
+        rate := rateOn(book, currency, shown, today)
+        return rate.found ? Json { amount: amount * rate.rate, currency: shown } : jsonValue(null)
+    } }
+}
+
+func monthly(price: Json) Json {
+    if price.text("unit") == "hour" { return jsonValue(price.num("amount") * HOURS_A_MONTH) }
+    return price.text("unit") == "month" ? price.get("amount") : nothing()
+}
+
+func monthlyOrPlain(price: Json) number {
+    m := monthly(price)
+    return m.present() ? m.asNum() : price.num("amount")
+}
+
+// "1yr" is 1. A price with no term comes first and an unreadable one last.
+func termRank(term: string) number {
+    if term == "" { return 0 }
+    var digits = ""
+    var i = 0
+    for i < len(term) && contains("0123456789", substring(term, i, i + 1)) {
+        digits = digits + substring(term, i, i + 1)
+        i = i + 1
+    }
+    return digits != "" ? parseNumber(digits) : 99
+}
+
+// Where the price to show sits in the list, or -1.
+func chosenPrice(prices: Json[], region: string, rateType: string, term: string) number {
+    var best = -1
+    for i, p := range prices {
+        if p.text("region") != region || p.text("rateType") != rateType || term != "" && p.text("term") != term { continue }
+        if best < 0 {
+            best = i
+            continue
+        }
+        a := monthlyOrPlain(p)
+        b := monthlyOrPlain(prices[best])
+        if a < b || a == b && termRank(p.text("term")) < termRank(prices[best].text("term")) { best = i }
+    }
+    return best
+}
+
+func rowOf(f: Fetched, labels: Dict<string>, regionLabel: string, product: Json, rateType: string, term: string, money: Converter) Json {
+    region := f.status.text("region")
+    prices := product.rows("prices")
+    at := chosenPrice(prices, region, rateType, term)
+    if at < 0 { return nothing() }
+    price := prices[at]
+    month := monthly(price)
+    var others: Json[] = []
+    for i, p := range prices { if i != at && p.text("region") == region { others.push(p) } }
+    var estimate = nothing()
+    if product.get("estimate").present() {
+        var fields = Json {}
+        given := product.get("estimate").get("fields")
+        for key in given.keys() { fields = fields.set(key, replace(given.text(key), "{region}", region)) }
+        estimate = Json { resourceTypeId: product.get("estimate").text("resourceTypeId"), fields }
+    }
+    convert := money.convert
+    return Json {
+        pluginId: f.status.text("pluginId"),
+        pluginName: f.status.text("pluginName"),
+        serviceId: product.text("serviceId"),
+        serviceLabel: labels.getOr(product.text("serviceId"), product.text("serviceId")),
+        sku: product.text("sku"),
+        name: product.text("name"),
+        family: product.text("family"),
+        series: orNothing(product.get("series")),
+        specs: product.get("specs"),
+        region,
+        regionLabel,
+        price,
+        monthlyAmount: month,
+        comparable: month.present() ? convert(month.asNum(), price.text("currency")) : nothing(),
+        otherPrices: others,
+        estimate
+    }
+}
+
+func regionLabelOf(f: Fetched) string {
+    region := f.status.text("region")
+    for r in f.declared.rows("regions") { if r.text("id") == region { return r.text("label") } }
+    return region
+}
+
+func addRows(out: Json[], f: Fetched, products: Json[], rateType: string, term: string, money: Converter) void {
+    if f.status.text("region") == "" { return }
+    labels := dict<string>()
+    for s in f.declared.rows("services") { labels.put(s.text("id"), s.text("label")) }
+    label := regionLabelOf(f)
+    for p in products {
+        row := rowOf(f, labels, label, p, rateType, term, money)
+        if row.present() { out.push(row) }
+    }
+}
+
+func within(value: Json, least: Json, most: Json) bool {
+    if !least.present() && !most.present() { return true }
+    if !value.present() { return false }
+    return !(least.present() && value.asNum() < least.asNum()) && !(most.present() && value.asNum() > most.asNum())
+}
+
+func matches(row: Json, q: Json) bool {
+    specs := row.get("specs")
+    if q.get("serviceIds").present() && !includes(texts(q.rows("serviceIds")), row.text("serviceId")) { return false }
+    if q.get("families").present() && !includes(texts(q.rows("families")), row.text("family")) { return false }
+    if !within(specs.get("vcpus"), q.get("minVcpus"), q.get("maxVcpus")) || !within(specs.get("memoryGb"), q.get("minMemoryGb"), q.get("maxMemoryGb")) { return false }
+    gpus := specs.num("gpuCount")
+    if q.text("gpu") == "required" && gpus <= 0 || q.text("gpu") == "none" && gpus > 0 { return false }
+    if q.get("minGpus").present() && gpus < q.num("minGpus") { return false }
+    if q.text("gpuModel") != "" && !contains(toLower(specs.text("gpuModel")), toLower(q.text("gpuModel"))) { return false }
+    if q.get("maxMonthlyPrice").present() && (!row.get("comparable").present() || row.get("comparable").num("amount") > q.num("maxMonthlyPrice")) { return false }
+    if q.text("q") != "" {
+        hay := toLower(join([row.text("sku"), row.text("name"), row.text("series"), specs.text("gpuModel"), row.text("pluginName")], " "))
+        for word in words(toLower(q.text("q"))) { if !contains(hay, word) { return false } }
+    }
+    return true
+}
+
+func sortKey(row: Json, by: string) Json {
+    return match by {
+        "price" => orNothing(row.get("comparable").get("amount")),
+        "vcpus" => orNothing(row.get("specs").get("vcpus")),
+        "memory" => orNothing(row.get("specs").get("memoryGb")),
+        "gpus" => orNothing(row.get("specs").get("gpuCount")),
+        _ => jsonValue(toLower(row.text("pluginName") + " " + row.text("name"))),
+    }
+}
+
+struct Ranked {
+    row: Json
+    key: Json
+    // -1 without one.
+    price: number
+}
+
+func compareKeys(a: Json, b: Json) number { return a.kind() == "string" ? compareText(a.asText(), b.asText()) : a.asNum() - b.asNum() }
+
+func inOrder(rows: Json[], by: string, order: string) Json[] {
+    var all: Ranked[] = []
+    for row in rows { all.push(Ranked { row, key: sortKey(row, by), price: row.get("comparable").present() ? row.get("comparable").num("amount") : -1 }) }
+    turn := order == "desc" ? -1 : 1
+    placed := sorted(all, (a: Ranked, b: Ranked) => {
+        if a.key.present() != b.key.present() { return a.key.present() ? -1 : 1 }
+        d := a.key.present() ? compareKeys(a.key, b.key) : 0
+        if d != 0 { return d * turn }
+        if a.price != b.price {
+            if a.price < 0 { return 1 }
+            return b.price < 0 ? -1 : a.price - b.price
+        }
+        return compareText(a.row.text("pluginId") + ":" + a.row.text("sku"), b.row.text("pluginId") + ":" + b.row.text("sku"))
+    })
+    var out: Json[] = []
+    for r in placed { out.push(r.row) }
+    return out
+}
+
+func currenciesIn(rows: Json[]) Json {
+    var native: string[] = []
+    var comparable: string[] = []
+    var missing = false
+    for row in rows {
+        c := row.get("price").text("currency")
+        if !includes(native, c) { native.push(c) }
+        if row.get("comparable").present() {
+            k := row.get("comparable").text("currency")
+            if !includes(comparable, k) { comparable.push(k) }
+        } else if row.get("monthlyAmount").present() {
+            missing = true
+        }
+    }
+    return Json { currencies: sorted(native, compareText), mixedCurrencies: comparable.length > 1 || missing && native.length > 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Questions
+// ---------------------------------------------------------------------------
+
+export func search(services: ApiServices, orgId: string, q: Json) Json {
+    area := q.text("area") != "" ? q.text("area") : USUAL_AREA
+    rateType := q.text("rateType") != "" ? q.text("rateType") : "on-demand"
+    fetches := fetchProviders(services, orgId, texts(q.rows("pluginIds")), texts(q.rows("serviceIds")), q.text("region"), area)
+    money := converterFor(services, orgId)
+    var all: Json[] = []
+    var models: string[] = []
+    var statuses: Json[] = []
+    seen := dict<bool>()
+    for f in fetches {
+        addRows(all, f, f.products, rateType, q.text("term"), money)
+        statuses.push(f.status)
+        for p in f.products {
+            model := p.get("specs").text("gpuModel")
+            if model == "" || seen.has(model) { continue }
+            seen.put(model, true)
+            models.push(model)
+        }
+    }
+    var kept: Json[] = []
+    for row in all { if matches(row, q) { kept.push(row) } }
+    placed := inOrder(kept, q.text("sort") != "" ? q.text("sort") : "price", q.text("order"))
+    offset := q.num("offset")
+    limit := q.get("limit").present() ? q.num("limit") : 100
+    var page: Json[] = []
+    for i, row := range placed { if i >= offset && i < offset + limit { page.push(row) } }
+    return Json {
+        rows: page, total: placed.length, offset, limit, area, rateType, providers: statuses,
+        displayCurrency: money.shown != "" ? jsonValue(money.shown) : nothing(),
+        gpuModels: sorted(models, compareText), generatedAt: isoFromMillis(currentMillis(services))
+    }.merge(currenciesIn(placed))
+}
+
+func targetOf(specs: Json) Json {
+    return Json {
+        vcpus: orNothing(specs.get("vcpus")), memoryGb: orNothing(specs.get("memoryGb")),
+        gpuCount: specs.num("gpuCount") > 0 ? specs.get("gpuCount") : nothing(), gpuModel: orNothing(specs.get("gpuModel"))
+    }
+}
+
+func meets(row: Json, target: Json) bool {
+    specs := row.get("specs")
+    if target.get("vcpus").present() && (!specs.get("vcpus").present() || specs.num("vcpus") < target.num("vcpus")) { return false }
+    if target.get("memoryGb").present() && (!specs.get("memoryGb").present() || specs.num("memoryGb") < target.num("memoryGb") - 0.01) { return false }
+    gpus := specs.num("gpuCount")
+    if target.get("gpuCount").present() && gpus < target.num("gpuCount") { return false }
+    if !target.get("gpuCount").present() && target.text("gpuModel") == "" && gpus > 0 { return false }
+    return target.text("gpuModel") == "" || contains(toLower(specs.text("gpuModel")), toLower(target.text("gpuModel")))
+}
+
+func bulk(row: Json) number { return row.get("specs").num("vcpus") + row.get("specs").num("memoryGb") / 4 }
+
+func equivalents(rows: Json[], target: Json) Json[] {
+    var fit: Json[] = []
+    for row in rows { if row.get("comparable").present() && meets(row, target) { fit.push(row) } }
+    return sorted(fit, (a: Json, b: Json) => {
+        d := a.get("comparable").num("amount") - b.get("comparable").num("amount")
+        return abs(d) > 0.000000001 ? d : bulk(a) - bulk(b)
+    })
+}
+
+func priced(f: Fetched, products: Json[], rateType: string, money: Converter) Json[] {
+    var out: Json[] = []
+    addRows(out, f, products, rateType, "", money)
+    return out
+}
+
+func reference(services: ApiServices, orgId: string, wanted: Json, area: string, rateType: string, money: Converter) Json {
+    for f in fetchProviders(services, orgId, [wanted.text("pluginId")], [], "", area) {
+        for p in f.products {
+            if p.text("sku") != wanted.text("sku") { continue }
+            for kind in [rateType, "on-demand"] {
+                rows := priced(f, [p], kind, money)
+                if rows.length > 0 { return rows[0] }
+            }
+            return nothing()
+        }
+    }
+    return nothing()
+}
+
+func compare(services: ApiServices, orgId: string, q: Json) HttpReply {
+    area := q.text("area") != "" ? q.text("area") : USUAL_AREA
+    rateType := q.text("rateType") != "" ? q.text("rateType") : "on-demand"
+    money := converterFor(services, orgId)
+    var like = nothing()
+    if q.get("reference").present() {
+        like = reference(services, orgId, q.get("reference"), area, rateType, money)
+        if !like.present() { return jsonError(404, "No product \"" + q.get("reference").text("sku") + "\" in the " + q.get("reference").text("pluginId") + " catalog for " + area + ".") }
+    }
+    target := targetOf(like.present() ? like.get("specs") : q)
+    if !target.get("vcpus").present() && !target.get("memoryGb").present() && !target.get("gpuCount").present() && !target.get("gpuModel").present() {
+        return jsonError(400, "Say what to compare: vcpus, memoryGb, gpuCount or gpuModel, or a reference product.")
+    }
+    more := q.get("alternatives").present() ? q.num("alternatives") : 2
+    var providers: Json[] = []
+    var bests: Json[] = []
+    for f in fetchProviders(services, orgId, texts(q.rows("pluginIds")), [], "", area) {
+        ranked := equivalents(priced(f, f.products, rateType, money), target)
+        var others: Json[] = []
+        for i, row := range ranked { if i > 0 && i <= more { others.push(row) } }
+        if ranked.length > 0 { bests.push(ranked[0]) }
+        providers.push(Json {
+            pluginId: f.status.text("pluginId"), pluginName: f.status.text("pluginName"), region: f.status.get("region"),
+            regionLabel: f.status.text("region") != "" ? jsonValue(regionLabelOf(f)) : nothing(), state: f.status.text("state"), error: f.status.get("error"),
+            best: ranked.length > 0 ? ranked[0] : nothing(), alternatives: others
+        })
+    }
+    placed := sorted(providers, (a: Json, b: Json) => {
+        x := a.get("best").get("comparable")
+        y := b.get("best").get("comparable")
+        if !x.present() && !y.present() { return compareText(a.text("pluginName"), b.text("pluginName")) }
+        if x.present() != y.present() { return x.present() ? -1 : 1 }
+        return x.num("amount") - y.num("amount")
+    })
+    return httpJson(200, Json {
+        target, reference: like, area, rateType, providers: placed, displayCurrency: money.shown != "" ? jsonValue(money.shown) : nothing(),
+        mixedCurrencies: currenciesIn(bests).flag("mixedCurrencies"), generatedAt: isoFromMillis(currentMillis(services))
+    }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Reading a question
+// ---------------------------------------------------------------------------
+
+func asked(ctx: RouteContext, names: string[]) string {
+    for n in names { if ctx.req.queryParam(n) != "" { return ctx.req.queryParam(n) } }
+    return ""
+}
+
+func amountAsked(ctx: RouteContext, names: string[]) Json {
+    text := trim(asked(ctx, names))
+    if text == "" { return nothing() }
+    n := parseNumber(text)
+    return finite(n) && n >= 0 ? jsonValue(n) : nothing()
+}
+
+func listAsked(ctx: RouteContext, names: string[]) Json {
+    var out: string[] = []
+    for part in split(asked(ctx, names), ",") { if trim(part) != "" { out.push(trim(part)) } }
+    return out.length > 0 ? jsonValue(out) : nothing()
+}
+
+func oneOf(ctx: RouteContext, name: string, allowed: string[]) string { return includes(allowed, ctx.req.queryParam(name)) ? ctx.req.queryParam(name) : "" }
+
+func placeAsked(ctx: RouteContext) Json {
+    return Json {
+        area: oneOf(ctx, "area", ["north-america", "europe", "asia-pacific", "south-america", "oceania", "middle-east", "africa"]),
+        rateType: oneOf(ctx, "rateType", ["on-demand", "spot", "reserved", "savings-plan"]),
+        pluginIds: listAsked(ctx, ["pluginIds", "provider", "providers"]),
+        gpuModel: trim(ctx.req.queryParam("gpuModel"))
+    }
+}
+
+func searchAsked(ctx: RouteContext) Json {
+    var families: string[] = []
+    for f in listAsked(ctx, ["families", "family"]).list() { if includes(["compute", "gpu", "database", "kubernetes-node", "storage"], f.asText()) { families.push(f.asText()) } }
+    limit := amountAsked(ctx, ["limit"])
+    return placeAsked(ctx).merge(Json {
+        q: trim(ctx.req.queryParam("q")),
+        serviceIds: listAsked(ctx, ["serviceIds", "service"]),
+        families: families.length > 0 ? jsonValue(families) : nothing(),
+        region: trim(ctx.req.queryParam("region")),
+        minVcpus: amountAsked(ctx, ["minVcpus"]), maxVcpus: amountAsked(ctx, ["maxVcpus"]),
+        minMemoryGb: amountAsked(ctx, ["minMemoryGb"]), maxMemoryGb: amountAsked(ctx, ["maxMemoryGb"]),
+        gpu: trim(ctx.req.queryParam("gpu")), minGpus: amountAsked(ctx, ["minGpus"]), maxMonthlyPrice: amountAsked(ctx, ["maxMonthlyPrice", "maxPrice"]),
+        term: trim(ctx.req.queryParam("term")),
+        sort: oneOf(ctx, "sort", ["price", "vcpus", "memory", "gpus", "name"]), order: oneOf(ctx, "order", ["asc", "desc"]),
+        limit: limit.present() ? jsonValue(max(1, min(500, floor(limit.asNum())))) : nothing(),
+        offset: floor(amountAsked(ctx, ["offset"]).asNum())
+    })
+}
+
+func compareAsked(ctx: RouteContext) Json {
+    plugin := trim(ctx.req.queryParam("referencePluginId"))
+    sku := trim(ctx.req.queryParam("referenceSku"))
+    more := amountAsked(ctx, ["alternatives"])
+    model := trim(ctx.req.queryParam("gpuModel"))
+    return placeAsked(ctx).merge(Json {
+        vcpus: amountAsked(ctx, ["vcpus"]), memoryGb: amountAsked(ctx, ["memoryGb"]), gpuCount: amountAsked(ctx, ["gpuCount"]),
+        gpuModel: model != "" ? jsonValue(model) : nothing(),
+        reference: plugin != "" && sku != "" ? Json { pluginId: plugin, sku } : nothing(),
+        alternatives: more.present() ? jsonValue(min(10, floor(more.asNum()))) : nothing()
+    })
+}
+
+func providersList(services: ApiServices, orgId: string) Json {
+    var out: Json[] = []
+    for p in catalogPlugins() {
+        status := statusOf(p.manifest)
+        missing := status.flag("requiresCredentials") && accountIds(services.db, orgId, p.manifest.text("id")).length == 0
+        out.push(missing ? status.set("state", "no-account") : status)
+    }
+    return Json { providers: out }
+}
+
+export func priceCatalogRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/org/:orgId/price-catalog/providers", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => httpJson(200, providersList(ctx.services, paramOf(ctx, "orgId")), Json {}) },
+        Route { method: "GET", pattern: "/api/org/:orgId/price-catalog/search", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => httpJson(200, search(ctx.services, paramOf(ctx, "orgId"), searchAsked(ctx)), Json {}) },
+        Route { method: "GET", pattern: "/api/org/:orgId/price-catalog/compare", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => compare(ctx.services, paramOf(ctx, "orgId"), compareAsked(ctx)) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func offer(region: string, rateType: string, unit: string, amount: number, term: string) Json {
+        p := Json { region, rateType, unit, amount, currency: "USD" }
+        return term != "" ? p.set("term", term) : p
+    }
+
+    [test]
+    func the_cheapest_price_wins_and_the_shorter_term_breaks_a_tie() {
+        prices := [offer("a", "reserved", "hour", 1, "3yr"), offer("a", "reserved", "month", 730, "1yr"), offer("b", "reserved", "hour", 0.1, "1yr"), offer("a", "on-demand", "hour", 2, "")]
+        assertEq(chosenPrice(prices, "a", "reserved", ""), 1)
+        assertEq(chosenPrice(prices, "a", "reserved", "3yr"), 0)
+        assertEq(chosenPrice(prices, "a", "spot", ""), -1)
+        assertEq(termRank("none"), 99)
+    }
+
+    [test]
+    func an_equivalent_has_at_least_what_was_asked_and_no_surprise_gpu() {
+        row := (vcpus: number, gpuCount: number, amount: number) => Json { specs: Json { vcpus, memoryGb: 8, gpuCount }, comparable: Json { amount, currency: "USD" } }
+        found := equivalents([row(2, 0, 1), row(4, 0, 9), row(4, 1, 3), row(8, 0, 5)], targetOf(Json { vcpus: 4 }))
+        assertEq(found.length, 2)
+        assertEq(found[0].get("comparable").num("amount"), 5)
+    }
+}

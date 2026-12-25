@@ -1,0 +1,1265 @@
+import { jsonValue, readJson, jsonQuote } from "std/json"
+import { trim, split, join, stripPrefix, substring, len, toLower, toUpper } from "std/str"
+import { testPattern } from "std/regex"
+import { round, floor, max, pow, E, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { numberText } from "std/intl"
+import { utf8, fromBase64, concatBytes, Bytes } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { dict } from "std/collections"
+import { joinSubtitle, formatBytes } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func openaiBase() string { return "https://api.groq.com/openai/v1" }
+func rootBase() string { return "https://api.groq.com/v1" }
+func usageConsoleUrl() string { return "https://console.groq.com/dashboard/usage" }
+func metricsBase() string { return "https://api.groq.com/v1/metrics/prometheus" }
+func defaultMetricsWindowMs() number { return 86400000 }
+func maxAudioBytes() number { return 26214400 }
+func maxTtsCharacters() number { return 200 }
+func orpheusEnglishModel() string { return "canopylabs/orpheus-v1-english" }
+func orpheusArabicModel() string { return "canopylabs/orpheus-arabic-saudi" }
+func defaultVoice() string { return "hannah" }
+
+func fallbackSttModels() string[] {
+    return ["whisper-large-v3-turbo", "whisper-large-v3"]
+}
+
+func fallbackTtsModels() string[] {
+    return [orpheusEnglishModel(), orpheusArabicModel()]
+}
+
+func batchEndpoints() Json[] {
+    return [
+        Json { id: "/v1/chat/completions", label: "Chat completions" },
+        Json { id: "/v1/audio/transcriptions", label: "Audio transcriptions" },
+        Json { id: "/v1/audio/translations", label: "Audio translations" }
+    ]
+}
+
+func batchCompletionWindows() Json[] {
+    return [
+        Json { id: "24h", label: "24 hours" },
+        Json { id: "48h", label: "48 hours" },
+        Json { id: "7d", label: "7 days" }
+    ]
+}
+
+func orpheusVoices() Json[] {
+    en := orpheusEnglishModel()
+    ar := orpheusArabicModel()
+    return [
+        Json { id: "autumn", model: en, gender: "Female" },
+        Json { id: "diana", model: en, gender: "Female" },
+        Json { id: "hannah", model: en, gender: "Female" },
+        Json { id: "austin", model: en, gender: "Male" },
+        Json { id: "daniel", model: en, gender: "Male" },
+        Json { id: "troy", model: en, gender: "Male" },
+        Json { id: "abdullah", model: ar, gender: "Male" },
+        Json { id: "fahad", model: ar, gender: "Male" },
+        Json { id: "sultan", model: ar, gender: "Male" },
+        Json { id: "lulwa", model: ar, gender: "Female" },
+        Json { id: "noura", model: ar, gender: "Female" },
+        Json { id: "aisha", model: ar, gender: "Female" }
+    ]
+}
+
+func sttLanguages() Json[] {
+    return [
+        Json { id: "", label: "Auto-detect" },
+        Json { id: "en", label: "English" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "pl", label: "Polish" },
+        Json { id: "ru", label: "Russian" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "zh", label: "Chinese" }
+    ]
+}
+
+func isSttModel(id: string) bool {
+    return testPattern("whisper|transcribe", "i", id)
+}
+
+func isTtsModel(id: string) bool {
+    return testPattern("orpheus|(^|[-/])tts([-/]|$)", "i", id)
+}
+
+export func modality(id: string) string {
+    if isSttModel(id) { return "Transcription" }
+    if isTtsModel(id) { return "Speech" }
+    if testPattern("guard|prompt-guard", "i", id) { return "Moderation" }
+    return "Chat"
+}
+
+func epochToIso(raw: Json) string {
+    if raw.kind() != "number" { return "" }
+    secs := raw.asNum()
+    if !finite(secs) { return "" }
+    return isoFromMillis(secs * 1000)
+}
+
+func extensionFor(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" { return "webm" }
+    if base == "audio/ogg" { return "ogg" }
+    if base == "audio/mp4" { return "mp4" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave" { return "wav" }
+    if base == "audio/flac" || base == "audio/x-flac" { return "flac" }
+    if base == "audio/m4a" || base == "audio/x-m4a" { return "m4a" }
+    return "webm"
+}
+
+func capitalize(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+func batchStatusDot(status: string) string {
+    if status == "completed" { return "healthy" }
+    if status == "failed" || status == "expired" { return "error" }
+    if status == "cancelled" || status == "cancelling" { return "degraded" }
+    if status == "validating" || status == "in_progress" || status == "finalizing" { return "provisioning" }
+    return "info"
+}
+
+func fineTuningStatusDot(status: string) string {
+    lower := toLower(status)
+    if lower == "succeeded" || lower == "ready" || lower == "active" { return "healthy" }
+    if lower == "failed" { return "error" }
+    if lower == "cancelled" { return "degraded" }
+    if lower == "pending" || lower == "running" || lower == "queued" { return "provisioning" }
+    return "info"
+}
+
+func parseAudioStash(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var stt: string[] = []
+    for item in parsed.rows("stt") {
+        text := item.asText()
+        if text != "" { stt.push(text) }
+    }
+    var tts: string[] = []
+    for item in parsed.rows("tts") {
+        text := item.asText()
+        if text != "" { tts.push(text) }
+    }
+    return Json { stt, tts }
+}
+
+func mapModel(accountId: string, model: Json, nowStr: string) Json {
+    id := model.text("id")
+    created := epochToIso(model.get("created"))
+    active := model.get("active").kind() == "boolean" ? model.flag("active") : true
+    contextWindow := model.get("context_window").kind() == "number" ? model.num("context_window") : 0
+    maxCompletion := model.get("max_completion_tokens").kind() == "number" ? model.num("max_completion_tokens") : 0
+    return Json {
+        id: accountId + ":groq-model:" + id,
+        pluginId: "groq",
+        resourceTypeId: "groq-model",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields: Json {
+            modelId: id,
+            ownedBy: model.text("owned_by"),
+            modality: modality(id),
+            contextWindow,
+            maxCompletionTokens: maxCompletion,
+            active,
+            created
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func mapBatch(accountId: string, batch: Json, nowStr: string) Json {
+    id := batch.text("id")
+    counts := batch.get("request_counts")
+    total := counts.get("total").kind() == "number" ? counts.num("total") : 0
+    completed := counts.get("completed").kind() == "number" ? counts.num("completed") : 0
+    failed := counts.get("failed").kind() == "number" ? counts.num("failed") : 0
+    var errItems: string[] = []
+    for errRow in batch.get("errors").rows("data") {
+        code := errRow.text("code")
+        msg := errRow.text("message")
+        var parts: string[] = []
+        if code != "" { parts.push(code) }
+        if msg != "" { parts.push(msg) }
+        joined := join(parts, ": ")
+        if joined != "" { errItems.push(joined) }
+    }
+    metaVal := batch.get("metadata")
+    metaStr := metaVal.present() && metaVal.kind() == "object" ? metaVal.encode() : ""
+    created := epochToIso(batch.get("created_at"))
+    return Json {
+        id: accountId + ":groq-batch:" + id,
+        pluginId: "groq",
+        resourceTypeId: "groq-batch",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields: Json {
+            batchId: id,
+            status: batch.text("status"),
+            endpoint: batch.text("endpoint"),
+            completionWindow: batch.text("completion_window"),
+            inputFileId: batch.text("input_file_id"),
+            outputFileId: batch.text("output_file_id"),
+            errorFileId: batch.text("error_file_id"),
+            totalRequests: total,
+            completedRequests: completed,
+            failedRequests: failed,
+            errors: join(errItems, "; "),
+            metadata: metaStr,
+            createdAt: created,
+            expiresAt: epochToIso(batch.get("expires_at")),
+            completedAt: epochToIso(batch.get("completed_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func mapFile(accountId: string, file: Json, nowStr: string) Json {
+    id := file.text("id")
+    filename := file.text("filename")
+    created := epochToIso(file.get("created_at"))
+    byteCount := file.get("bytes").kind() == "number" ? file.num("bytes") : 0
+    return Json {
+        id: accountId + ":groq-file:" + id,
+        pluginId: "groq",
+        resourceTypeId: "groq-file",
+        accountId,
+        displayName: filename != "" ? filename : id,
+        externalId: id,
+        fields: Json {
+            fileId: id,
+            filename,
+            purpose: file.text("purpose"),
+            bytes: byteCount,
+            createdAt: created
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func mapFineTuning(accountId: string, tuning: Json, nowStr: string) Json {
+    id := tuning.text("id")
+    name := tuning.text("name")
+    created := epochToIso(tuning.get("created_at"))
+    return Json {
+        id: accountId + ":groq-fine-tuning:" + id,
+        pluginId: "groq",
+        resourceTypeId: "groq-fine-tuning",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            fineTuningId: id,
+            name,
+            type: tuning.text("type"),
+            baseModel: tuning.text("base_model"),
+            fineTunedModel: tuning.text("fine_tuned_model"),
+            status: tuning.text("status"),
+            inputFileId: tuning.text("input_file_id"),
+            createdAt: created
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    modelId := fields.text("modelId")
+    if modelId == "" { modelId = resource.text("displayName") }
+    kind := fields.text("modality")
+    if kind == "" { kind = modality(modelId) }
+    contextWindow := fields.num("contextWindow")
+    maxCompletion := fields.num("maxCompletionTokens")
+    isInactive := fields.get("active").kind() == "boolean" && !fields.flag("active")
+
+    stash := parseAudioStash(resource.get("resolvedOutputs").text("__audioModels__"))
+    var sttModels: string[] = []
+    var ttsModels: string[] = []
+    if stash.present() && stash.rows("stt").length > 0 {
+        for item in stash.rows("stt") { sttModels.push(item.asText()) }
+    } else {
+        sttModels = fallbackSttModels()
+    }
+    if stash.present() && stash.rows("tts").length > 0 {
+        for item in stash.rows("tts") { ttsModels.push(item.asText()) }
+    } else {
+        ttsModels = fallbackTtsModels()
+    }
+
+    var speechModels: Json[] = []
+    var hasCurrentModel = false
+    for id in sttModels {
+        if id == modelId { hasCurrentModel = true }
+        speechModels.push(Json {
+            id,
+            label: id,
+            description: "Transcription (Whisper)"
+        })
+    }
+    for id in ttsModels {
+        if id == modelId { hasCurrentModel = true }
+        suffix := id == orpheusArabicModel() ? ", Arabic" : ""
+        speechModels.push(Json {
+            id,
+            label: id,
+            description: "Speech synthesis (Orpheus" + suffix + ")"
+        })
+    }
+    defaultModel := hasCurrentModel ? modelId : (sttModels.length > 0 ? sttModels[0] : "whisper-large-v3-turbo")
+
+    var voices: Json[] = []
+    for voice in orpheusVoices() {
+        vid := voice.text("id")
+        lang := voice.text("model") == orpheusArabicModel() ? "Arabic (Saudi)" : "English"
+        voices.push(Json {
+            id: vid,
+            label: capitalize(vid),
+            description: voice.text("gender") + " · " + lang
+        })
+    }
+
+    ownedBy := fields.text("ownedBy")
+    created := fields.text("created")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Groq Model · " + kind,
+        status: Json {
+            kind: "status-dot",
+            status: isInactive ? "degraded" : "healthy",
+            label: isInactive ? "Inactive" : "Active"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Model",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Model ID", value: modelId },
+                        Json { key: "Modality", value: kind },
+                        Json { key: "Owned By", value: ownedBy == "" ? "—" : ownedBy },
+                        Json { key: "Context Window", value: contextWindow > 0 ? numberText(contextWindow, "en-US") + " tokens" : "—" },
+                        Json { key: "Max Completion Tokens", value: maxCompletion > 0 ? numberText(maxCompletion, "en-US") : "—" },
+                        Json { key: "Created", value: created == "" ? "—" : created }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Endpoint",
+                children: [
+                    Json {
+                        kind: "text",
+                        variant: "mono",
+                        copyable: true,
+                        content: openaiBase() + "/chat/completions"
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Groq exposes no cost or API-key management API, so spend lives only in the Groq console. On the Enterprise tier the Metrics tab charts this model's requests, tokens, latency and prompt-cache hits from Groq's Prometheus endpoint."
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } },
+            Json { kind: "action", label: "Usage in console", action: Json { type: "open-url", url: usageConsoleUrl() } }
+        ],
+        speechPanel: Json {
+            modes: ["tts", "stt"],
+            subtitle: "Whisper transcription and Orpheus synthesis on GroqCloud",
+            helpText: "Groq bills a minimum of 10 seconds per transcription request, so a 2-second clip still costs 10 seconds. Files with several audio tracks are transcribed from the first track only. Synthesis is capped at 200 characters per request and returns WAV.",
+            models: speechModels,
+            defaultModel,
+            modelLabel: "Model",
+            voices,
+            defaultVoice: defaultVoice(),
+            languages: sttLanguages(),
+            defaultLanguage: "",
+            maxCharacters: maxTtsCharacters(),
+            maxAudioBytes: maxAudioBytes(),
+            acceptedAudioTypes: [
+                "audio/flac", "audio/mpeg", "audio/mp4", "audio/m4a",
+                "audio/ogg", "audio/wav", "audio/webm",
+                ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".wav", ".webm"
+            ]
+        },
+        metricsCapability: Json { defaultTimeRangeMs: defaultMetricsWindowMs() }
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    total := fields.num("totalRequests")
+    completed := fields.num("completedRequests")
+    failed := fields.num("failedRequests")
+    cancellable := status == "validating" || status == "in_progress" || status == "finalizing"
+
+    var statusNode = Json { kind: "status-dot", status: batchStatusDot(status) }
+    if status != "" { statusNode = statusNode.set("label", jsonValue(status)) }
+
+    completionWindow := fields.text("completionWindow")
+    metadata := fields.text("metadata")
+    inputFileId := fields.text("inputFileId")
+    outputFileId := fields.text("outputFileId")
+    errorFileId := fields.text("errorFileId")
+    errorsText := fields.text("errors")
+    createdAt := fields.text("createdAt")
+    expiresAt := fields.text("expiresAt")
+    completedAt := fields.text("completedAt")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Progress",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Status", value: status == "" ? "—" : status },
+                    Json { key: "Total Requests", value: numberText(total, "en-US") },
+                    Json { key: "Completed", value: numberText(completed, "en-US") },
+                    Json { key: "Failed", value: numberText(failed, "en-US") },
+                    Json { key: "Completion Window", value: completionWindow == "" ? "—" : completionWindow },
+                    Json { key: "Metadata", value: metadata == "" ? "—" : metadata }
+                ]
+            }]
+        },
+        Json {
+            kind: "section",
+            title: "Files",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Input", value: inputFileId == "" ? "—" : inputFileId },
+                    Json { key: "Output", value: outputFileId == "" ? "—" : outputFileId },
+                    Json { key: "Errors", value: errorFileId == "" ? "—" : errorFileId }
+                ]
+            }]
+        }
+    ]
+    if errorsText != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Validation Errors",
+            children: [Json { kind: "text", variant: "mono", content: errorsText }]
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Timeline",
+        children: [Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Created", value: createdAt == "" ? "—" : createdAt },
+                Json { key: "Expires", value: expiresAt == "" ? "—" : expiresAt },
+                Json { key: "Completed", value: completedAt == "" ? "—" : completedAt }
+            ]
+        }]
+    })
+
+    var actions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+    ]
+    if cancellable {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel batch",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this batch? Requests already completed are still billed and remain in the output file.",
+                successMessage: "Batch cancellation requested."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Groq Batch", fields.text("endpoint")]),
+        status: statusNode,
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    byteCount := fields.num("bytes")
+    fileId := fields.text("fileId")
+    filename := fields.text("filename")
+    purpose := fields.text("purpose")
+    createdAt := fields.text("createdAt")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Groq File", purpose]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "File",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "File ID", value: fileId == "" ? "—" : fileId },
+                        Json { key: "Filename", value: filename == "" ? "—" : filename },
+                        Json { key: "Purpose", value: purpose == "" ? "—" : purpose },
+                        Json { key: "Size", value: byteCount > 0 ? formatBytes(byteCount) : "—" },
+                        Json { key: "Created", value: createdAt == "" ? "—" : createdAt }
+                    ]
+                }]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+        ]
+    }
+}
+
+func renderFineTuningDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    fineTuned := fields.text("fineTunedModel")
+    status := fields.text("status")
+    var statusNode = Json { kind: "status-dot", status: fineTuningStatusDot(status) }
+    if status != "" { statusNode = statusNode.set("label", jsonValue(status)) }
+
+    name := fields.text("name")
+    kind := fields.text("type")
+    baseModel := fields.text("baseModel")
+    inputFileId := fields.text("inputFileId")
+    createdAt := fields.text("createdAt")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Adapter",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Name", value: name == "" ? "—" : name },
+                    Json { key: "Type", value: kind == "" ? "—" : kind },
+                    Json { key: "Base Model", value: baseModel == "" ? "—" : baseModel },
+                    Json { key: "Status", value: status == "" ? "—" : status },
+                    Json { key: "Input File", value: inputFileId == "" ? "—" : inputFileId },
+                    Json { key: "Created", value: createdAt == "" ? "—" : createdAt }
+                ]
+            }]
+        }
+    ]
+    if fineTuned != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Inference",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Pass this id as `model` on chat completions to use the adapter."
+                },
+                Json {
+                    kind: "text",
+                    variant: "mono",
+                    copyable: true,
+                    content: fineTuned
+                }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Groq LoRA Adapter", baseModel]),
+        status: statusNode,
+        sections,
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+        ]
+    }
+}
+
+func lowerHeaderLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    want := toLower(target)
+    for key in headers.keys() {
+        if toLower(key) == want { return headers.text(key) }
+    }
+    return ""
+}
+
+func buildMultipartField(boundary: string, name: string, value: string) Bytes {
+    return utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n")
+}
+
+func buildMultipartBody(boundary: string, fileName: string, mimeType: string, audioBytes: Bytes, model: string, language: string) Bytes {
+    var parts: Bytes[] = [
+        utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fileName + "\"\r\nContent-Type: " + mimeType + "\r\n\r\n"),
+        audioBytes,
+        utf8("\r\n"),
+        buildMultipartField(boundary, "model", model),
+        buildMultipartField(boundary, "response_format", "verbose_json"),
+        buildMultipartField(boundary, "timestamp_granularities[]", "segment"),
+        buildMultipartField(boundary, "timestamp_granularities[]", "word")
+    ]
+    if language != "" {
+        parts.push(buildMultipartField(boundary, "language", language))
+    }
+    parts.push(utf8("--" + boundary + "--\r\n"))
+    return concatBytes(parts)
+}
+
+func extractExternalId(accountId: string, typeId: string, resourceId: string) string {
+    prefix := accountId + ":" + typeId + ":"
+    stripped := stripPrefix(resourceId, prefix)
+    if stripped == resourceId { return "" }
+    return stripped
+}
+
+export func createGroqClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json { Authorization: "Bearer " + apiKey, Accept: "application/json" }
+
+    fetchAt := (base: string, path: string, method: string, body: string) => {
+        return typedRestRequest(Json {
+            vendor: "Groq",
+            url: base + path,
+            errorPath: path,
+            method,
+            headers,
+            body,
+            contentType: "with-body",
+            caCert
+        }, http)
+    }
+
+    listInternal := (typeId: string, accountId: string) => {
+        nowStr := isoFromMillis(now())
+        if typeId == "groq-model" {
+            res := fetchAt(openaiBase(), "/models", "GET", "")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+            var items: Json[] = []
+            for m in res.get("body").rows("data") {
+                if m.text("id") != "" { items.push(mapModel(accountId, m, nowStr)) }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "groq-batch" {
+            res := fetchAt(openaiBase(), "/batches", "GET", "")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+            var items: Json[] = []
+            for b in res.get("body").rows("data") {
+                if b.text("id") != "" { items.push(mapBatch(accountId, b, nowStr)) }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "groq-file" {
+            res := fetchAt(openaiBase(), "/files", "GET", "")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+            var items: Json[] = []
+            for file in res.get("body").rows("data") {
+                if file.text("id") != "" { items.push(mapFile(accountId, file, nowStr)) }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "groq-fine-tuning" {
+            res := fetchAt(rootBase(), "/fine_tunings", "GET", "")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error"), status: res.num("status") } }
+            var items: Json[] = []
+            for tuning in res.get("body").rows("data") {
+                if tuning.text("id") != "" { items.push(mapFineTuning(accountId, tuning, nowStr)) }
+            }
+            return Json { ok: true, items }
+        }
+        return Json { ok: false, error: "Groq plugin: unknown resource type \"" + typeId + "\"", status: 0 }
+    }
+
+    getInternal := (typeId: string, resourceId: string, accountId: string) => {
+        listed := listInternal(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        all := listed.rows("items")
+        var found = jsonValue(null)
+        for row in all {
+            if row.text("id") == resourceId {
+                found = row
+                break
+            }
+        }
+        if !found.present() {
+            return Json { ok: false, error: "Groq plugin: resource " + typeId + "/" + resourceId + " not found", status: 0 }
+        }
+        if typeId == "groq-model" {
+            var stt: string[] = []
+            var tts: string[] = []
+            for row in all {
+                mid := row.get("fields").text("modelId")
+                if mid == "" { continue }
+                if isSttModel(mid) { stt.push(mid) }
+                else if isTtsModel(mid) { tts.push(mid) }
+            }
+            stashJson := Json { stt, tts }.encode()
+            outputs := found.get("resolvedOutputs").set("__audioModels__", jsonValue(stashJson))
+            found = found.set("resolvedOutputs", outputs)
+        }
+        return Json { ok: true, item: found }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        text := trim(payload.text("text"))
+        if text == "" { return ClientReply.Err("Groq plugin: nothing to synthesize", 0) }
+        if len(text) > maxTtsCharacters() {
+            return ClientReply.Err("Groq plugin: Orpheus accepts at most " + maxTtsCharacters() + " characters per request (got " + len(text) + ")", 0)
+        }
+        voice := payload.text("voiceId")
+        if voice == "" { voice = defaultVoice() }
+        var voiceModel = ""
+        for v in orpheusVoices() {
+            if v.text("id") == voice {
+                voiceModel = v.text("model")
+                break
+            }
+        }
+        payloadModel := payload.text("modelId")
+        selected := payloadModel != "" && isTtsModel(payloadModel) ? payloadModel : ""
+        model := voiceModel != "" ? voiceModel : (selected != "" ? selected : orpheusEnglishModel())
+
+        started := now()
+        reqBody := Json { model, input: text, voice, response_format: "wav" }.encode()
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json"
+        }
+        url := openaiBase() + "/audio/speech"
+
+        var status = 0
+        var audioBase64 = ""
+        var byteLength = 0
+        var requestId = ""
+        var errText = ""
+
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: reqBody, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err("Groq network error for /audio/speech", 0) }
+            status = resVal.num("status")
+            requestId = lowerHeaderLookup(resVal.get("headers"), "x-request-id")
+            if status < 200 || status >= 300 {
+                if resVal.text("body") != "" {
+                    errText = resVal.text("body")
+                } else if resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errText = decodedErr.present() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                    decodedAudio := fromBase64(audioBase64)
+                    byteLength = decodedAudio.present() ? decodedAudio.size() : 0
+                } else {
+                    fallbackBytes := utf8(resVal.text("body"))
+                    audioBase64 = fallbackBytes.base64()
+                    byteLength = fallbackBytes.size()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(reqBody).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Groq network error for /audio/speech", 0) }
+            status = res.num("status")
+            requestId = lowerHeaderLookup(res.get("headers"), "x-request-id")
+            audioBase64 = res.text("bodyBase64")
+            decoded := fromBase64(audioBase64)
+            if status < 200 || status >= 300 {
+                errText = decoded.present() ? decoded.text() : ""
+            } else {
+                byteLength = decoded.size()
+            }
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("Groq API error " + status + " for /audio/speech: " + errText, status)
+        }
+        elapsedMs := now() - started
+        var out = Json {
+            audioBase64,
+            mimeType: "audio/wav",
+            fileName: "groq-" + voice + ".wav",
+            summary: model + " · " + voice + " · " + len(text) + " characters · " + formatBytes(byteLength) + " · " + elapsedMs + " ms",
+            characters: len(text)
+        }
+        if requestId != "" { out = out.set("requestId", jsonValue(requestId)) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        payloadModel := payload.text("modelId")
+        model := payloadModel != "" && isSttModel(payloadModel) ? payloadModel : "whisper-large-v3-turbo"
+        audioBytes := fromBase64(payload.text("audioBase64"))
+        if !audioBytes.present() || audioBytes.size() == 0 {
+            return ClientReply.Err("Groq plugin: empty audio clip", 0)
+        }
+        if audioBytes.size() > maxAudioBytes() {
+            return ClientReply.Err("Groq plugin: clip is " + formatBytes(audioBytes.size()) + ", over the " + formatBytes(maxAudioBytes()) + " free-tier limit", 0)
+        }
+        mimeType := payload.text("mimeType")
+        if mimeType == "" { mimeType = "audio/webm" }
+        fileName := payload.text("fileName")
+        if fileName == "" { fileName = "clip." + extensionFor(mimeType) }
+        language := payload.text("language")
+
+        boundary := "----InfrawrenchGroq" + uuid()
+        multipartBody := buildMultipartBody(boundary, fileName, mimeType, audioBytes, model, language)
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "multipart/form-data; boundary=" + boundary
+        }
+        url := openaiBase() + "/audio/transcriptions"
+        started := now()
+
+        var status = 0
+        var rawText = ""
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(reqObj, multipartBody)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(multipartBody.base64()))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() { return ClientReply.Err("Groq network error for /audio/transcriptions", 0) }
+            status = resVal.num("status")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawText = decodedBody.present() ? decodedBody.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: multipartBody.base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Groq network error for /audio/transcriptions", 0) }
+            status = res.num("status")
+            decoded := fromBase64(res.text("bodyBase64"))
+            rawText = decoded.present() ? decoded.text() : ""
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("Groq API error " + status + " for /audio/transcriptions: " + rawText, status)
+        }
+        elapsedMs := now() - started
+        result := readJson(rawText)
+
+        var words: Json[] = []
+        for word in result.rows("words") {
+            var item = Json { text: word.text("word") }
+            if word.get("start").kind() == "number" { item = item.set("start", word.get("start")) }
+            if word.get("end").kind() == "number" { item = item.set("end", word.get("end")) }
+            words.push(item)
+        }
+        if words.length == 0 {
+            for seg in result.rows("segments") {
+                var item = Json { text: trim(seg.text("text")) }
+                if seg.get("start").kind() == "number" { item = item.set("start", seg.get("start")) }
+                if seg.get("end").kind() == "number" { item = item.set("end", seg.get("end")) }
+                words.push(item)
+            }
+        }
+
+        var logProbSum = 0
+        var logProbCount = 0
+        for seg in result.rows("segments") {
+            if seg.get("avg_logprob").kind() == "number" {
+                logProbSum = logProbSum + seg.num("avg_logprob")
+                logProbCount = logProbCount + 1
+            }
+        }
+
+        hasDuration := result.get("duration").kind() == "number"
+        duration := hasDuration ? result.num("duration") : 0
+        var summaryParts: string[] = [model]
+        if hasDuration {
+            summaryParts.push(fixed(duration, 1) + " s of audio")
+            billed := max(duration, 10)
+            if billed > duration {
+                summaryParts.push("billed as 10 s (Groq's minimum)")
+            }
+        }
+        summaryParts.push(elapsedMs + " ms")
+
+        var out = Json {
+            text: result.text("text"),
+            summary: join(summaryParts, " · ")
+        }
+        if result.text("language") != "" { out = out.set("language", jsonValue(result.text("language"))) }
+        if hasDuration { out = out.set("durationSeconds", jsonValue(duration)) }
+        if logProbCount > 0 { out = out.set("confidence", jsonValue(pow(E, logProbSum / logProbCount))) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        reqId := result.get("x_groq").text("id")
+        if reqId != "" { out = out.set("requestId", jsonValue(reqId)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            listed := listInternal(typeId, accountId)
+            if !listed.flag("ok") { return ClientReply.Err(listed.text("error"), listed.num("status")) }
+            return ClientReply.Ok(listed.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if outputKey == "baseUrl" { return ClientReply.Ok(jsonValue(openaiBase())) }
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            val := res.get("item").get("fields").get(outputKey)
+            return ClientReply.Ok(jsonValue(val.present() && val.kind() != "null" ? val.asText() : ""))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "groq-batch" {
+                filesRes := fetchAt(openaiBase(), "/files", "GET", "")
+                var fileOptions: Json[] = []
+                if filesRes.flag("ok") {
+                    for file in filesRes.get("body").rows("data") {
+                        fid := file.text("id")
+                        purpose := file.text("purpose")
+                        if fid == "" { continue }
+                        if purpose != "" && purpose != "batch" { continue }
+                        fname := file.text("filename")
+                        var opt = Json { id: fid, label: fname != "" ? fname : fid }
+                        byteCount := file.num("bytes")
+                        if byteCount > 0 { opt = opt.set("description", jsonValue(formatBytes(byteCount))) }
+                        fileOptions.push(opt)
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "inputFileId",
+                            label: "Input File",
+                            kind: "select",
+                            required: true,
+                            options: fileOptions,
+                            description: fileOptions.length > 0
+                                ? "A JSONL file of requests uploaded with purpose \"batch\" (up to 50,000 lines or 200 MB)."
+                                : "No batch files uploaded yet: upload a JSONL request file to Groq first."
+                        },
+                        Json {
+                            key: "endpoint",
+                            label: "Endpoint",
+                            kind: "select",
+                            required: true,
+                            options: batchEndpoints(),
+                            defaultValue: "/v1/chat/completions",
+                            description: "The API every line in the input file is sent to."
+                        },
+                        Json {
+                            key: "completionWindow",
+                            label: "Completion Window",
+                            kind: "select",
+                            required: true,
+                            options: batchCompletionWindows(),
+                            defaultValue: "24h",
+                            description: "How long Groq has to finish the batch. Longer windows complete more reliably under heavy load; unfinished requests expire."
+                        }
+                    ]
+                })
+            }
+            if typeId != "groq-fine-tuning" {
+                return ClientReply.Err("Groq plugin: " + typeId + " cannot be created through the API", 0)
+            }
+            filesRes := fetchAt(openaiBase(), "/files", "GET", "")
+            modelsRes := fetchAt(openaiBase(), "/models", "GET", "")
+            var fileOptions: Json[] = []
+            if filesRes.flag("ok") {
+                for file in filesRes.get("body").rows("data") {
+                    fid := file.text("id")
+                    if fid == "" { continue }
+                    fname := file.text("filename")
+                    fileOptions.push(Json { id: fid, label: fname != "" ? fname : fid })
+                }
+            }
+            var baseOptions: Json[] = []
+            var defaultBase = ""
+            if modelsRes.flag("ok") {
+                for m in modelsRes.get("body").rows("data") {
+                    mid := m.text("id")
+                    if mid == "" || isSttModel(mid) || isTtsModel(mid) { continue }
+                    baseOptions.push(Json { id: mid, label: mid })
+                    if mid == "llama-3.1-8b-instant" { defaultBase = mid }
+                }
+            }
+            if defaultBase == "" && baseOptions.length > 0 {
+                defaultBase = baseOptions[0].text("id")
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "my-lora-adapter",
+                        description: "Shown in the Groq console and used to build the inference model id."
+                    },
+                    Json {
+                        key: "inputFileId",
+                        label: "Adapter File",
+                        kind: "select",
+                        required: true,
+                        options: fileOptions,
+                        description: fileOptions.length > 0
+                            ? "The uploaded LoRA adapter archive to register."
+                            : "No files uploaded yet. Upload the adapter archive to Groq first."
+                    },
+                    Json {
+                        key: "baseModel",
+                        label: "Base Model",
+                        kind: "select",
+                        required: true,
+                        options: baseOptions,
+                        defaultValue: defaultBase,
+                        description: "The model the adapter was trained against. Self-serve LoRA currently covers llama-3.1-8b-instant."
+                    }
+                ]
+            })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            nowStr := isoFromMillis(now())
+            if typeId == "groq-batch" {
+                inputFileId := fields.text("inputFileId")
+                if inputFileId == "" { return ClientReply.Err("Groq plugin: missing batch input file", 0) }
+                endpoint := fields.text("endpoint")
+                if endpoint == "" { endpoint = "/v1/chat/completions" }
+                completionWindow := fields.text("completionWindow")
+                if completionWindow == "" { completionWindow = "24h" }
+                body := Json {
+                    input_file_id: inputFileId,
+                    endpoint,
+                    completion_window: completionWindow
+                }.encode()
+                res := fetchAt(openaiBase(), "/batches", "POST", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBatch(accountId, res.get("body"), nowStr))
+            }
+            if typeId != "groq-fine-tuning" {
+                return ClientReply.Err("Groq plugin: " + typeId + " cannot be created through the API", 0)
+            }
+            name := fields.text("name")
+            inputFileId := fields.text("inputFileId")
+            baseModel := fields.text("baseModel")
+            if name == "" { return ClientReply.Err("Groq plugin: missing fine-tuning name", 0) }
+            if inputFileId == "" { return ClientReply.Err("Groq plugin: missing adapter file", 0) }
+            if baseModel == "" { return ClientReply.Err("Groq plugin: missing base model", 0) }
+            body := Json {
+                input_file_id: inputFileId,
+                name,
+                type: "lora",
+                base_model: baseModel
+            }.encode()
+            res := fetchAt(rootBase(), "/fine_tunings", "POST", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            payload := res.get("body")
+            record := payload.get("data").kind() == "object" ? payload.get("data") : payload
+            return ClientReply.Ok(mapFineTuning(accountId, record, nowStr))
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            externalId := extractExternalId(accountId, typeId, resourceId)
+            if externalId == "" {
+                return ClientReply.Err("Groq plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+            }
+            if typeId == "groq-file" {
+                res := fetchAt(openaiBase(), "/files/" + encodeUrlComponent(externalId), "DELETE", "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "groq-fine-tuning" {
+                res := fetchAt(rootBase(), "/fine_tunings/" + encodeUrlComponent(externalId), "DELETE", "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Groq plugin: " + typeId + " does not support delete", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            if typeId == "groq-batch" && actionId == "cancel" {
+                var batchId = resource.text("externalId")
+                if batchId == "" { batchId = resource.get("fields").text("batchId") }
+                if batchId == "" {
+                    resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+                    accountId := resource.text("accountId")
+                    batchId = extractExternalId(accountId, typeId, resourceId)
+                }
+                res := fetchAt(openaiBase(), "/batches/" + encodeUrlComponent(batchId) + "/cancel", "POST", "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Groq plugin: unknown action \"" + actionId + "\" for " + typeId, 0)
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "groq-model" { return ClientReply.Ok(jsonValue([])) }
+            modelId := extractExternalId(accountId, resourceTypeId, resourceId)
+            if modelId == "" { return ClientReply.Ok(jsonValue([])) }
+
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+            stepSeconds := max(60, round((endMs - startMs) / 1000 / 120))
+            sel := "model=" + jsonQuote(modelId)
+            quantile := (q: string, metric: string) => "histogram_quantile(" + q + ", sum by (le) (le_model_project_id:" + metric + "_bucket:rate5m{" + sel + "}))"
+
+            queries := [
+                Json { label: "Requests/s", unit: "req/s", query: "sum by (status_code) (model_project_id_status_code:requests:rate5m{" + sel + "})", byLabel: "status_code" },
+                Json { label: "Input tokens/s", unit: "tokens/s", query: "sum(model_project_id:tokens_in:rate5m{" + sel + "})" },
+                Json { label: "Output tokens/s", unit: "tokens/s", query: "sum(model_project_id:tokens_out:rate5m{" + sel + "})" },
+                Json { label: "Queue latency p50", unit: "s", query: quantile("0.5", "queue_latency_seconds") },
+                Json { label: "Queue latency p99", unit: "s", query: quantile("0.99", "queue_latency_seconds") },
+                Json { label: "Time to first token p50", unit: "s", query: quantile("0.5", "ttft_latency_seconds") },
+                Json { label: "Time to first token p99", unit: "s", query: quantile("0.99", "ttft_latency_seconds") },
+                Json { label: "End-to-end latency p50", unit: "s", query: quantile("0.5", "e2e_latency_seconds") },
+                Json { label: "End-to-end latency p99", unit: "s", query: quantile("0.99", "e2e_latency_seconds") },
+                Json { label: "Input tokens per request p50", unit: "tokens", query: quantile("0.5", "tokens_in") },
+                Json { label: "Input tokens per request p99", unit: "tokens", query: quantile("0.99", "tokens_in") },
+                Json { label: "Output tokens per request p50", unit: "tokens", query: quantile("0.5", "tokens_out") },
+                Json { label: "Output tokens per request p99", unit: "tokens", query: quantile("0.99", "tokens_out") },
+                Json { label: "Prompt cache hit rate", unit: "%", query: "100 * sum(model_project_id:prompt_cache_hits:rate5m{" + sel + "}) / (sum(model_project_id:prompt_cache_hits:rate5m{" + sel + "}) + sum(model_project_id:prompt_cache_misses:rate5m{" + sel + "}))" }
+            ]
+
+            startSec := floor(startMs / 1000)
+            endSec := floor(endMs / 1000)
+            runQuery := (qStr: string) => {
+                qs := "query=" + encodeUrlComponent(qStr) + "&start=" + startSec + "&end=" + endSec + "&step=" + stepSeconds + "s"
+                return fetchAt(metricsBase(), "/api/v1/query_range?" + qs, "GET", "")
+            }
+
+            firstRes := runQuery(queries[0].text("query"))
+            if !firstRes.flag("ok") {
+                st := firstRes.num("status")
+                if st == 401 || st == 403 || st == 404 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(firstRes.text("error"), st)
+            }
+
+            var results: Json[] = [firstRes.get("body")]
+            idx := 1
+            for idx < queries.length {
+                res := runQuery(queries[idx].text("query"))
+                results.push(res.flag("ok") ? res.get("body") : Json {})
+                idx = idx + 1
+            }
+
+            var series: Json[] = []
+            qi := 0
+            for qi < queries.length {
+                qDef := queries[qi]
+                resBody := results[qi]
+                byLabel := qDef.text("byLabel")
+                for row in resBody.get("data").rows("result") {
+                    var points: Json[] = []
+                    for pair in row.rows("values") {
+                        items := pair.list()
+                        if items.length < 2 { continue }
+                        pointTime := items[0].kind() == "number" ? items[0].asNum() : parseNumber(items[0].asText())
+                        rawVal := items[1].kind() == "number" ? items[1].asNum() : parseNumber(items[1].asText())
+                        if finite(pointTime) && finite(rawVal) {
+                            points.push(Json { timestamp: pointTime * 1000, value: rawVal })
+                        }
+                    }
+                    if points.length == 0 { continue }
+                    suffix := byLabel != "" ? row.get("metric").text(byLabel) : ""
+                    label := suffix != "" ? qDef.text("label") + " (" + suffix + ")" : qDef.text("label")
+                    series.push(Json { label, unit: qDef.text("unit"), points })
+                }
+                qi = qi + 1
+            }
+            return ClientReply.Ok(jsonValue(series))
+        },
+        renderSidebarItem: (resource: Json) => {
+            fields := resource.get("fields")
+            typeId := resource.text("resourceTypeId")
+            statusStr := typeId == "groq-model"
+                ? (fields.get("active").kind() == "boolean" && !fields.flag("active") ? "degraded" : "healthy")
+                : batchStatusDot(fields.text("status"))
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: statusStr }
+            }
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "groq-model" { return ClientReply.Ok(renderModelDetail(resource)) }
+            if typeId == "groq-batch" { return ClientReply.Ok(renderBatchDetail(resource)) }
+            if typeId == "groq-file" { return ClientReply.Ok(renderFileDetail(resource)) }
+            if typeId == "groq-fine-tuning" { return ClientReply.Ok(renderFineTuningDetail(resource)) }
+            return ClientReply.Ok(Json {
+                title: resource.text("displayName"),
+                subtitle: "Groq",
+                sections: []
+            })
+        },
+        capabilities
+    }
+}

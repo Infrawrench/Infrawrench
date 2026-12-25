@@ -1,0 +1,26 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.scaleway.com"
+}
+
+func mapScalewayComponent(name: string) Json {
+    if testPattern("^[a-z]{2}-[a-z]{3}-\\d$", "", name) {
+        parentRegion := substring(name, 0, len(name) - 2)
+        return Json { regions: [name, parentRegion] }
+    }
+    if testPattern("^(?:DC|AMS)\\d+$", "", name) {
+        return jsonValue(null)
+    }
+    if name == "API" || name == "Console" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseScalewayStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), (name: string) => mapScalewayComponent(name))
+}

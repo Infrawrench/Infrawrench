@@ -1,0 +1,17 @@
+[
+  {
+    "id": "other",
+    "displayName": "Analytics",
+    "pluginId": "gcp"
+  },
+  {
+    "id": "prod",
+    "displayName": "Production",
+    "pluginId": "aws"
+  },
+  {
+    "id": "stage",
+    "displayName": "Staging",
+    "pluginId": "aws"
+  }
+]

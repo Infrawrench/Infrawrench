@@ -1,0 +1,1677 @@
+import { jsonValue, readJson } from "std/json"
+import { sha256 } from "std/crypto"
+import { now, isoFromMillis, sleep } from "std/time"
+import {
+    trim, split, join, len, substring, endsWith, toLower, contains
+} from "std/str"
+import { round, max, finite } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, dict, includes, sorted, compareText, slice } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc, aliOss } from "./api"
+import { inventoryRegions } from "./inventory"
+import {
+    bucketInfo,
+    describeDomains,
+    getInstance,
+    makeResource,
+    mapBucket,
+    mapRds,
+    mapRecord,
+    mapRedis,
+    ramUserResource,
+    rdsAttribute
+} from "./listers"
+import { getResourceByExternalId } from "./get"
+import { isOssRegion, productInRegion, regionInfo } from "./regions"
+
+const PID = "alibaba-cloud"
+
+func nameField(label: string, description: string) Json {
+    var field = Json {
+        key: "name",
+        label: label != "" ? label : "Name",
+        kind: "text",
+        required: true
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+func regionOption(id: string) Json {
+    info := regionInfo(id)
+    if info.kind() == "object" {
+        return Json {
+            id,
+            label: info.text("label"),
+            location: info.text("location"),
+            flag: info.text("flag")
+        }
+    }
+    return Json { id, label: id }
+}
+
+func regionField(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    filterFn: (region: string) => bool
+) Json {
+    rRes := inventoryRegions(apiCfg, httpService, homeRegion, configuredRegions, cache)
+    var rawRegions: string[] = []
+    if rRes.flag("ok") {
+        for r in rRes.rows("regions") { rawRegions.push(r.asText()) }
+    } else {
+        rawRegions = [homeRegion]
+    }
+    var filtered: string[] = []
+    for r in rawRegions {
+        if filterFn(r) { filtered.push(r) }
+    }
+    var opts: Json[] = []
+    for r in filtered { opts.push(regionOption(r)) }
+    home := includes(filtered, homeRegion) ? homeRegion : (filtered.length > 0 ? filtered[0] : "")
+    var field = Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: opts
+    }
+    if home != "" { field = field.set("defaultValue", jsonValue(home)) }
+    return field
+}
+
+func zoneField(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    required: bool
+) Json {
+    rRes := inventoryRegions(apiCfg, httpService, homeRegion, configuredRegions, cache)
+    var regions: string[] = []
+    if rRes.flag("ok") {
+        for r in rRes.rows("regions") { regions.push(r.asText()) }
+    } else {
+        regions = [homeRegion]
+    }
+    var zoneOpts: Json[] = []
+    for region in regions {
+        zRes := aliRpc(apiCfg, httpService, "ecs", region, "DescribeZones", Json {
+            RegionId: region,
+            AcceptLanguage: "en-US"
+        }, false)
+        if !zRes.flag("ok") { continue }
+        zonesObj := zRes.get("data").get("Zones")
+        if zonesObj.kind() != "object" { continue }
+        for z in zonesObj.rows("Zone") {
+            zId := z.text("ZoneId")
+            var opt = Json { id: zId, label: zId, availableFor: [region] }
+            if z.text("LocalName") != "" {
+                opt = opt.set("location", jsonValue(z.text("LocalName")))
+            }
+            zoneOpts.push(opt)
+        }
+    }
+    return Json {
+        key: "zoneId",
+        label: "Zone",
+        kind: "region-picker",
+        required,
+        filterByFieldKey: "region",
+        regions: zoneOpts
+    }
+}
+
+func pickerField(key: string, label: string, typeId: string, required: bool, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required,
+        associationSources: [Json { pluginId: PID, resourceTypeId: typeId, outputKey: "id" }],
+        scopeFromFieldKey: "region"
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+// ---------------------------------------------------------------------------
+// ECS catalogue
+
+export func ecsFamilies() string[] {
+    return [
+        "ecs.t6", "ecs.e", "ecs.u1", "ecs.g7", "ecs.c7", "ecs.r7",
+        "ecs.g8i", "ecs.c8i", "ecs.r8i", "ecs.g8a", "ecs.c8a", "ecs.r8a",
+        "ecs.g8y", "ecs.c8y"
+    ]
+}
+
+export func listInstanceTypes(apiCfg: Json, httpService: HttpHostServices, homeRegion: string) Json {
+    families := ecsFamilies()
+    var out: Json[] = []
+    var i = 0
+    for i < families.length {
+        batch := slice(families, i, i + 10)
+        var token = ""
+        var page = 0
+        for page < 10 {
+            var params = Json {
+                InstanceTypeFamilies: batch,
+                MaxResults: 1600
+            }
+            if token != "" { params = params.set("NextToken", jsonValue(token)) }
+            res := aliRpc(apiCfg, httpService, "ecs", homeRegion, "DescribeInstanceTypes", params, false)
+            if !res.flag("ok") { return res }
+            data := res.get("data")
+            itObj := data.get("InstanceTypes")
+            if itObj.kind() == "object" {
+                for t in itObj.rows("InstanceType") {
+                    if t.num("CpuCoreCount") <= 64 {
+                        out.push(t)
+                    }
+                }
+            }
+            token = data.text("NextToken")
+            if token == "" { break }
+            page = page + 1
+        }
+        i = i + 10
+    }
+    return Json { ok: true, items: out }
+}
+
+// Instance types on sale, per zone, in a region (pay-as-you-go).
+// Returns Json { ok: true, byZone: Json { [zoneId]: string[] } }.
+export func availableTypes(apiCfg: Json, httpService: HttpHostServices, region: string, instanceType: string) Json {
+    var params = Json {
+        RegionId: region,
+        DestinationResource: "InstanceType",
+        InstanceChargeType: "PostPaid",
+        IoOptimized: "optimized"
+    }
+    if instanceType != "" { params = params.set("InstanceType", jsonValue(instanceType)) }
+    res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeAvailableResource", params, false)
+    if !res.flag("ok") { return res }
+    var byZone = Json {}
+    azObj := res.get("data").get("AvailableZones")
+    if azObj.kind() == "object" {
+        for z in azObj.rows("AvailableZone") {
+            if z.text("Status") != "" && z.text("Status") != "Available" { continue }
+            var types: string[] = []
+            arObj := z.get("AvailableResources")
+            if arObj.kind() == "object" {
+                for ar in arObj.rows("AvailableResource") {
+                    srObj := ar.get("SupportedResources")
+                    if srObj.kind() == "object" {
+                        for sr in srObj.rows("SupportedResource") {
+                            if sr.text("Status") == "" || sr.text("Status") == "Available" {
+                                v := sr.text("Value")
+                                if v != "" && !includes(types, v) { types.push(v) }
+                            }
+                        }
+                    }
+                }
+            }
+            byZone = byZone.set(z.text("ZoneId"), jsonValue(types))
+        }
+    }
+    return Json { ok: true, byZone }
+}
+
+func sizeCategory(family: string) string {
+    if testPattern("\\.t\\d|\\.e$|\\.u1", "", family) { return "Shared and burstable" }
+    if testPattern("y$", "", family) { return "Arm (Yitian)" }
+    if testPattern("\\.c\\d", "", family) { return "Compute optimized" }
+    if testPattern("\\.r\\d", "", family) { return "Memory optimized" }
+    return "General purpose"
+}
+
+func ecsSizes(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, regions: string[]) Json {
+    tRes := listInstanceTypes(apiCfg, httpService, homeRegion)
+    if !tRes.flag("ok") { return tRes }
+
+    var availEntries: Json[] = []
+    for region in regions {
+        aRes := availableTypes(apiCfg, httpService, region, "")
+        if aRes.flag("ok") {
+            byZone := aRes.get("byZone")
+            var allTypes: string[] = []
+            for zKey in byZone.keys() {
+                for t in byZone.rows(zKey) {
+                    tv := t.asText()
+                    if !includes(allTypes, tv) { allTypes.push(tv) }
+                }
+            }
+            availEntries.push(Json { region, restricted: true, types: allTypes })
+        } else {
+            availEntries.push(Json { region, restricted: false, types: [] })
+        }
+    }
+
+    ordered := sorted(tRes.rows("items"), (a: Json, b: Json) => {
+        cmp := compareText(a.text("InstanceTypeFamily"), b.text("InstanceTypeFamily"))
+        if cmp != 0 { return cmp }
+        ca := a.num("CpuCoreCount")
+        cb := b.num("CpuCoreCount")
+        if ca != cb { return ca < cb ? -1 : 1 }
+        ma := a.num("MemorySize")
+        mb := b.num("MemorySize")
+        if ma != mb { return ma < mb ? -1 : 1 }
+        return 0
+    })
+
+    var out: Json[] = []
+    for t in ordered {
+        tid := t.text("InstanceTypeId")
+        var availableFor: string[] = []
+        for ae in availEntries {
+            if !ae.flag("restricted") {
+                availableFor.push(ae.text("region"))
+            } else {
+                var found = false
+                for av in ae.rows("types") {
+                    if av.asText() == tid {
+                        found = true
+                        break
+                    }
+                }
+                if found { availableFor.push(ae.text("region")) }
+            }
+        }
+        if availableFor.length == 0 { continue }
+        out.push(Json {
+            id: tid,
+            label: tid,
+            vcpus: t.num("CpuCoreCount"),
+            memoryMb: round(t.num("MemorySize") * 1024),
+            category: sizeCategory(t.text("InstanceTypeFamily")),
+            availableFor
+        })
+    }
+    return Json { ok: true, sizes: out }
+}
+
+export func ecsImages() Json[] {
+    return [
+        Json { id: "aliyun3", label: "Alibaba Cloud Linux 3", category: "Alibaba Cloud Linux", pattern: "Alibaba Cloud Linux\\s*3", windows: false },
+        Json { id: "ubuntu-24.04", label: "Ubuntu 24.04", category: "Ubuntu", pattern: "Ubuntu\\s*24\\.04", windows: false },
+        Json { id: "ubuntu-22.04", label: "Ubuntu 22.04", category: "Ubuntu", pattern: "Ubuntu\\s*22\\.04", windows: false },
+        Json { id: "debian-12", label: "Debian 12", category: "Debian", pattern: "Debian\\s*12", windows: false },
+        Json { id: "rocky-9", label: "Rocky Linux 9", category: "Rocky Linux", pattern: "Rocky Linux\\s*9", windows: false },
+        Json { id: "windows-2022", label: "Windows Server 2022", category: "Windows", pattern: "Windows Server\\s*2022", windows: true }
+    ]
+}
+
+export func resolveImage(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    region: string,
+    imageKey: string,
+    arch: string
+) Json {
+    var spec = jsonValue(null)
+    for img in ecsImages() {
+        if img.text("id") == imageKey {
+            spec = img
+            break
+        }
+    }
+    if spec.kind() != "object" {
+        if testPattern("^m-|_", "", imageKey) {
+            return Json { ok: true, imageId: imageKey }
+        }
+        return Json { ok: false, status: 400, error: "Unknown image \"" + imageKey + "\"" }
+    }
+
+    var images: Json[] = []
+    var page = 1
+    for page <= 5 {
+        res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeImages", Json {
+            RegionId: region,
+            ImageOwnerAlias: "system",
+            OSType: spec.flag("windows") ? "windows" : "linux",
+            Architecture: arch,
+            Status: "Available",
+            PageNumber: page,
+            PageSize: 100
+        }, false)
+        if !res.flag("ok") { return res }
+        imgObj := res.get("data").get("Images")
+        batch := imgObj.kind() == "object" ? imgObj.rows("Image") : []
+        for b in batch { images.push(b) }
+        if batch.length < 100 { break }
+        page = page + 1
+    }
+
+    pattern := spec.text("pattern")
+    var matched: Json[] = []
+    for img in images {
+        osName := img.text("OSNameEn") != "" ? img.text("OSNameEn") : img.text("OSName")
+        if testPattern(pattern, "i", osName) {
+            matched.push(img)
+        }
+    }
+    if matched.length == 0 {
+        return Json { ok: false, status: 400, error: "No " + spec.text("label") + " (" + arch + ") public image is available in " + region + "." }
+    }
+    ordered := sorted(matched, (a: Json, b: Json) => compareText(b.text("CreationTime"), a.text("CreationTime")))
+    return Json { ok: true, imageId: ordered[0].text("ImageId") }
+}
+
+func diskCategories() Json[] {
+    return [
+        Json { id: "cloud_essd", label: "ESSD PL1", description: "Enterprise SSD, 50,000 IOPS ceiling" },
+        Json { id: "cloud_auto", label: "ESSD AutoPL", description: "Performance scales with size and burst" },
+        Json { id: "cloud_essd_entry", label: "ESSD Entry", description: "Lowest-cost ESSD" },
+        Json { id: "cloud_efficiency", label: "Ultra Disk", description: "Previous-generation, cheaper" }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// RDS and Redis catalogues
+
+export func rdsEngines() Json[] {
+    return [
+        Json { id: "MySQL|8.0", label: "MySQL 8.0", engine: "MySQL", version: "8.0" },
+        Json { id: "MySQL|5.7", label: "MySQL 5.7", engine: "MySQL", version: "5.7" },
+        Json { id: "PostgreSQL|17.0", label: "PostgreSQL 17", engine: "PostgreSQL", version: "17.0" },
+        Json { id: "PostgreSQL|16.0", label: "PostgreSQL 16", engine: "PostgreSQL", version: "16.0" },
+        Json { id: "PostgreSQL|15.0", label: "PostgreSQL 15", engine: "PostgreSQL", version: "15.0" },
+        Json { id: "MariaDB|10.3", label: "MariaDB 10.3", engine: "MariaDB", version: "10.3" },
+        Json { id: "SQLServer|2022_std_ha", label: "SQL Server 2022 Standard", engine: "SQLServer", version: "2022_std_ha" }
+    ]
+}
+
+export func listRdsClasses(apiCfg: Json, httpService: HttpHostServices, region: string, engine: string) Json {
+    res := aliRpc(apiCfg, httpService, "rds", region, "ListClasses", Json {
+        CommodityCode: "bards_intl",
+        OrderType: "BUY",
+        RegionId: region,
+        Engine: engine
+    }, false)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, items: res.get("data").rows("Items") }
+}
+
+func parseLeadingFloat(raw: string) number {
+    matches := findMatches("[0-9]+(?:\\.[0-9]+)?", "", raw).list()
+    if matches.length == 0 { return 0 }
+    parts := matches[0].list()
+    if parts.length == 0 { return 0 }
+    p := readJson(parts[0].asText())
+    return p.kind() == "number" && finite(p.asNum()) ? p.asNum() : 0
+}
+
+func rdsSizes(apiCfg: Json, httpService: HttpHostServices, homeRegion: string) Json[] {
+    region := productInRegion("rds", homeRegion) ? homeRegion : "ap-southeast-1"
+    allEngines := rdsEngines()
+    var uniqueEngines: string[] = []
+    for e in allEngines {
+        eng := e.text("engine")
+        if !includes(uniqueEngines, eng) { uniqueEngines.push(eng) }
+    }
+
+    byCode := dict<Json>()
+    var codes: string[] = []
+    for eng in uniqueEngines {
+        cRes := listRdsClasses(apiCfg, httpService, region, eng)
+        if !cRes.flag("ok") { continue }
+        var engineIds: string[] = []
+        for e in allEngines {
+            if e.text("engine") == eng { engineIds.push(e.text("id")) }
+        }
+        for c in cRes.rows("items") {
+            cat := c.text("category")
+            if cat != "" && cat != "Basic" && cat != "HighAvailability" { continue }
+            code := c.text("ClassCode")
+            if code == "" { continue }
+            if byCode.has(code) {
+                existing := byCode.getOr(code, Json {})
+                var mergedIds: string[] = []
+                for ex in existing.rows("availableFor") { mergedIds.push(ex.asText()) }
+                for eid in engineIds {
+                    if !includes(mergedIds, eid) { mergedIds.push(eid) }
+                }
+                byCode.put(code, existing.set("availableFor", jsonValue(mergedIds)))
+                continue
+            }
+            vcpus := parseLeadingFloat(c.text("Cpu"))
+            memGb := parseLeadingFloat(c.text("MemoryClass"))
+            var opt = Json {
+                id: code,
+                label: code,
+                vcpus,
+                memoryMb: round(memGb * 1024),
+                category: cat == "Basic" ? "Basic (single node)" : "High availability",
+                availableFor: engineIds
+            }
+            refPrice := c.text("ReferencePrice")
+            if refPrice != "" {
+                p := readJson(trim(refPrice))
+                if p.kind() == "number" && finite(p.asNum()) && p.asNum() > 0 {
+                    monthly := round((p.asNum() / 100) * 730 * 100) / 100
+                    opt = opt.set("priceMonthly", jsonValue(monthly))
+                }
+            }
+            byCode.put(code, opt)
+            codes.push(code)
+        }
+    }
+
+    var list: Json[] = []
+    for code in codes { list.push(byCode.getOr(code, Json {})) }
+    return sorted(list, (a: Json, b: Json) => {
+        va := a.num("vcpus")
+        vb := b.num("vcpus")
+        if va != vb { return va < vb ? -1 : 1 }
+        ma := a.num("memoryMb")
+        mb := b.num("memoryMb")
+        if ma != mb { return ma < mb ? -1 : 1 }
+        return 0
+    })
+}
+
+export func redisClasses() Json[] {
+    return [
+        Json { id: "redis.shard.small.2.ce", memoryGb: 1 },
+        Json { id: "redis.shard.mid.2.ce", memoryGb: 2 },
+        Json { id: "redis.shard.large.ce", memoryGb: 4 },
+        Json { id: "redis.shard.xlarge.ce", memoryGb: 8 },
+        Json { id: "redis.shard.2xlarge.ce", memoryGb: 16 },
+        Json { id: "redis.shard.3xlarge.ce", memoryGb: 24 },
+        Json { id: "redis.shard.4xlarge.ce", memoryGb: 32 },
+        Json { id: "redis.shard.8xlarge.ce", memoryGb: 64 }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Forms
+
+export func getCreateConfig(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "ecs-instance" {
+        rField := regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => true)
+        var regionIds: string[] = []
+        for r in rField.rows("regions") { regionIds.push(r.text("id")) }
+        sRes := ecsSizes(apiCfg, httpService, homeRegion, regionIds)
+        if !sRes.flag("ok") { return sRes }
+        sizes := sRes.rows("sizes")
+        var defaultSize = ""
+        for s in sizes {
+            if s.text("id") == "ecs.g7.large" {
+                defaultSize = "ecs.g7.large"
+                break
+            }
+        }
+        if defaultSize == "" {
+            for s in sizes {
+                if s.num("vcpus") == 2 && s.num("memoryMb") == 8192 {
+                    defaultSize = s.text("id")
+                    break
+                }
+            }
+        }
+        if defaultSize == "" && sizes.length > 0 { defaultSize = sizes[0].text("id") }
+
+        var sizeField = Json {
+            key: "instanceType",
+            label: "Instance Type",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            filterByFieldKey: "region"
+        }
+        if defaultSize != "" { sizeField = sizeField.set("defaultValue", jsonValue(defaultSize)) }
+
+        var imgOpts: Json[] = []
+        for img in ecsImages() {
+            imgOpts.push(Json {
+                id: img.text("id"),
+                label: img.text("label"),
+                category: img.text("category")
+            })
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", "Instance name, also used as the hostname"),
+                    rField,
+                    sizeField,
+                    Json {
+                        key: "image",
+                        label: "Image",
+                        kind: "image-picker",
+                        required: true,
+                        images: imgOpts,
+                        defaultValue: "ubuntu-24.04"
+                    },
+                    Json {
+                        key: "systemDiskGb",
+                        label: "System Disk",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 20,
+                        maxGb: 2048,
+                        defaultGb: 40,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "diskCategory",
+                        label: "Disk Type",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "cloud_essd",
+                        options: diskCategories()
+                    },
+                    pickerField("vswitchId", "vSwitch", "vswitch", false, "Leave empty to use the region's default VPC, in a zone where the instance type is on sale"),
+                    pickerField("securityGroupId", "Security Group", "security-group", false, "Leave empty to create (or reuse) an infrawrench-ssh group that allows SSH in"),
+                    Json {
+                        key: "publicBandwidth",
+                        label: "Public Bandwidth (Mbps)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "5",
+                        minValue: 0,
+                        maxValue: 100,
+                        description: "Peak outbound bandwidth, billed by traffic. 0 gives the instance no public IP."
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "disk" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => true),
+                    zoneField(apiCfg, httpService, homeRegion, configuredRegions, cache, true),
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 20,
+                        maxGb: 32768,
+                        defaultGb: 40,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "category",
+                        label: "Disk Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "cloud_essd",
+                        options: diskCategories()
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => true),
+                    pickerField("diskId", "Disk", "disk", true, ""),
+                    Json {
+                        key: "retentionDays",
+                        label: "Keep For (days)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        maxValue: 65536,
+                        description: "Leave empty to keep the snapshot until you delete it"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "vpc" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => true),
+                    Json {
+                        key: "cidrBlock",
+                        label: "IPv4 CIDR Block",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "172.16.0.0/12",
+                        placeholder: "172.16.0.0/12",
+                        description: "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or a subnet of one of them"
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "vswitch" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => true),
+                    pickerField("vpcId", "VPC", "vpc", true, ""),
+                    zoneField(apiCfg, httpService, homeRegion, configuredRegions, cache, true),
+                    Json {
+                        key: "cidrBlock",
+                        label: "IPv4 CIDR Block",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "172.16.0.0/24",
+                        placeholder: "172.16.0.0/24",
+                        description: "Inside the VPC's block, /16 to /29"
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "security-group" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => true),
+                    pickerField("vpcId", "VPC", "vpc", true, ""),
+                    Json {
+                        key: "rules",
+                        label: "Inbound Rules",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "ssh",
+                        options: [
+                            Json { id: "ssh", label: "SSH (22) from anywhere" },
+                            Json { id: "web", label: "SSH, HTTP and HTTPS from anywhere" },
+                            Json { id: "none", label: "None (only traffic from the same group)" }
+                        ]
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "eip" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => productInRegion("vpc", r)),
+                    Json {
+                        key: "bandwidthMbps",
+                        label: "Bandwidth (Mbps)",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "5",
+                        minValue: 1,
+                        maxValue: 500
+                    },
+                    Json {
+                        key: "internetChargeType",
+                        label: "Metering",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "PayByTraffic",
+                        options: [
+                            Json { id: "PayByTraffic", label: "Pay by traffic" },
+                            Json { id: "PayByBandwidth", label: "Pay by bandwidth" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "rds-instance" {
+        var engOpts: Json[] = []
+        for e in rdsEngines() {
+            engOpts.push(Json { id: e.text("id"), label: e.text("label") })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Description", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => productInRegion("rds", r)),
+                    Json {
+                        key: "engine",
+                        label: "Engine",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "MySQL|8.0",
+                        options: engOpts
+                    },
+                    Json {
+                        key: "instanceClass",
+                        label: "Instance Class",
+                        kind: "size-picker",
+                        required: true,
+                        sizes: rdsSizes(apiCfg, httpService, homeRegion),
+                        filterByFieldKey: "engine",
+                        description: "Classes on sale in your default region; prices are Alibaba's pay-as-you-go reference prices"
+                    },
+                    Json {
+                        key: "storageGb",
+                        label: "Storage",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 20,
+                        maxGb: 32000,
+                        defaultGb: 50,
+                        stepGb: 5
+                    },
+                    pickerField("vswitchId", "vSwitch", "vswitch", true, "The instance's zone is the vSwitch's"),
+                    Json {
+                        key: "securityIps",
+                        label: "Allowed IPs",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "127.0.0.1",
+                        description: "Comma-separated IPs or CIDR blocks allowed to connect. Add your VPC's CIDR block to reach it from ECS."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "redis-instance" {
+        var clsOpts: Json[] = []
+        for c in redisClasses() {
+            clsOpts.push(Json {
+                id: c.text("id"),
+                label: "" + c.num("memoryGb") + " GB",
+                description: c.text("id")
+            })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", ""),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => productInRegion("redis", r)),
+                    Json {
+                        key: "instanceClass",
+                        label: "Memory",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "redis.shard.small.2.ce",
+                        options: clsOpts,
+                        description: "Standard (master-replica) architecture"
+                    },
+                    Json {
+                        key: "engineVersion",
+                        label: "Redis Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "7.0",
+                        options: [
+                            Json { id: "7.0", label: "Redis 7.0" },
+                            Json { id: "6.0", label: "Redis 6.0" },
+                            Json { id: "5.0", label: "Redis 5.0" }
+                        ]
+                    },
+                    pickerField("vswitchId", "vSwitch", "vswitch", true, "The instance's zone is the vSwitch's"),
+                    Json {
+                        key: "password",
+                        label: "Password",
+                        kind: "password",
+                        required: false,
+                        description: "8 to 32 characters with three of: upper case, lower case, digits, special characters. Leave empty to set one later."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "oss-bucket" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Bucket Name", "3 to 63 lower-case letters, digits and hyphens; unique across all of OSS"),
+                    regionField(apiCfg, httpService, homeRegion, configuredRegions, cache, (r: string) => isOssRegion(r)),
+                    Json {
+                        key: "storageClass",
+                        label: "Storage Class",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Standard",
+                        options: [
+                            Json { id: "Standard", label: "Standard" },
+                            Json { id: "IA", label: "Infrequent Access" },
+                            Json { id: "Archive", label: "Archive" },
+                            Json { id: "ColdArchive", label: "Cold Archive" }
+                        ]
+                    },
+                    Json {
+                        key: "redundancy",
+                        label: "Redundancy",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "LRS",
+                        options: [
+                            Json { id: "LRS", label: "Locally redundant (one zone)" },
+                            Json { id: "ZRS", label: "Zone redundant (three zones, where offered)" }
+                        ]
+                    },
+                    Json {
+                        key: "acl",
+                        label: "Access",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "private",
+                        options: [
+                            Json { id: "private", label: "Private" },
+                            Json { id: "public-read", label: "Public read" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-domain" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Domain",
+                        kind: "text",
+                        required: true,
+                        placeholder: "example.com",
+                        description: "Point the domain's nameservers at the ones Alibaba Cloud DNS assigns"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            dRes := describeDomains(apiCfg, httpService)
+            var dOpts: Json[] = []
+            if dRes.flag("ok") {
+                for d in dRes.rows("items") {
+                    dn := d.text("DomainName")
+                    dOpts.push(Json { id: dn, label: dn })
+                }
+            }
+            fields.push(Json {
+                key: "domain",
+                label: "Domain",
+                kind: "select",
+                required: true,
+                options: dOpts
+            })
+        }
+        var typeOpts: Json[] = []
+        for t in ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"] {
+            typeOpts.push(Json { id: t, label: t })
+        }
+        fields.push(Json {
+            key: "name",
+            label: "Host",
+            kind: "text",
+            required: true,
+            defaultValue: "@",
+            description: "@ for the domain itself, * for a wildcard, or a subdomain such as www"
+        })
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "A",
+            options: typeOpts
+        })
+        fields.push(Json { key: "content", label: "Value", kind: "text", required: true })
+        fields.push(Json {
+            key: "ttl",
+            label: "TTL (seconds)",
+            kind: "number",
+            required: false,
+            defaultValue: "600",
+            minValue: 1,
+            maxValue: 86400
+        })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            maxValue: 50,
+            showWhen: Json { fieldKey: "type", fieldValue: "MX" }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "ram-user" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("User Name", "Letters, digits, periods, hyphens and underscores, up to 64 characters"),
+                    Json { key: "displayName", label: "Display Name", kind: "text", required: false },
+                    Json { key: "email", label: "Email", kind: "text", required: false },
+                    Json { key: "comments", label: "Comments", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, status: 400, error: "Alibaba Cloud plugin: \"" + typeId + "\" cannot be created" }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+func reqField(fields: Json, key: string, label: string) Json {
+    v := trim(fields.text(key))
+    if v == "" {
+        return Json { ok: false, status: 400, error: label + " is required" }
+    }
+    return Json { ok: true, value: v }
+}
+
+func ensureKeyPair(apiCfg: Json, httpService: HttpHostServices, region: string, publicKey: string) Json {
+    tokens := findMatches("[^\\s]+", "", trim(publicKey)).list()
+    var firstTwo: string[] = []
+    var idx = 0
+    for idx < tokens.length && idx < 2 {
+        parts := tokens[idx].list()
+        if parts.length > 0 { firstTwo.push(parts[0].asText()) }
+        idx = idx + 1
+    }
+    body := join(firstTwo, " ")
+    name := "infrawrench-" + substring(sha256(body), 0, 16)
+    exRes := aliRpc(apiCfg, httpService, "ecs", region, "DescribeKeyPairs", Json {
+        RegionId: region,
+        KeyPairName: name
+    }, false)
+    if !exRes.flag("ok") { return exRes }
+    kpObj := exRes.get("data").get("KeyPairs")
+    if kpObj.kind() == "object" {
+        for kp in kpObj.rows("KeyPair") {
+            if kp.text("KeyPairName") == name {
+                return Json { ok: true, name }
+            }
+        }
+    }
+    impRes := aliRpc(apiCfg, httpService, "ecs", region, "ImportKeyPair", Json {
+        RegionId: region,
+        KeyPairName: name,
+        PublicKeyBody: body
+    }, false)
+    if !impRes.flag("ok") && !testPattern("AlreadyExist", "i", impRes.text("code")) {
+        return impRes
+    }
+    return Json { ok: true, name }
+}
+
+func describeVSwitch(apiCfg: Json, httpService: HttpHostServices, region: string, id: string) Json {
+    res := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVSwitches", Json {
+        RegionId: region,
+        VSwitchId: id
+    }, false)
+    if !res.flag("ok") { return res }
+    vObj := res.get("data").get("VSwitches")
+    items := vObj.kind() == "object" ? vObj.rows("VSwitch") : []
+    if items.length == 0 {
+        return Json { ok: false, status: 404, error: "vSwitch " + id + " not found in " + region }
+    }
+    return Json { ok: true, vswitch: items[0] }
+}
+
+// A vSwitch in the default VPC whose zone sells the instance type.
+export func defaultVSwitch(apiCfg: Json, httpService: HttpHostServices, region: string, instanceType: string) Json {
+    aRes := availableTypes(apiCfg, httpService, region, instanceType)
+    if !aRes.flag("ok") { return aRes }
+    byZone := aRes.get("byZone")
+    var okZones: string[] = []
+    for zKey in byZone.keys() {
+        for t in byZone.rows(zKey) {
+            if t.asText() == instanceType {
+                okZones.push(zKey)
+                break
+            }
+        }
+    }
+    vpcsRes := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVpcs", Json {
+        RegionId: region,
+        IsDefault: true,
+        PageSize: 10
+    }, false)
+    if !vpcsRes.flag("ok") { return vpcsRes }
+    vpcsObj := vpcsRes.get("data").get("Vpcs")
+    vpcs := vpcsObj.kind() == "object" ? vpcsObj.rows("Vpc") : []
+    if vpcs.length > 0 {
+        vpcId := vpcs[0].text("VpcId")
+        if vpcId != "" {
+            swRes := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVSwitches", Json {
+                RegionId: region,
+                VpcId: vpcId,
+                PageSize: 50
+            }, false)
+            if !swRes.flag("ok") { return swRes }
+            swObj := swRes.get("data").get("VSwitches")
+            if swObj.kind() == "object" {
+                for sw in swObj.rows("VSwitch") {
+                    if includes(okZones, sw.text("ZoneId")) {
+                        return Json { ok: true, vswitch: sw }
+                    }
+                }
+            }
+        }
+    }
+    suffix := okZones.length > 0 ? " (on sale in " + join(okZones, ", ") + ")" : " (sold out in every zone)"
+    return Json {
+        ok: false,
+        status: 400,
+        error: "No vSwitch in " + region + "'s default VPC is in a zone that sells " + instanceType + suffix + ". Create a vSwitch in one of those zones and pick it."
+    }
+}
+
+func rulesetPorts(ruleKey: string) string[] {
+    if ruleKey == "ssh" { return ["22/22"] }
+    if ruleKey == "web" { return ["22/22", "80/80", "443/443"] }
+    return []
+}
+
+func authorizeIngress(apiCfg: Json, httpService: HttpHostServices, region: string, groupId: string, portRanges: string[]) Json {
+    if portRanges.length == 0 { return Json { ok: true } }
+    var perms: Json[] = []
+    for p in portRanges {
+        perms.push(Json {
+            IpProtocol: "TCP",
+            PortRange: p,
+            SourceCidrIp: "0.0.0.0/0",
+            Policy: "Accept",
+            Priority: "1",
+            Description: "Added by Infrawrench"
+        })
+    }
+    return aliRpc(apiCfg, httpService, "ecs", region, "AuthorizeSecurityGroup", Json {
+        RegionId: region,
+        SecurityGroupId: groupId,
+        Permissions: perms
+    }, false)
+}
+
+func sshSecurityGroup(apiCfg: Json, httpService: HttpHostServices, region: string, vpcId: string) Json {
+    res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeSecurityGroups", Json {
+        RegionId: region,
+        VpcId: vpcId,
+        SecurityGroupName: "infrawrench-ssh"
+    }, false)
+    if !res.flag("ok") { return res }
+    sgObj := res.get("data").get("SecurityGroups")
+    groups := sgObj.kind() == "object" ? sgObj.rows("SecurityGroup") : []
+    if groups.length > 0 && groups[0].text("SecurityGroupId") != "" {
+        return Json { ok: true, id: groups[0].text("SecurityGroupId") }
+    }
+    created := aliRpc(apiCfg, httpService, "ecs", region, "CreateSecurityGroup", Json {
+        RegionId: region,
+        VpcId: vpcId,
+        SecurityGroupName: "infrawrench-ssh",
+        Description: "SSH access, created by Infrawrench"
+    }, false)
+    if !created.flag("ok") { return created }
+    sgId := created.get("data").text("SecurityGroupId")
+    authRes := authorizeIngress(apiCfg, httpService, region, sgId, rulesetPorts("ssh"))
+    if !authRes.flag("ok") { return authRes }
+    return Json { ok: true, id: sgId }
+}
+
+export func instanceArch(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, instanceType: string) string {
+    res := aliRpc(apiCfg, httpService, "ecs", homeRegion, "DescribeInstanceTypes", Json {
+        InstanceTypes: [instanceType]
+    }, false)
+    if !res.flag("ok") { return "x86_64" }
+    itObj := res.get("data").get("InstanceTypes")
+    items := itObj.kind() == "object" ? itObj.rows("InstanceType") : []
+    if items.length > 0 && items[0].text("CpuArchitecture") == "ARM" {
+        return "arm64"
+    }
+    return "x86_64"
+}
+
+func sanitizeHostname(name: string) string {
+    var out = ""
+    n := len(name)
+    var i = 0
+    for i < n && len(out) < 64 {
+        ch := substring(name, i, i + 1)
+        if contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-", ch) {
+            out = out + ch
+        } else {
+            out = out + "-"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func eventually(fn: () => Json, attempts: number, delayMs: number) Json {
+    var last = Json { ok: false, error: "resource not yet visible" }
+    var i = 0
+    for i < attempts {
+        res := fn()
+        if res.flag("ok") { return res }
+        last = res
+        if i + 1 < attempts { sleep(delayMs) }
+        i = i + 1
+    }
+    return last
+}
+
+func createInstance(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    accountId: string,
+    fields: Json
+) Json {
+    rF := reqField(fields, "region", "Region")
+    if !rF.flag("ok") { return rF }
+    region := rF.text("value")
+
+    tF := reqField(fields, "instanceType", "Instance type")
+    if !tF.flag("ok") { return tF }
+    instanceType := tF.text("value")
+
+    nF := reqField(fields, "name", "Name")
+    if !nF.flag("ok") { return nF }
+    name := nF.text("value")
+
+    vswRes := fields.text("vswitchId") != "" ?
+        describeVSwitch(apiCfg, httpService, region, fields.text("vswitchId")) :
+        defaultVSwitch(apiCfg, httpService, region, instanceType)
+    if !vswRes.flag("ok") { return vswRes }
+    vsw := vswRes.get("vswitch")
+
+    var sgId = fields.text("securityGroupId")
+    if sgId == "" {
+        sgRes := sshSecurityGroup(apiCfg, httpService, region, vsw.text("VpcId"))
+        if !sgRes.flag("ok") { return sgRes }
+        sgId = sgRes.text("id")
+    }
+
+    arch := instanceArch(apiCfg, httpService, homeRegion, instanceType)
+    imgKey := fields.text("image") != "" ? fields.text("image") : "ubuntu-24.04"
+    imgRes := resolveImage(apiCfg, httpService, region, imgKey, arch)
+    if !imgRes.flag("ok") { return imgRes }
+    imageId := imgRes.text("imageId")
+
+    var keyPairName = ""
+    if fields.text("sshPublicKey") != "" {
+        kpRes := ensureKeyPair(apiCfg, httpService, region, fields.text("sshPublicKey"))
+        if !kpRes.flag("ok") { return kpRes }
+        keyPairName = kpRes.text("name")
+    }
+
+    bwRaw := fields.text("publicBandwidth") != "" ? fields.text("publicBandwidth") : "5"
+    bwParsed := readJson(trim(bwRaw))
+    bandwidth := bwParsed.kind() == "number" && finite(bwParsed.asNum()) ? max(0, bwParsed.asNum()) : 5
+
+    var params = Json {
+        RegionId: region,
+        ZoneId: vsw.text("ZoneId"),
+        InstanceType: instanceType,
+        ImageId: imageId,
+        VSwitchId: vsw.text("VSwitchId"),
+        SecurityGroupId: sgId,
+        InstanceName: name,
+        HostName: sanitizeHostname(name),
+        InstanceChargeType: "PostPaid",
+        InternetChargeType: "PayByTraffic",
+        InternetMaxBandwidthOut: bandwidth,
+        "SystemDisk.Category": fields.text("diskCategory") != "" ? fields.text("diskCategory") : "cloud_essd",
+        "SystemDisk.Size": fields.text("systemDiskGb") != "" ? fields.text("systemDiskGb") : "40",
+        Amount: 1
+    }
+    if keyPairName != "" { params = params.set("KeyPairName", jsonValue(keyPairName)) }
+
+    runRes := aliRpc(apiCfg, httpService, "ecs", region, "RunInstances", params, false)
+    if !runRes.flag("ok") { return runRes }
+    idSets := runRes.get("data").get("InstanceIdSets")
+    ids := idSets.kind() == "object" ? idSets.rows("InstanceIdSet") : []
+    if ids.length == 0 || ids[0].asText() == "" {
+        return Json { ok: false, status: 502, error: "RunInstances returned no instance id" }
+    }
+    instId := ids[0].asText()
+    return eventually(() => getInstance(apiCfg, httpService, accountId, region, instId), 6, 2000)
+}
+
+export func createResource(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    typeId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    region := fields.text("region")
+    getRes := (tId: string, extId: string) => getResourceByExternalId(apiCfg, httpService, homeRegion, configuredRegions, cache, accountId, tId, extId)
+
+    if typeId == "ecs-instance" {
+        return createInstance(apiCfg, httpService, homeRegion, accountId, fields)
+    }
+
+    if typeId == "disk" {
+        rF := reqField(fields, "region", "Region")
+        if !rF.flag("ok") { return rF }
+        zF := reqField(fields, "zoneId", "Zone")
+        if !zF.flag("ok") { return zF }
+        nF := reqField(fields, "name", "Name")
+        if !nF.flag("ok") { return nF }
+        sF := reqField(fields, "sizeGb", "Size")
+        if !sF.flag("ok") { return sF }
+        res := aliRpc(apiCfg, httpService, "ecs", region, "CreateDisk", Json {
+            RegionId: rF.text("value"),
+            ZoneId: zF.text("value"),
+            DiskName: nF.text("value"),
+            Size: sF.text("value"),
+            DiskCategory: fields.text("category") != "" ? fields.text("category") : "cloud_essd"
+        }, false)
+        if !res.flag("ok") { return res }
+        dId := res.get("data").text("DiskId")
+        return eventually(() => getRes("disk", region + "/" + dId), 6, 2000)
+    }
+
+    if typeId == "snapshot" {
+        dF := reqField(fields, "diskId", "Disk")
+        if !dF.flag("ok") { return dF }
+        nF := reqField(fields, "name", "Name")
+        if !nF.flag("ok") { return nF }
+        var params = Json { DiskId: dF.text("value"), SnapshotName: nF.text("value") }
+        if fields.text("retentionDays") != "" {
+            params = params.set("RetentionDays", jsonValue(fields.text("retentionDays")))
+        }
+        res := aliRpc(apiCfg, httpService, "ecs", region, "CreateSnapshot", params, false)
+        if !res.flag("ok") { return res }
+        sId := res.get("data").text("SnapshotId")
+        return eventually(() => getRes("snapshot", region + "/" + sId), 6, 2000)
+    }
+
+    if typeId == "vpc" {
+        rF := reqField(fields, "region", "Region")
+        if !rF.flag("ok") { return rF }
+        nF := reqField(fields, "name", "Name")
+        if !nF.flag("ok") { return nF }
+        cF := reqField(fields, "cidrBlock", "CIDR block")
+        if !cF.flag("ok") { return cF }
+        var params = Json {
+            RegionId: rF.text("value"),
+            VpcName: nF.text("value"),
+            CidrBlock: cF.text("value")
+        }
+        if fields.text("description") != "" { params = params.set("Description", jsonValue(fields.text("description"))) }
+        res := aliRpc(apiCfg, httpService, "vpc", region, "CreateVpc", params, false)
+        if !res.flag("ok") { return res }
+        vId := res.get("data").text("VpcId")
+        return eventually(() => getRes("vpc", region + "/" + vId), 6, 2000)
+    }
+
+    if typeId == "vswitch" {
+        rF := reqField(fields, "region", "Region")
+        if !rF.flag("ok") { return rF }
+        vF := reqField(fields, "vpcId", "VPC")
+        if !vF.flag("ok") { return vF }
+        zF := reqField(fields, "zoneId", "Zone")
+        if !zF.flag("ok") { return zF }
+        nF := reqField(fields, "name", "Name")
+        if !nF.flag("ok") { return nF }
+        cF := reqField(fields, "cidrBlock", "CIDR block")
+        if !cF.flag("ok") { return cF }
+        var params = Json {
+            RegionId: rF.text("value"),
+            VpcId: vF.text("value"),
+            ZoneId: zF.text("value"),
+            VSwitchName: nF.text("value"),
+            CidrBlock: cF.text("value")
+        }
+        if fields.text("description") != "" { params = params.set("Description", jsonValue(fields.text("description"))) }
+        res := aliRpc(apiCfg, httpService, "vpc", region, "CreateVSwitch", params, false)
+        if !res.flag("ok") { return res }
+        swId := res.get("data").text("VSwitchId")
+        return eventually(() => getRes("vswitch", region + "/" + swId), 6, 2000)
+    }
+
+    if typeId == "security-group" {
+        rF := reqField(fields, "region", "Region")
+        if !rF.flag("ok") { return rF }
+        vF := reqField(fields, "vpcId", "VPC")
+        if !vF.flag("ok") { return vF }
+        nF := reqField(fields, "name", "Name")
+        if !nF.flag("ok") { return nF }
+        var params = Json {
+            RegionId: rF.text("value"),
+            VpcId: vF.text("value"),
+            SecurityGroupName: nF.text("value")
+        }
+        if fields.text("description") != "" { params = params.set("Description", jsonValue(fields.text("description"))) }
+        res := aliRpc(apiCfg, httpService, "ecs", region, "CreateSecurityGroup", params, false)
+        if !res.flag("ok") { return res }
+        sgId := res.get("data").text("SecurityGroupId")
+        ruleKey := fields.get("rules").exists() ? fields.text("rules") : "ssh"
+        authRes := authorizeIngress(apiCfg, httpService, region, sgId, rulesetPorts(ruleKey))
+        if !authRes.flag("ok") { return authRes }
+        return eventually(() => getRes("security-group", region + "/" + sgId), 6, 2000)
+    }
+
+    if typeId == "eip" {
+        rF := reqField(fields, "region", "Region")
+        if !rF.flag("ok") { return rF }
+        var params = Json {
+            RegionId: rF.text("value"),
+            Bandwidth: fields.text("bandwidthMbps") != "" ? fields.text("bandwidthMbps") : "5",
+            InternetChargeType: fields.text("internetChargeType") != "" ? fields.text("internetChargeType") : "PayByTraffic",
+            InstanceChargeType: "PostPaid"
+        }
+        if fields.text("name") != "" { params = params.set("Name", jsonValue(fields.text("name"))) }
+        res := aliRpc(apiCfg, httpService, "vpc", region, "AllocateEipAddress", params, false)
+        if !res.flag("ok") { return res }
+        aId := res.get("data").text("AllocationId")
+        return eventually(() => getRes("eip", region + "/" + aId), 6, 2000)
+    }
+
+    if typeId == "rds-instance" {
+        eF := reqField(fields, "engine", "Engine")
+        if !eF.flag("ok") { return eF }
+        engineKey := eF.text("value")
+        var engine = jsonValue(null)
+        for e in rdsEngines() {
+            if e.text("id") == engineKey {
+                engine = e
+                break
+            }
+        }
+        if engine.kind() != "object" {
+            return Json { ok: false, status: 400, error: "Unknown engine " + engineKey }
+        }
+        cF := reqField(fields, "instanceClass", "Instance class")
+        if !cF.flag("ok") { return cF }
+        classCode := cF.text("value")
+
+        vF := reqField(fields, "vswitchId", "vSwitch")
+        if !vF.flag("ok") { return vF }
+        vswRes := describeVSwitch(apiCfg, httpService, region, vF.text("value"))
+        if !vswRes.flag("ok") { return vswRes }
+        vsw := vswRes.get("vswitch")
+
+        sF := reqField(fields, "storageGb", "Storage")
+        if !sF.flag("ok") { return sF }
+        nF := reqField(fields, "name", "Description")
+        if !nF.flag("ok") { return nF }
+
+        clsRes := listRdsClasses(apiCfg, httpService, region, engine.text("engine"))
+        if !clsRes.flag("ok") { return clsRes }
+        var cls = jsonValue(null)
+        for c in clsRes.rows("items") {
+            if c.text("ClassCode") == classCode {
+                cls = c
+                break
+            }
+        }
+        if cls.kind() != "object" {
+            return Json { ok: false, status: 400, error: classCode + " is not on sale for " + engine.text("label") + " in " + region + ". Pick another class." }
+        }
+        res := aliRpc(apiCfg, httpService, "rds", region, "CreateDBInstance", Json {
+            RegionId: region,
+            Engine: engine.text("engine"),
+            EngineVersion: engine.text("version"),
+            DBInstanceClass: classCode,
+            DBInstanceStorage: sF.text("value"),
+            DBInstanceStorageType: cls.text("storageType") != "" ? cls.text("storageType") : "cloud_essd",
+            Category: cls.text("category") != "" ? cls.text("category") : "HighAvailability",
+            DBInstanceNetType: "Intranet",
+            InstanceNetworkType: "VPC",
+            VPCId: vsw.text("VpcId"),
+            VSwitchId: vsw.text("VSwitchId"),
+            ZoneId: vsw.text("ZoneId"),
+            SecurityIPList: fields.text("securityIps") != "" ? fields.text("securityIps") : "127.0.0.1",
+            PayType: "Postpaid",
+            DBInstanceDescription: nF.text("value")
+        }, false)
+        if !res.flag("ok") { return res }
+        dbId := res.get("data").text("DBInstanceId")
+        return eventually(() => {
+            aRes := rdsAttribute(apiCfg, httpService, region, dbId)
+            if !aRes.flag("ok") { return aRes }
+            attr := aRes.get("attr")
+            if attr.kind() != "object" { return Json { ok: false, error: "not yet visible" } }
+            return Json { ok: true, resource: mapRds(accountId, region, attr) }
+        }, 6, 2000)
+    }
+
+    if typeId == "redis-instance" {
+        vF := reqField(fields, "vswitchId", "vSwitch")
+        if !vF.flag("ok") { return vF }
+        vswRes := describeVSwitch(apiCfg, httpService, region, vF.text("value"))
+        if !vswRes.flag("ok") { return vswRes }
+        vsw := vswRes.get("vswitch")
+
+        nF := reqField(fields, "name", "Name")
+        if !nF.flag("ok") { return nF }
+        cF := reqField(fields, "instanceClass", "Memory")
+        if !cF.flag("ok") { return cF }
+        engVer := fields.text("engineVersion") != "" ? fields.text("engineVersion") : "7.0"
+        var params = Json {
+            RegionId: region,
+            InstanceName: nF.text("value"),
+            InstanceClass: cF.text("value"),
+            EngineVersion: engVer,
+            InstanceType: "Redis",
+            NetworkType: "VPC",
+            VpcId: vsw.text("VpcId"),
+            VSwitchId: vsw.text("VSwitchId"),
+            ZoneId: vsw.text("ZoneId"),
+            ChargeType: "PostPaid"
+        }
+        if fields.text("password") != "" { params = params.set("Password", jsonValue(fields.text("password"))) }
+        res := aliRpc(apiCfg, httpService, "redis", region, "CreateInstance", params, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        var redisObj = Json {
+            InstanceId: data.text("InstanceId"),
+            InstanceName: fields.text("name"),
+            ZoneId: vsw.text("ZoneId"),
+            InstanceClass: fields.text("instanceClass"),
+            EngineVersion: engVer,
+            InstanceStatus: data.text("InstanceStatus") != "" ? data.text("InstanceStatus") : "Creating",
+            ChargeType: "PostPaid",
+            VpcId: vsw.text("VpcId"),
+            VSwitchId: vsw.text("VSwitchId")
+        }
+        if data.get("ConnectionDomain").kind() == "string" {
+            redisObj = redisObj.set("ConnectionDomain", data.get("ConnectionDomain"))
+        }
+        if data.get("Port").kind() == "number" {
+            redisObj = redisObj.set("Port", data.get("Port"))
+        }
+        return Json { ok: true, resource: mapRedis(accountId, region, redisObj) }
+    }
+
+    if typeId == "oss-bucket" {
+        nF := reqField(fields, "name", "Bucket name")
+        if !nF.flag("ok") { return nF }
+        bName := toLower(nF.text("value"))
+        rF := reqField(fields, "region", "Region")
+        if !rF.flag("ok") { return rF }
+        bRegion := rF.text("value")
+        storageClass := fields.text("storageClass") != "" ? fields.text("storageClass") : "Standard"
+        redundancy := fields.text("redundancy") != "" ? fields.text("redundancy") : "LRS"
+        acl := fields.text("acl") != "" ? fields.text("acl") : "private"
+        xml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateBucketConfiguration><StorageClass>" + storageClass + "</StorageClass><DataRedundancyType>" + redundancy + "</DataRedundancyType></CreateBucketConfiguration>"
+        putRes := aliOss(apiCfg, httpService, Json {
+            method: "PUT",
+            region: bRegion,
+            bucket: bName,
+            headers: Json { "content-type": "application/xml", "x-oss-acl": acl },
+            hasBodyText: true,
+            bodyText: xml
+        })
+        if !putRes.flag("ok") { return putRes }
+        infoRes := bucketInfo(apiCfg, httpService, bRegion, bName)
+        info := infoRes.flag("ok") ? infoRes.get("info") : jsonValue(null)
+        return Json {
+            ok: true,
+            resource: mapBucket(
+                accountId,
+                Json {
+                    name: bName,
+                    region: bRegion,
+                    storageClass,
+                    createdAt: isoFromMillis(now())
+                },
+                info
+            )
+        }
+    }
+
+    if typeId == "dns-domain" {
+        nF := reqField(fields, "name", "Domain")
+        if !nF.flag("ok") { return nF }
+        var domain = toLower(nF.text("value"))
+        if endsWith(domain, ".") { domain = substring(domain, 0, len(domain) - 1) }
+        res := aliRpc(apiCfg, httpService, "alidns", "", "AddDomain", Json {
+            DomainName: domain,
+            Lang: "en"
+        }, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        var nsList: string[] = []
+        if data.get("DnsServers").kind() == "object" {
+            for s in data.get("DnsServers").rows("DnsServer") {
+                if s.asText() != "" { nsList.push(s.asText()) }
+            }
+        }
+        ns := join(nsList, ", ")
+        return Json {
+            ok: true,
+            resource: makeResource(
+                accountId,
+                "dns-domain",
+                domain,
+                domain,
+                Json { name: domain, nameservers: ns, recordCount: 0 },
+                Json { nameservers: ns, id: data.text("DomainId") },
+                "",
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "dns-record" {
+        var domain = ""
+        if parentResourceId != "" {
+            parts := split(parentResourceId, ":")
+            if parts.length > 2 {
+                domain = join(slice(parts, 2, parts.length), ":")
+            }
+        } else {
+            dF := reqField(fields, "domain", "Domain")
+            if !dF.flag("ok") { return dF }
+            domain = dF.text("value")
+        }
+        tF := reqField(fields, "type", "Type")
+        if !tF.flag("ok") { return tF }
+        recType := tF.text("value")
+        nF := reqField(fields, "name", "Host")
+        if !nF.flag("ok") { return nF }
+        rr := nF.text("value")
+        vF := reqField(fields, "content", "Value")
+        if !vF.flag("ok") { return vF }
+        val := vF.text("value")
+
+        var params = Json {
+            DomainName: domain,
+            RR: rr,
+            Type: recType,
+            Value: val,
+            Lang: "en"
+        }
+        if fields.text("ttl") != "" { params = params.set("TTL", jsonValue(fields.text("ttl"))) }
+        if recType == "MX" {
+            prioStr := fields.text("priority") != "" ? fields.text("priority") : "10"
+            params = params.set("Priority", jsonValue(prioStr))
+        }
+        res := aliRpc(apiCfg, httpService, "alidns", "", "AddDomainRecord", params, false)
+        if !res.flag("ok") { return res }
+        ttlParsed := fields.text("ttl") != "" ? readJson(trim(fields.text("ttl"))) : jsonValue(null)
+        ttlNum := ttlParsed.kind() == "number" ? ttlParsed.asNum() : 600
+        var rec = Json {
+            RecordId: res.get("data").text("RecordId"),
+            RR: rr,
+            Type: recType,
+            Value: val,
+            TTL: ttlNum,
+            Line: "default",
+            Status: "ENABLE"
+        }
+        if recType == "MX" {
+            prioParsed := fields.text("priority") != "" ? readJson(trim(fields.text("priority"))) : jsonValue(null)
+            prioNum := prioParsed.kind() == "number" ? prioParsed.asNum() : 10
+            rec = rec.set("Priority", jsonValue(prioNum))
+        }
+        return Json { ok: true, resource: mapRecord(accountId, domain, rec) }
+    }
+
+    if typeId == "ram-user" {
+        nF := reqField(fields, "name", "User name")
+        if !nF.flag("ok") { return nF }
+        var params = Json { UserName: nF.text("value") }
+        if fields.text("displayName") != "" { params = params.set("DisplayName", jsonValue(fields.text("displayName"))) }
+        if fields.text("email") != "" { params = params.set("Email", jsonValue(fields.text("email"))) }
+        if fields.text("comments") != "" { params = params.set("Comments", jsonValue(fields.text("comments"))) }
+        res := aliRpc(apiCfg, httpService, "ram", "", "CreateUser", params, false)
+        if !res.flag("ok") { return res }
+        userObj := res.get("data").get("User")
+        u := userObj.kind() == "object" ? userObj : Json { UserName: nF.text("value") }
+        return ramUserResource(apiCfg, httpService, accountId, u, false)
+    }
+
+    return Json { ok: false, status: 400, error: "Alibaba Cloud plugin: \"" + typeId + "\" cannot be created" }
+}

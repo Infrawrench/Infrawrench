@@ -1,0 +1,125 @@
+import { currentPath, queryParam } from "std/router"
+import { floor } from "std/math"
+import { ask, checkSignedIn, openOrg } from "./cloud"
+import { CodeForm, Mistake, primaryClass } from "./parts"
+
+// How long an unclaimed workspace has left. None at all means it is somebody's.
+func remaining(left: Json) string {
+    if left.kind() != "number" { return "already claimed" }
+    ms := left.asNum()
+    if ms <= 0 { return "expiring now" }
+    hours := floor(ms / 3600000)
+    minutes := floor(ms % 3600000 / 60000)
+    return hours >= 1 ? hours + "h " + minutes + "m" : minutes + " minutes"
+}
+
+export func ClaimPage() {
+    asked := queryParam(currentPath(), "code")
+    var started = false
+    var code = asked
+    var found = Json {}
+    var mode = "adopt"
+    var target = ""
+    var moveHistory = false
+    var busy = false
+    var problem = ""
+    lookUp := () => {
+        busy = true
+        problem = ""
+        spawn (() => {
+            answer := ask("POST", "/api/agent/claim/lookup", Json { code })
+            busy = false
+            problem = answer.problem
+            if answer.problem != "" { return }
+            targets := answer.data.rows("mergeTargets")
+            if targets.length > 0 { target = targets[0].text("id") }
+            found = answer.data
+        })()
+    }
+    if !started {
+        started = true
+        spawn (() => { checkSignedIn() })()
+        // A link may look the code up, but never claims by itself: that ties
+        // cloud credentials to an account.
+        if asked != "" { lookUp() }
+    }
+    claim := () => {
+        busy = true
+        problem = ""
+        body := mode == "merge" ? Json { code, mode, targetOrganizationId: target, moveHistory } : Json { code, mode }
+        spawn (() => {
+            claimed := ask("POST", "/api/agent/claim", body)
+            if claimed.problem == "" { openOrg(claimed.data.text("organizationId")); return }
+            problem = claimed.problem
+            busy = false
+        })()
+    }
+    if found.text("registrationId") == "" {
+        return (
+            <div class="flex h-screen items-center justify-center bg-surface text-on-surface">
+                <div class="w-full max-w-md px-6">
+                    <CodeForm id="claim-code" title="Claim a workspace" about="An agent set up an Infrawrench workspace for you. Enter its code to keep it; unclaimed workspaces are deleted after 24 hours."
+                        code={code} busy={busy} problem={problem} edit={(typed: string) => { code = typed }} send={() => { lookUp() }} />
+                </div>
+            </div>
+        )
+    }
+    return (
+        <div class="flex min-h-screen items-center justify-center bg-surface text-on-surface py-10">
+            <div class="w-full max-w-md px-6">
+                <h1 class="text-2xl font-bold mb-2">{found.text("workspaceName")}</h1>
+                <p class="text-sm text-on-surface-tertiary mb-8">
+                    {"Deleted in "}<span class="text-warning font-medium">{remaining(found.get("trialExpiresInMs"))}</span>{" unless you claim it now."}
+                </p>
+                <div role="radiogroup" ariaLabel="What should happen to it?" class="mb-6">
+                    <p class="text-xs text-on-surface-secondary mb-3">What should happen to it?</p>
+                    <label htmlFor="claim-adopt" class="flex gap-3 p-3 mb-2 border border-outline rounded-lg cursor-pointer hover:bg-surface-raised">
+                        <input id="claim-adopt" type="radio" name="mode" class="mt-1" checked={mode == "adopt"} onChange={(on: bool) => { if on { mode = "adopt" } }} />
+                        <span>
+                            <span class="block text-sm font-medium">Keep it as its own organization</span>
+                            <span class="block text-xs text-on-surface-tertiary">Everything stays exactly where it is and you become the owner.</span>
+                        </span>
+                    </label>
+                    {found.rows("mergeTargets").length > 0 ? (
+                        <label htmlFor="claim-merge" class="flex gap-3 p-3 border border-outline rounded-lg cursor-pointer hover:bg-surface-raised">
+                            <input id="claim-merge" type="radio" name="mode" class="mt-1" checked={mode == "merge"} onChange={(on: bool) => { if on { mode = "merge" } }} />
+                            <span>
+                                <span class="block text-sm font-medium">Move it into an organization I already have</span>
+                                <span class="block text-xs text-on-surface-tertiary">The cloud accounts move across and re-sync. Dashboards and other things created in this workspace are not carried over.</span>
+                            </span>
+                        </label>
+                    ) : null}
+                </div>
+                {mode == "merge" ? (
+                    <div class="mb-6 pl-3 border-l-2 border-outline">
+                        <label htmlFor="merge-target" class="block text-xs text-on-surface-secondary mb-2 mt-3">Move into</label>
+                        <select id="merge-target" value={target} onChange={(id: string) => { target = id }}
+                            class="w-full px-3 py-2 mb-3 bg-surface-raised border border-outline rounded-lg text-on-surface text-sm">
+                            {found.rows("mergeTargets").map((org) => (<option value={org.text("id")}>{org.text("displayName")}</option>))}
+                        </select>
+                        <label htmlFor="claim-history" class="flex gap-2 items-start text-xs text-on-surface-tertiary">
+                            <input id="claim-history" type="checkbox" class="mt-0.5" checked={moveHistory} onChange={(on: bool) => { moveHistory = on }} />
+                            <span>Also bring over this workspace's metrics and cost history. It can take a few minutes and will change existing cost charts.</span>
+                        </label>
+                    </div>
+                ) : null}
+                <Mistake problem={problem} />
+                <button type="button" disabled={busy || (mode == "merge" && target == "")} class={"w-full " + primaryClass()} onClick={() => { claim() }}>{busy ? "Claiming…" : "Claim workspace"}</button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { jsonValue } from "std/json"
+
+    [test]
+    func the_time_left_reads_as_hours_until_the_last_one() {
+        assertEq(remaining(jsonValue(null)), "already claimed")
+        assertEq(remaining(jsonValue(0)), "expiring now")
+        assertEq(remaining(jsonValue(59 * 60000 + 59999)), "59 minutes")
+        assertEq(remaining(jsonValue(23 * 3600000 + 5 * 60000)), "23h 5m")
+    }
+}

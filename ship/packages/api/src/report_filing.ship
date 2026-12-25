@@ -1,0 +1,210 @@
+import { SqlDb } from "std/sql"
+import { dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { join, stripSuffix } from "std/str"
+import { max } from "std/math"
+import { RouteContext } from "./types"
+import { currentMillis, recordAuditEvent } from "./auth"
+import { Outcome, broken, done } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { accessProblem, sharesOf } from "./sharing"
+
+// Putting reports in folders, taking folders away and deleting reports. What
+// goes with one of them goes in the same transaction.
+
+const MAX_FOLDER_DEPTH = 3
+
+export func deepestFolder() number { return MAX_FOLDER_DEPTH }
+
+func retireReport(batch: Batch, orgId: string, reportId: string, written: string) void {
+    at := jsonValue(written)
+    changeIn(batch, "UPDATE cost_reports SET deleted_at = $1, updated_at = $2 WHERE organization_id = $3 AND id = $4 AND deleted_at IS NULL", [at, at, jsonValue(orgId), jsonValue(reportId)])
+    // A card left behind would say "report unavailable" for good.
+    changeIn(
+        batch,
+        "UPDATE dashboard_widgets SET deleted_at = $1, updated_at = $2 WHERE organization_id = $3 AND kind = 'cost_report' AND deleted_at IS NULL AND config ->> 'reportId' = $4",
+        [at, at, jsonValue(orgId), jsonValue(reportId)]
+    )
+    changeIn(batch, "UPDATE report_notifications SET enabled = $1, next_send_at = NULL, updated_at = $2 WHERE organization_id = $3 AND cost_report_id = $4", [jsonValue(false), at, jsonValue(orgId), jsonValue(reportId)])
+    changeIn(batch, "DELETE FROM object_access_grants WHERE organization_id = $1 AND object_type = 'cost_report' AND object_id = $2", [jsonValue(orgId), jsonValue(reportId)])
+}
+
+// What was inside moves to the top level, as if it had been filed there.
+func dropFolder(batch: Batch, orgId: string, folderId: string) void {
+    here := [jsonValue(orgId), jsonValue(folderId)]
+    for table in ["cost_reports", "kubernetes_efficiency_reports", "resource_reports", "network_flow_reports", "commitment_reports"] {
+        changeIn(batch, "UPDATE " + table + " SET folder_id = NULL WHERE organization_id = $1 AND folder_id = $2", here)
+    }
+    changeIn(batch, "UPDATE cost_report_folders SET parent_folder_id = NULL WHERE organization_id = $1 AND parent_folder_id = $2", here)
+    changeIn(batch, "DELETE FROM object_access_grants WHERE organization_id = $1 AND object_type = 'cost_report_folder' AND object_id = $2", here)
+    changeIn(batch, "DELETE FROM cost_report_folders WHERE organization_id = $1 AND id = $2", here)
+}
+
+// "" when done.
+export func deleteReport(db: SqlDb, orgId: string, reportId: string, written: string) string {
+    return together(db, (batch: Batch) => { retireReport(batch, orgId, reportId, written) })
+}
+
+export func deleteFolder(db: SqlDb, orgId: string, folderId: string) string {
+    return together(db, (batch: Batch) => { dropFolder(batch, orgId, folderId) })
+}
+
+// Every move is made on a copy first and each folder checked in the tree that
+// leaves: two folders that fit alone can together nest too deep.
+export func blockedMoves(folders: Json[], moving: string[], targetId: string) Json[] {
+    parents := dict<string>()
+    names := dict<string>()
+    for f in folders {
+        parents.put(f.text("id"), includes(moving, f.text("id")) ? targetId : f.text("parent_folder_id"))
+        names.put(f.text("id"), f.text("name"))
+    }
+    // The folders from here up, stopping where a move has closed a circle.
+    pathOf := (folderId: string) => {
+        var path: string[] = []
+        var cursor = folderId
+        for cursor != "" && parents.has(cursor) && !includes(path, cursor) {
+            path.push(cursor)
+            cursor = parents.getOr(cursor, "")
+        }
+        return path
+    }
+    above := pathOf(targetId)
+    var out: Json[] = []
+    for id in moving {
+        if !names.has(id) { continue }
+        var message = ""
+        if id == targetId { message = "A folder cannot be moved inside itself." }
+        else if includes(above, id) { message = "A folder cannot be moved inside itself or one of its subfolders." }
+        else {
+            var height = 1
+            for f in folders {
+                for i, step := range pathOf(f.text("id")) { if step == id { height = max(height, i + 1) } }
+            }
+            if above.length + height > MAX_FOLDER_DEPTH { message = "Folders can be nested at most " + MAX_FOLDER_DEPTH + " levels deep." }
+        }
+        if message != "" { out.push(Json { kind: "folder", id, name: names.getOr(id, ""), message: "\"" + names.getOr(id, "") + "\": " + message }) }
+    }
+    return out
+}
+
+func byId(rows: Json[], id: string) Json {
+    for r in rows { if r.text("id") == id { return r } }
+    return Json {}
+}
+
+struct Checked {
+    problems: Json[]
+    reports: Json[]
+    folders: Json[]
+}
+
+func problem(kind: string, id: string, row: Json, message: string) Json {
+    return Json { kind, id, name: row.text("id") != "" ? row.get("name") : jsonValue(null), message }
+}
+
+// Moves or deletes everything named, or nothing. Folders are held for the whole
+// of it, so another move can't make the tree too deep in between.
+export func bulkReports(ctx: RouteContext, orgId: string, action: string, reportIds: string[], folderIds: string[], targetId: string) Outcome {
+    reportShares := sharesOf(ctx, orgId, "cost_report")
+    folderShares := sharesOf(ctx, orgId, "cost_report_folder")
+    level := action == "delete" ? "delete" : "editor"
+    written := isoFromMillis(currentMillis(ctx.services))
+    var none: Json[] = []
+    checked := Checked { problems: none, reports: [], folders: [] }
+    failed := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "cost-report-folders:" + orgId)
+        folders := rowsIn(batch, "SELECT id, name, parent_folder_id FROM cost_report_folders WHERE organization_id = $1", [jsonValue(orgId)])
+        for id in reportIds {
+            row := byId(rowsIn(batch, "SELECT id, name FROM cost_reports WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(id)]), id)
+            denied := row.text("id") == "" ? "hidden" : accessProblem(reportShares, id, level)
+            if denied == "" { checked.reports.push(row) }
+            else if denied == "hidden" { checked.problems.push(problem("report", id, Json {}, "A selected report no longer exists.")) }
+            else { checked.problems.push(problem("report", id, row, "\"" + row.text("name") + "\": " + denied)) }
+        }
+        for id in folderIds {
+            row := byId(folders, id)
+            denied := row.text("id") == "" ? "hidden" : accessProblem(folderShares, id, level)
+            if denied == "" { checked.folders.push(row) }
+            else if denied == "hidden" { checked.problems.push(problem("folder", id, Json {}, "A selected folder no longer exists.")) }
+            else { checked.problems.push(problem("folder", id, row, "\"" + row.text("name") + "\": " + denied)) }
+        }
+        if action == "move" {
+            target := byId(folders, targetId)
+            denied := targetId == "" ? "" : (target.text("id") == "" ? "hidden" : accessProblem(folderShares, targetId, "editor"))
+            if denied == "hidden" { checked.problems.push(problem("target", targetId, Json {}, "Destination folder not found.")) }
+            else if denied != "" { checked.problems.push(problem("target", targetId, target, "You can't file items into \"" + target.text("name") + "\": " + denied)) }
+            else { for blocked in blockedMoves(folders, folderIds, targetId) { checked.problems.push(blocked) } }
+        }
+        if checked.problems.length == 0 && batch.problem == "" {
+            at := jsonValue(written)
+            into := targetId != "" ? jsonValue(targetId) : jsonValue(null)
+            for r in checked.reports {
+                if action == "move" { changeIn(batch, "UPDATE cost_reports SET folder_id = $1, updated_at = $2 WHERE organization_id = $3 AND id = $4", [into, at, jsonValue(orgId), r.get("id")]) }
+                else { retireReport(batch, orgId, r.text("id"), written) }
+            }
+            for f in checked.folders {
+                if action == "move" { changeIn(batch, "UPDATE cost_report_folders SET parent_folder_id = $1, updated_at = $2 WHERE organization_id = $3 AND id = $4", [into, at, jsonValue(orgId), f.get("id")]) }
+                else { dropFolder(batch, orgId, f.text("id")) }
+            }
+        }
+    })
+    if failed != "" { return broken("[cost reports] bulk " + action, failed) }
+    if checked.problems.length > 0 {
+        var shown: string[] = []
+        for p in checked.problems { if shown.length < 3 { shown.push(stripSuffix(p.text("message"), ".")) } }
+        left := checked.problems.length - shown.length
+        return Outcome {
+            value: Json {},
+            status: 400,
+            problem: join(shown, "; ") + (left > 0 ? "; and " + left + " more" : "") + ". Nothing was " + (action == "move" ? "moved" : "deleted") + ".",
+            more: Json { problems: checked.problems }
+        }
+    }
+    note := (kind: string, row: Json) => {
+        details := Json { name: row.text("name"), bulk: true }
+        recordAuditEvent(ctx.services, orgId, ctx.principal, kind + "." + action, kind, row.text("id"), action == "move" ? details.set("targetFolderId", targetId != "" ? jsonValue(targetId) : jsonValue(null)) : details)
+    }
+    for r in checked.reports { note("cost_report", r) }
+    for f in checked.folders { note("cost_report_folder", f) }
+    return done(Json { action, reports: checked.reports.length, folders: checked.folders.length })
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { openSql } from "std/sql"
+    import { sqlExec } from "std/sql"
+    import { initCoreSchema } from "./schema_sql"
+    import { findRow } from "./found"
+
+    func folder(id: string, parent: string) Json { return Json { id, name: id, parent_folder_id: parent } }
+
+    [test]
+    func moves_are_judged_in_the_tree_they_leave() {
+        tree := [folder("a", ""), folder("b", "a"), folder("c", "b"), folder("d", ""), folder("e", "d")]
+        assertEq(blockedMoves(tree, ["c", "b"], "d").length, 0)
+        assertEq(blockedMoves(tree, ["b"], "e")[0].text("message"), "\"b\": Folders can be nested at most 3 levels deep.")
+        assertEq(blockedMoves(tree, ["a"], "c")[0].text("message"), "\"a\": A folder cannot be moved inside itself or one of its subfolders.")
+        assertEq(blockedMoves(tree, ["d"], "").length, 0)
+        // The one that closes the circle is to blame, not what is above it.
+        both := blockedMoves(tree, ["a", "b"], "c")
+        assertEq(both.length, 1)
+        assertEq(both[0].text("id"), "b")
+    }
+
+    [test]
+    func a_report_takes_its_cards_and_schedules_with_it() {
+        db := openSql(":memory:", Json {})
+        _ready := initCoreSchema(db)
+        for sql in [
+            "INSERT INTO cost_report_folders (id, organization_id, name) VALUES ('f', 'o', 'F')",
+            "INSERT INTO cost_reports (id, organization_id, name, config, folder_id) VALUES ('r', 'o', 'R', '{}', 'f'), ('s', 'o', 'S', '{}', 'f')",
+            "INSERT INTO dashboard_widgets (id, organization_id, dashboard_id, kind, config) VALUES ('w', 'o', 'd', 'cost_report', '{\"reportId\":\"r\"}'), ('x', 'o', 'd', 'cost_report', '{\"reportId\":\"s\"}')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        assertEq(deleteReport(db, "o", "r", "2026-01-01T00:00:00.000Z"), "")
+        assertEq(findRow(db, "SELECT count(*) AS n FROM dashboard_widgets WHERE deleted_at IS NULL", []).row.num("n"), 1)
+        assertEq(deleteFolder(db, "o", "f"), "")
+        assertEq(findRow(db, "SELECT count(*) AS n FROM cost_reports WHERE folder_id IS NOT NULL", []).row.num("n"), 0)
+    }
+}

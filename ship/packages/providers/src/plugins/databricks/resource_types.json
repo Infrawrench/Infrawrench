@@ -1,0 +1,1982 @@
+[
+  {
+    "id": "databricks-cluster",
+    "description": "A Databricks all-purpose or job compute cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "nodeTypeId",
+        "targetTypeId": "databricks-node-type",
+        "label": "workers on"
+      },
+      {
+        "fieldKey": "driverNodeTypeId",
+        "targetTypeId": "databricks-node-type",
+        "label": "driver on"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "terminate",
+      "statusFieldKey": "state",
+      "runningValues": ["RUNNING", "RESIZING", "RESTARTING", "PENDING"],
+      "stoppedValues": ["TERMINATED", "TERMINATING"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "compute",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "PENDING",
+          "RUNNING",
+          "RESTARTING",
+          "RESIZING",
+          "TERMINATING",
+          "TERMINATED",
+          "ERROR",
+          "UNKNOWN"
+        ]
+      },
+      {
+        "key": "sparkVersion",
+        "label": "Spark Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeTypeId",
+        "label": "Node Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "driverNodeTypeId",
+        "label": "Driver Node Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numWorkers",
+        "label": "Workers",
+        "kind": "number",
+        "required": false,
+        "description": "Fixed worker count. On an autoscaling cluster this shows the maximum; set Min/Max Workers instead."
+      },
+      {
+        "key": "minWorkers",
+        "label": "Min Workers",
+        "kind": "number",
+        "required": false,
+        "description": "Autoscaling lower bound. Setting min and max switches the cluster to autoscaling."
+      },
+      {
+        "key": "maxWorkers",
+        "label": "Max Workers",
+        "kind": "number",
+        "required": false,
+        "description": "Autoscaling upper bound."
+      },
+      {
+        "key": "autoterminationMinutes",
+        "label": "Auto-termination (min)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataSecurityMode",
+        "label": "Access Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterSource",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creatorUserName",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stateMessage",
+        "label": "State Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "sparkContextId",
+        "label": "Spark Context ID",
+        "sensitive": false
+      },
+      {
+        "key": "jdbcUrl",
+        "label": "JDBC URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-sql-warehouse",
+    "description": "A Databricks SQL compute endpoint for running SQL queries",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["RUNNING", "STARTING"],
+      "stoppedValues": ["STOPPED", "STOPPING"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "resourceSqlDriver": {
+      "driver": "databricks",
+      "connectionStringOutputKey": "warehouseId"
+    },
+    "secretExportTemplates": [
+      {
+        "id": "databricks-sql",
+        "displayName": "Databricks SQL Connector",
+        "description": "Environment variables for databricks-sql-connector / JDBC. Pair with a Databricks PAT.",
+        "entries": [
+          {
+            "envKey": "DATABRICKS_HOST",
+            "outputKey": "serverHostname"
+          },
+          {
+            "envKey": "DATABRICKS_HTTP_PATH",
+            "outputKey": "httpPath"
+          },
+          {
+            "envKey": "DATABRICKS_WAREHOUSE_ID",
+            "outputKey": "warehouseId"
+          }
+        ]
+      }
+    ],
+    "displayName": "SQL Warehouse",
+    "pluralDisplayName": "SQL Warehouses",
+    "fields": [
+      {
+        "key": "warehouseId",
+        "label": "Warehouse ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["STARTING", "RUNNING", "STOPPING", "STOPPED", "DELETING", "DELETED"]
+      },
+      {
+        "key": "clusterSize",
+        "label": "Cluster Size",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "2X-Small",
+          "X-Small",
+          "Small",
+          "Medium",
+          "Large",
+          "X-Large",
+          "2X-Large",
+          "3X-Large",
+          "4X-Large",
+          "5X-Large"
+        ]
+      },
+      {
+        "key": "minNumClusters",
+        "label": "Min Clusters",
+        "kind": "number",
+        "required": false,
+        "description": "At least 1 and no more than Max Clusters (up to 30)."
+      },
+      {
+        "key": "maxNumClusters",
+        "label": "Max Clusters",
+        "kind": "number",
+        "required": false,
+        "description": "Upper bound for scaling out under concurrency, up to 40."
+      },
+      {
+        "key": "autoStopMinutes",
+        "label": "Auto-stop (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Idle minutes before the warehouse stops. 0 disables; otherwise at least 10 (serverless allows 5)."
+      },
+      {
+        "key": "warehouseType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enableServerlessCompute",
+        "label": "Serverless",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enablePhoton",
+        "label": "Photon Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "spotInstancePolicy",
+        "label": "Spot Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["COST_OPTIMIZED", "RELIABILITY_OPTIMIZED"],
+        "description": "Classic and pro warehouses only."
+      },
+      {
+        "key": "channel",
+        "label": "Channel",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numActiveSessions",
+        "label": "Active Sessions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numClusters",
+        "label": "Running Clusters",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creatorName",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "warehouseId",
+        "label": "Warehouse ID",
+        "sensitive": false
+      },
+      {
+        "key": "jdbcUrl",
+        "label": "JDBC URL",
+        "sensitive": false
+      },
+      {
+        "key": "odbcUrl",
+        "label": "ODBC URL",
+        "sensitive": false
+      },
+      {
+        "key": "httpPath",
+        "label": "HTTP Path",
+        "sensitive": false,
+        "description": "HTTP path for the SQL Connector / JDBC driver"
+      },
+      {
+        "key": "serverHostname",
+        "label": "Server Hostname",
+        "sensitive": false,
+        "description": "Workspace hostname for the SQL Connector"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-job",
+    "description": "A Databricks workflow/job definition",
+    "attachTargets": [
+      {
+        "pluginId": "databricks",
+        "resourceTypeId": "databricks-cluster",
+        "verb": "Use cluster"
+      },
+      {
+        "pluginId": "databricks",
+        "resourceTypeId": "databricks-sql-warehouse",
+        "verb": "Use warehouse"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "workflow",
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "creatorUserName",
+        "label": "Creator",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastRunState",
+        "label": "Last Run State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastRunResult",
+        "label": "Last Run Result",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "schedule": "cron",
+        "description": "Quartz cron expression (seconds first)."
+      },
+      {
+        "key": "timezoneId",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "schedule": "timezone",
+        "description": "Java time zone id the schedule is read in."
+      },
+      {
+        "key": "taskCount",
+        "label": "Tasks",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "maxConcurrentRuns",
+        "label": "Max Concurrent Runs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "scheduleStatus",
+        "label": "Schedule Status",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "jobUrl",
+        "label": "Job URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-pipeline",
+    "description": "A Lakeflow Spark Declarative Pipeline (formerly Delta Live Tables)",
+    "dependsOn": [
+      {
+        "fieldKey": "catalog",
+        "targetTypeId": "databricks-catalog",
+        "label": "publishes to catalog"
+      },
+      {
+        "fieldKey": "target",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalog}.{target}",
+        "label": "publishes to schema"
+      },
+      {
+        "fieldKey": "schema",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalog}.{schema}",
+        "label": "publishes to schema"
+      }
+    ],
+    "attachTargets": [
+      {
+        "pluginId": "databricks",
+        "resourceTypeId": "databricks-catalog",
+        "verb": "Publish to catalog"
+      },
+      {
+        "pluginId": "databricks",
+        "resourceTypeId": "databricks-schema",
+        "verb": "Publish to schema"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "pipeline",
+    "displayName": "Pipeline",
+    "pluralDisplayName": "Pipelines",
+    "fields": [
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["IDLE", "RUNNING", "STOPPING", "FAILED", "DELETED", "RESETTING"]
+      },
+      {
+        "key": "creatorUserName",
+        "label": "Creator",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "target",
+        "label": "Target Schema",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "description": "Unity Catalog schema this pipeline publishes to (spec.schema)"
+      },
+      {
+        "key": "catalog",
+        "label": "Catalog",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "channel",
+        "label": "Channel",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "continuous",
+        "label": "Continuous",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "photon",
+        "label": "Photon",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "lastUpdateState",
+        "label": "Last Update",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "sensitive": false
+      },
+      {
+        "key": "pipelineUrl",
+        "label": "Pipeline URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-cluster-policy",
+    "description": "A Databricks compute policy that constrains cluster creation and cost controls",
+    "iconKey": "settings",
+    "displayName": "Cluster Policy",
+    "pluralDisplayName": "Cluster Policies",
+    "fields": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creatorUserName",
+        "label": "Creator",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "policyFamilyId",
+        "label": "Policy Family",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maxClustersPerUser",
+        "label": "Max Clusters/User",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-node-type",
+    "description": "A Databricks-supported compute node type for launching clusters",
+    "iconKey": "compute",
+    "displayName": "Node Type",
+    "pluralDisplayName": "Node Types",
+    "fields": [
+      {
+        "key": "nodeTypeId",
+        "label": "Node Type ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "instanceTypeId",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory MB",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "numCores",
+        "label": "Cores",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numGpus",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "isDeprecated",
+        "label": "Deprecated",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isHidden",
+        "label": "Hidden",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "photonWorkerCapable",
+        "label": "Photon Worker",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nodeTypeId",
+        "label": "Node Type ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-workspace-object",
+    "description": "A Databricks workspace notebook, file, directory, repo, or dashboard object",
+    "iconKey": "file",
+    "displayName": "Workspace Object",
+    "pluralDisplayName": "Workspace Objects",
+    "fields": [
+      {
+        "key": "objectId",
+        "label": "Object ID",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "objectType",
+        "label": "Type",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Path",
+        "sensitive": false
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-repo",
+    "description": "A Databricks Git folder/repo synced into the workspace",
+    "iconKey": "git-branch",
+    "displayName": "Git Folder",
+    "pluralDisplayName": "Git Folders",
+    "fields": [
+      {
+        "key": "repoId",
+        "label": "Repo ID",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "url",
+        "label": "Remote URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "headCommitId",
+        "label": "HEAD",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repoId",
+        "label": "Repo ID",
+        "sensitive": false
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Remote URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-dashboard",
+    "description": "A Databricks Lakeview / AI-BI dashboard",
+    "dependsOn": [
+      {
+        "fieldKey": "warehouseId",
+        "targetTypeId": "databricks-sql-warehouse",
+        "label": "queries via"
+      }
+    ],
+    "iconKey": "dashboard",
+    "displayName": "AI/BI Dashboard",
+    "pluralDisplayName": "AI/BI Dashboards",
+    "fields": [
+      {
+        "key": "dashboardId",
+        "label": "Dashboard ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "lifecycleState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "warehouseId",
+        "label": "Warehouse ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dashboardId",
+        "label": "Dashboard ID",
+        "sensitive": false
+      },
+      {
+        "key": "dashboardUrl",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-sql-query",
+    "description": "A saved Databricks SQL query",
+    "dependsOn": [
+      {
+        "fieldKey": "catalog",
+        "targetTypeId": "databricks-catalog",
+        "label": "in catalog"
+      },
+      {
+        "fieldKey": "schema",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalog}.{schema}",
+        "label": "in schema"
+      },
+      {
+        "fieldKey": "warehouseId",
+        "targetTypeId": "databricks-sql-warehouse",
+        "label": "runs on"
+      }
+    ],
+    "iconKey": "database",
+    "displayName": "SQL Query",
+    "pluralDisplayName": "SQL Queries",
+    "fields": [
+      {
+        "key": "queryId",
+        "label": "Query ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "catalog",
+        "label": "Catalog",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "warehouseId",
+        "label": "Warehouse ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isFavorite",
+        "label": "Favorite",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "queryId",
+        "label": "Query ID",
+        "sensitive": false
+      },
+      {
+        "key": "queryUrl",
+        "label": "Query URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-catalog",
+    "description": "A Unity Catalog catalog (top-level namespace for schemas and tables)",
+    "supportsCreate": true,
+    "iconKey": "catalog",
+    "displayName": "Catalog",
+    "pluralDisplayName": "Catalogs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "catalogType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isolationMode",
+        "label": "Isolation Mode",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "securable_kind",
+        "label": "Securable Kind",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schemaCount",
+        "label": "Schemas",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "catalogName",
+        "label": "Catalog Name",
+        "sensitive": false
+      },
+      {
+        "key": "metastoreId",
+        "label": "Metastore ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-schema",
+    "iconKey": "folder",
+    "description": "A Unity Catalog schema (namespace for tables within a catalog)",
+    "dependsOn": [
+      {
+        "fieldKey": "catalogName",
+        "targetTypeId": "databricks-catalog",
+        "label": "in catalog"
+      }
+    ],
+    "parentTypeId": "databricks-catalog",
+    "supportsCreate": true,
+    "displayName": "Schema",
+    "pluralDisplayName": "Schemas",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "catalogName",
+        "label": "Catalog",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tableCount",
+        "label": "Tables",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-table",
+    "iconKey": "table",
+    "description": "A Unity Catalog table (managed, external, or view)",
+    "dependsOn": [
+      {
+        "fieldKey": "catalogName",
+        "targetTypeId": "databricks-catalog",
+        "label": "in catalog"
+      },
+      {
+        "fieldKey": "schemaName",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalogName}.{schemaName}",
+        "label": "in schema"
+      }
+    ],
+    "parentTypeId": "databricks-schema",
+    "supportsCreate": true,
+    "displayName": "Table",
+    "pluralDisplayName": "Tables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "catalogName",
+        "label": "Catalog",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "schemaName",
+        "label": "Schema",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tableType",
+        "label": "Table Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["MANAGED", "EXTERNAL", "VIEW", "MATERIALIZED_VIEW", "STREAMING_TABLE"]
+      },
+      {
+        "key": "dataSourceFormat",
+        "label": "Format",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "storageLocation",
+        "label": "Storage Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "columnCount",
+        "label": "Columns",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "sensitive": false
+      },
+      {
+        "key": "storageLocation",
+        "label": "Storage Location",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-volume",
+    "description": "A Unity Catalog volume for governed file access",
+    "dependsOn": [
+      {
+        "fieldKey": "catalogName",
+        "targetTypeId": "databricks-catalog",
+        "label": "in catalog"
+      },
+      {
+        "fieldKey": "schemaName",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalogName}.{schemaName}",
+        "label": "in schema"
+      }
+    ],
+    "parentTypeId": "databricks-schema",
+    "iconKey": "folder",
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "catalogName",
+        "label": "Catalog",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "schemaName",
+        "label": "Schema",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "volumeType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "storageLocation",
+        "label": "Storage Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "sensitive": false
+      },
+      {
+        "key": "volumePath",
+        "label": "Volume Path",
+        "sensitive": false
+      },
+      {
+        "key": "storageLocation",
+        "label": "Storage Location",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-function",
+    "description": "A Unity Catalog SQL or external function",
+    "dependsOn": [
+      {
+        "fieldKey": "catalogName",
+        "targetTypeId": "databricks-catalog",
+        "label": "in catalog"
+      },
+      {
+        "fieldKey": "schemaName",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalogName}.{schemaName}",
+        "label": "in schema"
+      }
+    ],
+    "parentTypeId": "databricks-schema",
+    "iconKey": "function",
+    "displayName": "Function",
+    "pluralDisplayName": "Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "catalogName",
+        "label": "Catalog",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "schemaName",
+        "label": "Schema",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dataType",
+        "label": "Return Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "routineBody",
+        "label": "Body Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-registered-model",
+    "description": "A Unity Catalog MLflow registered model",
+    "dependsOn": [
+      {
+        "fieldKey": "catalogName",
+        "targetTypeId": "databricks-catalog",
+        "label": "in catalog"
+      },
+      {
+        "fieldKey": "schemaName",
+        "targetTypeId": "databricks-schema",
+        "matchTemplate": "{catalogName}.{schemaName}",
+        "label": "in schema"
+      }
+    ],
+    "parentTypeId": "databricks-schema",
+    "iconKey": "model",
+    "displayName": "Registered Model",
+    "pluralDisplayName": "Registered Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "catalogName",
+        "label": "Catalog",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schemaName",
+        "label": "Schema",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "aliasCount",
+        "label": "Aliases",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "storageLocation",
+        "label": "Storage Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "sensitive": false
+      },
+      {
+        "key": "storageLocation",
+        "label": "Storage Location",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-model-version",
+    "description": "A Unity Catalog MLflow model version",
+    "dependsOn": [
+      {
+        "fieldKey": "fullName",
+        "targetTypeId": "databricks-registered-model",
+        "label": "version of"
+      }
+    ],
+    "parentTypeId": "databricks-registered-model",
+    "iconKey": "model",
+    "displayName": "Model Version",
+    "pluralDisplayName": "Model Versions",
+    "fields": [
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "modelName",
+        "label": "Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "sensitive": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-serving-endpoint",
+    "description": "A Databricks Model Serving endpoint for real-time model inference",
+    "attachTargets": [
+      {
+        "pluginId": "databricks",
+        "resourceTypeId": "databricks-model-version",
+        "verb": "Serve model version"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "compute",
+    "displayName": "Model Serving Endpoint",
+    "pluralDisplayName": "Model Serving Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["READY", "NOT_READY", "UNKNOWN"]
+      },
+      {
+        "key": "task",
+        "label": "Task",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-vector-search-endpoint",
+    "description": "A Databricks Vector Search endpoint",
+    "iconKey": "search",
+    "displayName": "Vector Search Endpoint",
+    "pluralDisplayName": "Vector Search Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "endpointType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpointName",
+        "label": "Endpoint Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-vector-search-index",
+    "description": "A Databricks Vector Search index",
+    "dependsOn": [
+      {
+        "fieldKey": "endpointName",
+        "targetTypeId": "databricks-vector-search-endpoint",
+        "label": "served by"
+      }
+    ],
+    "parentTypeId": "databricks-vector-search-endpoint",
+    "iconKey": "search",
+    "displayName": "Vector Search Index",
+    "pluralDisplayName": "Vector Search Indexes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "endpointName",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "indexType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "indexSubtype",
+        "label": "Subtype",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "primaryKey",
+        "label": "Primary Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fullName",
+        "label": "Index Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-app",
+    "description": "A Databricks App deployment",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "computeStatus",
+      "runningValues": ["ACTIVE", "STARTING", "UPDATING"],
+      "stoppedValues": ["STOPPED", "STOPPING"]
+    },
+    "iconKey": "app",
+    "displayName": "App",
+    "pluralDisplayName": "Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "computeSize",
+        "label": "Compute Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "appStatus",
+        "label": "App Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "computeStatus",
+        "label": "Compute Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "budgetPolicyId",
+        "label": "Budget Policy",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appName",
+        "label": "App Name",
+        "sensitive": false
+      },
+      {
+        "key": "appUrl",
+        "label": "App URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-secret-scope",
+    "description": "A Databricks secret scope. Secret values are never exposed by the API.",
+    "iconKey": "key",
+    "displayName": "Secret Scope",
+    "pluralDisplayName": "Secret Scopes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "backendType",
+        "label": "Backend",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaultDnsName",
+        "label": "Key Vault DNS",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaultResourceId",
+        "label": "Key Vault Resource ID",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scopeName",
+        "label": "Scope Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "databricks-lakebase-project",
+    "description": "A Lakebase Postgres project: autoscaling, scale-to-zero managed Postgres",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "database",
+    "displayName": "Lakebase Project",
+    "pluralDisplayName": "Lakebase Projects",
+    "fields": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "pgVersion",
+        "label": "Postgres Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minCu",
+        "label": "Min Compute (CU)",
+        "kind": "number",
+        "required": false,
+        "description": "Default autoscaling floor for new endpoints, at least 0.5 CU."
+      },
+      {
+        "key": "maxCu",
+        "label": "Max Compute (CU)",
+        "kind": "number",
+        "required": false,
+        "description": "Default autoscaling ceiling for new endpoints."
+      },
+      {
+        "key": "suspendTimeoutSeconds",
+        "label": "Scale-to-zero After (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Idle seconds before compute suspends, 60 to 604800."
+      },
+      {
+        "key": "historyRetentionHours",
+        "label": "Restore Window (h)",
+        "kind": "number",
+        "required": false,
+        "description": "How far back point-in-time restore and branching reach, 48 to 840 hours."
+      },
+      {
+        "key": "defaultBranch",
+        "label": "Default Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageBytes",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastActive",
+        "label": "Compute Last Active",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "budgetPolicyId",
+        "label": "Budget Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "projectName",
+        "label": "Resource Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "databricks-lakebase-branch",
+    "description": "A copy-on-write branch of a Lakebase Postgres project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "databricks-lakebase-project",
+        "label": "branch of"
+      }
+    ],
+    "parentTypeId": "databricks-lakebase-project",
+    "iconKey": "git-branch",
+    "displayName": "Lakebase Branch",
+    "pluralDisplayName": "Lakebase Branches",
+    "fields": [
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["STATE_UNSPECIFIED", "INIT", "IMPORTING", "RESETTING", "READY", "ARCHIVED"]
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isProtected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sourceBranch",
+        "label": "Source Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "logicalSizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "branchName",
+        "label": "Resource Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,156 @@
+import { jsonField, jsonSubArray, jsonQuote } from "std/json"
+import { trim } from "std/str"
+import { parseNumber } from "std/math"
+import { itemBy } from "../services/form"
+import { orgRequest } from "../organization"
+import { estimateTargets, serviceSource, estimateLocation } from "./model"
+import { EstimateLabel, inputClass, primary, secondary } from "./Common"
+
+func offerName(provider: string) string {
+    suffix := jsonField(provider,"needsAccount") == "true" && jsonField(provider,"hasAccount") != "true" ? " (needs an account to price)" : ""
+    return jsonField(provider,"pluginName") + suffix
+}
+
+func NoServices(close: (path: string, title: string) => void) {
+    return (
+        <div class="flex flex-col gap-1 rounded-lg border border-border bg-surface-sunken p-4 text-sm">
+            <span class="text-on-surface">There are no services to estimate yet.</span>
+            <span class="text-on-surface-secondary whitespace-normal">Create a service from the resources an app is made of, or select resources in a resource report and choose Estimate migration there.</span>
+            <div class="mt-2 flex flex-wrap gap-2">
+                <button class={primary()} onClick={() => { close("/services","Services") }}>Create a service</button>
+                <button class={secondary()} onClick={() => { close("/resource-reports","Resource reports") }}>Open resource reports</button>
+            </div>
+        </div>
+    )
+}
+
+export func NewEstimate(org: string, token: string, instance: string, origin: string,
+    changeBusy: (v: bool) => void, close: (path: string, title: string) => void) {
+    var loaded = ""
+    var providers = ""
+    var catalog = ""
+    var service = ""
+    var provider = ""
+    var region = ""
+    var name = ""
+    var edited = false
+    var busy = false
+    var submit = false
+    var issue = ""
+    fixed := jsonField(origin,"source")
+    if loaded != instance {
+        loaded = instance
+        providers = ""
+        catalog = ""
+        service = ""
+        provider = ""
+        region = ""
+        name = ""
+        edited = false
+        busy = false
+        submit = false
+        issue = ""
+        current := instance
+        oid := org
+        tok := token
+        spawn (() => {
+            options := estimateTargets(oid,tok)
+            if loaded != current { return }
+            providers = options
+            issue = jsonField(options,"error")
+        })()
+        if fixed == "" {
+            spawn (() => {
+                list := orgRequest(oid,tok,"GET","/services","")
+                if loaded == current {
+                    catalog = list
+                    if jsonField(list,"error") != "" { issue = jsonField(list,"error") }
+                }
+            })()
+        }
+    }
+    services := jsonSubArray(catalog,"services")
+    targets := jsonSubArray(providers,"providers")
+    target := itemBy(targets,"pluginId",provider)
+    regions := jsonSubArray(target,"regions")
+    source := fixed != "" ? origin : serviceSource(service,jsonField(itemBy(services,"id",service),"name"))
+    label := jsonField(source,"label")
+    empty := fixed == "" && catalog != "" && services.length == 0
+    automatic := label != "" && target != "" ? label + " on " + jsonField(target,"pluginName") : ""
+    title := edited ? name : automatic
+    ready := !busy && target != "" && (fixed != "" || service != "") && trim(title) != ""
+    limit := jsonField(providers,"maxName") == "" ? 120 : parseNumber(jsonField(providers,"maxName"))
+    if submit {
+        submit = false
+        if ready {
+            busy = true
+            issue = ""
+            changeBusy(true)
+            body := "{\"name\":" + jsonQuote(trim(title)) + ",\"source\":" + jsonField(source,"source") + ",\"targetPluginId\":" + jsonQuote(provider) + ",\"targetRegion\":" + (region == "" ? "null" : jsonQuote(region)) + ",\"overrides\":{}}"
+            oid := org
+            tok := token
+            current := instance
+            spawn (() => {
+                answer := orgRequest(oid,tok,"POST","/migration-estimates",body)
+                if loaded != current { return }
+                busy = false
+                changeBusy(false)
+                issue = jsonField(answer,"error")
+                id := jsonField(answer,"id")
+                if issue == "" && id == "" { issue = "Could not read the saved estimate." }
+                if issue == "" { close(estimateLocation(id),"Migration estimates") }
+            })()
+        }
+    }
+    return (
+        <div role="dialog" ariaLabel="Estimate migration" ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { close("","") } }} />
+            <div class="relative flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-19/20 max-w-[480px] max-h-19/20 overflow-y-auto p-6" id={"new-estimate-" + instance}>
+                <span class="mb-1 text-base font-semibold text-on-surface">Estimate migration</span>
+                {fixed != "" ? (<span class="mb-4 text-sm text-on-surface-secondary whitespace-normal">{label}</span>) : null}
+                {empty ? (<NoServices close={close} />) : (
+                    <div class="flex flex-col gap-3 shrink-0">
+                        {fixed == "" ? (
+                            <div class="flex flex-col">
+                                <EstimateLabel id="migration-service" text="Service" />
+                                <select id="migration-service" ariaLabel="Service" class={inputClass() + " w-full"} disabled={busy || catalog == ""} value={service}
+                                    onChange={(v: string) => { service = v }}>
+                                    <option value="">{catalog == "" ? "Loading…" : "Choose a service"}</option>
+                                    {services.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"name")}</option>))}
+                                </select>
+                            </div>
+                        ) : null}
+                        <div class="flex flex-col">
+                            <EstimateLabel id="migration-target" text="Target provider" />
+                            <select id="migration-target" ariaLabel="Target provider" class={inputClass() + " w-full"} disabled={busy || providers == ""} value={provider}
+                                onChange={(v: string) => { provider = v; region = "" }}>
+                                <option value="">{providers == "" ? "Loading…" : "Choose a provider"}</option>
+                                {targets.map((row) => (<option value={jsonField(row,"pluginId")}>{offerName(row)}</option>))}
+                            </select>
+                        </div>
+                        {regions.length > 0 ? (
+                            <div class="flex flex-col">
+                                <EstimateLabel id="migration-region" text="Region" />
+                                <select id="migration-region" ariaLabel="Region" class={inputClass() + " w-full"} value={region} disabled={busy}
+                                    onChange={(v: string) => { region = v }}>
+                                    <option value="">Nearest to the resources</option>
+                                    {regions.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"label")}</option>))}
+                                </select>
+                            </div>
+                        ) : null}
+                        <div class="flex flex-col">
+                            <EstimateLabel id="migration-name" text="Name" />
+                            <input id="migration-name" ariaLabel="Name" class={inputClass() + " w-full"} maxLength={limit} value={title} readOnly={busy}
+                                onInput={(v: string) => { name = v; edited = true }} onSubmit={() => { if ready { submit = true } }} />
+                        </div>
+                    </div>
+                )}
+                {issue != "" ? (<span class="mt-3 text-sm text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                <div class="mt-5 flex justify-end gap-2 shrink-0">
+                    <button class={secondary()} disabled={busy} onClick={() => { close("","") }}>Cancel</button>
+                    {!empty ? (<button class={primary()} disabled={!ready} onClick={() => { submit = true }}>{busy ? "Estimating…" : "Estimate"}</button>) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

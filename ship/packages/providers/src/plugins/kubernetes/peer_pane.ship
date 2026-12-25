@@ -1,0 +1,532 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { round, finite } from "std/math"
+import { sorted, compareText, includes, slice } from "std/collections"
+import { mapPeerStatus, mapJobStatus } from "./kubeconfig_policy"
+import { applyCostStatus, costSubtitleSuffix, podEntry, workloadEntry } from "./cost_surface"
+import { describeUtilizationGap } from "./metrics_api"
+import { describeRateSource, noRateGuidance } from "./node_rates"
+import { formatDailyCost } from "./cost_model"
+import { describeGpuMetricsSource } from "./gpu_metrics"
+import { formatGpus } from "./gpu"
+import {
+    listNamespaces,
+    listPods,
+    listDeployments,
+    listServices,
+    listStatefulSets,
+    listDaemonSets,
+    listJobs,
+    listCronJobs,
+    listIngresses
+} from "./resource_listers"
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func joinNonEmpty(parts: string[]) string {
+    var out: string[] = []
+    for p in parts {
+        if p != "" { out.push(p) }
+    }
+    return join(out, " · ")
+}
+
+export func peerPaneResource(resource: Json) Json {
+    fields := resource.get("fields")
+    namespace := fields.text("namespace")
+    image := fields.text("image")
+    statusStr := fields.text("status")
+    rtId := resource.text("resourceTypeId")
+    isPod := rtId == "k8s-pod"
+    hasReplicas := fields.get("replicas").present()
+
+    subtitle := rtId == "k8s-namespace" ?
+        "Active" :
+        (isPod ? joinNonEmpty([namespace, image]) :
+            joinNonEmpty([namespace, hasReplicas ? fields.text("replicas") + " replicas" : ""]))
+
+    var out = Json {
+        id: resource.text("id"),
+        pluginId: resource.text("pluginId"),
+        resourceTypeId: rtId,
+        displayName: resource.text("displayName"),
+        subtitle,
+        fields,
+        namespace
+    }
+    if isPod {
+        out = out.set("status", jsonValue(mapPeerStatus(statusStr)))
+        out = out.set("supportsExec", jsonValue(true))
+    }
+    if resource.text("externalId") != "" {
+        out = out.set("externalId", jsonValue(resource.text("externalId")))
+    }
+    if fields.text("containerName") != "" {
+        out = out.set("containerName", jsonValue(fields.text("containerName")))
+    }
+    return out
+}
+
+export func namespacePeerGroup(namespaces: Json[], costs: Json) Json {
+    hasCosts := costs.present() && costs.kind() == "object"
+    currency := hasCosts && costs.text("currency") != "" ? costs.text("currency") : "USD"
+    utilAvail := hasCosts && costs.flag("utilizationAvailable")
+
+    var items: Json[] = []
+    for ns in namespaces {
+        fields := ns.get("fields")
+        name := fields.text("name") != "" ? fields.text("name") : ns.text("displayName")
+        entry := hasCosts ? costs.get("namespaces").get(name) : jsonValue(null)
+        phase := fields.text("phase") != "" ? fields.text("phase") : "Active"
+        baseStatus := phase == "Terminating" ? "degraded" : "healthy"
+        var row = Json {
+            id: ns.text("id"),
+            pluginId: ns.text("pluginId"),
+            resourceTypeId: ns.text("resourceTypeId"),
+            displayName: ns.text("displayName"),
+            subtitle: phase + costSubtitleSuffix(entry, currency),
+            status: applyCostStatus(baseStatus, entry, utilAvail),
+            fields,
+            namespace: name
+        }
+        if ns.text("externalId") != "" { row = row.set("externalId", jsonValue(ns.text("externalId"))) }
+        items.push(row)
+    }
+
+    if hasCosts {
+        nsMap := costs.get("namespaces")
+        items = sorted(items, (a: Json, b: Json) => {
+            ae := nsMap.get(a.text("namespace"))
+            be := nsMap.get(b.text("namespace"))
+            av := isNum(ae.get("dailyCost")) ? ae.num("dailyCost") : -1
+            bv := isNum(be.get("dailyCost")) ? be.num("dailyCost") : -1
+            if bv != av { return bv - av }
+            return compareText(a.text("displayName"), b.text("displayName"))
+        })
+    }
+
+    title := (hasCosts && !costs.flag("unpriced")) ?
+        "Namespaces (" + namespaces.length + ") · by cost" :
+        "Namespaces (" + namespaces.length + ")"
+
+    return Json {
+        title,
+        resourceTypeId: "k8s-namespace",
+        iconKey: "folder",
+        pluginId: "kubernetes",
+        role: "namespace",
+        items
+    }
+}
+
+export func podPeerGroup(pods: Json[], costs: Json) Json {
+    hasCosts := costs.present() && costs.kind() == "object"
+    currency := hasCosts && costs.text("currency") != "" ? costs.text("currency") : "USD"
+    utilAvail := hasCosts && costs.flag("utilizationAvailable")
+
+    var items: Json[] = []
+    for pod in pods {
+        fields := pod.get("fields")
+        namespace := fields.text("namespace")
+        name := fields.text("name") != "" ? fields.text("name") : pod.text("displayName")
+        entry := podEntry(costs, namespace, name)
+        var row = Json {
+            id: pod.text("id"),
+            pluginId: pod.text("pluginId"),
+            resourceTypeId: pod.text("resourceTypeId"),
+            displayName: pod.text("displayName"),
+            subtitle: joinNonEmpty([namespace, fields.text("image")]) + costSubtitleSuffix(entry, currency),
+            status: applyCostStatus(mapPeerStatus(fields.text("status")), entry, utilAvail),
+            fields,
+            supportsExec: true,
+            namespace
+        }
+        if pod.text("externalId") != "" { row = row.set("externalId", jsonValue(pod.text("externalId"))) }
+        if fields.text("containerName") != "" { row = row.set("containerName", jsonValue(fields.text("containerName"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "Pods (" + pods.length + ")",
+        resourceTypeId: "k8s-pod",
+        iconKey: "container",
+        pluginId: "kubernetes",
+        supportsCreate: true,
+        items
+    }
+}
+
+export func deploymentPeerGroup(deployments: Json[], costs: Json) Json {
+    hasCosts := costs.present() && costs.kind() == "object"
+    currency := hasCosts && costs.text("currency") != "" ? costs.text("currency") : "USD"
+    utilAvail := hasCosts && costs.flag("utilizationAvailable")
+
+    var items: Json[] = []
+    for d in deployments {
+        fields := d.get("fields")
+        ready := fields.num("readyReplicas")
+        desired := fields.num("replicas")
+        namespace := fields.text("namespace")
+        name := fields.text("name") != "" ? fields.text("name") : d.text("displayName")
+        entry := workloadEntry(costs, namespace, "Deployment", name)
+        baseStatus := (ready == desired && desired > 0) ? "healthy" : (ready > 0 ? "degraded" : (desired == 0 ? "unknown" : "error"))
+        var row = Json {
+            id: d.text("id"),
+            pluginId: d.text("pluginId"),
+            resourceTypeId: d.text("resourceTypeId"),
+            displayName: d.text("displayName"),
+            subtitle: joinNonEmpty([namespace, "" + ready + "/" + desired + " ready"]) + costSubtitleSuffix(entry, currency),
+            status: applyCostStatus(baseStatus, entry, utilAvail),
+            fields,
+            namespace
+        }
+        if d.text("externalId") != "" { row = row.set("externalId", jsonValue(d.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "Deployments (" + deployments.length + ")",
+        resourceTypeId: "k8s-deployment",
+        iconKey: "deployment",
+        pluginId: "kubernetes",
+        items
+    }
+}
+
+export func statefulSetPeerGroup(stItems: Json[], costs: Json) Json {
+    hasCosts := costs.present() && costs.kind() == "object"
+    currency := hasCosts && costs.text("currency") != "" ? costs.text("currency") : "USD"
+    utilAvail := hasCosts && costs.flag("utilizationAvailable")
+
+    var items: Json[] = []
+    for s in stItems {
+        fields := s.get("fields")
+        ready := fields.num("readyReplicas")
+        desired := fields.num("replicas")
+        namespace := fields.text("namespace")
+        name := fields.text("name") != "" ? fields.text("name") : s.text("displayName")
+        entry := workloadEntry(costs, namespace, "StatefulSet", name)
+        baseStatus := (ready == desired && desired > 0) ? "healthy" : (ready > 0 ? "degraded" : "error")
+        var row = Json {
+            id: s.text("id"),
+            pluginId: s.text("pluginId"),
+            resourceTypeId: s.text("resourceTypeId"),
+            displayName: s.text("displayName"),
+            subtitle: joinNonEmpty([namespace, "" + ready + "/" + desired + " ready"]) + costSubtitleSuffix(entry, currency),
+            status: applyCostStatus(baseStatus, entry, utilAvail),
+            fields,
+            namespace
+        }
+        if s.text("externalId") != "" { row = row.set("externalId", jsonValue(s.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "StatefulSets (" + stItems.length + ")",
+        resourceTypeId: "k8s-statefulset",
+        iconKey: "database",
+        pluginId: "kubernetes",
+        items
+    }
+}
+
+export func daemonSetPeerGroup(dsItems: Json[], costs: Json) Json {
+    hasCosts := costs.present() && costs.kind() == "object"
+    currency := hasCosts && costs.text("currency") != "" ? costs.text("currency") : "USD"
+    utilAvail := hasCosts && costs.flag("utilizationAvailable")
+
+    var items: Json[] = []
+    for d in dsItems {
+        fields := d.get("fields")
+        ready := fields.num("numberReady")
+        desired := fields.num("desiredNumberScheduled")
+        namespace := fields.text("namespace")
+        name := fields.text("name") != "" ? fields.text("name") : d.text("displayName")
+        entry := workloadEntry(costs, namespace, "DaemonSet", name)
+        baseStatus := (ready == desired && desired > 0) ? "healthy" : (ready > 0 ? "degraded" : "error")
+        var row = Json {
+            id: d.text("id"),
+            pluginId: d.text("pluginId"),
+            resourceTypeId: d.text("resourceTypeId"),
+            displayName: d.text("displayName"),
+            subtitle: joinNonEmpty([namespace, "" + ready + "/" + desired + " scheduled"]) + costSubtitleSuffix(entry, currency),
+            status: applyCostStatus(baseStatus, entry, utilAvail),
+            fields,
+            namespace
+        }
+        if d.text("externalId") != "" { row = row.set("externalId", jsonValue(d.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "DaemonSets (" + dsItems.length + ")",
+        resourceTypeId: "k8s-daemonset",
+        iconKey: "layers",
+        pluginId: "kubernetes",
+        items
+    }
+}
+
+export func servicePeerGroup(svcItems: Json[]) Json {
+    var items: Json[] = []
+    for s in svcItems {
+        fields := s.get("fields")
+        var row = Json {
+            id: s.text("id"),
+            pluginId: s.text("pluginId"),
+            resourceTypeId: s.text("resourceTypeId"),
+            displayName: s.text("displayName"),
+            subtitle: joinNonEmpty([fields.text("namespace"), fields.text("type"), fields.text("ports")]),
+            status: "healthy",
+            fields,
+            namespace: fields.text("namespace")
+        }
+        if s.text("externalId") != "" { row = row.set("externalId", jsonValue(s.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "Services (" + svcItems.length + ")",
+        resourceTypeId: "k8s-service",
+        iconKey: "service",
+        pluginId: "kubernetes",
+        role: "service",
+        items
+    }
+}
+
+export func ingressPeerGroup(ingItems: Json[]) Json {
+    var items: Json[] = []
+    for ing in ingItems {
+        fields := ing.get("fields")
+        var row = Json {
+            id: ing.text("id"),
+            pluginId: ing.text("pluginId"),
+            resourceTypeId: ing.text("resourceTypeId"),
+            displayName: ing.text("displayName"),
+            subtitle: joinNonEmpty([fields.text("namespace"), fields.text("hosts")]),
+            status: "healthy",
+            fields,
+            namespace: fields.text("namespace")
+        }
+        if ing.text("externalId") != "" { row = row.set("externalId", jsonValue(ing.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "Ingresses (" + ingItems.length + ")",
+        resourceTypeId: "k8s-ingress",
+        iconKey: "route",
+        pluginId: "kubernetes",
+        items
+    }
+}
+
+export func jobPeerGroup(jobItems: Json[]) Json {
+    var items: Json[] = []
+    for j in jobItems {
+        fields := j.get("fields")
+        var row = Json {
+            id: j.text("id"),
+            pluginId: j.text("pluginId"),
+            resourceTypeId: j.text("resourceTypeId"),
+            displayName: j.text("displayName"),
+            subtitle: joinNonEmpty([fields.text("namespace"), fields.text("completions")]),
+            status: mapJobStatus(fields.text("status")),
+            fields,
+            namespace: fields.text("namespace")
+        }
+        if j.text("externalId") != "" { row = row.set("externalId", jsonValue(j.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "Jobs (" + jobItems.length + ")",
+        resourceTypeId: "k8s-job",
+        iconKey: "job",
+        pluginId: "kubernetes",
+        items
+    }
+}
+
+export func cronJobPeerGroup(cjItems: Json[]) Json {
+    var items: Json[] = []
+    for c in cjItems {
+        fields := c.get("fields")
+        var row = Json {
+            id: c.text("id"),
+            pluginId: c.text("pluginId"),
+            resourceTypeId: c.text("resourceTypeId"),
+            displayName: c.text("displayName"),
+            subtitle: joinNonEmpty([fields.text("namespace"), fields.text("schedule")]),
+            status: fields.text("suspended") == "true" ? "degraded" : "healthy",
+            fields,
+            namespace: fields.text("namespace")
+        }
+        if c.text("externalId") != "" { row = row.set("externalId", jsonValue(c.text("externalId"))) }
+        items.push(row)
+    }
+    return Json {
+        title: "CronJobs (" + cjItems.length + ")",
+        resourceTypeId: "k8s-cronjob",
+        iconKey: "schedule",
+        pluginId: "kubernetes",
+        items
+    }
+}
+
+func buildCostGuidance(costs: Json) Json {
+    if costs.flag("unpriced") {
+        return Json {
+            title: "Showing capacity and efficiency without cost: no hourly rate is available for this cluster's nodes.",
+            suggestions: noRateGuidance()
+        }
+    }
+
+    cluster := costs.get("cluster")
+    currency := costs.text("currency")
+    var suggestions: string[] = []
+
+    var unpricedNames: string[] = []
+    for u in cluster.rows("unpricedNodes") { unpricedNames.push(u.asText()) }
+    if unpricedNames.length > 0 {
+        sample := slice(unpricedNames, 0, 3)
+        suggestions.push(
+            "No rate for " + unpricedNames.length + " of " + cluster.num("nodeCount") +
+            " nodes (" + join(sample, ", ") + (unpricedNames.length > 3 ? ", …" : "") + "). Their workloads show no cost."
+        )
+    }
+
+    gap := describeUtilizationGap(costs.get("utilizationStatus"))
+    if gap != "" { suggestions.push(gap) }
+
+    idle := cluster.get("dailyIdleCost")
+    if isNum(idle) && idle.asNum() > 0 {
+        suggestions.push(
+            "Idle, schedulable capacity accounts for " + formatDailyCost(idle, currency) +
+            ". That is the cluster being larger than its workloads, not any one team's spend."
+        )
+    }
+
+    gpu := cluster.get("gpu")
+    if gpu.num("nodeCount") > 0 {
+        if gpu.num("idle") > 0 {
+            money := formatDailyCost(gpu.get("dailyIdleCost"), currency)
+            verb := gpu.num("idle") == 1 ? "is" : "are"
+            suggestions.push(
+                formatGpus(gpu.num("idle")) + " of " + formatGpus(gpu.num("physical")) + " " + verb +
+                " requested by no pod" + (money != "" ? " (" + money + ")" : "") +
+                ". Unrequested GPUs are their own line, not any team's spend."
+            )
+        }
+        rsLen := gpu.rows("rightsizing").length
+        if rsLen > 0 {
+            suggestions.push(
+                "" + rsLen + " workload" + (rsLen == 1 ? "" : "s") +
+                " holding whole GPUs would fit a smaller MIG profile or a shared GPU; see the cluster's Efficiency tab."
+            )
+        }
+        if costs.get("gpuMetrics").kind() == "object" {
+            suggestions.push(describeGpuMetricsSource(costs.get("gpuMetrics")))
+        }
+        var bases: string[] = []
+        for b in gpu.rows("priceBases") { bases.push(b.asText()) }
+        if includes(bases, "remainder") {
+            suggestions.push("Some GPU models have no published reference price, so their share is estimated. Set `gpu/<model>=<hourly price>` in the account's rates to price them exactly.")
+        }
+    }
+
+    storage := cluster.get("storage")
+    lbs := cluster.get("loadBalancers")
+    if storage.num("unattachedCount") > 0 {
+        uc := storage.num("unattachedCount")
+        money := formatDailyCost(storage.get("dailyUnattachedCost"), currency)
+        suggestions.push(
+            "" + uc + " persistent volume claim" + (uc == 1 ? "" : "s") + " (" +
+            round(storage.num("unattachedGib")) + "Gi" + (money != "" ? ", " + money : "") +
+            ") " + (uc == 1 ? "is" : "are") +
+            " bound but mounted by no running pod. Scaling a StatefulSet down leaves its volumes behind by default."
+        )
+    }
+    if storage.num("unboundCount") > 0 {
+        ubc := storage.num("unboundCount")
+        suggestions.push(
+            "" + ubc + " claim" + (ubc == 1 ? "" : "s") +
+            " never bound to a volume. Nothing is charged, but the pods waiting on them cannot start."
+        )
+    }
+    if storage.num("gib") > 0 && !isNum(storage.get("dailyAttributedCost")) {
+        var unp: string[] = []
+        for c in storage.rows("unpricedClasses") { unp.push(c.asText()) }
+        suggestions.push(
+            "" + round(storage.num("gib")) + "Gi of persistent volumes are shown without cost. No per-GiB-month price is configured for " +
+            (unp.length > 0 ? join(unp, ", ") : "these storage classes") + "."
+        )
+    }
+    if lbs.num("count") > 0 && lbs.flag("anyUnpriced") {
+        pc := lbs.num("provisionedCount")
+        suggestions.push(
+            "" + pc + " provisioned load balancer" + (pc == 1 ? "" : "s") + " " +
+            (pc == 1 ? "is" : "are") + " counted without cost. No per-load-balancer price is configured."
+        )
+    }
+    if !isNum(cluster.get("hourlyControlPlaneCost")) {
+        suggestions.push("No managed control-plane fee is included. On EKS, GKE or AKS that flat charge is on the cloud account.")
+    }
+
+    if suggestions.length == 0 { return jsonValue(null) }
+    return Json {
+        title: "Derived allocation using node prices from " + describeRateSource(costs.text("rateSource")) + ". Estimates, not billed amounts.",
+        suggestions
+    }
+}
+
+export func renderPeerPane(context: Json, parsed: Json, services: HostServices, costs: Json) Json {
+    accountId := context.text("accountId")
+
+    nsRes := listNamespaces(parsed, services, accountId)
+    if !nsRes.flag("ok") { return nsRes }
+    podRes := listPods(parsed, services, accountId, false)
+    if !podRes.flag("ok") { return podRes }
+    depRes := listDeployments(parsed, services, accountId, false)
+    if !depRes.flag("ok") { return depRes }
+    svcRes := listServices(parsed, services, accountId, "")
+    if !svcRes.flag("ok") { return svcRes }
+    stsRes := listStatefulSets(parsed, services, accountId, false)
+    if !stsRes.flag("ok") { return stsRes }
+    dsRes := listDaemonSets(parsed, services, accountId, false)
+    if !dsRes.flag("ok") { return dsRes }
+    jobRes := listJobs(parsed, services, accountId)
+    if !jobRes.flag("ok") { return jobRes }
+    cjRes := listCronJobs(parsed, services, accountId)
+    if !cjRes.flag("ok") { return cjRes }
+    ingRes := listIngresses(parsed, services, accountId)
+    if !ingRes.flag("ok") { return ingRes }
+
+    allGroups := [
+        namespacePeerGroup(nsRes.rows("items"), costs),
+        podPeerGroup(podRes.rows("items"), costs),
+        deploymentPeerGroup(depRes.rows("items"), costs),
+        statefulSetPeerGroup(stsRes.rows("items"), costs),
+        daemonSetPeerGroup(dsRes.rows("items"), costs),
+        servicePeerGroup(svcRes.rows("items")),
+        ingressPeerGroup(ingRes.rows("items")),
+        jobPeerGroup(jobRes.rows("items")),
+        cronJobPeerGroup(cjRes.rows("items"))
+    ]
+    var groups: Json[] = []
+    for g in allGroups {
+        if g.rows("items").length > 0 || g.flag("supportsCreate") {
+            groups.push(g)
+        }
+    }
+
+    var schema = Json {
+        supportsK9s: true,
+        supportsSecretImport: true,
+        resourceGroups: groups
+    }
+    if costs.present() && costs.kind() == "object" {
+        guidance := buildCostGuidance(costs)
+        if guidance.present() {
+            schema = schema.set("guidance", guidance)
+        }
+    }
+    return Json { ok: true, schema }
+}

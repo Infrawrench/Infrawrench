@@ -1,0 +1,132 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { itemBy, serviceLimit } from "../services/form"
+import { primary, secondary, inputStyle, labelStyle } from "../settings/styles"
+import { lookup, request } from "./model"
+
+func Provider(access: string, labels: string, principal: string, change: (value: string) => void) {
+    return (
+        <div class="flex flex-col">
+            <span class={labelStyle()}>{labels == "" ? "Granted to" : jsonField(labels,"principalLabel")}</span>
+            {access == "" ? (
+                <p class="text-sm text-on-surface-faint">Looking you up in the provider…</p>
+            ) : jsonField(access,"identity") != "" ? (
+                <p class="text-sm text-on-surface-secondary">{jsonField(access,"identity")}</p>
+            ) : jsonField(access,"canPick") == "true" ? (
+                <select class={inputStyle()} ariaLabel="Pick who receives the grant" id="jit-principal" value={principal} onChange={change}>
+                    <option value="">Pick yourself from the list…</option>
+                    {jsonSubArray(access,"options").map((p) => (<option value={jsonField(p,"id")}>{jsonField(p,"label")}</option>))}
+                </select>
+            ) : jsonField(access,"error") == "" ? (
+                <p class="text-sm text-danger whitespace-normal">Nobody in the provider matches your email address, so this cannot be requested.</p>
+            ) : null}
+            {jsonField(labels,"providerEnforcedExpiry") == "true" ? (<p class="text-xs text-on-surface-tertiary mt-1">The provider itself ends this access on time, as well as Infrawrench.</p>) : null}
+        </div>
+    )
+}
+
+export func RequestForm(org: string, token: string, instance: string, policies: string[], finish: (created: bool) => void) {
+    var current = ""
+    var selected = ""
+    var index = "0"
+    var duration = ""
+    var reason = ""
+    var ticket = ""
+    var access = ""
+    var principal = ""
+    var issue = ""
+    var saving = false
+    var requested = ""
+    var sequence = 0
+    if current != instance {
+        current = instance
+        selected = policies.length == 0 ? "" : jsonField(policies[0],"id")
+        requested = ""
+        reason = ""
+        ticket = ""
+        saving = false
+    }
+    policy := itemBy(policies,"id",selected)
+    if requested != policy {
+        requested = policy
+        sequence = sequence + 1
+        generation := sequence
+        index = "0"
+        duration = jsonField(policy,"duration")
+        access = ""
+        principal = ""
+        issue = ""
+        if policy != "" {
+            spawn (() => {
+                result := lookup(org,token,selected)
+                if instance != current || generation != sequence { return }
+                issue = jsonField(result,"error")
+                access = result
+            })()
+        } else { issue = "This policy is no longer available." }
+    }
+    labels := jsonField(access,"labels") == "" ? jsonField(policy,"labels") : jsonField(access,"labels")
+    targetLabel := labels == "" ? "Role" : jsonField(labels,"roleLabel") + " / " + jsonField(labels,"scopeLabel")
+    reasonLabel := jsonField(policy,"requireReason") == "true" ? "Reason (required)" : "Reason"
+    ticketLabel := jsonField(policy,"requireTicket") == "true" ? "Ticket (required)" : "Ticket (optional)"
+    targets := jsonSubArray(policy,"targets")
+    validReason := jsonField(policy,"requireReason") != "true" || trim(reason).length >= serviceLimit(policy,"minReasonLength")
+    validTicket := jsonField(policy,"requireTicket") != "true" || trim(ticket) != ""
+    identified := jsonField(access,"identity") != "" || (jsonField(access,"canPick") == "true" && principal != "")
+    valid := validReason && validTicket && identified && itemBy(targets,"index",index) != ""
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <div class="flex gap-4">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} htmlFor="jit-policy">Policy</label>
+                    <select id="jit-policy" ariaLabel="Policy" class={inputStyle()} disabled={saving} value={selected} onChange={(v: string) => { selected = v }}>
+                        {policies.map((item) => (<option value={jsonField(item,"id")}>{jsonField(item,"label")}</option>))}
+                    </select>
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} htmlFor="jit-target">{targetLabel}</label>
+                    <select id="jit-target" ariaLabel={targetLabel} class={inputStyle()} disabled={saving} value={index} onChange={(v: string) => { index = v }}>
+                        {targets.map((t) => (<option value={jsonField(t,"index")}>{jsonField(t,"label")}</option>))}
+                    </select>
+                </div>
+            </div>
+            <div class="flex flex-col" role="group" ariaLabel="For how long">
+                <span class={labelStyle()}>For how long</span>
+                <div class="flex flex-wrap gap-2">
+                    {jsonSubArray(policy,"presets").map((m) => (
+                        <button disabled={saving} class={duration == jsonField(m,"minutes") ? primary() : secondary()} ariaPressed={duration == jsonField(m,"minutes")}
+                            onClick={() => { duration = jsonField(m,"minutes") }}>{jsonField(m,"label")}</button>
+                    ))}
+                </div>
+            </div>
+            <Provider access={access} labels={labels} principal={principal} change={(v: string) => { principal = v }} />
+            <div class="flex flex-col pb-1.5">
+                <label class={labelStyle()} htmlFor="jit-reason">{reasonLabel}</label>
+                <textarea class={inputStyle() + " h-[78px]"} id="jit-reason" ariaLabel={reasonLabel} rows={3} value={reason} disabled={saving}
+                    maxLength={serviceLimit(policy,"maxReasonLength")} placeholder="What you need it for. Approvers and the audit log read this."
+                    onInput={(v: string) => { reason = v }} />
+            </div>
+            <div class="flex flex-col">
+                <label class={labelStyle()} htmlFor="jit-ticket">{ticketLabel}</label>
+                <input class={inputStyle()} id="jit-ticket" ariaLabel={ticketLabel} value={ticket} disabled={saving}
+                    maxLength={serviceLimit(policy,"maxTicketLength")} placeholder="A ticket or incident reference" onInput={(v: string) => { ticket = v }} />
+            </div>
+            {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            <div class="flex gap-2">
+                <button class={primary()} disabled={saving || !valid} onClick={() => {
+                    if saving || !valid { return }
+                    saving = true
+                    issue = ""
+                    spawn (() => {
+                        result := request(org,token,policy,index,duration,access,principal,reason,ticket)
+                        if current != instance { return }
+                        saving = false
+                        issue = jsonField(result,"error")
+                        if issue == "" { finish(true) }
+                    })()
+                }}>{saving ? "Sending…" : "Send request"}</button>
+                <button class={secondary()} disabled={saving} onClick={() => { finish(false) }}>Cancel</button>
+            </div>
+        </div>
+    )
+}

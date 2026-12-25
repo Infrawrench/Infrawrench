@@ -1,0 +1,490 @@
+import { httpJson } from "std/http"
+import { complianceRoutes } from "../compliance"
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { finite, trunc } from "std/math"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    listDomainRecords,
+    getDomainRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { currentMillis, recordAuditEvent } from "../auth"
+import { backupRoutes } from "../backup_routes"
+import { deadlines } from "../expiry"
+import { dnsOf } from "../dns"
+import { dependencyGraph } from "../depends"
+import { blastRadius } from "../blast"
+import { associate, candidates, setSecret } from "../associations"
+import { inventory } from "../inventory"
+import { ownershipRoutes } from "../owners"
+import { quotaFeed } from "../quotas"
+import { runwayFeed } from "../capacity"
+
+// ============================================================================
+// Domain Storage Keys & Constants
+// ============================================================================
+
+const DOM_EXPIRY_SETTINGS = "expiry_settings"
+const DOM_QUOTA_SETTINGS = "quota_settings"
+
+// ============================================================================
+// Shared Pure Helpers
+// ============================================================================
+
+func nullableStrJson(val: string) Json {
+    if val == "" { return jsonValue(null) }
+    return jsonValue(val)
+}
+
+func isWholeNumber(n: number) bool {
+    return finite(n) && trunc(n) == n
+}
+
+func resolvePlugin(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        plugMap := ctx.services.plugins
+        if plugMap.has(pluginId) {
+            return plugMap.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func pluginLogoSvg(ctx: RouteContext, pluginId: string) string {
+    plug := resolvePlugin(ctx, pluginId)
+    if plug != null {
+        return plug.manifest.text("logoSvg")
+    }
+    return ""
+}
+
+// ============================================================================
+// Pure ShipScript ZIP Builder (STORE method 0 with authentic IEEE CRC-32)
+// ============================================================================
+
+// ============================================================================
+// Core Org SQL Queries
+// ============================================================================
+
+// ============================================================================
+// SECTION 1: COMPLIANCE (14 routes)
+// ============================================================================
+
+// The evidence a schedule sends: the last full month or quarter where it is.
+// ============================================================================
+// SECTION 3: EXPIRY RADAR (3 routes)
+// ============================================================================
+
+func loadExpirySettingsWire(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_EXPIRY_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json {
+            enabled: true,
+            leadDays: 60,
+            lastNotifiedAt: jsonValue(null)
+        }
+    }
+    return Json {
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        leadDays: rec.num("leadDays") > 0 ? rec.num("leadDays") : 60,
+        lastNotifiedAt: nullableStrJson(rec.text("lastNotifiedAt"))
+    }
+}
+
+func expiryRoutes() Route[] {
+    return [
+        // 24. GET /api/org/:orgId/expiring
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/expiring",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                leadDays := loadExpirySettingsWire(ctx.db, orgId).num("leadDays")
+                return httpJson(200, deadlines(ctx.services, orgId, inventory(ctx.services, orgId), currentMillis(ctx.services), leadDays), Json {})
+            }
+        },
+        // 25. GET /api/org/:orgId/expiring/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/expiring/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, loadExpirySettingsWire(ctx.db, orgId), Json {})
+            }
+        },
+        // 26. PUT /api/org/:orgId/expiring/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/expiring/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                hasEn := body.get("enabled").exists()
+                hasLd := body.get("leadDays").exists()
+                if !hasEn && !hasLd {
+                    return jsonError(400, "No settings supplied")
+                }
+                cur := loadExpirySettingsWire(ctx.db, orgId)
+                var nextEnabled = cur.flag("enabled")
+                var nextLeadDays = cur.num("leadDays")
+                if hasEn {
+                    if body.get("enabled").kind() != "boolean" {
+                        return jsonError(400, "enabled must be a boolean")
+                    }
+                    nextEnabled = body.flag("enabled")
+                }
+                if hasLd {
+                    ldV := body.get("leadDays")
+                    if ldV.kind() != "number" || !isWholeNumber(ldV.asNum()) {
+                        return jsonError(400, "leadDays must be a whole number")
+                    }
+                    if ldV.asNum() < 1 || ldV.asNum() > 365 {
+                        return jsonError(400, "leadDays must be between 1 and 365")
+                    }
+                    nextLeadDays = ldV.asNum()
+                }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_EXPIRY_SETTINGS, orgId, "settings", Json {
+                    enabled: nextEnabled,
+                    leadDays: nextLeadDays,
+                    lastNotifiedAt: cur.get("lastNotifiedAt")
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "expiry_settings.update", "expiry_settings", "settings", Json {
+                    enabled: nextEnabled,
+                    leadDays: nextLeadDays
+                })
+                return httpJson(200, loadExpirySettingsWire(ctx.db, orgId), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 4: QUOTA RADAR (5 routes)
+// ============================================================================
+
+func loadQuotaSettingsWire(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_QUOTA_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json {
+            enabled: true,
+            threshold: 0.8,
+            runwayDays: 14,
+            allowanceThreshold: 0.8,
+            lastNotifiedAt: jsonValue(null)
+        }
+    }
+    return Json {
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        threshold: rec.num("threshold") >= 0.5 ? rec.num("threshold") : 0.8,
+        runwayDays: rec.num("runwayDays") >= 1 ? rec.num("runwayDays") : 14,
+        allowanceThreshold: rec.num("allowanceThreshold") >= 0.5 ? rec.num("allowanceThreshold") : 0.8,
+        lastNotifiedAt: nullableStrJson(rec.text("lastNotifiedAt"))
+    }
+}
+
+func quotaRoutes() Route[] {
+    return [
+        // 27. GET /api/org/:orgId/quotas
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/quotas",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := loadQuotaSettingsWire(ctx.db, orgId)
+                threshold := settings.num("threshold")
+                return httpJson(200, quotaFeed(ctx.services, orgId, threshold), Json {})
+            }
+        },
+        // 28. GET /api/org/:orgId/quotas/runway
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/quotas/runway",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := loadQuotaSettingsWire(ctx.db, orgId)
+                return httpJson(200, runwayFeed(ctx.services, orgId, "", settings.num("runwayDays"), settings.num("allowanceThreshold")), Json {})
+            }
+        },
+        // 29. GET /api/org/:orgId/quotas/runway/resource
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/quotas/runway/resource",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                if resourceId == "" {
+                    return jsonError(400, "resourceId is required")
+                }
+                settings := loadQuotaSettingsWire(ctx.db, orgId)
+                return httpJson(200, runwayFeed(ctx.services, orgId, resourceId, settings.num("runwayDays"), settings.num("allowanceThreshold")), Json {})
+            }
+        },
+        // 30. GET /api/org/:orgId/quotas/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/quotas/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, loadQuotaSettingsWire(ctx.db, orgId), Json {})
+            }
+        },
+        // 31. PUT /api/org/:orgId/quotas/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/quotas/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                hasEn := body.get("enabled").exists()
+                hasTh := body.get("threshold").exists()
+                hasRd := body.get("runwayDays").exists()
+                hasAt := body.get("allowanceThreshold").exists()
+                if !hasEn && !hasTh && !hasRd && !hasAt {
+                    return jsonError(400, "No settings supplied")
+                }
+
+                cur := loadQuotaSettingsWire(ctx.db, orgId)
+                var nextEnabled = cur.flag("enabled")
+                var nextThreshold = cur.num("threshold")
+                var nextRunwayDays = cur.num("runwayDays")
+                var nextAllowance = cur.num("allowanceThreshold")
+
+                if hasEn {
+                    if body.get("enabled").kind() != "boolean" {
+                        return jsonError(400, "enabled must be a boolean")
+                    }
+                    nextEnabled = body.flag("enabled")
+                }
+                if hasTh {
+                    tv := body.get("threshold")
+                    if tv.kind() != "number" || !finite(tv.asNum()) {
+                        return jsonError(400, "threshold must be a number")
+                    }
+                    if tv.asNum() < 0.5 || tv.asNum() > 0.99 {
+                        return jsonError(400, "threshold must be between 0.5 and 0.99")
+                    }
+                    nextThreshold = tv.asNum()
+                }
+                if hasRd {
+                    rv := body.get("runwayDays")
+                    if rv.kind() != "number" || !isWholeNumber(rv.asNum()) {
+                        return jsonError(400, "runwayDays must be a whole number")
+                    }
+                    if rv.asNum() < 1 || rv.asNum() > 90 {
+                        return jsonError(400, "runwayDays must be between 1 and 90")
+                    }
+                    nextRunwayDays = rv.asNum()
+                }
+                if hasAt {
+                    av := body.get("allowanceThreshold")
+                    if av.kind() != "number" || !finite(av.asNum()) {
+                        return jsonError(400, "allowanceThreshold must be a number")
+                    }
+                    if av.asNum() < 0.5 || av.asNum() > 0.99 {
+                        return jsonError(400, "allowanceThreshold must be between 0.5 and 0.99")
+                    }
+                    nextAllowance = av.asNum()
+                }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_QUOTA_SETTINGS, orgId, "settings", Json {
+                    enabled: nextEnabled,
+                    threshold: nextThreshold,
+                    runwayDays: nextRunwayDays,
+                    allowanceThreshold: nextAllowance,
+                    lastNotifiedAt: cur.get("lastNotifiedAt"),
+                    updatedByUserId: nullableStrJson(ctx.principal.userId)
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "quota_settings.update", "quota_settings", "settings", Json {
+                    enabled: nextEnabled,
+                    threshold: nextThreshold,
+                    runwayDays: nextRunwayDays,
+                    allowanceThreshold: nextAllowance
+                })
+                return httpJson(200, loadQuotaSettingsWire(ctx.db, orgId), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 5: OWNERSHIP (5 routes)
+// ============================================================================
+
+// ============================================================================
+// SECTION 6: ASSOCIATIONS, DEPENDENCY GRAPH & BLAST RADIUS (6 routes)
+// ============================================================================
+
+func computeDependencyGraph(ctx: RouteContext, orgId: string, focusId: string) Json {
+    return dependencyGraph(ctx.services, orgId, inventory(ctx.services, orgId), (id: string) => pluginLogoSvg(ctx, id), focusId)
+}
+
+func computeBlastRadiusReport(ctx: RouteContext, orgId: string, resourceId: string) Json {
+    return blastRadius(ctx.services, orgId, resourceId, computeDependencyGraph(ctx, orgId, ""))
+}
+
+func associationAndGraphRoutes() Route[] {
+    return [
+        // 37. GET /api/org/:orgId/associations/candidates
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/associations/candidates",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                fieldKey := trim(ctx.req.queryParam("fieldKey"))
+                if resourceId == "" || fieldKey == "" {
+                    return jsonError(400, "resourceId and fieldKey are required")
+                }
+                return candidates(ctx.services, orgId, resourceId, fieldKey, (id: string) => pluginLogoSvg(ctx, id))
+            }
+        },
+        // 38. POST /api/org/:orgId/associations
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/associations",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Invalid association")
+                }
+                consumerResourceId := trim(body.text("consumerResourceId"))
+                consumerFieldKey := trim(body.text("consumerFieldKey"))
+                providerResourceId := trim(body.text("providerResourceId"))
+                providerOutputKey := trim(body.text("providerOutputKey"))
+                if consumerResourceId == "" || consumerFieldKey == "" || providerResourceId == "" || providerOutputKey == "" {
+                    return jsonError(400, "Invalid association")
+                }
+
+                return associate(ctx.services, orgId, consumerResourceId, consumerFieldKey, providerResourceId, providerOutputKey)
+            }
+        },
+        // 39. POST /api/org/:orgId/associations/literal
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/associations/literal",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Invalid association")
+                }
+                resourceId := trim(body.text("resourceId"))
+                fieldKey := trim(body.text("fieldKey"))
+                ptVal := body.get("plaintextValue")
+                if resourceId == "" || fieldKey == "" || ptVal.kind() != "string" {
+                    return jsonError(400, "Invalid association")
+                }
+                plaintextValue := ptVal.asText()
+
+                return setSecret(ctx.services, orgId, resourceId, fieldKey, plaintextValue)
+            }
+        },
+        // 40. GET /api/org/:orgId/blast-radius
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/blast-radius",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                if resourceId == "" {
+                    return jsonError(400, "Missing resourceId")
+                }
+                return httpJson(200, computeBlastRadiusReport(ctx, orgId, resourceId), Json {})
+            }
+        },
+        // 42. GET /api/org/:orgId/dependency-graph
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dependency-graph",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                focusId := trim(ctx.req.queryParam("resourceId"))
+                return httpJson(200, computeDependencyGraph(ctx, orgId, focusId), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 7: DNS INVENTORY (1 route)
+// ============================================================================
+
+func dnsRoutes() Route[] {
+    return [
+        // 43. GET /api/org/:orgId/dns
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dns",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, dnsOf(ctx.services, orgId, inventory(ctx.services, orgId), currentMillis(ctx.services)), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 8: EXTENDED SUPPORT (1 route)
+// ============================================================================
+
+// ============================================================================
+// Exported Domain Factory
+// ============================================================================
+
+export func wave5_governance_lifecycleDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, complianceRoutes())
+    routes = appendRoutes(routes, backupRoutes())
+    routes = appendRoutes(routes, expiryRoutes())
+    routes = appendRoutes(routes, quotaRoutes())
+    routes = appendRoutes(routes, ownershipRoutes())
+    routes = appendRoutes(routes, associationAndGraphRoutes())
+    routes = appendRoutes(routes, dnsRoutes())
+    return Domain { name: "wave5_governance_lifecycle", routes }
+}

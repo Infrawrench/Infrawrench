@@ -1,0 +1,386 @@
+import { SqlDb } from "std/sql"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs } from "std/math"
+import { compareLabels } from "std/intl"
+import { join, startsWith, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf } from "./auth"
+import { Outcome, broken, done, findRows, refused } from "./found"
+import { neededColumns, readAllocation, readOnly, ruleClaims, ruleKeys, wholeOrg, withTags } from "./cost_rows"
+import { accountBucket, accountRule } from "./pricing_lines"
+import { addTo } from "./msp_pricing"
+import { dayOf, dayPlus, daySpan } from "./ranges"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// Which customer pays for which cost centre and cloud account, and what nobody
+// is billed for.
+
+// ---------------------------------------------------------------------------
+// The tree of cost centres
+// ---------------------------------------------------------------------------
+
+export struct Scope {
+    // {id, name, parent_id}
+    centres: Json[]
+    byId: Dict<Json>
+    // {id, display_name, plugin_id}
+    accounts: Json[]
+    problem: string
+}
+
+export func readScope(db: SqlDb, orgId: string) Scope {
+    centres := findRows(db, "SELECT id, name, parent_id FROM cost_centres WHERE organization_id = $1 ORDER BY name, id", [jsonValue(orgId)])
+    // Closed accounts stay billable for what they cost.
+    accounts := findRows(db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 ORDER BY display_name", [jsonValue(orgId)])
+    byId := dict<Json>()
+    for c in centres.rows { byId.put(c.text("id"), c) }
+    return Scope { centres: centres.rows, byId, accounts: accounts.rows, problem: centres.problem + accounts.problem }
+}
+
+export func accountNames(scope: Scope) Json {
+    var out = Json {}
+    for a in scope.accounts { out = out.set(a.text("id"), a.get("display_name")) }
+    return out
+}
+
+// A centre and everything above it, nearest first.
+export func upwards(scope: Scope, id: string) string[] {
+    var out: string[] = []
+    var at = id
+    for at != "" && !includes(out, at) {
+        out.push(at)
+        at = scope.byId.getOr(at, Json {}).text("parent_id")
+    }
+    return out
+}
+
+// A centre and everything below it.
+export func downwards(scope: Scope, id: string) string[] {
+    var out = [id]
+    var i = 0
+    for i < out.length {
+        for c in scope.centres { if c.text("parent_id") == out[i] && !includes(out, c.text("id")) { out.push(c.text("id")) } }
+        i = i + 1
+    }
+    return out
+}
+
+// Drops centres that sit under another one in the list.
+export func topmost(scope: Scope, ids: string[]) string[] {
+    var out: string[] = []
+    for id in ids {
+        var covered = false
+        for i, above := range upwards(scope, id) { if i > 0 && includes(ids, above) { covered = true } }
+        if !covered && !includes(out, id) { out.push(id) }
+    }
+    return out
+}
+
+func pathOf(scope: Scope, id: string) string {
+    var out = ""
+    for at in upwards(scope, id) {
+        name := scope.byId.getOr(at, Json {})
+        if name.text("id") == "" { break }
+        out = out == "" ? name.text("name") : name.text("name") + " → " + out
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Who pays
+// ---------------------------------------------------------------------------
+
+struct Owner {
+    id: string
+    name: string
+    centres: string[]
+    accounts: string[]
+}
+
+func ownersFrom(rows: Json[]) Owner[] {
+    var out: Owner[] = []
+    for row in rows { out.push(Owner { id: row.text("id"), name: row.text("name"), centres: stringsOf(jsonColumn(row, "cost_centre_ids")), accounts: stringsOf(jsonColumn(row, "account_ids")) }) }
+    return out
+}
+
+func nobody() Owner { return Owner { id: "", name: "", centres: [], accounts: [] } }
+
+func centreOwner(owners: Owner[], id: string) Owner {
+    for o in owners { if includes(o.centres, id) { return o } }
+    return nobody()
+}
+
+func accountOwner(owners: Owner[], id: string) Owner {
+    for o in owners { if includes(o.accounts, id) { return o } }
+    return nobody()
+}
+
+func bucketOwner(scope: Scope, owners: Owner[], bucket: string) Owner {
+    if bucket == "" { return nobody() }
+    if startsWith(bucket, "acct:") { return accountOwner(owners, substring(bucket, 5, bucket.length)) }
+    for id in upwards(scope, bucket) {
+        owner := centreOwner(owners, id)
+        if owner.id != "" { return owner }
+    }
+    return nobody()
+}
+
+struct Spend {
+    scope: Scope
+    owners: Owner[]
+    // Amounts by currency for each cost centre or account.
+    buckets: Dict<Json>
+    problem: string
+}
+
+func readSpend(db: SqlDb, orgId: string, first: string, last: string) Spend {
+    scope := readScope(db, orgId)
+    allocation := readAllocation(db, orgId)
+    customers := findRows(db, "SELECT id, name, cost_centre_ids, account_ids FROM managed_accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(orgId)])
+    buckets := dict<Json>()
+    var rules = allocation.rows
+    for a in scope.accounts { rules.push(accountRule(a.text("id"))) }
+    var none: Json[] = []
+    var types: string[] = []
+    view := wholeOrg(db, orgId)
+    keys := ruleKeys(rules)
+    read := readOnly(view, neededColumns(view, ["currency"], none, types, rules, keys, first, last), first, last, "", [])
+    lines := read.problem != "" ? read : withTags(view, read.rows, keys, first, last)
+    for row in lines.rows {
+        var bucket = ""
+        for rule in rules {
+            if ruleClaims(rule.get("match"), row) {
+                bucket = rule.text("cost_centre_id")
+                break
+            }
+        }
+        sum := buckets.getOr(bucket, Json {})
+        buckets.put(bucket, sum.set(row.text("currency"), jsonValue(sum.num(row.text("currency")) + row.num("amortizedAmount"))))
+    }
+    return Spend { scope, owners: ownersFrom(customers.rows), buckets, problem: scope.problem + allocation.problem + customers.problem + lines.problem }
+}
+
+func plus(into: Json, more: Json) Json {
+    var out = into
+    for code in more.keys() { out = addTo(out, code, more.num(code)) }
+    return out
+}
+
+func sizeOf(amounts: Json) number {
+    var total = 0
+    for code in amounts.keys() { total = total + abs(amounts.num(code)) }
+    return total
+}
+
+// ---------------------------------------------------------------------------
+// The period
+// ---------------------------------------------------------------------------
+
+struct Period {
+    first: string
+    last: string
+    problem: string
+}
+
+export func lastMonth(nowMs: number) string[] {
+    end := dayPlus(substring(dayOf(nowMs), 0, 7) + "-01", -1)
+    return [substring(end, 0, 7) + "-01", end]
+}
+
+func periodOf(first: string, last: string, nowMs: number) Period {
+    bad := (problem: string) => Period { first, last, problem }
+    if first == "" && last == "" {
+        month := lastMonth(nowMs)
+        return Period { first: month[0], last: month[1], problem: "" }
+    }
+    if first == "" || last == "" { return bad("Give both ends of the period, or neither") }
+    pattern := "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    if !testPattern(pattern, "", first) || !testPattern(pattern, "", last) { return bad("The period must be YYYY-MM-DD dates") }
+    if last < first { return bad("The period must not end before it starts") }
+    if daySpan(first, last) > 366 { return bad("The period may cover at most 366 days") }
+    return Period { first, last, problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// What nobody is billed for
+// ---------------------------------------------------------------------------
+
+export func unassigned(services: ApiServices, orgId: string, first: string, last: string) Outcome {
+    period := periodOf(first, last, currentMillis(services))
+    if period.problem != "" { return refused(400, period.problem) }
+    spend := readSpend(services.db, orgId, period.first, period.last)
+    if spend.problem != "" { return broken("Unassigned spend", spend.problem) }
+    names := dict<Json>()
+    for a in spend.scope.accounts { names.put(accountBucket(a.text("id")), a) }
+    none := jsonValue(null)
+    var all = Json {}
+    var billed = Json {}
+    var loose = Json {}
+    rows := dict<Json>()
+    for key in spend.buckets.keys() {
+        amounts := spend.buckets.getOr(key, Json {})
+        all = plus(all, amounts)
+        // Spend on something that no longer exists belongs nowhere.
+        bucket := names.has(key) || spend.scope.byId.has(key) ? key : ""
+        if bucketOwner(spend.scope, spend.owners, bucket).id != "" {
+            billed = plus(billed, amounts)
+            continue
+        }
+        loose = plus(loose, amounts)
+        account := names.getOr(bucket, Json {})
+        fresh := bucket == ""
+            ? Json { kind: "unallocated", id: none, name: "", pluginId: none, amounts: {} }
+            : (account.text("id") != ""
+                ? Json { kind: "account", id: account.text("id"), name: account.text("display_name"), pluginId: account.text("plugin_id"), amounts: {} }
+                : Json { kind: "cost_centre", id: bucket, name: pathOf(spend.scope, bucket), pluginId: none, amounts: {} })
+        row := rows.getOr(bucket, fresh)
+        rows.put(bucket, row.set("amounts", plus(row.get("amounts"), amounts)))
+    }
+    var out: Json[] = []
+    var assignable = 0
+    for row in rows.values() {
+        if sizeOf(row.get("amounts")) == 0 { continue }
+        out.push(row)
+        if row.text("kind") != "unallocated" { assignable = assignable + 1 }
+    }
+    out = sorted(out, (a: Json, b: Json) => {
+        larger := sizeOf(b.get("amounts")) - sizeOf(a.get("amounts"))
+        return larger != 0 ? larger : compareLabels(a.text("name"), b.text("name"))
+    })
+    return done(Json { periodFrom: period.first, periodTo: period.last, rows: out, totals: { unassigned: loose, assigned: billed, all }, assignable })
+}
+
+// ---------------------------------------------------------------------------
+// Handing things to a customer
+// ---------------------------------------------------------------------------
+
+struct Assignment {
+    // Empty takes them away from whoever has them.
+    to: string
+    centres: string[]
+    accounts: string[]
+}
+
+func assignmentOf(body: Json) Assignment {
+    return Assignment { to: body.text("managedAccountId"), centres: stringsOf(body.get("costCentreIds")), accounts: stringsOf(body.get("accountIds")) }
+}
+
+func assignmentProblem(want: Assignment, scope: Scope, owners: Owner[]) string {
+    if want.centres.length == 0 && want.accounts.length == 0 { return "Choose at least one cost centre or account to assign" }
+    if want.to != "" && targetOf(want, owners).id == "" { return "That customer does not exist or has been retired" }
+    var missing: string[] = []
+    for id in want.centres { if !scope.byId.has(id) { missing.push(id) } }
+    var known: string[] = []
+    for a in scope.accounts { known.push(a.text("id")) }
+    for id in want.accounts { if !includes(known, id) { missing.push(id) } }
+    return missing.length > 0 ? "Unknown cost centre or account: " + join(missing, ", ") : ""
+}
+
+func targetOf(want: Assignment, owners: Owner[]) Owner {
+    for o in owners { if want.to != "" && o.id == want.to { return o } }
+    return nobody()
+}
+
+func distinct(ids: string[]) string[] {
+    var out: string[] = []
+    for id in ids { if !includes(out, id) { out.push(id) } }
+    return out
+}
+
+func idOrNull(id: string) Json { return id != "" ? jsonValue(id) : jsonValue(null) }
+
+func itemOf(kind: string, id: string, name: string, owner: Owner, amounts: Json, target: Owner) Json {
+    return Json { kind, id, name, fromManagedAccountId: idOrNull(owner.id), fromManagedAccountName: idOrNull(owner.name), amounts, unchanged: owner.id == target.id }
+}
+
+export func previewAssignment(services: ApiServices, orgId: string, body: Json) Outcome {
+    want := assignmentOf(body)
+    period := periodOf(body.text("periodFrom"), body.text("periodTo"), currentMillis(services))
+    if period.problem != "" { return refused(400, period.problem) }
+    spend := readSpend(services.db, orgId, period.first, period.last)
+    drafts := findRows(services.db, "SELECT managed_account_id, CAST(COUNT(*) AS double precision) AS n FROM managed_invoices WHERE organization_id = $1 AND status = 'draft' GROUP BY managed_account_id", [jsonValue(orgId)])
+    if spend.problem != "" || drafts.problem != "" { return broken("Assignment preview", spend.problem + drafts.problem) }
+    problem := assignmentProblem(want, spend.scope, spend.owners)
+    if problem != "" { return refused(400, problem) }
+    target := targetOf(want, spend.owners)
+
+    var items: Json[] = []
+    var warnings: string[] = []
+    for id in distinct(want.centres) {
+        var amounts = Json {}
+        for below in downwards(spend.scope, id) { amounts = plus(amounts, spend.buckets.getOr(below, Json {})) }
+        items.push(itemOf("cost_centre", id, pathOf(spend.scope, id), centreOwner(spend.owners, id), amounts, target))
+        for i, above := range upwards(spend.scope, id) {
+            owner := i > 0 ? centreOwner(spend.owners, above) : nobody()
+            if owner.id != "" && target.id != "" && owner.id != target.id {
+                warnings.push(pathOf(spend.scope, id) + " sits under " + pathOf(spend.scope, above) + ", which \"" + owner.name + "\" is billed for. Its spend would be billed to both.")
+                break
+            }
+        }
+    }
+    names := accountNames(spend.scope)
+    for id in distinct(want.accounts) {
+        items.push(itemOf("account", id, names.text(id), accountOwner(spend.owners, id), plus(Json {}, spend.buckets.getOr(accountBucket(id), Json {})), target))
+    }
+
+    moves := dict<Json>()
+    var total = Json {}
+    var touched: string[] = []
+    for item in items {
+        if item.flag("unchanged") { continue }
+        source := item.text("fromManagedAccountId")
+        move := moves.getOr(source, Json { fromManagedAccountId: item.get("fromManagedAccountId"), fromManagedAccountName: item.get("fromManagedAccountName"), amounts: {} })
+        moves.put(source, move.set("amounts", plus(move.get("amounts"), item.get("amounts"))))
+        total = plus(total, item.get("amounts"))
+        for id in [source, target.id] { if id != "" && !includes(touched, id) { touched.push(id) } }
+    }
+    var affected = 0
+    for row in drafts.rows { if includes(touched, row.text("managed_account_id")) { affected = affected + row.num("n") } }
+    return done(Json {
+        periodFrom: period.first, periodTo: period.last, target: target.id != "" ? Json { id: target.id, name: target.name } : jsonValue(null),
+        items, moves: moves.values(), total, affectedDrafts: affected, warnings
+    })
+}
+
+func same(a: string[], b: string[]) bool { return join(a, "\n") == join(b, "\n") }
+
+func afterwards(held: string[], given: string[], mine: bool) string[] {
+    var out: string[] = []
+    for id in held { if mine || !includes(given, id) { out.push(id) } }
+    if mine { for id in given { if !includes(out, id) { out.push(id) } } }
+    return out
+}
+
+// Gives each customer whose scope changed, before and after.
+export func assign(services: ApiServices, orgId: string, body: Json) Outcome {
+    want := assignmentOf(body)
+    scope := readScope(services.db, orgId)
+    if scope.problem != "" { return broken("Assignment", scope.problem) }
+    out := refused(200, "")
+    var changes: Json[] = []
+    at := isoFromMillis(currentMillis(services))
+    problem := together(services.db, (batch: Batch) => {
+        // Writing each row to itself holds it until the end.
+        owners := ownersFrom(rowsIn(batch, "UPDATE managed_accounts SET name = name WHERE organization_id = $1 AND deleted_at IS NULL RETURNING id, name, cost_centre_ids, account_ids", [jsonValue(orgId)]))
+        if batch.problem != "" { return }
+        out.problem = assignmentProblem(want, scope, owners)
+        for o in sorted(owners, (a: Owner, b: Owner) => compareLabels(a.id, b.id)) {
+            centres := afterwards(o.centres, distinct(want.centres), o.id == want.to)
+            accounts := afterwards(o.accounts, distinct(want.accounts), o.id == want.to)
+            if out.problem != "" || (same(centres, o.centres) && same(accounts, o.accounts)) { continue }
+            if centres.length > 100 { out.problem = "A managed account may name at most 100 cost centres" }
+            if accounts.length > 100 && out.problem == "" { out.problem = "A managed account may name at most 100 cloud accounts" }
+            changeIn(batch, "UPDATE managed_accounts SET cost_centre_ids = $3, account_ids = $4, updated_at = $5 WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(o.id), jsonValue(jsonValue(centres).encode()), jsonValue(jsonValue(accounts).encode()), jsonValue(at)])
+            changes.push(Json { id: o.id, name: o.name, before: { costCentreIds: o.centres, accountIds: o.accounts }, after: { costCentreIds: centres, accountIds: accounts } })
+        }
+        if out.problem != "" { batch.problem = out.problem }
+    })
+    if out.problem != "" {
+        out.status = 400
+        return out
+    }
+    return problem != "" ? broken("Assignment", problem) : done(jsonValue(changes))
+}

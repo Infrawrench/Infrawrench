@@ -1,0 +1,878 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, toLower, replace, substring, len, join } from "std/str"
+import { finite, round } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import {
+    T_PROJECT, T_SERVICE, T_USER, T_DATABASE, T_POOL, T_TOPIC,
+    T_ACL, T_CONNECTOR, T_SUBJECT, T_INTEGRATION, T_VPC,
+    T_PEERING, T_BILLING_GROUP, CONSOLE_URL,
+    ENRICH_PLANS, ENRICH_CLOUDS, ENRICH_ALERTS, ENRICH_BACKUPS,
+    ENRICH_NODES, ENRICH_MAINTENANCE, ENRICH_CREDITS, ENRICH_INVOICES,
+    ENRICH_BILLING_GROUPS, ENRICH_CONNECTOR_STATUS, ENRICH_SCHEMA, ENRICH_PEERINGS
+} from "./constants"
+
+func enriched(resource: Json, key: string) Json {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+func fStr(resource: Json, key: string) string {
+    v := resource.get("fields").get(key)
+    if !v.present() { return "" }
+    return v.asText()
+}
+
+func fFlag(resource: Json, key: string) Json {
+    v := resource.get("fields").get(key)
+    if !v.present() { return jsonValue(null) }
+    if v.kind() == "string" && v.asText() == "" { return jsonValue(null) }
+    if v.kind() == "boolean" { return v }
+    return jsonValue(v.asText() == "true")
+}
+
+export func aivenStatus(raw: string) string {
+    s := toUpper(raw)
+    if s == "" { return "unknown" }
+    if s == "RUNNING" || s == "ACTIVE" { return "healthy" }
+    if s == "POWEROFF" || s == "PAUSED" || s == "STOPPED" { return "info" }
+    if testPattern("FAIL|ERROR|INVALID|REJECTED|DELETED", "", s) { return "error" }
+    if testPattern("REBUILD|REBALANC|CONFIGUR|PENDING|APPROVED|CREAT|UNASSIGNED", "", s) { return "provisioning" }
+    if testPattern("DELETING", "", s) { return "degraded" }
+    return "info"
+}
+
+func kvList(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        val := p.get("value")
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        textVal := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        items.push(Json { key: p.text("key"), value: textVal })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvEntry(key: string, value: string) Json {
+    return Json { key, value }
+}
+
+func kvJson(key: string, value: Json) Json {
+    return Json { key, value }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func tableNode(columns: Json[], rows: Json[]) Json {
+    var wrappedRows: Json[] = []
+    for cells in rows {
+        wrappedRows.push(Json { cells })
+    }
+    return Json { kind: "table", columns, rows: wrappedRows }
+}
+
+func col(key: string, label: string) Json {
+    return Json { key, label }
+}
+
+func actionNode(label: string, act: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return actionNode(label, act, destructive ? "danger" : "")
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    title: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    danger: bool,
+    blocked: bool
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        description,
+        fields,
+        submitLabel
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    if blocked {
+        act = act.set("blocked", jsonValue(true))
+        act = act.set("descriptionVariant", jsonValue("error"))
+    }
+    return actionNode(label, act, danger ? "danger" : "")
+}
+
+func refreshAction() Json {
+    return actionNode("Refresh", Json { "type": "refresh-resource" }, "")
+}
+
+func openAction(path: string) Json {
+    return actionNode("Open in Aiven", Json { "type": "open-url", url: CONSOLE_URL() + path }, "")
+}
+
+func fmtDate(raw: string) string {
+    if raw == "" { return "" }
+    ms := isoMillis(raw)
+    if !finite(ms) { return raw }
+    iso := isoFromMillis(ms)
+    if len(iso) < 16 { return raw }
+    return substring(replace(iso, "T", " "), 0, 16)
+}
+
+func fmtGb(mbStr: string) string {
+    if mbStr == "" { return "" }
+    parsed := readJson(mbStr)
+    if parsed.kind() != "number" || !finite(parsed.asNum()) { return "" }
+    n := parsed.asNum()
+    if n >= 1024 {
+        return "" + (round((n / 1024) * 10) / 10) + " GB"
+    }
+    return "" + n + " MB"
+}
+
+func renderProject(resource: Json) Json {
+    alerts := enriched(resource, ENRICH_ALERTS())
+    credits := enriched(resource, ENRICH_CREDITS())
+    groupsVal := enriched(resource, ENRICH_BILLING_GROUPS())
+    groups := groupsVal.kind() == "array" ? groupsVal.list() : []
+    cloudsVal := enriched(resource, ENRICH_CLOUDS())
+    clouds := cloudsVal.kind() == "array" ? cloudsVal.list() : []
+
+    bgDisplay := fStr(resource, "billingGroupName") != "" ? fStr(resource, "billingGroupName") : fStr(resource, "billingGroupId")
+    balDisplay := fStr(resource, "estimatedBalance") != "" ? "$" + fStr(resource, "estimatedBalance") : ""
+
+    var sections: Json[] = []
+    if alerts.kind() == "array" && alerts.list().length > 0 {
+        sections.push(sectionNode("Active alerts", [
+            tableNode(
+                [col("time", "Since"), col("service", "Service"), col("severity", "Severity"), col("event", "Alert")],
+                alerts.list()
+            )
+        ]))
+    }
+
+    sections.push(sectionNode("Project", [
+        kvList([
+            kvEntry("Default cloud", fStr(resource, "defaultCloud")),
+            kvEntry("Billing group", bgDisplay),
+            kvEntry("Organization", fStr(resource, "organizationId")),
+            kvEntry("Estimated balance", balDisplay),
+            kvEntry("Payment method", fStr(resource, "paymentMethod")),
+            kvEntry("Technical contacts", fStr(resource, "techEmails")),
+            kvEntry("Tags", fStr(resource, "tags")),
+            kvEntry("Trial ends", fmtDate(fStr(resource, "trialExpires")))
+        ])
+    ]))
+
+    if credits.kind() == "array" && credits.list().length > 0 {
+        sections.push(sectionNode("Credits", [
+            tableNode(
+                [col("code", "Code"), col("type", "Type"), col("remaining", "Remaining"), col("expires", "Expires")],
+                credits.list()
+            )
+        ]))
+    }
+
+    cloudField := clouds.length > 0
+        ? Json {
+            key: "cloud",
+            label: "Cloud",
+            kind: "select",
+            required: true,
+            options: clouds,
+            defaultValue: fStr(resource, "defaultCloud")
+        }
+        : Json {
+            key: "cloud",
+            label: "Cloud",
+            kind: "text",
+            required: true,
+            defaultValue: fStr(resource, "defaultCloud")
+        }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Project", fStr(resource, "defaultCloud")]),
+        sections,
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Default cloud",
+                "set-cloud",
+                "Default cloud",
+                "New services in this project start in this cloud unless you pick another.",
+                [cloudField],
+                "Save",
+                false,
+                false
+            ),
+            promptAction(
+                "Billing group",
+                "set-billing-group",
+                "Move to a billing group",
+                groups.length > 0
+                    ? "Charges for the project go to this billing group from now on."
+                    : "No billing group is visible to this token.",
+                [
+                    Json {
+                        key: "billingGroupId",
+                        label: "Billing group",
+                        kind: "select",
+                        required: true,
+                        options: groups,
+                        defaultValue: fStr(resource, "billingGroupId")
+                    }
+                ],
+                "Move",
+                false,
+                groups.length == 0
+            ),
+            promptAction(
+                "Claim credit code",
+                "claim-credit",
+                "Claim a credit code",
+                "Adds promotional or prepaid credit to the project.",
+                [Json { key: "code", label: "Code", kind: "text", required: true }],
+                "Claim",
+                false,
+                false
+            ),
+            openAction("/account/projects/" + encodeUrlComponent(fStr(resource, "name")))
+        ],
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func planPrompt(resource: Json) Json {
+    plansVal := enriched(resource, ENRICH_PLANS())
+    plans := plansVal.kind() == "array" ? plansVal.list() : []
+    planField := plans.length > 0
+        ? Json {
+            key: "plan",
+            label: "Plan",
+            kind: "select",
+            required: true,
+            options: plans,
+            defaultValue: fStr(resource, "plan")
+        }
+        : Json {
+            key: "plan",
+            label: "Plan",
+            kind: "text",
+            required: true,
+            defaultValue: fStr(resource, "plan")
+        }
+    desc := plans.length > 0
+        ? "Currently " + fStr(resource, "plan") + ". Aiven migrates the service to new nodes with no downtime; prices are for " + fStr(resource, "cloud") + "."
+        : "Plans for this service type could not be loaded."
+    return promptAction("Change plan", "change-plan", "Change plan", desc, [planField], "Change plan", false, false)
+}
+
+func renderService(resource: Json) Json {
+    svcType := fStr(resource, "serviceType")
+    state := fStr(resource, "state")
+    project := fStr(resource, "project")
+    name := fStr(resource, "name")
+    cloudsVal := enriched(resource, ENRICH_CLOUDS())
+    clouds := cloudsVal.kind() == "array" ? cloudsVal.list() : []
+    nodes := enriched(resource, ENRICH_NODES())
+    backups := enriched(resource, ENRICH_BACKUPS())
+    alerts := enriched(resource, ENRICH_ALERTS())
+    maintenance := enriched(resource, ENRICH_MAINTENANCE())
+
+    cloudDisp := fStr(resource, "cloudDescription") != "" ? fStr(resource, "cloudDescription") : fStr(resource, "cloud")
+    maintWin := fStr(resource, "maintenanceDow") != ""
+        ? fStr(resource, "maintenanceDow") + " " + fStr(resource, "maintenanceTime") + " UTC"
+        : ""
+    pendingStr := fStr(resource, "pendingMaintenance") != "" ? fStr(resource, "pendingMaintenance") : "0"
+
+    var maintChildren: Json[] = [
+        kvList([
+            kvEntry("Window", maintWin),
+            kvEntry("Pending updates", pendingStr)
+        ])
+    ]
+    if maintenance.kind() == "array" && maintenance.list().length > 0 {
+        maintChildren.push(tableNode(
+            [col("description", "Update"), col("deadline", "Deadline")],
+            maintenance.list()
+        ))
+    }
+
+    var sections: Json[] = []
+    if alerts.kind() == "array" && alerts.list().length > 0 {
+        sections.push(sectionNode("Active alerts", [
+            tableNode(
+                [col("time", "Since"), col("severity", "Severity"), col("event", "Alert"), col("node", "Node")],
+                alerts.list()
+            )
+        ]))
+    }
+
+    sections.push(sectionNode("Service", [
+        kvList([
+            kvEntry("Type", svcType),
+            kvEntry("State", state),
+            kvEntry("Version", fStr(resource, "version")),
+            kvEntry("Plan", fStr(resource, "plan")),
+            kvEntry("Cloud", cloudDisp),
+            kvEntry("Nodes", fStr(resource, "nodeCount")),
+            kvEntry("CPUs per node", fStr(resource, "cpuPerNode")),
+            kvEntry("Memory per node", fmtGb(fStr(resource, "memoryMbPerNode"))),
+            kvEntry("Disk", fmtGb(fStr(resource, "diskSpaceMb"))),
+            kvJson("Termination protection", fFlag(resource, "terminationProtection")),
+            kvEntry("VPC", fStr(resource, "projectVpcId")),
+            kvEntry("Tags", fStr(resource, "tags")),
+            kvEntry("Created", fmtDate(fStr(resource, "createdAt")))
+        ])
+    ]))
+
+    sections.push(sectionNode("Connection", [
+        kvList([
+            kvEntry("Host", fStr(resource, "host")),
+            kvEntry("Port", fStr(resource, "port")),
+            kvEntry("Kafka SASL endpoint", fStr(resource, "kafkaSasl"))
+        ]),
+        Json {
+            kind: "text",
+            variant: "muted",
+            content: "The service URI, admin password and project CA are outputs."
+        }
+    ]))
+
+    sections.push(sectionNode("Maintenance", maintChildren))
+
+    if nodes.kind() == "array" && nodes.list().length > 0 {
+        sections.push(sectionNode("Nodes", [
+            tableNode(
+                [col("name", "Node"), col("role", "Role"), col("state", "State")],
+                nodes.list()
+            )
+        ]))
+    }
+
+    if backups.kind() == "array" && backups.list().length > 0 {
+        sections.push(sectionNode("Backups", [
+            tableNode(
+                [col("name", "Backup"), col("time", "Taken"), col("size", "Size")],
+                backups.list()
+            )
+        ]))
+    }
+
+    powered := state != "POWEROFF"
+    cloudField := clouds.length > 0
+        ? Json {
+            key: "cloud",
+            label: "Cloud",
+            kind: "select",
+            required: true,
+            options: clouds,
+            defaultValue: fStr(resource, "cloud")
+        }
+        : Json {
+            key: "cloud",
+            label: "Cloud",
+            kind: "text",
+            required: true,
+            defaultValue: fStr(resource, "cloud")
+        }
+
+    var headerActions: Json[] = [
+        refreshAction(),
+        powered
+            ? pluginAction(
+                "Power off",
+                "power-off",
+                "Power off the service? Data is kept in backups, but anything newer than the last backup is lost and the service stops serving.",
+                "",
+                true
+            )
+            : pluginAction("Power on", "power-on", "", "Powering on.", false),
+        planPrompt(resource),
+        promptAction(
+            "Move cloud",
+            "move-cloud",
+            "Move to another cloud or region",
+            "Aiven migrates the service online. Clients reconnect to the same hostname.",
+            [cloudField],
+            "Move",
+            false,
+            false
+        )
+    ]
+
+    pendingParsed := readJson(pendingStr)
+    if pendingParsed.kind() == "number" && pendingParsed.asNum() > 0 {
+        headerActions.push(pluginAction(
+            "Apply maintenance now",
+            "start-maintenance",
+            "Start the pending maintenance updates now instead of in the next window?",
+            "",
+            false
+        ))
+    }
+
+    headerActions.push(promptAction(
+        "Tags",
+        "set-tags",
+        "Service tags",
+        "Tags appear on the service's invoice lines, so they become cost allocation keys here too.",
+        [
+            Json {
+                key: "tags",
+                label: "Tags",
+                kind: "string-list",
+                required: false,
+                placeholder: "team=payments",
+                defaultValue: fStr(resource, "tags")
+            }
+        ],
+        "Save tags",
+        false,
+        false
+    ))
+    headerActions.push(openAction("/project/" + encodeUrlComponent(project) + "/services/" + encodeUrlComponent(name) + "/overview"))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([svcType, fStr(resource, "plan"), fStr(resource, "cloud")]),
+        status: Json { kind: "status-dot", status: aivenStatus(state), label: toLower(state) },
+        sections,
+        headerActions,
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderUser(resource: Json) Json {
+    var headerActions: Json[] = [
+        refreshAction(),
+        promptAction(
+            "Set password",
+            "set-password",
+            "Set password",
+            "Leave empty to have Aiven generate a new random password.",
+            [Json { key: "password", label: "New password", kind: "password", required: false }],
+            "Save",
+            false,
+            false
+        )
+    ]
+    if fStr(resource, "certExpires") != "" {
+        headerActions.push(pluginAction("Renew certificate", "acknowledge-renewal", "", "Renewal acknowledged.", false))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Service user", fStr(resource, "serviceName")]),
+        sections: [
+            sectionNode("User", [
+                kvList([
+                    kvEntry("Type", fStr(resource, "type")),
+                    kvEntry("Authentication", fStr(resource, "authentication")),
+                    kvEntry("Password updated", fmtDate(fStr(resource, "passwordUpdated"))),
+                    kvEntry("Access certificate expires", fmtDate(fStr(resource, "certExpires")))
+                ]),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "The password (and Kafka access certificate and key) are outputs."
+                }
+            ])
+        ],
+        headerActions
+    }
+}
+
+func simpleChild(resource: Json, subtitle: string, pairs: Json[]) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([subtitle, fStr(resource, "serviceName")]),
+        sections: [sectionNode(subtitle, [kvList(pairs)])],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderTopic(resource: Json) Json {
+    ret := fStr(resource, "retentionHours")
+    retDisp := ret == "-1" ? "Forever" : (ret != "" ? ret + " h" : "")
+    state := fStr(resource, "state")
+    view := simpleChild(resource, "Kafka topic", [
+        kvEntry("Partitions", fStr(resource, "partitions")),
+        kvEntry("Replication", fStr(resource, "replication")),
+        kvEntry("Retention", retDisp),
+        kvEntry("Min in-sync replicas", fStr(resource, "minInsyncReplicas")),
+        kvEntry("Cleanup policy", fStr(resource, "cleanupPolicy")),
+        kvEntry("State", state),
+        kvEntry("Description", fStr(resource, "description"))
+    ])
+    publish := Json {
+        subtitle: "Produce a message to this topic through Aiven's Kafka REST proxy (Karapace must be enabled on the service).",
+        bodyFormat: "json",
+        defaultBody: "{\n  \"hello\": \"world\"\n}",
+        extraFields: [
+            Json { key: "key", label: "Key", kind: "text", optional: true },
+            Json { key: "partition", label: "Partition", kind: "number", optional: true }
+        ],
+        submitLabel: "Produce"
+    }
+    return view
+        .set("status", Json { kind: "status-dot", status: aivenStatus(state), label: toLower(state) })
+        .set("publishPanel", publish)
+}
+
+func renderConnector(resource: Json) Json {
+    st := enriched(resource, ENRICH_CONNECTOR_STATUS())
+    state := st.kind() == "object" && st.text("state") != "" ? st.text("state") : fStr(resource, "state")
+    var sections: Json[] = [
+        sectionNode("Connector", [
+            kvList([
+                kvEntry("Class", fStr(resource, "connectorClass")),
+                kvEntry("Plugin", fStr(resource, "pluginTitle")),
+                kvEntry("Direction", fStr(resource, "direction")),
+                kvEntry("State", state),
+                kvEntry("Tasks", fStr(resource, "tasks"))
+            ])
+        ])
+    ]
+    tasks := st.kind() == "object" ? st.rows("tasks") : []
+    if tasks.length > 0 {
+        var rows: Json[] = []
+        var firstTrace = ""
+        for t in tasks {
+            tid := t.get("id").present() ? t.get("id").asText() : ""
+            tidAction := tid != "" ? tid : "0"
+            rows.push(Json {
+                id: tid,
+                state: t.text("state"),
+                restart: pluginAction("Restart", "restart-task:" + tidAction, "", "Task restarting.", false)
+            })
+            if firstTrace == "" && t.text("trace") != "" {
+                firstTrace = t.text("trace")
+            }
+        }
+        sections.push(sectionNode("Tasks", [
+            tableNode([col("id", "Task"), col("state", "State"), col("restart", "")], rows)
+        ]))
+        if firstTrace != "" {
+            shortTrace := len(firstTrace) > 4000 ? substring(firstTrace, 0, 4000) : firstTrace
+            sections.push(sectionNode("Last error", [
+                Json { kind: "text", variant: "mono", content: shortTrace }
+            ]))
+        }
+    }
+    paused := testPattern("PAUSED|STOPPED", "i", state)
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Kafka connector", fStr(resource, "serviceName")]),
+        status: Json { kind: "status-dot", status: aivenStatus(state), label: toLower(state) },
+        sections,
+        headerActions: [
+            refreshAction(),
+            paused
+                ? pluginAction("Resume", "resume", "", "Resumed.", false)
+                : pluginAction("Pause", "pause", "Pause the connector?", "", false),
+            pluginAction("Restart", "restart", "", "Restarting.", false),
+            promptAction(
+                "Edit config",
+                "set-config",
+                "Connector configuration",
+                "The full connector configuration as JSON. Saving replaces it.",
+                [
+                    Json {
+                        key: "config",
+                        label: "Configuration",
+                        kind: "code",
+                        codeLanguage: "json",
+                        required: true
+                    }
+                ],
+                "Save",
+                false,
+                false
+            )
+        ]
+    }
+}
+
+func renderSubject(resource: Json) Json {
+    schema := enriched(resource, ENRICH_SCHEMA())
+    hasSchema := schema.kind() == "object"
+    var versionList: string[] = []
+    if hasSchema {
+        for v in schema.rows("versions") {
+            versionList.push(v.asText())
+        }
+    }
+    schemaType := hasSchema && schema.text("schemaType") != "" ? schema.text("schemaType") : (hasSchema ? "AVRO" : "")
+    schemaBody := hasSchema ? schema.text("schema") : ""
+
+    var secChildren: Json[] = [
+        kvList([
+            kvJson("Version", hasSchema ? schema.get("version") : jsonValue(null)),
+            kvEntry("Type", schemaType),
+            kvEntry("All versions", join(versionList, ", "))
+        ])
+    ]
+    if schemaBody != "" {
+        secChildren.push(Json {
+            kind: "text",
+            variant: "mono",
+            content: schemaBody,
+            copyable: true
+        })
+    }
+
+    var schemaField = Json {
+        key: "schema",
+        label: "Schema",
+        kind: "code",
+        codeLanguage: "json",
+        required: true
+    }
+    if schemaBody != "" {
+        schemaField = schemaField.set("defaultValue", jsonValue(schemaBody))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Schema subject", fStr(resource, "serviceName")]),
+        sections: [sectionNode("Latest version", secChildren)],
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Register version",
+                "register",
+                "Register a new schema version",
+                "Registers a schema under this subject; the registry rejects it if it breaks the subject's compatibility setting.",
+                [
+                    Json {
+                        key: "schemaType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: schemaType != "" ? schemaType : "AVRO",
+                        options: [
+                            Json { id: "AVRO", label: "Avro" },
+                            Json { id: "JSON", label: "JSON Schema" },
+                            Json { id: "PROTOBUF", label: "Protobuf" }
+                        ]
+                    },
+                    schemaField
+                ],
+                "Register",
+                false,
+                false
+            )
+        ]
+    }
+}
+
+func renderVpc(resource: Json) Json {
+    peerings := enriched(resource, ENRICH_PEERINGS())
+    state := fStr(resource, "state")
+    var sections: Json[] = [
+        sectionNode("VPC", [
+            kvList([
+                kvEntry("Cloud", fStr(resource, "cloud")),
+                kvEntry("Network", fStr(resource, "networkCidr")),
+                kvEntry("State", state),
+                kvEntry("Peerings", fStr(resource, "peerings")),
+                kvEntry("Created", fmtDate(fStr(resource, "createdAt")))
+            ])
+        ])
+    ]
+    if peerings.kind() == "array" && peerings.list().length > 0 {
+        sections.push(sectionNode("Peering connections", [
+            tableNode([col("peer", "Peer"), col("state", "State"), col("info", "Details")], peerings.list())
+        ]))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Project VPC", fStr(resource, "cloud")]),
+        status: Json { kind: "status-dot", status: aivenStatus(state), label: toLower(state) },
+        sections,
+        headerActions: [
+            refreshAction(),
+            openAction("/project/" + encodeUrlComponent(fStr(resource, "project")) + "/vpcs")
+        ]
+    }
+}
+
+func renderPeering(resource: Json) Json {
+    state := fStr(resource, "state")
+    var sections: Json[] = [
+        sectionNode("Peering", [
+            kvList([
+                kvEntry("Peer account", fStr(resource, "peerCloudAccount")),
+                kvEntry("Peer network", fStr(resource, "peerVpc")),
+                kvEntry("Peer region", fStr(resource, "peerRegion")),
+                kvEntry("Resource group", fStr(resource, "peerResourceGroup")),
+                kvEntry("State", state),
+                kvEntry("Details", fStr(resource, "stateMessage")),
+                kvEntry("Routed CIDRs", fStr(resource, "cidrs"))
+            ])
+        ])
+    ]
+    if state == "PENDING_PEER" {
+        sections.push(sectionNode("Next step", [
+            Json {
+                kind: "text",
+                variant: "body",
+                content: "Accept the peering request in your cloud account, then refresh."
+            }
+        ]))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "VPC peering",
+        status: Json { kind: "status-dot", status: aivenStatus(state), label: toLower(state) },
+        sections,
+        headerActions: [
+            refreshAction(),
+            pluginAction("Check state", "refresh-peerings", "", "Aiven is re-checking the peering.", false)
+        ]
+    }
+}
+
+func renderBillingGroup(resource: Json) Json {
+    invoices := enriched(resource, ENRICH_INVOICES())
+    credits := enriched(resource, ENRICH_CREDITS())
+    bal := fStr(resource, "estimatedBalance")
+    var sections: Json[] = [
+        sectionNode("Billing group", [
+            kvList([
+                kvEntry("Currency", fStr(resource, "currency")),
+                kvEntry("Payment method", fStr(resource, "paymentMethod")),
+                kvEntry("Estimated balance", bal != "" ? "$" + bal : ""),
+                kvEntry("Organization", fStr(resource, "organization")),
+                kvEntry("Billing emails", fStr(resource, "billingEmails"))
+            ])
+        ])
+    ]
+    if invoices.kind() == "array" && invoices.list().length > 0 {
+        sections.push(sectionNode("Invoices", [
+            tableNode(
+                [col("number", "Invoice"), col("period", "Period"), col("state", "State"), col("total", "Total")],
+                invoices.list()
+            )
+        ]))
+    }
+    if credits.kind() == "array" && credits.list().length > 0 {
+        sections.push(sectionNode("Credits", [
+            tableNode(
+                [col("code", "Code"), col("type", "Type"), col("remaining", "Remaining"), col("expires", "Expires")],
+                credits.list()
+            )
+        ]))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Billing group",
+        sections,
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Claim credit code",
+                "claim-credit",
+                "Claim a credit code",
+                "Adds credit to this billing group.",
+                [Json { key: "code", label: "Code", kind: "text", required: true }],
+                "Claim",
+                false,
+                false
+            ),
+            openAction("/billing")
+        ]
+    }
+}
+
+export func renderAivenDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == T_PROJECT() { return renderProject(resource) }
+    if rtId == T_SERVICE() { return renderService(resource) }
+    if rtId == T_USER() { return renderUser(resource) }
+    if rtId == T_DATABASE() {
+        return simpleChild(resource, "Database", [kvEntry("Service", fStr(resource, "serviceName"))])
+    }
+    if rtId == T_POOL() {
+        return simpleChild(resource, "Connection pool", [
+            kvEntry("Database", fStr(resource, "database")),
+            kvEntry("User", fStr(resource, "username")),
+            kvEntry("Mode", fStr(resource, "poolMode")),
+            kvEntry("Size", fStr(resource, "poolSize"))
+        ])
+    }
+    if rtId == T_TOPIC() { return renderTopic(resource) }
+    if rtId == T_ACL() {
+        return simpleChild(resource, "Kafka ACL", [
+            kvEntry("User pattern", fStr(resource, "username")),
+            kvEntry("Topic pattern", fStr(resource, "topic")),
+            kvEntry("Permission", fStr(resource, "permission"))
+        ])
+    }
+    if rtId == T_CONNECTOR() { return renderConnector(resource) }
+    if rtId == T_SUBJECT() { return renderSubject(resource) }
+    if rtId == T_INTEGRATION() {
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Service integration",
+            sections: [
+                sectionNode("Integration", [
+                    kvList([
+                        kvEntry("Type", fStr(resource, "integrationType")),
+                        kvEntry("Source", fStr(resource, "source")),
+                        kvEntry("Destination", fStr(resource, "destination")),
+                        kvJson("Enabled", fFlag(resource, "enabled")),
+                        kvJson("Active", fFlag(resource, "active"))
+                    ])
+                ])
+            ],
+            headerActions: [refreshAction()]
+        }
+    }
+    if rtId == T_VPC() { return renderVpc(resource) }
+    if rtId == T_PEERING() { return renderPeering(resource) }
+    if rtId == T_BILLING_GROUP() { return renderBillingGroup(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        sections: [sectionNode("Resource", [kvList([kvEntry("ID", resource.text("externalId"))])])]
+    }
+}
+
+export func renderAivenSidebar(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    hasState := rtId == T_SERVICE() || rtId == T_TOPIC() || rtId == T_CONNECTOR() || rtId == T_VPC() || rtId == T_PEERING()
+    raw := hasState ? fStr(resource, "state") : ""
+    var item = Json {
+        id: resource.text("id"),
+        label: resource.text("displayName")
+    }
+    if raw != "" {
+        item = item.set("status", Json {
+            kind: "status-dot",
+            status: aivenStatus(raw),
+            label: toLower(raw)
+        })
+    }
+    return item
+}

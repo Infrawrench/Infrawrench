@@ -1,0 +1,111 @@
+import { dateLabel } from "../../records"
+import { jsonValue } from "std/json"
+import { primary, secondary } from "../styles"
+import { Notice } from "./Common"
+import { subscriptionPath, deliveriesPath, eventSummary, initialSubscription } from "./eventModel"
+import { EventForm } from "./EventForm"
+import { SigningSecret, EventHistory } from "./EventHistory"
+
+func EventConfirm(row: Json, reroll: bool, cancel: () => void, confirm: () => void) {
+    return (
+        <div class="flex flex-col gap-3 rounded-lg bg-surface-overlay p-3 text-sm text-on-surface-secondary" role="alertdialog"
+            ariaLabel={reroll ? "Reroll the signing secret" : "Delete subscription"} onKeyDown={(key: string) => { if key == "escape" { cancel() } }}>
+            <p class="whitespace-normal">{reroll ? "Reroll the signing secret? The current secret keeps working for 24 hours so you can update your receiver." : "Delete " + row.text("name") + "? Its delivery log goes with it."}</p>
+            <div class="flex justify-end gap-2">
+                <button class={secondary()} autoFocus onClick={cancel}>Cancel</button>
+                <button class={secondary() + " text-danger"} onClick={confirm}>{reroll ? "Reroll secret" : "Delete"}</button>
+            </div>
+        </div>
+    )
+}
+
+func EventDescription(row: Json, catalog: Json[]) {
+    destination := row.get("destination")
+    return (
+        <div class="flex flex-col flex-1 min-w-0 gap-1">
+            <div class="flex items-center gap-2">
+                <span class="text-sm font-medium text-on-surface-secondary">{row.text("name")}</span>
+                <span class={row.flag("enabled") ? "text-xs text-success" : "text-xs text-on-surface-faint"}>{row.flag("enabled") ? "On" : "Off"}</span>
+            </div>
+            <p class="text-xs text-on-surface-muted break-all whitespace-normal">{destination.text("kind") == "webhook" ? destination.text("url") : row.text("destinationLabel")}</p>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{eventSummary(row,catalog)}</p>
+            {row.text("secretHint") != "" ? (
+                <p class="text-xs text-on-surface-faint whitespace-normal">{"Secret ending " + row.text("secretHint") + (row.text("previousSecretExpiresAt") == "" ? "" : " · previous secret valid until " + dateLabel(row.text("previousSecretExpiresAt"),"instant"))}</p>
+            ) : null}
+            {row.text("disabledReason") != "" ? <p class="text-xs text-danger whitespace-normal">{row.text("disabledReason")}</p>
+                : row.num("consecutiveFailures") > 0 ? <p class="text-xs text-warning">{row.text("consecutiveFailures") + " failed deliveries in a row"}</p> : null}
+        </div>
+    )
+}
+
+func SubscriptionRow(row: Json, data: Json, catalog: Json[], feedback: Json, draft: Json, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    id := row.text("id")
+    path := subscriptionPath(id)
+    expanded := data.text("owner") == id && draft.text("collapsed") != id
+    pending := feedback.text("pending")
+    active := draft.text("confirmId") == id
+    reroll := draft.text("confirm") == "reroll"
+    busy := pending != "" || draft.get("input").present() || draft.text("confirmId") != "" || data.text("secret") != "" || id == ""
+    return (
+        <div class="flex flex-col gap-3 border border-border rounded-xl p-4">
+            <div class="flex flex-wrap items-start gap-3">
+                <EventDescription row={row} catalog={catalog} />
+                <div class="flex flex-wrap gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { onAction("POST",path + "/test","",id) }}>{pending == path + "/test" ? "Sending…" : "Send test event"}</button>
+                    <button class={secondary()} disabled={busy} onClick={() => { update(Json { input: initialSubscription(row), target: id }) }}>Edit</button>
+                    <button class={secondary()} disabled={busy} onClick={() => {
+                        onAction("PUT",path,initialSubscription(row).set("enabled",!row.flag("enabled")).encode(),id)
+                    }}>{row.flag("enabled") ? "Turn off" : "Turn on"}</button>
+                    {row.get("destination").text("kind") == "webhook" ? (
+                        <button class={secondary()} disabled={busy} onClick={() => { update(Json { confirmId: id, confirm: "reroll" }) }}>Reroll secret</button>
+                    ) : null}
+                    <button class={secondary()} disabled={busy} ariaExpanded={expanded} onClick={() => {
+                        if expanded { update(Json { collapsed: id }) } else { onAction("GET",deliveriesPath(id),"",id) }
+                    }}>Deliveries</button>
+                    <button class={secondary() + " text-danger"} disabled={busy} onClick={() => { update(Json { confirmId: id, confirm: "delete" }) }}>Delete</button>
+                </div>
+            </div>
+            {active ? (
+                <EventConfirm row={row} reroll={reroll} cancel={() => { update(Json { confirmId: "", confirm: "" }) }}
+                    confirm={() => {
+                        update(Json { confirmId: "", confirm: "" })
+                        onAction(reroll ? "POST" : "DELETE",reroll ? path + "/reroll-secret" : path,"",id)
+                    }} />
+            ) : null}
+            {feedback.text("owner") == id ? <Notice result={feedback} /> : null}
+            {expanded ? <EventHistory id={id} history={data.get("history")} busy={busy} onAction={onAction} /> : null}
+        </div>
+    )
+}
+
+export func EventSubscriptions(data: Json, draft: Json, feedback: Json, done: () => void, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    subscriptions := data.get("/event-subscriptions").rows("subscriptions")
+    catalog := data.get("/event-subscriptions/catalog").rows("eventTypes")
+    options := data.get("/event-subscriptions/options")
+    editing := draft.get("input").present()
+    busy := feedback.text("pending") != "" || draft.text("confirmId") != "" || data.text("secret") != ""
+    return (
+        <div class="flex flex-col gap-5 max-w-4xl">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-sm font-semibold text-on-surface-secondary">Event subscriptions</h2>
+                <p class="text-xs text-on-surface-muted whitespace-normal">Send Infrawrench events (cost anomalies, budget thresholds, posture findings, drift, incidents, just-in-time access, SLO and metric alerts, sync failures) as JSON to your own systems: a signed HTTPS webhook, an EventBridge bus or a Pub/Sub topic. Unlike routing, these are data with a versioned schema, not messages for people. Failed deliveries retry with backoff for about a day and a half; a subscription that keeps failing for three days is turned off and admins are emailed.</p>
+            </div>
+            {data.text("secret") != "" ? <SigningSecret secret={data.text("secret")} done={done} /> : null}
+            {editing ? (
+                <EventForm id={draft.text("target")} input={draft.get("input")} catalog={catalog} options={options} feedback={feedback} update={update} onAction={onAction} />
+            ) : (
+                <button class={primary() + " self-start"} disabled={busy} onClick={() => { update(Json { input: initialSubscription(jsonValue(null)), target: "" }) }}>Add subscription</button>
+            )}
+            {!editing && feedback.text("owner") == "" && feedback.text("error") != "" ? <Notice result={feedback} /> : null}
+            {subscriptions.length == 0 ? <p class="text-sm text-on-surface-faint">No event subscriptions yet.</p> : (
+                <div class="flex flex-col gap-3">
+                    {subscriptions.map((row) => (
+                        <SubscriptionRow row={row} data={data} catalog={catalog} feedback={feedback} draft={draft} update={update} onAction={onAction} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}

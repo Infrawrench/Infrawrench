@@ -1,0 +1,67 @@
+import { jsonField, jsonSet, jsonSubArray, jsonFieldKind } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { systemLocale } from "std/intl"
+import { setText, addItem } from "../services/form"
+import { orgRequest } from "../organization"
+import { sleepList, quoteTiming } from "./timing"
+
+export func scheduleList(org: string, token: string, rid: string, account: string) string {
+    data := orgRequest(org,token,"GET","/schedules","")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"schedules") != "array" { return "{\"error\":\"Could not load sleep schedules.\"}" }
+    return sleepList(data,rid,account,systemLocale())
+}
+
+export func scheduleTarget(row: string, view: string, action: string) string {
+    named := row == "" ? jsonField(view,"resourceDisplayName") : jsonField(row,"resourceName")
+    var target = setText(setText("{}","action",action),"resourceName",named)
+    for key in ["accountId","resourceId"] {
+        target = setText(target,key,jsonField(row == "" ? view : row,key))
+    }
+    if row != "" { target = jsonSet(target,"row",row) }
+    return target
+}
+
+export func changeSchedule(org: string, token: string, target: string, timing: string) string {
+    row := jsonField(target,"row")
+    id := jsonField(row,"id")
+    path := "/schedules/" + encodeUrlComponent(id)
+    action := jsonField(target,"action")
+    if action == "delete" && id != "" { return orgRequest(org,token,"DELETE",path,"") }
+    if action == "pause" && id != "" {
+        return orgRequest(org,token,"PUT",path,jsonField(row,"paused") == "true" ? "{\"paused\":false}" : "{\"paused\":true}")
+    }
+    if action != "edit" || jsonField(timing,"timezone") == "" { return "{\"error\":\"Choose a schedule.\"}" }
+    if id != "" { return orgRequest(org,token,"PUT",path,timing) }
+    return orgRequest(org,token,"POST","/schedules",scheduleBody(target,timing))
+}
+
+func scheduleBody(target: string, timing: string) string {
+    return setText(setText(timing,"resourceId",jsonField(target,"resourceId")),"accountId",jsonField(target,"accountId"))
+}
+
+export func scheduleQuote(org: string, token: string, target: string, timing: string, show: (data: string) => void) string {
+    base := quoteTiming(timing,"",systemLocale())
+    if jsonField(base,"error") != "" { return base }
+    show(base)
+    preview := orgRequest(org,token,"POST","/schedules/preview",scheduleBody(target,timing))
+    if jsonField(preview,"error") != "" { return base }
+    return quoteTiming(timing,preview,systemLocale())
+}
+
+export func scheduled(timing: string, day: number) bool {
+    for selected in jsonSubArray(timing,"daysOfWeek") {
+        if selected == "" + day { return true }
+    }
+    return false
+}
+
+export func toggleDay(timing: string, day: number) string {
+    var n = 1
+    var days = "[]"
+    for n <= 7 {
+        if scheduled(timing,n) != (day == n) { days = addItem(days,"" + n) }
+        n = n + 1
+    }
+    return jsonSet(timing,"daysOfWeek",days)
+}

@@ -1,0 +1,26 @@
+import { encodeUrlComponent } from "std/url"
+import { pushPath } from "std/router"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { ManageAccountsModal } from "../components/ManageAccountsModal"
+import { Workspace } from "../state/Workspace"
+
+export func ManageAccounts(app: Workspace) {
+    return (
+        <ManageAccountsModal
+            accounts={app.account.rows}
+            onOpenAccount={(aid: string, displayName: string) => {
+                app.account.manage = false
+                dest := "/accounts/" + encodeUrlComponent(aid)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, displayName)
+            }}
+            onAddAccount={() => {
+                app.account.manage = false
+                app.account.add = true
+                app.account.pluginSearch = ""
+                app.account.pluginId = ""
+            }}
+            onClose={() => { app.account.manage = false }}
+        />
+    )
+}

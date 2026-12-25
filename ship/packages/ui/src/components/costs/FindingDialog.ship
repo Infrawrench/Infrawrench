@@ -1,0 +1,98 @@
+import { readJson } from "std/json"
+import { trim } from "std/str"
+import { Workspace } from "../../state/Workspace"
+import { ShareDialog } from "../ShareDialog"
+import { orgRequest } from "../organization"
+import { savedView, findingJob, applyFindingResult } from "./findingViews"
+import { statusLabels } from "./savingsModel"
+import { primary } from "./Labels"
+
+func statusHelp(status: string) string {
+    if status == "archived" { return "Archived findings leave the open list and stop counting as potential savings for everyone in the organization." }
+    if status == "completed" { return "Completed by hand. Findings a scan stops reporting are completed automatically." }
+    return "Everyone in the organization sees the new status, who set it and the note."
+}
+
+export func FindingDialog(app: Workspace, instance: string) {
+    state := app.costs.findings
+    request := readJson(app.dialog.payload)
+    mode := request.text("mode")
+    active := savedView(state)
+    org := app.session.orgId
+    token := app.session.token
+    var owner = ""
+    var name = ""
+    var detail = ""
+    var failure = ""
+    if owner != instance {
+        owner = instance
+        name = mode == "update" ? active.text("name") : ""
+        detail = mode == "update" ? active.text("description") : ""
+        failure = ""
+    }
+    close := () => {
+        if app.dialog.instance != instance || app.dialog.busy { return }
+        app.dialog.instance = ""
+        app.dialog.kind = ""
+        app.dialog.payload = ""
+    }
+    if mode == "share" {
+        return <ShareDialog instance={instance} org={org} token={token} kind="savings_view" objectId={active.text("id")} name={active.text("name")} onClose={close} />
+    }
+    changing := mode == "status"
+    removing := mode == "delete"
+    view := !changing && !removing
+    status := request.text("status")
+    title := changing ? "Move " + request.rows("keys").length + " finding(s) to " + statusLabels().text(status) :
+        removing ? "Delete the saved view \"" + active.text("name") + "\"?" : mode == "update" ? "Update saved view" : "Save view"
+    action := changing ? "Change status" : removing ? "Delete" : mode == "update" ? "Update view" : "Save view"
+    submit := () => {
+        if app.dialog.busy || instance != app.dialog.instance || (view && trim(name) == "") { return }
+        job := findingJob(state,request,name,detail)
+        failure = job.text("error")
+        if failure != "" { return }
+        app.dialog.busy = true
+        spawn (() => {
+            body := job.get("body")
+            result := readJson(orgRequest(org,token,job.text("method"),job.text("path"),body.present() ? body.encode() : ""))
+            if app.dialog.instance != instance || app.session.orgId != org { return }
+            app.dialog.busy = false
+            failure = applyFindingResult(state,mode,result)
+            if failure == "" { close() }
+        })()
+    }
+    input := "w-full rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+    panel := "relative bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[460px] max-w-full max-h-full overflow-y-auto p-6 flex flex-col"
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={close} />
+            <div class={panel + (view ? " gap-3" : "")}>
+                <h2 class="text-base font-semibold text-on-surface whitespace-normal">{title}</h2>
+                {view ? <p class="text-xs text-on-surface-faint whitespace-normal">A view keeps the current status tab, filters and sort. Share it from the Share button once saved.</p> : null}
+                {changing ? <p class="mt-1 text-xs text-on-surface-faint mb-4 whitespace-normal">{statusHelp(status)}</p> : null}
+                {failure != "" ? <div role="alert" class="text-sm text-danger whitespace-normal">{failure}</div> : null}
+                {view ? (
+                    <div class="flex flex-col gap-1">
+                        <label htmlFor="finding-name" class="text-xs text-on-surface-secondary">Name</label>
+                        <input id="finding-name" ariaLabel="Name" autoFocus maxLength={120} placeholder="Big waste in production"
+                            class={input} value={name} onInput={(v) => { name = v }} onSubmit={submit} />
+                    </div>
+                ) : null}
+                {removing ? null : (
+                    <div class="flex flex-col gap-1">
+                        <label htmlFor="finding-detail" class="text-xs text-on-surface-secondary">{changing ? "Note (optional)" : "Description (optional)"}</label>
+                        <textarea id="finding-detail" ariaLabel={changing ? "Note (optional)" : "Description (optional)"} autoFocus={changing}
+                            rows={changing ? 3 : 2} maxLength={changing ? 1000 : 2000} placeholder={changing ? "Why, or what happens next" : ""}
+                            value={detail} class={input + (changing ? " h-[74px]" : " h-[54px]")} onInput={(v) => { detail = v }} />
+                    </div>
+                )}
+                <div class={view ? "mt-2 flex items-center justify-end gap-2" : "mt-5 flex items-center justify-end gap-2"}>
+                    <button class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" disabled={app.dialog.busy} onClick={close}>Cancel</button>
+                    <button class={primary()} disabled={app.dialog.busy || (view && trim(name) == "")} onClick={submit}>
+                        {app.dialog.busy ? "Saving…" : action}
+                    </button>
+                </div>
+            </div>
+        </div>
+    )
+}

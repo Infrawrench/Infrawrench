@@ -1,0 +1,26 @@
+import { Bytes, noBytes, fromBase64 } from "std/bytes"
+import { randomBytes, sealBytes, openBytes } from "std/crypto"
+import { MemoryDb, restoreDb } from "std/sqlite"
+import { vaultRead, vaultWrite } from "@infrawrench/ship-storage/vault"
+
+export func createKey(id: string) Bytes {
+    key := randomBytes(32)
+    if !key.present() || !vaultWrite("local agent storage", id, key.base64()) { return noBytes() }
+    return key
+}
+
+export func unlock(id: string) Bytes {
+    saved := vaultRead("local agent storage", id)
+    if !saved.flag("ok") { return noBytes() }
+    key := fromBase64(saved.text("value"))
+    return key.size() == 32 ? key : noBytes()
+}
+
+// The v1 desktop format authenticates the vault id with the SQLite image.
+export func seal(id: string, key: Bytes, store: MemoryDb) Bytes {
+    return sealBytes(store.snapshot(), key, "agent-store-v1:" + id)
+}
+
+export func unseal(id: string, key: Bytes, payload: Bytes) MemoryDb {
+    return restoreDb(openBytes(payload, key, "agent-store-v1:" + id))
+}

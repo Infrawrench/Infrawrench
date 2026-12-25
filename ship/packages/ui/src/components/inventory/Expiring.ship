@@ -1,0 +1,158 @@
+import { deadlineGroups } from "./deadlines"
+import { jsonField, jsonSubArray } from "std/json"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { localInventory } from "./local/records"
+import { expiryFeed } from "./local/expiry"
+import { now } from "std/time"
+import { Badges, GroupBy, GroupHeader, tone, tableWidths } from "./Table"
+
+func loadExpiring(org: string, token: string, desktop: bool) string {
+    if org != "" { return orgRequest(org,token,"GET","/expiring","") }
+    if !desktop { return "{\"error\":\"Choose an organization to view upcoming deadlines.\"}" }
+    return expiryFeed(localInventory(infrawrenchDbPath(),false),now(),60).encode()
+}
+
+func dueStyle(level: string) string {
+    if level == "expired" { return "text-danger" }
+    if level == "critical" { return "text-severe" }
+    if level == "warning" { return "text-warning" }
+    if level == "upcoming" { return "text-info" }
+    return "text-on-surface-tertiary"
+}
+
+func Deadline(row: string, width: number) {
+    level := jsonField(row,"severity")
+    return (
+        <div class="flex items-center shrink-0">
+            <div class="px-3 flex items-baseline gap-1">
+                <span class="text-on-surface-secondary">{jsonField(row,"due")}</span>
+                <span class={"text-xs " + dueStyle(level)}>{jsonField(row,"remaining")}</span>
+            </div>
+            <div class="px-4 flex justify-end shrink-0" pixelWidth={width}>
+                <span class={"rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium " + tone(level == "critical" ? "high" : level)}>{jsonField(row,"label")}</span>
+            </div>
+        </div>
+    )
+}
+
+func Deadlines(rows: string[], open: (row: string) => void) {
+    w := tableWidths(rows,false)
+    return (
+        <div class="flex flex-col border border-border rounded-xl overflow-x-auto shrink-0" role="table">
+            {rows.map((row,i) => (
+                <div role="row" class={"flex items-center text-sm py-2.5 hover:bg-surface-raised shrink-0 " + (i == rows.length - 1 ? "" : "border-b border-border")}>
+                    <div class="px-4 flex shrink-0" pixelWidth={w.name}>
+                        <button class="text-left text-sm font-medium text-on-surface hover:underline" onClick={() => { open(row) }}>{jsonField(row,"displayName")}</button>
+                    </div>
+                    <div class="px-3 flex shrink-0" pixelWidth={w.kind}>
+                        <span class="rounded-md border border-border px-2 py-0.5 text-xs leading-[15.2px] text-on-surface-tertiary">{jsonField(row,"resourceTypeName")}</span>
+                    </div>
+                    <div class="px-3 flex shrink-0 items-baseline text-xs" pixelWidth={w.account}>
+                        <span class="text-on-surface-tertiary">{jsonField(row,"pluginName")}</span>
+                        <span class="text-on-surface-faint">{"\u00a0· " + jsonField(row,"accountName")}</span>
+                    </div>
+                    <div class="px-3 flex flex-1 min-w-32 items-baseline flex-wrap text-on-surface-secondary">
+                        <span class="whitespace-normal">{jsonField(row,"description")}</span>
+                        {jsonField(row,"leaseAutoDelete") == "true" ? (
+                            <span class="ml-2 rounded-md bg-red-500/10 px-2 py-0.5 text-[11px] leading-4 font-medium text-danger"
+                                title="This lease opted into auto-delete: the resource is deleted at expiry, after two warnings (change freezes pause deletion).">auto-delete</span>
+                        ) : null}
+                        {jsonField(row,"basis") == "age" ? (
+                            <span class="text-xs text-on-surface-faint" title="This date uses the creation or rotation date plus the age budget.">{" · age budget"}</span>
+                        ) : null}
+                    </div>
+                    <Deadline row={row} width={w.severity} />
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func ExpiryFeed(view: string, mode: string, soonest: bool, choose: (key: string) => void, sort: () => void, open: (row: string) => void) {
+    groups := jsonSubArray(view,"groups")
+    return (
+        <div class="flex flex-col shrink-0">
+            <Badges view={view} />
+            {groups.length == 0 ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">Nothing is due. Tracked deadlines (certificate, domain and token expiries, access key age) appear here as they approach.</p>
+            ) : (
+                <div class="flex flex-col">
+                    <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                        <GroupBy mode={mode} choose={choose} description="Group items by" labels={["Kind","Account","Severity"]} />
+                        <button class="rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary hover:text-on-surface-secondary"
+                            onClick={sort}>{soonest ? "Soonest first" : "Latest first"}</button>
+                    </div>
+                    <div class="flex flex-col gap-4">
+                        {groups.map((group) => (
+                            <div class="flex flex-col gap-2">
+                                <GroupHeader group={group} noun="deadline" />
+                                <Deadlines rows={jsonSubArray(group,"items")} open={open} />
+                            </div>
+                        ))}
+                    </div>
+                    <p class="mt-4 text-xs text-on-surface-faint whitespace-normal">{"Deadlines come from synced data; nothing here contacts a provider. “Within " + jsonField(view,"leadDays") + "d lead” follows the organization's expiry-alert lead time."}</p>
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func ExpiringPanel(org: string, token: string, workspace: number, revision: number, desktop: bool, open: (row: string) => void) {
+    var scope = ""
+    var view = ""
+    var issue = ""
+    var data = ""
+    var requested = ""
+    var grouped = ""
+    var refresh = 0
+    var mode = "kind"
+    var soonest = true
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        view = ""
+        data = ""
+        mode = "kind"
+        soonest = true
+    }
+    key := context + "/" + revision + "/" + refresh
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            result := loadExpiring(org,token,desktop)
+            if scope != context || requested != key { return }
+            issue = jsonField(result,"error")
+            if issue == "" { data = result; grouped = "" }
+        })()
+    }
+    selected := mode + (soonest ? "/first" : "/last")
+    if data != "" && grouped != selected {
+        grouped = selected
+        spawn (() => {
+            result := deadlineGroups(data,mode,soonest)
+            if requested != key || scope != context || grouped != selected { return }
+            if jsonField(result,"error") == "" { view = result } else { issue = jsonField(result,"error") }
+        })()
+    }
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6">
+            <h1 class="text-xl font-semibold mb-1">Expiring</h1>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal">Certificates, domains, tokens and keys nearing their deadlines across every provider, from the last sync.</p>
+            {issue != "" && view == "" ? (
+                <div role="alert" class="flex items-center gap-1 text-sm text-danger">
+                    <span>{"Couldn't load the expiry feed: " + issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (
+                <p role="status" class="text-sm text-on-surface-faint">Scanning synced resources…</p>
+            ) : (
+                <div class="flex flex-col shrink-0">
+                    {issue != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{"Couldn't refresh; showing the last loaded feed. " + issue}</p>) : null}
+                    <ExpiryFeed view={view} mode={mode} soonest={soonest} choose={(key: string) => { mode = key }} sort={() => { soonest = !soonest }} open={open} />
+                </div>
+            )}
+        </div>
+    )
+}

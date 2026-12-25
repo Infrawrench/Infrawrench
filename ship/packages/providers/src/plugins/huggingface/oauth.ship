@@ -1,0 +1,26 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { hubBase } from "./http"
+
+export func completeHuggingFaceOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    res := typedRestRequest(Json {
+        vendor: "Hugging Face",
+        url: hubBase() + "/api/whoami-v2",
+        errorPath: "/api/whoami-v2",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return Json {} }
+    me := res.get("body")
+    name := me.kind() == "object" ? me.text("name") : ""
+    if name != "" {
+        return Json { accountName: "Hugging Face (" + name + ")" }
+    }
+    return Json {}
+}

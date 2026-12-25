@@ -1,0 +1,205 @@
+import { jsonValue } from "std/json"
+import { replace } from "std/str"
+import { finite, max } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociRequest } from "./api"
+
+export func defaultMetricWindowMs() number {
+    return 3 * 3600000
+}
+
+export func metricSpecs(typeId: string) Json {
+    if typeId == "instance" {
+        return Json {
+            namespace: "oci_computeagent",
+            specs: [
+                Json { metric: "CpuUtilization", stat: "mean", label: "CPU Utilization", unit: "%" },
+                Json { metric: "MemoryUtilization", stat: "mean", label: "Memory Utilization", unit: "%" },
+                Json { metric: "LoadAverage", stat: "mean", label: "Load Average", unit: "" },
+                Json { metric: "NetworksBytesIn", stat: "sum", label: "Network In", unit: "bytes" },
+                Json { metric: "NetworksBytesOut", stat: "sum", label: "Network Out", unit: "bytes" },
+                Json { metric: "DiskBytesRead", stat: "sum", label: "Disk Read", unit: "bytes" },
+                Json { metric: "DiskBytesWritten", stat: "sum", label: "Disk Write", unit: "bytes" },
+                Json { metric: "DiskIopsRead", stat: "sum", label: "Disk Read Ops", unit: "ops" },
+                Json { metric: "DiskIopsWritten", stat: "sum", label: "Disk Write Ops", unit: "ops" }
+            ]
+        }
+    }
+    if typeId == "block-volume" {
+        return Json {
+            namespace: "oci_blockstore",
+            specs: [
+                Json { metric: "VolumeReadThroughput", stat: "sum", label: "Read Throughput", unit: "bytes" },
+                Json { metric: "VolumeWriteThroughput", stat: "sum", label: "Write Throughput", unit: "bytes" },
+                Json { metric: "VolumeReadOps", stat: "sum", label: "Read Ops", unit: "ops" },
+                Json { metric: "VolumeWriteOps", stat: "sum", label: "Write Ops", unit: "ops" },
+                Json { metric: "VolumeThrottledIOs", stat: "sum", label: "Throttled I/Os", unit: "ops" }
+            ]
+        }
+    }
+    if typeId == "load-balancer" {
+        return Json {
+            namespace: "oci_lbaas",
+            specs: [
+                Json { metric: "httpRequests", stat: "sum", label: "HTTP Requests", unit: "requests" },
+                Json { metric: "activeConnections", stat: "mean", label: "Active Connections", unit: "connections" },
+                Json { metric: "bytesReceived", stat: "sum", label: "Bytes Received", unit: "bytes" },
+                Json { metric: "bytesSent", stat: "sum", label: "Bytes Sent", unit: "bytes" },
+                Json { metric: "peakBandwidth", stat: "max", label: "Peak Bandwidth", unit: "Mbps" },
+                Json { metric: "unhealthyBackendServers", stat: "max", label: "Unhealthy Backends", unit: "" }
+            ]
+        }
+    }
+    if typeId == "bucket" {
+        return Json {
+            namespace: "oci_objectstorage",
+            specs: [
+                Json { metric: "StoredBytes", stat: "max", label: "Stored Bytes", unit: "bytes" },
+                Json { metric: "ObjectCount", stat: "max", label: "Object Count", unit: "objects" }
+            ]
+        }
+    }
+    if typeId == "autonomous-database" {
+        return Json {
+            namespace: "oci_autonomous_database",
+            specs: [
+                Json { metric: "CpuUtilization", stat: "mean", label: "CPU Utilization", unit: "%" },
+                Json { metric: "StorageUtilization", stat: "mean", label: "Storage Utilization", unit: "%" },
+                Json { metric: "Sessions", stat: "mean", label: "Sessions", unit: "sessions" },
+                Json { metric: "ECPUsAllocated", stat: "max", label: "ECPUs Allocated", unit: "ECPU" },
+                Json { metric: "ExecuteCount", stat: "sum", label: "Executions", unit: "" },
+                Json { metric: "QueryLatency", stat: "mean", label: "Query Latency", unit: "ms" },
+                Json { metric: "FailedConnections", stat: "sum", label: "Failed Connections", unit: "" }
+            ]
+        }
+    }
+    if typeId == "oke-cluster" {
+        return Json {
+            namespace: "oci_oke",
+            specs: [
+                Json { metric: "APIServerRequestCount", stat: "sum", label: "API Server Requests", unit: "requests" },
+                Json { metric: "UnschedulablePods", stat: "max", label: "Unschedulable Pods", unit: "pods" }
+            ]
+        }
+    }
+    return jsonValue(null)
+}
+
+export func intervalFor(windowMs: number) string {
+    if windowMs <= 6 * 3600000 { return "1m" }
+    if windowMs <= 3 * 86400000 { return "5m" }
+    if windowMs <= 30 * 86400000 { return "1h" }
+    return "1d"
+}
+
+export func dimensionFilter(name: string, value: string) string {
+    escaped := replace(value, "\"", "\\\"")
+    return name + " = \"" + escaped + "\""
+}
+
+func runMetricQuery(
+    apiCfg: Json,
+    http: HttpHostServices,
+    target: Json,
+    spec: Json,
+    filter: string,
+    interval: string,
+    startMs: number,
+    endMs: number
+) Json {
+    metric := spec.text("metric")
+    stat := spec.text("stat")
+    res := ociRequest(apiCfg, http, Json {
+        service: "telemetry",
+        region: target.text("region"),
+        method: "POST",
+        path: "/20180401/metrics/actions/summarizeMetricsData",
+        query: Json { compartmentId: target.text("compartmentId") },
+        body: Json {
+            namespace: target.text("namespace"),
+            query: metric + "[" + interval + "]{" + filter + "}." + stat + "()",
+            startTime: isoFromMillis(startMs),
+            endTime: isoFromMillis(endMs),
+            resolution: interval
+        }
+    })
+    if !res.flag("ok") { return jsonValue(null) }
+    streams := res.get("data")
+    if streams.kind() != "array" { return jsonValue(null) }
+
+    byTime := dict<number[]>()
+    var timestamps: number[] = []
+    for stream in streams.list() {
+        for p in stream.rows("aggregatedDatapoints") {
+            t := isoMillis(p.text("timestamp"))
+            v := p.get("value")
+            if !finite(t) || t <= 0 || v.kind() != "number" || !finite(v.asNum()) { continue }
+            tKey := "" + t
+            if !byTime.has(tKey) {
+                byTime.put(tKey, [v.asNum()])
+                timestamps.push(t)
+            } else {
+                prev := byTime.getOr(tKey, [])
+                var next: number[] = []
+                for x in prev { next.push(x) }
+                next.push(v.asNum())
+                byTime.put(tKey, next)
+            }
+        }
+    }
+    if timestamps.length == 0 { return jsonValue(null) }
+    orderedTs := sorted(timestamps, (a: number, b: number) => a < b ? -1 : (a > b ? 1 : 0))
+    var points: Json[] = []
+    for timestamp in orderedTs {
+        vals := byTime.getOr("" + timestamp, [])
+        var total = 0
+        var hi = vals[0]
+        for v in vals {
+            total = total + v
+            hi = max(hi, v)
+        }
+        val := stat == "mean" ? total / vals.length : (stat == "max" ? hi : total)
+        points.push(Json { timestamp, value: val })
+    }
+    return Json {
+        label: spec.text("label"),
+        unit: spec.text("unit"),
+        points
+    }
+}
+
+func runAllSpecs(
+    apiCfg: Json,
+    http: HttpHostServices,
+    target: Json,
+    filter: string,
+    interval: string,
+    startMs: number,
+    endMs: number
+) Json[] {
+    var out: Json[] = []
+    for spec in target.rows("specs") {
+        s := runMetricQuery(apiCfg, http, target, spec, filter, interval, startMs, endMs)
+        if s.kind() == "object" { out.push(s) }
+    }
+    return out
+}
+
+export func fetchSeries(apiCfg: Json, http: HttpHostServices, target: Json, timeRange: Json) Json[] {
+    var endMs = now()
+    if timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" {
+        endMs = timeRange.num("endMs")
+    }
+    var startMs = endMs - defaultMetricWindowMs()
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" {
+        startMs = timeRange.num("startMs")
+    }
+    interval := intervalFor(endMs - startMs)
+    series := runAllSpecs(apiCfg, http, target, target.text("filter"), interval, startMs, endMs)
+    if series.length == 0 && target.text("fallbackFilter") != "" {
+        return runAllSpecs(apiCfg, http, target, target.text("fallbackFilter"), interval, startMs, endMs)
+    }
+    return series
+}

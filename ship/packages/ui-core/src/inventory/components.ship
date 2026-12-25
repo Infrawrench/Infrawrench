@@ -1,0 +1,68 @@
+// CycloneDX components contain public metadata and stable references only.
+import { includes } from "std/collections"
+import { findMatches } from "std/regex"
+import { join, toLower } from "std/str"
+
+func slug(value: string) string {
+    var words: string[] = []
+    for part in findMatches("[a-z0-9]+","",toLower(value)).list() { words.push(part.at(0).asText()) }
+    return join(words,"-")
+}
+
+func primitiveFor(entry: Json, usage: string) string {
+    if entry.text("primitive") != "" { return entry.text("primitive") }
+    if !entry.present() { return "unknown" }
+    if usage == "key-exchange" { return "key-agree" }
+    if usage == "encryption" { return "pke" }
+    if includes(["signature","certificate","ssh-host-key","ssh-user-key"],usage) { return "signature" }
+    return "unknown"
+}
+
+func functionsFor(primitive: string, usage: string) string[] {
+    if usage == "library" { return ["unknown"] }
+    if primitive == "signature" { return usage == "certificate" ? ["verify"] : ["sign","verify"] }
+    if includes(["pke","block-cipher","stream-cipher","ae"],primitive) { return ["decrypt","encrypt"] }
+    if primitive == "kem" { return ["decapsulate","encapsulate"] }
+    if primitive == "key-agree" || primitive == "combiner" { return ["keyderive","keygen"] }
+    if primitive == "hash" || primitive == "xof" { return ["digest"] }
+    if primitive == "mac" { return ["tag"] }
+    if primitive == "kdf" { return ["keyderive"] }
+    return usage == "stored-key" ? ["keygen"] : ["unknown"]
+}
+
+export func algorithmComponent(row: Json, entry: Json) Json {
+    usage := row.text("usage")
+    name := row.text("label")
+    primitive := primitiveFor(entry,usage)
+    ref := "crypto/algorithm/" + slug(name) + (entry.text("primitive") == "" ? "-" + primitive : "")
+    var properties = Json { primitive, cryptoFunctions: functionsFor(primitive,usage) }
+    if entry.text("cbomFamily") != "" { properties = properties.set("algorithmFamily",entry.text("cbomFamily")) }
+    if entry.text("parameterSet") != "" {
+        properties = properties.set("parameterSetIdentifier",entry.text("parameterSet"))
+    } else if row.text("keySize") != "" && includes(["rsa","dsa","dh","symmetric"],entry.text("family")) {
+        properties = properties.set("parameterSetIdentifier",row.text("keySize"))
+    }
+    if entry.text("cbomCurve") != "" { properties = properties.set("ellipticCurve",entry.text("cbomCurve")) }
+    if entry.get("classicalSecurityBits").present() { properties = properties.set("classicalSecurityLevel",entry.get("classicalSecurityBits")) }
+    if entry.get("nistQuantumSecurityLevel").present() { properties = properties.set("nistQuantumSecurityLevel",entry.get("nistQuantumSecurityLevel")) }
+    else if entry.text("status") == "vulnerable" { properties = properties.set("nistQuantumSecurityLevel",0) }
+    var details = Json { assetType: "algorithm", algorithmProperties: properties }
+    if entry.text("oid") != "" { details = details.set("oid",entry.text("oid")) }
+    return Json { type: "cryptographic-asset", "bom-ref": ref, name, cryptoProperties: details }
+}
+
+export func isKey(usage: string) bool {
+    return includes(["ssh-host-key","ssh-user-key","stored-key"],usage)
+}
+
+export func keyComponent(row: Json, ref: string) Json {
+    fingerprint := row.get("detail").text("fingerprint")
+    var props = Json { type: fingerprint == "" ? "key" : "public-key",
+        relatedCryptographicAssets: [Json { type: "algorithm", ref }] }
+    if row.num("keySize") > 0 { props = props.set("size",row.num("keySize")) }
+    hex := findMatches("^sha256:([0-9a-f]{64})$","",fingerprint).at(0).at(1).asText()
+    if hex != "" { props = props.set("fingerprint",Json { alg: "SHA-256", content: hex }) }
+    details := Json { assetType: "related-crypto-material", relatedCryptoMaterialProperties: props }
+    return Json { type: "cryptographic-asset", "bom-ref": "crypto/key/" + row.text("key"),
+        name: row.text("label") + (fingerprint == "" ? " key" : " public key"), cryptoProperties: details }
+}

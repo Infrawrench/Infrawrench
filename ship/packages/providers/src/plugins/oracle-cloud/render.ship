@@ -1,0 +1,346 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, startsWith, endsWith, substring } from "std/str"
+import { fixed } from "std/math"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultMetricWindowMs } from "./metrics"
+import { parseBucketExternalId } from "./listers"
+
+export func statusOf(state: string) string {
+    s := toUpper(state)
+    if includes(["RUNNING", "AVAILABLE", "ACTIVE", "ASSIGNED", "ATTACHED", "OK"], s) {
+        return "healthy"
+    }
+    if includes(["STOPPED", "INACTIVE", "SHUTOFF"], s) {
+        return "unknown"
+    }
+    if includes(["FAILED", "FAULTY", "UNAVAILABLE", "INACCESSIBLE", "CRITICAL", "RESTORE_FAILED"], s) {
+        return "error"
+    }
+    if includes(["TERMINATING", "DELETING", "WARNING", "AVAILABLE_NEEDS_ATTENTION", "NEEDS_ATTENTION"], s) {
+        return "degraded"
+    }
+    if endsWith(s, "ING") || includes(["PROVISIONING", "SCALE_IN_PROGRESS", "BACKUP_IN_PROGRESS", "MAINTENANCE_IN_PROGRESS"], s) {
+        return "provisioning"
+    }
+    return "info"
+}
+
+func consoleLink(resource: Json) string {
+    id := resource.text("externalId")
+    fields := resource.get("fields")
+    region := fields.text("region")
+    q := region != "" ? "?region=" + encodeUrlComponent(region) : ""
+    rtId := resource.text("resourceTypeId")
+    if rtId == "instance" { return "https://cloud.oracle.com/compute/instances/" + id + q }
+    if rtId == "boot-volume" { return "https://cloud.oracle.com/block-storage/boot-volumes/" + id + q }
+    if rtId == "block-volume" { return "https://cloud.oracle.com/block-storage/volumes/" + id + q }
+    if rtId == "vcn" { return "https://cloud.oracle.com/networking/vcns/" + id + q }
+    if rtId == "load-balancer" { return "https://cloud.oracle.com/networking/load-balancers/" + id + q }
+    if rtId == "autonomous-database" { return "https://cloud.oracle.com/db/adbs/" + id + q }
+    if rtId == "oke-cluster" { return "https://cloud.oracle.com/containers/clusters/" + id + q }
+    if rtId == "compartment" { return "https://cloud.oracle.com/identity/compartments/" + id }
+    if rtId == "budget" { return "https://cloud.oracle.com/usage/budgets/" + id }
+    if rtId == "bucket" {
+        parsed := parseBucketExternalId(id)
+        r := parsed.text("region")
+        name := parsed.text("name")
+        ns := fields.text("namespace")
+        return "https://cloud.oracle.com/object-storage/buckets/" + ns + "/" + name + "/objects?region=" + encodeUrlComponent(r)
+    }
+    return ""
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func lifecycleActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    status := toUpper(fields.text("status"))
+    rtId := resource.text("resourceTypeId")
+    if rtId == "instance" {
+        if status == "STOPPED" {
+            return [makeAction("Start", "START", "", "Start requested.", false)]
+        }
+        if status != "RUNNING" { return [] }
+        billed := fields.flag("billedWhenStopped")
+        stopNote := billed ? "This shape keeps billing for compute while stopped." : "Compute billing pauses while stopped; the boot volume keeps billing."
+        return [
+            makeAction(
+                "Stop",
+                "SOFTSTOP",
+                "Shut this instance down gracefully? OCI waits up to 15 minutes for the OS, then powers off. " + stopNote,
+                "Stop requested.",
+                false
+            ),
+            makeAction("Reboot", "SOFTRESET", "Reboot this instance gracefully?", "Reboot requested.", false),
+            makeAction(
+                "Force stop",
+                "STOP",
+                "Power this instance off immediately, without shutting the OS down? " + stopNote,
+                "Stop requested.",
+                true
+            ),
+            makeAction(
+                "Reset",
+                "RESET",
+                "Hard reset this instance? Unsaved data in memory is lost.",
+                "Reset requested.",
+                true
+            )
+        ]
+    }
+    if rtId == "autonomous-database" {
+        if status == "STOPPED" {
+            return [makeAction("Start", "start", "", "Start requested.", false)]
+        }
+        if status != "AVAILABLE" { return [] }
+        return [
+            makeAction(
+                "Stop",
+                "stop",
+                "Stop this database? Compute billing pauses; storage keeps billing.",
+                "Stop requested.",
+                false
+            ),
+            makeAction(
+                "Restart",
+                "restart",
+                "Restart this database? Open sessions are disconnected.",
+                "Restart requested.",
+                false
+            )
+        ]
+    }
+    return []
+}
+
+func formatMoney(amount: number, currency: string) string {
+    formatted := numberText(amount, "en-US", currency, -1, -1)
+    if formatted != "" { return formatted }
+    return fixed(amount, 2) + " " + currency
+}
+
+func tenancySections(resource: Json) Json[] {
+    fields := resource.get("fields")
+    var sections: Json[] = []
+
+    mtdRaw := fields.text("_mtd")
+    if mtdRaw != "" {
+        mtd := readJson(mtdRaw)
+        if mtd.kind() == "object" {
+            curr := mtd.text("currency") != "" ? mtd.text("currency") : "USD"
+            var kvItems: Json[] = [
+                Json { key: "Spend so far", value: formatMoney(mtd.num("spent"), curr) }
+            ]
+            if mtd.get("forecast").kind() == "number" {
+                kvItems.push(Json {
+                    key: "OCI month-end forecast",
+                    value: formatMoney(mtd.num("forecast"), curr)
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "This month",
+                children: [Json { kind: "key-value-list", items: kvItems }]
+            })
+        }
+    }
+
+    commRaw := fields.text("_commitments")
+    if commRaw != "" {
+        commitments := readJson(commRaw)
+        if commitments.kind() == "array" && commitments.list().length > 0 {
+            var rows: Json[] = []
+            for c in commitments.list() {
+                curr := c.text("currency") != "" ? c.text("currency") : "USD"
+                grantedText := c.get("granted").kind() == "number" ? formatMoney(c.num("granted"), curr) : ""
+                exp := c.text("expiresAt")
+                ends := exp != "" ? substring(exp, 0, 10) : ""
+                rows.push(Json {
+                    cells: Json {
+                        line: c.text("label"),
+                        remaining: formatMoney(c.num("remaining"), curr),
+                        granted: grantedText,
+                        ends
+                    }
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Subscription commitments",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "line", label: "Commitment" },
+                            Json { key: "remaining", label: "Remaining" },
+                            Json { key: "granted", label: "Committed" },
+                            Json { key: "ends", label: "Ends" }
+                        ],
+                        rows
+                    }
+                ]
+            })
+        }
+    }
+
+    carbonRaw := fields.text("_carbon")
+    if carbonRaw != "" {
+        carbon := readJson(carbonRaw)
+        if carbon.kind() == "object" && carbon.rows("rows").length > 0 {
+            var total = 0
+            var rows: Json[] = []
+            for r in carbon.rows("rows") {
+                t := r.num("tonnes")
+                total = total + t
+                rows.push(Json {
+                    cells: Json {
+                        service: r.text("service"),
+                        tonnes: fixed(t, 4)
+                    }
+                })
+            }
+            calcLabel := carbon.text("method") == "POWER_BASED" ? "power-based" : "spend-based"
+            sections.push(Json {
+                kind: "section",
+                title: "Carbon emissions this month (reported by OCI)",
+                children: [
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: fixed(total, 4) + " t CO2e, location-based, " + calcLabel + " calculation"
+                    },
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "service", label: "Service" },
+                            Json { key: "tonnes", label: "t CO2e" }
+                        ],
+                        rows
+                    }
+                ]
+            })
+        }
+    }
+
+    return sections
+}
+
+export func renderDetail(resource: Json, resourceTypes: Json[]) Json {
+    rawFields := resource.get("fields")
+    var publicFields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !startsWith(k, "_") {
+                publicFields = publicFields.set(k, rawFields.get(k))
+            }
+        }
+    }
+    rtId := resource.text("resourceTypeId")
+    statusRaw := publicFields.text("status") != "" ? publicFields.text("status") : publicFields.text("health")
+    status := statusOf(statusRaw)
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(publicFields, resourceTypes, rtId)
+                }
+            ]
+        }
+    ]
+
+    rawOutputs := resource.get("resolvedOutputs")
+    var nonEmptyOutputs = Json {}
+    if rawOutputs.kind() == "object" {
+        for k in rawOutputs.keys() {
+            if rawOutputs.text(k) != "" {
+                nonEmptyOutputs = nonEmptyOutputs.set(k, rawOutputs.get(k))
+            }
+        }
+    }
+    if nonEmptyOutputs.keys().length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Outputs",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledOutputItems(nonEmptyOutputs, resourceTypes, rtId)
+                }
+            ]
+        })
+    }
+    if rtId == "tenancy" {
+        for s in tenancySections(resource) { sections.push(s) }
+    }
+
+    var headerActions: Json[] = []
+    for a in lifecycleActions(resource) { headerActions.push(a) }
+    link := consoleLink(resource)
+    if link != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open in OCI Console",
+            action: Json { "type": "open-url", url: link }
+        })
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    regionOrHome := publicFields.text("region") != "" ? publicFields.text("region") : publicFields.text("homeRegion")
+    subtitle := joinSubtitle([
+        resourceTypeDisplayName(resourceTypes, rtId),
+        regionOrHome,
+        publicFields.text("compartmentName")
+    ])
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status },
+        sections,
+        headerActions
+    }
+    if rtId == "bucket" && resource.text("externalId") != "" {
+        schema = schema.set("storageBrowser", Json { bucketName: resource.text("externalId") })
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricWindowMs())
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    fields := resource.get("fields")
+    statusRaw := fields.text("status") != "" ? fields.text("status") : fields.text("health")
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(statusRaw)
+        }
+    }
+}

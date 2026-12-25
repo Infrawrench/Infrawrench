@@ -1,0 +1,280 @@
+import { jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { openExternalUrl } from "std/app"
+import { splitOrEmpty } from "std/str"
+import { loadSettingsRawJson, settingsApiDelete, settingsApiPut } from "@infrawrench/ship-ui-core/settings-api"
+import { ownershipPatch, ticketRef } from "./ownershipData"
+
+struct Candidate {
+    id: string
+    label: string
+}
+
+func choicesForOwner(members: string, record: string) Candidate[] {
+    var choices: Candidate[] = []
+    owner := jsonField(record,"ownerUserId")
+    var found = false
+    for member in jsonSubArray(members,"members") {
+        user := jsonField(member,"userId")
+        if user == owner { found = true }
+        choices.push(Candidate { id: user, label: jsonField(member,"name") })
+    }
+    if owner != "" && !found {
+        name := jsonField(record,"ownerName")
+        email := jsonField(record,"ownerEmail")
+        label := name != "" ? name : (email != "" ? email : "Former member")
+        choices.push(Candidate { id: owner, label: label + " (no longer a member)" })
+    }
+    return choices
+}
+
+func ticketLink(record: string) string {
+    url := jsonField(record,"ticketUrl")
+    if url == "" { return "" }
+    return ticketRef(url).encode()
+}
+
+func OwnershipContext(services: string[], managed: string[], open: (path: string, title: string) => void) {
+    return (
+        <div class="flex flex-col">
+            {services.length > 0 ? (
+                <div class="mb-3 flex flex-wrap items-center gap-2 text-sm">
+                    <span class="text-on-surface-secondary">{services.length == 1 ? "Service:" : "Services:"}</span>
+                    {services.map((service) => (
+                        <button class="text-info hover:underline" onClick={() => { open("/services?service=" + encodeUrlComponent(jsonField(service,"id")),"Services") }}>
+                            {jsonField(service,"name") + (jsonField(service,"tier") == "" ? "" : " (Tier " + jsonField(service,"tier") + ")")}
+                        </button>
+                    ))}
+                </div>
+            ) : null}
+            {managed.length > 0 ? (
+                <div class="mb-3 flex flex-wrap items-center gap-2 text-sm">
+                    <span class="text-on-surface-secondary">Managed by</span>
+                    {managed.map((link) => (
+                        <button class="text-info hover:underline" title={jsonField(link,"address") + " in the workspace " + jsonField(link,"workspace")}
+                            onClick={() => {
+                                url := jsonField(link,"url")
+                                if splitOrEmpty(url,"://")[0] == "https" { openExternalUrl(url) }
+                            }}>
+                            {jsonField(link,"repository") + " (" + (jsonField(link,"rootPath") == "" ? "repository root" : jsonField(link,"rootPath")) + ")"}
+                        </button>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Ownership(org: string, token: string, scope: string, rid: string, name: string, open: (path: string, title: string) => void) {
+    var current = ""
+    var epoch = 0
+    var loaded = false
+    var failure = ""
+    var problem = ""
+    var busy = false
+    var saved = false
+    var removing = false
+    var record = ""
+    var link = ""
+    var members = ""
+    var services: string[] = []
+    var managed: string[] = []
+    var owner = ""
+    var team = ""
+    var purpose = ""
+    var ticket = ""
+    if current != scope {
+        current = scope
+        epoch = epoch + 1
+        generation := epoch
+        loaded = false
+        busy = false
+        saved = false
+        removing = false
+        record = ""
+        members = ""
+        services = []
+        managed = []
+        failure = ""
+        problem = ""
+        link = ""
+        owner = ""
+        team = ""
+        purpose = ""
+        ticket = ""
+        key := encodeUrlComponent(rid)
+        spawn (() => {
+            response := loadSettingsRawJson(org,token,"/ownership/resource?resourceId=" + key)
+            if generation != epoch { return }
+            kind := jsonFieldKind(response,"ownership")
+            data := jsonField(response,"ownership")
+            if kind == "null" || (kind == "object" && jsonField(data,"resourceId") == rid) {
+                record = data
+                owner = jsonField(data,"ownerUserId")
+                team = jsonField(data,"ownerLabel")
+                purpose = jsonField(data,"purpose")
+                ticket = jsonField(data,"ticketUrl")
+                address := ticketLink(data)
+                if generation != epoch { return }
+                link = address
+            } else {
+                message := jsonField(response,"error")
+                failure = message == "" ? "Invalid resource response." : message
+            }
+            loaded = true
+        })()
+        spawn (() => {
+            options := loadSettingsRawJson(org,token,"/ownership/members")
+            if generation == epoch { members = options }
+        })()
+        spawn (() => {
+            rows := loadSettingsRawJson(org,token,"/services/for-resources?ids=" + key)
+            if generation == epoch { services = jsonSubArray(jsonField(rows,"services"),rid) }
+        })()
+        spawn (() => {
+            iac := loadSettingsRawJson(org,token,"/iac/resource?resourceId=" + key)
+            if generation == epoch { managed = jsonSubArray(iac,"managedBy") }
+        })()
+    }
+
+    dirty := owner != jsonField(record,"ownerUserId") || team != jsonField(record,"ownerLabel") || purpose != jsonField(record,"purpose") || ticket != jsonField(record,"ticketUrl")
+    choices := choicesForOwner(members,record)
+    return (
+        <div class="flex flex-col">
+            <OwnershipContext services={services} managed={managed} open={open} />
+            {!loaded ? (
+                <span role="status" class="p-4 text-sm text-on-surface-faint">Loading ownership…</span>
+            ) : failure != "" ? (
+                <div class="p-4 flex gap-2 text-sm text-danger">
+                    <span role="alert">{"Couldn’t load ownership: " + failure}</span>
+                    <button class="underline" onClick={() => { current = "" }}>Retry</button>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-4 p-4">
+                    <div class="flex flex-col">
+                        <h3 class="text-sm font-semibold text-on-surface">Ownership</h3>
+                        <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">Who to ask about this resource, and why it exists. Alerts about it go to the owner as well as the org.</span>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Owner</span>
+                        <select id="owner-member" ariaLabel="Owner" value={owner} disabled={busy || removing}
+                            class="rounded-lg border border-border bg-surface-raised shadow-card px-3 py-2 text-sm text-on-surface"
+                            onChange={(v: string) => { owner = v; saved = false; problem = "" }}>
+                            <option value="">No owner</option>
+                            {choices.map((choice) => (<option value={choice.id}>{choice.label}</option>))}
+                        </select>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">Alerts about this resource are delivered to this person as well as to the org.</span>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <div class="flex gap-1 text-xs">
+                            <span class="font-medium text-on-surface-secondary">Or a team</span>
+                            <span class="text-on-surface-faint">(optional)</span>
+                        </div>
+                        <input id="owner-label" ariaLabel="Or a team" value={team} disabled={busy || removing} placeholder="Platform team" maxLength={120}
+                            class="rounded-lg border border-border bg-surface-raised shadow-card px-3 py-2 text-sm text-on-surface"
+                            onInput={(v: string) => { team = v; saved = false; problem = "" }} />
+                        <span class="text-xs text-on-surface-faint whitespace-normal">{"Shown as the owner, but alerts can't be sent to it. Set a person above to receive alerts."}</span>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Purpose</span>
+                        <textarea id="owner-purpose" ariaLabel="Purpose" rows={3} value={purpose} disabled={busy || removing} placeholder="Staging load tests for the checkout rewrite" maxLength={500}
+                            class="h-19.5 rounded-lg border border-border bg-surface-raised shadow-card px-3 py-2 text-sm text-on-surface"
+                            onInput={(v: string) => { purpose = v; saved = false; problem = "" }} />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Ticket</span>
+                        <input id="owner-ticket" ariaLabel="Ticket" type="url" value={ticket} disabled={busy || removing} placeholder="https://linear.app/acme/issue/ENG-482" maxLength={500}
+                            class="rounded-lg border border-border bg-surface-raised shadow-card px-3 py-2 text-sm text-on-surface"
+                            onInput={(v: string) => { ticket = v; saved = false; problem = "" }} />
+                        {jsonField(link,"href") != "" ? (
+                            <button class="self-start text-xs text-on-surface-tertiary underline hover:text-on-surface" onClick={() => { openExternalUrl(jsonField(link,"href")) }}>
+                                {"Open " + jsonField(link,"label")}
+                            </button>
+                        ) : null}
+                    </div>
+                    {problem != "" ? (<span class="text-sm text-danger whitespace-normal" role="alert">{problem}</span>) : null}
+                    {saved && !dirty ? (<span role="status" class="text-sm text-on-surface-secondary">{record != "" ? "Ownership saved." : "Ownership cleared."}</span>) : null}
+                    <div class="flex items-center gap-2">
+                        <button disabled={busy || !dirty} class="rounded-lg border border-border bg-surface-raised shadow-card px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50"
+                            onClick={() => {
+                                if busy || !dirty { return }
+                                busy = true
+                                saved = false
+                                problem = ""
+                                generation := epoch
+                                body := Json { resourceId: rid, ownerUserId: owner, ownerLabel: team, purpose, ticketUrl: ticket }.encode()
+                                spawn (() => {
+                                    form := ownershipPatch(body).encode()
+                                    if generation != epoch { return }
+                                    if jsonFieldKind(form,"body") != "object" {
+                                        problem = jsonField(form,"error")
+                                        busy = false
+                                        return
+                                    }
+                                    response := settingsApiPut(org,token,"/ownership",jsonField(form,"body"))
+                                    if generation != epoch { return }
+                                    if jsonField(response,"error") != "" {
+                                        problem = jsonField(response,"error")
+                                    } else if response == "null" || jsonField(response,"resourceId") == rid {
+                                        updated := response == "null" ? "" : response
+                                        address := ticketLink(updated)
+                                        if generation != epoch { return }
+                                        record = updated
+                                        owner = jsonField(updated,"ownerUserId")
+                                        team = jsonField(updated,"ownerLabel")
+                                        purpose = jsonField(updated,"purpose")
+                                        ticket = jsonField(updated,"ticketUrl")
+                                        link = address
+                                        saved = true
+                                    } else { problem = "Couldn’t confirm the ownership change." }
+                                    busy = false
+                                })()
+                            }}>{busy ? "Saving…" : "Save"}</button>
+                        {dirty ? (
+                            <button disabled={busy} class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface"
+                                onClick={() => {
+                                    owner = jsonField(record,"ownerUserId")
+                                    team = jsonField(record,"ownerLabel")
+                                    purpose = jsonField(record,"purpose")
+                                    ticket = jsonField(record,"ticketUrl")
+                                    problem = ""
+                                }}>Discard changes</button>
+                        ) : record != "" ? (
+                            <div class="ml-auto flex items-center gap-2">
+                                {removing ? (
+                                    <div class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                                        <span>{"Remove the ownership record for " + name + "?"}</span>
+                                        <button disabled={busy} class="rounded-lg px-3 py-1.5 hover:text-on-surface" onClick={() => { removing = false }}>Cancel</button>
+                                    </div>
+                                ) : null}
+                                <button disabled={busy} class="rounded-lg px-3 py-1.5 text-sm text-on-surface-tertiary hover:text-danger" onClick={() => {
+                                    if busy { return }
+                                    if !removing { removing = true; return }
+                                    busy = true
+                                    saved = false
+                                    problem = ""
+                                    generation := epoch
+                                    spawn (() => {
+                                        result := settingsApiDelete(org,token,"/ownership?resourceId=" + encodeUrlComponent(rid))
+                                        if generation != epoch { return }
+                                        busy = false
+                                        removing = false
+                                        problem = jsonField(result,"error")
+                                        if problem == "" {
+                                            record = ""
+                                            owner = ""
+                                            team = ""
+                                            purpose = ""
+                                            ticket = ""
+                                            link = ""
+                                        }
+                                    })()
+                                }}>{removing ? "Confirm removal" : "Remove"}</button>
+                            </div>
+                        ) : null}
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

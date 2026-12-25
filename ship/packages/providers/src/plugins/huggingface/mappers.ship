@@ -1,0 +1,452 @@
+import { jsonValue, jsonQuote } from "std/json"
+import { join, len, substring, startsWith, indexOf, replace, trimEndChars } from "std/str"
+import { min, max, fixed } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { routerBase } from "./http"
+
+export func pluginId() string {
+    return "huggingface"
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    createdAt: string,
+    resolvedOutputs: Json
+) Json {
+    timestamp := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        externalId,
+        fields,
+        resolvedOutputs: resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func hfExternalIdOf(resourceId: string, accountId: string, typeId: string) string {
+    prefix := accountId + ":" + typeId + ":"
+    if startsWith(resourceId, prefix) {
+        return substring(resourceId, len(prefix), len(resourceId))
+    }
+    marker := ":" + typeId + ":"
+    at := indexOf(resourceId, marker)
+    if at >= 0 {
+        return substring(resourceId, at + len(marker), len(resourceId))
+    }
+    return resourceId
+}
+
+export func priceFor(vendors: Json, endpoint: Json) Json {
+    if vendors.kind() != "object" { return jsonValue(null) }
+    vendor := endpoint.get("provider").text("vendor")
+    region := endpoint.get("provider").text("region")
+    instType := endpoint.get("compute").text("instanceType")
+    instSize := endpoint.get("compute").text("instanceSize")
+    for v in vendors.rows("vendors") {
+        if v.text("name") != vendor { continue }
+        for r in v.rows("regions") {
+            if r.text("name") != region { continue }
+            for c in r.rows("computes") {
+                if c.text("instanceType") == instType && c.text("instanceSize") == instSize {
+                    if c.get("pricePerHour").kind() == "number" {
+                        return c.get("pricePerHour")
+                    }
+                }
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func pickableComputes(vendors: Json, vendor: string, region: string) Json[] {
+    if vendors.kind() != "object" { return [] }
+    for v in vendors.rows("vendors") {
+        if v.text("name") != vendor { continue }
+        for r in v.rows("regions") {
+            if r.text("name") != region { continue }
+            var out: Json[] = []
+            for c in r.rows("computes") {
+                st := c.text("status")
+                if c.text("id") != "" && st != "not_available" && st != "deprecated" {
+                    out.push(c)
+                }
+            }
+            return out
+        }
+    }
+    return []
+}
+
+export func computeLabel(c: Json) string {
+    numAcc := c.num("numAccelerators")
+    count := numAcc > 1 ? "" + numAcc + "× " : ""
+    arch := c.text("architecture") != "" ? c.text("architecture") : (c.text("instanceType") != "" ? c.text("instanceType") : "?")
+    sz := c.text("instanceSize") != "" ? c.text("instanceSize") : "x1"
+    return count + arch + " (" + sz + ")"
+}
+
+export func computeDescription(c: Json) string {
+    var parts: string[] = []
+    if c.num("numCpus") > 0 { parts.push("" + c.num("numCpus") + " vCPU") }
+    if c.num("memoryGb") > 0 { parts.push("" + c.num("memoryGb") + " GB RAM") }
+    if c.num("gpuMemoryGb") > 0 { parts.push("" + c.num("gpuMemoryGb") + " GB VRAM") }
+    if c.get("pricePerHour").kind() == "number" {
+        parts.push("$" + fixed(c.num("pricePerHour"), 3) + "/h")
+    }
+    st := c.text("status")
+    if st != "" && st != "available" {
+        parts.push(replace(st, "_", " "))
+    }
+    return join(parts, " · ")
+}
+
+export func containerName(image: Json) string {
+    if image.kind() != "object" { return "" }
+    keys := image.keys()
+    if keys.length == 0 { return "" }
+    k := keys[0]
+    if k == "huggingface" { return "Hugging Face Inference Toolkit" }
+    if k == "huggingfaceNeuron" { return "Hugging Face Inference Toolkit (Neuron)" }
+    if k == "tgi" { return "Text Generation Inference" }
+    if k == "tgiNeuron" { return "Text Generation Inference (Neuron)" }
+    if k == "tei" { return "Text Embeddings Inference" }
+    if k == "llamacpp" { return "llama.cpp" }
+    if k == "vLLM" { return "vLLM" }
+    if k == "vLLMOmni" { return "vLLM Omni" }
+    if k == "vLLMNeuron" { return "vLLM (Neuron)" }
+    if k == "sGLang" { return "SGLang" }
+    if k == "hfServe" { return "HF Serve" }
+    if k == "custom" { return "Custom container" }
+    return k
+}
+
+export func repoUrl(kind: string, repoId: string) string {
+    prefix := kind == "model" ? "" : kind + "s/"
+    return "https://huggingface.co/" + prefix + repoId
+}
+
+func gatedValue(gated: Json) string {
+    s := gated.asText()
+    if s == "auto" || s == "manual" { return s }
+    return "off"
+}
+
+export func mapEndpoint(accountId: string, endpoint: Json, vendors: Json, namespace: string) Json {
+    name := endpoint.text("name")
+    status := endpoint.get("status")
+    url := status.text("url")
+    compute := endpoint.get("compute")
+    scaling := compute.get("scaling")
+    model := endpoint.get("model")
+    provider := endpoint.get("provider")
+    price := priceFor(vendors, endpoint)
+
+    var tagList: string[] = []
+    for t in endpoint.rows("tags") { tagList.push(t.asText()) }
+
+    msg := status.text("errorMessage") != "" ? status.text("errorMessage") : status.text("message")
+    scaleToZero := scaling.get("scaleToZeroTimeout").present() ? scaling.get("scaleToZeroTimeout") : jsonValue("")
+    priceField := price.kind() == "number" ? price : jsonValue("")
+
+    fields := Json {
+        name,
+        namespace,
+        state: status.text("state"),
+        repository: model.text("repository"),
+        revision: model.text("revision"),
+        task: model.text("task"),
+        framework: model.text("framework"),
+        container: containerName(model.get("image")),
+        vendor: provider.text("vendor"),
+        region: provider.text("region"),
+        accelerator: compute.text("accelerator"),
+        instanceType: compute.text("instanceType"),
+        instanceSize: compute.text("instanceSize"),
+        minReplica: scaling.get("minReplica").kind() == "number" ? scaling.num("minReplica") : 0,
+        maxReplica: scaling.get("maxReplica").kind() == "number" ? scaling.num("maxReplica") : 0,
+        scaleToZeroTimeout: scaleToZero,
+        "type": endpoint.text("type"),
+        tags: join(tagList, ", "),
+        url,
+        readyReplica: status.get("readyReplica").kind() == "number" ? status.num("readyReplica") : 0,
+        targetReplica: status.get("targetReplica").kind() == "number" ? status.num("targetReplica") : 0,
+        pricePerHour: priceField,
+        message: msg,
+        createdBy: status.get("createdBy").text("name"),
+        createdAt: status.text("createdAt"),
+        updatedAt: status.text("updatedAt"),
+        lastUsedAt: status.text("lastUsedAt"),
+        inferenceMetrics: status.flag("inferenceMetricsEnabled")
+    }
+    var outputs = Json { name }
+    if url != "" {
+        outputs = outputs.set("url", jsonValue(url))
+        outputs = outputs.set("chatCompletionsUrl", jsonValue(trimEndChars(url, "/") + "/v1/chat/completions"))
+    }
+    return makeInstance(accountId, "hf-inference-endpoint", name, name, fields, status.text("createdAt"), outputs)
+}
+
+export func mapRepo(accountId: string, kind: string, repo: Json) Json {
+    repoId := repo.text("id")
+    typeId := kind == "model" ? "hf-model" : "hf-dataset"
+    var fields = Json {
+        repoId,
+        visibility: repo.flag("private") ? "private" : "public",
+        gated: gatedValue(repo.get("gated")),
+        disabled: repo.flag("disabled"),
+        downloads: repo.get("downloads").kind() == "number" ? repo.num("downloads") : 0,
+        likes: repo.get("likes").kind() == "number" ? repo.num("likes") : 0,
+        usedStorage: repo.get("usedStorage").kind() == "number" ? repo.num("usedStorage") : 0,
+        lastModified: repo.text("lastModified"),
+        createdAt: repo.text("createdAt")
+    }
+    if kind == "model" {
+        fields = fields.set("pipelineTag", jsonValue(repo.text("pipeline_tag")))
+        fields = fields.set("libraryName", jsonValue(repo.text("library_name")))
+    }
+    outputs := Json { repoId, url: repoUrl(kind, repoId) }
+    return makeInstance(accountId, typeId, repoId, repoId, fields, repo.text("createdAt"), outputs)
+}
+
+export func mapSpace(accountId: string, repo: Json) Json {
+    repoId := repo.text("id")
+    runtime := repo.get("runtime")
+    subdomain := repo.text("subdomain")
+    appUrl := subdomain != "" ? "https://" + subdomain + ".hf.space" : ""
+    title := repo.get("cardData").text("title")
+    sleepVal := runtime.get("gcTimeout").present() ? runtime.get("gcTimeout") : jsonValue("")
+
+    fields := Json {
+        repoId,
+        visibility: repo.flag("private") ? "private" : "public",
+        sdk: repo.text("sdk"),
+        stage: runtime.text("stage"),
+        hardware: runtime.get("hardware").text("current"),
+        requestedHardware: runtime.get("hardware").text("requested"),
+        sleepTimeSeconds: sleepVal,
+        storage: runtime.text("storage"),
+        errorMessage: runtime.text("errorMessage"),
+        subdomain,
+        likes: repo.get("likes").kind() == "number" ? repo.num("likes") : 0,
+        usedStorage: repo.get("usedStorage").kind() == "number" ? repo.num("usedStorage") : 0,
+        lastModified: repo.text("lastModified"),
+        createdAt: repo.text("createdAt")
+    }
+    var outputs = Json { repoId, url: repoUrl("space", repoId) }
+    if appUrl != "" { outputs = outputs.set("appUrl", jsonValue(appUrl)) }
+    return makeInstance(accountId, "hf-space", repoId, title != "" ? title : repoId, fields, repo.text("createdAt"), outputs)
+}
+
+export func commandLine(command: Json[], argsList: Json[]) string {
+    var parts: string[] = []
+    for c in command {
+        p := c.asText()
+        parts.push(testPattern("[\\s\"'$]", "", p) ? jsonQuote(p) : p)
+    }
+    for a in argsList {
+        p := a.asText()
+        parts.push(testPattern("[\\s\"'$]", "", p) ? jsonQuote(p) : p)
+    }
+    return join(parts, " ")
+}
+
+export func mapJob(accountId: string, job: Json) Json {
+    id := job.text("id")
+    img := job.text("dockerImage")
+    sp := job.text("spaceId")
+    imgOrSpace := img != "" ? img : sp
+    shortId := substring(id, 0, min(len(id), 12))
+    displayName := imgOrSpace != "" ? shortId + " · " + imgOrSpace : id
+    status := job.get("status")
+    msg := status.text("message") != "" ? status.text("message") : status.text("cancelReason")
+    timeoutVal := job.get("timeout").present() ? job.get("timeout") : jsonValue("")
+    runSecs := job.get("durations").get("runningSecs").present() ? job.get("durations").get("runningSecs") : jsonValue("")
+
+    fields := Json {
+        jobId: id,
+        stage: status.text("stage"),
+        message: msg,
+        dockerImage: img,
+        spaceId: sp,
+        command: commandLine(job.rows("command"), job.rows("arguments")),
+        flavor: job.text("flavor"),
+        timeoutSeconds: timeoutVal,
+        runningSecs: runSecs,
+        createdBy: job.get("createdBy").text("name"),
+        createdAt: job.text("createdAt"),
+        startedAt: job.text("startedAt"),
+        finishedAt: job.text("finishedAt")
+    }
+    return makeInstance(accountId, "hf-job", id, displayName, fields, job.text("createdAt"), Json { jobId: id })
+}
+
+export func mapScheduledJob(accountId: string, job: Json, namespace: string) Json {
+    id := job.text("id")
+    spec := job.get("jobSpec")
+    img := spec.text("dockerImage") != "" ? spec.text("dockerImage") : spec.text("spaceId")
+    labelTarget := img != "" ? img : id
+    displayName := job.text("schedule") + " · " + labelTarget
+    lastJob := job.get("status").get("lastJob")
+
+    fields := Json {
+        scheduledJobId: id,
+        namespace,
+        schedule: job.text("schedule"),
+        suspended: job.flag("suspend"),
+        suspendReason: job.text("suspendReason"),
+        concurrency: job.flag("concurrency"),
+        dockerImage: img,
+        command: commandLine(spec.rows("command"), []),
+        flavor: spec.text("flavor"),
+        lastJobId: lastJob.text("id"),
+        lastRunAt: lastJob.text("at"),
+        nextRunAt: job.get("status").text("nextJobRunAt"),
+        createdAt: job.text("createdAt")
+    }
+    return makeInstance(accountId, "hf-scheduled-job", id, displayName, fields, job.text("createdAt"), Json { scheduledJobId: id })
+}
+
+export func mapProviderModel(accountId: string, model: Json) Json {
+    id := model.text("id")
+    providers := model.rows("providers")
+    var liveNames: string[] = []
+    var hasIn = false
+    var minIn = 0
+    var hasOut = false
+    var minOut = 0
+    var hasCtx = false
+    var maxCtx = 0
+
+    for p in providers {
+        pName := p.text("provider")
+        if pName == "" || p.text("status") == "offline" { continue }
+        liveNames.push(pName)
+        pricing := p.get("pricing")
+        if pricing.get("input").kind() == "number" {
+            v := pricing.num("input")
+            minIn = !hasIn ? v : min(minIn, v)
+            hasIn = true
+        }
+        if pricing.get("output").kind() == "number" {
+            v := pricing.num("output")
+            minOut = !hasOut ? v : min(minOut, v)
+            hasOut = true
+        }
+        if p.get("context_length").kind() == "number" {
+            v := p.num("context_length")
+            maxCtx = !hasCtx ? v : max(maxCtx, v)
+            hasCtx = true
+        }
+    }
+
+    var inMods: string[] = []
+    for m in model.get("architecture").rows("input_modalities") { inMods.push(m.asText()) }
+    var outMods: string[] = []
+    for m in model.get("architecture").rows("output_modalities") { outMods.push(m.asText()) }
+
+    createdAt := model.get("created").kind() == "number" && model.num("created") > 0
+        ? isoFromMillis(model.num("created") * 1000)
+        : ""
+
+    fields := Json {
+        modelId: id,
+        ownedBy: model.text("owned_by"),
+        inputModalities: join(inMods, ", "),
+        outputModalities: join(outMods, ", "),
+        providers: join(liveNames, ", "),
+        providerCount: liveNames.length,
+        cheapestInput: hasIn ? jsonValue(minIn) : jsonValue(""),
+        cheapestOutput: hasOut ? jsonValue(minOut) : jsonValue(""),
+        maxContextLength: hasCtx ? jsonValue(maxCtx) : jsonValue(""),
+        providerDetails: model.get("providers").kind() == "array" ? model.get("providers").encode() : "[]"
+    }
+    return makeInstance(accountId, "hf-provider-model", id, id, fields, createdAt, Json {
+        modelId: id,
+        baseUrl: routerBase()
+    })
+}
+
+export func mapServiceAccount(accountId: string, sa: Json) Json {
+    id := sa.text("_id")
+    name := sa.text("name")
+    username := sa.text("user")
+    displayName := name != "" ? name : (username != "" ? username : id)
+    tokCount := sa.get("accessTokens").kind() == "array" ? jsonValue(sa.rows("accessTokens").length) : jsonValue("")
+
+    fields := Json {
+        serviceAccountId: id,
+        name,
+        username,
+        description: sa.text("description"),
+        email: sa.text("email"),
+        tokenCount: tokCount,
+        createdAt: sa.text("createdAt")
+    }
+    return makeInstance(accountId, "hf-service-account", id, displayName, fields, sa.text("createdAt"), Json {
+        username
+    })
+}
+
+export func mapMemberToken(accountId: string, token: Json) Json {
+    id := token.text("_id")
+    owner := token.get("owner").text("name")
+    disp := token.text("displayName")
+    last4 := token.text("last4")
+    second := disp != "" ? disp : (last4 != "" ? "…" + last4 : id)
+    var nameParts: string[] = []
+    if owner != "" { nameParts.push(owner) }
+    if second != "" { nameParts.push(second) }
+
+    fields := Json {
+        tokenId: id,
+        displayName: disp,
+        owner,
+        role: token.text("role"),
+        last4,
+        status: token.get("authorization").text("status"),
+        createdAt: token.text("createdAt"),
+        lastUsedAt: token.text("lastUsedAt")
+    }
+    return makeInstance(accountId, "hf-member-token", id, join(nameParts, " · "), fields, token.text("createdAt"), Json {})
+}
+
+export func mapWebhook(accountId: string, hook: Json) Json {
+    id := hook.text("id")
+    var watchedList: string[] = []
+    for w in hook.rows("watched") {
+        watchedList.push(w.text("type") + ":" + w.text("name"))
+    }
+    var domainList: string[] = []
+    for d in hook.rows("domains") { domainList.push(d.asText()) }
+
+    job := hook.get("job")
+    jobTarget := job.kind() == "object"
+        ? "Job: " + (job.text("dockerImage") != "" ? job.text("dockerImage") : job.text("spaceId"))
+        : ""
+    target := hook.text("url") != "" ? hook.text("url") : jobTarget
+
+    disVal := hook.get("disabled")
+    disabledStr := (!disVal.present() || (disVal.kind() == "boolean" && !disVal.asBool())) ? "" : disVal.asText()
+
+    fields := Json {
+        webhookId: id,
+        url: target,
+        watched: join(watchedList, ", "),
+        domains: join(domainList, ", "),
+        disabled: disabledStr,
+        hasSecret: hook.flag("hasSecret"),
+        lastTriggerAt: hook.text("lastTriggerAt")
+    }
+    return makeInstance(accountId, "hf-webhook", id, target != "" ? target : id, fields, "", Json { webhookId: id })
+}

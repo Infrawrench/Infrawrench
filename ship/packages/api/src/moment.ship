@@ -1,0 +1,386 @@
+import { httpJson, HttpReply } from "std/http"
+import { jsonValue } from "std/json"
+import { compareText, dict, sorted } from "std/collections"
+import { asciiUpper, endsWith, join, replace, split, substring, trim } from "std/str"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { eprintln } from "std/io"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, timeOrNull } from "./auth"
+import { FoundRows, findRows } from "./found"
+import { viewOf } from "./cost_rows"
+import { isTrue } from "./team"
+
+// Everything that happened around one moment: what changed, who did it, what
+// the providers had wrong and what it cost, side by side. One feed failing
+// leaves the others standing.
+
+const FEED_CAP = 300
+const WIDEST_MINUTES = 4320
+
+struct Span {
+    from: number
+    to: number
+}
+
+struct Feed {
+    events: Json[]
+    truncated: bool
+    problem: string
+}
+
+func empty() Feed {
+    var none: Json[] = []
+    return Feed { events: none, truncated: false, problem: "" }
+}
+
+func inside(iso: Json, span: Span) bool {
+    if !iso.present() { return false }
+    at := isoMillis(iso.asText())
+    return at >= span.from && at <= span.to
+}
+
+func or(row: Json, column: string) Json { return row.text(column) != "" ? row.get(column) : jsonValue(null) }
+
+// Rows in the window, newest first. `where` uses $2 and $3 for its bounds.
+func rowsIn(ctx: RouteContext, orgId: string, span: Span, sql: string) FoundRows {
+    return findRows(ctx.db, sql + " LIMIT " + (FEED_CAP + 1), [jsonValue(orgId), jsonValue(isoFromMillis(span.from)), jsonValue(isoFromMillis(span.to))])
+}
+
+func eventsFrom(read: FoundRows, make: (row: Json) => Json[]) Feed {
+    var out: Json[] = []
+    var i = 0
+    for i < read.rows.length && i < FEED_CAP {
+        for e in make(read.rows[i]) { out.push(e) }
+        i = i + 1
+    }
+    return Feed { events: out, truncated: read.rows.length > FEED_CAP, problem: read.problem }
+}
+
+func changedFields(diff: Json) string {
+    var names: string[] = []
+    if diff.kind() == "array" {
+        for d in diff.list() { names.push(d.text("field")) }
+    }
+    if names.length == 0 { return "Changed" }
+    var shown: string[] = []
+    for n in names { if shown.length < 3 { shown.push(n) } }
+    return join(shown, ", ") + (names.length > 3 ? " and " + (names.length - 3) + " more" : "")
+}
+
+func changeEvent(row: Json) Json[] {
+    kind := row.text("change_kind")
+    verb := kind == "created" ? "appeared" : (kind == "deleted" ? "disappeared" : "changed")
+    scheduled := row.text("origin") == "schedule"
+    said := changedFields(jsonColumn(row, "diff"))
+    detail := kind == "updated" ? jsonValue(said + (scheduled ? ", via sleep/wake schedule" : "")) : (scheduled ? jsonValue("via sleep/wake schedule") : jsonValue(null))
+    return [Json {
+        id: "changes:" + row.text("id"),
+        feed: "changes",
+        kind: "change." + kind,
+        timestamp: timeOrNull(row, "created_at"),
+        title: row.text("display_name") + " " + verb,
+        detail,
+        severity: kind == "deleted" ? "warning" : "info",
+        pluginId: row.get("plugin_id"),
+        accountId: row.get("account_id"),
+        accountName: or(row, "account_name"),
+        resourceId: row.get("resource_id"),
+        resourceTypeId: row.get("resource_type_id"),
+        resourceName: row.get("display_name"),
+        link: Json { kind: "resource", id: row.get("resource_id") }
+    }]
+}
+
+func impactRank(impact: string) number {
+    return match impact {
+        "critical" => 0,
+        "major" => 1,
+        "minor" => 2,
+        "maintenance" => 3,
+        _ => 4,
+    }
+}
+
+func compareIncidents(a: Json, b: Json) number {
+    doneA := a.text("resolvedAt") != "" ? 1 : 0
+    doneB := b.text("resolvedAt") != "" ? 1 : 0
+    if doneA != doneB { return doneA - doneB }
+    worse := impactRank(a.text("impact")) - impactRank(b.text("impact"))
+    return worse != 0 ? worse : compareText(b.text("startedAt"), a.text("startedAt"))
+}
+
+struct Incidents {
+    spans: Json[]
+    problem: string
+}
+
+// Incidents under way in the window, at the providers this organization uses.
+func incidentsIn(ctx: RouteContext, orgId: string, span: Span, nowMs: number) Incidents {
+    cutoff := nowMs - max(nowMs - span.from, 0) - 60000
+    read := findRows(
+        ctx.db,
+        "SELECT * FROM provider_status_incidents WHERE plugin_id IN (SELECT plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL) AND (resolved_at IS NULL OR resolved_at >= $2) ORDER BY CASE WHEN resolved_at IS NULL THEN 0 ELSE 1 END, started_at DESC LIMIT 50",
+        [jsonValue(orgId), jsonValue(isoFromMillis(cutoff))]
+    )
+    var spans: Json[] = []
+    for row in read.rows {
+        started := timeOrNull(row, "started_at")
+        resolved := timeOrNull(row, "resolved_at")
+        if !started.present() || isoMillis(started.asText()) > span.to { continue }
+        if resolved.present() && isoMillis(resolved.asText()) < span.from { continue }
+        plugin := installedPlugin(row.text("plugin_id"))
+        var name = row.text("plugin_id")
+        if plugin != null { name = plugin.manifest.text("displayName") }
+        spans.push(Json { id: row.get("id"), pluginId: row.get("plugin_id"), pluginName: name, title: row.get("title"), impact: row.get("impact"), startedAt: started, resolvedAt: resolved, url: or(row, "url") })
+    }
+    return Incidents { spans: sorted(spans, compareIncidents), problem: read.problem }
+}
+
+func incidentFeed(found: Incidents, span: Span) Feed {
+    var out: Json[] = []
+    for s in found.spans {
+        impact := s.text("impact")
+        link := Json { kind: "incident", id: s.get("id"), url: s.get("url") }
+        if inside(s.get("startedAt"), span) {
+            out.push(Json {
+                id: "statusIncidents:" + s.text("id") + ":started",
+                feed: "statusIncidents",
+                kind: "incident.started",
+                timestamp: s.get("startedAt"),
+                title: s.text("pluginName") + " incident started: " + s.text("title"),
+                detail: impact == "maintenance" ? "Scheduled maintenance" : "Impact: " + impact,
+                severity: impact == "critical" ? "critical" : (impact == "minor" || impact == "maintenance" ? "info" : "warning"),
+                pluginId: s.get("pluginId"),
+                link
+            })
+        }
+        if inside(s.get("resolvedAt"), span) {
+            out.push(Json {
+                id: "statusIncidents:" + s.text("id") + ":resolved",
+                feed: "statusIncidents",
+                kind: "incident.resolved",
+                timestamp: s.get("resolvedAt"),
+                title: s.text("pluginName") + " incident resolved: " + s.text("title"),
+                detail: jsonValue(null),
+                severity: "info",
+                pluginId: s.get("pluginId"),
+                link
+            })
+        }
+    }
+    return Feed { events: out, truncated: false, problem: found.problem }
+}
+
+func money(cents: number, currency: string) string {
+    shown := numberText(cents / 100, "en-US", currency, -1, -1)
+    return shown != "" ? shown : numberText(cents / 100, "en-US", "", 2, 2) + " " + currency
+}
+
+func anomalyEvent(row: Json) Json[] {
+    fresh := row.text("kind") == "new_source"
+    return [Json {
+        id: "costAnomalies:" + row.text("id"),
+        feed: "costAnomalies",
+        kind: "anomaly." + row.text("kind"),
+        timestamp: timeOrNull(row, "detected_at"),
+        title: (fresh ? "New spend source detected: " : "Cost spike detected: ") + row.text("dimension_key"),
+        detail: money(row.num("actual_amount_cents"), row.text("currency")) + " on " + row.text("day") + " vs " + money(row.num("baseline_amount_cents"), row.text("currency")) + " baseline (by " + row.text("dimension") + ")",
+        severity: "warning",
+        link: Json { kind: "costs" }
+    }]
+}
+
+func runEvents(row: Json, span: Span) Json[] {
+    var out: Json[] = []
+    name := row.text("workflow_name") != "" ? row.text("workflow_name") : "(deleted workflow)"
+    status := row.text("status")
+    link := Json { kind: "workflow-run", id: row.get("id"), parentId: row.get("workflow_id") }
+    started := timeOrNull(row, "started_at")
+    finished := timeOrNull(row, "finished_at")
+    if inside(started, span) {
+        out.push(Json { id: "workflowRuns:" + row.text("id") + ":started", feed: "workflowRuns", kind: "workflow-run.started", timestamp: started, title: "Workflow \"" + name + "\" started", detail: "Trigger: " + row.text("trigger_source"), severity: "info", link })
+    }
+    if inside(finished, span) && status != "running" && status != "pending" {
+        outcome := status == "success" ? "succeeded" : (status == "canceled" ? "canceled" : "failed")
+        out.push(Json { id: "workflowRuns:" + row.text("id") + ":finished", feed: "workflowRuns", kind: "workflow-run." + outcome, timestamp: finished, title: "Workflow \"" + name + "\" " + (outcome == "canceled" ? "was canceled" : outcome), detail: jsonValue(null), severity: outcome == "failed" ? "critical" : "info", link })
+    }
+    return out
+}
+
+func saidAction(action: string) string {
+    parts := split(action, ".")
+    if parts.length < 2 || parts[0] == "" || parts[1] == "" { return action }
+    entity := replace(replace(parts[0], "_", " "), "-", " ")
+    verb := match parts[1] {
+        "create" => "created",
+        "update" => "updated",
+        "delete" => "deleted",
+        "end" => "ended",
+        _ => parts[1],
+    }
+    return asciiUpper(substring(entity, 0, 1)) + substring(entity, 1, entity.length) + " " + verb
+}
+
+func auditEvent(row: Json) Json[] {
+    action := row.text("action")
+    actor := row.text("user_name") != "" ? row.text("user_name") : (row.text("user_email") != "" ? row.text("user_email") : "API key")
+    return [Json {
+        id: "audit:" + row.text("id"),
+        feed: "audit",
+        kind: "audit." + action,
+        timestamp: timeOrNull(row, "created_at"),
+        title: saidAction(action),
+        detail: actor + (row.text("entity_id") != "" ? ", " + row.text("entity_type") + " " + row.text("entity_id") : ""),
+        severity: endsWith(action, ".delete") || endsWith(action, ".end") ? "warning" : "info",
+        link: Json { kind: "audit" }
+    }]
+}
+
+func freezeEvents(row: Json, span: Span) Json[] {
+    var out: Json[] = []
+    link := Json { kind: "freeze", id: row.get("id") }
+    starts := timeOrNull(row, "starts_at")
+    ends := timeOrNull(row, "ends_at")
+    if inside(starts, span) {
+        out.push(Json { id: "freezes:" + row.text("id") + ":started", feed: "freezes", kind: "freeze.started", timestamp: starts, title: "Change freeze started: " + row.text("name"), detail: or(row, "reason"), severity: "info", link })
+    }
+    if inside(ends, span) {
+        out.push(Json { id: "freezes:" + row.text("id") + ":ended", feed: "freezes", kind: "freeze.ended", timestamp: ends, title: "Change freeze ended: " + row.text("name"), detail: isTrue(row, "active") ? jsonValue(null) : jsonValue("Ended early"), severity: "info", link })
+    }
+    return out
+}
+
+// The last time an alert went out, which is all that is kept about it.
+func sentFeed(ctx: RouteContext, orgId: string, span: Span, table: string, feed: string, event: Json) Feed {
+    read := findRows(ctx.db, "SELECT last_notified_at FROM " + table + " WHERE organization_id = $1", [jsonValue(orgId)])
+    var out: Json[] = []
+    for row in read.rows {
+        at := timeOrNull(row, "last_notified_at")
+        if inside(at, span) { out.push(Json { id: feed + ":" + orgId + ":" + isoMillis(at.asText()), feed, timestamp: at, severity: "info" }.merge(event)) }
+    }
+    return Feed { events: out, truncated: false, problem: read.problem }
+}
+
+struct Source {
+    name: string
+    permission: string
+}
+
+func sources() Source[] {
+    return [
+        Source { name: "changes", permission: "resources:read" },
+        Source { name: "statusIncidents", permission: "resources:read" },
+        Source { name: "costAnomalies", permission: "costs:read" },
+        Source { name: "workflowRuns", permission: "workflows:read" },
+        Source { name: "audit", permission: "audit:read" },
+        Source { name: "freezes", permission: "freezes:read" },
+        Source { name: "driftAlerts", permission: "resources:read" },
+        Source { name: "expiryAlerts", permission: "resources:read" }
+    ]
+}
+
+func load(ctx: RouteContext, orgId: string, name: string, span: Span, incidents: Incidents) Feed {
+    return match name {
+        "changes" => eventsFrom(rowsIn(ctx, orgId, span, "SELECT c.*, a.display_name AS account_name FROM resource_changes c LEFT JOIN accounts a ON a.id = c.account_id WHERE c.organization_id = $1 AND c.created_at >= $2 AND c.created_at <= $3 ORDER BY c.created_at DESC"), changeEvent),
+        "statusIncidents" => incidentFeed(incidents, span),
+        // Anomalies are worked out over the whole organization's spend, so
+        // somebody limited to part of it gets none.
+        "costAnomalies" => viewOf(ctx, orgId).layers.length > 0 ? empty() : eventsFrom(rowsIn(ctx, orgId, span, "SELECT * FROM cost_anomalies WHERE organization_id = $1 AND detected_at >= $2 AND detected_at <= $3 ORDER BY detected_at DESC"), anomalyEvent),
+        "workflowRuns" => eventsFrom(rowsIn(ctx, orgId, span, "SELECT r.id, r.workflow_id, r.status, r.trigger_source, r.started_at, r.finished_at, w.name AS workflow_name FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id WHERE r.organization_id = $1 AND ((r.started_at >= $2 AND r.started_at <= $3) OR (r.finished_at >= $2 AND r.finished_at <= $3)) ORDER BY r.created_at DESC"), (row: Json) => runEvents(row, span)),
+        "audit" => eventsFrom(rowsIn(ctx, orgId, span, "SELECT l.id, l.action, l.entity_type, l.entity_id, l.created_at, u.display_name AS user_name, u.email AS user_email FROM audit_logs l LEFT JOIN users u ON u.id = l.user_id WHERE l.organization_id = $1 AND l.created_at >= $2 AND l.created_at <= $3 ORDER BY l.created_at DESC"), auditEvent),
+        "freezes" => eventsFrom(rowsIn(ctx, orgId, span, "SELECT * FROM change_freezes WHERE organization_id = $1 AND ((starts_at >= $2 AND starts_at <= $3) OR (ends_at >= $2 AND ends_at <= $3)) ORDER BY starts_at DESC"), (row: Json) => freezeEvents(row, span)),
+        "driftAlerts" => sentFeed(ctx, orgId, span, "org_drift_alert_settings", name, Json { kind: "drift-alert.sent", title: "Drift alert delivered", detail: "The org's most recent drift digest; see the change timeline for its contents", link: Json { kind: "changes" } }),
+        _ => sentFeed(ctx, orgId, span, "org_expiry_settings", name, Json { kind: "expiry-alert.sent", title: "Expiry alert delivered", detail: "The org's most recent expiry scan notified; see Expiring for current deadlines", link: Json { kind: "expiring" } }),
+    }
+}
+
+// A time without an offset is taken as UTC, so one link means one window
+// everywhere. -1 when it isn't a time.
+func momentMillis(raw: string) number {
+    bare := testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?$", "", trim(raw))
+    at := isoMillis(bare ? trim(raw) + "Z" : raw)
+    return finite(at) ? at : -1
+}
+
+// The whole number a text starts with, or 0.
+func leadingNumber(raw: string) number {
+    var digits = ""
+    text := trim(raw)
+    var i = 0
+    for i < text.length && testPattern("^[0-9]$", "", substring(text, i, i + 1)) {
+        digits = digits + substring(text, i, i + 1)
+        i = i + 1
+    }
+    return digits != "" ? parseNumber(digits) : 0
+}
+
+func answer(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    var readable = false
+    for s in sources() { if hasPermission(ctx.principal, s.permission) { readable = true } }
+    if !readable { return jsonError(403, "Missing permission: resources:read") }
+    nowMs := currentMillis(ctx.services)
+    var at = nowMs
+    if ctx.req.queryParam("at") != "" {
+        at = momentMillis(ctx.req.queryParam("at"))
+        if at < 0 { return jsonError(400, "Invalid 'at' timestamp") }
+    }
+    var minutes = 60
+    if ctx.req.queryParam("window") != "" {
+        minutes = leadingNumber(ctx.req.queryParam("window"))
+        if minutes <= 0 { return jsonError(400, "Invalid 'window': expected a positive number of minutes") }
+    }
+    return httpJson(200, momentAround(ctx, orgId, at, minutes), Json {})
+}
+
+// What happened within `minutes` of a moment, as far as the caller may see.
+export func momentAround(ctx: RouteContext, orgId: string, at: number, wanted: number) Json {
+    minutes := min(WIDEST_MINUTES, max(1, floor(wanted)))
+    nowMs := currentMillis(ctx.services)
+    span := Span { from: at - minutes * 60000, to: at + minutes * 60000 }
+    var noSpans: Json[] = []
+    incidents := hasPermission(ctx.principal, "resources:read") ? incidentsIn(ctx, orgId, span, nowMs) : Incidents { spans: noSpans, problem: "" }
+    var feeds: Json[] = []
+    var events: Json[] = []
+    order := dict<number>()
+    for s in sources() {
+        order.put(s.name, feeds.length)
+        if !hasPermission(ctx.principal, s.permission) {
+            feeds.push(Json { feed: s.name, status: "omitted" })
+            continue
+        }
+        got := load(ctx, orgId, s.name, span, incidents)
+        if got.problem != "" {
+            eprintln("[moment] feed \"" + s.name + "\" failed to load: " + got.problem)
+            feeds.push(Json { feed: s.name, status: "error", error: "Feed unavailable" })
+            continue
+        }
+        for e in got.events { events.push(e) }
+        status := Json { feed: s.name, status: "ok" }
+        feeds.push(got.truncated ? status.set("truncated", true) : status)
+    }
+    inOrder := sorted(events, (a: Json, b: Json) => {
+        when := compareText(a.text("timestamp"), b.text("timestamp"))
+        if when != 0 { return when }
+        source := order.getOr(a.text("feed"), 99) - order.getOr(b.text("feed"), 99)
+        return source != 0 ? source : compareText(a.text("id"), b.text("id"))
+    })
+    return Json {
+        at: isoFromMillis(at),
+        from: isoFromMillis(span.from),
+        to: isoFromMillis(span.to),
+        windowMinutes: minutes,
+        generatedAt: isoFromMillis(nowMs),
+        feeds,
+        events: inOrder,
+        incidents: incidents.spans
+    }
+}
+
+export func momentRoutes() Route[] {
+    return [Route { method: "GET", pattern: "/api/org/:orgId/moment", auth: "org", permission: "", handler: (ctx: RouteContext) => answer(ctx) }]
+}

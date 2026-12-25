@@ -1,0 +1,89 @@
+import { liveResources, resourceSnapshot } from "@infrawrench/ship-providers/details"
+import { estimateDisplay } from "./estimate"
+import { readJson, jsonField, jsonArrayItems, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { routeParam, queryParam } from "std/router"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { localAccountDbPath, managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { loadSettingsRawJson, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import { orgRequest } from "../organization"
+import { resourceIdentity } from "./actions"
+import { graphView } from "../graph/view"
+import { localGraph } from "../GraphPanel"
+
+export func resourcePath(heading: string) string {
+    parent := jsonField(heading,"parentResourceId")
+    return "/resource/" + encodeUrlComponent(jsonField(heading,"accountId")) + "/" + encodeUrlComponent(jsonField(heading,"id")) + "?plugin=" + encodeUrlComponent(jsonField(heading,"pluginId")) + "&type=" + encodeUrlComponent(jsonField(heading,"resourceTypeId")) + (parent == "" ? "" : "&parent=" + encodeUrlComponent(parent))
+}
+
+export func resourceKey(path: string) string {
+    return routeParam("/resource/:accountId/:resourceId",path,"resourceId")
+}
+
+export func resourceDetail(oid: string, token: string, path: string, entry: ResourceRow, desktop: bool) string {
+    aid := routeParam("/resource/:accountId/:resourceId",path,"accountId")
+    rid := resourceKey(path)
+    if oid == "" {
+        live := managedAccount(aid)
+        if !desktop || (!live && entry.accountId == "") { return "" }
+        db := live ? localAccountDbPath() : infrawrenchDbPath()
+        input := Json {
+            path: db, accountId: aid, resourceId: rid, pluginId: queryParam(path,"plugin"),
+            resourceTypeId: queryParam(path,"type"), parentId: queryParam(path,"parent")
+        }
+        result := live ? liveResources(input) : resourceSnapshot(input)
+        return result.present() ? result.encode() : ""
+    }
+    account := loadSettingsRawJson(oid,token,"/accounts/" + encodeUrlComponent(aid) + "/detail")
+    if jsonField(jsonField(account,"account"),"id") != aid {
+        return jsonField(account,"error") == "" ? "{\"error\":\"Account not found\"}" : account
+    }
+    var plugin = queryParam(path,"plugin")
+    var kind = queryParam(path,"type")
+    if plugin == "" || kind == "" {
+        plugin = entry.pluginId
+        kind = entry.resourceTypeId
+    }
+    if kind == "" {
+        for definition in jsonSubArray(account,"resourceTypes") {
+            typeId := jsonField(definition,"id")
+            if typeId == "" || kind != "" { continue }
+            synced := orgRequest(oid,token,"POST","/accounts/" + encodeUrlComponent(aid) + "/sync-type/" + encodeUrlComponent(typeId),"")
+            for row in jsonArrayItems(synced) {
+                if jsonField(row,"id") == rid && jsonField(row,"resourceTypeId") == typeId {
+                    plugin = jsonField(row,"pluginId")
+                    kind = typeId
+                }
+            }
+        }
+    }
+    if plugin == "" || kind == "" { return "" }
+    parent := queryParam(path,"parent")
+    suffix := parent == "" ? "" : "&parentResourceId=" + encodeUrlComponent(parent)
+    address := "/resources/" + encodeUrlComponent(plugin) + "/" + encodeUrlComponent(kind) + "/detail?resourceId=" + encodeUrlComponent(rid) + "&accountId=" + encodeUrlComponent(aid) + suffix + "&includePeerPanes=false"
+    result := loadSettingsRawJson(oid,token,address)
+    if jsonField(result,"resourceId") != rid || jsonField(result,"accountId") != aid || jsonField(result,"pluginId") != plugin || jsonField(result,"resourceTypeId") != kind {
+        return jsonField(result,"error") == "" ? "" : result
+    }
+    return result
+}
+
+export func resourceEstimate(oid: string, token: string, path: string, detail: string) string {
+    body := "{" + resourceIdentity(path,detail) + "}"
+    result := settingsApiPost(oid,token,"/resources/cost-estimate",body)
+    if jsonField(result,"estimate") == "" && jsonField(result,"carbon") == "" { return "" }
+    return estimateDisplay(readJson(result)).encode()
+}
+
+export func neighborData(org: string, token: string, rid: string) string {
+    graph := org == "" ? localGraph() : loadSettingsRawJson(org,token,"/dependency-graph?resourceId=" + encodeUrlComponent(rid))
+    if jsonField(graph,"nodes") == "" || jsonField(graph,"edges") == "" { return "" }
+    task := spawn graphView(graph,Json { focus: rid })
+    result := task.result()
+    return jsonField(result,"dependsOn") != "" ? result : ""
+}
+
+export func neighborCount(model: string) number {
+    return jsonSubArray(model,"dependsOn").length + jsonSubArray(model,"dependedOnBy").length
+}

@@ -1,0 +1,142 @@
+import { jsonField, jsonSet } from "std/json"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { orgRequest } from "../organization"
+import { ShareDialog } from "../ShareDialog"
+import { efficiencyPath, efficiencyFolders, efficiencyModel } from "./model"
+import { EfficiencyFields } from "./Fields"
+import { EfficiencyFilters } from "./Filters"
+
+func prepare(org: string, token: string, report: string) string {
+    filters := orgRequest(org,token,"GET",efficiencyPath("") + "/options","")
+    folders := efficiencyFolders(org,token)
+    data := jsonSet(jsonSet("{}","report",report),"folders",folders)
+    if jsonField(filters,"error") == "" {
+        return efficiencyModel("draft",jsonSet(data,"options",filters))
+    }
+    return jsonSet(efficiencyModel("draft",data),"problem",filters)
+}
+
+func submit(org: string, token: string, id: string, draft: string, action: string) string {
+    if action == "delete" { return orgRequest(org,token,"DELETE",efficiencyPath(id),"") }
+    body := efficiencyModel("save",jsonSet("{}","draft",draft))
+    if jsonField(body,"error") != "" { return body }
+    return orgRequest(org,token,id == "" ? "POST" : "PUT",efficiencyPath(id),body)
+}
+
+export func EfficiencyDialog(org: string, token: string, instance: string, payload: string, changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    report := jsonField(payload,"report")
+    action := jsonField(payload,"action")
+    id := jsonField(report,"id")
+    deleting := action == "delete"
+    if action == "share" {
+        return <ShareDialog org={org} token={token} instance={instance} kind="kubernetes_efficiency_report" objectId={id} name={jsonField(report,"name")} onClose={() => { finish("cancel","") }} />
+    }
+    var owner = ""
+    var draft = ""
+    var options = ""
+    var warning = ""
+    var request = false
+    var reading = false
+    var commit = false
+    var busy = false
+    var issue = ""
+    var checked = ""
+    var problem = ""
+    var validation = 0
+    if owner != instance {
+        owner = instance
+        draft = ""
+        options = ""
+        request = !deleting
+        warning = ""
+        reading = false
+        commit = false
+        busy = false
+        issue = ""
+        checked = ""
+        problem = ""
+        validation = validation + 1
+    }
+    if request && !reading {
+        request = false
+        reading = true
+        warning = ""
+        spawn (() => {
+            data := prepare(org,token,report)
+            if owner != instance { return }
+            reading = false
+            if jsonField(data,"error") != "" {
+                warning = jsonField(data,"error")
+                return
+            }
+            warning = jsonField(jsonField(data,"problem"),"error")
+            options = jsonField(data,"options")
+            if draft == "" { draft = jsonField(data,"draft") }
+        })()
+    }
+    if draft != "" && checked != draft {
+        checked = draft
+        validation = validation + 1
+        issue = ""
+        problem = ""
+        if trim(jsonField(draft,"name")) == "" { problem = "Name the report." } else {
+            ticket := validation
+            sample := draft
+            spawn (() => {
+                sleep(140)
+                if ticket != validation { return }
+                test := efficiencyModel("save",jsonSet("{}","draft",sample))
+                if ticket == validation { problem = jsonField(test,"error") }
+            })()
+        }
+    }
+    disabled := busy || (!deleting && (problem != "" || draft == ""))
+    if commit {
+        commit = false
+        if !disabled {
+            busy = true
+            changeBusy(true)
+            issue = ""
+            value := draft
+            spawn (() => {
+                response := submit(org,token,id,value,action)
+                if owner != instance { return }
+                issue = jsonField(response,"error")
+                changeBusy(false)
+                busy = false
+                if issue == "" { finish(action,action == "delete" ? "" : jsonField(response,"id")) }
+            })()
+        }
+    }
+    title := deleting ? "Delete efficiency report" : action == "create" ? "New efficiency report" : "Edit efficiency report"
+    return (
+        <div class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center" role="dialog" ariaLabel={title} ariaModal>
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            <div class={"relative flex flex-col overflow-hidden rounded-xl border border-border-strong bg-surface-raised shadow-2xl max-w-[92%] " + (deleting ? "w-[432px]" : "w-[736px]")} percentHeight={deleting ? 24 : 85}>
+                <div class="shrink-0 border-b border-border px-5 py-3 text-sm font-semibold text-on-surface">{title}</div>
+                <div class="flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-4">
+                    {deleting ? (
+                        <span class="text-sm text-on-surface-secondary whitespace-normal">{"Delete the efficiency report \"" + jsonField(report,"name") + "\"?"}</span>
+                    ) : draft != "" ? (
+                        <div class="flex flex-col gap-4 shrink-0">
+                            <EfficiencyFields draft={draft} options={options} change={(data: string) => { if !busy { draft = data } }} />
+                            <EfficiencyFilters instance={instance} org={org} token={token} filters={jsonField(draft,"filters")} options={options}
+                                warning={warning} retry={() => { request = true }} change={(next: string) => { if !busy { draft = jsonSet(draft,"filters",next) } }} />
+                        </div>
+                    ) : warning != "" ? (
+                        <div role="alert" class="flex gap-2 text-sm text-danger">
+                            <span>{warning}</span><button class="underline" onClick={() => { request = true }}>Retry</button>
+                        </div>
+                    ) : (<span class="text-sm text-on-surface-faint">Loading…</span>)}
+                </div>
+                <div class="shrink-0 border-t border-border px-5 py-3 flex items-center gap-3">
+                    <span role="alert" class="text-xs text-danger flex-1 whitespace-normal">{issue != "" ? issue : problem}</span>
+                    <button class="px-2 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface" disabled={busy} onClick={() => { finish("cancel","") }}>Cancel</button>
+                    <button disabled={disabled} class={"rounded-md px-3 py-1.5 text-sm font-medium disabled:opacity-50 " + (deleting ? "bg-danger text-white" : "bg-accent text-on-accent")}
+                        onClick={() => { commit = true }}>{deleting ? (busy ? "Deleting…" : "Delete") : busy ? "Saving…" : action == "create" ? "Create report" : "Save"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,227 @@
+import { jsonValue } from "std/json"
+import { substring, len, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { withAiCostTags } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedApiGet } from "@infrawrench/ship-plugin-base/typed_api_client"
+
+func isUsageReportMetaField(key: string) bool {
+    return includes([
+        "currency",
+        "currency_symbol",
+        "date",
+        "end_date",
+        "next_month",
+        "previous_month",
+        "prices",
+        "start_date",
+        "vibe_usage"
+    ], key)
+}
+
+func finiteNum(val: Json) Json {
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        n := parseNumber(t)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+func nonEmptyText(val: Json) string {
+    return val.kind() == "string" ? val.asText() : ""
+}
+
+func filterPrices(prices: Json[], field: string, want: string) Json[] {
+    var kept: Json[] = []
+    for p in prices {
+        if p.text(field) == want { kept.push(p) }
+    }
+    return kept.length > 0 ? kept : prices
+}
+
+func priceOf(row: Json, modelKey: string, groupKey: string, prices: Json[]) Json {
+    metric := nonEmptyText(row.get("billing_metric"))
+    if metric == "" { metric = modelKey }
+    group := nonEmptyText(row.get("billing_group"))
+    if group == "" { group = groupKey }
+
+    var matches: Json[] = []
+    for p in prices {
+        if p.text("billing_metric") == metric && p.text("billing_group") == group {
+            matches.push(p)
+        }
+    }
+    eventType := nonEmptyText(row.get("event_type"))
+    if eventType != "" { matches = filterPrices(matches, "event_type", eventType) }
+    zone := nonEmptyText(row.get("api_zone"))
+    if zone == "" { zone = "global" }
+    matches = filterPrices(matches, "api_zone", zone)
+    tier := nonEmptyText(row.get("service_tier"))
+    if tier == "" { tier = "standard" }
+    matches = filterPrices(matches, "service_tier", tier)
+
+    if matches.length == 0 { return jsonValue(null) }
+    return finiteNum(matches[0].get("price"))
+}
+
+func pricedUsage(node: Json, prices: Json[], pathParts: string[]) Json {
+    var amount = 0
+    var priced = 0
+    var unpriced = 0
+
+    if node.kind() == "array" {
+        modelKey := pathParts.length >= 2 ? pathParts[pathParts.length - 2] : ""
+        groupKey := pathParts.length >= 1 ? pathParts[pathParts.length - 1] : ""
+        for row in node.list() {
+            if row.kind() != "object" { continue }
+            qPaid := finiteNum(row.get("value_paid"))
+            qty := qPaid.kind() == "number" ? qPaid : finiteNum(row.get("value"))
+            if qty.kind() == "number" && qty.asNum() == 0 { continue }
+            priceVal := priceOf(row, modelKey, groupKey, prices)
+            if qty.kind() != "number" || priceVal.kind() != "number" {
+                unpriced = unpriced + 1
+            } else {
+                amount = amount + qty.asNum() * priceVal.asNum()
+                priced = priced + 1
+            }
+        }
+        return Json { amount, priced, unpriced }
+    }
+
+    if node.kind() == "object" {
+        for key in node.keys() {
+            var nextPath: string[] = []
+            for seg in pathParts { nextPath.push(seg) }
+            nextPath.push(key)
+            part := pricedUsage(node.get(key), prices, nextPath)
+            amount = amount + part.num("amount")
+            priced = priced + part.num("priced")
+            unpriced = unpriced + part.num("unpriced")
+        }
+    }
+
+    return Json { amount, priced, unpriced }
+}
+
+func costOf(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return val
+    }
+    if val.kind() == "object" {
+        for key in ["cost", "total_cost", "amount", "total"] {
+            cand := val.get(key)
+            if cand.kind() == "number" && finite(cand.asNum()) {
+                return cand
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func monthStartsInRange(costRange: Json) Json[] {
+    var out: Json[] = []
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    if len(fromDate) < 10 || toDate == "" { return out }
+    startMs := isoMillis(fromDate + "T00:00:00Z")
+    if !finite(startMs) { return out }
+
+    yearNum := parseNumber(substring(fromDate, 0, 4))
+    monthNum := parseNumber(substring(fromDate, 5, 7))
+    if !finite(yearNum) || !finite(monthNum) { return out }
+
+    var y = yearNum
+    var m = monthNum
+    firstIso := isoFromMillis(utcMillis(y, m, 1))
+    firstDate := len(firstIso) >= 10 ? substring(firstIso, 0, 10) : ""
+    if firstDate < fromDate {
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+
+    var guard = 0
+    for guard < 60 {
+        curIso := isoFromMillis(utcMillis(y, m, 1))
+        date := len(curIso) >= 10 ? substring(curIso, 0, 10) : ""
+        if date == "" || date > toDate { break }
+        out.push(Json { year: y, month: m, date })
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+        guard = guard + 1
+    }
+    return out
+}
+
+export func mistralCostSetupErrorMessage() string {
+    return "Mistral reports usage and spend only through its Admin API, which is available on Enterprise plans. Add an Admin API key to this account to collect costs."
+}
+
+export func fetchMistralCostData(adminCfg: Json, hasAdmin: bool, http: HttpHostServices, costRange: Json) Json {
+    if !hasAdmin {
+        return Json {
+            ok: false,
+            isSetupError: true,
+            rows: [],
+            error: mistralCostSetupErrorMessage()
+        }
+    }
+
+    var rows: Json[] = []
+    for entry in monthStartsInRange(costRange) {
+        yearStr := "" + entry.num("year")
+        monthStr := "" + entry.num("month")
+        date := entry.text("date")
+        res := typedApiGet(adminCfg, http, "/admin/usage", Json { year: yearStr, month: monthStr })
+        if !res.flag("ok") {
+            return Json { ok: false, rows: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        currency := body.text("currency") != "" ? body.text("currency") : "USD"
+        prices := body.rows("prices")
+
+        var priced = 0
+        var unpriced = 0
+        if body.kind() == "object" {
+            for service in body.keys() {
+                if isUsageReportMetaField(service) { continue }
+                val := body.get(service)
+                stated := costOf(val)
+                usage := pricedUsage(val, prices, [])
+                if stated.kind() == "number" {
+                    priced = priced + 1
+                } else {
+                    priced = priced + usage.num("priced")
+                    unpriced = unpriced + usage.num("unpriced")
+                }
+                amount := stated.kind() == "number" ? stated.asNum() : usage.num("amount")
+                if amount != 0 {
+                    row := withAiCostTags(Json { date, service, currency, amount }, Json { provider: "mistral" })
+                    rows.push(row)
+                }
+            }
+        }
+        if unpriced > 0 && priced == 0 {
+            return Json {
+                ok: false,
+                rows: [],
+                error: "Mistral plugin: the usage report for " + substring(date, 0, 7) + " shows usage with no price to apply, so its cost cannot be worked out."
+            }
+        }
+    }
+
+    return Json { ok: true, rows }
+}

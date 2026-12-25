@@ -1,0 +1,34 @@
+import { jsonField, jsonSet } from "std/json"
+import { uuid } from "std/crypto"
+import { setText } from "../services/form"
+import { Policy } from "./Policy"
+
+export func AgentEditor(org: string, token: string, instance: string, target: string, busy: bool, changeBusy: (value: bool) => void, finish: (result: string) => void) {
+    var width = 1280
+    var height = 820
+    policy := jsonField(target,"kind") == "policy"
+    row := jsonField(target,"row")
+    name := jsonField(row,"name")
+    linked := jsonField(row,"linked") == "true"
+    title := policy ? "T3 Code policy" : linked ? "Delete \"" + name + "\"?" : "Delete agent \"" + name + "\"?"
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 flex items-center justify-center text-on-surface bg-black/60 backdrop-blur-sm"
+            onResize={(w: number, h: number) => { if w > 0 && h > 0 { if w != width { width = w } if h != height { height = h } } }}>
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("") } }} />
+            {policy ? (
+                <Policy org={org} token={token} instance={instance} target={target} width={width} height={height} busy={busy} changeBusy={changeBusy} finish={finish} />
+            ) : (
+                <div class="flex flex-col gap-4 w-[448px] max-w-94/100 overflow-hidden border border-border-strong rounded-xl p-5 bg-surface-raised shadow-2xl">
+                    <h2 class="text-sm font-semibold whitespace-normal">{title}</h2>
+                    <span class="text-sm text-on-surface-secondary whitespace-normal">
+                        {linked ? "This destroys its VM and revokes its link to this organization, with every agent it made." : "This destroys its VM and any work on it that hasn't been reconciled."}
+                    </span>
+                    <div class="flex justify-end gap-2">
+                        <button class="rounded px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken" onClick={() => { finish("") }}>Cancel</button>
+                        <button class="rounded px-3 py-1.5 text-sm text-danger border border-red-500/40 hover:bg-red-500/10" onClick={() => { finish(setText(jsonSet("{}","delete",row),"event",uuid())) }}>Delete</button>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

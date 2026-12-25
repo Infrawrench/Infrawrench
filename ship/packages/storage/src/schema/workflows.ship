@@ -1,0 +1,75 @@
+import { column, defaultNow, index, primaryKey, references, unique, uniqueIndex } from "std/orm"
+import { schema } from "std/sqlite"
+
+export struct Workflow {
+    [primaryKey] id: string
+    name: string
+    description?: string
+    source: string = ""
+    trigger: string = "{\"kind\":\"manual\"}"
+    metricDefs: string = "[]"
+    enabled: bool = true
+    nextRunAt?: string
+    lastRunAt?: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+    assignedSecretIds: string = "[]"
+}
+
+[index("workflow_runs_workflow_idx", "workflowId")]
+export struct WorkflowRun {
+    [primaryKey] id: string
+    [references(Workflow.id, "cascade")] workflowId: string
+    status: string = "pending"
+    triggerSource: string = "manual"
+    logs: string = "[]"
+    output?: string
+    error?: string
+    startedAt?: string
+    finishedAt?: string
+    durationMs?: number
+    cloudId?: string
+    syncVersion: number = 0
+    [defaultNow] createdAt: string
+}
+
+[uniqueIndex("workflow_metrics_workflow_key_idx", "workflowId", "key")]
+export struct WorkflowMetric {
+    [primaryKey] id: string
+    [references(Workflow.id, "cascade")] workflowId: string
+    key: string
+    label: string
+    [column("type")] metricType: string = "number"
+    unit?: string
+    value?: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+    [defaultNow] updatedAt: string
+}
+
+[unique("workflowId", "key")]
+export struct WorkflowPage {
+    [primaryKey] id: string
+    [references(Workflow.id, "cascade")] workflowId: string
+    key: string
+    [defaultNow] lastPagedAt: string
+    lastMessage?: string
+    [defaultNow] createdAt: string
+}
+
+export struct WorkflowSecret {
+    [primaryKey] id: string
+    [unique] name: string
+    encryptedValue?: string
+    valueIv?: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+}
+
+export func workflowTables() Json[] {
+    return schema<Workflow, WorkflowRun, WorkflowMetric, WorkflowPage, WorkflowSecret>()
+}

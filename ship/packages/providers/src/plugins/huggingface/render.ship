@@ -1,0 +1,890 @@
+import { jsonValue, readJson } from "std/json"
+import { join, toUpper, contains } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { formatBytes, joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./constants"
+import { sleepOptions, flavorOptions } from "./create_config"
+import { routerBase } from "./http"
+import { computeDescription, computeLabel, repoUrl } from "./mappers"
+
+func fmtLocaleNum(n: number) string {
+    return numberText(n, "en-US", "", -1, -1)
+}
+
+func dash(val: string) string {
+    return val != "" ? val : "—"
+}
+
+func parseJsonArray(raw: string) Json[] {
+    if raw == "" { return [] }
+    p := readJson(raw)
+    return p.kind() == "array" ? p.list() : []
+}
+
+func kvNode(pairs: Json[], copyableKeys: string[]) Json {
+    var items: Json[] = []
+    for pair in pairs {
+        k := pair.text("key")
+        v := pair.text("value")
+        var item = Json { key: k, value: dash(v) }
+        if includes(copyableKeys, k) && v != "" {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvPair(key: string, value: string) Json {
+    return Json { key, value }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, variant: "ghost", action: Json { "type": "open-url", url } }
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool, danger: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+export func endpointStatus(state: string) string {
+    if state == "running" { return "healthy" }
+    if state == "scaledToZero" { return "info" }
+    if state == "paused" { return "degraded" }
+    if state == "failed" || state == "updateFailed" { return "error" }
+    if state == "pending" || state == "initializing" || state == "updating" { return "provisioning" }
+    return "unknown"
+}
+
+export func spaceStatus(stage: string) string {
+    if stage == "RUNNING" { return "healthy" }
+    if stage == "BUILDING" || stage == "RUNNING_BUILDING" || stage == "APP_STARTING" || stage == "RUNNING_APP_STARTING" {
+        return "provisioning"
+    }
+    if stage == "BUILD_ERROR" || stage == "RUNTIME_ERROR" || stage == "CONFIG_ERROR" || stage == "NO_APP_FILE" {
+        return "error"
+    }
+    if stage == "PAUSED" || stage == "STOPPED" || stage == "SLEEPING" { return "degraded" }
+    return "unknown"
+}
+
+export func jobStatus(stage: string) string {
+    if stage == "COMPLETED" { return "healthy" }
+    if stage == "RUNNING" || stage == "SCHEDULING" { return "provisioning" }
+    if stage == "ERROR" { return "error" }
+    if stage == "CANCELED" || stage == "DELETED" { return "degraded" }
+    return "unknown"
+}
+
+func statusFor(resource: Json) Json {
+    f := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    if rtId == "hf-inference-endpoint" {
+        st := f.text("state")
+        return Json { status: endpointStatus(st), label: st != "" ? st : "unknown" }
+    }
+    if rtId == "hf-space" {
+        st := f.text("stage")
+        return Json { status: spaceStatus(st), label: st != "" ? st : "unknown" }
+    }
+    if rtId == "hf-job" {
+        st := f.text("stage")
+        return Json { status: jobStatus(st), label: st != "" ? st : "unknown" }
+    }
+    if rtId == "hf-scheduled-job" {
+        isSusp := f.flag("suspended") || f.text("suspended") == "true"
+        return isSusp ? Json { status: "degraded", label: "Suspended" } : Json { status: "healthy", label: "Active" }
+    }
+    if rtId == "hf-member-token" {
+        st := f.text("status")
+        if st == "revoked" || st == "denied" { return Json { status: "error", label: st } }
+        if st == "pending" { return Json { status: "provisioning", label: st } }
+        return Json { status: "healthy", label: st != "" ? st : "active" }
+    }
+    if rtId == "hf-webhook" {
+        return f.text("disabled") != "" ? Json { status: "degraded", label: "Disabled" } : Json { status: "healthy", label: "Enabled" }
+    }
+    if rtId == "hf-model" || rtId == "hf-dataset" {
+        if f.flag("disabled") { return Json { status: "error", label: "Disabled" } }
+        vis := f.text("visibility") != "" ? f.text("visibility") : "public"
+        return Json { status: "info", label: vis }
+    }
+    return Json { status: "info" }
+}
+
+func statusDot(st: Json) Json {
+    var dot = Json { kind: "status-dot", status: st.text("status") }
+    if st.text("label") != "" { dot = dot.set("label", jsonValue(st.text("label"))) }
+    return dot
+}
+
+export func renderHfSidebarItem(resource: Json) Json {
+    st := statusFor(resource)
+    label := resource.text("displayName") != "" ? resource.text("displayName") : (resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id"))
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: st.text("status") }
+    }
+}
+
+func renderEndpoint(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    url := f.text("url")
+    priceRaw := f.get("pricePerHour")
+    price := priceRaw.kind() == "number" ? priceRaw.asNum() : parseNumber(priceRaw.asText())
+    target := f.get("targetReplica").kind() == "number" ? f.num("targetReplica") : 0
+    computes := parseJsonArray(r.get("resolvedOutputs").text("__computes__"))
+    replicas := parseJsonArray(r.get("resolvedOutputs").text("__replicas__"))
+    name := f.text("name") != "" ? f.text("name") : r.text("externalId")
+    ns := f.text("namespace")
+
+    var actions: Json[] = [refreshAction()]
+    if state == "paused" {
+        actions.push(pluginAction("Resume", "resume", "", "Resuming the endpoint.", false, false))
+    } else if state != "" && state != "failed" {
+        actions.push(pluginAction("Pause", "pause", "Pause this endpoint? It stops serving and stops billing until you resume it.", "Pausing the endpoint.", false, false))
+        if state == "running" {
+            actions.push(pluginAction("Scale to zero", "scale-to-zero", "Scale this endpoint to zero now? The next request wakes it, which takes a cold start.", "Scaling to zero.", false, false))
+        }
+    } else if state == "failed" {
+        actions.push(pluginAction("Resume", "resume", "", "Restarting the endpoint.", false, false))
+    }
+    if computes.length > 0 {
+        var currentId = ""
+        var compOpts: Json[] = []
+        for c in computes {
+            if c.text("instanceType") == f.text("instanceType") && c.text("instanceSize") == f.text("instanceSize") {
+                currentId = c.text("id")
+            }
+            compOpts.push(Json {
+                id: c.text("id"),
+                label: computeLabel(c),
+                description: computeDescription(c)
+            })
+        }
+        var compField = Json {
+            key: "compute",
+            label: "Hardware",
+            kind: "select",
+            required: true,
+            options: compOpts
+        }
+        if currentId != "" { compField = compField.set("defaultValue", jsonValue(currentId)) }
+        actions.push(Json {
+            kind: "action",
+            label: "Change hardware",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "changeHardware",
+                title: "Change hardware",
+                description: "Moves " + name + " to different hardware in " + toUpper(f.text("vendor")) + " " + f.text("region") + ". Replicas restart on the new instance.",
+                fields: [compField],
+                submitLabel: "Change hardware"
+            }
+        })
+    }
+    consoleUrl := "https://endpoints.huggingface.co/" + (ns != "" ? encodeUrlComponent(ns) + "/" : "") + "endpoints/" + encodeUrlComponent(name)
+    actions.push(openUrlAction("Open in console", consoleUrl))
+
+    var instParts: string[] = []
+    if f.text("instanceType") != "" { instParts.push(f.text("instanceType")) }
+    if f.text("instanceSize") != "" { instParts.push(f.text("instanceSize")) }
+    hasPrice := finite(price) && price > 0
+    priceStr := hasPrice ? "$" + fixed(price, 3) + " per replica-hour" : ""
+    burnStr := hasPrice ? "$" + fixed(price * target, 3) + "/h (" + target + " replica" + (target == 1 ? "" : "s") + ")" : ""
+
+    var sections: Json[] = [
+        sectionNode("Endpoint", [
+            kvNode([
+                kvPair("Name", name),
+                kvPair("State", state),
+                kvPair("Message", f.text("message")),
+                kvPair("Security Level", f.text("type")),
+                kvPair("URL", url),
+                kvPair("Tags", f.text("tags"))
+            ], ["URL"])
+        ]),
+        sectionNode("Model", [
+            kvNode([
+                kvPair("Repository", f.text("repository")),
+                kvPair("Revision", f.text("revision") != "" ? f.text("revision") : "latest"),
+                kvPair("Task", f.text("task")),
+                kvPair("Container", f.text("container")),
+                kvPair("Framework", f.text("framework"))
+            ], [])
+        ]),
+        sectionNode("Compute", [
+            kvNode([
+                kvPair("Cloud", toUpper(f.text("vendor"))),
+                kvPair("Region", f.text("region")),
+                kvPair("Accelerator", toUpper(f.text("accelerator"))),
+                kvPair("Instance", join(instParts, " ")),
+                kvPair("Price", priceStr),
+                kvPair("Current Burn", burnStr)
+            ], [])
+        ]),
+        sectionNode("Autoscaling", [
+            kvNode([
+                kvPair("Min Replicas", f.text("minReplica")),
+                kvPair("Max Replicas", f.text("maxReplica")),
+                kvPair("Scale to Zero After", f.text("scaleToZeroTimeout") != "" ? f.text("scaleToZeroTimeout") + " min" : ""),
+                kvPair("Ready / Target", "" + f.num("readyReplica") + " / " + f.num("targetReplica")),
+                kvPair("Last Used", f.text("lastUsedAt"))
+            ], [])
+        ])
+    ]
+    if replicas.length > 0 {
+        var repRows: Json[] = []
+        for rep in replicas {
+            repRows.push(Json {
+                cells: Json {
+                    id: rep.text("id"),
+                    stage: rep.get("status").text("stage"),
+                    live: rep.get("status").flag("live") ? "yes" : "no"
+                }
+            })
+        }
+        sections.push(sectionNode("Replicas", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "id", label: "Replica", mono: true },
+                    Json { key: "stage", label: "Stage" },
+                    Json { key: "live", label: "Live" }
+                ],
+                rows: repRows
+            }
+        ]))
+    }
+    sections.push(sectionNode("Timeline", [
+        kvNode([
+            kvPair("Created", f.text("createdAt")),
+            kvPair("Created By", f.text("createdBy")),
+            kvPair("Updated", f.text("updatedAt"))
+        ], [])
+    ]))
+
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Inference Endpoint", f.text("repository")]),
+        status: statusDot(statusFor(r)),
+        sections,
+        headerActions: actions,
+        logs: Json { defaultTailLines: 500 }
+    }
+    task := f.text("task")
+    chatReady := state == "running" || state == "scaledToZero"
+    if task == "" || includes(["text-generation", "image-text-to-text", "any-to-any"], task) {
+        var panel = Json {
+            subtitle: f.text("repository") + " on " + (url != "" ? url : "this endpoint"),
+            inputPlaceholder: "Send a message to the endpoint…"
+        }
+        if !(chatReady && url != "") {
+            reason := state == "paused" ? "The endpoint is paused. Resume it to chat." : "The endpoint is not running yet."
+            panel = panel.set("disabledReason", jsonValue(reason))
+        }
+        schema = schema.set("chatPanel", panel)
+    }
+    return schema
+}
+
+func renderRepo(r: Json) Json {
+    f := r.get("fields")
+    isModel := r.text("resourceTypeId") == "hf-model"
+    repoId := f.text("repoId") != "" ? f.text("repoId") : r.text("externalId")
+    url := repoUrl(isModel ? "model" : "dataset", repoId)
+    storage := f.num("usedStorage")
+
+    var repoItems: Json[] = [
+        kvPair("ID", repoId),
+        kvPair("Visibility", f.text("visibility")),
+        kvPair("Gated Access", f.text("gated"))
+    ]
+    if isModel {
+        repoItems.push(kvPair("Task", f.text("pipelineTag")))
+        repoItems.push(kvPair("Library", f.text("libraryName")))
+    }
+    repoItems.push(kvPair("Storage", storage > 0 ? formatBytes(storage) : ""))
+
+    var actions: Json[] = [
+        refreshAction(),
+        openUrlAction("Open on the Hub", url),
+        openUrlAction("Settings", url + "/settings")
+    ]
+    if isModel {
+        actions.push(openUrlAction("Deploy", "https://endpoints.huggingface.co/new?repository=" + encodeUrlComponent(repoId)))
+    }
+    return Json {
+        title: repoId,
+        subtitle: isModel ? joinSubtitle(["Model", f.text("pipelineTag")]) : "Dataset",
+        status: statusDot(statusFor(r)),
+        sections: [
+            sectionNode("Repository", [kvNode(repoItems, ["ID"])]),
+            sectionNode("Activity", [
+                kvNode([
+                    kvPair("Downloads (30 days)", fmtLocaleNum(f.num("downloads"))),
+                    kvPair("Likes", fmtLocaleNum(f.num("likes"))),
+                    kvPair("Last Modified", f.text("lastModified")),
+                    kvPair("Created", f.text("createdAt"))
+                ], [])
+            ]),
+            sectionNode("Use it", [
+                Json { kind: "text", variant: "mono", copyable: true, content: "git clone " + url }
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func keyPromptAction(label: string, command: string, description: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json {
+            "type": "prompt-nosql-command",
+            command,
+            title: label,
+            description: description + " Saving restarts the Space.",
+            fields: [
+                Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "HF_TOKEN" },
+                Json { key: "value", label: "Value", kind: command == "addSecret" ? "password" : "text", required: true },
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ],
+            submitLabel: "Save"
+        }
+    }
+}
+
+func renderSpace(r: Json) Json {
+    f := r.get("fields")
+    repoId := f.text("repoId") != "" ? f.text("repoId") : r.text("externalId")
+    url := repoUrl("space", repoId)
+    appUrl := r.get("resolvedOutputs").text("appUrl")
+    secrets := parseJsonArray(r.get("resolvedOutputs").text("__secrets__"))
+    variables := parseJsonArray(r.get("resolvedOutputs").text("__variables__"))
+    hardware := parseJsonArray(r.get("resolvedOutputs").text("__hardware__"))
+    sdk := f.text("sdk")
+    isStatic := sdk == "static"
+    sleep := f.text("sleepTimeSeconds")
+    var sleepLabel = ""
+    if sleep == "-1" {
+        sleepLabel = "Never"
+    } else if sleep != "" {
+        sleepLabel = sleep + " s"
+        for opt in sleepOptions() {
+            if opt.text("id") == sleep {
+                sleepLabel = opt.text("label")
+                break
+            }
+        }
+    }
+
+    var actions: Json[] = [refreshAction()]
+    if !isStatic {
+        actions.push(pluginAction("Restart", "restart", "", "Restarting the Space.", false, false))
+        actions.push(pluginAction("Factory rebuild", "factory-reboot", "Rebuild this Space from scratch, discarding the build cache?", "Rebuilding the Space.", false, false))
+        actions.push(pluginAction("Pause", "pause", "Pause this Space? It stops serving and stops billing until you restart it.", "Pausing the Space.", false, false))
+        if hardware.length > 0 {
+            defFlavor := f.text("requestedHardware") != "" ? f.text("requestedHardware") : (f.text("hardware") != "" ? f.text("hardware") : "cpu-basic")
+            actions.push(Json {
+                kind: "action",
+                label: "Change hardware",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "changeHardware",
+                    title: "Change hardware",
+                    description: "The Space restarts on the new hardware. Paid hardware is billed per minute while running.",
+                    fields: [
+                        Json {
+                            key: "flavor",
+                            label: "Hardware",
+                            kind: "select",
+                            required: true,
+                            defaultValue: defFlavor,
+                            options: flavorOptions(hardware)
+                        },
+                        Json {
+                            key: "sleepTimeSeconds",
+                            label: "Sleep After",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "3600",
+                            options: sleepOptions(),
+                            showWhen: Json { fieldKey: "flavor", fieldValuesNot: ["cpu-basic", "zero-a10g"] }
+                        }
+                    ],
+                    submitLabel: "Change hardware"
+                }
+            })
+        }
+        actions.push(Json {
+            kind: "action",
+            label: "Set sleep time",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "setSleepTime",
+                title: "Sleep time",
+                description: "How long the Space may sit idle before it sleeps. Only upgraded hardware can change this; free CPU Spaces always sleep after 48 hours.",
+                fields: [
+                    Json {
+                        key: "seconds",
+                        label: "Sleep After",
+                        kind: "select",
+                        required: true,
+                        defaultValue: sleep != "" ? sleep : "3600",
+                        options: sleepOptions()
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        })
+    }
+    actions.push(keyPromptAction("Add secret", "addSecret", "Secrets are write-only: the value can be replaced but never read back."))
+    actions.push(keyPromptAction("Add variable", "addVariable", "Variables are visible to anyone who can see the Space's settings."))
+    if appUrl != "" { actions.push(openUrlAction("Open app", appUrl)) }
+    actions.push(openUrlAction("Open on the Hub", url))
+
+    var secretRows: Json[] = []
+    for e in secrets {
+        k := e.text("key")
+        secretRows.push(Json {
+            cells: Json {
+                key: k,
+                description: e.text("description"),
+                updated: e.text("updatedAt"),
+                remove: pluginAction("Delete", "delete-secret:" + k, "Delete the secret " + k + "? The Space restarts without it.", "", true, true)
+            }
+        })
+    }
+    var variableRows: Json[] = []
+    for e in variables {
+        k := e.text("key")
+        variableRows.push(Json {
+            cells: Json {
+                key: k,
+                value: e.text("value"),
+                description: e.text("description"),
+                remove: pluginAction("Delete", "delete-variable:" + k, "Delete the variable " + k + "?", "", true, true)
+            }
+        })
+    }
+
+    secretChild := secretRows.length > 0
+        ? Json {
+            kind: "table",
+            columns: [
+                Json { key: "key", label: "Key", mono: true },
+                Json { key: "description", label: "Description" },
+                Json { key: "updated", label: "Updated" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ],
+            rows: secretRows
+        }
+        : Json { kind: "text", variant: "muted", content: "No secrets." }
+
+    varChild := variableRows.length > 0
+        ? Json {
+            kind: "table",
+            columns: [
+                Json { key: "key", label: "Key", mono: true },
+                Json { key: "value", label: "Value", mono: true },
+                Json { key: "description", label: "Description" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ],
+            rows: variableRows
+        }
+        : Json { kind: "text", variant: "muted", content: "No variables." }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Space", sdk]),
+        status: statusDot(statusFor(r)),
+        sections: [
+            sectionNode("Space", [
+                kvNode([
+                    kvPair("ID", repoId),
+                    kvPair("SDK", sdk),
+                    kvPair("Stage", f.text("stage")),
+                    kvPair("Error", f.text("errorMessage")),
+                    kvPair("Visibility", f.text("visibility")),
+                    kvPair("App URL", appUrl)
+                ], ["ID", "App URL"])
+            ]),
+            sectionNode("Runtime", [
+                kvNode([
+                    kvPair("Hardware", f.text("hardware")),
+                    kvPair("Requested Hardware", f.text("requestedHardware")),
+                    kvPair("Sleep After", sleepLabel),
+                    kvPair("Persistent Storage", f.text("storage") != "" ? f.text("storage") : "none")
+                ], [])
+            ]),
+            sectionNode("Secrets", [secretChild]),
+            sectionNode("Variables", [varChild]),
+            sectionNode("Activity", [
+                kvNode([
+                    kvPair("Likes", fmtLocaleNum(f.num("likes"))),
+                    kvPair("Last Modified", f.text("lastModified")),
+                    kvPair("Created", f.text("createdAt"))
+                ], [])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderJob(r: Json) Json {
+    f := r.get("fields")
+    stage := f.text("stage")
+    running := stage == "RUNNING" || stage == "SCHEDULING"
+    runRaw := f.get("runningSecs")
+    runSecs := runRaw.kind() == "number" ? runRaw.asNum() : parseNumber(runRaw.asText())
+    runStr := finite(runSecs) && runSecs > 0 ? "" + round(runSecs) + " s" : ""
+
+    var sections: Json[] = [
+        sectionNode("Job", [
+            kvNode([
+                kvPair("Job ID", f.text("jobId")),
+                kvPair("Stage", stage),
+                kvPair("Message", f.text("message")),
+                kvPair("Image", f.text("dockerImage")),
+                kvPair("Space", f.text("spaceId")),
+                kvPair("Hardware", f.text("flavor")),
+                kvPair("Timeout", f.text("timeoutSeconds") != "" ? f.text("timeoutSeconds") + " s" : "")
+            ], ["Job ID"])
+        ])
+    ]
+    if f.text("command") != "" {
+        sections.push(sectionNode("Command", [
+            Json { kind: "text", variant: "mono", copyable: true, content: f.text("command") }
+        ]))
+    }
+    sections.push(sectionNode("Timeline", [
+        kvNode([
+            kvPair("Created", f.text("createdAt")),
+            kvPair("Created By", f.text("createdBy")),
+            kvPair("Started", f.text("startedAt")),
+            kvPair("Finished", f.text("finishedAt")),
+            kvPair("Running Time", runStr)
+        ], [])
+    ]))
+    var actions: Json[] = [refreshAction()]
+    if running {
+        actions.push(pluginAction("Cancel", "cancel", "Cancel this job? Time already used is still billed.", "Cancelling the job.", false, false))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Job", f.text("flavor")]),
+        status: statusDot(statusFor(r)),
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderScheduledJob(r: Json) Json {
+    f := r.get("fields")
+    suspended := f.flag("suspended") || f.text("suspended") == "true"
+    toggleAction := suspended
+        ? pluginAction("Resume", "resume", "", "Schedule resumed.", false, false)
+        : pluginAction("Suspend", "suspend", "Suspend this schedule? No runs start until you resume it.", "Schedule suspended.", false, false)
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Scheduled Job", f.text("schedule")]),
+        status: statusDot(statusFor(r)),
+        sections: [
+            sectionNode("Schedule", [
+                kvNode([
+                    kvPair("Schedule", f.text("schedule")),
+                    kvPair("State", suspended ? "Suspended" : "Active"),
+                    kvPair("Suspend Reason", f.text("suspendReason")),
+                    kvPair("Overlapping Runs", f.flag("concurrency") ? "allowed" : "skipped"),
+                    kvPair("Next Run", f.text("nextRunAt")),
+                    kvPair("Last Run", f.text("lastRunAt")),
+                    kvPair("Last Job", f.text("lastJobId"))
+                ], ["Last Job"])
+            ]),
+            sectionNode("Job", [
+                kvNode([
+                    kvPair("Image", f.text("dockerImage")),
+                    kvPair("Hardware", f.text("flavor")),
+                    kvPair("Command", f.text("command"))
+                ], [])
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            pluginAction("Run now", "run", "", "Started a run.", false, false),
+            toggleAction
+        ]
+    }
+}
+
+func renderProviderModel(r: Json) Json {
+    f := r.get("fields")
+    id := f.text("modelId") != "" ? f.text("modelId") : r.text("externalId")
+    providers := parseJsonArray(f.text("providerDetails"))
+    var liveNames: string[] = []
+    var provRows: Json[] = []
+    for p in providers {
+        pName := p.text("provider")
+        pStatus := p.text("status")
+        if pName != "" && pStatus != "offline" {
+            liveNames.push(pName)
+        }
+        pricing := p.get("pricing")
+        inPrice := pricing.get("input").kind() == "number" ? "$" + pricing.text("input") : "—"
+        outPrice := pricing.get("output").kind() == "number" ? "$" + pricing.text("output") : "—"
+        ctxStr := p.num("context_length") > 0 ? fmtLocaleNum(p.num("context_length")) : "—"
+        ttftStr := p.num("first_token_latency_ms") > 0 ? "" + round(p.num("first_token_latency_ms")) + " ms" : "—"
+        thruStr := p.num("throughput") > 0 ? fixed(p.num("throughput"), 0) : "—"
+        provRows.push(Json {
+            cells: Json {
+                provider: pName,
+                status: pStatus,
+                input: inPrice,
+                output: outPrice,
+                context: ctxStr,
+                ttft: ttftStr,
+                throughput: thruStr,
+                tools: p.flag("supports_tools") ? "yes" : "no"
+            }
+        })
+    }
+
+    outMods := f.text("outputModalities")
+    isChat := outMods == "" || contains(outMods, "text")
+    var models: string[] = [id, id + ":cheapest", id + ":preferred"]
+    for name in liveNames { models.push(id + ":" + name) }
+
+    maxCtxRaw := f.get("maxContextLength")
+    maxCtx := maxCtxRaw.kind() == "number" ? maxCtxRaw.asNum() : parseNumber(maxCtxRaw.asText())
+    maxCtxStr := finite(maxCtx) && maxCtx > 0 ? fmtLocaleNum(maxCtx) : ""
+
+    var schema = Json {
+        title: id,
+        subtitle: joinSubtitle(["Inference Providers", f.text("ownedBy")]),
+        status: Json {
+            kind: "status-dot",
+            status: liveNames.length > 0 ? "healthy" : "degraded",
+            label: "" + liveNames.length + " provider" + (liveNames.length == 1 ? "" : "s")
+        },
+        sections: [
+            sectionNode("Model", [
+                kvNode([
+                    kvPair("Model ID", id),
+                    kvPair("Input", f.text("inputModalities")),
+                    kvPair("Output", outMods),
+                    kvPair("Max Context", maxCtxStr)
+                ], ["Model ID"])
+            ]),
+            sectionNode("Providers", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "provider", label: "Provider" },
+                        Json { key: "status", label: "Status" },
+                        Json { key: "input", label: "Input $/1M" },
+                        Json { key: "output", label: "Output $/1M" },
+                        Json { key: "context", label: "Context" },
+                        Json { key: "ttft", label: "First Token" },
+                        Json { key: "throughput", label: "Tokens/s" },
+                        Json { key: "tools", label: "Tools" }
+                    ],
+                    rows: provRows,
+                    emphasizeFirstColumn: true
+                }
+            ]),
+            sectionNode("Use it", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "OpenAI-compatible. Append :cheapest, :preferred or :<provider> to the model id to choose who serves it; the plain id picks the fastest."
+                },
+                Json {
+                    kind: "text",
+                    variant: "mono",
+                    copyable: true,
+                    content: routerBase() + "/chat/completions"
+                }
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            openUrlAction("Model card", "https://huggingface.co/" + id),
+            openUrlAction("Provider settings", "https://huggingface.co/settings/inference-providers")
+        ]
+    }
+    if isChat {
+        schema = schema.set("chatPanel", Json {
+            subtitle: id + " through router.huggingface.co",
+            models,
+            defaultModel: id,
+            modelLabel: "Provider"
+        })
+    }
+    return schema
+}
+
+func renderServiceAccount(r: Json) Json {
+    f := r.get("fields")
+    tokens := parseJsonArray(r.get("resolvedOutputs").text("__tokens__"))
+    var tokRows: Json[] = []
+    for t in tokens {
+        var perms: string[] = []
+        for p in t.rows("permissions") { perms.push(p.asText()) }
+        permStr := perms.length > 0 ? join(perms, ", ") : t.text("role")
+        disp := t.text("displayName")
+        tokRows.push(Json {
+            cells: Json {
+                name: disp,
+                last4: t.text("last4") != "" ? "…" + t.text("last4") : "",
+                permissions: permStr,
+                lastUsed: t.text("lastUsedAt") != "" ? t.text("lastUsedAt") : "never",
+                expires: t.text("expiration") != "" ? t.text("expiration") : "never",
+                remove: pluginAction("Delete", "delete-token:" + t.text("_id"), "Delete the token " + disp + "? Anything using it stops working.", "", true, true)
+            }
+        })
+    }
+    tokChild := tokRows.length > 0
+        ? Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Name" },
+                Json { key: "last4", label: "Ends With", mono: true },
+                Json { key: "permissions", label: "Permissions" },
+                Json { key: "lastUsed", label: "Last Used" },
+                Json { key: "expires", label: "Expires" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ],
+            rows: tokRows
+        }
+        : Json { kind: "text", variant: "muted", content: "No tokens yet. Use Get credentials to mint one." }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Service Account",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            sectionNode("Account", [
+                kvNode([
+                    kvPair("Name", f.text("name")),
+                    kvPair("Username", f.text("username")),
+                    kvPair("Description", f.text("description")),
+                    kvPair("Email", f.text("email")),
+                    kvPair("Created", f.text("createdAt"))
+                ], ["Username"])
+            ]),
+            sectionNode("Access Tokens", [tokChild])
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderMemberToken(r: Json) Json {
+    f := r.get("fields")
+    revoked := f.text("status") == "revoked"
+    var actions: Json[] = [refreshAction()]
+    if !revoked {
+        actions.push(pluginAction("Revoke org access", "revoke", "Revoke this token's access to the organization?", "Token access revoked.", true, true))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Member Access Token", f.text("role")]),
+        status: statusDot(statusFor(r)),
+        sections: [
+            sectionNode("Token", [
+                kvNode([
+                    kvPair("Owner", f.text("owner")),
+                    kvPair("Name", f.text("displayName")),
+                    kvPair("Role", f.text("role")),
+                    kvPair("Ends With", f.text("last4") != "" ? "…" + f.text("last4") : ""),
+                    kvPair("Approval", f.text("status")),
+                    kvPair("Created", f.text("createdAt")),
+                    kvPair("Last Used", f.text("lastUsedAt") != "" ? f.text("lastUsedAt") : "never")
+                ], [])
+            ]),
+            sectionNode("Revoking", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Revoking withdraws this token's access to the organization only. The token keeps working for its owner's personal repositories."
+                }
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderWebhook(r: Json) Json {
+    f := r.get("fields")
+    disabledVal := f.text("disabled")
+    isDisabled := disabledVal != ""
+    toggleAction := isDisabled
+        ? pluginAction("Enable", "enable", "", "Webhook enabled.", false, false)
+        : pluginAction("Disable", "disable", "", "Webhook disabled.", false, false)
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Webhook",
+        status: statusDot(statusFor(r)),
+        sections: [
+            sectionNode("Webhook", [
+                kvNode([
+                    kvPair("Target", f.text("url")),
+                    kvPair("Watching", f.text("watched")),
+                    kvPair("Events", f.text("domains")),
+                    kvPair("State", isDisabled ? "disabled (" + disabledVal + ")" : "enabled"),
+                    kvPair("Signed", f.flag("hasSecret") ? "yes" : "no"),
+                    kvPair("Last Triggered", f.text("lastTriggerAt"))
+                ], ["Target"])
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            toggleAction,
+            openUrlAction("Webhook settings", "https://huggingface.co/settings/webhooks")
+        ]
+    }
+}
+
+export func renderHfDetail(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    var schema = Json { title: resource.text("displayName"), subtitle: "Hugging Face", sections: [] }
+    if rtId == "hf-inference-endpoint" {
+        schema = renderEndpoint(resource)
+    } else if rtId == "hf-model" || rtId == "hf-dataset" {
+        schema = renderRepo(resource)
+    } else if rtId == "hf-space" {
+        schema = renderSpace(resource)
+    } else if rtId == "hf-job" {
+        schema = renderJob(resource)
+    } else if rtId == "hf-scheduled-job" {
+        schema = renderScheduledJob(resource)
+    } else if rtId == "hf-provider-model" {
+        schema = renderProviderModel(resource)
+    } else if rtId == "hf-service-account" {
+        schema = renderServiceAccount(resource)
+    } else if rtId == "hf-member-token" {
+        schema = renderMemberToken(resource)
+    } else if rtId == "hf-webhook" {
+        schema = renderWebhook(resource)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricsWindowMs())
+}

@@ -1,0 +1,384 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { trim } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import { doGetAll, doPost, idSegment, pickerOpts } from "./api"
+import { buildProjectField, dropletOptions, regionOptions } from "./create_shared"
+
+export func networkingGetCreateConfig(cfg: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "domain" {
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Domain Name",
+                        kind: "text",
+                        required: true,
+                        description: "Root domain name, e.g. example.com"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            domRes := doGetAll(cfg, http, "/domains", "domains", pickerOpts())
+            if !domRes.flag("ok") { return domRes }
+            var domOpts: Json[] = []
+            for d in domRes.rows("items") {
+                domOpts.push(Json { id: d.text("name"), label: d.text("name") })
+            }
+            var domField = Json {
+                key: "domainName",
+                label: "Domain",
+                kind: "select",
+                required: true,
+                options: domOpts
+            }
+            if domOpts.length > 0 { domField = domField.set("defaultValue", jsonValue(domOpts[0].text("id"))) }
+            fields.push(domField)
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Record Type",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "A", label: "A" },
+                Json { id: "AAAA", label: "AAAA" },
+                Json { id: "CNAME", label: "CNAME" },
+                Json { id: "MX", label: "MX" },
+                Json { id: "TXT", label: "TXT" },
+                Json { id: "NS", label: "NS" },
+                Json { id: "SRV", label: "SRV" },
+                Json { id: "CAA", label: "CAA" }
+            ],
+            defaultValue: "A"
+        })
+        fields.push(Json {
+            key: "name",
+            label: "Hostname",
+            kind: "text",
+            required: true,
+            description: "e.g. www or @ for the root"
+        })
+        for cf in dnsContentField(Json {
+            key: "data",
+            label: "Value",
+            placeholder: "e.g. 192.168.1.1 for A records"
+        }) {
+            fields.push(cf)
+        }
+        fields.push(Json {
+            key: "ttl",
+            label: "TTL",
+            kind: "number",
+            required: false,
+            defaultValue: "1800",
+            minValue: 30,
+            description: "Time to live in seconds"
+        })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            showWhen: Json { fieldKey: "type", fieldValue: "MX" },
+            description: "Priority for MX records"
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "vpc" {
+        regRes := regionOptions(cfg, http)
+        if !regRes.flag("ok") { return regRes }
+        regions := regRes.rows("regions")
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions
+        }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Alphanumeric characters, dashes and periods only. Unique per account."
+                    },
+                    regField,
+                    Json {
+                        key: "ipRange",
+                        label: "IP Range",
+                        kind: "text",
+                        required: false,
+                        placeholder: "10.10.10.0/24",
+                        description: "Private CIDR block (RFC1918), between /28 and /16. Leave blank to let DigitalOcean pick a free /20."
+                    },
+                    Json {
+                        key: "description",
+                        label: "Description",
+                        kind: "text",
+                        required: false,
+                        description: "Free-form note, up to 255 characters."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        regRes := regionOptions(cfg, http)
+        if !regRes.flag("ok") { return regRes }
+        regions := regRes.rows("regions")
+        droplets := dropletOptions(cfg, http, "")
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        var dropletField = Json {
+            key: "dropletId",
+            label: "Droplet",
+            kind: "select",
+            required: false,
+            options: droplets,
+            showWhen: Json { fieldKey: "assignmentMode", fieldValue: "droplet" },
+            description: droplets.length > 0 ? "The address is reserved in this Droplet's region and assigned to it immediately." : "No Droplets in this account. Reserve to a region instead."
+        }
+        if droplets.length > 0 { dropletField = dropletField.set("defaultValue", jsonValue(droplets[0].text("id"))) }
+
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: false,
+            regions,
+            showWhen: Json { fieldKey: "assignmentMode", fieldValue: "region" }
+        }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+
+        var fields: Json[] = [
+            Json {
+                key: "assignmentMode",
+                label: "Reserve for",
+                kind: "select",
+                required: true,
+                defaultValue: droplets.length > 0 ? "droplet" : "region",
+                options: [
+                    Json { id: "droplet", label: "A Droplet (assign now, no charge)" },
+                    Json { id: "region", label: "A region (unassigned, billed monthly)" }
+                ],
+                description: "A reserved IP is free while it is assigned to a Droplet, and $5.00/month while it is only reserved to a region."
+            },
+            dropletField,
+            regField
+        ]
+        for pf in projectField { fields.push(pf) }
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func networkingCreateResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentExternalId: string,
+    effectiveParentId: string
+) Json {
+    if typeId == "domain" {
+        postRes := doPost(cfg, http, "/domains", Json {}, Json { name: fields.text("name") })
+        if !postRes.flag("ok") { return postRes }
+        d := postRes.get("body").get("domain")
+        dName := d.text("name")
+        nowStr := isoFromMillis(now())
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":domain:" + dName,
+                pluginId: "digitalocean",
+                resourceTypeId: "domain",
+                accountId,
+                displayName: dName,
+                fields: Json {
+                    name: dName,
+                    ttl: d.get("ttl").kind() == "number" ? d.num("ttl") : 1800,
+                    zoneFile: d.text("zone_file")
+                },
+                resolvedOutputs: Json {
+                    nameservers: "ns1.digitalocean.com, ns2.digitalocean.com, ns3.digitalocean.com"
+                },
+                secretStates: [],
+                externalId: dName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        domainName := fields.text("domainName") != "" ? fields.text("domainName") : parentExternalId
+        if domainName == "" {
+            return Json { ok: false, error: "DigitalOcean plugin: domainName is required to create a DNS record" }
+        }
+        seg := idSegment(domainName)
+        if !seg.flag("ok") { return seg }
+        var body = Json {
+            "type": fields.text("type"),
+            name: fields.text("name"),
+            data: fields.text("data")
+        }
+        if fields.text("ttl") != "" {
+            ttlNum := readJson(trim(fields.text("ttl")))
+            if ttlNum.kind() == "number" { body = body.set("ttl", ttlNum) }
+        }
+        if fields.text("priority") != "" {
+            prioNum := readJson(trim(fields.text("priority")))
+            if prioNum.kind() == "number" { body = body.set("priority", prioNum) }
+        }
+        postRes := doPost(cfg, http, "/domains/" + seg.text("value") + "/records", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        r := postRes.get("body").get("domain_record")
+        recType := r.text("type")
+        rawName := r.text("name") != "" ? r.text("name") : "@"
+        dispName := rawName == "@" ? domainName : rawName + "." + domainName
+        extId := domainName + "/" + r.text("id")
+        nowStr := isoFromMillis(now())
+        var outFields = Json {
+            "type": recType,
+            name: dispName,
+            data: r.text("data"),
+            ttl: r.get("ttl").kind() == "number" ? r.num("ttl") : 1800,
+            domainName
+        }
+        if r.get("priority").present() { outFields = outFields.set("priority", jsonValue(r.num("priority"))) }
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":dns-record:" + extId,
+                pluginId: "digitalocean",
+                resourceTypeId: "dns-record",
+                accountId,
+                displayName: recType + " " + dispName,
+                fields: outFields,
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                parentResourceId: accountId + ":domain:" + domainName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "vpc" {
+        var body = Json {
+            name: fields.text("name"),
+            region: fields.text("region")
+        }
+        if fields.text("ipRange") != "" { body = body.set("ip_range", jsonValue(fields.text("ipRange"))) }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        postRes := doPost(cfg, http, "/vpcs", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        v := postRes.get("body").get("vpc")
+        vid := v.text("id")
+        nowStr := isoFromMillis(now())
+        createdAt := v.text("created_at") != "" ? v.text("created_at") : nowStr
+        var outputs = Json {}
+        if vid != "" { outputs = outputs.set("vpcId", jsonValue(vid)) }
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":vpc:" + vid,
+                pluginId: "digitalocean",
+                resourceTypeId: "vpc",
+                accountId,
+                displayName: v.text("name") != "" ? v.text("name") : vid,
+                fields: Json {
+                    name: v.text("name"),
+                    region: v.text("region"),
+                    ipRange: v.text("ip_range"),
+                    description: v.text("description"),
+                    isDefault: v.flag("default"),
+                    createdAt
+                },
+                resolvedOutputs: outputs,
+                secretStates: [],
+                externalId: vid,
+                createdAt,
+                updatedAt: createdAt
+            }
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        mode := fields.text("assignmentMode") != "" ? fields.text("assignmentMode") : (fields.text("dropletId") != "" ? "droplet" : "region")
+        var body = Json {}
+        if mode == "droplet" {
+            did := readJson(trim(fields.text("dropletId")))
+            if did.kind() != "number" || !finite(did.asNum()) || did.asNum() <= 0 {
+                return Json { ok: false, error: "DigitalOcean plugin: pick a Droplet to assign the reserved IP to" }
+            }
+            body = Json { droplet_id: did.asNum() }
+        } else {
+            region := fields.text("region")
+            if region == "" {
+                return Json { ok: false, error: "DigitalOcean plugin: a region is required to reserve an unassigned IP" }
+            }
+            body = Json { region }
+            if parentExternalId != "" { body = body.set("project_id", jsonValue(parentExternalId)) }
+        }
+        postRes := doPost(cfg, http, "/reserved_ips", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        r := postRes.get("body").get("reserved_ip")
+        ip := r.text("ip")
+        droplet := r.get("droplet")
+        projectId := r.text("project_id") != "" ? r.text("project_id") : parentExternalId
+        parentId := projectId != "" ? accountId + ":project:" + projectId : effectiveParentId
+        nowStr := isoFromMillis(now())
+        var outputs = Json {}
+        if ip != "" { outputs = outputs.set("ip", jsonValue(ip)) }
+        var inst = Json {
+            id: accountId + ":reserved-ip:" + ip,
+            pluginId: "digitalocean",
+            resourceTypeId: "reserved-ip",
+            accountId,
+            displayName: ip,
+            fields: Json {
+                ip,
+                region: r.get("region").text("slug") != "" ? r.get("region").text("slug") : fields.text("region"),
+                dropletId: droplet.kind() == "object" && droplet.get("id").present() ? droplet.text("id") : "",
+                dropletName: droplet.kind() == "object" ? droplet.text("name") : "",
+                locked: r.flag("locked"),
+                projectId
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: ip,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+        if parentId != "" { inst = inst.set("parentResourceId", jsonValue(parentId)) }
+        return Json { ok: true, handled: true, item: inst }
+    }
+
+    return Json { ok: true, handled: false }
+}

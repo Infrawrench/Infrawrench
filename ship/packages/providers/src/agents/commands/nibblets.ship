@@ -1,0 +1,137 @@
+import { jsonValue } from "std/json"
+import { stripSuffix } from "std/str"
+import { quote, setupLock } from "./shared"
+
+const LINKS_FILE = ".config/infrawrench/nibblets-app-links.json"
+
+// Local sessions start unlinked. Linking is a separate, interactive step.
+export func installNibblets() string { return installLinked(false) }
+
+// What the installer reads to start already linked to an organization.
+export func nibbletsLinks(url: string, secret: string) string {
+    return jsonValue([Json { plugin: "infrawrench", settings: Json { url: stripSuffix(url, "/") }, secret }]).encode() + "\n"
+}
+
+// Reads the links from its input, so the secret is in no command line.
+export func writeLinks() string {
+    script := `
+set -eu
+umask 077
+FILE="$HOME/${LINKS_FILE}"
+mkdir -p "$(dirname "$FILE")"
+chmod 700 "$(dirname "$FILE")"
+cat > "$FILE.tmp"
+chmod 600 "$FILE.tmp"
+mv -f "$FILE.tmp" "$FILE"
+`
+    return `bash -c ${quote(script)}`
+}
+
+export func installLinked(linked: bool) string {
+    script := `
+set -euo pipefail
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+MARKER_DIR="$HOME/.infrawrench-agent"
+LOGFILE="$MARKER_DIR/nibblets-install.log"
+
+log_step() {
+  printf '%s%s\\n' 'INFRAWRENCH_AGENT_STEP:' "$1" >&2
+}
+
+mkdir -p "$MARKER_DIR"
+${setupLock()}
+if ! command -v curl >/dev/null 2>&1; then
+  SUDO=""
+  if [ "$(id -u)" != 0 ]; then SUDO="sudo -n"; fi
+  log_step "Installing curl."
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -qq && $SUDO apt-get install -y -qq curl ca-certificates
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y -q curl
+  fi
+fi
+
+log_step "Downloading the Nibblets installer."
+INSTALLER="$MARKER_DIR/nibblets-install.sh"
+curl -fsSL 'https://nibblets.dev/install.sh' -o "$INSTALLER"
+
+log_step "Running the Nibblets installer: Docker, Node, the repo and the stack. This takes several minutes."
+if ! NO_COLOR=1 NIBBLETS_YES=1 NIBBLETS_CONNECT=0 ${linked ? `NIBBLETS_APP_LINKS_FILE="$HOME/${LINKS_FILE}" ` : ""}bash "$INSTALLER" </dev/null >"$LOGFILE" 2>&1; then
+  echo "The Nibblets installer failed. Last lines of $LOGFILE:" >&2
+  tail -n 30 "$LOGFILE" | grep -v '#pair=' >&2 || true
+  exit 1
+fi
+# The installer deletes the file once read; a failure before that point must
+# not leave the credential behind.
+rm -f "$HOME/${LINKS_FILE}"
+
+if [ ${linked ? "1" : "0"} = 1 ]; then
+  if grep -q "Linked to" "$LOGFILE"; then
+    log_step "Nibblets adopted the link to this organization."
+  else
+    log_step "Nibblets did not take the link to this organization. Link it from Nibblets' Settings."
+  fi
+fi
+if grep -q "Restart this machine" "$LOGFILE"; then
+  echo "warning: nibblets needs a restart to turn on the memory controller; restart the VM before your first nibblet" >&2
+fi
+
+log_step "Bootstrap complete."
+`
+    return "timeout 1100s bash -lc " + quote(script)
+}
+
+export func signInNibblets() string {
+    script := `
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+INSTALLER="$HOME/nibblets/install.sh"
+if [ ! -f "$INSTALLER" ]; then
+  echo "Nibblets is not installed yet. Wait for VM setup to finish, then reopen this terminal." >&2
+  exec "\${SHELL:-/bin/bash}" -l
+fi
+bash "$INSTALLER" --sign-in || echo "Sign-in did not finish. Rerun it with: bash ~/nibblets/install.sh --sign-in" >&2
+
+printf '\\n\\033[1mUsing it\\033[0m\\n'
+printf 'Linked to Nibblets Connect? Open https://app.nibblets.dev from any device.\\n'
+printf 'Otherwise forward the port from your computer:\\n'
+printf '  ssh -L 8420:127.0.0.1:8420 %s@<this VM>\\n' "$(id -un)"
+printf 'then open the sign-in link this prints:\\n'
+ENGINE=docker
+if ! command -v docker >/dev/null 2>&1; then ENGINE=podman; fi
+printf '  %s exec nibblet-server-1 node apps/server/src/cli.ts pair\\n' "$ENGINE"
+
+if [ -f /sys/fs/cgroup/cgroup.controllers ] && ! grep -qw memory /sys/fs/cgroup/cgroup.controllers; then
+  printf '\\n\\033[1mThis VM needs a restart\\033[0m so the memory controller turns on.\\n'
+  printf 'Nibblets starts again by itself afterwards. Restart now? [y/N] '
+  read -r answer || answer=""
+  case "$answer" in
+    y | Y) if [ "$(id -u)" = 0 ]; then reboot; else sudo reboot; fi ;;
+  esac
+fi
+exec "\${SHELL:-/bin/bash}" -l
+`
+    return "bash -lc " + quote(script)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains } from "std/testing"
+    import { contains } from "std/str"
+    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+
+    [test]
+    func an_unlinked_nibblets_bootstrap_hands_over_no_app_links() {
+        installCmd := installNibblets()
+        assert(!contains(installCmd, "NIBBLETS_APP_LINKS_FILE="))
+        assertContains(installCmd, "NIBBLETS_CONNECT=0")
+        assertContains(installCmd, "NIBBLETS_YES=1")
+        checkShellSyntax(installCmd)
+
+        signInCmd := signInNibblets()
+        checkShellSyntax(signInCmd)
+        inner := extractBashScript(signInCmd)
+        assertContains(inner, "--sign-in")
+        assertContains(inner, "https://app.nibblets.dev")
+        assertContains(inner, "ssh -L 8420:127.0.0.1:8420")
+    }
+}

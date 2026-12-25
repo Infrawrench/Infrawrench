@@ -1,0 +1,269 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import {
+    pathEncode,
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    typedApiGet,
+    typedApiPost,
+    typedApiPut,
+    typedApiPatch,
+    typedApiDelete
+} from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func devinApiBase() string {
+    return "https://api.devin.ai"
+}
+
+export func devinAppBase() string {
+    return "https://app.devin.ai"
+}
+
+export func defaultMaxPages() number {
+    return 50
+}
+
+export func maxSessionPages() number {
+    return 250
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func makeDevinApiConfig(token: string, caCert: string) Json {
+    return Json {
+        vendor: "Devin",
+        baseUrl: devinApiBase(),
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + token
+        },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func devinGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiGet(cfg, http, path, query)
+}
+
+export func devinPost(cfg: Json, http: HttpHostServices, path: string, body: Json) Json {
+    return typedApiPost(cfg, http, path, Json {}, body)
+}
+
+export func devinPut(cfg: Json, http: HttpHostServices, path: string, body: Json) Json {
+    return typedApiPut(cfg, http, path, Json {}, body)
+}
+
+export func devinPatch(cfg: Json, http: HttpHostServices, path: string, body: Json) Json {
+    return typedApiPatch(cfg, http, path, Json {}, body)
+}
+
+export func devinDelete(cfg: Json, http: HttpHostServices, path: string) Json {
+    return typedApiDelete(cfg, http, path, Json {})
+}
+
+export func paginateDevin(cfg: Json, http: HttpHostServices, path: string, extraQuery: Json, maxPages: number) Json {
+    var out: Json[] = []
+    var after = ""
+    var n = 0
+    for n < maxPages {
+        var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+        q = q.set("first", jsonValue(200))
+        if after != "" {
+            q = q.set("after", jsonValue(after))
+        }
+        res := typedApiGet(cfg, http, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: res.text("error"),
+                incomplete: false,
+                items: []
+            }
+        }
+        page := res.get("body")
+        req := requireListPage(page, "Devin", path, "items")
+        if !req.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                error: req.text("error"),
+                incomplete: true,
+                items: []
+            }
+        }
+        for row in req.rows("items") {
+            out.push(row)
+        }
+        if !page.flag("has_next_page") {
+            return Json { ok: true, status: 200, error: "", incomplete: false, items: out }
+        }
+        endCursor := page.text("end_cursor")
+        if endCursor == "" {
+            errVal := listPageError("Devin", path, "end_cursor", page.get("end_cursor"), page)
+            return Json {
+                ok: false,
+                status: 0,
+                error: errVal.errorMessage(),
+                incomplete: true,
+                items: []
+            }
+        }
+        after = endCursor
+        n = n + 1
+    }
+    truncErr := listTruncatedError("Devin", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        error: truncErr.errorMessage(),
+        incomplete: true,
+        items: []
+    }
+}
+
+export func getSelf(cfg: Json, http: HttpHostServices) Json {
+    return devinGet(cfg, http, "/v3/self", Json {})
+}
+
+export func listUsers(cfg: Json, http: HttpHostServices, orgId: string) Json {
+    path := "/v3beta1/organizations/" + pathEncode(orgId) + "/members/users"
+    return paginateDevin(cfg, http, path, Json {}, defaultMaxPages())
+}
+
+export func listPlaybooks(cfg: Json, http: HttpHostServices, orgId: string) Json {
+    path := "/v3/organizations/" + pathEncode(orgId) + "/playbooks"
+    return paginateDevin(cfg, http, path, Json {}, defaultMaxPages())
+}
+
+export func listNotes(cfg: Json, http: HttpHostServices, orgId: string) Json {
+    path := "/v3/organizations/" + pathEncode(orgId) + "/knowledge/notes"
+    return paginateDevin(cfg, http, path, Json {}, defaultMaxPages())
+}
+
+export func listSecrets(cfg: Json, http: HttpHostServices, orgId: string) Json {
+    path := "/v3/organizations/" + pathEncode(orgId) + "/secrets"
+    return paginateDevin(cfg, http, path, Json {}, defaultMaxPages())
+}
+
+export func listAutomations(cfg: Json, http: HttpHostServices, orgId: string) Json {
+    path := "/v3/organizations/" + pathEncode(orgId) + "/automations"
+    return paginateDevin(cfg, http, path, Json {}, defaultMaxPages())
+}
+
+export func listSessions(cfg: Json, http: HttpHostServices, orgId: string, filterQuery: Json) Json {
+    path := "/v3/organizations/" + pathEncode(orgId) + "/sessions"
+    return paginateDevin(cfg, http, path, filterQuery, maxSessionPages())
+}
+
+export func resolveOrgs(cfg: Json, http: HttpHostServices) Json {
+    selfRes := getSelf(cfg, http)
+    if !selfRes.flag("ok") {
+        return Json { ok: false, status: selfRes.num("status"), error: selfRes.text("error") }
+    }
+    self := selfRes.get("body")
+    selfOrgId := self.text("org_id")
+    if selfOrgId != "" && self.text("principal_type") != "pat_user" {
+        return Json {
+            ok: true,
+            self,
+            orgs: [Json { org_id: selfOrgId, name: selfOrgId }]
+        }
+    }
+    orgsRes := paginateDevin(cfg, http, "/v3/enterprise/organizations", Json {}, defaultMaxPages())
+    if orgsRes.flag("ok") {
+        orgs := orgsRes.rows("items")
+        if orgs.length > 0 {
+            return Json { ok: true, self, orgs }
+        }
+    } else {
+        st := orgsRes.num("status")
+        if !isPermissionStatus(st) && st != 404 {
+            return Json { ok: false, status: st, error: orgsRes.text("error") }
+        }
+    }
+    fallback := selfOrgId != "" ? selfOrgId : self.text("devin_sessions_org_id")
+    if fallback != "" {
+        return Json {
+            ok: true,
+            self,
+            orgs: [Json { org_id: fallback, name: fallback }]
+        }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        error: "Devin: this key is not scoped to an organization and cannot list the enterprise's organizations. Use an organization service user, or give the enterprise service user a role that can view organizations."
+    }
+}
+
+export func dayStartSeconds(dateStr: string) number {
+    return isoMillis(dateStr + "T08:00:00Z") / 1000
+}
+
+export func billingDay(seconds: number) string {
+    return substring(isoFromMillis((seconds - 8 * 3600) * 1000), 0, 10)
+}
+
+export func addDays(dateStr: string, days: number) string {
+    return substring(isoFromMillis(isoMillis(dateStr + "T00:00:00Z") + days * 86400000), 0, 10)
+}
+
+export func orgConsumptionPath(orgId: string) string {
+    return "/v3/organizations/" + pathEncode(orgId) + "/consumption/daily"
+}
+
+export func userConsumptionPath(orgId: string, userId: string) string {
+    return "/v3/organizations/" + pathEncode(orgId) + "/consumption/daily/users/" + pathEncode(userId)
+}
+
+export func serviceUserConsumptionPath(orgId: string, serviceUserId: string) string {
+    return "/v3/organizations/" + pathEncode(orgId) + "/consumption/daily/service-users/" + pathEncode(serviceUserId)
+}
+
+export func sessionConsumptionPath(orgId: string, sessionId: string) string {
+    return "/v3/organizations/" + pathEncode(orgId) + "/consumption/daily/sessions/" + pathEncode(sessionId)
+}
+
+export func fetchConsumptionAt(cfg: Json, http: HttpHostServices, path: string, fromDate: string, toDate: string) Json {
+    res := devinGet(cfg, http, path, Json {
+        time_after: dayStartSeconds(fromDate),
+        time_before: dayStartSeconds(addDays(toDate, 1))
+    })
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: res.text("error"),
+            incomplete: false,
+            items: []
+        }
+    }
+    body := res.get("body")
+    req := requireListPage(body, "Devin", "/v3/organizations/{org_id}/consumption/daily", "consumption_by_date")
+    if !req.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            error: req.text("error"),
+            incomplete: true,
+            items: []
+        }
+    }
+    var filtered: Json[] = []
+    for d in req.rows("items") {
+        day := billingDay(d.num("date"))
+        if day >= fromDate && day <= toDate {
+            filtered.push(d)
+        }
+    }
+    return Json { ok: true, status: 200, error: "", incomplete: false, items: filtered }
+}

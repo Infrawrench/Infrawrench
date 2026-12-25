@@ -1,0 +1,627 @@
+import { bytesToHex, randomBytes, sha256, timingSafeEqual, uuid } from "std/crypto"
+import { dict } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { min, trunc } from "std/math"
+import { testPattern } from "std/regex"
+import { indexOf, len, substring } from "std/str"
+import { sleep } from "std/time"
+import { WebSocket } from "std/ws"
+import { currentUnixSec, isoAt, memberAccess, secondsOf, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { grants } from "./permissions"
+import { Recorder, nameOf } from "./recording"
+import { isTrue } from "./team"
+import { ApiServices } from "./types"
+
+// Terminals that other people in the organization have been let into. The rows
+// say who may do what; the sockets of a running session are held here.
+
+const PERMISSION = "resources:execute"
+const VIEWER_BACKLOG = 8388608
+const SWEEP_MS = 2000
+const PERMISSIONS_EVERY = 15
+
+struct Viewer {
+    socket: WebSocket
+    participantId: string
+}
+
+export struct Session {
+    id: string
+    orgId: string
+    ownerUserId: string
+    accountId: string
+    resourceId: string
+    host: string
+    port: number
+    username: string
+    cols: number
+    rows: number
+    recorder: Recorder
+    write: (base64: string) => void
+    resize: (cols: number, rows: number) => void
+    close: () => void
+    toOwner: (frame: Json) => void
+    // While it is shared.
+    share: Json
+    people: Json[]
+    ownerId: string
+    viewers: Viewer[]
+    named: Json[]
+}
+
+const sessions = dict<Session | null>()
+
+export func liveSession(id: string) Session | null { return sessions.getOr(id, null) }
+
+export func openSession(session: Session) void { sessions.put(session.id, session) }
+
+// ---------------------------------------------------------------- the rows
+
+export func shareRow(services: ApiServices, id: string) Json {
+    return findRow(services.db, "SELECT * FROM shared_consoles WHERE id = $1", [jsonValue(id)]).row
+}
+
+export func peopleOf(services: ApiServices, shareId: string) Json[] {
+    return rowsOrLog(services.db, "[shared-console] people", "SELECT * FROM shared_console_participants WHERE shared_console_id = $1 ORDER BY joined_at", [jsonValue(shareId)])
+}
+
+func roleOf(person: Json) string { return person.text("role") == "driver" ? "driver" : "observer" }
+
+func statusOf(person: Json) string {
+    status := person.text("status")
+    return status == "left" || status == "removed" ? status : "joined"
+}
+
+func stateOf(share: Json) string {
+    status := share.text("status")
+    return status == "revoked" || status == "ended" ? status : "active"
+}
+
+export func publicShare(share: Json) Json {
+    return Json {
+        id: share.get("id"),
+        routingKey: share.get("routing_key"),
+        ownerUserId: share.get("owner_user_id"),
+        ownerName: share.get("owner_name"),
+        accountId: share.get("account_id"),
+        resourceId: share.get("resource_id"),
+        host: share.get("host"),
+        port: share.num("port"),
+        username: share.get("username"),
+        allowHandover: isTrue(share, "allow_handover"),
+        status: stateOf(share),
+        inviteTokenPrefix: share.get("invite_token_prefix"),
+        inviteExpiresAt: timeOrNull(share, "invite_expires_at"),
+        inviteConsumedAt: timeOrNull(share, "invite_consumed_at"),
+        recordingId: share.get("recording_id"),
+        ptyCols: share.num("pty_cols"),
+        ptyRows: share.num("pty_rows"),
+        createdAt: timeOrNull(share, "created_at")
+    }
+}
+
+export func publicPerson(person: Json) Json {
+    return Json {
+        id: person.get("id"),
+        userId: person.get("user_id"),
+        userName: person.get("user_name"),
+        role: roleOf(person),
+        status: statusOf(person),
+        driverRequestedAt: timeOrNull(person, "driver_requested_at"),
+        joinedAt: timeOrNull(person, "joined_at")
+    }
+}
+
+export func calledName(person: Json) string { return person.get("user_name").present() ? person.text("user_name") : person.text("user_id") }
+
+export struct Invite {
+    token: string
+    hash: string
+    prefix: string
+    expiresAt: string
+}
+
+export func newInvite(services: ApiServices, shareId: string, minutes: number) Invite {
+    secret := bytesToHex(randomBytes(32))
+    return Invite { token: shareId + "." + secret, hash: sha256(secret), prefix: substring(secret, 0, 6), expiresAt: isoAt(currentUnixSec(services) + minutes * 60) }
+}
+
+export struct InviteToken {
+    shareId: string
+    secret: string
+}
+
+// Both empty when the text is not an invite.
+export func readInvite(token: string) InviteToken {
+    none := InviteToken { shareId: "", secret: "" }
+    dot := indexOf(token, ".")
+    if dot <= 0 { return none }
+    shareId := substring(token, 0, dot)
+    secret := substring(token, dot + 1, len(token))
+    if !testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", shareId) || !testPattern("^[0-9a-f]{64}$", "i", secret) { return none }
+    return InviteToken { shareId, secret }
+}
+
+export func closeShare(services: ApiServices, shareId: string, status: string, byUserId: string) bool {
+    at := isoAt(currentUnixSec(services))
+    revoked := status == "revoked"
+    closed := findRow(
+        services.db,
+        "UPDATE shared_consoles SET status = $2, invite_token_hash = NULL, invite_expires_at = NULL, updated_at = $3, revoked_at = $4, revoked_by_user_id = $5, ended_at = $6 WHERE id = $1 AND status = 'active' RETURNING id",
+        [jsonValue(shareId), jsonValue(status), jsonValue(at), revoked ? jsonValue(at) : jsonValue(null), revoked && byUserId != "" ? jsonValue(byUserId) : jsonValue(null), revoked ? jsonValue(null) : jsonValue(at)]
+    )
+    if closed.problem != "" { eprintln("[shared-console] " + shareId + " could not be closed: " + closed.problem) }
+    if !closed.row.present() { return false }
+    _left := rowsOrLog(services.db, "[shared-console] leaving", "UPDATE shared_console_participants SET status = 'left', role = 'observer', left_at = $2 WHERE shared_console_id = $1 AND left_at IS NULL RETURNING id", [jsonValue(shareId), jsonValue(at)])
+    return true
+}
+
+// ---------------------------------------------------------------- the rules
+
+export struct Verdict {
+    // Empty when it is allowed.
+    code: string
+    status: number
+    message: string
+    rejoin: bool
+}
+
+func yes(rejoin: bool) Verdict { return Verdict { code: "", status: 200, message: "", rejoin } }
+
+func no(code: string, status: number, message: string) Verdict { return Verdict { code, status, message, rejoin: false } }
+
+func baseline(share: Json, orgId: string, permissions: string[]) Verdict {
+    if share.text("organization_id") != orgId { return no("wrong-org", 404, "Shared console not found.") }
+    if stateOf(share) != "active" { return no("not-active", 409, stateOf(share) == "revoked" ? "This shared console was revoked." : "This session has ended.") }
+    if !grants(permissions, PERMISSION) {
+        return no("no-permission", 403, "Joining a shared console needs the same permission as opening a terminal to this resource yourself (" + PERMISSION + ").")
+    }
+    return yes(false)
+}
+
+export func mayJoin(services: ApiServices, share: Json, orgId: string, permissions: string[], secret: string, existing: Json) Verdict {
+    base := baseline(share, orgId, permissions)
+    if base.code != "" { return base }
+    if existing.present() {
+        return statusOf(existing) == "removed" ? no("removed", 403, "You were removed from this shared console. Ask for a fresh invite.") : yes(true)
+    }
+    if share.text("invite_token_hash") == "" {
+        return share.get("invite_consumed_at").present() ? no("invite-consumed", 403, "That invite has already been used. Ask the sharer for a new link.") : no("invite-missing", 403, "This shared console has no open invite. Ask the sharer for a link.")
+    }
+    if secret == "" { return no("invite-missing", 403, "This shared console needs an invite link to join.") }
+    if !timingSafeEqual(sha256(secret), share.text("invite_token_hash")) { return no("invite-mismatch", 403, "That invite link is not valid for this session.") }
+    expires := secondsOf(share, "invite_expires_at")
+    if expires > 0 && expires <= currentUnixSec(services) { return no("invite-expired", 403, "That invite link has expired. Ask the sharer for a new one.") }
+    return yes(false)
+}
+
+func isDriver(person: Json) bool { return person.present() && statusOf(person) == "joined" && roleOf(person) == "driver" }
+
+export func mayHandOver(share: Json, orgId: string, userId: string, permissions: string[], mine: Json, target: Json) Verdict {
+    base := baseline(share, orgId, permissions)
+    if base.code != "" { return base }
+    if !isTrue(share, "allow_handover") { return no("handover-disabled", 409, "This console was shared read-only. Nobody but the sharer can type.") }
+    if !target.present() || statusOf(target) != "joined" { return no("not-participant", 403, "That person is not on this shared console.") }
+    if roleOf(target) == "driver" { return no("already-driver", 409, "They already have the keyboard.") }
+    if share.text("owner_user_id") != userId && !isDriver(mine) { return no("not-driver", 403, "Only the current driver or the person sharing can move the keyboard.") }
+    return yes(false)
+}
+
+export func mayAskForKeyboard(share: Json, orgId: string, permissions: string[], mine: Json) Verdict {
+    base := baseline(share, orgId, permissions)
+    if base.code != "" { return base }
+    if !isTrue(share, "allow_handover") { return no("handover-disabled", 409, "This console was shared read-only, so the keyboard cannot move.") }
+    if !mine.present() || statusOf(mine) != "joined" { return no("not-participant", 403, "You are not on this shared console.") }
+    if roleOf(mine) == "driver" { return no("already-driver", 409, "You already have the keyboard.") }
+    return yes(false)
+}
+
+export func mayManage(share: Json, userId: string, admin: bool) Verdict {
+    return share.text("owner_user_id") == userId && userId != "" || admin ? yes(false) : no("not-owner", 403, "Only the person sharing this console, or an org administrator, can do that.")
+}
+
+func mayStay(share: Json, person: Json, permissions: string[]) Verdict {
+    if stateOf(share) == "revoked" { return no("share-revoked", 403, "The sharer revoked this console.") }
+    if stateOf(share) == "ended" { return no("share-ended", 403, "The session ended.") }
+    if statusOf(person) == "removed" { return no("removed", 403, "You were removed from this shared console.") }
+    if !grants(permissions, PERMISSION) { return no("permission-lost", 403, "Your " + PERMISSION + " permission was withdrawn, so this session was closed.") }
+    return yes(false)
+}
+
+func fits(wanted: number, now: number, fallback: number) number {
+    size := wanted >= 1 ? trunc(wanted) : (now >= 1 ? trunc(now) : fallback)
+    return min(1000, size)
+}
+
+// ---------------------------------------------------------------- the sockets
+
+func sendTo(socket: WebSocket, frame: Json) void {
+    if socket.isOpen() { _sent := socket.send(frame.encode()) }
+}
+
+func hangUp(socket: WebSocket) void {
+    // The reason has to arrive first.
+    sleep(50)
+    socket.close()
+}
+
+func isShared(s: Session) bool { return s.share.present() }
+
+func personIn(s: Session, id: string) Json {
+    for person in s.people { if person.text("id") == id { return person } }
+    return jsonValue(null)
+}
+
+func dropViewer(s: Session, participantId: string, reason: string, message: string) void {
+    var kept: Viewer[] = []
+    var gone: Viewer[] = []
+    for viewer in s.viewers { if viewer.participantId == participantId { gone.push(viewer) } else { kept.push(viewer) } }
+    s.viewers = kept
+    for viewer in gone {
+        sendTo(viewer.socket, Json { "type": "console:detached", reason, message })
+        _closing := spawn hangUp(viewer.socket)
+    }
+}
+
+func setPeople(s: Session, people: Json[]) void {
+    s.people = people
+    var leaving: Json[] = []
+    for viewer in s.viewers {
+        person := personIn(s, viewer.participantId)
+        if person.present() && statusOf(person) == "joined" { continue }
+        leaving.push(person.present() ? person : Json { id: viewer.participantId, status: "removed" })
+    }
+    for person in leaving {
+        removed := statusOf(person) == "removed"
+        s.recorder.mark("detached: " + calledName(person) + (removed ? " (removed)" : " (left)"))
+        dropViewer(s, person.text("id"), "removed", removed ? "You were removed from this shared console." : "You left this shared console.")
+    }
+}
+
+func tellSize(s: Session) void {
+    var driver = ""
+    for person in s.people { if isDriver(person) { driver = person.text("id") } }
+    frame := Json { "type": "console:pty-size", cols: s.cols, rows: s.rows }
+    s.toOwner(frame.set("youAreDriver", jsonValue(driver == "" || driver == s.ownerId)))
+    for viewer in s.viewers { sendTo(viewer.socket, frame.set("youAreDriver", jsonValue(driver == viewer.participantId))) }
+}
+
+func tellState(s: Session) void {
+    if !isShared(s) { return }
+    var people: Json[] = []
+    for person in s.people { if statusOf(person) != "left" { people.push(publicPerson(person)) } }
+    frame := Json { "type": "console:state", share: publicShare(s.share), participants: people, ptySize: Json { cols: s.cols, rows: s.rows } }
+    s.toOwner(frame.set("youParticipantId", jsonValue(s.ownerId)))
+    for viewer in s.viewers { sendTo(viewer.socket, frame.set("youParticipantId", jsonValue(viewer.participantId))) }
+    tellSize(s)
+}
+
+// Everybody who was ever on it, in the recording.
+func nameInRecording(s: Session) void {
+    if !isShared(s) { return }
+    var named = s.named
+    for person in s.people {
+        var before = jsonValue(null)
+        var others: Json[] = []
+        var at = 0
+        var found = -1
+        for entry in named {
+            if entry.text("userId") == person.text("user_id") {
+                before = entry
+                found = at
+            }
+            at = at + 1
+        }
+        entry := Json {
+            userId: person.get("user_id"),
+            userName: person.get("user_name"),
+            role: before.text("role") == "driver" || roleOf(person) == "driver" ? "driver" : "observer",
+            joinedAt: before.present() ? before.get("joinedAt") : timeOrNull(person, "joined_at"),
+            leftAt: timeOrNull(person, "left_at")
+        }
+        at = 0
+        for old in named {
+            others.push(at == found ? entry : old)
+            at = at + 1
+        }
+        if found < 0 { others.push(entry) }
+        named = others
+    }
+    s.named = named
+    s.recorder.people(s.share.text("id"), named)
+}
+
+func saveSize(services: ApiServices, s: Session) void {
+    if isShared(s) {
+        _saved := rowsOrLog(services.db, "[shared-console] size", "UPDATE shared_consoles SET pty_cols = $2, pty_rows = $3, updated_at = $4 WHERE id = $1 RETURNING id", [s.share.get("id"), jsonValue(s.cols), jsonValue(s.rows), jsonValue(isoAt(currentUnixSec(services)))])
+    }
+}
+
+func followDriver(services: ApiServices, s: Session) void {
+    for person in s.people {
+        if !isDriver(person) { continue }
+        cols := fits(person.num("viewport_cols"), s.cols, 80)
+        rows := fits(person.num("viewport_rows"), s.rows, 24)
+        if cols == s.cols && rows == s.rows { return }
+        s.resize(cols, rows)
+        s.recorder.resized(cols, rows)
+        s.cols = cols
+        s.rows = rows
+        saveSize(services, s)
+        tellSize(s)
+        return
+    }
+}
+
+func endShare(s: Session, status: string) void {
+    revoked := status == "revoked"
+    s.recorder.mark(revoked ? "share revoked" : "share ended")
+    for viewer in s.viewers { dropViewer(s, viewer.participantId, revoked ? "share-revoked" : "share-ended", revoked ? "The sharer revoked this console." : "The session ended.") }
+    var nobody: Json[] = []
+    s.share = jsonValue(null)
+    s.ownerId = ""
+    s.people = nobody
+    s.toOwner(Json { "type": "console:ended", reason: status })
+}
+
+export func closeSession(services: ApiServices, id: string) void {
+    match sessions.getOr(id, null) {
+        s: Session => {
+            _was := sessions.remove(id)
+            for viewer in s.viewers { dropViewer(s, viewer.participantId, "share-ended", "The session ended.") }
+            if isShared(s) { _closed := closeShare(services, s.share.text("id"), "ended", "") }
+        },
+        _ => {},
+    }
+}
+
+export func bindShare(services: ApiServices, id: string, share: Json, owner: Json) bool {
+    return match sessions.getOr(id, null) {
+        s: Session => {
+            s.share = share
+            s.ownerId = owner.text("id")
+            setPeople(s, [owner])
+            s.recorder.mark("share opened by " + (owner.get("user_name").present() ? owner.text("user_name") : "unknown"))
+            nameInRecording(s)
+            tellState(s)
+            _watch := spawn watchShare(services, id, share.text("id"))
+            return true
+        },
+        _ => false,
+    }
+}
+
+func sharedAs(shareId: string) Session | null {
+    for id in sessions.keys() {
+        found := sessions.getOr(id, null)
+        if found == null { continue }
+        if found.share.text("id") == shareId && shareId != "" { return found }
+    }
+    return null
+}
+
+export func markShare(shareId: string, label: string) void {
+    match sharedAs(shareId) {
+        s: Session => { s.recorder.mark(label) },
+        _ => {},
+    }
+}
+
+export func detachPerson(shareId: string, participantId: string, message: string) void {
+    match sharedAs(shareId) {
+        s: Session => {
+            before := s.viewers.length
+            dropViewer(s, participantId, "removed", message)
+            if s.viewers.length != before { tellState(s) }
+        },
+        _ => {},
+    }
+}
+
+export func refreshShare(services: ApiServices, shareId: string) void {
+    match sharedAs(shareId) {
+        s: Session => { reread(services, s) },
+        _ => {},
+    }
+}
+
+func reread(services: ApiServices, s: Session) void {
+    share := shareRow(services, s.share.text("id"))
+    // A database that did not answer has not ended the share.
+    if !share.present() || share.text("id") == "" || !isShared(s) { return }
+    // Closing a share marks everybody as gone, which is not when they left.
+    if stateOf(share) != "active" { return endShare(s, stateOf(share)) }
+    people := peopleOf(services, share.text("id"))
+    if people.length == 0 || !isShared(s) { return }
+    s.share = share
+    setPeople(s, people)
+    followDriver(services, s)
+    nameInRecording(s)
+    tellState(s)
+}
+
+// Another server may have changed the rows, or a role may have been taken away.
+func watchShare(services: ApiServices, id: string, shareId: string) void {
+    var round = 0
+    for true {
+        sleep(SWEEP_MS)
+        round = round + 1
+        var going = false
+        match sessions.getOr(id, null) {
+            s: Session => {
+                if s.share.text("id") == shareId {
+                    watchOnce(services, s, round % PERMISSIONS_EVERY == 0)
+                    going = isShared(s)
+                }
+            },
+            _ => {},
+        }
+        if !going { return }
+    }
+}
+
+func watchOnce(services: ApiServices, s: Session, permissions: bool) void {
+    if s.viewers.length > 0 || s.people.length > 1 { reread(services, s) } else {
+        share := shareRow(services, s.share.text("id"))
+        if share.present() && stateOf(share) != "active" && isShared(s) { endShare(s, stateOf(share)) }
+    }
+    if permissions && isShared(s) { checkPeople(services, s) }
+}
+
+func checkPeople(services: ApiServices, s: Session) void {
+    for person in s.people {
+        if statusOf(person) != "joined" { continue }
+        // Being unable to ask is not the same as having lost it.
+        if findRow(services.db, "SELECT 1 AS up", []).problem != "" { return }
+        access := memberAccess(services, s.orgId, person.text("user_id"), true)
+        verdict := mayStay(s.share, person, access.permissions)
+        if verdict.code == "" { continue }
+        s.recorder.mark("detached: " + calledName(person) + " (" + verdict.code + ")")
+        if person.text("id") == s.ownerId {
+            s.toOwner(Json { "type": "console:detached", reason: verdict.code, message: verdict.message })
+            s.close()
+            return
+        }
+        dropViewer(s, person.text("id"), verdict.code, verdict.message)
+        tellState(s)
+    }
+}
+
+// ---------------------------------------------------------------- what a terminal does
+
+export func showOutput(s: Session, base64: string) void {
+    if s.viewers.length == 0 { return }
+    frame := Json { "type": "console:data", data: base64 }.encode()
+    var behind: string[] = []
+    for viewer in s.viewers {
+        if !viewer.socket.isOpen() { continue }
+        if viewer.socket.bufferedAmount() > VIEWER_BACKLOG {
+            behind.push(viewer.participantId)
+            continue
+        }
+        _sent := viewer.socket.send(frame)
+    }
+    for id in behind { dropViewer(s, id, "share-ended", "Your connection could not keep up with this session's output.") }
+}
+
+export func ownerMayType(s: Session) bool {
+    return !isShared(s) || s.ownerId == "" || stateOf(s.share) == "active" && isDriver(personIn(s, s.ownerId))
+}
+
+func sized(people: Json[], id: string, cols: number, rows: number) Json[] {
+    var out: Json[] = []
+    for person in people { out.push(person.text("id") == id ? person.set("viewport_cols", jsonValue(cols)).set("viewport_rows", jsonValue(rows)) : person) }
+    return out
+}
+
+export func ownerViewport(services: ApiServices, s: Session, cols: number, rows: number) void {
+    if s.ownerId == "" { return }
+    s.people = sized(s.people, s.ownerId, cols, rows)
+    _saved := rowsOrLog(services.db, "[shared-console] viewport", "UPDATE shared_console_participants SET viewport_cols = $2, viewport_rows = $3, last_seen_at = $4 WHERE id = $1 RETURNING id", [jsonValue(s.ownerId), jsonValue(cols), jsonValue(rows), jsonValue(isoAt(currentUnixSec(services)))])
+}
+
+export func sizeChanged(services: ApiServices, s: Session, cols: number, rows: number) void {
+    s.cols = cols
+    s.rows = rows
+    if isShared(s) {
+        saveSize(services, s)
+        tellSize(s)
+    }
+}
+
+func touch(services: ApiServices, participantId: string) void {
+    _seen := rowsOrLog(services.db, "[shared-console] seen", "UPDATE shared_console_participants SET last_seen_at = $2 WHERE id = $1 RETURNING id", [jsonValue(participantId), jsonValue(isoAt(currentUnixSec(services)))])
+}
+
+// ---------------------------------------------------------------- joining
+
+export struct Joined {
+    sessionId: string
+    participantId: string
+}
+
+func refuse(socket: WebSocket, code: string, message: string) Joined {
+    sendTo(socket, Json { "type": "console:error", code, error: message })
+    return Joined { sessionId: "", participantId: "" }
+}
+
+export func attachViewer(services: ApiServices, socket: WebSocket, orgId: string, userId: string, machine: bool, shareId: string) Joined {
+    if machine { return refuse(socket, "forbidden", "API keys and agents cannot join a shared console.") }
+    share := shareRow(services, shareId)
+    if !share.present() || share.text("organization_id") != orgId { return refuse(socket, "not_found", "Shared console not found.") }
+    people := peopleOf(services, shareId)
+    var me = jsonValue(null)
+    for person in people { if person.text("user_id") == userId { me = person } }
+    if !me.present() || statusOf(me) != "joined" { return refuse(socket, "not_participant", "Join this console from its invite link first.") }
+    verdict := mayStay(share, me, memberAccess(services, orgId, userId, true).permissions)
+    if verdict.code != "" { return refuse(socket, verdict.code, verdict.message) }
+    myId := me.text("id")
+    role := roleOf(me)
+    name := calledName(me)
+    return match sessions.getOr(share.text("live_console_id"), null) {
+        s: Session => {
+            if s.share.text("id") != shareId {
+                sendTo(socket, Json { "type": "console:error", code: "console_not_shared", error: "That session is no longer shared.", routingKey: share.get("routing_key") })
+                return Joined { sessionId: "", participantId: "" }
+            }
+            s.share = share
+            setPeople(s, people)
+            dropViewer(s, myId, "replaced", "You joined this console from another tab.")
+            s.viewers.push(Viewer { socket, participantId: myId })
+            sendTo(socket, Json { "type": "console:attached", participantId: myId, role, ptySize: Json { cols: s.cols, rows: s.rows } })
+            s.recorder.mark("joined: " + name + " (observer)")
+            nameInRecording(s)
+            tellState(s)
+            touch(services, myId)
+            return Joined { sessionId: s.id, participantId: myId }
+        },
+        _ => {
+            sendTo(socket, Json { "type": "console:error", code: "console_not_here", error: "This session is being served by another server instance. Reconnecting…", routingKey: share.get("routing_key") })
+            return Joined { sessionId: "", participantId: "" }
+        },
+    }
+}
+
+export func viewerSaid(services: ApiServices, joined: Joined, msg: Json) void {
+    match sessions.getOr(joined.sessionId, null) {
+        s: Session => {
+            var here = false
+            for viewer in s.viewers { if viewer.participantId == joined.participantId { here = true } }
+            driving := isDriver(personIn(s, joined.participantId))
+            if here && isShared(s) && msg.text("type") == "console:input" && msg.get("data").kind() == "string" {
+                if stateOf(s.share) == "active" && driving {
+                    s.write(msg.text("data"))
+                    s.recorder.input(msg.text("data"))
+                }
+            } else if here && isShared(s) && msg.text("type") == "console:viewport" && msg.num("cols") > 0 && msg.num("rows") > 0 {
+                s.people = sized(s.people, joined.participantId, msg.num("cols"), msg.num("rows"))
+                if driving {
+                    cols := fits(msg.num("cols"), s.cols, 80)
+                    rows := fits(msg.num("rows"), s.rows, 24)
+                    s.resize(cols, rows)
+                    sizeChanged(services, s, cols, rows)
+                }
+                _saved := rowsOrLog(services.db, "[shared-console] viewport", "UPDATE shared_console_participants SET viewport_cols = $2, viewport_rows = $3, last_seen_at = $4 WHERE id = $1 RETURNING id", [jsonValue(joined.participantId), jsonValue(msg.num("cols")), jsonValue(msg.num("rows")), jsonValue(isoAt(currentUnixSec(services)))])
+            }
+        },
+        _ => {},
+    }
+}
+
+export func viewerLeft(joined: Joined) void {
+    match sessions.getOr(joined.sessionId, null) {
+        s: Session => {
+            var kept: Viewer[] = []
+            for viewer in s.viewers {
+                // A second tab replaces the first, whose close comes later.
+                if viewer.participantId != joined.participantId || viewer.socket.isOpen() { kept.push(viewer) }
+            }
+            changed := kept.length != s.viewers.length
+            s.viewers = kept
+            if changed { tellState(s) }
+        },
+        _ => {},
+    }
+}

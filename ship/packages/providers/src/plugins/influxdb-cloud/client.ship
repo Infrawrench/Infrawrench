@@ -1,0 +1,1465 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, replace, startsWith, stripSuffix } from "std/str"
+import { testPattern } from "std/regex"
+import { round, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    withDetailMetricsCapability,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    hostFor,
+    cloudRequest,
+    cloudGetAll,
+    dedicatedRequest,
+    isUnavailableStatus,
+    parseAnnotatedCsv
+} from "./api"
+import { renderInfluxDetail, renderInfluxSidebar } from "./render"
+
+func cacheMs() number { return 20000 }
+func daySeconds() number { return 86400 }
+func metricsWindowMs() number { return 86400000 }
+func nsPerDay() number { return 86400000000000 }
+
+export func permissionTypes() string[] {
+    return [
+        "authorizations",
+        "buckets",
+        "checks",
+        "dashboards",
+        "dbrp",
+        "labels",
+        "notificationEndpoints",
+        "notificationRules",
+        "orgs",
+        "secrets",
+        "tasks",
+        "telegrafs",
+        "users",
+        "variables"
+    ]
+}
+
+export func isFlux(query: string) bool {
+    return testPattern("\\|>", "", query) || testPattern("^\\s*import\\s+\"", "", query)
+}
+
+func compactFields(raw: Json) Json {
+    var out = Json {}
+    for key in raw.keys() {
+        val := raw.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "number" && !finite(val.asNum()) { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+func parseCsvList(raw: string) string[] {
+    text := trim(raw)
+    if text == "" { return [] }
+    if startsWith(text, "[") {
+        parsed := readJson(text)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := trim(item.asText())
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    normalized := replace(text, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func parseNonNegative(raw: string, label: string) Json {
+    n := parseNumber(raw)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, error: label + " must be zero or more." }
+    }
+    return Json { ok: true, value: n }
+}
+
+func retentionRulesFor(days: number) Json[] {
+    if days > 0 {
+        return [Json { type: "expire", everySeconds: round(days * daySeconds()) }]
+    }
+    return []
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json) Json {
+    timestamp := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "influxdb-cloud",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: compactFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func describePermissions(auth: Json) Json {
+    perms := auth.rows("permissions")
+    var globalTypes: string[] = []
+    var labels: string[] = []
+    for p in perms {
+        res := p.get("resource")
+        rType := res.text("type")
+        rId := res.text("id")
+        rName := res.text("name")
+        action := p.text("action")
+        if rId == "" && rName == "" {
+            tag := rType + ":" + action
+            if !includes(globalTypes, tag) { globalTypes.push(tag) }
+        }
+        actionLabel := action != "" ? action : "?"
+        typeLabel := rType != "" ? rType : "?"
+        suffix := rName != "" ? " " + rName : (rId != "" ? " " + rId : "")
+        labels.push(actionLabel + " " + typeLabel + suffix)
+    }
+    var allAccess = true
+    for pt in permissionTypes() {
+        if !includes(globalTypes, pt + ":read") || !includes(globalTypes, pt + ":write") {
+            allAccess = false
+            break
+        }
+    }
+    return Json {
+        text: allAccess ? "All access" : join(labels, ", "),
+        allAccess
+    }
+}
+
+export func createInfluxClient(credentials: Json, types: Json[], services: HostServices) PluginClient | null {
+    http := httpOf(services)
+    token := trim(credentials.text("token"))
+    region := trim(credentials.text("region"))
+    configuredOrgId := trim(credentials.text("orgId"))
+
+    hasCloud := token != "" && region != ""
+    cloudHost := hasCloud ? hostFor(region) : ""
+    if hasCloud && cloudHost == "" {
+        return null
+    }
+
+    dedAccountId := trim(credentials.text("dedicatedAccountId"))
+    dedClusterId := trim(credentials.text("dedicatedClusterId"))
+    dedMgmtToken := trim(credentials.text("dedicatedManagementToken"))
+    hasDedicated := dedAccountId != "" && dedClusterId != "" && dedMgmtToken != ""
+
+    if !hasCloud && !hasDedicated {
+        return null
+    }
+
+    // Short-lived caches (20s), cleared on every mutation
+    var orgCached = false
+    var orgCacheAt = 0
+    var orgCacheVal = ""
+
+    var bucketsCached = false
+    var bucketsCacheAt = 0
+    var bucketsCacheVal: Json[] = []
+
+    var storageCached = false
+    var storageCacheAt = 0
+    var storageCacheVal = Json {}
+
+    var limitsCached = false
+    var limitsCacheAt = 0
+    var limitsCacheVal = Json {}
+
+    invalidate := () => {
+        orgCached = false
+        bucketsCached = false
+        storageCached = false
+        limitsCached = false
+    }
+
+    v2Req := (method: string, path: string, query: Json, body: Json, responseAs: string, acceptHeader: string) => {
+        if !hasCloud {
+            return Json { ok: false, status: 0, error: "This account has no InfluxDB Cloud token configured." }
+        }
+        return cloudRequest(http, cloudHost, token, method, path, query, body, responseAs, acceptHeader)
+    }
+
+    v2Get := (path: string, query: Json) => {
+        return v2Req("GET", path, query, jsonValue(null), "json", "application/json")
+    }
+
+    v2Post := (path: string, body: Json) => {
+        return v2Req("POST", path, Json {}, body, "json", "application/json")
+    }
+
+    v2Patch := (path: string, body: Json) => {
+        return v2Req("PATCH", path, Json {}, body, "json", "application/json")
+    }
+
+    v2Delete := (path: string) => {
+        return v2Req("DELETE", path, Json {}, jsonValue(null), "json", "application/json")
+    }
+
+    v2GetAll := (path: string, listKey: string, query: Json, pageSize: number, maxPages: number) => {
+        if !hasCloud {
+            return Json { ok: false, status: 0, error: "This account has no InfluxDB Cloud token configured." }
+        }
+        return cloudGetAll(http, cloudHost, token, path, listKey, query, pageSize, maxPages)
+    }
+
+    mgmtReq := (method: string, path: string, body: Json) => {
+        if !hasDedicated {
+            return Json { ok: false, status: 0, error: "This account has no Cloud Dedicated management token configured." }
+        }
+        return dedicatedRequest(http, dedAccountId, dedClusterId, dedMgmtToken, method, path, Json {}, body)
+    }
+
+    resolveOrgId := () => {
+        if !hasCloud {
+            return Json { ok: false, status: 0, error: "This account has no InfluxDB Cloud token configured." }
+        }
+        if configuredOrgId != "" {
+            return Json { ok: true, id: configuredOrgId }
+        }
+        if orgCached && (now() - orgCacheAt) < cacheMs() {
+            return Json { ok: true, id: orgCacheVal }
+        }
+        res := v2Get("/api/v2/orgs", Json {})
+        if !res.flag("ok") { return res }
+        orgs := res.get("body").rows("orgs")
+        if orgs.length == 0 || orgs[0].text("id") == "" {
+            return Json { ok: false, status: 0, error: "The token can see no organization." }
+        }
+        orgCacheVal = orgs[0].text("id")
+        orgCacheAt = now()
+        orgCached = true
+        return Json { ok: true, id: orgCacheVal }
+    }
+
+    loadBuckets := () => {
+        if bucketsCached && (now() - bucketsCacheAt) < cacheMs() {
+            return Json { ok: true, items: bucketsCacheVal }
+        }
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        res := v2GetAll("/api/v2/buckets", "buckets", Json { orgID: orgRes.text("id") }, 100, 100)
+        if !res.flag("ok") { return res }
+        bucketsCacheVal = res.rows("items")
+        bucketsCacheAt = now()
+        bucketsCached = true
+        return res
+    }
+
+    loadTasks := () => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        return v2GetAll("/api/v2/tasks", "tasks", Json { orgID: orgRes.text("id"), type: "basic" }, 500, 20)
+    }
+
+    loadChecks := () => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        return v2GetAll("/api/v2/checks", "checks", Json { orgID: orgRes.text("id") }, 100, 100)
+    }
+
+    loadNotificationRules := () => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        return v2GetAll("/api/v2/notificationRules", "notificationRules", Json { orgID: orgRes.text("id") }, 100, 100)
+    }
+
+    loadNotificationEndpoints := () => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        return v2GetAll("/api/v2/notificationEndpoints", "notificationEndpoints", Json { orgID: orgRes.text("id") }, 100, 100)
+    }
+
+    loadDashboards := () => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        return v2GetAll("/api/v2/dashboards", "dashboards", Json { orgID: orgRes.text("id") }, 100, 100)
+    }
+
+    loadDedicatedDatabases := () => {
+        res := mgmtReq("GET", "/databases", jsonValue(null))
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), "InfluxDB", "/databases", "")
+        if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+        return Json { ok: true, items: checked.rows("items") }
+    }
+
+    loadLimits := () => {
+        if limitsCached && (now() - limitsCacheAt) < cacheMs() {
+            return Json { ok: true, body: limitsCacheVal }
+        }
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        res := v2Get("/api/v2/orgs/" + pathEncode(orgRes.text("id")) + "/limits", Json {})
+        if !res.flag("ok") { return res }
+        limitsCacheVal = res.get("body")
+        limitsCacheAt = now()
+        limitsCached = true
+        return Json { ok: true, body: limitsCacheVal }
+    }
+
+    loadUsageRows := (startSec: number, stopSec: number) => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") { return orgRes }
+        res := v2Req(
+            "GET",
+            "/api/v2/orgs/" + pathEncode(orgRes.text("id")) + "/usage",
+            Json { start: startSec, stop: stopSec },
+            jsonValue(null),
+            "text",
+            "text/csv"
+        )
+        if !res.flag("ok") { return res }
+        return Json { ok: true, rows: parseAnnotatedCsv(res.text("body")) }
+    }
+
+    loadStorageByBucket := () => {
+        if storageCached && (now() - storageCacheAt) < cacheMs() {
+            return Json { ok: true, map: storageCacheVal }
+        }
+        nowSec := floor(now() / 1000)
+        usageRes := loadUsageRows(nowSec - 3 * 3600, nowSec)
+        if !usageRes.flag("ok") {
+            if usageRes.num("status") == 401 { return usageRes }
+            storageCacheVal = Json {}
+            storageCacheAt = now()
+            storageCached = true
+            return Json { ok: true, map: Json {} }
+        }
+        var latestAt = Json {}
+        var latestVal = Json {}
+        for row in usageRes.rows("rows") {
+            if row.text("_measurement") != "storage_usage_bucket_bytes" { continue }
+            bid := row.text("bucket_id")
+            if bid == "" { continue }
+            val := parseNumber(row.text("_value"))
+            if !finite(val) { continue }
+            at := row.text("_time")
+            prevAt := latestAt.get(bid)
+            if !prevAt.present() || compareText(at, prevAt.asText()) > 0 {
+                latestAt = latestAt.set(bid, jsonValue(at))
+                latestVal = latestVal.set(bid, jsonValue(val))
+            }
+        }
+        storageCacheVal = latestVal
+        storageCacheAt = now()
+        storageCached = true
+        return Json { ok: true, map: latestVal }
+    }
+
+    mapBucket := (accountId: string, b: Json, storageMap: Json) => {
+        bid := b.text("id")
+        rules := b.rows("retentionRules")
+        hasEvery := rules.length > 0 && rules[0].get("everySeconds").kind() == "number"
+        retDays := hasEvery ? round((rules[0].num("everySeconds") / daySeconds()) * 1000) / 1000 : 0
+        var fields = Json {
+            name: b.text("name"),
+            description: b.text("description"),
+            bucketId: bid,
+            orgId: b.text("orgID"),
+            region,
+            retentionDays: retDays,
+            schemaType: b.text("schemaType"),
+            type: b.text("type"),
+            createdAt: b.text("createdAt")
+        }
+        stored := storageMap.get(bid)
+        if stored.kind() == "number" {
+            fields = fields.set("storageBytes", stored)
+        }
+        return makeInstance(accountId, "influx-bucket", bid, b.text("name"), fields)
+    }
+
+    mapAuth := (accountId: string, a: Json) => {
+        desc := describePermissions(a)
+        aid := a.text("id")
+        display := a.text("description") != "" ? a.text("description") : aid
+        return makeInstance(accountId, "influx-token", aid, display, Json {
+            description: a.text("description"),
+            tokenId: aid,
+            status: a.text("status"),
+            permissions: desc.text("text"),
+            allAccess: desc.flag("allAccess"),
+            user: a.text("user"),
+            region,
+            createdAt: a.text("createdAt")
+        })
+    }
+
+    mapTask := (accountId: string, t: Json) => {
+        tid := t.text("id")
+        return makeInstance(accountId, "influx-task", tid, t.text("name"), Json {
+            name: t.text("name"),
+            taskId: tid,
+            status: t.text("status"),
+            every: t.text("every"),
+            cron: t.text("cron"),
+            offset: t.text("offset"),
+            description: t.text("description"),
+            lastRunStatus: t.text("lastRunStatus"),
+            lastRunError: t.text("lastRunError"),
+            latestCompleted: t.text("latestCompleted"),
+            region
+        })
+    }
+
+    mapAlert := (accountId: string, typeId: string, a: Json) => {
+        aid := a.text("id")
+        return makeInstance(accountId, typeId, aid, a.text("name"), Json {
+            name: a.text("name"),
+            description: a.text("description"),
+            status: a.text("status"),
+            kind: a.text("type"),
+            every: a.text("every"),
+            endpointId: a.text("endpointID"),
+            url: a.text("url"),
+            lastRunStatus: a.text("lastRunStatus"),
+            lastRunError: a.text("lastRunError"),
+            region
+        })
+    }
+
+    mapDedicatedDb := (accountId: string, d: Json) => {
+        dname := d.text("name")
+        var fields = Json {
+            name: dname,
+            clusterId: d.text("clusterId") != "" ? d.text("clusterId") : dedClusterId
+        }
+        if d.get("retentionPeriod").kind() == "number" {
+            fields = fields.set("retentionDays", jsonValue(round((d.num("retentionPeriod") / nsPerDay()) * 1000) / 1000))
+        }
+        if d.get("maxTables").kind() == "number" {
+            fields = fields.set("maxTables", d.get("maxTables"))
+        }
+        if d.get("maxColumnsPerTable").kind() == "number" {
+            fields = fields.set("maxColumnsPerTable", d.get("maxColumnsPerTable"))
+        }
+        var ptParts: string[] = []
+        for p in d.rows("partitionTemplate") {
+            val := p.get("value")
+            valStr := val.kind() == "string" ? val.asText() : val.encode()
+            ptParts.push(p.text("type") + ":" + valStr)
+        }
+        if ptParts.length > 0 {
+            fields = fields.set("partitionTemplate", jsonValue(join(ptParts, ", ")))
+        }
+        return makeInstance(accountId, "influx-dedicated-database", dname, dname, fields)
+    }
+
+    mapDedicatedToken := (accountId: string, t: Json) => {
+        tid := t.text("id")
+        perms := t.rows("permissions")
+        var permTexts: string[] = []
+        var allDbs = false
+        for p in perms {
+            permTexts.push(p.text("action") + " " + p.text("resource"))
+            if p.text("resource") == "*" { allDbs = true }
+        }
+        display := t.text("description") != "" ? t.text("description") : tid
+        return makeInstance(accountId, "influx-dedicated-token", tid, display, Json {
+            description: t.text("description"),
+            tokenId: tid,
+            permissions: join(permTexts, ", "),
+            allDatabases: allDbs,
+            createdAt: t.text("createdAt"),
+            expiresAt: t.text("expiresAt")
+        })
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        isCloudType := typeId != "influx-dedicated-database" && typeId != "influx-dedicated-token"
+        if isCloudType && !hasCloud { return Json { ok: true, items: [] } }
+        if !isCloudType && !hasDedicated { return Json { ok: true, items: [] } }
+
+        if typeId == "influx-org" {
+            orgRes := resolveOrgId()
+            if !orgRes.flag("ok") { return orgRes }
+            orgId := orgRes.text("id")
+            oRes := v2Get("/api/v2/orgs/" + pathEncode(orgId), Json {})
+            if !oRes.flag("ok") { return oRes }
+            o := oRes.get("body")
+            lRes := loadLimits()
+            l := lRes.flag("ok") ? lRes.get("body").get("limits") : Json {}
+            rawEngine := o.text("defaultStorageType")
+            engine := rawEngine == "iox" ? "InfluxDB 3 (Serverless)" : (rawEngine == "tsm" ? "TSM" : rawEngine)
+            var fields = Json {
+                name: o.text("name"),
+                orgId: o.text("id"),
+                storageEngine: engine,
+                region,
+                status: o.text("status"),
+                createdAt: o.text("createdAt")
+            }
+            bucketLim := l.get("bucket")
+            if bucketLim.get("maxBuckets").kind() == "number" {
+                fields = fields.set("maxBuckets", bucketLim.get("maxBuckets"))
+            }
+            if bucketLim.get("maxRetentionDuration").kind() == "number" && bucketLim.num("maxRetentionDuration") != 0 {
+                fields = fields.set("maxRetentionDays", jsonValue(round(bucketLim.num("maxRetentionDuration") / nsPerDay())))
+            }
+            if l.get("task").get("maxTasks").kind() == "number" {
+                fields = fields.set("maxTasks", l.get("task").get("maxTasks"))
+            }
+            if l.get("check").get("maxChecks").kind() == "number" {
+                fields = fields.set("maxChecks", l.get("check").get("maxChecks"))
+            }
+            rateLim := l.get("rate")
+            if rateLim.get("writeKBs").kind() == "number" {
+                fields = fields.set("writeKBs", rateLim.get("writeKBs"))
+            }
+            if rateLim.get("readKBs").kind() == "number" {
+                fields = fields.set("readKBs", rateLim.get("readKBs"))
+            }
+            if rateLim.get("cardinality").kind() == "number" {
+                fields = fields.set("cardinality", rateLim.get("cardinality"))
+            }
+            return Json { ok: true, items: [makeInstance(accountId, "influx-org", o.text("id"), o.text("name"), fields)] }
+        }
+
+        if typeId == "influx-bucket" {
+            bRes := loadBuckets()
+            if !bRes.flag("ok") { return bRes }
+            sRes := loadStorageByBucket()
+            if !sRes.flag("ok") { return sRes }
+            sMap := sRes.get("map")
+            var items: Json[] = []
+            for b in bRes.rows("items") {
+                if b.text("type") == "system" { continue }
+                items.push(mapBucket(accountId, b, sMap))
+            }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-token" {
+            orgRes := resolveOrgId()
+            if !orgRes.flag("ok") { return orgRes }
+            res := v2Get("/api/v2/authorizations", Json { orgID: orgRes.text("id") })
+            if !res.flag("ok") { return res }
+            checked := requireListPage(res.get("body"), "InfluxDB", "/api/v2/authorizations", "authorizations")
+            if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+            var items: Json[] = []
+            for a in checked.rows("items") {
+                items.push(mapAuth(accountId, a))
+            }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-task" {
+            res := loadTasks()
+            if !res.flag("ok") {
+                if isUnavailableStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for t in res.rows("items") { items.push(mapTask(accountId, t)) }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-check" {
+            res := loadChecks()
+            if !res.flag("ok") {
+                if isUnavailableStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for c in res.rows("items") { items.push(mapAlert(accountId, "influx-check", c)) }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-notification-rule" {
+            res := loadNotificationRules()
+            if !res.flag("ok") {
+                if isUnavailableStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for r in res.rows("items") { items.push(mapAlert(accountId, "influx-notification-rule", r)) }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-notification-endpoint" {
+            res := loadNotificationEndpoints()
+            if !res.flag("ok") {
+                if isUnavailableStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for e in res.rows("items") { items.push(mapAlert(accountId, "influx-notification-endpoint", e)) }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-dashboard" {
+            res := loadDashboards()
+            if !res.flag("ok") {
+                if isUnavailableStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for d in res.rows("items") {
+                did := d.text("id")
+                items.push(makeInstance(accountId, "influx-dashboard", did, d.text("name"), Json {
+                    name: d.text("name"),
+                    description: d.text("description"),
+                    cells: d.rows("cells").length,
+                    region,
+                    updatedAt: d.get("meta").text("updatedAt")
+                }))
+            }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-telegraf" {
+            orgRes := resolveOrgId()
+            if !orgRes.flag("ok") { return orgRes }
+            res := v2Get("/api/v2/telegrafs", Json { orgID: orgRes.text("id") })
+            if !res.flag("ok") {
+                if isUnavailableStatus(res.num("status")) { return Json { ok: true, items: [] } }
+                return res
+            }
+            checked := requireListPage(res.get("body"), "InfluxDB", "/api/v2/telegrafs", "configurations")
+            if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+            var items: Json[] = []
+            for t in checked.rows("items") {
+                tid := t.text("id")
+                var bNames: string[] = []
+                for bn in t.get("metadata").rows("buckets") {
+                    if bn.asText() != "" { bNames.push(bn.asText()) }
+                }
+                items.push(makeInstance(accountId, "influx-telegraf", tid, t.text("name"), Json {
+                    name: t.text("name"),
+                    description: t.text("description"),
+                    buckets: join(bNames, ", "),
+                    region
+                }))
+            }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-dedicated-database" {
+            res := loadDedicatedDatabases()
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for d in res.rows("items") { items.push(mapDedicatedDb(accountId, d)) }
+            return Json { ok: true, items }
+        }
+
+        if typeId == "influx-dedicated-token" {
+            res := mgmtReq("GET", "/tokens", jsonValue(null))
+            if !res.flag("ok") { return res }
+            checked := requireListPage(res.get("body"), "InfluxDB", "/tokens", "")
+            if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+            var items: Json[] = []
+            for t in checked.rows("items") {
+                if t.text("revokedAt") != "" { continue }
+                items.push(mapDedicatedToken(accountId, t))
+            }
+            return Json { ok: true, items }
+        }
+
+        return Json { ok: false, status: 0, error: "InfluxDB Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return res }
+        for item in res.rows("items") {
+            if item.text("externalId") == ext {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "InfluxDB Cloud plugin: " + typeId + " " + ext + " not found" }
+    }
+
+    patchAlert := (typeId: string, id: string, body: Json) => {
+        seg := pathEncode(id)
+        if typeId == "influx-check" { return v2Patch("/api/v2/checks/" + seg, body) }
+        if typeId == "influx-notification-rule" { return v2Patch("/api/v2/notificationRules/" + seg, body) }
+        return v2Patch("/api/v2/notificationEndpoints/" + seg, body)
+    }
+
+    deleteAlert := (typeId: string, id: string) => {
+        seg := pathEncode(id)
+        if typeId == "influx-check" { return v2Delete("/api/v2/checks/" + seg) }
+        if typeId == "influx-notification-rule" { return v2Delete("/api/v2/notificationRules/" + seg) }
+        return v2Delete("/api/v2/notificationEndpoints/" + seg)
+    }
+
+    executeQueryInternal := (resourceId: string, query: string) => {
+        if !hasCloud {
+            return Json { ok: false, status: 0, error: "This account has no InfluxDB Cloud token configured." }
+        }
+        started := now()
+        if isFlux(query) {
+            orgRes := resolveOrgId()
+            if !orgRes.flag("ok") { return orgRes }
+            res := v2Req(
+                "POST",
+                "/api/v2/query",
+                Json { orgID: orgRes.text("id") },
+                Json {
+                    query,
+                    type: "flux",
+                    dialect: Json { annotations: ["datatype", "group", "default"] }
+                },
+                "text",
+                "application/csv"
+            )
+            if !res.flag("ok") { return res }
+            return Json {
+                ok: true,
+                result: Json {
+                    rows: parseAnnotatedCsv(res.text("body")),
+                    durationMs: now() - started
+                }
+            }
+        }
+        ext := externalIdOf(resourceId)
+        bRes := loadBuckets()
+        if !bRes.flag("ok") { return bRes }
+        var bName = ""
+        for b in bRes.rows("items") {
+            if b.text("id") == ext {
+                bName = b.text("name")
+                break
+            }
+        }
+        if bName == "" {
+            return Json { ok: false, status: 404, error: "InfluxDB Cloud plugin: bucket " + ext + " not found" }
+        }
+        qRes := v2Get("/query", Json { db: bName, epoch: "ms", q: query })
+        if !qRes.flag("ok") { return qRes }
+        var rows: Json[] = []
+        for result in qRes.get("body").rows("results") {
+            if result.text("error") != "" {
+                return Json { ok: false, status: 0, error: result.text("error") }
+            }
+            for s in result.rows("series") {
+                sName := s.text("name")
+                tags := s.get("tags")
+                cols := s.rows("columns")
+                for vals in s.rows("values") {
+                    var row = Json {}
+                    if sName != "" { row = row.set("measurement", jsonValue(sName)) }
+                    if tags.kind() == "object" {
+                        for tk in tags.keys() {
+                            row = row.set(tk, tags.get(tk))
+                        }
+                    }
+                    vList := vals.list()
+                    var ci = 0
+                    for ci < cols.length {
+                        colName := cols[ci].asText()
+                        if ci < vList.length {
+                            row = row.set(colName, vList[ci])
+                        }
+                        ci = ci + 1
+                    }
+                    rows.push(row)
+                }
+            }
+        }
+        return Json {
+            ok: true,
+            result: Json { rows, durationMs: now() - started }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported PluginClient capabilities & methods
+    // -------------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        form := decodePromptArgs(cmdArgs)
+        invalidate()
+
+        if typeId == "influx-task" && command == "set-flux" {
+            flux := form.text("flux")
+            if trim(flux) == "" { return ClientReply.Err("The Flux cannot be empty.", 0) }
+            res := v2Patch("/api/v2/tasks/" + pathEncode(externalIdOf(resourceId)), Json { flux })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Flux saved." })
+        }
+        return ClientReply.Err("InfluxDB Cloud plugin: command \"" + command + "\" is not supported", 0)
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        query := args.length > 2 ? args[2].asText() : ""
+        res := executeQueryInternal(resourceId, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        mRes := executeQueryInternal(resourceId, "SHOW MEASUREMENTS")
+        if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+        var names: string[] = []
+        for row in mRes.get("result").rows("rows") {
+            mName := row.text("name")
+            if mName != "" && names.length < 50 {
+                names.push(mName)
+            }
+        }
+        var tables: Json[] = []
+        for mName in names {
+            quoted := "\"" + replace(mName, "\"", "\\\"") + "\""
+            fkRes := executeQueryInternal(resourceId, "SHOW FIELD KEYS FROM " + quoted)
+            tkRes := executeQueryInternal(resourceId, "SHOW TAG KEYS FROM " + quoted)
+            var cols: Json[] = [Json { name: "time", type: "timestamp" }]
+            if tkRes.flag("ok") {
+                for row in tkRes.get("result").rows("rows") {
+                    tk := row.text("tagKey")
+                    if tk != "" { cols.push(Json { name: tk, type: "tag" }) }
+                }
+            }
+            if fkRes.flag("ok") {
+                for row in fkRes.get("result").rows("rows") {
+                    fk := row.text("fieldKey")
+                    ft := row.text("fieldType") != "" ? row.text("fieldType") : "field"
+                    if fk != "" { cols.push(Json { name: fk, type: ft }) }
+                }
+            }
+            tables.push(Json { name: mName, columns: cols })
+        }
+        return ClientReply.Ok(jsonValue(tables))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+
+        resolveOutput: (typeId: string, _resourceId: string, outputKey: string, _accountId: string) => {
+            if outputKey == "token" && (typeId == "influx-token" || typeId == "influx-dedicated-token") {
+                return ClientReply.Err("InfluxDB shows a token only when it is created. Create a new token to get one.", 0)
+            }
+            return ClientReply.Err("InfluxDB Cloud plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "influx-task" {
+                return ClientReply.Ok(resource)
+            }
+            ext := resource.text("externalId")
+            res := v2Get("/api/v2/tasks/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            flux := res.get("body").text("flux")
+            outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+            updated := resource.set("resolvedOutputs", outputs.set("__flux", jsonValue(flux)))
+            return ClientReply.Ok(updated)
+        },
+
+        renderDetail: (resource: Json) => {
+            schema := renderInfluxDetail(resource)
+            return ClientReply.Ok(withDetailMetricsCapability(schema, types, resource.text("resourceTypeId"), metricsWindowMs()))
+        },
+
+        renderSidebarItem: (resource: Json) => renderInfluxSidebar(resource),
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "influx-bucket" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "retentionDays",
+                            label: "Retention (days)",
+                            kind: "number",
+                            required: true,
+                            minValue: 0,
+                            defaultValue: "30",
+                            description: "0 keeps data forever. The Free plan allows at most 30 days."
+                        }
+                    ]
+                })
+            }
+            if typeId == "influx-token" {
+                bRes := loadBuckets()
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                var bucketPolicies: Json[] = []
+                for b in bRes.rows("items") {
+                    if b.text("type") == "system" { continue }
+                    bid := b.text("id")
+                    bname := b.text("name") != "" ? b.text("name") : bid
+                    bucketPolicies.push(Json { id: bid, label: bname })
+                }
+                var otherPolicies: Json[] = []
+                for pt in permissionTypes() {
+                    otherPolicies.push(Json { id: pt + ":read", label: "Read " + pt, category: pt })
+                    otherPolicies.push(Json { id: pt + ":write", label: "Write " + pt, category: pt })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "telegraf on web-1" },
+                        Json { key: "readBuckets", label: "Read buckets", kind: "policy-picker", required: false, policies: bucketPolicies },
+                        Json { key: "writeBuckets", label: "Write buckets", kind: "policy-picker", required: false, policies: bucketPolicies },
+                        Json {
+                            key: "other",
+                            label: "Other permissions",
+                            kind: "policy-picker",
+                            required: false,
+                            policies: otherPolicies,
+                            description: "Pick every entry for an all-access token."
+                        }
+                    ]
+                })
+            }
+            if typeId == "influx-task" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "every", label: "Every", kind: "text", required: false, placeholder: "1h", description: "Leave empty to use Cron." },
+                        Json { key: "cron", label: "Cron", kind: "text", required: false, placeholder: "0 * * * *" },
+                        Json { key: "offset", label: "Offset", kind: "text", required: false, placeholder: "5m" },
+                        Json {
+                            key: "flux",
+                            label: "Flux",
+                            kind: "code",
+                            codeLanguage: "plaintext",
+                            required: true,
+                            defaultValue: "from(bucket: \"example\")\n  |> range(start: -task.every)\n  |> aggregateWindow(every: 1m, fn: mean)\n  |> to(bucket: \"example-downsampled\")"
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "influx-dashboard" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "influx-dedicated-database" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "retentionDays",
+                            label: "Retention (days)",
+                            kind: "number",
+                            required: false,
+                            minValue: 0,
+                            defaultValue: "0",
+                            description: "0 keeps data forever."
+                        },
+                        Json { key: "maxTables", label: "Max tables", kind: "number", required: false, minValue: 1, defaultValue: "500" },
+                        Json { key: "maxColumnsPerTable", label: "Max columns per table", kind: "number", required: false, minValue: 1, defaultValue: "200" }
+                    ]
+                })
+            }
+            if typeId == "influx-dedicated-token" {
+                dRes := loadDedicatedDatabases()
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                var allPolicies: Json[] = [Json { id: "*", label: "All databases" }]
+                for d in dRes.rows("items") {
+                    dname := d.text("name")
+                    allPolicies.push(Json { id: dname, label: dname })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "description", label: "Description", kind: "text", required: true },
+                        Json { key: "read", label: "Read", kind: "policy-picker", required: false, policies: allPolicies },
+                        Json { key: "write", label: "Write", kind: "policy-picker", required: false, policies: allPolicies },
+                        Json { key: "expiresAt", label: "Expires (optional)", kind: "datetime", required: false }
+                    ]
+                })
+            }
+            return ClientReply.Err("InfluxDB Cloud plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            invalidate()
+
+            if typeId == "influx-bucket" {
+                rawDays := fields.get("retentionDays").present() ? fields.text("retentionDays") : "0"
+                parsedDays := parseNonNegative(rawDays, "Retention")
+                if !parsedDays.flag("ok") { return ClientReply.Err(parsedDays.text("error"), 0) }
+                orgRes := resolveOrgId()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                var body = Json {
+                    orgID: orgRes.text("id"),
+                    name: trim(fields.text("name")),
+                    retentionRules: retentionRulesFor(parsedDays.num("value"))
+                }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := v2Post("/api/v2/buckets", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBucket(accountId, res.get("body"), Json {}))
+            }
+
+            if typeId == "influx-token" {
+                orgRes := resolveOrgId()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                orgId := orgRes.text("id")
+                var perms: Json[] = []
+                for id in parseCsvList(fields.text("readBuckets")) {
+                    perms.push(Json { action: "read", resource: Json { type: "buckets", id, orgID: orgId } })
+                }
+                for id in parseCsvList(fields.text("writeBuckets")) {
+                    perms.push(Json { action: "write", resource: Json { type: "buckets", id, orgID: orgId } })
+                }
+                for item in parseCsvList(fields.text("other")) {
+                    parts := split(item, ":")
+                    if parts.length >= 2 && parts[0] != "" && parts[1] != "" {
+                        perms.push(Json { action: parts[1], resource: Json { type: parts[0], orgID: orgId } })
+                    }
+                }
+                if perms.length == 0 {
+                    return ClientReply.Err("Pick at least one permission.", 0)
+                }
+                res := v2Post("/api/v2/authorizations", Json {
+                    orgID: orgId,
+                    description: trim(fields.text("description")),
+                    permissions: perms
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                authBody := res.get("body")
+                var inst = mapAuth(accountId, authBody)
+                if authBody.text("token") != "" {
+                    inst = inst.set("resolvedOutputs", inst.get("resolvedOutputs").set("token", jsonValue(authBody.text("token"))))
+                }
+                return ClientReply.Ok(Json {
+                    resource: inst,
+                    warnings: [
+                        Json {
+                            code: "token-shown-once",
+                            message: "Copy the token from its outputs now: InfluxDB will not show it again."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "influx-task" {
+                flux := fields.text("flux")
+                if trim(flux) == "" { return ClientReply.Err("Give the task's Flux.", 0) }
+                if fields.text("every") == "" && fields.text("cron") == "" && !testPattern("option\\s+task", "", flux) {
+                    return ClientReply.Err("Give Every or Cron, or an `option task = {…}` block in the Flux.", 0)
+                }
+                orgRes := resolveOrgId()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                var body = Json {
+                    orgID: orgRes.text("id"),
+                    flux,
+                    status: "active"
+                }
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("every") != "" { body = body.set("every", jsonValue(fields.text("every"))) }
+                if fields.text("cron") != "" { body = body.set("cron", jsonValue(fields.text("cron"))) }
+                if fields.text("offset") != "" { body = body.set("offset", jsonValue(fields.text("offset"))) }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                res := v2Post("/api/v2/tasks", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapTask(accountId, res.get("body")))
+            }
+
+            if typeId == "influx-dashboard" {
+                orgRes := resolveOrgId()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                var body = Json {
+                    orgID: orgRes.text("id"),
+                    name: trim(fields.text("name"))
+                }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := v2Post("/api/v2/dashboards", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                d := res.get("body")
+                return ClientReply.Ok(makeInstance(accountId, "influx-dashboard", d.text("id"), d.text("name"), Json {
+                    name: d.text("name"),
+                    description: d.text("description"),
+                    cells: 0,
+                    region
+                }))
+            }
+
+            if typeId == "influx-dedicated-database" {
+                rawDays := fields.text("retentionDays") != "" ? fields.text("retentionDays") : "0"
+                parsedDays := parseNonNegative(rawDays, "Retention")
+                if !parsedDays.flag("ok") { return ClientReply.Err(parsedDays.text("error"), 0) }
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    retentionPeriod: round(parsedDays.num("value") * nsPerDay())
+                }
+                if fields.text("maxTables") != "" {
+                    mt := parseNumber(fields.text("maxTables"))
+                    if finite(mt) { body = body.set("maxTables", jsonValue(mt)) }
+                }
+                if fields.text("maxColumnsPerTable") != "" {
+                    mc := parseNumber(fields.text("maxColumnsPerTable"))
+                    if finite(mc) { body = body.set("maxColumnsPerTable", jsonValue(mc)) }
+                }
+                res := mgmtReq("POST", "/databases", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDedicatedDb(accountId, res.get("body")))
+            }
+
+            if typeId == "influx-dedicated-token" {
+                var perms: Json[] = []
+                for r in parseCsvList(fields.text("read")) {
+                    perms.push(Json { action: "read", resource: r })
+                }
+                for w in parseCsvList(fields.text("write")) {
+                    perms.push(Json { action: "write", resource: w })
+                }
+                if perms.length == 0 {
+                    return ClientReply.Err("Pick at least one database to read or write.", 0)
+                }
+                var body = Json {
+                    description: trim(fields.text("description")),
+                    permissions: perms
+                }
+                if fields.text("expiresAt") != "" {
+                    body = body.set("expiresAt", jsonValue(fields.text("expiresAt")))
+                }
+                res := mgmtReq("POST", "/tokens", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                tokBody := res.get("body")
+                var inst = mapDedicatedToken(accountId, tokBody)
+                if tokBody.text("accessToken") != "" {
+                    inst = inst.set("resolvedOutputs", inst.get("resolvedOutputs").set("token", jsonValue(tokBody.text("accessToken"))))
+                }
+                return ClientReply.Ok(Json {
+                    resource: inst,
+                    warnings: [
+                        Json {
+                            code: "token-shown-once",
+                            message: "Copy the token from its outputs now: it is not shown again."
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("InfluxDB Cloud plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            ext := externalIdOf(resourceId)
+            seg := pathEncode(ext)
+            invalidate()
+
+            var res = Json { ok: true }
+            if typeId == "influx-bucket" {
+                var body = Json {}
+                if fields.get("name").present() { body = body.set("name", fields.get("name")) }
+                if fields.get("description").present() { body = body.set("description", fields.get("description")) }
+                if fields.get("retentionDays").present() && fields.text("retentionDays") != "" {
+                    parsedDays := parseNonNegative(fields.text("retentionDays"), "Retention")
+                    if !parsedDays.flag("ok") { return ClientReply.Err(parsedDays.text("error"), 0) }
+                    body = body.set("retentionRules", jsonValue(retentionRulesFor(parsedDays.num("value"))))
+                }
+                res = v2Patch("/api/v2/buckets/" + seg, body)
+            } else if typeId == "influx-token" {
+                var body = Json {}
+                if fields.get("description").present() { body = body.set("description", fields.get("description")) }
+                if fields.get("status").present() { body = body.set("status", fields.get("status")) }
+                res = v2Patch("/api/v2/authorizations/" + seg, body)
+            } else if typeId == "influx-task" {
+                var body = Json {}
+                for k in ["name", "status", "every", "cron", "offset", "description"] {
+                    if fields.get(k).present() { body = body.set(k, fields.get(k)) }
+                }
+                res = v2Patch("/api/v2/tasks/" + seg, body)
+            } else if typeId == "influx-check" || typeId == "influx-notification-rule" || typeId == "influx-notification-endpoint" {
+                var body = Json {}
+                for k in ["name", "description", "status"] {
+                    if fields.get(k).present() { body = body.set(k, fields.get(k)) }
+                }
+                res = patchAlert(typeId, ext, body)
+            } else if typeId == "influx-dashboard" {
+                var body = Json {}
+                if fields.get("name").present() { body = body.set("name", fields.get("name")) }
+                if fields.get("description").present() { body = body.set("description", fields.get("description")) }
+                res = v2Patch("/api/v2/dashboards/" + seg, body)
+            } else if typeId == "influx-dedicated-database" {
+                var body = Json {}
+                if fields.text("retentionDays") != "" {
+                    parsedDays := parseNonNegative(fields.text("retentionDays"), "Retention")
+                    if !parsedDays.flag("ok") { return ClientReply.Err(parsedDays.text("error"), 0) }
+                    body = body.set("retentionPeriod", jsonValue(round(parsedDays.num("value") * nsPerDay())))
+                }
+                if fields.text("maxTables") != "" {
+                    mt := parseNumber(fields.text("maxTables"))
+                    if finite(mt) { body = body.set("maxTables", jsonValue(mt)) }
+                }
+                if fields.text("maxColumnsPerTable") != "" {
+                    mc := parseNumber(fields.text("maxColumnsPerTable"))
+                    if finite(mc) { body = body.set("maxColumnsPerTable", jsonValue(mc)) }
+                }
+                res = mgmtReq("PATCH", "/databases/" + seg, body)
+            } else if typeId == "influx-dedicated-token" {
+                var body = Json {}
+                if fields.get("description").present() { body = body.set("description", fields.get("description")) }
+                res = mgmtReq("PATCH", "/tokens/" + seg, body)
+            } else {
+                return ClientReply.Err("InfluxDB Cloud plugin: updating \"" + typeId + "\" is not supported", 0)
+            }
+
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            refreshed := getResourceInternal(typeId, resourceId, accountId)
+            if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+            return ClientReply.Ok(refreshed.get("item"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            seg := pathEncode(ext)
+            invalidate()
+
+            var res = Json { ok: false, status: 0, error: "InfluxDB Cloud plugin: deleting \"" + typeId + "\" is not supported" }
+            if typeId == "influx-bucket" { res = v2Delete("/api/v2/buckets/" + seg) }
+            else if typeId == "influx-token" { res = v2Delete("/api/v2/authorizations/" + seg) }
+            else if typeId == "influx-task" { res = v2Delete("/api/v2/tasks/" + seg) }
+            else if typeId == "influx-check" || typeId == "influx-notification-rule" || typeId == "influx-notification-endpoint" {
+                res = deleteAlert(typeId, ext)
+            } else if typeId == "influx-dashboard" { res = v2Delete("/api/v2/dashboards/" + seg) }
+            else if typeId == "influx-telegraf" { res = v2Delete("/api/v2/telegrafs/" + seg) }
+            else if typeId == "influx-dedicated-database" { res = mgmtReq("DELETE", "/databases/" + seg, jsonValue(null)) }
+            else if typeId == "influx-dedicated-token" { res = mgmtReq("DELETE", "/tokens/" + seg, jsonValue(null)) }
+
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resId = resource.text("id")
+            if resId == "" { resId = resource.text("resourceId") }
+            var ext = resource.text("externalId")
+            if ext == "" { ext = externalIdOf(resId) }
+            invalidate()
+
+            if actionId == "activate" || actionId == "deactivate" {
+                status := actionId == "activate" ? "active" : "inactive"
+                body := Json { status }
+                var res = Json { ok: true }
+                if typeId == "influx-token" { res = v2Patch("/api/v2/authorizations/" + pathEncode(ext), body) }
+                else if typeId == "influx-task" { res = v2Patch("/api/v2/tasks/" + pathEncode(ext), body) }
+                else { res = patchAlert(typeId, ext, body) }
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "influx-task" && actionId == "run" {
+                res := v2Post("/api/v2/tasks/" + pathEncode(ext) + "/runs", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("InfluxDB Cloud plugin: unknown action \"" + actionId + "\"", 0)
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var resourceTypeId = opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if !hasCloud || (resourceTypeId != "influx-bucket" && resourceTypeId != "influx-org") {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - metricsWindowMs()
+            usageRes := loadUsageRows(floor(startMs / 1000), floor(endMs / 1000))
+            if !usageRes.flag("ok") {
+                if isUnavailableStatus(usageRes.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(usageRes.text("error"), usageRes.num("status"))
+            }
+            ext := externalIdOf(resourceId)
+            var labels: string[] = []
+            var grouped = Json {}
+            for row in usageRes.rows("rows") {
+                timeMs := isoMillis(row.text("_time"))
+                val := parseNumber(row.text("_value"))
+                if !finite(timeMs) || !finite(val) { continue }
+                var label = ""
+                if resourceTypeId == "influx-bucket" {
+                    if row.text("bucket_id") != ext || row.text("_measurement") != "storage_usage_bucket_bytes" {
+                        continue
+                    }
+                    label = "Storage"
+                } else {
+                    meas := row.text("_measurement")
+                    label = meas == "storage_usage_bucket_bytes"
+                        ? "Storage (all buckets)"
+                        : trim(meas + " " + row.text("_field"))
+                }
+                if !includes(labels, label) { labels.push(label) }
+                tKey := "" + timeMs
+                seriesMap := grouped.get(label).kind() == "object" ? grouped.get(label) : Json {}
+                prev := seriesMap.get(tKey).kind() == "number" ? seriesMap.num(tKey) : 0
+                grouped = grouped.set(label, seriesMap.set(tKey, jsonValue(prev + val)))
+            }
+            var out: Json[] = []
+            for label in labels {
+                seriesMap := grouped.get(label)
+                var rawPts: Json[] = []
+                for tKey in seriesMap.keys() {
+                    tNum := parseNumber(tKey)
+                    rawPts.push(Json { timestamp: tNum, value: seriesMap.num(tKey) })
+                }
+                ordered := sorted(rawPts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+                var entry = Json { label, points: ordered }
+                if startsWith(label, "Storage") {
+                    entry = entry.set("unit", jsonValue("bytes"))
+                }
+                out.push(entry)
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var resourceTypeId = opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+            res := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("item").get("fields")
+            if resourceTypeId == "influx-bucket" {
+                days := f.get("retentionDays").kind() == "number" ? f.num("retentionDays") : 0
+                storageVal := f.get("storageBytes").kind() == "number"
+                    ? "" + round(f.num("storageBytes") / 1048576) + " MB"
+                    : ""
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Retention", value: days != 0 ? "" + days + " d" : "Forever" },
+                    Json { label: "Storage", value: storageVal }
+                ]))
+            }
+            s := f.text("status")
+            variant := s == "active" ? "status-healthy" : (s != "" ? "status-degraded" : "default")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: s, variant }
+            ]))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            containers := ["Task log"]
+            if typeId != "influx-task" {
+                return ClientReply.Ok(Json { text: "", containers, activeContainer: "Task log" })
+            }
+            res := v2Get("/api/v2/tasks/" + pathEncode(externalIdOf(resourceId)) + "/logs", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            events := res.get("body").rows("events")
+            tail := params.get("tailLines").kind() == "number" && params.num("tailLines") > 0 ? params.num("tailLines") : 100
+            startIdx := events.length > tail ? events.length - tail : 0
+            kept := slice(events, startIdx, events.length)
+            var text = ""
+            for ev in kept {
+                tStr := stripSuffix(replace(ev.text("time"), "T", " "), "Z")
+                text = text + tStr + "  " + ev.text("runID") + "  " + ev.text("message") + "\n"
+            }
+            return ClientReply.Ok(Json {
+                text: text != "" ? text : "No task log yet.\n",
+                containers,
+                activeContainer: "Task log"
+            })
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            if !hasCloud { return ClientReply.Ok(jsonValue([])) }
+            lRes := loadLimits()
+            if !lRes.flag("ok") {
+                if isUnavailableStatus(lRes.num("status")) {
+                    return ClientReply.Err("This organization's plan limits are not readable with this token.", lRes.num("status"))
+                }
+                return ClientReply.Err(lRes.text("error"), lRes.num("status"))
+            }
+            limits := lRes.get("body").get("limits")
+            var out: Json[] = []
+
+            maxBuckets := limits.get("bucket").num("maxBuckets")
+            if maxBuckets > 0 {
+                bRes := loadBuckets()
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                var used = 0
+                for b in bRes.rows("items") {
+                    if b.text("type") != "system" { used = used + 1 }
+                }
+                out.push(Json { id: "buckets", service: "InfluxDB Cloud", name: "Buckets", region, limit: maxBuckets, used })
+            }
+
+            maxTasks := limits.get("task").num("maxTasks")
+            if maxTasks > 0 {
+                tRes := loadTasks()
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                out.push(Json { id: "tasks", service: "InfluxDB Cloud", name: "Tasks", region, limit: maxTasks, used: tRes.rows("items").length })
+            }
+
+            maxChecks := limits.get("check").num("maxChecks")
+            if maxChecks > 0 {
+                cRes := loadChecks()
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                out.push(Json { id: "checks", service: "InfluxDB Cloud", name: "Checks", region, limit: maxChecks, used: cRes.rows("items").length })
+            }
+
+            maxDash := limits.get("dashboard").num("maxDashboards")
+            if maxDash > 0 {
+                dRes := loadDashboards()
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                out.push(Json { id: "dashboards", service: "InfluxDB Cloud", name: "Dashboards", region, limit: maxDash, used: dRes.rows("items").length })
+            }
+
+            maxRules := limits.get("notificationRule").num("maxNotifications")
+            if maxRules > 0 {
+                rRes := loadNotificationRules()
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                out.push(Json { id: "notification-rules", service: "InfluxDB Cloud", name: "Notification rules", region, limit: maxRules, used: rRes.rows("items").length })
+            }
+
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        capabilities
+    }
+}

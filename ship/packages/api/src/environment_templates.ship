@@ -1,0 +1,786 @@
+import { Dict, concat, dict, filter, includes, sorted } from "std/collections"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, parseNumber, round } from "std/math"
+import { SqlDb } from "std/sql"
+import { join, len, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { configCarbon, formSaysCarbon, resourceCost } from "./carbon"
+import { createEnvironment, expectedName, slug, tearDownEnvironment, tidyEnvironments } from "./environments"
+import { Outcome, alreadyThere, broken, done, findRow, refusal, refused, rowsOrLog } from "./found"
+import { freezeRefusal } from "./freezes"
+import { withAccount } from "./provider_call"
+import { tagsOf } from "./tags"
+import { changeIn, rowsIn, takeTurn, together } from "./trials"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+
+// Ephemeral environments: capturing resources into a template, what a copy
+// would cost, and starting, tearing down and forgetting copies. Creating and
+// deleting the resources is in `environments.ship`.
+
+const BASE = "/api/org/:orgId/environments"
+const MOST_MEMBERS = 50
+const MOST_PARAMETERS = 20
+const MOST_TEMPLATES = 100
+const MOST_LIVE = 50
+const LONGEST_NAME = 60
+const LONGEST_NOTE = 500
+const LONGEST_TTL = 720
+const USUAL_MOST_TTL = 168
+const USUAL_TTL = 24
+const KEY = "^[a-z0-9][a-z0-9-]{0,62}$"
+const LIVE = "('creating', 'active', 'partial', 'tearing-down')"
+const TEMPLATE_GONE = "Template not found"
+const GONE = "Environment not found"
+const NAME_TAKEN = "A template with that name already exists"
+
+func quoted(text: string) string { return "\"" + text + "\"" }
+
+func stamp(ctx: RouteContext) Json { return jsonValue(isoFromMillis(currentMillis(ctx.services))) }
+
+func whoOf(ctx: RouteContext) Json { return ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null) }
+
+func noObject(body: Json) HttpReply { return jsonError(400, body.present() ? "Request body must be an object" : "Invalid JSON body") }
+
+func plainText(value: Json) string {
+    if value.kind() == "string" { return value.asText() }
+    return value.kind() == "number" ? "" + value.asNum() : (value.asBool() ? "true" : "false")
+}
+
+// The text, number and boolean values of an object, as text.
+func textValues(value: Json) Json {
+    var out = Json {}
+    if value.kind() != "object" { return out }
+    for key in value.keys() {
+        if includes(["string", "number", "boolean"], value.get(key).kind()) { out = out.set(key, jsonValue(plainText(value.get(key)))) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+func hours(value: Json, usual: number, most: number) number {
+    asked := value.kind() == "number" && finite(value.asNum()) ? floor(value.asNum() + 0.5) : usual
+    return min(max(asked == 0 ? usual : asked, 1), most)
+}
+
+func limitsFrom(maxTtl: Json, usualTtl: Json) Json {
+    most := hours(maxTtl, USUAL_MOST_TTL, LONGEST_TTL)
+    return Json { maxTtlHours: most, defaultTtlHours: hours(usualTtl, USUAL_TTL, most) }
+}
+
+func limitsOf(db: SqlDb, orgId: string) Json {
+    row := findRow(db, "SELECT max_ttl_hours, default_ttl_hours FROM environment_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    return limitsFrom(row.get("max_ttl_hours"), row.get("default_ttl_hours"))
+}
+
+// Both limits are replaced: one that is left out goes back to the usual one.
+func saveLimits(ctx: RouteContext) HttpReply {
+    if ctx.bodyJson.kind() != "object" { return noObject(ctx.bodyJson) }
+    orgId := paramOf(ctx, "orgId")
+    limits := limitsFrom(ctx.bodyJson.get("maxTtlHours"), ctx.bodyJson.get("defaultTtlHours"))
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO environment_settings (organization_id, max_ttl_hours, default_ttl_hours, updated_by_user_id, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (organization_id) DO UPDATE SET max_ttl_hours = excluded.max_ttl_hours, default_ttl_hours = excluded.default_ttl_hours, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at RETURNING organization_id",
+        [jsonValue(orgId), limits.get("maxTtlHours"), limits.get("defaultTtlHours"), whoOf(ctx), stamp(ctx)]
+    )
+    if saved.problem != "" { return refusal(broken("[environments] settings", saved.problem)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "environment_settings.update", "environment_settings", orgId, limits)
+    return httpJson(200, limits, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// What a template may say
+// ---------------------------------------------------------------------------
+
+func dependsOn(member: Json) string[] {
+    var out: string[] = []
+    if member.text("parentMember") != "" { out.push(member.text("parentMember")) }
+    fields := member.get("fields")
+    for key in fields.keys() {
+        value := fields.get(key)
+        if includes(["output", "member-id"], value.text("kind")) && !includes(out, value.text("member")) { out.push(value.text("member")) }
+    }
+    return out
+}
+
+// The order to create members in, each after what it refers to. Members that
+// refer to each other in a loop, or to nothing that exists, are left out.
+func inOrder(members: Json[]) Json[] {
+    placed := dict<bool>()
+    var out: Json[] = []
+    var moved = true
+    for moved {
+        moved = false
+        for member in members {
+            key := member.text("key")
+            if placed.has(key) { continue }
+            var ready = true
+            for other in dependsOn(member) { if other != key && !placed.has(other) { ready = false } }
+            if ready {
+                placed.put(key, true)
+                out.push(member)
+                moved = true
+                // From the top again, so ties follow the template.
+                break
+            }
+        }
+    }
+    return out
+}
+
+func badKey(key: string, what: string) string { return quoted(key) + " is not a valid " + what + " key (lowercase letters, digits and dashes)." }
+
+func templateProblem(name: string, parameters: Json[], members: Json[]) string {
+    if name == "" { return "A template needs a name." }
+    if len(name) > LONGEST_NAME { return "Template names are limited to " + LONGEST_NAME + " characters." }
+    if members.length == 0 { return "A template needs at least one resource." }
+    if members.length > MOST_MEMBERS { return "Templates are limited to " + MOST_MEMBERS + " resources." }
+    if parameters.length > MOST_PARAMETERS { return "Templates are limited to " + MOST_PARAMETERS + " parameters." }
+    memberKeys := dict<bool>()
+    for member in members {
+        key := member.text("key")
+        if !testPattern(KEY, "", key) { return badKey(key, "resource") }
+        if memberKeys.has(key) { return "Duplicate resource key " + quoted(key) + "." }
+        memberKeys.put(key, true)
+        if member.text("pluginId") == "" || member.text("resourceTypeId") == "" || member.text("accountId") == "" { return "Resource " + quoted(key) + " is missing its plugin, type or account." }
+        if member.get("sourceName").kind() != "string" || member.get("fields").kind() != "object" { return "Resource " + quoted(key) + " is missing its name or fields." }
+    }
+    named := dict<bool>()
+    for parameter in parameters {
+        key := parameter.text("key")
+        if !testPattern(KEY, "", key) { return badKey(key, "parameter") }
+        if named.has(key) { return "Duplicate parameter " + quoted(key) + "." }
+        named.put(key, true)
+        if parameter.text("type") == "select" && parameter.rows("options").length == 0 { return "Parameter " + quoted(key) + " is a dropdown with no options." }
+    }
+    for member in members {
+        about := "Resource " + quoted(member.text("key"))
+        fields := member.get("fields")
+        for key in fields.keys() {
+            value := fields.get(key)
+            kind := value.text("kind")
+            if kind == "parameter" && !named.has(value.text("parameter")) { return about + " uses parameter " + quoted(value.text("parameter")) + ", which the template does not define." }
+            if includes(["output", "member-id"], kind) && !memberKeys.has(value.text("member")) { return about + " field " + quoted(key) + " references " + quoted(value.text("member")) + ", which is not in the template." }
+            if !includes(["literal", "parameter", "output", "member-id"], kind) { return about + " field " + quoted(key) + " has no usable value." }
+        }
+        parent := member.text("parentMember")
+        if parent != "" && !memberKeys.has(parent) { return about + " belongs to " + quoted(parent) + ", which is not in the template." }
+    }
+    placed := dict<bool>()
+    for member in inOrder(members) { placed.put(member.text("key"), true) }
+    var stuck: string[] = []
+    for member in members { if !placed.has(member.text("key")) { stuck.push(member.text("key")) } }
+    return stuck.length > 0 ? "These resources reference each other in a loop: " + join(sorted(stuck), ", ") + "." : ""
+}
+
+func templateFrom(body: Json) Outcome {
+    if body.kind() != "object" { return refused(400, body.present() ? "Request body must be an object" : "Invalid JSON body") }
+    if body.get("name").kind() != "string" { return refused(400, "name is required") }
+    if body.get("members").kind() != "array" { return refused(400, "members must be an array") }
+    if body.get("parameters").present() && body.get("parameters").kind() != "array" { return refused(400, "parameters must be an array") }
+    name := trim(body.text("name"))
+    parameters := body.rows("parameters")
+    problem := templateProblem(name, parameters, body.rows("members"))
+    if problem != "" { return refused(400, problem) }
+    about := body.get("description").kind() == "string" ? trim(body.text("description")) : ""
+    return done(Json { name, description: about != "" ? jsonValue(about) : jsonValue(null), parameters, members: body.get("members") })
+}
+
+func parameterProblem(parameters: Json[], given: Json) string {
+    known := dict<bool>()
+    for parameter in parameters {
+        known.put(parameter.text("key"), true)
+        value := given.get(parameter.text("key")).exists() ? given.text(parameter.text("key")) : parameter.text("defaultValue")
+        about := "Parameter " + quoted(parameter.text("label"))
+        if value == "" {
+            if parameter.flag("required") { return about + " is required." }
+            continue
+        }
+        if parameter.text("type") == "number" && !finite(parseNumber(value)) { return about + " must be a number." }
+        if parameter.text("type") == "select" {
+            var ids: string[] = []
+            for option in parameter.rows("options") { ids.push(option.text("id")) }
+            if !includes(ids, value) { return about + " must be one of: " + join(ids, ", ") + "." }
+        }
+    }
+    for key in given.keys() { if !known.has(key) { return "Unknown parameter " + quoted(key) + "." } }
+    return ""
+}
+
+func parameterValues(parameters: Json[], given: Json) Json {
+    var out = Json {}
+    for parameter in parameters {
+        key := parameter.text("key")
+        value := given.get(key).exists() ? given.text(key) : parameter.text("defaultValue")
+        if value != "" { out = out.set(key, jsonValue(value)) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+func templateWire(row: Json, live: number) Json {
+    var none: Json[] = []
+    parameters := jsonColumn(row, "parameters")
+    return Json {
+        id: row.text("id"),
+        name: row.text("name"),
+        description: row.get("description").present() ? row.get("description") : jsonValue(null),
+        parameters: parameters.present() ? parameters : jsonValue(none),
+        members: jsonColumn(row, "members"),
+        createdAt: timeOrNull(row, "created_at"),
+        updatedAt: timeOrNull(row, "updated_at"),
+        activeInstanceCount: live
+    }
+}
+
+func liveCopies(db: SqlDb, orgId: string) Dict<number> {
+    counts := dict<number>()
+    for row in rowsOrLog(db, "[environments] live", "SELECT template_id, CAST(COUNT(*) AS double precision) AS n FROM environment_instances WHERE organization_id = $1 AND template_id IS NOT NULL AND status IN " + LIVE + " GROUP BY template_id", [jsonValue(orgId)]) { counts.put(row.text("template_id"), row.num("n")) }
+    return counts
+}
+
+func templateRow(db: SqlDb, orgId: string, id: string) Json { return findRow(db, "SELECT * FROM environment_templates WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row }
+
+func listTemplates(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    live := liveCopies(ctx.db, orgId)
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.db, "[environments] templates", "SELECT * FROM environment_templates WHERE organization_id = $1 ORDER BY name", [jsonValue(orgId)]) { out.push(templateWire(row, live.getOr(row.text("id"), 0))) }
+    return httpJson(200, Json { templates: out }, Json {})
+}
+
+func getTemplate(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    row := templateRow(ctx.db, orgId, paramOf(ctx, "templateId"))
+    return row.present() ? httpJson(200, templateWire(row, liveCopies(ctx.db, orgId).getOr(row.text("id"), 0)), Json {}) : jsonError(404, TEMPLATE_GONE)
+}
+
+func toldTemplate(ctx: RouteContext, orgId: string, action: string, row: Json, status: number) HttpReply {
+    recordAuditEvent(ctx.services, orgId, ctx.principal, action, "environment_template", row.text("id"), Json { name: row.text("name"), memberCount: jsonColumn(row, "members").list().length })
+    return httpJson(status, templateWire(row, liveCopies(ctx.db, orgId).getOr(row.text("id"), 0)), Json {})
+}
+
+func addTemplate(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    asked := templateFrom(ctx.bodyJson)
+    if asked.problem != "" { return refusal(asked) }
+    var full = false
+    var made: Json[] = []
+    problem := together(ctx.db, (batch) => {
+        takeTurn(batch, "environment templates " + orgId)
+        full = rowsIn(batch, "SELECT id FROM environment_templates WHERE organization_id = $1", [jsonValue(orgId)]).length >= MOST_TEMPLATES
+        if full { return }
+        made = rowsIn(
+            batch,
+            "INSERT INTO environment_templates (id, organization_id, name, description, parameters, members, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING *",
+            [jsonValue(uuid()), jsonValue(orgId), asked.value.get("name"), asked.value.get("description"), jsonValue(asked.value.get("parameters").encode()), jsonValue(asked.value.get("members").encode()), whoOf(ctx), stamp(ctx)]
+        )
+    })
+    if alreadyThere(problem) { return jsonError(409, NAME_TAKEN) }
+    if problem != "" { return refusal(broken("[environments] template", problem)) }
+    if full { return jsonError(400, "Organizations are limited to " + MOST_TEMPLATES + " environment templates") }
+    return toldTemplate(ctx, orgId, "environment_template.create", made[0], 201)
+}
+
+func changeTemplate(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    asked := templateFrom(ctx.bodyJson)
+    if asked.problem != "" { return refusal(asked) }
+    saved := findRow(
+        ctx.db,
+        "UPDATE environment_templates SET name = $1, description = $2, parameters = $3, members = $4, updated_at = $5 WHERE organization_id = $6 AND id = $7 RETURNING *",
+        [asked.value.get("name"), asked.value.get("description"), jsonValue(asked.value.get("parameters").encode()), jsonValue(asked.value.get("members").encode()), stamp(ctx), jsonValue(orgId), jsonValue(paramOf(ctx, "templateId"))]
+    )
+    if alreadyThere(saved.problem) { return jsonError(409, NAME_TAKEN) }
+    if saved.problem != "" { return refusal(broken("[environments] template", saved.problem)) }
+    if !saved.row.present() { return jsonError(404, TEMPLATE_GONE) }
+    return toldTemplate(ctx, orgId, "environment_template.update", saved.row, 200)
+}
+
+// Copies outlive their template: they have their own expiry, and keep its name.
+func dropTemplate(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    var gone: Json[] = []
+    problem := together(ctx.db, (batch) => {
+        changeIn(batch, "UPDATE environment_instances SET template_id = NULL WHERE organization_id = $1 AND template_id = $2", [jsonValue(orgId), jsonValue(paramOf(ctx, "templateId"))])
+        gone = rowsIn(batch, "DELETE FROM environment_templates WHERE organization_id = $1 AND id = $2 RETURNING id, name", [jsonValue(orgId), jsonValue(paramOf(ctx, "templateId"))])
+    })
+    if problem != "" { return refusal(broken("[environments] template", problem)) }
+    if gone.length == 0 { return jsonError(404, TEMPLATE_GONE) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "environment_template.delete", "environment_template", gone[0].text("id"), Json { name: gone[0].text("name") })
+    return httpReply(204, Json {}, "")
+}
+
+// ---------------------------------------------------------------------------
+// Capture
+// ---------------------------------------------------------------------------
+
+func hasTag(row: Json, key: string, value: Json) bool {
+    outputs := jsonColumn(row, "outputs_json")
+    fields := jsonColumn(row, "fields_json")
+    tags := tagsOf((outputs.kind() == "object" ? outputs : Json {}).merge(fields.kind() == "object" ? fields : Json {}))
+    for name in tags.keys() {
+        if toLower(name) == toLower(key) { return value.kind() != "string" || tags.getOr(name, "") == value.asText() }
+    }
+    return false
+}
+
+func chosen(db: SqlDb, orgId: string, body: Json) Outcome {
+    var args: Json[] = [jsonValue(orgId)]
+    var marks: string[] = []
+    if body.get("resourceIds").kind() == "array" {
+        for id in body.get("resourceIds").list() {
+            if id.kind() != "string" { continue }
+            args.push(id)
+            marks.push("$" + args.length)
+        }
+    }
+    accountId := body.get("accountId").kind() == "string" ? body.text("accountId") : ""
+    if marks.length == 0 && accountId == "" { return refused(400, "Choose an account or some resources to capture") }
+    var narrow = marks.length > 0 ? " AND id IN (" + join(marks, ", ") + ")" : ""
+    if accountId != "" {
+        args.push(jsonValue(accountId))
+        narrow = narrow + " AND account_id = $" + args.length
+    }
+    // One over the limit, so that too many is said rather than cut off.
+    var rows = rowsOrLog(db, "[environments] capture", "SELECT id, account_id, plugin_id, resource_type_id, display_name, external_id, parent_resource_id, fields_json, outputs_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL" + narrow + " ORDER BY resource_type_id, display_name LIMIT " + (MOST_MEMBERS + 1), args)
+    if body.get("tagKey").kind() == "string" && body.text("tagKey") != "" { rows = filter(rows, (row: Json) => hasTag(row, body.text("tagKey"), body.get("tagValue"))) }
+    if rows.length == 0 { return refused(404, "That selection matched no resources") }
+    if rows.length > MOST_MEMBERS { return refused(400, "That selection is larger than the " + MOST_MEMBERS + "-resource limit. Narrow it with a tag or pick resources explicitly") }
+    return done(jsonValue(rows))
+}
+
+// What each kind's own create form asks for, by plugin and type. A kind with
+// no form cannot be created, so it cannot be captured either.
+func formsFor(ctx: RouteContext, orgId: string, rows: Json[]) Dict<Json> {
+    forms := dict<Json>()
+    for row in rows {
+        key := row.text("plugin_id") + ":" + row.text("resource_type_id")
+        if forms.has(key) { continue }
+        reply := withAccount(ctx.services, orgId, row.text("account_id"), (_plugin: Plugin, client: PluginClient) => {
+            if client.getCreateConfig == null { return ClientReply.Void }
+            ask := client.getCreateConfig
+            return ask(row.text("resource_type_id"), jsonValue(null))
+        })
+        var none: Json[] = []
+        forms.put(key, replyOk(reply) ? jsonValue(replyJson(reply).rows("fields")) : jsonValue(none))
+    }
+    return forms
+}
+
+// Which selected resource's output each field is, by "resource field".
+func outputsUsed(ctx: RouteContext, rows: Json[]) Dict<Json> {
+    var args: Json[] = []
+    var marks: string[] = []
+    for row in rows {
+        args.push(row.get("id"))
+        marks.push("$" + args.length)
+    }
+    within := " IN (" + join(marks, ", ") + ")"
+    out := dict<Json>()
+    for sql in [
+        "SELECT resource_id AS consumer, field_key, source_resource_id AS provider, source_output_key AS output FROM secret_field_states WHERE resolution_kind = 'output-ref' AND source_resource_id IS NOT NULL AND source_output_key IS NOT NULL AND resource_id" + within,
+        "SELECT consumer_resource_id AS consumer, consumer_field_key AS field_key, provider_resource_id AS provider, provider_output_key AS output FROM associations WHERE consumer_resource_id" + within
+    ] {
+        for ref in rowsOrLog(ctx.db, "[environments] references", sql, args) {
+            at := ref.text("consumer") + " " + ref.text("field_key")
+            if !out.has(at) { out.put(at, ref) }
+        }
+    }
+    return out
+}
+
+func freshKey(text: string, taken: Dict<bool>) string {
+    base := slug(text) != "" ? slug(text) : "item"
+    var key = base
+    var n = 1
+    for taken.has(key) {
+        n = n + 1
+        key = base + "-" + n
+    }
+    taken.put(key, true)
+    return key
+}
+
+func plainOptions(field: Json) Json {
+    var out: Json[] = []
+    for option in field.rows("options") {
+        plain := Json { id: option.get("id"), label: option.get("label") }
+        out.push(option.text("description") != "" ? plain.set("description", option.get("description")) : plain)
+    }
+    return jsonValue(out)
+}
+
+// One parameter for each knob (region, size, disk, choice) that every member
+// having it agrees on.
+func suggested(members: Json[]) Json[] {
+    knobs := Json { "region-picker": "region", "size-picker": "size", "disk-slider": "disk", select: "option" }
+    var order: string[] = []
+    values := dict<Json>()
+    differs := dict<bool>()
+    for member in members {
+        meta := member.get("fieldMeta")
+        for key in meta.keys() {
+            said := meta.get(key)
+            if !said.flag("parameterisable") || !knobs.get(said.text("kind")).exists() { continue }
+            value := member.get("fields").get(key).text("value")
+            if !values.has(key) {
+                order.push(key)
+                values.put(key, said.set("value", jsonValue(value)))
+            } else if values.getOr(key, Json {}).text("value") != value { differs.put(key, true) }
+        }
+    }
+    var out: Json[] = []
+    taken := dict<bool>()
+    for key in order {
+        if differs.has(key) { continue }
+        said := values.getOr(key, Json {})
+        choice := said.text("kind") == "select"
+        var parameter = (Json { key: freshKey(knobs.text(said.text("kind")), taken), label: said.text("label"), required: true, defaultValue: said.text("value") }).set("type", jsonValue(choice ? "select" : "string"))
+        if choice && said.get("options").exists() { parameter = parameter.set("options", said.get("options")) }
+        out.push(parameter)
+    }
+    return out
+}
+
+// A draft for the editor. Nothing is saved.
+func capture(ctx: RouteContext) HttpReply {
+    if ctx.bodyJson.kind() != "object" { return noObject(ctx.bodyJson) }
+    orgId := paramOf(ctx, "orgId")
+    picked := chosen(ctx.db, orgId, ctx.bodyJson)
+    if picked.problem != "" { return refusal(picked) }
+    rows := picked.value.list()
+    forms := formsFor(ctx, orgId, rows)
+    refs := outputsUsed(ctx, rows)
+
+    taken := dict<bool>()
+    keys := dict<string>()
+    byExternal := dict<string>()
+    var skipped: Json[] = []
+    for row in rows {
+        if forms.getOr(row.text("plugin_id") + ":" + row.text("resource_type_id"), Json {}).list().length == 0 {
+            skipped.push(Json { resourceId: row.get("id"), displayName: row.get("display_name"), reason: "This resource type cannot be created by its plugin, so it cannot be stamped out." })
+            continue
+        }
+        key := freshKey(row.text("display_name"), taken)
+        keys.put(row.text("id"), key)
+        // An id that two of them share identifies neither.
+        outside := row.text("external_id")
+        if outside != "" { byExternal.put(outside, byExternal.has(outside) ? "" : key) }
+    }
+
+    var members: Json[] = []
+    for row in rows {
+        id := row.text("id")
+        if !keys.has(id) { continue }
+        key := keys.getOr(id, "")
+        now := textValues(jsonColumn(row, "fields_json"))
+        var fields = Json {}
+        var meta = Json {}
+        var nameKey = ""
+        for field in forms.getOr(row.text("plugin_id") + ":" + row.text("resource_type_id"), Json {}).list() {
+            name := field.text("key")
+            value := now.text(name)
+            if field.flag("transient") || value == "" { continue }
+            ref := refs.getOr(id + " " + name, Json {})
+            same := byExternal.getOr(value, "")
+            var kept = Json { kind: "literal", value }
+            if ref.present() && keys.has(ref.text("provider")) { kept = Json { kind: "output", member: keys.getOr(ref.text("provider"), ""), outputKey: ref.text("output") } } else if same != "" && same != key { kept = Json { kind: "member-id", member: same } }
+            fields = fields.set(name, kept)
+            if nameKey == "" && value == row.text("display_name") { nameKey = name }
+            var about = Json { label: field.text("label"), kind: field.text("kind"), required: field.flag("required"), parameterisable: kept.text("kind") == "literal" }
+            if field.get("options").kind() == "array" { about = about.set("options", plainOptions(field)) }
+            meta = meta.set(name, about)
+        }
+        var member = Json { key, pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), accountId: row.get("account_id"), sourceName: row.get("display_name"), sourceResourceId: id, fields, fieldMeta: meta }
+        if nameKey != "" { member = member.set("nameFieldKey", jsonValue(nameKey)) }
+        if keys.has(row.text("parent_resource_id")) { member = member.set("parentMember", jsonValue(keys.getOr(row.text("parent_resource_id"), ""))) }
+        members.push(member)
+    }
+    return httpJson(200, Json { members, suggestedParameters: suggested(members), skipped }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// What a copy would cost, and starting one
+// ---------------------------------------------------------------------------
+
+func accountFor(member: Json, overrides: Json) string { return overrides.get(member.text("key")).exists() ? overrides.text(member.text("key")) : member.text("accountId") }
+
+func estimate(ctx: RouteContext) HttpReply {
+    if ctx.bodyJson.kind() != "object" { return noObject(ctx.bodyJson) }
+    orgId := paramOf(ctx, "orgId")
+    template := templateRow(ctx.db, orgId, paramOf(ctx, "templateId"))
+    if !template.present() { return jsonError(404, TEMPLATE_GONE) }
+    parameters := jsonColumn(template, "parameters").list()
+    given := textValues(ctx.bodyJson.get("parameters"))
+    problem := parameterProblem(parameters, given)
+    if problem != "" { return jsonError(400, problem) }
+    values := parameterValues(parameters, given)
+    overrides := textValues(ctx.bodyJson.get("accountOverrides"))
+    var members: Json[] = []
+    var total = 0
+    var currency = ""
+    var priced = false
+    var partial = false
+    var unpriced = 0
+    var kg = 0
+    var placed = false
+    var unplaced = 0
+    for member in jsonColumn(template, "members").list() {
+        accountId := accountFor(member, overrides)
+        // Another member's id or output does not exist yet, and no price needs it.
+        var fields = Json {}
+        for name in member.get("fields").keys() {
+            value := member.get("fields").get(name)
+            if value.text("kind") == "literal" { fields = fields.set(name, value.get("value")) }
+            if value.text("kind") == "parameter" && values.get(value.text("parameter")).exists() { fields = fields.set(name, values.get(value.text("parameter"))) }
+        }
+        var emits = jsonValue(null)
+        if formSaysCarbon(member.text("pluginId"), member.text("resourceTypeId")) {
+            footprint := configCarbon(ctx.services, orgId, accountId, member.text("pluginId"), member.text("resourceTypeId"), fields)
+            if footprint.present() {
+                emits = footprint.get("kgCo2e")
+                kg = kg + footprint.num("kgCo2e")
+                placed = true
+            } else { unplaced = unplaced + 1 }
+        }
+        cost := resourceCost(ctx.services, orgId, accountId, member.text("resourceTypeId"), "", fields)
+        if cost.present() && currency == "" { currency = cost.text("currency") }
+        // Money in two currencies has no sum; the first one wins.
+        if cost.present() && cost.text("currency") == currency {
+            priced = true
+            total = total + cost.num("monthlyAmount")
+            if cost.flag("partial") { partial = true }
+        } else { unpriced = unpriced + 1 }
+        members.push(Json {
+            memberKey: member.get("key"),
+            displayName: member.get("sourceName"),
+            monthlyAmount: cost.present() ? cost.get("monthlyAmount") : jsonValue(null),
+            currency: cost.present() ? cost.get("currency") : jsonValue(null),
+            monthlyKgCo2e: emits
+        })
+    }
+    return httpJson(200, Json {
+        monthlyAmount: priced ? jsonValue(round(total * 100) / 100) : jsonValue(null),
+        currency: priced ? jsonValue(currency) : jsonValue(null),
+        partial: unpriced > 0 || partial,
+        unpricedCount: unpriced,
+        monthlyKgCo2e: placed ? jsonValue(kg) : jsonValue(null),
+        uncarbonedCount: unplaced,
+        members
+    }, Json {})
+}
+
+func ttlProblem(hoursAsked: number, limits: Json) string {
+    if !finite(hoursAsked) { return "A time-to-live is required." }
+    if hoursAsked < 1 { return "The shortest time-to-live is 1 hour." }
+    return hoursAsked > limits.num("maxTtlHours") ? "This organization limits ephemeral environments to " + limits.num("maxTtlHours") + " hours." : ""
+}
+
+// What is asked for, checked. `value` has all that is needed to save the copy.
+func copyFrom(ctx: RouteContext, orgId: string) Outcome {
+    body := ctx.bodyJson
+    if body.get("name").kind() != "string" { return refused(400, "name is required") }
+    if body.get("ttlHours").kind() != "number" { return refused(400, "ttlHours is required; environments must expire") }
+    template := templateRow(ctx.db, orgId, paramOf(ctx, "templateId"))
+    if !template.present() { return refused(404, TEMPLATE_GONE) }
+    parameters := jsonColumn(template, "parameters").list()
+    members := jsonColumn(template, "members").list()
+    // Checked again, because the template may be older than a rule.
+    stale := templateProblem(template.text("name"), parameters, members)
+    if stale != "" { return refused(400, stale) }
+    name := trim(body.text("name"))
+    if name == "" { return refused(400, "Give this environment a name") }
+    if len(name) > LONGEST_NAME { return refused(400, "Environment names are limited to " + LONGEST_NAME + " characters") }
+    prefix := slug(name)
+    if prefix == "" { return refused(400, "That name has no letters or digits to build a prefix from") }
+    note := body.get("note").kind() == "string" ? body.text("note") : ""
+    if len(note) > LONGEST_NOTE { return refused(400, "Notes are limited to " + LONGEST_NOTE + " characters") }
+    late := ttlProblem(body.num("ttlHours"), limitsOf(ctx.db, orgId))
+    if late != "" { return refused(400, late) }
+    given := textValues(body.get("parameters"))
+    problem := parameterProblem(parameters, given)
+    if problem != "" { return refused(400, problem) }
+    overrides := textValues(body.get("accountOverrides"))
+    for key in overrides.keys() {
+        if !findRow(ctx.db, "SELECT id FROM accounts WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), overrides.get(key)]).row.present() { return refused(400, "That account is no longer connected") }
+    }
+    return done(Json {
+        templateId: template.get("id"), templateName: template.get("name"), name, namePrefix: prefix,
+        note: body.get("note").kind() == "string" ? body.get("note") : jsonValue(null),
+        parameters: parameterValues(parameters, given), members: inOrder(members), overrides
+    })
+}
+
+func instanceWire(row: Json, members: Json[]) Json {
+    parameters := jsonColumn(row, "parameters")
+    var out: Json[] = []
+    for member in members {
+        out.push(Json {
+            id: member.get("id"), memberKey: member.get("member_key"), pluginId: member.get("plugin_id"), resourceTypeId: member.get("resource_type_id"), accountId: member.get("account_id"),
+            resourceId: member.get("resource_id"), externalId: member.get("external_id"), displayName: member.get("display_name"), status: member.get("status"), error: member.get("error"),
+            leaseId: member.get("lease_id"), position: member.num("position")
+        })
+    }
+    return Json {
+        id: row.get("id"), templateId: row.get("template_id"), templateName: row.get("template_name"), name: row.get("name"), namePrefix: row.get("name_prefix"),
+        parameters: parameters.kind() == "object" ? parameters : Json {}, status: row.get("status"), expiresAt: timeOrNull(row, "expires_at"), error: row.get("error"), members: out,
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at"), completedAt: timeOrNull(row, "completed_at")
+    }
+}
+
+func instanceOf(db: SqlDb, orgId: string, id: string) Json {
+    row := findRow(db, "SELECT * FROM environment_instances WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+    return row.present() ? instanceWire(row, rowsOrLog(db, "[environments] members", "SELECT * FROM environment_instance_members WHERE instance_id = $1 ORDER BY position", [jsonValue(id)])) : row
+}
+
+func start(ctx: RouteContext) HttpReply {
+    // The copy deletes itself later, so starting one needs that permission too.
+    if !hasPermission(ctx.principal, "resources:delete") { return jsonError(403, "Missing permission: resources:delete") }
+    if ctx.bodyJson.kind() != "object" { return noObject(ctx.bodyJson) }
+    orgId := paramOf(ctx, "orgId")
+    templateId := paramOf(ctx, "templateId")
+    frozen := freezeRefusal(ctx, orgId, "environment.instantiate", "environment_template", templateId, Json { name: ctx.bodyJson.get("name") })
+    if frozen != null { return frozen }
+    asked := copyFrom(ctx, orgId)
+    if asked.problem != "" { return refusal(asked) }
+    copy := asked.value
+    members := copy.rows("members")
+    id := uuid()
+    expires := currentMillis(ctx.services) + ctx.bodyJson.num("ttlHours") * 3600000
+    var full = false
+    // Every member has a row before a provider is asked for anything.
+    problem := together(ctx.db, (batch) => {
+        takeTurn(batch, "environments " + orgId)
+        full = rowsIn(batch, "SELECT id FROM environment_instances WHERE organization_id = $1 AND status IN " + LIVE, [jsonValue(orgId)]).length >= MOST_LIVE
+        if full { return }
+        changeIn(
+            batch,
+            "INSERT INTO environment_instances (id, organization_id, template_id, template_name, name, name_prefix, parameters, status, expires_at, note, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'creating', $8, $9, $10, $11, $11)",
+            [jsonValue(id), jsonValue(orgId), copy.get("templateId"), copy.get("templateName"), copy.get("name"), copy.get("namePrefix"), jsonValue(copy.get("parameters").encode()), jsonValue(isoFromMillis(expires)), copy.get("note"), whoOf(ctx), stamp(ctx)]
+        )
+        var position = 0
+        for member in members {
+            changeIn(
+                batch,
+                "INSERT INTO environment_instance_members (id, instance_id, organization_id, member_key, plugin_id, resource_type_id, account_id, display_name, status, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $10)",
+                [jsonValue(uuid()), jsonValue(id), jsonValue(orgId), member.get("key"), member.get("pluginId"), member.get("resourceTypeId"), jsonValue(accountFor(member, copy.get("overrides"))), jsonValue(expectedName(member, copy.get("parameters"), copy.text("namePrefix"))), jsonValue(position), stamp(ctx)]
+            )
+            position = position + 1
+        }
+    })
+    if problem != "" { return refusal(broken("[environments] start", problem)) }
+    if full { return jsonError(409, "Organizations are limited to " + MOST_LIVE + " live environments. Tear one down first") }
+    createEnvironment(ctx.services, orgId, instanceOf(ctx.db, orgId, id).set("createdByUserId", whoOf(ctx)), members, floor(expires / 1000))
+    made := instanceOf(ctx.db, orgId, id)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "environment_instance.create", "environment_instance", id, Json { templateId, status: made.get("status"), expiresAt: made.get("expiresAt"), memberCount: made.rows("members").length })
+    return httpJson(201, made, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Copies
+// ---------------------------------------------------------------------------
+
+func listCopies(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    tidyEnvironments(ctx.services, orgId)
+    var none: Json[] = []
+    members := dict<Json[]>()
+    for row in rowsOrLog(ctx.db, "[environments] members", "SELECT * FROM environment_instance_members WHERE organization_id = $1 ORDER BY position", [jsonValue(orgId)]) {
+        list := members.getOr(row.text("instance_id"), none)
+        members.put(row.text("instance_id"), concat(list, [row]))
+    }
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.db, "[environments] list", "SELECT * FROM environment_instances WHERE organization_id = $1 ORDER BY created_at DESC", [jsonValue(orgId)]) { out.push(instanceWire(row, members.getOr(row.text("id"), none))) }
+    return httpJson(200, Json { instances: out }, Json {})
+}
+
+func getCopy(ctx: RouteContext) HttpReply {
+    found := instanceOf(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "instanceId"))
+    return found.present() ? httpJson(200, found, Json {}) : jsonError(404, GONE)
+}
+
+func tearDown(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "instanceId")
+    frozen := freezeRefusal(ctx, orgId, "environment.teardown", "environment_instance", id, Json {})
+    if frozen != null { return frozen }
+    copy := instanceOf(ctx.db, orgId, id)
+    if !copy.present() { return jsonError(404, GONE) }
+    if copy.text("status") != "deleted" { tearDownEnvironment(ctx.services, orgId, copy) }
+    torn := instanceOf(ctx.db, orgId, id)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "environment_instance.teardown", "environment_instance", id, Json { status: torn.get("status"), memberCount: torn.rows("members").length })
+    return httpJson(200, torn, Json {})
+}
+
+func forget(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "instanceId")
+    if !findRow(ctx.db, "SELECT id FROM environment_instances WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row.present() { return jsonError(404, GONE) }
+    var gone: Json[] = []
+    problem := together(ctx.db, (batch) => {
+        gone = rowsIn(batch, "DELETE FROM environment_instances WHERE organization_id = $1 AND id = $2 AND status NOT IN " + LIVE + " RETURNING id", [jsonValue(orgId), jsonValue(id)])
+        if gone.length > 0 { changeIn(batch, "DELETE FROM environment_instance_members WHERE instance_id = $1", [jsonValue(id)]) }
+    })
+    if problem != "" { return refusal(broken("[environments] forget", problem)) }
+    if gone.length == 0 { return jsonError(409, "Tear this environment down before forgetting it: its resources are still running") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "environment_instance.delete", "environment_instance", id, Json {})
+    return httpReply(204, Json {}, "")
+}
+
+func at(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route { return Route { method, pattern: BASE + path, auth: "org", permission, handler } }
+
+export func environmentRoutes() Route[] {
+    return [
+        at("GET", "/settings", "resources:read", (ctx: RouteContext) => httpJson(200, limitsOf(ctx.db, paramOf(ctx, "orgId")), Json {})),
+        at("PUT", "/settings", "org:settings:write", saveLimits),
+        at("POST", "/capture", "resources:read", capture),
+        at("GET", "/templates", "resources:read", listTemplates),
+        at("POST", "/templates", "resources:write", addTemplate),
+        at("GET", "/templates/:templateId", "resources:read", getTemplate),
+        at("PUT", "/templates/:templateId", "resources:write", changeTemplate),
+        at("DELETE", "/templates/:templateId", "resources:write", dropTemplate),
+        at("POST", "/templates/:templateId/estimate", "resources:read", estimate),
+        at("POST", "/templates/:templateId/instantiate", "resources:write", start),
+        at("GET", "/instances", "resources:read", listCopies),
+        at("GET", "/instances/:instanceId", "resources:read", getCopy),
+        at("POST", "/instances/:instanceId/teardown", "resources:delete", tearDown),
+        at("DELETE", "/instances/:instanceId", "resources:write", forget)
+    ]
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func member(key: string, needs: string) Json {
+        fields := needs != "" ? Json { near: Json { kind: "member-id", member: needs } } : Json { size: Json { kind: "literal", value: "s" } }
+        return Json { key, pluginId: "p", resourceTypeId: "t", accountId: "a", sourceName: key, fields }
+    }
+
+    [test]
+    func members_are_created_after_what_they_need() {
+        var order: string[] = []
+        for m in inOrder([member("app", "db"), member("cache", ""), member("db", "net"), member("net", "")]) { order.push(m.text("key")) }
+        assertEq(join(order, " "), "cache net db app")
+        assertEq(templateProblem("T", [], [member("a", "b"), member("b", "a"), member("c", "")]), "These resources reference each other in a loop: a, b.")
+        assertEq(templateProblem("T", [], [member("a", "gone")]), "Resource \"a\" field \"near\" references \"gone\", which is not in the template.")
+    }
+
+    [test]
+    func a_missing_parameter_is_named_by_its_label() {
+        size := Json { key: "size", label: "Machine size", required: true }
+        assertEq(parameterProblem([size], Json {}), "Parameter \"Machine size\" is required.")
+        assertEq(parameterProblem([size.set("defaultValue", jsonValue("s"))], Json { other: "x" }), "Unknown parameter \"other\".")
+        assertEq(parameterValues([size.set("defaultValue", jsonValue("s"))], Json {}).text("size"), "s")
+    }
+}

@@ -1,0 +1,101 @@
+import { jsonField, jsonSet } from "std/json"
+import { setText } from "../services/form"
+import { readSettings, updateSettings, secondary } from "./model"
+
+func Flag(fields: string, name: string, label: string, busy: bool, edit: (value: string) => void) {
+    return (
+        <div class="flex items-start gap-2 text-sm">
+            <input class="mt-1 size-[13px] shrink-0" type="checkbox" id={"dora-" + name} checked={jsonField(fields,name) == "true"} ariaLabel={label} disabled={busy}
+                onChange={(v: bool) => { edit(jsonSet(fields,name,v ? "true" : "false")) }} />
+            <label htmlFor={"dora-" + name} class="whitespace-normal flex-1 min-w-0">{label}</label>
+        </div>
+    )
+}
+
+func Field(fields: string, name: string, title: string, hint: string, rows: number, busy: bool, edit: (value: string) => void) {
+    input := "w-full rounded-lg border border-border bg-surface px-2 py-1.5 text-sm disabled:opacity-60"
+    id := "dora-" + name
+    return (
+        <div class="flex flex-col gap-1">
+            <label class="text-xs font-medium h-6 flex items-end pb-0.5" htmlFor={id}>{title}</label>
+            {rows == 0 ? (
+                <input id={id} ariaLabel={title} class={input} type="number" disabled={busy} min={1} max={720}
+                    value={jsonField(fields,name)} onInput={(v: string) => { edit(setText(fields,name,v)) }} />
+            ) : (
+                <textarea id={id} ariaLabel={title} class={input} rows={rows} disabled={busy}
+                    value={jsonField(fields,name)} onInput={(v: string) => { edit(setText(fields,name,v)) }} />
+            )}
+            <span class={"text-[11px] leading-[16.5px] text-on-surface-faint whitespace-normal " + (rows > 0 ? "mt-1" : "")}>{hint}</span>
+        </div>
+    )
+}
+
+func Form(fields: string, busy: bool, edit: (value: string) => void) {
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <Field name="production" title="Production environments" hint="One name per line. * matches anything, so prod* covers prod-eu and prod-us."
+                rows={3} fields={fields} busy={busy} edit={edit} />
+            <Field name="pipelines" title="Deploy pipelines" rows={2} fields={fields} busy={busy} edit={edit}
+                hint="CI pipelines whose runs are deploys, by name (Buildkite, CircleCI, GitLab and Bitbucket runs are only counted when they match)." />
+            <Field name="failureWindowHours" title="Failure window (hours)" rows={0} fields={fields} busy={busy} edit={edit}
+                hint="An incident or rollback this soon after a production change counts the change as failed." />
+            <Flag name="countFailedDeploys" fields={fields} busy={busy} edit={edit}
+                label="Count a production deploy that itself failed as a failed change" />
+            <Flag name="includeResourceChanges" fields={fields} busy={busy} edit={edit}
+                label="Count resource changes from the change timeline as changes too (console edits, drift); a reverted one counts as failed" />
+            <Flag name="digestEnabled" fields={fields} busy={busy} edit={edit} label="Include a Delivery line in the weekly digest" />
+        </div>
+    )
+}
+
+export func DeliverySettings(org: string, token: string, instance: string, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var fields = ""
+    var busy = false
+    var issue = ""
+    if current != instance {
+        current = instance
+        fields = ""
+        issue = ""
+        busy = false
+        spawn (() => {
+            result := readSettings(org,token)
+            if current != instance { return }
+            issue = jsonField(result,"error")
+            if issue == "" { fields = result }
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Delivery settings" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish(false) } }} />
+            <div class="flex flex-col w-[512px] max-w-92/100 max-h-95/100 overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl gap-4">
+                <div class="flex flex-col gap-1 shrink-0">
+                    <h2 class="text-sm font-semibold">Delivery settings</h2>
+                    <p class="text-xs text-on-surface-secondary whitespace-normal">How the DORA metrics decide what is production and what counts as a failure.</p>
+                </div>
+                {fields != "" ? (
+                    <Form fields={fields} busy={busy} edit={(v: string) => { fields = v }} />
+                ) : issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading…</p>) : null}
+                {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal shrink-0">{issue}</p>) : null}
+                <div class="flex justify-end gap-2 shrink-0">
+                    <button class={secondary()} disabled={busy} onClick={() => { finish(false) }}>Cancel</button>
+                    <button disabled={busy || fields == ""} class="px-3 py-1.5 rounded-lg text-sm bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-60"
+                        onClick={() => {
+                            if busy || fields == "" { return }
+                            busy = true
+                            issue = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                result := updateSettings(org,token,fields)
+                                if current != instance { return }
+                                busy = false
+                                changeBusy(false)
+                                issue = jsonField(result,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{busy ? "Saving…" : "Save"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

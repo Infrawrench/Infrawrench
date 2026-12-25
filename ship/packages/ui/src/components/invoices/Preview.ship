@@ -1,0 +1,112 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { invoiceField, invoiceModel, invoiceButton } from "./model"
+import { PricingBreakdown } from "./Breakdown"
+
+func fetchQuote(org: string, token: string, id: string, month: string, pricing: string) string {
+    request := setText(setText(jsonSet("{}","pricing",pricing),"id",id),"month",month)
+    input := invoiceModel("quote",request)
+    if jsonField(input,"error") != "" { return input }
+    response := orgRequest(org,token,"POST","/billing-rules/preview",jsonField(input,"body"))
+    if jsonField(response,"error") != "" { return response }
+    return invoiceModel("pricing-preview",jsonSet("{}","result",response))
+}
+
+export func Results(data: string) {
+    amounts := jsonSubArray(data,"amounts")
+    changes := jsonSubArray(data,"changes")
+    return (
+        <div class="flex flex-col gap-3 rounded-lg border border-border bg-surface-sunken p-3 text-xs text-on-surface">
+            <span class="text-on-surface-muted whitespace-normal">{jsonField(data,"summary")}</span>
+            {amounts.length == 0 ? (
+                <span class="text-on-surface-muted">No spend in scope for that month.</span>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <div class="flex gap-2 text-on-surface-muted">
+                        <span class="flex-1">Currency</span><span class="flex-1 text-right">Collected</span>
+                        <span class="flex-1 text-right">Without</span><span class="flex-1 text-right">With</span><span class="flex-1 text-right">Difference</span>
+                    </div>
+                    {amounts.map((row) => (
+                        <div class="flex gap-2">
+                            <span class="flex-1">{jsonField(row,"currency")}</span><span class="flex-1 text-right">{jsonField(row,"collected")}</span>
+                            <span class="flex-1 text-right">{jsonField(row,"before")}</span><span class="flex-1 text-right">{jsonField(row,"after")}</span>
+                            <span class="flex-1 text-right">{jsonField(row,"change")}</span>
+                        </div>
+                    ))}
+                </div>
+            )}
+            {jsonSubArray(data,"effects").length == 0 ? (
+                <div class="flex flex-col gap-1">
+                    <span class="font-medium">What changed what, in order</span>
+                    <span class="text-on-surface-muted">Nothing changed any amount.</span>
+                </div>
+            ) : null}
+            <PricingBreakdown data={data} />
+            {changes.length > 0 ? (
+                <div class="flex flex-col gap-1">
+                    <span class="font-medium">Lines that moved most</span>
+                    <div class="flex gap-2 text-on-surface-muted">
+                        <span class="flex-1">Service</span><span class="w-24">Account</span><span class="w-24">Charge type</span>
+                        <span class="w-20 text-right">Without</span><span class="w-20 text-right">With</span>
+                    </div>
+                    {changes.map((row) => (
+                        <div class="flex gap-2">
+                            <span class="flex-1 truncate">{jsonField(row,"name")}</span><span class="w-24 truncate">{jsonField(row,"account")}</span>
+                            <span class="w-24 truncate">{jsonField(row,"kind")}</span>
+                            <span class="w-20 text-right">{jsonField(row,"before")}</span><span class="w-20 text-right">{jsonField(row,"after")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Preview(org: string, token: string, instance: string, id: string, pricing: string, initial: string, blocked: bool) {
+    var owner = ""
+    var sample = ""
+    var month = ""
+    var response = ""
+    var busy = false
+    var request = false
+    var generation = 0
+    if owner != instance {
+        owner = instance
+        month = initial
+        sample = ""
+    }
+    if sample != month + pricing {
+        sample = month + pricing
+        generation = generation + 1
+        busy = false
+        request = false
+        response = ""
+    }
+    if request && !blocked && !busy {
+        request = false
+        busy = true
+        response = ""
+        ticket := generation
+        chosen := month
+        spawn (() => {
+            result := fetchQuote(org,token,id,chosen,pricing)
+            if generation != ticket { return }
+            busy = false
+            response = result
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex items-center gap-2">
+                <input class={invoiceField() + " w-[168px]"} ariaLabel="Preview month" type="month" value={month} onInput={(v: string) => { month = v }} />
+                <button class={invoiceButton()} disabled={busy || blocked || month == ""} onClick={() => { request = true }}>
+                    {busy ? "Pricing…" : "Preview against that month"}
+                </button>
+            </div>
+            {jsonField(response,"error") != "" ? (
+                <span class="text-xs text-danger whitespace-normal" role="alert">{jsonField(response,"error")}</span>
+            ) : response != "" ? (<Results data={response} />) : null}
+        </div>
+    )
+}

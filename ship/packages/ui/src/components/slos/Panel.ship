@@ -1,0 +1,119 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { queryParam } from "std/router"
+import { isStarred } from "@infrawrench/ship-ui-core/stars"
+import { SloDetail } from "./Detail"
+import { loadSlos, sloButton, sloTarget, toggleSlo } from "./model"
+
+func SloRow(row: string, open: (id: string) => void) {
+    status := jsonField(row,"status")
+    danger := status == "exhausted" || status == "fast_burn"
+    warning := status == "slow_burn"
+    tone := danger ? "text-danger" : warning ? "text-warning" : status == "ok" ? "text-success" : "text-on-surface-faint"
+    return (
+        <button class="w-full rounded-xl border border-border bg-surface-raised text-left flex flex-col px-4 py-3" onClick={() => { open(jsonField(row,"id")) }}>
+            <div class="flex items-center gap-2 w-full">
+                {danger || warning ? (<icon name="triangle-alert" class={"size-3.5 " + tone} title={jsonField(row,"label")} />) : null}
+                <span class="font-medium text-sm text-on-surface truncate">{jsonField(row,"name")}</span>
+                <span class={"text-xs " + tone}>{jsonField(row,"label")}</span>
+                <div class="flex-1" />
+                <span class="text-xs text-on-surface-secondary">{jsonField(row,"sli") + " / " + jsonField(row,"target")}</span>
+            </div>
+            <span class="mt-0.5 text-xs text-on-surface-faint truncate">{jsonField(row,"source") + " · " + jsonField(row,"days") + " day window"}</span>
+            <div class="mt-2 flex items-center gap-3 w-full">
+                <div class="flex-1 h-1.5 rounded-full bg-surface-sunken overflow-hidden">
+                    <div class={jsonField(row,"low") == "true" ? "h-full bg-warning" : "h-full bg-on-surface-secondary/60"} percentWidth={parseNumber(jsonField(row,"width"))} />
+                </div>
+                <span class={jsonField(row,"overspent") == "true" ? "text-xs text-danger" : "text-xs text-on-surface-secondary"}>{jsonField(row,"budget")}</span>
+                {jsonField(row,"hourly") != "" ? (<span class="text-xs text-on-surface-faint">{jsonField(row,"hourly")}</span>) : null}
+            </div>
+        </button>
+    )
+}
+
+export func SlosPanel(org: string, token: string, workspace: number, revision: number, route: string, stars: string[], starDisabled: bool, write: bool, freeze: bool,
+    star: (id: string, name: string) => void, open: (id: string) => void, modal: (target: string) => void) {
+    var scope = ""
+    var loaded = -1
+    var view = ""
+    var busy = false
+    var issue = ""
+    var request = 0
+    id := queryParam(route,"slo")
+    context := org + "/" + workspace + "/" + id
+    if scope != context {
+        scope = context
+        loaded = -1
+        view = ""
+    }
+    if org == "" || token == "" { return <div class="flex-1 p-6 text-sm text-on-surface-faint">SLOs require cloud mode: sign in to sync.</div> }
+    if loaded != revision {
+        loaded = revision
+        request = request + 1
+        ticket := request
+        busy = true
+        issue = ""
+        spawn (() => {
+            data := loadSlos(org,token,id)
+            if request != ticket || context != scope { return }
+            busy = false
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    rows := jsonSubArray(view,"slos")
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col items-center">
+            <div class="w-full max-w-[896px] p-6 flex flex-col gap-6">
+                {issue != "" ? (<div class="flex gap-2 text-sm text-danger" role="alert">
+                    <span class="whitespace-normal">{issue}</span>
+                    <button class="underline" disabled={busy} onClick={() => { loaded = -1 }}>Retry</button>
+                </div>) : null}
+                {id == "" ? (
+                    <div class="flex flex-col gap-2">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="flex flex-col flex-1 min-w-0">
+                                <h2 class="text-base font-semibold text-on-surface">SLOs</h2>
+                                <span class="text-xs text-on-surface-faint whitespace-normal">Service-level objectives measured from your probes and metrics, with error budgets and burn-rate alerts.</span>
+                            </div>
+                            {write ? (<button disabled={busy || view == ""} class={sloButton()} onClick={() => { modal(sloTarget(view,"new")) }}>New SLO</button>) : null}
+                        </div>
+                        {view == "" && busy ? (<span class="text-sm text-on-surface-faint" role="status">Loading SLOs…</span>) : null}
+                        {view != "" && rows.length == 0 ? (
+                            <span class="text-sm text-on-surface-faint whitespace-normal">No SLOs yet. Create one from a synthetic probe or a resource metric to start tracking an error budget.</span>
+                        ) : null}
+                        {rows.map((row) => (<SloRow row={row} open={open} />))}
+                    </div>
+                ) : view == "" ? (
+                    <div class="flex items-start">
+                        {busy ? (<span class="text-sm text-on-surface-faint" role="status">Loading SLO…</span>) : (
+                            <button class="text-xs text-on-surface-secondary hover:text-on-surface" onClick={() => { open("") }}>← All SLOs</button>
+                        )}
+                    </div>
+                ) : (
+                    <SloDetail view={view} busy={busy} write={write} freeze={freeze}
+                        starred={isStarred(stars,"slo",id)} starDisabled={starDisabled}
+                        star={() => { star(id,jsonField(view,"name")) }} back={() => { open("") }}
+                        act={(action: string) => {
+                            if busy { return }
+                            if action != "toggle" {
+                                modal(sloTarget(view,action))
+                                return
+                            }
+                            if !write { return }
+                            busy = true
+                            version := request
+                            enable := jsonField(view,"enabled") != "true"
+                            spawn (() => {
+                                result := toggleSlo(org,token,id,enable)
+                                if context != scope || version != request { return }
+                                issue = jsonField(result,"error")
+                                busy = false
+                                if issue == "" { loaded = -1 }
+                            })()
+                        }} />
+                )}
+            </div>
+        </div>
+    )
+}

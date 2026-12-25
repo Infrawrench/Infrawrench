@@ -1,0 +1,42 @@
+import { trim } from "std/str"
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapCircleComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "CircleCI API" || trimmed == "CircleCI UI" {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    if trimmed == "Docker Jobs" || trimmed == "Machine Jobs" ||
+        trimmed == "macOS Jobs" || trimmed == "Windows Jobs" {
+        return Json { services: [trimmed], resourceTypes: ["pipeline", "workflow"] }
+    }
+    if trimmed == "Pipelines & Workflows" {
+        return Json { services: [trimmed], resourceTypes: ["pipeline", "workflow", "schedule", "trigger"] }
+    }
+    if trimmed == "Runner" {
+        return Json { services: [trimmed], resourceTypes: ["runner-resource-class", "runner"] }
+    }
+    if trimmed == "CircleCI Insights" {
+        return Json { services: [trimmed], resourceTypes: ["organization", "project", "workflow"] }
+    }
+    if trimmed == "CircleCI Webhooks" {
+        return Json { services: [trimmed], resourceTypes: ["trigger"] }
+    }
+    if trimmed == "Billing & Account" {
+        return Json { services: [trimmed], resourceTypes: ["organization"] }
+    }
+    if trimmed == "Artifacts" || trimmed == "CircleCI Releases" ||
+        trimmed == "Notifications & Status Updates" {
+        return Json { services: [trimmed] }
+    }
+    return jsonValue(null)
+}
+
+export func parseCircleStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(
+        body,
+        "https://status.circleci.com",
+        (name: string) => mapCircleComponent(name)
+    )
+}

@@ -1,0 +1,922 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, len, replace, startsWith, substring, toLower, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { testPattern } from "std/regex"
+import { Dict, dict } from "std/collections"
+import {
+    followableLink,
+    listPageError,
+    listTruncatedError,
+    requireListPage,
+    withAiCostTags
+} from "@infrawrench/ship-plugin-base"
+import { armBase, azureRequest, isArmRefusal } from "./http"
+
+const COST_API_VERSION = "2025-03-01"
+const MAX_QUERY_PAGES = 1000
+const RETAIL_PRICES_URL = "https://prices.azure.com/api/retail/prices"
+const MAX_RETAIL_PAGES = 100
+const RATIO_MIN = 1
+const RATIO_MAX = 20
+
+export func normalizeAzureCommitmentId(id: string) string {
+    return toLower(trim(id))
+}
+
+export func mapAzureChargeType(chargeType: string, commitmentId: string) string {
+    if chargeType == "Usage" { return "usage" }
+    if chargeType == "Purchase" { return commitmentId != "" ? "commitment_fee" : "other" }
+    if chargeType == "Refund" { return "refund" }
+    if chargeType == "UnusedReservation" || chargeType == "UnusedSavingsPlan" { return "commitment_fee" }
+    if chargeType == "Credit" { return "credit" }
+    if chargeType == "Tax" { return "tax" }
+    if chargeType == "RoundingAdjustment" { return "adjustment" }
+    return "other"
+}
+
+func formatUsageDate(raw: Json) string {
+    s := raw.asText()
+    if testPattern("^\\d{8}$", "", s) {
+        return substring(s, 0, 4) + "-" + substring(s, 4, 6) + "-" + substring(s, 6, 8)
+    }
+    if testPattern("^\\d{4}-\\d{2}-\\d{2}", "", s) {
+        return substring(s, 0, 10)
+    }
+    return ""
+}
+
+func normalizeRegion(raw: string) string {
+    if raw == "" || raw == "Unassigned" || raw == "Unknown" || raw == "All Regions" { return "" }
+    return raw
+}
+
+func normalizeBenefitId(raw: string) string {
+    trimmed := trim(raw)
+    if trimmed == "" { return "" }
+    lower := toLower(trimmed)
+    if lower == "unassigned" || lower == "no benefit" || lower == "no reservation" { return "" }
+    if !startsWith(trimmed, "/") { return "" }
+    return normalizeAzureCommitmentId(trimmed)
+}
+
+func usageGrouping() Json[] {
+    return [
+        Json { "type": "Dimension", name: "ServiceName" },
+        Json { "type": "Dimension", name: "ResourceLocation" }
+    ]
+}
+
+func attributionGrouping() Json[] {
+    return [
+        Json { "type": "Dimension", name: "ChargeType" },
+        Json { "type": "Dimension", name: "BenefitId" }
+    ]
+}
+
+func consumptionFilter() Json {
+    return Json {
+        dimensions: Json { name: "ChargeType", operator: "In", values: ["Usage"] }
+    }
+}
+
+func unusedCommitmentFilter() Json {
+    return Json {
+        dimensions: Json {
+            name: "ChargeType",
+            operator: "In",
+            values: ["UnusedReservation", "UnusedSavingsPlan"]
+        }
+    }
+}
+
+func columnIndices(columns: Json[]) Json {
+    var cost = -1
+    var date = -1
+    var service = -1
+    var region = -1
+    var currency = -1
+    var chargeType = -1
+    var benefit = -1
+    var meter = -1
+    var quantity = -1
+    var names: string[] = []
+    var i = 0
+    for i < columns.length {
+        name := columns[i].text("name")
+        names.push(name)
+        if (name == "Cost" || name == "PreTaxCost") && cost < 0 { cost = i }
+        if name == "UsageDate" && date < 0 { date = i }
+        if name == "ServiceName" && service < 0 { service = i }
+        if name == "ResourceLocation" && region < 0 { region = i }
+        if name == "Currency" && currency < 0 { currency = i }
+        if name == "ChargeType" && chargeType < 0 { chargeType = i }
+        if name == "BenefitId" && benefit < 0 { benefit = i }
+        if name == "MeterId" && meter < 0 { meter = i }
+        if name == "UsageQuantity" && quantity < 0 { quantity = i }
+        i = i + 1
+    }
+    return Json { cost, date, service, region, currency, chargeType, benefit, meter, quantity, names }
+}
+
+func cellText(row: Json, idx: number) string {
+    if idx < 0 { return "" }
+    return row.at(idx).asText()
+}
+
+func cellNum(row: Json, idx: number) number {
+    if idx < 0 { return 0 }
+    v := row.at(idx)
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+func cellNumValid(row: Json, idx: number) bool {
+    if idx < 0 { return false }
+    v := row.at(idx)
+    if v.kind() == "number" { return finite(v.asNum()) }
+    if v.kind() == "string" { return finite(parseNumber(v.asText())) }
+    return v.kind() == "null" || !v.exists()
+}
+
+// Runs one Cost Management query across all pages, returning { ok: true, pages: [{ rows, idx }] }.
+func runCostQuery(
+    armPostFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    costRange: Json,
+    grouping: Json[],
+    filterObj: Json,
+    queryType: string,
+    aggregation: Json
+) Json {
+    var dataset = Json {
+        granularity: "Daily",
+        aggregation,
+        grouping
+    }
+    if filterObj.kind() == "object" && filterObj.keys().length > 0 {
+        dataset = dataset.set("filter", filterObj)
+    }
+    reqBody := Json {
+        "type": queryType,
+        timeframe: "Custom",
+        timePeriod: Json {
+            "from": costRange.text("fromDate") + "T00:00:00+00:00",
+            to: costRange.text("toDate") + "T23:59:59+00:00"
+        },
+        dataset
+    }
+    var url = armBase() + "/subscriptions/" + subscriptionId +
+        "/providers/Microsoft.CostManagement/query?api-version=" + COST_API_VERSION
+    path := resolveUrl(url, "").text("path")
+    var pages: Json[] = []
+    var totalRead = 0
+    var page = 0
+    for page < MAX_QUERY_PAGES {
+        res := armPostFn(url, reqBody)
+        if !res.flag("ok") { return res }
+        data := res.get("body")
+        props := data.get("properties")
+        if props.kind() != "object" {
+            if data.kind() == "object" && data.keys().length == 0 {
+                return Json { ok: true, pages }
+            }
+            errObj := listPageError("Azure Cost Management", path, "properties", props, data)
+            return Json { ok: false, incompleteList: true, error: errObj.errorMessage() }
+        }
+        pageRes := requireListPage(props, "Azure Cost Management", path, "rows")
+        if !pageRes.flag("ok") {
+            return Json { ok: false, incompleteList: true, error: pageRes.text("error") }
+        }
+        rows := pageRes.rows("items")
+        totalRead = totalRead + rows.length
+        if rows.length > 0 {
+            pages.push(Json {
+                rows,
+                idx: columnIndices(props.rows("columns"))
+            })
+        }
+        nextLink := props.text("nextLink")
+        if nextLink == "" {
+            return Json { ok: true, pages }
+        }
+        linkRes := followableLink(nextLink, url, "Azure Cost Management", path, [])
+        if !linkRes.flag("ok") {
+            return Json { ok: false, incompleteList: true, error: linkRes.text("error") }
+        }
+        url = linkRes.text("url")
+        page = page + 1
+    }
+    errObj := listTruncatedError("Azure Cost Management", path, totalRead, MAX_QUERY_PAGES, 0)
+    return Json { ok: false, incompleteList: true, error: errObj.errorMessage() }
+}
+
+func checkCoreColumns(idx: Json) Json {
+    if idx.num("cost") < 0 || idx.num("date") < 0 {
+        var names: string[] = []
+        for n in idx.rows("names") { names.push(n.asText()) }
+        return Json { ok: false, error: "Azure cost query: unexpected column set [" + join(names, ", ") + "]" }
+    }
+    return Json { ok: true }
+}
+
+func cellKey(date: string, service: string, region: string, currency: string) string {
+    return date + "\u0000" + service + "\u0000" + region + "\u0000" + currency
+}
+
+func attributionKey(date: string, service: string, region: string, currency: string, chargeType: string, commitmentId: string) string {
+    return date + "\u0000" + service + "\u0000" + region + "\u0000" + currency + "\u0000" + chargeType + "\u0000" + commitmentId
+}
+
+func serviceDayKey(date: string, service: string, currency: string) string {
+    return date + "\u0000" + service + "\u0000" + currency
+}
+
+func accumulateConsumption(pages: Json[]) Json {
+    into := dict<Json>()
+    for page in pages {
+        idx := page.get("idx")
+        chk := checkCoreColumns(idx)
+        if !chk.flag("ok") { return chk }
+        costIdx := idx.num("cost")
+        dateIdx := idx.num("date")
+        svcIdx := idx.num("service")
+        regIdx := idx.num("region")
+        curIdx := idx.num("currency")
+        for row in page.rows("rows") {
+            if !cellNumValid(row, costIdx) { continue }
+            amt := cellNum(row, costIdx)
+            date := formatUsageDate(row.at(dateIdx))
+            if date == "" { continue }
+            svc := cellText(row, svcIdx)
+            reg := normalizeRegion(cellText(row, regIdx))
+            cur := cellText(row, curIdx)
+            if cur == "" { cur = "USD" }
+            key := cellKey(date, svc, reg, cur)
+            if into.has(key) {
+                existing := into.getOr(key, Json {})
+                into.put(key, existing.set("amount", jsonValue(existing.num("amount") + amt)))
+            } else {
+                into.put(key, Json { date, service: svc, region: reg, currency: cur, amount: amt })
+            }
+        }
+    }
+    var out = Json {}
+    for k in into.keys() { out = out.set(k, into.getOr(k, Json {})) }
+    return Json { ok: true, map: out }
+}
+
+// ─── Blending math (plugin-base cost-blending.ts + cost-data.ts) ────────────
+
+func allocateProportionally(total: number, weights: number[]) Json {
+    if !finite(total) { return Json { ok: false } }
+    var sum = 0
+    var last = -1
+    var i = 0
+    for i < weights.length {
+        w := weights[i]
+        if !finite(w) || w < 0 { return Json { ok: false } }
+        sum = sum + w
+        if w > 0 { last = i }
+        i = i + 1
+    }
+    if last < 0 || sum <= 0 { return Json { ok: false } }
+    var shares: number[] = []
+    var j = 0
+    for j < weights.length {
+        shares.push(0)
+        j = j + 1
+    }
+    var assigned = 0
+    var k = 0
+    for k < weights.length {
+        if k != last {
+            share := (weights[k] / sum) * total
+            shares[k] = share
+            assigned = assigned + share
+        }
+        k = k + 1
+    }
+    shares[last] = total - assigned
+    return Json { ok: true, shares }
+}
+
+func blendCommitmentPools(members: Json[]) Json[] {
+    poolIndices := dict<Json>()
+    var i = 0
+    for i < members.length {
+        m := members[i]
+        if m.kind() == "object" {
+            pKey := m.text("pool")
+            existing := poolIndices.getOr(pKey, jsonValue([]))
+            var next: Json[] = []
+            for idxItem in existing.list() { next.push(idxItem) }
+            next.push(jsonValue(i))
+            poolIndices.put(pKey, jsonValue(next))
+        }
+        i = i + 1
+    }
+
+    var out: Json[] = []
+    var initIdx = 0
+    for initIdx < members.length {
+        out.push(jsonValue(null))
+        initIdx = initIdx + 1
+    }
+
+    for pKey in poolIndices.keys() {
+        idxs := poolIndices.getOr(pKey, jsonValue([])).list()
+        var hasCovered = false
+        var invalid = false
+        var total = 0
+        var weights: number[] = []
+        for idxItem in idxs {
+            m := members[idxItem.asNum()]
+            if m.flag("covered") { hasCovered = true }
+            effVal := m.get("effective")
+            wVal := m.get("weight")
+            if wVal.kind() != "number" || effVal.kind() != "number" || !finite(effVal.asNum()) || effVal.asNum() < 0 {
+                invalid = true
+                break
+            }
+            total = total + effVal.asNum()
+            weights.push(wVal.asNum())
+        }
+        if !hasCovered || invalid { continue }
+        alloc := allocateProportionally(total, weights)
+        if !alloc.flag("ok") { continue }
+        shares := alloc.rows("shares")
+        var j = 0
+        for j < idxs.length {
+            out[idxs[j].asNum()] = shares[j]
+            j = j + 1
+        }
+    }
+    return out
+}
+
+export func azureCoveredRatios(covered: Json[], meterPrices: Dict<number>) Dict<Json> {
+    acc := dict<Json>()
+    for m in covered {
+        key := serviceDayKey(m.text("date"), m.text("service"), m.text("currency"))
+        cur := acc.has(key) ? acc.getOr(key, Json {}) : Json { onDemand: 0, cost: 0, unpriced: false }
+        mid := toLower(m.text("meterId"))
+        var nextOd = cur.num("onDemand")
+        var nextUnpriced = cur.flag("unpriced")
+        if meterPrices.has(mid) {
+            nextOd = nextOd + m.num("quantity") * meterPrices.getOr(mid, 0)
+        } else {
+            nextUnpriced = true
+        }
+        acc.put(key, Json {
+            onDemand: nextOd,
+            cost: cur.num("cost") + m.num("cost"),
+            unpriced: nextUnpriced
+        })
+    }
+    out := dict<Json>()
+    for key in acc.keys() {
+        a := acc.getOr(key, Json {})
+        cost := a.num("cost")
+        if !a.flag("unpriced") && cost > 0 {
+            ratio := a.num("onDemand") / cost
+            if finite(ratio) && ratio >= RATIO_MIN && ratio <= RATIO_MAX {
+                out.put(key, jsonValue(ratio))
+                continue
+            }
+        }
+        out.put(key, jsonValue(null))
+    }
+    return out
+}
+
+export func blendAzureRows(rows: Json[], ratios: Dict<Json>) Json[] {
+    var members: Json[] = []
+    for r in rows {
+        svc := r.text("service")
+        pool := serviceDayKey(r.text("date"), svc, r.text("currency"))
+        eff := r.get("amortizedAmount").kind() == "number" ? r.num("amortizedAmount") : r.num("amount")
+        ct := r.text("chargeType")
+        if ct == "usage" {
+            members.push(Json { pool, effective: eff, weight: r.num("amount"), covered: false })
+        } else if ct == "commitment_covered_usage" {
+            ratioVal := ratios.getOr(pool, jsonValue(null))
+            w := ratioVal.kind() == "number" ? jsonValue(eff * ratioVal.asNum()) : jsonValue(null)
+            members.push(Json { pool, effective: eff, weight: w, covered: true })
+        } else {
+            members.push(jsonValue(null))
+        }
+    }
+    return blendCommitmentPools(members)
+}
+
+export func azureCoveredOnDemand(rows: Json[], ratios: Dict<Json>) Json[] {
+    var out: Json[] = []
+    for r in rows {
+        if r.text("chargeType") != "commitment_covered_usage" {
+            out.push(jsonValue(null))
+            continue
+        }
+        pool := serviceDayKey(r.text("date"), r.text("service"), r.text("currency"))
+        ratioVal := ratios.getOr(pool, jsonValue(null))
+        if ratioVal.kind() != "number" {
+            out.push(jsonValue(null))
+            continue
+        }
+        eff := r.get("amortizedAmount").kind() == "number" ? r.num("amortizedAmount") : r.num("amount")
+        out.push(jsonValue(eff * ratioVal.asNum()))
+    }
+    return out
+}
+
+func retailMeterPrices(http: HttpHostServices, meterIds: string[], currency: string) Json {
+    out := dict<number>()
+    var i = 0
+    for i < meterIds.length {
+        var clauses: string[] = []
+        var j = i
+        for j < meterIds.length && j < i + 10 {
+            clauses.push("meterId eq '" + replace(meterIds[j], "'", "") + "'")
+            j = j + 1
+        }
+        filter := "(" + join(clauses, " or ") + ") and type eq 'Consumption'"
+        var url = RETAIL_PRICES_URL + "?currencyCode='" + encodeUrlComponent(currency) + "'&$filter=" + encodeUrlComponent(filter)
+        tier := dict<number>()
+        var page = 0
+        for url != "" {
+            if page >= MAX_RETAIL_PAGES {
+                errObj := listTruncatedError("Azure Retail Prices", "/api/retail/prices", tier.keys().length, page, 0)
+                return Json { ok: false, incompleteList: true, error: errObj.errorMessage() }
+            }
+            res := azureRequest(http, "GET", url, Json {}, "", false)
+            if !res.flag("ok") {
+                return Json { ok: false, error: "Azure retail prices " + res.num("status") }
+            }
+            data := res.get("body")
+            for item in data.rows("Items") {
+                id := toLower(item.text("meterId"))
+                priceVal := item.get("retailPrice")
+                if id == "" || priceVal.kind() != "number" || !finite(priceVal.asNum()) { continue }
+                minUnits := item.num("tierMinimumUnits")
+                if !tier.has(id) || minUnits < tier.getOr(id, 0) {
+                    tier.put(id, minUnits)
+                    out.put(id, priceVal.asNum())
+                }
+            }
+            nextLink := data.text("NextPageLink")
+            if nextLink != "" {
+                linkRes := followableLink(nextLink, url, "Azure Retail Prices", "/api/retail/prices", [])
+                if !linkRes.flag("ok") {
+                    return Json { ok: false, incompleteList: true, error: linkRes.text("error") }
+                }
+                url = linkRes.text("url")
+            } else {
+                url = ""
+            }
+            page = page + 1
+        }
+        i = i + 10
+    }
+    var mapJson = Json {}
+    for k in out.keys() { mapJson = mapJson.set(k, jsonValue(out.getOr(k, 0))) }
+    return Json { ok: true, prices: mapJson }
+}
+
+func computeCommitmentPricing(
+    armPostFn: (url: string, body: Json) => Json,
+    http: HttpHostServices,
+    subscriptionId: string,
+    costRange: Json,
+    rows: Json[]
+) Json {
+    var hasCovered = false
+    for r in rows {
+        if r.text("chargeType") == "commitment_covered_usage" {
+            hasCovered = true
+            break
+        }
+    }
+    if !hasCovered { return Json { ok: true, hasPricing: false } }
+
+    costAndQty := Json {
+        totalCost: Json { name: "Cost", function: "Sum" },
+        totalQuantity: Json { name: "UsageQuantity", function: "Sum" }
+    }
+    coveredFilter := Json {
+        and: [
+            Json { dimensions: Json { name: "PricingModel", operator: "In", values: ["Reservation", "SavingsPlan"] } },
+            consumptionFilter()
+        ]
+    }
+    covRes := runCostQuery(
+        armPostFn,
+        subscriptionId,
+        costRange,
+        [
+            Json { "type": "Dimension", name: "ServiceName" },
+            Json { "type": "Dimension", name: "MeterId" }
+        ],
+        coveredFilter,
+        "AmortizedCost",
+        costAndQty
+    )
+    if !covRes.flag("ok") {
+        if covRes.flag("incompleteList") { return covRes }
+        return Json { ok: true, hasPricing: false }
+    }
+    var covered: Json[] = []
+    for page in covRes.rows("pages") {
+        idx := page.get("idx")
+        chk := checkCoreColumns(idx)
+        if !chk.flag("ok") { return Json { ok: true, hasPricing: false } }
+        for row in page.rows("rows") {
+            date := formatUsageDate(row.at(idx.num("date")))
+            mid := cellText(row, idx.num("meter"))
+            if date == "" || mid == "" || !cellNumValid(row, idx.num("quantity")) || !cellNumValid(row, idx.num("cost")) {
+                continue
+            }
+            cur := cellText(row, idx.num("currency"))
+            covered.push(Json {
+                date,
+                service: cellText(row, idx.num("service")),
+                currency: cur != "" ? cur : "USD",
+                meterId: mid,
+                quantity: cellNum(row, idx.num("quantity")),
+                cost: cellNum(row, idx.num("cost"))
+            })
+        }
+    }
+    if covered.length == 0 { return Json { ok: true, hasPricing: false } }
+
+    odFilter := Json {
+        and: [
+            Json { dimensions: Json { name: "PricingModel", operator: "In", values: ["OnDemand"] } },
+            consumptionFilter()
+        ]
+    }
+    odRes := runCostQuery(
+        armPostFn,
+        subscriptionId,
+        costRange,
+        [Json { "type": "Dimension", name: "MeterId" }],
+        odFilter,
+        "AmortizedCost",
+        costAndQty
+    )
+    if !odRes.flag("ok") {
+        if odRes.flag("incompleteList") { return odRes }
+        return Json { ok: true, hasPricing: false }
+    }
+    odMap := dict<Json>()
+    for page in odRes.rows("pages") {
+        idx := page.get("idx")
+        for row in page.rows("rows") {
+            id := toLower(cellText(row, idx.num("meter")))
+            if id == "" || !cellNumValid(row, idx.num("quantity")) || !cellNumValid(row, idx.num("cost")) {
+                continue
+            }
+            qty := cellNum(row, idx.num("quantity"))
+            cost := cellNum(row, idx.num("cost"))
+            cur := odMap.has(id) ? odMap.getOr(id, Json {}) : Json { cost: 0, quantity: 0 }
+            odMap.put(id, Json { cost: cur.num("cost") + cost, quantity: cur.num("quantity") + qty })
+        }
+    }
+
+    meterPrice := dict<number>()
+    for id in odMap.keys() {
+        a := odMap.getOr(id, Json {})
+        if a.num("quantity") > 0 && a.num("cost") > 0 {
+            meterPrice.put(id, a.num("cost") / a.num("quantity"))
+        }
+    }
+
+    seenUnpriced := dict<bool>()
+    var unpriced: string[] = []
+    for m in covered {
+        id := toLower(m.text("meterId"))
+        if !meterPrice.has(id) && !seenUnpriced.has(id) {
+            seenUnpriced.put(id, true)
+            unpriced.push(id)
+        }
+    }
+    if unpriced.length > 0 {
+        rpRes := retailMeterPrices(http, unpriced, covered[0].text("currency"))
+        if !rpRes.flag("ok") {
+            if rpRes.flag("incompleteList") { return rpRes }
+        } else {
+            pricesObj := rpRes.get("prices")
+            for id in pricesObj.keys() {
+                p := pricesObj.num(id)
+                if p > 0 { meterPrice.put(id, p) }
+            }
+        }
+    }
+
+    ratios := azureCoveredRatios(covered, meterPrice)
+    return Json {
+        ok: true,
+        hasPricing: true,
+        blended: blendAzureRows(rows, ratios),
+        onDemand: azureCoveredOnDemand(rows, ratios)
+    }
+}
+
+func fetchLegacyCosts(armPostFn: (url: string, body: Json) => Json, subscriptionId: string, costRange: Json) Json {
+    agg := Json { totalCost: Json { name: "Cost", function: "Sum" } }
+    qRes := runCostQuery(armPostFn, subscriptionId, costRange, usageGrouping(), Json {}, "ActualCost", agg)
+    if !qRes.flag("ok") { return qRes }
+    var rows: Json[] = []
+    for page in qRes.rows("pages") {
+        idx := page.get("idx")
+        chk := checkCoreColumns(idx)
+        if !chk.flag("ok") { return chk }
+        for row in page.rows("rows") {
+            if !cellNumValid(row, idx.num("cost")) { continue }
+            amt := cellNum(row, idx.num("cost"))
+            if amt == 0 { continue }
+            date := formatUsageDate(row.at(idx.num("date")))
+            if date == "" { continue }
+            cur := cellText(row, idx.num("currency"))
+            rows.push(Json {
+                date,
+                service: cellText(row, idx.num("service")),
+                region: normalizeRegion(cellText(row, idx.num("region"))),
+                currency: cur != "" ? cur : "USD",
+                amount: amt
+            })
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+func fetchAttributedCosts(
+    armPostFn: (url: string, body: Json) => Json,
+    http: HttpHostServices,
+    subscriptionId: string,
+    costRange: Json
+) Json {
+    agg := Json { totalCost: Json { name: "Cost", function: "Sum" } }
+    // Pass 1: ActualCost Usage
+    p1Res := runCostQuery(armPostFn, subscriptionId, costRange, usageGrouping(), consumptionFilter(), "ActualCost", agg)
+    if !p1Res.flag("ok") { return p1Res }
+    cashAcc := accumulateConsumption(p1Res.rows("pages"))
+    if !cashAcc.flag("ok") { return cashAcc }
+    cashMap := cashAcc.get("map")
+
+    // Pass 1b: AmortizedCost Usage (optional on refusal)
+    var hasAmortized = true
+    var amortMap = Json {}
+    p1bRes := runCostQuery(armPostFn, subscriptionId, costRange, usageGrouping(), consumptionFilter(), "AmortizedCost", agg)
+    if !p1bRes.flag("ok") {
+        if !isArmRefusal(p1bRes) { return p1bRes }
+        hasAmortized = false
+    } else {
+        amortAcc := accumulateConsumption(p1bRes.rows("pages"))
+        if !amortAcc.flag("ok") { return amortAcc }
+        amortMap = amortAcc.get("map")
+    }
+
+    allKeysSeen := dict<bool>()
+    var allKeys: string[] = []
+    for k in cashMap.keys() {
+        allKeysSeen.put(k, true)
+        allKeys.push(k)
+    }
+    if hasAmortized {
+        for k in amortMap.keys() {
+            if !allKeysSeen.has(k) {
+                allKeysSeen.put(k, true)
+                allKeys.push(k)
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    for key in allKeys {
+        cashCell := cashMap.get(key)
+        amortCell := hasAmortized ? amortMap.get(key) : jsonValue(null)
+        dims := cashCell.kind() == "object" ? cashCell : amortCell
+        if dims.kind() != "object" { continue }
+        date := dims.text("date")
+        service := dims.text("service")
+        region := dims.text("region")
+        currency := dims.text("currency")
+        cashAmt := cashCell.kind() == "object" ? cashCell.num("amount") : 0
+
+        if amortCell.kind() != "object" {
+            if cashAmt != 0 {
+                rows.push(Json { date, service, region, currency, amount: cashAmt, chargeType: "usage" })
+            }
+            continue
+        }
+        amortAmt := amortCell.num("amount")
+        decomposable := cashAmt >= 0 && amortAmt >= 0
+        covered := amortAmt - cashAmt
+        if decomposable && covered > 0 {
+            if cashAmt != 0 {
+                rows.push(Json {
+                    date,
+                    service,
+                    region,
+                    currency,
+                    amount: cashAmt,
+                    amortizedAmount: cashAmt,
+                    chargeType: "usage"
+                })
+            }
+            rows.push(Json {
+                date,
+                service,
+                region,
+                currency,
+                amount: 0,
+                amortizedAmount: covered,
+                chargeType: "commitment_covered_usage"
+            })
+        } else if cashAmt != 0 || amortAmt != 0 {
+            rows.push(Json {
+                date,
+                service,
+                region,
+                currency,
+                amount: cashAmt,
+                amortizedAmount: amortAmt,
+                chargeType: "usage"
+            })
+        }
+    }
+
+    // Pass 2: ActualCost Attribution
+    attribution := dict<Json>()
+    p2Res := runCostQuery(armPostFn, subscriptionId, costRange, attributionGrouping(), Json {}, "ActualCost", agg)
+    if !p2Res.flag("ok") { return p2Res }
+    for page in p2Res.rows("pages") {
+        idx := page.get("idx")
+        chk := checkCoreColumns(idx)
+        if !chk.flag("ok") { return chk }
+        if idx.num("chargeType") < 0 {
+            var names: string[] = []
+            for n in idx.rows("names") { names.push(n.asText()) }
+            return Json { ok: false, error: "Azure cost query: no ChargeType column in [" + join(names, ", ") + "]" }
+        }
+        for row in page.rows("rows") {
+            rawCt := cellText(row, idx.num("chargeType"))
+            if rawCt == "Usage" { continue }
+            if !cellNumValid(row, idx.num("cost")) { continue }
+            amt := cellNum(row, idx.num("cost"))
+            if amt == 0 { continue }
+            date := formatUsageDate(row.at(idx.num("date")))
+            if date == "" { continue }
+            commId := normalizeBenefitId(cellText(row, idx.num("benefit")))
+            cur := cellText(row, idx.num("currency"))
+            if cur == "" { cur = "USD" }
+            ct := mapAzureChargeType(rawCt, commId)
+            key := attributionKey(date, "", "", cur, ct, commId)
+            if attribution.has(key) {
+                ex := attribution.getOr(key, Json {})
+                attribution.put(key, ex.set("amount", jsonValue(ex.num("amount") + amt)))
+            } else {
+                attribution.put(key, Json {
+                    date,
+                    service: "",
+                    region: "",
+                    currency: cur,
+                    chargeType: ct,
+                    commitmentId: commId,
+                    amount: amt,
+                    unusedAmortized: 0
+                })
+            }
+        }
+    }
+
+    // Pass 2b: AmortizedCost UnusedReservation / UnusedSavingsPlan
+    var unusedFound = false
+    if hasAmortized {
+        p2bRes := runCostQuery(armPostFn, subscriptionId, costRange, attributionGrouping(), unusedCommitmentFilter(), "AmortizedCost", agg)
+        if !p2bRes.flag("ok") {
+            if !isArmRefusal(p2bRes) { return p2bRes }
+        } else {
+            for page in p2bRes.rows("pages") {
+                idx := page.get("idx")
+                chk := checkCoreColumns(idx)
+                if !chk.flag("ok") { return chk }
+                for row in page.rows("rows") {
+                    if !cellNumValid(row, idx.num("cost")) { continue }
+                    amt := cellNum(row, idx.num("cost"))
+                    if amt == 0 { continue }
+                    date := formatUsageDate(row.at(idx.num("date")))
+                    if date == "" { continue }
+                    commId := normalizeBenefitId(cellText(row, idx.num("benefit")))
+                    cur := cellText(row, idx.num("currency"))
+                    if cur == "" { cur = "USD" }
+                    ct := mapAzureChargeType(cellText(row, idx.num("chargeType")), commId)
+                    if ct != "commitment_fee" { continue }
+                    unusedFound = true
+                    key := attributionKey(date, "", "", cur, ct, commId)
+                    if attribution.has(key) {
+                        ex := attribution.getOr(key, Json {})
+                        attribution.put(key, ex.set("unusedAmortized", jsonValue(ex.num("unusedAmortized") + amt)))
+                    } else {
+                        attribution.put(key, Json {
+                            date,
+                            service: "",
+                            region: "",
+                            currency: cur,
+                            chargeType: ct,
+                            commitmentId: commId,
+                            amount: 0,
+                            unusedAmortized: amt
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    amortLanded := (hasAmortized && amortMap.keys().length > 0) || unusedFound
+    for key in attribution.keys() {
+        c := attribution.getOr(key, Json {})
+        amt := c.num("amount")
+        unusedAm := c.num("unusedAmortized")
+        if amt == 0 && !(amortLanded && unusedAm != 0) { continue }
+        var row = Json {
+            date: c.text("date"),
+            service: c.text("service"),
+            region: c.text("region"),
+            currency: c.text("currency"),
+            amount: amt,
+            chargeType: c.text("chargeType")
+        }
+        if amortLanded {
+            row = row.set("amortizedAmount", jsonValue(c.text("chargeType") == "commitment_fee" ? unusedAm : amt))
+        }
+        if c.text("commitmentId") != "" {
+            row = row.set("commitmentId", jsonValue(c.text("commitmentId")))
+        }
+        rows.push(row)
+    }
+
+    pricingRes := computeCommitmentPricing(armPostFn, http, subscriptionId, costRange, rows)
+    if !pricingRes.flag("ok") { return pricingRes }
+    if !pricingRes.flag("hasPricing") { return Json { ok: true, rows } }
+    blended := pricingRes.rows("blended")
+    onDemand := pricingRes.rows("onDemand")
+    var enriched: Json[] = []
+    var ri = 0
+    for ri < rows.length {
+        var r = rows[ri]
+        if ri < blended.length && blended[ri].kind() == "number" {
+            r = r.set("blendedAmount", blended[ri])
+        }
+        if ri < onDemand.length && onDemand[ri].kind() == "number" {
+            r = r.set("onDemandAmount", onDemand[ri])
+        }
+        enriched.push(r)
+        ri = ri + 1
+    }
+    return Json { ok: true, rows: enriched }
+}
+
+func tagOpenAiRows(rows: Json[]) Json[] {
+    var out: Json[] = []
+    for row in rows {
+        svc := row.text("service")
+        if svc != "" && testPattern("openai", "i", svc) {
+            out.push(withAiCostTags(row, Json { provider: "azure-openai" }))
+        } else {
+            out.push(row)
+        }
+    }
+    return out
+}
+
+export func fetchAzureCostData(
+    armPostFn: (url: string, body: Json) => Json,
+    http: HttpHostServices,
+    subscriptionId: string,
+    costRange: Json
+) Json {
+    attrRes := fetchAttributedCosts(armPostFn, http, subscriptionId, costRange)
+    if attrRes.flag("ok") {
+        return Json {
+            ok: true,
+            result: Json { rows: tagOpenAiRows(attrRes.rows("rows")) }
+        }
+    }
+    if attrRes.flag("incompleteList") { return attrRes }
+    legRes := fetchLegacyCosts(armPostFn, subscriptionId, costRange)
+    if !legRes.flag("ok") { return legRes }
+    return Json {
+        ok: true,
+        result: Json {
+            rows: tagOpenAiRows(legRes.rows("rows")),
+            degraded: true
+        }
+    }
+}

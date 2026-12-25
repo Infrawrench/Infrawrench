@@ -1,0 +1,211 @@
+import { jsonField, jsonSubArray, jsonSet, jsonQuote } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { formatNumericDateTime } from "std/time"
+import { measureText } from "std/app"
+import { min, max } from "std/math"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+import { card, subtitle, link, danger, field, primary, Issue, Pending } from "./Common"
+import { validName, installations, accountFor, repoOptions, valueQuery, request } from "./model"
+
+func valueRows(data: string) string[] {
+    var rows: string[] = []
+    for item in jsonSubArray(data,"secrets") { rows.push(setText(item,"kind","secrets")) }
+    for item in jsonSubArray(data,"variables") { rows.push(setText(item,"kind","variables")) }
+    return rows
+}
+
+struct ValueColumns {
+    name: number
+    kind: number
+    value: number
+    date: number
+}
+
+func sizeColumns(rows: string[]) ValueColumns {
+    var nameWidth = measureText("Name",12,700)
+    var kindWidth = measureText("Secret",12,400)
+    var valueWidth = measureText("Value",12,700)
+    var dateWidth = measureText("Updated",12,700)
+    var actionWidth = measureText("Remove",12,400)
+    for item in rows {
+        nameWidth = max(nameWidth, jsonField(item,"name").length * 7.225)
+        dateWidth = max(dateWidth,measureText(formatNumericDateTime(jsonField(item,"updatedAt")),12,400))
+        if jsonField(item,"kind") == "variables" {
+            kindWidth = max(kindWidth,measureText("Variable",12,400))
+            valueWidth = max(valueWidth,min(320,jsonField(item,"value").length * 7.225))
+            actionWidth = measureText("EditRemove",12,400) + 12
+        } else {
+            valueWidth = max(valueWidth,measureText("Hidden",12,400))
+        }
+    }
+    unit := 100 / (nameWidth + kindWidth + valueWidth + dateWidth + actionWidth)
+    return ValueColumns { name: nameWidth * unit, kind: kindWidth * unit, value: valueWidth * unit, date: dateWidth * unit }
+}
+
+func Table(rows: string[], busy: bool, edit: (item: string) => void, remove: (item: string) => void) {
+    if rows.length == 0 { return <p class="text-xs text-on-surface-muted">Nothing set in this scope yet.</p> }
+    sizes := sizeColumns(rows)
+    return (
+        <div role="table" ariaLabel="Secrets and variables" class="flex flex-col text-xs">
+            <div role="row" class="flex py-1 font-bold text-on-surface-faint">
+                <span role="columnheader" percentWidth={sizes.name}>Name</span>
+                <span role="columnheader" percentWidth={sizes.kind}>Kind</span>
+                <span role="columnheader" percentWidth={sizes.value}>Value</span>
+                <span role="columnheader" percentWidth={sizes.date}>Updated</span>
+                <span role="columnheader" class="flex-1" ariaLabel="Actions" />
+            </div>
+            {rows.map((item) => (
+                <div role="row" class="flex items-center py-1 border-t border-border">
+                    <span role="cell" class="font-mono truncate" percentWidth={sizes.name}>{jsonField(item,"name")}</span>
+                    <span role="cell" percentWidth={sizes.kind}>{jsonField(item,"kind") == "secrets" ? "Secret" : "Variable"}</span>
+                    {jsonField(item,"kind") == "secrets" ? (
+                        <span role="cell" class="text-on-surface-faint" percentWidth={sizes.value}>Hidden</span>
+                    ) : (
+                        <span role="cell" class="font-mono text-on-surface-muted truncate" percentWidth={sizes.value}>{jsonField(item,"value")}</span>
+                    )}
+                    <span role="cell" class="text-on-surface-muted" percentWidth={sizes.date}>{formatNumericDateTime(jsonField(item,"updatedAt"))}</span>
+                    <div role="cell" class="flex gap-3 flex-1 justify-end">
+                        {jsonField(item,"kind") == "variables" ? (
+                            <button class={link()} disabled={busy} onClick={() => { edit(item) }}>Edit</button>
+                        ) : null}
+                        <button class={danger()} disabled={busy} ariaLabel={"Remove " + jsonField(item,"name")} onClick={() => { remove(item) }}>Remove</button>
+                    </div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Values(org: string, token: string, workspace: number, status: string, repos: string) {
+    var current = ""
+    var installation = ""
+    var repo = ""
+    var requestKey = ""
+    var generation = 0
+    var values = ""
+    var kind = "secrets"
+    var name = ""
+    var value = ""
+    var issue = ""
+    var busy = false
+    var pending = ""
+    enabled := installations(status)
+    account := accountFor(enabled,installation)
+    context := org + "/" + workspace + "/" + account
+    if current != context {
+        current = context
+        installation = account
+        repo = ""
+    }
+    query := valueQuery(account,repo)
+    scope := context + query
+    if requestKey != scope {
+        requestKey = scope
+        issue = ""
+        values = ""
+        name = ""
+        value = ""
+        kind = "secrets"
+        busy = false
+        pending = ""
+        generation = generation + 1
+        if account != "" {
+            seq := generation
+            spawn (() => {
+                result := request(org,token,"/values" + query)
+                if generation != seq { return }
+                issue = jsonField(result,"error")
+                if issue == "" { values = result }
+            })()
+        }
+    }
+    valid := validName(name)
+    if pending != "" && !busy {
+        action := pending
+        pending = ""
+        deleting := action != "save"
+        key := deleting ? jsonField(action,"name") : name
+        collection := deleting ? jsonField(action,"kind") : kind
+        if account != "" && validName(key) && (collection == "secrets" || collection == "variables") {
+            busy = true
+            issue = ""
+            generation = generation + 1
+            seq := generation
+            path := "/ci/values/" + collection + "/" + encodeUrlComponent(key) + query
+            payload := deleting ? "" : setText("{}","value",value)
+            spawn (() => {
+                result := orgRequest(org,token,deleting ? "DELETE" : "PUT",path,payload)
+                if generation != seq { return }
+                issue = jsonField(result,"error")
+                if issue == "" {
+                    if !deleting { name = ""; value = "" }
+                    fresh := request(org,token,"/values" + query)
+                    if generation != seq { return }
+                    issue = jsonField(fresh,"error")
+                    if issue == "" { values = fresh }
+                }
+                busy = false
+            })()
+        }
+    }
+    options := repoOptions(repos,account)
+    if account == "" { return <div class="hidden" /> }
+    return (
+        <div class={card()}>
+            <div class="flex flex-col">
+                <h3 class={subtitle()}>Secrets and variables</h3>
+                <p class="text-xs text-on-surface-faint whitespace-normal">{"Pipelines read these as ${{ secrets.NAME }} in an env: value and ${{ vars.NAME }} anywhere. A repository's own values override the account's. Pull requests from forks get variables but never secrets."}</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs text-on-surface-muted">
+                <label class="flex items-center gap-1.5">
+                    <span>Account</span>
+                    <select class={field()} ariaLabel="Account" id="ci-value-account" disabled={busy} value={account}
+                        onChange={(id: string) => { installation = id; repo = "" }}>
+                        {enabled.map((a) => (<option value={jsonField(a,"installationId")}>{jsonField(a,"accountLogin")}</option>))}
+                    </select>
+                </label>
+                <label class="flex items-center gap-1.5">
+                    <span>Scope</span>
+                    <select class={field()} ariaLabel="Scope" id="ci-value-repo" disabled={busy} value={repo} onChange={(next: string) => { repo = next }}>
+                        <option value="">Every repository</option>
+                        {options.map((r) => (<option value={r}>{r}</option>))}
+                    </select>
+                </label>
+            </div>
+            {values == "" && issue == "" ? <Pending /> : null}
+            {values != "" ? (
+                <Table rows={valueRows(values)} busy={busy} edit={(item: string) => {
+                    kind = "variables"
+                    name = jsonField(item,"name")
+                    value = jsonField(item,"value")
+                }} remove={(item: string) => { if !busy { pending = item } }} />
+            ) : null}
+            <div class="flex flex-wrap items-end gap-2 border-t border-border pt-3">
+                <label class="flex flex-col gap-1 text-[11px] text-on-surface-faint">
+                    <span>Kind</span>
+                    <select class={field()} id="ci-value-kind" ariaLabel="Kind" disabled={busy} value={kind}
+                        onChange={(next: string) => { kind = next; value = "" }}>
+                        <option value="secrets">Secret</option>
+                        <option value="variables">Variable</option>
+                    </select>
+                </label>
+                <label class="flex flex-col gap-1 text-[11px] text-on-surface-faint w-[166px]">
+                    <span>Name</span>
+                    <input id="ci-value-name" class={field() + " font-mono w-full"} ariaLabel="Name" placeholder="NPM_TOKEN" value={name}
+                        ariaInvalid={name != "" && !valid} disabled={busy} autoComplete="off" onInput={(v: string) => { name = v }}
+                        onSubmit={() => { if !busy && valid { pending = "save" } }} />
+                </label>
+                <label class="flex flex-1 min-w-48 flex-col gap-1 text-[11px] text-on-surface-faint">
+                    <span>Value</span>
+                    <input id="ci-value-text" class={field() + " w-full"} ariaLabel="Value" value={value} disabled={busy}
+                        type={kind == "secrets" ? "password" : "text"} autoComplete={kind == "secrets" ? "new-password" : "off"}
+                        onInput={(v: string) => { value = v }} onSubmit={() => { if !busy && valid { pending = "save" } }} />
+                </label>
+                <button class={primary()} disabled={busy || !valid} onClick={() => { if !busy && valid { pending = "save" } }}>Save</button>
+            </div>
+            {name != "" && !valid ? <p class="text-[11px] text-danger">Names are letters, digits and _, not starting with a digit.</p> : null}
+            {issue != "" ? <Issue text={issue} /> : null}
+        </div>
+    )
+}

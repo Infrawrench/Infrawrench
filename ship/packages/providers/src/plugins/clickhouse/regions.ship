@@ -1,0 +1,97 @@
+import { contains } from "std/str"
+
+export func cloudRegions() Json[] {
+    return [
+        // AWS
+        Json { id: "us-east-1", label: "us-east-1", location: "N. Virginia, USA", flag: "🇺🇸", availableFor: ["aws"] },
+        Json { id: "us-east-2", label: "us-east-2", location: "Ohio, USA", flag: "🇺🇸", availableFor: ["aws"] },
+        Json { id: "us-west-2", label: "us-west-2", location: "Oregon, USA", flag: "🇺🇸", availableFor: ["aws"] },
+        Json { id: "ca-central-1", label: "ca-central-1", location: "Montreal, Canada", flag: "🇨🇦", availableFor: ["aws"] },
+        Json { id: "eu-central-1", label: "eu-central-1", location: "Frankfurt, Germany", flag: "🇩🇪", availableFor: ["aws"] },
+        Json { id: "eu-west-1", label: "eu-west-1", location: "Ireland", flag: "🇮🇪", availableFor: ["aws"] },
+        Json { id: "eu-west-2", label: "eu-west-2", location: "London, UK", flag: "🇬🇧", availableFor: ["aws"] },
+        Json { id: "il-central-1", label: "il-central-1", location: "Tel Aviv, Israel", flag: "🇮🇱", availableFor: ["aws"] },
+        Json { id: "ap-south-1", label: "ap-south-1", location: "Mumbai, India", flag: "🇮🇳", availableFor: ["aws"] },
+        Json { id: "ap-southeast-1", label: "ap-southeast-1", location: "Singapore", flag: "🇸🇬", availableFor: ["aws"] },
+        Json { id: "ap-southeast-2", label: "ap-southeast-2", location: "Sydney, Australia", flag: "🇦🇺", availableFor: ["aws"] },
+        Json { id: "ap-northeast-1", label: "ap-northeast-1", location: "Tokyo, Japan", flag: "🇯🇵", availableFor: ["aws"] },
+        Json { id: "ap-northeast-2", label: "ap-northeast-2", location: "Seoul, South Korea", flag: "🇰🇷", availableFor: ["aws"] },
+        // GCP
+        Json { id: "us-central1", label: "us-central1", location: "Iowa, USA", flag: "🇺🇸", availableFor: ["gcp"] },
+        Json { id: "us-east1", label: "us-east1", location: "South Carolina, USA", flag: "🇺🇸", availableFor: ["gcp"] },
+        Json { id: "europe-west2", label: "europe-west2", location: "London, UK", flag: "🇬🇧", availableFor: ["gcp"] },
+        Json { id: "europe-west4", label: "europe-west4", location: "Netherlands", flag: "🇳🇱", availableFor: ["gcp"] },
+        Json { id: "asia-southeast1", label: "asia-southeast1", location: "Singapore", flag: "🇸🇬", availableFor: ["gcp"] },
+        Json { id: "asia-northeast1", label: "asia-northeast1", location: "Tokyo, Japan", flag: "🇯🇵", availableFor: ["gcp"] },
+        // Azure
+        Json { id: "eastus", label: "eastus", location: "Virginia, USA", flag: "🇺🇸", availableFor: ["azure"] },
+        Json { id: "eastus2", label: "eastus2", location: "Virginia, USA", flag: "🇺🇸", availableFor: ["azure"] },
+        Json { id: "centralus", label: "centralus", location: "Iowa, USA", flag: "🇺🇸", availableFor: ["azure"] },
+        Json { id: "westus3", label: "westus3", location: "Arizona, USA", flag: "🇺🇸", availableFor: ["azure"] },
+        Json { id: "germanywestcentral", label: "germanywestcentral", location: "Frankfurt, Germany", flag: "🇩🇪", availableFor: ["azure"] }
+    ]
+}
+
+export func postgresCloudRegions() Json[] {
+    var out: Json[] = []
+    for r in cloudRegions() {
+        for avail in r.rows("availableFor") {
+            p := avail.asText()
+            if p == "aws" || p == "gcp" {
+                out.push(r)
+                break
+            }
+        }
+    }
+    return out
+}
+
+func allPostgresSizes() string[] {
+    return [
+        "r8gd.medium", "r8gd.large", "r8gd.xlarge", "r8gd.2xlarge", "r8gd.4xlarge",
+        "r8gd.8xlarge", "r8gd.12xlarge", "r8gd.16xlarge", "r8gd.24xlarge", "r8gd.48xlarge",
+        "r6gd.medium", "r6gd.large", "r6gd.xlarge", "r6gd.2xlarge", "r6gd.4xlarge",
+        "r6gd.8xlarge", "r6gd.12xlarge", "r6gd.16xlarge",
+        "r6id.large", "r6id.xlarge", "r6id.2xlarge", "r6id.4xlarge", "r6id.8xlarge",
+        "r6id.12xlarge", "r6id.16xlarge", "r6id.24xlarge", "r6id.32xlarge",
+        "m8gd.large", "m8gd.xlarge", "m8gd.2xlarge", "m8gd.4xlarge", "m8gd.8xlarge", "m8gd.16xlarge",
+        "m6gd.large", "m6gd.xlarge", "m6gd.2xlarge", "m6gd.4xlarge", "m6gd.8xlarge", "m6gd.16xlarge",
+        "m6id.large", "m6id.xlarge", "m6id.2xlarge", "m6id.4xlarge", "m6id.8xlarge", "m6id.16xlarge",
+        "c6gd.large", "c6gd.xlarge", "c6gd.2xlarge", "c6gd.4xlarge", "c6gd.8xlarge", "c6gd.16xlarge",
+        "i8g.large", "i8g.xlarge", "i8g.2xlarge", "i8g.4xlarge", "i8g.8xlarge", "i8g.16xlarge", "i8g.24xlarge",
+        "i8ge.large", "i8ge.xlarge", "i8ge.2xlarge", "i8ge.3xlarge", "i8ge.6xlarge",
+        "i8ge.12xlarge", "i8ge.18xlarge", "i8ge.24xlarge",
+        "i7i.large", "i7i.xlarge", "i7i.2xlarge", "i7i.4xlarge", "i7i.8xlarge", "i7i.12xlarge",
+        "i7i.16xlarge", "i7i.24xlarge",
+        "i7ie.large", "i7ie.xlarge", "i7ie.2xlarge", "i7ie.3xlarge", "i7ie.6xlarge",
+        "i7ie.12xlarge", "i7ie.18xlarge", "i7ie.24xlarge",
+        "c4a-highmem-4", "c4a-highmem-8", "c4a-highmem-16", "c4a-highmem-32",
+        "c4a-highmem-48", "c4a-highmem-64", "c4a-highmem-72",
+        "c4a-standard-4", "c4a-standard-8", "c4a-standard-16", "c4a-standard-32",
+        "c4a-standard-48", "c4a-standard-64", "c4a-standard-72",
+        "c4-highmem-4", "c4-highmem-8", "c4-highmem-16", "c4-highmem-24", "c4-highmem-32",
+        "c4-highmem-48", "c4-highmem-96", "c4-highmem-144", "c4-highmem-192", "c4-highmem-288",
+        "c4-standard-4", "c4-standard-8", "c4-standard-16", "c4-standard-24", "c4-standard-32",
+        "c4-standard-48", "c4-standard-96", "c4-standard-144", "c4-standard-192", "c4-standard-288",
+        "c4d-highmem-8", "c4d-highmem-16", "c4d-highmem-32", "c4d-highmem-48", "c4d-highmem-64",
+        "c4d-highmem-96", "c4d-highmem-192", "c4d-highmem-384",
+        "c4d-standard-8", "c4d-standard-16", "c4d-standard-32", "c4d-standard-48", "c4d-standard-64",
+        "c4d-standard-96", "c4d-standard-192", "c4d-standard-384",
+        "z3-highlssd-8", "z3-highlssd-16", "z3-highlssd-22", "z3-highlssd-32", "z3-highlssd-44", "z3-highlssd-88",
+        "z3-standardlssd-14", "z3-standardlssd-22", "z3-standardlssd-44", "z3-standardlssd-88", "z3-standardlssd-176"
+    ]
+}
+
+export func postgresSizeProvider(size: string) string {
+    return contains(size, ".") ? "aws" : "gcp"
+}
+
+export func postgresSizeOptions(provider: string) Json[] {
+    var out: Json[] = []
+    for s in allPostgresSizes() {
+        if postgresSizeProvider(s) == provider {
+            out.push(Json { id: s, label: s })
+        }
+    }
+    return out
+}

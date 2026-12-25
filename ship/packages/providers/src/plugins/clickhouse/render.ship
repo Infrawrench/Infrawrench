@@ -1,0 +1,549 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, padStart, endsWith } from "std/str"
+import { round, fixed } from "std/math"
+import { includes } from "std/collections"
+
+export func weekdays() string[] {
+    return ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+}
+
+export func formatChBytes(bytes: number) string {
+    if bytes <= 0 { return "0 B" }
+    units := ["B", "KB", "MB", "GB", "TB", "PB"]
+    var i = 0
+    var n = bytes
+    for n >= 1024 && i < units.length - 1 {
+        n = n / 1024
+        i = i + 1
+    }
+    digits := (n >= 100 || i == 0) ? 0 : 1
+    return fixed(n, digits) + " " + units[i]
+}
+
+export func stateStatus(state: string) string {
+    if includes(["running", "done", "enabled", "Running", "Completed"], state) {
+        return "healthy"
+    }
+    if includes([
+        "starting", "provisioning", "awaking", "creating", "restarting",
+        "replaying_wal", "restoring_backup", "finalizing_restore", "in_progress",
+        "Provisioning", "Setup", "Snapshot", "Resync", "Modifying"
+    ], state) {
+        return "provisioning"
+    }
+    if includes([
+        "idle", "stopping", "partially_running", "degraded", "terminating",
+        "softdeleting", "deleting", "Degraded", "Stopping", "Pausing"
+    ], state) {
+        return "degraded"
+    }
+    if includes([
+        "stopped", "failed", "terminated", "softdeleted", "unavailable",
+        "error", "disabled", "Stopped", "Paused", "Failed", "InternalError"
+    ], state) {
+        return "error"
+    }
+    return "info"
+}
+
+func parseJsonField(fields: Json, key: string) Json {
+    raw := fields.text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+func serviceOperationsSections(fields: Json) Json[] {
+    backup := parseJsonField(fields, "__backupConfig")
+    win := parseJsonField(fields, "__upgradeWindow")
+    var sections: Json[] = []
+    if backup.kind() == "object" {
+        bStart := backup.text("backupStartTime")
+        bPeriod := backup.num("backupPeriodInHours")
+        scheduleVal := bStart != ""
+            ? "Daily at " + bStart + " UTC"
+            : bPeriod > 0
+                ? "Every " + bPeriod + " h"
+                : "Not set"
+        bRet := backup.num("backupRetentionPeriodInHours")
+        retVal := bRet > 0 ? "" + round(bRet / 24) + " days" : "Not set"
+        sections.push(Json {
+            kind: "section",
+            title: "Backups",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Schedule", value: scheduleVal },
+                        Json { key: "Retention", value: retVal }
+                    ]
+                }
+            ]
+        })
+    }
+    if fields.get("__upgradeWindow").exists() {
+        var winVal = "Not set (ClickHouse picks the time)"
+        if win.kind() == "object" {
+            days := weekdays()
+            wd := win.num("weekday")
+            dayLabel := (wd >= 0 && wd < days.length) ? days[wd] : "" + wd
+            hh := padStart("" + win.num("startHourUtc"), 2, "0")
+            dur := win.num("duration") > 0 ? win.num("duration") : 6
+            winVal = dayLabel + " " + hh + ":00 UTC, " + dur + " h"
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Maintenance",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [Json { key: "Upgrade Window", value: winVal }]
+                }
+            ]
+        })
+    }
+    return sections
+}
+
+func serviceOperationsActions(fields: Json) Json[] {
+    backup := parseJsonField(fields, "__backupConfig")
+    win := parseJsonField(fields, "__upgradeWindow")
+
+    var periodOpts: Json[] = []
+    for h in [6, 8, 12, 16, 20, 24, 48] {
+        periodOpts.push(Json { id: "" + h, label: "" + h + " hours" })
+    }
+    var periodField = Json {
+        key: "backupPeriodInHours",
+        label: "Backup every (hours)",
+        kind: "select",
+        required: false,
+        options: periodOpts,
+        description: "Ignored when a daily start time is set."
+    }
+    if backup.kind() == "object" && backup.num("backupPeriodInHours") > 0 {
+        periodField = periodField.set("defaultValue", jsonValue("" + backup.num("backupPeriodInHours")))
+    }
+
+    var hourOpts: Json[] = [Json { id: "", label: "No fixed time" }]
+    var h = 0
+    for h < 24 {
+        hh := padStart("" + h, 2, "0") + ":00"
+        hourOpts.push(Json { id: hh, label: hh })
+        h = h + 1
+    }
+    startTimeField := Json {
+        key: "backupStartTime",
+        label: "Daily start time (UTC)",
+        kind: "select",
+        required: false,
+        options: hourOpts,
+        defaultValue: backup.kind() == "object" ? backup.text("backupStartTime") : ""
+    }
+
+    var retField = Json {
+        key: "retentionDays",
+        label: "Retention (days)",
+        kind: "number",
+        required: false,
+        minValue: 1,
+        maxValue: 45,
+        stepValue: 1
+    }
+    if backup.kind() == "object" && backup.num("backupRetentionPeriodInHours") > 0 {
+        retField = retField.set("defaultValue", jsonValue("" + round(backup.num("backupRetentionPeriodInHours") / 24)))
+    }
+
+    var dayOpts: Json[] = []
+    days := weekdays()
+    var di = 0
+    for di < days.length {
+        dayOpts.push(Json { id: "" + di, label: days[di] })
+        di = di + 1
+    }
+    var startHourOpts: Json[] = []
+    for sh in [0, 6, 12, 18] {
+        startHourOpts.push(Json { id: "" + sh, label: padStart("" + sh, 2, "0") + ":00" })
+    }
+
+    winWeekday := win.kind() == "object" && win.get("weekday").kind() == "number" ? "" + win.num("weekday") : "6"
+    winStartHour := win.kind() == "object" && win.get("startHourUtc").kind() == "number" ? "" + win.num("startHourUtc") : "0"
+
+    var actions: Json[] = [
+        Json {
+            kind: "action",
+            label: "Backup schedule",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "set-backup-config",
+                title: "Backup schedule",
+                description: "How often ClickHouse Cloud backs this service up and how long backups are kept. Custom schedules depend on the organization's plan.",
+                fields: [periodField, startTimeField, retField],
+                submitLabel: "Save"
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Upgrade window",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "set-upgrade-window",
+                title: "Upgrade window",
+                description: "A weekly 6-hour window in which ClickHouse Cloud may upgrade this service. Requires an Enterprise organization.",
+                fields: [
+                    Json { key: "weekday", label: "Day", kind: "select", required: true, options: dayOpts, defaultValue: winWeekday },
+                    Json { key: "startHourUtc", label: "Starts at (UTC)", kind: "select", required: true, options: startHourOpts, defaultValue: winStartHour }
+                ],
+                submitLabel: "Save"
+            }
+        }
+    ]
+    if win.kind() == "object" {
+        actions.push(Json {
+            kind: "action",
+            label: "Clear upgrade window",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "clear-upgrade-window",
+                confirmMessage: "Remove the upgrade window? ClickHouse Cloud will schedule upgrades itself.",
+                successMessage: "Upgrade window removed."
+            }
+        })
+    }
+    return actions
+}
+
+func renderServiceDetail(resource: Json, fields: Json) Json {
+    state := fields.text("state") != "" ? fields.text("state") : "unknown"
+    dotStatus := stateStatus(state)
+    ro := resource.get("resolvedOutputs")
+
+    minMem := fields.num("minReplicaMemoryGb")
+    maxMem := fields.num("maxReplicaMemoryGb")
+    memoryRange := (minMem > 0 && maxMem > 0) ? "" + minMem + " – " + maxMem + " GB" : ""
+
+    var svcItems: Json[] = [
+        Json { key: "Service ID", value: fields.text("serviceId"), copyable: true },
+        Json { key: "Provider", value: toUpper(fields.text("provider")) + " · " + fields.text("region") },
+        Json { key: "Version", value: fields.text("clickhouseVersion") != "" ? fields.text("clickhouseVersion") : "—" }
+    ]
+    if fields.text("releaseChannel") != "" {
+        svcItems.push(Json { key: "Release Channel", value: fields.text("releaseChannel") })
+    }
+    if fields.text("tier") != "" {
+        svcItems.push(Json { key: "Tier", value: fields.text("tier") })
+    }
+    svcItems.push(Json { key: "State", value: state })
+    if fields.text("dataWarehouseId") != "" {
+        wh := fields.text("dataWarehouseId") + (fields.flag("isPrimary") ? " (primary)" : "") + (fields.flag("isReadonly") ? " (read-only)" : "")
+        svcItems.push(Json { key: "Warehouse", value: wh })
+    }
+    if fields.text("complianceType") != "" {
+        svcItems.push(Json { key: "Compliance", value: toUpper(fields.text("complianceType")) })
+    }
+
+    var scalingItems: Json[] = []
+    if fields.text("autoscalingMode") != "" {
+        scalingItems.push(Json { key: "Autoscaling", value: fields.text("autoscalingMode") })
+    }
+    if fields.text("autoscalingMode") == "horizontal" {
+        minR := fields.get("minReplicas").present() ? fields.text("minReplicas") : "?"
+        maxR := fields.get("maxReplicas").present() ? fields.text("maxReplicas") : "?"
+        scalingItems.push(Json { key: "Replicas", value: minR + " - " + maxR })
+    } else {
+        numR := fields.get("numReplicas").present() ? fields.text("numReplicas") : "—"
+        scalingItems.push(Json { key: "Replicas", value: numR })
+    }
+    if memoryRange != "" {
+        scalingItems.push(Json { key: "Memory / Replica", value: memoryRange })
+    }
+    scalingItems.push(Json { key: "Idle Scaling", value: fields.flag("idleScaling") ? "Enabled" : "Disabled" })
+    if fields.num("idleTimeoutMinutes") > 0 {
+        scalingItems.push(Json { key: "Idle Timeout", value: "" + fields.num("idleTimeoutMinutes") + " min" })
+    }
+
+    var connItems: Json[] = [
+        Json { key: "HTTPS Endpoint", value: ro.text("httpUrl") != "" ? ro.text("httpUrl") : "—", copyable: true },
+        Json { key: "Host", value: ro.text("host") != "" ? ro.text("host") : "—", copyable: true },
+        Json { key: "HTTP Port", value: ro.text("port") != "" ? ro.text("port") : "—" },
+        Json { key: "Native Port", value: ro.text("nativePort") != "" ? ro.text("nativePort") : "—" }
+    ]
+    if ro.text("mysqlHost") != "" {
+        connItems.push(Json { key: "MySQL Interface", value: ro.text("mysqlHost"), copyable: true })
+    }
+    ipList := fields.text("ipAccessList")
+    connItems.push(Json { key: "IP Access List", value: ipList != "" ? ipList : "No addresses allowed" })
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Service", children: [Json { kind: "key-value-list", items: svcItems }] },
+        Json { kind: "section", title: "Scaling", children: [Json { kind: "key-value-list", items: scalingItems }] },
+        Json { kind: "section", title: "Connection", children: [Json { kind: "key-value-list", items: connItems }] }
+    ]
+    for opSec in serviceOperationsSections(fields) { sections.push(opSec) }
+
+    var headerActions: Json[] = []
+    if state == "running" || state == "idle" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Stop",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "stop",
+                confirmMessage: "Stop this service? Open connections drop and compute billing stops while it is stopped; storage keeps billing.",
+                successMessage: "Stop requested."
+            }
+        })
+    } else if state == "stopped" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Start",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "start",
+                successMessage: "Start requested."
+            }
+        })
+    }
+    for opAct in serviceOperationsActions(fields) { headerActions.push(opAct) }
+    headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+    var detail = Json {
+        title: resource.text("displayName"),
+        subtitle: "Service · ClickHouse Cloud",
+        status: Json { kind: "status-dot", status: dotStatus, label: state },
+        sections,
+        headerActions,
+        metricsCapability: Json { defaultTimeRangeMs: 3600000 },
+        logs: Json { defaultTailLines: 200 }
+    }
+    if (state == "running" || state == "idle") && ro.text("connectionString") != "" {
+        detail = detail.set("sqlEditor", Json {
+            connectionStringOutputKey: "connectionString",
+            defaultQuery: "SELECT * FROM system.tables WHERE database = currentDatabase() LIMIT 20;"
+        })
+    }
+    return detail
+}
+
+func pushKvIfNonEmpty(items: Json[], key: string, value: string) void {
+    if value == "" { return }
+    var item = Json { key, value }
+    if endsWith(key, "ID") || key == "Hostname" {
+        item = item.set("copyable", jsonValue(true))
+    }
+    items.push(item)
+}
+
+func renderManagementDetail(resource: Json) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    state := f.text("state") != "" ? f.text("state") : f.text("status")
+
+    var headerActions: Json[] = []
+    var subtitle = "ClickHouse Cloud"
+    var items: Json[] = []
+
+    if typeId == "ch-backup" {
+        subtitle = "Backup · ClickHouse Cloud"
+        pushKvIfNonEmpty(items, "Backup ID", f.text("backupId"))
+        pushKvIfNonEmpty(items, "Service ID", f.text("serviceId"))
+        pushKvIfNonEmpty(items, "Status", f.text("status"))
+        pushKvIfNonEmpty(items, "Type", f.text("type"))
+        pushKvIfNonEmpty(items, "Started", f.text("startedAt"))
+        pushKvIfNonEmpty(items, "Finished", f.text("finishedAt"))
+        pushKvIfNonEmpty(items, "Size", formatChBytes(f.num("sizeInBytes")))
+        if f.num("durationInSeconds") > 0 {
+            pushKvIfNonEmpty(items, "Duration", "" + f.num("durationInSeconds") + " s")
+        }
+        pushKvIfNonEmpty(items, "Backup Name", f.text("backupName"))
+    } else if typeId == "ch-clickpipe" {
+        srcType := f.text("sourceType")
+        subtitle = "ClickPipe · " + (srcType != "" ? srcType : "ClickHouse Cloud")
+        pushKvIfNonEmpty(items, "ClickPipe ID", f.text("clickPipeId"))
+        pushKvIfNonEmpty(items, "Service ID", f.text("serviceId"))
+        pushKvIfNonEmpty(items, "State", f.text("state"))
+        pushKvIfNonEmpty(items, "Source", srcType)
+        destDb := f.text("destinationDatabase")
+        if destDb != "" {
+            destTbl := f.text("destinationTable")
+            pushKvIfNonEmpty(items, "Destination", destTbl != "" ? destDb + "." + destTbl : destDb)
+        }
+        if f.num("replicas") > 0 { pushKvIfNonEmpty(items, "Replicas", "" + f.num("replicas")) }
+        if f.num("concurrency") > 0 { pushKvIfNonEmpty(items, "Concurrency", "" + f.num("concurrency")) }
+        pushKvIfNonEmpty(items, "Created", f.text("createdAt"))
+        pushKvIfNonEmpty(items, "Updated", f.text("updatedAt"))
+
+        if includes(["Running", "Provisioning", "Setup", "Snapshot", "Degraded", "Resync"], state) {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Stop",
+                variant: "danger",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "stop",
+                    confirmMessage: "Stop this ClickPipe? Ingestion pauses until it is started again.",
+                    successMessage: "Stop requested."
+                }
+            })
+        } else {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Start",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "start",
+                    successMessage: "Start requested."
+                }
+            })
+        }
+        if includes(["postgres", "mysql", "mongodb", "bigquery"], srcType) {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Resync",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "resync",
+                    confirmMessage: "Resync this pipe? ClickPipes re-snapshots every table from the source, which re-reads all source data.",
+                    successMessage: "Resync requested."
+                }
+            })
+        }
+    } else if typeId == "ch-api-key" {
+        subtitle = "API Key · ClickHouse Cloud"
+        pushKvIfNonEmpty(items, "Key ID", f.text("keyId"))
+        pushKvIfNonEmpty(items, "State", f.text("state"))
+        if f.text("keySuffix") != "" { pushKvIfNonEmpty(items, "Key Suffix", "..." + f.text("keySuffix")) }
+        pushKvIfNonEmpty(items, "Roles", f.text("roles"))
+        pushKvIfNonEmpty(items, "Created", f.text("createdAt"))
+        pushKvIfNonEmpty(items, "Expires", f.text("expireAt") != "" ? f.text("expireAt") : "Never")
+        pushKvIfNonEmpty(items, "Last Used", f.text("lastUsedAt") != "" ? f.text("lastUsedAt") : "Never")
+        pushKvIfNonEmpty(items, "IP Access List", f.text("ipAccessList") != "" ? f.text("ipAccessList") : "Any")
+        if f.text("state") == "enabled" {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Disable",
+                variant: "danger",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "disable",
+                    confirmMessage: "Disable this API key? Requests made with it start failing.",
+                    successMessage: "API key disabled."
+                }
+            })
+        } else {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Enable",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "enable",
+                    successMessage: "API key enabled."
+                }
+            })
+        }
+    } else if typeId == "ch-member" {
+        subtitle = "Member · ClickHouse Cloud"
+        pushKvIfNonEmpty(items, "User ID", f.text("userId"))
+        pushKvIfNonEmpty(items, "Name", f.text("name"))
+        pushKvIfNonEmpty(items, "Email", f.text("email"))
+        pushKvIfNonEmpty(items, "Roles", f.text("roles"))
+        pushKvIfNonEmpty(items, "Joined", f.text("joinedAt"))
+    } else if typeId == "ch-postgres" {
+        subtitle = "Managed Postgres · ClickHouse Cloud"
+        pushKvIfNonEmpty(items, "Postgres ID", f.text("postgresId"))
+        pushKvIfNonEmpty(items, "State", f.text("state"))
+        pushKvIfNonEmpty(items, "Provider", toUpper(f.text("provider")) + " · " + f.text("region"))
+        pushKvIfNonEmpty(items, "Postgres Version", f.text("postgresVersion"))
+        pushKvIfNonEmpty(items, "Instance Size", f.text("size"))
+        if f.num("storageSize") > 0 { pushKvIfNonEmpty(items, "Storage", "" + f.num("storageSize") + " GiB") }
+        pushKvIfNonEmpty(items, "High Availability", f.text("haType"))
+        isReplica := f.get("isPrimary").kind() == "boolean" && !f.flag("isPrimary")
+        pushKvIfNonEmpty(items, "Role", isReplica ? "Read replica" : "Primary")
+        pushKvIfNonEmpty(items, "Hostname", f.text("hostname"))
+        pushKvIfNonEmpty(items, "Username", f.text("username"))
+        pushKvIfNonEmpty(items, "Created", f.text("createdAt"))
+        if state == "running" {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Restart",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "restart",
+                    confirmMessage: "Restart this Postgres service? Connections drop while it restarts.",
+                    successMessage: "Restart requested."
+                }
+            })
+        }
+    }
+
+    headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+    statusObj := state != ""
+        ? Json { kind: "status-dot", status: stateStatus(state), label: state }
+        : Json { kind: "status-dot", status: "info" }
+    var detail = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: statusObj,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions
+    }
+    if typeId == "ch-postgres" {
+        detail = detail.set("metricsCapability", Json { defaultTimeRangeMs: 21600000 })
+        detail = detail.set("logs", Json { defaultTailLines: 200 })
+    }
+    if typeId == "ch-clickpipe" {
+        detail = detail.set("metricsCapability", Json {})
+    }
+    return detail
+}
+
+export func renderClickHouseDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "ch-service" {
+        return renderServiceDetail(resource, fields)
+    }
+    if includes(["ch-backup", "ch-clickpipe", "ch-api-key", "ch-member", "ch-postgres"], typeId) {
+        return renderManagementDetail(resource)
+    }
+    var items: Json[] = [
+        Json { key: "Name", value: fields.text("name") },
+        Json { key: "Engine", value: fields.text("engine") }
+    ]
+    if fields.text("comment") != "" {
+        items.push(Json { key: "Comment", value: fields.text("comment") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Database · ClickHouse",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+export func renderClickHouseSidebar(resource: Json) Json {
+    f := resource.get("fields")
+    state := f.text("state") != "" ? f.text("state") : f.text("status")
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json {
+            kind: "status-dot",
+            status: stateStatus(state)
+        }
+    }
+}

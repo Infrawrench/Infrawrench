@@ -1,0 +1,58 @@
+import { readJson, jsonField, jsonFieldKind, jsonSet, jsonStrings } from "std/json"
+import { ruleList, ruleInput } from "./rules"
+import { encodeUrlComponent } from "std/url"
+import { parseNumber } from "std/math"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+
+export func loadRules(org: string, token: string) string {
+    rules := orgRequest(org,token,"GET","/metric-alerts","")
+    if jsonField(rules,"error") != "" { return rules }
+    if readJson(rules).kind() != "array" { return "{\"error\":\"Could not load rules.\"}" }
+    history := orgRequest(org,token,"GET","/metric-alerts/events?limit=50","")
+    return ruleList(rules,history)
+}
+
+export func ruleTarget(action: string, view: string, row: string) string {
+    var data = setText(row == "" ? "{}" : row,"action",action)
+    if action == "new" { data = jsonSet(data,"fields",jsonField(view,"draft")) }
+    return jsonSet(jsonSet(data,"limits",jsonField(view,"limits")),"comparators",jsonField(view,"comparators"))
+}
+
+export func saveRule(org: string, token: string, target: string, fields: string) string {
+    id := jsonField(target,"id")
+    path := "/metric-alerts" + (id == "" ? "" : "/" + encodeUrlComponent(id))
+    if jsonField(target,"action") == "delete" && id != "" { return orgRequest(org,token,"DELETE",path,"") }
+    result := ruleInput(fields)
+    if jsonFieldKind(result,"body") != "object" { return result }
+    return orgRequest(org,token,id == "" ? "POST" : "PUT",path,jsonField(result,"body"))
+}
+
+export func selectorQuery(fields: string, tags: bool) string {
+    var query = ""
+    for key in ["pluginId","resourceTypeId","tagKey","tagValue"] {
+        value := jsonField(fields,key)
+        if value != "" && (tags || key == "pluginId" || key == "resourceTypeId") {
+            query = query + (query == "" ? "?" : "&") + key + "=" + encodeUrlComponent(value)
+        }
+    }
+    return query
+}
+
+export func resourceCount(count: string) string {
+    return count + (count == "1" ? " resource" : " resources")
+}
+
+export func matchPreview(result: string) string {
+    count := jsonField(result,"matchingResourceCount")
+    if count == "" { return "" }
+    var text = "Matches " + resourceCount(count) + " right now"
+    var index = 0
+    for name in jsonStrings(jsonField(result,"sampleResourceNames")) {
+        if index < 3 {
+            text = text + (index == 0 ? ": " : ", ") + name
+            index = index + 1
+        }
+    }
+    return text + (index > 0 && parseNumber(count) > 3 ? "…" : "")
+}

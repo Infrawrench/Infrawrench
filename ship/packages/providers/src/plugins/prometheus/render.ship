@@ -1,0 +1,400 @@
+import { jsonValue } from "std/json"
+import { len } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { camelToTitle, joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+
+export func cmdCreateSilence() string { return "create-silence" }
+export func cmdDeleteSeries() string { return "delete-series" }
+
+func monoKeys() string[] {
+    return ["query", "labels", "matchers", "annotations"]
+}
+
+func fieldLabelMap(resourceTypes: Json[], typeId: string) Json {
+    var m = Json {}
+    for rt in resourceTypes {
+        if rt.text("id") == typeId {
+            for fld in rt.rows("fields") {
+                k := fld.text("key")
+                if k != "" { m = m.set(k, jsonValue(fld.text("label"))) }
+            }
+            return m
+        }
+    }
+    return m
+}
+
+func fieldsNode(r: Json, resourceTypes: Json[], skip: string[]) Json[] {
+    labels := fieldLabelMap(resourceTypes, r.text("resourceTypeId"))
+    fields := r.get("fields")
+    var items: Json[] = []
+    var blocks: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            if includes(skip, key) { continue }
+            val := fields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            if val.kind() == "string" && text == "" { continue }
+            lbl := labels.get(key).kind() == "string" ? labels.text(key) : camelToTitle(key)
+            if includes(monoKeys(), key) && len(text) > 60 {
+                blocks.push(Json { kind: "text", content: lbl, variant: "subheading" })
+                blocks.push(Json { kind: "text", content: text, variant: "mono", copyable: true })
+                continue
+            }
+            items.push(Json { key: lbl, value: text })
+        }
+    }
+    var out: Json[] = [Json { kind: "key-value-list", items }]
+    for b in blocks { out.push(b) }
+    return out
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { type: "open-url", url } }
+}
+
+func pluginAction(label: string, actionId: string, successMessage: string, confirm: string, destructive: bool, variant: string) Json {
+    var act = Json { type: "plugin-action", actionId, successMessage }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+export func silenceFields(matchers: string) Json[] {
+    durations := ["1h", "2h", "4h", "12h", "1d", "3d", "7d"]
+    var durOpts: Json[] = []
+    for d in durations { durOpts.push(Json { id: d, label: d }) }
+    return [
+        Json {
+            key: "matchers",
+            label: "Matchers",
+            kind: "text",
+            required: true,
+            defaultValue: matchers,
+            placeholder: "alertname=\"DiskFull\", instance=~\"db-.*\"",
+            description: "Alerts matching every matcher are muted. Operators = != =~ !~ as in PromQL."
+        },
+        Json {
+            key: "duration",
+            label: "For",
+            kind: "select",
+            required: true,
+            defaultValue: "2h",
+            options: durOpts
+        },
+        Json {
+            key: "createdBy",
+            label: "Created by",
+            kind: "text",
+            required: true,
+            defaultValue: "Infrawrench"
+        },
+        Json {
+            key: "comment",
+            label: "Comment",
+            kind: "text",
+            required: true,
+            placeholder: "Investigating"
+        }
+    ]
+}
+
+func silenceActions(matchers: string, hasAm: bool) Json[] {
+    if !hasAm || matchers == "" { return [] }
+    return [Json {
+        kind: "action",
+        label: "Silence",
+        action: Json {
+            type: "prompt-nosql-command",
+            command: cmdCreateSilence(),
+            title: "Create silence",
+            description: "Alertmanager stops notifying for alerts that match every matcher until the silence ends.",
+            submitLabel: "Silence",
+            fields: silenceFields(matchers)
+        }
+    }]
+}
+
+func healthStatus(health: string) string {
+    if health == "up" || health == "ok" { return "healthy" }
+    if health == "unknown" || health == "" { return "unknown" }
+    return "error"
+}
+
+func alertStatus(st: string) string {
+    if st == "firing" || st == "active" { return "error" }
+    if st == "pending" { return "degraded" }
+    return "info"
+}
+
+export func renderPromDetail(r: Json, baseUrl: string, amUrl: string, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    title := r.text("displayName") != "" ? r.text("displayName") : "Prometheus"
+    hasAm := amUrl != ""
+
+    base := (subtitle: string, extra: Json) => {
+        schema := Json {
+            title,
+            subtitle,
+            sections: [makeSection("Details", fieldsNode(r, resourceTypes, []))]
+        }.merge(extra)
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+    graphUrl := (q: string) => baseUrl + "/graph?g0.expr=" + encodeUrlComponent(q) + "&g0.tab=0"
+
+    if typeId == "prometheus-server" {
+        down := fields.num("targetsDown")
+        firing := fields.num("alertsFiring")
+        reloadVal := fields.get("reloadConfigSuccess")
+        reloadFailed := reloadVal.kind() == "boolean" && !reloadVal.asBool()
+        var statusDot = Json { kind: "status-dot", status: "healthy", label: "Healthy" }
+        if reloadFailed {
+            statusDot = Json { kind: "status-dot", status: "error", label: "Config reload failed" }
+        } else if firing != 0 {
+            statusDot = Json { kind: "status-dot", status: "error", label: "" + firing + " firing" }
+        } else if down != 0 {
+            statusDot = Json { kind: "status-dot", status: "degraded", label: "" + down + " targets down" }
+        }
+        ver := fields.text("version")
+        ret := fields.text("storageRetention")
+        return base(
+            joinSubtitle([
+                "Prometheus",
+                ver != "" ? "v" + ver : "",
+                ret != "" ? "retention " + ret : ""
+            ]),
+            Json {
+                status: statusDot,
+                sqlEditor: Json {
+                    connectionStringOutputKey: "url",
+                    defaultQuery: "sum by (job) (up)",
+                    queryLanguage: "PromQL",
+                    tableQuery: "{table}"
+                },
+                manifestEditor: Json { language: "yaml", readOnly: true, resourceKind: "Configuration" },
+                describe: Json { language: "text" },
+                headerActions: [
+                    openUrlAction("Open Prometheus", baseUrl + "/"),
+                    pluginAction(
+                        "Reload config",
+                        "reload",
+                        "Configuration reloaded",
+                        "Reload the configuration and rule files from disk? Needs --web.enable-lifecycle.",
+                        false,
+                        ""
+                    ),
+                    pluginAction(
+                        "Snapshot TSDB",
+                        "snapshot",
+                        "Snapshot written to the data directory",
+                        "Write a snapshot of all current data under <data-dir>/snapshots? Needs --web.enable-admin-api and the disk space for it.",
+                        false,
+                        ""
+                    ),
+                    pluginAction(
+                        "Clean tombstones",
+                        "clean-tombstones",
+                        "Tombstones cleaned",
+                        "Remove deleted series from disk now? Needs --web.enable-admin-api.",
+                        false,
+                        ""
+                    ),
+                    Json {
+                        kind: "action",
+                        label: "Delete series",
+                        variant: "danger",
+                        action: Json {
+                            type: "prompt-nosql-command",
+                            command: cmdDeleteSeries(),
+                            title: "Delete series",
+                            description: "Marks matching samples deleted; they disappear from queries at once and from disk on the next compaction or Clean tombstones. Needs --web.enable-admin-api. This cannot be undone.",
+                            submitLabel: "Delete",
+                            danger: true,
+                            fields: [
+                                Json {
+                                    key: "match",
+                                    label: "Series selector",
+                                    kind: "text",
+                                    required: true,
+                                    placeholder: "{job=\"old-exporter\"}"
+                                },
+                                Json {
+                                    key: "start",
+                                    label: "From",
+                                    kind: "text",
+                                    required: false,
+                                    placeholder: "2026-01-01T00:00:00Z (empty: the beginning)"
+                                },
+                                Json {
+                                    key: "end",
+                                    label: "Until",
+                                    kind: "text",
+                                    required: false,
+                                    placeholder: "Empty: now"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+    }
+
+    if typeId == "prometheus-scrape-pool" {
+        down := fields.num("down")
+        total := fields.num("targets")
+        up := fields.num("up")
+        st := total == 0 ? "info" : (down != 0 ? "degraded" : "healthy")
+        return base("Scrape pool", Json {
+            status: Json { kind: "status-dot", status: st, label: "" + up + "/" + total + " up" },
+            manifestEditor: Json { language: "yaml", readOnly: true, resourceKind: "Configuration" },
+            headerActions: [
+                openUrlAction("Open in Prometheus", baseUrl + "/targets?pool=" + encodeUrlComponent(fields.text("name")))
+            ]
+        })
+    }
+
+    if typeId == "prometheus-target" {
+        h := fields.text("health")
+        var actions: Json[] = []
+        if fields.text("scrapeUrl") != "" {
+            actions.push(openUrlAction("Open scrape URL", fields.text("scrapeUrl")))
+        }
+        actions.push(openUrlAction("Graph up", graphUrl("up{job=\"" + fields.text("job") + "\",instance=\"" + fields.text("instance") + "\"}")))
+        return base(joinSubtitle(["Target", fields.text("scrapePool")]), Json {
+            status: Json { kind: "status-dot", status: healthStatus(h), label: h != "" ? h : "unknown" },
+            headerActions: actions
+        })
+    }
+
+    if typeId == "prometheus-rule-group" {
+        unhealthy := fields.num("unhealthy")
+        return base(joinSubtitle(["Rule group", fields.text("file")]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: unhealthy != 0 ? "error" : "healthy",
+                label: unhealthy != 0 ? "" + unhealthy + " unhealthy" : "ok"
+            }
+        })
+    }
+
+    if typeId == "prometheus-rule" {
+        alerting := fields.text("type") == "alerting"
+        h := fields.text("health")
+        st := fields.text("state")
+        badHealth := h != "" && h != "ok"
+        var actions: Json[] = [openUrlAction("Graph expression", graphUrl(fields.text("query")))]
+        if alerting {
+            for a in silenceActions("alertname=\"" + fields.text("name") + "\"", hasAm) {
+                actions.push(a)
+            }
+        }
+        return base(joinSubtitle([alerting ? "Alerting rule" : "Recording rule", fields.text("group")]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: badHealth ? "error" : (alerting ? alertStatus(st) : "healthy"),
+                label: badHealth ? h : (alerting ? (st != "" ? st : "inactive") : "ok")
+            },
+            headerActions: actions
+        })
+    }
+
+    if typeId == "prometheus-alert" {
+        st := fields.text("state")
+        return base(joinSubtitle(["Alert", fields.text("severity"), st]), Json {
+            status: Json { kind: "status-dot", status: alertStatus(st), label: st },
+            headerActions: silenceActions(fields.text("labels"), hasAm)
+        })
+    }
+
+    if typeId == "prometheus-alertmanager" {
+        ver := fields.text("version")
+        cs := fields.text("clusterStatus")
+        healthy := cs == "" || cs == "ready" || cs == "disabled"
+        return base(joinSubtitle(["Alertmanager", ver != "" ? "v" + ver : ""]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: healthy ? "healthy" : "degraded",
+                label: cs != "" ? cs : "ready"
+            },
+            manifestEditor: Json { language: "yaml", readOnly: true, resourceKind: "Configuration" },
+            headerActions: [openUrlAction("Open Alertmanager", fields.text("url") + "/")]
+        })
+    }
+
+    if typeId == "prometheus-silence" {
+        st := fields.text("state")
+        var actions: Json[] = []
+        if st != "expired" {
+            actions.push(pluginAction(
+                "Expire",
+                "expire",
+                "Silence expired",
+                "End this silence now? Matching alerts notify again.",
+                false,
+                ""
+            ))
+        }
+        return base(joinSubtitle(["Silence", st]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: st == "active" ? "healthy" : (st == "pending" ? "info" : "unknown"),
+                label: st != "" ? st : "unknown"
+            },
+            headerActions: actions
+        })
+    }
+
+    if typeId == "prometheus-am-alert" {
+        st := fields.text("state")
+        var actions: Json[] = []
+        if fields.text("generatorUrl") != "" {
+            actions.push(openUrlAction("Open source", fields.text("generatorUrl")))
+        }
+        for a in silenceActions(fields.text("labels"), hasAm) {
+            actions.push(a)
+        }
+        return base(joinSubtitle(["Alertmanager alert", fields.text("severity"), st]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: st == "active" ? "error" : (st == "suppressed" ? "info" : "unknown"),
+                label: st != "" ? st : "unknown"
+            },
+            headerActions: actions
+        })
+    }
+
+    if typeId == "prometheus-receiver" {
+        return base("Receiver", Json {})
+    }
+
+    return base("Prometheus", Json {})
+}
+
+export func renderPromSidebar(r: Json) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    var st = ""
+    if typeId == "prometheus-target" { st = healthStatus(fields.text("health")) }
+    if typeId == "prometheus-alert" { st = alertStatus(fields.text("state")) }
+    if typeId == "prometheus-rule" && fields.text("type") == "alerting" {
+        st = alertStatus(fields.text("state"))
+    }
+    label := r.text("displayName")
+    if label == "" { label = r.text("externalId") }
+    if label == "" { label = r.text("id") }
+    var out = Json { id: r.text("id"), label }
+    if st != "" {
+        out = out.set("status", Json { kind: "status-dot", status: st })
+    }
+    return out
+}

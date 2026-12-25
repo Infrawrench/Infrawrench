@@ -1,0 +1,342 @@
+import { findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { finite, parseNumber } from "std/math"
+import { trim, len, startsWith, join, substring, contains, replace } from "std/str"
+
+// A type checker only. Expressions are priced by the existing preview API.
+// The closed vocabulary and limits mirror client-core/pricing-expression.ts.
+export func fieldNames() string[] {
+    return ["cost","collected","list_cost","has_list_price","usage","unit","service","provider","account","account_name","region","charge_type","currency","month","customer"]
+}
+
+func fieldTypes() Json {
+    return Json { cost: "number", collected: "number", list_cost: "number", has_list_price: "boolean", usage: "number",
+        unit: "string", service: "string", provider: "string", account: "string", account_name: "string",
+        region: "string", charge_type: "string", currency: "string", month: "string", customer: "string" }
+}
+
+export func pricingFunctions() string[] {
+    return ["min","max","abs","round","contains","starts_with","ends_with","lower","has_tag"]
+}
+
+func issue(pos: number, message: string) Json {
+    return Json { error: "Expression error at character " + (pos+1) + ": " + message, pos, message }
+}
+
+func typeLabel(kind: string) string {
+    return kind == "number" ? "a number" : kind == "string" ? "text" : kind == "boolean" ? "true/false" : "a list"
+}
+
+func describe(token: Json) string {
+    if token.text("kind") == "end" { return "at the end of the expression" }
+    word := token.text("word")
+    if token.text("kind") == "string" { return "but found the string \"" + substring(word,1,len(word)-1) + "\"" }
+    return "but found \"" + word + "\""
+}
+
+func expected(token: Json, text: string) Json {
+    return issue(token.num("pos"),"Expected " + text + " " + describe(token) + ".")
+}
+
+func stringIssue(source: string, pos: number, quote: string) Json {
+    chars := substring(source,pos+1,len(source))
+    var i = 0
+    for i < len(chars) {
+        ch := substring(chars,i,i+1)
+        if ch == "\r" || ch == "\n" { return issue(pos,"A string cannot span lines.") }
+        if ch == "\\" {
+            next := substring(chars,i+1,i+2)
+            if next != quote && next != "\\" { return issue(pos+i+1,"Only \\" + quote + " and \\\\ can be escaped inside a string.") }
+            i = i+1
+        }
+        i = i+1
+    }
+    return issue(pos,"This string is never closed.")
+}
+
+func tokensOf(source: string) Json {
+    if len(source) > 2000 { return issue(2000,"An expression can be at most 2000 characters.") }
+    pattern := "([A-Za-z_][A-Za-z_0-9]*)|((?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)|(\"(?:[^\"\\\\\\r\\n]|\\\\[\"\\\\])*\"|'(?:[^'\\\\\\r\\n]|\\\\['\\\\])*')|==|!=|<=|>=|\\s+|."
+    var items: Json[] = []
+    var pos = 0
+    for entry in findMatches(pattern,"",source).list() {
+        word := entry.at(0).asText()
+        if trim(word) != "" {
+            if word == "=" { return issue(pos,"Use \"==\" to compare, not \"=\".") }
+            if word == "!" { return issue(pos,"Use \"not\" instead of \"!\".") }
+            pair := substring(source,pos,pos+2)
+            if pair == "&&" || pair == "||" { return issue(pos,"Use \"" + (pair == "&&" ? "and" : "or") + "\" instead of \"" + pair + "\".") }
+            if word == "\"" || word == "'" { return stringIssue(source,pos,word) }
+            kind := entry.at(1).present() ? "name" : entry.at(2).present() ? "number" : entry.at(3).present() ? "string" : "operator"
+            if kind == "operator" && !includes(["==","!=","<=",">=","<",">","+","-","*","/","(",")","[","]",",","."],word) {
+                return issue(pos,"\"" + word + "\" is not allowed in a pricing expression.")
+            }
+            if kind == "string" && len(word) > 258 {
+                quote := substring(word,0,1)
+                if len(replace(replace(word,"\\" + quote,quote),"\\\\","\\")) > 258 {
+                    return issue(pos,"A string can be at most 256 characters.")
+                }
+            }
+            if kind == "number" {
+                next := substring(source,pos+len(word),pos+len(word)+1)
+                if next != "" && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_",next) {
+                    return issue(pos,"\"" + word + next + "\" is not a number.")
+                }
+            }
+            if kind == "number" && !finite(parseNumber(word)) { return issue(pos,word + " is too large a number.") }
+            if items.length >= 600 { return issue(pos,"An expression can have at most 600 tokens.") }
+            items.push(Json { word, kind, pos })
+        }
+        pos = pos + len(word)
+    }
+    items.push(Json { word: "", kind: "end", pos })
+    return jsonValue(items)
+}
+
+func rank(op: string) number {
+    if op == "or" { return 1 }
+    if op == "and" { return 2 }
+    if includes(["==","!=","<","<=",">",">=","in","not"],op) { return 3 }
+    if op == "+" || op == "-" { return 4 }
+    if op == "*" || op == "/" { return 5 }
+    return 0
+}
+
+func sequence(tokens: Json, begin: number, depth: number, name: string) Json {
+    list := name == "["
+    end := list ? "]" : ")"
+    var index = begin + (list ? 1 : 2)
+    var types: string[] = []
+    var positions: number[] = []
+    var nodes = 1
+    if tokens.at(index).text("word") != end {
+        for true {
+            value := expression(tokens,index,depth+1,list ? 4 : 1,false)
+            if value.text("error") != "" { return value }
+            types.push(value.text("kind"))
+            positions.push(value.num("pos"))
+            nodes = nodes + value.num("nodes")
+            index = value.num("next")
+            if tokens.at(index).text("word") != "," { break }
+            index = index+1
+        }
+    }
+    at := tokens.at(begin).num("pos")
+    if tokens.at(index).text("word") != end { return expected(tokens.at(index),"a closing \"" + end + "\"") }
+    count := types.length
+    var kind = ""
+    if list {
+        if count > 200 { return issue(at,"A list can hold at most 200 values.") }
+        kind = count == 0 ? "list" : "list:" + types[0]
+        for i, item := range types {
+            if i == 0 && (item == "boolean" || startsWith(item,"list")) { return issue(at,"A list can hold only numbers or text.") }
+            if item != types[0] { return issue(positions[i],"Every value in a list must be the same kind: all numbers or all text.") }
+        }
+    } else {
+        if !includes(pricingFunctions(),name) { return issue(at,"\"" + name + "\" is not a function. Available: " + join(pricingFunctions(),", ") + ".") }
+        numbers := includes(["min","max","abs","round"],name)
+        low := includes(["abs","round","lower","has_tag"],name) ? 1 : 2
+        high := name == "min" || name == "max" ? 16 : name == "round" ? 2 : low
+        if count < low || count > high {
+            return issue(at,name + "() takes " + low + (low == high ? "" : " to " + high) + (high == 1 ? " argument" : " arguments") + ", not " + count + ".")
+        }
+        for i, item := range types {
+            needed := numbers ? "number" : "string"
+            if item != needed { return issue(positions[i],"Argument " + (i+1) + " of " + name + "() must be " + typeLabel(needed) + ", not " + typeLabel(item) + ".") }
+        }
+        kind = numbers ? "number" : name == "lower" ? "string" : "boolean"
+    }
+    return Json { pos: at, next: index+1, kind, nodes, list }
+}
+
+func operand(tokens: Json, start: number, depth: number, root: bool) Json {
+    item := tokens.at(start)
+    pos := item.num("pos")
+    word := item.text("word")
+    after := tokens.at(start+1).text("word")
+    if depth > 32 { return issue(pos,"This expression nests more than 32 levels deep.") }
+    if word == "if" {
+        condition := expression(tokens,start+1,depth+1,1,false)
+        if condition.text("error") != "" { return condition }
+        if condition.text("kind") != "boolean" { return issue(condition.num("pos"),"The condition after \"if\" must be true or false, not " + typeLabel(condition.text("kind")) + ".") }
+        then := condition.num("next")
+        if tokens.at(then).text("word") != "then" { return expected(tokens.at(then),"\"then\"") }
+        yes := expression(tokens,then+1,depth+1,1,false)
+        if yes.text("error") != "" { return yes }
+        idx := yes.num("next")
+        var other = Json { next: idx, kind: "number", nodes: 0 }
+        if tokens.at(idx).text("word") == "else" {
+            other = expression(tokens,idx+1,depth+1,1,root)
+            if other.text("error") != "" { return other }
+        } else if !root { return issue(pos,"An \"if\" inside another expression needs an \"else\", so it always has a value.") }
+        if other.text("kind") != yes.text("kind") { return issue(pos,"Both branches of an \"if\" must give the same kind of value (" + typeLabel(yes.text("kind")) + " and " + typeLabel(other.text("kind")) + ").") }
+        return Json { pos, next: other.num("next"), kind: yes.text("kind"), nodes: 1 + condition.num("nodes") + yes.num("nodes") + other.num("nodes") }
+    }
+    if word == "(" {
+        inner := expression(tokens,start+1,depth+1,1,false)
+        if inner.text("error") != "" { return inner }
+        close := inner.num("next")
+        if tokens.at(close).text("word") != ")" { return expected(tokens.at(close),"a closing \")\"") }
+        return inner.set("next",close+1)
+    }
+    if word == "-" || word == "not" {
+        value := expression(tokens,start+1,depth+1,word == "-" ? 6 : 3,false)
+        if value.text("error") != "" { return value }
+        if value.text("kind") != (word == "-" ? "number" : "boolean") { return issue(pos,(word == "-" ? "\"-\" needs a number, not " : "\"not\" needs a condition, not ") + typeLabel(value.text("kind")) + ".") }
+        return value.set("nodes",value.num("nodes")+1).set("pos",pos)
+    }
+    if word == "[" || (item.text("kind") == "name" && after == "(") { return sequence(tokens,start,depth,word) }
+    if word == "tag" {
+        k := tokens.at(start+2)
+        if after == "." && k.text("kind") == "name" { return Json { pos, kind: "string", next: start+3, nodes: 1 } }
+        if after == "[" && k.text("kind") == "string" && tokens.at(start+3).text("word") == "]" { return Json { pos, kind: "string", next: start+4, nodes: 1 } }
+        if after == "." { return expected(k,"a tag key after \"tag.\"") }
+        if after == "[" {
+            if k.text("kind") != "string" { return issue(k.num("pos"),"Write a tag key with special characters as tag[\"key-name\"], with a quoted key.") }
+            return expected(tokens.at(start+3),"a closing \"]\"")
+        }
+        return issue(pos,"Read a tag as tag.name or tag[\"name\"].")
+    }
+    kind := item.text("kind") == "name" ? (word == "true" || word == "false" ? "boolean" : fieldTypes().text(word)) : item.text("kind")
+    if kind == "" { return issue(pos,"\"" + word + "\" is not a field. Available: " + join(fieldNames(),", ") + ", tag.<key>.") }
+    if kind == "end" { return issue(pos,"The expression ends too early.") }
+    if kind == "operator" { return issue(pos,"Unexpected " + describe(item) + ".") }
+    return Json { pos, kind, next: start+1, nodes: 1 }
+}
+
+func expression(tokens: Json, start: number, depth: number, priority: number, root: bool) Json {
+    var left = operand(tokens,start,depth,root)
+    if left.text("error") != "" { return left }
+    var compared = false
+    for tokens.at(left.num("next")).text("kind") != "end" {
+        index := left.num("next")
+        token := tokens.at(index)
+        word := token.text("word")
+        order := rank(word)
+        if order < priority { return left }
+        pos := token.num("pos")
+        if word == "not" && tokens.at(index+1).text("word") != "in" { return issue(pos,"Expected \"in\" after \"not\".") }
+        if order == 3 && compared { return issue(pos,"Comparisons cannot be chained. Join them with \"and\".") }
+        if order == 3 { compared = true }
+        right := expression(tokens,index+(word == "not" ? 2 : 1),depth,order+1,false)
+        if right.text("error") != "" { return right }
+        a := left.text("kind")
+        b := right.text("kind")
+        if order <= 2 {
+            if a != "boolean" || b != "boolean" { return issue(pos,"\"" + word + "\" joins conditions, not " + typeLabel(a == "boolean" ? b : a) + ".") }
+        } else if word == "not" || word == "in" {
+            if !right.flag("list") { return issue(pos,"\"in\" needs a list in brackets, e.g. [\"a\", \"b\"].") }
+            if a != "number" && a != "string" { return issue(pos,"\"in\" checks a number or text, not " + typeLabel(a) + ".") }
+            if b != "list" && b != "list:" + a { return issue(pos,"The list holds a different kind of value than " + typeLabel(a) + ".") }
+        } else if word == "==" || word == "!=" {
+            if a != b || startsWith(a,"list") { return issue(pos,"Cannot compare " + typeLabel(a) + " with " + typeLabel(b) + ".") }
+        } else if a != "number" || b != "number" {
+            return issue(pos,"\"" + word + (order == 3 ? "\" compares numbers, not " : "\" works on numbers, not ") + typeLabel(a == "number" ? b : a) + ".")
+        }
+        left = Json { pos, kind: order > 3 ? "number" : "boolean", next: right.num("next"), nodes: left.num("nodes")+right.num("nodes")+1 }
+    }
+    return left
+}
+
+export func expressionProblem(source: string) Json {
+    if trim(source) == "" { return issue(0,"The expression is empty.") }
+    tokens := tokensOf(source)
+    if tokens.text("error") != "" { return tokens }
+    result := expression(tokens,0,0,1,true)
+    if result.text("error") != "" { return result }
+    extra := tokens.at(result.num("next"))
+    if extra.text("kind") != "end" { return issue(extra.num("pos"),"Unexpected " + describe(extra) + ". The expression should have ended.") }
+    if result.num("nodes") > 400 { return issue(0,"An expression can have at most 400 nodes.") }
+    if result.text("kind") != "number" { return issue(0,"The expression must give the line's new cost (a number), but it gives " + typeLabel(result.text("kind")) + ". Write \"if <condition> then <cost>\" to change only some lines.") }
+    return Json {}
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func repeatStr(chunk: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + chunk
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func pricing_expressions_validate_conditionals_lists_functions_and_unsafe_syntax() {
+        validSources := [
+            "cost",
+            "-cost * 1.01",
+            "min(cost, max(collected, 1))",
+            "round(abs(cost), 2)",
+            "if service == \"AmazonEC2\" and tag.env == \"prod\" then cost * 1.1",
+            "if tag[\"cost centre\"] in [\"a\",\"b\"] and not has_tag(\"skip\") then cost else 0",
+            "if starts_with(lower(provider), \"a\") then 1 else cost",
+            "if has_list_price then list_cost * 0.8",
+            "if true then cost else 0",
+            "if customer == \"shop\" then cost * 0.95 else if usage > 0 then 1 else 0"
+        ]
+        for source in validSources {
+            assertEq(expressionProblem(source).text("error"), "")
+        }
+
+        invalidSources := [
+            "if cost = 1 then cost",
+            "service * 4",
+            "if 3 then 4",
+            "cost > 1",
+            "not 2",
+            "cost +",
+            "if service in [1,\"a\"] then 5",
+            "min(cost)",
+            "cost()",
+            "tag[1]",
+            "unknown",
+            repeatStr("cost", 501),
+            repeatStr("(", 100) + "cost" + repeatStr(")", 100)
+        ]
+        for source in invalidSources {
+            assert(expressionProblem(source).text("error") != "")
+        }
+    }
+
+    [test]
+    func pricing_expression_errors_point_to_exact_character_and_message() {
+        cases := [
+            Json { source: "cost +", pos: 6, message: "The expression ends too early." },
+            Json {
+                source: "mistyped_field",
+                pos: 0,
+                message: "\"mistyped_field\" is not a field. Available: cost, collected, list_cost, has_list_price, usage, unit, service, provider, account, account_name, region, charge_type, currency, month, customer, tag.<key>."
+            },
+            Json { source: "min(cost)", pos: 0, message: "min() takes 2 to 16 arguments, not 1." },
+            Json { source: "round(\"x\", 2)", pos: 6, message: "Argument 1 of round() must be a number, not text." },
+            Json { source: "if service == \"missing", pos: 14, message: "This string is never closed." },
+            Json { source: "if tag.env == \"prod\" && cost > 0 then 10", pos: 21, message: "Use \"and\" instead of \"&&\"." },
+            Json { source: "if cost then 3", pos: 3, message: "The condition after \"if\" must be true or false, not a number." },
+            Json { source: "cost * service", pos: 5, message: "\"*\" works on numbers, not text." },
+            Json { source: "if true then cost else false", pos: 0, message: "Both branches of an \"if\" must give the same kind of value (a number and true/false)." },
+            Json { source: "if tag[1] then 1", pos: 7, message: "Write a tag key with special characters as tag[\"key-name\"], with a quoted key." },
+            Json {
+                source: "has_tag",
+                pos: 0,
+                message: "\"has_tag\" is not a field. Available: cost, collected, list_cost, has_list_price, usage, unit, service, provider, account, account_name, region, charge_type, currency, month, customer, tag.<key>."
+            },
+            Json { source: "if cost in 12 then 1", pos: 8, message: "\"in\" needs a list in brackets, e.g. [\"a\", \"b\"]." },
+            Json {
+                source: "cost > 0",
+                pos: 0,
+                message: "The expression must give the line's new cost (a number), but it gives true/false. Write \"if <condition> then <cost>\" to change only some lines."
+            }
+        ]
+        for entry in cases {
+            result := expressionProblem(entry.text("source"))
+            assertEq(result.text("message"), entry.text("message"))
+            assertEq(result.num("pos"), entry.num("pos"))
+        }
+    }
+}

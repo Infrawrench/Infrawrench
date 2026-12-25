@@ -1,0 +1,100 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    typedListS3Objects,
+    typedUploadS3Object,
+    typedMakeS3Folder,
+    typedDeleteS3Object
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, split } from "std/str"
+import { Dict } from "std/collections"
+import { vultrGet } from "./api"
+
+export func splitBucketId(bucketId: string) Json {
+    i := indexOf(bucketId, "/")
+    if i < 0 {
+        return Json {
+            ok: false,
+            error: "Vultr plugin: bucket id \"" + bucketId + "\" is not {subscription}/{bucket}"
+        }
+    }
+    return Json {
+        ok: true,
+        subscriptionId: substring(bucketId, 0, i),
+        bucket: substring(bucketId, i + 1, len(bucketId))
+    }
+}
+
+export func loadSubscriptionAccess(cfg: Json, http: HttpHostServices, cache: Dict<Json>, subscriptionId: string) Json {
+    if cache.has(subscriptionId) {
+        return cache.getOr(subscriptionId, Json {})
+    }
+    res := vultrGet(cfg, http, "/object-storage/" + subscriptionId, Json {})
+    if !res.flag("ok") { return res }
+    sub := res.get("body").get("object_storage")
+    host := sub.kind() == "object" ? sub.text("s3_hostname") : ""
+    accessKey := sub.kind() == "object" ? sub.text("s3_access_key") : ""
+    secretKey := sub.kind() == "object" ? sub.text("s3_secret_key") : ""
+    if host == "" || accessKey == "" || secretKey == "" {
+        return Json {
+            ok: false,
+            error: "Vultr did not return S3 keys for this Object Storage subscription."
+        }
+    }
+    hostParts := split(host, ".")
+    region := hostParts.length > 0 && hostParts[0] != "" ? hostParts[0] : "us-east-1"
+    var s3Cfg = Json {
+        accessKey,
+        secretKey,
+        region,
+        endpoint: host,
+        pathStyle: true
+    }
+    caCert := cfg.text("caCert")
+    if caCert != "" {
+        s3Cfg = s3Cfg.set("caCert", jsonValue(caCert))
+    }
+    access := Json { ok: true, s3Cfg }
+    cache.put(subscriptionId, access)
+    return access
+}
+
+export func listVultrObjects(cfg: Json, http: HttpHostServices, cache: Dict<Json>, bucketId: string, prefix: string) Json {
+    parts := splitBucketId(bucketId)
+    if !parts.flag("ok") { return parts }
+    access := loadSubscriptionAccess(cfg, http, cache, parts.text("subscriptionId"))
+    if !access.flag("ok") { return access }
+    return typedListS3Objects(access.get("s3Cfg"), parts.text("bucket"), prefix, http)
+}
+
+export func uploadVultrObject(
+    cfg: Json,
+    http: HttpHostServices,
+    cache: Dict<Json>,
+    bucketId: string,
+    key: string,
+    bodyBase64: string,
+    contentType: string
+) Json {
+    parts := splitBucketId(bucketId)
+    if !parts.flag("ok") { return parts }
+    access := loadSubscriptionAccess(cfg, http, cache, parts.text("subscriptionId"))
+    if !access.flag("ok") { return access }
+    return typedUploadS3Object(access.get("s3Cfg"), parts.text("bucket"), key, bodyBase64, contentType, http)
+}
+
+export func makeVultrFolder(cfg: Json, http: HttpHostServices, cache: Dict<Json>, bucketId: string, key: string) Json {
+    parts := splitBucketId(bucketId)
+    if !parts.flag("ok") { return parts }
+    access := loadSubscriptionAccess(cfg, http, cache, parts.text("subscriptionId"))
+    if !access.flag("ok") { return access }
+    return typedMakeS3Folder(access.get("s3Cfg"), parts.text("bucket"), key, http)
+}
+
+export func deleteVultrObject(cfg: Json, http: HttpHostServices, cache: Dict<Json>, bucketId: string, key: string) Json {
+    parts := splitBucketId(bucketId)
+    if !parts.flag("ok") { return parts }
+    access := loadSubscriptionAccess(cfg, http, cache, parts.text("subscriptionId"))
+    if !access.flag("ok") { return access }
+    return typedDeleteS3Object(access.get("s3Cfg"), parts.text("bucket"), key, http)
+}

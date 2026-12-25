@@ -1,0 +1,111 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createConfluentCloudClient } from "./client"
+import { confluentPolicyTemplate } from "./preflight"
+import { confluentRemediationCommands } from "./remediation"
+import { parseConfluentStatusFeed } from "./status_feed"
+import { confluentTerraformExport, mapConfluentTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(confluentTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapConfluentTerraformResource(resource))
+    })
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createConfluentCloudClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseConfluentStatusFeed(body),
+        policyTemplate: (capabilityIds: Json[]) => {
+            var ids: string[] = []
+            for item in capabilityIds {
+                ids.push(item.asText())
+            }
+            return ClientReply.Ok(confluentPolicyTemplate(ids))
+        },
+        remediationCommands: (finding: Json) => confluentRemediationCommands(finding),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "confluent-cloud")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected confluent-cloud resource types")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest should be valid")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"data\":[],\"metadata\":{}}"
+        })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listed := unwrapReply(client.listResources(firstTypeId, "acc_1"))
+                assertEq(listed.kind(), "array")
+                assertEq(listed.list().length, 0)
+                assert(mock.calls.length > 0, "expected HTTP call during listResources")
+
+                verifyFn := client.verifyCredentials
+                if verifyFn != null {
+                    ver := unwrapReply(verifyFn())
+                    assertEq(ver.kind(), "object")
+                }
+
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":env_1",
+                    resourceTypeId: firstTypeId,
+                    displayName: "Sample Env",
+                    status: "healthy",
+                    fields: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    [test]
+    func status_feed_handles_empty_payloads() {
+        p := plugin()
+        parseFn := p.parseStatusFeed
+        assert(parseFn != null, "expected parseStatusFeed")
+        if parseFn != null {
+            assertEq(parseFn("").length, 0)
+            assertEq(parseFn("{\"incidents\":[]}").length, 0)
+        }
+    }
+}

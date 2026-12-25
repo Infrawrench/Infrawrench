@@ -1,0 +1,420 @@
+import { readJson } from "std/json"
+import { trim, split, join } from "std/str"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { formatLocation, formatCount, formatTursoBytes } from "./locations"
+import { tursoMetricsCapability } from "./metrics"
+
+func parseTopQueries(value: Json) Json[] {
+    if value.kind() != "string" || value.asText() == "" { return [] }
+    parsed := readJson(value.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func formatRegionList(raw: string, sep: string) string {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(formatLocation(t)) }
+    }
+    return join(out, sep)
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+}
+
+func renderDatabaseDetail(resource: Json) Json {
+    f := resource.get("fields")
+    regions := formatRegionList(f.text("regions"), ", ")
+    blocked := f.flag("blockReads") || f.flag("blockWrites")
+    hostname := f.get("hostname").present() ? f.text("hostname") : "—"
+    hostnameRaw := f.text("hostname")
+    groupVal := f.get("group").present() ? f.text("group") : "—"
+    version := f.text("version")
+
+    var configItems: Json[] = [
+        Json { key: "Group", value: groupVal },
+        Json { key: "Primary Region", value: formatLocation(f.text("primaryRegion")) },
+        Json { key: "Regions", value: regions != "" ? regions : "—" },
+        Json { key: "Version", value: version != "" ? version : "—" }
+    ]
+    if f.flag("isSchema") {
+        configItems.push(Json { key: "Schema Database", value: "Yes" })
+    }
+    if f.text("schema") != "" {
+        configItems.push(Json { key: "Parent Schema", value: f.text("schema") })
+    }
+    if f.text("parent") != "" {
+        branched := f.text("branchedAt") != ""
+            ? f.text("parent") + " (" + f.text("branchedAt") + ")"
+            : f.text("parent")
+        configItems.push(Json { key: "Branched From", value: branched })
+    }
+    statusLabel := f.flag("archived") ? "Archived" : (f.flag("sleeping") ? "Sleeping" : "Active")
+    configItems.push(Json { key: "Status", value: statusLabel })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Connection",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Hostname", value: hostname },
+                        Json { key: "Connection String", value: "libsql://" + hostnameRaw, sensitive: true }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Configuration",
+            children: [
+                Json { kind: "key-value-list", items: configItems }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Protection & Access",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Delete Protection", value: f.flag("deleteProtection") ? "On" : "Off" },
+                        Json { key: "Reads", value: f.flag("blockReads") ? "Blocked" : "Allowed" },
+                        Json { key: "Writes", value: f.flag("blockWrites") ? "Blocked" : "Allowed" },
+                        Json { key: "Size Limit", value: f.text("sizeLimit") != "" ? f.text("sizeLimit") : "None" },
+                        Json { key: "Allowed IPs", value: f.text("allowedIps") != "" ? f.text("allowedIps") : "Any" },
+                        Json { key: "Allowed AWS VPC Endpoints", value: f.text("allowedAwsVpcIds") != "" ? f.text("allowedAwsVpcIds") : "Any" }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    if f.get("usageRowsRead").exists() && f.get("usageRowsRead").kind() != "null" {
+        sections.push(Json {
+            kind: "section",
+            title: "Usage (current billing month)",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Rows Read", value: formatCount(f.num("usageRowsRead")) },
+                        Json { key: "Rows Written", value: formatCount(f.num("usageRowsWritten")) },
+                        Json { key: "Storage", value: formatTursoBytes(f.num("usageStorageBytes")) },
+                        Json { key: "Bytes Synced", value: formatTursoBytes(f.num("usageBytesSynced")) }
+                    ]
+                }
+            ]
+        })
+    }
+
+    topQueries := parseTopQueries(f.get("topQueries"))
+    if topQueries.length > 0 {
+        var rows: Json[] = []
+        for q in topQueries {
+            rows.push(Json {
+                cells: Json {
+                    query: q.text("query"),
+                    rowsRead: formatCount(q.num("rows_read")),
+                    rowsWritten: formatCount(q.num("rows_written"))
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Top Queries",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "query", label: "Query", width: "wide", mono: true },
+                        Json { key: "rowsRead", label: "Rows Read", width: "narrow" },
+                        Json { key: "rowsWritten", label: "Rows Written", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    groupSubtitle := f.text("group") != "" ? f.text("group") : "default"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turso Database · " + groupSubtitle,
+        status: Json {
+            kind: "status-dot",
+            status: blocked ? "error" : (f.flag("sleeping") ? "degraded" : "healthy")
+        },
+        sections,
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Rotate Auth Tokens",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "rotate-tokens",
+                    confirmMessage: "Invalidate every auth token issued for this database? Clients using an existing token are disconnected until they get a new one.",
+                    successMessage: "Database auth tokens rotated."
+                },
+                variant: "danger"
+            }
+        ],
+        metricsCapability: tursoMetricsCapability(),
+        sqlEditor: Json {
+            connectionStringOutputKey: "connectionString",
+            defaultQuery: "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
+        }
+    }
+}
+
+func renderGroupDetail(resource: Json) Json {
+    f := resource.get("fields")
+    locations := formatRegionList(f.text("locations"), "\n")
+    archived := f.flag("archived")
+
+    var items: Json[] = [
+        Json { key: "Primary Location", value: formatLocation(f.text("primaryLocation")) },
+        Json { key: "Locations", value: locations != "" ? locations : "—" },
+        Json { key: "Version", value: f.text("version") != "" ? f.text("version") : "—" },
+        Json { key: "Delete Protection", value: f.flag("deleteProtection") ? "On" : "Off" },
+        Json { key: "Status", value: archived ? "Archived" : "Active" }
+    ]
+    if f.text("uuid") != "" {
+        items.push(Json { key: "UUID", value: f.text("uuid") })
+    }
+
+    var actions: Json[] = [refreshAction()]
+    if archived {
+        actions.push(Json {
+            kind: "action",
+            label: "Unarchive",
+            action: Json {
+                type: "plugin-action",
+                actionId: "unarchive",
+                successMessage: "Unarchive requested; the group's databases are waking up."
+            }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Update libSQL Version",
+        action: Json {
+            type: "plugin-action",
+            actionId: "update-version",
+            confirmMessage: "Upgrade every database in this group to the latest libSQL server version? Databases restart briefly.",
+            successMessage: "Version update started."
+        }
+    })
+    actions.push(Json {
+        kind: "action",
+        label: "Rotate Auth Tokens",
+        action: Json {
+            type: "plugin-action",
+            actionId: "rotate-tokens",
+            confirmMessage: "Invalidate every auth token issued for this group and its databases? Clients using an existing token are disconnected until they get a new one.",
+            successMessage: "Group auth tokens rotated."
+        },
+        variant: "danger"
+    })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turso Group",
+        status: Json { kind: "status-dot", status: archived ? "degraded" : "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Configuration",
+                children: [
+                    Json { kind: "key-value-list", items }
+                ]
+            }
+        ],
+        headerActions: actions
+    }
+}
+
+func renderDatabaseInstanceDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Turso Database Instance", f.text("database")]),
+        status: Json {
+            kind: "status-dot",
+            status: f.text("type") == "primary" ? "healthy" : "info"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Instance",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Database", value: f.get("database").present() ? f.text("database") : "—" },
+                            Json { key: "Name", value: f.get("name").present() ? f.text("name") : "—" },
+                            Json { key: "UUID", value: f.get("uuid").present() ? f.text("uuid") : "—" },
+                            Json { key: "Type", value: f.get("type").present() ? f.text("type") : "—" },
+                            Json { key: "Region", value: formatLocation(f.text("region")) },
+                            Json { key: "Hostname", value: f.get("hostname").present() ? f.text("hostname") : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderLocationDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turso Location",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Location",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Code", value: f.get("code").present() ? f.text("code") : "—" },
+                            Json { key: "Description", value: f.get("description").present() ? f.text("description") : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderApiTokenDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var ownerParts: string[] = []
+    if f.text("ownerUsername") != "" { ownerParts.push(f.text("ownerUsername")) }
+    if f.text("ownerEmail") != "" { ownerParts.push(f.text("ownerEmail")) }
+    ownerStr := ownerParts.length > 0 ? join(ownerParts, " · ") : "—"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turso API Token",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Token",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "ID", value: f.get("id").present() ? f.text("id") : "—" },
+                            Json { key: "Name", value: f.get("name").present() ? f.text("name") : "—" },
+                            Json { key: "Owner", value: ownerStr },
+                            Json { key: "Group", value: f.text("group") != "" ? f.text("group") : "All groups" },
+                            Json { key: "Scopes", value: f.text("scopes") != "" ? f.text("scopes") : "Unrestricted" },
+                            Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderOrganizationMemberDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turso Organization Member",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Member",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Username", value: f.get("username").present() ? f.text("username") : "—" },
+                            Json { key: "Email", value: f.get("email").present() ? f.text("email") : "—" },
+                            Json { key: "Role", value: f.get("role").present() ? f.text("role") : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderOrganizationInviteDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Turso Organization Invite",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Invite",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Email", value: f.get("email").present() ? f.text("email") : "—" },
+                            Json { key: "Role", value: f.get("role").present() ? f.text("role") : "—" },
+                            Json { key: "Invited", value: f.text("createdAt") != "" ? f.text("createdAt") : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderTursoDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "turso-database" { return renderDatabaseDetail(resource) }
+    if rtId == "turso-group" { return renderGroupDetail(resource) }
+    if rtId == "turso-database-instance" { return renderDatabaseInstanceDetail(resource) }
+    if rtId == "turso-location" { return renderLocationDetail(resource) }
+    if rtId == "turso-api-token" { return renderApiTokenDetail(resource) }
+    if rtId == "turso-organization-member" { return renderOrganizationMemberDetail(resource) }
+    if rtId == "turso-organization-invite" { return renderOrganizationInviteDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: rtId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [],
+        headerActions: []
+    }
+}
+
+export func renderTursoSidebarItem(resource: Json) Json {
+    if resource.text("resourceTypeId") == "turso-database" {
+        f := resource.get("fields")
+        sleeping := f.flag("sleeping")
+        blocked := f.flag("blockReads") || f.flag("blockWrites")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: blocked ? "error" : (sleeping ? "degraded" : "healthy")
+            }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

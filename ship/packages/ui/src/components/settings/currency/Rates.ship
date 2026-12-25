@@ -1,0 +1,170 @@
+import { readJson } from "std/json"
+import { len } from "std/str"
+import { ExchangeRateImport } from "../ExchangeRateImport"
+import { currencyCode, currencyDraft, editAmount, rateInput, ratePath, sameRateKey, staleCount, validEnd } from "./model"
+
+func RateCode(label: string, field: string, hint: string, value: string, codes: string[], onChange: (next: string) => void) {
+    return (
+        <label class="flex flex-col gap-1 w-20">
+            <span class="text-xs text-on-surface-tertiary">{label}</span>
+            <input type="text" ariaLabel={label} id={field} value={value} placeholder={hint}
+                suggestions={codes} maxLength={3} class="w-full text-sm rounded-lg border border-border bg-surface px-2.5 py-1.5"
+                onInput={(next: string) => { onChange(currencyDraft(next)) }} />
+        </label>
+    )
+}
+
+func RateDay(label: string, field: string, value: string, earliest: string, onChange: (next: string) => void) {
+    return (
+        <label class="flex flex-col gap-1 w-[145px]">
+            <span class="text-xs text-on-surface-tertiary">{label}</span>
+            <input type="date" ariaLabel={label} id={field} value={value} min={earliest} placeholder="YYYY-MM-DD"
+                class="w-full text-sm rounded-lg border border-border bg-surface px-2.5 py-1.5"
+                onInput={(next: string) => { onChange(next) }} />
+        </label>
+    )
+}
+
+func RateTable(display: string, rates: Json[], canEdit: bool, busy: bool, deleting: string, edit: (value: Json) => void, confirm: (id: string) => void, remove: (path: string) => void) {
+    var precise = false
+    for rate in rates { if len(rate.text("rate")) > 9 { precise = true } }
+    // Give exact decimal values and unused currency markers room in every row.
+    amountWidth := precise ? "w-36" : "w-[87px]"
+    toWidth := staleCount(display,rates) == 0 ? "w-20" : "w-24"
+    return (
+        <div role="table" ariaLabel="Exchange rates" class="flex flex-col rounded-xl border border-border overflow-x-auto">
+            <div role="row" class="flex px-4 py-2 text-xs text-on-surface-muted font-medium border-b border-border">
+                <span role="columnheader" class="w-[93px]">From</span><span role="columnheader" class={toWidth}>To</span>
+                <span role="columnheader" class={amountWidth + " text-right"}>Rate</span>
+                <span role="columnheader" class="w-[173px] pl-8">Effective from</span>
+                <span role="columnheader" class="flex-1 pl-8">Until</span>
+                {canEdit ? <div role="columnheader" ariaLabel="Actions" class="w-32" /> : null}
+            </div>
+            {rates.map((rate) => (
+                <div class="flex flex-col border-b border-border/50 hover:bg-surface-raised/50 px-4 py-2 gap-2">
+                    <div role="row" class="flex items-center min-h-6 text-sm text-on-surface-secondary">
+                        <span role="cell" class="w-[93px]">{rate.text("fromCurrency")}</span>
+                        <div role="cell" class={"flex items-center gap-2 " + toWidth}>
+                            <span>{rate.text("toCurrency")}</span>
+                            {display != "" && display != rate.text("toCurrency") ? <span class="text-xs text-warning">unused</span> : null}
+                        </div>
+                        <span role="cell" class={amountWidth + " text-right tabular-nums"}>{rate.text("rate")}</span>
+                        <span role="cell" class="w-[173px] pl-8 text-on-surface-tertiary">{rate.text("effectiveFrom")}</span>
+                        <span role="cell" class="flex-1 pl-8 text-on-surface-tertiary">{rate.text("effectiveTo") == "" ? "open-ended" : rate.text("effectiveTo")}</span>
+                        {canEdit ? (
+                            <div role="cell" class="w-32 flex justify-end gap-3">
+                                <button class="text-xs hover:text-on-surface" disabled={busy} onClick={() => { edit(rate) }}>Edit</button>
+                                <button class="text-xs text-danger hover:text-danger-strong" disabled={busy || ratePath(rate.text("id")) == ""} onClick={() => { confirm(rate.text("id")) }}>Remove</button>
+                            </div>
+                        ) : null}
+                    </div>
+                    {canEdit && deleting != "" && deleting == rate.text("id") ? (
+                        <div role="alertdialog" ariaLabel="Delete exchange rate" class="flex flex-col gap-2 text-xs" onKeyDown={(key: string) => { if !busy && key == "escape" { confirm("") } }}>
+                            <span class="w-full whitespace-pre-wrap">{"Delete the " + rate.text("fromCurrency") + " → " + rate.text("toCurrency") + " rate effective " + rate.text("effectiveFrom") + "?\n\nIts days fall back to the next-older rate, then automatic rates, or show unconverted. No spend is lost."}</span>
+                            <div class="flex justify-end gap-3">
+                                <button autoFocus disabled={busy} onClick={() => { confirm("") }}>Cancel</button>
+                                <button class="text-danger" disabled={busy} onClick={() => {
+                                    path := ratePath(rate.text("id"))
+                                    if !busy && path != "" { remove(path) }
+                                }}>Delete rate</button>
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func ExchangeRates(display: string, pending: string, version: number, action: string, imported: string, importIssue: string, previewCsv: string, rates: Json[], codes: string[], canEdit: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    var source = ""
+    var target = display
+    var amount = ""
+    var start = ""
+    var until = ""
+    var editing = Json {}
+    var deleting = ""
+    var applied = version
+    var customTarget = false
+    if applied != version {
+        applied = version
+        if action == "/currency/rates" || (editing.text("id") != "" && action == ratePath(editing.text("id"))) {
+            if editing.text("id") != "" { customTarget = false }
+            editing = Json {}
+            source = ""
+            amount = ""
+            start = ""
+            until = ""
+        }
+        if action == ratePath(deleting) { deleting = "" }
+        if !customTarget && editing.text("id") == "" { target = display }
+    }
+    fromCode := currencyCode(source)
+    toCode := currencyCode(target)
+    body := rateInput(source,target,amount,start,until)
+    busy := pending != ""
+    ready := canEdit && !busy && body != ""
+    unused := staleCount(display,rates)
+    return (
+        <div class="flex flex-col gap-3">
+            <span class="text-sm font-semibold">Exchange rates</span>
+            <span class="text-xs text-on-surface-muted whitespace-normal">{"One rate per currency pair per effective date. Each day uses the latest rate in effect, so new rates don’t rewrite closed periods. An end date makes a rate a bounded override. Rates are never inverted or chained through a third currency."}</span>
+            {unused > 0 ? (
+                <div role="status" class="flex flex-col gap-1 px-3 py-2 text-sm rounded-lg border border-amber-500/40 bg-amber-500/10">
+                    <span class="text-warning">{unused == 1 ? "One rate is not used" : "" + unused + " rates are not used"}</span>
+                    <span class="text-xs text-on-surface-secondary whitespace-normal">{(unused == 1 ? "It converts" : "They convert") + " to a currency that is not your display currency (" + display + "), so nothing reads " + (unused == 1 ? "it." : "them.")}</span>
+                </div>
+            ) : null}
+            {rates.length == 0 ? (
+                <span class="text-sm text-on-surface-muted whitespace-normal">{"No rates yet. Until you add one, every currency other than " + (display == "" ? "your display currency" : display) + " is reported on its own."}</span>
+            ) : (
+                <RateTable rates={rates} display={display} canEdit={canEdit} busy={busy} deleting={deleting} confirm={(id: string) => { deleting = id }}
+                    remove={(path: string) => { onAction("DELETE",path,"","Rate deleted") }}
+                    edit={(rate: Json) => {
+                        editing = rate
+                        source = rate.text("fromCurrency")
+                        target = rate.text("toCurrency")
+                        amount = editAmount(rate.text("rate"))
+                        start = rate.text("effectiveFrom")
+                        until = rate.text("effectiveTo")
+                        deleting = ""
+                    }} />
+            )}
+            {canEdit ? (
+                <div class="flex flex-col gap-2 pt-2 border-t border-border/50">
+                    <div class="flex flex-wrap items-end gap-2">
+                        <RateCode field="rate-from" label="From" hint="EUR" value={source} codes={codes} onChange={(v: string) => { source = v }} />
+                        <RateCode field="rate-to" label="To" hint="USD" value={target} codes={codes} onChange={(v: string) => { target = v; customTarget = true }} />
+                        <label class="flex flex-col gap-1 w-32">
+                            <span class="text-xs text-on-surface-tertiary">Rate</span>
+                            <input type="text" inputMode="decimal" ariaLabel="Rate" id="rate-value" value={amount} placeholder="1.0850"
+                                class="w-full text-sm rounded-lg border border-border bg-surface px-2.5 py-1.5 tabular-nums" onInput={(v: string) => { amount = v }} />
+                        </label>
+                        <RateDay field="rate-start" label="Effective from" value={start} earliest="" onChange={(v: string) => { start = v }} />
+                        <RateDay field="rate-until" label="Until (optional)" value={until} earliest={start} onChange={(v: string) => { until = v }} />
+                        <button disabled={!ready} class={ready ? "px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-on-accent text-sm font-medium" : "px-3 py-1.5 rounded-lg bg-accent/50 text-on-accent text-sm font-medium"} onClick={() => {
+                            if ready {
+                                moved := editing.text("id") != "" && !sameRateKey(editing,readJson(body))
+                                onAction("PUT","/currency/rates",body,moved ? editing.text("id") : "")
+                            }
+                        }}>{pending == "/currency/rates" ? "Saving…" : editing.text("id") == "" ? "Add rate" : "Save rate"}</button>
+                        {editing.text("id") != "" ? <button disabled={busy} class="text-sm font-medium text-on-surface-secondary px-3 py-1.5 border border-border rounded-lg hover:bg-surface-overlay" onClick={() => {
+                            editing = Json {}
+                            customTarget = false
+                            source = ""
+                            target = display
+                            amount = ""
+                            start = ""
+                            until = ""
+                        }}>Cancel</button> : null}
+                    </div>
+                    <div class="flex flex-wrap gap-1 text-xs text-on-surface-faint">
+                        <span>{"1 " + (fromCode == "" ? "FROM" : fromCode) + " = " + (amount == "" ? "?" : amount) + " " + (toCode == "" ? "TO" : toCode) + ". Re-adding the same pair and date replaces the stored rate."}</span>
+                        {!validEnd(start,until) ? <span class="text-danger">The end date must be on or after the start date.</span> : null}
+                    </div>
+                </div>
+            ) : null}
+            {canEdit ? <ExchangeRateImport response={imported} failure={importIssue} csv={previewCsv} pending={pending} onAction={onAction} /> : null}
+        </div>
+    )
+}

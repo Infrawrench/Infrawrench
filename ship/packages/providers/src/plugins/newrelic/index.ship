@@ -1,0 +1,140 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { makeContext, isPermissionError, listAccounts } from "./api"
+import { createNewRelicClient } from "./client"
+import { resolveRegion } from "./regions"
+import { parseStatusFeed } from "./status_feed"
+import { newRelicTerraformExport, mapNewRelicTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listNewRelicCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "accountId" { return ClientReply.Ok(jsonValue([])) }
+    apiKey := trim(creds.text("apiKey"))
+    if apiKey == "" {
+        return ClientReply.Err("Enter a user API key first.", 0)
+    }
+    regRes := resolveRegion(creds.text("region"))
+    if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), 0) }
+    region := regRes.get("region")
+    ctx := makeContext(apiKey, region, creds.text("caCert"))
+    httpService := httpOf(services)
+    accRes := listAccounts(ctx, httpService)
+    if !accRes.flag("ok") {
+        if isPermissionError(accRes) {
+            return ClientReply.Err("New Relic rejected the key in the " + region.text("label") + " region. Check that it is a user key (NRAK-…) and that the region matches the one you sign in to.", accRes.num("status"))
+        }
+        return ClientReply.Err(accRes.text("error"), accRes.num("status"))
+    }
+    accounts := accRes.rows("accounts")
+    if accounts.length == 0 {
+        return ClientReply.Err("The key can see no accounts in the " + region.text("label") + " region. Check the region, and that this is a user key (NRAK-…).", 0)
+    }
+    var options: Json[] = []
+    for a in accounts {
+        idStr := "" + a.num("id")
+        options.push(Json { id: idStr, label: a.text("name"), description: idStr })
+    }
+    return ClientReply.Ok(jsonValue(options))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(newRelicTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapNewRelicTerraformResource(resource))
+    })
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createNewRelicClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseStatusFeed(body),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listNewRelicCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "newrelic")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "newrelic manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"data\":{\"actor\":{\"accounts\":[]}}}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":12345",
+                    pluginId: "newrelic",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "12345",
+                    displayName: "NR Account",
+                    name: "NR Account",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(account) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "newrelic should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

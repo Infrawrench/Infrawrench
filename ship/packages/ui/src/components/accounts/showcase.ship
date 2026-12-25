@@ -1,0 +1,78 @@
+import { numberText, systemLocale } from "std/intl"
+import { resolveUrl } from "std/url"
+import { words, join, replace, trim, toUpper, toLower, contains, len, substring } from "std/str"
+import { includes, map } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { finite, parseNumber } from "std/math"
+import { dateLabel } from "../records"
+
+func statusTone(value: string) string {
+    parts := findMatches("[a-z]+","",toLower(value))
+    word := join(map(parts.list(),(part: Json) => part.at(0).asText()),"")
+    if includes(words("active running ready healthy available online enabled ok succeeded success deployed live started up bound attached inuse completed complete verified issued published green normal"),word) { return "success" }
+    if includes(words("pending degraded provisioning creating starting stopping updating upgrading rebooting restarting modifying maintenance deploying building queued progressing initializing initialising migrating scaling warning resizing new yellow"),word) { return "warning" }
+    if includes(words("error errored failed failure unhealthy crashed crashloopbackoff imagepullbackoff down offline critical unavailable red"),word) { return "danger" }
+    return "neutral"
+}
+
+func statusLabel(value: string) string {
+    spaced := trim(join(map(findMatches("[^_-]+","",value).list(),(part: Json) => part.at(0).asText())," "))
+    base := toUpper(spaced) == spaced ? toLower(spaced) : spaced
+    return toUpper(substring(base,0,1)) + substring(base,1,len(base))
+}
+
+func sizeFactor(key: string, label: string) number {
+    suffix := findMatches("(bytes|mb|gb|tb)$","i",key).at(0).at(1)
+    unit := suffix.exists() ? suffix.asText() : findMatches("\\((bytes|[mgt]i?b)\\)$","i",label).at(0).at(1).asText()
+    factors := Json { bytes: 1, mb: 1048576, gb: 1073741824, tb: 1099511627776 }
+    return factors.num(replace(toLower(unit),"ib","b"))
+}
+
+func statLabel(label: string) string {
+    suffix := findMatches("\\s*[(（](bytes|[mgt]i?b)[)）]$","i",label).at(0).at(0).asText()
+    return substring(label,0,len(label)-len(suffix))
+}
+
+func statValue(key: string, label: string, raw: Json) string {
+    if raw.kind() == "boolean" { return raw.asBool() ? "Yes" : "No" }
+    text := raw.asText()
+    if text == "" { return "" }
+    factor := sizeFactor(key,label)
+    if factor > 0 {
+        var bytes = parseNumber(text) * factor
+        if !finite(bytes) || bytes <= 0 { return "" }
+        units := ["B","KB","MB","GB","TB","PB"]
+        var unit = 0
+        for bytes >= 1024 && unit < units.length-1 {
+            bytes = bytes / 1024
+            unit = unit + 1
+        }
+        return numberText(bytes,systemLocale(),"",0,1) + " " + units[unit]
+    }
+    if raw.kind() == "number" { return numberText(raw.asNum(),systemLocale(),"",0,1) }
+    if contains(text,"://") { return resolveUrl(text,"").text("hostname") }
+    if testPattern("(At|Date|Time|On)$|^created$","",key) { return dateLabel(text,"short") }
+    return text
+}
+
+// Each plugin declares its public showcase. Never expose the full field bag.
+export func showcase(row: Json, fields: Json[]) Json {
+    var item = Json { id: row.text("id"), name: row.text("displayName") }
+    var stats: Json[] = []
+    for field in fields {
+        if field.flag("sensitive") { continue }
+        key := field.text("key")
+        raw := row.get("fields").get(key)
+        if raw.kind() == "string" && trim(raw.asText()) != "" && testPattern("^(status|state|phase|health)$|(Status|State|Phase|Health)$","",key) {
+            if !item.get("status").exists() {
+                item = item.set("status",Json { key, value: statusLabel(raw.asText()), tone: statusTone(raw.asText()) })
+            }
+            continue
+        }
+        if stats.length == 3 { continue }
+        label := field.text("label")
+        value := statValue(key,label,raw)
+        if value != "" { stats.push(Json { label: statLabel(label), value }) }
+    }
+    return item.set("stats",stats)
+}

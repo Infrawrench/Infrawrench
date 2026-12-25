@@ -1,0 +1,120 @@
+import { readJson, jsonValue } from "std/json"
+import { finite, floor, round, abs, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import { len, trim } from "std/str"
+import { textOr, invalid, nullable } from "../records"
+
+func limits() Json {
+    return Json {
+        maxNameLength: 120, maxDescriptionLength: 500, minTargetPercent: 50, maxTargetPercent: 99.999,
+        minLatencyThresholdMs: 1, maxLatencyThresholdMs: 60000, maxMetricKeyLength: 200, maxPerOrg: 200
+    }
+}
+
+func comparisons() string[] {
+    return ["<","<=",">",">="]
+}
+
+func durations() Json[] {
+    return [
+        Json { id: "24", label: "24 hours" }, Json { id: "72", label: "3 days" },
+        Json { id: "168", label: "7 days" }, Json { id: "none", label: "Until ended" }
+    ]
+}
+
+export func sloDraft(slo: Json) Json {
+    return Json {
+        limits: limits(), comparators: comparisons(), windows: ["7","28","30"], durations: durations(),
+        presets: ["99","99.5","99.9","99.95","99.99"], name: slo.text("name"), description: slo.text("description"),
+        sliKind: textOr(slo.text("sliKind"),"probe_availability"),
+        probeId: slo.text("probeId"), probeName: textOr(slo.text("probeName"),"Deleted probe"),
+        latency: textOr(slo.text("latencyThresholdMs"),"500"), resourceId: slo.text("resourceId"),
+        resourceName: textOr(slo.text("resourceName"),"Deleted resource"), metricKey: slo.text("metricKey"),
+        threshold: slo.text("threshold"), comparator: textOr(slo.text("comparator"),"<"),
+        target: textOr(slo.text("targetPercent"),"99.9"), window: textOr(slo.text("windowDays"),"30"),
+        alertsEnabled: !slo.get("alertsEnabled").present() || slo.flag("alertsEnabled"),
+        suggestFreeze: !slo.get("suggestFreeze").present() || slo.flag("suggestFreeze"),
+        enabled: !slo.get("enabled").present() || slo.flag("enabled"), duration: "24", reason: ""
+    }
+}
+
+export func budgetDuration(minutes: number) string {
+    seconds := round(abs(minutes)*60)
+    if seconds < 60 { return "" + seconds + "s" }
+    m := floor(seconds/60)
+    if m < 60 { return "" + m + "m" + (seconds%60 > 0 ? " " + (seconds%60) + "s" : "") }
+    h := floor(m/60)
+    if h < 24 { return "" + h + "h" + (m%60 > 0 ? " " + (m%60) + "m" : "") }
+    return "" + floor(h/24) + "d" + (h%24 > 0 ? " " + (h%24) + "h" : "")
+}
+
+export func budgetHint(raw: string) string {
+    fields := readJson(raw)
+    target := parseNumber(fields.text("target"))
+    days := parseNumber(fields.text("window"))
+    if !finite(target) || target < limits().num("minTargetPercent") || target >= 100 || !finite(days) { return "" }
+    budget := (1 - target/100)*days*24*60
+    return "Error budget: " + budgetDuration(budget) + " of bad minutes per " + fields.text("window") + " days"
+}
+
+export func freezeBody(raw: string) string {
+    fields := readJson(raw)
+    duration := fields.text("duration")
+    for option in durations() {
+        if option.text("id") == duration {
+            var body = Json { durationHours: duration == "none" ? jsonValue(null) : jsonValue(parseNumber(duration)) }
+            reason := trim(fields.text("reason"))
+            if reason != "" { body = body.set("reason",reason) }
+            return Json { body }.encode()
+        }
+    }
+    return invalid("Select a freeze duration.")
+}
+
+export func sloBody(raw: string) string {
+    fields := readJson(raw)
+    name := trim(fields.text("name"))
+    description := trim(fields.text("description"))
+    sliKind := fields.text("sliKind")
+    metric := sliKind == "metric_threshold"
+    latency := sliKind == "probe_latency"
+    cap := limits()
+    if name == "" { return invalid("A name is required.") }
+    if len(name) > cap.num("maxNameLength") { return invalid("The name must be at most " + cap.num("maxNameLength") + " characters.") }
+    if len(description) > cap.num("maxDescriptionLength") { return invalid("The description must be at most " + cap.num("maxDescriptionLength") + " characters.") }
+    if !metric && !latency && sliKind != "probe_availability" { return invalid("Unknown SLI kind.") }
+    targetPercent := parseNumber(fields.text("target"))
+    windowDays := parseNumber(fields.text("window"))
+    if !finite(targetPercent) || targetPercent < cap.num("minTargetPercent") || targetPercent > cap.num("maxTargetPercent") {
+        return invalid("The target must be between " + cap.num("minTargetPercent") + "% and " + cap.num("maxTargetPercent") + "%.")
+    }
+    if !includes([7,28,30],windowDays) { return invalid("The window must be 7, 28 or 30 days.") }
+    var body = Json {
+        name, description: nullable(description), targetPercent, windowDays, alertsEnabled: fields.flag("alertsEnabled"),
+        suggestFreeze: fields.flag("suggestFreeze"), enabled: fields.flag("enabled"), sliKind, probeId: null,
+        latencyThresholdMs: null, resourceId: null, metricKey: null, comparator: null, threshold: null
+    }
+    if metric {
+        resourceId := fields.text("resourceId")
+        metricKey := trim(fields.text("metricKey"))
+        threshold := parseNumber(fields.text("threshold"))
+        comparator := fields.text("comparator")
+        if resourceId == "" { return invalid("Choose a resource.") }
+        if metricKey == "" { return invalid("Choose a metric.") }
+        if len(metricKey) > cap.num("maxMetricKeyLength") { return invalid("The metric name is too long.") }
+        if !includes(comparisons(),comparator) { return invalid("Choose a comparison.") }
+        if !finite(threshold) { return invalid("The threshold must be a number.") }
+        body = body.merge(Json { resourceId, metricKey, comparator, threshold })
+    } else {
+        if fields.text("probeId") == "" { return invalid("Choose a probe.") }
+        body = body.set("probeId",fields.text("probeId"))
+        if latency {
+            ms := parseNumber(fields.text("latency"))
+            if !finite(ms) || floor(ms) != ms || ms < cap.num("minLatencyThresholdMs") || ms > cap.num("maxLatencyThresholdMs") {
+                return invalid("The latency threshold must be a whole number of milliseconds between " + cap.num("minLatencyThresholdMs") + " and " + cap.num("maxLatencyThresholdMs") + ".")
+            }
+            body = body.set("latencyThresholdMs",ms)
+        }
+    }
+    return Json { body }.encode()
+}

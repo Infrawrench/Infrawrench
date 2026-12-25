@@ -1,0 +1,37 @@
+export func rtServer() string { return "os-server" }
+export func rtFlavor() string { return "os-flavor" }
+export func rtImage() string { return "os-image" }
+export func rtKeypair() string { return "os-keypair" }
+export func rtVolume() string { return "os-volume" }
+export func rtVolumeSnapshot() string { return "os-volume-snapshot" }
+export func rtVolumeBackup() string { return "os-volume-backup" }
+export func rtNetwork() string { return "os-network" }
+export func rtSubnet() string { return "os-subnet" }
+export func rtRouter() string { return "os-router" }
+export func rtFloatingIp() string { return "os-floating-ip" }
+export func rtSecurityGroup() string { return "os-security-group" }
+export func rtSgRule() string { return "os-security-group-rule" }
+export func rtLoadBalancer() string { return "os-loadbalancer" }
+export func rtLbListener() string { return "os-lb-listener" }
+export func rtLbPool() string { return "os-lb-pool" }
+export func rtContainer() string { return "os-container" }
+export func rtDnsZone() string { return "os-dns-zone" }
+export func rtDnsRecordset() string { return "os-dns-recordset" }
+export func rtStack() string { return "os-stack" }
+
+export func enrichKey() string { return "__openstack" }
+
+export func serviceOf(typeId: string) string {
+    if typeId == rtServer() || typeId == rtFlavor() || typeId == rtKeypair() { return "compute" }
+    if typeId == rtImage() { return "image" }
+    if typeId == rtVolume() || typeId == rtVolumeSnapshot() || typeId == rtVolumeBackup() { return "block-storage" }
+    if typeId == rtNetwork() || typeId == rtSubnet() || typeId == rtRouter() ||
+        typeId == rtFloatingIp() || typeId == rtSecurityGroup() || typeId == rtSgRule() {
+        return "network"
+    }
+    if typeId == rtLoadBalancer() || typeId == rtLbListener() || typeId == rtLbPool() { return "load-balancer" }
+    if typeId == rtContainer() { return "object-store" }
+    if typeId == rtDnsZone() || typeId == rtDnsRecordset() { return "dns" }
+    if typeId == rtStack() { return "orchestration" }
+    return ""
+}

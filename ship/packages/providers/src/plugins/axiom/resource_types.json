@@ -1,0 +1,932 @@
+[
+  {
+    "id": "organization",
+    "description": "The Axiom organization the token belongs to: its plan, billing period and the limits its license sets. Charts hourly ingest and query compute from the audit log. Rename it here.",
+    "accountRoot": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "paymentStatus",
+        "label": "Payment Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultEdgeDeployment",
+        "label": "Default Edge Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "edgeDeployments",
+        "label": "Edge Deployments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodStart",
+        "label": "Billing Period Start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodEnd",
+        "label": "Billing Period End",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyIngestGb",
+        "label": "Monthly Ingest Allowance (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyQueryGbHours",
+        "label": "Monthly Query Allowance (GB-hours)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxDatasets",
+        "label": "Dataset Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxMonitors",
+        "label": "Monitor Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxUsers",
+        "label": "User Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxFields",
+        "label": "Fields per Dataset Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "primaryEmail",
+        "label": "Primary Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dataset",
+    "description": "An Axiom dataset of events, logs, traces or metrics. Query it with APL in the query editor, tail its newest events in the Logs tab, chart events and ingested bytes, change its description and retention, trim old data or vacuum unused fields.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "database",
+    "displayName": "Dataset",
+    "pluralDisplayName": "Datasets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "useRetentionPeriod",
+        "label": "Custom Retention",
+        "kind": "boolean",
+        "required": false,
+        "description": "On to delete events older than the retention below; off keeps them for the plan's default."
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "edgeDeployment",
+        "label": "Edge Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mapFields",
+        "label": "Map Fields",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sharedByOrg",
+        "label": "Shared By Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Dataset Name",
+        "sensitive": false
+      },
+      {
+        "key": "edgeUrl",
+        "label": "Ingest and Query Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "field",
+    "description": "A field (column) in a dataset. Set its unit, description and whether it is hidden, or delete it.",
+    "parentTypeId": "dataset",
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "targetKey": "name",
+        "label": "on"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Field",
+    "pluralDisplayName": "Fields",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "unit",
+        "label": "Unit",
+        "kind": "string",
+        "required": false,
+        "description": "How Axiom formats values, for example ms, s, bytes or percent."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hidden",
+        "label": "Hidden",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "virtual-field",
+    "description": "A field Axiom computes at query time from an APL expression. Create one on a dataset and edit its expression, type, unit and description.",
+    "parentTypeId": "dataset",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "targetKey": "name",
+        "label": "on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "function",
+    "displayName": "Virtual Field",
+    "pluralDisplayName": "Virtual Fields",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "expression",
+        "label": "Expression",
+        "kind": "string",
+        "required": true,
+        "description": "An APL expression, for example toint(status) >= 500."
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "unit",
+        "label": "Unit",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "monitor",
+    "description": "An Axiom monitor: a threshold, match-event or anomaly check on an APL query, run on a schedule. Enable, disable or snooze it, edit its query, threshold and schedule, and chart its query against the threshold with its recent alerts.",
+    "dependsOn": [
+      {
+        "fieldKey": "notifierIds",
+        "targetTypeId": "notifier",
+        "label": "notifies"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "bell",
+    "displayName": "Monitor",
+    "pluralDisplayName": "Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "aplQuery",
+        "label": "APL Query",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "operator",
+        "label": "Operator",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["", "Above", "AboveOrEqual", "Below", "BelowOrEqual", "AboveOrBelow"],
+        "description": "Threshold monitors: how the query result is compared with the threshold."
+      },
+      {
+        "key": "threshold",
+        "label": "Threshold",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "intervalMinutes",
+        "label": "Run Every (minutes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "rangeMinutes",
+        "label": "Look Back (minutes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "alertOnNoData",
+        "label": "Alert on No Data",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "notifyByGroup",
+        "label": "Alert per Group",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "notifyEveryRun",
+        "label": "Notify Every Run",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledUntil",
+        "label": "Snoozed Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "notifiers",
+        "label": "Notifiers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notifierIds",
+        "label": "Notifier IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "notifier",
+    "description": "Where monitors send alerts: email, Slack, PagerDuty, Opsgenie, Microsoft Teams, Discord or a webhook. Create, rename or retarget one, snooze it for a while, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Notifier",
+    "pluralDisplayName": "Notifiers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "description": "Email: comma-separated addresses. Slack, Teams, Discord webhook, webhook, Amp, Cursor: the URL. Discord: the channel ID. Claude Code: the routine ID. ChatGPT: the trigger ID. Leave blank to keep the current one."
+      },
+      {
+        "key": "secret",
+        "label": "Routing Key or API Key",
+        "kind": "password",
+        "required": false,
+        "description": "PagerDuty routing key, the API key of Opsgenie or Jira Service Management, or the token of Discord, Cursor, Claude Code or ChatGPT. Leave blank to keep the current one."
+      },
+      {
+        "key": "channel",
+        "label": "Channel",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledUntil",
+        "label": "Snoozed Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "notifierId",
+        "label": "Notifier ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dashboard",
+    "apiDocsUrl": "https://axiom.co/docs/restapi/endpoints/createDashboard",
+    "description": "An Axiom dashboard of APL and MPL charts. Rename it or change its description, create an empty one, open it in Axiom, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "charts",
+        "label": "Charts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uid",
+        "label": "UID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "uid",
+        "label": "Dashboard UID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Axiom URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "view",
+    "description": "A named APL query others can query as if it were a dataset, often used to share part of a dataset. Edit its query and description.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "search",
+    "displayName": "View",
+    "pluralDisplayName": "Views",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "aplQuery",
+        "label": "APL Query",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "datasets",
+        "label": "Datasets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "starred-query",
+    "description": "A starred APL query. Its Metrics tab runs the query over the selected time range and charts what it returns.",
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "targetKey": "name",
+        "label": "on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "displayName": "Saved Query",
+    "pluralDisplayName": "Saved Queries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "apl",
+        "label": "APL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "who",
+        "label": "Starred By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "annotation",
+    "apiDocsUrl": "https://axiom.co/docs/restapi/endpoints/createAnnotation",
+    "description": "An annotation: a deploy or other event Axiom marks on the charts of the datasets it names. Add one by hand, or edit its title, description and link.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "deployment",
+    "displayName": "Annotation",
+    "pluralDisplayName": "Annotations",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "Link",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "time",
+        "label": "Time",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endTime",
+        "label": "End",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datasets",
+        "label": "Datasets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "api-token",
+    "description": "An Axiom API token with its organization and dataset capabilities. Create one with exactly the capabilities it needs (its value is shown once, as the Token output), regenerate it, or delete it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expiry"
+      }
+    ],
+    "principalRole": {
+      "role": "key"
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Token",
+    "pluralDisplayName": "API Tokens",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "orgCapabilities",
+        "label": "Organization Capabilities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datasetCapabilities",
+        "label": "Dataset Capabilities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "sensitive": false
+      },
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only for tokens created or regenerated from Infrawrench: Axiom shows a token once."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "user",
+    "description": "A member of the Axiom organization, with their role. Remove a user from here.",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner", "admin", "Owner", "Admin"]
+    },
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,1536 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes, fromBase64, utf8, concatBytes } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { trim, split, join, replace, startsWith, stripPrefix, substring, len, toLower, toUpper } from "std/str"
+import { round, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import { formatBytes, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func baseUrl() string { return "https://api.cohere.com" }
+func transcribeModel() string { return "cohere-transcribe-03-2026" }
+func maxAudioBytes() number { return 26214400 }
+
+func batchInputDatasetTypes() string[] {
+    return [
+        "batch-chat-input",
+        "batch-chat-v2-input",
+        "batch-openai-chat-input",
+        "batch-embed-v2-input"
+    ]
+}
+
+func embedInputTypes() Json[] {
+    return [
+        Json { id: "search_document", label: "Search document", description: "Vectors stored for search" },
+        Json { id: "search_query", label: "Search query", description: "Queries run against a vector store" },
+        Json { id: "classification", label: "Classification", description: "Input to a text classifier" },
+        Json { id: "clustering", label: "Clustering", description: "Input to a clustering algorithm" },
+        Json { id: "image", label: "Image", description: "Image inputs" }
+    ]
+}
+
+func embeddingTypes() Json[] {
+    return [
+        Json { id: "float", label: "float", description: "Default; every model" },
+        Json { id: "int8", label: "int8", description: "v3 and newer" },
+        Json { id: "uint8", label: "uint8", description: "v3 and newer" },
+        Json { id: "binary", label: "binary", description: "v3 and newer" },
+        Json { id: "ubinary", label: "ubinary", description: "v3 and newer" }
+    ]
+}
+
+func acceptedAudioTypes() string[] {
+    return [
+        "audio/flac",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mpga",
+        "audio/ogg",
+        "audio/wav",
+        ".flac",
+        ".mp3",
+        ".mpeg",
+        ".mpga",
+        ".ogg",
+        ".wav"
+    ]
+}
+
+func acceptedExtensions() string[] {
+    return ["flac", "mp3", "mpeg", "mpga", "ogg", "wav"]
+}
+
+func languages() Json[] {
+    return [
+        Json { id: "en", label: "English" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "zh", label: "Chinese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "el", label: "Greek" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "pl", label: "Polish" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "vi", label: "Vietnamese" }
+    ]
+}
+
+func speechHelpText() string {
+    return "Upload a clip up to 25 MB in FLAC, MP3, MPEG, MPGA, OGG or WAV. Browser recordings (WebM, MP4) are not accepted; convert them first. Pick the language spoken in the clip. Output is plain text without timings."
+}
+
+func recordingDisabledReason() string {
+    return "Cohere transcribes FLAC, MP3, MPEG, MPGA, OGG and WAV only. It rejects the WebM, MP4 and M4A that browsers and phones record; upload a converted clip instead."
+}
+
+func defaultTranscribeOption() Json {
+    return Json {
+        id: transcribeModel(),
+        label: transcribeModel(),
+        description: "Cohere's speech-to-text model"
+    }
+}
+
+func extractExternalId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+func padBase64(input: string) string {
+    var cleaned = replace(input, "\r", "")
+    cleaned = replace(cleaned, "\n", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    rem := len(cleaned) % 4
+    if rem == 2 { return cleaned + "==" }
+    if rem == 3 { return cleaned + "=" }
+    return cleaned
+}
+
+func sanitizeHeaderValue(value: string) string {
+    var out = replace(value, "\"", "")
+    out = replace(out, "\r", "")
+    out = replace(out, "\n", "")
+    return out
+}
+
+func extensionForMime(mimeType: string, fileName: string) string {
+    parts := split(mimeType, ";")
+    normalised := parts.length > 0 ? trim(toLower(parts[0])) : ""
+    if normalised == "audio/flac" || normalised == "audio/x-flac" { return "flac" }
+    if normalised == "audio/mpeg" || normalised == "audio/mp3" { return "mp3" }
+    if normalised == "audio/mpga" { return "mpga" }
+    if normalised == "audio/ogg" || normalised == "application/ogg" { return "ogg" }
+    if normalised == "audio/wav" || normalised == "audio/x-wav" || normalised == "audio/wave" || normalised == "audio/vnd.wave" {
+        return "wav"
+    }
+    if fileName != "" {
+        dotParts := split(fileName, ".")
+        if dotParts.length > 1 {
+            ext := toLower(dotParts[dotParts.length - 1])
+            if includes(acceptedExtensions(), ext) { return ext }
+        }
+    }
+    return ""
+}
+
+func formatTokens(tokens: number) string {
+    if tokens == 0 { return "—" }
+    if tokens >= 1000 { return "" + round(tokens / 1000) + "k tokens" }
+    return "" + tokens + " tokens"
+}
+
+func prettyEnum(value: string) string {
+    if value == "" { return "—" }
+    var out = stripPrefix(value, "BATCH_STATUS_")
+    out = stripPrefix(out, "BASE_TYPE_")
+    out = stripPrefix(out, "STRATEGY_")
+    out = stripPrefix(out, "STATUS_")
+    out = replace(toLower(out), "_", " ")
+    if out == "" { return "—" }
+    return toUpper(substring(out, 0, 1)) + substring(out, 1, len(out))
+}
+
+func finetuneStatusDot(status: string) string {
+    u := toUpper(status)
+    if u == "STATUS_READY" { return "healthy" }
+    if u == "STATUS_FAILED" || u == "STATUS_DELETED" { return "error" }
+    if u == "STATUS_PAUSED" || u == "STATUS_TEMPORARILY_OFFLINE" { return "degraded" }
+    if u == "STATUS_FINETUNING" || u == "STATUS_QUEUED" || u == "STATUS_DEPLOYING_API" { return "provisioning" }
+    return "info"
+}
+
+func embedJobStatusDot(status: string) string {
+    if status == "complete" { return "healthy" }
+    if status == "failed" { return "error" }
+    if status == "cancelling" || status == "cancelled" { return "degraded" }
+    if status == "processing" { return "provisioning" }
+    return "info"
+}
+
+func batchStatusDot(status: string) string {
+    if status == "BATCH_STATUS_COMPLETED" { return "healthy" }
+    if status == "BATCH_STATUS_FAILED" { return "error" }
+    if status == "BATCH_STATUS_CANCELING" || status == "BATCH_STATUS_CANCELED" { return "degraded" }
+    if status == "BATCH_STATUS_QUEUED" || status == "BATCH_STATUS_IN_PROGRESS" { return "provisioning" }
+    return "info"
+}
+
+func datasetStatusDot(status: string) string {
+    if status == "validated" { return "healthy" }
+    if status == "failed" { return "error" }
+    if status == "skipped" { return "degraded" }
+    if status == "queued" || status == "processing" { return "provisioning" }
+    return "info"
+}
+
+func joinRows(rows: Json[], sep: string) string {
+    var out: string[] = []
+    for r in rows {
+        s := r.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, sep)
+}
+
+func withStash(resource: Json, extra: Json) Json {
+    var outputs = resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { outputs = Json {} }
+    for key in extra.keys() {
+        outputs = outputs.set(key, jsonValue(extra.get(key).encode()))
+    }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+func readStash(resource: Json, key: string, fallback: Json) Json {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return fallback }
+    parsed := readJson(raw)
+    if !parsed.present() || parsed.kind() == "null" { return fallback }
+    return parsed
+}
+
+func modelOptions(models: Json[], endpoints: string[]) Json[] {
+    var out: Json[] = []
+    for m in models {
+        name := m.text("name")
+        if name == "" || m.flag("is_deprecated") { continue }
+        var matched = false
+        for ep in m.rows("endpoints") {
+            if includes(endpoints, ep.asText()) {
+                matched = true
+                break
+            }
+        }
+        if !matched { continue }
+        out.push(Json {
+            id: name,
+            label: name,
+            description: joinRows(m.rows("endpoints"), ", ")
+        })
+    }
+    return out
+}
+
+func datasetOptions(datasets: Json[], types: string[]) Json[] {
+    var out: Json[] = []
+    for d in datasets {
+        id := d.text("id")
+        if id == "" { continue }
+        dtype := d.text("dataset_type")
+        if !includes(types, dtype) { continue }
+        if d.text("validation_status") != "validated" { continue }
+        name := d.text("name")
+        var descParts: string[] = []
+        if dtype != "" { descParts.push(dtype) }
+        if d.text("created_at") != "" { descParts.push(d.text("created_at")) }
+        out.push(Json {
+            id,
+            label: name != "" ? name : id,
+            description: join(descParts, " · ")
+        })
+    }
+    return out
+}
+
+func billingSection() Json {
+    return Json {
+        kind: "section",
+        title: "Usage & Billing",
+        children: [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Cohere has no usage or billing API. Token counts are only reported per response (meta.billed_units); spend is visible in the Cohere dashboard."
+            },
+            Json {
+                kind: "link",
+                label: "Open billing in the Cohere dashboard",
+                url: "https://dashboard.cohere.com/billing"
+            }
+        ]
+    }
+}
+
+func historyChildren(readState: string, table: Json, noneText: string, failedText: string, partText: string) Json[] {
+    if readState == "failed" {
+        return [Json { kind: "text", variant: "muted", content: failedText }]
+    }
+    if table.rows("rows").length == 0 {
+        return [Json { kind: "text", variant: "muted", content: noneText }]
+    }
+    if readState == "truncated" {
+        return [table, Json { kind: "text", variant: "muted", content: partText }]
+    }
+    return [table]
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    deprecated := fields.flag("isDeprecated")
+    var modelItems: Json[] = [
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—", copyable: true },
+        Json { key: "Context Length", value: formatTokens(fields.num("contextLength")) },
+        Json { key: "Endpoints", value: fields.text("endpoints") != "" ? fields.text("endpoints") : "—" },
+        Json { key: "Default Endpoints", value: fields.text("defaultEndpoints") != "" ? fields.text("defaultEndpoints") : "—" },
+        Json { key: "Features", value: fields.text("features") != "" ? fields.text("features") : "—" },
+        Json { key: "Fine-tuned", value: fields.flag("finetuned") ? "Yes" : "No" },
+        Json { key: "Deprecated", value: deprecated ? "Yes" : "No" }
+    ]
+    if fields.text("tokenizerUrl") != "" {
+        modelItems.push(Json { key: "Tokenizer", value: fields.text("tokenizerUrl"), copyable: true })
+    }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [Json { kind: "key-value-list", items: modelItems }]
+        }
+    ]
+    if fields.text("samplingDefaults") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Sampling Defaults",
+            children: [Json { kind: "text", variant: "mono", copyable: true, content: fields.text("samplingDefaults") }]
+        })
+    }
+    sections.push(billingSection())
+
+    stashed := readStash(resource, "__speechModels__", jsonValue([]))
+    speechModels := stashed.kind() == "array" && stashed.list().length > 0 ? stashed.list() : [defaultTranscribeOption()]
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cohere Model" + (deprecated ? " · deprecated" : ""),
+        status: Json { kind: "status-dot", status: deprecated ? "degraded" : "healthy" },
+        sections,
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } },
+            Json { kind: "action", label: "API reference", action: Json { type: "open-url", url: "https://docs.cohere.com/reference/about" } }
+        ],
+        speechPanel: Json {
+            modes: ["stt"],
+            subtitle: "Transcribe an audio clip with Cohere's speech-to-text model",
+            helpText: speechHelpText(),
+            models: speechModels,
+            defaultModel: transcribeModel(),
+            languages: languages(),
+            defaultLanguage: "en",
+            acceptedAudioTypes: acceptedAudioTypes(),
+            maxAudioBytes: maxAudioBytes(),
+            transcribeLabel: "Transcribe",
+            disableRecording: true,
+            recordingDisabledReason: recordingDisabledReason()
+        }
+    }
+}
+
+func renderDatasetDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := toLower(fields.text("validationStatus"))
+    warnings := fields.text("validationWarnings")
+    errText := fields.text("validationError")
+    usageNode := readStash(resource, "__datasetUsage__", jsonValue(null))
+    quotaBytes := 10 * 1024 * 1024 * 1024
+
+    sizeNum := parseNumber(fields.text("sizeBytes"))
+    var dsItems: Json[] = [
+        Json { key: "ID", value: resource.text("externalId") != "" ? resource.text("externalId") : "—", copyable: true },
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+        Json { key: "Type", value: fields.text("datasetType") != "" ? fields.text("datasetType") : "—" },
+        Json { key: "Validation Status", value: fields.text("validationStatus") != "" ? fields.text("validationStatus") : "—" },
+        Json { key: "Parts", value: "" + fields.num("partCount") },
+        Json { key: "Rows", value: "" + fields.num("numRows") },
+        Json { key: "Size", value: formatBytes(sizeNum) }
+    ]
+    if fields.text("requiredFields") != "" {
+        dsItems.push(Json { key: "Required Fields", value: fields.text("requiredFields") })
+    }
+    dsItems.push(Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" })
+    dsItems.push(Json { key: "Updated", value: fields.text("updatedAt") != "" ? fields.text("updatedAt") : "—" })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Dataset",
+            children: [
+                Json { kind: "key-value-list", items: dsItems },
+                Json { kind: "text", variant: "muted", content: "Cohere deletes datasets automatically 30 days after upload." }
+            ]
+        }
+    ]
+    if errText != "" || warnings != "" {
+        var valItems: Json[] = []
+        if errText != "" { valItems.push(Json { key: "Error", value: errText }) }
+        if warnings != "" { valItems.push(Json { key: "Warnings", value: warnings }) }
+        sections.push(Json {
+            kind: "section",
+            title: "Validation",
+            children: [Json { kind: "key-value-list", items: valItems }]
+        })
+    }
+    if usageNode.kind() != "number" {
+        sections.push(Json {
+            kind: "section",
+            title: "Organization Storage",
+            children: [Json { kind: "text", variant: "muted", content: "Storage usage is unavailable for this account." }]
+        })
+    } else {
+        usage := usageNode.asNum()
+        sections.push(Json {
+            kind: "section",
+            title: "Organization Storage",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Used", value: formatBytes(usage) },
+                        Json { key: "Quota", value: "10 GB" },
+                        Json { key: "Utilisation", value: fixed((usage / quotaBytes) * 100, 1) + "%" }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Dataset storage is the only aggregate usage figure Cohere's API reports. It says nothing about token consumption or spend."
+                }
+            ]
+        })
+    }
+
+    dtype := fields.text("datasetType")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cohere Dataset · " + (dtype != "" ? dtype : "unknown type"),
+        status: Json { kind: "status-dot", status: datasetStatusDot(status) },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderFinetunedModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    events := readStash(resource, "__events__", jsonValue([])).list()
+    eventsRead := readStash(resource, "__eventsRead__", jsonValue("complete")).asText()
+    stepMetrics := readStash(resource, "__stepMetrics__", jsonValue([])).list()
+    stepMetricsRead := readStash(resource, "__stepMetricsRead__", jsonValue("complete")).asText()
+
+    var rawMetricKeys: string[] = []
+    for m in stepMetrics {
+        for k in m.get("metrics").keys() {
+            if !includes(rawMetricKeys, k) { rawMetricKeys.push(k) }
+        }
+    }
+    metricKeys := sorted(rawMetricKeys, compareText)
+
+    var eventRows: Json[] = []
+    for e in events {
+        eventRows.push(Json {
+            cells: Json {
+                createdAt: e.text("createdAt") != "" ? e.text("createdAt") : "—",
+                status: prettyEnum(e.text("status")),
+                userId: e.text("userId")
+            }
+        })
+    }
+    eventsTable := Json {
+        kind: "table",
+        columns: [
+            Json { key: "createdAt", label: "When", width: "wide" },
+            Json { key: "status", label: "Status" },
+            Json { key: "userId", label: "Initiated by" }
+        ],
+        rows: eventRows
+    }
+
+    var metricCols: Json[] = [Json { key: "step", label: "Step", width: "narrow" }]
+    for k in metricKeys {
+        metricCols.push(Json { key: k, label: k, mono: true })
+    }
+    var metricRows: Json[] = []
+    for m in stepMetrics {
+        var cells = Json { step: "" + m.num("step") }
+        mm := m.get("metrics")
+        for k in metricKeys {
+            val := mm.get(k)
+            cells = cells.set(k, jsonValue(val.present() && val.kind() != "null" ? val.asText() : "—"))
+        }
+        metricRows.push(Json { cells })
+    }
+    metricsTable := Json {
+        kind: "table",
+        columns: metricCols,
+        rows: metricRows
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Fine-tune",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "ID", value: resource.text("externalId") != "" ? resource.text("externalId") : "—", copyable: true },
+                    Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+                    Json { key: "Status", value: prettyEnum(status) },
+                    Json { key: "Base Type", value: prettyEnum(fields.text("baseType")) },
+                    Json { key: "Base Model", value: fields.text("baseModel") != "" ? fields.text("baseModel") : "—" },
+                    Json { key: "Base Version", value: fields.text("baseVersion") != "" ? fields.text("baseVersion") : "—" },
+                    Json { key: "Strategy", value: prettyEnum(fields.text("strategy")) },
+                    Json { key: "Dataset", value: fields.text("datasetId") != "" ? fields.text("datasetId") : "—", copyable: true }
+                ]
+            }]
+        },
+        Json {
+            kind: "section",
+            title: "Timeline",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" },
+                    Json { key: "Updated", value: fields.text("updatedAt") != "" ? fields.text("updatedAt") : "—" },
+                    Json { key: "Completed", value: fields.text("completedAt") != "" ? fields.text("completedAt") : "—" }
+                ]
+            }]
+        }
+    ]
+    if fields.text("hyperparameters") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Hyperparameters",
+            children: [Json { kind: "text", variant: "mono", copyable: true, content: fields.text("hyperparameters") }]
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Deprecation",
+        children: [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Cohere retired fine-tuning for command, command-light, command-r, classify and rerank on 15 September 2025, and files the whole fine-tuning API under Deprecated. Existing fine-tunes stay listable and deletable; new ones cannot be created."
+            },
+            Json { kind: "link", label: "Cohere deprecations", url: "https://docs.cohere.com/docs/deprecations" }
+        ]
+    })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cohere Fine-tuned Model · " + prettyEnum(fields.text("baseType")),
+        status: Json { kind: "status-dot", status: finetuneStatusDot(status) },
+        sections,
+        customTabs: [
+            Json {
+                id: "events",
+                label: "Events",
+                sections: [Json {
+                    kind: "section",
+                    title: "Status history",
+                    children: historyChildren(
+                        eventsRead,
+                        eventsTable,
+                        "No events reported for this fine-tune.",
+                        "This fine-tune's events could not be read. Refresh to try again.",
+                        "Showing " + events.length + " events. This fine-tune has more than Infrawrench reads."
+                    )
+                }]
+            },
+            Json {
+                id: "training-metrics",
+                label: "Training Metrics",
+                sections: [Json {
+                    kind: "section",
+                    title: "Per-step metrics",
+                    children: historyChildren(
+                        stepMetricsRead,
+                        metricsTable,
+                        "No training-step metrics are available. Cohere reports them only while a fine-tune is training and for a period afterwards.",
+                        "This fine-tune's training metrics could not be read. Refresh to try again.",
+                        "Showing " + stepMetrics.length + " steps. This fine-tune has more than Infrawrench reads."
+                    )
+                }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderEmbedJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := toLower(fields.text("status"))
+    running := status == "processing"
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+    ]
+    if running {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel job",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this embed job? Partial results are not written to the output dataset.",
+                successMessage: "Embed job cancelled."
+            }
+        })
+    }
+    model := fields.text("model")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cohere Embed Job · " + (model != "" ? model : "unknown model"),
+        status: Json { kind: "status-dot", status: embedJobStatusDot(status) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Job",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Job ID", value: resource.text("externalId") != "" ? resource.text("externalId") : "—", copyable: true },
+                        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+                        Json { key: "Status", value: fields.text("status") != "" ? fields.text("status") : "—" },
+                        Json { key: "Model", value: model != "" ? model : "—" },
+                        Json { key: "Truncate", value: fields.text("truncate") != "" ? fields.text("truncate") : "—" },
+                        Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Datasets",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Input Dataset", value: fields.text("inputDatasetId") != "" ? fields.text("inputDatasetId") : "—", copyable: true },
+                        Json { key: "Output Dataset", value: fields.text("outputDatasetId") != "" ? fields.text("outputDatasetId") : "—", copyable: true }
+                    ]
+                }]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    cancellable := status == "BATCH_STATUS_QUEUED" || status == "BATCH_STATUS_IN_PROGRESS"
+    var batchItems: Json[] = [
+        Json { key: "Batch ID", value: resource.text("externalId") != "" ? resource.text("externalId") : "—", copyable: true },
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+        Json { key: "Status", value: prettyEnum(status) },
+        Json { key: "Model", value: fields.text("model") != "" ? fields.text("model") : "—" }
+    ]
+    if fields.text("statusReason") != "" {
+        batchItems.push(Json { key: "Status Reason", value: fields.text("statusReason") })
+    }
+    batchItems.push(Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" })
+    batchItems.push(Json { key: "Updated", value: fields.text("updatedAt") != "" ? fields.text("updatedAt") : "—" })
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+    ]
+    if cancellable {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel batch",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this batch? Records already processed stay in the output dataset; the rest are dropped.",
+                successMessage: "Batch cancelled."
+            }
+        })
+    }
+    model := fields.text("model")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Cohere Batch · " + (model != "" ? model : "unknown model"),
+        status: Json { kind: "status-dot", status: batchStatusDot(status) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Batch",
+                children: [Json { kind: "key-value-list", items: batchItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Progress",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Records", value: "" + fields.num("numRecords") },
+                        Json { key: "Successful", value: "" + fields.num("numSuccessfulRecords") },
+                        Json { key: "Failed", value: "" + fields.num("numFailedRecords") },
+                        Json { key: "Input Tokens", value: fields.text("inputTokens") != "" ? fields.text("inputTokens") : "0" },
+                        Json { key: "Output Tokens", value: fields.text("outputTokens") != "" ? fields.text("outputTokens") : "0" }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Datasets",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Input Dataset", value: fields.text("inputDatasetId") != "" ? fields.text("inputDatasetId") : "—", copyable: true },
+                        Json { key: "Output Dataset", value: fields.text("outputDatasetId") != "" ? fields.text("outputDatasetId") : "—", copyable: true }
+                    ]
+                }]
+            }
+        ],
+        headerActions
+    }
+}
+
+export func createCohereClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json {
+        Authorization: "Bearer " + apiKey,
+        Accept: "application/json",
+        "X-Client-Name": "infrawrench"
+    }
+
+    apiReq := (method: string, path: string, bodyJson: Json) => {
+        bodyStr := bodyJson.present() && bodyJson.kind() != "null" ? bodyJson.encode() : ""
+        return typedRestRequest(Json {
+            vendor: "Cohere",
+            url: baseUrl() + path,
+            errorPath: path,
+            method,
+            headers,
+            body: bodyStr,
+            contentType: "with-body",
+            caCert
+        }, http)
+    }
+
+    fetchTokenPaged := (path: string, listKey: string, pageSize: number, maxPages: number, missingIsEmpty: bool, partial: bool) => {
+        var all: Json[] = []
+        var cursor = ""
+        var pages = 0
+        for pages < maxPages {
+            qs := "?page_size=" + pageSize + (cursor != "" ? "&page_token=" + encodeUrlComponent(cursor) : "")
+            res := apiReq("GET", path + qs, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, items: [], truncated: false, error: res.text("error") } }
+            body := res.get("body")
+            field := body.get(listKey)
+            var rows: Json[] = []
+            if field.kind() == "array" {
+                rows = field.list()
+            } else if missingIsEmpty && (!field.present() || field.kind() == "null") {
+                rows = []
+            } else {
+                return Json { ok: false, items: [], truncated: false, error: "Cohere API response for " + path + " field \"" + listKey + "\" is not a list" }
+            }
+            for r in rows { all.push(r) }
+            nextVal := body.get("next_page_token")
+            nextCursor := nextVal.kind() == "string" ? nextVal.asText() : ""
+            if nextCursor == "" || nextCursor == cursor {
+                return Json { ok: true, items: all, truncated: false }
+            }
+            cursor = nextCursor
+            pages = pages + 1
+        }
+        if partial {
+            return Json { ok: true, items: all, truncated: true }
+        }
+        return Json { ok: false, items: [], truncated: true, error: "Cohere API list for " + path + " exceeded " + maxPages + " pages" }
+    }
+
+    fetchModels := (partial: bool) => {
+        return fetchTokenPaged("/v1/models", "models", 1000, 20, false, partial)
+    }
+
+    fetchDatasets := (partial: bool) => {
+        var all: Json[] = []
+        var offset = 0
+        var pages = 0
+        for pages < 100 {
+            res := apiReq("GET", "/v1/datasets?limit=100&offset=" + offset, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            body := res.get("body")
+            field := body.get("datasets")
+            var rows: Json[] = []
+            if field.kind() == "array" {
+                rows = field.list()
+            } else if !field.present() || field.kind() == "null" {
+                rows = []
+            } else {
+                return Json { ok: false, items: [], error: "Cohere API response for /v1/datasets field \"datasets\" is not a list" }
+            }
+            for r in rows { all.push(r) }
+            if rows.length < 100 {
+                return Json { ok: true, items: all }
+            }
+            offset = offset + 100
+            pages = pages + 1
+        }
+        if partial { return Json { ok: true, items: all } }
+        return Json { ok: false, items: [], error: "Cohere API list for /v1/datasets exceeded 100 pages" }
+    }
+
+    fetchFinetunedModels := () => {
+        return fetchTokenPaged("/v1/finetuning/finetuned-models", "finetuned_models", 100, 100, true, false)
+    }
+
+    fetchEmbedJobs := () => {
+        res := apiReq("GET", "/v1/embed-jobs", jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        field := res.get("body").get("embed_jobs")
+        if field.kind() == "array" { return Json { ok: true, items: field.list() } }
+        if !field.present() || field.kind() == "null" { return Json { ok: true, items: [] } }
+        return Json { ok: false, items: [], error: "Cohere API response for /v1/embed-jobs field \"embed_jobs\" is not a list" }
+    }
+
+    fetchBatches := () => {
+        return fetchTokenPaged("/v2/batches", "batches", 1000, 20, true, false)
+    }
+
+    mapModel := (accountId: string, model: Json, timestamp: string) => {
+        name := model.text("name")
+        defaults := model.get("sampling_defaults")
+        return Json {
+            id: accountId + ":model:" + name,
+            pluginId: "cohere",
+            resourceTypeId: "model",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                endpoints: joinRows(model.rows("endpoints"), ", "),
+                contextLength: model.num("context_length"),
+                features: joinRows(model.rows("features"), ", "),
+                finetuned: model.flag("finetuned"),
+                isDeprecated: model.flag("is_deprecated"),
+                defaultEndpoints: joinRows(model.rows("default_endpoints"), ", "),
+                tokenizerUrl: model.text("tokenizer_url"),
+                samplingDefaults: defaults.present() && defaults.kind() != "null" ? defaults.encode() : ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    }
+
+    mapDataset := (accountId: string, dataset: Json, timestamp: string) => {
+        id := dataset.text("id")
+        parts := dataset.rows("dataset_parts")
+        var sizeBytes = 0
+        var numRows = 0
+        for p in parts {
+            sizeBytes = sizeBytes + p.num("size_bytes")
+            numRows = numRows + p.num("num_rows")
+        }
+        name := dataset.text("name")
+        createdAt := dataset.text("created_at")
+        updatedAt := dataset.text("updated_at")
+        return Json {
+            id: accountId + ":dataset:" + id,
+            pluginId: "cohere",
+            resourceTypeId: "dataset",
+            accountId,
+            displayName: name != "" ? name : id,
+            fields: Json {
+                name: name != "" ? name : id,
+                datasetType: dataset.text("dataset_type"),
+                validationStatus: dataset.text("validation_status"),
+                createdAt,
+                updatedAt,
+                validationError: dataset.text("validation_error"),
+                validationWarnings: joinRows(dataset.rows("validation_warnings"), "; "),
+                partCount: parts.length,
+                sizeBytes: "" + sizeBytes,
+                numRows,
+                requiredFields: joinRows(dataset.rows("required_fields"), ", ")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: id,
+            createdAt: createdAt != "" ? createdAt : timestamp,
+            updatedAt: updatedAt != "" ? updatedAt : timestamp
+        }
+    }
+
+    mapFinetunedModel := (accountId: string, model: Json, timestamp: string) => {
+        id := model.text("id")
+        name := model.text("name")
+        settings := model.get("settings")
+        base := settings.get("base_model")
+        hyper := settings.get("hyperparameters")
+        createdAt := model.text("created_at")
+        updatedAt := model.text("updated_at")
+        return Json {
+            id: accountId + ":finetuned-model:" + id,
+            pluginId: "cohere",
+            resourceTypeId: "finetuned-model",
+            accountId,
+            displayName: name != "" ? name : id,
+            fields: Json {
+                name: name != "" ? name : id,
+                status: model.text("status"),
+                baseType: base.text("base_type"),
+                baseModel: base.text("name"),
+                baseVersion: base.text("version"),
+                strategy: base.text("strategy"),
+                datasetId: settings.text("dataset_id"),
+                createdAt,
+                updatedAt,
+                completedAt: model.text("completed_at"),
+                hyperparameters: hyper.present() && hyper.kind() != "null" ? hyper.encode() : ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: id,
+            createdAt: createdAt != "" ? createdAt : timestamp,
+            updatedAt: updatedAt != "" ? updatedAt : timestamp
+        }
+    }
+
+    mapEmbedJob := (accountId: string, job: Json, timestamp: string) => {
+        id := job.text("job_id")
+        name := job.text("name")
+        createdAt := job.text("created_at")
+        return Json {
+            id: accountId + ":embed-job:" + id,
+            pluginId: "cohere",
+            resourceTypeId: "embed-job",
+            accountId,
+            displayName: name != "" ? name : id,
+            fields: Json {
+                name: name != "" ? name : id,
+                status: job.text("status"),
+                model: job.text("model"),
+                truncate: job.text("truncate"),
+                createdAt,
+                inputDatasetId: job.text("input_dataset_id"),
+                outputDatasetId: job.text("output_dataset_id")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: id,
+            createdAt: createdAt != "" ? createdAt : timestamp,
+            updatedAt: createdAt != "" ? createdAt : timestamp
+        }
+    }
+
+    mapBatch := (accountId: string, batch: Json, timestamp: string) => {
+        id := batch.text("id")
+        name := batch.text("name")
+        createdAt := batch.text("created_at")
+        updatedAt := batch.text("updated_at")
+        inTok := batch.get("input_tokens")
+        outTok := batch.get("output_tokens")
+        return Json {
+            id: accountId + ":batch:" + id,
+            pluginId: "cohere",
+            resourceTypeId: "batch",
+            accountId,
+            displayName: name != "" ? name : id,
+            fields: Json {
+                name: name != "" ? name : id,
+                status: batch.text("status"),
+                model: batch.text("model"),
+                statusReason: batch.text("status_reason"),
+                createdAt,
+                updatedAt,
+                inputDatasetId: batch.text("input_dataset_id"),
+                outputDatasetId: batch.text("output_dataset_id"),
+                numRecords: batch.num("num_records"),
+                numSuccessfulRecords: batch.num("num_successful_records"),
+                numFailedRecords: batch.num("num_failed_records"),
+                inputTokens: inTok.present() && inTok.kind() != "null" ? inTok.asText() : "0",
+                outputTokens: outTok.present() && outTok.kind() != "null" ? outTok.asText() : "0"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: id,
+            createdAt: createdAt != "" ? createdAt : timestamp,
+            updatedAt: updatedAt != "" ? updatedAt : timestamp
+        }
+    }
+
+    loadList := (typeId: string, accountId: string) => {
+        timestamp := isoFromMillis(now())
+        if typeId == "model" {
+            res := fetchModels(false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") {
+                if m.text("name") != "" { out.push(mapModel(accountId, m, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dataset" {
+            res := fetchDatasets(false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for d in res.rows("items") {
+                if d.text("id") != "" { out.push(mapDataset(accountId, d, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "finetuned-model" {
+            res := fetchFinetunedModels()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") {
+                if m.text("id") != "" { out.push(mapFinetunedModel(accountId, m, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "embed-job" {
+            res := fetchEmbedJobs()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for j in res.rows("items") {
+                if j.text("job_id") != "" { out.push(mapEmbedJob(accountId, j, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "batch" {
+            res := fetchBatches()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for b in res.rows("items") {
+                if b.text("id") != "" { out.push(mapBatch(accountId, b, timestamp)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Cohere plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    findResource := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadList(typeId, accountId)
+        if !res.flag("ok") { return res }
+        for r in res.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, item: r } }
+        }
+        return Json { ok: false, error: "Cohere plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+
+    caps.put("checkApiKey", (_args: Json[]) => {
+        res := apiReq("POST", "/v1/check-api-key", jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("body"))
+    })
+
+    caps.put("validateCredentials", (_args: Json[]) => {
+        res := apiReq("POST", "/v1/check-api-key", jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        if !res.get("body").flag("valid") {
+            return ClientReply.Err("Cohere plugin: the API key was rejected as invalid", 401)
+        }
+        return ClientReply.Void
+    })
+
+    caps.put("transcribeAudio", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        audio := fromBase64(padBase64(payload.text("audioBase64")))
+        if !audio.present() || audio.size() == 0 {
+            return ClientReply.Err("Cohere plugin: the audio clip was empty", 0)
+        }
+        if audio.size() > maxAudioBytes() {
+            return ClientReply.Err("Cohere plugin: the clip is " + formatBytes(audio.size()) + ", over the 25 MB transcription limit", 0)
+        }
+        mimeType := payload.text("mimeType")
+        fileName := payload.text("fileName")
+        extension := extensionForMime(mimeType, fileName)
+        if extension == "" {
+            shown := mimeType != "" ? mimeType : "this clip"
+            return ClientReply.Err("Cohere plugin: " + shown + " is not a container Cohere transcribes. Supported formats are FLAC, MP3, MPEG, MPGA, OGG and WAV; browser recordings (WebM, MP4) must be converted first.", 0)
+        }
+
+        language := payload.text("language") != "" ? payload.text("language") : "en"
+        model := payload.text("modelId") != "" ? payload.text("modelId") : transcribeModel()
+        resolvedFileName := fileName != "" ? fileName : "audio." + extension
+        resolvedMime := mimeType != "" ? mimeType : "audio/" + extension
+
+        boundary := "----infrawrench" + replace(uuid(), "-", "")
+        headText := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + model + "\r\n" +
+            "--" + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n" + language + "\r\n" +
+            "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + sanitizeHeaderValue(resolvedFileName) + "\"\r\nContent-Type: " + sanitizeHeaderValue(resolvedMime) + "\r\n\r\n"
+        tailText := "\r\n--" + boundary + "--\r\n"
+        bodyBytes := concatBytes([utf8(headText), audio, utf8(tailText)])
+
+        uploadHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            Accept: "application/json",
+            "X-Client-Name": "infrawrench",
+            "Content-Type": "multipart/form-data; boundary=" + boundary
+        }
+        path := "/v2/audio/transcriptions"
+        url := baseUrl() + path
+        var respBody = Json {}
+
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json {
+                url,
+                method: "POST",
+                headers: uploadHeaders
+            }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var res = Json {}
+            if http.requestBytes != null {
+                res = http.requestBytes(reqObj, bodyBytes)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(bodyBytes.base64()))
+                res = http.request(reqObj)
+            }
+            if !res.present() { return ClientReply.Err("Cohere network error for " + path, 0) }
+            status := res.num("status")
+            rawBody := res.text("body")
+            if rawBody == "" && res.text("bodyBase64") != "" {
+                decodedBody := fromBase64(res.text("bodyBase64"))
+                rawBody = decodedBody.present() ? decodedBody.text() : ""
+            }
+            if status < 200 || status >= 300 {
+                return ClientReply.Err("Cohere API error " + status + " for " + path + ": " + rawBody, status)
+            }
+            respBody = readJson(rawBody)
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: uploadHeaders,
+                bodyBase64: bodyBytes.base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() {
+                return ClientReply.Err("Cohere network error for " + path, 0)
+            }
+            status := res.num("status")
+            rb := fromBase64(res.text("bodyBase64"))
+            rawBody := rb.present() ? rb.text() : ""
+            if status < 200 || status >= 300 {
+                return ClientReply.Err("Cohere API error " + status + " for " + path + ": " + rawBody, status)
+            }
+            respBody = readJson(rawBody)
+        }
+
+        return ClientReply.Ok(Json {
+            text: respBody.text("text"),
+            summary: model + " · " + language + " · " + formatBytes(audio.size()) + " of " + toUpper(extension),
+            language
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := loadList(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            found := findResource(typeId, resourceId, accountId)
+            if !found.flag("ok") { return ClientReply.Err(found.text("error"), 0) }
+            resource := found.get("item")
+
+            if typeId == "model" {
+                mRes := fetchModels(true)
+                var speechOpts: Json[] = []
+                if mRes.flag("ok") {
+                    for m in mRes.rows("items") {
+                        mname := m.text("name")
+                        if !m.flag("is_deprecated") && startsWith(mname, "cohere-transcribe") {
+                            speechOpts.push(Json { id: mname, label: mname, description: "Speech-to-text" })
+                        }
+                    }
+                    if speechOpts.length == 0 { speechOpts.push(defaultTranscribeOption()) }
+                }
+                return ClientReply.Ok(withStash(resource, Json { __speechModels__: speechOpts }))
+            }
+
+            if typeId == "dataset" {
+                uRes := apiReq("GET", "/v1/datasets/usage", jsonValue(null))
+                usageVal := uRes.flag("ok") && uRes.get("body").get("organization_usage").kind() == "number"
+                    ? uRes.get("body").get("organization_usage")
+                    : jsonValue(null)
+                return ClientReply.Ok(withStash(resource, Json { __datasetUsage__: usageVal }))
+            }
+
+            if typeId == "finetuned-model" {
+                id := resource.text("externalId")
+                var eventRows: Json[] = []
+                var eventsRead = "complete"
+                if id != "" {
+                    evRes := fetchTokenPaged("/v1/finetuning/finetuned-models/" + pathEncode(id) + "/events", "events", 50, 200, true, true)
+                    if !evRes.flag("ok") {
+                        eventsRead = "failed"
+                    } else {
+                        eventsRead = evRes.flag("truncated") ? "truncated" : "complete"
+                        for e in evRes.rows("items") {
+                            uid := e.text("user_id")
+                            eventRows.push(Json {
+                                status: e.text("status"),
+                                userId: uid != "" ? uid : "system",
+                                createdAt: e.text("created_at")
+                            })
+                        }
+                    }
+                }
+                var stepRows: Json[] = []
+                var stepsRead = "complete"
+                if id != "" {
+                    stRes := fetchTokenPaged("/v1/finetuning/finetuned-models/" + pathEncode(id) + "/training-step-metrics", "step_metrics", 100, 100, true, true)
+                    if !stRes.flag("ok") {
+                        stepsRead = "failed"
+                    } else {
+                        stepsRead = stRes.flag("truncated") ? "truncated" : "complete"
+                        for m in stRes.rows("items") {
+                            metricsObj := m.get("metrics")
+                            stepRows.push(Json {
+                                step: m.num("step_number"),
+                                createdAt: m.text("created_at"),
+                                metrics: metricsObj.kind() == "object" ? metricsObj : Json {}
+                            })
+                        }
+                    }
+                }
+                return ClientReply.Ok(withStash(resource, Json {
+                    __events__: eventRows,
+                    __eventsRead__: eventsRead,
+                    __stepMetrics__: stepRows,
+                    __stepMetricsRead__: stepsRead
+                }))
+            }
+
+            return ClientReply.Ok(resource)
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "model" && outputKey == "endpoint" { return ClientReply.Ok(jsonValue(baseUrl())) }
+            found := findResource(typeId, resourceId, accountId)
+            if !found.flag("ok") { return ClientReply.Err(found.text("error"), 0) }
+            resource := found.get("item")
+            fields := resource.get("fields")
+
+            if typeId == "model" {
+                if outputKey == "modelName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "contextLength" { return ClientReply.Ok(jsonValue(fields.text("contextLength"))) }
+            }
+            if typeId == "dataset" {
+                if outputKey == "datasetId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "datasetName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+            }
+            if typeId == "finetuned-model" {
+                if outputKey == "finetunedModelId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "modelName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+                if outputKey == "status" { return ClientReply.Ok(jsonValue(fields.text("status"))) }
+            }
+            if typeId == "embed-job" {
+                if outputKey == "jobId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "outputDatasetId" { return ClientReply.Ok(jsonValue(fields.text("outputDatasetId"))) }
+                if outputKey == "status" { return ClientReply.Ok(jsonValue(fields.text("status"))) }
+            }
+            if typeId == "batch" {
+                if outputKey == "batchId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "outputDatasetId" { return ClientReply.Ok(jsonValue(fields.text("outputDatasetId"))) }
+                if outputKey == "status" { return ClientReply.Ok(jsonValue(fields.text("status"))) }
+            }
+            return ClientReply.Err("Cohere plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "batch" {
+                mRes := fetchModels(true)
+                dRes := fetchDatasets(true)
+                models := mRes.flag("ok") ? mRes.rows("items") : []
+                datasets := dRes.flag("ok") ? dRes.rows("items") : []
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "inputDatasetId",
+                            label: "Input dataset",
+                            kind: "select",
+                            required: true,
+                            options: datasetOptions(datasets, batchInputDatasetTypes()),
+                            description: "A validated batch input dataset. Upload one in the Cohere dashboard."
+                        },
+                        Json {
+                            key: "model",
+                            label: "Model",
+                            kind: "select",
+                            required: true,
+                            options: modelOptions(models, ["chat", "embed"])
+                        }
+                    ]
+                })
+            }
+            if typeId == "embed-job" {
+                mRes := fetchModels(true)
+                dRes := fetchDatasets(true)
+                models := mRes.flag("ok") ? mRes.rows("items") : []
+                datasets := dRes.flag("ok") ? dRes.rows("items") : []
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: false },
+                        Json {
+                            key: "datasetId",
+                            label: "Input dataset",
+                            kind: "select",
+                            required: true,
+                            options: datasetOptions(datasets, ["embed-input"]),
+                            description: "A validated embed-input dataset."
+                        },
+                        Json {
+                            key: "model",
+                            label: "Embedding model",
+                            kind: "select",
+                            required: true,
+                            options: modelOptions(models, ["embed"])
+                        },
+                        Json {
+                            key: "inputType",
+                            label: "Input type",
+                            kind: "select",
+                            required: true,
+                            options: embedInputTypes(),
+                            defaultValue: "search_document"
+                        },
+                        Json {
+                            key: "embeddingType",
+                            label: "Embedding type",
+                            kind: "select",
+                            required: false,
+                            options: embeddingTypes(),
+                            defaultValue: "float"
+                        },
+                        Json {
+                            key: "truncate",
+                            label: "Truncate long inputs from",
+                            kind: "select",
+                            required: false,
+                            options: [
+                                Json { id: "END", label: "End", description: "Discard the end of the input" },
+                                Json { id: "START", label: "Start", description: "Discard the start of the input" }
+                            ],
+                            defaultValue: "END"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Cohere plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            timestamp := isoFromMillis(now())
+
+            if typeId == "batch" {
+                name := trim(fields.text("name"))
+                inputDatasetId := fields.text("inputDatasetId")
+                model := fields.text("model")
+                if name == "" || inputDatasetId == "" || model == "" {
+                    return ClientReply.Err("Cohere plugin: a batch needs a name, an input dataset and a model", 0)
+                }
+                res := apiReq("POST", "/v2/batches", Json { name, input_dataset_id: inputDatasetId, model })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                batch := res.get("body").get("batch")
+                if batch.text("id") == "" {
+                    return ClientReply.Err("Cohere plugin: POST /v2/batches returned no batch", 0)
+                }
+                return ClientReply.Ok(mapBatch(accountId, batch, timestamp))
+            }
+
+            if typeId == "embed-job" {
+                datasetId := fields.text("datasetId")
+                model := fields.text("model")
+                inputType := fields.text("inputType") != "" ? fields.text("inputType") : "search_document"
+                if datasetId == "" || model == "" {
+                    return ClientReply.Err("Cohere plugin: an embed job needs an input dataset and a model", 0)
+                }
+                var body = Json {
+                    model,
+                    dataset_id: datasetId,
+                    input_type: inputType
+                }
+                name := trim(fields.text("name"))
+                if name != "" { body = body.set("name", jsonValue(name)) }
+                embType := fields.text("embeddingType")
+                if embType != "" { body = body.set("embedding_types", jsonValue([embType])) }
+                trunc := fields.text("truncate")
+                if trunc != "" { body = body.set("truncate", jsonValue(trunc)) }
+                res := apiReq("POST", "/v1/embed-jobs", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                jobId := res.get("body").text("job_id")
+                if jobId == "" {
+                    return ClientReply.Err("Cohere plugin: POST /v1/embed-jobs returned no job_id", 0)
+                }
+                detailRes := apiReq("GET", "/v1/embed-jobs/" + pathEncode(jobId), jsonValue(null))
+                var job = Json { job_id: jobId, name, model, input_dataset_id: datasetId }
+                if detailRes.flag("ok") && detailRes.get("body").kind() == "object" {
+                    fetched := detailRes.get("body")
+                    job = fetched.text("job_id") != "" ? fetched : fetched.set("job_id", jsonValue(jobId))
+                }
+                return ClientReply.Ok(mapEmbedJob(accountId, job, timestamp))
+            }
+
+            return ClientReply.Err("Cohere plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := extractExternalId(resourceId)
+            if extId == "" { return ClientReply.Err("Cohere plugin: " + resourceId + " has no id to act on", 0) }
+            if typeId == "dataset" {
+                res := apiReq("DELETE", "/v1/datasets/" + pathEncode(extId), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "finetuned-model" {
+                res := apiReq("DELETE", "/v1/finetuning/finetuned-models/" + pathEncode(extId), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Cohere plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := resource.text("externalId") != "" ? resource.text("externalId") : extractExternalId(resourceId)
+            if extId == "" { return ClientReply.Err("Cohere plugin: " + resourceId + " has no id to act on", 0) }
+            if typeId == "embed-job" && actionId == "cancel" {
+                res := apiReq("POST", "/v1/embed-jobs/" + pathEncode(extId) + "/cancel", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "batch" && actionId == "cancel" {
+                res := apiReq("POST", "/v2/batches/" + pathEncode(extId) + ":cancel", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Cohere plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            found := findResource(resourceTypeId, resourceId, accountId)
+            if !found.flag("ok") { return ClientReply.Err(found.text("error"), 0) }
+            fields := found.get("item").get("fields")
+
+            if resourceTypeId == "model" {
+                var stats: Json[] = [
+                    Json { label: "Context", value: formatTokens(fields.num("contextLength")) },
+                    Json { label: "Endpoints", value: fields.text("endpoints") != "" ? fields.text("endpoints") : "—" }
+                ]
+                if fields.flag("isDeprecated") {
+                    stats.push(Json { label: "Status", value: "deprecated", variant: "status-degraded" })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if resourceTypeId == "dataset" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Type", value: fields.text("datasetType") != "" ? fields.text("datasetType") : "—" },
+                    Json { label: "Rows", value: "" + fields.num("numRows") },
+                    Json { label: "Size", value: formatBytes(parseNumber(fields.text("sizeBytes"))) }
+                ]))
+            }
+            if resourceTypeId == "finetuned-model" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: prettyEnum(fields.text("status")) },
+                    Json { label: "Base", value: prettyEnum(fields.text("baseType")) }
+                ]))
+            }
+            if resourceTypeId == "embed-job" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: fields.text("status") != "" ? fields.text("status") : "—" },
+                    Json { label: "Model", value: fields.text("model") != "" ? fields.text("model") : "—" }
+                ]))
+            }
+            if resourceTypeId == "batch" {
+                inTok := parseNumber(fields.text("inputTokens"))
+                outTok := parseNumber(fields.text("outputTokens"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: prettyEnum(fields.text("status")) },
+                    Json { label: "Records", value: "" + fields.num("numSuccessfulRecords") + "/" + fields.num("numRecords") },
+                    Json { label: "Tokens", value: "" + (inTok + outTok) }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "model" { return ClientReply.Ok(renderModelDetail(resource)) }
+            if typeId == "dataset" { return ClientReply.Ok(renderDatasetDetail(resource)) }
+            if typeId == "finetuned-model" { return ClientReply.Ok(renderFinetunedModelDetail(resource)) }
+            if typeId == "embed-job" { return ClientReply.Ok(renderEmbedJobDetail(resource)) }
+            if typeId == "batch" { return ClientReply.Ok(renderBatchDetail(resource)) }
+            fields := resource.get("fields")
+            var items: Json[] = []
+            for k in fields.keys() {
+                items.push(Json { key: k, value: fields.text(k) })
+            }
+            return ClientReply.Ok(Json {
+                title: resource.text("displayName"),
+                subtitle: "Cohere",
+                sections: [Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [Json { kind: "key-value-list", items }]
+                }]
+            })
+        },
+        renderSidebarItem: (resource: Json) => {
+            fields := resource.get("fields")
+            typeId := resource.text("resourceTypeId")
+            var st = "info"
+            if typeId == "model" {
+                st = fields.flag("isDeprecated") ? "degraded" : "healthy"
+            } else if typeId == "finetuned-model" {
+                st = finetuneStatusDot(fields.text("status"))
+            } else if typeId == "embed-job" {
+                st = embedJobStatusDot(toLower(fields.text("status")))
+            } else if typeId == "batch" {
+                st = batchStatusDot(fields.text("status"))
+            } else if typeId == "dataset" {
+                st = datasetStatusDot(toLower(fields.text("validationStatus")))
+            }
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: st }
+            }
+        },
+        capabilities: caps
+    }
+}

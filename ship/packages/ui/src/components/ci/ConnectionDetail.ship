@@ -1,0 +1,114 @@
+import { jsonField, jsonFieldKind, jsonStrings, jsonSubArray, jsonSet } from "std/json"
+import { containsText } from "std/str"
+import { itemBy, indexed } from "../services/form"
+import { labelStyle } from "../settings/styles"
+import { rows } from "./AccessRows"
+import { ConnectionKind } from "./ConnectionKind"
+import { Scope, Tile, Limits, limitIssue, invalidBranch } from "./Scope"
+
+export func draftProblem(connection: string, draft: string) string {
+    provider := jsonField(connection,"pluginName")
+    if jsonField(draft,"jobsEnabled") == "true" {
+        executor := jsonField(connection,"executor")
+        if executor == "" { return provider + " connections can't run jobs. Turn running jobs off." }
+        ids := jsonStrings(jsonField(draft,"jobKinds"))
+        if ids.length == 0 { return "Choose at least one kind of job." }
+        var unchecked = ""
+        for id in ids {
+            kind := itemBy(jsonSubArray(executor,"kinds"),"kind",id)
+            if kind == "" || jsonField(jsonField(jsonField(connection,"preflight"),id),"ok") != "true" {
+                unchecked = unchecked + (unchecked == "" ? "" : ", ") + (kind == "" ? id : jsonField(kind,"label"))
+            }
+        }
+        if unchecked != "" { return "Untick " + unchecked + ": its permission check has not passed." }
+    }
+    if jsonField(draft,"lendEnabled") == "true" && jsonFieldKind(connection,"credential") != "object" {
+        return provider + " connections can't be lent to jobs. Turn lending off."
+    }
+    if limitIssue(draft) != "" { return limitIssue(draft) }
+    if invalidBranch(jsonField(draft,"jobBranchPattern")) || invalidBranch(jsonField(draft,"lendBranchPattern")) {
+        return "Name at least one branch, or clear the field for every branch."
+    }
+    return ""
+}
+
+func Capability(title: string, description: string, active: bool, disabled: bool, toggle: () => void) {
+    return (
+        <div class="flex items-start justify-between gap-4 px-4 py-3">
+            <div class="min-w-0 flex-1 flex flex-col">
+                <h4 class="text-sm font-medium text-on-surface">{title}</h4>
+                {description != "" ? <p class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">{description}</p> : null}
+            </div>
+            <button role="switch" ariaChecked={active} ariaLabel={title} disabled={disabled} onClick={() => { if !disabled { toggle() } }}
+                class={"flex mt-0.5 h-5 w-9 shrink-0 items-center rounded-full disabled:opacity-50 " + (active ? "bg-accent" : "border border-border-strong bg-surface-sunken")}>
+                <div class={"size-3.5 rounded-full " + (active ? "ml-4 bg-on-accent" : "ml-1 bg-on-surface-muted")} />
+            </button>
+        </div>
+    )
+}
+
+export func ConnectionDetail(connection: string, draft: string, checks: string, issues: string, repositories: string,
+    manage: bool, busy: bool, narrow: bool, back: () => void, change: (value: string) => void, check: (kind: string, tick: bool) => void) {
+    disabled := !manage || busy
+    jobs := jsonField(draft,"jobsEnabled") == "true"
+    lending := jsonField(draft,"lendEnabled") == "true"
+    provider := jsonField(connection,"pluginName")
+    executor := jsonField(connection,"executor")
+    credential := jsonField(connection,"credential")
+    noJobs := provider + " connections can't run jobs."
+    noLending := provider + " connections can't be lent to jobs."
+    card := "flex flex-col shrink-0 rounded-lg border border-border bg-surface-raised"
+    return (
+        <div class="flex flex-col min-h-0 min-w-0 flex-1">
+            <div class="flex shrink-0 items-center gap-3 border-b border-border px-5 py-3.5">
+                {narrow ? <button class="rounded-md p-1 text-on-surface-muted hover:bg-surface-overlay" ariaLabel="All connections"
+                    onClick={back}><icon name="arrow-left" class="size-4" /></button> : null}
+                <Tile plugin={jsonField(connection,"pluginId")} small={false} keyIcon={false} />
+                <div class="min-w-0 flex flex-col">
+                    <h3 class="truncate text-sm font-semibold text-on-surface">{jsonField(connection,"accountName")}</h3>
+                    <p class="truncate text-xs text-on-surface-faint">{provider}</p>
+                </div>
+            </div>
+            <div class="flex flex-col min-h-0 flex-1 gap-4 overflow-y-auto px-5 py-4" id={"ci-connection-" + jsonField(connection,"accountId")}>
+                {!manage ? <p class="rounded-lg border border-border bg-surface px-3 py-2 text-xs text-on-surface-muted whitespace-normal">{"Read only. Changing what CI may use takes ci-access:write."}</p> : null}
+                {executor != "" || jobs ? (
+                    <div class={card}>
+                        <Capability title="Run jobs on it" description={executor == "" ? noJobs : ""} active={jobs} disabled={disabled}
+                            toggle={() => { change(jsonSet(draft,"jobsEnabled",jobs ? "false" : "true")) }} />
+                        {jobs && executor != "" ? (
+                            <div class="flex flex-col gap-5 border-t border-border px-4 py-4">
+                                <div class="flex flex-col" role="group" ariaLabel="Kinds">
+                                    <span class={labelStyle()}>Kinds</span>
+                                    <div class={rows()}>
+                                        {indexed(jsonSubArray(executor,"kinds")).map((row) => (
+                                            <ConnectionKind row={row.data} index={row.index} connection={connection} draft={draft} checks={checks} issues={issues}
+                                                disabled={disabled} change={change} check={check} />
+                                        ))}
+                                    </div>
+                                    {jsonStrings(jsonField(draft,"jobKinds")).length == 0 && !containsText(checks,"\"tick\"") ? (
+                                        <p class="mt-1.5 text-xs text-warning">Choose at least one kind of job.</p>
+                                    ) : null}
+                                </div>
+                                <Limits prefix="ci-jobs" data={draft} disabled={disabled} change={change} />
+                                <Scope prefix="ci-jobs" data={draft} repositories={repositories} repos="jobRepos" pattern="jobBranchPattern"
+                                    disabled={disabled} change={change} />
+                            </div>
+                        ) : null}
+                    </div>
+                ) : <p class="px-1 text-xs text-on-surface-muted">{noJobs}</p>}
+                {credential != "" || lending ? (
+                    <div class={card}>
+                        <Capability title="Lend its credentials to jobs" description={credential == "" ? noLending : jsonField(credential,"description")}
+                            active={lending} disabled={disabled} toggle={() => { change(jsonSet(draft,"lendEnabled",lending ? "false" : "true")) }} />
+                        {lending && credential != "" ? (
+                            <div class="flex flex-col gap-5 border-t border-border px-4 py-4">
+                                <Scope prefix="ci-lend" data={draft} repositories={repositories} repos="lendRepos" pattern="lendBranchPattern"
+                                    disabled={disabled} change={change} />
+                            </div>
+                        ) : null}
+                    </div>
+                ) : <p class="px-1 text-xs text-on-surface-muted">{noLending}</p>}
+            </div>
+        </div>
+    )
+}

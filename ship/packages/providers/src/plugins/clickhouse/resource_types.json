@@ -1,0 +1,871 @@
+[
+  {
+    "id": "ch-service",
+    "description": "A managed ClickHouse Cloud service",
+    "iconKey": "database",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["running", "idle", "partially_running", "awaking"],
+      "stoppedValues": ["stopped", "stopping"]
+    },
+    "backupPolicy": {
+      "protectedBy": ["ch-backup"]
+    },
+    "postureChecks": [
+      {
+        "id": "ch-service-open-to-internet",
+        "title": "Service accepts connections from any IP",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "openToInternet",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The IP access list contains 0.0.0.0/0, so the service endpoint is reachable from the whole internet and only the password stands in the way. Edit the service and list the addresses that need access instead."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "resourceSqlDriver": {
+      "driver": "clickhouse",
+      "connectionStringOutputKey": "connectionString"
+    },
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "HTTP Connection URL",
+        "description": "ClickHouse HTTPS endpoint for HTTP interface queries",
+        "entries": [
+          {
+            "envKey": "CLICKHOUSE_URL",
+            "outputKey": "httpUrl"
+          }
+        ]
+      },
+      {
+        "id": "host-port",
+        "displayName": "Host + Port",
+        "description": "ClickHouse host and native protocol port",
+        "entries": [
+          {
+            "envKey": "CLICKHOUSE_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "CLICKHOUSE_PORT",
+            "outputKey": "nativePort"
+          }
+        ]
+      }
+    ],
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 50 characters, letters, digits and spaces."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "running",
+          "idle",
+          "stopped",
+          "starting",
+          "stopping",
+          "awaking",
+          "partially_running",
+          "provisioning",
+          "degraded",
+          "failed",
+          "terminating",
+          "terminated",
+          "softdeleting",
+          "softdeleted"
+        ]
+      },
+      {
+        "key": "provider",
+        "label": "Cloud Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clickhouseVersion",
+        "label": "ClickHouse Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "releaseChannel",
+        "label": "Release Channel",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["slow", "default", "fast"],
+        "description": "fast gets new ClickHouse releases first; slow defers upgrades. Changing to or from slow is plan-dependent."
+      },
+      {
+        "key": "autoscalingMode",
+        "label": "Autoscaling Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["vertical", "horizontal"],
+        "description": "vertical keeps a fixed replica count and scales memory per replica; horizontal keeps memory fixed and scales the replica count between the min and max."
+      },
+      {
+        "key": "minReplicaMemoryGb",
+        "label": "Min Replica Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Multiple of 4, at least 8."
+      },
+      {
+        "key": "maxReplicaMemoryGb",
+        "label": "Max Replica Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Multiple of 4."
+      },
+      {
+        "key": "numReplicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Fixed replica count, used in vertical autoscaling."
+      },
+      {
+        "key": "minReplicas",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Lower bound of the replica band in horizontal autoscaling."
+      },
+      {
+        "key": "maxReplicas",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Upper bound of the replica band in horizontal autoscaling."
+      },
+      {
+        "key": "idleScaling",
+        "label": "Idle Scaling",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "idleTimeoutMinutes",
+        "label": "Idle Timeout (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Minimum idle time before the service scales to zero. At least 5."
+      },
+      {
+        "key": "ipAccessList",
+        "label": "IP Access List",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPs or CIDRs allowed to connect, e.g. 203.0.113.0/24. 0.0.0.0/0 allows anywhere."
+      },
+      {
+        "key": "openToInternet",
+        "label": "Open to Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "True when the IP access list contains 0.0.0.0/0."
+      },
+      {
+        "key": "isPrimary",
+        "label": "Primary",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isReadonly",
+        "label": "Read-only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataWarehouseId",
+        "label": "Warehouse ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "complianceType",
+        "label": "Compliance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "profile",
+        "label": "Instance Profile",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "nativePort",
+        "label": "Native Port",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "httpUrl",
+        "label": "HTTP URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "mysqlHost",
+        "label": "MySQL Interface Host",
+        "sensitive": false,
+        "description": "Present only when the MySQL interface is enabled on the service."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ch-database",
+    "description": "A database within a ClickHouse Cloud service",
+    "supportsCreate": true,
+    "iconKey": "database",
+    "parentTypeId": "ch-service",
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "databaseName",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ch-backup",
+    "description": "An automated backup of a ClickHouse Cloud service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "ch-service",
+        "label": "backup of"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "serviceId",
+      "createdKey": "startedAt",
+      "sizeKey": "sizeInBytes",
+      "sizeUnit": "bytes"
+    },
+    "parentTypeId": "ch-service",
+    "supportsDelete": false,
+    "iconKey": "archive",
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["done", "error", "in_progress"]
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["full", "incremental"]
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeInBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "durationInSeconds",
+        "label": "Duration (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "backupName",
+        "label": "Backup Name",
+        "kind": "string",
+        "required": false,
+        "description": "Name on the external backup bucket, when the service writes to one."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ch-clickpipe",
+    "description": "A ClickPipes ingestion pipeline feeding a ClickHouse Cloud service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "ch-service",
+        "label": "ingests into"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["Running", "Provisioning", "Setup", "Snapshot", "Degraded", "Resync"],
+      "stoppedValues": ["Stopped", "Stopping", "Paused", "Pausing"]
+    },
+    "parentTypeId": "ch-service",
+    "showInSidebar": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "pipeline",
+    "displayName": "ClickPipe",
+    "pluralDisplayName": "ClickPipes",
+    "fields": [
+      {
+        "key": "clickPipeId",
+        "label": "ClickPipe ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "Unknown",
+          "Provisioning",
+          "Running",
+          "Degraded",
+          "Stopping",
+          "Stopped",
+          "Failed",
+          "Completed",
+          "InternalError",
+          "Setup",
+          "Snapshot",
+          "Paused",
+          "Pausing",
+          "Modifying",
+          "Resync"
+        ]
+      },
+      {
+        "key": "sourceType",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationDatabase",
+        "label": "Destination Database",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationTable",
+        "label": "Destination Table",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Ingestion replicas. Applies to streaming pipes (Kafka, Kinesis, Pub/Sub)."
+      },
+      {
+        "key": "concurrency",
+        "label": "Concurrency",
+        "kind": "number",
+        "required": false,
+        "description": "Parallel file loads for object storage pipes. 0 auto-scales with the service."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clickPipeId",
+        "label": "ClickPipe ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ch-postgres",
+    "description": "A ClickHouse Managed Postgres service",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "displayName": "Managed Postgres",
+    "pluralDisplayName": "Managed Postgres",
+    "fields": [
+      {
+        "key": "postgresId",
+        "label": "Postgres ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 50 characters."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "creating",
+          "restarting",
+          "running",
+          "replaying_wal",
+          "restoring_backup",
+          "finalizing_restore",
+          "unavailable",
+          "stopped",
+          "deleting"
+        ]
+      },
+      {
+        "key": "provider",
+        "label": "Cloud Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "postgresVersion",
+        "label": "Postgres Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Instance Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "VM size, e.g. r8gd.large on AWS or c4a-highmem-4 on GCP."
+      },
+      {
+        "key": "storageSize",
+        "label": "Storage (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "haType",
+        "label": "High Availability",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "async", "sync"],
+        "description": "none: no standby. async: one standby with asynchronous replication. sync: two standbys with synchronous replication."
+      },
+      {
+        "key": "isPrimary",
+        "label": "Primary",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "postgresId",
+        "label": "Postgres ID",
+        "sensitive": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Only available for services created from Infrawrench."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ch-api-key",
+    "description": "A ClickHouse Cloud organization API key",
+    "expiryFields": [
+      {
+        "fieldKey": "expireAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "isAdmin",
+      "revokeActionId": "disable"
+    },
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "keySuffix",
+        "label": "Key Suffix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isAdmin",
+        "label": "Admin",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "True when an assigned role is an admin role."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expireAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ipAccessList",
+        "label": "IP Access List",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ch-member",
+    "description": "A member of the ClickHouse Cloud organization",
+    "principalRole": {
+      "role": "user",
+      "createdKey": "joinedAt",
+      "adminIndicatorKey": "isAdmin"
+    },
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isAdmin",
+        "label": "Admin",
+        "kind": "boolean",
+        "required": false,
+        "description": "True when an assigned role is an admin role."
+      },
+      {
+        "key": "joinedAt",
+        "label": "Joined",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

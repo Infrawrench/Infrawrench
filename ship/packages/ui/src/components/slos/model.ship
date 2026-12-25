@@ -1,0 +1,52 @@
+import { sloBody, freezeBody } from "./fields"
+import { sloList, sloDetail } from "./objectives"
+import { jsonField, jsonFieldKind, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+
+export func sloRoute(id: string) string {
+    return id == "" ? "/slos" : "/slos?slo=" + encodeUrlComponent(id)
+}
+
+func pathFor(id: string) string {
+    return id == "" ? "/slos" : "/slos/" + encodeUrlComponent(id)
+}
+
+export func loadSlos(org: string, token: string, id: string) string {
+    data := orgRequest(org,token,"GET",pathFor(id),"")
+    if jsonField(data,"error") != "" { return data }
+    if id == "" && jsonFieldKind(data,"slos") == "array" {
+        return sloList(data)
+    }
+    if id != "" && jsonField(jsonField(data,"slo"),"id") == id {
+        return sloDetail(data)
+    }
+    return "{\"error\":\"Could not load the SLO.\"}"
+}
+
+export func sloTarget(view: string, action: string) string {
+    target := setText(setText("{}","id",jsonField(view,"id")),"action",action)
+    return jsonSet(setText(target,"confirm",jsonField(view,"confirm")),"fields",jsonField(view,"draft"))
+}
+
+export func toggleSlo(org: string, token: string, id: string, enable: bool) string {
+    return orgRequest(org,token,"PUT",pathFor(id),enable ? "{\"enabled\":true}" : "{\"enabled\":false}")
+}
+
+export func applySlo(org: string, token: string, target: string, fields: string) string {
+    action := jsonField(target,"action")
+    id := jsonField(target,"id")
+    if action != "new" && id == "" { return "{\"error\":\"SLO not found.\"}" }
+    path := pathFor(id)
+    if action == "delete" { return orgRequest(org,token,"DELETE",path,"") }
+    freeze := action == "freeze"
+    checked := freeze ? freezeBody(fields) : sloBody(fields)
+    if jsonFieldKind(checked,"body") != "object" { return checked }
+    method := freeze || action == "new" ? "POST" : "PUT"
+    return orgRequest(org,token,method,freeze ? path + "/freeze" : path,jsonField(checked,"body"))
+}
+
+export func sloButton() string {
+    return "shrink-0 px-3 py-1.5 rounded-lg text-sm bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-50"
+}

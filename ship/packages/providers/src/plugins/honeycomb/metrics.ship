@@ -1,0 +1,156 @@
+import { jsonValue } from "std/json"
+import { replace } from "std/str"
+import { floor } from "std/math"
+import { testPattern } from "std/regex"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { v1Get } from "./api"
+import { allDatasetsSlug } from "./mappers"
+import {
+    calculationKey,
+    clampQueryRange,
+    granularityFor,
+    respec,
+    resultSeries,
+    runQuery,
+    specSeries
+} from "./query"
+
+export func sloMetricsWindowMs() number {
+    return 7 * 24 * 60 * 60 * 1000
+}
+
+export func columnRef(name: string) string {
+    if testPattern("^[A-Za-z_][A-Za-z0-9_.]*$", "", name) {
+        return "$" + name
+    }
+    return "$\"" + replace(name, "\"", "\\\"") + "\""
+}
+
+func makeWindowSpec(base: Json, timeRange: Json) Json {
+    var out = base
+    out = out.set("start_time", jsonValue(floor(timeRange.num("startMs") / 1000)))
+    out = out.set("end_time", jsonValue(floor(timeRange.num("endMs") / 1000)))
+    out = out.set("granularity", jsonValue(granularityFor(timeRange)))
+    return out
+}
+
+export func environmentSeries(ctx: Json, key: string, httpService: HttpHostServices, timeRange: Json) Json {
+    r := clampQueryRange(timeRange, 0)
+    spec := makeWindowSpec(Json {
+        calculations: [Json { op: "COUNT" }],
+        usage_mode: true
+    }, r)
+    res := runQuery(ctx, key, httpService, allDatasetsSlug(), spec)
+    if !res.flag("ok") { return res }
+    series := resultSeries(res.get("result"), [Json { key: "COUNT", label: "Events stored", unit: "events" }], [])
+    return Json { ok: true, series }
+}
+
+export func datasetSeries(ctx: Json, key: string, httpService: HttpHostServices, dataset: string, definitions: Json, timeRange: Json) Json {
+    r := clampQueryRange(timeRange, 0)
+    var calculations: Json[] = [Json { op: "COUNT" }]
+    var wanted: Json[] = [Json { key: "COUNT", label: "Events", unit: "events" }]
+
+    durationCol := definitions.text("duration")
+    if durationCol != "" {
+        for op in ["P50", "P95", "P99"] {
+            c := Json { op, column: durationCol }
+            calculations.push(c)
+            wanted.push(Json { key: calculationKey(c), label: op + " duration", unit: "ms" })
+        }
+    }
+
+    var spec = makeWindowSpec(Json { calculations }, r)
+    errCol := definitions.text("error")
+    if errCol != "" {
+        spec = spec.set("calculated_fields", jsonValue([
+            Json { name: "iw_is_error", expression: "IF(EXISTS(" + columnRef(errCol) + "), 1, 0)" }
+        ]))
+        c := Json { op: "AVG", column: "iw_is_error" }
+        calculations.push(c)
+        spec = spec.set("calculations", jsonValue(calculations))
+        wanted.push(Json { key: calculationKey(c), label: "Error rate", unit: "%" })
+    }
+
+    res := runQuery(ctx, key, httpService, dataset, spec)
+    if !res.flag("ok") { return res }
+
+    rawSeries := resultSeries(res.get("result"), wanted, [])
+    var out: Json[] = []
+    for s in rawSeries {
+        if s.text("label") == "Error rate" {
+            var scaledPts: Json[] = []
+            for p in s.rows("points") {
+                scaledPts.push(Json { timestamp: p.num("timestamp"), value: p.num("value") * 100 })
+            }
+            out.push(s.set("points", jsonValue(scaledPts)))
+        } else {
+            out.push(s)
+        }
+    }
+    return Json { ok: true, series: out }
+}
+
+export func storedQuerySeries(ctx: Json, key: string, httpService: HttpHostServices, dataset: string, queryId: string, timeRange: Json, threshold: Json) Json {
+    storedRes := v1Get(ctx, key, httpService, "/1/queries/" + pathEncode(dataset) + "/" + pathEncode(queryId), Json {})
+    if !storedRes.flag("ok") { return storedRes }
+    stored := storedRes.get("body")
+    r := clampQueryRange(timeRange, 0)
+    spec := respec(stored, r)
+    res := runQuery(ctx, key, httpService, dataset, spec)
+    if !res.flag("ok") { return res }
+
+    var breakdowns: string[] = []
+    for bd in stored.rows("breakdowns") { breakdowns.push(bd.asText()) }
+    var series = resultSeries(res.get("result"), specSeries(stored), breakdowns)
+
+    if threshold.kind() == "object" && threshold.get("value").kind() == "number" && series.length > 0 {
+        val := threshold.num("value")
+        op := threshold.text("op")
+        rawLabel := "Threshold (" + op + " " + val + ")"
+        series.push(Json {
+            label: replace(rawLabel, "( ", "("),
+            points: [
+                Json { timestamp: r.num("startMs"), value: val },
+                Json { timestamp: r.num("endMs"), value: val }
+            ]
+        })
+    }
+    return Json { ok: true, series }
+}
+
+export func sloSeries(ctx: Json, key: string, httpService: HttpHostServices, dataset: string, sloId: string, timeRange: Json) Json {
+    res := v1Get(
+        ctx,
+        key,
+        httpService,
+        "/1/slos/" + pathEncode(dataset) + "/" + pathEncode(sloId) + "/counts/history",
+        Json {
+            start_time: floor(timeRange.num("startMs") / 1000),
+            end_time: floor(timeRange.num("endMs") / 1000)
+        }
+    )
+    if !res.flag("ok") { return res }
+
+    var sliPts: Json[] = []
+    var totalPts: Json[] = []
+    var errPts: Json[] = []
+    for b in res.get("body").rows("buckets") {
+        if b.get("start_time").kind() != "number" { continue }
+        timestamp := b.num("start_time") * 1000
+        t := b.get("total_count").kind() == "number" ? b.num("total_count") : 0
+        e := b.get("error_count").kind() == "number" ? b.num("error_count") : 0
+        totalPts.push(Json { timestamp, value: t })
+        errPts.push(Json { timestamp, value: e })
+        if t > 0 {
+            sliPts.push(Json { timestamp, value: ((t - e) / t) * 100 })
+        }
+    }
+
+    var out: Json[] = []
+    if sliPts.length > 0 { out.push(Json { label: "Good events", unit: "%", points: sliPts }) }
+    if totalPts.length > 0 { out.push(Json { label: "Qualified events", unit: "events", points: totalPts }) }
+    if errPts.length > 0 { out.push(Json { label: "Failed events", unit: "events", points: errPts }) }
+    return Json { ok: true, series: out }
+}

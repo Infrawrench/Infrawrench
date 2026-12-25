@@ -1,0 +1,1207 @@
+import { jsonValue } from "std/json"
+import { trim, toUpper, replace, indexOf, substring, len, words } from "std/str"
+import { min, max, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    externalIdOf, reportUnreadListPart, decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    makeCloudContext, sqlHostname, cloudRequest, cloudApi,
+    chQueryAt, chCommandAt, isSqlAccessDenied
+} from "./api"
+import {
+    listClickHouseBusinessMetricOptions, runClickHouseBusinessMetricSource
+} from "./business_metric_source"
+import { fetchClickHouseCostData } from "./cost_data"
+import { postgresLogFilters, postgresLogLines, serviceActivityLines } from "./logs"
+import { clickPipeMetricSeries, serviceMetricSeries } from "./prometheus"
+import { cloudRegions, postgresCloudRegions, postgresSizeOptions } from "./regions"
+import {
+    formatChBytes, renderClickHouseDetail, renderClickHouseSidebar
+} from "./render"
+import {
+    makeResourceId, listServices, listDatabases, listBackups, listClickPipes,
+    listApiKeys, listMembers, listPostgres, clickPipeToResource,
+    apiKeyToResource, postgresToResource
+} from "./resource_listers"
+
+func splitPipeId(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    if slash <= 0 {
+        return Json { ok: false, serviceId: "", pipeId: "", error: "Invalid ClickPipe id \"" + externalId + "\"" }
+    }
+    return Json {
+        ok: true,
+        serviceId: substring(externalId, 0, slash),
+        pipeId: substring(externalId, slash + 1, len(externalId)),
+        error: ""
+    }
+}
+
+func parseAddressList(raw: string) string[] {
+    spaced := replace(raw, ",", " ")
+    var out: string[] = []
+    for token in words(spaced) {
+        t := trim(token)
+        if t != "" && !includes(out, t) { out.push(t) }
+    }
+    return out
+}
+
+export func ipAccessListPatch(current: string, nextVal: string) Json {
+    before := parseAddressList(current)
+    after := parseAddressList(nextVal)
+    var toRemove: Json[] = []
+    for v in before {
+        if !includes(after, v) { toRemove.push(Json { source: v }) }
+    }
+    var toAdd: Json[] = []
+    for v in after {
+        if !includes(before, v) { toAdd.push(Json { source: v }) }
+    }
+    return Json { remove: toRemove, add: toAdd }
+}
+
+func isInteger(n: number) bool {
+    return finite(n) && floor(n) == n
+}
+
+export func createClickHouseClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKeyId := credentials.text("apiKeyId")
+    apiKeySecret := credentials.text("apiKeySecret")
+    organizationId := credentials.text("organizationId")
+    if apiKeyId == "" || apiKeySecret == "" {
+        return null
+    }
+    if organizationId == "" {
+        return null
+    }
+    httpService := httpOf(services)
+    ctx := makeCloudContext(
+        apiKeyId,
+        apiKeySecret,
+        organizationId,
+        credentials.text("chHost"),
+        credentials.text("chPort"),
+        credentials.text("chUser"),
+        credentials.text("chPassword"),
+        credentials.text("caCert")
+    )
+    orgPath := "/v1/organizations/" + organizationId
+    chHost := ctx.text("chHost")
+    sqlHost := sqlHostname(chHost, ctx.text("chPort"))
+
+    readDatabases := (accountId: string) => {
+        svcRes := listServices(ctx, httpService, accountId)
+        if !svcRes.flag("ok") {
+            return Json { ok: false, status: svcRes.num("status"), rows: [], hasUnread: false, unread: null, refusal: "", error: svcRes.text("error") }
+        }
+        if chHost == "" {
+            return Json { ok: true, status: 200, rows: [], hasUnread: true, unread: Json { idPrefixes: [""] }, refusal: "", error: "" }
+        }
+        allSvcs := svcRes.rows("items")
+        var own: Json[] = []
+        for s in allSvcs {
+            if s.get("resolvedOutputs").text("host") == sqlHost { own.push(s) }
+        }
+        targets := own.length > 0 ? own : allSvcs
+        var rows: Json[] = []
+        var unreadIds: string[] = []
+        var refusal = ""
+        for svc in targets {
+            if svc.get("fields").text("state") != "running" {
+                unreadIds.push(svc.text("id"))
+                continue
+            }
+            dbRes := listDatabases(ctx, httpService, accountId, svc.get("fields").text("serviceId"))
+            if !dbRes.flag("ok") {
+                if !isSqlAccessDenied(dbRes) {
+                    return Json { ok: false, status: 0, rows: [], hasUnread: false, unread: null, refusal: "", error: dbRes.text("error") }
+                }
+                unreadIds.push(svc.text("id"))
+                if refusal == "" { refusal = dbRes.text("error") }
+            } else {
+                for r in dbRes.rows("items") { rows.push(r) }
+            }
+        }
+        return Json {
+            ok: true,
+            status: 200,
+            rows,
+            hasUnread: unreadIds.length > 0,
+            unread: unreadIds.length > 0 ? Json { parentResourceIds: unreadIds } : jsonValue(null),
+            refusal,
+            error: ""
+        }
+    }
+
+    readPerService := (accountId: string, kind: string) => {
+        svcRes := listServices(ctx, httpService, accountId)
+        if !svcRes.flag("ok") {
+            return Json { ok: false, status: svcRes.num("status"), rows: [], hasUnread: false, unread: null, refusal: "", error: svcRes.text("error") }
+        }
+        var rows: Json[] = []
+        var unreadIds: string[] = []
+        var refusal = ""
+        for svc in svcRes.rows("items") {
+            sid := svc.get("fields").text("serviceId")
+            childRes := kind == "backup"
+                ? listBackups(ctx, httpService, accountId, sid)
+                : listClickPipes(ctx, httpService, accountId, sid)
+            if !childRes.flag("ok") {
+                status := childRes.num("status")
+                if status == 404 { continue }
+                if status != 403 && status != 400 {
+                    return Json { ok: false, status, rows: [], hasUnread: false, unread: null, refusal: "", error: childRes.text("error") }
+                }
+                unreadIds.push(svc.text("id"))
+                if refusal == "" { refusal = childRes.text("error") }
+            } else {
+                for r in childRes.rows("items") { rows.push(r) }
+            }
+        }
+        return Json {
+            ok: true,
+            status: 200,
+            rows,
+            hasUnread: unreadIds.length > 0,
+            unread: unreadIds.length > 0 ? Json { parentResourceIds: unreadIds } : jsonValue(null),
+            refusal,
+            error: ""
+        }
+    }
+
+    readType := (typeId: string, accountId: string) => {
+        var res = Json {}
+        if typeId == "ch-service" {
+            res = listServices(ctx, httpService, accountId)
+        } else if typeId == "ch-database" {
+            rd := readDatabases(accountId)
+            if !rd.flag("ok") && rd.num("status") == 403 {
+                return Json { ok: true, rows: [], hasUnread: true, unread: Json { idPrefixes: [""] }, refusal: rd.text("error"), error: "" }
+            }
+            return rd
+        } else if typeId == "ch-backup" {
+            rb := readPerService(accountId, "backup")
+            if !rb.flag("ok") && rb.num("status") == 403 {
+                return Json { ok: true, rows: [], hasUnread: true, unread: Json { idPrefixes: [""] }, refusal: rb.text("error"), error: "" }
+            }
+            return rb
+        } else if typeId == "ch-clickpipe" {
+            rc := readPerService(accountId, "clickpipe")
+            if !rc.flag("ok") && rc.num("status") == 403 {
+                return Json { ok: true, rows: [], hasUnread: true, unread: Json { idPrefixes: [""] }, refusal: rc.text("error"), error: "" }
+            }
+            return rc
+        } else if typeId == "ch-api-key" {
+            res = listApiKeys(ctx, httpService, accountId)
+        } else if typeId == "ch-member" {
+            res = listMembers(ctx, httpService, accountId)
+        } else if typeId == "ch-postgres" {
+            res = listPostgres(ctx, httpService, accountId)
+        } else {
+            return Json { ok: false, rows: [], hasUnread: false, unread: null, refusal: "", error: "ClickHouse plugin: unknown resource type \"" + typeId + "\"" }
+        }
+
+        if !res.flag("ok") {
+            if res.num("status") == 403 {
+                return Json { ok: true, rows: [], hasUnread: true, unread: Json { idPrefixes: [""] }, refusal: res.text("error"), error: "" }
+            }
+            return Json { ok: false, rows: [], hasUnread: false, unread: null, refusal: "", error: res.text("error") }
+        }
+        return Json { ok: true, rows: res.get("items"), hasUnread: false, unread: null, refusal: "", error: "" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        read := readType(typeId, accountId)
+        if !read.flag("ok") {
+            return Json { ok: false, item: null, error: read.text("error") }
+        }
+        for r in read.rows("rows") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, item: r, error: "" }
+            }
+        }
+        if read.text("refusal") != "" {
+            return Json { ok: false, item: null, error: read.text("refusal") }
+        }
+        return Json { ok: false, item: null, error: "ClickHouse plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    setServiceState := (serviceId: string, cmd: string) => {
+        return cloudApi(ctx, httpService, "PATCH", orgPath + "/services/" + serviceId + "/state", Json { command: cmd })
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        read := readType(typeId, accountId)
+        if !read.flag("ok") { return ClientReply.Err(read.text("error"), 0) }
+        if read.flag("hasUnread") && !reportUnreadListPart(read.get("unread")) && read.text("refusal") != "" {
+            return ClientReply.Err(read.text("refusal"), 0)
+        }
+        return ClientReply.Ok(read.get("rows"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        ro := res.get("item").get("resolvedOutputs")
+        if !ro.get(outputKey).exists() {
+            return ClientReply.Err("ClickHouse plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        }
+        return ClientReply.Ok(jsonValue(ro.text(outputKey)))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        rangeVal := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        cRes := fetchClickHouseCostData(ctx, httpService, rangeVal)
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+        return ClientReply.Ok(cRes.get("rows"))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        f := res.get("item").get("fields")
+
+        if typeId == "ch-service" {
+            state := f.text("state") != "" ? f.text("state") : "unknown"
+            variant := state == "running"
+                ? "status-healthy"
+                : state == "idle"
+                    ? "status-degraded"
+                    : (state == "stopped" || state == "stopping")
+                        ? "status-error"
+                        : "status-degraded"
+            var stats: Json[] = [Json { label: "State", value: state, variant }]
+            if f.text("clickhouseVersion") != "" {
+                stats.push(Json { label: "Version", value: f.text("clickhouseVersion") })
+            }
+            stats.push(Json { label: "Provider", value: toUpper(f.text("provider")) + " · " + f.text("region") })
+            if f.text("autoscalingMode") == "horizontal" && f.num("maxReplicas") > 0 {
+                stats.push(Json { label: "Replicas", value: "" + f.num("minReplicas") + "-" + f.num("maxReplicas") })
+            } else if f.num("numReplicas") > 0 {
+                stats.push(Json { label: "Replicas", value: "" + f.num("numReplicas") })
+            }
+            if f.text("releaseChannel") != "" {
+                stats.push(Json { label: "Channel", value: f.text("releaseChannel") })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if typeId == "ch-postgres" {
+            state := f.text("state") != "" ? f.text("state") : "unknown"
+            variant := state == "running"
+                ? "status-healthy"
+                : (state == "stopped" || state == "unavailable")
+                    ? "status-error"
+                    : "status-degraded"
+            ha := f.text("haType") != "" ? f.text("haType") : "none"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: state, variant },
+                Json { label: "Version", value: "Postgres " + f.text("postgresVersion") },
+                Json { label: "Size", value: f.text("size") },
+                Json { label: "HA", value: ha }
+            ]))
+        }
+        if typeId == "ch-clickpipe" {
+            state := f.text("state") != "" ? f.text("state") : "Unknown"
+            variant := (state == "Running" || state == "Completed")
+                ? "status-healthy"
+                : (state == "Failed" || state == "InternalError")
+                    ? "status-error"
+                    : "status-degraded"
+            src := f.text("sourceType") != "" ? f.text("sourceType") : "unknown"
+            var stats: Json[] = [
+                Json { label: "State", value: state, variant },
+                Json { label: "Source", value: src }
+            ]
+            if f.num("replicas") > 0 {
+                stats.push(Json { label: "Replicas", value: "" + f.num("replicas") })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if typeId == "ch-backup" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: f.text("status") },
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Size", value: formatChBytes(f.num("sizeInBytes")) }
+            ]))
+        }
+        if typeId == "ch-api-key" {
+            st := f.text("state")
+            lu := f.text("lastUsedAt") != "" ? f.text("lastUsedAt") : "never"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: st, variant: st == "enabled" ? "status-healthy" : "status-error" },
+                Json { label: "Last Used", value: lu }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        extId := externalIdOf(resourceId)
+        if extId == "" { return ClientReply.Ok(jsonValue([])) }
+
+        if typeId == "ch-service" {
+            res := cloudRequest(ctx, httpService, "GET", orgPath + "/services/" + extId + "/prometheus?filtered_metrics=true", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            return ClientReply.Ok(jsonValue(serviceMetricSeries(res.text("text"), now())))
+        }
+        if typeId == "ch-clickpipe" {
+            sp := splitPipeId(extId)
+            if !sp.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            res := cloudRequest(ctx, httpService, "GET", orgPath + "/services/" + sp.text("serviceId") + "/prometheus", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(clickPipeMetricSeries(res.text("text"), sp.text("pipeId"), now())))
+        }
+        if typeId == "ch-postgres" {
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 3600000
+            fromIso := encodeUrlComponent(isoFromMillis(startMs))
+            toIso := encodeUrlComponent(isoFromMillis(endMs))
+            res := cloudApi(
+                ctx,
+                httpService,
+                "GET",
+                orgPath + "/postgres/" + extId + "/metrics?from_date=" + fromIso + "&to_date=" + toIso,
+                jsonValue(null)
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for metric in res.get("body").get("result").rows("metrics") {
+                seriesList := metric.rows("series")
+                mName := metric.text("name") != "" ? metric.text("name") : (metric.text("key") != "" ? metric.text("key") : "metric")
+                mUnit := metric.text("unit")
+                for s in seriesList {
+                    sLabel := s.text("label")
+                    label := (seriesList.length > 1 && sLabel != "") ? mName + " (" + sLabel + ")" : mName
+                    var pts: Json[] = []
+                    for p in s.rows("dataPoints") {
+                        pts.push(Json { timestamp: p.num("timestamp") * 1000, value: p.num("value") })
+                    }
+                    var entry = Json { label, points: pts }
+                    if mUnit != "" { entry = entry.set("unit", jsonValue(mUnit)) }
+                    out.push(entry)
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        extId := externalIdOf(resourceId)
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        tail := max(1, min(rawTail, 2000))
+        nowMs := now()
+
+        if typeId == "ch-service" {
+            fromIso := encodeUrlComponent(isoFromMillis(nowMs - 30 * 86400000))
+            toIso := encodeUrlComponent(isoFromMillis(nowMs))
+            res := cloudApi(ctx, httpService, "GET", orgPath + "/activities?from_date=" + fromIso + "&to_date=" + toIso, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            text := serviceActivityLines(res.get("body").rows("result"), extId, tail)
+            return ClientReply.Ok(Json {
+                text: text != "" ? text : "No activity recorded for this service in the last 30 days.\n",
+                containers: ["activity"],
+                activeContainer: "activity"
+            })
+        }
+        if typeId == "ch-postgres" {
+            containers := postgresLogFilters()
+            reqContainer := params.text("container")
+            active := includes(containers, reqContainer) ? reqContainer : "all"
+            fromIso := encodeUrlComponent(isoFromMillis(nowMs - 86400000))
+            toIso := encodeUrlComponent(isoFromMillis(nowMs))
+            sevParam := active == "all" ? "" : "&severity=" + encodeUrlComponent(active)
+            path := orgPath + "/postgres/" + encodeUrlComponent(extId) + "/logs?from_date=" + fromIso +
+                "&to_date=" + toIso + "&sort_order=desc&limit=" + tail + sevParam
+            res := cloudApi(ctx, httpService, "GET", path, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            text := postgresLogLines(res.get("body").rows("result"))
+            return ClientReply.Ok(Json {
+                text: text != "" ? text : "No log entries in the last 24 hours.\n",
+                containers,
+                activeContainer: active
+            })
+        }
+        return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := cloudApi(ctx, httpService, "GET", orgPath + "/creditBalances", jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        var out: Json[] = []
+        var idx = 0
+        for b in res.get("body").get("result").rows("balances") {
+            bKey := b.text("id") != "" ? b.text("id") : "balance-" + idx
+            var item = Json {
+                key: bKey,
+                label: b.text("type") == "trial" ? "Trial credits" : "Prepaid credits",
+                remaining: b.num("remainingCredits"),
+                currency: "USD"
+            }
+            if b.get("totalAmount").kind() == "number" {
+                item = item.set("granted", b.get("totalAmount"))
+            }
+            if b.text("expirationDate") != "" {
+                item = item.set("expiresAt", jsonValue(b.text("expirationDate")))
+            }
+            out.push(item)
+            idx = idx + 1
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := cloudApi(ctx, httpService, "GET", orgPath + "/quotas", jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        var out: Json[] = []
+        for q in res.get("body").rows("result") {
+            code := q.text("quotaCode")
+            val := q.num("value")
+            if code == "" || val <= 0 { continue }
+            if q.get("usage").kind() != "number" { continue }
+            var item = Json {
+                id: code,
+                service: q.text("scope") != "" ? q.text("scope") : "organization",
+                name: q.text("name") != "" ? q.text("name") : code,
+                limit: val,
+                used: q.num("usage")
+            }
+            if q.get("adjustable").kind() == "boolean" {
+                item = item.set("adjustable", q.get("adjustable"))
+            }
+            out.push(item)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        if resource.text("resourceTypeId") != "ch-service" { return ClientReply.Ok(resource) }
+        f := resource.get("fields")
+        sid := f.text("serviceId") != "" ? f.text("serviceId") : resource.text("externalId")
+        if sid == "" { return ClientReply.Ok(resource) }
+        base := orgPath + "/services/" + sid
+        backupRes := cloudApi(ctx, httpService, "GET", base + "/backupConfiguration", jsonValue(null))
+        windowRes := cloudApi(ctx, httpService, "GET", base + "/upgradeWindow", jsonValue(null))
+        backupJson := backupRes.flag("ok") && backupRes.get("body").get("result").kind() == "object"
+            ? backupRes.get("body").get("result").encode()
+            : ""
+        windowJson := windowRes.flag("ok") && windowRes.get("body").get("result").kind() == "object"
+            ? windowRes.get("body").get("result").encode()
+            : ""
+        nextFields := f.set("__backupConfig", jsonValue(backupJson)).set("__upgradeWindow", jsonValue(windowJson))
+        return ClientReply.Ok(resource.set("fields", nextFields))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+        if typeId == "ch-database" {
+            var fields: Json[] = []
+            if parentStr == "" {
+                svcRes := listServices(ctx, httpService, "")
+                if !svcRes.flag("ok") { return ClientReply.Err(svcRes.text("error"), svcRes.num("status")) }
+                var opts: Json[] = []
+                for s in svcRes.rows("items") {
+                    sf := s.get("fields")
+                    st := sf.text("state")
+                    if st == "running" || st == "idle" {
+                        sid := sf.text("serviceId")
+                        opts.push(Json { id: sid, label: sf.text("name") != "" ? sf.text("name") : sid })
+                    }
+                }
+                var svcField = Json {
+                    key: "serviceId",
+                    label: "Service",
+                    kind: "select",
+                    required: true,
+                    options: opts,
+                    description: "ClickHouse Cloud service to create the database in"
+                }
+                if opts.length > 0 { svcField = svcField.set("defaultValue", jsonValue(opts[0].text("id"))) }
+                fields.push(svcField)
+            }
+            fields.push(Json {
+                key: "name",
+                label: "Database Name",
+                kind: "text",
+                required: true,
+                description: "Name for the new ClickHouse database"
+            })
+            fields.push(Json { key: "comment", label: "Comment", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "ch-postgres" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Service Name", kind: "text", required: true, description: "Up to 50 characters." },
+                    Json {
+                        key: "provider",
+                        label: "Cloud Provider",
+                        kind: "select",
+                        required: true,
+                        options: [Json { id: "aws", label: "AWS" }, Json { id: "gcp", label: "Google Cloud" }],
+                        defaultValue: "aws"
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: postgresCloudRegions(),
+                        filterByFieldKey: "provider",
+                        description: "Managed Postgres is not offered in every ClickHouse Cloud region yet."
+                    },
+                    Json {
+                        key: "postgresVersion",
+                        label: "Postgres Version",
+                        kind: "select",
+                        required: false,
+                        options: [Json { id: "18", label: "Postgres 18" }, Json { id: "17", label: "Postgres 17" }],
+                        defaultValue: "18"
+                    },
+                    Json {
+                        key: "awsSize",
+                        label: "Instance Size",
+                        kind: "select",
+                        required: true,
+                        options: postgresSizeOptions("aws"),
+                        defaultValue: "r8gd.large",
+                        showWhen: Json { fieldKey: "provider", fieldValue: "aws" },
+                        description: "EC2 instance type with local NVMe storage."
+                    },
+                    Json {
+                        key: "gcpSize",
+                        label: "Instance Size",
+                        kind: "select",
+                        required: true,
+                        options: postgresSizeOptions("gcp"),
+                        defaultValue: "c4a-highmem-4",
+                        showWhen: Json { fieldKey: "provider", fieldValue: "gcp" },
+                        description: "Compute Engine machine type."
+                    },
+                    Json {
+                        key: "haType",
+                        label: "High Availability",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "none", label: "None", description: "Single instance" },
+                            Json { id: "async", label: "Async", description: "One standby, asynchronous" },
+                            Json { id: "sync", label: "Sync", description: "Two standbys, synchronous" }
+                        ],
+                        defaultValue: "none"
+                    }
+                ]
+            })
+        }
+        if typeId != "ch-service" {
+            return ClientReply.Err("ClickHouse plugin: create not supported for type \"" + typeId + "\"", 0)
+        }
+        return ClientReply.Ok(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Service Name",
+                    kind: "text",
+                    required: true,
+                    description: "A human-readable name for this ClickHouse Cloud service (max 50 chars)."
+                },
+                Json {
+                    key: "provider",
+                    label: "Cloud Provider",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "aws", label: "AWS" },
+                        Json { id: "gcp", label: "Google Cloud" },
+                        Json { id: "azure", label: "Azure" }
+                    ],
+                    defaultValue: "aws"
+                },
+                Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: cloudRegions(),
+                    filterByFieldKey: "provider"
+                },
+                Json {
+                    key: "releaseChannel",
+                    label: "Release Channel",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "default", label: "Default", description: "Regular release cadence" },
+                        Json { id: "fast", label: "Fast", description: "New releases first, higher risk" },
+                        Json { id: "slow", label: "Slow", description: "Upgrades later (plan-dependent)" }
+                    ],
+                    defaultValue: "default"
+                },
+                Json {
+                    key: "minReplicaMemoryGb",
+                    label: "Min Replica Memory (GB)",
+                    kind: "number",
+                    required: false,
+                    description: "Minimum memory per replica in GB (multiples of 4, range 8-356). Leave blank for default.",
+                    minValue: 8,
+                    maxValue: 356,
+                    stepValue: 4,
+                    defaultValue: "24"
+                },
+                Json {
+                    key: "maxReplicaMemoryGb",
+                    label: "Max Replica Memory (GB)",
+                    kind: "number",
+                    required: false,
+                    description: "Maximum memory per replica in GB (multiples of 4, range 8-356). Leave blank for default.",
+                    minValue: 8,
+                    maxValue: 356,
+                    stepValue: 4,
+                    defaultValue: "24"
+                },
+                Json {
+                    key: "numReplicas",
+                    label: "Number of Replicas",
+                    kind: "number",
+                    required: false,
+                    description: "Number of replicas (1-20). Defaults to 3.",
+                    minValue: 1,
+                    maxValue: 20,
+                    stepValue: 1,
+                    defaultValue: "3"
+                },
+                Json {
+                    key: "idleScaling",
+                    label: "Idle Scaling",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "true", label: "Enabled (scale to zero when idle)" },
+                        Json { id: "false", label: "Disabled (always running)" }
+                    ],
+                    defaultValue: "true",
+                    description: "When enabled, the service can scale to zero when there is no activity."
+                }
+            ]
+        })
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+        if typeId == "ch-database" {
+            name := fields.text("name")
+            comment := fields.text("comment")
+            parentExt := parentStr != "" ? externalIdOf(parentStr) : ""
+            serviceId := fields.text("serviceId") != "" ? fields.text("serviceId") : parentExt
+            if serviceId == "" { return ClientReply.Err("ClickHouse database creation requires a service", 0) }
+            if !testPattern("^[a-zA-Z_][a-zA-Z0-9_]*$", "", name) {
+                return ClientReply.Err("Database name must be alphanumeric with underscores, starting with a letter or underscore", 0)
+            }
+            svcRes := listServices(ctx, httpService, accountId)
+            if !svcRes.flag("ok") { return ClientReply.Err(svcRes.text("error"), svcRes.num("status")) }
+            var targetHost = ""
+            var foundSvc = false
+            for s in svcRes.rows("items") {
+                if s.get("fields").text("serviceId") == serviceId {
+                    foundSvc = true
+                    targetHost = s.get("resolvedOutputs").text("host")
+                    break
+                }
+            }
+            if !foundSvc { return ClientReply.Err("ClickHouse service \"" + serviceId + "\" not found", 0) }
+            if targetHost == "" { return ClientReply.Err("ClickHouse service \"" + serviceId + "\" has no HTTPS endpoint available", 0) }
+            sql := comment != ""
+                ? "CREATE DATABASE {name:Identifier} COMMENT {comment:String}"
+                : "CREATE DATABASE {name:Identifier}"
+            qParams := comment != "" ? Json { name, comment } : Json { name }
+            cmdRes := chCommandAt(ctx, httpService, targetHost, sql, qParams)
+            if !cmdRes.flag("ok") { return ClientReply.Err(cmdRes.text("error"), 0) }
+            nowStr := isoFromMillis(now())
+            extId := serviceId + "/" + name
+            return ClientReply.Ok(Json {
+                id: makeResourceId(accountId, "ch-database", extId),
+                pluginId: "clickhouse",
+                resourceTypeId: "ch-database",
+                accountId,
+                displayName: name,
+                parentResourceId: makeResourceId(accountId, "ch-service", serviceId),
+                fields: Json { name, engine: "Atomic", comment },
+                resolvedOutputs: Json { databaseName: name },
+                secretStates: [],
+                externalId: extId,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "ch-postgres" {
+            provider := fields.text("provider") == "gcp" ? "gcp" : "aws"
+            size := provider == "gcp" ? fields.text("gcpSize") : fields.text("awsSize")
+            if fields.text("name") == "" || fields.text("region") == "" || size == "" {
+                return ClientReply.Err("Managed Postgres needs a name, region and instance size", 0)
+            }
+            var body = Json {
+                name: fields.text("name"),
+                provider,
+                region: fields.text("region"),
+                size
+            }
+            if fields.text("postgresVersion") != "" { body = body.set("postgresVersion", jsonValue(fields.text("postgresVersion"))) }
+            if fields.text("haType") != "" { body = body.set("haType", jsonValue(fields.text("haType"))) }
+            cRes := cloudApi(ctx, httpService, "POST", orgPath + "/postgres", body)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            pg := cRes.get("body").get("result")
+            if pg.text("id") == "" {
+                return ClientReply.Err("ClickHouse Cloud: create Postgres service returned no result", 0)
+            }
+            return ClientReply.Ok(postgresToResource(accountId, pg))
+        }
+
+        if typeId != "ch-service" {
+            return ClientReply.Err("ClickHouse plugin: create not supported for type \"" + typeId + "\"", 0)
+        }
+
+        var body = Json {
+            name: fields.text("name"),
+            provider: fields.text("provider"),
+            region: fields.text("region")
+        }
+        if fields.text("minReplicaMemoryGb") != "" { body = body.set("minReplicaMemoryGb", jsonValue(parseNumber(fields.text("minReplicaMemoryGb")))) }
+        if fields.text("maxReplicaMemoryGb") != "" { body = body.set("maxReplicaMemoryGb", jsonValue(parseNumber(fields.text("maxReplicaMemoryGb")))) }
+        if fields.text("numReplicas") != "" { body = body.set("numReplicas", jsonValue(parseNumber(fields.text("numReplicas")))) }
+        if fields.get("idleScaling").exists() { body = body.set("idleScaling", jsonValue(fields.text("idleScaling") == "true")) }
+        if fields.text("releaseChannel") != "" { body = body.set("releaseChannel", jsonValue(fields.text("releaseChannel"))) }
+
+        cRes := cloudApi(ctx, httpService, "POST", orgPath + "/services", body)
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+        svc := cRes.get("body").get("result").get("service")
+        if svc.kind() != "object" || svc.text("id") == "" {
+            return ClientReply.Err("ClickHouse Cloud: create service returned no result", 0)
+        }
+        var httpsHost = ""
+        var httpsPort = "8443"
+        var nativePort = "9440"
+        for ep in svc.rows("endpoints") {
+            proto := ep.text("protocol")
+            if proto == "https" && httpsHost == "" {
+                httpsHost = ep.text("host")
+                if ep.get("port").present() { httpsPort = ep.text("port") }
+            }
+            if (proto == "native" || proto == "nativesecure") && nativePort == "9440" {
+                if ep.get("port").present() { nativePort = ep.text("port") }
+            }
+        }
+        sid := svc.text("id")
+        sName := svc.text("name")
+        nowStr := isoFromMillis(now())
+        return ClientReply.Ok(Json {
+            id: makeResourceId(accountId, "ch-service", sid),
+            pluginId: "clickhouse",
+            resourceTypeId: "ch-service",
+            accountId,
+            displayName: sName != "" ? sName : sid,
+            fields: Json {
+                serviceId: sid,
+                name: sName,
+                state: svc.text("state"),
+                provider: svc.text("provider"),
+                region: svc.text("region")
+            },
+            resolvedOutputs: Json {
+                serviceId: sid,
+                host: httpsHost,
+                port: httpsPort,
+                nativePort,
+                httpUrl: httpsHost != "" ? "https://" + httpsHost + ":" + httpsPort : "",
+                connectionString: httpsHost != "" ? "clickhouse://" + httpsHost + ":" + nativePort : ""
+            },
+            secretStates: [],
+            externalId: sid,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "ch-database" {
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            extId := gRes.get("item").text("externalId")
+            slashIdx := indexOf(extId, "/")
+            serviceId := slashIdx >= 0 ? substring(extId, 0, slashIdx) : ""
+            dbName := slashIdx >= 0 ? substring(extId, slashIdx + 1, len(extId)) : extId
+            if !testPattern("^[a-zA-Z_][a-zA-Z0-9_]*$", "", dbName) {
+                return ClientReply.Err("Invalid database name", 0)
+            }
+            var targetHost = chHost
+            if serviceId != "" {
+                svcRes := listServices(ctx, httpService, accountId)
+                if svcRes.flag("ok") {
+                    for s in svcRes.rows("items") {
+                        if s.get("fields").text("serviceId") == serviceId {
+                            h := s.get("resolvedOutputs").text("host")
+                            if h != "" { targetHost = h }
+                            break
+                        }
+                    }
+                }
+            }
+            cmdRes := chCommandAt(ctx, httpService, targetHost, "DROP DATABASE {name:Identifier}", Json { name: dbName })
+            if !cmdRes.flag("ok") { return ClientReply.Err(cmdRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+
+        extId := externalIdOf(resourceId)
+        if typeId == "ch-clickpipe" {
+            sp := splitPipeId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            dRes := cloudApi(ctx, httpService, "DELETE", orgPath + "/services/" + sp.text("serviceId") + "/clickpipes/" + sp.text("pipeId"), jsonValue(null))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-api-key" {
+            dRes := cloudApi(ctx, httpService, "DELETE", orgPath + "/keys/" + extId, jsonValue(null))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-member" {
+            dRes := cloudApi(ctx, httpService, "DELETE", orgPath + "/members/" + extId, jsonValue(null))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-postgres" {
+            dRes := cloudApi(ctx, httpService, "DELETE", orgPath + "/postgres/" + extId, jsonValue(null))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId != "ch-service" {
+            return ClientReply.Err("ClickHouse plugin: delete not supported for type \"" + typeId + "\"", 0)
+        }
+
+        gRes := getResourceInternal(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+        f := gRes.get("item").get("fields")
+        serviceId := f.text("serviceId")
+        state := f.text("state")
+        if state == "running" || state == "idle" {
+            stRes := setServiceState(serviceId, "stop")
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+            sleep(2000)
+        }
+        dRes := cloudApi(ctx, httpService, "DELETE", orgPath + "/services/" + serviceId, jsonValue(null))
+        if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+        return ClientReply.Void
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        extId := externalIdOf(resourceId)
+
+        if typeId == "ch-service" {
+            curRes := getResourceInternal(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            base := orgPath + "/services/" + extId
+
+            var basic = Json {}
+            if fields.get("name").exists() { basic = basic.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("releaseChannel") != "" { basic = basic.set("releaseChannel", jsonValue(fields.text("releaseChannel"))) }
+            if fields.get("ipAccessList").exists() {
+                patch := ipAccessListPatch(curRes.get("item").get("fields").text("ipAccessList"), fields.text("ipAccessList"))
+                if patch.rows("add").length > 0 || patch.rows("remove").length > 0 {
+                    basic = basic.set("ipAccessList", patch)
+                }
+            }
+            if basic.keys().length > 0 {
+                pRes := cloudApi(ctx, httpService, "PATCH", base, basic)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+
+            var scaling = Json {}
+            for key in ["minReplicaMemoryGb", "maxReplicaMemoryGb", "numReplicas", "minReplicas", "maxReplicas", "idleTimeoutMinutes"] {
+                if fields.get(key).exists() && fields.text(key) != "" {
+                    nVal := parseNumber(fields.text(key))
+                    if finite(nVal) { scaling = scaling.set(key, jsonValue(nVal)) }
+                }
+            }
+            if fields.get("idleScaling").exists() {
+                scaling = scaling.set("idleScaling", jsonValue(fields.text("idleScaling") == "true"))
+            }
+            if fields.text("autoscalingMode") != "" {
+                scaling = scaling.set("autoscalingMode", jsonValue(fields.text("autoscalingMode")))
+            }
+            if scaling.keys().length > 0 {
+                sRes := cloudApi(ctx, httpService, "PATCH", base + "/replicaScaling", scaling)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+
+        if typeId == "ch-clickpipe" {
+            sp := splitPipeId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            serviceId := sp.text("serviceId")
+            pipeId := sp.text("pipeId")
+            base := orgPath + "/services/" + serviceId + "/clickpipes/" + pipeId
+            var latest = jsonValue(null)
+            if fields.get("name").exists() {
+                r := cloudApi(ctx, httpService, "PATCH", base, Json { name: fields.text("name") })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                if r.get("body").get("result").kind() == "object" { latest = r.get("body").get("result") }
+            }
+            var scaling = Json {}
+            if fields.get("replicas").exists() && fields.text("replicas") != "" {
+                scaling = scaling.set("replicas", jsonValue(parseNumber(fields.text("replicas"))))
+            }
+            if fields.get("concurrency").exists() && fields.text("concurrency") != "" {
+                scaling = scaling.set("concurrency", jsonValue(parseNumber(fields.text("concurrency"))))
+            }
+            if scaling.keys().length > 0 {
+                r := cloudApi(ctx, httpService, "PATCH", base + "/scaling", scaling)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                if r.get("body").get("result").kind() == "object" { latest = r.get("body").get("result") }
+            }
+            if latest.kind() == "object" && latest.text("id") != "" {
+                return ClientReply.Ok(clickPipeToResource(accountId, serviceId, latest))
+            }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+
+        if typeId == "ch-api-key" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("state").exists() { body = body.set("state", jsonValue(fields.text("state"))) }
+            r := cloudApi(ctx, httpService, "PATCH", orgPath + "/keys/" + extId, body)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            resObj := r.get("body").get("result")
+            if resObj.kind() == "object" && resObj.text("id") != "" {
+                return ClientReply.Ok(apiKeyToResource(accountId, resObj))
+            }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+
+        if typeId == "ch-postgres" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("size") != "" { body = body.set("size", jsonValue(fields.text("size"))) }
+            if fields.text("haType") != "" { body = body.set("haType", jsonValue(fields.text("haType"))) }
+            r := cloudApi(ctx, httpService, "PATCH", orgPath + "/postgres/" + extId, body)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            resObj := r.get("body").get("result")
+            if resObj.kind() == "object" && resObj.text("id") != "" {
+                return ClientReply.Ok(postgresToResource(accountId, resObj))
+            }
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+
+        return ClientReply.Err("ClickHouse plugin: update not supported for type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+
+        if typeId == "ch-service" && (actionId == "start" || actionId == "stop") {
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            item := gRes.get("item")
+            sid := item.get("fields").text("serviceId") != "" ? item.get("fields").text("serviceId") : item.text("externalId")
+            if sid == "" { return ClientReply.Err("Cannot determine ClickHouse Cloud service ID", 0) }
+            stRes := setServiceState(sid, actionId)
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-service" && actionId == "clear-upgrade-window" {
+            dRes := cloudApi(ctx, httpService, "DELETE", orgPath + "/services/" + extId + "/upgradeWindow", jsonValue(null))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-clickpipe" && (actionId == "start" || actionId == "stop" || actionId == "resync") {
+            sp := splitPipeId(extId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            pRes := cloudApi(
+                ctx,
+                httpService,
+                "PATCH",
+                orgPath + "/services/" + sp.text("serviceId") + "/clickpipes/" + sp.text("pipeId") + "/state",
+                Json { command: actionId }
+            )
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-api-key" && (actionId == "enable" || actionId == "disable") {
+            pRes := cloudApi(
+                ctx,
+                httpService,
+                "PATCH",
+                orgPath + "/keys/" + extId,
+                Json { state: actionId == "enable" ? "enabled" : "disabled" }
+            )
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ch-postgres" && actionId == "restart" {
+            pRes := cloudApi(
+                ctx,
+                httpService,
+                "PATCH",
+                orgPath + "/postgres/" + extId + "/state",
+                Json { command: "restart" }
+            )
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("ClickHouse plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+    }
+
+    renderDetailFn := (resource: Json) => ClientReply.Ok(renderClickHouseDetail(resource))
+
+    renderSidebarItemFn := (resource: Json) => renderClickHouseSidebar(resource)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : (args.length > 0 ? args[0].asText() : "")
+        res := listClickHouseBusinessMetricOptions(ctx, httpService, fieldKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        rangeVal := args.length > 2 ? args[2] : Json {}
+        res := runClickHouseBusinessMetricSource(ctx, httpService, params, rangeVal)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        sql := args.length > 2 ? args[2].asText() : (args.length > 0 ? args[0].asText() : "")
+        start := now()
+        res := chQueryAt(ctx, httpService, chHost, sql)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(Json { rows: res.get("rows"), durationMs: now() - start })
+    })
+
+    capabilities.put("introspectResource", (_args: Json[]) => {
+        res := chQueryAt(
+            ctx,
+            httpService,
+            chHost,
+            "SELECT database, table, name AS column_name, type AS data_type\nFROM system.columns\nWHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')\nORDER BY database, table, position\nLIMIT 5000"
+        )
+        if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        colsByTable := dict<Json[]>()
+        var order: string[] = []
+        for row in res.rows("rows") {
+            fullName := row.text("database") + "." + row.text("table")
+            if !colsByTable.has(fullName) { order.push(fullName) }
+            var cols = colsByTable.getOr(fullName, [])
+            cols.push(Json { name: row.text("column_name"), "type": row.text("data_type") })
+            colsByTable.put(fullName, cols)
+        }
+        var tables: Json[] = []
+        for tName in order {
+            tables.push(Json { name: tName, columns: colsByTable.getOr(tName, []) })
+        }
+        return ClientReply.Ok(jsonValue(tables))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        if typeId != "ch-service" {
+            return ClientReply.Err("ClickHouse plugin: command \"" + command + "\" not supported for \"" + typeId + "\"", 0)
+        }
+        serviceId := externalIdOf(resourceId)
+        base := orgPath + "/services/" + serviceId
+        form := decodePromptArgs(cmdArgs)
+
+        if command == "set-backup-config" {
+            var body = Json {}
+            if form.text("backupStartTime") != "" {
+                body = body.set("backupStartTime", jsonValue(form.text("backupStartTime")))
+            } else if form.text("backupPeriodInHours") != "" {
+                body = body.set("backupPeriodInHours", jsonValue(parseNumber(form.text("backupPeriodInHours"))))
+            }
+            if form.text("retentionDays") != "" {
+                days := parseNumber(form.text("retentionDays"))
+                if !isInteger(days) || days < 1 || days > 45 {
+                    return ClientReply.Err("Retention must be a whole number of days between 1 and 45", 0)
+                }
+                body = body.set("backupRetentionPeriodInHours", jsonValue(days * 24))
+            }
+            if body.keys().length == 0 { return ClientReply.Ok(Json { ok: true }) }
+            pRes := cloudApi(ctx, httpService, "PATCH", base + "/backupConfiguration", body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if command == "set-upgrade-window" {
+            weekday := parseNumber(form.text("weekday"))
+            startHourUtc := parseNumber(form.text("startHourUtc"))
+            if !isInteger(weekday) || weekday < 0 || weekday > 6 {
+                return ClientReply.Err("Pick a day for the upgrade window", 0)
+            }
+            if !includes([0, 6, 12, 18], startHourUtc) {
+                return ClientReply.Err("The upgrade window starts at 00:00, 06:00, 12:00 or 18:00 UTC", 0)
+            }
+            pRes := cloudApi(ctx, httpService, "PUT", base + "/upgradeWindow", Json { weekday, startHourUtc })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("ClickHouse plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        capabilities
+    }
+}

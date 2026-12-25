@@ -22,6 +22,10 @@ Infrawrench is an infrastructure management platform with both a desktop app and
 
 ---
 
+## Ship desktop comparison
+
+[Run the macOS comparison harness](ship/scripts/README.md) to compare the Electron and Ship windows, inspect pixel differences and replay native editing and app visibility checks. Generated reports live under `ship/dist/comparison/`.
+
 ## Monorepo layout
 
 ```
@@ -7752,3 +7756,53 @@ Ombud repositories can be deployed in one click with automatic branch previews o
 **Org limits settings & web/desktop parity:**
 
 - `app/packages/api-contract/src/domains/hosting.ts` (`OrgHostingApi`, `/api/org/:orgId/hosting/*`, `git:read`/`git:admin`), `app/packages/web/src/http/domains/hosting/index.ts`, `app/packages/ui/src/settings/HostingSection.tsx`, `app/packages/web/src/routes/org.$orgId.settings.hosting.tsx`, and desktop `cloud-allowlist.ts` + `cloud-apis.ts` expose Neon & AWS compute ceilings, monthly spend caps, usage breakdown, and hosted projects identically on web and desktop.
+
+### Ship desktop workflow execution
+
+Organization runs use the org API. Local runs enter `launchWorkflow` in `ship/packages/providers/src/workflows/run.ship` through a Ship session. The Ship host loads the saved workflow and its assigned Keychain secrets. The shared `@infrawrench/workflow-runtime` SDK executes the guest in QuickJS WebAssembly with a 30 second execution budget and a 64 MiB heap. The host exposes an explicit allowlist of operations. Manual editor runs can prompt the user and request individual approvals for provider or HTTP operations. Unattended runs cannot approve them. History, successful metric updates and the saved draft use the Electron SQLite schema. Run saves source only. Save also commits name, enabled state, trigger, next occurrence and metric definitions in one transaction.
+
+The native and web editors use `checker.ship` to obtain TypeScript diagnostics and completions in a virtual filesystem. It contains the draft, its `infra` declarations and the compiler's ES2020 library dependencies. The browser build bundles those libraries into a worker. Keep the host filesystem and unrelated global types out of the checker. Organization Check uses the server contract without saving the draft. In the native editor, gutter clicks and Command-B toggle breakpoints. The session carries logs, pause notifications, step and resume commands, approvals and prompt replies. Stop terminates the dedicated process.
+
+Organization workflow tabs use `/workflows?workflow=<id>`. The list alone has no selected workflow. Settings and the editor share the approval card. A matching decision removes its pending row even when refreshing the inbox fails. The organization secrets editor lists summaries and loads assignment IDs separately. Creation sends the name first and requires a returned ID before writing the value. Rotation only writes the value. Save includes changed assignment IDs, while Run sends only source and uses the saved assignments. Local runs retrieve only assigned values from Keychain. The secrets editor only needs names and assignment IDs when loading a workflow. The native HTTP and event-stream transports pass JSON and bearer headers through a pipe to curl. Keep values out of command arguments, errors, screenshots and stored workflow payloads.
+
+The desktop shell polls local SQLite every 30 seconds while open. For due workflows, `claimScheduledRun` in `ship/packages/ui-core/src/workflows/settings.ship` advances one schedule in an immediate transaction before running the saved source with a cron event. Missed occurrences coalesce into a single run. Prompts require a manual run. Schedule preview and execution share the Ship cron engine in `ship/packages/ui-core/src/cron.ship`. Switching to manual or disabling a workflow clears its next occurrence. Editing metric labels or units retains the stored values. Changing a metric type resets its value. Organization scheduling stays on the server. The editor loads budget choices and GitHub configuration and repositories for the selected organization. A repository supplies its installation ID and default branch. Budget triggers select actual or forecast spend and a percentage. Save omits an unchanged organization trigger, preserving fields the editor does not manage. Cron previews wait for a pause in typing, then show the next three runs in the schedule timezone.
+
+Workflow history uses the same run model for SQLite and organization responses. The table shows ten runs initially and expands to the latest fifty. It keeps the current result visible when inspecting older logs. Rows use the recorded duration when available, then fall back to the start and finish timestamps. SQLite timestamps are normalized to UTC before comparison.
+
+The native development build needs Bun, the generated Ship desktop host and its workspace dependencies. Rebuild after moving the workspace. See `ship/scripts/README.md` for isolated editor replays.
+
+### Ship desktop chat history
+
+The shell owns the organization conversation list. The sidebar displays the first eight in server order. Both creation paths send an explicit model. The list offers a picker and the sidebar uses Sonnet. Archive waits for the API acknowledgement before removing matching workspace tabs. If none remain, Ship returns to the empty chat list. Electron can retain the archived URL with a blank workspace in this case.
+
+The chat textarea submits on Enter and inserts a line break on Shift+Enter. Ordinary textareas keep newline handling and code editors keep their save shortcut. The numeric chat timestamp uses day-first local time with seconds to match the UK Electron captures.
+
+### Ship tag policy and showback
+
+The policy editor requires `org:settings:write`. Showback is visible with `costs:read`, and allocation mutations require `costs:write`. Pickers display cost dimension labels but save their values. The server supplies filtered tag keys. Virtual values are fetched for the selected key and late results from a previous selection are ignored. Moving rules uses the transactional `/cost-centres/rules/swap` endpoint. New rules start at one more than the highest priority, even after a deletion. Rule operations refresh the list independently so edits to required tags survive. A policy save has its own pending flag and refreshes the compliance report without resetting the allocation form. Only an acknowledged policy advances the form version. An error keeps the typed rows available for retry. Allocation selectors reserve the width of their widest option. In the GPUI renderer, `invisible` preserves layout and `hidden` removes a conditional field and its gap.
+
+### Ship desktop scrolling
+
+The GPUI renderer reserves space for a vertical scrollbar when content exceeds the viewport. This can change both text wrapping and click positions in scene tests. Keep the scrolling container height constrained and put padding on its inner content. Use a stable scroll ID when the list changes, and a scroll end key for a conversation that should follow new content. The Tag Policy scene checks thumb dragging and restoration. The chat scene checks streaming across the overflow boundary.
+
+### Ship currency and cost visibility
+
+Moving an exchange rate to another pair or start date can return a new ID. Save the replacement before deleting the original and report a partial save if removal fails. A CSV dry run can contain a numeric `counts.error` and individual row errors even on success. Read request errors only at the top level. Require a preview and explicit consent to skip invalid rows before applying a mixed file.
+
+Cost visibility uses the allocation editor’s cost centre paths. API ordering can place children before parents. Keep the selected IDs and editor open on save failure so the user can retry without rebuilding a scope.
+
+### Ship dashboard JSON
+
+Read widget options from `widget.config` and chart series from `spec.chart.series`. The graph title, notice and controls belong to `spec`. Both runtimes now resolve `jsonField` only on the object passed to it. A missing field must stay missing even when a nested object has the same key.
+
+### Ship date fields and budget recipients
+
+A macOS date input displays the current locale’s short date order. Its handler receives a calendar day in YYYY-MM-DD form or an empty value. Option–Down Arrow opens the calendar. Direct ISO input is also accepted. Keep both the editor and its calendar button in the comparison capture when changing native field layout.
+
+In the budget dialog, both Enter and Add resolve an organization member’s email to a member ID. The domain policy still applies to additional addresses. The scene fixture tests a forecast threshold alongside an actual-spend threshold and verifies the submitted recipient lists.
+
+### Ship budget scope
+
+The desktop and browser budget editors use the Ship parser and formatter in `ship/packages/ui/src/components/dashboard/query/`. Keep the structured rows intact while editing invalid text. A pending or failed parse blocks Save and switching to Rows. Only the latest input can replace the parsed rows. The native worker requires Bun and the workspace source. The web manifest bundles the same synchronous parser through `web_tasks`. Browser builds cannot run arbitrary local task files or interactive sessions. Run `ship/scripts/check-web-budget.cjs` with Electron after rebuilding the workspace to test browser editing and submission with local data.
+
+A saved filter ID is combined with inline filters. Creating a saved filter moves its rows into the named filter and clears the inline list after the server returns its ID. Removing the reference leaves the saved filter intact. Preserve values as arrays throughout, including a single label containing a comma and operators with no values such as IS SET.

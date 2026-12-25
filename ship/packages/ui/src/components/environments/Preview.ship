@@ -1,0 +1,54 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { hasChoice, toggleChoice } from "../services/form"
+
+export func Preview(data: string, chosen: string, busy: bool, choose: (next: string) => void) {
+    draft := jsonField(data,"draft")
+    skipped := jsonSubArray(draft,"skipped")
+    parameters := jsonSubArray(draft,"suggestedParameters")
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col">
+                <h4 class="text-sm font-medium">{jsonField(data,"summary")}</h4>
+                <div class="mt-2 flex flex-col gap-1">
+                    {jsonSubArray(data,"rows").map((member) => (
+                        <div class="rounded-lg border border-border bg-surface px-3 py-2 text-xs flex items-center">
+                            <span>{jsonField(member,"name")}</span>
+                            <span class="text-on-surface-faint">{jsonField(member,"description")}</span>
+                        </div>
+                    ))}
+                </div>
+            </div>
+            {skipped.length > 0 ? (
+                <div class="flex flex-col gap-1">
+                    <h4 class="text-sm font-medium text-warning">{"" + skipped.length + " skipped"}</h4>
+                    {skipped.map((row) => (
+                        <p class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"displayName") + ": " + jsonField(row,"reason")}</p>
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex flex-col">
+                <h4 class="text-sm font-medium">What should vary?</h4>
+                <p class="text-xs text-on-surface-faint whitespace-normal">Checked fields become parameters you set at instantiation. Everything else is captured as-is.</p>
+                {parameters.length == 0 ? (
+                    <p class="mt-2 text-xs text-on-surface-faint whitespace-normal">{"Nothing here looks configurable; these resources will be reproduced exactly."}</p>
+                ) : (
+                    <div class="mt-2 flex flex-col gap-1">
+                        {parameters.map((parameter,i) => (
+                            <div class="flex items-center gap-2 text-xs">
+                                <input type="checkbox" id={"capture-vary-" + i} ariaLabel={jsonField(parameter,"label")} disabled={busy}
+                                    checked={hasChoice(jsonArrayItems(chosen),jsonField(parameter,"key"))}
+                                    onChange={(v: bool) => {
+                                        items := jsonArrayItems(chosen)
+                                        key := jsonField(parameter,"key")
+                                        if v != hasChoice(items,key) { choose(toggleChoice(items,key)) }
+                                    }} />
+                                <label htmlFor={"capture-vary-" + i}>{jsonField(parameter,"label")}</label>
+                                <label htmlFor={"capture-vary-" + i} class="text-on-surface-faint">{"(currently " + jsonField(parameter,"defaultValue") + ")"}</label>
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

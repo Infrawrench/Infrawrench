@@ -1,0 +1,15 @@
+func serviceTab(active: bool) string {
+    return active ? "px-3 py-1 rounded-lg text-sm bg-surface-raised shadow-card text-on-surface border border-border" : "px-3 py-1 rounded-lg text-sm text-on-surface-secondary hover:text-on-surface"
+}
+
+export func ServiceNav(scorecards: bool, open: (path: string, title: string) => void) {
+    return (
+        <div class="flex items-center gap-3 shrink-0">
+            <h1 class="text-base font-semibold text-on-surface">Services</h1>
+            <div class="flex items-center gap-1" role="group" ariaLabel="View">
+                <button ariaPressed={!scorecards} class={serviceTab(!scorecards)} onClick={() => { open("/services","Services") }}>Services</button>
+                <button ariaPressed={scorecards} class={serviceTab(scorecards)} onClick={() => { open("/services?view=scorecards","Services") }}>Scorecards</button>
+            </div>
+        </div>
+    )
+}

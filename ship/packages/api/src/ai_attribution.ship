@@ -1,0 +1,548 @@
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { max, min } from "std/math"
+import { join, startsWith, substring, toUpper } from "std/str"
+import { isoFromMillis } from "std/time"
+import { normalizeAiModel, normalizeAiProvider } from "@infrawrench/ship-plugin-base"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf } from "./auth"
+import { CostView, readSplits, tagsHash } from "./cost_rows"
+import { Outcome, broken, done, findRows, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+
+// Who the AI spend was for. The bill says what a day cost; a gateway's request
+// log says who called. Each billed row is divided between callers by what their
+// requests would cost at list price, or by tokens where no price is known. A
+// division never makes or loses money: what the logs don't explain is a row of
+// its own.
+
+const DAY = 86400000
+const UNATTRIBUTED = "(unattributed)"
+const NOT_SET = "(not set)"
+const PROVIDER = "ai:provider"
+const MODEL = "ai:model"
+const TOKEN_TYPE = "ai:token_type"
+const TYPES = ["input", "output", "cache_read", "cache_write", "reasoning"]
+
+export struct Dimension {
+    key: string
+    metadataKeys: string[]
+}
+
+// ---------------------------------------------------------------------------
+// Dividing a day
+// ---------------------------------------------------------------------------
+
+// Billed rows for one provider, model, kind of token and currency.
+struct Group {
+    key: string
+    provider: string
+    model: string
+    tokenType: string
+    currency: string
+    billed: number
+    rows: Json[]
+    shares: Share[]
+}
+
+// One caller's requests that a group's bill paid for.
+struct Share {
+    request: Json
+    fraction: number
+    callers: Json
+}
+
+struct SourceDay {
+    requests: number
+    matched: number
+    ambiguous: number
+    unmatched: number
+    attributed: Json
+    billed: Json
+    groups: string[]
+}
+
+export struct Divided {
+    rows: Json[]
+    sources: Dict<SourceDay>
+    providers: Json[]
+}
+
+func tokensOf(request: Json, kind: string) number {
+    column := kind == "cache_read" ? "cache_read_tokens" : (kind == "cache_write" ? "cache_write_tokens" : kind + "_tokens")
+    return max(0, request.num(column))
+}
+
+// What a million tokens of a kind cost.
+func rateOf(rates: Json, kind: string) number {
+    if kind == "cache_read" { return rates.get("cacheRead").present() ? rates.num("cacheRead") : rates.num("input") }
+    if kind == "cache_write" { return rates.get("cacheWrite").present() ? rates.num("cacheWrite") : rates.num("input") }
+    if kind == "reasoning" { return rates.get("reasoning").present() ? rates.num("reasoning") : rates.num("output") }
+    return rates.num(kind)
+}
+
+// The shape nearly every price list has, for when there is no price.
+func weightOf(kind: string) number { return kind == "input" ? 1 : (kind == "cache_read" ? 0.1 : (kind == "cache_write" ? 1.25 : 4)) }
+
+func callersOf(metadata: Json, dimensions: Dimension[]) Json {
+    var out = Json {}
+    for d in dimensions {
+        var value = NOT_SET
+        for key in d.metadataKeys {
+            if metadata.text(key) != "" {
+                value = metadata.text(key)
+                break
+            }
+        }
+        out = out.set("caller:" + d.key, jsonValue(value))
+    }
+    return out
+}
+
+func callerKey(callers: Json) string {
+    var parts: string[] = []
+    for key in sorted(callers.keys(), compareText) { parts.push(key + "\u0001" + callers.text(key)) }
+    return join(parts, "\u0002")
+}
+
+func plus(totals: Json, currency: string, amount: number) Json { return totals.set(currency, jsonValue(totals.num(currency) + amount)) }
+
+struct Target {
+    model: string
+    fraction: number
+}
+
+struct Matched {
+    targets: Target[]
+    ambiguous: bool
+}
+
+// The billed models a request can have been. One that fits several is divided
+// between them by what each was billed.
+func targetsOf(model: string, known: Json, providerLevel: bool) Matched {
+    if known.get(model).exists() { return Matched { targets: [Target { model, fraction: 1 }], ambiguous: false } }
+    var near: string[] = []
+    var total = 0
+    for name in known.keys() {
+        if startsWith(name, model + "-") || startsWith(model, name + "-") {
+            near.push(name)
+            total = total + known.num(name)
+        }
+    }
+    var targets: Target[] = []
+    for name in near { targets.push(Target { model: name, fraction: near.length == 1 ? 1 : (total > 0 ? known.num(name) / total : 1 / near.length) }) }
+    if near.length == 0 && providerLevel { targets.push(Target { model: "", fraction: 1 }) }
+    return Matched { targets, ambiguous: near.length > 1 }
+}
+
+// `billed` are rows of cost_daily, `requests` rows of ai_request_daily, and
+// `cards` price lists by provider.
+export func divideDay(billed: Json[], requests: Json[], dimensions: Dimension[], cards: Dict<Json>) Divided {
+    var groups: Group[] = []
+    places := dict<number>()
+    known := dict<Json>()
+    providerLevel := dict<bool>()
+    for row in billed {
+        tags := row.get("tags")
+        provider := normalizeAiProvider(tags.text(PROVIDER))
+        if provider == "" { continue }
+        model := tags.text(MODEL) != "" ? normalizeAiModel(tags.text(MODEL)) : ""
+        key := join([provider, model, tags.text(TOKEN_TYPE), row.text("currency")], "\u0000")
+        if !places.has(key) {
+            places.put(key, groups.length)
+            groups.push(Group { key, provider, model, tokenType: tags.text(TOKEN_TYPE), currency: row.text("currency"), billed: 0, rows: [], shares: [] })
+        }
+        group := groups[places.getOr(key, 0)]
+        group.billed = group.billed + row.num("amount")
+        group.rows.push(row)
+    }
+    for group in groups {
+        if group.model == "" {
+            providerLevel.put(group.provider, true)
+        } else {
+            known.put(group.provider, plus(known.getOr(group.provider, Json {}), group.model, group.billed < 0 ? -group.billed : group.billed))
+        }
+    }
+
+    sources := dict<SourceDay>()
+    for request in requests {
+        sourceId := request.text("source_id")
+        if !sources.has(sourceId) { sources.put(sourceId, noSource()) }
+        said := sources.getOr(sourceId, noSource())
+        count := request.num("requests")
+        said.requests = said.requests + count
+        provider := normalizeAiProvider(request.text("provider"))
+        fit := targetsOf(normalizeAiModel(request.text("model")), known.getOr(provider, Json {}), providerLevel.has(provider))
+        if fit.targets.length == 0 {
+            said.unmatched = said.unmatched + count
+            continue
+        }
+        said.matched = said.matched + count
+        if fit.ambiguous { said.ambiguous = said.ambiguous + count }
+        callers := callersOf(request.get("metadata"), dimensions)
+        for group in groups {
+            if group.provider != provider { continue }
+            for target in fit.targets {
+                if target.model != group.model { continue }
+                group.shares.push(Share { request, fraction: target.fraction, callers })
+                if !includes(said.groups, group.key) { said.groups.push(group.key) }
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    totals := dict<Json>()
+    for group in groups { divideGroup(group, dimensions, cards.getOr(group.provider, Json {}), sources, rows, totals) }
+    for sourceId in sources.keys() {
+        said := sources.getOr(sourceId, noSource())
+        for key in said.groups {
+            group := groups[places.getOr(key, 0)]
+            said.billed = plus(said.billed, group.currency, group.billed)
+        }
+    }
+    return Divided { rows, sources, providers: totals.values() }
+}
+
+func noSource() SourceDay { return SourceDay { requests: 0, matched: 0, ambiguous: 0, unmatched: 0, attributed: Json {}, billed: Json {}, groups: [] } }
+
+func divideGroup(group: Group, dimensions: Dimension[], card: Json, sources: Dict<SourceDay>, rows: Json[], totals: Dict<Json>) void {
+    kinds := group.tokenType != "" ? [group.tokenType] : TYPES
+    var costs: number[] = []
+    var weights: number[] = []
+    var priced = group.shares.length > 0
+    var allCost = 0
+    var allWeight = 0
+    for share in group.shares {
+        request := share.request
+        rates := card.get("models").get(group.model != "" ? group.model : normalizeAiModel(request.text("model")))
+        var cost = 0
+        var weight = 0
+        for kind in kinds { weight = weight + tokensOf(request, kind) * weightOf(kind) }
+        if rates.present() && toUpper(card.text("currency")) == toUpper(group.currency) {
+            for kind in kinds { cost = cost + tokensOf(request, kind) * rateOf(rates, kind) / 1000000 }
+        } else if group.tokenType == "" && request.num("reported_cost_known") != 0 && toUpper(request.text("reported_currency") != "" ? request.text("reported_currency") : "USD") == toUpper(group.currency) {
+            cost = request.num("reported_cost")
+        } else {
+            priced = false
+        }
+        costs.push(cost * share.fraction)
+        weights.push(weight * share.fraction)
+        allCost = allCost + cost * share.fraction
+        allWeight = allWeight + weight * share.fraction
+    }
+
+    // Logs that explain 40 of a bill of 100 account for 40, not for all of it.
+    // Without a price there is nothing to compare, so the whole bill is divided.
+    byPrice := priced && allCost > 0 && group.billed > 0
+    whole := byPrice ? allCost : allWeight
+    scale := whole <= 0 ? 0 : (byPrice ? min(1, group.billed / allCost) : group.billed / allWeight)
+    amounts := dict<number>()
+    callers := dict<Json>()
+    var attributed = 0
+    var i = 0
+    for share in group.shares {
+        amount := (byPrice ? costs[i] : weights[i]) * scale
+        i = i + 1
+        if amount == 0 { continue }
+        key := callerKey(share.callers)
+        callers.put(key, share.callers)
+        amounts.put(key, amounts.getOr(key, 0) + amount)
+        said := sources.getOr(share.request.text("source_id"), noSource())
+        said.attributed = plus(said.attributed, group.currency, amount)
+        attributed = attributed + amount
+    }
+
+    var tags: Json[] = []
+    var fractions: number[] = []
+    var rest = 1
+    if group.billed != 0 {
+        for key in amounts.keys() {
+            fraction := amounts.getOr(key, 0) / group.billed
+            tags.push(callers.getOr(key, Json {}))
+            fractions.push(fraction)
+            rest = rest - fraction
+        }
+    }
+    if rest > 0.000000000001 || rest < -0.000000000001 {
+        var nobody = Json {}
+        for d in dimensions { nobody = nobody.set("caller:" + d.key, jsonValue(UNATTRIBUTED)) }
+        tags.push(nobody)
+        fractions.push(rest)
+    }
+    for row in group.rows {
+        for n := 0; n < tags.length; n++ {
+            rows.push(row.merge(Json {
+                tags: row.get("tags").merge(tags[n]), amount: row.num("amount") * fractions[n], usage_amount: row.num("usage_amount") * fractions[n],
+                amortized_amount: row.num("amortized_amount") * fractions[n]
+            }))
+        }
+    }
+    key := group.provider + "\u0000" + group.currency
+    total := totals.getOr(key, Json { provider: group.provider, currency: group.currency, billed: 0, attributed: 0 })
+    totals.put(key, total.merge(Json { billed: total.num("billed") + group.billed, attributed: total.num("attributed") + attributed }))
+}
+
+// ---------------------------------------------------------------------------
+// A run
+// ---------------------------------------------------------------------------
+
+func dimensionsIn(rows: Json[]) Dimension[] {
+    var out: Dimension[] = []
+    for row in rows {
+        out.push(Dimension { key: row.text("key"), metadataKeys: stringsOf(jsonColumn(row, "metadata_keys")) })
+    }
+    return out
+}
+
+func priceLists(services: ApiServices) Dict<Json> {
+    out := dict<Json>()
+    for plugin in (services.plugins ?? installedPlugins()).values() {
+        card := plugin.manifest.get("aiModelRates")
+        if card.present() { out.put(card.text("provider"), card) }
+    }
+    return out
+}
+
+func withJson(rows: Json[], column: string) Json[] {
+    var out: Json[] = []
+    for row in rows { out.push(row.set(column, row.get(column).present() ? jsonColumn(row, column) : Json {})) }
+    return out
+}
+
+const BILLED = "SELECT account_id, plugin_id, CAST(day AS TEXT) AS day, service, region, resource_id, tags, currency, amount, usage_amount, usage_unit, charge_type, amortized_amount, amortized_reported, commitment_id FROM cost_daily WHERE organization_id = $1 AND day = $2 AND tags->>'ai:provider' IS NOT NULL"
+// Every collection of a day is kept, and only the last one counts.
+const REQUESTS = "SELECT source_id, provider, model, metadata, CAST(requests AS double precision) AS requests, CAST(input_tokens AS double precision) AS input_tokens, CAST(output_tokens AS double precision) AS output_tokens, CAST(cache_read_tokens AS double precision) AS cache_read_tokens, CAST(cache_write_tokens AS double precision) AS cache_write_tokens, CAST(reasoning_tokens AS double precision) AS reasoning_tokens, reported_cost, reported_cost_known, reported_currency FROM ai_request_daily a WHERE organization_id = $1 AND day = $2 AND source_id IN (SELECT id FROM ai_request_sources WHERE organization_id = $1 AND enabled = true) AND collected_at = (SELECT MAX(b.collected_at) FROM ai_request_daily b WHERE b.organization_id = $1 AND b.day = $2 AND b.source_id = a.source_id)"
+const DIVISION = "organization_id, account_id, plugin_id, day, service, region, resource_id, tags, tags_hash, currency, amount, usage_amount, usage_unit, charge_type, amortized_amount, amortized_reported, commitment_id, run_at"
+
+func insertDivision(batch: Batch, orgId: string, at: Json, rows: Json[]) void {
+    for start := 0; start < rows.length; start += 200 {
+        var groups: string[] = []
+        var args: Json[] = []
+        for row in slice(rows, start, min(rows.length, start + 200)) {
+            var marks: string[] = []
+            for value in [
+                jsonValue(orgId), row.get("account_id"), row.get("plugin_id"), jsonValue(substring(row.text("day"), 0, 10)), row.get("service"), row.get("region"), row.get("resource_id"),
+                jsonValue(row.get("tags").encode()), jsonValue(tagsHash(row.get("tags"), row.text("charge_type"), row.text("commitment_id"))), row.get("currency"),
+                row.get("amount"), row.get("usage_amount"), row.get("usage_unit"), row.get("charge_type"), row.get("amortized_amount"), row.get("amortized_reported"), row.get("commitment_id"), at
+            ] {
+                args.push(value)
+                marks.push("$" + args.length)
+            }
+            groups.push("(" + join(marks, ", ") + ")")
+        }
+        changeIn(batch, "INSERT INTO ai_cost_attributed (" + DIVISION + ") VALUES " + join(groups, ", "), args)
+    }
+}
+
+// Divide one day again. Returns what went wrong, or nothing.
+func attributeDay(services: ApiServices, orgId: string, day: string) string {
+    db := services.db
+    args := [jsonValue(orgId), jsonValue(day)]
+    billed := findRows(db, BILLED, args)
+    requests := findRows(db, REQUESTS, args)
+    sources := findRows(db, "SELECT id FROM ai_request_sources WHERE organization_id = $1 AND enabled = true ORDER BY created_at, id", [jsonValue(orgId)])
+    mapped := findRows(db, "SELECT key, metadata_keys FROM ai_attribution_dimensions WHERE organization_id = $1 ORDER BY created_at, id", [jsonValue(orgId)])
+    for read in [billed, requests, sources, mapped] { if read.problem != "" { return read.problem } }
+    divided := divideDay(withJson(billed.rows, "tags"), withJson(requests.rows, "metadata"), dimensionsIn(mapped.rows), priceLists(services))
+    at := jsonValue(isoFromMillis(currentMillis(services)))
+    return together(db, (batch: Batch) => {
+        takeTurn(batch, "ai-attribution:" + orgId)
+        kept := rowsIn(batch, "SELECT collections FROM ai_attribution_days WHERE organization_id = $1 AND day = $2", args)
+        collections := kept.length > 0 ? jsonColumn(kept[0], "collections") : Json {}
+        var said = Json {}
+        for source in sources.rows {
+            id := source.text("id")
+            collected := collections.get(id)
+            if !divided.sources.has(id) && !collected.present() { continue }
+            s := divided.sources.getOr(id, noSource())
+            said = said.set(id, Json {
+                requests: s.requests, matchedRequests: s.matched, ambiguousRequests: s.ambiguous, unmatchedRequests: s.unmatched,
+                skippedRecords: collected.num("skipped"), degraded: collected.flag("degraded"), truncated: collected.flag("truncated"), attributed: s.attributed, billed: s.billed
+            })
+        }
+        insertDivision(batch, orgId, at, divided.rows)
+        changeIn(
+            batch, "INSERT INTO ai_attribution_days (organization_id, day, run_at, sources, providers) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (organization_id, day) DO UPDATE SET run_at = excluded.run_at, sources = excluded.sources, providers = excluded.providers",
+            [jsonValue(orgId), jsonValue(day), at, jsonValue(said.encode()), jsonValue(jsonValue(divided.providers).encode())]
+        )
+    })
+}
+
+// A day that fails does not stop the others.
+export func attributeDays(services: ApiServices, orgId: string, days: string[]) void {
+    var seen: string[] = []
+    for day in sorted(days, compareText) {
+        if includes(seen, day) { continue }
+        seen.push(day)
+        problem := attributeDay(services, orgId, day)
+        if problem != "" { eprintln("[ai] dividing " + day + " of " + orgId + " failed: " + problem) }
+    }
+}
+
+// How reading a source's day went, for the next run to report.
+export func noteCollection(services: ApiServices, orgId: string, day: string, sourceId: string, how: Json) string {
+    return together(services.db, (batch: Batch) => {
+        takeTurn(batch, "ai-attribution:" + orgId)
+        kept := rowsIn(batch, "SELECT collections FROM ai_attribution_days WHERE organization_id = $1 AND day = $2", [jsonValue(orgId), jsonValue(day)])
+        all := (kept.length > 0 ? jsonColumn(kept[0], "collections") : Json {}).set(sourceId, how)
+        changeIn(
+            batch, "INSERT INTO ai_attribution_days (organization_id, day, collections) VALUES ($1, $2, $3) ON CONFLICT (organization_id, day) DO UPDATE SET collections = excluded.collections",
+            [jsonValue(orgId), jsonValue(day), jsonValue(all.encode())]
+        )
+    })
+}
+
+const lastRun = dict<number>()
+
+// After costs were read: a provider may have changed the last few days. An
+// organization's accounts are read one at a time, so not after every one.
+export func attributeAfterCosts(services: ApiServices, orgId: string) void {
+    now := currentMillis(services)
+    if now - lastRun.getOr(orgId, 0) < 1800000 { return }
+    if rowsOrLog(services.db, "[ai] sources", "SELECT id FROM ai_request_sources WHERE organization_id = $1 LIMIT 1", [jsonValue(orgId)]).length == 0 { return }
+    lastRun.put(orgId, now)
+    var days: string[] = []
+    for i := 1; i <= 4; i++ { days.push(substring(isoFromMillis(now - i * DAY), 0, 10)) }
+    attributeDays(services, orgId, days)
+}
+
+// ---------------------------------------------------------------------------
+// What it came to
+// ---------------------------------------------------------------------------
+
+func noStats(id: string, name: string) Json {
+    return Json {
+        sourceId: id, name, days: 0, requests: 0, matchedRequests: 0, ambiguousRequests: 0, unmatchedRequests: 0, skippedRecords: 0,
+        currency: null, attributedAmount: 0, billedAmount: 0, coveragePercent: null, degradedDays: 0, truncatedDays: 0
+    }
+}
+
+func addAll(into: Json, more: Json) Json {
+    var out = into
+    for code in more.keys() { out = plus(out, code, more.num(code)) }
+    return out
+}
+
+export func attributionStats(view: CostView, fromDay: string, toDay: string) Outcome {
+    days := findRows(view.db, "SELECT run_at, sources, providers FROM ai_attribution_days WHERE organization_id = $1 AND day >= $2 AND day <= $3 ORDER BY day", [jsonValue(view.orgId), jsonValue(fromDay), jsonValue(toDay)])
+    if days.problem != "" { return broken("[ai] days", days.problem) }
+    named := findRows(view.db, "SELECT id, name FROM ai_request_sources WHERE organization_id = $1 ORDER BY created_at, id", [jsonValue(view.orgId)])
+    if named.problem != "" { return broken("[ai] sources", named.problem) }
+    names := dict<string>()
+    for row in named.rows { names.put(row.text("id"), row.text("name")) }
+
+    var attributedDays = 0
+    stats := dict<Json>()
+    attributed := dict<Json>()
+    billed := dict<Json>()
+    providers := dict<Json>()
+    for day in days.rows {
+        if day.get("run_at").present() { attributedDays = attributedDays + 1 }
+        said := jsonColumn(day, "sources")
+        for id in said.keys() {
+            s := said.get(id)
+            var row = stats.getOr(id, noStats(id, names.getOr(id, id)))
+            for field in ["requests", "matchedRequests", "ambiguousRequests", "unmatchedRequests", "skippedRecords"] { row = row.set(field, jsonValue(row.num(field) + s.num(field))) }
+            stats.put(id, row.merge(Json { days: row.num("days") + 1, degradedDays: row.num("degradedDays") + (s.flag("degraded") ? 1 : 0), truncatedDays: row.num("truncatedDays") + (s.flag("truncated") ? 1 : 0) }))
+            attributed.put(id, addAll(attributed.getOr(id, Json {}), s.get("attributed")))
+            billed.put(id, addAll(billed.getOr(id, Json {}), s.get("billed")))
+        }
+        for p in jsonColumn(day, "providers").list() {
+            key := p.text("provider") + "\u0000" + p.text("currency")
+            row := providers.getOr(key, Json { provider: p.get("provider"), currency: p.get("currency"), billedAmount: 0, attributedAmount: 0, unattributedAmount: 0 })
+            all := row.num("billedAmount") + p.num("billed")
+            known := row.num("attributedAmount") + p.num("attributed")
+            providers.put(key, row.merge(Json { billedAmount: all, attributedAmount: known, unattributedAmount: all - known }))
+        }
+    }
+
+    // A day's record is the whole organization's money, with nothing in it to
+    // hold against a limit. Someone with one gets the counts only.
+    limited := view.layers.length > 0
+    var sources: Json[] = []
+    for id in stats.keys() {
+        row := stats.getOr(id, Json {})
+        mine := attributed.getOr(id, Json {})
+        bill := billed.getOr(id, Json {})
+        // In the currency most of the bill is in.
+        codes := sorted(bill.keys(), (a: string, b: string) => size(bill.num(b)) - size(bill.num(a)))
+        currency := codes.length > 0 ? codes[0] : (mine.keys().length > 0 ? mine.keys()[0] : "")
+        if limited || currency == "" {
+            sources.push(row)
+        } else {
+            sources.push(row.merge(Json { currency, attributedAmount: mine.num(currency), billedAmount: bill.num(currency), coveragePercent: bill.num(currency) > 0 ? jsonValue(mine.num(currency) / bill.num(currency) * 100) : jsonValue(null) }))
+        }
+    }
+    for id in names.keys() { if !stats.has(id) { sources.push(noStats(id, names.getOr(id, id))) } }
+    var none: Json[] = []
+    return done(Json {
+        "from": fromDay, to: toDay, sources, providers: limited ? none : sorted(providers.values(), (a: Json, b: Json) => b.num("billedAmount") - a.num("billedAmount")), attributedDays
+    })
+}
+
+func size(n: number) number { return n < 0 ? -n : n }
+
+export func spendByCaller(view: CostView, dimension: string, fromDay: string, toDay: string) Outcome {
+    tagKey := "caller:" + dimension
+    read := readSplits(view, fromDay, toDay)
+    if read.problem != "" { return broken("[ai] spend", read.problem) }
+    totals := dict<Json>()
+    for row in read.rows {
+        value := row.get("tags").text(tagKey)
+        key := value + "\u0000" + row.text("currency")
+        before := totals.getOr(key, Json { value, currency: row.get("currency"), amount: 0 })
+        totals.put(key, before.set("amount", jsonValue(before.num("amount") + row.num("amount"))))
+    }
+    rows := sorted(totals.values(), (a: Json, b: Json) => a.num("amount") != b.num("amount") ? b.num("amount") - a.num("amount") : compareText(a.text("value"), b.text("value")))
+    return done(Json { "from": fromDay, to: toDay, dimension, tagKey, rows: slice(rows, 0, min(rows.length, 100)) })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { round } from "std/math"
+
+    func bill(model: string, amount: number) Json {
+        return Json { currency: "USD", amount, usage_amount: 10, amortized_amount: amount, tags: Json { "ai:provider": "openai", "ai:model": model } }
+    }
+
+    func log(model: string, team: string, tokens: number) Json {
+        return Json { source_id: "s", provider: "openai", model, requests: 1, input_tokens: tokens, metadata: team != "" ? Json { team } : Json {} }
+    }
+
+    // "team=amount", in the order of the rows.
+    func split(divided: Divided) string {
+        var out: string[] = []
+        for row in divided.rows { out.push(row.get("tags").text("caller:team") + "=" + round(row.num("amount") * 1000) / 1000) }
+        return join(out, " ")
+    }
+
+    func cards() Dict<Json> {
+        out := dict<Json>()
+        out.put("openai", Json { provider: "openai", currency: "USD", models: Json { "gpt-5": Json { input: 10, output: 40 } } })
+        return out
+    }
+
+    [test]
+    func money_is_neither_made_nor_lost() {
+        teams := [Dimension { key: "team", metadataKeys: ["team"] }]
+        // At list price the logs account for 40 of the 100, and no more.
+        assertEq(split(divideDay([bill("gpt-5", 100)], [log("gpt-5", "a", 3000000), log("gpt-5", "", 1000000)], teams, cards())), "a=30 (not set)=10 (unattributed)=60")
+        // Discounts make a bill smaller than the list price.
+        assertEq(split(divideDay([bill("gpt-5", 20)], [log("gpt-5", "a", 3000000), log("gpt-5", "b", 1000000)], teams, cards())), "a=15 b=5")
+        // No price known: by tokens, all of it.
+        assertEq(split(divideDay([bill("new", 100)], [log("new", "a", 3), log("new", "b", 1)], teams, cards())), "a=75 b=25")
+        assertEq(split(divideDay([bill("gpt-5", 100)], [], teams, cards())), "(unattributed)=100")
+    }
+
+    [test]
+    func a_name_that_fits_two_models_goes_to_both_by_what_they_cost() {
+        teams := [Dimension { key: "team", metadataKeys: ["team"] }]
+        divided := divideDay([bill("new-small", 30), bill("new-large", 10)], [log("new", "a", 4), log("other", "a", 4)], teams, cards())
+        assertEq(split(divided), "a=30 a=10")
+        said := divided.sources.getOr("s", noSource())
+        assertEq([said.requests, said.matched, said.ambiguous, said.unmatched], [2, 1, 1, 1])
+    }
+}

@@ -1,0 +1,153 @@
+import { includes } from "std/collections"
+import { join, toLower, split } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dateLabel, strings, textOr } from "../../records"
+import { secondary } from "../styles"
+import { pushOptions, Notice } from "./Common"
+
+export func mutedTriggers(muted: string[], trigger: string, enabled: bool) string[] {
+    if includes(muted,trigger) != enabled { return muted }
+    var next: string[] = []
+    for item in muted { if item != trigger { next.push(item) } }
+    if !enabled { next.push(trigger) }
+    return next
+}
+
+func pushSummary(person: Json) string {
+    muted := strings(person.rows("mutedTriggers"))
+    var summary: string[] = []
+    for option in pushOptions() {
+        fields := split(option,"|")
+        if includes(muted,fields[0]) { summary.push(toLower(fields[1])) }
+    }
+    return "" + person.rows("devices").length + " device(s) · " + (summary.length == 0 ? "all triggers on" : summary.length == pushOptions().length ? "all triggers off" : "muted: " + join(summary,", "))
+}
+
+export func MobileChannels(data: Json, feedback: Json, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    muted := strings(data.get("/push/preferences").rows("mutedTriggers"))
+    devices := data.rows("/api/push/devices")
+    roster := data.rows("/push/recipients")
+    busy := feedback.text("pending") != ""
+    return (
+        <div class="flex flex-col gap-4 min-w-0 w-full">
+            <h2 class="text-sm font-semibold text-on-surface-secondary">Your mobile notifications</h2>
+            <p class="text-xs text-on-surface-muted whitespace-normal">Push notifications go to the Infrawrench mobile app. Sign in on your phone to register a device; these toggles apply to this organization only.</p>
+            <div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-on-surface-secondary">
+                {pushOptions().map((option) => (
+                    <label class="flex items-center gap-2" htmlFor={"notify-push-" + split(option,"|")[0]}>
+                        <input type="checkbox" class="size-[13px] shrink-0" id={"notify-push-" + split(option,"|")[0]}
+                            ariaLabel={split(option,"|")[1]} disabled={busy} checked={!includes(muted,split(option,"|")[0])}
+                            onChange={(value: bool) => {
+                                if !busy {
+                                    next := mutedTriggers(muted,split(option,"|")[0],value)
+                                    onAction("PUT","/push/preferences",Json { mutedTriggers: next }.encode(),"")
+                                }
+                            }} />
+                        <span>{split(option,"|")[1]}</span>
+                    </label>
+                ))}
+            </div>
+            {devices.length == 0 ? <p class="text-sm text-on-surface-muted whitespace-normal">No devices registered. Sign in on the mobile app to enroll this account.</p> : (
+                <div class="flex flex-col">
+                    {devices.map((device) => (
+                        <div class="flex items-center justify-between py-2 text-sm">
+                            <div class="flex flex-col">
+                                <div class="flex gap-2 items-center">
+                                    <span class="text-on-surface-secondary">{textOr(device.text("deviceName"),device.text("platform") == "ios" ? "iPhone" : "Android device")}</span>
+                                    {device.flag("disabled") ? <span class="text-xs text-danger">(disabled)</span> : null}
+                                </div>
+                                <span class="text-xs text-on-surface-tertiary">{device.text("platform") + " · last seen " + dateLabel(device.text("lastSeenAt"),"date")}</span>
+                            </div>
+                            <button class="text-xs text-danger hover:text-danger-strong" disabled={busy || device.text("id") == ""} onClick={() => {
+                                onAction("DELETE","/api/push/devices/" + encodeUrlComponent(device.text("id")),"","")
+                            }}>Remove</button>
+                        </div>
+                    ))}
+                </div>
+            )}
+            {feedback.text("notice") != "" || feedback.text("error") != "" ? <Notice result={feedback} /> : null}
+            <div class="flex justify-end">
+                <button class={secondary()} disabled={busy || devices.length == 0} title={devices.length == 0 ? "Register a device on the mobile app first" : ""}
+                    onClick={() => { if devices.length > 0 && !busy { onAction("POST","/push/test","","") } }}>{feedback.text("pending") == "/push/test" ? "Sending..." : "Send test push"}</button>
+            </div>
+            {data.get("/push/recipients").present() ? (
+                <div class="flex flex-col gap-3 border-t border-border pt-5 mt-2">
+                    <h2 class="text-sm font-semibold text-on-surface-secondary">Members receiving push</h2>
+                    {roster.length == 0 ? <p class="text-sm text-on-surface-muted">No members have registered a mobile device yet.</p> : (
+                        roster.map((person) => (
+                            <div class="flex flex-col py-2">
+                                <span class="text-sm">{textOr(person.text("displayName"),person.text("email"))}</span>
+                                <span class="text-xs text-on-surface-muted whitespace-normal">{pushSummary(person)}</span>
+                            </div>
+                        ))
+                    )}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { slice } from "std/collections"
+
+    func expectedMuted(muted: string[], trigger: string, enabled: bool) string[] {
+        var result: string[] = []
+        var present = false
+        for item in muted {
+            if item == trigger {
+                present = true
+                if !enabled { result.push(item) }
+            } else {
+                result.push(item)
+            }
+        }
+        if !enabled && !present { result.push(trigger) }
+        return result
+    }
+
+    [test]
+    func push_catalog_and_on_off_toggles_agree_with_client_core_and_keep_unrelated_preferences() {
+        expectedOptions := [
+            "syncIncidents|Sync failures",
+            "budgetAlerts|Budgets",
+            "anomalyAlerts|Anomalies",
+            "costChangeAlerts|Cost changes",
+            "commitmentExpiryAlerts|Commitment expiry",
+            "commitmentIdleAlerts|Idle commitments",
+            "unitCostRegressionAlerts|Unit-cost alerts",
+            "savingsFindings|Savings findings",
+            "metricAlerts|Metric alerts",
+            "resourceDrift|Drift",
+            "workflowPages|Pages",
+            "providerIncidents|Provider incidents",
+            "expiryAlerts|Expiry",
+            "logMatchAlerts|Log matches",
+            "postureAlerts|Posture",
+            "leakedSecretAlerts|Leaked credentials",
+            "vulnerabilityAlerts|Vulnerabilities",
+            "probeAlerts|Probes",
+            "heartbeatAlerts|Heartbeats",
+            "sloAlerts|SLOs",
+            "scorecardAlerts|Scorecards",
+            "quotaAlerts|Quotas",
+            "extendedSupportAlerts|Extended support",
+            "incidentAlerts|Incidents"
+        ]
+        assertEq(pushOptions(), expectedOptions)
+
+        var pushable: string[] = []
+        for entry in expectedOptions { pushable.push(split(entry, "|")[0]) }
+        var emptyMuted: string[] = []
+        firstFour := slice(pushable, 0, 4)
+
+        for trigger in pushable {
+            for enabled in [false, true] {
+                assertEq(mutedTriggers(emptyMuted, trigger, enabled), expectedMuted(emptyMuted, trigger, enabled))
+                assertEq(mutedTriggers(firstFour, trigger, enabled), expectedMuted(firstFour, trigger, enabled))
+                assertEq(mutedTriggers(pushable, trigger, enabled), expectedMuted(pushable, trigger, enabled))
+            }
+        }
+    }
+}

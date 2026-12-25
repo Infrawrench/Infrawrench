@@ -1,0 +1,579 @@
+import { jsonValue, readJson } from "std/json"
+import { split, replace, contains, stripPrefix } from "std/str"
+import { testPattern } from "std/regex"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { dict, includes } from "std/collections"
+import { joinSubtitle, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, SqlHostServices, PluginClient, sqlOf } from "@infrawrench/ship-plugin-base/types"
+import { lendPostgres } from "./ci_credential"
+import { runSqlBusinessMetricSource } from "../mysql/business_metric"
+
+func visibleSchemaFilter() string {
+    return "schema_name NOT IN ('pg_catalog', 'information_schema') AND schema_name NOT LIKE 'pg_toast%' AND schema_name NOT LIKE 'pg_temp_%'"
+}
+
+func visibleTableSchemaFilter() string {
+    return "table_schema NOT IN ('pg_catalog', 'information_schema') AND table_schema NOT LIKE 'pg_toast%' AND table_schema NOT LIKE 'pg_temp_%'"
+}
+
+func sqlStringLiteral(value: string) string {
+    return "'" + replace(value, "'", "''") + "'"
+}
+
+func tableDisplayName(schemaName: string, tableName: string) string {
+    return schemaName == "public" ? tableName : schemaName + "." + tableName
+}
+
+func replyOutcome(reply: ClientReply) Json {
+    return match reply {
+        ClientReply.Ok(val) => Json { ok: true, value: val, error: "", status: 0 },
+        ClientReply.Void => Json { ok: true, value: null, error: "", status: 0 },
+        ClientReply.Err(msg, status) => Json { ok: false, value: null, error: msg, status },
+    }
+}
+
+func runSqlQuery(sql: SqlHostServices, queryStr: string) Json {
+    if sql.query == null {
+        return Json { ok: false, value: null, error: "PostgreSQL SQL service not available", status: 0 }
+    }
+    fn := sql.query
+    var emptyParams: Json[] = []
+    return replyOutcome(fn(queryStr, emptyParams))
+}
+
+func runSqlExecute(sql: SqlHostServices, stmt: string) Json {
+    if sql.execute == null {
+        return Json { ok: false, value: null, error: "PostgreSQL SQL service not available", status: 0 }
+    }
+    fn := sql.execute
+    var emptyParams: Json[] = []
+    return replyOutcome(fn(stmt, emptyParams))
+}
+
+func isCatalogRefused(msg: string, status: number) bool {
+    if testPattern("permission denied for database", "i", msg) { return false }
+    if status == 42501 { return true }
+    if contains(msg, "42501") { return true }
+    return testPattern("permission denied for (table|view|relation|schema)", "i", msg)
+}
+
+func connectionInfo(connectionString: string) Json {
+    var database = "postgres"
+    var host = "unknown"
+    parsed := resolveUrl(connectionString, "")
+    if parsed.kind() == "object" {
+        p := stripPrefix(parsed.text("path"), "/")
+        if p != "" { database = p }
+        h := parsed.text("hostname")
+        if h != "" { host = h }
+    }
+    return Json { database, host }
+}
+
+func hostFromConnectionString(connectionString: string, fallback: string) string {
+    parsed := resolveUrl(connectionString, "")
+    if parsed.kind() != "object" { return fallback }
+    return parsed.text("hostname")
+}
+
+func tailSegment(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length == 0 { return "" }
+    return parts[parts.length - 1]
+}
+
+func shortPgVersion(raw: string) string {
+    parts := split(raw, " ")
+    if parts.length == 0 { return "" }
+    if parts.length == 1 { return parts[0] }
+    return parts[0] + " " + parts[1]
+}
+
+func findSecretState(resource: Json, fieldKey: string) Json {
+    for st in resource.rows("secretStates") {
+        if st.text("fieldKey") == fieldKey { return st }
+    }
+    return jsonValue(null)
+}
+
+func fieldOrDefault(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    return v.asText()
+}
+
+func listDatabases(connectionString: string, sql: SqlHostServices, accountId: string, lookup: bool) Json {
+    timestamp := isoFromMillis(now())
+    if sql.query != null {
+        outcome := runSqlQuery(
+            sql,
+            "SELECT datname FROM pg_catalog.pg_database WHERE datistemplate = false ORDER BY datname"
+        )
+        if outcome.flag("ok") {
+            rowsJson := outcome.get("value")
+            if rowsJson.kind() != "array" {
+                return Json { ok: false, error: "Postgres plugin: pg_database query did not return a list" }
+            }
+            host := hostFromConnectionString(connectionString, "unknown")
+            var items: Json[] = []
+            for row in rowsJson.list() {
+                datname := row.text("datname")
+                items.push(Json {
+                    id: accountId + ":pg-database:" + datname,
+                    pluginId: "postgres",
+                    resourceTypeId: "pg-database",
+                    accountId,
+                    displayName: datname,
+                    fields: Json { host, database: datname },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            return Json { ok: true, items }
+        }
+        if !isCatalogRefused(outcome.text("error"), outcome.num("status")) {
+            return Json { ok: false, error: outcome.text("error") }
+        }
+        if !lookup && !reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: false, error: outcome.text("error") }
+        }
+    }
+
+    info := connectionInfo(connectionString)
+    db := info.text("database")
+    host := info.text("host")
+    return Json {
+        ok: true,
+        items: [Json {
+            id: accountId + ":pg-database:" + db,
+            pluginId: "postgres",
+            resourceTypeId: "pg-database",
+            accountId,
+            displayName: db,
+            fields: Json { host, database: db },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }]
+    }
+}
+
+func listSchemas(connectionString: string, sql: SqlHostServices, accountId: string, lookup: bool) Json {
+    timestamp := isoFromMillis(now())
+    info := connectionInfo(connectionString)
+    database := info.text("database")
+    host := info.text("host")
+
+    if sql.query != null {
+        outcome := runSqlQuery(
+            sql,
+            "SELECT schema_name\n           FROM information_schema.schemata\n           WHERE " + visibleSchemaFilter() + "\n           ORDER BY schema_name"
+        )
+        if outcome.flag("ok") {
+            rowsJson := outcome.get("value")
+            if rowsJson.kind() != "array" {
+                return Json { ok: false, error: "Postgres plugin: schemata query did not return a list" }
+            }
+            var items: Json[] = []
+            for row in rowsJson.list() {
+                sname := row.text("schema_name")
+                items.push(Json {
+                    id: accountId + ":pg-schema:" + sname,
+                    pluginId: "postgres",
+                    resourceTypeId: "pg-schema",
+                    accountId,
+                    displayName: sname,
+                    fields: Json { name: sname, database, host },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            return Json { ok: true, items }
+        }
+        if !isCatalogRefused(outcome.text("error"), outcome.num("status")) {
+            return Json { ok: false, error: outcome.text("error") }
+        }
+        if !lookup && !reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: false, error: outcome.text("error") }
+        }
+    }
+
+    return Json {
+        ok: true,
+        items: [Json {
+            id: accountId + ":pg-schema:public",
+            pluginId: "postgres",
+            resourceTypeId: "pg-schema",
+            accountId,
+            displayName: "public",
+            fields: Json { name: "public", database, host },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }]
+    }
+}
+
+func renderDetailView(connectionString: string, resource: Json) Json {
+    cs := findSecretState(resource, "connectionString")
+    hasConnection := connectionString != ""
+
+    var tables = jsonValue([])
+    tablesJson := resource.get("resolvedOutputs").text("__tables__")
+    if tablesJson != "" {
+        parsed := readJson(tablesJson)
+        if parsed.kind() == "array" { tables = parsed }
+    }
+
+    fields := resource.get("fields")
+    host := fieldOrDefault(fields, "host", "PostgreSQL")
+    hostDisplay := fieldOrDefault(fields, "host", "—")
+    dbDisplay := fieldOrDefault(fields, "database", "—")
+    dbSub := fields.get("database").present() && fields.get("database").kind() != "null"
+        ? fields.text("database")
+        : ""
+
+    connValue := cs.present() && cs.kind() == "object"
+        ? Json {
+            kind: "secret-placeholder",
+            fieldKey: "connectionString",
+            resolution: cs.get("resolution")
+        }
+        : jsonValue(hasConnection ? connectionString : "(not set)")
+
+    var sectionChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Host", value: hostDisplay },
+                Json { key: "Database", value: dbDisplay },
+                Json { key: "Connection String", value: connValue, sensitive: true }
+            ]
+        }
+    ]
+
+    if cs.present() && cs.kind() == "object" {
+        sectionChildren.push(Json {
+            kind: "action",
+            label: "Reroll Connection",
+            action: Json { type: "reroll-secret", fieldKey: "connectionString" }
+        })
+    } else if hasConnection {
+        sectionChildren.push(Json {
+            kind: "action",
+            label: "Reroll Connection",
+            action: Json {
+                type: "reroll-parent-output",
+                outputKey: "connectionString",
+                confirmMessage: "This will reset the upstream role password. Open connections may need to reconnect."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([host, dbSub]),
+        status: Json { kind: "status-dot", status: hasConnection ? "healthy" : "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Connection",
+                children: sectionChildren
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        sqlEditor: Json {
+            connectionStringOutputKey: "connectionString",
+            defaultQuery: "SELECT * FROM information_schema.tables WHERE table_schema = 'public' LIMIT 20;",
+            tables
+        }
+    }
+}
+
+export func createPostgresClient(credentials: Json, services: HostServices) PluginClient | null {
+    connectionString := credentials.text("connectionString")
+    caCert := credentials.text("caCert")
+    sql := sqlOf(services)
+
+    missingConnectionMsg := "PostgreSQL connection is not available yet. The parent resource hasn't published a reachable endpoint. Wait for it to come online, or check its IP and credentials."
+
+    listByType := (typeId: string, accountId: string, lookup: bool) => {
+        if typeId == "pg-database" {
+            return listDatabases(connectionString, sql, accountId, lookup)
+        }
+        if typeId == "pg-schema" {
+            return listSchemas(connectionString, sql, accountId, lookup)
+        }
+        return Json { ok: false, error: "Postgres plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("lendCiCredential", (args: Json[]) => {
+        if connectionString == "" { return ClientReply.Err(missingConnectionMsg, 0) }
+        req := args.length > 0 ? args[0] : Json {}
+        res := lendPostgres(connectionString, caCert, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("renderPeerPane", (args: Json[]) => {
+        if connectionString == "" { return ClientReply.Err(missingConnectionMsg, 0) }
+        context := args.length > 0 ? args[0] : Json {}
+        accountId := context.text("accountId")
+        host := hostFromConnectionString(connectionString, "")
+
+        var databases: Json[] = []
+        if sql.query != null {
+            outcome := runSqlQuery(
+                sql,
+                "SELECT datname FROM pg_catalog.pg_database WHERE datistemplate = false ORDER BY datname"
+            )
+            if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+            for row in outcome.get("value").list() {
+                datname := row.text("datname")
+                databases.push(Json {
+                    id: accountId + ":pg-database:" + datname,
+                    pluginId: "postgres",
+                    resourceTypeId: "pg-database",
+                    displayName: datname,
+                    subtitle: host,
+                    status: "healthy",
+                    fields: Json { host, database: datname }
+                })
+            }
+        }
+
+        var schemas: Json[] = []
+        if sql.query != null {
+            outcome := runSqlQuery(
+                sql,
+                "SELECT schema_name\n         FROM information_schema.schemata\n         WHERE " + visibleSchemaFilter() + "\n         ORDER BY schema_name"
+            )
+            if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+            for row in outcome.get("value").list() {
+                sname := row.text("schema_name")
+                schemas.push(Json {
+                    id: accountId + ":pg-schema:" + sname,
+                    pluginId: "postgres",
+                    resourceTypeId: "pg-schema",
+                    displayName: sname,
+                    status: "healthy",
+                    fields: Json { name: sname, host }
+                })
+            }
+        }
+
+        return ClientReply.Ok(Json {
+            resourceGroups: [
+                Json {
+                    title: "Databases (" + databases.length + ")",
+                    resourceTypeId: "pg-database",
+                    pluginId: "postgres",
+                    items: databases
+                },
+                Json {
+                    title: "Schemas (" + schemas.length + ")",
+                    resourceTypeId: "pg-schema",
+                    pluginId: "postgres",
+                    items: schemas
+                }
+            ]
+        })
+    })
+
+    capabilities.put("introspect", (_args: Json[]) => {
+        if sql.query == null { return ClientReply.Ok(jsonValue([])) }
+        tcFilter := replace(visibleTableSchemaFilter(), "table_schema", "tc.table_schema")
+
+        tRes := runSqlQuery(
+            sql,
+            "SELECT table_schema, table_name\n         FROM information_schema.tables\n         WHERE table_type = 'BASE TABLE' AND " + visibleTableSchemaFilter() + "\n         ORDER BY table_schema, table_name"
+        )
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        cRes := runSqlQuery(
+            sql,
+            "SELECT table_schema, table_name, column_name, data_type\n         FROM information_schema.columns\n         WHERE " + visibleTableSchemaFilter() + "\n         ORDER BY table_schema, table_name, ordinal_position"
+        )
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+        pRes := runSqlQuery(
+            sql,
+            "SELECT kcu.table_schema, kcu.table_name, kcu.column_name\n         FROM information_schema.table_constraints tc\n         JOIN information_schema.key_column_usage kcu\n           ON tc.constraint_catalog = kcu.constraint_catalog\n          AND tc.constraint_schema = kcu.constraint_schema\n          AND tc.constraint_name = kcu.constraint_name\n         WHERE tc.constraint_type = 'PRIMARY KEY' AND " + tcFilter + "\n         ORDER BY kcu.table_schema, kcu.table_name, kcu.ordinal_position"
+        )
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+
+        colsByTable := dict<Json[]>()
+        for col in cRes.get("value").list() {
+            key := tableDisplayName(col.text("table_schema"), col.text("table_name"))
+            var list = colsByTable.getOr(key, [])
+            list.push(Json { name: col.text("column_name"), type: col.text("data_type") })
+            colsByTable.put(key, list)
+        }
+        pksByTable := dict<string[]>()
+        for pk in pRes.get("value").list() {
+            key := tableDisplayName(pk.text("table_schema"), pk.text("table_name"))
+            var list = pksByTable.getOr(key, [])
+            list.push(pk.text("column_name"))
+            pksByTable.put(key, list)
+        }
+
+        var tables: Json[] = []
+        for t in tRes.get("value").list() {
+            name := tableDisplayName(t.text("table_schema"), t.text("table_name"))
+            tables.push(Json {
+                name,
+                columns: colsByTable.getOr(name, []),
+                pkColumns: pksByTable.getOr(name, [])
+            })
+        }
+        return ClientReply.Ok(jsonValue(tables))
+    })
+
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        windowRange := args.length > 2 ? args[2] : Json {}
+        res := runSqlBusinessMetricSource(sql, params, windowRange, "PostgreSQL")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listByType(typeId, accountId, false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := listByType(typeId, accountId, true)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            for item in res.rows("items") {
+                if item.text("id") == resourceId { return ClientReply.Ok(item) }
+            }
+            return ClientReply.Err("Postgres plugin: resource " + typeId + "/" + resourceId + " not found", 0)
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "pg-database" && outputKey == "connectionString" {
+                return ClientReply.Ok(jsonValue(connectionString))
+            }
+            if typeId == "pg-database" && outputKey == "serverVersion" {
+                if sql.query == null { return ClientReply.Ok(jsonValue("")) }
+                outcome := runSqlQuery(sql, "SELECT version()")
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+                rows := outcome.get("value").list()
+                if rows.length == 0 { return ClientReply.Ok(jsonValue("")) }
+                return ClientReply.Ok(jsonValue(shortPgVersion(rows[0].text("version"))))
+            }
+            if typeId == "pg-database" && outputKey == "schemaNames" {
+                schemasRes := listSchemas(connectionString, sql, accountId, true)
+                if !schemasRes.flag("ok") { return ClientReply.Err(schemasRes.text("error"), 0) }
+                var names: string[] = []
+                for s in schemasRes.rows("items") {
+                    names.push(s.get("fields").text("name"))
+                }
+                return ClientReply.Ok(jsonValue(jsonValue(names).encode()))
+            }
+            if typeId == "pg-schema" && outputKey == "tableCount" {
+                if sql.query == null { return ClientReply.Ok(jsonValue("0")) }
+                schemaName := tailSegment(resourceId)
+                if schemaName == "" { return ClientReply.Err("Cannot parse schema name", 0) }
+                q := "SELECT COUNT(*) AS n\n         FROM information_schema.tables\n         WHERE table_schema = " + sqlStringLiteral(schemaName) + " AND table_type = 'BASE TABLE'"
+                outcome := runSqlQuery(sql, q)
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+                rows := outcome.get("value").list()
+                var n = 0
+                if rows.length > 0 {
+                    nNode := rows[0].get("n")
+                    if nNode.kind() == "number" {
+                        n = nNode.asNum()
+                    } else if nNode.present() && nNode.kind() != "null" {
+                        n = readJson(nNode.asText()).asNum()
+                    }
+                }
+                return ClientReply.Ok(jsonValue("" + n))
+            }
+            return ClientReply.Err("Postgres plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if sql.execute == null { return ClientReply.Err("PostgreSQL SQL service not available", 0) }
+            name := tailSegment(resourceId)
+            if name == "" { return ClientReply.Err("Cannot parse resource name", 0) }
+            if contains(name, "\"") { return ClientReply.Err("Invalid identifier", 0) }
+
+            if typeId == "pg-database" {
+                if includes(["postgres", "template0", "template1"], name) {
+                    return ClientReply.Err("Cannot delete system database \"" + name + "\"", 0)
+                }
+                outcome := runSqlExecute(sql, "DROP DATABASE \"" + name + "\"")
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "pg-schema" {
+                if includes(["pg_catalog", "information_schema", "pg_toast", "public"], name) {
+                    return ClientReply.Err("Cannot delete system schema \"" + name + "\"", 0)
+                }
+                outcome := runSqlExecute(sql, "DROP SCHEMA \"" + name + "\" CASCADE")
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Postgres plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDetailView(connectionString, resource)),
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info" }
+        },
+        fetchDashboardStats: (_opts: Json) => {
+            if sql.query == null {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Version", value: "" },
+                    Json { label: "Size", value: "" },
+                    Json { label: "Tables", value: "0" }
+                ]))
+            }
+            vRes := runSqlQuery(sql, "SELECT version()")
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            sRes := runSqlQuery(
+                sql,
+                "SELECT pg_size_pretty(pg_database_size(current_database())) AS size"
+            )
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            tRes := runSqlQuery(
+                sql,
+                "SELECT COUNT(*) AS n\n         FROM information_schema.tables\n         WHERE table_type = 'BASE TABLE' AND " + visibleTableSchemaFilter()
+            )
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+
+            vRows := vRes.get("value").list()
+            sRows := sRes.get("value").list()
+            tRows := tRes.get("value").list()
+
+            ver := vRows.length > 0 ? shortPgVersion(vRows[0].text("version")) : ""
+            size := sRows.length > 0 && sRows[0].get("size").present() && sRows[0].get("size").kind() != "null"
+                ? sRows[0].text("size")
+                : ""
+            var tableCount = 0
+            if tRows.length > 0 {
+                nNode := tRows[0].get("n")
+                if nNode.kind() == "number" {
+                    tableCount = nNode.asNum()
+                } else if nNode.present() && nNode.kind() != "null" {
+                    tableCount = readJson(nNode.asText()).asNum()
+                }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Version", value: ver },
+                Json { label: "Size", value: size },
+                Json { label: "Tables", value: "" + tableCount }
+            ]))
+        },
+        capabilities
+    }
+}

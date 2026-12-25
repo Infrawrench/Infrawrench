@@ -1,0 +1,332 @@
+import { jsonValue } from "std/json"
+import { split, join, trim, toLower } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import {
+    tProject, tService, tReplica, tVpc, tPeering, tExporter, tAllowList, tBackup,
+    sizeId
+} from "./catalog"
+
+export func compact(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        v := fields.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        if v.kind() == "number" && !finite(v.asNum()) { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "timescale",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: compact(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func splitExternalId(externalId: string, expectedParts: number) Json {
+    parts := split(externalId, "/")
+    if parts.length != expectedParts {
+        return Json { ok: false, error: "Tiger Cloud plugin: malformed id \"" + externalId + "\"" }
+    }
+    for p in parts {
+        if p == "" {
+            return Json { ok: false, error: "Tiger Cloud plugin: malformed id \"" + externalId + "\"" }
+        }
+    }
+    return Json { ok: true, parts }
+}
+
+export func mapProject(accountId: string, p: Json, hasServiceCount: bool, serviceCount: number, planType: string) Json {
+    pid := p.text("id")
+    pName := p.text("name") != "" ? p.text("name") : pid
+    var fields = Json { name: pName, projectId: pid, planType }
+    if hasServiceCount {
+        fields = fields.set("services", jsonValue(serviceCount))
+    }
+    return makeInstance(accountId, tProject(), pid, pName, fields, "", "")
+}
+
+export func serviceSpec(s: Json) Json {
+    for r in s.rows("resources") {
+        sp := r.get("spec")
+        if sp.kind() == "object" { return sp }
+    }
+    return Json {}
+}
+
+export func mapService(accountId: string, s: Json, hasRetention: bool, backupRetentionDays: number) Json {
+    spec := serviceSpec(s)
+    haObj := s.get("ha_replicas")
+    ha := haObj.kind() == "object" && haObj.get("replica_count").kind() == "number" ? haObj.num("replica_count") : 0
+    syncRep := haObj.kind() == "object" && haObj.get("sync_replica_count").kind() == "number" ? haObj.num("sync_replica_count") : 0
+    vpcObj := s.get("vpc_endpoint").kind() == "object" ? s.get("vpc_endpoint") : s.get("vpcEndpoint")
+    poolerObj := s.get("connection_pooler")
+    poolerEp := poolerObj.kind() == "object" ? poolerObj.get("endpoint") : Json {}
+    ep := s.get("endpoint")
+    meta := s.get("metadata")
+    tiering := s.get("data_tiering")
+    metricsObj := s.get("metrics")
+    forkedObj := s.get("forked_from")
+    projId := s.text("project_id")
+    svcId := s.text("service_id")
+    forkedFrom := forkedObj.kind() == "object" && forkedObj.text("service_id") != "" && forkedObj.text("project_id") == projId ? forkedObj.text("service_id") : ""
+    cpuMillisVal := spec.get("cpu_millis")
+    memGbsVal := spec.get("memory_gbs")
+    cSize := cpuMillisVal.kind() == "number" && memGbsVal.kind() == "number" ? sizeId(cpuMillisVal.asNum(), memGbsVal.asNum()) : ""
+    sName := s.text("name") != "" ? s.text("name") : svcId
+
+    var fields = Json {
+        name: sName,
+        serviceId: svcId,
+        projectId: projId,
+        region: s.text("region_code"),
+        serviceType: s.text("service_type"),
+        status: s.text("status"),
+        computeSize: cSize,
+        environment: meta.kind() == "object" ? meta.text("environment") : "",
+        haReplicas: "" + ha,
+        syncReplicas: "" + syncRep,
+        nodeCount: 1 + ha,
+        poolerEnabled: poolerEp.kind() == "object" && poolerEp.text("host") != "",
+        dataTiering: tiering.kind() == "object" && tiering.flag("enabled"),
+        host: ep.kind() == "object" ? ep.text("host") : "",
+        poolerHost: poolerEp.kind() == "object" ? poolerEp.text("host") : "",
+        vpcId: vpcObj.kind() == "object" ? vpcObj.text("vpc_id") : "",
+        vpcHost: vpcObj.kind() == "object" ? vpcObj.text("host") : "",
+        forkedFrom,
+        metricExporterId: s.text("metric_exporter_id"),
+        logExporterId: s.text("log_exporter_id"),
+        readReplicaSets: s.rows("read_replica_sets").length,
+        automatedBackups: true,
+        createdAt: s.text("created")
+    }
+    if cpuMillisVal.kind() == "number" {
+        fields = fields.set("cpuMillis", cpuMillisVal)
+        fields = fields.set("vcpus", jsonValue(cpuMillisVal.asNum() / 1000))
+    }
+    if memGbsVal.kind() == "number" {
+        fields = fields.set("memoryGb", memGbsVal)
+    }
+    if hasRetention {
+        fields = fields.set("backupRetentionDays", jsonValue(backupRetentionDays))
+    }
+    if ep.kind() == "object" && ep.get("port").kind() == "number" {
+        fields = fields.set("port", ep.get("port"))
+    }
+    if poolerEp.kind() == "object" && poolerEp.get("port").kind() == "number" {
+        fields = fields.set("poolerPort", poolerEp.get("port"))
+    }
+    if metricsObj.kind() == "object" {
+        if metricsObj.get("memory_mb").kind() == "number" {
+            fields = fields.set("memoryUsedMb", metricsObj.get("memory_mb"))
+        }
+        if metricsObj.get("storage_mb").kind() == "number" {
+            fields = fields.set("storageUsedMb", metricsObj.get("storage_mb"))
+        }
+        if metricsObj.get("milli_cpu").kind() == "number" {
+            fields = fields.set("cpuUsedMillis", metricsObj.get("milli_cpu"))
+        }
+    }
+    return makeInstance(accountId, tService(), projId + "/" + svcId, sName, fields, tProject(), projId)
+}
+
+export func mapReplica(accountId: string, s: Json, r: Json) Json {
+    projId := s.text("project_id")
+    svcId := s.text("service_id")
+    repId := r.text("id")
+    rName := r.text("name") != "" ? r.text("name") : repId
+    cpuVal := r.get("cpu_millis")
+    memVal := r.get("memory_gbs")
+    cSize := cpuVal.kind() == "number" && memVal.kind() == "number" ? sizeId(cpuVal.asNum(), memVal.asNum()) : ""
+    meta := r.get("metadata")
+    ep := r.get("endpoint")
+    poolerObj := r.get("connection_pooler")
+    poolerEp := poolerObj.kind() == "object" ? poolerObj.get("endpoint") : Json {}
+
+    var fields = Json {
+        name: rName,
+        serviceId: svcId,
+        projectId: projId,
+        region: s.text("region_code"),
+        status: r.text("status"),
+        computeSize: cSize,
+        environment: meta.kind() == "object" ? meta.text("environment") : "",
+        poolerEnabled: poolerEp.kind() == "object" && poolerEp.text("host") != "",
+        host: ep.kind() == "object" ? ep.text("host") : "",
+        poolerHost: poolerEp.kind() == "object" ? poolerEp.text("host") : ""
+    }
+    if r.get("nodes").kind() == "number" {
+        fields = fields.set("nodes", r.get("nodes"))
+    }
+    if cpuVal.kind() == "number" {
+        fields = fields.set("vcpus", jsonValue(cpuVal.asNum() / 1000))
+    }
+    if ep.kind() == "object" && ep.get("port").kind() == "number" {
+        fields = fields.set("port", ep.get("port"))
+    }
+    return makeInstance(accountId, tReplica(), projId + "/" + svcId + "/" + repId, rName, fields, tService(), projId + "/" + svcId)
+}
+
+export func mapVpc(accountId: string, projectId: string, v: Json) Json {
+    vid := v.text("id")
+    vName := v.text("name") != "" ? v.text("name") : vid
+    return makeInstance(
+        accountId,
+        tVpc(),
+        projectId + "/" + vid,
+        vName,
+        Json {
+            name: vName,
+            vpcId: vid,
+            projectId,
+            cidr: v.text("cidr"),
+            region: v.text("region_code")
+        },
+        tProject(),
+        projectId
+    )
+}
+
+export func mapPeering(accountId: string, projectId: string, vpcId: string, p: Json) Json {
+    pid := p.text("id")
+    peerVpc := p.text("peer_vpc_id")
+    peerAcct := p.text("peer_account_id")
+    display := peerVpc != "" ? peerVpc + " (" + (peerAcct != "" ? peerAcct : "?") + ")" : pid
+    return makeInstance(
+        accountId,
+        tPeering(),
+        projectId + "/" + vpcId + "/" + pid,
+        display,
+        Json {
+            peerAccountId: peerAcct,
+            peerVpcId: peerVpc,
+            peerRegion: p.text("peer_region_code"),
+            vpcId,
+            projectId,
+            provisionedId: p.text("provisioned_id"),
+            status: p.text("status"),
+            errorMessage: p.text("error_message")
+        },
+        tVpc(),
+        projectId + "/" + vpcId
+    )
+}
+
+export func mapExporter(accountId: string, projectId: string, e: Json, attached: string[]) Json {
+    eid := e.text("exporter_id")
+    eName := e.text("name") != "" ? e.text("name") : eid
+    cfg := e.get("config")
+    creds := cfg.kind() == "object" ? cfg.get("credentials") : Json {}
+    var awsAuth = ""
+    if creds.kind() == "object" && creds.text("type") != "" {
+        if creds.text("type") == "IAM_ROLE" {
+            awsAuth = trim("IAM role " + creds.text("aws_role_arn"))
+        } else {
+            awsAuth = trim("Access key " + creds.text("aws_access_key"))
+        }
+    }
+    var fields = Json {
+        name: eName,
+        exporterType: e.text("type"),
+        region: e.text("region_code"),
+        projectId,
+        datadogSite: cfg.kind() == "object" ? cfg.text("site") : "",
+        logGroup: cfg.kind() == "object" ? cfg.text("log_group_name") : "",
+        logStream: cfg.kind() == "object" ? cfg.text("log_stream_name") : "",
+        awsRegion: cfg.kind() == "object" ? cfg.text("aws_region") : "",
+        namespace: cfg.kind() == "object" ? cfg.text("namespace") : "",
+        awsAuth,
+        prometheusUser: cfg.kind() == "object" ? cfg.text("username") : "",
+        prometheusEndpoint: cfg.kind() == "object" ? cfg.text("endpoint") : "",
+        attachedServices: join(attached, ", "),
+        createdAt: e.text("created")
+    }
+    if cfg.kind() == "object" && cfg.get("include_pg_metrics").kind() == "boolean" {
+        fields = fields.set("includePgMetrics", cfg.get("include_pg_metrics"))
+    }
+    return makeInstance(accountId, tExporter(), projectId + "/" + eid, eName, fields, tProject(), projectId)
+}
+
+export func mapAllowList(accountId: string, projectId: string, a: Json) Json {
+    aid := a.text("allow_list_id")
+    desc := a.text("description")
+    var cidrs: string[] = []
+    for c in a.rows("cidr_blocks") { cidrs.push(c.asText()) }
+    return makeInstance(
+        accountId,
+        tAllowList(),
+        projectId + "/" + aid,
+        desc != "" ? desc : aid,
+        Json {
+            description: desc,
+            cidrBlocks: join(cidrs, ", "),
+            projectId,
+            createdAt: a.text("created_at")
+        },
+        tProject(),
+        projectId
+    )
+}
+
+export func mapBackup(accountId: string, s: Json, b: Json) Json {
+    projId := s.text("project_id")
+    svcId := s.text("service_id")
+    svcKey := projId + "/" + svcId
+    bLabel := b.text("label")
+    sName := s.text("name") != "" ? s.text("name") : svcId
+    var regParts: string[] = []
+    for r in b.rows("regions") {
+        rc := r.text("region_code") != "" ? r.text("region_code") : "?"
+        st := r.text("status")
+        regParts.push(st != "" ? rc + " (" + toLower(st) + ")" : rc)
+    }
+    var fields = Json {
+        label: bLabel,
+        backupType: b.text("type"),
+        serviceId: svcId,
+        sourceKey: svcKey,
+        projectId: projId,
+        createdAt: b.text("started_at"),
+        finishedAt: b.text("finished_at"),
+        regions: join(regParts, ", ")
+    }
+    if b.get("duration_seconds").kind() == "number" {
+        fields = fields.set("durationSeconds", b.get("duration_seconds"))
+    }
+    if b.get("size_bytes").kind() == "number" {
+        fields = fields.set("sizeBytes", b.get("size_bytes"))
+    }
+    return makeInstance(accountId, tBackup(), svcKey + "/" + bLabel, sName + " · " + bLabel, fields, tService(), svcKey)
+}
+
+export func postgresUri(host: string, port: string, user: string, password: string, database: string) string {
+    auth := password != "" ? encodeUrlComponent(user) + ":" + encodeUrlComponent(password) : encodeUrlComponent(user)
+    return "postgresql://" + auth + "@" + host + ":" + port + "/" + database + "?sslmode=require"
+}

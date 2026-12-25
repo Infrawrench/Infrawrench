@@ -1,0 +1,112 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { setText } from "../services/form"
+import { fieldStyle, Field, Footer } from "./Controls"
+import { Duration, Pricing } from "./Pricing"
+import { price, save, durationProblem } from "./model"
+
+func Parameters(parameters: string[], values: string, busy: bool, problem: string, update: (next: string) => void) {
+    return (
+        <div class="mt-4 flex flex-col gap-3">
+            {parameters.map((param,i) => (
+                <div class="flex flex-col gap-1">
+                    <label htmlFor={"environment-param-" + i} class="text-xs text-on-surface-secondary">{jsonField(param,"label")}</label>
+                    {jsonField(param,"type") == "select" ? (
+                        <select class={fieldStyle() + " h-[33px]"} ariaLabel={jsonField(param,"label")} id={"environment-param-" + i}
+                            disabled={busy} value={jsonField(values,jsonField(param,"key"))}
+                            onChange={(v: string) => { update(setText(values,jsonField(param,"key"),v)) }}>
+                            {jsonField(values,jsonField(param,"key")) == "" ? (<option value="">Choose…</option>) : null}
+                            {jsonSubArray(param,"options").map((choice) => (
+                                <option value={jsonField(choice,"id")}>{jsonField(choice,"label")}</option>
+                            ))}
+                        </select>
+                    ) : (
+                        <input class={fieldStyle()} id={"environment-param-" + i} ariaLabel={jsonField(param,"label")} disabled={busy}
+                            type={jsonField(param,"type") == "number" ? "number" : "text"} value={jsonField(values,jsonField(param,"key"))}
+                            onInput={(v: string) => { update(setText(values,jsonField(param,"key"),v)) }} />
+                    )}
+                </div>
+            ))}
+            {problem != "" ? (<p class="text-xs text-danger" role="alert">{problem}</p>) : null}
+        </div>
+    )
+}
+
+export func Stamp(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    template := jsonField(target,"template")
+    settings := jsonField(target,"settings")
+    var current = ""
+    var values = ""
+    var name = ""
+    var note = ""
+    var hours = ""
+    var requested = ""
+    var sequence = 0
+    var estimate = ""
+    var issue = ""
+    var busy = false
+    if current != instance {
+        current = instance
+        name = ""
+        note = ""
+        hours = jsonField(settings,"defaultTtlHours")
+        values = jsonField(template,"defaults")
+        requested = ""
+        issue = ""
+        busy = false
+    }
+    if requested != values {
+        requested = values
+        estimate = ""
+        sequence = sequence + 1
+        lookup := sequence
+        params := values
+        spawn (() => {
+            sleep(220)
+            if current != instance || sequence != lookup { return }
+            result := price(org,token,template,params)
+            if current == instance && lookup == sequence && values == params { estimate = result }
+        })()
+    }
+    problem := jsonField(estimate,"problem")
+    ready := trim(name) != "" && estimate != "" && problem == "" && jsonField(estimate,"error") == "" && durationProblem(hours,jsonField(settings,"maxTtlHours")) == ""
+    return (
+        <div class="flex flex-col shrink-0">
+            <h3 class="text-base font-semibold">{"Stamp out “" + jsonField(template,"name") + "”"}</h3>
+            <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">{jsonField(template,"resources") + ", created in dependency order and named with this environment's prefix."}</p>
+            <div class="mt-4 flex flex-col">
+                <Field id="environment-name" label="Environment name" hint="pr-482" busy={busy} value={name} change={(v: string) => { name = v }} />
+            </div>
+            <Duration settings={settings} hours={hours} busy={busy} change={(v: string) => { hours = v }} />
+            {jsonSubArray(template,"parameters").length > 0 ? (
+                <Parameters parameters={jsonSubArray(template,"parameters")} values={values} busy={busy} problem={problem}
+                    update={(v: string) => { values = v }} />
+            ) : null}
+            <div class="mt-4 flex flex-col">
+                <Field id="environment-note" label="Note (optional)" hint="Reviewing #482" busy={busy} value={note} change={(v: string) => { note = v }} />
+            </div>
+            <Pricing estimate={estimate} hours={hours} />
+            {issue != "" || jsonField(estimate,"error") != "" ? (
+                <p role="alert" class="mt-3 text-sm text-danger whitespace-normal">{issue == "" ? jsonField(estimate,"error") : issue}</p>
+            ) : null}
+            <Footer label={busy ? "Creating…" : "Create environment"} busy={busy} ready={ready} close={() => { finish(false) }}
+                submit={() => {
+                    if busy || !ready || requested != values { return }
+                    busy = true
+                    issue = ""
+                    changeBusy(true)
+                    data := jsonSet(target,"values",values)
+                    body := setText(setText(setText(data,"ttl",hours),"name",name),"note",note)
+                    spawn (() => {
+                        result := save(org,token,"create",body)
+                        if current != instance { return }
+                        busy = false
+                        changeBusy(false)
+                        issue = jsonField(result,"error")
+                        if issue == "" { finish(true) }
+                    })()
+                }} />
+        </div>
+    )
+}

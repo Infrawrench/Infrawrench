@@ -1,0 +1,293 @@
+import { readJson, jsonValue } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import {
+    trim, split, join, len, substring, endsWith, toLower, trimEndChars
+} from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func accessMaxPages() number {
+    return 200
+}
+
+export func decodeUriPart(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+export func buildQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "boolean" {
+            if val.asBool() {
+                parts.push(encodeUrlComponent(key))
+            } else {
+                parts.push(encodeUrlComponent(key) + "=false")
+            }
+        } else if val.kind() == "number" {
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent("" + val.asNum()))
+        } else {
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(val.asText()))
+        }
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+export func normaliseBaseUrl(raw: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        value = "https://" + value
+    }
+    value = trimEndChars(value, "/")
+    matches := findMatches("/(artifactory|ui|xray|access)(/.*)?$", "i", value).list()
+    if matches.length > 0 {
+        mParts := matches[0].list()
+        if mParts.length > 0 {
+            suffix := mParts[0].asText()
+            if suffix != "" && endsWith(toLower(value), toLower(suffix)) {
+                value = substring(value, 0, len(value) - len(suffix))
+            }
+        }
+    }
+    return trimEndChars(value, "/")
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        var msgs: string[] = []
+        for e in parsed.rows("errors") {
+            if e.get("message").kind() == "string" && e.text("message") != "" {
+                msgs.push(e.text("message"))
+            }
+        }
+        if msgs.length > 0 {
+            return join(msgs, "; ")
+        }
+        if parsed.get("error").kind() == "string" && parsed.text("error") != "" {
+            return parsed.text("error")
+        }
+        if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+            return parsed.text("message")
+        }
+    }
+    if len(body) > 500 {
+        return substring(body, 0, 500)
+    }
+    return body
+}
+
+export func encodePath(path: string) string {
+    var encoded: string[] = []
+    for seg in split(path, "/") {
+        if seg != "" {
+            encoded.push(encodeUrlComponent(seg))
+        }
+    }
+    return join(encoded, "/")
+}
+
+export func jfrogText(ctx: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    baseUrl := ctx.text("baseUrl")
+    token := ctx.text("token")
+    caCert := ctx.text("caCert")
+    query := opts.kind() == "object" ? opts.get("query") : Json {}
+    url := baseUrl + path + buildQuery(query)
+    method := opts.kind() == "object" && opts.text("method") != "" ? opts.text("method") : "GET"
+
+    var headers = Json {
+        Accept: "application/json, text/plain, */*",
+        Authorization: "Bearer " + token
+    }
+
+    hasBody := opts.kind() == "object" && opts.get("body").exists() && opts.get("body").kind() != "null"
+    var encodedBody = ""
+    if hasBody {
+        bodyVal := opts.get("body")
+        ctOpt := opts.text("contentType")
+        if bodyVal.kind() == "string" {
+            encodedBody = bodyVal.asText()
+            headers = headers.set("Content-Type", jsonValue(ctOpt != "" ? ctOpt : "application/octet-stream"))
+        } else {
+            encodedBody = bodyVal.encode()
+            headers = headers.set("Content-Type", jsonValue(ctOpt != "" ? ctOpt : "application/json"))
+        }
+    }
+
+    var status = 0
+    var text = ""
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody {
+            req = req.set("body", jsonValue(encodedBody))
+        }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, text: "", error: "JFrog network error for " + path }
+        }
+        status = res.num("status")
+        text = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, text: "", error: "JFrog network error for " + path }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        text = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            text,
+            error: "JFrog API error " + status + " for " + path + ": " + errorDetail(text)
+        }
+    }
+    return Json { ok: true, status, text, error: "" }
+}
+
+export func jfrogBinaryPut(ctx: Json, httpService: HttpHostServices, path: string, bodyBase64: string, contentType: string) Json {
+    baseUrl := ctx.text("baseUrl")
+    token := ctx.text("token")
+    caCert := ctx.text("caCert")
+    url := baseUrl + path
+    ct := contentType != "" ? contentType : "application/octet-stream"
+    headers := Json {
+        Accept: "application/json, text/plain, */*",
+        Authorization: "Bearer " + token,
+        "Content-Type": ct
+    }
+
+    var status = 0
+    var text = ""
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json { url, method: "PUT", headers }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if httpService.requestBytes != null {
+            bodyBytes := bodyBase64 != "" ? fromBase64(bodyBase64) : utf8("")
+            res = httpService.requestBytes(req, bodyBytes.present() ? bodyBytes : utf8(""))
+        } else if httpService.request != null {
+            if bodyBase64 != "" {
+                req = req.set("bodyBase64", jsonValue(bodyBase64))
+            }
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, text: "", error: "JFrog network error for " + path }
+        }
+        status = res.num("status")
+        text = res.text("body")
+    } else {
+        reqInput := Json {
+            url,
+            method: "PUT",
+            headers,
+            bodyBase64,
+            maxBytes: 16777216,
+            timeoutMs: 60000
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, text: "", error: "JFrog network error for " + path }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        text = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            text,
+            error: "JFrog API error " + status + " for " + path + ": " + errorDetail(text)
+        }
+    }
+    return Json { ok: true, status, text, error: "" }
+}
+
+export func jfrogFetch(ctx: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    res := jfrogText(ctx, httpService, path, opts)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: null, error: res.text("error") }
+    }
+    text := res.text("text")
+    if text == "" {
+        return Json { ok: true, status: res.num("status"), body: null, error: "" }
+    }
+    parsed := readJson(text)
+    if parsed.kind() == "missing" {
+        return Json { ok: true, status: res.num("status"), body: text, error: "" }
+    }
+    return Json { ok: true, status: res.num("status"), body: parsed, error: "" }
+}
+
+export func accessPaged(ctx: Json, httpService: HttpHostServices, path: string, listKey: string, maxPages: number, partial: bool) Json {
+    limit := maxPages > 0 ? maxPages : accessMaxPages()
+    var out: Json[] = []
+    var cursor = ""
+    var previous = ""
+    var page = 0
+    for page < limit {
+        var q = Json { limit: 500 }
+        if cursor != "" {
+            q = q.set("cursor", jsonValue(cursor))
+        }
+        res := jfrogFetch(ctx, httpService, path, Json { query: q })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        body := res.get("body")
+        var checkedBody = body
+        if body.kind() == "object" && body.get(listKey).kind() == "string" {
+            checkedBody = body.dropKey(listKey)
+        }
+        checked := requireListPage(checkedBody, "JFrog", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        for row in rows {
+            out.push(row)
+        }
+        nextVal := body.kind() == "object" ? body.get("cursor") : jsonValue(null)
+        nextCursor := nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextCursor == "" || rows.length == 0 {
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        written := jsonValue(rows).encode()
+        if nextCursor == cursor {
+            if written != previous {
+                return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+            }
+            break
+        }
+        cursor = nextCursor
+        previous = written
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+    }
+    truncErr := listTruncatedError("JFrog", path, out.length, limit, 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage(), incompleteList: true }
+}

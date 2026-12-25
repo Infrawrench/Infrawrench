@@ -1,0 +1,174 @@
+import { jsonValue, readJson } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../../organization"
+import { trackerLabel, trackerPath } from "../../issues/links"
+import { textOr } from "../../records"
+
+export func connectionFields(provider: string, saved: Json) Json {
+    return Json {
+        site: saved.text("siteUrl"), email: saved.text("accountEmail"), credential: "",
+        project: saved.text(provider == "jira" ? "defaultProjectKey" : "defaultTeamId"),
+        issue: saved.text("defaultIssueTypeId"), acknowledge: saved.flag("acknowledgeOnDone")
+    }
+}
+
+func optional(text: string) Json {
+    return text == "" ? jsonValue(null) : jsonValue(text)
+}
+
+export func connectionBody(provider: string, draft: Json, verify: bool) Json {
+    jira := provider == "jira"
+    credential := draft.text("credential")
+    siteUrl := draft.text("site")
+    accountEmail := draft.text("email")
+    if verify && (credential == "" || (jira && (siteUrl == "" || accountEmail == ""))) { return Json {} }
+    var body = Json {}
+    if jira { body = Json { siteUrl, accountEmail } }
+    // A blank password means preserve the stored credential, including on verify.
+    if credential != "" { body = body.set(jira ? "apiToken" : "apiKey",credential) }
+    if verify { return body }
+    project := optional(draft.text("project"))
+    body = body.set("acknowledgeOnDone",draft.flag("acknowledge"))
+    if !jira { return body.set("defaultTeamId",project) }
+    return body.merge(Json { defaultProjectKey: project, defaultIssueTypeId: optional(draft.text("issue")) })
+}
+
+export func changeConnection(org: string, token: string, provider: string, action: string, draft: Json) Json {
+    title := trackerLabel(provider)
+    if (provider != "jira" && provider != "linear") || (action != "save" && action != "verify" && action != "disconnect") {
+        return Json { "error": "Unsupported connection action." }
+    }
+    verify := action == "verify"
+    path := trackerPath(provider)
+    if action == "disconnect" {
+        result := readJson(orgRequest(org,token,"DELETE",path,""))
+        if result.text("error") != "" { return result }
+        return Json { notice: title + " disconnected.", saved: null }
+    }
+    body := connectionBody(provider,draft,verify)
+    result := readJson(orgRequest(org,token,verify ? "POST" : "PUT",path + (verify ? "/verify" : ""),body.encode()))
+    if result.text("error") != "" { return result }
+    if verify {
+        who := provider == "jira" ? textOr(result.text("displayName"),result.text("accountId")) : textOr(result.text("name"),textOr(result.text("email"),result.text("id")))
+        if who == "" { return Json { "error": "Could not verify the " + title + " connection." } }
+        return Json { notice: "Connected to " + title + " as " + who + "." }
+    }
+    if !result.get(provider == "jira" ? "siteUrl" : "keyHint").present() {
+        return Json { "error": "Could not confirm the " + title + " connection." }
+    }
+    return Json { notice: title + " connection saved.", saved: result }
+}
+
+export func syncAction(org: string, token: string, provider: string, action: string, secret: string) Json {
+    base := trackerPath(provider)
+    setup := provider == "jira" ? action == "manual" : action == "url" || action == "save"
+    if base == "" || (action != "refresh" && (provider == "github" || (!setup && action != "auto" && action != "remove"))) {
+        return Json { "error": "Unsupported webhook action." }
+    }
+    if action == "save" && trim(secret) == "" { return Json { "error": "Enter a signing secret." } }
+    if action == "refresh" {
+        result := readJson(orgRequest(org,token,"POST",base + "/links/refresh",""))
+        if result.text("error") != "" { return result }
+        if !result.get("checked").present() || !result.get("changed").present() {
+            return Json { "error": "Could not refresh the issue statuses." }
+        }
+        return Json { notice: "Checked " + result.text("checked") + " issues; " + result.text("changed") + " changed." }
+    }
+    if action == "remove" {
+        result := readJson(orgRequest(org,token,"DELETE",base + "/webhook",""))
+        if result.text("error") != "" { return result }
+        return Json { webhook: null, notice: "Webhook removed." }
+    }
+    if action == "url" {
+        result := readJson(orgRequest(org,token,"POST",base + "/webhook/url",""))
+        if result.text("error") != "" { return result }
+        if result.text("url") == "" { return Json { "error": "Could not load the webhook URL." } }
+        return result
+    }
+    var body = Json { mode: action == "auto" ? "auto" : "manual" }
+    if action == "save" { body = body.set("signingSecret",trim(secret)) }
+    result := readJson(orgRequest(org,token,"POST",base + "/webhook",body.encode()))
+    if result.text("error") != "" { return result }
+    hook := result.get("webhook")
+    if hook.text("mode") == "" { return Json { "error": "Could not set up the webhook." } }
+    if action == "save" {
+        return Json { webhook: hook, notice: "Webhook saved. Statuses update as soon as Linear sends the first change." }
+    }
+    if hook.text("mode") == "registered" {
+        return Json { webhook: hook, notice: "Webhook created. Statuses now update live." }
+    }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func mismatched_provider_or_action_cannot_fall_through_to_tracker_write() {
+        connCases := [
+            Json { provider: "github", action: "save" },
+            Json { provider: "jira", action: "unknown" },
+            Json { provider: "linear", action: "remove" },
+        ]
+        for entry in connCases {
+            res := changeConnection("", "", entry.text("provider"), entry.text("action"), Json {})
+            assertEq(res.text("error"), "Unsupported connection action.")
+        }
+
+        syncCases := [
+            Json { provider: "github", action: "remove" },
+            Json { provider: "unknown", action: "refresh" },
+            Json { provider: "jira", action: "url" },
+            Json { provider: "jira", action: "save" },
+            Json { provider: "linear", action: "manual" },
+            Json { provider: "linear", action: "unknown" },
+        ]
+        for entry in syncCases {
+            res := syncAction("", "", entry.text("provider"), entry.text("action"), "")
+            assertEq(res.text("error"), "Unsupported webhook action.")
+        }
+
+        blank := syncAction("", "", "linear", "save", "   ")
+        assertEq(blank.text("error"), "Enter a signing secret.")
+    }
+
+    [test]
+    func jira_never_reads_redacted_hint_and_verifies_complete_credentials() {
+        site := Json { siteUrl: "https://fixture.invalid", accountEmail: "reviewer@example.invalid" }
+        form := connectionFields("jira", site.merge(Json {
+            tokenHint: "…123",
+            defaultProjectKey: "SEC",
+            defaultIssueTypeId: "bug",
+            acknowledgeOnDone: true,
+        }))
+        assert(connectionBody("jira", form, true).equivalent(Json {}))
+        assert(connectionBody("jira", form, false).equivalent(site.merge(Json {
+            defaultProjectKey: "SEC",
+            defaultIssueTypeId: "bug",
+            acknowledgeOnDone: true,
+        })))
+
+        typed := form.set("credential", "fixture-only")
+        assert(connectionBody("jira", typed, true).equivalent(site.merge(Json { apiToken: "fixture-only" })))
+        assert(connectionBody("jira", typed.set("site", ""), true).equivalent(Json {}))
+        assertEq(connectionBody("jira", typed.set("issue", ""), false).get("defaultIssueTypeId").kind(), "null")
+    }
+
+    [test]
+    func linear_omits_stored_credentials_and_verifies_api_key_only() {
+        form := connectionFields("linear", Json { keyHint: "…123", defaultTeamId: null })
+        assert(connectionBody("linear", form, false).equivalent(Json {
+            defaultTeamId: null,
+            acknowledgeOnDone: false,
+        }))
+
+        typed := form.set("credential", "fixture-only").set("project", "engineering")
+        assert(connectionBody("linear", typed, true).equivalent(Json { apiKey: "fixture-only" }))
+        assert(connectionBody("linear", typed, false).equivalent(Json {
+            apiKey: "fixture-only",
+            defaultTeamId: "engineering",
+            acknowledgeOnDone: false,
+        }))
+    }
+}

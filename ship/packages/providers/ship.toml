@@ -1,0 +1,10 @@
+[package]
+name = "@infrawrench/ship-providers"
+version = "0.1.0"
+kind = "host"
+entry = "src/checks.ship"
+
+[dependencies]
+"@infrawrench/ship-storage" = { workspace = true }
+"@infrawrench/ship-agents" = { workspace = true }
+"@infrawrench/ship-plugin-base" = { workspace = true }

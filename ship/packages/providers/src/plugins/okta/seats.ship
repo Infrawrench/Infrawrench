@@ -1,0 +1,95 @@
+import { jsonValue } from "std/json"
+import { trim, toUpper, toLower, join } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+
+export func seatProduct() string {
+    return "Okta"
+}
+
+export func starterListPrice() number {
+    return 6
+}
+
+func isLicensedStatus(status: string) bool {
+    return includes([
+        "ACTIVE",
+        "RECOVERY",
+        "PASSWORD_EXPIRED",
+        "LOCKED_OUT",
+        "SUSPENDED",
+        "PROVISIONED"
+    ], status)
+}
+
+export func oktaSeatPrice(configured: string) Json {
+    trimmed := trim(configured)
+    if trimmed != "" {
+        val := parseNumber(trimmed)
+        if finite(val) && val >= 0 {
+            return Json {
+                monthly: val,
+                currency: "USD",
+                source: "configured"
+            }
+        }
+    }
+    return Json {
+        monthly: starterListPrice(),
+        currency: "USD",
+        source: "list-price",
+        note: "okta.com/pricing, 2026-10: Workforce Identity Starter, the lowest suite's list price, billed annually. Set your contract price on the account for an exact figure."
+    }
+}
+
+func trimmedText(obj: Json, key: string) string {
+    if obj.kind() != "object" { return "" }
+    val := obj.get(key)
+    if val.kind() != "string" { return "" }
+    return trim(val.asText())
+}
+
+export func mapOktaSeat(user: Json, orgUrl: string, price: Json) Json {
+    id := trimmedText(user, "id")
+    status := toUpper(trimmedText(user, "status"))
+    if id == "" || !isLicensedStatus(status) {
+        return jsonValue(null)
+    }
+    profile := user.get("profile")
+    var name = trimmedText(profile, "displayName")
+    if name == "" {
+        var nameParts: string[] = []
+        first := trimmedText(profile, "firstName")
+        last := trimmedText(profile, "lastName")
+        if first != "" { nameParts.push(first) }
+        if last != "" { nameParts.push(last) }
+        name = join(nameParts, " ")
+    }
+    email := toLower(trimmedText(profile, "email"))
+    login := trimmedText(profile, "login")
+    lastLogin := trimmedText(user, "lastLogin")
+    activated := trimmedText(user, "activated")
+    created := trimmedText(user, "created")
+    assignedAt := activated != "" ? activated : created
+
+    return Json {
+        memberId: id,
+        name: name != "" ? jsonValue(name) : jsonValue(null),
+        email: email != "" ? jsonValue(email) : jsonValue(null),
+        login: login != "" ? jsonValue(login) : jsonValue(null),
+        product: seatProduct(),
+        category: "identity",
+        seatType: status == "SUSPENDED" ? "User (suspended)" : "User",
+        price,
+        activity: Json {
+            basis: "last-login",
+            lastActiveAt: lastLogin != "" ? jsonValue(lastLogin) : jsonValue(null),
+            source: "Okta last sign-in"
+        },
+        assignedAt: assignedAt != "" ? jsonValue(assignedAt) : jsonValue(null),
+        removable: true,
+        removalNote: "Deactivates the user: Okta removes every app assignment (which can delete their data in those apps) and frees the licence. The user can be reactivated later, but their app assignments have to be redone.",
+        context: Json { orgUrl },
+        resource: Json { resourceTypeId: "user", externalId: id }
+    }
+}

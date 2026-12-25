@@ -1,0 +1,149 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, toLower, toUpper, endsWith, join, contains, split, replace } from "std/str"
+import { testPattern } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import { decodeUrlComponent } from "std/url"
+
+func serverSafeAuthMechanisms() string[] {
+    return ["DEFAULT", "SCRAM-SHA-1", "SCRAM-SHA-256", "PLAIN"]
+}
+
+func driverAuthMechanisms() string[] {
+    return [
+        "MONGODB-AWS",
+        "DEFAULT",
+        "GSSAPI",
+        "PLAIN",
+        "SCRAM-SHA-1",
+        "SCRAM-SHA-256",
+        "MONGODB-X509",
+        "MONGODB-OIDC"
+    ]
+}
+
+func canonicalFileOption(lowerKey: string, rawKey: string) string {
+    if lowerKey == "tlscafile" { return "tlsCAFile" }
+    if lowerKey == "tlscrlfile" { return "tlsCRLFile" }
+    if lowerKey == "tlscertificatekeyfile" { return "tlsCertificateKeyFile" }
+    return rawKey
+}
+
+func escapeRegex(value: string) string {
+    meta := ".*+?^${}()|[]\\"
+    n := len(value)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(value, i, i + 1)
+        if contains(meta, ch) {
+            out = out + "\\" + ch
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func resolveMechanism(value: string) string {
+    pattern := "\\b" + escapeRegex(value) + "\\b"
+    for m in driverAuthMechanisms() {
+        if testPattern(pattern, "i", m) { return m }
+    }
+    return toUpper(value)
+}
+
+func mechanismReason(mechanism: string) string {
+    if mechanism == "MONGODB-OIDC" {
+        return "authMechanism=MONGODB-OIDC is not supported in the cloud app, because it would authenticate with the Infrawrench server's own identity. Use a database user and password, or connect from the desktop app."
+    }
+    if mechanism == "MONGODB-AWS" {
+        return "authMechanism=MONGODB-AWS is not supported in the cloud app, because it would use the Infrawrench server's AWS credentials. Use a database user and password, or connect from the desktop app."
+    }
+    if mechanism == "MONGODB-X509" {
+        return "authMechanism=MONGODB-X509 is not supported in the cloud app, because it needs a client certificate file on the server. Use a database user and password, or connect from the desktop app."
+    }
+    if mechanism == "GSSAPI" {
+        return "authMechanism=GSSAPI (Kerberos) is not supported in the cloud app. Use a database user and password, or connect from the desktop app."
+    }
+    return "authMechanism=" + mechanism + " is not supported in the cloud app. Use a database user and password, or connect from the desktop app."
+}
+
+export func findServerUnsafeMongoOptions(options: Json) string[] {
+    var reasons: string[] = []
+    mechanism := options.get("credentials").text("mechanism")
+    if mechanism != "" && !includes(serverSafeAuthMechanisms(), mechanism) {
+        reasons.push(mechanismReason(mechanism))
+    }
+    var fileOptions: string[] = []
+    for key in options.keys() {
+        if endsWith(key, "File") {
+            val := options.get(key)
+            if val.kind() == "string" && val.asText() != "" {
+                fileOptions.push(key)
+            }
+        }
+    }
+    ordered := sorted(fileOptions, compareText)
+    if ordered.length > 0 {
+        singular := ordered.length == 1
+        reasons.push(
+            join(ordered, ", ") +
+                (singular ? " reads a file" : " read files") +
+                " on the Infrawrench server and " +
+                (singular ? "is" : "are") +
+                " not supported in the cloud app. Remove " +
+                (singular ? "it" : "them") +
+                " from the connection string, or connect from the desktop app."
+        )
+    }
+    return reasons
+}
+
+export func mongoRejectionMessage(reasons: string[]) string {
+    if reasons.length == 0 { return "" }
+    return "MongoDB connection string rejected: " + join(reasons, " ")
+}
+
+export func parseMongoUriOptions(connectionString: string) Json {
+    queryStart := indexOf(connectionString, "?")
+    if queryStart < 0 { return Json {} }
+    afterQ := substring(connectionString, queryStart + 1, len(connectionString))
+    hashIdx := indexOf(afterQ, "#")
+    query := hashIdx < 0 ? afterQ : substring(afterQ, 0, hashIdx)
+    if query == "" { return Json {} }
+
+    var options = Json {}
+    var hasCreds = false
+    var unsafeMechanism = ""
+    for part in split(query, "&") {
+        if part == "" { continue }
+        eq := indexOf(part, "=")
+        rawKeyPart := eq < 0 ? part : substring(part, 0, eq)
+        rawValPart := eq < 0 ? "" : substring(part, eq + 1, len(part))
+        rawKey := decodeUrlComponent(replace(rawKeyPart, "+", " "))
+        value := decodeUrlComponent(replace(rawValPart, "+", " "))
+        key := toLower(rawKey)
+        if key == "authmechanism" && value != "" {
+            mechanism := resolveMechanism(value)
+            if !hasCreds {
+                options = options.set("credentials", Json { mechanism })
+                hasCreds = true
+            }
+            if !includes(serverSafeAuthMechanisms(), mechanism) && unsafeMechanism == "" {
+                unsafeMechanism = mechanism
+            }
+        } else if endsWith(key, "file") && value != "" {
+            mapped := canonicalFileOption(key, rawKey)
+            options = options.set(mapped, jsonValue(value))
+        }
+    }
+    if unsafeMechanism != "" {
+        options = options.set("credentials", Json { mechanism: unsafeMechanism })
+    }
+    return options
+}
+
+export func serverMongoUriError(connectionString: string) string {
+    return mongoRejectionMessage(findServerUnsafeMongoOptions(parseMongoUriOptions(connectionString)))
+}

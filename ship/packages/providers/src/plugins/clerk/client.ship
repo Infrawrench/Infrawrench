@@ -1,0 +1,1476 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, replace, startsWith } from "std/str"
+import { max, min, ceil, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { includes, dict } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    vendorName,
+    clerkRequest,
+    listPages,
+    formatTruncatedMessage
+} from "./api"
+import {
+    isoFromMs,
+    primaryEmail,
+    mapInstance,
+    mapUser,
+    mapOrganization,
+    mapDomain,
+    mapJwtTemplate,
+    mapOAuthApp,
+    mapEnterpriseConnection,
+    mapMachine,
+    mapIdentifier,
+    mapInvitation,
+    mapRedirectUrl
+} from "./mappers"
+import {
+    metricsDefaultRangeMs,
+    renderClerkDetail,
+    renderClerkSidebar
+} from "./render"
+
+func parseBoolOpt(raw: string, hasKey: bool) Json {
+    if !hasKey || raw == "" { return jsonValue(null) }
+    return jsonValue(raw == "true" || raw == "1" || raw == "yes" || raw == "on")
+}
+
+func parseList(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            if item.present() && item.kind() != "null" {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+        }
+        return out
+    }
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func parseClaims(text: string) Json {
+    raw := text != "" ? text : "{}"
+    parsed := readJson(raw)
+    if parsed.kind() == "missing" {
+        return Json { ok: false, error: "Clerk plugin: claims must be valid JSON" }
+    }
+    return Json { ok: true, value: parsed }
+}
+
+func toggleSetting(id: string, label: string, group: string, value: bool, description: string) Json {
+    var s = Json {
+        id,
+        label,
+        group,
+        control: "toggle",
+        value: value ? "on" : "off"
+    }
+    if description != "" {
+        s = s.set("description", jsonValue(description))
+    }
+    return s
+}
+
+export func createClerkClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    secretKey := trim(credentials.text("secretKey"))
+    if secretKey == "" {
+        return null
+    }
+    if !testPattern("^sk_(live|test)_", "", secretKey) {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    isDevelopment := startsWith(secretKey, "sk_test_")
+    http := httpOf(services)
+    secrets := secretsOf(services)
+    ctx := Json { secretKey, caCert, isDevelopment }
+
+    dayMs := 86400000
+    specterSetting := "protect.specter_enabled"
+    clientSecretField := "clientSecret"
+
+    listUsers := (maxItems: number, partial: bool) => {
+        return listPages(ctx, http, "/users", Json { order_by: "-created_at" }, maxItems, partial)
+    }
+
+    listDomains := () => {
+        return listPages(ctx, http, "/domains", Json {}, 0, false)
+    }
+
+    listBlocklist := () => {
+        path := "/blocklist_identifiers"
+        res := clerkRequest(ctx, http, "GET", path, Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        var items: Json[] = []
+        var hasTotal = false
+        var total = 0
+        if body.kind() == "array" {
+            items = body.list()
+        } else {
+            check := requireListPage(body, vendorName(), path, "data")
+            if !check.flag("ok") {
+                return Json { ok: false, status: 0, items: [], incomplete: true, error: check.text("error") }
+            }
+            items = check.rows("items")
+            if body.get("total_count").kind() == "number" {
+                hasTotal = true
+                total = body.num("total_count")
+            }
+        }
+        if hasTotal && total > items.length {
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                incomplete: true,
+                error: formatTruncatedMessage(path, items.length, 1, 0)
+            }
+        }
+        return Json { ok: true, items }
+    }
+
+    countUsers := (query: Json) => {
+        return clerkRequest(ctx, http, "GET", "/users/count", query, jsonValue(null))
+    }
+
+    listActiveSessions := (userId: string, maxItems: number, partial: bool) => {
+        if trim(userId) == "" {
+            return Json { ok: false, status: 0, items: [], error: "Clerk plugin: this action needs a user id" }
+        }
+        return listPages(ctx, http, "/sessions", Json { user_id: userId, status: "active" }, maxItems, partial)
+    }
+
+    fetchInstanceResource := (accountId: string) => {
+        instRes := clerkRequest(ctx, http, "GET", "/instance", Json {}, jsonValue(null))
+        if !instRes.flag("ok") {
+            return Json { ok: false, status: instRes.num("status"), error: instRes.text("error") }
+        }
+        domRes := listDomains()
+        if !domRes.flag("ok") && domRes.flag("incomplete") {
+            return Json { ok: false, status: domRes.num("status"), error: domRes.text("error") }
+        }
+        domains := domRes.flag("ok") ? domRes.rows("items") : []
+
+        totalRes := countUsers(Json {})
+        userCount := totalRes.flag("ok") && totalRes.get("body").get("total_count").kind() == "number"
+            ? totalRes.get("body").get("total_count")
+            : jsonValue(null)
+
+        activeRes := countUsers(Json { last_active_at_since: now() - 30 * dayMs })
+        activeCount := activeRes.flag("ok") && activeRes.get("body").get("total_count").kind() == "number"
+            ? activeRes.get("body").get("total_count")
+            : jsonValue(null)
+
+        orgRes := clerkRequest(ctx, http, "GET", "/instance/organization_settings", Json {}, jsonValue(null))
+        orgSettings := orgRes.flag("ok") ? orgRes.get("body") : jsonValue(null)
+
+        return Json {
+            ok: true,
+            resource: mapInstance(accountId, instRes.get("body"), domains, isDevelopment, userCount, activeCount, orgSettings)
+        }
+    }
+
+    userOptions := () => {
+        res := listUsers(500, true)
+        var opts: Json[] = []
+        if res.flag("ok") {
+            for u in res.rows("items") {
+                uid := u.text("id")
+                email := primaryEmail(u)
+                uname := u.text("username")
+                label := email != "" ? email : (uname != "" ? uname : uid)
+                opts.push(Json { id: uid, label })
+            }
+        }
+        return opts
+    }
+
+    roleOptions := () => {
+        res := listPages(ctx, http, "/organization_roles", Json {}, 500, true)
+        roles := res.flag("ok") ? res.rows("items") : []
+        if roles.length == 0 {
+            return [
+                Json { id: "org:admin", label: "Admin" },
+                Json { id: "org:member", label: "Member" }
+            ]
+        }
+        var opts: Json[] = []
+        for r in roles {
+            key := r.text("key")
+            name := r.text("name")
+            var opt = Json { id: key, label: name != "" ? name : key }
+            desc := r.text("description")
+            if desc != "" { opt = opt.set("description", jsonValue(desc)) }
+            opts.push(opt)
+        }
+        return opts
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "instance" {
+            iRes := fetchInstanceResource(accountId)
+            if !iRes.flag("ok") { return Json { ok: false, status: iRes.num("status"), items: [], error: iRes.text("error") } }
+            return Json { ok: true, items: [iRes.get("resource")] }
+        }
+        if typeId == "user" {
+            res := listUsers(0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for u in res.rows("items") { out.push(mapUser(accountId, u)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "organization" {
+            res := listPages(ctx, http, "/organizations", Json { include_members_count: true }, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for o in res.rows("items") { out.push(mapOrganization(accountId, o)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "domain" {
+            res := listDomains()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDomain(accountId, d)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "jwt-template" {
+            res := listPages(ctx, http, "/jwt_templates", Json {}, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapJwtTemplate(accountId, t)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "oauth-application" {
+            res := listPages(ctx, http, "/oauth_applications", Json {}, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for a in res.rows("items") { out.push(mapOAuthApp(accountId, a)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "enterprise-connection" {
+            res := listPages(ctx, http, "/enterprise_connections", Json {}, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.rows("items") { out.push(mapEnterpriseConnection(accountId, c)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "machine" {
+            res := listPages(ctx, http, "/machines", Json {}, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapMachine(accountId, m)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "allowlist-identifier" {
+            res := listPages(ctx, http, "/allowlist_identifiers", Json {}, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapIdentifier(accountId, "allowlist-identifier", item)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "blocklist-identifier" {
+            res := listBlocklist()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapIdentifier(accountId, "blocklist-identifier", item)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "invitation" {
+            res := listPages(ctx, http, "/invitations", Json { status: "pending" }, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for inv in res.rows("items") { out.push(mapInvitation(accountId, inv)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "redirect-url" {
+            res := listPages(ctx, http, "/redirect_urls", Json {}, 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapRedirectUrl(accountId, r)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, status: 0, items: [], error: "Clerk plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        raw := externalIdOf(resourceId)
+        id := pathEncode(raw)
+        if typeId == "instance" {
+            return fetchInstanceResource(accountId)
+        }
+        if typeId == "user" {
+            res := clerkRequest(ctx, http, "GET", "/users/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapUser(accountId, res.get("body")) }
+        }
+        if typeId == "organization" {
+            res := clerkRequest(ctx, http, "GET", "/organizations/" + id, Json { include_members_count: true }, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapOrganization(accountId, res.get("body")) }
+        }
+        if typeId == "jwt-template" {
+            res := clerkRequest(ctx, http, "GET", "/jwt_templates/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapJwtTemplate(accountId, res.get("body")) }
+        }
+        if typeId == "oauth-application" {
+            res := clerkRequest(ctx, http, "GET", "/oauth_applications/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapOAuthApp(accountId, res.get("body")) }
+        }
+        if typeId == "enterprise-connection" {
+            res := clerkRequest(ctx, http, "GET", "/enterprise_connections/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapEnterpriseConnection(accountId, res.get("body")) }
+        }
+        if typeId == "machine" {
+            res := clerkRequest(ctx, http, "GET", "/machines/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapMachine(accountId, res.get("body")) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, status: allRes.num("status"), error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("externalId") == raw {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Clerk plugin: " + typeId + " \"" + raw + "\" not found" }
+    }
+
+    keepClientSecret := (resourceId: string, secret: string) => {
+        return keepValue(secrets, resourceId, clientSecretField, secret).flag("ok")
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (_args: Json[]) => {
+        rRes := clerkRequest(ctx, http, "PATCH", "/instance/restrictions", Json {}, Json {})
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        oRes := clerkRequest(ctx, http, "GET", "/instance/organization_settings", Json {}, jsonValue(null))
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        pRes := clerkRequest(ctx, http, "GET", "/instance/protect", Json {}, jsonValue(null))
+
+        restrictions := rRes.get("body")
+        org := oRes.get("body")
+
+        var settings: Json[] = [
+            toggleSetting(
+                "restrictions.allowlist",
+                "Allowlist",
+                "Restrictions",
+                restrictions.flag("allowlist"),
+                "Only identifiers on the allowlist can sign up."
+            ),
+            toggleSetting(
+                "restrictions.blocklist",
+                "Blocklist",
+                "Restrictions",
+                restrictions.flag("blocklist"),
+                "Identifiers on the blocklist cannot sign up or in."
+            ),
+            toggleSetting(
+                "restrictions.block_email_subaddresses",
+                "Block email subaddresses",
+                "Restrictions",
+                restrictions.flag("block_email_subaddresses"),
+                "Reject addresses like name+tag@example.com."
+            ),
+            toggleSetting(
+                "restrictions.block_disposable_email_domains",
+                "Block disposable email domains",
+                "Restrictions",
+                restrictions.flag("block_disposable_email_domains"),
+                ""
+            ),
+            toggleSetting(
+                "restrictions.allowlist_blocklist_disabled_on_sign_in",
+                "Apply lists to sign-up only",
+                "Restrictions",
+                restrictions.flag("allowlist_blocklist_disabled_on_sign_in"),
+                ""
+            ),
+            toggleSetting("org.enabled", "Organizations", "Organizations", org.flag("enabled"), ""),
+            Json {
+                id: "org.max_allowed_memberships",
+                label: "Default member limit",
+                group: "Organizations",
+                control: "number",
+                value: "" + org.num("max_allowed_memberships"),
+                description: "0 means unlimited."
+            },
+            toggleSetting(
+                "org.admin_delete_enabled",
+                "Admins can delete organizations",
+                "Organizations",
+                org.flag("admin_delete_enabled"),
+                ""
+            ),
+            toggleSetting("org.domains_enabled", "Verified domains", "Organizations", org.flag("domains_enabled"), "")
+        ]
+
+        if pRes.flag("ok") && pRes.get("body").kind() == "object" {
+            protect := pRes.get("body")
+            settings.push(toggleSetting(
+                "protect.rules_enabled",
+                "Protect rules",
+                "Bot and abuse protection",
+                protect.flag("rules_enabled"),
+                ""
+            ))
+            settings.push(toggleSetting(
+                specterSetting,
+                "Specter bot detection",
+                "Bot and abuse protection",
+                protect.flag("specter_enabled"),
+                "Managed automatically or by Clerk support."
+            ).set("control", jsonValue("readonly")))
+        }
+
+        return ClientReply.Ok(jsonValue(Json { settings }.encode()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        manifestStr := args.length > 2 ? args[2].asText() : (args.length > 0 ? args[0].asText() : "[]")
+        parsed := readJson(manifestStr)
+        if parsed.kind() != "array" {
+            return ClientReply.Err("Clerk plugin: invalid manifest payload", 0)
+        }
+        var restrictions = Json {}
+        var org = Json {}
+        var protect = Json {}
+
+        for change in parsed.list() {
+            id := change.text("id")
+            valStr := change.text("value")
+            if id == specterSetting {
+                return ClientReply.Err("Clerk plugin: Specter bot detection is managed automatically or by Clerk support, and cannot be changed here", 0)
+            }
+            parts := split(id, ".")
+            if parts.length < 2 { continue }
+            group := parts[0]
+            key := parts[1]
+            if group == "" || key == "" { continue }
+            converted := key == "max_allowed_memberships"
+                ? jsonValue(parseNumber(valStr))
+                : jsonValue(parseBoolOpt(valStr, true).asBool())
+            if group == "restrictions" {
+                restrictions = restrictions.set(key, converted)
+            } else if group == "org" {
+                org = org.set(key, converted)
+            } else if group == "protect" {
+                protect = protect.set(key, converted)
+            }
+        }
+
+        if restrictions.keys().length > 0 {
+            res := clerkRequest(ctx, http, "PATCH", "/instance/restrictions", Json {}, restrictions)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+        if org.keys().length > 0 {
+            res := clerkRequest(ctx, http, "PATCH", "/instance/organization_settings", Json {}, org)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+        if protect.keys().length > 0 {
+            res := clerkRequest(ctx, http, "PATCH", "/instance/protect", Json {}, protect)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := decodePromptArgs(cmdArgs)
+        raw := externalIdOf(resourceId)
+        id := pathEncode(raw)
+        key := typeId + ":" + command
+
+        if key == "user:revoke-session" {
+            sid := values.text("sessionId")
+            if sid == "" { return ClientReply.Err("Clerk plugin: choose a session", 0) }
+            res := clerkRequest(ctx, http, "POST", "/sessions/" + pathEncode(sid) + "/revoke", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "user:add-to-organization" {
+            oid := values.text("organizationId")
+            if oid == "" { return ClientReply.Err("Clerk plugin: choose an organization", 0) }
+            role := values.text("role")
+            if role == "" { return ClientReply.Err("Clerk plugin: choose a role", 0) }
+            res := clerkRequest(ctx, http, "POST", "/organizations/" + pathEncode(oid) + "/memberships", Json {}, Json {
+                user_id: raw,
+                role
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "user:remove-from-organization" {
+            oid := values.text("organizationId")
+            if oid == "" { return ClientReply.Err("Clerk plugin: choose an organization", 0) }
+            res := clerkRequest(ctx, http, "DELETE", "/organizations/" + pathEncode(oid) + "/memberships/" + id, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:add-member" {
+            uid := values.text("userId")
+            if uid == "" { return ClientReply.Err("Clerk plugin: choose a user", 0) }
+            role := values.text("role")
+            if role == "" { return ClientReply.Err("Clerk plugin: choose a role", 0) }
+            res := clerkRequest(ctx, http, "POST", "/organizations/" + id + "/memberships", Json {}, Json {
+                user_id: uid,
+                role
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:change-role" {
+            uid := values.text("userId")
+            if uid == "" { return ClientReply.Err("Clerk plugin: choose a member", 0) }
+            role := values.text("role")
+            if role == "" { return ClientReply.Err("Clerk plugin: choose a role", 0) }
+            res := clerkRequest(ctx, http, "PATCH", "/organizations/" + id + "/memberships/" + pathEncode(uid), Json {}, Json { role })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:remove-member" {
+            uid := values.text("userId")
+            if uid == "" { return ClientReply.Err("Clerk plugin: choose a member", 0) }
+            res := clerkRequest(ctx, http, "DELETE", "/organizations/" + id + "/memberships/" + pathEncode(uid), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:invite" {
+            email := values.text("email")
+            if email == "" { return ClientReply.Err("Clerk plugin: choose an email address", 0) }
+            role := values.text("role")
+            if role == "" { return ClientReply.Err("Clerk plugin: choose a role", 0) }
+            res := clerkRequest(ctx, http, "POST", "/organizations/" + id + "/invitations", Json {}, Json {
+                email_address: email,
+                role
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:revoke-invitation" {
+            invId := values.text("invitationId")
+            if invId == "" { return ClientReply.Err("Clerk plugin: choose an invitation", 0) }
+            res := clerkRequest(ctx, http, "POST", "/organizations/" + id + "/invitations/" + pathEncode(invId) + "/revoke", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "machine:allow-machine" {
+            mid := values.text("machineId")
+            if mid == "" { return ClientReply.Err("Clerk plugin: choose a machine", 0) }
+            res := clerkRequest(ctx, http, "POST", "/machines/" + id + "/scopes", Json {}, Json { to_machine_id: mid })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "machine:disallow-machine" {
+            mid := values.text("machineId")
+            if mid == "" { return ClientReply.Err("Clerk plugin: choose a machine", 0) }
+            res := clerkRequest(ctx, http, "DELETE", "/machines/" + id + "/scopes/" + pathEncode(mid), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+
+        return ClientReply.Err("Clerk plugin: unknown command \"" + command + "\" for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        id := pathEncode(externalIdOf(resourceId))
+
+        if typeId == "instance" && formatId == "webhooks-dashboard" {
+            res := clerkRequest(ctx, http, "POST", "/webhooks/svix_url", Json {}, jsonValue(null))
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 404 || st == 400 {
+                    return ClientReply.Err("Clerk plugin: webhooks are not enabled for this instance yet. Use Enable webhooks first.", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            url := res.get("body").text("svix_url")
+            return ClientReply.Ok(Json {
+                content: url,
+                filename: "clerk-webhooks-dashboard.txt",
+                mimeType: "text/plain",
+                fields: [
+                    Json {
+                        label: "Webhooks dashboard",
+                        value: url,
+                        sensitive: true,
+                        hint: "Short-lived sign-in link"
+                    }
+                ],
+                warning: "Anyone with this link can manage the instance's webhook endpoints until it expires."
+            })
+        }
+
+        if typeId == "oauth-application" && formatId == "rotate-secret" {
+            res := clerkRequest(ctx, http, "POST", "/oauth_applications/" + id + "/rotate_secret", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            secret := body.text("client_secret")
+            if secret == "" { return ClientReply.Err("Clerk plugin: Clerk returned no client secret", 0) }
+            clientId := body.text("client_id")
+            kept := keepClientSecret(resourceId, secret)
+            var secField = Json { label: "Client secret", value: secret, sensitive: true }
+            if !kept { secField = secField.set("hint", jsonValue("Only shown once")) }
+            warning := kept
+                ? "The previous client secret stopped working. Update every client that used it."
+                : "The previous client secret stopped working. Update every client that used it. Infrawrench could not keep this one, so copy it now."
+            return ClientReply.Ok(Json {
+                content: "CLIENT_ID=" + clientId + "\nCLIENT_SECRET=" + secret + "\n",
+                filename: "clerk-oauth-application.env",
+                mimeType: "text/plain",
+                fields: [
+                    Json { label: "Client ID", value: clientId },
+                    secField
+                ],
+                warning
+            })
+        }
+
+        if typeId == "machine" && (formatId == "rotate-secret-grace" || formatId == "rotate-secret-now") {
+            ttl := formatId == "rotate-secret-grace" ? 3600 : 0
+            res := clerkRequest(ctx, http, "POST", "/machines/" + id + "/secret_key/rotate", Json {}, Json {
+                previous_token_ttl: ttl
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            secret := res.get("body").text("secret")
+            warning := formatId == "rotate-secret-grace"
+                ? "The previous secret keeps working for one hour."
+                : "The previous secret stopped working immediately."
+            return ClientReply.Ok(Json {
+                content: secret,
+                filename: "clerk-machine-secret.txt",
+                mimeType: "text/plain",
+                fields: [Json { label: "Machine secret key", value: secret, sensitive: true }],
+                warning
+            })
+        }
+
+        return ClientReply.Err("Clerk plugin: unknown credential format \"" + formatId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "machine" && outputKey == "secretKey" {
+                res := clerkRequest(ctx, http, "GET", "/machines/" + pathEncode(externalIdOf(resourceId)) + "/secret_key", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                sec := res.get("body").text("secret")
+                if sec == "" { return ClientReply.Err("Clerk plugin: Clerk returned no machine secret", 0) }
+                return ClientReply.Ok(jsonValue(sec))
+            }
+            if typeId == "oauth-application" && outputKey == clientSecretField {
+                kept := readKept(secrets, resourceId, clientSecretField)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+                return ClientReply.Err("Clerk plugin: Clerk only returns a client secret when the application is created or rotated, and this one was not created or rotated from Infrawrench. Rotate it from Get credentials to keep it here.", 0)
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            val := res.get("resource").get("resolvedOutputs").text(outputKey)
+            if val != "" { return ClientReply.Ok(jsonValue(val)) }
+            return ClientReply.Err("Clerk plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        verifyCredentials: () => {
+            res := clerkRequest(ctx, http, "GET", "/instance", Json {}, jsonValue(null))
+            if res.flag("ok") {
+                inst := res.get("body")
+                identity := inst.text("environment_type") + " instance " + inst.text("id")
+                return ClientReply.Ok(Json {
+                    checks: [Json { capabilityId: "instance", status: "ok" }],
+                    identity
+                })
+            }
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Ok(Json {
+                    checks: [
+                        Json {
+                            capabilityId: "instance",
+                            status: "missing",
+                            missingPermissions: [
+                                Json { id: "secret-key", label: "A valid secret key for this instance" }
+                            ],
+                            message: res.text("error")
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Ok(Json {
+                checks: [
+                    Json {
+                        capabilityId: "instance",
+                        status: "unknown",
+                        message: res.text("error")
+                    }
+                ]
+            })
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var typeId = opts.text("resourceTypeId")
+            if typeId == "" { typeId = opts.text("typeId") }
+            if typeId == "" { typeId = resObj.text("resourceTypeId") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "instance" { return ClientReply.Ok(jsonValue([])) }
+            endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number"
+                ? timeRange.num("endMs")
+                : now()
+            startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number"
+                ? timeRange.num("startMs")
+                : endMs - metricsDefaultRangeMs()
+            span := max(endMs - startMs, dayMs)
+            bucketMs := max(dayMs, ceil(span / 31 / dayMs) * dayMs)
+
+            var points: Json[] = []
+            var at = startMs
+            for at < endMs {
+                cRes := countUsers(Json {
+                    created_at_after: at,
+                    created_at_before: min(at + bucketMs, endMs)
+                })
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                points.push(Json {
+                    timestamp: at,
+                    value: cRes.get("body").num("total_count")
+                })
+                at = at + bucketMs
+            }
+
+            dayRes := countUsers(Json { last_active_at_since: endMs - dayMs })
+            weekRes := countUsers(Json { last_active_at_since: endMs - 7 * dayMs })
+            monthRes := countUsers(Json { last_active_at_since: endMs - 30 * dayMs })
+            dayVal := dayRes.flag("ok") ? dayRes.get("body").num("total_count") : 0
+            weekVal := weekRes.flag("ok") ? weekRes.get("body").num("total_count") : 0
+            monthVal := monthRes.flag("ok") ? monthRes.get("body").num("total_count") : 0
+
+            return ClientReply.Ok(jsonValue([
+                Json { label: "New users", unit: "count", points },
+                Json { label: "Active users (24h)", unit: "count", points: [Json { timestamp: endMs, value: dayVal }] },
+                Json { label: "Active users (7d)", unit: "count", points: [Json { timestamp: endMs, value: weekVal }] },
+                Json { label: "Active users (30d)", unit: "count", points: [Json { timestamp: endMs, value: monthVal }] }
+            ]))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var typeId = opts.text("resourceTypeId")
+            if typeId == "" { typeId = opts.text("typeId") }
+            if typeId == "" { typeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            if typeId == "instance" {
+                tRes := countUsers(Json {})
+                aRes := countUsers(Json { last_active_at_since: now() - 30 * dayMs })
+                bRes := countUsers(Json { banned: true })
+                showCount := (r: Json) => {
+                    if r.flag("ok") && r.get("body").get("total_count").kind() == "number" {
+                        return "" + r.get("body").num("total_count")
+                    }
+                    return "—"
+                }
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Users", value: showCount(tRes) },
+                    Json { label: "Active (30d)", value: showCount(aRes) },
+                    Json { label: "Banned", value: showCount(bRes) }
+                ]))
+            }
+            if typeId == "organization" {
+                oRes := clerkRequest(ctx, http, "GET", "/organizations/" + pathEncode(externalIdOf(resourceId)), Json { include_members_count: true }, jsonValue(null))
+                if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+                org := oRes.get("body")
+                mcVal := org.get("members_count")
+                mcStr := mcVal.present() && mcVal.kind() != "null" ? mcVal.asText() : "—"
+                piVal := org.get("pending_invitations_count")
+                piStr := piVal.present() && piVal.kind() != "null" ? piVal.asText() : "0"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Members", value: mcStr },
+                    Json { label: "Pending invitations", value: piStr }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "user" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "email", label: "Email", kind: "text", required: true },
+                        Json { key: "firstName", label: "First name", kind: "text", required: false },
+                        Json { key: "lastName", label: "Last name", kind: "text", required: false },
+                        Json {
+                            key: "username",
+                            label: "Username",
+                            kind: "text",
+                            required: false,
+                            description: "Only if usernames are enabled for the instance."
+                        },
+                        Json {
+                            key: "password",
+                            label: "Password",
+                            kind: "password",
+                            required: false,
+                            description: "Leave blank for users who sign in with email codes, magic links, SSO or social accounts."
+                        }
+                    ]
+                })
+            }
+            if typeId == "organization" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "slug",
+                            label: "Slug",
+                            kind: "text",
+                            required: false,
+                            description: "Generated from the name when blank."
+                        },
+                        Json {
+                            key: "createdBy",
+                            label: "Owner",
+                            kind: "select",
+                            required: false,
+                            options: userOptions(),
+                            description: "Becomes the organization's first admin. Optional."
+                        },
+                        Json {
+                            key: "maxAllowedMemberships",
+                            label: "Member limit",
+                            kind: "number",
+                            required: false,
+                            minValue: 0,
+                            description: "0 for unlimited."
+                        }
+                    ]
+                })
+            }
+            if typeId == "domain" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Satellite domain", kind: "text", required: true, placeholder: "satellite.example.com" },
+                        Json { key: "proxyUrl", label: "Proxy URL", kind: "text", required: false, placeholder: "https://satellite.example.com/__clerk" }
+                    ]
+                })
+            }
+            if typeId == "jwt-template" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "supabase" },
+                        Json {
+                            key: "claims",
+                            label: "Claims",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: true,
+                            defaultValue: "{\n  \"email\": \"{{user.primary_email_address}}\"\n}"
+                        },
+                        Json {
+                            key: "lifetime",
+                            label: "Lifetime (seconds)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "60",
+                            minValue: 30,
+                            maxValue: 315360000
+                        },
+                        Json {
+                            key: "allowedClockSkew",
+                            label: "Allowed clock skew (seconds)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "5",
+                            minValue: 0,
+                            maxValue: 300
+                        }
+                    ]
+                })
+            }
+            if typeId == "oauth-application" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "redirectUris", label: "Redirect URIs", kind: "string-list", required: true, addLabel: "+ Add URI" },
+                        Json { key: "scopes", label: "Scopes", kind: "text", required: false, defaultValue: "profile email" },
+                        Json {
+                            key: "public",
+                            label: "Client type",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "Confidential (has a client secret)" },
+                                Json { id: "true", label: "Public (SPA or native, PKCE)" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            if typeId == "enterprise-connection" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "provider",
+                            label: "Identity provider",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "saml_okta",
+                            options: [
+                                Json { id: "saml_okta", label: "Okta Workforce (SAML)" },
+                                Json { id: "saml_microsoft", label: "Microsoft Entra ID (SAML)" },
+                                Json { id: "saml_google", label: "Google Workspace (SAML)" },
+                                Json { id: "saml_custom", label: "Custom SAML provider" }
+                            ]
+                        },
+                        Json {
+                            key: "domains",
+                            label: "Email domains",
+                            kind: "string-list",
+                            required: true,
+                            addLabel: "+ Add domain",
+                            placeholder: "example.com"
+                        },
+                        Json {
+                            key: "idpMetadataUrl",
+                            label: "IdP metadata URL",
+                            kind: "text",
+                            required: false,
+                            description: "Clerk reads the SSO URL, entity ID and certificate from it. Leave blank to configure the IdP later."
+                        }
+                    ]
+                })
+            }
+            if typeId == "machine" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "billing-worker" },
+                        Json {
+                            key: "defaultTokenTtl",
+                            label: "Token TTL (seconds)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "3600",
+                            minValue: 60
+                        }
+                    ]
+                })
+            }
+            if typeId == "allowlist-identifier" || typeId == "blocklist-identifier" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "identifier",
+                            label: "Identifier",
+                            kind: "text",
+                            required: true,
+                            placeholder: "*@example.com",
+                            description: "An email address, a domain wildcard (*@example.com), a phone number or a Web3 wallet."
+                        }
+                    ]
+                })
+            }
+            if typeId == "invitation" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "email", label: "Email", kind: "text", required: true },
+                        Json {
+                            key: "redirectUrl",
+                            label: "Redirect URL",
+                            kind: "text",
+                            required: false,
+                            description: "Where the invitation link lands, usually your sign-up page."
+                        },
+                        Json {
+                            key: "expiresInDays",
+                            label: "Expires in (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "30",
+                            minValue: 1,
+                            maxValue: 365
+                        }
+                    ]
+                })
+            }
+            if typeId == "redirect-url" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "url", label: "URL", kind: "text", required: true, placeholder: "myapp://oauth-callback" }
+                    ]
+                })
+            }
+            return ClientReply.Err("Clerk plugin: cannot create resource type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "user" {
+                emailVal := fields.get("email").present() ? fields.get("email") : jsonValue(null)
+                var body = Json { email_address: [emailVal] }
+                if fields.text("firstName") != "" { body = body.set("first_name", jsonValue(fields.text("firstName"))) }
+                if fields.text("lastName") != "" { body = body.set("last_name", jsonValue(fields.text("lastName"))) }
+                if fields.text("username") != "" { body = body.set("username", jsonValue(fields.text("username"))) }
+                if fields.text("password") != "" {
+                    body = body.set("password", jsonValue(fields.text("password")))
+                } else {
+                    body = body.set("skip_password_requirement", jsonValue(true))
+                }
+                res := clerkRequest(ctx, http, "POST", "/users", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapUser(accountId, res.get("body")))
+            }
+
+            if typeId == "organization" {
+                var body = Json { name: fields.text("name") }
+                if fields.text("slug") != "" { body = body.set("slug", jsonValue(fields.text("slug"))) }
+                if fields.text("createdBy") != "" { body = body.set("created_by", jsonValue(fields.text("createdBy"))) }
+                if fields.text("maxAllowedMemberships") != "" {
+                    body = body.set("max_allowed_memberships", jsonValue(parseNumber(fields.text("maxAllowedMemberships"))))
+                }
+                res := clerkRequest(ctx, http, "POST", "/organizations", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapOrganization(accountId, res.get("body")))
+            }
+
+            if typeId == "domain" {
+                var body = Json { name: fields.text("name"), is_satellite: true }
+                if fields.text("proxyUrl") != "" { body = body.set("proxy_url", jsonValue(fields.text("proxyUrl"))) }
+                res := clerkRequest(ctx, http, "POST", "/domains", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDomain(accountId, res.get("body")))
+            }
+
+            if typeId == "jwt-template" {
+                cRes := parseClaims(fields.text("claims"))
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                var body = Json { name: fields.text("name"), claims: cRes.get("value") }
+                if fields.text("lifetime") != "" {
+                    body = body.set("lifetime", jsonValue(parseNumber(fields.text("lifetime"))))
+                }
+                if fields.text("allowedClockSkew") != "" {
+                    body = body.set("allowed_clock_skew", jsonValue(parseNumber(fields.text("allowedClockSkew"))))
+                }
+                res := clerkRequest(ctx, http, "POST", "/jwt_templates", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapJwtTemplate(accountId, res.get("body")))
+            }
+
+            if typeId == "oauth-application" {
+                scopes := fields.text("scopes") != "" ? fields.text("scopes") : "profile email"
+                body := Json {
+                    name: fields.text("name"),
+                    redirect_uris: parseList(fields.text("redirectUris")),
+                    scopes,
+                    public: fields.text("public") == "true"
+                }
+                res := clerkRequest(ctx, http, "POST", "/oauth_applications", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                app := res.get("body")
+                created := mapOAuthApp(accountId, app)
+                secret := app.text("client_secret")
+                if secret != "" {
+                    keepClientSecret(created.text("id"), secret)
+                    return ClientReply.Ok(created.set("secretStates", jsonValue([
+                        Json {
+                            fieldKey: clientSecretField,
+                            resolution: Json { kind: "plaintext", value: secret }
+                        }
+                    ])))
+                }
+                return ClientReply.Ok(created)
+            }
+
+            if typeId == "enterprise-connection" {
+                prov := fields.text("provider") != "" ? fields.text("provider") : "saml_custom"
+                var body = Json {
+                    name: fields.text("name"),
+                    provider: prov,
+                    domains: parseList(fields.text("domains"))
+                }
+                if fields.text("idpMetadataUrl") != "" {
+                    body = body.set("saml", Json { idp_metadata_url: fields.text("idpMetadataUrl") })
+                }
+                res := clerkRequest(ctx, http, "POST", "/enterprise_connections", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapEnterpriseConnection(accountId, res.get("body")))
+            }
+
+            if typeId == "machine" {
+                var body = Json { name: fields.text("name") }
+                if fields.text("defaultTokenTtl") != "" {
+                    body = body.set("default_token_ttl", jsonValue(parseNumber(fields.text("defaultTokenTtl"))))
+                }
+                res := clerkRequest(ctx, http, "POST", "/machines", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMachine(accountId, res.get("body")))
+            }
+
+            if typeId == "allowlist-identifier" {
+                res := clerkRequest(ctx, http, "POST", "/allowlist_identifiers", Json {}, Json {
+                    identifier: fields.text("identifier"),
+                    notify: false
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapIdentifier(accountId, typeId, res.get("body")))
+            }
+
+            if typeId == "blocklist-identifier" {
+                res := clerkRequest(ctx, http, "POST", "/blocklist_identifiers", Json {}, Json {
+                    identifier: fields.text("identifier")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapIdentifier(accountId, typeId, res.get("body")))
+            }
+
+            if typeId == "invitation" {
+                var body = Json {
+                    email_address: fields.text("email"),
+                    notify: true
+                }
+                if fields.text("redirectUrl") != "" {
+                    body = body.set("redirect_url", jsonValue(fields.text("redirectUrl")))
+                }
+                if fields.text("expiresInDays") != "" {
+                    body = body.set("expires_in_days", jsonValue(parseNumber(fields.text("expiresInDays"))))
+                }
+                res := clerkRequest(ctx, http, "POST", "/invitations", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapInvitation(accountId, res.get("body")))
+            }
+
+            if typeId == "redirect-url" {
+                res := clerkRequest(ctx, http, "POST", "/redirect_urls", Json {}, Json {
+                    url: fields.text("url")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapRedirectUrl(accountId, res.get("body")))
+            }
+
+            return ClientReply.Err("Clerk plugin: cannot create resource type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := pathEncode(externalIdOf(resourceId))
+            keys := fields.keys()
+            hasKey := (k: string) => includes(keys, k)
+
+            if typeId == "instance" {
+                var body = Json {}
+                if hasKey("allowedOrigins") { body = body.set("allowed_origins", jsonValue(parseList(fields.text("allowedOrigins")))) }
+                if fields.text("supportEmail") != "" { body = body.set("support_email", jsonValue(fields.text("supportEmail"))) }
+                if body.keys().length > 0 {
+                    pRes := clerkRequest(ctx, http, "PATCH", "/instance", Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                iRes := fetchInstanceResource(accountId)
+                if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+                return ClientReply.Ok(iRes.get("resource"))
+            }
+
+            if typeId == "user" {
+                var body = Json {}
+                if hasKey("firstName") { body = body.set("first_name", jsonValue(fields.text("firstName"))) }
+                if hasKey("lastName") { body = body.set("last_name", jsonValue(fields.text("lastName"))) }
+                if hasKey("username") { body = body.set("username", jsonValue(fields.text("username"))) }
+                if hasKey("externalId") { body = body.set("external_id", jsonValue(fields.text("externalId"))) }
+                if fields.text("password") != "" { body = body.set("password", jsonValue(fields.text("password"))) }
+                res := clerkRequest(ctx, http, "PATCH", "/users/" + id, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapUser(accountId, res.get("body")))
+            }
+
+            if typeId == "organization" {
+                var body = Json {}
+                if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+                if hasKey("slug") { body = body.set("slug", jsonValue(fields.text("slug"))) }
+                if fields.text("maxAllowedMemberships") != "" {
+                    body = body.set("max_allowed_memberships", jsonValue(parseNumber(fields.text("maxAllowedMemberships"))))
+                }
+                delBool := parseBoolOpt(fields.text("adminDeleteEnabled"), hasKey("adminDeleteEnabled"))
+                if delBool.kind() == "boolean" { body = body.set("admin_delete_enabled", delBool) }
+                pRes := clerkRequest(ctx, http, "PATCH", "/organizations/" + id, Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "domain" {
+                pRes := clerkRequest(ctx, http, "PATCH", "/domains/" + id, Json {}, Json {
+                    proxy_url: fields.text("proxyUrl")
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "jwt-template" {
+                curRes := clerkRequest(ctx, http, "GET", "/jwt_templates/" + id, Json {}, jsonValue(null))
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                var claims = current.get("claims").present() ? current.get("claims") : Json {}
+                if hasKey("claims") {
+                    cRes := parseClaims(fields.text("claims"))
+                    if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                    claims = cRes.get("value")
+                }
+                var body = Json {
+                    name: hasKey("name") ? fields.text("name") : current.text("name"),
+                    claims
+                }
+                if fields.text("lifetime") != "" {
+                    body = body.set("lifetime", jsonValue(parseNumber(fields.text("lifetime"))))
+                }
+                if fields.text("allowedClockSkew") != "" {
+                    body = body.set("allowed_clock_skew", jsonValue(parseNumber(fields.text("allowedClockSkew"))))
+                }
+                res := clerkRequest(ctx, http, "PATCH", "/jwt_templates/" + id, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapJwtTemplate(accountId, res.get("body")))
+            }
+
+            if typeId == "oauth-application" {
+                var body = Json {}
+                if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+                if hasKey("redirectUris") { body = body.set("redirect_uris", jsonValue(parseList(fields.text("redirectUris")))) }
+                if hasKey("scopes") { body = body.set("scopes", jsonValue(fields.text("scopes"))) }
+                consent := parseBoolOpt(fields.text("consentScreenEnabled"), hasKey("consentScreenEnabled"))
+                if consent.kind() == "boolean" { body = body.set("consent_screen_enabled", consent) }
+                pkce := parseBoolOpt(fields.text("pkceRequired"), hasKey("pkceRequired"))
+                if pkce.kind() == "boolean" { body = body.set("pkce_required", pkce) }
+                res := clerkRequest(ctx, http, "PATCH", "/oauth_applications/" + id, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapOAuthApp(accountId, res.get("body")))
+            }
+
+            if typeId == "enterprise-connection" {
+                var body = Json {}
+                if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+                if hasKey("domains") { body = body.set("domains", jsonValue(parseList(fields.text("domains")))) }
+                active := parseBoolOpt(fields.text("active"), hasKey("active"))
+                if active.kind() == "boolean" { body = body.set("active", active) }
+                syncAttr := parseBoolOpt(fields.text("syncUserAttributes"), hasKey("syncUserAttributes"))
+                if syncAttr.kind() == "boolean" { body = body.set("sync_user_attributes", syncAttr) }
+                res := clerkRequest(ctx, http, "PATCH", "/enterprise_connections/" + id, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapEnterpriseConnection(accountId, res.get("body")))
+            }
+
+            if typeId == "machine" {
+                var body = Json {}
+                if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("defaultTokenTtl") != "" {
+                    body = body.set("default_token_ttl", jsonValue(parseNumber(fields.text("defaultTokenTtl"))))
+                }
+                res := clerkRequest(ctx, http, "PATCH", "/machines/" + id, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMachine(accountId, res.get("body")))
+            }
+
+            return ClientReply.Err("Clerk plugin: cannot update resource type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := pathEncode(externalIdOf(resourceId))
+
+            if typeId == "invitation" {
+                res := clerkRequest(ctx, http, "POST", "/invitations/" + id + "/revoke", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            var path = ""
+            if typeId == "user" { path = "/users/" + id }
+            else if typeId == "organization" { path = "/organizations/" + id }
+            else if typeId == "domain" { path = "/domains/" + id }
+            else if typeId == "jwt-template" { path = "/jwt_templates/" + id }
+            else if typeId == "oauth-application" { path = "/oauth_applications/" + id }
+            else if typeId == "enterprise-connection" { path = "/enterprise_connections/" + id }
+            else if typeId == "machine" { path = "/machines/" + id }
+            else if typeId == "allowlist-identifier" { path = "/allowlist_identifiers/" + id }
+            else if typeId == "blocklist-identifier" { path = "/blocklist_identifiers/" + id }
+            else if typeId == "redirect-url" { path = "/redirect_urls/" + id }
+
+            if path == "" {
+                return ClientReply.Err("Clerk plugin: cannot delete resource type \"" + typeId + "\"", 0)
+            }
+            res := clerkRequest(ctx, http, "DELETE", path, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resourceId = resource.text("id")
+            if resourceId == "" { resourceId = resource.text("resourceId") }
+            var raw = resource.text("externalId")
+            if raw == "" { raw = externalIdOf(resourceId) }
+            id := pathEncode(raw)
+
+            if typeId == "user" {
+                if actionId == "ban" || actionId == "unban" || actionId == "lock" || actionId == "unlock" {
+                    res := clerkRequest(ctx, http, "POST", "/users/" + id + "/" + actionId, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "disable-mfa" {
+                    res := clerkRequest(ctx, http, "DELETE", "/users/" + id + "/mfa", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "revoke-sessions" {
+                    sessRes := listActiveSessions(raw, 0, false)
+                    if !sessRes.flag("ok") { return ClientReply.Err(sessRes.text("error"), sessRes.num("status")) }
+                    for s in sessRes.rows("items") {
+                        rRes := clerkRequest(ctx, http, "POST", "/sessions/" + pathEncode(s.text("id")) + "/revoke", Json {}, jsonValue(null))
+                        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                    }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "instance" && actionId == "enable-webhooks" {
+                res := clerkRequest(ctx, http, "POST", "/webhooks/svix", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Clerk plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        enrichDetail: (resource: Json) => {
+            raw := externalIdOf(resource.text("id"))
+            id := pathEncode(raw)
+            typeId := resource.text("resourceTypeId")
+            var resolved = resource.get("resolvedOutputs")
+
+            if typeId == "user" {
+                sessRes := listActiveSessions(raw, 500, true)
+                sessions := sessRes.flag("ok") ? sessRes.rows("items") : []
+                memRes := listPages(ctx, http, "/users/" + id + "/organization_memberships", Json {}, 500, true)
+                memberships := memRes.flag("ok") ? memRes.rows("items") : []
+                orgRes := listPages(ctx, http, "/organizations", Json {}, 500, true)
+                orgs := orgRes.flag("ok") ? orgRes.rows("items") : []
+                roles := roleOptions()
+
+                var sessList: Json[] = []
+                for s in sessions {
+                    sessList.push(Json {
+                        id: s.text("id"),
+                        lastActive: isoFromMs(s.get("last_active_at")),
+                        expires: isoFromMs(s.get("expire_at")),
+                        client: s.text("client_id")
+                    })
+                }
+                var memList: Json[] = []
+                for m in memberships {
+                    memList.push(Json {
+                        id: m.get("organization").text("id"),
+                        label: m.get("organization").text("name"),
+                        role: m.text("role")
+                    })
+                }
+                var orgOpts: Json[] = []
+                for o in orgs {
+                    orgOpts.push(Json { id: o.text("id"), label: o.text("name") })
+                }
+
+                resolved = resolved
+                    .set("__sessions__", jsonValue(jsonValue(sessList).encode()))
+                    .set("__memberships__", jsonValue(jsonValue(memList).encode()))
+                    .set("__orgOptions__", jsonValue(jsonValue(orgOpts).encode()))
+                    .set("__roleOptions__", jsonValue(jsonValue(roles).encode()))
+                return ClientReply.Ok(resource.set("resolvedOutputs", resolved))
+            }
+
+            if typeId == "organization" {
+                memRes := listPages(ctx, http, "/organizations/" + id + "/memberships", Json {}, 1000, true)
+                members := memRes.flag("ok") ? memRes.rows("items") : []
+                users := userOptions()
+                roles := roleOptions()
+                invRes := listPages(ctx, http, "/organizations/" + id + "/invitations", Json { status: "pending" }, 500, true)
+                invitations := invRes.flag("ok") ? invRes.rows("items") : []
+
+                var memList: Json[] = []
+                for m in members {
+                    pud := m.get("public_user_data")
+                    uid := pud.text("user_id")
+                    ident := pud.text("identifier")
+                    memList.push(Json {
+                        id: uid,
+                        label: ident != "" ? ident : uid,
+                        role: m.text("role")
+                    })
+                }
+                var invList: Json[] = []
+                for inv in invitations {
+                    invList.push(Json {
+                        id: inv.text("id"),
+                        label: inv.text("email_address"),
+                        role: inv.text("role")
+                    })
+                }
+
+                resolved = resolved
+                    .set("__members__", jsonValue(jsonValue(memList).encode()))
+                    .set("__userOptions__", jsonValue(jsonValue(users).encode()))
+                    .set("__roleOptions__", jsonValue(jsonValue(roles).encode()))
+                    .set("__invitations__", jsonValue(jsonValue(invList).encode()))
+                return ClientReply.Ok(resource.set("resolvedOutputs", resolved))
+            }
+
+            if typeId == "machine" {
+                mRes := listPages(ctx, http, "/machines", Json {}, 500, true)
+                machines := mRes.flag("ok") ? mRes.rows("items") : []
+                var opts: Json[] = []
+                for m in machines {
+                    if m.text("id") == raw { continue }
+                    opts.push(Json { id: m.text("id"), label: m.text("name") })
+                }
+                resolved = resolved.set("__machineOptions__", jsonValue(jsonValue(opts).encode()))
+                return ClientReply.Ok(resource.set("resolvedOutputs", resolved))
+            }
+
+            return ClientReply.Ok(resource)
+        },
+        renderDetail: (resource: Json) => {
+            return ClientReply.Ok(renderClerkDetail(resource, resourceTypes))
+        },
+        renderSidebarItem: (resource: Json) => {
+            return renderClerkSidebar(resource)
+        },
+        capabilities
+    }
+}

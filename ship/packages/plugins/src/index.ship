@@ -1,0 +1,131 @@
+import { PluginEntry, pluginCatalog, logoData, pluginHasOAuth, checkDeclaration } from "./catalog"
+import { contains, toLower } from "std/str"
+import { PluginCredField, pluginCredentialFields } from "./credentials"
+import { resourceTypePluralName, resourceTypeDisplayName } from "./resource_types"
+
+export func getResourceTypePluralName(pluginId: string, typeId: string) string {
+    return resourceTypePluralName(pluginId, typeId)
+}
+
+export func getResourceTypeDisplayName(pluginId: string, typeId: string) string {
+    return resourceTypeDisplayName(pluginId, typeId)
+}
+
+export func getPluginCredFields(pluginId: string) PluginCredField[] {
+    return pluginCredentialFields(pluginId)
+}
+
+export func hasPluginOAuth(pluginId: string) bool {
+    return pluginHasOAuth(pluginId)
+}
+
+export func getPluginPreflight(pluginId: string) string {
+    return checkDeclaration(pluginId)
+}
+
+export func allPlugins() PluginEntry[] {
+    return pluginCatalog()
+}
+
+export func totalPluginCount() number {
+    return pluginCatalog().length
+}
+
+export func findPlugin(pluginId: string) PluginEntry {
+    for p in allPlugins() {
+        if p.id == pluginId {
+            return p
+        }
+    }
+    return PluginEntry { id: pluginId, displayName: pluginId, egressHost: "", resourceTypeCount: 0 }
+}
+
+export func searchPlugins(query: string) PluginEntry[] {
+    var out: PluginEntry[] = []
+    filter := toLower(query)
+    for p in allPlugins() {
+        if contains(toLower(p.displayName), filter) {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+export func pluginLogoSvg(pluginId: string) string {
+    return logoData(pluginId)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func search_plugins_is_case_insensitive_and_preserves_whitespace() {
+        awsMatches := searchPlugins("amazon WEB")
+        assertEq(awsMatches.length, 1)
+        assertEq(awsMatches[0].id, "aws")
+
+        // Leading whitespace is preserved and must not match "Amazon Web Services"
+        assertEq(searchPlugins(" Amazon Web").length, 0)
+        assertEq(searchPlugins("nonexistent-provider-xyz").length, 0)
+
+        // Empty query returns the full catalog
+        assertEq(searchPlugins("").length, totalPluginCount())
+
+        cloudMatches := searchPlugins("CLOUD")
+        assert(cloudMatches.length >= 20, "expected at least 20 plugins matching CLOUD")
+        var foundCloudflare = false
+        var foundAlibaba = false
+        for item in cloudMatches {
+            if item.id == "cloudflare" { foundCloudflare = true }
+            if item.id == "alibaba-cloud" { foundAlibaba = true }
+        }
+        assert(foundCloudflare, "expected cloudflare in CLOUD search results")
+        assert(foundAlibaba, "expected alibaba-cloud in CLOUD search results")
+    }
+
+    [test]
+    func find_plugin_returns_catalog_entry_or_fallback_stub() {
+        aws := findPlugin("aws")
+        assertEq(aws.id, "aws")
+        assertEq(aws.displayName, "Amazon Web Services")
+        assertEq(aws.egressHost, "*.amazonaws.com")
+        assert(aws.resourceTypeCount >= 65)
+
+        anthropic := findPlugin("anthropic")
+        assertEq(anthropic.id, "anthropic")
+        assertEq(anthropic.displayName, "Anthropic")
+        assertEq(anthropic.egressHost, "api.anthropic.com")
+
+        missing := findPlugin("unknown-provider")
+        assertEq(missing.id, "unknown-provider")
+        assertEq(missing.displayName, "unknown-provider")
+        assertEq(missing.egressHost, "")
+        assertEq(missing.resourceTypeCount, 0)
+    }
+
+    [test]
+    func total_plugin_count_and_all_plugins_stay_consistent() {
+        plugins := allPlugins()
+        assertEq(totalPluginCount(), plugins.length)
+        assert(totalPluginCount() >= 153)
+    }
+
+    [test]
+    func facade_delegates_preflight_oauth_logo_credentials_and_resource_names() {
+        awsPreflight := getPluginPreflight("aws")
+        assertContains(awsPreflight, "infrastructure")
+        assertContains(awsPreflight, "costs")
+        assertEq(getPluginPreflight("nonexistent-plugin"), "")
+
+        assertEq(hasPluginOAuth("github"), true)
+        assertEq(hasPluginOAuth("aws"), false)
+
+        assertEq(getPluginCredFields("aws").length, 3)
+        assertEq(getResourceTypeDisplayName("aws", "ec2-instance"), "EC2 Instance")
+        assertEq(getResourceTypePluralName("aws", "ec2-instance"), "EC2 Instances")
+
+        assertContains(pluginLogoSvg("aws"), "<svg")
+        assertEq(pluginLogoSvg("nonexistent-plugin"), "")
+    }
+}

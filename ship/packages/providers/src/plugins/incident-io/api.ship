@@ -1,0 +1,195 @@
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { join, indexOf, substring, len } from "std/str"
+import { ceil } from "std/math"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiBase() string {
+    return "https://api.incident.io"
+}
+
+export func vendorName() string {
+    return "incident.io"
+}
+
+export func defaultPageSize() number {
+    return 100
+}
+
+export func listRowLimit() number {
+    return 10000
+}
+
+export func readAllMaxPages(pageSize: number) number {
+    return ceil(listRowLimit() / pageSize)
+}
+
+func appendQueryParam(parts: string[], key: string, value: Json) void {
+    if !value.present() || value.kind() == "null" { return }
+    k := value.kind()
+    if k == "array" {
+        for item in value.list() {
+            appendQueryParam(parts, key, item)
+        }
+        return
+    }
+    if k == "object" {
+        for op in value.keys() {
+            appendQueryParam(parts, key + "[" + op + "]", value.get(op))
+        }
+        return
+    }
+    strVal := k == "number" ? "" + value.asNum() : k == "boolean" ? (value.asBool() ? "true" : "false") : value.asText()
+    parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(strVal))
+}
+
+export func queryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if val.kind() == "string" && val.asText() == "" { continue }
+        appendQueryParam(parts, key, val)
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+export func describeError(status: number, rawText: string, path: string) Json {
+    var message = rawText
+    var code = ""
+    parsed := readJson(rawText)
+    if parsed.kind() == "object" {
+        errors := parsed.rows("errors")
+        if errors.length > 0 {
+            var pieces: string[] = []
+            for e in errors {
+                m := e.text("message") != "" ? e.text("message") : e.text("code")
+                field := e.get("source").text("field")
+                pieces.push(field != "" ? m + " (" + field + ")" : m)
+            }
+            message = join(pieces, "; ")
+            code = errors[0].text("code")
+        } else if parsed.text("type") != "" {
+            message = parsed.text("type")
+        }
+    }
+    hint := status == 401
+        ? " Check the API key (Settings, API keys in incident.io)."
+        : status == 403
+            ? " The API key is missing a permission this needs; edit the key's permissions in incident.io."
+            : status == 429
+                ? " incident.io is rate limiting this key; try again shortly."
+                : ""
+    detail := message != "" ? message : "(empty)"
+    return Json {
+        ok: false,
+        status,
+        code,
+        error: "incident.io API error " + status + " for " + path + ": " + detail + "." + hint
+    }
+}
+
+func extractRawErrorBody(rawMessage: string) string {
+    sep := indexOf(rawMessage, ": ")
+    if sep < 0 { return rawMessage }
+    return substring(rawMessage, sep + 2, len(rawMessage))
+}
+
+export func ioRequest(ctx: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    qs := queryString(query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: apiBase() + path + qs,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + ctx.text("apiKey")
+        },
+        extraHeaders,
+        body: encodedBody,
+        contentType: "with-body",
+        caCert: ctx.text("caCert"),
+        responseAs: "json"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return Json { ok: false, status: 0, code: "", error: res.text("error") }
+        }
+        return describeError(status, extractRawErrorBody(res.text("error")), path)
+    }
+    return res
+}
+
+export func ioGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return ioRequest(ctx, http, "GET", path, query, jsonValue(null), Json {})
+}
+
+export func ioPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    return ioRequest(ctx, http, "POST", path, query, body, extraHeaders)
+}
+
+export func ioPut(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ioRequest(ctx, http, "PUT", path, query, body, Json {})
+}
+
+export func ioDelete(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return ioRequest(ctx, http, "DELETE", path, query, jsonValue(null), Json {})
+}
+
+export func requireIoList(body: Json, path: string, listKey: string) Json {
+    check := requireListPage(body, vendorName(), path, listKey)
+    if !check.flag("ok") {
+        return Json { ok: false, status: 0, incomplete: true, items: [], error: check.text("error") }
+    }
+    return Json { ok: true, items: check.get("items") }
+}
+
+export func ioGetAll(ctx: Json, http: HttpHostServices, path: string, listKey: string, query: Json, pageSize: number, maxPages: number, partial: bool) Json {
+    size := pageSize > 0 ? pageSize : defaultPageSize()
+    limit := maxPages > 0 ? maxPages : readAllMaxPages(size)
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page_size", jsonValue(size))
+        if cursor != "" {
+            q = q.set("after", jsonValue(cursor))
+        }
+        res := ioGet(ctx, http, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := requireIoList(body, path, listKey)
+        if !checked.flag("ok") {
+            return checked
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        nextCursor := body.get("pagination_meta").text("after")
+        if nextCursor == "" {
+            return Json { ok: true, items: all }
+        }
+        if nextCursor == cursor {
+            if partial {
+                return Json { ok: true, items: all, truncated: true }
+            }
+            truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+            return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+    return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+}

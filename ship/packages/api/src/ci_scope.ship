@@ -1,0 +1,191 @@
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { contains, join, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { gitHost } from "./ci_base"
+
+// Which repositories and branches a permission given to CI covers.
+
+const FORMER_GIT_HOST = "git.infrawrench.com"
+
+// A repository as a list of repositories spells it.
+export func grantRepoName(run: Json) string {
+    repo := run.text("repo_full_name")
+    return run.text("git_repository_id") != "" ? gitHost() + "/" + repo : repo
+}
+
+func listed(repos: Json, repo: string) bool {
+    for one in repos.list() { if toLower(one.asText()) == toLower(repo) { return true } }
+    return false
+}
+
+// `repos` is a list, or null for every repository of the organization. A
+// person's own repository is only covered by a list that names it.
+export func grantCoversRepo(repos: Json, run: Json, personal: bool) bool {
+    if repos.kind() != "array" { return !personal }
+    if listed(repos, grantRepoName(run)) { return true }
+    return run.text("git_repository_id") != "" && listed(repos, FORMER_GIT_HOST + "/" + run.text("repo_full_name"))
+}
+
+// `**` crosses slashes; one star does not. `any` is what `?` stands for.
+func patternOf(glob: string, any: string) string {
+    var out = ""
+    var starred = false
+    for c in split(glob, "") {
+        if c == "*" {
+            if starred { out = substring(out, 0, len(out) - 5) + ".*" } else { out = out + "[^/]*" }
+            starred = !starred
+            continue
+        }
+        starred = false
+        out = out + (c == "?" ? any : contains(".+^${}()|[]\\", c) ? "\\" + c : c)
+    }
+    return "^" + out + "$"
+}
+
+export func branchGlobs(pattern: string) string[] {
+    var out: string[] = []
+    for glob in split(pattern, ",") { if trim(glob) != "" { out.push(trim(glob)) } }
+    return out
+}
+
+// `pattern` is text, or null for every branch.
+export func branchCovered(pattern: Json, branch: string) bool {
+    if pattern.kind() != "string" { return true }
+    for glob in branchGlobs(pattern.asText()) { if testPattern(patternOf(glob, "[^/]"), "", branch) { return true } }
+    return false
+}
+
+// The same for one pattern as protected branches take them, where `?` is only
+// a question mark.
+export func protectedPatternCovers(pattern: string, branch: string) bool {
+    if branch == "" || pattern == "" || len(pattern) > 200 || testPattern("[\\s\\x00-\\x1f\\x7f]|^refs/|^/|/$|//", "", pattern) { return false }
+    return testPattern(patternOf(pattern, "\\?"), "", branch)
+}
+
+// Why a permission does not cover this run, or "".
+export func scopeRefusal(what: string, run: Json, personal: bool, repos: Json, pattern: Json) string {
+    if grantCoversRepo(repos, run, personal) && branchCovered(pattern, run.text("head_ref")) { return "" }
+    return personal && repos.kind() != "array"
+        ? what + " is lent to the organization's own repositories; a person's repository is lent it by name (" + grantRepoName(run) + ")"
+        : what + " is not lent to CI for " + run.text("repo_full_name") + " on " + run.text("head_ref")
+}
+
+func isPair(name: string) bool { return testPattern("^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$", "", name) }
+
+export func isGitGrantRepoName(name: string) bool {
+    for host in [gitHost(), FORMER_GIT_HOST] {
+        if startsWith(toLower(name), host + "/") && isPair(substring(name, len(host) + 1, len(name))) { return true }
+    }
+    return false
+}
+
+// A list of repositories with the forge's former name replaced and nothing
+// twice. Null stays null.
+export func normalizeGrantRepos(repos: Json) Json {
+    if repos.kind() != "array" { return jsonValue(null) }
+    var seen: string[] = []
+    var out: Json[] = []
+    for one in repos.list() {
+        name := one.asText()
+        rest := startsWith(toLower(name), FORMER_GIT_HOST + "/") && gitHost() != FORMER_GIT_HOST ? substring(name, len(FORMER_GIT_HOST) + 1, len(name)) : ""
+        now := isPair(rest) ? gitHost() + "/" + rest : name
+        if includes(seen, toLower(now)) { continue }
+        seen.push(toLower(now))
+        out.push(jsonValue(now))
+    }
+    return jsonValue(out)
+}
+
+func ciAlias(name: string) string {
+    var out = ""
+    for c in split(toLower(name), "") { out = out + (testPattern("^[a-z0-9]$", "", c) ? c : " ") }
+    var words: string[] = []
+    for word in split(out, " ") { if word != "" { words.push(word) } }
+    slug := substring(join(words, "-"), 0, 48)
+    return slug != "" ? slug : "connection"
+}
+
+// Names good for files, each used once in a run. They are given out in sorted
+// order first, so they do not depend on the order of the jobs.
+export struct Aliases {
+    given: Dict<string>
+    taken: string[]
+}
+
+export func newAliases(names: string[]) Aliases {
+    var none: string[] = []
+    aliases := Aliases { given: dict<string>(), taken: none }
+    for name in sorted(names, compareText) { _alias := aliasFor(aliases, name) }
+    return aliases
+}
+
+export func aliasFor(aliases: Aliases, name: string) string {
+    known := aliases.given.getOr(name, "")
+    if known != "" { return known }
+    base := ciAlias(name)
+    var alias = base
+    var n = 2
+    for includes(aliases.taken, alias) {
+        alias = base + "-" + n
+        n = n + 1
+    }
+    aliases.taken.push(alias)
+    aliases.given.put(name, alias)
+    return alias
+}
+
+// What one job names, out of a run's access list. A matrix job's id is its
+// key and a suffix in brackets.
+export func accessOfJob(access: Json[], job: string, pipeline: string) Json[] {
+    var mine: Json[] = []
+    var same: Json[] = []
+    for one in access {
+        if job != one.text("job") && !startsWith(job, one.text("job") + "[") { continue }
+        mine.push(one)
+        if one.text("pipeline") == pipeline { same.push(one) }
+    }
+    return same.length > 0 ? same : mine
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_branch_pattern_covers_only_what_it_says() {
+        covered := (pattern: string, branch: string) => branchCovered(jsonValue(pattern), branch)
+        assert(covered("main, release/*", "release/1"))
+        assert(!covered("main, release/*", "release/1/x"))
+        assert(covered("release/**", "release/1/x"))
+        assert(covered("v?.0", "v1.0"))
+        assert(!covered("v?.0", "v1x0"))
+        assert(!covered(" , ", "main"))
+        assert(branchCovered(jsonValue(null), "anything"))
+    }
+
+    [test]
+    func a_pattern_nobody_could_have_set_lends_nothing() {
+        assert(protectedPatternCovers("release/**", "release/1/x") && !protectedPatternCovers("release/*", "release/1/x"))
+        for pattern in ["", "refs/heads/main", "main ", "ma\nin", "/main", "a//b", "m?in"] { assert(!protectedPatternCovers(pattern, "main")) }
+        assert(!protectedPatternCovers("**\n", "main\n"))
+    }
+
+    [test]
+    func a_persons_repository_is_only_covered_by_name() {
+        run := Json { repo_full_name: "sam/app", git_repository_id: "r1" }
+        assert(grantCoversRepo(jsonValue(null), run, false))
+        assert(!grantCoversRepo(jsonValue(null), run, true))
+        assert(grantCoversRepo(jsonValue(["git.infrawrench.com/Sam/app"]), run, true))
+        // The same name on GitHub is another repository.
+        assert(!grantCoversRepo(jsonValue(["sam/app"]), run, false))
+    }
+
+    [test]
+    func two_names_never_share_a_file() {
+        aliases := newAliases(["a_b", "a-b", "Ünï"])
+        assertEq(aliasFor(aliases, "a-b"), "a-b")
+        assertEq(aliasFor(aliases, "a_b"), "a-b-2")
+        assertEq(aliasFor(aliases, "!!"), "connection")
+    }
+}

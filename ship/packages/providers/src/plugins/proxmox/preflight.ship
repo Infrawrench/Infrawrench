@@ -1,0 +1,229 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { join } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { pveGet } from "./api"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+export func preflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "resources",
+            label: "Inventory",
+            description: "List nodes, guests, storage, pools, backups and the cluster's HA and firewall configuration",
+            essential: true,
+            requiredPermissions: [
+                perm("Sys.Audit", "Read node status, cluster, HA, firewall and backup job settings"),
+                perm("VM.Audit", "Read VM and container configuration"),
+                perm("Datastore.Audit", "Read storage and its content"),
+                perm("Pool.Audit", "Read resource pools")
+            ]
+        },
+        Json {
+            id: "power",
+            label: "Power actions",
+            description: "Start, shut down, reboot, stop, suspend and resume guests",
+            requiredPermissions: [perm("VM.PowerMgmt", "Change guest power state")]
+        },
+        Json {
+            id: "addresses",
+            label: "Guest IP addresses",
+            description: "Read VM addresses from the QEMU guest agent for SSH",
+            requiredPermissions: [
+                perm("VM.GuestAgent.Audit", "Run read-only guest agent commands (Proxmox VE 9; VM.Monitor on 8.x)")
+            ]
+        },
+        Json {
+            id: "create",
+            label: "Create and edit guests",
+            description: "Create VMs and containers, clone templates, edit CPU, memory and options",
+            requiredPermissions: [
+                perm("VM.Allocate", "Create and remove guests"),
+                perm("VM.Clone", "Clone guests and templates"),
+                perm("VM.Config.CPU", "Change CPU settings"),
+                perm("VM.Config.Memory", "Change memory"),
+                perm("VM.Config.Disk", "Add and resize disks"),
+                perm("VM.Config.Network", "Configure network devices"),
+                perm("VM.Config.Options", "Change name, tags, notes and boot options"),
+                perm("VM.Config.CDROM", "Attach installation ISOs"),
+                perm("VM.Config.Cloudinit", "Set cloud-init user, keys and addresses"),
+                perm("Datastore.AllocateSpace", "Allocate disk space on storage"),
+                perm("SDN.Use", "Attach guests to bridges and VNets")
+            ]
+        },
+        Json {
+            id: "snapshots",
+            label: "Snapshots",
+            description: "Take and delete snapshots",
+            requiredPermissions: [
+                perm("VM.Snapshot", "Take and delete snapshots"),
+                perm("VM.Snapshot.Rollback", "Roll back to snapshots")
+            ]
+        },
+        Json {
+            id: "backups",
+            label: "Backups and backup jobs",
+            description: "Back up and restore guests",
+            requiredPermissions: [
+                perm("VM.Backup", "Back up and restore guests"),
+                perm("Datastore.AllocateSpace", "Write backups to storage"),
+                perm("Sys.Modify", "Create and edit scheduled backup jobs")
+            ]
+        },
+        Json {
+            id: "migrate",
+            label: "Migration",
+            description: "Move guests between nodes",
+            requiredPermissions: [perm("VM.Migrate", "Move guests between nodes")]
+        },
+        Json {
+            id: "ha",
+            label: "High availability",
+            description: "Create and change HA resources and rules",
+            requiredPermissions: [perm("Sys.Console", "Create and change HA resources and rules")]
+        },
+        Json {
+            id: "firewall",
+            label: "Firewall",
+            description: "Edit datacenter firewall rules, groups, aliases and IP sets",
+            requiredPermissions: [
+                perm("Sys.Modify", "Edit datacenter firewall rules, groups, aliases and IP sets")
+            ]
+        },
+        Json {
+            id: "pools",
+            label: "Pools",
+            description: "Create, edit and remove pools",
+            requiredPermissions: [perm("Pool.Allocate", "Create, edit and remove pools")]
+        },
+        Json {
+            id: "logs",
+            label: "Node logs",
+            description: "Read the node journal",
+            requiredPermissions: [perm("Sys.Syslog", "Read the node journal")]
+        },
+        Json {
+            id: "downloads",
+            label: "Download ISOs and templates",
+            description: "Store ISOs and container templates",
+            requiredPermissions: [
+                perm("Datastore.AllocateTemplate", "Store ISOs and container templates"),
+                perm("Sys.AccessNetwork", "Let the node fetch a URL (Proxmox VE 9; Sys.Modify on 8.x)")
+            ]
+        }
+    ]
+}
+
+export func heldPrivileges(perms: Json) Json {
+    var root: string[] = []
+    var anywhere: string[] = []
+    if perms.kind() == "object" {
+        for path in perms.keys() {
+            privs := perms.get(path)
+            if privs.kind() != "object" { continue }
+            for priv in privs.keys() {
+                if !includes(anywhere, priv) { anywhere.push(priv) }
+                if path == "/" && !includes(root, priv) { root.push(priv) }
+            }
+        }
+    }
+    return Json { root, anywhere }
+}
+
+export func proxmoxVerifyCredentials(cfg: Json, http: HttpHostServices) Json {
+    caps := preflightCapabilities()
+    res := pveGet(cfg, http, "/access/permissions", Json {})
+    if !res.flag("ok") {
+        var unknownChecks: Json[] = []
+        for c in caps {
+            unknownChecks.push(Json {
+                capabilityId: c.text("id"),
+                status: "unknown",
+                message: res.text("error")
+            })
+        }
+        return Json { checks: unknownChecks }
+    }
+    perms := res.get("data")
+    held := heldPrivileges(perms)
+    var rootList: string[] = []
+    for r in held.rows("root") { rootList.push(r.asText()) }
+    var anyList: string[] = []
+    for a in held.rows("anywhere") { anyList.push(a.asText()) }
+
+    var checks: Json[] = []
+    for cap in caps {
+        var missing: Json[] = []
+        for p in cap.rows("requiredPermissions") {
+            pid := p.text("id")
+            if pid == "VM.GuestAgent.Audit" && (includes(anyList, "VM.Monitor") || includes(anyList, "VM.GuestAgent.Unrestricted")) {
+                continue
+            }
+            if pid == "Sys.AccessNetwork" && includes(rootList, "Sys.Modify") {
+                continue
+            }
+            if !includes(anyList, pid) {
+                missing.push(p)
+            }
+        }
+        if missing.length == 0 {
+            checks.push(Json { capabilityId: cap.text("id"), status: "ok" })
+        } else {
+            checks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "missing",
+                missingPermissions: missing,
+                message: "Grant a role with these privileges to the API token (and its user, when privilege separation is on)."
+            })
+        }
+    }
+    var hasNonRoot = false
+    if perms.kind() == "object" {
+        for k in perms.keys() {
+            if k != "/" { hasNonRoot = true }
+        }
+    }
+    var out = Json { checks }
+    if hasNonRoot && rootList.length == 0 {
+        out = out.set("identity", jsonValue("Token has privileges on specific paths only"))
+    }
+    return out
+}
+
+export func proxmoxPolicyTemplate(capabilityIds: string[]) Json {
+    caps := preflightCapabilities()
+    useAll := capabilityIds.length == 0
+    var privs: string[] = []
+    for cap in caps {
+        if !useAll && !includes(capabilityIds, cap.text("id")) { continue }
+        for p in cap.rows("requiredPermissions") {
+            pid := p.text("id")
+            if !includes(privs, pid) { privs.push(pid) }
+        }
+    }
+    ordered := sorted(privs, (a: string, b: string) => compareText(a, b))
+    list := join(ordered, ",")
+    document := join([
+        "# Run on any Proxmox VE node as root.",
+        "pveum role add Infrawrench --privs \"" + list + "\"",
+        "pveum user add infrawrench@pve --comment \"Infrawrench\"",
+        "pveum acl modify / --users infrawrench@pve --roles Infrawrench",
+        "pveum user token add infrawrench@pve infrawrench --privsep 1",
+        "pveum acl modify / --tokens 'infrawrench@pve!infrawrench' --roles Infrawrench",
+        "# Token ID: infrawrench@pve!infrawrench   Secret: the 'value' printed by 'token add'.",
+        "# On Proxmox VE 8.x replace VM.GuestAgent.Audit with VM.Monitor and drop Sys.AccessNetwork."
+    ], "\n")
+    return Json {
+        formatLabel: "pveum commands",
+        language: "text",
+        document,
+        instructions: "Run these in a root shell on a Proxmox VE node (Datacenter, node, Shell). They create a role, a user and a privilege-separated API token holding only what you selected.",
+        helpLink: Json {
+            label: "Proxmox VE user management",
+            url: "https://pve.proxmox.com/pve-docs/chapter-pveum.html"
+        }
+    }
+}

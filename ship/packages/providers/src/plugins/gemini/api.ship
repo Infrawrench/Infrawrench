@@ -1,0 +1,137 @@
+import { jsonValue } from "std/json"
+import { ceil } from "std/math"
+import { startsWith, stripPrefix } from "std/str"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func geminiBaseUrl() string {
+    return "https://generativelanguage.googleapis.com/v1beta"
+}
+
+export func geminiMaxListRows() number { return 25000 }
+export func geminiPickerMaxPages() number { return 25 }
+
+export func geminiHeaders(apiKey: string) Json {
+    return Json {
+        "x-goog-api-key": apiKey,
+        Accept: "application/json"
+    }
+}
+
+export func modelSegment(model: string) string {
+    return startsWith(model, "models/") ? stripPrefix(model, "models/") : model
+}
+
+export func modelPath(model: string) string {
+    return startsWith(model, "models/") ? model : "models/" + model
+}
+
+export func geminiApiConfig(apiKey: string, caCert: string) Json {
+    return Json {
+        vendor: "Gemini",
+        baseUrl: geminiBaseUrl(),
+        headers: geminiHeaders(apiKey),
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func geminiRequest(cfg: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Gemini",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+func isOmittedProto3List(body: Json, listKey: string, tokenKey: string) bool {
+    if body.kind() != "object" { return false }
+    if body.get(listKey).exists() { return false }
+    for field in body.keys() {
+        if field != tokenKey { return false }
+    }
+    return true
+}
+
+// Walk a Google-standard pageSize/pageToken -> nextPageToken (or snake_case) list.
+// Returns Json { ok, items, error, status }
+export func walkGeminiPages(
+    cfg: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    pageSize: number,
+    maxPagesOpt: number,
+    partial: bool,
+    snakeCase: bool,
+    extraQuery: Json
+) Json {
+    tokenKey := snakeCase ? "next_page_token" : "nextPageToken"
+    sizeParam := snakeCase ? "page_size" : "pageSize"
+    tokenParam := snakeCase ? "page_token" : "pageToken"
+    maxPages := maxPagesOpt > 0 ? maxPagesOpt : ceil(geminiMaxListRows() / pageSize)
+
+    var all: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < maxPages {
+        var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+        q = q.set(sizeParam, jsonValue(pageSize))
+        if pageToken != "" {
+            q = q.set(tokenParam, jsonValue(pageToken))
+        }
+        res := geminiRequest(cfg, httpService, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                error: res.text("error"),
+                status: res.num("status")
+            }
+        }
+        body := res.get("body")
+        var pageItems: Json[] = []
+        if isOmittedProto3List(body, listKey, tokenKey) {
+            pageItems = []
+        } else {
+            checked := requireListPage(body, "Gemini", path, listKey)
+            if !checked.flag("ok") {
+                return Json {
+                    ok: false,
+                    items: [],
+                    error: checked.text("error"),
+                    status: 200
+                }
+            }
+            pageItems = checked.rows("items")
+        }
+        for item in pageItems {
+            all.push(item)
+        }
+        nextVal := body.kind() == "object" ? body.get(tokenKey) : jsonValue(null)
+        nextStr := nextVal.present() ? nextVal.asText() : ""
+        if nextStr == "" {
+            return Json { ok: true, items: all }
+        }
+        pageToken = nextStr
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("Gemini", path, all.length, maxPages, 0)
+    return Json { ok: false, items: [], error: truncErr.errorMessage(), status: 200 }
+}

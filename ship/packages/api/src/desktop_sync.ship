@@ -1,0 +1,206 @@
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { floor, finite, max } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { buildAad, encrypt } from "std/crypto"
+import { HttpReply, httpJson, httpText } from "std/http"
+import { eprintln } from "std/io"
+import { Principal, Route, RouteContext, emptyPrincipal, jsonError } from "./types"
+import { claimedOrg, hasPermission, jsonColumn, memberAccess, recordAuditEvent, timeOrNull } from "./auth"
+import { findRow, findRows } from "./found"
+import { isTrue } from "./team"
+import { bastionChanged } from "./bastion"
+import { Shares, sharesOf, visible } from "./sharing"
+
+// How the desktop app keeps its own copy in step. Every row carries the number
+// of the change that last touched it, and the app asks for what came after.
+
+const FAILED = "Internal server error"
+
+struct Caller {
+    who: Principal
+    refusal: HttpReply | null
+}
+
+func turnedAway(refusal: HttpReply) Caller { return Caller { who: emptyPrincipal(), refusal } }
+
+func callerOf(ctx: RouteContext, scope: string) Caller {
+    var who = ctx.principal
+    if who.apiKeyId != "" || who.agentId != "" {
+        return hasPermission(who, scope) ? Caller { who, refusal: null } : turnedAway(httpText(403, "Missing required scope: " + scope, Json {}))
+    }
+    // A person's token names the organization it was issued for.
+    orgId := claimedOrg(ctx.req, ctx.services)
+    access := memberAccess(ctx.services, orgId, who.userId, true)
+    if orgId == "" || !access.member { return turnedAway(jsonError(401, "Unauthorized")) }
+    who.orgId = orgId
+    who.role = access.role
+    who.permissions = access.permissions
+    return Caller { who, refusal: null }
+}
+
+struct Pulled {
+    rows: Json[]
+    problem: string
+}
+
+func changed(db: SqlDb, sql: string, orgId: string, after: number, shape: (row: Json) => Json) Pulled {
+    read := findRows(db, sql, [jsonValue(orgId), jsonValue(after)])
+    var rows: Json[] = []
+    for row in read.rows { rows.push(shape(row)) }
+    return Pulled { rows, problem: read.problem }
+}
+
+func pull(ctx: RouteContext) HttpReply {
+    caller := callerOf(ctx, "resources:read")
+    if caller.refusal != null { return caller.refusal }
+    asked := ctx.bodyJson.get("lastSyncVersion")
+    if asked.kind() != "number" || asked.asNum() < 0 || floor(asked.asNum()) != asked.asNum() { return jsonError(400, "lastSyncVersion must be a non-negative integer") }
+    orgId := caller.who.orgId
+    after := asked.asNum()
+    var asCaller = ctx
+    asCaller.principal = caller.who
+    shares := sharesOf(asCaller, orgId, "dashboard")
+    accounts := changed(ctx.db, "SELECT id, plugin_id, display_name, encrypted_credentials IS NOT NULL AND encrypted_credentials <> '' AS sealed, sync_version, deleted_at, updated_at FROM accounts WHERE organization_id = $1 AND sync_version > $2", orgId, after, (row: Json) => Json {
+        id: row.get("id"), pluginId: row.get("plugin_id"), displayName: row.get("display_name"), hasCredentials: isTrue(row, "sealed"),
+        syncVersion: row.num("sync_version"), deletedAt: timeOrNull(row, "deleted_at"), updatedAt: timeOrNull(row, "updated_at")
+    })
+    resources := changed(ctx.db, "SELECT id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json, outputs_json, parent_resource_id, sync_version, deleted_at, updated_at FROM resources WHERE organization_id = $1 AND sync_version > $2", orgId, after, (row: Json) => Json {
+        id: row.get("id"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), accountId: row.get("account_id"), displayName: row.get("display_name"),
+        externalId: row.get("external_id"), fieldsJson: jsonColumn(row, "fields_json"), outputsJson: jsonColumn(row, "outputs_json"), parentResourceId: row.get("parent_resource_id"),
+        syncVersion: row.num("sync_version"), deletedAt: timeOrNull(row, "deleted_at"), updatedAt: timeOrNull(row, "updated_at")
+    })
+    dashboards := changed(ctx.db, "SELECT id, name, is_default, sync_version, deleted_at, updated_at FROM dashboards WHERE organization_id = $1 AND sync_version > $2", orgId, after, (row: Json) => Json {
+        id: row.get("id"), name: row.get("name"), isDefault: isTrue(row, "is_default"), syncVersion: row.num("sync_version"), deletedAt: timeOrNull(row, "deleted_at"), updatedAt: timeOrNull(row, "updated_at")
+    })
+    pins := changed(ctx.db, "SELECT p.id, p.dashboard_id, p.resource_id, p.grid_x, p.grid_y, p.grid_w, p.grid_h, p.sync_version, p.deleted_at, p.created_at FROM dashboard_pins p JOIN dashboards d ON d.id = p.dashboard_id WHERE d.organization_id = $1 AND p.sync_version > $2", orgId, after, (row: Json) => Json {
+        id: row.get("id"), dashboardId: row.get("dashboard_id"), resourceId: row.get("resource_id"), gridX: row.num("grid_x"), gridY: row.num("grid_y"), gridW: row.num("grid_w"), gridH: row.num("grid_h"),
+        syncVersion: row.num("sync_version"), deletedAt: timeOrNull(row, "deleted_at"), createdAt: timeOrNull(row, "created_at")
+    })
+    associations := changed(ctx.db, "SELECT a.* FROM associations a JOIN resources r ON r.id = a.consumer_resource_id WHERE r.organization_id = $1 AND a.sync_version > $2", orgId, after, (row: Json) => Json {
+        id: row.get("id"), consumerResourceId: row.get("consumer_resource_id"), consumerFieldKey: row.get("consumer_field_key"), providerResourceId: row.get("provider_resource_id"),
+        providerOutputKey: row.get("provider_output_key"), syncVersion: row.num("sync_version"), deletedAt: timeOrNull(row, "deleted_at"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    })
+    for part in [accounts, resources, dashboards, pins, associations] {
+        if part.problem != "" {
+            eprintln("[sync] pull: " + part.problem)
+            return jsonError(500, FAILED)
+        }
+    }
+    shown := seen(shares, dashboards.rows)
+    var ids: string[] = []
+    for d in shown { ids.push(d.text("id")) }
+    // As production has it: a pin comes with its dashboard, so one that moved
+    // on a dashboard that did not change waits for the next full pull.
+    var dashboardPins: Json[] = []
+    for pin in pins.rows { if includes(ids, pin.text("dashboardId")) { dashboardPins.push(pin) } }
+    return httpJson(200, Json { accounts: accounts.rows, resources: resources.rows, dashboards: shown, dashboardPins, associations: associations.rows }, Json {})
+}
+
+func seen(shares: Shares, dashboards: Json[]) Json[] {
+    var out: Json[] = []
+    for d in dashboards { if visible(shares, d.text("id")) { out.push(d) } }
+    return out
+}
+
+func moment(value: Json) Json {
+    at := value.kind() == "string" ? isoMillis(value.asText()) : 0
+    return finite(at) && at > 0 ? jsonValue(isoFromMillis(at)) : jsonValue(null)
+}
+
+func next(table: string) string { return "COALESCE((SELECT MAX(sync_version) FROM " + table + " WHERE organization_id = $2), 0) + 1" }
+
+func bag(value: Json) Json { return jsonValue(value.kind() == "object" ? value.encode() : "{}") }
+
+func saveAccount(ctx: RouteContext, orgId: string, account: Json) string {
+    id := account.text("id")
+    if ctx.services.encryptionKey == "" { return "no encryption key" }
+    return match encrypt(account.get("credentials").dropKey("__oauth").encode(), ctx.services.encryptionKey, buildAad("account", id, "credentials")) {
+        err(e) => e.message,
+        ok(sealed) => {
+            saved := findRow(
+                ctx.db,
+                "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv, oauth_status, deleted_at, sync_version, updated_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, " + next("accounts") + ", $8) ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, encrypted_credentials = excluded.encrypted_credentials, credentials_iv = excluded.credentials_iv, oauth_status = NULL, deleted_at = excluded.deleted_at, sync_version = excluded.sync_version, updated_at = excluded.updated_at WHERE accounts.organization_id = excluded.organization_id RETURNING bastion_id",
+                [jsonValue(id), jsonValue(orgId), account.get("pluginId"), account.get("displayName"), jsonValue(sealed.ciphertext), jsonValue(sealed.iv), moment(account.get("deletedAt")), moment(account.get("updatedAt"))]
+            )
+            if saved.row.text("bastion_id") != "" { bastionChanged(ctx.services, saved.row.text("bastion_id")) }
+            return saved.problem
+        },
+    }
+}
+
+func saveResource(db: SqlDb, orgId: string, resource: Json) string {
+    return findRow(
+        db,
+        "INSERT INTO resources (id, organization_id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json, outputs_json, parent_resource_id, deleted_at, sync_version, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, " + next("resources") + ", $12) ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, incarnation = CASE WHEN resources.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL THEN resources.incarnation + 1 ELSE resources.incarnation END, deleted_at = excluded.deleted_at, sync_version = excluded.sync_version, updated_at = excluded.updated_at WHERE resources.organization_id = excluded.organization_id RETURNING id",
+        [
+            resource.get("id"), jsonValue(orgId), resource.get("pluginId"), resource.get("resourceTypeId"), resource.get("accountId"), resource.get("displayName"), resource.get("externalId"),
+            bag(resource.get("fieldsJson")), bag(resource.get("outputsJson")), resource.get("parentResourceId"), moment(resource.get("deletedAt")), moment(resource.get("updatedAt"))
+        ]
+    ).problem
+}
+
+func saveDashboard(db: SqlDb, orgId: string, dashboard: Json) string {
+    return findRow(
+        db,
+        "INSERT INTO dashboards (id, organization_id, name, is_default, deleted_at, sync_version, updated_at) VALUES ($1, $2, $3, $4, $5, " + next("dashboards") + ", $6) ON CONFLICT (id) DO UPDATE SET name = excluded.name, is_default = excluded.is_default, deleted_at = excluded.deleted_at, sync_version = excluded.sync_version, updated_at = excluded.updated_at WHERE dashboards.organization_id = excluded.organization_id RETURNING id",
+        [dashboard.get("id"), jsonValue(orgId), dashboard.get("name"), dashboard.get("isDefault"), moment(dashboard.get("deletedAt")), moment(dashboard.get("updatedAt"))]
+    ).problem
+}
+
+func push(ctx: RouteContext) HttpReply {
+    caller := callerOf(ctx, "resources:write")
+    if caller.refusal != null { return caller.refusal }
+    if ctx.bodyJson.kind() != "object" { return jsonError(400, "Invalid JSON body") }
+    orgId := caller.who.orgId
+    accounts := ctx.bodyJson.rows("accounts")
+    resources := ctx.bodyJson.rows("resources")
+    dashboards := ctx.bodyJson.rows("dashboards")
+    if resources.length > 0 {
+        held := findRows(ctx.db, "SELECT id FROM accounts WHERE organization_id = $1", [jsonValue(orgId)])
+        if held.problem != "" { return jsonError(500, FAILED) }
+        var known: string[] = []
+        for row in held.rows { known.push(row.text("id")) }
+        for a in accounts { known.push(a.text("id")) }
+        var accountIds: string[] = []
+        for r in resources { if !includes(known, r.text("accountId")) && !includes(accountIds, r.text("accountId")) { accountIds.push(r.text("accountId")) } }
+        if accountIds.length > 0 { return httpJson(400, Json { error: "Unknown accountId on resource(s)", accountIds }, Json {}) }
+    }
+    var problem = ""
+    for a in accounts { if problem == "" { problem = saveAccount(ctx, orgId, a) } }
+    for r in resources { if problem == "" { problem = saveResource(ctx.db, orgId, r) } }
+    for d in dashboards { if problem == "" { problem = saveDashboard(ctx.db, orgId, d) } }
+    if problem != "" {
+        eprintln("[sync] push: " + problem)
+        return jsonError(500, FAILED)
+    }
+    recordAuditEvent(ctx.services, orgId, caller.who, "sync.push", "sync", orgId, Json { accounts: accounts.length, resources: resources.length, dashboards: dashboards.length })
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func status(ctx: RouteContext) HttpReply {
+    caller := callerOf(ctx, "resources:read")
+    if caller.refusal != null { return caller.refusal }
+    var newest = 0
+    for sql in [
+        "SELECT MAX(sync_version) AS n FROM accounts WHERE organization_id = $1",
+        "SELECT MAX(sync_version) AS n FROM resources WHERE organization_id = $1",
+        "SELECT MAX(sync_version) AS n FROM dashboards WHERE organization_id = $1",
+        "SELECT MAX(p.sync_version) AS n FROM dashboard_pins p JOIN dashboards d ON d.id = p.dashboard_id WHERE d.organization_id = $1",
+        "SELECT MAX(a.sync_version) AS n FROM associations a JOIN resources r ON r.id = a.consumer_resource_id WHERE r.organization_id = $1"
+    ] {
+        found := findRow(ctx.db, sql, [jsonValue(caller.who.orgId)])
+        if found.problem != "" { return jsonError(500, FAILED) }
+        newest = max(newest, found.row.num("n"))
+    }
+    return httpJson(200, Json { maxSyncVersion: newest }, Json {})
+}
+
+export func syncRoutes() Route[] {
+    return [
+        Route { method: "POST", pattern: "/api/v1/sync/pull", auth: "bearer", permission: "", handler: (ctx: RouteContext) => pull(ctx) },
+        Route { method: "POST", pattern: "/api/v1/sync/push", auth: "bearer", permission: "", handler: (ctx: RouteContext) => push(ctx) },
+        Route { method: "GET", pattern: "/api/v1/sync/status", auth: "bearer", permission: "", handler: (ctx: RouteContext) => status(ctx) }
+    ]
+}

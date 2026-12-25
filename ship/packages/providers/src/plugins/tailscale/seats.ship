@@ -1,0 +1,75 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, contains } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+
+export func seatProduct() string { return "Tailscale" }
+export func standardListPrice() number { return 8 }
+
+export func tailscaleSeatPrice(configured: string) Json {
+    raw := trim(configured)
+    if raw != "" {
+        val := parseNumber(raw)
+        if finite(val) && val >= 0 {
+            return Json {
+                monthly: val,
+                currency: "USD",
+                source: "configured"
+            }
+        }
+    }
+    return Json {
+        monthly: standardListPrice(),
+        currency: "USD",
+        source: "list-price",
+        note: "tailscale.com/pricing, 2026-10: Standard, the lowest paid plan (Premium is $18). Set your seat price on the account, or 0 on the free Personal plan."
+    }
+}
+
+export func mapTailscaleSeats(users: Json[], tailnet: string, price: Json, nowIso: string) Json[] {
+    effectiveNow := nowIso != "" ? nowIso : isoFromMillis(now())
+    var seats: Json[] = []
+    for u in users {
+        id := trim(u.text("id"))
+        membership := u.text("type") != "" ? u.text("type") : "member"
+        if id == "" || membership != "member" { continue }
+        st := toLower(u.text("status"))
+        if st != "active" && st != "idle" { continue }
+        lastSeen := trim(u.text("lastSeen"))
+        connected := u.flag("currentlyConnected")
+        if lastSeen == "" && !connected { continue }
+
+        loginName := trim(u.text("loginName"))
+        displayName := trim(u.text("displayName"))
+        created := trim(u.text("created"))
+        owner := toLower(u.text("role")) == "owner"
+
+        nameVal := displayName != "" ? jsonValue(displayName) : jsonValue(null)
+        emailVal := contains(loginName, "@") ? jsonValue(toLower(loginName)) : jsonValue(null)
+        loginVal := loginName != "" ? jsonValue(loginName) : jsonValue(null)
+        assignedVal := created != "" ? jsonValue(created) : jsonValue(null)
+        removalNote := owner ? "The tailnet owner; transfer ownership to another user before removing them." : "Suspends the user: their devices stay but cannot exchange traffic and their keys stop working, and the seat is freed. Restore the user to undo. Reduce the seat count in billing to stop paying for the empty seat."
+
+        seats.push(Json {
+            memberId: id,
+            name: nameVal,
+            email: emailVal,
+            login: loginVal,
+            product: seatProduct(),
+            category: "other",
+            seatType: "Tailnet user",
+            price,
+            activity: Json {
+                basis: "last-activity",
+                lastActiveAt: connected ? effectiveNow : lastSeen,
+                source: "Tailscale last seen on the tailnet (a device connected, or a sign-in)"
+            },
+            assignedAt: assignedVal,
+            removable: !owner,
+            removalNote,
+            context: Json { tailnet },
+            resource: Json { resourceTypeId: "user", externalId: id }
+        })
+    }
+    return seats
+}

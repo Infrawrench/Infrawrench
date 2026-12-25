@@ -1,0 +1,772 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, substring, len, toUpper, indexOf, startsWith } from "std/str"
+import { floor, round, fixed, finite } from "std/math"
+import { sorted, compareText } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { pluginId } from "./mappers"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func detailKeys() Json {
+    return Json {
+        runs: "__runs__",
+        stateVersions: "__stateVersions__",
+        assessment: "__assessment__",
+        agentPools: "__agentPools__",
+        workspaces: "__workspaces__",
+        projects: "__projects__",
+        nextInvoice: "__nextInvoice__",
+        entitlements: "__entitlements__"
+    }
+}
+
+export func formatIntWithCommas(n: number) string {
+    if !finite(n) { return "" }
+    raw := "" + n
+    neg := startsWith(raw, "-")
+    body := neg ? substring(raw, 1, len(raw)) : raw
+    dotIdx := indexOf(body, ".")
+    intPart := dotIdx >= 0 ? substring(body, 0, dotIdx) : body
+    fracPart := dotIdx >= 0 ? substring(body, dotIdx, len(body)) : ""
+    nLen := len(intPart)
+    var out = ""
+    var i = 0
+    for i < nLen {
+        if i > 0 && (nLen - i) % 3 == 0 {
+            out = out + ","
+        }
+        out = out + substring(intPart, i, i + 1)
+        i = i + 1
+    }
+    return (neg ? "-" : "") + out + fracPart
+}
+
+export func fmtNumJson(val: Json) string {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return formatIntWithCommas(val.asNum())
+    }
+    return ""
+}
+
+export func formatDuration(secsVal: Json) string {
+    if secsVal.kind() != "number" || !finite(secsVal.asNum()) { return "" }
+    s := round(secsVal.asNum())
+    h := floor(s / 3600)
+    m := floor((s % 3600) / 60)
+    rest := s % 60
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + rest + "s" }
+    return "" + rest + "s"
+}
+
+export func runStatus(status: string) string {
+    if status == "applied" || status == "planned_and_finished" { return "healthy" }
+    if status == "errored" || status == "policy_soft_failed" { return "error" }
+    if status == "planned" || status == "policy_override" || status == "cost_estimated" ||
+        status == "policy_checked" || status == "post_plan_completed" || status == "planned_and_saved" {
+        return "degraded"
+    }
+    if status == "discarded" || status == "canceled" || status == "force_canceled" { return "info" }
+    if status == "" { return "unknown" }
+    return "provisioning"
+}
+
+export func runKindField() Json {
+    return Json {
+        key: "kind",
+        label: "Run type",
+        kind: "select",
+        required: true,
+        defaultValue: "plan-and-apply",
+        options: [
+            Json { id: "plan-and-apply", label: "Plan and apply", description: "Applies after confirmation, or automatically with auto-apply." },
+            Json { id: "plan-only", label: "Plan only", description: "A speculative plan; nothing can be applied." },
+            Json { id: "refresh-only", label: "Refresh state", description: "Update state to match real infrastructure, changing nothing." },
+            Json { id: "destroy", label: "Destroy", description: "Plan to destroy every resource in the workspace." }
+        ]
+    }
+}
+
+export func runExtraFields() Json[] {
+    return [
+        Json { key: "message", label: "Message", kind: "text", required: false, placeholder: "Queued from Infrawrench" },
+        Json { key: "targets", label: "Target resources", kind: "text", required: false, placeholder: "module.vpc, aws_instance.web", description: "Comma-separated resource addresses (-target). Empty plans everything." },
+        Json { key: "replace", label: "Replace resources", kind: "text", required: false, placeholder: "aws_instance.web", description: "Comma-separated addresses to force replacement of (-replace)." }
+    ]
+}
+
+func commentField() Json {
+    return Json { key: "comment", label: "Comment", kind: "text", required: false, placeholder: "Reviewed the plan" }
+}
+
+func kvNode(items: Json[]) Json {
+    var kept: Json[] = []
+    for entry in items {
+        val := entry.get("value")
+        var text = ""
+        if val.kind() == "boolean" {
+            text = val.asBool() ? "Yes" : "No"
+        } else if val.present() && val.kind() != "null" {
+            text = val.asText()
+        }
+        if text == "" { continue }
+        var item = Json { key: entry.text("key"), value: text }
+        if entry.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        kept.push(item)
+    }
+    return Json { kind: "key-value-list", items: kept }
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func kvStr(key: string, value: string, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label: "Open in HCP Terraform", action: Json { "type": "open-url", url } }]
+}
+
+func pluginActionNode(label: string, actionId: string, successMessage: string, confirmMessage: string, opts: Json) Json {
+    var act = Json { "type": "plugin-action", actionId, successMessage }
+    if confirmMessage != "" { act = act.set("confirmMessage", jsonValue(confirmMessage)) }
+    if opts.flag("destructive") { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if opts.text("variant") != "" { node = node.set("variant", jsonValue(opts.text("variant"))) }
+    return node
+}
+
+func promptNode(label: string, command: string, title: string, description: string, fields: Json[], submitLabel: string, opts: Json) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        description,
+        fields,
+        submitLabel
+    }
+    if opts.flag("danger") { act = act.set("danger", jsonValue(true)) }
+    variant := opts.text("variant") != "" ? opts.text("variant") : "ghost"
+    return Json { kind: "action", label, variant, action: act }
+}
+
+func navigateNode(label: string, typeId: string, resourceId: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json {
+            "type": "navigate-to-resource",
+            pluginId: pluginId(),
+            resourceTypeId: typeId,
+            resourceId
+        }
+    }
+}
+
+func selectField(key: string, label: string, options: Json[], required: bool, def: string) Json {
+    var opts: Json[] = []
+    for o in options {
+        opts.push(Json { id: o.text("id"), label: o.text("name") })
+    }
+    var field = Json { key, label, kind: "select", required, options: opts }
+    effDef := def != "" ? def : (options.length > 0 ? options[0].text("id") : "")
+    if effDef != "" { field = field.set("defaultValue", jsonValue(effDef)) }
+    return field
+}
+
+func parseStashed(r: Json, key: string) Json {
+    raw := r.get("resolvedOutputs").text(key)
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    dk := detailKeys()
+    nextInv := parseStashed(r, dk.text("nextInvoice"))
+    ent := parseStashed(r, dk.text("entitlements"))
+
+    usersVal := f.get("userLimit").kind() == "number"
+        ? fmtNumJson(f.get("userCount")) + " of " + fmtNumJson(f.get("userLimit"))
+        : fmtNumJson(f.get("userCount"))
+    nextInvStr := nextInv.kind() == "object" && nextInv.get("total").kind() == "number"
+        ? "$" + fixed(nextInv.num("total") / 100, 2)
+        : ""
+
+    var sections: Json[] = [
+        sectionNode("Estate", [
+            kvNode([
+                kvStr("Workspaces", fmtNumJson(f.get("workspaceCount")), false),
+                kvStr("Projects", fmtNumJson(f.get("projectCount")), false),
+                kvStr("Resources under management", fmtNumJson(f.get("rumCount")), false),
+                kvStr("Drifted workspaces", fmtNumJson(f.get("driftedWorkspaces")), false),
+                kvStr("Workspaces failing checks", fmtNumJson(f.get("checksFailing")), false),
+                kvStr("Active runs", fmtNumJson(f.get("runningRuns")), false)
+            ])
+        ]),
+        sectionNode("Organization", [
+            kvNode([
+                kvEntry("Name", f.get("name"), true),
+                kvEntry("Notification email", f.get("email"), false),
+                kvEntry("Plan", f.get("plan"), false),
+                kvEntry("Plan expires", f.get("planExpiresAt"), false),
+                kvStr("Users", usersVal, false),
+                kvEntry("Default execution mode", f.get("defaultExecutionMode"), false),
+                kvEntry("Cost estimation", f.get("costEstimationEnabled"), false),
+                kvEntry("Health assessments enforced", f.get("assessmentsEnforced"), false),
+                kvStr("Next invoice", nextInvStr, false),
+                kvEntry("Organization ID", f.get("externalId"), true)
+            ])
+        ])
+    ]
+    if ent.kind() == "object" {
+        var on: string[] = []
+        for k in ent.keys() {
+            if ent.get(k).kind() == "boolean" && ent.flag(k) { on.push(k) }
+        }
+        if on.length > 0 {
+            sections.push(sectionNode("Features in this plan", [
+                Json { kind: "text", content: join(sorted(on, compareText), ", ") }
+            ]))
+        }
+    }
+    drifted := f.get("driftedWorkspaces").kind() == "number" ? f.num("driftedWorkspaces") : 0
+    planExpired := f.get("planExpired").kind() == "boolean" && f.flag("planExpired")
+    stVal := planExpired ? "error" : (drifted > 0 ? "degraded" : "healthy")
+    stLabel := planExpired ? "Plan expired" : (drifted > 0 ? "" + drifted + " drifted" : "Organization")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Organization", f.text("plan")]),
+        status: Json { kind: "status-dot", status: stVal, label: stLabel },
+        sections,
+        headerActions: openInActions(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func runTable(runs: Json[], accountId: string) Json {
+    var rows: Json[] = []
+    for x in runs {
+        rawMsg := x.text("message") != "" ? x.text("message") : x.text("id")
+        firstLine := split(rawMsg, "\n")[0]
+        changes := x.get("add").kind() == "number"
+            ? "" + x.num("add") + " / " + (x.get("change").kind() == "number" ? x.num("change") : 0) + " / " + (x.get("destroy").kind() == "number" ? x.num("destroy") : 0)
+            : ""
+        rows.push(Json {
+            cells: Json {
+                message: firstLine,
+                status: x.text("status"),
+                changes,
+                source: x.text("source"),
+                created: x.text("createdAt"),
+                open: navigateNode("Open", "run", accountId + ":run:" + x.text("id"))
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "message", label: "Run", width: "wide" },
+            Json { key: "status", label: "Status" },
+            Json { key: "changes", label: "+ / ~ / -" },
+            Json { key: "source", label: "Source" },
+            Json { key: "created", label: "Created" },
+            Json { key: "open", label: "" }
+        ],
+        rows
+    }
+}
+
+func renderWorkspace(r: Json) Json {
+    f := r.get("fields")
+    dk := detailKeys()
+    runsVal := parseStashed(r, dk.text("runs"))
+    runs := runsVal.kind() == "array" ? runsVal.list() : []
+    versVal := parseStashed(r, dk.text("stateVersions"))
+    versions := versVal.kind() == "array" ? versVal.list() : []
+    assessment := parseStashed(r, dk.text("assessment"))
+    poolsVal := parseStashed(r, dk.text("agentPools"))
+    pools := poolsVal.kind() == "array" ? poolsVal.list() : []
+    projsVal := parseStashed(r, dk.text("projects"))
+    projects := projsVal.kind() == "array" ? projsVal.list() : []
+    locked := f.get("locked").kind() == "boolean" && f.flag("locked")
+
+    planAvgSecs := f.get("planDurationAverageMs").kind() == "number"
+        ? jsonValue(f.num("planDurationAverageMs") / 1000)
+        : jsonValue(null)
+    applyAvgSecs := f.get("applyDurationAverageMs").kind() == "number"
+        ? jsonValue(f.num("applyDurationAverageMs") / 1000)
+        : jsonValue(null)
+
+    var healthChildren: Json[] = [
+        kvNode([
+            kvEntry("Health assessments", f.get("assessmentsEnabled"), false),
+            kvEntry("Drifted", f.get("drifted"), false),
+            kvStr("Drifted resources", fmtNumJson(f.get("resourcesDrifted")), false),
+            kvStr("Failing checks", fmtNumJson(f.get("checksFailed")), false),
+            kvStr("Passing checks", fmtNumJson(f.get("checksPassed")), false),
+            kvEntry("Last assessment", assessment.kind() == "object" ? assessment.get("createdAt") : jsonValue(null), false),
+            kvEntry("Assessment error", assessment.kind() == "object" ? assessment.get("error") : jsonValue(null), false)
+        ])
+    ]
+    if !(f.get("assessmentsEnabled").kind() == "boolean" && f.flag("assessmentsEnabled")) {
+        healthChildren.push(mutedNode("Turn on Health assessments under Edit to detect drift and run continuous checks."))
+    }
+
+    var sections: Json[] = [
+        sectionNode("Workspace", [
+            kvNode([
+                kvEntry("Project", f.get("projectName"), false),
+                kvEntry("Terraform version", f.get("terraformVersion"), false),
+                kvEntry("Execution mode", f.get("executionMode"), false),
+                kvEntry("VCS repository", f.get("vcsRepo"), false),
+                kvEntry("Branch", f.get("vcsBranch"), false),
+                kvEntry("Working directory", f.get("workingDirectory"), false),
+                kvStr("Resources", fmtNumJson(f.get("resourceCount")), false),
+                kvStr("Resources under management", fmtNumJson(f.get("rumCount")), false),
+                kvEntry("Current run", f.get("currentRunStatus"), false),
+                kvEntry("Auto apply", f.get("autoApply"), false),
+                kvEntry("Locked", jsonValue(locked), false),
+                kvStr("Average plan", formatDuration(planAvgSecs), false),
+                kvStr("Average apply", formatDuration(applyAvgSecs), false),
+                kvStr("Run failures", fmtNumJson(f.get("runFailures")), false),
+                kvEntry("Providers", f.get("providers"), false),
+                kvEntry("Tags", f.get("tags"), false),
+                kvEntry("Workspace ID", f.get("workspaceId"), true)
+            ])
+        ]),
+        sectionNode("Health", healthChildren)
+    ]
+
+    if runs.length > 0 {
+        sections.push(sectionNode("Recent runs", [runTable(runs, r.text("accountId"))]))
+    }
+    if versions.length > 0 {
+        var vRows: Json[] = []
+        for v in versions {
+            commit := v.text("vcsCommit")
+            vRows.push(Json {
+                cells: Json {
+                    serial: v.get("serial").present() ? v.get("serial").asText() : "",
+                    created: v.text("createdAt"),
+                    resources: fmtNumJson(v.get("resources")),
+                    version: v.text("terraformVersion"),
+                    commit: len(commit) > 10 ? substring(commit, 0, 10) : commit
+                }
+            })
+        }
+        sections.push(sectionNode("State versions", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "serial", label: "Serial", width: "narrow" },
+                    Json { key: "created", label: "Created", width: "wide" },
+                    Json { key: "resources", label: "Resources" },
+                    Json { key: "version", label: "Terraform" },
+                    Json { key: "commit", label: "Commit", mono: true }
+                ],
+                rows: vRows
+            },
+            mutedNode("Use Get credentials to download the current state; upload it under IaC to see what it manages.")
+        ]))
+    }
+
+    var queueFields: Json[] = [runKindField()]
+    for ef in runExtraFields() { queueFields.push(ef) }
+
+    var headerActions: Json[] = openInActions(r.get("resolvedOutputs").text("url"))
+    headerActions.push(promptNode(
+        "Queue run",
+        "queueRun",
+        "Queue a run",
+        "Starts a run from the workspace's current configuration.",
+        queueFields,
+        "Queue",
+        Json { variant: "default" }
+    ))
+    if locked {
+        headerActions.push(pluginActionNode("Unlock", "unlock", "Workspace unlocked.", "", Json {}))
+        headerActions.push(pluginActionNode(
+            "Force unlock",
+            "force-unlock",
+            "Workspace force-unlocked.",
+            "Force-unlock this workspace? Whoever locked it loses the lock.",
+            Json { variant: "danger" }
+        ))
+    } else {
+        headerActions.push(promptNode(
+            "Lock",
+            "lock",
+            "Lock workspace",
+            "Runs queue but do not start until it is unlocked.",
+            [Json { key: "reason", label: "Reason", kind: "text", required: false, placeholder: "Maintenance" }],
+            "Lock",
+            Json {}
+        ))
+    }
+    if projects.length > 1 {
+        headerActions.push(promptNode(
+            "Move to project",
+            "moveProject",
+            "Move to project",
+            "Team access follows the new project.",
+            [selectField("projectId", "Project", projects, true, f.text("projectId"))],
+            "Move",
+            Json {}
+        ))
+    }
+    var execFields: Json[] = [
+        Json {
+            key: "mode",
+            label: "Execution mode",
+            kind: "select",
+            required: true,
+            defaultValue: f.text("executionMode") != "" ? f.text("executionMode") : "remote",
+            options: [
+                Json { id: "remote", label: "Remote" },
+                Json { id: "agent", label: "Agent" },
+                Json { id: "local", label: "Local" }
+            ]
+        }
+    ]
+    if pools.length > 0 {
+        execFields.push(selectField("agentPoolId", "Agent pool", pools, false, f.text("agentPoolId")).set(
+            "showWhen",
+            Json { fieldKey: "mode", fieldValue: "agent" }
+        ))
+    }
+    headerActions.push(promptNode(
+        "Execution",
+        "setExecution",
+        "Execution mode",
+        "Remote runs on HCP Terraform, agent runs on an agent pool you host, local only stores state.",
+        execFields,
+        "Save",
+        Json {}
+    ))
+
+    drifted := f.get("drifted").kind() == "boolean" && f.flag("drifted")
+    failing := f.get("checksFailed").kind() == "number" && f.num("checksFailed") > 0
+    curRun := f.text("currentRunStatus")
+    var statusDot = Json { kind: "status-dot", status: runStatus(curRun), label: curRun != "" ? curRun : "No runs" }
+    if locked {
+        statusDot = Json { kind: "status-dot", status: "info", label: "Locked" }
+    } else if drifted {
+        statusDot = Json { kind: "status-dot", status: "degraded", label: "Drifted" }
+    } else if failing {
+        statusDot = Json { kind: "status-dot", status: "degraded", label: "Checks failing" }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Workspace", f.text("projectName")]),
+        status: statusDot,
+        sections,
+        headerActions
+    }
+}
+
+func renderRun(r: Json) Json {
+    f := r.get("fields")
+    st := f.text("status")
+    var actions: Json[] = openInActions(r.get("resolvedOutputs").text("url"))
+    if f.get("canApply").kind() == "boolean" && f.flag("canApply") {
+        actions.push(promptNode("Apply", "applyRun", "Apply this run", "Applies the planned changes.", [commentField()], "Apply", Json { variant: "default" }))
+    }
+    if f.get("canDiscard").kind() == "boolean" && f.flag("canDiscard") {
+        actions.push(promptNode("Discard", "discardRun", "Discard this run", "Skips applying the plan.", [commentField()], "Discard", Json {}))
+    }
+    if f.get("canCancel").kind() == "boolean" && f.flag("canCancel") {
+        actions.push(promptNode("Cancel", "cancelRun", "Cancel this run", "Interrupts the plan or apply in progress.", [commentField()], "Cancel run", Json { danger: true }))
+    }
+    if f.get("canForceCancel").kind() == "boolean" && f.flag("canForceCancel") {
+        actions.push(pluginActionNode(
+            "Force cancel",
+            "force-cancel",
+            "Run force-cancelled.",
+            "Force-cancel this run? Terraform is stopped without cleanup and the workspace unlocks.",
+            Json { variant: "danger", destructive: true }
+        ))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Run", f.text("workspaceName")]),
+        status: Json { kind: "status-dot", status: runStatus(st), label: st != "" ? st : "Run" },
+        sections: [
+            sectionNode("Run", [
+                kvNode([
+                    kvStr("Status", st, false),
+                    kvEntry("Message", f.get("message"), false),
+                    kvEntry("Workspace", f.get("workspaceName"), false),
+                    kvEntry("Trigger", f.get("triggerReason"), false),
+                    kvEntry("Source", f.get("source"), false),
+                    kvEntry("Destroy", f.get("isDestroy"), false),
+                    kvEntry("Plan only", f.get("planOnly"), false),
+                    kvEntry("Refresh only", f.get("refreshOnly"), false),
+                    kvEntry("Targets", f.get("targetAddrs"), false),
+                    kvStr("To add", fmtNumJson(f.get("resourceAdditions")), false),
+                    kvStr("To change", fmtNumJson(f.get("resourceChanges")), false),
+                    kvStr("To destroy", fmtNumJson(f.get("resourceDestructions")), false),
+                    kvStr("To import", fmtNumJson(f.get("resourceImports")), false),
+                    kvEntry("Terraform version", f.get("terraformVersion"), false),
+                    kvStr("Duration", formatDuration(f.get("durationSecs")), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Run ID", f.get("runId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions,
+        logs: Json { defaultTailLines: 500 }
+    }
+}
+
+func simpleView(r: Json, subtitle: string, items: Json[], extra: Json[], status: string, statusLabel: string, headerActions: Json[]) Json {
+    var actions: Json[] = openInActions(r.get("resolvedOutputs").text("url"))
+    for a in headerActions { actions.push(a) }
+    var children: Json[] = [kvNode(items)]
+    for e in extra { children.push(e) }
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status, label: statusLabel },
+        sections: [sectionNode(subtitle, children)]
+    }
+    if actions.length > 0 { out = out.set("headerActions", jsonValue(actions)) }
+    return out
+}
+
+func attachActions(r: Json, what: string) Json[] {
+    dk := detailKeys()
+    wsVal := parseStashed(r, dk.text("workspaces"))
+    workspaces := wsVal.kind() == "array" ? wsVal.list() : []
+    pVal := parseStashed(r, dk.text("projects"))
+    projects := pVal.kind() == "array" ? pVal.list() : []
+    var out: Json[] = []
+    if workspaces.length > 0 {
+        out.push(promptNode(
+            "Workspaces",
+            "attach",
+            "Apply " + what + " to workspaces",
+            "Choose a workspace to add or remove.",
+            [
+                selectField("workspaceId", "Workspace", workspaces, true, ""),
+                Json {
+                    key: "op",
+                    label: "Change",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "add",
+                    options: [Json { id: "add", label: "Add" }, Json { id: "remove", label: "Remove" }]
+                }
+            ],
+            "Save",
+            Json {}
+        ))
+    }
+    if projects.length > 0 {
+        out.push(promptNode(
+            "Projects",
+            "attachProject",
+            "Apply " + what + " to projects",
+            "Choose a project to add or remove.",
+            [
+                selectField("projectId", "Project", projects, true, ""),
+                Json {
+                    key: "op",
+                    label: "Change",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "add",
+                    options: [Json { id: "add", label: "Add" }, Json { id: "remove", label: "Remove" }]
+                }
+            ],
+            "Save",
+            Json {}
+        ))
+    }
+    return out
+}
+
+export func renderTfDetail(r: Json, types: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    var schema = Json { title: r.text("displayName"), sections: [] }
+
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+    } else if rtId == "project" {
+        schema = simpleView(r, "Project", [
+            kvEntry("Description", f.get("description"), false),
+            kvStr("Workspaces", fmtNumJson(f.get("workspaceCount")), false),
+            kvEntry("Default execution mode", f.get("defaultExecutionMode"), false),
+            kvEntry("Auto-destroy after inactivity", f.get("autoDestroyActivityDuration"), false),
+            kvEntry("Project ID", f.get("projectId"), true)
+        ], [], "healthy", "Project", [])
+    } else if rtId == "workspace" {
+        schema = renderWorkspace(r)
+    } else if rtId == "run" {
+        schema = renderRun(r)
+    } else if rtId == "variable" || rtId == "varset-variable" {
+        isSens := f.get("sensitive").kind() == "boolean" && f.flag("sensitive")
+        title := rtId == "variable" ? "Variable" : "Variable Set Variable"
+        extra := isSens ? [mutedNode("Sensitive values are write-only. Type a new value under Edit to replace it.")] : []
+        schema = simpleView(r, title, [
+            kvEntry("Key", f.get("key"), true),
+            kvEntry("Value", isSens ? jsonValue("(sensitive)") : f.get("value"), true),
+            kvStr("Category", f.text("category") == "env" ? "Environment" : "Terraform", false),
+            kvEntry("HCL", f.get("hcl"), false),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Workspace", f.get("workspaceName"), false),
+            kvEntry("Variable set", f.get("varsetName"), false)
+        ], extra, "healthy", title, [])
+    } else if rtId == "state-output" {
+        isSens := f.get("sensitive").kind() == "boolean" && f.flag("sensitive")
+        schema = simpleView(r, "State Output", [
+            kvEntry("Name", f.get("name"), true),
+            kvEntry("Type", f.get("type"), false),
+            kvEntry("Value", isSens ? jsonValue("(sensitive)") : f.get("preview"), true),
+            kvEntry("Workspace", f.get("workspaceName"), false)
+        ], [
+            mutedNode("Reference the value output from other resources so they follow what Terraform last applied.")
+        ], "healthy", "State Output", [])
+    } else if rtId == "variable-set" {
+        isGlobal := f.get("global").kind() == "boolean" && f.flag("global")
+        schema = simpleView(r, "Variable Set", [
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Global", f.get("global"), false),
+            kvEntry("Priority", f.get("priority"), false),
+            kvStr("Variables", fmtNumJson(f.get("varCount")), false),
+            kvStr("Workspaces", fmtNumJson(f.get("workspaceCount")), false),
+            kvStr("Projects", fmtNumJson(f.get("projectCount")), false),
+            kvEntry("ID", f.get("varsetId"), true)
+        ], [], "healthy", isGlobal ? "Global" : "Variable Set", isGlobal ? [] : attachActions(r, "this variable set"))
+    } else if rtId == "agent-pool" {
+        agents := f.get("agentCount").kind() == "number" ? f.num("agentCount") : 0
+        schema = simpleView(r, "Agent Pool", [
+            kvStr("Agents", fmtNumJson(f.get("agentCount")), false),
+            kvEntry("Available to all workspaces", f.get("organizationScoped"), false),
+            kvStr("Workspaces using it", fmtNumJson(f.get("workspaceCount")), false),
+            kvEntry("Pool ID", f.get("agentPoolId"), true)
+        ], [
+            mutedNode("Use Get credentials to mint a token for a new agent (TFC_AGENT_TOKEN).")
+        ], agents > 0 ? "healthy" : "info", agents > 0 ? "" + agents + " agents" : "No agents", [])
+    } else if rtId == "agent" {
+        st := f.text("status")
+        dotSt := st == "idle" ? "healthy" : (st == "busy" ? "provisioning" : (st == "errored" ? "error" : "degraded"))
+        schema = simpleView(r, "Agent", [
+            kvStr("Status", st, false),
+            kvEntry("IP address", f.get("ipAddress"), true),
+            kvEntry("Last check-in", f.get("lastPingAt"), false),
+            kvEntry("Pool", f.get("poolName"), false)
+        ], [], dotSt, st != "" ? st : "Agent", [])
+    } else if rtId == "agent-token" {
+        lastUsed := f.text("lastUsedAt") != "" ? f.text("lastUsedAt") : "Never"
+        schema = simpleView(r, "Agent Token", [
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Pool", f.get("poolName"), false),
+            kvEntry("Created", f.get("createdAt"), false),
+            kvStr("Last used", lastUsed, false)
+        ], [
+            mutedNode("The value is only shown at creation. Tokens created from Infrawrench keep it as the token output.")
+        ], "healthy", "Agent Token", [])
+    } else if rtId == "policy-set" {
+        isGlobal := f.get("global").kind() == "boolean" && f.flag("global")
+        schema = simpleView(r, "Policy Set", [
+            kvStr("Framework", toUpper(f.text("kind")), false),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Global", f.get("global"), false),
+            kvEntry("Overridable", f.get("overridable"), false),
+            kvStr("Policies", fmtNumJson(f.get("policyCount")), false),
+            kvStr("Workspaces", fmtNumJson(f.get("workspaceCount")), false),
+            kvStr("Projects", fmtNumJson(f.get("projectCount")), false),
+            kvEntry("VCS repository", f.get("vcsRepo"), false),
+            kvEntry("Policies path", f.get("policiesPath"), false),
+            kvEntry("Tool version", f.get("policyToolVersion"), false)
+        ], [], "healthy", isGlobal ? "Global" : "Policy Set", isGlobal ? [] : attachActions(r, "this policy set"))
+    } else if rtId == "team" {
+        schema = simpleView(r, "Team", [
+            kvStr("Members", fmtNumJson(f.get("usersCount")), false),
+            kvEntry("Visibility", f.get("visibility"), false),
+            kvEntry("Manage workspaces", f.get("manageWorkspaces"), false),
+            kvEntry("Manage projects", f.get("manageProjects"), false),
+            kvEntry("Manage policies", f.get("managePolicies"), false),
+            kvEntry("Manage VCS settings", f.get("manageVcsSettings"), false),
+            kvEntry("Manage teams", f.get("manageTeams"), false),
+            kvEntry("SSO team ID", f.get("ssoTeamId"), false),
+            kvEntry("Team ID", f.get("teamId"), true)
+        ], [], "healthy", "Team", [])
+    } else if rtId == "run-task" {
+        disabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+        schema = simpleView(r, "Run Task", [
+            kvEntry("URL", f.get("url"), true),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Enabled", f.get("enabled"), false),
+            kvStr("Workspaces", fmtNumJson(f.get("workspaceCount")), false)
+        ], [], disabled ? "info" : "healthy", disabled ? "Disabled" : "Enabled", [])
+    } else if rtId == "registry-module" {
+        schema = simpleView(r, "Registry Module", [
+            kvEntry("Source", f.get("source"), true),
+            kvEntry("Latest version", f.get("latestVersion"), false),
+            kvStr("Versions", fmtNumJson(f.get("versionCount")), false),
+            kvEntry("Status", f.get("status"), false),
+            kvEntry("Registry", f.get("registryName"), false),
+            kvEntry("VCS repository", f.get("vcsRepo"), false),
+            kvEntry("No-code ready", f.get("noCode"), false),
+            kvEntry("Tests", f.get("testsEnabled"), false),
+            kvEntry("Updated", f.get("updatedAt"), false)
+        ], [], "healthy", "Registry Module", [])
+    } else if rtId == "registry-provider" {
+        schema = simpleView(r, "Registry Provider", [
+            kvEntry("Namespace", f.get("namespace"), false),
+            kvEntry("Registry", f.get("registryName"), false),
+            kvEntry("Updated", f.get("updatedAt"), false)
+        ], [], "healthy", "Registry Provider", [])
+    }
+
+    return withDetailMetricsCapability(schema, types, rtId, defaultMetricsWindowMs())
+}
+
+export func renderTfSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "run" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: runStatus(f.text("status")) }
+        }
+    }
+    if rtId == "workspace" {
+        st := (f.get("locked").kind() == "boolean" && f.flag("locked"))
+            ? "info"
+            : ((f.get("drifted").kind() == "boolean" && f.flag("drifted")) ||
+                (f.get("checksFailed").kind() == "number" && f.num("checksFailed") > 0))
+                ? "degraded"
+                : runStatus(f.text("currentRunStatus"))
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: st }
+        }
+    }
+    if rtId == "agent" {
+        st := f.text("status") == "errored" ? "error" : "healthy"
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: st }
+        }
+    }
+    return Json { id: r.text("id"), label: r.text("displayName") }
+}

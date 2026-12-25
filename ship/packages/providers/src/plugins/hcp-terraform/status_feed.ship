@@ -1,0 +1,47 @@
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.hashicorp.com"
+}
+
+export func isTerraformIncident(title: string) bool {
+    if !testPattern("terraform", "i", title) { return false }
+    if testPattern("registry", "i", title) { return false }
+    if testPattern("provider\\s+v?\\d", "i", title) { return false }
+    return true
+}
+
+func mapComponent(_name: string) Json {
+    return Json {
+        services: ["HCP Terraform"],
+        providerWide: true
+    }
+}
+
+export func parseHcpTerraformStatusFeed(body: string) Json[] {
+    parsed := readJson(body)
+    if parsed.kind() != "object" { return [] }
+    var kept: Json[] = []
+    for inc in parsed.rows("incidents") {
+        if isTerraformIncident(inc.text("name")) {
+            kept.push(inc)
+        }
+    }
+    filteredBody := parsed.set("incidents", jsonValue(kept)).encode()
+    incidents := parseStatuspageIncidents(filteredBody, statusPageUrl(), mapComponent)
+    var out: Json[] = []
+    for inc in incidents {
+        if inc.text("state") == "resolved" || inc.text("resolvedAt") != "" {
+            continue
+        }
+        var item = inc
+        if item.rows("services").length == 0 {
+            item = item.set("services", jsonValue(["HCP Terraform"]))
+        }
+        item = item.set("providerWide", jsonValue(true))
+        out.push(item)
+    }
+    return out
+}

@@ -1,0 +1,119 @@
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, replace, toUpper, trimEndChars
+} from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { hmacSha256Raw } from "std/crypto"
+import { encodeUrlComponent } from "std/url"
+import { sorted, compareText } from "std/collections"
+
+export func signatureVersion() string { return "1.0" }
+export func timestampHeader() string { return "X-Crusoe-Timestamp" }
+
+// Go's url.QueryEscape: unreserved characters pass, space is '+'.
+export func goQueryEscape(value: string) string {
+    var out = encodeUrlComponent(value)
+    out = replace(out, "!", "%21")
+    out = replace(out, "'", "%27")
+    out = replace(out, "(", "%28")
+    out = replace(out, ")", "%29")
+    out = replace(out, "*", "%2A")
+    out = replace(out, "%20", "+")
+    return out
+}
+
+func stringifyParam(val: Json) string {
+    k := val.kind()
+    if k == "number" { return "" + val.asNum() }
+    if k == "boolean" { return val.asBool() ? "true" : "false" }
+    return val.asText()
+}
+
+// Build the canonical (sorted) query string.
+export func canonicalQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var activeKeys: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            if val.list().length == 0 { continue }
+        }
+        activeKeys.push(k)
+    }
+    ordered := sorted(activeKeys, compareText)
+    var parts: string[] = []
+    for key in ordered {
+        val := query.get(key)
+        ek := goQueryEscape(key)
+        if val.kind() == "array" {
+            for item in val.list() {
+                parts.push(ek + "=" + goQueryEscape(stringifyParam(item)))
+            }
+        } else {
+            parts.push(ek + "=" + goQueryEscape(stringifyParam(val)))
+        }
+    }
+    return join(parts, "&")
+}
+
+// RFC 3339 at second precision.
+export func crusoeTimestamp(ms: number) string {
+    iso := isoFromMillis(ms > 0 ? ms : now())
+    if len(iso) >= 19 {
+        return substring(iso, 0, 19) + "Z"
+    }
+    return iso
+}
+
+export func signaturePayload(path: string, query: string, method: string, timestamp: string) string {
+    return path + "\n" + query + "\n" + toUpper(method) + "\n" + timestamp + "\n"
+}
+
+export func base64UrlDecodeBytes(value: string) Bytes {
+    var norm = replace(replace(trim(value), "-", "+"), "_", "/")
+    rem := len(norm) % 4
+    if rem == 2 { norm = norm + "==" }
+    else if rem == 3 { norm = norm + "=" }
+    return fromBase64(norm)
+}
+
+export func base64UrlEncodeBytes(data: Bytes) string {
+    b64 := data.base64()
+    urlSafe := replace(replace(b64, "+", "-"), "/", "_")
+    return trimEndChars(urlSafe, "=")
+}
+
+// Produce the two auth headers for one request.
+// path must already carry the /v1 prefix and be decoded; query must be the exact string on the URL.
+export func signRequest(
+    accessKeyId: string,
+    secretKey: string,
+    method: string,
+    path: string,
+    query: string,
+    nowMs: number
+) Json {
+    timestamp := crusoeTimestamp(nowMs)
+    payload := signaturePayload(path, query, method, timestamp)
+    keyBytes := base64UrlDecodeBytes(secretKey)
+    if !keyBytes.present() {
+        return Json {
+            "ok": false,
+            "error": "Crusoe plugin: the secret key is not valid base64. Paste it exactly as the console showed it."
+        }
+    }
+    mac := hmacSha256Raw(keyBytes, utf8(payload))
+    if !mac.present() {
+        return Json {
+            "ok": false,
+            "error": "Crusoe plugin: failed to sign request"
+        }
+    }
+    sig := base64UrlEncodeBytes(mac)
+    var headers = Json {}
+    headers = headers.set(timestampHeader(), jsonValue(timestamp))
+    headers = headers.set("Authorization", jsonValue("Bearer " + signatureVersion() + ":" + accessKeyId + ":" + sig))
+    return Json { "ok": true, headers }
+}

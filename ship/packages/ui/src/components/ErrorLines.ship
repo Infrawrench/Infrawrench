@@ -1,0 +1,49 @@
+import { openExternalUrl } from "std/app"
+import { contains, join, split, startsWith, trim } from "std/str"
+
+func isLink(line: string) bool { return (startsWith(line, "https://") || startsWith(line, "http://")) && !contains(line, " ") }
+
+func linkLabel(link: string) string {
+    host := split(split(link, "//")[1], "/")[0]
+    return contains(host, "console.developers.google.com") || contains(host, "console.cloud.google.com") ? "Open Google Cloud Console" : "Open " + host
+}
+
+// {text, links}: a provider names the page that fixes a problem on a line of its own.
+func parted(message: string) Json {
+    var lines: string[] = []
+    var links: string[] = []
+    for part in split(message, "\n") {
+        line := trim(part)
+        if isLink(line) { links.push(line) } else if line != "" { lines.push(line) }
+    }
+    return Json { text: join(lines, "\n"), links }
+}
+
+export func ErrorLines(message: string) {
+    parts := parted(message)
+    return (
+        <div role="alert" class="flex flex-col gap-2 rounded bg-danger/10 px-3 py-2 text-xs text-danger">
+            <span class="whitespace-pre-wrap break-words">{parts.text("text")}</span>
+            {parts.rows("links").length > 0 ? (
+                <div class="flex flex-wrap gap-2">
+                    {parts.rows("links").map((link) => (
+                        <button class="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-danger hover:bg-red-500/20" onClick={() => { openExternalUrl(link.asText()) }}>{linkLabel(link.asText())}</button>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_link_on_its_own_line_becomes_a_button() {
+        found := parted("API disabled. Enable it at\nhttps://console.developers.google.com/apis/x?project=1\nthen retry")
+        assertEq(found.text("text"), "API disabled. Enable it at\nthen retry")
+        assertEq(linkLabel(found.rows("links")[0].asText()), "Open Google Cloud Console")
+        assertEq(parted("See https://a.test/b for help").rows("links").length, 0)
+    }
+}

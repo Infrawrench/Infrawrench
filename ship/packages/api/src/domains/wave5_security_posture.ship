@@ -1,0 +1,2805 @@
+import { codeAssetsForBill, codeCryptoRoutes } from "../code_crypto"
+import { algorithmLabel, cryptoTimeline } from "../crypto_algorithms"
+import { assetKey, byUrgency, countAssets, cryptoBill, endpointStatus, probeAssets, readTarget, storedAssets } from "../crypto_inventory"
+import { claimNow, probeAndKeep } from "../crypto_endpoints"
+import { danglingFindings, dnsOf } from "../dns"
+import { accountPlugin } from "../provider_call"
+import { servicesByResource } from "../service_members"
+import { identity, inventory } from "../inventory"
+import { dismissFinding, dismissalsOf, restoreFinding } from "../dismissals"
+import { gitForgeBase } from "../git_forge"
+import { HttpRequest, httpJson, httpReply } from "std/http"
+import { SqlDb, sqlQuery, sqlQueryOne } from "std/sql"
+import { sha256, decrypt, buildAad, uuid } from "std/crypto"
+import { dict, Dict, includes, compareText, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim,
+    toLower,
+    toUpper,
+    startsWith,
+    endsWith,
+    contains,
+    split,
+    join,
+    replace,
+    len,
+    substring,
+    indexOf,
+    lastIndexOf,
+    padStart
+} from "std/str"
+import { finite, trunc, floor, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { checkEgressHost, isPrivateIp } from "std/net"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { installedPlugins, installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin, PluginClient, ClientReply, emptyPlugin } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    listDomainRecords,
+    getDomainRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { currentMillis, currentUnixSec, hasPermission, isoAt, recordAuditEvent, timeOrNull } from "../auth"
+import { rowsOrLog } from "../found"
+import { closeAtScanner, describeLeak, recordRotation, rotateLeak, scanForLeaks, stillLeaked } from "../leaks"
+
+// ---------------------------------------------------------------------------
+// Domain storage keys & constants
+// ---------------------------------------------------------------------------
+
+const DOM_POSTURE_SETTINGS = "posture_settings"
+
+const DOM_VULN_FINDINGS = "vulnerability_findings"
+const DOM_VULN_DISMISSALS = "vulnerability_dismissals"
+const DOM_VULN_SETTINGS = "vulnerability_settings"
+const DOM_VULN_KEV = "vulnerability_kev"
+const DOM_SERVICES = "services"
+
+const DOM_LEAKED_SECRETS = "leaked_secrets"
+
+const DOM_CRYPTO_DISMISSALS = "crypto_dismissals"
+const DOM_CRYPTO_ENDPOINTS = "crypto_endpoints"
+const DOM_CRYPTO_PROBES = "crypto_endpoint_probes"
+const DOM_CRYPTO_SETTINGS = "crypto_settings"
+const DOM_CRYPTO_HELD_KEYS = "crypto_held_keys"
+const DOM_CRYPTO_ASSETS = "crypto_assets"
+const DOM_SSH_KEYS = "ssh_keys"
+const DOM_SSH_HOST_KEYS = "ssh_host_keys"
+const DOM_SSH_TUNNELS = "ssh_tunnels"
+const DOM_GIT_NAMESPACES = "git_namespaces"
+
+const DOM_CODE_SETTINGS = "crypto_code_settings"
+
+const MAX_DISMISSAL_REASON_LEN = 500
+const MAX_VULN_RESOURCE_IDS = 100
+const MAX_LEAKS_LIST = 500
+const CRYPTO_ASSET_DEFAULT_LIMIT = 1000
+const CRYPTO_ASSET_MAX_LIMIT = 5000
+const CBOM_SPEC_VERSION = "1.7"
+
+const LIMIT_MANUAL_ENDPOINTS = 100
+const LIMIT_DISCOVERED_ENDPOINTS = 500
+const LIMIT_PROBE_INTERVAL_HOURS = 24
+const LIMIT_PROBE_COOLDOWN_SEC = 60
+const LIMIT_PROBES_KEPT = 5
+
+
+const MS_PER_DAY = 86400000
+const CRYPTO_ASSET_KEY_REGEX = "^ca1_[0-9a-f]{40}$"
+
+// ---------------------------------------------------------------------------
+// Common helpers
+// ---------------------------------------------------------------------------
+
+struct BodyObjectCheck {
+    valid: bool
+    message: string
+    body: Json
+}
+
+struct EndpointTarget {
+    valid: bool
+    message: string
+    host: string
+    port: number
+    protocol: string
+}
+
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func isoOptSec(sec: number) Json {
+    if sec > 0 {
+        return jsonValue(isoFromSec(sec))
+    }
+    return jsonValue(null)
+}
+
+func strOrNull(val: string) Json {
+    if val != "" {
+        return jsonValue(val)
+    }
+    return jsonValue(null)
+}
+
+func jsonTextOrNull(obj: Json, key: string) Json {
+    v := obj.get(key)
+    if v.kind() == "string" && v.asText() != "" {
+        return v
+    }
+    return jsonValue(null)
+}
+
+func jsonNumOrNull(obj: Json, key: string) Json {
+    v := obj.get(key)
+    if v.kind() == "number" {
+        return v
+    }
+    return jsonValue(null)
+}
+
+func jsonBoolOrNull(obj: Json, key: string) Json {
+    v := obj.get(key)
+    if v.kind() == "boolean" {
+        return v
+    }
+    return jsonValue(null)
+}
+
+func jsonStringArray(obj: Json, key: string) string[] {
+    var out: string[] = []
+    if obj.get(key).kind() != "array" { return out }
+    for item in obj.rows(key) {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        }
+    }
+    return out
+}
+
+func readObjectBody(ctx: RouteContext) BodyObjectCheck {
+    if !ctx.bodyJson.exists() || trim(ctx.req.text()) == "" {
+        return BodyObjectCheck { valid: false, message: "Invalid JSON body", body: Json {} }
+    }
+    if ctx.bodyJson.kind() != "object" {
+        return BodyObjectCheck { valid: false, message: "Request body must be an object", body: Json {} }
+    }
+    return BodyObjectCheck { valid: true, message: "", body: ctx.bodyJson }
+}
+
+func queryParamsMulti(req: HttpRequest, targetKey: string) string[] {
+    raw := req.query()
+    var out: string[] = []
+    if raw == "" { return out }
+    for part in split(raw, "&") {
+        if part == "" { continue }
+        eqIdx := indexOf(part, "=")
+        k := eqIdx >= 0 ? decodeUrlComponent(substring(part, 0, eqIdx)) : decodeUrlComponent(part)
+        if k != targetKey { continue }
+        val := eqIdx >= 0 ? decodeUrlComponent(substring(part, eqIdx + 1, len(part))) : ""
+        cleaned := trim(val)
+        if cleaned != "" && !includes(out, cleaned) {
+            out.push(cleaned)
+        }
+    }
+    return out
+}
+
+func parseIntQuery(raw: string, fallback: number) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return fallback }
+    if !testPattern("^-?[0-9]+$", "", cleaned) { return -999999 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n { return -999999 }
+    return n
+}
+
+func parseIntBody(v: Json) number {
+    if v.kind() != "number" { return -999999 }
+    n := v.asNum()
+    if !finite(n) || trunc(n) != n { return -999999 }
+    return n
+}
+
+func resolveAllPlugins(services: ApiServices) Plugin[] {
+    catalog := services.plugins ?? installedPlugins()
+    var out: Plugin[] = []
+    for k in catalog.keys() {
+        p := catalog.getOr(k, emptyPlugin())
+        if p.manifest.text("id") != "" {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+func resolvePluginById(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        pMap := ctx.services.plugins
+        if pMap.has(pluginId) {
+            return pMap.getOr(pluginId, emptyPlugin())
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func actorDisplayName(ctx: RouteContext) Json {
+    uid := ctx.principal.userId
+    if uid != "" {
+        userRow := match sqlQueryOne(ctx.db, "SELECT COALESCE(display_name, '') AS name, email FROM users WHERE id = $1", [jsonValue(uid)]) {
+            ok(r) => r,
+            err(_) => Json {},
+        }
+        if userRow.present() {
+            nm := trim(userRow.text("name"))
+            if nm != "" { return jsonValue(nm) }
+            em := trim(userRow.text("email"))
+            if em != "" { return jsonValue(em) }
+        }
+    }
+    if trim(ctx.principal.email) != "" {
+        return jsonValue(trim(ctx.principal.email))
+    }
+    return jsonValue(null)
+}
+
+func loadOrgAccounts(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT id, plugin_id, display_name, encrypted_credentials AS credentials_ciphertext, credentials_iv, 'active' AS status FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL",
+        [jsonValue(orgId)]
+    ) {
+        ok(rows) => rows,
+        err(_) => empty,
+    }
+}
+
+func loadOrgResources(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json, last_synced_at FROM resources WHERE organization_id = $1 AND deleted_at IS NULL",
+        [jsonValue(orgId)]
+    ) {
+        ok(rows) => rows,
+        err(_) => empty,
+    }
+}
+
+func loadOrgName(db: SqlDb, orgId: string) string {
+    return match sqlQueryOne(db, "SELECT COALESCE(display_name, '') AS name FROM organizations WHERE id = $1", [jsonValue(orgId)]) {
+        ok(row) => {
+            if row.present() && row.text("name") != "" { return row.text("name") }
+            return orgId
+        },
+        err(_) => orgId,
+    }
+}
+
+func decryptAccountCreds(ctx: RouteContext, accRow: Json) Json {
+    ct := accRow.text("credentials_ciphertext")
+    iv := accRow.text("credentials_iv")
+    if ct == "" || iv == "" || ctx.services.encryptionKey == "" {
+        return Json {}
+    }
+    aad := buildAad("account", accRow.text("id"), "credentials")
+    return match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+        ok(plain) => readJson(plain),
+        err(_) => Json {},
+    }
+}
+
+func normalizeReason(raw: Json, maxLen: number) Json {
+    if !raw.exists() || !raw.present() { return jsonValue(null) }
+    trimmed := trim(raw.asText())
+    if trimmed == "" { return jsonValue(null) }
+    if len(trimmed) > maxLen {
+        return jsonValue(substring(trimmed, 0, maxLen))
+    }
+    return jsonValue(trimmed)
+}
+
+func slugify(text: string) string {
+    lower := toLower(trim(text))
+    var out = ""
+    var prevDash = true
+    var i = 0
+    for i < len(lower) {
+        ch := substring(lower, i, i + 1)
+        if testPattern("^[a-z0-9]$", "", ch) {
+            out = out + ch
+            prevDash = false
+        } else if !prevDash {
+            out = out + "-"
+            prevDash = true
+        }
+        i = i + 1
+    }
+    if endsWith(out, "-") && len(out) > 0 {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out != "" ? out : "unknown"
+}
+
+// ---------------------------------------------------------------------------
+// Section 1: Posture Checks helpers
+// ---------------------------------------------------------------------------
+
+func postureSeverityRank(sev: string) number {
+    if sev == "critical" { return 0 }
+    if sev == "high" { return 1 }
+    if sev == "medium" { return 2 }
+    return 3
+}
+
+func parseInstantMs(raw: Json) number {
+    if !raw.present() { return -1 }
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        if !finite(n) || n <= 0 { return -1 }
+        return n > 100000000000 ? n : n * 1000
+    }
+    if raw.kind() == "string" {
+        s := trim(raw.asText())
+        if s == "" { return -1 }
+        if testPattern("^[0-9]+$", "", s) {
+            n := parseNumber(s)
+            if !finite(n) || n <= 0 { return -1 }
+            return n > 100000000000 ? n : n * 1000
+        }
+        ms := isoMillis(s)
+        if finite(ms) && ms > 0 { return ms }
+    }
+    return -1
+}
+
+func evaluatePostureCondition(cond: Json, fields: Json, nowMs: number) bool {
+    fieldKey := cond.text("fieldKey")
+    whenOp := cond.text("when")
+    raw := fields.get(fieldKey)
+    if whenOp == "empty" {
+        return !raw.present() || (raw.kind() == "string" && raw.asText() == "")
+    }
+    if !raw.present() { return false }
+    if whenOp == "olderThanDays" {
+        instMs := parseInstantMs(raw)
+        if instMs < 0 { return false }
+        days := cond.num("days")
+        return nowMs - instMs > days * MS_PER_DAY
+    }
+    if whenOp == "truthy" {
+        if raw.kind() == "boolean" { return raw.asBool() }
+        if raw.kind() == "number" { return raw.asNum() != 0 }
+        if raw.kind() == "string" {
+            low := toLower(trim(raw.asText()))
+            return low == "true" || low == "1" || low == "yes" || low == "enabled"
+        }
+        return false
+    }
+    if whenOp == "falsy" {
+        if raw.kind() == "boolean" { return !raw.asBool() }
+        if raw.kind() == "number" { return raw.asNum() == 0 }
+        if raw.kind() == "string" {
+            low := toLower(trim(raw.asText()))
+            return low == "false" || low == "0" || low == "no" || low == "disabled"
+        }
+        return false
+    }
+    actual := toLower(raw.asText())
+    expected := toLower(cond.text("value"))
+    if whenOp == "equals" { return actual == expected }
+    return actual != expected
+}
+
+export func postureRuleMatches(rule: Json, fields: Json, nowMs: number) bool {
+    conds := rule.rows("conditions")
+    if conds.length == 0 { return false }
+    for cond in conds {
+        if !evaluatePostureCondition(cond, fields, nowMs) {
+            return false
+        }
+    }
+    return true
+}
+
+func getPostureSettingsWire(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_POSTURE_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json {
+            enabled: true,
+            lastNotifiedAt: jsonValue(null)
+        }
+    }
+    enabledVal := rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true
+    return Json {
+        enabled: enabledVal,
+        lastNotifiedAt: jsonTextOrNull(rec, "lastNotifiedAt")
+    }
+}
+
+func computeLeakedCredentialsSummary(services: ApiServices, orgId: string) Json {
+    leaks := listDomainRecords(services.db, DOM_LEAKED_SECRETS, orgId)
+    var openCount = 0
+    var matchedCount = 0
+    for rec in leaks {
+        st := rec.text("status") != "" ? rec.text("status") : "open"
+        if st == "open" {
+            openCount = openCount + 1
+            mk := rec.text("matchKind")
+            if mk != "" && mk != "none" {
+                matchedCount = matchedCount + 1
+            }
+        }
+    }
+    scanners := buildLeakedSecretScanners(services, orgId)
+    return Json {
+        open: openCount,
+        matched: matchedCount,
+        scanners: scanners.length
+    }
+}
+
+export func comparePostureFinding(a: Json, b: Json) number {
+    ranked := postureSeverityRank(a.text("severity")) - postureSeverityRank(b.text("severity"))
+    if ranked != 0 { return ranked }
+    for key in ["accountName", "displayName"] {
+        by := compareLabels(a.text(key), b.text(key))
+        if by != 0 { return by }
+    }
+    return compareLabels(a.text("ruleId"), b.text("ruleId"))
+}
+
+export func postureFeed(services: ApiServices, orgId: string) Json {
+    stamp := currentMillis(services)
+    items := inventory(services, orgId)
+    var found: Json[] = []
+    for item in items {
+        if !item.connected || item.fields.kind() != "object" { continue }
+        for rule in item.declared.rows("postureChecks") {
+            if !postureRuleMatches(rule, item.fields, stamp) { continue }
+            found.push(identity(item).merge(Json { ruleId: rule.text("id"), title: rule.text("title"), severity: rule.text("severity"), category: rule.text("category"), reason: rule.text("reason") }))
+        }
+    }
+    for f in danglingFindings(dnsOf(services, orgId, items, stamp)) { found.push(f) }
+
+    accepted := dismissalsOf(services.db, orgId)
+    var live: Json[] = []
+    var dismissed: Json[] = []
+    for f in found {
+        key := f.text("resourceId") + "\n" + f.text("ruleId")
+        if accepted.has(key) { dismissed.push(f.set("dismissal", accepted.getOr(key, Json {}))) } else { live.push(f) }
+    }
+    var counts = Json { critical: 0, high: 0, medium: 0, low: 0 }
+    for f in live { counts = counts.set(f.text("severity"), jsonValue(counts.num(f.text("severity")) + 1)) }
+    return Json {
+        findings: jsonValue(sorted(live, comparePostureFinding)),
+        totalCount: live.length,
+        counts,
+        dismissed: jsonValue(sorted(dismissed, (a: Json, b: Json) => {
+            by := compareLabels(b.get("dismissal").text("dismissedAt"), a.get("dismissal").text("dismissedAt"))
+            return by != 0 ? by : comparePostureFinding(a, b)
+        })),
+        dismissedCount: dismissed.length,
+        leakedCredentials: computeLeakedCredentialsSummary(services, orgId),
+        generatedAt: isoFromMillis(stamp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Vulnerabilities helpers
+// ---------------------------------------------------------------------------
+
+func vulnDismissalRecordId(advisoryId: string, artifactKey: string) string {
+    return toUpper(trim(advisoryId)) + "\n" + trim(artifactKey)
+}
+
+func vulnSeverityRank(sev: string) number {
+    if sev == "critical" { return 0 }
+    if sev == "high" { return 1 }
+    if sev == "medium" { return 2 }
+    if sev == "low" { return 3 }
+    return 4
+}
+
+func normalizeVulnSeverity(sev: string) string {
+    low := toLower(trim(sev))
+    if low == "critical" || low == "high" || low == "medium" || low == "low" || low == "unknown" {
+        return low
+    }
+    return "unknown"
+}
+
+func normalizeArtifactKind(k: string) string {
+    low := toLower(trim(k))
+    if low == "image" || low == "function" || low == "host" || low == "repository" || low == "package" {
+        return low
+    }
+    return "package"
+}
+
+struct ParsedImageRef {
+    valid: bool
+    repository: string
+    tag: string
+    digest: string
+}
+
+func parseImageRef(raw: string) ParsedImageRef {
+    var ref = trim(raw)
+    if ref == "" {
+        return ParsedImageRef { valid: false, repository: "", tag: "", digest: "" }
+    }
+    schemeIdx := indexOf(ref, "://")
+    if schemeIdx > 0 {
+        ref = substring(ref, schemeIdx + 3, len(ref))
+    }
+    if ref == "" {
+        return ParsedImageRef { valid: false, repository: "", tag: "", digest: "" }
+    }
+    var digest = ""
+    atIdx := indexOf(ref, "@")
+    if atIdx >= 0 {
+        digest = toLower(substring(ref, atIdx + 1, len(ref)))
+        ref = substring(ref, 0, atIdx)
+    } else if testPattern("^sha256:[0-9a-fA-F]+$", "", ref) {
+        return ParsedImageRef { valid: true, repository: "", tag: "", digest: toLower(ref) }
+    }
+    if digest != "" && !testPattern("^sha256:[0-9a-f]+$", "", digest) {
+        digest = ""
+    }
+    if ref == "" {
+        if digest != "" {
+            return ParsedImageRef { valid: true, repository: "", tag: "", digest }
+        }
+        return ParsedImageRef { valid: false, repository: "", tag: "", digest: "" }
+    }
+
+    var tag = ""
+    lastSlash := lastIndexOf(ref, "/")
+    lastColon := lastIndexOf(ref, ":")
+    if lastColon > lastSlash {
+        tag = substring(ref, lastColon + 1, len(ref))
+        ref = substring(ref, 0, lastColon)
+    }
+    if ref == "" || contains(ref, " ") || contains(ref, "\t") {
+        return ParsedImageRef { valid: false, repository: "", tag: "", digest: "" }
+    }
+
+    parts := split(ref, "/")
+    first := parts[0]
+    hasRegistry := parts.length > 1 && (contains(first, ".") || contains(first, ":") || first == "localhost")
+    var registry = hasRegistry ? toLower(first) : "docker.io"
+    var pathStr = ""
+    if hasRegistry {
+        var rest: string[] = []
+        var pi = 1
+        for pi < parts.length {
+            rest.push(parts[pi])
+            pi = pi + 1
+        }
+        pathStr = join(rest, "/")
+    } else {
+        pathStr = join(parts, "/")
+    }
+    if registry == "docker.io" || registry == "index.docker.io" || registry == "registry-1.docker.io" {
+        registry = "docker.io"
+        if !contains(pathStr, "/") {
+            pathStr = "library/" + pathStr
+        }
+    }
+    return ParsedImageRef {
+        valid: true,
+        repository: registry + "/" + toLower(pathStr),
+        tag,
+        digest
+    }
+}
+
+func computeVulnArtifactKey(kind: string, name: string) string {
+    if kind == "image" {
+        parsed := parseImageRef(name)
+        if parsed.valid && parsed.repository != "" {
+            return "image:" + parsed.repository
+        }
+    }
+    return kind + ":" + toLower(trim(name))
+}
+
+func splitImageRefField(raw: string) ParsedImageRef[] {
+    var out: ParsedImageRef[] = []
+    cleaned := trim(raw)
+    if cleaned == "" { return out }
+    norm := replace(replace(replace(cleaned, "\n", " "), "\t", " "), ",", " ")
+    for part in split(norm, " ") {
+        p := parseImageRef(part)
+        if p.valid { out.push(p) }
+    }
+    return out
+}
+
+func isRunningVulnResource(decl: Json, fields: Json) bool {
+    rk := decl.text("runningKey")
+    rVals := jsonStringArray(decl, "runningValues")
+    if rk == "" || rVals.length == 0 { return true }
+    actual := toLower(trim(fields.text(rk)))
+    if actual == "" { return false }
+    for allowed in rVals {
+        if toLower(allowed) == actual { return true }
+    }
+    return false
+}
+
+func compareVulnRows(a: Json, b: Json) number {
+    sa := vulnSeverityRank(a.text("severity"))
+    sb := vulnSeverityRank(b.text("severity"))
+    if sa != sb { return sa - sb }
+    raLen := a.rows("running").length
+    rbLen := b.rows("running").length
+    aRun := raLen > 0 ? 1 : 0
+    bRun := rbLen > 0 ? 1 : 0
+    if aRun != bRun { return bRun - aRun }
+    aKev := a.get("kev").kind() == "object" ? 1 : 0
+    bKev := b.get("kev").kind() == "object" ? 1 : 0
+    if aKev != bKev { return bKev - aKev }
+    aCvss := a.get("cvssScore").kind() == "number" ? a.num("cvssScore") : -1
+    bCvss := b.get("cvssScore").kind() == "number" ? b.num("cvssScore") : -1
+    if aCvss != bCvss { return bCvss > aCvss ? 1 : -1 }
+    if raLen != rbLen { return rbLen - raLen }
+    cAdv := compareText(a.text("advisoryId"), b.text("advisoryId"))
+    if cAdv != 0 { return cAdv }
+    return compareText(a.text("key"), b.text("key"))
+}
+
+func sortVulnRows(items: Json[]) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        var j = i - 1
+        for j >= 0 && compareVulnRows(out[j], cur) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortDismissedVulnRows(items: Json[]) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curAt := cur.get("dismissal").text("dismissedAt")
+        var j = i - 1
+        for j >= 0 {
+            prev := out[j]
+            prevAt := prev.get("dismissal").text("dismissedAt")
+            cmpAt := compareText(curAt, prevAt)
+            shouldSwap := cmpAt > 0 || (cmpAt == 0 && compareVulnRows(prev, cur) > 0)
+            if !shouldSwap { break }
+            out[j + 1] = prev
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortOwningServices(items: Json[]) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curTier := cur.get("tier").kind() == "number" ? cur.num("tier") : 99
+        var j = i - 1
+        for j >= 0 {
+            prev := out[j]
+            prevTier := prev.get("tier").kind() == "number" ? prev.num("tier") : 99
+            cmp := prevTier - curTier
+            if cmp == 0 { cmp = compareLabels(prev.text("name"), cur.text("name")) }
+            if cmp == 0 { cmp = compareText(prev.text("id"), cur.text("id")) }
+            if cmp <= 0 { break }
+            out[j + 1] = prev
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func toVulnDismissalWire(rec: Json) Json {
+    return Json {
+        advisoryId: toUpper(trim(rec.text("advisoryId"))),
+        artifactKey: trim(rec.text("artifactKey")),
+        dismissedAt: rec.text("dismissedAt"),
+        dismissedBy: jsonTextOrNull(rec, "dismissedBy"),
+        reason: jsonTextOrNull(rec, "reason")
+    }
+}
+
+func getVulnSettingsWire(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_VULN_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json {
+            alertsEnabled: true,
+            minSeverity: "critical",
+            runningOnly: true,
+            lastNotifiedAt: jsonValue(null)
+        }
+    }
+    alertsEnabled := rec.get("alertsEnabled").kind() == "boolean" ? rec.flag("alertsEnabled") : true
+    minSev := rec.text("minSeverity") == "high" ? "high" : "critical"
+    runningOnly := rec.get("runningOnly").kind() == "boolean" ? rec.flag("runningOnly") : true
+    return Json {
+        alertsEnabled,
+        minSeverity: minSev,
+        runningOnly,
+        lastNotifiedAt: jsonTextOrNull(rec, "lastNotifiedAt")
+    }
+}
+
+func countVulnsBySeverity(rows: Json[], runningOnly: bool) Json {
+    var cCrit = 0
+    var cHigh = 0
+    var cMed = 0
+    var cLow = 0
+    var cUnk = 0
+    for row in rows {
+        if runningOnly && row.rows("running").length == 0 { continue }
+        sev := row.text("severity")
+        if sev == "critical" { cCrit = cCrit + 1 }
+        else if sev == "high" { cHigh = cHigh + 1 }
+        else if sev == "medium" { cMed = cMed + 1 }
+        else if sev == "low" { cLow = cLow + 1 }
+        else { cUnk = cUnk + 1 }
+    }
+    return Json {
+        critical: cCrit,
+        high: cHigh,
+        medium: cMed,
+        low: cLow,
+        unknown: cUnk
+    }
+}
+
+func vulnRowMatchesScope(row: Json, serviceId: string, resourceIds: string[]) bool {
+    if serviceId != "" {
+        var foundSvc = false
+        for s in row.rows("services") {
+            if s.text("id") == serviceId {
+                foundSvc = true
+                break
+            }
+        }
+        if !foundSvc { return false }
+    }
+    if resourceIds.length > 0 {
+        var foundRes = false
+        for r in row.rows("running") {
+            if includes(resourceIds, r.text("resourceId")) {
+                foundRes = true
+                break
+            }
+        }
+        if !foundRes { return false }
+    }
+    return true
+}
+
+export func vulnerabilityFeed(services: ApiServices, orgId: string, serviceId: string, resourceIds: string[]) Json {
+    stamp := currentUnixSec(services)
+    plugins := resolveAllPlugins(services)
+    accounts := loadOrgAccounts(services.db, orgId)
+    storedFindings := listDomainRecords(services.db, DOM_VULN_FINDINGS, orgId)
+    dismissalRows := listDomainRecords(services.db, DOM_VULN_DISMISSALS, orgId)
+    kevRows := listDomainRecords(services.db, DOM_VULN_KEV, orgId)
+    polls := dict<Json>()
+    for row in rowsOrLog(services.db, "[vulnerabilities]", "SELECT account_id, last_polled_at, failure_count, last_error, last_error_help_label, last_error_help_url FROM account_vulnerability_polls WHERE organization_id = $1", [jsonValue(orgId)]) { polls.put(row.text("account_id"), row) }
+
+    // Map plugin metadata and resource types
+    pluginManifestMap := dict<Json>()
+    rtMap := dict<Json>()
+    // The types that say which images they run. Only their fields are read.
+    var asked: Json[] = [jsonValue(orgId)]
+    var marks: string[] = []
+    for p in plugins {
+        pid := p.manifest.text("id")
+        if pid == "" { continue }
+        pluginManifestMap.put(pid, p.manifest)
+        for rt in p.resourceTypes {
+            rtId := rt.text("id")
+            if rtId != "" {
+                rtMap.put(pid + "/" + rtId, rt)
+                if rt.get("runningImages").kind() == "object" {
+                    asked.push(jsonValue(pid + "/" + rtId))
+                    marks.push("$" + asked.length)
+                }
+            }
+        }
+    }
+    shownFields := marks.length > 0 ? "CASE WHEN plugin_id || '/' || resource_type_id IN (" + join(marks, ", ") + ") THEN CAST(fields_json AS TEXT) ELSE '' END" : "''"
+    resources := rowsOrLog(services.db, "[vulnerabilities]", "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, " + shownFields + " AS fields_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL", asked)
+
+    accountNameMap := dict<string>()
+    for a in accounts {
+        aid := a.text("id")
+        accountNameMap.put(aid, a.text("display_name") != "" ? a.text("display_name") : aid)
+    }
+
+    // The resources that findings are about.
+    about := dict<bool>()
+    for sf in storedFindings {
+        about.put(sf.text("artifactResourceId"), true)
+        about.put(sf.get("artifact").text("resourceExternalId"), true)
+    }
+
+    owning := servicesByResource(services.db, orgId, currentMillis(services))
+
+    // Build running index across synced resources
+    byDigest := dict<Json[]>()
+    byRepoTag := dict<Json[]>()
+    byResource := dict<Json[]>()
+
+    for r in resources {
+        pid := r.text("plugin_id")
+        rtId := r.text("resource_type_id")
+        rtKey := pid + "/" + rtId
+        rt := rtMap.getOr(rtKey, Json {})
+        if rt.get("runningImages").kind() != "object" && !about.has(r.text("id")) && !about.has(r.text("external_id")) { continue }
+        rtName := rt.text("displayName") != "" ? rt.text("displayName") : rtId
+        rtPlural := rt.text("pluralDisplayName") != "" ? rt.text("pluralDisplayName") : rtName + "s"
+        accId := r.text("account_id")
+        ref := Json {
+            resourceId: r.text("id"),
+            pluginId: pid,
+            resourceTypeId: rtId,
+            resourceTypeName: rtName,
+            resourceTypePluralName: rtPlural,
+            accountId: accId,
+            accountName: accountNameMap.getOr(accId, accId),
+            displayName: r.text("display_name") != "" ? r.text("display_name") : r.text("id")
+        }
+        rawFields := r.text("fields_json")
+        fields := rawFields != "" ? readJson(rawFields) : Json {}
+        decl := rt.get("runningImages")
+        hasDecl := decl.kind() == "object"
+        runningNow := !hasDecl || isRunningVulnResource(decl, fields)
+
+        if runningNow {
+            var resList = byResource.getOr(r.text("id"), [])
+            resList.push(ref)
+            byResource.put(r.text("id"), resList)
+            extId := r.text("external_id")
+            if extId != "" {
+                var extList = byResource.getOr(extId, [])
+                extList.push(ref)
+                byResource.put(extId, extList)
+            }
+        }
+        if !hasDecl || !runningNow { continue }
+
+        var digests: string[] = []
+        var digestRepos: string[] = []
+        for dk in jsonStringArray(decl, "digestKeys") {
+            for parsed in splitImageRefField(fields.text(dk)) {
+                if parsed.digest == "" { continue }
+                if !includes(digests, parsed.digest) { digests.push(parsed.digest) }
+                if parsed.repository != "" && !includes(digestRepos, parsed.repository) {
+                    digestRepos.push(parsed.repository)
+                }
+            }
+        }
+        for ik in jsonStringArray(decl, "imageKeys") {
+            for parsed in splitImageRefField(fields.text(ik)) {
+                if parsed.digest != "" {
+                    if !includes(digests, parsed.digest) { digests.push(parsed.digest) }
+                    if parsed.repository != "" && !includes(digestRepos, parsed.repository) {
+                        digestRepos.push(parsed.repository)
+                    }
+                } else if parsed.repository != "" && !includes(digestRepos, parsed.repository) {
+                    tagStr := parsed.tag != "" ? parsed.tag : "latest"
+                    rtTagKey := parsed.repository + "\u0000" + tagStr
+                    var tagList = byRepoTag.getOr(rtTagKey, [])
+                    tagList.push(ref)
+                    byRepoTag.put(rtTagKey, tagList)
+                }
+            }
+        }
+        for dig in digests {
+            var dList = byDigest.getOr(dig, [])
+            dList.push(ref)
+            byDigest.put(dig, dList)
+        }
+    }
+
+    // Build KEV map
+    kevMap := dict<Json>()
+    var kevUpdatedAt = ""
+    for kr in kevRows {
+        cve := toUpper(trim(kr.text("cveId") != "" ? kr.text("cveId") : kr.text("id")))
+        if cve != "" && cve != "META" {
+            kevMap.put(cve, Json {
+                dateAdded: kr.text("dateAdded"),
+                dueDate: jsonTextOrNull(kr, "dueDate"),
+                knownRansomware: kr.flag("knownRansomware")
+            })
+        }
+        upd := kr.text("updatedAtIso")
+        if upd != "" && compareText(upd, kevUpdatedAt) > 0 {
+            kevUpdatedAt = upd
+        }
+    }
+
+    // Build dismissals map
+    dismissalMap := dict<Json>()
+    for dr in dismissalRows {
+        dw := toVulnDismissalWire(dr)
+        dKey := dw.text("advisoryId") + "\u0000" + dw.text("artifactKey")
+        dismissalMap.put(dKey, dw)
+    }
+
+    // Assemble findings
+    var liveFindings: Json[] = []
+    var dismissedFindings: Json[] = []
+    sourceFindingCounts := dict<number>()
+
+    for sf in storedFindings {
+        accId := sf.text("accountId")
+        pid := sf.text("pluginId")
+        findingId := sf.text("findingId") != "" ? sf.text("findingId") : sf.text("id")
+        advisoryId := trim(sf.text("advisoryId"))
+        // What a disconnected account reported goes with it.
+        if advisoryId == "" || !accountNameMap.has(accId) { continue }
+
+        var pName = pid
+        var scannerLabel = pid
+        if pluginManifestMap.has(pid) {
+            mf := pluginManifestMap.getOr(pid, Json {})
+            if mf.text("displayName") != "" { pName = mf.text("displayName") }
+            vDecl := mf.get("vulnerabilities")
+            if vDecl.kind() == "object" && vDecl.text("label") != "" {
+                scannerLabel = vDecl.text("label")
+            } else {
+                scannerLabel = pName
+            }
+        }
+        if sf.text("scanner") != "" { scannerLabel = sf.text("scanner") }
+
+        artObj := sf.get("artifact")
+        artKindRaw := artObj.kind() == "object" && artObj.text("kind") != "" ? artObj.text("kind") : sf.text("artifactKind")
+        artKind := normalizeArtifactKind(artKindRaw)
+        artName := artObj.kind() == "object" && artObj.text("name") != "" ? artObj.text("name") : sf.text("artifactName")
+        artDigest := artObj.kind() == "object" && artObj.text("digest") != "" ? artObj.text("digest") : sf.text("artifactDigest")
+        artResId := artObj.kind() == "object" && artObj.text("resourceExternalId") != "" ? artObj.text("resourceExternalId") : sf.text("artifactResourceId")
+        artUrl := artObj.kind() == "object" && artObj.text("url") != "" ? artObj.text("url") : sf.text("artifactUrl")
+        artTags := artObj.kind() == "object" && artObj.get("tags").kind() == "array" ? jsonStringArray(artObj, "tags") : jsonStringArray(sf, "artifactTags")
+        artKey := computeVulnArtifactKey(artKind, artName)
+
+        aliases := jsonStringArray(sf, "aliases")
+        var kevEntry = jsonValue(null)
+        if kevMap.has(toUpper(advisoryId)) {
+            kevEntry = kevMap.getOr(toUpper(advisoryId), jsonValue(null))
+        } else {
+            for al in aliases {
+                if kevMap.has(toUpper(al)) {
+                    kevEntry = kevMap.getOr(toUpper(al), jsonValue(null))
+                    break
+                }
+            }
+        }
+
+        // Match running resources
+        var runningRefs: Json[] = []
+        seenRun := dict<bool>()
+        if artResId != "" && artKind != "repository" && artKind != "package" {
+            for cand in byResource.getOr(artResId, []) {
+                if cand.text("accountId") == accId && !seenRun.has(cand.text("resourceId")) {
+                    seenRun.put(cand.text("resourceId"), true)
+                    runningRefs.push(cand.set("matchedBy", jsonValue("resource")))
+                }
+            }
+        }
+        if artKind == "image" {
+            if artDigest != "" {
+                for cand in byDigest.getOr(toLower(artDigest), []) {
+                    if !seenRun.has(cand.text("resourceId")) {
+                        seenRun.put(cand.text("resourceId"), true)
+                        runningRefs.push(cand.set("matchedBy", jsonValue("digest")))
+                    }
+                }
+            }
+            parsedImg := parseImageRef(artName)
+            if parsedImg.valid && parsedImg.repository != "" {
+                for tg in artTags {
+                    for cand in byRepoTag.getOr(parsedImg.repository + "\u0000" + tg, []) {
+                        if !seenRun.has(cand.text("resourceId")) {
+                            seenRun.put(cand.text("resourceId"), true)
+                            runningRefs.push(cand.set("matchedBy", jsonValue("tag")))
+                        }
+                    }
+                }
+            }
+        }
+        // Include any pre-attached running refs on stored finding if no live resources matched
+        if runningRefs.length == 0 && sf.get("running").kind() == "array" {
+            for pre in sf.rows("running") {
+                runningRefs.push(pre)
+            }
+        }
+
+        // Owning services
+        var ownServices: Json[] = []
+        seenSvc := dict<bool>()
+        for rr in runningRefs {
+            for sv in owning.getOr(rr.text("resourceId"), []) {
+                if !seenSvc.has(sv.text("id")) {
+                    seenSvc.put(sv.text("id"), true)
+                    ownServices.push(sv)
+                }
+            }
+        }
+        if ownServices.length == 0 && sf.get("services").kind() == "array" {
+            for preS in sf.rows("services") {
+                ownServices.push(preS)
+            }
+        }
+        sortedServices := sortOwningServices(ownServices)
+
+        collectedAt := sf.text("collectedAt") != "" ? sf.text("collectedAt") : isoFromSec(sf.num("updatedAt") > 0 ? sf.num("updatedAt") : stamp)
+        rowKey := accId + "\u0000" + findingId
+
+        row := Json {
+            key: rowKey,
+            accountId: accId,
+            accountName: accountNameMap.getOr(accId, sf.text("accountName") != "" ? sf.text("accountName") : accId),
+            pluginId: pid,
+            pluginName: pName,
+            scanner: scannerLabel,
+            findingId,
+            advisoryId,
+            aliases: jsonValue(aliases),
+            title: jsonTextOrNull(sf, "title"),
+            severity: normalizeVulnSeverity(sf.text("severity")),
+            cvssScore: jsonNumOrNull(sf, "cvssScore"),
+            cvssVector: jsonTextOrNull(sf, "cvssVector"),
+            packageName: jsonTextOrNull(sf, "packageName"),
+            packageEcosystem: jsonTextOrNull(sf, "packageEcosystem"),
+            installedVersion: jsonTextOrNull(sf, "installedVersion"),
+            fixedVersion: jsonTextOrNull(sf, "fixedVersion"),
+            fixAvailable: jsonBoolOrNull(sf, "fixAvailable"),
+            exploitAvailable: jsonBoolOrNull(sf, "exploitAvailable"),
+            kev: kevEntry,
+            artifact: Json {
+                kind: artKind,
+                name: artName,
+                digest: strOrNull(artDigest),
+                tags: jsonValue(artTags),
+                resourceExternalId: strOrNull(artResId),
+                url: strOrNull(artUrl),
+                key: artKey
+            },
+            firstSeenAt: jsonTextOrNull(sf, "firstSeenAt"),
+            lastSeenAt: jsonTextOrNull(sf, "lastSeenAt"),
+            url: jsonTextOrNull(sf, "url"),
+            collectedAt,
+            running: jsonValue(runningRefs),
+            services: jsonValue(sortedServices)
+        }
+
+        sourceFindingCounts.put(accId, sourceFindingCounts.getOr(accId, 0) + 1)
+
+        exactKey := toUpper(advisoryId) + "\u0000" + artKey
+        wildKey := toUpper(advisoryId) + "\u0000*"
+        if dismissalMap.has(exactKey) {
+            dismissedFindings.push(row.set("dismissal", dismissalMap.getOr(exactKey, Json {})))
+        } else if dismissalMap.has(wildKey) {
+            dismissedFindings.push(row.set("dismissal", dismissalMap.getOr(wildKey, Json {})))
+        } else {
+            liveFindings.push(row)
+        }
+    }
+
+    // Build sources list (org-wide, always describing every scanner account)
+    var sources: Json[] = []
+    for a in accounts {
+        aid := a.text("id")
+        pid := a.text("plugin_id")
+        if !pluginManifestMap.has(pid) { continue }
+        mf := pluginManifestMap.getOr(pid, Json {})
+        vDecl := mf.get("vulnerabilities")
+        if vDecl.kind() != "object" { continue }
+        poll := polls.getOr(aid, Json {})
+        failing := poll.num("failure_count") > 0
+        pName := mf.text("displayName") != "" ? mf.text("displayName") : pid
+        sources.push(Json {
+            accountId: aid,
+            accountName: a.text("display_name") != "" ? a.text("display_name") : aid,
+            pluginId: pid,
+            pluginName: pName,
+            scanner: vDecl.text("label") != "" ? vDecl.text("label") : pName,
+            consoleUrl: jsonTextOrNull(vDecl, "consoleUrl"),
+            partial: vDecl.flag("partial"),
+            lastCollectedAt: timeOrNull(poll, "last_polled_at"),
+            error: failing ? jsonTextOrNull(poll, "last_error") : jsonValue(null),
+            helpLabel: failing ? jsonTextOrNull(poll, "last_error_help_label") : jsonValue(null),
+            helpUrl: failing ? jsonTextOrNull(poll, "last_error_help_url") : jsonValue(null),
+            findingCount: sourceFindingCounts.getOr(aid, 0)
+        })
+    }
+    sources = sorted(sources, (a: Json, b: Json) => {
+        by := compareLabels(a.text("pluginName"), b.text("pluginName"))
+        return by != 0 ? by : compareLabels(a.text("accountName"), b.text("accountName"))
+    })
+
+    // Apply scope filters (`serviceId`, `resourceId`) and recompute counts
+    var scopedLive: Json[] = []
+    for row in liveFindings {
+        if vulnRowMatchesScope(row, serviceId, resourceIds) {
+            scopedLive.push(row)
+        }
+    }
+    var scopedDismissed: Json[] = []
+    for row in dismissedFindings {
+        if vulnRowMatchesScope(row, serviceId, resourceIds) {
+            scopedDismissed.push(row)
+        }
+    }
+
+    sortedLive := sortVulnRows(scopedLive)
+    sortedDismissed := sortDismissedVulnRows(scopedDismissed)
+
+    return Json {
+        findings: jsonValue(sortedLive),
+        totalCount: sortedLive.length,
+        counts: countVulnsBySeverity(sortedLive, false),
+        runningCounts: countVulnsBySeverity(sortedLive, true),
+        dismissed: jsonValue(sortedDismissed),
+        dismissedCount: sortedDismissed.length,
+        sources: jsonValue(sources),
+        kevUpdatedAt: strOrNull(kevUpdatedAt),
+        generatedAt: isoFromSec(stamp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Leaked Credentials helpers
+// ---------------------------------------------------------------------------
+
+func isValidLeakStatus(s: string) bool {
+    return s == "open" || s == "rotated" || s == "dismissed" || s == "resolved"
+}
+
+func isValidLeakDismissReason(s: string) bool {
+    return s == "false-positive" || s == "wont-fix" || s == "used-in-tests"
+}
+
+func leakStatusRank(s: string) number {
+    if s == "open" { return 0 }
+    if s == "rotated" { return 1 }
+    if s == "resolved" { return 2 }
+    return 3
+}
+
+func normalizeLeakRotationMode(rec: Json) string {
+    rotObj := rec.get("rotation")
+    if rotObj.kind() == "object" {
+        m := rotObj.text("mode")
+        if m == "reissue" || m == "replace" || m == "account" || m == "manual" {
+            return m
+        }
+    }
+    mFlat := rec.text("rotationMode")
+    if mFlat == "reissue" || mFlat == "replace" || mFlat == "account" || mFlat == "manual" {
+        return mFlat
+    }
+    mk := rec.text("matchKind")
+    if mk == "output" { return "reissue" }
+    if mk == "secret-field" { return "replace" }
+    if mk == "account" { return "account" }
+    return "manual"
+}
+
+func toLeakedSecretWire(rec: Json, stamp: number) Json {
+    st := rec.text("status")
+    if !isValidLeakStatus(st) { st = "open" }
+    upState := rec.text("upstreamState") == "resolved" ? "resolved" : "open"
+    mk := rec.text("matchKind")
+    if mk != "account" && mk != "secret-field" && mk != "output" && mk != "none" {
+        mk = "none"
+    }
+    mc := rec.text("matchConfidence")
+    if mc != "fingerprint" && mc != "token-type" && mc != "none" {
+        mc = "none"
+    }
+    valStr := rec.text("validity")
+    valOut := (valStr == "active" || valStr == "inactive" || valStr == "unknown") ? jsonValue(valStr) : jsonValue(null)
+
+    rotMode := normalizeLeakRotationMode(rec)
+    rotObj := rec.get("rotation")
+    manageUrl := rotObj.kind() == "object" ? jsonTextOrNull(rotObj, "manageUrl") : jsonTextOrNull(rec, "manageUrl")
+
+    rotMethodStr := rec.text("rotationMethod")
+    rotMethod := (rotMethodStr == "reissued" || rotMethodStr == "replaced" || rotMethodStr == "detected" || rotMethodStr == "manual") ? jsonValue(rotMethodStr) : jsonValue(null)
+
+    disReasonStr := rec.text("dismissedReason")
+    disReason := isValidLeakDismissReason(disReasonStr) ? jsonValue(disReasonStr) : jsonValue(null)
+
+    detectedAt := rec.text("detectedAt") != "" ? rec.text("detectedAt") : isoFromSec(rec.num("createdAt") > 0 ? rec.num("createdAt") : stamp)
+    firstSeenAt := rec.text("firstSeenAt") != "" ? rec.text("firstSeenAt") : detectedAt
+
+    tokType := rec.text("tokenType") != "" ? rec.text("tokenType") : "unknown"
+    tokLabel := rec.text("tokenTypeLabel") != "" ? rec.text("tokenTypeLabel") : tokType
+
+    return Json {
+        id: rec.text("id"),
+        status: st,
+        scannerAccountId: rec.text("scannerAccountId"),
+        scannerAccountName: rec.text("scannerAccountName") != "" ? rec.text("scannerAccountName") : rec.text("scannerAccountId"),
+        scannerPluginId: rec.text("scannerPluginId"),
+        tokenType: tokType,
+        tokenTypeLabel: tokLabel,
+        ownerPluginId: jsonTextOrNull(rec, "ownerPluginId"),
+        ownerPluginName: jsonTextOrNull(rec, "ownerPluginName"),
+        secretHint: jsonTextOrNull(rec, "secretHint"),
+        repository: jsonTextOrNull(rec, "repository"),
+        path: jsonTextOrNull(rec, "path"),
+        line: jsonNumOrNull(rec, "line"),
+        commitSha: jsonTextOrNull(rec, "commitSha"),
+        url: jsonTextOrNull(rec, "url"),
+        upstreamState: upState,
+        upstreamResolution: jsonTextOrNull(rec, "upstreamResolution"),
+        validity: valOut,
+        publiclyLeaked: rec.flag("publiclyLeaked"),
+        detectedAt,
+        firstSeenAt,
+        matchKind: mk,
+        matchConfidence: mc,
+        matchedAccountId: jsonTextOrNull(rec, "matchedAccountId"),
+        matchedAccountName: jsonTextOrNull(rec, "matchedAccountName"),
+        matchedResourceId: jsonTextOrNull(rec, "matchedResourceId"),
+        matchedResourceName: jsonTextOrNull(rec, "matchedResourceName"),
+        matchedResourceTypeId: jsonTextOrNull(rec, "matchedResourceTypeId"),
+        matchedPluginId: jsonTextOrNull(rec, "matchedPluginId"),
+        matchedFieldKey: jsonTextOrNull(rec, "matchedFieldKey"),
+        candidateAccountIds: jsonValue(jsonStringArray(rec, "candidateAccountIds")),
+        rotation: Json {
+            mode: rotMode,
+            manageUrl
+        },
+        rotatedAt: jsonTextOrNull(rec, "rotatedAt"),
+        rotatedBy: jsonTextOrNull(rec, "rotatedBy"),
+        rotationMethod: rotMethod,
+        dismissedReason: disReason,
+        dismissedComment: jsonTextOrNull(rec, "dismissedComment"),
+        dismissedAt: jsonTextOrNull(rec, "dismissedAt"),
+        dismissedBy: jsonTextOrNull(rec, "dismissedBy"),
+        upstreamResolvedAt: jsonTextOrNull(rec, "upstreamResolvedAt"),
+        upstreamResolveError: jsonTextOrNull(rec, "upstreamResolveError"),
+        canResolveUpstream: rec.flag("canResolveUpstream")
+    }
+}
+
+func sortLeakedSecrets(items: Json[]) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curRank := leakStatusRank(cur.text("status"))
+        curAt := cur.text("detectedAt")
+        var j = i - 1
+        for j >= 0 {
+            prev := out[j]
+            prevRank := leakStatusRank(prev.text("status"))
+            prevAt := prev.text("detectedAt")
+            shouldSwap := prevRank > curRank || (prevRank == curRank && compareText(curAt, prevAt) > 0)
+            if !shouldSwap { break }
+            out[j + 1] = prev
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func buildLeakedSecretScanners(services: ApiServices, orgId: string) Json[] {
+    accounts := loadOrgAccounts(services.db, orgId)
+    storedRows := rowsOrLog(services.db, "[leaks]", "SELECT * FROM leaked_secret_scans WHERE organization_id = $1", [jsonValue(orgId)])
+    storedByAcc := dict<Json>()
+    for sr in storedRows {
+        storedByAcc.put(sr.text("account_id"), sr)
+    }
+
+    var scanners: Json[] = []
+    for acc in accounts {
+        aid := acc.text("id")
+        pid := acc.text("plugin_id")
+        ss := match accountPlugin(services, pid) {
+            pl: Plugin => pl.manifest.get("secretScanning"),
+            _ => jsonValue(null),
+        }
+        if ss.kind() != "object" { continue }
+        st := storedByAcc.getOr(aid, Json {})
+        label := ss.text("label") != "" ? ss.text("label") : "Secret scanning"
+        scanners.push(Json {
+            accountId: aid,
+            accountName: acc.text("display_name") != "" ? acc.text("display_name") : aid,
+            pluginId: pid,
+            label,
+            canResolve: ss.flag("canResolve"),
+            returnsSecretValue: ss.flag("returnsSecretValue"),
+            lastScannedAt: timeOrNull(st, "last_scanned_at"),
+            lastError: jsonTextOrNull(st, "last_error"),
+            lastCount: jsonNumOrNull(st, "last_count"),
+            lastPartial: (st.flag("last_partial") || st.num("last_partial") == 1)
+        })
+    }
+    return scanners
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Quantum Readiness helpers & CycloneDX 1.7 CBOM builder
+// ---------------------------------------------------------------------------
+
+func isValidQuantumStatus(s: string) bool {
+    return s == "vulnerable" || s == "hybrid" || s == "pq" || s == "not-affected" || s == "unknown"
+}
+
+func isValidCryptoUsage(s: string) bool {
+    return s == "key-exchange" || s == "encryption" || s == "signature" || s == "certificate" || s == "stored-key" || s == "ssh-host-key" || s == "ssh-user-key" || s == "library"
+}
+
+func isValidNewClassicalSeverity(s: string) bool {
+    return s == "note" || s == "should-fix" || s == "must-fix"
+}
+
+func getCryptoSettingsRecord(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_CRYPTO_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json {
+            probingEnabled: true,
+            defaultNewClassicalSeverity: "should-fix",
+            discoveredOmitted: 0,
+            lastDiscoveryAt: jsonValue(null)
+        }
+    }
+    probingEnabled := rec.get("probingEnabled").kind() == "boolean" ? rec.flag("probingEnabled") : true
+    sev := rec.text("defaultNewClassicalSeverity")
+    if !isValidNewClassicalSeverity(sev) { sev = "should-fix" }
+    return Json {
+        probingEnabled,
+        defaultNewClassicalSeverity: sev,
+        discoveredOmitted: rec.num("discoveredOmitted"),
+        lastDiscoveryAt: jsonTextOrNull(rec, "lastDiscoveryAt")
+    }
+}
+
+func toCryptoSettingsWire(rec: Json) Json {
+    return Json {
+        probingEnabled: rec.flag("probingEnabled"),
+        defaultNewClassicalSeverity: rec.text("defaultNewClassicalSeverity")
+    }
+}
+
+func toCryptoDismissalWire(rec: Json) Json {
+    return Json {
+        assetKey: rec.text("assetKey") != "" ? rec.text("assetKey") : rec.text("id"),
+        dismissedAt: rec.text("dismissedAt"),
+        dismissedBy: jsonTextOrNull(rec, "dismissedBy"),
+        reason: jsonTextOrNull(rec, "reason")
+    }
+}
+
+func parseEndpointTarget(rawHost: string, hasPort: bool, portVal: number, hasProto: bool, protoVal: string) EndpointTarget {
+    refuse := (message: string) => EndpointTarget { valid: false, message, host: "", port: 0, protocol: "" }
+    if hasProto && protoVal != "tls" && protoVal != "ssh" { return refuse("protocol must be tls or ssh") }
+    if hasPort && (!finite(portVal) || trunc(portVal) != portVal || portVal < 1 || portVal > 65535) { return refuse("port must be between 1 and 65535") }
+    if trim(rawHost) == "" { return refuse("host is required") }
+    if testPattern("^(?:http|ws)://", "i", trim(rawHost)) { return refuse("A plain HTTP address has no handshake to probe") }
+    t := readTarget(rawHost, hasPort ? portVal : 0, hasProto ? protoVal : "")
+    if !t.ok { return refuse("host must be a hostname, host:port or an https:// URL") }
+    return EndpointTarget { valid: true, message: "", host: t.host, port: t.port, protocol: t.protocol }
+}
+
+func toCryptoProbeWire(rec: Json) Json {
+    if !rec.present() || rec.text("id") == "" { return jsonValue(null) }
+    certObj := rec.get("certificate")
+    var certOut = jsonValue(null)
+    if certObj.kind() == "object" && certObj.text("algorithm") != "" {
+        certOut = Json {
+            algorithm: certObj.text("algorithm"),
+            keySize: jsonNumOrNull(certObj, "keySize"),
+            curve: jsonTextOrNull(certObj, "curve")
+        }
+    }
+    sshObj := rec.get("ssh")
+    var sshOut = jsonValue(null)
+    if sshObj.kind() == "object" {
+        sshOut = Json {
+            banner: jsonTextOrNull(sshObj, "banner"),
+            kexAlgorithms: jsonValue(jsonStringArray(sshObj, "kexAlgorithms")),
+            hostKeyAlgorithms: jsonValue(jsonStringArray(sshObj, "hostKeyAlgorithms"))
+        }
+    }
+    hybStr := rec.text("hybridSupported")
+    hybOut := (hybStr == "yes" || hybStr == "no" || hybStr == "unconfirmed") ? jsonValue(hybStr) : jsonValue(null)
+    return Json {
+        checkedAt: rec.text("checkedAt") != "" ? rec.text("checkedAt") : isoFromSec(rec.num("createdAt")),
+        tlsVersion: jsonTextOrNull(rec, "tlsVersion"),
+        negotiatedGroup: jsonTextOrNull(rec, "negotiatedGroup"),
+        hybridSupported: hybOut,
+        pqOnlySupported: jsonBoolOrNull(rec, "pqOnlySupported"),
+        certificate: certOut,
+        ssh: sshOut,
+        errorClass: jsonTextOrNull(rec, "errorClass")
+    }
+}
+
+func latestProbesByEndpoint(db: SqlDb, orgId: string) Dict<Json> {
+    probes := listDomainRecords(db, DOM_CRYPTO_PROBES, orgId)
+    out := dict<Json>()
+    for pr in probes {
+        epId := pr.text("endpointId")
+        if epId == "" { continue }
+        if !out.has(epId) {
+            out.put(epId, pr)
+        } else {
+            existing := out.getOr(epId, Json {})
+            if compareText(pr.text("checkedAt"), existing.text("checkedAt")) > 0 {
+                out.put(epId, pr)
+            }
+        }
+    }
+    return out
+}
+
+func toCryptoEndpointWire(rec: Json, latestProbeRec: Json) Json {
+    proto := rec.text("protocol") == "ssh" ? "ssh" : "tls"
+    origin := rec.text("origin") == "discovered" ? "discovered" : "manual"
+    enabled := rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true
+    probeWire := toCryptoProbeWire(latestProbeRec)
+    status := endpointStatus(rec, probeWire)
+    resObj := rec.get("resource")
+    traced := resObj.text("resourceId") != "" && resObj.text("pluginId") != "" && resObj.text("accountId") != "" && resObj.text("resourceTypeId") != ""
+    resOut := traced ? resObj.dropKey("name").merge(Json { field: resObj.text("field"), displayName: resObj.get("name").present() ? resObj.get("name") : resObj.get("resourceId") }) : jsonValue(null)
+    createdAt := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    return Json {
+        id: rec.text("id"),
+        host: rec.text("host"),
+        port: rec.num("port") > 0 ? rec.num("port") : (proto == "ssh" ? 22 : 443),
+        protocol: proto,
+        origin,
+        enabled,
+        resource: resOut,
+        createdAt,
+        createdBy: jsonTextOrNull(rec, "createdBy"),
+        status,
+        latestProbe: probeWire
+    }
+}
+
+func listCryptoEndpointsData(db: SqlDb, orgId: string) Json {
+    held := dict<Json>()
+    for ep in listDomainRecords(db, DOM_CRYPTO_ENDPOINTS, orgId) { held.put(ep.text("id"), ep) }
+    var epRows: Json[] = []
+    for row in rowsOrLog(db, "[crypto]", "SELECT id FROM crypto_endpoints WHERE organization_id = $1 ORDER BY host, port, protocol", [jsonValue(orgId)]) { epRows.push(held.getOr(row.text("id"), Json {})) }
+    probeMap := latestProbesByEndpoint(db, orgId)
+    settings := getCryptoSettingsRecord(db, orgId)
+    var endpoints: Json[] = []
+    for ep in epRows {
+        latest := probeMap.getOr(ep.text("id"), Json {})
+        endpoints.push(toCryptoEndpointWire(ep, latest))
+    }
+    return Json {
+        endpoints: jsonValue(endpoints),
+        probingEnabled: settings.flag("probingEnabled"),
+        discoveredOmitted: settings.num("discoveredOmitted"),
+        limits: Json {
+            manualPerOrganization: LIMIT_MANUAL_ENDPOINTS,
+            discoveredPerOrganization: LIMIT_DISCOVERED_ENDPOINTS,
+            probeIntervalHours: LIMIT_PROBE_INTERVAL_HOURS,
+            probeNowCooldownSeconds: LIMIT_PROBE_COOLDOWN_SEC
+        }
+    }
+}
+
+const CRYPTO_SOURCES = ["infrastructure", "endpoint", "held-key"]
+
+func isValidCryptoSource(s: string) bool { return includes(CRYPTO_SOURCES, s) }
+
+export func buildCryptoInventory(ctx: RouteContext, orgId: string, includeSshKeys: bool) Json {
+    dismissals := dict<Json>()
+    for d in listDomainRecords(ctx.db, DOM_CRYPTO_DISMISSALS, orgId) {
+        wire := toCryptoDismissalWire(d)
+        dismissals.put(wire.text("assetKey"), wire)
+    }
+    endpoints := listCryptoEndpointsData(ctx.db, orgId)
+    var all = storedAssets(ctx.db, orgId, inventory(ctx.services, orgId), includeSshKeys)
+    var byStatus = Json { vulnerable: 0, unknown: 0, hybrid: 0, pq: 0, unreachable: 0, "not-probed": 0 }
+    for ep in endpoints.rows("endpoints") {
+        byStatus = byStatus.set(ep.text("status"), byStatus.num(ep.text("status")) + 1)
+        if ep.get("latestProbe").present() { for a in probeAssets(ep, ep.get("latestProbe")) { all.push(a) } }
+    }
+    var live: Json[] = []
+    var dismissed: Json[] = []
+    for asset in byUrgency(all) {
+        key := assetKey(asset)
+        row := asset.merge(Json { key, label: algorithmLabel(asset) })
+        if dismissals.has(key) { dismissed.push(row.set("dismissal", dismissals.getOr(key, Json {}))) }
+        else { live.push(row) }
+    }
+    return Json {
+        assets: live,
+        dismissed,
+        endpoints: Json { total: endpoints.rows("endpoints").length, byStatus, discoveredOmitted: endpoints.num("discoveredOmitted") },
+        probingEnabled: endpoints.flag("probingEnabled"),
+        generatedAt: isoFromMillis(currentMillis(ctx.services))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 5: Quantum Readiness: GitHub Repositories helpers
+// ---------------------------------------------------------------------------
+
+func getCodeSettingsWire(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_CODE_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json { prCheckEnabled: true }
+    }
+    enabled := rec.get("prCheckEnabled").kind() == "boolean" ? rec.flag("prCheckEnabled") : true
+    return Json { prCheckEnabled: enabled }
+}
+
+// ---------------------------------------------------------------------------
+// Route groups (39 routes total)
+// ---------------------------------------------------------------------------
+
+func postureRoutes() Route[] {
+    return [
+        // 1. GET /api/org/:orgId/posture
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/posture",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                feed := postureFeed(ctx.services, orgId)
+                return httpJson(200, feed, Json {})
+            }
+        },
+        // 2. POST /api/org/:orgId/posture/dismissals
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/posture/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                resVal := body.get("resourceId")
+                if resVal.kind() != "string" || trim(resVal.asText()) == "" {
+                    return jsonError(400, "resourceId is required")
+                }
+                ruleVal := body.get("ruleId")
+                if ruleVal.kind() != "string" || trim(ruleVal.asText()) == "" {
+                    return jsonError(400, "ruleId is required")
+                }
+                reasonVal := body.get("reason")
+                if reasonVal.exists() && reasonVal.present() {
+                    if reasonVal.kind() != "string" {
+                        return jsonError(400, "reason must be a string")
+                    }
+                    if len(reasonVal.asText()) > MAX_DISMISSAL_REASON_LEN {
+                        return jsonError(400, "reason must be at most 500 characters")
+                    }
+                }
+
+                resourceId := trim(resVal.asText())
+                ruleId := trim(ruleVal.asText())
+                reason := normalizeReason(reasonVal, MAX_DISMISSAL_REASON_LEN)
+                saved := dismissFinding(ctx.db, orgId, resourceId, ruleId, reason, ctx.principal.userId, isoAt(nowUnix(ctx)))
+                if saved.problem != "" { return jsonError(500, "Failed to save posture dismissal") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "posture.finding.dismissed", "resource", resourceId, Json {
+                    ruleId,
+                    reason
+                })
+                return httpJson(200, saved.row, Json {})
+            }
+        },
+        // 3. DELETE /api/org/:orgId/posture/dismissals
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/posture/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                ruleId := trim(ctx.req.queryParam("ruleId"))
+                if resourceId == "" { return jsonError(400, "resourceId is required") }
+                if ruleId == "" { return jsonError(400, "ruleId is required") }
+
+                removed := restoreFinding(ctx.db, orgId, resourceId, ruleId)
+                if !removed {
+                    return jsonError(404, "That finding is not dismissed")
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "posture.finding.restored", "resource", resourceId, Json {
+                    ruleId
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 4. GET /api/org/:orgId/posture/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/posture/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, getPostureSettingsWire(ctx.db, orgId), Json {})
+            }
+        },
+        // 5. PUT /api/org/:orgId/posture/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/posture/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                enabledVal := body.get("enabled")
+                if !enabledVal.exists() {
+                    return jsonError(400, "No settings supplied")
+                }
+                if enabledVal.kind() != "boolean" {
+                    return jsonError(400, "enabled must be a boolean")
+                }
+
+                current := getPostureSettingsWire(ctx.db, orgId)
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOM_POSTURE_SETTINGS,
+                    orgId,
+                    "settings",
+                    Json {
+                        enabled: enabledVal.asBool(),
+                        lastNotifiedAt: current.get("lastNotifiedAt")
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Failed to save posture alert settings") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "posture.settings.updated", "organization", orgId, Json {
+                    enabled: enabledVal.asBool()
+                })
+                return httpJson(200, getPostureSettingsWire(ctx.db, orgId), Json {})
+            }
+        }
+    ]
+}
+
+func vulnerabilityRoutes() Route[] {
+    return [
+        // 6. GET /api/org/:orgId/vulnerabilities
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/vulnerabilities",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                serviceId := trim(ctx.req.queryParam("serviceId"))
+                resourceIds := queryParamsMulti(ctx.req, "resourceId")
+                if resourceIds.length > MAX_VULN_RESOURCE_IDS {
+                    return jsonError(400, "Ask about at most 100 resources at a time")
+                }
+                feed := vulnerabilityFeed(ctx.services, orgId, serviceId, resourceIds)
+                return httpJson(200, feed, Json {})
+            }
+        },
+        // 7. POST /api/org/:orgId/vulnerabilities/dismissals
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/vulnerabilities/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                advVal := body.get("advisoryId")
+                if advVal.kind() != "string" || trim(advVal.asText()) == "" {
+                    return jsonError(400, "advisoryId is required")
+                }
+                artVal := body.get("artifactKey")
+                if artVal.kind() != "string" || trim(artVal.asText()) == "" {
+                    return jsonError(400, "artifactKey is required")
+                }
+                reasonVal := body.get("reason")
+                if reasonVal.exists() && reasonVal.present() {
+                    if reasonVal.kind() != "string" {
+                        return jsonError(400, "reason must be a string")
+                    }
+                    if len(reasonVal.asText()) > MAX_DISMISSAL_REASON_LEN {
+                        return jsonError(400, "reason must be at most 500 characters")
+                    }
+                }
+
+                advisoryId := toUpper(trim(advVal.asText()))
+                artifactKey := trim(artVal.asText())
+                reason := normalizeReason(reasonVal, MAX_DISMISSAL_REASON_LEN)
+                stamp := nowUnix(ctx)
+                dismissedAt := isoFromSec(stamp)
+                dismissedBy := actorDisplayName(ctx)
+                recId := vulnDismissalRecordId(advisoryId, artifactKey)
+
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOM_VULN_DISMISSALS,
+                    orgId,
+                    recId,
+                    Json {
+                        advisoryId,
+                        artifactKey,
+                        dismissedAt,
+                        dismissedBy,
+                        dismissedByUserId: ctx.principal.userId,
+                        reason
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Failed to save vulnerability dismissal") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "vulnerability.dismissed", "vulnerability", advisoryId, Json {
+                    artifactKey,
+                    reason
+                })
+                return httpJson(200, toVulnDismissalWire(saved), Json {})
+            }
+        },
+        // 8. DELETE /api/org/:orgId/vulnerabilities/dismissals
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/vulnerabilities/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                advisoryId := trim(ctx.req.queryParam("advisoryId"))
+                artifactKey := trim(ctx.req.queryParam("artifactKey"))
+                if advisoryId == "" { return jsonError(400, "advisoryId is required") }
+                if artifactKey == "" { return jsonError(400, "artifactKey is required") }
+
+                advUpper := toUpper(advisoryId)
+                recId := vulnDismissalRecordId(advUpper, artifactKey)
+                removed := deleteDomainRecord(ctx.db, DOM_VULN_DISMISSALS, orgId, recId)
+                if !removed {
+                    return jsonError(404, "That vulnerability is not dismissed")
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "vulnerability.restored", "vulnerability", advUpper, Json {
+                    artifactKey
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 9. GET /api/org/:orgId/vulnerabilities/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/vulnerabilities/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, getVulnSettingsWire(ctx.db, orgId), Json {})
+            }
+        },
+        // 10. PUT /api/org/:orgId/vulnerabilities/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/vulnerabilities/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                current := getVulnSettingsWire(ctx.db, orgId)
+                var alertsEnabled = current.flag("alertsEnabled")
+                var runningOnly = current.flag("runningOnly")
+                var minSeverity = current.text("minSeverity")
+                var changed = false
+                var auditPatch = Json {}
+
+                aeVal := body.get("alertsEnabled")
+                if aeVal.exists() {
+                    if aeVal.kind() != "boolean" { return jsonError(400, "alertsEnabled must be a boolean") }
+                    alertsEnabled = aeVal.asBool()
+                    auditPatch = auditPatch.set("alertsEnabled", aeVal)
+                    changed = true
+                }
+                roVal := body.get("runningOnly")
+                if roVal.exists() {
+                    if roVal.kind() != "boolean" { return jsonError(400, "runningOnly must be a boolean") }
+                    runningOnly = roVal.asBool()
+                    auditPatch = auditPatch.set("runningOnly", roVal)
+                    changed = true
+                }
+                msVal := body.get("minSeverity")
+                if msVal.exists() {
+                    if msVal.kind() != "string" || (msVal.asText() != "critical" && msVal.asText() != "high") {
+                        return jsonError(400, "minSeverity must be \"critical\" or \"high\"")
+                    }
+                    minSeverity = msVal.asText()
+                    auditPatch = auditPatch.set("minSeverity", msVal)
+                    changed = true
+                }
+
+                if !changed { return jsonError(400, "No settings supplied") }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOM_VULN_SETTINGS,
+                    orgId,
+                    "settings",
+                    Json {
+                        alertsEnabled,
+                        minSeverity,
+                        runningOnly,
+                        lastNotifiedAt: current.get("lastNotifiedAt")
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Failed to save vulnerability settings") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "vulnerability.settings.updated", "organization", orgId, auditPatch)
+                return httpJson(200, getVulnSettingsWire(ctx.db, orgId), Json {})
+            }
+        }
+    ]
+}
+
+func leakedSecretsRoutes() Route[] {
+    return [
+        // 11. GET /api/org/:orgId/leaked-secrets
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/leaked-secrets",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                statusFilter := trim(ctx.req.queryParam("status"))
+                accountFilter := trim(ctx.req.queryParam("accountId"))
+                if statusFilter != "" && !isValidLeakStatus(statusFilter) {
+                    return jsonError(400, "Unknown status")
+                }
+
+                stamp := nowUnix(ctx)
+                rows := listDomainRecords(ctx.db, DOM_LEAKED_SECRETS, orgId)
+
+                var cOpen = 0
+                var cRotated = 0
+                var cDismissed = 0
+                var cResolved = 0
+                var filtered: Json[] = []
+
+                for rec in rows {
+                    wire := toLeakedSecretWire(describeLeak(ctx.services, orgId, rec), stamp)
+                    st := wire.text("status")
+                    if st == "open" { cOpen = cOpen + 1 }
+                    else if st == "rotated" { cRotated = cRotated + 1 }
+                    else if st == "dismissed" { cDismissed = cDismissed + 1 }
+                    else { cResolved = cResolved + 1 }
+
+                    if statusFilter != "" && st != statusFilter { continue }
+                    if accountFilter != "" {
+                        cands := jsonStringArray(wire, "candidateAccountIds")
+                        if wire.text("matchedAccountId") != accountFilter && !includes(cands, accountFilter) {
+                            continue
+                        }
+                    }
+                    filtered.push(wire)
+                }
+
+                sortedLeaks := sortLeakedSecrets(filtered)
+                var capped: Json[] = []
+                var idx = 0
+                for idx < sortedLeaks.length && idx < MAX_LEAKS_LIST {
+                    capped.push(sortedLeaks[idx])
+                    idx = idx + 1
+                }
+
+                scanners := buildLeakedSecretScanners(ctx.services, orgId)
+                return httpJson(200, Json {
+                    leaks: jsonValue(capped),
+                    counts: Json {
+                        open: cOpen,
+                        rotated: cRotated,
+                        dismissed: cDismissed,
+                        resolved: cResolved
+                    },
+                    scanners: jsonValue(scanners),
+                    generatedAt: isoFromSec(stamp)
+                }, Json {})
+            }
+        },
+        // 12. POST /api/org/:orgId/leaked-secrets/scan
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/leaked-secrets/scan",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                done := scanForLeaks(ctx.services, orgId)
+                counts := Json { scanned: done.scanned, newLeaks: done.newLeaks, errors: done.errors }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "leaked_secret.scan", "organization", orgId, counts)
+                return httpJson(200, counts, Json {})
+            }
+        },
+        // 13. POST /api/org/:orgId/leaked-secrets/:id/dismiss
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/leaked-secrets/:id/dismiss",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                reasonVal := body.get("reason")
+                if reasonVal.kind() != "string" || !isValidLeakDismissReason(reasonVal.asText()) {
+                    return jsonError(400, "reason must be false-positive, wont-fix or used-in-tests")
+                }
+                commentVal := body.get("comment")
+                if commentVal.exists() && commentVal.kind() != "string" {
+                    return jsonError(400, "comment must be a string")
+                }
+                ruVal := body.get("resolveUpstream")
+                if ruVal.exists() && ruVal.kind() != "boolean" {
+                    return jsonError(400, "resolveUpstream must be a boolean")
+                }
+
+                rec := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                if rec.text("id") == "" {
+                    return jsonError(404, "Leaked secret not found")
+                }
+                curStatus := rec.text("status") != "" ? rec.text("status") : "open"
+                if curStatus != "open" {
+                    return jsonError(409, "This leak is not open")
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := isoFromSec(stamp)
+                reason := reasonVal.asText()
+                comment := normalizeReason(commentVal, MAX_DISMISSAL_REASON_LEN)
+                resolveUp := ruVal.exists() ? ruVal.asBool() : true
+
+                patch := Json {
+                    status: "dismissed",
+                    dismissedReason: reason,
+                    dismissedComment: comment,
+                    dismissedAt: nowIso,
+                    dismissedBy: actorDisplayName(ctx),
+                    dismissedByUserId: ctx.principal.userId
+                }
+                stored := upsertDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id, rec.merge(patch), stamp)
+                if stored.text("id") == "" { return jsonError(500, "Could not save this change") }
+                if stored.text("status") != "dismissed" { return jsonError(500, "The leak could not be dismissed") }
+                if resolveUp { closeAtScanner(ctx.services, orgId, rec, reason, comment.asText() != "" ? comment.asText() : "Dismissed in Infrawrench.") }
+                saved := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                wire := toLeakedSecretWire(describeLeak(ctx.services, orgId, saved), stamp)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "leaked_secret.dismissed", "leaked-secret", id, Json {
+                    tokenType: wire.text("tokenType"),
+                    reason
+                })
+                return httpJson(200, Json { leak: wire }, Json {})
+            }
+        },
+        // 14. POST /api/org/:orgId/leaked-secrets/:id/mark-rotated
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/leaked-secrets/:id/mark-rotated",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                ruVal := body.get("resolveUpstream")
+                if ruVal.exists() && ruVal.kind() != "boolean" {
+                    return jsonError(400, "resolveUpstream must be a boolean")
+                }
+
+                rec := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                if rec.text("id") == "" {
+                    return jsonError(404, "Leaked secret not found")
+                }
+                curStatus := rec.text("status") != "" ? rec.text("status") : "open"
+                if curStatus != "open" {
+                    return jsonError(409, "This leak is not open")
+                }
+
+                // An account's credential is replaced here after it is at the provider.
+                if rec.text("matchKind") == "account" && stillLeaked(ctx.services, orgId, rec) {
+                    return jsonError(409, "The stored value is still the leaked one. Nothing was rotated.")
+                }
+                stamp := nowUnix(ctx)
+                if !recordRotation(ctx.services, orgId, rec, "manual", ctx.principal.userId, ruVal.exists() ? ruVal.asBool() : true) { return jsonError(409, "This leak is not open") }
+                saved := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                wire := toLeakedSecretWire(describeLeak(ctx.services, orgId, saved), stamp)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "leaked_secret.rotated", "leaked-secret", id, Json {
+                    tokenType: wire.text("tokenType"),
+                    method: "manual"
+                })
+                return httpJson(200, Json { leak: wire }, Json {})
+            }
+        },
+        // 15. POST /api/org/:orgId/leaked-secrets/:id/reopen
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/leaked-secrets/:id/reopen",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                if rec.text("id") == "" {
+                    return jsonError(404, "Leaked secret not found")
+                }
+
+                stamp := nowUnix(ctx)
+                var finalRec = rec
+                if rec.text("status") != "open" {
+                    finalRec = upsertDomainRecord(
+                        ctx.db,
+                        DOM_LEAKED_SECRETS,
+                        orgId,
+                        id,
+                        rec.merge(Json {
+                            status: "open",
+                            rotatedAt: jsonValue(null),
+                            rotatedBy: jsonValue(null),
+                            rotationMethod: jsonValue(null),
+                            dismissedReason: jsonValue(null),
+                            dismissedComment: jsonValue(null),
+                            dismissedAt: jsonValue(null),
+                            dismissedBy: jsonValue(null),
+                            rotatedByUserId: jsonValue(null),
+                            dismissedByUserId: jsonValue(null)
+                        }),
+                        stamp
+                    )
+                }
+                wire := toLeakedSecretWire(describeLeak(ctx.services, orgId, finalRec), stamp)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "leaked_secret.reopened", "leaked-secret", id, Json {
+                    tokenType: wire.text("tokenType")
+                })
+                return httpJson(200, Json { leak: wire }, Json {})
+            }
+        },
+        // 16. POST /api/org/:orgId/leaked-secrets/:id/rotate
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/leaked-secrets/:id/rotate",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                valField := body.get("value")
+                if valField.exists() && valField.kind() != "string" {
+                    return jsonError(400, "value must be a string")
+                }
+                ruVal := body.get("resolveUpstream")
+                if ruVal.exists() && ruVal.kind() != "boolean" {
+                    return jsonError(400, "resolveUpstream must be a boolean")
+                }
+
+                rec := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                if rec.text("id") == "" {
+                    return jsonError(404, "Leaked secret not found")
+                }
+                curStatus := rec.text("status") != "" ? rec.text("status") : "open"
+                if curStatus != "open" {
+                    return jsonError(409, "This leak is not open")
+                }
+
+                rotated := rotateLeak(ctx.services, orgId, rec, trim(valField.asText()), ctx.principal.userId, ruVal.exists() ? ruVal.asBool() : true)
+                if rotated.problem != "" { return jsonError(rotated.status, rotated.problem) }
+                stamp := nowUnix(ctx)
+                saved := getDomainRecord(ctx.db, DOM_LEAKED_SECRETS, orgId, id)
+                wire := toLeakedSecretWire(describeLeak(ctx.services, orgId, saved), stamp)
+
+                // Never log the secret value: only how it was rotated.
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "leaked_secret.rotated", "leaked-secret", id, Json {
+                    tokenType: wire.text("tokenType"),
+                    method: rotated.how,
+                    matchKind: wire.text("matchKind")
+                })
+                return httpJson(200, Json { leak: wire }, Json {})
+            }
+        }
+    ]
+}
+
+func cryptoRoutes() Route[] {
+    return [
+        // 17. GET /api/org/:orgId/crypto
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                includeSsh := hasPermission(ctx.principal, "ssh-keys:read")
+                inv := buildCryptoInventory(ctx, orgId, includeSsh)
+                live := inv.rows("assets")
+                dismissed := inv.rows("dismissed")
+                return httpJson(200, Json {
+                    counts: countAssets(live, CRYPTO_SOURCES),
+                    dismissedCount: dismissed.length,
+                    endpoints: inv.get("endpoints"),
+                    probingEnabled: inv.flag("probingEnabled"),
+                    timeline: cryptoTimeline(),
+                    generatedAt: inv.text("generatedAt")
+                }, Json {})
+            }
+        },
+        // 18. GET /api/org/:orgId/crypto/assets
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto/assets",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sourceQ := trim(ctx.req.queryParam("source"))
+                statusQ := trim(ctx.req.queryParam("status"))
+                prioQ := trim(ctx.req.queryParam("priority"))
+                accountQ := trim(ctx.req.queryParam("accountId"))
+                dismissedQ := trim(ctx.req.queryParam("dismissed"))
+                limitQ := trim(ctx.req.queryParam("limit"))
+
+                if sourceQ != "" && !isValidCryptoSource(sourceQ) {
+                    return jsonError(400, "Invalid source filter")
+                }
+                if statusQ != "" && !isValidQuantumStatus(statusQ) {
+                    return jsonError(400, "Invalid status filter")
+                }
+                var prioNum = 0
+                if prioQ != "" {
+                    if prioQ != "1" && prioQ != "2" && prioQ != "3" && prioQ != "4" {
+                        return jsonError(400, "priority must be 1, 2, 3, or 4")
+                    }
+                    prioNum = parseNumber(prioQ)
+                }
+                if dismissedQ != "" && dismissedQ != "true" && dismissedQ != "false" {
+                    return jsonError(400, "dismissed must be true or false")
+                }
+                limitNum := parseIntQuery(limitQ, CRYPTO_ASSET_DEFAULT_LIMIT)
+                if limitNum < 1 || limitNum > CRYPTO_ASSET_MAX_LIMIT {
+                    return jsonError(400, "limit must be between 1 and 5000")
+                }
+
+                includeSsh := hasPermission(ctx.principal, "ssh-keys:read")
+                inv := buildCryptoInventory(ctx, orgId, includeSsh)
+                pool := dismissedQ == "true" ? inv.rows("dismissed") : inv.rows("assets")
+
+                var matching: Json[] = []
+                for asset in pool {
+                    if sourceQ != "" && asset.text("source") != sourceQ { continue }
+                    if statusQ != "" && asset.text("status") != statusQ { continue }
+                    if prioNum > 0 && asset.num("priority") != prioNum { continue }
+                    if accountQ != "" {
+                        loc := asset.get("location")
+                        if loc.text("kind") != "resource" || loc.text("accountId") != accountQ { continue }
+                    }
+                    matching.push(asset)
+                }
+
+                var sliced: Json[] = []
+                var i = 0
+                for i < matching.length && i < limitNum {
+                    sliced.push(matching[i])
+                    i = i + 1
+                }
+
+                return httpJson(200, Json {
+                    assets: jsonValue(sliced),
+                    totalCount: matching.length,
+                    counts: countAssets(matching, CRYPTO_SOURCES),
+                    generatedAt: inv.text("generatedAt")
+                }, Json {})
+            }
+        },
+        // 19. GET /api/org/:orgId/crypto/cbom
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto/cbom",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                includeSsh := hasPermission(ctx.principal, "ssh-keys:read")
+                inv := buildCryptoInventory(ctx, orgId, includeSsh)
+                codeData := codeAssetsForBill(ctx.db, orgId)
+
+                var combined: Json[] = []
+                for a in inv.rows("assets") { combined.push(a) }
+                for a in inv.rows("dismissed") { combined.push(a) }
+                for a in codeData.rows("assets") { combined.push(a) }
+
+                sortedAll := byUrgency(combined)
+                orgName := loadOrgName(ctx.db, orgId)
+                bom := cryptoBill(sortedAll, orgName, inv.text("generatedAt"))
+                doc := bom.pretty() + "\n"
+
+                var hdrs = Json {
+                    "content-type": "application/vnd.cyclonedx+json",
+                    "content-disposition": "attachment; filename=\"infrawrench-cbom.cdx.json\""
+                }
+                omitted := codeData.num("omitted")
+                if omitted > 0 {
+                    hdrs = hdrs.set("x-infrawrench-code-assets-omitted", jsonValue("" + omitted))
+                }
+                return httpReply(200, hdrs, doc)
+            }
+        },
+        // 20. POST /api/org/:orgId/crypto/dismissals
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/crypto/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                keyVal := body.get("assetKey")
+                if keyVal.kind() != "string" || !testPattern(CRYPTO_ASSET_KEY_REGEX, "", trim(keyVal.asText())) {
+                    return jsonError(400, "assetKey is not an asset key")
+                }
+                reasonVal := body.get("reason")
+                if reasonVal.exists() && reasonVal.present() {
+                    if reasonVal.kind() != "string" {
+                        return jsonError(400, "reason must be a string")
+                    }
+                    if len(reasonVal.asText()) > MAX_DISMISSAL_REASON_LEN {
+                        return jsonError(400, "reason must be at most 500 characters")
+                    }
+                }
+
+                assetKey := trim(keyVal.asText())
+                reason := normalizeReason(reasonVal, MAX_DISMISSAL_REASON_LEN)
+                stamp := nowUnix(ctx)
+                dismissedAt := isoFromSec(stamp)
+                dismissedBy := actorDisplayName(ctx)
+
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOM_CRYPTO_DISMISSALS,
+                    orgId,
+                    assetKey,
+                    Json {
+                        assetKey,
+                        dismissedAt,
+                        dismissedBy,
+                        dismissedByUserId: ctx.principal.userId,
+                        reason
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Failed to dismiss the asset") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.asset.dismissed", "crypto-asset", assetKey, Json {
+                    reason
+                })
+                return httpJson(200, toCryptoDismissalWire(saved), Json {})
+            }
+        },
+        // 21. DELETE /api/org/:orgId/crypto/dismissals
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/crypto/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                assetKey := trim(ctx.req.queryParam("assetKey"))
+                if !testPattern(CRYPTO_ASSET_KEY_REGEX, "", assetKey) {
+                    return jsonError(400, "assetKey is not an asset key")
+                }
+
+                removed := deleteDomainRecord(ctx.db, DOM_CRYPTO_DISMISSALS, orgId, assetKey)
+                if !removed {
+                    return jsonError(404, "That asset is not dismissed")
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.asset.restored", "crypto-asset", assetKey, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 22. GET /api/org/:orgId/crypto/endpoints
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto/endpoints",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, listCryptoEndpointsData(ctx.db, orgId), Json {})
+            }
+        },
+        // 23. POST /api/org/:orgId/crypto/endpoints
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/crypto/endpoints",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                hostVal := body.get("host")
+                if hostVal.kind() != "string" {
+                    return jsonError(400, "host is required")
+                }
+                portField := body.get("port")
+                hasPort := portField.exists() && portField.present()
+                portNum := hasPort ? parseIntBody(portField) : 0
+                if hasPort && portNum == -999999 {
+                    return jsonError(400, "port must be between 1 and 65535")
+                }
+                protoField := body.get("protocol")
+                hasProto := protoField.exists() && protoField.present()
+                if hasProto && protoField.kind() != "string" {
+                    return jsonError(400, "protocol must be tls or ssh")
+                }
+
+                target := parseEndpointTarget(hostVal.asText(), hasPort, portNum, hasProto, hasProto ? protoField.asText() : "")
+                if !target.valid {
+                    return jsonError(400, target.message)
+                }
+
+                existingRows := listDomainRecords(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId)
+                var manualCount = 0
+                var foundExisting = Json {}
+                for row in existingRows {
+                    if row.text("origin") != "discovered" {
+                        manualCount = manualCount + 1
+                    }
+                    if row.text("host") == target.host && row.num("port") == target.port && row.text("protocol") == target.protocol {
+                        foundExisting = row
+                    }
+                }
+
+                if foundExisting.text("id") != "" && foundExisting.text("origin") != "discovered" {
+                    return jsonError(409, "That endpoint is already listed")
+                }
+                if manualCount >= LIMIT_MANUAL_ENDPOINTS {
+                    return jsonError(409, "An organization can add 100 endpoints by hand. Remove one first.")
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := isoFromSec(stamp)
+                createdBy := actorDisplayName(ctx)
+                var savedId = ""
+                var savedRec = Json {}
+
+                if foundExisting.text("id") != "" {
+                    savedId = foundExisting.text("id")
+                    savedRec = upsertDomainRecord(
+                        ctx.db,
+                        DOM_CRYPTO_ENDPOINTS,
+                        orgId,
+                        savedId,
+                        foundExisting.merge(Json {
+                            origin: "manual",
+                            enabled: true,
+                            createdBy
+                        }),
+                        stamp
+                    )
+                } else {
+                    savedId = uuid()
+                    savedRec = upsertDomainRecord(
+                        ctx.db,
+                        DOM_CRYPTO_ENDPOINTS,
+                        orgId,
+                        savedId,
+                        Json {
+                            host: target.host,
+                            port: target.port,
+                            protocol: target.protocol,
+                            origin: "manual",
+                            enabled: true,
+                            resource: jsonValue(null),
+                            createdAtIso: nowIso,
+                            createdBy,
+                            createdByUserId: ctx.principal.userId,
+                            lastProbeStartedAt: 0
+                        },
+                        stamp
+                    )
+                }
+                if savedRec.text("id") == "" { return jsonError(500, "Failed to save endpoint") }
+
+                probeMap := latestProbesByEndpoint(ctx.db, orgId)
+                wire := toCryptoEndpointWire(savedRec, probeMap.getOr(savedId, Json {}))
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.endpoint.create", "crypto-endpoint", savedId, Json {
+                    host: target.host,
+                    port: target.port,
+                    protocol: target.protocol
+                })
+                return httpJson(201, wire, Json {})
+            }
+        },
+        // 24. PUT /api/org/:orgId/crypto/endpoints/:endpointId
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/crypto/endpoints/:endpointId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                endpointId := paramOf(ctx, "endpointId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                row := getDomainRecord(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId, endpointId)
+                if row.text("id") == "" {
+                    return jsonError(404, "Endpoint not found")
+                }
+
+                hostField := body.get("host")
+                portField := body.get("port")
+                protoField := body.get("protocol")
+                enabledField := body.get("enabled")
+
+                retarget := hostField.exists() || portField.exists() || protoField.exists()
+                if enabledField.exists() && enabledField.kind() != "boolean" {
+                    return jsonError(400, "enabled must be a boolean")
+                }
+                if !retarget && !enabledField.exists() {
+                    return jsonError(400, "Nothing to change")
+                }
+                if retarget && row.text("origin") == "discovered" {
+                    return jsonError(400, "This endpoint comes from a synced resource. It can be turned off, not edited.")
+                }
+
+                var nextHost = row.text("host")
+                var nextPort = row.num("port")
+                var nextProto = row.text("protocol") == "ssh" ? "ssh" : "tls"
+                var nextEnabled = enabledField.exists() ? enabledField.asBool() : (row.get("enabled").kind() == "boolean" ? row.flag("enabled") : true)
+                var moved = false
+
+                if retarget {
+                    if hostField.exists() && hostField.kind() != "string" {
+                        return jsonError(400, "host is required")
+                    }
+                    if portField.exists() && parseIntBody(portField) == -999999 {
+                        return jsonError(400, "port must be between 1 and 65535")
+                    }
+                    if protoField.exists() && protoField.kind() != "string" {
+                        return jsonError(400, "protocol must be tls or ssh")
+                    }
+                    effHost := hostField.exists() ? hostField.asText() : nextHost
+                    hasPort := portField.exists() || !hostField.exists()
+                    effPort := portField.exists() ? parseIntBody(portField) : nextPort
+                    effProto := protoField.exists() ? protoField.asText() : nextProto
+                    target := parseEndpointTarget(effHost, hasPort, effPort, true, effProto)
+                    if !target.valid {
+                        return jsonError(400, target.message)
+                    }
+                    moved = target.host != nextHost || target.port != nextPort || target.protocol != nextProto
+                    if moved {
+                        for other in listDomainRecords(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId) {
+                            if other.text("id") != endpointId && other.text("host") == target.host && other.num("port") == target.port && other.text("protocol") == target.protocol {
+                                return jsonError(409, "That endpoint is already listed")
+                            }
+                        }
+                        nextHost = target.host
+                        nextPort = target.port
+                        nextProto = target.protocol
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                var patch = Json {
+                    host: nextHost,
+                    port: nextPort,
+                    protocol: nextProto,
+                    enabled: nextEnabled
+                }
+                if moved {
+                    patch = patch.set("lastProbeStartedAt", jsonValue(0))
+                    // Drop old probes for the moved endpoint
+                    for pr in listDomainRecords(ctx.db, DOM_CRYPTO_PROBES, orgId) {
+                        if pr.text("endpointId") == endpointId {
+                            _rmProbe := deleteDomainRecord(ctx.db, DOM_CRYPTO_PROBES, orgId, pr.text("id"))
+                        }
+                    }
+                }
+
+                saved := upsertDomainRecord(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId, endpointId, row.merge(patch), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                probeMap := latestProbesByEndpoint(ctx.db, orgId)
+                wire := toCryptoEndpointWire(saved, probeMap.getOr(endpointId, Json {}))
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.endpoint.update", "crypto-endpoint", endpointId, Json {
+                    host: nextHost,
+                    port: nextPort,
+                    protocol: nextProto,
+                    enabled: nextEnabled
+                })
+                return httpJson(200, wire, Json {})
+            }
+        },
+        // 25. DELETE /api/org/:orgId/crypto/endpoints/:endpointId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/crypto/endpoints/:endpointId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                endpointId := paramOf(ctx, "endpointId")
+                row := getDomainRecord(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId, endpointId)
+                if row.text("id") == "" {
+                    return jsonError(404, "Endpoint not found")
+                }
+                if row.text("origin") == "discovered" {
+                    return jsonError(409, "This endpoint comes from a synced resource and would be found again. Turn it off instead.")
+                }
+
+                for pr in listDomainRecords(ctx.db, DOM_CRYPTO_PROBES, orgId) {
+                    if pr.text("endpointId") == endpointId {
+                        _rmProbe := deleteDomainRecord(ctx.db, DOM_CRYPTO_PROBES, orgId, pr.text("id"))
+                    }
+                }
+                _rmEp := deleteDomainRecord(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId, endpointId)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.endpoint.delete", "crypto-endpoint", endpointId, Json {
+                    host: row.text("host"),
+                    port: row.num("port"),
+                    protocol: row.text("protocol")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 26. POST /api/org/:orgId/crypto/endpoints/:endpointId/probe
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/crypto/endpoints/:endpointId/probe",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                endpointId := paramOf(ctx, "endpointId")
+                claimed := claimNow(ctx.services, orgId, endpointId)
+                if claimed.text("problem") != "" { return jsonError(claimed.num("status"), claimed.text("problem")) }
+                probeAndKeep(ctx.services, claimed, 8000)
+                row := getDomainRecord(ctx.db, DOM_CRYPTO_ENDPOINTS, orgId, endpointId)
+                wire := toCryptoEndpointWire(row, latestProbesByEndpoint(ctx.db, orgId).getOr(endpointId, Json {}))
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.endpoint.probe", "crypto-endpoint", endpointId, Json {
+                    host: row.text("host"),
+                    port: row.num("port"),
+                    protocol: row.text("protocol")
+                })
+                return httpJson(200, wire, Json {})
+            }
+        },
+        // 27. GET /api/org/:orgId/crypto/forge
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto/forge",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                namespaces := listDomainRecords(ctx.db, DOM_GIT_NAMESPACES, orgId)
+                if namespaces.length == 0 {
+                    return httpJson(200, Json { connected: false, url: jsonValue(null) }, Json {})
+                }
+                ns := namespaces[0]
+                slug := trim(ns.text("slug"))
+                if slug == "" {
+                    return httpJson(200, Json { connected: false, url: jsonValue(null) }, Json {})
+                }
+                includeUrl := hasPermission(ctx.principal, "git:read")
+                urlOut := includeUrl ? jsonValue(gitForgeBase() + "/" + encodeUrlComponent(slug) + "?tab=cryptography") : jsonValue(null)
+                return httpJson(200, Json { connected: true, url: urlOut }, Json {})
+            }
+        },
+        // 28. GET /api/org/:orgId/crypto/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rec := getCryptoSettingsRecord(ctx.db, orgId)
+                return httpJson(200, toCryptoSettingsWire(rec), Json {})
+            }
+        },
+        // 29. PUT /api/org/:orgId/crypto/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/crypto/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                current := getCryptoSettingsRecord(ctx.db, orgId)
+                var probingEnabled = current.flag("probingEnabled")
+                var defaultSev = current.text("defaultNewClassicalSeverity")
+                var changed = false
+
+                peVal := body.get("probingEnabled")
+                if peVal.exists() {
+                    if peVal.kind() != "boolean" {
+                        return jsonError(400, "probingEnabled must be a boolean")
+                    }
+                    probingEnabled = peVal.asBool()
+                    changed = true
+                }
+                sevVal := body.get("defaultNewClassicalSeverity")
+                if sevVal.exists() {
+                    if sevVal.kind() != "string" || !isValidNewClassicalSeverity(sevVal.asText()) {
+                        return jsonError(400, "defaultNewClassicalSeverity must be one of note, should-fix, must-fix")
+                    }
+                    defaultSev = sevVal.asText()
+                    changed = true
+                }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOM_CRYPTO_SETTINGS,
+                    orgId,
+                    "settings",
+                    Json {
+                        probingEnabled,
+                        defaultNewClassicalSeverity: defaultSev,
+                        discoveredOmitted: current.num("discoveredOmitted"),
+                        lastDiscoveryAt: current.get("lastDiscoveryAt")
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Failed to save the quantum readiness settings") }
+
+                wire := Json {
+                    probingEnabled,
+                    defaultNewClassicalSeverity: defaultSev
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.settings.update", "organization", orgId, wire)
+                return httpJson(200, wire, Json {})
+            }
+        }
+    ]
+}
+
+func cryptoCodeRoutes() Route[] {
+    return [
+        // 38. GET /api/org/:orgId/crypto/code/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/crypto/code/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, getCodeSettingsWire(ctx.db, orgId), Json {})
+            }
+        },
+        // 39. PUT /api/org/:orgId/crypto/code/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/crypto/code/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                chk := readObjectBody(ctx)
+                if !chk.valid { return jsonError(400, chk.message) }
+                body := chk.body
+
+                prVal := body.get("prCheckEnabled")
+                if prVal.exists() && prVal.kind() != "boolean" {
+                    return jsonError(400, "prCheckEnabled must be a boolean")
+                }
+
+                current := getCodeSettingsWire(ctx.db, orgId)
+                nextEnabled := prVal.exists() ? prVal.asBool() : current.flag("prCheckEnabled")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOM_CODE_SETTINGS,
+                    orgId,
+                    "settings",
+                    Json { prCheckEnabled: nextEnabled },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Failed to save code scanning settings") }
+
+                wire := Json { prCheckEnabled: nextEnabled }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.code.settings.update", "organization", orgId, wire)
+                return httpJson(200, wire, Json {})
+            }
+        }
+    ]
+}
+
+export func wave5_security_postureDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, postureRoutes())
+    routes = appendRoutes(routes, vulnerabilityRoutes())
+    routes = appendRoutes(routes, leakedSecretsRoutes())
+    routes = appendRoutes(routes, cryptoRoutes())
+    routes = appendRoutes(routes, cryptoCodeRoutes())
+    routes = appendRoutes(routes, codeCryptoRoutes())
+    return Domain { name: "wave5_security_posture", routes }
+}

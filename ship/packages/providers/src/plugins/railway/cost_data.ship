@@ -1,0 +1,159 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { substring } from "std/str"
+import { round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { railwayGql } from "./api"
+import { round2 } from "./kit"
+import { qEstimatedUsage, qUsage } from "./queries"
+
+export func minutesInMonth() number { return 43200 }
+
+export func measurements() string[] {
+    return [
+        "CPU_USAGE",
+        "MEMORY_USAGE_GB",
+        "NETWORK_TX_GB",
+        "DISK_USAGE_GB",
+        "BACKUP_USAGE_GB"
+    ]
+}
+
+func rateFor(measurement: string) Json {
+    if measurement == "CPU_USAGE" {
+        return Json { service: "CPU", perUnit: 20 / minutesInMonth(), unit: "vCPU-minutes" }
+    }
+    if measurement == "MEMORY_USAGE_GB" {
+        return Json { service: "Memory", perUnit: 10 / minutesInMonth(), unit: "GB-minutes" }
+    }
+    if measurement == "NETWORK_TX_GB" {
+        return Json { service: "Network Egress", perUnit: 0.05, unit: "GB" }
+    }
+    if measurement == "DISK_USAGE_GB" {
+        return Json { service: "Volume Storage", perUnit: 0.15 / minutesInMonth(), unit: "GB-minutes" }
+    }
+    if measurement == "BACKUP_USAGE_GB" {
+        return Json { service: "Backups", perUnit: 0.15 / minutesInMonth(), unit: "GB-minutes" }
+    }
+    return jsonValue(null)
+}
+
+func daysInRange(costRange: Json) string[] {
+    var out: string[] = []
+    startMs := isoMillis(costRange.text("fromDate") + "T00:00:00Z")
+    endMs := isoMillis(costRange.text("toDate") + "T00:00:00Z")
+    if !finite(startMs) || !finite(endMs) { return out }
+    var cur = startMs
+    for cur <= endMs {
+        out.push(substring(isoFromMillis(cur), 0, 10))
+        cur = cur + 86400000
+    }
+    return out
+}
+
+export func usageToRows(day: string, rows: Json[], names: Json) Json[] {
+    projNames := names.get("projects").kind() == "object" ? names.get("projects") : Json {}
+    envNames := names.get("environments").kind() == "object" ? names.get("environments") : Json {}
+    svcNames := names.get("services").kind() == "object" ? names.get("services") : Json {}
+
+    var out: Json[] = []
+    for r in rows {
+        rate := rateFor(r.text("measurement"))
+        if rate.kind() != "object" { continue }
+        valObj := r.get("value")
+        if valObj.kind() != "number" { continue }
+        val := valObj.asNum()
+        if !finite(val) || val <= 0 { continue }
+        amount := val * rate.num("perUnit")
+        if amount < 0.000001 { continue }
+
+        tagsObj := r.get("tags").kind() == "object" ? r.get("tags") : Json {}
+        projectId := tagsObj.text("projectId")
+        environmentId := tagsObj.text("environmentId")
+        serviceId := tagsObj.text("serviceId")
+
+        var tags = Json {}
+        var hasTags = false
+        if projectId != "" {
+            pName := projNames.text(projectId) != "" ? projNames.text(projectId) : projectId
+            tags = tags.set("project", jsonValue(pName))
+            hasTags = true
+        }
+        if environmentId != "" {
+            eName := envNames.text(environmentId) != "" ? envNames.text(environmentId) : environmentId
+            tags = tags.set("environment", jsonValue(eName))
+            hasTags = true
+        }
+        if serviceId != "" {
+            sName := svcNames.text(serviceId) != "" ? svcNames.text(serviceId) : serviceId
+            tags = tags.set("service", jsonValue(sName))
+            hasTags = true
+        }
+
+        var row = Json {
+            date: day,
+            service: rate.text("service"),
+            currency: "USD",
+            amount: round(amount * 1000000) / 1000000,
+            usageAmount: round(val * 1000) / 1000,
+            usageUnit: rate.text("unit")
+        }
+        if serviceId != "" && environmentId != "" {
+            row = row.set("resourceId", jsonValue(environmentId + "/" + serviceId))
+        }
+        if hasTags {
+            row = row.set("tags", tags)
+        }
+        out.push(row)
+    }
+    return out
+}
+
+export func fetchRailwayCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    workspaceIds: string[],
+    costRange: Json,
+    names: Json
+) Json {
+    var out: Json[] = []
+    for day in daysInRange(costRange) {
+        startIso := day + "T00:00:00.000Z"
+        endIso := isoFromMillis(isoMillis(startIso) + 86400000)
+        for wsId in workspaceIds {
+            res := railwayGql(ctx, httpService, qUsage(), Json {
+                workspaceId: wsId,
+                measurements: measurements(),
+                startDate: startIso,
+                endDate: endIso
+            })
+            if !res.flag("ok") { return res }
+            checked := requireListPage(res.get("data"), "Railway", "usage", "usage")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, error: checked.text("error"), rows: [] }
+            }
+            for row in usageToRows(day, checked.rows("items"), names) {
+                out.push(row)
+            }
+        }
+    }
+    return Json { ok: true, rows: out }
+}
+
+export func fetchEstimatedBill(ctx: Json, httpService: HttpHostServices, workspaceId: string) Json {
+    res := railwayGql(ctx, httpService, qEstimatedUsage(), Json {
+        workspaceId,
+        measurements: measurements()
+    })
+    if !res.flag("ok") { return res }
+    var total = 0
+    for e in res.get("data").rows("estimatedUsage") {
+        rate := rateFor(e.text("measurement"))
+        valObj := e.get("estimatedValue")
+        if rate.kind() == "object" && valObj.kind() == "number" && finite(valObj.asNum()) {
+            total = total + valObj.asNum() * rate.num("perUnit")
+        }
+    }
+    return Json { ok: true, total: round2(total) }
+}

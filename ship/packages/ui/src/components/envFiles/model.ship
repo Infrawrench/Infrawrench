@@ -1,0 +1,126 @@
+import { readJson, jsonValue, jsonField, jsonFieldKind, jsonSubArray, jsonSet, jsonArrayItems, jsonQuote } from "std/json"
+import { applyEdit, initial, flush } from "./document"
+import { present } from "./fileRows"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { loadPref } from "std/app"
+import { orgRequest } from "../organization"
+import { setText, addItem } from "../services/form"
+
+export func event(op: string, index: number, value: string) string {
+    fields := setText(setText("{}","op",op),"value",value)
+    return jsonSet(fields,"index","" + index)
+}
+
+export func action(op: string) string {
+    return event(op,-1,"")
+}
+
+export func project(view: string, edits: string, command: string, described: string) string {
+    current := readJson(view).get("state")
+    state := current.present() ? current : initial(jsonValue(null))
+    details := readJson(described)
+    before := flush(state,readJson(edits))
+    next := applyEdit(before,readJson(command),details)
+    if next.get("error").present() { return next.encode() }
+    return present(next,details)
+}
+
+export func field(edits: string, id: string, fallback: string) string {
+    return jsonFieldKind(edits,id) == "string" ? jsonField(edits,id) : fallback
+}
+
+export func repoKey(repo: string) string {
+    return jsonField(repo,"installationId") + ":" + jsonField(repo,"fullName")
+}
+
+export func selected(repos: string, key: string) string {
+    for row in jsonSubArray(repos,"repos") {
+        if repoKey(row) == key { return row }
+    }
+    return ""
+}
+
+export func rememberKey(org: string) string {
+    return "infrawrench-env-files:" + encodeUrlComponent(org)
+}
+
+export func remembered(org: string) string {
+    raw := loadPref(rememberKey(org))
+    if jsonFieldKind(raw,"path") != "string" { return "{\"path\":\".infraenv\"}" }
+    return setText(setText(setText("{}","path",jsonField(raw,"path")),"repoKey",jsonField(raw,"repoKey")),"branch",jsonField(raw,"branch"))
+}
+
+export func repoPath(repo: string, form: string) string {
+    data := jsonSet("{}","installationId",jsonField(repo,"installationId"))
+    named := setText(data,"repo",jsonField(repo,"fullName"))
+    return setText(setText(named,"path",trim(jsonField(form,"path"))),"branch",trim(jsonField(form,"branch")))
+}
+
+func query(row: string) string {
+    name := jsonField(row,"repo") == "" ? jsonField(row,"fullName") : jsonField(row,"repo")
+    return "?installationId=" + encodeUrlComponent(jsonField(row,"installationId")) + "&repo=" + encodeUrlComponent(name)
+}
+
+export func branchesFor(org: string, token: string, repo: string) string {
+    result := orgRequest(org,token,"GET","/github-issues/branches" + query(repo),"")
+    if jsonFieldKind(jsonSet("{}","rows",result),"rows") != "array" { return "" }
+    var options = "[]"
+    for b in jsonArrayItems(result) {
+        if b != jsonQuote(jsonField(repo,"defaultBranch")) { options = addItem(options,b) }
+    }
+    return options
+}
+
+export func read(org: string, token: string, target: string, op: string) string {
+    branch := jsonField(target,"branch")
+    path := "/env-files/repo-file" + query(target) + "&path=" + encodeUrlComponent(jsonField(target,"path"))
+    result := orgRequest(org,token,"GET",path + (branch == "" ? "" : "&branch=" + encodeUrlComponent(branch)),"")
+    if jsonField(result,"error") != "" { return result }
+    kind := jsonFieldKind(result,"content")
+    if jsonField(result,"path") == "" || jsonField(result,"branch") == "" || (kind != "string" && kind != "null") || (kind == "string" && jsonField(result,"sha") == "") {
+        return "{\"error\":\"Failed to open the file\"}"
+    }
+    file := setText(jsonSet(result,"installationId",jsonField(target,"installationId")),"repo",jsonField(target,"repo"))
+    return jsonSet(action(op),"file",file)
+}
+
+export func secretsFor(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/workflow-secrets","")
+    if jsonFieldKind(jsonSet("{}","rows",data),"rows") != "array" { return "" }
+    var out = "[]"
+    for row in jsonArrayItems(data) {
+        item := setText("{}","name",jsonField(row,"name"))
+        out = addItem(out,jsonSet(item,"hasValue",jsonField(row,"hasValue") == "true" ? "true" : "false"))
+    }
+    return out
+}
+
+export func dialogData(command: string, view: string, secrets: string) string {
+    name := jsonField(command,"op")
+    var data = jsonSet(command,"scopes",jsonField(view,"scopes"))
+    data = setText(data,"scope",jsonField(view,"scope"))
+    if name == "download" || name == "commit" {
+        data = setText(data,"text",jsonField(view,"text"))
+        if jsonFieldKind(view,"target") == "object" { data = jsonSet(data,"target",jsonField(view,"target")) }
+    }
+    if name == "new-secret" && secrets != "" { data = jsonSet(data,"secrets",secrets) }
+    return data
+}
+
+export func isDialog(op: string) bool {
+    for name in ["import-dialog","commit","download","rename","add-env","remove-scope","resource","new-secret"] {
+        if name == op { return true }
+    }
+    return false
+}
+
+export func confirm(command: string, dirty: bool, invalid: bool) string {
+    op := jsonField(command,"op")
+    if jsonField(command,"confirmed") == "true" { return "" }
+    if dirty && (op == "new" || op == "import-dialog" || op == "open") { return "Discard the changes you have not committed?" }
+    if op == "variables" && invalid { return "The text has problems. Switch anyway and drop the lines that do not parse?" }
+    if op == "remove-scope" { return "Remove the \"" + jsonField(command,"value") + "\" environment?" }
+    if op == "reload" { return "Discard your changes and read the file again?" }
+    return ""
+}

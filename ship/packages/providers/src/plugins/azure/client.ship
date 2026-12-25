@@ -1,0 +1,801 @@
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { now } from "std/time"
+import { dict } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    armBase,
+    armDelete,
+    armGet,
+    armWrite,
+    azureRequest,
+    fetchAccessToken,
+    fetchAksAccessToken,
+    fetchGraphAccessToken,
+    fetchServiceBusAccessToken,
+    fetchStorageAccessToken,
+    graphDelete,
+    graphGet,
+    graphPost,
+    isAccessRefused
+} from "./http"
+import {
+    listAKSClusters,
+    listAppGateways,
+    listAppServicePlans,
+    listAppServices,
+    listContainerInstances,
+    listContainerRegistries,
+    listDisks,
+    listFirewalls,
+    listFunctionApps,
+    listLoadBalancers,
+    listNSGs,
+    listNatGateways,
+    listPublicIPs,
+    listRouteTables,
+    listSubnets,
+    listVMs,
+    listVNets
+} from "./listers_compute_net"
+import {
+    listAIServicesAccounts,
+    listAppRegistrations,
+    listContainerAppEnvironments,
+    listContainerAppJobs,
+    listContainerApps,
+    listCosmosDBAccounts,
+    listDNSZones,
+    listEventHubNamespaces,
+    listFrontDoorDomains,
+    listFrontDoorEndpoints,
+    listFrontDoorProfiles,
+    listKeyVaultKeys,
+    listKeyVaults,
+    listLogAnalyticsWorkspaces,
+    listManagedIdentities,
+    listManagedRedis,
+    listMySQLFlexibleServers,
+    listPostgresFlexibleServers,
+    listPrivateDNSZones,
+    listRedisCaches,
+    listResourceGroups,
+    listSQLDatabases,
+    listServiceBusNamespaces,
+    listStorageAccounts
+} from "./listers_other"
+import {
+    invokeAzureAction,
+    supportsAzureAction
+} from "./actions"
+import {
+    azureCiListTagged,
+    azureCiPreflight,
+    azureCiStart,
+    azureCiStatus,
+    azureCiTeardown,
+    lendServicePrincipal
+} from "./ci_executor"
+import {
+    fetchAzureCommitments,
+    fetchAzureIdleFindings,
+    fetchAzureVulnerabilityFindings
+} from "./commitments_vulns_idle"
+import { fetchAzureCostData } from "./cost_data"
+import { getAzureCreateConfig } from "./create_configs"
+import { createAzureResource, updateContainerApp } from "./create_handlers"
+import { updateFrontDoorDomain } from "./front_door_tls"
+import { fetchAzureLogs, fetchAzureMetricSeries } from "./metrics_logs"
+import {
+    azureSupportsSizePricing,
+    estimateAzureCost,
+    fetchAzurePricingRates,
+    getAzureCreateSizePricing
+} from "./pricing"
+import {
+    buildAzureDashboardStats,
+    renderAzureDetail,
+    renderAzureSidebarItem
+} from "./renderers"
+import {
+    applyAzureManifest,
+    attachAzureResource,
+    deleteAzureResource,
+    deleteAzureStorageObject,
+    exportAzureCredential,
+    getAzureManifest,
+    listAcrArtifacts,
+    listAzureStorageObjects,
+    makeAzureStorageFolder,
+    publishAzureEventHub,
+    publishAzureServiceBus,
+    resolveAzureOutput,
+    uploadAzureStorageObject
+} from "./storage_acr_publish"
+
+const TOKEN_TTL_MS = 3600000
+const TOKEN_REFRESH_BUFFER_MS = 60000
+const PRICING_CACHE_TTL_MS = 21600000
+
+func dispatchLister(
+    typeId: string,
+    armGetFn: (url: string) => Json,
+    graphGetFn: (pathOrUrl: string) => Json,
+    subscriptionId: string,
+    tenantId: string,
+    accountId: string
+) Json {
+    if typeId == "azure-app-registration" {
+        return listAppRegistrations(graphGetFn, tenantId, accountId)
+    }
+    if typeId == "azure-resource-group" { return listResourceGroups(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-vm" { return listVMs(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-disk" { return listDisks(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-vnet" { return listVNets(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-subnet" { return listSubnets(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-route-table" { return listRouteTables(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-nat-gateway" { return listNatGateways(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-aks-cluster" { return listAKSClusters(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-sql-database" { return listSQLDatabases(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-cosmos-db" { return listCosmosDBAccounts(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-storage-account" { return listStorageAccounts(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-function-app" { return listFunctionApps(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-app-service" { return listAppServices(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-app-service-plan" { return listAppServicePlans(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-container-instance" { return listContainerInstances(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-key-vault" { return listKeyVaults(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-key-vault-key" { return listKeyVaultKeys(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-redis-cache" { return listRedisCaches(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-service-bus" { return listServiceBusNamespaces(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-container-registry" { return listContainerRegistries(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-load-balancer" { return listLoadBalancers(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-dns-zone" { return listDNSZones(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-private-dns-zone" { return listPrivateDNSZones(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-nsg" { return listNSGs(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-public-ip" { return listPublicIPs(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-postgres-flexible" { return listPostgresFlexibleServers(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-mysql-flexible" { return listMySQLFlexibleServers(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-event-hub" { return listEventHubNamespaces(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-app-gateway" { return listAppGateways(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-front-door" { return listFrontDoorProfiles(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-front-door-endpoint" { return listFrontDoorEndpoints(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-front-door-domain" { return listFrontDoorDomains(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-log-analytics" { return listLogAnalyticsWorkspaces(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-managed-identity" { return listManagedIdentities(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-firewall" { return listFirewalls(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-container-app" { return listContainerApps(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-container-app-environment" { return listContainerAppEnvironments(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-container-app-job" { return listContainerAppJobs(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-managed-redis" { return listManagedRedis(armGetFn, subscriptionId, accountId) }
+    if typeId == "azure-ai-services" { return listAIServicesAccounts(armGetFn, subscriptionId, accountId) }
+    return Json { ok: false, error: "Azure plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func replyErr(res: Json) ClientReply {
+    return ClientReply.Err(res.text("error"), res.num("status"))
+}
+
+export func createAzureClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    tenantId := credentials.text("tenantId")
+    clientId := credentials.text("clientId")
+    clientSecret := credentials.text("clientSecret")
+    subscriptionId := credentials.text("subscriptionId")
+    if tenantId == "" || clientId == "" || clientSecret == "" || subscriptionId == "" {
+        return null
+    }
+    creds := Json { tenantId, clientId, clientSecret, subscriptionId }
+    http := httpOf(services)
+
+    // Token caches (per audience, 1 hour TTL with 60s refresh buffer)
+    var armTokenVal = ""
+    var armTokenExp = 0
+    var storageTokenVal = ""
+    var storageTokenExp = 0
+    var sbTokenVal = ""
+    var sbTokenExp = 0
+    var graphTokenVal = ""
+    var graphTokenExp = 0
+
+    getArmToken := () => {
+        nowMs := now()
+        if armTokenVal != "" && armTokenExp > nowMs + TOKEN_REFRESH_BUFFER_MS {
+            return Json { ok: true, token: armTokenVal }
+        }
+        res := fetchAccessToken(creds, http)
+        if !res.flag("ok") { return res }
+        armTokenVal = res.text("token")
+        armTokenExp = nowMs + TOKEN_TTL_MS
+        return res
+    }
+
+    getStorageToken := () => {
+        nowMs := now()
+        if storageTokenVal != "" && storageTokenExp > nowMs + TOKEN_REFRESH_BUFFER_MS {
+            return Json { ok: true, token: storageTokenVal }
+        }
+        res := fetchStorageAccessToken(creds, http)
+        if !res.flag("ok") { return res }
+        storageTokenVal = res.text("token")
+        storageTokenExp = nowMs + TOKEN_TTL_MS
+        return res
+    }
+
+    getServiceBusToken := () => {
+        nowMs := now()
+        if sbTokenVal != "" && sbTokenExp > nowMs + TOKEN_REFRESH_BUFFER_MS {
+            return Json { ok: true, token: sbTokenVal }
+        }
+        res := fetchServiceBusAccessToken(creds, http)
+        if !res.flag("ok") { return res }
+        sbTokenVal = res.text("token")
+        sbTokenExp = nowMs + TOKEN_TTL_MS
+        return res
+    }
+
+    getGraphToken := () => {
+        nowMs := now()
+        if graphTokenVal != "" && graphTokenExp > nowMs + TOKEN_REFRESH_BUFFER_MS {
+            return Json { ok: true, token: graphTokenVal }
+        }
+        res := fetchGraphAccessToken(creds, http)
+        if !res.flag("ok") { return res }
+        graphTokenVal = res.text("token")
+        graphTokenExp = nowMs + TOKEN_TTL_MS
+        return res
+    }
+
+    // Pricing rate cache (per region, 6 hour TTL)
+    pricingCache := dict<Json>()
+    getPricingRatesForRegion := (region: string) => {
+        nowMs := now()
+        if pricingCache.has(region) {
+            cached := pricingCache.getOr(region, Json {})
+            if cached.num("expiresAt") > nowMs {
+                return cached.get("rates")
+            }
+        }
+        rates := fetchAzurePricingRates(region, http)
+        pricingCache.put(region, Json { expiresAt: nowMs + PRICING_CACHE_TTL_MS, rates })
+        return rates
+    }
+
+    // Authenticated HTTP closures
+    armGetFn := (url: string) => armGet(getArmToken, http, url)
+    armPostFn := (url: string, body: Json) => armWrite(getArmToken, http, "POST", url, body)
+    armPutFn := (url: string, body: Json) => armWrite(getArmToken, http, "PUT", url, body)
+    armPatchFn := (url: string, body: Json) => armWrite(getArmToken, http, "PATCH", url, body)
+    armDelFn := (url: string) => armDelete(getArmToken, http, url)
+    graphGetFn := (pathOrUrl: string) => graphGet(getGraphToken, http, pathOrUrl)
+    graphPostFn := (path: string, body: Json) => graphPost(getGraphToken, http, path, body)
+    graphDelFn := (path: string) => graphDelete(getGraphToken, http, path)
+    armRawReqFn := (method: string, url: string, body: Json, hasBody: bool) => {
+        tokRes := getArmToken()
+        if !tokRes.flag("ok") {
+            return Json {
+                ok: false,
+                status: tokRes.num("status"),
+                rawBody: tokRes.text("error"),
+                body: Json {},
+                error: tokRes.text("error")
+            }
+        }
+        var hdrs = Json { Authorization: "Bearer " + tokRes.text("token") }
+        if hasBody { hdrs = hdrs.set("Content-Type", jsonValue("application/json")) }
+        return azureRequest(http, method, url, hdrs, hasBody ? body.encode() : "", hasBody)
+    }
+
+    // Resource listing & lookup helpers
+    loadList := (typeId: string, accountId: string) => {
+        res := dispatchLister(typeId, armGetFn, graphGetFn, subscriptionId, tenantId, accountId)
+        if res.flag("ok") { return res }
+        if isAccessRefused(res) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        listRes := loadList(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, item }
+            }
+        }
+        return Json {
+            ok: false,
+            error: "Azure plugin: resource " + typeId + "/" + resourceId + " not found"
+        }
+    }
+
+    aksNodeHourlyRates := (resourceId: string, accountId: string) => {
+        resObj := loadOne("azure-aks-cluster", resourceId, accountId)
+        if !resObj.flag("ok") { return "" }
+        fields := resObj.get("item").get("fields")
+        rawSizes := fields.text("vmSizes") != "" ? fields.text("vmSizes") : fields.text("vmSize")
+        location := trim(fields.text("location"))
+        if rawSizes == "" || location == "" { return "" }
+        var sizes: string[] = []
+        for s in split(rawSizes, ",") {
+            trimmed := trim(s)
+            if trimmed != "" { sizes.push(trimmed) }
+        }
+        if sizes.length == 0 { return "" }
+        rates := getPricingRatesForRegion(location)
+        vmRates := rates.get("vmHourlyUsd")
+        var byInstanceType = Json {}
+        for size in sizes {
+            hVal := vmRates.get(size)
+            if hVal.kind() == "number" && hVal.asNum() > 0 {
+                byInstanceType = byInstanceType.set(size, hVal)
+            }
+        }
+        if byInstanceType.keys().length == 0 { return "" }
+        return (Json {
+            currency: "USD",
+            source: "list-price",
+            byInstanceType,
+            byNodeName: Json {}
+        }).encode()
+    }
+
+    // ─── Standard PluginClient Methods ────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := loadList(typeId, accountId)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOne(typeId, resourceId, accountId)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "nodeHourlyRates" {
+            if typeId != "azure-aks-cluster" { return ClientReply.Ok(jsonValue("")) }
+            return ClientReply.Ok(jsonValue(aksNodeHourlyRates(resourceId, accountId)))
+        }
+        exportAppSecretFn := (tId: string, rId: string, aId: string) => {
+            expRes := exportAzureCredential(
+                armPostFn,
+                graphPostFn,
+                loadOne,
+                creds,
+                tId,
+                rId,
+                aId,
+                "client-secret"
+            )
+            if !expRes.flag("ok") { return expRes }
+            return Json { ok: true, value: expRes.get("result").text("content") }
+        }
+        mintAksTokenFn := () => fetchAksAccessToken(creds, http)
+        res := resolveAzureOutput(
+            armPostFn,
+            loadOne,
+            exportAppSecretFn,
+            mintAksTokenFn,
+            subscriptionId,
+            typeId,
+            resourceId,
+            outputKey,
+            accountId
+        )
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(jsonValue(res.text("value")))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := loadOne(resourceTypeId, resourceId, accountId)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(jsonValue(buildAzureDashboardStats(res.get("item"))))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resObj := opts.get("resource")
+        var resourceTypeId = opts.text("resourceTypeId")
+        if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+        if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        if resourceId == "" { resourceId = resObj.text("id") }
+        var accountId = opts.text("accountId")
+        if accountId == "" { accountId = resObj.text("accountId") }
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := loadOne(resourceTypeId, resourceId, accountId)
+        if !res.flag("ok") { return replyErr(res) }
+        series := fetchAzureMetricSeries(armGetFn, subscriptionId, resourceTypeId, res.get("item"), timeRange)
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        res := fetchAzureLogs(armGetFn, armPostFn, http, subscriptionId, typeId, resourceId, params)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchAzureCostData(armPostFn, http, subscriptionId, costRange)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderAzureDetail(resource, resourceTypes))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderAzureSidebarItem(resource)
+    }
+
+    listStorageObjectsFn := (bucket: string, prefixArg: Json) => {
+        prefix := prefixArg.present() && prefixArg.kind() == "string" ? prefixArg.asText() : ""
+        res := listAzureStorageObjects(getStorageToken, http, bucket, prefix)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("objects"))
+    }
+
+    getStorageAccessTokenFn := () => {
+        res := getStorageToken()
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(jsonValue(res.text("token")))
+    }
+
+    getCreateSizePricingFn := (typeId: string, req: Json) => {
+        if !azureSupportsSizePricing(typeId) { return ClientReply.Ok(Json {}) }
+        region := req.text("regionId") != "" ? req.text("regionId") : "eastus"
+        rates := getPricingRatesForRegion(region)
+        return ClientReply.Ok(getAzureCreateSizePricing(rates, req))
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        region := fields.text("region") != "" ? fields.text("region") : (fields.text("location") != "" ? fields.text("location") : "eastus")
+        rates := getPricingRatesForRegion(region)
+        return ClientReply.Ok(estimateAzureCost(typeId, fields, rates))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        res := getAzureCreateConfig(armGetFn, subscriptionId, typeId)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        res := createAzureResource(
+            armGetFn,
+            armPostFn,
+            armPutFn,
+            graphPostFn,
+            graphDelFn,
+            creds,
+            typeId,
+            accountId,
+            fields
+        )
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := deleteAzureResource(
+            armDelFn,
+            graphDelFn,
+            loadOne,
+            subscriptionId,
+            typeId,
+            resourceId,
+            accountId
+        )
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        var accountId = resource.text("accountId")
+        if accountId == "" && args.kind() == "object" { accountId = args.text("accountId") }
+        if !supportsAzureAction(typeId, actionId) {
+            return ClientReply.Err("Azure plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+        }
+        rRes := loadOne(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return replyErr(rRes) }
+        actRes := invokeAzureAction(armPostFn, subscriptionId, rRes.get("item"), actionId)
+        if !actRes.flag("ok") { return replyErr(actRes) }
+        return ClientReply.Void
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        if typeId == "azure-container-app" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return replyErr(rRes) }
+            upRes := updateContainerApp(armGetFn, armPatchFn, subscriptionId, rRes.get("item"), fields)
+            if !upRes.flag("ok") { return replyErr(upRes) }
+            afterRes := loadOne(typeId, resourceId, accountId)
+            if !afterRes.flag("ok") { return replyErr(afterRes) }
+            return ClientReply.Ok(afterRes.get("item"))
+        }
+
+        if typeId == "azure-front-door-domain" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return replyErr(rRes) }
+            upRes := updateFrontDoorDomain(armGetFn, armPatchFn, subscriptionId, rRes.get("item"), fields)
+            if !upRes.flag("ok") { return replyErr(upRes) }
+            afterRes := loadOne(typeId, resourceId, accountId)
+            if !afterRes.flag("ok") { return replyErr(afterRes) }
+            return ClientReply.Ok(afterRes.get("item"))
+        }
+
+        if typeId != "azure-vm" {
+            return ClientReply.Err("Azure plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        }
+
+        vmSize := fields.text("vmSize")
+        if vmSize == "" {
+            return ClientReply.Err("Azure plugin: vmSize is the only editable VM field", 0)
+        }
+        rRes := loadOne(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return replyErr(rRes) }
+        parts := split(rRes.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        if rg == "" || name == "" {
+            return ClientReply.Err("Cannot determine resource group/name for VM", 0)
+        }
+        patchUrl := armBase() + "/subscriptions/" + subscriptionId +
+            "/resourceGroups/" + rg +
+            "/providers/Microsoft.Compute/virtualMachines/" + name + "?api-version=2024-03-01"
+        pRes := armPatchFn(patchUrl, Json {
+            properties: Json {
+                hardwareProfile: Json { vmSize }
+            }
+        })
+        if !pRes.flag("ok") { return replyErr(pRes) }
+        afterRes := loadOne(typeId, resourceId, accountId)
+        if !afterRes.flag("ok") { return replyErr(afterRes) }
+        return ClientReply.Ok(afterRes.get("item"))
+    }
+
+    // ─── Domain Capabilities ──────────────────────────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := azureCiPreflight(getArmToken, http, subscriptionId, kind, region)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := azureCiStart(getArmToken, http, subscriptionId, spec)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := azureCiStatus(getArmToken, http, subscriptionId, handle)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := azureCiTeardown(getArmToken, http, subscriptionId, handle)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        var regions: string[] = []
+        if args.length > 1 && args[1].present() {
+            for r in args[1].list() {
+                s := r.asText()
+                if s != "" { regions.push(s) }
+            }
+        }
+        res := azureCiListTagged(getArmToken, http, subscriptionId, tagKey, regions)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("lendCiCredential", (_args: Json[]) => {
+        return ClientReply.Ok(lendServicePrincipal(creds))
+    })
+
+    capabilities.put("fetchIdleFindings", (args: Json[]) => {
+        req := args.length > 1 ? args[1] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        res := fetchAzureIdleFindings(armGetFn, http, subscriptionId, req)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchCommitments", (_args: Json[]) => {
+        res := fetchAzureCommitments(armGetFn)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+        res := fetchAzureVulnerabilityFindings(armRawReqFn, subscriptionId)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBytes: Bytes = utf8("")
+        var contentType = "application/octet-stream"
+        if file.kind() == "object" {
+            ct := file.text("type") != "" ? file.text("type") : file.text("contentType")
+            if ct != "" { contentType = ct }
+            if file.text("bodyBase64") != "" {
+                decoded := fromBase64(file.text("bodyBase64"))
+                bodyBytes = decoded.present() ? decoded : utf8("")
+            } else if file.text("contentBase64") != "" {
+                decoded := fromBase64(file.text("contentBase64"))
+                bodyBytes = decoded.present() ? decoded : utf8("")
+            } else if file.get("body").kind() == "string" {
+                bodyBytes = utf8(file.text("body"))
+            }
+        } else if file.kind() == "string" {
+            bodyBytes = utf8(file.asText())
+        }
+        res := uploadAzureStorageObject(getStorageToken, http, bucket, key, bodyBytes, contentType)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := makeAzureStorageFolder(getStorageToken, http, bucket, key)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := deleteAzureStorageObject(getStorageToken, http, bucket, key)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listArtifacts", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        params := args.length > 3 && args[3].present() ? args[3] : Json {}
+        res := listAcrArtifacts(armGetFn, creds, http, typeId, resourceId, accountId, params)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+        res := attachAzureResource(
+            armGetFn,
+            armPutFn,
+            armPatchFn,
+            loadOne,
+            subscriptionId,
+            sourceTypeId,
+            sourceResourceId,
+            targetTypeId,
+            targetResourceId,
+            accountId
+        )
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        rRes := loadOne(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return replyErr(rRes) }
+        resource := rRes.get("item")
+        if typeId == "azure-service-bus" {
+            pubRes := publishAzureServiceBus(getServiceBusToken, http, resource, payload)
+            if !pubRes.flag("ok") { return replyErr(pubRes) }
+            return ClientReply.Ok(pubRes.get("result"))
+        }
+        if typeId == "azure-event-hub" {
+            pubRes := publishAzureEventHub(getServiceBusToken, http, resource, payload)
+            if !pubRes.flag("ok") { return replyErr(pubRes) }
+            return ClientReply.Ok(pubRes.get("result"))
+        }
+        return ClientReply.Err("Azure plugin: publishMessage not supported for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        res := exportAzureCredential(
+            armPostFn,
+            graphPostFn,
+            loadOne,
+            creds,
+            typeId,
+            resourceId,
+            accountId,
+            formatId
+        )
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := getAzureManifest(armGetFn, subscriptionId, resourceId)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Ok(jsonValue(res.text("manifest")))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        res := applyAzureManifest(armPutFn, subscriptionId, resourceId, manifestText)
+        if !res.flag("ok") { return replyErr(res) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        getStorageAccessToken: () => getStorageAccessTokenFn(),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

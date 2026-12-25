@@ -1,0 +1,136 @@
+import { trim, toLower, endsWith, startsWith, trimEndChars, len, substring } from "std/str"
+import { resolveUrl } from "std/url"
+import { testPattern } from "std/regex"
+
+export func selfHostedId() string { return "self-hosted" }
+export func defaultRegionId() string { return "us" }
+export func sentryControlUrl() string { return "https://sentry.io" }
+
+export func sentryRegions() Json[] {
+    return [
+        Json {
+            id: "us",
+            label: "US",
+            apiUrl: "https://us.sentry.io",
+            appUrl: "https://sentry.io",
+            flag: "🇺🇸",
+            location: "sentry.io (United States)"
+        },
+        Json {
+            id: "de",
+            label: "DE",
+            apiUrl: "https://de.sentry.io",
+            appUrl: "https://sentry.io",
+            flag: "🇩🇪",
+            location: "sentry.io (Germany, EU data residency)"
+        }
+    ]
+}
+
+export func sentryApiHosts() string[] {
+    return ["sentry.io", "us.sentry.io", "de.sentry.io"]
+}
+
+func hostOf(parsed: Json) string {
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    return port != "" ? hostname + ":" + port : hostname
+}
+
+export func normaliseBaseUrl(raw: string) Json {
+    var value = trim(raw)
+    if value == "" { return Json { ok: true, url: "", error: "" } }
+    if !testPattern("^https?://", "i", value) {
+        value = "https://" + value
+    }
+    parsed := resolveUrl(value, "")
+    if parsed.kind() != "object" || parsed.text("hostname") == "" {
+        return Json { ok: false, url: "", error: "Sentry plugin: invalid base URL \"" + raw + "\"" }
+    }
+    var path = trimEndChars(parsed.text("path"), "/")
+    if endsWith(path, "/api/0") {
+        path = substring(path, 0, len(path) - 6)
+    } else if endsWith(path, "/api") {
+        path = substring(path, 0, len(path) - 4)
+    }
+    return Json {
+        ok: true,
+        url: parsed.text("scheme") + "://" + hostOf(parsed) + path,
+        error: ""
+    }
+}
+
+export func resolveInstance(rawRegion: string, rawBaseUrl: string) Json {
+    region := toLower(trim(rawRegion))
+    baseRes := normaliseBaseUrl(rawBaseUrl)
+    if !baseRes.flag("ok") {
+        return Json { ok: false, instance: null, error: baseRes.text("error") }
+    }
+    baseUrl := baseRes.text("url")
+
+    if region == selfHostedId() || region == "self hosted" || (region == "" && baseUrl != "") {
+        if baseUrl == "" {
+            return Json {
+                ok: false,
+                instance: null,
+                error: "Sentry plugin: a self-hosted account needs its base URL, e.g. https://sentry.example.com."
+            }
+        }
+        parsed := resolveUrl(baseUrl, "")
+        host := hostOf(parsed)
+        if host == "sentry.io" || endsWith(host, ".sentry.io") {
+            return resolveInstance(startsWith(host, "de.") ? "de" : "us", "")
+        }
+        return Json {
+            ok: true,
+            instance: Json {
+                id: selfHostedId(),
+                label: "Self-hosted",
+                apiUrl: baseUrl,
+                appUrl: baseUrl,
+                selfHosted: true
+            },
+            error: ""
+        }
+    }
+
+    regions := sentryRegions()
+    if region == "" {
+        r := regions[0]
+        return Json {
+            ok: true,
+            instance: Json {
+                id: r.text("id"),
+                label: r.text("label"),
+                apiUrl: r.text("apiUrl"),
+                appUrl: r.text("appUrl"),
+                selfHosted: false
+            },
+            error: ""
+        }
+    }
+
+    for r in regions {
+        parsedApi := resolveUrl(r.text("apiUrl"), "")
+        apiHost := parsedApi.kind() == "object" ? hostOf(parsedApi) : ""
+        if r.text("id") == region || toLower(r.text("label")) == region || apiHost == region {
+            return Json {
+                ok: true,
+                instance: Json {
+                    id: r.text("id"),
+                    label: r.text("label"),
+                    apiUrl: r.text("apiUrl"),
+                    appUrl: r.text("appUrl"),
+                    selfHosted: false
+                },
+                error: ""
+            }
+        }
+    }
+
+    return Json {
+        ok: false,
+        instance: null,
+        error: "Sentry plugin: unknown region \"" + rawRegion + "\". Pick US, DE or Self-hosted."
+    }
+}

@@ -1,0 +1,556 @@
+import { HttpReply, httpJson } from "std/http"
+import { dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { join, len, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { Ci, ciGave, ciRefused } from "./ci_base"
+import { Reached, accountClient, can, credentialInfo, executorInfo, peerClient, peerOptions, perform } from "./ci_peers"
+import { branchGlobs, isGitGrantRepoName, normalizeGrantRepos } from "./ci_scope"
+import { alreadyThere, findRow, findRows } from "./found"
+import { accountPlugin, withResource } from "./provider_call"
+import { isTrue } from "./team"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+
+// What an organization lets its CI jobs use: per connection, running jobs on
+// it and lending its credentials; per resource, a grant of chosen outputs, and
+// optionally using it as a connection of a peer plugin; per SSH key, its
+// owner's choice to lend it. Everything is off until someone turns it on.
+
+const NAME_RULE = "A CI name is letters, digits, `-` and `_`, starting with a letter or digit, at most 64 characters."
+const MOST_REPOS = 200
+const MOST_REGIONS = 20
+const GRANTS = "SELECT g.*, a.display_name AS account_name, a.plugin_id AS account_plugin FROM ci_resource_grants g JOIN accounts a ON a.id = g.account_id"
+
+func nothing() Json { return jsonValue(null) }
+func unreadable() Ci { return ciRefused("CI access could not be read or saved. Try again.", 500) }
+func kindsKnown(kinds: Json) string[] {
+    var out: string[] = []
+    for k in stringsOf(kinds) { if includes(["vm", "container", "build", "host", "cluster"], k) { out.push(k) } }
+    return out
+}
+func objectOr(value: Json) Json { return value.kind() == "object" ? value : Json {} }
+func textColumn(row: Json, column: string) Json { return row.get(column).kind() == "string" ? row.get(column) : nothing() }
+func person(id: string) Json { return id != "" ? jsonValue(id) : nothing() }
+func now(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+func isName(name: string) bool { return testPattern("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "", name) }
+func listOf(value: Json) Json { return value.kind() == "array" ? jsonValue(value.encode()) : nothing() }
+
+func unique(items: string[]) string[] {
+    var out: string[] = []
+    for item in items { if !includes(out, item) { out.push(item) } }
+    return out
+}
+
+// The list to keep, or why it cannot be kept. Null is every repository.
+func cleanRepos(given: Json) Ci {
+    if given.kind() != "array" { return ciGave(nothing()) }
+    var out: Json[] = []
+    for one in given.list() {
+        name := trim(one.asText())
+        if name == "" { continue }
+        if !testPattern("^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$", "", name) && !isGitGrantRepoName(name) { return ciRefused("Not a repository (owner/name): " + name, 400) }
+        out.push(jsonValue(name))
+    }
+    kept := normalizeGrantRepos(jsonValue(out))
+    return kept.list().length > MOST_REPOS ? ciRefused("At most " + MOST_REPOS + " repositories.", 400) : ciGave(kept)
+}
+
+func cleanPattern(given: Json) Ci {
+    pattern := given.kind() == "string" ? trim(given.asText()) : ""
+    if pattern == "" { return ciGave(nothing()) }
+    if len(pattern) > 200 { return ciRefused("A branch pattern is at most 200 characters.", 400) }
+    if testPattern("[\\x00-\\x1f]", "", pattern) { return ciRefused("A branch pattern is one line.", 400) }
+    // Commas alone would read as "every branch" to a careless matcher.
+    return branchGlobs(pattern).length == 0 ? ciRefused("A branch pattern needs at least one branch. Leave it empty for every branch.", 400) : ciGave(jsonValue(pattern))
+}
+
+func limitsProblem(input: Json) string {
+    jobs := input.num("maxConcurrentJobs")
+    minutes := input.num("maxJobMinutes")
+    if jobs < 1 || jobs > 50 { return "Concurrent jobs must be between 1 and 50." }
+    return minutes < 1 || minutes > 1440 ? "Minutes per job must be between 1 and 1440." : ""
+}
+
+func offers(executor: Json, kind: string) bool {
+    for k in executor.rows("kinds") { if k.text("kind") == kind { return true } }
+    return false
+}
+
+func manifestOf(services: ApiServices, pluginId: string) Json {
+    return match accountPlugin(services, pluginId) { plugin: Plugin => plugin.manifest, _ => nothing(), }
+}
+
+/* Connections */
+
+func settingsOf(row: Json) Json {
+    if !row.present() {
+        var none: string[] = []
+        return Json { jobsEnabled: false, jobKinds: none, maxConcurrentJobs: 2, maxJobMinutes: 60, jobRepos: nothing(), jobBranchPattern: nothing(), lendEnabled: false, lendRepos: nothing(), lendBranchPattern: nothing() }
+    }
+    return Json {
+        jobsEnabled: isTrue(row, "jobs_enabled"), jobKinds: kindsKnown(jsonColumn(row, "job_kinds")),
+        maxConcurrentJobs: row.num("max_concurrent_jobs"), maxJobMinutes: row.num("max_job_minutes"),
+        jobRepos: normalizeGrantRepos(jsonColumn(row, "job_repos")), jobBranchPattern: textColumn(row, "job_branch_pattern"),
+        lendEnabled: isTrue(row, "lend_enabled"), lendRepos: normalizeGrantRepos(jsonColumn(row, "lend_repos")), lendBranchPattern: textColumn(row, "lend_branch_pattern")
+    }
+}
+
+func connectionOf(account: Json, manifest: Json, row: Json) Json {
+    return Json {
+        accountId: account.text("id"), accountName: account.text("display_name"), pluginId: account.text("plugin_id"), pluginName: manifest.text("displayName"),
+        executor: executorInfo(manifest), credential: credentialInfo(manifest), settings: settingsOf(row),
+        preflight: row.present() ? objectOr(jsonColumn(row, "job_preflight")) : Json {}, updatedAt: row.present() ? timeOrNull(row, "updated_at") : nothing()
+    }
+}
+
+func overview(services: ApiServices, orgId: string, userId: string) Ci {
+    accounts := findRows(services.db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 ORDER BY display_name", [jsonValue(orgId)])
+    access := findRows(services.db, "SELECT * FROM ci_connection_access WHERE organization_id = $1", [jsonValue(orgId)])
+    grants := findRows(services.db, GRANTS + " WHERE g.organization_id = $1 ORDER BY g.ci_name", [jsonValue(orgId)])
+    keys := lentKeys(services, orgId, userId)
+    if accounts.problem != "" || access.problem != "" || grants.problem != "" || keys.problem != "" { return unreadable() }
+    rows := dict<Json>()
+    for row in access.rows { rows.put(row.text("account_id"), row) }
+    var connections: Json[] = []
+    for account in accounts.rows {
+        manifest := manifestOf(services, account.text("plugin_id"))
+        if manifest.get("ciExecutor").present() || manifest.get("ciCredential").present() { connections.push(connectionOf(account, manifest, rows.getOr(account.text("id"), nothing()))) }
+    }
+    var granted: Json[] = []
+    for row in grants.rows { granted.push(grantOf(services, row)) }
+    return ciGave(Json { viewerUserId: person(userId), connections, grants: granted, sshKeys: keys.value })
+}
+
+// {account, manifest, row} of a connection, its access row null when it has none.
+func connection(services: ApiServices, orgId: string, accountId: string) Ci {
+    account := findRow(services.db, "SELECT id, display_name, plugin_id FROM accounts WHERE id = $1 AND organization_id = $2", [jsonValue(accountId), jsonValue(orgId)])
+    if account.problem != "" { return unreadable() }
+    if !account.row.present() { return ciRefused("No such connection.", 404) }
+    manifest := manifestOf(services, account.row.text("plugin_id"))
+    if !manifest.present() { return ciRefused("This connection's provider is not available.", 404) }
+    access := findRow(services.db, "SELECT * FROM ci_connection_access WHERE account_id = $1", [jsonValue(accountId)])
+    return access.problem != "" ? unreadable() : ciGave(Json { account: account.row, manifest, row: access.row })
+}
+
+func setAccess(services: ApiServices, orgId: string, accountId: string, input: Json, userId: string) Ci {
+    found := connection(services, orgId, accountId)
+    if found.problem != "" { return found }
+    manifest := found.value.get("manifest")
+    provider := manifest.text("displayName")
+    kinds := unique(stringsOf(input.get("jobKinds")))
+    for kind in kinds { if !offers(manifest.get("ciExecutor"), kind) { return ciRefused(provider + " does not run `" + kind + "` jobs.", 400) } }
+    if input.flag("jobsEnabled") {
+        if !manifest.get("ciExecutor").present() { return ciRefused(provider + " cannot run CI jobs.", 400) }
+        if kinds.length == 0 { return ciRefused("Choose at least one kind of job.", 400) }
+        passed := objectOr(jsonColumn(found.value.get("row"), "job_preflight"))
+        var failing: string[] = []
+        for kind in kinds { if !passed.get(kind).flag("ok") { failing.push("`" + kind + "`") } }
+        if failing.length > 0 { return ciRefused("Check the connection's permissions for " + join(failing, ", ") + " first; a connection that fails the check cannot run jobs.", 409) }
+    }
+    if input.flag("lendEnabled") && !manifest.get("ciCredential").present() { return ciRefused(provider + " connections cannot be lent to jobs.", 400) }
+    limits := limitsProblem(input)
+    if limits != "" { return ciRefused(limits, 400) }
+    checks := [cleanRepos(input.get("jobRepos")), cleanPattern(input.get("jobBranchPattern")), cleanRepos(input.get("lendRepos")), cleanPattern(input.get("lendBranchPattern"))]
+    for check in checks { if check.problem != "" { return check } }
+    saved := findRow(
+        services.db,
+        "INSERT INTO ci_connection_access (id, organization_id, account_id, jobs_enabled, job_kinds, max_concurrent_jobs, max_job_minutes, job_repos, job_branch_pattern, lend_enabled, lend_repos, lend_branch_pattern, updated_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14) ON CONFLICT (account_id) DO UPDATE SET jobs_enabled = excluded.jobs_enabled, job_kinds = excluded.job_kinds, max_concurrent_jobs = excluded.max_concurrent_jobs, max_job_minutes = excluded.max_job_minutes, job_repos = excluded.job_repos, job_branch_pattern = excluded.job_branch_pattern, lend_enabled = excluded.lend_enabled, lend_repos = excluded.lend_repos, lend_branch_pattern = excluded.lend_branch_pattern, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at RETURNING *",
+        [
+            jsonValue(uuid()), jsonValue(orgId), jsonValue(accountId), jsonValue(input.flag("jobsEnabled")), jsonValue(jsonValue(kinds).encode()),
+            input.get("maxConcurrentJobs"), input.get("maxJobMinutes"), listOf(checks[0].value), checks[1].value,
+            jsonValue(input.flag("lendEnabled")), listOf(checks[2].value), checks[3].value, person(userId), now(services)
+        ]
+    )
+    return saved.row.present() ? ciGave(connectionOf(found.value.get("account"), manifest, saved.row)) : unreadable()
+}
+
+// A plugin's answer to whether it can run jobs of `kind`, as it is kept.
+func checkKind(services: ApiServices, got: Reached, kind: string, region: string) Json {
+    var none: Json[] = []
+    reply := can(got, "ciPreflight") ? perform(got, "ciPreflight", region != "" ? [jsonValue(kind), jsonValue(region)] : [jsonValue(kind)]) : ClientReply.Err("It cannot be checked.", 0)
+    if !replyOk(reply) { return Json { "ok": false, missing: none, problems: [replyError(reply)], checkedAt: now(services) } }
+    said := replyJson(reply)
+    for m in said.rows("missing") { none.push(Json { permission: m.text("permission"), label: m.text("label") }) }
+    var out = Json { "ok": said.flag("ok"), missing: none, problems: stringsOf(said.get("problems")) }
+    if said.text("region") != "" { out = out.set("region", said.get("region")) }
+    return out.set("checkedAt", now(services))
+}
+
+func preflight(services: ApiServices, orgId: string, accountId: string, kind: string, region: string) Ci {
+    found := connection(services, orgId, accountId)
+    if found.problem != "" { return found }
+    manifest := found.value.get("manifest")
+    if !offers(manifest.get("ciExecutor"), kind) { return ciRefused(manifest.text("displayName") + " does not run `" + kind + "` jobs.", 400) }
+    got := accountClient(services, orgId, accountId)
+    if !can(got, "ciPreflight") { return ciRefused("This connection cannot be checked" + (got.failure != "" ? ": " + got.failure : "."), 409) }
+    record := checkKind(services, got, kind, region)
+    // Read again: the check may have taken a while, and others may have saved.
+    row := findRow(services.db, "SELECT * FROM ci_connection_access WHERE account_id = $1", [jsonValue(accountId)]).row
+    var left: string[] = []
+    for k in stringsOf(jsonColumn(row, "job_kinds")) { if record.flag("ok") || k != kind { left.push(k) } }
+    // A connection that cannot run a kind must not keep taking jobs of it.
+    enabled := isTrue(row, "jobs_enabled") && (record.flag("ok") || left.length > 0)
+    saved := findRow(
+        services.db,
+        "INSERT INTO ci_connection_access (id, organization_id, account_id, job_preflight, jobs_enabled, job_kinds, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7) ON CONFLICT (account_id) DO UPDATE SET job_preflight = excluded.job_preflight, jobs_enabled = excluded.jobs_enabled, job_kinds = excluded.job_kinds, updated_at = excluded.updated_at RETURNING *",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(accountId), jsonValue(objectOr(jsonColumn(row, "job_preflight")).set(kind, record).encode()), jsonValue(enabled), jsonValue(jsonValue(left).encode()), now(services)]
+    )
+    return saved.row.present() ? ciGave(connectionOf(found.value.get("account"), manifest, saved.row)) : unreadable()
+}
+
+/* Resource grants */
+
+func grantOf(services: ApiServices, row: Json) Json {
+    peerId := row.text("peer_plugin_id")
+    manifest := peerId != "" ? manifestOf(services, peerId) : nothing()
+    peer := peerId == "" ? nothing() : Json {
+        pluginId: peerId, pluginName: manifest.present() ? manifest.text("displayName") : peerId, lend: isTrue(row, "peer_lend_enabled"),
+        jobKinds: kindsKnown(jsonColumn(row, "peer_job_kinds")), maxConcurrentJobs: row.num("peer_max_concurrent_jobs"), maxJobMinutes: row.num("peer_max_job_minutes"),
+        jobRegions: stringsOf(jsonColumn(row, "peer_job_regions")), preflight: objectOr(jsonColumn(row, "peer_preflight"))
+    }
+    return Json {
+        id: row.text("id"), accountId: row.text("account_id"), accountName: row.text("account_name"), pluginId: row.text("account_plugin"),
+        resourceId: row.text("resource_id"), resourceTypeId: row.text("resource_type_id"), resourceName: row.text("resource_name"), ciName: row.text("ci_name"),
+        outputs: stringsOf(jsonColumn(row, "outputs")), secretVersion: textColumn(row, "secret_version"),
+        repos: normalizeGrantRepos(jsonColumn(row, "repos")), branchPattern: textColumn(row, "branch_pattern"), peer, createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+func grantAudit(grant: Json) Json {
+    p := grant.get("peer")
+    peer := p.present() ? Json { pluginId: p.get("pluginId"), lend: p.get("lend"), jobKinds: p.get("jobKinds"), jobRegions: p.get("jobRegions") } : nothing()
+    var out = Json {}
+    for key in ["ciName", "resourceId", "resourceName", "outputs", "secretVersion"] { out = out.set(key, grant.get(key)) }
+    return out.set("peer", peer).set("repos", grant.get("repos")).set("branchPattern", grant.get("branchPattern"))
+}
+
+func resourceNamed(services: ApiServices, orgId: string, id: string) Ci {
+    found := findRow(services.db, "SELECT id, account_id, plugin_id, resource_type_id, display_name, parent_resource_id, fields_json, CAST(incarnation AS double precision) AS incarnation FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)])
+    if found.problem != "" { return unreadable() }
+    return found.row.present() ? ciGave(found.row) : ciRefused("No such resource.", 404)
+}
+
+func outputsOf(services: ApiServices, resource: Json) Json[] {
+    var out: Json[] = []
+    types := match accountPlugin(services, resource.text("plugin_id")) { plugin: Plugin => plugin.resourceTypes, _ => out, }
+    for t in types {
+        if t.text("id") != resource.text("resource_type_id") { continue }
+        for o in t.rows("outputs") { out.push(Json { key: o.text("key"), label: o.text("label"), sensitive: o.flag("sensitive") }) }
+        break
+    }
+    return out
+}
+
+func peersOf(services: ApiServices, resource: Json) Json[] { return peerOptions(services, Json { pluginId: resource.get("plugin_id"), typeId: resource.get("resource_type_id"), fields: jsonColumn(resource, "fields_json") }) }
+
+func grantable(services: ApiServices, orgId: string, resourceId: string) Ci {
+    found := resourceNamed(services, orgId, resourceId)
+    if found.problem != "" { return found }
+    resource := found.value
+    var versions = nothing()
+    _read := withResource(services, orgId, resource.text("account_id"), resource.text("plugin_id"), resource.text("parent_resource_id"), (_plugin: Plugin, client: PluginClient) => {
+        if client.capabilities == null { return ClientReply.Void }
+        capabilities := client.capabilities
+        if !capabilities.has("listSecretVersions") || !capabilities.has("accessSecretVersion") { return ClientReply.Void }
+        list := capabilities.getOr("listSecretVersions", (_args: Json[]) => ClientReply.Void)
+        reply := list([resource.get("resource_type_id"), resource.get("id"), resource.get("account_id")])
+        var out: Json[] = []
+        if replyOk(reply) {
+            given := replyJson(reply)
+            for v in (given.kind() == "array" ? given : given.get("versions")).list() { out.push(Json { id: v.text("id"), state: v.text("state"), createdAt: v.text("createdAt") != "" ? v.get("createdAt") : nothing() }) }
+        }
+        // Versions that cannot be listed now leave "latest" to pick.
+        versions = jsonValue(out)
+        return ClientReply.Void
+    })
+    return ciGave(Json { outputs: outputsOf(services, resource), secretVersions: versions, peers: peersOf(services, resource) })
+}
+
+// The peer_* columns of a grant, checked against what the resource can be.
+func checkPeer(input: Json, options: Json[]) Ci {
+    var none: string[] = []
+    if !input.present() { return ciGave(Json { id: nothing(), lend: false, kinds: none, jobs: 2, minutes: 60, regions: none }) }
+    var option = nothing()
+    var names: string[] = []
+    for o in options {
+        names.push("`" + o.text("pluginId") + "`")
+        if o.text("pluginId") == input.text("pluginId") { option = o }
+    }
+    if !option.present() { return ciRefused("This resource cannot be used by CI as `" + input.text("pluginId") + "`." + (names.length > 0 ? " It can be used as " + join(names, ", ") + "." : ""), 400) }
+    if option.text("unavailable") != "" { return ciRefused(option.text("unavailable"), 400) }
+    shown := option.text("pluginName")
+    if input.flag("lend") && !option.get("credential").present() { return ciRefused(shown + " connections cannot be lent to jobs.", 400) }
+    kinds := unique(stringsOf(input.get("jobKinds")))
+    for kind in kinds { if !offers(option.get("executor"), kind) { return ciRefused(shown + " does not run `" + kind + "` jobs.", 400) } }
+    if !input.flag("lend") && kinds.length == 0 { return ciRefused("Lend it to jobs, let jobs run on it, or both: a " + shown + " peer that does neither does nothing.", 400) }
+    limits := limitsProblem(input)
+    if limits != "" { return ciRefused(limits, 400) }
+    var asked: string[] = []
+    for r in stringsOf(input.get("jobRegions")) { if trim(r) != "" { asked.push(trim(r)) } }
+    regions := unique(asked)
+    if regions.length > MOST_REGIONS { return ciRefused("At most " + MOST_REGIONS + " places a job may ask to run in.", 400) }
+    for r in regions { if !testPattern("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", "", r) { return ciRefused("Not a place a job can run in: " + r, 400) } }
+    if regions.length > 0 && kinds.length == 0 { return ciRefused("Places to run jobs in need a kind of job to run there.", 400) }
+    return ciGave(Json { id: option.get("pluginId"), lend: input.flag("lend"), kinds, jobs: input.num("maxConcurrentJobs"), minutes: input.num("maxJobMinutes"), regions })
+}
+
+// Checks, through the peer, every kind the grant turns on that has not passed
+// already, where it runs by default and in each region it adds.
+func checkPeerJobs(services: ApiServices, orgId: string, resource: Json, peer: Json, existing: Json) Ci {
+    kinds := stringsOf(peer.get("kinds"))
+    if !peer.get("id").present() || kinds.length == 0 { return ciGave(Json {}) }
+    // The same id created again is another cluster, checked again.
+    same := existing.present() && existing.text("peer_plugin_id") == peer.text("id") && existing.text("resource_id") == resource.text("id") && existing.num("resource_incarnation") == resource.num("incarnation")
+    kept := same ? objectOr(jsonColumn(existing, "peer_preflight")) : Json {}
+    var regions = [""]
+    for r in stringsOf(peer.get("regions")) { regions.push(r) }
+    var out = Json {}
+    var due: Json[] = []
+    for kind in kinds {
+        for region in regions {
+            key := region == "" ? kind : kind + "@" + region
+            if kept.get(key).present() { out = out.set(key, kept.get(key)) }
+            if !kept.get(key).flag("ok") { due.push(Json { key, kind, region }) }
+        }
+    }
+    if due.length == 0 { return ciGave(out) }
+    got := peerClient(services, orgId, Json { id: resource.get("id"), accountId: resource.get("account_id"), typeId: resource.get("resource_type_id") }, peer.text("id"), "run")
+    if got.clients.length == 0 { return ciRefused("The resource could not be reached as `" + peer.text("id") + "` to check it can run cloud jobs" + (got.refused != "" ? ": " + got.refused : "") + ".", 409) }
+    var failing: string[] = []
+    for item in due {
+        record := checkKind(services, got, item.text("kind"), item.text("region"))
+        out = out.set(item.text("key"), record)
+        if record.flag("ok") { continue }
+        var why: string[] = []
+        for m in record.rows("missing") { why.push(m.text("permission") + " (" + m.text("label") + ")") }
+        for p in stringsOf(record.get("problems")) { why.push(p) }
+        failing.push("`" + item.text("kind") + "`" + (item.text("region") != "" ? " in " + item.text("region") : "") + (why.length > 0 ? ": " + join(why, "; ") : ""))
+    }
+    return failing.length > 0 ? ciRefused("The " + got.plugins[0].manifest.text("displayName") + " check failed, so these jobs cannot run on it: " + join(failing, ". "), 409) : ciGave(out)
+}
+
+// Makes a grant, or changes `grantId` when it is not "".
+func saveGrant(services: ApiServices, orgId: string, grantId: string, input: Json, userId: string) Ci {
+    var existing = nothing()
+    if grantId != "" {
+        found := findRow(services.db, "SELECT * FROM ci_resource_grants WHERE id = $1 AND organization_id = $2", [jsonValue(grantId), jsonValue(orgId)])
+        if found.problem != "" { return unreadable() }
+        if !found.row.present() { return ciRefused("No such grant.", 404) }
+        existing = found.row
+    }
+    name := input.text("ciName")
+    if !isName(name) { return ciRefused(NAME_RULE, 400) }
+    // An older desktop cannot show what the grant is used as, so it must not
+    // widen where that holds.
+    if !input.get("peer").exists() && existing.text("peer_plugin_id") != "" { return ciRefused("This grant is also used as a " + existing.text("peer_plugin_id") + " connection, which this version of Infrawrench cannot show. Update Infrawrench to change it.", 409) }
+    found := resourceNamed(services, orgId, input.text("resourceId"))
+    if found.problem != "" { return found }
+    resource := found.value
+    var known: string[] = []
+    for o in outputsOf(services, resource) { known.push(o.text("key")) }
+    outputs := unique(stringsOf(input.get("outputs")))
+    versioned := input.get("secretVersion").kind() == "string"
+    for o in outputs { if !includes(known, o) && !(o == "value" && versioned) { return ciRefused("The resource has no output `" + o + "`.", 400) } }
+    version := versioned ? trim(input.text("secretVersion")) : ""
+    if version != "" && !includes(outputs, "value") { outputs.push("value") }
+    peer := checkPeer(input.get("peer"), peersOf(services, resource))
+    if peer.problem != "" { return peer }
+    if outputs.length == 0 && !peer.value.get("id").present() { return ciRefused("Tick at least one output, or use it as a connection.", 400) }
+    if peer.value.get("id").present() {
+        // Pipelines name both in `connections:`.
+        clash := findRow(services.db, "SELECT id FROM accounts WHERE organization_id = $1 AND display_name = $2 LIMIT 1", [jsonValue(orgId), jsonValue(name)])
+        if clash.problem != "" { return unreadable() }
+        if clash.row.present() { return ciRefused("A connection is already called " + name + ", and pipelines name both in `connections:`. Choose another name.", 409) }
+    }
+    repos := cleanRepos(input.get("repos"))
+    if repos.problem != "" { return repos }
+    pattern := cleanPattern(input.get("branchPattern"))
+    if pattern.problem != "" { return pattern }
+    checked := checkPeerJobs(services, orgId, resource, peer.value, existing)
+    if checked.problem != "" { return checked }
+
+    id := grantId != "" ? grantId : uuid()
+    p := peer.value
+    args := [
+        jsonValue(id), jsonValue(orgId), resource.get("account_id"), resource.get("id"), resource.get("resource_type_id"), resource.get("display_name"), resource.get("incarnation"),
+        jsonValue(name), jsonValue(jsonValue(outputs).encode()), version != "" ? jsonValue(version) : nothing(), listOf(repos.value), pattern.value,
+        p.get("id"), p.get("lend"), listOf(p.get("kinds")), p.get("jobs"), p.get("minutes"), listOf(p.get("regions")), jsonValue(checked.value.encode()), person(userId), now(services)
+    ]
+    saved := findRow(
+        services.db,
+        grantId != ""
+            ? "UPDATE ci_resource_grants SET account_id = $3, resource_id = $4, resource_type_id = $5, resource_name = $6, resource_incarnation = $7, ci_name = $8, outputs = $9, secret_version = $10, repos = $11, branch_pattern = $12, peer_plugin_id = $13, peer_lend_enabled = $14, peer_job_kinds = $15, peer_max_concurrent_jobs = $16, peer_max_job_minutes = $17, peer_job_regions = $18, peer_preflight = $19, updated_by_user_id = $20, updated_at = $21 WHERE id = $1 AND organization_id = $2 RETURNING id"
+            : "INSERT INTO ci_resource_grants (id, organization_id, account_id, resource_id, resource_type_id, resource_name, resource_incarnation, ci_name, outputs, secret_version, repos, branch_pattern, peer_plugin_id, peer_lend_enabled, peer_job_kinds, peer_max_concurrent_jobs, peer_max_job_minutes, peer_job_regions, peer_preflight, created_by_user_id, updated_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21, $21) RETURNING id",
+        args
+    )
+    if saved.problem != "" { return alreadyThere(saved.problem) ? ciRefused("A grant is already called " + name + ".", 409) : unreadable() }
+    if !saved.row.present() { return ciRefused("No such grant.", 404) }
+    row := findRow(services.db, GRANTS + " WHERE g.id = $1", [jsonValue(id)]).row
+    return row.present() ? ciGave(grantOf(services, row)) : unreadable()
+}
+
+func dropGrant(services: ApiServices, orgId: string, id: string) Ci {
+    found := findRow(services.db, GRANTS + " WHERE g.id = $1 AND g.organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    gone := findRow(services.db, "DELETE FROM ci_resource_grants WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(id), jsonValue(orgId)])
+    if found.problem != "" || gone.problem != "" { return unreadable() }
+    return gone.row.present() && found.row.present() ? ciGave(grantOf(services, found.row)) : ciRefused("No such grant.", 404)
+}
+
+/* SSH keys */
+
+func lentKeys(services: ApiServices, orgId: string, userId: string) Ci {
+    found := findRows(services.db, "SELECT a.ssh_key_id, a.ci_name, a.repos, a.branch_pattern, a.created_at, k.name AS key_name, k.user_id, COALESCE(u.display_name, u.email) AS owner_name FROM ci_ssh_key_access a JOIN ssh_keys k ON k.id = a.ssh_key_id LEFT JOIN users u ON u.id = k.user_id WHERE a.organization_id = $1 ORDER BY a.ci_name", [jsonValue(orgId)])
+    if found.problem != "" { return unreadable() }
+    var out: Json[] = []
+    for row in found.rows {
+        out.push(Json {
+            sshKeyId: row.text("ssh_key_id"), keyName: row.text("key_name"), ownerUserId: row.text("user_id"), ownerName: textColumn(row, "owner_name"), ciName: row.text("ci_name"),
+            repos: normalizeGrantRepos(jsonColumn(row, "repos")), branchPattern: textColumn(row, "branch_pattern"), mine: userId != "" && row.text("user_id") == userId, createdAt: timeOrNull(row, "created_at")
+        })
+    }
+    return ciGave(jsonValue(out))
+}
+
+// The lending it made, or null when it stopped lending the key.
+func lendKey(services: ApiServices, orgId: string, userId: string, keyId: string, input: Json) Ci {
+    key := findRow(services.db, "SELECT id, encrypted_private_key FROM ssh_keys WHERE id = $1 AND organization_id = $2 AND user_id = $3", [jsonValue(keyId), jsonValue(orgId), jsonValue(userId)])
+    if key.problem != "" { return unreadable() }
+    if !key.row.present() { return ciRefused("No such SSH key of yours.", 404) }
+    if !input.flag("enabled") {
+        gone := findRow(services.db, "DELETE FROM ci_ssh_key_access WHERE ssh_key_id = $1 RETURNING id", [jsonValue(keyId)])
+        return gone.problem != "" ? unreadable() : ciGave(nothing())
+    }
+    if key.row.text("encrypted_private_key") == "" { return ciRefused("Infrawrench holds only this key's public half, so it cannot be lent. Generate a key in Infrawrench, or import one with its private key.", 400) }
+    name := input.text("ciName")
+    if !isName(name) { return ciRefused(NAME_RULE, 400) }
+    repos := cleanRepos(input.get("repos"))
+    if repos.problem != "" { return repos }
+    pattern := cleanPattern(input.get("branchPattern"))
+    if pattern.problem != "" { return pattern }
+    saved := findRow(
+        services.db,
+        "INSERT INTO ci_ssh_key_access (id, organization_id, ssh_key_id, ci_name, repos, branch_pattern, enabled_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) ON CONFLICT (ssh_key_id) DO UPDATE SET ci_name = excluded.ci_name, repos = excluded.repos, branch_pattern = excluded.branch_pattern, enabled_by_user_id = excluded.enabled_by_user_id, updated_at = excluded.updated_at RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(keyId), jsonValue(name), listOf(repos.value), pattern.value, jsonValue(userId), now(services)]
+    )
+    if saved.problem != "" { return alreadyThere(saved.problem) ? ciRefused("Another SSH key is lent to CI as " + name + ".", 409) : unreadable() }
+    all := lentKeys(services, orgId, userId)
+    if all.problem != "" { return all }
+    for one in all.value.list() { if one.text("sshKeyId") == keyId { return ciGave(one) } }
+    return ciGave(nothing())
+}
+
+func revokeKey(services: ApiServices, orgId: string, keyId: string) Ci {
+    gone := findRow(services.db, "DELETE FROM ci_ssh_key_access WHERE ssh_key_id = $1 AND organization_id = $2 RETURNING ci_name", [jsonValue(keyId), jsonValue(orgId)])
+    if gone.problem != "" { return unreadable() }
+    if !gone.row.present() { return ciRefused("That SSH key is not lent to CI.", 404) }
+    owner := findRow(services.db, "SELECT user_id FROM ssh_keys WHERE id = $1", [jsonValue(keyId)]).row
+    return ciGave(Json { ciName: gone.row.get("ci_name"), ownerUserId: owner.text("user_id") })
+}
+
+/* Routes */
+
+func answer(got: Ci) HttpReply { return got.problem != "" ? jsonError(got.status, got.problem) : httpJson(200, got.value, Json {}) }
+
+func audited(ctx: RouteContext, action: string, target: string, id: string, details: Json) void { recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, action, target, id, details) }
+
+func grantRoute(ctx: RouteContext, id: string) HttpReply {
+    got := saveGrant(ctx.services, paramOf(ctx, "orgId"), id, ctx.bodyJson, ctx.principal.userId)
+    if got.problem == "" { audited(ctx, id != "" ? "ci.grant.update" : "ci.grant.create", "ci_resource_grant", got.value.text("id"), grantAudit(got.value)) }
+    return answer(got)
+}
+
+export func ciAccessRoutes() Route[] {
+    return [
+        Route {
+            method: "GET", pattern: "/api/org/:orgId/ci/access", auth: "org", permission: "ci:read",
+            handler: (ctx: RouteContext) => answer(overview(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId))
+        },
+        Route {
+            method: "PUT", pattern: "/api/org/:orgId/ci/access/connections/:accountId", auth: "org", permission: "ci-access:write",
+            handler: (ctx: RouteContext) => {
+                accountId := paramOf(ctx, "accountId")
+                got := setAccess(ctx.services, paramOf(ctx, "orgId"), accountId, ctx.bodyJson, ctx.principal.userId)
+                if got.problem == "" { audited(ctx, "ci.access.update", "account", accountId, Json { accountName: got.value.get("accountName") }.merge(got.value.get("settings"))) }
+                return answer(got)
+            }
+        },
+        Route {
+            method: "POST", pattern: "/api/org/:orgId/ci/access/connections/:accountId/preflight", auth: "org", permission: "ci-access:write",
+            handler: (ctx: RouteContext) => {
+                accountId := paramOf(ctx, "accountId")
+                kind := ctx.bodyJson.text("kind")
+                got := preflight(ctx.services, paramOf(ctx, "orgId"), accountId, kind, ctx.bodyJson.text("region"))
+                if got.problem == "" {
+                    record := got.value.get("preflight").get(kind)
+                    var missing: string[] = []
+                    for m in record.rows("missing") { missing.push(m.text("permission")) }
+                    audited(ctx, "ci.access.preflight", "account", accountId, Json { kind, "ok": record.flag("ok"), missing })
+                }
+                return answer(got)
+            }
+        },
+        Route {
+            method: "GET", pattern: "/api/org/:orgId/ci/access/resource-outputs", auth: "org", permission: "ci-access:write",
+            handler: (ctx: RouteContext) => {
+                id := ctx.req.queryParam("resourceId")
+                return id == "" ? jsonError(400, "resourceId is required") : answer(grantable(ctx.services, paramOf(ctx, "orgId"), id))
+            }
+        },
+        Route {
+            method: "POST", pattern: "/api/org/:orgId/ci/access/grants", auth: "org", permission: "ci-access:write",
+            handler: (ctx: RouteContext) => grantRoute(ctx, "")
+        },
+        Route {
+            method: "PUT", pattern: "/api/org/:orgId/ci/access/grants/:grantId", auth: "org", permission: "ci-access:write",
+            handler: (ctx: RouteContext) => grantRoute(ctx, paramOf(ctx, "grantId"))
+        },
+        Route {
+            method: "DELETE", pattern: "/api/org/:orgId/ci/access/grants/:grantId", auth: "org", permission: "ci:write",
+            handler: (ctx: RouteContext) => {
+                got := dropGrant(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "grantId"))
+                if got.problem != "" { return answer(got) }
+                audited(ctx, "ci.grant.delete", "ci_resource_grant", got.value.text("id"), grantAudit(got.value))
+                return httpJson(200, Json { "ok": true }, Json {})
+            }
+        },
+        Route {
+            method: "PUT", pattern: "/api/org/:orgId/ci/access/ssh-keys/:sshKeyId", auth: "org", permission: "ssh-keys:write",
+            handler: (ctx: RouteContext) => {
+                keyId := paramOf(ctx, "sshKeyId")
+                if ctx.principal.userId == "" { return jsonError(404, "Only a person can lend their SSH key.") }
+                got := lendKey(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId, keyId, ctx.bodyJson)
+                if got.problem != "" { return answer(got) }
+                lending := got.value
+                audited(ctx, ctx.bodyJson.flag("enabled") ? "ci.ssh_key.lend" : "ci.ssh_key.unlend", "ssh_key", keyId, lending.present() ? Json { ciName: lending.get("ciName"), repos: lending.get("repos"), branchPattern: lending.get("branchPattern") } : Json {})
+                return httpJson(200, Json { lending }, Json {})
+            }
+        },
+        Route {
+            method: "DELETE", pattern: "/api/org/:orgId/ci/access/ssh-keys/:sshKeyId", auth: "org", permission: "ci:write",
+            handler: (ctx: RouteContext) => {
+                keyId := paramOf(ctx, "sshKeyId")
+                got := revokeKey(ctx.services, paramOf(ctx, "orgId"), keyId)
+                if got.problem != "" { return answer(got) }
+                audited(ctx, "ci.ssh_key.revoke", "ssh_key", keyId, got.value)
+                return httpJson(200, Json { "ok": true }, Json {})
+            }
+        }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_branch_pattern_that_names_no_branch_is_refused() {
+        assertEq(cleanPattern(jsonValue(" main , x ")).value.asText(), "main , x")
+        assertEq(cleanPattern(jsonValue("  ")).value.kind(), "null")
+        assertEq(cleanPattern(jsonValue("a\nb")).problem, "A branch pattern is one line.")
+        assertEq(cleanPattern(jsonValue(" , ")).status, 400)
+    }
+}

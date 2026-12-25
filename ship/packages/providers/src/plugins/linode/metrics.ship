@@ -1,0 +1,209 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, utcMillis } from "std/time"
+import { substring } from "std/str"
+import { max, finite } from "std/math"
+import { sorted } from "std/collections"
+import { linodeGet, linodePost, makeMonitorConfig, parseIntOr, parseNum } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+func makeSeries(label: string, unit: string, pairs: Json[], startMs: number, endMs: number, scale: number) Json {
+    if pairs.length == 0 { return jsonValue(null) }
+    var points: Json[] = []
+    for pair in pairs {
+        if pair.kind() != "array" { continue }
+        elems := pair.list()
+        if elems.length < 2 { continue }
+        tField := elems[0]
+        vField := elems[1]
+        if tField.kind() != "number" || !finite(tField.asNum()) { continue }
+        var vNum = 0
+        if vField.kind() == "number" && finite(vField.asNum()) {
+            vNum = vField.asNum()
+        } else if vField.kind() == "string" {
+            p := parseNum(vField.asText())
+            if p.kind() != "number" { continue }
+            vNum = p.asNum()
+        } else {
+            continue
+        }
+        rawT := tField.asNum()
+        stamp := rawT < 1000000000000 ? rawT * 1000 : rawT
+        if stamp >= startMs && stamp <= endMs {
+            points.push(Json { timestamp: stamp, value: vNum * scale })
+        }
+    }
+    if points.length == 0 { return jsonValue(null) }
+    ordered := sorted(points, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json { label, unit, points: ordered }
+}
+
+func concatPairs(all: Json[], pick: (s: Json) => Json[]) Json[] {
+    var out: Json[] = []
+    for s in all {
+        for p in pick(s) { out.push(p) }
+    }
+    return out
+}
+
+export func monthsInWindow(startMs: number, endMs: number) Json[] {
+    var out: Json[] = []
+    startIso := isoFromMillis(startMs)
+    var year = parseIntOr(substring(startIso, 0, 4), 2026)
+    var month = parseIntOr(substring(startIso, 5, 7), 1)
+    for out.length < 13 {
+        ms := utcMillis(year, month, 1)
+        if ms > endMs { break }
+        out.push(Json { year, month })
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+    }
+    return out
+}
+
+export func fetchLinodeMetrics(cfg: Json, http: HttpHostServices, linodeId: string, timeRange: Json) Json[] {
+    nowMs := now()
+    winMs := defaultMetricsWindowMs()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - winMs
+    recent := startMs >= nowMs - winMs - 5 * 60000
+
+    var loaded: Json[] = []
+    if recent {
+        res := linodeGet(cfg, http, "/linode/instances/" + linodeId + "/stats", Json {}, Json {})
+        if !res.flag("ok") { return [] }
+        loaded.push(res.get("body"))
+    } else {
+        for ym in monthsInWindow(startMs, endMs) {
+            path := "/linode/instances/" + linodeId + "/stats/" + ym.num("year") + "/" + ym.num("month")
+            res := linodeGet(cfg, http, path, Json {}, Json {})
+            if res.flag("ok") { loaded.push(res.get("body")) }
+        }
+    }
+
+    var vcpus = 0
+    instRes := linodeGet(cfg, http, "/linode/instances/" + linodeId, Json {}, Json {})
+    if instRes.flag("ok") {
+        specs := instRes.get("body").get("specs")
+        if specs.kind() == "object" { vcpus = specs.num("vcpus") }
+    }
+
+    cpuScale := vcpus > 1 ? 1 / vcpus : 1
+    cpuPairs := concatPairs(loaded, (s: Json) => s.rows("cpu"))
+    ioPairs := concatPairs(loaded, (s: Json) => s.get("io").kind() == "object" ? s.get("io").rows("io") : [])
+    swapPairs := concatPairs(loaded, (s: Json) => s.get("io").kind() == "object" ? s.get("io").rows("swap") : [])
+    v4In := concatPairs(loaded, (s: Json) => s.get("netv4").kind() == "object" ? s.get("netv4").rows("in") : [])
+    v4Out := concatPairs(loaded, (s: Json) => s.get("netv4").kind() == "object" ? s.get("netv4").rows("out") : [])
+    v4PrivIn := concatPairs(loaded, (s: Json) => s.get("netv4").kind() == "object" ? s.get("netv4").rows("private_in") : [])
+    v4PrivOut := concatPairs(loaded, (s: Json) => s.get("netv4").kind() == "object" ? s.get("netv4").rows("private_out") : [])
+    v6In := concatPairs(loaded, (s: Json) => s.get("netv6").kind() == "object" ? s.get("netv6").rows("in") : [])
+    v6Out := concatPairs(loaded, (s: Json) => s.get("netv6").kind() == "object" ? s.get("netv6").rows("out") : [])
+
+    candidates := [
+        makeSeries("CPU Utilization", "%", cpuPairs, startMs, endMs, cpuScale),
+        makeSeries("Disk IO", "blocks/s", ioPairs, startMs, endMs, 1),
+        makeSeries("Swap IO", "blocks/s", swapPairs, startMs, endMs, 1),
+        makeSeries("Public In (IPv4)", "bits/s", v4In, startMs, endMs, 1),
+        makeSeries("Public Out (IPv4)", "bits/s", v4Out, startMs, endMs, 1),
+        makeSeries("Private In (IPv4)", "bits/s", v4PrivIn, startMs, endMs, 1),
+        makeSeries("Private Out (IPv4)", "bits/s", v4PrivOut, startMs, endMs, 1),
+        makeSeries("In (IPv6)", "bits/s", v6In, startMs, endMs, 1),
+        makeSeries("Out (IPv6)", "bits/s", v6Out, startMs, endMs, 1)
+    ]
+    var out: Json[] = []
+    for c in candidates {
+        if c.present() { out.push(c) }
+    }
+    return out
+}
+
+export func fetchNodeBalancerMetrics(cfg: Json, http: HttpHostServices, nbId: string, timeRange: Json) Json[] {
+    nowMs := now()
+    winMs := defaultMetricsWindowMs()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - winMs
+
+    res := linodeGet(cfg, http, "/nodebalancers/" + nbId + "/stats", Json {}, Json {})
+    if !res.flag("ok") { return [] }
+    data := res.get("body").get("data")
+    if data.kind() != "object" { return [] }
+    traffic := data.get("traffic")
+    tIn := traffic.kind() == "object" ? traffic.rows("in") : []
+    tOut := traffic.kind() == "object" ? traffic.rows("out") : []
+
+    candidates := [
+        makeSeries("Connections", "connections/s", data.rows("connections"), startMs, endMs, 1),
+        makeSeries("Traffic In", "bits/s", tIn, startMs, endMs, 1),
+        makeSeries("Traffic Out", "bits/s", tOut, startMs, endMs, 1)
+    ]
+    var out: Json[] = []
+    for c in candidates {
+        if c.present() { out.push(c) }
+    }
+    return out
+}
+
+export func fetchDatabaseMetrics(cfg: Json, http: HttpHostServices, databaseId: string, timeRange: Json) Json[] {
+    nowMs := now()
+    winMs := defaultMetricsWindowMs()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    rawStart := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - winMs
+    startMs := max(rawStart, endMs - 31 * winMs)
+
+    idNum := parseIntOr(databaseId, 0)
+    tokRes := linodePost(cfg, http, "/monitor/services/dbaas/token", Json {}, Json { entity_ids: [idNum] }, Json {})
+    if !tokRes.flag("ok") { return [] }
+    token := tokRes.get("body").text("token")
+    if token == "" { return [] }
+
+    spanMs := endMs - startMs
+    granUnit := spanMs <= 2 * 86400000 ? "min" : "hr"
+    granVal := spanMs <= 6 * 3600000 ? 5 : (spanMs <= 2 * 86400000 ? 30 : 3)
+    granularity := Json { unit: granUnit, value: granVal }
+
+    monCfg := makeMonitorConfig(cfg, token)
+    startIso := substring(isoFromMillis(startMs), 0, 19) + "Z"
+    endIso := substring(isoFromMillis(endMs), 0, 19) + "Z"
+
+    dbMetrics := [
+        Json { name: "cpu_usage", label: "CPU Utilization", unit: "%" },
+        Json { name: "memory_usage", label: "Memory Usage", unit: "%" },
+        Json { name: "disk_usage", label: "Disk Usage", unit: "%" },
+        Json { name: "read_iops", label: "Disk Read", unit: "iops" },
+        Json { name: "write_iops", label: "Disk Write", unit: "iops" }
+    ]
+
+    var out: Json[] = []
+    for m in dbMetrics {
+        mRes := linodePost(monCfg, http, "/monitor/services/dbaas/metrics", Json {}, Json {
+            entity_ids: [idNum],
+            metrics: [Json { name: m.text("name"), aggregate_function: "avg" }],
+            absolute_time_duration: Json { start: startIso, end: endIso },
+            time_granularity: granularity
+        }, Json {})
+        if !mRes.flag("ok") { continue }
+        data := mRes.get("body").get("data")
+        results := data.kind() == "object" ? data.rows("result") : []
+        if results.length == 0 { continue }
+        rawVals := results[0].rows("values")
+        var pairs: Json[] = []
+        for row in rawVals {
+            elems := row.list()
+            if elems.length < 2 { continue }
+            tParsed := elems[0].kind() == "number" ? jsonValue(elems[0].asNum()) : parseNum(elems[0].asText())
+            vParsed := elems[1].kind() == "number" ? jsonValue(elems[1].asNum()) : parseNum(elems[1].asText())
+            if tParsed.kind() == "number" && vParsed.kind() == "number" {
+                pairs.push(jsonValue([tParsed.asNum() * 1000, vParsed.asNum()]))
+            }
+        }
+        s := makeSeries(m.text("label"), m.text("unit"), pairs, startMs, endMs, 1)
+        if s.present() { out.push(s) }
+    }
+    return out
+}

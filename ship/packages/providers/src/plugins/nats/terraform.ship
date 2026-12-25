@@ -1,0 +1,160 @@
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import {
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+
+func putSec(attrs: Json, key: string, ns: Json) Json {
+    if ns.kind() == "number" && ns.asNum() > 0 {
+        return attrs.set(key, tfNum(ns.asNum() / 1000000000))
+    }
+    return attrs
+}
+
+func putPos(attrs: Json, key: string, v: Json) Json {
+    if v.kind() == "number" && v.asNum() > 0 {
+        return attrs.set(key, tfNum(v.asNum()))
+    }
+    return attrs
+}
+
+export func mapNatsTerraformResource(resource: Json) Json {
+    rawConfig := resource.get("resolvedOutputs").text("config")
+    if rawConfig == "" { return jsonValue(null) }
+    c := readJson(rawConfig)
+    if c.kind() != "object" { return jsonValue(null) }
+
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "nats-stream" {
+        name := fieldString(fields, "name")
+        if name == "" || testPattern("^(KV|OBJ)_", "", name) { return jsonValue(null) }
+        var a = Json { name: tfStr(name) }
+        if c.get("subjects").kind() == "array" {
+            var subList: Json[] = []
+            for x in c.rows("subjects") { subList.push(tfStr(x.asText())) }
+            a = a.set("subjects", tfList(subList))
+        }
+        for k in ["description", "retention", "storage", "discard", "compression"] {
+            v := c.get(k)
+            if v.kind() == "string" && v.asText() != "" && !(k == "compression" && v.asText() == "none") {
+                a = a.set(k, tfStr(v.asText()))
+            }
+        }
+        a = putPos(a, "replicas", c.get("num_replicas"))
+        a = putPos(a, "max_msgs", c.get("max_msgs"))
+        a = putPos(a, "max_bytes", c.get("max_bytes"))
+        a = putSec(a, "max_age", c.get("max_age"))
+        a = putPos(a, "max_msgs_per_subject", c.get("max_msgs_per_subject"))
+        a = putPos(a, "max_msg_size", c.get("max_msg_size"))
+        a = putPos(a, "max_consumers", c.get("max_consumers"))
+        a = putSec(a, "duplicate_window", c.get("duplicate_window"))
+        for bk in ["deny_delete", "deny_purge", "allow_rollup_hdrs", "allow_direct"] {
+            if c.get(bk).kind() == "boolean" && c.flag(bk) {
+                a = a.set(bk, tfBool(true))
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": "jetstream_stream",
+                name,
+                attributes: a,
+                importId: "JETSTREAM_STREAM_" + name
+            }
+        }
+    }
+
+    if rtId == "nats-consumer" {
+        stream := fieldString(fields, "stream")
+        durableFromCfg := c.get("durable_name").kind() == "string" ? c.text("durable_name") : ""
+        durable := durableFromCfg != "" ? durableFromCfg : (!c.get("inactive_threshold").present() ? fieldString(fields, "name") : "")
+        if stream == "" || durable == "" || testPattern("^(KV|OBJ)_", "", stream) {
+            return jsonValue(null)
+        }
+        var a = Json {
+            stream_id: tfStr("JETSTREAM_STREAM_" + stream),
+            durable_name: tfStr(durable)
+        }
+        if c.get("description").kind() == "string" && c.text("description") != "" {
+            a = a.set("description", tfStr(c.text("description")))
+        }
+        if c.get("ack_policy").kind() == "string" && c.text("ack_policy") != "" {
+            a = a.set("ack_policy", tfStr(c.text("ack_policy")))
+        }
+        if c.get("replay_policy").kind() == "string" && c.text("replay_policy") != "" {
+            a = a.set("replay_policy", tfStr(c.text("replay_policy")))
+        }
+        if c.get("deliver_subject").kind() == "string" && c.text("deliver_subject") != "" {
+            a = a.set("delivery_subject", tfStr(c.text("deliver_subject")))
+        }
+        if c.get("deliver_group").kind() == "string" && c.text("deliver_group") != "" {
+            a = a.set("delivery_group", tfStr(c.text("deliver_group")))
+        }
+        policy := c.text("deliver_policy")
+        if policy == "all" {
+            a = a.set("deliver_all", tfBool(true))
+        } else if policy == "last" {
+            a = a.set("deliver_last", tfBool(true))
+        } else if policy == "by_start_sequence" && c.get("opt_start_seq").kind() == "number" {
+            a = a.set("stream_sequence", tfNum(c.num("opt_start_seq")))
+        }
+        if c.get("filter_subjects").kind() == "array" {
+            var fList: Json[] = []
+            for x in c.rows("filter_subjects") { fList.push(tfStr(x.asText())) }
+            a = a.set("filter_subjects", tfList(fList))
+        } else if c.get("filter_subject").kind() == "string" && c.text("filter_subject") != "" {
+            a = a.set("filter_subject", tfStr(c.text("filter_subject")))
+        }
+        a = putSec(a, "ack_wait", c.get("ack_wait"))
+        a = putPos(a, "max_delivery", c.get("max_deliver"))
+        a = putPos(a, "max_ack_pending", c.get("max_ack_pending"))
+        a = putPos(a, "max_waiting", c.get("max_waiting"))
+        a = putPos(a, "replicas", c.get("num_replicas"))
+        a = putSec(a, "heartbeat", c.get("idle_heartbeat"))
+        if c.get("flow_control").kind() == "boolean" && c.flag("flow_control") {
+            a = a.set("flow_control", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "jetstream_consumer",
+                name: stream + "_" + durable,
+                attributes: a,
+                importId: "JETSTREAM_STREAM_" + stream + "_CONSUMER_" + durable
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func natsTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "jetstream",
+            source: "nats-io/jetstream",
+            version: "~> 0.4"
+        },
+        providerConfig: Json {
+            servers: tfRef("var.nats_servers"),
+            credential_data: tfRef("var.nats_credentials")
+        },
+        variables: [
+            Json {
+                name: "nats_servers",
+                description: "NATS client URLs, e.g. nats://nats.example.com:4222"
+            },
+            Json {
+                name: "nats_credentials",
+                description: "Contents of a NATS .creds file for an account allowed to manage JetStream",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["nats-stream", "nats-consumer"]
+    }
+}

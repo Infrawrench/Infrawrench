@@ -1,0 +1,84 @@
+// Certificates, keys, domains and leases, by when they run out.
+import { includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { isoFromMillis } from "std/time"
+import { secondsOf } from "./auth"
+import { rowsOrLog } from "./found"
+import { Item, identity, momentOf } from "./inventory"
+import { supportDeadline } from "./support_ends"
+import { ApiServices } from "./types"
+
+const DAY = 86400000
+
+func severityOf(days: number, leadDays: number) string {
+    return days < 0 ? "expired" : days < 7 ? "critical" : days < 30 ? "warning" : days <= leadDays ? "upcoming" : "ok"
+}
+
+func due(base: Json, key: string, kind: string, label: string, basis: string, at: number, now: number, leadDays: number) Json {
+    days := floor((at - now) / DAY)
+    return base.merge(Json { fieldKey: key, kind, label, basis, dueAt: isoFromMillis(at), daysRemaining: days, severity: severityOf(days, leadDays) })
+}
+
+func declaredDeadlines(item: Item, now: number, leadDays: number) Json[] {
+    var out: Json[] = []
+    for rule in item.declared.rows("expiryFields") {
+        key := rule.text("fieldKey")
+        kind := rule.text("kind")
+        aged := rule.text("from") == "created"
+        var at = momentOf(item.fields.get(key))
+        // A secret that was never rotated is as old as itself.
+        if at < 0 && aged && rule.text("fallbackFieldKey") != "" { at = momentOf(item.fields.get(rule.text("fallbackFieldKey"))) }
+        if at < 0 { continue }
+        allowed := rule.get("maxAgeDays").present() ? rule.num("maxAgeDays") : includes(["access-key", "api-token", "secret-version"], kind) ? 90 : 365
+        out.push(due(identity(item), key, kind, rule.text("label"), aged ? "age" : "expiry", aged ? at + allowed * DAY : at, now, leadDays))
+    }
+    ends := supportDeadline(item, now)
+    if ends.due >= 0 { out.push(due(identity(item), item.declared.get("extendedSupport").text("versionFieldKey"), "extended-support", ends.label, "expiry", ends.due, now, leadDays)) }
+    return out
+}
+
+func leases(services: ApiServices, orgId: string, items: Item[], now: number, leadDays: number) Json[] {
+    var out: Json[] = []
+    sql := "SELECT l.*, a.display_name AS account_name FROM resource_leases l JOIN accounts a ON a.id = l.account_id AND a.deleted_at IS NULL WHERE l.organization_id = $1 AND l.status = 'active'"
+    for row in rowsOrLog(services.db, "[expiring]", sql, [jsonValue(orgId)]) {
+        var plugin = row.text("plugin_id")
+        var typeName = row.text("resource_type_id")
+        for item in items {
+            if item.pluginId != row.text("plugin_id") { continue }
+            plugin = item.pluginName
+            if item.typeId == row.text("resource_type_id") {
+                typeName = item.typeName
+                break
+            }
+        }
+        base := Json {
+            resourceId: row.text("resource_id"), pluginId: row.text("plugin_id"), pluginName: plugin, resourceTypeId: row.text("resource_type_id"), resourceTypeName: typeName,
+            accountId: row.text("account_id"), accountName: row.text("account_name"), displayName: row.text("display_name"), externalId: jsonValue(null)
+        }
+        note := row.text("note")
+        lease := due(base, "lease", "lease", note != "" ? "Lease ends: " + note : "Lease ends", "expiry", secondsOf(row, "expires_at") * 1000, now, leadDays)
+        auto := row.get("auto_delete").kind() == "boolean" ? row.flag("auto_delete") : row.num("auto_delete") == 1
+        out.push(auto ? lease.set("leaseAutoDelete", jsonValue(true)) : lease)
+    }
+    return out
+}
+
+export func deadlines(services: ApiServices, orgId: string, items: Item[], now: number, leadDays: number) Json {
+    var all: Json[] = []
+    for item in items {
+        if !item.connected || item.fields.kind() != "object" { continue }
+        for d in declaredDeadlines(item, now, leadDays) { all.push(d) }
+    }
+    for l in leases(services, orgId, items, now, leadDays) { all.push(l) }
+    list := sorted(all, (a: Json, b: Json) => {
+        when := compareLabels(a.text("dueAt"), b.text("dueAt"))
+        if when != 0 { return when }
+        named := compareLabels(a.text("displayName"), b.text("displayName"))
+        return named != 0 ? named : compareLabels(a.text("fieldKey"), b.text("fieldKey"))
+    })
+    var counts = Json { expired: 0, critical: 0, warning: 0, upcoming: 0, ok: 0 }
+    for d in list { counts = counts.set(d.text("severity"), jsonValue(counts.num(d.text("severity")) + 1)) }
+    return Json { items: jsonValue(list), totalCount: list.length, counts, leadDays, generatedAt: isoFromMillis(now) }
+}

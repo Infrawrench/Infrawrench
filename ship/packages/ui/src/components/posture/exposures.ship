@@ -1,0 +1,109 @@
+import { readJson } from "std/json"
+import { max } from "std/math"
+import { textOr, externalLink, dateLabel, invalid } from "../records"
+
+func target(row: Json) string {
+    kind := row.text("matchKind")
+    if kind == "account" {
+        name := textOr(row.text("matchedAccountName"),row.text("matchedAccountId"))
+        return row.text("matchConfidence") == "token-type" ? "Probably account " + name + " (matched by token type)" : "Account " + name
+    }
+    if kind == "output" || kind == "secret-field" {
+        return "Stored on " + textOr(row.text("matchedResourceName"),row.text("matchedResourceId"))
+    }
+    candidates := row.rows("candidateAccountIds")
+    if candidates.length > 0 {
+        return "One of " + candidates.length + " " + row.text("ownerPluginName") + " accounts (matched by token type)"
+    }
+    return "Not a credential Infrawrench holds"
+}
+
+export func leakLocation(row: Json) string {
+    repo := row.text("repository")
+    path := row.text("path")
+    if path == "" { return repo }
+    return (repo == "" ? "" : repo + ": ") + path + (row.get("line").present() ? ":" + row.text("line") : "")
+}
+
+func statusNote(row: Json) string {
+    status := row.text("status")
+    if status == "rotated" && row.text("rotatedAt") != "" {
+        methods := Json { reissued: "Reissued in Infrawrench", replaced: "New value stored", detected: "Stored value changed" }
+        how := textOr(methods.text(row.text("rotationMethod")),"Marked rotated")
+        who := row.text("rotatedBy")
+        return how + (who == "" ? "" : " by " + who) + ", " + dateLabel(row.text("rotatedAt"),"instant")
+    }
+    if status == "dismissed" && row.text("dismissedReason") != "" {
+        reasons := Json { "false-positive": "False positive", "used-in-tests": "Used in tests", "wont-fix": "Won't fix" }
+        note := row.text("dismissedComment")
+        return "Dismissed: " + reasons.text(row.text("dismissedReason")) + (note == "" ? "" : ". " + note)
+    }
+    return status == "resolved" ? "Closed on the scanner (" + textOr(row.text("upstreamResolution"),"resolved") + ")" : ""
+}
+
+func scannerLine(row: Json) string {
+    last := row.text("lastScannedAt")
+    problem := row.text("lastError")
+    status := problem != "" ? "last scan failed: " + problem : last == "" ? "first scan pending" : "scanned " + dateLabel(last,"instant")
+    partial := row.flag("lastPartial") ? " The last scan read only part of this scanner, so some leaks may be missing." : ""
+    hint := row.flag("returnsSecretValue") ? "" : " This scanner never returns the secret, so its findings match by token type only."
+    return row.text("accountName") + " (" + row.text("label") + "): " + status + partial + hint
+}
+
+func exposure(row: Json, scanners: Json) Json {
+    rotation := row.get("rotation")
+    severity := row.text("validity") == "inactive" && row.text("matchKind") == "none" ? "high" : "critical"
+    return Json {
+        id: row.get("id"), status: row.get("status"), location: leakLocation(row), severity,
+        label: row.get("tokenTypeLabel"), hint: row.get("secretHint"), url: externalLink(row.text("url")),
+        validity: row.get("validity"), public: row.get("publiclyLeaked"), target: target(row),
+        kind: row.get("matchKind"), accountId: row.get("matchedAccountId"), account: row.get("matchedAccountName"),
+        resourceId: row.get("matchedResourceId"), displayName: row.get("matchedResourceName"), pluginId: row.get("matchedPluginId"),
+        resourceTypeId: row.get("matchedResourceTypeId"), field: row.get("matchedFieldKey"),
+        provider: textOr(row.text("ownerPluginName"),row.text("tokenTypeLabel")), manage: externalLink(rotation.text("manageUrl")),
+        mode: rotation.get("mode"), detected: dateLabel(row.text("detectedAt"),"date"), note: statusNote(row),
+        error: row.get("upstreamResolveError"), canResolve: row.get("canResolveUpstream"), scanner: scanners.text(row.text("scannerAccountId"))
+    }
+}
+
+// Updates contain one changed finding. The counts cover the entire feed, even on a partial page.
+export func leakView(raw: string, id: string, updated: string) string {
+    data := readJson(raw)
+    var counts = data.get("counts")
+    if data.get("leaks").kind() != "array" || data.get("scanners").kind() != "array" || counts.kind() != "object" {
+        return invalid("Invalid leaked credentials response.")
+    }
+    labels := Json { open: "Open", rotated: "Rotated", dismissed: "Dismissed", resolved: "Resolved upstream" }
+    var sources: Json[] = []
+    var scanners = Json {}
+    for scanner in data.rows("scanners") {
+        sources.push(Json { note: scannerLine(scanner) })
+        scanners = scanners.set(scanner.text("accountId"),scanner.text("label"))
+    }
+    replacement := readJson(updated)
+    var changed = false
+    var leaks: Json[] = []
+    var items: Json[] = []
+    for row in data.rows("leaks") {
+        if id != "" && row.text("id") == id {
+            before := row.text("status")
+            after := replacement.text("status")
+            if changed || replacement.text("id") != id || !labels.get(after).exists() || !labels.get(before).exists() {
+                return invalid("The server returned an invalid finding.")
+            }
+            if before != after {
+                counts = counts.set(before,max(0,counts.num(before)-1)).set(after,counts.num(after)+1)
+            }
+            changed = true
+            leaks.push(replacement)
+            items.push(exposure(replacement,scanners))
+        } else {
+            leaks.push(row)
+            items.push(exposure(row,scanners))
+        }
+    }
+    if id != "" && !changed { return invalid("The server returned an invalid finding.") }
+    var tabs: Json[] = []
+    for key in labels.keys() { tabs.push(Json { key, label: labels.text(key) + " (" + counts.num(key) + ")" }) }
+    return Json { data: data.merge(Json { counts, leaks }), tabs, sources, items }.encode()
+}

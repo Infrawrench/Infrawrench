@@ -1,0 +1,88 @@
+import { matchPath, pushPath, routeParam } from "std/router"
+import { jsonArrayItems, jsonField } from "std/json"
+import { trim } from "std/str"
+import { uuid } from "std/crypto"
+import { loadAccounts } from "@infrawrench/ship-ui-core/accounts"
+import {
+    accountTabTitles,
+    forgetResourceTabs,
+    navigateActiveTab,
+    withoutResourceTabs,
+} from "@infrawrench/ship-ui-core/navigation"
+import { filingOptions } from "../components/issues/links"
+import { pullOptions } from "../components/issues/pulls"
+import { Workspace } from "./Workspace"
+
+export func workflowListResponse(data: string) bool {
+    return trim(data) == "[]" || jsonArrayItems(data).length > 0
+}
+
+export func deliveryCount(result: string) string {
+    return jsonField(result,"succeeded") + "/" + jsonField(result,"attempted")
+}
+
+export func toggleStringInList(list: string[], val: string) string[] {
+    var out: string[] = []
+    var found = false
+    for x in list {
+        if x == val {
+            found = true
+        } else {
+            out.push(x)
+        }
+    }
+    if !found {
+        out.push(val)
+    }
+    return out
+}
+
+export func openIssue(app: Workspace, finding: Json) {
+    if app.dialog.kind != "" || app.session.orgId == "" || filingOptions(app.issues.trackers,finding).text("label") == "" { return }
+    app.dialog.payload = finding.encode()
+    app.dialog.instance = uuid()
+    app.dialog.kind = "issue"
+}
+
+export func openPullRequest(app: Workspace, finding: Json) {
+    if app.dialog.kind != "" || app.session.orgId == "" || pullOptions(app.issues.trackers,finding).text("label") != "Open PR" { return }
+    app.dialog.payload = finding.encode()
+    app.dialog.instance = uuid()
+    app.dialog.kind = "pull-request"
+}
+
+export func refreshAccounts(app: Workspace) {
+    scope := app.session.revision
+    oid := app.session.orgId
+    tok := app.session.token
+    app.account.listRequest = app.account.listRequest + 1
+    request := app.account.listRequest
+    spawn (() => {
+        updated := loadAccounts(oid,tok)
+        if scope == app.session.revision && request == app.account.listRequest {
+            app.account.rows = updated
+            app.nav.tabs = accountTabTitles(app.nav.tabs,updated)
+        }
+    })()
+}
+
+export func finishAccount(app: Workspace, dialogId: string, action: string) {
+    accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+    if app.dialog.instance != dialogId { return }
+    app.dialog.kind = ""
+    app.dialog.instance = ""
+    app.dialog.payload = ""
+    app.dialog.busy = false
+    if action == "" { return }
+    refreshAccounts(app)
+    app.account.routeKey = ""
+    if action == "removed" {
+        app.nav.recentTabs = forgetResourceTabs(app.nav.recentTabs,accountId,"",app.nav.recentScope)
+        app.nav.tabs = withoutResourceTabs(app.nav.tabs,accountId,"",app.nav.activeTab)
+        app.nav.route = pushPath("/home")
+        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,"/home","Home")
+    } else {
+        app.tools.resourceRevision = app.tools.resourceRevision + 1
+        app.nav.toast = action == "apps" ? "Apps updated" : "Credentials updated"
+    }
+}

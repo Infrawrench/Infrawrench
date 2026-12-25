@@ -1,0 +1,1857 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, trimEnd, split, join, startsWith, contains, indexOf, substring, len } from "std/str"
+import { floor, round, min, max, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted, slice } from "std/collections"
+import { compareLabels } from "std/intl"
+import {
+    appendQuery,
+    joinSubtitle,
+    labeledFieldItems,
+    listTruncatedError,
+    pathEncode,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    flyContext,
+    flyGet,
+    flyPost,
+    flyPut,
+    flyDelete,
+    flyRest,
+    flyList,
+    platformRegions
+} from "./api"
+import {
+    flyCiListTagged,
+    flyCiPreflight,
+    flyCiStart,
+    flyCiStatus,
+    flyCiTeardown
+} from "./ci_executor"
+import { formatRegion, regionOptionsFrom, staticRegionOptions } from "./regions"
+import {
+    mpgPlans,
+    mapPostgresCluster,
+    postgresStatusDot,
+    renderPostgresClusterDetail
+} from "./postgres"
+
+func maxCertificatePages() number { return 20 }
+
+func machineSizes() Json[] {
+    return [
+        Json { id: "shared-cpu-1x", cpuKind: "shared", cpus: 1, memoryMb: 256 },
+        Json { id: "shared-cpu-2x", cpuKind: "shared", cpus: 2, memoryMb: 512 },
+        Json { id: "shared-cpu-4x", cpuKind: "shared", cpus: 4, memoryMb: 1024 },
+        Json { id: "shared-cpu-8x", cpuKind: "shared", cpus: 8, memoryMb: 2048 },
+        Json { id: "performance-1x", cpuKind: "performance", cpus: 1, memoryMb: 2048 },
+        Json { id: "performance-2x", cpuKind: "performance", cpus: 2, memoryMb: 4096 },
+        Json { id: "performance-4x", cpuKind: "performance", cpus: 4, memoryMb: 8192 },
+        Json { id: "performance-8x", cpuKind: "performance", cpus: 8, memoryMb: 16384 },
+        Json { id: "performance-16x", cpuKind: "performance", cpus: 16, memoryMb: 32768 }
+    ]
+}
+
+func isMachineAction(actionId: string) bool {
+    return includes(["start", "stop", "restart", "suspend", "cordon", "uncordon"], actionId)
+}
+
+func ipTypes() Json[] {
+    return [
+        Json { id: "shared_v4", label: "Shared IPv4", description: "Free; shared with other apps" },
+        Json { id: "v4", label: "Dedicated IPv4", description: "Billed monthly" },
+        Json { id: "v6", label: "Dedicated IPv6", description: "Free" },
+        Json { id: "private_v6", label: "Private IPv6 (Flycast)", description: "Reachable only on the org's private network" },
+        Json { id: "egress_pair", label: "Static egress (IPv4 + IPv6)", description: "Fixed outbound addresses for one region" }
+    ]
+}
+
+func machineStateToDot(state: string) string {
+    if state == "started" { return "healthy" }
+    if state == "created" || state == "starting" || state == "replacing" { return "provisioning" }
+    if state == "stopping" || state == "suspended" { return "degraded" }
+    if state == "stopped" || state == "destroyed" { return "error" }
+    return "info"
+}
+
+func machineStateToDashboardVariant(state: string) string {
+    if state == "started" { return "status-healthy" }
+    if state == "stopped" || state == "destroyed" { return "status-error" }
+    return "status-degraded"
+}
+
+func externalTail(resourceId: string) string {
+    segs := split(resourceId, ":")
+    if segs.length <= 2 { return "" }
+    return join(slice(segs, 2, segs.length), ":")
+}
+
+func parseAppId(resourceId: string) Json {
+    appName := externalTail(resourceId)
+    if appName == "" {
+        return Json { ok: false, error: "Cannot parse app name from resource ID: " + resourceId }
+    }
+    return Json { ok: true, value: appName }
+}
+
+func parseClusterId(resourceId: string) Json {
+    clusterId := externalTail(resourceId)
+    if clusterId == "" {
+        return Json { ok: false, error: "Cannot parse Postgres cluster ID: " + resourceId }
+    }
+    return Json { ok: true, value: clusterId }
+}
+
+func splitChildId(resourceId: string, kind: string) Json {
+    ext := externalTail(resourceId)
+    slashIdx := indexOf(ext, "/")
+    if slashIdx <= 0 || slashIdx == len(ext) - 1 {
+        return Json { ok: false, error: "Cannot parse " + kind + " resource ID: " + resourceId }
+    }
+    return Json {
+        ok: true,
+        appName: substring(ext, 0, slashIdx),
+        childId: substring(ext, slashIdx + 1, len(ext))
+    }
+}
+
+func parseJsonList(raw: Json) Json[] {
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func parseFiniteNumber(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" { return jsonValue(null) }
+    parsed := readJson(trimmed)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+func mapApp(app: Json, accountId: string) Json {
+    name := app.text("name")
+    var fields = Json {
+        name,
+        status: app.text("status") != "" ? app.text("status") : "pending",
+        organization: app.get("organization").text("slug"),
+        machineCount: app.get("machine_count").kind() == "number" ? app.num("machine_count") : 0,
+        volumeCount: app.get("volume_count").kind() == "number" ? app.num("volume_count") : 0,
+        network: app.text("network")
+    }
+    if app.text("network_cidr") != "" {
+        fields = fields.set("networkCidr", jsonValue(app.text("network_cidr")))
+    }
+    createdAt := app.text("created_at")
+    return Json {
+        id: accountId + ":app:" + name,
+        pluginId: "fly",
+        resourceTypeId: "app",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { appName: name },
+        secretStates: [],
+        externalId: name,
+        createdAt,
+        updatedAt: createdAt != "" ? createdAt : isoFromMillis(now())
+    }
+}
+
+func mapMachine(m: Json, appName: string, accountId: string) Json {
+    mid := m.text("id")
+    mName := m.text("name")
+    cfg := m.get("config")
+    image := cfg.text("image") != "" ? cfg.text("image") : m.get("image_ref").text("repository")
+    var fields = Json {
+        name: mName,
+        state: m.text("state") != "" ? m.text("state") : "created",
+        region: m.text("region"),
+        image,
+        appName,
+        instanceId: m.text("instance_id")
+    }
+    guest := cfg.get("guest")
+    if guest.text("cpu_kind") != "" { fields = fields.set("cpuKind", jsonValue(guest.text("cpu_kind"))) }
+    if guest.get("cpus").kind() == "number" { fields = fields.set("cpus", guest.get("cpus")) }
+    if guest.get("memory_mb").kind() == "number" { fields = fields.set("memoryMb", guest.get("memory_mb")) }
+    if m.get("cordoned").kind() == "boolean" { fields = fields.set("cordoned", m.get("cordoned")) }
+    if m.text("host_status") != "" { fields = fields.set("hostStatus", jsonValue(m.text("host_status"))) }
+    nowIso := isoFromMillis(now())
+    createdAt := m.text("created_at") != "" ? m.text("created_at") : nowIso
+    updatedAt := m.text("updated_at") != "" ? m.text("updated_at") : createdAt
+    return Json {
+        id: accountId + ":machine:" + appName + "/" + mid,
+        pluginId: "fly",
+        resourceTypeId: "machine",
+        accountId,
+        displayName: mName != "" ? mName : mid,
+        fields,
+        resolvedOutputs: Json { privateIp: m.text("private_ip") },
+        secretStates: [],
+        externalId: appName + "/" + mid,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapVolume(v: Json, appName: string, accountId: string) Json {
+    vid := v.text("id")
+    vName := v.text("name")
+    encrypted := v.get("encrypted").kind() == "boolean" ? v.flag("encrypted") : true
+    var fields = Json {
+        name: vName,
+        state: v.text("state") != "" ? v.text("state") : "created",
+        sizeGb: v.get("size_gb").kind() == "number" ? v.num("size_gb") : 0,
+        region: v.text("region"),
+        encrypted,
+        attachedMachineId: v.text("attached_machine_id"),
+        appName
+    }
+    if v.text("zone") != "" { fields = fields.set("zone", jsonValue(v.text("zone"))) }
+    if v.get("auto_backup_enabled").kind() == "boolean" {
+        fields = fields.set("autoBackupEnabled", v.get("auto_backup_enabled"))
+    }
+    if v.get("snapshot_retention").kind() == "number" {
+        fields = fields.set("snapshotRetention", v.get("snapshot_retention"))
+    }
+    if v.get("bytes_used").kind() == "number" { fields = fields.set("bytesUsed", v.get("bytes_used")) }
+    if v.get("bytes_total").kind() == "number" { fields = fields.set("bytesTotal", v.get("bytes_total")) }
+    blocksVal := v.get("blocks")
+    availVal := v.get("blocks_avail")
+    blockSizeVal := v.get("block_size")
+    if blocksVal.kind() == "number" && blockSizeVal.kind() == "number" && availVal.kind() == "number" {
+        blocks := blocksVal.asNum()
+        avail := availVal.asNum()
+        blockSize := blockSizeVal.asNum()
+        if blocks > 0 && blockSize > 0 && avail <= blocks {
+            fields = fields.set("fsUsedBytes", jsonValue((blocks - avail) * blockSize))
+            fields = fields.set("fsSizeBytes", jsonValue(blocks * blockSize))
+        }
+    }
+    if v.text("host_status") != "" { fields = fields.set("hostStatus", jsonValue(v.text("host_status"))) }
+    createdAt := v.text("created_at") != "" ? v.text("created_at") : isoFromMillis(now())
+    return Json {
+        id: accountId + ":volume:" + appName + "/" + vid,
+        pluginId: "fly",
+        resourceTypeId: "volume",
+        accountId,
+        displayName: vName != "" ? vName : vid,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: appName + "/" + vid,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapCertificate(cert: Json, appName: string, accountId: string) Json {
+    hostname := cert.text("hostname") != "" ? cert.text("hostname") : cert.text("id")
+    entries := cert.rows("certificates")
+    var active = jsonValue(null)
+    for e in entries {
+        if e.text("status") == "active" {
+            active = e
+            break
+        }
+    }
+    if active.kind() != "object" && entries.length > 0 {
+        active = entries[0]
+    }
+    issued := active.kind() == "object" ? active.rows("issued") : []
+
+    var expiries: string[] = []
+    if active.kind() == "object" && active.text("expires_at") != "" {
+        expiries.push(active.text("expires_at"))
+    }
+    for iss in issued {
+        if iss.text("expires_at") != "" { expiries.push(iss.text("expires_at")) }
+    }
+    sortedExpiries := sorted(expiries, (a: string, b: string) => compareLabels(a, b))
+
+    var created = cert.text("created_at")
+    if created == "" {
+        var entryDates: string[] = []
+        for e in entries {
+            if e.text("created_at") != "" { entryDates.push(e.text("created_at")) }
+        }
+        sortedDates := sorted(entryDates, (a: string, b: string) => compareLabels(a, b))
+        if sortedDates.length > 0 { created = sortedDates[0] }
+    }
+
+    validation := cert.get("validation")
+    acmeDns := cert.get("acme_dns_configured").kind() == "boolean" ? cert.flag("acme_dns_configured") :
+        (validation.get("dns_configured").kind() == "boolean" ? validation.flag("dns_configured") : false)
+
+    var ca = ""
+    for iss in issued {
+        if iss.text("certificate_authority") != "" {
+            ca = iss.text("certificate_authority")
+            break
+        }
+    }
+    if ca == "" && active.kind() == "object" {
+        ca = active.text("issuer")
+    }
+
+    var fields = Json {
+        hostname,
+        appName,
+        status: cert.text("status"),
+        configured: cert.flag("configured"),
+        acmeDnsConfigured: acmeDns,
+        certificateAuthority: ca,
+        expires: sortedExpiries.length > 0 ? sortedExpiries[0] : "",
+        dnsProvider: cert.text("dns_provider")
+    }
+    alpnVal := cert.get("acme_alpn_configured").kind() == "boolean" ? cert.get("acme_alpn_configured") : validation.get("alpn_configured")
+    if alpnVal.kind() == "boolean" { fields = fields.set("acmeAlpnConfigured", alpnVal) }
+    httpVal := cert.get("acme_http_configured").kind() == "boolean" ? cert.get("acme_http_configured") : validation.get("http_configured")
+    if httpVal.kind() == "boolean" { fields = fields.set("acmeHttpConfigured", httpVal) }
+    ownerVal := cert.get("ownership_txt_configured").kind() == "boolean" ? cert.get("ownership_txt_configured") : validation.get("ownership_txt_configured")
+    if ownerVal.kind() == "boolean" { fields = fields.set("ownershipTxtConfigured", ownerVal) }
+    if active.kind() == "object" && active.text("source") != "" {
+        fields = fields.set("source", jsonValue(active.text("source")))
+    } else if cert.flag("has_custom_certificate") || cert.flag("has_fly_certificate") {
+        fields = fields.set("source", jsonValue(cert.flag("has_custom_certificate") ? "custom" : "fly"))
+    }
+    var errList: string[] = []
+    for ve in cert.rows("validation_errors") {
+        msg := ve.text("message") != "" ? ve.text("message") : ve.text("code")
+        if msg != "" { errList.push(msg) }
+    }
+    if errList.length > 0 {
+        fields = fields.set("validationErrors", jsonValue(join(errList, "; ")))
+    }
+    updatedAt := cert.text("updated_at") != "" ? cert.text("updated_at") : (created != "" ? created : isoFromMillis(now()))
+    return Json {
+        id: accountId + ":certificate:" + appName + "/" + hostname,
+        pluginId: "fly",
+        resourceTypeId: "certificate",
+        accountId,
+        displayName: hostname,
+        fields,
+        resolvedOutputs: Json { hostname },
+        secretStates: [],
+        externalId: appName + "/" + hostname,
+        parentResourceId: accountId + ":app:" + appName,
+        createdAt: created,
+        updatedAt
+    }
+}
+
+func mapIpAllocation(ip: Json, appName: string, accountId: string) Json {
+    address := ip.text("ip")
+    isPrivate := ip.get("network").present() && ip.get("network").kind() != "null"
+    isV6 := contains(address, ":")
+    ipType := isPrivate ? "private_v6" :
+        ip.flag("egress") ? (isV6 ? "egress_v6" : "egress_v4") :
+        ip.flag("shared") ? "shared_v4" :
+        (isV6 ? "v6" : "v4")
+    var fields = Json {
+        address,
+        appName,
+        "type": ipType,
+        region: ip.text("region"),
+        network: ip.get("network").text("name"),
+        shared: ip.flag("shared"),
+        egress: ip.flag("egress"),
+        "private": isPrivate
+    }
+    if ip.text("service_name") != "" { fields = fields.set("serviceName", jsonValue(ip.text("service_name"))) }
+    if ip.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(ip.text("created_at"))) }
+    createdAt := ip.text("created_at") != "" ? ip.text("created_at") : isoFromMillis(now())
+    return Json {
+        id: accountId + ":ip-allocation:" + appName + "/" + address,
+        pluginId: "fly",
+        resourceTypeId: "ip-allocation",
+        accountId,
+        displayName: address,
+        fields,
+        resolvedOutputs: Json { address },
+        secretStates: [],
+        externalId: appName + "/" + address,
+        parentResourceId: accountId + ":app:" + appName,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapSecret(sec: Json, appName: string, accountId: string) Json {
+    name := sec.text("name")
+    var fields = Json { name, appName }
+    if sec.text("digest") != "" { fields = fields.set("digest", jsonValue(sec.text("digest"))) }
+    if sec.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(sec.text("created_at"))) }
+    if sec.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(sec.text("updated_at"))) }
+    createdAt := sec.text("created_at") != "" ? sec.text("created_at") : isoFromMillis(now())
+    updatedAt := sec.text("updated_at") != "" ? sec.text("updated_at") : createdAt
+    return Json {
+        id: accountId + ":app-secret:" + appName + "/" + name,
+        pluginId: "fly",
+        resourceTypeId: "app-secret",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { secretName: name },
+        secretStates: [],
+        externalId: appName + "/" + name,
+        parentResourceId: accountId + ":app:" + appName,
+        createdAt,
+        updatedAt
+    }
+}
+
+func renderDetailInner(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "app" {
+        var items: Json[] = [
+            Json { key: "Name", value: fields.text("name") },
+            Json { key: "Status", value: fields.text("status") },
+            Json { key: "Organization", value: fields.text("organization") },
+            Json { key: "Machines", value: "" + (fields.get("machineCount").kind() == "number" ? fields.num("machineCount") : 0) },
+            Json { key: "Volumes", value: "" + (fields.get("volumeCount").kind() == "number" ? fields.num("volumeCount") : 0) }
+        ]
+        if fields.text("network") != "" { items.push(Json { key: "Network", value: fields.text("network") }) }
+        if fields.text("networkCidr") != "" { items.push(Json { key: "Network CIDR", value: fields.text("networkCidr") }) }
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle(["app", fields.text("organization")]),
+            status: Json {
+                kind: "status-dot",
+                status: fields.text("status") == "deployed" ? "healthy" : "degraded"
+            },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Overview",
+                    children: [Json { kind: "key-value-list", items }]
+                }
+            ],
+            headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }],
+            logs: Json { defaultTailLines: 100 }
+        }
+    }
+
+    if rtId == "machine" {
+        state := fields.text("state") != "" ? fields.text("state") : "unknown"
+        cordoned := fields.flag("cordoned")
+        var lifecycleActions: Json[] = []
+        if state == "started" {
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: "Restart",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "restart",
+                    confirmMessage: "Restart this machine? In-flight requests to it will be dropped.",
+                    successMessage: "Restart requested."
+                }
+            })
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: "Suspend",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "suspend",
+                    confirmMessage: "Suspend this machine? Its memory is snapshotted so the next start can resume instead of cold-booting.",
+                    successMessage: "Suspend requested."
+                }
+            })
+            var cordonAct = Json {
+                "type": "plugin-action",
+                actionId: cordoned ? "uncordon" : "cordon",
+                successMessage: cordoned ? "Services re-enabled." : "Machine cordoned."
+            }
+            if !cordoned {
+                cordonAct = cordonAct.set("confirmMessage", jsonValue("Cordon this machine? The Fly Proxy stops routing requests to it until it is uncordoned."))
+            }
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: cordoned ? "Uncordon" : "Cordon",
+                action: cordonAct
+            })
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: "Stop",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "stop",
+                    confirmMessage: "Stop this machine? Compute billing stops while it is stopped; rootfs storage keeps billing.",
+                    successMessage: "Stop requested."
+                },
+                variant: "danger"
+            })
+        } else if state == "stopped" || state == "suspended" {
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: "Start",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "start",
+                    successMessage: "Start requested."
+                }
+            })
+        }
+
+        compute := fields.get("cpus").present() && fields.text("cpus") != "" ?
+            fields.text("cpus") + " " + fields.text("cpuKind") + " vCPU, " + (fields.get("memoryMb").present() ? fields.text("memoryMb") : "?") + " MB" :
+            ""
+        var items: Json[] = []
+        if fields.text("name") != "" { items.push(Json { key: "Name", value: fields.text("name") }) }
+        items.push(Json { key: "State", value: state })
+        items.push(Json { key: "Region", value: formatRegion(fields.text("region")) })
+        if fields.text("image") != "" { items.push(Json { key: "Image", value: fields.text("image") }) }
+        if compute != "" { items.push(Json { key: "Compute", value: compute }) }
+        items.push(Json { key: "App", value: fields.text("appName") })
+        if fields.text("instanceId") != "" { items.push(Json { key: "Instance ID", value: fields.text("instanceId") }) }
+        privIp := resource.get("resolvedOutputs").text("privateIp")
+        if privIp != "" { items.push(Json { key: "Private IP", value: privIp }) }
+        if cordoned { items.push(Json { key: "Cordoned", value: "Yes (not receiving traffic)" }) }
+        if fields.text("hostStatus") != "" && fields.text("hostStatus") != "ok" {
+            items.push(Json { key: "Host Status", value: fields.text("hostStatus") })
+        }
+
+        var headerActions: Json[] = []
+        for a in lifecycleActions { headerActions.push(a) }
+        headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle(["machine", formatRegion(fields.text("region"))]),
+            status: Json { kind: "status-dot", status: machineStateToDot(state) },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [Json { kind: "key-value-list", items }]
+                }
+            ],
+            headerActions,
+            logs: Json { defaultTailLines: 100 }
+        }
+    }
+
+    if rtId == "certificate" {
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle(["certificate", fields.text("appName")]),
+            status: Json {
+                kind: "status-dot",
+                status: fields.flag("configured") ? "healthy" : "degraded"
+            },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: labeledFieldItems(fields, resourceTypes, rtId)
+                        }
+                    ]
+                }
+            ],
+            headerActions: [
+                Json {
+                    kind: "action",
+                    label: "Check DNS",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "check",
+                        successMessage: "DNS re-checked. Refresh to see the validation result."
+                    }
+                },
+                Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+            ]
+        }
+    }
+
+    if rtId == "postgres-cluster" {
+        return renderPostgresClusterDetail(resource)
+    }
+
+    if rtId == "app-secret" || rtId == "ip-allocation" {
+        isSecret := rtId == "app-secret"
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle([isSecret ? "secret" : "IP address", fields.text("appName")]),
+            status: Json { kind: "status-dot", status: "healthy" },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: labeledFieldItems(fields, resourceTypes, rtId)
+                        }
+                    ]
+                }
+            ],
+            headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+        }
+    }
+
+    var visibleFields = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            if !startsWith(k, "__") {
+                visibleFields = visibleFields.set(k, fields.get(k))
+            }
+        }
+    }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(visibleFields, resourceTypes, rtId)
+                }
+            ]
+        }
+    ]
+    snapshots := parseJsonList(fields.get("__snapshots__"))
+    if snapshots.length > 0 {
+        var snapRows: Json[] = []
+        for snap in snapshots {
+            snapRows.push(Json {
+                cells: Json {
+                    id: snap.text("id"),
+                    status: snap.text("status"),
+                    size: snap.get("size").present() ? snap.text("size") : "",
+                    created: snap.text("created_at"),
+                    retention: snap.get("retention_days").present() ? snap.text("retention_days") : ""
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Snapshots",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "id", label: "Snapshot", mono: true },
+                        Json { key: "status", label: "Status" },
+                        Json { key: "size", label: "Size (bytes)" },
+                        Json { key: "created", label: "Created" },
+                        Json { key: "retention", label: "Retention (days)" }
+                    ],
+                    rows: snapRows
+                }
+            ]
+        })
+    }
+
+    var headerActions: Json[] = []
+    if rtId == "volume" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Snapshot Now",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "snapshot",
+                successMessage: "Snapshot requested."
+            }
+        })
+    }
+    headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["volume", formatRegion(fields.text("region"))]),
+        status: Json {
+            kind: "status-dot",
+            status: fields.text("state") == "created" ? "healthy" : "error"
+        },
+        sections,
+        headerActions
+    }
+}
+
+export func createFlyClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := credentials.text("apiToken")
+    if token == "" {
+        return null
+    }
+    orgSlug := credentials.text("orgSlug") != "" ? credentials.text("orgSlug") : "personal"
+    caCert := credentials.text("caCert")
+    ctx := flyContext(token, caCert)
+    httpService := httpOf(services)
+
+    var regionCache: Json[] = []
+    var hasRegionCache = false
+
+    loadRegionOptions := (requireMpg: bool) => {
+        if !hasRegionCache {
+            res := flyGet(ctx, httpService, "/v1/platform/regions", Json {})
+            if res.flag("ok") {
+                rows := platformRegions(res.get("body"))
+                regionCache = rows.kind() == "array" ? rows.list() : []
+                hasRegionCache = true
+            }
+        }
+        if hasRegionCache {
+            opts := regionOptionsFrom(regionCache, requireMpg)
+            if opts.length > 0 { return opts }
+        }
+        return staticRegionOptions()
+    }
+
+    listApps := (accountId: string) => {
+        res := flyGet(ctx, httpService, "/v1/apps", Json { org_slug: orgSlug })
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        checked := flyList(res.get("body"), "/v1/apps", "apps")
+        if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+        var out: Json[] = []
+        for app in checked.rows("items") {
+            normalized := app.text("status") == "" ? app.set("status", jsonValue("deployed")) : app
+            out.push(mapApp(normalized, accountId))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listIpAllocationsForApp := (appName: string, accountId: string) => {
+        res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/ip_assignments", Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+        checked := flyList(res.get("body"), "/v1/apps/" + appName + "/ip_assignments", "ips")
+        if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+        var out: Json[] = []
+        for ip in checked.rows("items") {
+            out.push(mapIpAllocation(ip, appName, accountId))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    readCertificates := (appName: string) => {
+        var certs: Json[] = []
+        path := "/v1/apps/" + appName + "/certificates"
+        var cursor = ""
+        var page = 0
+        for page < maxCertificatePages() {
+            var q = Json { limit: 500 }
+            if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/certificates", q)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            data := res.get("body")
+            if data.kind() == "array" {
+                for c in data.list() { certs.push(c) }
+                return Json { ok: true, items: certs }
+            }
+            checked := flyList(data, path, "certificates")
+            if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+            for c in checked.rows("items") { certs.push(c) }
+            nextCursor := data.text("next_cursor")
+            if nextCursor == "" { return Json { ok: true, items: certs } }
+            cursor = nextCursor
+            page = page + 1
+        }
+        trunc := listTruncatedError("Fly", path, certs.length, maxCertificatePages(), 0)
+        return Json { ok: false, status: 0, error: trunc.errorMessage() }
+    }
+
+    loadOneResource := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "app" {
+            parsed := parseAppId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("value")), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapApp(res.get("body"), accountId) }
+        }
+        if typeId == "machine" {
+            parsed := splitChildId(resourceId, "machine")
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            appName := parsed.text("appName")
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/machines/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapMachine(res.get("body"), appName, accountId) }
+        }
+        if typeId == "volume" {
+            parsed := splitChildId(resourceId, "volume")
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            appName := parsed.text("appName")
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/volumes/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapVolume(res.get("body"), appName, accountId) }
+        }
+        if typeId == "certificate" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            appName := parsed.text("appName")
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/certificates/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapCertificate(res.get("body"), appName, accountId) }
+        }
+        if typeId == "app-secret" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            appName := parsed.text("appName")
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/secrets/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapSecret(res.get("body"), appName, accountId) }
+        }
+        if typeId == "postgres-cluster" {
+            parsed := parseClusterId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            res := flyGet(ctx, httpService, "/v1/postgres/" + pathEncode(parsed.text("value")), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapPostgresCluster(res.get("body").get("data"), accountId) }
+        }
+        if typeId == "ip-allocation" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            listRes := listIpAllocationsForApp(parsed.text("appName"), accountId)
+            if !listRes.flag("ok") { return Json { ok: false, error: listRes.text("error") } }
+            for item in listRes.rows("items") {
+                if item.text("id") == resourceId {
+                    return Json { ok: true, item }
+                }
+            }
+            return Json { ok: false, error: "Fly plugin: resource " + typeId + "/" + resourceId + " not found" }
+        }
+        return Json { ok: false, error: "Fly plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    fetchAppLogs := (appName: string, machineId: string, tailLines: number) => {
+        baseUrl := "https://api.fly.io/api/v1/apps/" + encodeUrlComponent(appName) + "/logs"
+        url := machineId != "" ? appendQuery(baseUrl, Json { instance: machineId }) : baseUrl
+        res := flyRest(ctx, httpService, url, "/api/v1/apps/" + appName + "/logs")
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        var attrsList: Json[] = []
+        for d in res.get("body").rows("data") {
+            attrs := d.get("attributes")
+            attrsList.push(attrs.kind() == "object" ? attrs : Json {})
+        }
+        ordered := sorted(attrsList, (a: Json, b: Json) => compareLabels(a.text("timestamp"), b.text("timestamp")))
+        var formatted: string[] = []
+        for e in ordered {
+            inst := e.text("instance") != "" ? e.text("instance") : e.get("meta").text("instance")
+            reg := e.text("region") != "" ? e.text("region") : e.get("meta").text("region")
+            level := e.text("level") != "" ? " " + e.text("level") : ""
+            line := trimEnd(e.text("timestamp") + " " + inst + "[" + reg + "]" + level + ": " + e.text("message"))
+            formatted.push(line)
+        }
+        keep := max(1, tailLines)
+        start := formatted.length > keep ? formatted.length - keep : 0
+        kept := slice(formatted, start, formatted.length)
+        text := kept.length > 0 ? join(kept, "\n") + "\n" : "No log output in the last 24 hours.\n"
+        return Json { ok: true, text }
+    }
+
+    // -------------------------------------------------------------------------
+    // Capabilities (CI, credential export, resource attachment)
+    // -------------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := flyCiPreflight(ctx, httpService, orgSlug, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := flyCiStart(ctx, httpService, orgSlug, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := flyCiStatus(ctx, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := flyCiTeardown(ctx, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := flyCiListTagged(ctx, httpService, orgSlug, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "app" || formatId != "deploy-token" {
+            return ClientReply.Err("Fly plugin: credential format \"" + formatId + "\" not supported for \"" + typeId + "\"", 0)
+        }
+        parsed := parseAppId(resourceId)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        appName := parsed.text("value")
+        res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/deploy_token", Json {}, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        tok := res.get("body").text("token")
+        return ClientReply.Ok(Json {
+            content: tok,
+            filename: appName + "-deploy-token.txt",
+            mimeType: "text/plain",
+            fields: [Json { label: "FLY_API_TOKEN", value: tok, sensitive: true }],
+            warning: "Save this token now: Fly does not show it again. Revoke it from the app's Tokens page in the Fly dashboard."
+        })
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "volume" && targetTypeId == "machine" {
+            volRes := loadOneResource(sourceTypeId, sourceResourceId, accountId)
+            if !volRes.flag("ok") { return ClientReply.Err(volRes.text("error"), 0) }
+            machRes := loadOneResource(targetTypeId, targetResourceId, accountId)
+            if !machRes.flag("ok") { return ClientReply.Err(machRes.text("error"), 0) }
+            volume := volRes.get("item")
+            machine := machRes.get("item")
+
+            volRegion := volume.get("fields").text("region")
+            machRegion := machine.get("fields").text("region")
+            if volRegion != "" && machRegion != "" && volRegion != machRegion {
+                return ClientReply.Err("Volume region " + volRegion + " does not match machine region " + machRegion + ". Volumes must be in the same region as the machine.", 0)
+            }
+            machParts := splitChildId(machine.text("id"), "machine")
+            if !machParts.flag("ok") { return ClientReply.Err(machParts.text("error"), 0) }
+            volParts := splitChildId(volume.text("id"), "volume")
+            if !volParts.flag("ok") { return ClientReply.Err(volParts.text("error"), 0) }
+            if volParts.text("appName") != machParts.text("appName") {
+                return ClientReply.Err("Volume app " + volParts.text("appName") + " does not match machine app " + machParts.text("appName") + ". Volumes can only mount on machines of the same app.", 0)
+            }
+
+            machinePath := "/v1/apps/" + pathEncode(machParts.text("appName")) + "/machines/" + pathEncode(machParts.text("childId"))
+            curRes := flyGet(ctx, httpService, machinePath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            config := curRes.get("body").get("config").kind() == "object" ? curRes.get("body").get("config") : Json {}
+            existingMounts := config.rows("mounts")
+            for m in existingMounts {
+                if m.text("volume") == volParts.text("childId") { return ClientReply.Void }
+            }
+            if existingMounts.length > 0 {
+                mounted := existingMounts[0]
+                mLabel := mounted.text("volume") != "" ? mounted.text("volume") : (mounted.text("name") != "" ? mounted.text("name") : "a volume")
+                return ClientReply.Err("Machine " + machParts.text("childId") + " already mounts " + mLabel + ". A Fly Machine can mount at most one volume, and updating it cannot change which.", 0)
+            }
+            volName := volume.get("fields").text("name") != "" ? volume.get("fields").text("name") : "data"
+            newMounts := [Json { volume: volParts.text("childId"), path: "/mnt/" + volName }]
+            updRes := flyPost(ctx, httpService, machinePath, Json {}, Json { config: config.set("mounts", jsonValue(newMounts)) })
+            if !updRes.flag("ok") { return ClientReply.Err(updRes.text("error"), updRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        if sourceTypeId == "postgres-cluster" && targetTypeId == "app" {
+            clusterId := externalTail(sourceResourceId)
+            appName := externalTail(targetResourceId)
+            if clusterId == "" || appName == "" {
+                return ClientReply.Err("Cannot determine the Postgres cluster or app to attach", 0)
+            }
+            res := flyPost(ctx, httpService, "/v1/postgres/" + pathEncode(clusterId) + "/attachments", Json {}, Json { app_name: appName })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Fly plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    // -------------------------------------------------------------------------
+    // Core CRUD & Listing
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "app" {
+            res := listApps(accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "postgres-cluster" {
+            res := flyGet(ctx, httpService, "/v1/postgres", Json { org_slug: orgSlug })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            checked := flyList(res.get("body"), "/v1/postgres", "data")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for c in checked.rows("items") { out.push(mapPostgresCluster(c, accountId)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if !includes(["machine", "volume", "certificate", "ip-allocation", "app-secret"], typeId) {
+            return ClientReply.Err("Fly plugin: unknown resource type \"" + typeId + "\"", 0)
+        }
+
+        appsRes := listApps(accountId)
+        if !appsRes.flag("ok") { return ClientReply.Err(appsRes.text("error"), 0) }
+        var out: Json[] = []
+        for app in appsRes.rows("items") {
+            appName := app.get("fields").text("name")
+            if typeId == "machine" {
+                res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/machines", Json {})
+                if !res.flag("ok") {
+                    if res.num("status") == 404 { continue }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                checked := flyList(res.get("body"), "/v1/apps/" + appName + "/machines", "")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                for m in checked.rows("items") { out.push(mapMachine(m, appName, accountId)) }
+            } else if typeId == "volume" {
+                res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/volumes", Json {})
+                if !res.flag("ok") {
+                    if res.num("status") == 404 { continue }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                checked := flyList(res.get("body"), "/v1/apps/" + appName + "/volumes", "")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                for v in checked.rows("items") { out.push(mapVolume(v, appName, accountId)) }
+            } else if typeId == "certificate" {
+                res := readCertificates(appName)
+                if !res.flag("ok") {
+                    if res.num("status") == 404 { continue }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                for c in res.rows("items") { out.push(mapCertificate(c, appName, accountId)) }
+            } else if typeId == "ip-allocation" {
+                res := listIpAllocationsForApp(appName, accountId)
+                if !res.flag("ok") {
+                    if res.num("status") == 404 { continue }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                for ip in res.rows("items") { out.push(ip) }
+            } else if typeId == "app-secret" {
+                res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/secrets", Json {})
+                if !res.flag("ok") {
+                    if res.num("status") == 404 { continue }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                checked := flyList(res.get("body"), "/v1/apps/" + appName + "/secrets", "secrets")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                for sec in checked.rows("items") { out.push(mapSecret(sec, appName, accountId)) }
+            }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOneResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "machine" {
+            parsed := splitChildId(resourceId, "machine")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/machines/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            if outputKey == "privateIp" { return ClientReply.Ok(jsonValue(res.get("body").text("private_ip"))) }
+            return ClientReply.Err("Fly plugin: unknown output \"" + outputKey + "\" for machine", 0)
+        }
+        if typeId == "app" && outputKey == "appName" {
+            segs := split(resourceId, ":")
+            return ClientReply.Ok(jsonValue(segs.length > 0 ? segs[segs.length - 1] : ""))
+        }
+        if typeId == "certificate" && outputKey == "hostname" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(parsed.text("childId")))
+        }
+        if typeId == "ip-allocation" && outputKey == "address" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(parsed.text("childId")))
+        }
+        if typeId == "app-secret" && outputKey == "secretName" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(parsed.text("childId")))
+        }
+        if typeId == "postgres-cluster" {
+            one := loadOneResource(typeId, resourceId, accountId)
+            if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+            val := one.get("item").get("resolvedOutputs").get(outputKey)
+            if val.exists() && val.present() { return ClientReply.Ok(jsonValue(val.asText())) }
+        }
+        return ClientReply.Err("Fly plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+
+        makeAppPicker := (desc: string) => {
+            var out: Json[] = []
+            if parentResourceId == "" {
+                out.push(Json {
+                    key: "appName",
+                    label: "App",
+                    kind: "resource-picker",
+                    required: true,
+                    description: desc,
+                    associationSources: [
+                        Json { pluginId: "fly", resourceTypeId: "app", outputKey: "appName" }
+                    ]
+                })
+            }
+            return out
+        }
+
+        if typeId == "app" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "App Name", kind: "text", required: true },
+                    Json {
+                        key: "network",
+                        label: "Private Network",
+                        kind: "text",
+                        required: false,
+                        description: "Optional private network name for segmenting this app"
+                    }
+                ]
+            })
+        }
+        if typeId == "machine" {
+            regions := loadRegionOptions(false)
+            var sizeOpts: Json[] = []
+            for s in machineSizes() {
+                sizeOpts.push(Json {
+                    id: s.text("id"),
+                    label: s.text("id"),
+                    description: "" + s.num("cpus") + " " + s.text("cpuKind") + " vCPU, " + s.num("memoryMb") + " MB"
+                })
+            }
+            var fields: Json[] = []
+            for f in makeAppPicker("Fly app to create the machine in") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Machine Name", kind: "text", required: false })
+            fields.push(Json { key: "region", label: "Region", kind: "region-picker", required: true, regions, defaultValue: "iad" })
+            fields.push(Json { key: "image", label: "Docker Image", kind: "text", required: true, description: "e.g. registry.fly.io/my-app:latest or nginx:alpine" })
+            fields.push(Json { key: "size", label: "Size", kind: "select", required: true, defaultValue: "shared-cpu-1x", options: sizeOpts })
+            fields.push(Json { key: "memoryMb", label: "Memory (MB)", kind: "number", required: false, description: "Override the preset's memory, in 256 MB steps. Leave blank for the preset default.", minValue: 256 })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "volume" {
+            regions := loadRegionOptions(false)
+            var fields: Json[] = []
+            for f in makeAppPicker("Fly app the volume belongs to") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Volume Name", kind: "text", required: true })
+            fields.push(Json { key: "region", label: "Region", kind: "region-picker", required: true, regions, defaultValue: "iad" })
+            fields.push(Json { key: "sizeGb", label: "Size (GB)", kind: "number", required: true, defaultValue: "1", minValue: 1, maxValue: 500 })
+            fields.push(Json {
+                key: "autoBackupEnabled",
+                label: "Automatic Snapshots",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Enabled (daily)" },
+                    Json { id: "false", label: "Disabled" }
+                ]
+            })
+            fields.push(Json { key: "snapshotRetention", label: "Snapshot Retention (days)", kind: "number", required: false, defaultValue: "5", minValue: 1, maxValue: 60 })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "certificate" {
+            var fields: Json[] = []
+            for f in makeAppPicker("Fly app to request the certificate for") { fields.push(f) }
+            fields.push(Json {
+                key: "hostname",
+                label: "Hostname",
+                kind: "text",
+                required: true,
+                description: "A custom domain pointed at the app, e.g. www.example.com"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "ip-allocation" {
+            regions := loadRegionOptions(false)
+            var fields: Json[] = []
+            for f in makeAppPicker("Fly app to assign the address to") { fields.push(f) }
+            fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "shared_v4", options: ipTypes() })
+            fields.push(Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: false,
+                regions,
+                description: "Static egress addresses are allocated per region",
+                showWhen: Json { fieldKey: "type", fieldValues: ["egress_pair"] }
+            })
+            fields.push(Json {
+                key: "network",
+                label: "Private Network",
+                kind: "text",
+                required: false,
+                description: "Custom 6PN network for a Flycast address. Leave blank for the default.",
+                showWhen: Json { fieldKey: "type", fieldValues: ["private_v6"] }
+            })
+            fields.push(Json {
+                key: "serviceName",
+                label: "Service Name",
+                kind: "text",
+                required: false,
+                description: "Optional: bind the address to one service of the app"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "app-secret" {
+            var fields: Json[] = []
+            for f in makeAppPicker("Fly app the secret belongs to") { fields.push(f) }
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                description: "Exposed to Machines as an environment variable of the same name, e.g. DATABASE_URL"
+            })
+            fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "postgres-cluster" {
+            regions := loadRegionOptions(true)
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Cluster Name", kind: "text", required: false, description: "Leave blank to have Fly generate one" },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions, defaultValue: "iad" },
+                    Json { key: "plan", label: "Plan", kind: "select", required: true, defaultValue: "basic", options: mpgPlans(), description: "Selects CPU, memory, and high-availability sizing" },
+                    Json {
+                        key: "pgMajorVersion",
+                        label: "Postgres Version",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "17",
+                        options: [
+                            Json { id: "17", label: "Postgres 17" },
+                            Json { id: "16", label: "Postgres 16" }
+                        ]
+                    },
+                    Json { key: "diskSizeGb", label: "Disk (GB)", kind: "number", required: false, defaultValue: "10", minValue: 10, maxValue: 1000 },
+                    Json {
+                        key: "poolMode",
+                        label: "Pooler Mode",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "transaction",
+                        options: [
+                            Json { id: "transaction", label: "Transaction" },
+                            Json { id: "session", label: "Session" }
+                        ]
+                    },
+                    Json {
+                        key: "postgisEnabled",
+                        label: "PostGIS",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Disabled" },
+                            Json { id: "true", label: "Enabled" }
+                        ]
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("No create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "app" {
+            appName := fields.text("name")
+            var body = Json { app_name: appName, org_slug: orgSlug }
+            if fields.text("network") != "" { body = body.set("network", jsonValue(fields.text("network"))) }
+            createRes := flyPost(ctx, httpService, "/v1/apps", Json {}, body)
+            if !createRes.flag("ok") { return ClientReply.Err(createRes.text("error"), createRes.num("status")) }
+            appRes := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName), Json {})
+            if !appRes.flag("ok") { return ClientReply.Err(appRes.text("error"), appRes.num("status")) }
+            return ClientReply.Ok(mapApp(appRes.get("body"), accountId))
+        }
+        if typeId == "postgres-cluster" {
+            var body = Json {
+                org_slug: orgSlug,
+                region: fields.text("region"),
+                plan: fields.text("plan") != "" ? fields.text("plan") : "basic"
+            }
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("pgMajorVersion") != "" { body = body.set("pg_major_version", jsonValue(fields.text("pgMajorVersion"))) }
+            diskVal := parseFiniteNumber(fields.text("diskSizeGb"))
+            if diskVal.kind() == "number" { body = body.set("disk_size_gb", diskVal) }
+            if fields.text("poolMode") != "" { body = body.set("pool_mode", jsonValue(fields.text("poolMode"))) }
+            if fields.text("postgisEnabled") != "" { body = body.set("postgis_enabled", jsonValue(fields.text("postgisEnabled") == "true")) }
+            res := flyPost(ctx, httpService, "/v1/postgres", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPostgresCluster(res.get("body").get("data"), accountId))
+        }
+
+        parentAppName := parentResourceId != "" ? externalTail(parentResourceId) : ""
+        appName := fields.text("appName") != "" ? fields.text("appName") : parentAppName
+
+        if typeId == "machine" {
+            if appName == "" { return ClientReply.Err("Fly plugin: appName is required to create a machine", 0) }
+            var config = Json {}
+            if fields.get("image").exists() { config = config.set("image", jsonValue(fields.text("image"))) }
+            sizeId := fields.text("size")
+            for s in machineSizes() {
+                if s.text("id") == sizeId {
+                    memVal := parseFiniteNumber(fields.text("memoryMb"))
+                    memMb := memVal.kind() == "number" && memVal.asNum() > 0 ? memVal.asNum() : s.num("memoryMb")
+                    config = config.set("guest", Json {
+                        cpu_kind: s.text("cpuKind"),
+                        cpus: s.num("cpus"),
+                        memory_mb: memMb
+                    })
+                    break
+                }
+            }
+            var body = Json { region: fields.text("region"), config }
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/machines", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapMachine(res.get("body"), appName, accountId))
+        }
+        if typeId == "volume" {
+            if appName == "" { return ClientReply.Err("Fly plugin: appName is required to create a volume", 0) }
+            sizeNum := parseFiniteNumber(fields.text("sizeGb"))
+            sizeGb := sizeNum.kind() == "number" ? sizeNum.asNum() : 1
+            var body = Json {
+                name: fields.text("name"),
+                region: fields.text("region"),
+                size_gb: sizeGb
+            }
+            if fields.text("autoBackupEnabled") != "" {
+                body = body.set("auto_backup_enabled", jsonValue(fields.text("autoBackupEnabled") == "true"))
+            }
+            retVal := parseFiniteNumber(fields.text("snapshotRetention"))
+            if retVal.kind() == "number" {
+                body = body.set("snapshot_retention", retVal)
+            }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/volumes", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("body")
+            nowIso := isoFromMillis(now())
+            vid := data.text("id")
+            vName := data.text("name") != "" ? data.text("name") : fields.text("name")
+            vSize := data.get("size_gb").kind() == "number" ? data.num("size_gb") : sizeGb
+            return ClientReply.Ok(Json {
+                id: accountId + ":volume:" + appName + "/" + vid,
+                pluginId: "fly",
+                resourceTypeId: "volume",
+                accountId,
+                displayName: vName,
+                fields: Json {
+                    name: vName,
+                    state: data.text("state") != "" ? data.text("state") : "created",
+                    sizeGb: vSize,
+                    region: data.text("region") != "" ? data.text("region") : fields.text("region"),
+                    encrypted: data.get("encrypted").kind() == "boolean" && data.flag("encrypted"),
+                    attachedMachineId: "",
+                    appName
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: appName + "/" + vid,
+                parentResourceId: accountId + ":app:" + appName,
+                createdAt: data.text("created_at") != "" ? data.text("created_at") : nowIso,
+                updatedAt: nowIso
+            })
+        }
+        if typeId == "certificate" {
+            hostname := fields.text("hostname")
+            if appName == "" { return ClientReply.Err("Fly plugin: appName is required to create a certificate", 0) }
+            if hostname == "" { return ClientReply.Err("Fly plugin: hostname is required to create a certificate", 0) }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/certificates/acme", Json {}, Json { hostname })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapCertificate(res.get("body"), appName, accountId))
+        }
+        if typeId == "ip-allocation" {
+            if appName == "" { return ClientReply.Err("Fly plugin: appName is required to assign an IP", 0) }
+            ipType := fields.text("type") != "" ? fields.text("type") : "shared_v4"
+            var body = Json { "type": ipType, org_slug: orgSlug }
+            if fields.text("region") != "" && startsWith(ipType, "egress") {
+                body = body.set("region", jsonValue(fields.text("region")))
+            }
+            if fields.text("network") != "" && ipType == "private_v6" {
+                body = body.set("network", jsonValue(fields.text("network")))
+            }
+            if fields.text("serviceName") != "" {
+                body = body.set("service_name", jsonValue(fields.text("serviceName")))
+            }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/ip_assignments", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("body")
+            ipAddr := data.text("ip") != "" ? data.text("ip") : (data.get("ip_pair").text("v4") != "" ? data.get("ip_pair").text("v4") : data.get("ip_pair").text("v6"))
+            return ClientReply.Ok(mapIpAllocation(data.set("ip", jsonValue(ipAddr)), appName, accountId))
+        }
+        if typeId == "app-secret" {
+            name := fields.text("name")
+            if appName == "" { return ClientReply.Err("Fly plugin: appName is required to create a secret", 0) }
+            if name == "" { return ClientReply.Err("Fly plugin: name is required to create a secret", 0) }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/secrets/" + pathEncode(name), Json {}, Json { value: fields.text("value") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("body")
+            secObj := data.text("name") == "" ? data.set("name", jsonValue(name)) : data
+            return ClientReply.Ok(mapSecret(secObj, appName, accountId))
+        }
+        return ClientReply.Err("Fly plugin: createResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        if typeId == "volume" {
+            parsed := splitChildId(resourceId, "volume")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            appSeg := pathEncode(parsed.text("appName"))
+            volId := parsed.text("childId")
+            volSeg := pathEncode(volId)
+            if fields.get("sizeGb").exists() && fields.text("sizeGb") != "" {
+                curRes := flyGet(ctx, httpService, "/v1/apps/" + appSeg + "/volumes/" + volSeg, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curSize := curRes.get("body").get("size_gb").kind() == "number" ? curRes.get("body").num("size_gb") : 0
+                targetVal := parseFiniteNumber(fields.text("sizeGb"))
+                if targetVal.kind() != "number" || targetVal.asNum() < curSize {
+                    return ClientReply.Err("Fly volumes can only grow: " + volId + " is " + curRes.get("body").text("size_gb") + " GB.", 0)
+                }
+                if targetVal.asNum() > curSize {
+                    extRes := flyPut(ctx, httpService, "/v1/apps/" + appSeg + "/volumes/" + volSeg + "/extend", Json {}, Json { size_gb: targetVal.asNum() })
+                    if !extRes.flag("ok") { return ClientReply.Err(extRes.text("error"), extRes.num("status")) }
+                }
+            }
+            var settings = Json {}
+            if fields.get("autoBackupEnabled").exists() {
+                settings = settings.set("auto_backup_enabled", jsonValue(fields.text("autoBackupEnabled") == "true"))
+            }
+            if fields.get("snapshotRetention").exists() && fields.text("snapshotRetention") != "" {
+                retVal := parseFiniteNumber(fields.text("snapshotRetention"))
+                if retVal.kind() == "number" {
+                    settings = settings.set("snapshot_retention", retVal)
+                }
+            }
+            if settings.keys().length > 0 {
+                updRes := flyPut(ctx, httpService, "/v1/apps/" + appSeg + "/volumes/" + volSeg, Json {}, settings)
+                if !updRes.flag("ok") { return ClientReply.Err(updRes.text("error"), updRes.num("status")) }
+            }
+            one := loadOneResource(typeId, resourceId, accountId)
+            if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+            return ClientReply.Ok(one.get("item"))
+        }
+        if typeId == "app-secret" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            if fields.text("value") != "" {
+                res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/secrets/" + pathEncode(parsed.text("childId")), Json {}, Json { value: fields.text("value") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            one := loadOneResource(typeId, resourceId, accountId)
+            if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+            return ClientReply.Ok(one.get("item"))
+        }
+        return ClientReply.Err("Fly plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        if typeId == "app" {
+            parsed := parseAppId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("value")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "machine" {
+            parsed := splitChildId(resourceId, "machine")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/machines/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" {
+            parsed := splitChildId(resourceId, "volume")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/volumes/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "certificate" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/certificates/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ip-allocation" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/ip_assignments/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "app-secret" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/secrets/" + pathEncode(parsed.text("childId")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "postgres-cluster" {
+            parsed := parseClusterId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyDelete(ctx, httpService, "/v1/postgres/" + pathEncode(parsed.text("value")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Fly plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+
+        if typeId == "machine" && isMachineAction(actionId) {
+            parsed := splitChildId(resourceId, "machine")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/machines/" + pathEncode(parsed.text("childId")) + "/" + actionId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" && actionId == "snapshot" {
+            parsed := splitChildId(resourceId, "volume")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/volumes/" + pathEncode(parsed.text("childId")) + "/snapshots", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "certificate" && actionId == "check" {
+            parsed := splitChildId(resourceId, "Fly child")
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/certificates/" + pathEncode(parsed.text("childId")) + "/check", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "postgres-cluster" && actionId == "backup" {
+            parsed := parseClusterId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := flyPost(ctx, httpService, "/v1/postgres/" + pathEncode(parsed.text("value")) + "/backups", Json {}, Json { "type": "full" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Fly plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+        params := options.kind() == "object" ? options : Json {}
+        tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+
+        if typeId == "app" {
+            parsed := parseAppId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := fetchAppLogs(parsed.text("value"), "", tailLines)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { text: res.text("text"), containers: ["logs"], activeContainer: "logs" })
+        }
+        if typeId != "machine" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        parsed := splitChildId(resourceId, "machine")
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        appName := parsed.text("appName")
+        machineId := parsed.text("childId")
+        if params.text("container") != "events" {
+            res := fetchAppLogs(appName, machineId, tailLines)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { text: res.text("text"), containers: ["logs", "events"], activeContainer: "logs" })
+        }
+        rawLimit := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 50
+        limit := min(max(rawLimit, 1), 50)
+        res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(appName) + "/machines/" + pathEncode(machineId) + "/events", Json { limit })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        rawEvents := res.get("body").kind() == "array" ? res.get("body").list() : []
+        ordered := sorted(rawEvents, (a: Json, b: Json) => {
+            at := a.get("timestamp").kind() == "number" ? a.num("timestamp") : 0
+            bt := b.get("timestamp").kind() == "number" ? b.num("timestamp") : 0
+            return at - bt
+        })
+        var lines: string[] = []
+        for e in ordered {
+            timeVal := e.get("timestamp").kind() == "number" && e.num("timestamp") != 0 ? isoFromMillis(e.num("timestamp")) : "?"
+            exitEv := e.get("request").get("exit_event")
+            exitNote := exitEv.kind() == "object" && exitEv.get("exit_code").present() ? "  exit_code=" + exitEv.text("exit_code") : ""
+            evType := e.text("type") != "" ? e.text("type") : "event"
+            evSource := e.text("source") != "" ? e.text("source") : "?"
+            lines.push(timeVal + "  " + evType + "  " + e.text("status") + "  (" + evSource + ")" + exitNote)
+        }
+        text := lines.length > 0 ? join(lines, "\n") + "\n" : "No events recorded for this machine yet.\n"
+        return ClientReply.Ok(Json { text, containers: ["logs", "events"], activeContainer: "events" })
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        var nextFields = fields
+
+        if rtId == "volume" {
+            parsed := splitChildId(resource.text("id"), "volume")
+            if parsed.flag("ok") {
+                res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(parsed.text("appName")) + "/volumes/" + pathEncode(parsed.text("childId")) + "/snapshots", Json {})
+                if res.flag("ok") && res.get("body").kind() == "array" {
+                    nextFields = nextFields.set("__snapshots__", jsonValue(res.get("body").encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", nextFields))
+        }
+        if rtId == "postgres-cluster" {
+            if fields.text("status") == "ready" {
+                clusterSeg := pathEncode(resource.text("externalId"))
+                dbRes := flyGet(ctx, httpService, "/v1/postgres/" + clusterSeg + "/databases", Json {})
+                if dbRes.flag("ok") && dbRes.get("body").get("data").kind() == "array" {
+                    nextFields = nextFields.set("__databases__", jsonValue(dbRes.get("body").get("data").encode()))
+                }
+                userRes := flyGet(ctx, httpService, "/v1/postgres/" + clusterSeg + "/users", Json {})
+                if userRes.flag("ok") && userRes.get("body").get("data").kind() == "array" {
+                    nextFields = nextFields.set("__users__", jsonValue(userRes.get("body").get("data").encode()))
+                }
+                bkRes := flyGet(ctx, httpService, "/v1/postgres/" + clusterSeg + "/backups", Json {})
+                if bkRes.flag("ok") && bkRes.get("body").get("data").kind() == "array" {
+                    nextFields = nextFields.set("__backups__", jsonValue(bkRes.get("body").get("data").encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", nextFields))
+        }
+        return ClientReply.Ok(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+
+        one := loadOneResource(resourceTypeId, resourceId, accountId)
+        if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+        f := one.get("item").get("fields")
+
+        if resourceTypeId == "app" {
+            st := f.text("status") != "" ? f.text("status") : "unknown"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant: st == "deployed" ? "status-healthy" : "status-degraded" },
+                Json { label: "Machines", value: "" + (f.get("machineCount").kind() == "number" ? f.num("machineCount") : 0) },
+                Json { label: "Volumes", value: "" + (f.get("volumeCount").kind() == "number" ? f.num("volumeCount") : 0) }
+            ]))
+        }
+        if resourceTypeId == "machine" {
+            st := f.text("state") != "" ? f.text("state") : "unknown"
+            var stats: Json[] = [
+                Json { label: "State", value: st, variant: machineStateToDashboardVariant(st) },
+                Json { label: "Region", value: formatRegion(f.text("region")) }
+            ]
+            if f.text("image") != "" { stats.push(Json { label: "Image", value: f.text("image") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if resourceTypeId == "volume" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Size", value: f.text("sizeGb") + " GB" },
+                Json { label: "Region", value: formatRegion(f.text("region")) },
+                Json { label: "State", value: f.text("state") != "" ? f.text("state") : "unknown" }
+            ]))
+        }
+        if resourceTypeId == "certificate" {
+            var stats: Json[] = [
+                Json { label: "Hostname", value: f.text("hostname") },
+                Json { label: "Configured", value: f.flag("configured") ? "Yes" : "No" }
+            ]
+            if f.text("expires") != "" { stats.push(Json { label: "Expires", value: f.text("expires") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if resourceTypeId == "postgres-cluster" {
+            st := f.text("status") != "" ? f.text("status") : "unknown"
+            dot := postgresStatusDot(st)
+            variant := dot == "healthy" ? "status-healthy" : (dot == "error" ? "status-error" : "status-degraded")
+            var stats: Json[] = [Json { label: "Status", value: st, variant }]
+            if f.text("plan") != "" { stats.push(Json { label: "Plan", value: f.text("plan") }) }
+            if f.text("region") != "" { stats.push(Json { label: "Region", value: formatRegion(f.text("region")) }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if resourceTypeId == "ip-allocation" {
+            var stats: Json[] = [Json { label: "Address", value: f.text("address") }]
+            if f.text("type") != "" { stats.push(Json { label: "Type", value: f.text("type") }) }
+            if f.text("region") != "" { stats.push(Json { label: "Region", value: formatRegion(f.text("region")) }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+        if resourceTypeId != "machine" && resourceTypeId != "app" && resourceTypeId != "volume" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        one := loadOneResource(resourceTypeId, resourceId, accountId)
+        if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+        resource := one.get("item")
+        appName := resourceTypeId == "app" ? resource.get("fields").text("name") : resource.get("fields").text("appName")
+        if appName == "" { return ClientReply.Ok(jsonValue([])) }
+
+        nowMs := now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 3600000
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+        startSec := floor(startMs / 1000)
+        endSec := floor(endMs / 1000)
+        basePromUrl := "https://api.fly.io/prometheus/" + encodeUrlComponent(orgSlug) + "/api/v1/query_range"
+        errPath := "/prometheus/" + orgSlug + "/api/v1/query_range"
+
+        fetchPromql := (query: string, label: string, unit: string) => {
+            url := appendQuery(basePromUrl, Json { query, start: startSec, end: endSec, step: "60s" })
+            res := flyRest(ctx, httpService, url, errPath)
+            if !res.flag("ok") { return jsonValue(null) }
+            totals := dict<number>()
+            seenTs := dict<bool>()
+            var tsList: number[] = []
+            for series in res.get("body").get("data").rows("result") {
+                for pair in series.rows("values") {
+                    items := pair.list()
+                    if items.length < 2 { continue }
+                    secVal := items[0].kind() == "number" ? items[0].asNum() : 0
+                    valNum := parseFiniteNumber(items[1].asText())
+                    if valNum.kind() != "number" { continue }
+                    tsMs := round(secVal * 1000)
+                    tk := "" + tsMs
+                    prev := totals.getOr(tk, 0)
+                    totals.put(tk, prev + valNum.asNum())
+                    if !seenTs.has(tk) {
+                        seenTs.put(tk, true)
+                        tsList.push(tsMs)
+                    }
+                }
+            }
+            if tsList.length == 0 { return jsonValue(null) }
+            orderedTs := sorted(tsList, (a: number, b: number) => a - b)
+            var pts: Json[] = []
+            for timestamp in orderedTs {
+                pts.push(Json { timestamp, value: totals.getOr("" + timestamp, 0) })
+            }
+            return Json { label, unit, points: pts }
+        }
+
+        if resourceTypeId == "volume" {
+            vp := splitChildId(resource.text("id"), "volume")
+            if !vp.flag("ok") { return ClientReply.Err(vp.text("error"), 0) }
+            labels := "app=\"" + appName + "\",id=\"" + vp.text("childId") + "\""
+            var out: Json[] = []
+            s1 := fetchPromql("max(fly_volume_used_pct{" + labels + "})", "Disk Used", "%")
+            if s1.kind() == "object" { out.push(s1) }
+            s2 := fetchPromql("max(fly_volume_size_bytes{" + labels + "})", "Volume Size", "bytes")
+            if s2.kind() == "object" { out.push(s2) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        var machineFilter = ""
+        if resourceTypeId == "machine" {
+            mp := splitChildId(resource.text("id"), "machine")
+            if !mp.flag("ok") { return ClientReply.Err(mp.text("error"), 0) }
+            machineFilter = ",instance=\"" + mp.text("childId") + "\""
+        }
+        labels := "app=\"" + appName + "\"" + machineFilter
+
+        var specs: Json[] = [
+            Json { q: "sum(rate(fly_instance_cpu{" + labels + ",mode!=\"idle\"}[1m])) by (instance) / 100", l: "CPU", u: "cores" },
+            Json { q: "avg(fly_instance_memory_mem_total{" + labels + "} - fly_instance_memory_mem_available{" + labels + "}) by (instance)", l: "Memory Used", u: "bytes" },
+            Json { q: "avg(fly_instance_memory_mem_available{" + labels + "}) by (instance)", l: "Available Memory", u: "bytes" },
+            Json { q: "avg(fly_instance_load_average{" + labels + ",minutes=\"1\"}) by (instance)", l: "Load (1m)", u: "" },
+            Json { q: "sum(rate(fly_instance_net_recv_bytes{" + labels + "}[1m])) by (instance)", l: "Network In", u: "bytes/s" },
+            Json { q: "sum(rate(fly_instance_net_sent_bytes{" + labels + "}[1m])) by (instance)", l: "Network Out", u: "bytes/s" },
+            Json { q: "sum(rate(fly_app_http_responses_count{" + labels + "}[1m]))", l: "HTTP Requests", u: "req/s" },
+            Json { q: "sum(rate(fly_app_http_responses_count{" + labels + ",status=~\"5..\"}[1m]))", l: "HTTP 5xx", u: "req/s" },
+            Json { q: "histogram_quantile(0.95, sum(rate(fly_app_http_response_time_seconds_bucket{" + labels + "}[1m])) by (le))", l: "Response Time p95", u: "s" },
+            Json { q: "sum(fly_app_concurrency{" + labels + "})", l: "Concurrency", u: "requests" },
+            Json { q: "histogram_quantile(0.95, sum(rate(fly_app_connect_time_seconds_bucket{" + labels + "}[1m])) by (le))", l: "Connect Time p95", u: "s" },
+            Json { q: "sum(rate(fly_app_tcp_connects_count{" + labels + "}[1m]))", l: "TCP Connects", u: "conn/s" },
+            Json { q: "sum(rate(fly_instance_cpu_throttle{" + labels + "}[1m])) by (instance) / 100", l: "CPU Throttled", u: "cores" },
+            Json { q: "min(fly_instance_cpu_balance{" + labels + "}) / 100", l: "CPU Burst Balance", u: "s" },
+            Json { q: "sum(fly_instance_cpu_baseline{" + labels + "}) by (instance)", l: "CPU Baseline", u: "cores" },
+            Json { q: "sum(rate(fly_instance_disk_sectors_read{" + labels + "}[1m])) by (instance) * 512", l: "Disk Read", u: "bytes/s" },
+            Json { q: "sum(rate(fly_instance_disk_sectors_written{" + labels + "}[1m])) by (instance) * 512", l: "Disk Write", u: "bytes/s" },
+            Json { q: "sum(rate(fly_instance_disk_reads_completed{" + labels + "}[1m])) by (instance)", l: "Disk Read IOPS", u: "ops/s" },
+            Json { q: "sum(rate(fly_instance_disk_writes_completed{" + labels + "}[1m])) by (instance)", l: "Disk Write IOPS", u: "ops/s" },
+            Json { q: "max(100 * (1 - fly_instance_filesystem_blocks_avail{" + labels + ",mount=\"/\"} / fly_instance_filesystem_blocks{" + labels + ",mount=\"/\"}))", l: "Root Disk Used", u: "%" },
+            Json { q: "sum(fly_instance_memory_swap_total{" + labels + "} - fly_instance_memory_swap_free{" + labels + "}) by (instance)", l: "Swap Used", u: "bytes" },
+            Json { q: "sum(fly_instance_filefd_allocated{" + labels + "}) by (instance)", l: "Open File Descriptors", u: "" }
+        ]
+        if resourceTypeId == "app" {
+            specs.push(Json { q: "sum(rate(fly_edge_http_responses_count{" + labels + "}[1m]))", l: "Edge Requests", u: "req/s" })
+            specs.push(Json { q: "sum(rate(fly_edge_http_responses_count{" + labels + ",status=~\"5..\"}[1m]))", l: "Edge 5xx", u: "req/s" })
+            specs.push(Json { q: "histogram_quantile(0.95, sum(rate(fly_edge_http_response_time_seconds_bucket{" + labels + "}[1m])) by (le))", l: "Edge Response Time p95", u: "s" })
+            specs.push(Json { q: "sum(rate(fly_edge_data_out{" + labels + "}[1m]))", l: "Edge Data Out", u: "bytes/s" })
+            specs.push(Json { q: "sum(rate(fly_edge_data_in{" + labels + "}[1m]))", l: "Edge Data In", u: "bytes/s" })
+            specs.push(Json { q: "sum(rate(fly_edge_tls_handshake_errors{" + labels + "}[1m]))", l: "TLS Handshake Errors", u: "errors/s" })
+        }
+
+        var out: Json[] = []
+        for sp in specs {
+            s := fetchPromql(sp.text("q"), sp.text("l"), sp.text("u"))
+            if s.kind() == "object" { out.push(s) }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderDetailInner(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 3600000))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields")
+        var status = "info"
+        if rtId == "machine" {
+            status = machineStateToDot(fields.text("state") != "" ? fields.text("state") : "unknown")
+        } else if rtId == "app" {
+            status = fields.text("status") == "deployed" ? "healthy" : "degraded"
+        } else if rtId == "volume" {
+            status = fields.text("state") == "created" ? "healthy" : "error"
+        } else if rtId == "certificate" {
+            status = fields.flag("configured") ? "healthy" : "degraded"
+        } else if rtId == "postgres-cluster" {
+            status = postgresStatusDot(fields.text("status"))
+        } else if rtId == "app-secret" || rtId == "ip-allocation" {
+            status = "healthy"
+        }
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status }
+        }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        capabilities
+    }
+}

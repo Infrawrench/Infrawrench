@@ -1,0 +1,75 @@
+import { encodeUrlComponent } from "std/url"
+import { now, isoMillis } from "std/time"
+import { Reply, ask, checkSignedIn, openOrg } from "./cloud"
+import { Loading, Mistake, primaryClass } from "./parts"
+
+func Notice(title: string, text: string, orgId: string, orgName: string) {
+    return (
+        <div class="flex h-screen items-center justify-center bg-surface text-on-surface">
+            <div class="flex flex-col items-center text-center">
+                <h1 class="text-xl font-bold mb-2">{title}</h1>
+                <p class="text-sm text-on-surface-tertiary">{text}</p>
+                {orgId != "" ? (
+                    <button type="button" class="mt-4 px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg transition-colors"
+                        onClick={() => { openOrg(orgId) }}>{"Go to " + orgName}</button>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func InvitePage(token: string) {
+    var started = false
+    var loading = true
+    var accepting = false
+    var problem = ""
+    var invite = Json {}
+    if !started {
+        started = true
+        spawn (() => { checkSignedIn() })()
+        spawn (() => {
+            found := ask("GET", "/api/invitations/by-token/" + encodeUrlComponent(token), Json {})
+            invite = found.problem == "" ? found.data : Json {}
+            problem = found.problem
+            loading = false
+        })()
+    }
+    accept := () => {
+        if accepting { return }
+        accepting = true
+        problem = ""
+        spawn (() => {
+            joined := ask("POST", "/api/invitations/accept", Json { token })
+            if joined.problem == "" { openOrg(joined.data.get("organization").text("id")); return }
+            problem = joined.problem
+            accepting = false
+        })()
+    }
+    if loading { return <Loading /> }
+    if invite.text("organizationId") == "" { return <Notice title="Invalid invitation" text={problem} orgId="" orgName="" /> }
+    org := invite.text("organizationName")
+    if invite.text("acceptedAt") != "" {
+        return <Notice title="Invitation already accepted" text={"You're already a member of " + org + "."} orgId={invite.text("organizationId")} orgName={org} />
+    }
+    expired := isoMillis(invite.text("expiresAt")) < now()
+    return (
+        <div class="flex h-screen items-center justify-center bg-surface text-on-surface">
+            <div class="w-full max-w-md px-6 text-center">
+                <h1 class="text-2xl font-bold mb-2">You've been invited</h1>
+                <p class="text-sm text-on-surface-tertiary mb-8">
+                    {"You've been invited to join "}
+                    <span class="text-on-surface-secondary font-medium">{org}</span>
+                    {" as a "}
+                    <span class="text-on-surface-secondary font-medium">{invite.text("role")}</span>
+                    {"."}
+                </p>
+                <Mistake problem={problem} />
+                {expired ? (
+                    <p class="text-sm text-danger">This invitation has expired.</p>
+                ) : (
+                    <button type="button" disabled={accepting} class={"w-full " + primaryClass()} onClick={() => { accept() }}>{accepting ? "Joining..." : "Accept Invitation"}</button>
+                )}
+            </div>
+        </div>
+    )
+}

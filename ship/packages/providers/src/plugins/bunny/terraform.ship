@@ -1,0 +1,290 @@
+import { jsonValue, readJson } from "std/json"
+import { resolveUrl } from "std/url"
+import { finite, parseNumber } from "std/math"
+import { substring, len } from "std/str"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { edgeActions, matchTypes, triggerTypes, enumName } from "./types"
+import { splitChild, splitList } from "./mappers"
+
+func dnsAccelerateOrigin(rawUrl: string) Json {
+    if rawUrl == "" { return Json {} }
+    parsed := resolveUrl(rawUrl, "")
+    if parsed.kind() != "object" { return Json {} }
+    scheme := parsed.text("scheme")
+    portStr := parsed.text("port")
+    var dnsPort = 0
+    if portStr != "" {
+        n := parseNumber(portStr)
+        if finite(n) { dnsPort = n }
+    } else if scheme == "https" {
+        dnsPort = 443
+    } else if scheme == "http" {
+        dnsPort = 80
+    }
+    var out = Json { dns_scheme: tfStr(scheme) }
+    if dnsPort != 0 {
+        out = out.set("dns_port", tfNum(dnsPort))
+    }
+    return out
+}
+
+export func mapBunnyTerraformResource(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    id := r.text("externalId")
+    fields := r.get("fields")
+
+    if typeId == "pull-zone" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        originRaw := fieldString(fields, "originJson")
+        parsedOrigin := originRaw != "" ? readJson(originRaw) : Json {}
+        origin := parsedOrigin.kind() == "object" ? parsedOrigin : Json {}
+        oType := origin.text("type")
+        var block = Json {}
+        if oType == "Storage" {
+            block = block.set("type", tfStr("StorageZone"))
+            if origin.num("storageZoneId") != 0 {
+                block = block.set("storagezone", tfNum(origin.num("storageZoneId")))
+            }
+        } else if oType == "EdgeScript" {
+            block = block.set("type", tfStr("ComputeScript"))
+            if origin.num("edgeScriptId") != 0 {
+                block = block.set("script", tfNum(origin.num("edgeScriptId")))
+            }
+        } else if oType == "MagicContainer" {
+            block = block.set("type", tfStr("ComputeContainer"))
+            if origin.text("containerAppId") != "" {
+                block = block.set("container_app_id", tfStr(origin.text("containerAppId")))
+            }
+            if origin.text("containerEndpointId") != "" {
+                block = block.set("container_endpoint_id", tfStr(origin.text("containerEndpointId")))
+            }
+        } else if oType == "LoadBalancer" {
+            block = block.set("type", tfStr("LoadBalancer"))
+            if origin.num("loadBalancerId") != 0 {
+                block = block.set("loadbalancer", tfNum(origin.num("loadBalancerId")))
+            }
+        } else if oType == "DnsAccelerate" {
+            block = block.set("type", tfStr("DnsAccelerate"))
+            extra := dnsAccelerateOrigin(origin.text("url"))
+            for k in extra.keys() {
+                block = block.set(k, extra.get(k))
+            }
+        } else if oType == "Standard" || oType == "" {
+            block = block.set("type", tfStr("OriginUrl"))
+            if origin.text("url") != "" {
+                block = block.set("url", tfStr(origin.text("url")))
+            }
+        } else {
+            return jsonValue(null)
+        }
+        return Json {
+            resource: Json {
+                "type": "bunnynet_pullzone",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    origin: tfBlock(block)
+                },
+                importId: id
+            }
+        }
+    }
+
+    if typeId == "hostname" {
+        if fieldBool(fields, "isSystem") { return jsonValue(null) }
+        pzVal := fieldNumber(fields, "pullZoneId")
+        host := fieldString(fields, "hostname")
+        if pzVal.kind() != "number" || pzVal.asNum() == 0 || host == "" {
+            return jsonValue(null)
+        }
+        pz := pzVal.asNum()
+        return Json {
+            resource: Json {
+                "type": "bunnynet_pullzone_hostname",
+                name: host,
+                attributes: Json {
+                    pullzone: tfNum(pz),
+                    name: tfStr(host),
+                    tls_enabled: tfBool(fieldBool(fields, "hasCertificate")),
+                    force_ssl: tfBool(fieldBool(fields, "forceSsl"))
+                },
+                importId: "" + pz + "|" + host
+            }
+        }
+    }
+
+    if typeId == "edge-rule" {
+        pzVal := fieldNumber(fields, "pullZoneId")
+        ruleRaw := fieldString(fields, "ruleJson")
+        rule := ruleRaw != "" ? readJson(ruleRaw) : readJson("null")
+        if pzVal.kind() != "number" || pzVal.asNum() == 0 || rule.kind() != "object" {
+            return jsonValue(null)
+        }
+        pz := pzVal.asNum()
+        var trigItems: Json[] = []
+        for t in rule.rows("Triggers") {
+            var patItems: Json[] = []
+            for p in t.rows("PatternMatches") {
+                patItems.push(tfStr(p.asText()))
+            }
+            pmVal := t.get("PatternMatchingType").kind() == "number" ? t.get("PatternMatchingType") : readJson("0")
+            param1 := t.text("Parameter1")
+            trigItems.push(tfMap(Json {
+                "type": tfStr(enumName(triggerTypes(), t.get("Type"))),
+                match_type: tfStr(enumName(matchTypes(), pmVal)),
+                patterns: tfList(patItems),
+                parameter1: param1 != "" ? tfStr(param1) : tfRef("null"),
+                parameter2: tfRef("null")
+            }))
+        }
+        enabled := rule.get("Enabled").kind() == "boolean" ? rule.flag("Enabled") : true
+        tmVal := rule.get("TriggerMatchingType").kind() == "number" ? rule.get("TriggerMatchingType") : readJson("0")
+        var attributes = Json {
+            pullzone: tfNum(pz),
+            enabled: tfBool(enabled),
+            action: tfStr(enumName(edgeActions(), rule.get("ActionType"))),
+            match_type: tfStr(enumName(matchTypes(), tmVal)),
+            triggers: tfList(trigItems)
+        }
+        if rule.text("Description") != "" { attributes = attributes.set("description", tfStr(rule.text("Description"))) }
+        if rule.text("ActionParameter1") != "" { attributes = attributes.set("action_parameter1", tfStr(rule.text("ActionParameter1"))) }
+        if rule.text("ActionParameter2") != "" { attributes = attributes.set("action_parameter2", tfStr(rule.text("ActionParameter2"))) }
+        if rule.text("ActionParameter3") != "" { attributes = attributes.set("action_parameter3", tfStr(rule.text("ActionParameter3"))) }
+        guid := rule.text("Guid")
+        shortGuid := len(guid) > 8 ? substring(guid, 0, 8) : guid
+        ruleName := rule.text("Description") != "" ? rule.text("Description") : "edge rule " + shortGuid
+        return Json {
+            resource: Json {
+                "type": "bunnynet_pullzone_edgerule",
+                name: ruleName,
+                attributes,
+                importId: "" + pz + "|" + guid
+            }
+        }
+    }
+
+    if typeId == "storage-zone" {
+        name := fieldString(fields, "name")
+        region := fieldString(fields, "region")
+        if name == "" || region == "" { return jsonValue(null) }
+        tier := fieldString(fields, "tier")
+        var attributes = Json {
+            name: tfStr(name),
+            region: tfStr(region),
+            zone_tier: tfStr(tier != "" ? tier : "Standard")
+        }
+        repl := splitList(fieldString(fields, "replicationRegions"))
+        if repl.length > 0 {
+            var replVals: Json[] = []
+            for rr in repl { replVals.push(tfStr(rr)) }
+            attributes = attributes.set("replication_regions", tfList(replVals))
+        }
+        return Json {
+            resource: Json {
+                "type": "bunnynet_storage_zone",
+                name,
+                attributes,
+                importId: id
+            }
+        }
+    }
+
+    if typeId == "dns-zone" {
+        domain := fieldString(fields, "name")
+        if domain == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "bunnynet_dns_zone",
+                name: domain,
+                attributes: Json { domain: tfStr(domain) },
+                importId: id
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        parts := splitChild(id)
+        zone := parts.text("parent")
+        key := parts.text("key")
+        recType := fieldString(fields, "type")
+        if zone == "" || recType == "" { return jsonValue(null) }
+        zoneNum := parseNumber(zone)
+        recName := fieldString(fields, "name")
+        var attributes = Json {
+            zone: tfNum(finite(zoneNum) ? zoneNum : 0),
+            name: tfStr(recName),
+            "type": tfStr(recType),
+            value: tfStr(fieldString(fields, "content"))
+        }
+        for k in ["ttl", "priority", "weight", "port"] {
+            v := fieldNumber(fields, k)
+            if v.kind() == "number" && v.asNum() != 0 {
+                attributes = attributes.set(k, tfNum(v.asNum()))
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": "bunnynet_dns_record",
+                name: recType + " " + (recName != "" ? recName : "apex"),
+                attributes,
+                importId: zone + "|" + key
+            }
+        }
+    }
+
+    if typeId == "video-library" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "bunnynet_stream_library",
+                name,
+                attributes: Json { name: tfStr(name) },
+                importId: id
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func bunnyTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "bunnynet",
+            source: "BunnyWay/bunnynet",
+            version: "~> 0.19"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.bunnynet_api_key")
+        },
+        variables: [
+            Json {
+                name: "bunnynet_api_key",
+                description: "bunny.net account API key",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "pull-zone",
+            "hostname",
+            "edge-rule",
+            "storage-zone",
+            "dns-zone",
+            "dns-record",
+            "video-library"
+        ]
+    }
+}

@@ -1,0 +1,1450 @@
+import { jsonValue, readJson } from "std/json"
+import { len, split, substring, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { dict, includes } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    checklyVendor,
+    checklyConfig,
+    checklyGet,
+    checklyPost,
+    checklyPut,
+    checklyDelete,
+    checklyGetAllPaged,
+    checklyGetAllCursor
+} from "./api"
+import {
+    resourceIdFor,
+    mapCheck,
+    mapGroup,
+    mapChannel,
+    mapWindow,
+    mapPrivateLocation,
+    mapDashboard,
+    mapStatusPage,
+    mapVariable
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    rangeOrDefault,
+    checkResultSeries,
+    checkAnalytics,
+    privateLocationSeries
+} from "./metrics"
+import { verifyChecklyCredentials } from "./preflight"
+import { analyticsKey, renderChecklyDetail, renderChecklySidebar } from "./render"
+
+func agentKeyField() string { return "agentKey" }
+
+func opt(id: string, label: string) Json {
+    return Json { id, label: label != "" ? label : id }
+}
+
+func trimmed(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+func numVal(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    n := parseNumber(t)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func pickList(raw: string) string[] {
+    if trim(raw) != "" {
+        parsed := readJson(raw)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                out.push(item.asText())
+            }
+            return out
+        }
+    }
+    return csvList(raw)
+}
+
+func checkWritableKeys() string[] {
+    return [
+        "activated",
+        "aiAutoRepairEnabled",
+        "alertChannelSubscriptions",
+        "alertSettings",
+        "checkType",
+        "description",
+        "doubleCheck",
+        "frequency",
+        "groupId",
+        "groupOrder",
+        "intent",
+        "locations",
+        "muted",
+        "name",
+        "runParallel",
+        "runtimeId",
+        "shouldFail",
+        "tags",
+        "triggerIncident",
+        "useGlobalAlertSettings",
+        "degradedResponseTime",
+        "frequencyOffset",
+        "localSetupScript",
+        "localTearDownScript",
+        "maxResponseTime",
+        "privateLocations",
+        "request",
+        "retryStrategy",
+        "setupSnippetId",
+        "tearDownSnippetId",
+        "dependencies",
+        "environmentVariables",
+        "script",
+        "scriptPath",
+        "sslCheckDomain",
+        "heartbeat",
+        "degradedPacketLossThreshold",
+        "maxPacketLossThreshold"
+    ]
+}
+
+func groupWritableKeys() string[] {
+    return [
+        "activated",
+        "alertChannelSubscriptions",
+        "alertSettings",
+        "apiCheckDefaults",
+        "browserCheckDefaults",
+        "concurrency",
+        "doubleCheck",
+        "environmentVariables",
+        "localSetupScript",
+        "localTearDownScript",
+        "locations",
+        "muted",
+        "name",
+        "privateLocations",
+        "retryStrategy",
+        "runParallel",
+        "runtimeId",
+        "setupSnippetId",
+        "tags",
+        "tearDownSnippetId",
+        "useGlobalAlertSettings"
+    ]
+}
+
+func statusPageWritableKeys() string[] {
+    return [
+        "name",
+        "url",
+        "description",
+        "customDomain",
+        "themeColors",
+        "logo",
+        "logoDark",
+        "redirectTo",
+        "favicon",
+        "defaultTheme",
+        "privacyPolicyLink",
+        "termsOfServiceLink",
+        "supportLink",
+        "footerText",
+        "googleAnalyticsTag",
+        "allowIndexing",
+        "isPrivate"
+    ]
+}
+
+func dashboardWritableKeys() string[] {
+    return [
+        "customUrl",
+        "customDomain",
+        "logo",
+        "favicon",
+        "link",
+        "header",
+        "description",
+        "width",
+        "refreshRate",
+        "paginate",
+        "paginationRate",
+        "sortByStatus",
+        "checksPerPage",
+        "useTagsAndOperator",
+        "hideTags",
+        "enableIncidents",
+        "expandChecks",
+        "tags",
+        "showHeader",
+        "showCheckRunLinks",
+        "showGroupNames",
+        "customCSS",
+        "isPrivate",
+        "showP95",
+        "showP99"
+    ]
+}
+
+func maintenanceWritableKeys() string[] {
+    return [
+        "name",
+        "tags",
+        "startsAt",
+        "endsAt",
+        "repeatInterval",
+        "repeatUnit",
+        "repeatEndsAt",
+        "timezone",
+        "pauseAllChecks",
+        "silenceAlertsTags",
+        "silenceAllAlerts",
+        "description",
+        "statusPageVisibility"
+    ]
+}
+
+export func writableFields(obj: Json, keys: string[]) Json {
+    var out = Json {}
+    if obj.kind() != "object" { return out }
+    for key in obj.keys() {
+        if !includes(keys, key) { continue }
+        val := obj.get(key)
+        if val.exists() { out = out.set(key, val) }
+    }
+    return out
+}
+
+func presentFields(obj: Json, keys: string[]) Json {
+    var out = Json {}
+    if obj.kind() != "object" { return out }
+    for key in keys {
+        val := obj.get(key)
+        if val.present() && val.kind() != "null" {
+            out = out.set(key, val)
+        }
+    }
+    return out
+}
+
+func updateCheckPathFor(checkType: string, encodedId: string) string {
+    if checkType == "API" { return "/v1/checks/api/" + encodedId }
+    if checkType == "BROWSER" { return "/v1/checks/browser/" + encodedId }
+    if checkType == "DNS" { return "/v1/checks/dns/" + encodedId }
+    if checkType == "GRPC" { return "/v1/checks/grpc/" + encodedId }
+    if checkType == "HEARTBEAT" { return "/v1/checks/heartbeat/" + encodedId }
+    if checkType == "ICMP" { return "/v1/checks/icmp/" + encodedId }
+    if checkType == "MULTI_STEP" { return "/v1/checks/multistep/" + encodedId }
+    if checkType == "SSL" { return "/v1/checks/ssl/" + encodedId }
+    if checkType == "TCP" { return "/v1/checks/tcp/" + encodedId }
+    if checkType == "TRACEROUTE" { return "/v1/checks/traceroute/" + encodedId }
+    if checkType == "URL" { return "/v1/checks/url/" + encodedId }
+    return ""
+}
+
+export func channelConfig(chanType: string, fields: Json) Json {
+    target := trimmed(fields, "target")
+    name := trimmed(fields, "name")
+    secret := trimmed(fields, "secret")
+    if chanType == "EMAIL" {
+        return Json { ok: true, config: Json { address: target } }
+    }
+    if chanType == "SLACK" {
+        var cfg = Json { url: target }
+        if name != "" { cfg = cfg.set("channel", jsonValue(name)) }
+        return Json { ok: true, config: cfg }
+    }
+    if chanType == "WEBHOOK" {
+        return Json {
+            ok: true,
+            config: Json {
+                name: name != "" ? name : target,
+                url: target,
+                method: "POST",
+                webhookType: "WEBHOOK"
+            }
+        }
+    }
+    if chanType == "SMS" || chanType == "CALL" {
+        return Json {
+            ok: true,
+            config: Json {
+                number: target,
+                name: name != "" ? name : target
+            }
+        }
+    }
+    if chanType == "PAGERDUTY" {
+        var cfg = Json { serviceKey: secret }
+        if name != "" { cfg = cfg.set("serviceName", jsonValue(name)) }
+        return Json { ok: true, config: cfg }
+    }
+    if chanType == "OPSGENIE" {
+        region := trimmed(fields, "region")
+        return Json {
+            ok: true,
+            config: Json {
+                name: name != "" ? name : "Opsgenie",
+                apiKey: secret,
+                region: region != "" ? region : "US",
+                priority: "P3"
+            }
+        }
+    }
+    return Json { ok: false, error: "Unsupported alert channel type \"" + chanType + "\"" }
+}
+
+export func createChecklyClient(creds: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(creds.text("apiKey"))
+    checklyAccountId := trim(creds.text("accountId"))
+    if apiKey == "" || checklyAccountId == "" { return null }
+    caCert := creds.text("caCert")
+    http := httpOf(services)
+    secrets := secretsOf(services)
+
+    cfg := checklyConfig(apiKey, checklyAccountId, caCert)
+
+    loadStatuses := () => {
+        path := "/v1/check-statuses"
+        res := checklyGet(cfg, http, path, Json {})
+        if !res.flag("ok") {
+            return Json { ok: true, statuses: Json {} }
+        }
+        checked := requireListPage(res.get("body"), checklyVendor(), path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, incomplete: true, error: checked.text("error") }
+        }
+        var byCheck = Json {}
+        for st in checked.rows("items") {
+            cid := st.text("checkId")
+            if cid != "" { byCheck = byCheck.set(cid, st) }
+        }
+        return Json { ok: true, statuses: byCheck }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "check" {
+            checksRes := checklyGetAllPaged(cfg, http, "/v1/checks", Json {}, false)
+            if !checksRes.flag("ok") {
+                if checksRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return checksRes
+            }
+            stRes := loadStatuses()
+            if !stRes.flag("ok") { return stRes }
+            statuses := stRes.get("statuses")
+            var out: Json[] = []
+            for c in checksRes.rows("items") {
+                out.push(mapCheck(accountId, c, statuses.get(c.text("id"))))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "check-group" {
+            grpRes := checklyGetAllPaged(cfg, http, "/v1/check-groups", Json {}, false)
+            if !grpRes.flag("ok") {
+                if grpRes.num("status") == 403 { return Json { ok: true, items: [] } }
+                return grpRes
+            }
+            checksRes := checklyGetAllPaged(cfg, http, "/v1/checks", Json {}, false)
+            if !checksRes.flag("ok") && checksRes.flag("incomplete") {
+                return checksRes
+            }
+            hasCounts := checksRes.flag("ok")
+            counts := dict<number>()
+            if hasCounts {
+                for c in checksRes.rows("items") {
+                    gv := c.get("groupId")
+                    if gv.present() && gv.asText() != "" {
+                        gk := gv.asText()
+                        counts.put(gk, counts.getOr(gk, 0) + 1)
+                    }
+                }
+            }
+            var out: Json[] = []
+            for g in grpRes.rows("items") {
+                cnt := hasCounts ? jsonValue(counts.getOr(g.text("id"), 0)) : jsonValue(null)
+                out.push(mapGroup(accountId, g, cnt))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "alert-channel" {
+            res := checklyGetAllPaged(cfg, http, "/v1/alert-channels", Json {}, false)
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for c in res.rows("items") { out.push(mapChannel(accountId, c)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "maintenance-window" {
+            res := checklyGetAllPaged(cfg, http, "/v1/maintenance-windows", Json {}, false)
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            nowMs := now()
+            var out: Json[] = []
+            for w in res.rows("items") { out.push(mapWindow(accountId, w, nowMs)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "private-location" {
+            path := "/v1/private-locations"
+            res := checklyGet(cfg, http, path, Json {})
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            checked := requireListPage(res.get("body"), checklyVendor(), path, "")
+            if !checked.flag("ok") {
+                return Json { ok: false, incomplete: true, error: checked.text("error") }
+            }
+            var out: Json[] = []
+            for p in checked.rows("items") { out.push(mapPrivateLocation(accountId, p)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "dashboard" {
+            res := checklyGetAllPaged(cfg, http, "/v1/dashboards", Json {}, false)
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDashboard(accountId, d)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "status-page" {
+            res := checklyGetAllCursor(cfg, http, "/v3/status-pages", "entries", Json {}, 100, 100, false, false)
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapStatusPage(accountId, p)) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "variable" {
+            res := checklyGetAllPaged(cfg, http, "/v1/variables", Json {}, false)
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            var out: Json[] = []
+            for v in res.rows("items") { out.push(mapVariable(accountId, v)) }
+            return Json { ok: true, items: out }
+        }
+
+        return Json { ok: false, error: "Checkly plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        encoded := pathEncode(extId)
+        if typeId == "check" {
+            cRes := checklyGet(cfg, http, "/v1/checks/" + encoded, Json {})
+            if !cRes.flag("ok") { return cRes }
+            stRes := loadStatuses()
+            if !stRes.flag("ok") { return stRes }
+            c := cRes.get("body")
+            return Json { ok: true, resource: mapCheck(accountId, c, stRes.get("statuses").get(c.text("id"))) }
+        }
+        if typeId == "check-group" {
+            gRes := checklyGet(cfg, http, "/v1/check-groups/" + encoded, Json {})
+            if !gRes.flag("ok") { return gRes }
+            gcRes := checklyGetAllPaged(cfg, http, "/v1/check-groups/" + encoded + "/checks", Json {}, false)
+            if !gcRes.flag("ok") && gcRes.flag("incomplete") { return gcRes }
+            cnt := gcRes.flag("ok") ? jsonValue(gcRes.rows("items").length) : jsonValue(null)
+            return Json { ok: true, resource: mapGroup(accountId, gRes.get("body"), cnt) }
+        }
+        if typeId == "alert-channel" {
+            res := checklyGet(cfg, http, "/v1/alert-channels/" + encoded, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapChannel(accountId, res.get("body")) }
+        }
+        if typeId == "maintenance-window" {
+            res := checklyGet(cfg, http, "/v1/maintenance-windows/" + encoded, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapWindow(accountId, res.get("body"), now()) }
+        }
+        if typeId == "private-location" {
+            res := checklyGet(cfg, http, "/v1/private-locations/" + encoded, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapPrivateLocation(accountId, res.get("body")) }
+        }
+        if typeId == "dashboard" {
+            res := checklyGet(cfg, http, "/v1/dashboards/" + encoded, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapDashboard(accountId, res.get("body")) }
+        }
+        if typeId == "status-page" {
+            res := checklyGet(cfg, http, "/v3/status-pages/" + encoded, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapStatusPage(accountId, res.get("body")) }
+        }
+        if typeId == "variable" {
+            res := checklyGet(cfg, http, "/v1/variables/" + encoded, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapVariable(accountId, res.get("body")) }
+        }
+        return Json { ok: false, error: "Checkly plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    locationOptions := () => {
+        res := checklyGet(cfg, http, "/v1/locations", Json {})
+        var out: Json[] = []
+        if !res.flag("ok") { return out }
+        for loc in res.get("body").list() {
+            reg := loc.text("region")
+            if reg == "" { continue }
+            locName := loc.text("name") != "" ? loc.text("name") : reg
+            out.push(Json {
+                id: reg,
+                label: locName + " (" + reg + ")",
+                category: "Locations"
+            })
+        }
+        return out
+    }
+
+    groupOptions := () => {
+        res := checklyGetAllPaged(cfg, http, "/v1/check-groups", Json {}, true)
+        var out: Json[] = [opt("", "None")]
+        if !res.flag("ok") { return out }
+        for g in res.rows("items") {
+            gid := g.text("id")
+            gname := g.text("name") != "" ? g.text("name") : gid
+            out.push(opt(gid, gname))
+        }
+        return out
+    }
+
+    applyCheckUpdate := (id: string, changes: Json) => {
+        encoded := pathEncode(id)
+        curRes := checklyGet(cfg, http, "/v1/checks/" + encoded, Json {})
+        if !curRes.flag("ok") { return curRes }
+        current := curRes.get("body")
+        putPath := updateCheckPathFor(current.text("checkType"), encoded)
+        if putPath == "" {
+            return checklyPut(cfg, http, "/v1/checks/" + encoded, Json {}, changes)
+        }
+        var body = writableFields(current, checkWritableKeys())
+        for key in changes.keys() {
+            body = body.set(key, changes.get(key))
+        }
+        return checklyPut(cfg, http, putPath, Json {}, body)
+    }
+
+    applyGroupUpdate := (id: string, changes: Json) => {
+        encoded := pathEncode(id)
+        curRes := checklyGet(cfg, http, "/v1/check-groups/" + encoded, Json {})
+        if !curRes.flag("ok") { return curRes }
+        var body = writableFields(curRes.get("body"), groupWritableKeys())
+        for key in changes.keys() {
+            body = body.set(key, changes.get(key))
+        }
+        return checklyPut(cfg, http, "/v1/check-groups/" + encoded, Json {}, body)
+    }
+
+    triggerChecks := (checkIds: string[]) => {
+        if checkIds.length == 0 {
+            return Json { ok: false, error: "Nothing to run." }
+        }
+        return checklyPost(cfg, http, "/v2/check-sessions/trigger", Json {}, Json {
+            target: Json { checkId: checkIds }
+        })
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") {
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "private-location" && outputKey == agentKeyField() {
+            kept := readKept(secrets, resourceId, agentKeyField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            secVal := trim(kept.text("value"))
+            if secVal != "" {
+                return ClientReply.Ok(jsonValue(secVal))
+            }
+            return ClientReply.Err("Use Generate agent key on the private location first: Checkly shows a key only when it is created.", 0)
+        }
+
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        outVal := r.get("resolvedOutputs").get(outputKey)
+        if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fVal := r.get("fields").get(outputKey)
+        if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+        return ClientReply.Err("Checkly plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        if resource.text("resourceTypeId") != "check" || resource.text("externalId") == "" {
+            return ClientReply.Ok(resource)
+        }
+        anRes := checkAnalytics(cfg, http, resource.text("externalId"), resource.get("fields").text("checkType"))
+        if !anRes.flag("ok") { return ClientReply.Err(anRes.text("error"), anRes.num("status")) }
+        outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+        nextOutputs := outputs.set(analyticsKey(), jsonValue(anRes.get("data").encode()))
+        return ClientReply.Ok(resource.set("resolvedOutputs", nextOutputs))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId")
+        resourceId := opts.text("resourceId")
+        timeRangeArg := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        extId := externalIdOf(resourceId)
+        timeRange := rangeOrDefault(timeRangeArg, defaultMetricsWindowMs())
+        if typeId == "check" {
+            res := checkResultSeries(cfg, http, extId, timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "private-location" {
+            res := privateLocationSeries(cfg, http, extId, timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId")
+        resourceId := opts.text("resourceId")
+        accountId := opts.text("accountId")
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        f := r.get("fields")
+        if typeId == "check" {
+            st := f.text("status")
+            variant := st == "Passing"
+                ? "status-healthy"
+                : st == "Degraded"
+                    ? "status-degraded"
+                    : st != ""
+                        ? "status-error"
+                        : "default"
+            freqVal := f.get("frequency")
+            freqText := freqVal.present() ? freqVal.asText() + " min" : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st != "" ? st : "—", variant },
+                Json { label: "Every", value: freqText }
+            ]))
+        }
+        if typeId == "private-location" {
+            return ClientReply.Ok(jsonValue([Json { label: "Agents", value: "" + f.num("agentCount") }]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        todayIso := isoFromMillis(now())
+        today := len(todayIso) >= 10 ? substring(todayIso, 0, 10) : todayIso
+        termsRes := checklyGetAllCursor(
+            cfg,
+            http,
+            "/v2/usage/terms",
+            "data",
+            Json { from: today, to: today },
+            500,
+            100,
+            false,
+            false
+        )
+        if !termsRes.flag("ok") {
+            st := termsRes.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Err("The Checkly API key cannot read usage terms (an Owner or Admin role can).", st)
+            }
+            return ClientReply.Err(termsRes.text("error"), st)
+        }
+
+        var out: Json[] = []
+        for term in termsRes.rows("items") {
+            termId := term.text("id")
+            budget := term.get("creditBudget").kind() == "number" ? term.num("creditBudget") : parseNumber(term.text("creditBudget"))
+            if termId == "" || term.text("packageModel") != "credits" || !finite(budget) || budget <= 0 {
+                continue
+            }
+            var q = Json { usageTermsIds: [termId], to: today }
+            startDate := term.text("usageStartDate")
+            if len(startDate) >= 10 {
+                q = q.set("from", jsonValue(substring(startDate, 0, 10)))
+            }
+            sumRes := checklyGet(cfg, http, "/v2/usage/summary", q)
+            if !sumRes.flag("ok") { return ClientReply.Err(sumRes.text("error"), sumRes.num("status")) }
+            usedVal := sumRes.get("body").get("totals").get("creditsUsed")
+            if usedVal.kind() != "number" { continue }
+            termName := term.text("name") != "" ? term.text("name") : "current term"
+            out.push(Json {
+                id: "credits/" + termId,
+                service: "usage",
+                name: "Credits used (" + termName + ")",
+                limit: budget,
+                used: usedVal.asNum(),
+                unit: "credits"
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyChecklyCredentials(cfg, http))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "check" {
+            var methodOpts: Json[] = []
+            for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] { methodOpts.push(opt(m, m)) }
+            var recOpts: Json[] = []
+            for r in ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "HTTPS"] { recOpts.push(opt(r, r)) }
+            var freqOpts: Json[] = []
+            for fv in ["1", "2", "5", "10", "15", "30", "60", "120", "180", "360", "720", "1440"] { freqOpts.push(opt(fv, fv)) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "checkType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "URL",
+                        options: [
+                            opt("URL", "URL monitor"),
+                            opt("API", "API check"),
+                            opt("TCP", "TCP monitor"),
+                            opt("ICMP", "Ping (ICMP) monitor"),
+                            opt("DNS", "DNS monitor"),
+                            opt("HEARTBEAT", "Heartbeat monitor")
+                        ],
+                        description: "Browser, multistep and Playwright checks need a script: create them with the Checkly CLI or in Checkly."
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "url",
+                        label: "URL",
+                        kind: "text",
+                        required: false,
+                        placeholder: "https://example.com/health",
+                        showWhen: Json { fieldKey: "checkType", fieldValues: ["URL", "API"] }
+                    },
+                    Json {
+                        key: "method",
+                        label: "Method",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "GET",
+                        options: methodOpts,
+                        showWhen: Json { fieldKey: "checkType", fieldValue: "API" }
+                    },
+                    Json {
+                        key: "expectedStatus",
+                        label: "Expected status code",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "200",
+                        showWhen: Json { fieldKey: "checkType", fieldValue: "API" }
+                    },
+                    Json {
+                        key: "hostname",
+                        label: "Host",
+                        kind: "text",
+                        required: false,
+                        placeholder: "db.example.com",
+                        showWhen: Json { fieldKey: "checkType", fieldValues: ["TCP", "ICMP", "DNS"] }
+                    },
+                    Json {
+                        key: "port",
+                        label: "Port",
+                        kind: "number",
+                        required: false,
+                        showWhen: Json { fieldKey: "checkType", fieldValue: "TCP" }
+                    },
+                    Json {
+                        key: "recordType",
+                        label: "Record type",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "A",
+                        options: recOpts,
+                        showWhen: Json { fieldKey: "checkType", fieldValue: "DNS" }
+                    },
+                    Json {
+                        key: "period",
+                        label: "Expect a ping every (minutes)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "60",
+                        showWhen: Json { fieldKey: "checkType", fieldValue: "HEARTBEAT" }
+                    },
+                    Json {
+                        key: "grace",
+                        label: "Grace (minutes)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "10",
+                        showWhen: Json { fieldKey: "checkType", fieldValue: "HEARTBEAT" }
+                    },
+                    Json {
+                        key: "frequency",
+                        label: "Run every (minutes)",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "10",
+                        options: freqOpts,
+                        showWhen: Json { fieldKey: "checkType", fieldValuesNot: ["HEARTBEAT"] }
+                    },
+                    Json {
+                        key: "locations",
+                        label: "Locations",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: locationOptions(),
+                        showWhen: Json { fieldKey: "checkType", fieldValuesNot: ["HEARTBEAT"] }
+                    },
+                    Json {
+                        key: "groupId",
+                        label: "Group",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        options: groupOptions()
+                    },
+                    Json {
+                        key: "tags",
+                        label: "Tags",
+                        kind: "text",
+                        required: false,
+                        placeholder: "production, api"
+                    }
+                ]
+            })
+        }
+        if typeId == "check-group" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "locations",
+                        label: "Locations",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: locationOptions()
+                    },
+                    Json { key: "tags", label: "Tags", kind: "text", required: false },
+                    Json { key: "concurrency", label: "Concurrency", kind: "number", required: false, defaultValue: "3" }
+                ]
+            })
+        }
+        if typeId == "alert-channel" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "EMAIL",
+                        options: [
+                            opt("EMAIL", "Email"),
+                            opt("SLACK", "Slack (incoming webhook)"),
+                            opt("WEBHOOK", "Webhook"),
+                            opt("SMS", "SMS"),
+                            opt("CALL", "Phone call"),
+                            opt("PAGERDUTY", "PagerDuty"),
+                            opt("OPSGENIE", "Opsgenie")
+                        ]
+                    },
+                    Json {
+                        key: "target",
+                        label: "Address, URL or number",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValues: ["EMAIL", "SLACK", "WEBHOOK", "SMS", "CALL"] }
+                    },
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: false,
+                        description: "Webhook, SMS, call and Opsgenie name, or a Slack channel."
+                    },
+                    Json {
+                        key: "secret",
+                        label: "Integration key or API key",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValues: ["PAGERDUTY", "OPSGENIE"] }
+                    },
+                    Json {
+                        key: "region",
+                        label: "Opsgenie region",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "US",
+                        options: [opt("US", "US"), opt("EU", "EU")],
+                        showWhen: Json { fieldKey: "type", fieldValue: "OPSGENIE" }
+                    },
+                    Json {
+                        key: "subscribeAll",
+                        label: "Subscribe",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "new",
+                        options: [opt("new", "New checks from now on"), opt("none", "Nothing yet")]
+                    }
+                ]
+            })
+        }
+        if typeId == "maintenance-window" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "startsAt", label: "Starts", kind: "datetime", required: true },
+                    Json { key: "endsAt", label: "Ends", kind: "datetime", required: true },
+                    Json {
+                        key: "tags",
+                        label: "Tags",
+                        kind: "text",
+                        required: false,
+                        description: "Checks and groups with these tags pause during the window."
+                    },
+                    Json {
+                        key: "repeatUnit",
+                        label: "Repeat",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        options: [
+                            opt("", "Does not repeat"),
+                            opt("DAY", "Daily"),
+                            opt("WEEK", "Weekly"),
+                            opt("MONTH", "Monthly")
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "private-location" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "slugName",
+                        label: "Slug",
+                        kind: "text",
+                        required: true,
+                        placeholder: "office-network",
+                        description: "Lowercase letters, numbers and dashes; used in check configuration."
+                    }
+                ]
+            })
+        }
+        if typeId == "dashboard" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "header", label: "Header", kind: "text", required: true },
+                    Json {
+                        key: "customUrl",
+                        label: "Subdomain",
+                        kind: "text",
+                        required: true,
+                        description: "<subdomain>.checklyhq.com; must be unique across Checkly."
+                    },
+                    Json {
+                        key: "tags",
+                        label: "Tags",
+                        kind: "text",
+                        required: false,
+                        description: "Only checks with these tags are shown."
+                    }
+                ]
+            })
+        }
+        if typeId == "variable" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "API_TOKEN" },
+                    Json { key: "value", label: "Value", kind: "text", required: true },
+                    Json {
+                        key: "secret",
+                        label: "Secret",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [opt("false", "No"), opt("true", "Yes: never shown again")]
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Checkly plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId == "check" {
+            cType := trimmed(fields, "checkType") != "" ? trimmed(fields, "checkType") : "URL"
+            locs := pickList(fields.text("locations"))
+            grpNum := numVal(fields.text("groupId"))
+            freqNum := numVal(fields.text("frequency"))
+            freq := freqNum.kind() == "number" ? freqNum.asNum() : 10
+
+            var common = Json {
+                name: trimmed(fields, "name"),
+                activated: true,
+                tags: csvList(fields.text("tags"))
+            }
+            if grpNum.kind() == "number" { common = common.set("groupId", grpNum) }
+
+            var sched = common.set("frequency", jsonValue(freq))
+            if locs.length > 0 { sched = sched.set("locations", jsonValue(locs)) }
+
+            query := Json { autoAssignAlerts: true }
+            if cType == "URL" {
+                reqBody := sched.set("request", Json { url: trimmed(fields, "url"), method: "GET" })
+                res := checklyPost(cfg, http, "/v1/checks/url", query, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCheck(accountId, res.get("body"), jsonValue(null)))
+            }
+            if cType == "API" {
+                method := trimmed(fields, "method") != "" ? trimmed(fields, "method") : "GET"
+                expNum := numVal(fields.text("expectedStatus"))
+                expStr := expNum.kind() == "number" ? "" + expNum.asNum() : "200"
+                reqBody := sched.set("request", Json {
+                    url: trimmed(fields, "url"),
+                    method,
+                    assertions: [
+                        Json {
+                            source: "STATUS_CODE",
+                            property: "",
+                            comparison: "EQUALS",
+                            target: expStr,
+                            regex: null
+                        }
+                    ]
+                })
+                res := checklyPost(cfg, http, "/v1/checks/api", query, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCheck(accountId, res.get("body"), jsonValue(null)))
+            }
+            if cType == "TCP" {
+                portNum := numVal(fields.text("port"))
+                port := portNum.kind() == "number" ? portNum.asNum() : 443
+                reqBody := sched.set("request", Json { hostname: trimmed(fields, "hostname"), port })
+                res := checklyPost(cfg, http, "/v1/checks/tcp", query, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCheck(accountId, res.get("body"), jsonValue(null)))
+            }
+            if cType == "ICMP" {
+                reqBody := sched.set("request", Json { hostname: trimmed(fields, "hostname") })
+                res := checklyPost(cfg, http, "/v1/checks/icmp", query, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCheck(accountId, res.get("body"), jsonValue(null)))
+            }
+            if cType == "DNS" {
+                recType := trimmed(fields, "recordType") != "" ? trimmed(fields, "recordType") : "A"
+                reqBody := sched.set("request", Json { query: trimmed(fields, "hostname"), recordType: recType })
+                res := checklyPost(cfg, http, "/v1/checks/dns", query, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCheck(accountId, res.get("body"), jsonValue(null)))
+            }
+            if cType == "HEARTBEAT" {
+                perNum := numVal(fields.text("period"))
+                period := perNum.kind() == "number" ? perNum.asNum() : 60
+                grcNum := numVal(fields.text("grace"))
+                grace := grcNum.kind() == "number" ? grcNum.asNum() : 10
+                reqBody := common.set("heartbeat", Json {
+                    period,
+                    periodUnit: "minutes",
+                    grace,
+                    graceUnit: "minutes"
+                })
+                res := checklyPost(cfg, http, "/v1/checks/heartbeat", query, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCheck(accountId, res.get("body"), jsonValue(null)))
+            }
+            return ClientReply.Err("Checkly plugin: cannot create " + cType + " checks from Infrawrench", 0)
+        }
+
+        if typeId == "check-group" {
+            locs := pickList(fields.text("locations"))
+            finalLocs := locs.length > 0 ? locs : ["us-east-1", "eu-west-1"]
+            concNum := numVal(fields.text("concurrency"))
+            conc := concNum.kind() == "number" ? concNum.asNum() : 3
+            res := checklyPost(cfg, http, "/v1/check-groups", Json {}, Json {
+                name: trimmed(fields, "name"),
+                activated: true,
+                tags: csvList(fields.text("tags")),
+                locations: finalLocs,
+                concurrency: conc
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapGroup(accountId, res.get("body"), jsonValue(0)))
+        }
+
+        if typeId == "alert-channel" {
+            chanType := trimmed(fields, "type") != "" ? trimmed(fields, "type") : "EMAIL"
+            cfgRes := channelConfig(chanType, fields)
+            if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+            res := checklyPost(cfg, http, "/v1/alert-channels", Json {}, Json {
+                "type": chanType,
+                config: cfgRes.get("config"),
+                sendFailure: true,
+                sendRecovery: true,
+                sendDegraded: false,
+                autoSubscribe: fields.text("subscribeAll") != "none"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapChannel(accountId, res.get("body")))
+        }
+
+        if typeId == "maintenance-window" {
+            repeat := trimmed(fields, "repeatUnit")
+            endsAt := trimmed(fields, "endsAt")
+            var reqBody = Json {
+                name: trimmed(fields, "name"),
+                startsAt: trimmed(fields, "startsAt"),
+                endsAt,
+                tags: csvList(fields.text("tags")),
+                repeatUnit: repeat != "" ? repeat : "DAY"
+            }
+            if repeat != "" {
+                reqBody = reqBody.set("repeatInterval", jsonValue(1))
+            } else {
+                endDay := len(endsAt) >= 10 ? substring(endsAt, 0, 10) : endsAt
+                reqBody = reqBody.set("repeatEndsAt", jsonValue(endDay))
+            }
+            res := checklyPost(cfg, http, "/v1/maintenance-windows", Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWindow(accountId, res.get("body"), now()))
+        }
+
+        if typeId == "private-location" {
+            res := checklyPost(cfg, http, "/v1/private-locations", Json {}, Json {
+                name: trimmed(fields, "name"),
+                slugName: trimmed(fields, "slugName")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPrivateLocation(accountId, res.get("body")))
+        }
+
+        if typeId == "dashboard" {
+            res := checklyPost(cfg, http, "/v1/dashboards", Json {}, Json {
+                header: trimmed(fields, "header"),
+                customUrl: trimmed(fields, "customUrl"),
+                tags: csvList(fields.text("tags"))
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapDashboard(accountId, res.get("body")))
+        }
+
+        if typeId == "variable" {
+            res := checklyPost(cfg, http, "/v1/variables", Json {}, Json {
+                key: trimmed(fields, "key"),
+                value: fields.text("value"),
+                secret: fields.text("secret") == "true"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVariable(accountId, res.get("body")))
+        }
+
+        return ClientReply.Err("Checkly plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := trim(externalIdOf(resourceId))
+        if id == "" {
+            return ClientReply.Err("Checkly plugin: refusing to change \"" + resourceId + "\", which has no id", 0)
+        }
+        encoded := pathEncode(id)
+
+        if typeId == "check" {
+            var changes = Json {}
+            if fields.get("name").exists() { changes = changes.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() { changes = changes.set("description", jsonValue(fields.text("description"))) }
+            if fields.get("frequency").exists() && fields.text("frequency") != "" {
+                fn := parseNumber(fields.text("frequency"))
+                if finite(fn) { changes = changes.set("frequency", jsonValue(fn)) }
+            }
+            if fields.get("tags").exists() { changes = changes.set("tags", jsonValue(csvList(fields.text("tags")))) }
+            if fields.get("degradedResponseTime").exists() {
+                dn := numVal(fields.text("degradedResponseTime"))
+                if dn.kind() == "number" { changes = changes.set("degradedResponseTime", dn) }
+            }
+            if fields.get("maxResponseTime").exists() {
+                mn := numVal(fields.text("maxResponseTime"))
+                if mn.kind() == "number" { changes = changes.set("maxResponseTime", mn) }
+            }
+            uRes := applyCheckUpdate(id, changes)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "check-group" {
+            var changes = Json {}
+            if fields.get("name").exists() { changes = changes.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("tags").exists() { changes = changes.set("tags", jsonValue(csvList(fields.text("tags")))) }
+            if fields.get("concurrency").exists() {
+                cn := numVal(fields.text("concurrency"))
+                if cn.kind() == "number" { changes = changes.set("concurrency", cn) }
+            }
+            uRes := applyGroupUpdate(id, changes)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "alert-channel" {
+            curRes := checklyGet(cfg, http, "/v1/alert-channels/" + encoded, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            var reqBody = Json {
+                "type": cur.text("type"),
+                config: cur.get("config"),
+                sendFailure: fields.get("sendFailure").exists() ? fields.text("sendFailure") == "true" : cur.flag("sendFailure"),
+                sendRecovery: fields.get("sendRecovery").exists() ? fields.text("sendRecovery") == "true" : cur.flag("sendRecovery"),
+                sendDegraded: fields.get("sendDegraded").exists() ? fields.text("sendDegraded") == "true" : cur.flag("sendDegraded"),
+                sslExpiry: fields.get("sslExpiry").exists() ? fields.text("sslExpiry") == "true" : cur.flag("sslExpiry"),
+                autoSubscribe: fields.get("autoSubscribe").exists() ? fields.text("autoSubscribe") == "true" : cur.flag("autoSubscribe")
+            }
+            if fields.get("sslExpiryThreshold").exists() {
+                tn := numVal(fields.text("sslExpiryThreshold"))
+                if tn.kind() == "number" { reqBody = reqBody.set("sslExpiryThreshold", tn) }
+            } else if cur.get("sslExpiryThreshold").present() {
+                reqBody = reqBody.set("sslExpiryThreshold", cur.get("sslExpiryThreshold"))
+            }
+            uRes := checklyPut(cfg, http, "/v1/alert-channels/" + encoded, Json {}, reqBody)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "maintenance-window" {
+            curRes := checklyGet(cfg, http, "/v1/maintenance-windows/" + encoded, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            var reqBody = presentFields(curRes.get("body"), maintenanceWritableKeys())
+            if fields.get("name").exists() { reqBody = reqBody.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("tags").exists() { reqBody = reqBody.set("tags", jsonValue(csvList(fields.text("tags")))) }
+            if fields.get("description").exists() { reqBody = reqBody.set("description", jsonValue(fields.text("description"))) }
+            uRes := checklyPut(cfg, http, "/v1/maintenance-windows/" + encoded, Json {}, reqBody)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "private-location" {
+            curRes := checklyGet(cfg, http, "/v1/private-locations/" + encoded, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            var reqBody = Json {
+                name: fields.get("name").exists() ? fields.text("name") : cur.text("name")
+            }
+            if fields.get("proxyUrl").exists() {
+                reqBody = reqBody.set("proxyUrl", jsonValue(fields.text("proxyUrl")))
+            } else if cur.text("proxyUrl") != "" {
+                reqBody = reqBody.set("proxyUrl", jsonValue(cur.text("proxyUrl")))
+            }
+            if cur.text("icon") != "" {
+                reqBody = reqBody.set("icon", jsonValue(cur.text("icon")))
+            }
+            uRes := checklyPut(cfg, http, "/v1/private-locations/" + encoded, Json {}, reqBody)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "dashboard" {
+            curRes := checklyGet(cfg, http, "/v1/dashboards/" + encoded, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            var reqBody = presentFields(curRes.get("body"), dashboardWritableKeys())
+            if fields.get("header").exists() { reqBody = reqBody.set("header", jsonValue(fields.text("header"))) }
+            if fields.get("description").exists() { reqBody = reqBody.set("description", jsonValue(fields.text("description"))) }
+            if fields.get("customUrl").exists() { reqBody = reqBody.set("customUrl", jsonValue(fields.text("customUrl"))) }
+            if fields.get("customDomain").exists() { reqBody = reqBody.set("customDomain", jsonValue(fields.text("customDomain"))) }
+            if fields.get("tags").exists() { reqBody = reqBody.set("tags", jsonValue(csvList(fields.text("tags")))) }
+            if fields.get("refreshRate").exists() {
+                rn := numVal(fields.text("refreshRate"))
+                if rn.kind() == "number" { reqBody = reqBody.set("refreshRate", rn) }
+            }
+            uRes := checklyPut(cfg, http, "/v1/dashboards/" + encoded, Json {}, reqBody)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "status-page" {
+            curRes := checklyGet(cfg, http, "/v3/status-pages/" + encoded, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            var reqBody = presentFields(cur, statusPageWritableKeys())
+            reqBody = reqBody.set("name", jsonValue(fields.get("name").exists() ? fields.text("name") : cur.text("name")))
+            reqBody = reqBody.set("url", cur.get("url"))
+            if fields.get("description").exists() {
+                reqBody = reqBody.set("description", jsonValue(fields.text("description")))
+            }
+            uRes := checklyPut(cfg, http, "/v3/status-pages/" + encoded, Json {}, reqBody)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "variable" {
+            curRes := checklyGet(cfg, http, "/v1/variables/" + encoded, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            valStr := fields.text("value")
+            if cur.flag("secret") && valStr == "" {
+                return ClientReply.Err("Secret variables are write-only: enter the new value to change it.", 0)
+            }
+            var reqBody = Json {
+                key: id,
+                value: valStr != "" ? valStr : cur.text("value"),
+                locked: fields.get("locked").exists() ? fields.text("locked") == "true" : cur.flag("locked")
+            }
+            if cur.flag("secret") { reqBody = reqBody.set("secret", jsonValue(true)) }
+            uRes := checklyPut(cfg, http, "/v1/variables/" + encoded, Json {}, reqBody)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else {
+            return ClientReply.Err("Checkly plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        }
+
+        gRes := getResourceInternal(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        return ClientReply.Ok(gRes.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := trim(externalIdOf(resourceId))
+        if id == "" {
+            return ClientReply.Err("Checkly plugin: refusing to change \"" + resourceId + "\", which has no id", 0)
+        }
+        encoded := pathEncode(id)
+        var path = ""
+        if typeId == "check" {
+            path = "/v1/checks/" + encoded
+        } else if typeId == "check-group" {
+            path = "/v1/check-groups/" + encoded
+        } else if typeId == "alert-channel" {
+            path = "/v1/alert-channels/" + encoded
+        } else if typeId == "maintenance-window" {
+            path = "/v1/maintenance-windows/" + encoded
+        } else if typeId == "private-location" {
+            path = "/v1/private-locations/" + encoded
+        } else if typeId == "dashboard" {
+            path = "/v1/dashboards/" + encoded
+        } else if typeId == "status-page" {
+            path = "/v3/status-pages/" + encoded
+        } else if typeId == "variable" {
+            path = "/v1/variables/" + encoded
+        } else {
+            return ClientReply.Err("Checkly plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        }
+        res := checklyDelete(cfg, http, path, Json {})
+        return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId")
+        resourceId := resource.text("id")
+        accountId := resource.text("accountId")
+
+        id := trim(resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId))
+        if id == "" {
+            return ClientReply.Err("Checkly plugin: refusing to change \"" + resourceId + "\", which has no id", 0)
+        }
+
+        var flagKey = ""
+        var flagVal = false
+        if actionId == "activate" {
+            flagKey = "activated"
+            flagVal = true
+        } else if actionId == "deactivate" {
+            flagKey = "activated"
+            flagVal = false
+        } else if actionId == "mute" {
+            flagKey = "muted"
+            flagVal = true
+        } else if actionId == "unmute" {
+            flagKey = "muted"
+            flagVal = false
+        }
+
+        if typeId == "check" {
+            if flagKey != "" {
+                var changes = Json {}
+                changes = changes.set(flagKey, jsonValue(flagVal))
+                res := applyCheckUpdate(id, changes)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if actionId == "run" {
+                res := triggerChecks([id])
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+        }
+
+        if typeId == "check-group" {
+            if flagKey != "" {
+                var changes = Json {}
+                changes = changes.set(flagKey, jsonValue(flagVal))
+                res := applyGroupUpdate(id, changes)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if actionId == "run" {
+                gcRes := checklyGetAllPaged(cfg, http, "/v1/check-groups/" + pathEncode(id) + "/checks", Json {}, false)
+                if !gcRes.flag("ok") { return ClientReply.Err(gcRes.text("error"), gcRes.num("status")) }
+                var ids: string[] = []
+                for c in gcRes.rows("items") {
+                    cid := c.text("id")
+                    if cid != "" { ids.push(cid) }
+                }
+                res := triggerChecks(ids)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+        }
+
+        if typeId == "private-location" && actionId == "generate-key" {
+            kRes := checklyPost(cfg, http, "/v1/private-locations/" + pathEncode(id) + "/keys", Json {}, Json {})
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            rawKey := kRes.get("body").text("rawKey")
+            if rawKey == "" { return ClientReply.Err("Checkly did not return the new key.", 0) }
+            targetResId := resourceId != "" ? resourceId : resourceIdFor(accountId, "private-location", id)
+            if !canKeep(secrets) { return ClientReply.Err("This Infrawrench host cannot store the key. Update the app and try again.", 0) }
+            kept := keepValue(secrets, targetResId, agentKeyField(), rawKey)
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Checkly plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderChecklyDetail(resource, resourceTypes))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderChecklySidebar(resource)
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        fetchQuotas: fetchQuotasFn,
+        verifyCredentials: verifyCredentialsFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn
+    }
+}

@@ -1,0 +1,87 @@
+import { Dict, dict, slice } from "std/collections"
+import { jsonValue, indexBy } from "std/json"
+import { len } from "std/str"
+import { declaredTarget, identityIndex } from "./identity"
+import { tokens, templateTokens, referenceField, strongToken } from "./tokens"
+
+struct Matches {
+    explicit: Dict<bool>
+    inferred: Dict<Json>
+    focus: string
+    limit: number
+}
+
+func pair(consumer: string, provider: string) string {
+    return jsonValue([consumer,provider]).encode()
+}
+
+func offer(matches: Matches, consumer: string, field: string, provider: string, output: string, kind: string, label: string) {
+    if provider == "" || consumer == provider || matches.inferred.size() > matches.limit { return }
+    if matches.focus != "" && consumer != matches.focus && provider != matches.focus { return }
+    key := pair(consumer,provider)
+    if matches.explicit.has(key) || matches.inferred.has(key) { return }
+    edge := Json {
+        consumerResourceId: consumer, consumerFieldKey: field,
+        providerResourceId: provider, providerOutputKey: output, kind
+    }
+    matches.inferred.put(key,label == "" ? edge : edge.set("label",label))
+}
+
+func declared(resource: Json, rules: Json[], index: Dict<Json[]>, matches: Matches, fields: Dict<bool>) {
+    id := resource.text("id")
+    for rule in rules {
+        field := rule.text("fieldKey")
+        fromOutput := rule.text("from") == "outputs"
+        if !fromOutput { fields.put(pair(id,field),true) }
+        bag := resource.get(fromOutput ? "outputs" : "fields")
+        template := rule.text("matchTemplate")
+        candidates := template != "" ? templateTokens(template,bag) : tokens(bag.get(field),1)
+        output := rule.get("targetKey").present() ? rule.text("targetKey") : "externalId"
+        for token in candidates {
+            target := declaredTarget(index.getOr(token,[]),rule,resource,output)
+            offer(matches,id,field,target,output,"declared",rule.text("label"))
+        }
+    }
+}
+
+func inferred(resource: Json, index: Dict<Json[]>, matches: Matches, fields: Dict<bool>) {
+    id := resource.text("id")
+    bag := resource.get("fields")
+    for key in bag.keys() {
+        if !referenceField(key) || fields.has(pair(id,key)) { continue }
+        for token in tokens(bag.get(key),7) {
+            if len(token) < 3 { continue }
+            claims := index.getOr(token,[])
+            if claims.length != 1 { continue }
+            target := claims[0]
+            if target.text("accountId") != resource.text("accountId") && !strongToken(token) { continue }
+            // An external id is registered before fields and outputs.
+            output := target.get("identityKeys").at(0).asText()
+            offer(matches,id,key,target.text("id"),output,"field-match","")
+        }
+    }
+}
+
+// Stronger evidence wins each ordered pair. Keep the first edge beyond
+// the limit to distinguish a full result from a truncated one.
+export func inferEdges(resources: Json[], rules: Json, existing: Json[], focus: string, limit: number) Json {
+    matches := Matches { explicit: dict<bool>(), inferred: dict<Json>(), focus, limit }
+    for edge in existing {
+        matches.explicit.put(pair(edge.text("consumerResourceId"),edge.text("providerResourceId")),true)
+    }
+    fields := dict<bool>()
+    index := identityIndex(resources,rules)
+    for resource in resources {
+        key := resource.text("pluginId") + ":" + resource.text("resourceTypeId")
+        declared(resource,rules.rows(key),index,matches,fields)
+    }
+    byId := indexBy(resources,"id")
+    for resource in resources {
+        parent := resource.text("parentResourceId")
+        if parent != "" && byId.get(parent).present() {
+            offer(matches,resource.text("id"),"parent",parent,"id","containment","")
+        }
+    }
+    for resource in resources { inferred(resource,index,matches,fields) }
+    return Json { edges: slice(matches.inferred.values(),0,limit), truncated: matches.inferred.size() > limit }
+}

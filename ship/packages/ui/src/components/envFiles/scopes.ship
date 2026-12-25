@@ -1,0 +1,109 @@
+import { indexBy } from "std/json"
+import { includes, map, filter } from "std/collections"
+import { validName } from "./syntax"
+import { withName } from "./references"
+
+export func environments(doc: Json) Json {
+    return indexBy(doc.rows("environments"),"name")
+}
+
+export func own(doc: Json, scope: string, vars: bool) Json[] {
+    if scope == "" { return doc.rows(vars ? "vars" : "shared") }
+    return environments(doc).get(scope).rows(vars ? "vars" : "entries")
+}
+
+func withRows(item: Json, key: string, rows: Json[]) Json {
+    if key == "vars" && rows.length == 0 { return item.dropKey(key) }
+    return item.set(key,rows)
+}
+
+func storeRows(doc: Json, scope: string, vars: bool, rows: Json[]) Json {
+    if scope == "" { return withRows(doc,vars ? "vars" : "shared",rows) }
+    var items: Json[] = []
+    for env in doc.rows("environments") {
+        items.push(env.text("name") == scope ? withRows(env,vars ? "vars" : "entries",rows) : env)
+    }
+    return doc.set("environments",items)
+}
+
+export func changeRow(doc: Json, scope: string, vars: bool, index: number, next: Json) Json {
+    var updated: Json[] = []
+    items := own(doc,scope,vars)
+    for i, row := range items {
+        if i != index { updated.push(row) }
+        else if next.present() { updated.push(next.dropKey("line")) }
+    }
+    if next.present() && (index < 0 || index >= items.length) { updated.push(next.dropKey("line")) }
+    return storeRows(doc,scope,vars,updated)
+}
+
+export func overrideRow(doc: Json, scope: string, vars: bool, key: string) Json {
+    shared := indexBy(own(doc,"",vars),"key").get(key)
+    if scope == "" || !shared.present() || indexBy(own(doc,scope,vars),"key").get(key).present() { return doc }
+    return changeRow(doc,scope,vars,-1,shared)
+}
+
+export func changeEnvironment(doc: Json, op: string, scope: string, name: string) Json {
+    var items = doc.rows("environments")
+    if op == "remove-env" {
+        return doc.set("environments",filter(items,(e: Json) => e.text("name") != scope))
+    }
+    rename := op == "rename" && scope != ""
+    if !validName(name) { return Json { "error": "Use a name with letters, digits, - and _." } }
+    if (!rename || scope != name) && environments(doc).get(name).present() { return Json { "error": "This environment already exists." } }
+    if rename {
+        return doc.set("environments",map(items,(e: Json) => e.text("name") == scope ? e.set("name",name) : e))
+    }
+    if items.length >= 50 { return Json { "error": "Use at most 50 environments." } }
+    items.push(Json { name, entries: [] })
+    return doc.set("environments",items)
+}
+
+func edited(row: Json, i: number, edits: Json, vars: bool) Json {
+    prefix := vars ? "var-" : ""
+    key := edits.get(prefix + "key-" + i)
+    text := edits.get(prefix + "value-" + i)
+    if !key.exists() && !text.exists() { return row }
+    var next = row.dropKey("line")
+    if key.exists() { next = next.set("key",key) }
+    if !text.exists() { return next }
+    if vars { return next.set("value",text) }
+    value := row.get("value")
+    kind := value.text("kind")
+    if kind == "named-resource" { return withName(next,text.asText()) }
+    if kind == "resource" { return next }
+    return next.set("value",value.set(kind == "secret" ? "name" : "value",text))
+}
+
+export func flushRows(doc: Json, scope: string, edits: Json) Json {
+    if edits.keys().length == 0 { return doc }
+    entries := map(own(doc,scope,false),(row: Json, i: number) => edited(row,i,edits,false))
+    vars := map(own(doc,scope,true),(row: Json, i: number) => edited(row,i,edits,true))
+    return storeRows(storeRows(doc,scope,false,entries),scope,true,vars)
+}
+
+// Overrides stay in the inherited row's position. Locally added rows follow them.
+export func visibleRows(doc: Json, scope: string, vars: bool) Json[] {
+    local := own(doc,scope,vars)
+    var rows: Json[] = []
+    var used: number[] = []
+    if scope != "" {
+        var positions = Json {}
+        for i, row := range local {
+            key := row.text("key")
+            if !positions.get(key).exists() { positions = positions.set(key,i) }
+        }
+        for shared in own(doc,"",vars) {
+            position := positions.get(shared.text("key"))
+            inherited := !position.exists()
+            index := inherited ? -1 : position.asNum()
+            item := inherited ? shared : local[index]
+            rows.push(Json { index, item, inherited, overrides: !inherited })
+            if !inherited { used.push(index) }
+        }
+    }
+    for index, item := range local {
+        if !includes(used,index) { rows.push(Json { index, item, inherited: false, overrides: false }) }
+    }
+    return rows
+}

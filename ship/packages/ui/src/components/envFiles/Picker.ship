@@ -1,0 +1,106 @@
+import { jsonField, jsonFieldKind, jsonSubArray, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { parseNumber } from "std/math"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { orgRequest } from "../organization"
+import { event } from "./model"
+import { inputClass, secondary } from "./styles"
+
+func ResourceLabel(source: string) {
+    return (
+        <div class="flex flex-col min-w-0 flex-1 items-start">
+            <span class="truncate text-sm">{jsonField(source,"displayName")}</span>
+            <span class="truncate text-xs text-on-surface-faint">{jsonField(source,"pluginName") + " · " + jsonField(source,"resourceTypeName") + " · " + jsonField(source,"accountName")}</span>
+        </div>
+    )
+}
+
+export func Picker(org: string, token: string, instance: string, payload: string, finish: (command: string) => void) {
+    var current = ""
+    var input = ""
+    var requested = ""
+    var chosen = ""
+    var sources = ""
+    var pin = false
+    var sequence = 0
+    if current != instance {
+        current = instance
+        input = ""
+        chosen = ""
+        pin = jsonField(payload,"value") == "pin"
+    }
+    query := trim(input)
+    key := instance + "/" + query
+    if requested != key {
+        requested = key
+        sequence = sequence + 1
+        id := sequence
+        sources = ""
+        spawn (() => {
+            if query != "" { sleep(250) }
+            if id != sequence { return }
+            path := "/env-files/sources?" + (query == "" ? "" : "q=" + encodeUrlComponent(query) + "&") + "limit=50"
+            result := orgRequest(org,token,"GET",path,"")
+            if id == sequence && current == instance { sources = result }
+        })()
+    }
+    rows := jsonSubArray(sources,"sources")
+    return (
+        <div class="flex flex-col">
+            <h2 class="text-sm font-semibold">Pick a resource output</h2>
+            {chosen == "" ? (
+                <div class="mt-4 flex flex-col gap-3">
+                    <input id="env-files-resource-search" ariaLabel="Search resources" type="search" autoFocus class={inputClass()}
+                        placeholder="Search by name, type or account" value={input} onInput={(v: string) => { input = v }} />
+                    {sources == "" ? (<p class="text-sm text-on-surface-faint">Loading resources…</p>) : jsonFieldKind(sources,"sources") != "array" ? (
+                        <p role="alert" class="text-sm text-danger">{jsonField(sources,"error") == "" ? "Failed to load resources" : jsonField(sources,"error")}</p>
+                    ) : rows.length == 0 ? (
+                        <p class="text-sm text-on-surface-faint">No resources with outputs.</p>
+                    ) : (
+                        <div class="max-h-80 overflow-y-auto flex flex-col rounded-lg border border-border">
+                            {rows.map((source,i) => (
+                                <button class={"px-3 py-2 text-left flex shrink-0 hover:bg-surface-sunken " + (i > 0 ? "border-t border-border" : "")}
+                                    onClick={() => { chosen = source }}>
+                                    <ResourceLabel source={source} />
+                                </button>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            ) : (
+                <div class="mt-4 flex flex-col gap-3">
+                    <div class="flex items-center gap-3 justify-between">
+                        <ResourceLabel source={chosen} />
+                        <button class={secondary()} onClick={() => { chosen = "" }}>Back</button>
+                    </div>
+                    <div class="max-h-80 overflow-y-auto flex flex-col rounded-lg border border-border">
+                        {jsonSubArray(chosen,"outputs").map((output,i) => (
+                            <button class={"flex items-center gap-3 px-3 py-2 text-left hover:bg-surface-sunken shrink-0 " + (i > 0 ? "border-t border-border" : "")}
+                                onClick={() => {
+                                    data := jsonSet(jsonSet("{}","source",chosen),"output",output)
+                                    picker := jsonSet(jsonSet(data,"pin",pin ? "true" : "false"),"loaded",jsonField(sources,"sources"))
+                                    finish(jsonSet(event("pick",parseNumber(jsonField(payload,"index")),""),"picker",picker))
+                                }}>
+                                <div class="flex flex-col min-w-0 flex-1 items-start">
+                                    <span class="truncate text-sm">{jsonField(output,"label")}</span>
+                                    <span class="truncate font-mono text-xs text-on-surface-faint">{jsonField(output,"key")}</span>
+                                </div>
+                                {jsonField(output,"sensitive") == "true" ? (
+                                    <span class="shrink-0 rounded border border-border px-1.5 text-[11px] text-on-surface-secondary">Sensitive</span>
+                                ) : null}
+                            </button>
+                        ))}
+                    </div>
+                    <div class="flex items-center gap-2 text-xs text-on-surface-secondary">
+                        <input id="env-files-pin" type="checkbox" checked={pin} ariaLabel="Pin by id" onChange={(v: bool) => { pin = v }} />
+                        <label htmlFor="env-files-pin">Pin by id</label>
+                    </div>
+                </div>
+            )}
+            <div class="mt-4 flex justify-end">
+                <button class={secondary()} onClick={() => { finish("") }}>Cancel</button>
+            </div>
+        </div>
+    )
+}

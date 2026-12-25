@@ -1,0 +1,103 @@
+import { jsonField } from "std/json"
+import { openExternalUrl } from "std/app"
+import { setUiLocale } from "std/intl"
+import { parseUserProfile, saveSavedLocale } from "@infrawrench/ship-ui-core/profile"
+import { externalLink } from "../../records"
+import { profileRequest, readProfile, saveUserProfile } from "../profile/model"
+import { Workspace } from "../../../state/Workspace"
+
+export func selectLocale(app: Workspace, code: string) {
+    app.session.locale = code
+    saveSavedLocale(code)
+    setUiLocale(code)
+}
+
+export func account(app: Workspace, action: string) {
+    if action == "email" {
+        app.profile.revision = app.profile.revision + 1
+        app.profile.pendingEmail = ""
+        app.profile.issue = ""
+        app.profile.emailDialog = true
+        return
+    }
+    if action == "password" {
+        if app.profile.passwordBusy { return }
+        app.profile.passwordBusy = true
+        app.profile.passwordIssue = ""
+    } else if action == "resend" && !app.profile.details.emailVerified {
+        if app.profile.resending || app.profile.saving { return }
+        app.profile.resending = true
+        app.profile.feedback = ""
+    } else { return }
+    tok := app.session.token
+    request := app.settings.revision
+    task := action
+    spawn (() => {
+        response := profileRequest(tok,task,"")
+        if request != app.settings.revision || tok != app.session.token { return }
+        problem := response.text("error")
+        if task == "password" {
+            app.profile.passwordBusy = false
+            url := externalLink(response.text("passwordResetUrl"))
+            if problem != "" { app.profile.passwordIssue = problem }
+            else if url == "" { app.profile.passwordIssue = "Couldn’t open the password reset page." }
+            else { openExternalUrl(url) }
+        } else {
+            app.profile.resending = false
+            app.profile.feedback = problem == "" ? "Verification email sent" : problem
+        }
+    })()
+}
+
+export func saveProfile(app: Workspace, first: string, last: string) {
+    if app.profile.saving || app.profile.resending || app.profile.emailDialog { return }
+    app.profile.revision = app.profile.revision + 1
+    app.profile.saving = true
+    app.profile.feedback = ""
+    tok := app.session.token
+    f := first
+    l := last
+    request := app.settings.revision
+    address := app.profile.details.email
+    spawn (() => {
+        saved := saveUserProfile(tok, f, l)
+        if request == app.settings.revision && tok == app.session.token {
+            failure := saved.text("error")
+            if failure != "" {
+                app.profile.feedback = failure
+            } else {
+                result := readProfile(tok)
+                if request == app.settings.revision && tok == app.session.token {
+                    // A failed refresh must leave the previous profile and draft mounted.
+                    if result.text("error") != "" {
+                        app.profile.feedback = result.text("error")
+                    } else if result.text("id") == app.profile.details.id && address == app.profile.details.email {
+                        app.profile.details = parseUserProfile(result.encode())
+                        app.profile.feedback = "Saved"
+                    } else if address == app.profile.details.email { app.profile.feedback = "Couldn’t reload the saved profile." }
+                }
+            }
+            if request == app.settings.revision && tok == app.session.token { app.profile.saving = false }
+        }
+    })()
+}
+
+// The confirmation response is authoritative. Keep the name inputs mounted and
+// the verified address visible even when the subsequent profile read fails.
+export func emailChanged(app: Workspace, address: string) {
+    confirmed := address == "" ? jsonField(app.profile.pendingEmail,"newEmail") : address
+    app.profile.details.email = confirmed
+    app.profile.details.emailVerified = true
+    app.profile.pendingEmail = ""
+    app.profile.emailDialog = false
+    app.profile.feedback = ""
+    tok := app.session.token
+    revision := app.profile.revision
+    result := readProfile(tok)
+    if revision != app.profile.revision || tok != app.session.token { return }
+    if result.text("error") != "" {
+        app.profile.feedback = result.text("error")
+    } else if result.text("id") == app.profile.details.id && result.text("email") == confirmed {
+        app.profile.details = parseUserProfile(result.encode())
+    } else { app.profile.feedback = "Couldn’t reload the saved profile." }
+}

@@ -1,0 +1,309 @@
+import { buildAad, uuid } from "std/crypto"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { SshClient, SshShell, sshOpenShell } from "std/ssh"
+import { sleep } from "std/time"
+import { WebSocket } from "std/ws"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { recordAuditEvent } from "./auth"
+import { Session, closeSession, liveSession, openSession, ownerMayType, ownerViewport, showOutput, sizeChanged } from "./consoles"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { findRow, openSecret } from "./found"
+import { withCredentials } from "./provider_call"
+import { Recorded, startRecording } from "./recording"
+import { Connected, Target, connectHost } from "./remote"
+import { ApiServices, Principal } from "./types"
+
+// A shell on a customer's host, carried over the browser's socket.
+
+const MAX_HOPS = 8
+const FULL = 4194304
+const ROOM = 1048576
+
+export struct Terminal {
+    // Everything this has open; the last client is the host itself.
+    clients: SshClient[]
+    shells: SshShell[]
+    sessionId: string
+    over: bool
+}
+
+export func newTerminal() Terminal {
+    var clients: SshClient[] = []
+    var shells: SshShell[] = []
+    return Terminal { clients, shells, sessionId: "", over: false }
+}
+
+export struct JumpRoute {
+    hops: Target[]
+    problem: string
+}
+
+func nowhere(problem: string) JumpRoute {
+    var none: Target[] = []
+    return JumpRoute { hops: none, problem }
+}
+
+func say(socket: WebSocket, frame: Json) void {
+    if socket.isOpen() { _sent := socket.send(frame.encode()) }
+}
+
+func portOf(config: Json) number { return config.num("port") > 0 ? config.num("port") : 22 }
+
+func targetOf(config: Json) Target {
+    return Target { host: config.text("host"), port: portOf(config), user: config.text("username"), privateKey: config.text("privateKey") }
+}
+
+struct Asked {
+    config: Json
+    jumpHost: bool
+    through: string
+    problem: string
+}
+
+func askAccount(services: ApiServices, orgId: string, accountId: string) Asked {
+    var jumpHost = false
+    var through = ""
+    reply := withCredentials(services, orgId, accountId, (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        jumpHost = plugin.manifest.get("jumpHost").present() && (plugin.manifest.get("jumpHost").kind() != "boolean" || plugin.manifest.flag("jumpHost"))
+        through = trim(credentials.text("connectThroughAccountId"))
+        if client.getSshConfig == null { return ClientReply.Err("Plugin does not support SSH", 400) }
+        config := client.getSshConfig
+        return config()
+    })
+    if !replyOk(reply) { return Asked { config: Json {}, jumpHost, through, problem: replyError(reply) } }
+    return Asked { config: replyJson(reply), jumpHost, through, problem: "" }
+}
+
+func accountExists(services: ApiServices, orgId: string, accountId: string) bool {
+    return findRow(services.db, "SELECT id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)]).row.present()
+}
+
+// The hosts to go through, outermost first.
+export func jumpHosts(services: ApiServices, orgId: string, first: string) JumpRoute {
+    var hops: Target[] = []
+    var seen: string[] = []
+    var next = first
+    for next != "" {
+        if includes(seen, next) { return nowhere("SSH jumpbox chain contains a cycle at account " + next) }
+        seen.push(next)
+        if hops.length >= MAX_HOPS { return nowhere("SSH jumpbox chain exceeds the maximum of " + MAX_HOPS + " hops") }
+        if !accountExists(services, orgId, next) { return nowhere("SSH jumpbox account " + next + " not found") }
+        asked := askAccount(services, orgId, next)
+        if asked.problem == "" && !asked.jumpHost { return nowhere("SSH jumpbox chain hop " + next + " is not an SSH account") }
+        if asked.problem != "" { return nowhere(asked.problem) }
+        var longer = [targetOf(asked.config)]
+        for hop in hops { longer.push(hop) }
+        hops = longer
+        next = asked.through
+    }
+    return JumpRoute { hops, problem: "" }
+}
+
+func routeTo(services: ApiServices, orgId: string, msg: Json) JumpRoute {
+    var target = Target { host: "", port: 22, user: "", privateKey: "" }
+    var through = ""
+    keyId := msg.text("sshKeyId")
+    if keyId != "" {
+        found := findRow(services.db, "SELECT encrypted_private_key AS sealed, private_key_iv AS iv FROM ssh_keys WHERE id = $1 AND organization_id = $2", [jsonValue(keyId), jsonValue(orgId)])
+        if found.problem != "" { return nowhere("The SSH key could not be read") }
+        if found.row.text("sealed") == "" || found.row.text("iv") == "" { return nowhere("SSH key not found") }
+        opened := openSecret(found.row.text("sealed"), found.row.text("iv"), services.encryptionKey, buildAad("sshKey", keyId, "privateKey"))
+        if opened.problem != "" { return nowhere("The SSH key could not be decrypted") }
+        target = Target { host: msg.text("sshHost"), port: 22, user: msg.text("sshUsername"), privateKey: opened.text }
+        through = msg.text("connectThroughAccountId")
+    } else {
+        if !accountExists(services, orgId, msg.text("accountId")) { return nowhere("Account not found") }
+        asked := askAccount(services, orgId, msg.text("accountId"))
+        if asked.problem != "" { return nowhere(asked.problem) }
+        target = targetOf(asked.config)
+        through = asked.jumpHost ? asked.through : ""
+    }
+    if through == "" { return JumpRoute { hops: [target], problem: "" } }
+    before := jumpHosts(services, orgId, through)
+    if before.problem != "" { return before }
+    var hops = before.hops
+    hops.push(target)
+    return JumpRoute { hops, problem: "" }
+}
+
+// The hosts on the way to a connected account's own, which comes last.
+export func accountRoute(services: ApiServices, orgId: string, accountId: string) JumpRoute { return routeTo(services, orgId, Json { accountId }) }
+
+export func closeTerminal(services: ApiServices, terminal: Terminal) void {
+    if terminal.over { return }
+    terminal.over = true
+    if terminal.sessionId != "" {
+        match liveSession(terminal.sessionId) {
+            s: Session => { s.recorder.finish() },
+            _ => {},
+        }
+        closeSession(services, terminal.sessionId)
+    }
+    for shell in terminal.shells { shell.destroy() }
+    // Let the host hear that the shell is over before the connection goes.
+    if terminal.shells.length > 0 { sleep(100) }
+    var i = terminal.clients.length - 1
+    for i >= 0 {
+        terminal.clients[i].end()
+        i = i - 1
+    }
+}
+
+// Hold the host back while the browser catches up.
+func waitForRoom(socket: WebSocket, shell: SshShell, resumed: () => void) void {
+    for socket.isOpen() && socket.bufferedAmount() > ROOM { sleep(50) }
+    shell.pause(false)
+    resumed()
+}
+
+func refused(connected: Connected) Json {
+    frame := Json { "type": "ssh:error", error: connected.problem }
+    return connected.trust.present() ? frame.set("code", "ssh_host_key_trust_required").merge(connected.trust) : frame
+}
+
+export func openTerminal(services: ApiServices, socket: WebSocket, who: Principal, msg: Json, terminal: Terminal) void {
+    orgId := who.orgId
+    accountId := msg.text("accountId")
+    resourceId := msg.text("resourceId")
+    fail := (frame: Json) => {
+        say(socket, frame)
+        closeTerminal(services, terminal)
+    }
+    route := routeTo(services, orgId, msg)
+    if route.problem != "" { return fail(Json { "type": "ssh:error", error: route.problem }) }
+    hops := route.hops
+    target := hops[hops.length - 1]
+    // Only the first is dialled from here; the rest are looked up by the hop before.
+    first := dialAddress("SSH host", hops[0].host)
+    if first.problem != "" { return fail(Json { "type": "ssh:error", error: first.problem }) }
+
+    forward := msg.flag("agentForward")
+    var about = Json { sshKeyId: msg.text("sshKeyId"), sshHost: target.host, sshUsername: target.user }
+    if resourceId != "" { about = about.set("resourceId", jsonValue(resourceId)) }
+    if hops.length > 1 { about = about.set("hopCount", jsonValue(hops.length)) }
+    if forward { recordAuditEvent(services, orgId, who, "ssh.agent.session_opened", "ssh-session", accountId, about) }
+    if msg.text("sshKeyId") != "" { recordAuditEvent(services, orgId, who, "ssh.session.opened", "ssh-session", accountId, about) }
+    if hops.length > 1 {
+        var steps: Json[] = []
+        for hop in hops { steps.push(Json { index: steps.length, host: hop.host, port: hop.port, username: hop.user }) }
+        chain := Json { hopCount: hops.length, hops: steps }
+        recordAuditEvent(services, orgId, who, "ssh.session.chain_opened", "ssh-session", accountId, resourceId != "" ? chain.set("resourceId", jsonValue(resourceId)) : chain)
+    }
+
+    for hop in hops {
+        final := terminal.clients.length == hops.length - 1
+        extra := final ? Json { agentForward: forward, compress: ["zlib@openssh.com", "zlib", "none"] } : Json {}
+        lost := () => {
+            if !terminal.over {
+                why := terminal.clients.length > 0 ? terminal.clients[terminal.clients.length - 1].failure() : ""
+                say(socket, why != "" ? Json { "type": "ssh:error", error: why } : Json { "type": "ssh:closed" })
+                closeTerminal(services, terminal)
+            }
+        }
+        connected := connectHost(services, orgId, "ask", terminal.clients, terminal.clients.length == 0 ? first.address : hop.host, hop, extra, lost)
+        if connected.problem != "" { return fail(refused(connected)) }
+        terminal.clients.push(connected.client)
+        if terminal.over {
+            connected.client.end()
+            return
+        }
+    }
+
+    cols := msg.num("cols") > 0 ? msg.num("cols") : 80
+    rows := msg.num("rows") > 0 ? msg.num("rows") : 24
+    recorder := startRecording(services, Recorded { orgId, userId: who.userId, accountId, resourceId, host: target.host, port: target.port, username: target.user, hops: hops.length, cols, rows })
+    if terminal.over {
+        recorder.finish()
+        return
+    }
+
+    id := uuid()
+    var none: Json[] = []
+    session := Session {
+        id,
+        orgId,
+        ownerUserId: who.userId,
+        accountId,
+        resourceId,
+        host: target.host,
+        port: target.port,
+        username: target.user,
+        cols,
+        rows,
+        recorder,
+        write: (data: string) => { for shell in terminal.shells { _written := shell.writeBase64(data) } },
+        resize: (c: number, r: number) => { for shell in terminal.shells { _sized := shell.resize(r, c) } },
+        close: () => { closeTerminal(services, terminal) },
+        toOwner: (frame: Json) => { say(socket, frame) },
+        share: jsonValue(null),
+        people: none,
+        ownerId: "",
+        viewers: [],
+        named: none
+    }
+    // What the host says before the browser knows it is connected.
+    var early: string[] = []
+    var open = false
+    var held = false
+    show := (data: string) => {
+        say(socket, Json { "type": "ssh:data", data })
+        recorder.output(data)
+        showOutput(session, data)
+        if !held && socket.bufferedAmount() > FULL && terminal.shells.length > 0 {
+            held = true
+            shell := terminal.shells[0]
+            shell.pause(true)
+            _room := spawn waitForRoom(socket, shell, () => { held = false })
+        }
+    }
+    shell := sshOpenShell(terminal.clients[terminal.clients.length - 1], cols, rows, "xterm-256color",
+        (data: string) => { if open { show(data) } else { early.push(data) } },
+        () => {
+            say(socket, Json { "type": "ssh:closed" })
+            closeTerminal(services, terminal)
+        },
+        () => {})
+    if !shell.present() {
+        recorder.finish()
+        return fail(Json { "type": "ssh:error", error: "The host did not open a shell." })
+    }
+    terminal.shells.push(shell)
+    if terminal.over || !socket.isOpen() {
+        recorder.finish()
+        shell.destroy()
+        for client in terminal.clients { client.end() }
+        return
+    }
+    terminal.sessionId = id
+    openSession(session)
+    connected := Json { "type": "ssh:connected", liveConsoleId: id }
+    say(socket, msg.text("routingKey") != "" ? connected.set("routingKey", msg.get("routingKey")) : connected)
+    open = true
+    for data in early { show(data) }
+}
+
+export func ownerSaid(services: ApiServices, terminal: Terminal, msg: Json) void {
+    kind := msg.text("type")
+    cols := msg.num("cols")
+    rows := msg.num("rows")
+    match liveSession(terminal.sessionId) {
+        s: Session => {
+            if kind == "ssh:data" && msg.text("data") != "" {
+                if ownerMayType(s) {
+                    s.write(msg.text("data"))
+                    s.recorder.input(msg.text("data"))
+                }
+            } else if cols > 0 && rows > 0 && kind == "ssh:resize" {
+                if ownerMayType(s) {
+                    s.resize(cols, rows)
+                    s.recorder.resized(cols, rows)
+                    ownerViewport(services, s, cols, rows)
+                    sizeChanged(services, s, cols, rows)
+                } else { ownerViewport(services, s, cols, rows) }
+            } else if cols > 0 && rows > 0 && kind == "console:viewport" { ownerViewport(services, s, cols, rows) }
+        },
+        _ => {},
+    }
+}

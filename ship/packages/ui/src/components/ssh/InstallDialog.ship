@@ -1,0 +1,133 @@
+import { jsonValue, readJson } from "std/json"
+import { trim } from "std/str"
+import { TrustPrompt } from "../fanout/Hosts"
+import { orgRequest } from "../organization"
+import { primary, secondary, serviceInput } from "../services/form"
+import { acceptHost } from "../terminal/model"
+import { KeyChoices, LoginFields, keysOf, portNumber } from "./HostForm"
+import { hostRequest } from "./transfer"
+import { isPort, loginFor, pickKey, rowWith } from "./tunnels"
+
+// Put a server into one of the organization's services over SSH. `target` is
+// {name, native, username, accountId, resourceTypeId, resourceId}; a native
+// one is an SSH account, which knows its own login and key.
+export func InstallDialog(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, close: () => void) {
+    var current = ""
+    var accounts: Json[] = []
+    var chosen = ""
+    var keys: Json[] = []
+    var key = ""
+    var username = ""
+    var typedName = false
+    var port = "22"
+    var loading = false
+    var busy = false
+    var problem = ""
+    var failed = false
+    var done = jsonValue(null)
+    var question = jsonValue(null)
+    host := readJson(target)
+    native := host.flag("native")
+    if current != instance {
+        current = instance
+        accounts = []
+        chosen = ""
+        username = host.text("username") == "" ? "root" : host.text("username")
+        typedName = host.text("username") != ""
+        port = "22"
+        busy = false
+        problem = ""
+        failed = false
+        done = jsonValue(null)
+        question = jsonValue(null)
+        loading = true
+        mine := instance
+        spawn (() => {
+            found := readJson(orgRequest(org, token, "GET", "/resources/ssh-install/accounts", ""))
+            held := native ? Json {} : keysOf(org, token)
+            if current != mine { return }
+            loading = false
+            accounts = found.list()
+            chosen = accounts.length > 0 ? accounts[0].text("accountId") : ""
+            keys = held.rows("keys")
+            key = pickKey(keys, username, "")
+            login := loginFor(keys, key)
+            if !typedName && login != "" { username = login }
+            problem = found.text("error") != "" ? found.text("error") : held.text("error")
+            failed = problem != ""
+        })()
+    }
+    account := rowWith(accounts, "accountId", chosen)
+    ready := !loading && !failed && account.text("accountId") != "" && (native || (key != "" && trim(username) != "" && isPort(portNumber(port))))
+    run := () => {
+        if busy || !ready { return }
+        busy = true
+        changeBusy(true)
+        problem = ""
+        mine := instance
+        var body = Json { installerAccountId: chosen, target: Json { accountId: host.text("accountId"), resourceTypeId: host.text("resourceTypeId"), resourceId: host.text("resourceId") } }
+        if !native { body = body.merge(Json { sshKeyId: key, username: trim(username), port: portNumber(port) }) }
+        spawn (() => {
+            answer := hostRequest(org, token, "POST", "/resources/ssh-install", body, 600)
+            if current != mine { return }
+            busy = false
+            changeBusy(false)
+            if answer.get("question").present() { question = answer.get("question"); return }
+            problem = answer.text("error")
+            if problem == "" { done = answer.get("data") }
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Install service on server" class="absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
+            <div class="w-full max-w-lg max-h-full overflow-y-auto rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-4">
+                <div class="flex flex-col gap-1">
+                    <h2 class="text-base font-semibold text-on-surface">Install service on server</h2>
+                    <span class="text-xs text-on-surface-muted whitespace-normal">{"Connect " + host.text("name") + " to a service account using SSH."}</span>
+                </div>
+                {done.present() ? (
+                    <div role="status" class="flex flex-col gap-1 text-sm text-on-surface-secondary">
+                        <span class="whitespace-normal">{done.text("message")}</span>
+                        {done.text("address") != "" ? <span>{"Network address: " + done.text("address")}</span> : null}
+                        {done.rows("warnings").map((line) => (<span class="text-warning whitespace-normal">{line.asText()}</span>))}
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{account.text("displayName") + " has been refreshed to include this server."}</span>
+                    </div>
+                ) : (
+                    <div class="flex flex-col gap-4">
+                        <div class="flex flex-col gap-1">
+                            <label htmlFor="install-account" class="text-xs text-on-surface-muted">Service account</label>
+                            <select id="install-account" class={serviceInput()} disabled={busy || loading} value={chosen} onChange={(v: string) => { chosen = v }}>
+                                {accounts.length == 0 ? <option value="">{loading ? "Loading…" : "Select an account"}</option> : null}
+                                {accounts.map((one) => (<option value={one.text("accountId")}>{one.text("serviceName") + ": " + one.text("displayName")}</option>))}
+                            </select>
+                            {!loading && !failed && accounts.length == 0 ? <span class="text-xs text-on-surface-muted whitespace-normal">None of your accounts can install a service over SSH yet. Add one, then return here.</span> : null}
+                            {account.text("description") != "" ? <span class="text-xs text-on-surface-muted whitespace-normal">{account.text("description")}</span> : null}
+                        </div>
+                        {native ? <span class="text-xs text-on-surface-muted">Uses this SSH account's saved connection and key.</span> : (
+                            <div class="flex flex-col gap-4">
+                                <LoginFields username={username} port={port} disabled={busy} named={(v: string) => { username = v; typedName = true }} ported={(v: string) => { port = v }} />
+                                <KeyChoices keys={keys} loading={loading} selected={key} disabled={busy} local={false} pick={(id: string) => { key = id; login := loginFor(keys, id); if !typedName && login != "" { username = login } }} />
+                            </div>
+                        )}
+                    </div>
+                )}
+                {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                {question.present() ? <TrustPrompt question={question.encode()} answer={(decision: string) => {
+                    asked := question
+                    question = jsonValue(null)
+                    if decision == "reject" { problem = "Host key was not trusted"; return }
+                    mine := instance
+                    spawn (() => {
+                        trusted := readJson(acceptHost(org, token, asked.encode()))
+                        if current != mine { return }
+                        if trusted.text("error") != "" { problem = trusted.text("error"); return }
+                        run()
+                    })()
+                }} /> : null}
+                <div class="flex justify-end gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { close() }}>{done.present() ? "Close" : "Cancel"}</button>
+                    {done.present() ? null : <button class={primary()} disabled={busy || !ready || question.present()} onClick={() => { run() }}>{busy ? "Installing…" : "Install and connect"}</button>}
+                </div>
+            </div>
+        </div>
+    )
+}

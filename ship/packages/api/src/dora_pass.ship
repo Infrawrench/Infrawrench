@@ -1,0 +1,357 @@
+// What the delivery metrics need that nobody sends: when commits were written
+// and what other tools deployed, both asked of GitHub, and word when one of the
+// four numbers moves to another band.
+
+import { Dict, dict, includes, slice, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, stringsOf } from "./auth"
+import { appUrl } from "./deliver"
+import { normalizeRepository, saveDeployEvents } from "./deploy_events"
+import { doraBandChanges, doraFigure, loadDora, summarizeDora } from "./dora"
+import { Event, publishEvent } from "./events"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { githubActiveRepos, githubCommitTime, githubConfigured, githubDeploymentStatus, githubDeployments, repoNameFits } from "./github"
+import { orNull } from "./inventory"
+import { listDomainRecords } from "./store"
+
+const HOUR_MS = 3600000
+const DAY_MS = 86400000
+
+// Each tick asks for no more than this, as all that an installation does
+// shares one hourly allowance.
+const COMMITS_PER_TICK = 60
+const COMMIT_DAYS = 90
+const COMMIT_ATTEMPTS = 3
+const IMPORT_EVERY_MS = 900000
+const REPOS_PER_IMPORT = 20
+const DEPLOYMENTS_PER_REPO = 20
+
+// The installations in these rows, by organization.
+func byOrganization(rows: Json[]) Dict<number[]> {
+    out := dict<number[]>()
+    for row in rows {
+        var list = out.getOr(row.text("organization_id"), [])
+        list.push(row.num("installation"))
+        out.put(row.text("organization_id"), list)
+    }
+    return out
+}
+
+// Commit times -------------------------------------------------------------
+
+struct Written {
+    // The time as text, or "" when nobody can say.
+    at: string
+    // GitHub could not answer, so it is worth asking again.
+    again: bool
+}
+
+func lookUp(services: ApiServices, ids: number[], repo: string, sha: string) Written {
+    if !repoNameFits(repo) { return Written { at: "", again: false } }
+    var again = false
+    for id in ids {
+        found := githubCommitTime(services, id, repo, sha)
+        if found.done {
+            at := isoMillis(found.value.asText())
+            return Written { at: finite(at) ? isoFromMillis(at) : "", again: false }
+        }
+        // Hidden from this installation, or no such commit.
+        if found.status != 404 && found.status != 422 { again = true }
+    }
+    return Written { at: "", again }
+}
+
+func findCommitTimes(services: ApiServices, owned: Dict<number[]>) {
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    retry := jsonValue(isoFromMillis(now - HOUR_MS))
+    due := rowsOrLog(
+        services.db, "[dora] commit times",
+        "SELECT DISTINCT e.organization_id, e.repository, e.commit_sha FROM deploy_events e WHERE e.commit_at IS NULL AND e.repository IS NOT NULL AND e.commit_sha IS NOT NULL AND e.deployed_at >= $1 AND NOT EXISTS (SELECT 1 FROM dora_commit_times c WHERE c.organization_id = e.organization_id AND c.repository = e.repository AND c.commit_sha = e.commit_sha AND (c.committed_at IS NOT NULL OR c.attempts >= " + COMMIT_ATTEMPTS + " OR c.checked_at > $2)) LIMIT " + COMMITS_PER_TICK,
+        [jsonValue(isoFromMillis(now - COMMIT_DAYS * DAY_MS)), retry]
+    )
+    for row in due {
+        key := [row.get("organization_id"), row.get("repository"), row.get("commit_sha")]
+        // Whoever counts the attempt makes it.
+        claimed := rowsOrLog(
+            services.db, "[dora] commit times",
+            "INSERT INTO dora_commit_times (organization_id, repository, commit_sha, attempts, checked_at) VALUES ($1, $2, $3, 1, $4) ON CONFLICT (organization_id, repository, commit_sha) DO UPDATE SET attempts = dora_commit_times.attempts + 1, checked_at = excluded.checked_at WHERE dora_commit_times.committed_at IS NULL AND dora_commit_times.attempts < " + COMMIT_ATTEMPTS + " AND dora_commit_times.checked_at <= $5 RETURNING commit_sha",
+            [key[0], key[1], key[2], stamp, retry]
+        )
+        if claimed.length == 0 { continue }
+        written := lookUp(services, owned.getOr(row.text("organization_id"), []), row.text("repository"), row.text("commit_sha"))
+        if written.again { continue }
+        _kept := rowsOrLog(
+            services.db, "[dora] commit times",
+            "UPDATE dora_commit_times SET committed_at = $4, attempts = " + COMMIT_ATTEMPTS + " WHERE organization_id = $1 AND repository = $2 AND commit_sha = $3 RETURNING commit_sha",
+            [key[0], key[1], key[2], orNull(written.at)]
+        )
+    }
+}
+
+// Deployments --------------------------------------------------------------
+
+const imported = dict<number>()
+
+// GitHub calls a deployment inactive once another has taken its place.
+func outcomeOf(state: string) string {
+    if state == "success" || state == "inactive" { return "success" }
+    return state == "failure" || state == "error" ? "failure" : "in_progress"
+}
+
+func importFrom(services: ApiServices, orgId: string, installationId: number) {
+    repos := githubActiveRepos(services, installationId)
+    if !repos.done { return eprintln("[dora] deployments of organization " + orgId + ": " + repos.message) }
+    for repo in slice(sorted(repos.value.list(), (a: Json, b: Json) => isoMillis(b.text("pushed_at")) - isoMillis(a.text("pushed_at"))), 0, REPOS_PER_IMPORT) {
+        name := repo.text("full_name")
+        listed := githubDeployments(services, installationId, name, DEPLOYMENTS_PER_REPO)
+        if !listed.done { continue }
+        var rows: Json[] = []
+        for d in listed.value.list() {
+            latest := githubDeploymentStatus(services, installationId, name, d.num("id"))
+            // What is known of it stands until GitHub answers.
+            if !latest.done { continue }
+            status := outcomeOf(latest.value.text("state"))
+            at := isoMillis(status == "success" ? latest.value.text("created_at") : d.text("created_at"))
+            if !finite(at) { continue }
+            rows.push(Json {
+                source: "github", external_key: "github:" + name + "#" + d.num("id"), kind: "deployment", name, environment: orNull(d.text("environment")), repository: normalizeRepository(name),
+                commit_sha: orNull(d.text("sha")), deployed_at: isoFromMillis(at), status, is_rollback: false,
+                url: orNull(latest.value.text("log_url") != "" ? latest.value.text("log_url") : latest.value.text("environment_url"))
+            })
+        }
+        problem := saveDeployEvents(services, orgId, rows)
+        if problem != "" { eprintln("[dora] deployments of " + name + " were not recorded: " + problem) }
+    }
+}
+
+func importDeployments(services: ApiServices, owned: Dict<number[]>) {
+    for orgId in owned.keys() {
+        now := currentMillis(services)
+        if now - imported.getOr(orgId, 0) < IMPORT_EVERY_MS { continue }
+        // Another server has just done it. Doing it twice changes nothing, but
+        // it spends the allowance.
+        if findRow(services.db, "SELECT id FROM deploy_events WHERE organization_id = $1 AND source = 'github' AND updated_at > $2 LIMIT 1", [jsonValue(orgId), jsonValue(isoFromMillis(now - IMPORT_EVERY_MS))]).row.present() { continue }
+        imported.put(orgId, now)
+        for id in owned.getOr(orgId, []) { importFrom(services, orgId, id) }
+    }
+}
+
+export func readDeployments(services: ApiServices) void {
+    if !githubConfigured() { return }
+    found := findRows(services.db, "SELECT organization_id, CAST(installation_id AS double precision) AS installation FROM github_installations WHERE deleted_at IS NULL ORDER BY installation_id", [])
+    // Without this list every commit would look like one nobody can see.
+    if found.problem != "" { return eprintln("[dora] installations: " + found.problem) }
+    owned := byOrganization(found.rows)
+    importDeployments(services, owned)
+    findCommitTimes(services, owned)
+}
+
+// Bands --------------------------------------------------------------------
+
+const BAND_DAYS = 30
+
+func labelOf(metric: string) string {
+    return match metric {
+        "deployment_frequency" => "Deployment frequency",
+        "lead_time" => "Lead time for changes",
+        "change_failure_rate" => "Change failure rate",
+        _ => "Time to restore",
+    }
+}
+
+// The 30 whole days up to today against the 30 up to yesterday. All of today's
+// runs compare the same, and the event's key lets only the first one tell.
+func checkBands(services: ApiServices, orgId: string) {
+    now := currentMillis(services)
+    end := floor(now / DAY_MS) * DAY_MS
+    start := end - BAND_DAYS * DAY_MS
+    // The earliest deployment the comparison can see.
+    since := start - DAY_MS - BAND_DAYS * DAY_MS
+    if !findRow(services.db, "SELECT id FROM deploy_events WHERE organization_id = $1 AND deployed_at >= $2 LIMIT 1", [jsonValue(orgId), jsonValue(isoFromMillis(since))]).row.present() { return }
+    loaded := loadDora(services.db, orgId, start - DAY_MS, end, now)
+    if loaded.problem != "" { return eprintln("[dora] band check for organization " + orgId + " failed: " + loaded.problem) }
+    day := (at: number) => isoFromMillis(at).slice(0, 10)
+    for c in doraBandChanges(summarizeDora(loaded.analysis, start - DAY_MS, end - DAY_MS), summarizeDora(loaded.analysis, start, end)) {
+        metric := c.text("metric")
+        _told := publishEvent(services, orgId, Event {
+            kind: "dora.band_changed", severity: c.text("direction") == "worsened" ? "warning" : "info",
+            title: labelOf(metric) + " " + c.text("direction") + " from " + c.text("previousBand") + " to " + c.text("band") + " (" + doraFigure(metric, c.num("value")) + ")",
+            url: appUrl(services, "/org/" + orgId + "/delivery"), accountId: "", environment: "",
+            data: c.merge(Json { windowStart: day(start), windowEnd: day(end - DAY_MS) }),
+            key: "dora-band:" + orgId + ":" + metric + ":" + day(end)
+        })
+    }
+}
+
+export func checkDoraBands(services: ApiServices) void {
+    asked := findRows(services.db, "SELECT DISTINCT organization_id FROM event_subscriptions WHERE enabled = TRUE", [])
+    if asked.problem != "" { return eprintln("[dora] bands: " + asked.problem) }
+    for row in asked.rows {
+        orgId := row.text("organization_id")
+        var wanted = false
+        for sub in listDomainRecords(services.db, "event_subscriptions", orgId) {
+            kinds := stringsOf(sub.get("eventTypes"))
+            if sub.flag("enabled") && (kinds.length == 0 || includes(kinds, "dora.band_changed")) { wanted = true }
+        }
+        if wanted { checkBands(services, orgId) }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { jwtSignHs256 } from "std/crypto"
+    import { set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { readJson } from "std/json"
+    import { SqlDb, openSql, sqlClose, sqlExec } from "std/sql"
+    import { contains, join, len } from "std/str"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { wave4_catalog_sreDomain } from "./domains/wave4_catalog_sre"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+
+    // Made for this test and used nowhere else.
+    const KEY = "MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAMHOoMRGUkX4R0gQ4X96k2wbw4DQBHg4XvgaH9Jj03mmLW3t/FTE6Bqf4VVJv1LUMjX7ldgSLbbUFnXzblUMj4n0WYFITCTJDSmmTzvGKhsENVRskT738rPvvsmfR43yg17Z3jJsYQ0A+V/GGkQmz64WEhxkwqEN/Y6ygGh7Ve7nAgMBAAECgYEApvktm0x2r5/DUfxxOxJRFvAolL8jSqxObfSb+/hTh1g7hZ1nK2VmDyI10fQyqNr203mI1Np8lirNmxt6sD2dH58b7hGWFAMqp3/CIyzqWif+5vu05TzfUojRg0nJoT1vpW2bnp4KWIOv+q2smr0YKXnOpPE3/dy/SeBWEtq0dZECQQDftGyF8s1SQqqCbGlH+2HP3N5VJy5Pho5Fyq2p0utjOhkyMNP2GLG7GCvvJlgGOK21lGtTsyq8aF824mCETO0JAkEA3clC2npcEcRnj9KdGwExerUhccyMDgMP5VIeukm8FePyul//CaZIoRY3WuOnGEi75Xm66jyOcMC/0pjAs5PobwJBANfolpmNp3eOmm0430A3MsdhYEEFiN/+eVCI9qYiyUdC6tCTafBrExcFlFnEQ07140qOzivBkCy5+7PIN+lZKakCQBB+iVRKSVKg8rrFhR2fBxkDI4udFMVuAN6jLtnX5f8SxtiJjyQek8Q3LMK7r4+kySSV2wrUmhtUmm+FIL+6Pk0CQGmBQl3wbLxG+urDUTcJWN9/hb5sKdAeDm6XPI8SP5xLy31AIbW1yp1sSf9INmTggZaZBbsdlG/dHB35bDbBw70="
+    const NOW = 1766656800
+
+    func run(db: SqlDb, sql: string) { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+    func setup(db: SqlDb, clock: number[], answer: (path: string) => Json) ApiServices {
+        assert(initCoreSchema(db))
+        envSet("GITHUB_APP_ID", "1")
+        envSet("GITHUB_APP_PRIVATE_KEY", "-----BEGIN " + "PRIVATE KEY-----\n" + KEY + "\n-----END PRIVATE KEY-----")
+        return ApiServices {
+            db, production: false, encryptionKey: "", sessionSecret: "s", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                url := req.text("url")
+                if contains(url, "/access_tokens") { return Json { status: 201, body: Json { token: "t", expires_at: isoFromMillis((clock[0] + 3600) * 1000) }.encode() } }
+                return answer(url.slice(len("https://api.github.com"), len(url)))
+            } } },
+            nowSec: () => clock[0]
+        }
+    }
+
+    [test]
+    func deployments_and_commit_times_come_from_github() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        clock := [NOW]
+        asked := dict<number>()
+        state := ["success"]
+        said := (value: Json) => Json { status: 200, body: value.encode() }
+        services := setup(db, clock, (path: string) => {
+            asked.put(path, asked.getOr(path, 0) + 1)
+            if contains(path, "/installation/repositories") {
+                return said(Json { repositories: [Json { full_name: "Acme/api", pushed_at: "2025-12-20T00:00:00Z" }, Json { full_name: "Acme/old", pushed_at: "2025-12-24T00:00:00Z", archived: true }] })
+            }
+            if contains(path, "/deployments/5/statuses") { return state[0] == "" ? Json { status: 502, body: "" } : said(jsonValue([Json { state: state[0], created_at: "2025-12-20T10:05:00Z", log_url: "", environment_url: "https://api.test" }])) }
+            if contains(path, "/statuses") { return said(jsonValue([Json { state: "error", created_at: "2025-12-21T10:05:00Z", log_url: "https://log.test" }])) }
+            if contains(path, "/deployments?") {
+                return said(jsonValue([
+                    Json { id: 6, sha: "bbbbbbbbbb", environment: "production", created_at: "2025-12-21T10:00:00Z" },
+                    Json { id: 5, sha: "aaaaaaaaaa", environment: "production", created_at: "2025-12-20T10:00:00Z" }
+                ]))
+            }
+            if contains(path, "/commits/aaaaaaaaaa") { return said(Json { commit: Json { author: Json { date: "2025-12-20T08:05:00+00:00" } } }) }
+            return Json { status: contains(path, "/commits/bbbbbbbbbb") ? 502 : 404, body: "{}" }
+        })
+        run(db, "INSERT INTO organizations (id, display_name) VALUES ('dora_gh', 'Org'), ('dora_none', 'Other')")
+        run(db, "INSERT INTO github_installations (id, organization_id, installation_id) VALUES ('g', 'dora_gh', 81001)")
+        // One named by a provider for a repository nobody can see.
+        run(db, "INSERT INTO deploy_events (id, organization_id, source, external_key, name, repository, commit_sha, deployed_at, status) VALUES ('d', 'dora_gh', 'api', 'api:1', 'x', 'Acme/hidden', 'cccccccccc', '2025-12-20T00:00:00.000Z', 'success')")
+        times := () => {
+            var out: string[] = []
+            for r in findRows(db, "SELECT * FROM dora_commit_times ORDER BY commit_sha", []).rows { out.push(r.text("commit_sha").slice(0, 1) + r.num("attempts") + r.text("committed_at")) }
+            return join(out, " ")
+        }
+        kept := () => findRow(db, "SELECT * FROM deploy_events WHERE external_key = 'github:Acme/api#5'", []).row
+
+        readDeployments(services)
+        assertEq(kept().text("name") + " " + kept().text("repository") + " " + kept().text("deployed_at") + " " + kept().text("status") + " " + kept().text("url"), "Acme/api Acme/api 2025-12-20T10:05:00.000Z success https://api.test")
+        failed := findRow(db, "SELECT * FROM deploy_events WHERE external_key = 'github:Acme/api#6'", []).row
+        assertEq(failed.text("deployed_at") + " " + failed.text("status") + " " + failed.text("url"), "2025-12-21T10:00:00.000Z failure https://log.test")
+        assertEq(times(), "a32025-12-20T08:05:00.000Z b1 c3")
+        assert(!asked.has("/repos/Acme/old/deployments?per_page=20"))
+
+        // Nothing is asked twice until it is due, here or on another server.
+        readDeployments(services)
+        imported.remove("dora_gh")
+        readDeployments(services)
+        assertEq(asked.getOr("/repos/Acme/api/deployments?per_page=20", 0), 1)
+        assertEq(asked.getOr("/repos/Acme/api/commits/bbbbbbbbbb", 0), 1)
+
+        // A status that cannot be read does not undo the one we have, and a
+        // commit that cannot be read is given up on after three attempts.
+        state[0] = ""
+        id := kept().text("id")
+        for _again in [1, 2, 3] {
+            clock[0] = clock[0] + 3601
+            readDeployments(services)
+        }
+        assertEq(asked.getOr("/repos/Acme/api/deployments?per_page=20", 0), 4)
+        assertEq(kept().text("id") + kept().text("status"), id + "success")
+        assertEq(asked.getOr("/repos/Acme/api/commits/bbbbbbbbbb", 0), 3)
+        assertEq(asked.getOr("/repos/Acme/hidden/commits/cccccccccc", 0), 1)
+        assertEq(times(), "a32025-12-20T08:05:00.000Z b3 c3")
+
+        // The delivery page reads them.
+        addUser(services, "u", "u@app.test", "U")
+        addMember(services, "dora_gh", "u", "owner")
+        router := makeApiRouter([wave4_catalog_sreDomain()], services)
+        token := jwtSignHs256(Json { sub: "u", email: "u@app.test", exp: clock[0] + 600 }, "s", Json {})
+        ask := (method: string, path: string, body: Json) => router.handle(makeHttpRequest(method, "https://app.test/api/org/dora_gh/dora" + path, Json { authorization: "Bearer " + token, "content-type": "application/json" }, body.present() ? body.encode() : ""))
+        report := readJson(ask("GET", "", jsonValue(null)).bodyText())
+        assertEq(report.get("summary").get("deploymentFrequency").num("deploys"), 1)
+        assertEq(report.get("summary").get("leadTime").num("value"), 2)
+        assertEq(report.num("eventCount"), 3)
+        assertEq(readJson(ask("GET", "/changes?dimension=repository&value=acme/api", jsonValue(null)).bodyText()).rows("changes")[0].text("source"), "github")
+        assertEq(ask("GET", "?groupBy=team", jsonValue(null)).status(), 400)
+
+        // One sent to the API is kept once, and its repository as GitHub names it.
+        sent := Json { externalId: "b9", name: "api", environment: "production", deployedAt: "2025-12-22T10:00:00Z", repository: "https://github.com/Acme/api.git", commitSha: "dddddddddd", commitAt: "2025-12-22T09:00:00Z" }
+        first := ask("POST", "/deployments", sent)
+        assertEq(first.status(), 201)
+        assertEq(ask("POST", "/deployments", sent.dropKey("commitAt").set("status", jsonValue("failure"))).bodyText(), first.bodyText())
+        saved := findRow(db, "SELECT * FROM deploy_events WHERE external_key = 'api:b9'", []).row
+        assertEq(saved.text("repository") + " " + saved.text("status") + " " + saved.text("commit_at"), "Acme/api failure 2025-12-22T09:00:00.000Z")
+        assertEq(readJson(ask("POST", "/deployments", sent.set("commitSha", jsonValue("nope"))).bodyText()).text("error"), "commitSha must be a hexadecimal commit SHA")
+        // Figures are not made up when the data cannot be read.
+        run(db, "DROP TABLE incidents")
+        assertEq(ask("GET", "", jsonValue(null)).status(), 500)
+    }
+
+    [test]
+    func a_metric_that_changes_band_is_told_once_a_day() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        clock := [NOW]
+        services := setup(db, clock, (_path: string) => Json { status: 404, body: "" })
+        run(db, "INSERT INTO organizations (id, display_name) VALUES ('a', 'A'), ('b', 'B')")
+        run(db, "INSERT INTO event_subscriptions (id, organization_id, name, destination_kind, url, event_types) VALUES ('s', 'a', 'All', 'webhook', 'https://8.8.8.8/in', '[]'), ('t', 'b', 'Other', 'webhook', 'https://8.8.8.8/in', '[\"slo.burn_alert\"]')")
+        // 30 deployments up to today, of which yesterday's window has 29.
+        for org in ["a", "b"] {
+            for i := 0; i < 30; i++ {
+                at := (floor(NOW / 86400) - 1) * DAY_MS + HOUR_MS - i * 20 * HOUR_MS
+                run(db, "INSERT INTO deploy_events (id, organization_id, source, external_key, name, environment, commit_at, deployed_at, status) VALUES ('" + org + i + "', '" + org + "', 'api', 'api:" + i + "', 'api', 'prod', '" + isoFromMillis(at - 3 * HOUR_MS) + "', '" + isoFromMillis(at) + "', 'success')")
+            }
+        }
+        checkDoraBands(services)
+        told := findRows(db, "SELECT * FROM event_deliveries", []).rows
+        assertEq(told.length, 1)
+        assertEq(told[0].text("event_type") + " " + told[0].text("idempotency_key"), "dora.band_changed dora-band:a:deployment_frequency:2025-12-25")
+        event := readJson(told[0].text("payload"))
+        assertEq(event.text("title") + " " + event.text("severity") + " " + event.text("url"), "Deployment frequency improved from high to elite (1/day) info https://app.test/org/a/delivery")
+        data := event.get("data")
+        assertEq(data.text("previousBand") + data.text("band") + data.text("direction") + data.num("value") + " " + data.num("sample") + " " + data.text("windowStart") + " " + data.text("windowEnd"), "higheliteimproved1 30 2025-11-25 2025-12-24")
+        clock[0] = clock[0] + 21600
+        checkDoraBands(services)
+        assertEq(findRows(db, "SELECT id FROM event_deliveries", []).rows.length, 1)
+    }
+}

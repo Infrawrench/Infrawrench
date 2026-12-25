@@ -1,0 +1,283 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { encodeUrlComponent } from "std/url"
+import {
+    contains,
+    indexOf,
+    join,
+    len,
+    stripPrefix,
+    substring,
+    toBase64,
+    toLower
+} from "std/str"
+import { floor } from "std/math"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+            return parsed.text("message")
+        }
+        errField := parsed.get("error")
+        if errField.kind() == "object" && errField.get("message").kind() == "string" && errField.text("message") != "" {
+            return errField.text("message")
+        }
+        if errField.kind() == "string" {
+            return errField.asText()
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func hexNibble(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx < 0 ? 0 : idx
+}
+
+func xorByte(a: number, b: number) number {
+    var out = 0
+    var bit = 1
+    var x = a
+    var y = b
+    var i = 0
+    for i < 8 {
+        bx := x % 2
+        by := y % 2
+        if bx != by {
+            out = out + bit
+        }
+        x = floor(x / 2)
+        y = floor(y / 2)
+        bit = bit * 2
+        i = i + 1
+    }
+    return out
+}
+
+func hex16(val: number) string {
+    digits := "0123456789abcdef"
+    d3 := floor(val / 4096) % 16
+    d2 := floor(val / 256) % 16
+    d1 := floor(val / 16) % 16
+    d0 := val % 16
+    return substring(digits, d3, d3 + 1) + substring(digits, d2, d2 + 1) + substring(digits, d1, d1 + 1) + substring(digits, d0, d0 + 1)
+}
+
+// Stable, non-reversible id for an API key (FNV-1a 64-bit), matching BigInt implementation exactly.
+export func keyFingerprint(value: string) string {
+    // 0xcbf29ce484222325 in four 16-bit little-endian limbs
+    var h0 = 8997
+    var h1 = 33826
+    var h2 = 40164
+    var h3 = 52210
+
+    hex := bytesToHex(utf8(value))
+    n := len(hex)
+    var i = 0
+    for i + 2 <= n {
+        b := hexNibble(substring(hex, i, i + 1)) * 16 + hexNibble(substring(hex, i + 1, i + 2))
+        h0Hi := floor(h0 / 256)
+        h0Lo := h0 % 256
+        h0 = h0Hi * 256 + xorByte(h0Lo, b)
+
+        // Multiply by FNV-1a 64-bit prime 0x00000100000001b3 = 435 + 256 * 2^32 (mod 2^64)
+        t0 := h0 * 435
+        r0 := t0 % 65536
+        c1 := floor(t0 / 65536)
+
+        t1 := h1 * 435 + c1
+        r1 := t1 % 65536
+        c2 := floor(t1 / 65536)
+
+        t2 := h2 * 435 + h0 * 256 + c2
+        r2 := t2 % 65536
+        c3 := floor(t2 / 65536)
+
+        t3 := h3 * 435 + h1 * 256 + c3
+        r3 := t3 % 65536
+
+        h0 = r0
+        h1 = r1
+        h2 = r2
+        h3 = r3
+        i = i + 2
+    }
+    return "key-" + hex16(h3) + hex16(h2) + hex16(h1) + hex16(h0)
+}
+
+export func buildAlgoliaQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func isRetryableStatus(status: number) bool {
+    return status == 0 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+export func isV3RefusedStatus(status: number) bool {
+    return status == 400 || status == 404 || status == 405 || status == 422
+}
+
+export func hasCrawlerCreds(creds: Json) bool {
+    return creds.text("crawlerUserId") != "" && creds.text("crawlerApiKey") != ""
+}
+
+func keyHeaders(appId: string, apiKey: string) Json {
+    return Json {
+        Accept: "application/json",
+        "x-algolia-application-id": appId,
+        "x-algolia-api-key": apiKey
+    }
+}
+
+func algoliaRequest(hosts: string[], headers: Json, caCert: string, missingMsg: string, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    if missingMsg != "" {
+        return Json {
+            ok: false,
+            status: 401,
+            body: null,
+            error: "Algolia API error 401 for " + path + ": " + summarizeBody(missingMsg)
+        }
+    }
+    qs := buildAlgoliaQuery(query)
+    fullPath := qs == "" ? path : (contains(path, "?") ? path + "&" + substring(qs, 1, len(qs)) : path + qs)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+
+    var lastRes = Json { ok: false, status: 0, body: null, error: "Algolia network error for " + path }
+    for host in hosts {
+        res := typedRestRequest(Json {
+            vendor: "Algolia",
+            url: host + fullPath,
+            errorPath: path,
+            method,
+            headers,
+            body: encodedBody,
+            caCert,
+            contentType: "with-body",
+            responseAs: "text"
+        }, http)
+        status := res.num("status")
+        if res.flag("ok") {
+            rawText := res.text("body")
+            if status == 204 || rawText == "" {
+                return Json { ok: true, status, body: null, error: "" }
+            }
+            return Json { ok: true, status, body: readJson(rawText), error: "" }
+        }
+        prefix := "Algolia API error " + status + " for " + path + ": "
+        errText := res.text("error")
+        rawBody := stripPrefix(errText, prefix)
+        formattedErr := status > 0 ? prefix + summarizeBody(rawBody) : errText
+        lastRes = Json { ok: false, status, body: null, error: formattedErr }
+        if !isRetryableStatus(status) {
+            return lastRes
+        }
+    }
+    return lastRes
+}
+
+export func searchHosts(appId: string, method: string) string[] {
+    id := toLower(appId)
+    first := method == "GET" ? "https://" + id + "-dsn.algolia.net" : "https://" + id + ".algolia.net"
+    return [
+        first,
+        "https://" + id + "-1.algolianet.com",
+        "https://" + id + "-2.algolianet.com",
+        "https://" + id + "-3.algolianet.com"
+    ]
+}
+
+export func analyticsBaseHost(region: string) string {
+    return region != "" ? "https://analytics." + region + ".algolia.com" : "https://analytics.algolia.com"
+}
+
+export func searchCall(creds: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    return algoliaRequest(
+        searchHosts(creds.text("appId"), method),
+        keyHeaders(creds.text("appId"), creds.text("apiKey")),
+        creds.text("caCert"),
+        "",
+        http,
+        method,
+        path,
+        query,
+        body
+    )
+}
+
+export func analyticsCall(creds: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    return algoliaRequest(
+        [analyticsBaseHost(creds.text("analyticsRegion"))],
+        keyHeaders(creds.text("appId"), creds.text("apiKey")),
+        creds.text("caCert"),
+        "",
+        http,
+        method,
+        path,
+        query,
+        body
+    )
+}
+
+export func usageCall(creds: Json, http: HttpHostServices, path: string, query: Json) Json {
+    usageKey := creds.text("usageApiKey")
+    missing := usageKey == "" ? "No Usage API key on this account." : ""
+    return algoliaRequest(
+        ["https://usage.algolia.com"],
+        keyHeaders(creds.text("appId"), usageKey),
+        creds.text("caCert"),
+        missing,
+        http,
+        "GET",
+        path,
+        query,
+        jsonValue(null)
+    )
+}
+
+export func monitoringCall(creds: Json, http: HttpHostServices, path: string, query: Json) Json {
+    monKey := creds.text("monitoringApiKey")
+    missing := monKey == "" ? "No Monitoring API key on this account." : ""
+    return algoliaRequest(
+        ["https://status.algolia.com"],
+        keyHeaders(creds.text("appId"), monKey),
+        creds.text("caCert"),
+        missing,
+        http,
+        "GET",
+        path,
+        query,
+        jsonValue(null)
+    )
+}
+
+export func crawlerCall(creds: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    basic := toBase64(creds.text("crawlerUserId") + ":" + creds.text("crawlerApiKey"))
+    missing := hasCrawlerCreds(creds) ? "" : "No crawler credentials on this account."
+    return algoliaRequest(
+        ["https://crawler.algolia.com/api"],
+        Json {
+            Accept: "application/json",
+            Authorization: "Basic " + basic
+        },
+        creds.text("caCert"),
+        missing,
+        http,
+        method,
+        path,
+        query,
+        body
+    )
+}

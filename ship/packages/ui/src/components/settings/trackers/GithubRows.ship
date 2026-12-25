@@ -1,0 +1,192 @@
+import { jsonValue, readJson, indexBy, jsonSubArray } from "std/json"
+import { includes } from "std/collections"
+import { join } from "std/str"
+import { repoValues, repoKey } from "../../issues/destination"
+import { MultiSelect } from "../../MultiSelect"
+import { strings } from "../../records"
+import { labelStyle } from "../styles"
+import { input } from "./Common"
+import { RepoPicker } from "./GithubControls"
+import { firstCentre, loadBranches } from "./githubDraft"
+
+func choices(data: Json, selected: Json) string[] {
+    rows := data.rows("rows")
+    indexed := indexBy(rows,"id")
+    // Keep selections that GitHub no longer lists, so the user can remove them.
+    for value in strings(selected.list()) {
+        if !indexed.get(value).present() { rows.push(Json { id: value, label: value }) }
+    }
+    return jsonSubArray(Json { rows }.encode(),"rows")
+}
+
+export func MultiChoice(org: string, token: string, scope: string, id: string, field: string, repo: Json, selected: Json,
+    labelled: bool, disabled: bool, expanded: string, expand: (value: string) => void, edit: (value: Json) => void) {
+    var requested = ""
+    var nonce = 0
+    var generation = 0
+    var data = Json {}
+    key := repoKey(repo)
+    request := scope + "/" + id + "/" + key + "/" + nonce
+    if request != requested {
+        requested = request
+        generation = generation + 1
+        data = Json {}
+        if key != "" {
+            ticket := generation
+            spawn (() => {
+                result := repoValues(org,token,repo,field)
+                if requested == request && ticket == generation { data = result }
+            })()
+        }
+    }
+    label := field == "labels" ? "Labels" : "Assignees"
+    hint := field == "labels" ? "No labels" : "Unassigned"
+    empty := field == "labels" ? "This repository has no labels" : "Nobody can be assigned in this repository"
+    loading := key != "" && !data.get("rows").present()
+    problem := data.text("error")
+    status := loading ? "Loading…" : problem != "" ? problem : empty
+    open := expanded == id && !disabled
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            {labelled ? <span class={labelStyle()}>{label}</span> : null}
+            {disabled ? (
+                <button id={id} disabled ariaLabel={label} class={input() + " text-left truncate"}>{selected.list().length == 0 ? hint : join(strings(selected.list()),", ")}</button>
+            ) : (
+                <MultiSelect id={id} label={label} hint={hint} options={choices(data,selected)} value={selected.encode()} expanded={open} status={status}
+                    expand={(show: bool) => { expand(show ? id : "") }}
+                    change={(value: string) => { if !disabled { edit(readJson(value)) } }} />
+            )}
+            {open && problem != "" ? <button class="mt-1 text-xs underline self-start" onClick={() => { nonce = nonce + 1 }}>Retry</button> : null}
+        </div>
+    )
+}
+
+func optionalValue(value: string) Json {
+    return value == "" ? jsonValue(null) : jsonValue(value)
+}
+
+export func RouteRow(org: string, token: string, scope: string, row: Json, index: number, count: number, centres: Json, repos: Json,
+    canEdit: bool, busy: bool, expanded: string, expand: (value: string) => void, change: (action: string, patch: Json) => void) {
+    rule := row.get("match")
+    id := "github-route-" + index
+    locked := busy || !canEdit
+    edit := (value: Json) => { if !locked { change("edit",value) } }
+    return (
+        <div class="flex flex-col gap-2 border border-border rounded-lg p-3 shrink-0">
+            <div class="flex flex-wrap gap-2">
+                <div class="flex flex-col flex-1 min-w-[128px]">
+                    <select id={id + "-kind"} ariaLabel="Match by" value={rule.text("kind")} disabled={locked} class={input()}
+                        onChange={(v: string) => {
+                            edit(Json { "match": v == "tag" ? Json { kind: "tag", tagKey: "", tagValue: null } : firstCentre(centres) })
+                        }}>
+                        <option value="cost_centre">Cost centre</option>
+                        <option value="tag">Tag</option>
+                    </select>
+                </div>
+                {rule.text("kind") == "cost_centre" ? (
+                    <div class="flex flex-col flex-[2] min-w-[160px]">
+                        <select id={id + "-centre"} ariaLabel="Cost centre" value={rule.text("costCentreId")} disabled={locked} class={input()}
+                            onChange={(v: string) => { edit(Json { "match": Json { kind: "cost_centre", costCentreId: v } }) }}>
+                            <option value="">Select a cost centre</option>
+                            {centres.list().map((item) => (
+                                <option value={item.text("id")}>{item.text("name")}</option>
+                            ))}
+                        </select>
+                    </div>
+                ) : (
+                    <div class="flex gap-2 flex-[2] min-w-[160px]">
+                        <input id={id + "-key"} ariaLabel="Tag key" placeholder="Tag key" value={rule.text("tagKey")} disabled={locked} class={input() + " flex-1"}
+                            onInput={(v: string) => { edit(Json { "match": rule.set("tagKey",v) }) }} />
+                        <input id={id + "-value"} ariaLabel="Any value" placeholder="Any value" value={rule.text("tagValue")} disabled={locked} class={input() + " flex-1"}
+                            onInput={(v: string) => { edit(Json { "match": rule.set("tagValue",optionalValue(v)) }) }} />
+                    </div>
+                )}
+            </div>
+            <RepoPicker id={id + "-repo"} catalog={repos} current={row.get("repo")} allowNone={false} disabled={locked}
+                selectRepo={(value: Json) => { if value.present() { expand(""); edit(Json { repo: value }) } }} />
+            <div class="flex gap-2">
+                {["labels","assignees"].map((field) => (
+                    <MultiChoice org={org} token={token} scope={scope} id={id + "-" + field} field={field} repo={row.get("repo")} selected={row.get(field)}
+                        labelled={false} disabled={locked} expanded={expanded} expand={expand} edit={(value: Json) => { edit(Json {}.set(field,value)) }} />
+                ))}
+            </div>
+            {canEdit ? (
+                <div class="flex gap-3 text-xs">
+                    <button class="text-on-surface-muted disabled:opacity-40" disabled={busy || index == 0} onClick={() => { change("up",Json {}) }}>Move up</button>
+                    <button class="text-on-surface-muted disabled:opacity-40" disabled={busy || index + 1 == count} onClick={() => { change("down",Json {}) }}>Move down</button>
+                    <button class="text-danger" disabled={busy} onClick={() => { change("remove",Json {}) }}>Remove</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func SourceRow(org: string, token: string, scope: string, row: Json, index: number, scopes: Json[], repos: Json,
+    canEdit: bool, busy: bool, edit: (patch: Json) => void, remove: () => void) {
+    var requested = ""
+    var generation = 0
+    var nonce = 0
+    var data = Json {}
+    repo := row.get("repo")
+    id := "github-source-" + index
+    request := scope + "/" + id + "/" + repoKey(repo) + "/" + nonce
+    if requested != request {
+        requested = request
+        generation = generation + 1
+        data = Json {}
+        ticket := generation
+        spawn (() => {
+            branches := loadBranches(org,token,repo)
+            if requested == request && ticket == generation { data = branches }
+        })()
+    }
+    loading := data.kind() != "array" && data.text("error") == ""
+    branch := row.text("baseBranch")
+    branches := strings(data.list())
+    locked := busy || !canEdit
+    return (
+        <div class="flex flex-col gap-2 rounded-lg border border-border p-3 shrink-0">
+            <div class="flex gap-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} for={id + "-scope"}>IaC state</label>
+                    <select id={id + "-scope"} ariaLabel="IaC state" class={input()} disabled={locked} value={row.text("iacAccountId")}
+                        onChange={(v: string) => { edit(Json { iacAccountId: optionalValue(v) }) }}>
+                        {scopes.map((item) => (
+                            <option value={item.text("accountId")}>{item.text("label")}</option>
+                        ))}
+                    </select>
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} for={id + "-repo"}>Repository</label>
+                    <RepoPicker id={id + "-repo"} catalog={repos} current={repo} allowNone={false} disabled={locked}
+                        selectRepo={(value: Json) => { if value.present() { edit(Json { repo: value, baseBranch: null }) } }} />
+                </div>
+            </div>
+            <div class="flex gap-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} for={id + "-branch"}>Base branch</label>
+                    <select id={id + "-branch"} ariaLabel="Base branch" class={input()} disabled={locked || loading} value={branch}
+                        onChange={(v: string) => { edit(Json { baseBranch: optionalValue(v) }) }}>
+                        <option value="">{loading ? "Loading…" : "Default branch"}</option>
+                        {branch != "" && !includes(branches,branch) ? <option value={branch}>{branch}</option> : null}
+                        {branches.map((name) => (
+                            <option value={name}>{name}</option>
+                        ))}
+                    </select>
+                    {data.text("error") != "" ? (
+                        <div class="flex gap-1 text-xs text-danger">
+                            <p class="whitespace-normal">{data.text("error")}</p>
+                            <button class="underline" onClick={() => { nonce = nonce + 1 }}>Retry</button>
+                        </div>
+                    ) : null}
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} for={id + "-directory"}>Directory of the root module</label>
+                    <input id={id + "-directory"} ariaLabel="Directory of the root module" class={input()} disabled={locked} value={row.text("directory")}
+                        placeholder="infra/prod" onInput={(v: string) => { edit(Json { directory: v }) }} />
+                </div>
+            </div>
+            {canEdit ? <button class="text-xs text-danger self-start" disabled={busy} onClick={remove}>Remove</button> : null}
+        </div>
+    )
+}

@@ -1,0 +1,269 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, join, padStart } from "std/str"
+import { round, fixed } from "std/math"
+import { includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import {
+    hetznerGet,
+    hetznerGetAll,
+    hetznerPost,
+    hetznerPut,
+    hetznerDelete,
+    trailingId,
+    formBool,
+    parseNum
+} from "./api"
+
+func toGb(bytesVal: Json) number {
+    if bytesVal.kind() != "number" || bytesVal.asNum() <= 0 { return 0 }
+    return round((bytesVal.asNum() / 1000000000) * 100) / 100
+}
+
+func describePlan(plan: Json) string {
+    if plan.kind() != "object" { return "" }
+    hour := padStart("" + plan.num("hour"), 2, "0")
+    minute := padStart("" + plan.num("minute"), 2, "0")
+    timeStr := hour + ":" + minute + " UTC"
+    var cadence = "daily"
+    if plan.get("day_of_month").present() {
+        cadence = "monthly on day " + plan.text("day_of_month")
+    } else if plan.get("day_of_week").present() {
+        cadence = "weekly on day " + plan.text("day_of_week")
+    }
+    return cadence + " at " + timeStr + ", keep " + plan.num("max_snapshots")
+}
+
+export func mapStorageBox(b: Json, accountId: string) Json {
+    created := b.text("created") != "" ? b.text("created") : isoFromMillis(now())
+    id := b.text("id")
+    access := b.get("access_settings").kind() == "object" ? b.get("access_settings") : Json {}
+    sbType := b.get("storage_box_type").kind() == "object" ? b.get("storage_box_type") : Json {}
+    loc := b.get("location").kind() == "object" ? b.get("location") : Json {}
+    stats := b.get("stats").kind() == "object" ? b.get("stats") : Json {}
+    prot := b.get("protection").kind() == "object" ? b.get("protection") : Json {}
+
+    return Json {
+        id: accountId + ":storage-box:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "storage-box",
+        accountId,
+        displayName: b.text("name"),
+        fields: Json {
+            name: b.text("name"),
+            status: b.text("status"),
+            storageBoxType: sbType.text("name"),
+            location: loc.text("name"),
+            username: b.text("username"),
+            server: b.text("server"),
+            sizeGb: toGb(sbType.get("size")),
+            usedGb: toGb(stats.get("size")),
+            snapshotsGb: toGb(stats.get("size_snapshots")),
+            sshEnabled: access.flag("ssh_enabled"),
+            sambaEnabled: access.flag("samba_enabled"),
+            webdavEnabled: access.flag("webdav_enabled"),
+            zfsEnabled: access.flag("zfs_enabled"),
+            reachableExternally: access.flag("reachable_externally"),
+            snapshotPlan: describePlan(b.get("snapshot_plan")),
+            deleteProtection: prot.flag("delete")
+        },
+        resolvedOutputs: Json { server: b.text("server"), username: b.text("username") },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+export func listStorageBoxes(sbCfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := hetznerGetAll(sbCfg, http, "/storage_boxes", "storage_boxes", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for b in res.rows("items") { out.push(mapStorageBox(b, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func storageBoxCreateConfig(sbCfg: Json, http: HttpHostServices) Json {
+    tRes := hetznerGetAll(sbCfg, http, "/storage_box_types", "storage_box_types", Json {})
+    if !tRes.flag("ok") { return tRes }
+
+    var locations: string[] = []
+    var typeOptions: Json[] = []
+    for t in tRes.rows("items") {
+        if t.get("deprecation").present() { continue }
+        prices := t.rows("prices")
+        for p in prices {
+            loc := p.text("location")
+            if loc != "" && !includes(locations, loc) { locations.push(loc) }
+        }
+        var labelParts: string[] = []
+        desc := t.text("description") != "" ? t.text("description") : t.text("name")
+        if desc != "" { labelParts.push(desc) }
+        sz := t.num("size")
+        if sz > 0 { labelParts.push("" + round(sz / 1099511627776) + " TB") }
+        if prices.length > 0 {
+            pm := prices[0].get("price_monthly")
+            grossTxt := pm.kind() == "object" ? pm.text("gross") : ""
+            grossNum := parseNum(grossTxt)
+            if grossNum.kind() == "number" {
+                labelParts.push(fixed(grossNum.asNum(), 2) + "/mo gross")
+            }
+        }
+        typeOptions.push(Json { id: t.text("name"), label: join(labelParts, " · ") })
+    }
+
+    var regionOpts: Json[] = []
+    for l in locations { regionOpts.push(Json { id: l, label: l }) }
+
+    var locField = Json {
+        key: "location",
+        label: "Location",
+        kind: "region-picker",
+        required: true,
+        regions: regionOpts
+    }
+    if locations.length > 0 { locField = locField.set("defaultValue", jsonValue(locations[0])) }
+
+    var typeField = Json {
+        key: "storageBoxType",
+        label: "Type",
+        kind: "select",
+        required: true,
+        options: typeOptions
+    }
+    if typeOptions.length > 0 { typeField = typeField.set("defaultValue", jsonValue(typeOptions[0].text("id"))) }
+
+    return Json {
+        ok: true,
+        config: Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                locField,
+                typeField,
+                Json {
+                    key: "password",
+                    label: "Password",
+                    kind: "password",
+                    required: true,
+                    description: "At least 12 characters, including a special character"
+                },
+                Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                Json {
+                    key: "sshEnabled",
+                    label: "SSH / SFTP access",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "true",
+                    options: [
+                        Json { id: "true", label: "Enabled" },
+                        Json { id: "false", label: "Disabled" }
+                    ]
+                },
+                Json {
+                    key: "reachableExternally",
+                    label: "Reachable from outside Hetzner",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "false",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "Only from Hetzner servers" }
+                    ]
+                }
+            ]
+        }
+    }
+}
+
+func accessSettingsFrom(fields: Json) Json {
+    pairs := [
+        Json { formKey: "sshEnabled", apiKey: "ssh_enabled" },
+        Json { formKey: "sambaEnabled", apiKey: "samba_enabled" },
+        Json { formKey: "webdavEnabled", apiKey: "webdav_enabled" },
+        Json { formKey: "zfsEnabled", apiKey: "zfs_enabled" },
+        Json { formKey: "reachableExternally", apiKey: "reachable_externally" }
+    ]
+    var access = Json {}
+    for p in pairs {
+        v := formBool(fields.text(p.text("formKey")))
+        if v.present() { access = access.set(p.text("apiKey"), v) }
+    }
+    return access
+}
+
+export func createStorageBox(sbCfg: Json, http: HttpHostServices, accountId: string, fields: Json) Json {
+    access := accessSettingsFrom(fields)
+    sshKey := trim(fields.text("sshPublicKey"))
+    var body = Json {
+        name: fields.text("name"),
+        location: fields.text("location"),
+        storage_box_type: fields.text("storageBoxType"),
+        password: fields.text("password")
+    }
+    if sshKey != "" { body = body.set("ssh_keys", jsonValue([sshKey])) }
+    if access.keys().length > 0 { body = body.set("access_settings", access) }
+    res := hetznerPost(sbCfg, http, "/storage_boxes", Json {}, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, resource: mapStorageBox(res.get("body").get("storage_box"), accountId) }
+}
+
+export func updateStorageBox(sbCfg: Json, http: HttpHostServices, resourceId: string, accountId: string, fields: Json) Json {
+    rawId := trailingId(resourceId)
+    if rawId == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    id := pathEncode(rawId)
+    var failures: string[] = []
+
+    if fields.text("name") != "" {
+        rRes := hetznerPut(sbCfg, http, "/storage_boxes/" + id, Json {}, Json { name: fields.text("name") })
+        if !rRes.flag("ok") { failures.push("rename failed: " + rRes.text("error")) }
+    }
+    if fields.text("storageBoxType") != "" {
+        cRes := hetznerPost(sbCfg, http, "/storage_boxes/" + id + "/actions/change_type", Json {}, Json {
+            storage_box_type: fields.text("storageBoxType")
+        })
+        if !cRes.flag("ok") { failures.push("change type failed: " + cRes.text("error")) }
+    }
+    access := accessSettingsFrom(fields)
+    if access.keys().length > 0 {
+        aRes := hetznerPost(sbCfg, http, "/storage_boxes/" + id + "/actions/update_access_settings", Json {}, access)
+        if !aRes.flag("ok") { failures.push("update access settings failed: " + aRes.text("error")) }
+    }
+
+    if failures.length > 0 {
+        return Json { ok: false, error: "Hetzner Storage Box update: " + join(failures, "; ") }
+    }
+    gRes := hetznerGet(sbCfg, http, "/storage_boxes/" + id, Json {})
+    if !gRes.flag("ok") { return gRes }
+    return Json { ok: true, resource: mapStorageBox(gRes.get("body").get("storage_box"), accountId) }
+}
+
+export func deleteStorageBox(sbCfg: Json, http: HttpHostServices, resourceId: string) Json {
+    rawId := trailingId(resourceId)
+    if rawId == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    return hetznerDelete(sbCfg, http, "/storage_boxes/" + pathEncode(rawId), Json {})
+}
+
+export func isStorageBoxAction(actionId: string) bool {
+    return includes(["create_snapshot", "enable_protection", "disable_protection", "disable_snapshot_plan"], actionId)
+}
+
+export func invokeStorageBoxAction(sbCfg: Json, http: HttpHostServices, resourceId: string, actionId: string) Json {
+    rawId := trailingId(resourceId)
+    if rawId == "" { return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" } }
+    id := pathEncode(rawId)
+    if actionId == "create_snapshot" {
+        return hetznerPost(sbCfg, http, "/storage_boxes/" + id + "/snapshots", Json {}, Json {
+            description: "Created from Infrawrench"
+        })
+    }
+    if actionId == "enable_protection" || actionId == "disable_protection" {
+        return hetznerPost(sbCfg, http, "/storage_boxes/" + id + "/actions/change_protection", Json {}, Json {
+            delete: actionId == "enable_protection"
+        })
+    }
+    if actionId == "disable_snapshot_plan" {
+        return hetznerPost(sbCfg, http, "/storage_boxes/" + id + "/actions/disable_snapshot_plan", Json {}, jsonValue(null))
+    }
+    return Json { ok: false, error: "Hetzner plugin: unknown Storage Box action \"" + actionId + "\"" }
+}

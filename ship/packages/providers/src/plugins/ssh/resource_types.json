@@ -1,0 +1,56 @@
+[
+  {
+    "id": "ssh-target",
+    "iconKey": "terminal",
+    "description": "A remote server accessible via SSH.",
+    "supportsTerminal": true,
+    "supportsSftpBrowser": true,
+    "displayName": "SSH Server",
+    "pluralDisplayName": "SSH Servers",
+    "fields": [
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "sshCommand",
+        "label": "SSH Command",
+        "sensitive": false,
+        "description": "OpenSSH command for connecting to this target."
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,574 @@
+import { jsonValue, readJson } from "std/json"
+import { replace, toLower, stripPrefix } from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs, usageMetricsWindowMs } from "./metrics"
+
+export func usageSummaryKey() string {
+    return "__usageSummary__"
+}
+
+func usd(val: Json, digits: number) string {
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" && val.asText() != "" {
+        n = parseNumber(val.asText())
+    } else {
+        return ""
+    }
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", digits, digits)
+}
+
+func kvNode(pairs: Json[]) Json {
+    var list: Json[] = []
+    for p in pairs {
+        val := p.get("value")
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key: p.text("key"), value: text }
+        if p.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        list.push(item)
+    }
+    return Json { kind: "key-value-list", items: list }
+}
+
+func kvRow(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openInNewRelic(url: string) Json[] {
+    if url == "" { return [] }
+    return [
+        Json {
+            kind: "action",
+            label: "Open in New Relic",
+            action: Json { "type": "open-url", url }
+        }
+    ]
+}
+
+export func severityStatus(severity: string, reporting: Json) string {
+    if reporting.kind() == "boolean" && !reporting.asBool() { return "unknown" }
+    if severity == "CRITICAL" { return "error" }
+    if severity == "WARNING" { return "degraded" }
+    if severity == "NOT_ALERTING" { return "healthy" }
+    return "info"
+}
+
+func severityLabel(severity: string, reporting: Json) string {
+    if reporting.kind() == "boolean" && !reporting.asBool() { return "Not reporting" }
+    if severity == "CRITICAL" { return "Critical" }
+    if severity == "WARNING" { return "Warning" }
+    if severity == "NOT_ALERTING" { return "Not alerting" }
+    if severity == "NOT_CONFIGURED" { return "No alerts configured" }
+    return "Unknown"
+}
+
+func entityRows(fields: Json) Json[] {
+    return [
+        kvRow("Account", fields.get("accountName"), false),
+        kvRow("Account ID", fields.get("nrAccountId"), true),
+        kvRow("Tags", fields.get("tags"), false),
+        kvRow("Entity GUID", fields.get("guid"), true)
+    ]
+}
+
+func appendRows(base: Json[], extra: Json[]) Json[] {
+    var out: Json[] = []
+    for item in base { out.push(item) }
+    for item in extra { out.push(item) }
+    return out
+}
+
+func entityStatus(fields: Json) Json {
+    severity := fields.text("alertSeverity")
+    reporting := fields.get("reporting")
+    return Json {
+        kind: "status-dot",
+        status: severityStatus(severity, reporting),
+        label: severityLabel(severity, reporting)
+    }
+}
+
+func suffixed(fields: Json, key: string, suffix: string) Json {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return jsonValue("") }
+    return jsonValue(v.asText() + suffix)
+}
+
+func renderAccount(r: Json, rates: Json) Json {
+    fields := r.get("fields")
+    rawSummary := r.get("resolvedOutputs").text(usageSummaryKey())
+    summary := rawSummary != "" ? readJson(rawSummary) : jsonValue(null)
+
+    var sections: Json[] = [
+        sectionNode("Account", [
+            kvNode([
+                kvRow("Name", fields.get("name"), false),
+                kvRow("Account ID", fields.get("nrAccountId"), true),
+                kvRow("Region", fields.get("region"), false),
+                kvRow("Usage account", fields.get("usageAccount"), false)
+            ])
+        ])
+    ]
+
+    isUsage := fields.get("usageAccount").kind() == "boolean" && fields.flag("usageAccount")
+    if !isUsage {
+        sections.push(sectionNode("Usage", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Usage and estimated cost are read from the usage account picked in this connection's credentials. On an organization with several accounts, the parent account records usage for all of them."
+            }
+        ]))
+    } else if summary.kind() == "object" {
+        var costRows: Json[] = []
+        for c in summary.rows("costs") {
+            hasAmt := c.get("amount").kind() == "number"
+            costRows.push(Json {
+                cells: Json {
+                    product: c.text("product"),
+                    usage: c.text("usage"),
+                    cost: hasAmt ? usd(c.get("amount"), 2) : "Enter a rate to estimate"
+                }
+            })
+        }
+        coreCcuPart := rates.get("coreCcu").kind() == "number"
+            ? ", $" + rates.num("coreCcu") + " per core CCU"
+            : ""
+        advCcuPart := rates.get("advancedCcu").kind() == "number"
+            ? ", $" + rates.num("advancedCcu") + " per advanced CCU"
+            : ""
+        rateNote := "Estimated: New Relic's API reports usage but not prices. Rates used: $" + rates.num("dataPerGb") + "/GB beyond " + rates.num("freeGbPerMonth") + " GB free, $" + rates.num("fullPlatformUser") + " per full platform user, $" + rates.num("coreUser") + " per core user, $" + rates.num("syntheticCheck") + " per billable synthetic check" + coreCcuPart + advCcuPart + ". Change them to your contract's rates under Edit credentials."
+
+        sections.push(sectionNode("Usage this month (" + summary.text("month") + ")", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "product", label: "Product", width: "wide" },
+                    Json { key: "usage", label: "Usage" },
+                    Json { key: "cost", label: "Estimated cost" }
+                ],
+                rows: costRows
+            },
+            kvNode([
+                kvRow("Estimated total", jsonValue(usd(summary.get("totalCost"), 2)), false),
+                kvRow("Basic users (free)", summary.get("basicUsers"), false)
+            ]),
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: rateNote
+            }
+        ]))
+
+        byAcc := summary.rows("byAccount")
+        if byAcc.length > 0 {
+            var accRows: Json[] = []
+            for row in byAcc {
+                accRows.push(Json {
+                    cells: Json {
+                        account: row.text("account"),
+                        gb: fixed(row.num("gigabytes"), 2)
+                    }
+                })
+            }
+            sections.push(sectionNode("Data ingested by account", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "account", label: "Account", width: "wide" },
+                        Json { key: "gb", label: "GB" }
+                    ],
+                    rows: accRows
+                }
+            ]))
+        }
+
+        bySrc := summary.rows("bySource")
+        if bySrc.length > 0 {
+            var srcRows: Json[] = []
+            for row in bySrc {
+                srcRows.push(Json {
+                    cells: Json {
+                        source: row.text("source"),
+                        gb: fixed(row.num("gigabytes"), 2)
+                    }
+                })
+            }
+            sections.push(sectionNode("Data ingested by source", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "source", label: "Source", width: "wide" },
+                        Json { key: "gb", label: "GB" }
+                    ],
+                    rows: srcRows
+                }
+            ]))
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Account", fields.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: isUsage ? "Usage account" : "Account"
+        },
+        sections
+    }
+}
+
+func renderApm(r: Json) Json {
+    fields := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["APM application", fields.text("language")]),
+        status: entityStatus(fields),
+        sections: [
+            sectionNode("Last 30 minutes", [
+                kvNode([
+                    kvRow("Apdex", fields.get("apdex"), false),
+                    kvRow("Response time", suffixed(fields, "responseTimeMs", " ms"), false),
+                    kvRow("Throughput", suffixed(fields, "throughput", " rpm"), false),
+                    kvRow("Error rate", suffixed(fields, "errorRate", "%"), false),
+                    kvRow("Hosts", fields.get("hostCount"), false),
+                    kvRow("Instances", fields.get("instanceCount"), false)
+                ])
+            ]),
+            sectionNode("Application", [
+                kvNode(appendRows([
+                    kvRow("Language", fields.get("language"), false),
+                    kvRow("Agent version", fields.get("agentVersion"), false),
+                    kvRow("Application ID", fields.get("applicationId"), true)
+                ], entityRows(fields)))
+            ])
+        ],
+        headerActions: openInNewRelic(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderBrowser(r: Json) Json {
+    fields := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Browser application",
+        status: entityStatus(fields),
+        sections: [
+            sectionNode("Last 30 minutes", [
+                kvNode([
+                    kvRow("Page load time", suffixed(fields, "pageLoadTime", " s"), false),
+                    kvRow("Page views", suffixed(fields, "pageViews", " ppm"), false),
+                    kvRow("JS error rate", suffixed(fields, "jsErrorRate", "%"), false)
+                ])
+            ]),
+            sectionNode("Application", [
+                kvNode(appendRows([
+                    kvRow("Agent install", fields.get("agentInstallType"), false),
+                    kvRow("Application ID", fields.get("applicationId"), true)
+                ], entityRows(fields)))
+            ])
+        ],
+        headerActions: openInNewRelic(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderHost(r: Json) Json {
+    fields := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Host",
+        status: entityStatus(fields),
+        sections: [
+            sectionNode("Host", [
+                kvNode(appendRows([
+                    kvRow("CPU", suffixed(fields, "cpuPercent", "%"), false),
+                    kvRow("Memory", suffixed(fields, "memoryPercent", "%"), false),
+                    kvRow("Disk", suffixed(fields, "diskPercent", "%"), false),
+                    kvRow("Services", fields.get("servicesCount"), false)
+                ], entityRows(fields)))
+            ])
+        ],
+        headerActions: openInNewRelic(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderMonitor(r: Json) Json {
+    fields := r.get("fields")
+    status := fields.text("status")
+    enabled := status == "ENABLED"
+    rawPeriod := fields.text("period")
+    freq := rawPeriod != ""
+        ? toLower(replace(stripPrefix(rawPeriod, "EVERY_") != rawPeriod ? "every " + stripPrefix(rawPeriod, "EVERY_") : rawPeriod, "_", " "))
+        : ""
+    toggleAction := enabled
+        ? Json {
+            kind: "action",
+            label: "Disable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "disable",
+                confirmMessage: "Disable this monitor? It stops running until you enable it again.",
+                successMessage: "Monitor disabled."
+            }
+        }
+        : Json {
+            kind: "action",
+            label: "Enable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "enable",
+                successMessage: "Monitor enabled."
+            }
+        }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Synthetic monitor", fields.text("monitorType")]),
+        status: enabled
+            ? entityStatus(fields)
+            : Json { kind: "status-dot", status: "unknown", label: status != "" ? toLower(status) : "Monitor" },
+        sections: [
+            sectionNode("Monitor", [
+                kvNode(appendRows([
+                    kvRow("Type", fields.get("monitorType"), false),
+                    kvRow("Status", jsonValue(status), false),
+                    kvRow("URL", fields.get("monitoredUrl"), true),
+                    kvRow("Frequency", jsonValue(freq), false),
+                    kvRow("Success rate (24h)", suffixed(fields, "successRate", "%"), false),
+                    kvRow("Locations running", fields.get("locationsRunning"), false),
+                    kvRow("Locations failing", fields.get("locationsFailing"), false),
+                    kvRow("Monitor ID", fields.get("monitorId"), true)
+                ], entityRows(fields)))
+            ])
+        ],
+        headerActions: appendRows([toggleAction], openInNewRelic(r.get("resolvedOutputs").text("url")))
+    }
+}
+
+func renderDashboard(r: Json) Json {
+    fields := r.get("fields")
+    perms := toLower(replace(fields.text("permissions"), "_", " "))
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Dashboard",
+        status: Json { kind: "status-dot", status: "info", label: "Dashboard" },
+        sections: [
+            sectionNode("Dashboard", [
+                kvNode(appendRows([
+                    kvRow("Owner", fields.get("owner"), false),
+                    kvRow("Permissions", jsonValue(perms), false),
+                    kvRow("Created", fields.get("createdAt"), false),
+                    kvRow("Updated", fields.get("updatedAt"), false)
+                ], entityRows(fields)))
+            ])
+        ],
+        headerActions: openInNewRelic(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func workloadStatus(value: string) string {
+    if value == "OPERATIONAL" { return "healthy" }
+    if value == "DEGRADED" { return "degraded" }
+    if value == "DISRUPTED" { return "error" }
+    return "unknown"
+}
+
+func renderWorkload(r: Json) Json {
+    fields := r.get("fields")
+    status := fields.text("status")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Workload",
+        status: Json {
+            kind: "status-dot",
+            status: workloadStatus(status),
+            label: status != "" ? toLower(status) : "Workload"
+        },
+        sections: [
+            sectionNode("Workload", [
+                kvNode(appendRows([
+                    kvRow("Status", jsonValue(status), false),
+                    kvRow("Status source", fields.get("statusSource"), false),
+                    kvRow("Summary", fields.get("statusSummary"), false),
+                    kvRow("Created by", fields.get("createdBy"), false),
+                    kvRow("Created", fields.get("createdAt"), false),
+                    kvRow("Updated", fields.get("updatedAt"), false)
+                ], entityRows(fields)))
+            ])
+        ],
+        headerActions: openInNewRelic(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderPolicy(r: Json, region: Json) Json {
+    fields := r.get("fields")
+    pref := toLower(replace(fields.text("incidentPreference"), "_", " "))
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Alert policy", fields.text("accountName")]),
+        status: Json { kind: "status-dot", status: "info", label: "Alert policy" },
+        sections: [
+            sectionNode("Policy", [
+                kvNode([
+                    kvRow("Name", fields.get("name"), false),
+                    kvRow("Incident preference", jsonValue(pref), false),
+                    kvRow("Policy ID", fields.get("policyId"), true),
+                    kvRow("Account", fields.get("accountName"), false),
+                    kvRow("Account ID", fields.get("nrAccountId"), true)
+                ])
+            ])
+        ],
+        headerActions: openInNewRelic(region.text("appUrl") + "/alerts-ai/policies")
+    }
+}
+
+func renderCondition(r: Json, region: Json) Json {
+    fields := r.get("fields")
+    enabled := fields.get("enabled").kind() == "boolean" && fields.flag("enabled")
+    var sections: Json[] = [
+        sectionNode("Condition", [
+            kvNode([
+                kvRow("Name", fields.get("name"), false),
+                kvRow("Type", fields.get("conditionType"), false),
+                kvRow("Enabled", jsonValue(enabled), false),
+                kvRow("Thresholds", fields.get("thresholds"), false),
+                kvRow("Policy", fields.get("policyName"), false),
+                kvRow("Runbook", fields.get("runbookUrl"), true),
+                kvRow("Condition ID", fields.get("conditionId"), true),
+                kvRow("Account", fields.get("accountName"), false)
+            ])
+        ]),
+        sectionNode("Query", [
+            Json { kind: "text", variant: "mono", content: fields.text("query"), copyable: true }
+        ])
+    ]
+    if fields.text("description") != "" {
+        sections.push(sectionNode("Description", [
+            Json { kind: "text", content: fields.text("description") }
+        ]))
+    }
+    toggleAction := enabled
+        ? Json {
+            kind: "action",
+            label: "Disable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "disable",
+                confirmMessage: "Disable this condition? It stops evaluating and opens no incidents until you enable it.",
+                successMessage: "Condition disabled."
+            }
+        }
+        : Json {
+            kind: "action",
+            label: "Enable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "enable",
+                successMessage: "Condition enabled."
+            }
+        }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Alert condition", fields.text("conditionType")]),
+        status: Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "unknown",
+            label: enabled ? "Enabled" : "Disabled"
+        },
+        sections,
+        headerActions: appendRows([toggleAction], openInNewRelic(region.text("appUrl") + "/alerts-ai/policies"))
+    }
+}
+
+export func renderNewRelicDetail(r: Json, region: Json, rates: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    var windowMs = defaultMetricsWindowMs()
+    if typeId == "account" {
+        schema = renderAccount(r, rates)
+        windowMs = usageMetricsWindowMs()
+    } else if typeId == "apm-application" {
+        schema = renderApm(r)
+    } else if typeId == "browser-application" {
+        schema = renderBrowser(r)
+    } else if typeId == "host" {
+        schema = renderHost(r)
+    } else if typeId == "synthetic-monitor" {
+        schema = renderMonitor(r)
+    } else if typeId == "dashboard" {
+        schema = renderDashboard(r)
+    } else if typeId == "workload" {
+        schema = renderWorkload(r)
+    } else if typeId == "alert-policy" {
+        schema = renderPolicy(r, region)
+    } else if typeId == "alert-condition" {
+        schema = renderCondition(r, region)
+    } else {
+        fields := r.get("fields")
+        var rows: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                rows.push(kvRow(k, fields.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvNode(rows)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, windowMs)
+}
+
+func makeSidebar(r: Json, status: string, label: string) Json {
+    disp := r.text("displayName")
+    return Json {
+        id: r.text("id"),
+        label: disp != "" ? disp : r.text("id"),
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderNewRelicSidebar(r: Json) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    if typeId == "account" {
+        isUsage := fields.get("usageAccount").kind() == "boolean" && fields.flag("usageAccount")
+        return makeSidebar(r, "healthy", isUsage ? "Usage account" : "Account")
+    }
+    if typeId == "synthetic-monitor" {
+        status := fields.text("status")
+        if status != "" && status != "ENABLED" {
+            return makeSidebar(r, "unknown", toLower(status))
+        }
+        severity := fields.text("alertSeverity")
+        reporting := fields.get("reporting")
+        return makeSidebar(r, severityStatus(severity, reporting), severityLabel(severity, reporting))
+    }
+    if typeId == "workload" {
+        status := fields.text("status")
+        return makeSidebar(r, workloadStatus(status), status != "" ? toLower(status) : "Workload")
+    }
+    if typeId == "alert-policy" {
+        return makeSidebar(r, "info", "Policy")
+    }
+    if typeId == "alert-condition" {
+        enabled := fields.get("enabled").kind() == "boolean" && fields.flag("enabled")
+        return enabled ? makeSidebar(r, "healthy", "Enabled") : makeSidebar(r, "unknown", "Disabled")
+    }
+    if typeId == "dashboard" {
+        return makeSidebar(r, "info", "Dashboard")
+    }
+    severity := fields.text("alertSeverity")
+    reporting := fields.get("reporting")
+    return makeSidebar(r, severityStatus(severity, reporting), severityLabel(severity, reporting))
+}

@@ -1,0 +1,112 @@
+import { numberText, compareLabels } from "std/intl"
+import { fixed, round, abs } from "std/math"
+import { testPattern } from "std/regex"
+import { join } from "std/str"
+import { concat, unique, sorted, compareText, filter } from "std/collections"
+import { strings } from "../records"
+
+export func invoiceMoney(amount: number, currency: string, locale: string) string {
+    if testPattern("^[a-zA-Z]{3}$","",currency) {
+        result := numberText(amount,locale,currency,-1,2)
+        if result != "" { return result }
+    }
+    return fixed(amount,2) + " " + currency
+}
+
+export func signedAmount(amount: number, currency: string, locale: string) string {
+    return (amount > 0 ? "+" : "") + invoiceMoney(amount,currency,locale)
+}
+
+export func amountsText(amounts: Json, locale: string) string {
+    currencies := filter(amounts.keys(),(code: string) => amounts.num(code) != 0)
+    ordered := sorted(currencies,(a: string,b: string) => abs(amounts.num(b))-abs(amounts.num(a)))
+    var parts: string[] = []
+    for code in ordered { parts.push(invoiceMoney(amounts.num(code),code,locale)) }
+    return join(parts," + ")
+}
+
+func codeOrder(a: string, b: string, base: string) number {
+    if a == base { return -1 }
+    if b == base { return 1 }
+    return compareLabels(a,b)
+}
+
+export func invoiceTotal(totals: Json, base: string) string {
+    if !totals.present() { return "—" }
+    billed := totals.get("billed")
+    codes := filter(billed.keys(),(code: string) => billed.num(code) != 0)
+    if codes.length == 0 { return "0 " + base }
+    var values: string[] = []
+    for code in sorted(codes,(a: string,b: string) => codeOrder(a,b,base)) {
+        values.push(fixed(billed.num(code),2) + " " + code)
+    }
+    return join(values," + ")
+}
+
+export func pricingBreakdown(effects: Json[], coverage: Json, locale: string) Json {
+    var adjustments: Json[] = []
+    for effect in effects {
+        var parts: string[] = []
+        totals := effect.get("totals")
+        for code in totals.keys() { parts.push(signedAmount(totals.num(code),code,locale)) }
+        adjustments.push(Json { label: effect.get("label"), amount: join(parts," · ") })
+    }
+    var covered: Json[] = []
+    byCurrency := coverage.get("byCurrency")
+    for code in byCurrency.keys() {
+        item := byCurrency.get(code)
+        priced := item.num("listPriced")
+        fallback := item.num("fallback")
+        total := priced + fallback
+        share := total == 0 ? 0 : round(100*priced/total)
+        text := "" + share + "% of in-scope usage re-rated from a provider list price (" + invoiceMoney(priced,code,locale) +
+            " collected, listing at " + invoiceMoney(item.num("listTotal"),code,locale) + "). " +
+            invoiceMoney(fallback,code,locale) + " had no list price and was uplifted."
+        covered.push(Json { share, text })
+    }
+    var services: Json[] = []
+    for service in coverage.rows("services") {
+        code := service.text("currency")
+        services.push(Json {
+            name: service.text("pluginId") + " " + service.text("service"),
+            priced: invoiceMoney(service.num("listPriced"),code,locale), fallback: invoiceMoney(service.num("fallback"),code,locale)
+        })
+    }
+    return Json { effects: adjustments, hasCoverage: coverage.present(), coverage: covered, services }
+}
+
+export func ruleWarnings(data: Json) string[] {
+    var warnings: string[] = []
+    for failure in data.rows("expressionFailures") {
+        warnings.push(failure.text("name") + ": " + failure.text("lines") + " line(s) kept their cost because " + failure.text("message"))
+    }
+    return concat(warnings,strings(data.rows("warnings")))
+}
+
+export func pricingPreview(result: Json, locale: string) Json {
+    collected := result.get("collected")
+    codes := unique(concat(collected.keys(),concat(result.get("before").keys(),result.get("after").keys())))
+    var amounts: Json[] = []
+    for code in sorted(codes,(a: string,b: string) => compareText(a,b)) {
+        before := result.get("before").num(code)
+        after := result.get("after").num(code)
+        amounts.push(Json {
+            currency: code, collected: invoiceMoney(collected.num(code),code,locale),
+            before: invoiceMoney(before,code,locale), after: invoiceMoney(after,code,locale),
+            change: signedAmount(after-before,code,locale)
+        })
+    }
+    var changes: Json[] = []
+    for change in result.rows("changes") {
+        code := change.text("currency")
+        changes.push(Json {
+            name: change.text("pluginId") + " " + change.text("service"), account: change.get("accountName"),
+            kind: change.get("chargeType"), before: invoiceMoney(change.num("before"),code,locale),
+            after: invoiceMoney(change.num("after"),code,locale)
+        })
+    }
+    summary := "Priced " + result.text("from") + " to " + result.text("to") + " over " + result.text("lineCount") +
+        " grouped cost lines. Nothing was saved. Without: current rules, minus this one. With: including it or the settings being tried."
+    breakdown := pricingBreakdown(result.rows("effects"),result.get("coverage"),locale)
+    return breakdown.merge(Json { amounts, changes, summary, warnings: ruleWarnings(result) })
+}

@@ -1,0 +1,113 @@
+import { asciiLower, contains, split, substring } from "std/str"
+import { includes } from "std/collections"
+import { parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+
+// What is wrong with a cron line, said plainly, or "".
+
+struct Field {
+    label: string
+    title: string
+    least: number
+    most: number
+    names: string[]
+    // The number the first name stands for.
+    first: number
+}
+
+func fields() Field[] {
+    var none: string[] = []
+    return [
+        Field { label: "minute", title: "Minute", least: 0, most: 59, names: none, first: 0 },
+        Field { label: "hour", title: "Hour", least: 0, most: 23, names: none, first: 0 },
+        Field { label: "day-of-month", title: "Day-of-month", least: 1, most: 31, names: none, first: 0 },
+        Field { label: "month", title: "Month", least: 1, most: 12, names: ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], first: 1 },
+        Field { label: "day-of-week", title: "Day-of-week", least: 0, most: 7, names: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"], first: 0 }
+    ]
+}
+
+func digits(text: string) bool { return testPattern("^[0-9]+$", "", text) }
+
+func numberOf(token: string, f: Field) number {
+    var i = 0
+    for i < f.names.length {
+        if f.names[i] == asciiLower(token) { return i + f.first }
+        i = i + 1
+    }
+    return digits(token) ? parseNumber(token) : -1
+}
+
+func valueProblem(token: string, f: Field) string {
+    if includes(f.names, asciiLower(token)) { return "" }
+    if !digits(token) { return "Invalid " + f.label + " value \"" + token + "\"" }
+    n := parseNumber(token)
+    return n < f.least || n > f.most ? f.title + " value " + n + " is out of range (" + f.least + "-" + f.most + ")" : ""
+}
+
+func rangeProblem(body: string, f: Field) string {
+    ends := split(body, "-")
+    if ends.length != 2 || ends[0] == "" || ends[1] == "" { return "Invalid range \"" + body + "\" in " + f.label + " field" }
+    low := valueProblem(ends[0], f)
+    if low != "" { return low }
+    high := valueProblem(ends[1], f)
+    if high != "" { return high }
+    a := numberOf(ends[0], f)
+    b := numberOf(ends[1], f)
+    return a > b ? "Range \"" + body + "\" in " + f.label + " field is reversed (" + a + " > " + b + "); wrapping ranges aren't supported" : ""
+}
+
+func itemProblem(item: string, f: Field) string {
+    parts := split(item, "/")
+    if parts.length > 2 || parts.length == 2 && parts[1] == "" { return "Invalid step in " + f.label + " field \"" + item + "\"" }
+    if parts.length == 2 && (!digits(parts[1]) || parseNumber(parts[1]) == 0) { return "Invalid step \"/" + parts[1] + "\" in " + f.label + " field" }
+    if parts[0] == "*" { return "" }
+    return contains(parts[0], "-") ? rangeProblem(parts[0], f) : valueProblem(parts[0], f)
+}
+
+func pieces(line: string) string[] {
+    var out: string[] = []
+    var word = ""
+    var i = 0
+    for i < line.length {
+        c := substring(line, i, i + 1)
+        if testPattern("^\\s$", "", c) {
+            if word != "" { out.push(word) }
+            word = ""
+        } else {
+            word = word + c
+        }
+        i = i + 1
+    }
+    if word != "" { out.push(word) }
+    return out
+}
+
+export func cronProblem(line: string) string {
+    given := pieces(line)
+    if given.length != 5 { return "Expected 5 fields (minute hour day month weekday), got " + given.length }
+    var i = 0
+    for f in fields() {
+        for item in split(given[i], ",") {
+            problem := item == "" ? "Empty list item in " + f.label + " field \"" + given[i] + "\"" : itemProblem(item, f)
+            if problem != "" { return problem }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func says_what_is_wrong() {
+        assertEq(cronProblem("*/5 9-17 * jan,mar mon-fri"), "")
+        assertEq(cronProblem("nope"), "Expected 5 fields (minute hour day month weekday), got 1")
+        assertEq(cronProblem(""), "Expected 5 fields (minute hour day month weekday), got 0")
+        assertEq(cronProblem("60 * * * *"), "Minute value 60 is out of range (0-59)")
+        assertEq(cronProblem("* 9-5 * * *"), "Range \"9-5\" in hour field is reversed (9 > 5); wrapping ranges aren't supported")
+        assertEq(cronProblem("*/0 * * * *"), "Invalid step \"/0\" in minute field")
+        assertEq(cronProblem("1,,2 * * * *"), "Empty list item in minute field \"1,,2\"")
+    }
+}

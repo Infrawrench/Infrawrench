@@ -1,0 +1,1242 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, contains, indexOf, lastIndexOf, replace
+} from "std/str"
+import { finite, floor, round } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { sha256 } from "std/crypto"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { testPattern } from "std/regex"
+import { pathEncode, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cfBaseUrl, cfRawHttp, cfGet, cfPost, cfPatch, cfDelete, cfListPaged, cfToken,
+    getAccountId, collectPerParent, applyAuthErrorHint, refusedBesideAnswer,
+    listPageCheck, formatErrorsArray, nowIso, strVal, numVal, parseNumJson
+} from "./api"
+import { listAllR2Buckets } from "./clients_core"
+
+export func isDataPlatformType(typeId: string) bool {
+    return includes([
+        "basin-pipeline", "basin-stream", "basin-sink",
+        "basin-catalog", "basin-table", "analytics-engine-dataset"
+    ], typeId)
+}
+
+func makeDpInstance(typeId: string, accountId: string, extId: string, disp: string, fields: Json, outputs: Json, createdAt: string, updatedAt: string) Json {
+    return Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "cloudflare",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: disp != "" ? disp : extId,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId: extId,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: updatedAt != "" ? updatedAt : nowIso()
+    }
+}
+
+func parsePositiveInt(raw: string) number {
+    n := parseNumJson(raw)
+    if n.kind() == "number" && n.asNum() > 0 { return floor(n.asNum()) }
+    return 0
+}
+
+// ── Basin Pipelines: Streams ────────────────────────────────────────────────
+
+func schemaSummary(schemaVal: Json) Json {
+    if schemaVal.kind() != "object" { return Json { summary: "Unstructured", count: 0 } }
+    fields := schemaVal.rows("fields")
+    if fields.length == 0 { return Json { summary: "Unstructured", count: 0 } }
+    var parts: string[] = []
+    for f in fields {
+        reqMark := f.flag("required") ? "" : "?"
+        parts.push(f.text("name") + reqMark + ": " + f.text("type"))
+    }
+    return Json { summary: join(parts, ", "), count: fields.length }
+}
+
+func mapStream(s: Json, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    httpObj := s.get("http")
+    corsObj := httpObj.kind() == "object" ? httpObj.get("cors") : Json {}
+    var origins: string[] = []
+    if corsObj.kind() == "object" {
+        for o in corsObj.rows("origins") { origins.push(strVal(o)) }
+    }
+    binding := s.get("worker_binding")
+    fmtObj := s.get("format")
+    schema := schemaSummary(s.get("schema"))
+    endpoint := s.text("endpoint")
+    createdAt := s.text("created_at")
+    modifiedAt := s.text("modified_at")
+    return makeDpInstance(
+        "basin-stream",
+        accountId,
+        id,
+        name,
+        Json {
+            name,
+            endpoint,
+            httpEnabled: httpObj.kind() == "object" && httpObj.flag("enabled"),
+            httpAuthentication: httpObj.kind() == "object" && httpObj.flag("authentication"),
+            corsOrigins: join(origins, ", "),
+            workerBinding: binding.kind() == "object" && binding.flag("enabled"),
+            format: fmtObj.kind() == "object" && fmtObj.text("type") != "" ? fmtObj.text("type") : "json",
+            schema: schema.text("summary"),
+            schemaFieldCount: schema.num("count"),
+            version: numVal(s.get("version"), 0),
+            createdAt,
+            modifiedAt
+        },
+        Json { streamId: id, streamName: name, endpoint },
+        createdAt,
+        modifiedAt
+    )
+}
+
+export func listBasinStreams(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Basin streams", "Account · Pipelines:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/streams", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Basin streams", "Account · Pipelines:Read") }
+    var out: Json[] = []
+    for s in res.rows("items") { out.push(mapStream(s, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getBasinStream(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/streams/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapStream(res.get("result"), accountId) }
+}
+
+func parseOrigins(raw: string) string[] {
+    norm := replace(raw, "\n", ",")
+    var out: string[] = []
+    for p in split(norm, ",") {
+        t := trim(p)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func parseStreamSchema(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, hasSchema: false } }
+    parsed := readJson(t)
+    if !parsed.present() {
+        return Json {
+            ok: false,
+            error: "Schema must be JSON: { \"fields\": [{ \"name\": \"user_id\", \"type\": \"string\", \"required\": true }] }"
+        }
+    }
+    var fieldsVal = jsonValue(null)
+    if parsed.kind() == "array" {
+        fieldsVal = parsed
+    } else if parsed.kind() == "object" {
+        fieldsVal = parsed.get("fields")
+    }
+    if fieldsVal.kind() != "array" || fieldsVal.list().length == 0 {
+        return Json { ok: false, error: "Schema needs a non-empty \"fields\" array." }
+    }
+    return Json { ok: true, hasSchema: true, schema: Json { fields: fieldsVal } }
+}
+
+export func createBasinStream(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    schemaRes := parseStreamSchema(fields.text("schema"))
+    if !schemaRes.flag("ok") { return schemaRes }
+    origins := parseOrigins(fields.text("corsOrigins"))
+    var httpCfg = Json {
+        enabled: fields.text("httpEnabled") != "false",
+        authentication: fields.text("httpAuthentication") != "false"
+    }
+    if origins.length > 0 { httpCfg = httpCfg.set("cors", Json { origins }) }
+    var body = Json {
+        name: fields.text("name"),
+        http: httpCfg,
+        worker_binding: Json { enabled: fields.text("workerBinding") != "false" }
+    }
+    if schemaRes.flag("hasSchema") {
+        body = body.set("schema", schemaRes.get("schema"))
+    } else {
+        body = body.set("format", Json { "type": "json", unstructured: true })
+    }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/streams", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapStream(res.get("result"), accountId) }
+}
+
+export func editBasinStream(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, merged: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPatch(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/streams/" + pathEncode(externalId), Json {
+        http: Json {
+            enabled: merged.text("httpEnabled") != "false",
+            authentication: merged.text("httpAuthentication") != "false",
+            cors: Json { origins: parseOrigins(merged.text("corsOrigins")) }
+        },
+        worker_binding: Json { enabled: merged.text("workerBinding") != "false" }
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapStream(res.get("result"), accountId) }
+}
+
+export func deleteBasinStream(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/streams/" + pathEncode(externalId))
+}
+
+// ── Basin Pipelines: Sinks ──────────────────────────────────────────────────
+
+func mapSink(s: Json, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    rawType := s.text("type")
+    typeLabel := rawType == "r2_data_catalog" ? "Basin Catalog table" : (rawType == "r2" ? "R2 files" : rawType)
+    cfg := s.get("config")
+    rolling := cfg.kind() == "object" ? cfg.get("rolling_policy") : Json {}
+    fmtObj := s.get("format")
+    partObj := cfg.kind() == "object" ? cfg.get("partitioning") : Json {}
+    fileSize := rolling.kind() == "object" ? numVal(rolling.get("file_size_bytes"), 0) : 0
+    intervalSec := rolling.kind() == "object" ? numVal(rolling.get("interval_seconds"), 0) : 0
+    createdAt := s.text("created_at")
+    modifiedAt := s.text("modified_at")
+    return makeDpInstance(
+        "basin-sink",
+        accountId,
+        id,
+        name,
+        Json {
+            name,
+            "type": typeLabel,
+            bucket: cfg.kind() == "object" ? cfg.text("bucket") : "",
+            namespace: cfg.kind() == "object" ? cfg.text("namespace") : "",
+            tableName: cfg.kind() == "object" ? cfg.text("table_name") : "",
+            path: cfg.kind() == "object" ? cfg.text("path") : "",
+            partitioning: partObj.kind() == "object" ? partObj.text("time_pattern") : "",
+            jurisdiction: cfg.kind() == "object" ? cfg.text("jurisdiction") : "",
+            format: fmtObj.kind() == "object" ? fmtObj.text("type") : "",
+            compression: fmtObj.kind() == "object" ? fmtObj.text("compression") : "",
+            rollIntervalSeconds: intervalSec > 0 ? jsonValue(intervalSec) : jsonValue(""),
+            rollSizeMb: fileSize > 0 ? jsonValue(round(fileSize / 1048576)) : jsonValue(""),
+            createdAt,
+            modifiedAt
+        },
+        Json { sinkId: id, sinkName: name },
+        createdAt,
+        modifiedAt
+    )
+}
+
+export func listBasinSinks(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Basin sinks", "Account · Pipelines:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/sinks", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Basin sinks", "Account · Pipelines:Read") }
+    var out: Json[] = []
+    for s in res.rows("items") { out.push(mapSink(s, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getBasinSink(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/sinks/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapSink(res.get("result"), accountId) }
+}
+
+func resolveR2SinkCredentials(state: Dict<Json>, httpService: HttpHostServices, cfAccountId: string, fields: Json) Json {
+    ak := trim(fields.text("accessKeyId"))
+    sk := trim(fields.text("secretAccessKey"))
+    if ak != "" && sk != "" {
+        return Json { ok: true, credentials: Json { access_key_id: ak, secret_access_key: sk } }
+    }
+    if ak != "" || sk != "" {
+        return Json { ok: false, error: "Enter both the R2 access key ID and secret, or leave both blank." }
+    }
+    for path in ["/user/tokens/verify", "/accounts/" + cfAccountId + "/tokens/verify"] {
+        res := cfGet(state, httpService, path, Json {})
+        if res.flag("ok") {
+            tid := res.get("result").text("id")
+            if tid != "" {
+                return Json {
+                    ok: true,
+                    credentials: Json {
+                        access_key_id: tid,
+                        secret_access_key: sha256(cfToken(state))
+                    }
+                }
+            }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "Couldn't derive R2 credentials from this account's API token. Enter an R2 access key ID and secret instead."
+    }
+}
+
+func normalizeCompression(raw: string) string {
+    return includes(["uncompressed", "snappy", "gzip", "zstd", "lz4"], raw) ? raw : "zstd"
+}
+
+export func createBasinSink(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    sinkType := fields.text("type") == "r2" ? "r2" : "r2_data_catalog"
+    interval := parsePositiveInt(fields.text("rollIntervalSeconds"))
+    sizeMb := parsePositiveInt(fields.text("rollSizeMb"))
+    var rolling = Json {}
+    if interval > 0 { rolling = rolling.set("interval_seconds", jsonValue(interval)) }
+    if sizeMb > 0 { rolling = rolling.set("file_size_bytes", jsonValue(sizeMb * 1048576)) }
+    hasRolling := interval > 0 || sizeMb > 0
+
+    var body = Json {}
+    if sinkType == "r2_data_catalog" {
+        bucket := fields.text("catalogBucket") != "" ? fields.text("catalogBucket") : fields.text("bucket")
+        catToken := trim(fields.text("catalogToken")) != "" ? trim(fields.text("catalogToken")) : cfToken(state)
+        var cfg = Json {
+            account_id: cfAccountId,
+            bucket,
+            namespace: fields.text("namespace") != "" ? fields.text("namespace") : "default",
+            table_name: fields.text("tableName"),
+            token: catToken
+        }
+        if hasRolling { cfg = cfg.set("rolling_policy", rolling) }
+        body = Json {
+            name: fields.text("name"),
+            "type": sinkType,
+            format: Json { "type": "parquet", compression: normalizeCompression(fields.text("compression")) },
+            config: cfg
+        }
+    } else {
+        credRes := resolveR2SinkCredentials(state, httpService, cfAccountId, fields)
+        if !credRes.flag("ok") { return credRes }
+        isJson := fields.text("format") == "json"
+        fmtObj := isJson ? Json { "type": "json" } : Json { "type": "parquet", compression: normalizeCompression(fields.text("compression")) }
+        var cfg = Json {
+            account_id: cfAccountId,
+            bucket: fields.text("bucket"),
+            credentials: credRes.get("credentials")
+        }
+        if fields.text("path") != "" { cfg = cfg.set("path", jsonValue(fields.text("path"))) }
+        if fields.text("partitioning") != "" { cfg = cfg.set("partitioning", Json { time_pattern: fields.text("partitioning") }) }
+        if hasRolling { cfg = cfg.set("rolling_policy", rolling) }
+        body = Json {
+            name: fields.text("name"),
+            "type": sinkType,
+            format: fmtObj,
+            config: cfg
+        }
+    }
+    res := cfPost(state, httpService, "/accounts/" + cfAccountId + "/pipelines/v1/sinks", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapSink(res.get("result"), accountId) }
+}
+
+export func deleteBasinSink(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/sinks/" + pathEncode(externalId))
+}
+
+// ── Basin Pipelines: Pipelines ──────────────────────────────────────────────
+
+func mapPipeline(p: Json, accountId: string) Json {
+    id := p.text("id")
+    name := p.text("name")
+    tables := p.rows("tables")
+    var streamNames: string[] = []
+    var sinkNames: string[] = []
+    for t in tables {
+        if t.text("type") == "stream" { streamNames.push(t.text("name")) }
+        if t.text("type") == "sink" { sinkNames.push(t.text("name")) }
+    }
+    createdAt := p.text("created_at")
+    modifiedAt := p.text("modified_at")
+    var fields = Json {
+        name,
+        status: p.text("status"),
+        sql: p.text("sql"),
+        createdAt,
+        modifiedAt
+    }
+    if tables.length > 0 {
+        fields = fields.set("streams", jsonValue(join(streamNames, ", ")))
+        fields = fields.set("sinks", jsonValue(join(sinkNames, ", ")))
+    }
+    if p.text("failure_reason") != "" {
+        fields = fields.set("failureReason", jsonValue(p.text("failure_reason")))
+    }
+    return makeDpInstance(
+        "basin-pipeline",
+        accountId,
+        id,
+        name,
+        fields,
+        Json { pipelineId: id, pipelineName: name },
+        createdAt,
+        modifiedAt
+    )
+}
+
+export func listBasinPipelines(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Basin pipelines", "Account · Pipelines:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/pipelines", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Basin pipelines", "Account · Pipelines:Read") }
+    var out: Json[] = []
+    for p in res.rows("items") { out.push(mapPipeline(p, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getBasinPipeline(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/pipelines/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapPipeline(res.get("result"), accountId) }
+}
+
+func sqlIdent(name: string) string {
+    if testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", name) { return name }
+    return "\"" + replace(name, "\"", "\"\"") + "\""
+}
+
+export func defaultPipelineSql(stream: string, sink: string) string {
+    return "INSERT INTO " + sqlIdent(sink) + " SELECT * FROM " + sqlIdent(stream)
+}
+
+export func createBasinPipeline(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var sql = trim(fields.text("sql"))
+    if sql == "" {
+        stream := fields.text("stream")
+        sink := fields.text("sink")
+        if stream == "" || sink == "" {
+            return Json { ok: false, error: "Pick a stream and a sink, or write the pipeline SQL." }
+        }
+        sql = defaultPipelineSql(stream, sink)
+    }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/pipelines", Json {
+        name: fields.text("name"),
+        sql
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapPipeline(res.get("result"), accountId) }
+}
+
+export func deleteBasinPipeline(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/pipelines/v1/pipelines/" + pathEncode(externalId))
+}
+
+export func getStreamAndSinkOptions(state: Dict<Json>, httpService: HttpHostServices) Json {
+    var streams: string[] = []
+    var sinks: string[] = []
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return Json { streams, sinks } }
+    cfAccountId := acctRes.text("accountId")
+    stRes := cfListPaged(state, httpService, "/accounts/" + cfAccountId + "/pipelines/v1/streams", Json {}, 50, 50)
+    if stRes.flag("ok") {
+        for s in stRes.rows("items") {
+            if s.text("name") != "" { streams.push(s.text("name")) }
+        }
+    }
+    skRes := cfListPaged(state, httpService, "/accounts/" + cfAccountId + "/pipelines/v1/sinks", Json {}, 50, 50)
+    if skRes.flag("ok") {
+        for s in skRes.rows("items") {
+            if s.text("name") != "" { sinks.push(s.text("name")) }
+        }
+    }
+    return Json { streams, sinks }
+}
+
+// ── Basin Catalog & Tables & Basin SQL ──────────────────────────────────────
+
+func catalogScope() string {
+    return "Account · Workers R2 Data Catalog:Read"
+}
+
+func namespacePath(ns: string) string {
+    parts := split(ns, ".")
+    return encodeUrlComponent(join(parts, "\u001f"))
+}
+
+func extractMaintenanceFields(cfg: Json) Json {
+    comp := cfg.kind() == "object" ? cfg.get("compaction") : Json {}
+    snap := cfg.kind() == "object" ? cfg.get("snapshot_expiration") : Json {}
+    minKeep := snap.kind() == "object" && snap.get("min_snapshots_to_keep").present() && snap.get("min_snapshots_to_keep").kind() != "null" ?
+        jsonValue(numVal(snap.get("min_snapshots_to_keep"), 0)) :
+        jsonValue("")
+    return Json {
+        compaction: comp.kind() == "object" && comp.text("state") != "" ? comp.text("state") : "disabled",
+        targetSizeMb: comp.kind() == "object" ? strVal(comp.get("target_size_mb")) : "",
+        snapshotExpiration: snap.kind() == "object" && snap.text("state") != "" ? snap.text("state") : "disabled",
+        maxSnapshotAge: snap.kind() == "object" ? snap.text("max_snapshot_age") : "",
+        minSnapshotsToKeep: minKeep
+    }
+}
+
+export func normaliseSnapshotAge(raw: string) Json {
+    v := trim(raw)
+    if v == "" { return Json { ok: true, value: "" } }
+    if testPattern("^\\d+$", "", v) { return Json { ok: true, value: v + "d" } }
+    if testPattern("^\\d+[dhm]$", "", v) { return Json { ok: true, value: v } }
+    return Json { ok: false, error: "Max snapshot age must be a duration like \"30d\", \"12h\" or a number of days." }
+}
+
+func buildMaintenanceBody(fields: Json) Json {
+    var body = Json {}
+    comp := fields.text("compaction")
+    if comp == "enabled" || comp == "disabled" {
+        var cObj = Json { state: comp }
+        sz := fields.text("targetSizeMb")
+        if includes(["64", "128", "256", "512"], sz) {
+            cObj = cObj.set("target_size_mb", jsonValue(sz))
+        }
+        body = body.set("compaction", cObj)
+    }
+    snap := fields.text("snapshotExpiration")
+    if snap == "enabled" || snap == "disabled" {
+        ageRes := normaliseSnapshotAge(fields.text("maxSnapshotAge"))
+        if !ageRes.flag("ok") { return ageRes }
+        var sObj = Json { state: snap }
+        if ageRes.text("value") != "" { sObj = sObj.set("max_snapshot_age", jsonValue(ageRes.text("value"))) }
+        keepNum := parsePositiveInt(fields.text("minSnapshotsToKeep"))
+        if keepNum >= 1 { sObj = sObj.set("min_snapshots_to_keep", jsonValue(keepNum)) }
+        body = body.set("snapshot_expiration", sObj)
+    }
+    return Json { ok: true, body }
+}
+
+func wantsMaintenance(fields: Json) bool {
+    return fields.text("compaction") == "enabled" || fields.text("snapshotExpiration") == "enabled"
+}
+
+export func catalogUri(warehouseName: string) string {
+    idx := indexOf(warehouseName, "_")
+    if idx < 0 { return "https://catalog.cloudflarestorage.com/" + warehouseName }
+    return "https://catalog.cloudflarestorage.com/" + substring(warehouseName, 0, idx) + "/" + substring(warehouseName, idx + 1, len(warehouseName))
+}
+
+func mapCatalog(w: Json, accountId: string) Json {
+    bucket := w.text("bucket")
+    whName := w.text("name")
+    uri := whName != "" ? catalogUri(whName) : ""
+    maint := extractMaintenanceFields(w.get("maintenance_config"))
+    var fields = Json {
+        bucket,
+        warehouseName: whName,
+        catalogUri: uri,
+        status: w.text("status"),
+        credentialStatus: w.text("credential_status"),
+        compaction: maint.text("compaction"),
+        targetSizeMb: maint.text("targetSizeMb"),
+        snapshotExpiration: maint.text("snapshotExpiration"),
+        maxSnapshotAge: maint.text("maxSnapshotAge"),
+        minSnapshotsToKeep: maint.get("minSnapshotsToKeep"),
+        maintenanceToken: ""
+    }
+    timestamp := nowIso()
+    return makeDpInstance(
+        "basin-catalog",
+        accountId,
+        bucket,
+        bucket,
+        fields,
+        Json { warehouseName: whName, catalogUri: uri, bucketName: bucket },
+        timestamp,
+        timestamp
+    )
+}
+
+func listWarehouses(state: Dict<Json>, httpService: HttpHostServices, cfAccountId: string) Json {
+    path := "/accounts/" + cfAccountId + "/r2-catalog"
+    res := cfGet(state, httpService, path, Json {})
+    if !res.flag("ok") { return res }
+    return listPageCheck(res.get("result"), path, "warehouses")
+}
+
+export func listBasinCatalogs(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Basin catalogs", catalogScope()) }
+    whRes := listWarehouses(state, httpService, acctRes.text("accountId"))
+    if !whRes.flag("ok") { return applyAuthErrorHint(whRes, "Basin catalogs", catalogScope()) }
+    var out: Json[] = []
+    for w in whRes.rows("items") { out.push(mapCatalog(w, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getBasinCatalog(state: Dict<Json>, httpService: HttpHostServices, bucket: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/r2-catalog/" + pathEncode(bucket), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapCatalog(res.get("result"), accountId) }
+}
+
+func setMaintenanceCredential(state: Dict<Json>, httpService: HttpHostServices, cfAccountId: string, bucket: string, rawToken: string) Json {
+    tok := trim(rawToken) != "" ? trim(rawToken) : cfToken(state)
+    return cfPost(state, httpService, "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/credential", Json {
+        token: tok
+    })
+}
+
+export func enableBasinCatalog(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    bucket := fields.text("bucket")
+    if bucket == "" { return Json { ok: false, error: "Pick the R2 bucket to enable Basin Catalog on." } }
+    enRes := cfPost(state, httpService, "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/enable", Json {})
+    if !enRes.flag("ok") { return enRes }
+    if wantsMaintenance(fields) {
+        credRes := setMaintenanceCredential(state, httpService, cfAccountId, bucket, fields.text("maintenanceToken"))
+        if !credRes.flag("ok") { return credRes }
+        bodyRes := buildMaintenanceBody(fields)
+        if !bodyRes.flag("ok") { return bodyRes }
+        updRes := cfPost(state, httpService, "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/maintenance-configs", bodyRes.get("body"))
+        if !updRes.flag("ok") { return updRes }
+    }
+    return getBasinCatalog(state, httpService, bucket, accountId)
+}
+
+export func editBasinCatalog(state: Dict<Json>, httpService: HttpHostServices, accountId: string, bucket: string, merged: Json, changedKeys: string[]) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    tok := trim(merged.text("maintenanceToken"))
+    if (includes(changedKeys, "maintenanceToken") && tok != "") ||
+        (wantsMaintenance(merged) && merged.text("credentialStatus") != "present") {
+        credRes := setMaintenanceCredential(state, httpService, cfAccountId, bucket, tok)
+        if !credRes.flag("ok") { return credRes }
+    }
+    bodyRes := buildMaintenanceBody(merged)
+    if !bodyRes.flag("ok") { return bodyRes }
+    body := bodyRes.get("body")
+    if body.get("compaction").present() || body.get("snapshot_expiration").present() {
+        updRes := cfPost(state, httpService, "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/maintenance-configs", body)
+        if !updRes.flag("ok") { return updRes }
+    }
+    return getBasinCatalog(state, httpService, bucket, accountId)
+}
+
+export func disableBasinCatalog(state: Dict<Json>, httpService: HttpHostServices, bucket: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/r2-catalog/" + pathEncode(bucket) + "/disable", Json {})
+}
+
+export func getUncatalogedBucketOptions(state: Dict<Json>, httpService: HttpHostServices) Json[] {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    bRes := listAllR2Buckets(state, httpService, "")
+    if !bRes.flag("ok") { return [] }
+    var activeBuckets: string[] = []
+    whRes := listWarehouses(state, httpService, acctRes.text("accountId"))
+    if whRes.flag("ok") {
+        for w in whRes.rows("items") {
+            if w.text("status") == "active" { activeBuckets.push(w.text("bucket")) }
+        }
+    }
+    var opts: Json[] = []
+    for b in bRes.rows("items") {
+        n := b.text("name")
+        if n != "" && !includes(activeBuckets, n) {
+            opts.push(Json { id: n, label: n })
+        }
+    }
+    return opts
+}
+
+export func getCatalogBucketOptions(state: Dict<Json>, httpService: HttpHostServices) Json[] {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    whRes := listWarehouses(state, httpService, acctRes.text("accountId"))
+    if !whRes.flag("ok") { return [] }
+    var opts: Json[] = []
+    for w in whRes.rows("items") {
+        if w.text("status") == "active" && w.text("bucket") != "" {
+            opts.push(Json { id: w.text("bucket"), label: w.text("bucket") })
+        }
+    }
+    return opts
+}
+
+export func getR2BucketOptions(state: Dict<Json>, httpService: HttpHostServices) Json[] {
+    bRes := listAllR2Buckets(state, httpService, "")
+    if !bRes.flag("ok") { return [] }
+    var opts: Json[] = []
+    for b in bRes.rows("items") {
+        n := b.text("name")
+        if n != "" { opts.push(Json { id: n, label: n }) }
+    }
+    return opts
+}
+
+// ── Namespaces and Tables ───────────────────────────────────────────────────
+
+func listNamespaceLevel(state: Dict<Json>, httpService: HttpHostServices, cfAccountId: string, bucket: string, parentLevels: string[], counter: Dict<number>) Json {
+    path := "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/namespaces"
+    var out: Json[] = []
+    var pageToken = ""
+    var i = 0
+    for i < 50 {
+        counter.put("requests", counter.getOr("requests", 0) + 1)
+        var q = Json { page_size: 1000 }
+        if parentLevels.length > 0 { q = q.set("parent", jsonValue(join(parentLevels, "\u001f"))) }
+        if pageToken != "" { q = q.set("page_token", jsonValue(pageToken)) }
+        res := cfGet(state, httpService, path, q)
+        if !res.flag("ok") { return res }
+        rVal := res.get("result")
+        checked := listPageCheck(rVal, path, "namespaces")
+        if !checked.flag("ok") { return checked }
+        for ns in checked.rows("items") { out.push(ns) }
+        nextTok := rVal.kind() == "object" ? rVal.text("next_page_token") : ""
+        if nextTok == "" { return Json { ok: true, items: out } }
+        pageToken = nextTok
+        i = i + 1
+    }
+    return Json { ok: false, incompleteList: true, error: "Cloudflare API list for " + path + " exceeded 50 pages (" + out.length + " items)" }
+}
+
+func isDirectChild(child: string[], parent: string[]) bool {
+    if child.length != parent.length + 1 { return false }
+    var i = 0
+    for i < parent.length {
+        if child[i] != parent[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func jsonToStrList(arrVal: Json) string[] {
+    var out: string[] = []
+    for x in arrVal.list() { out.push(x.asText()) }
+    return out
+}
+
+export func listCatalogNamespaces(state: Dict<Json>, httpService: HttpHostServices, bucket: string, counter: Dict<number>) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    path := "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/namespaces"
+    topRes := listNamespaceLevel(state, httpService, cfAccountId, bucket, [], counter)
+    if !topRes.flag("ok") { return topRes }
+
+    var queue: Json[] = topRes.rows("items")
+    seen := dict<bool>()
+    var out: string[] = []
+    var qIdx = 0
+    for qIdx < queue.length {
+        levels := jsonToStrList(queue[qIdx])
+        qIdx = qIdx + 1
+        key := join(levels, "\u001f")
+        if seen.has(key) { continue }
+        seen.put(key, true)
+        out.push(join(levels, "."))
+        if out.length > 50000 {
+            return Json { ok: false, incompleteList: true, error: "Cloudflare API list for " + path + " exceeded 50000 items" }
+        }
+        childRes := listNamespaceLevel(state, httpService, cfAccountId, bucket, levels, counter)
+        if !childRes.flag("ok") {
+            if childRes.flag("incompleteList") || !refusedBesideAnswer(childRes) { return childRes }
+            continue
+        }
+        for cVal in childRes.rows("items") {
+            cLevels := jsonToStrList(cVal)
+            if isDirectChild(cLevels, levels) { queue.push(cVal) }
+        }
+    }
+    return Json { ok: true, namespaces: out }
+}
+
+export func listNamespaceTables(state: Dict<Json>, httpService: HttpHostServices, bucket: string, namespace: string, counter: Dict<number>) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    path := "/accounts/" + cfAccountId + "/r2-catalog/" + pathEncode(bucket) + "/namespaces/" + namespacePath(namespace) + "/tables"
+    var out: Json[] = []
+    var pageToken = ""
+    var i = 0
+    for i < 50 {
+        counter.put("requests", counter.getOr("requests", 0) + 1)
+        var q = Json { page_size: 1000, return_details: true }
+        if pageToken != "" { q = q.set("page_token", jsonValue(pageToken)) }
+        res := cfGet(state, httpService, path, q)
+        if !res.flag("ok") { return res }
+        rVal := res.get("result")
+        details := rVal.kind() == "object" ? rVal.rows("details") : []
+        if details.length > 0 {
+            for d in details {
+                ident := d.get("identifier")
+                nsLevels := ident.kind() == "object" ? jsonToStrList(ident.get("namespace")) : []
+                nsName := nsLevels.length > 0 ? join(nsLevels, ".") : namespace
+                out.push(Json {
+                    bucket,
+                    namespace: nsName,
+                    name: ident.kind() == "object" ? ident.text("name") : "",
+                    tableUuid: d.text("table_uuid"),
+                    location: d.text("location"),
+                    metadataLocation: d.text("metadata_location"),
+                    createdAt: d.text("created_at"),
+                    updatedAt: d.text("updated_at")
+                })
+            }
+        } else {
+            checked := listPageCheck(rVal, path, "identifiers")
+            if !checked.flag("ok") { return checked }
+            for ident in checked.rows("items") {
+                nsLevels := jsonToStrList(ident.get("namespace"))
+                nsName := nsLevels.length > 0 ? join(nsLevels, ".") : namespace
+                out.push(Json {
+                    bucket,
+                    namespace: nsName,
+                    name: ident.text("name"),
+                    tableUuid: "",
+                    location: "",
+                    metadataLocation: "",
+                    createdAt: "",
+                    updatedAt: ""
+                })
+            }
+        }
+        nextTok := rVal.kind() == "object" ? rVal.text("next_page_token") : ""
+        if nextTok == "" { return Json { ok: true, items: out } }
+        pageToken = nextTok
+        i = i + 1
+    }
+    return Json { ok: false, incompleteList: true, error: "Cloudflare API list for " + path + " exceeded 50 pages (" + out.length + " items)" }
+}
+
+export func listCatalogTables(state: Dict<Json>, httpService: HttpHostServices, bucket: string, counter: Dict<number>) Json {
+    nsRes := listCatalogNamespaces(state, httpService, bucket, counter)
+    if !nsRes.flag("ok") { return nsRes }
+    var nsJsons: Json[] = []
+    for n in nsRes.rows("namespaces") { nsJsons.push(n) }
+    return collectPerParent(
+        nsJsons,
+        (nsVal: Json) => listNamespaceTables(state, httpService, bucket, nsVal.asText(), counter),
+        "Basin tables",
+        catalogScope()
+    )
+}
+
+export func parseTableExternalId(extId: string) Json {
+    first := indexOf(extId, "/")
+    last := lastIndexOf(extId, "/")
+    if first <= 0 || last <= first || last == len(extId) - 1 {
+        return Json { ok: false, bucket: "", namespace: "", name: "" }
+    }
+    return Json {
+        ok: true,
+        bucket: substring(extId, 0, first),
+        namespace: substring(extId, first + 1, last),
+        name: substring(extId, last + 1, len(extId))
+    }
+}
+
+func mapBasinTable(t: Json, accountId: string, hasMaint: bool, maintCfg: Json) Json {
+    bucket := t.text("bucket")
+    ns := t.text("namespace")
+    name := t.text("name")
+    extId := bucket + "/" + ns + "/" + name
+    qualified := ns + "." + name
+    var fields = Json {
+        name,
+        namespace: ns,
+        bucket,
+        tableUuid: t.text("tableUuid"),
+        location: t.text("location"),
+        metadataLocation: t.text("metadataLocation"),
+        createdAt: t.text("createdAt"),
+        updatedAt: t.text("updatedAt")
+    }
+    if hasMaint {
+        mf := extractMaintenanceFields(maintCfg)
+        fields = fields.set("compaction", jsonValue(mf.text("compaction")))
+        fields = fields.set("targetSizeMb", jsonValue(mf.text("targetSizeMb")))
+        fields = fields.set("snapshotExpiration", jsonValue(mf.text("snapshotExpiration")))
+        fields = fields.set("maxSnapshotAge", jsonValue(mf.text("maxSnapshotAge")))
+        fields = fields.set("minSnapshotsToKeep", mf.get("minSnapshotsToKeep"))
+    }
+    return Json {
+        id: accountId + ":basin-table:" + extId,
+        pluginId: "cloudflare",
+        resourceTypeId: "basin-table",
+        accountId,
+        parentResourceId: accountId + ":basin-catalog:" + bucket,
+        displayName: qualified,
+        fields,
+        resolvedOutputs: Json { tableName: qualified, bucketName: bucket },
+        secretStates: [],
+        externalId: extId,
+        createdAt: t.text("createdAt") != "" ? t.text("createdAt") : nowIso(),
+        updatedAt: t.text("updatedAt") != "" ? t.text("updatedAt") : nowIso()
+    }
+}
+
+export func listBasinTables(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Basin tables", catalogScope()) }
+    whRes := listWarehouses(state, httpService, acctRes.text("accountId"))
+    if !whRes.flag("ok") { return applyAuthErrorHint(whRes, "Basin tables", catalogScope()) }
+    var active: Json[] = []
+    for w in whRes.rows("items") {
+        if w.text("status") == "active" { active.push(w) }
+    }
+    rotKey := "tableRotation:" + accountId
+    start := active.length > 0 ? floor(state.getOr(rotKey, jsonValue(0)).asNum()) % active.length : 0
+    var ordered: Json[] = []
+    var idx = start
+    for idx < active.length { ordered.push(active[idx]); idx = idx + 1 }
+    var idx2 = 0
+    for idx2 < start { ordered.push(active[idx2]); idx2 = idx2 + 1 }
+
+    counter := dict<number>()
+    counter.put("requests", 0)
+    var budgeted = true
+    var out: Json[] = []
+    var i = 0
+    for i < ordered.length {
+        if budgeted && i > 0 && counter.getOr("requests", 0) >= 300 {
+            var restIds: string[] = []
+            var j = i
+            for j < ordered.length {
+                restIds.push(accountId + ":basin-catalog:" + ordered[j].text("bucket"))
+                j = j + 1
+            }
+            if reportUnreadListPart(Json { parentResourceIds: restIds }) {
+                state.put(rotKey, jsonValue((start + i) % ordered.length))
+                return Json { ok: true, items: out }
+            }
+            budgeted = false
+        }
+        tRes := listCatalogTables(state, httpService, ordered[i].text("bucket"), counter)
+        if !tRes.flag("ok") { return applyAuthErrorHint(tRes, "Basin tables", catalogScope()) }
+        for t in tRes.rows("items") { out.push(mapBasinTable(t, accountId, false, Json {})) }
+        i = i + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getBasinTable(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    ref := parseTableExternalId(externalId)
+    if !ref.flag("ok") { return Json { ok: false, error: "Cloudflare plugin: malformed Basin table id \"" + externalId + "\"" } }
+    bucket := ref.text("bucket")
+    ns := ref.text("namespace")
+    tName := ref.text("name")
+    counter := dict<number>()
+    tRes := listNamespaceTables(state, httpService, bucket, ns, counter)
+    if !tRes.flag("ok") { return tRes }
+    var found = jsonValue(null)
+    for t in tRes.rows("items") {
+        if t.text("name") == tName { found = t; break }
+    }
+    if found.kind() != "object" {
+        return Json { ok: false, error: "Basin table " + ns + "." + tName + " not found" }
+    }
+    var hasMaint = false
+    var maintCfg = Json {}
+    acctRes := getAccountId(state, httpService)
+    if acctRes.flag("ok") {
+        mRes := cfGet(
+            state,
+            httpService,
+            "/accounts/" + acctRes.text("accountId") + "/r2-catalog/" + pathEncode(bucket) + "/namespaces/" + namespacePath(ns) + "/tables/" + pathEncode(tName) + "/maintenance-configs",
+            Json {}
+        )
+        if mRes.flag("ok") && mRes.get("result").get("maintenance_config").kind() == "object" {
+            hasMaint = true
+            maintCfg = mRes.get("result").get("maintenance_config")
+        }
+    }
+    return Json { ok: true, item: mapBasinTable(found, accountId, hasMaint, maintCfg) }
+}
+
+export func editBasinTable(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, merged: Json) Json {
+    ref := parseTableExternalId(externalId)
+    if !ref.flag("ok") { return Json { ok: false, error: "Cloudflare plugin: malformed Basin table id \"" + externalId + "\"" } }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    bodyRes := buildMaintenanceBody(merged)
+    if !bodyRes.flag("ok") { return bodyRes }
+    body := bodyRes.get("body")
+    if body.get("compaction").present() || body.get("snapshot_expiration").present() {
+        updRes := cfPost(
+            state,
+            httpService,
+            "/accounts/" + acctRes.text("accountId") + "/r2-catalog/" + pathEncode(ref.text("bucket")) + "/namespaces/" + namespacePath(ref.text("namespace")) + "/tables/" + pathEncode(ref.text("name")) + "/maintenance-configs",
+            body
+        )
+        if !updRes.flag("ok") { return updRes }
+    }
+    return getBasinTable(state, httpService, externalId, accountId)
+}
+
+export func runBasinSql(state: Dict<Json>, httpService: HttpHostServices, bucket: string, sql: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    start := now()
+    url := "https://api.sql.cloudflarestorage.com/api/v1/accounts/" + cfAccountId + "/basin-sql/query/" + encodeUrlComponent(bucket)
+    bodyStr := Json { warehouse: cfAccountId + "_" + bucket, query: sql }.encode()
+    res := cfRawHttp(state, httpService, "POST", url, "/basin-sql/query/" + bucket, Json { "Content-Type": "application/json" }, bodyStr, "", "text")
+    rawText := res.flag("ok") ? res.text("body") : res.text("rawBody")
+    parsed := rawText != "" ? readJson(rawText) : jsonValue(null)
+    status := res.num("status")
+
+    if !res.flag("ok") || !(parsed.kind() == "object" && parsed.flag("success")) {
+        msg := parsed.kind() == "object" ? formatErrorsArray(parsed.get("errors")) : ""
+        if status == 401 || status == 403 {
+            suffix := msg != "" ? ": " + msg : ""
+            return Json {
+                ok: false,
+                status,
+                error: "Basin SQL rejected the token" + suffix + ". It needs Workers R2 SQL Read, Workers R2 Data Catalog Read and Workers R2 Storage Read."
+            }
+        }
+        snippet := len(rawText) > 200 ? substring(rawText, 0, 200) : rawText
+        return Json {
+            ok: false,
+            status,
+            error: msg != "" ? msg : "Basin SQL returned status " + status + ": " + snippet
+        }
+    }
+
+    rObj := parsed.get("result")
+    rows := rObj.kind() == "object" ? rObj.rows("rows") : []
+    schema := rObj.kind() == "object" ? rObj.rows("schema") : []
+    var ordered: Json[] = []
+    if schema.length > 0 {
+        for r in rows {
+            var o = Json {}
+            for col in schema {
+                k := col.text("name")
+                v := r.get(k)
+                o = o.set(k, v.present() ? v : jsonValue(null))
+            }
+            ordered.push(o)
+        }
+    } else {
+        ordered = rows
+    }
+    return Json { ok: true, result: Json { rows: ordered, durationMs: now() - start } }
+}
+
+export func introspectBasinCatalog(state: Dict<Json>, httpService: HttpHostServices, bucket: string) Json {
+    counter := dict<number>()
+    tRes := listCatalogTables(state, httpService, bucket, counter)
+    if !tRes.flag("ok") { return tRes }
+    var out: Json[] = []
+    for t in tRes.rows("items") {
+        out.push(Json { name: t.text("namespace") + "." + t.text("name"), columns: [] })
+    }
+    return Json { ok: true, tables: out }
+}
+
+// ── Workers Analytics Engine ────────────────────────────────────────────────
+
+export func analyticsEngineColumns() Json[] {
+    var cols: Json[] = [
+        Json { name: "dataset", "type": "String" },
+        Json { name: "timestamp", "type": "DateTime" },
+        Json { name: "_sample_interval", "type": "UInt32" },
+        Json { name: "index1", "type": "String" }
+    ]
+    var i = 1
+    for i <= 20 {
+        cols.push(Json { name: "blob" + i, "type": "String" })
+        i = i + 1
+    }
+    var j = 1
+    for j <= 20 {
+        cols.push(Json { name: "double" + j, "type": "Float64" })
+        j = j + 1
+    }
+    return cols
+}
+
+export func runAnalyticsEngineSql(state: Dict<Json>, httpService: HttpHostServices, sql: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    path := "/accounts/" + acctRes.text("accountId") + "/analytics_engine/sql"
+    res := cfRawHttp(state, httpService, "POST", cfBaseUrl() + path, path, Json { "Content-Type": "text/plain" }, sql, "", "text")
+    if !res.flag("ok") {
+        rawText := trim(res.text("rawBody"))
+        var msg = rawText
+        parsedErr := readJson(rawText)
+        if parsedErr.kind() == "object" {
+            joined := formatErrorsArray(parsedErr.get("errors"))
+            if joined != "" { msg = joined }
+        }
+        status := res.num("status")
+        return Json {
+            ok: false,
+            status,
+            error: msg != "" ? msg : "Analytics Engine SQL API returned status " + status
+        }
+    }
+    text := res.text("body")
+    parsed := readJson(text)
+    return Json {
+        ok: true,
+        text,
+        hasJson: parsed.kind() == "object",
+        json: parsed.kind() == "object" ? parsed : jsonValue(null)
+    }
+}
+
+func datasetFromRow(row: Json) string {
+    for k in ["dataset", "name", "table"] {
+        if row.get(k).kind() == "string" && row.text(k) != "" { return row.text(k) }
+    }
+    for k in row.keys() {
+        if row.get(k).kind() == "string" && row.text(k) != "" { return row.text(k) }
+    }
+    return ""
+}
+
+export func listAnalyticsEngineDatasetNames(state: Dict<Json>, httpService: HttpHostServices) Json {
+    res := runAnalyticsEngineSql(state, httpService, "SHOW TABLES FORMAT JSON")
+    if !res.flag("ok") { return res }
+    if trim(res.text("text")) == "" { return Json { ok: true, names: [] } }
+    pageVal := res.flag("hasJson") ? res.get("json") : jsonValue(null)
+    checked := listPageCheck(pageVal, "SHOW TABLES on the Analytics Engine SQL API", "data")
+    if !checked.flag("ok") { return checked }
+    var names: string[] = []
+    for row in checked.rows("items") {
+        n := datasetFromRow(row)
+        if n != "" && !includes(names, n) { names.push(n) }
+    }
+    ordered := sorted(names, (a: string, b: string) => compareText(a, b))
+    return Json { ok: true, names: ordered }
+}
+
+export func listAnalyticsEngineDatasets(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    res := listAnalyticsEngineDatasetNames(state, httpService)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Analytics Engine datasets", "Account · Account Analytics:Read") }
+    timestamp := nowIso()
+    var out: Json[] = []
+    for nVal in res.rows("names") {
+        n := nVal.asText()
+        out.push(makeDpInstance(
+            "analytics-engine-dataset",
+            accountId,
+            n,
+            n,
+            Json { name: n },
+            Json { datasetName: n },
+            timestamp,
+            timestamp
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func executeAnalyticsEngineQuery(state: Dict<Json>, httpService: HttpHostServices, sql: string) Json {
+    start := now()
+    res := runAnalyticsEngineSql(state, httpService, sql)
+    if !res.flag("ok") { return res }
+    durationMs := now() - start
+    if !res.flag("hasJson") {
+        var rows: Json[] = []
+        for line in split(res.text("text"), "\n") {
+            if line != "" { rows.push(Json { result: line }) }
+        }
+        return Json { ok: true, result: Json { rows, durationMs } }
+    }
+    j := res.get("json")
+    meta := j.rows("meta")
+    var outRows: Json[] = []
+    for r in j.rows("data") {
+        if meta.length == 0 {
+            outRows.push(r)
+        } else {
+            var o = Json {}
+            for m in meta {
+                k := m.text("name")
+                v := r.get(k)
+                o = o.set(k, v.present() ? v : jsonValue(null))
+            }
+            outRows.push(o)
+        }
+    }
+    return Json { ok: true, result: Json { rows: outRows, durationMs } }
+}
+
+export func introspectAnalyticsEngine(state: Dict<Json>, httpService: HttpHostServices, dataset: string) Json[] {
+    res := listAnalyticsEngineDatasetNames(state, httpService)
+    var names: string[] = []
+    if res.flag("ok") {
+        for n in res.rows("names") { names.push(n.asText()) }
+    }
+    if dataset != "" && !includes(names, dataset) {
+        var prepended: string[] = [dataset]
+        for n in names { prepended.push(n) }
+        names = prepended
+    }
+    cols := analyticsEngineColumns()
+    var out: Json[] = []
+    for n in names { out.push(Json { name: n, columns: cols }) }
+    return out
+}
+
+func parseAeTime(v: Json) number {
+    if v.kind() == "number" {
+        n := v.asNum()
+        return n < 1000000000000 ? n * 1000 : n
+    }
+    s := strVal(v)
+    if s == "" { return -1 }
+    iso := contains(s, "T") ? s : replace(s, " ", "T") + "Z"
+    return isoMillis(iso)
+}
+
+func aeDateTime(msVal: number) string {
+    return replace(substring(isoFromMillis(msVal), 0, 19), "T", " ")
+}
+
+export func fetchAnalyticsEngineMetrics(state: Dict<Json>, httpService: HttpHostServices, dataset: string, timeRange: Json) Json[] {
+    if dataset == "" { return [] }
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 24 * 3600000
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    interval := endMs - startMs >= 6 * 3600000 ? "INTERVAL '1' HOUR" : "INTERVAL '5' MINUTE"
+    sql := "SELECT toStartOfInterval(timestamp, " + interval + ") AS t, " +
+        "SUM(_sample_interval) AS points, count() AS stored " +
+        "FROM " + sqlIdent(dataset) + " " +
+        "WHERE timestamp >= toDateTime('" + aeDateTime(startMs) + "') " +
+        "AND timestamp < toDateTime('" + aeDateTime(endMs) + "') " +
+        "GROUP BY t ORDER BY t FORMAT JSON"
+    res := runAnalyticsEngineSql(state, httpService, sql)
+    if !res.flag("ok") || !res.flag("hasJson") { return [] }
+    var pts: Json[] = []
+    var stored: Json[] = []
+    for row in res.get("json").rows("data") {
+        tMs := parseAeTime(row.get("t"))
+        if !finite(tMs) || tMs < 0 { continue }
+        pts.push(Json { timestamp: tMs, value: numVal(row.get("points"), 0) })
+        stored.push(Json { timestamp: tMs, value: numVal(row.get("stored"), 0) })
+    }
+    if pts.length == 0 { return [] }
+    return [
+        Json { label: "Data Points Written", unit: "events", points: pts },
+        Json { label: "Rows Stored (Sampled)", unit: "rows", points: stored }
+    ]
+}

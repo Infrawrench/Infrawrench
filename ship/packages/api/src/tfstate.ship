@@ -1,0 +1,274 @@
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { finite, trunc, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { len, split, substring, toLower } from "std/str"
+
+// Reading what Terraform keeps about real resources: a .tfstate file, or the
+// output of `terraform show -json`. Values it marks sensitive are never kept.
+
+const MOST_RESOURCES = 10000
+const MOST_ATTRIBUTES = 250
+const MOST_CHARS = 4000
+const MOST_DEPTH = 64
+const MOST_NODES = 50000
+const REDACTED = "«redacted»"
+const OMITTED = "«omitted: too large»"
+
+struct Reading {
+    entries: Json[]
+    warnings: string[]
+    managed: number
+    data: number
+    redacted: number
+    omitted: number
+    cut: bool
+    problem: string
+}
+
+struct Size {
+    chars: number
+    nodes: number
+    deep: bool
+}
+
+func measure(v: Json, depth: number, size: Size) void {
+    if size.deep || size.chars > MOST_CHARS || size.nodes > MOST_NODES { return }
+    if depth > MOST_DEPTH {
+        size.deep = true
+        return
+    }
+    size.nodes = size.nodes + 1
+    if v.kind() == "array" {
+        size.chars = size.chars + 2 + v.list().length
+        for item in v.list() { measure(item, depth + 1, size) }
+    } else if v.kind() == "object" {
+        size.chars = size.chars + 2
+        for k in v.keys() {
+            size.chars = size.chars + len(k) + 4
+            measure(v.get(k), depth + 1, size)
+        }
+    } else {
+        size.chars = size.chars + (v.kind() == "string" ? len(v.asText()) + 2 : len(v.encode()))
+    }
+}
+
+func holdsTrue(v: Json) bool {
+    if v.kind() == "boolean" { return v.asBool() }
+    if v.kind() == "array" { for item in v.list() { if holdsTrue(item) { return true } } }
+    if v.kind() == "object" { for k in v.keys() { if holdsTrue(v.get(k)) { return true } } }
+    return false
+}
+
+// `id` and its kin, lowercased. A name is not an identity: two things share one.
+func identifiersOf(attributes: Json) string[] {
+    var out: string[] = []
+    for k in ["id", "arn", "self_link"] {
+        v := attributes.get(k)
+        id := v.kind() == "string" && v.asText() != REDACTED ? toLower(v.asText()) : (v.kind() == "number" ? v.encode() : "")
+        if id != "" && !includes(out, id) { out.push(id) }
+    }
+    return out
+}
+
+func add(into: Reading, given: Json, sensitive: string[], entry: Json) void {
+    if into.problem != "" { return }
+    kind := entry.text("terraformType")
+    name := entry.text("terraformName")
+    var attributes = Json {}
+    var hidden: string[] = []
+    var count = 0
+    for k in given.keys() {
+        if count >= MOST_ATTRIBUTES {
+            into.cut = true
+            break
+        }
+        count = count + 1
+        v := given.get(k)
+        if includes(sensitive, k) {
+            attributes = attributes.set(k, REDACTED)
+            hidden.push(k)
+            into.redacted = into.redacted + 1
+            continue
+        }
+        var kept = v
+        var whole = true
+        if v.kind() == "string" && len(v.asText()) > MOST_CHARS {
+            kept = jsonValue(substring(v.asText(), 0, MOST_CHARS))
+            whole = false
+        }
+        if v.kind() == "array" || v.kind() == "object" {
+            size := Size { chars: 0, nodes: 0, deep: false }
+            measure(v, 1, size)
+            if size.deep {
+                into.problem = "Attribute `" + kind + "." + name + "." + k + "` nests more than " + MOST_DEPTH + " levels deep. Real Terraform state does not nest that far. Check the document is a state file."
+                return
+            }
+            if size.chars > MOST_CHARS || size.nodes > MOST_NODES {
+                kept = jsonValue(OMITTED)
+                whole = false
+            }
+        }
+        attributes = attributes.set(k, kept)
+        if !whole {
+            hidden.push(k)
+            into.omitted = into.omitted + 1
+        }
+    }
+    if into.entries.length >= MOST_RESOURCES {
+        into.problem = "State document contains more than " + MOST_RESOURCES + " resource instances."
+        return
+    }
+    into.entries.push(entry.merge(Json { attributes, redactedAttributeKeys: hidden, identifiers: identifiersOf(attributes) }))
+    if entry.text("mode") == "data" { into.data = into.data + 1 } else { into.managed = into.managed + 1 }
+}
+
+func modeOf(v: Json) string { return v.text("mode") == "data" ? "data" : "managed" }
+
+func addressOf(module: string, mode: string, kind: string, name: string, index: Json) string {
+    head := (module != "" ? module + "." : "") + (mode == "data" ? "data." : "") + kind + "." + name
+    return index.kind() == "string" || index.kind() == "number" ? head + "[" + index.encode() + "]" : head
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func indexText(index: Json) Json { return index.kind() == "string" ? index : (index.kind() == "number" ? jsonValue(index.encode()) : jsonValue(null)) }
+
+func readFile(doc: Json, into: Reading) void {
+    if doc.get("resources").kind() != "array" {
+        into.warnings.push("State document has no `resources` array; nothing to reconcile.")
+        return
+    }
+    for block in doc.rows("resources") {
+        kind := block.text("type")
+        name := block.text("name")
+        if kind == "" || name == "" { continue }
+        mode := modeOf(block)
+        module := block.text("module")
+        named := findMatches("provider\\[\"([^\"]+)\"\\]", "", block.text("provider"))
+        provider := named.list().length > 0 ? named.at(0).at(1).asText() : block.text("provider")
+        for one in block.rows("instances") {
+            if one.get("attributes").kind() != "object" { continue }
+            var sensitive: string[] = []
+            for path in one.get("sensitive_attributes").list() {
+                if path.kind() != "array" || path.list().length == 0 { continue }
+                first := path.at(0)
+                if first.kind() == "object" && first.text("type") == "get_attr" && first.text("value") != "" { sensitive.push(first.text("value")) }
+            }
+            index := one.get("index_key")
+            add(into, one.get("attributes"), sensitive, Json {
+                address: addressOf(module, mode, kind, name, index),
+                module: orNull(module),
+                mode,
+                terraformType: kind,
+                terraformName: name,
+                indexKey: indexText(index),
+                providerName: orNull(provider)
+            })
+        }
+    }
+}
+
+func readModule(node: Json, parent: string, depth: number, into: Reading) void {
+    if depth > 32 {
+        into.warnings.push("Module nesting deeper than 32 levels was not traversed.")
+        return
+    }
+    module := node.text("address") != "" ? node.text("address") : parent
+    for one in node.get("resources").list() {
+        kind := one.text("type")
+        name := one.text("name")
+        if kind == "" || name == "" { continue }
+        mode := modeOf(one)
+        var sensitive: string[] = []
+        marks := one.get("sensitive_values")
+        if marks.kind() == "object" { for k in marks.keys() { if holdsTrue(marks.get(k)) { sensitive.push(k) } } }
+        values := one.get("values").kind() == "object" ? one.get("values") : Json {}
+        add(into, values, sensitive, Json {
+            address: one.text("address") != "" ? one.text("address") : addressOf(module, mode, kind, name, one.get("index")),
+            module: orNull(module),
+            mode,
+            terraformType: kind,
+            terraformName: name,
+            indexKey: indexText(one.get("index")),
+            providerName: orNull(one.text("provider_name"))
+        })
+    }
+    for child in node.get("child_modules").list() { if child.kind() == "object" { readModule(child, module, depth + 1, into) } }
+}
+
+func refused(problem: string) Json { return Json { problem } }
+
+// The state as it is stored, or `problem` with what is wrong with the file.
+export func readTerraformState(text: string) Json {
+    doc := readJson(text)
+    if !doc.present() && text != "null" { return refused("State document is not valid JSON.") }
+    if doc.kind() != "object" { return refused("State document is not a JSON object.") }
+    into := Reading { entries: [], warnings: [], managed: 0, data: 0, redacted: 0, omitted: 0, cut: false, problem: "" }
+    shown := doc.get("format_version")
+    version := doc.get("version")
+    if shown.exists() {
+        if shown.kind() != "string" || shown.asText() == "" { return refused("`format_version` is missing or not a string.") }
+        major := parseNumber(split(shown.asText(), ".")[0])
+        if !finite(major) { return refused("Unrecognised format_version \"" + shown.asText() + "\".") }
+        if major != 1 { return refused("`terraform show -json` format_version " + shown.asText() + " is not supported (this parser reads major version 1).") }
+        if doc.get("values").kind() != "object" { return refused("`terraform show -json` output has no `values` object. A plan file is not a state document. Run `terraform show -json` with no arguments against the workspace.") }
+        root := doc.get("values").get("root_module")
+        if root.kind() == "object" { readModule(root, "", 0, into) } else { into.warnings.push("`values.root_module` is absent; the state appears to be empty.") }
+    } else if version.exists() {
+        if version.kind() != "number" || trunc(version.asNum()) != version.asNum() { return refused("State file `version` is missing or not an integer.") }
+        if version.asNum() < 4 { return refused("State file format version " + version.encode() + " predates Terraform 0.12. Open it once with a current Terraform to upgrade it to version 4, then upload again.") }
+        if version.asNum() > 4 { return refused("State file format version " + version.encode() + " is newer than the version 4 layout this parser understands. Upload `terraform show -json` output instead.") }
+        readFile(doc, into)
+    } else {
+        return refused("Document carries neither `version` (a .tfstate) nor `format_version` (`terraform show -json` output).")
+    }
+    if into.problem != "" { return refused(into.problem) }
+    if into.cut { into.warnings.push("Some resources carried more than " + MOST_ATTRIBUTES + " attributes; the extras were dropped.") }
+    if into.redacted > 0 { into.warnings.push("" + into.redacted + " attribute value(s) marked sensitive were redacted and never stored.") }
+    if into.omitted > 0 { into.warnings.push("" + into.omitted + " attribute value(s) were too large to store and are excluded from drift comparison.") }
+    file := !shown.exists()
+    return Json {
+        problem: "",
+        format: file ? "tfstate" : "show-json",
+        formatVersion: file ? "4" : shown.asText(),
+        terraformVersion: doc.get("terraform_version").kind() == "string" ? doc.get("terraform_version") : jsonValue(null),
+        serial: file && doc.get("serial").kind() == "number" ? doc.get("serial") : jsonValue(null),
+        lineage: file && doc.get("lineage").kind() == "string" ? doc.get("lineage") : jsonValue(null),
+        resourceCount: into.managed,
+        dataSourceCount: into.data,
+        redactedAttributeCount: into.redacted,
+        parseWarnings: into.warnings,
+        entries: into.entries
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_state_file_keeps_lists_and_hides_secrets() {
+        read := readTerraformState("{\"version\":4,\"serial\":7,\"resources\":[{\"mode\":\"managed\",\"type\":\"aws_db_instance\",\"name\":\"main\",\"module\":\"module.db\",\"provider\":\"provider[\\\"registry.terraform.io/hashicorp/aws\\\"]\",\"instances\":[{\"index_key\":\"a\",\"attributes\":{\"id\":\"DB-1\",\"name\":\"main\",\"password\":\"hunter2\",\"zones\":[\"a\",\"b\"]},\"sensitive_attributes\":[[{\"type\":\"get_attr\",\"value\":\"password\"}]]}]},{\"mode\":\"data\",\"type\":\"aws_ami\",\"name\":\"x\",\"instances\":[{\"attributes\":{\"id\":\"ami\"}}]}]}")
+        one := read.rows("entries")[0]
+        assertEq(one.text("address"), "module.db.aws_db_instance.main[\"a\"]")
+        assertEq(one.get("identifiers").encode(), "[\"db-1\"]")
+        assertEq(one.get("attributes").text("password"), REDACTED)
+        assertEq(one.get("attributes").get("zones").encode(), "[\"a\",\"b\"]")
+        assertEq(one.text("providerName"), "registry.terraform.io/hashicorp/aws")
+        assertEq(read.num("resourceCount"), 1)
+        assertEq(read.num("dataSourceCount"), 1)
+    }
+
+    [test]
+    func shown_json_walks_modules_and_a_plan_is_refused() {
+        read := readTerraformState("{\"format_version\":\"1.0\",\"values\":{\"root_module\":{\"child_modules\":[{\"address\":\"module.a\",\"resources\":[{\"type\":\"t\",\"name\":\"n\",\"values\":{\"id\":5,\"deep\":{\"k\":1}},\"sensitive_values\":{\"deep\":{\"k\":true}}}]}]}}}")
+        one := read.rows("entries")[0]
+        assertEq(one.text("address"), "module.a.t.n")
+        assertEq(one.get("redactedAttributeKeys").encode(), "[\"deep\"]")
+        assertEq(one.get("identifiers").encode(), "[\"5\"]")
+        assertEq(readTerraformState("{\"format_version\":\"1.0\"}").text("problem") != "", true)
+        assertEq(readTerraformState("nope").text("problem"), "State document is not valid JSON.")
+        assertEq(readTerraformState("[]").text("problem"), "State document is not a JSON object.")
+    }
+}

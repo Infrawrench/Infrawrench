@@ -1,0 +1,976 @@
+import { jsonValue, readJson } from "std/json"
+import { endsWith, join, len, replace, stripPrefix, substring, toUpper, trim } from "std/str"
+import { resolveUrl } from "std/url"
+import { dict } from "std/collections"
+import { tailExternalId } from "./api"
+import { spacesRegions } from "./constants"
+import { parseJsonArray } from "./service_listers"
+
+func trimTrailingSlashes(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func buildAgentEmbedScript(deploymentUrl: string, chatbotId: string, chatbot: Json, agentUuid: string) string {
+    parsed := resolveUrl(deploymentUrl, "")
+    origin := parsed.kind() == "object" && parsed.text("origin") != "" ? parsed.text("origin") : deploymentUrl
+    attr := (k: string, v: string) => "  data-" + k + "=\"" + replace(v, "\"", "&quot;") + "\""
+    cbName := chatbot.text("name") != "" ? chatbot.text("name") : "Agent"
+    primary := chatbot.text("primary_color") != "" ? chatbot.text("primary_color") : "#031B4E"
+    secondary := chatbot.text("secondary_color") != "" ? chatbot.text("secondary_color") : "#E5E8ED"
+    btnBg := chatbot.text("button_background_color") != "" ? chatbot.text("button_background_color") : "#0061EB"
+    logo := chatbot.text("logo") != "" ? chatbot.text("logo") : "/static/chatbot/icons/default-agent.svg"
+
+    var lines: string[] = [
+        "<script",
+        "  src=\"" + origin + "/static/chatbot/widget.js\"",
+        attr("agent-id", agentUuid),
+        attr("chatbot-id", chatbotId),
+        attr("name", cbName + " Chatbot"),
+        attr("primary-color", primary),
+        attr("secondary-color", secondary),
+        attr("button-background-color", btnBg)
+    ]
+    if chatbot.text("starting_message") != "" {
+        lines.push(attr("starting-message", chatbot.text("starting_message")))
+    }
+    lines.push(attr("logo", logo))
+    lines.push("  async>")
+    lines.push("</script>")
+    return join(lines, "\n")
+}
+
+export func applyGenAiAgentDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    status := toUpper(fields.text("status"))
+    deploymentReady := status == "STATUS_RUNNING" || status == "RUNNING"
+    modelLabel := fields.text("modelName") != "" ? fields.text("modelName") : fields.text("modelRouterName")
+
+    var chatPanel = Json {
+        tabLabel: "Playground",
+        subtitle: modelLabel != "" ? "Chat with this agent · " + modelLabel : "Chat with this agent",
+        greeting: "Hi! This is the deployed agent. Try a prompt to see how it responds.",
+        inputPlaceholder: "Send a message…"
+    }
+    if !deploymentReady {
+        chatPanel = chatPanel.set("disabledReason", jsonValue("The agent is still deploying. Wait for the status to flip to Running and reload this tab."))
+    }
+
+    isPublic := fields.text("deploymentVisibility") == "VISIBILITY_PUBLIC"
+    attachedKbs := parseJsonArray(outputs.text("__attachedKbs__"))
+    functions := parseJsonArray(outputs.text("__functions__"))
+    childAgents := parseJsonArray(outputs.text("__childAgents__"))
+    allAgents := parseJsonArray(outputs.text("__allAgents__"))
+    allKbs := parseJsonArray(outputs.text("__allKbs__"))
+    fnNamespaces := parseJsonArray(outputs.text("__functionNamespaces__"))
+
+    var namespaceOptions: Json[] = []
+    for n in fnNamespaces {
+        ns := n.text("namespace")
+        if ns == "" { continue }
+        lbl := n.text("label") != "" ? n.text("label") + " (" + (n.text("region") != "" ? n.text("region") : "?") + ")" : ns
+        namespaceOptions.push(Json { id: ns, label: lbl })
+    }
+
+    attachedKbSet := dict<bool>()
+    for k in attachedKbs { attachedKbSet.put(k.text("uuid"), true) }
+    var unattachedKbs: Json[] = []
+    for k in allKbs {
+        if !attachedKbSet.has(k.text("uuid")) {
+            unattachedKbs.push(Json { id: k.text("uuid"), label: k.text("name") != "" ? k.text("name") : k.text("uuid") })
+        }
+    }
+
+    attachedChildSet := dict<bool>()
+    for c in childAgents { attachedChildSet.put(c.text("uuid"), true) }
+    var unattachedAgents: Json[] = []
+    for a in allAgents {
+        if !attachedChildSet.has(a.text("uuid")) {
+            unattachedAgents.push(Json { id: a.text("uuid"), label: a.text("name") != "" ? a.text("name") : a.text("uuid") })
+        }
+    }
+
+    var kbAttachAction = Json {
+        "type": "prompt-nosql-command",
+        command: "attach-knowledge-base",
+        title: "Attach knowledge base",
+        description: unattachedKbs.length == 0 ? "No knowledge bases available to attach. Create one in the Knowledge Bases section first, or drag an existing one onto this agent." : "Pick a knowledge base to attach to this agent.",
+        fields: [
+            Json {
+                key: "knowledgeBaseUuid",
+                label: "Knowledge Base",
+                kind: "select",
+                required: true,
+                options: unattachedKbs
+            }
+        ]
+    }
+    if unattachedKbs.length == 0 {
+        kbAttachAction = kbAttachAction.set("descriptionVariant", jsonValue("error")).set("blocked", jsonValue(true))
+    }
+
+    var nsField = Json {
+        key: "faasNamespace",
+        label: "FaaS namespace",
+        kind: "text",
+        required: true,
+        description: "Functions namespace id (fn-…). None found; create one in DigitalOcean Functions first."
+    }
+    if namespaceOptions.length > 0 {
+        nsField = Json {
+            key: "faasNamespace",
+            label: "FaaS namespace",
+            kind: "select",
+            required: true,
+            options: namespaceOptions,
+            defaultValue: namespaceOptions[0].text("id"),
+            description: "Pick one of this account's DigitalOcean Functions namespaces."
+        }
+    }
+
+    var childAttachAction = Json {
+        "type": "prompt-nosql-command",
+        command: "attach-child-agent",
+        title: "Attach child agent",
+        description: unattachedAgents.length == 0 ? "No other agents to route to. Create another agent first." : "Route this agent's requests to a child agent under specific conditions.",
+        fields: [
+            Json {
+                key: "childAgentUuid",
+                label: "Child agent",
+                kind: "select",
+                required: true,
+                options: unattachedAgents
+            },
+            Json {
+                key: "routeName",
+                label: "Route name",
+                kind: "text",
+                required: false,
+                description: "Display label for this route, visible to the agent."
+            },
+            Json {
+                key: "ifCase",
+                label: "If case",
+                kind: "text",
+                required: false,
+                description: "Optional condition string the parent agent uses when deciding to route here."
+            }
+        ]
+    }
+    if unattachedAgents.length == 0 {
+        childAttachAction = childAttachAction.set("descriptionVariant", jsonValue("error")).set("blocked", jsonValue(true))
+    }
+
+    headerActions := [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+        Json {
+            kind: "action",
+            label: isPublic ? "Make Private" : "Make Public",
+            variant: "ghost",
+            action: Json {
+                "type": "plugin-action",
+                actionId: isPublic ? "make-private" : "make-public",
+                confirmMessage: isPublic ? "Make this agent's endpoint private? Existing public chatbot links will stop working." : "Make this agent's endpoint public? Anyone with the URL will be able to chat with it.",
+                successMessage: "Endpoint is now " + (isPublic ? "Private" : "Public") + "."
+            }
+        },
+        Json { kind: "action", label: "+ Attach knowledge base", variant: "ghost", action: kbAttachAction },
+        Json {
+            kind: "action",
+            label: "+ Add function route",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "attach-function",
+                title: "Add function route",
+                fields: [
+                    Json { key: "functionName", label: "Function name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "faasName",
+                        label: "FaaS function name",
+                        kind: "text",
+                        required: true,
+                        description: "DigitalOcean Functions name (e.g. `weather/lookup`)."
+                    },
+                    nsField,
+                    Json {
+                        key: "inputSchema",
+                        label: "Input JSON Schema",
+                        kind: "json-schema",
+                        required: false,
+                        description: "Describe the function's arguments as named properties."
+                    },
+                    Json {
+                        key: "outputSchema",
+                        label: "Output JSON Schema",
+                        kind: "json-schema",
+                        required: false,
+                        description: "Describe the function's return value as named properties."
+                    }
+                ]
+            }
+        },
+        Json { kind: "action", label: "+ Route to child agent", variant: "ghost", action: childAttachAction }
+    ]
+
+    var sections = detail.rows("sections")
+
+    deploymentUrl := outputs.text("deploymentUrl") != "" ? outputs.text("deploymentUrl") : fields.text("deploymentUrl")
+    if deploymentUrl != "" {
+        parsed := resolveUrl(deploymentUrl, "")
+        baseUrl := parsed.kind() == "object" && parsed.text("origin") != "" ? parsed.text("origin") + "/api/v1" : trimTrailingSlashes(deploymentUrl) + "/api/v1"
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoint",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Deployment URL", value: deploymentUrl, copyable: true },
+                        Json { key: "OpenAI base URL", value: baseUrl, copyable: true }
+                    ]
+                }
+            ]
+        })
+    }
+
+    chatbotId := outputs.text("__chatbotId__")
+    if isPublic && chatbotId != "" && deploymentUrl != "" {
+        cbParsed := readJson(outputs.text("__chatbot__"))
+        cbObj := cbParsed.kind() == "object" ? cbParsed : Json {}
+        agentUuid := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resource.text("id"))
+        script := buildAgentEmbedScript(deploymentUrl, chatbotId, cbObj, agentUuid)
+        sections.push(Json {
+            kind: "section",
+            title: "Embed (public chatbot)",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Drop this snippet into your site's HTML to embed the chatbot widget. Works because the endpoint is public."
+                },
+                Json { kind: "text", variant: "mono", content: script, copyable: true }
+            ]
+        })
+    } else if chatbotId != "" && deploymentUrl != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Embed (public chatbot)",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "The embeddable chatbot widget is only available for public endpoints. Use the Make Public header action, then reload to copy the snippet."
+                }
+            ]
+        })
+    }
+
+    if attachedKbs.length > 0 {
+        var rows: Json[] = []
+        for k in attachedKbs {
+            kName := k.text("name") != "" ? k.text("name") : k.text("uuid")
+            rows.push(Json {
+                cells: Json {
+                    name: kName,
+                    uuid: k.text("uuid"),
+                    action: Json {
+                        kind: "action",
+                        label: "Detach",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "detach-knowledge-base",
+                            title: "Detach knowledge base",
+                            description: "Detach \"" + kName + "\" from this agent? The knowledge base itself isn't deleted.",
+                            submitLabel: "Detach",
+                            danger: true,
+                            fields: [
+                                Json {
+                                    key: "knowledgeBaseUuid",
+                                    label: "Knowledge Base UUID",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: k.text("uuid")
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Knowledge Bases",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Name" },
+                        Json { key: "uuid", label: "UUID", mono: true },
+                        Json { key: "action", label: "", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    } else {
+        sections.push(Json {
+            kind: "section",
+            title: "Knowledge Bases",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "No knowledge bases attached. Drag a knowledge base from the sidebar onto this agent, or use the '+ Attach knowledge base' header action."
+                }
+            ]
+        })
+    }
+
+    if functions.length > 0 {
+        var rows: Json[] = []
+        for f in functions {
+            fName := f.text("function_name") != "" ? f.text("function_name") : f.text("uuid")
+            rows.push(Json {
+                cells: Json {
+                    name: fName,
+                    target: f.text("faas_namespace") + "/" + f.text("faas_name"),
+                    description: f.text("description"),
+                    action: Json {
+                        kind: "action",
+                        label: "Detach",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "detach-function",
+                            title: "Detach function route",
+                            description: "Remove function route \"" + fName + "\" from this agent?",
+                            submitLabel: "Remove",
+                            danger: true,
+                            fields: [
+                                Json {
+                                    key: "functionUuid",
+                                    label: "Function UUID",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: f.text("uuid")
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Function Routes",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Function" },
+                        Json { key: "target", label: "FaaS target" },
+                        Json { key: "description", label: "Description" },
+                        Json { key: "action", label: "", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    if childAgents.length > 0 {
+        var rows: Json[] = []
+        for c in childAgents {
+            cName := c.text("name") != "" ? c.text("name") : c.text("uuid")
+            route := c.text("route_name") != "" ? c.text("route_name") : cName
+            rows.push(Json {
+                cells: Json {
+                    route,
+                    agent: cName,
+                    "if": c.text("if_case"),
+                    action: Json {
+                        kind: "action",
+                        label: "Detach",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "detach-child-agent",
+                            title: "Detach child agent",
+                            description: "Remove route to \"" + cName + "\"?",
+                            submitLabel: "Detach",
+                            danger: true,
+                            fields: [
+                                Json {
+                                    key: "childAgentUuid",
+                                    label: "Child Agent UUID",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: c.text("uuid")
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Agent Routes",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "route", label: "Route" },
+                        Json { key: "agent", label: "Child agent" },
+                        Json { key: "if", label: "If case" },
+                        Json { key: "action", label: "", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    var out = detail.set("chatPanel", chatPanel)
+    out = out.set("headerActions", jsonValue(headerActions))
+    out = out.set("sections", jsonValue(sections))
+    return out
+}
+
+func formatIndexStatus(raw: string) string {
+    if raw == "INDEX_JOB_STATUS_COMPLETED" { return "Completed" }
+    if raw == "INDEX_JOB_STATUS_IN_PROGRESS" { return "Indexing" }
+    if raw == "INDEX_JOB_STATUS_PENDING" { return "Pending" }
+    if raw == "INDEX_JOB_STATUS_FAILED" { return "Failed" }
+    if raw == "INDEX_JOB_STATUS_CANCELLED" { return "Cancelled" }
+    if raw == "INDEX_JOB_STATUS_PARTIAL" { return "Partial" }
+    if raw == "INDEX_JOB_STATUS_NO_CHANGES" { return "No changes" }
+    return raw != "" ? stripPrefix(raw, "INDEX_JOB_STATUS_") : "—"
+}
+
+export func applyGenAiKnowledgeBaseDetail(detail: Json, resource: Json) Json {
+    outputs := resource.get("resolvedOutputs")
+    dataSources := parseJsonArray(outputs.text("__dataSources__"))
+    jobs := parseJsonArray(outputs.text("__indexingJobs__"))
+    buckets := parseJsonArray(outputs.text("__spacesBuckets__"))
+
+    var hasBuckets = false
+    for b in buckets {
+        if b.text("name") != "" { hasBuckets = true }
+    }
+    var bucketSrcField = Json {
+        key: "bucketSource",
+        label: "Bucket source",
+        kind: "select",
+        required: true,
+        defaultValue: hasBuckets ? "pick" : "manual",
+        options: [
+            Json { id: "pick", label: "Pick from my Spaces buckets" },
+            Json { id: "manual", label: "Enter bucket name manually" }
+        ]
+    }
+    if !hasBuckets {
+        bucketSrcField = bucketSrcField.set("description", jsonValue("No Spaces buckets listed. Add Spaces API keys to this account to pick from a list."))
+    }
+
+    sRegs := spacesRegions()
+    var sRegOpts: Json[] = []
+    for r in sRegs { sRegOpts.push(Json { id: r, label: r }) }
+    var spRegField = Json {
+        key: "spacesRegion",
+        label: "Bucket region",
+        kind: "region-picker",
+        required: false,
+        regions: sRegOpts,
+        showWhen: Json { fieldKey: "bucketSource", fieldValue: "manual" }
+    }
+    if sRegs.length > 0 { spRegField = spRegField.set("defaultValue", jsonValue(sRegs[0])) }
+
+    var reindexAction = Json {
+        "type": "prompt-nosql-command",
+        command: "start-indexing",
+        title: "Reindex all data sources",
+        description: dataSources.length == 0 ? "This knowledge base has no data sources yet. Add a Spaces bucket or web source first." : "Start an indexing job over every data source in this knowledge base. Existing embeddings stay queryable while the job runs.",
+        fields: []
+    }
+    if dataSources.length == 0 {
+        reindexAction = reindexAction.set("descriptionVariant", jsonValue("error")).set("blocked", jsonValue(true))
+    } else {
+        reindexAction = reindexAction.set("submitLabel", jsonValue("Reindex all"))
+    }
+
+    headerActions := [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+        Json { kind: "action", label: "Reindex all", variant: "ghost", action: reindexAction },
+        Json {
+            kind: "action",
+            label: "+ Add Spaces source",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-spaces-source",
+                title: "Add Spaces bucket data source",
+                description: "Index files stored in a DigitalOcean Spaces bucket. Indexing starts automatically after the source is added.",
+                submitLabel: "Add source",
+                fields: [
+                    bucketSrcField,
+                    Json {
+                        key: "spacesBucket",
+                        label: "Spaces bucket",
+                        kind: "resource-picker",
+                        required: false,
+                        associationSources: [
+                            Json { pluginId: "digitalocean", resourceTypeId: "spaces-bucket", outputKey: "bucketRef" }
+                        ],
+                        showWhen: Json { fieldKey: "bucketSource", fieldValue: "pick" }
+                    },
+                    Json {
+                        key: "spacesBucketName",
+                        label: "Spaces bucket name",
+                        kind: "text",
+                        required: false,
+                        description: "Name of the DigitalOcean Spaces bucket to index.",
+                        showWhen: Json { fieldKey: "bucketSource", fieldValue: "manual" }
+                    },
+                    spRegField,
+                    Json {
+                        key: "itemPath",
+                        label: "Folder / object path",
+                        kind: "text",
+                        required: false,
+                        description: "Optional path within the bucket to scope indexing (e.g. `docs/`)."
+                    }
+                ]
+            }
+        },
+        Json {
+            kind: "action",
+            label: "+ Add web source",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-web-source",
+                title: "Add web crawler data source",
+                description: "Crawl a public website and index its pages (up to 5,500). Indexing starts automatically after the source is added.",
+                submitLabel: "Add source",
+                fields: [
+                    Json {
+                        key: "baseUrl",
+                        label: "Base URL",
+                        kind: "text",
+                        required: true,
+                        description: "Seed URL to crawl, e.g. https://example.com/docs."
+                    },
+                    Json {
+                        key: "crawlingOption",
+                        label: "Crawl scope",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "SCOPED", label: "Scoped: only the base URL" },
+                            Json { id: "PATH", label: "Path: base URL + pages under its path" },
+                            Json { id: "DOMAIN", label: "Domain: base URL + same-domain pages" },
+                            Json { id: "SUBDOMAINS", label: "Subdomains: base URL + any subdomain" },
+                            Json { id: "SITEMAP", label: "Sitemap: URLs in the sitemap" }
+                        ],
+                        defaultValue: "SCOPED"
+                    },
+                    Json {
+                        key: "embedMedia",
+                        label: "Index media (images, etc.)",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "no", label: "No" },
+                            Json { id: "yes", label: "Yes" }
+                        ],
+                        defaultValue: "no"
+                    }
+                ]
+            }
+        }
+    ]
+
+    var sections = detail.rows("sections")
+    retrieval := outputs.text("retrievalEndpoint")
+    if retrieval != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Retrieval",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [Json { key: "Hybrid retrieval endpoint", value: retrieval, copyable: true }]
+                }
+            ]
+        })
+    }
+
+    if dataSources.length > 0 {
+        var rows: Json[] = []
+        for d in dataSources {
+            dSummary := d.text("summary") != "" ? d.text("summary") : d.text("uuid")
+            rows.push(Json {
+                cells: Json {
+                    "type": d.text("type"),
+                    summary: d.text("summary"),
+                    status: formatIndexStatus(d.text("status")),
+                    reindex: Json {
+                        kind: "action",
+                        label: "Reindex",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "reindex-source",
+                            title: "Reindex data source",
+                            description: "Start an indexing job for \"" + dSummary + "\"?",
+                            submitLabel: "Reindex",
+                            fields: [
+                                Json {
+                                    key: "dataSourceUuid",
+                                    label: "Data Source UUID",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: d.text("uuid")
+                                }
+                            ]
+                        }
+                    },
+                    remove: Json {
+                        kind: "action",
+                        label: "Remove",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "remove-data-source",
+                            title: "Remove data source",
+                            description: "Remove \"" + dSummary + "\" from this knowledge base? Its indexed embeddings will be deleted on the next index.",
+                            submitLabel: "Remove",
+                            danger: true,
+                            fields: [
+                                Json {
+                                    key: "dataSourceUuid",
+                                    label: "Data Source UUID",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: d.text("uuid")
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Data Sources",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "type", label: "Type" },
+                        Json { key: "summary", label: "Source" },
+                        Json { key: "status", label: "Last index" },
+                        Json { key: "reindex", label: "", width: "narrow" },
+                        Json { key: "remove", label: "", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    } else {
+        sections.push(Json {
+            kind: "section",
+            title: "Data Sources",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "No data sources yet. Use '+ Add Spaces source' or '+ Add web source' above to index content into this knowledge base."
+                }
+            ]
+        })
+    }
+
+    if jobs.length > 0 {
+        var rows: Json[] = []
+        for j in jobs {
+            st := j.text("status")
+            running := st == "INDEX_JOB_STATUS_IN_PROGRESS" || st == "INDEX_JOB_STATUS_PENDING"
+            actionCell := running ? Json {
+                kind: "action",
+                label: "Cancel",
+                variant: "ghost",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "cancel-indexing",
+                    title: "Cancel indexing job",
+                    description: "Cancel this running indexing job?",
+                    submitLabel: "Cancel job",
+                    danger: true,
+                    fields: [
+                        Json {
+                            key: "jobUuid",
+                            label: "Job UUID",
+                            kind: "text",
+                            required: true,
+                            hidden: true,
+                            defaultValue: j.text("uuid")
+                        }
+                    ]
+                }
+            } : jsonValue("")
+            rows.push(Json {
+                cells: Json {
+                    status: formatIndexStatus(st),
+                    progress: "" + j.num("completed_datasources") + "/" + j.num("total_datasources"),
+                    tokens: j.text("tokens"),
+                    created: j.text("created_at"),
+                    action: actionCell
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Indexing Jobs",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "status", label: "Status" },
+                        Json { key: "progress", label: "Sources" },
+                        Json { key: "tokens", label: "Tokens" },
+                        Json { key: "created", label: "Started" },
+                        Json { key: "action", label: "", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    return detail.set("headerActions", jsonValue(headerActions)).set("sections", jsonValue(sections))
+}
+
+func modelLabel(m: Json) string {
+    name := trim(m.text("name"))
+    id := trim(m.text("id"))
+    if name != "" { return name }
+    return id != "" ? id : "—"
+}
+
+func preferLabel(p: string) string {
+    if p == "cheapest" { return "Cheapest" }
+    if p == "fastest" { return "Fastest" }
+    if p == "none" || p == "" { return "Balanced" }
+    return p
+}
+
+export func applyGenAiModelRouterDetail(detail: Json, resource: Json) Json {
+    outputs := resource.get("resolvedOutputs")
+    policies := parseJsonArray(outputs.text("__policies__"))
+    fallback := parseJsonArray(outputs.text("__fallbackModels__"))
+    taskPresets := parseJsonArray(outputs.text("__taskPresets__"))
+    modelOptions := parseJsonArray(outputs.text("__routerModelOptions__"))
+
+    var taskOptions: Json[] = []
+    for t in taskPresets {
+        slug := t.text("task_slug")
+        if slug == "" { continue }
+        taskOptions.push(Json { id: slug, label: t.text("name") != "" ? t.text("name") : slug })
+    }
+    preferOptions := [
+        Json { id: "none", label: "Balanced (default)" },
+        Json { id: "cheapest", label: "Cheapest" },
+        Json { id: "fastest", label: "Fastest" }
+    ]
+    var modelPolicies: Json[] = []
+    for o in modelOptions {
+        id := o.text("id")
+        if id == "" { continue }
+        modelPolicies.push(Json {
+            id,
+            label: o.text("label") != "" ? o.text("label") : id,
+            category: "Router-eligible models"
+        })
+    }
+    canEditPolicies := taskOptions.length > 0
+
+    buildPolicyFields := (presetTask: string, presetPrefer: string, presetModelIds: string[]) => {
+        var taskField = Json {
+            key: "task",
+            label: "Task",
+            kind: "select",
+            required: true,
+            options: taskOptions,
+            description: "Which kind of request this policy routes."
+        }
+        defTask := presetTask != "" ? presetTask : (taskOptions.length > 0 ? taskOptions[0].text("id") : "")
+        if defTask != "" { taskField = taskField.set("defaultValue", jsonValue(defTask)) }
+
+        var modelsField = Json {
+            key: "modelIds",
+            label: "Models",
+            kind: "policy-picker",
+            required: false,
+            policies: modelPolicies,
+            description: "Models this task may route to. Leave empty to use the task's recommended default models."
+        }
+        if presetModelIds.length > 0 {
+            modelsField = modelsField.set("defaultValue", jsonValue(jsonValue(presetModelIds).encode()))
+        }
+
+        return [
+            Json { key: "originalTask", label: "", kind: "text", required: false, hidden: true, defaultValue: presetTask },
+            taskField,
+            Json {
+                key: "prefer",
+                label: "Selection preference",
+                kind: "select",
+                required: true,
+                options: preferOptions,
+                defaultValue: presetPrefer != "" ? presetPrefer : "none"
+            },
+            modelsField
+        ]
+    }
+
+    var addAction = Json {
+        "type": "prompt-nosql-command",
+        command: "save-router-policy",
+        title: "Add routing policy",
+        description: canEditPolicies ? "Route a class of requests to specific models with a cost/latency preference." : "No router task presets are available on this account.",
+        fields: canEditPolicies ? buildPolicyFields("", "", []) : []
+    }
+    if !canEditPolicies {
+        addAction = addAction.set("descriptionVariant", jsonValue("error")).set("blocked", jsonValue(true))
+    }
+
+    headerActions := [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+        Json { kind: "action", label: "+ Add policy", variant: "ghost", action: addAction }
+    ]
+
+    var sections = detail.rows("sections")
+    if policies.length > 0 {
+        var rows: Json[] = []
+        for p in policies {
+            taskSlug := p.text("task")
+            var mLabels: string[] = []
+            var mIds: string[] = []
+            for m in p.rows("models") {
+                mLabels.push(modelLabel(m))
+                if m.text("id") != "" { mIds.push(m.text("id")) }
+            }
+            editCell := canEditPolicies ? Json {
+                kind: "action",
+                label: "Edit",
+                variant: "ghost",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "save-router-policy",
+                    title: "Edit policy: " + (taskSlug != "" ? taskSlug : "default"),
+                    submitLabel: "Save",
+                    fields: buildPolicyFields(taskSlug, p.text("prefer"), mIds)
+                }
+            } : jsonValue("")
+            rows.push(Json {
+                cells: Json {
+                    task: taskSlug != "" ? taskSlug : "Default",
+                    models: mLabels.length > 0 ? join(mLabels, ", ") : "—",
+                    prefer: preferLabel(p.text("prefer")),
+                    edit: editCell,
+                    remove: Json {
+                        kind: "action",
+                        label: "Remove",
+                        variant: "ghost",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "remove-router-policy",
+                            title: "Remove routing policy",
+                            description: "Remove the \"" + (taskSlug != "" ? taskSlug : "default") + "\" policy? Requests for this task fall through to the fallback models.",
+                            submitLabel: "Remove",
+                            danger: true,
+                            fields: [
+                                Json {
+                                    key: "task",
+                                    label: "Task",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: taskSlug
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Routing Policies",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "task", label: "Task" },
+                        Json { key: "models", label: "Models" },
+                        Json { key: "prefer", label: "Prefers", width: "narrow" },
+                        Json { key: "edit", label: "", width: "narrow" },
+                        Json { key: "remove", label: "", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    } else {
+        sections.push(Json {
+            kind: "section",
+            title: "Routing Policies",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "No routing policies. Requests use the fallback models; use “+ Add policy” to route specific tasks."
+                }
+            ]
+        })
+    }
+
+    var fbChildren: Json[] = []
+    if fallback.length > 0 {
+        var rows: Json[] = []
+        for m in fallback {
+            rows.push(Json { cells: Json { model: modelLabel(m), id: m.text("id") } })
+        }
+        fbChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "model", label: "Model" },
+                Json { key: "id", label: "ID", mono: true }
+            ],
+            rows
+        })
+    } else {
+        fbChildren.push(Json { kind: "text", variant: "muted", content: "No fallback models set." })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Fallback Models",
+        children: fbChildren
+    })
+
+    return detail.set("headerActions", jsonValue(headerActions)).set("sections", jsonValue(sections))
+}

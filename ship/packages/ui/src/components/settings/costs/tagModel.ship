@@ -1,0 +1,323 @@
+import { jsonValue, readJson, indexBy } from "std/json"
+import { abs, round } from "std/math"
+import { trim, len, join } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { uuid } from "std/crypto"
+import { validDay } from "../../dates"
+import { nullable, textOr } from "../../records"
+import { parseCostQuery } from "../../dashboard/query/parse"
+import { optionalNumber } from "./form"
+
+export func newRule() Json {
+    return Json { uid: uuid(), kind: "value", value: "", valueTransform: "none", query: "", sources: [], allocations: [] }
+}
+
+export func chooseKind(rule: Json, kind: string) Json {
+    var next = rule.set("kind",kind)
+    if kind == "tag" && rule.rows("sources").length == 0 {
+        next = next.set("sources",[Json { tagKey: "" }])
+    }
+    if (kind == "split" || kind == "metric_split") && rule.rows("allocations").length < 2 {
+        share := Json { value: "", percent: kind == "split" ? "50" : "", metricId: "" }
+        next = next.set("allocations",[share,share])
+    }
+    return next
+}
+
+export func tagDraft(row: Json) Json {
+    if row.text("id") == "" { return Json { rules: [newRule()] } }
+    var rules: Json[] = []
+    for rule in row.rows("rules") { rules.push(rule.set("uid",uuid())) }
+    return row.set("rules",rules)
+}
+
+export func percentTotal(rows: Json[]) number {
+    var total = 0
+    for row in rows { total = total + optionalNumber(row.text("percent")).asNum() }
+    return round(total*100)/100
+}
+
+func filterIssue(query: string, key: string, location: string) string {
+    if query == "" { return "" }
+    result := readJson(parseCostQuery(query))
+    if result.text("error") != "" { return location + ": " + result.text("error") }
+    for row in result.rows("filters") {
+        if row.text("dimension") == "virtual_tag" && row.text("tagKey") == key {
+            return "A rule of \"" + key + "\" filters on \"" + key + "\" itself, which can never be decided."
+        }
+    }
+    return ""
+}
+
+func valueIssue(value: string, location: string) string {
+    if value == "" { return location + ": the value cannot be empty." }
+    return len(value) > 256 ? location + ": values are at most 256 characters." : ""
+}
+
+func validateSources(rule: Json, key: string, location: string) Json {
+    rows := rule.rows("sources")
+    if rows.length == 0 { return Json { error: location + ": choose at least one tag key to copy from." } }
+    if rows.length > 10 { return Json { error: location + ": at most 10 tag keys per rule." } }
+    var sources: Json[] = []
+    var keys: string[] = []
+    for i, row := range rows {
+        at := location + ", key " + (i+1)
+        tagKey := trim(row.text("tagKey"))
+        prefix := row.text("valuePrefix")
+        query := trim(row.text("query"))
+        if tagKey == "" { return Json { error: at + ": the tag key cannot be empty." } }
+        if includes(keys,tagKey) { return Json { error: at + ": \"" + tagKey + "\" is listed twice. The second can never be used." } }
+        if len(prefix) > 64 { return Json { error: at + ": prefixes are at most 64 characters." } }
+        problem := filterIssue(query,key,at)
+        if problem != "" { return Json { error: problem } }
+        keys.push(tagKey)
+        // A prefix may intentionally end in a space.
+        sources.push(Json { tagKey, valuePrefix: prefix == "" ? jsonValue(null) : jsonValue(prefix), query: nullable(query) })
+    }
+    return Json { sources, valueTransform: textOr(rule.text("valueTransform"),"none") }
+}
+
+func validateShares(rule: Json, location: string) Json {
+    shares := rule.rows("allocations")
+    if shares.length < 2 { return Json { error: location + ": a split needs at least two values. Use a fixed value for one." } }
+    if shares.length > 20 { return Json { error: location + ": at most 20 values per split." } }
+    weighted := rule.text("kind") == "metric_split"
+    var allocations: Json[] = []
+    var values: string[] = []
+    var total = 0
+    for i, share := range shares {
+        at := location + ", share " + (i+1)
+        value := trim(share.text("value"))
+        problem := valueIssue(value,at)
+        if problem != "" { return Json { error: problem } }
+        if includes(values,value) { return Json { error: at + ": \"" + value + "\" appears twice. Give it one combined share." } }
+        values.push(value)
+        percent := weighted ? jsonValue(null) : optionalNumber(share.text("percent"))
+        metricId := weighted ? nullable(share.text("metricId")) : jsonValue(null)
+        if weighted && !metricId.present() { return Json { error: at + ": choose the business metric that weights this share." } }
+        if !weighted && (percent.asNum() <= 0 || percent.asNum() > 100) {
+            return Json { error: at + ": the percentage must be more than 0 and at most 100." }
+        }
+        total = total + percent.asNum()
+        allocations.push(Json { value, percent, metricId })
+    }
+    if !weighted && abs(total-100) > 0.01 { return Json { error: location + ": the percentages add up to " + percentTotal(shares) + ", not 100." } }
+    return Json { allocations }
+}
+
+func normalizedRule(raw: Json, key: string, index: number) Json {
+    location := "Rule " + (index+1)
+    query := trim(raw.text("query"))
+    problem := filterIssue(query,key,location)
+    if problem != "" { return Json { error: problem } }
+    if raw.text("filterError") != "" { return Json { error: location + ": " + raw.text("filterError") } }
+    description := nullable(raw.text("description"))
+    if len(description.asText()) > 2000 { return Json { error: location + ": the description is at most 2000 characters." } }
+    starts := trim(raw.text("startsOn"))
+    ends := trim(raw.text("endsOn"))
+    if starts != "" && !validDay(starts) { return Json { error: location + ": the start date must be a YYYY-MM-DD day." } }
+    if ends != "" && !validDay(ends) { return Json { error: location + ": the end date must be a YYYY-MM-DD day." } }
+    if starts != "" && ends != "" && starts > ends { return Json { error: location + ": the start date is after the end date, so the rule would never apply." } }
+    kind := raw.text("kind")
+    base := Json { query, kind, description, startsOn: nullable(starts), endsOn: nullable(ends),
+        value: null, sources: [], allocations: [], valueTransform: "none" }
+    if kind == "value" {
+        value := trim(raw.text("value"))
+        issue := valueIssue(value,location)
+        if issue != "" { return Json { error: issue } }
+        return base.set("value",value)
+    }
+    if kind == "tag" { return base.merge(validateSources(raw,key,location)) }
+    if kind == "split" || kind == "metric_split" { return base.merge(validateShares(raw,location)) }
+    return Json { error: location + ": choose a rule kind." }
+}
+
+// Preview and save share this validation. Only the active rule kind enters the request.
+export func tagInput(raw: Json) Json {
+    key := trim(raw.text("key"))
+    name := trim(raw.text("name"))
+    description := nullable(raw.text("description"))
+    defaultValue := nullable(raw.text("defaultValue"))
+    if key == "" { return Json { error: "The key cannot be empty." } }
+    if len(key) > 64 { return Json { error: "The key is at most 64 characters." } }
+    if !testPattern("^[A-Za-z0-9][A-Za-z0-9_.:/-]*$","",key) { return Json { error: "The key may contain letters, digits and _ - . : / and must start with a letter or digit." } }
+    if name == "" { return Json { error: "The name cannot be empty." } }
+    if len(name) > 120 { return Json { error: "The name is at most 120 characters." } }
+    if len(description.asText()) > 2000 { return Json { error: "The description is at most 2000 characters." } }
+    if len(defaultValue.asText()) > 256 { return Json { error: "The default value is at most 256 characters." } }
+    if raw.rows("rules").length > 100 { return Json { error: "A virtual tag can have at most 100 rules." } }
+    var rules: Json[] = []
+    for i, rule := range raw.rows("rules") {
+        clean := normalizedRule(rule,key,i)
+        if clean.text("error") != "" { return Json { error: clean.text("error") } }
+        rules.push(clean)
+    }
+    if rules.length == 0 && !defaultValue.present() { return Json { error: "Add at least one rule (or a default value), or the tag would never be set." } }
+    return Json { body: Json { key, name, description, defaultValue, rules } }
+}
+
+export func describeTagRule(rule: Json, metrics: Json[]) string {
+    kind := rule.text("kind")
+    var parts: string[] = []
+    var output = "'" + rule.text("value") + "'"
+    if kind == "tag" {
+        for source in rule.rows("sources") {
+            prefix := source.text("valuePrefix")
+            parts.push(source.text("tagKey") + (prefix == "" ? "" : " (prefix '" + prefix + "')"))
+        }
+        fold := textOr(rule.text("valueTransform"),"none")
+        output = "copy of " + join(parts,", ") + (fold == "none" ? "" : ", " + fold + "case")
+    } else if kind == "split" || kind == "metric_split" {
+        names := indexBy(metrics,"id")
+        for row in rule.rows("allocations") {
+            metric := textOr(row.text("metricId"),"?")
+            amount := kind == "split" ? textOr(row.text("percent"),"0") + "%" : "by " + textOr(names.get(metric).text("name"),metric)
+            parts.push("'" + row.text("value") + "' " + amount)
+        }
+        output = join(parts," / ")
+    }
+    starts := rule.text("startsOn")
+    ends := rule.text("endsOn")
+    bounds := (starts == "" ? "" : " from " + starts) + (ends == "" ? "" : (starts == "" ? " until " : " to ") + ends)
+    return textOr(rule.text("query"),"everything") + " → " + output + bounds
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func virtual_tag_normalization_matches_contract_and_excludes_inactive_editor_fields() {
+        raw := Json {
+            name: " Delivery ",
+            key: "delivery",
+            defaultValue: " unassigned ",
+            rules: [
+                Json {
+                    kind: "value",
+                    value: " Test ",
+                    query: "",
+                    uid: "one",
+                    sources: [Json { tagKey: "stale" }]
+                },
+                Json {
+                    kind: "tag",
+                    sources: [Json { tagKey: " Team ", valuePrefix: "by-" }],
+                    valueTransform: "lower"
+                },
+                Json {
+                    kind: "split",
+                    allocations: [
+                        Json { value: "A", percent: "25" },
+                        Json { value: "B", percent: "75" }
+                    ],
+                    startsOn: "2024-02-29"
+                },
+                Json {
+                    kind: "metric_split",
+                    allocations: [
+                        Json { value: "A", metricId: "a" },
+                        Json { value: "B", metricId: "b" }
+                    ]
+                }
+            ]
+        }
+        result := tagInput(raw)
+        assertEq(result.text("error"), "")
+        expectedBody := Json {
+            key: "delivery",
+            name: "Delivery",
+            description: jsonValue(null),
+            defaultValue: "unassigned",
+            rules: [
+                Json {
+                    query: "",
+                    kind: "value",
+                    description: jsonValue(null),
+                    startsOn: jsonValue(null),
+                    endsOn: jsonValue(null),
+                    value: "Test",
+                    sources: [],
+                    allocations: [],
+                    valueTransform: "none"
+                },
+                Json {
+                    query: "",
+                    kind: "tag",
+                    description: jsonValue(null),
+                    startsOn: jsonValue(null),
+                    endsOn: jsonValue(null),
+                    value: jsonValue(null),
+                    sources: [Json { tagKey: "Team", valuePrefix: "by-", query: jsonValue(null) }],
+                    allocations: [],
+                    valueTransform: "lower"
+                },
+                Json {
+                    query: "",
+                    kind: "split",
+                    description: jsonValue(null),
+                    startsOn: "2024-02-29",
+                    endsOn: jsonValue(null),
+                    value: jsonValue(null),
+                    sources: [],
+                    allocations: [
+                        Json { value: "A", percent: 25, metricId: jsonValue(null) },
+                        Json { value: "B", percent: 75, metricId: jsonValue(null) }
+                    ],
+                    valueTransform: "none"
+                },
+                Json {
+                    query: "",
+                    kind: "metric_split",
+                    description: jsonValue(null),
+                    startsOn: jsonValue(null),
+                    endsOn: jsonValue(null),
+                    value: jsonValue(null),
+                    sources: [],
+                    allocations: [
+                        Json { value: "A", percent: jsonValue(null), metricId: "a" },
+                        Json { value: "B", percent: jsonValue(null), metricId: "b" }
+                    ],
+                    valueTransform: "none"
+                }
+            ]
+        }
+        body := result.get("body")
+        assert(body.equivalent(expectedBody))
+        assertEq(body.rows("rules")[0].rows("sources").length, 0)
+        assert(!body.rows("rules")[0].get("uid").exists())
+        assertEq(chooseKind(newRule(), "split").rows("allocations").length, 2)
+    }
+
+    [test]
+    func invalid_tag_filters_self_references_dates_duplicates_and_shares_block_save() {
+        problemFor := (rule: Json) => tagInput(Json { key: "team", name: "Team", rules: [rule] }).text("error")
+        assert(problemFor(Json { kind: "value", value: "Yes", query: "service =" }) != "")
+        assertContains(problemFor(Json { kind: "value", value: "Yes", query: "virtual_tag['team'] = 'ops'" }), "itself")
+        assertContains(problemFor(Json { kind: "value", value: "Yes", startsOn: "2025-02-29" }), "start date")
+        assertContains(
+            problemFor(Json { kind: "value", value: "Yes", startsOn: "2025-03-01", endsOn: "2025-02-28" }),
+            "after"
+        )
+        assertContains(
+            problemFor(Json { kind: "tag", sources: [Json { tagKey: "t" }, Json { tagKey: " t " }] }),
+            "listed twice"
+        )
+        assertContains(
+            problemFor(Json {
+                kind: "split",
+                allocations: [Json { value: "A", percent: "50" }, Json { value: "B", percent: "9" }]
+            }),
+            "59"
+        )
+        assertContains(
+            problemFor(Json {
+                kind: "metric_split",
+                allocations: [Json { value: "A", metricId: "m" }, Json { value: "B", percent: 50 }]
+            }),
+            "metric"
+        )
+    }
+}

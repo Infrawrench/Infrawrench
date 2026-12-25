@@ -1,0 +1,181 @@
+import { runReport } from "./report"
+import { join } from "std/str"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { jsonField, jsonArrayItems, jsonSubArray, jsonSet } from "std/json"
+import { httpGetEvents } from "std/http"
+import { encodeUrlComponent } from "std/url"
+import { systemLocale } from "std/intl"
+import { currentPath, queryParam, matchPath } from "std/router"
+import { now } from "std/time"
+import { Wait, refreshDue } from "../live/watch"
+import { setText, toggleChoice, itemBy } from "../services/form"
+import { link, Issue, Pending } from "./Common"
+import { request, currentRun } from "./model"
+import { decide } from "./Actions"
+import { RunHeader } from "./RunHeader"
+import { Jobs } from "./Jobs"
+
+func frame(event: string, body: string) string {
+    if body == "" { return "" }
+    return jsonSet(setText("{}","event",event),"data",body)
+}
+
+export func Detail(org: string, token: string, workspace: number, id: string, allowed: bool, height: number,
+    activeGraph: string, syncGraph: (value: string) => void, response: string, open: (id: string) => void, modal: (payload: string) => void) {
+    var scope = ""
+    var requestId = 0
+    var reload = 0
+    var requested = ""
+    var detail = ""
+    var view = ""
+    var failure = ""
+    var confirming = false
+    var busy = false
+    var issue = ""
+    var selected = ""
+    var expanded = "[]"
+    var handled = ""
+    var streaming = ""
+    var streamError = ""
+    var events: string[] = []
+    var state = ""
+    var updating = false
+    var painted = ""
+    var version = 0
+    var lastPaint = 0
+    var ended = false
+    var wait: Wait = Wait {}
+    context := org + "/" + workspace + "/" + id
+    if id == "." || id == ".." { return <Issue text="Invalid run" /> }
+    if scope != context {
+        scope = context
+        detail = ""
+        view = ""
+        failure = ""
+        confirming = false
+        busy = false
+        issue = ""
+        selected = ""
+        expanded = "[]"
+        handled = response
+        streaming = ""
+        streamError = ""
+        events.drain()
+        state = ""
+        updating = false
+        painted = ""
+        ended = false
+        version = version + 1
+    }
+    if handled != response {
+        handled = response
+        if jsonField(response,"pick") != "" { selected = jsonField(response,"pick") }
+        if jsonField(response,"toggle") != "" { expanded = toggleChoice(jsonArrayItems(expanded),jsonField(response,"toggle")) }
+    }
+    if activeGraph != "" && view != "" {
+        shown := jsonField(activeGraph,"pipeline")
+        latest := itemBy(jsonSubArray(view,"pipelines"),"name",jsonField(shown,"name"))
+        if latest != "" && latest != shown { syncGraph(latest) }
+    }
+    key := context + "/" + reload
+    if requested != key {
+        requested = key
+        requestId = requestId + 1
+        seq := requestId
+        spawn (() => {
+            result := request(org,token,"/runs/" + encodeUrlComponent(id))
+            if requested != key || requestId != seq { return }
+            failure = jsonField(result,"error")
+            if failure == "" && jsonField(jsonField(result,"run"),"id") != id { failure = "Failed to load the run" }
+            if failure == "" {
+                detail = result
+                version = version + 1
+            }
+        })()
+    }
+    status := jsonField(jsonField(detail,"run"),"status")
+    if status == "running" && streaming != context {
+        streaming = context
+        streamError = ""
+        url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/ci/runs/" + encodeUrlComponent(id) + "/logs"
+        spawn (() => {
+            httpGetEvents(url,token,3600,(name: string, data: string, done: bool, failed: bool) => {
+                if streaming != context || !matchPath("/ci",currentPath()) || queryParam(currentPath(),"run") != id { return false }
+                if done {
+                    if failed { streamError = "Could not read the live log" }
+                    ended = true
+                    return false
+                }
+                next := frame(name,data)
+                if next != "" { events.push(next) }
+                return true
+            })
+        })()
+    }
+    if status != "running" && streaming != "" {
+        streaming = ""
+        events.drain()
+        state = ""
+        streamError = ""
+        ended = false
+    }
+    renderKey := context + "/" + version + "/" + expanded
+    if detail != "" && painted != renderKey && !updating {
+        updating = true
+        painted = renderKey
+        batch := "[" + join(events.drain(),",") + "]"
+        lastPaint = now()
+        raw := detail
+        previous := state
+        more := expanded
+        spawn (() => {
+            result := runReport(raw,previous,batch,more,systemLocale(),now())
+            if scope != context { return }
+            updating = false
+            if jsonField(result,"error") != "" {
+                failure = jsonField(result,"error")
+                return
+            }
+            if jsonField(jsonField(detail,"run"),"status") == "running" { state = jsonField(result,"state") }
+            if detail == raw { view = result }
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-4 shrink-0" intervalMs={status == "running" ? 100 : currentRun(status) ? 1000 : 0}
+            onTick={() => {
+                if streaming != "" && !updating && (events.length > 0 || now() - lastPaint >= 1000) { version = version + 1 }
+                if (ended && !updating && events.length == 0) || refreshDue(wait, org, token, "ci-runs", Json {}, 5000, 30000) {
+                    ended = false
+                    reload = reload + 1
+                }
+            }}>
+            <div class="flex pt-[5px]"><button class={link()} onClick={() => { open("") }}>All runs</button></div>
+            {failure != "" ? <Issue text={failure} /> : view == "" ? <Pending /> : (
+                <div class="flex flex-col gap-4 shrink-0">
+                    <RunHeader view={view} allowed={allowed} busy={busy} confirming={confirming} issue={issue} open={open}
+                        command={(action: string) => {
+                            if !allowed || busy { return }
+                            if action == "confirm" { confirming = true; return }
+                            if action == "dismiss" { confirming = false; return }
+                            if action == "approve" && !confirming { return }
+                            busy = true
+                            issue = ""
+                            spawn (() => {
+                                result := decide(org,token,id,action)
+                                if scope != context { return }
+                                confirming = false
+                                busy = false
+                                issue = jsonField(result,"error")
+                                if issue == "" {
+                                    if (action == "retry" || action == "fresh") && jsonField(result,"id") != "" { open(jsonField(result,"id")) } else { reload = reload + 1 }
+                                }
+                            })()
+                        }} />
+                    <Jobs org={org} token={token} context={context} view={view} session={state} streamError={streamError} height={height}
+                        picked={selected} pick={(uid: string) => { selected = uid }} modal={modal}
+                        toggle={(uid: string) => { expanded = toggleChoice(jsonArrayItems(expanded),uid) }} />
+                </div>
+            )}
+        </div>
+    )
+}

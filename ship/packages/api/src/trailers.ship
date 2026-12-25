@@ -1,0 +1,197 @@
+import { Bytes, concatBytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { parseNumber, trunc } from "std/math"
+import { TcpConn, dialTcp, tcpRead, tcpReadExact, tcpReadLine, tcpWrite } from "std/net"
+import { testPattern } from "std/regex"
+import { indexOf, len, split, substring, toLower, trim } from "std/str"
+import { now } from "std/time"
+import { resolveUrl } from "std/url"
+
+// One HTTP/1.1 request whose answer keeps the trailers that follow its body.
+// gRPC says there whether a call that began well also ended well, and the
+// platform's own requests leave them out.
+
+const CONNECT_MS = 10000
+const MAX_LINE = 65536
+const MAX_FIELDS = 200
+
+struct Part {
+    data: Bytes
+    failed: bool
+}
+
+struct Fields {
+    fields: Json
+    failed: bool
+}
+
+func line(conn: TcpConn) Part {
+    return match tcpReadLine(conn, MAX_LINE) {
+        ok(data) => Part { data, failed: false },
+        err(_) => Part { data: noBytes(), failed: true },
+    }
+}
+
+func exactly(conn: TcpConn, size: number) Part {
+    return match tcpReadExact(conn, size) {
+        ok(data) => Part { data, failed: false },
+        err(_) => Part { data: noBytes(), failed: true },
+    }
+}
+
+// Lines up to an empty one; a repeated name is joined.
+func namedLines(conn: TcpConn) Fields {
+    var fields = Json {}
+    var seen = 0
+    for seen < MAX_FIELDS {
+        got := line(conn)
+        if got.failed { return Fields { fields, failed: true } }
+        text := got.data.text()
+        if text == "" { return Fields { fields, failed: false } }
+        at := indexOf(text, ":")
+        if at < 1 { return Fields { fields, failed: true } }
+        name := toLower(trim(substring(text, 0, at)))
+        value := trim(substring(text, at + 1, len(text)))
+        fields = fields.set(name, jsonValue(fields.get(name).exists() ? fields.text(name) + ", " + value : value))
+        seen = seen + 1
+    }
+    return Fields { fields, failed: true }
+}
+
+func hexSize(text: string) number {
+    digits := toLower(trim(split(text, ";")[0]))
+    if !testPattern("^[0-9a-f]{1,8}$", "", digits) { return -1 }
+    var size = 0
+    for digit in split(digits, "") { size = size * 16 + indexOf("0123456789abcdef", digit) }
+    return size
+}
+
+func exchange(conn: TcpConn, request: Bytes, limit: number, until: number) Json {
+    nothing := jsonValue(null)
+    sent := match tcpWrite(conn, request) { ok(_) => true, err(_) => false }
+    if !sent { return nothing }
+    var status = 100
+    var headers = Json {}
+    for status < 200 {
+        first := line(conn)
+        parts := split(first.data.text(), " ")
+        if first.failed || parts.length < 2 || !testPattern("^HTTP/1\\.[01]$", "", parts[0]) || !testPattern("^[1-5][0-9][0-9]$", "", parts[1]) { return nothing }
+        status = parseNumber(parts[1])
+        read := namedLines(conn)
+        if read.failed || now() > until { return nothing }
+        headers = read.fields
+    }
+    var pieces: Bytes[] = []
+    var size = 0
+    var trailers = Json {}
+    if status == 204 || status == 304 {
+        return Json { status, headers, trailers, bodyBase64: "" }
+    }
+    if indexOf(toLower(headers.text("transfer-encoding")), "chunked") >= 0 {
+        var more = true
+        for more {
+            head := line(conn)
+            next := head.failed ? -1 : hexSize(head.data.text())
+            if next < 0 || size + next > limit || now() > until { return nothing }
+            if next == 0 {
+                more = false
+            } else {
+                chunk := exactly(conn, next)
+                end := line(conn)
+                if chunk.failed || end.failed || end.data.size() > 0 { return nothing }
+                pieces.push(chunk.data)
+                size = size + next
+            }
+        }
+        read := namedLines(conn)
+        if read.failed { return nothing }
+        trailers = read.fields
+    } else if headers.get("content-length").exists() {
+        wanted := headers.text("content-length")
+        if !testPattern("^[0-9]{1,10}$", "", wanted) || parseNumber(wanted) > limit { return nothing }
+        body := exactly(conn, parseNumber(wanted))
+        if body.failed { return nothing }
+        pieces.push(body.data)
+    } else {
+        var more = true
+        for more {
+            part := match tcpRead(conn, MAX_LINE) {
+                ok(data) => Part { data, failed: false },
+                err(_) => Part { data: noBytes(), failed: true },
+            }
+            size = size + part.data.size()
+            if part.failed || size > limit || now() > until { return nothing }
+            if part.data.size() == 0 { more = false } else { pieces.push(part.data) }
+        }
+    }
+    return Json { status, headers, trailers, bodyBase64: concatBytes(pieces).base64() }
+}
+
+// Takes what fetchOnce takes, with the checked `address`, and answers the same
+// with `trailers`; null when there was no whole answer.
+export func fetchWithTrailers(input: Json) Json {
+    url := resolveUrl(input.text("url"), "")
+    if !url.present() || !input.get("address").present() { return jsonValue(null) }
+    tls := url.text("scheme") == "https"
+    port := url.text("port") != "" ? parseNumber(url.text("port")) : (tls ? 443 : 80)
+    to := input.num("addressPort") > 0 ? input.num("addressPort") : port
+    var head = input.text("method") + " " + url.text("path") + (url.text("query") != "" ? "?" + url.text("query") : "") + " HTTP/1.1\r\n"
+    head = head + "host: " + url.text("hostname") + (url.text("port") != "" ? ":" + url.text("port") : "") + "\r\n"
+    given := input.get("headers")
+    for name in given.keys() {
+        value := given.text(name)
+        if !testPattern("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$", "", name) || testPattern("[\\r\\n\\x00]", "", value) { return jsonValue(null) }
+        if !testPattern("^(host|connection|content-length|transfer-encoding)$", "i", name) { head = head + name + ": " + value + "\r\n" }
+    }
+    body := input.get("bodyBase64").kind() == "string" ? fromBase64(input.text("bodyBase64")) : utf8("")
+    head = head + "content-length: " + body.size() + "\r\nconnection: close\r\n\r\n"
+    timeoutMs := input.num("timeoutMs")
+    until := trunc(now()) + timeoutMs
+    return match dialTcp(url.text("hostname"), to, Json { address: input.text("address"), tls, caCert: input.text("caCert"), clientCert: input.text("clientCert"), clientKey: input.text("clientKey"), connectTimeoutMs: CONNECT_MS, timeoutMs }) {
+        ok(conn) => {
+            answer := exchange(conn, concatBytes([utf8(head), body]), input.num("maxBytes"), until)
+            conn.close()
+            return answer
+        },
+        err(_) => jsonValue(null),
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { TcpListener, listenTcp } from "std/net"
+
+    // Answers in pieces that break inside a chunk's size and inside a trailer.
+    func from_(pieces: string[]) Json {
+        serve := (conn: TcpConn) => {
+            _asked := tcpRead(conn, 65536)
+            for piece in pieces { _sent := tcpWrite(conn, utf8(piece)) }
+            conn.close()
+        }
+        return match listenTcp("127.0.0.1", 0, Json {}, serve) {
+            ok(server) => {
+                reply := fetchWithTrailers(Json { url: "http://grpc.example/Call", method: "POST", headers: Json { te: "trailers" }, bodyBase64: "AAAA", address: "127.0.0.1", addressPort: server.port(), maxBytes: 1000, timeoutMs: 2000 })
+                server.close()
+                return reply
+            },
+            err(e) => Json { problem: e.message },
+        }
+    }
+
+    [test]
+    func how_a_call_ended_is_kept() {
+        good := from_(["HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n", "1", "0\r\n0123456789", "abcdef\r\n0\r\ngrpc-st", "atus: 13\r\ngrpc-message: gone\r\n\r\n"])
+        assertEq(fromBase64(good.text("bodyBase64")).text(), "0123456789abcdef")
+        assertEq(good.get("trailers").text("grpc-status") + good.get("trailers").text("grpc-message"), "13gone")
+        plain := from_(["HTTP/1.1 200 OK\r\ncontent-length: 2\r\ngrpc-status: 0\r\n\r\nhi"])
+        assertEq(plain.get("headers").text("grpc-status"), "0")
+    }
+
+    [test]
+    func half_an_answer_is_none() {
+        assert(!from_(["HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhel"]).present())
+        assert(!from_(["HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\ngrpc-status: 0\r\n"]).present())
+        assert(!from_(["HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel"]).present())
+        assert(!from_(["HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\nhel"]).present())
+    }
+}

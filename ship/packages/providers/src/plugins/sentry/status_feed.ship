@@ -1,0 +1,64 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { includes } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://status.sentry.io"
+
+func providerWideComponents() string[] {
+    return ["API", "Dashboard"]
+}
+
+func ignoredComponents() string[] {
+    return [
+        "Slack",
+        "Email",
+        "PagerDuty",
+        "Microsoft Teams",
+        "GitHub",
+        "Azure DevOps",
+        "Stripe",
+        "Password-Based",
+        "Google",
+        "SAML-Based Single Sign-On",
+        "Authentication Services",
+        "Notification Delivery",
+        "Third-Party Integrations",
+        "Integration Pipeline"
+    ]
+}
+
+export func mapSentryComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "" || includes(ignoredComponents(), trimmed) {
+        return jsonValue(null)
+    }
+    if includes(providerWideComponents(), trimmed) {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    var region = ""
+    var service = trimmed
+    matches := findMatches("^(US|EU) (.+)$", "", trimmed).list()
+    if matches.length > 0 && matches[0].list().length >= 3 {
+        prefix := matches[0].list()[1].asText()
+        region = prefix == "US" ? "us" : "de"
+        service = matches[0].list()[2].asText()
+    }
+    var out = Json { services: [service] }
+    if region != "" {
+        out = out.set("regions", jsonValue([region]))
+    }
+    if testPattern("Cron Monitoring", "", service) {
+        out = out.set("resourceTypes", jsonValue(["cron-monitor"]))
+    } else if testPattern("Uptime Monitoring", "", service) {
+        out = out.set("resourceTypes", jsonValue(["uptime-monitor"]))
+    } else if testPattern("Alerting", "", service) {
+        out = out.set("resourceTypes", jsonValue(["alert", "monitor"]))
+    }
+    return out
+}
+
+export func parseSentryStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, STATUS_PAGE_URL, mapSentryComponent)
+}

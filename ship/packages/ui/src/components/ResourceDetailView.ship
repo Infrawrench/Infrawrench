@@ -1,0 +1,276 @@
+import { ResourceWatch } from "./monitors/Panel"
+import { includes } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import { focusControl } from "std/app"
+import { readJson, jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { resourceKey, resourceDetail, resourceEstimate, neighborData, neighborCount } from "./resources/model"
+import { connectionTarget } from "./resources/connectionModel"
+import { dispatchResourceAction } from "./resources/actions"
+import { childLayout } from "./resources/childTables"
+import { ChildArea, visibleGroups } from "./resources/Children"
+import { DockerActions } from "./resources/DockerActions"
+import { ResourceFooter } from "./resources/Footer"
+import { Estimates } from "./resources/Estimates"
+import { SchedulePanel } from "./resources/SchedulePanel"
+import { Lease } from "./resources/Lease"
+import { Ownership } from "./resources/Ownership"
+import { SqlConsole } from "./consoles/SqlConsole"
+import { KvConsole } from "./consoles/KvConsole"
+import { MongoBrowser } from "./consoles/MongoBrowser"
+import { MongoPeer } from "./consoles/MongoPeer"
+import { consoleTabs, consoleTabLabel, isConsoleTab, peerStub, peerTabs, targetOf } from "./consoles/model"
+import { StatusMark, DetailNode } from "./resources/Fields"
+import { Relations, BlastRadius } from "./resources/Relations"
+import { PeerPane } from "./kubernetes/PeerPane"
+import { InstancePricing } from "./resources/pricing/InstancePricing"
+import { ConnectButtons } from "./ssh/ConnectButtons"
+import { ProviderPane, dataTabs, fileTabs, isProviderTab, providerTabLabel, providerTabs } from "./resources/tabs/Pane"
+
+func detailTabs(org: string, neighbors: string, view: string) string[] {
+    var tabs: string[] = ["Overview"]
+    shown := readJson(view)
+    consoles := consoleTabs(view)
+    for tab in fileTabs(shown,org != "") { tabs.push(tab) }
+    if includes(consoles,"SQL") { tabs.push("SQL") }
+    for tab in providerTabs(shown,org != "") { tabs.push(tab) }
+    if org != "" {
+        if jsonField(view,"schedulable") == "true" { tabs.push("Schedule") }
+        tabs.push("Lease")
+        if jsonField(view,"hasSchedule") == "true" { tabs.push("Heartbeat") }
+        tabs.push("Ownership")
+        tabs.push("Blast radius")
+    }
+    for tab in dataTabs(shown,org != "") { tabs.push(tab) }
+    if includes(consoles,"Documents") { tabs.push("Documents") }
+    if neighborCount(neighbors) > 0 { tabs.push("Dependencies") }
+    for tab in jsonSubArray(jsonField(view,"detailSchema"),"customTabs") { tabs.push("custom:" + jsonField(tab,"id")) }
+    for tab in peerTabs(view) { tabs.push(tab) }
+    return tabs
+}
+
+func detailPane(schema: string, active: string) string {
+    if active == "Overview" { return schema }
+    for tab in jsonSubArray(schema,"customTabs") {
+        if active == "custom:" + jsonField(tab,"id") { return tab }
+    }
+    return ""
+}
+
+func tabLabel(view: string, schema: string, tab: string) string {
+    if tab == "Overview" { return tab }
+    if isConsoleTab(tab) { return consoleTabLabel(view,tab) }
+    label := jsonField(detailPane(schema,tab),"label")
+    return label == "" ? providerTabLabel(readJson(schema),tab) : label
+}
+
+func nextDetail(tabs: string[], active: string, key: string) string {
+    if key == "home" { return tabs[0] }
+    if key == "end" { return tabs[tabs.length - 1] }
+    var i = 0
+    for tab in tabs {
+        if tab == active {
+            if key == "left" { return tabs[i == 0 ? tabs.length - 1 : i - 1] }
+            if key == "right" { return tabs[i + 1 == tabs.length ? 0 : i + 1] }
+        }
+        i = i + 1
+    }
+    return active
+}
+
+export func ResourceDetailView(
+    org: string,
+    token: string,
+    terminal: (row: string) => void,
+    files: (row: string) => void,
+    apps: (row: string) => void,
+    desktop: bool,
+    path: string,
+    titleOverride: string,
+    workspace: number,
+    resource: ResourceRow,
+    panelRevision: number,
+    write: bool,
+    revision: number,
+    notify: (message: string) => void,
+    modal: (kind: string, data: string) => void,
+    open: (path: string, title: string) => void,
+    onTitle: (path: string, generation: number, title: string) => void,
+    may: (permission: string) => bool,
+    starred: bool,
+    starLocked: bool,
+    star: (name: string) => void,
+) {
+    var view = ""
+    var layout = ""
+    var current = ""
+    var request = 0
+    var problem = ""
+    var reload = 0
+    var relationships = ""
+    var impact = ""
+    var price = ""
+    var active = "Overview"
+    context := "" + workspace + "/" + org + "/" + path + "/" + revision + "/" + reload
+    if context != current {
+        current = context
+        problem = ""
+        view = ""
+        layout = ""
+        price = ""
+        impact = ""
+        active = "Overview"
+        relationships = ""
+        request = request + 1
+        epoch := request
+        oid := org
+        tok := token
+        route := path
+        initialWorkspace := workspace
+        spawn (() => {
+            answer := resourceDetail(oid,tok,route,resource,desktop)
+            if epoch != request { return }
+            if jsonField(answer,"detailSchema") == "" {
+                problem = jsonField(answer,"error") == "" ? "Resource not found" : jsonField(answer,"error")
+                return
+            }
+            groups := childLayout(answer)
+            if epoch != request { return }
+            layout = groups
+            view = answer
+            onTitle(route,initialWorkspace,jsonField(answer,"resourceDisplayName"))
+            if oid != "" {
+                spawn (() => {
+                    estimate := resourceEstimate(oid,tok,route,answer)
+                    if request == epoch { price = estimate }
+                })()
+            }
+            nearby := neighborData(oid,tok,resourceKey(route))
+            if epoch == request { relationships = nearby }
+        })()
+    }
+    if active == "Blast radius" && impact == "" && org != "" {
+        impact = "pending"
+        generation := request
+        oid := org
+        tok := token
+        rid := resourceKey(path)
+        spawn (() => {
+            data := loadSettingsRawJson(oid,tok,"/blast-radius?resourceId=" + encodeUrlComponent(rid))
+            if generation == request { impact = data == "" ? "{}" : data }
+        })()
+    }
+
+    schema := jsonField(view,"detailSchema")
+    consoleTarget := targetOf(org,token,readJson(view),path)
+    logo := pluginLogoSvg(jsonField(view,"pluginId"))
+    tabs := detailTabs(org,relationships,view)
+    pane := detailPane(schema,active)
+    children := visibleGroups(layout,active)
+    // A tab of the provider's own may have buttons of its own.
+    actions := active != "Overview" && jsonFieldKind(pane,"headerActions") == "array" ? jsonSubArray(pane,"headerActions") : jsonSubArray(schema,"headerActions")
+    shownTitle := titleOverride != "" ? titleOverride : jsonField(schema,"title")
+    local := org == "" && managedAccount(jsonField(view,"accountId"))
+    return (
+        <div class="relative flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden">
+            {problem != "" ? (
+                <div class="p-6 flex flex-col gap-3 items-start">
+                    <span class="text-sm text-danger whitespace-normal" role="alert">{problem}</span>
+                    <button class="text-xs border border-border rounded-md px-2.5 py-1 hover:bg-surface-overlay" onClick={() => { reload = reload + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (
+                <span class="p-6 text-sm text-on-surface-muted">Loading…</span>
+            ) : (
+                <div class="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
+                    <div class="shrink-0 flex justify-end gap-2 px-4 py-2 border-b border-border bg-surface">
+                        <ConnectButtons org={org} path={path} view={readJson(view)} terminal={() => { terminal(view) }} files={() => { files(view) }} apps={() => { apps(view) }} modal={modal} />
+                        <button class="px-3 py-1.5 text-xs text-on-surface-muted hover:text-on-surface-secondary border border-border hover:border-border-strong rounded-lg" onClick={() => { modal("search",connectionTarget(view)) }}>Connect resource</button>
+                    </div>
+                    <div class="flex flex-col border-b border-border shrink-0">
+                        <div class="flex items-start gap-3 px-6 pt-6 pb-4">
+                            <icon svg={logo} class="size-8 shrink-0 mt-0.5" />
+                            <div class="flex flex-col min-w-0 flex-1">
+                                <div class="flex items-center gap-1 min-w-0">
+                                    <h1 class="text-xl font-semibold text-on-surface truncate">{shownTitle}</h1>
+                                    {org != "" ? (
+                                        <button ariaPressed={starred} ariaLabel={starred ? "Unstar " + shownTitle : "Star " + shownTitle} title={starred ? "Starred: listed first in ⌘K" : "Star to list it first in ⌘K"} disabled={starLocked}
+                                            class={starred ? "size-7 flex items-center justify-center rounded-md text-base text-warning hover:bg-surface-overlay shrink-0" : "size-7 flex items-center justify-center rounded-md text-base text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-overlay shrink-0"}
+                                            onClick={() => { star(shownTitle) }}><span>{starred ? "★" : "☆"}</span></button>
+                                    ) : null}
+                                </div>
+                                {jsonField(schema,"subtitle") != "" ? (<span class="text-sm text-on-surface-muted mt-0.5">{jsonField(schema,"subtitle")}</span>) : null}
+                            </div>
+                            <div class="flex items-center gap-2 pt-1">
+                                {price != "" ? (<Estimates data={price} />) : null}
+                                {jsonField(schema,"status") != "" ? (<StatusMark state={jsonField(schema,"status")} />) : null}
+                                {actions.map((item) => (<DetailNode node={item} level={0} scope={context} dispatch={(cmd: string) => { dispatchResourceAction(cmd,view,path,org,open,modal,notify,() => { reload = reload + 1 }) }} />))}
+                            </div>
+                        </div>
+                        <div role="tablist" ariaLabel="Resource sections" class="flex gap-0 px-6 -mb-px overflow-x-auto">
+                            {tabs.map((tab) => (
+                                <button id={"resource-tab-" + tab} role="tab" ariaLabel={tabLabel(view,schema,tab)} ariaSelected={active == tab} tabIndex={active == tab ? 0 : -1}
+                                    class={active == tab
+                                        ? "flex items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 border-accent text-on-surface whitespace-nowrap shrink-0"
+                                        : "flex items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 border-transparent text-on-surface-muted hover:text-on-surface whitespace-nowrap shrink-0"}
+                                    onClick={() => { active = tab }}
+                                    onKeyDown={(key: string) => {
+                                        next := nextDetail(tabs,tab,key)
+                                        if next != tab { active = next; focusControl("resource-tab-" + next) }
+                                    }}>
+                                    {tab == "Overview" ? (<icon svg={logo} class="size-3.5 shrink-0" />) : null}
+                                    {peerStub(view,tab).text("pluginLogoSvg") != "" ? (<icon svg={peerStub(view,tab).text("pluginLogoSvg")} class="size-3.5 shrink-0" />) : null}
+                                    <span>{tabLabel(view,schema,tab)}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                    <div role="tabpanel" ariaLabel={tabLabel(view,schema,active)} id={"resource-panel-" + active} class="flex-1 overflow-y-auto flex flex-col min-h-0">
+                        {active == "SQL" ? (
+                            <SqlConsole target={consoleTarget} scope={context} editor={readJson(schema).get("sqlEditor")} driver={jsonField(view,"sqlDriverName")} />
+                        ) : isProviderTab(readJson(view),active,org != "") ? (
+                            <ProviderPane tab={active} target={consoleTarget} scope={context} view={readJson(view)} write={write || local} may={(permission: string) => local || may(permission)} />
+                        ) : active == "Documents" ? (
+                            <MongoPeer target={consoleTarget} scope={context} database={jsonField(jsonField(schema,"noSqlBrowser"),"databaseLabel")} />
+                        ) : peerStub(view,active).present() ? (
+                            <PeerPane org={org} token={token} desktop={desktop} scope={context} path={path} view={view} peer={peerStub(view,active)} open={open} modal={modal}
+                                act={(node: string) => { dispatchResourceAction(node,view,path,org,open,modal,notify,() => { reload = reload + 1 }) }} />
+                        ) : active == "Dependencies" ? (
+                            <Relations model={relationships} open={open} />
+                        ) : active == "Heartbeat" ? (
+                            <ResourceWatch org={org} token={token} scope={context + "/" + panelRevision} view={view} write={write} modal={modal} open={open} />
+                        ) : active == "Schedule" ? (
+                            <SchedulePanel org={org} token={token} scope={context + "/" + panelRevision} view={view} write={write} modal={modal} />
+                        ) : active == "Lease" ? (
+                            <Lease org={org} token={token} scope={context + "/" + panelRevision} detail={view} edit={modal} />
+                        ) : active == "Ownership" ? (
+                            <Ownership org={org} token={token} scope={context} rid={resourceKey(path)} name={jsonField(view,"resourceDisplayName")} open={open} />
+                        ) : active == "Blast radius" ? (
+                            <BlastRadius model={impact == "pending" ? "" : impact} open={open} />
+                        ) : (
+                            <div class="flex flex-col p-6 gap-6">
+                                {jsonSubArray(pane,"sections").map((section) => (<DetailNode node={section} level={0} scope={context} dispatch={(cmd: string) => { dispatchResourceAction(cmd,view,path,org,open,modal,notify,() => { reload = reload + 1 }) }} />))}
+                                {active == "Overview" && jsonField(schema,"instancePricing") != "" ? <InstancePricing scope={context} capability={readJson(schema).get("instancePricing")} /> : null}
+                                {children.length > 0 || jsonSubArray(pane,"children").length > 0 || jsonSubArray(pane,"childGroups").length > 0 ? (
+                                    <ChildArea view={view} schema={pane} groups={children} open={open} modal={modal}
+                                        dispatch={(cmd: string) => { dispatchResourceAction(cmd,view,path,org,open,modal,notify,() => { reload = reload + 1 }) }} />
+                                ) : null}
+                            </div>
+                        )}
+                    </div>
+                    {jsonField(view,"hasKvConsole") == "true" ? (
+                        jsonField(view,"isMongoDb") == "true"
+                            ? <MongoBrowser target={consoleTarget} scope={context} database={jsonField(view,"databaseName")} />
+                            : <KvConsole target={consoleTarget} scope={context} driver={jsonField(view,"kvDriverName")} />
+                    ) : null}
+                    {jsonField(view,"containerId") != "" && (org != "" ? jsonField(view,"hasDockerActions") == "true" : jsonField(view,"pluginId") == "docker") ? (
+                        <DockerActions org={org} token={token} scope={context} view={readJson(view)} changed={() => { reload = reload + 1 }} />
+                    ) : null}
+                    {org != "" || local ? (<ResourceFooter view={view} path={path} modal={modal} />) : null}
+                </div>
+            )}
+        </div>
+    )
+}

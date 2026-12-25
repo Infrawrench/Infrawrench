@@ -1,0 +1,251 @@
+import { readJson } from "std/json"
+import { join, replace } from "std/str"
+import { numberText } from "std/intl"
+import { formatBytes } from "@infrawrench/ship-plugin-base"
+import { observabilityLogLines, observabilityWindowMs } from "./observability"
+
+func dash() string {
+    return "—"
+}
+
+func fieldTextOrDash(val: Json) string {
+    if !val.present() { return dash() }
+    s := val.asText()
+    return s != "" ? s : dash()
+}
+
+func toolLabel(tool: Json) string {
+    toolType := tool.text("type")
+    if toolType == "function" {
+        fnName := tool.get("function").text("name")
+        if fnName != "" { return "function:" + fnName }
+    }
+    if toolType == "connector" {
+        connId := tool.text("connector_id")
+        if connId != "" { return "connector:" + connId }
+        connName := tool.text("name")
+        if connName != "" { return "connector:" + connName }
+    }
+    return toolType != "" ? toolType : "tool"
+}
+
+export func mapAgent(accountId: string, agent: Json, nowIso: string) Json {
+    id := agent.text("id")
+    tools := agent.rows("tools")
+    var toolLabels: string[] = []
+    var libraryIds: string[] = []
+    for tool in tools {
+        toolLabels.push(toolLabel(tool))
+        if tool.text("type") == "document_library" {
+            for libId in tool.rows("library_ids") {
+                if libId.asText() != "" {
+                    libraryIds.push(libId.asText())
+                }
+            }
+        }
+    }
+    var handoffIds: string[] = []
+    for h in agent.rows("handoffs") {
+        if h.asText() != "" { handoffIds.push(h.asText()) }
+    }
+    completionArgs := agent.get("completion_args")
+    argsEncoded := completionArgs.kind() == "object" ? completionArgs.encode() : "{}"
+    createdAt := agent.text("created_at")
+    updatedAt := agent.text("updated_at")
+    name := agent.text("name")
+
+    return Json {
+        id: accountId + ":mistral-agent:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-agent",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            agentId: id,
+            name,
+            model: agent.text("model"),
+            description: agent.text("description"),
+            instructions: agent.text("instructions"),
+            tools: join(toolLabels, ", "),
+            libraries: join(libraryIds, ", "),
+            handoffs: join(handoffIds, ", "),
+            version: agent.num("version"),
+            versionCount: agent.rows("versions").length,
+            versionMessage: agent.text("version_message"),
+            deploymentChat: agent.flag("deployment_chat"),
+            source: agent.text("source"),
+            createdAt,
+            updatedAt
+        },
+        resolvedOutputs: Json {
+            __completionArgs__: argsEncoded
+        },
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: updatedAt != "" ? updatedAt : nowIso
+    }
+}
+
+export func mapLibrary(accountId: string, library: Json, nowIso: string) Json {
+    id := library.text("id")
+    name := library.text("name")
+    createdAt := library.text("created_at")
+    updatedAt := library.text("updated_at")
+
+    return Json {
+        id: accountId + ":mistral-library:" + id,
+        pluginId: "mistral",
+        resourceTypeId: "mistral-library",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            libraryId: id,
+            name,
+            description: library.text("description"),
+            documents: library.num("nb_documents"),
+            totalSize: library.num("total_size"),
+            ownerType: library.text("owner_type"),
+            createdAt,
+            updatedAt
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: updatedAt != "" ? updatedAt : nowIso
+    }
+}
+
+export func renderAgentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    rawArgs := resource.get("resolvedOutputs").text("__completionArgs__")
+    parsedArgs := rawArgs != "" ? readJson(rawArgs) : Json {}
+    var argRows: Json[] = []
+    if parsedArgs.kind() == "object" {
+        for key in parsedArgs.keys() {
+            val := parsedArgs.get(key)
+            if !val.present() { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            valText := (val.kind() == "object" || val.kind() == "array") ? val.encode() : val.asText()
+            argRows.push(Json {
+                cells: Json {
+                    arg: replace(key, "_", " "),
+                    value: valText
+                }
+            })
+        }
+    }
+
+    instructions := f.text("instructions")
+    instrNode := instructions != ""
+        ? Json { kind: "text", variant: "mono", content: instructions, copyable: true }
+        : Json { kind: "text", variant: "muted", content: "No instructions set." }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Agent",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Agent ID", value: fieldTextOrDash(f.get("agentId")), copyable: true },
+                        Json { key: "Name", value: fieldTextOrDash(f.get("name")) },
+                        Json { key: "Model", value: fieldTextOrDash(f.get("model")) },
+                        Json { key: "Description", value: fieldTextOrDash(f.get("description")) },
+                        Json { key: "Tools", value: fieldTextOrDash(f.get("tools")) },
+                        Json { key: "Libraries", value: fieldTextOrDash(f.get("libraries")) },
+                        Json { key: "Handoffs", value: fieldTextOrDash(f.get("handoffs")) },
+                        Json { key: "Version", value: fieldTextOrDash(f.get("version")) },
+                        Json { key: "Versions", value: fieldTextOrDash(f.get("versionCount")) },
+                        Json { key: "Version Note", value: fieldTextOrDash(f.get("versionMessage")) },
+                        Json { key: "Available in Le Chat", value: f.flag("deploymentChat") ? "Yes" : "No" },
+                        Json { key: "Created", value: fieldTextOrDash(f.get("createdAt")) },
+                        Json { key: "Updated", value: fieldTextOrDash(f.get("updatedAt")) }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Instructions",
+            children: [instrNode]
+        }
+    ]
+
+    if argRows.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Completion Arguments",
+            children: [
+                Json {
+                    kind: "table",
+                    emphasizeFirstColumn: true,
+                    columns: [
+                        Json { key: "arg", label: "Argument" },
+                        Json { key: "value", label: "Value", mono: true }
+                    ],
+                    rows: argRows
+                }
+            ]
+        })
+    }
+
+    versionVal := f.get("version")
+    versionLabel := "v" + (versionVal.present() ? versionVal.asText() : "0")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Mistral Agent · " + fieldTextOrDash(f.get("model")),
+        status: Json { kind: "status-dot", status: "healthy", label: versionLabel },
+        sections,
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: observabilityWindowMs() },
+        logs: Json { defaultTailLines: observabilityLogLines() }
+    }
+}
+
+export func renderLibraryDetail(resource: Json) Json {
+    f := resource.get("fields")
+    size := f.num("totalSize")
+    docs := f.num("documents")
+    docsText := numberText(docs, "en-US", "", -1, -1)
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Mistral Library · " + docsText + " documents",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Library",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Library ID", value: fieldTextOrDash(f.get("libraryId")), copyable: true },
+                            Json { key: "Name", value: fieldTextOrDash(f.get("name")) },
+                            Json { key: "Description", value: fieldTextOrDash(f.get("description")) },
+                            Json { key: "Documents", value: docsText },
+                            Json { key: "Total Size", value: size > 0 ? formatBytes(size) : dash() },
+                            Json { key: "Owner", value: fieldTextOrDash(f.get("ownerType")) },
+                            Json { key: "Created", value: fieldTextOrDash(f.get("createdAt")) },
+                            Json { key: "Updated", value: fieldTextOrDash(f.get("updatedAt")) }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Attach this library to an agent with a document_library tool, or search it from a conversation. Documents are uploaded through the Libraries API."
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}

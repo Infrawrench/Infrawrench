@@ -1,0 +1,73 @@
+import { join, replace, split, toLower, trim } from "std/str"
+import { compareLabels } from "std/intl"
+import { sorted } from "std/collections"
+import { floor } from "std/math"
+
+// The first row whose `key` is `value`, or an empty one.
+export func rowWith(rows: Json[], key: string, value: string) Json {
+    for row in rows { if row.text(key) == value { return row } }
+    return Json {}
+}
+
+// The services that can be reached through an SSH host. Each provider names
+// its own; "Custom…" is a plain port, which only means something on the
+// computer it is opened on.
+
+export func tunnelPresets(providers: Json[], custom: bool) Json[] {
+    var presets: Json[] = []
+    for provider in providers {
+        tunnel := provider.get("sshTunnel")
+        if tunnel.kind() == "object" { presets.push(Json { key: provider.text("id"), label: tunnel.text("label"), pluginId: provider.text("id"), port: tunnel.num("defaultPort"), credentials: tunnel.get("credentials") }) }
+    }
+    presets = sorted(presets, (a: Json, b: Json) => a.num("port") != b.num("port") ? a.num("port") - b.num("port") : compareLabels(a.text("label"), b.text("label")))
+    if custom { presets.push(Json { key: "custom", label: "Custom…", pluginId: "", port: 0 }) }
+    return presets
+}
+
+// What the new account stores. The service keeps its own port at the far end.
+export func tunnelCredentials(preset: Json) Json {
+    port := "" + preset.num("port")
+    if preset.get("credentials").kind() != "object" { return Json { host: "localhost:" + port } }
+    var filled = Json {}
+    for key in preset.get("credentials").keys() { filled = filled.set(key, replace(preset.get("credentials").text(key), "{port}", port)) }
+    return filled
+}
+
+export func isPort(port: number) bool { return port >= 1 && port <= 65535 && floor(port) == port }
+
+// A key named like the login, else the one already chosen, else the first.
+export func pickKey(keys: Json[], username: string, previous: string) string {
+    for key in keys { if toLower(key.text("name")) == toLower(username) { return key.text("id") } }
+    if previous != "" { return previous }
+    return keys.length == 0 ? "" : keys[0].text("id")
+}
+
+export func loginFor(keys: Json[], id: string) string {
+    for key in keys { if key.text("id") == id && key.text("ownerName") != "" { return trim(split(key.text("ownerName"), "@")[0]) == "" ? "root" : split(key.text("ownerName"), "@")[0] } }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func services_are_in_the_order_of_their_ports() {
+        found := tunnelPresets([
+            Json { id: "redis", sshTunnel: Json { label: "Redis", defaultPort: 6379, credentials: Json { url: "redis://localhost:{port}", port: "{port}" } } },
+            Json { id: "aws" },
+            Json { id: "docker", sshTunnel: Json { label: "Docker", defaultPort: 2375 } },
+        ], true)
+        assertEq(join(found.map((p) => p.text("label")), " "), "Docker Redis Custom…")
+        assertEq(tunnelCredentials(found[1]).encode(), "{\"url\":\"redis://localhost:6379\",\"port\":\"6379\"}")
+        assertEq(tunnelCredentials(found[0]).text("host"), "localhost:2375")
+    }
+
+    [test]
+    func a_key_named_like_the_login_is_picked() {
+        keys := [Json { id: "1", name: "work", ownerName: "sam@example.test" }, Json { id: "2", name: "Deploy" }]
+        assertEq(pickKey(keys, "deploy", "1"), "2")
+        assertEq(pickKey(keys, "root", ""), "1")
+        assertEq(loginFor(keys, "1") + loginFor(keys, "2"), "sam")
+    }
+}

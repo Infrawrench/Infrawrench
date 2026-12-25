@@ -1,0 +1,929 @@
+import { toUpper, toLower, split, join, replace, substring, len } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { jsonValue, readJson } from "std/json"
+import { formatBytes, joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { warehouseSizes, findSize } from "./catalog"
+import { accountMetricsWindowMs, warehouseMetricsWindowMs } from "./metrics"
+import {
+    typeAccount, typeWarehouse, typeDatabase, typeSchema, typeResourceMonitor,
+    typeUser, typeRole, typeTask, typePipe, typeDynamicTable
+} from "./mappers"
+
+export func outSummary() string { return "__summary__" }
+export func outInsights() string { return "__insights__" }
+export func outMonitors() string { return "__monitors__" }
+export func outWarehouses() string { return "__warehouses__" }
+
+func money(value: number, currency: string) string {
+    formatted := numberText(value, "en-US", currency, -1, 2)
+    if formatted != "" { return formatted }
+    return fixed(value, 2) + " " + currency
+}
+
+func valText(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "boolean" { return v.asBool() ? "Yes" : "No" }
+    return v.asText()
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    text := valText(val)
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvStr(key: string, text: string, copyable: bool) Json {
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.kind() == "object" { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedText(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func makeAction(label: string, act: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, variant: string) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    return makeAction(label, act, variant)
+}
+
+func parseJsonOutput(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func bytesText(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    n := v.kind() == "number" ? v.asNum() : parseNumber(v.asText())
+    return finite(n) && n > 0 ? formatBytes(n) : ""
+}
+
+func secondsText(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    n := v.kind() == "number" ? v.asNum() : parseNumber(v.asText())
+    if !finite(n) { return "" }
+    if n == 0 { return "Never" }
+    return n % 60 == 0 ? "" + (n / 60) + " min" : "" + n + " s"
+}
+
+func capitalize(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + toLower(substring(s, 1, len(s)))
+}
+
+func attributionTable(title: string, entries: Json[], rates: Json) Json {
+    creditPrice := rates.num("creditPrice")
+    currency := rates.text("currency") != "" ? rates.text("currency") : "USD"
+    var rows: Json[] = []
+    for e in entries {
+        cred := e.num("credits")
+        rows.push(Json {
+            cells: Json {
+                value: e.text("value"),
+                credits: fixed(cred, 3),
+                cost: money(cred * creditPrice, currency),
+                queries: "" + e.num("queries")
+            }
+        })
+    }
+    return makeSection(title, [
+        Json {
+            kind: "table",
+            columns: [
+                Json { key: "value", label: "Value", width: "wide" },
+                Json { key: "credits", label: "Credits" },
+                Json { key: "cost", label: "At your credit price" },
+                Json { key: "queries", label: "Queries" }
+            ],
+            rows
+        }
+    ])
+}
+
+func renderAccount(r: Json, rates: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    summary := parseJsonOutput(outs.text(outSummary()))
+    currency := rates.text("currency") != "" ? rates.text("currency") : "USD"
+
+    var sections: Json[] = [
+        makeSection("Account", [
+            kvList([
+                kvEntry("Account", f.get("name"), false),
+                kvEntry("Organization", f.get("organization"), false),
+                kvEntry("Account locator", f.get("accountLocator"), true),
+                kvEntry("Region", f.get("region"), false),
+                kvEntry("Role", f.get("currentRole"), false),
+                kvEntry("Warehouse", f.get("currentWarehouse"), false)
+            ])
+        ])
+    ]
+
+    if summary.kind() == "object" {
+        month := summary.get("month")
+        if month.kind() == "object" {
+            mCur := month.text("currency") != "" ? month.text("currency") : "USD"
+            mBasis := month.text("basis")
+            basisText := mBasis == "billed"
+                ? "Billed amounts from organization usage"
+                : "Estimated at " + money(rates.num("creditPrice"), currency) + " per credit and " + money(rates.num("storagePerTbMonth"), currency) + " per TB-month"
+            var svcRows: Json[] = []
+            for s in month.rows("byService") {
+                svcRows.push(Json {
+                    cells: Json {
+                        service: s.text("service"),
+                        amount: money(s.num("amount"), mCur)
+                    }
+                })
+            }
+            var mChildren: Json[] = [
+                kvList([
+                    kvStr("Total", money(month.num("total"), mCur), false),
+                    kvStr("Basis", basisText, false)
+                ]),
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "service", label: "Service", width: "wide" },
+                        Json { key: "amount", label: "Amount" }
+                    ],
+                    rows: svcRows
+                }
+            ]
+            if mBasis == "estimated" {
+                mChildren.push(mutedText("The connection's role cannot read SNOWFLAKE.ORGANIZATION_USAGE, so spend is estimated from credits, storage and transfer at the prices under Edit credentials. Pick a role with the organization usage views to see billed amounts in your contract currency."))
+            }
+            sections.push(makeSection("Spend this month (" + month.text("month") + ")", mChildren))
+
+            byWh := month.rows("byWarehouse")
+            if byWh.length > 0 {
+                var whRows: Json[] = []
+                for w in byWh {
+                    cred := w.num("credits")
+                    whRows.push(Json {
+                        cells: Json {
+                            warehouse: w.text("warehouse"),
+                            credits: cred != 0 ? fixed(cred, 2) : "",
+                            amount: money(w.num("amount"), mCur)
+                        }
+                    })
+                }
+                sections.push(makeSection("Warehouse compute this month", [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "warehouse", label: "Warehouse", width: "wide" },
+                            Json { key: "credits", label: "Credits" },
+                            Json { key: "amount", label: "Amount" }
+                        ],
+                        rows: whRows
+                    }
+                ]))
+            }
+        } else if summary.text("monthError") != "" {
+            sections.push(makeSection("Spend this month", [mutedText(summary.text("monthError"))]))
+        }
+
+        balances := summary.rows("balances")
+        if balances.length > 0 {
+            var bItems: Json[] = []
+            for b in balances {
+                bItems.push(kvStr(b.text("label"), money(b.num("remaining"), b.text("currency")), false))
+            }
+            sections.push(makeSection("Remaining balance", [
+                kvList(bItems),
+                mutedText("End-of-day balances from organization usage, up to 72 hours behind. The Credits page charts the burn rate and runway.")
+            ]))
+        } else if summary.text("balanceError") != "" {
+            sections.push(makeSection("Remaining balance", [mutedText(summary.text("balanceError"))]))
+        }
+
+        whFlags := summary.rows("warehouseFlags")
+        if whFlags.length > 0 {
+            var flagRows: Json[] = []
+            for wf in whFlags {
+                flagRows.push(Json {
+                    cells: Json {
+                        warehouse: wf.text("warehouse"),
+                        finding: wf.text("title")
+                    }
+                })
+            }
+            sections.push(makeSection("Warehouse recommendations", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "warehouse", label: "Warehouse", width: "wide" },
+                        Json { key: "finding", label: "Finding", width: "wide" }
+                    ],
+                    rows: flagRows
+                },
+                mutedText("Open a warehouse for its load-based sizing advice and one-click fixes.")
+            ]))
+        }
+
+        attr := summary.get("attribution")
+        if attr.kind() == "object" {
+            sections.push(makeSection("Query cost attribution, last " + attr.num("days") + " days", [
+                mutedText(fixed(attr.num("totalCredits"), 2) + " credits attributed to queries. Attribution covers query execution on warehouses only: idle time, queries of about 100 ms or less, cloud services and serverless features are not included, so it adds up to less than the warehouse bill. Set QUERY_TAG in your sessions to group cost by workload.")
+            ]))
+            sections.push(attributionTable("By query tag", attr.rows("byQueryTag"), rates))
+            sections.push(attributionTable("By user", attr.rows("byUser"), rates))
+            sections.push(attributionTable("By role", attr.rows("byRole"), rates))
+            sections.push(attributionTable("By warehouse", attr.rows("byWarehouse"), rates))
+        } else if summary.text("attributionError") != "" {
+            sections.push(makeSection("Query cost attribution", [mutedText(summary.text("attributionError"))]))
+        }
+    }
+
+    var headerActions: Json[] = []
+    accountUrl := outs.text("accountUrl")
+    if accountUrl != "" {
+        headerActions.push(makeAction("Open in Snowsight", Json { "type": "open-url", url: accountUrl }, ""))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Snowflake account", f.text("region")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Connected" },
+        sections,
+        headerActions
+    }
+}
+
+export func warehouseStatus(state: string) Json {
+    u := toUpper(state)
+    if u == "STARTED" { return Json { status: "healthy", label: "Running" } }
+    if u == "RESIZING" || u == "RESUMING" { return Json { status: "provisioning", label: capitalize(u) } }
+    if u == "SUSPENDED" { return Json { status: "unknown", label: "Suspended" } }
+    if u == "SUSPENDING" { return Json { status: "provisioning", label: "Suspending" } }
+    return Json { status: "info", label: state != "" ? state : "Unknown" }
+}
+
+func sizeOptionsFor(current: string) Json[] {
+    var out: Json[] = []
+    for s in warehouseSizes() {
+        c := s.num("credits")
+        showName := s.text("show")
+        out.push(Json {
+            id: s.text("sql"),
+            label: showName,
+            description: "" + c + " credit" + (c == 1 ? "" : "s") + " per hour" + (showName == current ? " (current)" : "")
+        })
+    }
+    return out
+}
+
+func warehouseActions(r: Json) Json[] {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    state := toUpper(f.text("state"))
+    size := f.text("size")
+    monitorsRaw := parseJsonOutput(outs.text(outMonitors()))
+    var actions: Json[] = []
+
+    if state == "SUSPENDED" {
+        actions.push(pluginAction(
+            "Resume",
+            "resume",
+            "Resume this warehouse? It bills credits while it runs.",
+            "Warehouse resuming",
+            ""
+        ))
+    } else {
+        actions.push(pluginAction(
+            "Suspend",
+            "suspend",
+            "Suspend this warehouse? Running queries finish first; new queries resume it if auto-resume is on.",
+            "Warehouse suspending",
+            ""
+        ))
+    }
+
+    sizeInfo := findSize(size)
+    var resizeField = Json {
+        key: "size",
+        label: "Size",
+        kind: "select",
+        required: true,
+        options: sizeOptionsFor(size)
+    }
+    if sizeInfo.kind() == "object" {
+        resizeField = resizeField.set("defaultValue", jsonValue(sizeInfo.text("sql")))
+    }
+
+    autoSuspChoices := [60, 120, 300, 600, 900, 1800, 3600, 0]
+    var autoSuspOpts: Json[] = []
+    for s in autoSuspChoices {
+        autoSuspOpts.push(Json {
+            id: "" + s,
+            label: s == 0 ? "Never (not recommended)" : secondsText(jsonValue(s))
+        })
+    }
+    autoSuspDefault := f.get("autoSuspend").present() ? f.text("autoSuspend") : "300"
+
+    var monitorOpts: Json[] = [Json { id: "", label: "None" }]
+    if monitorsRaw.kind() == "array" {
+        for m in monitorsRaw.list() {
+            ms := m.asText()
+            if ms != "" { monitorOpts.push(Json { id: ms, label: ms }) }
+        }
+    }
+
+    actions.push(makeAction("Resize", Json {
+        "type": "prompt-nosql-command",
+        command: "resize",
+        title: "Resize warehouse",
+        description: "A larger size runs queries faster and bills more credits per hour. Running queries finish on the current size; queued and new queries use the new one.",
+        fields: [resizeField],
+        submitLabel: "Resize"
+    }, ""))
+
+    actions.push(makeAction("Auto-suspend", Json {
+        "type": "prompt-nosql-command",
+        command: "set-auto-suspend",
+        title: "Auto-suspend",
+        description: "How long the warehouse waits with no queries before suspending. Every resume bills at least 60 seconds.",
+        fields: [
+            Json {
+                key: "seconds",
+                label: "Suspend after",
+                kind: "select",
+                required: true,
+                options: autoSuspOpts,
+                defaultValue: autoSuspDefault
+            }
+        ],
+        submitLabel: "Save"
+    }, ""))
+
+    actions.push(makeAction("Resource monitor", Json {
+        "type": "prompt-nosql-command",
+        command: "assign-monitor",
+        title: "Resource monitor",
+        description: "Cap this warehouse's credits with a resource monitor. Assigning one needs the ACCOUNTADMIN role.",
+        fields: [
+            Json {
+                key: "monitor",
+                label: "Monitor",
+                kind: "select",
+                required: false,
+                options: monitorOpts,
+                defaultValue: f.text("resourceMonitor")
+            }
+        ],
+        submitLabel: "Save"
+    }, ""))
+
+    return actions
+}
+
+func recommendationNodes(recs: Json[]) Json[] {
+    var nodes: Json[] = []
+    for rec in recs {
+        nodes.push(Json {
+            kind: "badge",
+            label: rec.text("title"),
+            color: rec.text("severity") == "warning" ? "yellow" : "blue"
+        })
+        nodes.push(Json { kind: "text", variant: "body", content: rec.text("detail") })
+        if rec.text("size") != "" {
+            target := findSize(rec.text("size"))
+            if target.kind() == "object" {
+                showName := target.text("show")
+                nodes.push(pluginAction(
+                    "Resize to " + showName,
+                    "resize:" + target.text("sql"),
+                    "Resize this warehouse to " + showName + "?",
+                    "Resized to " + showName,
+                    ""
+                ))
+            }
+        }
+        if rec.get("autoSuspend").kind() == "number" {
+            sec := rec.num("autoSuspend")
+            nodes.push(pluginAction(
+                "Set auto-suspend to " + secondsText(jsonValue(sec)),
+                "auto-suspend:" + sec,
+                "",
+                "Auto-suspend updated",
+                ""
+            ))
+        }
+    }
+    return nodes
+}
+
+func renderWarehouse(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    st := warehouseStatus(f.text("state"))
+    insights := parseJsonOutput(outs.text(outInsights()))
+    sizeInfo := findSize(f.text("size"))
+    sizeLabel := sizeInfo.kind() == "object"
+        ? sizeInfo.text("show") + " (" + sizeInfo.num("credits") + " credits/hour)"
+        : f.text("size")
+    maxC := f.get("maxClusterCount").kind() == "number" ? f.num("maxClusterCount") : 0
+    clustersText := maxC > 1
+        ? f.text("minClusterCount") + " to " + f.text("maxClusterCount") + " (" + toLower(f.text("scalingPolicy")) + ")"
+        : ""
+    rm := f.text("resourceMonitor")
+
+    var sections: Json[] = [
+        makeSection("Warehouse", [
+            kvList([
+                kvStr("Size", sizeLabel, false),
+                kvEntry("Type", f.get("type"), false),
+                kvEntry("Generation", f.get("generation"), false),
+                kvStr("Auto-suspend", secondsText(f.get("autoSuspend")), false),
+                kvEntry("Auto-resume", f.get("autoResume"), false),
+                kvStr("Clusters", clustersText, false),
+                kvEntry("Query acceleration", f.get("queryAcceleration"), false),
+                kvStr("Resource monitor", rm != "" ? rm : "None", false),
+                kvEntry("Owner", f.get("owner"), false),
+                kvEntry("Comment", f.get("comment"), false)
+            ])
+        ]),
+        makeSection("Right now", [
+            kvList([
+                kvEntry("Running queries", f.get("running"), false),
+                kvEntry("Queued queries", f.get("queued"), false),
+                kvEntry("Started clusters", f.get("startedClusters"), false),
+                kvEntry("Last resumed", f.get("resumedOn"), false)
+            ])
+        ])
+    ]
+
+    if insights.kind() == "object" {
+        act := insights.get("activity")
+        if act.kind() == "object" {
+            sections.push(makeSection("Last " + act.num("days") + " days", [
+                kvList([
+                    kvStr("Credits", fixed(act.num("credits"), 2), false),
+                    kvEntry("Hours with queries", act.get("activeHours"), false),
+                    kvStr("Average running load", "" + round(act.num("avgRunning") * 100) + "%", false),
+                    kvStr("Average queued load", fixed(act.num("avgQueued"), 2), false)
+                ])
+            ]))
+        } else if insights.text("activityError") != "" {
+            sections.push(makeSection("Recent activity", [mutedText(insights.text("activityError"))]))
+        }
+        recs := insights.rows("recommendations")
+        if recs.length > 0 {
+            sections.push(makeSection("Recommendations", recommendationNodes(recs)))
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Warehouse", sizeInfo.kind() == "object" ? sizeInfo.text("show") : ""]),
+        status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+        sections,
+        headerActions: warehouseActions(r)
+    }
+}
+
+func renderDatabase(r: Json) Json {
+    f := r.get("fields")
+    kind := f.text("kind")
+    ret := f.get("retentionTime").present() ? f.text("retentionTime") + " days" : ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Database", kind]),
+        status: Json { kind: "status-dot", status: "healthy", label: kind != "" ? kind : "Database" },
+        sections: [
+            makeSection("Database", [
+                kvList([
+                    kvStr("Storage", bytesText(f.get("storageBytes")), false),
+                    kvStr("Fail-safe", bytesText(f.get("failsafeBytes")), false),
+                    kvStr("Time Travel retention", ret, false),
+                    kvEntry("Origin", f.get("origin"), false),
+                    kvEntry("Owner", f.get("owner"), false),
+                    kvEntry("Created", f.get("createdOn"), false),
+                    kvEntry("Comment", f.get("comment"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderSchema(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    ret := f.get("retentionTime").present() ? f.text("retentionTime") + " days" : ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Schema", f.text("database")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Schema" },
+        sections: [
+            makeSection("Schema", [
+                kvList([
+                    kvStr("Qualified name", outs.text("qualifiedName"), true),
+                    kvEntry("Managed access", f.get("managedAccess"), false),
+                    kvEntry("Transient", f.get("transient"), false),
+                    kvStr("Time Travel retention", ret, false),
+                    kvEntry("Owner", f.get("owner"), false),
+                    kvEntry("Created", f.get("createdOn"), false),
+                    kvEntry("Comment", f.get("comment"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderMonitor(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    quotaVal := f.get("creditQuota")
+    quota := quotaVal.kind() == "number" ? quotaVal.asNum() : parseNumber(quotaVal.asText())
+    usedVal := f.get("usedCredits")
+    used := usedVal.kind() == "number" ? usedVal.asNum() : 0
+    hasPct := finite(quota) && quota > 0
+    pct := hasPct ? round((used / quota) * 100) : 0
+    suspRaw := f.get("suspendAt").present() ? f.get("suspendAt") : f.get("suspendImmediatelyAt")
+    suspAt := suspRaw.kind() == "number" ? suspRaw.asNum() : parseNumber(suspRaw.asText())
+
+    var status = "info"
+    if hasPct {
+        if finite(suspAt) && pct >= suspAt {
+            status = "error"
+        } else if pct >= 80 {
+            status = "degraded"
+        } else {
+            status = "healthy"
+        }
+    }
+
+    whRaw := parseJsonOutput(outs.text(outWarehouses()))
+    var whOpts: Json[] = []
+    if whRaw.kind() == "array" {
+        for w in whRaw.list() {
+            ws := w.asText()
+            if ws != "" { whOpts.push(Json { id: ws, label: ws }) }
+        }
+    }
+
+    notifyAt := f.text("notifyAt")
+    notifyDisplay := notifyAt != "" ? join(split(notifyAt, ","), "%, ") + "%" : ""
+    suspDisplay := f.get("suspendAt").present() ? f.text("suspendAt") + "%" : ""
+    immDisplay := f.get("suspendImmediatelyAt").present() ? f.text("suspendImmediatelyAt") + "%" : ""
+    level := f.text("level")
+
+    var assignAct = Json {
+        "type": "prompt-nosql-command",
+        command: "assign-warehouse",
+        title: "Assign to warehouse",
+        description: "The warehouse's credits count against this monitor from now on. A warehouse has at most one monitor, so this replaces any it had. Needs the ACCOUNTADMIN role.",
+        fields: [
+            Json {
+                key: "warehouse",
+                label: "Warehouse",
+                kind: "select",
+                required: true,
+                options: whOpts
+            }
+        ],
+        submitLabel: "Assign"
+    }
+    if whOpts.length == 0 {
+        assignAct = assignAct
+            .set("blocked", jsonValue(true))
+            .set("descriptionVariant", jsonValue("error"))
+            .set("description", jsonValue("The connection's role cannot see any warehouses."))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Resource monitor", toLower(f.text("frequency"))]),
+        status: Json {
+            kind: "status-dot",
+            status,
+            label: hasPct ? "" + pct + "% of quota used" : "No quota"
+        },
+        sections: [
+            makeSection("Quota", [
+                kvList([
+                    kvEntry("Credit quota", f.get("creditQuota"), false),
+                    kvEntry("Used", f.get("usedCredits"), false),
+                    kvEntry("Remaining", f.get("remainingCredits"), false),
+                    kvStr("Resets", toLower(f.text("frequency")), false),
+                    kvStr("Notify at", notifyDisplay, false),
+                    kvStr("Suspend at", suspDisplay, false),
+                    kvStr("Suspend immediately at", immDisplay, false)
+                ])
+            ]),
+            makeSection("Applies to", [
+                kvList([
+                    kvStr("Level", level != "" ? level : "Not assigned", false),
+                    kvEntry("Warehouses", f.get("warehouses"), false),
+                    kvEntry("Starts", f.get("startTime"), false),
+                    kvEntry("Ends", f.get("endTime"), false),
+                    kvEntry("Owner", f.get("owner"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            makeAction("Assign to warehouse", assignAct, ""),
+            pluginAction(
+                "Set as account monitor",
+                "set-account-monitor",
+                "Make this the account-level monitor? It then caps the credits of every warehouse in the account. Needs the ACCOUNTADMIN role.",
+                "Account monitor set",
+                ""
+            )
+        ]
+    }
+}
+
+func renderUser(r: Json) Json {
+    f := r.get("fields")
+    disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+    lastLogin := f.text("lastSuccessLogin")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["User", f.text("type")]),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "unknown" : "healthy",
+            label: disabled ? "Disabled" : "Enabled"
+        },
+        sections: [
+            makeSection("Sign-in", [
+                kvList([
+                    kvEntry("Login name", f.get("loginName"), true),
+                    kvEntry("Email", f.get("email"), false),
+                    kvEntry("Password", f.get("hasPassword"), false),
+                    kvEntry("Key pair", f.get("hasRsaPublicKey"), false),
+                    kvEntry("MFA", f.get("hasMfa"), false),
+                    kvStr("Last login", lastLogin != "" ? lastLogin : "Never", false)
+                ])
+            ]),
+            makeSection("Defaults", [
+                kvList([
+                    kvEntry("Default role", f.get("defaultRole"), false),
+                    kvEntry("Default warehouse", f.get("defaultWarehouse"), false),
+                    kvEntry("Owner", f.get("owner"), false),
+                    kvEntry("Created", f.get("createdOn"), false),
+                    kvEntry("Comment", f.get("comment"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            disabled
+                ? pluginAction("Enable", "enable", "", "User enabled", "")
+                : pluginAction(
+                    "Disable",
+                    "disable",
+                    "Disable this user? Their sessions end and they cannot sign in until re-enabled.",
+                    "User disabled",
+                    "danger"
+                )
+        ]
+    }
+}
+
+func renderRole(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Role",
+        status: Json { kind: "status-dot", status: "healthy", label: "Role" },
+        sections: [
+            makeSection("Role", [
+                kvList([
+                    kvEntry("Granted to users", f.get("assignedToUsers"), false),
+                    kvEntry("Granted to roles", f.get("grantedToRoles"), false),
+                    kvEntry("Inherits roles", f.get("grantedRoles"), false),
+                    kvEntry("Owner", f.get("owner"), false),
+                    kvEntry("Created", f.get("createdOn"), false),
+                    kvEntry("Comment", f.get("comment"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderTask(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    started := f.text("state") == "started"
+    wh := f.text("warehouse")
+    var sections: Json[] = [
+        makeSection("Task", [
+            kvList([
+                kvEntry("Schedule", f.get("schedule"), false),
+                kvEntry("Runs after", f.get("predecessors"), false),
+                kvStr("Warehouse", wh != "" ? wh : "Serverless", false),
+                kvEntry("Condition", f.get("condition"), false),
+                kvEntry("Last suspended reason", f.get("lastSuspendedReason"), false),
+                kvStr("Qualified name", outs.text("qualifiedName"), true),
+                kvEntry("Owner", f.get("owner"), false),
+                kvEntry("Created", f.get("createdOn"), false),
+                kvEntry("Comment", f.get("comment"), false)
+            ])
+        ])
+    ]
+    if f.text("definition") != "" {
+        sections.push(makeSection("Definition", [
+            Json { kind: "text", variant: "mono", content: f.text("definition"), copyable: true }
+        ]))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Task", f.text("database"), f.text("schema")]),
+        status: Json {
+            kind: "status-dot",
+            status: started ? "healthy" : "unknown",
+            label: started ? "Started" : "Suspended"
+        },
+        sections,
+        headerActions: [
+            started
+                ? pluginAction("Suspend", "suspend", "", "Task suspended", "")
+                : pluginAction("Resume", "resume", "", "Task resumed", ""),
+            pluginAction("Run now", "execute", "Run this task now, outside its schedule?", "Task run started", "")
+        ]
+    }
+}
+
+func renderPipe(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    state := f.text("executionState")
+    paused := testPattern("PAUSED", "i", state)
+    var status = "info"
+    if state != "" {
+        if testPattern("RUNNING", "i", state) {
+            status = "healthy"
+        } else if paused {
+            status = "unknown"
+        } else {
+            status = "degraded"
+        }
+    }
+    var sections: Json[] = [
+        makeSection("Pipe", [
+            kvList([
+                kvEntry("Pending files", f.get("pendingFileCount"), false),
+                kvEntry("Last ingested", f.get("lastIngested"), false),
+                kvEntry("Notification channel", f.get("notificationChannel"), true),
+                kvEntry("Integration", f.get("integration"), false),
+                kvEntry("Pattern", f.get("pattern"), false),
+                kvEntry("Invalid reason", f.get("invalidReason"), false),
+                kvStr("Qualified name", outs.text("qualifiedName"), true),
+                kvEntry("Owner", f.get("owner"), false),
+                kvEntry("Created", f.get("createdOn"), false),
+                kvEntry("Comment", f.get("comment"), false)
+            ])
+        ])
+    ]
+    if f.text("definition") != "" {
+        sections.push(makeSection("Definition", [
+            Json { kind: "text", variant: "mono", content: f.text("definition"), copyable: true }
+        ]))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Pipe", f.text("database"), f.text("schema")]),
+        status: Json {
+            kind: "status-dot",
+            status,
+            label: state != "" ? replace(toLower(state), "_", " ") : "Pipe"
+        },
+        sections,
+        headerActions: [
+            paused
+                ? pluginAction("Resume", "resume", "", "Pipe resumed", "")
+                : pluginAction("Pause", "pause", "", "Pipe paused", ""),
+            pluginAction(
+                "Refresh",
+                "refresh",
+                "Queue files staged in the last 7 days that the pipe has not loaded yet?",
+                "Refresh queued",
+                ""
+            )
+        ]
+    }
+}
+
+func renderDynamicTable(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    state := toUpper(f.text("schedulingState"))
+    running := state == "RUNNING" || state == "ACTIVE"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Dynamic table", f.text("database"), f.text("schema")]),
+        status: Json {
+            kind: "status-dot",
+            status: running ? "healthy" : (state == "SUSPENDED" ? "unknown" : "info"),
+            label: state != "" ? capitalize(state) : "Dynamic table"
+        },
+        sections: [
+            makeSection("Dynamic table", [
+                kvList([
+                    kvEntry("Target lag", f.get("targetLag"), false),
+                    kvEntry("Refresh mode", f.get("refreshMode"), false),
+                    kvEntry("Warehouse", f.get("warehouse"), false),
+                    kvEntry("Rows", f.get("rows"), false),
+                    kvStr("Size", bytesText(f.get("bytes")), false),
+                    kvEntry("Data as of", f.get("dataTimestamp"), false),
+                    kvStr("Qualified name", outs.text("qualifiedName"), true),
+                    kvEntry("Owner", f.get("owner"), false),
+                    kvEntry("Created", f.get("createdOn"), false),
+                    kvEntry("Comment", f.get("comment"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            state == "SUSPENDED"
+                ? pluginAction("Resume", "resume", "", "Dynamic table resumed", "")
+                : pluginAction("Suspend", "suspend", "", "Dynamic table suspended", ""),
+            pluginAction("Refresh now", "refresh", "", "Refresh started", "")
+        ]
+    }
+}
+
+export func renderSnowflakeDetail(r: Json, rates: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json { title: r.text("displayName"), sections: [] }
+    var windowMs = accountMetricsWindowMs()
+
+    if rtId == typeAccount() {
+        schema = renderAccount(r, rates)
+    } else if rtId == typeWarehouse() {
+        schema = renderWarehouse(r)
+        windowMs = warehouseMetricsWindowMs()
+    } else if rtId == typeDatabase() {
+        schema = renderDatabase(r)
+    } else if rtId == typeSchema() {
+        schema = renderSchema(r)
+    } else if rtId == typeResourceMonitor() {
+        schema = renderMonitor(r)
+    } else if rtId == typeUser() {
+        schema = renderUser(r)
+    } else if rtId == typeRole() {
+        schema = renderRole(r)
+    } else if rtId == typeTask() {
+        schema = renderTask(r)
+    } else if rtId == typePipe() {
+        schema = renderPipe(r)
+    } else if rtId == typeDynamicTable() {
+        schema = renderDynamicTable(r)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, windowMs)
+}
+
+export func renderSnowflakeSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    var out = Json {
+        id: r.text("id"),
+        label: r.text("displayName")
+    }
+    if rtId == typeWarehouse() {
+        st := warehouseStatus(f.text("state"))
+        return out.set("status", Json { kind: "status-dot", status: st.text("status"), label: st.text("label") })
+    }
+    if rtId == typeUser() {
+        disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+        return out.set("status", Json {
+            kind: "status-dot",
+            status: disabled ? "unknown" : "healthy",
+            label: disabled ? "Disabled" : "Enabled"
+        })
+    }
+    if rtId == typeTask() {
+        started := f.text("state") == "started"
+        return out.set("status", Json {
+            kind: "status-dot",
+            status: started ? "healthy" : "unknown",
+            label: started ? "Started" : "Suspended"
+        })
+    }
+    return out
+}

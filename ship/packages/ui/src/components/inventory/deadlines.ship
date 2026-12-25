@@ -1,0 +1,45 @@
+import { readJson } from "std/json"
+import { sorted, compareText } from "std/collections"
+import { dateLabel, invalid } from "../records"
+import { inventoryGroups } from "./grouping"
+
+func remaining(days: number) string {
+    if days < 0 { return "expired " + (-days) + "d ago" }
+    return days == 0 ? "due today" : "in " + days + "d"
+}
+
+func deadlineOrder(a: Json, b: Json) number {
+    due := compareText(a.text("dueAt"),b.text("dueAt"))
+    if due != 0 { return due }
+    name := compareText(a.text("displayName"),b.text("displayName"))
+    if name != 0 { return name }
+    return compareText(a.text("fieldKey"),b.text("fieldKey"))
+}
+
+export func deadlineGroups(data: string, by: string, soonest: bool) string {
+    feed := readJson(data)
+    counts := feed.get("counts")
+    if counts.kind() != "object" || feed.get("items").kind() != "array" { return invalid("Invalid expiry feed.") }
+    kinds := Json {
+        "tls-cert": "TLS certificates", domain: "Domains", "api-token": "API tokens", "access-key": "Access keys",
+        "k8s-cert": "Kubernetes certificates", "ssh-key": "SSH keys", "secret-version": "Secret versions",
+        lease: "Leases", "extended-support": "Extended support", other: "Other"
+    }
+    levels := Json { expired: "Expired", critical: "Under 7 days", warning: "Under 30 days", upcoming: "Within lead time", ok: "Later" }
+    leadDays := feed.num("leadDays")
+    var badges: Json[] = []
+    for level in levels.keys() {
+        label := level == "upcoming" ? "Within " + leadDays + "d lead" : levels.text(level)
+        badges.push(Json { key: level == "critical" ? "high" : level, count: counts.num(level), label })
+    }
+    rows := sorted(feed.rows("items"),(a: Json, b: Json) => soonest ? deadlineOrder(a,b) : deadlineOrder(b,a))
+    var items: Json[] = []
+    for row in rows {
+        items.push(row.merge(Json {
+            description: row.get("label"), label: levels.text(row.text("severity")),
+            due: dateLabel(row.text("dueAt"),"date"), remaining: remaining(row.num("daysRemaining"))
+        }))
+    }
+    groups := inventoryGroups(items,by,by == "kind" ? kinds : levels,by == "severity")
+    return Json { groups, leadDays, badges }.encode()
+}

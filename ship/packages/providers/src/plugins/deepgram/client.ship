@@ -1,0 +1,1829 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8, fromBase64 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { trim, split, join, len, substring, toUpper, toLower } from "std/str"
+import { abs, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { findMatches } from "std/regex"
+import { dict, includes, sorted, slice, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    appendQuery
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    deepgramBaseUrl,
+    dgGet,
+    dgPost,
+    dgPut,
+    dgPatch,
+    dgDelete,
+    meansNoneForThisProject,
+    listIn
+} from "./api"
+import { fetchDeepgramCostData } from "./cost_data"
+import {
+    isExtraType,
+    splitChildId,
+    listExtraForProject,
+    getExtraResource,
+    extraCreateConfig,
+    createExtraResource,
+    updateExtraResource,
+    deleteExtraResource,
+    fetchRequestLog,
+    extraStats,
+    renderExtraDetail,
+    renderExtraSidebar
+} from "./extras"
+
+func maxTtsCharacters() number { return 2000 }
+func maxAudioBytes() number { return 25 * 1024 * 1024 }
+func fallbackTtsVoice() string { return "aura-2-thalia-en" }
+func fallbackSttModel() string { return "nova-3" }
+func thirtyDaysMs() number { return 30 * 24 * 60 * 60 * 1000 }
+
+func deepgramLanguages() Json[] {
+    return [
+        Json { id: "en", label: "English" },
+        Json { id: "multi", label: "Multilingual", description: "Nova-3 code-switching across languages" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "zh", label: "Chinese" },
+        Json { id: "ru", label: "Russian" },
+        Json { id: "sv", label: "Swedish" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "uk", label: "Ukrainian" }
+    ]
+}
+
+func numOf(v: Json) number {
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+func lowerHeaderLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    want := toLower(target)
+    for k in headers.keys() {
+        if toLower(k) == want { return headers.text(k) }
+    }
+    return ""
+}
+
+func memberName(member: Json) string {
+    var parts: string[] = []
+    if member.text("first_name") != "" { parts.push(member.text("first_name")) }
+    if member.text("last_name") != "" { parts.push(member.text("last_name")) }
+    full := trim(join(parts, " "))
+    if full != "" { return full }
+    if member.text("email") != "" { return member.text("email") }
+    return "Member"
+}
+
+func joinJsonStrings(items: Json[], sep: string) string {
+    var out: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, sep)
+}
+
+func modelDescription(model: Json) string {
+    var bits: string[] = []
+    meta := model.get("metadata")
+    if meta.kind() == "object" {
+        if meta.text("accent") != "" { bits.push(meta.text("accent")) }
+        if meta.text("age") != "" { bits.push(meta.text("age")) }
+        tags := meta.rows("tags")
+        if tags.length > 0 {
+            bits.push(joinJsonStrings(slice(tags, 0, tags.length < 3 ? tags.length : 3), ", "))
+        }
+    }
+    langs := model.rows("languages")
+    if bits.length == 0 && langs.length > 0 {
+        bits.push(joinJsonStrings(slice(langs, 0, langs.length < 4 ? langs.length : 4), ", "))
+    }
+    if bits.length == 0 && model.text("architecture") != "" {
+        bits.push(model.text("architecture"))
+    }
+    return join(bits, " · ")
+}
+
+func modelGeneration(id: string) number {
+    matches := findMatches("(?:aura|nova)-(\\d)", "", id).list()
+    if matches.length == 0 { return 1 }
+    caps := matches[0].list()
+    if caps.length < 2 { return 1 }
+    n := parseNumber(caps[1].asText())
+    return finite(n) ? n : 1
+}
+
+func sortByGenerationDesc(items: Json[]) Json[] {
+    return sorted(items, (a: Json, b: Json) => {
+        diff := modelGeneration(b.text("id")) - modelGeneration(a.text("id"))
+        return diff != 0 ? diff : compareText(a.text("id"), b.text("id"))
+    })
+}
+
+func mapProject(accountId: string, project: Json) Json {
+    timestamp := isoFromMillis(now())
+    pid := project.text("project_id")
+    name := project.text("name")
+    var fields = Json {
+        name,
+        projectId: pid
+    }
+    if project.get("mip_opt_out").kind() == "boolean" {
+        fields = fields.set("mipOptOut", jsonValue(project.flag("mip_opt_out")))
+    }
+    return Json {
+        id: accountId + ":project:" + pid,
+        pluginId: "deepgram",
+        resourceTypeId: "project",
+        accountId,
+        displayName: name != "" ? name : pid,
+        fields,
+        resolvedOutputs: Json {
+            projectId: pid,
+            projectName: name
+        },
+        secretStates: [],
+        externalId: pid,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapApiKey(accountId: string, projectId: string, entry: Json) Json {
+    keyObj := entry.get("api_key")
+    timestamp := isoFromMillis(now())
+    keyId := keyObj.text("api_key_id")
+    externalId := projectId + "/" + keyId
+    created := keyObj.text("created")
+    comment := keyObj.text("comment")
+    return Json {
+        id: accountId + ":api-key:" + externalId,
+        pluginId: "deepgram",
+        resourceTypeId: "api-key",
+        accountId,
+        displayName: comment != "" ? comment : keyId,
+        fields: Json {
+            comment,
+            scopes: joinJsonStrings(keyObj.rows("scopes"), ", "),
+            tags: joinJsonStrings(keyObj.rows("tags"), ", "),
+            apiKeyId: keyId,
+            created,
+            expirationDate: keyObj.text("expiration_date"),
+            memberEmail: entry.get("member").text("email")
+        },
+        resolvedOutputs: Json { apiKeyId: keyId },
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":project:" + projectId,
+        createdAt: created != "" ? created : timestamp,
+        updatedAt: created != "" ? created : timestamp
+    }
+}
+
+func mapMember(accountId: string, projectId: string, member: Json) Json {
+    timestamp := isoFromMillis(now())
+    mid := member.text("member_id")
+    externalId := projectId + "/" + mid
+    return Json {
+        id: accountId + ":member:" + externalId,
+        pluginId: "deepgram",
+        resourceTypeId: "member",
+        accountId,
+        displayName: memberName(member),
+        fields: Json {
+            email: member.text("email"),
+            firstName: member.text("first_name"),
+            lastName: member.text("last_name"),
+            memberId: mid,
+            scopes: joinJsonStrings(member.rows("scopes"), ", ")
+        },
+        resolvedOutputs: Json {
+            memberId: mid,
+            email: member.text("email")
+        },
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":project:" + projectId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapInvite(accountId: string, projectId: string, invite: Json) Json {
+    timestamp := isoFromMillis(now())
+    email := invite.text("email")
+    scope := invite.text("scope")
+    externalId := projectId + "/" + email
+    return Json {
+        id: accountId + ":invite:" + externalId,
+        pluginId: "deepgram",
+        resourceTypeId: "invite",
+        accountId,
+        displayName: email,
+        fields: Json { email, scope },
+        resolvedOutputs: Json { email, scope },
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":project:" + projectId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapBalance(accountId: string, projectId: string, balance: Json) Json {
+    timestamp := isoFromMillis(now())
+    bid := balance.text("balance_id")
+    externalId := projectId + "/" + bid
+    amount := balance.get("amount").kind() == "number" ? balance.num("amount") : 0
+    units := balance.text("units")
+    return Json {
+        id: accountId + ":balance:" + externalId,
+        pluginId: "deepgram",
+        resourceTypeId: "balance",
+        accountId,
+        displayName: trim(fixed(amount, 2) + " " + units),
+        fields: Json {
+            amount,
+            units,
+            balanceId: bid,
+            purchaseOrderId: balance.text("purchase_order_id")
+        },
+        resolvedOutputs: Json {
+            balanceId: bid,
+            amount: "" + amount
+        },
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":project:" + projectId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func mapModel(accountId: string, projectId: string, model: Json, family: string) Json {
+    timestamp := isoFromMillis(now())
+    canonical := model.text("canonical_name")
+    externalId := projectId + "/" + canonical
+    name := model.text("name") != "" ? model.text("name") : canonical
+    meta := model.get("metadata")
+    var fields = Json {
+        name,
+        canonicalName: canonical,
+        family,
+        architecture: model.text("architecture"),
+        version: model.text("version"),
+        languages: joinJsonStrings(model.rows("languages"), ", "),
+        accent: meta.kind() == "object" ? meta.text("accent") : "",
+        age: meta.kind() == "object" ? meta.text("age") : "",
+        tags: meta.kind() == "object" ? joinJsonStrings(meta.rows("tags"), ", ") : "",
+        useCases: meta.kind() == "object" ? joinJsonStrings(meta.rows("use_cases"), ", ") : "",
+        color: meta.kind() == "object" ? meta.text("color") : "",
+        uuid: model.text("uuid")
+    }
+    if model.get("batch").kind() == "boolean" {
+        fields = fields.set("batch", jsonValue(model.flag("batch")))
+    }
+    if model.get("streaming").kind() == "boolean" {
+        fields = fields.set("streaming", jsonValue(model.flag("streaming")))
+    }
+    return Json {
+        id: accountId + ":model:" + externalId,
+        pluginId: "deepgram",
+        resourceTypeId: "model",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            canonicalName: canonical,
+            modelUuid: model.text("uuid"),
+            sampleUrl: meta.kind() == "object" ? meta.text("sample") : "",
+            imageUrl: meta.kind() == "object" ? meta.text("image") : ""
+        },
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":project:" + projectId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func bucketStamp(bucket: Json) number {
+    grouping := bucket.get("grouping")
+    raw := grouping.text("start") != "" ? grouping.text("start") : grouping.text("end")
+    if raw == "" { return 0 }
+    t := isoMillis(raw)
+    return finite(t) ? t : 0
+}
+
+func hasBucketStamp(bucket: Json) bool {
+    grouping := bucket.get("grouping")
+    raw := grouping.text("start") != "" ? grouping.text("start") : grouping.text("end")
+    if raw == "" { return false }
+    return finite(isoMillis(raw))
+}
+
+func summariseUsage(buckets: Json[]) Json {
+    var requests = 0
+    var hours = 0
+    var ttsCharacters = 0
+    var agentHours = 0
+    for b in buckets {
+        requests = requests + numOf(b.get("requests"))
+        hours = hours + numOf(b.get("hours"))
+        ttsCharacters = ttsCharacters + numOf(b.get("tts_characters"))
+        agentHours = agentHours + numOf(b.get("agent_hours"))
+    }
+    return Json { requests, hours, ttsCharacters, agentHours }
+}
+
+func usageSeries(buckets: Json[]) Json[] {
+    fieldKeys := ["requests", "hours", "total_hours", "tts_characters", "agent_hours", "tokens_in", "tokens_out"]
+    fieldLabels := ["Requests", "Audio Hours", "Total Hours", "TTS Characters", "Voice Agent Hours", "LLM Tokens In", "LLM Tokens Out"]
+    fieldUnits := ["count", "hours", "hours", "characters", "hours", "tokens", "tokens"]
+
+    var stampList: number[] = []
+    var seenStamps = dict<bool>()
+    var sums = dict<number>()
+
+    for b in buckets {
+        if !hasBucketStamp(b) { continue }
+        stamp := bucketStamp(b)
+        sk := "" + stamp
+        if !seenStamps.has(sk) {
+            seenStamps.put(sk, true)
+            stampList.push(stamp)
+        }
+        var fi = 0
+        for fi < fieldKeys.length {
+            fk := sk + "|" + fi
+            sums.put(fk, sums.getOr(fk, 0) + numOf(b.get(fieldKeys[fi])))
+            fi = fi + 1
+        }
+    }
+
+    orderedStamps := sorted(stampList, (a: number, b: number) => a - b)
+    var series: Json[] = []
+    var idx = 0
+    for idx < fieldKeys.length {
+        var pts: Json[] = []
+        var anyNonZero = false
+        var allEqualHours = true
+        for stamp in orderedStamps {
+            sk := "" + stamp
+            val := sums.getOr(sk + "|" + idx, 0)
+            if val != 0 { anyNonZero = true }
+            if idx == 2 {
+                hVal := sums.getOr(sk + "|1", 0)
+                if abs(val - hVal) >= 0.000000001 {
+                    allEqualHours = false
+                }
+            }
+            pts.push(Json { timestamp: stamp, value: val })
+        }
+        if anyNonZero && !(idx == 2 && allEqualHours) {
+            series.push(Json {
+                label: fieldLabels[idx],
+                unit: fieldUnits[idx],
+                points: pts
+            })
+        }
+        idx = idx + 1
+    }
+    return series
+}
+
+func groupedRequestSeries(buckets: Json[], groupField: string, prefix: string) Json[] {
+    var groupKeys: string[] = []
+    var seenKeys = dict<bool>()
+    var stampSet = dict<bool>()
+    var stampsByKey = dict<number[]>()
+    var values = dict<number>()
+
+    for b in buckets {
+        if !hasBucketStamp(b) { continue }
+        gKey := b.get("grouping").text(groupField)
+        if gKey == "" { continue }
+        stamp := bucketStamp(b)
+        if !seenKeys.has(gKey) {
+            seenKeys.put(gKey, true)
+            groupKeys.push(gKey)
+        }
+        pairKey := gKey + "|" + stamp
+        if !stampSet.has(pairKey) {
+            stampSet.put(pairKey, true)
+            stampsByKey.append(gKey, stamp)
+        }
+        values.put(pairKey, values.getOr(pairKey, 0) + numOf(b.get("requests")))
+    }
+
+    var series: Json[] = []
+    for gKey in sorted(groupKeys, compareText) {
+        ordered := sorted(stampsByKey.getOr(gKey, []), (a: number, b: number) => a - b)
+        var pts: Json[] = []
+        var anyNonZero = false
+        for stamp in ordered {
+            val := values.getOr(gKey + "|" + stamp, 0)
+            if val != 0 { anyNonZero = true }
+            pts.push(Json { timestamp: stamp, value: val })
+        }
+        if anyNonZero {
+            series.push(Json {
+                label: prefix + ": " + gKey,
+                unit: "count",
+                points: pts
+            })
+        }
+    }
+    return series
+}
+
+func parseStashedModels(resource: Json) Json {
+    raw := resource.get("resolvedOutputs").text("__models__")
+    if raw == "" { return Json { stt: [], tts: [] } }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return Json { stt: [], tts: [] } }
+    return Json {
+        stt: parsed.rows("stt"),
+        tts: parsed.rows("tts")
+    }
+}
+
+func renderProjectDetail(resource: Json) Json {
+    f := resource.get("fields")
+    catalogue := parseStashedModels(resource)
+    var voices: Json[] = []
+    for v in catalogue.rows("tts") {
+        var opt = Json { id: v.text("id"), label: v.text("label") }
+        if v.text("description") != "" { opt = opt.set("description", jsonValue(v.text("description"))) }
+        voices.push(opt)
+    }
+    var models: Json[] = []
+    for m in catalogue.rows("stt") {
+        var opt = Json { id: m.text("id"), label: m.text("label") }
+        if m.text("description") != "" { opt = opt.set("description", jsonValue(m.text("description"))) }
+        models.push(opt)
+    }
+
+    var defaultVoice = ""
+    if voices.length > 0 {
+        defaultVoice = voices[0].text("id")
+        for v in voices {
+            if v.text("id") == fallbackTtsVoice() { defaultVoice = v.text("id") }
+        }
+    }
+    var defaultModel = ""
+    if models.length > 0 {
+        defaultModel = models[0].text("id")
+        for m in models {
+            if m.text("id") == fallbackSttModel() { defaultModel = m.text("id") }
+        }
+    }
+
+    var projItems: Json[] = [
+        Json {
+            key: "Name",
+            value: f.text("name") != "" ? f.text("name") : resource.text("displayName"),
+            copyable: true
+        },
+        Json { key: "Project ID", value: f.text("projectId"), copyable: true }
+    ]
+    if f.get("mipOptOut").exists() && f.get("mipOptOut").kind() != "null" {
+        projItems.push(Json {
+            key: "Model Improvement Opt-Out",
+            value: f.flag("mipOptOut") ? "Yes" : "No"
+        })
+    }
+
+    var catChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Transcription Models", value: "" + models.length },
+                Json { key: "Text-to-Speech Voices", value: "" + voices.length }
+            ]
+        }
+    ]
+    ttsRows := catalogue.rows("tts")
+    if ttsRows.length > 0 {
+        var tableRows: Json[] = []
+        limitCount := ttsRows.length < 12 ? ttsRows.length : 12
+        var i = 0
+        for i < limitCount {
+            v := ttsRows[i]
+            tableRows.push(Json {
+                cells: Json {
+                    voice: v.text("label"),
+                    id: v.text("id"),
+                    traits: v.text("description")
+                }
+            })
+            i = i + 1
+        }
+        catChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "voice", label: "Voice" },
+                Json { key: "id", label: "Canonical Name", mono: true },
+                Json { key: "traits", label: "Characteristics", width: "wide" }
+            ],
+            rows: tableRows
+        })
+    }
+
+    var speechPanel = Json {
+        modes: ["stt", "tts"],
+        subtitle: "Round-trip audio against this project's Deepgram entitlements.",
+        helpText: "Text-to-speech is limited to 2,000 characters (mp3). Transcription runs with punctuation, smart formatting, diarisation and utterance segmentation on, so words carry speaker labels.",
+        voiceLabel: "Voice (Aura)",
+        modelLabel: "Transcription Model",
+        languages: deepgramLanguages(),
+        defaultLanguage: "en",
+        maxCharacters: maxTtsCharacters(),
+        maxAudioBytes: maxAudioBytes(),
+        defaultText: "Deepgram Aura turns this sentence into speech in a couple of hundred milliseconds."
+    }
+    if voices.length > 0 { speechPanel = speechPanel.set("voices", jsonValue(voices)) }
+    if defaultVoice != "" { speechPanel = speechPanel.set("defaultVoice", jsonValue(defaultVoice)) }
+    if models.length > 0 { speechPanel = speechPanel.set("models", jsonValue(models)) }
+    if defaultModel != "" { speechPanel = speechPanel.set("defaultModel", jsonValue(defaultModel)) }
+    if voices.length == 0 && models.length == 0 {
+        speechPanel = speechPanel.set("disabledReason", jsonValue("This API key can't read the model catalogue for this project. A key with at least the member scope is required."))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Deepgram project",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Project",
+                children: [Json { kind: "key-value-list", items: projItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Speech Catalogue",
+                children: catChildren
+            }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open in Deepgram Console",
+                action: Json {
+                    "type": "open-url",
+                    url: "https://console.deepgram.com/project/" + f.text("projectId")
+                },
+                variant: "ghost"
+            }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: thirtyDaysMs() },
+        logs: Json { defaultTailLines: 200 },
+        speechPanel
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    f := resource.get("fields")
+    secret := resource.get("resolvedOutputs").text("apiKey")
+    var items: Json[] = [
+        Json { key: "Key ID", value: f.text("apiKeyId"), copyable: true },
+        Json { key: "Comment", value: f.text("comment") },
+        Json { key: "Scopes", value: f.text("scopes") != "" ? f.text("scopes") : "—" }
+    ]
+    if f.text("tags") != "" { items.push(Json { key: "Tags", value: f.text("tags") }) }
+    items.push(Json { key: "Created", value: f.text("created") })
+    items.push(Json { key: "Expires", value: f.text("expirationDate") != "" ? f.text("expirationDate") : "Never" })
+    if f.text("memberEmail") != "" { items.push(Json { key: "Owner", value: f.text("memberEmail") }) }
+
+    var children: Json[] = [
+        Json { kind: "key-value-list", items },
+        Json {
+            kind: "text",
+            content: secret != "" ?
+                "The secret below is shown once. Deepgram never returns it again, so copy it now." :
+                "Deepgram only returns a key's secret on the response that created it, so it cannot be revealed here.",
+            variant: "muted"
+        }
+    ]
+    if secret != "" {
+        children.push(Json { kind: "text", content: secret, variant: "mono", copyable: true })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Deepgram API key",
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: f.text("scopes") != "" ? f.text("scopes") : "key"
+        },
+        sections: [
+            Json { kind: "section", title: "Key", children }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: thirtyDaysMs() }
+    }
+}
+
+func renderMemberDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: f.text("email") != "" ? f.text("email") : "Deepgram project member",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Member",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Email", value: f.text("email"), copyable: true },
+                            Json { key: "Member ID", value: f.text("memberId"), copyable: true },
+                            Json { key: "Scopes", value: f.text("scopes") != "" ? f.text("scopes") : "—" }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Removing a member from a project also revokes every API key they own within it.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+func renderInviteDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Pending invitation",
+        status: Json { kind: "status-dot", status: "provisioning", label: "pending" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Invitation",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Email", value: f.text("email"), copyable: true },
+                            Json { key: "Scope", value: f.text("scope") }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+func renderBalanceDetail(resource: Json) Json {
+    f := resource.get("fields")
+    amt := numOf(f.get("amount"))
+    var items: Json[] = [
+        Json { key: "Amount", value: f.get("amount").present() ? f.text("amount") : "0" },
+        Json { key: "Units", value: f.text("units") },
+        Json { key: "Balance ID", value: f.text("balanceId"), copyable: true }
+    ]
+    if f.text("purchaseOrderId") != "" {
+        items.push(Json { key: "Purchase Order", value: f.text("purchaseOrderId") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Prepaid balance",
+        status: Json { kind: "status-dot", status: amt > 0 ? "healthy" : "degraded" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Balance",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        content: "Deepgram exposes usage and prepaid credit but no quota limit, so there is no gauge.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    f := resource.get("fields")
+    family := f.text("family") != "" ? f.text("family") : "stt"
+    sample := resource.get("resolvedOutputs").text("sampleUrl")
+    image := resource.get("resolvedOutputs").text("imageUrl")
+
+    var items: Json[] = [
+        Json { key: "Canonical Name", value: f.text("canonicalName"), copyable: true }
+    ]
+    if f.text("architecture") != "" { items.push(Json { key: "Architecture", value: f.text("architecture") }) }
+    if f.text("version") != "" { items.push(Json { key: "Version", value: f.text("version") }) }
+    if f.text("languages") != "" { items.push(Json { key: "Languages", value: f.text("languages") }) }
+    if f.text("accent") != "" { items.push(Json { key: "Accent", value: f.text("accent") }) }
+    if f.text("age") != "" { items.push(Json { key: "Age", value: f.text("age") }) }
+    if f.text("tags") != "" { items.push(Json { key: "Characteristics", value: f.text("tags") }) }
+    if f.text("useCases") != "" { items.push(Json { key: "Use Cases", value: f.text("useCases") }) }
+    if f.text("color") != "" { items.push(Json { key: "Swatch", value: f.text("color") }) }
+    if f.get("batch").kind() == "boolean" {
+        items.push(Json { key: "Batch", value: f.flag("batch") ? "Yes" : "No" })
+    }
+    if f.get("streaming").kind() == "boolean" {
+        items.push(Json { key: "Streaming", value: f.flag("streaming") ? "Yes" : "No" })
+    }
+    if f.text("uuid") != "" { items.push(Json { key: "UUID", value: f.text("uuid"), copyable: true }) }
+
+    endpointPath := family == "tts" ? "/v1/speak" : "/v1/listen"
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [
+                Json { kind: "key-value-list", items },
+                Json {
+                    kind: "text",
+                    content: "Pass this as the `model` query parameter on " + endpointPath + ".",
+                    variant: "muted"
+                }
+            ]
+        }
+    ]
+    if sample != "" || image != "" {
+        var assetChildren: Json[] = []
+        if sample != "" {
+            assetChildren.push(Json { kind: "link", label: "Play sample clip", url: sample })
+        }
+        if image != "" {
+            assetChildren.push(Json { kind: "link", label: "Avatar image", url: image })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Voice Assets",
+            children: assetChildren
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: family == "tts" ? "Aura text-to-speech voice" : "Speech-to-text model",
+        status: Json { kind: "status-dot", status: "healthy", label: toUpper(family) },
+        sections,
+        metricsCapability: Json { defaultTimeRangeMs: thirtyDaysMs() }
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var items: Json[] = []
+    for k in f.keys() {
+        items.push(Json { key: k, value: f.text(k) })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ]
+    }
+}
+
+func renderDeepgramSidebar(resource: Json) Json {
+    rt := resource.text("resourceTypeId")
+    if isExtraType(rt) { return renderExtraSidebar(resource) }
+    f := resource.get("fields")
+    if rt == "project" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "healthy", label: "Project" }
+        }
+    }
+    if rt == "api-key" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: f.text("expirationDate") != "" ? "degraded" : "healthy",
+                label: f.text("scopes") != "" ? f.text("scopes") : "key"
+            }
+        }
+    }
+    if rt == "member" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "healthy", label: "Member" }
+        }
+    }
+    if rt == "invite" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "provisioning", label: "Invited" }
+        }
+    }
+    if rt == "balance" {
+        amt := numOf(f.get("amount"))
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: amt > 0 ? "healthy" : "degraded", label: "Balance" }
+        }
+    }
+    if rt == "model" {
+        fam := toUpper(f.text("family"))
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info", label: fam != "" ? fam : "Model" }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}
+
+export func createDeepgramClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    fetchProjects := () => {
+        res := dgGet(apiKey, caCert, http, "/v1/projects", Json {})
+        if !res.flag("ok") { return res }
+        return listIn(res.get("body"), "projects", "/v1/projects")
+    }
+
+    listApiKeysForProject := (accountId: string, projectId: string) => {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/keys", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "api_keys", "/v1/projects/{project_id}/keys")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for entry in rowsRes.rows("items") { out.push(mapApiKey(accountId, projectId, entry)) }
+        return Json { ok: true, items: out }
+    }
+
+    listMembersForProject := (accountId: string, projectId: string) => {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/members", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "members", "/v1/projects/{project_id}/members")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for m in rowsRes.rows("items") { out.push(mapMember(accountId, projectId, m)) }
+        return Json { ok: true, items: out }
+    }
+
+    listInvitesForProject := (accountId: string, projectId: string) => {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/invites", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "invites", "/v1/projects/{project_id}/invites")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for inv in rowsRes.rows("items") { out.push(mapInvite(accountId, projectId, inv)) }
+        return Json { ok: true, items: out }
+    }
+
+    listBalancesForProject := (accountId: string, projectId: string) => {
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/balances", Json {})
+        if !res.flag("ok") { return res }
+        rowsRes := listIn(res.get("body"), "balances", "/v1/projects/{project_id}/balances")
+        if !rowsRes.flag("ok") { return rowsRes }
+        var out: Json[] = []
+        for b in rowsRes.rows("items") { out.push(mapBalance(accountId, projectId, b)) }
+        return Json { ok: true, items: out }
+    }
+
+    listModelsForProject := (accountId: string, projectId: string) => {
+        path := "/v1/projects/{project_id}/models"
+        var res = dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/models", Json {})
+        if !res.flag("ok") {
+            if !meansNoneForThisProject(res.num("status")) { return res }
+            res = dgGet(apiKey, caCert, http, "/v1/models", Json {})
+            if !res.flag("ok") { return res }
+        }
+        data := res.get("body")
+        hasTts := data.kind() == "object" && data.get("tts").exists()
+        hasStt := data.kind() == "object" && data.get("stt").exists()
+        var sttRows: Json[] = []
+        if !hasTts {
+            sttRes := listIn(data, "stt", path)
+            if !sttRes.flag("ok") { return sttRes }
+            sttRows = sttRes.rows("items")
+        } else {
+            sttRows = data.rows("stt")
+        }
+        var ttsRows: Json[] = []
+        if !hasStt {
+            ttsRes := listIn(data, "tts", path)
+            if !ttsRes.flag("ok") { return ttsRes }
+            ttsRows = ttsRes.rows("items")
+        } else {
+            ttsRows = data.rows("tts")
+        }
+        var out: Json[] = []
+        for m in sttRows { out.push(mapModel(accountId, projectId, m, "stt")) }
+        for m in ttsRows { out.push(mapModel(accountId, projectId, m, "tts")) }
+        return Json { ok: true, items: out }
+    }
+
+    loadSpeechOptions := (projectId: string) => {
+        var res = jsonValue(null)
+        if projectId != "" {
+            res = dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/models", Json {})
+        }
+        if !res.present() || !res.flag("ok") {
+            res = dgGet(apiKey, caCert, http, "/v1/models", Json {})
+        }
+        if !res.flag("ok") {
+            return Json { stt: [], tts: [] }
+        }
+        data := res.get("body")
+        var tts: Json[] = []
+        for m in data.rows("tts") {
+            cid := m.text("canonical_name")
+            desc := modelDescription(m)
+            var item = Json {
+                id: cid,
+                label: m.text("name") != "" ? m.text("name") : cid
+            }
+            if desc != "" { item = item.set("description", jsonValue(desc)) }
+            sample := m.get("metadata").text("sample")
+            if sample != "" { item = item.set("sample", jsonValue(sample)) }
+            tts.push(item)
+        }
+        var stt: Json[] = []
+        for m in data.rows("stt") {
+            cid := m.text("canonical_name")
+            desc := modelDescription(m)
+            var item = Json {
+                id: cid,
+                label: m.text("name") != "" ? m.text("name") : cid
+            }
+            if desc != "" { item = item.set("description", jsonValue(desc)) }
+            stt.push(item)
+        }
+        return Json {
+            stt: sortByGenerationDesc(stt),
+            tts: sortByGenerationDesc(tts)
+        }
+    }
+
+    fetchUsageBuckets := (projectId: string, timeRange: Json, filters: Json) => {
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+            timeRange.num("endMs") :
+            now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+            timeRange.num("startMs") :
+            endMs - thirtyDaysMs()
+        var query = Json {
+            start: substring(isoFromMillis(startMs), 0, 10),
+            end: substring(isoFromMillis(endMs), 0, 10)
+        }
+        if filters.kind() == "object" {
+            for k in filters.keys() {
+                query = query.set(k, filters.get(k))
+            }
+        }
+        res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/usage/breakdown", query)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, buckets: res.get("body").rows("results") }
+    }
+
+    listForEachProject := (typeId: string, accountId: string) => {
+        projRes := fetchProjects()
+        if !projRes.flag("ok") { return projRes }
+        var all: Json[] = []
+        for proj in projRes.rows("items") {
+            pid := proj.text("project_id")
+            var childRes = Json { ok: false, error: "Deepgram plugin: unknown resource type \"" + typeId + "\"" }
+            if typeId == "api-key" { childRes = listApiKeysForProject(accountId, pid) }
+            else if typeId == "member" { childRes = listMembersForProject(accountId, pid) }
+            else if typeId == "invite" { childRes = listInvitesForProject(accountId, pid) }
+            else if typeId == "balance" { childRes = listBalancesForProject(accountId, pid) }
+            else if typeId == "model" { childRes = listModelsForProject(accountId, pid) }
+            else if isExtraType(typeId) { childRes = listExtraForProject(apiKey, caCert, http, typeId, accountId, pid) }
+            if !childRes.flag("ok") {
+                if meansNoneForThisProject(childRes.num("status")) { continue }
+                return childRes
+            }
+            for item in childRes.rows("items") { all.push(item) }
+        }
+        return Json { ok: true, items: all }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "project" {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return projRes }
+            var out: Json[] = []
+            for p in projRes.rows("items") { out.push(mapProject(accountId, p)) }
+            return Json { ok: true, items: out }
+        }
+        if includes(["api-key", "member", "invite", "balance", "model"], typeId) || isExtraType(typeId) {
+            return listForEachProject(typeId, accountId)
+        }
+        return Json { ok: false, error: "Deepgram plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "project" {
+            projectId := externalIdOf(resourceId)
+            res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId), Json {})
+            if !res.flag("ok") { return res }
+            inst := mapProject(accountId, res.get("body"))
+            modelsJson := loadSpeechOptions(projectId).encode()
+            outputs := inst.get("resolvedOutputs").set("__models__", jsonValue(modelsJson))
+            return Json { ok: true, item: inst.set("resolvedOutputs", outputs) }
+        }
+        if isExtraType(typeId) {
+            return getExtraResource(apiKey, caCert, http, typeId, resourceId, accountId)
+        }
+        parts := splitChildId(resourceId)
+        projectId := parts.text("projectId")
+        childId := parts.text("childId")
+
+        if typeId == "api-key" {
+            res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/keys/" + pathEncode(childId), Json {})
+            if !res.flag("ok") { return res }
+            memberObj := res.get("body").get("item").get("member")
+            keyObj := memberObj.get("api_key")
+            if keyObj.kind() == "object" {
+                var entry = Json { api_key: keyObj }
+                if memberObj.kind() == "object" { entry = entry.set("member", memberObj) }
+                return Json { ok: true, item: mapApiKey(accountId, projectId, entry) }
+            }
+        }
+        if typeId == "balance" {
+            res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/balances/" + pathEncode(childId), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapBalance(accountId, projectId, res.get("body")) }
+        }
+
+        var sibRes = Json { ok: false, items: [] }
+        if typeId == "member" { sibRes = listMembersForProject(accountId, projectId) }
+        else if typeId == "invite" { sibRes = listInvitesForProject(accountId, projectId) }
+        else if typeId == "model" { sibRes = listModelsForProject(accountId, projectId) }
+        else { sibRes = listResourcesInternal(typeId, accountId) }
+        if !sibRes.flag("ok") { return sibRes }
+        for item in sibRes.rows("items") {
+            if item.text("id") == resourceId { return Json { ok: true, item } }
+        }
+        return Json { ok: false, error: "Deepgram plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    projectPickerField := (parentResourceId: string) => {
+        var fields: Json[] = []
+        if parentResourceId != "" { return fields }
+        projRes := fetchProjects()
+        projects := projRes.flag("ok") ? projRes.rows("items") : []
+        var opts: Json[] = []
+        for p in projects {
+            pid := p.text("project_id")
+            opts.push(Json {
+                id: pid,
+                label: p.text("name") != "" ? p.text("name") : pid
+            })
+        }
+        var field = Json {
+            key: "projectId",
+            label: "Project",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 {
+            field = field.set("defaultValue", jsonValue(opts[0].text("id")))
+        }
+        fields.push(field)
+        return fields
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "project" {
+            return ClientReply.Err("Deepgram plugin: speech synthesis is not available on \"" + typeId + "\"", 0)
+        }
+        text := trim(payload.text("text"))
+        if text == "" { return ClientReply.Err("Deepgram plugin: nothing to synthesize", 0) }
+        if len(text) > maxTtsCharacters() {
+            return ClientReply.Err("Deepgram accepts at most " + maxTtsCharacters() + " characters per request (got " + len(text) + ").", 0)
+        }
+        voice := payload.text("voiceId") != "" ? payload.text("voiceId") : fallbackTtsVoice()
+        url := deepgramBaseUrl() + appendQuery("/v1/speak", Json { model: voice, encoding: "mp3" })
+        reqBody := Json { text }.encode()
+        reqHeaders := Json {
+            Authorization: "Token " + apiKey,
+            "Content-Type": "application/json"
+        }
+
+        started := now()
+        var status = 0
+        var respHeaders = Json {}
+        var audioBase64 = ""
+        var byteLen = 0
+        var errText = ""
+
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: reqBody, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err("Deepgram network error for /v1/speak", 0) }
+            status = resVal.num("status")
+            respHeaders = resVal.get("headers")
+            if status < 200 || status >= 300 {
+                errText = resVal.text("body")
+                if errText == "" && resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errText = decodedErr.present() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                    decoded := fromBase64(audioBase64)
+                    byteLen = decoded.present() ? decoded.size() : 0
+                } else {
+                    u := utf8(resVal.text("body"))
+                    audioBase64 = u.base64()
+                    byteLen = u.size()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(reqBody).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Deepgram network error for /v1/speak", 0) }
+            status = res.num("status")
+            respHeaders = res.get("headers")
+            audioBase64 = res.text("bodyBase64")
+            decoded := fromBase64(audioBase64)
+            byteLen = decoded.present() ? decoded.size() : 0
+            if status < 200 || status >= 300 {
+                errText = decoded.present() ? decoded.text() : ""
+            }
+        }
+
+        if status < 200 || status >= 300 {
+            if status == 413 {
+                detail := errText != "" ? errText : "Text must be 2,000 characters or fewer."
+                return ClientReply.Err("Deepgram rejected the request as too large (413). " + detail, status)
+            }
+            return ClientReply.Err("Deepgram API error " + status + ": " + errText, status)
+        }
+
+        elapsedMs := now() - started
+        requestId := lowerHeaderLookup(respHeaders, "dg-request-id")
+        hdrModel := lowerHeaderLookup(respHeaders, "dg-model-name")
+        modelName := hdrModel != "" ? hdrModel : voice
+        hdrCharsStr := lowerHeaderLookup(respHeaders, "dg-char-count")
+        hdrChars := hdrCharsStr != "" ? parseNumber(hdrCharsStr) : 0
+        characters := finite(hdrChars) && hdrChars > 0 ? hdrChars : len(text)
+
+        var out = Json {
+            audioBase64,
+            mimeType: "audio/mpeg",
+            fileName: voice + "-" + started + ".mp3",
+            summary: numberText(characters, "en-US", "", -1, -1) + " characters · " + modelName + " · " + elapsedMs + " ms · " + fixed(byteLen / 1024, 1) + " KB",
+            characters
+        }
+        if requestId != "" { out = out.set("requestId", jsonValue(requestId)) }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "project" {
+            return ClientReply.Err("Deepgram plugin: transcription is not available on \"" + typeId + "\"", 0)
+        }
+        audioBytes := fromBase64(payload.text("audioBase64"))
+        if !audioBytes.present() || audioBytes.size() == 0 {
+            return ClientReply.Err("Deepgram plugin: the clip is empty", 0)
+        }
+        modelId := payload.text("modelId") != "" ? payload.text("modelId") : fallbackSttModel()
+        var query = Json {
+            punctuate: "true",
+            smart_format: "true",
+            diarize: "true",
+            utterances: "true",
+            model: modelId
+        }
+        if payload.text("language") != "" {
+            query = query.set("language", jsonValue(payload.text("language")))
+        }
+        url := deepgramBaseUrl() + appendQuery("/v1/listen", query)
+        contentType := payload.text("mimeType") != "" ? payload.text("mimeType") : "application/octet-stream"
+        reqHeaders := Json {
+            Authorization: "Token " + apiKey,
+            "Content-Type": contentType
+        }
+
+        started := now()
+        var status = 0
+        var respHeaders = Json {}
+        var rawText = ""
+
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(reqObj, audioBytes)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(audioBytes.base64()))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() { return ClientReply.Err("Deepgram network error for /v1/listen", 0) }
+            status = resVal.num("status")
+            respHeaders = resVal.get("headers")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawText = decodedBody.present() ? decodedBody.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: audioBytes.base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Deepgram network error for /v1/listen", 0) }
+            status = res.num("status")
+            respHeaders = res.get("headers")
+            decoded := fromBase64(res.text("bodyBase64"))
+            rawText = decoded.present() ? decoded.text() : ""
+        }
+
+        if status < 200 || status >= 300 {
+            if status == 413 {
+                detail := rawText != "" ? rawText : "Text must be 2,000 characters or fewer."
+                return ClientReply.Err("Deepgram rejected the request as too large (413). " + detail, status)
+            }
+            return ClientReply.Err("Deepgram API error " + status + ": " + rawText, status)
+        }
+
+        elapsedMs := now() - started
+        parsed := readJson(rawText)
+        resultsObj := parsed.get("results")
+        channels := resultsObj.rows("channels")
+        channel := channels.length > 0 ? channels[0] : Json {}
+        alts := channel.rows("alternatives")
+        alternative := alts.length > 0 ? alts[0] : Json {}
+        utterances := resultsObj.rows("utterances")
+
+        var sourceWords: Json[] = []
+        if utterances.length > 0 {
+            for u in utterances {
+                uSpeaker := u.get("speaker")
+                for w in u.rows("words") {
+                    var nextW = w
+                    if !w.get("speaker").present() && uSpeaker.kind() == "number" {
+                        nextW = nextW.set("speaker", uSpeaker)
+                    }
+                    sourceWords.push(nextW)
+                }
+            }
+        } else {
+            sourceWords = alternative.rows("words")
+        }
+
+        var words: Json[] = []
+        var speakerIds: string[] = []
+        for w in sourceWords {
+            wordText := w.text("punctuated_word") != "" ? w.text("punctuated_word") : w.text("word")
+            var wObj = Json { text: wordText }
+            if w.get("start").kind() == "number" { wObj = wObj.set("start", w.get("start")) }
+            if w.get("end").kind() == "number" { wObj = wObj.set("end", w.get("end")) }
+            if w.get("speaker").kind() == "number" {
+                spkKey := "" + w.num("speaker")
+                wObj = wObj.set("speaker", jsonValue("Speaker " + spkKey))
+                if !includes(speakerIds, spkKey) { speakerIds.push(spkKey) }
+            }
+            words.push(wObj)
+        }
+
+        var transcript = ""
+        if utterances.length > 0 {
+            var uLines: string[] = []
+            for u in utterances {
+                ut := u.text("transcript")
+                if ut != "" { uLines.push(ut) }
+            }
+            transcript = join(uLines, "\n")
+        } else {
+            transcript = alternative.text("transcript")
+        }
+
+        meta := parsed.get("metadata")
+        hasDuration := meta.get("duration").kind() == "number"
+        durationSeconds := hasDuration ? meta.num("duration") : 0
+        var resolvedModel = modelId
+        modelInfo := meta.get("model_info")
+        if modelInfo.kind() == "object" {
+            miKeys := modelInfo.keys()
+            if miKeys.length > 0 {
+                miName := modelInfo.get(miKeys[0]).text("name")
+                if miName != "" { resolvedModel = miName }
+            }
+        }
+        requestId := meta.text("request_id") != "" ? meta.text("request_id") : lowerHeaderLookup(respHeaders, "dg-request-id")
+
+        var detected = channel.text("detected_language")
+        if detected == "" {
+            altLangs := alternative.rows("languages")
+            if altLangs.length > 0 {
+                detected = joinJsonStrings(altLangs, ", ")
+            }
+        }
+
+        var summaryBits: string[] = []
+        if hasDuration { summaryBits.push(fixed(durationSeconds, 1) + " s audio") }
+        summaryBits.push(resolvedModel)
+        if speakerIds.length > 1 { summaryBits.push("" + speakerIds.length + " speakers") }
+        summaryBits.push("" + elapsedMs + " ms")
+
+        var out = Json {
+            text: transcript,
+            summary: join(summaryBits, " · ")
+        }
+        if detected != "" { out = out.set("language", jsonValue(detected)) }
+        if hasDuration { out = out.set("durationSeconds", jsonValue(durationSeconds)) }
+        if alternative.get("confidence").kind() == "number" {
+            out = out.set("confidence", alternative.get("confidence"))
+        }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        if requestId != "" { out = out.set("requestId", jsonValue(requestId)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.exists() && outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fieldVal := item.get("fields").get(outputKey)
+            if fieldVal.exists() && fieldVal.present() { return ClientReply.Ok(jsonValue(fieldVal.asText())) }
+            return ClientReply.Err("Deepgram plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            var out: Json[] = []
+            for proj in projRes.rows("items") {
+                pid := proj.text("project_id")
+                pname := proj.text("name") != "" ? proj.text("name") : pid
+                res := dgGet(apiKey, caCert, http, "/v1/projects/" + pathEncode(pid) + "/balances", Json {})
+                if !res.flag("ok") {
+                    if meansNoneForThisProject(res.num("status")) { continue }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                rowsRes := listIn(res.get("body"), "balances", "/v1/projects/{project_id}/balances")
+                if !rowsRes.flag("ok") { return ClientReply.Err(rowsRes.text("error"), 0) }
+                for b in rowsRes.rows("items") {
+                    units := b.text("units") != "" ? b.text("units") : "usd"
+                    out.push(Json {
+                        key: pid + ":" + b.text("balance_id"),
+                        label: pname + " balance",
+                        remaining: numOf(b.get("amount")),
+                        currency: toUpper(units)
+                    })
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            if typeId == "project" {
+                projectId := externalIdOf(resourceId)
+                uRes := fetchUsageBuckets(projectId, Json {}, Json {})
+                buckets := uRes.flag("ok") ? uRes.rows("buckets") : []
+                bRes := listBalancesForProject(accountId, projectId)
+                balances := bRes.flag("ok") ? bRes.rows("items") : []
+                totals := summariseUsage(buckets)
+                var credit = 0
+                for b in balances { credit = credit + numOf(b.get("fields").get("amount")) }
+                var stats: Json[] = [
+                    Json { label: "Requests (30d)", value: numberText(totals.num("requests"), "en-US", "", -1, -1) },
+                    Json { label: "Audio Hours (30d)", value: fixed(totals.num("hours"), 2) },
+                    Json { label: "TTS Characters (30d)", value: numberText(totals.num("ttsCharacters"), "en-US", "", -1, -1) }
+                ]
+                if totals.num("agentHours") > 0 {
+                    stats.push(Json { label: "Voice Agent Hours (30d)", value: fixed(totals.num("agentHours"), 2) })
+                }
+                if balances.length > 0 {
+                    stats.push(Json { label: "Prepaid Balance", value: "$" + fixed(credit, 2) })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("item")
+            if isExtraType(typeId) {
+                return ClientReply.Ok(jsonValue(extraStats(resource)))
+            }
+            f := resource.get("fields")
+            if typeId == "api-key" {
+                parts := splitChildId(resourceId)
+                projectId := parts.text("projectId")
+                childId := parts.text("childId")
+                var stats: Json[] = []
+                if childId != "" {
+                    uRes := fetchUsageBuckets(projectId, Json {}, Json { accessor: childId })
+                    if uRes.flag("ok") {
+                        totals := summariseUsage(uRes.rows("buckets"))
+                        stats.push(Json { label: "Requests (30d)", value: numberText(totals.num("requests"), "en-US", "", -1, -1) })
+                    }
+                }
+                stats.push(Json { label: "Scopes", value: f.text("scopes") != "" ? f.text("scopes") : "—" })
+                stats.push(Json { label: "Created", value: f.text("created") })
+                stats.push(Json { label: "Expires", value: f.text("expirationDate") != "" ? f.text("expirationDate") : "Never" })
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == "member" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Email", value: f.text("email") },
+                    Json { label: "Scopes", value: f.text("scopes") != "" ? f.text("scopes") : "—" }
+                ]))
+            }
+            if typeId == "invite" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Email", value: f.text("email") },
+                    Json { label: "Scope", value: f.text("scope") }
+                ]))
+            }
+            if typeId == "balance" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Amount", value: f.get("amount").present() ? f.text("amount") : "0" },
+                    Json { label: "Units", value: f.text("units") }
+                ]))
+            }
+            if typeId == "model" {
+                var stats: Json[] = [
+                    Json { label: "Family", value: toUpper(f.text("family")) },
+                    Json { label: "Canonical Name", value: f.text("canonicalName") }
+                ]
+                if f.text("accent") != "" {
+                    stats.push(Json { label: "Accent", value: f.text("accent") })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+            if typeId == "project" {
+                projectId := externalIdOf(resourceId)
+                baseRes := fetchUsageBuckets(projectId, timeRange, Json {})
+                if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+                buckets := baseRes.rows("buckets")
+                if buckets.length == 0 { return ClientReply.Ok(jsonValue([])) }
+                epRes := fetchUsageBuckets(projectId, timeRange, Json { grouping: "endpoint" })
+                epBuckets := epRes.flag("ok") ? epRes.rows("buckets") : []
+                mRes := fetchUsageBuckets(projectId, timeRange, Json { grouping: "method" })
+                mBuckets := mRes.flag("ok") ? mRes.rows("buckets") : []
+                var out: Json[] = []
+                for s in usageSeries(buckets) { out.push(s) }
+                for s in groupedRequestSeries(epBuckets, "endpoint", "Requests") { out.push(s) }
+                for s in groupedRequestSeries(mBuckets, "method", "Requests") { out.push(s) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "api-key" {
+                parts := splitChildId(resourceId)
+                childId := parts.text("childId")
+                if childId == "" { return ClientReply.Ok(jsonValue([])) }
+                uRes := fetchUsageBuckets(parts.text("projectId"), timeRange, Json { accessor: childId })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(jsonValue(usageSeries(uRes.rows("buckets"))))
+            }
+            if typeId == "model" {
+                parts := splitChildId(resourceId)
+                mRes := getResourceInternal("model", resourceId, accountId)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                uuid := mRes.get("item").get("fields").text("uuid")
+                if uuid == "" { return ClientReply.Ok(jsonValue([])) }
+                uRes := fetchUsageBuckets(parts.text("projectId"), timeRange, Json { model: uuid })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(jsonValue(usageSeries(uRes.rows("buckets"))))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchDeepgramCostData(apiKey, caCert, http, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            projFields := projectPickerField(parentId)
+
+            if typeId == "api-key" {
+                var fields: Json[] = []
+                for pf in projFields { fields.push(pf) }
+                fields.push(Json {
+                    key: "comment",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    description: "Deepgram calls this the key's comment. Shown in the console."
+                })
+                fields.push(Json {
+                    key: "scopes",
+                    label: "Scopes",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "member", label: "member: transcribe, synthesize, read own usage" },
+                        Json { id: "admin", label: "admin: manage keys, members and invites" },
+                        Json { id: "owner", label: "owner: full control, including billing" }
+                    ],
+                    defaultValue: "member",
+                    description: "A key can never be granted a scope wider than the key that created it."
+                })
+                fields.push(Json {
+                    key: "tags",
+                    label: "Tags",
+                    kind: "string-list",
+                    required: false,
+                    placeholder: "tag",
+                    addLabel: "+ Add tag",
+                    description: "Free-form labels. Usage can be filtered by tag."
+                })
+                fields.push(Json {
+                    key: "expirationDate",
+                    label: "Expires",
+                    kind: "datetime",
+                    datetimeMode: "datetime",
+                    required: false,
+                    description: "Leave blank for a key that never expires."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "invite" {
+                var fields: Json[] = []
+                for pf in projFields { fields.push(pf) }
+                fields.push(Json { key: "email", label: "Email", kind: "text", required: true })
+                fields.push(Json {
+                    key: "scope",
+                    label: "Scope",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "member", label: "member" },
+                        Json { id: "admin", label: "admin" },
+                        Json { id: "owner", label: "owner" }
+                    ],
+                    defaultValue: "member"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "agent-config" || typeId == "agent-variable" {
+                var projectId = parentId != "" ? externalIdOf(parentId) : ""
+                if projectId == "" {
+                    pRes := fetchProjects()
+                    if pRes.flag("ok") && pRes.rows("items").length > 0 {
+                        projectId = pRes.rows("items")[0].text("project_id")
+                    }
+                }
+                cat := loadSpeechOptions(projectId)
+                var sttOpts: Json[] = []
+                for m in cat.rows("stt") {
+                    sttOpts.push(Json { id: m.text("id"), label: m.text("label") })
+                }
+                var ttsOpts: Json[] = []
+                for v in cat.rows("tts") {
+                    desc := v.text("description")
+                    lbl := desc != "" ? v.text("label") + " (" + desc + ")" : v.text("label")
+                    ttsOpts.push(Json { id: v.text("id"), label: lbl })
+                }
+                cfgRes := extraCreateConfig(apiKey, caCert, http, typeId, Json { stt: sttOpts, tts: ttsOpts })
+                if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+                cfg := cfgRes.get("config")
+                var mergedFields: Json[] = []
+                for pf in projFields { mergedFields.push(pf) }
+                for cf in cfg.rows("fields") { mergedFields.push(cf) }
+                return ClientReply.Ok(cfg.set("fields", jsonValue(mergedFields)))
+            }
+
+            return ClientReply.Err("Deepgram plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            projectId := parentId != "" ? externalIdOf(parentId) : fields.text("projectId")
+            if projectId == "" {
+                return ClientReply.Err("Deepgram plugin: a project is required", 0)
+            }
+
+            if isExtraType(typeId) {
+                res := createExtraResource(apiKey, caCert, http, typeId, accountId, projectId, fields)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("item"))
+            }
+
+            if typeId == "api-key" {
+                var tags: string[] = []
+                rawTags := fields.text("tags")
+                if rawTags != "" {
+                    for part in split(rawTags, ",") {
+                        t := trim(part)
+                        if t != "" { tags.push(t) }
+                    }
+                }
+                scopeStr := fields.text("scopes") != "" ? fields.text("scopes") : "member"
+                var body = Json {
+                    comment: fields.text("comment"),
+                    scopes: [scopeStr]
+                }
+                if tags.length > 0 { body = body.set("tags", jsonValue(tags)) }
+                exp := fields.text("expirationDate")
+                if exp != "" { body = body.set("expiration_date", jsonValue(exp)) }
+
+                res := dgPost(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/keys", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                var inst = mapApiKey(accountId, projectId, Json { api_key: created })
+                plainKey := created.text("key")
+                if plainKey != "" {
+                    inst = inst.set("resolvedOutputs", inst.get("resolvedOutputs").set("apiKey", jsonValue(plainKey)))
+                }
+                return ClientReply.Ok(inst)
+            }
+
+            if typeId == "invite" {
+                email := fields.text("email")
+                if email == "" { return ClientReply.Err("Deepgram plugin: an email address is required", 0) }
+                scope := fields.text("scope") != "" ? fields.text("scope") : "member"
+                res := dgPost(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId) + "/invites", Json {}, Json {
+                    email,
+                    scope
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapInvite(accountId, projectId, Json { email, scope }))
+            }
+
+            return ClientReply.Err("Deepgram plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if isExtraType(typeId) {
+                res := updateExtraResource(apiKey, caCert, http, typeId, resourceId, accountId, fields)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("item"))
+            }
+
+            if typeId == "project" {
+                projectId := externalIdOf(resourceId)
+                if fields.get("name").exists() {
+                    res := dgPatch(apiKey, caCert, http, "/v1/projects/" + pathEncode(projectId), Json {}, Json {
+                        name: fields.text("name")
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                gRes := getResourceInternal("project", resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            if typeId == "member" {
+                parts := splitChildId(resourceId)
+                scope := fields.text("scopes")
+                if scope != "" {
+                    res := dgPut(
+                        apiKey,
+                        caCert,
+                        http,
+                        "/v1/projects/" + pathEncode(parts.text("projectId")) + "/members/" + pathEncode(parts.text("childId")) + "/scopes",
+                        Json {},
+                        Json { scope }
+                    )
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                gRes := getResourceInternal("member", resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            return ClientReply.Err("Deepgram plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if isExtraType(typeId) {
+                res := deleteExtraResource(apiKey, caCert, http, typeId, resourceId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "project" {
+                res := dgDelete(apiKey, caCert, http, "/v1/projects/" + pathEncode(externalIdOf(resourceId)), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            parts := splitChildId(resourceId)
+            p := pathEncode(parts.text("projectId"))
+            c := pathEncode(parts.text("childId"))
+
+            if typeId == "api-key" {
+                res := dgDelete(apiKey, caCert, http, "/v1/projects/" + p + "/keys/" + c, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "invite" {
+                res := dgDelete(apiKey, caCert, http, "/v1/projects/" + p + "/invites/" + c, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "member" {
+                res := dgDelete(apiKey, caCert, http, "/v1/projects/" + p + "/members/" + c, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Deepgram plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            if typeId != "project" {
+                return ClientReply.Err("Deepgram plugin: logs are not available on \"" + typeId + "\"", 0)
+            }
+            res := fetchRequestLog(apiKey, caCert, http, externalIdOf(resourceId), options)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        },
+        renderDetail: (resource: Json) => {
+            rt := resource.text("resourceTypeId")
+            if isExtraType(rt) { return ClientReply.Ok(renderExtraDetail(resource)) }
+            if rt == "project" { return ClientReply.Ok(renderProjectDetail(resource)) }
+            if rt == "api-key" { return ClientReply.Ok(renderApiKeyDetail(resource)) }
+            if rt == "member" { return ClientReply.Ok(renderMemberDetail(resource)) }
+            if rt == "invite" { return ClientReply.Ok(renderInviteDetail(resource)) }
+            if rt == "balance" { return ClientReply.Ok(renderBalanceDetail(resource)) }
+            if rt == "model" { return ClientReply.Ok(renderModelDetail(resource)) }
+            return ClientReply.Ok(renderGenericDetail(resource))
+        },
+        renderSidebarItem: (resource: Json) => renderDeepgramSidebar(resource),
+        capabilities
+    }
+}

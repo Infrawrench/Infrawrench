@@ -1,0 +1,448 @@
+import { jsonValue } from "std/json"
+import { toLower, split, substring, contains } from "std/str"
+import { round, pow, finite, parseNumber } from "std/math"
+import { utcMillis, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { isNotAuthorized, isPrivilegeDenied, numVal, runSql, strVal } from "./api"
+import { serviceGroup, serviceWarehouse, serviceCloudServices, serviceStorage, serviceDataTransfer, serviceOther, humanServiceType } from "./catalog"
+
+const TB_BYTES = 1099511627776
+
+func checkDate(d: string) Json {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", d) {
+        return Json { ok: false, error: "Snowflake plugin: invalid date \"" + d + "\"" }
+    }
+    return Json { ok: true, date: d, error: "" }
+}
+
+func daysInMonth(date: string) number {
+    parts := split(date, "-")
+    if parts.length < 2 { return 30 }
+    y := parseNumber(parts[0])
+    m := parseNumber(parts[1])
+    if !finite(y) || !finite(m) { return 30 }
+    ms := utcMillis(y, m + 1, 0)
+    iso := isoFromMillis(ms)
+    d := parseNumber(substring(iso, 8, 10))
+    return finite(d) && d > 0 ? d : 30
+}
+
+func roundDigits(n: number, digits: number) number {
+    factor := pow(10, digits)
+    return round(n * factor) / factor
+}
+
+func costReadOpts() Json {
+    return Json { everyRow: true, maxRows: 500000 }
+}
+
+export func warehouseCreditsByDay(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    fromDate: string,
+    toDate: string,
+    sharesOut: Dict<Dict<number> >
+) Json {
+    cf := checkDate(fromDate)
+    if !cf.flag("ok") { return cf }
+    ct := checkDate(toDate)
+    if !ct.flag("ok") { return ct }
+
+    res := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(TO_DATE(START_TIME), 'YYYY-MM-DD') AS D, WAREHOUSE_NAME AS W,\n" +
+        "  SUM(CREDITS_USED_COMPUTE) AS C\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY\n" +
+        "WHERE START_TIME >= '" + fromDate + "'::DATE AND START_TIME < DATEADD('day', 1, '" + toDate + "'::DATE)\n" +
+        "GROUP BY 1, 2",
+        costReadOpts()
+    )
+    if !res.flag("ok") { return res }
+
+    for r in res.rows("rows") {
+        day := strVal(r.get("d"))
+        cVal := numVal(r.get("c"))
+        credits := cVal.kind() == "number" ? cVal.asNum() : 0
+        if day == "" || credits <= 0 { continue }
+        wh := strVal(r.get("w"))
+        if !sharesOut.has(day) {
+            sharesOut.put(day, dict<number>())
+        }
+        byWh := sharesOut.getOr(day, dict<number>())
+        byWh.put(wh, byWh.getOr(wh, 0) + credits)
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func splitByWarehouse(row: Json, shares: Dict<number>) Json[] {
+    keys := shares.keys()
+    if keys.length == 0 { return [row] }
+    var total = 0
+    for k in keys {
+        total = total + shares.getOr(k, 0)
+    }
+    if total <= 0 { return [row] }
+    baseTags := row.get("tags").kind() == "object" ? row.get("tags") : Json {}
+    hasUsage := row.get("usageAmount").kind() == "number"
+    var out: Json[] = []
+    for wh in keys {
+        share := shares.getOr(wh, 0) / total
+        var next = row
+            .set("resourceId", jsonValue(wh))
+            .set("tags", baseTags.set("warehouse", jsonValue(wh)))
+            .set("amount", jsonValue(roundDigits(row.num("amount") * share, 6)))
+        if hasUsage {
+            next = next.set("usageAmount", jsonValue(roundDigits(row.num("usageAmount") * share, 6)))
+        }
+        out.push(next)
+    }
+    return out
+}
+
+func chargeTypeFor(billingType: string, isAdjustment: bool) string {
+    b := toLower(billingType)
+    if b == "rebate" || b == "support_credit" { return "credit" }
+    if contains(b, "support") { return "support" }
+    if isAdjustment { return "adjustment" }
+    if b == "consumption" || b == "" { return "usage" }
+    return "other"
+}
+
+func unitFor(ratingType: string) string {
+    r := toLower(ratingType)
+    if r == "compute" { return "credits" }
+    if r == "storage" || r == "data_transfer" { return "TB" }
+    return ""
+}
+
+export func fetchBilledRows(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    fromDate: string,
+    toDate: string,
+    hasShares: bool,
+    shares: Dict<Dict<number> >
+) Json {
+    cf := checkDate(fromDate)
+    if !cf.flag("ok") { return cf }
+    ct := checkDate(toDate)
+    if !ct.flag("ok") { return ct }
+
+    res := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(USAGE_DATE, 'YYYY-MM-DD') AS D, SERVICE_TYPE AS ST, RATING_TYPE AS RT,\n" +
+        "  BILLING_TYPE AS BT, BALANCE_SOURCE AS BS, CURRENCY AS CUR, IS_ADJUSTMENT AS ADJ,\n" +
+        "  REGION AS REGION, SUM(USAGE) AS USAGE, SUM(USAGE_IN_CURRENCY) AS AMOUNT\n" +
+        "FROM SNOWFLAKE.ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY\n" +
+        "WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n" +
+        "  AND USAGE_DATE BETWEEN '" + fromDate + "' AND '" + toDate + "'\n" +
+        "GROUP BY 1, 2, 3, 4, 5, 6, 7, 8",
+        costReadOpts()
+    )
+    if !res.flag("ok") { return res }
+
+    var rows: Json[] = []
+    for r in res.rows("rows") {
+        amtVal := numVal(r.get("amount"))
+        amount := amtVal.kind() == "number" ? amtVal.asNum() : 0
+        usageVal := numVal(r.get("usage"))
+        hasUsage := usageVal.kind() == "number"
+        if amount == 0 && (!hasUsage || usageVal.asNum() == 0) { continue }
+        serviceType := strVal(r.get("st"))
+        ratingType := strVal(r.get("rt"))
+        service := serviceGroup(serviceType, ratingType)
+        unit := unitFor(ratingType)
+        cur := strVal(r.get("cur"))
+        region := strVal(r.get("region"))
+        bs := strVal(r.get("bs"))
+        date := strVal(r.get("d"))
+
+        var tags = Json {
+            costBasis: "billed",
+            serviceType: humanServiceType(serviceType)
+        }
+        if bs != "" { tags = tags.set("balanceSource", jsonValue(bs)) }
+
+        var row = Json {
+            date,
+            service,
+            currency: cur != "" ? cur : "USD",
+            amount: roundDigits(amount, 4),
+            chargeType: chargeTypeFor(strVal(r.get("bt")), r.get("adj").kind() == "boolean" && r.flag("adj")),
+            tags
+        }
+        if region != "" { row = row.set("region", jsonValue(region)) }
+        if hasUsage { row = row.set("usageAmount", usageVal) }
+        if unit != "" { row = row.set("usageUnit", jsonValue(unit)) }
+
+        if service == serviceWarehouse() && hasShares && shares.has(date) {
+            for splitRow in splitByWarehouse(row, shares.getOr(date, dict<number>())) {
+                rows.push(splitRow)
+            }
+        } else {
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows, error: "" }
+}
+
+export func fetchEstimatedRows(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    rates: Json,
+    fromDate: string,
+    toDate: string,
+    hasShares: bool,
+    shares: Dict<Dict<number> >,
+    region: string
+) Json {
+    cf := checkDate(fromDate)
+    if !cf.flag("ok") { return cf }
+    ct := checkDate(toDate)
+    if !ct.flag("ok") { return ct }
+
+    meteringRes := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(USAGE_DATE, 'YYYY-MM-DD') AS D, SERVICE_TYPE AS ST,\n" +
+        "  SUM(CREDITS_USED_COMPUTE) AS COMPUTE, SUM(CREDITS_USED_CLOUD_SERVICES) AS CLOUD,\n" +
+        "  SUM(CREDITS_ADJUSTMENT_CLOUD_SERVICES) AS ADJ\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY\n" +
+        "WHERE USAGE_DATE BETWEEN '" + fromDate + "' AND '" + toDate + "'\n" +
+        "GROUP BY 1, 2",
+        costReadOpts()
+    )
+    if !meteringRes.flag("ok") { return meteringRes }
+
+    storageRes := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(USAGE_DATE, 'YYYY-MM-DD') AS D,\n" +
+        "  COALESCE(STORAGE_BYTES, 0) + COALESCE(STAGE_BYTES, 0) + COALESCE(FAILSAFE_BYTES, 0)\n" +
+        "    + COALESCE(HYBRID_TABLE_STORAGE_BYTES, 0) AS BYTES\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.STORAGE_USAGE\n" +
+        "WHERE USAGE_DATE BETWEEN '" + fromDate + "' AND '" + toDate + "'",
+        costReadOpts()
+    )
+    var storageRows: Json[] = []
+    if storageRes.flag("ok") {
+        storageRows = storageRes.rows("rows")
+    } else if !isPrivilegeDenied(storageRes) {
+        return storageRes
+    }
+
+    hasTransferRate := rates.get("transferPerTb").kind() == "number"
+    var transferRows: Json[] = []
+    if hasTransferRate {
+        transferRes := runSql(
+            ctx,
+            httpService,
+            authCache,
+            "SELECT TO_VARCHAR(TO_DATE(START_TIME), 'YYYY-MM-DD') AS D, TRANSFER_TYPE AS TT,\n" +
+            "  SUM(TO_NUMBER(BYTES_TRANSFERRED)) AS BYTES\n" +
+            "FROM SNOWFLAKE.ACCOUNT_USAGE.DATA_TRANSFER_HISTORY\n" +
+            "WHERE START_TIME >= '" + fromDate + "'::DATE AND START_TIME < DATEADD('day', 1, '" + toDate + "'::DATE)\n" +
+            "  AND TRANSFER_TYPE <> 'INTERNAL'\n" +
+            "GROUP BY 1, 2",
+            costReadOpts()
+        )
+        if transferRes.flag("ok") {
+            transferRows = transferRes.rows("rows")
+        } else if !isPrivilegeDenied(transferRes) {
+            return transferRes
+        }
+    }
+
+    currency := rates.text("currency") != "" ? rates.text("currency") : "USD"
+    creditPrice := rates.num("creditPrice")
+    storagePrice := rates.num("storagePerTbMonth")
+    transferPrice := rates.num("transferPerTb")
+
+    makeBase := (date: string, service: string, serviceType: string) => {
+        var r = Json {
+            date,
+            service,
+            currency,
+            amount: 0,
+            tags: Json {
+                costBasis: "estimated",
+                serviceType: humanServiceType(serviceType)
+            }
+        }
+        if region != "" { r = r.set("region", jsonValue(region)) }
+        return r
+    }
+
+    var rows: Json[] = []
+    cloudByDay := dict<number>()
+
+    for r in meteringRes.rows("rows") {
+        date := strVal(r.get("d"))
+        serviceType := strVal(r.get("st"))
+        compVal := numVal(r.get("compute"))
+        cloudVal := numVal(r.get("cloud"))
+        adjVal := numVal(r.get("adj"))
+        compute := compVal.kind() == "number" ? compVal.asNum() : 0
+        cloud := cloudVal.kind() == "number" ? cloudVal.asNum() : 0
+        adj := adjVal.kind() == "number" ? adjVal.asNum() : 0
+        cloudByDay.put(date, cloudByDay.getOr(date, 0) + cloud + adj)
+        if compute <= 0 { continue }
+        service := serviceGroup(serviceType, "")
+        row := makeBase(date, service, serviceType)
+            .set("amount", jsonValue(roundDigits(compute * creditPrice, 4)))
+            .set("usageAmount", jsonValue(roundDigits(compute, 6)))
+            .set("usageUnit", jsonValue("credits"))
+        if service == serviceWarehouse() && hasShares && shares.has(date) {
+            for splitRow in splitByWarehouse(row, shares.getOr(date, dict<number>())) {
+                rows.push(splitRow)
+            }
+        } else {
+            rows.push(row)
+        }
+    }
+
+    for date in cloudByDay.keys() {
+        credits := cloudByDay.getOr(date, 0)
+        if credits <= 0.000001 { continue }
+        row := makeBase(date, serviceCloudServices(), "CLOUD_SERVICES")
+            .set("amount", jsonValue(roundDigits(credits * creditPrice, 4)))
+            .set("usageAmount", jsonValue(roundDigits(credits, 6)))
+            .set("usageUnit", jsonValue("credits"))
+        rows.push(row)
+    }
+
+    for r in storageRows {
+        date := strVal(r.get("d"))
+        bVal := numVal(r.get("bytes"))
+        bytes := bVal.kind() == "number" ? bVal.asNum() : 0
+        if bytes <= 0 { continue }
+        tb := bytes / TB_BYTES
+        row := makeBase(date, serviceStorage(), "STORAGE")
+            .set("amount", jsonValue(roundDigits((tb * storagePrice) / daysInMonth(date), 4)))
+            .set("usageAmount", jsonValue(roundDigits(tb, 6)))
+            .set("usageUnit", jsonValue("TB"))
+        rows.push(row)
+    }
+
+    if hasTransferRate {
+        for r in transferRows {
+            date := strVal(r.get("d"))
+            bVal := numVal(r.get("bytes"))
+            bytes := bVal.kind() == "number" ? bVal.asNum() : 0
+            if bytes <= 0 { continue }
+            tb := bytes / TB_BYTES
+            baseRow := makeBase(date, serviceDataTransfer(), "DATA_TRANSFER")
+            tags := baseRow.get("tags").set("transferType", jsonValue(humanServiceType(strVal(r.get("tt")))))
+            row := baseRow
+                .set("amount", jsonValue(roundDigits(tb * transferPrice, 4)))
+                .set("usageAmount", jsonValue(roundDigits(tb, 6)))
+                .set("usageUnit", jsonValue("TB"))
+                .set("tags", tags)
+            rows.push(row)
+        }
+    }
+
+    var nonZero: Json[] = []
+    for r in rows {
+        if r.num("amount") != 0 { nonZero.push(r) }
+    }
+    return Json { ok: true, rows: nonZero, error: "" }
+}
+
+export func fetchSnowflakeCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    rates: Json,
+    fromDate: string,
+    toDate: string
+) Json {
+    shares := dict<Dict<number> >()
+    sharesRes := warehouseCreditsByDay(ctx, httpService, authCache, fromDate, toDate, shares)
+    var hasShares = false
+    if sharesRes.flag("ok") {
+        hasShares = true
+    } else if !isNotAuthorized(sharesRes) {
+        return sharesRes
+    }
+
+    billedRes := fetchBilledRows(ctx, httpService, authCache, fromDate, toDate, hasShares, shares)
+    if billedRes.flag("ok") {
+        return Json { ok: true, basis: "billed", rows: billedRes.get("rows"), error: "" }
+    }
+    if !isNotAuthorized(billedRes) {
+        return billedRes
+    }
+
+    var region = ""
+    regRes := runSql(ctx, httpService, authCache, "SELECT CURRENT_REGION() AS R", Json {})
+    if regRes.flag("ok") {
+        regRows := regRes.rows("rows")
+        if regRows.length > 0 { region = strVal(regRows[0].get("r")) }
+    }
+
+    estRes := fetchEstimatedRows(ctx, httpService, authCache, rates, fromDate, toDate, hasShares, shares, region)
+    if !estRes.flag("ok") { return estRes }
+    return Json { ok: true, basis: "estimated", rows: estRes.get("rows"), error: "" }
+}
+
+export func summarizeMonth(month: string, fetched: Json) Json {
+    byService := dict<number>()
+    whAmt := dict<number>()
+    whCred := dict<number>()
+    var total = 0
+    var currency = "USD"
+    for r in fetched.rows("rows") {
+        amt := r.num("amount")
+        total = total + amt
+        if r.text("currency") != "" { currency = r.text("currency") }
+        svc := r.text("service") != "" ? r.text("service") : serviceOther()
+        byService.put(svc, byService.getOr(svc, 0) + amt)
+        tags := r.get("tags")
+        wh := tags.kind() == "object" ? tags.text("warehouse") : ""
+        if wh != "" {
+            whAmt.put(wh, whAmt.getOr(wh, 0) + amt)
+            if r.text("usageUnit") == "credits" {
+                whCred.put(wh, whCred.getOr(wh, 0) + r.num("usageAmount"))
+            } else if !whCred.has(wh) {
+                whCred.put(wh, 0)
+            }
+        }
+    }
+
+    var svcRows: Json[] = []
+    for svc in byService.keys() {
+        svcRows.push(Json { service: svc, amount: roundDigits(byService.getOr(svc, 0), 2) })
+    }
+    svcSorted := sorted(svcRows, (a: Json, b: Json) => b.num("amount") - a.num("amount"))
+
+    var whRows: Json[] = []
+    for wh in whAmt.keys() {
+        whRows.push(Json {
+            warehouse: wh,
+            amount: roundDigits(whAmt.getOr(wh, 0), 2),
+            credits: roundDigits(whCred.getOr(wh, 0), 2)
+        })
+    }
+    whSorted := sorted(whRows, (a: Json, b: Json) => b.num("amount") - a.num("amount"))
+
+    return Json {
+        month,
+        basis: fetched.text("basis"),
+        currency,
+        total: roundDigits(total, 2),
+        byService: svcSorted,
+        byWarehouse: whSorted
+    }
+}

@@ -1,0 +1,199 @@
+import { Dict, dict } from "std/collections"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { SqlDb } from "std/sql"
+import { len, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { jsonValue } from "std/json"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, recordAuditEvent, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { Alert, pushToPerson } from "./deliver"
+
+// Who a resource belongs to: {userId, displayName, ticketUrl, purpose}, or
+// null when nobody who can be named has it.
+export func ownerOfResource(db: SqlDb, orgId: string, resourceId: string) Json {
+    if resourceId == "" { return jsonValue(null) }
+    row := findRow(db, "SELECT o.owner_user_id, o.owner_label, o.purpose, o.ticket_url, u.display_name, u.email FROM resource_ownership o LEFT JOIN users u ON u.id = o.owner_user_id WHERE o.organization_id = $1 AND o.resource_id = $2", [jsonValue(orgId), jsonValue(resourceId)]).row
+    member := row.text("display_name") != "" ? row.text("display_name") : row.text("email")
+    if row.text("owner_user_id") != "" && member != "" { return Json { userId: row.get("owner_user_id"), displayName: member, purpose: row.get("purpose"), ticketUrl: row.get("ticket_url") } }
+    label := trim(row.text("owner_label"))
+    return label != "" ? Json { userId: null, displayName: label, purpose: row.get("purpose"), ticketUrl: row.get("ticket_url") } : jsonValue(null)
+}
+
+// Every resource's owner, by resource id. An owner is a member or just a name.
+export func ownersOf(db: SqlDb, orgId: string) Dict<Json> {
+    out := dict<Json>()
+    for row in rowsOrLog(db, "[owners]", "SELECT o.resource_id, o.owner_user_id, o.owner_label, o.purpose, o.ticket_url, u.display_name, u.email FROM resource_ownership o LEFT JOIN users u ON u.id = o.owner_user_id WHERE o.organization_id = $1", [jsonValue(orgId)]) {
+        member := row.text("owner_user_id") != "" ? (row.text("display_name") != "" ? row.text("display_name") : row.text("email")) : ""
+        name := member != "" ? member : trim(row.text("owner_label"))
+        if name == "" { continue }
+        out.put(row.text("resource_id"), Json { userId: member != "" ? row.get("owner_user_id") : jsonValue(null), displayName: name, isLabel: member == "", ticketUrl: row.get("ticket_url"), purpose: row.get("purpose") })
+    }
+    return out
+}
+
+// The line an alert ends with, on a line of its own.
+export func ownerLine(owner: Json) string {
+    if !owner.present() { return "" }
+    var line = "\nOwner: " + owner.text("displayName")
+    if owner.text("purpose") != "" { line = line + " · Purpose: " + owner.text("purpose") }
+    return owner.text("ticketUrl") != "" ? line + " · " + owner.text("ticketUrl") : line
+}
+
+// The owner's own phones, whatever the organization's rules say.
+export func tellOwner(services: ApiServices, owner: Json, alert: Alert, title: string, body: string) void {
+    if owner.text("userId") == "" { return }
+    purpose := owner.text("purpose") != "" ? ": " + owner.text("purpose") : ""
+    _told := pushToPerson(services, owner.text("userId"), Alert {
+        orgId: alert.orgId, trigger: alert.trigger, severity: alert.severity, title, body: body + " You are recorded as its owner" + purpose + ".",
+        context: alert.context, url: alert.url, pushData: alert.pushData, facts: alert.facts
+    })
+}
+
+// The records themselves, as the owner report and the editor read them.
+const RECORD = "SELECT o.id, o.resource_id, o.account_id, o.plugin_id, o.resource_type_id, o.resource_name, o.owner_user_id, u.display_name, u.email, o.owner_label, o.purpose, o.ticket_url, o.created_at, o.updated_at FROM resource_ownership o LEFT JOIN users u ON u.id = o.owner_user_id WHERE o.organization_id = $1"
+
+func recordWire(row: Json) Json {
+    return Json {
+        id: row.text("id"),
+        resourceId: row.text("resource_id"),
+        accountId: row.text("account_id"),
+        pluginId: row.text("plugin_id"),
+        resourceTypeId: row.text("resource_type_id"),
+        resourceName: row.text("resource_name"),
+        ownerUserId: row.get("owner_user_id"),
+        ownerName: row.get("display_name"),
+        ownerEmail: row.get("email"),
+        ownerLabel: row.get("owner_label"),
+        purpose: row.get("purpose"),
+        ticketUrl: row.get("ticket_url"),
+        createdAt: timeOrNull(row, "created_at"),
+        updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func recordOf(db: SqlDb, orgId: string, resourceId: string) Outcome {
+    found := findRow(db, RECORD + " AND o.resource_id = $2", [jsonValue(orgId), jsonValue(resourceId)])
+    if found.problem != "" { return broken("[owners]", found.problem) }
+    return done(found.row.present() ? recordWire(found.row) : jsonValue(null))
+}
+
+// Left out keeps what is there; null, or nothing but spaces, clears it.
+func picked(body: Json, key: string, current: Json) Json {
+    value := body.get(key)
+    if !value.exists() { return current }
+    text := key == "ownerUserId" ? value.asText() : trim(value.asText())
+    return value.present() && text != "" ? jsonValue(text) : jsonValue(null)
+}
+
+func patchProblem(body: Json) string {
+    if trim(body.text("resourceId")) == "" { return "A resource is required." }
+    if len(body.text("ownerLabel")) > 120 { return "Owner names are limited to 120 characters." }
+    if len(body.text("purpose")) > 500 { return "Purpose is limited to 500 characters." }
+    if len(body.text("ticketUrl")) > 500 { return "Ticket links are limited to 500 characters." }
+    link := trim(body.text("ticketUrl"))
+    if link == "" { return "" }
+    if !testPattern("^([a-z][a-z0-9+.-]*:(?!//)|[a-z][a-z0-9+.-]*://[^\\s/?#])", "i", link) { return "The ticket link must be a full URL, e.g. https://linear.app/acme/issue/ENG-1." }
+    return testPattern("^https?:", "i", link) ? "" : "Ticket links must be http or https."
+}
+
+export func setOwnership(ctx: RouteContext, orgId: string, body: Json) Outcome {
+    db := ctx.db
+    problem := patchProblem(body)
+    if problem != "" { return refused(400, problem) }
+    org := jsonValue(orgId)
+    resourceId := body.get("resourceId")
+    kind := findRow(db, "SELECT account_id, plugin_id, resource_type_id, display_name FROM resources WHERE organization_id = $1 AND id = $2", [org, resourceId])
+    if kind.problem != "" { return broken("[owners]", kind.problem) }
+    if !kind.row.present() { return refused(404, "Resource not found in this organization") }
+    if body.text("ownerUserId") != "" {
+        // Anyone else would look reachable and never be told.
+        member := findRow(db, "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [org, body.get("ownerUserId")])
+        if member.problem != "" { return broken("[owners]", member.problem) }
+        if !member.row.present() { return refused(404, "Owner must be a member of this organization") }
+    }
+    was := findRow(db, "SELECT owner_user_id, owner_label, purpose, ticket_url FROM resource_ownership WHERE organization_id = $1 AND resource_id = $2", [org, resourceId]).row
+    owner := picked(body, "ownerUserId", was.get("owner_user_id"))
+    label := picked(body, "ownerLabel", was.get("owner_label"))
+    purpose := picked(body, "purpose", was.get("purpose"))
+    ticket := picked(body, "ticketUrl", was.get("ticket_url"))
+    if !owner.present() && !label.present() && !purpose.present() && !ticket.present() {
+        cleared := findRow(db, "DELETE FROM resource_ownership WHERE organization_id = $1 AND resource_id = $2 RETURNING id", [org, resourceId])
+        return cleared.problem != "" ? broken("[owners]", cleared.problem) : done(jsonValue(null))
+    }
+    row := kind.row
+    stamp := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    // What the resource is called now goes with it, for the owner report.
+    saved := findRow(
+        db,
+        was.present()
+            ? "UPDATE resource_ownership SET account_id = $3, plugin_id = $4, resource_type_id = $5, resource_name = $6, owner_user_id = $7, owner_label = $8, purpose = $9, ticket_url = $10, updated_at = $11 WHERE organization_id = $1 AND resource_id = $2 RETURNING id"
+            : "INSERT INTO resource_ownership (organization_id, resource_id, account_id, plugin_id, resource_type_id, resource_name, owner_user_id, owner_label, purpose, ticket_url, updated_at, created_at, id, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id",
+        was.present()
+            ? [org, resourceId, row.get("account_id"), row.get("plugin_id"), row.get("resource_type_id"), row.get("display_name"), owner, label, purpose, ticket, stamp]
+            : [org, resourceId, row.get("account_id"), row.get("plugin_id"), row.get("resource_type_id"), row.get("display_name"), owner, label, purpose, ticket, stamp, stamp, jsonValue(uuid()), ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null)]
+    )
+    if saved.problem != "" { return broken("[owners]", saved.problem) }
+    return recordOf(db, orgId, resourceId.asText())
+}
+
+func listed(ctx: RouteContext, key: string, sql: string, wire: (row: Json) => Json) Outcome {
+    found := findRows(ctx.db, sql, [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return broken("[owners]", found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(wire(row)) }
+    return done(Json {}.set(key, jsonValue(out)))
+}
+
+func answered(outcome: Outcome) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(200, outcome.value, Json {}) }
+
+export func ownershipRoutes() Route[] {
+    path := "/api/org/:orgId/ownership"
+    return [
+        Route { method: "GET", pattern: path, auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => answered(listed(ctx, "ownership", RECORD + " ORDER BY o.resource_name", recordWire)) },
+        // Who an owner can be. Saying who owns a resource takes no right to see
+        // roles, so this is only names.
+        Route { method: "GET", pattern: path + "/members", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => answered(listed(
+            ctx,
+            "members",
+            "SELECT u.id, u.display_name, u.email FROM organization_members m INNER JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1 ORDER BY u.display_name",
+            (row: Json) => Json { userId: row.text("id"), name: row.get("display_name").present() ? row.text("display_name") : row.text("email"), email: row.text("email") }
+        )) },
+        Route { method: "GET", pattern: path + "/resource", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => {
+            id := ctx.req.queryParam("resourceId")
+            if id == "" { return jsonError(400, "Missing resourceId") }
+            found := recordOf(ctx.db, paramOf(ctx, "orgId"), id)
+            return found.problem != "" ? refusal(found) : httpJson(200, Json { ownership: found.value }, Json {})
+        } },
+        Route { method: "PUT", pattern: path, auth: "org", permission: "resources:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            body := ctx.bodyJson
+            if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+            if body.text("resourceId") == "" || body.get("resourceId").kind() != "string" { return jsonError(400, "resourceId is required") }
+            for key in ["ownerUserId", "ownerLabel", "purpose", "ticketUrl"] {
+                if body.get(key).present() && body.get(key).kind() != "string" { return jsonError(400, "ownerUserId, ownerLabel, purpose and ticketUrl must be strings") }
+            }
+            saved := setOwnership(ctx, orgId, body)
+            if saved.problem != "" { return refusal(saved) }
+            now := saved.value
+            recordAuditEvent(ctx.services, orgId, ctx.principal, now.present() ? "resource_ownership.set" : "resource_ownership.clear", "resource_ownership", body.text("resourceId"), Json {
+                ownerUserId: now.present() ? now.get("ownerUserId") : jsonValue(null),
+                ownerLabel: now.present() ? now.get("ownerLabel") : jsonValue(null),
+                ticketUrl: now.present() ? now.get("ticketUrl") : jsonValue(null)
+            })
+            return httpJson(200, now, Json {})
+        } },
+        Route { method: "DELETE", pattern: path, auth: "org", permission: "resources:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            id := ctx.req.queryParam("resourceId")
+            if id == "" { return jsonError(400, "Missing resourceId") }
+            gone := findRow(ctx.db, "DELETE FROM resource_ownership WHERE organization_id = $1 AND resource_id = $2 RETURNING id", [jsonValue(orgId), jsonValue(id)])
+            if gone.problem != "" { return refusal(broken("[owners]", gone.problem)) }
+            if !gone.row.present() { return jsonError(404, "No ownership recorded for this resource") }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_ownership.clear", "resource_ownership", id, Json {})
+            return httpReply(204, Json {}, "")
+        } }
+    ]
+}

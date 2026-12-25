@@ -1,0 +1,17 @@
+
+export struct AiState {
+    pending: string = ""
+    problem: string = ""
+    kinds: string = ""
+    dimensions: string = ""
+    stats: string = ""
+    spend: string = ""
+    locations: string = ""
+    statsPath: string = ""
+    locationPath: string = ""
+    spendPath: string = ""
+    request: number = 0
+    sourceSaved: number = 0
+    dimensionSaved: number = 0
+    refreshed: number = 0
+}

@@ -1,0 +1,2004 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, len, substring, indexOf, toLower, toUpper, contains
+} from "std/str"
+import { floor, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { dict, includes } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    mailgunRegions,
+    mailgunFetch,
+    listSkip,
+    listPaging
+} from "./api"
+import {
+    webhookEvents,
+    eventFieldKey,
+    eventsFrom,
+    groupWebhooks,
+    mapAccountWebhook,
+    mapCredential,
+    mapDnsRecords,
+    mapDomain,
+    mapIp,
+    mapIpPool,
+    mapKey,
+    mapList,
+    mapRoute,
+    mapSubaccount,
+    mapTag,
+    mapWebhook,
+    parseActions,
+    resourceId,
+    splitRegion
+} from "./mappers"
+import {
+    queryMetrics,
+    rangeOrDefault,
+    seriesFromItems,
+    metricTotals
+} from "./metrics"
+import {
+    statsKey,
+    suppressionsKey,
+    membersKey,
+    availableIpsKey,
+    domainsKey,
+    queuesKey,
+    suppressionLists,
+    cmdAddSuppressions,
+    cmdRemoveSuppressions,
+    cmdAddMembers,
+    cmdRemoveMembers,
+    cmdAddPoolIp,
+    cmdRemovePoolIp,
+    cmdLinkPoolDomain,
+    renderMailgunDetail,
+    renderMailgunSidebar
+} from "./render"
+
+func cacheMs() number { return 60000 }
+func maxAddresses() number { return 1000 }
+func dayMs() number { return 86400000 }
+func domainReadsPerPoll() number { return 500 }
+func maxTags() number { return 100000 }
+func tagPageSize() number { return 1000 }
+func maxCredentialsPerDomain() number { return 10000 }
+
+// "us", "eu" or "both" (the default) -> the regions to read.
+export func resolveRegions(raw: string) string[] {
+    v := toLower(trim(raw))
+    if v == "us" { return ["us"] }
+    if v == "eu" { return ["eu"] }
+    return mailgunRegions()
+}
+
+export func parsePromptValues(args: Json) Json {
+    if args.kind() != "array" { return Json {} }
+    first := args.at(0)
+    if first.kind() != "string" || first.asText() == "" { return Json {} }
+    parsed := readJson(first.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        val := parsed.get(k)
+        out = out.set(k, jsonValue(val.present() ? val.asText() : ""))
+    }
+    return out
+}
+
+// Parse whitespace/comma/semicolon-separated email addresses, deduplicated, up to 1000.
+// Returns Json { ok, addresses, error }
+export func parseAddresses(raw: string) Json {
+    tokens := findMatches("[^\\s,;]+", "", raw).list()
+    var addresses: string[] = []
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length == 0 { continue }
+        item := trim(parts[0].asText())
+        if contains(item, "@") && !includes(addresses, item) {
+            addresses.push(item)
+        }
+    }
+    if addresses.length > maxAddresses() {
+        return Json {
+            ok: false,
+            addresses: [],
+            error: "Enter at most 1,000 addresses at a time; this has " + numberText(addresses.length, "en-US", "", -1, -1) + "."
+        }
+    }
+    return Json { ok: true, addresses }
+}
+
+// Edited domain fields -> PUT /v4/domains/{name} form (only what changed).
+export func domainForm(fields: Json) Json {
+    mapping := [
+        Json { key: "spamAction", param: "spam_action" },
+        Json { key: "webScheme", param: "web_scheme" },
+        Json { key: "webPrefix", param: "web_prefix" },
+        Json { key: "wildcard", param: "wildcard" },
+        Json { key: "requireTls", param: "require_tls" },
+        Json { key: "skipVerification", param: "skip_verification" },
+        Json { key: "automaticSenderSecurity", param: "use_automatic_sender_security" },
+        Json { key: "messageTtl", param: "message_ttl" },
+        Json { key: "archiveTo", param: "archive_to" }
+    ]
+    var form = Json {}
+    if fields.kind() != "object" { return form }
+    for entry in mapping {
+        k := entry.text("key")
+        if !fields.get(k).exists() { continue }
+        v := trim(fields.text(k))
+        if k == "messageTtl" && v == "" { continue }
+        form = form.set(entry.text("param"), jsonValue(v))
+    }
+    return form
+}
+
+func parseBoolField(fields: Json, key: string) Json {
+    if fields.kind() != "object" || !fields.get(key).exists() { return jsonValue(null) }
+    val := fields.get(key)
+    if val.kind() == "boolean" { return val }
+    text := val.asText()
+    if text == "" { return jsonValue(null) }
+    return jsonValue(text == "true")
+}
+
+func trimmedField(fields: Json, key: string) string {
+    return fields.kind() == "object" ? trim(fields.text(key)) : ""
+}
+
+func rotatedByClock(items: Json[]) Json[] {
+    if items.length <= 1 { return items }
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) % 1
+    start := floor(frac * items.length)
+    var out: Json[] = []
+    var i = start
+    for i < items.length {
+        out.push(items[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        out.push(items[j])
+        j = j + 1
+    }
+    return out
+}
+
+func stashOutputs(resource: Json, extras: Json) Json {
+    existing := resource.get("resolvedOutputs")
+    var out = existing.kind() == "object" ? existing : Json {}
+    if extras.kind() == "object" {
+        for k in extras.keys() {
+            v := extras.get(k)
+            if v.exists() && v.kind() != "missing" && v.kind() != "null" {
+                out = out.set(k, jsonValue(v.encode()))
+            }
+        }
+    }
+    return resource.set("resolvedOutputs", out)
+}
+
+func notFoundMessage(typeId: string, resId: string) string {
+    return "Mailgun plugin: " + typeId + " " + resId + " not found"
+}
+
+func isUnavailableStatus(status: number) bool {
+    return status == 403 || status == 404
+}
+
+func keepRowsOfRefusedType(errMsg: string) Json {
+    if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+        return Json { ok: false, items: [], error: errMsg }
+    }
+    return Json { ok: true, items: [] }
+}
+
+func unreadDomainPart(typeId: string, accountId: string, summary: Json) Json {
+    region := summary.text("region")
+    domainObj := summary.get("domain")
+    name := domainObj.kind() == "object" ? domainObj.text("name") : ""
+    id := resourceId(accountId, "mailgun-domain", region + "/" + name)
+    if typeId == "mailgun-domain" {
+        return Json { idPrefixes: [id] }
+    }
+    return Json { parentResourceIds: [id] }
+}
+
+func rowsOfRead(typeId: string, accountId: string, readRes: Json) Json {
+    if !readRes.flag("ok") { return readRes }
+    refusedErr := readRes.text("refusedError")
+    if refusedErr != "" {
+        kept := keepRowsOfRefusedType(refusedErr)
+        if !kept.flag("ok") { return kept }
+    }
+    unreadRegions := readRes.rows("unreadRegions")
+    if unreadRegions.length > 0 {
+        var prefixes: string[] = []
+        for r in unreadRegions {
+            prefixes.push(resourceId(accountId, typeId, r.asText() + "/"))
+        }
+        reportUnreadListPart(Json { idPrefixes: prefixes })
+    }
+    return Json { ok: true, items: readRes.get("rows") }
+}
+
+func textField(key: string, label: string, opts: Json) Json {
+    base := Json { key, label, kind: "text", required: false }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func toggleField(key: string, label: string, on: bool, description: string) Json {
+    var out = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: on ? "true" : "false",
+        options: [
+            Json { id: "true", label: "On" },
+            Json { id: "false", label: "Off" }
+        ]
+    }
+    if description != "" { out = out.set("description", jsonValue(description)) }
+    return out
+}
+
+export func createMailgunClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    regions := resolveRegions(credentials.text("region"))
+    home := regions.length > 0 ? regions[0] : "us"
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    ctx := Json { apiKey, regions, caCert }
+
+    var domainCacheAt = 0
+    var hasDomainCache = false
+    var domainCacheVal = Json {}
+
+    invalidateCache := () => {
+        hasDomainCache = false
+        domainCacheAt = 0
+        domainCacheVal = Json {}
+    }
+
+    callApi := (region: string, path: string, req: Json) => {
+        return mailgunFetch(ctx, http, region, path, req)
+    }
+
+    listTagsForRegion := (accountId: string, region: string) => {
+        path := "/v1/analytics/tags"
+        var out: Json[] = []
+        for out.length < maxTags() {
+            res := callApi(region, path, Json {
+                json: Json {
+                    pagination: Json {
+                        sort: "lastseen:desc",
+                        skip: out.length,
+                        limit: tagPageSize()
+                    },
+                    include_subaccounts: false
+                }
+            })
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            page := requireListPage(body, "Mailgun", path, "items")
+            if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+            items := page.rows("items")
+            if items.length == 0 {
+                return Json { ok: true, items: out }
+            }
+            for t in items {
+                out.push(mapTag(accountId, region, t))
+            }
+        }
+        trunc := listTruncatedError("Mailgun", path, out.length, 0, maxTags())
+        return Json { ok: false, status: 0, error: trunc.errorMessage() }
+    }
+
+    perRegionByKind := (kind: string, accountId: string) => {
+        var allRows: Json[] = []
+        var unreadRegions: string[] = []
+        var first401 = ""
+        var first403 = ""
+        var refusalCount = 0
+
+        for region in regions {
+            var res = Json { ok: false, status: 0, error: "" }
+            if kind == "domains" {
+                raw := listSkip(ctx, http, region, "/v4/domains", Json { pageSize: 1000 })
+                if !raw.flag("ok") {
+                    res = raw
+                } else {
+                    var mapped: Json[] = []
+                    for d in raw.rows("items") {
+                        mapped.push(Json { region, domain: d })
+                    }
+                    res = Json { ok: true, items: mapped }
+                }
+            } else if kind == "routes" {
+                raw := listSkip(ctx, http, region, "/v3/routes", Json { pageSize: 1000 })
+                if !raw.flag("ok") {
+                    res = raw
+                } else {
+                    var mapped: Json[] = []
+                    for r in raw.rows("items") { mapped.push(mapRoute(accountId, region, r)) }
+                    res = Json { ok: true, items: mapped }
+                }
+            } else if kind == "lists" {
+                raw := listPaging(ctx, http, region, "/v3/lists/pages", Json { limit: 100 }, 1000)
+                if !raw.flag("ok") {
+                    res = raw
+                } else {
+                    var mapped: Json[] = []
+                    for l in raw.rows("items") { mapped.push(mapList(accountId, region, l)) }
+                    res = Json { ok: true, items: mapped }
+                }
+            } else if kind == "tags" {
+                res = listTagsForRegion(accountId, region)
+            }
+
+            if res.flag("ok") {
+                for row in res.rows("items") { allRows.push(row) }
+            } else {
+                st := res.num("status")
+                if st != 401 && st != 403 && st != 404 {
+                    return Json { ok: false, status: st, error: res.text("error") }
+                }
+                refusalCount = refusalCount + 1
+                if st == 401 {
+                    unreadRegions.push(region)
+                    if first401 == "" { first401 = res.text("error") }
+                } else if st == 403 && first403 == "" {
+                    first403 = res.text("error")
+                }
+            }
+        }
+        answered := refusalCount < regions.length
+        if first401 != "" && !answered {
+            return Json { ok: false, status: 401, error: first401 }
+        }
+        return Json {
+            ok: true,
+            rows: allRows,
+            unreadRegions,
+            refusedError: answered ? "" : first403
+        }
+    }
+
+    domainSummaries := () => {
+        return perRegionByKind("domains", "")
+    }
+
+    domainBundle := (region: string, name: string) => {
+        enc := encodeUrlComponent(name)
+        detailRes := callApi(region, "/v4/domains/" + enc, Json {})
+        if !detailRes.flag("ok") {
+            return Json { ok: false, status: detailRes.num("status"), error: detailRes.text("error") }
+        }
+        var bundle = Json { region, detail: detailRes.get("body") }
+
+        trackRes := callApi(region, "/v3/domains/" + enc + "/tracking", Json {})
+        if trackRes.flag("ok") {
+            tbody := trackRes.get("body")
+            if tbody.kind() == "object" && tbody.get("tracking").kind() == "object" {
+                bundle = bundle.set("tracking", tbody.get("tracking"))
+            }
+        }
+
+        poolRes := callApi(region, "/v3/ips/domain/" + enc, Json {})
+        if poolRes.flag("ok") {
+            pbody := poolRes.get("body")
+            extra := pbody.kind() == "object" ? pbody.get("extra_dedicated_ips") : Json {}
+            poolId := extra.kind() == "object" ? extra.text("pool_id") : ""
+            bundle = bundle.set("ipPoolId", jsonValue(poolId))
+        } else if poolRes.num("status") == 404 {
+            bundle = bundle.set("ipPoolId", jsonValue(""))
+        }
+
+        return Json { ok: true, bundle }
+    }
+
+    domainWebhooks := (accountId: string, region: string, domain: string) => {
+        path := "/v3/domains/" + encodeUrlComponent(domain) + "/webhooks"
+        res := callApi(region, path, Json {})
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        webhooks := body.kind() == "object" ? body.get("webhooks") : jsonValue(null)
+        if !webhooks.exists() || webhooks.kind() == "missing" || webhooks.kind() == "array" {
+            errObj := listPageError("Mailgun", path, "webhooks", webhooks, body)
+            return Json { ok: false, status: 0, error: errObj.errorMessage() }
+        }
+        grouped := groupWebhooks(webhooks.kind() == "object" ? webhooks : Json {})
+        var out: Json[] = []
+        for g in grouped {
+            var evs: string[] = []
+            for e in g.rows("events") { evs.push(e.asText()) }
+            out.push(mapWebhook(accountId, region, domain, g.text("url"), evs))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    domainCredentials := (accountId: string, region: string, domain: string) => {
+        res := listSkip(
+            ctx,
+            http,
+            region,
+            "/v3/domains/" + encodeUrlComponent(domain) + "/credentials",
+            Json { maxItems: maxCredentialsPerDomain() }
+        )
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for c in res.rows("items") {
+            out.push(mapCredential(accountId, region, domain, c))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fanOutDomains := (
+        domains: Json[],
+        typeId: string,
+        accountId: string,
+        mode: string
+    ) => {
+        order := domains.length > domainReadsPerPoll() ? rotatedByClock(domains) : domains
+        var rows: Json[] = []
+        var unread: Json[] = []
+        var started = 0
+        var throttled = false
+
+        for summary in order {
+            turn := started
+            started = started + 1
+            part := unreadDomainPart(typeId, accountId, summary)
+            if (throttled || turn >= domainReadsPerPoll()) && reportUnreadListPart(part) {
+                unread.push(summary)
+                continue
+            }
+            dom := summary.get("domain")
+            domName := dom.kind() == "object" ? dom.text("name") : ""
+            rg := summary.text("region")
+            var res = Json { ok: false, status: 0, error: "" }
+            if mode == "bundles" {
+                bRes := domainBundle(rg, domName)
+                res = bRes.flag("ok") ? Json { ok: true, items: [bRes.get("bundle")] } : bRes
+            } else if mode == "webhooks" {
+                res = domainWebhooks(accountId, rg, domName)
+            } else if mode == "credentials" {
+                res = domainCredentials(accountId, rg, domName)
+            }
+            if res.flag("ok") {
+                for item in res.rows("items") { rows.push(item) }
+                continue
+            }
+            st := res.num("status")
+            if st == 404 { continue }
+            if st == 400 || st == 403 {
+                if !reportUnreadListPart(part) {
+                    return Json { ok: false, status: st, error: res.text("error") }
+                }
+                unread.push(summary)
+                continue
+            }
+            if st == 429 && reportUnreadListPart(part) {
+                throttled = true
+                unread.push(summary)
+                continue
+            }
+            return Json { ok: false, status: st, error: res.text("error") }
+        }
+        return Json { ok: true, rows, unread }
+    }
+
+    loadDomainsCached := (typeId: string, accountId: string) => {
+        if hasDomainCache && now() - domainCacheAt < cacheMs() {
+            return Json { ok: true, data: domainCacheVal }
+        }
+        summaries := domainSummaries()
+        if !summaries.flag("ok") { return summaries }
+        fanRes := fanOutDomains(summaries.rows("rows"), typeId, accountId, "bundles")
+        if !fanRes.flag("ok") { return fanRes }
+        data := Json {
+            summaries,
+            bundles: fanRes.get("rows"),
+            unread: fanRes.get("unread")
+        }
+        domainCacheVal = data
+        domainCacheAt = now()
+        hasDomainCache = true
+        return Json { ok: true, data }
+    }
+
+    readDomains := (typeId: string, accountId: string) => {
+        cachedRes := loadDomainsCached(typeId, accountId)
+        if !cachedRes.flag("ok") { return cachedRes }
+        data := cachedRes.get("data")
+        rowsCheck := rowsOfRead(typeId, accountId, data.get("summaries"))
+        if !rowsCheck.flag("ok") { return rowsCheck }
+
+        var allReported = true
+        for s in data.rows("unread") {
+            if !reportUnreadListPart(unreadDomainPart(typeId, accountId, s)) {
+                allReported = false
+                break
+            }
+        }
+        if !allReported {
+            invalidateCache()
+            freshRes := loadDomainsCached(typeId, accountId)
+            if !freshRes.flag("ok") { return freshRes }
+            return Json { ok: true, bundles: freshRes.get("data").get("bundles") }
+        }
+        return Json { ok: true, bundles: data.get("bundles") }
+    }
+
+    fetchPools := () => {
+        path := "/v3/ip_pools"
+        res := callApi(home, path, Json {})
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        page := requireListPage(body, "Mailgun", path, "ip_pools")
+        if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+        return Json { ok: true, items: page.get("items") }
+    }
+
+    fetchIps := () => {
+        path := "/v3/ips"
+        res := callApi(home, path, Json {})
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        if body.kind() == "object" && body.rows("details").length > 0 {
+            return Json { ok: true, items: body.get("details") }
+        }
+        page := requireListPage(body, "Mailgun", path, "items")
+        if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+        var out: Json[] = []
+        for ip in page.rows("items") {
+            out.push(Json { ip: ip.asText() })
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchSubaccounts := () => {
+        return listSkip(ctx, http, home, "/v5/accounts/subaccounts", Json {
+            pageSize: 1000,
+            key: "subaccounts"
+        })
+    }
+
+    fetchMonthlyLimit := (subaccountId: string) => {
+        path := subaccountId != ""
+            ? "/v5/accounts/subaccounts/" + encodeUrlComponent(subaccountId) + "/limit/custom/monthly"
+            : "/v5/accounts/limit/custom/monthly"
+        res := callApi(home, path, Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, limit: null }
+            }
+            return res
+        }
+        return Json { ok: true, limit: res.get("body") }
+    }
+
+    loadAccount := (accountId: string) => {
+        domRes := domainSummaries()
+        if !domRes.flag("ok") { return domRes }
+        domRows := domRes.rows("rows")
+        limitRes := fetchMonthlyLimit("")
+        limitObj := limitRes.flag("ok") ? limitRes.get("limit") : jsonValue(null)
+
+        var upperRegions: string[] = []
+        for r in regions { upperRegions.push(toUpper(r)) }
+        var fields = Json {
+            name: "Mailgun account",
+            regions: join(upperRegions, ", "),
+            domainCount: domRows.length
+        }
+        if limitObj.kind() == "object" {
+            if limitObj.get("limit").kind() == "number" {
+                fields = fields.set("monthlyLimit", limitObj.get("limit"))
+            }
+            if limitObj.get("current").kind() == "number" {
+                fields = fields.set("monthlySent", limitObj.get("current"))
+            }
+            if limitObj.text("period") != "" {
+                fields = fields.set("limitPeriod", jsonValue(limitObj.text("period")))
+            }
+        }
+        at := isoFromMillis(now())
+        return Json {
+            ok: true,
+            instance: Json {
+                id: accountId + ":mailgun-account:account",
+                pluginId: "mailgun",
+                resourceTypeId: "mailgun-account",
+                accountId,
+                displayName: "Mailgun account",
+                fields,
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: "account",
+                createdAt: at,
+                updatedAt: at
+            }
+        }
+    }
+
+    handleScopedListResult := (res: Json) => {
+        if res.flag("ok") { return res }
+        st := res.num("status")
+        if st == 404 { return Json { ok: true, items: [] } }
+        if st == 403 { return keepRowsOfRefusedType(res.text("error")) }
+        return res
+    }
+
+    perDomainList := (typeId: string, accountId: string, mode: string) => {
+        domRes := domainSummaries()
+        checked := rowsOfRead(typeId, accountId, domRes)
+        if !checked.flag("ok") { return checked }
+        fanRes := fanOutDomains(checked.rows("items"), typeId, accountId, mode)
+        if !fanRes.flag("ok") { return fanRes }
+        return Json { ok: true, items: fanRes.get("rows") }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "mailgun-account" {
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return accRes }
+            return Json { ok: true, items: [accRes.get("instance")] }
+        }
+        if typeId == "mailgun-domain" {
+            domRes := readDomains(typeId, accountId)
+            if !domRes.flag("ok") { return domRes }
+            var out: Json[] = []
+            for b in domRes.rows("bundles") { out.push(mapDomain(accountId, b)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "mailgun-dns-record" {
+            domRes := readDomains(typeId, accountId)
+            if !domRes.flag("ok") { return domRes }
+            var out: Json[] = []
+            for b in domRes.rows("bundles") {
+                for rec in mapDnsRecords(accountId, b) { out.push(rec) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "mailgun-api-key" {
+            path := "/v1/keys"
+            res := callApi(home, path, Json {})
+            if !res.flag("ok") { return handleScopedListResult(res) }
+            page := requireListPage(res.get("body"), "Mailgun", path, "items")
+            if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+            var out: Json[] = []
+            for k in page.rows("items") { out.push(mapKey(accountId, k)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "mailgun-webhook" {
+            return perDomainList(typeId, accountId, "webhooks")
+        }
+        if typeId == "mailgun-account-webhook" {
+            path := "/v1/webhooks"
+            res := callApi(home, path, Json {})
+            if !res.flag("ok") { return handleScopedListResult(res) }
+            page := requireListPage(res.get("body"), "Mailgun", path, "webhooks")
+            if !page.flag("ok") { return Json { ok: false, status: 0, error: page.text("error") } }
+            var out: Json[] = []
+            for w in page.rows("items") { out.push(mapAccountWebhook(accountId, w)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "mailgun-route" {
+            readRes := perRegionByKind("routes", accountId)
+            return rowsOfRead(typeId, accountId, readRes)
+        }
+        if typeId == "mailgun-mailing-list" {
+            readRes := perRegionByKind("lists", accountId)
+            return rowsOfRead(typeId, accountId, readRes)
+        }
+        if typeId == "mailgun-smtp-credential" {
+            return perDomainList(typeId, accountId, "credentials")
+        }
+        if typeId == "mailgun-ip-pool" {
+            pRes := fetchPools()
+            if !pRes.flag("ok") { return handleScopedListResult(pRes) }
+            var out: Json[] = []
+            for p in pRes.rows("items") { out.push(mapIpPool(accountId, p)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "mailgun-ip" {
+            ipsRes := fetchIps()
+            if !ipsRes.flag("ok") { return handleScopedListResult(ipsRes) }
+            poolsRes := fetchPools()
+            var pools: Json[] = []
+            if poolsRes.flag("ok") {
+                pools = poolsRes.rows("items")
+            } else if !isUnavailableStatus(poolsRes.num("status")) {
+                return handleScopedListResult(poolsRes)
+            }
+            var out: Json[] = []
+            for ipObj in ipsRes.rows("items") {
+                addr := ipObj.text("ip")
+                var poolIds: string[] = []
+                for p in pools {
+                    var hasIp = false
+                    for pIp in p.rows("ips") {
+                        if pIp.asText() == addr { hasIp = true; break }
+                    }
+                    if hasIp { poolIds.push(p.text("pool_id")) }
+                }
+                out.push(mapIp(accountId, ipObj, poolIds))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "mailgun-tag" {
+            readRes := perRegionByKind("tags", accountId)
+            return rowsOfRead(typeId, accountId, readRes)
+        }
+        if typeId == "mailgun-subaccount" {
+            sRes := fetchSubaccounts()
+            if !sRes.flag("ok") { return handleScopedListResult(sRes) }
+            var out: Json[] = []
+            for s in sRes.rows("items") { out.push(mapSubaccount(accountId, s, jsonValue(null))) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Mailgun plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resId: string, accountId: string) => {
+        ext := externalIdOf(resId)
+        sp := splitRegion(ext)
+        region := sp.text("region")
+        rest := sp.text("rest")
+
+        if typeId == "mailgun-account" {
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return accRes }
+            endMs := now()
+            timeRange := Json { startMs: endMs - 30 * dayMs(), endMs }
+            var allItems: Json[] = []
+            var anyOk = false
+            for rg in regions {
+                mRes := queryMetrics(ctx, http, rg, timeRange, "")
+                if mRes.flag("ok") {
+                    anyOk = true
+                    for it in mRes.rows("items") { allItems.push(it) }
+                }
+            }
+            var inst = accRes.get("instance")
+            if anyOk {
+                var extras = Json {}
+                extras = extras.set(statsKey(), metricTotals(allItems))
+                inst = stashOutputs(inst, extras)
+            }
+            return Json { ok: true, instance: inst }
+        }
+        if typeId == "mailgun-domain" {
+            bRes := domainBundle(region, rest)
+            if !bRes.flag("ok") { return bRes }
+            enc := encodeUrlComponent(rest)
+            endMs := now()
+            mRes := queryMetrics(ctx, http, region, Json { startMs: endMs - 30 * dayMs(), endMs }, rest)
+            qRes := callApi(region, "/v3/domains/" + enc + "/sending_queues", Json {})
+
+            var supp = Json {}
+            var hasSupp = false
+            for l in suppressionLists() {
+                lId := l.text("id")
+                sRes := callApi(region, "/v3/" + enc + "/" + lId, Json { query: Json { limit: 50 } })
+                if sRes.flag("ok") && sRes.get("body").kind() == "object" && sRes.get("body").get("items").kind() == "array" {
+                    supp = supp.set(lId, sRes.get("body").get("items"))
+                    hasSupp = true
+                }
+            }
+
+            var extras = Json {}
+            if mRes.flag("ok") {
+                extras = extras.set(statsKey(), metricTotals(mRes.rows("items")))
+            }
+            if qRes.flag("ok") && qRes.get("body").present() {
+                extras = extras.set(queuesKey(), qRes.get("body"))
+            }
+            if hasSupp {
+                extras = extras.set(suppressionsKey(), supp)
+            }
+            return Json { ok: true, instance: stashOutputs(mapDomain(accountId, bRes.get("bundle")), extras) }
+        }
+        if typeId == "mailgun-mailing-list" {
+            enc := encodeUrlComponent(rest)
+            res := callApi(region, "/v3/lists/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            listObj := body.kind() == "object" && body.get("list").kind() == "object"
+                ? body.get("list")
+                : Json { address: rest }
+            memRes := callApi(region, "/v3/lists/" + enc + "/members/pages", Json { query: Json { limit: 100 } })
+            var inst = mapList(accountId, region, listObj)
+            if memRes.flag("ok") && memRes.get("body").kind() == "object" && memRes.get("body").get("items").kind() == "array" {
+                var memRows: Json[] = []
+                for m in memRes.get("body").rows("items") {
+                    var row = Json {}
+                    if m.get("address").present() { row = row.set("address", m.get("address")) }
+                    if m.get("name").present() { row = row.set("name", m.get("name")) }
+                    if m.get("subscribed").present() { row = row.set("subscribed", m.get("subscribed")) }
+                    memRows.push(row)
+                }
+                var extras = Json {}
+                extras = extras.set(membersKey(), jsonValue(memRows))
+                inst = stashOutputs(inst, extras)
+            }
+            return Json { ok: true, instance: inst }
+        }
+        if typeId == "mailgun-route" {
+            res := callApi(region, "/v3/routes/" + encodeUrlComponent(rest), Json {})
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            routeObj := body.kind() == "object" && body.get("route").kind() == "object" ? body.get("route") : Json {}
+            return Json { ok: true, instance: mapRoute(accountId, region, routeObj) }
+        }
+        if typeId == "mailgun-ip-pool" {
+            res := callApi(home, "/v3/ip_pools/" + encodeUrlComponent(ext), Json {})
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            p := body.kind() == "object" && body.get("ip_pool").kind() == "object" ? body.get("ip_pool") : body
+            pWithId := p.kind() == "object" && p.text("pool_id") == "" ? p.set("pool_id", jsonValue(ext)) : p
+            var inPool: string[] = []
+            if pWithId.kind() == "object" {
+                for ip in pWithId.rows("ips") { inPool.push(ip.asText()) }
+            }
+            ipsRes := fetchIps()
+            var availableIps: string[] = []
+            if ipsRes.flag("ok") {
+                for iObj in ipsRes.rows("items") {
+                    isNotDedicated := iObj.get("dedicated").kind() == "boolean" && !iObj.flag("dedicated")
+                    addr := iObj.text("ip")
+                    if !isNotDedicated && addr != "" && !includes(inPool, addr) {
+                        availableIps.push(addr)
+                    }
+                }
+            }
+            domRes := domainSummaries()
+            var homeDomains: string[] = []
+            if domRes.flag("ok") {
+                for d in domRes.rows("rows") {
+                    if d.text("region") == home {
+                        dn := d.get("domain").text("name")
+                        if dn != "" { homeDomains.push(dn) }
+                    }
+                }
+            }
+            var extras = Json {}
+            extras = extras.set(availableIpsKey(), jsonValue(availableIps))
+            extras = extras.set(domainsKey(), jsonValue(homeDomains))
+            return Json { ok: true, instance: stashOutputs(mapIpPool(accountId, pWithId), extras) }
+        }
+        if typeId == "mailgun-subaccount" {
+            res := callApi(home, "/v5/accounts/subaccounts/" + encodeUrlComponent(ext), Json {})
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            sub := body.kind() == "object" && body.get("subaccount").kind() == "object"
+                ? body.get("subaccount")
+                : Json { id: ext }
+            limitRes := fetchMonthlyLimit(ext)
+            limitObj := limitRes.flag("ok") ? limitRes.get("limit") : jsonValue(null)
+            return Json { ok: true, instance: mapSubaccount(accountId, sub, limitObj) }
+        }
+        if typeId == "mailgun-webhook" || typeId == "mailgun-smtp-credential" || typeId == "mailgun-dns-record" {
+            slash := indexOf(rest, "/")
+            domain := slash > 0 ? substring(rest, 0, slash) : ""
+            if domain == "" {
+                return Json { ok: false, status: 404, error: notFoundMessage(typeId, resId) }
+            }
+            var children: Json[] = []
+            if typeId == "mailgun-webhook" {
+                wRes := domainWebhooks(accountId, region, domain)
+                if !wRes.flag("ok") { return wRes }
+                children = wRes.rows("items")
+            } else if typeId == "mailgun-smtp-credential" {
+                cRes := domainCredentials(accountId, region, domain)
+                if !cRes.flag("ok") { return cRes }
+                children = cRes.rows("items")
+            } else {
+                bRes := domainBundle(region, domain)
+                if !bRes.flag("ok") { return bRes }
+                children = mapDnsRecords(accountId, bRes.get("bundle"))
+            }
+            for ch in children {
+                if ch.text("externalId") == ext {
+                    return Json { ok: true, instance: ch }
+                }
+            }
+            return Json { ok: false, status: 404, error: notFoundMessage(typeId, resId) }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resId || item.text("externalId") == ext {
+                return Json { ok: true, instance: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: notFoundMessage(typeId, resId) }
+    }
+
+    regionField := () => {
+        var opts: Json[] = []
+        for r in regions {
+            opts.push(Json {
+                id: r,
+                label: r == "us" ? "US" : "EU",
+                description: r == "us" ? "api.mailgun.net" : "api.eu.mailgun.net (data stays in the EU)"
+            })
+        }
+        return Json {
+            key: "region",
+            label: "Region",
+            kind: "select",
+            required: true,
+            defaultValue: home,
+            options: opts
+        }
+    }
+
+    domainOptions := () => {
+        domRes := domainSummaries()
+        var opts: Json[] = []
+        if !domRes.flag("ok") { return opts }
+        for entry in domRes.rows("rows") {
+            rg := entry.text("region")
+            d := entry.get("domain")
+            name := d.kind() == "object" ? d.text("name") : ""
+            st := d.kind() == "object" ? d.text("state") : ""
+            opts.push(Json {
+                id: rg + "/" + name,
+                label: name,
+                description: toUpper(rg) + ", " + st
+            })
+        }
+        return opts
+    }
+
+    pickedDomain := (fields: Json, parentResourceId: string) => {
+        raw := parentResourceId != "" ? externalIdOf(parentResourceId) : trimmedField(fields, "domain")
+        if raw == "" {
+            return Json { ok: false, error: "Mailgun plugin: pick a domain" }
+        }
+        sp := splitRegion(raw)
+        return Json { ok: true, region: sp.text("region"), domain: sp.text("rest") }
+    }
+
+    regionOf := (fields: Json) => {
+        r := trimmedField(fields, "region")
+        return r == "eu" || r == "us" ? r : home
+    }
+
+    setMonthlyLimit := (rawValue: string, subaccountId: string) => {
+        path := subaccountId != ""
+            ? "/v5/accounts/subaccounts/" + encodeUrlComponent(subaccountId) + "/limit/custom/monthly"
+            : "/v5/accounts/limit/custom/monthly"
+        cleaned := trim(rawValue) != "" ? trim(rawValue) : "0"
+        n := parseNumber(cleaned)
+        if !finite(n) || n < 0 {
+            return Json { ok: false, error: "Mailgun plugin: the limit must be a number of zero or more" }
+        }
+        if n == 0 {
+            res := callApi(home, path, Json { method: "DELETE" })
+            if !res.flag("ok") && res.num("status") != 404 { return res }
+            return Json { ok: true }
+        }
+        return callApi(home, path, Json { method: "PUT", query: Json { limit: floor(n) } })
+    }
+
+    // ---- Exported client methods & capabilities ----
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("instance"))
+    }
+
+    resolveOutputFn := (typeId: string, resId: string, outputKey: string, accountId: string) => {
+        if typeId == "mailgun-account" && outputKey == "webhookSigningKey" {
+            res := callApi(home, "/v5/accounts/http_signing_key", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            key := res.get("body").kind() == "object" ? res.get("body").text("http_signing_key") : ""
+            if key == "" {
+                return ClientReply.Err("Mailgun plugin: the account has no webhook signing key", 0)
+            }
+            return ClientReply.Ok(jsonValue(key))
+        }
+        rRes := getResourceInternal(typeId, resId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        inst := rRes.get("instance")
+        outputs := inst.get("resolvedOutputs")
+        if outputs.kind() == "object" && outputs.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        fields := inst.get("fields")
+        if fields.kind() == "object" && fields.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(fields.text(outputKey)))
+        }
+        return ClientReply.Err("Mailgun plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRangeArg := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        timeRange := rangeOrDefault(timeRangeArg)
+        if resourceTypeId == "mailgun-account" {
+            var allItems: Json[] = []
+            for rg in regions {
+                mRes := queryMetrics(ctx, http, rg, timeRange, "")
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                for it in mRes.rows("items") { allItems.push(it) }
+            }
+            return ClientReply.Ok(jsonValue(seriesFromItems(allItems)))
+        }
+        if resourceTypeId == "mailgun-domain" {
+            sp := splitRegion(externalIdOf(resId))
+            mRes := queryMetrics(ctx, http, sp.text("region"), timeRange, sp.text("rest"))
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            return ClientReply.Ok(jsonValue(seriesFromItems(mRes.rows("items"))))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if resourceTypeId == "mailgun-account" {
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return ClientReply.Err(accRes.text("error"), accRes.num("status")) }
+            fields := accRes.get("instance").get("fields")
+            limit := fields.get("monthlyLimit").kind() == "number" ? fields.num("monthlyLimit") : 0
+            sent := fields.get("monthlySent").kind() == "number" ? fields.num("monthlySent") : 0
+            variant := limit > 0
+                ? (sent >= limit ? "status-error" : (sent / limit >= 0.75 ? "status-degraded" : "status-healthy"))
+                : "default"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Domains", value: "" + fields.num("domainCount") },
+                Json {
+                    label: "Monthly limit",
+                    value: limit > 0 ? "" + round((sent / limit) * 100) + "%" : "None",
+                    variant
+                }
+            ]))
+        }
+        if resourceTypeId == "mailgun-domain" {
+            sp := splitRegion(externalIdOf(resId))
+            endMs := now()
+            mRes := queryMetrics(ctx, http, sp.text("region"), Json { startMs: endMs - 30 * dayMs(), endMs }, sp.text("rest"))
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            t := metricTotals(mRes.rows("items"))
+            deliv := t.get("delivered_count").kind() == "number" ? t.num("delivered_count") : 0
+            failed := t.get("permanent_failed_count").kind() == "number" ? t.num("permanent_failed_count") : 0
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Delivered (30d)", value: numberText(deliv, "en-US", "", -1, -1) },
+                Json { label: "Failed (30d)", value: numberText(failed, "en-US", "", -1, -1) }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        limitRes := fetchMonthlyLimit("")
+        if !limitRes.flag("ok") {
+            st := limitRes.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Err("This Mailgun API key cannot read the custom sending limit.", st)
+            }
+            return ClientReply.Err(limitRes.text("error"), st)
+        }
+        limitObj := limitRes.get("limit")
+        if limitObj.kind() != "object" || limitObj.get("limit").kind() != "number" || limitObj.num("limit") <= 0 {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                id: "custom-monthly-limit",
+                service: "Sending",
+                name: "Messages this month (custom limit)",
+                limit: limitObj.num("limit"),
+                used: limitObj.get("current").kind() == "number" ? limitObj.num("current") : 0,
+                unit: "messages",
+                adjustable: true
+            }
+        ]))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        if typeId == "mailgun-domain" {
+            pRes := fetchPools()
+            var pools: Json[] = []
+            if pRes.flag("ok") { pools = pRes.rows("items") }
+            var fields: Json[] = [
+                textField("name", "Domain", Json {
+                    required: true,
+                    placeholder: "mg.example.com",
+                    description: "A subdomain such as mg.example.com keeps Mailgun's MX records off your main domain."
+                }),
+                regionField(),
+                toggleField("automaticSenderSecurity", "Automatic sender security", true, "Mailgun manages and rotates the DKIM key through a CNAME."),
+                Json {
+                    key: "dkimKeySize",
+                    label: "DKIM key size",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "2048",
+                    options: [
+                        Json { id: "2048", label: "2048 bits" },
+                        Json { id: "1024", label: "1024 bits", description: "Only for DNS providers that cannot hold a 2048-bit TXT record." }
+                    ]
+                },
+                Json {
+                    key: "spamAction",
+                    label: "Inbound spam action",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "disabled",
+                    options: [
+                        Json { id: "disabled", label: "Do nothing" },
+                        Json { id: "tag", label: "Tag as spam" },
+                        Json { id: "block", label: "Block" }
+                    ]
+                },
+                Json {
+                    key: "webScheme",
+                    label: "Tracking scheme",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "https",
+                    options: [
+                        Json { id: "https", label: "HTTPS" },
+                        Json { id: "http", label: "HTTP" }
+                    ]
+                },
+                toggleField("wildcard", "Accept mail for subdomains", false, "")
+            ]
+            if pools.length > 0 {
+                var poolOpts: Json[] = [Json { id: "", label: "Shared IPs" }]
+                for p in pools {
+                    var ipList: string[] = []
+                    for ip in p.rows("ips") { ipList.push(ip.asText()) }
+                    poolOpts.push(Json {
+                        id: p.text("pool_id"),
+                        label: p.text("name"),
+                        description: join(ipList, ", ")
+                    })
+                }
+                fields.push(Json {
+                    key: "poolId",
+                    label: "Dedicated IP pool",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "",
+                    options: poolOpts
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "mailgun-api-key" {
+            opts := domainOptions()
+            var domField = Json {
+                key: "domain",
+                label: "Domain",
+                kind: "select",
+                required: false,
+                showWhen: Json { fieldKey: "kind", fieldValue: "domain" },
+                options: opts
+            }
+            if opts.length > 0 { domField = domField.set("defaultValue", jsonValue(opts[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "kind",
+                        label: "Kind",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "domain",
+                        options: [
+                            Json { id: "domain", label: "Domain sending key", description: "Can only send mail for one domain." },
+                            Json { id: "user", label: "Account key", description: "Manages the account with the role you pick." }
+                        ]
+                    },
+                    domField,
+                    Json {
+                        key: "role",
+                        label: "Role",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "developer",
+                        showWhen: Json { fieldKey: "kind", fieldValue: "user" },
+                        description: "Roles other than admin need a plan with role-based access control.",
+                        options: [
+                            Json { id: "admin", label: "Admin", description: "Everything." },
+                            Json { id: "developer", label: "Developer", description: "Technical endpoints, read keys." },
+                            Json { id: "basic", label: "Basic" }
+                        ]
+                    },
+                    textField("description", "Description", Json { required: true }),
+                    Json {
+                        key: "expiration",
+                        label: "Expires after (seconds)",
+                        kind: "number",
+                        required: false,
+                        minValue: 0,
+                        description: "Optional. Blank never expires."
+                    }
+                ]
+            })
+        }
+
+        if typeId == "mailgun-webhook" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                opts := domainOptions()
+                var domField = Json {
+                    key: "domain",
+                    label: "Domain",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                }
+                if opts.length > 0 { domField = domField.set("defaultValue", jsonValue(opts[0].text("id"))) }
+                fields.push(domField)
+            }
+            fields.push(textField("url", "URL", Json { required: true, placeholder: "https://example.com/mailgun/events" }))
+            for spec in webhookEvents() {
+                ev := spec.text("event")
+                defOn := ev == "delivered" || ev == "permanent_fail" || ev == "complained"
+                fields.push(toggleField(eventFieldKey(ev), spec.text("label"), defOn, ""))
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "mailgun-account-webhook" {
+            var fields: Json[] = [
+                textField("url", "URL", Json { required: true, placeholder: "https://example.com/mailgun/events" }),
+                textField("description", "Description", Json {})
+            ]
+            for spec in webhookEvents() {
+                ev := spec.text("event")
+                defOn := ev == "delivered" || ev == "permanent_fail" || ev == "complained"
+                fields.push(toggleField(eventFieldKey(ev), spec.text("label"), defOn, ""))
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "mailgun-route" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    regionField(),
+                    textField("description", "Description", Json {}),
+                    textField("expression", "Filter expression", Json {
+                        required: true,
+                        placeholder: "match_recipient(\".*@mg.example.com\")",
+                        description: "match_recipient, match_header or catch_all()."
+                    }),
+                    textField("actions", "Actions", Json {
+                        required: true,
+                        multiline: true,
+                        placeholder: "forward(\"https://example.com/inbound\")\nstop()",
+                        description: "One per line: forward(...), store(notify=\"...\"), stop()."
+                    }),
+                    Json {
+                        key: "priority",
+                        label: "Priority",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "0",
+                        minValue: 0
+                    }
+                ]
+            })
+        }
+
+        if typeId == "mailgun-mailing-list" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    regionField(),
+                    textField("address", "Address", Json { required: true, placeholder: "team@mg.example.com" }),
+                    textField("name", "Name", Json {}),
+                    textField("description", "Description", Json {}),
+                    Json {
+                        key: "accessLevel",
+                        label: "Who can post",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "readonly",
+                        options: [
+                            Json { id: "readonly", label: "Only through the API" },
+                            Json { id: "members", label: "Members" },
+                            Json { id: "everyone", label: "Everyone" }
+                        ]
+                    },
+                    Json {
+                        key: "replyPreference",
+                        label: "Replies go to",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "list",
+                        options: [
+                            Json { id: "list", label: "The list" },
+                            Json { id: "sender", label: "The sender" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "mailgun-smtp-credential" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                opts := domainOptions()
+                var domField = Json {
+                    key: "domain",
+                    label: "Domain",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                }
+                if opts.length > 0 { domField = domField.set("defaultValue", jsonValue(opts[0].text("id"))) }
+                fields.push(domField)
+            }
+            fields.push(textField("login", "Login", Json {
+                required: true,
+                placeholder: "postmaster",
+                description: "The part before @; Mailgun adds the domain."
+            }))
+            fields.push(Json {
+                key: "password",
+                label: "Password",
+                kind: "password",
+                required: true,
+                description: "5 to 32 characters."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "mailgun-ip-pool" {
+            ipsRes := fetchIps()
+            var ips: Json[] = []
+            if ipsRes.flag("ok") { ips = ipsRes.rows("items") }
+            var ipOpts: Json[] = [Json { id: "", label: "None for now" }]
+            for iObj in ips {
+                isNotDedicated := iObj.get("dedicated").kind() == "boolean" && !iObj.flag("dedicated")
+                if !isNotDedicated {
+                    addr := iObj.text("ip")
+                    ipOpts.push(Json { id: addr, label: addr })
+                }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    textField("name", "Name", Json { required: true }),
+                    textField("description", "Description", Json { required: true }),
+                    Json {
+                        key: "ip",
+                        label: "First IP",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        options: ipOpts
+                    }
+                ]
+            })
+        }
+
+        if typeId == "mailgun-subaccount" {
+            return ClientReply.Ok(Json { fields: [textField("name", "Name", Json { required: true })] })
+        }
+
+        return ClientReply.Err("Mailgun plugin: \"" + typeId + "\" cannot be created from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+        invalidateCache()
+
+        if typeId == "mailgun-domain" {
+            region := regionOf(fields)
+            name := toLower(trimmedField(fields, "name"))
+            autoSec := parseBoolField(fields, "automaticSenderSecurity")
+            var form = Json {
+                name,
+                use_automatic_sender_security: autoSec.kind() == "boolean" ? autoSec.asBool() : true
+            }
+            if trimmedField(fields, "dkimKeySize") != "" { form = form.set("dkim_key_size", jsonValue(trimmedField(fields, "dkimKeySize"))) }
+            if trimmedField(fields, "spamAction") != "" { form = form.set("spam_action", jsonValue(trimmedField(fields, "spamAction"))) }
+            if trimmedField(fields, "webScheme") != "" { form = form.set("web_scheme", jsonValue(trimmedField(fields, "webScheme"))) }
+            wc := parseBoolField(fields, "wildcard")
+            if wc.kind() == "boolean" { form = form.set("wildcard", wc) }
+            if trimmedField(fields, "poolId") != "" { form = form.set("pool_id", jsonValue(trimmedField(fields, "poolId"))) }
+            cRes := callApi(region, "/v4/domains", Json { form })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            bRes := domainBundle(region, name)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            return ClientReply.Ok(mapDomain(accountId, bRes.get("bundle")))
+        }
+
+        if typeId == "mailgun-api-key" {
+            kind := trimmedField(fields, "kind") != "" ? trimmedField(fields, "kind") : "domain"
+            expiration := trimmedField(fields, "expiration")
+            var form = Json { kind, description: trimmedField(fields, "description") }
+            if expiration != "" {
+                expNum := parseNumber(expiration)
+                if finite(expNum) { form = form.set("expiration", jsonValue(expNum)) }
+            }
+            var region = home
+            if kind == "domain" {
+                picked := pickedDomain(fields, "")
+                if !picked.flag("ok") { return ClientReply.Err(picked.text("error"), 0) }
+                region = picked.text("region")
+                form = form.set("domain_name", jsonValue(picked.text("domain"))).set("role", jsonValue("sending"))
+            } else {
+                role := trimmedField(fields, "role") != "" ? trimmedField(fields, "role") : "developer"
+                form = form.set("role", jsonValue(role))
+            }
+            res := callApi(region, "/v1/keys", Json { form })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            keyObj := body.kind() == "object" && body.get("key").kind() == "object" ? body.get("key") : Json {}
+            return ClientReply.Ok(mapKey(accountId, keyObj))
+        }
+
+        if typeId == "mailgun-webhook" {
+            picked := pickedDomain(fields, parentResourceId)
+            if !picked.flag("ok") { return ClientReply.Err(picked.text("error"), 0) }
+            region := picked.text("region")
+            domain := picked.text("domain")
+            url := trimmedField(fields, "url")
+            if !testPattern("^https?://", "i", url) {
+                return ClientReply.Err("Mailgun plugin: the webhook URL must start with https://", 0)
+            }
+            events := eventsFrom(fields)
+            if events.length == 0 {
+                return ClientReply.Err("Mailgun plugin: pick at least one event", 0)
+            }
+            res := callApi(region, "/v4/domains/" + encodeUrlComponent(domain) + "/webhooks", Json {
+                form: Json { url, event_types: events }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapWebhook(accountId, region, domain, url, events))
+        }
+
+        if typeId == "mailgun-account-webhook" {
+            events := eventsFrom(fields)
+            if events.length == 0 {
+                return ClientReply.Err("Mailgun plugin: pick at least one event", 0)
+            }
+            url := trimmedField(fields, "url")
+            desc := trimmedField(fields, "description")
+            var form = Json { url, event_types: events }
+            if desc != "" { form = form.set("description", jsonValue(desc)) }
+            res := callApi(home, "/v1/webhooks", Json { form })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            wid := res.get("body").kind() == "object" ? res.get("body").text("webhook_id") : ""
+            return ClientReply.Ok(mapAccountWebhook(accountId, Json {
+                webhook_id: wid,
+                url,
+                description: desc,
+                event_types: events
+            }))
+        }
+
+        if typeId == "mailgun-route" {
+            region := regionOf(fields)
+            actions := parseActions(fields.text("actions"))
+            if actions.length == 0 {
+                return ClientReply.Err("Mailgun plugin: a route needs at least one action", 0)
+            }
+            prio := trimmedField(fields, "priority") != "" ? trimmedField(fields, "priority") : "0"
+            desc := trimmedField(fields, "description")
+            var form = Json {
+                priority: prio,
+                expression: trimmedField(fields, "expression"),
+                action: actions
+            }
+            if desc != "" { form = form.set("description", jsonValue(desc)) }
+            res := callApi(region, "/v3/routes", Json { form })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            routeObj := body.kind() == "object" && body.get("route").kind() == "object" ? body.get("route") : Json {}
+            return ClientReply.Ok(mapRoute(accountId, region, routeObj))
+        }
+
+        if typeId == "mailgun-mailing-list" {
+            region := regionOf(fields)
+            address := trimmedField(fields, "address")
+            var form = Json { address }
+            if trimmedField(fields, "name") != "" { form = form.set("name", jsonValue(trimmedField(fields, "name"))) }
+            if trimmedField(fields, "description") != "" { form = form.set("description", jsonValue(trimmedField(fields, "description"))) }
+            if trimmedField(fields, "accessLevel") != "" { form = form.set("access_level", jsonValue(trimmedField(fields, "accessLevel"))) }
+            if trimmedField(fields, "replyPreference") != "" { form = form.set("reply_preference", jsonValue(trimmedField(fields, "replyPreference"))) }
+            res := callApi(region, "/v3/lists", Json { form })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            listObj := body.kind() == "object" && body.get("list").kind() == "object" ? body.get("list") : Json { address }
+            return ClientReply.Ok(mapList(accountId, region, listObj))
+        }
+
+        if typeId == "mailgun-smtp-credential" {
+            picked := pickedDomain(fields, parentResourceId)
+            if !picked.flag("ok") { return ClientReply.Err(picked.text("error"), 0) }
+            region := picked.text("region")
+            domain := picked.text("domain")
+            login := trimmedField(fields, "login")
+            res := callApi(region, "/v3/domains/" + encodeUrlComponent(domain) + "/credentials", Json {
+                form: Json { login, password: fields.text("password") }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            full := contains(login, "@") ? login : login + "@" + domain
+            return ClientReply.Ok(mapCredential(accountId, region, domain, Json {
+                login: full,
+                created_at: isoFromMillis(now())
+            }))
+        }
+
+        if typeId == "mailgun-ip-pool" {
+            name := trimmedField(fields, "name")
+            var form = Json { name, description: trimmedField(fields, "description") }
+            if trimmedField(fields, "ip") != "" { form = form.set("ip", jsonValue(trimmedField(fields, "ip"))) }
+            res := callApi(home, "/v3/ip_pools", Json { form })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            pRes := fetchPools()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            for p in pRes.rows("items") {
+                if p.text("name") == name {
+                    return ClientReply.Ok(mapIpPool(accountId, p))
+                }
+            }
+            return ClientReply.Err("Mailgun plugin: the pool was created but could not be read back", 0)
+        }
+
+        if typeId == "mailgun-subaccount" {
+            res := callApi(home, "/v5/accounts/subaccounts", Json {
+                method: "POST",
+                query: Json { name: trimmedField(fields, "name") }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            sub := body.kind() == "object" && body.get("subaccount").kind() == "object" ? body.get("subaccount") : Json {}
+            return ClientReply.Ok(mapSubaccount(accountId, sub, jsonValue(null)))
+        }
+
+        return ClientReply.Err("Mailgun plugin: \"" + typeId + "\" cannot be created from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resId)
+        sp := splitRegion(ext)
+        region := sp.text("region")
+        rest := sp.text("rest")
+        invalidateCache()
+
+        if typeId == "mailgun-account" {
+            if fields.get("monthlyLimit").exists() {
+                setRes := setMonthlyLimit(fields.text("monthlyLimit"), "")
+                if !setRes.flag("ok") { return ClientReply.Err(setRes.text("error"), setRes.num("status")) }
+            }
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return ClientReply.Err(accRes.text("error"), accRes.num("status")) }
+            return ClientReply.Ok(accRes.get("instance"))
+        }
+
+        if typeId == "mailgun-subaccount" {
+            if fields.get("monthlyLimit").exists() {
+                setRes := setMonthlyLimit(fields.text("monthlyLimit"), ext)
+                if !setRes.flag("ok") { return ClientReply.Err(setRes.text("error"), setRes.num("status")) }
+            }
+            gRes := getResourceInternal(typeId, resId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("instance"))
+        }
+
+        if typeId == "mailgun-domain" {
+            enc := encodeUrlComponent(rest)
+            form := domainForm(fields)
+            if form.keys().length > 0 {
+                putRes := callApi(region, "/v4/domains/" + enc, Json { method: "PUT", form })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            }
+            trackingSpecs := [
+                Json { key: "trackOpens", kind: "open" },
+                Json { key: "trackClicks", kind: "click" },
+                Json { key: "trackUnsubscribes", kind: "unsubscribe" }
+            ]
+            var written = Json {}
+            for spec in trackingSpecs {
+                k := spec.text("key")
+                v := parseBoolField(fields, k)
+                if v.kind() != "boolean" { continue }
+                tRes := callApi(region, "/v3/domains/" + enc + "/tracking/" + spec.text("kind"), Json {
+                    method: "PUT",
+                    form: Json { active: v }
+                })
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                written = written.set(k, v)
+            }
+            gRes := getResourceInternal(typeId, resId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            updated := gRes.get("instance")
+            mergedFields := written.merge(updated.get("fields"))
+            return ClientReply.Ok(updated.set("fields", mergedFields))
+        }
+
+        if typeId == "mailgun-webhook" {
+            slash := indexOf(rest, "/")
+            domain := slash >= 0 ? substring(rest, 0, slash) : ""
+            url := slash >= 0 ? substring(rest, slash + 1, len(rest)) : rest
+            curRes := getResourceInternal(typeId, resId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            merged := curRes.get("instance").get("fields").merge(fields)
+            events := eventsFrom(merged)
+            if events.length == 0 {
+                return ClientReply.Err("Mailgun plugin: keep at least one event, or delete the webhook", 0)
+            }
+            putRes := callApi(region, "/v4/domains/" + encodeUrlComponent(domain) + "/webhooks", Json {
+                method: "PUT",
+                form: Json { url, event_types: events }
+            })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            return ClientReply.Ok(mapWebhook(accountId, region, domain, url, events))
+        }
+
+        if typeId == "mailgun-account-webhook" {
+            curRes := getResourceInternal(typeId, resId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            merged := curRes.get("instance").get("fields").merge(fields)
+            events := eventsFrom(merged)
+            if events.length == 0 {
+                return ClientReply.Err("Mailgun plugin: keep at least one event, or delete the webhook", 0)
+            }
+            putRes := callApi(home, "/v1/webhooks/" + encodeUrlComponent(ext), Json {
+                method: "PUT",
+                form: Json {
+                    url: trim(merged.text("url")),
+                    description: trim(merged.text("description")),
+                    event_types: events
+                }
+            })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            gRes := getResourceInternal(typeId, resId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("instance"))
+        }
+
+        if typeId == "mailgun-route" {
+            var form = Json {}
+            if fields.get("description").exists() { form = form.set("description", jsonValue(trimmedField(fields, "description"))) }
+            if fields.get("expression").exists() { form = form.set("expression", jsonValue(trimmedField(fields, "expression"))) }
+            if fields.get("priority").exists() && trimmedField(fields, "priority") != "" {
+                form = form.set("priority", jsonValue(trimmedField(fields, "priority")))
+            }
+            if fields.get("actions").exists() {
+                actions := parseActions(fields.text("actions"))
+                if actions.length == 0 {
+                    return ClientReply.Err("Mailgun plugin: a route needs at least one action", 0)
+                }
+                form = form.set("action", jsonValue(actions))
+            }
+            putRes := callApi(region, "/v3/routes/" + encodeUrlComponent(rest), Json { method: "PUT", form })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            body := putRes.get("body")
+            if body.kind() == "object" && body.get("route").kind() == "object" {
+                return ClientReply.Ok(mapRoute(accountId, region, body.get("route")))
+            }
+            gRes := getResourceInternal(typeId, resId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("instance"))
+        }
+
+        if typeId == "mailgun-mailing-list" {
+            var form = Json {}
+            if fields.get("name").exists() { form = form.set("name", jsonValue(trimmedField(fields, "name"))) }
+            if fields.get("description").exists() { form = form.set("description", jsonValue(trimmedField(fields, "description"))) }
+            if trimmedField(fields, "accessLevel") != "" { form = form.set("access_level", jsonValue(trimmedField(fields, "accessLevel"))) }
+            if trimmedField(fields, "replyPreference") != "" {
+                rp := trimmedField(fields, "replyPreference")
+                form = form.set("reply_preference", jsonValue(rp)).set("reply_reference", jsonValue(rp))
+            }
+            putRes := callApi(region, "/v3/lists/" + encodeUrlComponent(rest), Json { method: "PUT", form })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            gRes := getResourceInternal(typeId, resId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("instance"))
+        }
+
+        if typeId == "mailgun-smtp-credential" {
+            slash := indexOf(rest, "/")
+            domain := slash >= 0 ? substring(rest, 0, slash) : ""
+            login := slash >= 0 ? substring(rest, slash + 1, len(rest)) : rest
+            password := fields.text("password")
+            if password != "" {
+                atIdx := indexOf(login, "@")
+                spec := atIdx >= 0 ? substring(login, 0, atIdx) : login
+                putRes := callApi(
+                    region,
+                    "/v3/domains/" + encodeUrlComponent(domain) + "/credentials/" + encodeUrlComponent(spec),
+                    Json { method: "PUT", form: Json { password } }
+                )
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            }
+            return ClientReply.Ok(mapCredential(accountId, region, domain, Json { login }))
+        }
+
+        if typeId == "mailgun-ip-pool" {
+            var form = Json {}
+            if fields.get("name").exists() { form = form.set("name", jsonValue(trimmedField(fields, "name"))) }
+            if fields.get("description").exists() { form = form.set("description", jsonValue(trimmedField(fields, "description"))) }
+            patchRes := callApi(home, "/v3/ip_pools/" + encodeUrlComponent(ext), Json { method: "PATCH", form })
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            gRes := getResourceInternal(typeId, resId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("instance"))
+        }
+
+        if typeId == "mailgun-tag" {
+            desc := trimmedField(fields, "description")
+            putRes := callApi(region, "/v1/analytics/tags", Json {
+                method: "PUT",
+                json: Json { tag: rest, description: desc }
+            })
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            return ClientReply.Ok(mapTag(accountId, region, Json { tag: rest, description: desc }))
+        }
+
+        return ClientReply.Err("Mailgun plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resId: string, _accountId: string) => {
+        ext := externalIdOf(resId)
+        sp := splitRegion(ext)
+        region := sp.text("region")
+        rest := sp.text("rest")
+        invalidateCache()
+
+        if typeId == "mailgun-domain" {
+            res := callApi(region, "/v3/domains/" + encodeUrlComponent(rest), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-api-key" {
+            res := callApi(home, "/v1/keys/" + encodeUrlComponent(ext), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-webhook" {
+            slash := indexOf(rest, "/")
+            domain := slash >= 0 ? substring(rest, 0, slash) : ""
+            url := slash >= 0 ? substring(rest, slash + 1, len(rest)) : rest
+            res := callApi(region, "/v4/domains/" + encodeUrlComponent(domain) + "/webhooks", Json {
+                method: "DELETE",
+                query: Json { url }
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-account-webhook" {
+            res := callApi(home, "/v1/webhooks/" + encodeUrlComponent(ext), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-route" {
+            res := callApi(region, "/v3/routes/" + encodeUrlComponent(rest), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-mailing-list" {
+            res := callApi(region, "/v3/lists/" + encodeUrlComponent(rest), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-smtp-credential" {
+            slash := indexOf(rest, "/")
+            domain := slash >= 0 ? substring(rest, 0, slash) : ""
+            login := slash >= 0 ? substring(rest, slash + 1, len(rest)) : rest
+            atIdx := indexOf(login, "@")
+            spec := atIdx >= 0 ? substring(login, 0, atIdx) : login
+            res := callApi(
+                region,
+                "/v3/domains/" + encodeUrlComponent(domain) + "/credentials/" + encodeUrlComponent(spec),
+                Json { method: "DELETE" }
+            )
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-ip-pool" {
+            res := callApi(home, "/v3/ip_pools/" + encodeUrlComponent(ext), Json {
+                method: "DELETE",
+                query: Json { ip: "shared" }
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-tag" {
+            res := callApi(region, "/v1/analytics/tags", Json {
+                method: "DELETE",
+                json: Json { tag: rest }
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "mailgun-subaccount" {
+            res := callApi(home, "/v5/accounts/subaccounts", Json {
+                method: "DELETE",
+                headers: Json { "X-Mailgun-On-Behalf-Of": ext }
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Err("Mailgun plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+        sp := splitRegion(ext)
+        region := sp.text("region")
+        rest := sp.text("rest")
+        invalidateCache()
+
+        if typeId == "mailgun-domain" && actionId == "verify" {
+            res := callApi(region, "/v4/domains/" + encodeUrlComponent(rest) + "/verify", Json { method: "PUT" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            var bad: string[] = []
+            if body.kind() == "object" {
+                for rec in body.rows("sending_dns_records") {
+                    if rec.kind() == "object" && rec.text("valid") != "valid" {
+                        bad.push(rec.text("record_type") + " " + rec.text("name"))
+                    }
+                }
+            }
+            domState := body.kind() == "object" && body.get("domain").kind() == "object"
+                ? body.get("domain").text("state")
+                : ""
+            if bad.length > 0 && domState != "active" {
+                return ClientReply.Err("Mailgun has not found every sending record yet: " + join(bad, ", ") + ". DNS changes can take a while to show up.", 0)
+            }
+            return ClientReply.Void
+        }
+
+        if typeId == "mailgun-subaccount" && (actionId == "enable" || actionId == "disable") {
+            res := callApi(home, "/v5/accounts/subaccounts/" + encodeUrlComponent(ext) + "/" + actionId, Json { method: "POST" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+
+        return ClientReply.Err("Mailgun plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := parsePromptValues(cmdArgs)
+        ext := externalIdOf(resId)
+        sp := splitRegion(ext)
+        region := sp.text("region")
+        rest := sp.text("rest")
+
+        if typeId == "mailgun-domain" && (command == cmdAddSuppressions() || command == cmdRemoveSuppressions()) {
+            listId := values.text("list")
+            var validList = false
+            for l in suppressionLists() {
+                if l.text("id") == listId { validList = true; break }
+            }
+            if !validList { return ClientReply.Err("Pick a suppression list.", 0) }
+
+            addrRes := parseAddresses(values.text("emails"))
+            if !addrRes.flag("ok") { return ClientReply.Err(addrRes.text("error"), 0) }
+            targets := addrRes.rows("addresses")
+            if targets.length == 0 { return ClientReply.Err("Enter at least one email address.", 0) }
+
+            enc := encodeUrlComponent(rest)
+            if command == cmdRemoveSuppressions() {
+                for t in targets {
+                    delRes := callApi(region, "/v3/" + enc + "/" + listId + "/" + encodeUrlComponent(t.asText()), Json { method: "DELETE" })
+                    if !delRes.flag("ok") && delRes.num("status") != 404 {
+                        return ClientReply.Err(delRes.text("error"), delRes.num("status"))
+                    }
+                }
+            } else if listId == "whitelists" {
+                for t in targets {
+                    wRes := callApi(region, "/v3/" + enc + "/whitelists", Json { form: Json { address: t.asText() } })
+                    if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+                }
+            } else {
+                var bodyRows: Json[] = []
+                for t in targets { bodyRows.push(Json { address: t.asText() }) }
+                pRes := callApi(region, "/v3/" + enc + "/" + listId, Json { json: bodyRows })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, count: targets.length })
+        }
+
+        if typeId == "mailgun-mailing-list" && command == cmdAddMembers() {
+            addrRes := parseAddresses(values.text("emails"))
+            if !addrRes.flag("ok") { return ClientReply.Err(addrRes.text("error"), 0) }
+            targets := addrRes.rows("addresses")
+            if targets.length == 0 { return ClientReply.Err("Enter at least one email address.", 0) }
+            var members: Json[] = []
+            for t in targets {
+                members.push(Json { address: t.asText(), subscribed: true })
+            }
+            res := callApi(region, "/v3/lists/" + encodeUrlComponent(rest) + "/members.json", Json {
+                form: Json { members: jsonValue(members).encode(), upsert: "yes" }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+
+        if typeId == "mailgun-mailing-list" && command == cmdRemoveMembers() {
+            addrRes := parseAddresses(values.text("emails"))
+            if !addrRes.flag("ok") { return ClientReply.Err(addrRes.text("error"), 0) }
+            targets := addrRes.rows("addresses")
+            if targets.length == 0 { return ClientReply.Err("Enter at least one email address.", 0) }
+            enc := encodeUrlComponent(rest)
+            for t in targets {
+                delRes := callApi(region, "/v3/lists/" + enc + "/members/" + encodeUrlComponent(t.asText()), Json { method: "DELETE" })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, count: targets.length })
+        }
+
+        if typeId == "mailgun-ip-pool" {
+            enc := encodeUrlComponent(ext)
+            if command == cmdAddPoolIp() || command == cmdRemovePoolIp() {
+                ip := trim(values.text("ip"))
+                if ip == "" { return ClientReply.Err("Pick an IP.", 0) }
+                method := command == cmdAddPoolIp() ? "PUT" : "DELETE"
+                res := callApi(home, "/v3/ip_pools/" + enc + "/ips/" + encodeUrlComponent(ip), Json { method })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdLinkPoolDomain() {
+                domain := trim(values.text("domain"))
+                if domain == "" { return ClientReply.Err("Pick a domain.", 0) }
+                res := callApi(home, "/v3/ip_pools/" + enc, Json {
+                    method: "PATCH",
+                    form: Json { link_domain: domain }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+        }
+
+        return ClientReply.Err("Mailgun plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: (resource: Json) => ClientReply.Ok(renderMailgunDetail(resource, resourceTypes)),
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: (resource: Json) => renderMailgunSidebar(resource),
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        fetchQuotas: fetchQuotasFn,
+        capabilities
+    }
+}

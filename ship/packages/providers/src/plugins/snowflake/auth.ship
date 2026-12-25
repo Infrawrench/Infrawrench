@@ -1,0 +1,412 @@
+import { trim, toUpper, replace, substring, len, indexOf, removeChars, toBase64 } from "std/str"
+import { floor } from "std/math"
+import { now } from "std/time"
+import { fromBase64 } from "std/bytes"
+import { bytesToHex, sha256Bytes, signRs256 } from "std/crypto"
+import { testPattern, findMatches } from "std/regex"
+import { Dict } from "std/collections"
+import { jsonValue } from "std/json"
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_CHARS = "0123456789abcdef"
+
+func hexVal(ch: string) number {
+    idx := indexOf(HEX_CHARS, ch)
+    if idx >= 0 { return idx }
+    idx2 := indexOf("ABCDEF", ch)
+    if idx2 >= 0 { return 10 + idx2 }
+    return -1
+}
+
+export func hexToBytes(hex: string) number[] {
+    var out: number[] = []
+    n := len(hex)
+    var i = 0
+    for i + 1 < n {
+        hi := hexVal(substring(hex, i, i + 1))
+        lo := hexVal(substring(hex, i + 1, i + 2))
+        if hi < 0 || lo < 0 { return [] }
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    return out
+}
+
+export func bytesArrToBase64(data: number[]) string {
+    var out = ""
+    n := data.length
+    var i = 0
+    for i < n {
+        b0 := data[i]
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        b1 := has1 ? data[i + 1] : 0
+        b2 := has2 ? data[i + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(B64_CHARS, c0, c0 + 1)
+        out = out + substring(B64_CHARS, c1, c1 + 1)
+        out = out + (has1 ? substring(B64_CHARS, c2, c2 + 1) : "=")
+        out = out + (has2 ? substring(B64_CHARS, c3, c3 + 1) : "=")
+        i = i + 3
+    }
+    return out
+}
+
+func base64ToBytesArr(rawB64: string) Json {
+    cleaned := removeChars(rawB64, " \t\r\n")
+    if cleaned == "" {
+        return Json { ok: false, bytes: [], error: "Snowflake: the private key could not be read. Paste an RSA private key." }
+    }
+    decoded := fromBase64(cleaned)
+    if !decoded.present() {
+        return Json { ok: false, bytes: [], error: "Snowflake: the private key could not be read. Paste an RSA private key." }
+    }
+    hex := bytesToHex(decoded)
+    return Json { ok: true, bytes: hexToBytes(hex), error: "" }
+}
+
+func toBase64Url(b64: string) string {
+    var out = replace(b64, "+", "-")
+    out = replace(out, "/", "_")
+    for len(out) > 0 && substring(out, len(out) - 1, len(out)) == "=" {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func derLength(n: number) number[] {
+    if n < 128 { return [n] }
+    var rev: number[] = []
+    var v = n
+    for v > 0 {
+        rev.push(v % 256)
+        v = floor(v / 256)
+    }
+    var out: number[] = [128 + rev.length]
+    var i = rev.length - 1
+    for i >= 0 {
+        out.push(rev[i])
+        i = i - 1
+    }
+    return out
+}
+
+func appendBytes(dst: number[], src: number[]) void {
+    for b in src { dst.push(b) }
+}
+
+// Wraps a PKCS#1 RSAPrivateKey DER in a PKCS#8 PrivateKeyInfo DER.
+export func wrapPkcs1Bytes(pkcs1: number[]) number[] {
+    algorithm := [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0]
+    version := [2, 1, 0]
+    var octet: number[] = [4]
+    appendBytes(octet, derLength(pkcs1.length))
+    bodyLen := version.length + algorithm.length + octet.length + pkcs1.length
+    var out: number[] = [48]
+    appendBytes(out, derLength(bodyLen))
+    appendBytes(out, version)
+    appendBytes(out, algorithm)
+    appendBytes(out, octet)
+    appendBytes(out, pkcs1)
+    return out
+}
+
+func formatPem(b64: string) string {
+    var lines = "-----BEGIN PRIVATE KEY-----\n"
+    n := len(b64)
+    var i = 0
+    for i < n {
+        end := i + 64 < n ? i + 64 : n
+        lines = lines + substring(b64, i, end) + "\n"
+        i = end
+    }
+    return lines + "-----END PRIVATE KEY-----\n"
+}
+
+// Classifies the secret the user pasted.
+export func parseCredential(raw: string) Json {
+    value := trim(raw)
+    if value == "" {
+        return Json {
+            ok: false,
+            credential: null,
+            error: "Enter a private key (PEM) or a programmatic access token."
+        }
+    }
+    if testPattern("-----BEGIN ENCRYPTED PRIVATE KEY-----", "", value) {
+        return Json {
+            ok: false,
+            credential: null,
+            error: "This private key is encrypted. Paste the unencrypted key instead (openssl pkcs8 -topk8 -nocrypt -in rsa_key.p8 -out rsa_key_plain.p8), or use a programmatic access token."
+        }
+    }
+    pkcs8Matches := findMatches("-----BEGIN PRIVATE KEY-----([\\s\\S]*?)-----END PRIVATE KEY-----", "", value).list()
+    if pkcs8Matches.length > 0 && pkcs8Matches[0].list().length >= 2 {
+        b64Raw := pkcs8Matches[0].list()[1].asText()
+        decoded := base64ToBytesArr(b64Raw)
+        if !decoded.flag("ok") {
+            return Json { ok: false, credential: null, error: decoded.text("error") }
+        }
+        cleanedB64 := removeChars(b64Raw, " \t\r\n")
+        return Json {
+            ok: true,
+            credential: Json {
+                kind: "keypair",
+                pkcs8B64: cleanedB64,
+                pkcs8Pem: formatPem(cleanedB64)
+            },
+            error: ""
+        }
+    }
+    pkcs1Matches := findMatches("-----BEGIN RSA PRIVATE KEY-----([\\s\\S]*?)-----END RSA PRIVATE KEY-----", "", value).list()
+    if pkcs1Matches.length > 0 && pkcs1Matches[0].list().length >= 2 {
+        b64Raw := pkcs1Matches[0].list()[1].asText()
+        decoded := base64ToBytesArr(b64Raw)
+        if !decoded.flag("ok") {
+            return Json { ok: false, credential: null, error: decoded.text("error") }
+        }
+        var pkcs1Arr: number[] = []
+        for item in decoded.rows("bytes") { pkcs1Arr.push(item.asNum()) }
+        wrapped := wrapPkcs1Bytes(pkcs1Arr)
+        pkcs8B64 := bytesArrToBase64(wrapped)
+        return Json {
+            ok: true,
+            credential: Json {
+                kind: "keypair",
+                pkcs8B64,
+                pkcs8Pem: formatPem(pkcs8B64)
+            },
+            error: ""
+        }
+    }
+    if testPattern("-----BEGIN", "", value) {
+        return Json {
+            ok: false,
+            credential: null,
+            error: "Unrecognised key format. Paste an RSA private key in PEM (PKCS#8) form."
+        }
+    }
+    if testPattern("\\s", "", value) {
+        return Json {
+            ok: false,
+            credential: null,
+            error: "A programmatic access token is a single line with no spaces."
+        }
+    }
+    return Json {
+        ok: true,
+        credential: Json { kind: "token", token: value },
+        error: ""
+    }
+}
+
+func readDerTlv(buf: number[], offset: number, limit: number) Json {
+    if offset + 2 > limit { return Json { ok: false } }
+    tag := buf[offset]
+    lenByte := buf[offset + 1]
+    var length = 0
+    var headerLen = 2
+    if lenByte < 128 {
+        length = lenByte
+    } else {
+        numBytes := lenByte - 128
+        if numBytes == 0 || numBytes > 4 || offset + 2 + numBytes > limit {
+            return Json { ok: false }
+        }
+        var k = 0
+        for k < numBytes {
+            length = length * 256 + buf[offset + 2 + k]
+            k = k + 1
+        }
+        headerLen = 2 + numBytes
+    }
+    contentStart := offset + headerLen
+    contentEnd := contentStart + length
+    if contentEnd > limit { return Json { ok: false } }
+    return Json {
+        ok: true,
+        tag,
+        start: offset,
+        contentStart,
+        contentEnd,
+        nextOffset: contentEnd
+    }
+}
+
+func sliceBytes(buf: number[], start: number, end: number) number[] {
+    var out: number[] = []
+    var i = start
+    for i < end {
+        out.push(buf[i])
+        i = i + 1
+    }
+    return out
+}
+
+func bytesEqual(a: number[], b: number[]) bool {
+    if a.length != b.length { return false }
+    var i = 0
+    for i < a.length {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Compute SHA256:<base64> fingerprint of the DER-encoded SPKI public key from a PKCS#8 DER base64 string.
+export func publicKeyFingerprint(pkcs8B64: string) Json {
+    badKey := Json {
+        ok: false,
+        fingerprint: "",
+        error: "Snowflake: the private key could not be read. Paste an RSA private key."
+    }
+    dec := base64ToBytesArr(pkcs8B64)
+    if !dec.flag("ok") { return badKey }
+    var buf: number[] = []
+    for item in dec.rows("bytes") { buf.push(item.asNum()) }
+
+    // PrivateKeyInfo ::= SEQUENCE { version INTEGER, alg SEQUENCE { OID rsaEncryption, NULL }, privateKey OCTET STRING }
+    outer := readDerTlv(buf, 0, buf.length)
+    if !outer.flag("ok") || outer.num("tag") != 48 { return badKey }
+    outerEnd := outer.num("contentEnd")
+
+    ver := readDerTlv(buf, outer.num("contentStart"), outerEnd)
+    if !ver.flag("ok") || ver.num("tag") != 2 { return badKey }
+
+    algSeq := readDerTlv(buf, ver.num("nextOffset"), outerEnd)
+    if !algSeq.flag("ok") || algSeq.num("tag") != 48 { return badKey }
+    oid := readDerTlv(buf, algSeq.num("contentStart"), algSeq.num("contentEnd"))
+    if !oid.flag("ok") || oid.num("tag") != 6 { return badKey }
+    rsaOid := [42, 134, 72, 134, 247, 13, 1, 1, 1]
+    if !bytesEqual(sliceBytes(buf, oid.num("contentStart"), oid.num("contentEnd")), rsaOid) {
+        return badKey
+    }
+
+    oct := readDerTlv(buf, algSeq.num("nextOffset"), outerEnd)
+    if !oct.flag("ok") || oct.num("tag") != 4 { return badKey }
+
+    // RSAPrivateKey ::= SEQUENCE { version INTEGER, modulus INTEGER, publicExponent INTEGER, privateExponent INTEGER, ... }
+    rsaSeq := readDerTlv(buf, oct.num("contentStart"), oct.num("contentEnd"))
+    if !rsaSeq.flag("ok") || rsaSeq.num("tag") != 48 { return badKey }
+    rsaEnd := rsaSeq.num("contentEnd")
+
+    rsaVer := readDerTlv(buf, rsaSeq.num("contentStart"), rsaEnd)
+    if !rsaVer.flag("ok") || rsaVer.num("tag") != 2 { return badKey }
+
+    modTlv := readDerTlv(buf, rsaVer.num("nextOffset"), rsaEnd)
+    if !modTlv.flag("ok") || modTlv.num("tag") != 2 { return badKey }
+
+    expTlv := readDerTlv(buf, modTlv.num("nextOffset"), rsaEnd)
+    if !expTlv.flag("ok") || expTlv.num("tag") != 2 { return badKey }
+
+    privExpTlv := readDerTlv(buf, expTlv.num("nextOffset"), rsaEnd)
+    if !privExpTlv.flag("ok") || privExpTlv.num("tag") != 2 { return badKey }
+
+    nBytes := sliceBytes(buf, modTlv.num("start"), modTlv.num("contentEnd"))
+    eBytes := sliceBytes(buf, expTlv.num("start"), expTlv.num("contentEnd"))
+
+    // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+    var pubKeySeq: number[] = [48]
+    appendBytes(pubKeySeq, derLength(nBytes.length + eBytes.length))
+    appendBytes(pubKeySeq, nBytes)
+    appendBytes(pubKeySeq, eBytes)
+
+    // SubjectPublicKeyInfo ::= SEQUENCE { algorithm, BIT STRING { 0x00, RSAPublicKey } }
+    var bitString: number[] = [3]
+    appendBytes(bitString, derLength(1 + pubKeySeq.length))
+    bitString.push(0)
+    appendBytes(bitString, pubKeySeq)
+
+    algBytes := [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0]
+    var spki: number[] = [48]
+    appendBytes(spki, derLength(algBytes.length + bitString.length))
+    appendBytes(spki, algBytes)
+    appendBytes(spki, bitString)
+
+    spkiB64 := bytesArrToBase64(spki)
+    spkiBytes := fromBase64(spkiB64)
+    if !spkiBytes.present() { return badKey }
+    digestHex := sha256Bytes(spkiBytes)
+    digestBytes := hexToBytes(digestHex)
+    if digestBytes.length != 32 { return badKey }
+    return Json {
+        ok: true,
+        fingerprint: "SHA256:" + bytesArrToBase64(digestBytes),
+        error: ""
+    }
+}
+
+export func signJwt(pkcs8B64: string, pkcs8Pem: string, jwtAccount: string, user: string, nowSec: number, lifetimeSec: number) Json {
+    fpRes := publicKeyFingerprint(pkcs8B64)
+    if !fpRes.flag("ok") {
+        return Json { ok: false, jwt: "", error: fpRes.text("error") }
+    }
+    fp := fpRes.text("fingerprint")
+    qual := toUpper(jwtAccount) + "." + toUpper(user)
+    headerJson := Json { alg: "RS256", typ: "JWT" }.encode()
+    payloadJson := Json {
+        iss: qual + "." + fp,
+        sub: qual,
+        iat: nowSec,
+        exp: nowSec + lifetimeSec
+    }.encode()
+    header := toBase64Url(toBase64(headerJson))
+    payload := toBase64Url(toBase64(payloadJson))
+    unsigned := header + "." + payload
+    sig := signRs256(pkcs8Pem, unsigned)
+    if sig == "" {
+        return Json {
+            ok: false,
+            jwt: "",
+            error: "Snowflake: the private key could not be read. Paste an RSA private key."
+        }
+    }
+    return Json { ok: true, jwt: unsigned + "." + sig, error: "" }
+}
+
+export func authHeaders(cred: Json, jwtAccount: string, user: string, cache: Dict<Json>) Json {
+    if cred.text("kind") == "token" {
+        return Json {
+            ok: true,
+            headers: Json {
+                Authorization: "Bearer " + cred.text("token"),
+                "X-Snowflake-Authorization-Token-Type": "PROGRAMMATIC_ACCESS_TOKEN"
+            },
+            error: ""
+        }
+    }
+    nowMs := now()
+    cacheKey := jwtAccount + "|" + user
+    cached := cache.getOr(cacheKey, Json {})
+    if cached.kind() == "object" && cached.text("token") != "" && cached.num("expiresAt") - nowMs >= 300000 {
+        return Json {
+            ok: true,
+            headers: Json {
+                Authorization: "Bearer " + cached.text("token"),
+                "X-Snowflake-Authorization-Token-Type": "KEYPAIR_JWT"
+            },
+            error: ""
+        }
+    }
+    if trim(user) == "" {
+        return Json { ok: false, headers: Json {}, error: "Snowflake: enter the user the key belongs to." }
+    }
+    nowSec := floor(nowMs / 1000)
+    signed := signJwt(cred.text("pkcs8B64"), cred.text("pkcs8Pem"), jwtAccount, user, nowSec, 3540)
+    if !signed.flag("ok") {
+        return Json { ok: false, headers: Json {}, error: signed.text("error") }
+    }
+    jwtTok := signed.text("jwt")
+    cache.put(cacheKey, Json { token: jwtTok, expiresAt: (nowSec + 3540) * 1000 })
+    return Json {
+        ok: true,
+        headers: Json {
+            Authorization: "Bearer " + jwtTok,
+            "X-Snowflake-Authorization-Token-Type": "KEYPAIR_JWT"
+        },
+        error: ""
+    }
+}

@@ -1,0 +1,194 @@
+import { jsonValue, readJson } from "std/json"
+import { stripSuffix, substring, len } from "std/str"
+import { max, round } from "std/math"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt, timeOrNull } from "./auth"
+import { rowsOrLog } from "./found"
+import { Alert, appUrl, nobodyElse, routeAlert } from "./deliver"
+import { Measured, keepSeries } from "./metrics"
+import { ask } from "./outbound"
+import { ownerLine, ownerOfResource, tellOwner } from "./owners"
+
+// Whether scheduled jobs still report in, and whether addresses still answer.
+
+// Heartbeats --------------------------------------------------------------
+
+func beatAlert(services: ApiServices, beat: Json, over: bool, title: string, body: string, context: string) Alert {
+    orgId := beat.text("organization_id")
+    var facts = Json { key: beat.text("name"), lifecycleKey: "heartbeat:" + beat.text("id"), phase: over ? "resolved" : "open" }
+    if !over && beat.text("resource_id") != "" { facts = facts.set("resourceId", beat.get("resource_id")) }
+    return Alert {
+        orgId, trigger: "heartbeatAlerts", severity: over ? "info" : "critical", title, body, context,
+        url: appUrl(services, "/org/" + orgId + "/heartbeats"),
+        pushData: Json { type: "heartbeat_alert", orgId, heartbeatId: beat.text("id"), status: over ? "up" : "down" }, facts
+    }
+}
+
+// `beat` is a row of the heartbeats table.
+export func heartbeatDown(services: ApiServices, beat: Json, failed: bool, detail: string) void {
+    name := beat.text("name")
+    grace := beat.num("grace_minutes")
+    past := ", past its " + grace + " minute" + (grace == 1 ? "" : "s") + " grace period"
+    last := timeOrNull(beat, "last_ping_at")
+    var what = last.present() ? "has not pinged since " + last.asText() + past : "missed its ping" + past
+    if failed { what = "reported a failure" + (detail != "" ? ": " + (len(detail) > 300 ? substring(detail, 0, 300) : detail) : "") }
+    owner := ownerOfResource(services.db, beat.text("organization_id"), beat.text("resource_id"))
+    alert := beatAlert(services, beat, false, (failed ? "Job failed: " : "Heartbeat missed: ") + name, "infrawrench heartbeat \"" + name + "\" " + what + ownerLine(owner), failed ? "heartbeat · failed" : "heartbeat · missed")
+    _told := routeAlert(services, alert, nobodyElse(), "", false)
+    tellOwner(services, owner, alert, "Your scheduled job " + (failed ? "failed" : "missed its heartbeat") + ": " + name, "It " + what + ".")
+}
+
+export func heartbeatRecovered(services: ApiServices, beat: Json) void {
+    name := beat.text("name")
+    _told := routeAlert(services, beatAlert(services, beat, true, "Heartbeat recovered: " + name, "infrawrench heartbeat \"" + name + "\" is pinging again.", "heartbeat · recovered"), nobodyElse(), "", false)
+}
+
+export func watchHeartbeats(services: ApiServices) void {
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    late := rowsOrLog(services.db, "[heartbeats]", "UPDATE heartbeats SET status = 'down', down_reason = 'missed', deadline_at = NULL, last_state_change_at = $1, updated_at = $1 WHERE id IN (SELECT id FROM heartbeats WHERE enabled = TRUE AND status = 'up' AND deadline_at <= $1 ORDER BY deadline_at LIMIT 50) AND status = 'up' RETURNING *", [now])
+    for beat in late { heartbeatDown(services, beat, false, "") }
+}
+
+// Probes ------------------------------------------------------------------
+
+export func probeSource(probeId: string) string { return "probe:" + probeId }
+
+func probeAlert(services: ApiServices, probe: Json, over: bool, title: string, body: string) Alert {
+    orgId := probe.text("organization_id")
+    var facts = Json { key: probe.text("name"), lifecycleKey: "probe:" + probe.text("id"), phase: over ? "resolved" : "open" }
+    if !over && probe.text("resource_id") != "" { facts = facts.set("resourceId", probe.get("resource_id")) }
+    return Alert {
+        orgId, trigger: "probeAlerts", severity: over ? "info" : "critical", title, body,
+        context: probe.text("method") + " " + probe.text("url") + (over ? " · recovered" : " · down"),
+        url: appUrl(services, "/org/" + orgId + "/probes"),
+        pushData: Json { type: "probe_alert", orgId, probeId: probe.text("id"), status: over ? "up" : "down" }, facts
+    }
+}
+
+func keepResult(services: ApiServices, probe: Json, result: Json) {
+    at := currentMillis(services)
+    works := result.flag("ok")
+    latency := result.num("latencyMs")
+    answered := result.get("status").kind() == "number"
+    problem := works ? "" : (answered ? "HTTP " + result.num("status") : (result.text("error") != "" ? result.text("error") : "request failed"))
+    keepSeries(services.db, Measured { orgId: probe.text("organization_id"), accountId: probe.text("account_id"), resourceId: probeSource(probe.text("id")), pluginId: "synthetic-probe", resourceTypeId: "probe" }, [
+        Json { label: "Latency", unit: "ms", points: [Json { timestamp: at, value: latency }] },
+        Json { label: "Up", unit: "", points: [Json { timestamp: at, value: works ? 1 : 0 }] }
+    ])
+    was := probe.text("status")
+    failures := works ? 0 : probe.num("consecutive_failures") + 1
+    most := probe.num("failure_threshold")
+    fell := !works && was != "down" && failures >= most
+    next := works ? "up" : (fell ? "down" : was)
+    // Nobody is told twice, and a probe deleted meanwhile tells nobody.
+    kept := rowsOrLog(
+        services.db, "[probes]",
+        "UPDATE synthetic_probes SET consecutive_failures = $2, status = $3, last_probe_at = $4, last_status_code = $5, last_latency_ms = $6, last_error = $7, updated_at = $4" + (next != was ? ", last_state_change_at = $4" : "") + " WHERE id = $1 AND status = $8 RETURNING id",
+        [probe.get("id"), jsonValue(failures), jsonValue(next), jsonValue(isoFromMillis(at)), answered ? result.get("status") : jsonValue(null), jsonValue(round(latency)), problem != "" ? jsonValue(problem) : jsonValue(null), jsonValue(was)]
+    )
+    if kept.length == 0 { return }
+    name := probe.text("name")
+    url := probe.text("url")
+    if fell {
+        times := most + " consecutive check" + (most == 1 ? "" : "s") + " (" + problem + ")"
+        owner := ownerOfResource(services.db, probe.text("organization_id"), probe.text("resource_id"))
+        alert := probeAlert(services, probe, false, "Probe down: " + name, "infrawrench probe \"" + name + "\" is down: " + url + " failed " + times + ownerLine(owner))
+        _told := routeAlert(services, alert, nobodyElse(), "", false)
+        tellOwner(services, owner, alert, "Your endpoint is down: " + name, url + " failed " + times + ".")
+    } else if works && was == "down" {
+        said := answered ? " (HTTP " + result.num("status") + ", " + latency + "ms)" : ""
+        _told := routeAlert(services, probeAlert(services, probe, true, "Probe recovered: " + name, "infrawrench probe \"" + name + "\" recovered: " + url + " is answering again" + said), nobodyElse(), "", false)
+    }
+}
+
+warned := [false]
+
+// Addresses are asked from a separate service with no way into this network.
+export func runProbes(services: ApiServices, proxyUrl: string, token: string) void {
+    if proxyUrl == "" || token == "" {
+        if !warned[0] { eprintln("[probes] WORKFLOW_FETCH_PROXY_URL/_TOKEN not set; synthetic probes are disabled and no measurements or alerts will be produced") }
+        warned[0] = true
+        return
+    }
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    var asked: Task<void>[] = []
+    for due in rowsOrLog(services.db, "[probes]", "SELECT id, interval_seconds FROM synthetic_probes WHERE enabled = TRUE AND (next_probe_at IS NULL OR next_probe_at <= $1) ORDER BY CASE WHEN last_probe_at IS NULL THEN 0 ELSE 1 END, last_probe_at, id LIMIT 40", [stamp]) {
+        for probe in rowsOrLog(services.db, "[probes]", "UPDATE synthetic_probes SET next_probe_at = $2 WHERE id = $1 AND enabled = TRUE AND (next_probe_at IS NULL OR next_probe_at <= $3) RETURNING *", [due.get("id"), jsonValue(isoAt(now + max(60, due.num("interval_seconds")))), stamp]) {
+            asked.push(spawn askOne(services, probe, proxyUrl, token))
+        }
+    }
+    for one in asked { one.result() }
+}
+
+func askOne(services: ApiServices, probe: Json, proxyUrl: string, token: string) {
+    reply := ask(services, Json {
+        method: "POST", url: stripSuffix(proxyUrl, "/") + "/probe", timeoutMs: probe.num("timeout_ms") + 10000,
+        headers: Json { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: Json { url: probe.text("url"), method: probe.text("method"), timeoutMs: probe.num("timeout_ms") }.encode()
+    })
+    result := readJson(reply.text("body")).get("result")
+    // Trouble with that service says nothing about the address.
+    if reply.num("status") != 200 || result.kind() != "object" { eprintln("[probes] probe " + probe.text("id") + ": the checking service answered " + reply.num("status")) return }
+    keepResult(services, probe, result)
+}
+
+export func watchMonitors(services: ApiServices) void {
+    watchHeartbeats(services)
+    runProbes(services, envGet("WORKFLOW_FETCH_PROXY_URL"), envGet("WORKFLOW_FETCH_PROXY_TOKEN"))
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { findRow } from "./found"
+    import { averages } from "./metrics"
+
+    [test]
+    func a_probe_falls_and_recovers_once() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        clock := [1766656800]
+        answer := [Json { status: 200, body: "{\"result\":{\"ok\":false,\"latencyMs\":12.4,\"error\":\"refused\"}}" }]
+        services := ApiServices {
+            db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices { request: (_req: Json) => answer[0] } },
+            nowSec: () => clock[0]
+        }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO synthetic_probes (id, organization_id, name, url, failure_threshold) VALUES ('p', 'o', 'Site', 'https://x.test/', 2)",
+            "INSERT INTO heartbeats (id, organization_id, name, schedule_kind, interval_minutes, ping_token, status, deadline_at) VALUES ('h', 'o', 'Backup', 'interval', 5, 't', 'up', '2025-12-25T09:00:00.000Z')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        state := () => findRow(db, "SELECT status, consecutive_failures, last_error, last_latency_ms FROM synthetic_probes", []).row
+        check := () => {
+            runProbes(services, "https://proxy.test/", "s")
+            clock[0] = clock[0] + 60
+        }
+        check()
+        assertEq(state().text("status") + state().num("consecutive_failures"), "unknown1")
+        // Too soon to ask again.
+        clock[0] = clock[0] - 30
+        check()
+        assertEq(state().num("consecutive_failures"), 1)
+        check()
+        assertEq(state().text("status") + state().text("last_error") + state().num("last_latency_ms"), "downrefused12")
+        answer[0] = Json { status: 502, body: "" }
+        check()
+        assertEq(state().text("status"), "down")
+        answer[0] = Json { status: 200, body: "{\"result\":{\"ok\":true,\"status\":204,\"latencyMs\":5}}" }
+        check()
+        assertEq(state().text("status") + state().num("consecutive_failures"), "up0")
+        up := averages(db, "o", "Up", 1766656800000, 1766660400000).getOr("probe:p", 9)
+        assert(up > 0.33 && up < 0.34)
+
+        watchHeartbeats(services)
+        assertEq(findRow(db, "SELECT status, down_reason FROM heartbeats", []).row.text("down_reason"), "missed")
+    }
+}

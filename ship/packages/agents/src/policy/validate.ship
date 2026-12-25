@@ -1,0 +1,264 @@
+import { indexBy, jsonValue } from "std/json"
+import { Dict, includes } from "std/collections"
+import { trim, split, startsWith, utf8Length } from "std/str"
+import { testPattern } from "std/regex"
+import { trunc } from "std/math"
+import { modes, driver, knownSettings } from "./schema"
+import { checkKeys, invalidType, problem, warning, withOption } from "./issues"
+import { readLimits } from "./limits"
+
+func accepts(spec: Json, value: Json) bool {
+    kind := spec.text("kind")
+    if kind == "days" {
+        days := value.asNum()
+        return !value.present() || (value.kind() == "number" && trunc(days) == days && days >= spec.num("min") && days <= spec.num("max"))
+    }
+    if kind == "enum" { return value.kind() == "string" && indexBy(spec.rows("options"),"id").get(value.asText()).present() }
+    return kind == value.kind()
+}
+
+func checkSettings(issues: Dict<Json[]>, settings: Json) {
+    known := indexBy(knownSettings(),"path")
+    for path in settings.keys() {
+        entry := settings.get(path)
+        if path == "" || testPattern("(^\\.|\\.$|\\.\\.|\\s)","",path) {
+            problem(issues,"\"" + path + "\" is not a setting path.")
+            continue
+        }
+        segments := split(path,".")
+        head := segments[0]
+        if includes(["projectSettingsOverrides","projectAgentBrowserAccessOverrides","projectAutoPullOverrides","projectScriptOverrides"],head) {
+            problem(issues,head + " holds per-project values and cannot be managed. Manage the top-level setting instead.")
+        }
+        if head == "compactIdleThreads" { problem(issues,"Manage idleCompaction, not the older compactIdleThreads.") }
+        if head == "providerInstances" {
+            if segments.length > 2 { problem(issues,"Lock a provider instance as a whole, or pin single fields under Provider settings.") }
+            else if !entry.flag("locked") { problem(issues,"A default cannot add a provider instance, because users could never remove it. Lock it instead.") }
+        }
+        if entry.flag("locked") && (path == "storageCleanup" || startsWith(path,"storageCleanup.worktree")) && !settings.get("worktreeCleanup").flag("locked") {
+            problem(issues,"worktreeCleanup overrides the worktree cleanup rules, so lock it along with them.")
+        }
+        value := entry.get("value")
+        if value.exists() && known.get(path).present() && !accepts(known.get(path),value) {
+            problem(issues,"settings." + path + " has a value of the wrong type.")
+        }
+    }
+}
+
+func readSettings(issues: Dict<Json[]>, raw: Json) Json {
+    var settings = Json {}
+    for key in raw.keys() {
+        path := "settings." + key
+        setting := raw.get(key)
+        if setting.kind() != "object" {
+            invalidType(issues,path)
+            continue
+        }
+        checkKeys(issues,setting,path,["value","locked"])
+        if setting.get("locked").kind() != "boolean" { invalidType(issues,path + ".locked") }
+        value := setting.get("value")
+        if !value.exists() { problem(issues,path + " needs a value.") }
+        settings = settings.set(key,Json { value, locked: setting.flag("locked") })
+    }
+    checkSettings(issues,settings)
+    return settings
+}
+
+func rank(id: string) number {
+    for index, option := range modes() {
+        if option.text("id") == id { return index }
+    }
+    return -1
+}
+
+func containsId(values: Json, id: string) bool {
+    for value in values.list() {
+        if value.asText() == id { return true }
+    }
+    return false
+}
+
+func checkAccess(issues: Dict<Json[]>, policy: Json, context: Json) {
+    limits := policy.get("limits")
+    cap := limits.text("maxRuntimeMode")
+    if cap != "" && rank(policy.get("settings").get("defaultRuntimeMode").text("value")) > rank(cap) {
+        problem(issues,"The default permission mode cannot be broader than the maximum.")
+    }
+    clients := limits.get("clients")
+    if clients.present() && !containsId(clients,"remote") {
+        problem(issues,"An agent VM is only reachable remotely, so remote clients must stay allowed or nobody can connect to it.")
+    }
+    if context.text("access") == "t3-connect" && limits.get("connect").present() && !limits.flag("connect") {
+        problem(issues,"These servers are reached through T3 Connect, which this policy turns off. Allow T3 Connect, or switch T3 Code access to Tailscale.")
+    }
+    allowed := limits.get("providers").get("allowedDrivers")
+    if !allowed.present() { return }
+    tool := context.text("tool")
+    if tool != "" && !containsId(allowed,driver(tool)) {
+        problem(issues,"The policy does not allow the provider these servers run. Allow it, or change the Tool.")
+    }
+    if !containsId(allowed,"codex") {
+        warning(issues,"T3 Code generates thread titles with Codex by default. Without Codex, set textGenerationModelSelection to an allowed provider.")
+    }
+}
+
+export func validatePolicy(raw: Json, context: Json, issues: Dict<Json[]>) Json {
+    if raw.kind() != "object" {
+        problem(issues,"The policy must be a JSON object.")
+        return jsonValue(null)
+    }
+    if utf8Length(raw.encode()) > 65536 {
+        problem(issues,"The policy is larger than 64 KB.")
+        return jsonValue(null)
+    }
+    checkKeys(issues,raw,"",["schemaVersion","organization","supportUrl","settings","limits"])
+    if raw.get("schemaVersion").kind() != "number" || raw.num("schemaVersion") != 1 {
+        problem(issues,"schemaVersion must be 1.")
+    }
+    organization := raw.get("organization").kind() == "string" ? raw.text("organization") : ""
+    if trim(organization) == "" { problem(issues,"Name the organization users see.") }
+    var policy = withOption(issues,Json { schemaVersion: 1, organization },raw,"","supportUrl","string")
+    for key in ["limits","settings"] {
+        value := raw.get(key)
+        if !value.exists() { continue }
+        if value.kind() != "object" { invalidType(issues,key) }
+        else { policy = policy.set(key,key == "limits" ? readLimits(issues,value) : readSettings(issues,value)) }
+    }
+    checkAccess(issues,policy,context)
+    return policy
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { readJson } from "std/json"
+    import { padStart } from "std/str"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func joinedIssues(issues: Dict<Json[]>, level: string) string {
+        var out = ""
+        for item in issues.getOr(level, []) {
+            out = out + item.text("text") + "\n"
+        }
+        return out
+    }
+
+    [test]
+    func validate_policy_rejects_non_object_bad_schema_blank_org_and_oversized_payload() {
+        nullIssues := dict<Json[]>()
+        nullPolicy := validatePolicy(jsonValue(null), Json {}, nullIssues)
+        assert(!nullPolicy.present())
+        assertContains(joinedIssues(nullIssues, "error"), "The policy must be a JSON object.")
+
+        arrayIssues := dict<Json[]>()
+        arrayPolicy := validatePolicy(readJson("[]"), Json {}, arrayIssues)
+        assert(!arrayPolicy.present())
+        assertContains(joinedIssues(arrayIssues, "error"), "The policy must be a JSON object.")
+
+        headerIssues := dict<Json[]>()
+        headerPolicy := validatePolicy(Json { schemaVersion: 2, organization: "   ", extra: true }, Json {}, headerIssues)
+        assert(headerPolicy.present())
+        headerText := joinedIssues(headerIssues, "error")
+        assertContains(headerText, "schemaVersion must be 1.")
+        assertContains(headerText, "Name the organization users see.")
+        assertContains(headerText, "T3 Code does not know \"extra\" at extra")
+
+        bigIssues := dict<Json[]>()
+        bigPolicy := validatePolicy(Json { schemaVersion: 1, organization: padStart("", 66000, "a") }, Json {}, bigIssues)
+        assert(!bigPolicy.present())
+        assertContains(joinedIssues(bigIssues, "error"), "The policy is larger than 64 KB.")
+    }
+
+    [test]
+    func validate_settings_enforces_paths_types_days_and_special_rules() {
+        issues := dict<Json[]>()
+        checked := validatePolicy(Json {
+            schemaVersion: 1,
+            organization: "Farm",
+            settings: Json {
+                "": Json { value: true, locked: true },
+                "a..b": Json { value: true, locked: true },
+                projectAutoPullOverrides: Json { value: Json {}, locked: true },
+                compactIdleThreads: Json { value: true, locked: true },
+                "providerInstances.codex.binaryPath": Json { value: "/bin/codex", locked: true },
+                "providerInstances.codex": Json { value: Json {}, locked: false },
+                "storageCleanup.worktreeRetentionDays": Json { value: 7, locked: true },
+                defaultRuntimeMode: Json { value: "bogus", locked: true },
+                enableAgentBrowserAccess: Json { value: "yes", locked: true },
+                "storageCleanup.logsAfterDays": Json { value: 0, locked: true },
+                "storageCleanup.browserArtifactsAfterDays": Json { value: 1.5, locked: true },
+                missingValue: Json { locked: true },
+                badLocked: Json { value: 1, locked: "yes" },
+                notAnObject: "oops"
+            }
+        }, Json {}, issues)
+        assert(checked.present())
+        text := joinedIssues(issues, "error")
+        assertContains(text, "\"\" is not a setting path.")
+        assertContains(text, "\"a..b\" is not a setting path.")
+        assertContains(text, "projectAutoPullOverrides holds per-project values and cannot be managed.")
+        assertContains(text, "Manage idleCompaction, not the older compactIdleThreads.")
+        assertContains(text, "Lock a provider instance as a whole")
+        assertContains(text, "A default cannot add a provider instance")
+        assertContains(text, "worktreeCleanup overrides the worktree cleanup rules")
+        assertContains(text, "settings.defaultRuntimeMode has a value of the wrong type.")
+        assertContains(text, "settings.enableAgentBrowserAccess has a value of the wrong type.")
+        assertContains(text, "settings.storageCleanup.logsAfterDays has a value of the wrong type.")
+        assertContains(text, "settings.storageCleanup.browserArtifactsAfterDays has a value of the wrong type.")
+        assertContains(text, "settings.missingValue needs a value.")
+        assertContains(text, "settings.badLocked.locked has the wrong type.")
+        assertContains(text, "settings.notAnObject has the wrong type.")
+
+        okIssues := dict<Json[]>()
+        valid := validatePolicy(Json {
+            schemaVersion: 1,
+            organization: "Farm",
+            settings: Json {
+                "storageCleanup.logsAfterDays": Json { value: 30, locked: true },
+                "storageCleanup.browserArtifactsAfterDays": Json { value: jsonValue(null), locked: false },
+                "storageCleanup.worktreeRetentionDays": Json { value: 14, locked: true },
+                worktreeCleanup: Json { value: true, locked: true }
+            }
+        }, Json {}, okIssues)
+        assert(valid.present())
+        assert(!okIssues.has("error"))
+    }
+
+    [test]
+    func validate_access_enforces_runtime_mode_cap_remote_clients_connect_and_provider() {
+        conflictIssues := dict<Json[]>()
+        ignored := validatePolicy(Json {
+            schemaVersion: 1,
+            organization: "Farm",
+            settings: Json {
+                defaultRuntimeMode: Json { value: "full-access", locked: true }
+            },
+            limits: Json {
+                maxRuntimeMode: "auto",
+                clients: ["desktop"],
+                connect: false,
+                providers: Json { allowedDrivers: ["claudeAgent"] }
+            }
+        }, Json { tool: "codex", access: "t3-connect" }, conflictIssues)
+        assert(ignored.present())
+        errors := joinedIssues(conflictIssues, "error")
+        assertContains(errors, "The default permission mode cannot be broader than the maximum.")
+        assertContains(errors, "An agent VM is only reachable remotely")
+        assertContains(errors, "These servers are reached through T3 Connect")
+        assertContains(errors, "The policy does not allow the provider these servers run.")
+        assertContains(joinedIssues(conflictIssues, "warning"), "T3 Code generates thread titles with Codex by default.")
+
+        tailscaleIssues := dict<Json[]>()
+        validPolicy := validatePolicy(Json {
+            schemaVersion: 1,
+            organization: "Farm",
+            limits: Json {
+                connect: false,
+                providers: Json { allowedDrivers: ["claudeAgent"] }
+            }
+        }, Json { tool: "claude-code", access: "tailscale" }, tailscaleIssues)
+        assert(validPolicy.present())
+        assert(!tailscaleIssues.has("error"))
+        assertEq(tailscaleIssues.getOr("warning", []).length, 1)
+    }
+}

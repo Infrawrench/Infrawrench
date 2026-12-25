@@ -1,0 +1,126 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonFieldKind } from "std/json"
+import { now, localDateTimeValue, localDateTimeIso, isoMillis } from "std/time"
+import { settingsApiPost, settingsApiPut } from "@infrawrench/ship-ui-core/settings-api"
+import { leaseBody } from "./ownershipData"
+
+func preset(days: number) string {
+    return localDateTimeValue(now() + days * 86400000)
+}
+
+func problemForExpiry(iso: string) string {
+    if iso == "" { return "Expiry must be an ISO 8601 date-time." }
+    time := isoMillis(iso)
+    if time <= now() { return "The lease must expire in the future." }
+    if time > now() + 365 * 86400000 { return "Leases are limited to 365 days out." }
+    return ""
+}
+
+export func LeaseEditor(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, close: (refresh: bool) => void) {
+    var current = ""
+    var expires = ""
+    var note = ""
+    var autoDelete = false
+    var issue = ""
+    var saving = false
+    record := jsonField(target,"existing")
+    rid := jsonField(target,"resourceId")
+    account := jsonField(target,"accountId")
+    name := jsonField(target,"name")
+    leaseId := jsonField(record,"id")
+    if current != instance {
+        current = instance
+        expires = leaseId == "" ? preset(3) : localDateTimeValue(isoMillis(jsonField(record,"expiresAt")))
+        note = jsonField(record,"note")
+        autoDelete = jsonField(record,"autoDelete") == "true"
+        issue = ""
+        saving = false
+    }
+    title := leaseId == "" ? "New lease" : "Edit lease"
+    iso := localDateTimeIso(expires)
+    invalid := problemForExpiry(iso)
+    lengths := ["1 day","3 days","1 week","30 days"]
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <div class="absolute inset-0" onClick={() => { if !saving { close(false) } }} />
+            <div class="w-[448px] max-w-full max-h-full overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl flex flex-col">
+                <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{name + " gets an expiry date and shows up on the Expiring radar as the deadline approaches."}</span>
+                <div class="mt-4 flex flex-col gap-3">
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Lease length</span>
+                        <div role="group" ariaLabel="Lease length presets" class="flex gap-1">
+                            {lengths.map((label) => (
+                                <button disabled={saving} class="flex-1 flex justify-center rounded-lg border border-border bg-surface-sunken px-1 py-1.5 text-xs text-on-surface-tertiary hover:border-border-strong hover:text-on-surface"
+                                    onClick={() => {
+                                        expires = preset(label == "1 day" ? 1 : label == "3 days" ? 3 : label == "1 week" ? 7 : 30)
+                                        issue = ""
+                                    }}>{label}</button>
+                            ))}
+                        </div>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Expires at</span>
+                        <input id="lease-expires-at" ariaLabel="Expires at" type="datetime-local" value={expires} disabled={saving}
+                            class="w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+                            onInput={(value: string) => { expires = value; issue = "" }} />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <div class="flex gap-1 text-xs">
+                            <span class="font-medium text-on-surface-secondary">Note</span>
+                            <span class="text-on-surface-faint">(why / who for)</span>
+                        </div>
+                        <input id="lease-note" ariaLabel="Note" value={note} disabled={saving} maxLength={500} placeholder="Load-test cluster for the Q3 launch"
+                            class="w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+                            onInput={(value: string) => { note = value; issue = "" }} />
+                    </div>
+                    <label class="flex items-start gap-2 rounded-xl border border-border bg-surface-sunken px-3 py-2.5 text-xs">
+                        <input type="checkbox" id="lease-delete" class="mt-0.5" ariaLabel="Auto-delete at expiry" checked={autoDelete} disabled={saving}
+                            onChange={(value: bool) => { autoDelete = value; issue = "" }} />
+                        <div class="flex flex-col flex-1 min-w-0 w-0">
+                            <span class="font-medium text-on-surface">Auto-delete at expiry</span>
+                            <span class="mt-0.5 text-on-surface-secondary whitespace-normal">{"The resource will be deleted when the lease expires. You'll be warned twice first. Freezes pause deletion."}</span>
+                        </div>
+                    </label>
+                    {invalid != "" || issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{invalid != "" ? invalid : issue}</span>) : null}
+                    <div class="mt-1 flex justify-end gap-2">
+                        <button disabled={saving} class="rounded-lg border border-border bg-surface-raised shadow-card px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50"
+                            onClick={() => { if !saving { close(false) } }}>Cancel</button>
+                        <button disabled={saving || invalid != ""} class="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                            onClick={() => {
+                                if saving || invalid != "" { return }
+                                saving = true
+                                changeBusy(true)
+                                issue = ""
+                                input := Json { resourceId: rid, accountId: account, leaseId, expiresAt: iso, note, autoDelete }.encode()
+                                spawn (() => {
+                                    form := leaseBody(input,now()).encode()
+                                    if current != instance { return }
+                                    if jsonFieldKind(form,"body") != "object" {
+                                        issue = jsonField(form,"error")
+                                    } else {
+                                        body := jsonField(form,"body")
+                                        var result = ""
+                                        if leaseId == "" {
+                                            result = settingsApiPost(org,token,"/leases",body)
+                                        } else {
+                                            result = settingsApiPut(org,token,"/leases/" + encodeUrlComponent(leaseId),body)
+                                        }
+                                        if current != instance { return }
+                                        if jsonField(result,"error") != "" {
+                                            issue = jsonField(result,"error")
+                                        } else if jsonField(result,"resourceId") != rid || jsonField(result,"accountId") != account || jsonField(result,"id") == "" || (leaseId != "" && jsonField(result,"id") != leaseId) {
+                                            issue = "Couldn’t confirm the lease change."
+                                        }
+                                    }
+                                    saving = false
+                                    changeBusy(false)
+                                    if issue == "" { close(true) }
+                                })()
+                            }}>{saving ? "Saving…" : leaseId == "" ? "Create lease" : "Save changes"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

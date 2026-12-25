@@ -1,0 +1,470 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, split, join, toUpper, startsWith, endsWith, trimEndChars } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { includes, sorted, compareText } from "std/collections"
+import { parseCloudHost } from "./api"
+
+export func pluginId() string {
+    return "weaviate-cloud"
+}
+
+export func clusterResourceId(accountId: string, key: string) string {
+    return accountId + ":cluster:" + key
+}
+
+export func makeInstance(opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    externalId := opts.text("externalId")
+    displayName := opts.text("displayName")
+    rawFields := opts.get("fields").kind() == "object" ? opts.get("fields") : Json {}
+    slash := indexOf(externalId, "/")
+    var fields = rawFields
+    if typeId != "cluster" && slash > 0 {
+        clusterName := substring(externalId, 0, slash)
+        var withCluster = Json { cluster: clusterName }
+        for k in rawFields.keys() {
+            withCluster = withCluster.set(k, rawFields.get(k))
+        }
+        fields = withCluster
+    }
+    outputs := opts.get("outputs").kind() == "object" ? opts.get("outputs") : Json {}
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+    parentId := opts.text("parentResourceId")
+    if parentId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentId))
+    }
+    return inst
+}
+
+export func externalOf(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return resourceId }
+    rest := substring(resourceId, first + 1, len(resourceId))
+    second := indexOf(rest, ":")
+    if second < 0 { return resourceId }
+    return substring(rest, second + 1, len(rest))
+}
+
+export func accountOf(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return resourceId }
+    return substring(resourceId, 0, first)
+}
+
+export func typeOf(resourceId: string) string {
+    parts := split(resourceId, ":")
+    return parts.length > 1 ? parts[1] : ""
+}
+
+export func splitScoped(resourceId: string) Json {
+    ext := externalOf(resourceId)
+    slash := indexOf(ext, "/")
+    key := slash < 0 ? ext : substring(ext, 0, slash)
+    if key == "" {
+        return Json { ok: false, error: "Weaviate plugin: cannot parse id \"" + ext + "\"" }
+    }
+    rest := slash < 0 ? "" : substring(ext, slash + 1, len(ext))
+    var parts: string[] = []
+    if rest != "" {
+        parts = split(rest, "/")
+    }
+    return Json {
+        ok: true,
+        scope: Json { accountId: accountOf(resourceId), key },
+        parts
+    }
+}
+
+export func partsOf(resourceId: string, n: number) Json {
+    scoped := splitScoped(resourceId)
+    if !scoped.flag("ok") { return scoped }
+    rawParts := scoped.rows("parts")
+    if rawParts.length < n {
+        return Json { ok: false, error: "Weaviate plugin: cannot parse id \"" + resourceId + "\"" }
+    }
+    var out: string[] = []
+    var i = 0
+    for i < n - 1 {
+        out.push(rawParts[i].asText())
+        i = i + 1
+    }
+    var tail: string[] = []
+    var j = n - 1
+    for j < rawParts.length {
+        tail.push(rawParts[j].asText())
+        j = j + 1
+    }
+    out.push(join(tail, "/"))
+    return Json { ok: true, parts: out }
+}
+
+export func collectionStats(nodes: Json[]) Json {
+    var out = Json {}
+    for n in nodes {
+        if n.kind() != "object" { continue }
+        for s in n.rows("shards") {
+            cls := s.text("class")
+            if cls == "" { continue }
+            cur := out.get(cls)
+            objects := (cur.kind() == "object" ? cur.num("objects") : 0) + s.num("objectCount")
+            shards := (cur.kind() == "object" ? cur.num("shards") : 0) + 1
+            queue := (cur.kind() == "object" ? cur.num("queue") : 0) + s.num("vectorQueueLength")
+            out = out.set(cls, Json { objects, shards, queue })
+        }
+    }
+    return out
+}
+
+export func grpcHost(endpoint: string) string {
+    parsed := resolveUrl(endpoint, "")
+    if parsed.kind() != "object" { return "" }
+    host := parsed.text("hostname")
+    if host == "" { return "" }
+    if endsWith(host, ".weaviate.cloud") || endsWith(host, ".weaviate.network") {
+        return "grpc-" + host
+    }
+    return host
+}
+
+export func clusterHealth(nodes: Json[]) string {
+    if nodes.length == 0 { return "UNKNOWN" }
+    var healthy = 0
+    for n in nodes {
+        if n.text("status") == "HEALTHY" { healthy = healthy + 1 }
+    }
+    if healthy == nodes.length { return "HEALTHY" }
+    return healthy == 0 ? "UNAVAILABLE" : "DEGRADED"
+}
+
+func connectionLabel(connKind: string) string {
+    if connKind == "credentials" { return "Account credentials" }
+    if connKind == "stored" { return "Connected key" }
+    return "Not connected"
+}
+
+func stripHttpPrefix(raw: string) string {
+    var out = raw
+    if startsWith(out, "https://") {
+        out = substring(out, 8, len(out))
+    } else if startsWith(out, "http://") {
+        out = substring(out, 7, len(out))
+    }
+    return trimEndChars(out, "/")
+}
+
+export func mapCluster(view: Json) Json {
+    scope := view.get("scope")
+    accountId := scope.text("accountId")
+    key := scope.text("key")
+    endpoint := view.text("endpoint")
+    cloud := view.get("cloud")
+    hasCloud := cloud.kind() == "object"
+    regionClouds := view.get("regionClouds")
+    connKind := view.text("connection")
+    meta := view.get("meta")
+    hasMeta := meta.kind() == "object"
+    nodesVal := view.get("nodes")
+    hasNodes := nodesVal.kind() == "array"
+    nodes := nodesVal.list()
+
+    parsedUrl := endpoint != "" ? resolveUrl(endpoint, "") : jsonValue(null)
+    host := parsedUrl.kind() == "object" && parsedUrl.text("hostname") != "" ? parsedUrl.text("hostname") : key
+    parsedCloud := endpoint != "" ? parseCloudHost(endpoint) : jsonValue(null)
+    isCloud := hasCloud || parsedCloud.kind() == "object"
+
+    var fields = Json {
+        endpoint,
+        hostname: host,
+        hosting: isCloud ? "Weaviate Cloud" : "Self-hosted",
+        connection: connectionLabel(connKind)
+    }
+    if hasCloud {
+        fields = fields.set("clusterId", jsonValue(cloud.text("id")))
+        if cloud.text("name") != "" { fields = fields.set("name", jsonValue(cloud.text("name"))) }
+        if cloud.text("tier") != "" { fields = fields.set("tier", jsonValue(cloud.text("tier"))) }
+        if cloud.text("status") != "" { fields = fields.set("lifecycle", jsonValue(cloud.text("status"))) }
+        if cloud.text("status_reason") != "" { fields = fields.set("statusReason", jsonValue(cloud.text("status_reason"))) }
+        if cloud.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(cloud.text("created_at"))) }
+        if cloud.text("expires_at") != "" { fields = fields.set("expiresAt", jsonValue(cloud.text("expires_at"))) }
+    }
+    cloudRegion := hasCloud ? cloud.text("region") : ""
+    parsedRegion := parsedCloud.kind() == "object" ? parsedCloud.text("region") : ""
+    region := cloudRegion != "" ? cloudRegion : parsedRegion
+    if region != "" { fields = fields.set("region", jsonValue(region)) }
+
+    var provider = ""
+    if cloudRegion != "" && regionClouds.kind() == "object" && regionClouds.text(cloudRegion) != "" {
+        provider = regionClouds.text(cloudRegion)
+    } else if parsedCloud.kind() == "object" {
+        provider = parsedCloud.text("cloud")
+    }
+    if provider != "" { fields = fields.set("cloud", jsonValue(provider)) }
+
+    if hasNodes {
+        var healthyCount = 0
+        var objCount = 0
+        var shardCount = 0
+        for n in nodes {
+            if n.text("status") == "HEALTHY" { healthyCount = healthyCount + 1 }
+            stats := n.get("stats")
+            if stats.kind() == "object" {
+                objCount = objCount + stats.num("objectCount")
+                if stats.get("shardCount").kind() == "number" {
+                    shardCount = shardCount + stats.num("shardCount")
+                } else {
+                    shardCount = shardCount + n.rows("shards").length
+                }
+            } else {
+                shardCount = shardCount + n.rows("shards").length
+            }
+        }
+        fields = fields.set("status", jsonValue(clusterHealth(nodes)))
+        fields = fields.set("nodes", jsonValue(nodes.length))
+        fields = fields.set("healthyNodes", jsonValue(healthyCount))
+        fields = fields.set("objectCount", jsonValue(objCount))
+        fields = fields.set("shardCount", jsonValue(shardCount))
+    } else if connKind == "none" {
+        fields = fields.set("status", jsonValue("NOT_CONNECTED"))
+    } else {
+        fields = fields.set("status", jsonValue("UNREACHABLE"))
+    }
+
+    if hasMeta || hasNodes {
+        var ver = hasMeta ? meta.text("version") : ""
+        if ver == "" && nodes.length > 0 { ver = nodes[0].text("version") }
+        fields = fields.set("version", jsonValue(ver))
+    }
+    if hasMeta && meta.get("modules").kind() == "object" {
+        modKeys := sorted(meta.get("modules").keys(), (a: string, b: string) => compareText(a, b))
+        fields = fields.set("modules", jsonValue(join(modKeys, ", ")))
+    }
+    errMsg := view.text("error")
+    if errMsg != "" {
+        fields = fields.set("error", jsonValue(len(errMsg) > 300 ? substring(errMsg, 0, 300) : errMsg))
+    }
+
+    var outputs = Json {}
+    if endpoint != "" {
+        outputs = outputs.set("url", jsonValue(endpoint))
+        cloudGrpc := hasCloud ? cloud.text("grpc_endpoint") : ""
+        gHost := cloudGrpc != "" ? stripHttpPrefix(cloudGrpc) : grpcHost(endpoint)
+        outputs = outputs.set("grpcHost", jsonValue(gHost))
+    }
+
+    hostFirst := split(host, ".")[0]
+    displayName := (hasCloud && cloud.text("name") != "") ? cloud.text("name") : (hostFirst != "" ? hostFirst : "Weaviate cluster")
+    createdAt := hasCloud ? cloud.text("created_at") : ""
+    return makeInstance(Json {
+        accountId,
+        typeId: "cluster",
+        externalId: key,
+        displayName,
+        fields,
+        outputs,
+        createdAt
+    })
+}
+
+export func vectorSummary(c: Json) Json {
+    vc := c.get("vectorConfig")
+    if vc.kind() == "object" && vc.keys().length > 0 {
+        vcKeys := vc.keys()
+        var namedParts: string[] = []
+        var vecs: string[] = []
+        var firstIdx = ""
+        var idx = 0
+        for name in vcKeys {
+            v := vc.get(name)
+            vMap := v.get("vectorizer")
+            vKeys := vMap.kind() == "object" ? vMap.keys() : []
+            vName := vKeys.length > 0 ? vKeys[0] : "none"
+            idxType := v.text("vectorIndexType")
+            if idx == 0 { firstIdx = idxType }
+            namedParts.push(name + " (" + vName + ", " + (idxType != "" ? idxType : "hnsw") + ")")
+            if !includes(vecs, vName) { vecs.push(vName) }
+            idx = idx + 1
+        }
+        return Json {
+            vectorizer: join(vecs, ", "),
+            indexType: firstIdx,
+            named: join(namedParts, ", ")
+        }
+    }
+    vec := c.text("vectorizer") != "" ? c.text("vectorizer") : "none"
+    return Json {
+        vectorizer: vec,
+        indexType: c.text("vectorIndexType"),
+        named: ""
+    }
+}
+
+export func mapCollection(c: Json, stats: Json, accountId: string, key: string) Json {
+    cls := c.text("class")
+    v := vectorSummary(c)
+    props := c.rows("properties")
+    var propStrs: string[] = []
+    for p in props {
+        var dtStrs: string[] = []
+        for dt in p.rows("dataType") { dtStrs.push(dt.asText()) }
+        propStrs.push(p.text("name") + ": " + join(dtStrs, "|"))
+    }
+    rep := c.get("replicationConfig")
+    rf := rep.kind() == "object" && rep.get("factor").kind() == "number" ? rep.num("factor") : 1
+    mt := c.get("multiTenancyConfig")
+    var fields = Json {
+        name: cls,
+        description: c.text("description"),
+        vectorizer: v.text("vectorizer"),
+        vectorIndexType: v.text("indexType"),
+        namedVectors: v.text("named"),
+        propertyCount: props.length,
+        properties: join(propStrs, ", "),
+        replicationFactor: rf,
+        multiTenancy: mt.kind() == "object" && mt.flag("enabled"),
+        autoTenantCreation: mt.kind() == "object" && mt.flag("autoTenantCreation"),
+        autoTenantActivation: mt.kind() == "object" && mt.flag("autoTenantActivation")
+    }
+    if stats.kind() == "object" {
+        fields = fields.set("objectCount", jsonValue(stats.num("objects")))
+        fields = fields.set("shardCount", jsonValue(stats.num("shards")))
+        fields = fields.set("vectorQueueLength", jsonValue(stats.num("queue")))
+    }
+    return makeInstance(Json {
+        accountId,
+        typeId: "collection",
+        externalId: key + "/" + cls,
+        displayName: cls,
+        fields,
+        outputs: Json { collectionName: cls },
+        parentResourceId: clusterResourceId(accountId, key)
+    })
+}
+
+export func normalizeActivity(s: string) string {
+    u := toUpper(s)
+    if u == "HOT" { return "ACTIVE" }
+    if u == "COLD" { return "INACTIVE" }
+    if u == "FROZEN" { return "OFFLOADED" }
+    if u == "FREEZING" { return "OFFLOADING" }
+    if u == "UNFREEZING" { return "ONLOADING" }
+    return u != "" ? u : "ACTIVE"
+}
+
+export func mapTenant(collection: string, t: Json, accountId: string, key: string) Json {
+    name := t.text("name")
+    return makeInstance(Json {
+        accountId,
+        typeId: "tenant",
+        externalId: key + "/" + collection + "/" + name,
+        displayName: name,
+        fields: Json {
+            name,
+            collection,
+            activityStatus: normalizeActivity(t.text("activityStatus"))
+        },
+        parentResourceId: accountId + ":collection:" + key + "/" + collection
+    })
+}
+
+export func mapAlias(a: Json, accountId: string, key: string) Json {
+    alias := a.text("alias")
+    cls := a.text("class")
+    return makeInstance(Json {
+        accountId,
+        typeId: "alias",
+        externalId: key + "/" + alias,
+        parentResourceId: clusterResourceId(accountId, key),
+        displayName: alias,
+        fields: Json { alias, collection: cls }
+    })
+}
+
+export func mapBackup(b: Json, backend: string, accountId: string, key: string) Json {
+    id := b.text("id")
+    var classes: string[] = []
+    for c in b.rows("classes") { classes.push(c.asText()) }
+    var fields = Json {
+        backupId: id,
+        backend,
+        status: b.text("status"),
+        collections: join(classes, ", ")
+    }
+    if b.text("startedAt") != "" { fields = fields.set("createdAt", jsonValue(b.text("startedAt"))) }
+    if b.text("completedAt") != "" { fields = fields.set("completedAt", jsonValue(b.text("completedAt"))) }
+    if b.get("size").kind() == "number" { fields = fields.set("sizeGb", jsonValue(b.num("size"))) }
+    return makeInstance(Json {
+        accountId,
+        typeId: "backup",
+        externalId: key + "/" + backend + "/" + id,
+        parentResourceId: clusterResourceId(accountId, key),
+        displayName: id,
+        fields,
+        createdAt: b.text("startedAt")
+    })
+}
+
+export func mapUser(u: Json, accountId: string, key: string) Json {
+    userId := u.text("userId")
+    var roles: string[] = []
+    for r in u.rows("roles") { roles.push(r.asText()) }
+    isActive := u.get("active").kind() == "boolean" ? u.flag("active") : true
+    var fields = Json {
+        userId,
+        userType: u.text("dbUserType") != "" ? u.text("dbUserType") : "db_user",
+        active: isActive,
+        roles: join(roles, ", "),
+        keyPrefix: u.text("apiKeyFirstLetters")
+    }
+    if u.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(u.text("createdAt"))) }
+    if u.text("lastUsedAt") != "" { fields = fields.set("lastUsedAt", jsonValue(u.text("lastUsedAt"))) }
+    return makeInstance(Json {
+        accountId,
+        typeId: "db-user",
+        externalId: key + "/" + userId,
+        parentResourceId: clusterResourceId(accountId, key),
+        displayName: userId,
+        fields,
+        createdAt: u.text("createdAt")
+    })
+}
+
+export func mapRole(r: Json, accountId: string, key: string) Json {
+    name := r.text("name")
+    perms := r.rows("permissions")
+    var actions: string[] = []
+    for p in perms {
+        act := p.text("action")
+        if act != "" && !includes(actions, act) { actions.push(act) }
+    }
+    builtIn := includes(["admin", "viewer", "root", "read-only"], name)
+    return makeInstance(Json {
+        accountId,
+        typeId: "role",
+        externalId: key + "/" + name,
+        parentResourceId: clusterResourceId(accountId, key),
+        displayName: name,
+        fields: Json {
+            name,
+            builtIn,
+            permissionCount: perms.length,
+            actions: join(actions, ", ")
+        }
+    })
+}

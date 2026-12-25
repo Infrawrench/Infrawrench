@@ -39,3 +39,9 @@ Thumbs.db
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Ship compiler workspace cache
+/.ship-cache/
+
+/app/packages/desktop/.parity-cloud/
+/app/packages/desktop/.parity-local/

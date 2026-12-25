@@ -1,0 +1,115 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { toUpper, indexOf, len, substring } from "std/str"
+import { vultrAll } from "./api"
+
+export func knownRegions() Json[] {
+    return [
+        Json { id: "ams", city: "Amsterdam", country: "NL" },
+        Json { id: "atl", city: "Atlanta", country: "US" },
+        Json { id: "blr", city: "Bangalore", country: "IN" },
+        Json { id: "bom", city: "Mumbai", country: "IN" },
+        Json { id: "cdg", city: "Paris", country: "FR" },
+        Json { id: "del", city: "Delhi NCR", country: "IN" },
+        Json { id: "dfw", city: "Dallas", country: "US" },
+        Json { id: "ewr", city: "New Jersey", country: "US" },
+        Json { id: "fra", city: "Frankfurt", country: "DE" },
+        Json { id: "hnl", city: "Honolulu", country: "US" },
+        Json { id: "icn", city: "Seoul", country: "KR" },
+        Json { id: "itm", city: "Osaka", country: "JP" },
+        Json { id: "jnb", city: "Johannesburg", country: "ZA" },
+        Json { id: "lax", city: "Los Angeles", country: "US" },
+        Json { id: "lhr", city: "London", country: "GB" },
+        Json { id: "mad", city: "Madrid", country: "ES" },
+        Json { id: "man", city: "Manchester", country: "GB" },
+        Json { id: "mel", city: "Melbourne", country: "AU" },
+        Json { id: "mex", city: "Mexico City", country: "MX" },
+        Json { id: "mia", city: "Miami", country: "US" },
+        Json { id: "mxp", city: "Milan", country: "IT" },
+        Json { id: "nrt", city: "Tokyo", country: "JP" },
+        Json { id: "ord", city: "Chicago", country: "US" },
+        Json { id: "sao", city: "São Paulo", country: "BR" },
+        Json { id: "scl", city: "Santiago", country: "CL" },
+        Json { id: "sea", city: "Seattle", country: "US" },
+        Json { id: "sgp", city: "Singapore", country: "SG" },
+        Json { id: "sjc", city: "Silicon Valley", country: "US" },
+        Json { id: "sto", city: "Stockholm", country: "SE" },
+        Json { id: "syd", city: "Sydney", country: "AU" },
+        Json { id: "tlv", city: "Tel Aviv", country: "IL" },
+        Json { id: "waw", city: "Warsaw", country: "PL" },
+        Json { id: "yto", city: "Toronto", country: "CA" }
+    ]
+}
+
+export func countryFlag(country: string) string {
+    cc := toUpper(country)
+    if len(cc) != 2 { return "" }
+    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    indicators := [
+        "🇦", "🇧", "🇨", "🇩", "🇪", "🇫", "🇬", "🇭", "🇮", "🇯",
+        "🇰", "🇱", "🇲", "🇳", "🇴", "🇵", "🇶", "🇷", "🇸", "🇹",
+        "🇺", "🇻", "🇼", "🇽", "🇾", "🇿"
+    ]
+    a := indexOf(alphabet, substring(cc, 0, 1))
+    b := indexOf(alphabet, substring(cc, 1, 2))
+    if a < 0 || b < 0 { return "" }
+    return indicators[a] + indicators[b]
+}
+
+export func regionOption(r: Json) Json {
+    id := r.text("id")
+    var known = Json {}
+    for k in knownRegions() {
+        if k.text("id") == id {
+            known = k
+            break
+        }
+    }
+    city := r.text("city") != "" ? r.text("city") : known.text("city")
+    country := r.text("country") != "" ? r.text("country") : known.text("country")
+    flag := countryFlag(country)
+    var opt = Json {
+        id,
+        label: city != "" ? city : id,
+        location: id
+    }
+    if flag != "" {
+        opt = opt.set("flag", jsonValue(flag))
+    }
+    return opt
+}
+
+func hasOption(region: Json, capability: string) bool {
+    for opt in region.rows("options") {
+        if opt.asText() == capability { return true }
+    }
+    return false
+}
+
+export func regionOptions(cfg: Json, http: HttpHostServices, capability: string) Json[] {
+    res := vultrAll(cfg, http, "/regions", "regions", Json {})
+    if res.flag("ok") {
+        var usable: Json[] = []
+        for r in res.rows("items") {
+            if capability == "" || hasOption(r, capability) {
+                usable.push(regionOption(r))
+            }
+        }
+        if usable.length > 0 { return usable }
+    }
+    var fallback: Json[] = []
+    for k in knownRegions() {
+        fallback.push(regionOption(k))
+    }
+    return fallback
+}
+
+export func regionLabel(id: string) string {
+    if id == "" { return "" }
+    for k in knownRegions() {
+        if k.text("id") == id {
+            return k.text("city")
+        }
+    }
+    return id
+}

@@ -1,0 +1,52 @@
+import { jsonField } from "std/json"
+import { canvasLink } from "./model"
+
+export func CanvasHeader(canvas: string, refreshed: string, busy: bool, running: bool, chat: bool, pdf: bool, starred: bool, starDisabled: bool, act: (action: string) => void) {
+    name := jsonField(canvas,"name")
+    link := canvasLink()
+    return (
+        <div class="flex items-start justify-between gap-3">
+            <div class="flex flex-col flex-1 min-w-0">
+                <div class="min-h-6 flex items-center">
+                    <button class="flex items-center max-w-full gap-1 text-xs text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { act("back") }}>
+                        <icon name="arrow-left" class="size-3" /><span class="min-w-0 text-center whitespace-normal">All canvases</span>
+                    </button>
+                </div>
+                <div class="mt-1 flex min-w-0 items-center gap-1">
+                    <span role="heading" class="truncate text-sm font-semibold text-on-surface">{canvas == "" ? "Loading…" : name}</span>
+                    {canvas != "" ? (
+                        <button class={starred ? "size-7 flex items-center justify-center text-warning hover:bg-surface-overlay rounded-md" : "size-7 flex items-center justify-center text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-overlay rounded-md"}
+                            disabled={starDisabled} ariaPressed={starred} ariaLabel={(starred ? "Unstar " : "Star ") + name} onClick={() => { act("star") }}>
+                            <span class="text-base">{starred ? "★" : "☆"}</span>
+                        </button>
+                    ) : null}
+                </div>
+                {jsonField(canvas,"description") != "" ? (<span class="truncate text-xs text-on-surface-faint mt-0.5">{jsonField(canvas,"description")}</span>) : null}
+                {refreshed != "" ? (<span class="text-[11px] text-on-surface-faint mt-0.5 whitespace-normal">{"Refreshed " + refreshed}</span>) : null}
+            </div>
+            <div class="flex shrink-0 flex-wrap justify-end gap-2 items-center max-w-full">
+                <button class={link} disabled={running || busy || canvas == ""} onClick={() => { act("run") }}>{running ? "Refreshing…" : "Refresh"}</button>
+                <button class={link} disabled={busy || canvas == ""} onClick={() => { act("chat") }}>{chat ? "Hide assistant" : "Edit with AI"}</button>
+                <button class={link} disabled={pdf || canvas == ""} onClick={() => { act("pdf") }}>{pdf ? "Preparing PDF…" : "Download PDF"}</button>
+                {canvas != "" ? (<button class={link} onClick={() => { act("share") }}>Share</button>) : null}
+                <button class={link} disabled={busy || canvas == ""} onClick={() => { act("place") }}>Dashboards</button>
+                <button class={link} disabled={busy || canvas == ""} onClick={() => { act("rename") }}>Rename</button>
+                <button class="text-xs text-on-surface-faint hover:text-danger underline" disabled={busy || canvas == ""} onClick={() => { act("delete") }}>Delete</button>
+            </div>
+        </div>
+    )
+}
+
+export func ProposedChange(proposal: string, preview: bool, toggle: () => void) {
+    return (
+        <div class="rounded-xl border border-warning/50 bg-warning/10 px-4 py-3 text-xs flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-3">
+                <span class="flex-1 font-medium text-on-surface whitespace-normal">The assistant proposed changes to this canvas. Approve or reject them in the chat.</span>
+                <button class="shrink-0 underline text-on-surface-secondary" onClick={toggle}>{preview ? "Show current" : "Preview proposed"}</button>
+            </div>
+            {jsonField(proposal,"summary") != "" ? (
+                <span class="whitespace-pre-wrap font-mono text-[11px] text-on-surface-secondary">{jsonField(proposal,"summary")}</span>
+            ) : null}
+        </div>
+    )
+}

@@ -1,0 +1,82 @@
+import { floor, round, finite, fixed, parseNumber } from "std/math"
+import { now } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { getUsage } from "./api"
+import { normalizeUsage, usedInCycle } from "./cost_data"
+import { cycleBounds } from "./rates"
+
+func dayMs() number { return 86400000 }
+
+func round2(n: number) number {
+    if !finite(n) { return 0 }
+    s := fixed(n, 2)
+    if s == "" { return round(n * 100) / 100 }
+    p := parseNumber(s)
+    return finite(p) ? p : round(n * 100) / 100
+}
+
+export func fetchDepotQuotas(transport: Json, httpService: HttpHostServices, rates: Json, nowMs: number) Json {
+    effNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    todayMs := floor(effNow / dayMs()) * dayMs()
+    cycleStartDay := rates.num("cycleStartDay") > 0 ? rates.num("cycleStartDay") : 1
+    bounds := cycleBounds(todayMs, cycleStartDay)
+    uRes := getUsage(transport, httpService, bounds.num("startMs"), effNow)
+    if !uRes.flag("ok") {
+        return Json { ok: false, quotas: [], error: uRes.text("error") }
+    }
+    usage := normalizeUsage(uRes.get("usage"))
+    used := usedInCycle(usage)
+    var storageGb = 0
+    for s in usage.rows("storage") { storageGb = storageGb + s.num("gb") }
+
+    var out: Json[] = []
+    pushQuota := (id: string, service: string, name: string, limit: number, usedVal: number, unit: string) => {
+        if limit > 0 {
+            out.push(Json {
+                id,
+                service,
+                name,
+                limit,
+                used: round2(usedVal),
+                unit,
+                adjustable: true,
+                docsUrl: "https://depot.dev/pricing"
+            })
+        }
+    }
+
+    pushQuota(
+        "included-build-minutes",
+        "container-builds",
+        "Included Docker build minutes (billing cycle)",
+        rates.num("includedBuildMinutes"),
+        used.num("builds"),
+        "minutes"
+    )
+    pushQuota(
+        "included-actions-minutes",
+        "github-actions",
+        "Included GitHub Actions minutes (billing cycle)",
+        rates.num("includedActionsMinutes"),
+        used.num("actions"),
+        "minutes"
+    )
+    pushQuota(
+        "included-storage",
+        "storage",
+        "Included cache and registry storage",
+        rates.num("includedStorageGb"),
+        storageGb,
+        "GB"
+    )
+    pushQuota(
+        "included-sandbox-minutes",
+        "depot-ci",
+        "Included sandbox compute minutes used by Depot CI and agent sandboxes (billing cycle)",
+        rates.num("includedSandboxMinutes"),
+        used.num("compute"),
+        "minutes"
+    )
+
+    return Json { ok: true, quotas: out, error: "" }
+}

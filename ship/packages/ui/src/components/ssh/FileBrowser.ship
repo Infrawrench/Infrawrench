@@ -1,0 +1,337 @@
+import { concat, includes, slice } from "std/collections"
+import { jsonValue, jsonField } from "std/json"
+import { trim } from "std/str"
+import { focusControl } from "std/app"
+import { uuid } from "std/crypto"
+import { sleep, formatNumericDateTime } from "std/time"
+import { TrustPrompt } from "../fanout/Hosts"
+import { acceptHost } from "../terminal/model"
+import { recordingBytes } from "../settings/recordings/format"
+import { Host, Picked, downloadFiles, fileName, fileRequest, pickFiles } from "./transfer"
+import { allPicked, cleanPath, countLine, hasBit, inFolder, nameProblem, octal, parentOf, permissionBits, readOctal, setBit, shownEntries, togglePick } from "./files"
+
+const SMALL = "px-2 py-0.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary border border-border-strong rounded disabled:opacity-40"
+const FIELD = "bg-surface-overlay border border-border-strong rounded px-2 py-0.5 text-xs text-on-surface-secondary font-mono"
+
+// The files of a host over SFTP. `target` says which host and key.
+export func FileBrowser(org: string, token: string, instance: string, target: Json, start: string) {
+    var owner = ""
+    var folder = "/"
+    var typed = "/"
+    var entries: Json[] = []
+    var loading = false
+    var problem = ""
+    var visit = 0
+    var search = ""
+    var picked: string[] = []
+    var last = -1
+    var question = jsonValue(null)
+    var decision = ""
+    var transfers: Json[] = []
+    var adding = false
+    var newName = ""
+    var newProblem = ""
+    // What is being asked about one entry: {key, name, isDirectory, mode, what}.
+    var acting = jsonValue(null)
+    var actingText = ""
+    var actingProblem = ""
+    var sure = false
+    var working = false
+    notice := (text: string) => { transfers = concat(transfers, [Json { id: uuid(), name: "", done: true, "error": text }]) }
+    // Not written inside the Host below: the compiler does not notice that a
+    // variable changes when only a closure in a struct literal changes it.
+    trusted := (asked: Json) => {
+        mine := instance
+        decision = ""
+        question = asked
+        for decision == "" && owner == mine { sleep(100) }
+        question = jsonValue(null)
+        if owner != mine || decision != asked.text("id") { return false }
+        if org == "" { return true }
+        saved := acceptHost(org, token, asked.encode())
+        if jsonField(saved, "error") != "" { notice(jsonField(saved, "error")) }
+        return jsonField(saved, "error") == ""
+    }
+    host := () => Host { org, token, target, ask: (asked: Json) => trusted(asked) }
+    load := (path: string, keep: bool) => {
+        folder = path
+        typed = path
+        picked = []
+        last = -1
+        search = ""
+        sure = false
+        acting = jsonValue(null)
+        if !keep { entries = [] }
+        problem = ""
+        loading = true
+        visit = visit + 1
+        mine := visit
+        spawn (() => {
+            answer := fileRequest(host(), "list", path, Json {})
+            if mine != visit { return }
+            loading = false
+            problem = answer.text("error")
+            entries = org == "" ? answer.get("data").rows("entries") : answer.get("data").list()
+        })()
+    }
+    if owner != instance {
+        owner = instance
+        transfers = []
+        adding = false
+        working = false
+        load(cleanPath(start), false)
+    }
+    // Leaves a finished transfer on screen for a moment.
+    follow := (name: string, run: async () => string) => {
+        id := uuid()
+        transfers = concat(transfers, [Json { id, name }])
+        failed := run()
+        var next: Json[] = []
+        for t in transfers { next.push(t.text("id") == id ? Json { id, name, done: true, "error": failed } : t) }
+        transfers = next
+        spawn (() => {
+            sleep(failed == "" ? 2500 : 8000)
+            var left: Json[] = []
+            for t in transfers { if t.text("id") != id { left.push(t) } }
+            transfers = left
+        })()
+    }
+    upload := () => {
+        into := folder
+        mine := visit
+        spawn (() => {
+            files := pickFiles()
+            for file in files {
+                if file.problem != "" { problem = file.problem; return }
+                follow(file.name, () => file.send(host(), inFolder(into, file.name)))
+            }
+            if files.length > 0 && mine == visit { load(into, true) }
+        })()
+    }
+    under := (key: string) => {
+        var found: string[] = []
+        var waiting = [key]
+        for waiting.length > 0 {
+            next := waiting[0]
+            waiting = slice(waiting, 1, waiting.length)
+            answer := fileRequest(host(), "list", next, Json {})
+            if answer.text("error") != "" { problem = answer.text("error"); return [] }
+            for entry in org == "" ? answer.get("data").rows("entries") : answer.get("data").list() {
+                if entry.flag("isDirectory") { waiting.push(entry.text("key")) } else { found.push(entry.text("key")) }
+            }
+        }
+        return found
+    }
+    download := (keys: string[]) => {
+        if working { return }
+        working = true
+        base := folder
+        rows := entries
+        spawn (() => {
+            var files: string[] = []
+            for key in keys {
+                var directory = false
+                for entry in rows { if entry.text("key") == key { directory = entry.flag("isDirectory") } }
+                if directory { for file in under(key) { files.push(file) } } else { files.push(key) }
+            }
+            if files.length == 0 { if problem == "" { problem = "There are no files to download." } } else {
+                follow(files.length == 1 ? fileName(files[0]) : files.length + " files", () => downloadFiles(host(), files, base))
+            }
+            working = false
+        })()
+    }
+    makeFolder := () => {
+        wrong := nameProblem(trim(newName))
+        if wrong != "" { newProblem = wrong; return }
+        newProblem = ""
+        into := folder
+        spawn (() => {
+            answer := fileRequest(host(), "mkdir", inFolder(into, trim(newName)), Json {})
+            if answer.text("error") != "" { newProblem = answer.text("error"); return }
+            adding = false
+            newName = ""
+            if into == folder { load(into, true) }
+        })()
+    }
+    removeAll := () => {
+        if working { return }
+        working = true
+        rows := entries
+        keys := picked
+        into := folder
+        spawn (() => {
+            var failed = ""
+            for entry in rows {
+                if !includes(keys, entry.text("key")) { continue }
+                answer := fileRequest(host(), "delete", entry.text("key"), Json { isDir: entry.flag("isDirectory") })
+                if answer.text("error") != "" { failed = answer.text("error") }
+            }
+            working = false
+            if into == folder { load(into, true) }
+            if failed != "" { notice(failed) }
+        })()
+    }
+    act := (entry: Json, what: string) => {
+        acting = entry.set("what", what)
+        actingText = what == "chmod" ? octal(entry.num("mode")) : entry.text("name")
+        actingProblem = ""
+        if what != "delete" { spawn (() => { sleep(30); focusControl("sftp-act") })() }
+    }
+    finishAct := () => {
+        what := acting.text("what")
+        key := acting.text("key")
+        if working || what == "" { return }
+        name := trim(actingText)
+        mode := readOctal(name)
+        wrong := what == "rename" ? nameProblem(name) : what == "chmod" && mode < 0 ? "Enter three or four digits from 0 to 7" : ""
+        if wrong != "" { actingProblem = wrong; return }
+        if what == "rename" && name == acting.text("name") { acting = jsonValue(null); return }
+        working = true
+        actingProblem = ""
+        into := folder
+        directory := acting.flag("isDirectory")
+        spawn (() => {
+            answer := fileRequest(host(), what, key, what == "rename" ? Json { to: inFolder(into, name) } : what == "chmod" ? Json { mode } : Json { isDir: directory })
+            working = false
+            if answer.text("error") != "" { actingProblem = answer.text("error"); return }
+            if into == folder { load(into, true) }
+        })()
+    }
+    shown := shownEntries(entries, search)
+    everything := allPicked(shown, picked)
+    return (
+        <div class="relative flex-1 min-h-0 bg-surface flex flex-col" role="region" ariaLabel="Files">
+            <div class="flex items-center gap-2 px-4 py-2 border-b border-border shrink-0">
+                <label htmlFor="sftp-path" class="text-xs text-on-surface-muted font-medium shrink-0">Path</label>
+                <input id="sftp-path" ariaLabel="Path" spellCheck={false} class="flex-1 min-w-0 bg-surface-raised border border-border-strong rounded px-2 py-0.5 text-xs font-mono text-on-surface-secondary"
+                    value={typed} onInput={(v: string) => { typed = v }} onSubmit={() => { if trim(typed) == "" { typed = folder } else { load(cleanPath(trim(typed)), false) } }}
+                    onKeyDown={(key: string) => { if key == "escape" { typed = folder } }} />
+                <input ariaLabel="Filter files" placeholder="Filter…" class="w-36 bg-surface-overlay border border-border-strong rounded px-2 py-0.5 text-xs text-on-surface-secondary" value={search}
+                    onInput={(v: string) => { search = v; last = -1 }} />
+                <button class={SMALL} title="Load this folder again" onClick={() => { load(folder, true) }}>Refresh</button>
+                <button class={SMALL} onClick={() => { adding = true; newName = ""; newProblem = ""; spawn (() => { sleep(30); focusControl("sftp-new-folder") })() }}>+ Folder</button>
+                <button class={SMALL} title="Upload files" onClick={() => { upload() }}>Files</button>
+            </div>
+            {picked.length > 0 ? (
+                <div class="flex items-center gap-3 px-4 py-1.5 bg-accent-muted border-b border-accent-muted-border shrink-0">
+                    <span class="text-xs text-accent-on-muted font-medium">{picked.length + " selected"}</span>
+                    <div class="flex items-center gap-2 ml-auto">
+                        <button class={SMALL} disabled={working} onClick={() => { download(picked) }}>Download</button>
+                        {sure ? (
+                            <div class="flex items-center gap-2">
+                                <span class="text-xs text-on-surface-tertiary">{picked.length == 1 ? "Delete 1 item?" : "Delete " + picked.length + " items?"}</span>
+                                <button class="px-2.5 py-1 text-xs bg-red-600 hover:bg-red-500 text-white rounded disabled:opacity-50" disabled={working} onClick={() => { removeAll() }}>{working ? "Deleting…" : "Confirm"}</button>
+                                <button class="px-2 py-1 text-xs text-on-surface-muted" onClick={() => { sure = false }}>Cancel</button>
+                            </div>
+                        ) : (<button class="px-2.5 py-1 text-xs text-danger border border-border-strong rounded" disabled={working} onClick={() => { sure = true }}>Delete</button>)}
+                        <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { picked = []; sure = false }}>Clear</button>
+                    </div>
+                </div>
+            ) : null}
+            {adding ? (
+                <div class="flex items-center gap-2 px-4 py-1.5 border-b border-border shrink-0">
+                    <input id="sftp-new-folder" ariaLabel="Folder name" placeholder="Folder name" class={FIELD + " w-48"} value={newName} onInput={(v: string) => { newName = v }} onSubmit={() => { makeFolder() }}
+                        onKeyDown={(key: string) => { if key == "escape" { adding = false } }} />
+                    <button class="px-2 py-0.5 text-xs bg-accent hover:bg-accent-hover text-on-accent rounded" onClick={() => { makeFolder() }}>Create</button>
+                    <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { adding = false }}>Cancel</button>
+                    {newProblem != "" ? <span class="text-xs text-danger" role="alert">{newProblem}</span> : null}
+                </div>
+            ) : null}
+            <div class="flex items-center text-xs text-on-surface-faint border-b border-border px-3 py-1.5 shrink-0 font-medium">
+                <div class="w-7"><input type="checkbox" ariaLabel="Select all items" checked={everything} disabled={shown.length == 0} onChange={(_on: bool) => {
+                    var keys: string[] = []
+                    if !everything { for entry in shown { keys.push(entry.text("key")) } }
+                    picked = keys
+                }} /></div>
+                <span class="flex-1">Name</span>
+                <span class="w-20 text-right">Size</span>
+                <span class="w-24 text-right">Permissions</span>
+                <span class="w-44 text-right">Last modified</span>
+                <span class="w-40" />
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto">
+                {problem != "" ? <div class="px-4 py-3 text-xs text-danger whitespace-normal" role="alert">{problem}</div> : null}
+                {loading && entries.length == 0 ? <div class="px-4 py-3 text-xs text-on-surface-faint">Loading…</div> : null}
+                {folder != "/" && search == "" ? (
+                    <button ariaLabel="Go to parent folder" class="w-full flex items-center px-3 py-1.5 text-xs text-on-surface-muted hover:bg-surface-overlay" onClick={() => { load(parentOf(folder), false) }}>
+                        <span class="w-7" /><span>..</span>
+                    </button>
+                ) : null}
+                {shown.map((entry, i) => (
+                    <div class={includes(picked, entry.text("key")) ? "flex flex-col border-b border-border bg-accent-muted" : "group flex flex-col border-b border-border hover:bg-surface-overlay"}>
+                        <div class="flex items-center px-3 py-1.5 text-xs">
+                            <div class="w-7"><input type="checkbox" ariaLabel={"Select " + entry.text("name")} checked={includes(picked, entry.text("key"))} onChange={(_on: bool, shift: bool) => { picked = togglePick(shown, picked, i, last, shift); last = i; sure = false }} /></div>
+                            {entry.flag("isDirectory") ? (
+                                <button class="flex-1 min-w-0 flex items-center gap-1.5 text-left text-on-surface-secondary font-mono hover:text-on-surface" onClick={() => { load(cleanPath(entry.text("key")), false) }}>
+                                    <icon name="chevron-right" class="size-3 text-warning shrink-0" /><span class="truncate">{entry.text("name") + "/"}</span>
+                                </button>
+                            ) : (<span class="flex-1 min-w-0 pl-4 truncate text-on-surface-secondary font-mono">{entry.text("name")}</span>)}
+                            <span class="w-20 text-right text-on-surface-muted">{entry.flag("isDirectory") ? "—" : recordingBytes(entry.num("size"))}</span>
+                            <div class="w-24 flex justify-end">
+                                {entry.get("mode").kind() == "number" ? (
+                                    <button class="font-mono text-on-surface-muted hover:text-on-surface" ariaLabel={"Change permissions of " + entry.text("name")} onClick={() => { act(entry, "chmod") }}>{octal(entry.num("mode"))}</button>
+                                ) : <span>—</span>}
+                            </div>
+                            <span class="w-44 text-right text-on-surface-muted">{formatNumericDateTime(entry.text("lastModified"))}</span>
+                            <div class="w-40 flex justify-end gap-2">
+                                <button class="text-on-surface-faint hover:text-on-surface" ariaLabel={"Download " + entry.text("name")} title="Download" disabled={working} onClick={() => { download([entry.text("key")]) }}><icon name="download" class="size-3.5" /></button>
+                                <button class="text-on-surface-faint hover:text-on-surface" ariaLabel={"Rename " + entry.text("name")} onClick={() => { act(entry, "rename") }}>Rename</button>
+                                <button class="text-on-surface-faint hover:text-danger" ariaLabel={"Delete " + entry.text("name")} onClick={() => { act(entry, "delete") }}>Delete</button>
+                            </div>
+                        </div>
+                        {acting.text("key") == entry.text("key") ? (
+                            <div class="flex flex-wrap items-center gap-2 px-10 pb-2 text-xs">
+                                {acting.text("what") == "delete" ? (<span class="text-on-surface-secondary">{entry.flag("isDirectory") ? "Delete folder?" : "Delete " + entry.text("name") + "?"}</span>) : (
+                                    <input id="sftp-act" ariaLabel={acting.text("what") == "rename" ? "New name" : "Permissions"} spellCheck={false} class={FIELD + (acting.text("what") == "rename" ? " w-64" : " w-16")} value={actingText}
+                                        onInput={(v: string) => { actingText = v }} onSubmit={() => { finishAct() }} onKeyDown={(key: string) => { if key == "escape" { acting = jsonValue(null) } }} />
+                                )}
+                                {acting.text("what") == "chmod" ? <Permissions mode={readOctal(actingText)} change={(mode: number) => { actingText = octal(mode) }} /> : null}
+                                <button class={acting.text("what") == "delete" ? "px-2 py-0.5 text-xs bg-red-600 hover:bg-red-500 text-white rounded disabled:opacity-50" : "px-2 py-0.5 text-xs bg-accent hover:bg-accent-hover text-on-accent rounded disabled:opacity-50"} disabled={working}
+                                    onClick={() => { finishAct() }}>{acting.text("what") == "delete" ? (working ? "Deleting…" : "Yes") : acting.text("what") == "rename" ? "Rename" : "Apply"}</button>
+                                <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { acting = jsonValue(null) }}>Cancel</button>
+                                {actingProblem != "" ? <span class="text-xs text-danger" role="alert">{actingProblem}</span> : null}
+                            </div>
+                        ) : null}
+                    </div>
+                ))}
+                {!loading && problem == "" && shown.length == 0 ? <div class="px-4 py-6 text-xs text-on-surface-faint text-center">{search != "" ? "No matches" : "Empty folder"}</div> : null}
+            </div>
+            {transfers.length > 0 ? (
+                <div class="border-t border-border px-4 py-2 flex flex-col gap-1 shrink-0" role="status">
+                    {transfers.map((t) => (
+                        <div class="flex items-center gap-2 text-xs">
+                            <span class="text-on-surface-muted truncate flex-1">{t.text("name")}</span>
+                            <span class={t.text("error") != "" ? "text-danger" : t.flag("done") ? "text-success" : "text-on-surface-faint"}>{t.text("error") != "" ? t.text("error") : t.flag("done") ? "Done" : "Transferring…"}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            <div class="px-4 py-1 border-t border-border text-xs text-on-surface-faint shrink-0">{loading ? "Loading…" : countLine(shown, search)}</div>
+            {question.present() ? (
+                <div class="absolute inset-0 bg-black/60 flex items-center justify-center p-6">
+                    <div class="bg-surface-raised rounded-xl p-4 max-w-lg"><TrustPrompt question={question.encode()} answer={(value: string) => { decision = value }} /></div>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func Permissions(mode: number, change: (mode: number) => void) {
+    names := ["Owner", "Group", "Others"]
+    return (
+        <div class="flex items-center gap-3" role="group" ariaLabel="Permissions">
+            {names.map((name, who) => (
+                <div class="flex items-center gap-1 text-on-surface-muted">
+                    <span>{name}</span>
+                    {["read", "write", "run"].map((right, i) => (
+                        <label class="flex items-center gap-0.5">
+                            <input type="checkbox" ariaLabel={name + " may " + right} disabled={mode < 0} checked={mode >= 0 && hasBit(mode, permissionBits()[who * 3 + i])}
+                                onChange={(on: bool) => { change(setBit(mode, permissionBits()[who * 3 + i], on)) }} />
+                            <span>{right}</span>
+                        </label>
+                    ))}
+                </div>
+            ))}
+        </div>
+    )
+}

@@ -1,0 +1,82 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { queryParam } from "std/router"
+import { editorPayload, efficiencyRoute, listReports } from "./model"
+import { indexed } from "../services/form"
+import { EfficiencyDetail } from "./Detail"
+
+func EfficiencyList(org: string, token: string, scope: string, choose: (id: string) => void, create: () => void) {
+    var owner = ""
+    var read = ""
+    var attempt = 0
+    var view = ""
+    if owner != scope {
+        owner = scope
+        view = ""
+        attempt = attempt + 1
+    }
+    version := scope + "/" + attempt
+    if read != version {
+        ticket := version
+        read = ticket
+        spawn (() => {
+            data := listReports(org,token)
+            if read == ticket { view = data }
+        })()
+    }
+    sections := jsonSubArray(view,"sections")
+    issue := jsonField(view,"error")
+    return (
+        <div class="flex-1 min-h-0 overflow-y-auto">
+            <div class="mx-auto w-full max-w-5xl px-6 py-6 flex flex-col gap-6">
+                {issue != "" ? (
+                    <div class="flex items-center gap-2 text-sm text-danger" role="alert">
+                        <span>{"Couldn’t load efficiency reports: " + issue}</span>
+                        <button class="underline" onClick={() => { attempt = attempt + 1 }}>Retry</button>
+                    </div>
+                ) : null}
+                <div class="flex items-start justify-between gap-4">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <span class="text-sm font-semibold text-on-surface">Kubernetes efficiency</span>
+                        <span class="mt-0.5 text-xs whitespace-normal text-on-surface-faint max-w-2xl">How much of each cluster’s cost bought capacity that was actually used, by cluster, namespace, workload, label, node pool or cost category. Idle capacity and cluster overhead are named, never hidden.</span>
+                    </div>
+                    <button class="shrink-0 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-on-accent" onClick={create}>New report</button>
+                </div>
+                {view == "" ? (<span class="text-sm text-on-surface-faint">Loading…</span>) : issue == "" && sections.length == 0 ? (
+                    <div class="rounded-lg border border-dashed border-border p-6 text-sm text-on-surface-secondary whitespace-normal">
+                        No efficiency reports yet. Create one to see how much of your clusters’ cost is used, requested but unused, or idle.
+                    </div>
+                ) : null}
+                {sections.map((section) => (
+                    <div class="flex flex-col gap-2">
+                        {sections.length > 1 ? (<span class="text-xs font-semibold tracking-wide text-on-surface-faint">{jsonField(section,"label")}</span>) : null}
+                        <div class="flex flex-col overflow-hidden rounded-lg border border-border">
+                            {indexed(jsonSubArray(section,"reports")).map((item) => (
+                                <button class={"flex w-full flex-col items-start gap-0.5 px-4 py-3 text-left hover:bg-surface-sunken " + (item.index > 0 ? "border-t border-border" : "")}
+                                    onClick={() => { choose(jsonField(item.data,"id")) }}>
+                                    <span class="text-sm font-medium text-on-surface whitespace-normal">{jsonField(item.data,"name")}</span>
+                                    {jsonField(item.data,"description") != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(item.data,"description")}</span>) : null}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func KubernetesPanel(org: string, token: string, route: string, workspace: number, revision: number, open: (path: string) => void, modal: (payload: string) => void) {
+    id := queryParam(route,"report")
+    page := "" + workspace + "/" + org + "/" + route
+    if org == "" {
+        return (
+            <div class="flex flex-1 items-center justify-center px-8 text-center text-sm text-on-surface-faint whitespace-normal">
+                Kubernetes efficiency reports live in Infrawrench Cloud. Sign in and pick an organization to see them.
+            </div>
+        )
+    }
+    if id == "" {
+        return <EfficiencyList org={org} token={token} scope={page + "/" + revision} choose={(next: string) => { open(efficiencyRoute(next)) }} create={() => { modal(editorPayload("create","")) }} />
+    }
+    return <EfficiencyDetail org={org} token={token} id={id} scope={page} revision={revision} back={() => { open(efficiencyRoute("")) }} modal={modal} />
+}

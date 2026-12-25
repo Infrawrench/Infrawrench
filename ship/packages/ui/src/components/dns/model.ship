@@ -1,0 +1,67 @@
+import { dnsTable } from "./rows"
+import { measureText } from "std/app"
+import { jsonField } from "std/json"
+import { max } from "std/math"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { now } from "std/time"
+import { localInventory } from "../inventory/local/records"
+import { dnsInventory } from "../inventory/local/dns"
+import { orgRequest } from "../organization"
+
+export func loadInventory(org: string, token: string, desktop: bool) string {
+    if org == "" {
+        if !desktop { return "{\"error\":\"Choose an organization to read the DNS inventory.\"}" }
+        return dnsTable(dnsInventory(localInventory(infrawrenchDbPath(),false),now()).encode())
+    }
+    return dnsTable(orgRequest(org,token,"GET","/dns",""))
+}
+
+export func filtered(records: string[], status: string) string[] {
+    if status == "all" { return records }
+    var out: string[] = []
+    for item in records {
+        if status == jsonField(item,"status") { out.push(item) }
+    }
+    return out
+}
+
+export func badge(status: string) string {
+    if status == "dangling" { return "bg-red-500/10 text-danger" }
+    if status == "owned" { return "bg-emerald-500/10 text-success" }
+    if status == "external" { return "bg-surface-overlay text-on-surface-tertiary" }
+    return "bg-surface-overlay text-on-surface-faint"
+}
+
+export struct Columns {
+    kind: number
+    name: number
+    account: number
+    ttl: number
+    status: number
+}
+
+export func widths(items: string[], zones: bool) Columns {
+    var kind = 0
+    var name = 0
+    var account = 0
+    var ttl = 0
+    var status = 0
+    for item in items {
+        account = max(account,measureText(jsonField(item,"pluginName") + " · " + jsonField(item,"accountName"),12,400))
+        title := measureText(jsonField(item,"displayName"),14,500)
+        if zones {
+            name = max(name,title)
+            status = max(status,measureText(jsonField(item,"warning"),11,500))
+        } else {
+            proxy := jsonField(item,"proxied") == "true" ? 24 + measureText("Proxied",11,400) : 0
+            name = max(name,title + proxy)
+            kind = max(kind,measureText(jsonField(item,"type"),12,400))
+            ttl = max(ttl,measureText(jsonField(item,"duration"),12,400))
+            status = max(status,measureText(jsonField(item,"label"),11,500))
+        }
+    }
+    return Columns {
+        kind: kind + 50, name: name + (zones ? 32 : 24), account: account + 24, ttl: ttl + 24,
+        status: status == 0 ? 32 : status + 48
+    }
+}

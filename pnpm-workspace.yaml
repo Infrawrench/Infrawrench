@@ -4,6 +4,7 @@ packages:
   - "git/packages/*"
   - "wakebox/packages/*"
   - "plugingen"
+  - "ship"
 
 # TypeScript 7 packages depend on this (`"typescript": "catalog:"`). It is
 # tsc-rs installed under the name `typescript` (`@tsc-rs/typescript`). website

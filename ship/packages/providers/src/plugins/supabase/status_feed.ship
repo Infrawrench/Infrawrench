@@ -1,0 +1,71 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func supabaseStatusPageUrl() string {
+    return "https://status.supabase.com"
+}
+
+export func mapComponent(name: string) Json {
+    trimmed := trim(name)
+    if testPattern("^[a-z]{2}-[a-z]+-\\d$", "", trimmed) {
+        return Json { regions: [trimmed] }
+    }
+    if trimmed == "Management API" || trimmed == "Dashboard" {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    if trimmed == "Database" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-project", "supabase-branch", "supabase-read-replica", "supabase-backup"]
+        }
+    }
+    if trimmed == "Connection Pooler" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-project", "supabase-read-replica"]
+        }
+    }
+    if trimmed == "Auth" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-auth", "supabase-sso-provider", "supabase-third-party-auth", "supabase-signing-key"]
+        }
+    }
+    if trimmed == "Storage" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-bucket"]
+        }
+    }
+    if trimmed == "Edge Functions" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-function", "supabase-secret"]
+        }
+    }
+    if trimmed == "Realtime" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-project"]
+        }
+    }
+    if trimmed == "API Gateway" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: ["supabase-project", "supabase-api-key"]
+        }
+    }
+    return Json { services: [trimmed] }
+}
+
+export func parseSupabaseStatusFeed(body: string) Json[] {
+    all := parseStatuspageIncidents(body, supabaseStatusPageUrl(), (name: string) => mapComponent(name))
+    var active: Json[] = []
+    for incident in all {
+        if incident.text("state") != "resolved" && incident.text("resolvedAt") == "" {
+            active.push(incident)
+        }
+    }
+    return active
+}

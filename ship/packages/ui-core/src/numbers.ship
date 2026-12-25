@@ -1,0 +1,35 @@
+import { containsText, splitOrEmpty, trim } from "std/str"
+
+export func unsignedValue(text: string, fallback: number) number {
+    if text == "" || text.length > 15 { return fallback }
+    var result = 0
+    for digit in splitOrEmpty(text,"") {
+        if digit != "" {
+            var index = 0
+            var matched = false
+            for candidate in ["0","1","2","3","4","5","6","7","8","9"] {
+                if candidate == digit { result = result * 10 + index; matched = true }
+                index = index + 1
+            }
+            if !matched { return fallback }
+        }
+    }
+    return result
+}
+
+export func monthlyCents(input: string) string {
+    parts := splitOrEmpty(trim(input), ".")
+    if parts.length == 0 || parts.length > 2 { return "" }
+    fraction := parts.length == 2 ? parts[1] : ""
+    if fraction.length > 2 { return "" }
+    cents := parts[0] + fraction + (fraction.length == 0 ? "00" : fraction.length == 1 ? "0" : "")
+    var cleaned = ""
+    for digit in splitOrEmpty(cents, "") {
+        if digit != "" {
+            if trim(digit) == "" || !containsText("0123456789", digit) { return "" }
+            if cleaned != "" || digit != "0" { cleaned = cleaned + digit }
+        }
+    }
+    if cleaned.length > 14 { return "" }
+    return cleaned
+}

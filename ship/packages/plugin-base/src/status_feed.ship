@@ -1,0 +1,240 @@
+import { readJson, jsonValue } from "std/json"
+import { indexOf, join, len, replace, substring, trim, words } from "std/str"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+
+func normalizeState(status: string) string {
+    if status == "identified" { return "identified" }
+    if status == "monitoring" || status == "verifying" { return "monitoring" }
+    if status == "resolved" || status == "postmortem" || status == "completed" { return "resolved" }
+    return "investigating"
+}
+
+func normalizeImpact(impact: string, status: string) string {
+    if status == "scheduled" || status == "in_progress" || impact == "maintenance" { return "maintenance" }
+    if impact == "critical" { return "critical" }
+    if impact == "major" { return "major" }
+    return "minor"
+}
+
+// Every match replaced, each where it stands.
+func swap(text: string, pattern: string, flags: string, by: string) string {
+    var out = ""
+    var rest = text
+    for m in findMatches(pattern, flags, text).list() {
+        found := m.list()[0].asText()
+        at := indexOf(rest, found)
+        if found == "" || at < 0 { continue }
+        out = out + substring(rest, 0, at) + by
+        rest = substring(rest, at + len(found), len(rest))
+    }
+    return out + rest
+}
+
+export func stripStatusHtml(html: string) string {
+    var out = replace(html, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = swap(out, "<br\\s*/?>", "i", " ")
+    out = swap(out, "<[^>]+>", "", "")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&#39;", "'")
+    out = replace(out, "&apos;", "'")
+    out = replace(out, "&nbsp;", " ")
+    out = replace(out, "&amp;", "&")
+    return join(words(out), " ")
+}
+
+// The first of these the feed has, even when it is empty.
+func firstOf(row: Json, keys: string[], otherwise: string) string {
+    for key in keys { if row.get(key).present() { return row.text(key) } }
+    return otherwise
+}
+
+// A feed that could not be read. It must not look like one without incidents,
+// because those that are missing from a feed count as over.
+export func brokenFeed(why: string) Json[] { return [Json { brokenFeed: why }] }
+
+// Why a feed could not be read, or nothing.
+export func feedProblem(incidents: Json[]) string { return incidents.length == 1 ? incidents[0].text("brokenFeed") : "" }
+
+// The incidents of { ok, incidents, error }, where some call them items.
+export func feedRows(read: Json) Json[] {
+    if !read.flag("ok") { return brokenFeed(read.text("error") != "" ? read.text("error") : "The status feed could not be read") }
+    return read.get("incidents").kind() == "array" ? read.rows("incidents") : read.rows("items")
+}
+
+export func parseStatuspageIncidents(body: string, statusPageUrl: string, mapComponent: (name: string) => Json) Json[] {
+    parsed := readJson(body)
+    if parsed.get("incidents").kind() != "array" {
+        return []
+    }
+    var out: Json[] = []
+    for raw in parsed.rows("incidents") {
+        id := raw.text("id")
+        if id == "" || raw.get("id").kind() != "string" { continue }
+        var componentNames: string[] = []
+        for comp in raw.rows("components") {
+            if comp.text("name") != "" { componentNames.push(comp.text("name")) }
+        }
+        var regions: string[] = []
+        var services: string[] = []
+        var resourceTypes: string[] = []
+        var providerWide = componentNames.length == 0
+        var mappedAny = componentNames.length == 0
+        for name in componentNames {
+            mapping := mapComponent(name)
+            if !mapping.present() || mapping.kind() != "object" { continue }
+            mappedAny = true
+            for r in mapping.rows("regions") {
+                v := r.asText()
+                if v != "" && !includes(regions, v) { regions.push(v) }
+            }
+            for s in mapping.rows("services") {
+                v := s.asText()
+                if v != "" && !includes(services, v) { services.push(v) }
+            }
+            for t in mapping.rows("resourceTypes") {
+                v := t.asText()
+                if v != "" && !includes(resourceTypes, v) { resourceTypes.push(v) }
+            }
+            if mapping.flag("providerWide") { providerWide = true }
+        }
+        if !mappedAny { continue }
+        updates := raw.rows("incident_updates")
+        latest := updates.length > 0 ? updates[0] : Json {}
+        url := firstOf(raw, ["shortlink"], statusPageUrl)
+        lastUpdateAt := firstOf(latest, ["created_at", "display_at"], raw.text("updated_at"))
+        startedAt := firstOf(raw, ["started_at", "created_at"], "1970-01-01T00:00:00.000Z")
+        title := firstOf(raw, ["name"], "Provider incident")
+        var item = Json {
+            externalId: id,
+            title,
+            state: normalizeState(raw.text("status")),
+            impact: normalizeImpact(raw.text("impact"), raw.text("status")),
+            startedAt,
+            regions,
+            services
+        }
+        if url != "" { item = item.set("url", jsonValue(url)) }
+        if raw.text("resolved_at") != "" { item = item.set("resolvedAt", jsonValue(raw.text("resolved_at"))) }
+        if lastUpdateAt != "" { item = item.set("lastUpdateAt", jsonValue(lastUpdateAt)) }
+        if latest.text("body") != "" {
+            item = item.set("lastUpdateText", jsonValue(stripStatusHtml(latest.text("body"))))
+        }
+        if resourceTypes.length > 0 { item = item.set("resourceTypes", jsonValue(resourceTypes)) }
+        if providerWide { item = item.set("providerWide", jsonValue(true)) }
+        out.push(item)
+    }
+    return out
+}
+
+func firstXmlTag(xml: string, tag: string) string {
+    matches := findMatches("<" + tag + "[^>]*>([\\s\\S]*?)</" + tag + ">", "i", xml).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    inner := trim(parts[1].asText())
+    cdata := findMatches("^<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>$", "", inner).list()
+    if cdata.length > 0 && cdata[0].list().length > 1 {
+        return trim(cdata[0].list()[1].asText())
+    }
+    return inner
+}
+
+export func parseStatusFeedXml(body: string) Json[] {
+    var items: Json[] = []
+    blocks := findMatches("<(?:item|entry)[\\s>][\\s\\S]*?</(?:item|entry)>", "i", body).list()
+    for b in blocks {
+        block := b.list()[0].asText()
+        title := firstXmlTag(block, "title")
+        if title == "" { continue }
+        guid := firstXmlTag(block, "guid")
+        if guid == "" { guid = firstXmlTag(block, "id") }
+        if guid == "" { guid = title }
+        var link = firstXmlTag(block, "link")
+        if link == "" {
+            hrefs := findMatches("<link[^>]*href=\"([^\"]+)\"", "i", block).list()
+            if hrefs.length > 0 && hrefs[0].list().length > 1 {
+                link = hrefs[0].list()[1].asText()
+            }
+        }
+        publishedAt := firstXmlTag(block, "pubDate")
+        if publishedAt == "" { publishedAt = firstXmlTag(block, "published") }
+        if publishedAt == "" { publishedAt = firstXmlTag(block, "updated") }
+        desc := firstXmlTag(block, "description")
+        if desc == "" { desc = firstXmlTag(block, "summary") }
+        var item = Json { guid, title: stripStatusHtml(title) }
+        if link != "" { item = item.set("link", jsonValue(link)) }
+        if publishedAt != "" { item = item.set("publishedAt", jsonValue(publishedAt)) }
+        if desc != "" { item = item.set("description", jsonValue(stripStatusHtml(desc))) }
+        items.push(item)
+    }
+    return items
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func parses_rss_status_feed_xml() {
+        xml := "<rss><channel><item><guid>g1</guid><title><![CDATA[Outage in <b>US</b>]]></title><link>https://status.test/1</link><pubDate>Tue, 01 Dec 2026 00:00:00 GMT</pubDate><description>&lt;p&gt;Investigating&lt;/p&gt;</description></item></channel></rss>"
+        items := parseStatusFeedXml(xml)
+        assertEq(items.length, 1)
+        assertEq(items[0].text("guid"), "g1")
+        assertEq(items[0].text("title"), "Outage in US")
+        assertEq(items[0].text("description"), "Investigating")
+        assertEq(items[0].text("link"), "https://status.test/1")
+        assertEq(items[0].text("publishedAt"), "Tue, 01 Dec 2026 00:00:00 GMT")
+    }
+
+    [test]
+    func parses_atom_feed_and_strips_status_html() {
+        assertEq(stripStatusHtml("<p>Line&nbsp;1<br/>Line &amp; 2</p>"), "Line 1 Line & 2")
+        atom := "<feed><entry><id>atom-1</id><title>DB Maintenance</title><link href=\"https://status.test/a1\"/><updated>2026-12-01T10:00:00Z</updated><summary>Completed &quot;ok&quot;</summary></entry></feed>"
+        items := parseStatusFeedXml(atom)
+        assertEq(items.length, 1)
+        assertEq(items[0].text("guid"), "atom-1")
+        assertEq(items[0].text("link"), "https://status.test/a1")
+        assertEq(items[0].text("publishedAt"), "2026-12-01T10:00:00Z")
+        assertEq(items[0].text("description"), "Completed \"ok\"")
+    }
+
+    [test]
+    func parses_statuspage_incidents_with_component_mapping() {
+        body := Json {
+            incidents: [
+                Json {
+                    id: "inc-1",
+                    name: "API Latency",
+                    status: "monitoring",
+                    impact: "major",
+                    started_at: "2026-12-01T00:00:00Z",
+                    shortlink: "https://stspg.io/1",
+                    components: [Json { name: "US API" }],
+                    incident_updates: [Json { created_at: "2026-12-01T00:10:00Z", body: "<p>Watching</p>" }]
+                },
+                Json {
+                    id: "inc-skip",
+                    name: "Ignored Component",
+                    status: "investigating",
+                    impact: "minor",
+                    components: [Json { name: "Unrelated" }]
+                }
+            ]
+        }.encode()
+        incidents := parseStatuspageIncidents(body, "https://status.example.com", (name: string) => {
+            if name == "US API" {
+                return Json { regions: ["us-east"], services: ["api"], resourceTypes: ["endpoint"] }
+            }
+            return jsonValue(null)
+        })
+        assertEq(incidents.length, 1)
+        assertEq(incidents[0].text("externalId"), "inc-1")
+        assertEq(incidents[0].text("state"), "monitoring")
+        assertEq(incidents[0].text("impact"), "major")
+        assertEq(incidents[0].text("lastUpdateText"), "Watching")
+        assertEq(incidents[0].text("url"), "https://stspg.io/1")
+        assert(!incidents[0].flag("providerWide"), "component-scoped incident should not be providerWide")
+    }
+}

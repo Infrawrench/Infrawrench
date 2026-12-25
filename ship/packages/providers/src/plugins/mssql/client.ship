@@ -1,0 +1,393 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, stripPrefix, contains, len, indexOf, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { includes, dict } from "std/collections"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { finite, parseNumber } from "std/math"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, SqlHostServices, replyError, replyJson, replyOk, sqlOf } from "@infrawrench/ship-plugin-base/types"
+
+func isSystemDb(name: string) bool {
+    return includes(["master", "tempdb", "model", "msdb"], name)
+}
+
+func hostFromConnectionString(cs: string) string {
+    parsed := resolveUrl(cs, "")
+    if parsed.present() && parsed.text("hostname") != "" {
+        return parsed.text("hostname")
+    }
+    return "unknown"
+}
+
+func dbFromConnectionString(cs: string) string {
+    parsed := resolveUrl(cs, "")
+    if parsed.present() {
+        name := stripPrefix(parsed.text("path"), "/")
+        if name != "" { return name }
+    }
+    return "master"
+}
+
+func connectionStringForDatabase(cs: string, dbName: string) string {
+    parsed := resolveUrl(cs, "")
+    if !parsed.present() { return cs }
+    schemeIdx := indexOf(cs, "://")
+    if schemeIdx < 0 { return cs }
+    rest := substring(cs, schemeIdx + 3, len(cs))
+    slashIdx := indexOf(rest, "/")
+    qIdx := indexOf(rest, "?")
+    hIdx := indexOf(rest, "#")
+
+    var pathStart = len(rest)
+    if slashIdx >= 0 && slashIdx < pathStart { pathStart = slashIdx }
+    if qIdx >= 0 && qIdx < pathStart { pathStart = qIdx }
+    if hIdx >= 0 && hIdx < pathStart { pathStart = hIdx }
+
+    var suffixStart = len(rest)
+    if qIdx >= 0 && qIdx < suffixStart { suffixStart = qIdx }
+    if hIdx >= 0 && hIdx < suffixStart { suffixStart = hIdx }
+
+    prefix := substring(cs, 0, schemeIdx + 3 + pathStart)
+    suffix := substring(cs, schemeIdx + 3 + suffixStart, len(cs))
+    return prefix + "/" + dbName + suffix
+}
+
+func databaseNameFromResourceId(resourceId: string) string {
+    if resourceId == "" { return "" }
+    parts := split(resourceId, ":")
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+func validateDatabaseName(value: string, allowSystem: bool) Json {
+    dbName := trim(value)
+    if dbName == "" {
+        return Json { ok: false, error: "Database name is required" }
+    }
+    if len(dbName) > 128 || contains(dbName, "]") || contains(dbName, "\u0000") {
+        return Json { ok: false, error: "Invalid database name" }
+    }
+    if !allowSystem && isSystemDb(dbName) {
+        return Json { ok: false, error: "Cannot create system database \"" + dbName + "\"" }
+    }
+    return Json { ok: true, value: dbName }
+}
+
+func optionalIdentifier(value: string) Json {
+    identifier := trim(value)
+    if identifier == "" {
+        return Json { ok: true, value: "" }
+    }
+    if !testPattern("^[A-Za-z0-9_]+$", "", identifier) {
+        return Json { ok: false, error: "Invalid SQL Server identifier" }
+    }
+    return Json { ok: true, value: identifier }
+}
+
+func makeDatabaseResource(accountId: string, host: string, dbName: string, timestamp: string) Json {
+    return Json {
+        id: accountId + ":mssql-database:" + dbName,
+        pluginId: "mssql",
+        resourceTypeId: "mssql-database",
+        accountId,
+        displayName: dbName,
+        externalId: dbName,
+        fields: Json { host, database: dbName },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func listDatabases(connectionString: string, sql: SqlHostServices, typeId: string, accountId: string) Json {
+    if typeId != "mssql-database" {
+        return Json { ok: false, error: "MSSQL plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    timestamp := isoFromMillis(now())
+
+    queryFn := sql.query
+    if queryFn != null {
+        var emptyParams: Json[] = []
+        rowsRes := queryFn("SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name", emptyParams)
+        if !replyOk(rowsRes) {
+            return Json { ok: false, error: "MSSQL plugin: failed to list databases: " + replyError(rowsRes) }
+        }
+        rowsJson := replyJson(rowsRes)
+        if rowsJson.kind() != "array" {
+            return Json { ok: false, error: "MSSQL plugin: unexpected response listing databases" }
+        }
+        host := hostFromConnectionString(connectionString)
+        var items: Json[] = []
+        for row in rowsJson.list() {
+            items.push(makeDatabaseResource(accountId, host, row.text("name"), timestamp))
+        }
+        return Json { ok: true, items }
+    }
+
+    dbName := dbFromConnectionString(connectionString)
+    host := hostFromConnectionString(connectionString)
+    return Json {
+        ok: true,
+        items: [makeDatabaseResource(accountId, host, dbName, timestamp)]
+    }
+}
+
+export func createMssqlClient(credentials: Json, services: HostServices) PluginClient | null {
+    connectionString := credentials.text("connectionString")
+    if connectionString == "" {
+        return null
+    }
+    sql := sqlOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("introspect", (_args: Json[]) => {
+        queryFn := sql.query
+        if queryFn == null {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        var emptyParams: Json[] = []
+        tRes := queryFn(
+            "SELECT TABLE_SCHEMA + '.' + TABLE_NAME AS name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_CATALOG = DB_NAME() AND TABLE_TYPE = 'BASE TABLE' ORDER BY name",
+            emptyParams
+        )
+        if !replyOk(tRes) { return ClientReply.Err("MSSQL plugin: failed to introspect tables", 0) }
+
+        cRes := queryFn(
+            "SELECT TABLE_SCHEMA + '.' + TABLE_NAME AS table_name, COLUMN_NAME AS column_name, DATA_TYPE AS data_type FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_CATALOG = DB_NAME() ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+            emptyParams
+        )
+        if !replyOk(cRes) { return ClientReply.Err("MSSQL plugin: failed to introspect columns", 0) }
+
+        pRes := queryFn(
+            "SELECT kcu.TABLE_SCHEMA + '.' + kcu.TABLE_NAME AS table_name, kcu.COLUMN_NAME AS column_name\n         FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc\n         JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu\n           ON tc.CONSTRAINT_CATALOG = kcu.CONSTRAINT_CATALOG\n          AND tc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA\n          AND tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME\n         WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND kcu.TABLE_CATALOG = DB_NAME()\n         ORDER BY kcu.ORDINAL_POSITION",
+            emptyParams
+        )
+        if !replyOk(pRes) { return ClientReply.Err("MSSQL plugin: failed to introspect primary keys", 0) }
+
+        colsByTable := dict<Json[]>()
+        for col in replyJson(cRes).list() {
+            tName := col.text("table_name")
+            colsByTable.append(tName, Json {
+                name: col.text("column_name"),
+                type: col.text("data_type")
+            })
+        }
+
+        pksByTable := dict<string[]>()
+        for pk in replyJson(pRes).list() {
+            pksByTable.append(pk.text("table_name"), pk.text("column_name"))
+        }
+
+        var result: Json[] = []
+        for t in replyJson(tRes).list() {
+            name := t.text("name")
+            result.push(Json {
+                name,
+                columns: colsByTable.getOr(name, []),
+                pkColumns: pksByTable.getOr(name, [])
+            })
+        }
+        return ClientReply.Ok(jsonValue(result))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listDatabases(connectionString, sql, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := listDatabases(connectionString, sql, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            for item in res.rows("items") {
+                if item.text("id") == resourceId {
+                    return ClientReply.Ok(item)
+                }
+            }
+            return ClientReply.Err("MSSQL plugin: resource " + typeId + "/" + resourceId + " not found", 0)
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId == "mssql-database" {
+                if outputKey == "connectionString" {
+                    dbName := databaseNameFromResourceId(resourceId)
+                    if dbName == "" { return ClientReply.Err("Cannot parse database name", 0) }
+                    return ClientReply.Ok(jsonValue(connectionStringForDatabase(connectionString, dbName)))
+                }
+                if outputKey == "serverVersion" {
+                    queryFn := sql.query
+                    if queryFn == null {
+                        return ClientReply.Ok(jsonValue(""))
+                    }
+                    var emptyParams: Json[] = []
+                    rowsRes := queryFn("SELECT @@VERSION AS version", emptyParams)
+                    if !replyOk(rowsRes) {
+                        return ClientReply.Err("MSSQL plugin: failed to query server version", 0)
+                    }
+                    rows := replyJson(rowsRes).list()
+                    ver := rows.length > 0 ? rows[0].text("version") : ""
+                    verLines := split(ver, "\n")
+                    return ClientReply.Ok(jsonValue(verLines.length > 0 ? verLines[0] : ""))
+                }
+            }
+            return ClientReply.Err("MSSQL plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId != "mssql-database" {
+                return ClientReply.Err("MSSQL plugin: no create config for type \"" + typeId + "\"", 0)
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Database name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "appdb"
+                    },
+                    Json {
+                        key: "collation",
+                        label: "Collation",
+                        kind: "text",
+                        required: false,
+                        placeholder: "SQL_Latin1_General_CP1_CI_AS"
+                    }
+                ]
+            })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "mssql-database" {
+                return ClientReply.Err("MSSQL plugin: createResource not supported for type \"" + typeId + "\"", 0)
+            }
+            execFn := sql.execute
+            if execFn == null {
+                return ClientReply.Err("MSSQL SQL service not available", 0)
+            }
+            nameCheck := validateDatabaseName(fields.text("name"), false)
+            if !nameCheck.flag("ok") { return ClientReply.Err(nameCheck.text("error"), 0) }
+            dbName := nameCheck.text("value")
+
+            collationCheck := optionalIdentifier(fields.text("collation"))
+            if !collationCheck.flag("ok") { return ClientReply.Err(collationCheck.text("error"), 0) }
+            collation := collationCheck.text("value")
+
+            var statement = "CREATE DATABASE [" + dbName + "]"
+            if collation != "" {
+                statement = statement + " COLLATE " + collation
+            }
+            var emptyParams: Json[] = []
+            execRes := execFn(statement, emptyParams)
+            if !replyOk(execRes) {
+                return ClientReply.Err("MSSQL plugin: failed to create database", 0)
+            }
+            timestamp := isoFromMillis(now())
+            return ClientReply.Ok(makeDatabaseResource(accountId, hostFromConnectionString(connectionString), dbName, timestamp))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId != "mssql-database" {
+                return ClientReply.Err("MSSQL plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+            }
+            execFn := sql.execute
+            if execFn == null {
+                return ClientReply.Err("MSSQL SQL service not available", 0)
+            }
+            dbName := databaseNameFromResourceId(resourceId)
+            if dbName == "" { return ClientReply.Err("Cannot parse database name", 0) }
+            if isSystemDb(dbName) {
+                return ClientReply.Err("Cannot delete system database \"" + dbName + "\"", 0)
+            }
+            nameCheck := validateDatabaseName(dbName, true)
+            if !nameCheck.flag("ok") { return ClientReply.Err(nameCheck.text("error"), 0) }
+
+            var emptyParams: Json[] = []
+            execRes := execFn("DROP DATABASE [" + dbName + "]", emptyParams)
+            if !replyOk(execRes) {
+                return ClientReply.Err("MSSQL plugin: failed to delete database", 0)
+            }
+            return ClientReply.Void
+        },
+        renderDetail: (resource: Json) => {
+            var tables = jsonValue([])
+            tablesRaw := resource.get("resolvedOutputs").text("__tables__")
+            if tablesRaw != "" {
+                parsed := readJson(tablesRaw)
+                if parsed.kind() == "array" { tables = parsed }
+            }
+            fields := resource.get("fields")
+            host := fields.text("host")
+            database := fields.text("database")
+            return ClientReply.Ok(Json {
+                title: resource.text("displayName"),
+                subtitle: joinSubtitle([host != "" ? host : "SQL Server", database]),
+                status: Json { kind: "status-dot", status: "info" },
+                sections: [
+                    Json {
+                        kind: "section",
+                        title: "Connection",
+                        children: [
+                            Json {
+                                kind: "key-value-list",
+                                items: [
+                                    Json { key: "Host", value: host != "" ? host : "—" },
+                                    Json { key: "Database", value: database != "" ? database : "—" }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                headerActions: [
+                    Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+                ],
+                sqlEditor: Json {
+                    connectionStringOutputKey: "connectionString",
+                    defaultQuery: "SELECT TOP 20 TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_CATALOG = DB_NAME() ORDER BY TABLE_SCHEMA, TABLE_NAME;",
+                    tables
+                }
+            })
+        },
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info" }
+        },
+        fetchDashboardStats: (_opts: Json) => {
+            queryFn := sql.query
+            if queryFn == null {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Version", value: "" },
+                    Json { label: "Tables", value: "0" }
+                ]))
+            }
+            var emptyParams: Json[] = []
+            vRes := queryFn("SELECT @@VERSION AS version", emptyParams)
+            if !replyOk(vRes) { return ClientReply.Err("MSSQL plugin: failed to query version", 0) }
+            tRes := queryFn(
+                "SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_CATALOG = DB_NAME() AND TABLE_TYPE = 'BASE TABLE'",
+                emptyParams
+            )
+            if !replyOk(tRes) { return ClientReply.Err("MSSQL plugin: failed to query table count", 0) }
+
+            vRows := replyJson(vRes).list()
+            versionRaw := vRows.length > 0 ? vRows[0].text("version") : ""
+            vLines := split(versionRaw, "\n")
+            version := vLines.length > 0 ? vLines[0] : versionRaw
+
+            tRows := replyJson(tRes).list()
+            var tableCount = 0
+            if tRows.length > 0 {
+                nVal := tRows[0].get("n")
+                if nVal.kind() == "number" {
+                    tableCount = nVal.asNum()
+                } else if nVal.present() {
+                    parsedN := parseNumber(nVal.asText())
+                    if finite(parsedN) { tableCount = parsedN }
+                }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Version", value: version },
+                Json { label: "Tables", value: "" + tableCount }
+            ]))
+        },
+        capabilities
+    }
+}

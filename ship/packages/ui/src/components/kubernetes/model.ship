@@ -1,0 +1,54 @@
+import { jsonField, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { systemLocale } from "std/intl"
+import { orgRequest } from "../organization"
+import { efficiencyData } from "./data"
+import { setText } from "../services/form"
+
+export func efficiencyRoute(id: string) string {
+    return id == "" ? "/k8s-efficiency" : "/k8s-efficiency?report=" + encodeUrlComponent(id)
+}
+
+export func efficiencyPath(id: string) string {
+    return "/k8s-efficiency-reports" + (id == "" ? "" : "/" + encodeUrlComponent(id))
+}
+
+export func efficiencyModel(kind: string, input: string) string {
+    return efficiencyData(kind,input,systemLocale())
+}
+
+export func editorPayload(action: string, report: string) string {
+    return setText(jsonSet("{}","report",report == "" ? "{}" : report),"action",action)
+}
+
+export func efficiencyFolders(org: string, token: string) string {
+    folders := orgRequest(org,token,"GET","/cost-report-folders","")
+    return jsonField(folders,"error") == "" ? folders : "[]"
+}
+
+export func listReports(org: string, token: string) string {
+    reports := orgRequest(org,token,"GET",efficiencyPath(""),"")
+    if jsonField(reports,"error") != "" { return reports }
+    folders := efficiencyFolders(org,token)
+    return efficiencyModel("list",jsonSet(jsonSet("{}","reports",reports),"folders",folders))
+}
+
+export func runReport(org: string, token: string, report: string, selection: string) string {
+    if selection == "" {
+        saved := orgRequest(org,token,"POST",efficiencyPath(jsonField(report,"id")) + "/run","")
+        if jsonField(saved,"error") != "" { return saved }
+        return jsonField(saved,"result")
+    }
+    input := jsonSet(jsonSet("{}","config",jsonField(report,"config")),"selected",selection)
+    request := efficiencyModel("query",input)
+    if jsonField(request,"error") != "" { return request }
+    return orgRequest(org,token,"POST",efficiencyPath("") + "/query",request)
+}
+
+export func drawEfficiency(result: string, currency: string) string {
+    return efficiencyModel("view",setText(jsonSet("{}","result",result),"selection",currency))
+}
+
+export func efficiencyAction() string {
+    return "rounded-md border border-border px-2.5 py-1 text-xs text-on-surface-secondary hover:text-on-surface disabled:opacity-50"
+}

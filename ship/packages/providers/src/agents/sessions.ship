@@ -1,0 +1,189 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { AgentResource } from "./schema"
+import { withTimeout } from "std/time"
+import { readJson, jsonValue } from "std/json"
+import { workspace } from "@infrawrench/ship-agents/project"
+import { trim, toLower } from "std/str"
+import { includes, map } from "std/collections"
+import { ClientReply, PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { AgentContext, rows, save, unavailable } from "./context"
+import { accessSettings } from "./settings"
+import { resourceTypes, scopedId } from "../metadata"
+import { openClient, ownedBy } from "../clients"
+import { publicResource } from "../resource"
+
+export func sessionRow(ctx: AgentContext, id: string) Json {
+    return rows(ctx,sql`SELECT * FROM ${AgentSession} WHERE id=${id}`).at(0)
+}
+
+export func workspaceName(row: Json) string {
+    name := trim(row.text("workspace_name"))
+    if name != "" && name != row.text("project_name") { return name }
+    if trim(row.text("repo")) != "" { return workspace(row.text("repo")) }
+    return name == "" ? "project" : name
+}
+
+export func sessionView(row: Json) Json {
+    if !row.present() { return Json { error: "Agent session not found." } }
+    var installs: Json[] = []
+    for item in readJson(row.text("service_installs_json")).list() {
+        var info = Json { accountId: item.get("accountId"),pluginId: item.get("pluginId"),message: item.get("message") }
+        if item.text("address") != "" { info = info.set("address",item.text("address")) }
+        installs.push(info)
+    }
+    return accessSettings(row).merge(Json {
+        id: row.text("id"),repo: row.text("repo"),projectName: row.text("project_name"),workspaceName: workspaceName(row),
+        t3PolicyRestartPending: row.num("t3_policy_restart_pending") != 0,serviceInstalls: installs,
+        branchName: row.text("branch_name"),status: row.text("status"),vmResourceId: row.get("vm_resource_id"),
+        logs: readJson(row.text("logs_json")).list(),createdAt: row.text("created_at"),updatedAt: row.text("updated_at")
+    })
+}
+
+export func completed(row: Json) bool {
+    return includes(map(readJson(row.text("logs_json")).list(),(item: Json) => item.asText()),"Agent VM setup complete.")
+}
+
+export func logStep(ctx: AgentContext, id: string, message: string, status: string) bool {
+    // File sync and bootstrap can both report progress. Append against
+    // the image under the writer lock to avoid losing either message.
+    return save(ctx,sql`UPDATE ${AgentSession} SET logs_json=CASE
+        WHEN json_extract(logs_json,'$[#-1]')=${message} THEN logs_json ELSE json_insert(logs_json,'$[#]',${message}) END,
+        status=COALESCE(NULLIF(${status},''),status), updated_at=datetime('now') WHERE id=${id}`)
+}
+
+export func machineType(ctx: AgentContext, row: Json) Json {
+    account := ctx.catalog.accounts.getOr(row.text("account_id"),Json {})
+    if account.text("pluginId") != row.text("plugin_id") { return jsonValue(null) }
+    return resourceTypes(ctx.catalog,row.text("plugin_id")).get(row.text("resource_type_id"))
+}
+
+export func liveMachine(ctx: AgentContext, row: Json) Json {
+    account := row.text("account_id")
+    kind := row.text("resource_type_id")
+    id := row.text("vm_resource_id")
+    missing := jsonValue(null)
+    if !machineType(ctx,row).get("agentVm").present() || !scopedId(account,kind,id) { return missing }
+    return match openClient(ctx.catalog,account) {
+        client: PluginClient => {
+            reply: ClientReply = withTimeout(
+                15000,
+                () => client.getResource(kind, id, account),
+                ClientReply.Err("Timed out", 0)
+            )
+            resource := replyJson(reply)
+            if !ownedBy(account,row.text("plugin_id"),kind,resource) || resource.text("id") != id { return missing }
+            return resource
+        },
+        null => missing,
+    }
+}
+
+export func remember(ctx: AgentContext, resource: Json) bool {
+    kind := resourceTypes(ctx.catalog,resource.text("pluginId")).get(resource.text("resourceTypeId"))
+    snapshot := publicResource(resource,kind)
+    external := resource.text("externalId") == "" ? resource.get("id") : resource.get("externalId")
+    parent := resource.get("parentResourceId")
+    return save(ctx,sql`INSERT INTO ${AgentResource} (
+        id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json,
+        outputs_json, parent_resource_id, updated_at
+    ) VALUES (
+        ${resource.get("id")}, ${resource.get("pluginId")}, ${resource.get("resourceTypeId")},
+        ${resource.get("accountId")}, ${resource.get("displayName")}, ${external},
+        ${snapshot.get("fields").encode()}, ${snapshot.get("resolvedOutputs").encode()},
+        ${parent.present() ? parent : jsonValue(null)}, datetime('now')
+    ) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, external_id=excluded.external_id,
+        fields_json=json_patch(COALESCE(resources.fields_json,'{}'),excluded.fields_json),
+        outputs_json=excluded.outputs_json, parent_resource_id=excluded.parent_resource_id, updated_at=excluded.updated_at
+        WHERE resources.account_id=excluded.account_id AND resources.plugin_id=excluded.plugin_id
+        AND resources.resource_type_id=excluded.resource_type_id AND resources.deleted_at IS NULL`)
+}
+
+func refresh(ctx: AgentContext, row: Json) Json {
+    id := row.get("id")
+    resource := row.get("vm_resource_id")
+    recent := rows(ctx,sql`SELECT 1 FROM ${AgentResource} WHERE id=${resource}
+        AND updated_at>datetime('now','-15 seconds') AND deleted_at IS NULL`)
+    if recent.list().length != 0 { return row }
+    // Keep setup logs and cleanup records through a transient API failure.
+    current := liveMachine(ctx,row)
+    if !current.present() { return row }
+    latest := sessionRow(ctx,id.asText())
+    if !latest.present() || latest.text("vm_resource_id") != resource.asText() { return jsonValue(null) }
+    remember(ctx,current)
+    when := machineType(ctx,latest).get("sshEndpoint").get("runningWhen")
+    running := !when.present() || toLower(current.get("fields").text(when.text("fieldKey"))) == toLower(when.text("value"))
+    status := completed(latest) ? (running ? "up" : "stopped") : "setting-up"
+    if latest.text("status") == "failed" || latest.text("status") == status { return latest }
+    if !save(ctx,sql`UPDATE ${AgentSession} SET status=${status}, updated_at=datetime('now')
+        WHERE id=${id} AND status=${latest.get("status")}`) {
+        return sessionRow(ctx,id.asText())
+    }
+    return latest.set("status",status)
+}
+
+export func sessions(ctx: AgentContext) Json {
+    records := rows(ctx,sql`SELECT * FROM ${AgentSession} ORDER BY created_at DESC`)
+    if !records.present() { return unavailable() }
+    var result: Json[] = []
+    for row in records.list() {
+        current := refresh(ctx,row)
+        if current.present() { result.push(sessionView(current)) }
+    }
+    return jsonValue(result)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+    import { makeAgentFixture } from "./test_fixture"
+
+    [test]
+    func interleaved_setup_progress_stays_ordered_and_private_refs_never_enter_ui() {
+        f := makeAgentFixture()
+        defer f.close()
+
+        a := f.context(true)
+        assert(remember(a, f.row))
+
+        installsJson := jsonValue([
+            Json {
+                accountId: f.accountId,
+                pluginId: "test",
+                ref: "secret ref",
+                message: "Installed",
+                address: "demo"
+            }
+        ]).encode()
+        envJson := "{\"token\":\"secret token\"}"
+        inserted := save(
+            a,
+            sql`INSERT INTO ${AgentSession}(
+                id,repo,project_name,account_id,plugin_id,resource_type_id,
+                branch_name,vm_resource_id,service_installs_json,setup_env_json
+            ) VALUES(
+                'agent','git@example.invalid:demo.git','Demo',${f.accountId},'test','vm',
+                'branch',${f.resourceId},${installsJson},${envJson}
+            )`
+        )
+        assert(inserted)
+
+        b := f.context(true)
+        t1 := spawn logStep(a, "agent", "Cloned", "setting-up")
+        t2 := spawn logStep(b, "agent", "Installed", "setting-up")
+        assert(t1.result())
+        assert(t2.result())
+
+        assert(logStep(a, "agent", "Installed", ""))
+        assert(logStep(b, "agent", "Agent VM setup complete.", "up"))
+
+        list := sessions(a)
+        first := list.at(0)
+        assertEq(first.text("status"), "up")
+        assertEq(first.text("workspaceName"), "demo")
+        assert(first.get("logs").equivalent(jsonValue(["Cloned", "Installed", "Agent VM setup complete."])))
+        assertEq(first.rows("serviceInstalls")[0].text("address"), "demo")
+        assert(!contains(list.encode(), "secret"))
+    }
+}

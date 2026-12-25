@@ -1,0 +1,84 @@
+import { matchPath, queryParam } from "std/router"
+import { jsonField } from "std/json"
+import { WorkflowInput } from "../components/WorkflowPrompt"
+import { Workspace } from "../state/Workspace"
+
+// Pending requests belong to one run. Escape in another workspace
+// tab must never supply an answer to a workflow running in the background.
+export func workflowQuestionActive(app: Workspace) bool {
+    return (app.desktop || app.session.orgId != "") && app.workflow.scope == "workflow:" + app.session.orgId &&
+        app.workflow.question != "" && app.workflow.answer == "" && !app.workflow.stopWorkflow &&
+        app.workflow.running != "" && app.workflow.running == app.workflow.selectedId &&
+        matchPath("/workflows",app.nav.route) && queryParam(app.nav.route,"workflow") == app.workflow.running
+}
+
+export func answerWorkflowQuestion(app: Workspace, asked: string, reply: string) {
+    if workflowQuestionActive(app) && app.workflow.question == asked { app.workflow.answer = reply }
+}
+
+export func WorkflowQuestion(app: Workspace) {
+    request := app.workflow.question
+    if jsonField(request,"kind") == "provider-review" { return <div class="hidden" /> }
+    return (
+        <WorkflowInput question={request} visible={workflowQuestionActive(app)} respond={(asked: string, reply: string) => {
+            answerWorkflowQuestion(app, asked, reply)
+        }} />
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { assertEq, controlInput, controlClick } from "std/testing"
+    import { AccountState } from "../state/AccountState"
+    import { DashboardState } from "../state/DashboardState"
+    import { NavState } from "../state/NavState"
+    import { SessionState } from "../state/SessionState"
+    import { WorkflowState } from "../state/WorkflowState"
+
+    [test]
+    func late_input_from_previous_prompt_cannot_answer_different_request() {
+        app := Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "Local",
+                token: "",
+                locale: "en-US",
+                shellInstalled: true,
+                restoreBrowser: false,
+            },
+            nav: NavState {
+                route: "/workflows?workflow=one",
+                tabs: [],
+                expandedApps: [],
+                recentScope: "",
+                recentTabs: [],
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" },
+            workflow: WorkflowState {
+                scope: "workflow:",
+                question: Json { id: "first", kind: "number", message: "How many?" }.encode(),
+                selectedId: "one",
+                running: "one",
+                breakpoints: "4,7",
+                status: "running",
+            },
+        }
+        asked := app.workflow.question
+        mounted := WorkflowInput(asked, workflowQuestionActive(app), (req: string, reply: string) => {
+            answerWorkflowQuestion(app, req, reply)
+        })
+        controlInput(mounted, "workflow-answer", "3")
+        app.workflow.question = Json { id: "next", kind: "number", message: "How many?" }.encode()
+        controlClick(mounted, "Submit")
+        assertEq(app.workflow.answer, "")
+    }
+}

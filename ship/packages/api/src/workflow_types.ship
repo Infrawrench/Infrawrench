@@ -1,0 +1,239 @@
+import { dict, includes, sorted, compareText } from "std/collections"
+import { sha256 } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { currentMillis } from "./auth"
+import { rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { Answer, Outcome, newStopper, refusedAnswer, runSandbox } from "./sandbox"
+import { ApiServices } from "./types"
+
+// What workflow code can be written against: this organization's accounts and
+// what can be done with their resources.
+
+const FIELDS_MS = 600000
+const MOST_OPTIONS = 200
+const CHECK_MS = 60000
+const MOST_WRITTEN = 50
+
+// Declarations already written, by what they were written from.
+const written = dict<Outcome>()
+
+struct Kept {
+    at: number
+    fields: Json[]
+}
+
+const createFields = dict<Kept | null>()
+
+func outputsOf(kind: Json) Json[] {
+    var out: Json[] = []
+    for one in kind.rows("outputs") { out.push(Json { key: one.get("key"), label: one.get("label") }) }
+    return out
+}
+
+func deletable(kind: Json) bool { return kind.get("supportsDelete").kind() != "boolean" || kind.flag("supportsDelete") }
+
+func typeInfo(kind: Json, own: bool) Json {
+    reachable := kind.get("sshEndpoint").present() || kind.flag("supportsTerminal")
+    info := Json {
+        id: kind.get("id"),
+        displayName: kind.get("displayName"),
+        pluralDisplayName: kind.get("pluralDisplayName"),
+        outputs: outputsOf(kind),
+        supportsCreate: kind.flag("supportsCreate"),
+        supportsUpdate: kind.flag("supportsUpdate"),
+        supportsDelete: deletable(kind),
+        capabilities: own ? Json { ssh: reachable, sftp: reachable || kind.flag("supportsSftpBrowser") } : Json {}
+    }
+    return own ? info.set("storage", jsonValue(kind.flag("supportsStorageBrowser"))) : info
+}
+
+func sidecarsOf(kind: Json) Json[] {
+    var out: Json[] = []
+    for link in kind.rows("peerIntegrations") {
+        match installedPlugin(link.text("pluginId")) {
+            peer: Plugin => {
+                if peer.resourceTypes.length > 0 {
+                    var types: Json[] = []
+                    for one in peer.resourceTypes { types.push(typeInfo(one, false)) }
+                    out.push(Json { pluginId: link.get("pluginId"), displayName: peer.manifest.get("displayName"), tabLabel: link.get("tabLabel"), resourceTypes: types })
+                }
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+export func orgPlugins(services: ApiServices, orgId: string) Json[] {
+    rows := rowsOrLog(services.db, "[workflows] accounts", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+    accounts := dict<Json[]>()
+    var ids: string[] = []
+    var none: Json[] = []
+    for row in rows {
+        id := row.text("plugin_id")
+        if !includes(ids, id) { ids.push(id) }
+        held := accounts.getOr(id, none)
+        var next: Json[] = []
+        for one in held { next.push(one) }
+        next.push(Json { id: row.get("id"), pluginId: id, displayName: row.get("display_name") })
+        accounts.put(id, next)
+    }
+    var out: Json[] = []
+    for id in ids {
+        match installedPlugin(id) {
+            plugin: Plugin => {
+                var types: Json[] = []
+                for kind in plugin.resourceTypes {
+                    beside := sidecarsOf(kind)
+                    info := typeInfo(kind, true)
+                    types.push(beside.length > 0 ? info.set("sidecars", jsonValue(beside)) : info)
+                }
+                out.push(Json { pluginId: id, displayName: plugin.manifest.get("displayName"), accounts: accounts.getOr(id, none), resourceTypes: types })
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+func optionIds(field: Json) string[] {
+    var out: string[] = []
+    for name in ["options", "regions", "sizes", "images", "disks", "policies"] {
+        for one in field.rows(name) {
+            id := one.kind() == "string" ? one.asText() : (one.text("id") != "" ? one.text("id") : one.text("value"))
+            if id != "" && !includes(out, id) && out.length < MOST_OPTIONS { out.push(id) }
+        }
+        if out.length > 0 { return out }
+    }
+    return out
+}
+
+func fieldsFrom(config: Json) Json[] {
+    var out: Json[] = []
+    for field in config.rows("fields") {
+        if field.flag("transient") || field.text("key") == "" { continue }
+        var info = Json { key: field.get("key"), kind: field.get("kind"), required: field.flag("required") }
+        options := optionIds(field)
+        if options.length > 0 { info = info.set("options", jsonValue(options)) }
+        if field.text("description") != "" { info = info.set("description", field.get("description")) }
+        out.push(info)
+    }
+    return out
+}
+
+// What a create form asks for, kept for ten minutes because providers are slow
+// to say.
+export func fieldsToCreate(services: ApiServices, client: PluginClient, pluginId: string, typeId: string) Json[] {
+    key := pluginId + ":" + typeId
+    now := currentMillis(services)
+    var none: Json[] = []
+    kept := match createFields.getOr(key, null) { one: Kept => (now - one.at <= FIELDS_MS ? [one] : []), _ => [] }
+    if kept.length > 0 { return kept[0].fields }
+    if client.getCreateConfig == null { return none }
+    config := client.getCreateConfig
+    reply := config(typeId, jsonValue(null))
+    if !replyOk(reply) { return none }
+    fields := fieldsFrom(replyJson(reply))
+    createFields.put(key, Kept { at: now, fields })
+    return fields
+}
+
+func shownBy(client: PluginClient, pluginId: string, typeId: string, accountId: string) Json {
+    probe := Json {
+        id: accountId + ":" + typeId + ":__probe__",
+        pluginId,
+        resourceTypeId: typeId,
+        accountId,
+        displayName: "",
+        fields: Json {},
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: "__probe__",
+        createdAt: "",
+        updatedAt: ""
+    }
+    reply := client.renderDetail(probe)
+    if !replyOk(reply) { return Json {} }
+    page := replyJson(reply)
+    runs := client.capabilities != null && client.capabilities.has("executeQuery")
+    var out = Json {}
+    if page.get("sqlEditor").present() && runs { out = out.set("sql", jsonValue(true)) }
+    for pair in [["kv", "kvBrowser"], ["nosql", "noSqlBrowser"], ["logs", "logs"], ["describe", "describe"], ["manifest", "manifestEditor"], ["publish", "publishPanel"], ["metrics", "metricsCapability"]] {
+        if page.get(pair[1]).present() && page.get(pair[1]).encode() != "false" { out = out.set(pair[0], jsonValue(true)) }
+    }
+    return out
+}
+
+func enriched(services: ApiServices, orgId: string, entry: Json) Json {
+    accountId := entry.rows("accounts")[0].text("id")
+    var types: Json[] = []
+    var imports = false
+    reply := withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        id := plugin.manifest.text("id")
+        imports = client.capabilities != null && client.capabilities.has("importYaml")
+        for kind in entry.rows("resourceTypes") {
+            var next = kind.set("capabilities", kind.get("capabilities").merge(shownBy(client, id, kind.text("id"), accountId)))
+            if kind.flag("supportsCreate") {
+                fields := fieldsToCreate(services, client, id, kind.text("id"))
+                if fields.length > 0 { next = next.set("createFields", jsonValue(fields)) }
+            }
+            types.push(next)
+        }
+        return ClientReply.Void
+    })
+    return replyOk(reply) ? entry.set("resourceTypes", jsonValue(types)).set("supportsImportYaml", jsonValue(imports)) : entry
+}
+
+func keyNames(services: ApiServices, orgId: string) string[] {
+    var names: string[] = []
+    for row in rowsOrLog(services.db, "[workflows] keys", "SELECT DISTINCT name FROM ssh_keys WHERE organization_id = $1", [jsonValue(orgId)]) { names.push(row.text("name")) }
+    return sorted(names, compareText)
+}
+
+// What the sandbox writes declarations from. Asking providers about their
+// create forms is slow, so only the editor does.
+export func typingsInput(services: ApiServices, orgId: string, ask: bool) Json {
+    known := orgPlugins(services, orgId)
+    var plugins: Json[] = []
+    if ask {
+        var work: Task<void>[] = []
+        found := dict<Json>()
+        for entry in known { work.push(spawn enrichInto(services, orgId, entry, found)) }
+        for one in work { one.result() }
+        for entry in known { plugins.push(found.getOr(entry.text("pluginId"), entry)) }
+    } else { plugins = known }
+    return Json { plugins, sshKeyNames: keyNames(services, orgId) }
+}
+
+func enrichInto(services: ApiServices, orgId: string, entry: Json, found: Dict<Json>) void { found.put(entry.text("pluginId"), enriched(services, orgId, entry)) }
+
+func noAnswers(_target: string, _method: string, _args: Json[]) Answer { return refusedAnswer("Nothing can be asked for here") }
+
+func ask(job: Json) Outcome {
+    out := runSandbox(job, newStopper(), CHECK_MS, noAnswers, (_entry: Json) => {})
+    if out.problem != "" { eprintln("[workflows] " + job.text("do") + ": " + out.problem) }
+    return out
+}
+
+// Starting the sandbox takes longer than the writing, and the same input always gives the same text.
+func askOnce(job: Json) Outcome {
+    key := sha256(job.encode())
+    if written.has(key) { return written.getOr(key, Outcome { value: Json {}, problem: "" }) }
+    out := ask(job)
+    if out.problem == "" {
+        if written.size() >= MOST_WRITTEN { written.remove(written.keys()[0]) }
+        written.put(key, out)
+    }
+    return out
+}
+
+export func writeTypings(infra: Json, graph: bool) Outcome { return askOnce(Json { graph, infra }.set("do", jsonValue("typings"))) }
+
+// `{full, global, types: [{name, dts}]}`, for a reader who wants only some.
+export func typingsInParts(infra: Json) Outcome { return askOnce(Json { infra }.set("do", jsonValue("parts"))) }
+
+export func checkSource(source: string, infra: Json, graph: bool) Outcome { return ask(Json { graph, infra, source }.set("do", jsonValue("check"))) }

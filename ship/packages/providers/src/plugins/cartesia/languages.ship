@@ -1,0 +1,51 @@
+func lang(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+export func cartesiaLanguages() Json[] {
+    return [
+        lang("en", "English"),
+        lang("ar", "Arabic"),
+        lang("bn", "Bengali"),
+        lang("bg", "Bulgarian"),
+        lang("zh", "Chinese"),
+        lang("hr", "Croatian"),
+        lang("cs", "Czech"),
+        lang("da", "Danish"),
+        lang("nl", "Dutch"),
+        lang("fi", "Finnish"),
+        lang("fr", "French"),
+        lang("ka", "Georgian"),
+        lang("de", "German"),
+        lang("el", "Greek"),
+        lang("gu", "Gujarati"),
+        lang("he", "Hebrew"),
+        lang("hi", "Hindi"),
+        lang("hu", "Hungarian"),
+        lang("id", "Indonesian"),
+        lang("it", "Italian"),
+        lang("ja", "Japanese"),
+        lang("kn", "Kannada"),
+        lang("ko", "Korean"),
+        lang("ms", "Malay"),
+        lang("ml", "Malayalam"),
+        lang("mr", "Marathi"),
+        lang("no", "Norwegian"),
+        lang("pl", "Polish"),
+        lang("pt", "Portuguese"),
+        lang("pa", "Punjabi"),
+        lang("ro", "Romanian"),
+        lang("ru", "Russian"),
+        lang("sk", "Slovak"),
+        lang("es", "Spanish"),
+        lang("sv", "Swedish"),
+        lang("tl", "Tagalog"),
+        lang("ta", "Tamil"),
+        lang("te", "Telugu"),
+        lang("th", "Thai"),
+        lang("tr", "Turkish"),
+        lang("uk", "Ukrainian"),
+        lang("ur", "Urdu"),
+        lang("vi", "Vietnamese")
+    ]
+}

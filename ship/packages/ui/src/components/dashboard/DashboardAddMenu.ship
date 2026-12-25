@@ -1,0 +1,27 @@
+func MenuItem(symbol: string, label: string, kind: string, choose: (kind: string) => void) {
+    return (
+        <button ariaLabel={label} class="w-full text-left px-3 py-2 text-sm text-on-surface-secondary hover:text-on-surface hover:bg-surface-sunken flex items-center gap-2" onClick={() => { choose(kind) }}>
+            <span class="text-on-surface-faint">{symbol}</span>
+            <span>{label}</span>
+        </button>
+    )
+}
+
+export func DashboardAddMenu(onSelect: (kind: string) => void, onClose: () => void) {
+    return (
+        <div class="absolute inset-0 z-30 flex items-center justify-center">
+            <div class="w-52 shrink-0 rounded-xl border border-border bg-surface-raised shadow-xl overflow-hidden py-1 flex flex-col" onClickOutside={onClose}
+                onKeyDown={(key: string) => { if key == "escape" { onClose() } }}>
+                <MenuItem symbol="▣" label="Pin a resource" kind="pin" choose={onSelect} />
+                <MenuItem symbol="▤" label="Cost graph" kind="cost_graph" choose={onSelect} />
+                <MenuItem symbol="▥" label="Saved report" kind="cost_report" choose={onSelect} />
+                <MenuItem symbol="◔" label="New budget" kind="new_budget" choose={onSelect} />
+                <MenuItem symbol="◕" label="Existing budget" kind="existing_budget" choose={onSelect} />
+                <MenuItem symbol="◈" label="Custom graph" kind="custom_graph" choose={onSelect} />
+                <MenuItem symbol="▦" label="Realized savings" kind="realized_savings" choose={onSelect} />
+                <MenuItem symbol="#" label="KPI" kind="kpi" choose={onSelect} />
+                <MenuItem symbol="¶" label="Text" kind="text" choose={onSelect} />
+            </div>
+        </div>
+    )
+}

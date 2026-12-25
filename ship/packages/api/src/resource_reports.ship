@@ -1,0 +1,839 @@
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { Dict, compareText, dict, filter, includes, map, slice, sorted } from "std/collections"
+import { compareBase, compareLabels } from "std/intl"
+import { abs, min, round, parseNumber } from "std/math"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { jsonValue, readJson } from "std/json"
+import { contains, indexOf, join, len, replace, startsWith, substring, toLower, trim } from "std/str"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { RouteContext } from "./types"
+import { hasPermission, jsonColumn } from "./auth"
+import { readCosts, rowAmountForBasis, viewOf, withTags } from "./cost_rows"
+import { findRow, findRows } from "./found"
+import { Window, dayOf, dayPlus, savedWindow } from "./ranges"
+import { tagsOf } from "./tags"
+import { getDomainRecord, listDomainRecords, nowUnix } from "./store"
+
+// Tables of synced resources: what the editor can pick from, and running one.
+
+// Resources looked at when Postgres can't filter or sort by itself. Past it
+// the total is a lower bound, and the answer says so.
+const MOST_SCANNED = 100000
+const MOST_IN_CSV = 50000
+const MOST_CHOICES = 500
+// The newest resources that metadata and tag keys are read from.
+const SAMPLE = 2000
+// Ids in one query.
+const CHUNK = 1000
+
+func regionKeys() string[] { return ["region", "location", "zone"] }
+
+func statusKeys() string[] { return ["status", "state", "phase", "lifecycleState", "provisioningState"] }
+
+func createdKeys() string[] {
+    return ["createdAt", "created", "created_at", "createTime", "createdOn", "created_on", "creationTimestamp", "dateCreated", "creationDate", "CreationDate", "createDate", "createdDate", "timeCreated", "creation_date", "launchTime"]
+}
+
+// ---------------------------------------------------------------------------
+// The stored record in SQL
+// ---------------------------------------------------------------------------
+
+func regionSql() string {
+    var parts: string[] = []
+    for key in regionKeys() { parts.push("NULLIF(TRIM(r.fields_json->>'" + key + "'), '')") }
+    return "COALESCE(" + join(parts, ", ") + ")"
+}
+
+// The first short text among the keys providers use for a status.
+func statusSql() string {
+    var parts: string[] = []
+    for key in statusKeys() {
+        text := "TRIM(r.fields_json->>'" + key + "')"
+        parts.push("CASE WHEN CAST(r.fields_json->'" + key + "' AS TEXT) LIKE '\"%' AND LENGTH(" + text + ") BETWEEN 1 AND 40 THEN " + text + " END")
+    }
+    return "COALESCE(" + join(parts, ", ") + ")"
+}
+
+const LIVE = " FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND a.deleted_at IS NULL"
+
+struct Matching {
+    sql: string
+    args: Json[]
+}
+
+func bound(query: Matching, value: string) string {
+    query.args.push(jsonValue(value))
+    return "$" + query.args.length
+}
+
+func isOneOf(expression: string, values: Json[], query: Matching) string {
+    var marks: string[] = []
+    for value in values { marks.push(bound(query, value.asText())) }
+    return expression + " IN (" + join(marks, ", ") + ")"
+}
+
+func isOneType(types: Json[], query: Matching) string {
+    var pairs: string[] = []
+    for one in types {
+        plugin := bound(query, one.text("pluginId"))
+        pairs.push("(r.plugin_id = " + plugin + " AND r.resource_type_id = " + bound(query, one.text("resourceTypeId")) + ")")
+    }
+    return "(" + join(pairs, " OR ") + ")"
+}
+
+// Every filter the database can answer.
+func matching(orgId: string, filters: Json) Matching {
+    var query = Matching { sql: "", args: [jsonValue(orgId)] }
+    var conditions: string[] = []
+    if filters.rows("pluginIds").length > 0 { conditions.push(isOneOf("r.plugin_id", filters.rows("pluginIds"), query)) }
+    if filters.rows("accountIds").length > 0 { conditions.push(isOneOf("r.account_id", filters.rows("accountIds"), query)) }
+    if filters.rows("resourceTypes").length > 0 { conditions.push(isOneType(filters.rows("resourceTypes"), query)) }
+    if filters.rows("regions").length > 0 { conditions.push(isOneOf(regionSql(), filters.rows("regions"), query)) }
+    if filters.rows("statuses").length > 0 {
+        var lowered: Json[] = []
+        for status in filters.rows("statuses") { lowered.push(jsonValue(toLower(status.asText()))) }
+        conditions.push(isOneOf("LOWER(" + statusSql() + ")", lowered, query))
+    }
+    name := trim(filters.text("nameContains"))
+    if name != "" {
+        escaped := replace(replace(replace(toLower(name), "\\", "\\\\"), "%", "\\%"), "_", "\\_")
+        conditions.push("LOWER(r.display_name) LIKE " + bound(query, "%" + escaped + "%") + " ESCAPE '\\'")
+    }
+    query.sql = LIVE
+    for one in conditions { query.sql = query.sql + " AND " + one }
+    return query
+}
+
+// ---------------------------------------------------------------------------
+// TypeNames
+// ---------------------------------------------------------------------------
+
+struct TypeNames {
+    plugins: Dict<string>
+    // By provider and type.
+    types: Dict<string>
+    declared: Dict<Json>
+}
+
+func typeKey(pluginId: string, typeId: string) string { return pluginId + "/" + typeId }
+
+func names() TypeNames {
+    out := TypeNames { plugins: dict<string>(), types: dict<string>(), declared: dict<Json>() }
+    for plugin in installedPlugins().values() {
+        id := plugin.manifest.text("id")
+        out.plugins.put(id, plugin.manifest.text("displayName"))
+        for kind in plugin.resourceTypes {
+            out.types.put(typeKey(id, kind.text("id")), kind.text("displayName"))
+            out.declared.put(typeKey(id, kind.text("id")), jsonValue(kind.rows("fields")))
+        }
+    }
+    return out
+}
+
+func pluginName(known: TypeNames, id: string) string { return known.plugins.getOr(id, id) }
+
+func typeName(known: TypeNames, pluginId: string, typeId: string) string { return known.types.getOr(typeKey(pluginId, typeId), typeId) }
+
+func fieldName(known: TypeNames, key: string) string {
+    for type_ in known.declared.keys() {
+        for field in known.declared.getOr(type_, Json {}).list() {
+            if field.text("key") == key && field.text("label") != "" { return field.text("label") }
+        }
+    }
+    return key
+}
+
+func kindOf(id: string) string { return substring(id, 0, indexOf(id, ":")) }
+
+func keyOf(id: string) string { return substring(id, indexOf(id, ":") + 1, len(id)) }
+
+func columnOf(known: TypeNames, id: string) Json {
+    kind := kindOf(id)
+    key := keyOf(id)
+    cores := Json { name: "Name", "type": "Type", provider: "Provider", account: "Account", region: "Region", status: "Status", created: "Created", external_id: "Provider ID" }
+    windows := Json { "range": "Accrued cost", mtd: "Month to date", previous_month: "Previous month" }
+    label := match kind {
+        "core" => cores.text(key),
+        "field" => fieldName(known, key),
+        "tag" => "Tag: " + key,
+        "vtag" => "Virtual tag: " + key,
+        _ => windows.text(key),
+    }
+    return Json { id, kind, key, label }
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+func timeFrom(value: Json) string {
+    if value.kind() == "number" {
+        n := value.asNum()
+        // Seconds until the year 5138; anything bigger is milliseconds.
+        return n > 0 ? isoFromMillis(n < 100000000000 ? n * 1000 : n) : ""
+    }
+    if value.kind() != "string" { return "" }
+    text := trim(value.asText())
+    if text == "" { return "" }
+    n := parseNumber(text)
+    if n == n { return timeFrom(jsonValue(n)) }
+    if len(text) < 10 || substring(text, 4, 5) != "-" || substring(text, 7, 8) != "-" { return "" }
+    millis := isoMillis(text)
+    return millis == millis ? isoFromMillis(millis) : ""
+}
+
+// When the provider says it was made, or else when it was first synced.
+func madeAt(fields: Json, synced: string) string {
+    for key in createdKeys() {
+        found := timeFrom(fields.get(key))
+        if found != "" { return found }
+    }
+    return isoFromMillis(isoMillis(synced))
+}
+
+func fieldValue(value: Json) string {
+    kind := value.kind()
+    if !value.present() { return "" }
+    if kind != "array" && kind != "object" { return value.asText() }
+    if kind == "object" { return value.encode() }
+    var parts: string[] = []
+    for item in value.list() {
+        if item.kind() == "array" || item.kind() == "object" { return value.encode() }
+        if item.present() && item.asText() != "" { parts.push(item.asText()) }
+    }
+    return join(parts, ", ")
+}
+
+func orNull(text: string) Json { return text == "" ? jsonValue(null) : jsonValue(text) }
+
+func knownOf(row: Json) Json {
+    outputs := jsonColumn(row, "outputs_json")
+    fields := jsonColumn(row, "fields_json")
+    base := outputs.kind() == "object" ? outputs : Json {}
+    return fields.kind() == "object" ? base.merge(fields) : base
+}
+
+func tagPasses(condition: Json, held: bool, value: string) bool {
+    listed := includes(textsOf(condition, "values"), value)
+    return match condition.text("op") {
+        "exists" => held,
+        "missing" => !held,
+        "in" => held && listed,
+        _ => !held || !listed,
+    }
+}
+
+func textsOf(value: Json, name: string) string[] {
+    var out: string[] = []
+    for item in value.rows(name) { out.push(item.asText()) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Order
+// ---------------------------------------------------------------------------
+
+// Numbers in a name compare as numbers, so `web-2` goes before `web-10`.
+func naturalKey(text: string) string {
+    var out = ""
+    var digits = ""
+    var at = 0
+    for at <= len(text) {
+        c := at < len(text) ? substring(text, at, at + 1) : ""
+        if c != "" && contains("0123456789", c) {
+            digits = digits + c
+        } else {
+            for digits != "" && len(digits) < 20 { digits = "0" + digits }
+            out = out + digits + c
+            digits = ""
+        }
+        at = at + 1
+    }
+    return out
+}
+
+struct SortText {
+    text: string
+    number: number
+    key: string
+}
+
+func sortText(text: string) SortText { return SortText { text, number: parseNumber(text), key: naturalKey(text) } }
+
+// What is missing goes last either way.
+func compareTexts(a: SortText, b: SortText, down: bool) number {
+    if a.text == "" || b.text == "" { return (a.text == "" ? 1 : 0) - (b.text == "" ? 1 : 0) }
+    numbers := a.number == a.number && b.number == b.number
+    order := numbers ? a.number - b.number : compareBase(a.key, b.key)
+    return down ? -order : order
+}
+
+struct SortedRow {
+    row: Json
+    name: SortText
+    text: SortText
+    amount: number
+}
+
+func tie(a: SortedRow, b: SortedRow) number {
+    byName := compareTexts(a.name, b.name, false)
+    return byName != 0 ? byName : compareLabels(a.row.text("id"), b.row.text("id"))
+}
+
+// ---------------------------------------------------------------------------
+// Costs of resources
+// ---------------------------------------------------------------------------
+
+func resourceKey(accountId: string, externalId: string) string { return accountId + "\n" + externalId }
+
+func under(name: string, key: string) string { return name + "\n" + key }
+
+func keyIn(row: Json) string { return row.text("external_id") == "" ? "" : resourceKey(row.text("account_id"), row.text("external_id")) }
+
+func costWindows(window: Window, nowSec: number) Json[] {
+    today := dayOf(nowSec * 1000)
+    year := parseNumber(substring(today, 0, 4))
+    month := parseNumber(substring(today, 5, 7))
+    first := dayOf(utcMillis(year, month, 1))
+    return [
+        Json { window: "range", "from": window.first, to: window.last },
+        Json { window: "mtd", "from": first, to: today },
+        Json { window: "previous_month", "from": dayOf(utcMillis(year, month - 1, 1)), to: dayPlus(first, -1) }
+    ]
+}
+
+// Spend by resource in one window, a list of {currency, amount}, most first,
+// kept by window and resource.
+func addCells(out: Dict<Json>, rows: Json[], window: Json, basis: string) void {
+    sums := dict<Json>()
+    for row in rows {
+        if row.text("resourceId") == "" || row.text("date") < window.text("from") || row.text("date") > window.text("to") { continue }
+        key := resourceKey(row.text("accountId"), row.text("resourceId"))
+        mine := sums.getOr(key, Json {})
+        currency := row.text("currency")
+        sums.put(key, mine.set(currency, jsonValue(mine.num(currency) + rowAmountForBasis(row, basis))))
+    }
+    for key in sums.keys() {
+        mine := sums.getOr(key, Json {})
+        var cell: Json[] = []
+        for currency in mine.keys() { if mine.num(currency) != 0 { cell.push(Json { currency, amount: mine.num(currency) }) } }
+        out.put(under(window.text("window"), key), jsonValue(sorted(cell, (a: Json, b: Json) => b.num("amount") - a.num("amount"))))
+    }
+}
+
+// The value that most of each resource's spend carries for a virtual tag.
+func addLeading(out: Dict<string>, rows: Json[], tag: string) void {
+    sums := dict<Json>()
+    for row in rows {
+        value := row.get("virtualTags").text(tag)
+        if row.text("resourceId") == "" || value == "" { continue }
+        key := resourceKey(row.text("accountId"), row.text("resourceId"))
+        mine := sums.getOr(key, Json {})
+        sums.put(key, mine.set(value, jsonValue(mine.num(value) + abs(row.num("amount")))))
+    }
+    for key in sums.keys() {
+        mine := sums.getOr(key, Json {})
+        var best = ""
+        for value in mine.keys() {
+            more := best == "" ? 1 : mine.num(value) - mine.num(best)
+            if more > 0 || more == 0 && compareText(value, best) < 0 { best = value }
+        }
+        out.put(under(tag, key), best)
+    }
+}
+
+// The currency with the most spend, which is the one a cost column sorts by.
+func mainCurrency(found: Json[]) string {
+    totals := dict<number>()
+    for cell in found {
+        for money in cell.list() { totals.put(money.text("currency"), totals.getOr(money.text("currency"), 0) + abs(money.num("amount"))) }
+    }
+    var best = ""
+    for currency in sorted(totals.keys(), compareLabels) {
+        if best == "" || totals.getOr(currency, 0) > totals.getOr(best, 0) { best = currency }
+    }
+    return best == "" ? "USD" : best
+}
+
+func amountIn(cell: Json, currency: string) number {
+    for money in cell.list() { if money.text("currency") == currency { return money.num("amount") } }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Running
+// ---------------------------------------------------------------------------
+
+export struct ReportPage {
+    offset: number
+    limit: number
+    // A column to sort by for this run only, or Json {}.
+    sort: Json
+}
+
+export struct ReportRun {
+    answer: Json
+    status: number
+    problem: string
+}
+
+func failed(status: number, problem: string) ReportRun { return ReportRun { answer: Json {}, status, problem } }
+
+func sortSql(column: string) string {
+    return match column {
+        "core:name" => "LOWER(r.display_name)",
+        "core:account" => "LOWER(a.display_name)",
+        "core:region" => regionSql(),
+        "core:status" => "LOWER(" + statusSql() + ")",
+        "core:external_id" => "r.external_id",
+        _ => "",
+    }
+}
+
+func coreValue(known: TypeNames, row: Json, key: string, fields: Json) string {
+    return match key {
+        "name" => row.text("display_name"),
+        "type" => typeName(known, row.text("plugin_id"), row.text("resource_type_id")),
+        "provider" => pluginName(known, row.text("plugin_id")),
+        "account" => row.text("account_name"),
+        "region" => row.text("region"),
+        "status" => row.text("status"),
+        "created" => madeAt(fields, row.text("created_at")),
+        _ => row.text("external_id"),
+    }
+}
+
+func recordFields(row: Json) Json {
+    fields := jsonColumn(row, "fields_json")
+    return fields.kind() == "object" ? fields : Json {}
+}
+
+export func runReport(ctx: RouteContext, orgId: string, config: Json, run: ReportPage) ReportRun {
+    nowSec := nowUnix(ctx)
+    known := names()
+    filters := config.get("filters")
+    sort := run.sort.text("column") != "" ? run.sort : (config.get("sort").text("column") != "" ? config.get("sort") : Json { column: "core:name", direction: "asc" })
+    sortId := sort.text("column")
+    down := sort.text("direction") == "desc"
+    wanted := textsOf(config, "columns")
+
+    var tagConditions: Json[] = []
+    var virtualConditions: Json[] = []
+    for condition in filters.rows("tags") {
+        if condition.text("source") == "virtual_tag" { virtualConditions.push(condition) } else { tagConditions.push(condition) }
+    }
+    var virtualKeys: string[] = []
+    var usesCost = false
+    var used = [sortId]
+    for id in wanted { used.push(id) }
+    for id in used {
+        if kindOf(id) == "cost" { usesCost = true }
+        if kindOf(id) == "vtag" && !includes(virtualKeys, keyOf(id)) { virtualKeys.push(keyOf(id)) }
+    }
+    for condition in virtualConditions { if !includes(virtualKeys, condition.text("key")) { virtualKeys.push(condition.text("key")) } }
+    if virtualKeys.length > 0 { usesCost = true }
+
+    mayCost := hasPermission(ctx.principal, "costs:read")
+    reason := usesCost && !mayCost ? "Cost columns need the costs:read permission." : ""
+    if virtualConditions.length > 0 && !mayCost { return failed(400, "This report filters on virtual tags, which are read from cost data. " + reason) }
+
+    window := savedWindow(config.get("costRange"), nowSec)
+    windows := costWindows(window, nowSec)
+    basis := config.text("costBasis")
+    var spend: Json[] = []
+    values := dict<string>()
+    if usesCost && mayCost {
+        view := viewOf(ctx, orgId)
+        var from_ = window.first
+        var to_ = window.last
+        for one in windows {
+            if one.text("from") < from_ { from_ = one.text("from") }
+            if one.text("to") > to_ { to_ = one.text("to") }
+        }
+        read := readCosts(view, from_, to_, true)
+        if read.problem != "" { return failed(503, read.problem) }
+        spend = read.rows
+        if virtualKeys.length > 0 {
+            var inRange: Json[] = []
+            for row in spend { if row.text("date") >= window.first && row.text("date") <= window.last { inRange.push(row) } }
+            tagged := withTags(view, inRange, virtualKeys, window.first, window.last)
+            if tagged.problem != "" { return failed(400, tagged.problem) }
+            for key in virtualKeys { addLeading(values, tagged.rows, key) }
+        }
+    }
+
+    query := matching(orgId, filters)
+    byDate := filters.text("createdFrom") != "" || filters.text("createdTo") != ""
+    scans := tagConditions.length > 0 || virtualConditions.length > 0 || byDate || sortSql(sortId) == ""
+    light := "SELECT r.id, r.plugin_id, r.resource_type_id, r.account_id, a.display_name AS account_name, r.display_name, r.external_id, CAST(r.created_at AS TEXT) AS created_at, " + regionSql() + " AS region, " + statusSql() + " AS status"
+    var page: Json[] = []
+    var total = 0
+    var truncated = false
+    costs := dict<Json>()
+    var loaded: string[] = []
+
+    if !scans {
+        by := sortSql(sortId)
+        found := findRows(ctx.db, light + query.sql + " ORDER BY " + by + (down ? " DESC" : " ASC") + " NULLS LAST, LOWER(r.display_name) ASC, r.id LIMIT " + run.limit + " OFFSET " + run.offset, query.args)
+        counted := findRow(ctx.db, "SELECT CAST(COUNT(*) AS DOUBLE PRECISION) AS n" + query.sql, query.args)
+        if found.problem != "" { return failed(503, found.problem) }
+        if counted.problem != "" { return failed(503, counted.problem) }
+        page = found.rows
+        total = counted.row.num("n")
+    } else {
+        needsRecord := tagConditions.length > 0 || byDate || includes(["tag", "field"], kindOf(sortId)) || sortId == "core:created"
+        found := findRows(ctx.db, light + (needsRecord ? ", r.fields_json, r.outputs_json" : "") + query.sql + " ORDER BY r.id LIMIT " + (MOST_SCANNED + 1), query.args)
+        if found.problem != "" { return failed(503, found.problem) }
+        truncated = found.rows.length > MOST_SCANNED
+        var rows = truncated ? slice(found.rows, 0, MOST_SCANNED) : found.rows
+        first := filters.text("createdFrom")
+        last := filters.text("createdTo")
+        rows = filter(rows, (row: Json) => {
+            if tagConditions.length > 0 {
+                tags := tagsOf(knownOf(row))
+                for condition in tagConditions {
+                    if !tagPasses(condition, tags.has(condition.text("key")), tags.getOr(condition.text("key"), "")) { return false }
+                }
+            }
+            if byDate {
+                day := substring(madeAt(recordFields(row), row.text("created_at")), 0, 10)
+                if first != "" && day < first || last != "" && day > last { return false }
+            }
+            for condition in virtualConditions {
+                value := values.getOr(under(condition.text("key"), keyIn(row)), "")
+                if !tagPasses(condition, value != "", value) { return false }
+            }
+            return true
+        })
+        byCost := kindOf(sortId) == "cost"
+        if byCost && mayCost {
+            for one in windows { if one.text("window") == keyOf(sortId) { addCells(costs, spend, one, basis) } }
+            loaded.push(keyOf(sortId))
+        }
+        nothing := jsonValue(page)
+        currency := byCost ? mainCurrency(map(rows, (row: Json) => costs.getOr(under(keyOf(sortId), keyIn(row)), nothing))) : ""
+        items := map(rows, (row: Json) => {
+            kind := kindOf(sortId)
+            key := keyOf(sortId)
+            text := match kind {
+                "core" => coreValue(known, row, key, recordFields(row)),
+                "field" => fieldValue(recordFields(row).get(key)),
+                "tag" => tagsOf(knownOf(row)).getOr(key, ""),
+                "vtag" => values.getOr(under(key, keyIn(row)), ""),
+                _ => "",
+            }
+            return SortedRow { row, name: sortText(row.text("display_name")), text: sortText(text), amount: byCost ? amountIn(costs.getOr(under(keyOf(sortId), keyIn(row)), nothing), currency) : 0 }
+        })
+        ordered := sorted(items, (a: SortedRow, b: SortedRow) => {
+            order := byCost ? (down ? b.amount - a.amount : a.amount - b.amount) : compareTexts(a.text, b.text, down)
+            return order != 0 ? order : tie(a, b)
+        })
+        total = ordered.length
+        page = map(slice(ordered, run.offset, run.offset + run.limit), (item: SortedRow) => item.row)
+    }
+
+    var columns: Json[] = []
+    var needsRecord = false
+    for id in wanted {
+        columns.push(columnOf(known, id))
+        if includes(["field", "tag"], kindOf(id)) || id == "core:created" { needsRecord = true }
+        if kindOf(id) == "cost" && mayCost && !includes(loaded, keyOf(id)) {
+            for one in windows { if one.text("window") == keyOf(id) { addCells(costs, spend, one, basis) } }
+        }
+    }
+    records := dict<Json>()
+    var at = 0
+    for needsRecord && at < page.length {
+        var query = Matching { sql: "", args: [jsonValue(orgId)] }
+        ids := map(slice(page, at, at + CHUNK), (row: Json) => row.get("id"))
+        found := findRows(ctx.db, "SELECT id, fields_json, outputs_json FROM resources WHERE organization_id = $1 AND " + isOneOf("id", ids, query), query.args)
+        if found.problem != "" { return failed(503, found.problem) }
+        for row in found.rows { records.put(row.text("id"), row) }
+        at = at + CHUNK
+    }
+
+    var rows: Json[] = []
+    for row in page {
+        record := records.getOr(row.text("id"), Json {})
+        fields := recordFields(record)
+        tags := tagsOf(knownOf(record))
+        var texts = Json {}
+        var money = Json {}
+        for id in wanted {
+            kind := kindOf(id)
+            key := keyOf(id)
+            if kind == "cost" {
+                money = money.set(id, costs.getOr(under(key, keyIn(row)), readJson("[]")))
+                continue
+            }
+            value := match kind {
+                "core" => orNull(coreValue(known, row, key, fields)),
+                "field" => orNull(fieldValue(fields.get(key))),
+                "tag" => tags.has(key) ? jsonValue(tags.getOr(key, "")) : jsonValue(null),
+                _ => orNull(values.getOr(under(key, keyIn(row)), "")),
+            }
+            texts = texts.set(id, value)
+        }
+        rows.push(Json { id: row.text("id"), accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), values: texts, costs: money })
+    }
+    return ReportRun {
+        answer: Json {
+            columns, rows, total, offset: run.offset, limit: run.limit, truncated,
+            sort: Json { column: sortId, direction: down ? "desc" : "asc" },
+            cost: usesCost ? Json { available: mayCost, reason: orNull(reason), basis, windows } : jsonValue(null)
+        },
+        status: 200,
+        problem: ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+func csvCell(text: string) string {
+    // A spreadsheet would run a cell that starts like a formula.
+    formula := text != "" && contains("=+-@\t\r", substring(text, 0, 1)) && !plainNumber(text)
+    guarded := formula ? "'" + text : text
+    quoted := contains(guarded, ",") || contains(guarded, "\"") || contains(guarded, "\n") || contains(guarded, "\r")
+    return quoted ? "\"" + replace(guarded, "\"", "\"\"") + "\"" : guarded
+}
+
+func plainNumber(text: string) bool {
+    n := parseNumber(text)
+    return n == n && !startsWith(text, "+") && trim(text) == text && !contains(toLower(text), "e") && !startsWith(replace(text, "-", ""), ".") && substring(text, len(text) - 1, len(text)) != "."
+}
+
+func csvOf(answer: Json) string {
+    var header: string[] = []
+    currencies := dict<string[]>()
+    for column in answer.rows("columns") {
+        id := column.text("id")
+        if column.text("kind") != "cost" {
+            header.push(column.text("label"))
+            continue
+        }
+        var held: string[] = []
+        for row in answer.rows("rows") {
+            for money in row.get("costs").rows(id) { if !includes(held, money.text("currency")) { held.push(money.text("currency")) } }
+        }
+        held = sorted(held, compareText)
+        currencies.put(id, held)
+        if held.length == 0 { header.push(column.text("label")) }
+        for currency in held { header.push(column.text("label") + " (" + currency + ")") }
+    }
+    header.push("Resource ID")
+    header.push("Account ID")
+    var none: string[] = []
+    var lines = [join(map(header, csvCell), ",")]
+    for row in answer.rows("rows") {
+        var line: string[] = []
+        for column in answer.rows("columns") {
+            id := column.text("id")
+            if column.text("kind") != "cost" {
+                line.push(row.get("values").text(id))
+                continue
+            }
+            held := currencies.getOr(id, none)
+            if held.length == 0 { line.push("") }
+            for currency in held { line.push("" + round(amountIn(row.get("costs").get(id), currency) * 1000000) / 1000000) }
+        }
+        line.push(row.text("id"))
+        line.push(row.text("accountId"))
+        lines.push(join(map(line, csvCell), ","))
+    }
+    return join(lines, "\r\n") + "\r\n"
+}
+
+func slug(name: string) string {
+    var out = ""
+    lower := toLower(name)
+    var at = 0
+    for at < len(lower) {
+        c := substring(lower, at, at + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789", c) {
+            out = out + c
+        } else if out != "" && substring(out, len(out) - 1, len(out)) != "-" {
+            out = out + "-"
+        }
+        at = at + 1
+    }
+    if out != "" && substring(out, len(out) - 1, len(out)) == "-" { out = substring(out, 0, len(out) - 1) }
+    out = substring(out, 0, min(60, len(out)))
+    return out == "" ? "resource-report" : out
+}
+
+export func reportFile(ctx: RouteContext, orgId: string, name: string, config: Json) HttpReply {
+    ran := runReport(ctx, orgId, config, ReportPage { offset: 0, limit: MOST_IN_CSV, sort: Json {} })
+    if ran.problem != "" { return httpJson(ran.status, Json { "error": ran.problem }, Json {}) }
+    held := ran.answer.rows("rows").length
+    cut := ran.answer.flag("truncated")
+    var text = csvOf(ran.answer)
+    // A file that was cut says so, so nobody takes it for all of them.
+    if held < ran.answer.num("total") || cut { text = text + "# Truncated: " + held + " of " + (cut ? "more than " : "") + ran.answer.num("total") + " resources\r\n" }
+    today := dayOf(nowUnix(ctx) * 1000)
+    return httpReply(200, Json { "content-type": "text/csv; charset=utf-8", "content-disposition": "attachment; filename=\"" + slug(name) + "-" + today + ".csv\"" }, text)
+}
+
+// ---------------------------------------------------------------------------
+// What the editor offers
+// ---------------------------------------------------------------------------
+
+func isTagField(key: string) bool { return includes(["tags", "labels"], toLower(key)) }
+
+// Values with how many resources have each, the commonest first.
+func countedValues(ctx: RouteContext, orgId: string, expression: string) Json[] {
+    found := findRows(ctx.db, "SELECT " + expression + " AS value, CAST(COUNT(*) AS DOUBLE PRECISION) AS n" + LIVE + " AND " + expression + " IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT " + MOST_CHOICES, [jsonValue(orgId)])
+    return map(found.rows, (row: Json) => Json { value: row.text("value"), label: row.text("value"), count: row.num("n") })
+}
+
+// The keys an organization didn't hide, its preferred ones first.
+func pickable(keys: string[], settings: Json) Json {
+    chosen := textsOf(settings, "preferred")
+    hidden := textsOf(settings, "hidden")
+    preferred := filter(chosen, (key: string) => includes(keys, key))
+    var tagKeys = slice(preferred, 0, preferred.length)
+    for key in sorted(keys, compareLabels) {
+        if !includes(preferred, key) && !hides(hidden, key) { tagKeys.push(key) }
+    }
+    return Json { tagKeys, preferredTagKeys: preferred }
+}
+
+func hides(hidden: string[], key: string) bool {
+    for rule in hidden {
+        if rule == key { return true }
+        if len(rule) > 1 && substring(rule, len(rule) - 1, len(rule)) == "*" && startsWith(key, substring(rule, 0, len(rule) - 1)) { return true }
+    }
+    return false
+}
+
+// `types` are {pluginId, resourceTypeId}, whose metadata fields are offered;
+// none is all of them.
+export func reportOptions(ctx: RouteContext, orgId: string, types: Json[]) Json {
+    known := names()
+    counts := findRows(ctx.db, "SELECT r.plugin_id, r.resource_type_id, r.account_id, a.display_name, CAST(COUNT(*) AS DOUBLE PRECISION) AS n" + LIVE + " GROUP BY r.plugin_id, r.resource_type_id, r.account_id, a.display_name", [jsonValue(orgId)])
+    providers := dict<Json>()
+    accounts := dict<Json>()
+    kinds := dict<Json>()
+    add := (to: Dict<Json>, key: string, first: Json, n: number) => {
+        held := to.getOr(key, first)
+        to.put(key, held.set("count", jsonValue(held.num("count") + n)))
+    }
+    for row in counts.rows {
+        plugin := row.text("plugin_id")
+        kind := row.text("resource_type_id")
+        add(providers, plugin, Json { value: plugin, label: pluginName(known, plugin), count: 0 }, row.num("n"))
+        add(accounts, row.text("account_id"), Json { value: row.text("account_id"), label: row.text("display_name"), pluginId: plugin, count: 0 }, row.num("n"))
+        add(kinds, typeKey(plugin, kind), Json { pluginId: plugin, resourceTypeId: kind, count: 0, label: typeName(known, plugin, kind) }, row.num("n"))
+    }
+    byLabel := (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label"))
+
+    declared := dict<string>()
+    for kind in (types.length > 0 ? types : kinds.values()) {
+        for field in known.declared.getOr(typeKey(kind.text("pluginId"), kind.text("resourceTypeId")), readJson("[]")).list() {
+            if !isTagField(field.text("key")) && !declared.has(field.text("key")) { declared.put(field.text("key"), field.text("label")) }
+        }
+    }
+    var query = Matching { sql: "", args: [jsonValue(orgId)] }
+    only := types.length > 0 ? " AND " + isOneType(types, query) : ""
+    sample := findRows(ctx.db, "SELECT r.fields_json, r.outputs_json" + LIVE + only + " ORDER BY r.updated_at DESC LIMIT " + SAMPLE, query.args)
+    seen := dict<number>()
+    tagKeys := dict<bool>()
+    for row in sample.rows {
+        for key in recordFields(row).keys() { seen.put(key, seen.getOr(key, 0) + 1) }
+        for key in tagsOf(knownOf(row)).keys() { tagKeys.put(key, true) }
+    }
+    var fields: Json[] = []
+    for key in declared.keys() { fields.push(Json { key, label: declared.getOr(key, key), count: seen.getOr(key, 0), declared: true }) }
+    common := slice(sorted(seen.keys(), (a: string, b: string) => seen.getOr(b, 0) - seen.getOr(a, 0)), 0, MOST_CHOICES)
+    for key in common {
+        if !declared.has(key) && !isTagField(key) { fields.push(Json { key, label: key, count: seen.getOr(key, 0), declared: false }) }
+    }
+    mayCost := hasPermission(ctx.principal, "costs:read")
+    var virtual_: string[] = []
+    if mayCost { for tag in listDomainRecords(ctx.db, "virtual_tags", orgId) { virtual_.push(tag.text("key")) } }
+    return Json {
+        providers: sorted(providers.values(), byLabel),
+        accounts: sorted(accounts.values(), byLabel),
+        resourceTypes: sorted(kinds.values(), (a: Json, b: Json) => {
+            order := compareLabels(pluginName(known, a.text("pluginId")), pluginName(known, b.text("pluginId")))
+            return order != 0 ? order : byLabel(a, b)
+        }),
+        regions: countedValues(ctx, orgId, regionSql()),
+        statuses: countedValues(ctx, orgId, statusSql()),
+        fields: sorted(fields, (a: Json, b: Json) => a.num("count") != b.num("count") ? b.num("count") - a.num("count") : byLabel(a, b))
+    }.merge(pickable(sorted(tagKeys.keys(), compareText), getDomainRecord(ctx.db, "tag_key_settings", orgId, "settings"))).merge(Json { virtualTagKeys: virtual_, costAvailable: mayCost })
+}
+
+// What a tag condition can pick from: a provider's tags from what is synced,
+// virtual ones from spend.
+export func reportTagValues(ctx: RouteContext, orgId: string, source: string, key: string) ReportRun {
+    var values: string[] = []
+    if source == "virtual_tag" {
+        if hasPermission(ctx.principal, "costs:read") {
+            view := viewOf(ctx, orgId)
+            ready := withTags(view, readCosts(view, "", "", true).rows, [key], "", "")
+            if ready.problem != "" { return failed(400, ready.problem) }
+            held := dict<bool>()
+            for row in ready.rows { if row.get("virtualTags").text(key) != "" { held.put(row.get("virtualTags").text(key), true) } }
+            values = slice(sorted(held.keys(), compareLabels), 0, MOST_CHOICES)
+        }
+        return ReportRun { answer: Json { values }, status: 200, problem: "" }
+    }
+    found := findRows(ctx.db, "SELECT r.fields_json, r.outputs_json" + LIVE + " ORDER BY r.updated_at DESC LIMIT " + MOST_SCANNED, [jsonValue(orgId)])
+    if found.problem != "" { return failed(503, found.problem) }
+    counts := dict<number>()
+    for row in found.rows {
+        tags := tagsOf(knownOf(row))
+        if tags.has(key) { counts.put(tags.getOr(key, ""), counts.getOr(tags.getOr(key, ""), 0) + 1) }
+    }
+    values = sorted(counts.keys(), (a: string, b: string) => counts.getOr(a, 0) != counts.getOr(b, 0) ? counts.getOr(b, 0) - counts.getOr(a, 0) : compareLabels(a, b))
+    return ReportRun { answer: Json { values: slice(values, 0, MOST_CHOICES) }, status: 200, problem: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func names_sort_by_the_numbers_in_them() {
+        before := (a: string, b: string) => compareTexts(sortText(a), sortText(b), false) < 0
+        assert(before("web-2", "web-10"), "numbers in a name")
+        assert(before("9", "10"), "numbers alone")
+        assert(before("web-1", "web1"), "a dash goes before a digit")
+        assertEq(compareTexts(sortText("Web"), sortText("web"), false), 0)
+        assert(before("zebra", ""), "nothing goes last")
+        assert(compareTexts(sortText(""), sortText("a"), true) > 0, "and last again when turned around")
+    }
+
+    [test]
+    func a_provider_date_wins_over_the_first_sync() {
+        assertEq(madeAt(Json { created: 1767225600 }, "2020-01-01 00:00:00+00"), "2026-01-01T00:00:00.000Z")
+        assertEq(madeAt(Json { created: "May", launchTime: "2026-02-03T04:05:06Z" }, "2020-01-01 00:00:00+00"), "2026-02-03T04:05:06.000Z")
+        assertEq(madeAt(Json {}, "2020-01-01 00:00:00+00"), "2020-01-01T00:00:00.000Z")
+    }
+
+    [test]
+    func a_condition_on_a_tag_tells_empty_from_missing() {
+        not := Json { op: "not_in", values: ["prod"] }
+        assert(tagPasses(not, false, ""), "missing is not prod")
+        assert(!tagPasses(not, true, "prod"), "prod is")
+        assert(tagPasses(Json { op: "exists", values: [] }, true, ""), "an empty tag exists")
+        assert(!tagPasses(Json { op: "in", values: [""] }, false, ""), "a missing tag has no value")
+    }
+
+    [test]
+    func cells_are_safe_in_a_spreadsheet() {
+        assertEq(csvCell("=SUM(A1)"), "'=SUM(A1)")
+        assertEq(csvCell("-1.5"), "-1.5")
+        assertEq(csvCell("a,\"b\""), "\"a,\"\"b\"\"\"")
+        assertEq(fieldValue(readJson("[\"a\", null, 2]")), "a, 2")
+        assertEq(slug("  EU / prod boxes! "), "eu-prod-boxes")
+    }
+
+    [test]
+    func a_preferred_tag_is_offered_though_its_family_is_hidden() {
+        found := pickable(["aws:stack", "aws:team", "env"], Json { hidden: ["aws:*"], preferred: ["aws:team", "gone"] })
+        assertEq(found.get("tagKeys").encode(), "[\"aws:team\",\"env\"]")
+    }
+}

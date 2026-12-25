@@ -1,0 +1,299 @@
+// Which resources belong to which services: those named by hand, and those a
+// service's rules match.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue, readJson } from "std/json"
+import { eprintln } from "std/io"
+import { SqlDb } from "std/sql"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { contains, endsWith, startsWith, toLower } from "std/str"
+import { neededColumns, readOnly, rowMatchesSingleFilter, wholeOrg, withTags } from "./cost_rows"
+import { Outcome, broken, done, findRow, findRows, refused, rowsOrLog } from "./found"
+import { orNull } from "./inventory"
+import { dayOf, dayPlus } from "./ranges"
+import { tagsOf } from "./tags"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+export struct Membership {
+    members: Json[]
+    excluded: Json[]
+}
+
+const COLUMNS = "r.id, r.plugin_id, r.resource_type_id, r.account_id, r.display_name, r.external_id"
+
+// A resource as the rules look at it, read once however many rules there are.
+struct Known {
+    id: string
+    pluginId: string
+    accountId: string
+    externalId: string
+    name: string
+    // By lower-case key. Only the first spelling of a key counts.
+    tags: Dict<string>
+    row: Json
+}
+
+struct Rule {
+    kind: string
+    key: string
+    value: string
+    name: string
+    how: string
+    pluginId: string
+    accountId: string
+}
+
+func knownOf(row: Json, withTags: bool) Known {
+    tags := dict<string>()
+    if withTags {
+        given := tagsOf(row.text("fields_json") != "" ? readJson(row.text("fields_json")) : Json {})
+        for name in given.keys() {
+            if !tags.has(toLower(name)) { tags.put(toLower(name), given.getOr(name, "")) }
+        }
+    }
+    return Known { id: row.text("id"), pluginId: row.text("plugin_id"), accountId: row.text("account_id"), externalId: row.text("external_id"), name: toLower(row.text("display_name")), tags, row }
+}
+
+func ruleOf(rule: Json) Rule {
+    return Rule { kind: rule.text("kind"), key: toLower(rule.text("key")), value: rule.text("value"), name: toLower(rule.text("value")), how: rule.text("nameMatch"), pluginId: rule.text("pluginId"), accountId: rule.text("accountId") }
+}
+
+func ruleMatches(rule: Rule, one: Known, paid: Dict<bool>) bool {
+    if rule.pluginId != "" && rule.pluginId != one.pluginId { return false }
+    if rule.accountId != "" && rule.accountId != one.accountId { return false }
+    if rule.kind == "virtual_tag" { return one.externalId != "" && paid.has(one.externalId) }
+    if rule.kind == "tag" { return rule.key != "" && one.tags.has(rule.key) && (rule.value == "" || one.tags.getOr(rule.key, "") == rule.value) }
+    if rule.kind != "name" || rule.name == "" { return false }
+    if rule.how == "prefix" { return startsWith(one.name, rule.name) }
+    if rule.how == "suffix" { return endsWith(one.name, rule.name) }
+    return rule.how == "exact" ? one.name == rule.name : contains(one.name, rule.name)
+}
+
+// What was spent lately, by the virtual tag it was worked out for.
+struct Lately { byTag: Dict<Json[]> }
+
+// The provider ids of everything a virtual tag charged to this value lately.
+func charged(db: SqlDb, orgId: string, rule: Json, now: number, lately: Lately) Dict<bool> {
+    out := dict<bool>()
+    if rule.text("key") == "" || rule.text("value") == "" { return out }
+    wanted := Json { dimension: "virtual_tag", tagKey: rule.text("key"), op: "in", values: [rule.text("value")] }
+    view := wholeOrg(db, orgId)
+    first := dayPlus(dayOf(now), -29)
+    key := rule.text("key")
+    if !lately.byTag.has(key) {
+        read := readOnly(view, neededColumns(view, ["resource_id", "account_id"], [], [], [], [key], first, dayOf(now)), first, dayOf(now), "", [])
+        if read.problem != "" { eprintln("[services] costs: " + read.problem) }
+        lately.byTag.put(key, withTags(view, read.rows, [key], first, dayOf(now)).rows)
+    }
+    for row in lately.byTag.getOr(key, []) {
+        if row.text("resourceId") == "" || !rowMatchesSingleFilter(row, wanted) { continue }
+        if rule.text("accountId") != "" && rule.text("accountId") != row.text("accountId") { continue }
+        out.put(row.text("resourceId"), true)
+    }
+    return out
+}
+
+// The members of each service, by service id. `services` need an id and rules.
+export func membersOf(db: SqlDb, orgId: string, services: Json[], owners: Dict<Json>, now: number) Dict<Membership> {
+    out := dict<Membership>()
+    if services.length == 0 { return out }
+    org := [jsonValue(orgId)]
+    known := dict<Json>()
+    names := dict<string>()
+    for a in rowsOrLog(db, "[services]", "SELECT id, display_name FROM accounts WHERE organization_id = $1", org) { names.put(a.text("id"), a.text("display_name")) }
+    var ruled = false
+    var byTag = false
+    for s in services {
+        for rule in s.rows("rules") {
+            ruled = true
+            if rule.text("kind") == "tag" { byTag = true }
+        }
+    }
+    lately := Lately { byTag: dict<Json[]>() }
+    var stock: Known[] = []
+    if ruled {
+        rows := rowsOrLog(db, "[services]", "SELECT " + COLUMNS + (byTag ? ", CAST(r.fields_json AS TEXT) AS fields_json" : "") + " FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND a.deleted_at IS NULL", org)
+        for r in rows {
+            known.put(r.text("id"), r)
+            stock.push(knownOf(r, byTag))
+        }
+    }
+    chosen := dict<Json[]>()
+    for m in rowsOrLog(db, "[services]", "SELECT * FROM service_members WHERE organization_id = $1 ORDER BY created_at, id", org) {
+        var list = chosen.getOr(m.text("service_id"), [])
+        list.push(m)
+        chosen.put(m.text("service_id"), list)
+    }
+    for r in rowsOrLog(db, "[services]", "SELECT " + COLUMNS + " FROM resources r WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND r.id IN (SELECT resource_id FROM service_members WHERE organization_id = $1)", org) { if !known.has(r.text("id")) { known.put(r.text("id"), r) } }
+
+    wire := (id: string, source: string, rule: number, kept: Json, owner: Json) => {
+        r := known.getOr(id, Json {})
+        there := r.text("id") != ""
+        from_ := there ? r : kept
+        return Json {
+            resourceId: id, accountId: from_.text("account_id"), accountName: orNull(names.getOr(from_.text("account_id"), "")), pluginId: from_.text("plugin_id"), resourceTypeId: from_.text("resource_type_id"),
+            resourceName: there ? r.text("display_name") : kept.text("resource_name"), externalId: orNull(r.text("external_id")), source, ruleIndex: rule >= 0 ? jsonValue(rule) : jsonValue(null),
+            owner, missing: !there
+        }
+    }
+
+    for s in services {
+        mine := dict<bool>()
+        barred := dict<bool>()
+        shown := dict<bool>()
+        var members: Json[] = []
+        var excluded: Json[] = []
+        picks := chosen.getOr(s.text("id"), [])
+        for m in picks {
+            if m.text("mode") == "exclude" { barred.put(m.text("resource_id"), true) }
+            if m.text("mode") != "include" || mine.has(m.text("resource_id")) { continue }
+            mine.put(m.text("resource_id"), true)
+            members.push(wire(m.text("resource_id"), "manual", -1, m, owners.getOr(m.text("resource_id"), jsonValue(null))))
+        }
+        for i, rule := range s.rows("rules") {
+            paid := rule.text("kind") == "virtual_tag" ? charged(db, orgId, rule, now, lately) : dict<bool>()
+            wanted := ruleOf(rule)
+            for one in stock {
+                if !ruleMatches(wanted, one, paid) { continue }
+                id := one.id
+                r := one.row
+                if mine.has(id) { continue }
+                if barred.has(id) {
+                    if !shown.has(id) { excluded.push(wire(id, "rule", i, r, jsonValue(null))) }
+                    shown.put(id, true)
+                    continue
+                }
+                mine.put(id, true)
+                members.push(wire(id, "rule", i, r, owners.getOr(id, jsonValue(null))))
+            }
+        }
+        for m in picks {
+            if m.text("mode") != "exclude" || shown.has(m.text("resource_id")) { continue }
+            shown.put(m.text("resource_id"), true)
+            excluded.push(wire(m.text("resource_id"), "rule", -1, m, jsonValue(null)))
+        }
+        out.put(s.text("id"), Membership { members: sorted(members, (a: Json, b: Json) => compareLabels(a.text("resourceName"), b.text("resourceName"))), excluded })
+    }
+    return out
+}
+
+// The services each resource is part of, by name: {id, name, slug, tier}.
+export func servicesByResource(db: SqlDb, orgId: string, now: number) Dict<Json[]> {
+    out := dict<Json[]>()
+    var services: Json[] = []
+    for s in rowsOrLog(db, "[services]", "SELECT id, name, slug, tier, CAST(rules AS TEXT) AS rules FROM services WHERE organization_id = $1 ORDER BY name", [jsonValue(orgId)]) { services.push(s.set("rules", s.text("rules") != "" ? readJson(s.text("rules")) : jsonValue([]))) }
+    all := membersOf(db, orgId, services, dict<Json>(), now)
+    for s in services {
+        tier := s.num("tier")
+        ref := Json { id: s.text("id"), name: s.text("name"), slug: s.text("slug"), tier: tier >= 1 && tier <= 4 ? jsonValue(tier) : jsonValue(null) }
+        for m in all.getOr(s.text("id"), Membership { members: [], excluded: [] }).members {
+            var list = out.getOr(m.text("resourceId"), [])
+            list.push(ref)
+            out.put(m.text("resourceId"), list)
+        }
+    }
+    return out
+}
+
+// The one a deployment counts towards: the most critical tier, then by name.
+export func primaryService(refs: Json[]) Json {
+    var best = Json {}
+    for r in refs {
+        if best.text("id") == "" {
+            best = r
+            continue
+        }
+        mine := r.get("tier").present() ? r.num("tier") : 99
+        held := best.get("tier").present() ? best.num("tier") : 99
+        by := mine != held ? mine - held : (compareLabels(r.text("name"), best.text("name")) != 0 ? compareLabels(r.text("name"), best.text("name")) : compareLabels(r.text("id"), best.text("id")))
+        if by < 0 { best = r }
+    }
+    return best
+}
+
+const MOST_AT_ONCE = 500
+const KEEP = "INSERT INTO service_members (id, organization_id, service_id, account_id, resource_id, plugin_id, resource_type_id, resource_name, mode, created_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (service_id, resource_id) DO UPDATE SET mode = excluded.mode"
+
+func keepMember(batch: Batch, orgId: string, serviceId: string, resource: Json, mode: string, userId: string, at: string) void {
+    changeIn(batch, KEEP, [
+        jsonValue(uuid()), jsonValue(orgId), jsonValue(serviceId), resource.get("accountId"), resource.get("resourceId"), resource.get("pluginId"),
+        resource.get("resourceTypeId"), resource.get("resourceName"), jsonValue(mode), userId != "" ? jsonValue(userId) : jsonValue(null), jsonValue(at)
+    ])
+}
+
+// Members added by hand. All of them have to exist, or none is added.
+export func addMembers(db: SqlDb, orgId: string, serviceId: string, resourceIds: string[], userId: string, at: string) Outcome {
+    var wanted: string[] = []
+    for id in resourceIds {
+        if id != "" && !includes(wanted, id) { wanted.push(id) }
+    }
+    if wanted.length == 0 { return refused(400, "Choose at least one resource.") }
+    if wanted.length > MOST_AT_ONCE { return refused(400, "Add at most " + MOST_AT_ONCE + " resources at a time.") }
+    var missing = false
+    problem := together(db, (batch: Batch) => {
+        var found: Json[] = []
+        for id in wanted {
+            rows := rowsIn(batch, "SELECT id, account_id, plugin_id, resource_type_id, display_name FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(id)])
+            for row in rows { found.push(Json { resourceId: id, accountId: row.get("account_id"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), resourceName: row.get("display_name") }) }
+        }
+        if found.length != wanted.length {
+            missing = true
+            return
+        }
+        for resource in found { keepMember(batch, orgId, serviceId, resource, "include", userId, at) }
+        changeIn(batch, "UPDATE services SET updated_at = $1 WHERE id = $2", [jsonValue(at), jsonValue(serviceId)])
+    })
+    if problem != "" { return broken("[services]", problem) }
+    return missing ? refused(404, "Resource not found in this organization") : done(jsonValue(wanted.length))
+}
+
+func memberOf(db: SqlDb, orgId: string, service: Json, resourceId: string, now: number) Json {
+    for member in membersOf(db, orgId, [service], dict<Json>(), now).getOr(service.text("id"), Membership { members: [], excluded: [] }).members {
+        if member.text("resourceId") == resourceId { return member }
+    }
+    return jsonValue(null)
+}
+
+// Take a member out. One that a rule brought in is excluded, or the rule would
+// bring it back. The value says which of the two happened.
+export func removeMember(db: SqlDb, orgId: string, service: Json, resourceId: string, userId: string, now: number) Outcome {
+    member := memberOf(db, orgId, service, resourceId, now)
+    if !member.present() { return refused(404, "That resource is not a member of this service") }
+    if member.text("source") == "manual" {
+        gone := findRows(db, "DELETE FROM service_members WHERE service_id = $1 AND resource_id = $2 RETURNING id", [service.get("id"), jsonValue(resourceId)])
+        if gone.problem != "" { return broken("[services]", gone.problem) }
+        if !memberOf(db, orgId, service, resourceId, now).present() { return done(jsonValue("remove")) }
+    }
+    problem := together(db, (batch: Batch) => keepMember(batch, orgId, service.text("id"), member, "exclude", userId, isoFromMillis(now)))
+    return problem != "" ? broken("[services]", problem) : done(jsonValue("exclude"))
+}
+
+export func restoreMember(db: SqlDb, serviceId: string, resourceId: string) Outcome {
+    gone := findRow(db, "DELETE FROM service_members WHERE service_id = $1 AND resource_id = $2 AND mode = 'exclude' RETURNING id", [jsonValue(serviceId), jsonValue(resourceId)])
+    if gone.problem != "" { return broken("[services]", gone.problem) }
+    return gone.row.present() ? done(jsonValue("restore")) : refused(404, "That resource is not excluded from this service")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func rules_match_tags_and_names() {
+        row := Json { display_name: "Orders-DB" }
+        one := knownOf(row.set("fields_json", jsonValue(Json { tags: Json { Team: "pay" } }.encode())), true)
+        hits := (rule: Json) => ruleMatches(ruleOf(rule), one, dict<bool>())
+        assert(hits(Json { kind: "tag", key: "team", value: "pay" }), "a tag, whatever its case")
+        assert(hits(Json { kind: "tag", key: "TEAM" }), "any value")
+        assert(!hits(Json { kind: "tag", key: "team", value: "Pay" }), "values are exact")
+        assert(hits(Json { kind: "name", value: "orders" }), "contains")
+        assert(!hits(Json { kind: "name", value: "db", nameMatch: "prefix" }), "not a prefix")
+    }
+
+    [test]
+    func the_most_critical_service_comes_first() {
+        assertEq(primaryService([Json { id: "a", name: "A" }, Json { id: "b", name: "B", tier: 2 }, Json { id: "c", name: "C", tier: 1 }]).text("id"), "c")
+        assertEq(primaryService([]).text("id"), "")
+    }
+}

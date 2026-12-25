@@ -1,0 +1,64 @@
+import { indexOf, substring, len } from "std/str"
+import { utf8 } from "std/bytes"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    typedListS3Objects,
+    typedUploadS3Object,
+    typedMakeS3Folder,
+    typedDeleteS3Object
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+
+export func bucketConfig(cfg: Json, bucketId: string) Json {
+    i := indexOf(bucketId, "/")
+    zone := i < 0 ? "ch-gva-2" : substring(bucketId, 0, i)
+    bucket := i < 0 ? bucketId : substring(bucketId, i + 1, len(bucketId))
+    s3Cfg := Json {
+        accessKey: cfg.text("apiKey"),
+        secretKey: cfg.text("apiSecret"),
+        region: zone,
+        endpoint: "https://sos-" + zone + ".exo.io",
+        pathStyle: true,
+        caCert: cfg.text("caCert")
+    }
+    return Json { bucket, config: s3Cfg }
+}
+
+export func listObjects(cfg: Json, http: HttpHostServices, bucketId: string, prefix: string) Json {
+    bc := bucketConfig(cfg, bucketId)
+    return typedListS3Objects(bc.get("config"), bc.text("bucket"), prefix, http)
+}
+
+export func uploadObject(
+    cfg: Json,
+    http: HttpHostServices,
+    bucketId: string,
+    key: string,
+    file: Json
+) Json {
+    bc := bucketConfig(cfg, bucketId)
+    var bodyBase64 = ""
+    var contentType = ""
+    if file.kind() == "object" {
+        contentType = file.text("type") != "" ? file.text("type") : file.text("contentType")
+        if file.text("bodyBase64") != "" {
+            bodyBase64 = file.text("bodyBase64")
+        } else if file.text("contentBase64") != "" {
+            bodyBase64 = file.text("contentBase64")
+        } else if file.get("body").kind() == "string" {
+            bodyBase64 = utf8(file.text("body")).base64()
+        }
+    } else if file.kind() == "string" {
+        bodyBase64 = file.asText()
+    }
+    return typedUploadS3Object(bc.get("config"), bc.text("bucket"), key, bodyBase64, contentType, http)
+}
+
+export func makeFolder(cfg: Json, http: HttpHostServices, bucketId: string, key: string) Json {
+    bc := bucketConfig(cfg, bucketId)
+    return typedMakeS3Folder(bc.get("config"), bc.text("bucket"), key, http)
+}
+
+export func deleteObject(cfg: Json, http: HttpHostServices, bucketId: string, key: string) Json {
+    bc := bucketConfig(cfg, bucketId)
+    return typedDeleteS3Object(bc.get("config"), bc.text("bucket"), key, http)
+}

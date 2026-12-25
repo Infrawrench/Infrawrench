@@ -1,0 +1,1284 @@
+import { fetchInstanceOnDemandRates } from "@infrawrench/ship-plugin-base/instance_rates"
+import { HttpHostServices, InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, len, substring, indexOf, startsWith, replace, toLower
+} from "std/str"
+import { floor, max, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, unique } from "std/collections"
+import { buildCostEstimate } from "@infrawrench/ship-plugin-base"
+import { credsFor, ec2Call, jsonCall } from "./transport"
+import { ensureArray } from "./xml"
+import { awsRegions } from "./constants"
+
+const PRICING_HOURS_PER_MONTH = 730
+const AWS_PRICE_CATALOG_EC2_SERVICE = "ec2"
+
+export func pricingHoursPerMonth() number {
+    return PRICING_HOURS_PER_MONTH
+}
+
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const LIVE_LOOKUP_LIMIT = 150
+const MAX_PRODUCT_PAGES = 30
+const MAX_SPOT_PAGES = 20
+const CATALOG_TTL_MS = 24 * 60 * 60 * 1000
+const SPOT_TTL_MS = 60 * 60 * 1000
+const HOURS_PER_YEAR = 8760
+const ROOT_VOLUME_TYPE = "gp3"
+const RDS_DEFAULT_STORAGE_GB = 20
+
+const HOURLY_UNIT_RE = "hrs?"
+const GB_MONTH_UNIT_RE = "gb-mo"
+const EXACT_HOURS_UNIT_RE = "^hrs$"
+
+var priceCache: Dict<Json> = dict<Json>()
+var catalogCache: Dict<Json> = dict<Json>()
+var spotCache: Dict<Json> = dict<Json>()
+
+export func clearAwsPriceCaches() void {
+    priceCache = dict<Json>()
+    catalogCache = dict<Json>()
+    spotCache = dict<Json>()
+}
+
+// ---------------------------------------------------------------------------
+// Numeric / formatting helpers
+// ---------------------------------------------------------------------------
+
+func parseFiniteNumber(raw: string) Json {
+    s := trim(raw)
+    if s == "" { return jsonValue(null) }
+    n := parseNumber(s)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func toCents(amount: number) number {
+    if !finite(amount) { return 0 }
+    n := parseNumber(fixed(amount, 2))
+    return finite(n) ? n : amount
+}
+
+func money(usd: number) string {
+    n := parseNumber(fixed(usd, 5))
+    return "$" + (finite(n) ? n : usd)
+}
+
+func positiveFieldNumber(fields: Json, key: string, fallback: number) number {
+    if fields.kind() != "object" { return fallback > 0 ? fallback : 0 }
+    val := fields.get(key)
+    if !val.exists() || !val.present() {
+        return finite(fallback) && fallback > 0 ? fallback : 0
+    }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) && n > 0 ? n : 0
+    }
+    raw := trim(val.asText())
+    if raw == "" { return 0 }
+    n := parseNumber(raw)
+    return finite(n) && n > 0 ? n : 0
+}
+
+func isTrueField(fields: Json, key: string) bool {
+    if fields.kind() != "object" { return false }
+    val := fields.get(key)
+    if val.kind() == "boolean" { return val.asBool() }
+    return val.asText() == "true"
+}
+
+// ---------------------------------------------------------------------------
+// Instance pricing warehouse selections (from instance-pricing.ts)
+// ---------------------------------------------------------------------------
+
+func ec2LinuxSelection() Json {
+    return Json {
+        operating_system: "Linux",
+        tenancy: "Shared",
+        pre_installed_sw: "NA",
+        capacity_status: "Used",
+        license_model: "No License required"
+    }
+}
+
+func rdsEngineInfo(engine: string) Json {
+    if engine == "postgres" { return Json { engine: "PostgreSQL" } }
+    if engine == "mysql" { return Json { engine: "MySQL" } }
+    if engine == "mariadb" { return Json { engine: "MariaDB" } }
+    if engine == "aurora-postgresql" { return Json { engine: "Aurora PostgreSQL" } }
+    if engine == "aurora-mysql" { return Json { engine: "Aurora MySQL" } }
+    if engine == "oracle-ee" || engine == "oracle-ee-cdb" {
+        return Json { engine: "Oracle", edition: "Enterprise", license: "Bring your own license" }
+    }
+    if engine == "oracle-se2" || engine == "oracle-se2-cdb" {
+        return Json { engine: "Oracle", edition: "Standard Two", license: "License included" }
+    }
+    if engine == "sqlserver-ee" {
+        return Json { engine: "SQL Server", edition: "Enterprise", license: "License included" }
+    }
+    if engine == "sqlserver-se" {
+        return Json { engine: "SQL Server", edition: "Standard", license: "License included" }
+    }
+    if engine == "sqlserver-web" {
+        return Json { engine: "SQL Server", edition: "Web", license: "License included" }
+    }
+    if engine == "sqlserver-ex" {
+        return Json { engine: "SQL Server", edition: "Express", license: "License included" }
+    }
+    if engine == "db2-ae" { return Json { engine: "Db2", edition: "Advanced" } }
+    if engine == "db2-se" { return Json { engine: "Db2", edition: "Standard" } }
+    return jsonValue(null)
+}
+
+func rdsDatabaseEngineName(engine: string) string {
+    if engine == "postgres" { return "PostgreSQL" }
+    if engine == "mysql" { return "MySQL" }
+    if engine == "mariadb" { return "MariaDB" }
+    if engine == "aurora-postgresql" { return "Aurora PostgreSQL" }
+    if engine == "aurora-mysql" { return "Aurora MySQL" }
+    return ""
+}
+
+func rdsSelection(engine: string, multiAz: bool) Json {
+    var sel = Json {
+        deployment_option: multiAz ? "Multi-AZ" : "Single-AZ"
+    }
+    info := rdsEngineInfo(engine)
+    if info.kind() == "object" {
+        if info.text("engine") != "" {
+            sel = sel.set("database_engine", jsonValue(info.text("engine")))
+        }
+        if info.text("edition") != "" {
+            sel = sel.set("database_edition", jsonValue(info.text("edition")))
+        }
+        if info.text("license") != "" {
+            sel = sel.set("license_model", jsonValue(info.text("license")))
+        }
+    }
+    return sel
+}
+
+func cacheEngineName(engine: string) string {
+    low := toLower(trim(engine))
+    if low == "valkey" { return "Valkey" }
+    if low == "redis" { return "Redis" }
+    if low == "memcached" { return "Memcached" }
+    return ""
+}
+
+func commaList(raw: string) string[] {
+    var out: string[] = []
+    if raw == "" { return out }
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func awsInstancePricing(resource: Json, region: string) Json {
+    if resource.kind() != "object" { return jsonValue(null) }
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    if rtId == "ec2-instance" {
+        types := commaList(fields.text("instanceType"))
+        if types.length == 0 { return jsonValue(null) }
+        return Json { platform: "ec2", instanceTypes: jsonValue(types), region, selection: ec2LinuxSelection() }
+    }
+    if rtId == "eks-cluster" {
+        types := commaList(fields.text("instanceTypes"))
+        if types.length == 0 { return jsonValue(null) }
+        return Json { platform: "ec2", instanceTypes: jsonValue(types), region, selection: ec2LinuxSelection() }
+    }
+    if rtId == "rds-instance" {
+        types := commaList(fields.text("instanceClass"))
+        if types.length == 0 { return jsonValue(null) }
+        sel := rdsSelection(fields.text("engine"), isTrueField(fields, "multiAZ"))
+        return Json { platform: "rds", instanceTypes: jsonValue(types), region, selection: sel }
+    }
+    if rtId == "elasticache-cluster" {
+        types := commaList(fields.text("nodeType"))
+        if types.length == 0 { return jsonValue(null) }
+        eng := cacheEngineName(fields.text("engine"))
+        sel := eng != "" ? Json { cache_engine: eng } : Json {}
+        return Json { platform: "elasticache", instanceTypes: jsonValue(types), region, selection: sel }
+    }
+    if rtId == "opensearch-domain" {
+        types := commaList(fields.text("instanceType"))
+        if types.length == 0 { return jsonValue(null) }
+        return Json { platform: "opensearch", instanceTypes: jsonValue(types), region }
+    }
+    if rtId == "redshift-cluster" {
+        types := commaList(fields.text("nodeType"))
+        if types.length == 0 { return jsonValue(null) }
+        return Json { platform: "redshift", instanceTypes: jsonValue(types), region }
+    }
+    return jsonValue(null)
+}
+
+// ---------------------------------------------------------------------------
+// AWS Price List Query API (pricing:GetProducts)
+// ---------------------------------------------------------------------------
+
+export func getProducts(creds: Json, http: HttpHostServices, body: Json) Json {
+    return jsonCall(
+        credsFor(creds, "us-east-1"),
+        http,
+        "pricing",
+        "AWSPriceListService.GetProducts",
+        body
+    )
+}
+
+func termMatch(field: string, value: string) Json {
+    return Json {
+        Type: "TERM_MATCH",
+        Field: field,
+        Value: value
+    }
+}
+
+func usageTypeOf(attrs: Json) string {
+    raw := attrs.text("usagetype")
+    dash := indexOf(raw, "-")
+    if dash > 0 && testPattern("^[A-Z0-9]+$", "", substring(raw, 0, dash)) {
+        return substring(raw, dash + 1, len(raw))
+    }
+    return raw
+}
+
+func parseOnDemandUsd(priceList: Json[], unitPattern: string, expectedUsageType: string) Json {
+    var hasBest = false
+    var best = 0
+    for rawItem in priceList {
+        entry := readJson(rawItem.asText())
+        if entry.kind() != "object" { continue }
+        attrs := entry.get("product").get("attributes")
+        if expectedUsageType != "" && usageTypeOf(attrs) != expectedUsageType {
+            continue
+        }
+        onDemand := entry.get("terms").get("OnDemand")
+        if onDemand.kind() != "object" { continue }
+        for tk in onDemand.keys() {
+            termObj := onDemand.get(tk)
+            dims := termObj.get("priceDimensions")
+            if dims.kind() != "object" { continue }
+            for dk in dims.keys() {
+                dim := dims.get(dk)
+                unitVal := dim.get("unit")
+                if unitVal.exists() && unitVal.present() && !testPattern(unitPattern, "i", unitVal.asText()) {
+                    continue
+                }
+                usdVal := parseFiniteNumber(dim.get("pricePerUnit").text("USD"))
+                if usdVal.kind() == "number" {
+                    usd := usdVal.asNum()
+                    if usd > 0 && (!hasBest || usd < best) {
+                        hasBest = true
+                        best = usd
+                    }
+                }
+            }
+        }
+    }
+    return hasBest ? jsonValue(best) : jsonValue(null)
+}
+
+export func parseOnDemandHourlyUsd(priceList: string[]) Json {
+    var items: Json[] = []
+    for raw in priceList {
+        items.push(jsonValue(raw))
+    }
+    return parseOnDemandUsd(items, HOURLY_UNIT_RE, "")
+}
+
+func ec2InstanceFilters(regionCode: string, instanceType: string) Json[] {
+    return [
+        termMatch("instanceType", instanceType),
+        termMatch("regionCode", regionCode),
+        termMatch("operatingSystem", "Linux"),
+        termMatch("tenancy", "Shared"),
+        termMatch("preInstalledSw", "NA"),
+        termMatch("capacitystatus", "Used")
+    ]
+}
+
+func fetchRateUsd(
+    creds: Json,
+    http: HttpHostServices,
+    cacheKey: string,
+    serviceCode: string,
+    filters: Json[],
+    unitPattern: string,
+    expectedUsageType: string
+) Json {
+    nowMs := now()
+    if priceCache.has(cacheKey) {
+        cached := priceCache.getOr(cacheKey, Json {})
+        if cached.num("expiresAt") > nowMs {
+            return cached.get("usd")
+        }
+    }
+    res := getProducts(creds, http, Json {
+        ServiceCode: serviceCode,
+        Filters: jsonValue(filters),
+        FormatVersion: "aws_v1",
+        MaxResults: 100
+    })
+    if !res.flag("ok") {
+        // Don't cache failures so a retry can succeed.
+        return jsonValue(null)
+    }
+    usd := parseOnDemandUsd(res.get("data").rows("PriceList"), unitPattern, expectedUsageType)
+    priceCache.put(cacheKey, Json {
+        expiresAt: nowMs + CACHE_TTL_MS,
+        usd
+    })
+    return usd
+}
+
+func fetchEc2HourlyUsd(creds: Json, http: HttpHostServices, regionCode: string, instanceType: string) Json {
+    return fetchRateUsd(
+        creds,
+        http,
+        "ec2 " + regionCode + " " + instanceType,
+        "AmazonEC2",
+        ec2InstanceFilters(regionCode, instanceType),
+        HOURLY_UNIT_RE,
+        ""
+    )
+}
+
+export func fetchEc2MonthlyPrices(
+    creds: Json,
+    http: HttpHostServices,
+    region: string,
+    types: string[],
+    instancePricing: InstancePricingHostServices
+) Json {
+    var cleanTypes: string[] = []
+    for t in unique(types) {
+        if t != "" { cleanTypes.push(t) }
+    }
+    warehouse := fetchInstanceOnDemandRates(instancePricing, Json {
+        platform: "ec2",
+        region,
+        instanceTypes: jsonValue(cleanTypes),
+        selection: ec2LinuxSelection()
+    })
+    if warehouse.kind() == "object" {
+        var prices = Json {}
+        for instType in warehouse.keys() {
+            hourly := warehouse.num(instType)
+            if finite(hourly) && hourly > 0 {
+                prices = prices.set(instType, jsonValue(toCents(hourly * PRICING_HOURS_PER_MONTH)))
+            }
+        }
+        return Json { ok: true, prices }
+    }
+    if cleanTypes.length > LIVE_LOOKUP_LIMIT {
+        return Json { ok: true, prices: Json {} }
+    }
+    var out = Json {}
+    for instType in cleanTypes {
+        hourlyVal := fetchEc2HourlyUsd(creds, http, region, instType)
+        if hourlyVal.kind() == "number" {
+            out = out.set(instType, jsonValue(toCents(hourlyVal.asNum() * PRICING_HOURS_PER_MONTH)))
+        }
+    }
+    return Json { ok: true, prices: out }
+}
+
+export func fetchEc2MonthlyPrice(creds: Json, http: HttpHostServices, region: string, instanceType: string) Json {
+    hourly := fetchEc2HourlyUsd(creds, http, region, instanceType)
+    if hourly.kind() != "number" { return jsonValue(null) }
+    return jsonValue(toCents(hourly.asNum() * PRICING_HOURS_PER_MONTH))
+}
+
+export func fetchEbsGbMonthPrice(creds: Json, http: HttpHostServices, region: string, volumeType: string) Json {
+    return fetchRateUsd(
+        creds,
+        http,
+        "ebs " + region + " " + volumeType,
+        "AmazonEC2",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Storage"),
+            termMatch("volumeApiName", volumeType)
+        ],
+        GB_MONTH_UNIT_RE,
+        ""
+    )
+}
+
+export func fetchRdsMonthlyPrice(
+    creds: Json,
+    http: HttpHostServices,
+    region: string,
+    instanceClass: string,
+    engine: string,
+    multiAz: bool
+) Json {
+    databaseEngine := rdsDatabaseEngineName(engine)
+    if databaseEngine == "" { return jsonValue(null) }
+    deploymentOption := multiAz ? "Multi-AZ" : "Single-AZ"
+    hourly := fetchRateUsd(
+        creds,
+        http,
+        "rds " + region + " " + instanceClass + " " + databaseEngine + " " + deploymentOption,
+        "AmazonRDS",
+        [
+            termMatch("regionCode", region),
+            termMatch("instanceType", instanceClass),
+            termMatch("databaseEngine", databaseEngine),
+            termMatch("deploymentOption", deploymentOption)
+        ],
+        HOURLY_UNIT_RE,
+        ""
+    )
+    if hourly.kind() != "number" { return jsonValue(null) }
+    return jsonValue(toCents(hourly.asNum() * PRICING_HOURS_PER_MONTH))
+}
+
+export func fetchRdsStorageGbMonthPrice(
+    creds: Json,
+    http: HttpHostServices,
+    region: string,
+    multiAz: bool,
+    volumeName: string
+) Json {
+    vol := volumeName != "" ? volumeName : "General Purpose"
+    deploymentOption := multiAz ? "Multi-AZ" : "Single-AZ"
+    return fetchRateUsd(
+        creds,
+        http,
+        "rds-storage " + region + " " + vol + " " + deploymentOption,
+        "AmazonRDS",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Database Storage"),
+            termMatch("volumeName", vol),
+            termMatch("deploymentOption", deploymentOption)
+        ],
+        GB_MONTH_UNIT_RE,
+        ""
+    )
+}
+
+export func fetchNatGatewayHourlyUsd(creds: Json, http: HttpHostServices, region: string, regional: bool) Json {
+    operation := regional ? "RegionalNatGateway" : "NatGateway"
+    return fetchRateUsd(
+        creds,
+        http,
+        "nat " + region + " " + operation,
+        "AmazonEC2",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "NAT Gateway"),
+            termMatch("operation", operation)
+        ],
+        EXACT_HOURS_UNIT_RE,
+        operation + "-Hours"
+    )
+}
+
+export func fetchLoadBalancerHourlyUsd(creds: Json, http: HttpHostServices, region: string, kind: string) Json {
+    var family = ""
+    if kind == "application" {
+        family = "Load Balancer-Application"
+    } else if kind == "network" {
+        family = "Load Balancer-Network"
+    } else if kind == "classic" {
+        family = "Load Balancer"
+    } else {
+        return jsonValue(null)
+    }
+    return fetchRateUsd(
+        creds,
+        http,
+        "elb " + region + " " + kind,
+        "AWSELB",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", family),
+            termMatch("locationType", "AWS Region")
+        ],
+        EXACT_HOURS_UNIT_RE,
+        "LoadBalancerUsage"
+    )
+}
+
+export func fetchElastiCacheNodeHourlyUsd(
+    creds: Json,
+    http: HttpHostServices,
+    region: string,
+    nodeType: string,
+    engine: string
+) Json {
+    cacheEngine := cacheEngineName(engine)
+    if cacheEngine == "" || nodeType == "" { return jsonValue(null) }
+    return fetchRateUsd(
+        creds,
+        http,
+        "elasticache " + region + " " + nodeType + " " + cacheEngine,
+        "AmazonElastiCache",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Cache Instance"),
+            termMatch("instanceType", nodeType),
+            termMatch("cacheEngine", cacheEngine)
+        ],
+        EXACT_HOURS_UNIT_RE,
+        "NodeUsage:" + nodeType
+    )
+}
+
+export func fetchDynamoDbRates(creds: Json, http: HttpHostServices, region: string) Json {
+    rcu := fetchRateUsd(
+        creds,
+        http,
+        "dynamodb " + region + " Provisioned IOPS DDB-ReadUnits",
+        "AmazonDynamoDB",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Provisioned IOPS"),
+            termMatch("group", "DDB-ReadUnits")
+        ],
+        "^ReadCapacityUnit-Hrs$",
+        ""
+    )
+    wcu := fetchRateUsd(
+        creds,
+        http,
+        "dynamodb " + region + " Provisioned IOPS DDB-WriteUnits",
+        "AmazonDynamoDB",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Provisioned IOPS"),
+            termMatch("group", "DDB-WriteUnits")
+        ],
+        "^WriteCapacityUnit-Hrs$",
+        ""
+    )
+    rru := fetchRateUsd(
+        creds,
+        http,
+        "dynamodb " + region + " Amazon DynamoDB PayPerRequest Throughput DDB-ReadUnits",
+        "AmazonDynamoDB",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Amazon DynamoDB PayPerRequest Throughput"),
+            termMatch("group", "DDB-ReadUnits")
+        ],
+        "^ReadRequestUnits$",
+        ""
+    )
+    wru := fetchRateUsd(
+        creds,
+        http,
+        "dynamodb " + region + " Amazon DynamoDB PayPerRequest Throughput DDB-WriteUnits",
+        "AmazonDynamoDB",
+        [
+            termMatch("regionCode", region),
+            termMatch("productFamily", "Amazon DynamoDB PayPerRequest Throughput"),
+            termMatch("group", "DDB-WriteUnits")
+        ],
+        "^WriteRequestUnits$",
+        ""
+    )
+    if rcu.kind() != "number" || wcu.kind() != "number" || rru.kind() != "number" || wru.kind() != "number" {
+        return jsonValue(null)
+    }
+    return Json {
+        readCapacityHour: rcu.asNum(),
+        writeCapacityHour: wcu.asNum(),
+        readRequestUnit: rru.asNum(),
+        writeRequestUnit: wru.asNum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cost estimation (from cost-estimate.ts)
+// ---------------------------------------------------------------------------
+
+func storageLine(label: string, sizeGb: number, gbMonthUsd: Json, detailSuffix: string) Json {
+    if gbMonthUsd.kind() != "number" || sizeGb <= 0 { return jsonValue(null) }
+    rate := gbMonthUsd.asNum()
+    return Json {
+        label,
+        monthlyAmount: sizeGb * rate,
+        detail: "" + sizeGb + " GB × " + money(rate) + "/GB-month" + detailSuffix,
+        quantity: sizeGb,
+        unit: "GB"
+    }
+}
+
+func nodesLine(label: string, instanceType: string, count: number, monthly: Json) Json {
+    if monthly.kind() != "number" { return jsonValue(null) }
+    m := monthly.asNum()
+    return Json {
+        label: label + " (" + count + " × " + instanceType + ")",
+        monthlyAmount: m * count,
+        detail: "" + count + " × " + money(m) + "/month",
+        quantity: count,
+        unit: "nodes"
+    }
+}
+
+func instanceMonthlyFromWarehouse(
+    instancePricing: InstancePricingHostServices,
+    platform: string,
+    region: string,
+    instanceType: string,
+    selection: Json
+) Json {
+    rates := fetchInstanceOnDemandRates(instancePricing, Json {
+        platform,
+        region,
+        instanceTypes: jsonValue([instanceType]),
+        selection
+    })
+    if rates.kind() == "object" && rates.get(instanceType).kind() == "number" {
+        return jsonValue(toCents(rates.num(instanceType) * PRICING_HOURS_PER_MONTH))
+    }
+    return jsonValue(null)
+}
+
+func finishCostEstimate(lines: Json[], partial: bool, notes: string[]) Json {
+    est := buildCostEstimate(lines, "USD", "")
+    if !est.present() { return jsonValue(null) }
+    var out = est
+    if partial {
+        out = out.set("partial", jsonValue(true))
+    }
+    if notes.length > 0 {
+        out = out.set("notes", jsonValue(notes))
+    }
+    return out
+}
+
+export func estimateAwsCost(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    fields: Json,
+    instancePricing: InstancePricingHostServices
+) Json {
+    region := fields.text("region") != "" ? fields.text("region") : creds.text("region")
+    if region == "" {
+        return Json { ok: true, estimate: jsonValue(null) }
+    }
+
+    if typeId == "ec2-instance" {
+        instanceType := fields.text("instanceType")
+        if instanceType == "" {
+            return Json { ok: true, estimate: jsonValue(null) }
+        }
+        diskGb := positiveFieldNumber(fields, "diskSizeGb", 20)
+        var monthly = instanceMonthlyFromWarehouse(instancePricing, "ec2", region, instanceType, ec2LinuxSelection())
+        if monthly.kind() != "number" {
+            monthly = fetchEc2MonthlyPrice(creds, http, region, instanceType)
+        }
+        diskRate := diskGb > 0 ? fetchEbsGbMonthPrice(creds, http, region, ROOT_VOLUME_TYPE) : jsonValue(null)
+        var lines: Json[] = []
+        if monthly.kind() == "number" {
+            m := monthly.asNum()
+            lines.push(Json {
+                label: "Instance (" + instanceType + ")",
+                monthlyAmount: m,
+                detail: money(m / 730) + "/hour × 730 h"
+            })
+        }
+        sLine := storageLine("Root volume (" + ROOT_VOLUME_TYPE + ")", diskGb, diskRate, "")
+        if sLine.present() { lines.push(sLine) }
+        est := finishCostEstimate(
+            lines,
+            monthly.kind() != "number" || (diskGb > 0 && diskRate.kind() != "number"),
+            ["On-demand Linux rate. Data transfer and snapshots are not included."]
+        )
+        return Json { ok: true, estimate: est }
+    }
+
+    if typeId == "ebs-volume" {
+        sizeGb := positiveFieldNumber(fields, "sizeGb", 20)
+        if sizeGb <= 0 {
+            return Json { ok: true, estimate: jsonValue(null) }
+        }
+        volumeType := fields.text("volumeType") != "" ? fields.text("volumeType") : ROOT_VOLUME_TYPE
+        rate := fetchEbsGbMonthPrice(creds, http, region, volumeType)
+        var lines: Json[] = []
+        sLine := storageLine("Volume (" + volumeType + ")", sizeGb, rate, "")
+        if sLine.present() { lines.push(sLine) }
+        var notes: string[] = []
+        if volumeType == "io2" || volumeType == "io1" {
+            notes.push("Capacity only; provisioned IOPS are billed separately.")
+        }
+        est := finishCostEstimate(lines, rate.kind() != "number", notes)
+        return Json { ok: true, estimate: est }
+    }
+
+    if typeId == "rds-instance" {
+        instanceClass := fields.text("instanceClass")
+        if instanceClass == "" {
+            return Json { ok: true, estimate: jsonValue(null) }
+        }
+        engine := fields.text("engine") != "" ? fields.text("engine") : "postgres"
+        multiAz := isTrueField(fields, "multiAZ")
+        isAurora := startsWith(engine, "aurora-")
+        storageGb := isAurora ? 0 : positiveFieldNumber(fields, "allocatedStorage", RDS_DEFAULT_STORAGE_GB)
+        engInfo := rdsEngineInfo(engine)
+        var monthly = jsonValue(null)
+        if engInfo.kind() == "object" {
+            monthly = instanceMonthlyFromWarehouse(instancePricing, "rds", region, instanceClass, rdsSelection(engine, multiAz))
+            if monthly.kind() != "number" {
+                monthly = fetchRdsMonthlyPrice(creds, http, region, instanceClass, engine, multiAz)
+            }
+        }
+        storageRate := storageGb > 0 ? fetchRdsStorageGbMonthPrice(creds, http, region, multiAz, "General Purpose") : jsonValue(null)
+        deployment := multiAz ? "Multi-AZ" : "Single-AZ"
+        var lines: Json[] = []
+        if monthly.kind() == "number" {
+            m := monthly.asNum()
+            lines.push(Json {
+                label: "Instance (" + instanceClass + ")",
+                monthlyAmount: m,
+                detail: deployment + " " + engine + ", " + money(m / 730) + "/hour × 730 h"
+            })
+        }
+        sLine := storageLine("Allocated storage", storageGb, storageRate, " (" + deployment + ")")
+        if sLine.present() { lines.push(sLine) }
+        var notes: string[] = [
+            isAurora ?
+                "Instance hours only; Aurora storage and I/O are billed separately." :
+                "Backups beyond the free allocation and I/O are not included."
+        ]
+        if engInfo.kind() == "object" && engInfo.text("license") != "" {
+            notes.push("Priced as " + toLower(engInfo.text("license")) + ".")
+        }
+        est := finishCostEstimate(
+            lines,
+            monthly.kind() != "number" || (storageGb > 0 && storageRate.kind() != "number") || isAurora,
+            notes
+        )
+        return Json { ok: true, estimate: est }
+    }
+
+    if typeId == "eks-cluster" {
+        rawTypes := fields.text("instanceType") != "" ? fields.text("instanceType") : fields.text("instanceTypes")
+        typeParts := split(rawTypes, ",")
+        instanceType := typeParts.length > 0 ? trim(typeParts[0]) : ""
+        nodeCount := max(1, floor(positiveFieldNumber(fields, "nodeCount", 2)))
+        diskGb := positiveFieldNumber(fields, "diskSizeGb", 20)
+        var nodeMonthly = jsonValue(null)
+        if instanceType != "" {
+            nodeMonthly = instanceMonthlyFromWarehouse(instancePricing, "ec2", region, instanceType, ec2LinuxSelection())
+            if nodeMonthly.kind() != "number" {
+                nodeMonthly = fetchEc2MonthlyPrice(creds, http, region, instanceType)
+            }
+        }
+        diskRate := diskGb > 0 ? fetchEbsGbMonthPrice(creds, http, region, ROOT_VOLUME_TYPE) : jsonValue(null)
+        perNodeDisk := diskRate.kind() == "number" ? diskGb * diskRate.asNum() : 0
+        var lines: Json[] = []
+        if nodeMonthly.kind() == "number" {
+            nm := nodeMonthly.asNum()
+            lines.push(Json {
+                label: "Nodes (" + nodeCount + " × " + instanceType + ")",
+                monthlyAmount: nm * nodeCount,
+                detail: "" + nodeCount + " × " + money(nm) + "/month",
+                quantity: nodeCount,
+                unit: "nodes"
+            })
+        }
+        if perNodeDisk > 0 {
+            lines.push(Json {
+                label: "Node volumes (" + ROOT_VOLUME_TYPE + ")",
+                monthlyAmount: perNodeDisk * nodeCount,
+                detail: "" + nodeCount + " × " + diskGb + " GB × " + money(diskRate.asNum()) + "/GB-month",
+                quantity: nodeCount * diskGb,
+                unit: "GB"
+            })
+        }
+        est := finishCostEstimate(lines, true, [
+            "Worker nodes only; the EKS control-plane charge is not included.",
+            "Load balancers created by services are billed separately."
+        ])
+        return Json { ok: true, estimate: est }
+    }
+
+    if typeId == "elasticache-cluster" {
+        nodeType := fields.text("cacheNodeType") != "" ? fields.text("cacheNodeType") : fields.text("nodeType")
+        if nodeType == "" {
+            return Json { ok: true, estimate: jsonValue(null) }
+        }
+        engine := toLower(fields.text("engine") != "" ? fields.text("engine") : "redis")
+        countKey := fields.get("numCacheNodes").exists() ? "numCacheNodes" : "numNodes"
+        count := max(1, floor(positiveFieldNumber(fields, countKey, 1)))
+        ceName := cacheEngineName(engine)
+        sel := ceName != "" ? Json { cache_engine: ceName } : Json {}
+        var monthly = instanceMonthlyFromWarehouse(instancePricing, "elasticache", region, nodeType, sel)
+        if monthly.kind() != "number" {
+            hourly := fetchElastiCacheNodeHourlyUsd(creds, http, region, nodeType, engine)
+            if hourly.kind() == "number" {
+                monthly = jsonValue(toCents(hourly.asNum() * PRICING_HOURS_PER_MONTH))
+            }
+        }
+        var lines: Json[] = []
+        nLine := nodesLine("Nodes", nodeType, count, monthly)
+        if nLine.present() { lines.push(nLine) }
+        est := finishCostEstimate(lines, false, ["Backup storage and data transfer are not included."])
+        return Json { ok: true, estimate: est }
+    }
+
+    if typeId == "opensearch-domain" {
+        instanceType := fields.text("instanceType")
+        if instanceType == "" {
+            return Json { ok: true, estimate: jsonValue(null) }
+        }
+        count := max(1, floor(positiveFieldNumber(fields, "instanceCount", 1)))
+        monthly := instanceMonthlyFromWarehouse(instancePricing, "opensearch", region, instanceType, Json {})
+        var lines: Json[] = []
+        nLine := nodesLine("Instances", instanceType, count, monthly)
+        if nLine.present() { lines.push(nLine) }
+        est := finishCostEstimate(lines, true, [
+            "Instance hours only; EBS storage and dedicated master nodes are billed separately."
+        ])
+        return Json { ok: true, estimate: est }
+    }
+
+    if typeId == "redshift-cluster" {
+        nodeType := fields.text("nodeType")
+        if nodeType == "" {
+            return Json { ok: true, estimate: jsonValue(null) }
+        }
+        count := max(1, floor(positiveFieldNumber(fields, "numberOfNodes", 1)))
+        monthly := instanceMonthlyFromWarehouse(instancePricing, "redshift", region, nodeType, Json {})
+        var lines: Json[] = []
+        nLine := nodesLine("Nodes", nodeType, count, monthly)
+        if nLine.present() { lines.push(nLine) }
+        est := finishCostEstimate(lines, true, [
+            "Compute only; managed storage and backups are billed separately."
+        ])
+        return Json { ok: true, estimate: est }
+    }
+
+    return Json { ok: true, estimate: jsonValue(null) }
+}
+
+// ---------------------------------------------------------------------------
+// EC2 Price Catalog (from price-catalog.ts)
+// ---------------------------------------------------------------------------
+
+func areaForAwsRegion(id: string) string {
+    if id == "ap-southeast-2" || id == "ap-southeast-4" || id == "ap-southeast-6" {
+        return "oceania"
+    }
+    if startsWith(id, "us-") || startsWith(id, "ca-") || startsWith(id, "mx-") {
+        return "north-america"
+    }
+    if startsWith(id, "sa-") { return "south-america" }
+    if startsWith(id, "eu-") { return "europe" }
+    if startsWith(id, "me-") || startsWith(id, "il-") { return "middle-east" }
+    if startsWith(id, "af-") { return "africa" }
+    return "asia-pacific"
+}
+
+export func awsPriceCatalogRegions() Json[] {
+    var out: Json[] = []
+    for r in awsRegions() {
+        id := r.text("id")
+        loc := r.text("location")
+        out.push(Json {
+            id,
+            label: loc != "" ? loc + " (" + id + ")" : id,
+            area: areaForAwsRegion(id)
+        })
+    }
+    return out
+}
+
+func leadingNumber(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    cleaned := replace(raw, ",", "")
+    m := findMatches("^\\s*(\\d+(?:\\.\\d+)?)", "", cleaned).list()
+    if m.length == 0 || m[0].list().length < 2 { return jsonValue(null) }
+    return parseFiniteNumber(m[0].list()[1].asText())
+}
+
+func parseStorageSpec(raw: string) Json {
+    if raw == "" { return Json {} }
+    if testPattern("ebs only", "i", raw) {
+        return Json { storageType: "ebs-only" }
+    }
+    cleaned := replace(raw, ",", "")
+    m := findMatches("(\\d+)\\s*x\\s*(\\d+(?:\\.\\d+)?)\\s*(.*)$", "i", cleaned).list()
+    if m.length == 0 || m[0].list().length < 4 { return Json {} }
+    parts := m[0].list()
+    n1 := parseFiniteNumber(parts[1].asText())
+    n2 := parseFiniteNumber(parts[2].asText())
+    var out = Json {}
+    if n1.kind() == "number" && n2.kind() == "number" {
+        gb := n1.asNum() * n2.asNum()
+        if finite(gb) && gb > 0 {
+            out = out.set("storageGb", jsonValue(gb))
+        }
+    }
+    kind := toLower(trim(parts[3].asText()))
+    if kind != "" {
+        out = out.set("storageType", jsonValue(kind))
+    }
+    return out
+}
+
+func architectureFor(attrs: Json) string {
+    processor := attrs.text("physicalProcessor")
+    if testPattern("graviton|arm|apple", "i", processor) { return "arm64" }
+    if testPattern("64-bit", "", attrs.text("processorArchitecture")) ||
+        testPattern("intel|amd", "i", processor) {
+        return "x86_64"
+    }
+    return ""
+}
+
+export func ec2SpecsFromAttributes(attrs: Json) Json {
+    var specs = Json {}
+    vcpus := leadingNumber(attrs.text("vcpu"))
+    if vcpus.kind() == "number" { specs = specs.set("vcpus", vcpus) }
+    memoryGb := leadingNumber(attrs.text("memory"))
+    if memoryGb.kind() == "number" { specs = specs.set("memoryGb", memoryGb) }
+    gpuCount := leadingNumber(attrs.text("gpu"))
+    gpuMemoryTotal := leadingNumber(attrs.text("gpuMemory"))
+    if gpuCount.kind() == "number" && gpuCount.asNum() > 0 {
+        specs = specs.set("gpuCount", gpuCount)
+        if gpuMemoryTotal.kind() == "number" && gpuMemoryTotal.asNum() > 0 {
+            specs = specs.set("gpuMemoryGb", jsonValue(gpuMemoryTotal.asNum() / gpuCount.asNum()))
+        }
+    }
+    stor := parseStorageSpec(attrs.text("storage"))
+    if stor.get("storageGb").kind() == "number" {
+        specs = specs.set("storageGb", stor.get("storageGb"))
+    }
+    if stor.text("storageType") != "" {
+        specs = specs.set("storageType", jsonValue(stor.text("storageType")))
+    }
+    arch := architectureFor(attrs)
+    if arch != "" { specs = specs.set("architecture", jsonValue(arch)) }
+    network := attrs.text("networkPerformance")
+    if network != "" && network != "NA" {
+        specs = specs.set("network", jsonValue(network))
+    }
+    return specs
+}
+
+func isHourlyDim(dim: Json) bool {
+    return testPattern("^hrs?$", "i", dim.text("unit"))
+}
+
+export func ec2PricesFromTerms(region: string, terms: Json) Json[] {
+    var prices: Json[] = []
+    if terms.kind() != "object" { return prices }
+
+    onDemand := terms.get("OnDemand")
+    if onDemand.kind() == "object" {
+        for tk in onDemand.keys() {
+            termObj := onDemand.get(tk)
+            dims := termObj.get("priceDimensions")
+            if dims.kind() != "object" { continue }
+            var foundHourly = false
+            for dk in dims.keys() {
+                dim := dims.get(dk)
+                if !isHourlyDim(dim) { continue }
+                amtVal := parseFiniteNumber(dim.get("pricePerUnit").text("USD"))
+                if amtVal.kind() != "number" || amtVal.asNum() <= 0 { continue }
+                var p = Json {
+                    region,
+                    rateType: "on-demand",
+                    unit: "hour",
+                    amount: amtVal.asNum(),
+                    currency: "USD"
+                }
+                effDate := termObj.text("effectiveDate")
+                if effDate != "" { p = p.set("effectiveDate", jsonValue(effDate)) }
+                prices.push(p)
+                foundHourly = true
+                break
+            }
+            if foundHourly { break }
+        }
+    }
+
+    reserved := terms.get("Reserved")
+    if reserved.kind() == "object" {
+        for tk in reserved.keys() {
+            termObj := reserved.get(tk)
+            attrs := termObj.get("termAttributes")
+            offeringClass := attrs.text("OfferingClass")
+            if offeringClass != "" && offeringClass != "standard" { continue }
+            lease := attrs.text("LeaseContractLength")
+            years := lease == "1yr" ? 1 : (lease == "3yr" ? 3 : 0)
+            if years == 0 { continue }
+            dims := termObj.get("priceDimensions")
+            if dims.kind() != "object" { continue }
+            var hasHourly = false
+            var hourlyFee = 0
+            var hasUpfront = false
+            var upfrontFee = 0
+            var validFees = true
+            for dk in dims.keys() {
+                dim := dims.get(dk)
+                if !hasHourly && isHourlyDim(dim) {
+                    hasHourly = true
+                    hv := parseFiniteNumber(dim.get("pricePerUnit").text("USD"))
+                    if hv.kind() != "number" {
+                        validFees = false
+                    } else {
+                        hourlyFee = hv.asNum()
+                    }
+                }
+                if !hasUpfront && testPattern("quantity", "i", dim.text("unit")) {
+                    hasUpfront = true
+                    uv := parseFiniteNumber(dim.get("pricePerUnit").text("USD"))
+                    if uv.kind() != "number" {
+                        validFees = false
+                    } else {
+                        upfrontFee = uv.asNum()
+                    }
+                }
+            }
+            if !validFees || (!hasHourly && !hasUpfront) { continue }
+            amount := hourlyFee + upfrontFee / (years * HOURS_PER_YEAR)
+            var p = Json {
+                region,
+                rateType: "reserved",
+                unit: "hour",
+                amount,
+                currency: "USD",
+                term: lease
+            }
+            po := attrs.text("PurchaseOption")
+            if po != "" { p = p.set("paymentOption", jsonValue(po)) }
+            effDate := termObj.text("effectiveDate")
+            if effDate != "" { p = p.set("effectiveDate", jsonValue(effDate)) }
+            prices.push(p)
+        }
+    }
+
+    return prices
+}
+
+export func ec2ProductFromPriceListEntry(region: string, raw: string) Json {
+    entry := readJson(raw)
+    if entry.kind() != "object" { return jsonValue(null) }
+    attrs := entry.get("product").get("attributes")
+    instanceType := attrs.text("instanceType")
+    if instanceType == "" { return jsonValue(null) }
+    specs := ec2SpecsFromAttributes(attrs)
+    seriesParts := split(instanceType, ".")
+    series := seriesParts.length > 0 ? seriesParts[0] : ""
+    prices := ec2PricesFromTerms(region, entry.get("terms"))
+    var product = Json {
+        sku: instanceType,
+        name: instanceType,
+        serviceId: AWS_PRICE_CATALOG_EC2_SERVICE,
+        family: specs.get("gpuCount").kind() == "number" && specs.num("gpuCount") > 0 ? "gpu" : "compute",
+        specs,
+        prices: jsonValue(prices),
+        estimate: Json {
+            resourceTypeId: "ec2-instance",
+            fields: Json { region: "{region}", instanceType }
+        }
+    }
+    if series != "" { product = product.set("series", jsonValue(series)) }
+    var out = Json { product }
+    op := attrs.text("operation")
+    if op != "" { out = out.set("operation", jsonValue(op)) }
+    return out
+}
+
+func ec2CatalogFilters(region: string) Json[] {
+    return [
+        termMatch("regionCode", region),
+        termMatch("tenancy", "Shared"),
+        termMatch("operatingSystem", "Linux"),
+        termMatch("preInstalledSw", "NA"),
+        termMatch("capacitystatus", "Used")
+    ]
+}
+
+func fetchOnDemandAndReserved(creds: Json, http: HttpHostServices, region: string) Json {
+    byType := dict<Json>()
+    var nextToken = ""
+    var pages = 0
+    for true {
+        var body = Json {
+            ServiceCode: "AmazonEC2",
+            Filters: jsonValue(ec2CatalogFilters(region)),
+            FormatVersion: "aws_v1",
+            MaxResults: 100
+        }
+        if nextToken != "" {
+            body = body.set("NextToken", jsonValue(nextToken))
+        }
+        res := getProducts(creds, http, body)
+        if !res.flag("ok") { return res }
+        pages = pages + 1
+        data := res.get("data")
+        for rawItem in data.rows("PriceList") {
+            parsed := ec2ProductFromPriceListEntry(region, rawItem.asText())
+            if !parsed.present() { continue }
+            prod := parsed.get("product")
+            if prod.rows("prices").length == 0 { continue }
+            sku := prod.text("sku")
+            if !byType.has(sku) {
+                byType.put(sku, parsed)
+            } else {
+                existing := byType.getOr(sku, Json {})
+                if existing.text("operation") != "RunInstances" && parsed.text("operation") == "RunInstances" {
+                    byType.put(sku, parsed)
+                }
+            }
+        }
+        nextToken = data.text("NextToken")
+        if nextToken == "" || pages >= MAX_PRODUCT_PAGES { break }
+    }
+    var products: Json[] = []
+    for k in byType.keys() {
+        products.push(byType.getOr(k, Json {}).get("product"))
+    }
+    var result = Json { products: jsonValue(products) }
+    if nextToken != "" {
+        result = result.set("truncated", jsonValue(true))
+    }
+    return Json { ok: true, result }
+}
+
+func fetchSpotPrices(creds: Json, http: HttpHostServices, region: string) Json {
+    nowMs := now()
+    if spotCache.has(region) {
+        cached := spotCache.getOr(region, Json {})
+        if cached.num("expiresAt") > nowMs {
+            return Json { ok: true, prices: cached.get("prices") }
+        }
+    }
+    var prices = Json {}
+    startTime := isoFromMillis(nowMs)
+    var nextToken = ""
+    var pages = 0
+    for true {
+        var params = Json {
+            "ProductDescription.1": "Linux/UNIX",
+            StartTime: startTime,
+            MaxResults: "1000"
+        }
+        if nextToken != "" {
+            params = params.set("NextToken", jsonValue(nextToken))
+        }
+        res := ec2Call(credsFor(creds, region), http, "DescribeSpotPriceHistory", params)
+        if !res.flag("ok") { return res }
+        pages = pages + 1
+        data := res.get("data")
+        setObj := data.get("spotPriceHistorySet")
+        for item in ensureArray(setObj.kind() == "object" ? setObj.get("item") : jsonValue(null)) {
+            instType := item.text("instanceType")
+            priceVal := parseFiniteNumber(item.text("spotPrice"))
+            if instType == "" || priceVal.kind() != "number" || priceVal.asNum() <= 0 { continue }
+            price := priceVal.asNum()
+            stamp := item.text("timestamp")
+            existing := prices.get(instType)
+            if !existing.present() || price < existing.num("usd") {
+                var entry = Json { usd: price }
+                if stamp != "" { entry = entry.set("timestamp", jsonValue(stamp)) }
+                prices = prices.set(instType, entry)
+            }
+        }
+        nextToken = data.text("nextToken")
+        if nextToken == "" || pages >= MAX_SPOT_PAGES { break }
+    }
+    spotCache.put(region, Json { expiresAt: nowMs + SPOT_TTL_MS, prices })
+    return Json { ok: true, prices }
+}
+
+func normalizePriceCatalogProducts(products: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for product in products {
+        if product.kind() != "object" { continue }
+        sku := product.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        var validPrices: Json[] = []
+        for p in product.rows("prices") {
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 &&
+                len(curr) == 3 && reg != "" {
+                validPrices.push(p)
+            }
+        }
+        if validPrices.length == 0 { continue }
+        seen.put(sku, true)
+        out.push(product.set("prices", jsonValue(validPrices)))
+    }
+    return out
+}
+
+export func fetchAwsPriceCatalog(creds: Json, http: HttpHostServices, request: Json) Json {
+    if request.text("serviceId") != AWS_PRICE_CATALOG_EC2_SERVICE {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    regions := awsPriceCatalogRegions()
+    defaultRegion := regions.length > 0 ? regions[0].text("id") : "us-east-1"
+    region := request.text("region") != "" ? request.text("region") : defaultRegion
+
+    nowMs := now()
+    var baseResult = Json {}
+    var hasBase = false
+    if catalogCache.has(region) {
+        cached := catalogCache.getOr(region, Json {})
+        if cached.num("expiresAt") > nowMs {
+            baseResult = cached.get("result")
+            hasBase = true
+        }
+    }
+    if !hasBase {
+        fetched := fetchOnDemandAndReserved(creds, http, region)
+        if !fetched.flag("ok") { return fetched }
+        baseResult = fetched.get("result")
+        catalogCache.put(region, Json {
+            expiresAt: nowMs + CATALOG_TTL_MS,
+            result: baseResult
+        })
+    }
+
+    spotRes := fetchSpotPrices(creds, http, region)
+    spotPrices := spotRes.flag("ok") ? spotRes.get("prices") : Json {}
+
+    var merged: Json[] = []
+    for product in baseResult.rows("products") {
+        sku := product.text("sku")
+        s := spotPrices.get(sku)
+        if s.kind() == "object" && s.get("usd").kind() == "number" {
+            var nextPrices = product.rows("prices")
+            var spotRow = Json {
+                region,
+                rateType: "spot",
+                unit: "hour",
+                amount: s.num("usd"),
+                currency: "USD"
+            }
+            if s.text("timestamp") != "" {
+                spotRow = spotRow.set("effectiveDate", jsonValue(s.text("timestamp")))
+            }
+            nextPrices.push(spotRow)
+            merged.push(product.set("prices", jsonValue(nextPrices)))
+        } else {
+            merged.push(product)
+        }
+    }
+
+    var finalResult = Json { products: jsonValue(normalizePriceCatalogProducts(merged)) }
+    if baseResult.flag("truncated") {
+        finalResult = finalResult.set("truncated", jsonValue(true))
+    }
+    return Json { ok: true, result: finalResult }
+}

@@ -1,0 +1,2171 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf
+} from "std/str"
+import { floor, max, min, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText, compareLabels } from "std/intl"
+import { findMatches } from "std/regex"
+import { dict, includes, sorted, slice, concat } from "std/collections"
+import {
+    externalIdOf, reportUnreadListPart, decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    pickerMaxPages, bkFetch, bkPaged, bkRequest, cleanLog, enc,
+    isAbsent, isPermissionError, statusOf
+} from "./api"
+import {
+    agentPlacement, linesToEnv, mapAgent, mapAgentToken, mapBuild, mapCluster,
+    mapJob, mapOrganization, mapPipeline, mapQueue, mapSchedule, mapSecret,
+    mapSuite, mapTemplate, mapTest, splitFirst
+} from "./mappers"
+import { defaultMetricsWindowMs, buildMetrics, rangeOrDefault } from "./metrics"
+import { preflightCapabilities } from "./preflight"
+import { renderBuildkiteDetail, renderBuildkiteSidebar } from "./render"
+
+const BUILD_LIMIT = 50
+const MAX_FANOUT_PARENTS = 40
+const BYTES_PER_LINE = 240
+const MAX_LOG_BYTES = 2000000
+const DEFAULT_STEPS = "steps:\n  - label: \":pipeline: Upload\"\n    command: buildkite-agent pipeline upload\n"
+const DETAIL_BUILDS = "__builds__"
+const DETAIL_JOBS = "__jobs__"
+const DETAIL_ANNOTATIONS = "__annotations__"
+const DETAIL_ARTIFACTS = "__artifacts__"
+const DETAIL_CLUSTERS = "__clusters__"
+const DETAIL_QUEUES = "__queues__"
+
+func instanceShapes() string[] {
+    return [
+        "LINUX_AMD64_2X4",
+        "LINUX_AMD64_4X16",
+        "LINUX_AMD64_8X32",
+        "LINUX_AMD64_16X64",
+        "LINUX_AMD64_32X128",
+        "LINUX_AMD64_64X256",
+        "LINUX_ARM64_2X4",
+        "LINUX_ARM64_4X16",
+        "LINUX_ARM64_8X32",
+        "LINUX_ARM64_16X64",
+        "LINUX_ARM64_32X128",
+        "LINUX_ARM64_64X256",
+        "MACOS_ARM64_M4_6X28",
+        "MACOS_ARM64_M4_12X56",
+        "WINDOWS_AMD64_2X8",
+        "WINDOWS_AMD64_4X16",
+        "WINDOWS_AMD64_8X32",
+        "WINDOWS_AMD64_16X64"
+    ]
+}
+
+func testEngineHeaders() Json {
+    return Json { "Buildkite-Version": "2026-08-01" }
+}
+
+func pickerOptions() Json {
+    return Json { maxPages: pickerMaxPages(), partial: true }
+}
+
+func isTruthyString(v: string) bool {
+    return v == "true" || v == "1"
+}
+
+func isWholeInt(n: number) bool {
+    return finite(n) && floor(n) == n
+}
+
+func stashOutputs(r: Json, data: Json) Json {
+    var resolved = r.get("resolvedOutputs")
+    if resolved.kind() != "object" { resolved = Json {} }
+    if data.kind() == "object" {
+        for k in data.keys() {
+            v := data.get(k)
+            if v.present() && v.kind() != "null" {
+                resolved = resolved.set(k, jsonValue(v.encode()))
+            }
+        }
+    }
+    return r.set("resolvedOutputs", resolved)
+}
+
+export func tailLines(text: string, n: number) string {
+    var lines = split(text, "\n")
+    if lines.length > 0 && lines[lines.length - 1] == "" {
+        lines = slice(lines, 0, lines.length - 1)
+    }
+    if lines.length == 0 { return "" }
+    start := max(0, lines.length - n)
+    return join(slice(lines, start, lines.length), "\n") + "\n"
+}
+
+export func pipelineBody(fields: Json) Json {
+    var body = Json {}
+    hasKey := (k: string) => fields.kind() == "object" && fields.get(k).exists()
+    textVal := (k: string) => trim(fields.text(k))
+
+    if hasKey("name") { body = body.set("name", jsonValue(textVal("name"))) }
+    if hasKey("description") { body = body.set("description", jsonValue(textVal("description"))) }
+    if hasKey("repository") { body = body.set("repository", jsonValue(textVal("repository"))) }
+    if hasKey("defaultBranch") { body = body.set("default_branch", jsonValue(textVal("defaultBranch"))) }
+    if hasKey("branchConfiguration") {
+        bc := textVal("branchConfiguration")
+        body = body.set("branch_configuration", bc != "" ? jsonValue(bc) : jsonValue(null))
+    }
+    if hasKey("skipQueuedBranchBuilds") {
+        body = body.set("skip_queued_branch_builds", jsonValue(isTruthyString(fields.text("skipQueuedBranchBuilds"))))
+    }
+    if hasKey("skipQueuedBranchBuildsFilter") {
+        flt := textVal("skipQueuedBranchBuildsFilter")
+        body = body.set("skip_queued_branch_builds_filter", flt != "" ? jsonValue(flt) : jsonValue(null))
+    }
+    if hasKey("cancelRunningBranchBuilds") {
+        body = body.set("cancel_running_branch_builds", jsonValue(isTruthyString(fields.text("cancelRunningBranchBuilds"))))
+    }
+    if hasKey("cancelRunningBranchBuildsFilter") {
+        flt := textVal("cancelRunningBranchBuildsFilter")
+        body = body.set("cancel_running_branch_builds_filter", flt != "" ? jsonValue(flt) : jsonValue(null))
+    }
+    if hasKey("allowRebuilds") {
+        body = body.set("allow_rebuilds", jsonValue(isTruthyString(fields.text("allowRebuilds"))))
+    }
+    if hasKey("visibility") && textVal("visibility") != "" {
+        body = body.set("visibility", jsonValue(textVal("visibility")))
+    }
+
+    timeoutPairs := [
+        ["defaultTimeoutMinutes", "default_command_step_timeout"],
+        ["maximumTimeoutMinutes", "maximum_command_step_timeout"]
+    ]
+    for pair in timeoutPairs {
+        key := pair[0]
+        apiKey := pair[1]
+        if !hasKey(key) { continue }
+        raw := textVal(key)
+        if raw == "" {
+            body = body.set(apiKey, jsonValue(null))
+            continue
+        }
+        n := parseNumber(raw)
+        if !isWholeInt(n) || n < 1 {
+            return Json { ok: false, body: Json {}, error: "Buildkite plugin: step timeouts are whole minutes, got \"" + raw + "\"" }
+        }
+        body = body.set(apiKey, jsonValue(n))
+    }
+
+    if hasKey("tags") {
+        var tags: string[] = []
+        for rawTag in split(textVal("tags"), ",") {
+            t := trim(rawTag)
+            if t != "" { tags.push(t) }
+        }
+        body = body.set("tags", jsonValue(tags))
+    }
+
+    return Json { ok: true, body, error: "" }
+}
+
+func fanOutWindow(parents: Json[], idField: string) Json {
+    if parents.length <= MAX_FANOUT_PARENTS {
+        return Json { now: parents, later: [] }
+    }
+    ordered := sorted(parents, (a: Json, b: Json) => a.text(idField) < b.text(idField) ? -1 : 1)
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    start := floor(frac * ordered.length)
+    rotated := concat(slice(ordered, start, ordered.length), slice(ordered, 0, start))
+    return Json {
+        now: slice(rotated, 0, MAX_FANOUT_PARENTS),
+        later: slice(rotated, MAX_FANOUT_PARENTS, rotated.length)
+    }
+}
+
+export func listBuildkiteCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "organization" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return ClientReply.Err("Enter an API access token first.", 0)
+    }
+    http := httpOf(services)
+    var sleepLog: number[] = []
+    res := bkPaged(token, http, false, sleepLog, "/organizations", pickerOptions())
+    if !res.flag("ok") {
+        if isPermissionError(res) {
+            return ClientReply.Err("Buildkite rejected the token, or it lacks the read_organizations scope.", res.num("status"))
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+    orgs := res.rows("items")
+    if orgs.length == 0 {
+        return ClientReply.Err("The token can access no Buildkite organizations. Check the organization access on the token, and that the organization has an active plan.", 0)
+    }
+    var opts: Json[] = []
+    for o in orgs {
+        opts.push(Json {
+            id: o.text("slug"),
+            label: o.text("name"),
+            description: o.text("slug")
+        })
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+func instanceShapeSizes() Json[] {
+    var sizes: Json[] = []
+    for sid in instanceShapes() {
+        matches := findMatches("(\\d+)X(\\d+)$", "", sid).list()
+        var vcpus = 0
+        var memMb = 0
+        if matches.length > 0 && matches[0].list().length > 2 {
+            parts := matches[0].list()
+            c := parseNumber(parts[1].asText())
+            g := parseNumber(parts[2].asText())
+            if finite(c) { vcpus = c }
+            if finite(g) { memMb = g * 1024 }
+        }
+        idParts := split(sid, "_")
+        family := idParts.length >= 2 ? idParts[0] + " " + idParts[1] : sid
+        sizes.push(Json {
+            id: sid,
+            label: sid,
+            vcpus,
+            memoryMb: memMb,
+            category: family
+        })
+    }
+    return sizes
+}
+
+export func createBuildkiteClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" { return null }
+    org := trim(credentials.text("organization"))
+    if org == "" { return null }
+
+    http := httpOf(services)
+    secrets := secretsOf(services)
+    var skipSleep = false
+    var sleepLog: number[] = []
+
+    base := "/organizations/" + enc(org)
+    analytics := "/analytics/organizations/" + enc(org)
+
+    var hasOrgCache = false
+    var orgCache = Json {}
+    var hasPipelinesCache = false
+    var pipelinesCache: Json[] = []
+    var hasClustersCache = false
+    var clustersCache: Json[] = []
+    var hasAgentsCache = false
+    var agentsCache: Json[] = []
+    var hasBuildsCache = false
+    var buildsCache: Json[] = []
+    var hasSuitesCache = false
+    var suitesCache: Json[] = []
+
+    fetchJson := (path: string, opts: Json) => bkFetch(token, http, skipSleep, sleepLog, path, opts)
+    fetchPaged := (path: string, opts: Json) => bkPaged(token, http, skipSleep, sleepLog, path, opts)
+    fetchRaw := (path: string, opts: Json) => bkRequest(token, http, skipSleep, sleepLog, path, opts)
+
+    getOrganization := () => {
+        if hasOrgCache {
+            return Json { ok: true, status: 200, data: orgCache, error: "" }
+        }
+        res := fetchJson(base, Json {})
+        if !res.flag("ok") {
+            if statusOf(res) == 404 {
+                return Json {
+                    ok: false,
+                    status: 404,
+                    data: null,
+                    error: "Buildkite plugin: organization \"" + org + "\" was not found. It may have no active plan, or the token may not be allowed to access it; pick the organization again under Edit credentials."
+                }
+            }
+            return res
+        }
+        orgCache = res.get("data")
+        hasOrgCache = true
+        return res
+    }
+
+    getPipelines := () => {
+        if hasPipelinesCache {
+            return Json { ok: true, status: 200, items: pipelinesCache, error: "", incompleteList: false }
+        }
+        res := fetchPaged(base + "/pipelines", Json {})
+        if !res.flag("ok") { return res }
+        pipelinesCache = res.rows("items")
+        hasPipelinesCache = true
+        return res
+    }
+
+    getClusters := () => {
+        if hasClustersCache {
+            return Json { ok: true, status: 200, items: clustersCache, error: "", incompleteList: false }
+        }
+        res := fetchPaged(base + "/clusters", Json {})
+        if !res.flag("ok") { return res }
+        clustersCache = res.rows("items")
+        hasClustersCache = true
+        return res
+    }
+
+    getAgents := () => {
+        if hasAgentsCache {
+            return Json { ok: true, status: 200, items: agentsCache, error: "", incompleteList: false }
+        }
+        res := fetchPaged(base + "/agents", Json {})
+        if !res.flag("ok") { return res }
+        agentsCache = res.rows("items")
+        hasAgentsCache = true
+        return res
+    }
+
+    getRecentBuilds := () => {
+        if hasBuildsCache {
+            return Json { ok: true, status: 200, items: buildsCache, error: "", incompleteList: false }
+        }
+        res := fetchPaged(base + "/builds", Json {
+            query: Json { per_page: BUILD_LIMIT },
+            maxPages: 1,
+            partial: true
+        })
+        if !res.flag("ok") { return res }
+        buildsCache = res.rows("items")
+        hasBuildsCache = true
+        return res
+    }
+
+    getSuites := () => {
+        if hasSuitesCache {
+            return Json { ok: true, status: 200, items: suitesCache, error: "", incompleteList: false }
+        }
+        res := fetchPaged(analytics + "/suites", Json {})
+        if !res.flag("ok") { return res }
+        suitesCache = res.rows("items")
+        hasSuitesCache = true
+        return res
+    }
+
+    getSuitesOrNone := () => {
+        res := getSuites()
+        if !res.flag("ok") && isAbsent(res) {
+            return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+        }
+        return res
+    }
+
+    getFlakyTests := (suiteSlug: string) => {
+        return fetchPaged(analytics + "/suites/" + enc(suiteSlug) + "/tests", Json {
+            query: Json { labels: "flaky", sort_by: "reliability", order: "asc" },
+            headers: testEngineHeaders()
+        })
+    }
+
+    getClusterMap := (propagateIncomplete: bool) => {
+        res := getClusters()
+        if !res.flag("ok") {
+            if propagateIncomplete && res.flag("incompleteList") {
+                return Json { ok: false, error: res.text("error"), map: Json {} }
+            }
+            return Json { ok: true, error: "", map: Json {} }
+        }
+        var m = Json {}
+        for c in res.rows("items") {
+            m = m.set(c.text("id"), c)
+        }
+        return Json { ok: true, error: "", map: m }
+    }
+
+    getAgentsPerQueue := (propagateIncomplete: bool) => {
+        res := getAgents()
+        if !res.flag("ok") {
+            if propagateIncomplete && res.flag("incompleteList") {
+                return Json { ok: false, hasCounts: false, error: res.text("error"), counts: Json {} }
+            }
+            return Json { ok: true, hasCounts: false, error: "", counts: Json {} }
+        }
+        counts := dict<number>()
+        for a in res.rows("items") {
+            place := agentPlacement(a)
+            cid := place.text("clusterId")
+            qid := place.text("queueId")
+            if cid == "" || qid == "" { continue }
+            k := cid + "/" + qid
+            counts.put(k, counts.getOr(k, 0) + 1)
+            counts.put(cid, counts.getOr(cid, 0) + 1)
+        }
+        var out = Json {}
+        for k in counts.keys() {
+            out = out.set(k, jsonValue(counts.getOr(k, 0)))
+        }
+        return Json { ok: true, hasCounts: true, error: "", counts: out }
+    }
+
+    fanOut := (accountId: string, parentTypeId: string, parents: Json[], idField: string, readFn: (p: Json) => Json) => {
+        win := fanOutWindow(parents, idField)
+        nowParents := win.rows("now")
+        laterParents := win.rows("later")
+        var laterIds: string[] = []
+        for lp in laterParents {
+            laterIds.push(accountId + ":" + parentTypeId + ":" + lp.text(idField))
+        }
+        tracked := laterIds.length == 0 || reportUnreadListPart(Json { parentResourceIds: laterIds })
+        targets := tracked ? nowParents : parents
+        var out: Json[] = []
+        for p in targets {
+            r := readFn(p)
+            if r.flag("ok") {
+                for item in r.rows("items") {
+                    out.push(item)
+                }
+            } else {
+                if isAbsent(r) { continue }
+                if statusOf(r) != 403 {
+                    return Json { ok: false, status: r.num("status"), items: [], error: r.text("error") }
+                }
+                pid := accountId + ":" + parentTypeId + ":" + p.text(idField)
+                if !reportUnreadListPart(Json { parentResourceIds: [pid] }) {
+                    return Json { ok: false, status: r.num("status"), items: [], error: r.text("error") }
+                }
+            }
+        }
+        return Json { ok: true, status: 200, items: out, error: "" }
+    }
+
+    organizationResource := (accountId: string, propagateIncomplete: bool) => {
+        orgRes := getOrganization()
+        if !orgRes.flag("ok") { return orgRes }
+        orgData := orgRes.get("data")
+
+        usageRes := fetchJson(base + "/usage", Json {})
+        usage := usageRes.flag("ok") ? usageRes.get("data") : Json {}
+
+        pRes := getPipelines()
+        if !pRes.flag("ok") && propagateIncomplete && pRes.flag("incompleteList") {
+            return Json { ok: false, status: pRes.num("status"), data: null, error: pRes.text("error") }
+        }
+        hasPipelines := pRes.flag("ok")
+        pipelines := hasPipelines ? pRes.rows("items") : []
+
+        aRes := getAgents()
+        if !aRes.flag("ok") && propagateIncomplete && aRes.flag("incompleteList") {
+            return Json { ok: false, status: aRes.num("status"), data: null, error: aRes.text("error") }
+        }
+        hasAgents := aRes.flag("ok")
+        agents := hasAgents ? aRes.rows("items") : []
+
+        cRes := getClusters()
+        if !cRes.flag("ok") && propagateIncomplete && cRes.flag("incompleteList") {
+            return Json { ok: false, status: cRes.num("status"), data: null, error: cRes.text("error") }
+        }
+        hasClusters := cRes.flag("ok")
+        clusters := hasClusters ? cRes.rows("items") : []
+
+        rateRes := fetchJson(base + "/rate_limit", Json {})
+        rate := rateRes.flag("ok") ? rateRes.get("data") : Json {}
+
+        var live: Json[] = []
+        var runBuilds = 0
+        var schedBuilds = 0
+        var waitJobs = 0
+        for p in pipelines {
+            if p.text("archived_at") != "" { continue }
+            live.push(p)
+            runBuilds = runBuilds + p.num("running_builds_count")
+            schedBuilds = schedBuilds + p.num("scheduled_builds_count")
+            waitJobs = waitJobs + p.num("waiting_jobs_count")
+        }
+
+        var stats = Json {}
+        if usage.kind() == "object" && usage.get("active_users_count").kind() == "number" {
+            stats = stats.set("activeUsers", usage.get("active_users_count"))
+        }
+        if hasPipelines {
+            stats = stats.set("pipelineCount", jsonValue(live.length))
+            stats = stats.set("runningBuilds", jsonValue(runBuilds))
+            stats = stats.set("scheduledBuilds", jsonValue(schedBuilds))
+            stats = stats.set("waitingJobs", jsonValue(waitJobs))
+        }
+        if hasAgents {
+            var busyCount = 0
+            for a in agents {
+                if a.get("job").kind() == "object" { busyCount = busyCount + 1 }
+            }
+            stats = stats.set("agentCount", jsonValue(agents.length))
+            stats = stats.set("busyAgents", jsonValue(busyCount))
+        }
+        if hasClusters {
+            stats = stats.set("clusterCount", jsonValue(clusters.length))
+        }
+        restLimit := rate.kind() == "object" ? rate.get("scopes").get("rest") : Json {}
+        if restLimit.kind() == "object" && restLimit.get("limit").kind() == "number" {
+            stats = stats.set("rateLimit", restLimit.get("limit"))
+            stats = stats.set("rateLimitUsed", jsonValue(restLimit.num("current")))
+        }
+
+        var busyCandidates: Json[] = []
+        for p in live {
+            rc := p.num("running_builds_count")
+            sc := p.num("scheduled_builds_count")
+            wc := p.num("waiting_jobs_count")
+            if rc + sc + wc > 0 {
+                busyCandidates.push(Json {
+                    slug: p.text("slug"),
+                    name: p.text("name"),
+                    running: rc,
+                    scheduled: sc,
+                    waiting: wc
+                })
+            }
+        }
+        orderedBusy := sorted(busyCandidates, (a: Json, b: Json) => {
+            dw := b.num("waiting") - a.num("waiting")
+            if dw != 0 { return dw }
+            return b.num("running") - a.num("running")
+        })
+        topBusy := slice(orderedBusy, 0, min(15, orderedBusy.length))
+
+        mapped := mapOrganization(accountId, orgData, stats)
+        stashed := stashOutputs(mapped, Json { __busyPipelines__: topBusy })
+        return Json { ok: true, status: 200, data: stashed, error: "" }
+    }
+
+    listType := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            r := organizationResource(accountId, true)
+            if !r.flag("ok") { return Json { ok: false, status: r.num("status"), items: [], error: r.text("error") } }
+            return Json { ok: true, status: 200, items: [r.get("data")], error: "" }
+        }
+        if typeId == "pipeline" {
+            hasPipelinesCache = false
+            pRes := getPipelines()
+            if !pRes.flag("ok") { return pRes }
+            cMapRes := getClusterMap(true)
+            if !cMapRes.flag("ok") { return Json { ok: false, status: 200, items: [], error: cMapRes.text("error") } }
+            cMap := cMapRes.get("map")
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                cid := p.text("cluster_id")
+                c := cid != "" ? cMap.get(cid) : Json {}
+                cName := c.kind() == "object" ? c.text("name") : ""
+                cGid := c.kind() == "object" ? c.text("graphql_id") : ""
+                out.push(mapPipeline(accountId, p, cName, cGid))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "build" {
+            hasBuildsCache = false
+            bRes := getRecentBuilds()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("items") {
+                pObj := b.get("pipeline")
+                slug := pObj.kind() == "object" ? pObj.text("slug") : ""
+                out.push(mapBuild(accountId, slug, b))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "job" {
+            bRes := getRecentBuilds()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("items") {
+                pObj := b.get("pipeline")
+                slug := pObj.kind() == "object" ? pObj.text("slug") : ""
+                bNum := b.num("number")
+                for j in b.rows("jobs") {
+                    if j.text("type") == "waiter" { continue }
+                    out.push(mapJob(accountId, slug, bNum, j))
+                }
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "agent" {
+            hasAgentsCache = false
+            aRes := getAgents()
+            if !aRes.flag("ok") { return aRes }
+            var out: Json[] = []
+            for a in aRes.rows("items") {
+                out.push(mapAgent(accountId, a))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "cluster" {
+            hasClustersCache = false
+            cRes := getClusters()
+            if !cRes.flag("ok") { return cRes }
+            countsRes := getAgentsPerQueue(true)
+            if !countsRes.flag("ok") { return Json { ok: false, status: 200, items: [], error: countsRes.text("error") } }
+            hasCounts := countsRes.flag("hasCounts")
+            counts := countsRes.get("counts")
+            clusters := cRes.rows("items")
+            var countedIds: string[] = []
+            var ci = 0
+            for ci < clusters.length && ci < MAX_FANOUT_PARENTS {
+                countedIds.push(clusters[ci].text("id"))
+                ci = ci + 1
+            }
+            var out: Json[] = []
+            for c in clusters {
+                cid := c.text("id")
+                var extra = Json {}
+                if includes(countedIds, cid) {
+                    qRes := fetchPaged(base + "/clusters/" + enc(cid) + "/queues", Json {})
+                    if !qRes.flag("ok") && qRes.flag("incompleteList") {
+                        return Json { ok: false, status: 200, items: [], error: qRes.text("error") }
+                    }
+                    if qRes.flag("ok") {
+                        queues := qRes.rows("items")
+                        extra = extra.set("queueCount", jsonValue(queues.length))
+                        defQId := c.text("default_queue_id")
+                        if defQId != "" {
+                            var defKey = ""
+                            for q in queues {
+                                if q.text("id") == defQId {
+                                    defKey = q.text("key")
+                                    break
+                                }
+                            }
+                            extra = extra.set("defaultQueueKey", jsonValue(defKey))
+                        }
+                    }
+                }
+                if hasCounts {
+                    extra = extra.set("agentCount", jsonValue(counts.num(cid)))
+                }
+                out.push(mapCluster(accountId, c, extra))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "queue" {
+            countsRes := getAgentsPerQueue(true)
+            if !countsRes.flag("ok") { return Json { ok: false, status: 200, items: [], error: countsRes.text("error") } }
+            hasCounts := countsRes.flag("hasCounts")
+            counts := countsRes.get("counts")
+            cRes := getClusters()
+            if !cRes.flag("ok") { return cRes }
+            return fanOut(accountId, "cluster", cRes.rows("items"), "id", (c: Json) => {
+                cid := c.text("id")
+                qRes := fetchPaged(base + "/clusters/" + enc(cid) + "/queues", Json {})
+                if !qRes.flag("ok") { return qRes }
+                var mapped: Json[] = []
+                for q in qRes.rows("items") {
+                    var extra = Json { clusterName: c.text("name") }
+                    if c.text("graphql_id") != "" { extra = extra.set("clusterGraphqlId", c.get("graphql_id")) }
+                    if hasCounts { extra = extra.set("agentCount", jsonValue(counts.num(cid + "/" + q.text("id")))) }
+                    mapped.push(mapQueue(accountId, cid, q, extra))
+                }
+                return Json { ok: true, status: 200, items: mapped, error: "" }
+            })
+        }
+        if typeId == "agent-token" {
+            cRes := getClusters()
+            if !cRes.flag("ok") { return cRes }
+            return fanOut(accountId, "cluster", cRes.rows("items"), "id", (c: Json) => {
+                cid := c.text("id")
+                tRes := fetchPaged(base + "/clusters/" + enc(cid) + "/tokens", Json {})
+                if !tRes.flag("ok") { return tRes }
+                var mapped: Json[] = []
+                for t in tRes.rows("items") {
+                    mapped.push(mapAgentToken(accountId, cid, t, c.text("name")))
+                }
+                return Json { ok: true, status: 200, items: mapped, error: "" }
+            })
+        }
+        if typeId == "cluster-secret" {
+            cRes := getClusters()
+            if !cRes.flag("ok") { return cRes }
+            return fanOut(accountId, "cluster", cRes.rows("items"), "id", (c: Json) => {
+                cid := c.text("id")
+                sRes := fetchPaged(base + "/clusters/" + enc(cid) + "/secrets", Json {})
+                if !sRes.flag("ok") { return sRes }
+                var mapped: Json[] = []
+                for s in sRes.rows("items") {
+                    mapped.push(mapSecret(accountId, cid, s, c.text("name")))
+                }
+                return Json { ok: true, status: 200, items: mapped, error: "" }
+            })
+        }
+        if typeId == "schedule" {
+            pRes := getPipelines()
+            if !pRes.flag("ok") { return pRes }
+            var live: Json[] = []
+            for p in pRes.rows("items") {
+                if p.text("archived_at") == "" { live.push(p) }
+            }
+            return fanOut(accountId, "pipeline", live, "slug", (p: Json) => {
+                slug := p.text("slug")
+                sRes := fetchPaged(base + "/pipelines/" + enc(slug) + "/schedules", Json {})
+                if !sRes.flag("ok") { return sRes }
+                var mapped: Json[] = []
+                for s in sRes.rows("items") {
+                    mapped.push(mapSchedule(accountId, slug, s, p.text("graphql_id")))
+                }
+                return Json { ok: true, status: 200, items: mapped, error: "" }
+            })
+        }
+        if typeId == "pipeline-template" {
+            tRes := fetchPaged(base + "/pipeline-templates", Json {})
+            if !tRes.flag("ok") {
+                if isAbsent(tRes) {
+                    return Json { ok: true, status: 200, items: [], error: "" }
+                }
+                if statusOf(tRes) == 403 {
+                    reportUnreadListPart(Json { idPrefixes: [""] })
+                    return Json { ok: true, status: 200, items: [], error: "" }
+                }
+                return tRes
+            }
+            var out: Json[] = []
+            for t in tRes.rows("items") {
+                out.push(mapTemplate(accountId, t))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "test-suite" {
+            hasSuitesCache = false
+            sRes := getSuitesOrNone()
+            if !sRes.flag("ok") { return sRes }
+            suites := sRes.rows("items")
+            var countedSlugs: string[] = []
+            var si = 0
+            for si < suites.length && si < MAX_FANOUT_PARENTS {
+                countedSlugs.push(suites[si].text("slug"))
+                si = si + 1
+            }
+            var out: Json[] = []
+            for s in suites {
+                slug := s.text("slug")
+                var stats = Json {}
+                if includes(countedSlugs, slug) {
+                    fRes := getFlakyTests(slug)
+                    if !fRes.flag("ok") && fRes.flag("incompleteList") {
+                        return Json { ok: false, status: 200, items: [], error: fRes.text("error") }
+                    }
+                    if fRes.flag("ok") {
+                        stats = stats.set("flakyCount", jsonValue(fRes.rows("items").length))
+                    }
+                }
+                out.push(mapSuite(accountId, s, stats))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "test" {
+            sRes := getSuitesOrNone()
+            if !sRes.flag("ok") { return sRes }
+            return fanOut(accountId, "test-suite", sRes.rows("items"), "slug", (s: Json) => {
+                slug := s.text("slug")
+                fRes := getFlakyTests(slug)
+                if !fRes.flag("ok") { return fRes }
+                var mapped: Json[] = []
+                for t in fRes.rows("items") {
+                    mapped.push(mapTest(accountId, slug, t))
+                }
+                return Json { ok: true, status: 200, items: mapped, error: "" }
+            })
+        }
+        return Json { ok: false, status: 0, items: [], error: "Buildkite plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "organization" {
+            return organizationResource(accountId, false)
+        }
+        if typeId == "pipeline" {
+            pRes := fetchJson(base + "/pipelines/" + enc(id), Json {})
+            if !pRes.flag("ok") { return pRes }
+            p := pRes.get("data")
+            cRes := getClusters()
+            clusters := cRes.flag("ok") ? cRes.rows("items") : []
+            bRes := fetchJson(base + "/pipelines/" + enc(id) + "/builds", Json {
+                query: Json { per_page: 15, exclude_jobs: true, exclude_pipeline: true }
+            })
+            var cName = ""
+            var cGid = ""
+            var clusterSummaries: Json[] = []
+            for x in clusters {
+                clusterSummaries.push(Json { id: x.text("id"), name: x.text("name") })
+                if x.text("id") == p.text("cluster_id") {
+                    cName = x.text("name")
+                    cGid = x.text("graphql_id")
+                }
+            }
+            var extra = Json {}
+            if bRes.flag("ok") && bRes.get("data").kind() == "array" {
+                var enrichedBuilds: Json[] = []
+                for b in bRes.get("data").list() {
+                    enrichedBuilds.push(b.set("pipeline", Json { slug: p.text("slug"), name: p.text("name") }))
+                }
+                extra = extra.set(DETAIL_BUILDS, jsonValue(enrichedBuilds))
+            }
+            extra = extra.set(DETAIL_CLUSTERS, jsonValue(clusterSummaries))
+            mapped := mapPipeline(accountId, p, cName, cGid)
+            return Json { ok: true, status: 200, data: stashOutputs(mapped, extra), error: "" }
+        }
+        if typeId == "build" {
+            parts := splitFirst(id)
+            slug := parts[0]
+            numStr := parts[1]
+            path := base + "/pipelines/" + enc(slug) + "/builds/" + enc(numStr)
+            bRes := fetchJson(path, Json {})
+            if !bRes.flag("ok") { return bRes }
+            b := bRes.get("data")
+            annRes := fetchJson(path + "/annotations", Json {})
+            artRes := fetchPaged(path + "/artifacts", Json { maxPages: 2, partial: true })
+            var extra = Json {}
+            extra = extra.set(DETAIL_JOBS, jsonValue(b.rows("jobs")))
+            if annRes.flag("ok") && annRes.get("data").kind() == "array" {
+                extra = extra.set(DETAIL_ANNOTATIONS, annRes.get("data"))
+            }
+            if artRes.flag("ok") {
+                extra = extra.set(DETAIL_ARTIFACTS, jsonValue(artRes.rows("items")))
+            }
+            mapped := mapBuild(accountId, slug, b)
+            return Json { ok: true, status: 200, data: stashOutputs(mapped, extra), error: "" }
+        }
+        if typeId == "job" {
+            p1 := splitFirst(id)
+            slug := p1[0]
+            p2 := splitFirst(p1[1])
+            numStr := p2[0]
+            jobId := p2[1]
+            jRes := fetchJson(base + "/jobs/" + enc(jobId), Json {})
+            if !jRes.flag("ok") { return jRes }
+            n := parseNumber(numStr)
+            return Json { ok: true, status: 200, data: mapJob(accountId, slug, finite(n) ? n : 0, jRes.get("data")), error: "" }
+        }
+        if typeId == "agent" {
+            aRes := fetchJson(base + "/agents/" + enc(id), Json {})
+            if !aRes.flag("ok") { return aRes }
+            return Json { ok: true, status: 200, data: mapAgent(accountId, aRes.get("data")), error: "" }
+        }
+        if typeId == "cluster" {
+            cRes := fetchJson(base + "/clusters/" + enc(id), Json {})
+            if !cRes.flag("ok") { return cRes }
+            c := cRes.get("data")
+            qRes := fetchPaged(base + "/clusters/" + enc(id) + "/queues", Json {})
+            countsRes := getAgentsPerQueue(false)
+            var extra = Json {}
+            var stashMap = Json {}
+            if qRes.flag("ok") {
+                queues := qRes.rows("items")
+                extra = extra.set("queueCount", jsonValue(queues.length))
+                defQId := c.text("default_queue_id")
+                var qSummaries: Json[] = []
+                var defKey = ""
+                for q in queues {
+                    qSummaries.push(Json { id: q.text("id"), key: q.text("key") })
+                    if defQId != "" && q.text("id") == defQId {
+                        defKey = q.text("key")
+                    }
+                }
+                if defQId != "" { extra = extra.set("defaultQueueKey", jsonValue(defKey)) }
+                stashMap = stashMap.set(DETAIL_QUEUES, jsonValue(qSummaries))
+            }
+            if countsRes.flag("hasCounts") {
+                extra = extra.set("agentCount", jsonValue(countsRes.get("counts").num(c.text("id"))))
+            }
+            mapped := mapCluster(accountId, c, extra)
+            return Json { ok: true, status: 200, data: stashOutputs(mapped, stashMap), error: "" }
+        }
+        if typeId == "queue" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            queueId := parts[1]
+            qRes := fetchJson(base + "/clusters/" + enc(clusterId) + "/queues/" + enc(queueId), Json {})
+            if !qRes.flag("ok") { return qRes }
+            cMap := getClusterMap(false).get("map")
+            countsRes := getAgentsPerQueue(false)
+            c := cMap.get(clusterId)
+            var extra = Json {}
+            if c.kind() == "object" {
+                extra = extra.set("clusterName", c.get("name"))
+                if c.text("graphql_id") != "" { extra = extra.set("clusterGraphqlId", c.get("graphql_id")) }
+            }
+            if countsRes.flag("hasCounts") {
+                extra = extra.set("agentCount", jsonValue(countsRes.get("counts").num(id)))
+            }
+            return Json { ok: true, status: 200, data: mapQueue(accountId, clusterId, qRes.get("data"), extra), error: "" }
+        }
+        if typeId == "agent-token" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            tokenId := parts[1]
+            tRes := fetchJson(base + "/clusters/" + enc(clusterId) + "/tokens/" + enc(tokenId), Json {})
+            if !tRes.flag("ok") { return tRes }
+            cMap := getClusterMap(false).get("map")
+            c := cMap.get(clusterId)
+            cName := c.kind() == "object" ? c.text("name") : ""
+            return Json { ok: true, status: 200, data: mapAgentToken(accountId, clusterId, tRes.get("data"), cName), error: "" }
+        }
+        if typeId == "cluster-secret" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            secretId := parts[1]
+            sRes := fetchJson(base + "/clusters/" + enc(clusterId) + "/secrets/" + enc(secretId), Json {})
+            if !sRes.flag("ok") { return sRes }
+            cMap := getClusterMap(false).get("map")
+            c := cMap.get(clusterId)
+            cName := c.kind() == "object" ? c.text("name") : ""
+            return Json { ok: true, status: 200, data: mapSecret(accountId, clusterId, sRes.get("data"), cName), error: "" }
+        }
+        if typeId == "schedule" {
+            parts := splitFirst(id)
+            slug := parts[0]
+            scheduleId := parts[1]
+            sRes := fetchJson(base + "/pipelines/" + enc(slug) + "/schedules/" + enc(scheduleId), Json {})
+            if !sRes.flag("ok") { return sRes }
+            pRes := getPipelines()
+            var pGid = ""
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    if p.text("slug") == slug {
+                        pGid = p.text("graphql_id")
+                        break
+                    }
+                }
+            }
+            return Json { ok: true, status: 200, data: mapSchedule(accountId, slug, sRes.get("data"), pGid), error: "" }
+        }
+        if typeId == "pipeline-template" {
+            tRes := fetchJson(base + "/pipeline-templates/" + enc(id), Json {})
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, status: 200, data: mapTemplate(accountId, tRes.get("data")), error: "" }
+        }
+        if typeId == "test-suite" {
+            sRes := fetchJson(analytics + "/suites/" + enc(id), Json {})
+            if !sRes.flag("ok") { return sRes }
+            fRes := getFlakyTests(id)
+            var stats = Json {}
+            if fRes.flag("ok") { stats = stats.set("flakyCount", jsonValue(fRes.rows("items").length)) }
+            return Json { ok: true, status: 200, data: mapSuite(accountId, sRes.get("data"), stats), error: "" }
+        }
+        if typeId == "test" {
+            parts := splitFirst(id)
+            suite := parts[0]
+            testId := parts[1]
+            tRes := fetchJson(analytics + "/suites/" + enc(suite) + "/tests/" + enc(testId), Json {
+                headers: testEngineHeaders()
+            })
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, status: 200, data: mapTest(accountId, suite, tRes.get("data")), error: "" }
+        }
+        return Json { ok: false, status: 0, data: null, error: "Buildkite plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    pipelinePickerField := (parentResourceId: string) => {
+        if parentResourceId != "" { return [] }
+        pRes := fetchPaged(base + "/pipelines", pickerOptions())
+        var opts: Json[] = []
+        if pRes.flag("ok") {
+            for p in pRes.rows("items") {
+                if p.text("archived_at") != "" { continue }
+                opts.push(Json { id: p.text("slug"), label: p.text("name"), description: p.text("slug") })
+            }
+        }
+        var field = Json {
+            key: "pipeline",
+            label: "Pipeline",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 { field = field.set("defaultValue", opts[0].get("id")) }
+        return [field]
+    }
+
+    clusterPickerField := (parentResourceId: string) => {
+        if parentResourceId != "" { return [] }
+        cRes := fetchPaged(base + "/clusters", pickerOptions())
+        var opts: Json[] = []
+        if cRes.flag("ok") {
+            for c in cRes.rows("items") {
+                var opt = Json { id: c.text("id"), label: c.text("name") }
+                if c.text("description") != "" { opt = opt.set("description", c.get("description")) }
+                opts.push(opt)
+            }
+        }
+        var field = Json {
+            key: "cluster",
+            label: "Cluster",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 { field = field.set("defaultValue", opts[0].get("id")) }
+        return [field]
+    }
+
+    teamOptions := () => {
+        tRes := fetchPaged(base + "/teams", pickerOptions())
+        return tRes.flag("ok") ? tRes.rows("items") : []
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported Client Callbacks
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listType(typeId, accountId)
+        if !res.flag("ok") {
+            if statusOf(res) == 403 {
+                if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+            }
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("data"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "agent-token" && outputKey == "token" {
+            kept := readKept(secrets, resourceId, "token")
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            stored := kept.text("value")
+            if stored != "" {
+                return ClientReply.Ok(jsonValue(stored))
+            }
+            return ClientReply.Err("Buildkite only returns an agent token's value when it is created. This token was not created from Infrawrench; mint a new one with Get credentials on its cluster.", 0)
+        }
+        if typeId == "test-suite" && outputKey == "apiToken" {
+            sRes := fetchJson(analytics + "/suites/" + enc(externalIdOf(resourceId)), Json {
+                query: Json { show_api_token: true }
+            })
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            apiTok := sRes.get("data").text("api_token")
+            if apiTok == "" { return ClientReply.Err("Buildkite did not return the suite's API token", 0) }
+            return ClientReply.Ok(jsonValue(apiTok))
+        }
+
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        resource := res.get("data")
+        resolved := resource.get("resolvedOutputs").get(outputKey)
+        if resolved.present() { return ClientReply.Ok(jsonValue(resolved.asText())) }
+        fieldVal := resource.get("fields").get(outputKey)
+        if fieldVal.present() { return ClientReply.Ok(jsonValue(fieldVal.asText())) }
+        return ClientReply.Err("Buildkite plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceImpl(rtId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        fields := res.get("data").get("fields")
+        fmtStat := (v: Json) => v.kind() == "number" ? numberText(v.asNum(), "en-US", "", -1, 0) : "—"
+        waitVariant := (v: Json) => v.kind() == "number" && v.asNum() > 0 ? "status-degraded" : "default"
+
+        if rtId == "organization" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Running", value: fmtStat(fields.get("runningBuilds")) },
+                Json { label: "Waiting jobs", value: fmtStat(fields.get("waitingJobs")), variant: waitVariant(fields.get("waitingJobs")) },
+                Json { label: "Agents", value: fmtStat(fields.get("agentCount")) }
+            ]))
+        }
+        if rtId == "pipeline" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Running", value: fmtStat(fields.get("runningBuilds")) },
+                Json { label: "Waiting jobs", value: fmtStat(fields.get("waitingJobs")), variant: waitVariant(fields.get("waitingJobs")) }
+            ]))
+        }
+        if rtId == "queue" {
+            paused := fields.flag("dispatchPaused")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Agents", value: fmtStat(fields.get("agentCount")) },
+                Json { label: "Dispatch", value: paused ? "Paused" : "On", variant: paused ? "status-degraded" : "status-healthy" }
+            ]))
+        }
+        if rtId == "cluster" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Queues", value: fmtStat(fields.get("queueCount")) },
+                Json { label: "Agents", value: fmtStat(fields.get("agentCount")) }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRangeArg := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        timeRange := rangeOrDefault(timeRangeArg, defaultMetricsWindowMs())
+        if rtId == "organization" {
+            res := buildMetrics(token, http, skipSleep, sleepLog, base + "/builds", timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if rtId == "pipeline" {
+            res := buildMetrics(token, http, skipSleep, sleepLog, base + "/pipelines/" + enc(externalIdOf(resourceId)) + "/builds", timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "job" {
+            return ClientReply.Err("Buildkite plugin: no logs for \"" + typeId + "\"", 0)
+        }
+        p1 := splitFirst(externalIdOf(resourceId))
+        p2 := splitFirst(p1[1])
+        jobId := p2[1]
+        tailArg := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 500
+        lines := max(1, tailArg)
+        byteCount := min(MAX_LOG_BYTES, lines * BYTES_PER_LINE)
+        res := fetchRaw(base + "/jobs/" + enc(jobId) + "/log", Json {
+            headers: Json { Accept: "text/plain", Range: "bytes=-" + byteCount }
+        })
+        var text = ""
+        if !res.flag("ok") {
+            if statusOf(res) != 416 { return ClientReply.Err(res.text("error"), res.num("status")) }
+        } else {
+            text = res.text("text")
+            if res.num("status") == 206 {
+                nl := indexOf(text, "\n")
+                if nl >= 0 { text = substring(text, nl + 1, len(text)) }
+            }
+        }
+        return ClientReply.Ok(Json {
+            text: tailLines(cleanLog(text), lines),
+            containers: [],
+            activeContainer: ""
+        })
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() == "string" ? parentResourceIdArg.asText() : ""
+
+        if typeId == "pipeline" {
+            teams := teamOptions()
+            tmplRes := fetchPaged(base + "/pipeline-templates", pickerOptions())
+            templates := tmplRes.flag("ok") ? tmplRes.rows("items") : []
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Web app" },
+                Json { key: "repository", label: "Repository", kind: "text", required: true, placeholder: "git@github.com:acme/web.git" }
+            ]
+            for cf in clusterPickerField("") { fields.push(cf) }
+            fields.push(Json { key: "defaultBranch", label: "Default branch", kind: "text", required: false, defaultValue: "main" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            if templates.length > 0 {
+                var tOpts: Json[] = [Json { id: "", label: "None: write steps below" }]
+                for t in templates {
+                    tOpts.push(Json { id: t.text("uuid"), label: t.text("name") })
+                }
+                fields.push(Json {
+                    key: "template",
+                    label: "Pipeline template",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "",
+                    description: "Use a shared template's steps instead of your own.",
+                    options: tOpts
+                })
+            }
+            var cfgField = Json {
+                key: "configuration",
+                label: "Steps (YAML)",
+                kind: "code",
+                codeLanguage: "yaml",
+                required: false,
+                defaultValue: DEFAULT_STEPS,
+                description: "The default uploads .buildkite/pipeline.yml from the repository at build time."
+            }
+            if templates.length > 0 {
+                cfgField = cfgField.set("showWhen", Json { fieldKey: "template", fieldValue: "" })
+            }
+            fields.push(cfgField)
+            if teams.length > 0 {
+                var teamOpts: Json[] = [Json { id: "", label: "No team" }]
+                for tm in teams {
+                    teamOpts.push(Json { id: tm.text("id"), label: tm.text("name") })
+                }
+                fields.push(Json {
+                    key: "team",
+                    label: "Team",
+                    kind: "select",
+                    required: false,
+                    defaultValue: teams[0].text("id"),
+                    description: "Once Teams are on, only administrators can create a pipeline with no team.",
+                    options: teamOpts
+                })
+                fields.push(Json {
+                    key: "teamAccess",
+                    label: "Team access",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "manage_build_and_read",
+                    options: [
+                        Json { id: "manage_build_and_read", label: "Full access" },
+                        Json { id: "build_and_read", label: "Build and read" },
+                        Json { id: "read_only", label: "Read only" }
+                    ]
+                })
+            }
+            fields.push(Json {
+                key: "visibility",
+                label: "Visibility",
+                kind: "select",
+                required: false,
+                defaultValue: "private",
+                options: [
+                    Json { id: "private", label: "Private" },
+                    Json { id: "public", label: "Public", description: "Builds and logs visible to anyone with the link." }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "build" {
+            var fields = pipelinePickerField(parentResourceId)
+            fields.push(Json { key: "branch", label: "Branch", kind: "text", required: false, placeholder: "main", description: "Leave empty for the pipeline's default branch." })
+            fields.push(Json { key: "commit", label: "Commit", kind: "text", required: false, defaultValue: "HEAD", description: "A ref, SHA or tag." })
+            fields.push(Json { key: "message", label: "Message", kind: "text", required: false, placeholder: "Deploy hotfix" })
+            fields.push(Json { key: "env", label: "Environment variables", kind: "text", multiline: true, required: false, placeholder: "DEPLOY_ENV=staging", description: "One KEY=value per line." })
+            fields.push(Json {
+                key: "cleanCheckout",
+                label: "Clean checkout",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "No" },
+                    Json { id: "true", label: "Yes", description: "Agents delete the build directory first." }
+                ]
+            })
+            fields.push(Json {
+                key: "ignoreBranchFilters",
+                label: "Ignore the pipeline's branch filter",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "No" },
+                    Json { id: "true", label: "Yes" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "cluster" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Production" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "emoji", label: "Emoji", kind: "text", required: false, placeholder: ":rocket:" },
+                    Json { key: "color", label: "Color", kind: "text", required: false, placeholder: "#14CC80" }
+                ]
+            })
+        }
+
+        if typeId == "queue" {
+            var fields = clusterPickerField(parentResourceId)
+            fields.push(Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "linux-large" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "kind",
+                label: "Agents",
+                kind: "select",
+                required: true,
+                defaultValue: "self-hosted",
+                options: [
+                    Json { id: "self-hosted", label: "Self-hosted", description: "Your own agents connect to it." },
+                    Json { id: "hosted", label: "Buildkite hosted", description: "Buildkite runs the agents, billed by the minute." }
+                ]
+            })
+            fields.push(Json {
+                key: "instanceShape",
+                label: "Instance shape",
+                kind: "size-picker",
+                required: true,
+                defaultValue: "LINUX_AMD64_2X4",
+                showWhen: Json { fieldKey: "kind", fieldValue: "hosted" },
+                sizes: instanceShapeSizes()
+            })
+            fields.push(Json {
+                key: "retryAgentAffinity",
+                label: "Retried jobs go to",
+                kind: "select",
+                required: false,
+                defaultValue: "prefer-warmest",
+                options: [
+                    Json { id: "prefer-warmest", label: "The agent that most recently finished a job" },
+                    Json { id: "prefer-different", label: "A different agent, if one is free" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "agent-token" {
+            var fields = clusterPickerField(parentResourceId)
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "Linux agents in the build VPC" })
+            fields.push(Json { key: "expiresAt", label: "Expires", kind: "datetime", required: false, description: "Leave empty for a token that never expires." })
+            fields.push(Json { key: "allowedIpAddresses", label: "Allowed IP ranges", kind: "text", required: false, placeholder: "10.0.0.0/8 192.168.1.0/24", description: "Space-separated IPv4 CIDRs. Leave empty to allow any address." })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "cluster-secret" {
+            var fields = clusterPickerField(parentResourceId)
+            fields.push(Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "DEPLOY_TOKEN", description: "Letters, numbers and underscores, starting with a letter; not bk or buildkite." })
+            fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json { key: "policy", label: "Access policy (YAML)", kind: "code", codeLanguage: "yaml", required: false, placeholder: "- pipeline_slug: deploy\n  build_branch: main", description: "Which pipelines and branches may read it. Empty lets every build in the cluster read it." })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "schedule" {
+            var fields = pipelinePickerField(parentResourceId)
+            fields.push(Json { key: "label", label: "Label", kind: "text", required: true, placeholder: "Nightly build" })
+            fields.push(Json { key: "cronline", label: "Schedule", kind: "text", required: true, defaultValue: "@daily", description: "Cron syntax in UTC (0 2 * * 1-5), a cron with a time zone (0 2 * * * Europe/Berlin), or @hourly, @daily, @weekly, @monthly." })
+            fields.push(Json { key: "branch", label: "Branch", kind: "text", required: false, placeholder: "main" })
+            fields.push(Json { key: "commit", label: "Commit", kind: "text", required: false, defaultValue: "HEAD" })
+            fields.push(Json { key: "message", label: "Build message", kind: "text", required: false })
+            fields.push(Json { key: "env", label: "Environment variables", kind: "text", multiline: true, required: false, placeholder: "NIGHTLY=true" })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "pipeline-template" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Standard build" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "configuration", label: "Steps (YAML)", kind: "code", codeLanguage: "yaml", required: true, defaultValue: DEFAULT_STEPS },
+                    Json {
+                        key: "available",
+                        label: "Available to non-admins",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No, administrators assign it" },
+                            Json { id: "true", label: "Yes, anyone can pick it for a pipeline" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        if typeId == "test-suite" {
+            teams := teamOptions()
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "RSpec" },
+                Json { key: "defaultBranch", label: "Default branch", kind: "text", required: true, defaultValue: "main" },
+                Json { key: "applicationName", label: "Application", kind: "text", required: false }
+            ]
+            if teams.length > 0 {
+                var teamOpts: Json[] = []
+                for tm in teams {
+                    teamOpts.push(Json { id: tm.text("id"), label: tm.text("name") })
+                }
+                fields.push(Json {
+                    key: "team",
+                    label: "Team",
+                    kind: "select",
+                    required: true,
+                    defaultValue: teams[0].text("id"),
+                    description: "Organizations with Teams on must give a new suite a team.",
+                    options: teamOpts
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Buildkite plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() == "string" ? parentResourceIdArg.asText() : ""
+        parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+        opt := (k: string) => trim(fields.text(k))
+
+        if typeId == "pipeline" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Buildkite plugin: \"Name\" is required", 0) }
+            repo := opt("repository")
+            if repo == "" { return ClientReply.Err("Buildkite plugin: \"Repository\" is required", 0) }
+            clusterId := opt("cluster")
+            if clusterId == "" { return ClientReply.Err("Buildkite plugin: \"Cluster\" is required", 0) }
+
+            var pInput = Json { name, repository: repo }
+            if opt("defaultBranch") != "" { pInput = pInput.set("defaultBranch", jsonValue(opt("defaultBranch"))) }
+            if opt("description") != "" { pInput = pInput.set("description", jsonValue(opt("description"))) }
+            if opt("visibility") != "" { pInput = pInput.set("visibility", jsonValue(opt("visibility"))) }
+            pbRes := pipelineBody(pInput)
+            if !pbRes.flag("ok") { return ClientReply.Err(pbRes.text("error"), 0) }
+            var body = pbRes.get("body").set("cluster_id", jsonValue(clusterId))
+            tmpl := opt("template")
+            if tmpl != "" {
+                body = body.set("pipeline_template_uuid", jsonValue(tmpl))
+            } else {
+                cfg := opt("configuration")
+                body = body.set("configuration", jsonValue(cfg != "" ? cfg : DEFAULT_STEPS))
+            }
+            team := opt("team")
+            if team != "" {
+                access := opt("teamAccess") != "" ? opt("teamAccess") : "manage_build_and_read"
+                var teamMap = Json {}
+                teamMap = teamMap.set(team, jsonValue(access))
+                body = body.set("teams", teamMap)
+            }
+            res := fetchJson(base + "/pipelines", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasPipelinesCache = false
+            return ClientReply.Ok(mapPipeline(accountId, res.get("data"), "", ""))
+        }
+
+        if typeId == "build" {
+            pipeline := opt("pipeline") != "" ? opt("pipeline") : parent
+            if pipeline == "" { return ClientReply.Err("Buildkite plugin: \"Pipeline\" is required", 0) }
+            envRes := linesToEnv(fields.text("env"), "Environment")
+            if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), 0) }
+            envObj := envRes.get("env")
+            var body = Json { commit: opt("commit") != "" ? opt("commit") : "HEAD" }
+            if opt("branch") != "" { body = body.set("branch", jsonValue(opt("branch"))) }
+            if opt("message") != "" { body = body.set("message", jsonValue(opt("message"))) }
+            if envObj.keys().length > 0 { body = body.set("env", envObj) }
+            if isTruthyString(fields.text("cleanCheckout")) { body = body.set("clean_checkout", jsonValue(true)) }
+            if isTruthyString(fields.text("ignoreBranchFilters")) { body = body.set("ignore_pipeline_branch_filters", jsonValue(true)) }
+            res := fetchJson(base + "/pipelines/" + enc(pipeline) + "/builds", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBuild(accountId, pipeline, res.get("data")))
+        }
+
+        if typeId == "cluster" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Buildkite plugin: \"Name\" is required", 0) }
+            var body = Json { name }
+            if opt("description") != "" { body = body.set("description", jsonValue(opt("description"))) }
+            if opt("emoji") != "" { body = body.set("emoji", jsonValue(opt("emoji"))) }
+            if opt("color") != "" { body = body.set("color", jsonValue(opt("color"))) }
+            res := fetchJson(base + "/clusters", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasClustersCache = false
+            return ClientReply.Ok(mapCluster(accountId, res.get("data"), Json { queueCount: 0 }))
+        }
+
+        if typeId == "queue" {
+            clusterId := opt("cluster") != "" ? opt("cluster") : parent
+            if clusterId == "" { return ClientReply.Err("Buildkite plugin: \"Cluster\" is required", 0) }
+            qKey := opt("key")
+            if qKey == "" { return ClientReply.Err("Buildkite plugin: \"Key\" is required", 0) }
+            hosted := opt("kind") == "hosted"
+            var body = Json { key: qKey }
+            if opt("description") != "" { body = body.set("description", jsonValue(opt("description"))) }
+            if opt("retryAgentAffinity") != "" { body = body.set("retry_agent_affinity", jsonValue(opt("retryAgentAffinity"))) }
+            if hosted {
+                shape := opt("instanceShape")
+                if shape == "" { return ClientReply.Err("Buildkite plugin: \"Instance shape\" is required", 0) }
+                body = body.set("hostedAgents", Json { instanceShape: shape })
+            }
+            res := fetchJson(base + "/clusters/" + enc(clusterId) + "/queues", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapQueue(accountId, clusterId, res.get("data"), Json { agentCount: 0 }))
+        }
+
+        if typeId == "agent-token" {
+            clusterId := opt("cluster") != "" ? opt("cluster") : parent
+            if clusterId == "" { return ClientReply.Err("Buildkite plugin: \"Cluster\" is required", 0) }
+            desc := opt("description")
+            if desc == "" { return ClientReply.Err("Buildkite plugin: \"Description\" is required", 0) }
+            var body = Json { description: desc }
+            expires := opt("expiresAt")
+            if expires != "" {
+                expMs := isoMillis(expires)
+                body = body.set("expires_at", jsonValue(finite(expMs) ? isoFromMillis(expMs) : expires))
+            }
+            if opt("allowedIpAddresses") != "" {
+                body = body.set("allowed_ip_addresses", jsonValue(opt("allowedIpAddresses")))
+            }
+            res := fetchJson(base + "/clusters/" + enc(clusterId) + "/tokens", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            t := res.get("data")
+            resource := mapAgentToken(accountId, clusterId, t, "")
+            var warnings: Json[] = []
+            tokVal := t.text("token")
+            if tokVal != "" && canKeep(secrets) {
+                kept := keepValue(secrets, resource.text("id"), "token", tokVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            } else {
+                warnings.push(Json {
+                    code: "token-not-kept",
+                    message: "The token was created, but its value could not be kept: Buildkite only shows it once. Revoke it and use Get credentials on the cluster to see a new token's value."
+                })
+            }
+            return ClientReply.Ok(Json { resource, warnings })
+        }
+
+        if typeId == "cluster-secret" {
+            clusterId := opt("cluster") != "" ? opt("cluster") : parent
+            if clusterId == "" { return ClientReply.Err("Buildkite plugin: \"Cluster\" is required", 0) }
+            sKey := opt("key")
+            if sKey == "" { return ClientReply.Err("Buildkite plugin: \"Key\" is required", 0) }
+            sVal := opt("value")
+            if sVal == "" { return ClientReply.Err("Buildkite plugin: \"Value\" is required", 0) }
+            var body = Json { key: sKey, value: sVal }
+            if opt("description") != "" { body = body.set("description", jsonValue(opt("description"))) }
+            if opt("policy") != "" { body = body.set("policy", jsonValue(fields.text("policy"))) }
+            res := fetchJson(base + "/clusters/" + enc(clusterId) + "/secrets", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSecret(accountId, clusterId, res.get("data"), ""))
+        }
+
+        if typeId == "schedule" {
+            pipeline := opt("pipeline") != "" ? opt("pipeline") : parent
+            if pipeline == "" { return ClientReply.Err("Buildkite plugin: \"Pipeline\" is required", 0) }
+            cronline := opt("cronline")
+            if cronline == "" { return ClientReply.Err("Buildkite plugin: \"Schedule\" is required", 0) }
+            label := opt("label")
+            if label == "" { return ClientReply.Err("Buildkite plugin: \"Label\" is required", 0) }
+            envRes := linesToEnv(fields.text("env"), "Environment")
+            if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), 0) }
+            envObj := envRes.get("env")
+            var body = Json { cronline, label, enabled: true }
+            if opt("branch") != "" { body = body.set("branch", jsonValue(opt("branch"))) }
+            if opt("commit") != "" { body = body.set("commit", jsonValue(opt("commit"))) }
+            if opt("message") != "" { body = body.set("message", jsonValue(opt("message"))) }
+            if envObj.keys().length > 0 { body = body.set("env", envObj) }
+            res := fetchJson(base + "/pipelines/" + enc(pipeline) + "/schedules", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSchedule(accountId, pipeline, res.get("data"), ""))
+        }
+
+        if typeId == "pipeline-template" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Buildkite plugin: \"Name\" is required", 0) }
+            cfg := opt("configuration")
+            if cfg == "" { return ClientReply.Err("Buildkite plugin: \"Steps\" is required", 0) }
+            var body = Json { name, configuration: cfg, available: isTruthyString(fields.text("available")) }
+            if opt("description") != "" { body = body.set("description", jsonValue(opt("description"))) }
+            res := fetchJson(base + "/pipeline-templates", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapTemplate(accountId, res.get("data")))
+        }
+
+        if typeId == "test-suite" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Buildkite plugin: \"Name\" is required", 0) }
+            defBranch := opt("defaultBranch")
+            if defBranch == "" { return ClientReply.Err("Buildkite plugin: \"Default branch\" is required", 0) }
+            var body = Json { name, default_branch: defBranch }
+            if opt("applicationName") != "" { body = body.set("application_name", jsonValue(opt("applicationName"))) }
+            team := opt("team")
+            if team != "" { body = body.set("team_ids", jsonValue([team])) }
+            res := fetchJson(analytics + "/suites", Json { method: "POST", body, hasBody: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasSuitesCache = false
+            return ClientReply.Ok(mapSuite(accountId, res.get("data"), Json { flakyCount: 0 }))
+        }
+
+        return ClientReply.Err("Buildkite plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        hasKey := (k: string) => fields.kind() == "object" && fields.get(k).exists()
+        textVal := (k: string) => trim(fields.text(k))
+
+        if typeId == "pipeline" {
+            pbRes := pipelineBody(fields)
+            if !pbRes.flag("ok") { return ClientReply.Err(pbRes.text("error"), 0) }
+            body := pbRes.get("body")
+            if body.keys().length > 0 {
+                res := fetchJson(base + "/pipelines/" + enc(id), Json { method: "PATCH", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasPipelinesCache = false
+                newSlug := res.get("data").text("slug")
+                nextId := accountId + ":pipeline:" + (newSlug != "" ? newSlug : id)
+                getRes := getResourceImpl(typeId, nextId, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                return ClientReply.Ok(getRes.get("data"))
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "cluster" {
+            var body = Json {}
+            for k in ["name", "description", "emoji", "color"] {
+                if hasKey(k) { body = body.set(k, jsonValue(textVal(k))) }
+            }
+            if hasKey("hostedGitMirror") {
+                body = body.set("hosted_git_mirror_enabled", jsonValue(isTruthyString(fields.text("hostedGitMirror"))))
+            }
+            if hasKey("hostedContainerCache") {
+                body = body.set("hosted_container_cache_enabled", jsonValue(isTruthyString(fields.text("hostedContainerCache"))))
+            }
+            if body.keys().length > 0 {
+                res := fetchJson(base + "/clusters/" + enc(id), Json { method: "PATCH", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasClustersCache = false
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "queue" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            queueId := parts[1]
+            var body = Json {}
+            if hasKey("description") { body = body.set("description", jsonValue(textVal("description"))) }
+            if hasKey("retryAgentAffinity") && textVal("retryAgentAffinity") != "" {
+                body = body.set("retry_agent_affinity", jsonValue(textVal("retryAgentAffinity")))
+            }
+            if hasKey("instanceShape") && textVal("instanceShape") != "" {
+                body = body.set("hostedAgents", Json { instanceShape: textVal("instanceShape") })
+            }
+            if body.keys().length > 0 {
+                res := fetchJson(base + "/clusters/" + enc(clusterId) + "/queues/" + enc(queueId), Json { method: "PUT", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "agent-token" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            tokenId := parts[1]
+            var body = Json {}
+            if hasKey("description") { body = body.set("description", jsonValue(textVal("description"))) }
+            if hasKey("allowedIpAddresses") { body = body.set("allowed_ip_addresses", jsonValue(textVal("allowedIpAddresses"))) }
+            if body.keys().length > 0 {
+                res := fetchJson(base + "/clusters/" + enc(clusterId) + "/tokens/" + enc(tokenId), Json { method: "PUT", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "cluster-secret" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            secretId := parts[1]
+            path := base + "/clusters/" + enc(clusterId) + "/secrets/" + enc(secretId)
+            var body = Json {}
+            if hasKey("description") { body = body.set("description", jsonValue(textVal("description"))) }
+            if hasKey("policy") { body = body.set("policy", jsonValue(fields.text("policy"))) }
+            if body.keys().length > 0 {
+                res := fetchJson(path, Json { method: "PUT", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            if fields.text("value") != "" {
+                vRes := fetchJson(path + "/value", Json { method: "PUT", body: Json { value: fields.text("value") }, hasBody: true })
+                if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "schedule" {
+            parts := splitFirst(id)
+            slug := parts[0]
+            scheduleId := parts[1]
+            var body = Json {}
+            for k in ["label", "cronline", "branch", "commit", "message"] {
+                if hasKey(k) { body = body.set(k, jsonValue(textVal(k))) }
+            }
+            if hasKey("env") {
+                envRes := linesToEnv(fields.text("env"), "Environment")
+                if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), 0) }
+                body = body.set("env", envRes.get("env"))
+            }
+            if hasKey("enabled") {
+                body = body.set("enabled", jsonValue(isTruthyString(fields.text("enabled"))))
+            }
+            if body.keys().length > 0 {
+                res := fetchJson(base + "/pipelines/" + enc(slug) + "/schedules/" + enc(scheduleId), Json { method: "PUT", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "pipeline-template" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(textVal("name"))) }
+            if hasKey("description") { body = body.set("description", jsonValue(textVal("description"))) }
+            if hasKey("available") { body = body.set("available", jsonValue(isTruthyString(fields.text("available")))) }
+            if body.keys().length > 0 {
+                res := fetchJson(base + "/pipeline-templates/" + enc(id), Json { method: "PATCH", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        if typeId == "test-suite" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(textVal("name"))) }
+            if hasKey("defaultBranch") { body = body.set("default_branch", jsonValue(textVal("defaultBranch"))) }
+            if hasKey("applicationName") { body = body.set("application_name", jsonValue(textVal("applicationName"))) }
+            if hasKey("emoji") { body = body.set("emoji", jsonValue(textVal("emoji"))) }
+            if hasKey("color") { body = body.set("color", jsonValue(textVal("color"))) }
+            if body.keys().length > 0 {
+                res := fetchJson(analytics + "/suites/" + enc(id), Json { method: "PATCH", body, hasBody: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                newSlug := res.get("data").text("slug")
+                nextId := accountId + ":test-suite:" + (newSlug != "" ? newSlug : id)
+                getRes := getResourceImpl(typeId, nextId, accountId)
+                if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+                return ClientReply.Ok(getRes.get("data"))
+            }
+            getRes := getResourceImpl(typeId, resourceId, accountId)
+            if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+            return ClientReply.Ok(getRes.get("data"))
+        }
+
+        return ClientReply.Err("Buildkite plugin: cannot edit \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+        del := (path: string) => fetchJson(path, Json { method: "DELETE" })
+
+        if typeId == "pipeline" {
+            res := del(base + "/pipelines/" + enc(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasPipelinesCache = false
+            return ClientReply.Void
+        }
+        if typeId == "cluster" {
+            res := del(base + "/clusters/" + enc(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasClustersCache = false
+            return ClientReply.Void
+        }
+        if typeId == "queue" {
+            parts := splitFirst(id)
+            res := del(base + "/clusters/" + enc(parts[0]) + "/queues/" + enc(parts[1]))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "agent-token" {
+            parts := splitFirst(id)
+            res := del(base + "/clusters/" + enc(parts[0]) + "/tokens/" + enc(parts[1]))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "cluster-secret" {
+            parts := splitFirst(id)
+            res := del(base + "/clusters/" + enc(parts[0]) + "/secrets/" + enc(parts[1]))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "schedule" {
+            parts := splitFirst(id)
+            res := del(base + "/pipelines/" + enc(parts[0]) + "/schedules/" + enc(parts[1]))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "pipeline-template" {
+            res := del(base + "/pipeline-templates/" + enc(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "test-suite" {
+            res := del(analytics + "/suites/" + enc(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasSuitesCache = false
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Buildkite plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+
+        putNoBody := (path: string) => fetchJson(path, Json { method: "PUT" })
+        putBody := (path: string, body: Json) => fetchJson(path, Json { method: "PUT", body, hasBody: true })
+        postNoBody := (path: string) => fetchJson(path, Json { method: "POST" })
+        postBody := (path: string, body: Json) => fetchJson(path, Json { method: "POST", body, hasBody: true })
+
+        if typeId == "pipeline" {
+            if actionId == "archive" || actionId == "unarchive" {
+                res := postNoBody(base + "/pipelines/" + enc(id) + "/" + actionId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasPipelinesCache = false
+                return ClientReply.Void
+            }
+            if actionId == "add-webhook" {
+                res := postNoBody(base + "/pipelines/" + enc(id) + "/webhook")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "build" {
+            parts := splitFirst(id)
+            path := base + "/pipelines/" + enc(parts[0]) + "/builds/" + enc(parts[1])
+            if actionId == "cancel" || actionId == "rebuild" {
+                res := putNoBody(path + "/" + actionId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "retry-failed" {
+                res := putNoBody(path + "/retry_failed_jobs")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            aParts := split(actionId, ":")
+            if aParts.length >= 2 && aParts[1] != "" {
+                verb := aParts[0]
+                jobId := aParts[1]
+                if verb == "retry-job" {
+                    res := putNoBody(base + "/jobs/" + enc(jobId) + "/retry")
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if verb == "unblock-job" {
+                    res := putBody(base + "/jobs/" + enc(jobId) + "/unblock", Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+        }
+        if typeId == "job" {
+            jParts := split(id, "/")
+            jobId := jParts.length > 0 ? jParts[jParts.length - 1] : ""
+            if actionId == "retry" {
+                res := putNoBody(base + "/jobs/" + enc(jobId) + "/retry")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "unblock" {
+                res := putBody(base + "/jobs/" + enc(jobId) + "/unblock", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "agent" {
+            if actionId == "stop" || actionId == "stop-force" {
+                res := putBody(base + "/agents/" + enc(id) + "/stop", Json { force: actionId == "stop-force" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "pause" {
+                res := putBody(base + "/agents/" + enc(id) + "/pause", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "resume" {
+                res := putBody(base + "/agents/" + enc(id) + "/resume", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "queue" {
+            parts := splitFirst(id)
+            clusterId := parts[0]
+            queueId := parts[1]
+            path := base + "/clusters/" + enc(clusterId) + "/queues/" + enc(queueId)
+            if actionId == "pause-dispatch" {
+                res := postBody(path + "/pause_dispatch", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "resume-dispatch" {
+                res := postBody(path + "/resume_dispatch", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "make-default" {
+                res := fetchJson(base + "/clusters/" + enc(clusterId), Json {
+                    method: "PATCH",
+                    body: Json { default_queue_id: queueId },
+                    hasBody: true
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "schedule" {
+            if actionId == "enable" || actionId == "disable" {
+                parts := splitFirst(id)
+                res := putBody(base + "/pipelines/" + enc(parts[0]) + "/schedules/" + enc(parts[1]), Json {
+                    enabled: actionId == "enable"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "test" {
+            if actionId == "mute" || actionId == "skip" || actionId == "enable" {
+                parts := splitFirst(id)
+                res := putNoBody(analytics + "/suites/" + enc(parts[0]) + "/tests/" + enc(parts[1]) + "/" + actionId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        return ClientReply.Err("Buildkite plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    verifyCredentialsFn := () => {
+        caps := preflightCapabilities()
+        res := fetchJson("/access-token", Json {})
+        if !res.flag("ok") {
+            msg := res.text("error")
+            var unknownChecks: Json[] = []
+            for c in caps {
+                unknownChecks.push(Json { capabilityId: c.text("id"), status: "unknown", message: msg })
+            }
+            return ClientReply.Ok(Json { checks: unknownChecks })
+        }
+        tokData := res.get("data")
+        var granted: string[] = []
+        for s in tokData.rows("scopes") {
+            granted.push(s.asText())
+        }
+        var checks: Json[] = []
+        for c in caps {
+            var missing: Json[] = []
+            for p in c.rows("requiredPermissions") {
+                if !includes(granted, p.text("id")) {
+                    missing.push(p)
+                }
+            }
+            if missing.length == 0 {
+                checks.push(Json { capabilityId: c.text("id"), status: "ok" })
+            } else {
+                checks.push(Json {
+                    capabilityId: c.text("id"),
+                    status: "missing",
+                    missingPermissions: missing,
+                    helpLink: Json {
+                        label: "API access tokens",
+                        url: "https://buildkite.com/user/api-access-tokens"
+                    }
+                })
+            }
+        }
+        userObj := tokData.get("user")
+        who := userObj.kind() == "object" ? (userObj.text("email") != "" ? userObj.text("email") : userObj.text("name")) : ""
+        var out = Json { checks }
+        if who != "" {
+            desc := tokData.text("description")
+            out = out.set("identity", jsonValue(desc != "" ? who + " (" + desc + ")" : who))
+        }
+        return ClientReply.Ok(out)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        id := externalIdOf(resourceId)
+        if typeId == "pipeline" {
+            res := fetchJson(base + "/pipelines/" + enc(id), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            p := res.get("data")
+            if p.get("configuration").kind() == "string" {
+                return ClientReply.Ok(jsonValue(p.text("configuration")))
+            }
+            steps := p.get("steps").kind() == "array" ? p.get("steps") : jsonValue([])
+            return ClientReply.Ok(jsonValue("# This pipeline uses visual steps, which this editor cannot change.\n" + steps.pretty() + "\n"))
+        }
+        if typeId == "pipeline-template" {
+            res := fetchJson(base + "/pipeline-templates/" + enc(id), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.get("data").text("configuration")))
+        }
+        return ClientReply.Err("Buildkite plugin: no editable steps for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : ""
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        id := externalIdOf(resourceId)
+        if trim(manifestText) == "" {
+            return ClientReply.Err("Buildkite plugin: the step configuration cannot be empty", 0)
+        }
+        if typeId == "pipeline" {
+            res := fetchJson(base + "/pipelines/" + enc(id), Json {
+                method: "PATCH",
+                body: Json { configuration: manifestText },
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasPipelinesCache = false
+            return ClientReply.Void
+        }
+        if typeId == "pipeline-template" {
+            res := fetchJson(base + "/pipeline-templates/" + enc(id), Json {
+                method: "PATCH",
+                body: Json { configuration: manifestText },
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Buildkite plugin: no editable steps for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        id := externalIdOf(resourceId)
+        vals := decodePromptArgs(cmdArgs)
+
+        if command == "moveToCluster" && typeId == "pipeline" {
+            cid := vals.text("clusterId")
+            if cid == "" { return ClientReply.Err("Buildkite plugin: choose a cluster", 0) }
+            res := fetchJson(base + "/pipelines/" + enc(id), Json {
+                method: "PATCH",
+                body: Json { cluster_id: cid },
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasPipelinesCache = false
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "setDefaultQueue" && typeId == "cluster" {
+            qid := vals.text("queueId")
+            if qid == "" { return ClientReply.Err("Buildkite plugin: choose a queue", 0) }
+            res := fetchJson(base + "/clusters/" + enc(id), Json {
+                method: "PATCH",
+                body: Json { default_queue_id: qid },
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "pauseQueue" && typeId == "queue" {
+            parts := splitFirst(id)
+            note := trim(vals.text("note"))
+            body := note != "" ? Json { note } : Json {}
+            res := fetchJson(base + "/clusters/" + enc(parts[0]) + "/queues/" + enc(parts[1]) + "/pause_dispatch", Json {
+                method: "POST",
+                body,
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "pauseAgent" && typeId == "agent" {
+            note := trim(vals.text("note"))
+            rawTimeout := trim(vals.text("timeoutMinutes"))
+            var timeoutVal = 0
+            if rawTimeout != "" {
+                parsed := parseNumber(rawTimeout)
+                if !isWholeInt(parsed) || parsed < 1 || parsed > 10080 {
+                    return ClientReply.Err("Buildkite plugin: the pause timeout is 1 to 10080 minutes", 0)
+                }
+                timeoutVal = parsed
+            }
+            var body = Json {}
+            if note != "" { body = body.set("note", jsonValue(note)) }
+            if timeoutVal > 0 { body = body.set("timeout_in_minutes", jsonValue(timeoutVal)) }
+            res := fetchJson(base + "/agents/" + enc(id) + "/pause", Json {
+                method: "PUT",
+                body,
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "reprioritize" && typeId == "job" {
+            rawPrio := trim(vals.text("priority"))
+            prio := parseNumber(rawPrio)
+            if !isWholeInt(prio) {
+                return ClientReply.Err("Buildkite plugin: priority must be a whole number", 0)
+            }
+            jParts := split(id, "/")
+            jobId := jParts.length > 0 ? jParts[jParts.length - 1] : ""
+            res := fetchJson(base + "/jobs/" + enc(jobId) + "/reprioritize", Json {
+                method: "PUT",
+                body: Json { priority: prio },
+                hasBody: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("Buildkite plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "cluster" || formatId != "agent-token" {
+            return ClientReply.Err("Buildkite plugin: cannot export \"" + formatId + "\" for \"" + typeId + "\"", 0)
+        }
+        clusterId := externalIdOf(resourceId)
+        datePrefix := substring(isoFromMillis(now()), 0, 10)
+        res := fetchJson(base + "/clusters/" + enc(clusterId) + "/tokens", Json {
+            method: "POST",
+            body: Json { description: "Infrawrench " + datePrefix },
+            hasBody: true
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        t := res.get("data")
+        tokVal := t.text("token")
+        if tokVal == "" { return ClientReply.Err("Buildkite did not return the new agent token", 0) }
+        return ClientReply.Ok(Json {
+            content: tokVal,
+            filename: "buildkite-agent-token.txt",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Token", value: tokVal, sensitive: true, hint: "Only shown once" },
+                Json { label: "Description", value: t.text("description") }
+            ],
+            warning: "Save this token now: Buildkite does not show it again. Set it as BUILDKITE_AGENT_TOKEN (or token= in buildkite-agent.cfg) on the agents for this cluster."
+        })
+    })
+
+    capabilities.put("setSleep", (args: Json[]) => {
+        skipSleep = args.length > 0 ? args[0].asBool() : true
+        sleepLog = []
+        return ClientReply.Void
+    })
+
+    capabilities.put("getRecordedSleeps", (_args: Json[]) => {
+        return ClientReply.Ok(jsonValue(sleepLog))
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: (resource: Json) => ClientReply.Ok(renderBuildkiteDetail(resource, resourceTypes)),
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        verifyCredentials: verifyCredentialsFn,
+        getLogs: getLogsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: (resource: Json) => renderBuildkiteSidebar(resource),
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        capabilities
+    }
+}

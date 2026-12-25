@@ -1,0 +1,215 @@
+import { jsonField, jsonSubArray, jsonSet, jsonStrings, jsonArrayItems } from "std/json"
+import { sleep } from "std/time"
+import { itemBy, serviceLimit, setText } from "../services/form"
+import { orgRequest } from "../organization"
+import { matchPreview, selectorQuery, resourceCount, saveRule } from "./model"
+
+func inputClass() string {
+    return "w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+func RuleFields(org: string, token: string, instance: string, target: string, fields: string, saving: bool, change: (value: string) => void) {
+    var current = ""
+    var options = ""
+    var keys = ""
+    var preview = ""
+    var lastKeys = ""
+    var lastFilter = ""
+    var version = 0
+    var selection = 0
+    if current != instance {
+        current = instance
+        options = ""
+        lastKeys = ""
+        lastFilter = ""
+        spawn (() => {
+            data := orgRequest(org,token,"GET","/metric-alerts/selector-options","")
+            if current == instance { options = data }
+        })()
+    }
+    series := "/metric-alerts/metric-keys" + selectorQuery(fields,false)
+    filter := "/metric-alerts/selector-preview" + selectorQuery(fields,true)
+    if lastKeys != series {
+        lastKeys = series
+        keys = ""
+        version = version + 1
+        ticket := version
+        spawn (() => {
+            data := orgRequest(org,token,"GET",series,"")
+            if version == ticket && current == instance { keys = data }
+        })()
+    }
+    if lastFilter != filter {
+        lastFilter = filter
+        selection = selection + 1
+        stamp := selection
+        preview = ""
+        spawn (() => {
+            sleep(300)
+            if stamp != selection || current != instance { return }
+            data := orgRequest(org,token,"GET",filter,"")
+            if stamp == selection && current == instance { preview = matchPreview(data) }
+        })()
+    }
+    provider := jsonField(fields,"pluginId")
+    providers := jsonSubArray(options,"plugins")
+    types := jsonStrings(jsonField(itemBy(providers,"pluginId",provider),"resourceTypeIds"))
+    tags := jsonStrings(jsonField(options,"tagKeys"))
+    preferred := jsonStrings(jsonField(options,"preferredTagKeys"))
+    var pinned: string[] = []
+    var others: string[] = []
+    for key in tags {
+        var listed = false
+        for active in preferred { if key == active { listed = true } }
+        if listed { pinned.push(key) } else { others.push(key) }
+    }
+    metric := jsonField(fields,"metricKey")
+    metrics := jsonArrayItems(keys)
+    selected := itemBy(metrics,"label",metric)
+    unit := jsonField(selected,"unit")
+    label := "text-xs font-medium text-on-surface-secondary"
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-1">
+                <span class={label}>Name</span>
+                <input id="metric-name" ariaLabel="Name" class={inputClass()} placeholder="e.g. High CPU on production VMs" maxLength={serviceLimit(target,"maxNameLength")} disabled={saving}
+                    value={jsonField(fields,"name")} onInput={(v: string) => { change(setText(fields,"name",v)) }} />
+            </div>
+            <div class="flex flex-col">
+                <span class={label + " mb-1"}>Resources (matched by query; all resources when empty)</span>
+                <div class="flex gap-3">
+                    <div class="flex-1 min-w-0">
+                        <select id="metric-provider" ariaLabel="Provider" class={inputClass()} value={provider} disabled={saving} onChange={(v: string) => {
+                            change(setText(setText(fields,"pluginId",v),"resourceTypeId",""))
+                        }}>
+                            <option value="">Any provider</option>
+                            {providers.map((p) => (<option value={jsonField(p,"pluginId")}>{jsonField(p,"pluginId")}</option>))}
+                        </select>
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <select id="metric-type" ariaLabel="Resource type" class={inputClass()} value={jsonField(fields,"resourceTypeId")} disabled={saving || provider == ""}
+                            onChange={(v: string) => { change(setText(fields,"resourceTypeId",v)) }}>
+                            <option value="">Any type</option>
+                            {types.map((kind) => (<option value={kind}>{kind}</option>))}
+                        </select>
+                    </div>
+                </div>
+                <div class="mt-3 flex gap-3">
+                    <div class="flex-1 min-w-0">
+                        <select id="metric-tag" ariaLabel="Tag key" class={inputClass()} value={jsonField(fields,"tagKey")} disabled={saving} onChange={(v: string) => {
+                            next := setText(fields,"tagKey",v)
+                            change(v == "" ? setText(next,"tagValue","") : next)
+                        }}>
+                            <option value="">Any tag</option>
+                            {pinned.length > 0 ? (
+                                <optgroup label="Preferred">
+                                    {pinned.map((tag) => (<option value={tag}>{tag}</option>))}
+                                </optgroup>
+                            ) : null}
+                            {pinned.length > 0 && others.length > 0 ? (
+                                <optgroup label="All tag keys">
+                                    {others.map((tag) => (<option value={tag}>{tag}</option>))}
+                                </optgroup>
+                            ) : (
+                                others.map((tag) => (<option value={tag}>{tag}</option>))
+                            )}
+                        </select>
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <input id="metric-value" ariaLabel="Tag value" class={inputClass()} placeholder="Any value" maxLength={serviceLimit(target,"maxTagLength")}
+                            disabled={saving || jsonField(fields,"tagKey") == ""} value={jsonField(fields,"tagValue")} onInput={(v: string) => { change(setText(fields,"tagValue",v)) }} />
+                    </div>
+                </div>
+                {preview != "" ? (<span class="mt-1.5 text-xs text-on-surface-faint whitespace-normal" role="status">{preview}</span>) : null}
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class={label}>Metric</span>
+                <select id="metric-key" ariaLabel="Metric" class={inputClass()} value={metric} disabled={saving} onChange={(v: string) => { change(setText(fields,"metricKey",v)) }}>
+                    <option value="" disabled>{keys == "" ? "Loading metrics…" : metrics.length == 0 ? "No metrics reported yet for this selection" : "Pick a metric"}</option>
+                    {metric != "" && selected == "" ? (<option value={metric}>{metric}</option>) : null}
+                    {metrics.map((entry) => (
+                        <option value={jsonField(entry,"label")}>{jsonField(entry,"label") + (jsonField(entry,"unit") == "" ? "" : " (" + jsonField(entry,"unit") + ")") + " · " + resourceCount(jsonField(entry,"resourceCount"))}</option>
+                    ))}
+                </select>
+            </div>
+            <div class="flex gap-3">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <span class={label}>Condition</span>
+                    <select id="metric-condition" ariaLabel="Condition" class={inputClass()} value={jsonField(fields,"comparator")} disabled={saving}
+                        onChange={(v: string) => { change(setText(fields,"comparator",v)) }}>
+                        {jsonStrings(jsonField(target,"comparators")).map((cmp) => (<option value={cmp}>{cmp}</option>))}
+                    </select>
+                </div>
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <span class={label}>{"Threshold" + (unit == "" ? "" : " (" + unit + ")")}</span>
+                    <input id="metric-threshold" ariaLabel="Threshold" type="number" step="any" class={inputClass()} value={jsonField(fields,"threshold")} disabled={saving} onInput={(v: string) => { change(setText(fields,"threshold",v)) }} />
+                </div>
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <span class={label}>For (minutes)</span>
+                    <input id="metric-window" ariaLabel="For (minutes)" type="number" class={inputClass()} value={jsonField(fields,"forMinutes")} disabled={saving}
+                        min={serviceLimit(target,"minForMinutes")} max={serviceLimit(target,"maxForMinutes")} onInput={(v: string) => { change(setText(fields,"forMinutes",v)) }} />
+                </div>
+            </div>
+            <div class="flex items-end gap-3">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <span class={label}>Cooldown between alerts (minutes)</span>
+                    <input id="metric-cooldown" ariaLabel="Cooldown between alerts (minutes)" type="number" class={inputClass()} value={jsonField(fields,"cooldownMinutes")} disabled={saving}
+                        min={serviceLimit(target,"minCooldownMinutes")} max={serviceLimit(target,"maxCooldownMinutes")} onInput={(v: string) => { change(setText(fields,"cooldownMinutes",v)) }} />
+                </div>
+                <label class="flex-1 min-w-0 flex items-center gap-2 text-sm text-on-surface pb-1.5">
+                    <input id="metric-enabled" ariaLabel="Enabled" type="checkbox" checked={jsonField(fields,"enabled") == "true"} disabled={saving}
+                        onChange={(v: bool) => { change(jsonSet(fields,"enabled",v ? "true" : "false")) }} />
+                    <span>Enabled</span>
+                </label>
+            </div>
+        </div>
+    )
+}
+
+export func MetricRuleEditor(org: string, token: string, instance: string, target: string, write: bool, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var fields = ""
+    var issue = ""
+    var saving = false
+    remove := jsonField(target,"action") == "delete"
+    title := remove ? "Delete metric alert rule" : "Metric alert rule"
+    if current != instance {
+        current = instance
+        fields = jsonField(target,"fields")
+        issue = ""
+        saving = false
+    }
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish(false) } }} />
+            <div class="w-[512px] max-h-85/100 max-w-90/100 flex flex-col overflow-y-auto rounded-2xl border border-border bg-surface-raised p-5">
+                <h2 class="text-lg font-semibold text-on-surface mb-1">{title}</h2>
+                {remove ? (<span class="text-sm text-on-surface-secondary whitespace-normal">{jsonField(target,"message")}</span>) : (
+                    <div class="flex flex-col gap-4">
+                        <span class="text-xs text-on-surface-faint whitespace-normal">Fires when a metric breaches the threshold for the whole window on any matching resource, including ones created later.</span>
+                        <RuleFields org={org} token={token} instance={instance} target={target} fields={fields} saving={saving} change={(next: string) => { fields = next; issue = "" }} />
+                    </div>
+                )}
+                {issue != "" ? (<span class="mt-4 text-sm text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                <div class="mt-6 flex justify-end gap-2">
+                    <button disabled={saving} class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken" onClick={() => { finish(false) }}>Cancel</button>
+                    <button disabled={!write || saving} class={"rounded-lg px-3 py-1.5 text-sm disabled:opacity-50 " + (remove ? "bg-red-600 text-white" : "bg-accent text-on-accent hover:bg-accent-hover")}
+                        onClick={() => {
+                            if !write || saving { return }
+                            saved := fields
+                            saving = true
+                            changeBusy(true)
+                            spawn (() => {
+                                response := saveRule(org,token,target,saved)
+                                if current != instance { return }
+                                saving = false
+                                changeBusy(false)
+                                issue = jsonField(response,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{saving ? "Saving…" : remove ? "Delete" : "Save"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

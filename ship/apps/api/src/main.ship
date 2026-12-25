@@ -1,0 +1,103 @@
+import { get, getInt, getBool } from "std/env"
+import { openSql } from "std/sql"
+import { generateKey } from "std/crypto"
+import { split, trim } from "std/str"
+import { eprintln, println } from "std/io"
+import { onFault, onShutdown } from "std/process"
+import { sleep } from "std/time"
+import { assert } from "std/testing"
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Domain, IdentityProvider, PricingWarehouse } from "@infrawrench/ship-api/types"
+import { databaseReady } from "@infrawrench/ship-api/auth"
+import { ApiRouter } from "@infrawrench/ship-api/router"
+import { liveHttp } from "@infrawrench/ship-api/outbound"
+import { runPoller } from "@infrawrench/ship-api/poller"
+import { createApi, startWebServer, bootstrapCoreSchema } from "@infrawrench/ship-api/index"
+
+func parseAdminEmails(raw: string) string[] {
+    var out: string[] = []
+    if trim(raw) == "" { return out }
+    for part in split(raw, ",") {
+        e := trim(part)
+        if e != "" { out.push(e) }
+    }
+    return out
+}
+
+export func buildServicesFromEnv(databaseUrlOverride: string) ApiServices {
+    dbUrl := databaseUrlOverride != "" ? databaseUrlOverride : (get("DATABASE_URL") != "" ? get("DATABASE_URL") : ":memory:")
+    db := openSql(dbUrl, Json {})
+    envName := get("NODE_ENV")
+    production := envName == "production"
+    var encKey = get("ENCRYPTION_MASTER_KEY")
+    if encKey == "" {
+        // Secrets saved under an invented key could never be read again.
+        assert(dbUrl == ":memory:", "ENCRYPTION_MASTER_KEY is required with a database")
+        encKey = generateKey()
+    }
+    sessionSecret := get("WORKOS_COOKIE_PASSWORD")
+    clientId := get("WORKOS_CLIENT_ID")
+    apiKey := get("WORKOS_API_KEY")
+    host := get("WORKOS_API_HOSTNAME") != "" ? get("WORKOS_API_HOSTNAME") : "api.workos.com"
+    port := get("WORKOS_API_PORT") != "" ? ":" + get("WORKOS_API_PORT") : ""
+    identityUrl := (get("WORKOS_API_HTTPS") == "false" ? "http://" : "https://") + host + port
+    baseUrl := get("APP_URL") != "" ? get("APP_URL") : "http://127.0.0.1:3001"
+    adminEmails := parseAdminEmails(get("INFRAWRENCH_PLATFORM_ADMIN_EMAILS"))
+    return ApiServices {
+        db,
+        production,
+        encryptionKey: encKey,
+        sessionSecret,
+        adminEmails,
+        baseUrl,
+        hostServices: HostServices { http: liveHttp() },
+        jwksUrl: clientId != "" ? identityUrl + "/sso/jwks/" + clientId : null,
+        identity: clientId != "" && apiKey != "" ? IdentityProvider { url: identityUrl, clientId, apiKey } : null,
+        pricing: get("PRICING_WAREHOUSE_READ_TOKEN") != "" ? PricingWarehouse {
+            url: get("PRICING_WAREHOUSE_URL") != "" ? get("PRICING_WAREHOUSE_URL") : "https://instances-clickhouse.infrawrench.com/",
+            token: get("PRICING_WAREHOUSE_READ_TOKEN")
+        } : null
+    }
+}
+
+export func createUniversalApi(databaseUrlOverride: string) ApiRouter {
+    services := buildServicesFromEnv(databaseUrlOverride)
+    if getBool("INFRAWRENCH_AUTO_BOOTSTRAP") || databaseUrlOverride == ":memory:" || get("DATABASE_URL") == "" {
+        bootstrapCoreSchema(services)
+    }
+    var extra: Domain[] = []
+    return createApi(services, extra)
+}
+
+export func main() {
+    port := getInt("PORT")
+    listenPort := port > 0 ? port : 3001
+    host := get("HOST") != "" ? get("HOST") : "0.0.0.0"
+    services := buildServicesFromEnv("")
+    if getBool("INFRAWRENCH_AUTO_BOOTSTRAP") || get("DATABASE_URL") == "" {
+        bootstrapCoreSchema(services)
+    }
+    assert(databaseReady(services), "The database is not available")
+    var extra: Domain[] = []
+    // One bad request or task must not take everyone's sessions with it.
+    onFault((message: string) => { eprintln("[server] uncaught error: " + message) })
+    work := get("INFRAWRENCH_POLLER")
+    if work == "only" {
+        runPoller(services, createApi(services, extra).act)
+        println("Infrawrench background work started")
+        return
+    }
+    srv := startWebServer(listenPort, host, services, extra, get("INFRAWRENCH_WEB_ROOT"))
+    // "off" only serves requests; "only", above, does nothing else.
+    if work != "off" {
+        // It also decides how the server stops.
+        runPoller(services, createApi(services, extra).act)
+    } else {
+        // A container's first process is only stopped by a signal it listens for.
+        onShutdown(() => {
+            srv.close()
+            sleep(2000)
+        })
+    }
+    println("Infrawrench ShipScript API listening on http://" + host + ":" + srv.port())
+}

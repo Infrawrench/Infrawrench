@@ -5,6 +5,7 @@
  * importing a secret) runs inside `legacy`, so the client's egress scope is
  * entered inside the request's scopes.
  */
+import { shellQuote } from "@infrawrench/client-core";
 import { and, eq } from "drizzle-orm";
 import { Effect } from "effect";
 import { HttpApiBuilder } from "effect/http-api";
@@ -38,22 +39,38 @@ const SAFE_FILE_PATH = /^[A-Za-z0-9._/-]+$/;
 
 type SourceClient = NonNullable<Awaited<ReturnType<typeof getClientForAccount>>>;
 
+function connectionEntries(
+  template: SecretExportTemplate,
+  overrides: Readonly<Record<string, string>>,
+  environment: boolean,
+) {
+  const seen = new Set<string>();
+  return template.entries.map(({ envKey, outputKey }) => {
+    const key = Object.hasOwn(overrides, outputKey) ? overrides[outputKey]! : envKey;
+    const valid = environment
+      ? /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)
+      : /^[-A-Za-z0-9._]+$/.test(key);
+    if (!valid || seen.has(key)) return null;
+    seen.add(key);
+    return { envKey: key, outputKey };
+  });
+}
+
 /** Every template entry the source resolves, keyed by its (possibly overridden) env key. */
 const resolveTemplateOutputs = (
   source: SourceClient,
-  template: SecretExportTemplate,
+  entries: SecretExportTemplate["entries"],
   input: {
     readonly sourceAccountId: string;
     readonly sourceResourceId: string;
     readonly sourceResourceTypeId: string;
     readonly sourceExternalId?: string | undefined;
-    readonly keyOverrides: { readonly [key: string]: string };
   },
 ) =>
   legacy(async () => {
-    const data: Record<string, string> = {};
-    for (const entry of template.entries) {
-      const envKey = input.keyOverrides[entry.outputKey] ?? entry.envKey;
+    const data: Record<string, string> = Object.create(null);
+    for (const entry of entries) {
+      const envKey = entry.envKey;
       try {
         data[envKey] = await source.client.resolveOutput(
           input.sourceResourceTypeId,
@@ -111,7 +128,12 @@ const ConnectHandlers = HttpApiBuilder.group(ConnectApi, "connect", (handlers) =
           : [];
 
         return yield* respond(ConnectTemplatesResponse)({
-          templates,
+          templates: templates.map(({ id, displayName, description, entries }) => ({
+            id,
+            label: displayName,
+            entries,
+            ...(description !== undefined ? { description } : {}),
+          })),
           effectiveResourceTypeId: resourceType?.id ?? input.sourceResourceTypeId,
           supportsSecretImport,
           namespaces,
@@ -141,7 +163,11 @@ const ConnectHandlers = HttpApiBuilder.group(ConnectApi, "connect", (handlers) =
         }
         if (!template) return yield* notFound("Template not found");
 
-        const data = yield* resolveTemplateOutputs(sourceCtx, template, input);
+        const entries = connectionEntries(template, input.keyOverrides, false);
+        if (!entries.every((entry) => entry !== null)) {
+          return yield* badRequest("Choose valid, unique key names.");
+        }
+        const data = yield* resolveTemplateOutputs(sourceCtx, entries, input);
         if (Object.keys(data).length === 0) {
           return yield* badRequest("Could not resolve any outputs from the source resource");
         }
@@ -190,7 +216,11 @@ const ConnectHandlers = HttpApiBuilder.group(ConnectApi, "connect", (handlers) =
         }
         if (!template) return yield* notFound("Template not found");
 
-        const data = yield* resolveTemplateOutputs(sourceCtx, template, input);
+        const entries = connectionEntries(template, input.keyOverrides, true);
+        if (!entries.every((entry) => entry !== null)) {
+          return yield* badRequest("Choose valid, unique key names.");
+        }
+        const data = yield* resolveTemplateOutputs(sourceCtx, entries, input);
         if (Object.keys(data).length === 0) {
           return yield* badRequest("Could not resolve any outputs from the source resource");
         }
@@ -225,18 +255,20 @@ const ConnectHandlers = HttpApiBuilder.group(ConnectApi, "connect", (handlers) =
           ),
         );
 
-        const lines =
-          input.format === "profile"
-            ? Object.entries(data).map(([k, v]) => `export ${k}=${JSON.stringify(v)}`)
-            : Object.entries(data).map(([k, v]) => `${k}=${v}`);
-        const content = lines.join("\n") + "\n";
-
-        // Single-quote-escape content and path so nobody can break out of the
-        // quoted argument even if file-path validation ever loosens. `operator`
-        // is a server-side boolean, no escaping needed.
-        const operator = input.append ? ">>" : ">";
-        const escapeSingleQuoted = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-        const command = `printf '%s' ${escapeSingleQuoted(content)} ${operator} ${escapeSingleQuoted(filePath)}`;
+        // Pass the file on stdin. Neither a process list nor an error
+        // returned by the remote command should contain the resolved values.
+        if (Object.values(data).some((value) => /[\r\n\0]/.test(value))) {
+          return yield* badRequest(
+            "The template contains a value that cannot be written on one line.",
+          );
+        }
+        const content =
+          Object.entries(data)
+            .map(([k, v]) =>
+              input.format === "profile" ? `export ${k}=${shellQuote(v)}` : `${k}=${v}`,
+            )
+            .join("\n") + "\n";
+        const command = `umask 077 && cat ${input.append ? ">>" : ">"} ${shellQuote(filePath)}`;
         yield* legacyTry(
           () =>
             sshExec(
@@ -251,6 +283,7 @@ const ConnectHandlers = HttpApiBuilder.group(ConnectApi, "connect", (handlers) =
               },
               command,
               { dialAddress },
+              content,
             ),
           hostKeyTrustRefusal,
         );

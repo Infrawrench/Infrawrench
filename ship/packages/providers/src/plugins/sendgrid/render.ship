@@ -1,0 +1,936 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, replace, trim } from "std/str"
+import { fixed, round, finite } from "std/math"
+import { isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { eventSpecs } from "./mappers"
+import { metricsWindowMs } from "./metrics"
+
+export func statsKey() string { return "__stats30d__" }
+export func suppressionsKey() string { return "__suppressions__" }
+export func dnsKey() string { return "__dnsRecords__" }
+export func versionsKey() string { return "__versions__" }
+export func availableIpsKey() string { return "__availableIps__" }
+
+export func cmdRemoveSuppressions() string { return "remove-suppressions" }
+export func cmdAddGlobalUnsubscribes() string { return "add-global-unsubscribes" }
+export func cmdAddPoolIp() string { return "add-pool-ip" }
+export func cmdRemovePoolIp() string { return "remove-pool-ip" }
+export func cmdAddGroupSuppressions() string { return "add-group-suppressions" }
+export func cmdRemoveGroupSuppressions() string { return "remove-group-suppressions" }
+
+export func suppressionLists() Json[] {
+    return [
+        Json { id: "bounces", label: "Bounces", path: "/v3/suppression/bounces" },
+        Json { id: "blocks", label: "Blocks", path: "/v3/suppression/blocks" },
+        Json { id: "spam_reports", label: "Spam reports", path: "/v3/suppression/spam_reports" },
+        Json { id: "invalid_emails", label: "Invalid emails", path: "/v3/suppression/invalid_emails" },
+        Json { id: "unsubscribes", label: "Global unsubscribes", path: "/v3/suppression/unsubscribes" }
+    ]
+}
+
+func appBase() string {
+    return "https://app.sendgrid.com"
+}
+
+func valStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+func countVal(v: Json) Json {
+    if v.kind() == "number" && finite(v.asNum()) {
+        return jsonValue(numberText(v.asNum(), "en-US", "", -1, -1))
+    }
+    return v
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func kvNode(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        val := e.get("value")
+        var text = ""
+        if val.kind() == "boolean" {
+            text = val.asBool() ? "Yes" : "No"
+        } else {
+            text = valStr(val)
+        }
+        if text == "" { continue }
+        var item = Json { key: e.text("key"), value: text }
+        if e.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func parseStashed(r: Json, key: string) Json {
+    raw := r.get("resolvedOutputs").get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return jsonValue(null) }
+    parsed := readJson(raw.asText())
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func pluginAction(label: string, actionId: string, confirm: string, success: string, danger: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if success != "" { act = act.set("successMessage", jsonValue(success)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptAction(label: string, command: string, title: string, fields: Json[], submitLabel: string, description: string) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields,
+        submitLabel
+    }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { "type": "open-url", url } }
+}
+
+func emailsField() Json {
+    return Json {
+        key: "emails",
+        label: "Addresses",
+        kind: "text",
+        multiline: true,
+        required: true,
+        placeholder: "one@example.com\ntwo@example.com",
+        description: "One address per line."
+    }
+}
+
+func pctStr(numVal: Json, denVal: Json) Json {
+    if numVal.kind() != "number" || denVal.kind() != "number" { return jsonValue("") }
+    d := denVal.asNum()
+    if !finite(d) || d == 0 { return jsonValue("") }
+    return jsonValue(fixed((numVal.asNum() / d) * 100, 2) + "%")
+}
+
+func metricNumOrZero(m: Json, key: string) Json {
+    v := m.get(key)
+    return v.kind() == "number" ? v : jsonValue(0)
+}
+
+func statsSection(title: string, m: Json) Json {
+    if m.kind() != "object" {
+        return sectionNode(title, [mutedNode("Stats could not be read (the key needs the stats.read scope).")])
+    }
+    return sectionNode(title, [
+        kvNode([
+            kvEntry("Requests", countVal(metricNumOrZero(m, "requests")), false),
+            kvEntry("Delivered", countVal(metricNumOrZero(m, "delivered")), false),
+            kvEntry("Delivery rate", pctStr(m.get("delivered"), m.get("requests")), false),
+            kvEntry("Bounces", countVal(metricNumOrZero(m, "bounces")), false),
+            kvEntry("Bounce rate", pctStr(m.get("bounces"), m.get("requests")), false),
+            kvEntry("Blocks", countVal(metricNumOrZero(m, "blocks")), false),
+            kvEntry("Spam reports", countVal(metricNumOrZero(m, "spam_reports")), false),
+            kvEntry("Unique opens", countVal(metricNumOrZero(m, "unique_opens")), false),
+            kvEntry("Unique clicks", countVal(metricNumOrZero(m, "unique_clicks")), false),
+            kvEntry("Unsubscribes", countVal(metricNumOrZero(m, "unsubscribes")), false)
+        ])
+    ])
+}
+
+func dnsTable(rows: Json) Json {
+    if rows.kind() != "array" || rows.list().length == 0 {
+        return mutedNode("SendGrid returned no DNS records.")
+    }
+    var tableRows: Json[] = []
+    for r in rows.list() {
+        validVal := r.get("valid")
+        validText := validVal.kind() == "boolean" ? (validVal.asBool() ? "Yes" : "No") : ""
+        tableRows.push(Json {
+            cells: Json {
+                "type": r.text("type"),
+                name: r.text("name"),
+                content: r.text("content"),
+                purpose: r.text("purpose"),
+                valid: validText
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "type", label: "Type", width: "narrow" },
+            Json { key: "name", label: "Host", mono: true },
+            Json { key: "content", label: "Value", width: "wide", mono: true },
+            Json { key: "purpose", label: "Purpose" },
+            Json { key: "valid", label: "Valid", width: "narrow" }
+        ],
+        rows: tableRows
+    }
+}
+
+func creditStatus(f: Json) Json {
+    total := f.get("creditsTotal").kind() == "number" ? f.num("creditsTotal") : 0
+    used := f.get("creditsUsed").kind() == "number" ? f.num("creditsUsed") : 0
+    if total > 0 {
+        p := used / total
+        st := p >= 1 ? "error" : (p >= 0.8 ? "degraded" : "healthy")
+        return Json {
+            kind: "status-dot",
+            status: st,
+            label: "" + round(p * 100) + "% of credits used"
+        }
+    }
+    planType := f.text("type")
+    return Json {
+        kind: "status-dot",
+        status: "healthy",
+        label: planType != "" ? planType : "Account"
+    }
+}
+
+func validStatus(valid: Json) Json {
+    isValid := valid.kind() == "boolean" && valid.asBool()
+    return Json {
+        kind: "status-dot",
+        status: isValid ? "healthy" : "error",
+        label: isValid ? "Verified" : "Not verified"
+    }
+}
+
+func renderAccount(r: Json) Json {
+    f := r.get("fields")
+    stats := parseStashed(r, statsKey())
+    supp := parseStashed(r, suppressionsKey())
+    total := f.get("creditsTotal").kind() == "number" ? f.num("creditsTotal") : 0
+    used := f.get("creditsUsed").kind() == "number" ? f.num("creditsUsed") : 0
+    repStr := f.get("reputation").present() ? f.get("reputation").asText() + "%" : ""
+    usedPct := total > 0 ? fixed((used / total) * 100, 1) + "%" : ""
+
+    sections := [
+        sectionNode("Account", [
+            kvNode([
+                kvEntry("Username", f.get("username"), true),
+                kvEntry("Plan", f.get("type"), false),
+                kvEntry("Sender reputation", jsonValue(repStr), false),
+                kvEntry("Company", f.get("company"), false),
+                kvEntry("API region", f.get("region"), false),
+                kvEntry("Acting as subuser", f.get("onBehalfOf"), false)
+            ])
+        ]),
+        sectionNode("Email credits", [
+            kvNode([
+                kvEntry("Credits this period", countVal(f.get("creditsTotal")), false),
+                kvEntry("Used", countVal(f.get("creditsUsed")), false),
+                kvEntry("Remaining", countVal(f.get("creditsRemain")), false),
+                kvEntry("Used so far", jsonValue(usedPct), false),
+                kvEntry("Overage", countVal(f.get("creditsOverage")), false),
+                kvEntry("Resets", f.get("creditsResetFrequency"), false),
+                kvEntry("Next reset", f.get("creditsNextReset"), false)
+            ]),
+            mutedNode("Credits also feed the Quotas page. A usage alert (under Alerts) makes SendGrid email you when a percentage is used.")
+        ]),
+        statsSection("Last 30 days", stats)
+    ]
+
+    var tabs: Json[] = []
+    if supp.kind() == "object" {
+        var tabSections: Json[] = [
+            sectionNode("", [
+                mutedNode("The most recent 50 addresses on each list. SendGrid drops mail to any of them.")
+            ])
+        ]
+        var listOpts: Json[] = []
+        for l in suppressionLists() {
+            listId := l.text("id")
+            listLabel := l.text("label")
+            listOpts.push(Json { id: listId, label: listLabel })
+            rows := supp.rows(listId)
+            if rows.length > 0 {
+                var tRows: Json[] = []
+                var i = 0
+                for i < rows.length && i < 50 {
+                    s := rows[i]
+                    reason := s.text("reason") != "" ? s.text("reason") : s.text("status")
+                    at := s.get("created").kind() == "number" ? isoFromMillis(s.num("created") * 1000) : ""
+                    tRows.push(Json {
+                        cells: Json {
+                            email: s.text("email"),
+                            reason,
+                            at
+                        }
+                    })
+                    i = i + 1
+                }
+                tabSections.push(sectionNode(listLabel, [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "email", label: "Address", width: "wide" },
+                            Json { key: "reason", label: "Reason", width: "wide" },
+                            Json { key: "at", label: "Since" }
+                        ],
+                        rows: tRows
+                    }
+                ]))
+            } else {
+                tabSections.push(sectionNode(listLabel, [mutedNode("None.")]))
+            }
+        }
+        tabs.push(Json {
+            id: "suppressions",
+            label: "Suppressions",
+            sections: tabSections,
+            headerActions: [
+                promptAction(
+                    "Remove from a list",
+                    cmdRemoveSuppressions(),
+                    "Remove addresses from a suppression list",
+                    [
+                        Json {
+                            key: "list",
+                            label: "List",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "bounces",
+                            options: listOpts
+                        },
+                        emailsField()
+                    ],
+                    "Remove",
+                    "SendGrid may send to these addresses again. Removing a spam report re-enables mail to someone who complained."
+                ),
+                promptAction(
+                    "Add global unsubscribes",
+                    cmdAddGlobalUnsubscribes(),
+                    "Unsubscribe addresses from all mail",
+                    [emailsField()],
+                    "Unsubscribe",
+                    ""
+                )
+            ]
+        })
+    }
+
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["SendGrid account", f.text("type")]),
+        status: creditStatus(f),
+        sections,
+        headerActions: [openUrlAction("Open in SendGrid", appBase() + "/")]
+    }
+    if tabs.length > 0 {
+        schema = schema.set("customTabs", jsonValue(tabs))
+    }
+    return schema
+}
+
+func renderDomain(r: Json) Json {
+    f := r.get("fields")
+    dns := parseStashed(r, dnsKey())
+    isDefault := f.flag("default")
+    var actions: Json[] = [
+        pluginAction("Validate", "validate", "", "SendGrid found every record.", false)
+    ]
+    if !isDefault {
+        actions.push(pluginAction("Make default", "make-default", "", "Default domain set.", false))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Authenticated domain", isDefault ? "default" : ""]),
+        status: validStatus(f.get("valid")),
+        sections: [
+            sectionNode("Domain", [
+                kvNode([
+                    kvEntry("Domain", f.get("domain"), false),
+                    kvEntry("Return-Path subdomain", f.get("subdomain"), false),
+                    kvEntry("Owner", f.get("username"), false),
+                    kvEntry("Default", f.get("default"), false),
+                    kvEntry("Automated security", f.get("automaticSecurity"), false),
+                    kvEntry("Custom SPF", f.get("customSpf"), false),
+                    kvEntry("Custom SPF IPs", f.get("ips"), false),
+                    kvEntry("Subusers", f.get("subusers"), false),
+                    kvEntry("Last validated", f.get("lastValidationAt"), false),
+                    kvEntry("Domain ID", f.get("domainId"), true)
+                ])
+            ]),
+            sectionNode("DNS records", [
+                dnsTable(dns),
+                mutedNode("Create these records at your DNS provider, then Validate. The same records are listed as Required DNS Records and on the Domains page.")
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderLink(r: Json) Json {
+    f := r.get("fields")
+    dns := parseStashed(r, dnsKey())
+    isDefault := f.flag("default")
+    var actions: Json[] = [
+        pluginAction("Validate", "validate", "", "SendGrid found every record.", false)
+    ]
+    if !isDefault {
+        actions.push(pluginAction("Make default", "make-default", "", "Default link branding set.", false))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Link branding", isDefault ? "default" : ""]),
+        status: validStatus(f.get("valid")),
+        sections: [
+            sectionNode("Link branding", [
+                kvNode([
+                    kvEntry("Domain", f.get("domain"), false),
+                    kvEntry("Subdomain", f.get("subdomain"), false),
+                    kvEntry("Owner", f.get("username"), false),
+                    kvEntry("Default", f.get("default"), false),
+                    kvEntry("Legacy", f.get("legacy"), false),
+                    kvEntry("Link branding ID", f.get("linkId"), true)
+                ])
+            ]),
+            sectionNode("DNS records", [dnsTable(dns)])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderReverseDns(r: Json) Json {
+    f := r.get("fields")
+    dns := parseStashed(r, dnsKey())
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Reverse DNS",
+        status: validStatus(f.get("valid")),
+        sections: [
+            sectionNode("Reverse DNS", [
+                kvNode([
+                    kvEntry("IP address", f.get("ip"), true),
+                    kvEntry("Hostname", f.get("rdns"), true),
+                    kvEntry("Domain", f.get("domain"), false),
+                    kvEntry("Subdomain", f.get("subdomain"), false)
+                ])
+            ]),
+            sectionNode("DNS record", [dnsTable(dns)])
+        ],
+        headerActions: [
+            pluginAction("Validate", "validate", "", "SendGrid found the A record.", false)
+        ]
+    }
+}
+
+func renderDnsRecord(r: Json) Json {
+    f := r.get("fields")
+    validVal := f.get("valid")
+    status := !validVal.present() ?
+        Json { kind: "status-dot", status: "info", label: "Not checked by SendGrid" } :
+        validStatus(validVal)
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Required DNS record", f.text("ownerType"), f.text("ownerName")]),
+        status,
+        sections: [
+            sectionNode("Record", [
+                kvNode([
+                    kvEntry("Type", f.get("type"), false),
+                    kvEntry("Host", f.get("name"), true),
+                    kvEntry("Value", f.get("content"), true),
+                    kvEntry("Priority", f.get("priority"), false),
+                    kvEntry("Purpose", f.get("purpose"), false),
+                    kvEntry("For", f.get("ownerType"), false),
+                    kvEntry("Owner", f.get("ownerName"), false),
+                    kvEntry("Valid", validVal, false)
+                ]),
+                mutedNode("Create this record at the DNS provider for the domain. SendGrid does not host your DNS.")
+            ])
+        ]
+    }
+}
+
+func renderApiKey(r: Json) Json {
+    f := r.get("fields")
+    scopes := f.text("scopes")
+    inUse := f.flag("inUse")
+    canCreate := f.flag("canCreateKeys")
+    st := inUse ? "healthy" : (canCreate ? "degraded" : "info")
+    stLabel := inUse ? "Used by this connection" : (canCreate ? "Admin-equivalent" : "API key")
+    var sections: Json[] = [
+        sectionNode("Key", [
+            kvNode([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Key ID", f.get("apiKeyId"), true),
+                kvEntry("Scopes", f.get("scopeCount"), false),
+                kvEntry("Can create API keys", f.get("canCreateKeys"), false),
+                kvEntry("Used by this connection", f.get("inUse"), false)
+            ]),
+            mutedNode("SendGrid only shows a key's secret when it is created. Deleting a key revokes it at once; the key this connection signs in with cannot be deleted from here.")
+        ])
+    ]
+    if scopes != "" {
+        sections.push(sectionNode("Scopes", [
+            Json {
+                kind: "text",
+                variant: "mono",
+                content: join(split(scopes, ", "), "\n")
+            }
+        ]))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "API key",
+        status: Json { kind: "status-dot", status: st, label: stLabel },
+        sections,
+        headerActions: [openUrlAction("Open in SendGrid", appBase() + "/settings/api_keys")]
+    }
+}
+
+func renderIp(r: Json) Json {
+    f := r.get("fields")
+    warming := f.flag("warmup")
+    actionNode := warming ?
+        pluginAction("Stop warmup", "stop-warmup", "Stop warming this IP? It sends at full volume immediately.", "Warmup stopped.", false) :
+        pluginAction("Start warmup", "start-warmup", "", "Warmup started.", false)
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Dedicated IP", f.text("pools")]),
+        status: Json {
+            kind: "status-dot",
+            status: warming ? "provisioning" : "healthy",
+            label: warming ? "Warming up" : "Active"
+        },
+        sections: [
+            sectionNode("IP", [
+                kvNode([
+                    kvEntry("IP address", f.get("ip"), true),
+                    kvEntry("Pools", f.get("pools"), false),
+                    kvEntry("Warming up", f.get("warmup"), false),
+                    kvEntry("Warmup started", f.get("warmupStartedAt"), false),
+                    kvEntry("Reverse DNS", f.get("rdns"), false),
+                    kvEntry("Subusers", f.get("subusers"), false),
+                    kvEntry("Assigned", f.get("assignedAt"), false)
+                ]),
+                mutedNode("Automatic warmup limits how much SendGrid sends from a new IP each hour and spills the rest onto shared IPs, so mailbox providers learn to trust it gradually.")
+            ])
+        ],
+        headerActions: [actionNode]
+    }
+}
+
+func renderIpPool(r: Json) Json {
+    f := r.get("fields")
+    var ips: string[] = []
+    if f.text("ips") != "" {
+        for part in split(f.text("ips"), ", ") {
+            if part != "" { ips.push(part) }
+        }
+    }
+    availJson := parseStashed(r, availableIpsKey())
+    var available: string[] = []
+    if availJson.kind() == "array" {
+        for item in availJson.list() {
+            s := item.asText()
+            if s != "" { available.push(s) }
+        }
+    }
+    var actions: Json[] = []
+    if available.length > 0 {
+        var opts: Json[] = []
+        for ip in available { opts.push(Json { id: ip, label: ip }) }
+        actions.push(promptAction(
+            "Add IP",
+            cmdAddPoolIp(),
+            "Add a dedicated IP to this pool",
+            [Json { key: "ip", label: "IP", kind: "select", required: true, options: opts }],
+            "Add",
+            ""
+        ))
+    }
+    if ips.length > 0 {
+        var opts: Json[] = []
+        for ip in ips { opts.push(Json { id: ip, label: ip }) }
+        actions.push(promptAction(
+            "Remove IP",
+            cmdRemovePoolIp(),
+            "Remove a dedicated IP from this pool",
+            [Json { key: "ip", label: "IP", kind: "select", required: true, options: opts }],
+            "Remove",
+            ""
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "IP pool",
+        status: Json {
+            kind: "status-dot",
+            status: ips.length > 0 ? "healthy" : "degraded",
+            label: "" + ips.length + " IPs"
+        },
+        sections: [
+            sectionNode("Pool", [
+                kvNode([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("IPs", jsonValue(ips.length > 0 ? join(ips, ", ") : "None"), false)
+                ]),
+                mutedNode("Send through a pool with \"ip_pool_name\" in the Mail Send request.")
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderSubuser(r: Json) Json {
+    f := r.get("fields")
+    stats := parseStashed(r, statsKey())
+    disabled := f.flag("disabled")
+    repStr := f.get("reputation").present() ? f.get("reputation").asText() + "%" : ""
+    toggleAction := disabled ?
+        pluginAction("Enable", "enable", "", "Subuser enabled.", false) :
+        pluginAction(
+            "Disable",
+            "disable",
+            "Disable this subuser? It stops sending mail and cannot sign in until enabled again.",
+            "Subuser disabled.",
+            true
+        )
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Subuser", f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "degraded" : "healthy",
+            label: disabled ? "Disabled" : "Enabled"
+        },
+        sections: [
+            sectionNode("Subuser", [
+                kvNode([
+                    kvEntry("Username", f.get("username"), true),
+                    kvEntry("Email", f.get("email"), false),
+                    kvEntry("Disabled", f.get("disabled"), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("Sender reputation", jsonValue(repStr), false)
+                ])
+            ]),
+            sectionNode("Credits", [
+                kvNode([
+                    kvEntry("Allocation", f.get("creditType"), false),
+                    kvEntry("Credits per period", countVal(f.get("creditTotal")), false),
+                    kvEntry("Resets", f.get("creditResetFrequency"), false),
+                    kvEntry("Used", countVal(f.get("creditUsed")), false),
+                    kvEntry("Remaining", countVal(f.get("creditRemain")), false)
+                ])
+            ]),
+            statsSection("Last 30 days", stats)
+        ],
+        headerActions: [toggleAction]
+    }
+}
+
+func renderEventWebhook(r: Json) Json {
+    f := r.get("fields")
+    var events: string[] = []
+    for spec in eventSpecs() {
+        if f.flag(spec.text("fieldKey")) {
+            events.push(spec.text("label"))
+        }
+    }
+    enabled := f.flag("enabled")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Event Webhook",
+        status: Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "degraded",
+            label: enabled ? "" + events.length + " events" : "Disabled"
+        },
+        sections: [
+            sectionNode("Webhook", [
+                kvNode([
+                    kvEntry("Name", f.get("friendlyName"), false),
+                    kvEntry("URL", f.get("url"), true),
+                    kvEntry("Enabled", f.get("enabled"), false),
+                    kvEntry("Events", jsonValue(events.length > 0 ? join(events, ", ") : "None"), false),
+                    kvEntry("Signature verification", f.get("signed"), false),
+                    kvEntry("OAuth", f.get("oauth"), false),
+                    kvEntry("Webhook ID", f.get("webhookId"), true),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            pluginAction("Send test event", "test", "", "SendGrid posted a test event.", false)
+        ]
+    }
+}
+
+func renderParse(r: Json) Json {
+    f := r.get("fields")
+    host := f.text("hostname") != "" ? f.text("hostname") : "the hostname"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Inbound Parse",
+        status: Json { kind: "status-dot", status: "info", label: "Receiving" },
+        sections: [
+            sectionNode("Inbound Parse", [
+                kvNode([
+                    kvEntry("Receiving hostname", f.get("hostname"), true),
+                    kvEntry("Destination URL", f.get("url"), true),
+                    kvEntry("Spam check", f.get("spamCheck"), false),
+                    kvEntry("Raw MIME", f.get("sendRaw"), false)
+                ]),
+                mutedNode("Mail only arrives once " + host + " has an MX record pointing at mx.sendgrid.net with priority 10.")
+            ])
+        ]
+    }
+}
+
+func renderTemplate(r: Json) Json {
+    f := r.get("fields")
+    versions := parseStashed(r, versionsKey())
+    var sections: Json[] = [
+        sectionNode("Template", [
+            kvNode([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Generation", f.get("generation"), false),
+                kvEntry("Active version", f.get("activeVersion"), false),
+                kvEntry("Active subject", f.get("subject"), false),
+                kvEntry("Versions", f.get("versionCount"), false),
+                kvEntry("Updated", f.get("updatedAt"), false),
+                kvEntry("Template ID", f.get("templateId"), true)
+            ])
+        ])
+    ]
+    if versions.kind() == "array" && versions.list().length > 0 {
+        var rows: Json[] = []
+        for v in versions.list() {
+            isAct := v.get("active").kind() == "number" && v.num("active") == 1
+            rows.push(Json {
+                cells: Json {
+                    name: v.text("name"),
+                    subject: v.text("subject"),
+                    active: isAct ? "Yes" : "No",
+                    editor: v.text("editor"),
+                    updated: v.text("updated_at")
+                }
+            })
+        }
+        sections.push(sectionNode("Versions", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Version", width: "wide" },
+                    Json { key: "subject", label: "Subject", width: "wide" },
+                    Json { key: "active", label: "Active", width: "narrow" },
+                    Json { key: "editor", label: "Editor", width: "narrow" },
+                    Json { key: "updated", label: "Updated" }
+                ],
+                rows
+            }
+        ]))
+    }
+    hasActive := f.text("activeVersion") != ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Template", f.text("generation")]),
+        status: Json {
+            kind: "status-dot",
+            status: hasActive ? "healthy" : "degraded",
+            label: hasActive ? "Active version set" : "No active version"
+        },
+        sections,
+        headerActions: [
+            openUrlAction("Edit in SendGrid", appBase() + "/dynamic_templates/" + encodeUrlComponent(f.text("templateId")))
+        ]
+    }
+}
+
+func renderGroup(r: Json) Json {
+    f := r.get("fields")
+    unsubCount := f.get("unsubscribes").present() ? countVal(f.get("unsubscribes")).asText() : "0"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Unsubscribe group",
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: unsubCount + " unsubscribed"
+        },
+        sections: [
+            sectionNode("Group", [
+                kvNode([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Default", f.get("isDefault"), false),
+                    kvEntry("Unsubscribes", countVal(f.get("unsubscribes")), false),
+                    kvEntry("Group ID", f.get("groupId"), true)
+                ]),
+                mutedNode("Send with \"asm\": { \"group_id\": … } so recipients can opt out of just this group.")
+            ])
+        ],
+        headerActions: [
+            promptAction("Add addresses", cmdAddGroupSuppressions(), "Unsubscribe addresses from this group", [emailsField()], "Add", ""),
+            promptAction("Remove addresses", cmdRemoveGroupSuppressions(), "Resubscribe addresses to this group", [emailsField()], "Remove", "")
+        ]
+    }
+}
+
+func renderSender(r: Json) Json {
+    f := r.get("fields")
+    verified := f.flag("verified")
+    var addrParts: string[] = []
+    for k in ["address", "address2", "city", "state", "zip", "country"] {
+        v := f.text(k)
+        if v != "" { addrParts.push(v) }
+    }
+    var actions: Json[] = []
+    if !verified {
+        actions.push(pluginAction("Resend verification", "resend", "", "Verification email sent.", false))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Verified sender", f.text("nickname")]),
+        status: Json {
+            kind: "status-dot",
+            status: verified ? "healthy" : "degraded",
+            label: verified ? "Verified" : "Awaiting verification"
+        },
+        sections: [
+            sectionNode("Sender", [
+                kvNode([
+                    kvEntry("Nickname", f.get("nickname"), false),
+                    kvEntry("From", f.get("fromEmail"), true),
+                    kvEntry("From name", f.get("fromName"), false),
+                    kvEntry("Reply-To", f.get("replyTo"), false),
+                    kvEntry("Reply-To name", f.get("replyToName"), false),
+                    kvEntry("Address", jsonValue(join(addrParts, ", ")), false),
+                    kvEntry("Locked", f.get("locked"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderAlert(r: Json) Json {
+    f := r.get("fields")
+    alertType := f.text("type")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Alert",
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: alertType == "usage_limit" ? "Usage" : "Stats"
+        },
+        sections: [
+            sectionNode("Alert", [
+                kvNode([
+                    kvEntry("Type", jsonValue(alertType == "usage_limit" ? "Usage limit" : "Stats summary"), false),
+                    kvEntry("Send to", f.get("emailTo"), false),
+                    kvEntry("At percent used", f.get("percentage"), false),
+                    kvEntry("Frequency", f.get("frequency"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+export func renderSendGridDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "sendgrid-account" {
+        schema = renderAccount(r)
+    } else if typeId == "sendgrid-api-key" {
+        schema = renderApiKey(r)
+    } else if typeId == "sendgrid-domain" {
+        schema = renderDomain(r)
+    } else if typeId == "sendgrid-link-branding" {
+        schema = renderLink(r)
+    } else if typeId == "sendgrid-reverse-dns" {
+        schema = renderReverseDns(r)
+    } else if typeId == "sendgrid-dns-record" {
+        schema = renderDnsRecord(r)
+    } else if typeId == "sendgrid-ip" {
+        schema = renderIp(r)
+    } else if typeId == "sendgrid-ip-pool" {
+        schema = renderIpPool(r)
+    } else if typeId == "sendgrid-subuser" {
+        schema = renderSubuser(r)
+    } else if typeId == "sendgrid-event-webhook" {
+        schema = renderEventWebhook(r)
+    } else if typeId == "sendgrid-inbound-parse" {
+        schema = renderParse(r)
+    } else if typeId == "sendgrid-template" {
+        schema = renderTemplate(r)
+    } else if typeId == "sendgrid-unsubscribe-group" {
+        schema = renderGroup(r)
+    } else if typeId == "sendgrid-verified-sender" {
+        schema = renderSender(r)
+    } else if typeId == "sendgrid-alert" {
+        schema = renderAlert(r)
+    } else {
+        f := r.get("fields")
+        var entries: Json[] = []
+        for k in f.keys() { entries.push(kvEntry(k, f.get(k), false)) }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvNode(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, metricsWindowMs())
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    display := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+    return Json {
+        id: r.text("id"),
+        label: display,
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderSendGridSidebar(r: Json) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    if typeId == "sendgrid-account" {
+        cs := creditStatus(f)
+        return sidebarItem(r, cs.text("status"), cs.text("label"))
+    }
+    if typeId == "sendgrid-domain" || typeId == "sendgrid-link-branding" || typeId == "sendgrid-reverse-dns" {
+        return f.flag("valid") ? sidebarItem(r, "healthy", "Verified") : sidebarItem(r, "error", "Not verified")
+    }
+    if typeId == "sendgrid-dns-record" {
+        validVal := f.get("valid")
+        if validVal.kind() == "boolean" && !validVal.asBool() {
+            return sidebarItem(r, "degraded", "Not found")
+        }
+        recType := f.text("type")
+        return sidebarItem(r, "healthy", recType != "" ? recType : "Record")
+    }
+    if typeId == "sendgrid-subuser" {
+        return f.flag("disabled") ? sidebarItem(r, "degraded", "Disabled") : sidebarItem(r, "healthy", "Enabled")
+    }
+    if typeId == "sendgrid-event-webhook" {
+        return f.flag("enabled") ? sidebarItem(r, "healthy", "Enabled") : sidebarItem(r, "degraded", "Disabled")
+    }
+    if typeId == "sendgrid-verified-sender" {
+        return f.flag("verified") ? sidebarItem(r, "healthy", "Verified") : sidebarItem(r, "degraded", "Unverified")
+    }
+    if typeId == "sendgrid-ip" {
+        return f.flag("warmup") ? sidebarItem(r, "provisioning", "Warming up") : sidebarItem(r, "healthy", "Active")
+    }
+    return sidebarItem(r, "info", replace(typeId, "sendgrid-", ""))
+}

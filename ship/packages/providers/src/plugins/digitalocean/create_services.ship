@@ -1,0 +1,737 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { endsWith, toUpper, trim } from "std/str"
+import { finite, trunc } from "std/math"
+import { includes } from "std/collections"
+import { doGetAll, doPost, pickerOpts } from "./api"
+import {
+    cdnTtlOptions,
+    mapCdnEndpoint,
+    mapCertificate,
+    mapFirewall,
+    mapLoadBalancer,
+    mapUptimeCheck,
+    mapVpcNatGateway,
+    mapVpcPeering,
+    parseIdList,
+    uptimeRegions
+} from "./service_listers"
+import {
+    buildProjectField,
+    certificateOptions,
+    dropletOptions,
+    regionOptions,
+    tagOptions,
+    vpcOptions
+} from "./create_shared"
+
+func intOr(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    p := readJson(t)
+    return p.kind() == "number" && finite(p.asNum()) ? trunc(p.asNum()) : fallback
+}
+
+func parseNumList(raw: string) Json[] {
+    var out: Json[] = []
+    for item in parseIdList(raw) {
+        p := readJson(item)
+        if p.kind() == "number" && finite(p.asNum()) { out.push(p) }
+    }
+    return out
+}
+
+func lbEntryProtocols() Json[] {
+    return [
+        Json { id: "http", label: "HTTP" },
+        Json { id: "https", label: "HTTPS" },
+        Json { id: "http2", label: "HTTP/2" },
+        Json { id: "http3", label: "HTTP/3" },
+        Json { id: "tcp", label: "TCP" },
+        Json { id: "udp", label: "UDP" }
+    ]
+}
+
+func lbTargetProtocols() Json[] {
+    return [
+        Json { id: "http", label: "HTTP" },
+        Json { id: "https", label: "HTTPS" },
+        Json { id: "http2", label: "HTTP/2" },
+        Json { id: "tcp", label: "TCP" },
+        Json { id: "udp", label: "UDP" }
+    ]
+}
+
+func tlsEntryProtocols() string[] {
+    return ["https", "http2", "http3"]
+}
+
+export func buildInboundRules(rowsJson: string, sourcesRaw: string) Json[] {
+    parsed := readJson(rowsJson != "" ? rowsJson : "[]")
+    rows := parsed.kind() == "array" ? parsed.list() : []
+    addrs := parseIdList(sourcesRaw)
+    sources := Json { addresses: addrs.length > 0 ? addrs : ["0.0.0.0/0", "::/0"] }
+    var out: Json[] = []
+    for r in rows {
+        protocol := r.text("protocol") != "" ? r.text("protocol") : "tcp"
+        if !includes(["tcp", "udp", "icmp"], protocol) { continue }
+        rawPorts := trim(r.text("ports"))
+        ports := protocol == "icmp" ? "0" : (rawPorts != "" ? rawPorts : "0")
+        out.push(Json { protocol, ports, sources })
+    }
+    return out
+}
+
+export func allowAllOutbound() Json[] {
+    dest := Json { addresses: ["0.0.0.0/0", "::/0"] }
+    return [
+        Json { protocol: "tcp", ports: "0", destinations: dest },
+        Json { protocol: "udp", ports: "0", destinations: dest },
+        Json { protocol: "icmp", ports: "0", destinations: dest }
+    ]
+}
+
+export func servicesGetCreateConfig(
+    cfg: Json,
+    http: HttpHostServices,
+    listSpacesOrigins: () => string[],
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "load-balancer" {
+        regRes := regionOptions(cfg, http)
+        if !regRes.flag("ok") { return regRes }
+        regions := regRes.rows("regions")
+        droplets := dropletOptions(cfg, http, "")
+        tags := tagOptions(cfg, http)
+        vpcs := vpcOptions(cfg, http)
+        certs := certificateOptions(cfg, http)
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        var dropletPolicies: Json[] = []
+        for d in droplets { dropletPolicies.push(d.set("category", jsonValue("Droplets"))) }
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+
+        fields.push(Json {
+            key: "lbType",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "REGIONAL",
+            options: [
+                Json { id: "REGIONAL", label: "Regional HTTP load balancer" },
+                Json { id: "REGIONAL_NETWORK", label: "Regional network load balancer (TCP/UDP)" }
+            ]
+        })
+        fields.push(Json {
+            key: "network",
+            label: "Network",
+            kind: "select",
+            required: true,
+            defaultValue: "EXTERNAL",
+            options: [
+                Json { id: "EXTERNAL", label: "External (public IP)" },
+                Json { id: "INTERNAL", label: "Internal (VPC only, no public IP)" }
+            ]
+        })
+        fields.push(Json {
+            key: "sizeUnit",
+            label: "Nodes",
+            kind: "number",
+            required: true,
+            defaultValue: "1",
+            minValue: 1,
+            maxValue: 100,
+            description: "Each node adds connection capacity and is billed separately."
+        })
+        fields.push(Json {
+            key: "targetMode",
+            label: "Targets",
+            kind: "select",
+            required: true,
+            defaultValue: "droplets",
+            options: [
+                Json { id: "droplets", label: "Specific Droplets" },
+                Json { id: "tag", label: "Every Droplet with a tag" }
+            ]
+        })
+        fields.push(Json {
+            key: "dropletIds",
+            label: "Droplets",
+            kind: "policy-picker",
+            required: false,
+            policies: dropletPolicies,
+            showWhen: Json { fieldKey: "targetMode", fieldValue: "droplets" },
+            description: "Droplets must be in the load balancer's region."
+        })
+        var tagField = Json {
+            key: "tag",
+            label: "Tag",
+            kind: "select",
+            required: false,
+            options: tags,
+            showWhen: Json { fieldKey: "targetMode", fieldValue: "tag" },
+            description: "Droplets carrying this tag are added and removed automatically."
+        }
+        if tags.length > 0 { tagField = tagField.set("defaultValue", jsonValue(tags[0].text("id"))) }
+        fields.push(tagField)
+
+        fields.push(Json { key: "entryProtocol", label: "Entry Protocol", kind: "select", required: true, defaultValue: "http", options: lbEntryProtocols() })
+        fields.push(Json { key: "entryPort", label: "Entry Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 })
+        fields.push(Json { key: "targetProtocol", label: "Target Protocol", kind: "select", required: true, defaultValue: "http", options: lbTargetProtocols() })
+        fields.push(Json { key: "targetPort", label: "Target Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 })
+
+        var certField = Json {
+            key: "certificateId",
+            label: "Certificate",
+            kind: "select",
+            required: false,
+            options: certs,
+            showWhen: Json { fieldKey: "entryProtocol", fieldValues: tlsEntryProtocols() },
+            description: "Certificate used to terminate TLS. Create one under Certificates if the list is empty."
+        }
+        if certs.length > 0 { certField = certField.set("defaultValue", jsonValue(certs[0].text("id"))) }
+        fields.push(certField)
+
+        fields.push(Json {
+            key: "healthCheckProtocol",
+            label: "Health Check Protocol",
+            kind: "select",
+            required: false,
+            defaultValue: "http",
+            options: [
+                Json { id: "http", label: "HTTP" },
+                Json { id: "https", label: "HTTPS" },
+                Json { id: "tcp", label: "TCP" }
+            ]
+        })
+        fields.push(Json { key: "healthCheckPort", label: "Health Check Port", kind: "number", required: false, defaultValue: "80", minValue: 1, maxValue: 65535 })
+        fields.push(Json {
+            key: "healthCheckPath",
+            label: "Health Check Path",
+            kind: "text",
+            required: false,
+            defaultValue: "/",
+            showWhen: Json { fieldKey: "healthCheckProtocol", fieldValues: ["http", "https"] }
+        })
+        fields.push(Json {
+            key: "redirectHttpToHttps",
+            label: "Redirect HTTP to HTTPS",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "No" },
+                Json { id: "true", label: "Yes" }
+            ]
+        })
+        fields.push(Json {
+            key: "vpcUuid",
+            label: "VPC",
+            kind: "select",
+            required: false,
+            options: vpcs,
+            description: "Leave empty for the region's default VPC. Must be in the same region."
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "firewall" {
+        droplets := dropletOptions(cfg, http, "")
+        tags := tagOptions(cfg, http)
+        var dropletPolicies: Json[] = []
+        for d in droplets { dropletPolicies.push(d.set("category", jsonValue("Droplets"))) }
+        var tagPolicies: Json[] = []
+        for t in tags { tagPolicies.push(t.set("category", jsonValue("Tags"))) }
+
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Letters, digits, periods and dashes; must start with a letter or digit."
+                    },
+                    Json {
+                        key: "inboundRules",
+                        label: "Inbound Rules",
+                        kind: "key-value-list",
+                        required: false,
+                        entryKeyLabel: "Ports",
+                        entryKeyPlaceholder: "22, 8000-9000, or blank for all",
+                        entryKeyName: "ports",
+                        entryValueLabel: "Protocol",
+                        entryValueName: "protocol",
+                        entryValueOptions: [
+                            Json { id: "tcp", label: "TCP" },
+                            Json { id: "udp", label: "UDP" },
+                            Json { id: "icmp", label: "ICMP" }
+                        ],
+                        entryValueDefault: "tcp",
+                        defaultValue: jsonValue([Json { ports: "22", protocol: "tcp" }]).encode(),
+                        addLabel: "+ Add inbound rule"
+                    },
+                    Json {
+                        key: "inboundSources",
+                        label: "Allow Inbound From",
+                        kind: "string-list",
+                        required: false,
+                        defaultValue: "0.0.0.0/0,::/0",
+                        description: "IPv4/IPv6 addresses or CIDRs the inbound rules accept traffic from."
+                    },
+                    Json {
+                        key: "outbound",
+                        label: "Outbound Traffic",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "all",
+                        options: [
+                            Json { id: "all", label: "Allow all outbound TCP, UDP and ICMP" },
+                            Json { id: "none", label: "Block all outbound" }
+                        ]
+                    },
+                    Json { key: "dropletIds", label: "Droplets", kind: "policy-picker", required: false, policies: dropletPolicies },
+                    Json {
+                        key: "tags",
+                        label: "Tags",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: tagPolicies,
+                        description: "Every Droplet with one of these tags is protected, now and later."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "certificate" {
+        domRes := doGetAll(cfg, http, "/domains", "domains", pickerOpts())
+        var domains: Json[] = []
+        if domRes.flag("ok") {
+            for d in domRes.rows("items") {
+                if d.text("name") != "" {
+                    domains.push(Json { id: d.text("name"), label: d.text("name") })
+                }
+            }
+        }
+        var domField = Json {
+            key: "domain",
+            label: "Domain",
+            kind: "select",
+            required: false,
+            options: domains,
+            showWhen: Json { fieldKey: "type", fieldValue: "lets_encrypt" },
+            description: "Only domains whose DNS DigitalOcean hosts can get a Let's Encrypt certificate."
+        }
+        if domains.length > 0 { domField = domField.set("defaultValue", jsonValue(domains[0].text("id"))) }
+
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: domains.length > 0 ? "lets_encrypt" : "custom",
+                        options: [
+                            Json { id: "lets_encrypt", label: "Let's Encrypt (issued and renewed by DigitalOcean)" },
+                            Json { id: "custom", label: "Upload my own certificate" }
+                        ]
+                    },
+                    domField,
+                    Json {
+                        key: "subdomains",
+                        label: "Also Cover",
+                        kind: "string-list",
+                        required: false,
+                        defaultValue: "www",
+                        showWhen: Json { fieldKey: "type", fieldValue: "lets_encrypt" },
+                        description: "Subdomains to include, e.g. www, api, or * for a wildcard."
+                    },
+                    Json { key: "leafCertificate", label: "Certificate (PEM)", kind: "text", multiline: true, required: false, showWhen: Json { fieldKey: "type", fieldValue: "custom" } },
+                    Json { key: "privateKey", label: "Private Key (PEM)", kind: "text", multiline: true, required: false, showWhen: Json { fieldKey: "type", fieldValue: "custom" } },
+                    Json {
+                        key: "certificateChain",
+                        label: "Chain (PEM)",
+                        kind: "text",
+                        multiline: true,
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "custom" },
+                        description: "Intermediate certificates, if your CA issued any."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "cdn-endpoint" {
+        origins := listSpacesOrigins()
+        certs := certificateOptions(cfg, http)
+        var originField = Json {
+            key: "origin",
+            label: "Spaces Bucket Hostname",
+            kind: "text",
+            required: true,
+            placeholder: "my-bucket.nyc3.digitaloceanspaces.com",
+            description: "Add Spaces keys to this account to pick from your buckets instead of typing the hostname."
+        }
+        if origins.length > 0 {
+            var opts: Json[] = []
+            for o in origins { opts.push(Json { id: o, label: o }) }
+            originField = Json {
+                key: "origin",
+                label: "Spaces Bucket",
+                kind: "select",
+                required: true,
+                options: opts,
+                defaultValue: origins[0]
+            }
+        }
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    originField,
+                    Json { key: "ttl", label: "Cache TTL", kind: "select", required: true, defaultValue: "3600", options: cdnTtlOptions() },
+                    Json {
+                        key: "customDomain",
+                        label: "Custom Domain",
+                        kind: "text",
+                        required: false,
+                        placeholder: "assets.example.com",
+                        description: "Optional. Needs a certificate that covers it."
+                    },
+                    Json {
+                        key: "certificateId",
+                        label: "Certificate",
+                        kind: "select",
+                        required: false,
+                        options: certs,
+                        description: "Required when a custom domain is set."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "uptime-check" {
+        var regionPolicies: Json[] = []
+        for r in uptimeRegions() { regionPolicies.push(r.set("category", jsonValue("Probe regions"))) }
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "https",
+                        options: [
+                            Json { id: "https", label: "HTTPS" },
+                            Json { id: "http", label: "HTTP" },
+                            Json { id: "ping", label: "Ping" }
+                        ]
+                    },
+                    Json {
+                        key: "target",
+                        label: "Target",
+                        kind: "text",
+                        required: true,
+                        placeholder: "https://example.com/health",
+                        description: "URL for HTTP(S) checks, hostname or IP for ping."
+                    },
+                    Json {
+                        key: "regions",
+                        label: "Regions",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: regionPolicies,
+                        defaultValue: jsonValue(["us_east", "eu_west"]).encode(),
+                        description: "Where the check runs from."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "vpc-nat-gateway" {
+        regRes := regionOptions(cfg, http)
+        if !regRes.flag("ok") { return regRes }
+        regions := regRes.rows("regions")
+        vpcs := vpcOptions(cfg, http)
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+
+        var vpcField = Json {
+            key: "vpcUuid",
+            label: "VPC",
+            kind: "select",
+            required: true,
+            options: vpcs,
+            description: "The VPC whose Droplets egress through this gateway. Same region only."
+        }
+        if vpcs.length > 0 { vpcField = vpcField.set("defaultValue", jsonValue(vpcs[0].text("id"))) }
+        fields.push(vpcField)
+
+        fields.push(Json {
+            key: "defaultGateway",
+            label: "Default Route",
+            kind: "select",
+            required: true,
+            defaultValue: "true",
+            options: [
+                Json { id: "true", label: "Route all VPC egress through this gateway" },
+                Json { id: "false", label: "Only Droplets configured to use it" }
+            ]
+        })
+        fields.push(Json {
+            key: "size",
+            label: "Size",
+            kind: "number",
+            required: true,
+            defaultValue: "1",
+            minValue: 1,
+            maxValue: 5,
+            description: "Each unit is 2 Gbps of bandwidth with 100 GiB outbound transfer a month."
+        })
+        fields.push(Json { key: "tcpTimeoutSeconds", label: "TCP Timeout (s)", kind: "number", required: false, defaultValue: "30" })
+        fields.push(Json { key: "udpTimeoutSeconds", label: "UDP Timeout (s)", kind: "number", required: false, defaultValue: "30" })
+        fields.push(Json { key: "icmpTimeoutSeconds", label: "ICMP Timeout (s)", kind: "number", required: false, defaultValue: "30" })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "vpc-peering" {
+        vpcs := vpcOptions(cfg, http)
+        var vpcAField = Json { key: "vpcA", label: "First VPC", kind: "select", required: true, options: vpcs }
+        if vpcs.length > 0 { vpcAField = vpcAField.set("defaultValue", jsonValue(vpcs[0].text("id"))) }
+        var vpcBField = Json {
+            key: "vpcB",
+            label: "Second VPC",
+            kind: "select",
+            required: true,
+            options: vpcs,
+            description: "The two VPCs' IP ranges must not overlap."
+        }
+        if vpcs.length > 1 { vpcBField = vpcBField.set("defaultValue", jsonValue(vpcs[1].text("id"))) }
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Letters, digits and dashes only."
+                    },
+                    vpcAField,
+                    vpcBField
+                ]
+            }
+        }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func servicesCreateResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentExternalId: string
+) Json {
+    if typeId == "load-balancer" {
+        entryProtocol := fields.text("entryProtocol") != "" ? fields.text("entryProtocol") : "http"
+        if includes(tlsEntryProtocols(), entryProtocol) && fields.text("certificateId") == "" {
+            return Json {
+                ok: false,
+                error: "An " + toUpper(entryProtocol) + " entry rule needs a certificate. Create one under Certificates first."
+            }
+        }
+        var rule = Json {
+            entry_protocol: entryProtocol,
+            entry_port: intOr(fields.text("entryPort"), 80),
+            target_protocol: fields.text("targetProtocol") != "" ? fields.text("targetProtocol") : "http",
+            target_port: intOr(fields.text("targetPort"), 80)
+        }
+        if includes(tlsEntryProtocols(), entryProtocol) {
+            rule = rule.set("certificate_id", jsonValue(fields.text("certificateId")))
+        }
+        healthProtocol := fields.text("healthCheckProtocol") != "" ? fields.text("healthCheckProtocol") : "http"
+        if fields.text("targetMode") == "tag" && fields.text("tag") == "" {
+            return Json { ok: false, error: "Pick the tag whose Droplets the load balancer targets." }
+        }
+        var hc = Json {
+            protocol: healthProtocol,
+            port: intOr(fields.text("healthCheckPort"), 80)
+        }
+        if healthProtocol != "tcp" {
+            hc = hc.set("path", jsonValue(fields.text("healthCheckPath") != "" ? fields.text("healthCheckPath") : "/"))
+        }
+        var body = Json {
+            name: fields.text("name"),
+            region: fields.text("region"),
+            "type": fields.text("lbType") != "" ? fields.text("lbType") : "REGIONAL",
+            network: fields.text("network") != "" ? fields.text("network") : "EXTERNAL",
+            size_unit: intOr(fields.text("sizeUnit"), 1),
+            forwarding_rules: [rule],
+            health_check: hc,
+            redirect_http_to_https: fields.text("redirectHttpToHttps") == "true"
+        }
+        if fields.text("vpcUuid") != "" { body = body.set("vpc_uuid", jsonValue(fields.text("vpcUuid"))) }
+        if parentExternalId != "" { body = body.set("project_id", jsonValue(parentExternalId)) }
+        if fields.text("targetMode") == "tag" {
+            body = body.set("tag", jsonValue(fields.text("tag")))
+        } else {
+            body = body.set("droplet_ids", jsonValue(parseNumList(fields.text("dropletIds"))))
+        }
+        postRes := doPost(cfg, http, "/load_balancers", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapLoadBalancer(postRes.get("body").get("load_balancer"), accountId) }
+    }
+
+    if typeId == "firewall" {
+        postRes := doPost(cfg, http, "/firewalls", Json {}, Json {
+            name: fields.text("name"),
+            inbound_rules: buildInboundRules(fields.text("inboundRules"), fields.text("inboundSources")),
+            outbound_rules: fields.text("outbound") == "none" ? [] : allowAllOutbound(),
+            droplet_ids: parseNumList(fields.text("dropletIds")),
+            tags: parseIdList(fields.text("tags"))
+        })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapFirewall(postRes.get("body").get("firewall"), accountId) }
+    }
+
+    if typeId == "certificate" {
+        var body = Json {}
+        if fields.text("type") == "custom" {
+            if fields.text("leafCertificate") == "" || fields.text("privateKey") == "" {
+                return Json { ok: false, error: "A custom certificate needs both the certificate and its private key." }
+            }
+            body = Json {
+                name: fields.text("name"),
+                "type": "custom",
+                leaf_certificate: fields.text("leafCertificate"),
+                private_key: fields.text("privateKey")
+            }
+            if fields.text("certificateChain") != "" {
+                body = body.set("certificate_chain", jsonValue(fields.text("certificateChain")))
+            }
+        } else {
+            domain := trim(fields.text("domain"))
+            if domain == "" { return Json { ok: false, error: "Pick the domain the certificate is for." } }
+            var dnsNames: string[] = [domain]
+            for s in parseIdList(fields.text("subdomains")) {
+                fqdn := endsWith(s, "." + domain) || s == domain ? s : s + "." + domain
+                if !includes(dnsNames, fqdn) { dnsNames.push(fqdn) }
+            }
+            body = Json {
+                name: fields.text("name"),
+                "type": "lets_encrypt",
+                dns_names: dnsNames
+            }
+        }
+        postRes := doPost(cfg, http, "/certificates", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapCertificate(postRes.get("body").get("certificate"), accountId) }
+    }
+
+    if typeId == "cdn-endpoint" {
+        customDomain := trim(fields.text("customDomain"))
+        if customDomain != "" && fields.text("certificateId") == "" {
+            return Json { ok: false, error: "A custom domain needs a certificate that covers it." }
+        }
+        var body = Json {
+            origin: trim(fields.text("origin")),
+            ttl: intOr(fields.text("ttl"), 3600)
+        }
+        if customDomain != "" {
+            body = body.set("custom_domain", jsonValue(customDomain))
+            if fields.text("certificateId") != "" {
+                body = body.set("certificate_id", jsonValue(fields.text("certificateId")))
+            }
+        }
+        postRes := doPost(cfg, http, "/cdn/endpoints", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapCdnEndpoint(postRes.get("body").get("endpoint"), accountId) }
+    }
+
+    if typeId == "uptime-check" {
+        regs := parseIdList(fields.text("regions"))
+        postRes := doPost(cfg, http, "/uptime/checks", Json {}, Json {
+            name: fields.text("name"),
+            "type": fields.text("type") != "" ? fields.text("type") : "https",
+            target: trim(fields.text("target")),
+            regions: regs.length > 0 ? regs : ["us_east", "eu_west"],
+            enabled: true
+        })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapUptimeCheck(postRes.get("body").get("check"), accountId) }
+    }
+
+    if typeId == "vpc-nat-gateway" {
+        var vpcEntry = Json { default_gateway: fields.text("defaultGateway") != "false" }
+        if fields.get("vpcUuid").exists() {
+            vpcEntry = vpcEntry.set("vpc_uuid", jsonValue(fields.text("vpcUuid")))
+        }
+        var body = Json {
+            name: fields.text("name"),
+            "type": "PUBLIC",
+            region: fields.text("region"),
+            size: intOr(fields.text("size"), 1),
+            vpcs: [vpcEntry],
+            udp_timeout_seconds: intOr(fields.text("udpTimeoutSeconds"), 30),
+            icmp_timeout_seconds: intOr(fields.text("icmpTimeoutSeconds"), 30),
+            tcp_timeout_seconds: intOr(fields.text("tcpTimeoutSeconds"), 30)
+        }
+        if parentExternalId != "" { body = body.set("project_id", jsonValue(parentExternalId)) }
+        postRes := doPost(cfg, http, "/vpc_nat_gateways", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapVpcNatGateway(postRes.get("body").get("vpc_nat_gateway"), accountId) }
+    }
+
+    if typeId == "vpc-peering" {
+        a := fields.text("vpcA")
+        b := fields.text("vpcB")
+        if a == "" || b == "" || a == b {
+            return Json { ok: false, error: "Pick two different VPCs to peer." }
+        }
+        postRes := doPost(cfg, http, "/vpc_peerings", Json {}, Json {
+            name: fields.text("name"),
+            vpc_ids: [a, b]
+        })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, handled: true, item: mapVpcPeering(postRes.get("body").get("vpc_peering"), accountId) }
+    }
+
+    return Json { ok: true, handled: false }
+}

@@ -1,0 +1,80 @@
+import { toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dateLabel, countLabel, textOr } from "../../records"
+import { totalsLabel } from "./UploadPreview"
+import { readList, validObjectId } from "./requests"
+import { UploadWizard } from "./UploadWizard"
+
+func uploader(row: Json) string {
+    user := row.get("uploadedBy")
+    return textOr(user.text("name"),textOr(user.text("email"),"Unknown"))
+}
+
+func statusLabel(value: string) string {
+    return value == "uploading" ? "Incomplete" : value == "replaced" ? "Replaced" : "Complete"
+}
+
+func History(source: Json, rows: Json[], write: bool, onAction: (job: Json) => void) {
+    return (
+        <div class="flex flex-col overflow-x-auto text-xs">
+            <div class="flex py-1 gap-3 font-medium text-on-surface-muted">
+                <span class="flex-1 min-w-36">File</span><span class="w-36">Uploaded</span><span class="w-44">Dates</span>
+                <span class="w-14">Rows</span><span class="w-28">Total</span><span class="w-20">Status</span><span class="w-12" />
+            </div>
+            {rows.map((row) => (
+                <div class="flex items-start gap-3 py-1.5 border-t border-border/40">
+                    <div class="flex flex-col flex-1 min-w-36">
+                        <span class="text-on-surface-secondary truncate">{textOr(row.text("fileName"),"-")}</span>
+                        <span class="text-on-surface-faint">{toUpper(row.text("format")) + " · " + row.text("via") + " · " + row.text("mode")}</span>
+                    </div>
+                    <div class="flex flex-col w-36">
+                        <span>{dateLabel(row.text("createdAt"),"instant")}</span><span class="text-on-surface-faint">{uploader(row)}</span>
+                    </div>
+                    <span class="w-44">{row.text("fromDate") + " → " + row.text("toDate")}</span>
+                    <span class="w-14">{countLabel(row.num("rowCount"))}</span>
+                    <span class="w-28 whitespace-normal">{totalsLabel(row.get("totals"))}</span>
+                    <span class="w-20">{statusLabel(row.text("status"))}</span>
+                    {write ? <button class="w-12 text-danger hover:text-danger-strong" onClick={() => {
+                        onAction(Json { action: "delete", row: source, upload: row.text("id"),
+                            question: "Delete this upload? The " + row.num("rowCount") + " row(s) it still holds (" + row.text("fromDate") + " to " + row.text("toDate") + ") are removed from every cost report." })
+                    }}>Delete</button> : <span class="w-12" />}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func SourceDetail(org: string, token: string, source: Json, page: Json, onAction: (job: Json) => void) {
+    id := source.text("id")
+    instance := page.text("scope") + "/" + id
+    var version = 0
+    var requested = ""
+    var history = Json {}
+    request := instance + "/" + page.get("saved").text("ticket") + "/" + version
+    if requested != request {
+        requested = request
+        history = Json {}
+        spawn (() => {
+            result := validObjectId(id) ? readList(org,token,"/custom-cost-sources/" + encodeUrlComponent(id) + "/uploads","upload history") : Json { error: "Invalid source." }
+            if request == requested { history = result }
+        })()
+    }
+    return (
+        <div class="flex flex-col border-t border-border/60 px-4 py-3 gap-4">
+            {page.flag("write") ? (
+                <UploadWizard instance={instance} org={org} token={token} source={source} history={history} desktop={page.flag("desktop")}
+                    changed={() => { version = version + 1; onAction(Json { action: "refresh" }) }} />
+            ) : null}
+            <div class="flex flex-col gap-2">
+                <h3 class="text-xs font-semibold uppercase tracking-wide text-on-surface-muted">Upload history</h3>
+                {history.text("error") != "" ? (
+                    <div class="flex items-center gap-2 text-xs text-danger">
+                        <span>{history.text("error")}</span><button class="underline" onClick={() => { version = version + 1 }}>Retry</button>
+                    </div>
+                ) : history.kind() != "array" ? <span class="text-sm text-on-surface-faint">Loading…</span>
+                  : history.list().length == 0 ? <span class="text-sm text-on-surface-muted">Nothing uploaded yet.</span>
+                  : <History source={source} rows={history.list()} write={page.flag("write")} onAction={onAction} />}
+            </div>
+        </div>
+    )
+}

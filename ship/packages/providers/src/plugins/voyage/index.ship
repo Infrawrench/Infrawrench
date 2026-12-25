@@ -1,0 +1,200 @@
+import { f, o, rt, caCertCredentialField } from "@infrawrench/ship-plugin-base"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { statusFeedDeclaration, parseStatusFeed } from "./status_feed"
+import { createVoyageClient } from "./client"
+
+func logoSvg() string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"20\" fill=\"#FFFFFF\"/>\n  <g transform=\"translate(14 14) scale(3)\">\n    <path d=\"M5.407 0v.066a.974.974 0 00-.048.245c-.011.11-.016.208-.016.295 0 .339.043.715.128 1.13.097.405.274.912.531 1.524l7.125 16.366L20.011 3.39c.161-.404.333-.846.515-1.327.182-.48.273-.966.273-1.458a1.406 1.406 0 00-.096-.54V0H24v.066c-.204.207-.45.578-.74 1.114-.29.535-.606 1.195-.949 1.982L13.095 24h-1.287L3.075 3.965c-.204-.47-.418-.923-.644-1.36-.214-.437-.418-.83-.61-1.18-.194-.36-.365-.66-.515-.9A5.666 5.666 0 001 .064V0h4.407z\" fill=\"#012E33\"/>\n  </g>\n</svg>"
+}
+
+export func voyageModelType() Json {
+    return rt(Json {
+        name: "Model",
+        id: "voyage-model",
+        description: "A Voyage AI embedding, contextualized, multimodal or rerank model with its list price and limits",
+        fields: [
+            f("modelId", "Model ID", Json {}),
+            f("kind", "Type", Json { showcase: true, required: false }),
+            f("contextLength", "Context Length", Json { kind: "number", required: false }),
+            f("dimensions", "Dimensions", Json { required: false }),
+            f("pricePerMillion", "Price (USD / 1M tokens)", Json { kind: "number", required: false }),
+            f("generation", "Generation", Json { required: false }),
+            f("description", "Description", Json { required: false })
+        ],
+        outputs: [
+            o("modelId", "Model ID", Json {}),
+            o("endpoint", "Endpoint URL", Json {})
+        ],
+        iconKey: "cpu"
+    })
+}
+
+export func voyageBatchType() Json {
+    return rt(Json {
+        name: "Batch",
+        id: "voyage-batch",
+        apiDocsUrl: "https://docs.voyageai.com/reference/create-batch",
+        plural: "Batches",
+        description: "An asynchronous embedding or rerank batch processed within 12 hours at a 33% discount",
+        fields: [
+            f("batchId", "Batch ID", Json {}),
+            f("status", "Status", Json { showcase: true, required: false }),
+            f("endpoint", "Endpoint", Json { required: false }),
+            f("model", "Model", Json { showcase: true, required: false }),
+            f("inputFileId", "Input File", Json { required: false }),
+            f("outputFileId", "Output File", Json { required: false }),
+            f("errorFileId", "Error File", Json { required: false }),
+            f("totalRequests", "Total Requests", Json { kind: "number", required: false }),
+            f("completedRequests", "Completed Requests", Json { kind: "number", required: false }),
+            f("failedRequests", "Failed Requests", Json { kind: "number", required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("completedAt", "Completed", Json { required: false })
+        ],
+        outputs: [
+            o("batchId", "Batch ID", Json {}),
+            o("outputFileId", "Output File ID", Json {})
+        ],
+        dependsOn: [
+            Json { fieldKey: "model", targetTypeId: "voyage-model", label: "runs" },
+            Json { fieldKey: "inputFileId", targetTypeId: "voyage-file", label: "reads" },
+            Json { fieldKey: "outputFileId", targetTypeId: "voyage-file", label: "writes" },
+            Json { fieldKey: "errorFileId", targetTypeId: "voyage-file", label: "errors to" }
+        ],
+        supportsCreate: true,
+        iconKey: "layers"
+    })
+}
+
+export func voyageFileType() Json {
+    return rt(Json {
+        name: "File",
+        id: "voyage-file",
+        description: "A batch input, output or error file; files expire 30 days after upload",
+        fields: [
+            f("fileId", "File ID", Json {}),
+            f("filename", "Filename", Json { required: false }),
+            f("purpose", "Purpose", Json { required: false }),
+            f("bytes", "Size (bytes)", Json { showcase: true, kind: "number", required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("expiresAt", "Expires", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("fileId", "File ID", Json {})
+        ],
+        supportsDelete: true,
+        iconKey: "file"
+    })
+}
+
+export func manifest() Json {
+    return Json {
+        id: "voyage",
+        egressHosts: ["api.voyageai.com"],
+        displayName: "Voyage AI",
+        description: "Voyage AI embedding and rerank models with list prices and a test bench, plus batches and files.",
+        logoSvg: logoSvg(),
+        credentialFields: [
+            Json {
+                key: "apiKey",
+                label: "API Key",
+                description: "A key from dashboard.voyageai.com → Organization → API keys (Create new secret key). Keys have no scopes; batches and files are per organization.",
+                sensitive: true,
+                placeholder: "your secret key",
+                helpLink: Json {
+                    label: "Create an API key",
+                    url: "https://dashboard.voyageai.com/organization/api-keys"
+                }
+            },
+            caCertCredentialField()
+        ],
+        preflight: Json {
+            capabilities: [Json {
+                id: "api",
+                label: "Use the Voyage API",
+                description: "Checked with a free file listing.",
+                requiredPermissions: [Json { id: "api-key", label: "A valid Voyage AI API key" }],
+                essential: true
+            }]
+        },
+        statusFeed: statusFeedDeclaration()
+    }
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: [voyageModelType(), voyageBatchType(), voyageFileType()],
+        createClient: (creds: Json, services: HostServices) => createVoyageClient(creds, services),
+        testCredentials: Json { apiKey: "pa-test" },
+        parseStatusFeed: (body: string) => parseStatusFeed(body)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "voyage")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "voyage manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"data\":[],\"items\":[]}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":voyage-3",
+                    pluginId: "voyage",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "voyage-3",
+                    displayName: "voyage-3",
+                    name: "voyage-3",
+                    status: "active",
+                    fields: Json { modelId: "voyage-3" },
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(voyage-model) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "voyage should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

@@ -1,0 +1,284 @@
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { abs, round } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { join } from "std/str"
+import { includes } from "std/collections"
+import { RouteContext, jsonError } from "./types"
+import { currentUnixSec } from "./auth"
+import { commitmentsFeed } from "./commitments"
+import { viewOf } from "./cost_rows"
+import { findRow } from "./found"
+import { Window, dayOf, dayPlus, daySpan, savedWindow, windowBefore } from "./ranges"
+
+// One number on a dashboard. Each is asked of the route that already answers
+// it, as the same person, so a card never shows more than they could look up.
+
+func wrong(status: number, error: string) Json { return Json { failed: true, status, error } }
+
+// `gone` is what to say when the thing asked about does not exist.
+func ask(ctx: RouteContext, orgId: string, method: string, path: string, body: Json, gone: string) Json {
+    if ctx.act == null { return wrong(503, "This figure cannot be worked out here") }
+    act := ctx.act
+    reply := act(ctx.principal, method, "/api/org/" + orgId + path, body)
+    told := readJson(reply.bodyText())
+    if reply.status() == 200 { return told }
+    return wrong(reply.status(), reply.status() == 404 && gone != "" ? gone : told.text("error"))
+}
+
+func measured(value: Json, unit: string, w: Window) Json { return Json { value, unit, "from": w.first, to: w.last } }
+
+func copied(source: Json, keys: string[]) Json {
+    var out = Json {}
+    for key in keys {
+        if source.get(key).present() { out = out.set(key, source.get(key)) }
+    }
+    return out
+}
+
+func reportFigure(ctx: RouteContext, orgId: string, config: Json, source: Json, w: Window, display: string) Json {
+    measure := source.text("measure")
+    body := copied(config, ["filters", "savedFilterId", "costBasis", "chargeTypes"]).merge(Json { "from": w.first, to: w.last, binning: "monthly" })
+    if measure == "unit_cost" || measure == "business_metric" {
+        byUsage := config.text("unitCostMode") == "usage_unit_cost"
+        metricId := config.text("unitCostMetricId")
+        if metricId == "" && !byUsage { return wrong(400, "This report has no business metric attached. Attach one in the report's unit cost settings, or pick another measure.") }
+        if measure == "business_metric" && byUsage { return wrong(400, "This report divides spend by provider usage, not by a business metric.") }
+        asked := body.merge(copied(config, ["usageUnit"])).merge(config.text("unitCostScale") != "" ? Json { scale: config.text("unitCostScale") } : Json {})
+        answer := ask(ctx, orgId, "POST", byUsage ? "/business-metrics/usage-unit-costs" : "/business-metrics/" + encodeUrlComponent(metricId) + "/unit-costs", asked, "")
+        if answer.flag("failed") { return answer }
+        series := answer.rows("series")
+        first := series.length > 0 ? series[0] : Json {}
+        metric := answer.get("metric")
+        name := metric.text("name") != "" ? metric.text("name") : (answer.text("usageUnit") != "" ? answer.text("usageUnit") : "unit")
+        value := first.get(measure == "unit_cost" ? "overallValue" : "overallMetricValue")
+        per := answer.text("usageUnit") != "" ? answer.text("usageUnit") : (metric.text("unit") != "" ? metric.text("unit") : name)
+        var out = measured(value, measure == "unit_cost" ? "money_per_unit" : (metric.text("kind") == "currency" ? "money" : "quantity"), w)
+        if out.text("unit") != "quantity" { out = out.merge(Json { currency: measure == "unit_cost" ? first.text("currency") : metric.text("currency") }) }
+        if out.text("unit") != "money" { out = out.merge(Json { perUnit: per }) }
+        if !value.present() { return out.merge(Json { note: "No " + name + " values reported for this window." }) }
+        return series.length > 1 && measure == "unit_cost" ? out.merge(Json { note: "Spend in " + series.length + " currencies; showing " + first.text("currency") + "." }) : out
+    }
+    usageUnit := source.text("usageUnit") != "" ? source.text("usageUnit") : config.text("usageUnit")
+    if measure == "usage" && usageUnit == "" { return wrong(400, "Pick a usage unit: this report does not measure usage in one unit of its own.") }
+    grouped := config.text("groupBy") != "" && config.text("groupBy") != "none"
+    if measure == "count" && !grouped { return wrong(400, "A distinct count needs a report grouped by a dimension; this report is not grouped.") }
+    var query = body.merge(Json { groupBy: measure == "count" ? config.text("groupBy") : "none", topN: 1 }).merge(copied(config, ["adjusted"]))
+    if measure == "count" { query = query.merge(copied(config, ["groupByTagKey"])) }
+    if measure == "usage" { query = query.merge(Json { measure, usageUnit }) }
+    if measure == "count" { query = query.merge(Json { measure }) }
+    if measure == "cost" && display != "" { query = query.merge(Json { displayCurrency: display }) }
+    answer := ask(ctx, orgId, "POST", "/costs/query", query, "")
+    if answer.flag("failed") { return answer }
+    totals := answer.get("totals")
+    if measure != "cost" {
+        out := measured(jsonValue(totals.num("")), measure == "usage" ? "quantity" : "count", w)
+        return measure == "usage" ? out.merge(Json { perUnit: usageUnit }) : out
+    }
+    // Two currencies never add up, so show the larger and name the rest.
+    var currency = ""
+    for code in totals.keys() {
+        if currency == "" || abs(totals.num(code)) > abs(totals.num(currency)) { currency = code }
+    }
+    var others: string[] = []
+    for code in totals.keys() {
+        if code != currency { others.push(code) }
+    }
+    out := measured(jsonValue(totals.num(currency)), "money", w).merge(Json { currency: currency != "" ? currency : (display != "" ? display : "USD") })
+    return others.length > 0 ? out.merge(Json { note: "Also spend in " + join(others, ", ") + ", not included." }) : out
+}
+
+func reportKpi(ctx: RouteContext, orgId: string, config: Json, source: Json) Json[] {
+    report := ask(ctx, orgId, "GET", "/cost-reports/" + encodeUrlComponent(source.text("reportId")), Json {}, "This saved report was deleted or is not shared with you.")
+    if report.flag("failed") { return [report] }
+    settings := findRow(ctx.db, "SELECT display_currency FROM org_currency_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    w := savedWindow(config.get("dateRange").present() ? config.get("dateRange") : report.get("config").get("dateRange"), currentUnixSec(ctx.services))
+    reading := (at: Window) => {
+        out := reportFigure(ctx, orgId, report.get("config"), source, at, settings.row.text("display_currency"))
+        if source.text("aggregation") != "daily_average" || !out.get("value").present() { return out }
+        return out.set("value", jsonValue(out.num("value") / daySpan(at.first, at.last)))
+    }
+    now := reading(w)
+    if now.flag("failed") { return [now] }
+    named := now.merge(Json { sourceName: report.text("name") })
+    return config.flag("comparePreviousPeriod") ? [named, reading(windowBefore(w))] : [named]
+}
+
+func budgetFigure(budget: Json, measure: string, ended: bool) Json {
+    usage := budget.text("measure") == "usage"
+    major := (key: string) => {
+        value := budget.get(key)
+        return !value.present() || usage ? value : jsonValue(budget.num(key) / 100)
+    }
+    limit := major("periodLimit")
+    actual := usage ? budget.num("actualUsage") : budget.num("actualCents") / 100
+    var forecast = usage ? budget.get("forecastUsage") : major(budget.get("scenarioForecastCents").present() ? "scenarioForecastCents" : "forecastCents")
+    // What a projection is set against is how the last period ended.
+    if ended { forecast = jsonValue(actual) }
+    var value = jsonValue(actual)
+    if measure == "forecast" { value = forecast }
+    if measure == "remaining" { value = limit.present() ? jsonValue(limit.asNum() - actual) : jsonValue(null) }
+    if measure == "percent_used" { value = limit.present() && limit.asNum() > 0 ? jsonValue(actual / limit.asNum() * 100) : jsonValue(null) }
+    running := budget.text("periodStart") != ""
+    var out = Json { value: running ? value : jsonValue(null), unit: measure == "percent_used" ? "percent" : (usage ? "quantity" : "money"), sourceName: budget.text("name") }
+    if out.text("unit") == "money" { out = out.merge(Json { currency: budget.text("currency") }) }
+    if out.text("unit") == "quantity" { out = out.merge(Json { perUnit: budget.text("usageUnit") }) }
+    out = out.set("limit", measure == "percent_used" ? jsonValue(null) : limit)
+    return running ? out.merge(Json { "from": budget.text("periodStart"), to: budget.text("periodEnd") }) : out.merge(Json { note: "No budget period covers today." })
+}
+
+func budgetKpi(ctx: RouteContext, orgId: string, config: Json, source: Json) Json[] {
+    path := "/budgets/" + encodeUrlComponent(source.text("budgetId"))
+    budget := ask(ctx, orgId, "GET", path, Json {}, "This budget was deleted or is not visible to you.")
+    if budget.flag("failed") { return [budget] }
+    now := budgetFigure(budget, source.text("measure"), false)
+    start := budget.text("periodStart")
+    if !config.flag("comparePreviousPeriod") || start == "" { return [now] }
+    // The period before, up to the same point in it, so half a month is not
+    // set against a whole one.
+    last := ask(ctx, orgId, "GET", path + "?asOf=" + dayPlus(start, -1), Json {}, "")
+    if last.flag("failed") || last.text("periodStart") == "" { return [now] }
+    elapsed := daySpan(start, dayOf(currentUnixSec(ctx.services) * 1000)) - 1
+    var until = dayPlus(last.text("periodStart"), elapsed)
+    if source.text("measure") == "forecast" || until > last.text("periodEnd") { until = last.text("periodEnd") }
+    then := until == last.text("periodEnd") ? last : ask(ctx, orgId, "GET", path + "?asOf=" + until, Json {}, "")
+    if then.flag("failed") { return [now] }
+    return [now, budgetFigure(then, source.text("measure"), true).merge(Json { to: until })]
+}
+
+func savingsFigure(ctx: RouteContext, orgId: string, kind: string, w: Window) Json {
+    report := ask(ctx, orgId, "GET", "/savings/realized?from=" + w.first + "&to=" + w.last, Json {}, "")
+    if report.flag("failed") { return report }
+    var top = Json {}
+    var currencies = 0
+    for row in report.rows(kind != "" ? "byKind" : "totals") {
+        if kind != "" && row.text("key") != kind { continue }
+        currencies = currencies + 1
+        if !top.get("realized").present() || row.num("realized") > top.num("realized") { top = row }
+    }
+    currency := top.text("currency") != "" ? top.text("currency") : "USD"
+    var notes: string[] = []
+    if currencies > 1 { notes.push("Savings in " + currencies + " currencies; showing " + currency + ".") }
+    if kind == "" && report.num("unmeasuredCount") > 0 { notes.push(report.num("unmeasuredCount") + " action(s) could not be measured and are not counted.") }
+    out := measured(jsonValue(top.num("realized")), "money", w).merge(Json { currency })
+    return notes.length > 0 ? out.merge(Json { note: join(notes, " ") }) : out
+}
+
+func savingsKpi(ctx: RouteContext, orgId: string, config: Json, kind: string) Json[] {
+    now := currentUnixSec(ctx.services)
+    picked := savedWindow(config.get("dateRange"), now)
+    // Today has no settled bill yet.
+    yesterday := dayOf((now - 86400) * 1000)
+    last := picked.last > yesterday ? yesterday : picked.last
+    w := Window { first: picked.first > last ? last : picked.first, last }
+    figure := savingsFigure(ctx, orgId, kind, w)
+    return figure.flag("failed") || !config.flag("comparePreviousPeriod") ? [figure] : [figure, savingsFigure(ctx, orgId, kind, windowBefore(w))]
+}
+
+func commitmentsKpi(ctx: RouteContext, orgId: string, config: Json, measure: string) Json[] {
+    now := currentUnixSec(ctx.services)
+    figure := commitmentFigure(ctx, orgId, measure, now)
+    if !config.flag("comparePreviousPeriod") { return [figure] }
+    return [figure, commitmentFigure(ctx, orgId, measure, now - daySpan(figure.text("from"), figure.text("to")) * 86400)]
+}
+
+func commitmentFigure(ctx: RouteContext, orgId: string, measure: string, at: number) Json {
+    feed := commitmentsFeed(viewOf(ctx, orgId), at).value
+    today := dayOf(at * 1000)
+    w := Window { first: dayPlus(today, 1 - feed.num("utilizationWindowDays")), last: today }
+    if measure == "coverage" {
+        currencies := feed.get("coverage").rows("currencies")
+        if !feed.get("coverage").flag("available") || currencies.length == 0 {
+            return measured(jsonValue(null), "percent", w).merge(Json { note: "Coverage is unavailable: no account reports which usage a commitment covered." })
+        }
+        var top = currencies[0]
+        for row in currencies {
+            if row.num("coveredAmount") + row.num("uncoveredAmount") > top.num("coveredAmount") + top.num("uncoveredAmount") { top = row }
+        }
+        broad := top.get("broadRatio")
+        narrow := top.get("narrowRatio")
+        var notes: string[] = []
+        if broad.present() && narrow.present() && round(broad.asNum() * 100) != round(narrow.asNum() * 100) {
+            notes.push("Between " + round(broad.asNum() * 100) + "% of all usage and " + round(narrow.asNum() * 100) + "% of commitment-eligible usage.")
+        }
+        if currencies.length > 1 { notes.push("Measured in " + top.text("currency") + ".") }
+        out := measured(broad.present() ? jsonValue(broad.asNum() * 100) : jsonValue(null), "percent", w)
+        return notes.length > 0 ? out.merge(Json { note: join(notes, " ") }) : out
+    }
+    var delivered = Json {}
+    var owed = Json {}
+    for holding in feed.rows("holdings") {
+        use := holding.get("utilization")
+        currency := holding.text("currency")
+        if use.num("obligationAmount") <= 0 || currency == "" { continue }
+        delivered = delivered.set(currency, jsonValue(delivered.num(currency) + use.num("deliveredAmount")))
+        owed = owed.set(currency, jsonValue(owed.num(currency) + use.num("obligationAmount")))
+    }
+    var top = ""
+    for currency in owed.keys() {
+        if top == "" || owed.num(currency) > owed.num(top) { top = currency }
+    }
+    if top == "" { return measured(jsonValue(null), "percent", w).merge(Json { note: "No commitment states an obligation in money that utilization can be measured against." }) }
+    out := measured(jsonValue(delivered.num(top) / owed.num(top) * 100), "percent", w)
+    return owed.keys().length > 1 ? out.merge(Json { note: "Measured over " + top + " commitments." }) : out
+}
+
+// What is wrong with a card's settings, or "".
+export func kpiProblem(config: Json) string {
+    source := config.get("source")
+    kind := source.text("kind")
+    measure := source.text("measure")
+    ranged := config.get("dateRange").present()
+    if kind == "cost_report" {
+        if source.text("reportId") == "" { return "reportId is required" }
+        if !includes(["cost", "usage", "count", "unit_cost", "business_metric"], measure) { return "measure must be cost, usage, count, unit_cost or business_metric" }
+        if source.text("aggregation") == "daily_average" && !includes(["cost", "usage", "business_metric"], measure) { return "A daily average only applies to spend, usage and business metric values." }
+        if source.text("usageUnit") != "" && measure != "usage" { return "A usage unit only applies to the usage measure." }
+        return ""
+    }
+    if kind == "budget" {
+        if source.text("budgetId") == "" { return "budgetId is required" }
+        if !includes(["actual", "forecast", "remaining", "percent_used"], measure) { return "measure must be actual, forecast, remaining or percent_used" }
+        return ranged ? "A budget KPI follows the budget's own period, so it takes no date range." : ""
+    }
+    if kind == "commitments" {
+        if !includes(["coverage", "utilization", "savings"], measure) { return "measure must be coverage, utilization or savings" }
+        return ranged && measure != "savings" ? "Commitment coverage and utilization are measured over their own trailing window, so they take no date range." : ""
+    }
+    return kind == "realized_savings" ? "" : "source.kind must be cost_report, budget, commitments or realized_savings"
+}
+
+export func evaluateKpi(ctx: RouteContext, orgId: string, config: Json) HttpReply {
+    problem := kpiProblem(config)
+    if problem != "" { return jsonError(400, problem) }
+    source := config.get("source")
+    kind := source.text("kind")
+    measure := source.text("measure")
+    var figures: Json[] = []
+    if kind == "cost_report" {
+        figures = reportKpi(ctx, orgId, config, source)
+    } else if kind == "budget" {
+        figures = budgetKpi(ctx, orgId, config, source)
+    } else if kind == "commitments" && measure != "savings" {
+        figures = commitmentsKpi(ctx, orgId, config, measure)
+    } else {
+        figures = savingsKpi(ctx, orgId, config, kind == "commitments" ? "commitment" : source.text("eventKind"))
+    }
+    now := figures[0]
+    if now.flag("failed") { return jsonError(now.num("status"), now.text("error")) }
+    before := figures.length > 1 ? figures[1] : Json {}
+    comparable := before.present() && !before.flag("failed") && figures.length > 1 && (now.text("unit") != "money" || before.text("currency") == now.text("currency"))
+    previous := comparable ? before.get("value") : jsonValue(null)
+    both := now.get("value").present() && previous.present()
+    change := both ? now.num("value") - previous.asNum() : 0
+    good := kind == "commitments" || kind == "realized_savings" || measure == "remaining" || measure == "business_metric"
+    var out = now.merge(Json {
+        previous: previous.present() ? previous : jsonValue(null),
+        change: both ? jsonValue(change) : jsonValue(null),
+        changePercent: both && previous.asNum() != 0 ? jsonValue(change / abs(previous.asNum()) * 100) : jsonValue(null),
+        upIsGood: config.get("upIsGood").kind() == "boolean" ? config.flag("upIsGood") : good
+    })
+    if !now.get("value").present() { out = out.set("value", jsonValue(null)) }
+    if comparable && before.text("from") != "" { out = out.merge(Json { previousFrom: before.text("from"), previousTo: before.text("to") }) }
+    return httpJson(200, out, Json {})
+}

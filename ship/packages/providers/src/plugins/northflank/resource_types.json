@@ -1,0 +1,1361 @@
+[
+  {
+    "id": "nf-account",
+    "description": "The Northflank team or organisation the API token belongs to: token details, invoices and this month's usage",
+    "expiryFields": [
+      {
+        "fieldKey": "tokenExpiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API token expires"
+      }
+    ],
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "entityType",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Team / Organisation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teamId",
+        "label": "Acting For Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenName",
+        "label": "API Token",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roleName",
+        "label": "API Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creatorEmail",
+        "label": "Token Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenCreatedAt",
+        "label": "Token Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenExpiresAt",
+        "label": "Token Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nf-project",
+    "description": "A Northflank project: the services, jobs, addons, secrets and volumes deployed together in one region or BYOC cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "nf-cluster",
+        "label": "runs on"
+      }
+    ],
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "color",
+        "label": "Colour",
+        "kind": "string",
+        "required": false,
+        "description": "Hex colour shown in the Northflank app, e.g. #EF233C."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uid",
+        "label": "Permanent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "jobCount",
+        "label": "Jobs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "addonCount",
+        "label": "Addons",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-service",
+    "description": "A Northflank service: a combined (build and deploy), deployment (image) or build service",
+    "parentTypeId": "nf-project",
+    "showInSidebar": true,
+    "equivalence": [
+      {
+        "category": "container-app",
+        "when": {
+          "fieldKey": "serviceType",
+          "oneOf": ["combined", "deployment"]
+        },
+        "createFields": {
+          "kind": "deployment"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "nf-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "buildServiceId",
+        "targetTypeId": "nf-service",
+        "matchTemplate": "{projectId}/{buildServiceId}",
+        "label": "deploys from"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "state",
+      "runningValues": ["running"],
+      "stoppedValues": ["paused"]
+    },
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceType",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["combined", "deployment", "build"],
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentStatus",
+        "label": "Deployment Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildStatus",
+        "label": "Build Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instances",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "description": "Number of running instances. 0 pauses the service.",
+        "sizing": "node-count"
+      },
+      {
+        "key": "deploymentPlan",
+        "label": "Compute Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "buildPlan",
+        "label": "Build Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "buildServiceId",
+        "label": "Deploys From Build Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicUrls",
+        "label": "Public URLs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "customDomains",
+        "label": "Custom Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "disabledCI",
+        "label": "CI Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledCD",
+        "label": "CD Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicUrl",
+        "label": "Public URL",
+        "sensitive": false,
+        "description": "https:// address of the first public port"
+      },
+      {
+        "key": "internalHost",
+        "label": "Internal Host",
+        "sensitive": false,
+        "description": "Hostname other workloads in the project reach this service on"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-job",
+    "description": "A Northflank job: a cron job on a schedule or a manual job run on demand",
+    "parentTypeId": "nf-project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "nf-project",
+        "label": "in project"
+      }
+    ],
+    "iconKey": "clock",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "jobType",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["cron", "manual"],
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Cron expression (cron jobs only), e.g. 0 3 * * * for 03:00 daily.",
+        "schedule": "cron"
+      },
+      {
+        "key": "timeZone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "schedule": "timezone",
+        "description": "IANA zone the schedule is read in. Empty means UTC."
+      },
+      {
+        "key": "concurrencyPolicy",
+        "label": "Concurrency",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["allow", "forbid", "replace"],
+        "description": "Cron jobs only: what happens when a run is due while the last is still going."
+      },
+      {
+        "key": "backoffLimit",
+        "label": "Retries",
+        "kind": "number",
+        "required": false,
+        "description": "Attempts before a run is marked failed."
+      },
+      {
+        "key": "activeDeadlineSeconds",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "description": "A run still going after this many seconds is marked failed."
+      },
+      {
+        "key": "suspended",
+        "label": "Schedule Suspended",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentPlan",
+        "label": "Compute Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-addon",
+    "description": "A managed Northflank addon: PostgreSQL, MySQL, MongoDB, Redis, RabbitMQ, MinIO and other databases and stores",
+    "parentTypeId": "nf-project",
+    "showInSidebar": true,
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "addonType",
+          "oneOf": ["postgresql"]
+        },
+        "createFields": {
+          "addonType": "postgresql"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "addonType",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "addonType": "mysql"
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "addonType",
+          "oneOf": ["redis"]
+        },
+        "createFields": {
+          "addonType": "redis"
+        }
+      },
+      {
+        "category": "managed-mongodb",
+        "when": {
+          "fieldKey": "addonType",
+          "oneOf": ["mongodb"]
+        },
+        "createFields": {
+          "addonType": "mongodb"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "nf-project",
+        "label": "in project"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "addonType",
+          "equals": "postgresql"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "addonType",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis",
+        "showWhen": {
+          "fieldKey": "addonType",
+          "equals": "redis"
+        }
+      },
+      {
+        "pluginId": "mongodb",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MongoDB",
+        "showWhen": {
+          "fieldKey": "addonType",
+          "equals": "mongodb"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "northflank-addon-connection",
+        "displayName": "Connection",
+        "description": "Northflank addon connection details",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          },
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "status",
+      "runningValues": ["running"],
+      "stoppedValues": ["paused"]
+    },
+    "postureChecks": [
+      {
+        "id": "northflank-addon-public-no-ip-policy",
+        "title": "Addon reachable from the internet",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "externalAccessEnabled",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Public access gives the addon an internet-facing address. Keep it off unless something outside Northflank must connect, and prefer VPC exposure or the CLI's port forwarding."
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Addon",
+    "pluralDisplayName": "Addons",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "addonType",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lifecycleStatus",
+        "label": "Version Support",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentPlan",
+        "label": "Compute Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "storageMb",
+        "label": "Storage (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-mb"
+      },
+      {
+        "key": "storageClass",
+        "label": "Storage Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "tlsEnabled",
+        "label": "TLS",
+        "kind": "boolean",
+        "required": false,
+        "description": "Provision a TLS certificate for connections. Required for public access."
+      },
+      {
+        "key": "externalAccessEnabled",
+        "label": "Public Access",
+        "kind": "boolean",
+        "required": false,
+        "description": "Give the addon a public address reachable from the internet (needs TLS). Infrawrench's database consoles connect through it."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "The public connection URI when public access is on, the internal one otherwise"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-secret-group",
+    "description": "A project secret group: environment variables and build arguments injected into the project's services and jobs",
+    "parentTypeId": "nf-project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "nf-project",
+        "label": "in project"
+      }
+    ],
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Secret Group",
+    "pluralDisplayName": "Secret Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "secretType",
+        "label": "Injected Into",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["environment-arguments", "environment", "arguments"],
+        "description": "environment: runtime variables; arguments: build arguments; environment-arguments: both."
+      },
+      {
+        "key": "type",
+        "label": "Kind",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["secret", "config"],
+        "editable": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "When several groups set the same key, the higher priority wins."
+      },
+      {
+        "key": "restricted",
+        "label": "Restricted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keys",
+        "label": "Variables",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-volume",
+    "description": "A persistent volume attached to a Northflank service or job",
+    "parentTypeId": "nf-project",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "nf-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "attachedTo",
+        "targetTypeId": "nf-service",
+        "matchTemplate": "{projectId}/{attachedTo}",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "disk",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "storageSizeMb",
+        "label": "Size (MB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-mb",
+        "description": "Volumes can grow but not shrink."
+      },
+      {
+        "key": "storageClass",
+        "label": "Storage Class",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accessMode",
+        "label": "Access Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "attachedTo",
+        "label": "Attached To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-pipeline",
+    "description": "A release pipeline: services, jobs and addons arranged in Development, Staging and Production stages with release flows",
+    "parentTypeId": "nf-project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "nf-project",
+        "label": "in project"
+      }
+    ],
+    "iconKey": "workflow",
+    "supportsDelete": false,
+    "displayName": "Pipeline",
+    "pluralDisplayName": "Pipelines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stages",
+        "label": "Stages",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceCount",
+        "label": "Resources",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-domain",
+    "description": "A custom domain registered with Northflank, verified with a TXT record",
+    "expiryFields": [
+      {
+        "fieldKey": "certificateExpiry",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Wildcard certificate expires"
+      }
+    ],
+    "iconKey": "globe",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Verification",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "verifyHostname",
+        "label": "TXT Record Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verifyToken",
+        "label": "TXT Record Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "redirectMode",
+        "label": "Redirect Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subdomainCount",
+        "label": "Subdomains",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "certificateExpiry",
+        "label": "Wildcard Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-subdomain",
+    "description": "A subdomain of a registered domain, pointed at Northflank with a CNAME and assigned to a service port",
+    "parentTypeId": "nf-domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domain",
+        "targetTypeId": "nf-domain",
+        "label": "in domain"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "certificateExpiry",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "iconKey": "globe",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Subdomain",
+    "pluralDisplayName": "Subdomains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "fullName",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "recordType",
+        "label": "Record Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "content",
+        "label": "Record Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verified",
+        "label": "Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "routingMode",
+        "label": "Routing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cdnEnabled",
+        "label": "CDN",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateExpiry",
+        "label": "Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nf-cluster",
+    "description": "A bring-your-own-cloud Kubernetes cluster Northflank manages in your AWS, GCP, Azure, OCI or other cloud account",
+    "iconKey": "cluster",
+    "supportsDelete": true,
+    "displayName": "BYOC Cluster",
+    "pluralDisplayName": "BYOC Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "stateReason",
+        "label": "State Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodePools",
+        "label": "Node Pools",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeTypes",
+        "label": "Node Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configuredNodes",
+        "label": "Configured Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

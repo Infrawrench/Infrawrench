@@ -1,0 +1,662 @@
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { abs, floor, max, min, parseNumber } from "std/math"
+import { utcMillis } from "std/time"
+import { join, substring } from "std/str"
+import { jsonValue } from "std/json"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { CostView, readOnly, seesWhole } from "./cost_rows"
+import { Outcome, done, findRows, refused, rowsOrLog } from "./found"
+import { dayMillis, dayOf, dayPlus, savedWindow } from "./ranges"
+
+// Reservations, savings plans and committed use: what is held, how much of it
+// was used, and what it covered. All money is the amortized kind, because a
+// row a commitment paid for costs nothing on its own.
+
+const MEASURED_DAYS = 30
+const PLANNED_DAYS = 90
+const PICKER_DAYS = 180
+const DAY_MS = 86400000
+const TINY = 0.000000001
+
+// ---------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------
+
+struct CommitmentAccount {
+    id: string
+    name: string
+    pluginId: string
+}
+
+struct CommitmentSeller {
+    name: string
+    // Its cost rows say what a commitment paid for.
+    measured: bool
+    // It books a month's unused fee on one day.
+    lumped: bool
+    discount: Json
+}
+
+struct CommitmentScope {
+    accounts: CommitmentAccount[]
+    providers: Dict<CommitmentSeller>
+}
+
+func scopeOf(view: CostView) CommitmentScope {
+    providers := dict<CommitmentSeller>()
+    for plugin in installedPlugins().values() {
+        sells := plugin.manifest.get("commitments")
+        if sells.kind() != "object" { continue }
+        providers.put(plugin.manifest.text("id"), CommitmentSeller {
+            name: plugin.manifest.text("displayName"),
+            measured: plugin.manifest.get("costs").flag("chargeTypes"),
+            lumped: sells.flag("unusedFeeBookedMonthly"),
+            discount: sells.get("discount")
+        })
+    }
+    var accounts: CommitmentAccount[] = []
+    for row in rowsOrLog(view.db, "[commitments] accounts", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(view.orgId)]) {
+        if providers.has(row.text("plugin_id")) && seesWhole(view, row.text("id")) { accounts.push(CommitmentAccount { id: row.text("id"), name: row.text("display_name"), pluginId: row.text("plugin_id") }) }
+    }
+    return CommitmentScope { accounts, providers }
+}
+
+func sellerOf(scope: CommitmentScope, pluginId: string) CommitmentSeller {
+    return scope.providers.getOr(pluginId, CommitmentSeller { name: pluginId, measured: false, lumped: false, discount: jsonValue(null) })
+}
+
+func holdings(view: CostView, accounts: CommitmentAccount[]) Json[] {
+    var out: Json[] = []
+    ids := dict<bool>()
+    for account in accounts { ids.put(account.id, true) }
+    for row in rowsOrLog(view.db, "[commitments] held", "SELECT * FROM account_commitments WHERE organization_id = $1", [jsonValue(view.orgId)]) {
+        if ids.has(row.text("account_id")) { out.push(row) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+func isConsumption(chargeType: string) bool { return chargeType == "usage" || chargeType == "commitment_covered_usage" }
+
+// Some providers say only that usage was covered, others only what covered it.
+func isCovered(chargeType: string, commitmentId: string) bool { return chargeType == "commitment_covered_usage" || commitmentId != "" }
+
+// Commitments can be bought for what one already covered somewhere.
+func cellOf(row: Json) string { return row.text("pluginId") + "\t" + row.text("service") + "\t" + row.text("region") }
+
+// ---------------------------------------------------------------------------
+// What is held
+// ---------------------------------------------------------------------------
+
+struct CommitmentUse {
+    hourly: Json
+    starts: string
+    ends: string
+    first: string
+    last: string
+    delivered: number
+}
+
+// What was delivered against what was paid for, over the days there are costs
+// for. Unmeasured is null, never 0.
+func usedOf(used: CommitmentUse, collected: Dict<bool>) Json {
+    base := Json { utilization: jsonValue(null), obligationAmount: jsonValue(null), deliveredAmount: used.delivered, activeDays: 0, measuredDays: 0, missingDays: 0, windowDays: MEASURED_DAYS }
+    if used.hourly.kind() != "number" { return base.set("reason", jsonValue("unit_denominated")) }
+    first := used.starts > used.first ? substring(used.starts, 0, 10) : used.first
+    last := used.ends != "" && used.ends < used.last ? substring(used.ends, 0, 10) : used.last
+    if first > last { return base.set("reason", jsonValue("no_active_days")) }
+    var active = 0
+    var measured = 0
+    var day = first
+    for day <= last {
+        active = active + 1
+        if collected.has(day) { measured = measured + 1 }
+        day = dayPlus(day, 1)
+    }
+    counted := base.merge(Json { activeDays: active, measuredDays: measured, missingDays: active - measured })
+    if measured == 0 { return counted.set("reason", jsonValue("no_data_days")) }
+    owed := used.hourly.asNum() * 24 * measured
+    return counted.merge(Json { obligationAmount: owed, utilization: owed > 0 ? jsonValue(used.delivered / owed) : jsonValue(null) })
+}
+
+func heldWire(row: Json, account: CommitmentAccount, used: Json) Json {
+    text := (column: string) => row.text(column) == "" ? jsonValue(null) : row.get(column)
+    number := (column: string) => row.get(column).present() ? jsonValue(row.num(column)) : jsonValue(null)
+    json := (column: string) => jsonColumn(row, column).kind() == "array" ? jsonColumn(row, column) : jsonValue(null)
+    return Json {
+        accountId: account.id, accountName: account.name, pluginId: row.text("plugin_id"), commitmentId: row.text("commitment_id"), kind: row.text("kind"),
+        description: row.text("description"), scope: text("scope"), region: text("region"), startDate: timeOrNull(row, "start_date"), endDate: timeOrNull(row, "end_date"),
+        termDays: number("term_days"), paymentOption: text("payment_option"), currency: text("currency"), upfrontAmount: number("upfront_amount"),
+        recurringAmount: number("recurring_amount"), recurringPeriod: text("recurring_period"), hourlyCommitmentAmount: number("hourly_commitment_amount"),
+        unitCommitments: json("unit_commitments"), state: row.text("state"), providerUtilization: json("provider_utilization"), lastSeenAt: timeOrNull(row, "last_seen_at"),
+        utilization: used
+    }
+}
+
+func stateRank(state: string) number {
+    return match state { "active" => 0, "queued" => 1, "expired" => 2, _ => 3 }
+}
+
+// A share of two sums that refunds can push anywhere, or null when it would
+// not mean anything.
+func shareOf(part: number, whole: number) Json {
+    if whole < 1 || part < 0 || part / whole > 1 + TINY { return jsonValue(null) }
+    return jsonValue(min(part / whole, 1))
+}
+
+func coverageOf(rows: Json[]) Json[] {
+    eligible := dict<bool>()
+    byCell := dict<number>()
+    for row in rows { if isCovered(row.text("chargeType"), row.text("commitmentId")) { byCell.put(cellOf(row), byCell.getOr(cellOf(row), 0) + row.num("amortizedAmount")) } }
+    for cell in byCell.keys() { if byCell.getOr(cell, 0) > 0 { eligible.put(cell, true) } }
+    sums := dict<Json>()
+    for row in rows {
+        currency := row.text("currency")
+        held := sums.getOr(currency, Json { covered: 0, uncovered: 0, eligible: 0 })
+        amount := row.num("amortizedAmount")
+        covered := isCovered(row.text("chargeType"), row.text("commitmentId"))
+        sums.put(currency, Json {
+            covered: held.num("covered") + (covered ? amount : 0),
+            uncovered: held.num("uncovered") + (covered ? 0 : amount),
+            eligible: held.num("eligible") + (!covered && eligible.has(cellOf(row)) ? amount : 0)
+        })
+    }
+    var out: Json[] = []
+    for currency in sorted(sums.keys(), compareLabels) {
+        sum := sums.getOr(currency, Json {})
+        covered := sum.num("covered")
+        out.push(Json {
+            currency, coveredAmount: covered, uncoveredAmount: sum.num("uncovered"), uncoveredEligibleAmount: sum.num("eligible"),
+            broadRatio: shareOf(covered, covered + sum.num("uncovered")), narrowRatio: shareOf(covered, covered + sum.num("eligible"))
+        })
+    }
+    return out
+}
+
+func nearest(ordered: number[], percent: number) number {
+    if ordered.length == 0 { return 0 }
+    exact := percent / 100 * ordered.length
+    rank := floor(exact) == exact ? exact : floor(exact) + 1
+    return ordered[min(max(rank, 1), ordered.length) - 1]
+}
+
+func median(values: number[]) number {
+    if values.length == 0 { return 0 }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    mid := floor(ordered.length / 2)
+    return ordered.length - mid * 2 == 1 ? ordered[mid] : (ordered[mid - 1] + ordered[mid]) / 2
+}
+
+// What one steady workload could be committed at, or `gate`, the first thing
+// that speaks against it. Decline goes before the floor: a workload that
+// halved is not a spiky one.
+func advice(series: number[], discount: Json) Json {
+    var spent = 0
+    for v in series { if v > 0 { spent = spent + 1 } }
+    if spent < 0.9 * series.length { return Json { gate: "presence" } }
+    recent := floor(series.length / 3)
+    if median(slice(series, series.length - recent, series.length)) < 0.85 * median(slice(series, 0, series.length - recent)) { return Json { gate: "not_in_decline" } }
+    ordered := sorted(series, (a: number, b: number) => a - b)
+    low := nearest(ordered, 10)
+    if low < 0.6 * nearest(ordered, 50) { return Json { gate: "floor" } }
+    yearly := low * 365
+    if yearly < 1000 { return Json { gate: "materiality" } }
+    most := discount.num("max")
+    var out = Json { recommendedDailyCommitment: low, recommendedHourlyCommitment: low / 24, annualCommitment: yearly, p50DailySpend: nearest(ordered, 50), savingBasis: discount.text("basis") }
+    if discount.get("min").present() { out = out.set("discountRateMin", discount.get("min")) }
+    out = out.set("discountRateMax", jsonValue(most))
+    if discount.get("min").present() { out = out.set("estimatedAnnualSavingMin", jsonValue(yearly * discount.num("min"))) }
+    return out.merge(Json { estimatedAnnualSavingMax: yearly * most, breakEvenUtilization: 1 - most, annualLossIfUsageHalves: max(0, yearly * (0.5 - discount.num("min"))) })
+}
+
+func plan(scope: CommitmentScope, rows: Json[], today: string) Json {
+    spend := dict<Json>()
+    cells := dict<Json>()
+    for row in rows {
+        if isCovered(row.text("chargeType"), row.text("commitmentId")) { continue }
+        key := cellOf(row) + "\t" + row.text("currency")
+        cells.put(key, Json { pluginId: row.text("pluginId"), service: row.text("service"), region: row.text("region"), currency: row.text("currency") })
+        held := spend.getOr(key, Json {})
+        spend.put(key, held.set(row.text("date"), jsonValue(held.num(row.text("date")) + row.num("amortizedAmount"))))
+    }
+    var recommended: Json[] = []
+    var rejected: Json[] = []
+    for key in cells.keys() {
+        cell := cells.getOr(key, Json {})
+        discount := sellerOf(scope, cell.text("pluginId")).discount
+        // No published discount, so there is no saving to state.
+        if discount.kind() != "object" { continue }
+        byDay := spend.getOr(key, Json {})
+        var series: number[] = []
+        var back = PLANNED_DAYS - 1
+        for back >= 0 {
+            series.push(byDay.num(dayPlus(today, -back)))
+            back = back - 1
+        }
+        found := cell.merge(advice(series, discount))
+        if found.text("gate") != "" { rejected.push(found) } else { recommended.push(found) }
+    }
+    return Json { available: true, windowDayCount: PLANNED_DAYS, recommendations: sorted(recommended, (a: Json, b: Json) => b.num("annualCommitment") - a.num("annualCommitment")), rejected }
+}
+
+// Everything held and what it covered, as it stood at a moment.
+export func commitmentsFeed(view: CostView, nowSec: number) Outcome {
+    var none: Json[] = []
+    scope := scopeOf(view)
+    if scope.accounts.length == 0 {
+        return done(Json {
+            holdings: none, coverage: Json { available: false, currencies: none, excludedAccountIds: none },
+            planner: Json { available: false, windowDayCount: 0, recommendations: none, rejected: none },
+            failures: none, pendingAccountIds: none, utilizationWindowDays: MEASURED_DAYS, plannerWindowDays: PLANNED_DAYS
+        })
+    }
+    today := dayOf(nowSec * 1000)
+    first := dayPlus(today, 1 - MEASURED_DAYS)
+    known := dict<CommitmentAccount>()
+    measured := dict<bool>()
+    var excluded: string[] = []
+    for account in scope.accounts {
+        known.put(account.id, account)
+        if sellerOf(scope, account.pluginId).measured { measured.put(account.id, true) } else { excluded.push(account.id) }
+    }
+    read := readOnly(view, ["account_id", "plugin_id", "day", "service", "region", "currency", "charge_type", "commitment_id"], dayPlus(today, 1 - PLANNED_DAYS), today, "account_id", measured.keys())
+    if read.problem != "" { return refused(503, read.problem) }
+    collected := dict<bool>()
+    delivered := dict<number>()
+    var consumed: Json[] = []
+    var recent: Json[] = []
+    for row in read.rows {
+        account := row.text("accountId")
+        if !measured.has(account) { continue }
+        inWindow := row.text("date") >= first
+        if inWindow { collected.put(account + "\t" + row.text("date"), true) }
+        if !isConsumption(row.text("chargeType")) { continue }
+        consumed.push(row)
+        if !inWindow { continue }
+        recent.push(row)
+        key := account + "\t" + row.text("commitmentId")
+        if row.text("commitmentId") != "" { delivered.put(key, delivered.getOr(key, 0) + row.num("amortizedAmount")) }
+    }
+
+    var held: Json[] = []
+    for row in holdings(view, scope.accounts) {
+        account := known.getOr(row.text("account_id"), CommitmentAccount { id: "", name: "", pluginId: "" })
+        hourly := row.get("hourly_commitment_amount").present() ? jsonValue(row.num("hourly_commitment_amount")) : jsonValue(null)
+        if hourly.present() && !measured.has(account.id) {
+            // Nothing says what its usage was paid with, which is not the same
+            // as nothing having been used.
+            held.push(heldWire(row, account, Json { utilization: jsonValue(null), reason: "unattributed_rows", obligationAmount: jsonValue(null), deliveredAmount: 0, activeDays: 0, measuredDays: 0, missingDays: 0, windowDays: MEASURED_DAYS }))
+            continue
+        }
+        days := dict<bool>()
+        var day = first
+        for day <= today {
+            if collected.has(account.id + "\t" + day) { days.put(day, true) }
+            day = dayPlus(day, 1)
+        }
+        held.push(heldWire(row, account, usedOf(CommitmentUse {
+            hourly, starts: timeOrNull(row, "start_date").asText(), ends: timeOrNull(row, "end_date").asText(), first, last: today,
+            delivered: delivered.getOr(account.id + "\t" + row.text("commitment_id"), 0)
+        }, days)))
+    }
+    held = sorted(held, (a: Json, b: Json) => {
+        if stateRank(a.text("state")) != stateRank(b.text("state")) { return stateRank(a.text("state")) - stateRank(b.text("state")) }
+        // The next to lapse first, and what never does last.
+        ends := (one: Json) => one.text("endDate") == "" ? "9999" : one.text("endDate")
+        order := compareText(ends(a), ends(b))
+        return order != 0 ? order : compareLabels(a.text("description"), b.text("description"))
+    })
+
+    var failures: Json[] = []
+    polled := dict<bool>()
+    for poll in rowsOrLog(view.db, "[commitments] polls", "SELECT account_id, last_error, failure_count FROM account_commitment_polls WHERE organization_id = $1", [jsonValue(view.orgId)]) {
+        polled.put(poll.text("account_id"), true)
+        if !known.has(poll.text("account_id")) || poll.text("last_error") == "" { continue }
+        account := known.getOr(poll.text("account_id"), CommitmentAccount { id: "", name: "", pluginId: "" })
+        failures.push(Json { accountId: account.id, accountName: account.name, pluginId: account.pluginId, message: poll.text("last_error"), failureCount: poll.num("failure_count") })
+    }
+    var pending: string[] = []
+    for account in scope.accounts { if !polled.has(account.id) { pending.push(account.id) } }
+
+    return done(Json {
+        holdings: held,
+        coverage: Json { available: measured.keys().length > 0, currencies: coverageOf(recent), excludedAccountIds: sorted(excluded, compareText) },
+        planner: plan(scope, consumed, today),
+        failures, pendingAccountIds: sorted(pending, compareText), utilizationWindowDays: MEASURED_DAYS, plannerWindowDays: PLANNED_DAYS
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+func bucketOf(day: string, granularity: string) string {
+    if granularity == "daily" { return day }
+    if granularity == "weekly" {
+        // Weeks start on Monday, and the first day there was, a Thursday.
+        days := dayMillis(day) / DAY_MS + 3
+        return dayPlus(day, -(days - floor(days / 7) * 7))
+    }
+    month := parseNumber(substring(day, 5, 7))
+    start := granularity == "monthly" ? month : floor((month - 1) / 3) * 3 + 1
+    return dayOf(utcMillis(parseNumber(substring(day, 0, 4)), start, 1))
+}
+
+func bucketsOf(first: string, last: string, granularity: string) string[] {
+    var out: string[] = []
+    var at = bucketOf(first, granularity)
+    for at <= last {
+        out.push(at)
+        step := match granularity { "daily" => 1, "weekly" => 7, "monthly" => 32, _ => 95 }
+        at = bucketOf(dayPlus(at, step), granularity)
+    }
+    return out
+}
+
+func totalNames() string[] { return ["covered", "coveredAll", "unused", "uncovered", "uncoveredEligible", "coveredOnDemand", "coveredMeasured"] }
+
+func plus(a: Json, b: Json) Json {
+    var out = Json {}
+    for name in totalNames() { out = out.set(name, jsonValue(a.num(name) + b.num(name))) }
+    return out
+}
+
+func ratio(part: number, whole: number) Json { return whole > TINY ? jsonValue(part / whole) : jsonValue(null) }
+
+// `base` is the usage a coverage is a share of, when that isn't the group's own.
+func figures(t: Json, base: Json) Json {
+    usage := base.present() ? base.num("usage") : t.num("coveredAll") + t.num("uncovered")
+    eligible := base.present() ? base.num("eligible") : t.num("coveredAll") + t.num("uncoveredEligible")
+    covered := t.num("covered")
+    cost := covered + t.num("unused")
+    onDemand := t.num("coveredOnDemand") + covered - t.num("coveredMeasured")
+    has := abs(covered) > TINY
+    // Without any on-demand price the saving is unknown, which isn't a loss.
+    saved := has && abs(t.num("coveredMeasured")) <= TINY ? jsonValue(null) : jsonValue(t.num("coveredOnDemand") - t.num("coveredMeasured") - t.num("unused"))
+    return Json {
+        coverage: ratio(covered, usage), eligibleCoverage: ratio(covered, eligible), utilization: ratio(covered, cost),
+        effectiveSavingsRate: saved.present() ? ratio(saved.asNum(), onDemand + t.num("uncovered")) : jsonValue(null),
+        netSavings: saved, onDemandRemainder: t.num("uncovered"), commitmentCost: cost, usedCommitmentCost: covered, unusedCommitmentCost: t.num("unused"),
+        onDemandEquivalent: onDemand, savingsMeasuredShare: has ? jsonValue(t.num("coveredMeasured") / covered) : jsonValue(null)
+    }
+}
+
+// Sums by bucket, under a group and currency.
+struct CommitmentGroup {
+    key: string
+    currency: string
+    buckets: Dict<Json>
+}
+
+func seriesOf(group: CommitmentGroup, label: string, buckets: string[], bases: Dict<Json>, whole: Json) Json {
+    var total = plus(Json {}, Json {})
+    var points: Json[] = []
+    for bucket in buckets {
+        totals := plus(group.buckets.getOr(bucket, Json {}), Json {})
+        total = plus(total, totals)
+        points.push(Json { bucket, totals, metrics: figures(totals, bases.getOr(bucket + "\t" + group.currency, jsonValue(null))) })
+    }
+    return Json { id: group.key + "\u0000" + group.currency, groupKey: group.key, label, currency: group.currency, points, total: Json { totals: total, metrics: figures(total, whole) } }
+}
+
+func addTo(groups: Dict<CommitmentGroup>, key: string, currency: string, bucket: string, cell: Json) void {
+    id := key + "\t" + currency
+    group := groups.getOr(id, CommitmentGroup { key, currency, buckets: dict<Json>() })
+    group.buckets.put(bucket, plus(group.buckets.getOr(bucket, Json {}), cell))
+    groups.put(id, group)
+}
+
+func providersOf(scope: CommitmentScope, only: string[]) Json[] {
+    var out: Json[] = []
+    for id in scope.providers.keys() {
+        var count = 0
+        for account in scope.accounts { if account.pluginId == id { count = count + 1 } }
+        if count == 0 || only.length > 0 && !includes(only, id) { continue }
+        seller := sellerOf(scope, id)
+        out.push(Json { pluginId: id, displayName: seller.name, status: seller.measured ? "measured" : "inventory_only", accountCount: count })
+    }
+    return sorted(out, (a: Json, b: Json) => compareLabels(a.text("displayName"), b.text("displayName")))
+}
+
+func inList(column: string, values: string[], args: Json[]) string {
+    if values.length == 0 { return "" }
+    var marks: string[] = []
+    for value in values {
+        args.push(jsonValue(value))
+        marks.push("$" + args.length)
+    }
+    return " AND " + column + " IN (" + join(marks, ", ") + ")"
+}
+
+const MONEY = "CASE WHEN amortized_reported <> 0 OR amortized_amount <> 0 THEN amortized_amount ELSE amount END"
+
+export func commitmentReport(view: CostView, config: Json, nowSec: number) Outcome {
+    today := dayOf(nowSec * 1000)
+    window := savedWindow(config.get("dateRange"), nowSec)
+    first := window.first
+    last := window.last > today && first <= today ? today : window.last
+    granularity := config.text("granularity")
+    groupBy := config.text("groupBy")
+    filters := config.get("filters")
+    onlyProviders := stringsOf(filters.get("providers"))
+    onlyAccounts := stringsOf(filters.get("accountIds"))
+    scope := scopeOf(view)
+    var accounts: CommitmentAccount[] = []
+    var measured: string[] = []
+    var lumped = false
+    for account in scope.accounts {
+        if onlyProviders.length > 0 && !includes(onlyProviders, account.pluginId) || onlyAccounts.length > 0 && !includes(onlyAccounts, account.id) { continue }
+        accounts.push(account)
+        if !sellerOf(scope, account.pluginId).measured { continue }
+        measured.push(account.id)
+        if sellerOf(scope, account.pluginId).lumped { lumped = true }
+    }
+
+    held := holdings(view, accounts)
+    onlyKinds := stringsOf(filters.get("commitmentTypes"))
+    onlyIds := stringsOf(filters.get("commitmentIds"))
+    narrowed := onlyKinds.length > 0 || onlyIds.length > 0
+    chosen := dict<bool>()
+    kinds := dict<string>()
+    labels := dict<string>()
+    for one in held {
+        id := one.text("commitment_id")
+        kinds.put(id, one.text("kind"))
+        if groupBy == "commitment" { labels.put(id, one.text("description")) }
+        if (onlyKinds.length == 0 || includes(onlyKinds, one.text("kind"))) && (onlyIds.length == 0 || includes(onlyIds, id)) { chosen.put(id, true) }
+    }
+    if groupBy == "account" { for account in scope.accounts { labels.put(account.id, account.name) } }
+    if groupBy == "provider" { for id in scope.providers.keys() { labels.put(id, sellerOf(scope, id).name) } }
+
+    var rows: Json[] = []
+    if measured.length > 0 {
+        var args = [jsonValue(view.orgId), jsonValue(first), jsonValue(last)]
+        limits := inList("account_id", measured, args) + inList("service", stringsOf(filters.get("services")), args) + inList("region", stringsOf(filters.get("regions")), args)
+        // Only a fee the provider spread out says what went unused; one it
+        // did not is the purchase itself.
+        found := findRows(view.db, "SELECT CAST(day AS TEXT) AS day, account_id, plugin_id, service, region, currency, charge_type, commitment_id, on_demand_reported, SUM(" + MONEY + ") AS money, SUM(amortized_amount) AS amortized, SUM(on_demand_amount) AS on_demand FROM cost_daily WHERE organization_id = $1 AND day >= $2 AND day <= $3" + limits + " AND (charge_type IN ('usage', 'commitment_covered_usage') OR (charge_type = 'commitment_fee' AND amortized_reported = 1)) GROUP BY day, account_id, plugin_id, service, region, currency, charge_type, commitment_id, on_demand_reported", args)
+        if found.problem != "" { return refused(503, found.problem) }
+        rows = found.rows
+    }
+    cell := (row: Json) => row.text("plugin_id") + "\t" + row.text("service") + "\t" + row.text("region")
+    eligible := dict<bool>()
+    for row in rows { if isConsumption(row.text("charge_type")) && isCovered(row.text("charge_type"), row.text("commitment_id")) { eligible.put(cell(row), true) } }
+
+    groups := dict<CommitmentGroup>()
+    overall := dict<CommitmentGroup>()
+    byCommitment := groupBy == "commitment" || groupBy == "commitment_type"
+    for row in rows {
+        id := row.text("commitment_id")
+        fee := !isConsumption(row.text("charge_type"))
+        covered := !fee && isCovered(row.text("charge_type"), id)
+        mine := !narrowed || chosen.has(id)
+        money := row.num("money")
+        priced := covered && mine && row.num("on_demand_reported") == 1
+        sums := Json {
+            covered: covered && mine ? money : 0, coveredAll: covered ? money : 0, unused: fee && mine ? row.num("amortized") : 0,
+            uncovered: !fee && !covered ? money : 0, uncoveredEligible: !fee && !covered && eligible.has(cell(row)) ? money : 0,
+            coveredOnDemand: priced ? row.num("on_demand") : 0, coveredMeasured: priced ? money : 0
+        }
+        unheld := !fee && !covered ? "__on_demand__" : "__unattributed__"
+        key := match groupBy {
+            "provider" => row.text("plugin_id"),
+            "service" => row.text("service"),
+            "account" => row.text("account_id"),
+            "region" => row.text("region"),
+            "commitment" => !fee && !covered || id == "" ? unheld : id,
+            "commitment_type" => !fee && !covered || id == "" ? unheld : kinds.getOr(id, "__unknown_kind__"),
+            _ => "",
+        }
+        bucket := bucketOf(substring(row.text("day"), 0, 10), granularity)
+        addTo(groups, key, row.text("currency"), bucket, sums)
+        addTo(overall, "", row.text("currency"), bucket, sums)
+    }
+
+    buckets := bucketsOf(first, last, granularity)
+    // One commitment covers a share of everything, not of what it covers.
+    bases := dict<Json>()
+    wholes := dict<Json>()
+    if byCommitment {
+        for id in overall.keys() {
+            group := overall.getOr(id, CommitmentGroup { key: "", currency: "", buckets: dict<Json>() })
+            var usage = 0
+            var could = 0
+            for bucket in group.buckets.keys() {
+                t := group.buckets.getOr(bucket, Json {})
+                bases.put(bucket + "\t" + group.currency, Json { usage: t.num("coveredAll") + t.num("uncovered"), eligible: t.num("coveredAll") + t.num("uncoveredEligible") })
+                usage = usage + t.num("coveredAll") + t.num("uncovered")
+                could = could + t.num("coveredAll") + t.num("uncoveredEligible")
+            }
+            wholes.put(group.currency, Json { usage, eligible: could })
+        }
+    }
+    var series: Json[] = []
+    var unattributed = false
+    for id in groups.keys() {
+        group := groups.getOr(id, CommitmentGroup { key: "", currency: "", buckets: dict<Json>() })
+        one := seriesOf(group, labels.getOr(group.key, group.key), buckets, bases, wholes.getOr(group.currency, jsonValue(null)))
+        t := one.get("total").get("totals")
+        if byCommitment && group.key != "__on_demand__" && abs(t.num("covered")) <= TINY && abs(t.num("unused")) <= TINY { continue }
+        if byCommitment && group.key == "__unattributed__" && (t.num("covered") > TINY || t.num("unused") > TINY) { unattributed = true }
+        series.push(one)
+    }
+    series = sorted(series, (a: Json, b: Json) => {
+        x := a.get("total").get("metrics")
+        y := b.get("total").get("metrics")
+        if x.num("commitmentCost") != y.num("commitmentCost") { return y.num("commitmentCost") - x.num("commitmentCost") }
+        if x.num("onDemandRemainder") != y.num("onDemandRemainder") { return y.num("onDemandRemainder") - x.num("onDemandRemainder") }
+        return compareLabels(a.text("label"), b.text("label"))
+    })
+    var totals: Json[] = []
+    var partly = false
+    empty := dict<Json>()
+    for id in sorted(overall.keys(), compareLabels) {
+        group := overall.getOr(id, CommitmentGroup { key: "", currency: "", buckets: dict<Json>() })
+        one := seriesOf(group, group.currency, buckets, empty, jsonValue(null))
+        share := one.get("total").get("metrics").get("savingsMeasuredShare")
+        if share.present() && share.asNum() < 1 - 0.000001 { partly = true }
+        totals.push(one)
+    }
+    var notices: string[] = []
+    if lumped && (granularity == "daily" || granularity == "weekly") { notices.push("unused_lumped_monthly") }
+    if measured.length == 0 { notices.push("no_measurable_accounts") }
+    if unattributed { notices.push("unattributed_commitment_usage") }
+    if partly { notices.push("partial_savings_measurement") }
+    return done(Json { "from": first, to: last, granularity, groupBy, buckets, series, overall: totals, providers: providersOf(scope, onlyProviders), notices })
+}
+
+// What the report editor offers.
+export func commitmentReportOptions(view: CostView, nowSec: number) Outcome {
+    scope := scopeOf(view)
+    today := dayOf(nowSec * 1000)
+    read := readOnly(view, ["account_id", "service", "region", "charge_type"], dayPlus(today, 1 - PICKER_DAYS), today, "", [])
+    if read.problem != "" { return refused(503, read.problem) }
+    measured := dict<bool>()
+    for account in scope.accounts { if sellerOf(scope, account.pluginId).measured { measured.put(account.id, true) } }
+    services := dict<bool>()
+    regions := dict<bool>()
+    for row in read.rows {
+        if !measured.has(row.text("accountId")) || !isConsumption(row.text("chargeType")) { continue }
+        if row.text("service") != "" { services.put(row.text("service"), true) }
+        if row.text("region") != "" { regions.put(row.text("region"), true) }
+    }
+    var none: string[] = []
+    var providers: Json[] = []
+    for one in providersOf(scope, none) { providers.push(Json { pluginId: one.get("pluginId"), displayName: one.get("displayName"), status: one.get("status") }) }
+    var held: Json[] = []
+    for row in holdings(view, scope.accounts) {
+        held.push(Json { commitmentId: row.text("commitment_id"), accountId: row.text("account_id"), pluginId: row.text("plugin_id"), kind: row.text("kind"), description: row.text("description"), state: row.text("state") })
+    }
+    accounts := sorted(scope.accounts, (a: CommitmentAccount, b: CommitmentAccount) => compareLabels(a.name, b.name))
+    var offered: Json[] = []
+    for account in accounts { offered.push(Json { id: account.id, name: account.name, pluginId: account.pluginId }) }
+    return done(Json {
+        providers, accounts: offered, services: sorted(services.keys(), compareLabels), regions: sorted(regions.keys(), compareLabels),
+        commitments: sorted(held, (a: Json, b: Json) => compareLabels(a.text("description"), b.text("description")))
+    })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func used(starts: string, ends: string, delivered: number) CommitmentUse { return CommitmentUse { hourly: jsonValue(1), starts, ends, first: "2026-03-01", last: "2026-03-30", delivered } }
+
+    [test]
+    func only_days_with_costs_count_against_a_commitment() {
+        days := dict<bool>()
+        for day in ["2026-03-10", "2026-03-11"] { days.put(day, true) }
+        half := usedOf(used("2026-03-10T00:00:00.000Z", "", 24), days)
+        assertEq(half.num("utilization"), 0.5)
+        assertEq(half.num("activeDays"), 21)
+        assertEq(half.num("missingDays"), 19)
+        assertEq(usedOf(used("", "2026-02-01T00:00:00.000Z", 0), days).text("reason"), "no_active_days")
+        assertEq(usedOf(used("2026-03-20T00:00:00.000Z", "", 0), days).text("reason"), "no_data_days")
+    }
+
+    [test]
+    func coverage_counts_what_could_have_been_committed_apart() {
+        row := (service: string, chargeType: string, amortizedAmount: number) => Json { pluginId: "aws", service, region: "eu", currency: "USD", chargeType, commitmentId: "", amortizedAmount }
+        found := coverageOf([row("EC2", "commitment_covered_usage", 60), row("EC2", "usage", 40), row("S3", "usage", 100)])[0]
+        assertEq(found.num("broadRatio"), 0.3)
+        assertEq(found.num("narrowRatio"), 0.6)
+        assert(!coverageOf([row("EC2", "usage", -5)])[0].get("broadRatio").present(), "a refund is not a coverage")
+    }
+
+    [test]
+    func a_shrinking_workload_is_not_called_spiky() {
+        var steady: number[] = []
+        var halved: number[] = []
+        var at = 0
+        for at < 90 {
+            steady.push(10)
+            halved.push(at < 45 ? 10 : 5)
+            at = at + 1
+        }
+        discount := Json { min: 0.2, max: 0.6, basis: "range" }
+        assertEq(advice(steady, discount).num("annualCommitment"), 3650)
+        assertEq(advice(steady, discount).num("annualLossIfUsageHalves"), 3650 * 0.3)
+        assertEq(advice(halved, discount).text("gate"), "not_in_decline")
+    }
+
+    [test]
+    func an_unknown_saving_is_not_a_loss() {
+        t := Json { covered: 10, coveredAll: 10, unused: 5, uncovered: 5 }
+        assert(!figures(t, jsonValue(null)).get("netSavings").present(), "nothing says what it would have cost")
+        assertEq(figures(t.merge(Json { coveredMeasured: 10, coveredOnDemand: 20 }), jsonValue(null)).num("netSavings"), 5)
+        assertEq(figures(t, Json { usage: 100, eligible: 50 }).num("coverage"), 0.1)
+    }
+
+    [test]
+    func buckets_start_on_mondays_and_quarters() {
+        assertEq(bucketOf("2026-12-25", "weekly"), "2026-12-21")
+        assertEq(bucketOf("2026-12-21", "weekly"), "2026-12-21")
+        assertEq(bucketsOf("2026-02-10", "2026-08-01", "quarterly").length, 3)
+        assertEq(bucketsOf("2026-01-31", "2026-03-01", "monthly")[1], "2026-02-01")
+    }
+}

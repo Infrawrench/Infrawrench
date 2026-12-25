@@ -1,0 +1,114 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { devFetch, listOf } from "./api"
+import { parseUpstashTime } from "./mappers"
+
+func rowsFromPoints(points: Json[], dateRange: Json, base: Json) Json[] {
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    var byDay = Json {}
+    for p in points {
+        timestamp := parseUpstashTime(p.text("x"))
+        yVal := p.get("y")
+        var amount = 0 / 0
+        if yVal.kind() == "number" {
+            amount = yVal.asNum()
+        } else if yVal.kind() == "string" && yVal.asText() != "" {
+            amount = parseNumber(yVal.asText())
+        }
+        if !finite(timestamp) || !finite(amount) || amount == 0 { continue }
+        isoStr := isoFromMillis(timestamp)
+        day := len(isoStr) >= 10 ? substring(isoStr, 0, 10) : isoStr
+        if day < fromDate || day > toDate { continue }
+        prev := byDay.get(day).kind() == "number" ? byDay.num(day) : 0
+        byDay = byDay.set(day, jsonValue(prev + amount))
+    }
+    var out: Json[] = []
+    for day in byDay.keys() {
+        amt := round(byDay.num(day) * 10000) / 10000
+        row := base.merge(Json {
+            date: day,
+            currency: "USD",
+            amount: amt
+        })
+        out.push(row)
+    }
+    return out
+}
+
+export func fetchUpstashCostData(ctx: Json, http: HttpHostServices, dateRange: Json) Json {
+    var rows: Json[] = []
+    var degraded = false
+
+    dbsRes := listOf("Upstash", "/redis/databases", devFetch(ctx, http, "GET", "/redis/databases", Json {}, jsonValue(null)))
+    if !dbsRes.flag("ok") {
+        if dbsRes.flag("incomplete") {
+            return Json { ok: false, error: dbsRes.text("error") }
+        }
+        degraded = true
+    }
+    qsRes := listOf("Upstash", "/qstash/users", devFetch(ctx, http, "GET", "/qstash/users", Json {}, jsonValue(null)))
+    if !qsRes.flag("ok") {
+        if qsRes.flag("incomplete") {
+            return Json { ok: false, error: qsRes.text("error") }
+        }
+        degraded = true
+    }
+
+    if dbsRes.flag("ok") {
+        for db in dbsRes.rows("items") {
+            dbId := db.text("database_id")
+            if dbId == "" || db.text("type") == "free" { continue }
+            stRes := devFetch(ctx, http, "GET", "/redis/stats/" + pathEncode(dbId), Json {}, jsonValue(null))
+            if !stRes.flag("ok") {
+                degraded = true
+                continue
+            }
+            var base = Json {
+                service: "Redis",
+                resourceId: dbId,
+                tags: Json {
+                    name: db.text("database_name") != "" ? db.text("database_name") : dbId,
+                    plan: db.text("type")
+                }
+            }
+            if db.text("primary_region") != "" {
+                base = base.set("region", jsonValue(db.text("primary_region")))
+            }
+            for r in rowsFromPoints(stRes.get("body").rows("dailybilling"), dateRange, base) {
+                rows.push(r)
+            }
+        }
+    }
+
+    if qsRes.flag("ok") {
+        for q in qsRes.rows("items") {
+            qId := q.text("id")
+            if qId == "" || q.text("type") == "free" { continue }
+            stRes := devFetch(ctx, http, "GET", "/qstash/stats/" + pathEncode(qId), Json { period: "7d" }, jsonValue(null))
+            if !stRes.flag("ok") {
+                degraded = true
+                continue
+            }
+            var base = Json {
+                service: "QStash",
+                resourceId: qId
+            }
+            if q.text("region") != "" {
+                base = base.set("region", jsonValue(q.text("region")))
+            }
+            for r in rowsFromPoints(stRes.get("body").rows("daily_billings"), dateRange, base) {
+                rows.push(r)
+            }
+        }
+    }
+
+    if degraded {
+        return Json { ok: true, result: Json { rows, degraded: true } }
+    }
+    return Json { ok: true, result: rows }
+}

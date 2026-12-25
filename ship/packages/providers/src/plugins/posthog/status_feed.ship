@@ -1,0 +1,114 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith, substring, len, indexOf } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://www.posthogstatus.com"
+}
+
+export func statusFeedUrl() string {
+    return "https://www.posthogstatus.com/feed.rss"
+}
+
+func stateOf(text: string) string {
+    matches := findMatches("Status:\\s*([A-Za-z ]+)", "i", text).list()
+    var raw = ""
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 1 { raw = parts[1].asText() }
+    }
+    s := toLower(trim(raw))
+    if startsWith(s, "resolved") { return "resolved" }
+    if startsWith(s, "monitoring") { return "monitoring" }
+    if startsWith(s, "identified") || startsWith(s, "fixing") { return "identified" }
+    return "investigating"
+}
+
+export func regionsIn(text: string) string[] {
+    var out: string[] = []
+    if testPattern("\\bEU\\b|Europe", "", text) { out.push("eu") }
+    if testPattern("\\bUS\\b", "", text) { out.push("us") }
+    return out
+}
+
+func stripFirstStatusLine(text: string) string {
+    matches := findMatches("Status:\\s*[A-Za-z ]+", "i", text).list()
+    if matches.length == 0 { return text }
+    parts := matches[0].list()
+    if parts.length == 0 { return text }
+    found := parts[0].asText()
+    idx := indexOf(text, found)
+    if idx < 0 { return text }
+    return substring(text, 0, idx) + substring(text, idx + len(found), len(text))
+}
+
+export func parseStatusFeedResult(body: string) Json {
+    if !testPattern("<rss|<feed", "i", body) {
+        return Json { ok: false, incidents: [], error: "PostHog status feed: not an RSS document" }
+    }
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        text := item.text("description")
+        state := stateOf(text)
+        if state == "resolved" { continue }
+        title := item.text("title")
+        combined := title + " " + text
+        regions := regionsIn(combined)
+
+        compMatches := findMatches("Affected components\\s*([\\s\\S]*)$", "i", text).list()
+        var components = ""
+        if compMatches.length > 0 && compMatches[0].list().length > 1 {
+            components = compMatches[0].list()[1].asText()
+        }
+        var rawServices: string[] = []
+        svcMatches := findMatches(
+            "\\s*(.+?)\\s*\\((Operational|Degraded performance|Partial outage|Full outage|Under maintenance)\\)",
+            "i",
+            components
+        ).list()
+        for m in svcMatches {
+            parts := m.list()
+            if parts.length > 1 {
+                svc := trim(parts[1].asText())
+                if svc != "" && rawServices.length < 10 {
+                    rawServices.push(svc)
+                }
+            }
+        }
+        var services: string[] = []
+        for s in rawServices {
+            if !includes(services, s) { services.push(s) }
+        }
+
+        pub := item.text("publishedAt")
+        pubMs := pub != "" ? isoMillis(pub) : 0
+        startedAt := pub != "" && finite(pubMs) ? isoFromMillis(pubMs) : isoFromMillis(0)
+        shortTitle := len(title) > 300 ? substring(title, 0, 300) : title
+        impact := testPattern("degraded|delay", "i", combined) ? "minor" : "major"
+        link := item.text("link")
+        url := link != "" ? link : statusPageUrl()
+        cleaned := stripFirstStatusLine(text)
+        lastUpdateText := trim(len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned)
+
+        var incident = Json {
+            externalId: item.text("guid"),
+            title: shortTitle,
+            state,
+            impact,
+            url,
+            startedAt,
+            lastUpdateText,
+            regions,
+            services
+        }
+        if regions.length == 0 {
+            incident = incident.set("providerWide", jsonValue(true))
+        }
+        out.push(incident)
+    }
+    return Json { ok: true, incidents: out }
+}

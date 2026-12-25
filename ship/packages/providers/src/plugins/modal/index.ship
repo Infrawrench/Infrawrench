@@ -1,0 +1,88 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createModalClient } from "./client"
+import { parseModalStatusFeed } from "./status_feed"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createModalClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => feedRows(parseModalStatusFeed(body))
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "modal")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected modal resource types")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest should be valid")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{}"
+        })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":ws_1",
+                    resourceTypeId: firstTypeId,
+                    displayName: "Sample Workspace",
+                    status: "healthy",
+                    fields: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true, "empty credentials rejected"),
+            _ => fail("expected null client for empty credentials"),
+        }
+    }
+
+    [test]
+    func status_feed_handles_empty_payloads() {
+        p := plugin()
+        parseFn := p.parseStatusFeed
+        assert(parseFn != null, "expected parseStatusFeed")
+        if parseFn != null {
+            assert(feedProblem(parseFn("")) != "")
+            assert(feedProblem(parseFn("{\"incidents\":[]}")) != "")
+        }
+    }
+}

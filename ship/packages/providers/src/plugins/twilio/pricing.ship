@@ -1,0 +1,168 @@
+import { trim, startsWith, substring, len, toLower, toUpper, contains } from "std/str"
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { finite } from "std/math"
+
+func callingCodes() Json {
+    return Json {
+        "1": "US",
+        "7": "RU",
+        "20": "EG",
+        "27": "ZA",
+        "30": "GR",
+        "31": "NL",
+        "32": "BE",
+        "33": "FR",
+        "34": "ES",
+        "36": "HU",
+        "39": "IT",
+        "40": "RO",
+        "41": "CH",
+        "43": "AT",
+        "44": "GB",
+        "45": "DK",
+        "46": "SE",
+        "47": "NO",
+        "48": "PL",
+        "49": "DE",
+        "51": "PE",
+        "52": "MX",
+        "54": "AR",
+        "55": "BR",
+        "56": "CL",
+        "57": "CO",
+        "60": "MY",
+        "61": "AU",
+        "62": "ID",
+        "63": "PH",
+        "64": "NZ",
+        "65": "SG",
+        "66": "TH",
+        "81": "JP",
+        "82": "KR",
+        "84": "VN",
+        "86": "CN",
+        "90": "TR",
+        "91": "IN",
+        "92": "PK",
+        "234": "NG",
+        "254": "KE",
+        "351": "PT",
+        "352": "LU",
+        "353": "IE",
+        "354": "IS",
+        "356": "MT",
+        "357": "CY",
+        "358": "FI",
+        "359": "BG",
+        "370": "LT",
+        "371": "LV",
+        "372": "EE",
+        "380": "UA",
+        "385": "HR",
+        "386": "SI",
+        "420": "CZ",
+        "421": "SK",
+        "506": "CR",
+        "507": "PA",
+        "593": "EC",
+        "598": "UY",
+        "852": "HK",
+        "886": "TW",
+        "966": "SA",
+        "971": "AE",
+        "972": "IL"
+    }
+}
+
+func canadianAreaCodes() string[] {
+    return [
+        "204", "226", "236", "249", "250", "257", "263", "289", "306", "343",
+        "354", "365", "367", "368", "382", "387", "403", "416", "418", "428",
+        "431", "437", "438", "450", "460", "468", "474", "506", "514", "519",
+        "548", "579", "581", "584", "587", "604", "613", "639", "647", "672",
+        "683", "705", "709", "742", "753", "778", "780", "782", "807", "819",
+        "825", "867", "873", "879", "902", "905", "942"
+    ]
+}
+
+func onlyDigits(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if contains("0123456789", ch) { out = out + ch }
+        i = i + 1
+    }
+    return out
+}
+
+export func countryOfNumber(e164: string) string {
+    digits := onlyDigits(e164)
+    if !startsWith(trim(e164), "+") || len(digits) < 4 { return "" }
+    if startsWith(digits, "1") {
+        area := substring(digits, 1, 4)
+        return includes(canadianAreaCodes(), area) ? "CA" : "US"
+    }
+    codes := callingCodes()
+    for prefixLen in [3, 2, 1] {
+        iso := codes.text(substring(digits, 0, prefixLen))
+        if iso != "" { return iso }
+    }
+    return ""
+}
+
+export func normalizeNumberType(typeVal: string) string {
+    lower := toLower(typeVal)
+    var out = ""
+    n := len(lower)
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if ch != " " && ch != "\t" && ch != "\n" && ch != "\r" && ch != "_" && ch != "-" {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func parsePriceNum(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return jsonValue(parsed.asNum())
+        }
+    }
+    return jsonValue(null)
+}
+
+export func parseCountryPrices(body: Json) Json {
+    var prices = Json {}
+    for p in body.rows("phone_number_prices") {
+        rawPrice := p.get("current_price").present() ? p.get("current_price") : p.get("base_price")
+        val := parsePriceNum(rawPrice)
+        nt := p.text("number_type")
+        if nt != "" && val.kind() == "number" {
+            prices = prices.set(normalizeNumberType(nt), val)
+        }
+    }
+    unit := body.text("price_unit") != "" ? toUpper(body.text("price_unit")) : "USD"
+    var out = Json {
+        isoCountry: toUpper(body.text("iso_country")),
+        priceUnit: unit,
+        prices
+    }
+    if body.text("country") != "" {
+        out = out.set("country", jsonValue(body.text("country")))
+    }
+    return out
+}

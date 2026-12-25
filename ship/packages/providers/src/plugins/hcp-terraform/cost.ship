@@ -1,0 +1,67 @@
+import { readJson } from "std/json"
+import { substring, len } from "std/str"
+import { finite } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { vendorName, tfRaw } from "./api"
+
+export func fetchInvoiceCost(ctx: Json, httpService: HttpHostServices, org: string, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    path := "/organizations/" + encodeUrlComponent(org) + "/invoices"
+    var rows: Json[] = []
+    var cursor = ""
+    maxPages := 1000
+    var i = 0
+
+    for i < maxPages {
+        q := cursor != "" ? Json { cursor } : Json {}
+        res := tfRaw(ctx, httpService, path, Json { query: q })
+        if !res.flag("ok") {
+            if res.num("status") == 404 && cursor == "" {
+                return Json { ok: true, rows: [] }
+            }
+            return res
+        }
+        parsed := readJson(res.text("text"))
+        checked := requireListPage(parsed, vendorName(), path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        var older = false
+        for inv in checked.rows("items") {
+            a := inv.get("attributes")
+            created := a.text("created-at")
+            date := len(created) >= 10 ? substring(created, 0, 10) : ""
+            if date == "" { continue }
+            if date < fromDate {
+                older = true
+                continue
+            }
+            if date > toDate { continue }
+            st := a.text("status")
+            if st == "draft" || st == "void" { continue }
+            totalVal := a.get("total")
+            if totalVal.kind() != "number" || !finite(totalVal.asNum()) { continue }
+            invNum := a.text("number") != "" ? a.text("number") : inv.text("id")
+            rows.push(Json {
+                date,
+                service: "HCP Terraform",
+                resourceId: org,
+                tags: Json { invoice: invNum, status: st },
+                currency: "USD",
+                amount: totalVal.asNum() / 100
+            })
+        }
+        cont := parsed.get("meta").text("continuation")
+        cursor = cont
+        if cursor == "" || older {
+            return Json { ok: true, rows }
+        }
+        i = i + 1
+    }
+
+    truncErr := listTruncatedError(vendorName(), path, rows.length, maxPages, 0)
+    return Json { ok: false, error: truncErr.errorMessage() }
+}

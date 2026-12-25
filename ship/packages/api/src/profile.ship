@@ -1,0 +1,452 @@
+import { SqlTx, sqlBegin, sqlCommit, sqlExec, sqlQuery, sqlRollback, sqlTxExec } from "std/sql"
+import { jsonValue, readJson } from "std/json"
+import { HttpReply, httpJson } from "std/http"
+import { len, startsWith, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { eprintln } from "std/io"
+import { encodeUrlComponent } from "std/url"
+import { isoMillis } from "std/time"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentUnixSec, expireSessionCookie, recordAuditEvent } from "./auth"
+import { accepted, requestOwn } from "./outbound"
+import { cancelSubscription, releaseSeat } from "./team"
+
+// A person's own account. The identity provider holds it: nothing here is kept
+// in our database but a copy of the name and address, and when the provider
+// does not answer, the request fails.
+
+const STEP_UP_MS = 600000
+const TOTP_ISSUER = "Infrawrench"
+
+struct Answer {
+    status: number
+    body: Json
+}
+
+func ask(services: ApiServices, method: string, path: string, body: Json) Answer {
+    if services.identity == null { return Answer { status: 0, body: Json {} } }
+    provider := services.identity
+    reply := requestOwn(services, method, provider.url + path, Json { authorization: "Bearer " + provider.apiKey, "content-type": "application/json" }, method == "GET" || method == "DELETE" ? "" : body.encode())
+    if !accepted(reply) { eprintln("[profile] " + method + " " + path + " answered " + reply.num("status")) }
+    return Answer { status: reply.num("status"), body: readJson(reply.text("body")) }
+}
+
+func worked(answer: Answer) bool { return answer.status >= 200 && answer.status < 300 }
+
+func person(userId: string) string { return "/user_management/users/" + encodeUrlComponent(userId) }
+
+func unavailable() HttpReply { return jsonError(502, "The sign-in service did not answer. Try again in a moment.") }
+
+// The provider's own sentence, when it is one a person can use.
+func refusal(answer: Answer, fallback: string) HttpReply {
+    if answer.status == 0 || answer.status >= 500 { return unavailable() }
+    message := trim(answer.body.text("message"))
+    return jsonError(400, message != "" && len(message) < 200 ? message : fallback)
+}
+
+func reply(body: Json) HttpReply { return httpJson(200, body, Json {}) }
+
+func sessionsOf(services: ApiServices, userId: string) Answer { return ask(services, "GET", person(userId) + "/sessions?limit=100", Json {}) }
+
+// Why this sign-in may not change the account, or nothing. Not being able to
+// tell how old it is counts as too old.
+func tooOld(ctx: RouteContext) string {
+    if ctx.principal.sessionId == "" { return "This action requires a recent sign-in from a browser session." }
+    listed := sessionsOf(ctx.services, ctx.principal.userId)
+    for session in listed.body.rows("data") {
+        if session.text("id") != ctx.principal.sessionId { continue }
+        started := isoMillis(session.text("created_at"))
+        if started <= 0 { break }
+        if currentUnixSec(ctx.services) * 1000 - started > STEP_UP_MS { return "For your security, please sign in again to confirm this change." }
+        return ""
+    }
+    return "Couldn't confirm how recently you signed in. Please sign in again."
+}
+
+func signInAgain(message: string) HttpReply { return httpJson(403, Json { error: message, code: "reauthentication_required" }, Json {}) }
+
+func summary(user: Json) Json {
+    return Json {
+        id: user.text("id"), email: user.text("email"), emailVerified: user.flag("email_verified"),
+        firstName: user.get("first_name"), lastName: user.get("last_name"), profilePictureUrl: user.get("profile_picture_url"),
+        lastSignInAt: user.get("last_sign_in_at"), createdAt: user.text("created_at")
+    }
+}
+
+func hasFactor(ctx: RouteContext, id: string) HttpReply | null {
+    listed := ask(ctx.services, "GET", person(ctx.principal.userId) + "/auth_factors?limit=100", Json {})
+    if !worked(listed) { return unavailable() }
+    for factor in listed.body.rows("data") { if factor.text("id") == id { return null } }
+    return jsonError(404, "Factor not found")
+}
+
+export struct DeletionPlan {
+    remove: Json[]
+    leave: Json[]
+    blockers: Json[]
+    // Set when it could not be worked out. Nothing may be deleted then.
+    problem: string
+}
+
+func isAgent(userId: string) bool { return startsWith(userId, "agent_") }
+
+// What deleting this person does to each organization. Agents are not people:
+// one never owns an organization or keeps it alive.
+export func deletionPlan(services: ApiServices, userId: string) DeletionPlan {
+    var remove: Json[] = []
+    var leave: Json[] = []
+    var blockers: Json[] = []
+    return match sqlQuery(
+        services.db,
+        "SELECT m.organization_id, m.user_id, m.role, r.system_key, o.display_name FROM organization_members m JOIN organizations o ON o.id = m.organization_id LEFT JOIN roles r ON r.id = m.role_id WHERE m.organization_id IN (SELECT organization_id FROM organization_members WHERE user_id = $1) ORDER BY o.created_at, m.organization_id",
+        [jsonValue(userId)]
+    ) {
+        err(e) => DeletionPlan { remove, leave, blockers, problem: e.message != "" ? e.message : "The database did not answer" },
+        ok(rows) => {
+            var last = ""
+            for first in rows {
+                orgId := first.text("organization_id")
+                if orgId == last { continue }
+                last = orgId
+                var people = 0
+                var owners = 0
+                var mine = false
+                for row in rows {
+                    if row.text("organization_id") != orgId || isAgent(row.text("user_id")) { continue }
+                    people = people + 1
+                    key := row.text("system_key")
+                    if (key != "" ? key : row.text("role")) == "owner" {
+                        owners = owners + 1
+                        if row.text("user_id") == userId { mine = true }
+                    }
+                }
+                org := Json { id: orgId, name: first.text("display_name") }
+                if people <= 1 { remove.push(org) }
+                else if mine && owners == 1 { blockers.push(org.set("memberCount", jsonValue(people))) }
+                else { leave.push(org) }
+            }
+            return DeletionPlan { remove, leave, blockers, problem: "" }
+        },
+    }
+}
+
+func removeRows(tx: SqlTx, plan: DeletionPlan, userId: string) string {
+    var problem = ""
+    run := (sql: string, id: string) => {
+        if problem == "" { problem = match sqlTxExec(tx, sql, [jsonValue(id)]) { ok(_) => "", err(e) => e.message } }
+    }
+    for org in plan.remove {
+        run("DELETE FROM audit_logs WHERE organization_id = $1", org.text("id"))
+        run("DELETE FROM organizations WHERE id = $1", org.text("id"))
+    }
+    run("DELETE FROM users WHERE id = $1", userId)
+    return problem
+}
+
+func deleteRows(services: ApiServices, plan: DeletionPlan, userId: string) string {
+    return match sqlBegin(services.db) {
+        err(e) => e.message,
+        ok(tx) => {
+            problem := removeRows(tx, plan, userId)
+            if problem != "" {
+                _undone := sqlRollback(tx)
+                return problem
+            }
+            return match sqlCommit(tx) { ok(_) => "", err(e) => e.message }
+        },
+    }
+}
+
+func deleteAccount(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    userId := ctx.principal.userId
+    plan := deletionPlan(services, userId)
+    if plan.problem != "" { return jsonError(500, "Your organizations could not be read, so nothing was deleted. Try again.") }
+    if plan.blockers.length > 0 {
+        return httpJson(409, Json { error: "Transfer ownership of your organizations before deleting your account.", code: "transfer_ownership_required", organizations: plan.blockers }, Json {})
+    }
+    // Written while the membership is still there.
+    for org in plan.leave { recordAuditEvent(services, org.text("id"), ctx.principal, "user.delete", "user", userId, Json { leftOrganization: true }) }
+    // An organization must not go on being billed after it is gone.
+    for org in plan.remove {
+        if !cancelSubscription(services, org.text("id")) {
+            return httpJson(502, Json { error: "We couldn't cancel the subscription for one of your organizations, so nothing was deleted. Cancel it in Billing and try again.", code: "subscription_cancel_failed", organizationId: org.text("id") }, Json {})
+        }
+    }
+    // First, or a request already on its way would add the user back.
+    for session in sessionsOf(services, userId).body.rows("data") {
+        if session.text("status") == "active" { _ended := ask(services, "POST", "/user_management/sessions/revoke", Json { session_id: session.text("id") }) }
+    }
+    problem := deleteRows(services, plan, userId)
+    if problem != "" {
+        eprintln("[profile] could not delete " + userId + ": " + problem)
+        return jsonError(500, "Your account could not be deleted. Nothing was removed, so you can try again.")
+    }
+    for org in plan.leave { _released := releaseSeat(services, org.text("id")) }
+    // Last. Should this fail, signing in again only makes an empty account.
+    _gone := ask(services, "DELETE", person(userId), Json {})
+    return expireSessionCookie(reply(Json { ok: true, organizationsDeleted: plan.remove.length }))
+}
+
+func route(method: string, path: string, handler: (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/profile" + path, auth: "session", permission: "", handler }
+}
+
+// The same, for changes that could take an account over.
+func guarded(method: string, path: string, handler: (ctx: RouteContext) => HttpReply) Route {
+    return route(method, path, (ctx: RouteContext) => {
+        problem := tooOld(ctx)
+        return problem != "" ? signInAgain(problem) : handler(ctx)
+    })
+}
+
+func validName(value: Json) bool { return !value.exists() || (value.kind() == "string" && len(trim(value.asText())) <= 128) }
+
+export func profileRoutes() Route[] {
+    return [
+        route("GET", "", (ctx: RouteContext) => {
+            user := ask(ctx.services, "GET", person(ctx.principal.userId), Json {})
+            if !worked(user) { return unavailable() }
+            var identities: Json[] = []
+            for identity in ask(ctx.services, "GET", person(ctx.principal.userId) + "/identities", Json {}).body.list() { identities.push(Json { provider: identity.text("provider") }) }
+            return reply(summary(user.body).set("identities", jsonValue(identities)))
+        }),
+        route("PATCH", "", (ctx: RouteContext) => {
+            first := ctx.bodyJson.get("firstName")
+            last := ctx.bodyJson.get("lastName")
+            if !first.exists() && !last.exists() { return jsonError(400, "Provide firstName and/or lastName") }
+            if !validName(first) || !validName(last) { return jsonError(400, "Names must be strings of at most 128 characters") }
+            var body = Json {}
+            if first.exists() { body = body.set("first_name", jsonValue(trim(first.asText()))) }
+            if last.exists() { body = body.set("last_name", jsonValue(trim(last.asText()))) }
+            saved := ask(ctx.services, "PUT", person(ctx.principal.userId), body)
+            if !worked(saved) { return refusal(saved, "Your name could not be saved") }
+            name := trim(saved.body.text("first_name") + " " + saved.body.text("last_name"))
+            copied := match sqlExec(ctx.db, "UPDATE users SET display_name = $1 WHERE id = $2", [name != "" ? jsonValue(name) : jsonValue(null), jsonValue(ctx.principal.userId)]) { ok(_) => true, err(_) => false }
+            if !copied { eprintln("[profile] team lists still show the old name of " + ctx.principal.userId) }
+            return reply(summary(saved.body))
+        }),
+        route("GET", "/deletion-preview", (ctx: RouteContext) => {
+            plan := deletionPlan(ctx.services, ctx.principal.userId)
+            if plan.problem != "" { return jsonError(500, "Your organizations could not be read") }
+            return reply(Json { organizationsToDelete: plan.remove, organizationsToLeave: plan.leave, blockers: plan.blockers })
+        }),
+        guarded("DELETE", "", (ctx: RouteContext) => deleteAccount(ctx)),
+        guarded("POST", "/password-reset", (ctx: RouteContext) => {
+            user := ask(ctx.services, "GET", person(ctx.principal.userId), Json {})
+            if !worked(user) { return unavailable() }
+            reset := ask(ctx.services, "POST", "/user_management/password_reset", Json { email: user.body.text("email") })
+            if !worked(reset) { return refusal(reset, "A password reset could not be started") }
+            return reply(Json { passwordResetUrl: reset.body.text("password_reset_url"), expiresAt: reset.body.text("expires_at") })
+        }),
+        guarded("POST", "/email-change", (ctx: RouteContext) => {
+            if ctx.bodyJson.get("newEmail").kind() != "string" { return jsonError(400, "newEmail is required") }
+            email := trim(ctx.bodyJson.text("newEmail"))
+            if len(email) > 320 || !testPattern("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", "", email) { return jsonError(400, "That doesn't look like an email address") }
+            user := ask(ctx.services, "GET", person(ctx.principal.userId), Json {})
+            if !worked(user) { return unavailable() }
+            if toLower(email) == toLower(user.body.text("email")) { return jsonError(400, "That's already your email address") }
+            sent := ask(ctx.services, "POST", person(ctx.principal.userId) + "/email_change/send", Json { new_email: email })
+            if !worked(sent) { return refusal(sent, "Couldn't start the email change") }
+            return reply(Json { newEmail: sent.body.text("new_email"), expiresAt: sent.body.text("expires_at") })
+        }),
+        guarded("POST", "/email-change/confirm", (ctx: RouteContext) => {
+            code := trim(ctx.bodyJson.text("code"))
+            if ctx.bodyJson.get("code").kind() != "string" || code == "" { return jsonError(400, "code is required") }
+            changed := ask(ctx.services, "POST", person(ctx.principal.userId) + "/email_change/confirm", Json { code })
+            if !worked(changed) { return refusal(changed, "That code isn't valid or has expired") }
+            email := changed.body.get("user").text("email")
+            copied := match sqlExec(ctx.db, "UPDATE users SET email = $1 WHERE id = $2", [jsonValue(email), jsonValue(ctx.principal.userId)]) { ok(_) => true, err(_) => false }
+            if !copied { return jsonError(500, "Your address was changed, but this page could not be updated. Sign in again to see it.") }
+            return reply(Json { email })
+        }),
+        route("POST", "/send-verification-email", (ctx: RouteContext) => {
+            user := ask(ctx.services, "GET", person(ctx.principal.userId), Json {})
+            if !worked(user) { return unavailable() }
+            if user.body.flag("email_verified") { return jsonError(400, "Email is already verified") }
+            sent := ask(ctx.services, "POST", person(ctx.principal.userId) + "/email_verification/send", Json {})
+            return worked(sent) ? reply(Json { ok: true }) : refusal(sent, "The email could not be sent")
+        }),
+        route("GET", "/mfa", (ctx: RouteContext) => {
+            listed := ask(ctx.services, "GET", person(ctx.principal.userId) + "/auth_factors?limit=100", Json {})
+            if !worked(listed) { return unavailable() }
+            var factors: Json[] = []
+            for factor in listed.body.rows("data") {
+                totp := factor.get("totp")
+                factors.push(Json {
+                    id: factor.text("id"), type: factor.text("type"), createdAt: factor.text("created_at"), updatedAt: factor.text("updated_at"),
+                    totpIssuer: totp.text("issuer") != "" ? totp.get("issuer") : jsonValue(null), totpUser: totp.text("user") != "" ? totp.get("user") : jsonValue(null)
+                })
+            }
+            return reply(jsonValue(factors))
+        }),
+        guarded("POST", "/mfa", (ctx: RouteContext) => {
+            user := ask(ctx.services, "GET", person(ctx.principal.userId), Json {})
+            if !worked(user) { return unavailable() }
+            made := ask(ctx.services, "POST", person(ctx.principal.userId) + "/auth_factors", Json { type: "totp", totp_issuer: TOTP_ISSUER, totp_user: user.body.text("email") })
+            if !worked(made) { return refusal(made, "Two-factor sign-in could not be set up") }
+            totp := made.body.get("authentication_factor").get("totp")
+            return reply(Json {
+                factorId: made.body.get("authentication_factor").text("id"), challengeId: made.body.get("authentication_challenge").text("id"),
+                qrCode: totp.text("qr_code") != "" ? totp.get("qr_code") : jsonValue(null), secret: totp.text("secret") != "" ? totp.get("secret") : jsonValue(null), uri: totp.text("uri") != "" ? totp.get("uri") : jsonValue(null)
+            })
+        }),
+        route("POST", "/mfa/:factorId/verify", (ctx: RouteContext) => {
+            if ctx.bodyJson.get("challengeId").kind() != "string" || ctx.bodyJson.get("code").kind() != "string" { return jsonError(400, "challengeId and code are required") }
+            missing := hasFactor(ctx, paramOf(ctx, "factorId"))
+            if missing != null { return missing }
+            checked := ask(ctx.services, "POST", "/auth/challenges/" + encodeUrlComponent(ctx.bodyJson.text("challengeId")) + "/verify", Json { code: trim(ctx.bodyJson.text("code")) })
+            if !worked(checked) { return refusal(checked, "That code isn't valid. Check your authenticator app and try again.") }
+            if !checked.body.flag("valid") { return jsonError(400, "That code isn't valid. Check your authenticator app and try again.") }
+            return reply(Json { verified: true })
+        }),
+        route("POST", "/mfa/:factorId/challenge", (ctx: RouteContext) => {
+            missing := hasFactor(ctx, paramOf(ctx, "factorId"))
+            if missing != null { return missing }
+            made := ask(ctx.services, "POST", "/auth/factors/" + encodeUrlComponent(paramOf(ctx, "factorId")) + "/challenge", Json {})
+            return worked(made) ? reply(Json { challengeId: made.body.text("id") }) : refusal(made, "A new code could not be asked for")
+        }),
+        guarded("DELETE", "/mfa/:factorId", (ctx: RouteContext) => {
+            missing := hasFactor(ctx, paramOf(ctx, "factorId"))
+            if missing != null { return missing }
+            gone := ask(ctx.services, "DELETE", "/auth/factors/" + encodeUrlComponent(paramOf(ctx, "factorId")), Json {})
+            return worked(gone) ? reply(Json { ok: true }) : refusal(gone, "It could not be removed")
+        }),
+        route("GET", "/sessions", (ctx: RouteContext) => {
+            listed := sessionsOf(ctx.services, ctx.principal.userId)
+            if !worked(listed) { return unavailable() }
+            var active: Json[] = []
+            for session in listed.body.rows("data") {
+                if session.text("status") != "active" { continue }
+                active.push(Json {
+                    id: session.text("id"), ipAddress: session.get("ip_address"), userAgent: session.get("user_agent"), authMethod: session.get("auth_method"), status: "active",
+                    expiresAt: session.text("expires_at"), createdAt: session.text("created_at"), updatedAt: session.text("updated_at"), current: session.text("id") == ctx.principal.sessionId
+                })
+            }
+            return reply(jsonValue(active))
+        }),
+        guarded("POST", "/sessions/revoke-others", (ctx: RouteContext) => {
+            listed := sessionsOf(ctx.services, ctx.principal.userId)
+            if !worked(listed) { return unavailable() }
+            var revoked = 0
+            for session in listed.body.rows("data") {
+                if session.text("status") != "active" || session.text("id") == ctx.principal.sessionId { continue }
+                if !worked(ask(ctx.services, "POST", "/user_management/sessions/revoke", Json { session_id: session.text("id") })) { return jsonError(502, "Only " + revoked + " of your other sign-ins could be ended. Try again.") }
+                revoked = revoked + 1
+            }
+            return reply(Json { revoked })
+        }),
+        route("DELETE", "/sessions/:sessionId", (ctx: RouteContext) => {
+            id := paramOf(ctx, "sessionId")
+            if id == ctx.principal.sessionId { return jsonError(400, "Use sign out to end the session you're using right now") }
+            listed := sessionsOf(ctx.services, ctx.principal.userId)
+            if !worked(listed) { return unavailable() }
+            var found = false
+            for session in listed.body.rows("data") { if session.text("id") == id { found = true } }
+            if !found { return jsonError(404, "Session not found") }
+            ended := ask(ctx.services, "POST", "/user_management/sessions/revoke", Json { session_id: id })
+            return worked(ended) ? reply(Json { ok: true }) : refusal(ended, "That sign-in could not be ended")
+        })
+    ]
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlQueryOne } from "std/sql"
+    import { contains } from "std/str"
+    import { makeHttpRequest } from "std/http"
+    import { dict } from "std/collections"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { isoAt } from "./auth"
+    import { IdentityProvider, emptyPrincipal } from "./types"
+    import { initCoreSchema } from "./schema_sql"
+
+    const NOW = 1767654000
+
+    struct Desk {
+        ctx: RouteContext
+        asked: string[]
+    }
+
+    // A sign-in service where session `s1` started `age` seconds ago.
+    func desk(age: number) Desk {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        var asked: string[] = []
+        answer := (req: Json) => {
+            asked.push(req.text("method") + " " + req.text("url"))
+            sessions := [Json { id: "s1", status: "active", created_at: isoAt(NOW - age) }, Json { id: "s2", status: "active", created_at: isoAt(NOW - 9000) }]
+            return contains(req.text("url"), "/sessions?") ? Json { status: 200, headers: Json {}, body: Json { data: sessions }.encode() } : Json { status: 200, headers: Json {}, body: "{}" }
+        }
+        services := ApiServices {
+            db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "",
+            hostServices: HostServices { http: HttpHostServices { request: answer } }, nowSec: () => NOW,
+            identity: IdentityProvider { url: "https://id.test", clientId: "c", apiKey: "k" }
+        }
+        for sql in [
+            "INSERT INTO users (id, email) VALUES ('me', 'me@app.test'), ('you', 'you@app.test'), ('agent_1', 'a@app.test')",
+            "INSERT INTO organizations (id, display_name) VALUES ('alone', 'Alone'), ('shared', 'Shared')",
+            "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES ('1', 'alone', 'me', 'owner'), ('2', 'alone', 'agent_1', 'member'), ('3', 'shared', 'me', 'owner'), ('4', 'shared', 'you', 'member')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        var principal = emptyPrincipal()
+        principal.userId = "me"
+        principal.sessionId = "s1"
+        principal.kind = "session"
+        return Desk { ctx: RouteContext { req: makeHttpRequest("GET", "https://app.test/", Json {}, ""), params: dict<string>(), principal, db, services, bodyJson: Json {} }, asked }
+    }
+
+    func count(desk: Desk, table: string) number {
+        return match sqlQueryOne(desk.ctx.db, "SELECT COUNT(*) AS n FROM " + table, []) { ok(row) => row.num("n"), err(_) => -1 }
+    }
+
+    [test]
+    func deleting_an_account_never_takes_a_shared_organization_with_it() {
+        made := desk(60)
+        defer sqlClose(made.ctx.db)
+        refused := deleteAccount(made.ctx)
+        assertEq(refused.status(), 409)
+        assertEq(readJson(refused.bodyText()).rows("organizations")[0].text("id"), "shared")
+        assertEq(count(made, "organizations"), 2)
+
+        _promoted := sqlExec(made.ctx.db, "UPDATE organization_members SET role = 'owner' WHERE id = '4'", [])
+        // Billing that cannot be stopped stops the deletion.
+        _billed := sqlExec(made.ctx.db, "INSERT INTO subscriptions (id, organization_id, stripe_customer_id, status, stripe_subscription_id) VALUES ('sub', 'alone', 'cus_1', 'active', 'sub_1')", [])
+        assertEq(count(made, "subscriptions"), 1)
+        assertEq(deleteAccount(made.ctx).status(), 502)
+        assertEq(count(made, "organizations"), 2)
+        assertEq(count(made, "users WHERE id = 'me'"), 1)
+
+        _unbilled := sqlExec(made.ctx.db, "UPDATE subscriptions SET status = 'canceled'", [])
+        done := deleteAccount(made.ctx)
+        assertEq(done.status(), 200)
+        assertEq(count(made, "organizations WHERE id = 'shared'"), 1)
+        assertEq(count(made, "organizations"), 1)
+        assertEq(count(made, "users WHERE id = 'me'"), 0)
+        assertEq(made.asked[made.asked.length - 1], "DELETE https://id.test/user_management/users/me")
+    }
+
+    [test]
+    func an_unreadable_membership_list_deletes_nothing() {
+        made := desk(60)
+        defer sqlClose(made.ctx.db)
+        _broken := sqlExec(made.ctx.db, "ALTER TABLE organization_members RENAME TO elsewhere", [])
+        assertEq(deleteAccount(made.ctx).status(), 500)
+        assertEq(count(made, "organizations"), 2)
+        assertEq(count(made, "users"), 3)
+        assertEq(made.asked.length, 0)
+    }
+
+    [test]
+    func changes_need_a_recent_sign_in() {
+        fresh := desk(60)
+        assertEq(tooOld(fresh.ctx), "")
+        sqlClose(fresh.ctx.db)
+        stale := desk(601)
+        defer sqlClose(stale.ctx.db)
+        assert(tooOld(stale.ctx) != "")
+        stale.ctx.principal.sessionId = "unknown"
+        assert(tooOld(stale.ctx) != "")
+        stale.ctx.principal.sessionId = ""
+        assert(tooOld(stale.ctx) != "")
+    }
+}

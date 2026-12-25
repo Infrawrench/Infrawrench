@@ -1,0 +1,394 @@
+import { jsonValue } from "std/json"
+import {
+    trim, toLower, split, join, indexOf, lastIndexOf, substring, len, contains
+} from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted } from "std/collections"
+import {
+    listTruncatedError,
+    normalizeVulnerabilityFindings,
+    normalizeVulnerabilitySeverity,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { glGet, glGraphql, statusOf } from "./api"
+
+export func groupMaxPages() number {
+    return 200
+}
+
+export func projectMaxPages() number {
+    return 50
+}
+
+const REST_PROBE_LIMIT = 10
+
+const VULN_FIELDS = " nodes { id title name state severity reportType detectedAt webUrl resolvedOnDefaultBranch hasRemediations identifiers { externalType externalId name url } primaryIdentifier { externalType externalId name url } cvss { vector baseScore version } cveEnrichment { isKnownExploit } scanner { name } project { id fullPath webUrl } location { __typename ... on VulnerabilityLocationDependencyScanning { file dependency { version package { name } } } ... on VulnerabilityLocationContainerScanning { image operatingSystem dependency { version package { name } } } } } pageInfo { hasNextPage endCursor }"
+
+func reportTypes() string[] {
+    return [
+        "DEPENDENCY_SCANNING",
+        "CONTAINER_SCANNING",
+        "CONTAINER_SCANNING_FOR_REGISTRY"
+    ]
+}
+
+func helpLink() Json {
+    return Json {
+        label: "Vulnerability report access",
+        url: "https://docs.gitlab.com/user/application_security/vulnerability_report/"
+    }
+}
+
+func scopedQuery(kind: string, withPermission: bool) string {
+    permClause := withPermission ? "userPermissions { readSecurityResource }" : ""
+    return "query($fullPath: ID!, $after: String, $reportType: [VulnerabilityReportType!]) { scope: " + kind + "(fullPath: $fullPath) { id fullPath " + permClause + " vulnerabilities(state: [DETECTED, CONFIRMED], reportType: $reportType, first: 100, after: $after) {" + VULN_FIELDS + " } } }"
+}
+
+func numericId(gid: string) string {
+    matches := findMatches("/(\\d+)$", "", gid).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func parseImageRef(raw: string) Json {
+    var ref = trim(raw)
+    if ref == "" || testPattern("\\s", "", ref) { return jsonValue(null) }
+    var digest = ""
+    at := indexOf(ref, "@")
+    if at >= 0 {
+        digest = substring(ref, at + 1, len(ref))
+        ref = substring(ref, 0, at)
+        if !testPattern("^sha256:[a-f0-9]{64}$", "i", digest) {
+            digest = ""
+        }
+    }
+    var tag = ""
+    slash := lastIndexOf(ref, "/")
+    colon := lastIndexOf(ref, ":")
+    if colon > slash {
+        tag = substring(ref, colon + 1, len(ref))
+        ref = substring(ref, 0, colon)
+    }
+    if ref == "" { return jsonValue(null) }
+    parts := split(ref, "/")
+    first := parts[0]
+    hasRegistry := parts.length > 1 && (contains(first, ".") || contains(first, ":") || first == "localhost")
+    if !hasRegistry {
+        ref = parts.length == 1 ? "docker.io/library/" + ref : "docker.io/" + ref
+    }
+    var out = Json { name: toLower(ref) }
+    if digest != "" { out = out.set("digest", jsonValue(digest)) }
+    if tag != "" { out = out.set("tag", jsonValue(tag)) }
+    return out
+}
+
+func identValue(ident: Json) string {
+    if ident.kind() != "object" { return "" }
+    n := ident.text("name")
+    if n != "" { return trim(n) }
+    return trim(ident.text("externalId"))
+}
+
+func pickAdvisory(v: Json) Json {
+    var ids: Json[] = []
+    for ident in v.rows("identifiers") {
+        ids.push(ident)
+    }
+    prim := v.get("primaryIdentifier")
+    if prim.kind() == "object" {
+        ids.push(prim)
+    }
+    var chosen = jsonValue(null)
+    for ident in ids {
+        if toLower(ident.text("externalType")) == "cve" && identValue(ident) != "" {
+            chosen = ident
+            break
+        }
+    }
+    if !chosen.present() {
+        for ident in ids {
+            if toLower(ident.text("externalType")) == "ghsa" && identValue(ident) != "" {
+                chosen = ident
+                break
+            }
+        }
+    }
+    if !chosen.present() && prim.kind() == "object" {
+        chosen = prim
+    }
+    if !chosen.present() && ids.length > 0 {
+        chosen = ids[0]
+    }
+    advisoryId := chosen.present() ? identValue(chosen) : ""
+    var aliases: string[] = []
+    for ident in ids {
+        et := toLower(ident.text("externalType"))
+        if et == "cve" || et == "ghsa" {
+            val := identValue(ident)
+            if val != "" && val != advisoryId && !includes(aliases, val) {
+                aliases.push(val)
+            }
+        }
+    }
+    var out = Json { aliases }
+    if advisoryId != "" { out = out.set("advisoryId", jsonValue(advisoryId)) }
+    return out
+}
+
+func severityFromCvss(score: number) string {
+    if score >= 9 { return "critical" }
+    if score >= 7 { return "high" }
+    if score >= 4 { return "medium" }
+    if score > 0 { return "low" }
+    return "unknown"
+}
+
+export func mapGitLabVulnerability(v: Json) Json {
+    if v.kind() != "object" || v.text("id") == "" { return jsonValue(null) }
+    st := v.text("state")
+    if st != "" && st != "DETECTED" && st != "CONFIRMED" { return jsonValue(null) }
+    if v.flag("resolvedOnDefaultBranch") { return jsonValue(null) }
+
+    adv := pickAdvisory(v)
+    advisoryId := adv.text("advisoryId")
+    if advisoryId == "" { return jsonValue(null) }
+
+    projObj := v.get("project")
+    projectPath := projObj.kind() == "object" ? projObj.text("fullPath") : ""
+    locObj := v.get("location")
+    depObj := locObj.kind() == "object" ? locObj.get("dependency") : jsonValue(null)
+    imgRaw := locObj.kind() == "object" ? locObj.text("image") : ""
+    image := imgRaw != "" ? parseImageRef(imgRaw) : jsonValue(null)
+
+    var artifact = jsonValue(null)
+    if image.kind() == "object" {
+        var art = Json { kind: "image", name: image.text("name") }
+        if image.text("digest") != "" { art = art.set("digest", jsonValue(image.text("digest"))) }
+        if image.text("tag") != "" { art = art.set("tags", jsonValue([image.text("tag")])) }
+        artifact = art
+    } else if projectPath != "" {
+        var art = Json { kind: "repository", name: projectPath }
+        pId := numericId(projObj.text("id"))
+        if pId != "" { art = art.set("resourceExternalId", jsonValue(pId)) }
+        if projObj.text("webUrl") != "" { art = art.set("url", jsonValue(projObj.text("webUrl"))) }
+        artifact = art
+    }
+    if artifact.kind() != "object" { return jsonValue(null) }
+
+    var validCvss: Json[] = []
+    for c in v.rows("cvss") {
+        if c.get("baseScore").kind() == "number" && c.num("baseScore") > 0 {
+            validCvss.push(c)
+        }
+    }
+    orderedCvss := sorted(validCvss, (a: Json, b: Json) => b.num("version") - a.num("version"))
+    cvss := orderedCvss.length > 0 ? orderedCvss[0] : jsonValue(null)
+
+    rawSev := v.text("severity")
+    var severity = rawSev != "" ? normalizeVulnerabilitySeverity(rawSev) : "unknown"
+    if severity == "unknown" && cvss.kind() == "object" {
+        severity = severityFromCvss(cvss.num("baseScore"))
+    }
+
+    var finding = Json {
+        id: v.text("id"),
+        advisoryId,
+        severity,
+        artifact
+    }
+    aliases := adv.rows("aliases")
+    if aliases.length > 0 { finding = finding.set("aliases", adv.get("aliases")) }
+    title := v.text("title") != "" ? v.text("title") : v.text("name")
+    if title != "" { finding = finding.set("title", jsonValue(title)) }
+    if cvss.kind() == "object" {
+        finding = finding.set("cvssScore", cvss.get("baseScore"))
+        if cvss.text("vector") != "" {
+            finding = finding.set("cvssVector", jsonValue(cvss.text("vector")))
+        }
+    }
+    if depObj.kind() == "object" {
+        pkgObj := depObj.get("package")
+        if pkgObj.kind() == "object" && pkgObj.text("name") != "" {
+            finding = finding.set("packageName", jsonValue(pkgObj.text("name")))
+        }
+        if depObj.text("version") != "" {
+            finding = finding.set("installedVersion", jsonValue(depObj.text("version")))
+        }
+    }
+    if v.flag("hasRemediations") {
+        finding = finding.set("fixAvailable", jsonValue(true))
+    }
+    enr := v.get("cveEnrichment")
+    if enr.kind() == "object" && enr.flag("isKnownExploit") {
+        finding = finding.set("exploitAvailable", jsonValue(true))
+    }
+    if v.text("detectedAt") != "" {
+        finding = finding.set("firstSeenAt", jsonValue(v.text("detectedAt")))
+    }
+    if v.text("webUrl") != "" {
+        finding = finding.set("url", jsonValue(v.text("webUrl")))
+    }
+    return finding
+}
+
+func errorMessages(errors: Json[]) string {
+    var parts: string[] = []
+    for e in errors {
+        m := e.text("message")
+        if m != "" { parts.push(m) }
+    }
+    return join(parts, "; ")
+}
+
+func isNoFieldError(errText: string) bool {
+    return testPattern("doesn't exist on type|Field '[^']+' doesn't exist", "i", errText)
+}
+
+func tierError(where: string) Json {
+    return Json {
+        ok: false,
+        accessError: true,
+        helpLink: helpLink(),
+        error: "GitLab cannot show the vulnerability report for " + where + ". It needs GitLab Ultimate, and the token's user needs the Developer role or above (or Security Manager) there; the token needs the read_api or api scope."
+    }
+}
+
+func readScope(ctx: Json, httpService: HttpHostServices, kind: string, fullPath: string, maxPages: number, probe: bool[]) Json {
+    var out: Json[] = []
+    var after = ""
+    var page = 0
+    for page < maxPages {
+        withPerm := probe[0]
+        var vars = Json {
+            fullPath,
+            after: after != "" ? jsonValue(after) : jsonValue(null),
+            reportType: reportTypes()
+        }
+        res := glGraphql(ctx, httpService, scopedQuery(kind, withPerm), vars)
+        if !res.flag("ok") {
+            return Json { ok: false, status: "error", error: res.text("error") }
+        }
+        body := res.get("body")
+        errText := errorMessages(body.rows("errors"))
+        data := body.get("data")
+        scope := data.kind() == "object" ? data.get("scope") : jsonValue(null)
+        vulns := scope.kind() == "object" ? scope.get("vulnerabilities") : jsonValue(null)
+
+        if vulns.kind() != "object" {
+            if withPerm && testPattern("readSecurityResource", "", errText) && isNoFieldError(errText) {
+                probe[0] = false
+                continue
+            }
+            if testPattern("vulnerabilities", "", errText) && isNoFieldError(errText) {
+                return Json {
+                    ok: false,
+                    status: "error",
+                    accessError: true,
+                    helpLink: helpLink(),
+                    error: "This GitLab instance has no vulnerability report (it is Community Edition or unlicensed). Vulnerability findings need GitLab Ultimate."
+                }
+            }
+            if errText != "" {
+                return Json {
+                    ok: false,
+                    status: "error",
+                    error: "GitLab vulnerabilities for " + fullPath + ": " + errText
+                }
+            }
+            return Json { ok: true, status: "denied" }
+        }
+
+        if page == 0 {
+            perms := scope.get("userPermissions")
+            if perms.kind() == "object" && perms.get("readSecurityResource").kind() == "boolean" && !perms.flag("readSecurityResource") {
+                return Json { ok: true, status: "denied" }
+            }
+        }
+
+        for node in vulns.rows("nodes") {
+            f := mapGitLabVulnerability(node)
+            if f.kind() == "object" { out.push(f) }
+        }
+
+        info := vulns.get("pageInfo")
+        hasNext := info.kind() == "object" && info.flag("hasNextPage")
+        endCursor := info.kind() == "object" ? info.text("endCursor") : ""
+        if !hasNext || endCursor == "" || endCursor == after {
+            return Json { ok: true, status: "ok", findings: out, permissionKnown: probe[0] }
+        }
+        after = endCursor
+        page = page + 1
+    }
+
+    truncErr := listTruncatedError("GitLab", fullPath + " vulnerabilities", out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: "error",
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+func restDenied(ctx: Json, httpService: HttpHostServices, projects: Json[]) bool {
+    if projects.length == 0 { return false }
+    var i = 0
+    for i < projects.length && i < REST_PROBE_LIMIT {
+        pId := projects[i].text("id")
+        res := glGet(ctx, httpService, "/projects/" + pathEncode(pId) + "/vulnerability_findings", Json { per_page: 1 })
+        if res.flag("ok") { return false }
+        if statusOf(res) != 403 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+export func fetchGitLabVulnerabilities(ctx: Json, httpService: HttpHostServices, scope: Json) Json {
+    var probe = [true]
+    groupPath := scope.text("groupPath")
+    projects := scope.rows("projects")
+
+    if groupPath != "" {
+        read := readScope(ctx, httpService, "group", groupPath, groupMaxPages(), probe)
+        if !read.flag("ok") { return read }
+        if read.text("status") == "denied" {
+            return tierError("the " + groupPath + " group")
+        }
+        findings := read.rows("findings")
+        if findings.length == 0 && !read.flag("permissionKnown") {
+            if restDenied(ctx, httpService, projects) {
+                return tierError("the " + groupPath + " group")
+            }
+        }
+        return Json { ok: true, findings: normalizeVulnerabilityFindings(findings) }
+    }
+
+    if projects.length == 0 {
+        return Json { ok: true, findings: [] }
+    }
+
+    var readableCount = 0
+    var allFindings: Json[] = []
+    for p in projects {
+        read := readScope(ctx, httpService, "project", p.text("path_with_namespace"), projectMaxPages(), probe)
+        if !read.flag("ok") { return read }
+        if read.text("status") == "ok" {
+            readableCount = readableCount + 1
+            for f in read.rows("findings") {
+                allFindings.push(f)
+            }
+        }
+    }
+
+    if readableCount == 0 {
+        return tierError("any of this account's projects")
+    }
+    if allFindings.length == 0 && !probe[0] {
+        if restDenied(ctx, httpService, projects) {
+            return tierError("any of this account's projects")
+        }
+    }
+    return Json { ok: true, findings: normalizeVulnerabilityFindings(allFindings) }
+}

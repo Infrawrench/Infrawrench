@@ -1,0 +1,516 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, toUpper } from "std/str"
+import { finite, pow, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { currencyExponent, dashboardUrl, formatMoney, keyMode } from "./api"
+
+export func rtAccount() string { return "stripe-account" }
+export func rtConnectedAccount() string { return "stripe-connected-account" }
+export func rtWebhookEndpoint() string { return "stripe-webhook-endpoint" }
+export func rtEventDestination() string { return "stripe-event-destination" }
+export func rtProduct() string { return "stripe-product" }
+export func rtPrice() string { return "stripe-price" }
+export func rtMeter() string { return "stripe-meter" }
+export func rtPayout() string { return "stripe-payout" }
+export func rtReportRun() string { return "stripe-report-run" }
+export func rtSigmaRun() string { return "stripe-sigma-query-run" }
+
+export func epochToIso(secondsVal: Json) string {
+    if secondsVal.kind() != "number" { return "" }
+    secs := secondsVal.asNum()
+    if !finite(secs) || secs <= 0 { return "" }
+    return isoFromMillis(secs * 1000)
+}
+
+export func idOf(val: Json) string {
+    if !val.present() { return "" }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() == "object" { return val.text("id") }
+    return ""
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    createdAt: string,
+    extra: Json
+) Json {
+    nowIso := isoFromMillis(now())
+    base := Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "stripe",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        externalId,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+    if extra.kind() == "object" {
+        return base.merge(extra)
+    }
+    return base
+}
+
+export func balanceSummary(amountsVal: Json) string {
+    if amountsVal.kind() != "array" { return "" }
+    var parts: string[] = []
+    for a in amountsVal.list() {
+        if a.kind() != "object" { continue }
+        amtVal := a.get("amount")
+        cur := a.text("currency")
+        if amtVal.kind() == "number" && cur != "" {
+            parts.push(formatMoney(amtVal.asNum(), cur))
+        }
+    }
+    return join(parts, ", ")
+}
+
+func accountName(acct: Json) string {
+    bp := acct.get("business_profile")
+    if bp.kind() == "object" && bp.text("name") != "" { return bp.text("name") }
+    settings := acct.get("settings")
+    if settings.kind() == "object" {
+        dash := settings.get("dashboard")
+        if dash.kind() == "object" && dash.text("display_name") != "" {
+            return dash.text("display_name")
+        }
+    }
+    if acct.text("email") != "" { return acct.text("email") }
+    if acct.text("id") != "" { return acct.text("id") }
+    return "Stripe account"
+}
+
+func payoutSchedule(acct: Json) string {
+    settings := acct.get("settings")
+    if settings.kind() != "object" { return "" }
+    payouts := settings.get("payouts")
+    if payouts.kind() != "object" { return "" }
+    sched := payouts.get("schedule")
+    if sched.kind() != "object" { return "" }
+    interval := sched.text("interval")
+    if interval == "" { return "" }
+    var parts: string[] = [interval]
+    if interval == "weekly" && sched.text("weekly_anchor") != "" {
+        parts.push("on " + sched.text("weekly_anchor"))
+    }
+    if interval == "monthly" && sched.get("monthly_anchor").present() {
+        parts.push("on day " + sched.get("monthly_anchor").asText())
+    }
+    delayVal := sched.get("delay_days")
+    if delayVal.kind() == "number" {
+        parts.push("" + delayVal.asNum() + "-day delay")
+    }
+    return join(parts, ", ")
+}
+
+func joinStringArray(arrVal: Json) string {
+    if arrVal.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in arrVal.list() {
+        s := item.asText()
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+export func mapAccount(accountId: string, apiKey: string, acct: Json, balance: Json) Json {
+    id := acct.text("id")
+    req := acct.get("requirements").kind() == "object" ? acct.get("requirements") : Json {}
+    settings := acct.get("settings").kind() == "object" ? acct.get("settings") : Json {}
+    payments := settings.get("payments").kind() == "object" ? settings.get("payments") : Json {}
+    availVal := balance.kind() == "object" ? balance.get("available") : jsonValue(null)
+    pendVal := balance.kind() == "object" ? balance.get("pending") : jsonValue(null)
+    return makeInstance(
+        accountId,
+        rtAccount(),
+        id,
+        accountName(acct),
+        Json {
+            accountId: id,
+            name: accountName(acct),
+            email: acct.text("email"),
+            country: acct.text("country"),
+            defaultCurrency: toUpper(acct.text("default_currency")),
+            mode: keyMode(apiKey),
+            businessType: acct.text("business_type"),
+            chargesEnabled: acct.flag("charges_enabled"),
+            payoutsEnabled: acct.flag("payouts_enabled"),
+            detailsSubmitted: acct.flag("details_submitted"),
+            requirementsDue: req.rows("currently_due").length,
+            requirementsPastDue: req.rows("past_due").length,
+            requirementsDeadline: epochToIso(req.get("current_deadline")),
+            disabledReason: req.text("disabled_reason"),
+            availableBalance: balanceSummary(availVal),
+            pendingBalance: balanceSummary(pendVal),
+            payoutSchedule: payoutSchedule(acct),
+            statementDescriptor: payments.text("statement_descriptor")
+        },
+        epochToIso(acct.get("created")),
+        Json { resolvedOutputs: Json { dashboardUrl: dashboardUrl(apiKey, "/dashboard") } }
+    )
+}
+
+export func mapConnectedAccount(accountId: string, apiKey: string, acct: Json) Json {
+    id := acct.text("id")
+    req := acct.get("requirements").kind() == "object" ? acct.get("requirements") : Json {}
+    ctrl := acct.get("controller").kind() == "object" ? acct.get("controller") : Json {}
+    sd := ctrl.get("stripe_dashboard").kind() == "object" ? ctrl.get("stripe_dashboard") : Json {}
+    losses := ctrl.get("losses").kind() == "object" ? ctrl.get("losses") : Json {}
+    fees := ctrl.get("fees").kind() == "object" ? ctrl.get("fees") : Json {}
+    createdIso := epochToIso(acct.get("created"))
+    return makeInstance(
+        accountId,
+        rtConnectedAccount(),
+        id,
+        accountName(acct),
+        Json {
+            accountId: id,
+            name: accountName(acct),
+            email: acct.text("email"),
+            country: acct.text("country"),
+            defaultCurrency: toUpper(acct.text("default_currency")),
+            "type": acct.text("type"),
+            dashboard: sd.text("type"),
+            requirementCollection: ctrl.text("requirement_collection"),
+            lossesPayer: losses.text("payments"),
+            feesPayer: fees.text("payer"),
+            chargesEnabled: acct.flag("charges_enabled"),
+            payoutsEnabled: acct.flag("payouts_enabled"),
+            detailsSubmitted: acct.flag("details_submitted"),
+            requirementsDue: req.rows("currently_due").length,
+            requirementsPastDue: req.rows("past_due").length,
+            requirementsDeadline: epochToIso(req.get("current_deadline")),
+            disabledReason: req.text("disabled_reason"),
+            created: createdIso
+        },
+        createdIso,
+        Json { resolvedOutputs: Json { dashboardUrl: dashboardUrl(apiKey, "/connect/accounts/" + id) } }
+    )
+}
+
+export func mapWebhookEndpoint(accountId: string, ep: Json) Json {
+    id := ep.text("id")
+    desc := ep.text("description")
+    url := ep.text("url")
+    display := desc != "" ? desc : (url != "" ? url : id)
+    app := ep.text("application")
+    createdIso := epochToIso(ep.get("created"))
+    return makeInstance(
+        accountId,
+        rtWebhookEndpoint(),
+        id,
+        display,
+        Json {
+            url,
+            description: desc,
+            enabledEvents: joinStringArray(ep.get("enabled_events")),
+            status: ep.text("status"),
+            apiVersion: ep.text("api_version"),
+            connect: app != "",
+            application: app,
+            endpointId: id,
+            created: createdIso
+        },
+        createdIso,
+        Json {}
+    )
+}
+
+func eventBridgeRegion(statedRegion: string, arn: string) string {
+    if statedRegion != "" { return statedRegion }
+    if arn == "" { return "" }
+    matches := findMatches("^arn:[^:]+:[^:]+:([^:]+):", "", arn).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 1 { return parts[1].asText() }
+    }
+    return ""
+}
+
+export func mapEventDestination(accountId: string, dest: Json) Json {
+    id := dest.text("id")
+    name := dest.text("name")
+    eb := dest.get("amazon_eventbridge").kind() == "object" ? dest.get("amazon_eventbridge") : Json {}
+    az := dest.get("azure_event_grid").kind() == "object" ? dest.get("azure_event_grid") : Json {}
+    wh := dest.get("webhook_endpoint").kind() == "object" ? dest.get("webhook_endpoint") : Json {}
+    sd := dest.get("status_details").kind() == "object" ? dest.get("status_details") : Json {}
+    dis := sd.get("disabled").kind() == "object" ? sd.get("disabled") : Json {}
+    created := dest.text("created")
+    return makeInstance(
+        accountId,
+        rtEventDestination(),
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            description: dest.text("description"),
+            "type": dest.text("type"),
+            eventPayload: dest.text("event_payload"),
+            enabledEvents: joinStringArray(dest.get("enabled_events")),
+            eventsFrom: joinStringArray(dest.get("events_from")),
+            url: wh.text("url"),
+            snapshotApiVersion: dest.text("snapshot_api_version"),
+            status: dest.text("status"),
+            disabledReason: dis.text("reason"),
+            awsAccountId: eb.text("aws_account_id"),
+            awsRegion: eventBridgeRegion(eb.text("aws_region"), eb.text("aws_event_source_arn")),
+            awsEventSourceArn: eb.text("aws_event_source_arn"),
+            awsEventSourceStatus: eb.text("aws_event_source_status"),
+            azureSubscriptionId: az.text("azure_subscription_id"),
+            azureResourceGroup: az.text("azure_resource_group_name"),
+            azureRegion: az.text("azure_region"),
+            azurePartnerTopicName: az.text("azure_partner_topic_name"),
+            azurePartnerTopicStatus: az.text("azure_partner_topic_status"),
+            destinationId: id,
+            created,
+            updated: dest.text("updated")
+        },
+        created,
+        Json {}
+    )
+}
+
+export func mapProduct(accountId: string, apiKey: string, p: Json) Json {
+    id := p.text("id")
+    name := p.text("name")
+    activeVal := p.get("active")
+    isActive := activeVal.kind() == "boolean" ? activeVal.asBool() : true
+    createdIso := epochToIso(p.get("created"))
+    return makeInstance(
+        accountId,
+        rtProduct(),
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            description: p.text("description"),
+            active: isActive,
+            unitLabel: p.text("unit_label"),
+            statementDescriptor: p.text("statement_descriptor"),
+            taxCode: idOf(p.get("tax_code")),
+            url: p.text("url"),
+            defaultPrice: idOf(p.get("default_price")),
+            "type": p.text("type"),
+            productId: id,
+            created: createdIso,
+            updated: epochToIso(p.get("updated"))
+        },
+        createdIso,
+        Json { resolvedOutputs: Json { dashboardUrl: dashboardUrl(apiKey, "/products/" + id) } }
+    )
+}
+
+export func describePriceAmount(p: Json) string {
+    currency := p.text("currency")
+    scheme := p.text("billing_scheme")
+    var amount = ""
+    if scheme == "tiered" {
+        tm := p.text("tiers_mode")
+        amount = tm != "" ? "Tiered (" + tm + ")" : "Tiered"
+    } else if p.get("custom_unit_amount").present() && p.get("custom_unit_amount").kind() != "null" {
+        amount = "Customer chooses"
+    } else if p.get("unit_amount").kind() == "number" {
+        amount = formatMoney(p.num("unit_amount"), currency)
+    } else if p.text("unit_amount_decimal") != "" {
+        exp := currencyExponent(currency != "" ? currency : "usd")
+        decNum := parseNumber(p.text("unit_amount_decimal"))
+        if finite(decNum) {
+            amount = "" + (decNum / pow(10, exp)) + " " + toUpper(currency)
+        }
+    }
+    rec := p.get("recurring")
+    if rec.kind() == "object" && rec.text("interval") != "" {
+        interval := rec.text("interval")
+        icVal := rec.get("interval_count")
+        n := icVal.kind() == "number" && icVal.asNum() > 0 ? icVal.asNum() : 1
+        per := n > 1 ? "" + n + " " + interval + "s" : interval
+        unitSuffix := rec.text("usage_type") == "metered" ? " per unit" : ""
+        amount = amount + unitSuffix + " / " + per
+    }
+    return trim(amount)
+}
+
+export func mapPrice(accountId: string, p: Json, productResourceId: string) Json {
+    id := p.text("id")
+    productId := idOf(p.get("product"))
+    amount := describePriceAmount(p)
+    parent := productResourceId != "" ? productResourceId : (productId != "" ? accountId + ":" + rtProduct() + ":" + productId : "")
+    nickname := p.text("nickname")
+    lookupKey := p.text("lookup_key")
+    display := nickname != "" ? nickname : (lookupKey != "" ? lookupKey : (amount != "" ? amount : id))
+    rec := p.get("recurring").kind() == "object" ? p.get("recurring") : Json {}
+    activeVal := p.get("active")
+    isActive := activeVal.kind() == "boolean" ? activeVal.asBool() : true
+    unitAmt := p.get("unit_amount").kind() == "number" ? p.num("unit_amount") : 0
+    icVal := rec.get("interval_count").kind() == "number" ? rec.num("interval_count") : 0
+    createdIso := epochToIso(p.get("created"))
+    extra := parent != "" ? Json { parentResourceId: parent } : Json {}
+    return makeInstance(
+        accountId,
+        rtPrice(),
+        id,
+        display,
+        Json {
+            nickname,
+            productId,
+            currency: toUpper(p.text("currency")),
+            amount,
+            unitAmount: unitAmt,
+            billingScheme: p.text("billing_scheme"),
+            "type": p.text("type"),
+            interval: rec.text("interval"),
+            intervalCount: icVal,
+            usageType: rec.text("usage_type"),
+            meterId: rec.text("meter"),
+            lookupKey,
+            taxBehavior: p.text("tax_behavior"),
+            active: isActive,
+            priceId: id,
+            created: createdIso
+        },
+        createdIso,
+        extra
+    )
+}
+
+export func mapMeter(accountId: string, m: Json) Json {
+    id := m.text("id")
+    displayName := m.text("display_name")
+    eventName := m.text("event_name")
+    display := displayName != "" ? displayName : (eventName != "" ? eventName : id)
+    agg := m.get("default_aggregation").kind() == "object" ? m.get("default_aggregation") : Json {}
+    cm := m.get("customer_mapping").kind() == "object" ? m.get("customer_mapping") : Json {}
+    vs := m.get("value_settings").kind() == "object" ? m.get("value_settings") : Json {}
+    st := m.get("status_transitions").kind() == "object" ? m.get("status_transitions") : Json {}
+    createdIso := epochToIso(m.get("created"))
+    return makeInstance(
+        accountId,
+        rtMeter(),
+        id,
+        display,
+        Json {
+            displayName,
+            eventName,
+            aggregation: agg.text("formula"),
+            customerPayloadKey: cm.text("event_payload_key"),
+            valuePayloadKey: vs.text("event_payload_key"),
+            eventTimeWindow: m.text("event_time_window"),
+            status: m.text("status"),
+            deactivatedAt: epochToIso(st.get("deactivated_at")),
+            meterId: id,
+            created: createdIso,
+            updated: epochToIso(m.get("updated"))
+        },
+        createdIso,
+        Json {}
+    )
+}
+
+export func mapPayout(accountId: string, p: Json) Json {
+    id := p.text("id")
+    currency := p.text("currency")
+    amount := p.get("amount").kind() == "number" ? formatMoney(p.num("amount"), currency) : ""
+    arrival := epochToIso(p.get("arrival_date"))
+    arrivalDate := len(arrival) >= 10 ? substring(arrival, 0, 10) : arrival
+    var labelParts: string[] = []
+    if amount != "" { labelParts.push(amount) }
+    if arrivalDate != "" { labelParts.push(arrivalDate) }
+    display := labelParts.length > 0 ? join(labelParts, " · ") : id
+    createdIso := epochToIso(p.get("created"))
+    return makeInstance(
+        accountId,
+        rtPayout(),
+        id,
+        display,
+        Json {
+            payoutId: id,
+            amount,
+            currency: toUpper(currency),
+            status: p.text("status"),
+            arrivalDate: arrival,
+            method: p.text("method"),
+            "type": p.text("type"),
+            automatic: p.flag("automatic"),
+            destination: idOf(p.get("destination")),
+            reconciliationStatus: p.text("reconciliation_status"),
+            failureCode: p.text("failure_code"),
+            failureMessage: p.text("failure_message"),
+            statementDescriptor: p.text("statement_descriptor"),
+            description: p.text("description"),
+            created: createdIso
+        },
+        createdIso,
+        Json {}
+    )
+}
+
+export func mapReportRun(accountId: string, r: Json) Json {
+    id := r.text("id")
+    params := r.get("parameters").kind() == "object" ? r.get("parameters") : Json {}
+    resObj := r.get("result").kind() == "object" ? r.get("result") : Json {}
+    fromIso := epochToIso(params.get("interval_start"))
+    toIso := epochToIso(params.get("interval_end"))
+    fromDay := len(fromIso) >= 10 ? substring(fromIso, 0, 10) : fromIso
+    toDay := len(toIso) >= 10 ? substring(toIso, 0, 10) : toIso
+    rangeStr := fromDay != "" && toDay != "" ? " (" + fromDay + " to " + toDay + ")" : ""
+    repType := r.text("report_type")
+    display := (repType != "" ? repType : id) + rangeStr
+    createdIso := epochToIso(r.get("created"))
+    return makeInstance(
+        accountId,
+        rtReportRun(),
+        id,
+        display,
+        Json {
+            reportType: repType,
+            status: r.text("status"),
+            intervalStart: fromIso,
+            intervalEnd: toIso,
+            currency: toUpper(params.text("currency")),
+            fileId: resObj.text("id"),
+            fileSize: resObj.get("size").kind() == "number" ? resObj.num("size") : 0,
+            error: r.text("error"),
+            succeededAt: epochToIso(r.get("succeeded_at")),
+            reportRunId: id,
+            created: createdIso
+        },
+        createdIso,
+        Json {}
+    )
+}
+
+export func mapSigmaRun(accountId: string, r: Json) Json {
+    id := r.text("id")
+    title := r.text("title")
+    fileObj := r.get("file").kind() == "object" ? r.get("file") : Json {}
+    errObj := r.get("error").kind() == "object" ? r.get("error") : Json {}
+    createdIso := epochToIso(r.get("created"))
+    return makeInstance(
+        accountId,
+        rtSigmaRun(),
+        id,
+        title != "" ? title : id,
+        Json {
+            title,
+            status: r.text("status"),
+            sql: r.text("sql"),
+            dataLoadTime: epochToIso(r.get("data_load_time")),
+            resultAvailableUntil: epochToIso(r.get("result_available_until")),
+            fileId: fileObj.text("id"),
+            fileSize: fileObj.get("size").kind() == "number" ? fileObj.num("size") : 0,
+            error: errObj.text("message"),
+            runId: id,
+            created: createdIso
+        },
+        createdIso,
+        Json {}
+    )
+}

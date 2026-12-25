@@ -1,0 +1,369 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { encodeUrlComponent } from "std/url"
+import {
+    trim, join, len, substring, startsWith, contains, toLower, toUpper
+} from "std/str"
+import { pow, round, fixed } from "std/math"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    requireListPage,
+    listTruncatedError,
+    followableLink
+} from "@infrawrench/ship-plugin-base"
+
+export func apiBase() string { return "https://api.stripe.com" }
+export func stripeApiVersion() string { return "2026-09-30.endive" }
+export func dashboardBase() string { return "https://dashboard.stripe.com" }
+export func defaultPageSize() number { return 100 }
+export func maxListPages() number { return 500 }
+
+func scalarText(v: Json) string {
+    k := v.kind()
+    if k == "number" { return "" + v.asNum() }
+    if k == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.asText()
+}
+
+func walkForm(prefix: string, val: Json, out: string[]) void {
+    if !val.exists() { return }
+    k := val.kind()
+    if k == "null" {
+        out.push(encodeUrlComponent(prefix) + "=")
+        return
+    }
+    if k == "array" {
+        items := val.list()
+        var i = 0
+        for i < items.length {
+            walkForm(prefix + "[" + i + "]", items[i], out)
+            i = i + 1
+        }
+        return
+    }
+    if k == "object" {
+        for key in val.keys() {
+            walkForm(prefix + "[" + key + "]", val.get(key), out)
+        }
+        return
+    }
+    out.push(encodeUrlComponent(prefix) + "=" + encodeUrlComponent(scalarText(val)))
+}
+
+export func encodeForm(body: Json) string {
+    if body.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in body.keys() {
+        walkForm(key, body.get(key), parts)
+    }
+    return join(parts, "&")
+}
+
+func walkQuery(prefix: string, val: Json, out: string[]) void {
+    if !val.exists() { return }
+    k := val.kind()
+    if k == "null" { return }
+    if k == "string" && val.asText() == "" { return }
+    if k == "array" {
+        items := val.list()
+        var i = 0
+        for i < items.length {
+            walkQuery(prefix + "[" + i + "]", items[i], out)
+            i = i + 1
+        }
+        return
+    }
+    if k == "object" {
+        for key in val.keys() {
+            walkQuery(prefix + "[" + key + "]", val.get(key), out)
+        }
+        return
+    }
+    out.push(encodeUrlComponent(prefix) + "=" + encodeUrlComponent(scalarText(val)))
+}
+
+export func buildStripeQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        walkQuery(key, query.get(key), parts)
+    }
+    return join(parts, "&")
+}
+
+export func appendStripeQuery(path: string, query: Json) string {
+    qs := buildStripeQuery(query)
+    if qs == "" { return path }
+    if contains(path, "?") { return path + "&" + qs }
+    return path + "?" + qs
+}
+
+func parseStripeError(rawBody: string) Json {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" && errObj.get("message").kind() == "string" {
+            msg := errObj.text("message")
+            param := errObj.text("param")
+            fullMsg := param != "" ? msg + " (" + param + ")" : msg
+            return Json {
+                message: fullMsg,
+                errorType: errObj.text("type"),
+                errorCode: errObj.text("code")
+            }
+        }
+    }
+    snippet := len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+    return Json {
+        message: snippet,
+        errorType: "",
+        errorCode: ""
+    }
+}
+
+export func isPermissionError(res: Json) bool {
+    st := res.num("status")
+    return st == 401 || st == 403
+}
+
+export func isFeatureUnavailable(res: Json) bool {
+    st := res.num("status")
+    if st == 403 || st == 404 { return true }
+    if st == 400 {
+        return testPattern("platform|connect|not enabled|not available|sigma|signed up", "i", res.text("error"))
+    }
+    return false
+}
+
+export func stripeRawRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    fullUrl: string,
+    errorPath: string,
+    bodyStr: string,
+    contentType: string
+) Json {
+    var headers = Json {
+        Authorization: "Bearer " + ctx.text("apiKey"),
+        Accept: "application/json"
+    }
+    headers = headers.set("Stripe-Version", jsonValue(stripeApiVersion()))
+    if bodyStr != "" && contentType != "" {
+        headers = headers.set("Content-Type", jsonValue(contentType))
+    }
+    caCert := ctx.text("caCert")
+
+    if httpService.request != null {
+        var req = Json { url: fullUrl, method, headers }
+        if bodyStr != "" { req = req.set("body", jsonValue(bodyStr)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Stripe network error for " + errorPath,
+                errorType: "",
+                errorCode: ""
+            }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        if status < 200 || status >= 300 {
+            errInfo := parseStripeError(rawBody)
+            return Json {
+                ok: false,
+                status,
+                error: "Stripe API error " + status + " for " + errorPath + ": " + errInfo.text("message"),
+                errorType: errInfo.text("errorType"),
+                errorCode: errInfo.text("errorCode")
+            }
+        }
+        if status == 204 || rawBody == "" {
+            return Json { ok: true, status, body: null }
+        }
+        return Json { ok: true, status, body: readJson(rawBody) }
+    }
+
+    var reqInput = Json { url: fullUrl, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if bodyStr != "" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Stripe network error for " + errorPath,
+            errorType: "",
+            errorCode: ""
+        }
+    }
+    status := res.num("status")
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    if status < 200 || status >= 300 {
+        errInfo := parseStripeError(rawBody)
+        return Json {
+            ok: false,
+            status,
+            error: "Stripe API error " + status + " for " + errorPath + ": " + errInfo.text("message"),
+            errorType: errInfo.text("errorType"),
+            errorCode: errInfo.text("errorCode")
+        }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, body: null }
+    }
+    return Json { ok: true, status, body: readJson(rawBody) }
+}
+
+export func stripeGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    url := apiBase() + appendStripeQuery(path, query)
+    return stripeRawRequest(ctx, httpService, "GET", url, path, "", "")
+}
+
+export func stripePostForm(ctx: Json, httpService: HttpHostServices, path: string, form: Json) Json {
+    encoded := encodeForm(form)
+    url := apiBase() + path
+    return stripeRawRequest(ctx, httpService, "POST", url, path, encoded, "application/x-www-form-urlencoded")
+}
+
+export func stripePostJson(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    encoded := body.present() && body.kind() != "null" ? body.encode() : "{}"
+    url := apiBase() + path
+    return stripeRawRequest(ctx, httpService, "POST", url, path, encoded, "application/json")
+}
+
+export func stripeDelete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    url := apiBase() + path
+    return stripeRawRequest(ctx, httpService, "DELETE", url, path, "", "")
+}
+
+// v1 cursor pagination (`has_more` + `starting_after` = last item's `id`).
+export func stripeGetAll(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    limit := maxPages > 0 ? maxPages : maxListPages()
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(defaultPageSize()))
+        if cursor != "" {
+            q = q.set("starting_after", jsonValue(cursor))
+        }
+        res := stripeGet(ctx, httpService, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Stripe", path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), items: [] }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+        pages = pages + 1
+        hasMore := body.kind() == "object" && body.flag("has_more")
+        if !hasMore || rows.length == 0 {
+            return Json { ok: true, items: all, truncated: false }
+        }
+        lastId := rows[rows.length - 1].text("id")
+        if lastId == "" || lastId == cursor {
+            return Json { ok: true, items: all, truncated: false }
+        }
+        cursor = lastId
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    truncErr := listTruncatedError("Stripe", path, all.length, limit, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), items: [] }
+}
+
+// v2 link pagination (`next_page_url`, continues on empty pages until null/empty).
+export func stripeGetAllV2(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    limit := maxPages > 0 ? maxPages : maxListPages()
+    var all: Json[] = []
+    var q = query.kind() == "object" ? query : Json {}
+    q = q.set("limit", jsonValue(defaultPageSize()))
+    var pageUrl = apiBase() + appendStripeQuery(path, q)
+    var pages = 0
+    for pages < limit {
+        res := stripeRawRequest(ctx, httpService, "GET", pageUrl, path, "", "")
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Stripe", path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), items: [] }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+        pages = pages + 1
+        nextRaw := body.kind() == "object" ? body.text("next_page_url") : ""
+        if nextRaw == "" {
+            return Json { ok: true, items: all, truncated: false }
+        }
+        linkCheck := followableLink(nextRaw, pageUrl, "Stripe", path, [])
+        if !linkCheck.flag("ok") {
+            return Json { ok: false, status: 0, error: linkCheck.text("error"), items: [] }
+        }
+        pageUrl = linkCheck.text("url")
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    truncErr := listTruncatedError("Stripe", path, all.length, limit, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), items: [] }
+}
+
+export func keyMode(apiKey: string) string {
+    return testPattern("^(sk|rk)_live_", "", apiKey) ? "live" : "test"
+}
+
+export func dashboardUrl(apiKey: string, path: string) string {
+    clean := startsWith(path, "/") ? path : "/" + path
+    return keyMode(apiKey) == "live" ? dashboardBase() + clean : dashboardBase() + "/test" + clean
+}
+
+export func currencyExponent(currency: string) number {
+    c := toLower(trim(currency))
+    zeroDecimal := [
+        "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga",
+        "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf"
+    ]
+    if includes(zeroDecimal, c) { return 0 }
+    threeDecimal := ["bhd", "jod", "kwd", "omr", "tnd"]
+    if includes(threeDecimal, c) { return 3 }
+    return 2
+}
+
+export func fromMinor(amount: number, currency: string) number {
+    return amount / pow(10, currencyExponent(currency))
+}
+
+export func toMinor(amount: number, currency: string) number {
+    return round(amount * pow(10, currencyExponent(currency)))
+}
+
+export func formatMoney(amountMinor: number, currency: string) string {
+    exp := currencyExponent(currency)
+    val := fromMinor(amountMinor, currency)
+    return fixed(val, exp) + " " + toUpper(currency)
+}

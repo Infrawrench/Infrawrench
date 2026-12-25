@@ -1,0 +1,1368 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, contains, startsWith, indexOf, lastIndexOf, substring, len } from "std/str"
+import { floor, ceil, trunc, min, max, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { compareLabels } from "std/intl"
+import { dict, sorted, slice } from "std/collections"
+import {
+    externalIdOf,
+    formatBytes,
+    pathEncode,
+    requireListPage,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    apiBase,
+    vendor,
+    encodePath,
+    replicateRequest,
+    replicateGetPages,
+    deleteVersionRequest
+} from "./api"
+import {
+    formatNumber,
+    titleCase,
+    mapRunStatus,
+    renderReplicateDetail,
+    renderReplicateSidebar
+} from "./render"
+
+func maxPagesInventory() number { return 500 }
+func maxPagesVersions() number { return 100 }
+func maxPagesHistory() number { return 3 }
+func metricsWindowMs() number { return 86400000 }
+func maxPagesMetrics() number { return 20 }
+func metricsBuckets() number { return 48 }
+
+func nowIso() string {
+    return isoFromMillis(now())
+}
+
+func shortId(value: string) string {
+    return len(value) > 12 ? substring(value, 0, 12) + "…" : value
+}
+
+func extraMetrics(metrics: Json) string {
+    if metrics.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in metrics.keys() {
+        if key == "predict_time" || key == "total_time" { continue }
+        val := metrics.get(key)
+        if val.kind() != "number" { continue }
+        n := val.asNum()
+        if !finite(n) { continue }
+        formatted := n == floor(n) ? "" + n : fixed(n, 3)
+        parts.push(key + "=" + formatted)
+    }
+    return join(parts, " · ")
+}
+
+func firstOutputUrl(output: Json) string {
+    if output.kind() == "string" {
+        s := output.asText()
+        return startsWith(s, "http") ? s : ""
+    }
+    if output.kind() == "array" {
+        for entry in output.list() {
+            if entry.kind() == "string" && startsWith(entry.asText(), "http") {
+                return entry.asText()
+            }
+        }
+    }
+    return ""
+}
+
+func destinationOf(training: Json) string {
+    input := training.get("input")
+    if input.kind() != "object" { return "" }
+    dest := input.get("destination")
+    return dest.kind() == "string" ? dest.asText() : ""
+}
+
+func previewInput(input: Json) string {
+    if input.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in input.keys() {
+        val := input.get(key)
+        k := val.kind()
+        if k == "string" || k == "number" || k == "boolean" {
+            text := val.asText()
+            clipped := len(text) > 40 ? substring(text, 0, 37) + "…" : text
+            parts.push(key + "=" + clipped)
+        }
+        if parts.length >= 3 { break }
+    }
+    return join(parts, " · ")
+}
+
+func isOwnerName(ref: string) bool {
+    parts := split(ref, "/")
+    return parts.length == 2 && parts[0] != "" && parts[1] != ""
+}
+
+export func splitVersionRef(externalId: string) Json {
+    slash := lastIndexOf(externalId, "/")
+    if slash < 0 {
+        return Json { ok: false, error: "Replicate plugin: cannot parse model version id \"" + externalId + "\"" }
+    }
+    modelRef := substring(externalId, 0, slash)
+    versionId := substring(externalId, slash + 1, len(externalId))
+    if versionId == "" || !isOwnerName(modelRef) {
+        return Json { ok: false, error: "Replicate plugin: cannot parse model version id \"" + externalId + "\"" }
+    }
+    return Json { ok: true, modelRef, versionId }
+}
+
+func ownerNameOf(resourceId: string) Json {
+    ref := externalIdOf(resourceId)
+    if !isOwnerName(ref) {
+        return Json { ok: false, error: "Replicate plugin: cannot parse resource id \"" + resourceId + "\"" }
+    }
+    return Json { ok: true, ref }
+}
+
+func parseJsonStringArray(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    var out: string[] = []
+    for entry in parsed.list() {
+        if entry.kind() == "string" {
+            out.push(entry.asText())
+        }
+    }
+    return out
+}
+
+func clampInt(raw: string, minVal: number, maxVal: number, fallback: number) number {
+    n := parseNumber(raw)
+    if !finite(n) { return fallback }
+    t := trunc(n)
+    return max(minVal, min(maxVal, t))
+}
+
+func mapVersion(modelRef: string, version: Json, accountId: string, hasIsLatest: bool, isLatest: bool) Json {
+    id := version.text("id")
+    createdAt := version.text("created_at") != "" ? version.text("created_at") : nowIso()
+    externalId := modelRef + "/" + id
+    var fields = Json {
+        versionId: id,
+        model: modelRef,
+        createdAt
+    }
+    if version.text("cog_version") != "" {
+        fields = fields.set("cogVersion", jsonValue(version.text("cog_version")))
+    }
+    if hasIsLatest {
+        fields = fields.set("isLatest", jsonValue(isLatest))
+    }
+    return Json {
+        id: accountId + ":model-version:" + externalId,
+        pluginId: "replicate",
+        resourceTypeId: "model-version",
+        accountId,
+        displayName: modelRef + ":" + shortId(id),
+        fields,
+        resolvedOutputs: Json { versionId: id, versionRef: modelRef + ":" + id },
+        secretStates: [],
+        externalId,
+        parentResourceId: accountId + ":model:" + modelRef,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapPrediction(prediction: Json, accountId: string) Json {
+    pid := prediction.text("id")
+    createdAt := prediction.text("created_at") != "" ? prediction.text("created_at") : nowIso()
+    metrics := prediction.get("metrics")
+    preview := previewInput(prediction.get("input"))
+    modelName := prediction.text("model")
+    displayName := preview != ""
+        ? (modelName != "" ? modelName : shortId(pid)) + ": " + preview
+        : (modelName != "" ? modelName : "prediction") + " · " + shortId(pid)
+    outputUrl := firstOutputUrl(prediction.get("output"))
+    webUrl := prediction.get("urls").text("web")
+
+    var fields = Json {
+        predictionId: pid,
+        createdAt,
+        dataRemoved: prediction.flag("data_removed")
+    }
+    if prediction.text("status") != "" { fields = fields.set("status", jsonValue(prediction.text("status"))) }
+    if modelName != "" { fields = fields.set("model", jsonValue(modelName)) }
+    if prediction.text("version") != "" { fields = fields.set("version", jsonValue(prediction.text("version"))) }
+    if prediction.text("source") != "" { fields = fields.set("source", jsonValue(prediction.text("source"))) }
+    if prediction.text("deployment") != "" { fields = fields.set("deployment", jsonValue(prediction.text("deployment"))) }
+    if prediction.text("error") != "" { fields = fields.set("error", jsonValue(prediction.text("error"))) }
+    if metrics.get("predict_time").kind() == "number" {
+        fields = fields.set("predictTime", metrics.get("predict_time"))
+    }
+    if metrics.get("total_time").kind() == "number" {
+        fields = fields.set("totalTime", metrics.get("total_time"))
+    }
+    extra := extraMetrics(metrics)
+    if extra != "" { fields = fields.set("metrics", jsonValue(extra)) }
+    if prediction.text("started_at") != "" { fields = fields.set("startedAt", jsonValue(prediction.text("started_at"))) }
+    if prediction.text("completed_at") != "" { fields = fields.set("completedAt", jsonValue(prediction.text("completed_at"))) }
+    if prediction.text("deadline") != "" { fields = fields.set("deadline", jsonValue(prediction.text("deadline"))) }
+    if webUrl != "" { fields = fields.set("webUrl", jsonValue(webUrl)) }
+
+    updatedAt := prediction.text("completed_at") != ""
+        ? prediction.text("completed_at")
+        : (prediction.text("started_at") != "" ? prediction.text("started_at") : createdAt)
+
+    return Json {
+        id: accountId + ":prediction:" + pid,
+        pluginId: "replicate",
+        resourceTypeId: "prediction",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {
+            predictionId: pid,
+            outputUrl,
+            status: prediction.text("status"),
+            webUrl
+        },
+        secretStates: [],
+        externalId: pid,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapTraining(training: Json, accountId: string) Json {
+    tid := training.text("id")
+    createdAt := training.text("created_at") != "" ? training.text("created_at") : nowIso()
+    dest := destinationOf(training)
+    modelName := training.text("model")
+    displayName := dest != "" ? dest : (modelName != "" ? modelName : "training") + " · " + shortId(tid)
+
+    var fields = Json {
+        trainingId: tid,
+        createdAt
+    }
+    if training.text("status") != "" { fields = fields.set("status", jsonValue(training.text("status"))) }
+    if modelName != "" { fields = fields.set("model", jsonValue(modelName)) }
+    if training.text("version") != "" { fields = fields.set("version", jsonValue(training.text("version"))) }
+    if dest != "" { fields = fields.set("destination", jsonValue(dest)) }
+    if training.text("error") != "" { fields = fields.set("error", jsonValue(training.text("error"))) }
+    if training.get("metrics").get("predict_time").kind() == "number" {
+        fields = fields.set("predictTime", training.get("metrics").get("predict_time"))
+    }
+    if training.text("started_at") != "" { fields = fields.set("startedAt", jsonValue(training.text("started_at"))) }
+    if training.text("completed_at") != "" { fields = fields.set("completedAt", jsonValue(training.text("completed_at"))) }
+
+    updatedAt := training.text("completed_at") != ""
+        ? training.text("completed_at")
+        : (training.text("started_at") != "" ? training.text("started_at") : createdAt)
+
+    return Json {
+        id: accountId + ":training:" + tid,
+        pluginId: "replicate",
+        resourceTypeId: "training",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {
+            trainingId: tid,
+            destinationVersion: training.get("output").text("version"),
+            status: training.text("status")
+        },
+        secretStates: [],
+        externalId: tid,
+        createdAt,
+        updatedAt
+    }
+}
+
+func mapDeployment(deployment: Json, accountId: string) Json {
+    owner := deployment.text("owner")
+    name := deployment.text("name")
+    ref := owner + "/" + name
+    release := deployment.get("current_release")
+    cfg := release.get("configuration")
+    createdAt := release.text("created_at") != "" ? release.text("created_at") : nowIso()
+
+    var fields = Json { owner, name, createdAt }
+    if release.text("model") != "" { fields = fields.set("model", jsonValue(release.text("model"))) }
+    if release.text("version") != "" { fields = fields.set("version", jsonValue(release.text("version"))) }
+    if cfg.text("hardware") != "" { fields = fields.set("hardware", jsonValue(cfg.text("hardware"))) }
+    if cfg.get("min_instances").kind() == "number" { fields = fields.set("minInstances", cfg.get("min_instances")) }
+    if cfg.get("max_instances").kind() == "number" { fields = fields.set("maxInstances", cfg.get("max_instances")) }
+    if release.get("number").kind() == "number" { fields = fields.set("releaseNumber", release.get("number")) }
+    if release.get("created_by").text("username") != "" {
+        fields = fields.set("createdBy", jsonValue(release.get("created_by").text("username")))
+    }
+
+    return Json {
+        id: accountId + ":deployment:" + ref,
+        pluginId: "replicate",
+        resourceTypeId: "deployment",
+        accountId,
+        displayName: ref,
+        fields,
+        resolvedOutputs: Json {
+            deploymentRef: ref,
+            predictionsUrl: apiBase() + "/deployments/" + ref + "/predictions",
+            version: release.text("version")
+        },
+        secretStates: [],
+        externalId: ref,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapModel(model: Json, accountId: string) Json {
+    owner := model.text("owner")
+    name := model.text("name")
+    ref := owner + "/" + name
+    url := model.text("url") != "" ? model.text("url") : "https://replicate.com/" + ref
+    latest := model.get("latest_version")
+    createdAt := latest.text("created_at") != "" ? latest.text("created_at") : nowIso()
+
+    var fields = Json { owner, name, modelUrl: url }
+    if model.text("description") != "" { fields = fields.set("description", jsonValue(model.text("description"))) }
+    if model.text("visibility") != "" { fields = fields.set("visibility", jsonValue(model.text("visibility"))) }
+    if model.get("is_official").kind() == "boolean" { fields = fields.set("isOfficial", model.get("is_official")) }
+    if model.get("run_count").kind() == "number" { fields = fields.set("runCount", model.get("run_count")) }
+    if latest.text("id") != "" { fields = fields.set("latestVersion", jsonValue(latest.text("id"))) }
+    if latest.text("cog_version") != "" { fields = fields.set("cogVersion", jsonValue(latest.text("cog_version"))) }
+    if model.text("github_url") != "" { fields = fields.set("githubUrl", jsonValue(model.text("github_url"))) }
+    if model.text("paper_url") != "" { fields = fields.set("paperUrl", jsonValue(model.text("paper_url"))) }
+    if model.text("license_url") != "" { fields = fields.set("licenseUrl", jsonValue(model.text("license_url"))) }
+    if model.text("cover_image_url") != "" { fields = fields.set("coverImageUrl", jsonValue(model.text("cover_image_url"))) }
+
+    return Json {
+        id: accountId + ":model:" + ref,
+        pluginId: "replicate",
+        resourceTypeId: "model",
+        accountId,
+        displayName: ref,
+        fields,
+        resolvedOutputs: Json {
+            modelRef: ref,
+            latestVersion: latest.text("id"),
+            modelUrl: url
+        },
+        secretStates: [],
+        externalId: ref,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapCollection(collection: Json, accountId: string) Json {
+    slug := collection.text("slug")
+    name := collection.text("name") != "" ? collection.text("name") : slug
+    models := collection.rows("models")
+    createdAt := nowIso()
+    var fields = Json { slug, name }
+    if collection.text("description") != "" {
+        fields = fields.set("description", jsonValue(collection.text("description")))
+    }
+    if models.length > 0 {
+        var modelRefs: string[] = []
+        for m in models {
+            modelRefs.push(m.text("owner") + "/" + m.text("name"))
+        }
+        fields = fields.set("modelCount", jsonValue(models.length))
+        fields = fields.set("models", jsonValue(join(modelRefs, ", ")))
+    }
+    return Json {
+        id: accountId + ":collection:" + slug,
+        pluginId: "replicate",
+        resourceTypeId: "collection",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            slug,
+            collectionUrl: "https://replicate.com/collections/" + slug
+        },
+        secretStates: [],
+        externalId: slug,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapHardware(hardware: Json, accountId: string) Json {
+    sku := hardware.text("sku")
+    name := hardware.text("name") != "" ? hardware.text("name") : sku
+    createdAt := nowIso()
+    return Json {
+        id: accountId + ":hardware:" + sku,
+        pluginId: "replicate",
+        resourceTypeId: "hardware",
+        accountId,
+        displayName: name,
+        fields: Json { sku, name },
+        resolvedOutputs: Json { sku },
+        secretStates: [],
+        externalId: sku,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapFile(file: Json, accountId: string) Json {
+    fid := file.text("id")
+    createdAt := file.text("created_at") != "" ? file.text("created_at") : nowIso()
+    displayName := file.text("name") != "" ? file.text("name") : fid
+    var fields = Json { fileId: fid, createdAt }
+    if file.text("name") != "" { fields = fields.set("name", jsonValue(file.text("name"))) }
+    if file.text("content_type") != "" { fields = fields.set("contentType", jsonValue(file.text("content_type"))) }
+    if file.get("size").kind() == "number" { fields = fields.set("size", file.get("size")) }
+    sha := file.get("checksums").text("sha256")
+    if sha != "" { fields = fields.set("sha256", jsonValue(sha)) }
+    if file.text("expires_at") != "" { fields = fields.set("expiresAt", jsonValue(file.text("expires_at"))) }
+
+    return Json {
+        id: accountId + ":file:" + fid,
+        pluginId: "replicate",
+        resourceTypeId: "file",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {
+            fileId: fid,
+            fileUrl: file.get("urls").text("get")
+        },
+        secretStates: [],
+        externalId: fid,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func createReplicateClient(credentials: Json, types: Json[], services: HostServices) PluginClient | null {
+    apiToken := credentials.text("apiToken")
+    if apiToken == "" {
+        return null
+    }
+    conn := Json {
+        apiToken,
+        caCert: credentials.text("caCert")
+    }
+    http := httpOf(services)
+
+    var accountCached = false
+    var accountCache = Json {}
+
+    apiGet := (path: string, query: Json) => {
+        return replicateRequest(conn, http, "GET", path, query, jsonValue(null), "json", "application/json")
+    }
+
+    apiPost := (path: string, body: Json) => {
+        return replicateRequest(conn, http, "POST", path, Json {}, body, "json", "application/json")
+    }
+
+    apiPatch := (path: string, body: Json) => {
+        return replicateRequest(conn, http, "PATCH", path, Json {}, body, "json", "application/json")
+    }
+
+    apiDelete := (path: string) => {
+        return replicateRequest(conn, http, "DELETE", path, Json {}, jsonValue(null), "json", "application/json")
+    }
+
+    apiGetText := (path: string) => {
+        return replicateRequest(conn, http, "GET", path, Json {}, jsonValue(null), "text", "text/plain, */*")
+    }
+
+    fetchAccount := () => {
+        if accountCached { return Json { ok: true, account: accountCache } }
+        res := apiGet("/account", Json {})
+        if !res.flag("ok") { return res }
+        accountCache = res.get("body")
+        accountCached = true
+        return Json { ok: true, account: accountCache }
+    }
+
+    recentPredictions := () => {
+        return replicateGetPages(conn, http, "/predictions", Json {}, maxPagesHistory(), true)
+    }
+
+    recentTrainings := () => {
+        return replicateGetPages(conn, http, "/trainings", Json {}, maxPagesHistory(), true)
+    }
+
+    listAccountModels := (accountId: string) => {
+        accRes := fetchAccount()
+        username := accRes.flag("ok") ? accRes.get("account").text("username") : ""
+
+        depRes := replicateGetPages(conn, http, "/deployments", Json {}, maxPagesInventory(), false)
+        if !depRes.flag("ok") { return depRes }
+        trRes := recentTrainings()
+        if !trRes.flag("ok") { return trRes }
+        prRes := recentPredictions()
+        if !prRes.flag("ok") { return prRes }
+
+        refs := dict<string>()
+        remember := (ref: string, ver: string) => {
+            if ref == "" || !contains(ref, "/") { return }
+            usable := ver != "" && ver != "hidden" ? ver : ""
+            if !refs.has(ref) || (refs.getOr(ref, "") == "" && usable != "") {
+                refs.put(ref, usable)
+            }
+        }
+
+        for dep in depRes.rows("items") {
+            rel := dep.get("current_release")
+            remember(rel.text("model"), rel.text("version"))
+        }
+        for tr in trRes.rows("items") {
+            remember(tr.text("model"), tr.text("version"))
+            remember(destinationOf(tr), tr.get("output").text("version"))
+        }
+        for pr in prRes.rows("items") {
+            remember(pr.text("model"), pr.text("version"))
+        }
+
+        prefix := accountId + ":model:" + (username != "" ? username + "/" : "")
+        reportUnreadListPart(Json { idPrefixes: [prefix] })
+
+        ownedPrefix := username != "" ? username + "/" : ""
+        orderedRefs := sorted(refs.keys(), (a: string, b: string) => {
+            aOwned := ownedPrefix != "" && startsWith(a, ownedPrefix) ? 0 : 1
+            bOwned := ownedPrefix != "" && startsWith(b, ownedPrefix) ? 0 : 1
+            if aOwned != bOwned { return aOwned - bOwned }
+            return compareLabels(a, b)
+        })
+
+        var out: Json[] = []
+        for ref in orderedRefs {
+            parts := split(ref, "/")
+            owner := parts.length > 0 ? parts[0] : ""
+            name := parts.length > 1 ? parts[1] : ""
+            ver := refs.getOr(ref, "")
+            var modelObj = Json { owner, name }
+            if ver != "" {
+                modelObj = modelObj.set("latest_version", Json { id: ver })
+            }
+            out.push(mapModel(modelObj, accountId))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listOwnedModelVersions := (accountId: string) => {
+        accRes := fetchAccount()
+        if !accRes.flag("ok") { return accRes }
+        username := accRes.get("account").text("username")
+        if username == "" {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Replicate plugin: GET /account answered with no username, so which models this account owns is unknown"
+            }
+        }
+        modelsRes := listAccountModels(accountId)
+        if !modelsRes.flag("ok") { return modelsRes }
+        reportUnreadListPart(Json { idPrefixes: [accountId + ":model-version:" + username + "/"] })
+
+        var out: Json[] = []
+        for model in modelsRes.rows("items") {
+            if model.get("fields").text("owner") != username { continue }
+            ref := model.text("externalId")
+            verRes := replicateGetPages(conn, http, "/models/" + encodePath(ref) + "/versions", Json {}, maxPagesVersions(), false)
+            if !verRes.flag("ok") {
+                if verRes.num("status") == 404 { continue }
+                return verRes
+            }
+            versions := verRes.rows("items")
+            var idx = 0
+            for v in versions {
+                out.push(mapVersion(ref, v, accountId, true, idx == 0))
+                idx = idx + 1
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "prediction" {
+            res := recentPredictions()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapPrediction(p, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "training" {
+            res := recentTrainings()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapTraining(t, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "deployment" {
+            res := replicateGetPages(conn, http, "/deployments", Json {}, maxPagesInventory(), false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDeployment(d, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "collection" {
+            res := replicateGetPages(conn, http, "/collections", Json {}, maxPagesInventory(), false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.rows("items") { out.push(mapCollection(c, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "hardware" {
+            res := apiGet("/hardware", Json {})
+            if !res.flag("ok") { return res }
+            checked := requireListPage(res.get("body"), vendor(), "/hardware", "")
+            if !checked.flag("ok") { return Json { ok: false, status: 0, error: checked.text("error") } }
+            var out: Json[] = []
+            for h in checked.rows("items") { out.push(mapHardware(h, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "file" {
+            res := replicateGetPages(conn, http, "/files", Json {}, maxPagesInventory(), false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for f in res.rows("items") { out.push(mapFile(f, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "model" {
+            return listAccountModels(accountId)
+        }
+        if typeId == "model-version" {
+            return listOwnedModelVersions(accountId)
+        }
+        return Json { ok: false, status: 0, error: "Replicate plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == "prediction" {
+            res := apiGet("/predictions/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapPrediction(res.get("body"), accountId) }
+        }
+        if typeId == "training" {
+            res := apiGet("/trainings/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapTraining(res.get("body"), accountId) }
+        }
+        if typeId == "deployment" {
+            res := apiGet("/deployments/" + encodePath(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDeployment(res.get("body"), accountId) }
+        }
+        if typeId == "model" {
+            res := apiGet("/models/" + encodePath(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapModel(res.get("body"), accountId) }
+        }
+        if typeId == "collection" {
+            res := apiGet("/collections/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapCollection(res.get("body"), accountId) }
+        }
+        if typeId == "file" {
+            res := apiGet("/files/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapFile(res.get("body"), accountId) }
+        }
+        if typeId == "model-version" {
+            sp := splitVersionRef(ext)
+            if !sp.flag("ok") { return sp }
+            modelRef := sp.text("modelRef")
+            versionId := sp.text("versionId")
+            res := apiGet("/models/" + encodePath(modelRef) + "/versions/" + pathEncode(versionId), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapVersion(modelRef, res.get("body"), accountId, false, false) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Replicate plugin: resource " + typeId + "/" + ext + " not found" }
+    }
+
+    hardwareOptions := () => {
+        var opts: Json[] = []
+        res := apiGet("/hardware", Json {})
+        if !res.flag("ok") { return opts }
+        body := res.get("body")
+        if body.kind() != "array" { return opts }
+        for entry in body.list() {
+            sku := entry.text("sku")
+            if sku == "" { continue }
+            label := entry.text("name") != "" ? entry.text("name") : sku
+            opts.push(Json { id: sku, label })
+        }
+        return opts
+    }
+
+    latestVersionOf := (modelRef: string) => {
+        res := apiGet("/models/" + encodePath(modelRef), Json {})
+        if !res.flag("ok") { return res }
+        ver := res.get("body").get("latest_version").text("id")
+        if ver == "" {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Replicate plugin: " + modelRef + " has no published version; pick a version explicitly"
+            }
+        }
+        return Json { ok: true, version: ver }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported PluginClient capabilities & methods
+    // -------------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        if typeId != "model" {
+            return ClientReply.Err("Replicate plugin: describe not supported for type \"" + typeId + "\"", 0)
+        }
+        ref := externalIdOf(resourceId)
+        res := apiGetText("/models/" + encodePath(ref) + "/readme")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        readme := trim(res.text("body"))
+        return ClientReply.Ok(jsonValue(readme != "" ? readme : "This model has no README."))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            outputs := res.get("item").get("resolvedOutputs")
+            val := outputs.get(outputKey)
+            if val.exists() {
+                return ClientReply.Ok(jsonValue(val.asText()))
+            }
+            return ClientReply.Err("Replicate plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "deployment" {
+                opts := hardwareOptions()
+                var hwField = Json {
+                    key: "hardware",
+                    label: "Hardware",
+                    kind: "select",
+                    required: true,
+                    description: "GPU/CPU class each instance runs on.",
+                    options: opts
+                }
+                if opts.length > 0 {
+                    hwField = hwField.set("defaultValue", jsonValue(opts[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Deployment Name",
+                            kind: "text",
+                            required: true,
+                            description: "Lowercase name for the deployment, unique within your account. It becomes the second half of the `owner/name` reference you call.",
+                            placeholder: "my-app-sdxl"
+                        },
+                        Json {
+                            key: "model",
+                            label: "Model",
+                            kind: "resource-picker",
+                            required: true,
+                            description: "The model this deployment serves.",
+                            associationSources: [Json { pluginId: "replicate", resourceTypeId: "model", outputKey: "modelRef" }]
+                        },
+                        Json {
+                            key: "version",
+                            label: "Version",
+                            kind: "text",
+                            required: false,
+                            description: "Model version to pin. Leave blank to deploy whatever the model's latest version is at creation time.",
+                            placeholder: "latest"
+                        },
+                        hwField,
+                        Json {
+                            key: "min_instances",
+                            label: "Minimum Instances",
+                            kind: "number",
+                            required: true,
+                            description: "Instances kept warm at all times. 0 scales to zero between requests (cheaper, but the first request pays a cold start).",
+                            defaultValue: "0",
+                            minValue: 0,
+                            maxValue: 5,
+                            stepValue: 1
+                        },
+                        Json {
+                            key: "max_instances",
+                            label: "Maximum Instances",
+                            kind: "number",
+                            required: true,
+                            description: "Upper bound on autoscaling.",
+                            defaultValue: "1",
+                            minValue: 0,
+                            maxValue: 20,
+                            stepValue: 1
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "model" {
+                opts := hardwareOptions()
+                accRes := fetchAccount()
+                username := accRes.flag("ok") ? accRes.get("account").text("username") : ""
+                var ownerField = Json {
+                    key: "owner",
+                    label: "Owner",
+                    kind: "text",
+                    required: true,
+                    hidden: true,
+                    description: "The account that owns the model. Replicate only accepts the token's own."
+                }
+                if username != "" { ownerField = ownerField.set("defaultValue", jsonValue(username)) }
+
+                var defaultHw = ""
+                for opt in opts {
+                    if opt.text("id") == "cpu" {
+                        defaultHw = "cpu"
+                        break
+                    }
+                }
+                if defaultHw == "" && opts.length > 0 { defaultHw = opts[0].text("id") }
+                var hwField = Json {
+                    key: "hardware",
+                    label: "Hardware",
+                    kind: "select",
+                    required: true,
+                    description: "Hardware the model runs on when it is called directly.",
+                    options: opts
+                }
+                if defaultHw != "" { hwField = hwField.set("defaultValue", jsonValue(defaultHw)) }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        ownerField,
+                        Json {
+                            key: "name",
+                            label: "Model Name",
+                            kind: "text",
+                            required: true,
+                            description: "Lowercase name, unique among this account's models. It becomes the second half of the `owner/name` reference.",
+                            placeholder: "hot-dog-detector"
+                        },
+                        Json {
+                            key: "visibility",
+                            label: "Visibility",
+                            kind: "select",
+                            required: true,
+                            description: "Public models can be viewed and run by anyone. Private models are visible only to this account, and only private models can be deleted later.",
+                            options: [
+                                Json { id: "private", label: "Private" },
+                                Json { id: "public", label: "Public" }
+                            ],
+                            defaultValue: "private"
+                        },
+                        hwField,
+                        Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "Detect hot dogs in images" },
+                        Json { key: "github_url", label: "GitHub URL", kind: "text", required: false, placeholder: "https://github.com/acme/hot-dog-detector" },
+                        Json { key: "paper_url", label: "Paper URL", kind: "text", required: false, placeholder: "https://arxiv.org/abs/2504.17639" },
+                        Json { key: "license_url", label: "License URL", kind: "text", required: false },
+                        Json {
+                            key: "cover_image_url",
+                            label: "Cover Image URL",
+                            kind: "text",
+                            required: false,
+                            description: "An image file shown on the model page."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "training" {
+                modelSource := [Json { pluginId: "replicate", resourceTypeId: "model", outputKey: "modelRef" }]
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "model",
+                            label: "Trainer Model",
+                            kind: "resource-picker",
+                            required: true,
+                            description: "The trainable model whose `train()` function runs.",
+                            associationSources: modelSource
+                        },
+                        Json {
+                            key: "version",
+                            label: "Trainer Version",
+                            kind: "text",
+                            required: false,
+                            description: "Version of the trainer to run. Leave blank to use the trainer's latest version.",
+                            placeholder: "latest"
+                        },
+                        Json {
+                            key: "destination",
+                            label: "Destination Model",
+                            kind: "resource-picker",
+                            required: true,
+                            description: "Model the trained weights are pushed to as a new version. It must already exist and belong to this account; create one from the Models list first.",
+                            associationSources: modelSource
+                        },
+                        Json {
+                            key: "input",
+                            label: "Training Input",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: true,
+                            description: "JSON object passed to the trainer's `train()` function. The accepted keys are listed on the trainer's model page.",
+                            defaultValue: "{\n  \n}"
+                        },
+                        Json {
+                            key: "webhook",
+                            label: "Webhook URL",
+                            kind: "text",
+                            required: false,
+                            description: "HTTPS URL Replicate POSTs the training object to as it progresses.",
+                            placeholder: "https://example.com/replicate-webhook"
+                        },
+                        Json {
+                            key: "webhook_events_filter",
+                            label: "Webhook Events",
+                            kind: "policy-picker",
+                            required: false,
+                            description: "Which events trigger the webhook. Leave empty for Replicate's default (output and completed).",
+                            showWhen: Json { fieldKey: "webhook", fieldValuesNot: [""] },
+                            policies: [
+                                Json { id: "start", label: "Start", description: "Immediately when the training starts" },
+                                Json { id: "output", label: "Output", description: "Each time the training emits output" },
+                                Json { id: "logs", label: "Logs", description: "Each time the training writes logs" },
+                                Json { id: "completed", label: "Completed", description: "When the training succeeds, fails or is canceled" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Replicate plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "deployment" {
+                modelRef := trim(fields.text("model"))
+                if !contains(modelRef, "/") {
+                    return ClientReply.Err("Replicate plugin: model must be an `owner/name` reference", 0)
+                }
+                var version = trim(fields.text("version"))
+                if version == "" || version == "latest" {
+                    vRes := latestVersionOf(modelRef)
+                    if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                    version = vRes.text("version")
+                }
+                res := apiPost("/deployments", Json {
+                    name: fields.text("name"),
+                    model: modelRef,
+                    version,
+                    hardware: fields.text("hardware"),
+                    min_instances: clampInt(fields.text("min_instances"), 0, 5, 0),
+                    max_instances: clampInt(fields.text("max_instances"), 0, 20, 1)
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDeployment(res.get("body"), accountId))
+            }
+
+            if typeId == "model" {
+                var owner = trim(fields.text("owner"))
+                if owner == "" {
+                    accRes := fetchAccount()
+                    if !accRes.flag("ok") { return ClientReply.Err(accRes.text("error"), accRes.num("status")) }
+                    owner = accRes.get("account").text("username")
+                }
+                name := trim(fields.text("name"))
+                if owner == "" || name == "" {
+                    return ClientReply.Err("Replicate plugin: a model needs an owner and a name", 0)
+                }
+                vis := fields.text("visibility") == "public" ? "public" : "private"
+                hw := fields.text("hardware") != "" ? fields.text("hardware") : "cpu"
+                var body = Json { owner, name, visibility: vis, hardware: hw }
+                for k in ["description", "github_url", "paper_url", "license_url", "cover_image_url"] {
+                    v := trim(fields.text(k))
+                    if v != "" { body = body.set(k, jsonValue(v)) }
+                }
+                res := apiPost("/models", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapModel(res.get("body"), accountId))
+            }
+
+            if typeId == "training" {
+                modelRef := trim(fields.text("model"))
+                dest := trim(fields.text("destination"))
+                if !contains(modelRef, "/") || !contains(dest, "/") {
+                    return ClientReply.Err("Replicate plugin: trainer and destination must be `owner/name` references", 0)
+                }
+                rawInput := trim(fields.text("input"))
+                parsedInput := readJson(rawInput != "" ? rawInput : "{}")
+                if parsedInput.kind() != "object" {
+                    return ClientReply.Err("Replicate plugin: training input must be a JSON object", 0)
+                }
+                var version = trim(fields.text("version"))
+                if version == "" || version == "latest" {
+                    vRes := latestVersionOf(modelRef)
+                    if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                    version = vRes.text("version")
+                }
+                webhook := trim(fields.text("webhook"))
+                events := webhook != "" ? parseJsonStringArray(fields.text("webhook_events_filter")) : []
+                var body = Json { destination: dest, input: parsedInput }
+                if webhook != "" { body = body.set("webhook", jsonValue(webhook)) }
+                if events.length > 0 { body = body.set("webhook_events_filter", jsonValue(events)) }
+                res := apiPost("/models/" + encodePath(modelRef) + "/versions/" + pathEncode(version) + "/trainings", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapTraining(res.get("body"), accountId))
+            }
+
+            return ClientReply.Err("Replicate plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            refCheck := ownerNameOf(resourceId)
+            if !refCheck.flag("ok") { return ClientReply.Err(refCheck.text("error"), 0) }
+            ref := refCheck.text("ref")
+
+            if typeId == "model" {
+                var body = Json {}
+                if fields.get("description").present() { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+                if fields.get("githubUrl").present() { body = body.set("github_url", jsonValue(trim(fields.text("githubUrl")))) }
+                if fields.get("paperUrl").present() { body = body.set("paper_url", jsonValue(trim(fields.text("paperUrl")))) }
+                if fields.get("licenseUrl").present() { body = body.set("license_url", jsonValue(trim(fields.text("licenseUrl")))) }
+                if fields.get("weightsUrl").present() { body = body.set("weights_url", jsonValue(trim(fields.text("weightsUrl")))) }
+                if body.keys().length == 0 {
+                    cur := getResourceInternal(typeId, resourceId, accountId)
+                    if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+                    return ClientReply.Ok(cur.get("item"))
+                }
+                res := apiPatch("/models/" + encodePath(ref), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapModel(res.get("body"), accountId))
+            }
+
+            if typeId == "deployment" {
+                var body = Json {}
+                if fields.text("version") != "" { body = body.set("version", jsonValue(fields.text("version"))) }
+                if fields.text("hardware") != "" { body = body.set("hardware", jsonValue(fields.text("hardware"))) }
+                if fields.get("minInstances").present() {
+                    body = body.set("min_instances", jsonValue(clampInt(fields.text("minInstances"), 0, 5, 0)))
+                }
+                if fields.get("maxInstances").present() {
+                    body = body.set("max_instances", jsonValue(clampInt(fields.text("maxInstances"), 0, 20, 1)))
+                }
+                if body.keys().length == 0 {
+                    cur := getResourceInternal(typeId, resourceId, accountId)
+                    if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+                    return ClientReply.Ok(cur.get("item"))
+                }
+                res := apiPatch("/deployments/" + encodePath(ref), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDeployment(res.get("body"), accountId))
+            }
+
+            return ClientReply.Err("Replicate plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            if ext == "" {
+                return ClientReply.Err("Replicate plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+            }
+            if typeId == "deployment" {
+                refCheck := ownerNameOf(resourceId)
+                if !refCheck.flag("ok") { return ClientReply.Err(refCheck.text("error"), 0) }
+                res := apiDelete("/deployments/" + encodePath(refCheck.text("ref")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "file" {
+                res := apiDelete("/files/" + pathEncode(ext))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "model" {
+                refCheck := ownerNameOf(resourceId)
+                if !refCheck.flag("ok") { return ClientReply.Err(refCheck.text("error"), 0) }
+                res := apiDelete("/models/" + encodePath(refCheck.text("ref")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "model-version" {
+                sp := splitVersionRef(ext)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := deleteVersionRequest(conn, http, "/models/" + encodePath(sp.text("modelRef")) + "/versions/" + pathEncode(sp.text("versionId")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Replicate plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            ext := pathEncode(externalIdOf(resourceId))
+            var rawLogs = ""
+            if typeId == "prediction" {
+                res := apiGet("/predictions/" + ext, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                rawLogs = res.get("body").text("logs")
+            } else if typeId == "training" {
+                res := apiGet("/trainings/" + ext, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                rawLogs = res.get("body").text("logs")
+            } else {
+                return ClientReply.Err("Replicate plugin: logs not supported for type \"" + typeId + "\"", 0)
+            }
+            var lines = split(rawLogs, "\n")
+            if lines.length > 0 && lines[lines.length - 1] == "" {
+                lines = slice(lines, 0, lines.length - 1)
+            }
+            tail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 0
+            if tail > 0 && lines.length > tail {
+                lines = slice(lines, lines.length - tail, lines.length)
+            }
+            var text = ""
+            for line in lines {
+                text = text + line + "\n"
+            }
+            return ClientReply.Ok(Json { text, containers: [], activeContainer: "" })
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resId = resource.text("id")
+            if resId == "" { resId = resource.text("resourceId") }
+            var ext = resource.text("externalId")
+            if ext == "" { ext = externalIdOf(resId) }
+            if actionId != "cancel" {
+                return ClientReply.Err("Replicate plugin: unknown action \"" + actionId + "\"", 0)
+            }
+            if ext == "" {
+                return ClientReply.Err("Replicate plugin: cannot parse resource id \"" + resId + "\"", 0)
+            }
+            if typeId == "prediction" {
+                res := apiPost("/predictions/" + pathEncode(ext) + "/cancel", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "training" {
+                res := apiPost("/trainings/" + pathEncode(ext) + "/cancel", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Replicate plugin: cancel not supported for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var resourceTypeId = opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+            res := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            fields := res.get("item").get("fields")
+            var stats: Json[] = []
+
+            if resourceTypeId == "prediction" || resourceTypeId == "training" {
+                mapped := mapRunStatus(fields.text("status"))
+                st := mapped.text("status")
+                variant := st == "healthy" ? "status-healthy"
+                    : (st == "error" ? "status-error"
+                    : (st == "degraded" ? "status-degraded" : "default"))
+                stats.push(Json { label: "Status", value: mapped.text("label"), variant })
+                if fields.get("predictTime").kind() == "number" {
+                    stats.push(Json {
+                        label: resourceTypeId == "training" ? "Train Time" : "Predict Time",
+                        value: fixed(fields.num("predictTime"), 2) + "s"
+                    })
+                }
+                if fields.get("totalTime").kind() == "number" {
+                    stats.push(Json { label: "Total Time", value: fixed(fields.num("totalTime"), 2) + "s" })
+                }
+                if fields.text("model") != "" {
+                    stats.push(Json { label: "Model", value: fields.text("model") })
+                }
+            } else if resourceTypeId == "deployment" {
+                if fields.text("hardware") != "" {
+                    stats.push(Json { label: "Hardware", value: fields.text("hardware") })
+                }
+                minInst := fields.get("minInstances").kind() == "number" ? fields.num("minInstances") : 0
+                maxInst := fields.get("maxInstances").kind() == "number" ? fields.num("maxInstances") : 0
+                stats.push(Json {
+                    label: "Instances",
+                    value: "" + minInst + " – " + maxInst,
+                    variant: minInst > 0 ? "status-healthy" : "default"
+                })
+                if fields.get("releaseNumber").kind() == "number" {
+                    stats.push(Json { label: "Release", value: "#" + fields.num("releaseNumber") })
+                }
+            } else if resourceTypeId == "model" {
+                if fields.get("runCount").kind() == "number" {
+                    stats.push(Json { label: "Runs", value: formatNumber(fields.num("runCount")) })
+                }
+                if fields.text("visibility") != "" {
+                    stats.push(Json { label: "Visibility", value: titleCase(fields.text("visibility")) })
+                }
+            } else if resourceTypeId == "file" {
+                if fields.get("size").kind() == "number" {
+                    stats.push(Json { label: "Size", value: formatBytes(fields.num("size")) })
+                }
+                if fields.text("expiresAt") != "" {
+                    stats.push(Json { label: "Expires", value: fields.text("expiresAt") })
+                }
+            } else if resourceTypeId == "model-version" {
+                if fields.text("cogVersion") != "" {
+                    stats.push(Json { label: "Cog", value: fields.text("cogVersion") })
+                }
+                if fields.text("createdAt") != "" {
+                    stats.push(Json { label: "Created", value: fields.text("createdAt") })
+                }
+            } else if resourceTypeId == "collection" {
+                if fields.get("modelCount").kind() == "number" {
+                    stats.push(Json { label: "Models", value: "" + fields.num("modelCount") })
+                }
+            }
+
+            return ClientReply.Ok(jsonValue(stats))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var resourceTypeId = opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "deployment" && resourceTypeId != "model" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            ref := externalIdOf(resourceId)
+            if ref == "" { return ClientReply.Ok(jsonValue([])) }
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            var startMs = timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - metricsWindowMs()
+
+            query := Json {
+                created_after: isoFromMillis(startMs),
+                created_before: isoFromMillis(endMs)
+            }
+            pRes := replicateGetPages(conn, http, "/predictions", query, maxPagesMetrics(), true)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            predictions := pRes.rows("items")
+            if pRes.flag("truncated") && predictions.length > 0 {
+                oldest := isoMillis(predictions[predictions.length - 1].text("created_at"))
+                if finite(oldest) && oldest > startMs { startMs = oldest }
+            }
+
+            slashIdx := indexOf(ref, "/")
+            bareName := slashIdx >= 0 ? substring(ref, slashIdx + 1, len(ref)) : ref
+
+            bucketMs := max(300000, ceil((endMs - startMs) / metricsBuckets()))
+            firstBucket := floor(startMs / bucketMs) * bucketMs
+            var numBuckets = 0
+            var tCur = firstBucket
+            for tCur < endMs {
+                numBuckets = numBuckets + 1
+                tCur = tCur + bucketMs
+            }
+
+            counts := dict<number>()
+            faileds := dict<number>()
+            predictSums := dict<number>()
+            predictNs := dict<number>()
+            queueSums := dict<number>()
+            queueNs := dict<number>()
+
+            for p in predictions {
+                var matched = false
+                if resourceTypeId == "model" {
+                    matched = p.text("model") == ref
+                } else {
+                    dep := p.text("deployment")
+                    matched = dep != "" && (dep == ref || dep == bareName)
+                }
+                if !matched { continue }
+                created := isoMillis(p.text("created_at"))
+                if !finite(created) || created < startMs || created >= endMs { continue }
+                bIdx := floor((created - firstBucket) / bucketMs)
+                if bIdx < 0 || bIdx >= numBuckets { continue }
+                bKey := "" + bIdx
+                counts.put(bKey, counts.getOr(bKey, 0) + 1)
+                if p.text("status") == "failed" {
+                    faileds.put(bKey, faileds.getOr(bKey, 0) + 1)
+                }
+                ptVal := p.get("metrics").get("predict_time")
+                if ptVal.kind() == "number" && finite(ptVal.asNum()) {
+                    predictSums.put(bKey, predictSums.getOr(bKey, 0) + ptVal.asNum())
+                    predictNs.put(bKey, predictNs.getOr(bKey, 0) + 1)
+                }
+                started := isoMillis(p.text("started_at"))
+                if finite(started) && started >= created {
+                    queueSums.put(bKey, queueSums.getOr(bKey, 0) + (started - created) / 1000)
+                    queueNs.put(bKey, queueNs.getOr(bKey, 0) + 1)
+                }
+            }
+
+            var countPts: Json[] = []
+            var failPts: Json[] = []
+            var predPts: Json[] = []
+            var queuePts: Json[] = []
+            var idx = 0
+            for idx < numBuckets {
+                bKey := "" + idx
+                pointTime := firstBucket + idx * bucketMs
+                countPts.push(Json { timestamp: pointTime, value: counts.getOr(bKey, 0) })
+                failPts.push(Json { timestamp: pointTime, value: faileds.getOr(bKey, 0) })
+                pN := predictNs.getOr(bKey, 0)
+                if pN > 0 {
+                    predPts.push(Json { timestamp: pointTime, value: predictSums.getOr(bKey, 0) / pN })
+                }
+                qN := queueNs.getOr(bKey, 0)
+                if qN > 0 {
+                    queuePts.push(Json { timestamp: pointTime, value: queueSums.getOr(bKey, 0) / qN })
+                }
+                idx = idx + 1
+            }
+
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Predictions", unit: "count", points: countPts },
+                Json { label: "Failed predictions", unit: "count", points: failPts },
+                Json { label: "Avg predict time", unit: "s", points: predPts },
+                Json { label: "Avg queue time", unit: "s", points: queuePts }
+            ]))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderReplicateDetail(resource, types)),
+
+        renderSidebarItem: (resource: Json) => renderReplicateSidebar(resource),
+
+        capabilities
+    }
+}

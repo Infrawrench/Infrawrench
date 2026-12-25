@@ -1,0 +1,80 @@
+import { jsonField, jsonSet } from "std/json"
+import { trim } from "std/str"
+import { setText } from "../services/form"
+
+func warning(row: string, kind: string) string {
+    field := jsonField(row,"field")
+    source := jsonField(row,"displayName")
+    sourceKind := jsonField(row,"kind")
+    if kind == "rotate" {
+        impact := sourceKind == "output" ? ", and every resource that references it is updated with it" : ""
+        return "Issues a new value for " + field + " on " + source + impact + ". Anything outside Infrawrench that uses the old value stops working."
+    }
+    if kind == "replace" {
+        return "Rotate it at the provider first, then paste the new value for " + field + ". It is pushed to the provider when the plugin supports it, then stored encrypted."
+    }
+    if sourceKind == "account" { return "Update the account's credentials with the new token first; Infrawrench checks that the stored one changed." }
+    return "Record that the credential was rotated at the provider."
+}
+
+func payload(kind: string, fields: string, value: string) string {
+    var body = jsonSet("{}","resolveUpstream",jsonField(fields,"close") == "false" ? "false" : "true")
+    if kind == "replace" { return setText(body,"value",value) }
+    if kind == "dismiss" {
+        reason := jsonField(fields,"reason")
+        body = setText(body,"reason",reason == "" ? "false-positive" : reason)
+        comment := trim(jsonField(fields,"comment"))
+        if comment != "" { body = setText(body,"comment",comment) }
+    }
+    return body
+}
+
+export func LeakForm(row: string, kind: string, busy: bool, fields: string, secret: string,
+    update: (data: string) => void, replace: (value: string) => void, cancel: () => void,
+    apply: (action: string, body: string) => void) {
+    label := kind == "dismiss" ? "Dismiss" : (kind == "mark" ? "Mark rotated" : "Rotate now")
+    scanner := jsonField(row,"scanner")
+    upstream := kind == "dismiss" ? "Also close the alert on " + scanner : "Close the alert on " + scanner + " as revoked"
+    input := "rounded-md border border-border bg-surface px-2 py-1 text-xs"
+    reason := jsonField(fields,"reason")
+    return (
+        <div class="mt-3 rounded-lg border border-border bg-surface-raised p-3 text-xs flex flex-col gap-2">
+            {kind == "dismiss" ? (
+                <div class="flex items-center flex-wrap gap-2">
+                    <select ariaLabel="Reason" id="leak-reason" disabled={busy} class={input} value={reason == "" ? "false-positive" : reason}
+                        onChange={(value: string) => { update(setText(fields,"reason",value)) }}>
+                        <option value="false-positive">False positive</option>
+                        <option value="used-in-tests">Used in tests</option>
+                        <option value="wont-fix">{"Won't fix"}</option>
+                    </select>
+                    <input ariaLabel="Note (optional)" id="leak-note" value={jsonField(fields,"comment")} maxLength={500} readOnly={busy}
+                        class={input + " flex-1 min-w-40"} placeholder="Note (optional)" onInput={(value: string) => { update(setText(fields,"comment",value)) }} />
+                </div>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <p class="whitespace-normal">{warning(row,kind)}</p>
+                    {kind == "replace" ? (
+                        <input type="password" id="leak-value" ariaLabel="New value" autoComplete="off" spellCheck="false" readOnly={busy}
+                            value={secret} onInput={replace} class={input + " w-full font-mono"} />
+                    ) : null}
+                </div>
+            )}
+            {jsonField(row,"canResolve") == "true" ? (
+                <label class="flex gap-2 items-center">
+                    <input id="leak-upstream" ariaLabel={upstream} type="checkbox" class="size-[13px]" disabled={busy} checked={jsonField(fields,"close") != "false"}
+                        onChange={(value: bool) => { update(jsonSet(fields,"close",value ? "true" : "false")) }} />
+                    <span>{upstream}</span>
+                </label>
+            ) : null}
+            <div class="flex gap-2">
+                <button disabled={busy || (kind == "replace" && trim(secret) == "")} class="px-2.5 py-1 rounded-lg bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50"
+                    onClick={() => {
+                        body := payload(kind,fields,secret)
+                        replace("")
+                        apply(kind == "mark" ? "mark-rotated" : (kind == "replace" ? "rotate" : kind),body)
+                    }}>{busy ? "Working…" : label}</button>
+                <button class="px-2.5 py-1 text-on-surface-tertiary hover:text-on-surface-secondary" onClick={cancel}>Cancel</button>
+            </div>
+        </div>
+    )
+}

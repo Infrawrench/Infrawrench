@@ -1,0 +1,83 @@
+import { jsonValue } from "std/json"
+import { max, round } from "std/math"
+
+func pricingDocsUrl() string {
+    return "https://docs.boat.dev/pricing"
+}
+
+func windowQuota(id: string, name: string, window: Json) Json {
+    if window.kind() != "object" || window.get("limit").kind() != "number" {
+        return jsonValue(null)
+    }
+    limit := window.num("limit")
+    if limit <= 0 { return jsonValue(null) }
+    used := window.get("used").kind() == "number" ? window.num("used") : 0
+    return Json {
+        id,
+        service: "sandboxes",
+        name,
+        limit,
+        used,
+        unit: "starts",
+        adjustable: true,
+        docsUrl: pricingDocsUrl()
+    }
+}
+
+export func quotasFrom(limits: Json, allowance: Json) Json[] {
+    var out: Json[] = []
+    if limits.kind() == "object" {
+        if limits.get("maxActiveSandboxes").kind() == "number" && limits.num("maxActiveSandboxes") > 0 {
+            used := limits.get("activeSandboxes").kind() == "number" ? limits.num("activeSandboxes") : 0
+            out.push(Json {
+                id: "sandboxes/active",
+                service: "sandboxes",
+                name: "Sandboxes running at once",
+                limit: limits.num("maxActiveSandboxes"),
+                used,
+                unit: "sandboxes",
+                adjustable: true,
+                docsUrl: pricingDocsUrl()
+            })
+        }
+        starts := limits.get("starts")
+        if starts.kind() == "object" && !starts.flag("unlimited") {
+            qMin := windowQuota("starts/minute", "Starts per minute before paid extras", starts.get("minute"))
+            if qMin.present() { out.push(qMin) }
+            qHr := windowQuota("starts/hour", "Starts per hour before paid extras", starts.get("hour"))
+            if qHr.present() { out.push(qHr) }
+            qDay := windowQuota("starts/day", "Starts per day before paid extras", starts.get("day"))
+            if qDay.present() { out.push(qDay) }
+        }
+        plan := limits.get("planIncluded")
+        if plan.kind() == "object" && plan.get("vmHours").kind() == "number" && plan.num("vmHours") > 0 {
+            vmHours := plan.num("vmHours")
+            remaining := plan.get("vmHoursRemaining").kind() == "number" ? plan.num("vmHoursRemaining") : vmHours
+            used := max(0, round((vmHours - remaining) * 100) / 100)
+            out.push(Json {
+                id: "plan/vm-hours",
+                service: "plan",
+                name: "Included machine time this period",
+                limit: vmHours,
+                used,
+                unit: "default-size hours",
+                adjustable: true,
+                docsUrl: pricingDocsUrl()
+            })
+        }
+    }
+    if allowance.kind() == "object" && allowance.get("included").kind() == "number" && allowance.num("included") > 0 {
+        used := allowance.get("used").kind() == "number" ? allowance.num("used") : 0
+        out.push(Json {
+            id: "plan/saved-snapshots",
+            service: "plan",
+            name: "Included saved snapshots",
+            limit: allowance.num("included"),
+            used,
+            unit: "snapshots",
+            adjustable: true,
+            docsUrl: pricingDocsUrl()
+        })
+    }
+    return out
+}

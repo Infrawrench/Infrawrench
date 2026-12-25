@@ -1,0 +1,195 @@
+import { orgRequest } from "../organization"
+import { join } from "std/str"
+import { jsonField, jsonStrings, jsonSubArray } from "std/json"
+import { MultiSelectField } from "../MultiSelect"
+import { itemBy, serviceInput } from "./form"
+
+func optionName(option: string) string {
+    if option == "" { return "Deleted or not visible" }
+    name := jsonField(option,"name")
+    email := jsonField(option,"email")
+    if email == "" { return name == "" ? jsonField(option,"title") : name }
+    return name == "" || name == email ? email : name + " (" + email + ")"
+}
+
+// Deleted or inaccessible links must remain selected until explicitly
+// removed. Use the same non-identifying label in the menu and its chips.
+func serviceOptions(response: string, field: string, selected: string[]) string[] {
+    key := field == "members" ? "userId" : "id"
+    var rows: string[] = []
+    for option in jsonSubArray(response,field) {
+        id := jsonField(option,key)
+        label := optionName(option)
+        if id != "" && label != "" { rows.push(Json { id, label }.encode()) }
+    }
+    for id in selected {
+        if itemBy(rows,"id",id) == "" { rows.push(Json { id, label: "Deleted or not visible" }.encode()) }
+    }
+    return rows
+}
+
+export func MultiChoice(org: string, token: string, instance: string, label: string, hint: string, empty: string, path: string,
+    field: string, selected: string[], limit: number, busy: bool, change: (value: string) => void) {
+    var loaded = ""
+    var expanded = false
+    var response = ""
+    key := instance + path
+    if loaded != key {
+        loaded = key
+        response = ""
+        expanded = false
+        oid := org
+        tok := token
+        spawn (() => {
+            data := orgRequest(oid,tok,"GET",path,"")
+            if loaded == key { response = data }
+        })()
+    }
+    id := "service-" + field
+    value := "[" + join(selected,",") + "]"
+    options := serviceOptions(response,field,jsonStrings(value))
+    return (
+        <div class="flex flex-col shrink-0" onClickOutside={() => { expanded = false }}>
+            <label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor={id}>{label}</label>
+            <MultiSelectField id={id} label={label} hint={hint} value={value} options={options}
+                disabled={busy} limit={limit} searchIds={false} expanded={expanded}
+                status={response == "" ? "Loading values…" : empty}
+                expand={(open: bool) => { expanded = open }} change={change} />
+        </div>
+    )
+}
+
+export func Schedule(org: string, token: string, instance: string, value: string, name: string, busy: bool, change: (v: string) => void) {
+    var loaded = ""
+    var response = ""
+    if loaded != instance {
+        loaded = instance
+        response = ""
+        current := instance
+        oid := org
+        tok := token
+        spawn (() => {
+            items := orgRequest(oid,tok,"GET","/on-call/schedules","")
+            if current == loaded { response = items }
+        })()
+    }
+    rows := jsonSubArray(response,"schedules")
+    missing := value != "" && itemBy(rows,"id",value) == ""
+    return (
+        <div class="flex flex-col shrink-0">
+            <label htmlFor="service-schedule" class="text-xs font-medium text-on-surface-secondary mb-1">On-call schedule</label>
+            <select class={serviceInput()} id="service-schedule" ariaLabel="On-call schedule" value={value} disabled={busy} onChange={change}>
+                <option value="">{response == "" ? "Loading schedules…" : "None"}</option>
+                {missing ? (<option value={value}>{name == "" ? "Deleted or not visible" : name}</option>) : null}
+                {rows.map((schedule) => (
+                    <option value={jsonField(schedule,"id")}>{jsonField(schedule,"name") + (jsonField(schedule,"enabled") == "false" ? " (disabled)" : "")}</option>
+                ))}
+            </select>
+            {jsonField(response,"error") != "" ? (<span class="text-xs text-warning">{jsonField(response,"error")}</span>) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { signal } from "std/signal"
+    import { readJson } from "std/json"
+    import {
+        assert,
+        assertEq,
+        assertContains,
+        renderHtml,
+        hasControl,
+        controlHtml,
+        controlClick,
+        controlInput
+    } from "std/testing"
+
+    func sampleMembersResponse() string {
+        return Json {
+            members: [
+                Json { userId: "owner-1", name: "Sam", email: "sam@example.org" },
+                Json { userId: "owner-2", name: "Jess", email: "jess@example.org" }
+            ]
+        }.encode()
+    }
+
+    [test]
+    func unavailable_owners_keep_ids_and_full_service_picker_permits_removal_only() {
+        selected := ["private-id", "owner-1"]
+        value := Json { items: selected }.get("items").encode()
+        options := serviceOptions(sampleMembersResponse(), "members", selected)
+        var initUpdates: string[] = []
+        updates := signal(initUpdates)
+
+        tree := MultiSelectField(
+            "service-members",
+            "Owners",
+            "Choose members…",
+            options,
+            value,
+            true,
+            "No members to choose from",
+            false,
+            2,
+            false,
+            (open: bool) => {},
+            (next: string) => { updates.push(next) }
+        )
+
+        html := renderHtml(tree)
+        assertContains(html, "Deleted or not visible")
+        assert(!contains(html, "private-id"))
+        assertContains(controlHtml(tree, "service-members-option-1"), "disabled")
+
+        controlClick(tree, "service-members-option-1")
+        controlInput(tree, "service-members-query", "Jess")
+        controlClick(tree, "service-members-option-0")
+        controlInput(tree, "service-members-query", "private-id")
+        assert(!hasControl(tree, "service-members-option-0"))
+        assertEq(updates.length, 0)
+
+        controlInput(tree, "service-members-query", "")
+        controlClick(tree, "service-members-option-0")
+        controlClick(tree, "Remove Deleted or not visible")
+        controlClick(tree, "Clear")
+
+        recorded := updates
+        assertEq(recorded.length, 3)
+        assert(readJson(recorded[0]).equivalent(readJson("[\"private-id\"]")))
+        assert(readJson(recorded[1]).equivalent(readJson("[\"owner-1\"]")))
+        assertEq(recorded[2], "[]")
+    }
+
+    [test]
+    func owner_selections_summarize_after_four_chips_and_respect_pending_save() {
+        selected := ["owner-1", "owner-2", "a", "b", "c", "d"]
+        value := Json { items: selected }.get("items").encode()
+        options := serviceOptions(sampleMembersResponse(), "members", selected)
+        var initUpdates: string[] = []
+        updates := signal(initUpdates)
+
+        tree := MultiSelectField(
+            "service-members",
+            "Owners",
+            "Choose members…",
+            options,
+            value,
+            true,
+            "No members to choose from",
+            true,
+            8,
+            false,
+            (open: bool) => {},
+            (next: string) => { updates.push(next) }
+        )
+
+        assertContains(renderHtml(tree), "+2 more")
+        assertContains(controlHtml(tree, "service-members"), "disabled")
+        controlClick(tree, "Remove Sam (sam@example.org)")
+        controlClick(tree, "Clear")
+        controlClick(tree, "service-members-option-0")
+        assertEq(updates.length, 0)
+    }
+}

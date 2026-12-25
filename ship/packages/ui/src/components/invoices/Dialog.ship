@@ -1,0 +1,144 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { setText } from "../services/form"
+import { invoiceCommand, invoiceModel, saveInvoiceForm } from "./model"
+import { AssignForm } from "./Assign"
+import { ProfileForm } from "./Profile"
+import { CustomerForm } from "./Customer"
+import { TextField, Tick, SubmitRow } from "./Fields"
+
+func dialogTitle(action: string, item: string) string {
+    name := jsonField(item,"name")
+    if action == "assign" { return "Assign cost centres and accounts" }
+    if action == "raise" { return "Raise an invoice for " + name }
+    if action == "void" { return "Void this invoice" }
+    if action == "resend" { return "Send another copy" }
+    if action == "retire" { return "Retire this customer" }
+    if action == "remove-profile" { return "Delete billing profile" }
+    if action == "delete" { return "Delete draft" }
+    if name != "" { return "Edit " + name }
+    return action == "customer" ? "New customer" : "New billing profile"
+}
+
+func draftFor(action: string, item: string, view: string) string {
+    if action == "assign" {
+        customers := jsonSubArray(view,"customers")
+        first := customers.length == 0 ? "" : jsonField(customers[0],"id")
+        data := setText(jsonSet("{}","initial",item),"first",first)
+        return jsonField(invoiceModel("assignment",data),"draft")
+    }
+    if action == "raise" { return jsonField(view,"period") }
+    if action == "void" { return "{\"reason\":\"\",\"supersede\":true}" }
+    if action == "customer" || action == "profile" {
+        if jsonField(item,"id") != "" { return jsonField(item,"draft") }
+        return jsonField(invoiceModel("new","{}"),action)
+    }
+    return "{}"
+}
+
+func save(org: string, token: string, action: string, item: string, draft: string) string {
+    if action == "void" || action == "resend" || action == "delete" {
+        return invoiceCommand(org,token,item,action,jsonField(draft,"reason"),jsonField(draft,"supersede") == "true")
+    }
+    return saveInvoiceForm(org,token,action,item,draft)
+}
+
+func Confirm(action: string, item: string, draft: string, busy: bool, failure: string, update: (v: string) => void, cancel: () => void, submit: () => void) {
+    label := action == "raise" ? "Raise draft" : action == "void" ? "Void invoice" : action == "resend" ? "Send again" : action == "retire" ? "Retire" : action == "delete" ? "Delete draft" : "Delete"
+    question := action == "resend" ? jsonField(item,"resendConfirm") : action == "delete" ? "Delete this draft? It was never issued, so nothing is lost." : jsonField(item,"question")
+    return (
+        <div class="flex flex-col gap-3">
+            {action == "raise" ? (
+                <div class="flex flex-col gap-3">
+                    <span class="text-xs text-on-surface-faint whitespace-normal">This raises a draft that tracks live spend until you approve it.</span>
+                    <div class="flex gap-3">
+                        <TextField label="Period from" field="from" draft={draft} hint="" kind="date" update={update} />
+                        <TextField label="Period to" field="to" draft={draft} hint="" kind="date" update={update} />
+                    </div>
+                    <TextField label="Notes (printed on the invoice)" field="notes" draft={draft} hint="" kind="short" update={update} />
+                </div>
+            ) : action == "void" ? (
+                <div class="flex flex-col gap-3">
+                    <span class="text-xs text-on-surface-faint whitespace-normal">{"Voiding marks the invoice as withdrawn. It isn't edited or deleted, since the customer has a copy."}</span>
+                    <TextField label="Reason (required)" field="reason" draft={draft} hint="" kind="area" update={update} />
+                    <Tick emphasis={false} label="Raise a corrective draft for the same period, linked to this one" field="supersede" draft={draft} update={update} />
+                </div>
+            ) : (
+                <span class="text-sm text-on-surface whitespace-pre-wrap">{question}</span>
+            )}
+            <SubmitRow label={label} pending={action == "raise" ? "Raising…" : "Working…"} busy={busy}
+                disabled={action == "void" && trim(jsonField(draft,"reason")) == ""} failure={failure} cancel={cancel} submit={submit} />
+        </div>
+    )
+}
+
+export func InvoiceDialog(org: string, token: string, instance: string, payload: string, write: bool, issue: bool,
+    changeBusy: (v: bool) => void, finish: (action: string, id: string) => void) {
+    item := jsonField(payload,"item")
+    view := jsonField(payload,"view")
+    action := jsonField(payload,"action")
+    allowed := action == "void" || action == "resend" ? issue : write
+    var owner = ""
+    var draft = ""
+    var busy = false
+    var commit = false
+    var failure = ""
+    if owner != instance {
+        owner = instance
+        busy = false
+        failure = ""
+        commit = false
+        draft = ""
+        spawn (() => {
+            initial := draftFor(action,item,view)
+            if owner != instance { return }
+            if initial == "" { failure = "Couldn’t open this form." } else { draft = initial }
+        })()
+    }
+    if commit {
+        commit = false
+        if allowed && !busy && draft != "" {
+            busy = true
+            failure = ""
+            changeBusy(true)
+            data := draft
+            spawn (() => {
+                response := save(org,token,action,item,data)
+                if owner != instance { return }
+                failure = jsonField(response,"error")
+                busy = false
+                changeBusy(false)
+                if failure == "" {
+                    id := action == "void" ? jsonField(jsonField(response,"replacement"),"id") : action == "delete" ? "" : jsonField(response,"id")
+                    finish(action,id)
+                }
+            })()
+        }
+    }
+    size := action == "assign" ? "w-[760px] max-w-94/100 max-h-88/100" : action == "profile" ? "w-[680px] max-w-92/100 max-h-85/100" : action == "customer" ? "w-[640px] max-w-92/100 max-h-85/100" : "w-[440px] max-w-92/100 max-h-92/100"
+    return (
+        <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" role="dialog" ariaLabel={dialogTitle(action,item)} ariaModal>
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            <div class={size + " relative overflow-y-auto rounded-xl border border-border-strong bg-surface-raised p-6 shadow-2xl"}>
+                {!allowed || draft == "" ? (
+                    <div class="flex flex-col gap-2">
+                        <span class="text-sm text-on-surface-faint">{!allowed ? "You no longer have permission to make this change." : failure != "" ? failure : "Loading…"}</span>
+                        <button class="self-end text-sm text-on-surface" onClick={() => { finish("cancel","") }}>Cancel</button>
+                    </div>
+                ) : action == "assign" ? (
+                    <AssignForm instance={instance} org={org} token={token} view={view} draft={draft} busy={busy} failure={failure}
+                        update={(v: string) => { if !busy { draft = v; failure = "" } }} cancel={() => { if !busy { finish("cancel","") } }} submit={() => { commit = true }} />
+                ) : action == "profile" ? (
+                    <ProfileForm instance={instance} view={view} draft={draft} busy={busy} failure={failure}
+                        update={(v: string) => { if !busy { draft = v; failure = "" } }} cancel={() => { if !busy { finish("cancel","") } }} submit={() => { commit = true }} />
+                ) : action == "customer" ? (
+                    <CustomerForm instance={instance} org={org} token={token} id={jsonField(item,"id")} view={view} draft={draft} busy={busy} failure={failure}
+                        update={(v: string) => { if !busy { draft = v; failure = "" } }} cancel={() => { if !busy { finish("cancel","") } }} submit={() => { commit = true }} />
+                ) : (
+                    <Confirm action={action} item={item} draft={draft} busy={busy} failure={failure}
+                        update={(v: string) => { if !busy { draft = v; failure = "" } }} cancel={() => { if !busy { finish("cancel","") } }} submit={() => { commit = true }} />
+                )}
+            </div>
+        </div>
+    )
+}

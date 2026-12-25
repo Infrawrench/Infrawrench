@@ -1,0 +1,127 @@
+import { jsonValue } from "std/json"
+
+export func driver(tool: string) string {
+    return tool == "" ? "" : tool == "claude-code" ? "claudeAgent" : "codex"
+}
+
+func choice(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+export func drivers() Json[] {
+    return [
+        choice("codex","Codex"),
+        choice("claudeAgent","Claude"),
+        choice("cursor","Cursor"),
+        choice("grok","Grok"),
+        choice("opencode","OpenCode"),
+        choice("antigravity","Antigravity"),
+        choice("fx","fx"),
+        choice("pi","Pi"),
+        choice("muse","Muse Code"),
+        choice("acpRegistry","ACP Registry")
+    ]
+}
+
+export func modes() Json[] {
+    return [choice("approval-required","Supervised"), choice("auto-accept-edits","Auto-accept edits"), choice("auto","Auto"), choice("full-access","Full access")]
+}
+
+func setting(path: string, label: string, kind: string, options: Json[]) Json {
+    var value = jsonValue("")
+    if kind == "enum" { value = options[0].get("id") }
+    if kind == "days" { value = jsonValue(30) }
+    if kind == "boolean" { value = jsonValue(false) }
+    initial := Json { path, value, locked: true }
+    field := Json { path, label, kind, options, initial }
+    return kind == "days" ? field.merge(Json { min: 1, max: 3650 }) : field
+}
+
+export func knownSettings() Json[] {
+    return [
+        setting("defaultRuntimeMode","Default permission mode","enum",modes()),
+        setting("enableAgentBrowserAccess","Agents can use the browser","boolean",[]),
+        setting("enableAgentDeviceAccess","Agents can control devices","boolean",[]),
+        setting("guestSharingEnabled","Guest links to threads","boolean",[]),
+        setting("linkedEnvironmentsEnabled","Links to other machines","boolean",[]),
+        setting("enableProviderUpdateChecks","Check providers for updates","boolean",[]),
+        setting("continueThreadsAfterServerUpdate","Continue threads after a server update","boolean",[]),
+        setting("defaultAutoPull","Pull projects automatically","boolean",[]),
+        setting("newWorktreesStartFromOrigin","New worktrees start from origin","boolean",[]),
+        setting("removeAgentCreditsOnMerge","Remove agent credits on merge","boolean",[]),
+        setting("reviewGuidesEnabled","Review guides","boolean",[]),
+        setting("idleCompaction","Compact idle threads","enum",[choice("onReturn","When you return"), choice("beforeCacheExpires","Before the cache expires (beta)"), choice("off","Never")]),
+        setting("responseStreamingMode","Response streaming","enum",[choice("turn","Whole turn"), choice("paragraph","By paragraph")]),
+        setting("branchNamingMode","Branch naming","enum",[choice("static","Static"), choice("semantic","Semantic"), choice("custom","Custom")]),
+        setting("branchNamePrefix","Branch name prefix","string",[]),
+        setting("threadTitleInstructions","Thread title instructions","string",[]),
+        setting("branchNameInstructions","Branch name instructions","string",[]),
+        setting("storageCleanup.logsAfterDays","Delete logs after (days)","days",[]),
+        setting("storageCleanup.browserArtifactsAfterDays","Delete browser artifacts after (days)","days",[])
+    ]
+}
+
+export func catalog(context: Json) Json {
+    choices := drivers()
+    var all: string[] = []
+    for item in choices { all.push(item.text("id")) }
+    return Json {
+        path: "/etc/t3code/policy.json", drivers: choices, all,
+        current: driver(context.text("tool")), modes: modes(), known: knownSettings()
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { indexBy } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func driver_maps_agent_tool_to_provider_id() {
+        assertEq(driver(""), "")
+        assertEq(driver("claude-code"), "claudeAgent")
+        assertEq(driver("codex"), "codex")
+        assertEq(driver("other"), "codex")
+    }
+
+    [test]
+    func known_settings_include_typed_defaults_and_day_bounds() {
+        byPath := indexBy(knownSettings(), "path")
+
+        modeSpec := byPath.get("defaultRuntimeMode")
+        assertEq(modeSpec.text("kind"), "enum")
+        assertEq(modeSpec.rows("options").length, 4)
+        assertEq(modeSpec.get("initial").text("value"), "approval-required")
+        assert(modeSpec.get("initial").flag("locked"))
+
+        boolSpec := byPath.get("enableAgentBrowserAccess")
+        assertEq(boolSpec.text("kind"), "boolean")
+        assert(!boolSpec.get("initial").flag("value"))
+        assert(boolSpec.get("initial").flag("locked"))
+
+        strSpec := byPath.get("branchNamePrefix")
+        assertEq(strSpec.text("kind"), "string")
+        assertEq(strSpec.get("initial").text("value"), "")
+
+        daysSpec := byPath.get("storageCleanup.logsAfterDays")
+        assertEq(daysSpec.text("kind"), "days")
+        assertEq(daysSpec.get("initial").num("value"), 30)
+        assertEq(daysSpec.num("min"), 1)
+        assertEq(daysSpec.num("max"), 3650)
+
+        assertEq(modes().length, 4)
+        assertEq(drivers().length, 10)
+    }
+
+    [test]
+    func catalog_exposes_policy_path_drivers_and_current_tool() {
+        cat := catalog(Json { tool: "claude-code" })
+        assertEq(cat.text("path"), "/etc/t3code/policy.json")
+        assertEq(cat.text("current"), "claudeAgent")
+        assertEq(cat.rows("drivers").length, 10)
+        assertEq(cat.get("all").list().length, 10)
+        assertEq(cat.rows("modes").length, 4)
+        assertEq(cat.rows("known").length, knownSettings().length)
+        assertEq(catalog(Json {}).text("current"), "")
+    }
+}

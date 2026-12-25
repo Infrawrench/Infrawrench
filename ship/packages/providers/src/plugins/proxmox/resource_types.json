@@ -1,0 +1,1523 @@
+[
+  {
+    "id": "pve-cluster",
+    "description": "The Proxmox VE cluster (or standalone node) behind this account: quorum, HA manager state, firewall and guests without a backup job",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "cluster",
+    "postureChecks": [
+      {
+        "id": "pve-datacenter-firewall-disabled",
+        "title": "Datacenter firewall disabled",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "firewallEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The datacenter-level firewall is off, so no cluster, node or guest firewall rule is enforced anywhere in the cluster."
+      }
+    ],
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "quorate",
+        "label": "Quorate",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "onlineNodes",
+        "label": "Online Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pveVersion",
+        "label": "Proxmox VE Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firewallEnabled",
+        "label": "Datacenter Firewall",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether the datacenter-wide firewall is enabled"
+      },
+      {
+        "key": "firewallPolicyIn",
+        "label": "Default Inbound Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ACCEPT", "REJECT", "DROP"]
+      },
+      {
+        "key": "firewallPolicyOut",
+        "label": "Default Outbound Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ACCEPT", "REJECT", "DROP"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiUrl",
+        "label": "API URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pve-node",
+    "description": "A Proxmox VE host in the cluster",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "sshEndpoint": {
+      "hostOutputKey": "ip",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "online"
+      },
+      "defaultUsername": "root"
+    },
+    "expiryFields": [
+      {
+        "fieldKey": "subscriptionDue",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Proxmox VE subscription due"
+      }
+    ],
+    "displayName": "Node",
+    "pluralDisplayName": "Nodes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["online", "offline", "unknown"],
+        "editable": false
+      },
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "cpuModel",
+        "label": "CPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuCount",
+        "label": "CPU Threads",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pveVersion",
+        "label": "Proxmox VE Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kernel",
+        "label": "Kernel",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptionLevel",
+        "label": "Subscription",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptionStatus",
+        "label": "Subscription Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptionDue",
+        "label": "Subscription Due",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "nodeName",
+        "label": "Node Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pve-vm",
+    "description": "A QEMU/KVM virtual machine (or VM template)",
+    "dependsOn": [
+      {
+        "fieldKey": "node",
+        "targetTypeId": "pve-node",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "pool",
+        "targetTypeId": "pve-pool",
+        "label": "in pool"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "shutdown",
+      "statusFieldKey": "status",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "backupPolicy": {
+      "protectedBy": ["pve-backup"]
+    },
+    "displayName": "Virtual Machine",
+    "pluralDisplayName": "Virtual Machines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "vmid",
+        "label": "VMID",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Cluster node the guest currently runs on",
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["running", "stopped", "paused", "unknown"],
+        "editable": false
+      },
+      {
+        "key": "template",
+        "label": "Template",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cores",
+        "label": "Cores per Socket",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sockets",
+        "label": "Sockets",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Memory changes on a running VM apply after a reboot unless memory hotplug is on"
+      },
+      {
+        "key": "balloonMb",
+        "label": "Minimum Memory (MiB)",
+        "kind": "number",
+        "required": false,
+        "description": "Ballooning target; 0 disables the balloon device"
+      },
+      {
+        "key": "cpuType",
+        "label": "CPU Type",
+        "kind": "string",
+        "required": false,
+        "description": "e.g. host, x86-64-v2-AES, kvm64"
+      },
+      {
+        "key": "ostype",
+        "label": "Guest OS Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "l26",
+          "l24",
+          "win11",
+          "win10",
+          "win8",
+          "win7",
+          "wvista",
+          "w2k8",
+          "w2k3",
+          "w2k",
+          "wxp",
+          "solaris",
+          "other"
+        ]
+      },
+      {
+        "key": "diskGb",
+        "label": "Boot Disk (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disks",
+        "label": "Disks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networks",
+        "label": "Network Devices",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agent",
+        "label": "QEMU Guest Agent",
+        "kind": "boolean",
+        "required": false,
+        "description": "Enable the guest agent device (the agent must also run inside the VM)"
+      },
+      {
+        "key": "onboot",
+        "label": "Start at Boot",
+        "kind": "boolean",
+        "required": false,
+        "description": "Start the guest when its node boots"
+      },
+      {
+        "key": "protection",
+        "label": "Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "When on, Proxmox refuses to remove the guest or its disks"
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Semicolon-separated tags, e.g. prod;web"
+      },
+      {
+        "key": "description",
+        "label": "Notes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pool",
+        "label": "Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Resource pool the guest belongs to"
+      },
+      {
+        "key": "haState",
+        "label": "HA State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lock",
+        "label": "Lock",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "IPv4 Address",
+        "sensitive": false,
+        "description": "Reported by the QEMU guest agent"
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6 Address",
+        "sensitive": false,
+        "description": "Reported by the QEMU guest agent"
+      },
+      {
+        "key": "vmid",
+        "label": "VMID",
+        "sensitive": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pve-ct",
+    "description": "An LXC container (or container template)",
+    "dependsOn": [
+      {
+        "fieldKey": "node",
+        "targetTypeId": "pve-node",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "pool",
+        "targetTypeId": "pve-pool",
+        "label": "in pool"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "container",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "shutdown",
+      "statusFieldKey": "status",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "backupPolicy": {
+      "protectedBy": ["pve-backup"]
+    },
+    "displayName": "Container",
+    "pluralDisplayName": "Containers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "vmid",
+        "label": "VMID",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Cluster node the guest currently runs on",
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["running", "stopped", "unknown"],
+        "editable": false
+      },
+      {
+        "key": "template",
+        "label": "Template",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cores",
+        "label": "Cores",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Empty means the container may use every core of its node"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "swapMb",
+        "label": "Swap (MiB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "diskGb",
+        "label": "Root Disk (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rootfs",
+        "label": "Root Filesystem",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ostype",
+        "label": "Distribution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unprivileged",
+        "label": "Unprivileged",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "features",
+        "label": "Features",
+        "kind": "string",
+        "required": false,
+        "description": "e.g. nesting=1,keyctl=1 (changing it may need root@pam)"
+      },
+      {
+        "key": "networks",
+        "label": "Network Devices",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "onboot",
+        "label": "Start at Boot",
+        "kind": "boolean",
+        "required": false,
+        "description": "Start the guest when its node boots"
+      },
+      {
+        "key": "protection",
+        "label": "Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "When on, Proxmox refuses to remove the guest or its disks"
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Semicolon-separated tags, e.g. prod;web"
+      },
+      {
+        "key": "description",
+        "label": "Notes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pool",
+        "label": "Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Resource pool the guest belongs to"
+      },
+      {
+        "key": "haState",
+        "label": "HA State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lock",
+        "label": "Lock",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "IPv4 Address",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6 Address",
+        "sensitive": false
+      },
+      {
+        "key": "vmid",
+        "label": "VMID",
+        "sensitive": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pve-storage",
+    "description": "A storage as seen from one node: disk images, ISOs, container templates, backups",
+    "dependsOn": [
+      {
+        "fieldKey": "node",
+        "targetTypeId": "pve-node",
+        "label": "on"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "volume",
+    "displayName": "Storage",
+    "pluralDisplayName": "Storage",
+    "fields": [
+      {
+        "key": "storage",
+        "label": "Storage ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Content Types",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated: images, rootdir, iso, vztmpl, backup, snippets, import"
+      },
+      {
+        "key": "shared",
+        "label": "Shared",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "totalGb",
+        "label": "Capacity (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "storage",
+        "label": "Storage ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pve-backup",
+    "description": "A vzdump backup archive of a VM or container",
+    "parentTypeId": "pve-storage",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "vmId",
+        "targetTypeId": "pve-vm",
+        "label": "backup of"
+      },
+      {
+        "fieldKey": "ctId",
+        "targetTypeId": "pve-ct",
+        "label": "backup of"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "backup",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "vmid",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "volid",
+        "label": "Volume ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storage",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "vmid",
+        "label": "Guest VMID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guestType",
+        "label": "Guest Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["qemu", "lxc"],
+        "editable": false
+      },
+      {
+        "key": "vmId",
+        "label": "Virtual Machine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ctId",
+        "label": "Container",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "encrypted",
+        "label": "Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verifyState",
+        "label": "Verification",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notes",
+        "label": "Notes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "protected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false,
+        "description": "Protected backups are never pruned or deleted"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "volid",
+        "label": "Volume ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-backup-job",
+    "description": "A scheduled vzdump backup job",
+    "dependsOn": [
+      {
+        "fieldKey": "pool",
+        "targetTypeId": "pve-pool",
+        "label": "backs up"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "backup",
+    "displayName": "Backup Job",
+    "pluralDisplayName": "Backup Jobs",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "systemd calendar event, e.g. 'daily', 'sat 02:00'"
+      },
+      {
+        "key": "storage",
+        "label": "Storage",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "selection",
+        "label": "Guests",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated VMIDs. Leave empty with All Guests on, or set a pool"
+      },
+      {
+        "key": "all",
+        "label": "All Guests",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "exclude",
+        "label": "Excluded Guests",
+        "kind": "string",
+        "required": false,
+        "description": "VMIDs skipped when All Guests is on"
+      },
+      {
+        "key": "pool",
+        "label": "Pool",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "node",
+        "label": "Only on Node",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["snapshot", "suspend", "stop"]
+      },
+      {
+        "key": "compress",
+        "label": "Compression",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["zstd", "lzo", "gzip", "0"]
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "notesTemplate",
+        "label": "Notes Template",
+        "kind": "string",
+        "required": false,
+        "description": "e.g. {{guestname}}"
+      },
+      {
+        "key": "pruneBackups",
+        "label": "Retention",
+        "kind": "string",
+        "required": false,
+        "description": "e.g. keep-daily=7,keep-weekly=4. Empty uses the storage's retention"
+      },
+      {
+        "key": "repeatMissed",
+        "label": "Repeat Missed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "nextRun",
+        "label": "Next Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-pool",
+    "description": "A resource pool grouping guests and storage for permissions and backups",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "folder",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "memberCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Pool has no guests or storage in it"
+    },
+    "displayName": "Pool",
+    "pluralDisplayName": "Pools",
+    "fields": [
+      {
+        "key": "poolid",
+        "label": "Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Member Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "poolid",
+        "label": "Pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-ha-resource",
+    "description": "A guest managed by the Proxmox VE high-availability stack",
+    "dependsOn": [
+      {
+        "fieldKey": "vmId",
+        "targetTypeId": "pve-vm",
+        "label": "protects"
+      },
+      {
+        "fieldKey": "ctId",
+        "targetTypeId": "pve-ct",
+        "label": "protects"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "shield",
+    "displayName": "HA Resource",
+    "pluralDisplayName": "HA Resources",
+    "fields": [
+      {
+        "key": "sid",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guestType",
+        "label": "Guest Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["vm", "ct"],
+        "editable": false
+      },
+      {
+        "key": "vmid",
+        "label": "VMID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vmId",
+        "label": "Virtual Machine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ctId",
+        "label": "Container",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "Requested State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["started", "stopped", "disabled", "ignored"]
+      },
+      {
+        "key": "maxRestart",
+        "label": "Max Restarts",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxRelocate",
+        "label": "Max Relocations",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "failback",
+        "label": "Failback",
+        "kind": "boolean",
+        "required": false,
+        "description": "Move back to the highest-priority node of its node affinity rule when it returns"
+      },
+      {
+        "key": "group",
+        "label": "HA Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "node",
+        "label": "Current Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "currentState",
+        "label": "Current State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sid",
+        "label": "Service ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-ha-rule",
+    "description": "A high-availability placement rule (Proxmox VE 9+): node affinity or resource affinity",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "shield",
+    "displayName": "HA Rule",
+    "pluralDisplayName": "HA Rules",
+    "fields": [
+      {
+        "key": "rule",
+        "label": "Rule ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["node-affinity", "resource-affinity"],
+        "editable": false
+      },
+      {
+        "key": "resources",
+        "label": "Resources",
+        "kind": "string",
+        "required": true,
+        "description": "e.g. vm:100,ct:101"
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Node affinity only: node[:priority], comma-separated, e.g. pve1:2,pve2:1"
+      },
+      {
+        "key": "affinity",
+        "label": "Affinity",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["positive", "negative"]
+      },
+      {
+        "key": "strict",
+        "label": "Strict",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "disable",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-firewall-rule",
+    "description": "A datacenter-level firewall rule",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "postureChecks": [
+      {
+        "id": "pve-firewall-accept-any-source",
+        "title": "Inbound rule accepts any source",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "type",
+            "when": "equals",
+            "value": "in"
+          },
+          {
+            "fieldKey": "action",
+            "when": "equals",
+            "value": "ACCEPT"
+          },
+          {
+            "fieldKey": "enable",
+            "when": "truthy"
+          },
+          {
+            "fieldKey": "source",
+            "when": "empty"
+          }
+        ],
+        "reason": "An enabled inbound ACCEPT rule with no source restriction admits matching traffic from any address."
+      }
+    ],
+    "displayName": "Firewall Rule",
+    "pluralDisplayName": "Firewall Rules",
+    "fields": [
+      {
+        "key": "pos",
+        "label": "Position",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Direction",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["in", "out", "forward", "group"]
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "string",
+        "required": true,
+        "description": "ACCEPT, DROP, REJECT, or a security group name for a group rule"
+      },
+      {
+        "key": "enable",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "macro",
+        "label": "Macro",
+        "kind": "string",
+        "required": false,
+        "description": "Predefined service, e.g. SSH, HTTPS"
+      },
+      {
+        "key": "proto",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "description": "IP, CIDR, +ipset or alias. Empty is any"
+      },
+      {
+        "key": "dest",
+        "label": "Destination",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sport",
+        "label": "Source Port",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dport",
+        "label": "Destination Port",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "iface",
+        "label": "Interface",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "log",
+        "label": "Log Level",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "nolog",
+          "emerg",
+          "alert",
+          "crit",
+          "err",
+          "warning",
+          "notice",
+          "info",
+          "debug"
+        ]
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-security-group",
+    "description": "A named set of firewall rules that cluster, node and guest firewalls can include",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "displayName": "Security Group",
+    "pluralDisplayName": "Security Groups",
+    "fields": [
+      {
+        "key": "group",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "group",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-firewall-alias",
+    "description": "A named IP address or network usable in firewall rules",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "displayName": "Firewall Alias",
+    "pluralDisplayName": "Firewall Aliases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cidr",
+        "label": "Address / CIDR",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "cidr",
+        "label": "Address / CIDR",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pve-ipset",
+    "description": "A named list of addresses and networks usable in firewall rules as +name",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "displayName": "IP Set",
+    "pluralDisplayName": "IP Sets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "entries",
+        "label": "Entries",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entryCount",
+        "label": "Entry Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

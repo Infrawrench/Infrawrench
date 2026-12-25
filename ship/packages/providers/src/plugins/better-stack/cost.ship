@@ -1,0 +1,112 @@
+import { substring } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { betterStackVendor, bsFetch } from "./api"
+
+func maxRangeDays() number { return 400 }
+
+func addDays(dateStr: string, days: number) string {
+    ms := isoMillis(dateStr + "T00:00:00Z") + days * 86400000
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func costSetupErrorMessage() string {
+    return "Better Stack's usage API needs a global API token. Create one under Better Stack, API tokens, Global API tokens, and use it for this account."
+}
+
+// Split an inclusive range into chunks of at most 400 days.
+export func costChunks(fromDate: string, toDate: string) Json[] {
+    var out: Json[] = []
+    var curFrom = fromDate
+    for curFrom <= toDate {
+        endStr := addDays(curFrom, maxRangeDays() - 1)
+        curTo := endStr < toDate ? endStr : toDate
+        out.push(Json { "from": curFrom, to: curTo })
+        curFrom = addDays(curTo, 1)
+    }
+    return out
+}
+
+// Returns Json { ok, rows, isSetupError, error }
+export func fetchBetterStackCost(ctx: Json, httpService: HttpHostServices, rangeVal: Json) Json {
+    fromDate := rangeVal.text("fromDate")
+    toDate := rangeVal.text("toDate")
+    var rows: Json[] = []
+
+    for chunk in costChunks(fromDate, toDate) {
+        chunkFrom := chunk.text("from")
+        chunkTo := chunk.text("to")
+        prodRes := bsFetch(ctx, httpService, "main", "/api/v2/usage", "GET", Json { "from": chunkFrom, to: chunkTo }, "")
+        if !prodRes.flag("ok") {
+            status := prodRes.num("status")
+            if status == 401 || status == 403 {
+                return Json {
+                    ok: false,
+                    isSetupError: true,
+                    rows: [],
+                    error: costSetupErrorMessage()
+                }
+            }
+            return Json { ok: false, isSetupError: false, rows: [], error: prodRes.text("error") }
+        }
+        prodPage := requireListPage(prodRes.get("body"), betterStackVendor(), "/api/v2/usage", "data")
+        if !prodPage.flag("ok") {
+            return Json { ok: false, isSetupError: false, rows: [], error: prodPage.text("error") }
+        }
+
+        for product in prodPage.rows("items") {
+            prodId := product.text("id")
+            pAttrs := product.get("attributes")
+            service := pAttrs.kind() == "object" && pAttrs.text("name") != "" ? pAttrs.text("name") : prodId
+            itemPath := "/api/v2/usage/" + pathEncode(prodId)
+            itemRes := bsFetch(
+                ctx,
+                httpService,
+                "main",
+                itemPath,
+                "GET",
+                Json {
+                    "from": chunkFrom,
+                    to: chunkTo,
+                    dimension: "cost",
+                    resolution: "day"
+                },
+                ""
+            )
+            if !itemRes.flag("ok") {
+                return Json { ok: false, isSetupError: false, rows: [], error: itemRes.text("error") }
+            }
+            itemPage := requireListPage(itemRes.get("body"), betterStackVendor(), itemPath, "data")
+            if !itemPage.flag("ok") {
+                return Json { ok: false, isSetupError: false, rows: [], error: itemPage.text("error") }
+            }
+
+            for item in itemPage.rows("items") {
+                itemId := item.text("id")
+                iAttrs := item.get("attributes")
+                itemName := iAttrs.kind() == "object" && iAttrs.text("name") != "" ? iAttrs.text("name") : itemId
+                if iAttrs.kind() != "object" { continue }
+                for v in iAttrs.rows("values") {
+                    dVal := v.text("date") != "" ? v.text("date") : v.text("date_from")
+                    if dVal == "" { continue }
+                    numVal := v.get("value")
+                    if numVal.kind() != "number" { continue }
+                    amount := numVal.asNum()
+                    if amount == 0 { continue }
+                    if dVal < fromDate || dVal > toDate { continue }
+                    rows.push(Json {
+                        date: dVal,
+                        service,
+                        resourceId: prodId + "/" + itemId,
+                        tags: Json { item: itemName },
+                        currency: "USD",
+                        amount
+                    })
+                }
+            }
+        }
+    }
+
+    return Json { ok: true, rows }
+}

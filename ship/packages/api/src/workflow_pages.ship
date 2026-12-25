@@ -1,0 +1,268 @@
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { max } from "std/math"
+import { replace, substring } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis, sleep, isoMillis } from "std/time"
+import { currentMillis, currentUnixSec, isoAt, secondsOf, timeOrNull } from "./auth"
+import { Alert, appUrl, nobodyElse, reached, routeAlert, settleSlackMessages } from "./deliver"
+import { findRow, rowsOrLog } from "./found"
+import { pageSettled } from "./paging"
+import { Answer, Stopper, answered, refusedAnswer } from "./sandbox"
+import { pageEveryone } from "./twilio"
+import { ApiServices } from "./types"
+
+// Pages a workflow sends, and the decisions it waits for.
+
+const COOLDOWN_MINUTES = 60
+const APPROVAL_KEY = "__approval__"
+const APPROVAL_COOLDOWN = 15
+const APPROVAL_MINUTES = 60
+const POLL_MS = 2500
+
+// Who a page is from, and where its last one is noted down.
+export struct Pager {
+    orgId: string
+    // The table and the column that say who sent it: a workflow, or a name a
+    // script gave itself.
+    table: string
+    column: string
+    sender: string
+    name: string
+    context: string
+    url: string
+    pushData: Json
+    lifecycleKey: string
+}
+
+struct Claim {
+    taken: bool
+    // When the page before this one went out, or null.
+    before: Json
+}
+
+func whose(pager: Pager, key: string) Json[] { return [jsonValue(pager.orgId), jsonValue(pager.sender), jsonValue(key)] }
+
+func mine(pager: Pager) string { return " WHERE organization_id = $1 AND " + pager.column + " = $2 AND key = $3" }
+
+// One page a key in each cooldown, however many ask at once.
+func claim(services: ApiServices, pager: Pager, key: string, message: string, minutes: number) Claim {
+    now := currentMillis(services)
+    before := findRow(services.db, "SELECT last_paged_at FROM " + pager.table + mine(pager), whose(pager, key)).row
+    unique := (pager.table == "external_pages" ? "organization_id, " : "") + pager.column + ", key"
+    got := findRow(
+        services.db,
+        "INSERT INTO " + pager.table + " (id, organization_id, " + pager.column + ", key, last_paged_at, last_message, created_at) VALUES ($1, $2, $3, $4, $5, $6, $5) ON CONFLICT (" + unique + ") DO UPDATE SET last_paged_at = excluded.last_paged_at, last_message = excluded.last_message WHERE " + pager.table + ".last_paged_at <= $7 RETURNING id",
+        [jsonValue(uuid()), jsonValue(pager.orgId), jsonValue(pager.sender), jsonValue(key), jsonValue(isoFromMillis(now)), jsonValue(message), jsonValue(isoFromMillis(now - minutes * 60000))]
+    )
+    if got.problem != "" { eprintln("[pages] " + got.problem) }
+    return Claim { taken: got.row.present(), before: before.present() ? timeOrNull(before, "last_paged_at") : jsonValue(null) }
+}
+
+// Nobody was told, so the next page need not wait.
+func release(services: ApiServices, pager: Pager, key: string, before: Json) void {
+    if before.present() {
+        _back := findRow(services.db, "UPDATE " + pager.table + " SET last_paged_at = $4" + mine(pager) + " RETURNING id", [jsonValue(pager.orgId), jsonValue(pager.sender), jsonValue(key), before])
+        return
+    }
+    _gone := findRow(services.db, "DELETE FROM " + pager.table + mine(pager) + " RETURNING id", whose(pager, key))
+}
+
+func short(text: string) string { return substring(text, 0, 320) }
+
+export func pageKey(spec: Json) string { return spec.text("key") != "" ? spec.text("key") : "default" }
+
+export func deliverPage(services: ApiServices, pager: Pager, spec: Json) Json {
+    key := pageKey(spec)
+    minutes := spec.get("cooldownMinutes").kind() == "number" ? max(0, spec.num("cooldownMinutes")) : COOLDOWN_MINUTES
+    message := spec.text("message")
+    claimed := claim(services, pager, key, message, minutes)
+    if !claimed.taken {
+        since := claimed.before.present() ? isoMillis(claimed.before.asText()) : currentMillis(services)
+        return Json { delivered: false, suppressed: true, sms: 0, push: 0, slack: 0, msTeams: 0, retryAt: isoFromMillis(since + minutes * 60000) }
+    }
+    title := spec.get("title").present() ? spec.text("title") : pager.name
+    texts := pageEveryone(services, pager.orgId, short("infrawrench: " + title + ": " + message), spec.flag("voice"))
+    routed := routeAlert(services, Alert {
+        orgId: pager.orgId,
+        trigger: "workflowPages",
+        severity: "critical",
+        title,
+        body: message,
+        context: pager.context,
+        url: pager.url,
+        pushData: pager.pushData,
+        facts: Json { key: pager.name, lifecycleKey: pager.lifecycleKey }
+    }, nobodyElse(), "", true)
+    delivered := texts.succeeded > 0 || reached(routed)
+    if !delivered { release(services, pager, key, claimed.before) }
+    return Json { delivered, suppressed: false, sms: texts.succeeded, push: routed.push.succeeded, slack: routed.slack.succeeded, msTeams: routed.msTeams.succeeded }
+}
+
+// Whether there was a page to forget.
+export func forgetPage(services: ApiServices, pager: Pager, key: string) bool {
+    gone := findRow(services.db, "DELETE FROM " + pager.table + mine(pager) + " RETURNING id", whose(pager, key))
+    pageSettled(services, pager.orgId, pager.lifecycleKey, "resolved")
+    return gone.row.present()
+}
+
+func workflowPager(services: ApiServices, orgId: string, workflowId: string, name: string, runId: string, key: string) Pager {
+    var pushData = Json { orgId, workflowId }.set("type", jsonValue("workflow_page"))
+    if runId != "" { pushData = pushData.set("runId", jsonValue(runId)) }
+    return Pager { orgId, table: "workflow_pages", column: "workflow_id", sender: workflowId, name, context: "Workflow: " + name, url: appUrl(services, "/org/" + orgId + "/workflows/" + workflowId), pushData, lifecycleKey: "workflow-page:" + workflowId + ":" + key }
+}
+
+export func sendPage(services: ApiServices, orgId: string, workflowId: string, name: string, runId: string, spec: Json) Answer {
+    return answered(deliverPage(services, workflowPager(services, orgId, workflowId, name, runId, pageKey(spec)), spec))
+}
+
+export func clearPage(services: ApiServices, orgId: string, workflowId: string, key: string) Answer {
+    _gone := forgetPage(services, workflowPager(services, orgId, workflowId, "", "", key), key)
+    return answered(jsonValue(null))
+}
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+func startedBy(source: string) string {
+    return match source {
+        "manual" => "started manually by a team member",
+        "cron" => "started on its schedule",
+        "git" => "started by a Git push",
+        "api" => "started over the API",
+        "budget" => "started by a budget trigger",
+        _ => "started by an automated trigger",
+    }
+}
+
+export func buttonsFor(kind: string, id: string, orgId: string) Json {
+    value := Json { k: kind, a: id, o: orgId }.encode()
+    button := (text: string, action: string, style: string) => Json { text: Json { text }.set("type", jsonValue("plain_text")), action_id: action, value, style }.set("type", jsonValue("button"))
+    return jsonValue([button("Approve", "infrawrench_approval_approve", "primary"), button("Deny", "infrawrench_approval_deny", "danger")])
+}
+
+export func outcomeLine(decision: string, name: string, via: string) string {
+    if decision == "expired" { return "⏳ Expired; not decided within the timeout" + (name != "" ? " (" + name + "'s approval" + (via != "" ? " via " + via : "") + " came after the timeout)" : "") }
+    return (decision == "approved" ? "✅ Approved" : "🚫 Denied") + (name != "" ? " by " + name : "") + (via != "" ? " via " + via : "")
+}
+
+// Tell everyone who was asked how it ended: the alerts that wait for an answer
+// stop waiting, and the Slack messages lose their buttons.
+func settle(services: ApiServices, row: Json, decision: string, userId: string, name: string, via: string) void {
+    orgId := row.text("organization_id")
+    id := row.text("id")
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    decided := decision != "expired"
+    _ended := rowsOrLog(
+        services.db,
+        "[approvals] settle",
+        "UPDATE alert_deliveries SET state = $1, escalate_at = NULL, deliver_after = NULL, updated_at = $2, acknowledged_at = $3, acknowledged_by_user_id = $4, acknowledged_via = $5 WHERE organization_id = $6 AND state = 'awaiting_ack' AND payload -> 'pushData' ->> 'approvalId' = $7 RETURNING id",
+        [jsonValue(decided ? "acknowledged" : "expired"), now, decided ? now : jsonValue(null), decided && userId != "" ? jsonValue(userId) : jsonValue(null), decided ? jsonValue(via == "Slack" ? "slack" : "web") : jsonValue(null), jsonValue(orgId), jsonValue(id)]
+    )
+    title := "Approval needed: " + row.text("title")
+    _slack := spawn settleSlackMessages(services, orgId, "workflow", id, title, row.text("message"), outcomeLine(decision, name, via))
+}
+
+func expire(services: ApiServices, id: string) void {
+    row := findRow(services.db, "UPDATE workflow_approvals SET status = 'expired', decided_at = $1 WHERE id = $2 AND status = 'pending' RETURNING *", [jsonValue(isoAt(currentUnixSec(services))), jsonValue(id)]).row
+    if row.present() { settle(services, row, "expired", "", "", "") }
+}
+
+func tell(services: ApiServices, orgId: string, workflowId: string, name: string, runId: string, source: string, id: string, title: string, message: string, expiresAt: string, minutes: number) void {
+    expiry := "expires in " + minutes + (minutes == 1 ? " minute" : " minutes") + " (" + substring(replace(expiresAt, "T", " "), 0, 16) + " UTC)"
+    detail := message + "\n\nWorkflow: " + name + " · run " + runId + "\nRequested by: the run, " + startedBy(source) + "\nTimeout: " + expiry + "; no decision counts as a denial."
+    heading := "Approval needed: " + title
+    routed := routeAlert(services, Alert {
+        orgId,
+        trigger: "workflowPages",
+        severity: "critical",
+        title: heading,
+        body: name + " needs a decision before run " + runId + " can continue.\n\n" + detail,
+        context: name + " · run " + runId + " · " + expiry,
+        url: appUrl(services, "/org/" + orgId + "/settings/approvals"),
+        pushData: Json { orgId, workflowId, runId, approvalId: id }.set("type", jsonValue("workflow_approval")),
+        facts: Json { key: name, pushBody: message, slackButtons: buttonsFor("workflow", id, orgId) }
+    }, nobodyElse(), "", true)
+    for m in routed.slackMessages {
+        kept := findRow(
+            services.db,
+            "INSERT INTO slack_approval_messages (id, organization_id, kind, approval_id, installation_id, channel_id, message_ts, created_at) VALUES ($1, $2, 'workflow', $3, $4, $5, $6, $7) RETURNING id",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(id), m.get("installationId"), m.get("channelId"), m.get("ts"), jsonValue(isoAt(currentUnixSec(services)))]
+        )
+        if kept.problem != "" { eprintln("[approvals] Slack message: " + kept.problem) }
+    }
+    // Somebody may have decided before the messages were noted down.
+    row := findRow(services.db, "SELECT * FROM workflow_approvals WHERE id = $1", [jsonValue(id)]).row
+    if row.present() && row.text("status") != "pending" { settleSlackMessages(services, orgId, "workflow", id, heading, message, outcomeLine(row.text("status"), row.text("decided_by_name"), "")) }
+    body := "infrawrench approval needed: " + title + ": " + message + " (" + name + ", " + expiry + ")"
+    pager := workflowPager(services, orgId, workflowId, name, runId, APPROVAL_KEY)
+    claimed := claim(services, pager, APPROVAL_KEY, body, APPROVAL_COOLDOWN)
+    if claimed.taken && pageEveryone(services, orgId, short(body), false).succeeded == 0 { release(services, pager, APPROVAL_KEY, claimed.before) }
+}
+
+export func waitForApproval(services: ApiServices, orgId: string, workflowId: string, name: string, runId: string, source: string, spec: Json, stopper: Stopper) Answer {
+    if runId == "" { return refusedAnswer("infra.waitForApproval() is only available inside a persisted workflow run.") }
+    id := uuid()
+    minutes := spec.get("timeoutMinutes").kind() == "number" ? spec.num("timeoutMinutes") : APPROVAL_MINUTES
+    title := spec.get("title").present() ? spec.text("title") : name
+    now := currentMillis(services)
+    expiresAt := isoFromMillis(now + minutes * 60000)
+    asked := findRow(
+        services.db,
+        "INSERT INTO workflow_approvals (id, organization_id, workflow_id, run_id, title, message, status, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING id",
+        [jsonValue(id), jsonValue(orgId), jsonValue(workflowId), jsonValue(runId), jsonValue(title), spec.get("message"), jsonValue(expiresAt), jsonValue(isoFromMillis(now))]
+    )
+    if asked.problem != "" { return refusedAnswer("The approval request could not be saved.") }
+    tell(services, orgId, workflowId, name, runId, source, id, title, spec.text("message"), expiresAt, minutes)
+    for true {
+        if stopper.stopped {
+            expire(services, id)
+            return refusedAnswer("Workflow stopped")
+        }
+        found := findRow(services.db, "SELECT * FROM workflow_approvals WHERE id = $1", [jsonValue(id)])
+        row := found.row
+        if found.problem == "" {
+            if !row.present() { return refusedAnswer("Approval request \"" + title + "\" disappeared while waiting for a decision.") }
+            by := row.text("decided_by_name")
+            if row.text("status") == "approved" {
+                var out = Json { approved: true }
+                if by != "" { out = out.set("decidedBy", jsonValue(by)) }
+                at := timeOrNull(row, "decided_at")
+                return answered(at.present() ? out.set("decidedAt", at) : out)
+            }
+            if row.text("status") == "denied" { return refusedAnswer("Approval request \"" + title + "\" was denied" + (by != "" ? " by " + by + "." : ".")) }
+            if row.text("status") == "expired" || currentMillis(services) >= now + minutes * 60000 {
+                expire(services, id)
+                return refusedAnswer("Approval request \"" + title + "\" was not decided within " + minutes + (minutes == 1 ? " minute" : " minutes") + " and was denied.")
+            }
+        }
+        sleep(POLL_MS)
+    }
+    return refusedAnswer("Workflow stopped")
+}
+
+export struct Decision {
+    // "decided", "conflict", "not_found" or "failed".
+    outcome: string
+    row: Json
+}
+
+// Only the first decision counts, and none after the time is up.
+export func decideApproval(services: ApiServices, orgId: string, id: string, decision: string, userId: string, name: string, via: string) Decision {
+    known := findRow(services.db, "SELECT id FROM workflow_approvals WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    if known.problem != "" { return Decision { outcome: "failed", row: jsonValue(null) } }
+    if !known.row.present() { return Decision { outcome: "not_found", row: jsonValue(null) } }
+    now := currentUnixSec(services)
+    late := findRow(services.db, "UPDATE workflow_approvals SET status = 'expired', decided_at = $1, decided_by_user_id = $2, decided_by_name = $3 WHERE id = $4 AND organization_id = $5 AND status = 'pending' AND expires_at <= $6 AND $7 = 'approved' RETURNING *", [jsonValue(isoAt(now)), jsonValue(userId), jsonValue(name), jsonValue(id), jsonValue(orgId), jsonValue(isoAt(now)), jsonValue(decision)])
+    if late.problem != "" { return Decision { outcome: "failed", row: jsonValue(null) } }
+    if late.row.present() {
+        settle(services, late.row, "expired", userId, name, via)
+        return Decision { outcome: "conflict", row: jsonValue(null) }
+    }
+    done := findRow(services.db, "UPDATE workflow_approvals SET status = $1, decided_at = $2, decided_by_user_id = $3, decided_by_name = $4 WHERE id = $5 AND organization_id = $6 AND status = 'pending' RETURNING *", [jsonValue(decision), jsonValue(isoAt(now)), jsonValue(userId), name != "" ? jsonValue(name) : jsonValue(null), jsonValue(id), jsonValue(orgId)])
+    if done.problem != "" { return Decision { outcome: "failed", row: jsonValue(null) } }
+    if !done.row.present() { return Decision { outcome: "conflict", row: jsonValue(null) } }
+    settle(services, done.row, decision, userId, name, via)
+    return Decision { outcome: "decided", row: done.row }
+}

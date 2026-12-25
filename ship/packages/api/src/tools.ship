@@ -1,0 +1,264 @@
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { contains, join, replace, split, startsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { hasPermission, jsonColumn, stringsOf } from "./auth"
+import { rowsOrLog } from "./found"
+import { grants } from "./permissions"
+import { Caller, ToolAnswer, ToolHandler, ask, dayAgo, gave, said, wrong } from "./tool_call"
+import { automationTools } from "./tool_automation"
+import { connectionTools } from "./tool_connections"
+import { issuesText } from "./tool_help"
+import { costTools } from "./tool_costs"
+import { securityTools } from "./tool_security"
+import { resourceTools } from "./tool_resources"
+import { appTools } from "./linux_agent"
+import { RouteContext } from "./types"
+
+export func generalTools() Json[] { return embed<Json>("./tools.json").list() }
+
+// ---- Who may call what ----
+
+const PLUGIN_KEYS = ["pluginId", "sourcePluginId", "referencePluginId", "pluginIds"]
+const ACCOUNT_KEYS = ["accountId", "sourceAccountId"]
+const RESOURCE_KEYS = ["resourceId", "parentResourceId", "sourceResourceId", "targetResourceId"]
+
+func scopedParts(permission: string) string[] {
+    parts := split(permission, ":")
+    if parts.length == 2 && includes(["resources", "secrets", "storage"], parts[0]) { return parts }
+    return []
+}
+
+func holdsFor(granted: string[], permission: string, plugin: string) bool {
+    if grants(granted, permission) { return true }
+    parts := scopedParts(permission)
+    return parts.length == 2 && grants(granted, parts[0] + ":" + plugin + ":" + parts[1])
+}
+
+// The providers a limited credential holds this permission for.
+func providersOf(granted: string[], permission: string) string[] {
+    var out: string[] = []
+    wanted := scopedParts(permission)
+    if wanted.length == 0 { return out }
+    for entry in granted {
+        have := split(entry, ":")
+        if have.length != 3 { continue }
+        if (have[0] == wanted[0] || have[0] == "*") && (have[2] == wanted[1] || have[2] == "*") && !includes(out, have[1]) { out.push(have[1]) }
+    }
+    return out
+}
+
+func productName(product: string) string {
+    if product == "incidents" { return "Incident response" }
+    names := Json { infrastructure: "Infrastructure", costs: "Costs", observability: "Observability", security: "Security", delivery: "Delivery", automation: "Automation" }
+    return names.text(product)
+}
+
+func productsOff(ctx: RouteContext, orgId: string) string[] {
+    for row in rowsOrLog(ctx.db, "Product settings", "SELECT disabled_products FROM org_product_settings WHERE organization_id = $1", [jsonValue(orgId)]) {
+        return stringsOf(jsonColumn(row, "disabled_products"))
+    }
+    return []
+}
+
+// Whether showing the tool to this credential makes sense.
+export func usableWith(tool: Json, granted: string[]) bool {
+    permission := tool.text("permission")
+    if permission == "" || grants(granted, permission) { return true }
+    if tool.flag("spansProviders") { return false }
+    held := providersOf(granted, permission)
+    if held.length == 0 { return false }
+    if tool.text("pluginId") != "" { return holdsFor(granted, permission, tool.text("pluginId")) }
+    for key in tool.get("schema").get("properties").keys() {
+        if includes(PLUGIN_KEYS, key) || includes(ACCOUNT_KEYS, key) || includes(RESOURCE_KEYS, key) { return true }
+    }
+    return false
+}
+
+func named(input: Json, keys: string[]) string[] {
+    var out: string[] = []
+    for key in keys {
+        value := input.get(key)
+        entries := value.kind() == "string" ? [value.asText()] : stringsOf(value)
+        for entry in entries {
+            if entry != "" && !includes(out, entry) { out.push(entry) }
+        }
+    }
+    return out
+}
+
+func pluginsAt(ctx: RouteContext, table: string, orgId: string, ids: string[]) Json[] {
+    var out: Json[] = []
+    for id in ids {
+        sql := table == "accounts" ? "SELECT plugin_id FROM accounts WHERE organization_id = $1 AND id = $2" : "SELECT plugin_id FROM resources WHERE organization_id = $1 AND id = $2"
+        for row in rowsOrLog(ctx.db, "Providers of a tool call", sql, [jsonValue(orgId), jsonValue(id)]) { out.push(row) }
+    }
+    return out
+}
+
+// Why this caller may not make this call, or "".
+export func deniedCall(call: Caller, tool: Json, input: Json) string {
+    product := tool.text("product")
+    if product != "" && includes(productsOff(call.ctx, call.who.orgId), product) {
+        return "The " + productName(product) + " app is turned off for this organization"
+    }
+    permission := tool.text("permission")
+    if permission == "" || hasPermission(call.who, permission) { return "" }
+    missing := "Missing permission: " + permission
+    held := providersOf(call.who.permissions, permission)
+    if tool.flag("spansProviders") || held.length == 0 { return missing }
+    only := " (held only for: " + join(held, ", ") + ")"
+    var touched = named(input, PLUGIN_KEYS)
+    if tool.text("pluginId") != "" && !includes(touched, tool.text("pluginId")) { touched.push(tool.text("pluginId")) }
+    accounts := named(input, ACCOUNT_KEYS)
+    owned := pluginsAt(call.ctx, "accounts", call.who.orgId, accounts)
+    if owned.length != accounts.length { return "That account is not in this organization. " + missing + only }
+    for row in owned { touched.push(row.text("plugin_id")) }
+    for row in pluginsAt(call.ctx, "resources", call.who.orgId, named(input, RESOURCE_KEYS)) { touched.push(row.text("plugin_id")) }
+    if touched.length == 0 {
+        return "This credential is limited to some providers, so the call must name one (pass pluginId, accountId or a resource id). " + missing + only
+    }
+    var refused: string[] = []
+    for plugin in touched {
+        if !holdsFor(call.who.permissions, permission, plugin) && !includes(refused, plugin) { refused.push(plugin) }
+    }
+    return refused.length == 0 ? "" : missing + " for " + join(refused, ", ") + only
+}
+
+// ---- Tools that are one request to the app ----
+
+func filled(template: string, input: Json) string {
+    var out = template
+    for key in input.keys() {
+        if input.get(key).kind() == "string" { out = replace(out, "{" + key + "}", input.text(key)) }
+    }
+    return out
+}
+
+func metricId(call: Caller, tool: Json, wanted: string) string {
+    for metric in ask(call, tool, "GET", "/business-metrics", Json {}).body.rows("metrics") {
+        if metric.text("id") == wanted || metric.text("key") == wanted { return metric.text("id") }
+    }
+    return ""
+}
+
+func runPlan(call: Caller, tool: Json, input: Json) ToolAnswer {
+    plan := tool.get("plan")
+    // Some need a second permission, which a request would only say no to.
+    also := plan.text("also")
+    if also != "" && !hasPermission(call.who, also) { return wrong("Missing permission: " + also) }
+    var rest = input
+    if plan.text("range") != "" {
+        if rest.text("to") == "" { rest = rest.set("to", jsonValue(dayAgo(call, 0))) }
+        if rest.text("from") == "" { rest = rest.set("from", jsonValue(dayAgo(call, 29))) }
+        if rest.text("from") > rest.text("to") { return wrong("from must not be after to") }
+    }
+    for key in plan.get("usual").keys() { if !rest.get(key).present() { rest = rest.set(key, plan.get("usual").get(key)) } }
+    today := plan.text("today")
+    if today != "" && rest.text(today) == "" { rest = rest.set(today, jsonValue(dayAgo(call, 0))) }
+    var path = plan.text("path")
+    for key in input.keys() {
+        if contains(path, "{" + key + "#}") {
+            id := metricId(call, tool, input.text(key))
+            if id == "" { return wrong("No business metric \"" + input.text(key) + "\".") }
+            path = replace(path, "{" + key + "#}", encodeUrlComponent(id))
+            rest = rest.dropKey(key)
+        }
+        if contains(path, "{" + key + "}") {
+            path = replace(path, "{" + key + "}", encodeUrlComponent(input.text(key)))
+            rest = rest.dropKey(key)
+        }
+    }
+    if contains(path, "{") { return wrong("An id is missing from this call.") }
+    method := plan.text("method")
+    if method == "GET" || method == "DELETE" {
+        var query: string[] = []
+        for key in rest.keys() {
+            value := rest.get(key)
+            shown := value.kind() == "string" ? value.asText() : value.kind() == "array" ? join(stringsOf(value), ",") : value.encode()
+            if value.present() { query.push(key + "=" + encodeUrlComponent(shown)) }
+        }
+        if query.length > 0 { path = path + "?" + join(query, "&") }
+        rest = Json {}
+    }
+    sent := ask(call, tool, method, path, rest)
+    if sent.status >= 200 && sent.status < 300 {
+        if plan.text("done") != "" { return gave(Json { "ok": true }) }
+        if !sent.body.exists() { return said(sent.text) }
+        if plan.text("only") != "" { return gave(sent.body.get(plan.text("only"))) }
+        return gave(plan.text("wrap") != "" ? Json {}.set(plan.text("wrap"), sent.body) : sent.body)
+    }
+    if sent.status == 404 && plan.text("gone") != "" { return wrong(filled(plan.text("gone"), input)) }
+    issues := sent.status == 400 ? issuesText(sent.body) : ""
+    if issues != "" && plan.get("bad").exists() {
+        return wrong(plan.text("bad") != "" ? plan.text("bad") + ": " + issues : issues)
+    }
+    return wrong(sent.body.text("error") != "" ? sent.body.text("error") : "The request failed (HTTP " + sent.status + ").")
+}
+
+// ---- The list, and running one ----
+
+func written() Dict<ToolHandler> {
+    all := dict<ToolHandler>()
+    for group in [resourceTools(), connectionTools(), costTools(), securityTools(), automationTools(), appTools()] {
+        for name in group.keys() { all.put(name, group.getOr(name, runPlan)) }
+    }
+    return all
+}
+
+export func hasHandler(tool: Json) bool { return tool.get("plan").present() || written().has(tool.text("name")) }
+
+export func offeredTools(ctx: RouteContext, orgId: string) Json[] {
+    off := productsOff(ctx, orgId)
+    own := written()
+    var out: Json[] = []
+    for tool in generalTools() {
+        if (tool.get("plan").present() || own.has(tool.text("name"))) && !includes(off, tool.text("product")) { out.push(tool) }
+    }
+    return out
+}
+
+export func annotationsOf(tool: Json) Json {
+    open := tool.flag("openWorld") || tool.text("pluginId") != ""
+    if tool.text("risk") == "read" { return Json { title: tool.text("title"), readOnlyHint: true, openWorldHint: open } }
+    return Json { title: tool.text("title"), readOnlyHint: false, destructiveHint: tool.text("risk") == "destructive" || tool.flag("overwrites"), openWorldHint: open }
+}
+
+// Checks the caller, then runs the tool.
+export func runTool(call: Caller, tool: Json, input: Json) ToolAnswer {
+    denied := deniedCall(call, tool, input)
+    if denied != "" { return wrong(denied) }
+    run := written().getOr(tool.text("name"), runPlan)
+    return run(call, tool, input)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_limited_credential_holds_a_permission_only_for_its_providers() {
+        granted := ["resources:aws:read", "costs:read"]
+        assertEq(join(providersOf(granted, "resources:read"), ","), "aws")
+        assert(holdsFor(granted, "resources:read", "aws"), "aws")
+        assert(!holdsFor(granted, "resources:read", "gcp"), "gcp")
+        assert(!holdsFor(granted, "resources:write", "aws"), "write")
+        naming := Json { permission: "resources:read", schema: Json { properties: Json { accountId: Json {} } } }
+        assert(usableWith(naming, granted), "can name a provider")
+        assert(!usableWith(Json { permission: "resources:read", schema: Json {} }, granted), "cannot name one")
+        assert(!usableWith(naming.set("spansProviders", jsonValue(true)), granted), "spans providers")
+    }
+
+    [test]
+    func every_planned_tool_is_complete() {
+        var planned = 0
+        for tool in generalTools() {
+            if !tool.get("plan").present() { continue }
+            planned = planned + 1
+            assert(startsWith(tool.get("plan").text("path"), "/"), tool.text("name"))
+            assert(tool.get("schema").text("type") == "object", tool.text("name"))
+        }
+        assertEq(planned, 82)
+    }
+}

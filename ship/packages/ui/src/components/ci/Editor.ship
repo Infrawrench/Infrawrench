@@ -1,0 +1,37 @@
+import { Connections } from "./Connections"
+import { Graph } from "./Graph"
+import { setText } from "../services/form"
+import { jsonField } from "std/json"
+import { uuid } from "std/crypto"
+import { ManualDialog } from "./Manual"
+import { ClearCache } from "./Caches"
+
+export func CiEditor(org: string, token: string, instance: string, target: string, write: bool, approve: bool, manage: bool, busy: bool,
+    changeBusy: (v: bool) => void, finish: (result: string) => void) {
+    kind := jsonField(target,"kind")
+    if kind == "connections" {
+        return <Connections org={org} token={token} instance={instance} target={target} manage={manage} busy={busy} changeBusy={changeBusy} finish={finish} />
+    }
+    if kind == "graph" {
+        pipeline := jsonField(target,"pipeline")
+        return (
+            <div role="dialog" ariaModal ariaLabel={jsonField(pipeline,"name")} class="absolute inset-0 flex flex-col bg-surface">
+                <Graph pipeline={pipeline} runId={instance} full={true} visibleHeight={0}
+                    pick={(uid: string) => { finish(setText(setText("{}","pick",uid),"event",instance)) }}
+                    toggle={(uid: string) => { finish(setText(setText("{}","toggle",uid),"event",uuid())) }}
+                    expand={() => { finish("") }} />
+            </div>
+        )
+    }
+    title := kind == "manual" ? "Run " + jsonField(jsonField(target,"pipeline"),"name") : "Clear the cache of " + jsonField(target,"accountLogin") + "/" + jsonField(target,"repo")
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("") } }} />
+            {kind == "manual" && approve ? (
+                <ManualDialog org={org} token={token} instance={instance} target={target} busy={busy} changeBusy={changeBusy} finish={finish} />
+            ) : kind == "clear" && write ? (
+                <ClearCache org={org} token={token} instance={instance} target={target} busy={busy} changeBusy={changeBusy} finish={finish} />
+            ) : null}
+        </div>
+    )
+}

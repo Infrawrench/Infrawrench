@@ -1,0 +1,298 @@
+import { jsonValue, indexBy } from "std/json"
+import { dict, Dict, includes } from "std/collections"
+import { trim, len } from "std/str"
+import { testPattern } from "std/regex"
+import { drivers, modes } from "./schema"
+import { checkKeys, invalidType, problem, warning, withOption } from "./issues"
+
+func label(item: Json) string {
+    if item.kind() == "object" { return "[object Object]" }
+    return item.present() ? item.asText() : "null"
+}
+
+func choices(issues: Dict<Json[]>, source: Json, path: string, options: string[], providers: bool) Json {
+    if !source.exists() { return source }
+    if source.kind() != "array" {
+        invalidType(issues,path)
+        return jsonValue(null)
+    }
+    if source.list().length == 0 {
+        problem(issues,path + " cannot be an empty list.")
+        return jsonValue(null)
+    }
+    seen := dict<bool>()
+    var values: string[] = []
+    for item in source.list() {
+        id := label(item)
+        valid := item.kind() == "string" && includes(options,id)
+        if !valid { problem(issues,(providers ? "Unknown provider \"" : "Unknown client \"") + id + "\".") }
+        else if seen.has(id) { problem(issues,id + " is listed twice.") }
+        if valid || (providers && item.kind() == "string") { values.push(id) }
+        seen.put(id,true)
+    }
+    return jsonValue(values)
+}
+
+func environment(issues: Dict<Json[]>, path: string, source: Json) Json[] {
+    names := dict<bool>()
+    var variables: Json[] = []
+    for index, entry := range source.list() {
+        prefix := path + "." + index
+        if entry.kind() != "object" {
+            invalidType(issues,prefix)
+            continue
+        }
+        checkKeys(issues,entry,prefix,["name","value"])
+        name := entry.get("name").kind() == "string" ? trim(entry.text("name")) : ""
+        if len(name) > 128 || !testPattern("^[a-zA-Z_][a-zA-Z0-9_]*$","",name) {
+            problem(issues,"\"" + name + "\" is not a valid environment variable name.")
+        } else if names.has(name) { problem(issues,name + " is listed twice.") }
+        names.put(name,true)
+        if entry.get("value").kind() != "string" {
+            invalidType(issues,prefix + ".value")
+            continue
+        }
+        value := entry.text("value")
+        if trim(value) != "" && testPattern("KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH","i",name) {
+            warning(issues,name + " looks like a credential. Every user on the server can read the policy, so keep credentials out of it.")
+        }
+        variables.push(Json { name, value })
+    }
+    return variables
+}
+
+func instances(issues: Dict<Json[]>, raw: Json, allowed: string[]) Json {
+    var result = Json {}
+    for name in raw.keys() {
+        path := "limits.providers.instances." + name
+        entry := raw.get(name)
+        if !includes(allowed,name) { problem(issues,"Unknown provider \"" + name + "\".") }
+        if entry.kind() != "object" {
+            invalidType(issues,path)
+            continue
+        }
+        checkKeys(issues,entry,path,["locked","environment","binaryPath","launchArgs"])
+        if entry.get("locked").kind() != "boolean" { invalidType(issues,path + ".locked") }
+        var instance = Json { locked: entry.flag("locked") }
+        for key in ["binaryPath","launchArgs"] {
+            instance = withOption(issues,instance,entry,path,key,"string")
+        }
+        env := entry.get("environment")
+        if env.kind() == "array" { instance = instance.set("environment",environment(issues,path + ".environment",env)) }
+        else if env.exists() { invalidType(issues,path + ".environment") }
+        result = result.set(name,instance)
+    }
+    return result
+}
+
+func providers(issues: Dict<Json[]>, source: Json) Json {
+    path := "limits.providers"
+    checkKeys(issues,source,path,["allowedDrivers","instances"])
+    allowed := indexBy(drivers(),"id").keys()
+    list := choices(issues,source.get("allowedDrivers"),path + ".allowedDrivers",allowed,true)
+    var output = Json {}
+    if list.present() { output = output.set("allowedDrivers",list) }
+    raw := source.get("instances")
+    if raw.kind() == "object" { output = output.set("instances",instances(issues,raw,allowed)) }
+    else if raw.exists() { invalidType(issues,path + ".instances") }
+    return output
+}
+
+func updates(issues: Dict<Json[]>, source: Json) Json {
+    path := "limits.updates"
+    checkKeys(issues,source,path,["mode","feedUrl","allowNightly"])
+    mode := source.text("mode")
+    if !includes(["auto","off"],mode) { problem(issues,"Choose whether T3 Code checks for updates.") }
+    defaults := Json { mode: mode == "off" ? "off" : "auto" }
+    feed := withOption(issues,defaults,source,path,"feedUrl","string")
+    if feed.get("feedUrl").present() {
+        if !testPattern("^https://[^\\s/]+","i",trim(feed.text("feedUrl"))) {
+            problem(issues,"The update feed must be an https URL.")
+        }
+        warning(issues,"Only the T3 Code desktop app reads the update feed; the server on an agent VM updates through npm.")
+    }
+    return withOption(issues,feed,source,path,"allowNightly","boolean")
+}
+
+export func readLimits(issues: Dict<Json[]>, input: Json) Json {
+    checkKeys(issues,input,"limits",["maxRuntimeMode","clients","connect","webhookTasks","telemetry","browserCookieImport","providers","updates"])
+    var result = Json {}
+    mode := input.get("maxRuntimeMode")
+    if mode.exists() {
+        if indexBy(modes(),"id").get(mode.asText()).present() { result = result.set("maxRuntimeMode",mode) }
+        else { problem(issues,"Unknown permission mode.") }
+    }
+    clients := choices(issues,input.get("clients"),"limits.clients",["desktop","local-browser","remote"],false)
+    if clients.present() { result = result.set("clients",clients) }
+    for key in ["connect","webhookTasks","telemetry","browserCookieImport"] {
+        result = withOption(issues,result,input,"limits",key,"boolean")
+    }
+    for section in ["providers","updates"] {
+        group := input.get(section)
+        if !group.exists() { continue }
+        if group.kind() != "object" { invalidType(issues,"limits." + section) }
+        else { result = result.set(section,section == "providers" ? providers(issues,group) : updates(issues,group)) }
+    }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func joinedIssues(issues: Dict<Json[]>, level: string) string {
+        var out = ""
+        for item in issues.getOr(level, []) {
+            out = out + item.text("text") + "\n"
+        }
+        return out
+    }
+
+    [test]
+    func read_limits_accepts_valid_limits_and_flags_unknown_options() {
+        issues := dict<Json[]>()
+        valid := readLimits(issues, Json {
+            maxRuntimeMode: "auto",
+            clients: ["desktop", "remote"],
+            connect: true,
+            webhookTasks: false,
+            telemetry: false,
+            browserCookieImport: true,
+            providers: Json {
+                allowedDrivers: ["codex", "claudeAgent"],
+                instances: Json {
+                    codex: Json {
+                        locked: true,
+                        binaryPath: "/usr/bin/codex",
+                        launchArgs: "--fast",
+                        environment: [Json { name: "APP_ENV", value: "prod" }]
+                    }
+                }
+            },
+            updates: Json { mode: "off", allowNightly: false }
+        })
+        assert(!issues.has("error"))
+        assert(!issues.has("warning"))
+        assertEq(valid.text("maxRuntimeMode"), "auto")
+        assertEq(valid.get("clients").list().length, 2)
+        assert(valid.flag("connect"))
+        assert(!valid.flag("telemetry"))
+        assertEq(valid.get("providers").get("instances").get("codex").text("binaryPath"), "/usr/bin/codex")
+        assertEq(valid.get("updates").text("mode"), "off")
+
+        badIssues := dict<Json[]>()
+        parsedBad := readLimits(badIssues, Json { maxRuntimeMode: "root", extra: true })
+        assert(!parsedBad.get("maxRuntimeMode").exists())
+        text := joinedIssues(badIssues, "error")
+        assertContains(text, "Unknown permission mode.")
+        assertContains(text, "T3 Code does not know \"extra\" at limits.extra")
+    }
+
+    [test]
+    func choices_reject_empty_lists_wrong_types_unknown_and_duplicate_entries() {
+        emptyIssues := dict<Json[]>()
+        parsedEmpty := readLimits(emptyIssues, Json {
+            clients: [],
+            providers: Json { allowedDrivers: [] }
+        })
+        assert(!parsedEmpty.get("clients").exists())
+        emptyText := joinedIssues(emptyIssues, "error")
+        assertContains(emptyText, "limits.clients cannot be an empty list.")
+        assertContains(emptyText, "limits.providers.allowedDrivers cannot be an empty list.")
+
+        badIssues := dict<Json[]>()
+        parsedBad := readLimits(badIssues, Json {
+            clients: ["remote", "remote", "tablet"],
+            providers: Json { allowedDrivers: ["codex", "bogus"] }
+        })
+        assertEq(parsedBad.get("clients").list().length, 2)
+        badText := joinedIssues(badIssues, "error")
+        assertContains(badText, "remote is listed twice.")
+        assertContains(badText, "Unknown client \"tablet\".")
+        assertContains(badText, "Unknown provider \"bogus\".")
+
+        typeIssues := dict<Json[]>()
+        ignored := readLimits(typeIssues, Json { clients: "remote" })
+        assert(!ignored.get("clients").exists())
+        assertContains(joinedIssues(typeIssues, "error"), "limits.clients has the wrong type.")
+    }
+
+    [test]
+    func provider_instances_validate_env_names_and_warn_on_credentials() {
+        warnIssues := dict<Json[]>()
+        parsedWarn := readLimits(warnIssues, Json {
+            providers: Json {
+                instances: Json {
+                    codex: Json {
+                        locked: true,
+                        environment: [
+                            Json { name: "API_TOKEN", value: "abc" },
+                            Json { name: "EMPTY_SECRET", value: "" }
+                        ]
+                    }
+                }
+            }
+        })
+        assert(!warnIssues.has("error"))
+        assertEq(parsedWarn.get("providers").get("instances").get("codex").rows("environment").length, 2)
+        assertEq(warnIssues.getOr("warning", []).length, 1)
+        assertContains(joinedIssues(warnIssues, "warning"), "API_TOKEN looks like a credential.")
+
+        badIssues := dict<Json[]>()
+        ignored := readLimits(badIssues, Json {
+            providers: Json {
+                instances: Json {
+                    bogus: Json {
+                        locked: "yes",
+                        environment: [
+                            Json { name: "1BAD", value: "x" },
+                            Json { name: "DUP_KEY", value: "a" },
+                            Json { name: "DUP_KEY", value: 123 }
+                        ]
+                    }
+                }
+            }
+        })
+        assert(ignored.get("providers").get("instances").get("bogus").present())
+        badText := joinedIssues(badIssues, "error")
+        assertContains(badText, "Unknown provider \"bogus\".")
+        assertContains(badText, "limits.providers.instances.bogus.locked has the wrong type.")
+        assertContains(badText, "\"1BAD\" is not a valid environment variable name.")
+        assertContains(badText, "DUP_KEY is listed twice.")
+        assertContains(badText, "limits.providers.instances.bogus.environment.2.value has the wrong type.")
+    }
+
+    [test]
+    func updates_require_valid_mode_and_https_feed_url() {
+        okIssues := dict<Json[]>()
+        parsedOk := readLimits(okIssues, Json {
+            updates: Json {
+                mode: "auto",
+                feedUrl: "https://updates.example.org/feed.json",
+                allowNightly: true
+            }
+        })
+        assert(!okIssues.has("error"))
+        assertEq(parsedOk.get("updates").text("feedUrl"), "https://updates.example.org/feed.json")
+        assertContains(joinedIssues(okIssues, "warning"), "Only the T3 Code desktop app reads the update feed")
+
+        badIssues := dict<Json[]>()
+        parsedBad := readLimits(badIssues, Json {
+            updates: Json {
+                mode: "manual",
+                feedUrl: "http://updates.example.org/feed.json"
+            }
+        })
+        assertEq(parsedBad.get("updates").text("mode"), "auto")
+        badText := joinedIssues(badIssues, "error")
+        assertContains(badText, "Choose whether T3 Code checks for updates.")
+        assertContains(badText, "The update feed must be an https URL.")
+
+        typeIssues := dict<Json[]>()
+        ignored := readLimits(typeIssues, Json { providers: "codex", updates: true })
+        assertEq(ignored.keys().length, 0)
+        typeText := joinedIssues(typeIssues, "error")
+        assertContains(typeText, "limits.providers has the wrong type.")
+        assertContains(typeText, "limits.updates has the wrong type.")
+    }
+}

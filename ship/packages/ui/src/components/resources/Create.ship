@@ -1,0 +1,156 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { focusControl } from "std/app"
+import { sleep } from "std/time"
+import { getResourceTypeDisplayName } from "@infrawrench/ship-plugins"
+import { ErrorLines } from "../ErrorLines"
+import { FieldActions } from "./fields/Actions"
+import { ResourceInput, inputValues, madeInput, resourceInputs, inputError, inputValue, changeInput, visibleInputs } from "./form"
+import { createTarget, prepareCreateForm, providerValues, providerPrices, providerEstimate, saveProviderResource } from "./create-model"
+import { ProviderField } from "./ProviderField"
+import { Estimates } from "./Estimates"
+
+export func CreateResourceDialog(org: string, token: string, instance: string, target: string, write: bool, changeBusy: (busy: bool) => void, finish: (saved: string) => void) {
+    var current = ""
+    var inputs: ResourceInput[] = []
+    var form = ""
+    var saving = false
+    var start = false
+    var issue = ""
+    var sequence = 0
+    var sampled = ""
+    var priced = ""
+    var prices = "{}"
+    var estimate = ""
+    var made = Json {}
+    account := jsonField(target,"accountId")
+    plugin := jsonField(target,"pluginId")
+    typeId := jsonField(target,"resourceTypeId")
+    displayName := jsonField(target,"typeName") == "" ? getResourceTypeDisplayName(plugin,typeId) : jsonField(target,"typeName")
+    title := "Create " + (displayName == "" ? typeId : displayName)
+    if current != instance {
+        current = instance
+        start = true
+        saving = false
+    }
+    if start {
+        start = false
+        inputs = []
+        issue = ""
+        form = ""
+        sampled = ""
+        estimate = ""
+        priced = ""
+        prices = "{}"
+        sequence = sequence + 1
+        if !write {
+            form = "{\"error\":\"You need permission to create resources in this organization.\"}"
+        } else if account == "" || plugin == "" || typeId == "" {
+            form = "{\"error\":\"Select an account and a resource type.\"}"
+        } else {
+            spawn (() => {
+                model := prepareCreateForm(org,token,target)
+                if current != instance { return }
+                form = model
+                fields := resourceInputs(jsonSubArray(jsonField(model,"config"),"fields"),jsonField(model,"values"))
+                inputs = fields
+                initial := visibleInputs(fields,false)
+                if initial.length > 0 { focusControl("resource-field-" + initial[0].key) }
+            })()
+        }
+    }
+    config := jsonField(form,"config")
+    failure := jsonField(form,"error")
+    ready := write && config != "" && failure == ""
+    values := providerValues(inputs,true,false)
+    region := inputValue(inputs,jsonField(form,"regionKey"))
+    if ready && !saving && sampled != values {
+        sampled = values
+        estimate = ""
+        sequence = sequence + 1
+        ticket := sequence
+        sample := values
+        zone := region
+        spawn (() => {
+            sleep(220)
+            if current != instance || sequence != ticket { return }
+            if priced != "/" + zone {
+                rates := providerPrices(org,token,target,form,zone)
+                if current != instance || sequence != ticket { return }
+                priced = "/" + zone
+                prices = rates
+            }
+            display := providerEstimate(org,token,target,config,sample,prices)
+            if current == instance && sequence == ticket { estimate = display }
+        })()
+    }
+    fields := visibleInputs(inputs,false)
+    editors := visibleInputs(inputs,true)
+    split := editors.length > 0
+    problem := inputError(inputs)
+    disabled := !ready || problem != "" || saving
+    policy := jsonField(form,"policy")
+    size := split ? "w-[1100px] h-80/100" : "w-[560px] max-h-72/100"
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { inputs = []; current = ""; finish("") } }} />
+            <div class={size + " max-w-96/100 bg-surface-raised border border-border-strong rounded-xl shadow-2xl flex flex-col text-on-surface"}>
+                <div class="flex items-center justify-between gap-3 px-6 py-4 border-b border-border shrink-0">
+                    <h2 class="text-base font-semibold flex-1 min-w-0 truncate">{title}</h2>
+                    <Estimates data={estimate} />
+                    <button ariaLabel="Close" disabled={saving} class="text-on-surface-muted hover:text-on-surface" onClick={() => { inputs = []; current = ""; finish("") }}><icon name="x" class="size-5" /></button>
+                </div>
+                {policy != "" ? (
+                    <div class="px-6 pt-3 shrink-0">
+                        <span class="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning whitespace-normal">{"Org policy requires tags: " + policy}</span>
+                    </div>
+                ) : null}
+                <div class={split ? "flex flex-1 min-h-0" : "flex flex-col min-h-0"}>
+                    <div class={split ? "w-[440px] shrink-0 overflow-y-auto flex flex-col gap-6 px-6 py-5 border-r border-border" : "overflow-y-auto flex flex-col gap-6 px-6 py-5"}>
+                        {form == "" ? (<span role="status" class="text-sm text-on-surface-muted py-8 text-center">Loading options...</span>) : null}
+                        {failure != "" ? (
+                            <div class="flex flex-col items-start gap-2">
+                                <ErrorLines message={failure} />
+                                {write ? (<button class="text-sm text-accent underline" onClick={() => { start = true }}>Try again</button>) : null}
+                            </div>
+                        ) : null}
+                        {fields.map((item) => (
+                            <div class="flex flex-col gap-2 shrink-0">
+                            <ProviderField instance={instance + "/" + made.num(item.key)} org={org} token={token} account={account} input={item} locked={saving}
+                                region={inputValue(inputs,jsonField(item.field,"scopeFromFieldKey"))} filter={inputValue(inputs,jsonField(item.field,"filterByFieldKey"))} prices={jsonField(estimate,"labels")}
+                                edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
+                            <FieldActions owner={instance + "/" + item.key} org={org} token={token} target={createTarget(target)} raw={item.field} values={inputValues(inputs).encode()} locked={saving}
+                                done={(result: string) => { inputs = madeInput(inputs,item.key,result); made = made.set(item.key,made.num(item.key) + 1); issue = "" }} />
+                            </div>
+                        ))}
+                    </div>
+                    {editors.map((editor) => (
+                        <ProviderField instance={instance} org={org} token={token} account={account} input={editor} locked={saving} region="" prices="" filter=""
+                            edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
+                    ))}
+                </div>
+                <div class="px-6 py-4 border-t border-border shrink-0 flex flex-col">
+                    {issue != "" ? (<div class="mb-3"><ErrorLines message={issue} /></div>) : null}
+                    <div class="flex gap-3">
+                        <button disabled={saving} class="flex-1 px-4 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary bg-surface-overlay hover:bg-surface-sunken rounded-lg" onClick={() => { inputs = []; current = ""; finish("") }}>Cancel</button>
+                        <button disabled={disabled} title={problem} class="flex-1 px-4 py-2 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50 rounded-lg"
+                            onClick={() => {
+                                if saving || disabled || !write { return }
+                                saving = true
+                                issue = ""
+                                changeBusy(true)
+                                data := providerValues(inputs,false,false)
+                                spawn (() => {
+                                    result := saveProviderResource(org,token,target,data)
+                                    if current != instance { return }
+                                    saving = false
+                                    changeBusy(false)
+                                    issue = jsonField(result,"error")
+                                    if issue == "" { inputs = []; current = ""; finish(result) }
+                                })()
+                            }}>{saving ? "Creating..." : title}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

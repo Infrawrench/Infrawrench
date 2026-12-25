@@ -1,0 +1,115 @@
+import { Dict, dict, compareText, concat, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { round } from "std/math"
+import { CostView, allocationRules, namesCaller, neededColumns, readDivided, readOnly, ruleClaims, ruleKeys, withTags } from "./cost_rows"
+import { convertTotals, currencySettings, openBook, shownCurrency } from "./currency"
+import { Adjustments, adjustmentsOf, claimsOf, fixedCharge, markedUp, moveOf } from "./adjust"
+import { rowsOrLog } from "./found"
+import { dayPlus } from "./ranges"
+
+// What each cost centre spent, for charging teams back.
+
+export struct Showback {
+    report: Json
+    problem: string
+}
+
+func plus(into: Json, more: Json) Json {
+    var out = into
+    for code in more.keys() { out = out.set(code, jsonValue(round((out.num(code) + more.num(code)) * 1000000) / 1000000)) }
+    return out
+}
+
+// A centre, everything under it, and what they add up to.
+func branch(centre: Json, depth: number, centres: Json[], own: Dict<Json>, done: Dict<bool>) Json[] {
+    id := centre.text("id")
+    done.put(id, true)
+    mine := own.getOr(id, Json {})
+    var total = mine
+    var below: Json[] = []
+    for child in centres {
+        if child.text("parent_id") != id || done.has(child.text("id")) { continue }
+        rows := branch(child, depth + 1, centres, own, done)
+        total = plus(total, rows[0].get("subtreeTotals"))
+        for row in rows { below.push(row) }
+    }
+    var out: Json[] = []
+    out.push(Json { costCentreId: id, name: centre.text("name"), totals: mine, subtreeTotals: total, parentId: centre.text("parent_id") != "" ? jsonValue(centre.text("parent_id")) : jsonValue(null), depth })
+    for row in below { out.push(row) }
+    return out
+}
+
+export func showbackOf(view: CostView, first: string, last: string, basis: string, asked: string, adjusted: bool) Showback {
+    db := view.db
+    orgId := view.orgId
+    rules := allocationRules(view.db, view.orgId)
+    adjustments := adjusted ? adjustmentsOf(db, orgId) : Adjustments { rules: [], factors: [], moves: [], fixed: [] }
+    var tagged: string[] = []
+    for rule in rules { tagged.push(rule.get("match").text("tagKey")) }
+    read := namesCaller(tagged) ? readDivided(view, first, last) : readOnly(view, neededColumns(view, ["currency"], [], [], concat(rules, claimsOf(adjustments)), ruleKeys(rules), first, last), first, last, "", [])
+    if read.problem != "" { return Showback { report: Json {}, problem: "Cost data could not be read. Try again shortly." } }
+    centres := sorted(rowsOrLog(db, "Cost centres", "SELECT id, name, parent_id FROM cost_centres WHERE organization_id = $1", [jsonValue(orgId)]), (a: Json, b: Json) => compareText(a.text("name") + a.text("id"), b.text("name") + b.text("id")))
+    var ids: string[] = []
+    for c in centres { ids.push(c.text("id")) }
+
+    own := dict<Json>()
+    var all = Json {}
+    var raw = Json {}
+    column := basis == "amortized" ? "amortizedAmount" : (basis == "blended" ? "blendedAmount" : "amount")
+    ready := withTags(view, read.rows, ruleKeys(rules), first, last)
+    if ready.problem != "" { return Showback { report: Json {}, problem: ready.problem } }
+    for row in ready.rows {
+        var centre = ""
+        for rule in rules {
+            if ruleClaims(rule.get("match"), row) {
+                centre = rule.text("cost_centre_id")
+                break
+            }
+        }
+        target := moveOf(adjustments, row)
+        if target.text("kind") == "cost_centre" { centre = target.text("id") }
+        code := row.text("currency")
+        spent := Json {}.set(code, jsonValue(markedUp(adjustments, row).num(column)))
+        own.put(centre, plus(own.getOr(centre, Json {}), spent))
+        all = plus(all, spent)
+        raw = plus(raw, Json {}.set(code, row.get(column)))
+    }
+    // A flat fee is owed whether or not the provider billed anything.
+    var fixed = Json {}
+    for fee in adjustments.fixed {
+        charge := Json {}.set(fee.text("currency"), jsonValue(fixedCharge(fee.num("amount"), fee.text("period"), first, last)))
+        centre := fee.text("targetKind") == "cost_centre" && includes(ids, fee.text("targetId")) ? fee.text("targetId") : ""
+        own.put(centre, plus(own.getOr(centre, Json {}), charge))
+        fixed = plus(fixed, charge)
+    }
+
+    var rows: Json[] = []
+    done := dict<bool>()
+    for c in centres {
+        if c.text("parent_id") == "" || !includes(ids, c.text("parent_id")) { for row in branch(c, 0, centres, own, done) { rows.push(row) } }
+    }
+    for c in centres {
+        if !done.has(c.text("id")) { for row in branch(c, 0, centres, own, done) { rows.push(row) } }
+    }
+    loose := own.getOr("", Json {})
+    if loose.keys().length > 0 { rows.push(Json { costCentreId: jsonValue(null), name: "Unallocated", totals: loose, subtreeTotals: loose, parentId: jsonValue(null), depth: 0 }) }
+
+    // A closed period converts at the rate of its last day.
+    settings := currencySettings(db, orgId)
+    shown := shownCurrency(settings, asked)
+    book := openBook(db, orgId, settings, dayPlus(last, -7), last)
+    var out: Json[] = []
+    var currencies: string[] = []
+    for row in rows {
+        total := convertTotals(book, row.get("subtreeTotals"), shown, last).get("totals")
+        for code in total.keys() { if !includes(currencies, code) { currencies.push(code) } }
+        out.push(row.merge(Json { totals: convertTotals(book, row.get("totals"), shown, last).get("totals"), subtreeTotals: total }))
+    }
+    var report = Json { "from": first, to: last, currencies: sorted(currencies, (a: string, b: string) => compareText(a, b)), centres: out }
+    conversion := convertTotals(book, all, shown, last).get("conversion")
+    if conversion.present() { report = report.set("conversion", conversion) }
+    if adjusted {
+        report = report.set("adjustment", Json { rules: adjustments.rules, rawTotals: convertTotals(book, raw, shown, last).get("totals"), fixedTotals: convertTotals(book, fixed, shown, last).get("totals") })
+    }
+    return Showback { report, problem: "" }
+}

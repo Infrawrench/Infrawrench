@@ -1,0 +1,231 @@
+import { WorkflowPage } from "@infrawrench/ship-storage/schema/workflows"
+import { postNotification } from "std/host"
+import { jsonValue } from "std/json"
+import { sql, transact, writeRows } from "std/sqlite"
+import { uuid } from "std/crypto"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { min, max } from "std/math"
+import { substring, len } from "std/str"
+import { HostReply, containsSecret } from "./interaction"
+
+export struct PageNotifier {
+    send?: async (title: string, message: string) => bool
+}
+
+func pageKey(key: string) string {
+    return key == "" ? "default" : substring(key,0,min(200,len(key)))
+}
+
+export func clearPage(path: string, workflow: string, key: string, secrets: string[]) HostReply {
+    if containsSecret(jsonValue(key),secrets) { return HostReply.Err("A page key cannot contain a secret.") }
+    result := writeRows(path, sql`DELETE FROM ${WorkflowPage}
+        WHERE workflow_id = ${workflow} AND key = ${pageKey(key)}`)
+    return result.text("error") == "" ? HostReply.Void : HostReply.Err("Could not clear this page.")
+}
+
+// A concurrent editor or scheduler sees the claim while delivery is in flight.
+// Never hold a write lock during a notification or undo a later clear/send.
+func reserve(path: string, workflow: string, spec: Json, allowed: bool) Json {
+    key := pageKey(spec.text("key"))
+    time := now()
+    id := uuid()
+    cooldown := spec.get("cooldownMinutes").present() ? max(spec.num("cooldownMinutes"),0) * 60000 : 3600000
+    threshold := time - min(cooldown, 8640000000000000)
+    steps := [
+        sql`SELECT id, last_paged_at, last_message FROM ${WorkflowPage}
+            WHERE workflow_id = ${workflow} AND key = ${key}`,
+        sql`INSERT INTO ${WorkflowPage}(id, workflow_id, key, last_paged_at, last_message)
+            SELECT ${id}, ${workflow}, ${key}, ${isoFromMillis(time)}, ${spec.get("message")} WHERE ${allowed}
+            ON CONFLICT(workflow_id, key) DO UPDATE SET id = excluded.id,
+                last_paged_at = excluded.last_paged_at, last_message = excluded.last_message
+            WHERE round((julianday(last_paged_at) - 2440587.5) * 86400000) <= ${threshold}`
+    ]
+    result := transact(path,"write",steps)
+    if result.text("error") != "" { return Json { "error": "Could not reserve the page." } }
+    results := result.get("results")
+    last := results.at(0).get("rows").at(0)
+    if results.at(1).num("changes") == 1 { return Json { id, last } }
+    if last.present() {
+        retry := isoMillis(last.text("last_paged_at")) + cooldown
+        if retry > time { return Json { retryAt: isoFromMillis(min(retry,8640000000000000)) } }
+    }
+    return Json { "error": "Desktop alert limit reached for this run." }
+}
+
+func release(path: string, claim: Json) {
+    id := claim.text("id")
+    last := claim.get("last")
+    if last.present() {
+        writeRows(path, sql`UPDATE ${WorkflowPage} SET id = ${last.get("id")},
+            last_paged_at = ${last.get("last_paged_at")}, last_message = ${last.get("last_message")}
+            WHERE id = ${id}`)
+    } else {
+        writeRows(path, sql`DELETE FROM ${WorkflowPage} WHERE id = ${id}`)
+    }
+}
+
+export func pageHandler(path: string, workflow: string, name: string, secrets: string[], notifier: PageNotifier) async (spec: Json) => HostReply {
+    channels := Json { sms: 0, push: 0, slack: 0, msTeams: 0 }
+    var count = 0
+    return (spec: Json) => {
+        if containsSecret(spec,secrets) { return HostReply.Err("A page cannot contain a secret.") }
+        claim := reserve(path,workflow,spec,count < 10)
+        if claim.text("error") != "" { return HostReply.Err(claim.text("error")) }
+        if claim.text("retryAt") != "" {
+            return HostReply.Ok(channels.merge(Json { delivered: false, suppressed: true, retryAt: claim.text("retryAt") }))
+        }
+        count += 1
+        title := spec.get("title").present() ? spec.text("title") : name
+        message := spec.text("message")
+        var delivered = false
+        if notifier.send != null {
+            delivered = notifier.send(title, message)
+        } else {
+            delivered = postNotification(title,message)
+        }
+        if !delivered {
+            release(path,claim)
+            return HostReply.Err("Could not post a desktop notification.")
+        }
+        return HostReply.Ok(channels.merge(Json { delivered: true, suppressed: false }))
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, fail } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { readRows } from "std/sqlite"
+    import { oneshot, awaitOneshot } from "std/sync"
+    import { Workflow, workflowTables } from "@infrawrench/ship-storage/schema/workflows"
+
+    func initWorkflowDb(path: string) {
+        var steps = workflowTables()
+        steps.push(sql`INSERT INTO ${Workflow}(id, name) VALUES ('one', 'test'), ('two', 'other')`)
+        res := transact(path, "create", steps)
+        assertEq(res.text("error"), "")
+    }
+
+    func callPage(fn: async (spec: Json) => HostReply, spec: Json) HostReply {
+        return fn(spec)
+    }
+
+    func unwrapPageOk(reply: HostReply) Json {
+        var out = jsonValue(null)
+        match reply {
+            HostReply.Ok(val) => { out = val },
+            HostReply.Void => fail("expected HostReply.Ok, got Void"),
+            HostReply.Err(msg) => fail("expected HostReply.Ok, got Err: " + msg),
+        }
+        return out
+    }
+
+    func unwrapPageErr(reply: HostReply) string {
+        var out = ""
+        match reply {
+            HostReply.Err(msg) => { out = msg },
+            HostReply.Ok(val) => fail("expected HostReply.Err, got Ok: " + val.encode()),
+            HostReply.Void => fail("expected HostReply.Err, got Void"),
+        }
+        return out
+    }
+
+    [test]
+    func page_uses_workflow_title_survives_restarts_clears_by_key_and_rejects_secrets() {
+        dir := tempFolder("ship-wf-page-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowDb(path)
+
+        var titles: string[] = []
+        var bodies: string[] = []
+        notifier := PageNotifier {
+            send: (title: string, body: string) => {
+                titles.push(title)
+                bodies.push(body)
+                return true
+            }
+        }
+
+        firstRun := pageHandler(path, "one", "test", ["top-secret"], notifier)
+        r1 := unwrapPageOk(firstRun(Json { message: "disk full", key: "disk" }))
+        assertEq(r1.flag("delivered"), true)
+        assertEq(r1.flag("suppressed"), false)
+
+        // Fresh handler simulates a worker restart; cooldown persists in SQLite.
+        restartedRun := pageHandler(path, "one", "test", ["top-secret"], notifier)
+        r2 := unwrapPageOk(restartedRun(Json { message: "disk full", key: "disk" }))
+        assertEq(r2.flag("delivered"), false)
+        assertEq(r2.flag("suppressed"), true)
+        assert(r2.text("retryAt") != "")
+
+        // Another workflow has an independent cooldown key space.
+        otherWf := pageHandler(path, "two", "other", [], notifier)
+        r3 := unwrapPageOk(otherWf(Json { message: "disk full", key: "disk" }))
+        assertEq(r3.flag("delivered"), true)
+        assertEq(r3.flag("suppressed"), false)
+
+        // Clearing by key allows an immediate re-page with a custom title.
+        match clearPage(path, "one", "disk", ["top-secret"]) {
+            HostReply.Void => assert(true),
+            HostReply.Ok(_) => fail("expected HostReply.Void from clearPage"),
+            HostReply.Err(msg) => fail("unexpected clearPage error: " + msg),
+        }
+        r4 := unwrapPageOk(restartedRun(Json { key: "disk", title: "Storage", message: "try again" }))
+        assertEq(r4.flag("delivered"), true)
+
+        assertEq(titles, ["test", "other", "Storage"])
+        assertEq(bodies, ["disk full", "disk full", "try again"])
+
+        // Secret material is refused in both page payloads and clear keys.
+        assertContains(unwrapPageErr(restartedRun(Json { message: "leak top-secret" })), "secret")
+        assertContains(unwrapPageErr(clearPage(path, "one", "top-secret", ["top-secret"])), "secret")
+
+        dir.close()
+    }
+
+    [test]
+    func concurrent_run_observes_reservation_and_failed_delivery_permits_retry() {
+        dir := tempFolder("ship-wf-page-conc-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowDb(path)
+
+        started := oneshot()
+        gate := oneshot()
+        failingPage := pageHandler(path, "one", "test", [], PageNotifier {
+            send: (_title: string, _body: string) => {
+                started.resolve(jsonValue(true))
+                awaitOneshot(gate)
+                return false
+            }
+        })
+        readyPage := pageHandler(path, "one", "test", [], PageNotifier {
+            send: (_title: string, _body: string) => true
+        })
+
+        inflight := spawn callPage(failingPage, Json { message: "a" })
+        awaitOneshot(started)
+
+        concurrent := unwrapPageOk(readyPage(Json { message: "b" }))
+        assertEq(concurrent.flag("suppressed"), true)
+        assertEq(concurrent.flag("delivered"), false)
+
+        gate.resolve(jsonValue(true))
+        errMsg := unwrapPageErr(inflight.result())
+        assertContains(errMsg, "notification")
+
+        retried := unwrapPageOk(readyPage(Json { message: "c" }))
+        assertEq(retried.flag("delivered"), true)
+
+        failedOverwrite := unwrapPageErr(failingPage(Json { message: "d", cooldownMinutes: 0 }))
+        assertContains(failedOverwrite, "notification")
+
+        savedRows := readRows(path, sql`SELECT last_message FROM ${WorkflowPage}`).rows("rows")
+        assertEq(savedRows.length, 1)
+        assertEq(savedRows[0].text("last_message"), "c")
+
+        afterZeroCooldown := unwrapPageOk(readyPage(Json { message: "e", cooldownMinutes: 0 }))
+        assertEq(afterZeroCooldown.flag("delivered"), true)
+
+        dir.close()
+    }
+}

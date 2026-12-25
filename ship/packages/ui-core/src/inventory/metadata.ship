@@ -1,0 +1,119 @@
+import { includes } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import { join, len, trim, toLower, words, splitOrEmpty } from "std/str"
+import { parseNumber } from "std/math"
+import { inventoryLabels } from "@infrawrench/ship-plugins/catalog"
+
+export func usageFor(role: string) string {
+    if role == "certificate-key" { return "certificate" }
+    if role == "ssh-key" { return "ssh-user-key" }
+    if role == "tls-policy" || role == "kex-setting" { return "key-exchange" }
+    return role
+}
+
+export func priorityFor(usage: string, status: string) number {
+    if status == "pq" || status == "hybrid" || status == "not-affected" { return 4 }
+    if usage == "key-exchange" || usage == "encryption" { return 1 }
+    if usage == "certificate" || usage == "ssh-host-key" || usage == "stored-key" { return 2 }
+    if usage == "signature" || usage == "ssh-user-key" { return 3 }
+    return 4
+}
+
+func normalized(label: string) string {
+    var result = ""
+    for part in findMatches("[a-z0-9]+","",toLower(splitOrEmpty(label,"@")[0])).list() {
+        result = result + part.at(0).asText()
+    }
+    return result
+}
+
+// The same public names and aliases as the catalog used by the desktop client.
+export func labelIndex() Json {
+    var index = Json {}
+    for entry in inventoryLabels().list() {
+        name := normalized(entry.text("name"))
+        index = index.set(name,entry)
+        for alias in entry.rows("aliases") {
+            key := normalized(alias.asText())
+            if !index.get(key).present() { index = index.set(key,entry) }
+        }
+        if entry.text("oid") != "" { index = index.set(entry.text("oid"),entry) }
+    }
+    return index
+}
+
+export func unknown(note: string) Json {
+    return Json { algorithm: "unknown", label: "unknown", status: "unknown", confidence: "possible", detail: Json { note } }
+}
+
+// Only the declared field is considered. Drop key bodies and unrelated text
+// before constructing anything a renderer, log or download might retain.
+func fieldLabel(value: string, field: Json, labels: Json) Json {
+    role := field.text("role")
+    var word = trim(value)
+    if word == "" { return unknown("The provider did not report this value at the last sync.") }
+    if role == "ssh-key" || role == "ssh-host-key" {
+        parts := words(word)
+        if parts.length > 0 { word = parts[0] }
+    }
+    if len(word) > 120 || !testPattern("^[A-Za-z0-9._@/+ ()-]+$","",word) {
+        return unknown("The stored value is not an algorithm name, a public key or a certificate.")
+    }
+    table := field.get("values")
+    var mapped = table.get(word)
+    if !mapped.present() && table.present() {
+        for key in table.keys() {
+            if toLower(key) == toLower(word) { mapped = table.get(key); break }
+        }
+    }
+    var name = mapped.kind() == "string" ? mapped.asText() : word
+    var detail = Json { value: word }
+    if mapped.kind() == "array" {
+        var names: string[] = []
+        for item in mapped.list() { names.push(item.asText()) }
+        if names.length == 0 { return unknown("The provider did not report this value at the last sync.") }
+        name = names[0]
+        detail = detail.set("list",join(names,","))
+    }
+    var entry = labels.get(normalized(name))
+    if !entry.present() && labels.get(name).present() { entry = labels.get(name) }
+    var size = entry.text("keySize")
+    if !entry.present() {
+        sized := findMatches("^(RSA|DSA|DH)[ _-]?([0-9]+)$","i",name).at(0)
+        if sized.present() {
+            entry = labels.get(toLower(sized.at(1).asText()))
+            size = sized.at(2).asText()
+        }
+    }
+    if !entry.present() {
+        if role == "ssh-key" || role == "ssh-host-key" { return unknown("The stored value is not an algorithm name, a public key or a certificate.") }
+        if table.present() { return unknown("The plugin's table has no entry for this value.") }
+        return Json { algorithm: word, label: word, status: "unknown", confidence: "possible", detail }
+    }
+    if entry.text("note") != "" { detail = detail.set("note",entry.text("note")) }
+    algorithm := entry.text("name")
+    family := entry.text("family")
+    var label = algorithm
+    if includes(["rsa","dsa","dh"],family) && size != "" { label = label + "-" + size }
+    if includes(["ecdsa","ecdh","ec"],family) && entry.text("curve") != "" { label = label + " " + entry.text("curve") }
+    var result = Json { algorithm, label, status: entry.text("status"), confidence: table.present() && !mapped.present() ? "likely" : "confirmed", detail }
+    if size != "" { result = result.set("keySize",parseNumber(size)) }
+    if entry.text("curve") != "" { result = result.set("curve",entry.text("curve")) }
+    return result
+}
+
+export func readings(raw: Json, field: Json, labels: Json) Json[] {
+    if !raw.present() { return [unknown("The provider did not report this value at the last sync.")] }
+    var readings: Json[] = []
+    values := raw.kind() == "array" ? raw.list() : [raw]
+    for item in values {
+        if item.kind() != "string" { continue }
+        for word in splitOrEmpty(item.asText(),",") {
+            if trim(word) != "" { readings.push(fieldLabel(word,field,labels)) }
+        }
+    }
+    if readings.length == 0 && usageFor(field.text("role")) != "key-exchange" {
+        readings.push(unknown("The provider did not report this value at the last sync."))
+    }
+    return readings
+}

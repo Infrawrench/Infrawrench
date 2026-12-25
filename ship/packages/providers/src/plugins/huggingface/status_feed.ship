@@ -1,0 +1,150 @@
+import { jsonValue, readJson } from "std/json"
+import { len, substring } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string {
+    return "https://status.huggingface.co"
+}
+
+func resourceTypesForComponent(name: string) string[] {
+    if name == "Huggingface Hub" || name == "Git Hosting and Serving" {
+        return ["hf-model", "hf-dataset", "hf-space"]
+    }
+    if name == "Inference Endpoints UI" || name == "Inference Endpoints API" {
+        return ["hf-inference-endpoint"]
+    }
+    if name == "Spaces Proxy" {
+        return ["hf-space"]
+    }
+    if name == "Jobs" {
+        return ["hf-job", "hf-scheduled-job"]
+    }
+    return []
+}
+
+func impactRank(impact: string) number {
+    if impact == "maintenance" { return 0 }
+    if impact == "minor" { return 1 }
+    if impact == "major" { return 2 }
+    if impact == "critical" { return 3 }
+    return 1
+}
+
+func impactOf(statuses: string[], reportType: string) string {
+    if reportType == "maintenance" { return "maintenance" }
+    if statuses.length > 0 {
+        var allMaint = true
+        for s in statuses {
+            if s != "maintenance" { allMaint = false }
+        }
+        if allMaint { return "maintenance" }
+    }
+    var worst = "minor"
+    for s in statuses {
+        imp := s == "downtime" ? "major" : (s == "maintenance" ? "maintenance" : "minor")
+        if impactRank(imp) > impactRank(worst) {
+            worst = imp
+        }
+    }
+    return worst
+}
+
+export func parseHfStatusFeed(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("included").kind() != "array" {
+        return Json { ok: false, error: "Hugging Face status feed: not a status page document" }
+    }
+    included := doc.rows("included")
+    var components = Json {}
+    var updates = Json {}
+    for item in included {
+        itemType := item.text("type")
+        itemId := item.text("id")
+        if itemId == "" { continue }
+        a := item.get("attributes")
+        if itemType == "status_page_resource" {
+            components = components.set(itemId, jsonValue(a.text("public_name")))
+        } else if itemType == "status_update" {
+            updates = updates.set(itemId, Json {
+                message: a.text("message"),
+                publishedAt: a.text("published_at")
+            })
+        }
+    }
+    var out: Json[] = []
+    for item in included {
+        if item.text("type") != "status_report" { continue }
+        itemId := item.text("id")
+        if itemId == "" { continue }
+        a := item.get("attributes")
+        state := a.text("aggregate_state")
+        if state == "resolved" || state == "operational" { continue }
+
+        affected := a.rows("affected_resources")
+        var services: string[] = []
+        var types: string[] = []
+        var statuses: string[] = []
+        for r in affected {
+            st := r.text("status")
+            if st != "" { statuses.push(st) }
+            resId := r.get("status_page_resource_id").asText()
+            compName := components.text(resId)
+            if compName == "" { continue }
+            if !includes(services, compName) { services.push(compName) }
+            for t in resourceTypesForComponent(compName) {
+                if !includes(types, t) { types.push(t) }
+            }
+        }
+
+        relData := item.get("relationships").get("status_updates").rows("data")
+        var latestMsg = ""
+        var latestPubMs = -1
+        var hasLatest = false
+        for refObj in relData {
+            upd := updates.get(refObj.text("id"))
+            if upd.kind() != "object" { continue }
+            pubStr := upd.text("publishedAt")
+            if pubStr == "" { continue }
+            pubMs := isoMillis(pubStr)
+            if finite(pubMs) && (!hasLatest || pubMs > latestPubMs) {
+                latestPubMs = pubMs
+                latestMsg = upd.text("message")
+                hasLatest = true
+            }
+        }
+
+        startedMs := isoMillis(a.text("starts_at"))
+        startedIso := finite(startedMs) ? isoFromMillis(startedMs) : isoFromMillis(0)
+        title := a.text("title") != "" ? a.text("title") : "Hugging Face incident"
+        var inc = Json {
+            externalId: itemId,
+            title,
+            state: "investigating",
+            impact: impactOf(statuses, a.text("report_type")),
+            url: statusPageUrl() + "/incident/" + encodeUrlComponent(itemId),
+            startedAt: startedIso,
+            regions: [],
+            services,
+            providerWide: services.length == 0
+        }
+        if hasLatest {
+            inc = inc.set("lastUpdateAt", jsonValue(isoFromMillis(latestPubMs)))
+        }
+        if latestMsg != "" {
+            cleaned := stripStatusHtml(latestMsg)
+            shortText := len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+            if shortText != "" {
+                inc = inc.set("lastUpdateText", jsonValue(shortText))
+            }
+        }
+        if types.length > 0 {
+            inc = inc.set("resourceTypes", jsonValue(types))
+        }
+        out.push(inc)
+    }
+    return Json { ok: true, incidents: out }
+}

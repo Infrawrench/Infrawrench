@@ -1,0 +1,606 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, indexOf, lastIndexOf, substring, len } from "std/str"
+import { round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { Dict, sorted, includes, compareText } from "std/collections"
+
+export func pluginId() string {
+    return "elastic-cloud"
+}
+
+export func consoleUrl() string {
+    return "https://cloud.elastic.co"
+}
+
+export func projectTypeLabel(pType: string) string {
+    if pType == "elasticsearch" { return "Elasticsearch" }
+    if pType == "observability" { return "Observability" }
+    if pType == "security" { return "Security" }
+    if pType == "vectordb" { return "Vector Database" }
+    return pType
+}
+
+func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+func joinCsv(items: string[]) string {
+    var kept: string[] = []
+    for item in items {
+        if item != "" { kept.push(item) }
+    }
+    return join(kept, ", ")
+}
+
+func joinJsonStrings(items: Json[]) string {
+    var kept: string[] = []
+    for item in items {
+        if !item.present() { continue }
+        t := item.asText()
+        if t != "" { kept.push(t) }
+    }
+    return join(kept, ", ")
+}
+
+export func splitList(value: string) string[] {
+    if value == "" { return [] }
+    var out: string[] = []
+    for line in split(value, "\n") {
+        for part in split(line, ",") {
+            t := trim(part)
+            if t != "" { out.push(t) }
+        }
+    }
+    return out
+}
+
+export func parseTags(value: string) Json[] {
+    var out: Json[] = []
+    for pair in splitList(value) {
+        idx := indexOf(pair, ":")
+        if idx < 0 {
+            out.push(Json { key: pair, value: "" })
+        } else {
+            out.push(Json {
+                key: trim(substring(pair, 0, idx)),
+                value: trim(substring(pair, idx + 1, len(pair)))
+            })
+        }
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    stamp := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                resolved = resolved.set(k, v)
+            }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Organization
+// ---------------------------------------------------------------------------
+
+export func mapOrganization(accountId: string, org: Json, overview: Json) Json {
+    id := org.text("id")
+    name := org.text("name") != "" ? org.text("name") : id
+    var fields = Json {
+        name,
+        organizationId: id,
+        billingContacts: joinJsonStrings(org.rows("billing_contacts"))
+    }
+    if overview.kind() == "object" {
+        totalVal := overview.get("costs").get("total")
+        if totalVal.kind() == "number" {
+            fields = fields.set("monthToDate", jsonValue(round2(totalVal.asNum())))
+        }
+        hourlyVal := overview.get("hourly_rate")
+        if hourlyVal.kind() == "number" {
+            fields = fields.set("hourlyRate", hourlyVal)
+        }
+        remVal := overview.get("balance").get("remaining")
+        if remVal.kind() == "number" {
+            fields = fields.set("prepaidRemaining", remVal)
+        }
+    }
+    return makeInstance(accountId, "organization", id, name, fields, Json { organizationId: id })
+}
+
+// ---------------------------------------------------------------------------
+// Hosted deployments
+// ---------------------------------------------------------------------------
+
+export func hotTier(topology: Json[]) Json {
+    for t in topology {
+        if t.text("id") == "hot_content" { return t }
+    }
+    for t in topology {
+        var roles: string[] = []
+        for r in t.rows("node_roles") { roles.push(r.asText()) }
+        if includes(roles, "data_hot") { return t }
+    }
+    for t in topology {
+        if t.get("size").get("value").kind() == "number" && t.get("size").num("value") > 0 {
+            return t
+        }
+    }
+    return jsonValue(null)
+}
+
+export func deploymentStatus(d: Json) string {
+    esList := d.get("resources").rows("elasticsearch")
+    esInfo := esList.length > 0 ? esList[0].get("info") : jsonValue(null)
+    if esInfo.get("plan_info").get("pending").present() {
+        return "reconfiguring"
+    }
+    st := esInfo.text("status")
+    if st != "" { return st }
+    if d.get("healthy").kind() == "boolean" && !d.flag("healthy") {
+        return "unhealthy"
+    }
+    return ""
+}
+
+export func fullestDiskPercent(instances: Json[]) Json {
+    var hasMax = false
+    var maxPct = 0
+    for inst in instances {
+        disk := inst.get("disk")
+        usedVal := disk.get("disk_space_used")
+        availVal := disk.get("disk_space_available")
+        if usedVal.kind() != "number" || availVal.kind() != "number" { continue }
+        total := availVal.asNum()
+        if total <= 0 { continue }
+        pct := (usedVal.asNum() / total) * 100
+        if !hasMax || pct > maxPct {
+            maxPct = pct
+            hasMax = true
+        }
+    }
+    if !hasMax { return jsonValue(null) }
+    return jsonValue(round2(maxPct))
+}
+
+export func mapDeployment(accountId: string, d: Json) Json {
+    id := d.text("id")
+    esList := d.get("resources").rows("elasticsearch")
+    kbList := d.get("resources").rows("kibana")
+    es := esList.length > 0 ? esList[0] : Json {}
+    kb := kbList.length > 0 ? kbList[0] : Json {}
+    plan := es.get("info").get("plan_info").get("current").get("plan")
+    topology := plan.rows("cluster_topology")
+    hot := hotTier(topology)
+
+    var totalMb = 0
+    for t in topology {
+        sizeObj := t.get("size")
+        if sizeObj.text("resource") == "memory" {
+            val := sizeObj.get("value").kind() == "number" ? sizeObj.num("value") : 0
+            zc := t.get("zone_count").kind() == "number" ? t.num("zone_count") : 1
+            totalMb = totalMb + val * zc
+        }
+    }
+
+    meta := es.get("info").get("metadata")
+    esEndpoint := meta.text("aliased_url") != "" ? meta.text("aliased_url") : meta.text("service_url")
+    kbMeta := kb.get("info").get("metadata")
+    kibanaUrl := kbMeta.text("aliased_url") != "" ? kbMeta.text("aliased_url") : kbMeta.text("service_url")
+
+    var tagParts: string[] = []
+    for t in d.get("metadata").rows("tags") {
+        k := t.text("key")
+        if k == "" { continue }
+        v := t.text("value")
+        tagParts.push(v != "" ? k + ":" + v : k)
+    }
+
+    region := es.text("region") != "" ? es.text("region") : es.get("info").text("region")
+    autoscalingVal := d.get("settings").get("autoscaling_enabled").present()
+        ? d.get("settings").get("autoscaling_enabled")
+        : plan.get("autoscaling_enabled")
+
+    var fields = Json {
+        name: d.text("name"),
+        tags: join(tagParts, ", "),
+        version: plan.get("elasticsearch").text("version"),
+        region,
+        status: deploymentStatus(d),
+        alias: d.text("alias"),
+        template: plan.get("deployment_template").text("id"),
+        solution: d.get("settings").text("solution_type"),
+        trafficFilterIds: joinJsonStrings(d.get("settings").get("traffic_filter_settings").rows("rulesets")),
+        esEndpoint,
+        kibanaUrl,
+        deploymentId: id,
+        esRefId: es.text("ref_id"),
+        kibanaRefId: kb.text("ref_id"),
+        cloudId: meta.text("cloud_id")
+    }
+    if hot.kind() == "object" {
+        if hot.get("size").text("resource") == "memory" && hot.get("size").num("value") > 0 {
+            fields = fields.set("hotSizeGb", jsonValue(round2(hot.get("size").num("value") / 1024)))
+        }
+        if hot.get("zone_count").present() {
+            fields = fields.set("hotZones", jsonValue(hot.text("zone_count")))
+        }
+    }
+    if d.get("healthy").kind() == "boolean" {
+        fields = fields.set("healthy", d.get("healthy"))
+    }
+    if totalMb > 0 {
+        fields = fields.set("totalMemoryGb", jsonValue(round2(totalMb / 1024)))
+    }
+    esInstances := es.get("info").get("topology").rows("instances")
+    diskPct := fullestDiskPercent(esInstances)
+    if diskPct.kind() == "number" {
+        fields = fields.set("diskUsedPercent", diskPct)
+    }
+    if autoscalingVal.kind() == "boolean" {
+        fields = fields.set("autoscaling", autoscalingVal)
+    }
+    if topology.length > 0 {
+        var topoRows: Json[] = []
+        for t in topology {
+            if t.get("size").num("value") <= 0 { continue }
+            var row = Json {}
+            if t.text("id") != "" { row = row.set("id", jsonValue(t.text("id"))) }
+            if t.get("size").get("value").present() { row = row.set("size", t.get("size").get("value")) }
+            if t.get("size").text("resource") != "" { row = row.set("resource", jsonValue(t.get("size").text("resource"))) }
+            if t.get("zone_count").present() { row = row.set("zones", t.get("zone_count")) }
+            if t.text("instance_configuration_id") != "" { row = row.set("instanceConfiguration", jsonValue(t.text("instance_configuration_id"))) }
+            if t.get("autoscaling_max").get("value").present() { row = row.set("autoscalingMax", t.get("autoscaling_max").get("value")) }
+            topoRows.push(row)
+        }
+        fields = fields.set("topologyJson", jsonValue(jsonValue(topoRows).encode()))
+    }
+    if esInstances.length > 0 {
+        var instRows: Json[] = []
+        for i in esInstances {
+            var row = Json {}
+            if i.text("instance_name") != "" { row = row.set("name", jsonValue(i.text("instance_name"))) }
+            if i.text("zone") != "" { row = row.set("zone", jsonValue(i.text("zone"))) }
+            if i.get("healthy").kind() == "boolean" { row = row.set("healthy", i.get("healthy")) }
+            if i.get("memory").get("instance_capacity").present() { row = row.set("capacityMb", i.get("memory").get("instance_capacity")) }
+            if i.get("memory").get("memory_pressure").present() { row = row.set("memoryPressure", i.get("memory").get("memory_pressure")) }
+            if i.get("disk").get("disk_space_used").present() { row = row.set("diskUsedMb", i.get("disk").get("disk_space_used")) }
+            if i.get("disk").get("disk_space_available").present() { row = row.set("diskAvailableMb", i.get("disk").get("disk_space_available")) }
+            instRows.push(row)
+        }
+        fields = fields.set("instancesJson", jsonValue(jsonValue(instRows).encode()))
+    }
+
+    return makeInstance(
+        accountId,
+        "deployment",
+        id,
+        d.text("name") != "" ? d.text("name") : id,
+        fields,
+        Json {
+            esEndpoint,
+            kibanaUrl,
+            cloudId: meta.text("cloud_id"),
+            deploymentId: id
+        }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Serverless projects
+// ---------------------------------------------------------------------------
+
+export func projectExternalId(pType: string, id: string) string {
+    return pType + "/" + id
+}
+
+export func parseProjectExternalId(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx < 0 {
+        return Json { "type": "elasticsearch", id: externalId }
+    }
+    return Json {
+        "type": substring(externalId, 0, idx),
+        id: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func mapProject(accountId: string, pType: string, p: Json, phase: string) Json {
+    id := p.text("id")
+    var tier = p.text("product_tier")
+    if tier == "" {
+        var tierParts: string[] = []
+        for pt in p.rows("product_types") {
+            line := pt.text("product_line")
+            ptier := pt.text("product_tier")
+            if line != "" && ptier != "" {
+                tierParts.push(line + " " + ptier)
+            } else if line != "" {
+                tierParts.push(line)
+            } else if ptier != "" {
+                tierParts.push(ptier)
+            }
+        }
+        tier = joinCsv(tierParts)
+    }
+
+    var tagParts: string[] = []
+    tagsObj := p.get("metadata").get("tags")
+    if tagsObj.kind() == "object" {
+        for k in tagsObj.keys() {
+            v := tagsObj.text(k)
+            tagParts.push(v != "" ? k + ":" + v : k)
+        }
+    }
+
+    endpoints := p.get("endpoints")
+    esEndpoint := endpoints.text("elasticsearch")
+    kibanaUrl := endpoints.text("kibana")
+
+    var tfIds: string[] = []
+    for tf in p.rows("traffic_filters") {
+        if tf.text("id") != "" { tfIds.push(tf.text("id")) }
+    }
+
+    effectivePhase := phase != "" ? phase : (p.get("metadata").text("suspended_at") != "" ? "suspended" : "")
+    var fields = Json {
+        name: p.text("name"),
+        tags: join(tagParts, ", "),
+        projectType: projectTypeLabel(pType),
+        region: p.text("region_id"),
+        phase: effectivePhase,
+        alias: p.text("alias"),
+        optimizedFor: p.text("optimized_for"),
+        productTier: tier,
+        esEndpoint,
+        kibanaUrl,
+        trafficFilterIds: joinCsv(tfIds),
+        suspendedReason: p.get("metadata").text("suspended_reason"),
+        createdAt: p.get("metadata").text("created_at"),
+        projectId: id,
+        typeId: pType,
+        cloudId: p.text("cloud_id"),
+        apmEndpoint: endpoints.text("apm"),
+        ingestEndpoint: endpoints.text("ingest"),
+        organizationId: p.get("metadata").text("organization_id")
+    }
+    if p.get("search_lake").get("search_power").kind() == "number" {
+        fields = fields.set("searchPower", p.get("search_lake").get("search_power"))
+    }
+    if p.get("search_lake").get("boost_window").kind() == "number" {
+        fields = fields.set("boostWindow", p.get("search_lake").get("boost_window"))
+    }
+
+    return makeInstance(
+        accountId,
+        "project",
+        projectExternalId(pType, id),
+        p.text("name") != "" ? p.text("name") : id,
+        fields,
+        Json {
+            esEndpoint,
+            kibanaUrl,
+            cloudId: p.text("cloud_id"),
+            username: "admin",
+            projectId: id
+        }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Traffic filters
+// ---------------------------------------------------------------------------
+
+export func ruleSources(rules: Json[]) string[] {
+    var out: string[] = []
+    for r in rules {
+        if r.text("source") != "" {
+            out.push(r.text("source"))
+        } else if r.text("azure_endpoint_name") != "" {
+            out.push(r.text("azure_endpoint_name"))
+        } else if r.text("remote_cluster_id") != "" {
+            out.push(r.text("remote_cluster_id"))
+        } else if r.get("egress_rule").text("target") != "" {
+            out.push("egress " + r.get("egress_rule").text("target"))
+        }
+    }
+    return out
+}
+
+export func mapTrafficFilter(accountId: string, r: Json) Json {
+    id := r.text("id")
+    var deployments: string[] = []
+    assocs := r.rows("associations")
+    for a in assocs {
+        if a.text("entity_type") == "deployment" && a.text("id") != "" {
+            deployments.push(a.text("id"))
+        }
+    }
+    rules := r.rows("rules")
+    var fields = Json {
+        name: r.text("name"),
+        description: r.text("description"),
+        sources: join(ruleSources(rules), ", "),
+        includeByDefault: r.flag("include_by_default"),
+        filterType: r.text("type"),
+        region: r.text("region"),
+        deploymentIds: join(deployments, ", "),
+        rulesJson: jsonValue(rules).encode()
+    }
+    if r.get("total_associations").kind() == "number" {
+        fields = fields.set("associationCount", r.get("total_associations"))
+    } else if r.get("associations").kind() == "array" {
+        fields = fields.set("associationCount", jsonValue(assocs.length))
+    }
+    return makeInstance(
+        accountId,
+        "traffic-filter",
+        id,
+        r.text("name") != "" ? r.text("name") : id,
+        fields,
+        Json { rulesetId: id }
+    )
+}
+
+export func mapServerlessTrafficFilter(accountId: string, t: Json) Json {
+    id := t.text("id")
+    rules := t.rows("rules")
+    return makeInstance(
+        accountId,
+        "serverless-traffic-filter",
+        id,
+        t.text("name") != "" ? t.text("name") : id,
+        Json {
+            name: t.text("name"),
+            description: t.text("description"),
+            sources: join(ruleSources(rules), ", "),
+            includeByDefault: t.flag("include_by_default"),
+            filterType: t.text("type"),
+            region: t.text("region"),
+            rulesJson: jsonValue(rules).encode()
+        },
+        Json { filterId: id }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Extensions and budgets
+// ---------------------------------------------------------------------------
+
+export func mapExtension(accountId: string, e: Json) Json {
+    id := e.text("id")
+    var fields = Json {
+        name: e.text("name"),
+        description: e.text("description"),
+        version: e.text("version"),
+        downloadUrl: e.text("download_url"),
+        extensionType: e.text("extension_type"),
+        lastModified: e.get("file_metadata").text("last_modified_date"),
+        deploymentIds: joinJsonStrings(e.rows("deployments"))
+    }
+    if e.get("file_metadata").get("size").kind() == "number" {
+        fields = fields.set("sizeBytes", e.get("file_metadata").get("size"))
+    }
+    return makeInstance(
+        accountId,
+        "extension",
+        id,
+        e.text("name") != "" ? e.text("name") : id,
+        fields,
+        Json { extensionId: id, url: e.text("url") }
+    )
+}
+
+export func parseBudgetExternalId(externalId: string) Json {
+    idx := lastIndexOf(externalId, "/")
+    if idx < 0 {
+        return Json { orgId: "", budgetId: externalId }
+    }
+    return Json {
+        orgId: substring(externalId, 0, idx),
+        budgetId: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func mapBudget(accountId: string, orgId: string, b: Json, instanceNames: Dict<string>) Json {
+    id := b.text("id")
+    alerts := b.rows("alerts")
+    var thresholds: number[] = []
+    var exceeded: string[] = []
+    for a in alerts {
+        if a.text("threshold_type") == "percentage" && a.get("threshold").kind() == "number" {
+            thresholds.push(a.num("threshold"))
+        }
+        exAt := a.text("last_exceeded_at")
+        if exAt != "" { exceeded.push(exAt) }
+    }
+    sortedThresholds := sorted(thresholds, (x: number, y: number) => x - y)
+    var threshStrs: string[] = []
+    for t in sortedThresholds { threshStrs.push("" + t) }
+    sortedExceeded := sorted(exceeded, (x: string, y: string) => compareText(x, y))
+    lastExceeded := sortedExceeded.length > 0 ? sortedExceeded[sortedExceeded.length - 1] : ""
+
+    scopeType := b.text("scope_type")
+    var scopeIds: string[] = []
+    for s in b.rows("scope_values") {
+        if s.asText() != "" { scopeIds.push(s.asText()) }
+    }
+
+    var label = b.text("name")
+    if label == "" {
+        if scopeType == "cloud_resource" {
+            var scopedLabels: string[] = []
+            for s in scopeIds {
+                scopedLabels.push(instanceNames.getOr(s, s))
+            }
+            label = "Budget for " + join(scopedLabels, ", ")
+        } else {
+            label = "Organization budget"
+        }
+    }
+
+    var fields = Json {
+        name: b.text("name"),
+        alertThresholds: join(threshStrs, ", "),
+        scope: scopeType == "cloud_resource" ? "Deployments and projects" : "Organization",
+        recipients: joinJsonStrings(b.rows("recipient_group")),
+        lastExceededAt: lastExceeded,
+        organizationId: orgId,
+        createdAt: b.text("created_at"),
+        period: b.text("period"),
+        alertsJson: jsonValue(alerts).encode(),
+        scopeType,
+        scopeValuesJson: jsonValue(scopeIds).encode(),
+        recipientsJson: jsonValue(b.rows("recipient_group")).encode()
+    }
+    if b.get("amount").kind() == "number" {
+        fields = fields.set("amount", b.get("amount"))
+    }
+    if b.get("active").kind() == "boolean" {
+        fields = fields.set("active", b.get("active"))
+    }
+    if scopeType == "cloud_resource" {
+        fields = fields.set("scopeIds", jsonValue(join(scopeIds, ", ")))
+    }
+    return makeInstance(
+        accountId,
+        "budget",
+        orgId + "/" + id,
+        label,
+        fields,
+        Json { budgetId: id }
+    )
+}

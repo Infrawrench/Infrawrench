@@ -1,0 +1,217 @@
+import { jsonValue, readJson } from "std/json"
+import { len } from "std/str"
+import { min, max, clamp, round } from "std/math"
+import { map } from "std/collections"
+import { textOr } from "../records"
+import { pie } from "./pie"
+import { seriesPlot } from "./series"
+import { valueLabel } from "./values"
+
+func cell(row: Json, index: number) string {
+    value := row.at(index)
+    return value.present() ? value.asText() : "—"
+}
+
+func cells(row: Json, sizes: number[], total: number) Json[] {
+    return map(sizes,(width: number,i: number) => Json { text: cell(row,i), width: 100*width/total })
+}
+
+func tableLayout(chart: Json) Json {
+    columns := chart.get("columns")
+    rows := chart.rows("rows")
+    var sizes: number[] = []
+    var total = 0
+    for i, column := range columns.list() {
+        var width = len(column.asText())
+        for row in rows { width = max(width,min(52,len(cell(row,i)))) }
+        size := width*6.2+16
+        sizes.push(size)
+        total = total+size
+    }
+    body := map(rows,(row: Json) => Json { cells: cells(row,sizes,total) })
+    return Json { head: cells(columns,sizes,total), rows: body }
+}
+
+func layout(result: Json, width: number, height: number, locale: string) Json {
+    if result.kind() != "object" { return Json { "error": "Could not draw this graph." } }
+    spec := result.get("spec")
+    chart := result.get("type").exists() ? result : spec.get("chart")
+    if !chart.present() { return Json { "error": textOr(result.text("error"),"Failed to render graph") } }
+    // Only local cost charts carry click actions, not untrusted render specs.
+    cost := spec.present() ? jsonValue(null) : chart.get("cost")
+    w := clamp(round(width),80,4096)
+    h := clamp(round(height),64,4096)
+    kind := chart.text("type")
+    common := Json { type: kind, width: w, height: h, title: spec.get("title"), notice: spec.get("notice") }
+    if kind == "stat" {
+        value := chart.get("value")
+        formatted := value.kind() == "number" ? jsonValue(valueLabel(value.asNum(),chart,jsonValue(null),locale)) : value
+        return common.merge(Json { value: formatted, caption: chart.get("caption") })
+    }
+    if kind == "table" { return common.merge(tableLayout(chart)) }
+    if kind == "pie" { return common.merge(pie(chart,cost,w,h,locale)) }
+    if kind == "line" || kind == "area" || kind == "stacked_bar" || kind == "multi_bar" {
+        return common.merge(seriesPlot(chart,cost,w,h,locale))
+    }
+    return Json { "error": "Unknown chart type" }
+}
+
+export func chartLayout(raw: string, width: number, height: number, locale: string) string {
+    return layout(readJson(raw),width,height,locale).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, assertContains } from "std/testing"
+    import { abs, parseNumber } from "std/math"
+    import { contains } from "std/str"
+    import { findMatches } from "std/regex"
+
+    func drawChart(spec: Json) Json {
+        return readJson(chartLayout(spec.encode(), 446, 206, "en-GB"))
+    }
+
+    func makePlot(kind: string, ys: Json[], name: string) Json {
+        var pts: Json[] = []
+        var i = 0
+        for y in ys {
+            pts.push(Json { x: i, y })
+            i = i + 1
+        }
+        return Json { "type": kind, series: [Json { key: name, points: pts }] }
+    }
+
+    func loadCardFixture() Json {
+        return readJson(
+            "{\"ok\":true,\"spec\":{\"version\":1,\"title\":\"Request latency\",\"chart\":{\"type\":\"line\",\"series\":[" +
+                "{\"key\":\"api\",\"label\":\"API\",\"points\":[{\"x\":\"2026-12-01\",\"y\":4},{\"x\":\"2026-12-02\",\"y\":7},{\"x\":\"2026-12-03\",\"y\":12},{\"x\":\"2026-12-04\",\"y\":18},{\"x\":\"2026-12-05\",\"y\":16},{\"x\":\"2026-12-06\",\"y\":8},{\"x\":\"2026-12-07\",\"y\":11}]}," +
+                "{\"key\":\"storage\",\"label\":\"Storage\",\"points\":[{\"x\":\"2026-12-01\",\"y\":3},{\"x\":\"2026-12-02\",\"y\":6},{\"x\":\"2026-12-03\",\"y\":3},{\"x\":\"2026-12-04\",\"y\":6},{\"x\":\"2026-12-05\",\"y\":4},{\"x\":\"2026-12-06\",\"y\":3},{\"x\":\"2026-12-07\",\"y\":8}]}" +
+            "],\"yAxis\":{\"unit\":\"ms\"}},\"controls\":[],\"notice\":\"Daily p95 across the selected services\"}}",
+        )
+    }
+
+    func dailyCardFixture() Json {
+        return readJson(
+            "{\"ok\":true,\"spec\":{\"version\":1,\"title\":\"Daily spend\",\"chart\":{\"type\":\"stacked_bar\",\"series\":[" +
+                "{\"key\":\"api\",\"label\":\"API\",\"points\":[{\"x\":\"2026-12-01\",\"y\":4},{\"x\":\"2026-12-02\",\"y\":7},{\"x\":\"2026-12-03\",\"y\":12},{\"x\":\"2026-12-04\",\"y\":18},{\"x\":\"2026-12-05\",\"y\":16},{\"x\":\"2026-12-06\",\"y\":8},{\"x\":\"2026-12-07\",\"y\":11}]}," +
+                "{\"key\":\"storage\",\"label\":\"Storage\",\"points\":[{\"x\":\"2026-12-01\",\"y\":3},{\"x\":\"2026-12-02\",\"y\":6},{\"x\":\"2026-12-03\",\"y\":3},{\"x\":\"2026-12-04\",\"y\":6},{\"x\":\"2026-12-05\",\"y\":4},{\"x\":\"2026-12-06\",\"y\":3},{\"x\":\"2026-12-07\",\"y\":8}]}" +
+            "],\"yAxis\":{\"currency\":\"USD\"}},\"controls\":[]}}",
+        )
+    }
+
+    func regionsCardFixture() Json {
+        return readJson(
+            "{\"ok\":true,\"spec\":{\"version\":1,\"title\":\"Spend by region\",\"chart\":{\"type\":\"pie\",\"slices\":[{\"label\":\"London\",\"value\":470},{\"label\":\"Sydney\",\"value\":265},{\"label\":\"Oregon\",\"value\":185}],\"currency\":\"USD\"},\"controls\":[]}}",
+        )
+    }
+
+    [test]
+    func draws_only_render_spec_ignoring_unrelated_response_fields() {
+        chart := makePlot("area", [jsonValue(3), jsonValue(5)], "requests")
+        model := drawChart(Json {
+            title: "Other",
+            series: [],
+            spec: Json { title: "Usage", notice: "Daily", controls: [], chart },
+        })
+        assertEq(model.text("title"), "Usage")
+        assertEq(model.text("notice"), "Daily")
+        assertContains(model.text("svg"), "<svg")
+        assertEq(model.text("svg"), drawChart(chart).text("svg"))
+        assert(model.rows("points")[1].get("values").equivalent(
+            jsonValue([Json { label: "requests", value: "5", color: "#e4e4e7" }]),
+        ))
+        failed := drawChart(Json { "ok": false, spec: jsonValue(null), "error": "Unavailable" })
+        assert(failed.equivalent(Json { "error": "Unavailable" }))
+    }
+
+    [test]
+    func keeps_numeric_date_order_gaps_and_separate_series_in_tooltip() {
+        line := drawChart(loadCardFixture())
+        pts := line.rows("points")
+        assertEq(pts[0].text("text"), "1 Dec")
+        lastVals := pts[pts.length - 1].rows("values")
+        assertEq(map(lastVals, (item: Json) => item.text("value")), ["11 ms", "8 ms"])
+        assertEq(map(line.rows("legend"), (item: Json) => item.text("label")), ["API", "Storage"])
+
+        unordered := drawChart(Json {
+            "type": "line",
+            series: [Json { key: "loading", points: [Json { x: 10, y: 0 }, Json { x: 2, y: 1 }] }],
+        })
+        assertEq(map(unordered.rows("points"), (p: Json) => p.text("text")), ["2", "10"])
+
+        missing := drawChart(makePlot(
+            "line",
+            [jsonValue(1), jsonValue(2), jsonValue(null), jsonValue(3), jsonValue(5)],
+            "requests",
+        ))
+        assertEq(missing.rows("points")[2].rows("values").length, 0)
+        assertEq(findMatches("stroke-width=\"2\"", "", missing.text("svg")).list().length, 2)
+        assertEq(drawChart(makePlot("line", [], "requests")).text("empty"), "No data")
+    }
+
+    [test]
+    func stacked_ranges_cover_both_signs_and_share_axes_with_area_charts() {
+        sales := makePlot("area", [jsonValue(10), jsonValue(-9), jsonValue(0)], "sales").rows("series")[0]
+        returns := makePlot("area", [jsonValue(9), jsonValue(-12), jsonValue(7)], "returns").rows("series")[0]
+        series := [sales, returns]
+        stacked := drawChart(Json { "type": "stacked_bar", series })
+        area := drawChart(Json { "type": "area", series })
+        multi := drawChart(Json { "type": "multi_bar", series })
+
+        assert(stacked.get("labels").equivalent(area.get("labels")))
+        stackedLabels := stacked.rows("labels")
+        multiLabels := multi.rows("labels")
+        assert(parseNumber(stackedLabels[stackedLabels.length - 1].text("text")) >= 19)
+        assert(parseNumber(stackedLabels[0].text("text")) <= -21)
+        assert(parseNumber(multiLabels[multiLabels.length - 1].text("text")) < 19)
+        assertContains(area.text("svg"), "fill-opacity=\".15\"")
+        assertNe(multi.text("svg"), stacked.text("svg"))
+        assert(!contains(stacked.text("svg"), "NaN"))
+        assertContains(drawChart(dailyCardFixture()).rows("points")[0].rows("values")[0].text("value"), "$4")
+    }
+
+    [test]
+    func pie_hit_regions_track_slice_order_gaps_and_complete_circles() {
+        chart := drawChart(regionsCardFixture())
+        pts := chart.rows("points")
+        assert(abs((pts[1].num("start") - pts[0].num("end")) - 2) < 0.01)
+        assert(abs(pts[pts.length - 1].num("end") - 358) < 0.01)
+        assertEq(pts[1].rows("values")[0].text("label"), "Sydney")
+
+        one := drawChart(Json {
+            "type": "pie",
+            slices: [Json { label: "Good", value: 12 }, Json { label: "No data", value: 0 }],
+        })
+        assertEq(one.rows("points").length, 1)
+        assertEq(one.rows("points")[0].num("end"), 360)
+        assertEq(findMatches("A", "", one.text("svg")).list().length, 4)
+    }
+
+    [test]
+    func formatted_stats_tables_graph_errors_and_untrusted_color_strings() {
+        uptime := readJson(
+            "{\"ok\":true,\"spec\":{\"version\":1,\"title\":\"Availability\",\"chart\":{\"type\":\"stat\",\"value\":99.92,\"unit\":\"%\",\"caption\":\"+0.2% vs last week\"},\"controls\":[]}}",
+        )
+        assertEq(drawChart(uptime).text("value"), "99.92 %")
+
+        runtimes := readJson(
+            "{\"ok\":true,\"spec\":{\"version\":1,\"title\":\"Slowest requests\",\"chart\":{\"type\":\"table\",\"columns\":[\"Route\",\"Region\",\"Duration\"],\"rows\":[[\"/checkout\",\"Oregon\",540],[\"/orders\",\"London\",330],[\"/items\",null,123]]},\"controls\":[]}}",
+        )
+        table := drawChart(runtimes)
+        assertEq(table.rows("rows")[2].rows("cells")[1].text("text"), "—")
+        assertEq(table.rows("head")[0].text("text"), "Route")
+
+        hostile := "\"><image href=\"https://invalid.test\">"
+        pieChart := drawChart(Json {
+            "type": "pie",
+            slices: [Json { label: hostile, value: 1, color: hostile }],
+        })
+        assert(!contains(pieChart.text("svg"), "image"))
+        assertEq(pieChart.rows("legend")[0].text("label"), hostile)
+        assertContains(
+            drawChart(Json { "type": "pie", slices: [Json { label: "X", value: 3, color: "#ff0099" }] }).text("svg"),
+            "#ff0099",
+        )
+        assertContains(chartLayout("invalid", 446, 206, "en-GB"), "Could not draw")
+    }
+}

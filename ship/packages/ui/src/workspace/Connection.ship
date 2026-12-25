@@ -1,0 +1,53 @@
+import { matchPath, routeParam } from "std/router"
+import { watch } from "std/signal"
+import { cancelAuthorization } from "std/web_auth"
+import { findAccount } from "@infrawrench/ship-ui-core/accounts"
+import { providerCatalog } from "../components/accounts/oauth"
+import { inventoryAccount } from "../components/accounts/summary"
+import { Workspace } from "../state/Workspace"
+import { sidebarConnectionCurrent } from "../state/connection"
+
+export func watchConnection(app: Workspace) {
+    watch(() => {
+        request := app.oauth.sidebar
+        if request.text("ticket") != "" && (app.account.add || app.account.manage || app.dialog.kind != "" ||
+            !sidebarConnectionCurrent(request,app.account.rows,app.session.revision,app.nav.route)) {
+            cancelAuthorization(request.text("ticket"))
+            app.oauth.sidebar = Json {}
+        }
+    })
+    watch(() => {
+        accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+        inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
+        selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+        dialogId := app.dialog.instance
+        // Own the authorization lifetime here so that switching route, workspace,
+        // plugin or dialog cancels both the browser session and late responses.
+        editConnection := app.dialog.kind == "account" && app.dialog.payload == "credentials"
+        reconnectAccount := inventoryRoute && selectedAccount.oauthStatus == "reconnect_required" && app.dialog.kind == "" && !app.account.add
+        connectMode := app.account.add ? "add" : editConnection ? "edit-" + dialogId : reconnectAccount ? "reconnect-" + accountId : ""
+        connectPlugin := app.account.add ? app.account.pluginId : connectMode == "" ? "" : selectedAccount.pluginId
+        connectAccount := app.account.add ? "" : accountId
+        catalogScope := connectMode == "" ? "" : "" + app.session.revision + "/" + connectMode
+        formScope := catalogScope + "/" + connectPlugin + "/" + app.account.revision
+        if app.oauth.formScope != formScope {
+            if app.oauth.consent.text("pending") != "" { cancelAuthorization(app.oauth.consent.text("pending")) }
+            app.oauth.formScope = formScope
+            app.oauth.consent = Json {}
+        }
+        if app.oauth.scope != catalogScope {
+            app.oauth.scope = catalogScope
+            app.oauth.generation = app.oauth.generation + 1
+            app.oauth.catalog = Json {}
+            if catalogScope != "" {
+                generation := app.oauth.generation
+                oid := app.session.orgId
+                tok := app.session.token
+                spawn (() => {
+                    info := providerCatalog(oid,tok)
+                    if app.oauth.generation == generation { app.oauth.catalog = info }
+                })()
+            }
+        }
+    })
+}

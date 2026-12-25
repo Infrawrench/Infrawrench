@@ -1,0 +1,13 @@
+import { openExternalUrl } from "std/app"
+import { pullOptions } from "./pulls"
+
+// Offered on every eligible row: whether the resource really is in Terraform is
+// only known once the repository is read, which the dialog does.
+export func PullButton(state: Json, finding: Json, open: (finding: Json) => void) {
+    option := pullOptions(state,finding)
+    if option.text("label") == "" { return <div class="hidden" /> }
+    if option.text("url") != "" {
+        return <button class="text-xs font-medium text-info hover:text-info-strong whitespace-nowrap" onClick={() => { openExternalUrl(option.text("url")) }}>{option.text("label")}</button>
+    }
+    return <button class="text-xs text-on-surface-muted hover:text-on-surface-secondary whitespace-nowrap" onClick={() => { open(finding) }}>{option.text("label")}</button>
+}

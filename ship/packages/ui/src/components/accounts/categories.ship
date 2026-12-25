@@ -1,0 +1,277 @@
+import { AccountRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { jsonValue, readJson } from "std/json"
+import { filter, groupBy, sorted, map } from "std/collections"
+import { compareLabels } from "std/intl"
+import { toLower, trim, join, contains } from "std/str"
+import { resourcePath } from "./resourcePaths"
+import { showcase } from "./showcase"
+
+func watermark(key: string, muted: bool) string {
+    opacity := muted ? "0.07" : "0.13"
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" opacity="` +
+        opacity + `">` + resourcePath(key) + "</svg>"
+}
+
+func matchesResource(row: Json, names: string, query: string) bool {
+    if query == "" { return true }
+    fields := row.get("fields")
+    label := join([names,row.text("displayName"),fields.text("host"),fields.text("region"),fields.text("engine")]," ")
+    return contains(toLower(label),query)
+}
+
+func category(def: Json, rows: Json[], query: string) Json {
+    id := def.text("id")
+    name := def.text("displayName")
+    title := def.text("pluralDisplayName")
+    names := name + " " + title
+    visible := filter(rows,(row: Json) => matchesResource(row,names,query))
+    if visible.length == 0 && !contains(toLower(names + " " + id),query) { return jsonValue(null) }
+    fields := def.rows("showcase")
+    items := map(visible,(row: Json) => showcase(row,fields))
+    section := Json { id, name, title, create: def.flag("supportsCreate"), items }
+    if visible.length == 0 { return section }
+    icon := def.text("iconKey")
+    return section.set("icon",watermark(icon,false)).set("muted",watermark(icon,true))
+}
+
+func syncsResources(products: Json) bool {
+    if !products.present() { return true }
+    for product in products.list() {
+        if product.asText() != "costs" { return true }
+    }
+    return false
+}
+
+// Only the first top-level account root qualifies. A declared root with
+// no synced instance falls through to the ordinary inventory.
+export func accountRootId(types: Json[], accountId: string, pluginId: string, resources: ResourceRow[]) string {
+    if accountId == "" || pluginId == "" { return "" }
+    for def in types {
+        if !def.flag("accountRoot") || def.text("parentTypeId") != "" { continue }
+        for row in resources {
+            if row.accountId == accountId && row.pluginId == pluginId && row.resourceTypeId == def.text("id") {
+                return row.id
+            }
+        }
+        break
+    }
+    return ""
+}
+
+export func inventorySections(types: string, account: AccountRow, resources: ResourceRow[], search: string, local: bool) Json {
+    if !local && !syncsResources(readJson(account.products)) { return Json { costsOnly: true } }
+    query := toLower(trim(search))
+    var entries: Json[] = []
+    for r in resources {
+        if r.accountId == account.id && r.pluginId == account.pluginId {
+            entries.push(Json { id: r.id, displayName: r.displayName, resourceTypeId: r.resourceTypeId, fields: readJson(r.fieldsJson) })
+        }
+    }
+    var groups = Json {}
+    for group in groupBy(entries,(row: Json) => row.text("resourceTypeId")) {
+        groups = groups.set(group[0].text("resourceTypeId"),group)
+    }
+    var sections: Json[] = []
+    var result = Json {}
+    definitions := readJson(types).list()
+    root := accountRootId(definitions,account.id,account.pluginId,resources)
+    if root != "" { result = result.set("rootId",root) }
+    var total = 0
+    var available = 0
+    for def in definitions {
+        total = total + 1
+        rows := groups.rows(def.text("id"))
+        if rows.length == 0 && !def.flag("supportsCreate") { continue }
+        available = available + 1
+        section := category(def,rows,query)
+        if section.present() { sections.push(section) }
+    }
+    ordered := sorted(sections,(a: Json,b: Json) => compareLabels(a.text("title"),b.text("title")))
+    var initial = jsonValue(null)
+    for section in ordered {
+        if !initial.present() { initial = section.get("id") }
+        if section.rows("items").length > 0 {
+            initial = section.get("id")
+            break
+        }
+    }
+    return result.merge(Json { sections: ordered, empty: total > 0 && available == 0, initial })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func makeDemoAccount(products: string) AccountRow {
+        return AccountRow {
+            id: "account",
+            pluginId: "demo",
+            products,
+            displayName: "Demo",
+            createdAt: "",
+            resourceCount: "",
+            oauthStatus: "",
+        }
+    }
+
+    func makeDemoResource(id: string, displayName: string, resourceTypeId: string, fields: Json) ResourceRow {
+        return ResourceRow {
+            id,
+            displayName,
+            resourceTypeId,
+            accountId: "account",
+            pluginId: "demo",
+            fieldsJson: fields.encode(),
+            externalId: "",
+            outputsJson: "",
+            lastSyncedAt: "",
+        }
+    }
+
+    [test]
+    func inventory_filters_sorts_and_exposes_only_public_provider_tiles() {
+        typesJson := jsonValue([
+            Json {
+                id: "service",
+                displayName: "Service",
+                pluralDisplayName: "Services",
+                showcase: [
+                    Json { key: "state", label: "State" },
+                    Json { key: "region", label: "Region" },
+                ],
+            },
+            Json { id: "unused", displayName: "Image", pluralDisplayName: "Images" },
+            Json { id: "app", displayName: "App", pluralDisplayName: "Apps", supportsCreate: true },
+        ]).encode()
+        rows := [
+            makeDemoResource("s1", "Worker", "service", Json {
+                state: "IN_USE",
+                region: "en-test",
+                unknown: "private-value",
+            }),
+        ]
+
+        result := inventorySections(typesJson, makeDemoAccount("null"), rows, "", false)
+        sections := result.rows("sections")
+        var sectionIds: string[] = []
+        for s in sections { sectionIds.push(s.text("id")) }
+        assertEq(sectionIds, ["app", "service"])
+        assertEq(result.text("initial"), "service")
+        assertEq(sections[1].rows("items")[0].get("status").text("tone"), "success")
+        assert(!contains(result.encode(), "private-value"))
+
+        byRegion := inventorySections(typesJson, makeDemoAccount("null"), rows, " EN-TeSt ", false)
+        assertEq(byRegion.text("initial"), "service")
+
+        byPrivate := inventorySections(typesJson, makeDemoAccount("null"), rows, "private-value", false)
+        assertEq(byPrivate.rows("sections").length, 0)
+
+        costsOnly := inventorySections(typesJson, makeDemoAccount("[\"costs\"]"), rows, "", false)
+        assert(costsOnly.equivalent(Json { costsOnly: true }))
+    }
+
+    [test]
+    func resource_tile_formats_sizes_flags_and_hides_connection_credentials() {
+        typesJson := jsonValue([
+            Json {
+                id: "db",
+                displayName: "DB",
+                pluralDisplayName: "Databases",
+                accountRoot: true,
+                showcase: [
+                    Json { key: "state", label: "state" },
+                    Json { key: "memoryMb", label: "Memory (MB)" },
+                    Json { key: "live", label: "live" },
+                    Json { key: "connection", label: "connection" },
+                    Json { key: "hidden", label: "hidden" },
+                ],
+            },
+        ]).encode()
+        rows := [
+            makeDemoResource("root", "Database", "db", Json {
+                state: "IN_USE",
+                memoryMb: 2048,
+                live: false,
+                connection: "postgres://user:secret@example.org/private",
+                hidden: "secret",
+            }),
+        ]
+
+        result := inventorySections(typesJson, makeDemoAccount("null"), rows, "", false)
+        assertEq(result.text("rootId"), "root")
+        stats := result.rows("sections")[0].rows("items")[0].get("stats")
+        expectedStats := jsonValue([
+            Json { label: "Memory", value: "2 GB" },
+            Json { label: "live", value: "No" },
+            Json { label: "connection", value: "example.org" },
+        ])
+        assert(stats.equivalent(expectedStats))
+        assert(!contains(result.encode(), "secret"))
+    }
+
+    [test]
+    func only_first_top_level_root_of_current_account_and_plugin_replaces_inventory() {
+        definitions := [
+            Json { id: "child", accountRoot: true, parentTypeId: "other" },
+            Json { id: "tenant", accountRoot: true },
+            Json { id: "secondary", accountRoot: true },
+        ]
+        makeRootRow := (id: string, accountId: string, pluginId: string, resourceTypeId: string) => ResourceRow {
+            id,
+            accountId,
+            pluginId,
+            resourceTypeId,
+            displayName: "Tenant",
+            fieldsJson: "{}",
+            outputsJson: "{}",
+            externalId: "",
+            lastSyncedAt: "",
+        }
+        root := makeRootRow("correct", "demo", "provider", "tenant")
+        foreign := [
+            makeRootRow("alien", "other", "provider", "tenant"),
+            makeRootRow("wrong", "demo", "other", "tenant"),
+            makeRootRow("child", "demo", "provider", "child"),
+            makeRootRow("second", "demo", "provider", "secondary"),
+        ]
+        assertEq(accountRootId(definitions, "demo", "provider", foreign), "")
+        withRoot := [foreign[0], foreign[1], foreign[2], foreign[3], root]
+        assertEq(accountRootId(definitions, "demo", "provider", withRoot), "correct")
+    }
+
+    [test]
+    func children_in_local_inventory_remain_visible_when_searching_by_name_or_type() {
+        account := AccountRow {
+            id: "demo",
+            pluginId: "provider",
+            displayName: "Demo",
+            createdAt: "",
+            resourceCount: "1",
+            products: "",
+            oauthStatus: "",
+        }
+        kind := Json {
+            id: "site",
+            parentTypeId: "project",
+            displayName: "Site",
+            pluralDisplayName: "Sites",
+        }
+        row := ResourceRow {
+            id: "demo:site:docs",
+            accountId: "demo",
+            pluginId: "provider",
+            resourceTypeId: "site",
+            displayName: "Documentation",
+            fieldsJson: "{}",
+            outputsJson: "{}",
+            externalId: "",
+            lastSyncedAt: "",
+        }
+        typesJson := jsonValue([kind]).encode()
+        for query in ["", "doc", "sites"] {
+            result := inventorySections(typesJson, account, [row], query, true)
+            assertEq(result.text("initial"), "site")
+            assertEq(result.rows("sections")[0].rows("items")[0].text("id"), "demo:site:docs")
+        }
+    }
+}

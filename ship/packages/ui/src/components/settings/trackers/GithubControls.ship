@@ -1,0 +1,164 @@
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { openExternalUrl } from "std/app"
+import { repoKey, repoOption, permissionPrompt } from "../../issues/destination"
+import { orgRequest } from "../../organization"
+import { textOr, externalLink } from "../../records"
+import { input, smallButton, card } from "./Common"
+
+export func RepoPicker(id: string, catalog: Json, current: Json, allowNone: bool, disabled: bool, selectRepo: (value: Json) => void) {
+    rows := catalog.rows("rows")
+    indexed := catalog.get("byId")
+    loaded := catalog.get("rows").present()
+    value := repoKey(current)
+    hint := !loaded ? "Loading…" : allowNone ? "None" : rows.length == 0 ? "No repositories: connect GitHub first" : "Select a repository"
+    return (
+        <select id={id} ariaLabel="Repository" disabled={!loaded || disabled} class={input()} value={value}
+            onChange={(key: string) => {
+                if !disabled && loaded {
+                    row := indexed.get(key)
+                    if row.present() { selectRepo(repoOption(row)) } else if key == "" { selectRepo(jsonValue(null)) }
+                }
+            }}>
+            <option value="">{hint}</option>
+            {value != "" && !indexed.get(value).present() ? <option value={value}>{current.text("fullName")}</option> : null}
+            {rows.map((row) => (
+                <option value={row.text("id")}>{row.text("fullName")}</option>
+            ))}
+        </select>
+    )
+}
+
+// For checks, read access to pull requests is enough until a repository
+// enables summary comments. Terraform fixes need write access to both APIs.
+export func missingPermissions(item: Json, checks: bool, extra: bool) string[] {
+    var result: string[] = []
+    if !item.flag("checked") { return result }
+    write := ["write","admin"]
+    pull := item.text("pullRequests")
+    contents := item.text("contents")
+    if checks {
+        if !includes(write,item.text("checks")) { result.push("checks") }
+        if extra ? !includes(write,pull) : pull == "none" { result.push("pull_requests") }
+        if contents == "none" { result.push("contents") }
+    } else {
+        if !includes(write,item.text("issues")) { result.push("issues") }
+        if extra && !includes(write,contents) { result.push("contents") }
+        if extra && !includes(write,pull) { result.push("pull_requests") }
+    }
+    return result
+}
+
+func Installation(item: Json, checks: bool, extra: bool) {
+    missing := missingPermissions(item,checks,extra)
+    prompt := permissionPrompt(Json {},Json {},item.merge(Json { code: "github_permission_required", permissions: missing }))
+    pull := "pull requests: " + item.text("pullRequests")
+    contents := "contents: " + item.text("contents")
+    summary := checks ? "checks: " + item.text("checks") + " · " + pull + " · " + contents : "issues: " + item.text("issues") + " · " + contents + " · " + pull
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center gap-3 text-sm">
+                <span class="font-medium text-on-surface">{textOr(item.text("accountLogin"),item.text("installationId"))}</span>
+                <span class="text-xs text-on-surface-muted">{summary}</span>
+                {!item.flag("checked") ? <span class="text-xs text-warning">Could not ask GitHub</span> : null}
+                {item.flag("suspended") ? <span class="text-xs text-danger">Suspended</span> : null}
+            </div>
+            {prompt.text("message") != "" ? (
+                <div class="flex flex-col rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm" role="alert">
+                    <p class="text-on-surface whitespace-normal">{prompt.text("message")}</p>
+                    {prompt.text("url") != "" ? (
+                        <button class="mt-2 self-start rounded-lg border border-border bg-surface-raised px-3 py-1 text-xs font-medium text-on-surface hover:border-border-strong"
+                            onClick={() => { openExternalUrl(prompt.text("url")) }}>Review permissions on GitHub</button>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Installations(org: string, token: string, scope: string, status: Json, checks: bool, extra: bool, canInstall: bool,
+    report: (message: string) => void) {
+    var busy = false
+    var current = ""
+    if current != scope { current = scope; busy = false }
+    configured := status.flag("appConfigured")
+    items := status.rows("installations")
+    return (
+        <div class={card()}>
+            <h2 class="text-sm font-semibold">GitHub App installations</h2>
+            {!configured ? <p class="text-xs text-warning whitespace-normal">{checks ? "This server has no GitHub App configured, so checks cannot be posted." : "This server has no GitHub App configured, so issues cannot be filed."}</p> : null}
+            {items.length == 0 ? <p class="text-xs text-on-surface-muted whitespace-normal">No GitHub account is connected to this organization yet.</p> : null}
+            <div class="flex flex-col gap-3">
+                {items.map((item) => (
+                    <Installation item={item} checks={checks} extra={extra} />
+                ))}
+            </div>
+            {canInstall && configured ? (
+                <button class={smallButton()} disabled={busy} onClick={() => {
+                    if busy || !canInstall { return }
+                    busy = true
+                    report("")
+                    path := checks ? "/github/install-url?return=settings/pr-checks" : "/github/install-url?return=settings/github-issues"
+                    spawn (() => {
+                        response := readJson(orgRequest(org,token,"GET",path,""))
+                        if current != scope { return }
+                        busy = false
+                        url := externalLink(response.text("url"))
+                        if response.text("error") != "" || url == "" {
+                            report(textOr(response.text("error"),"Could not start the GitHub connection"))
+                        } else { openExternalUrl(url) }
+                    })()
+                }}>Connect a GitHub account or add repositories</button>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func missing_permissions_reflect_checked_installations_and_access_levels() {
+        levels := ["none", "read", "write", "admin"]
+        var emptyPerms: string[] = []
+        for checks in levels {
+            for pullRequests in levels {
+                for contents in levels {
+                    for comment in [true, false] {
+                        item := Json {
+                            installationId: 17,
+                            fullName: "example/checkout",
+                            checked: true,
+                            checks,
+                            pullRequests,
+                            contents,
+                            accountLogin: null,
+                            suspended: false,
+                            manageUrl: null,
+                        }
+                        var expected: string[] = []
+                        if checks != "write" && checks != "admin" { expected.push("checks") }
+                        if comment {
+                            if pullRequests != "write" && pullRequests != "admin" { expected.push("pull_requests") }
+                        } else if pullRequests == "none" {
+                            expected.push("pull_requests")
+                        }
+                        if contents == "none" { expected.push("contents") }
+
+                        assertEq(missingPermissions(item, true, comment), expected)
+                        assertEq(missingPermissions(item.set("checked", false), true, comment), emptyPerms)
+                    }
+                }
+            }
+        }
+        installed := Json {
+            checked: true,
+            issues: "write",
+            contents: "read",
+            pullRequests: "none",
+        }
+        assertEq(missingPermissions(installed, false, false), emptyPerms)
+        assertEq(missingPermissions(installed, false, true), ["contents", "pull_requests"])
+    }
+}

@@ -1,0 +1,131 @@
+import { concat, slice } from "std/collections"
+import { jsonValue } from "std/json"
+import { toUpper, trim } from "std/str"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { bar, chooser, heading, quiet } from "./look"
+
+// What a model said, out of the events its provider answered with.
+export func replyOf(events: Json[]) Json {
+    var content = ""
+    var usage = jsonValue(null)
+    var problem = ""
+    for event in events {
+        if event.text("kind") == "delta" { content = content + event.text("text") }
+        if event.text("kind") == "done" {
+            content = event.get("message").text("content")
+            usage = event.get("usage")
+        }
+        if event.text("kind") == "error" { problem = event.text("message") }
+    }
+    return Json { role: "assistant", content, usage, problem }
+}
+
+func spent(usage: Json) string {
+    into := usage.get("inputTokens").kind() == "number" ? usage.num("inputTokens") + " in" : ""
+    out := usage.get("outputTokens").kind() == "number" ? usage.num("outputTokens") + " out" : ""
+    return into != "" && out != "" ? into + " · " + out : into + out
+}
+
+func Turn(turn: Json, at: number) {
+    mine := turn.text("role") == "user"
+    return (
+        <div class={mine ? "flex justify-end" : "flex justify-start"}>
+            <div class={mine ? "max-w-[80%] min-w-0 rounded-lg px-3 py-2 text-sm bg-accent text-on-accent whitespace-pre-wrap break-words" : "max-w-[80%] min-w-0 rounded-lg px-3 py-2 text-sm bg-surface-overlay text-on-surface border border-border flex flex-col gap-1"}>
+                {mine ? <span class="select-text">{turn.text("content")}</span> : turn.text("problem") != "" ? (
+                    <div role="alert" class="text-danger font-mono text-xs flex flex-col gap-1"><span class="font-semibold">Error</span><span class="whitespace-pre-wrap break-words">{turn.text("problem")}</span></div>
+                ) : turn.text("content") == "" ? <span class="text-on-surface-faint">(empty response)</span> : <markdown key={"answer-" + at} text={turn.text("content")} />}
+                {spent(turn.get("usage")) != "" ? <span class="text-xs text-on-surface-faint font-mono">{spent(turn.get("usage"))}</span> : null}
+            </div>
+        </div>
+    )
+}
+
+// A conversation with a model, to try it. Nothing of it is kept.
+export func Chat(target: Target, scope: string, capability: Json) {
+    var current = ""
+    var turn = 0
+    var turns: Json[] = []
+    var draft = ""
+    var model = ""
+    var waiting = false
+    if current != scope {
+        current = scope
+        turn = turn + 1
+        turns = []
+        draft = ""
+        waiting = false
+        model = capability.text("defaultModel") != "" ? capability.text("defaultModel") : capability.rows("models").length > 0 ? capability.rows("models")[0].asText() : ""
+    }
+    send := () => {
+        text := trim(draft)
+        if text == "" || waiting { return }
+        draft = ""
+        waiting = true
+        turns = concat(turns, [Json { role: "user", content: text }])
+        turn = turn + 1
+        ticket := turn
+        var messages: Json[] = []
+        for said in turns { messages.push(Json { role: said.get("role"), content: said.get("content") }) }
+        chosen := model
+        spawn (() => {
+            answer := askResource(target, "chat", chosen == "" ? Json { messages } : Json { messages, model: chosen })
+            if ticket != turn { return }
+            waiting = false
+            turns = concat(turns, [answer.problem != "" ? Json { role: "assistant", content: "", problem: answer.problem } : replyOf(answer.value.rows("events"))])
+        })()
+    }
+    // The question goes back to be edited: an unanswered one would spoil the next.
+    stop := () => {
+        turn = turn + 1
+        waiting = false
+        if draft == "" { draft = turns[turns.length - 1].text("content") }
+        turns = slice(turns, 0, turns.length - 1)
+    }
+    refused := capability.text("disabledReason")
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class={bar()}>
+                <span class={heading()}>{toUpper(capability.text("tabLabel") == "" ? "Playground" : capability.text("tabLabel"))}</span>
+                {capability.text("subtitle") != "" ? <span class="text-xs text-on-surface-tertiary truncate">{capability.text("subtitle")}</span> : null}
+                {capability.rows("models").length > 0 ? (
+                    <select ariaLabel={capability.text("modelLabel") == "" ? "Model" : capability.text("modelLabel")} disabled={waiting} value={model} class={chooser() + " max-w-72"} onChange={(v: string) => { model = v }}>
+                        {capability.rows("models").map((name) => (<option value={name.asText()}>{name.asText()}</option>))}
+                    </select>
+                ) : null}
+                <div class="ml-auto flex items-center gap-2">
+                    {waiting ? <button class={quiet()} onClick={() => { stop() }}>Stop</button> : turns.length > 0 ? <button class={quiet()} onClick={() => { turns = []; draft = "" }}>New chat</button> : null}
+                </div>
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4" scrollEndKey={"" + turns.length + waiting}>
+                {turns.length == 0 && capability.text("greeting") != "" ? <p class="text-sm text-on-surface-tertiary max-w-2xl whitespace-normal">{capability.text("greeting")}</p> : null}
+                {turns.map((said, i) => (<Turn turn={said} at={i} />))}
+                {waiting ? <span role="status" class="text-sm text-on-surface-faint">Thinking…</span> : null}
+            </div>
+            <div class="border-t border-border bg-surface shrink-0 px-3 py-2 flex flex-col gap-1">
+                {refused != "" ? <p class="text-xs text-on-surface-tertiary py-2 px-1 whitespace-normal">{refused}</p> : (
+                    <div class="flex items-end gap-2">
+                        <textarea id="resource-chat" ariaLabel="Message" rows={2} placeholder={capability.text("inputPlaceholder") == "" ? "Send a message…" : capability.text("inputPlaceholder")} value={draft}
+                            class="flex-1 min-w-0 resize-none bg-surface-overlay text-on-surface text-sm border border-border-strong rounded-md px-3 py-2 placeholder:text-on-surface-faint"
+                            onInput={(v: string) => { draft = v }} onKeyDown={(key: string) => { if key == "cmd+enter" || key == "ctrl+enter" { send() } }} />
+                        <button class="px-4 py-2 text-sm font-medium text-on-accent bg-accent rounded-md hover:bg-accent-hover disabled:opacity-50" disabled={trim(draft) == "" || waiting} onClick={() => { send() }}>{waiting ? "…" : "Send"}</button>
+                    </div>
+                )}
+                {refused == "" ? <span class="text-xs text-on-surface-faint px-1">Cmd/Ctrl + Enter to send</span> : null}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func the_final_message_replaces_its_parts() {
+        said := replyOf([Json { kind: "delta", text: "He" }, Json { kind: "delta", text: "y " }, Json { kind: "done", message: Json { content: "Hey" }, usage: Json { inputTokens: 3, outputTokens: 1 } }])
+        assertEq(said.text("content") + "|" + spent(said.get("usage")), "Hey|3 in · 1 out")
+        assertEq(replyOf([Json { kind: "delta", text: "He" }, Json { kind: "error", message: "cut off" }]).text("problem"), "cut off")
+        assertEq(spent(jsonValue(null)), "")
+    }
+}

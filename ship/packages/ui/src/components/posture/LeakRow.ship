@@ -1,0 +1,87 @@
+import { jsonField } from "std/json"
+import { openExternalUrl } from "std/app"
+import { LeakForm } from "./LeakForm"
+
+func LeakDetails(row: string, account: (id: string) => void, open: (row: string) => void) {
+    label := jsonField(row,"target")
+    kind := jsonField(row,"kind")
+    id := jsonField(row,"accountId")
+    location := jsonField(row,"location")
+    url := jsonField(row,"url")
+    active := jsonField(row,"validity")
+    critical := jsonField(row,"severity") == "critical"
+    hint := jsonField(row,"hint")
+    note := jsonField(row,"note")
+    issue := jsonField(row,"error")
+    return (
+        <div class="flex flex-col min-w-0 gap-0.5">
+            <div class="flex items-center gap-2">
+                {jsonField(row,"status") == "open" ? (
+                    <span class={"rounded-md px-1.5 py-0.5 text-[11px] leading-4 font-medium " + (critical ? "bg-danger/10 text-danger" : "bg-warning/10 text-warning")}>{critical ? "Critical" : "High"}</span>
+                ) : null}
+                <span class="font-medium text-on-surface">{jsonField(row,"label")}</span>
+                {hint != "" ? (<span class="font-mono text-xs text-on-surface-tertiary">{hint}</span>) : null}
+            </div>
+            <div class="flex items-center flex-wrap gap-2 text-xs text-on-surface-tertiary">
+                {location != "" && url != "" ? (
+                    <button class="underline" onClick={() => { openExternalUrl(url) }}>{location}</button>
+                ) : (<span>{location}</span>)}
+                {jsonField(row,"public") == "true" ? (<span class="text-danger">Also public</span>) : null}
+                {active == "active" ? (<span class="text-danger">Still valid</span>) : active == "inactive" ? (<span>No longer valid</span>) : null}
+            </div>
+            <div class="flex items-center flex-wrap gap-2 text-xs text-on-surface-secondary">
+                {id != "" && (kind == "output" || kind == "secret-field") && jsonField(row,"resourceId") != "" ? (
+                    <button class="underline" onClick={() => { open(row) }}>{label}</button>
+                ) : kind == "account" && id != "" ? (
+                    <button class="underline" onClick={() => { account(id) }}>{label}</button>
+                ) : (<span>{label}</span>)}
+                <span class="text-on-surface-faint">{"Detected " + jsonField(row,"detected")}</span>
+            </div>
+            {note != "" ? (<p class="text-xs text-on-surface-tertiary whitespace-normal">{note}</p>) : null}
+            {issue != "" ? (<p class="text-xs text-warning whitespace-normal">{"Couldn't close it on the scanner: " + issue}</p>) : null}
+        </div>
+    )
+}
+
+func LeakActions(row: string, busy: bool, account: (id: string) => void, edit: (kind: string) => void, reopen: () => void) {
+    mode := jsonField(row,"mode")
+    status := jsonField(row,"status")
+    id := jsonField(row,"accountId")
+    url := jsonField(row,"manage")
+    action := "px-2.5 py-1 rounded-lg bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50"
+    button := "px-2.5 py-1 rounded-lg border border-border hover:border-border-strong disabled:opacity-50"
+    if status != "open" {
+        return (
+            <div class="flex text-xs">
+                {status != "resolved" ? (<button disabled={busy} onClick={reopen} class={button}>Reopen</button>) : null}
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            {mode == "reissue" ? (<button class={action} disabled={busy} onClick={() => { edit("rotate") }}>Rotate</button>) : null}
+            {mode == "replace" ? (<button class={action} disabled={busy} onClick={() => { edit("replace") }}>Replace value</button>) : null}
+            {url != "" ? (<button class="underline" onClick={() => { openExternalUrl(url) }}>{"Manage keys at " + jsonField(row,"provider")}</button>) : null}
+            {mode == "account" && id != "" ? (<button class={button} onClick={() => { account(id) }}>Update credentials</button>) : null}
+            <button class={button} disabled={busy} onClick={() => { edit("mark") }}>Mark rotated</button>
+            <button class="px-2.5 py-1 text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50" disabled={busy} onClick={() => { edit("dismiss") }}>Dismiss</button>
+        </div>
+    )
+}
+
+export func LeakRow(row: string, last: bool, kind: string, busy: bool, fields: string, secret: string,
+    account: (id: string) => void, open: (row: string) => void, edit: (kind: string) => void,
+    update: (data: string) => void, replace: (value: string) => void, apply: (action: string, body: string) => void) {
+    return (
+        <div class={"flex flex-col px-4 py-3 text-sm " + (last ? "" : "border-b border-border")}>
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <LeakDetails row={row} account={account} open={open} />
+                <LeakActions row={row} busy={busy} account={account} edit={edit} reopen={() => { apply("reopen","{}") }} />
+            </div>
+            {kind != "" ? (
+                <LeakForm row={row} kind={kind} busy={busy} fields={fields} secret={secret} update={update} replace={replace}
+                    cancel={() => { edit("") }} apply={apply} />
+            ) : null}
+        </div>
+    )
+}

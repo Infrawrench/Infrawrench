@@ -1,0 +1,496 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, substring, len, startsWith, stripPrefix, trimEndChars, toLower } from "std/str"
+import { max, finite } from "std/math"
+import { now } from "std/time"
+import { Dict } from "std/collections"
+import {
+    appendQuery,
+    pathEncode,
+    followableLink,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiVersion() string { return "2026-07" }
+export func apiHost() string { return "https://api.pinecone.io" }
+export func loginHost() string { return "https://login.pinecone.io" }
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errDesc := parsed.get("error_description")
+        if errDesc.kind() == "string" && errDesc.asText() != "" {
+            return errDesc.asText()
+        }
+        errField := parsed.get("error")
+        if errField.kind() == "object" {
+            msg := errField.get("message")
+            if msg.kind() == "string" && msg.asText() != "" {
+                code := errField.get("code")
+                if code.kind() == "string" && code.asText() != "" {
+                    return code.asText() + ": " + msg.asText()
+                }
+                return msg.asText()
+            }
+        }
+        if errField.kind() == "string" && errField.asText() != "" {
+            return errField.asText()
+        }
+        msgField := parsed.get("message")
+        if msgField.kind() == "string" && msgField.asText() != "" {
+            return msgField.asText()
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func formatApiError(status: number, path: string, rawBody: string) string {
+    return "Pinecone API error " + status + " for " + path + ": " + summarizeBody(rawBody)
+}
+
+export func hostUrl(host: string) string {
+    h := trimEndChars(trim(host), "/")
+    if h == "" { return "" }
+    lower := toLower(h)
+    if startsWith(lower, "https://") || startsWith(lower, "http://") {
+        return h
+    }
+    return "https://" + h
+}
+
+export func pineconeUrl(url: string, path: string) Json {
+    return followableLink(url, apiHost() + "/", "Pinecone", path, ["pinecone.io"])
+}
+
+func extractRawBody(res: Json, errPath: string) string {
+    errText := res.text("error")
+    prefix := "Pinecone API error " + res.num("status") + " for " + errPath + ": "
+    if startsWith(errText, prefix) {
+        return stripPrefix(errText, prefix)
+    }
+    return errText
+}
+
+func baseJsonHeaders(authHeaderKey: string, authHeaderVal: string) Json {
+    var h = Json {
+        Accept: "application/json",
+        "X-Pinecone-Api-Version": apiVersion()
+    }
+    if authHeaderKey != "" {
+        h = h.set(authHeaderKey, jsonValue(authHeaderVal))
+    }
+    return h
+}
+
+export func pineconeRawRequest(
+    baseUrl: string,
+    path: string,
+    errorPrefix: string,
+    method: string,
+    headers: Json,
+    query: Json,
+    body: Json,
+    caCert: string,
+    responseAs: string,
+    httpService: HttpHostServices
+) Json {
+    fullPath := appendQuery(path, query)
+    errPath := errorPrefix + fullPath
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Pinecone",
+        url: baseUrl + fullPath,
+        errorPath: errPath,
+        method,
+        headers,
+        body: encodedBody,
+        caCert,
+        contentType: "with-body",
+        responseAs
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawBody := extractRawBody(res, errPath)
+        msg := status > 0 ? formatApiError(status, errPath, rawBody) : res.text("error")
+        return Json { ok: false, status, body: null, error: msg }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+export func requireApiKey(creds: Json) Json {
+    key := trim(creds.text("apiKey"))
+    if key == "" {
+        return Json {
+            ok: false,
+            status: 401,
+            key: "",
+            error: formatApiError(401, "control plane", "This account has no project API key, so indexes, backups and assistants cannot be read.")
+        }
+    }
+    return Json { ok: true, status: 200, key, error: "" }
+}
+
+export func controlRequest(
+    creds: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, body: null, error: kRes.text("error") } }
+    return pineconeRawRequest(
+        apiHost(),
+        path,
+        "",
+        method,
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        query,
+        body,
+        creds.text("caCert"),
+        "json",
+        httpService
+    )
+}
+
+export func assistantRequest(
+    creds: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, body: null, error: kRes.text("error") } }
+    return pineconeRawRequest(
+        apiHost() + "/assistant",
+        path,
+        "/assistant",
+        method,
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        query,
+        body,
+        creds.text("caCert"),
+        "json",
+        httpService
+    )
+}
+
+export func adminAccessToken(creds: Json, tokenCache: Dict<Json>, httpService: HttpHostServices) Json {
+    clientId := trim(creds.text("clientId"))
+    clientSecret := trim(creds.text("clientSecret"))
+    if clientId == "" || clientSecret == "" {
+        return Json {
+            ok: false,
+            status: 401,
+            token: "",
+            error: formatApiError(401, "/oauth/token", "Add a service account client ID and secret to this account to manage projects, API keys and service accounts.")
+        }
+    }
+    if tokenCache.has("auth") {
+        cached := tokenCache.getOr("auth", Json {})
+        if now() < cached.num("expiresAt") {
+            return Json { ok: true, status: 200, token: cached.text("token"), error: "" }
+        }
+    }
+    grant := Json {
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret: clientSecret,
+        audience: apiHost() + "/"
+    }
+    res := pineconeRawRequest(
+        loginHost(),
+        "/oauth/token",
+        "",
+        "POST",
+        baseJsonHeaders("", ""),
+        Json {},
+        grant,
+        creds.text("caCert"),
+        "text",
+        httpService
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), token: "", error: res.text("error") }
+    }
+    parsed := readJson(res.text("body"))
+    accessToken := parsed.kind() == "object" ? parsed.text("access_token") : ""
+    if accessToken == "" {
+        return Json {
+            ok: false,
+            status: 502,
+            token: "",
+            error: formatApiError(502, "/oauth/token", "No access token in the response.")
+        }
+    }
+    expVal := parsed.get("expires_in")
+    expNum := expVal.kind() == "number" && finite(expVal.asNum()) && expVal.asNum() > 0 ? expVal.asNum() : 1800
+    ttl := max(60, expNum)
+    expiresAt := now() + (ttl - 60) * 1000
+    tokenCache.put("auth", Json { token: accessToken, expiresAt })
+    return Json { ok: true, status: 200, token: accessToken, error: "" }
+}
+
+export func adminRequest(
+    creds: Json,
+    tokenCache: Dict<Json>,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    tokRes := adminAccessToken(creds, tokenCache, httpService)
+    if !tokRes.flag("ok") {
+        return Json { ok: false, status: tokRes.num("status"), body: null, error: tokRes.text("error") }
+    }
+    return pineconeRawRequest(
+        apiHost(),
+        path,
+        "",
+        method,
+        baseJsonHeaders("Authorization", "Bearer " + tokRes.text("token")),
+        query,
+        body,
+        creds.text("caCert"),
+        "json",
+        httpService
+    )
+}
+
+export func pineconeGetAll(
+    baseUrl: string,
+    headers: Json,
+    caCert: string,
+    httpService: HttpHostServices,
+    path: string,
+    errorPrefix: string,
+    listKey: string,
+    cursorParam: string,
+    missingListIsEmpty: bool,
+    maxPages: number,
+    partial: bool
+) Json {
+    limit := maxPages > 0 ? maxPages : 100
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < limit {
+        var q = Json { limit: 100 }
+        if cursor != "" {
+            q = q.set(cursorParam, jsonValue(cursor))
+        }
+        res := pineconeRawRequest(baseUrl, path, errorPrefix, "GET", headers, q, jsonValue(null), caCert, "json", httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        var pageItems: Json[] = []
+        if missingListIsEmpty && body.kind() == "object" && !body.get(listKey).exists() {
+            pageItems = []
+        } else {
+            checked := requireListPage(body, "Pinecone", errorPrefix + path, listKey)
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+            }
+            pageItems = checked.rows("items")
+        }
+        for item in pageItems {
+            all.push(item)
+        }
+        pag := body.kind() == "object" ? body.get("pagination") : jsonValue(null)
+        nextCursor := pag.kind() == "object" ? pag.text("next") : ""
+        pages = pages + 1
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, status: 200, items: all, error: "" }
+        }
+        cursor = nextCursor
+    }
+    if partial {
+        return Json { ok: true, status: 200, items: all, error: "" }
+    }
+    trunc := listTruncatedError("Pinecone", errorPrefix + path, all.length, limit, 0)
+    return Json { ok: false, status: 0, items: [], error: trunc.errorMessage() }
+}
+
+export func controlGetAll(
+    creds: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    missingListIsEmpty: bool,
+    maxPages: number,
+    partial: bool
+) Json {
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, items: [], error: kRes.text("error") } }
+    return pineconeGetAll(
+        apiHost(),
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        creds.text("caCert"),
+        httpService,
+        path,
+        "",
+        listKey,
+        "paginationToken",
+        missingListIsEmpty,
+        maxPages,
+        partial
+    )
+}
+
+export func assistantGetAll(creds: Json, httpService: HttpHostServices, path: string, listKey: string) Json {
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, items: [], error: kRes.text("error") } }
+    return pineconeGetAll(
+        apiHost() + "/assistant",
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        creds.text("caCert"),
+        httpService,
+        path,
+        "/assistant",
+        listKey,
+        "pagination_token",
+        true,
+        100,
+        false
+    )
+}
+
+export func adminGetAll(creds: Json, tokenCache: Dict<Json>, httpService: HttpHostServices, path: string, listKey: string) Json {
+    tokRes := adminAccessToken(creds, tokenCache, httpService)
+    if !tokRes.flag("ok") {
+        return Json { ok: false, status: tokRes.num("status"), items: [], error: tokRes.text("error") }
+    }
+    return pineconeGetAll(
+        apiHost(),
+        baseJsonHeaders("Authorization", "Bearer " + tokRes.text("token")),
+        creds.text("caCert"),
+        httpService,
+        path,
+        "",
+        listKey,
+        "paginationToken",
+        false,
+        100,
+        false
+    )
+}
+
+func validateHostBase(host: string, path: string) Json {
+    base := hostUrl(host)
+    if base == "" {
+        return Json { ok: false, status: 404, url: "", error: formatApiError(404, path, "This resource has no host yet.") }
+    }
+    checked := pineconeUrl(base, path)
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, url: "", error: checked.text("error") }
+    }
+    return Json { ok: true, status: 200, url: base, error: "" }
+}
+
+export func describeIndexStats(creds: Json, httpService: HttpHostServices, host: string) Json {
+    path := "/describe_index_stats"
+    baseRes := validateHostBase(host, path)
+    if !baseRes.flag("ok") { return Json { ok: false, status: baseRes.num("status"), body: null, error: baseRes.text("error") } }
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, body: null, error: kRes.text("error") } }
+    return pineconeRawRequest(
+        baseRes.text("url"),
+        path,
+        "",
+        "POST",
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        Json {},
+        Json {},
+        creds.text("caCert"),
+        "json",
+        httpService
+    )
+}
+
+export func listAssistantFiles(creds: Json, httpService: HttpHostServices, host: string, assistant: string) Json {
+    path := "/files/" + pathEncode(assistant)
+    baseRes := validateHostBase(host, path)
+    if !baseRes.flag("ok") { return Json { ok: false, status: baseRes.num("status"), items: [], error: baseRes.text("error") } }
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, items: [], error: kRes.text("error") } }
+    return pineconeGetAll(
+        baseRes.text("url"),
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        creds.text("caCert"),
+        httpService,
+        path,
+        "",
+        "files",
+        "pagination_token",
+        true,
+        100,
+        false
+    )
+}
+
+export func chatCompletion(creds: Json, httpService: HttpHostServices, host: string, assistant: string, body: Json) Json {
+    path := "/chat/" + pathEncode(assistant) + "/chat/completions"
+    baseRes := validateHostBase(host, path)
+    if !baseRes.flag("ok") { return Json { ok: false, status: baseRes.num("status"), body: null, error: baseRes.text("error") } }
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, body: null, error: kRes.text("error") } }
+    return pineconeRawRequest(
+        baseRes.text("url"),
+        path,
+        "",
+        "POST",
+        baseJsonHeaders("Api-Key", kRes.text("key")),
+        Json {},
+        body,
+        creds.text("caCert"),
+        "json",
+        httpService
+    )
+}
+
+func prometheusRequest(creds: Json, httpService: HttpHostServices, url: string, accept: string, responseAs: string) Json {
+    kRes := requireApiKey(creds)
+    if !kRes.flag("ok") { return Json { ok: false, status: 401, body: null, error: kRes.text("error") } }
+    checked := pineconeUrl(url, "Prometheus scrape target")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, body: null, error: checked.text("error") }
+    }
+    href := checked.text("url")
+    res := typedRestRequest(Json {
+        vendor: "Pinecone",
+        url: href,
+        errorPath: href,
+        method: "GET",
+        headers: Json {
+            Accept: accept,
+            "X-Pinecone-Api-Version": apiVersion(),
+            Authorization: "Bearer " + kRes.text("key")
+        },
+        body: "",
+        caCert: creds.text("caCert"),
+        contentType: "with-body",
+        responseAs
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawBody := extractRawBody(res, href)
+        msg := status > 0 ? formatApiError(status, href, rawBody) : res.text("error")
+        return Json { ok: false, status, body: null, error: msg }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+export func prometheusTargets(creds: Json, httpService: HttpHostServices, url: string) Json {
+    return prometheusRequest(creds, httpService, url, "application/json", "json")
+}
+
+export func prometheusScrape(creds: Json, httpService: HttpHostServices, url: string) Json {
+    return prometheusRequest(creds, httpService, url, "text/plain", "text")
+}

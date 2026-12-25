@@ -1,0 +1,226 @@
+import { jsonValue, readJson } from "std/json"
+import { fixed, round } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func analyticsKey() string { return "__analytics__" }
+func checklyAppUrl() string { return "https://app.checklyhq.com" }
+
+func kvItemValue(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    return val.asText()
+}
+
+func kvList(pairs: Json[]) Json {
+    var items: Json[] = []
+    for pair in pairs {
+        valStr := kvItemValue(pair.get("value"))
+        if valStr != "" {
+            items.push(Json { key: pair.text("key"), value: valStr })
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func makePluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func findTypeDef(resourceTypes: Json[], typeId: string) Json {
+    for rt in resourceTypes {
+        if rt.text("id") == typeId { return rt }
+    }
+    return jsonValue(null)
+}
+
+func genericSection(resource: Json, title: string, resourceTypes: Json[]) Json {
+    rt := findTypeDef(resourceTypes, resource.text("resourceTypeId"))
+    fields := resource.get("fields")
+    var pairs: Json[] = []
+    if rt.kind() == "object" {
+        for fDef in rt.rows("fields") {
+            if fDef.text("kind") == "password" { continue }
+            pairs.push(Json { key: fDef.text("label"), value: fields.get(fDef.text("key")) })
+        }
+    }
+    return makeSection(title, [kvList(pairs)])
+}
+
+export func checklyStatus(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    f := resource.get("fields")
+    if rtId == "check" {
+        if f.get("activated").kind() == "boolean" && !f.flag("activated") {
+            return Json { kind: "status-dot", status: "unknown", label: "Deactivated" }
+        }
+        s := f.text("status")
+        if s == "Failing" || s == "Error" {
+            return Json { kind: "status-dot", status: "error", label: s }
+        }
+        if s == "Degraded" {
+            return Json { kind: "status-dot", status: "degraded", label: "Degraded" }
+        }
+        if s == "Passing" {
+            lbl := f.flag("muted") ? "Passing (muted)" : "Passing"
+            return Json { kind: "status-dot", status: "healthy", label: lbl }
+        }
+        return jsonValue(null)
+    }
+    if rtId == "check-group" {
+        if f.get("activated").kind() == "boolean" && !f.flag("activated") {
+            return Json { kind: "status-dot", status: "unknown", label: "Deactivated" }
+        }
+        return Json { kind: "status-dot", status: "healthy", label: "Active" }
+    }
+    if rtId == "private-location" {
+        agents := f.num("agentCount")
+        if agents > 0 {
+            dotSt := f.num("outdatedAgents") > 0 ? "degraded" : "healthy"
+            return Json { kind: "status-dot", status: dotSt, label: "" + agents + " agents" }
+        }
+        return Json { kind: "status-dot", status: "error", label: "No agents" }
+    }
+    if rtId == "maintenance-window" && f.flag("active") {
+        return Json { kind: "status-dot", status: "info", label: "In progress" }
+    }
+    return jsonValue(null)
+}
+
+func msText(val: Json) string {
+    return val.kind() == "number" ? "" + round(val.asNum()) + " ms" : ""
+}
+
+func firstNum(obj: Json, k1: string, k2: string, k3: string) Json {
+    if obj.get(k1).kind() == "number" { return obj.get(k1) }
+    if k2 != "" && obj.get(k2).kind() == "number" { return obj.get(k2) }
+    if k3 != "" && obj.get(k3).kind() == "number" { return obj.get(k3) }
+    return jsonValue(null)
+}
+
+func buildDetailBody(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    f := resource.get("fields")
+    rtDef := findTypeDef(resourceTypes, rtId)
+    typeLabel := (rtDef.kind() == "object" && rtDef.text("displayName") != "") ? rtDef.text("displayName") : rtId
+    statusNode := checklyStatus(resource)
+
+    var base = Json {
+        title: resource.text("displayName"),
+        subtitle: typeLabel
+    }
+    if statusNode.present() { base = base.set("status", statusNode) }
+
+    if rtId == "check" {
+        rawAnalytics := resource.get("resolvedOutputs").text(analyticsKey())
+        analytics := rawAnalytics != "" ? readJson(rawAnalytics) : Json {}
+        var sections: Json[] = [genericSection(resource, "Check", resourceTypes)]
+        if analytics.kind() == "object" && analytics.keys().length > 0 {
+            availVal := analytics.get("availability")
+            availStr := availVal.kind() == "number" ? fixed(availVal.asNum(), 2) + "%" : ""
+            avgVal := firstNum(analytics, "responseTime_avg", "total_avg", "latencyAvg_avg")
+            p95Val := firstNum(analytics, "responseTime_p95", "total_p95", "")
+            lcpVal := analytics.get("LCP_p95")
+            lossVal := analytics.get("packetLoss_avg")
+            lossStr := lossVal.kind() == "number" ? fixed(lossVal.asNum(), 2) + "%" : ""
+            sections.push(makeSection("Last 7 days", [
+                kvList([
+                    Json { key: "Availability", value: availStr },
+                    Json { key: "Average response time", value: msText(avgVal) },
+                    Json { key: "P95 response time", value: msText(p95Val) },
+                    Json { key: "P95 Largest Contentful Paint", value: msText(lcpVal) },
+                    Json { key: "Packet loss", value: lossStr }
+                ])
+            ]))
+        }
+
+        deactivated := f.get("activated").kind() == "boolean" && !f.flag("activated")
+        muted := f.flag("muted")
+        checkUrl := checklyAppUrl() + "/checks/" + encodeUrlComponent(resource.text("externalId"))
+        headerActions := [
+            makePluginAction("Run now", "run", "", "Check run started."),
+            deactivated
+                ? makePluginAction("Activate", "activate", "", "Check activated.")
+                : makePluginAction("Deactivate", "deactivate", "Deactivate this check? It stops running until activated.", "Check deactivated."),
+            muted
+                ? makePluginAction("Unmute", "unmute", "", "Alerts unmuted.")
+                : makePluginAction("Mute", "mute", "", "Alerts muted."),
+            Json { kind: "action", label: "Open in Checkly", action: Json { "type": "open-url", url: checkUrl } },
+            refreshAction()
+        ]
+        return base.set("subtitle", jsonValue(joinSubtitle(["Check", f.text("checkType"), f.text("target")]))).set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+    }
+
+    if rtId == "check-group" {
+        deactivated := f.get("activated").kind() == "boolean" && !f.flag("activated")
+        muted := f.flag("muted")
+        headerActions := [
+            makePluginAction("Run all checks", "run", "", "Check runs started."),
+            deactivated
+                ? makePluginAction("Activate", "activate", "", "Group activated.")
+                : makePluginAction("Deactivate", "deactivate", "Deactivate every check in this group?", "Group deactivated."),
+            muted
+                ? makePluginAction("Unmute", "unmute", "", "Group unmuted.")
+                : makePluginAction("Mute", "mute", "", "Group muted."),
+            refreshAction()
+        ]
+        return base.set("sections", jsonValue([genericSection(resource, "Check group", resourceTypes)])).set("headerActions", jsonValue(headerActions))
+    }
+
+    if rtId == "private-location" {
+        sections := [
+            genericSection(resource, "Private location", resourceTypes),
+            makeSection("Running agents", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Start the Checkly agent container with API_KEY set to an agent key. Generate agent key creates one and keeps it as the Agent API Key output, which you can export to a Kubernetes secret or a server."
+                }
+            ])
+        ]
+        headerActions := [
+            makePluginAction("Generate agent key", "generate-key", "", "Agent key created. Read it from the Agent API Key output."),
+            refreshAction()
+        ]
+        return base.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+    }
+
+    if rtId == "dashboard" || rtId == "status-page" {
+        url := f.text("url")
+        var headerActions: Json[] = []
+        if url != "" {
+            headerActions.push(Json { kind: "action", label: "Open", action: Json { "type": "open-url", url } })
+        }
+        headerActions.push(refreshAction())
+        return base.set("subtitle", jsonValue(joinSubtitle([typeLabel, url]))).set("sections", jsonValue([genericSection(resource, typeLabel, resourceTypes)])).set("headerActions", jsonValue(headerActions))
+    }
+
+    return base.set("sections", jsonValue([genericSection(resource, typeLabel, resourceTypes)])).set("headerActions", jsonValue([refreshAction()]))
+}
+
+export func renderChecklyDetail(resource: Json, resourceTypes: Json[]) Json {
+    schema := buildDetailBody(resource, resourceTypes)
+    return withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs())
+}
+
+export func renderChecklySidebar(resource: Json) Json {
+    statusNode := checklyStatus(resource)
+    var item = Json {
+        id: resource.text("id"),
+        label: resource.text("displayName")
+    }
+    if statusNode.present() { item = item.set("status", statusNode) }
+    return item
+}

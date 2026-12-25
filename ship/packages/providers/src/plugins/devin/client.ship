@@ -1,0 +1,824 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, replace, toLower, substring } from "std/str"
+import { now, isoMillis } from "std/time"
+import { floor, ceil, finite } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { dict, Dict, includes } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    addDays,
+    billingDay,
+    devinDelete,
+    devinGet,
+    devinPatch,
+    devinPost,
+    devinPut,
+    fetchConsumptionAt,
+    listAutomations,
+    listNotes,
+    listPlaybooks,
+    listSecrets,
+    listSessions,
+    listUsers,
+    makeDevinApiConfig,
+    orgConsumptionPath,
+    resolveOrgs,
+    sessionConsumptionPath,
+    userConsumptionPath
+} from "./api"
+import { fetchDevinCostData, splitDay } from "./cost_data"
+import {
+    mapAutomation,
+    mapMember,
+    mapNote,
+    mapOrganization,
+    mapPlaybook,
+    mapSecret,
+    mapSession,
+    parseScopedId,
+    summaryKey
+} from "./mappers"
+import { consumptionAt, orgSeries, playbookSeries, rangeOrDefault } from "./metrics"
+import { parseAcuPrice, productKeys, productLabel, roundMoney } from "./pricing"
+import { renderDevinDetail, renderDevinSidebar } from "./render"
+
+func sumDays(days: Json[]) number {
+    var total = 0
+    for d in days {
+        if d.get("acus").kind() == "number" && finite(d.num("acus")) {
+            total = total + d.num("acus")
+        }
+    }
+    return total
+}
+
+func todayBillingDay() string {
+    return billingDay(now() / 1000)
+}
+
+func truthy(raw: string) bool {
+    return includes(["true", "yes", "1", "on"], toLower(trim(raw)))
+}
+
+func parseTags(raw: string) string[] {
+    normalized := replace(trim(raw), "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" && !includes(out, t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+func parseSchema(raw: string) Json {
+    text := trim(raw)
+    if text == "" {
+        return Json { ok: true, value: null, error: "" }
+    }
+    parsed := readJson(text)
+    if !parsed.exists() {
+        return Json { ok: false, value: null, error: "Devin plugin: the structured output schema is not valid JSON." }
+    }
+    if parsed.kind() != "object" {
+        return Json { ok: false, value: null, error: "Devin plugin: the structured output schema must be a JSON object." }
+    }
+    return Json { ok: true, value: parsed, error: "" }
+}
+
+func checkMacro(raw: string) Json {
+    macroText := trim(raw)
+    if macroText == "" {
+        return Json { ok: true, value: null, error: "" }
+    }
+    if !testPattern("^![A-Za-z0-9_-]+$", "", macroText) {
+        return Json {
+            ok: false,
+            value: null,
+            error: "Devin plugin: a macro starts with ! followed by letters, digits, underscores or hyphens (for example !deploy), got \"" + macroText + "\"."
+        }
+    }
+    return Json { ok: true, value: macroText, error: "" }
+}
+
+func formatStatMoney(val: Json) string {
+    if val.kind() != "number" { return "—" }
+    return "$" + numberText(val.asNum(), "en-US", "", 0, 2)
+}
+
+func formatStatNum(val: Json) string {
+    if val.kind() != "number" { return "—" }
+    return numberText(val.asNum(), "en-US", "", -1, -1)
+}
+
+func resolveOrgsCached(cfg: Json, http: HttpHostServices, orgCache: Dict<Json>) Json {
+    if orgCache.has("resolved") {
+        return orgCache.getOr("resolved", Json {})
+    }
+    res := resolveOrgs(cfg, http)
+    if res.flag("ok") {
+        orgCache.put("resolved", res)
+    }
+    return res
+}
+
+func findOrgInCache(cfg: Json, http: HttpHostServices, orgCache: Dict<Json>, orgId: string) Json {
+    r := resolveOrgsCached(cfg, http, orgCache)
+    if r.flag("ok") {
+        for o in r.rows("orgs") {
+            if o.text("org_id") == orgId { return o }
+        }
+    }
+    return Json { org_id: orgId, name: orgId }
+}
+
+func loadLookups(cfg: Json, http: HttpHostServices, orgId: string) Json {
+    uRes := listUsers(cfg, http, orgId)
+    if !uRes.flag("ok") && uRes.flag("incomplete") {
+        return Json { ok: false, error: uRes.text("error") }
+    }
+    pRes := listPlaybooks(cfg, http, orgId)
+    if !pRes.flag("ok") && pRes.flag("incomplete") {
+        return Json { ok: false, error: pRes.text("error") }
+    }
+    return Json {
+        ok: true,
+        users: uRes.flag("ok") ? uRes.get("items") : [],
+        playbooks: pRes.flag("ok") ? pRes.get("items") : []
+    }
+}
+
+func usersDict(lookups: Json) Dict<Json> {
+    uMap := dict<Json>()
+    for u in lookups.rows("users") {
+        uid := u.text("user_id")
+        if uid != "" { uMap.put(uid, u) }
+    }
+    return uMap
+}
+
+func playbooksDict(lookups: Json) Dict<Json> {
+    pMap := dict<Json>()
+    for p in lookups.rows("playbooks") {
+        pid := p.text("playbook_id")
+        if pid != "" { pMap.put(pid, p) }
+    }
+    return pMap
+}
+
+func getOrganizationImpl(cfg: Json, http: HttpHostServices, orgCache: Dict<Json>, acuPrice: number, accountId: string, orgId: string) Json {
+    org := findOrgInCache(cfg, http, orgCache, orgId)
+    to := todayBillingDay()
+    fromDate := substring(to, 0, 7) + "-01"
+    daysRes := fetchConsumptionAt(cfg, http, orgConsumptionPath(orgId), fromDate, to)
+    usageRes := devinGet(cfg, http, "/v3/organizations/" + pathEncode(orgId) + "/metrics/usage", Json {
+        time_after: floor(isoMillis(fromDate + "T08:00:00Z") / 1000),
+        time_before: ceil(now() / 1000)
+    })
+    if !daysRes.flag("ok") {
+        return mapOrganization(accountId, org, jsonValue(null))
+    }
+    days := daysRes.rows("items")
+    totals := dict<number>()
+    for k in productKeys() { totals.put(k, 0) }
+    for d in days {
+        sp := splitDay(d)
+        for k in productKeys() {
+            totals.put(k, totals.getOr(k, 0) + sp.num(k))
+        }
+    }
+    totalAcus := sumDays(days)
+    totalCost := roundMoney(totalAcus * acuPrice)
+    var byProduct: Json[] = []
+    for k in productKeys() {
+        v := totals.getOr(k, 0)
+        if v > 0 {
+            byProduct.push(Json {
+                product: productLabel(k),
+                acus: v,
+                cost: roundMoney(v * acuPrice)
+            })
+        }
+    }
+    var summary = Json {
+        month: substring(fromDate, 0, 7),
+        totalAcus,
+        totalCost,
+        byProduct
+    }
+    if usageRes.flag("ok") {
+        u := usageRes.get("body")
+        summary = summary.set("usage", Json {
+            sessions: u.get("sessions_count"),
+            prs_created: u.get("prs_created_count"),
+            prs_merged: u.get("prs_merged_count"),
+            searches: u.get("searches_count")
+        })
+    }
+    inst := mapOrganization(accountId, org, Json { acus: totalAcus, cost: totalCost })
+    outputs := inst.get("resolvedOutputs").set(summaryKey(), jsonValue(summary.encode()))
+    return inst.set("resolvedOutputs", outputs)
+}
+
+func fetchPlaybookStats(cfg: Json, http: HttpHostServices, orgId: string, playbookId: string) Json {
+    q := Json {
+        playbook_id: playbookId,
+        time_after: floor(now() / 1000) - 30 * 86400,
+        time_before: ceil(now() / 1000)
+    }
+    org := pathEncode(orgId)
+    sRes := devinGet(cfg, http, "/v3/organizations/" + org + "/metrics/sessions", q)
+    pRes := devinGet(cfg, http, "/v3/organizations/" + org + "/metrics/prs", q)
+    if !sRes.flag("ok") || !pRes.flag("ok") {
+        return jsonValue(null)
+    }
+    return Json {
+        sessions: sRes.get("body").get("sessions_created_count"),
+        prsMerged: pRes.get("body").get("prs_merged_count")
+    }
+}
+
+func getResourceImpl(cfg: Json, http: HttpHostServices, orgCache: Dict<Json>, acuPrice: number, typeId: string, resourceId: string, accountId: string) Json {
+    extId := externalIdOf(resourceId)
+    if typeId == "organization" {
+        return Json { ok: true, resource: getOrganizationImpl(cfg, http, orgCache, acuPrice, accountId, extId), error: "" }
+    }
+    scoped := parseScopedId(extId)
+    if !scoped.flag("ok") {
+        return Json { ok: false, resource: null, error: scoped.text("error") }
+    }
+    orgId := scoped.text("orgId")
+    id := scoped.text("id")
+    org := findOrgInCache(cfg, http, orgCache, orgId)
+    base := "/v3/organizations/" + pathEncode(orgId)
+    enc := pathEncode(id)
+
+    if typeId == "session" {
+        sRes := devinGet(cfg, http, base + "/sessions/" + enc, Json {})
+        if !sRes.flag("ok") { return Json { ok: false, resource: null, error: sRes.text("error") } }
+        lk := loadLookups(cfg, http, orgId)
+        if !lk.flag("ok") { return Json { ok: false, resource: null, error: lk.text("error") } }
+        return Json {
+            ok: true,
+            resource: mapSession(accountId, org, sRes.get("body"), acuPrice, usersDict(lk), playbooksDict(lk)),
+            error: ""
+        }
+    }
+    if typeId == "playbook" {
+        pRes := devinGet(cfg, http, base + "/playbooks/" + enc, Json {})
+        if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+        inst := mapPlaybook(accountId, org, pRes.get("body"))
+        stats := fetchPlaybookStats(cfg, http, orgId, id)
+        if stats.present() {
+            outputs := inst.get("resolvedOutputs").set(summaryKey(), jsonValue(stats.encode()))
+            return Json { ok: true, resource: inst.set("resolvedOutputs", outputs), error: "" }
+        }
+        return Json { ok: true, resource: inst, error: "" }
+    }
+    if typeId == "knowledge-note" {
+        nRes := devinGet(cfg, http, base + "/knowledge/notes/" + enc, Json {})
+        if !nRes.flag("ok") { return Json { ok: false, resource: null, error: nRes.text("error") } }
+        return Json { ok: true, resource: mapNote(accountId, org, nRes.get("body")), error: "" }
+    }
+    if typeId == "secret" {
+        allRes := listSecrets(cfg, http, orgId)
+        if !allRes.flag("ok") { return Json { ok: false, resource: null, error: allRes.text("error") } }
+        for x in allRes.rows("items") {
+            if x.text("secret_id") == id {
+                return Json { ok: true, resource: mapSecret(accountId, org, x), error: "" }
+            }
+        }
+        return Json { ok: false, resource: null, error: "Devin plugin: secret " + id + " not found" }
+    }
+    if typeId == "member" {
+        uRes := devinGet(cfg, http, "/v3beta1/organizations/" + pathEncode(orgId) + "/members/users/" + enc, Json {})
+        if !uRes.flag("ok") { return Json { ok: false, resource: null, error: uRes.text("error") } }
+        to := todayBillingDay()
+        daysRes := fetchConsumptionAt(cfg, http, userConsumptionPath(orgId, id), addDays(to, -29), to)
+        var usage = jsonValue(null)
+        if daysRes.flag("ok") {
+            acus := sumDays(daysRes.rows("items"))
+            usage = Json { acus, cost: roundMoney(acus * acuPrice) }
+        }
+        return Json { ok: true, resource: mapMember(accountId, org, uRes.get("body"), usage), error: "" }
+    }
+    if typeId == "automation" {
+        aRes := devinGet(cfg, http, base + "/automations/" + enc, Json {})
+        if !aRes.flag("ok") { return Json { ok: false, resource: null, error: aRes.text("error") } }
+        return Json { ok: true, resource: mapAutomation(accountId, org, aRes.get("body")), error: "" }
+    }
+    return Json { ok: false, resource: null, error: "Devin plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func putNoteImpl(cfg: Json, http: HttpHostServices, orgId: string, noteId: string, current: Json, changes: Json) Json {
+    next := current.merge(changes)
+    name := next.text("name")
+    trigger := next.text("trigger")
+    body := next.text("body")
+    if name == "" || trigger == "" || trim(body) == "" {
+        return Json { ok: false, error: "Devin plugin: a note needs a name, a trigger and content" }
+    }
+    enabled := next.get("is_enabled").kind() == "boolean" ? next.flag("is_enabled") : true
+    pinnedRepo := next.get("pinned_repo").kind() == "string" && next.text("pinned_repo") != "" ? next.get("pinned_repo") : jsonValue(null)
+    folderId := next.get("folder_id").present() && next.get("folder_id").kind() != "null" ? next.get("folder_id") : jsonValue(null)
+    return devinPut(cfg, http, "/v3/organizations/" + pathEncode(orgId) + "/knowledge/notes/" + pathEncode(noteId), Json {
+        name,
+        trigger,
+        body,
+        pinned_repo: pinnedRepo,
+        folder_id: folderId,
+        is_enabled: enabled
+    })
+}
+
+export func createDevinClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("apiKey"))
+    if token == "" {
+        return null
+    }
+    priceRes := parseAcuPrice(credentials)
+    if !priceRes.flag("ok") {
+        return null
+    }
+    acuPrice := priceRes.num("price")
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    cfg := makeDevinApiConfig(token, caCert)
+    orgCache := dict<Json>()
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            r := resolveOrgsCached(cfg, http, orgCache)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            orgs := r.rows("orgs")
+
+            if typeId == "organization" {
+                var out: Json[] = []
+                for org in orgs {
+                    out.push(mapOrganization(accountId, org, jsonValue(null)))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if !includes(["session", "playbook", "knowledge-note", "secret", "member", "automation"], typeId) {
+                return ClientReply.Err("Devin plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+
+            var out: Json[] = []
+            for org in orgs {
+                orgId := org.text("org_id")
+                if typeId == "session" {
+                    sRes := listSessions(cfg, http, orgId, Json {})
+                    if !sRes.flag("ok") {
+                        if sRes.num("status") == 403 { continue }
+                        return ClientReply.Err(sRes.text("error"), sRes.num("status"))
+                    }
+                    lk := loadLookups(cfg, http, orgId)
+                    if !lk.flag("ok") { return ClientReply.Err(lk.text("error"), 0) }
+                    uMap := usersDict(lk)
+                    pMap := playbooksDict(lk)
+                    for s in sRes.rows("items") {
+                        out.push(mapSession(accountId, org, s, acuPrice, uMap, pMap))
+                    }
+                } else if typeId == "playbook" {
+                    pRes := listPlaybooks(cfg, http, orgId)
+                    if !pRes.flag("ok") {
+                        if pRes.num("status") == 403 { continue }
+                        return ClientReply.Err(pRes.text("error"), pRes.num("status"))
+                    }
+                    for p in pRes.rows("items") {
+                        out.push(mapPlaybook(accountId, org, p))
+                    }
+                } else if typeId == "knowledge-note" {
+                    nRes := listNotes(cfg, http, orgId)
+                    if !nRes.flag("ok") {
+                        if nRes.num("status") == 403 { continue }
+                        return ClientReply.Err(nRes.text("error"), nRes.num("status"))
+                    }
+                    for n in nRes.rows("items") {
+                        out.push(mapNote(accountId, org, n))
+                    }
+                } else if typeId == "secret" {
+                    secRes := listSecrets(cfg, http, orgId)
+                    if !secRes.flag("ok") {
+                        if secRes.num("status") == 403 { continue }
+                        return ClientReply.Err(secRes.text("error"), secRes.num("status"))
+                    }
+                    for s in secRes.rows("items") {
+                        out.push(mapSecret(accountId, org, s))
+                    }
+                } else if typeId == "member" {
+                    uRes := listUsers(cfg, http, orgId)
+                    if !uRes.flag("ok") {
+                        if uRes.num("status") == 403 { continue }
+                        return ClientReply.Err(uRes.text("error"), uRes.num("status"))
+                    }
+                    for u in uRes.rows("items") {
+                        out.push(mapMember(accountId, org, u, jsonValue(null)))
+                    }
+                } else if typeId == "automation" {
+                    aRes := listAutomations(cfg, http, orgId)
+                    if !aRes.flag("ok") {
+                        if aRes.num("status") == 403 { continue }
+                        return ClientReply.Err(aRes.text("error"), aRes.num("status"))
+                    }
+                    for a in aRes.rows("items") {
+                        out.push(mapAutomation(accountId, org, a))
+                    }
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(cfg, http, orgCache, acuPrice, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceImpl(cfg, http, orgCache, acuPrice, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            resource := res.get("resource")
+            outVal := resource.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fieldVal := resource.get("fields").get(outputKey)
+            if fieldVal.present() { return ClientReply.Ok(jsonValue(fieldVal.asText())) }
+            return ClientReply.Err("Devin plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if typeId != "organization" && typeId != "session" && typeId != "member" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            res := getResourceImpl(cfg, http, orgCache, acuPrice, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("resource").get("fields")
+            if typeId == "organization" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "ACUs this month", value: formatStatNum(f.get("monthAcus")) },
+                    Json { label: "Estimated this month", value: formatStatMoney(f.get("monthCost")) }
+                ]))
+            }
+            if typeId == "member" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "ACUs (30 days)", value: formatStatNum(f.get("acus30d")) },
+                    Json { label: "Estimated (30 days)", value: formatStatMoney(f.get("cost30d")) }
+                ]))
+            }
+            status := f.text("status")
+            variant := status == "running" ? "status-healthy" : (status == "error" ? "status-error" : "default")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: status != "" ? status : "—", variant },
+                Json { label: "ACUs", value: formatStatNum(f.get("acus")) },
+                Json { label: "Estimated", value: formatStatMoney(f.get("estimatedCost")) },
+                Json { label: "PRs", value: formatStatNum(f.get("pullRequests")) }
+            ]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRangeArg := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            timeRange := rangeOrDefault(timeRangeArg)
+            extId := externalIdOf(resourceId)
+            if typeId == "organization" {
+                return ClientReply.Ok(jsonValue(orgSeries(cfg, http, extId, acuPrice, timeRange)))
+            }
+            scoped := parseScopedId(extId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            orgId := scoped.text("orgId")
+            id := scoped.text("id")
+            if typeId == "session" {
+                res := consumptionAt(cfg, http, sessionConsumptionPath(orgId, id), acuPrice, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if typeId == "member" {
+                res := consumptionAt(cfg, http, userConsumptionPath(orgId, id), acuPrice, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if typeId == "playbook" {
+                return ClientReply.Ok(jsonValue(playbookSeries(cfg, http, orgId, id, timeRange)))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            r := resolveOrgsCached(cfg, http, orgCache)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            res := fetchDevinCostData(cfg, http, r.rows("orgs"), r.get("self"), acuPrice, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { rows: res.get("rows"), degraded: res.flag("degraded") })
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            r := resolveOrgsCached(cfg, http, orgCache)
+            orgs := r.flag("ok") ? r.rows("orgs") : []
+            var prefixFields: Json[] = []
+            if orgs.length > 1 {
+                var orgOpts: Json[] = []
+                for o in orgs {
+                    oid := o.text("org_id")
+                    orgOpts.push(Json {
+                        id: oid,
+                        label: o.text("name") != "" ? o.text("name") : oid,
+                        description: oid
+                    })
+                }
+                prefixFields.push(Json {
+                    key: "orgId",
+                    label: "Organization",
+                    kind: "select",
+                    required: true,
+                    defaultValue: orgs[0].text("org_id"),
+                    options: orgOpts
+                })
+            }
+
+            if typeId == "playbook" {
+                var fields = prefixFields
+                fields.push(Json { key: "title", label: "Title", kind: "text", required: true, placeholder: "Upgrade a dependency" })
+                fields.push(Json { key: "macro", label: "Macro", kind: "text", required: false, placeholder: "!upgrade", description: "Typed in a prompt to invoke the playbook. Starts with !." })
+                fields.push(Json { key: "body", label: "Instructions", kind: "text", multiline: true, required: true, description: "What Devin should do when it runs this playbook, in Markdown." })
+                fields.push(Json { key: "structuredOutputSchema", label: "Structured output schema", kind: "json-schema", required: false, description: "Optional. The shape of the structured output sessions running this playbook produce." })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "knowledge-note" {
+                var fields = prefixFields
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+                fields.push(Json { key: "trigger", label: "Trigger", kind: "text", required: true, placeholder: "When working on the billing service", description: "When Devin should recall this note, in plain language." })
+                fields.push(Json { key: "body", label: "Content", kind: "text", multiline: true, required: true })
+                fields.push(Json { key: "pinnedRepo", label: "Pinned repository", kind: "text", required: false, placeholder: "owner/repo", description: "Only recall this note in one repository. Leave blank for all." })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "secret" {
+                var fields = prefixFields
+                fields.push(Json {
+                    key: "secretType",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "key-value",
+                    options: [
+                        Json { id: "key-value", label: "Key and value", description: "An API key, token or password" },
+                        Json { id: "cookie", label: "Site cookie", description: "A browser cookie Devin signs in with" },
+                        Json { id: "totp", label: "TOTP seed", description: "Generates one-time codes for 2FA" }
+                    ]
+                })
+                fields.push(Json { key: "key", label: "Name", kind: "text", required: true, placeholder: "STRIPE_API_KEY" })
+                fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+                fields.push(Json { key: "note", label: "Note", kind: "text", required: false })
+                fields.push(Json {
+                    key: "sensitive",
+                    label: "Sensitive",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "true",
+                    description: "Sensitive secrets are redacted from Devin's session output.",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            return ClientReply.Err("Devin plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            r := resolveOrgsCached(cfg, http, orgCache)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            orgs := r.rows("orgs")
+            wantedOrg := trim(fields.text("orgId"))
+            var targetOrg = jsonValue(null)
+            if wantedOrg != "" {
+                for o in orgs {
+                    if o.text("org_id") == wantedOrg {
+                        targetOrg = o
+                        break
+                    }
+                }
+            } else if orgs.length > 0 {
+                targetOrg = orgs[0]
+            }
+            if !targetOrg.present() {
+                return ClientReply.Err("Devin plugin: pick an organization", 0)
+            }
+            base := "/v3/organizations/" + pathEncode(targetOrg.text("org_id"))
+
+            if typeId == "playbook" {
+                title := trim(fields.text("title"))
+                body := fields.text("body")
+                if title == "" || trim(body) == "" {
+                    return ClientReply.Err("Devin plugin: a playbook needs a title and instructions", 0)
+                }
+                macroRes := checkMacro(fields.text("macro"))
+                if !macroRes.flag("ok") { return ClientReply.Err(macroRes.text("error"), 0) }
+                schemaRes := parseSchema(fields.text("structuredOutputSchema"))
+                if !schemaRes.flag("ok") { return ClientReply.Err(schemaRes.text("error"), 0) }
+                pRes := devinPost(cfg, http, base + "/playbooks", Json {
+                    title,
+                    body,
+                    "macro": macroRes.get("value"),
+                    structured_output_schema: schemaRes.get("value")
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(mapPlaybook(accountId, targetOrg, pRes.get("body")))
+            }
+            if typeId == "knowledge-note" {
+                name := trim(fields.text("name"))
+                trigger := trim(fields.text("trigger"))
+                body := fields.text("body")
+                if name == "" || trigger == "" || trim(body) == "" {
+                    return ClientReply.Err("Devin plugin: a note needs a name, a trigger and content", 0)
+                }
+                pinned := trim(fields.text("pinnedRepo"))
+                nRes := devinPost(cfg, http, base + "/knowledge/notes", Json {
+                    name,
+                    trigger,
+                    body,
+                    pinned_repo: pinned != "" ? jsonValue(pinned) : jsonValue(null)
+                })
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+                return ClientReply.Ok(mapNote(accountId, targetOrg, nRes.get("body")))
+            }
+            if typeId == "secret" {
+                keyName := trim(fields.text("key"))
+                value := fields.text("value")
+                requested := trim(fields.text("secretType"))
+                secretType := includes(["key-value", "cookie", "totp"], requested) ? requested : "key-value"
+                if keyName == "" || value == "" {
+                    return ClientReply.Err("Devin plugin: a secret needs a name and a value", 0)
+                }
+                isSensitive := !fields.get("sensitive").exists() ? true : truthy(fields.text("sensitive"))
+                noteVal := trim(fields.text("note"))
+                sRes := devinPost(cfg, http, base + "/secrets", Json {
+                    type: secretType,
+                    key: keyName,
+                    value,
+                    is_sensitive: isSensitive,
+                    note: noteVal != "" ? jsonValue(noteVal) : jsonValue(null)
+                })
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                return ClientReply.Ok(mapSecret(accountId, targetOrg, sRes.get("body")))
+            }
+            return ClientReply.Err("Devin plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            scoped := parseScopedId(externalIdOf(resourceId))
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            orgId := scoped.text("orgId")
+            id := scoped.text("id")
+            base := "/v3/organizations/" + pathEncode(orgId)
+            enc := pathEncode(id)
+
+            if typeId == "session" {
+                if fields.get("tags").exists() {
+                    res := devinPut(cfg, http, base + "/sessions/" + enc + "/tags", Json {
+                        tags: parseTags(fields.text("tags"))
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                refreshed := getResourceImpl(cfg, http, orgCache, acuPrice, typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+            if typeId == "playbook" {
+                curRes := devinGet(cfg, http, base + "/playbooks/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                title := fields.get("title").exists() ? trim(fields.text("title")) : current.text("title")
+                body := fields.get("body").exists() ? fields.text("body") : current.text("body")
+                if title == "" || trim(body) == "" {
+                    return ClientReply.Err("Devin plugin: a playbook needs a title and instructions", 0)
+                }
+                var macroVal = current.get("macro").present() ? current.get("macro") : jsonValue(null)
+                if fields.get("macro").exists() {
+                    mRes := checkMacro(fields.text("macro"))
+                    if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                    macroVal = mRes.get("value")
+                }
+                var schemaVal = current.get("structured_output_schema").present() ? current.get("structured_output_schema") : jsonValue(null)
+                if fields.get("structuredOutputSchema").exists() {
+                    sRes := parseSchema(fields.text("structuredOutputSchema"))
+                    if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                    schemaVal = sRes.get("value")
+                }
+                uRes := devinPut(cfg, http, base + "/playbooks/" + enc, Json {
+                    title,
+                    body,
+                    "macro": macroVal,
+                    structured_output_schema: schemaVal
+                })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                refreshed := getResourceImpl(cfg, http, orgCache, acuPrice, typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+            if typeId == "knowledge-note" {
+                curRes := devinGet(cfg, http, base + "/knowledge/notes/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                var changes = Json {}
+                if fields.get("name").exists() { changes = changes.set("name", jsonValue(trim(fields.text("name")))) }
+                if fields.get("trigger").exists() { changes = changes.set("trigger", jsonValue(trim(fields.text("trigger")))) }
+                if fields.get("body").exists() { changes = changes.set("body", jsonValue(fields.text("body"))) }
+                if fields.get("enabled").exists() { changes = changes.set("is_enabled", jsonValue(truthy(fields.text("enabled")))) }
+                if fields.get("pinnedRepo").exists() {
+                    p := trim(fields.text("pinnedRepo"))
+                    changes = changes.set("pinned_repo", p != "" ? jsonValue(p) : jsonValue(null))
+                }
+                uRes := putNoteImpl(cfg, http, orgId, id, current, changes)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                refreshed := getResourceImpl(cfg, http, orgCache, acuPrice, typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+            return ClientReply.Err("Devin plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            scoped := parseScopedId(externalIdOf(resourceId))
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            base := "/v3/organizations/" + pathEncode(scoped.text("orgId"))
+            enc := pathEncode(scoped.text("id"))
+            if typeId == "playbook" {
+                res := devinDelete(cfg, http, base + "/playbooks/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "knowledge-note" {
+                res := devinDelete(cfg, http, base + "/knowledge/notes/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "secret" {
+                res := devinDelete(cfg, http, base + "/secrets/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "automation" {
+                res := devinDelete(cfg, http, base + "/automations/" + enc)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Devin plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            scoped := parseScopedId(externalIdOf(resourceId))
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            orgId := scoped.text("orgId")
+            id := scoped.text("id")
+            base := "/v3/organizations/" + pathEncode(orgId)
+            enc := pathEncode(id)
+            if typeId == "session" {
+                if actionId == "terminate" {
+                    res := devinDelete(cfg, http, base + "/sessions/" + enc)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "archive" {
+                    res := devinPost(cfg, http, base + "/sessions/" + enc + "/archive", jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "unarchive" {
+                    res := devinPost(cfg, http, base + "/sessions/" + enc + "/unarchive", jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "automation" && (actionId == "enable" || actionId == "disable") {
+                res := devinPatch(cfg, http, base + "/automations/" + enc, Json { enabled: actionId == "enable" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "knowledge-note" && (actionId == "enable" || actionId == "disable") {
+                curRes := devinGet(cfg, http, base + "/knowledge/notes/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                uRes := putNoteImpl(cfg, http, orgId, id, curRes.get("body"), Json { is_enabled: actionId == "enable" })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Devin plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDevinDetail(resource, acuPrice, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderDevinSidebar(resource)
+    }
+}

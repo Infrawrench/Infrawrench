@@ -1,0 +1,1925 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, toLower, stripPrefix, replace } from "std/str"
+import { fixed } from "std/math"
+import { testPattern } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { decodePromptArgs, externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    createTemporalContext, tcGet, tcPost, tcDelete, tcGetAll, waitForOperation
+} from "./api"
+import { defaultReportTiming, fetchTemporalCostData } from "./cost_data"
+import {
+    capacityKey, namespaceIdsKey, regionsKey,
+    makeInstance, mapApiKey, mapConnectivityRule, mapExportSink,
+    mapNamespace, mapNexusEndpoint, mapServiceAccount, mapUser,
+    parseExportSinkId, encodePayload, roleEnum
+} from "./mappers"
+import { namespaceSeries, scrapeMetrics } from "./metrics"
+import { verifyTemporalCredentials } from "./preflight"
+import { ratesFromCredentials } from "./pricing"
+import { renderTemporalDetail, renderTemporalSidebar } from "./render"
+import {
+    searchAttributeLimit, encodeCaCertificate, isSearchAttributeType,
+    parseTagList, validateDescription, validateHttpsUrl,
+    validateNamespaceName, validateNexusEndpointName,
+    validateRetention, validateSearchAttributeName
+} from "./validation"
+
+func roleOptions() Json[] {
+    return [
+        Json { id: "developer", label: "Developer", description: "Create namespaces and Nexus endpoints" },
+        Json { id: "read", label: "Read", description: "Read-only access to the account" },
+        Json { id: "admin", label: "Admin", description: "Manage everything except owners" },
+        Json { id: "financeadmin", label: "Finance Admin", description: "Read access plus billing" },
+        Json { id: "metricsread", label: "Metrics Read-Only", description: "Read metrics only" }
+    ]
+}
+
+func permissionOptions() Json[] {
+    return [
+        Json { id: "read", label: "Read" },
+        Json { id: "write", label: "Write" },
+        Json { id: "admin", label: "Admin" }
+    ]
+}
+
+func parseBoolField(raw: string) bool {
+    return raw == "true" || raw == "1" || raw == "yes" || raw == "on"
+}
+
+func splitList(raw: string) string[] {
+    text := trim(raw)
+    if text == "" { return [] }
+    if startsWith(text, "[") {
+        parsed := readJson(text)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    var out: string[] = []
+    for part in split(text, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func permissionEnum(raw: string) Json {
+    low := toLower(trim(raw))
+    if low == "read" { return Json { ok: true, value: "PERMISSION_READ", error: "" } }
+    if low == "write" { return Json { ok: true, value: "PERMISSION_WRITE", error: "" } }
+    if low == "admin" { return Json { ok: true, value: "PERMISSION_ADMIN", error: "" } }
+    return Json { ok: false, value: "", error: "Unknown namespace permission \"" + raw + "\"" }
+}
+
+export func regionOption(r: Json) Json {
+    provider := stripPrefix(r.text("cloudProvider"), "CLOUD_PROVIDER_")
+    rid := r.text("id")
+    loc := r.text("location") != "" ? r.text("location") : (r.text("cloudProviderRegion") != "" ? r.text("cloudProviderRegion") : rid)
+    var out = Json { id: rid, label: loc + " (" + rid + ")" }
+    if provider != "" { out = out.set("location", jsonValue(provider)) }
+    return out
+}
+
+func writableId(resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if id == "" {
+        return Json { ok: false, id: "", error: "Temporal Cloud plugin: \"" + resourceId + "\" has no id to act on" }
+    }
+    return Json { ok: true, id, error: "" }
+}
+
+func versionedQuery(resourceVersion: string) Json {
+    if resourceVersion == "" { return Json {} }
+    return Json { resourceVersion }
+}
+
+func attachedRulesMap(namespaces: Json[]) Dict<string[]> {
+    out := dict<string[]>()
+    for ns in namespaces {
+        nsId := ns.text("namespace")
+        for rule in ns.get("spec").rows("connectivityRuleIds") {
+            rid := rule.asText()
+            if rid == "" { continue }
+            var list = out.getOr(rid, [])
+            list.push(nsId)
+            out.put(rid, list)
+        }
+    }
+    return out
+}
+
+func buildPrivateRule(region: string, fields: Json) Json {
+    if startsWith(region, "azure-") {
+        azId := trim(fields.text("azurePeResourceId"))
+        if !testPattern("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.Network/privateEndpoints/[^/]+$", "i", azId) {
+            return Json {
+                ok: false,
+                rule: Json {},
+                error: "Azure private connections need the Private Endpoint's resource id: /subscriptions/…/resourceGroups/…/providers/Microsoft.Network/privateEndpoints/…"
+            }
+        }
+        return Json { ok: true, rule: Json { region, azurePeResourceId: azId }, error: "" }
+    }
+    connId := trim(fields.text("connectionId"))
+    if connId == "" {
+        return Json { ok: false, rule: Json {}, error: "Enter the connection id of the private endpoint" }
+    }
+    if !startsWith(region, "gcp-") {
+        return Json { ok: true, rule: Json { region, connectionId: connId }, error: "" }
+    }
+    gcpProj := trim(fields.text("gcpProjectId"))
+    if gcpProj == "" {
+        return Json { ok: false, rule: Json {}, error: "GCP private connections need the GCP project id" }
+    }
+    return Json { ok: true, rule: Json { region, connectionId: connId, gcpProjectId: gcpProj }, error: "" }
+}
+
+func sinkDestinationFields(dest: string) string[] {
+    if dest == "s3" {
+        return ["bucketName", "bucketRegion", "roleName", "awsAccountId", "kmsArn"]
+    }
+    if dest == "gcs" {
+        return ["bucketName", "bucketRegion", "gcpProjectId", "serviceAccountId"]
+    }
+    return [
+        "bucketName",
+        "bucketRegion",
+        "azureTenantId",
+        "azureSubscriptionId",
+        "azureResourceGroup",
+        "azureStorageAccount"
+    ]
+}
+
+func sinkDestination(raw: string) string {
+    name := toLower(trim(raw))
+    if name == "s3" || name == "gcs" { return name }
+    if name == "azure" || name == "azure blob" { return "azure" }
+    return ""
+}
+
+func destinationOfSink(sink: Json) string {
+    spec := sink.get("spec")
+    if spec.get("azureBlob").present() && spec.get("azureBlob").kind() == "object" { return "azure" }
+    if spec.get("gcs").present() && spec.get("gcs").kind() == "object" { return "gcs" }
+    return "s3"
+}
+
+func exportSinkFieldsFrom(sink: Json) Json {
+    spec := sink.get("spec")
+    s3 := spec.get("s3")
+    gcs := spec.get("gcs")
+    azure := spec.get("azureBlob")
+    var out = Json { enabled: spec.flag("enabled") ? "true" : "false" }
+    bucket := s3.text("bucketName") != "" ? s3.text("bucketName") : (gcs.text("bucketName") != "" ? gcs.text("bucketName") : azure.text("containerName"))
+    bucketRegion := s3.text("region") != "" ? s3.text("region") : (gcs.text("region") != "" ? gcs.text("region") : azure.text("region"))
+    if bucket != "" { out = out.set("bucketName", jsonValue(bucket)) }
+    if bucketRegion != "" { out = out.set("bucketRegion", jsonValue(bucketRegion)) }
+    if s3.text("roleName") != "" { out = out.set("roleName", jsonValue(s3.text("roleName"))) }
+    if s3.text("awsAccountId") != "" { out = out.set("awsAccountId", jsonValue(s3.text("awsAccountId"))) }
+    if s3.text("kmsArn") != "" { out = out.set("kmsArn", jsonValue(s3.text("kmsArn"))) }
+    if gcs.text("gcpProjectId") != "" { out = out.set("gcpProjectId", jsonValue(gcs.text("gcpProjectId"))) }
+    if gcs.text("saId") != "" { out = out.set("serviceAccountId", jsonValue(gcs.text("saId"))) }
+    if azure.text("tenantId") != "" { out = out.set("azureTenantId", jsonValue(azure.text("tenantId"))) }
+    if azure.text("subscriptionId") != "" { out = out.set("azureSubscriptionId", jsonValue(azure.text("subscriptionId"))) }
+    if azure.text("resourceGroup") != "" { out = out.set("azureResourceGroup", jsonValue(azure.text("resourceGroup"))) }
+    if azure.text("storageAccount") != "" { out = out.set("azureStorageAccount", jsonValue(azure.text("storageAccount"))) }
+    return out
+}
+
+func buildExportSinkSpec(fields: Json, creating: bool) Json {
+    name := trim(fields.text("name"))
+    if !testPattern("^[a-zA-Z0-9][a-zA-Z0-9-_]*$", "", name) {
+        return Json { ok: false, spec: Json {}, error: "A sink name uses letters, digits, hyphens and underscores" }
+    }
+    bucket := trim(fields.text("bucketName"))
+    region := trim(fields.text("bucketRegion"))
+    enabled := creating ? true : parseBoolField(fields.text("enabled"))
+    dest := fields.text("destination")
+
+    if dest == "azure" {
+        if bucket == "" || region == "" {
+            return Json { ok: false, spec: Json {}, error: "Enter the destination container and its region" }
+        }
+        tenantId := trim(fields.text("azureTenantId"))
+        subscriptionId := trim(fields.text("azureSubscriptionId"))
+        resourceGroup := trim(fields.text("azureResourceGroup"))
+        storageAccount := trim(fields.text("azureStorageAccount"))
+        if tenantId == "" || subscriptionId == "" || resourceGroup == "" || storageAccount == "" {
+            return Json {
+                ok: false,
+                spec: Json {},
+                error: "Azure Blob sinks need the tenant id, subscription id, resource group and storage account"
+            }
+        }
+        return Json {
+            ok: true,
+            spec: Json {
+                name,
+                enabled,
+                azureBlob: Json {
+                    tenantId,
+                    subscriptionId,
+                    resourceGroup,
+                    storageAccount,
+                    containerName: bucket,
+                    region
+                }
+            },
+            error: ""
+        }
+    }
+
+    if bucket == "" || region == "" {
+        return Json { ok: false, spec: Json {}, error: "Enter the destination bucket and its region" }
+    }
+    if dest == "gcs" {
+        project := trim(fields.text("gcpProjectId"))
+        sa := trim(fields.text("serviceAccountId"))
+        if project == "" || sa == "" {
+            return Json { ok: false, spec: Json {}, error: "GCS sinks need the GCP project id and service account id" }
+        }
+        return Json {
+            ok: true,
+            spec: Json {
+                name,
+                enabled,
+                gcs: Json { bucketName: bucket, region, gcpProjectId: project, saId: sa }
+            },
+            error: ""
+        }
+    }
+
+    roleNameVal := trim(fields.text("roleName"))
+    awsAccountId := trim(fields.text("awsAccountId"))
+    if roleNameVal == "" || !testPattern("^\\d{12}$", "", awsAccountId) {
+        return Json { ok: false, spec: Json {}, error: "S3 sinks need the IAM role name and the 12-digit AWS account id" }
+    }
+    var s3Obj = Json { bucketName: bucket, region, roleName: roleNameVal, awsAccountId }
+    kmsArn := trim(fields.text("kmsArn"))
+    if kmsArn != "" { s3Obj = s3Obj.set("kmsArn", jsonValue(kmsArn)) }
+    return Json {
+        ok: true,
+        spec: Json { name, enabled, s3: s3Obj },
+        error: ""
+    }
+}
+
+func editedExportSinkSpec(current: Json, name: string, fields: Json) Json {
+    was := destinationOfSink(current)
+    parsedDest := sinkDestination(fields.text("destination"))
+    dest := parsedDest != "" ? parsedDest : was
+    fieldKeys := fields.keys()
+    var touched = dest != was
+    if !touched {
+        for dk in sinkDestinationFields(dest) {
+            if includes(fieldKeys, dk) {
+                touched = true
+                break
+            }
+        }
+    }
+    curSpec := current.get("spec").kind() == "object" ? current.get("spec") : Json {}
+    var spec = curSpec.set("name", jsonValue(name))
+    if includes(fieldKeys, "enabled") {
+        spec = spec.set("enabled", jsonValue(parseBoolField(fields.text("enabled"))))
+    }
+    if !touched {
+        return Json { ok: true, spec, error: "" }
+    }
+    others := spec.dropKey("s3").dropKey("gcs").dropKey("azureBlob")
+    var merged = exportSinkFieldsFrom(current)
+    for k in fieldKeys {
+        merged = merged.set(k, jsonValue(fields.text(k)))
+    }
+    merged = merged.set("name", jsonValue(name)).set("destination", jsonValue(dest))
+    built := buildExportSinkSpec(merged, false)
+    if !built.flag("ok") { return built }
+    return Json { ok: true, spec: others.merge(built.get("spec")), error: "" }
+}
+
+func buildNexusSpec(fields: Json) Json {
+    nameRes := validateNexusEndpointName(fields.text("name"))
+    if !nameRes.flag("ok") { return Json { ok: false, spec: Json {}, error: nameRes.text("error") } }
+    nsId := trim(fields.text("targetNamespace"))
+    queue := trim(fields.text("taskQueue"))
+    if nsId == "" { return Json { ok: false, spec: Json {}, error: "Pick the target namespace" } }
+    if queue == "" { return Json { ok: false, spec: Json {}, error: "Enter the target task queue" } }
+    var policies: Json[] = []
+    for caller in splitList(fields.text("allowedCallers")) {
+        policies.push(Json {
+            allowedCloudNamespacePolicySpec: Json { namespaceId: caller }
+        })
+    }
+    var spec = Json {
+        name: nameRes.text("value"),
+        targetSpec: Json {
+            workerTargetSpec: Json { namespaceId: nsId, taskQueue: queue }
+        },
+        policySpecs: policies
+    }
+    desc := trim(fields.text("description"))
+    if desc != "" {
+        spec = spec.set("description", encodePayload(desc))
+    }
+    return Json { ok: true, spec, error: "" }
+}
+
+export func createTemporalCloudClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    rawMetricsKey := trim(credentials.text("metricsApiKey"))
+    metricsApiKey := rawMetricsKey != "" ? rawMetricsKey : apiKey
+    caCert := credentials.text("caCert")
+    ratesRes := ratesFromCredentials(credentials)
+    if !ratesRes.flag("ok") {
+        return null
+    }
+    rates := ratesRes.get("rates")
+    http := httpOf(services)
+    ctx := createTemporalContext(apiKey, metricsApiKey, caCert)
+    metricsCache := dict<Json>()
+    costCache := dict<Json>()
+
+    fetchNamespaces := () => {
+        return tcGetAll(ctx, http, "/cloud/namespaces", "namespaces", Json {}, 1000, 50)
+    }
+
+    fetchNamespace := (id: string) => {
+        res := tcGet(ctx, http, "/cloud/namespaces/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        ns := res.get("body").get("namespace")
+        if !ns.present() || ns.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: namespace " + id + " not found" }
+        }
+        return Json { ok: true, status: 200, item: ns, error: "" }
+    }
+
+    fetchRegions := () => {
+        res := tcGet(ctx, http, "/cloud/regions", Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+        return Json { ok: true, status: 200, items: res.get("body").rows("regions"), error: "" }
+    }
+
+    fetchUsers := () => {
+        return tcGetAll(ctx, http, "/cloud/users", "users", Json {}, 1000, 50)
+    }
+
+    fetchServiceAccounts := () => {
+        return tcGetAll(ctx, http, "/cloud/service-accounts", "serviceAccount", Json {}, 1000, 50)
+    }
+
+    fetchApiKeys := () => {
+        return tcGetAll(ctx, http, "/cloud/api-keys", "apiKeys", Json {}, 1000, 50)
+    }
+
+    fetchNexusEndpoints := () => {
+        return tcGetAll(ctx, http, "/cloud/nexus/endpoints", "endpoints", Json {}, 1000, 50)
+    }
+
+    fetchConnectivityRules := () => {
+        return tcGetAll(ctx, http, "/cloud/connectivity-rules", "connectivityRules", Json {}, 100, 100)
+    }
+
+    fetchExportSinks := (namespaceId: string) => {
+        return tcGetAll(ctx, http, "/cloud/namespaces/" + pathEncode(namespaceId) + "/export-sinks", "sinks", Json {}, 1000, 50)
+    }
+
+    fetchUser := (id: string) => {
+        res := tcGet(ctx, http, "/cloud/users/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        u := res.get("body").get("user")
+        if !u.present() || u.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: user " + id + " not found" }
+        }
+        return Json { ok: true, status: 200, item: u, error: "" }
+    }
+
+    fetchServiceAccount := (id: string) => {
+        res := tcGet(ctx, http, "/cloud/service-accounts/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        sa := res.get("body").get("serviceAccount")
+        if !sa.present() || sa.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: service account " + id + " not found" }
+        }
+        return Json { ok: true, status: 200, item: sa, error: "" }
+    }
+
+    fetchApiKey := (id: string) => {
+        res := tcGet(ctx, http, "/cloud/api-keys/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        k := res.get("body").get("apiKey")
+        if !k.present() || k.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: API key " + id + " not found" }
+        }
+        return Json { ok: true, status: 200, item: k, error: "" }
+    }
+
+    fetchNexusEndpoint := (id: string) => {
+        res := tcGet(ctx, http, "/cloud/nexus/endpoints/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        e := res.get("body").get("endpoint")
+        if !e.present() || e.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: Nexus endpoint " + id + " not found" }
+        }
+        return Json { ok: true, status: 200, item: e, error: "" }
+    }
+
+    fetchExportSink := (namespaceId: string, name: string) => {
+        res := tcGet(ctx, http, "/cloud/namespaces/" + pathEncode(namespaceId) + "/export-sinks/" + pathEncode(name), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        s := res.get("body").get("sink")
+        if !s.present() || s.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: export sink " + name + " not found" }
+        }
+        return Json { ok: true, status: 200, item: s, error: "" }
+    }
+
+    fetchConnectivityRule := (id: string) => {
+        res := tcGet(ctx, http, "/cloud/connectivity-rules/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), item: Json {}, error: res.text("error") } }
+        r := res.get("body").get("connectivityRule")
+        if !r.present() || r.kind() != "object" {
+            return Json { ok: false, status: 404, item: Json {}, error: "Temporal Cloud plugin: connectivity rule " + id + " not found" }
+        }
+        return Json { ok: true, status: 200, item: r, error: "" }
+    }
+
+    ownerNames := () => {
+        out := dict<string>()
+        uRes := fetchUsers()
+        if !uRes.flag("ok") && uRes.num("status") != 403 {
+            return Json { ok: false, error: uRes.text("error") }
+        }
+        if uRes.flag("ok") {
+            for u in uRes.rows("items") {
+                uid := u.text("id")
+                email := u.get("spec").text("email")
+                if uid != "" && email != "" { out.put(uid, email) }
+            }
+        }
+        saRes := fetchServiceAccounts()
+        if !saRes.flag("ok") && saRes.num("status") != 403 {
+            return Json { ok: false, error: saRes.text("error") }
+        }
+        if saRes.flag("ok") {
+            for sa in saRes.rows("items") {
+                sid := sa.text("id")
+                sname := sa.get("spec").text("name")
+                if sid != "" && sname != "" { out.put(sid, sname) }
+            }
+        }
+        var mapJson = Json {}
+        for k in out.keys() { mapJson = mapJson.set(k, jsonValue(out.getOr(k, ""))) }
+        return Json { ok: true, owners: mapJson, error: "" }
+    }
+
+    dictFromJson := (obj: Json) => {
+        d := dict<string>()
+        if obj.kind() == "object" {
+            for k in obj.keys() { d.put(k, obj.text(k)) }
+        }
+        return d
+    }
+
+    loadAccount := (accountId: string, detailed: bool) => {
+        accRes := tcGet(ctx, http, "/cloud/account", Json {})
+        if !accRes.flag("ok") && accRes.num("status") != 403 {
+            return Json { ok: false, resource: Json {}, error: accRes.text("error") }
+        }
+        account := accRes.flag("ok") ? accRes.get("body").get("account") : Json {}
+
+        meRes := tcGet(ctx, http, "/cloud/current-identity", Json {})
+        identity := meRes.flag("ok") ? meRes.get("body") : Json {}
+
+        nsRes := fetchNamespaces()
+        if !nsRes.flag("ok") && nsRes.num("status") != 403 {
+            return Json { ok: false, resource: Json {}, error: nsRes.text("error") }
+        }
+        namespaces := nsRes.flag("ok") ? nsRes.rows("items") : []
+
+        var regions: Json[] = []
+        if detailed {
+            rRes := fetchRegions()
+            if rRes.flag("ok") { regions = rRes.rows("items") }
+        }
+
+        var accountIdFromNs = ""
+        if namespaces.length > 0 {
+            nsParts := split(namespaces[0].text("namespace"), ".")
+            if nsParts.length > 1 {
+                var tail: string[] = []
+                var pi = 1
+                for pi < nsParts.length {
+                    tail.push(nsParts[pi])
+                    pi = pi + 1
+                }
+                accountIdFromNs = join(tail, ".")
+            }
+        }
+        id := account.text("id") != "" ? account.text("id") : (accountIdFromNs != "" ? accountIdFromNs : "account")
+        who := identity.get("user").get("spec").text("email") != "" ?
+            identity.get("user").get("spec").text("email") :
+            identity.get("serviceAccount").get("spec").text("name")
+        roleRaw := identity.get("user").get("spec").get("access").get("accountAccess").text("role") != "" ?
+            identity.get("user").get("spec").get("access").get("accountAccess").text("role") :
+            identity.get("serviceAccount").get("spec").get("access").get("accountAccess").text("role")
+        roleFormatted := toLower(replace(stripPrefix(roleRaw, "ROLE_"), "_", " "))
+        var regionIds: string[] = []
+        for reg in regions {
+            if reg.text("id") != "" { regionIds.push(reg.text("id")) }
+        }
+        accState := toLower(stripPrefix(account.text("state"), "RESOURCE_STATE_"))
+
+        var outputs = Json { accountId: id }
+        if detailed {
+            outputs = outputs.set(regionsKey(), jsonValue(jsonValue(regions).encode()))
+        }
+        inst := makeInstance(
+            accountId,
+            "account",
+            id,
+            "Temporal Cloud (" + id + ")",
+            Json {
+                accountId: id,
+                state: accState,
+                identity: who,
+                identityRole: roleFormatted,
+                metricsUri: account.get("metrics").text("uri"),
+                namespaceCount: namespaces.length,
+                regions: join(regionIds, ", ")
+            },
+            outputs,
+            ""
+        )
+        return Json { ok: true, resource: inst, error: "" }
+    }
+
+    namespaceOptions := () => {
+        nsRes := fetchNamespaces()
+        if !nsRes.flag("ok") {
+            if nsRes.flag("incompleteList") {
+                return Json { ok: false, options: [], error: nsRes.text("error") }
+            }
+            return Json { ok: true, options: [], error: "" }
+        }
+        var ids: string[] = []
+        for n in nsRes.rows("items") {
+            nid := n.text("namespace")
+            if nid != "" { ids.push(nid) }
+        }
+        var opts: Json[] = []
+        for nid in sorted(ids, compareText) {
+            opts.push(Json { id: nid, label: nid })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    saveNamespaceSpec := (id: string, ns: Json, spec: Json) => {
+        var body = Json { spec }
+        if ns.text("resourceVersion") != "" {
+            body = body.set("resourceVersion", jsonValue(ns.text("resourceVersion")))
+        }
+        res := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(id), Json {}, body)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return waitForOperation(ctx, http, res.get("body").get("asyncOperation"), 20000, 2000)
+    }
+
+    saveUser := (id: string, user: Json, access: Json) => {
+        spec := user.get("spec").kind() == "object" ? user.get("spec").set("access", access) : Json { access }
+        var body = Json { spec }
+        if user.text("resourceVersion") != "" {
+            body = body.set("resourceVersion", jsonValue(user.text("resourceVersion")))
+        }
+        res := tcPost(ctx, http, "/cloud/users/" + pathEncode(id), Json {}, body)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return waitForOperation(ctx, http, res.get("body").get("asyncOperation"), 10000, 2000)
+    }
+
+    saveServiceAccount := (id: string, sa: Json, spec: Json) => {
+        var body = Json { spec }
+        if sa.text("resourceVersion") != "" {
+            body = body.set("resourceVersion", jsonValue(sa.text("resourceVersion")))
+        }
+        res := tcPost(ctx, http, "/cloud/service-accounts/" + pathEncode(id), Json {}, body)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return waitForOperation(ctx, http, res.get("body").get("asyncOperation"), 10000, 2000)
+    }
+
+    saveApiKey := (id: string, keyObj: Json, spec: Json) => {
+        var body = Json { spec }
+        if keyObj.text("resourceVersion") != "" {
+            body = body.set("resourceVersion", jsonValue(keyObj.text("resourceVersion")))
+        }
+        res := tcPost(ctx, http, "/cloud/api-keys/" + pathEncode(id), Json {}, body)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return waitForOperation(ctx, http, res.get("body").get("asyncOperation"), 10000, 2000)
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "account" {
+            return loadAccount(accountId, true)
+        }
+        if typeId == "namespace" {
+            nsRes := fetchNamespace(id)
+            if !nsRes.flag("ok") { return Json { ok: false, resource: Json {}, error: nsRes.text("error") } }
+            capRes := tcGet(ctx, http, "/cloud/namespaces/" + pathEncode(id) + "/capacity-info", Json {})
+            regRes := fetchRegions()
+            regions := regRes.flag("ok") ? regRes.rows("items") : []
+            rulesRes := fetchConnectivityRules()
+            if !rulesRes.flag("ok") && rulesRes.flag("incompleteList") {
+                return Json { ok: false, resource: Json {}, error: rulesRes.text("error") }
+            }
+            var ruleOpts: Json[] = []
+            if rulesRes.flag("ok") {
+                emptyAtt := dict<string[]>()
+                for cr in rulesRes.rows("items") {
+                    mappedRule := mapConnectivityRule(accountId, cr, emptyAtt)
+                    ruleOpts.push(Json { id: mappedRule.text("externalId"), label: mappedRule.text("displayName") })
+                }
+            }
+            var inst = mapNamespace(accountId, nsRes.get("item"))
+            var outputs = inst.get("resolvedOutputs")
+            if capRes.flag("ok") && capRes.get("body").get("capacityInfo").present() {
+                outputs = outputs.set(capacityKey(), jsonValue(capRes.get("body").get("capacityInfo").encode()))
+            }
+            outputs = outputs.set(regionsKey(), jsonValue(jsonValue(regions).encode()))
+            outputs = outputs.set("__ruleOptions__", jsonValue(jsonValue(ruleOpts).encode()))
+            inst = inst.set("resolvedOutputs", outputs)
+            return Json { ok: true, resource: inst, error: "" }
+        }
+        if typeId == "export-sink" {
+            parsed := parseExportSinkId(id)
+            if !parsed.flag("ok") { return Json { ok: false, resource: Json {}, error: parsed.text("error") } }
+            sRes := fetchExportSink(parsed.text("namespaceId"), parsed.text("name"))
+            if !sRes.flag("ok") { return Json { ok: false, resource: Json {}, error: sRes.text("error") } }
+            return Json { ok: true, resource: mapExportSink(accountId, parsed.text("namespaceId"), sRes.get("item")), error: "" }
+        }
+        if typeId == "user" || typeId == "service-account" {
+            var mapped = Json {}
+            if typeId == "user" {
+                uRes := fetchUser(id)
+                if !uRes.flag("ok") { return Json { ok: false, resource: Json {}, error: uRes.text("error") } }
+                mapped = mapUser(accountId, uRes.get("item"))
+            } else {
+                saRes := fetchServiceAccount(id)
+                if !saRes.flag("ok") { return Json { ok: false, resource: Json {}, error: saRes.text("error") } }
+                mapped = mapServiceAccount(accountId, saRes.get("item"))
+            }
+            nsRes := fetchNamespaces()
+            if !nsRes.flag("ok") && nsRes.flag("incompleteList") {
+                return Json { ok: false, resource: Json {}, error: nsRes.text("error") }
+            }
+            var nsIds: string[] = []
+            if nsRes.flag("ok") {
+                for n in nsRes.rows("items") {
+                    if n.text("namespace") != "" { nsIds.push(n.text("namespace")) }
+                }
+            }
+            outputs := mapped.get("resolvedOutputs").set(namespaceIdsKey(), jsonValue(jsonValue(nsIds).encode()))
+            return Json { ok: true, resource: mapped.set("resolvedOutputs", outputs), error: "" }
+        }
+        if typeId == "api-key" {
+            kRes := fetchApiKey(id)
+            if !kRes.flag("ok") { return Json { ok: false, resource: Json {}, error: kRes.text("error") } }
+            oRes := ownerNames()
+            if !oRes.flag("ok") { return Json { ok: false, resource: Json {}, error: oRes.text("error") } }
+            return Json { ok: true, resource: mapApiKey(accountId, kRes.get("item"), dictFromJson(oRes.get("owners"))), error: "" }
+        }
+        if typeId == "nexus-endpoint" {
+            eRes := fetchNexusEndpoint(id)
+            if !eRes.flag("ok") { return Json { ok: false, resource: Json {}, error: eRes.text("error") } }
+            return Json { ok: true, resource: mapNexusEndpoint(accountId, eRes.get("item")), error: "" }
+        }
+        if typeId == "connectivity-rule" {
+            rRes := fetchConnectivityRule(id)
+            if !rRes.flag("ok") { return Json { ok: false, resource: Json {}, error: rRes.text("error") } }
+            nsRes := fetchNamespaces()
+            if !nsRes.flag("ok") && nsRes.flag("incompleteList") {
+                return Json { ok: false, resource: Json {}, error: nsRes.text("error") }
+            }
+            namespaces := nsRes.flag("ok") ? nsRes.rows("items") : []
+            return Json { ok: true, resource: mapConnectivityRule(accountId, rRes.get("item"), attachedRulesMap(namespaces)), error: "" }
+        }
+        return Json { ok: false, resource: Json {}, error: "Temporal Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    updateResourceInternal := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        wId := writableId(resourceId)
+        if !wId.flag("ok") { return Json { ok: false, resource: Json {}, error: wId.text("error") } }
+        id := wId.text("id")
+        fKeys := fields.keys()
+
+        if typeId == "namespace" {
+            nsRes := fetchNamespace(id)
+            if !nsRes.flag("ok") { return Json { ok: false, resource: Json {}, error: nsRes.text("error") } }
+            ns := nsRes.get("item")
+            var spec = ns.get("spec").kind() == "object" ? ns.get("spec") : Json {}
+            var specChanged = false
+            if includes(fKeys, "retentionDays") {
+                rVal := validateRetention(fields.text("retentionDays"))
+                if !rVal.flag("ok") { return Json { ok: false, resource: Json {}, error: rVal.text("error") } }
+                spec = spec.set("retentionDays", jsonValue(rVal.num("days")))
+                specChanged = true
+            }
+            if includes(fKeys, "description") {
+                dVal := validateDescription(fields.text("description"))
+                if !dVal.flag("ok") { return Json { ok: false, resource: Json {}, error: dVal.text("error") } }
+                spec = spec.set("description", jsonValue(dVal.text("value")))
+                specChanged = true
+            }
+            if includes(fKeys, "deleteProtection") {
+                lc := spec.get("lifecycle").kind() == "object" ? spec.get("lifecycle") : Json {}
+                spec = spec.set("lifecycle", lc.set("enableDeleteProtection", jsonValue(parseBoolField(fields.text("deleteProtection")))))
+                specChanged = true
+            }
+            if includes(fKeys, "apiKeyAuth") {
+                enabled := parseBoolField(fields.text("apiKeyAuth"))
+                if !enabled && spec.get("mtlsAuth").text("acceptedClientCa") == "" {
+                    return Json {
+                        ok: false,
+                        resource: Json {},
+                        error: "Turning off API key authentication would leave this namespace with no way for clients to connect: it has no mTLS CA certificate"
+                    }
+                }
+                spec = spec.set("apiKeyAuth", Json { enabled })
+                specChanged = true
+            }
+            if includes(fKeys, "codecServerEndpoint") {
+                uVal := validateHttpsUrl(fields.text("codecServerEndpoint"))
+                if !uVal.flag("ok") { return Json { ok: false, resource: Json {}, error: uVal.text("error") } }
+                ep := uVal.text("value")
+                if ep != "" {
+                    cs := spec.get("codecServer").kind() == "object" ? spec.get("codecServer") : Json {}
+                    spec = spec.set("codecServer", cs.set("endpoint", jsonValue(ep)))
+                } else {
+                    spec = spec.dropKey("codecServer")
+                }
+                specChanged = true
+            }
+            if includes(fKeys, "taskQueueFairness") {
+                spec = spec.set("fairness", Json { taskQueueFairnessEnabled: parseBoolField(fields.text("taskQueueFairness")) })
+                specChanged = true
+            }
+            if specChanged {
+                sRes := saveNamespaceSpec(id, ns, spec)
+                if !sRes.flag("ok") { return Json { ok: false, resource: Json {}, error: sRes.text("error") } }
+            }
+            if includes(fKeys, "tags") {
+                tRes := parseTagList(fields.text("tags"))
+                if !tRes.flag("ok") { return Json { ok: false, resource: Json {}, error: tRes.text("error") } }
+                nextTags := tRes.get("tags")
+                curTags := ns.get("tags").kind() == "object" ? ns.get("tags") : Json {}
+                var tagsToUpsert = Json {}
+                for k in nextTags.keys() {
+                    if curTags.text(k) != nextTags.text(k) {
+                        tagsToUpsert = tagsToUpsert.set(k, jsonValue(nextTags.text(k)))
+                    }
+                }
+                var tagsToRemove: string[] = []
+                for k in curTags.keys() {
+                    if !nextTags.get(k).exists() {
+                        tagsToRemove.push(k)
+                    }
+                }
+                if tagsToUpsert.keys().length > 0 || tagsToRemove.length > 0 {
+                    tagRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(id) + "/update-tags", Json {}, Json {
+                        tagsToUpsert,
+                        tagsToRemove
+                    })
+                    if !tagRes.flag("ok") { return Json { ok: false, resource: Json {}, error: tagRes.text("error") } }
+                    wRes := waitForOperation(ctx, http, tagRes.get("body").get("asyncOperation"), 20000, 2000)
+                    if !wRes.flag("ok") { return Json { ok: false, resource: Json {}, error: wRes.text("error") } }
+                }
+            }
+            afterRes := fetchNamespace(id)
+            if !afterRes.flag("ok") { return Json { ok: false, resource: Json {}, error: afterRes.text("error") } }
+            return Json { ok: true, resource: mapNamespace(accountId, afterRes.get("item")), error: "" }
+        }
+
+        if typeId == "export-sink" {
+            parsed := parseExportSinkId(id)
+            if !parsed.flag("ok") { return Json { ok: false, resource: Json {}, error: parsed.text("error") } }
+            nsId := parsed.text("namespaceId")
+            sName := parsed.text("name")
+            curRes := fetchExportSink(nsId, sName)
+            if !curRes.flag("ok") { return Json { ok: false, resource: Json {}, error: curRes.text("error") } }
+            cur := curRes.get("item")
+            edited := editedExportSinkSpec(cur, sName, fields)
+            if !edited.flag("ok") { return Json { ok: false, resource: Json {}, error: edited.text("error") } }
+            var body = Json { spec: edited.get("spec") }
+            if cur.text("resourceVersion") != "" {
+                body = body.set("resourceVersion", jsonValue(cur.text("resourceVersion")))
+            }
+            pRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(nsId) + "/export-sinks/" + pathEncode(sName), Json {}, body)
+            if !pRes.flag("ok") { return Json { ok: false, resource: Json {}, error: pRes.text("error") } }
+            wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+            if !wRes.flag("ok") { return Json { ok: false, resource: Json {}, error: wRes.text("error") } }
+            afterRes := fetchExportSink(nsId, sName)
+            if !afterRes.flag("ok") { return Json { ok: false, resource: Json {}, error: afterRes.text("error") } }
+            return Json { ok: true, resource: mapExportSink(accountId, nsId, afterRes.get("item")), error: "" }
+        }
+
+        if typeId == "user" {
+            uRes := fetchUser(id)
+            if !uRes.flag("ok") { return Json { ok: false, resource: Json {}, error: uRes.text("error") } }
+            user := uRes.get("item")
+            if includes(fKeys, "accountRole") {
+                rEnum := roleEnum(fields.text("accountRole"))
+                if !rEnum.flag("ok") { return Json { ok: false, resource: Json {}, error: rEnum.text("error") } }
+                curAcc := user.get("spec").get("access").kind() == "object" ? user.get("spec").get("access") : Json {}
+                curAcctAcc := curAcc.get("accountAccess").kind() == "object" ? curAcc.get("accountAccess") : Json {}
+                nextAcc := curAcc.set("accountAccess", curAcctAcc.set("role", jsonValue(rEnum.text("value"))))
+                sRes := saveUser(id, user, nextAcc)
+                if !sRes.flag("ok") { return Json { ok: false, resource: Json {}, error: sRes.text("error") } }
+            }
+            afterRes := fetchUser(id)
+            if !afterRes.flag("ok") { return Json { ok: false, resource: Json {}, error: afterRes.text("error") } }
+            return Json { ok: true, resource: mapUser(accountId, afterRes.get("item")), error: "" }
+        }
+
+        if typeId == "service-account" {
+            saRes := fetchServiceAccount(id)
+            if !saRes.flag("ok") { return Json { ok: false, resource: Json {}, error: saRes.text("error") } }
+            sa := saRes.get("item")
+            var spec = sa.get("spec").kind() == "object" ? sa.get("spec") : Json {}
+            if includes(fKeys, "name") {
+                sName := trim(fields.text("name"))
+                if sName == "" { return Json { ok: false, resource: Json {}, error: "A service account needs a name" } }
+                spec = spec.set("name", jsonValue(sName))
+            }
+            if includes(fKeys, "description") {
+                spec = spec.set("description", jsonValue(fields.text("description")))
+            }
+            if includes(fKeys, "accountRole") && fields.text("accountRole") != "" && !spec.get("namespaceScopedAccess").present() {
+                rEnum := roleEnum(fields.text("accountRole"))
+                if !rEnum.flag("ok") { return Json { ok: false, resource: Json {}, error: rEnum.text("error") } }
+                curAcc := spec.get("access").kind() == "object" ? spec.get("access") : Json {}
+                curAcctAcc := curAcc.get("accountAccess").kind() == "object" ? curAcc.get("accountAccess") : Json {}
+                spec = spec.set("access", curAcc.set("accountAccess", curAcctAcc.set("role", jsonValue(rEnum.text("value")))))
+            }
+            sRes := saveServiceAccount(id, sa, spec)
+            if !sRes.flag("ok") { return Json { ok: false, resource: Json {}, error: sRes.text("error") } }
+            afterRes := fetchServiceAccount(id)
+            if !afterRes.flag("ok") { return Json { ok: false, resource: Json {}, error: afterRes.text("error") } }
+            return Json { ok: true, resource: mapServiceAccount(accountId, afterRes.get("item")), error: "" }
+        }
+
+        if typeId == "api-key" {
+            kRes := fetchApiKey(id)
+            if !kRes.flag("ok") { return Json { ok: false, resource: Json {}, error: kRes.text("error") } }
+            keyObj := kRes.get("item")
+            var spec = keyObj.get("spec").kind() == "object" ? keyObj.get("spec") : Json {}
+            if includes(fKeys, "displayName") {
+                spec = spec.set("displayName", jsonValue(trim(fields.text("displayName"))))
+            }
+            if includes(fKeys, "description") {
+                spec = spec.set("description", jsonValue(fields.text("description")))
+            }
+            sRes := saveApiKey(id, keyObj, spec)
+            if !sRes.flag("ok") { return Json { ok: false, resource: Json {}, error: sRes.text("error") } }
+            afterRes := fetchApiKey(id)
+            if !afterRes.flag("ok") { return Json { ok: false, resource: Json {}, error: afterRes.text("error") } }
+            oRes := ownerNames()
+            if !oRes.flag("ok") { return Json { ok: false, resource: Json {}, error: oRes.text("error") } }
+            return Json { ok: true, resource: mapApiKey(accountId, afterRes.get("item"), dictFromJson(oRes.get("owners"))), error: "" }
+        }
+
+        if typeId == "nexus-endpoint" {
+            eRes := fetchNexusEndpoint(id)
+            if !eRes.flag("ok") { return Json { ok: false, resource: Json {}, error: eRes.text("error") } }
+            cur := eRes.get("item")
+            curMapped := mapNexusEndpoint(accountId, cur).get("fields")
+            var merged = Json {}
+            for k in curMapped.keys() { merged = merged.set(k, jsonValue(curMapped.get(k).asText())) }
+            for k in fKeys { merged = merged.set(k, jsonValue(fields.text(k))) }
+            optRes := namespaceOptions()
+            if !optRes.flag("ok") { return Json { ok: false, resource: Json {}, error: optRes.text("error") } }
+            var knownNs: string[] = []
+            for o in optRes.rows("options") { knownNs.push(o.text("id")) }
+            for caller in splitList(merged.text("allowedCallers")) {
+                if knownNs.length > 0 && !includes(knownNs, caller) {
+                    return Json { ok: false, resource: Json {}, error: "\"" + caller + "\" is not a namespace in this account" }
+                }
+            }
+            specRes := buildNexusSpec(merged)
+            if !specRes.flag("ok") { return Json { ok: false, resource: Json {}, error: specRes.text("error") } }
+            var body = Json { spec: specRes.get("spec") }
+            if cur.text("resourceVersion") != "" {
+                body = body.set("resourceVersion", jsonValue(cur.text("resourceVersion")))
+            }
+            pRes := tcPost(ctx, http, "/cloud/nexus/endpoints/" + pathEncode(id), Json {}, body)
+            if !pRes.flag("ok") { return Json { ok: false, resource: Json {}, error: pRes.text("error") } }
+            wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+            if !wRes.flag("ok") { return Json { ok: false, resource: Json {}, error: wRes.text("error") } }
+            afterRes := fetchNexusEndpoint(id)
+            if !afterRes.flag("ok") { return Json { ok: false, resource: Json {}, error: afterRes.text("error") } }
+            return Json { ok: true, resource: mapNexusEndpoint(accountId, afterRes.get("item")), error: "" }
+        }
+
+        return Json { ok: false, resource: Json {}, error: "Temporal Cloud plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+    }
+
+    // -----------------------------------------------------------------------
+    // Exported client callbacks
+    // -----------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 && args[4].present() ? args[4] : jsonValue([])
+        wId := writableId(resourceId)
+        if !wId.flag("ok") { return ClientReply.Err(wId.text("error"), 0) }
+        id := wId.text("id")
+        form := decodePromptArgs(rawCmdArgs)
+
+        if typeId == "namespace" {
+            nsRes := fetchNamespace(id)
+            if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+            ns := nsRes.get("item")
+            var spec = ns.get("spec").kind() == "object" ? ns.get("spec") : Json {}
+
+            if command == "add-search-attribute" {
+                nameRes := validateSearchAttributeName(form.text("name"))
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                saName := nameRes.text("value")
+                attrType := form.text("type")
+                if !isSearchAttributeType(attrType) { return ClientReply.Err("Pick a search attribute type", 0) }
+                existing := spec.get("searchAttributes").kind() == "object" ? spec.get("searchAttributes") : Json {}
+                if existing.get(saName).exists() { return ClientReply.Err("\"" + saName + "\" already exists on this namespace", 0) }
+                var sameType = 0
+                for k in existing.keys() {
+                    if existing.text(k) == attrType { sameType = sameType + 1 }
+                }
+                limit := searchAttributeLimit(attrType)
+                if sameType >= limit {
+                    return ClientReply.Err("This namespace already has the maximum of " + limit + " custom search attributes of that type", 0)
+                }
+                spec = spec.set("searchAttributes", existing.set(saName, jsonValue(attrType)))
+                sRes := saveNamespaceSpec(id, ns, spec)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            if command == "rename-search-attribute" {
+                fromName := form.text("existing")
+                toRes := validateSearchAttributeName(form.text("newName"))
+                if !toRes.flag("ok") { return ClientReply.Err(toRes.text("error"), 0) }
+                toName := toRes.text("value")
+                existing := spec.get("searchAttributes").kind() == "object" ? spec.get("searchAttributes") : Json {}
+                if !existing.get(fromName).exists() {
+                    return ClientReply.Err("\"" + fromName + "\" is not a custom search attribute here", 0)
+                }
+                if existing.get(toName).exists() {
+                    return ClientReply.Err("\"" + toName + "\" already exists on this namespace", 0)
+                }
+                var body = Json {
+                    existingCustomSearchAttributeName: fromName,
+                    newCustomSearchAttributeName: toName
+                }
+                if ns.text("resourceVersion") != "" {
+                    body = body.set("resourceVersion", jsonValue(ns.text("resourceVersion")))
+                }
+                pRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(id) + "/rename-custom-search-attribute", Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 20000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            if command == "failover" {
+                region := form.text("region")
+                var regions: string[] = []
+                for r in spec.rows("regions") { regions.push(r.asText()) }
+                if regions.length < 2 {
+                    return ClientReply.Err("Failover needs a namespace replicated to more than one region", 0)
+                }
+                if !includes(regions, region) || region == ns.text("activeRegion") {
+                    return ClientReply.Err("Pick a replica region other than the active one", 0)
+                }
+                idParts := split(id, ".")
+                expectedName := spec.text("name") != "" ? spec.text("name") : (idParts.length > 0 ? idParts[0] : "")
+                if trim(form.text("confirm")) != expectedName {
+                    return ClientReply.Err("Type the namespace name to confirm the failover", 0)
+                }
+                pRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(id) + "/failover-region", Json {}, Json { region })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 30000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            if command == "add-region" {
+                region := form.text("region")
+                if region == "" { return ClientReply.Err("Pick a region for the replica", 0) }
+                var regions: string[] = []
+                for r in spec.rows("regions") { regions.push(r.asText()) }
+                if includes(regions, region) {
+                    return ClientReply.Err("The namespace is already in that region", 0)
+                }
+                var body = Json { region }
+                if ns.text("resourceVersion") != "" {
+                    body = body.set("resourceVersion", jsonValue(ns.text("resourceVersion")))
+                }
+                pRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(id) + "/add-region", Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 20000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            if command == "remove-region" {
+                region := form.text("region")
+                if region == ns.text("activeRegion") {
+                    return ClientReply.Err("Fail over away from the active region before removing it", 0)
+                }
+                var regions: string[] = []
+                for r in spec.rows("regions") { regions.push(r.asText()) }
+                if !includes(regions, region) { return ClientReply.Err("Pick one of the replicas", 0) }
+                dRes := tcDelete(ctx, http, "/cloud/namespaces/" + pathEncode(id) + "/regions/" + pathEncode(region), versionedQuery(ns.text("resourceVersion")))
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                wRes := waitForOperation(ctx, http, dRes.get("body").get("asyncOperation"), 20000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            if command == "set-connectivity-rules" {
+                spec = spec.set("connectivityRuleIds", jsonValue(splitList(form.text("rules"))))
+                sRes := saveNamespaceSpec(id, ns, spec)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            return ClientReply.Err("Temporal Cloud plugin: unknown namespace command \"" + command + "\"", 0)
+        }
+
+        if (typeId == "user" || typeId == "service-account") && command == "set-namespace-access" {
+            namespace := trim(form.text("namespace"))
+            if namespace == "" { return ClientReply.Err("Pick a namespace", 0) }
+            permission := trim(form.text("permission"))
+            var permEnumVal = ""
+            if permission != "none" {
+                pEnum := permissionEnum(permission)
+                if !pEnum.flag("ok") { return ClientReply.Err(pEnum.text("error"), 0) }
+                permEnumVal = pEnum.text("value")
+            }
+
+            if typeId == "user" {
+                uRes := fetchUser(id)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                user := uRes.get("item")
+                role := user.get("spec").get("access").get("accountAccess").text("role")
+                if role == "ROLE_OWNER" || role == "ROLE_ADMIN" {
+                    return ClientReply.Err("Owners and admins already have access to every namespace", 0)
+                }
+                curAcc := user.get("spec").get("access").kind() == "object" ? user.get("spec").get("access") : Json {}
+                curMap := curAcc.get("namespaceAccesses").kind() == "object" ? curAcc.get("namespaceAccesses") : Json {}
+                nextMap := permission == "none" ? curMap.dropKey(namespace) : curMap.set(namespace, Json { permission: permEnumVal })
+                sRes := saveUser(id, user, curAcc.set("namespaceAccesses", nextMap))
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+
+            saRes := fetchServiceAccount(id)
+            if !saRes.flag("ok") { return ClientReply.Err(saRes.text("error"), saRes.num("status")) }
+            sa := saRes.get("item")
+            var spec = sa.get("spec").kind() == "object" ? sa.get("spec") : Json {}
+            scoped := spec.get("namespaceScopedAccess")
+            if scoped.present() && scoped.kind() == "object" {
+                if scoped.text("namespace") != namespace {
+                    return ClientReply.Err("A namespace-scoped service account can only change its own namespace", 0)
+                }
+                if permission == "none" {
+                    return ClientReply.Err("Delete the service account to remove its access", 0)
+                }
+                spec = spec.set("namespaceScopedAccess", scoped.set("access", Json { permission: permEnumVal }))
+            } else {
+                role := spec.get("access").get("accountAccess").text("role")
+                if role == "ROLE_ADMIN" {
+                    return ClientReply.Err("Admin service accounts already have access to every namespace", 0)
+                }
+                curAcc := spec.get("access").kind() == "object" ? spec.get("access") : Json {}
+                curMap := curAcc.get("namespaceAccesses").kind() == "object" ? curAcc.get("namespaceAccesses") : Json {}
+                nextMap := permission == "none" ? curMap.dropKey(namespace) : curMap.set(namespace, Json { permission: permEnumVal })
+                spec = spec.set("access", curAcc.set("namespaceAccesses", nextMap))
+            }
+            sRes := saveServiceAccount(id, sa, spec)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        return ClientReply.Err("Temporal Cloud plugin: command \"" + command + "\" not supported for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "account" {
+                res := loadAccount(accountId, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(jsonValue([res.get("resource")]))
+            }
+            if typeId == "namespace" {
+                res := fetchNamespaces()
+                if !res.flag("ok") {
+                    if res.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                var out: Json[] = []
+                for ns in res.rows("items") { out.push(mapNamespace(accountId, ns)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "export-sink" {
+                nsRes := fetchNamespaces()
+                if !nsRes.flag("ok") {
+                    if nsRes.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(nsRes.text("error"), nsRes.num("status"))
+                }
+                var out: Json[] = []
+                for ns in nsRes.rows("items") {
+                    nsId := ns.text("namespace")
+                    if nsId == "" { continue }
+                    sRes := fetchExportSinks(nsId)
+                    if !sRes.flag("ok") {
+                        if sRes.num("status") == 403 || sRes.num("status") == 404 { continue }
+                        return ClientReply.Err(sRes.text("error"), sRes.num("status"))
+                    }
+                    for s in sRes.rows("items") {
+                        out.push(mapExportSink(accountId, nsId, s))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "user" {
+                res := fetchUsers()
+                if !res.flag("ok") {
+                    if res.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                var out: Json[] = []
+                for u in res.rows("items") { out.push(mapUser(accountId, u)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "service-account" {
+                res := fetchServiceAccounts()
+                if !res.flag("ok") {
+                    if res.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                var out: Json[] = []
+                for sa in res.rows("items") { out.push(mapServiceAccount(accountId, sa)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "api-key" {
+                kRes := fetchApiKeys()
+                if !kRes.flag("ok") {
+                    if kRes.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(kRes.text("error"), kRes.num("status"))
+                }
+                oRes := ownerNames()
+                if !oRes.flag("ok") {
+                    if kRes.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(oRes.text("error"), 0)
+                }
+                owners := dictFromJson(oRes.get("owners"))
+                var out: Json[] = []
+                for k in kRes.rows("items") { out.push(mapApiKey(accountId, k, owners)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "nexus-endpoint" {
+                res := fetchNexusEndpoints()
+                if !res.flag("ok") {
+                    if res.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                var out: Json[] = []
+                for e in res.rows("items") { out.push(mapNexusEndpoint(accountId, e)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "connectivity-rule" {
+                rRes := fetchConnectivityRules()
+                if !rRes.flag("ok") {
+                    if rRes.num("status") == 403 { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(rRes.text("error"), rRes.num("status"))
+                }
+                nsRes := fetchNamespaces()
+                if !nsRes.flag("ok") && nsRes.num("status") != 403 {
+                    return ClientReply.Err(nsRes.text("error"), nsRes.num("status"))
+                }
+                namespaces := nsRes.flag("ok") ? nsRes.rows("items") : []
+                att := attachedRulesMap(namespaces)
+                var out: Json[] = []
+                for r in rRes.rows("items") { out.push(mapConnectivityRule(accountId, r, att)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Err("Temporal Cloud plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            resource := res.get("resource")
+            resolved := resource.get("resolvedOutputs").get(outputKey)
+            if resolved.present() { return ClientReply.Ok(jsonValue(resolved.asText())) }
+            field := resource.get("fields").get(outputKey)
+            if field.present() { return ClientReply.Ok(jsonValue(field.asText())) }
+            if outputKey == "endpointId" || outputKey == "keyId" || outputKey == "ruleId" {
+                return ClientReply.Ok(jsonValue(resource.text("externalId")))
+            }
+            return ClientReply.Err("Temporal Cloud plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if resourceTypeId == "namespace" {
+                id := externalIdOf(resourceId)
+                nsRes := fetchNamespace(id)
+                if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+                ns := nsRes.get("item")
+                mRes := scrapeMetrics(ctx, http, metricsCache)
+                samples := mRes.flag("ok") ? mRes.rows("samples") : []
+                series := namespaceSeries(samples, id)
+                var hasAps = false
+                var aps = 0
+                var hasFailed = false
+                var failed = 0
+                for s in series {
+                    pts := s.rows("points")
+                    if pts.length == 0 { continue }
+                    if s.text("label") == "Actions/s" {
+                        hasAps = true
+                        aps = pts[0].num("value")
+                    } else if s.text("label") == "Workflows failed/s" {
+                        hasFailed = true
+                        failed = pts[0].num("value")
+                    }
+                }
+                nsState := toLower(stripPrefix(ns.text("state"), "RESOURCE_STATE_"))
+                var failedStat = Json {
+                    label: "Failed/s",
+                    value: hasFailed ? fixed(failed, 2) : "—"
+                }
+                if hasFailed && failed > 0 {
+                    failedStat = failedStat.set("variant", jsonValue("status-degraded"))
+                }
+                retVal := ns.get("spec").get("retentionDays")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "State",
+                        value: nsState != "" ? nsState : "unknown",
+                        variant: ns.text("state") == "RESOURCE_STATE_ACTIVE" ? "status-healthy" : "status-degraded"
+                    },
+                    Json { label: "Actions/s", value: hasAps ? fixed(aps, 1) : "—" },
+                    failedStat,
+                    Json { label: "Retention", value: (retVal.present() ? retVal.asText() : "?") + " d" }
+                ]))
+            }
+            gRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            f := gRes.get("resource").get("fields")
+            if resourceTypeId == "account" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Namespaces", value: "" + f.num("namespaceCount") },
+                    Json { label: "Key role", value: f.text("identityRole") != "" ? f.text("identityRole") : "—" }
+                ]))
+            }
+            if resourceTypeId == "export-sink" {
+                health := f.text("health")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Health",
+                        value: health != "" ? health : "—",
+                        variant: health == "ok" ? "status-healthy" : "status-degraded"
+                    },
+                    Json { label: "Enabled", value: f.flag("enabled") ? "Yes" : "No" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: f.text("state") != "" ? f.text("state") : "—" }
+            ]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            if resourceTypeId != "namespace" { return ClientReply.Ok(jsonValue([])) }
+            mRes := scrapeMetrics(ctx, http, metricsCache)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            return ClientReply.Ok(jsonValue(namespaceSeries(mRes.rows("samples"), externalIdOf(resourceId))))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchTemporalCostData(
+                ctx,
+                http,
+                rates,
+                costRange,
+                costCache,
+                defaultReportTiming(),
+                ""
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        verifyCredentials: () => {
+            return ClientReply.Ok(verifyTemporalCredentials(ctx, http))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+            if typeId == "namespace" {
+                rRes := fetchRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                var regionOpts: Json[] = []
+                for reg in regions { regionOpts.push(regionOption(reg)) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "payments-prod",
+                            description: "2 to 39 lowercase letters, digits and hyphens. The account id is appended to form the namespace id. It cannot be changed later."
+                        },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            regions: regionOpts
+                        },
+                        Json {
+                            key: "retentionDays",
+                            label: "Retention (days)",
+                            kind: "number",
+                            required: true,
+                            defaultValue: "30",
+                            minValue: 1,
+                            maxValue: 90,
+                            stepValue: 1,
+                            description: "How long closed workflow histories are kept."
+                        },
+                        Json {
+                            key: "auth",
+                            label: "Client Authentication",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "api-key",
+                            options: [
+                                Json { id: "api-key", label: "API keys" },
+                                Json { id: "mtls", label: "mTLS certificates" },
+                                Json { id: "both", label: "API keys and mTLS" }
+                            ]
+                        },
+                        Json {
+                            key: "caCertificate",
+                            label: "CA Certificate (PEM)",
+                            kind: "text",
+                            multiline: true,
+                            required: false,
+                            showWhen: Json { fieldKey: "auth", fieldValues: ["mtls", "both"] },
+                            placeholder: "-----BEGIN CERTIFICATE-----",
+                            description: "The CA that signs your clients' certificates."
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "deleteProtection",
+                            label: "Delete Protection",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "true",
+                            options: [
+                                Json { id: "true", label: "On" },
+                                Json { id: "false", label: "Off" }
+                            ]
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "export-sink" {
+                var fieldsList: Json[] = []
+                if parentResourceId == "" {
+                    optRes := namespaceOptions()
+                    if !optRes.flag("ok") { return ClientReply.Err(optRes.text("error"), 0) }
+                    fieldsList.push(Json {
+                        key: "namespace",
+                        label: "Namespace",
+                        kind: "select",
+                        required: true,
+                        options: optRes.rows("options")
+                    })
+                }
+                rest := [
+                    Json {
+                        key: "name",
+                        label: "Sink Name",
+                        kind: "text",
+                        required: true,
+                        description: "Unique within the namespace; it cannot be changed later."
+                    },
+                    Json {
+                        key: "destination",
+                        label: "Destination",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "s3",
+                        options: [
+                            Json { id: "s3", label: "Amazon S3" },
+                            Json { id: "gcs", label: "Google Cloud Storage" }
+                        ]
+                    },
+                    Json { key: "bucketName", label: "Bucket", kind: "text", required: true },
+                    Json { key: "bucketRegion", label: "Bucket Region", kind: "text", required: true, placeholder: "us-east-1" },
+                    Json {
+                        key: "roleName",
+                        label: "IAM Role Name",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "destination", fieldValue: "s3" },
+                        description: "The role Temporal Cloud assumes to write to the bucket."
+                    },
+                    Json {
+                        key: "awsAccountId",
+                        label: "AWS Account ID",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "destination", fieldValue: "s3" }
+                    },
+                    Json {
+                        key: "kmsArn",
+                        label: "KMS Key ARN",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "destination", fieldValue: "s3" }
+                    },
+                    Json {
+                        key: "gcpProjectId",
+                        label: "GCP Project ID",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "destination", fieldValue: "gcs" }
+                    },
+                    Json {
+                        key: "serviceAccountId",
+                        label: "Service Account ID",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "destination", fieldValue: "gcs" },
+                        description: "The service account Temporal Cloud impersonates to write."
+                    }
+                ]
+                for f in rest { fieldsList.push(f) }
+                return ClientReply.Ok(Json { fields: fieldsList })
+            }
+
+            if typeId == "user" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "email", label: "Email", kind: "text", required: true },
+                        Json {
+                            key: "accountRole",
+                            label: "Account Role",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "developer",
+                            options: roleOptions()
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "service-account" {
+                optRes := namespaceOptions()
+                if !optRes.flag("ok") { return ClientReply.Err(optRes.text("error"), 0) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "scope",
+                            label: "Scope",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "account",
+                            options: [
+                                Json { id: "account", label: "Account", description: "Account role plus namespaces" },
+                                Json { id: "namespace", label: "One namespace", description: "Bound to one namespace" }
+                            ]
+                        },
+                        Json {
+                            key: "accountRole",
+                            label: "Account Role",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "read",
+                            options: roleOptions(),
+                            showWhen: Json { fieldKey: "scope", fieldValue: "account" }
+                        },
+                        Json {
+                            key: "namespace",
+                            label: "Namespace",
+                            kind: "select",
+                            required: false,
+                            options: optRes.rows("options"),
+                            showWhen: Json { fieldKey: "scope", fieldValue: "namespace" }
+                        },
+                        Json {
+                            key: "permission",
+                            label: "Namespace Permission",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "write",
+                            options: permissionOptions(),
+                            showWhen: Json { fieldKey: "scope", fieldValue: "namespace" }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "nexus-endpoint" {
+                optRes := namespaceOptions()
+                if !optRes.flag("ok") { return ClientReply.Err(optRes.text("error"), 0) }
+                nsOpts := optRes.rows("options")
+                var policies: Json[] = []
+                for n in nsOpts { policies.push(Json { id: n.text("id"), label: n.text("label") }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "payments-api" },
+                        Json { key: "targetNamespace", label: "Target Namespace", kind: "select", required: true, options: nsOpts },
+                        Json { key: "taskQueue", label: "Target Task Queue", kind: "text", required: true },
+                        Json { key: "allowedCallers", label: "Allowed Caller Namespaces", kind: "policy-picker", required: false, policies },
+                        Json { key: "description", label: "Description", kind: "text", multiline: true, required: false }
+                    ]
+                })
+            }
+
+            if typeId == "connectivity-rule" {
+                rRes := fetchRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                var regionOpts: Json[] = []
+                for reg in regions { regionOpts.push(regionOption(reg)) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "type",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "private",
+                            options: [
+                                Json { id: "private", label: "Private connection" },
+                                Json { id: "public", label: "Public internet" }
+                            ]
+                        },
+                        Json {
+                            key: "stableIps",
+                            label: "Stable IPs",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "Off" },
+                                Json { id: "true", label: "On" }
+                            ],
+                            showWhen: Json { fieldKey: "type", fieldValue: "public" }
+                        },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: false,
+                            regions: regionOpts,
+                            showWhen: Json { fieldKey: "type", fieldValue: "private" }
+                        },
+                        Json {
+                            key: "connectionId",
+                            label: "Connection ID",
+                            kind: "text",
+                            required: false,
+                            showWhen: Json { fieldKey: "type", fieldValue: "private" },
+                            description: "AWS: the VPC endpoint id (vpce-…). GCP: the Private Service Connect connection id. Azure: leave empty, Temporal Cloud fills it in once the connection is approved."
+                        },
+                        Json {
+                            key: "azurePeResourceId",
+                            label: "Azure Private Endpoint Resource ID",
+                            kind: "text",
+                            required: false,
+                            showWhen: Json { fieldKey: "type", fieldValue: "private" },
+                            placeholder: "/subscriptions/…/resourceGroups/…/providers/Microsoft.Network/privateEndpoints/…",
+                            description: "Only for Azure regions, where it is required."
+                        },
+                        Json {
+                            key: "gcpProjectId",
+                            label: "GCP Project ID",
+                            kind: "text",
+                            required: false,
+                            showWhen: Json { fieldKey: "type", fieldValue: "private" },
+                            description: "Only for GCP regions."
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Temporal Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+            if typeId == "namespace" {
+                nRes := validateNamespaceName(fields.text("name"))
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                name := nRes.text("value")
+                region := trim(fields.text("region"))
+                if region == "" { return ClientReply.Err("Pick a region", 0) }
+                retRaw := fields.text("retentionDays") != "" ? fields.text("retentionDays") : "30"
+                rRes := validateRetention(retRaw)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                auth := fields.text("auth") != "" ? fields.text("auth") : "api-key"
+                caRes := encodeCaCertificate(fields.text("caCertificate"))
+                if !caRes.flag("ok") { return ClientReply.Err(caRes.text("error"), 0) }
+                ca := caRes.text("value")
+                if (auth == "mtls" || auth == "both") && ca == "" {
+                    return ClientReply.Err("mTLS authentication needs the CA certificate that signs client certificates", 0)
+                }
+                dRes := validateDescription(fields.text("description"))
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                desc := dRes.text("value")
+
+                var spec = Json {
+                    name,
+                    regions: [region],
+                    retentionDays: rRes.num("days"),
+                    apiKeyAuth: Json { enabled: auth == "api-key" || auth == "both" },
+                    lifecycle: Json { enableDeleteProtection: fields.text("deleteProtection") != "false" }
+                }
+                if ca != "" {
+                    spec = spec.set("mtlsAuth", Json { enabled: true, acceptedClientCa: ca })
+                }
+                if desc != "" {
+                    spec = spec.set("description", jsonValue(desc))
+                }
+                pRes := tcPost(ctx, http, "/cloud/namespaces", Json {}, Json { spec })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 15000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                id := pRes.get("body").text("namespace") != "" ? pRes.get("body").text("namespace") : name
+                fRes := fetchNamespace(id)
+                if fRes.flag("ok") { return ClientReply.Ok(mapNamespace(accountId, fRes.get("item"))) }
+                return ClientReply.Ok(mapNamespace(accountId, Json {
+                    namespace: id,
+                    state: "RESOURCE_STATE_ACTIVATING",
+                    spec
+                }))
+            }
+
+            if typeId == "export-sink" {
+                nsId := trim(fields.text("namespace")) != "" ? trim(fields.text("namespace")) : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+                if nsId == "" { return ClientReply.Err("Pick the namespace to export from", 0) }
+                specRes := buildExportSinkSpec(fields, true)
+                if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), 0) }
+                spec := specRes.get("spec")
+                pRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(nsId) + "/export-sinks", Json {}, Json { spec })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                sName := spec.text("name")
+                fRes := fetchExportSink(nsId, sName)
+                if fRes.flag("ok") { return ClientReply.Ok(mapExportSink(accountId, nsId, fRes.get("item"))) }
+                return ClientReply.Ok(mapExportSink(accountId, nsId, Json { name: sName, spec }))
+            }
+
+            if typeId == "user" {
+                email := trim(fields.text("email"))
+                if !testPattern("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", "", email) {
+                    return ClientReply.Err("Enter a valid email", 0)
+                }
+                roleRaw := fields.text("accountRole") != "" ? fields.text("accountRole") : "read"
+                rEnum := roleEnum(roleRaw)
+                if !rEnum.flag("ok") { return ClientReply.Err(rEnum.text("error"), 0) }
+                pRes := tcPost(ctx, http, "/cloud/users", Json {}, Json {
+                    spec: Json {
+                        email,
+                        access: Json { accountAccess: Json { role: rEnum.text("value") } }
+                    }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                userId := pRes.get("body").text("userId")
+                if userId == "" { return ClientReply.Err("Temporal Cloud returned no user id", 0) }
+                uRes := fetchUser(userId)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(mapUser(accountId, uRes.get("item")))
+            }
+
+            if typeId == "service-account" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("A service account needs a name", 0) }
+                scoped := fields.text("scope") == "namespace"
+                ns := trim(fields.text("namespace"))
+                if scoped && ns == "" { return ClientReply.Err("Pick the namespace to scope it to", 0) }
+                var spec = Json { name }
+                if fields.text("description") != "" {
+                    spec = spec.set("description", jsonValue(fields.text("description")))
+                }
+                if scoped {
+                    permRaw := fields.text("permission") != "" ? fields.text("permission") : "write"
+                    pEnum := permissionEnum(permRaw)
+                    if !pEnum.flag("ok") { return ClientReply.Err(pEnum.text("error"), 0) }
+                    spec = spec.set("namespaceScopedAccess", Json {
+                        namespace: ns,
+                        access: Json { permission: pEnum.text("value") }
+                    })
+                } else {
+                    roleRaw := fields.text("accountRole") != "" ? fields.text("accountRole") : "read"
+                    rEnum := roleEnum(roleRaw)
+                    if !rEnum.flag("ok") { return ClientReply.Err(rEnum.text("error"), 0) }
+                    spec = spec.set("access", Json { accountAccess: Json { role: rEnum.text("value") } })
+                }
+                pRes := tcPost(ctx, http, "/cloud/service-accounts", Json {}, Json { spec })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                saId := pRes.get("body").text("serviceAccountId")
+                if saId == "" { return ClientReply.Err("Temporal Cloud returned no service account id", 0) }
+                saRes := fetchServiceAccount(saId)
+                if !saRes.flag("ok") { return ClientReply.Err(saRes.text("error"), saRes.num("status")) }
+                return ClientReply.Ok(mapServiceAccount(accountId, saRes.get("item")))
+            }
+
+            if typeId == "nexus-endpoint" {
+                specRes := buildNexusSpec(fields)
+                if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), 0) }
+                pRes := tcPost(ctx, http, "/cloud/nexus/endpoints", Json {}, Json { spec: specRes.get("spec") })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                epId := pRes.get("body").text("endpointId")
+                if epId == "" { return ClientReply.Err("Temporal Cloud returned no endpoint id", 0) }
+                epRes := fetchNexusEndpoint(epId)
+                if !epRes.flag("ok") { return ClientReply.Err(epRes.text("error"), epRes.num("status")) }
+                return ClientReply.Ok(mapNexusEndpoint(accountId, epRes.get("item")))
+            }
+
+            if typeId == "connectivity-rule" {
+                var spec = Json {}
+                if fields.text("type") == "public" {
+                    spec = Json { publicRule: Json { enableStableIps: parseBoolField(fields.text("stableIps")) } }
+                } else {
+                    region := trim(fields.text("region"))
+                    if region == "" { return ClientReply.Err("Pick the region of the private connection", 0) }
+                    prRes := buildPrivateRule(region, fields)
+                    if !prRes.flag("ok") { return ClientReply.Err(prRes.text("error"), 0) }
+                    spec = Json { privateRule: prRes.get("rule") }
+                }
+                pRes := tcPost(ctx, http, "/cloud/connectivity-rules", Json {}, Json { spec })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                wRes := waitForOperation(ctx, http, pRes.get("body").get("asyncOperation"), 10000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                rId := pRes.get("body").text("connectivityRuleId")
+                if rId == "" { return ClientReply.Err("Temporal Cloud returned no rule id", 0) }
+                rRes := fetchConnectivityRule(rId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                return ClientReply.Ok(mapConnectivityRule(accountId, rRes.get("item"), dict<string[]>()))
+            }
+
+            return ClientReply.Err("Temporal Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateResourceInternal(typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            wId := writableId(resourceId)
+            if !wId.flag("ok") { return ClientReply.Err(wId.text("error"), 0) }
+            id := wId.text("id")
+
+            var delRes = Json {}
+            if typeId == "namespace" {
+                nsRes := fetchNamespace(id)
+                if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+                ns := nsRes.get("item")
+                if ns.get("spec").get("lifecycle").flag("enableDeleteProtection") {
+                    return ClientReply.Err("Delete protection is on for this namespace. Turn it off with Edit first; deleting a namespace removes all of its workflow data for good.", 0)
+                }
+                delRes = tcDelete(ctx, http, "/cloud/namespaces/" + pathEncode(id), versionedQuery(ns.text("resourceVersion")))
+            } else if typeId == "export-sink" {
+                parsed := parseExportSinkId(id)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                nsId := parsed.text("namespaceId")
+                sName := parsed.text("name")
+                sRes := fetchExportSink(nsId, sName)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                delRes = tcDelete(ctx, http, "/cloud/namespaces/" + pathEncode(nsId) + "/export-sinks/" + pathEncode(sName), versionedQuery(sRes.get("item").text("resourceVersion")))
+            } else if typeId == "user" {
+                uRes := fetchUser(id)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                delRes = tcDelete(ctx, http, "/cloud/users/" + pathEncode(id), versionedQuery(uRes.get("item").text("resourceVersion")))
+            } else if typeId == "service-account" {
+                saRes := fetchServiceAccount(id)
+                if !saRes.flag("ok") { return ClientReply.Err(saRes.text("error"), saRes.num("status")) }
+                delRes = tcDelete(ctx, http, "/cloud/service-accounts/" + pathEncode(id), versionedQuery(saRes.get("item").text("resourceVersion")))
+            } else if typeId == "api-key" {
+                kRes := fetchApiKey(id)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                delRes = tcDelete(ctx, http, "/cloud/api-keys/" + pathEncode(id), versionedQuery(kRes.get("item").text("resourceVersion")))
+            } else if typeId == "nexus-endpoint" {
+                eRes := fetchNexusEndpoint(id)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                delRes = tcDelete(ctx, http, "/cloud/nexus/endpoints/" + pathEncode(id), versionedQuery(eRes.get("item").text("resourceVersion")))
+            } else if typeId == "connectivity-rule" {
+                rRes := fetchConnectivityRule(id)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                delRes = tcDelete(ctx, http, "/cloud/connectivity-rules/" + pathEncode(id), versionedQuery(rRes.get("item").text("resourceVersion")))
+            } else {
+                return ClientReply.Err("Temporal Cloud plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+            }
+
+            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+            wRes := waitForOperation(ctx, http, delRes.get("body").get("asyncOperation"), 10000, 2000)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            wId := writableId(resourceId)
+            if !wId.flag("ok") { return ClientReply.Err(wId.text("error"), 0) }
+            id := wId.text("id")
+
+            if typeId == "api-key" && (actionId == "disable" || actionId == "enable") {
+                kRes := fetchApiKey(id)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                keyObj := kRes.get("item")
+                curSpec := keyObj.get("spec").kind() == "object" ? keyObj.get("spec") : Json {}
+                sRes := saveApiKey(id, keyObj, curSpec.set("disabled", jsonValue(actionId == "disable")))
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "export-sink" && (actionId == "enable" || actionId == "disable") {
+                uRes := updateResourceInternal(typeId, resourceId, accountId, Json {
+                    enabled: actionId == "enable" ? "true" : "false"
+                })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "export-sink" && actionId == "validate" {
+                parsed := parseExportSinkId(id)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                nsId := parsed.text("namespaceId")
+                sName := parsed.text("name")
+                sRes := fetchExportSink(nsId, sName)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                vRes := tcPost(ctx, http, "/cloud/namespaces/" + pathEncode(nsId) + "/export-sink-validate", Json {}, Json {
+                    spec: sRes.get("item").get("spec")
+                })
+                if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Temporal Cloud plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => {
+            return ClientReply.Ok(renderTemporalDetail(resource, resourceTypes))
+        },
+
+        renderSidebarItem: (resource: Json) => {
+            return renderTemporalSidebar(resource)
+        },
+
+        capabilities
+    }
+}

@@ -1,0 +1,461 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, split, startsWith, substring, len } from "std/str"
+import { parseNumber } from "std/math"
+import { dict } from "std/collections"
+import {
+    fieldBool,
+    sanitizeTerraformName,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+import { splitScoped } from "./api"
+import { hookEventNames, isGroupOnlyHookEvent } from "./mappers"
+
+func branchLevelTf(raw: string) string {
+    s := toLower(raw)
+    if s == "no one" { return "no one" }
+    if s == "developers + maintainers" { return "developer" }
+    if s == "maintainers" { return "maintainer" }
+    if s == "administrators" { return "admin" }
+    return ""
+}
+
+func memberLevelTf(raw: string) string {
+    s := toLower(raw)
+    if s == "no access" { return "no one" }
+    if s == "minimal access" { return "minimal" }
+    if s == "guest" { return "guest" }
+    if s == "planner" { return "planner" }
+    if s == "reporter" { return "reporter" }
+    if s == "security manager" { return "security_manager" }
+    if s == "developer" { return "developer" }
+    if s == "maintainer" { return "maintainer" }
+    if s == "owner" { return "owner" }
+    return ""
+}
+
+func storedStr(fields: Json, key: string) string {
+    if fields.kind() != "object" { return "" }
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+func hasField(fields: Json, key: string) bool {
+    return fields.kind() == "object" && fields.get(key).exists() && fields.get(key).present()
+}
+
+func ownerOf(resource: Json) Json {
+    ext := resource.text("externalId")
+    parts := splitScoped(ext)
+    scope := parts.text("scope")
+    rest := parts.text("rest")
+    if scope == "" || rest == "" { return jsonValue(null) }
+    return Json { id: scope, rest }
+}
+
+func varName(resource: Json, suffix: string) string {
+    return toLower(sanitizeTerraformName(resource.text("displayName") + "_" + suffix))
+}
+
+func lastSegment(path: string) string {
+    parts := split(path, "/")
+    if parts.length == 0 { return path }
+    last := parts[parts.length - 1]
+    return last != "" ? last : path
+}
+
+func mapVariableTf(resource: Json, kind: string) Json {
+    o := ownerOf(resource)
+    fields := resource.get("fields")
+    key := storedStr(fields, "key")
+    if o.kind() != "object" || key == "" { return jsonValue(null) }
+    scopeVal := storedStr(fields, "environmentScope")
+    if scopeVal == "" { scopeVal = "*" }
+    valueVar := varName(resource, "value")
+    varType := storedStr(fields, "variableType")
+    if varType == "" { varType = "env_var" }
+
+    var attrs = Json {
+        key: tfStr(key),
+        value: tfRef("var." + valueVar),
+        environment_scope: tfStr(scopeVal),
+        variable_type: tfStr(varType),
+        masked: tfBool(fieldBool(fields, "masked"))
+    }
+    attrs = attrs.set(kind, tfStr(o.text("id")))
+    attrs = attrs.set("protected", tfBool(fieldBool(fields, "protected")))
+    if hasField(fields, "raw") {
+        attrs = attrs.set("raw", tfBool(fieldBool(fields, "raw")))
+    }
+    desc := storedStr(fields, "description")
+    if desc != "" {
+        attrs = attrs.set("description", tfStr(desc))
+    }
+    return Json {
+        resource: Json {
+            "type": kind == "project" ? "gitlab_project_variable" : "gitlab_group_variable",
+            name: key + "_" + scopeVal,
+            attributes: attrs,
+            importId: o.text("id") + ":" + key + ":" + scopeVal
+        },
+        variables: [
+            Json {
+                name: valueVar,
+                description: "Value of GitLab CI/CD variable " + key,
+                sensitive: true
+            }
+        ]
+    }
+}
+
+func mapHookTf(resource: Json, kind: string) Json {
+    o := ownerOf(resource)
+    fields := resource.get("fields")
+    url := storedStr(fields, "url")
+    if o.kind() != "object" || url == "" { return jsonValue(null) }
+    onSet := dict<bool>()
+    for item in split(storedStr(fields, "events"), ",") {
+        t := trim(item)
+        if t != "" { onSet.put(t, true) }
+    }
+    var attrs = Json { url: tfStr(url) }
+    attrs = attrs.set(kind, tfStr(o.text("id")))
+    for ev in hookEventNames() {
+        if kind == "project" && isGroupOnlyHookEvent(ev) { continue }
+        attrs = attrs.set(ev + "_events", tfBool(onSet.has(ev)))
+    }
+    if hasField(fields, "enableSslVerification") {
+        attrs = attrs.set("enable_ssl_verification", tfBool(fieldBool(fields, "enableSslVerification")))
+    }
+    filterVal := storedStr(fields, "pushEventsBranchFilter")
+    if filterVal != "" { attrs = attrs.set("push_events_branch_filter", tfStr(filterVal)) }
+    nameVal := storedStr(fields, "name")
+    if nameVal != "" { attrs = attrs.set("name", tfStr(nameVal)) }
+    descVal := storedStr(fields, "description")
+    if descVal != "" { attrs = attrs.set("description", tfStr(descVal)) }
+
+    var resObj = Json {
+        "type": kind == "project" ? "gitlab_project_hook" : "gitlab_group_hook",
+        name: resource.text("displayName"),
+        attributes: attrs,
+        importId: o.text("id") + ":" + o.text("rest")
+    }
+    if fieldBool(fields, "tokenSet") {
+        resObj = resObj.set("comments", jsonValue([
+            "This webhook has a secret token; GitLab never returns it. Add `token` before apply."
+        ]))
+    }
+    return Json { resource: resObj }
+}
+
+func mapMemberTf(resource: Json, kind: string) Json {
+    o := ownerOf(resource)
+    fields := resource.get("fields")
+    level := memberLevelTf(storedStr(fields, "accessLevel"))
+    if o.kind() != "object" || level == "" { return jsonValue(null) }
+    var attrs = Json {
+        user_id: tfNum(parseNumber(o.text("rest"))),
+        access_level: tfStr(level)
+    }
+    if kind == "project" {
+        attrs = attrs.set("project", tfStr(o.text("id")))
+    } else {
+        attrs = attrs.set("group_id", tfNum(parseNumber(o.text("id"))))
+    }
+    expires := storedStr(fields, "expiresAt")
+    if expires != "" {
+        shortExp := len(expires) >= 10 ? substring(expires, 0, 10) : expires
+        attrs = attrs.set("expires_at", tfStr(shortExp))
+    }
+    return Json {
+        resource: Json {
+            "type": kind == "project" ? "gitlab_project_membership" : "gitlab_group_membership",
+            name: resource.text("displayName"),
+            attributes: attrs,
+            importId: o.text("id") + ":" + o.text("rest")
+        }
+    }
+}
+
+func mapDeployTokenTf(resource: Json, kind: string) Json {
+    o := ownerOf(resource)
+    fields := resource.get("fields")
+    name := storedStr(fields, "name")
+    var scopes: Json[] = []
+    for item in split(storedStr(fields, "scopes"), ",") {
+        t := trim(item)
+        if t != "" { scopes.push(tfStr(t)) }
+    }
+    if o.kind() != "object" || name == "" || scopes.length == 0 || fieldBool(fields, "revoked") {
+        return jsonValue(null)
+    }
+    var attrs = Json {
+        name: tfStr(name),
+        scopes: tfList(scopes)
+    }
+    attrs = attrs.set(kind, tfStr(o.text("id")))
+    username := storedStr(fields, "username")
+    if username != "" { attrs = attrs.set("username", tfStr(username)) }
+    expires := storedStr(fields, "expiresAt")
+    if expires != "" { attrs = attrs.set("expires_at", tfStr(expires)) }
+    return Json {
+        resource: Json {
+            "type": kind == "project" ? "gitlab_project_deploy_token" : "gitlab_group_deploy_token",
+            name,
+            attributes: attrs,
+            importId: o.text("id") + ":" + o.text("rest")
+        }
+    }
+}
+
+export func mapGitLabTerraformResource(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    extId := r.text("externalId")
+
+    if typeId == "group" {
+        name := storedStr(fields, "name")
+        fullPath := storedStr(fields, "fullPath")
+        if name == "" || fullPath == "" || extId == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            path: tfStr(lastSegment(fullPath))
+        }
+        parent := storedStr(fields, "parentId")
+        if parent != "" { attrs = attrs.set("parent_id", tfNum(parseNumber(parent))) }
+        desc := storedStr(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        vis := storedStr(fields, "visibility")
+        if vis != "" { attrs = attrs.set("visibility_level", tfStr(vis)) }
+        return Json {
+            resource: Json {
+                "type": "gitlab_group",
+                name: fullPath,
+                attributes: attrs,
+                importId: extId
+            }
+        }
+    }
+
+    if typeId == "project" {
+        name := storedStr(fields, "name")
+        path := storedStr(fields, "pathWithNamespace")
+        if name == "" || path == "" || extId == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            path: tfStr(lastSegment(path))
+        }
+        ns := storedStr(fields, "namespaceId")
+        if ns != "" { attrs = attrs.set("namespace_id", tfNum(parseNumber(ns))) }
+        desc := storedStr(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        vis := storedStr(fields, "visibility")
+        if vis != "" { attrs = attrs.set("visibility_level", tfStr(vis)) }
+        branch := storedStr(fields, "defaultBranch")
+        if branch != "" { attrs = attrs.set("default_branch", tfStr(branch)) }
+        ci := storedStr(fields, "ciConfigPath")
+        if ci != "" { attrs = attrs.set("ci_config_path", tfStr(ci)) }
+        if fieldBool(fields, "archived") {
+            attrs = attrs.set("archived", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "gitlab_project",
+                name: path,
+                attributes: attrs,
+                importId: extId
+            }
+        }
+    }
+
+    if typeId == "project-variable" { return mapVariableTf(r, "project") }
+    if typeId == "group-variable" { return mapVariableTf(r, "group") }
+
+    if typeId == "pipeline-schedule" {
+        o := ownerOf(r)
+        desc := storedStr(fields, "description")
+        cron := storedStr(fields, "cron")
+        refVal := storedStr(fields, "ref")
+        if o.kind() != "object" || desc == "" || cron == "" || refVal == "" { return jsonValue(null) }
+        hasRefsPrefix := startsWith(refVal, "refs/")
+        fullRef := hasRefsPrefix ? refVal : "refs/heads/" + refVal
+        var attrs = Json {
+            project: tfStr(o.text("id")),
+            description: tfStr(desc),
+            cron: tfStr(cron),
+            ref: tfStr(fullRef)
+        }
+        tz := storedStr(fields, "cronTimezone")
+        if tz != "" { attrs = attrs.set("cron_timezone", tfStr(tz)) }
+        if hasField(fields, "active") {
+            attrs = attrs.set("active", tfBool(fieldBool(fields, "active")))
+        }
+        var resObj = Json {
+            "type": "gitlab_pipeline_schedule",
+            name: desc,
+            attributes: attrs,
+            importId: o.text("id") + ":" + o.text("rest")
+        }
+        if !hasRefsPrefix {
+            resObj = resObj.set("comments", jsonValue([
+                "If this schedule runs a tag, change ref to refs/tags/<tag>."
+            ]))
+        }
+        return Json { resource: resObj }
+    }
+
+    if typeId == "protected-branch" {
+        o := ownerOf(r)
+        if o.kind() != "object" { return jsonValue(null) }
+        var attrs = Json {
+            project: tfStr(o.text("id")),
+            branch: tfStr(o.text("rest"))
+        }
+        push := branchLevelTf(storedStr(fields, "pushAccess"))
+        if push != "" { attrs = attrs.set("push_access_level", tfStr(push)) }
+        merge := branchLevelTf(storedStr(fields, "mergeAccess"))
+        if merge != "" { attrs = attrs.set("merge_access_level", tfStr(merge)) }
+        if hasField(fields, "allowForcePush") {
+            attrs = attrs.set("allow_force_push", tfBool(fieldBool(fields, "allowForcePush")))
+        }
+        if fieldBool(fields, "codeOwnerApprovalRequired") {
+            attrs = attrs.set("code_owner_approval_required", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "gitlab_branch_protection",
+                name: r.text("displayName"),
+                attributes: attrs,
+                importId: o.text("id") + ":" + o.text("rest")
+            }
+        }
+    }
+
+    if typeId == "deploy-key" {
+        o := ownerOf(r)
+        title := storedStr(fields, "title")
+        if o.kind() != "object" || title == "" { return jsonValue(null) }
+        keyVar := varName(r, "public_key")
+        var attrs = Json {
+            project: tfStr(o.text("id")),
+            title: tfStr(title),
+            key: tfRef("var." + keyVar),
+            can_push: tfBool(fieldBool(fields, "canPush"))
+        }
+        expires := storedStr(fields, "expiresAt")
+        if expires != "" { attrs = attrs.set("expires_at", tfStr(expires)) }
+        return Json {
+            resource: Json {
+                "type": "gitlab_deploy_key",
+                name: title,
+                attributes: attrs,
+                importId: o.text("id") + ":" + o.text("rest")
+            },
+            variables: [
+                Json { name: keyVar, description: "Public SSH key of deploy key " + title }
+            ]
+        }
+    }
+
+    if typeId == "deploy-token" { return mapDeployTokenTf(r, "project") }
+    if typeId == "group-deploy-token" { return mapDeployTokenTf(r, "group") }
+
+    if typeId == "environment" {
+        o := ownerOf(r)
+        name := storedStr(fields, "name")
+        if o.kind() != "object" || name == "" { return jsonValue(null) }
+        var attrs = Json {
+            project: tfStr(o.text("id")),
+            name: tfStr(name)
+        }
+        url := storedStr(fields, "externalUrl")
+        if url != "" { attrs = attrs.set("external_url", tfStr(url)) }
+        tier := storedStr(fields, "tier")
+        if tier != "" { attrs = attrs.set("tier", tfStr(tier)) }
+        desc := storedStr(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "gitlab_project_environment",
+                name,
+                attributes: attrs,
+                importId: o.text("id") + ":" + o.text("rest")
+            }
+        }
+    }
+
+    if typeId == "project-webhook" { return mapHookTf(r, "project") }
+    if typeId == "group-webhook" { return mapHookTf(r, "group") }
+
+    if typeId == "release" {
+        o := ownerOf(r)
+        if o.kind() != "object" { return jsonValue(null) }
+        var attrs = Json {
+            project: tfStr(o.text("id")),
+            tag_name: tfStr(o.text("rest"))
+        }
+        name := storedStr(fields, "name")
+        if name != "" { attrs = attrs.set("name", tfStr(name)) }
+        desc := storedStr(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "gitlab_release",
+                name: o.text("rest"),
+                attributes: attrs,
+                importId: o.text("id") + ":" + o.text("rest")
+            }
+        }
+    }
+
+    if typeId == "project-member" { return mapMemberTf(r, "project") }
+    if typeId == "group-member" { return mapMemberTf(r, "group") }
+
+    return jsonValue(null)
+}
+
+export func gitlabTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "gitlab",
+            source: "gitlabhq/gitlab",
+            version: "~> 19.4"
+        },
+        providerConfig: Json {
+            token: tfRef("var.gitlab_token"),
+            base_url: tfRef("var.gitlab_base_url")
+        },
+        variables: [
+            Json {
+                name: "gitlab_token",
+                description: "GitLab personal or group access token with the api scope",
+                sensitive: true
+            },
+            Json {
+                name: "gitlab_base_url",
+                description: "GitLab API URL, e.g. https://gitlab.com/api/v4/ or https://gitlab.example.com/api/v4/"
+            }
+        ],
+        supportedResourceTypeIds: [
+            "group",
+            "project",
+            "project-variable",
+            "group-variable",
+            "pipeline-schedule",
+            "protected-branch",
+            "deploy-key",
+            "deploy-token",
+            "group-deploy-token",
+            "environment",
+            "project-webhook",
+            "group-webhook",
+            "release",
+            "project-member",
+            "group-member"
+        ]
+    }
+}

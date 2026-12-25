@@ -1,0 +1,34 @@
+{
+  "id": "datastax-astra",
+  "egressHosts": [
+    "api.astra.datastax.com",
+    "api.streaming.datastax.com",
+    "metrics.astra.datastax.com",
+    "*.apps.astra.datastax.com"
+  ],
+  "displayName": "DataStax Astra",
+  "description": "Manage Astra DB Serverless vector and non-vector databases, regions, keyspaces, collections, access lists, CDC, private endpoints, snapshots and PCU groups, plus Astra Streaming tenants, roles, users and application tokens.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/>\n    <g transform=\"translate(14,14) scale(3)\" fill=\"#FFFFFF\">\n      <path d=\"M10.863 8.818v6.364l-2.181 1.683H0v-9.73h8.682l2.181 1.683Zm-9.18 6.366h7.498V8.818H1.683v6.366Zm13.243-6.296v2.26h6.919L24 12.793v2.318l-2.155 1.646h-8.153v-1.646h8.645v-2.318h-6.919l-2.155-1.645v-2.26l2.155-1.645h7.939v1.645h-8.431Z\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "token",
+      "label": "Application Token",
+      "description": "An application token from the Astra Portal: Settings, Tokens, Generate token. The Organization Administrator role covers everything here; Database Administrator is enough for databases, keyspaces and collections. Metrics need a paid plan and the Manage Metrics permission.",
+      "sensitive": true,
+      "placeholder": "AstraCS:...",
+      "helpLink": {
+        "label": "Create an application token",
+        "url": "https://docs.datastax.com/en/astra-db-serverless/administration/manage-application-tokens.html"
+      }
+    }
+  ],
+  "statusFeed": {
+    "url": "https://status.astra.datastax.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.astra.datastax.com"
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 5
+  }
+}

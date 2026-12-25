@@ -1,0 +1,23 @@
+import { httpResponse } from "std/http"
+import { jsonField, jsonQuote } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { parseNumber } from "std/math"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+
+// Only application-owned paths are supplied here. Encode all variable segments.
+export func orgRequest(org: string, token: string, method: string, path: string, body: string) string { return orgRequestWithin(org, token, method, path, body, 60) }
+
+export func orgRequestWithin(org: string, token: string, method: string, path: string, body: string, seconds: number) string {
+    if org == "" || token == "" { return "{\"error\":\"Sign in and pick an organization to continue.\"}" }
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + path
+    response := httpResponse(method,url,token,body,"{}",seconds)
+    data := jsonField(response,"body")
+    status := parseNumber(jsonField(response,"status"))
+    if status >= 200 && status < 300 { return data == "" ? "{\"ok\":true}" : data }
+    if status == 409 && jsonField(data,"code") == "github_permission_required" && jsonField(data,"error") != "" { return data }
+    var message = jsonField(data,"error")
+    if message == "" { message = jsonField(data,"message") }
+    if message == "" { message = jsonField(response,"error") }
+    if message == "" { message = "Could not complete the request." }
+    return "{\"error\":" + jsonQuote(message) + "}"
+}

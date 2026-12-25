@@ -1,0 +1,167 @@
+import { readJson } from "std/json"
+import { email } from "std/validate"
+import { includes, concat, map } from "std/collections"
+import { trim, toLower, len, startsWith, substring, replace, words, join } from "std/str"
+import { round } from "std/math"
+import { textOr, dateLabel, invalid, strings } from "../records"
+import { needsMember, itemActionable } from "./transfer"
+
+export func identity(address: string, input: string, current: string) string {
+    name := trim(address)
+    if !email(name) { return invalid("Enter the email address the person signed in with.") }
+    existing := strings(readJson(current).list())
+    var aliases: string[] = []
+    for raw in concat(existing,words(replace(input,","," "))) {
+        lower := toLower(trim(raw))
+        value := startsWith(lower,"@") ? substring(lower,1,len(lower)) : lower
+        if len(value) >= 2 && value != toLower(name) && !includes(aliases,value) {
+            if len(value) > 200 { return invalid("An alias may be at most 200 characters.") }
+            aliases.push(value)
+        }
+    }
+    if aliases.length > 20 { return invalid("List at most 20 aliases.") }
+    if current == "" { return Json { email: name, aliases }.encode() }
+    if existing.length == aliases.length { return Json { unchanged: true }.encode() }
+    return Json { aliases }.encode()
+}
+
+func bar(resolved: number, total: number) Json {
+    return Json { label: "" + resolved + " of " + total, percent: total == 0 ? 100 : round(100*resolved/total) }
+}
+
+func summary(item: Json) Json {
+    states := Json { open: "In progress", completed: "Completed", canceled: "Canceled" }
+    status := states.text(item.text("status"))
+    by := item.get("startedByName")
+    directory := item.text("source") == "directory"
+    starter := directory ? textOr(item.text("sourceDetail"),"the directory") : by.asText()
+    name := item.text("name")
+    address := item.text("email")
+    started := dateLabel(item.text("createdAt"),"date")
+    info := (name == "" ? "" : address + " · ") + status + (starter == "" ? "" : " · Started by " + starter) + " · " + started
+    p := item.get("progress")
+    return Json {
+        id: item.get("id"), name: textOr(name,address), email: address, subtitle: name == "" ? "" : address,
+        status, by, directory, started, info, progress: bar(p.num("resolved"),p.num("total"))
+    }
+}
+
+func actionList(ids: string[]) Json[] {
+    labels := Json {
+        revoke: "Revoke", remove: "Remove", "remove-seat": "Remove seat", "remove-member": "Remove from organization",
+        "revoke-api-key": "Revoke key", "delete-ssh-key": "Delete key", "transfer-ownership": "Transfer ownership",
+        "reassign-on-call": "Reassign", "remove-from-rotation": "Remove from rotation", "cancel-cover": "Cancel cover",
+        "cancel-lease": "Cancel lease", "revoke-jit": "Revoke grant"
+    }
+    var actions: Json[] = []
+    for id in ids {
+        if labels.get(id).exists() {
+            actions.push(Json { id, label: labels.text(id), transfer: needsMember(id) })
+        }
+    }
+    return actions
+}
+
+func caption(values: string[]) string {
+    var out: string[] = []
+    for text in values { if text != "" { out.push(text) } }
+    return join(out," · ")
+}
+
+func checklistRow(item: Json, closed: bool) Json {
+    kinds := Json {
+        member: "Organization membership", "api-key": "API key", "ssh-key": "SSH key", principal: "Principal", seat: "Seat",
+        resource: "Resource", "on-call": "Rotation", "on-call-cover": "Cover", lease: "Lease", "jit-grant": "Just-in-time grant"
+    }
+    labels := Json { done: "Done", skipped: "Skipped", gone: "No longer found" }
+    status := item.text("status")
+    state := item.text("matchState")
+    level := item.text("confidence")
+    actionable := !closed && itemActionable(item)
+    var actions: Json[] = []
+    if actionable { actions = actionList(strings(item.rows("actions"))) }
+    place := caption([item.text("providerName"),item.text("accountName")])
+    resolution := labels.get(status).exists() ? caption([labels.text(status),item.text("resolvedByName"),dateLabel(item.text("resolvedAt"),"date")]) : ""
+    confidence := level == "possible" ? (state == "confirmed" ? "Confirmed" : "Possible") : level == "exact" ? "Exact" : "Alias"
+    return Json {
+        id: item.get("id"), title: item.get("title"), kind: kinds.get(item.text("kind")), displayName: item.get("title"),
+        resourceId: item.get("resourceId"), accountId: item.get("accountId"), resourceTypeId: item.get("resourceTypeId"), pluginId: item.get("pluginId"),
+        place, detail: caption([place,item.text("detail")]), confidence, reason: item.get("matchReason"),
+        failure: status == "failed" ? item.text("lastError") : "", resolution,
+        confirm: !closed && state == "unconfirmed" && status == "open", actionable,
+        reopen: !closed && (status == "done" || status == "skipped"), actions
+    }
+}
+
+func updatedSource(data: Json, update: Json) Json {
+    id := update.text("id")
+    var found = false
+    var items: Json[] = []
+    for entry in data.rows("items") {
+        if id != "" && entry.text("id") == id {
+            found = true
+            items.push(update)
+        } else { items.push(entry) }
+    }
+    if !found { return Json { error: "The checklist changed. Rescan to update it." } }
+    return data.set("items",items)
+}
+
+export func present(action: string, raw: string, item: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    if action == "list" {
+        if data.get("offboardings").kind() != "array" { return invalid("Could not read the offboarding list.") }
+        return Json { items: map(data.rows("offboardings"),(entry: Json) => summary(entry)) }.encode()
+    }
+    source := action == "replace" ? updatedSource(data,readJson(item)) : data
+    if source.text("error") != "" { return source.encode() }
+    if source.get("items").kind() != "array" { return invalid("Could not read this checklist.") }
+    closed := source.text("status") != "open"
+    sets := Json {
+        Infrawrench: ["member","api-key","ssh-key"], "Cloud access": ["principal"], "Paid seats": ["seat"],
+        Resources: ["resource"], "On-call": ["on-call","on-call-cover"], "Leases and grants": ["lease","jit-grant"]
+    }
+    var rejected: Json[] = []
+    var visible: Json[] = []
+    var unconfirmed = 0
+    var resolved = 0
+    for entry in source.rows("items") {
+        state := entry.text("matchState")
+        if state == "rejected" { rejected.push(checklistRow(entry,closed)) }
+        else {
+            visible.push(entry)
+            if includes(["done","skipped","gone"],entry.text("status")) { resolved++ }
+            if state == "unconfirmed" && entry.text("status") == "open" { unconfirmed++ }
+        }
+    }
+    var groups: Json[] = []
+    for title in sets.keys() {
+        var rows: Json[] = []
+        kinds := strings(sets.rows(title))
+        for entry in visible { if includes(kinds,entry.text("kind")) { rows.push(checklistRow(entry,closed)) } }
+        if rows.length > 0 { groups.push(Json { title, items: rows }) }
+    }
+    return summary(source).merge(Json {
+        closed, truncated: source.get("scanTruncated"), aliases: source.get("aliases"), unconfirmed,
+        progress: bar(resolved,visible.length), source, rejected, groups
+    }).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertJsonEq } from "std/testing"
+
+    [test]
+    func offboarding_aliases_drop_address_duplicates_and_unchanged_submissions() {
+        assert(readJson(identity("not-a-mail", "", "")).text("error") != "")
+        assertJsonEq(
+            readJson(identity("me@example.org", "me@example.org, Ops   ops", "")),
+            Json { email: "me@example.org", aliases: ["ops"] }
+        )
+        assertJsonEq(
+            readJson(identity("me@example.org", "OPS", "[\"ops\"]")),
+            Json { unchanged: true }
+        )
+    }
+}

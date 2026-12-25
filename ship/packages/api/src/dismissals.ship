@@ -1,0 +1,43 @@
+// Findings somebody has looked at and accepted. Security findings and access
+// reviews share one store.
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { SqlDb, sqlExec } from "std/sql"
+import { uuid } from "std/crypto"
+import { timeOrNull } from "./auth"
+import { Found, findRow, rowsOrLog } from "./found"
+import { orNull } from "./inventory"
+
+const LISTED = "SELECT d.id, d.organization_id, d.resource_id, d.rule_id, d.reason, d.updated_at, u.display_name, u.email FROM posture_dismissals d LEFT JOIN users u ON u.id = d.dismissed_by WHERE d.organization_id = $1"
+
+func shown(row: Json) Json {
+    return Json { resourceId: row.get("resource_id"), ruleId: row.get("rule_id"), dismissedAt: timeOrNull(row, "updated_at"), dismissedBy: orNull(row.text("display_name") != "" ? row.text("display_name") : row.text("email")), reason: row.get("reason") }
+}
+
+// By resource, a newline, and rule.
+export func dismissalsOf(db: SqlDb, orgId: string) Dict<Json> {
+    out := dict<Json>()
+    for row in rowsOrLog(db, "[dismissals]", LISTED, [jsonValue(orgId)]) { out.put(row.text("resource_id") + "\n" + row.text("rule_id"), shown(row).merge(Json { id: row.get("id"), organizationId: row.get("organization_id") })) }
+    return out
+}
+
+// The stored dismissal, or a problem.
+export func dismissFinding(db: SqlDb, orgId: string, resourceId: string, ruleId: string, reason: Json, userId: string, at: string) Found {
+    key := [jsonValue(orgId), jsonValue(resourceId), jsonValue(ruleId)]
+    problem := match sqlExec(
+        db,
+        "INSERT INTO posture_dismissals (organization_id, resource_id, rule_id, id, reason, dismissed_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (organization_id, resource_id, rule_id) DO UPDATE SET reason = excluded.reason, dismissed_by = excluded.dismissed_by, updated_at = excluded.updated_at",
+        [key[0], key[1], key[2], jsonValue(uuid()), reason, orNull(userId), jsonValue(at), jsonValue(at)]
+    ) {
+        ok(_) => "",
+        err(e) => e.message,
+    }
+    if problem != "" { return Found { row: Json {}, problem } }
+    found := findRow(db, LISTED + " AND d.resource_id = $2 AND d.rule_id = $3", key)
+    return Found { row: shown(found.row), problem: found.problem }
+}
+
+// Whether there was one to take back.
+export func restoreFinding(db: SqlDb, orgId: string, resourceId: string, ruleId: string) bool {
+    return findRow(db, "DELETE FROM posture_dismissals WHERE organization_id = $1 AND resource_id = $2 AND rule_id = $3 RETURNING id", [jsonValue(orgId), jsonValue(resourceId), jsonValue(ruleId)]).row.text("id") != ""
+}

@@ -1,0 +1,316 @@
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { trim, split, join, substring, replace } from "std/str"
+import { finite } from "std/math"
+import { findMatches } from "std/regex"
+import { dict } from "std/collections"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc, isPermissionGapResult } from "./api"
+import { vendorName } from "./inventory"
+import { regionIdForLabel } from "./regions"
+
+const DAY_MS = 86400000
+const MAX_DAY_BILL_PAGES = 1000
+export func billingConsoleUrl() string { return "https://usercenter2-intl.aliyun.com/billing" }
+export func ramConsoleUrl() string { return "https://ram.console.alibabacloud.com/users" }
+
+func dateRangeDays(dateRange: Json) string[] {
+    var out: string[] = []
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    if fromDate == "" || toDate == "" { return out }
+    var t = isoMillis(fromDate + "T00:00:00Z")
+    end := isoMillis(toDate + "T00:00:00Z")
+    if !finite(t) || !finite(end) { return out }
+    for t <= end {
+        out.push(substring(isoFromMillis(t), 0, 10))
+        t = t + DAY_MS
+    }
+    return out
+}
+
+// `key:env value:prod; key:team value:core` -> `{ env: "prod", team: "core" }`.
+export func parseBillTags(tag: string) Json {
+    var out = Json {}
+    if tag == "" { return out }
+    for part in split(tag, ";") {
+        matches := findMatches("key:\\s*(.*?)\\s+value:\\s*(.*)$", "", trim(part)).list()
+        if matches.length > 0 {
+            groups := matches[0].list()
+            if groups.length >= 3 && groups[1].asText() != "" {
+                out = out.set(groups[1].asText(), jsonValue(groups[2].asText()))
+            }
+        }
+    }
+    return out
+}
+
+func chargeTypeOf(item: string) string {
+    if item == "Refund" { return "refund" }
+    if item == "Adjustment" { return "adjustment" }
+    return ""
+}
+
+func parseNum(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) { return val }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        parsed := readJson(trim(val.asText()))
+        if parsed.kind() == "number" && finite(parsed.asNum()) { return parsed }
+    }
+    return jsonValue(null)
+}
+
+export func fetchDayBill(apiCfg: Json, httpService: HttpHostServices, day: string) Json {
+    var items: Json[] = []
+    var token = ""
+    var page = 0
+    for page < MAX_DAY_BILL_PAGES {
+        var params = Json {
+            BillingCycle: substring(day, 0, 7),
+            BillingDate: day,
+            Granularity: "DAILY",
+            IsHideZeroCharge: true,
+            MaxResults: 300
+        }
+        if token != "" {
+            params = params.set("NextToken", jsonValue(token))
+        }
+        res := aliRpc(apiCfg, httpService, "bss", "", "DescribeInstanceBill", params, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data").get("Data")
+        if !(data.kind() == "object" && !data.get("Items").exists() && data.num("TotalCount") == 0) {
+            checked := requireListPage(data.kind() == "object" ? data : Json {}, vendorName(), "DescribeInstanceBill", "Items")
+            if !checked.flag("ok") {
+                return Json { ok: false, error: checked.text("error") }
+            }
+            for item in checked.rows("items") {
+                items.push(item)
+            }
+        }
+        token = data.kind() == "object" ? data.text("NextToken") : ""
+        if token == "" {
+            return Json { ok: true, items }
+        }
+        page = page + 1
+    }
+    trunc := listTruncatedError(vendorName(), "DescribeInstanceBill", items.length, MAX_DAY_BILL_PAGES, 0)
+    return Json { ok: false, error: trunc.errorMessage() }
+}
+
+export func billToRows(day: string, items: Json[]) Json[] {
+    rows := dict<Json>()
+    var order: string[] = []
+    for it in items {
+        amtVal := parseNum(it.get("PretaxAmount"))
+        amt := amtVal.kind() == "number" ? amtVal.asNum() : 0
+        if it.get("PretaxAmount").exists() && amtVal.kind() != "number" { continue }
+
+        var service = it.text("ProductName")
+        if service == "" { service = it.text("ProductCode") }
+        if service == "" { service = "Other" }
+
+        rawRegion := it.text("Region")
+        region := rawRegion != "" ? regionIdForLabel(rawRegion) : ""
+        rawId := it.text("InstanceID")
+        resourceId := rawId != "" ? (region != "" ? region + "/" + rawId : rawId) : ""
+        currency := it.text("Currency") != "" ? it.text("Currency") : "USD"
+        chargeType := chargeTypeOf(it.text("Item"))
+
+        var tags = parseBillTags(it.text("Tag"))
+        if it.text("BillingItem") != "" { tags = tags.set("billingItem", jsonValue(it.text("BillingItem"))) }
+        if it.text("SubscriptionType") != "" { tags = tags.set("subscriptionType", jsonValue(it.text("SubscriptionType"))) }
+        if it.text("ResourceGroup") != "" { tags = tags.set("resourceGroup", jsonValue(it.text("ResourceGroup"))) }
+        if it.text("ProductDetail") != "" && it.text("ProductDetail") != service {
+            tags = tags.set("productDetail", jsonValue(it.text("ProductDetail")))
+        }
+
+        key := join([service, region, resourceId, currency, chargeType, tags.encode()], "\u0000")
+        usageVal := it.get("Usage").exists() && it.text("Usage") != "" ? parseNum(it.get("Usage")) : jsonValue(null)
+        grossVal := it.get("PretaxGrossAmount").exists() ? parseNum(it.get("PretaxGrossAmount")) : jsonValue(amt)
+
+        if rows.has(key) {
+            var existing = rows.getOr(key, Json {})
+            existing = existing.set("amount", jsonValue(existing.num("amount") + amt))
+            if existing.get("listAmount").kind() == "number" && grossVal.kind() == "number" {
+                existing = existing.set("listAmount", jsonValue(existing.num("listAmount") + grossVal.asNum()))
+            }
+            if usageVal.kind() == "number" && existing.get("usageAmount").kind() == "number" {
+                existing = existing.set("usageAmount", jsonValue(existing.num("usageAmount") + usageVal.asNum()))
+            }
+            rows.put(key, existing)
+            continue
+        }
+
+        var row = Json {
+            date: day,
+            service,
+            currency,
+            amount: amt
+        }
+        if region != "" { row = row.set("region", jsonValue(region)) }
+        if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+        if tags.keys().length > 0 { row = row.set("tags", tags) }
+        if grossVal.kind() == "number" { row = row.set("listAmount", grossVal) }
+        if usageVal.kind() == "number" { row = row.set("usageAmount", usageVal) }
+        if it.text("UsageUnit") != "" { row = row.set("usageUnit", jsonValue(it.text("UsageUnit"))) }
+        if chargeType != "" { row = row.set("chargeType", jsonValue(chargeType)) }
+
+        rows.put(key, row)
+        order.push(key)
+    }
+
+    var out: Json[] = []
+    for k in order {
+        out.push(rows.getOr(k, Json {}))
+    }
+    return out
+}
+
+export func fetchCostData(apiCfg: Json, httpService: HttpHostServices, dateRange: Json) Json {
+    var out: Json[] = []
+    for day in dateRangeDays(dateRange) {
+        dayRes := fetchDayBill(apiCfg, httpService, day)
+        if !dayRes.flag("ok") {
+            if isPermissionGapResult(dayRes) {
+                return Json {
+                    ok: false,
+                    isCostSetupError: true,
+                    helpLink: Json { label: "Open RAM users", url: ramConsoleUrl() },
+                    error: "This AccessKey cannot read bills. Attach the AliyunBSSReadOnlyAccess policy to its RAM user."
+                }
+            }
+            return dayRes
+        }
+        for row in billToRows(day, dayRes.rows("items")) {
+            out.push(row)
+        }
+    }
+    return Json { ok: true, rows: out }
+}
+
+// Strings like "1,234.56" or "-12.00".
+export func parseMoney(val: string) number {
+    if val == "" { return 0 }
+    clean := replace(trim(val), ",", "")
+    parsed := readJson(clean)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed.asNum()
+    }
+    return 0
+}
+
+export func fetchBalance(apiCfg: Json, httpService: HttpHostServices) Json {
+    res := aliRpc(apiCfg, httpService, "bss", "", "QueryAccountBalance", Json {}, false)
+    if !res.flag("ok") {
+        if isPermissionGapResult(res) {
+            return Json {
+                ok: false,
+                isCreditAccessError: true,
+                helpLink: Json { label: "Open RAM users", url: ramConsoleUrl() },
+                error: "This AccessKey cannot read the account balance. Attach AliyunBSSReadOnlyAccess to its RAM user."
+            }
+        }
+        return res
+    }
+    data := res.get("data").get("Data")
+    if data.kind() != "object" {
+        return Json { ok: true, balances: [] }
+    }
+    currency := data.text("Currency") != "" ? data.text("Currency") : "USD"
+    return Json {
+        ok: true,
+        balances: [
+            Json {
+                key: "balance",
+                label: "Account balance",
+                remaining: parseMoney(data.text("AvailableAmount")),
+                currency
+            }
+        ]
+    }
+}
+
+export func monthToDate(apiCfg: Json, httpService: HttpHostServices, nowMs: number) Json {
+    ms := nowMs > 0 ? nowMs : now()
+    cycle := substring(isoFromMillis(ms), 0, 7)
+    res := aliRpc(apiCfg, httpService, "bss", "", "QueryBillOverview", Json { BillingCycle: cycle }, false)
+    if !res.flag("ok") { return res }
+    data := res.get("data").get("Data")
+    itemsObj := data.kind() == "object" ? data.get("Items") : Json {}
+    var spent = 0
+    var gross = 0
+    var currency = "USD"
+    if itemsObj.kind() == "object" {
+        for item in itemsObj.rows("Item") {
+            sVal := parseNum(item.get("PretaxAmount"))
+            if sVal.kind() == "number" { spent = spent + sVal.asNum() }
+            gVal := parseNum(item.get("PretaxGrossAmount"))
+            if gVal.kind() == "number" { gross = gross + gVal.asNum() }
+            if item.text("Currency") != "" { currency = item.text("Currency") }
+        }
+    }
+    return Json { ok: true, summary: Json { currency, spent, gross } }
+}
+
+export func fetchQuotas(apiCfg: Json, httpService: HttpHostServices, region: string) Json {
+    var out: Json[] = []
+    products := ["ecs", "vpc"]
+    for product in products {
+        var token = ""
+        var page = 0
+        for page < 5 {
+            var params = Json {
+                ProductCode: product,
+                MaxResults: 100,
+                Dimensions: [Json { Key: "regionId", Value: region }]
+            }
+            if token != "" {
+                params = params.set("NextToken", jsonValue(token))
+            }
+            res := aliRpc(apiCfg, httpService, "quotas", "", "ListProductQuotas", params, true)
+            if !res.flag("ok") {
+                if isPermissionGapResult(res) {
+                    return Json {
+                        ok: false,
+                        isQuotaAccessError: true,
+                        helpLink: Json { label: "Open RAM users", url: ramConsoleUrl() },
+                        error: "This AccessKey cannot read Quota Center. Attach the AliyunQuotasReadOnlyAccess policy to its RAM user."
+                    }
+                }
+                return res
+            }
+            data := res.get("data")
+            for q in data.rows("Quotas") {
+                code := q.text("QuotaActionCode")
+                if code == "" || !q.flag("Consumable") { continue }
+                limitVal := parseNum(q.get("TotalQuota"))
+                usedVal := parseNum(q.get("TotalUsage"))
+                if limitVal.kind() != "number" || limitVal.asNum() <= 0 || usedVal.kind() != "number" {
+                    continue
+                }
+                qName := q.text("QuotaName") != "" ? q.text("QuotaName") : code
+                var entry = Json {
+                    id: product + "/" + code + "/" + region,
+                    service: product,
+                    name: qName,
+                    region,
+                    limit: limitVal.asNum(),
+                    used: usedVal.asNum()
+                }
+                unit := q.text("QuotaUnit")
+                if unit != "" && unit != "AMOUNT" {
+                    entry = entry.set("unit", jsonValue(unit))
+                }
+                if q.get("Adjustable").kind() == "boolean" {
+                    entry = entry.set("adjustable", q.get("Adjustable"))
+                }
+                out.push(entry)
+            }
+            token = data.text("NextToken")
+            if token == "" { break }
+            page = page + 1
+        }
+    }
+    return Json { ok: true, quotas: out }
+}

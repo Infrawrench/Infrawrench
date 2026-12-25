@@ -1,0 +1,91 @@
+import { deleteDashboardWidgetSmart } from "@infrawrench/ship-ui-core/dashboards"
+import { jsonArrayItems, jsonField, jsonSubArray, jsonQuote, jsonSet } from "std/json"
+import { orgRequest } from "../organization"
+import { itemBy } from "../services/form"
+import { saveWidget } from "../dashboard/WidgetApi"
+import { reportButtonStyle, reportLinkStyle } from "./model"
+
+func changePlacement(org: string, token: string, row: string, dashboard: string, widget: string, canvas: bool) string {
+    kind := canvas ? "cost_canvas" : "cost_report"
+    if widget != "" {
+        status := deleteDashboardWidgetSmart(org,token,dashboard,kind,widget)
+        return status == "ok" ? "" : status
+    }
+    config := jsonSet("{\"version\":1}",canvas ? "canvasId" : "reportId",jsonQuote(jsonField(row,"id")))
+    return saveWidget(org,token,dashboard,"",kind,jsonField(row,"name"),config)
+}
+
+func PlacementRow(dashboard: string, report: string, busy: bool, change: (dashboard: string, widget: string) => void) {
+    id := jsonField(dashboard,"id")
+    placement := itemBy(jsonSubArray(report,"placements"),"dashboardId",id)
+    return (
+        <div class="flex items-center gap-3 py-1 shrink-0">
+            <span class="flex-1 truncate text-sm text-on-surface">{jsonField(dashboard,"name")}</span>
+            <button class={reportLinkStyle() + (placement == "" ? " text-on-surface-secondary hover:text-on-surface" : " hover:text-danger")}
+                disabled={busy} onClick={() => { change(id,jsonField(placement,"widgetId")) }}>{placement == "" ? "Add" : "Remove"}</button>
+        </div>
+    )
+}
+
+export func PlacementDialog(org: string, token: string, instance: string, row: string, canvas: bool, changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    var loaded = ""
+    var boards = ""
+    var current = ""
+    var issue = ""
+    var busy = false
+    var revision = 0
+    if loaded != instance {
+        loaded = instance
+        boards = ""
+        issue = ""
+        busy = false
+        current = row
+        revision = 0
+        spawn (() => {
+            list := orgRequest(org,token,"GET","/dashboards","")
+            if loaded != instance { return }
+            boards = list
+            issue = jsonField(list,"error")
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={canvas ? "Dashboards showing " + jsonField(row,"name") : "Show on a dashboard"} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish(revision > 0 ? "placed" : "cancel","") } }} />
+            <div class="relative w-[420px] p-6 bg-surface-raised border border-border-strong rounded-xl shadow-2xl flex flex-col">
+                <span role="heading" class="text-base font-semibold text-on-surface mb-1">{canvas ? "Pin to a dashboard" : "Show on a dashboard"}</span>
+                <span class="text-xs text-on-surface-faint whitespace-normal mb-4">{canvas ? "Removing a card leaves the canvas intact; editing the canvas updates every card." : "Removing a card leaves the report intact; editing the report updates every card."}</span>
+                {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal mb-3">{issue}</span>) : null}
+                {boards == "" ? (<span role="status" class="text-sm text-on-surface-faint">Loading dashboards…</span>) : null}
+                <div class="flex flex-col gap-1 max-h-72 overflow-y-auto">
+                    {jsonArrayItems(boards).map((dashboard) => (
+                        <PlacementRow dashboard={dashboard} report={current} busy={busy} change={(id: string, widget: string) => {
+                            if busy { return }
+                            busy = true
+                            issue = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                problem := changePlacement(org,token,row,id,widget,canvas)
+                                if loaded != instance { return }
+                                if problem == "" {
+                                    revision = revision + 1
+                                    reports := orgRequest(org,token,"GET",canvas ? "/cost-canvases" : "/cost-reports","")
+                                    if loaded != instance { return }
+                                    updated := itemBy(jsonArrayItems(reports),"id",jsonField(row,"id"))
+                                    if updated != "" { current = updated } else {
+                                        issue = "The placement changed. Reopen the dashboard picker to load the latest list."
+                                        boards = "[]"
+                                    }
+                                } else { issue = problem }
+                                busy = false
+                                changeBusy(false)
+                            })()
+                        }} />
+                    ))}
+                </div>
+                <div class="flex justify-end mt-4">
+                    <button class={reportButtonStyle()} disabled={busy} onClick={() => { finish(revision > 0 ? "placed" : "cancel","") }}>Done</button>
+                </div>
+            </div>
+        </div>
+    )
+}

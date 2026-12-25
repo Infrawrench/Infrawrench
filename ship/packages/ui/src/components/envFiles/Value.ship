@@ -1,0 +1,70 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { itemBy } from "../services/form"
+import { field, event } from "./model"
+import { inputClass, quiet } from "./styles"
+
+func Secret(row: string, index: number, value: string, secrets: string, create: bool, busy: bool, change: (v: string) => void, send: (command: string) => void) {
+    items := jsonSubArray("{\"secrets\":" + secrets + "}","secrets")
+    if secrets == "" || jsonField(row,"typed") == "true" {
+        return (
+            <div class="flex items-center gap-2">
+                <input class={inputClass() + " font-mono flex-1 min-w-0"} id={"env-files-typed-" + index} value={value} disabled={busy}
+                    spellCheck="false" ariaLabel="Secret name" onInput={change} />
+                {secrets != "" ? (
+                    <button class={quiet()} disabled={busy} onClick={() => { send(event("list",index,jsonField(row,"templated") == "true" ? "" : value)) }}>Pick from list</button>
+                ) : null}
+            </div>
+        )
+    }
+    return (
+        <select id={"env-files-secret-" + index} ariaLabel="Secret" class={inputClass() + " h-[33px]"} value={value} disabled={busy}
+            onChange={(v: string) => {
+                if v == ":new" {
+                    if create { send(event("new-secret",index,jsonField(row,"key"))) }
+                } else if v == ":type" { send(event("type",index,"")) } else { send(event("secret",index,v)) }
+            }}>
+            <option value="">{items.length == 0 ? "No secrets yet" : "Pick a secret…"}</option>
+            {value != "" && itemBy(items,"name",value) == "" ? (<option value={value}>{value + " (missing)"}</option>) : null}
+            {items.map((secret) => (
+                <option value={jsonField(secret,"name")}>{jsonField(secret,"name") + (jsonField(secret,"hasValue") == "true" ? "" : " (no value)")}</option>
+            ))}
+            <option value=":type">Type a name…</option>
+            {create ? (<option value=":new">New secret…</option>) : null}
+        </select>
+    )
+}
+
+func Resource(row: string, index: number, value: string, busy: bool, change: (v: string) => void, send: (command: string) => void) {
+    picked := jsonField(row,"picked") == "true"
+    pinned := jsonField(row,"pinned") == "true"
+    return (
+        <div class="flex flex-col gap-1">
+            <div class="flex items-center gap-2">
+                <button class={inputClass() + " flex-1 min-w-0 truncate text-left"} disabled={busy}
+                    onClick={() => { send(event("resource",index,pinned && picked ? "pin" : "")) }}>
+                    {picked ? jsonField(row,"summary") : "Pick a resource output…"}
+                </button>
+                {picked ? (
+                    <button class={quiet()} disabled={busy || jsonField(row,"canToggle") != "true"} title={pinned ? "Find by name" : "Pin by id"}
+                        onClick={() => { send(event("toggle",index,"")) }}>{pinned ? "By id" : "By name"}</button>
+                ) : null}
+            </div>
+            {picked && !pinned ? (
+                <input id={"env-files-resource-" + index} class={inputClass() + " font-mono text-xs"} ariaLabel="Resource name"
+                    disabled={busy} value={value} spellCheck="false" onInput={change} />
+            ) : null}
+        </div>
+    )
+}
+
+export func Value(row: string, index: number, edits: string, secrets: string, create: bool, busy: bool, change: (v: string) => void, send: (command: string) => void) {
+    value := field(edits,"value-" + index,jsonField(row,"value"))
+    kind := jsonField(row,"kind")
+    if kind == "secret" {
+        return <Secret row={row} index={index} value={value} secrets={secrets} create={create} busy={busy} change={change} send={send} />
+    }
+    if kind == "resource" {
+        return <Resource row={row} index={index} value={value} busy={busy} change={change} send={send} />
+    }
+    return <input class={inputClass() + " font-mono"} id={"env-files-literal-" + index} ariaLabel="Value" value={value} disabled={busy} spellCheck="false" onInput={change} />
+}

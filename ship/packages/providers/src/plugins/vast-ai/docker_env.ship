@@ -1,0 +1,100 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, indexOf, substring, len, startsWith, replace, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+
+func quoteDockerValue(v: string) string {
+    if testPattern("^[A-Za-z0-9_./:@%+,=-]*$", "", v) {
+        return v
+    }
+    var out = replace(v, "\\", "\\\\")
+    out = replace(out, "\"", "\\\"")
+    out = replace(out, "$", "\\$")
+    out = replace(out, "`", "\\`")
+    return "\"" + out + "\""
+}
+
+export func buildDockerFlags(envText: string, portsText: string) string {
+    var parts: string[] = []
+    normEnv := replace(envText, "\r\n", "\n")
+    for raw in split(normEnv, "\n") {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        eq := indexOf(line, "=")
+        if eq <= 0 { continue }
+        key := trim(substring(line, 0, eq))
+        if !testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) { continue }
+        val := substring(line, eq + 1, len(line))
+        parts.push("-e " + key + "=" + quoteDockerValue(val))
+    }
+    portTokens := findMatches("[^,\\s]+", "", portsText).list()
+    for tok in portTokens {
+        tParts := tok.list()
+        if tParts.length == 0 { continue }
+        rawPort := trim(tParts[0].asText())
+        m := findMatches("^(\\d{1,5})(?:/(tcp|udp))?$", "i", rawPort).list()
+        if m.length == 0 { continue }
+        caps := m[0].list()
+        if caps.length < 2 { continue }
+        portNum := caps[1].asText()
+        proto := caps.length > 2 && caps[2].kind() == "string" && caps[2].asText() != "" ? "/" + toLower(caps[2].asText()) : ""
+        parts.push("-p " + portNum + ":" + portNum + proto)
+    }
+    return join(parts, " ")
+}
+
+export func envKeysOf(flags: string) string[] {
+    var keys: string[] = []
+    matches := findMatches("(?:^|\\s)-e\\s+[\"']?([A-Za-z_][A-Za-z0-9_]*)=", "", flags).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length < 2 { continue }
+        k := caps[1].asText()
+        if k != "" && !includes(keys, k) {
+            keys.push(k)
+        }
+    }
+    return sorted(keys, (a: string, b: string) => compareText(a, b))
+}
+
+export func portsOf(flags: string) string[] {
+    var ports: string[] = []
+    matches := findMatches("(?:^|\\s)-p\\s+(?:\\d+:)?(\\d+)(/(?:tcp|udp))?", "", flags).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length < 2 { continue }
+        portNum := caps[1].asText()
+        proto := caps.length > 2 && caps[2].kind() == "string" ? caps[2].asText() : ""
+        ports.push(portNum + proto)
+    }
+    return ports
+}
+
+export func buildEnvObject(envText: string, portsText: string) Json {
+    var out = Json {}
+    normEnv := replace(envText, "\r\n", "\n")
+    for raw in split(normEnv, "\n") {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        eq := indexOf(line, "=")
+        if eq <= 0 { continue }
+        key := trim(substring(line, 0, eq))
+        if testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) {
+            out = out.set(key, jsonValue(substring(line, eq + 1, len(line))))
+        }
+    }
+    portTokens := findMatches("[^,\\s]+", "", portsText).list()
+    for tok in portTokens {
+        tParts := tok.list()
+        if tParts.length == 0 { continue }
+        rawPort := trim(tParts[0].asText())
+        m := findMatches("^(\\d{1,5})(?:/(tcp|udp))?$", "i", rawPort).list()
+        if m.length == 0 { continue }
+        caps := m[0].list()
+        if caps.length < 2 { continue }
+        portNum := caps[1].asText()
+        proto := caps.length > 2 && caps[2].kind() == "string" && caps[2].asText() != "" ? "/" + toLower(caps[2].asText()) : ""
+        out = out.set("-p " + portNum + ":" + portNum + proto, jsonValue("1"))
+    }
+    return out
+}

@@ -1,0 +1,1854 @@
+import { firstOf, flagIssue, listIssue, objectIssue, textIssue, wholeIssue } from "../first_issue"
+import { Tunnel, TunnelTo, closeAccountTunnels, closeTunnel, openTunnel, savedTunnel, tunnelsOf } from "../tunnels"
+import { isTrue, planOf } from "../team"
+import { gunzip } from "std/archive"
+import { eprintln } from "std/io"
+import { bastionConnected, dropBastion } from "../bastion"
+import { Found, broken, findRow, findRows, refusal, rowsOrLog } from "../found"
+import { sharedConsolesRoutes } from "./shared_consoles"
+import { Target, runCommand } from "../remote"
+import { clientOf } from "../hosts"
+import { Accepted, acceptCredentials, freshCredentials } from "../provider_oauth"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { sshTargetOf, SshTarget } from "../ssh_targets"
+import { freezeRefusal } from "../freezes"
+import { HttpReply, httpJson, httpText } from "std/http"
+import { sqlBegin, sqlCommit, sqlQuery, sqlQueryOne, sqlRollback, sqlTxExec } from "std/sql"
+import { encrypt, decrypt, buildAad, randomToken, uuid } from "std/crypto"
+import { fromBase64 } from "std/bytes"
+import { compareLabels } from "std/intl"
+import { inOrder } from "../ordered"
+import { generateEd25519, sshSign, fingerprint } from "std/ssh"
+import { jsonValue, readJson } from "std/json"
+import { trim, words, split, join, contains, replace, substring, containsOnly } from "std/str"
+import { finite, floor, parseNumber } from "std/math"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { includes, sorted } from "std/collections"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin, PluginClient, ClientReply, replyOk, replyJson, replyError } from "@infrawrench/ship-plugin-base/types"
+import { Domain, Principal, Route, RouteContext, jsonError, paramOf } from "../types"
+import { createdIso, updatedIso, nowUnix, newId, listDomainRecords, getDomainRecord, upsertDomainRecord, patchDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { currentMillis, isoAt, jsonColumn, keyedHash, recordAuditEvent, timeOrNull } from "../auth"
+
+// ============================================================================
+// Shared helpers for Wave 1 SSH & Connect domains
+// ============================================================================
+
+const FREE_ACCOUNTS = 3
+const MAX_SIGN_DATA_BYTES = 16384
+const DEFAULT_INVITE_TTL_MINUTES = 15
+
+func resolvePlugin(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        p := ctx.services.plugins
+        if p.has(pluginId) {
+            return p.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func isOrgAdminPrincipal(principal: Principal) bool {
+    if principal.role == "owner" || principal.role == "admin" {
+        return true
+    }
+    return includes(principal.permissions, "*") || includes(principal.permissions, "org:write")
+}
+
+func shellQuote(value: string) string {
+    return "'" + replace(value, "'", "'\"'\"'") + "'"
+}
+
+func validateEgressHost(host: string) string {
+    cleaned := trim(host)
+    if cleaned == "" { return "Host is required" }
+    return dialAddress("Host", cleaned).problem
+}
+
+func snippetIssue(body: Json) string {
+    return firstOf([
+        objectIssue(body, ["name", "command", "description"]),
+        textIssue(body.get("name"), true, 1, 100),
+        textIssue(body.get("command"), true, 1, 4000),
+        textIssue(body.get("description"), false, 0, 500),
+    ])
+}
+
+func runIssue(body: Json) string {
+    first := firstOf([
+        objectIssue(body, ["command", "targets", "sshKeyId", "username", "concurrency"]),
+        textIssue(body.get("command"), true, 1, 4000),
+        listIssue(body.get("targets"), 1),
+    ])
+    if first != "" { return first }
+    for target in body.rows("targets") {
+        kind := target.get("kind")
+        issue := firstOf([
+            objectIssue(target, ["kind", "id"]),
+            !kind.exists() ? "Required" : (includes(["account", "resource"], kind.asText()) ? "" : "Invalid enum value. Expected 'account' | 'resource', received '" + kind.asText() + "'"),
+            textIssue(target.get("id"), true, 1, 0),
+        ])
+        if issue != "" { return issue }
+    }
+    return firstOf([textIssue(body.get("sshKeyId"), false, 0, 0), textIssue(body.get("username"), false, 0, 64), wholeIssue(body.get("concurrency"), 1, 16)])
+}
+
+func isAllowedSshKeyType(keyType: string) bool {
+    return includes([
+        "ssh-rsa",
+        "ssh-ed25519",
+        "ssh-dss",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com"
+    ], keyType)
+}
+
+func isAllowedSignAlgorithm(alg: string) bool {
+    return includes([
+        "ssh-ed25519",
+        "ssh-rsa",
+        "rsa-sha2-256",
+        "rsa-sha2-512",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521"
+    ], alg)
+}
+
+func algorithmMatchesKeyType(keyType: string, alg: string) bool {
+    if keyType == "ssh-ed25519" { return alg == "ssh-ed25519" }
+    if keyType == "ssh-rsa" { return alg == "ssh-rsa" || alg == "rsa-sha2-256" || alg == "rsa-sha2-512" }
+    if keyType == "ecdsa-sha2-nistp256" { return alg == "ecdsa-sha2-nistp256" }
+    if keyType == "ecdsa-sha2-nistp384" { return alg == "ecdsa-sha2-nistp384" }
+    if keyType == "ecdsa-sha2-nistp521" { return alg == "ecdsa-sha2-nistp521" }
+    return keyType == alg
+}
+
+func extractPublicKeyBlob(publicKey: string) string {
+    tokens := words(trim(publicKey))
+    if tokens.length < 2 { return "" }
+    return tokens[1]
+}
+
+func parseAndValidatePublicKey(raw: string) Json {
+    cleaned := trim(raw)
+    if cleaned == "" {
+        return Json { valid: false, message: "Public key is required" }
+    }
+    if contains(cleaned, "\n") || contains(cleaned, "\r") || contains(cleaned, "\0") {
+        return Json { valid: false, message: "Public key must be a single line" }
+    }
+    tokens := words(cleaned)
+    if tokens.length < 2 {
+        return Json { valid: false, message: "Invalid SSH public key format" }
+    }
+    keyType := tokens[0]
+    keyBlob := tokens[1]
+    if !isAllowedSshKeyType(keyType) {
+        return Json { valid: false, message: "Unsupported SSH key type: " + keyType }
+    }
+    fp := fingerprint(keyBlob)
+    if fp == "" {
+        return Json { valid: false, message: "Invalid SSH public key base64 payload" }
+    }
+    canonical := tokens.length > 2 ? keyType + " " + keyBlob + " " + tokens[2] : keyType + " " + keyBlob
+    return Json { valid: true, keyType, fingerprint: fp, publicKey: canonical }
+}
+
+func decryptAccountCredentials(ctx: RouteContext, accountId: string, ct: string, iv: string) Json {
+    if ct == "" { return Json {} }
+    if ctx.services.encryptionKey == "" { return Json {} }
+    aad := buildAad("account", accountId, "credentials")
+    return match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+        ok(plain) => readJson(plain),
+        err(_) => Json {},
+    }
+}
+
+func resolveSshKeyPrivate(ctx: RouteContext, orgId: string, sshKeyId: string, requireOwner: bool) Json {
+    rec := getDomainRecord(ctx.db, "ssh_keys", orgId, sshKeyId)
+    if rec.text("id") == "" {
+        return Json { found: false, status: 404, message: "SSH key not found" }
+    }
+    if requireOwner && rec.text("userId") != ctx.principal.userId {
+        return Json { found: false, status: 404, message: "SSH key not found" }
+    }
+    ct := rec.text("encryptedPrivateKey")
+    iv := rec.text("privateKeyIv")
+    if ct == "" || iv == "" {
+        return Json { found: false, status: 400, message: "SSH key has no private key data" }
+    }
+    if ctx.services.encryptionKey == "" {
+        return Json { found: false, status: 500, message: "Server encryption key not configured" }
+    }
+    aad := buildAad("sshKey", sshKeyId, "privateKey")
+    return match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+        ok(plain) => Json {
+            found: true,
+            status: 200,
+            privateKey: plain,
+            keyType: rec.text("keyType"),
+            name: rec.text("name")
+        },
+        err(_) => Json { found: false, status: 500, message: "Failed to decrypt SSH private key" },
+    }
+}
+
+func invokeClientCapability(client: PluginClient, capName: string, args: Json[]) ClientReply {
+    if client.capabilities == null {
+        return ClientReply.Err("Capability not supported: " + capName, 400)
+    }
+    caps := client.capabilities
+    if !caps.has(capName) {
+        return ClientReply.Err("Capability not supported: " + capName, 400)
+    }
+    capFn := caps.getOr(capName, (_a: Json[]) => ClientReply.Err("Capability not supported: " + capName, 400))
+    return capFn(args)
+}
+
+// A host that cannot be reached, or whose key nobody has accepted, has a
+// `problem` and no exit code.
+func runHostSshExec(ctx: RouteContext, command: string, opts: Json) Json {
+    ran := runCommand(ctx.services, opts.text("orgId"), Target {
+        host: opts.text("host"),
+        port: opts.num("port") > 0 ? opts.num("port") : 22,
+        user: opts.text("username"),
+        privateKey: opts.text("privateKey")
+    }, command, opts.text("stdin"))
+    return Json {
+        succeeded: ran.problem == "" && ran.code == 0,
+        problem: ran.problem,
+        code: ran.problem == "" ? ran.code : 1,
+        stdout: ran.stdout,
+        stderr: ran.problem != "" ? ran.problem : ran.stderr,
+        trust: ran.trust
+    }
+}
+
+func lookupUserDisplay(ctx: RouteContext, userId: string) Json {
+    if userId == "" { return Json { email: "", name: "" } }
+    return match sqlQueryOne(ctx.db, "SELECT email, COALESCE(display_name, '') AS name FROM users WHERE id = $1", [jsonValue(userId)]) {
+        ok(row) => {
+            if !row.present() { return Json { email: "", name: "" } }
+            email := row.text("email")
+            displayName := row.text("name") != "" ? row.text("name") : email
+            return Json { email, name: displayName }
+        },
+        err(_) => Json { email: "", name: "" },
+    }
+}
+
+func findResourceTypeSpec(plugin: Plugin, resourceTypeId: string) Json {
+    for rt in plugin.resourceTypes {
+        if rt.text("id") == resourceTypeId {
+            return rt
+        }
+    }
+    return Json {}
+}
+
+// ============================================================================
+// 1. SSH Keys (5 routes)
+// ============================================================================
+
+func sshKeysRoutes() Route[] {
+    return [
+        // GET /api/org/:orgId/ssh-keys -- List org SSH keys
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/ssh-keys",
+            auth: "org",
+            permission: "ssh-keys:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                records := inOrder(ctx.db, "ssh_keys", "created_at", "ssh_keys", orgId)
+                var items: Json[] = []
+                for rec in records {
+                    keyId := rec.text("id")
+                    var pubKey = rec.text("publicKey")
+                    encPub := rec.text("encryptedPublicKey")
+                    pubIv := rec.text("publicKeyIv")
+                    if encPub != "" && pubIv != "" && ctx.services.encryptionKey != "" {
+                        aad := buildAad("sshKey", keyId, "publicKey")
+                        pubKey = match decrypt(encPub, pubIv, ctx.services.encryptionKey, aad) {
+                            ok(plain) => plain,
+                            err(_) => pubKey,
+                        }
+                    }
+                    uid := rec.text("userId")
+                    userInfo := lookupUserDisplay(ctx, uid)
+                    ownerEmail := userInfo.text("email") != "" ? userInfo.text("email") : rec.text("ownerEmail")
+                    ownerName := userInfo.text("name") != "" ? userInfo.text("name") : (rec.text("ownerName") != "" ? rec.text("ownerName") : ownerEmail)
+                    fpVal := rec.text("fingerprint") != "" ? jsonValue(rec.text("fingerprint")) : jsonValue(null)
+                    items.push(Json {
+                        id: keyId,
+                        name: rec.text("name"),
+                        keyType: rec.text("keyType"),
+                        isImported: rec.flag("isImported"),
+                        fingerprint: fpVal,
+                        publicKey: pubKey,
+                        userId: uid,
+                        ownerEmail,
+                        ownerName,
+                        createdAt: createdIso(rec)
+                    })
+                }
+                return httpJson(200, jsonValue(items), Json {})
+            }
+        },
+        // POST /api/org/:orgId/ssh-keys -- Generate a new Ed25519 keypair (private key returned once)
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-keys",
+            auth: "org",
+            permission: "ssh-keys:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := trim(ctx.bodyJson.text("name"))
+                if name == "" {
+                    return jsonError(400, "Name is required")
+                }
+                if ctx.services.encryptionKey == "" {
+                    return jsonError(500, "Server encryption key not configured")
+                }
+                pairRes := generateEd25519(name)
+                var pubKey = ""
+                var privKey = ""
+                var genErr = ""
+                match pairRes {
+                    ok(pair) => {
+                        pubKey = trim(pair.publicKey)
+                        privKey = pair.privateKey
+                    },
+                    err(e) => {
+                        genErr = e.message
+                    },
+                }
+                if genErr != "" || pubKey == "" || privKey == "" {
+                    return jsonError(500, genErr != "" ? genErr : "Failed to generate SSH keypair")
+                }
+                keyId := uuid()
+                fp := fingerprint(extractPublicKeyBlob(pubKey))
+                encPubRes := encrypt(pubKey, ctx.services.encryptionKey, buildAad("sshKey", keyId, "publicKey"))
+                var pubCt = ""
+                var pubIv = ""
+                var encPubOk = false
+                match encPubRes {
+                    ok(p) => {
+                        pubCt = p.ciphertext
+                        pubIv = p.iv
+                        encPubOk = true
+                    },
+                    err(_) => {},
+                }
+                if !encPubOk { return jsonError(500, "Failed to encrypt public key") }
+
+                encPrivRes := encrypt(privKey, ctx.services.encryptionKey, buildAad("sshKey", keyId, "privateKey"))
+                var privCt = ""
+                var privIv = ""
+                var encPrivOk = false
+                match encPrivRes {
+                    ok(p) => {
+                        privCt = p.ciphertext
+                        privIv = p.iv
+                        encPrivOk = true
+                    },
+                    err(_) => {},
+                }
+                if !encPrivOk { return jsonError(500, "Failed to encrypt private key") }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, "ssh_keys", orgId, keyId, Json {
+                    name,
+                    keyType: "ssh-ed25519",
+                    isImported: false,
+                    fingerprint: fp,
+                    encryptedPublicKey: pubCt,
+                    publicKeyIv: pubIv,
+                    encryptedPrivateKey: privCt,
+                    privateKeyIv: privIv,
+                    userId: ctx.principal.userId,
+                    ownerEmail: ctx.principal.email,
+                    ownerName: ctx.principal.email
+                }, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to persist SSH key")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh_key.generate", "ssh-key", keyId, Json { name, keyType: "ssh-ed25519", fingerprint: fp })
+                return httpJson(200, Json {
+                    id: keyId,
+                    name,
+                    keyType: "ssh-ed25519",
+                    fingerprint: fp,
+                    publicKey: pubKey,
+                    privateKey: privKey
+                }, Json {})
+            }
+        },
+        // POST /api/org/:orgId/ssh-keys/import -- Import an existing public key
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-keys/import",
+            auth: "org",
+            permission: "ssh-keys:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := trim(ctx.bodyJson.text("name"))
+                rawPublicKey := ctx.bodyJson.text("publicKey")
+                if name == "" {
+                    return jsonError(400, "Name is required")
+                }
+                if trim(rawPublicKey) == "" {
+                    return jsonError(400, "Public key is required")
+                }
+                validated := parseAndValidatePublicKey(rawPublicKey)
+                if !validated.flag("valid") {
+                    return jsonError(400, validated.text("message"))
+                }
+                if ctx.services.encryptionKey == "" {
+                    return jsonError(500, "Server encryption key not configured")
+                }
+                keyId := uuid()
+                keyType := validated.text("keyType")
+                fp := validated.text("fingerprint")
+                pubKey := validated.text("publicKey")
+                encPubRes := encrypt(pubKey, ctx.services.encryptionKey, buildAad("sshKey", keyId, "publicKey"))
+                var pubCt = ""
+                var pubIv = ""
+                var encPubOk = false
+                match encPubRes {
+                    ok(p) => {
+                        pubCt = p.ciphertext
+                        pubIv = p.iv
+                        encPubOk = true
+                    },
+                    err(_) => {},
+                }
+                if !encPubOk { return jsonError(500, "Failed to encrypt public key") }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, "ssh_keys", orgId, keyId, Json {
+                    name,
+                    keyType,
+                    isImported: true,
+                    fingerprint: fp,
+                    encryptedPublicKey: pubCt,
+                    publicKeyIv: pubIv,
+                    encryptedPrivateKey: "",
+                    privateKeyIv: "",
+                    userId: ctx.principal.userId,
+                    ownerEmail: ctx.principal.email,
+                    ownerName: ctx.principal.email
+                }, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to persist imported SSH key")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh_key.import", "ssh-key", keyId, Json { name, keyType, fingerprint: fp })
+                return httpJson(200, Json {
+                    id: keyId,
+                    name,
+                    keyType,
+                    fingerprint: fp,
+                    publicKey: pubKey,
+                    isImported: true
+                }, Json {})
+            }
+        },
+        // DELETE /api/org/:orgId/ssh-keys/:id -- Delete an SSH key (owner only, or org admin)
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/ssh-keys/:id",
+            auth: "org",
+            permission: "ssh-keys:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                keyId := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, "ssh_keys", orgId, keyId)
+                if existing.text("id") == "" {
+                    return jsonError(404, "SSH key not found")
+                }
+                canManageAll := isOrgAdminPrincipal(ctx.principal)
+                if !canManageAll && existing.text("userId") != ctx.principal.userId {
+                    return jsonError(404, "SSH key not found")
+                }
+                deleted := deleteDomainRecord(ctx.db, "ssh_keys", orgId, keyId)
+                if !deleted {
+                    return jsonError(404, "SSH key not found")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh_key.delete", "ssh-key", keyId, Json { name: existing.text("name") })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // POST /api/org/:orgId/ssh-keys/:id/sign -- Sign an SSH auth challenge with a cloud-held key
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-keys/:id/sign",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                keyId := paramOf(ctx, "id")
+                dataB64 := ctx.bodyJson.text("data")
+                algorithm := ctx.bodyJson.text("algorithm")
+                ctxMeta := ctx.bodyJson.get("context")
+                var auditMeta = Json { sshKeyId: keyId, source: "remote-agent" }
+                if ctxMeta.kind() == "object" {
+                    if ctxMeta.text("host") != "" {
+                        auditMeta = auditMeta.set("sshHost", jsonValue(substring(ctxMeta.text("host"), 0, 256)))
+                    }
+                    if ctxMeta.text("username") != "" {
+                        auditMeta = auditMeta.set("sshUsername", jsonValue(substring(ctxMeta.text("username"), 0, 256)))
+                    }
+                }
+                if dataB64 == "" {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("missing_data")))
+                    return jsonError(400, "data (base64) is required")
+                }
+                if algorithm == "" || !isAllowedSignAlgorithm(algorithm) {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("bad_algorithm")))
+                    return jsonError(400, "algorithm must be an SSH signature format identifier")
+                }
+                decoded := fromBase64(dataB64)
+                if !decoded.present() || decoded.size() == 0 || decoded.size() > MAX_SIGN_DATA_BYTES {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("bad_data_size")))
+                    return jsonError(400, "data must decode to between 1 byte and 16 KiB")
+                }
+                existing := getDomainRecord(ctx.db, "ssh_keys", orgId, keyId)
+                if existing.text("id") == "" {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("not_found")))
+                    return jsonError(404, "SSH key not found")
+                }
+                ct := existing.text("encryptedPrivateKey")
+                iv := existing.text("privateKeyIv")
+                if ct == "" || iv == "" {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("no_private_key")))
+                    return jsonError(400, "This key was imported; its private half is not held by Infrawrench Cloud, so the cloud cannot sign with it")
+                }
+                keyType := existing.text("keyType")
+                if keyType != "" && !algorithmMatchesKeyType(keyType, algorithm) {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("algorithm_mismatch")))
+                    return jsonError(400, "Signing algorithm does not match key type")
+                }
+                if ctx.services.encryptionKey == "" {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("missing_encryption_key")))
+                    return jsonError(500, "Server encryption key not configured")
+                }
+                aad := buildAad("sshKey", keyId, "privateKey")
+                var privKey = ""
+                var decOk = false
+                match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+                    ok(plain) => {
+                        privKey = plain
+                        decOk = true
+                    },
+                    err(_) => {},
+                }
+                if !decOk {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("decrypt_failed")))
+                    return jsonError(500, "Failed to decrypt SSH private key")
+                }
+                made := sshSign(privKey, decoded, algorithm)
+                problem := match made { ok(_) => "", err(e) => e.message }
+                if problem != "" {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign_failed", "ssh-key", keyId, auditMeta.set("failureReason", jsonValue("sign_error:" + problem)))
+                    return jsonError(400, problem)
+                }
+                signature := match made { ok(bytes) => bytes.base64(), err(_) => "" }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.agent.sign", "ssh-key", keyId, auditMeta.merge(Json {
+                    keyType,
+                    signatureFormat: algorithm
+                }))
+                return httpJson(200, Json {
+                    signature,
+                    algorithm
+                }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// 2. SSH Fan-out (6 routes)
+// ============================================================================
+
+func sshFanoutRoutes() Route[] {
+    return [
+        // GET /api/org/:orgId/ssh-fanout/targets -- List SSH-capable fan-out targets
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/ssh-fanout/targets",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var targets: Json[] = []
+                var emptyAccRows: Json[] = []
+                accRows := match sqlQuery(
+                    ctx.db,
+                    "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL",
+                    [jsonValue(orgId)]
+                ) {
+                    ok(rows) => rows,
+                    err(_) => emptyAccRows,
+                }
+                for acc in accRows {
+                    jumps := match resolvePlugin(ctx, acc.text("plugin_id")) {
+                        plugin: Plugin => plugin.manifest.flag("jumpHost"),
+                        _ => false,
+                    }
+                    if jumps {
+                        accId := acc.text("id")
+                        var emptyTags: string[] = []
+                        // The host stays with the sealed credentials.
+                        item := Json {
+                            kind: "account",
+                            id: accId,
+                            accountId: accId,
+                            label: acc.text("display_name"),
+                            pluginId: acc.text("plugin_id"),
+                            running: true,
+                            needsKey: false,
+                            tags: emptyTags
+                        }
+                        targets.push(item)
+                    }
+                }
+                var emptyResRows: Json[] = []
+                resRows := match sqlQuery(
+                    ctx.db,
+                    "SELECT id, account_id, plugin_id, resource_type_id, display_name, COALESCE(CAST(outputs_json AS TEXT), '{}') AS outputs_json, CAST(fields_json AS TEXT) AS fields_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name ASC",
+                    [jsonValue(orgId)]
+                ) {
+                    ok(rows) => rows,
+                    err(_) => emptyResRows,
+                }
+                var noTags: string[] = []
+                for row in resRows {
+                    fieldsRaw := row.text("fields_json")
+                    fields := fieldsRaw != "" ? readJson(fieldsRaw) : Json {}
+                    pluginId := row.text("plugin_id")
+                    rtId := row.text("resource_type_id")
+                    found := match resolvePlugin(ctx, pluginId) {
+                        plugin: Plugin => sshTargetOf(findResourceTypeSpec(plugin, rtId), fields, readJson(row.text("outputs_json"))),
+                        _ => SshTarget { host: "", user: "", running: false, tags: noTags },
+                    }
+                    if found.host == "" { continue }
+                    item := Json {
+                        kind: "resource",
+                        id: row.text("id"),
+                        accountId: row.text("account_id"),
+                        label: row.text("display_name"),
+                        pluginId,
+                        resourceTypeId: rtId,
+                        host: found.host,
+                        defaultUsername: found.user,
+                        running: found.running,
+                        needsKey: true,
+                        tags: found.tags
+                    }
+                    targets.push(item)
+                }
+                ordered := sorted(targets, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+                return httpJson(200, Json { targets: jsonValue(ordered) }, Json {})
+            }
+        },
+        // POST /api/org/:orgId/ssh-fanout/run -- Run one command across many SSH hosts
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-fanout/run",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                issue := runIssue(ctx.bodyJson)
+                if issue != "" { return jsonError(400, issue) }
+                command := ctx.bodyJson.text("command")
+                rawTargets := ctx.bodyJson.rows("targets")
+                usernameOverride := trim(ctx.bodyJson.text("username"))
+                sshKeyId := trim(ctx.bodyJson.text("sshKeyId"))
+                var needsResourceKey = false
+                for targetItem in rawTargets {
+                    tKind := targetItem.text("kind")
+                    tId := trim(targetItem.text("id"))
+                    if tKind == "resource" {
+                        needsResourceKey = true
+                    }
+                }
+                frozen := freezeRefusal(ctx, orgId, "ssh.fanout.run", "organization", orgId, Json { targetCount: rawTargets.length, commandSnippet: substring(ctx.bodyJson.text("command"), 0, 200) })
+                if frozen != null { return frozen }
+                var sharedPrivKey = ""
+                if needsResourceKey {
+                    if sshKeyId == "" {
+                        return jsonError(400, "sshKeyId is required for resource targets")
+                    }
+                    keyRes := resolveSshKeyPrivate(ctx, orgId, sshKeyId, true)
+                    if !keyRes.flag("found") {
+                        return jsonError(keyRes.num("status"), keyRes.text("message"))
+                    }
+                    sharedPrivKey = keyRes.text("privateKey")
+                }
+                var results: Json[] = []
+                var failedCount = 0
+                for targetItem in rawTargets {
+                    tKind := targetItem.text("kind")
+                    tId := trim(targetItem.text("id"))
+                    startedMs := now()
+                    var label = tId
+                    var host = ""
+                    var port = 22
+                    var sshUser = usernameOverride != "" ? usernameOverride : "root"
+                    var privKey = sharedPrivKey
+                    var lookupErr = ""
+                    if tKind == "account" {
+                        accRow := match sqlQueryOne(
+                            ctx.db,
+                            "SELECT id, display_name, plugin_id, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                            [jsonValue(tId), jsonValue(orgId)]
+                        ) {
+                            ok(r) => r,
+                            err(_) => jsonValue(null),
+                        }
+                        if !accRow.present() || accRow.text("id") == "" {
+                            lookupErr = "Target account not found"
+                        } else {
+                            label = accRow.text("display_name") != "" ? accRow.text("display_name") : tId
+                            creds := decryptAccountCredentials(ctx, tId, accRow.text("credentials_ciphertext"), accRow.text("credentials_iv"))
+                            host = trim(creds.text("host"))
+                            if creds.num("port") > 0 { port = creds.num("port") }
+                            if usernameOverride == "" && trim(creds.text("username")) != "" {
+                                sshUser = trim(creds.text("username"))
+                            }
+                            if creds.text("privateKey") != "" {
+                                privKey = creds.text("privateKey")
+                            }
+                        }
+                    } else {
+                        resRow := match sqlQueryOne(
+                            ctx.db,
+                            "SELECT id, plugin_id, resource_type_id, display_name, CAST(fields_json AS TEXT) AS fields_json, COALESCE(CAST(outputs_json AS TEXT), '{}') AS outputs_json FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                            [jsonValue(tId), jsonValue(orgId)]
+                        ) {
+                            ok(r) => r,
+                            err(_) => jsonValue(null),
+                        }
+                        if !resRow.present() || resRow.text("id") == "" {
+                            lookupErr = "Target resource not found"
+                        } else {
+                            label = resRow.text("display_name") != "" ? resRow.text("display_name") : tId
+                            fields := resRow.text("fields_json") != "" ? readJson(resRow.text("fields_json")) : Json {}
+                            var noTags: string[] = []
+                            reach := match resolvePlugin(ctx, resRow.text("plugin_id")) {
+                                plugin: Plugin => sshTargetOf(findResourceTypeSpec(plugin, resRow.text("resource_type_id")), fields, readJson(resRow.text("outputs_json"))),
+                                _ => SshTarget { host: "", user: "", running: false, tags: noTags },
+                            }
+                            host = reach.host
+                            if usernameOverride == "" && reach.user != "" { sshUser = reach.user }
+                            if host == "" { lookupErr = "This resource has no SSH address" }
+                            if fields.num("sshPort") > 0 { port = fields.num("sshPort") }
+                        }
+                    }
+                    if lookupErr != "" {
+                        failedCount = failedCount + 1
+                        results.push(Json {
+                            kind: tKind,
+                            targetId: tId,
+                            label,
+                            status: "error",
+                            exitCode: jsonValue(null),
+                            stdout: "",
+                            stderr: "",
+                            error: lookupErr,
+                            durationMs: now() - startedMs
+                        })
+                        continue
+                    }
+                    execRes := runHostSshExec(ctx, command, Json {
+                        host,
+                        port,
+                        username: sshUser,
+                        privateKey: privKey,
+                        orgId
+                    })
+                    elapsedMs := now() - startedMs
+                    if execRes.text("problem") != "" {
+                        failedCount = failedCount + 1
+                        needsTrust := execRes.get("trust").present()
+                        var row = Json {
+                            kind: tKind,
+                            targetId: tId,
+                            label,
+                            status: needsTrust ? "blocked" : "error",
+                            exitCode: jsonValue(null),
+                            stdout: "",
+                            stderr: "",
+                            error: execRes.text("problem"),
+                            durationMs: elapsedMs
+                        }
+                        if needsTrust { row = row.set("hostKeyTrust", execRes.get("trust")) }
+                        results.push(row)
+                        continue
+                    }
+                    code := execRes.num("code")
+                    if code != 0 { failedCount = failedCount + 1 }
+                    results.push(Json {
+                        kind: tKind,
+                        targetId: tId,
+                        label,
+                        status: "done",
+                        exitCode: code,
+                        stdout: execRes.text("stdout"),
+                        stderr: execRes.text("stderr"),
+                        durationMs: elapsedMs
+                    })
+                }
+                var auditDetails = Json {
+                    commandSnippet: substring(command, 0, 200),
+                    targetCount: rawTargets.length,
+                    failedCount
+                }
+                if sshKeyId != "" { auditDetails = auditDetails.set("sshKeyId", jsonValue(sshKeyId)) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.fanout.run", "organization", orgId, auditDetails)
+                return httpJson(200, Json { results }, Json {})
+            }
+        },
+        // GET /api/org/:orgId/ssh-fanout/snippets -- List saved command snippets
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/ssh-fanout/snippets",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                records := listDomainRecords(ctx.db, "ssh_snippets", orgId)
+                var snippets: Json[] = []
+                for rec in records {
+                    desc := rec.get("description").kind() == "string" ? jsonValue(rec.text("description")) : jsonValue(null)
+                    snippets.push(Json {
+                        id: rec.text("id"),
+                        name: rec.text("name"),
+                        command: rec.text("command"),
+                        description: desc,
+                        createdAt: createdIso(rec),
+                        updatedAt: updatedIso(rec)
+                    })
+                }
+                return httpJson(200, Json { snippets }, Json {})
+            }
+        },
+        // POST /api/org/:orgId/ssh-fanout/snippets -- Save a command snippet
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-fanout/snippets",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                issue := snippetIssue(ctx.bodyJson)
+                if issue != "" { return jsonError(400, issue) }
+                name := ctx.bodyJson.text("name")
+                command := ctx.bodyJson.text("command")
+                description := ctx.bodyJson.text("description")
+                existingList := listDomainRecords(ctx.db, "ssh_snippets", orgId)
+                for item in existingList {
+                    if item.text("name") == name {
+                        return jsonError(409, "A snippet with this name already exists")
+                    }
+                }
+                snippetId := uuid()
+                stamp := nowUnix(ctx)
+                descVal := ctx.bodyJson.get("description").kind() == "string" ? jsonValue(description) : jsonValue(null)
+                saved := upsertDomainRecord(ctx.db, "ssh_snippets", orgId, snippetId, Json {
+                    name,
+                    command,
+                    description: descVal,
+                    createdByUserId: ctx.principal.userId
+                }, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to save snippet")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.snippet.create", "ssh_snippet", snippetId, Json { name })
+                return httpJson(200, Json { id: snippetId }, Json {})
+            }
+        },
+        // PUT /api/org/:orgId/ssh-fanout/snippets/:id -- Update a saved command snippet
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/ssh-fanout/snippets/:id",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                snippetId := paramOf(ctx, "id")
+                issue := snippetIssue(ctx.bodyJson)
+                if issue != "" { return jsonError(400, issue) }
+                name := ctx.bodyJson.text("name")
+                command := ctx.bodyJson.text("command")
+                description := ctx.bodyJson.text("description")
+                existing := getDomainRecord(ctx.db, "ssh_snippets", orgId, snippetId)
+                if existing.text("id") == "" {
+                    return jsonError(404, "Snippet not found")
+                }
+                stamp := nowUnix(ctx)
+                descVal := ctx.bodyJson.get("description").kind() == "string" ? jsonValue(description) : jsonValue(null)
+                updated := patchDomainRecord(ctx.db, "ssh_snippets", orgId, snippetId, Json {
+                    name,
+                    command,
+                    description: descVal
+                }, stamp)
+                if updated.text("id") == "" {
+                    return jsonError(500, "Failed to update snippet")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.snippet.update", "ssh_snippet", snippetId, Json { name })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // DELETE /api/org/:orgId/ssh-fanout/snippets/:id -- Delete a saved command snippet
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/ssh-fanout/snippets/:id",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                snippetId := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, "ssh_snippets", orgId, snippetId)
+                if existing.text("id") == "" {
+                    return jsonError(404, "Snippet not found")
+                }
+                deleted := deleteDomainRecord(ctx.db, "ssh_snippets", orgId, snippetId)
+                if !deleted {
+                    return jsonError(404, "Snippet not found")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.snippet.delete", "ssh_snippet", snippetId, Json { name: existing.text("name") })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// 3. SSH Tunnels (5 routes)
+// ============================================================================
+
+// A host whose key somebody has to accept first.
+func askTrust(message: string, trust: Json) HttpReply {
+    return httpJson(409, Json { error: "ssh_host_key_trust_required", message }.merge(trust), Json {})
+}
+
+func tunnelBody(body: Json, privateKey: string) TunnelTo {
+    return TunnelTo { sshHost: body.text("sshHost"), sshPort: body.num("sshPort"), sshUser: body.text("sshUser"), privateKey, remoteHost: body.text("remoteHost"), remotePort: body.num("remotePort") }
+}
+
+// An account whose service is only reachable through an SSH host. The tunnel
+// is opened first, so that nothing is saved that does not work.
+func createTunnelled(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    refused := dialAddress("SSH host", body.text("sshHost")).problem
+    if refused != "" { return jsonError(400, refused) }
+    pluginId := body.text("pluginId")
+    credentials := body.get("credentials").kind() == "object" ? body.get("credentials") : Json {}
+    key := resolveSshKeyPrivate(ctx, orgId, body.text("sshKeyId"), true)
+    if !key.flag("found") { return jsonError(key.num("status"), key.text("message")) }
+    taken := match resolvePlugin(ctx, pluginId) {
+        plugin: Plugin => acceptCredentials(ctx.services, orgId, ctx.principal.userId, plugin.manifest, credentials),
+        _ => Accepted { credentials, status: jsonValue(null), problem: "Unknown plugin: " + pluginId },
+    }
+    if taken.problem != "" { return jsonError(400, taken.problem) }
+    if !planOf(ctx.services, orgId).paid {
+        count := findRow(ctx.db, "SELECT COUNT(*) AS n FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+        if count.problem != "" { return jsonError(500, "Could not check the plan's limits") }
+        if count.row.num("n") >= FREE_ACCOUNTS { return jsonError(402, "The free plan includes " + FREE_ACCOUNTS + " connected accounts. Upgrade to Pro to add more.") }
+    }
+
+    accountId := uuid()
+    configId := uuid()
+    to := tunnelBody(body, key.text("privateKey"))
+    opened := openTunnel(ctx.services, orgId, accountId, to)
+    if opened.trust.present() { return askTrust(opened.problem, opened.trust) }
+    if opened.problem != "" { return jsonError(400, "SSH tunnel failed: " + opened.problem) }
+    saved := saveTunnelled(ctx, orgId, accountId, configId, to, taken)
+    if saved != "" {
+        closeAccountTunnels(accountId)
+        eprintln("[tunnel] saving " + accountId + " failed: " + saved)
+        return jsonError(500, "Failed to save the account")
+    }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "ssh.tunnel.create_account", "account", accountId, Json {
+        pluginId, displayName: body.get("displayName"), sshHost: to.sshHost, sshPort: to.sshPort, remoteHost: to.remoteHost, remotePort: to.remotePort
+    })
+    return httpJson(200, Json { accountId }, Json {})
+}
+
+struct Sealed {
+    text: string
+    iv: string
+}
+
+func sealedFor(ctx: RouteContext, plain: string, aad: string) Sealed {
+    return match encrypt(plain, ctx.services.encryptionKey, aad) {
+        ok(s) => Sealed { text: s.ciphertext, iv: s.iv },
+        err(_) => Sealed { text: "", iv: "" },
+    }
+}
+
+func saveTunnelled(ctx: RouteContext, orgId: string, accountId: string, configId: string, to: TunnelTo, taken: Accepted) string {
+    secret := sealedFor(ctx, taken.credentials.encode(), buildAad("account", accountId, "credentials"))
+    key := sealedFor(ctx, to.privateKey, buildAad("sshTunnelConfig", configId, "privateKey"))
+    if secret.text == "" || key.text == "" { return "the secrets could not be encrypted" }
+    at := jsonValue(isoAt(nowUnix(ctx)))
+    return match sqlBegin(ctx.db) {
+        err(e) => e.message,
+        ok(tx) => {
+            var problem = match sqlTxExec(tx, "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv, oauth_status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", [
+                jsonValue(accountId), jsonValue(orgId), ctx.bodyJson.get("pluginId"), ctx.bodyJson.get("displayName"), jsonValue(secret.text), jsonValue(secret.iv), taken.status, at, at
+            ]) { ok(_) => "", err(e) => e.message, }
+            if problem == "" {
+                problem = match sqlTxExec(tx, "INSERT INTO ssh_tunnel_configs (id, account_id, organization_id, ssh_host, ssh_port, ssh_user, remote_host, remote_port, encrypted_private_key, private_key_iv) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", [
+                    jsonValue(configId), jsonValue(accountId), jsonValue(orgId), jsonValue(to.sshHost), jsonValue(to.sshPort), jsonValue(to.sshUser), jsonValue(to.remoteHost), jsonValue(to.remotePort), jsonValue(key.text), jsonValue(key.iv)
+                ]) { ok(_) => "", err(e) => e.message, }
+            }
+            if problem != "" {
+                _undone := sqlRollback(tx)
+                return problem
+            }
+            return match sqlCommit(tx) { ok(_) => "", err(e) => e.message, }
+        },
+    }
+}
+
+func runOverSsh(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    refused := dialAddress("SSH host", body.text("sshHost")).problem
+    if refused != "" { return jsonError(400, refused) }
+    known := findRow(ctx.db, "SELECT account_id FROM ssh_tunnel_configs WHERE organization_id = $1 AND ssh_host = $2 AND ssh_user = $3 AND ssh_port = $4", [jsonValue(orgId), body.get("sshHost"), body.get("sshUser"), body.get("sshPort")])
+    if known.problem != "" { return jsonError(500, "Could not check the organization's SSH hosts") }
+    accountId := known.row.text("account_id")
+    if accountId == "" { return jsonError(403, "The requested SSH host/user combination is not configured for this organization. Ask an admin to create an SSH tunnel config first.") }
+    key := resolveSshKeyPrivate(ctx, orgId, body.text("sshKeyId"), true)
+    if !key.flag("found") { return jsonError(key.num("status"), key.text("message")) }
+    command := body.text("command")
+    about := Json { sshHost: body.get("sshHost"), sshUser: body.get("sshUser"), sshKeyId: body.get("sshKeyId"), commandSnippet: substring(command, 0, 200) }
+    log := (action: string, more: Json) => recordAuditEvent(ctx.services, orgId, ctx.principal, action, "ssh-tunnel-exec", accountId, about.merge(more))
+    ran := runCommand(ctx.services, orgId, Target { host: body.text("sshHost"), port: body.num("sshPort"), user: body.text("sshUser"), privateKey: key.text("privateKey") }, command, "")
+    if ran.trust.present() {
+        log("ssh.exec.host_key_trust_required", Json { kind: ran.trust.get("kind"), presentedFingerprint: ran.trust.get("presentedFingerprint") })
+        return askTrust(ran.problem, ran.trust)
+    }
+    if ran.problem == "" && ran.code == 0 {
+        log("ssh.exec", Json { exitCode: 0 })
+        return httpJson(200, Json { stdout: ran.stdout, code: 0 }, Json {})
+    }
+    why := ran.problem != "" ? ran.problem : "Command exited with code " + ran.code + (ran.stderr != "" ? ": " + ran.stderr : "")
+    log("ssh.exec.failed", Json { error: why })
+    return httpJson(200, Json { stdout: "", stderr: why, code: 1 }, Json {})
+}
+
+func sshTunnelsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/ssh-tunnels/active",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                var out = Json {}
+                for tunnel in tunnelsOf(paramOf(ctx, "orgId")) { out = out.set(tunnel.id, Json { localPort: tunnel.port, sshHost: tunnel.to.sshHost, remotePort: tunnel.to.remotePort }) }
+                return httpJson(200, out, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-tunnels/close",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                closeTunnel(paramOf(ctx, "orgId"), ctx.bodyJson.text("tunnelId"))
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-tunnels/create-account",
+            auth: "org",
+            permission: "accounts:write",
+            handler: createTunnelled
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-tunnels/open",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                opened := savedTunnel(ctx.services, paramOf(ctx, "orgId"), ctx.bodyJson.text("accountId"))
+                if opened.trust.present() { return askTrust(opened.problem, opened.trust) }
+                if opened.problem != "" { return jsonError(502, "SSH tunnel failed: " + opened.problem) }
+                return match opened.tunnel {
+                    tunnel: Tunnel => httpJson(200, Json { tunnelId: tunnel.id, localPort: tunnel.port }, Json {}),
+                    _ => jsonError(404, "No tunnel config for this account"),
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/ssh-tunnels/exec",
+            auth: "org",
+            permission: "resources:execute",
+            handler: runOverSsh
+        }
+    ]
+}
+
+// ============================================================================
+// 4. Connect (3 routes)
+// ============================================================================
+
+func findExportTemplate(plugin: Plugin, resourceTypeId: string, templateId: string) Json {
+    rtSpec := findResourceTypeSpec(plugin, resourceTypeId)
+    for tpl in rtSpec.rows("secretExportTemplates") {
+        if tpl.text("id") == templateId {
+            return tpl
+        }
+    }
+    for rt in plugin.resourceTypes {
+        for tpl in rt.rows("secretExportTemplates") {
+            if tpl.text("id") == templateId {
+                return tpl
+            }
+        }
+    }
+    return Json {}
+}
+
+func resolveConnectionEntries(template: Json, overrides: Json, isEnvironment: bool) Json {
+    var seen: string[] = []
+    var entries: Json[] = []
+    keyPattern := isEnvironment ? "^[A-Za-z_][A-Za-z0-9_]*$" : "^[-A-Za-z0-9._]+$"
+    for item in template.rows("entries") {
+        outputKey := item.text("outputKey")
+        baseKey := item.text("envKey")
+        chosenKey := (overrides.kind() == "object" && overrides.get(outputKey).kind() == "string") ? overrides.text(outputKey) : baseKey
+        if !testPattern(keyPattern, "", chosenKey) || includes(seen, chosenKey) {
+            var emptyEntries: Json[] = []
+            return Json { valid: false, entries: emptyEntries }
+        }
+        seen.push(chosenKey)
+        entries.push(Json { envKey: chosenKey, outputKey })
+    }
+    return Json { valid: true, entries }
+}
+
+func resolveTemplateOutputsFromSource(
+    ctx: RouteContext,
+    orgId: string,
+    sourceAccountRow: Json,
+    sourcePlugin: Plugin,
+    entries: Json[],
+    sourceResourceTypeId: string,
+    sourceResourceId: string,
+    sourceExternalId: string
+) Json {
+    accountId := sourceAccountRow.text("id")
+    targetRef := sourceExternalId != "" ? sourceExternalId : sourceResourceId
+    creds := decryptAccountCredentials(ctx, accountId, sourceAccountRow.text("credentials_ciphertext"), sourceAccountRow.text("credentials_iv"))
+    var resolved = Json {}
+    held := freshCredentials(ctx.services, orgId, accountId, sourcePlugin.manifest, creds)
+    match held.problem == "" ? clientOf(ctx.services, accountId, sourcePlugin, held.credentials, false) : null {
+        client: PluginClient => {
+            if client.resolveOutput != null {
+                resolveFn := client.resolveOutput
+                for entry in entries {
+                    envKey := entry.text("envKey")
+                    outputKey := entry.text("outputKey")
+                    rep := resolveFn(sourceResourceTypeId, targetRef, outputKey, accountId)
+                    if replyOk(rep) {
+                        val := replyJson(rep).asText()
+                        if val != "" {
+                            resolved = resolved.set(envKey, jsonValue(val))
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    if resolved.keys().length == 0 {
+        resRow := match sqlQueryOne(
+            ctx.db,
+            "SELECT CAST(outputs_json AS TEXT) AS outputs_json FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+            [jsonValue(sourceResourceId), jsonValue(orgId)]
+        ) {
+            ok(r) => r,
+            err(_) => jsonValue(null),
+        }
+        if resRow.present() && resRow.text("outputs_json") != "" {
+            outputs := readJson(resRow.text("outputs_json"))
+            for entry in entries {
+                envKey := entry.text("envKey")
+                outputKey := entry.text("outputKey")
+                val := outputs.text(outputKey)
+                if val != "" {
+                    resolved = resolved.set(envKey, jsonValue(val))
+                }
+            }
+        }
+    }
+    return resolved
+}
+
+func connectRoutes() Route[] {
+    return [
+        // POST /api/org/:orgId/connect/templates -- List secret-export templates and target capabilities
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/connect/templates",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sourcePluginId := trim(ctx.bodyJson.text("sourcePluginId"))
+                sourceResourceTypeId := trim(ctx.bodyJson.text("sourceResourceTypeId"))
+                targetAccountId := trim(ctx.bodyJson.text("targetAccountId"))
+                targetPluginId := trim(ctx.bodyJson.text("targetPluginId"))
+                if sourcePluginId == "" || sourceResourceTypeId == "" || targetPluginId == "" {
+                    return jsonError(400, "sourcePluginId, sourceResourceTypeId, and targetPluginId are required")
+                }
+                return match resolvePlugin(ctx, sourcePluginId) {
+                    sourcePlugin: Plugin => {
+                        var rtSpec = findResourceTypeSpec(sourcePlugin, sourceResourceTypeId)
+                        if rtSpec.rows("secretExportTemplates").length == 0 && sourceResourceTypeId == "__account__" {
+                            for candidate in sourcePlugin.resourceTypes {
+                                if candidate.rows("secretExportTemplates").length > 0 {
+                                    rtSpec = candidate
+                                    break
+                                }
+                            }
+                        }
+                        var templates: Json[] = []
+                        for tpl in rtSpec.rows("secretExportTemplates") {
+                            var mapped = Json {
+                                id: tpl.text("id"),
+                                label: tpl.text("displayName") != "" ? tpl.text("displayName") : tpl.text("label"),
+                                entries: tpl.get("entries")
+                            }
+                            if tpl.text("description") != "" {
+                                mapped = mapped.set("description", jsonValue(tpl.text("description")))
+                            }
+                            templates.push(mapped)
+                        }
+                        effectiveTypeId := rtSpec.text("id") != "" ? rtSpec.text("id") : sourceResourceTypeId
+                        var supportsSecretImport = false
+                        var namespaces: string[] = []
+                        match resolvePlugin(ctx, targetPluginId) {
+                            targetPlugin: Plugin => {
+                                supportsSecretImport = targetPlugin.manifest.flag("supportsSecretImport")
+                                if supportsSecretImport && targetAccountId != "" {
+                                    accRow := match sqlQueryOne(
+                                        ctx.db,
+                                        "SELECT id, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                                        [jsonValue(targetAccountId), jsonValue(orgId)]
+                                    ) {
+                                        ok(r) => r,
+                                        err(_) => jsonValue(null),
+                                    }
+                                    if accRow.present() && accRow.text("id") != "" {
+                                        creds := decryptAccountCredentials(ctx, targetAccountId, accRow.text("credentials_ciphertext"), accRow.text("credentials_iv"))
+                                        held := freshCredentials(ctx.services, orgId, targetAccountId, targetPlugin.manifest, creds)
+                                        match held.problem == "" ? clientOf(ctx.services, targetAccountId, targetPlugin, held.credentials, false) : null {
+                                            targetClient: PluginClient => {
+                                                nsRep := invokeClientCapability(targetClient, "listNamespacesForImport", [jsonValue("")])
+                                                if replyOk(nsRep) {
+                                                    for nsItem in replyJson(nsRep).list() {
+                                                        nsName := trim(nsItem.asText())
+                                                        if nsName != "" { namespaces.push(nsName) }
+                                                    }
+                                                }
+                                            },
+                                            _ => {},
+                                        }
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                        return httpJson(200, Json {
+                            templates,
+                            effectiveResourceTypeId: effectiveTypeId,
+                            supportsSecretImport,
+                            namespaces
+                        }, Json {})
+                    },
+                    _ => jsonError(404, "Source plugin not found"),
+                }
+            }
+        },
+        // POST /api/org/:orgId/connect/secret-export -- Materialize source outputs as a secret in the target
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/connect/secret-export",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sourceAccountId := trim(ctx.bodyJson.text("sourceAccountId"))
+                sourceResourceId := trim(ctx.bodyJson.text("sourceResourceId"))
+                sourceResourceTypeId := trim(ctx.bodyJson.text("sourceResourceTypeId"))
+                sourceExternalId := trim(ctx.bodyJson.text("sourceExternalId"))
+                targetAccountId := trim(ctx.bodyJson.text("targetAccountId"))
+                templateId := trim(ctx.bodyJson.text("templateId"))
+                namespace := trim(ctx.bodyJson.text("namespace"))
+                secretName := trim(ctx.bodyJson.text("secretName"))
+                keyOverrides := ctx.bodyJson.get("keyOverrides")
+
+                if sourceAccountId == "" || sourceResourceId == "" || sourceResourceTypeId == "" || targetAccountId == "" || templateId == "" || namespace == "" || secretName == "" {
+                    return jsonError(400, "sourceAccountId, sourceResourceId, sourceResourceTypeId, targetAccountId, templateId, namespace, and secretName are required")
+                }
+                srcAcc := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(sourceAccountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                if !srcAcc.present() || srcAcc.text("id") == "" {
+                    return jsonError(404, "Source account not found")
+                }
+                return match resolvePlugin(ctx, srcAcc.text("plugin_id")) {
+                    srcPlugin: Plugin => {
+                        tpl := findExportTemplate(srcPlugin, sourceResourceTypeId, templateId)
+                        if tpl.text("id") == "" {
+                            return jsonError(404, "Template not found")
+                        }
+                        entryCheck := resolveConnectionEntries(tpl, keyOverrides, false)
+                        if !entryCheck.flag("valid") {
+                            return jsonError(400, "Choose valid, unique key names.")
+                        }
+                        data := resolveTemplateOutputsFromSource(ctx, orgId, srcAcc, srcPlugin, entryCheck.rows("entries"), sourceResourceTypeId, sourceResourceId, sourceExternalId)
+                        if data.keys().length == 0 {
+                            return jsonError(400, "Could not resolve any outputs from the source resource")
+                        }
+                        tgtAcc := match sqlQueryOne(
+                            ctx.db,
+                            "SELECT id, plugin_id, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                            [jsonValue(targetAccountId), jsonValue(orgId)]
+                        ) {
+                            ok(r) => r,
+                            err(_) => jsonValue(null),
+                        }
+                        if !tgtAcc.present() || tgtAcc.text("id") == "" {
+                            return jsonError(404, "Target account not found")
+                        }
+                        return match resolvePlugin(ctx, tgtAcc.text("plugin_id")) {
+                            tgtPlugin: Plugin => {
+                                tgtCreds := decryptAccountCredentials(ctx, targetAccountId, tgtAcc.text("credentials_ciphertext"), tgtAcc.text("credentials_iv"))
+                                held := freshCredentials(ctx.services, orgId, targetAccountId, tgtPlugin.manifest, tgtCreds)
+                                if held.problem != "" { return jsonError(400, held.problem) }
+                                return match clientOf(ctx.services, targetAccountId, tgtPlugin, held.credentials, false) {
+                                    tgtClient: PluginClient => {
+                                        if tgtClient.capabilities == null {
+                                            return jsonError(400, "Target plugin does not support secret import")
+                                        }
+                                        tgtCaps := tgtClient.capabilities
+                                        if !tgtCaps.has("importSecret") {
+                                            return jsonError(400, "Target plugin does not support secret import")
+                                        }
+                                        impRep := invokeClientCapability(tgtClient, "importSecret", [
+                                            jsonValue(""),
+                                            Json { namespace, secretName, data }
+                                        ])
+                                        if !replyOk(impRep) {
+                                            return jsonError(502, replyError(impRep))
+                                        }
+                                        recordAuditEvent(ctx.services, orgId, ctx.principal, "connect.secret_export", "resource", sourceResourceId, Json {
+                                            sourceAccountId,
+                                            targetAccountId,
+                                            templateId,
+                                            namespace,
+                                            secretName
+                                        })
+                                        return httpJson(200, Json { ok: true }, Json {})
+                                    },
+                                    _ => jsonError(400, "Target plugin client unavailable"),
+                                }
+                            },
+                            _ => jsonError(400, "Target plugin unavailable"),
+                        }
+                    },
+                    _ => jsonError(404, "Source plugin not found"),
+                }
+            }
+        },
+        // POST /api/org/:orgId/connect/env-deploy -- Deploy env vars from a source resource to an SSH target
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/connect/env-deploy",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sourceAccountId := trim(ctx.bodyJson.text("sourceAccountId"))
+                sourceResourceId := trim(ctx.bodyJson.text("sourceResourceId"))
+                sourceResourceTypeId := trim(ctx.bodyJson.text("sourceResourceTypeId"))
+                sourceExternalId := trim(ctx.bodyJson.text("sourceExternalId"))
+                targetSshHost := trim(ctx.bodyJson.text("targetSshHost"))
+                sshKeyId := trim(ctx.bodyJson.text("sshKeyId"))
+                sshUsername := trim(ctx.bodyJson.text("sshUsername"))
+                templateId := trim(ctx.bodyJson.text("templateId"))
+                keyOverrides := ctx.bodyJson.get("keyOverrides")
+                formatMode := ctx.bodyJson.text("format")
+                filePath := ctx.bodyJson.text("filePath")
+                appendMode := ctx.bodyJson.flag("append")
+
+                if sourceAccountId == "" || sourceResourceId == "" || targetSshHost == "" || sshKeyId == "" || sshUsername == "" || templateId == "" || filePath == "" {
+                    return jsonError(400, "sourceAccountId, sourceResourceId, targetSshHost, sshKeyId, sshUsername, templateId, and filePath are required")
+                }
+                if formatMode != "dotenv" && formatMode != "profile" {
+                    return jsonError(400, "format must be 'dotenv' or 'profile'")
+                }
+                egressMsg := validateEgressHost(targetSshHost)
+                if egressMsg != "" {
+                    return jsonError(400, egressMsg)
+                }
+                if !testPattern("^[A-Za-z0-9._/-]+$", "", filePath) {
+                    return jsonError(400, "Invalid filePath: only letters, digits, '.', '_', '/' and '-' are allowed")
+                }
+                srcAcc := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(sourceAccountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => jsonValue(null),
+                }
+                if !srcAcc.present() || srcAcc.text("id") == "" {
+                    return jsonError(404, "Source account not found")
+                }
+                return match resolvePlugin(ctx, srcAcc.text("plugin_id")) {
+                    srcPlugin: Plugin => {
+                        tpl := findExportTemplate(srcPlugin, sourceResourceTypeId, templateId)
+                        if tpl.text("id") == "" {
+                            return jsonError(404, "Template not found")
+                        }
+                        entryCheck := resolveConnectionEntries(tpl, keyOverrides, true)
+                        if !entryCheck.flag("valid") {
+                            return jsonError(400, "Choose valid, unique key names.")
+                        }
+                        data := resolveTemplateOutputsFromSource(ctx, orgId, srcAcc, srcPlugin, entryCheck.rows("entries"), sourceResourceTypeId, sourceResourceId, sourceExternalId)
+                        if data.keys().length == 0 {
+                            return jsonError(400, "Could not resolve any outputs from the source resource")
+                        }
+                        var lines: string[] = []
+                        for k in data.keys() {
+                            v := data.text(k)
+                            if contains(v, "\r") || contains(v, "\n") || contains(v, "\0") {
+                                return jsonError(400, "The template contains a value that cannot be written on one line.")
+                            }
+                            if formatMode == "profile" {
+                                lines.push("export " + k + "=" + shellQuote(v))
+                            } else {
+                                lines.push(k + "=" + v)
+                            }
+                        }
+                        keyRes := resolveSshKeyPrivate(ctx, orgId, sshKeyId, false)
+                        if !keyRes.flag("found") {
+                            return jsonError(keyRes.num("status"), keyRes.text("message"))
+                        }
+                        content := join(lines, "\n") + "\n"
+                        redir := appendMode ? ">>" : ">"
+                        command := "umask 077 && cat " + redir + " " + shellQuote(filePath)
+                        execRes := runHostSshExec(ctx, command, Json {
+                            host: targetSshHost,
+                            port: 22,
+                            username: sshUsername,
+                            privateKey: keyRes.text("privateKey"),
+                            stdin: content,
+                            orgId
+                        })
+                        if execRes.get("trust").present() { return askTrust(execRes.text("problem"), execRes.get("trust")) }
+                        if !execRes.flag("succeeded") {
+                            return jsonError(502, execRes.text("stderr") != "" ? execRes.text("stderr") : "Failed to deploy env file")
+                        }
+                        recordAuditEvent(ctx.services, orgId, ctx.principal, "connect.env_deploy", "resource", sourceResourceId, Json {
+                            sourceAccountId,
+                            targetSshHost,
+                            sshUsername,
+                            templateId,
+                            filePath,
+                            format: formatMode,
+                            append: appendMode,
+                            keyCount: lines.length
+                        })
+                        return httpJson(200, Json { ok: true }, Json {})
+                    },
+                    _ => jsonError(404, "Source plugin not found"),
+                }
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// 5. Session Recordings (6 routes)
+// ============================================================================
+
+func isValidRecordingStatus(status: string) bool {
+    return includes(["recording", "complete", "truncated", "abandoned"], status)
+}
+
+// A recording whose writer went quiet without closing it was abandoned.
+const RECORDING_QUIET_MS = 120000
+
+func formatSessionRecording(row: Json, nowMs: number) Json {
+    lastSeen := row.get("last_activity_at").present() ? "last_activity_at" : row.get("ended_at").present() ? "ended_at" : "started_at"
+    quiet := row.text("status") == "recording" && nowMs - isoMillis(timeOrNull(row, lastSeen).asText()) > RECORDING_QUIET_MS
+    return Json {
+        id: row.text("id"),
+        userId: row.get("user_id"),
+        userName: row.get("user_name"),
+        accountId: row.get("account_id"),
+        resourceId: row.get("resource_id"),
+        host: row.text("host"),
+        port: row.num("port"),
+        username: row.text("username"),
+        hopCount: row.num("hop_count"),
+        cols: row.num("cols"),
+        rows: row.num("rows"),
+        hasInput: isTrue(row, "has_input"),
+        status: quiet ? "abandoned" : row.text("status"),
+        outputBytes: row.num("output_bytes"),
+        eventCount: row.num("event_count"),
+        startedAt: timeOrNull(row, "started_at"),
+        endedAt: timeOrNull(row, "ended_at"),
+        durationMs: row.get("duration_ms"),
+        sharedConsoleId: row.get("shared_console_id"),
+        participants: jsonColumn(row, "participants")
+    }
+}
+
+func recordingRow(ctx: RouteContext) Found {
+    return findRow(ctx.db, "SELECT * FROM ssh_session_recordings WHERE organization_id = $1 AND id = $2", [jsonValue(paramOf(ctx, "orgId")), jsonValue(paramOf(ctx, "recordingId"))])
+}
+
+// Every part of a tape in order. A part that cannot be read is left out: what
+// is either side of it still counts.
+func castOf(ctx: RouteContext, orgId: string, id: string) string {
+    var out = ""
+    for part in rowsOrLog(ctx.db, "[ssh-recording] tape", "SELECT seq, payload FROM ssh_session_recording_chunks WHERE recording_id = $1 AND organization_id = $2 ORDER BY seq", [jsonValue(id), jsonValue(orgId)]) {
+        plain := gunzip(fromBase64(part.text("payload")), 67108864)
+        if !plain.present() {
+            eprintln("[ssh-recording] " + id + ": part " + part.num("seq") + " could not be read; skipping")
+            continue
+        }
+        out = out + plain.text()
+    }
+    return out
+}
+
+func computeRecordingUsage(ctx: RouteContext, orgId: string) Json {
+    counts := findRow(ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS held, CAST(COALESCE(SUM(output_bytes), 0) AS double precision) AS captured, MIN(started_at) AS oldest FROM ssh_session_recordings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    kept := findRow(ctx.db, "SELECT CAST(COALESCE(SUM(LENGTH(payload)), 0) AS double precision) AS stored FROM ssh_session_recording_chunks WHERE organization_id = $1", [jsonValue(orgId)]).row
+    return Json {
+        recordingCount: counts.num("held"),
+        storedBytes: kept.num("stored"),
+        capturedBytes: counts.num("captured"),
+        oldestStartedAt: timeOrNull(counts, "oldest")
+    }
+}
+
+func loadRecordingSettings(ctx: RouteContext, orgId: string) Json {
+    rec := getDomainRecord(ctx.db, "session_recording_settings", orgId, "policy")
+    if rec.text("id") == "" {
+        return Json { enabled: false, captureInput: false, retentionDays: 90 }
+    }
+    retDays := rec.num("retentionDays")
+    return Json {
+        enabled: rec.flag("enabled"),
+        captureInput: rec.flag("captureInput"),
+        retentionDays: retDays < 1 ? 1 : retDays > 3650 ? 3650 : retDays
+    }
+}
+
+// A name that can go straight into a ticket:
+// ssh-2026-08-07T09-14-22Z-root-at-10-0-0-4.cast
+func recordingFilename(row: Json) string {
+    var who = ""
+    for letter in split(row.text("username") + "-at-" + row.text("host"), "") {
+        who = who + (containsOnly(letter, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") ? letter : "-")
+    }
+    return "ssh-" + substring(replace(timeOrNull(row, "started_at").asText(), ":", "-"), 0, 19) + "Z-" + who + ".cast"
+}
+
+func sessionRecordingsRoutes() Route[] {
+    return [
+        // GET /api/org/:orgId/session-recordings -- List recorded SSH sessions
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/session-recordings",
+            auth: "org",
+            permission: "session-recordings:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                statusFilter := trim(ctx.req.queryParam("status"))
+                userFilter := trim(ctx.req.queryParam("userId"))
+                resourceFilter := trim(ctx.req.queryParam("resourceId"))
+                accountFilter := trim(ctx.req.queryParam("accountId"))
+                sinceRaw := trim(ctx.req.queryParam("since"))
+                untilRaw := trim(ctx.req.queryParam("until"))
+                limitRaw := trim(ctx.req.queryParam("limit"))
+
+                if statusFilter != "" && !isValidRecordingStatus(statusFilter) {
+                    return jsonError(400, "status must be one of: recording, complete, truncated, abandoned")
+                }
+                var sinceMs = -1
+                if sinceRaw != "" {
+                    parsed := isoMillis(sinceRaw)
+                    if !finite(parsed) {
+                        return jsonError(400, "since and until must be ISO-8601 instants")
+                    }
+                    sinceMs = parsed
+                }
+                var untilMs = -1
+                if untilRaw != "" {
+                    parsed := isoMillis(untilRaw)
+                    if !finite(parsed) {
+                        return jsonError(400, "since and until must be ISO-8601 instants")
+                    }
+                    untilMs = parsed
+                }
+                var most = 50
+                if limitRaw != "" {
+                    asked := parseNumber(limitRaw)
+                    if finite(asked) && asked > 0 { most = asked > 200 ? 200 : asked < 1 ? 1 : floor(asked) }
+                }
+                var args = [jsonValue(orgId)]
+                var where = "organization_id = $1"
+                for pair in [["user_id = ", userFilter], ["resource_id = ", resourceFilter], ["account_id = ", accountFilter], ["started_at >= ", sinceMs >= 0 ? isoFromMillis(sinceMs) : ""], ["started_at < ", untilMs >= 0 ? isoFromMillis(untilMs) : ""], ["status = ", statusFilter == "abandoned" ? "" : statusFilter]] {
+                    if pair[1] == "" { continue }
+                    args.push(jsonValue(pair[1]))
+                    where = where + " AND " + pair[0] + "$" + args.length
+                }
+                // Abandoned recordings are still stored as recording, or were
+                // settled later, so either filter reads more and narrows here.
+                narrowed := statusFilter == "abandoned" || statusFilter == "recording"
+                found := findRows(ctx.db, "SELECT * FROM ssh_session_recordings WHERE " + where + " ORDER BY started_at DESC LIMIT " + (narrowed ? most * 4 : most), args)
+                if found.problem != "" { return refusal(broken("[ssh-recording] list", found.problem)) }
+                nowMs := currentMillis(ctx.services)
+                var out: Json[] = []
+                for row in found.rows {
+                    shown := formatSessionRecording(row, nowMs)
+                    if out.length < most && (statusFilter == "" || shown.text("status") == statusFilter) { out.push(shown) }
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // GET /api/org/:orgId/session-recordings/settings -- Get the recording policy
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/session-recordings/settings",
+            auth: "org",
+            permission: "session-recordings:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := loadRecordingSettings(ctx, orgId)
+                usage := computeRecordingUsage(ctx, orgId)
+                return httpJson(200, settings.set("usage", usage), Json {})
+            }
+        },
+        // PUT /api/org/:orgId/session-recordings/settings -- Update the recording policy
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/session-recordings/settings",
+            auth: "org",
+            permission: "session-recordings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                before := loadRecordingSettings(ctx, orgId)
+                var enabled = before.flag("enabled")
+                var captureInput = before.flag("captureInput")
+                var retentionDays = before.num("retentionDays")
+
+                issue := firstOf([
+                    objectIssue(ctx.bodyJson, ["enabled", "captureInput", "retentionDays"]),
+                    flagIssue(ctx.bodyJson.get("enabled")),
+                    flagIssue(ctx.bodyJson.get("captureInput")),
+                    wholeIssue(ctx.bodyJson.get("retentionDays"), 1, 3650),
+                ])
+                if issue != "" { return jsonError(400, issue) }
+                if ctx.bodyJson.get("enabled").exists() { enabled = ctx.bodyJson.flag("enabled") }
+                if ctx.bodyJson.get("captureInput").exists() { captureInput = ctx.bodyJson.flag("captureInput") }
+                if ctx.bodyJson.get("retentionDays").exists() { retentionDays = ctx.bodyJson.num("retentionDays") }
+                after := Json { enabled, captureInput, retentionDays }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, "session_recording_settings", orgId, "policy", after, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "session_recording.settings.update", "org-settings", orgId, Json { before, after })
+                usage := computeRecordingUsage(ctx, orgId)
+                return httpJson(200, after.set("usage", usage), Json {})
+            }
+        },
+        // GET /api/org/:orgId/session-recordings/:recordingId -- Get one recording's metadata
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/session-recordings/:recordingId",
+            auth: "org",
+            permission: "session-recordings:read",
+            handler: (ctx: RouteContext) => {
+                rec := recordingRow(ctx)
+                if !rec.row.present() { return jsonError(404, "Not found") }
+                return httpJson(200, formatSessionRecording(rec.row, currentMillis(ctx.services)), Json {})
+            }
+        },
+        // DELETE /api/org/:orgId/session-recordings/:recordingId -- Delete a recording
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/session-recordings/:recordingId",
+            auth: "org",
+            permission: "session-recordings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rec := recordingRow(ctx).row
+                id := jsonValue(paramOf(ctx, "recordingId"))
+                if !rec.present() { return jsonError(404, "Not found") }
+                _parts := rowsOrLog(ctx.db, "[ssh-recording] delete", "DELETE FROM ssh_session_recording_chunks WHERE recording_id = $1 AND organization_id = $2 RETURNING seq", [id, jsonValue(orgId)])
+                gone := findRow(ctx.db, "DELETE FROM ssh_session_recordings WHERE id = $1 AND organization_id = $2 RETURNING id", [id, jsonValue(orgId)])
+                if gone.problem != "" { return refusal(broken("[ssh-recording] delete", gone.problem)) }
+                if !gone.row.present() { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "session_recording.delete", "ssh-session-recording", id.asText(), Json {
+                    host: rec.text("host"),
+                    username: rec.text("username"),
+                    startedAt: timeOrNull(rec, "started_at"),
+                    recordedUserId: rec.get("user_id")
+                })
+                return httpJson(200, Json { "ok": true }, Json {})
+            }
+        },
+        // GET /api/org/:orgId/session-recordings/:recordingId/cast -- Download a recording as an asciicast
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/session-recordings/:recordingId/cast",
+            auth: "org",
+            permission: "session-recordings:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                recordingId := paramOf(ctx, "recordingId")
+                rec := recordingRow(ctx).row
+                if !rec.present() { return jsonError(404, "Not found") }
+                tape := castOf(ctx, orgId, recordingId)
+                download := ctx.req.queryParam("download") == "1"
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "session_recording.view", "ssh-session-recording", recordingId, Json {
+                    host: rec.text("host"),
+                    username: rec.text("username"),
+                    recordedUserId: rec.get("user_id"),
+                    download
+                })
+                return httpText(200, tape, Json {
+                    "content-type": "text/plain; charset=utf-8",
+                    "content-disposition": (download ? "attachment" : "inline") + "; filename=\"" + recordingFilename(rec) + "\"",
+                    "cache-control": "private, no-store"
+                })
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// 6. Shared Consoles (12 routes)
+// ============================================================================
+
+// ============================================================================
+// 7. Bastions (3 routes)
+// ============================================================================
+
+func bastionsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/bastions",
+            auth: "org",
+            permission: "bastions:read",
+            handler: (ctx: RouteContext) => {
+                orgId := jsonValue(paramOf(ctx, "orgId"))
+                found := findRows(ctx.db, "SELECT b.*, (SELECT COUNT(*) FROM accounts a WHERE a.bastion_id = b.id) AS account_count FROM bastion_vms b WHERE b.organization_id = $1 ORDER BY b.created_at", [orgId])
+                if found.problem != "" { return jsonError(500, "Could not list bastions") }
+                var out: Json[] = []
+                for row in found.rows {
+                    out.push(Json {
+                        id: row.text("id"),
+                        name: row.text("name"),
+                        tokenPrefix: row.text("token_prefix"),
+                        agentVersion: row.get("agent_version"),
+                        lastSeenAt: timeOrNull(row, "last_seen_at"),
+                        status: row.text("status"),
+                        revokedAt: timeOrNull(row, "revoked_at"),
+                        createdAt: timeOrNull(row, "created_at"),
+                        createdByUserId: row.get("created_by_user_id"),
+                        connected: bastionConnected(row.text("id")),
+                        accountCount: row.num("account_count")
+                    })
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // The token is only ever shown here.
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/bastions",
+            auth: "org",
+            permission: "bastions:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := trim(ctx.bodyJson.text("name"))
+                if name == "" { return jsonError(400, "Name is required") }
+                id := uuid()
+                token := randomToken("iwb_", 32)
+                tokenPrefix := substring(token, 0, 12)
+                at := jsonValue(isoAt(nowUnix(ctx)))
+                saved := findRow(
+                    ctx.db,
+                    "INSERT INTO bastion_vms (id, organization_id, created_by_user_id, name, hashed_token, token_prefix, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) RETURNING id",
+                    [jsonValue(id), jsonValue(orgId), jsonValue(ctx.principal.userId), jsonValue(name), jsonValue(keyedHash(token, "bastion-agent", ctx.services)), jsonValue(tokenPrefix), at, at]
+                )
+                if saved.problem != "" { return jsonError(500, "Failed to register bastion") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "bastion.create", "bastion", id, Json { name })
+                return httpJson(200, Json { id, name, token, tokenPrefix }, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/bastions/:id",
+            auth: "org",
+            permission: "bastions:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                gone := findRow(ctx.db, "DELETE FROM bastion_vms WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(id), jsonValue(orgId)])
+                if gone.problem != "" { return jsonError(500, "Could not revoke the bastion") }
+                if gone.row.text("id") == "" { return jsonError(404, "Bastion not found") }
+                dropBastion(id)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "bastion.revoke", "bastion", id, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Domain export
+// ============================================================================
+
+export func wave1_ssh_connectDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, sshKeysRoutes())
+    routes = appendRoutes(routes, sshFanoutRoutes())
+    routes = appendRoutes(routes, sshTunnelsRoutes())
+    routes = appendRoutes(routes, connectRoutes())
+    routes = appendRoutes(routes, sessionRecordingsRoutes())
+    routes = appendRoutes(routes, sharedConsolesRoutes())
+    routes = appendRoutes(routes, bastionsRoutes())
+    return Domain { name: "wave1_ssh_connect", routes }
+}

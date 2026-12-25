@@ -1,0 +1,333 @@
+import { jsonValue, readJson } from "std/json"
+import { now } from "std/time"
+import { finite, max } from "std/math"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc } from "./api"
+
+export func defaultMetricWindowMs() number {
+    return 3 * 3600000
+}
+
+func mSpec(metric: string, label: string, unit: string, stat: string) Json {
+    return Json { metric, stat, label, unit }
+}
+
+export func ecsMetrics() Json[] {
+    return [
+        mSpec("CPUUtilization", "CPU Utilization", "%", "Average"),
+        mSpec("memory_usedutilization", "Memory Utilization", "%", "Average"),
+        mSpec("load_1m", "Load Average (1m)", "", "Average"),
+        mSpec("IntranetInRate", "Private Network In", "bit/s", "Average"),
+        mSpec("IntranetOutRate", "Private Network Out", "bit/s", "Average"),
+        mSpec("InternetInRate", "Internet In", "bit/s", "Average"),
+        mSpec("InternetOutRate", "Internet Out", "bit/s", "Average"),
+        mSpec("DiskReadBPS", "Disk Read", "bytes/s", "Average"),
+        mSpec("DiskWriteBPS", "Disk Write", "bytes/s", "Average"),
+        mSpec("DiskReadIOPS", "Disk Read IOPS", "ops/s", "Average"),
+        mSpec("DiskWriteIOPS", "Disk Write IOPS", "ops/s", "Average")
+    ]
+}
+
+func rdsMetrics() Json[] {
+    return [
+        mSpec("CpuUsage", "CPU Utilization", "%", "Average"),
+        mSpec("MemoryUsage", "Memory Utilization", "%", "Average"),
+        mSpec("DiskUsage", "Disk Utilization", "%", "Average"),
+        mSpec("IOPSUsage", "IOPS Utilization", "%", "Average"),
+        mSpec("ConnectionUsage", "Connection Utilization", "%", "Average"),
+        mSpec("MySQL_NetworkInNew", "Network In", "bit/s", "Average"),
+        mSpec("MySQL_NetworkOutNew", "Network Out", "bit/s", "Average"),
+        mSpec("MySQL_ComSelect", "Selects", "/s", "Average")
+    ]
+}
+
+func rdsPgMetrics() Json[] {
+    return [
+        mSpec("cpu_usage", "CPU Utilization", "%", "Average"),
+        mSpec("mem_usage", "Memory Utilization", "%", "Average"),
+        mSpec("local_fs_size_usage", "Disk Utilization", "%", "Average"),
+        mSpec("iops_usage", "IOPS Utilization", "%", "Average"),
+        mSpec("conn_usgae", "Connection Utilization", "%", "Average")
+    ]
+}
+
+func redisMetrics() Json[] {
+    return [
+        mSpec("StandardCpuUsage", "CPU Utilization", "%", "Average"),
+        mSpec("StandardMemoryUsage", "Memory Utilization", "%", "Average"),
+        mSpec("StandardConnectionUsage", "Connection Utilization", "%", "Average"),
+        mSpec("StandardUsedQPS", "Requests", "/s", "Average"),
+        mSpec("StandardHitRate", "Hit Rate", "%", "Average"),
+        mSpec("StandardIntranetIn", "Network In", "KB/s", "Average"),
+        mSpec("StandardIntranetOut", "Network Out", "KB/s", "Average"),
+        mSpec("StandardKeys", "Keys", "", "Average")
+    ]
+}
+
+func slbMetrics() Json[] {
+    return [
+        mSpec("InstanceActiveConnection", "Active Connections", "", "Average"),
+        mSpec("InstanceNewConnection", "New Connections", "/s", "Average"),
+        mSpec("InstanceTrafficRX", "Traffic In", "bit/s", "Average"),
+        mSpec("InstanceTrafficTX", "Traffic Out", "bit/s", "Average"),
+        mSpec("InstanceQps", "Requests", "/s", "Average"),
+        mSpec("InstanceStatusCode5xx", "5xx Responses", "/s", "Average"),
+        mSpec("InstanceRt", "Response Time", "ms", "Average")
+    ]
+}
+
+func albMetrics() Json[] {
+    return [
+        mSpec("LoadBalancerQPS", "Requests", "/s", "Average"),
+        mSpec("LoadBalancerActiveConnection", "Active Connections", "", "Average"),
+        mSpec("LoadBalancerNewConnection", "New Connections", "/s", "Average"),
+        mSpec("LoadBalancerInBits", "Traffic In", "bit/s", "Average"),
+        mSpec("LoadBalancerOutBits", "Traffic Out", "bit/s", "Average"),
+        mSpec("LoadBalancerHTTPCode5XX", "5xx Responses", "/s", "Average"),
+        mSpec("LoadBalancerRequestTime", "Request Time", "ms", "Average"),
+        mSpec("LoadBalancerUnHealthyHostCount", "Unhealthy Backends", "", "Maximum"),
+        mSpec("ConsumedLCUs", "Consumed LCUs", "", "Average")
+    ]
+}
+
+func ossMetrics() Json[] {
+    return [
+        mSpec("InternetSend", "Internet Out", "bytes", "Value"),
+        mSpec("InternetRecv", "Internet In", "bytes", "Value"),
+        mSpec("IntranetSend", "Private Out", "bytes", "Value"),
+        mSpec("IntranetRecv", "Private In", "bytes", "Value"),
+        mSpec("GetObjectCount", "GetObject Requests", "", "Value"),
+        mSpec("Availability", "Availability", "%", "Value")
+    ]
+}
+
+func fcMetrics() Json[] {
+    return [
+        mSpec("FunctionTotalInvocations", "Invocations", "", "Sum"),
+        mSpec("FunctionServerErrors", "Server Errors", "", "Sum"),
+        mSpec("FunctionClientErrors", "Client Errors", "", "Sum"),
+        mSpec("FunctionFunctionErrors", "Function Errors", "", "Sum"),
+        mSpec("FunctionAvgDuration", "Average Duration", "ms", "Average"),
+        mSpec("FunctionP99Duration", "P99 Duration", "ms", "Average"),
+        mSpec("FunctionMaxMemoryUsageMB", "Max Memory", "MB", "Maximum")
+    ]
+}
+
+export func metricTarget(typeId: string, region: string, id: string) Json {
+    if typeId == "ecs-instance" {
+        return Json {
+            region,
+            namespace: "acs_ecs_dashboard",
+            dimensions: Json { instanceId: id },
+            specs: ecsMetrics()
+        }
+    }
+    if typeId == "rds-instance" {
+        return Json {
+            region,
+            namespace: "acs_rds_dashboard",
+            dimensions: Json { instanceId: id },
+            specs: rdsMetrics(),
+            fallbackSpecs: rdsPgMetrics()
+        }
+    }
+    if typeId == "redis-instance" {
+        return Json {
+            region,
+            namespace: "acs_kvstore",
+            dimensions: Json { instanceId: id },
+            specs: redisMetrics()
+        }
+    }
+    if typeId == "slb" {
+        return Json {
+            region,
+            namespace: "acs_slb_dashboard",
+            dimensions: Json { instanceId: id },
+            specs: slbMetrics()
+        }
+    }
+    if typeId == "alb" {
+        return Json {
+            region,
+            namespace: "acs_alb",
+            dimensions: Json { loadBalancerId: id },
+            specs: albMetrics()
+        }
+    }
+    if typeId == "oss-bucket" {
+        return Json {
+            region,
+            namespace: "acs_oss_dashboard",
+            dimensions: Json { BucketName: id },
+            specs: ossMetrics()
+        }
+    }
+    if typeId == "fc-function" {
+        return Json {
+            region,
+            namespace: "acs_fc",
+            dimensions: Json { region, functionName: id },
+            specs: fcMetrics(),
+            fixedPeriod: 60
+        }
+    }
+    return jsonValue(null)
+}
+
+export func periodFor(windowMs: number) number {
+    if windowMs <= 6 * 3600000 { return 60 }
+    if windowMs <= 3 * 86400000 { return 300 }
+    return 3600
+}
+
+export func parseDatapoints(raw: Json) Json[] {
+    if raw.kind() == "array" { return raw.list() }
+    if raw.kind() == "string" && raw.asText() != "" {
+        parsed := readJson(raw.asText())
+        if parsed.kind() == "array" { return parsed.list() }
+    }
+    return []
+}
+
+func pointValue(p: Json, stat: string) Json {
+    keys := [stat, "Average", "Value", "Sum", "Maximum"]
+    for key in keys {
+        v := p.get(key)
+        if v.kind() == "number" && finite(v.asNum()) {
+            return v
+        }
+        if v.kind() == "string" && v.asText() != "" {
+            parsed := readJson(v.asText())
+            if parsed.kind() == "number" && finite(parsed.asNum()) {
+                return parsed
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+func runSpec(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    target: Json,
+    spec: Json,
+    startMs: number,
+    endMs: number,
+    period: number
+) Json {
+    var points: Json[] = []
+    var token = ""
+    var page = 0
+    for page < 5 {
+        var params = Json {
+            Namespace: target.text("namespace"),
+            MetricName: spec.text("metric"),
+            Dimensions: jsonValue([target.get("dimensions")]).encode(),
+            Period: "" + period,
+            StartTime: "" + startMs,
+            EndTime: "" + endMs,
+            Length: "1440"
+        }
+        if token != "" {
+            params = params.set("NextToken", jsonValue(token))
+        }
+        res := aliRpc(apiCfg, httpService, "cms", target.text("region"), "DescribeMetricList", params, false)
+        if !res.flag("ok") { break }
+        data := res.get("data")
+        for pt in parseDatapoints(data.get("Datapoints")) {
+            points.push(pt)
+        }
+        token = data.text("NextToken")
+        if token == "" { break }
+        page = page + 1
+    }
+
+    byTime := dict<number[]>()
+    var timestamps: number[] = []
+    for p in points {
+        tVal := p.get("timestamp")
+        var tNum = -1
+        if tVal.kind() == "number" {
+            tNum = tVal.asNum()
+        } else if tVal.kind() == "string" && tVal.asText() != "" {
+            pt := readJson(tVal.asText())
+            if pt.kind() == "number" { tNum = pt.asNum() }
+        }
+        vVal := pointValue(p, spec.text("stat"))
+        if !finite(tNum) || tNum < 0 || vVal.kind() != "number" { continue }
+        tKey := "" + tNum
+        if !byTime.has(tKey) {
+            byTime.put(tKey, [vVal.asNum()])
+            timestamps.push(tNum)
+        } else {
+            var arr = byTime.getOr(tKey, [])
+            arr.push(vVal.asNum())
+            byTime.put(tKey, arr)
+        }
+    }
+
+    if timestamps.length == 0 { return jsonValue(null) }
+    orderedTs := sorted(timestamps, (a: number, b: number) => {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    })
+
+    stat := spec.text("stat")
+    var outPoints: Json[] = []
+    for timestamp in orderedTs {
+        vals := byTime.getOr("" + timestamp, [])
+        if vals.length == 0 { continue }
+        var total = 0
+        var maxVal = vals[0]
+        for v in vals {
+            total = total + v
+            maxVal = max(maxVal, v)
+        }
+        value := stat == "Average" ? total / vals.length : (stat == "Maximum" ? maxVal : total)
+        outPoints.push(Json { timestamp, value })
+    }
+
+    return Json {
+        label: spec.text("label"),
+        unit: spec.text("unit"),
+        points: outPoints
+    }
+}
+
+func runSpecs(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    target: Json,
+    specs: Json[],
+    startMs: number,
+    endMs: number,
+    period: number
+) Json[] {
+    var out: Json[] = []
+    for s in specs {
+        series := runSpec(apiCfg, httpService, target, s, startMs, endMs, period)
+        if series.kind() == "object" {
+            out.push(series)
+        }
+    }
+    return out
+}
+
+export func fetchSeries(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    target: Json,
+    timeRange: Json
+) Json[] {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricWindowMs()
+    period := target.get("fixedPeriod").kind() == "number" ? target.num("fixedPeriod") : periodFor(endMs - startMs)
+    series := runSpecs(apiCfg, httpService, target, target.rows("specs"), startMs, endMs, period)
+    if series.length == 0 && target.get("fallbackSpecs").kind() == "array" {
+        return runSpecs(apiCfg, httpService, target, target.rows("fallbackSpecs"), startMs, endMs, period)
+    }
+    return series
+}

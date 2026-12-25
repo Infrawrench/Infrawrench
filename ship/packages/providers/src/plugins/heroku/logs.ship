@@ -1,0 +1,55 @@
+import { jsonValue } from "std/json"
+import { endsWith } from "std/str"
+import { min, max } from "std/math"
+import { Dict, includes } from "std/collections"
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { herokuRequest, herokuFetchText } from "./api"
+import { enc } from "./kit"
+
+export func logSources() string[] {
+    return ["All logs", "App logs", "Heroku logs", "Router logs"]
+}
+
+export func fetchHerokuLogs(token: string, caCert: string, services: HostServices, poolState: Dict<number>, appId: string, tailLines: number, filterVal: string, dynoName: string) Json {
+    sources := logSources()
+    active := filterVal != "" && includes(sources, filterVal) ? filterVal : sources[0]
+    linesCount := tailLines > 0 ? min(1500, max(1, tailLines)) : 200
+    var body = Json {
+        lines: linesCount,
+        tail: false
+    }
+    if active == "App logs" { body = body.set("source", jsonValue("app")) }
+    if active == "Heroku logs" { body = body.set("source", jsonValue("heroku")) }
+    if active == "Router logs" {
+        body = body.set("source", jsonValue("heroku"))
+        body = body.set("dyno_name", jsonValue("router"))
+    }
+    if dynoName != "" && active != "Router logs" {
+        body = body.set("dyno_name", jsonValue(dynoName))
+    }
+
+    sessionRes := herokuRequest(token, caCert, services, poolState, "/apps/" + enc(appId) + "/log-sessions", Json {
+        method: "POST",
+        body
+    })
+    if !sessionRes.flag("ok") { return sessionRes }
+
+    logplexUrl := sessionRes.get("data").text("logplex_url")
+    var text = ""
+    if logplexUrl != "" {
+        textRes := herokuFetchText(caCert, services, logplexUrl)
+        if !textRes.flag("ok") { return textRes }
+        text = textRes.text("text")
+    }
+    if text != "" && !endsWith(text, "\n") {
+        text = text + "\n"
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            text,
+            containers: sources,
+            activeContainer: active
+        }
+    }
+}

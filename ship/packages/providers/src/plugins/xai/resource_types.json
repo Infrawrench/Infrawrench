@@ -1,0 +1,1087 @@
+[
+  {
+    "id": "model",
+    "description": "A model available to this xAI API key, with pricing (including cached and long-context rates) and input/output modalities",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "cpu",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["language", "image-generation", "video-generation", "embedding"]
+      },
+      {
+        "key": "ownedBy",
+        "label": "Owned By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "aliases",
+        "label": "Aliases",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inputModalities",
+        "label": "Input Modalities",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputModalities",
+        "label": "Output Modalities",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "longContextThreshold",
+        "label": "Long-Context Threshold",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxPromptLength",
+        "label": "Max Prompt Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "reasoningEfforts",
+        "label": "Reasoning Efforts",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultReasoningEffort",
+        "label": "Default Reasoning Effort",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "promptTextTokenPrice",
+        "label": "Prompt Text Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "completionTextTokenPrice",
+        "label": "Completion Text Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cachedPromptTextTokenPrice",
+        "label": "Cached Prompt Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "promptTextTokenPriceLongContext",
+        "label": "Prompt Text Price (Long Context)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "completionTextTokenPriceLongContext",
+        "label": "Completion Text Price (Long Context)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cachedPromptTextTokenPriceLongContext",
+        "label": "Cached Prompt Price (Long Context)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "promptImageTokenPrice",
+        "label": "Prompt Image Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "imagePrice",
+        "label": "Image Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "searchPrice",
+        "label": "Search Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "imagePricingTiers",
+        "label": "Image Price Tiers",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "Pass as `model` in inference requests"
+      },
+      {
+        "key": "ownedBy",
+        "label": "Owned By",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "custom-voice",
+    "description": "A text-to-speech voice: xAI's built-in voices plus this team's custom clones",
+    "supportsUpdate": true,
+    "iconKey": "mic",
+    "displayName": "Voice",
+    "pluralDisplayName": "Voices",
+    "fields": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "builtIn",
+        "label": "Built-in",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gender",
+        "label": "Gender",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "accent",
+        "label": "Accent",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "age",
+        "label": "Age",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "useCase",
+        "label": "Use Case",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tone",
+        "label": "Tone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false,
+        "description": "Pass as `voice_id` in POST /v1/tts"
+      },
+      {
+        "key": "name",
+        "label": "Voice Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file",
+    "description": "A file uploaded to xAI storage and referenceable by ID in chat attachments",
+    "iconKey": "file",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "bytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "publicUrl",
+        "label": "Public URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicUrlExpiresAt",
+        "label": "Public URL Expires",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "sensitive": false
+      },
+      {
+        "key": "publicUrl",
+        "label": "Public URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch",
+    "description": "A batch inference job, with per-request success/error/pending counts",
+    "dependsOn": [
+      {
+        "fieldKey": "createApiKeyId",
+        "targetTypeId": "api-key",
+        "label": "created by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "layers",
+    "displayName": "Batch",
+    "pluralDisplayName": "Batchs",
+    "fields": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "cancelTime",
+        "label": "Cancelled",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cancelMessage",
+        "label": "Cancellation Reason",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createApiKeyId",
+        "label": "Created By API Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numRequests",
+        "label": "Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numPending",
+        "label": "Pending",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numSuccess",
+        "label": "Succeeded",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numError",
+        "label": "Errored",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numCancelled",
+        "label": "Cancelled Requests",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "skill",
+    "description": "A hosted skill bundle (SKILL.md plus files) that requests can reference by id. Uploaded from your own code; listed and deleted here.",
+    "supportsDelete": true,
+    "iconKey": "code",
+    "displayName": "Skill",
+    "pluralDisplayName": "Skills",
+    "fields": [
+      {
+        "key": "skillId",
+        "label": "Skill ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultVersion",
+        "label": "Default Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "skillId",
+        "label": "Skill ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Skill Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection",
+    "description": "A managed vector collection for retrieval (requires a management key). Create, rename, describe and delete.",
+    "dependsOn": [
+      {
+        "fieldKey": "embeddingModel",
+        "targetTypeId": "model",
+        "label": "embeds with"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "collectionId",
+        "label": "Collection ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "embeddingModel",
+        "label": "Embedding Model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chunking",
+        "label": "Chunking",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "collectionType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "documentsCount",
+        "label": "Documents",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "fieldDefinitions",
+        "label": "Metadata Fields",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "collectionId",
+        "label": "Collection ID",
+        "sensitive": false,
+        "description": "Pass in `collection_ids` on the collections_search tool."
+      },
+      {
+        "key": "name",
+        "label": "Collection Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection-document",
+    "description": "A file indexed into an xAI collection (requires a management key), with its processing status. Attach, re-index and remove.",
+    "dependsOn": [
+      {
+        "fieldKey": "collectionId",
+        "targetTypeId": "collection",
+        "label": "indexed in"
+      },
+      {
+        "fieldKey": "fileId",
+        "targetTypeId": "file",
+        "label": "indexes"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "file",
+    "displayName": "Collection Document",
+    "pluralDisplayName": "Collection Documents",
+    "fields": [
+      {
+        "key": "collectionId",
+        "label": "Collection",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "collectionName",
+        "label": "Collection Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileId",
+        "label": "File",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "processingStatus",
+        "label": "Processing Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "contentType",
+        "label": "Content Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filePath",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata Fields",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastIndexedAt",
+        "label": "Last Indexed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false
+      },
+      {
+        "key": "collectionId",
+        "label": "Collection ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "A team API key (requires a management key). Create, rename, re-scope, rate-limit, rotate and delete.",
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createTime",
+      "parentKey": "userId"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "redactedApiKey",
+        "label": "Redacted Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "acls",
+        "label": "ACLs",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "qps",
+        "label": "Queries / second",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "qpm",
+        "label": "Queries / minute",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tpm",
+        "label": "Tokens / minute",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "modifyTime",
+        "label": "Modified",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userId",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "redactedApiKey",
+        "label": "Redacted Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "audit-event",
+    "description": "An entry from the xAI team audit log (requires a management key)",
+    "supportsDelete": false,
+    "iconKey": "list",
+    "displayName": "Audit Event",
+    "pluralDisplayName": "Audit Events",
+    "fields": [
+      {
+        "key": "eventId",
+        "label": "Event ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "eventTime",
+        "label": "Time",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userEmail",
+        "label": "User Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userName",
+        "label": "User Name",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "eventId",
+        "label": "Event ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "invoice",
+    "description": "A team invoice with its line items and payment status (requires a management key). Read-only.",
+    "supportsDelete": false,
+    "iconKey": "receipt",
+    "displayName": "Invoice",
+    "pluralDisplayName": "Invoices",
+    "fields": [
+      {
+        "key": "invoiceId",
+        "label": "Invoice ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "invoiceNumber",
+        "label": "Invoice Number",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["INVALID", "PENDING", "PAID", "WILL_NEVER_BE_CHARGED", "FAILED"]
+      },
+      {
+        "key": "billingCycle",
+        "label": "Billing Cycle",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "chargeTime",
+        "label": "Charge Due",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subtotal",
+        "label": "Subtotal (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tax",
+        "label": "Tax (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "total",
+        "label": "Total (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lineCount",
+        "label": "Line Items",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "chargeAttempts",
+        "label": "Charge Attempts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "invoiceNumber",
+        "label": "Invoice Number",
+        "sensitive": false
+      },
+      {
+        "key": "total",
+        "label": "Total (USD)",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "spending-limit",
+    "description": "The team's postpaid monthly spending limit and this billing period's running invoice (requires a management key). The soft limit is editable.",
+    "supportsMetrics": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "dashboard",
+    "displayName": "Spending Limit",
+    "pluralDisplayName": "Spending Limits",
+    "fields": [
+      {
+        "key": "softLimit",
+        "label": "Monthly Spending Limit (USD)",
+        "kind": "number",
+        "required": true,
+        "description": "Postpaid usage stops once prepaid credit is exhausted and this much has been spent this month. Set 0 to use prepaid credit only."
+      },
+      {
+        "key": "effectiveLimit",
+        "label": "Effective Limit (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hardLimit",
+        "label": "Hard Limit (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hardLimitOverride",
+        "label": "Hard Limit Override (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingCycle",
+        "label": "Billing Cycle",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentSpend",
+        "label": "Current Period Total (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prepaidCredits",
+        "label": "Prepaid Credits (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prepaidCreditsUsed",
+        "label": "Prepaid Credits Used (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "softLimit",
+        "label": "Monthly Spending Limit (USD)",
+        "sensitive": false
+      },
+      {
+        "key": "currentSpend",
+        "label": "Current Spend",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

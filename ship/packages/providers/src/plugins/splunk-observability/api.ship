@@ -1,0 +1,207 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, indexOf, substring, len, join, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func vendorName() string {
+    return "Splunk Observability"
+}
+
+export func formatTruncatedMessage(path: string, items: number, maxPages: number, maxItems: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    var cap = read
+    if maxPages > 0 {
+        cap = "" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + read + ")"
+    } else if maxItems > 0 {
+        cap = "" + maxItems + " items"
+    }
+    return vendorName() + ": " + path + " has more than Infrawrench reads. It stopped at " + cap + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func normalizeRealm(raw: string) string {
+    r := toLower(trim(raw))
+    matches := findMatches("(?:app|api|ingest|stream)\\.([a-z]{2}[0-9])\\.", "", r).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 1 && parts[1].asText() != "" {
+            return parts[1].asText()
+        }
+    }
+    return r != "" ? r : "us0"
+}
+
+export func apiBase(ctx: Json) string {
+    return "https://api." + ctx.text("realm") + ".observability.splunkcloud.com"
+}
+
+export func appUrl(ctx: Json) string {
+    return "https://app." + ctx.text("realm") + ".observability.splunkcloud.com"
+}
+
+export func streamBase(ctx: Json) string {
+    return "https://stream." + ctx.text("realm") + ".observability.splunkcloud.com"
+}
+
+export func withQuery(url: string, query: Json) string {
+    if query.kind() != "object" { return url }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    if parts.length == 0 { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + join(parts, "&")
+}
+
+export func friendlyError(status: number, rawMessage: string) string {
+    sep := indexOf(rawMessage, ": ")
+    if sep >= 0 {
+        body := substring(rawMessage, sep + 2, len(rawMessage))
+        parsed := readJson(body)
+        if parsed.kind() == "object" && parsed.text("message") != "" {
+            return "Splunk Observability API error " + status + ": " + parsed.text("message")
+        }
+    }
+    return rawMessage
+}
+
+export func sfRequest(ctx: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: withQuery(apiBase(ctx) + path, query),
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            "X-SF-Token": ctx.text("token")
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        caCert: ctx.text("caCert")
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return res.set("error", jsonValue(friendlyError(status, res.text("error"))))
+    }
+    return res
+}
+
+export func offsetList(
+    ctx: Json,
+    http: HttpHostServices,
+    path: string,
+    query: Json,
+    pageSize: number,
+    method: string,
+    body: Json,
+    idKey: string
+) Json {
+    page := pageSize > 0 ? pageSize : 1000
+    maxPages := 100
+    resultCeiling := 10000
+    reqMethod := method != "" ? method : "GET"
+    var out: Json[] = []
+    var seen: string[] = []
+    var i = 0
+    for i < maxPages {
+        baseQuery := query.kind() == "object" ? query : Json {}
+        q := baseQuery.set("limit", jsonValue(page)).set("offset", jsonValue(out.length))
+        res := sfRequest(ctx, http, reqMethod, path, q, body)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        resBody := res.get("body")
+        var items: Json[] = []
+        var hasTotal = false
+        var total = 0
+        if resBody.kind() == "array" {
+            items = resBody.list()
+        } else {
+            pageCheck := requireListPage(resBody, vendorName(), path, "results")
+            if !pageCheck.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    items: [],
+                    incomplete: true,
+                    error: pageCheck.text("error")
+                }
+            }
+            items = pageCheck.rows("items")
+            if resBody.get("count").kind() == "number" {
+                hasTotal = true
+                total = resBody.num("count")
+            }
+        }
+        if idKey != "" {
+            for row in items {
+                idVal := row.get(idKey)
+                if idVal.kind() != "string" { continue }
+                id := idVal.asText()
+                if id == "" { continue }
+                if includes(seen, id) {
+                    return Json {
+                        ok: false,
+                        status: 0,
+                        items: [],
+                        incomplete: true,
+                        error: vendorName() + ": " + path + " answered " + id + " on two pages, so it is not paging by offset. Refusing to read that as the whole list."
+                    }
+                }
+                seen.push(id)
+            }
+        }
+        for row in items { out.push(row) }
+        if !hasTotal {
+            if items.length < page {
+                return Json { ok: true, items: out }
+            }
+            i = i + 1
+            continue
+        }
+        if out.length >= total {
+            return Json { ok: true, items: out }
+        }
+        if items.length == 0 {
+            if out.length >= resultCeiling {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    items: [],
+                    incomplete: true,
+                    error: formatTruncatedMessage(path, out.length, 0, resultCeiling)
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        i = i + 1
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: formatTruncatedMessage(path, out.length, maxPages, 0)
+    }
+}

@@ -1,0 +1,318 @@
+import { jsonValue } from "std/json"
+import { startsWith, endsWith, stripSuffix, join } from "std/str"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dotcomGet, ghecGet, ownerSegment, statusOf } from "./api"
+import { probeDeployKeys, probeMemberKeys } from "./ssh_keys"
+import { currentYearMonth } from "./usage"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func capabilityDefs() Json[] {
+    return [
+        Json {
+            id: "costs",
+            hasOrg: true,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("organization_administration:read", "Organization: Administration (read)"),
+                perm("manage_billing:enterprise", "Enterprise (classic token): manage_billing:enterprise")
+            ]
+        },
+        Json {
+            id: "budgets",
+            hasOrg: true,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("organization_administration:write", "Organization: Administration (read and write)"),
+                perm("manage_billing:enterprise", "Enterprise (classic token): manage_billing:enterprise")
+            ]
+        },
+        Json {
+            id: "copilot-seats",
+            hasOrg: true,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("organization_copilot_seat_management:write", "Organization: GitHub Copilot Business (read and write)"),
+                perm("manage_billing:copilot", "Enterprise (classic token): manage_billing:copilot")
+            ]
+        },
+        Json {
+            id: "copilot-metrics",
+            hasOrg: true,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("organization_copilot_metrics:read", "Organization: Organization Copilot metrics (read)"),
+                perm("read:enterprise", "Enterprise (classic token): read:enterprise")
+            ]
+        },
+        Json {
+            id: "hosted-runners",
+            hasOrg: true,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("organization_administration:write", "Organization: Administration (read and write)"),
+                perm("manage_runners:enterprise", "Enterprise (classic token): manage_runners:enterprise")
+            ]
+        },
+        Json {
+            id: "runners",
+            hasOrg: true,
+            hasEnt: false,
+            requiredPermissions: [
+                perm("organization_self_hosted_runners:write", "Organization: Self-hosted runners (read and write)")
+            ]
+        },
+        Json {
+            id: "caches",
+            hasOrg: true,
+            hasEnt: false,
+            requiredPermissions: [
+                perm("organization_administration:read", "Organization: Administration (read)"),
+                perm("actions:write", "Repository: Actions (read and write)")
+            ]
+        },
+        Json {
+            id: "codespaces",
+            hasOrg: true,
+            hasEnt: false,
+            requiredPermissions: [
+                perm("organization_codespaces:write", "Organization: Organization codespaces (read and write)")
+            ]
+        },
+        Json {
+            id: "secret-scanning",
+            hasOrg: true,
+            hasEnt: false,
+            requiredPermissions: [
+                perm("secret_scanning_alerts:write", "Repository: Secret scanning alerts (read and write)")
+            ]
+        },
+        Json {
+            id: "vulnerabilities",
+            hasOrg: true,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("vulnerability_alerts:read", "Repository: Dependabot alerts (read)"),
+                perm("security_events", "Enterprise (classic token): security_events or repo")
+            ]
+        },
+        Json {
+            id: "deploy-keys",
+            hasOrg: true,
+            hasEnt: false,
+            requiredPermissions: [
+                perm("administration:read", "Repository: Administration (read)"),
+                perm("metadata:read", "Repository: Metadata (read)")
+            ]
+        },
+        Json {
+            id: "member-ssh-keys",
+            hasOrg: true,
+            hasEnt: false,
+            requiredPermissions: [
+                perm("members:read", "Organization: Members (read)")
+            ]
+        },
+        Json {
+            id: "cost-centers",
+            hasOrg: false,
+            hasEnt: true,
+            requiredPermissions: [
+                perm("manage_billing:enterprise", "Enterprise (classic token): manage_billing:enterprise")
+            ]
+        }
+    ]
+}
+
+func runProbeCall(ctx: Json, httpService: HttpHostServices, capId: string, ym: Json) Json {
+    owner := ctx.get("owner")
+    isOrg := owner.text("kind") == "org"
+    slug := ownerSegment(owner)
+
+    if capId == "costs" {
+        if isOrg {
+            return dotcomGet(ctx, httpService, "/organizations/" + slug + "/settings/billing/usage/summary", ym)
+        }
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/usage/summary", ym)
+    }
+    if capId == "budgets" {
+        if isOrg {
+            return dotcomGet(ctx, httpService, "/organizations/" + slug + "/settings/billing/budgets", Json { per_page: 1 })
+        }
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/budgets", Json { per_page: 1 })
+    }
+    if capId == "copilot-seats" {
+        if isOrg {
+            return dotcomGet(ctx, httpService, "/orgs/" + slug + "/copilot/billing/seats", Json { per_page: 1 })
+        }
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/copilot/billing/seats", Json { per_page: 1 })
+    }
+    if capId == "copilot-metrics" {
+        if isOrg {
+            return dotcomGet(ctx, httpService, "/orgs/" + slug + "/copilot/metrics/reports/organization-28-day/latest", jsonValue(null))
+        }
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/copilot/metrics/reports/enterprise-28-day/latest", jsonValue(null))
+    }
+    if capId == "hosted-runners" {
+        if isOrg {
+            return dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners", Json { per_page: 1 })
+        }
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners", Json { per_page: 1 })
+    }
+    if capId == "runners" {
+        return dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/runners", Json { per_page: 1 })
+    }
+    if capId == "caches" {
+        return dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/cache/usage-by-repository", Json { per_page: 1 })
+    }
+    if capId == "codespaces" {
+        return dotcomGet(ctx, httpService, "/orgs/" + slug + "/codespaces", Json { per_page: 1 })
+    }
+    if capId == "secret-scanning" {
+        return dotcomGet(ctx, httpService, "/orgs/" + slug + "/secret-scanning/alerts", Json { per_page: 1 })
+    }
+    if capId == "vulnerabilities" {
+        if isOrg {
+            return dotcomGet(ctx, httpService, "/orgs/" + slug + "/dependabot/alerts", Json { state: "open", per_page: 1 })
+        }
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/dependabot/alerts", Json { state: "open", per_page: 1 })
+    }
+    if capId == "deploy-keys" {
+        return probeDeployKeys(ctx, httpService)
+    }
+    if capId == "member-ssh-keys" {
+        return probeMemberKeys(ctx, httpService)
+    }
+    if capId == "cost-centers" {
+        return ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/cost-centers", jsonValue(null))
+    }
+    return Json { ok: false, status: 0, error: "Unknown capability " + capId }
+}
+
+func probeCapability(ctx: Json, httpService: HttpHostServices, cap: Json, ym: Json) Json {
+    id := cap.text("id")
+    isOrg := ctx.get("owner").text("kind") == "org"
+    supported := isOrg ? cap.flag("hasOrg") : cap.flag("hasEnt")
+    if !supported {
+        return Json {
+            capabilityId: id,
+            status: "unknown",
+            message: isOrg
+                ? "Only available to enterprise accounts."
+                : "Only available to organization accounts. Add each organization as its own account for this."
+        }
+    }
+    res := runProbeCall(ctx, httpService, id, ym)
+    if res.flag("ok") {
+        return Json { capabilityId: id, status: "ok" }
+    }
+    st := statusOf(res)
+    msg := res.text("error")
+    if st == 401 {
+        return Json {
+            capabilityId: id,
+            status: "unknown",
+            message: "GitHub rejected the token. It may have expired or been revoked."
+        }
+    }
+    if st == 403 || st == 404 {
+        allPerms := cap.rows("requiredPermissions")
+        var relevant: Json[] = []
+        for p in allPerms {
+            isEntPerm := startsWith(p.text("label"), "Enterprise")
+            if (isOrg && !isEntPerm) || (!isOrg && isEntPerm) {
+                relevant.push(p)
+            }
+        }
+        missing := relevant.length > 0 ? relevant : allPerms
+        return Json {
+            capabilityId: id,
+            status: "missing",
+            missingPermissions: missing,
+            message: msg
+        }
+    }
+    return Json {
+        capabilityId: id,
+        status: "unknown",
+        message: msg
+    }
+}
+
+export func verifyGitHubCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    userRes := dotcomGet(ctx, httpService, "/user", jsonValue(null))
+    ym := currentYearMonth()
+    var checks: Json[] = []
+    for cap in capabilityDefs() {
+        checks.push(probeCapability(ctx, httpService, cap, ym))
+    }
+    var out = Json { checks }
+    if userRes.flag("ok") {
+        login := userRes.get("body").text("login")
+        if login != "" {
+            owner := ctx.get("owner")
+            who := owner.text("kind") == "org" ? "organization" : "enterprise"
+            out = out.set("identity", jsonValue(login + " on " + who + " " + owner.text("slug")))
+        }
+    }
+    return out
+}
+
+export func githubPolicyTemplate(capabilityIds: string[]) Json {
+    orgPerms := dict<string>()
+    var entScopes: string[] = []
+    for cap in capabilityDefs() {
+        if !includes(capabilityIds, cap.text("id")) { continue }
+        for p in cap.rows("requiredPermissions") {
+            pId := p.text("id")
+            pLabel := p.text("label")
+            if startsWith(pLabel, "Enterprise") {
+                if !includes(entScopes, pId) { entScopes.push(pId) }
+            } else {
+                orgPerms.put(pId, pLabel)
+            }
+        }
+    }
+    for id in orgPerms.keys() {
+        if endsWith(id, ":read") {
+            writeId := stripSuffix(id, ":read") + ":write"
+            if orgPerms.has(writeId) {
+                orgPerms.remove(id)
+            }
+        }
+    }
+    orgLabels := sorted(orgPerms.values(), compareText)
+    sortedEnt := sorted(entScopes, compareText)
+
+    var lines: string[] = [
+        "Organization account: fine-grained personal access token",
+        "  Resource owner: the organization",
+        "  Repository access: All repositories"
+    ]
+    for l in orgLabels {
+        lines.push("  " + l)
+    }
+    lines.push("")
+    lines.push("Enterprise account: personal access token (classic)")
+    if sortedEnt.length > 0 {
+        for s in sortedEnt {
+            lines.push("  " + s)
+        }
+    } else {
+        lines.push("  (none of the picked capabilities apply)")
+    }
+
+    return Json {
+        formatLabel: "Token permissions",
+        language: "text",
+        document: join(lines, "\n"),
+        instructions: "Create the token under Settings, Developer settings, Personal access tokens. Enterprise accounts need a classic token, as fine-grained tokens cannot reach enterprise endpoints. The owner must be an organization (or enterprise) owner or billing manager.",
+        helpLink: Json {
+            label: "Create a fine-grained token",
+            url: "https://github.com/settings/personal-access-tokens/new"
+        }
+    }
+}

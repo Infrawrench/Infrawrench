@@ -1,0 +1,153 @@
+import { jsonValue, readJson } from "std/json"
+import { split, trim } from "std/str"
+import {
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+export func mapPagerDutyTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    description := fieldString(fields, "description")
+    importId := resource.text("externalId")
+
+    if rtId == "pagerduty-service" {
+        policy := fieldString(fields, "escalationPolicyId")
+        if name == "" || policy == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            escalation_policy: tfStr(policy)
+        }
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        resolve := fieldNumber(fields, "autoResolveMinutes")
+        if resolve.kind() == "number" {
+            attributes = attributes.set("auto_resolve_timeout", tfNum(resolve.asNum() * 60))
+        }
+        ack := fieldNumber(fields, "acknowledgementTimeoutMinutes")
+        if ack.kind() == "number" {
+            attributes = attributes.set("acknowledgement_timeout", tfNum(ack.asNum() * 60))
+        }
+        return Json {
+            resource: Json { "type": "pagerduty_service", name, attributes, importId }
+        }
+    }
+
+    if rtId == "pagerduty-team" {
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        return Json {
+            resource: Json { "type": "pagerduty_team", name, attributes, importId }
+        }
+    }
+
+    if rtId == "pagerduty-business-service" {
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        poc := fieldString(fields, "pointOfContact")
+        if poc != "" { attributes = attributes.set("point_of_contact", tfStr(poc)) }
+        team := fieldString(fields, "teamId")
+        if team != "" { attributes = attributes.set("team", tfStr(team)) }
+        return Json {
+            resource: Json { "type": "pagerduty_business_service", name, attributes, importId }
+        }
+    }
+
+    if rtId == "pagerduty-escalation-policy" {
+        if name == "" { return jsonValue(null) }
+        rawRules := fieldString(fields, "rulesJson")
+        parsedRules := rawRules != "" ? readJson(rawRules) : readJson("[]")
+        rules := parsedRules.kind() == "array" ? parsedRules.list() : []
+        if rules.length != 1 { return jsonValue(null) }
+        only := rules[0]
+        targets := only.rows("targets")
+        if targets.length != 1 { return jsonValue(null) }
+        target := targets[0]
+        targetId := target.text("id")
+        if targetId == "" { return jsonValue(null) }
+
+        var attributes = Json { name: tfStr(name) }
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        loops := fieldNumber(fields, "numLoops")
+        if loops.kind() == "number" {
+            attributes = attributes.set("num_loops", tfNum(loops.asNum()))
+        }
+        delay := only.get("delay").kind() == "number" ? only.num("delay") : 30
+        tType := target.text("type") != "" ? target.text("type") : "user_reference"
+        attributes = attributes.set("rule", tfBlock(Json {
+            escalation_delay_in_minutes: tfNum(delay),
+            target: tfBlock(Json {
+                "type": tfStr(tType),
+                id: tfStr(targetId)
+            })
+        }))
+        return Json {
+            resource: Json { "type": "pagerduty_escalation_policy", name, attributes, importId }
+        }
+    }
+
+    if rtId == "pagerduty-maintenance-window" {
+        start := fieldString(fields, "startTime")
+        end := fieldString(fields, "endTime")
+        if start == "" || end == "" || fieldString(fields, "state") == "past" {
+            return jsonValue(null)
+        }
+        var svcItems: Json[] = []
+        for part in split(fieldString(fields, "serviceIds"), ",") {
+            s := trim(part)
+            if s != "" { svcItems.push(tfStr(s)) }
+        }
+        if svcItems.length == 0 { return jsonValue(null) }
+        var attributes = Json {
+            start_time: tfStr(start),
+            end_time: tfStr(end),
+            services: tfList(svcItems)
+        }
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        mwName := description != "" ? description : resource.text("displayName")
+        return Json {
+            resource: Json {
+                "type": "pagerduty_maintenance_window",
+                name: mwName,
+                attributes,
+                importId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func pagerdutyTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "pagerduty",
+            source: "PagerDuty/pagerduty",
+            version: "~> 3.0"
+        },
+        providerConfig: Json {
+            token: tfRef("var.pagerduty_token")
+        },
+        variables: [
+            Json {
+                name: "pagerduty_token",
+                description: "PagerDuty REST API key (Integrations, API Access Keys)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "pagerduty-service",
+            "pagerduty-team",
+            "pagerduty-business-service",
+            "pagerduty-escalation-policy",
+            "pagerduty-maintenance-window"
+        ]
+    }
+}

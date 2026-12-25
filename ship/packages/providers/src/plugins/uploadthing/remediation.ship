@@ -1,0 +1,33 @@
+import { trim, replace } from "std/str"
+import { testPattern } from "std/regex"
+
+func shellQuote(value: string) string {
+    if value != "" && testPattern("^[A-Za-z0-9_\\-.,/:=@+%]+$", "", value) {
+        return value
+    }
+    return "'" + replace(value, "'", "'\"'\"'") + "'"
+}
+
+export func uploadthingRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "ut-file" { return [] }
+    var key = trim(resource.get("fields").text("key"))
+    if key == "" { key = trim(resource.text("externalId")) }
+    if key == "" { return [] }
+    payload := Json { fileKeys: [key] }.encode()
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS -X POST https://api.uploadthing.com/v6/deleteFiles -H \"x-uploadthing-api-key: $UPLOADTHING_API_KEY\" -H 'Content-Type: application/json' -d " + shellQuote(payload),
+            description: "Delete the upload that never completed; it cannot be served and only takes up the listing.",
+            destructive: true,
+            placeholders: [
+                Json {
+                    name: "UPLOADTHING_API_KEY",
+                    description: "The UploadThing secret API key for this app (sk_live_...)"
+                }
+            ]
+        }
+    ]
+}

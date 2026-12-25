@@ -1,0 +1,163 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { join, toLower } from "std/str"
+import { resolveUrl } from "std/url"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    catalogHosts,
+    catalogRegions,
+    createApiConfig,
+    osListProjects,
+    osToken
+} from "./api"
+import { createOpenStackClient } from "./client"
+import { openstackRemediationCommands } from "./remediation"
+import { mapOpenStackTerraformResource, openstackTerraformExport } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listOpenStackCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    http := httpOf(services)
+    cfgRes := createApiConfig(creds)
+    if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+    cfg := cfgRes.get("config")
+    tokenCache := dict<Json>()
+
+    if fieldKey == "project" {
+        pRes := osListProjects(cfg, http)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        var out: Json[] = []
+        for p in pRes.rows("projects") {
+            out.push(Json {
+                id: p.text("name"),
+                label: p.text("name"),
+                description: p.text("id")
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    if fieldKey == "region" {
+        tRes := osToken(cfg, tokenCache, http, false)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        catalog := tRes.get("tokenInfo").rows("catalog")
+        var out: Json[] = []
+        for r in catalogRegions(catalog) {
+            out.push(Json { id: r, label: r })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    if fieldKey == "endpointHosts" {
+        tRes := osToken(cfg, tokenCache, http, false)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        catalog := tRes.get("tokenInfo").rows("catalog")
+        parsedAuth := resolveUrl(cfg.text("authUrl"), "")
+        authHost := parsedAuth.kind() == "object" ? toLower(parsedAuth.text("hostname")) : ""
+        var out: Json[] = []
+        for h in catalogHosts(catalog, cfg.text("region"), cfg.text("iface")) {
+            host := h.text("host")
+            if host == authHost { continue }
+            var svcs: string[] = []
+            for sv in h.rows("services") { svcs.push(sv.asText()) }
+            out.push(Json {
+                id: host,
+                label: host,
+                description: join(svcs, ", ")
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    return ClientReply.Err("OpenStack plugin: no options for \"" + fieldKey + "\"", 0)
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(openstackTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapOpenStackTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createOpenStackClient(creds, types, services),
+        testCredentials: testCredentials(),
+        remediationCommands: (finding: Json) => openstackRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listOpenStackCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "openstack")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected openstack resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"servers\":[],\"projects\":[],\"token\":{\"catalog\":[]}}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":srv-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-openstack",
+                    displayName: "sample-openstack",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+                renderSidebar := client.renderSidebarItem
+                if renderSidebar != null {
+                    sidebar := renderSidebar(Json {
+                        id: "acc_1:" + firstTypeId + ":srv-1",
+                        resourceTypeId: firstTypeId,
+                        name: "sample-openstack",
+                        displayName: "sample-openstack",
+                        status: "active",
+                        fields: Json {}
+                    })
+                    assertEq(sidebar.kind(), "object")
+                }
+            },
+            _ => { fail("expected PluginClient for openstack") },
+        }
+    }
+}

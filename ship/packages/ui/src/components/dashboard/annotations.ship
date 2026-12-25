@@ -1,0 +1,97 @@
+import { readJson } from "std/json"
+import { trim, len } from "std/str"
+import { isoMillis } from "std/time"
+import { sorted, compareText, groupBy, unique, map } from "std/collections"
+import { compareLabels, dateText, systemLocale } from "std/intl"
+import { validDay } from "../dates"
+import { bucketStart } from "./periods"
+
+export func annotationError(raw: string) string {
+    note := readJson(raw)
+    start := note.text("startDate")
+    end := note.text("endDate")
+    text := trim(note.text("text"))
+    if !validDay(start) { return "Pick a date for the annotation." }
+    if text == "" { return "An annotation needs some text; that is the whole point of it." }
+    if len(text) > 500 { return "Keep the note under 500 characters." }
+    if note.get("endDate").present() {
+        if !validDay(end) { return "The end date isn't a date." }
+        if compareText(end,start) < 0 { return "The end date can't be before the start date." }
+        if (isoMillis(end)-isoMillis(start))/86400000 >= 366 { return "An annotation can span at most 366 days." }
+    }
+    return ""
+}
+
+func spanText(note: Json) string {
+    start := note.text("startDate")
+    end := note.text("endDate")
+    first := dateText(isoMillis(start),"month-day",systemLocale(),"UTC")
+    if compareText(end,start) <= 0 { return first }
+    return first + " – " + dateText(isoMillis(end),"month-day",systemLocale(),"UTC")
+}
+
+export func annotationSubtitle(note: Json) string {
+    scope := note.get("costReportId").kind() == "null" ? "Org-wide" : "This report"
+    return spanText(note) + " · " + scope
+}
+
+func withScope(note: Json) Json {
+    return note.set("subtitle",annotationSubtitle(note))
+}
+
+func position(dates: string[], day: string) number {
+    for i, date := range dates {
+        if date == day { return i }
+    }
+    return -1
+}
+
+// Attach to an existing bucket. A note covering a sparse series never
+// introduces a new date or stretches the axis.
+export func markers(notes: Json[], dates: string[], bin: string) Json[] {
+    if dates.length == 0 || notes.length == 0 { return [] }
+    ordered := sorted(unique(dates),(a: string,b: string) => compareText(a,b))
+    var located: Json[] = []
+    for note in notes {
+        if !validDay(note.text("startDate")) { continue }
+        start := bucketStart(note.text("startDate"),bin)
+        day := note.text("endDate")
+        end := validDay(day) && compareText(day,note.text("startDate")) > 0 ? bucketStart(day,bin) : start
+        if compareText(end,ordered[0]) < 0 || compareText(start,ordered[ordered.length-1]) > 0 { continue }
+        var bucket = ""
+        var reach = ""
+        for date in ordered {
+            if bucket == "" && compareText(date,start) >= 0 { bucket = date }
+            if compareText(date,end) <= 0 { reach = date }
+        }
+        if bucket != "" { located.push(Json { bucket, reach, note }) }
+    }
+    var result: Json[] = []
+    entries := sorted(located,(a: Json,b: Json) => compareText(a.text("bucket"),b.text("bucket")))
+    for group in groupBy(entries,(item: Json) => item.text("bucket")) {
+        bucket := group[0].text("bucket")
+        var last = bucket
+        for entry in group {
+            if compareText(entry.text("reach"),last) > 0 { last = entry.text("reach") }
+        }
+        items := map(group,(item: Json) => withScope(item.get("note")))
+        rows := sorted(items,(a: Json,b: Json) => a.text("startDate") == b.text("startDate") ?
+            compareLabels(a.text("id"),b.text("id")) : compareText(a.text("startDate"),b.text("startDate")))
+        result.push(Json { index: result.length+1, bucket, at: position(dates,bucket), end: last == bucket ? -1 : position(dates,last),
+            dates: spanText(rows[0]), title: rows[0].get("text"), extra: rows.length-1, notes: rows })
+    }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func annotation_bounds_and_leap_days_validate_correctly() {
+        note := Json { id: "b", startDate: "2024-02-29", text: "Scale", costReportId: null }
+        assertEq(annotationError(note.encode()), "")
+        assert(annotationError(note.set("startDate", "2026-02-29").encode()) != "")
+        assertContains(annotationError(note.set("endDate", "2025-03-01").encode()), "366")
+    }
+}

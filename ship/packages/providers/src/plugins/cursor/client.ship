@@ -1,0 +1,1385 @@
+import { readJson, jsonValue } from "std/json"
+import { trim, toLower, split, join, replace, startsWith, stripPrefix, indexOf, substring, len, trimEndChars } from "std/str"
+import { round, min, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { numberText, compareLabels } from "std/intl"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    adminApiDocs,
+    analyticsApiDocs,
+    dayMs,
+    interactiveEventPages,
+    makeCursorConfig,
+    isAccessDeniedStatus,
+    isUnavailableStatus,
+    isoDay,
+    getTeamMembers,
+    getTeamSpend,
+    getDailyUsageRange,
+    getUsageEvents,
+    getAuditLogs,
+    setUserSpendLimit,
+    removeTeamMember,
+    getBillingGroups,
+    getBillingGroup,
+    createBillingGroup,
+    updateBillingGroup,
+    deleteBillingGroup,
+    changeBillingGroupMembers,
+    getDirectoryGroups,
+    getDirectoryGroup,
+    getDirectoryGroupMembers,
+    createDirectoryGroup,
+    updateDirectoryGroup,
+    deleteDirectoryGroup,
+    changeDirectoryGroupMembers,
+    getRepoBlocklists,
+    upsertRepoBlocklist,
+    deleteRepoBlocklist,
+    getAnalytics,
+    getAiCommits
+} from "./api"
+import {
+    fetchCursorCostData,
+    isPaidSeat,
+    parseSeatPricing,
+    seatMonthlyPrice,
+    seatTier
+} from "./cost_data"
+import { buildCursorSeats, configuredSeatPrices, seatWindowDays } from "./seats"
+import { renderCursorDetail, renderCursorSidebarItem } from "./render"
+import {
+    analyticsSeries,
+    dailyUsageSeries,
+    eventSeries,
+    memberActivity,
+    modelUsage,
+    numVal
+} from "./usage"
+
+func pluginId() string { return "cursor" }
+func teamId() string { return "team" }
+func cacheTtlMs() number { return 60000 }
+func activityWindowMs() number { return 30 * dayMs() }
+export func defaultMetricsWindowMs() number { return 30 * dayMs() }
+func maxLimitDollars() number { return 2147483647 }
+func listMembersForGroups() number { return 10 }
+
+func dollarsFromCents(v: Json) number {
+    return round(numVal(v)) / 100
+}
+
+func nowIso() string {
+    return isoFromMillis(now())
+}
+
+// Returns Json { ok, value (number or null), error }
+export func parseDollarLimit(raw: string, label: string) Json {
+    trimmed := trim(raw)
+    stripped := startsWith(trimmed, "$") ? stripPrefix(trimmed, "$") : trimmed
+    if stripped == "" {
+        return Json { ok: true, value: null }
+    }
+    if !testPattern("^[0-9]+$", "", stripped) {
+        return Json {
+            ok: false,
+            error: label + " must be a whole number of US dollars between 0 and 2,147,483,647, or empty to remove it."
+        }
+    }
+    val := parseNumber(stripped)
+    if !finite(val) || val < 0 || val > maxLimitDollars() {
+        return Json {
+            ok: false,
+            error: label + " must be a whole number of US dollars between 0 and 2,147,483,647, or empty to remove it."
+        }
+    }
+    return Json { ok: true, value: val }
+}
+
+export func parseEmailList(raw: string) string[] {
+    var normalized = replace(raw, "\r", " ")
+    normalized = replace(normalized, "\n", " ")
+    normalized = replace(normalized, "\t", " ")
+    normalized = replace(normalized, ",", " ")
+    normalized = replace(normalized, ";", " ")
+    var out: string[] = []
+    for part in split(normalized, " ") {
+        e := toLower(trim(part))
+        if e != "" && !includes(out, e) { out.push(e) }
+    }
+    return out
+}
+
+func parseIdList(raw: string) string[] {
+    value := trim(raw)
+    if value == "" { return [] }
+    if startsWith(value, "[") {
+        parsed := readJson(value)
+        if parsed.kind() == "array" {
+            var ids: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { ids.push(s) }
+            }
+            return ids
+        }
+    }
+    var out: string[] = []
+    for part in split(value, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+export func parsePatterns(raw: string) string[] {
+    normalized := replace(replace(raw, "\r", "\n"), "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        p := trim(part)
+        if p != "" && !includes(out, p) { out.push(p) }
+    }
+    return out
+}
+
+// Returns Json { ok, url, error }
+export func validateRepoUrl(raw: string) Json {
+    url := trim(raw)
+    parsed := resolveUrl(url, "")
+    if parsed.kind() != "object" {
+        return Json {
+            ok: false,
+            error: "Enter the repository's full URL, for example https://github.com/acme/payments."
+        }
+    }
+    scheme := parsed.text("scheme")
+    if scheme != "https" && scheme != "http" {
+        return Json { ok: false, error: "The repository URL must start with https://." }
+    }
+    return Json { ok: true, url: trimEndChars(url, "/") }
+}
+
+func stripHttpScheme(url: string) string {
+    if startsWith(url, "https://") { return stripPrefix(url, "https://") }
+    if startsWith(url, "http://") { return stripPrefix(url, "http://") }
+    return url
+}
+
+export func createCursorClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    pricing := parseSeatPricing(credentials)
+    configuredPrices := configuredSeatPrices(credentials)
+
+    var retryDelayMs = 3000
+    var cacheEntries = dict<Json>()
+
+    currentCfg := () => makeCursorConfig(apiKey, caCert, retryDelayMs)
+
+    invalidateCache := () => {
+        cacheEntries = dict<Json>()
+    }
+
+    cacheGet := (key: string) => {
+        if !cacheEntries.has(key) { return Json { hit: false } }
+        entry := cacheEntries.getOr(key, Json {})
+        if now() - entry.num("at") < cacheTtlMs() {
+            return Json { hit: true, value: entry.get("value") }
+        }
+        cacheEntries.remove(key)
+        return Json { hit: false }
+    }
+
+    cachePut := (key: string, val: Json) => {
+        cacheEntries.put(key, Json { at: now(), value: val })
+    }
+
+    // ---- Shared reads --------------------------------------------------------
+
+    loadSnapshot := () => {
+        cached := cacheGet("snapshot")
+        if cached.flag("hit") { return Json { ok: true, snap: cached.get("value") } }
+        cfg := currentCfg()
+        endMs := now()
+        startMs := endMs - activityWindowMs()
+
+        membersRes := getTeamMembers(cfg, http)
+        if !membersRes.flag("ok") { return membersRes }
+        spendRes := getTeamSpend(cfg, http)
+        if !spendRes.flag("ok") { return spendRes }
+        usageRes := getDailyUsageRange(cfg, http, startMs, endMs, false)
+        if !usageRes.flag("ok") { return usageRes }
+
+        var spendByEmail = Json {}
+        for s in spendRes.rows("members") {
+            em := toLower(s.text("email"))
+            if em != "" { spendByEmail = spendByEmail.set(em, s) }
+        }
+        usageRows := usageRes.rows("items")
+        act := memberActivity(usageRows)
+
+        var snap = Json {
+            members: membersRes.get("items"),
+            usage: usageRes.get("items"),
+            usageStartMs: startMs,
+            usageEndMs: endMs,
+            spendByEmail,
+            activity: act,
+            activeUsers: act.keys().length
+        }
+        if spendRes.get("cycleStartMs").kind() == "number" {
+            snap = snap.set("cycleStartMs", spendRes.get("cycleStartMs"))
+        }
+        cachePut("snapshot", snap)
+        return Json { ok: true, snap }
+    }
+
+    loadRecentEvents := () => {
+        cached := cacheGet("events30d")
+        if cached.flag("hit") { return Json { ok: true, data: cached.get("value") } }
+        endMs := now()
+        res := getUsageEvents(currentCfg(), http, endMs - activityWindowMs(), endMs, "", interactiveEventPages(), true)
+        if !res.flag("ok") { return res }
+        data := Json { events: res.get("events"), truncated: res.flag("truncated") }
+        cachePut("events30d", data)
+        return Json { ok: true, data }
+    }
+
+    checkAnalyticsAvailable := () => {
+        cached := cacheGet("analytics")
+        if cached.flag("hit") { return Json { ok: true, available: cached.get("value").asBool() } }
+        endMs := now()
+        res := getAnalytics(currentCfg(), http, "dau", endMs - dayMs(), endMs)
+        if res.flag("ok") {
+            cachePut("analytics", jsonValue(true))
+            return Json { ok: true, available: true }
+        }
+        if isUnavailableStatus(res.num("status")) {
+            cachePut("analytics", jsonValue(false))
+            return Json { ok: true, available: false }
+        }
+        return res
+    }
+
+    memberIdsForEmails := (emails: string[]) => {
+        snapRes := loadSnapshot()
+        if !snapRes.flag("ok") { return snapRes }
+        byEmail := dict<string>()
+        for m in snapRes.get("snap").rows("members") {
+            if m.flag("isRemoved") { continue }
+            em := toLower(m.text("email"))
+            mId := m.text("id")
+            if em != "" && mId != "" { byEmail.put(em, mId) }
+        }
+        var unknown: string[] = []
+        for e in emails {
+            if !byEmail.has(e) { unknown.push(e) }
+        }
+        if unknown.length > 0 {
+            return Json {
+                ok: false,
+                error: "Not members of this Cursor team: " + join(unknown, ", ") + ". Use the email each member signs in to Cursor with."
+            }
+        }
+        var ids: string[] = []
+        for e in emails { ids.push(byEmail.getOr(e, "")) }
+        return Json { ok: true, ids }
+    }
+
+    // ---- Mapping -------------------------------------------------------------
+
+    buildTeamResource := (accountId: string) => {
+        snapRes := loadSnapshot()
+        if !snapRes.flag("ok") { return snapRes }
+        anRes := checkAnalyticsAvailable()
+        if !anRes.flag("ok") { return anRes }
+
+        snap := snapRes.get("snap")
+        analytics := anRes.flag("available")
+        act := snap.get("activity")
+        var currentCount = 0
+        var paidSeats = 0
+        var idleSeats = 0
+        var seatCost = 0
+        for m in snap.rows("members") {
+            if m.flag("isRemoved") { continue }
+            currentCount = currentCount + 1
+            if !isPaidSeat(m) { continue }
+            paidSeats = paidSeats + 1
+            seatCost = seatCost + seatMonthlyPrice(seatTier(m, pricing), pricing)
+            em := toLower(m.text("email"))
+            if !act.get(em).present() { idleSeats = idleSeats + 1 }
+        }
+        var cycleCents = 0
+        spendMap := snap.get("spendByEmail")
+        for em in spendMap.keys() {
+            cycleCents = cycleCents + numVal(spendMap.get(em).get("spendCents"))
+        }
+        hasCycle := snap.get("cycleStartMs").kind() == "number"
+        cycleStart := hasCycle ? isoDay(snap.num("cycleStartMs")) : ""
+        nowStr := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":team:" + teamId(),
+                pluginId: pluginId(),
+                resourceTypeId: "team",
+                accountId,
+                displayName: "Cursor team",
+                externalId: teamId(),
+                fields: Json {
+                    members: currentCount,
+                    paidSeats,
+                    idleSeats,
+                    unpaidAdmins: currentCount - paidSeats,
+                    cycleStart,
+                    cycleSpendUsd: dollarsFromCents(jsonValue(cycleCents)),
+                    estimatedSeatCostUsd: round(seatCost * 100) / 100,
+                    activeUsers30d: snap.num("activeUsers"),
+                    analyticsApi: analytics
+                },
+                resolvedOutputs: Json { teamId: teamId() },
+                secretStates: [],
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    mapMember := (accountId: string, member: Json, snap: Json) => {
+        emailRaw := member.text("email")
+        email := toLower(emailRaw)
+        id := member.text("id") != "" ? member.text("id") : email
+        spend := snap.get("spendByEmail").get(email)
+        act := snap.get("activity").get(email)
+        hasAct := act.kind() == "object"
+        tier := seatTier(member, pricing)
+        seatStatus := member.flag("isRemoved") ? "removed" :
+            tier == "none" ? "unpaid" :
+            hasAct ? "active" : "idle"
+        limitVal := spend.kind() == "object" ? spend.get("hardLimitOverrideDollars") : jsonValue(null)
+        teamLimitVal := spend.kind() == "object" ? spend.get("monthlyLimitDollars") : jsonValue(null)
+        effLimitVal := spend.kind() == "object" ? spend.get("effectivePerUserLimitDollars") : jsonValue(null)
+        nowStr := nowIso()
+        nameStr := member.text("name")
+        display := nameStr != "" ? nameStr : (emailRaw != "" ? emailRaw : id)
+        return Json {
+            id: accountId + ":team-member:" + id,
+            pluginId: pluginId(),
+            resourceTypeId: "team-member",
+            accountId,
+            displayName: display,
+            externalId: id,
+            fields: Json {
+                email: emailRaw,
+                name: nameStr,
+                role: member.text("role"),
+                seat: tier,
+                seatStatus,
+                lastActiveAt: hasAct ? act.text("lastActiveDay") : "",
+                activeDays30d: hasAct ? act.num("activeDays") : 0,
+                requests30d: hasAct ? act.num("requests") : 0,
+                acceptedLines30d: hasAct ? act.num("acceptedLines") : 0,
+                mostUsedModel: hasAct ? act.text("mostUsedModel") : "",
+                clientVersion: hasAct ? act.text("clientVersion") : "",
+                spendThisCycleUsd: spend.kind() == "object" ? dollarsFromCents(spend.get("spendCents")) : 0,
+                premiumRequests: spend.kind() == "object" ? numVal(spend.get("fastPremiumRequests")) : 0,
+                spendLimitDollars: limitVal.kind() == "number" ? limitVal : jsonValue(""),
+                teamLimitDollars: teamLimitVal.kind() == "number" ? teamLimitVal : jsonValue(""),
+                effectiveLimitDollars: effLimitVal.kind() == "number" ? effLimitVal : jsonValue("")
+            },
+            resolvedOutputs: Json { userId: id, email: emailRaw },
+            secretStates: [],
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+
+    mapModel := (accountId: string, m: Json, truncated: bool) => {
+        nowStr := nowIso()
+        modelName := m.text("model")
+        lastUsedMs := m.num("lastUsedMs")
+        var fields = Json {
+            requests30d: m.num("requests"),
+            usageBasedRequests30d: m.num("usageBasedRequests"),
+            includedRequests30d: m.num("includedRequests"),
+            usageBasedSpendUsd30d: dollarsFromCents(m.get("usageBasedCents")),
+            tokenCostUsd30d: dollarsFromCents(m.get("tokenCostCents")),
+            inputTokens30d: m.num("inputTokens"),
+            outputTokens30d: m.num("outputTokens"),
+            cacheReadTokens30d: m.num("cacheReadTokens"),
+            cacheWriteTokens30d: m.num("cacheWriteTokens"),
+            maxModeRequests30d: m.num("maxModeRequests"),
+            users30d: m.num("users"),
+            lastUsedAt: lastUsedMs > 0 ? isoFromMillis(lastUsedMs) : ""
+        }
+        if truncated { fields = fields.set("sampled", jsonValue(true)) }
+        return Json {
+            id: accountId + ":model:" + modelName,
+            pluginId: pluginId(),
+            resourceTypeId: "model",
+            accountId,
+            displayName: modelName,
+            externalId: modelName,
+            fields,
+            resolvedOutputs: Json { model: modelName },
+            secretStates: [],
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+
+    mapBillingGroup := (accountId: string, g: Json) => {
+        members := g.get("currentMembers").kind() == "array" ? g.rows("currentMembers") :
+            g.get("members").kind() == "array" ? g.rows("members") : []
+        gId := g.text("id")
+        gName := g.text("name")
+        createdRaw := g.text("createdAt")
+        createdAt := createdRaw != "" ? createdRaw : nowIso()
+        updatedAt := g.text("updatedAt") != "" ? g.text("updatedAt") : createdAt
+        var emails: string[] = []
+        var tableRows: Json[] = []
+        for m in members {
+            em := m.text("email")
+            if em != "" { emails.push(em) }
+            tableRows.push(Json {
+                userId: m.text("userId"),
+                name: m.text("name"),
+                email: em,
+                joinedAt: m.text("joinedAt"),
+                spendUsd: dollarsFromCents(m.get("spendCents"))
+            })
+        }
+        memberCount := g.get("memberCount").kind() == "number" ? g.num("memberCount") : members.length
+        dailySpend := g.get("dailySpend").kind() == "array" ? g.get("dailySpend") : jsonValue([])
+        return Json {
+            id: accountId + ":billing-group:" + gId,
+            pluginId: pluginId(),
+            resourceTypeId: "billing-group",
+            accountId,
+            displayName: gName != "" ? gName : gId,
+            externalId: gId,
+            fields: Json {
+                name: gName,
+                memberCount,
+                members: join(emails, ", "),
+                spendThisCycleUsd: dollarsFromCents(g.get("spendCents")),
+                directoryGroup: g.text("directoryGroupId"),
+                createdAt: createdRaw,
+                memberTable: jsonValue(tableRows).encode(),
+                dailySpend: dailySpend.encode()
+            },
+            resolvedOutputs: Json { groupId: gId },
+            secretStates: [],
+            createdAt,
+            updatedAt
+        }
+    }
+
+    mapDirectoryGroup := (accountId: string, g: Json, hasMembers: bool, members: Json[]) => {
+        gId := g.text("id")
+        gName := g.text("name")
+        createdRaw := g.text("createdAt")
+        updatedRaw := g.text("updatedAt")
+        createdAt := createdRaw != "" ? createdRaw : nowIso()
+        updatedAt := updatedRaw != "" ? updatedRaw : createdAt
+        limitVal := g.get("monthlySpendingLimitDollars")
+        var fields = Json {
+            name: gName,
+            memberCount: numVal(g.get("memberCount")),
+            monthlySpendingLimitDollars: limitVal.kind() == "number" ? limitVal : jsonValue(""),
+            createdAt: createdRaw,
+            updatedAt: updatedRaw
+        }
+        if hasMembers {
+            var emails: string[] = []
+            var tableRows: Json[] = []
+            for m in members {
+                em := m.text("email")
+                if em != "" { emails.push(em) }
+                tableRows.push(Json {
+                    userId: m.text("userId"),
+                    name: m.text("name"),
+                    email: em,
+                    joinedAt: m.text("joinedAt")
+                })
+            }
+            fields = fields.set("members", jsonValue(join(emails, ", ")))
+            fields = fields.set("memberTable", jsonValue(jsonValue(tableRows).encode()))
+        }
+        return Json {
+            id: accountId + ":directory-group:" + gId,
+            pluginId: pluginId(),
+            resourceTypeId: "directory-group",
+            accountId,
+            displayName: gName != "" ? gName : gId,
+            externalId: gId,
+            fields,
+            resolvedOutputs: Json { groupId: gId },
+            secretStates: [],
+            createdAt,
+            updatedAt
+        }
+    }
+
+    mapBlocklist := (accountId: string, r: Json) => {
+        nowStr := nowIso()
+        rId := r.text("id")
+        urlStr := r.text("url")
+        var patterns: string[] = []
+        for p in r.rows("patterns") { patterns.push(p.asText()) }
+        stripped := stripHttpScheme(urlStr)
+        return Json {
+            id: accountId + ":repo-blocklist:" + rId,
+            pluginId: pluginId(),
+            resourceTypeId: "repo-blocklist",
+            accountId,
+            displayName: stripped != "" ? stripped : rId,
+            externalId: rId,
+            fields: Json {
+                url: urlStr,
+                patterns: join(patterns, ", "),
+                patternCount: patterns.length
+            },
+            resolvedOutputs: Json { repoId: rId, url: urlStr },
+            secretStates: [],
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+
+    // ---- Listing & Single Reads ----------------------------------------------
+
+    handleRefusedList := (res: Json) => {
+        if res.num("status") == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    listResourcesInner := (typeId: string, accountId: string) => {
+        if typeId == "team" {
+            tRes := buildTeamResource(accountId)
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, items: [tRes.get("resource")] }
+        }
+        if typeId == "team-member" {
+            snapRes := loadSnapshot()
+            if !snapRes.flag("ok") { return snapRes }
+            snap := snapRes.get("snap")
+            var out: Json[] = []
+            for m in snap.rows("members") { out.push(mapMember(accountId, m, snap)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "model" {
+            evRes := loadRecentEvents()
+            if !evRes.flag("ok") { return evRes }
+            data := evRes.get("data")
+            truncated := data.flag("truncated")
+            if truncated { reportUnreadListPart(Json { idPrefixes: [""] }) }
+            var out: Json[] = []
+            for m in modelUsage(data.rows("events")) {
+                out.push(mapModel(accountId, m, truncated))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "billing-group" {
+            res := getBillingGroups(currentCfg(), http)
+            if !res.flag("ok") { return handleRefusedList(res) }
+            var out: Json[] = []
+            for g in res.rows("groups") { out.push(mapBillingGroup(accountId, g)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "directory-group" {
+            cfg := currentCfg()
+            res := getDirectoryGroups(cfg, http)
+            if !res.flag("ok") { return handleRefusedList(res) }
+            groups := res.rows("items")
+            withMembers := groups.length <= listMembersForGroups()
+            var out: Json[] = []
+            for g in groups {
+                if withMembers {
+                    mRes := getDirectoryGroupMembers(cfg, http, g.text("id"))
+                    if !mRes.flag("ok") { return handleRefusedList(mRes) }
+                    out.push(mapDirectoryGroup(accountId, g, true, mRes.rows("items")))
+                } else {
+                    out.push(mapDirectoryGroup(accountId, g, false, []))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "repo-blocklist" {
+            res := getRepoBlocklists(currentCfg(), http)
+            if !res.flag("ok") { return handleRefusedList(res) }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapBlocklist(accountId, r)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Cursor plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInner := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "billing-group" {
+            res := getBillingGroup(currentCfg(), http, extId)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapBillingGroup(accountId, res.get("group")) }
+        }
+        if typeId == "directory-group" {
+            cfg := currentCfg()
+            gRes := getDirectoryGroup(cfg, http, extId)
+            if !gRes.flag("ok") { return gRes }
+            mRes := getDirectoryGroupMembers(cfg, http, extId)
+            if !mRes.flag("ok") { return mRes }
+            return Json { ok: true, resource: mapDirectoryGroup(accountId, gRes.get("group"), true, mRes.rows("items")) }
+        }
+        listRes := listResourcesInner(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == extId {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "Cursor plugin: resource " + typeId + "/" + extId + " not found" }
+    }
+
+    membershipDiff := (currentIds: string[], rawEmails: string) => {
+        wantedRes := memberIdsForEmails(parseEmailList(rawEmails))
+        if !wantedRes.flag("ok") { return wantedRes }
+        var wantedIds: string[] = []
+        for item in wantedRes.rows("ids") { wantedIds.push(item.asText()) }
+        var add: string[] = []
+        var remove: string[] = []
+        for id in wantedIds {
+            if !includes(currentIds, id) { add.push(id) }
+        }
+        for id in currentIds {
+            if !includes(wantedIds, id) { remove.push(id) }
+        }
+        return Json { ok: true, add, remove }
+    }
+
+    enterpriseTeamSeries := (startMs: number, endMs: number) => {
+        anRes := checkAnalyticsAvailable()
+        if !anRes.flag("ok") { return anRes }
+        if !anRes.flag("available") { return Json { ok: true, series: [] } }
+        cfg := currentCfg()
+        var out: Json[] = []
+
+        dauRes := getAnalytics(cfg, http, "dau", startMs, endMs)
+        if dauRes.flag("ok") {
+            rows := dauRes.rows("items")
+            out.push(analyticsSeries(rows, "CLI active users", "users", (r: Json) => r.text("date"), (r: Json) => numVal(r.get("cli_dau"))))
+            out.push(analyticsSeries(rows, "Cloud agent active users", "users", (r: Json) => r.text("date"), (r: Json) => numVal(r.get("cloud_agent_dau"))))
+            out.push(analyticsSeries(rows, "Bugbot active users", "users", (r: Json) => r.text("date"), (r: Json) => numVal(r.get("bugbot_dau"))))
+        } else if !isUnavailableStatus(dauRes.num("status")) {
+            return dauRes
+        }
+
+        editsRes := getAnalytics(cfg, http, "agent-edits", startMs, endMs)
+        if editsRes.flag("ok") {
+            rows := editsRes.rows("items")
+            out.push(analyticsSeries(rows, "Agent diffs accepted", "diffs", (r: Json) => r.text("event_date"), (r: Json) => numVal(r.get("total_accepted_diffs"))))
+            out.push(analyticsSeries(rows, "Agent lines accepted", "lines", (r: Json) => r.text("event_date"), (r: Json) => numVal(r.get("total_lines_accepted"))))
+        } else if !isUnavailableStatus(editsRes.num("status")) {
+            return editsRes
+        }
+
+        tabsRes := getAnalytics(cfg, http, "tabs", startMs, endMs)
+        if tabsRes.flag("ok") {
+            rows := tabsRes.rows("items")
+            out.push(analyticsSeries(rows, "Tab lines accepted", "lines", (r: Json) => r.text("event_date"), (r: Json) => numVal(r.get("total_lines_accepted"))))
+        } else if !isUnavailableStatus(tabsRes.num("status")) {
+            return tabsRes
+        }
+
+        commitsRes := getAiCommits(cfg, http, startMs, endMs, 5)
+        if commitsRes.flag("ok") {
+            rows := commitsRes.rows("items")
+            out.push(analyticsSeries(rows, "AI lines committed", "lines", (c: Json) => c.text("commitTs"), (c: Json) => numVal(c.get("tabLinesAdded")) + numVal(c.get("composerLinesAdded"))))
+            out.push(analyticsSeries(rows, "Non-AI lines committed", "lines", (c: Json) => c.text("commitTs"), (c: Json) => numVal(c.get("nonAiLinesAdded"))))
+        } else if !isUnavailableStatus(commitsRes.num("status")) {
+            return commitsRes
+        }
+
+        return Json { ok: true, series: out }
+    }
+
+    analyticsModelSeries := (model: string, startMs: number, endMs: number) => {
+        anRes := checkAnalyticsAvailable()
+        if !anRes.flag("ok") { return anRes }
+        if !anRes.flag("available") { return Json { ok: true, series: [] } }
+        res := getAnalytics(currentCfg(), http, "models", startMs, endMs)
+        if !res.flag("ok") {
+            if isUnavailableStatus(res.num("status")) { return Json { ok: true, series: [] } }
+            return res
+        }
+        rows := res.rows("items")
+        return Json {
+            ok: true,
+            series: [
+                analyticsSeries(rows, "Messages (all surfaces)", "messages", (r: Json) => r.text("date"), (r: Json) => numVal(r.get("model_breakdown").get(model).get("messages"))),
+                analyticsSeries(rows, "Members using it", "users", (r: Json) => r.text("date"), (r: Json) => numVal(r.get("model_breakdown").get(model).get("users")))
+            ]
+        }
+    }
+
+    // ---- Domain-specific capabilities ----------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("setRetryDelayMs", (args: Json[]) => {
+        if args.length > 0 && args[0].present() {
+            retryDelayMs = args[0].asNum()
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("fetchSeats", (args: Json[]) => {
+        options := args.length > 1 ? args[1] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        lookbackDays := options.get("lookbackDays").kind() == "number" ? options.num("lookbackDays") : 30
+        winDays := seatWindowDays(lookbackDays)
+        snapRes := loadSnapshot()
+        if !snapRes.flag("ok") { return ClientReply.Err(snapRes.text("error"), snapRes.num("status")) }
+        anRes := checkAnalyticsAvailable()
+        if !anRes.flag("ok") { return ClientReply.Err(anRes.text("error"), anRes.num("status")) }
+        snap := snapRes.get("snap")
+        enterprise := anRes.flag("available")
+        startMs := snap.num("usageEndMs") - winDays * dayMs()
+
+        var combinedUsage: Json[] = []
+        if startMs < snap.num("usageStartMs") {
+            cacheKey := "seat-usage:" + winDays
+            cached := cacheGet(cacheKey)
+            if cached.flag("hit") {
+                for r in cached.get("value").list() { combinedUsage.push(r) }
+            } else {
+                olderRes := getDailyUsageRange(currentCfg(), http, startMs, snap.num("usageStartMs") - 1, false)
+                if !olderRes.flag("ok") { return ClientReply.Err(olderRes.text("error"), olderRes.num("status")) }
+                cachePut(cacheKey, olderRes.get("items"))
+                for r in olderRes.rows("items") { combinedUsage.push(r) }
+            }
+        }
+        for r in snap.rows("usage") { combinedUsage.push(r) }
+
+        seats := buildCursorSeats(Json {
+            members: snap.get("members"),
+            usage: combinedUsage,
+            windowStartDay: isoDay(startMs),
+            windowDays: winDays,
+            pricing,
+            configured: configuredPrices,
+            enterprise
+        })
+        return ClientReply.Ok(jsonValue(seats))
+    })
+
+    capabilities.put("removeSeat", (args: Json[]) => {
+        seat := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        memberId := seat.text("memberId")
+        email := seat.text("email")
+        id := startsWith(memberId, "user_") ? memberId : (email != "" ? email : memberId)
+        invalidateCache()
+        res := removeTeamMember(currentCfg(), http, id)
+        if !res.flag("ok") {
+            if isAccessDeniedStatus(res.num("status")) {
+                return ClientReply.Err("Cursor refused to remove the member. Removing members through the API needs an Enterprise plan and an Admin API key with the admin scope; otherwise remove them from the Members page of the team dashboard.", res.num("status"))
+            }
+            if res.num("status") > 0 {
+                return ClientReply.Err("Cursor refused to remove the member: " + res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err(res.text("error"), 0)
+        }
+        data := res.get("data")
+        if data.get("success").kind() == "boolean" && !data.flag("success") {
+            return ClientReply.Err("Cursor did not remove the member.", 0)
+        }
+        if data.flag("hasBillingCycleUsage") {
+            return ClientReply.Ok(Json {
+                effective: "end-of-cycle",
+                message: "Removed from the team. They used credits this cycle, so Cursor keeps the seat billed until the cycle ends."
+            })
+        }
+        return ClientReply.Ok(Json {
+            effective: "immediate",
+            message: "Removed from the team."
+        })
+    })
+
+    // ---- Typed PluginClient --------------------------------------------------
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInner(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInner(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInner(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            outputs := res.get("resource").get("resolvedOutputs")
+            val := outputs.get(outputKey)
+            if val.present() { return ClientReply.Ok(jsonValue(val.asText())) }
+            return ClientReply.Err("Cursor plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "billing-group" || typeId == "directory-group" {
+                snapRes := loadSnapshot()
+                if !snapRes.flag("ok") { return ClientReply.Err(snapRes.text("error"), snapRes.num("status")) }
+                var policies: Json[] = []
+                for m in snapRes.get("snap").rows("members") {
+                    mId := m.text("id")
+                    if m.flag("isRemoved") || mId == "" { continue }
+                    mName := m.text("name")
+                    mEmail := m.text("email")
+                    policies.push(Json {
+                        id: mId,
+                        label: mName != "" ? mName : mEmail,
+                        description: mEmail,
+                        category: m.text("role") == "member" ? "Members" : "Admins"
+                    })
+                }
+                sortedPolicies := sorted(policies, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+                var fields: Json[] = [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: typeId == "billing-group" ? "Platform engineering" : "Contractors",
+                        description: "Must be unique within the team."
+                    }
+                ]
+                if typeId == "directory-group" {
+                    fields.push(Json {
+                        key: "monthlySpendingLimitDollars",
+                        label: "Monthly spending limit (USD)",
+                        kind: "number",
+                        required: false,
+                        minValue: 0,
+                        maxValue: maxLimitDollars(),
+                        stepValue: 1,
+                        description: "Whole US dollars per member per month. Leave empty for no limit."
+                    })
+                }
+                fields.push(Json {
+                    key: "memberIds",
+                    label: "Members",
+                    kind: "policy-picker",
+                    required: false,
+                    policies: sortedPolicies,
+                    description: "Team members to add to the group. You can change them later."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "repo-blocklist" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "url",
+                            label: "Repository URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://github.com/acme/payments"
+                        },
+                        Json {
+                            key: "patterns",
+                            label: "Blocked patterns",
+                            kind: "string-list",
+                            required: true,
+                            placeholder: "*.env",
+                            addLabel: "Add pattern",
+                            minEntries: 1,
+                            description: "Glob patterns of files Cursor must not read, for example secrets/**"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Cursor plugin: " + typeId + " cannot be created", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            invalidateCache()
+            cfg := currentCfg()
+
+            if typeId == "billing-group" || typeId == "directory-group" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("A group name is required.", 0) }
+                memberIds := parseIdList(fields.text("memberIds"))
+                if typeId == "billing-group" {
+                    cRes := createBillingGroup(cfg, http, name)
+                    if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                    gId := cRes.get("group").text("id")
+                    mRes := changeBillingGroupMembers(cfg, http, gId, "add", memberIds)
+                    if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                    gRes := getResourceInner(typeId, accountId + ":" + typeId + ":" + gId, accountId)
+                    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    return ClientReply.Ok(gRes.get("resource"))
+                }
+                parsedLimit := parseDollarLimit(fields.text("monthlySpendingLimitDollars"), "The monthly spending limit")
+                if !parsedLimit.flag("ok") { return ClientReply.Err(parsedLimit.text("error"), 0) }
+                cRes := createDirectoryGroup(cfg, http, name)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                gId := cRes.get("group").text("id")
+                if parsedLimit.get("value").kind() == "number" {
+                    uRes := updateDirectoryGroup(cfg, http, gId, Json { monthlySpendingLimitDollars: parsedLimit.get("value") })
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                }
+                mRes := changeDirectoryGroupMembers(cfg, http, gId, "add", memberIds)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                gRes := getResourceInner(typeId, accountId + ":" + typeId + ":" + gId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "repo-blocklist" {
+                urlCheck := validateRepoUrl(fields.text("url"))
+                if !urlCheck.flag("ok") { return ClientReply.Err(urlCheck.text("error"), 0) }
+                patterns := parsePatterns(fields.text("patterns"))
+                if patterns.length == 0 { return ClientReply.Err("Add at least one pattern to block.", 0) }
+                savedRes := upsertRepoBlocklist(cfg, http, urlCheck.text("url"), patterns)
+                if !savedRes.flag("ok") { return ClientReply.Err(savedRes.text("error"), savedRes.num("status")) }
+                repo := savedRes.get("repo")
+                if !repo.present() { return ClientReply.Err("Cursor did not return the saved blocklist.", 0) }
+                return ClientReply.Ok(mapBlocklist(accountId, repo))
+            }
+
+            return ClientReply.Err("Cursor plugin: " + typeId + " cannot be created", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+            cfg := currentCfg()
+
+            if typeId == "team-member" {
+                if !fields.get("spendLimitDollars").exists() {
+                    return ClientReply.Err("The spend limit is the only editable field on a team member.", 0)
+                }
+                parsedLimit := parseDollarLimit(fields.text("spendLimitDollars"), "The spend limit")
+                if !parsedLimit.flag("ok") { return ClientReply.Err(parsedLimit.text("error"), 0) }
+                snapRes := loadSnapshot()
+                if !snapRes.flag("ok") { return ClientReply.Err(snapRes.text("error"), snapRes.num("status")) }
+                var found = jsonValue(null)
+                for m in snapRes.get("snap").rows("members") {
+                    if m.text("id") == extId || toLower(m.text("email")) == toLower(extId) {
+                        found = m
+                        break
+                    }
+                }
+                email := found.present() ? found.text("email") : ""
+                if email == "" { return ClientReply.Err("Cursor plugin: team member " + extId + " not found", 0) }
+                if found.flag("isRemoved") { return ClientReply.Err("This member has been removed from the team.", 0) }
+                setRes := setUserSpendLimit(cfg, http, email, parsedLimit.get("value"))
+                if !setRes.flag("ok") { return ClientReply.Err(setRes.text("error"), setRes.num("status")) }
+                invalidateCache()
+                gRes := getResourceInner(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "billing-group" {
+                if fields.get("name").exists() {
+                    name := trim(fields.text("name"))
+                    if name == "" { return ClientReply.Err("A group name cannot be empty.", 0) }
+                    uRes := updateBillingGroup(cfg, http, extId, Json { name })
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                }
+                if fields.get("members").exists() {
+                    curRes := getBillingGroup(cfg, http, extId)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    grp := curRes.get("group")
+                    curMembers := grp.get("currentMembers").kind() == "array" ? grp.rows("currentMembers") : grp.rows("members")
+                    var curIds: string[] = []
+                    for m in curMembers {
+                        uid := m.text("userId")
+                        if uid != "" { curIds.push(uid) }
+                    }
+                    diff := membershipDiff(curIds, fields.text("members"))
+                    if !diff.flag("ok") { return ClientReply.Err(diff.text("error"), 0) }
+                    var toAdd: string[] = []
+                    for a in diff.rows("add") { toAdd.push(a.asText()) }
+                    var toRemove: string[] = []
+                    for rm in diff.rows("remove") { toRemove.push(rm.asText()) }
+                    aRes := changeBillingGroupMembers(cfg, http, extId, "add", toAdd)
+                    if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                    rRes := changeBillingGroupMembers(cfg, http, extId, "remove", toRemove)
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                }
+                invalidateCache()
+                gRes := getResourceInner(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "directory-group" {
+                var patch = Json {}
+                if fields.get("name").exists() {
+                    name := trim(fields.text("name"))
+                    if name == "" { return ClientReply.Err("A group name cannot be empty.", 0) }
+                    patch = patch.set("name", jsonValue(name))
+                }
+                if fields.get("monthlySpendingLimitDollars").exists() {
+                    parsedLimit := parseDollarLimit(fields.text("monthlySpendingLimitDollars"), "The monthly spending limit")
+                    if !parsedLimit.flag("ok") { return ClientReply.Err(parsedLimit.text("error"), 0) }
+                    if parsedLimit.get("value").kind() == "number" {
+                        patch = patch.set("monthlySpendingLimitDollars", parsedLimit.get("value"))
+                    } else {
+                        patch = patch.set("clearMonthlySpendingLimitDollars", jsonValue(true))
+                    }
+                }
+                if fields.get("members").exists() {
+                    curRes := getDirectoryGroupMembers(cfg, http, extId)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    var curIds: string[] = []
+                    for m in curRes.rows("items") {
+                        uid := m.text("userId")
+                        if uid != "" { curIds.push(uid) }
+                    }
+                    diff := membershipDiff(curIds, fields.text("members"))
+                    if !diff.flag("ok") { return ClientReply.Err(diff.text("error"), 0) }
+                    var toAdd: string[] = []
+                    for a in diff.rows("add") { toAdd.push(a.asText()) }
+                    var toRemove: string[] = []
+                    for rm in diff.rows("remove") { toRemove.push(rm.asText()) }
+                    aRes := changeDirectoryGroupMembers(cfg, http, extId, "add", toAdd)
+                    if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                    rRes := changeDirectoryGroupMembers(cfg, http, extId, "remove", toRemove)
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                }
+                if patch.keys().length > 0 {
+                    uRes := updateDirectoryGroup(cfg, http, extId, patch)
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                }
+                invalidateCache()
+                gRes := getResourceInner(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "repo-blocklist" {
+                if !fields.get("patterns").exists() {
+                    return ClientReply.Err("The patterns are the only editable field on a blocklist.", 0)
+                }
+                patterns := parsePatterns(fields.text("patterns"))
+                if patterns.length == 0 {
+                    return ClientReply.Err("Add at least one pattern, or delete the blocklist instead.", 0)
+                }
+                listRes := getRepoBlocklists(cfg, http)
+                if !listRes.flag("ok") { return ClientReply.Err(listRes.text("error"), listRes.num("status")) }
+                var existing = jsonValue(null)
+                for r in listRes.rows("items") {
+                    if r.text("id") == extId {
+                        existing = r
+                        break
+                    }
+                }
+                if !existing.present() || existing.text("url") == "" {
+                    return ClientReply.Err("Cursor plugin: blocklist " + extId + " not found", 0)
+                }
+                savedRes := upsertRepoBlocklist(cfg, http, existing.text("url"), patterns)
+                if !savedRes.flag("ok") { return ClientReply.Err(savedRes.text("error"), savedRes.num("status")) }
+                repo := savedRes.get("repo").present() ? savedRes.get("repo") : existing.set("patterns", jsonValue(patterns))
+                return ClientReply.Ok(mapBlocklist(accountId, repo))
+            }
+
+            return ClientReply.Err("Cursor plugin: " + typeId + " cannot be edited", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            invalidateCache()
+            cfg := currentCfg()
+            if typeId == "team-member" {
+                res := removeTeamMember(cfg, http, extId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "billing-group" {
+                res := deleteBillingGroup(cfg, http, extId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "directory-group" {
+                res := deleteDirectoryGroup(cfg, http, extId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "repo-blocklist" {
+                res := deleteRepoBlocklist(cfg, http, extId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Cursor plugin: " + typeId + " cannot be deleted", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := externalIdOf(resourceId)
+            colon := indexOf(actionId, ":")
+            verb := colon >= 0 ? substring(actionId, 0, colon) : actionId
+            userId := colon >= 0 ? substring(actionId, colon + 1, len(actionId)) : ""
+            if verb == "remove-from-group" && userId != "" {
+                invalidateCache()
+                cfg := currentCfg()
+                if typeId == "billing-group" {
+                    res := changeBillingGroupMembers(cfg, http, extId, "remove", [userId])
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if typeId == "directory-group" {
+                    res := changeDirectoryGroupMembers(cfg, http, extId, "remove", [userId])
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            return ClientReply.Err("Cursor plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            tr := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            nowVal := now()
+            endMs := tr.get("endMs").kind() == "number" ? min(tr.num("endMs"), nowVal) : nowVal
+            startMs := tr.get("startMs").kind() == "number" ? tr.num("startMs") : endMs - defaultMetricsWindowMs()
+            extId := externalIdOf(resourceId)
+            cfg := currentCfg()
+
+            if rtId == "team" {
+                uRes := getDailyUsageRange(cfg, http, startMs, endMs, true)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                var out = dailyUsageSeries(uRes.rows("items"), false)
+                entRes := enterpriseTeamSeries(startMs, endMs)
+                if !entRes.flag("ok") { return ClientReply.Err(entRes.text("error"), entRes.num("status")) }
+                for s in entRes.rows("series") { out.push(s) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if rtId == "team-member" {
+                gRes := getResourceInner(rtId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                email := toLower(gRes.get("resource").get("fields").text("email"))
+                if email == "" { return ClientReply.Ok(jsonValue([])) }
+                uRes := getDailyUsageRange(cfg, http, startMs, endMs, true)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                eRes := getUsageEvents(cfg, http, startMs, endMs, email, 5, true)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                var own: Json[] = []
+                for r in uRes.rows("items") {
+                    if toLower(r.text("email")) == email { own.push(r) }
+                }
+                var out = eventSeries(eRes.rows("events"))
+                for s in dailyUsageSeries(own, true) { out.push(s) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if rtId == "model" {
+                eRes := getUsageEvents(cfg, http, startMs, endMs, "", interactiveEventPages(), true)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                var own: Json[] = []
+                for e in eRes.rows("events") {
+                    if e.text("model") == extId { own.push(e) }
+                }
+                var out = eventSeries(own)
+                mRes := analyticsModelSeries(extId, startMs, endMs)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                for s in mRes.rows("series") { out.push(s) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if rtId == "billing-group" {
+                gRes := getBillingGroup(cfg, http, extId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                startDay := isoDay(startMs)
+                endDay := isoDay(endMs)
+                var filtered: Json[] = []
+                for d in gRes.get("group").rows("dailySpend") {
+                    dd := d.text("date")
+                    if dd >= startDay && dd <= endDay { filtered.push(d) }
+                }
+                return ClientReply.Ok(jsonValue([
+                    analyticsSeries(filtered, "Spend", "USD", (d: Json) => d.text("date"), (d: Json) => dollarsFromCents(d.get("spendCents")))
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchCursorCostData(currentCfg(), http, pricing, costRange, 0)
+            if !res.flag("ok") {
+                if isAccessDeniedStatus(res.num("status")) {
+                    return ClientReply.Err("Cursor rejected the API key. Cost collection needs a team API key created by a team admin (Teams or Enterprise plan).", res.num("status"))
+                }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            gRes := getResourceInner(rtId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            f := gRes.get("resource").get("fields")
+
+            if rtId == "team" {
+                idle := numVal(f.get("idleSeats"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Paid seats", value: "" + numVal(f.get("paidSeats")) },
+                    Json {
+                        label: "Idle seats",
+                        value: "" + idle,
+                        variant: idle > 0 ? "status-degraded" : "status-healthy"
+                    },
+                    Json { label: "Cycle spend", value: "$" + fixed(numVal(f.get("cycleSpendUsd")), 2) }
+                ]))
+            }
+            if rtId == "team-member" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Seat", value: f.text("seatStatus") },
+                    Json { label: "Cycle spend", value: "$" + fixed(numVal(f.get("spendThisCycleUsd")), 2) },
+                    Json { label: "Requests (30d)", value: numberText(numVal(f.get("requests30d")), "en-US", "", -1, -1) }
+                ]))
+            }
+            if rtId == "model" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Requests (30d)", value: numberText(numVal(f.get("requests30d")), "en-US", "", -1, -1) },
+                    Json { label: "Usage spend", value: "$" + fixed(numVal(f.get("usageBasedSpendUsd30d")), 2) },
+                    Json { label: "Members", value: "" + numVal(f.get("users30d")) }
+                ]))
+            }
+            if rtId == "billing-group" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Members", value: "" + numVal(f.get("memberCount")) },
+                    Json { label: "Cycle spend", value: "$" + fixed(numVal(f.get("spendThisCycleUsd")), 2) }
+                ]))
+            }
+            if rtId == "directory-group" {
+                limVal := f.get("monthlySpendingLimitDollars")
+                limStr := !limVal.present() || (limVal.kind() == "string" && limVal.asText() == "") ?
+                    "None" : "$" + numVal(limVal)
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Members", value: "" + numVal(f.get("memberCount")) },
+                    Json { label: "Monthly limit", value: limStr }
+                ]))
+            }
+            if rtId == "repo-blocklist" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Patterns", value: "" + numVal(f.get("patternCount")) }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        getLogs: (typeId: string, _resourceId: string, _accountId: string, params: Json) => {
+            if typeId != "team" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            container := "audit-log"
+            endMs := now()
+            tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+            res := getAuditLogs(currentCfg(), http, endMs - 30 * dayMs() + 60000, endMs, tailLines)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            sortedEvs := sorted(res.rows("events"), (a: Json, b: Json) => compareText(a.text("timestamp"), b.text("timestamp")))
+            var lines: string[] = []
+            for e in sortedEvs {
+                evData := e.get("event_data")
+                dataStr := evData.kind() == "object" && evData.keys().length > 0 ? " " + evData.encode() : ""
+                ipStr := e.text("ip_address") != "" ? " from " + e.text("ip_address") : ""
+                emStr := e.text("user_email") != "" ? e.text("user_email") : "-"
+                lines.push(e.text("timestamp") + " " + e.text("event_type") + " " + emStr + ipStr + dataStr + "\n")
+            }
+            return ClientReply.Ok(Json {
+                text: join(lines, ""),
+                containers: [container],
+                activeContainer: container
+            })
+        },
+
+        verifyCredentials: () => {
+            var checks: Json[] = []
+            var identity = ""
+            mRes := getTeamMembers(currentCfg(), http)
+            if mRes.flag("ok") {
+                var activeCount = 0
+                for m in mRes.rows("items") {
+                    if !m.flag("isRemoved") { activeCount = activeCount + 1 }
+                }
+                identity = "Cursor team (" + activeCount + " members)"
+                checks.push(Json { capabilityId: "read", status: "ok" })
+            } else if isAccessDeniedStatus(mRes.num("status")) {
+                checks.push(Json {
+                    capabilityId: "read",
+                    status: "missing",
+                    missingPermissions: [Json { id: "read-only", label: "Team API key (read-only or admin scope)" }],
+                    message: "Cursor rejected the key. Check it was copied in full and has not been revoked.",
+                    helpLink: Json { label: "Admin API keys", url: adminApiDocs() }
+                })
+            } else {
+                checks.push(Json { capabilityId: "read", status: "unknown", message: mRes.text("error") })
+            }
+
+            checks.push(Json {
+                capabilityId: "write",
+                status: "unknown",
+                message: "Cursor offers no read-only way to check a key's scope. With a read-only key, listing and costs work and edits fail with a permission error."
+            })
+
+            anRes := checkAnalyticsAvailable()
+            if anRes.flag("ok") {
+                if anRes.flag("available") {
+                    checks.push(Json { capabilityId: "analytics", status: "ok" })
+                } else {
+                    checks.push(Json {
+                        capabilityId: "analytics",
+                        status: "missing",
+                        missingPermissions: [
+                            Json { id: "enterprise", label: "Enterprise plan" },
+                            Json { id: "admin", label: "Team API key with the admin scope" }
+                        ],
+                        message: "The Analytics API answered with an access error: it is Enterprise-only and needs an admin-scoped key. Everything else keeps working.",
+                        helpLink: Json { label: "Analytics API", url: analyticsApiDocs() }
+                    })
+                }
+            } else {
+                checks.push(Json { capabilityId: "analytics", status: "unknown", message: anRes.text("error") })
+            }
+
+            var result = Json { checks }
+            if identity != "" { result = result.set("identity", jsonValue(identity)) }
+            return ClientReply.Ok(result)
+        },
+
+        renderDetail: (resource: Json) => {
+            schema := renderCursorDetail(resource)
+            return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+        },
+
+        renderSidebarItem: (resource: Json) => renderCursorSidebarItem(resource),
+
+        capabilities
+    }
+}

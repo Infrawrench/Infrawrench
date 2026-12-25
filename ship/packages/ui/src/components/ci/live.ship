@@ -1,0 +1,130 @@
+import { jsonValue } from "std/json"
+import { groupBy, includes, slice } from "std/collections"
+import { substring, indexOf, startsWith } from "std/str"
+import { strings, textOr } from "../records"
+
+export func jobKey(pipeline: string, id: string) string {
+    return pipeline + "\0" + id
+}
+
+export func baseKey(id: string) string {
+    start := indexOf(id,"[")
+    return start < 0 ? id : substring(id,0,start)
+}
+
+func jobEvents(previous: Json, events: Json[], current: number) Json {
+    first := events[0]
+    var job = previous
+    if !job.present() {
+        id := first.text("job")
+        job = Json {
+            pipeline: first.text("pipeline"), id, name: id, status: "pending",
+            durationMs: null, cached: false, startedAt: null
+        }
+    }
+    var lines = job.rows("lines")
+    for item in events {
+        event := item.text("event")
+        if event == "job-started" {
+            job = job.merge(Json { name: item.text("name"), status: "running", startedAt: current })
+        } else if event == "output" {
+            lines.push(Json { stream: item.text("stream"), line: item.text("line") })
+        } else if event == "job-finished" {
+            status := item.text("status")
+            valid := includes(["passed","failed","skipped","error","cancelled"],status)
+            job = job.merge(Json {
+                status: valid ? status : "error", durationMs: item.get("duration_ms"), cached: item.flag("cached")
+            })
+        }
+    }
+    if lines.length > 20000 { lines = slice(lines,-20000,lines.length) }
+    return job.set("lines",lines)
+}
+
+// Associate events with the then-current pipeline before batching by job.
+// This preserves order and only copies each touched job's history once.
+export func liveState(previous: Json, frames: Json[], current: number) Json {
+    var pipelines = previous.rows("pipelines")
+    var pipeline = pipelines.length == 0 ? "" : pipelines[pipelines.length - 1].text("name")
+    var jobs = previous.get("jobs").present() ? previous.get("jobs") : Json {}
+    var truncated = previous.flag("truncated")
+    var finished = previous.flag("finished")
+    var events: Json[] = []
+    for frame in frames {
+        data := frame.get("data")
+        if data.kind() != "object" { continue }
+        event := data.get("event").kind() == "string" ? data.text("event") : frame.text("event")
+        if event == "pipeline-started" {
+            if data.get("pipeline").kind() == "string" && data.get("jobs").kind() == "array" {
+                pipeline = data.text("pipeline")
+                pipelines.push(Json { name: pipeline, jobs: data.get("jobs") })
+            }
+        } else if event == "truncated" {
+            truncated = true
+        } else if event == "run-finished" {
+            finished = true
+        } else if includes(["job-started","output","job-finished"],event) && data.get("job").kind() == "string" {
+            events.push(data.merge(Json { event, pipeline }))
+        }
+    }
+    for batch in groupBy(events,(e: Json) => jobKey(e.text("pipeline"),e.text("job"))) {
+        key := jobKey(batch[0].text("pipeline"),batch[0].text("job"))
+        jobs = jobs.set(key,jobEvents(jobs.get(key),batch,current))
+    }
+    return Json { pipelines, jobs, truncated, finished }
+}
+
+func matchingIds(planned: Json, pipeline: string, seen: Json) string[] {
+    if planned.get("ids").present() { return strings(planned.rows("ids")) }
+    var ids: string[] = []
+    for key in seen.keys() {
+        item := seen.get(key)
+        if item.text("pipeline") == pipeline && baseKey(item.text("id")) == planned.text("key") {
+            ids.push(item.text("id"))
+        }
+    }
+    return ids
+}
+
+export func livePipelines(state: Json) Json[] {
+    var pipelines: Json[] = []
+    seen := state.get("jobs")
+    for row in state.rows("pipelines") {
+        pipeline := row.text("name")
+        var jobs: Json[] = []
+        for planned in row.rows("jobs") {
+            key := planned.text("key")
+            matches := matchingIds(planned,pipeline,seen)
+            ids := matches.length > 0 ? matches : [key]
+            for id in ids {
+                exact := seen.get(jobKey(pipeline,id))
+                item := exact.present() ? exact : seen.get(jobKey(pipeline,key))
+                fallback := matches.length == 1 ? planned.text("name") : id
+                jobs.push(Json {
+                    pipeline, id, name: textOr(item.text("name"),fallback), status: textOr(item.text("status"),"pending"),
+                    durationMs: item.get("durationMs").present() ? item.get("durationMs") : jsonValue(null),
+                    startedAt: item.get("startedAt").present() ? item.get("startedAt") : jsonValue(null),
+                    cached: item.flag("cached"), needs: planned.rows("needs")
+                })
+            }
+        }
+        pipelines.push(Json { name: pipeline, jobs })
+    }
+    return pipelines
+}
+
+export func finishedPipelines(reports: Json[]) Json[] {
+    var pipelines: Json[] = []
+    for rows in groupBy(reports,(row: Json) => row.text("pipeline")) {
+        pipeline := rows[0].text("pipeline")
+        var jobs: Json[] = []
+        for item in rows {
+            jobs.push(Json {
+                pipeline, id: item.text("id"), name: item.text("name"), status: item.text("status"),
+                durationMs: item.get("durationMs"), cached: startsWith(item.text("reason"),"Cached:"), needs: item.rows("needs")
+            })
+        }
+        pipelines.push(Json { name: pipeline, jobs })
+    }
+    return pipelines
+}

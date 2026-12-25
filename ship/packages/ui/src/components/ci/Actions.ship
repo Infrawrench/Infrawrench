@@ -1,0 +1,90 @@
+import { jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { currentRun } from "./model"
+import { Issue } from "./Common"
+
+export func statusName(status: string) string {
+    if status == "awaiting_approval" { return "Awaiting approval" }
+    if status == "queued" { return "Queued" }
+    if status == "pending" { return "Waiting" }
+    if status == "running" { return "Running" }
+    if status == "passed" { return "Passed" }
+    if status == "failed" { return "Failed" }
+    if status == "error" { return "Error" }
+    if status == "rejected" { return "Rejected" }
+    if status == "cancelled" { return "Cancelled" }
+    if status == "skipped" { return "Nothing to run" }
+    return status
+}
+
+func tone(status: string) string {
+    if status == "passed" { return "bg-success/15 text-success" }
+    if status == "failed" || status == "error" { return "bg-danger/15 text-danger" }
+    if status == "awaiting_approval" || status == "pending" { return "bg-warning/15 text-warning" }
+    if status == "running" || status == "queued" { return "bg-accent-muted text-accent-on-muted" }
+    return "bg-surface-sunken text-on-surface-faint"
+}
+
+export func Badge(status: string) {
+    return <span class={"rounded px-1.5 py-0.5 text-[11px] font-medium " + tone(status)}>{statusName(status)}</span>
+}
+
+export func Source(run: string) {
+    return (
+        <div class="flex flex-wrap items-center gap-1 text-xs text-on-surface-muted min-w-0">
+            <span class="whitespace-normal">{jsonField(run,"label")}</span>
+            {jsonField(run,"fork") != "" ? (
+                <span class="rounded bg-warning/15 px-1 text-[10px] text-warning">{jsonField(run,"fork")}</span>
+            ) : null}
+            {jsonField(run,"retryOfRunId") != "" ? <span class="rounded bg-surface-sunken px-1 text-[10px] text-on-surface-faint">Retry</span> : null}
+        </div>
+    )
+}
+
+func button() string {
+    return "rounded border border-border px-2 py-0.5 text-xs text-on-surface hover:bg-surface-sunken disabled:opacity-50"
+}
+
+export func decide(org: string, token: string, id: string, action: string) string {
+    if id == "" || id == "." || id == ".." { return "{\"error\":\"Invalid run\"}" }
+    retry := action == "retry" || action == "fresh"
+    if !retry && action != "approve" && action != "reject" && action != "cancel" { return "{\"error\":\"Invalid action\"}" }
+    body := retry ? (action == "fresh" ? "{\"noTaskCache\":true}" : "{\"noTaskCache\":false}") : ""
+    return orgRequest(org,token,"POST","/ci/runs/" + encodeUrlComponent(id) + "/" + (retry ? "retry" : action),body)
+}
+
+export func Actions(run: string, compact: bool, allowed: bool, cancel: bool, confirming: bool,
+    busy: bool, issue: string, command: (action: string) => void) {
+    status := jsonField(run,"status")
+    retry := allowed && jsonField(run,"retryable") == "true" && (!compact || (status != "passed" && jsonField(run,"retriedAsRunId") == ""))
+    return (
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+            {allowed && status == "awaiting_approval" ? (
+                <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    {confirming ? <span class="text-xs text-on-surface-muted whitespace-normal">{"Run this fork's code on your runners, without secrets?"}</span> : null}
+                    <button class={confirming ? "rounded bg-accent px-2 py-0.5 text-xs text-on-accent disabled:opacity-50" : button()}
+                        disabled={busy} onClick={() => { if !busy { command(confirming ? "approve" : "confirm") } }}>{confirming ? "Approve and run" : "Approve"}</button>
+                    <button class={button()} disabled={busy} onClick={() => { if !busy { command(confirming ? "dismiss" : "reject") } }}>{confirming ? "Cancel" : "Reject"}</button>
+                </div>
+            ) : retry ? (
+                <div class="flex items-center flex-wrap gap-2">
+                    <button class={button()} disabled={busy} onClick={() => { if !busy { command("retry") } }}
+                        title="Run it again. Jobs whose inputs did not change come from the task cache.">Retry</button>
+                    {!compact ? (
+                        <button class={button()} disabled={busy} onClick={() => { if !busy { command("fresh") } }}
+                            title="Run every job again, without reading the task cache.">Retry without cache</button>
+                    ) : null}
+                </div>
+            ) : cancel && currentRun(status) ? (
+                <div class="flex">
+                    {jsonField(run,"cancelRequested") == "true" ? <span class="text-xs text-on-surface-faint">Cancelling…</span> : (
+                        <button class={button()} disabled={busy} onClick={() => { if !busy { command("cancel") } }}
+                            title="Stop this run. Running jobs are stopped as a timeout would stop them.">Cancel</button>
+                    )}
+                </div>
+            ) : null}
+            {issue != "" ? <Issue text={issue} /> : null}
+        </div>
+    )
+}

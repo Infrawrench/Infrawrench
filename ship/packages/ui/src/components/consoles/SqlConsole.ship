@@ -1,0 +1,267 @@
+import { includes, map, slice } from "std/collections"
+import { jsonValue } from "std/json"
+import { downloadText } from "std/dialog"
+import { focusControl } from "std/app"
+import { nowIso } from "std/time"
+import { indexed } from "../services/form"
+import { Target, askSql, browseQuery, columnWidth, csvFilename, editable, editedCell, estimateLabel, keysOf, openingQuery, rowUpdate, rowsCsv, shownCell, tableMeta, tableNamed, tablesMatching } from "./model"
+
+const STEP = 500
+
+func TableEntry(table: Json, opened: bool, browse: string, toggle: () => void, pick: (sql: string) => void) {
+    name := table.text("name")
+    columns := table.rows("columns")
+    keys := keysOf(table)
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex items-center">
+                <button class="w-4 h-6 flex items-center justify-center text-on-surface-faint hover:text-on-surface-tertiary shrink-0"
+                    ariaExpanded={opened} ariaLabel={(opened ? "Collapse " : "Expand ") + name + " columns"} onClick={toggle}>
+                    {columns.length > 0 ? <icon name={opened ? "chevron-down" : "chevron-right"} class="size-3" /> : null}
+                </button>
+                {browse == "" ? (
+                    <span class="flex-1 min-w-0 p-1 text-xs text-on-surface-secondary truncate" title={name}>{name}</span>
+                ) : (
+                    <button class="flex-1 min-w-0 text-left p-1 text-xs text-on-surface-secondary hover:text-on-surface hover:bg-surface-overlay rounded truncate" title={name} onClick={() => { pick(browse) }}>{name}</button>
+                )}
+            </div>
+            {opened && columns.length > 0 ? (
+                <div class="ml-4 border-l border-border pl-2 mb-0.5 flex flex-col">
+                    {columns.map((column) => (
+                        <div class="flex items-center gap-1.5 py-0.5">
+                            {includes(keys, column.text("name")) ? <span class="text-warning text-xs shrink-0" title="Primary key" ariaLabel="Primary key">⚿</span> : null}
+                            <span class="text-xs text-on-surface-tertiary truncate">{column.text("name")}</span>
+                            <span class="text-xs text-on-surface-faint truncate shrink-0">{column.text("type")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func ResultCell(value: Json, keyed: bool, width: number, change: bool, begin: () => void) {
+    shown := shownCell(value)
+    tone := keyed ? "text-warning" : !value.present() ? "text-on-surface-faint" : value.kind() == "object" || value.kind() == "array" ? "text-on-surface-tertiary" : "text-on-surface-secondary"
+    if change {
+        return (
+            <div role="cell" tabIndex={0} pixelWidth={width} title={shown} class={"shrink-0 px-3 py-1.5 font-mono truncate " + tone}
+                onDoubleClick={begin} onKeyDown={(pressed: string) => { if pressed == "enter" || pressed == "space" { begin() } }}>{shown}</div>
+        )
+    }
+    return <div role="cell" pixelWidth={width} title={shown} class={"shrink-0 px-3 py-1.5 font-mono truncate " + tone}>{shown}</div>
+}
+
+// The tables of a database, a query and its rows. `editor` is what the
+// provider says about its language, `driver` how its statements are written.
+export func SqlConsole(target: Target, scope: string, editor: Json, driver: string) {
+    var current = ""
+    var turn = 0
+    var search = ""
+    var opened: string[] = []
+    var query = ""
+    var running = false
+    var ran = false
+    var ranQuery = ""
+    var rows: Json[] = []
+    var took = 0
+    var problem = ""
+    var shown = STEP
+    var estimate = Json {}
+    var estimating = false
+    var estimateProblem = ""
+    var editing = -1
+    var edits = Json {}
+    var saving = false
+    var saveProblem = ""
+
+    run := (sql: string) => {
+        if sql == "" || running { return }
+        turn = turn + 1
+        ticket := turn
+        to := target
+        running = true
+        ran = false
+        rows = []
+        problem = ""
+        editing = -1
+        saveProblem = ""
+        spawn (() => {
+            reply := askSql(to, "query", Json { sql })
+            if ticket != turn { return }
+            running = false
+            problem = reply.problem
+            if problem != "" { return }
+            rows = reply.value.rows("rows")
+            took = reply.value.num("durationMs")
+            ranQuery = sql
+            shown = STEP
+            ran = true
+        })()
+    }
+    if current != scope {
+        current = scope
+        turn = turn + 1
+        running = false
+        ran = false
+        rows = []
+        problem = ""
+        opened = []
+        search = ""
+        estimate = Json {}
+        estimating = false
+        estimateProblem = ""
+        saving = false
+        query = openingQuery(editor)
+        run(query)
+    }
+
+    language := editor.text("queryLanguage")
+    tables := editor.rows("tables")
+    listed := tablesMatching(tables, search)
+    columns := rows.length > 0 ? rows[0].keys() : []
+    // The rows are those of the query that ran, whatever has been typed since.
+    table := tableMeta(tables, tableNamed(ranQuery))
+    canEdit := rows.length > 0 && language == "" && editable(table, columns)
+    keys := canEdit ? keysOf(table) : []
+
+    begin := (at: number) => {
+        if saving { return }
+        var held = Json {}
+        for name in columns { held = held.set(name, jsonValue(editedCell(rows[at].get(name)))) }
+        edits = held
+        saveProblem = ""
+        editing = at
+        for name in columns {
+            if !includes(keys, name) { focusControl("sql-edit-" + name); break }
+        }
+    }
+    save := (row: Json) => {
+        if saving { return }
+        change := rowUpdate(driver, table, columns, row, edits)
+        if change.text("sql") == "" { editing = -1; return }
+        saving = true
+        saveProblem = ""
+        ticket := turn
+        to := target
+        again := ranQuery
+        spawn (() => {
+            reply := askSql(to, "execute", change)
+            if ticket != turn { return }
+            saving = false
+            saveProblem = reply.problem == "" && reply.value.num("affectedRows") == 0 ? "No row was changed. It may have been changed or deleted since the query ran." : reply.problem
+            if saveProblem != "" { return }
+            editing = -1
+            run(again)
+        })()
+    }
+    weigh := () => {
+        if estimating || query == "" { return }
+        estimating = true
+        estimate = Json {}
+        estimateProblem = ""
+        ticket := current
+        to := target
+        sql := query
+        spawn (() => {
+            reply := askSql(to, "estimate", Json { sql })
+            if ticket != current { return }
+            estimating = false
+            estimateProblem = reply.problem
+            if reply.problem == "" { estimate = reply.value }
+        })()
+    }
+    plain := "px-3 py-1 text-xs font-medium border border-border-strong hover:border-accent disabled:opacity-50 text-on-surface-secondary rounded-md whitespace-nowrap"
+
+    return (
+        <div class="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+            <div class="w-52 shrink-0 border-r border-border flex flex-col bg-surface min-h-0">
+                <div class="px-3 py-2 border-b border-border shrink-0">
+                    <input id="sql-table-search" ariaLabel="Search tables" placeholder="Search tables…" value={search} onInput={(v: string) => { search = v }}
+                        class="w-full bg-surface-raised border border-border-strong rounded-md px-2 py-1 text-xs text-on-surface-secondary" />
+                </div>
+                <div class="flex-1 min-h-0 overflow-y-auto py-1 flex flex-col">
+                    {listed.length == 0 ? <p class="px-3 py-2 text-xs text-on-surface-faint">{tables.length == 0 ? "No tables found" : "No matches"}</p> : null}
+                    {listed.map((item) => (
+                        <TableEntry table={item} opened={includes(opened, item.text("name"))} browse={browseQuery(editor, item.text("name"))}
+                            toggle={() => {
+                                var next: string[] = []
+                                for name in opened { if name != item.text("name") { next.push(name) } }
+                                if next.length == opened.length { next.push(item.text("name")) }
+                                opened = next
+                            }}
+                            pick={(sql: string) => { query = sql; estimate = Json {}; run(sql) }} />
+                    ))}
+                </div>
+            </div>
+            <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+                <div class="flex flex-col border-b border-border h-40 shrink-0">
+                    <div class="flex items-center gap-2 px-3 py-1.5 border-b border-border bg-surface shrink-0">
+                        <span class="text-xs font-semibold text-on-surface-muted tracking-wide">QUERY</span>
+                        <div class="flex-1" />
+                        {estimateProblem != "" ? <span role="alert" class="text-xs text-danger font-mono max-w-xs truncate" title={estimateProblem}>{estimateProblem}</span> : null}
+                        {estimate.keys().length > 0 ? <span class="text-xs text-on-surface-tertiary font-mono">{estimateLabel(estimate)}</span> : null}
+                        {ran ? <span class="text-xs text-on-surface-faint whitespace-nowrap">{(rows.length == 1 ? "1 row" : "" + rows.length + " rows") + " · " + took + "ms"}</span> : null}
+                        {ran && rows.length > 0 ? (
+                            <button class={plain} title="Download results as CSV" onClick={() => { downloadText(csvFilename(ranQuery, nowIso()), rowsCsv(rows, columns)) }}>Export CSV</button>
+                        ) : null}
+                        {editor.flag("supportsQueryCost") ? (
+                            <button class={plain} disabled={estimating} title={estimate.text("pricingNote") != "" ? estimate.text("pricingNote") : "Dry-run query to estimate scanned bytes and cost"} onClick={weigh}>{estimating ? "Estimating…" : "Estimate"}</button>
+                        ) : null}
+                        <button id="sql-run" disabled={running} class="px-3 py-1 text-xs font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-md whitespace-nowrap" onClick={() => { run(query) }}>{running ? "Running…" : "Run  ⌘↵"}</button>
+                    </div>
+                    <textarea id="sql-query" ariaLabel={language != "" ? language + " query" : "SQL query"} placeholder={language != "" ? "" : "SELECT …"} spellCheck="false" value={query}
+                        class="flex-1 min-h-0 w-full bg-surface-raised px-4 py-3 text-xs font-mono text-on-surface-secondary resize-none"
+                        onInput={(v: string) => { query = v; estimate = Json {}; estimateProblem = "" }}
+                        onKeyDown={(key: string) => { if key == "cmd+enter" || key == "ctrl+enter" { run(query) } }} />
+                </div>
+                {saveProblem != "" ? <p role="alert" class="px-3 py-2 text-xs text-danger font-mono border-b border-border whitespace-pre-wrap shrink-0">{saveProblem}</p> : null}
+                {problem != "" ? (
+                    <p role="alert" class="p-4 text-xs text-danger font-mono whitespace-pre-wrap">{problem}</p>
+                ) : running ? (
+                    <p role="status" class="p-4 text-xs text-on-surface-faint">Running…</p>
+                ) : !ran ? (
+                    <p class="p-4 text-xs text-on-surface-faint">Run a query to see results.</p>
+                ) : rows.length == 0 ? (
+                    <p class="p-4 text-xs text-on-surface-faint">Query returned no rows.</p>
+                ) : (
+                    <div id="sql-results" role="table" ariaLabel="Query results" class="flex-1 min-h-0 overflow-auto bg-surface text-xs flex flex-col items-start">
+                        <div role="row" class="flex min-w-full bg-surface-raised border-b border-border shrink-0 sticky top-0 z-10">
+                            {canEdit ? <div class="w-12 shrink-0" /> : null}
+                            {columns.map((name) => (
+                                <div role="columnheader" pixelWidth={columnWidth(name, rows, includes(keys, name) ? 4 : 0)} title={name} class="shrink-0 flex items-center gap-1.5 px-3 py-2 font-medium text-on-surface-muted">
+                                    <span class="truncate">{name}</span>
+                                    {includes(keys, name) ? <span class="text-warning text-[10px]">PK</span> : null}
+                                </div>
+                            ))}
+                        </div>
+                        {indexed(map(slice(rows, 0, shown), (row: Json) => row.encode())).map((entry) => (
+                            <div role="row" class={editing == entry.index ? "flex min-w-full items-center border-b border-border/40 bg-surface-overlay/60 shrink-0" : "flex min-w-full items-center border-b border-border/40 hover:bg-surface-overlay/20 shrink-0"}>
+                                {canEdit ? (
+                                    <div class="w-12 shrink-0 flex items-center justify-center gap-2">
+                                        {editing == entry.index ? <button disabled={saving} title="Save" ariaLabel="Save row" class="text-accent text-xs disabled:opacity-40" onClick={() => { save(rows[entry.index]) }}>{saving ? "…" : "✓"}</button> : null}
+                                        {editing == entry.index ? <button disabled={saving} title="Cancel" ariaLabel="Cancel editing" class="text-on-surface-muted hover:text-on-surface-secondary" onClick={() => { editing = -1 }}><icon name="x" class="size-3" /></button> : null}
+                                        {editing != entry.index ? <button title="Edit row" ariaLabel="Edit row" class="text-on-surface-faint hover:text-on-surface-secondary text-xs" onClick={() => { begin(entry.index) }}>✎</button> : null}
+                                    </div>
+                                ) : null}
+                                {columns.map((name) => editing == entry.index && !includes(keys, name) ? (
+                                    <div role="cell" pixelWidth={columnWidth(name, rows, 0)} class="shrink-0 px-1 py-0.5">
+                                        <input id={"sql-edit-" + name} ariaLabel={"Edit " + name} listNavigation placeholder="NULL" value={edits.text(name)} disabled={saving}
+                                            class="w-full bg-surface-sunken border border-border-strong rounded px-2 py-0.5 text-xs font-mono text-on-surface"
+                                            onInput={(v: string) => { edits = edits.set(name, jsonValue(v)) }} onSubmit={() => { save(rows[entry.index]) }}
+                                            onKeyDown={(key: string) => { if key == "escape" && !saving { editing = -1 } }} />
+                                    </div>
+                                ) : (
+                                    <ResultCell value={rows[entry.index].get(name)} keyed={includes(keys, name)} width={columnWidth(name, rows, includes(keys, name) ? 4 : 0)} change={canEdit && !includes(keys, name)} begin={() => { begin(entry.index) }} />
+                                ))}
+                            </div>
+                        ))}
+                        {rows.length > shown ? (
+                            <button class="m-3 px-3 py-1 text-xs border border-border-strong rounded-md text-on-surface-secondary hover:border-accent shrink-0" onClick={() => { shown = shown + STEP }}>{"Show more (" + shown + " of " + rows.length + ")"}</button>
+                        ) : null}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

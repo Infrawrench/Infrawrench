@@ -1,0 +1,145 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { max, round, finite, parseNumber } from "std/math"
+import { join, split } from "std/str"
+import { strings } from "../../records"
+import { zoneChoices } from "../../dates"
+import { toggleItem } from "../costs/form"
+import { conditionChoices, conditionFields, optionLabel, listEntries, clockMinute, clockText } from "./rules"
+
+export func ruleInput() string {
+    return "rounded-md border border-border bg-surface px-2 py-1 text-sm text-on-surface-secondary"
+}
+
+export func RuleToggle(field: string, label: string, value: bool, busy: bool, change: (next: bool) => void) {
+    return (
+        <label htmlFor={field} class="flex items-center gap-1.5 whitespace-nowrap text-xs text-on-surface-tertiary">
+            <input id={field} ariaLabel={label} type="checkbox" class="size-[13px] shrink-0" checked={value} disabled={busy}
+                onChange={(v: bool) => { if !busy && v != value { change(v) } }} />
+            <span>{label}</span>
+        </label>
+    )
+}
+
+export func RuleSelect(field: string, label: string, options: string[], value: string, busy: bool, change: (next: string) => void) {
+    return (
+        <select class={ruleInput()} id={field} ariaLabel={label} value={value} disabled={busy}
+            onChange={(v: string) => { if !busy && v != value { change(v) } }}>
+            {options.map((pair) => (<option value={split(pair,"|")[0]}>{split(pair,"|")[1]}</option>))}
+        </select>
+    )
+}
+
+func operators(key: string) string[] {
+    if key == "severity" { return ["gte|at least","eq|exactly"] }
+    if key == "amountCents" { return ["gte|at least","lt|under"] }
+    if key == "text" { return ["contains|contains","notContains|does not contain"] }
+    if key == "key" { return ["contains|contains","notContains|does not contain","eq|is exactly"] }
+    return ["in|is one of","notIn|is not one of"]
+}
+
+export func ConditionRow(field: string, condition: Json, catalog: Json, busy: bool, change: (next: Json) => void, remove: () => void) {
+    key := condition.text("field")
+    label := optionLabel(conditionFields(),key)
+    values := strings(condition.rows("values"))
+    var active = false
+    var text = ""
+    return (
+        <div class="flex flex-wrap items-center gap-2 text-sm">
+            <span class="text-on-surface-tertiary">{label}</span>
+            <RuleSelect field={field + "-op"} label={label + " comparison"} options={operators(key)} value={condition.text("op")} busy={busy}
+                change={(v: string) => { change(condition.set("op",v)) }} />
+            {key == "severity" ? (
+                <RuleSelect field={field + "-severity"} label="Severity" options={["info|Info","warning|Warning","critical|Critical"]}
+                    value={condition.text("severity")} busy={busy} change={(v: string) => { change(condition.set("severity",v)) }} />
+            ) : key == "amountCents" ? (
+                <input class={ruleInput() + " w-28"} id={field + "-amount"} type="number" inputMode="decimal" ariaLabel="Amount in dollars"
+                    value={active ? text : "" + (condition.num("cents") / 100)} disabled={busy}
+                    onInput={(v: string) => {
+                        active = true; text = v
+                        n := parseNumber(v)
+                        change(condition.set("cents",finite(n) ? max(0,round(n * 100)) : 0))
+                    }} onBlur={() => { active = false }} />
+            ) : key == "text" || key == "key" ? (
+                <input class={ruleInput() + " flex-1 min-w-40"} id={field + "-text"} ariaLabel={label + " to match"} disabled={busy}
+                    value={condition.text("value")} placeholder={key == "key" ? "service or rule name" : "text in the alert"}
+                    onInput={(v: string) => { change(condition.set("value",v)) }} />
+            ) : key == "resourceTypeId" ? (
+                <input class={ruleInput() + " flex-1 min-w-40"} id={field + "-resources"} ariaLabel={label + " ids, comma-separated"} disabled={busy}
+                    value={active ? text : join(values,", ")} placeholder="comma-separated ids"
+                    onInput={(v: string) => { active = true; text = v; change(condition.set("values",listEntries(v))) }} onBlur={() => { active = false }} />
+            ) : (
+                <div role="group" ariaLabel={label} class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    {conditionChoices(key,catalog).map((entry) => (
+                        <RuleToggle field={field + "-" + entry.text("id")} label={entry.text("label")} value={includes(values,entry.text("id"))} busy={busy}
+                            change={(v: bool) => { change(condition.set("values",toggleItem(values,entry.text("id")))) }} />
+                    ))}
+                </div>
+            )}
+            <button class="ml-auto text-xs text-on-surface-tertiary hover:text-danger" ariaLabel={"Remove the " + label + " condition"} disabled={busy}
+                onClick={remove}>Remove</button>
+        </div>
+    )
+}
+
+export func quietDays(current: string[], day: string, enabled: bool) number[] {
+    var result: number[] = []
+    for id in ["1","2","3","4","5","6","7"] {
+        if id == day ? enabled : current.length == 0 || includes(current,id) { result.push(parseNumber(id)) }
+    }
+    if result.length == 7 {
+        var everyDay: number[] = []
+        return everyDay
+    }
+    return result
+}
+
+export func QuietWindow(field: string, rule: Json, busy: bool, change: (next: Json) => void) {
+    quiet := rule.get("quietHours")
+    days := strings(quiet.rows("days"))
+    return (
+        <div class="flex flex-col gap-2 text-sm text-on-surface-tertiary">
+            <div class="flex flex-wrap items-center gap-2">
+                <span>Hold alerts between</span>
+                <input type="time" ariaLabel="Quiet hours start" id={field + "-start"} class={ruleInput()} disabled={busy}
+                    value={clockText(quiet.num("startMinute"))} onInput={(v: string) => { change(quiet.set("startMinute",clockMinute(v))) }} />
+                <span>and</span>
+                <input type="time" ariaLabel="Quiet hours end" id={field + "-end"} class={ruleInput()} disabled={busy}
+                    value={clockText(quiet.num("endMinute"))} onInput={(v: string) => { change(quiet.set("endMinute",clockMinute(v))) }} />
+                <select id={field + "-timezone"} ariaLabel="Quiet hours timezone" class={ruleInput()} disabled={busy}
+                    value={quiet.text("timezone")} onChange={(v: string) => { change(quiet.set("timezone",v)) }}>
+                    {zoneChoices(quiet.text("timezone")).map((zone) => (<option value={zone}>{zone}</option>))}
+                </select>
+                {quiet.num("startMinute") > quiet.num("endMinute") ? <span class="text-xs text-on-surface-faint">(overnight)</span> : null}
+            </div>
+            <div role="group" ariaLabel="Days the quiet-hours window applies on" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <span>On</span>
+                {["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map((day,i) => (
+                    <RuleToggle field={field + "-day-" + (i + 1)} label={day} value={days.length == 0 || includes(days,"" + (i + 1))} busy={busy}
+                        change={(v: bool) => { change(quiet.set("days",quietDays(days,"" + (i + 1),v))) }} />
+                ))}
+                {days.length == 0 ? <span class="text-on-surface-faint">(every day)</span> : null}
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                <span>Send anyway when severity is at least</span>
+                <RuleSelect field={field + "-override"} label="Quiet hours override" value={quiet.text("urgentOverride")} busy={busy}
+                    options={["|never (hold everything)","info|Info","warning|Warning","critical|Critical"]}
+                    change={(v: string) => { change(quiet.set("urgentOverride",v == "" ? jsonValue(null) : jsonValue(v))) }} />
+            </div>
+            <p class="text-xs text-on-surface-faint whitespace-normal">Held alerts are queued, not dropped, and arrive when the window closes.</p>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func quiet_days_toggles_individual_days_and_collapses_full_week_to_empty() {
+        var emptyCurrent: string[] = []
+        assertEq(quietDays(emptyCurrent, "7", false), [1, 2, 3, 4, 5, 6])
+        var expectedEveryDay: number[] = []
+        assertEq(quietDays(["1", "2", "3", "4", "5", "6"], "7", true), expectedEveryDay)
+    }
+}

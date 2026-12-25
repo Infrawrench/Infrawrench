@@ -1,0 +1,87 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { estimateChange } from "./model"
+
+func CostCell(cost: string, note: string, width: number) {
+    return (
+        <div role="cell" percentWidth={width} class="px-3 py-2 flex flex-col items-end text-sm shrink-0">
+            {cost == "" ? (<span class="text-on-surface-faint">Unknown</span>) : (
+                <div class="flex items-baseline justify-end gap-1">
+                    <span class="tabular-nums text-on-surface">{jsonField(cost,"text")}</span>
+                    <span class="text-[11px] text-on-surface-faint">{jsonField(cost,"basis")}</span>
+                </div>
+            )}
+            {note != "" ? (<span class="mt-0.5 text-right text-[11px] text-on-surface-faint whitespace-normal">{note}</span>) : null}
+        </div>
+    )
+}
+
+func TargetCell(row: string, busy: bool, update: (change: string) => void) {
+    id := jsonField(row,"resourceId")
+    types := jsonSubArray(row,"targetTypes")
+    candidates := jsonSubArray(row,"candidates")
+    size := jsonField(row,"sizeId")
+    return (
+        <div role="cell" percentWidth={25.5} class="px-3 py-2 text-xs flex flex-col items-start min-w-0 shrink-0">
+            {types.length > 1 ? (
+                <select id={"estimate-type-" + id} ariaLabel="Target type" value={jsonField(row,"typeId")} disabled={busy}
+                    class="max-w-[224px] rounded-md border border-border bg-surface-sunken px-1.5 py-1 text-xs text-on-surface focus:border-accent-subtle"
+                    onChange={(v: string) => { update(estimateChange("resourceTypeId",v,id)) }}>
+                    {types.map((item) => (<option value={jsonField(item,"id")}>{jsonField(item,"name")}</option>))}
+                </select>
+            ) : (<span class="text-on-surface whitespace-normal">{jsonField(row,"typeName")}</span>)}
+            {candidates.length > 0 ? (
+                <select id={"estimate-size-" + id} ariaLabel="Target size" value={size} disabled={busy}
+                    class="mt-1 max-w-[224px] rounded-md border border-border bg-surface-sunken px-1.5 py-1 text-xs text-on-surface focus:border-accent-subtle"
+                    onChange={(v: string) => { update(estimateChange("sizeId",v,id)) }}>
+                    {size == "" ? (<option value="">No match</option>) : null}
+                    {candidates.map((item) => (<option value={jsonField(item,"id")}>{jsonField(item,"label")}</option>))}
+                </select>
+            ) : null}
+            {size != "" ? (<span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"chosen")}</span>) : null}
+        </div>
+    )
+}
+
+func EstimateRow(row: string, busy: bool, open: (path: string, title: string) => void, update: (change: string) => void) {
+    name := jsonField(row,"displayName")
+    count := jsonField(row,"count")
+    sign := jsonField(row,"sign")
+    tone := sign == "1" ? "text-danger" : (sign == "-1" ? "text-success" : "text-on-surface-faint")
+    return (
+        <div role="row" class="flex items-start border-t border-border text-sm shrink-0">
+            <div role="cell" percentWidth={23.2} class="px-3 py-2 flex flex-col min-w-0 shrink-0">
+                <button class="self-start text-left font-medium text-on-surface hover:underline whitespace-normal" onClick={() => { open(jsonField(row,"route"),name) }}>{name}</button>
+                <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"subtitle")}</span>
+            </div>
+            <div role="cell" percentWidth={10} class="px-3 py-2 text-xs text-on-surface-secondary flex flex-col min-w-0 shrink-0">
+                {jsonField(row,"instanceType") != "" ? (<span class="text-on-surface whitespace-normal">{jsonField(row,"instanceType")}</span>) : null}
+                {jsonField(row,"specs") != "" ? (<span class="whitespace-normal">{jsonField(row,"specs")}</span>) : null}
+                {parseNumber(count) > 1 ? (<span>{"× " + count}</span>) : null}
+                {jsonField(row,"sourceRegion") != "" ? (<span class="text-on-surface-faint whitespace-normal">{jsonField(row,"sourceRegion")}</span>) : null}
+            </div>
+            <CostCell width={17.5} cost={jsonField(row,"current")} note="" />
+            <TargetCell row={row} busy={busy} update={update} />
+            <CostCell width={15.5} cost={jsonField(row,"target")} note={jsonField(row,"note")} />
+            <div role="cell" class={"px-3 py-2 flex flex-1 min-w-0 justify-end tabular-nums " + tone}><span>{jsonField(row,"delta")}</span></div>
+        </div>
+    )
+}
+
+export func EstimateRows(rows: string[], provider: string, busy: bool, open: (path: string, title: string) => void, update: (change: string) => void) {
+    return (
+        <div class="overflow-x-auto rounded-xl border border-border flex flex-col shrink-0" id="estimate-rows">
+            <div class="min-w-[976px] w-full flex flex-col shrink-0" role="table" ariaLabel="Migration costs">
+                <div role="row" class="flex text-sm font-medium text-on-surface-secondary bg-surface-sunken">
+                    <span role="columnheader" percentWidth={23.2} class="px-3 py-2">Resource</span>
+                    <span role="columnheader" percentWidth={10} class="px-3 py-2">Size today</span>
+                    <div role="columnheader" percentWidth={17.5} class="px-3 py-2 flex justify-end"><span>Today</span></div>
+                    <span role="columnheader" percentWidth={25.5} class="px-3 py-2 truncate">{"On " + provider}</span>
+                    <div role="columnheader" percentWidth={15.5} class="px-3 py-2 flex justify-end"><span>Estimate</span></div>
+                    <div role="columnheader" class="px-3 py-2 flex flex-1 min-w-0 justify-end"><span>Change</span></div>
+                </div>
+                {rows.map((row) => (<EstimateRow row={row} busy={busy} open={open} update={update} />))}
+            </div>
+        </div>
+    )
+}

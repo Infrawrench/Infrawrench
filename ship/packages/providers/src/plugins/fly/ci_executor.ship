@@ -1,0 +1,427 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, startsWith, indexOf, substring, len, toLower } from "std/str"
+import { ceil, max, round } from "std/math"
+import { findMatches } from "std/regex"
+import { includes, slice } from "std/collections"
+import { pathEncode, ciJobTag, ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { flyGet, flyPost, flyDelete, platformRegions } from "./api"
+
+export func ciDefaultMachine() string {
+    return "performance-2x"
+}
+
+export func ciDefaultImage() string {
+    return "docker.io/library/buildpack-deps:noble-curl"
+}
+
+export func ciDefaultRegion() string {
+    return "iad"
+}
+
+export func ciTagsMetadata() string {
+    return "infrawrench-ci-tags"
+}
+
+func ciOrgPermission() Json {
+    return Json {
+        permission: "Organization token",
+        label: "Create, follow and delete the job's app and Machine (an app deploy token cannot)"
+    }
+}
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func guestOf(machine: string) Json {
+    matches := findMatches("^(shared-cpu|performance)-(\\d+)x(?:[-_/ ](\\d+(?:\\.\\d+)?)\\s*gi?b)?$", "i", trim(machine)).list()
+    if matches.length == 0 {
+        return Json {
+            ok: false,
+            error: "`cloud.machine` for a Fly Machine is a size such as shared-cpu-4x, performance-2x or performance-4x-16gb, not " + machine + "."
+        }
+    }
+    grp := matches[0].list()
+    family := grp.length > 1 ? grp[1].asText() : ""
+    cpusVal := grp.length > 2 ? readJson(grp[2].asText()) : jsonValue(null)
+    cpus := cpusVal.kind() == "number" ? cpusVal.asNum() : 0
+    if !includes([1, 2, 4, 8, 16], cpus) {
+        return Json {
+            ok: false,
+            error: "`cloud.machine` for a Fly Machine is a size such as shared-cpu-4x, performance-2x or performance-4x-16gb, not " + machine + "."
+        }
+    }
+    shared := toLower(family) == "shared-cpu"
+    step := shared ? 256 : 2048
+    minMem := (shared ? 256 : 2048) * cpus
+    maxMem := (shared ? 2048 : 8192) * cpus
+    hasMem := grp.length > 3 && grp[3].kind() == "string" && grp[3].asText() != ""
+    memGb := hasMem ? readJson(grp[3].asText()).asNum() : 0
+    memory := hasMem ? round(memGb * 1024) : (shared ? 1024 : 2048) * cpus
+    if memory % step != 0 || memory < minMem || memory > maxMem {
+        return Json {
+            ok: false,
+            error: "A " + family + "-" + cpus + "x Fly Machine takes " + (minMem / 1024) + " to " + (maxMem / 1024) + " GB in steps of " + step + " MB, not " + machine + "."
+        }
+    }
+    return Json {
+        ok: true,
+        guest: Json {
+            cpu_kind: shared ? "shared" : "performance",
+            cpus,
+            memory_mb: memory
+        }
+    }
+}
+
+export func machineConfig(spec: Json) Json {
+    machineSize := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    guestRes := guestOf(machineSize)
+    if !guestRes.flag("ok") {
+        return guestRes
+    }
+    command := ciContainerCommand(ciBootstrapWithTools(spec.text("bootstrap")), spec.num("maxSeconds"))
+    tags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    meta := tags.set(ciTagsMetadata(), jsonValue(tags.encode()))
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    return Json {
+        ok: true,
+        config: Json {
+            image,
+            init: Json {
+                entrypoint: slice(command, 0, 2),
+                cmd: slice(command, 2, command.length)
+            },
+            guest: guestRes.get("guest"),
+            auto_destroy: true,
+            restart: Json { policy: "no" },
+            metadata: meta
+        }
+    }
+}
+
+func handleOf(app: string, machine: Json) Json {
+    mid := machine.text("id")
+    region := machine.text("region")
+    label := "fly machine " + mid + " (" + app + (region != "" ? ", " + region : "") + ")"
+    var handle = Json {
+        id: mid,
+        label,
+        data: Json { app }
+    }
+    if region != "" {
+        handle = handle.set("region", jsonValue(region))
+    }
+    return handle
+}
+
+func appOf(handle: Json) Json {
+    app := handle.get("data").text("app")
+    if app == "" {
+        return Json { ok: false, error: "Fly CI handle " + handle.text("id") + " names no app" }
+    }
+    return Json { ok: true, app }
+}
+
+func tagsOf(metadata: Json) Json {
+    if metadata.kind() != "object" { return Json {} }
+    raw := metadata.text(ciTagsMetadata())
+    if raw != "" {
+        parsed := readJson(raw)
+        if parsed.kind() == "object" {
+            var out = Json {}
+            for k in parsed.keys() {
+                v := parsed.get(k)
+                if v.kind() == "string" {
+                    out = out.set(k, v)
+                }
+            }
+            return out
+        }
+    }
+    var fallback = Json {}
+    for k in metadata.keys() {
+        if startsWith(k, "infrawrench-ci") && k != ciTagsMetadata() {
+            fallback = fallback.set(k, jsonValue(metadata.text(k)))
+        }
+    }
+    return fallback
+}
+
+func isDoneState(state: string) bool {
+    return state == "destroying" || state == "destroyed" || state == "replaced" || state == "migrated"
+}
+
+func machinesOf(ctx: Json, httpService: HttpHostServices, app: string) Json {
+    res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(app) + "/machines", Json { include_deleted: true })
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    return Json { ok: true, items: body.kind() == "array" ? body.list() : [] }
+}
+
+func jobMachine(machines: Json[], name: string, job: string) Json {
+    var mine: Json[] = []
+    for m in machines {
+        if m.text("name") != name { continue }
+        if job != "" && m.get("config").get("metadata").text(ciJobTag()) != job { continue }
+        mine.push(m)
+    }
+    for m in mine {
+        if !isDoneState(m.text("state")) { return m }
+    }
+    return mine.length > 0 ? mine[0] : jsonValue(null)
+}
+
+func ensureApp(ctx: Json, httpService: HttpHostServices, orgSlug: string, app: string) Json {
+    foundRes := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(app), Json {})
+    if foundRes.flag("ok") {
+        owner := foundRes.get("body").get("organization").text("slug")
+        if owner != "" && owner != orgSlug {
+            return Json { ok: false, error: "A Fly app named " + app + " already exists and is not this CI job's." }
+        }
+        return Json { ok: true }
+    }
+    if foundRes.num("status") != 404 {
+        return Json { ok: false, error: foundRes.text("error") }
+    }
+    createRes := flyPost(ctx, httpService, "/v1/apps", Json {}, Json {
+        app_name: app,
+        org_slug: orgSlug,
+        network: app
+    })
+    if !createRes.flag("ok") {
+        return Json { ok: false, error: createRes.text("error") }
+    }
+    return Json { ok: true }
+}
+
+export func flyCiPreflight(ctx: Json, httpService: HttpHostServices, orgSlug: string, kind: string, region: string) Json {
+    if kind != "container" {
+        return Json { ok: false, fatal: true, error: "Fly.io runs CI jobs of kind `container`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    appsRes := flyGet(ctx, httpService, "/v1/apps", Json { org_slug: orgSlug, limit: 1 })
+    if !appsRes.flag("ok") {
+        st := appsRes.num("status")
+        if st == 401 || st == 403 {
+            missing.push(ciOrgPermission())
+        } else if st == 404 {
+            problems.push("Fly.io has no organization `" + orgSlug + "` for this token. Check the connection's organization slug.")
+        } else {
+            problems.push("Fly.io refused a read: " + appsRes.text("error"))
+        }
+    }
+
+    regRes := flyGet(ctx, httpService, "/v1/platform/regions", Json {})
+    if regRes.flag("ok") {
+        regions := platformRegions(regRes.get("body"))
+        if regions.kind() == "array" {
+            var found = false
+            for r in regions.list() {
+                if r.text("code") == where {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                problems.push("Fly.io has no region `" + where + "`. Name one such as iad, ord, lhr, fra, nrt or syd.")
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+export func flyCiStart(ctx: Json, httpService: HttpHostServices, orgSlug: string, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "container" {
+        return Json { ok: false, error: "Fly.io runs CI jobs of kind `container`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Fly.io no longer offers GPU Machines (unavailable after August 1, 2026); leave `cloud.gpu` out." }
+    }
+    cfgRes := machineConfig(spec)
+    if !cfgRes.flag("ok") {
+        return Json { ok: false, error: cfgRes.text("error") }
+    }
+    app := "iwci-" + ciComputeKey(spec)
+    ensRes := ensureApp(ctx, httpService, orgSlug, app)
+    if !ensRes.flag("ok") {
+        return Json { ok: false, error: ensRes.text("error") }
+    }
+    existingRes := machinesOf(ctx, httpService, app)
+    if !existingRes.flag("ok") {
+        return Json { ok: false, error: existingRes.text("error") }
+    }
+    jobId := spec.get("tags").text(ciJobTag())
+    found := jobMachine(existingRes.rows("items"), app, jobId)
+    if found.kind() == "object" {
+        return Json { ok: true, handle: handleOf(app, found) }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    createRes := flyPost(ctx, httpService, "/v1/apps/" + pathEncode(app) + "/machines", Json {}, Json {
+        name: app,
+        region,
+        config: cfgRes.get("config")
+    })
+    if createRes.flag("ok") {
+        return Json { ok: true, handle: handleOf(app, createRes.get("body")) }
+    }
+    raceRes := machinesOf(ctx, httpService, app)
+    if raceRes.flag("ok") {
+        raced := jobMachine(raceRes.rows("items"), app, "")
+        if raced.kind() == "object" {
+            return Json { ok: true, handle: handleOf(app, raced) }
+        }
+    }
+    flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(app), Json {})
+    return Json { ok: false, error: createRes.text("error") }
+}
+
+export func flyCiStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    appRes := appOf(handle)
+    if !appRes.flag("ok") { return Json { ok: false, error: appRes.text("error") } }
+    app := appRes.text("app")
+    res := flyGet(ctx, httpService, "/v1/apps/" + pathEncode(app) + "/machines/" + pathEncode(handle.text("id")), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return Json { ok: false, error: res.text("error") }
+    }
+    st := res.get("body").text("state")
+    state := (st == "created" || st == "creating" || st == "starting") ? "starting" :
+        (st == "started" || st == "restarting" || st == "updating" || st == "replacing") ? "running" :
+        isDoneState(st) ? "gone" :
+        "stopped"
+    var out = Json { state }
+    if st != "" { out = out.set("detail", jsonValue(st)) }
+    return Json { ok: true, status: out }
+}
+
+export func flyCiTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    appRes := appOf(handle)
+    if !appRes.flag("ok") { return Json { ok: false, error: appRes.text("error") } }
+    app := appRes.text("app")
+    delMachine := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(app) + "/machines/" + pathEncode(handle.text("id")), Json { force: true })
+    if !delMachine.flag("ok") && delMachine.num("status") != 404 {
+        return Json { ok: false, error: delMachine.text("error") }
+    }
+    delApp := flyDelete(ctx, httpService, "/v1/apps/" + pathEncode(app), Json {})
+    if !delApp.flag("ok") && delApp.num("status") != 404 {
+        return Json { ok: false, error: delApp.text("error") }
+    }
+    return Json { ok: true }
+}
+
+export func flyCiListTagged(ctx: Json, httpService: HttpHostServices, orgSlug: string, tagKey: string) Json {
+    var apps: string[] = []
+    var cursor = ""
+    var page = 0
+    for page < 100 {
+        var q = Json { org_slug: orgSlug }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := flyGet(ctx, httpService, "/v1/apps", q)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        body := res.get("body")
+        for app in body.rows("apps") {
+            name := app.text("name")
+            if startsWith(name, "iwci-") { apps.push(name) }
+        }
+        nextCursor := body.text("next_cursor")
+        if nextCursor == "" { break }
+        cursor = nextCursor
+        page = page + 1
+    }
+
+    var out: Json[] = []
+    for app in apps {
+        mRes := machinesOf(ctx, httpService, app)
+        if !mRes.flag("ok") {
+            if mRes.num("status") == 404 { continue }
+            return Json { ok: false, error: mRes.text("error") }
+        }
+        var tagged: Json[] = []
+        for m in mRes.rows("items") {
+            meta := m.get("config").get("metadata")
+            if meta.kind() == "object" && meta.get(tagKey).exists() {
+                tagged.push(m)
+            }
+        }
+        var chosen = jsonValue(null)
+        for m in tagged {
+            if !isDoneState(m.text("state")) {
+                chosen = m
+                break
+            }
+        }
+        if chosen.kind() != "object" && tagged.length > 0 {
+            chosen = tagged[0]
+        }
+        if chosen.kind() != "object" { continue }
+        st := chosen.text("state")
+        var entry = Json {
+            handle: handleOf(app, chosen),
+            tags: tagsOf(chosen.get("config").get("metadata")),
+            live: !isDoneState(st) && st != "stopped" && st != "failed"
+        }
+        if chosen.text("created_at") != "" {
+            entry = entry.set("createdAt", jsonValue(chosen.text("created_at")))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}

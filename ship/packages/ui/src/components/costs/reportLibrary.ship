@@ -1,0 +1,187 @@
+import { groupBy, sorted } from "std/collections"
+import { compareBase } from "std/intl"
+import { dateDaysAgo } from "std/time"
+import { textOr } from "../records"
+import { folderTree } from "../costReports/folders"
+import { reportOptions, reportGroups, reportMetrics, granularities, filterLabels } from "./reports"
+import { reportEndpoint, trafficClass } from "./reportLabels"
+
+export func folderChoices(folders: Json[]) Json {
+    var paths = Json {}
+    for row in folderTree(folders) {
+        paths = paths.set(row.get("node").text("id"),row.get("path"))
+    }
+    return paths
+}
+
+// A draft may open before the report list resolves. Hydrate its choices
+// once, without replacing user edits or touching any subsequent dialog.
+export func resolveReportChoices(draft: Json, loaded: Json) Json {
+    key := draft.text("waitingEditor")
+    if key == "" || key != loaded.text("waitingEditor") || draft.text("mode") != "create" ||
+        draft.flag("network") != loaded.flag("network") { return draft }
+    return draft.dropKey("waitingEditor").set("options",loaded.get("options")).set("folders",folderChoices(loaded.rows("folders")))
+}
+
+export func libraryGroups(items: Json[], paths: Json) Json[] {
+    var groups: Json[] = []
+    for rows in groupBy(items,(item: Json) => paths.get(item.text("folderId")).present() ? item.text("folderId") : "") {
+        path := paths.text(rows[0].text("folderId"))
+        groups.push(Json { path, rows })
+    }
+    return sorted(groups,(a: Json,b: Json) => compareBase(a.text("path"),b.text("path")))
+}
+
+export func libraryItem(items: Json[], id: string) Json {
+    if id != "" {
+        for row in items { if row.text("id") == id { return row } }
+    }
+    return Json {}
+}
+
+export func reportSummary(report: Json, network: bool, list: bool) string {
+    config := report.get("config")
+    granularity := granularities(network)
+    metric := network || list ? reportMetrics(network).text(config.text("metric"))+" · " : ""
+    return metric+granularity.text(config.text("granularity"))+" · "+reportGroups(network).text(config.text("groupBy"))
+}
+
+export func reportRange(network: bool, preset: string) Json {
+    if preset != "custom" { return Json { kind: "relative", preset } }
+    return Json { kind: "absolute", from: dateDaysAgo(network ? 29 : 89), to: dateDaysAgo(0) }
+}
+
+export func openedFilters(config: Json, network: bool) Json {
+    var opened = Json {}
+    for key in filterLabels(network).keys() {
+        if network || config.get("filters").rows(key).length > 0 { opened = opened.set(key,true) }
+    }
+    return opened
+}
+
+// An endpoint or inventory item may have vanished since the report was
+// saved. Preserve that selection in the picker, including after removal.
+export func reportChoices(options: Json, key: string, saved: Json) Json {
+    var choices = reportOptions(options,key)
+    if key == "trafficClasses" {
+        for id in choices.keys() { choices = choices.set(id,trafficClass(id)) }
+    }
+    if key == "sourceRefs" || key == "destinationRefs" {
+        for id in choices.keys() {
+            label := reportEndpoint(id,choices.text(id))
+            choices = choices.set(id,label == id ? id : label+" ("+id+")")
+        }
+    }
+    if key == "accountIds" {
+        for account in options.rows("accounts") {
+            id := account.text("id")
+            if id != "" && account.flag("recut") { choices = choices.set(id,choices.text(id)+" (Kubernetes cluster)") }
+        }
+    }
+    if key == "providers" {
+        for provider in options.rows("providers") {
+            id := provider.text("pluginId")
+            if id != "" && provider.text("status") == "inventory_only" {
+                choices = choices.set(id,choices.text(id)+" (holdings only, not measurable)")
+            }
+        }
+    }
+    if key == "commitmentIds" {
+        accounts := reportOptions(options,"accountIds")
+        kinds := reportOptions(options,"commitmentTypes")
+        for item in options.rows("commitments") {
+            code := item.text("commitmentId")
+            account := textOr(accounts.text(item.text("accountId")),item.text("pluginId"))
+            kind := kinds.text(item.text("kind"))
+            if code != "" {
+                label := textOr(item.text("description"),code)
+                choices = choices.set(code,label+(account == "" ? "" : " · "+account)+(kind == "" ? "" : " · "+kind))
+            }
+        }
+    }
+    for value in saved.get("filters").rows(key) {
+        id := value.asText()
+        if id != "" && !choices.get(id).present() { choices = choices.set(id,id) }
+    }
+    return choices
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+    import { reportConfig, reportInput } from "./reports"
+
+    [test]
+    func deferred_report_choices_apply_once_and_only_to_requesting_draft() {
+        options := Json {
+            accounts: [Json { id: "acct", name: "Demo" }],
+            regions: ["west", "east"]
+        }
+        folders := [
+            Json { id: "child", name: "Production", parentFolderId: "ops" },
+            Json { id: "ops", name: "Ops", parentFolderId: jsonValue(null) },
+            Json { id: "test", name: "Test", parentFolderId: jsonValue(null) }
+        ]
+        paths := folderChoices(folders)
+        request := Json { waitingEditor: "draft-A", mode: "create", network: true }
+        result := Json { waitingEditor: "draft-A", options, folders, network: true }
+
+        for stale in [result.set("waitingEditor", "draft-B"), result.set("network", false)] {
+            assert(resolveReportChoices(request, stale).equivalent(request))
+        }
+        resolved := resolveReportChoices(request, result)
+        assert(resolved.equivalent(Json {
+            mode: "create",
+            network: true,
+            options,
+            folders: paths
+        }))
+        assert(resolveReportChoices(resolved, result.set("options", Json {})).equivalent(resolved))
+
+        editing := request.set("mode", "edit")
+        assert(resolveReportChoices(editing, result).equivalent(editing))
+    }
+
+    [test]
+    func invalid_values_are_rejected_and_canonical_filter_lists_and_choices_preserved() {
+        var tooMany: string[] = []
+        var i = 0
+        for i < 201 {
+            tooMany.push("a" + i)
+            i = i + 1
+        }
+        for network in [true, false] {
+            cfg := reportConfig(network)
+            jobFor := (change: Json) => reportInput(network, Json { name: "Report" }, cfg.merge(change), "25")
+            invalids := [
+                Json { groupBy: "unknown" },
+                Json { metric: "unknown" },
+                Json { granularity: "hourly" },
+                Json { dateRange: Json { kind: "relative", preset: "unknown" } },
+                Json { filters: Json { badKey: ["one"] } },
+                Json { filters: Json { accountIds: tooMany } }
+            ]
+            for invalid in invalids {
+                assert(jobFor(invalid).text("error") != "")
+            }
+            var emptyIds: string[] = []
+            output := jobFor(Json { filters: Json { regions: ["west", "west"], accountIds: emptyIds } })
+            assertEq(output.text("error"), "")
+            assert(output.get("body").get("config").get("filters").equivalent(Json { regions: ["west"] }))
+        }
+        options := Json {
+            endpoints: [
+                Json { side: "source", label: "Server", ref: "server" },
+                Json { side: "destination", ref: "internet" },
+                Json { side: "both", ref: "peer" }
+            ]
+        }
+        endpoints := reportChoices(options, "sourceRefs", Json { filters: Json { sourceRefs: ["retired"] } })
+        assert(endpoints.equivalent(Json {
+            peer: "peer",
+            server: "Server (server)",
+            retired: "retired"
+        }))
+    }
+}

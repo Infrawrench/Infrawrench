@@ -1,0 +1,388 @@
+import { jsonValue } from "std/json"
+import { join, len, substring, contains, indexOf } from "std/str"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import { externalOf } from "./mappers"
+
+export func regionOption(location: string) Json {
+    var locRegion = location
+    if len(location) >= 2 && testPattern("-[a-z]$", "", location) {
+        locRegion = substring(location, 0, len(location) - 2)
+    }
+    return Json { id: location, label: location, location: locRegion }
+}
+
+export func sizeOption(t: Json) Json {
+    gpus := t.num("num_gpu")
+    gpuType := t.text("gpu_type")
+    var out = Json {
+        id: t.text("product_name"),
+        label: t.text("product_name"),
+        vcpus: t.num("cpu_cores"),
+        memoryMb: t.num("memory_gb") * 1024,
+        category: gpus > 0 ? (gpuType != "" ? gpuType : "GPU") : "CPU"
+    }
+    if t.num("disk_gb") > 0 {
+        out = out.set("diskGb", jsonValue(t.num("disk_gb")))
+    }
+    return out
+}
+
+export func imageOption(img: Json) Json {
+    name := img.text("name")
+    var tags: string[] = []
+    for t in img.rows("tags") {
+        s := t.asText()
+        if s != "" { tags.push(s) }
+    }
+    tag := includes(tags, "latest") ? "latest" : (tags.length > 0 ? tags[0] : "")
+    dash := indexOf(name, "-")
+    colon := indexOf(name, ":")
+    var sep = -1
+    if dash >= 0 && colon >= 0 { sep = dash < colon ? dash : colon }
+    else if dash >= 0 { sep = dash }
+    else if colon >= 0 { sep = colon }
+    family := sep >= 0 ? substring(name, 0, sep) : name
+    var out = Json {
+        id: tag != "" ? name + ":" + tag : name,
+        label: name,
+        family
+    }
+    if img.text("description") != "" {
+        out = out.set("description", jsonValue(img.text("description")))
+    }
+    return out
+}
+
+func textField(key: string, label: string, opts: Json) Json {
+    base := Json { key, label, kind: "text", required: true }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func selectField(key: string, label: string, options: Json[], opts: Json) Json {
+    var base = Json { key, label, kind: "select", required: true, options }
+    if options.length > 0 {
+        base = base.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func yesNoOptions() Json[] {
+    return [
+        Json { id: "false", label: "No" },
+        Json { id: "true", label: "Yes" }
+    ]
+}
+
+func makeProjectField(projects: Json[]) Json {
+    var opts: Json[] = []
+    for p in projects {
+        pid := p.text("id")
+        pname := p.text("name")
+        opts.push(Json { id: pid, label: pname != "" ? pname : pid })
+    }
+    return selectField("projectId", "Project", opts, Json {})
+}
+
+func makeLocationField(locations: string[]) Json {
+    var regions: Json[] = []
+    for l in locations { regions.push(regionOption(l)) }
+    return Json {
+        key: "location",
+        label: "Location",
+        kind: "region-picker",
+        required: true,
+        regions
+    }
+}
+
+func makeScopedOptions(items: Json[], projects: Json[]) Json[] {
+    projNames := dict<string>()
+    for p in projects {
+        pid := p.text("id")
+        pname := p.text("name")
+        projNames.put(pid, pname != "" ? pname : pid)
+    }
+    var opts: Json[] = []
+    for r in items {
+        pid := r.get("fields").text("projectId")
+        ext := r.text("externalId") != "" ? r.text("externalId") : externalOf(r.text("id"))
+        var opt = Json { id: ext, label: r.text("displayName") }
+        if pid != "" {
+            opt = opt.set("description", jsonValue(projNames.getOr(pid, pid)))
+        }
+        opts.push(opt)
+    }
+    return opts
+}
+
+func firstProjectId(projects: Json[], parentResourceId: string) string {
+    if contains(parentResourceId, ":project:") {
+        return externalOf(parentResourceId)
+    }
+    if contains(parentResourceId, ":kubernetes-cluster:") {
+        ext := externalOf(parentResourceId)
+        slash := indexOf(ext, "/")
+        return slash > 0 ? substring(ext, 0, slash) : ""
+    }
+    return projects.length > 0 ? projects[0].text("id") : ""
+}
+
+func parseKubeVersions(res: Json) Json {
+    var cluster: Json[] = []
+    for v in res.rows("kubernetes_cluster_versions") {
+        name := v.text("cluster_version_name")
+        if name == "" { continue }
+        var tags: string[] = []
+        for t in v.rows("tags") { if t.asText() != "" { tags.push(t.asText()) } }
+        var opt = Json { id: name, label: name }
+        if tags.length > 0 { opt = opt.set("description", jsonValue(join(tags, ", "))) }
+        cluster.push(opt)
+    }
+    var nodePool: Json[] = []
+    for v in res.rows("kubernetes_node_pool_versions") {
+        name := v.text("node_pool_version_name")
+        if name == "" { continue }
+        var tags: string[] = []
+        for t in v.rows("tags") { if t.asText() != "" { tags.push(t.asText()) } }
+        var opt = Json { id: name, label: name }
+        if tags.length > 0 { opt = opt.set("description", jsonValue(join(tags, ", "))) }
+        nodePool.push(opt)
+    }
+    return Json { cluster, nodePool }
+}
+
+export func buildCrusoeCreateConfig(
+    typeId: string,
+    parentResourceId: string,
+    getOrgs: () => Json[],
+    getProjects: () => Json[],
+    getLocations: () => string[],
+    getVmTypes: (projectId: string) => Json[],
+    getImages: () => Json[],
+    getKubeVersions: (projectId: string) => Json,
+    listScoped: (resTypeId: string) => Json[]
+) Json {
+    underProject := contains(parentResourceId, ":project:")
+    wrapWithProject := (fields: Json[]) => {
+        if underProject { return Json { "ok": true, config: Json { fields } } }
+        var all: Json[] = [makeProjectField(getProjects())]
+        for fld in fields { all.push(fld) }
+        return Json { "ok": true, config: Json { fields: all } }
+    }
+
+    if typeId == "project" {
+        orgs := getOrgs()
+        var fields: Json[] = [textField("name", "Name", Json {})]
+        if orgs.length > 1 {
+            var orgOpts: Json[] = []
+            for o in orgs {
+                oid := o.text("id")
+                oname := o.text("name")
+                orgOpts.push(Json { id: oid, label: oname != "" ? oname : oid })
+            }
+            fields.push(selectField("organizationId", "Organization", orgOpts, Json {}))
+        }
+        return Json { "ok": true, config: Json { fields } }
+    }
+
+    if typeId == "vm" {
+        projects := getProjects()
+        pid := firstProjectId(projects, parentResourceId)
+        locField := makeLocationField(getLocations())
+        var emptyVmTypes: Json[] = []
+        types := pid != "" ? getVmTypes(pid) : emptyVmTypes
+        var sizes: Json[] = []
+        for t in types { sizes.push(sizeOption(t)) }
+        sizeField := Json {
+            key: "type",
+            label: "Instance Type",
+            kind: "size-picker",
+            required: true,
+            sizes
+        }
+        var imgs: Json[] = []
+        for img in getImages() { imgs.push(imageOption(img)) }
+        return wrapWithProject([
+            textField("name", "Name", Json { placeholder: "my-gpu-vm" }),
+            locField,
+            sizeField,
+            Json {
+                key: "image",
+                label: "Image",
+                kind: "image-picker",
+                required: true,
+                images: imgs
+            },
+            Json {
+                key: "sshPublicKey",
+                label: "SSH Public Key",
+                kind: "ssh-key-picker",
+                required: true
+            },
+            selectField("reservationStrategy", "Reservation", [
+                Json {
+                    id: "lowest_cost",
+                    label: "Use the lowest-cost matching reservation",
+                    description: "Falls back to on-demand when no reservation has capacity"
+                },
+                Json { id: "on_demand", label: "On-demand only" }
+            ], Json {}),
+            textField("startupScript", "Startup Script", Json { required: false, multiline: true })
+        ])
+    }
+
+    if typeId == "disk" {
+        return wrapWithProject([
+            textField("name", "Name", Json {}),
+            makeLocationField(getLocations()),
+            Json {
+                key: "sizeGib",
+                label: "Size (GiB)",
+                kind: "number",
+                required: true,
+                defaultValue: "100",
+                minValue: 1
+            },
+            selectField("type", "Type", [
+                Json { id: "persistent-ssd", label: "Persistent SSD" },
+                Json { id: "shared-volume", label: "Shared volume" }
+            ], Json {})
+        ])
+    }
+
+    if typeId == "snapshot" {
+        opts := makeScopedOptions(listScoped("disk"), getProjects())
+        return Json {
+            "ok": true,
+            config: Json {
+                fields: [
+                    selectField("diskId", "Disk", opts, Json {}),
+                    textField("name", "Name", Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "vpc-network" {
+        return wrapWithProject([
+            textField("name", "Name", Json {}),
+            textField("cidr", "CIDR", Json { placeholder: "172.27.0.0/16" })
+        ])
+    }
+
+    if typeId == "vpc-subnet" {
+        opts := makeScopedOptions(listScoped("vpc-network"), getProjects())
+        return Json {
+            "ok": true,
+            config: Json {
+                fields: [
+                    selectField("networkId", "VPC Network", opts, Json {}),
+                    textField("name", "Name", Json {}),
+                    textField("cidr", "CIDR", Json { placeholder: "172.27.0.0/24" }),
+                    makeLocationField(getLocations()),
+                    selectField("natGateway", "NAT Gateway", yesNoOptions(), Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "firewall-rule" {
+        opts := makeScopedOptions(listScoped("vpc-network"), getProjects())
+        return Json {
+            "ok": true,
+            config: Json {
+                fields: [
+                    selectField("networkId", "VPC Network", opts, Json {}),
+                    textField("name", "Name", Json {}),
+                    selectField("direction", "Direction", [
+                        Json { id: "ingress", label: "Ingress (inbound)" },
+                        Json { id: "egress", label: "Egress (outbound)" }
+                    ], Json {}),
+                    selectField("action", "Action", [
+                        Json { id: "allow", label: "Allow" },
+                        Json { id: "deny", label: "Deny" }
+                    ], Json {}),
+                    textField("protocols", "Protocols", Json { defaultValue: "tcp", placeholder: "tcp,udp,icmp" }),
+                    textField("sources", "Sources", Json {
+                        defaultValue: "0.0.0.0/0",
+                        description: "Comma-separated CIDR blocks or VPC network, subnet or VM IDs"
+                    }),
+                    textField("sourcePorts", "Source Ports", Json { required: false, defaultValue: "1-65535" }),
+                    textField("destinations", "Destinations", Json {
+                        required: false,
+                        description: "Comma-separated CIDR blocks or resource IDs. Empty means the whole VPC network"
+                    }),
+                    textField("destinationPorts", "Destination Ports", Json { placeholder: "22,443" })
+                ]
+            }
+        }
+    }
+
+    if typeId == "ssh-key" {
+        return Json {
+            "ok": true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    textField("publicKey", "Public Key", Json { multiline: true, placeholder: "ssh-ed25519 AAAA…" })
+                ]
+            }
+        }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        projects := getProjects()
+        pid := firstProjectId(projects, parentResourceId)
+        versions := pid != "" ? parseKubeVersions(getKubeVersions(pid)) : Json { cluster: [], nodePool: [] }
+        return wrapWithProject([
+            textField("name", "Name", Json {}),
+            makeLocationField(getLocations()),
+            selectField("version", "Kubernetes Version", versions.rows("cluster"), Json {}),
+            selectField("private", "Private (no public API endpoint)", yesNoOptions(), Json {})
+        ])
+    }
+
+    if typeId == "node-pool" {
+        underCluster := contains(parentResourceId, ":kubernetes-cluster:")
+        projects := getProjects()
+        pid := firstProjectId(projects, parentResourceId)
+        var emptyVmTypes: Json[] = []
+        types := pid != "" ? getVmTypes(pid) : emptyVmTypes
+        var sizes: Json[] = []
+        for t in types { sizes.push(sizeOption(t)) }
+        sizeField := Json {
+            key: "type",
+            label: "Instance Type",
+            kind: "size-picker",
+            required: true,
+            sizes
+        }
+        versions := pid != "" ? parseKubeVersions(getKubeVersions(pid)) : Json { cluster: [], nodePool: [] }
+        var fields: Json[] = []
+        if !underCluster {
+            clusterOpts := makeScopedOptions(listScoped("kubernetes-cluster"), projects)
+            fields.push(selectField("clusterId", "Cluster", clusterOpts, Json {}))
+        }
+        fields.push(textField("name", "Name", Json {}))
+        fields.push(sizeField)
+        fields.push(Json {
+            key: "count",
+            label: "Nodes",
+            kind: "number",
+            required: true,
+            defaultValue: "1",
+            minValue: 0
+        })
+        fields.push(Json {
+            key: "sshPublicKey",
+            label: "SSH Public Key",
+            kind: "ssh-key-picker",
+            required: true
+        })
+        fields.push(selectField("version", "Node Pool Version", versions.rows("nodePool"), Json { required: false }))
+        return Json { "ok": true, config: Json { fields } }
+    }
+
+    return Json { "ok": false, "error": "Crusoe plugin: \"" + typeId + "\" cannot be created" }
+}

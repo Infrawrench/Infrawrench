@@ -1,0 +1,92 @@
+import { join, substring } from "std/str"
+import { abs, round } from "std/math"
+import { costAmount } from "../charts/values"
+import { bytesLabel } from "./Network"
+
+export func totalsText(totals: Json[]) string {
+    var out: string[] = []
+    for item in totals { out.push(costAmount(item.num("monthly"),item.text("currency"))) }
+    return join(out," + ")
+}
+
+func monthly(amount: Json, currency: string) string { return costAmount(amount.asNum(),currency) + "/mo" }
+
+export func seatStatus(status: string) string {
+    if status == "unknown" { return "Activity unknown" }
+    if status == "pending-removal" { return "Being removed" }
+    return status == "active" ? "Active" : status == "inactive" ? "Inactive" : status == "new" ? "New" : status
+}
+
+export func seatActivity(seat: Json) string {
+    basis := seat.text("activityBasis")
+    if basis == "none" { return "The provider reports no activity for this seat" }
+    if seat.text("status") == "unknown" && basis == "usage-window" { return "No usage in the " + seat.num("activityWindowDays") + " days the provider reports" }
+    idle := seat.get("daysInactive").present()
+    if seat.flag("neverActive") { return idle ? "Never used (" + seat.num("daysInactive") + " days since assigned)" : "Never used" }
+    if seat.text("lastActiveAt") == "" { return "No activity on record" }
+    return "Last active " + substring(seat.text("lastActiveAt"),0,10) + " (" + seat.num("daysInactive") + " days ago)"
+}
+
+export func seatBasis(basis: string) string {
+    return basis == "last-activity" ? "last use" : basis == "last-login" ? "last sign-in" : basis == "usage-window" ? "daily usage" : "not reported"
+}
+
+export func priceLabel(source: string) string {
+    if source == "billing" || source == "billed" { return "billed" }
+    if source == "billed-share" { return "share of billed" }
+    return source == "catalog" ? "provider price" : source == "configured" ? "your price" : source == "list-price" ? "list price" : ""
+}
+
+export func supportStatus(status: string) string {
+    if status == "end-of-life" { return "Past end of support" }
+    if status == "surcharged" { return "Paying extended support" }
+    return status == "unsupported" ? "Out of standard support" : "Surcharge upcoming"
+}
+
+export func supportWhen(item: Json) string {
+    days := " (in " + item.num("daysUntilSurcharge") + " days)"
+    if item.text("status") == "upcoming" {
+        return item.flag("charged") ? "Surcharge starts " + item.text("surchargeStartsOn") + days : "Standard support ends " + item.text("standardSupportEnds") + days
+    }
+    if item.text("status") == "end-of-life" { return "Extended support ended " + item.text("extendedSupportEnds") }
+    return "Standard support ended " + item.text("standardSupportEnds") + (item.text("extendedSupportEnds") == "" ? "" : " · forced upgrade " + item.text("extendedSupportEnds"))
+}
+
+export func nextTier(item: Json) string {
+    next := item.get("nextTier")
+    if next.text("from") == "" { return "" }
+    price := next.get("monthlySurcharge").present() && item.text("currency") != "" ? " (" + monthly(next.get("monthlySurcharge"),item.text("currency")) + ")" : ""
+    return "From " + next.text("from") + ": " + next.text("label") + price
+}
+
+func idleValue(value: Json, unit: string) string {
+    if !value.present() { return "no data" }
+    n := value.asNum()
+    if unit == "bytes" { return bytesLabel(n) }
+    if unit == "percent" { return "" + round(n * 100) / 100 + "%" }
+    if unit == "days" { return "" + round(n) + " d" }
+    return "" + (abs(n) >= 1000 ? round(n) : round(n * 100) / 100)
+}
+
+// What was measured, and the threshold that made it count as idle.
+export func evidenceLine(entry: Json) string {
+    limit := entry.get("threshold").present() ? " (flags at " + (entry.text("comparison") == "atLeast" ? "≥ " : "≤ ") + idleValue(entry.get("threshold"),entry.text("unit")) + ")" : ""
+    return entry.text("label") + ": " + idleValue(entry.get("value"),entry.text("unit")) + limit
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func seats_and_support_say_what_is_known_and_how_it_is_priced() {
+        seat := Json { activityBasis: "last-login", status: "inactive", lastActiveAt: "2026-10-01T10:00:00Z", daysInactive: 85 }
+        assertEq(seatActivity(seat), "Last active 2026-10-01 (85 days ago)")
+        assertEq(seatActivity(seat.set("neverActive", true)), "Never used (85 days since assigned)")
+        assertEq(seatActivity(Json { activityBasis: "usage-window", status: "unknown", activityWindowDays: 30 }), "No usage in the 30 days the provider reports")
+        ending := Json { status: "upcoming", charged: true, surchargeStartsOn: "2027-02-01", daysUntilSurcharge: 38, standardSupportEnds: "2027-01-31" }
+        assertEq(supportWhen(ending), "Surcharge starts 2027-02-01 (in 38 days)")
+        assertEq(supportWhen(ending.set("status", "surcharged").set("extendedSupportEnds", "2029-01-31")), "Standard support ended 2027-01-31 · forced upgrade 2029-01-31")
+        assertEq(evidenceLine(Json { label: "Connections", value: 0, threshold: 1, unit: "count" }), "Connections: 0 (flags at ≤ 1)")
+    }
+}

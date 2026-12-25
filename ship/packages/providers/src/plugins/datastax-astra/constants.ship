@@ -1,0 +1,13 @@
+export func tDatabase() string { return "astra-database" }
+export func tRegion() string { return "astra-region" }
+export func tKeyspace() string { return "astra-keyspace" }
+export func tCollection() string { return "astra-collection" }
+export func tAccessEntry() string { return "astra-access-entry" }
+export func tCdc() string { return "astra-cdc" }
+export func tPrivateEndpoint() string { return "astra-private-endpoint" }
+export func tSnapshot() string { return "astra-snapshot" }
+export func tPcuGroup() string { return "astra-pcu-group" }
+export func tTenant() string { return "astra-streaming-tenant" }
+export func tRole() string { return "astra-role" }
+export func tUser() string { return "astra-user" }
+export func tToken() string { return "astra-token" }

@@ -1,0 +1,1024 @@
+[
+  {
+    "id": "index",
+    "description": "A Pinecone index: serverless (managed), BYOC or pod-based, with its read capacity, deletion protection and tags",
+    "secretExportTemplates": [
+      {
+        "id": "pinecone-env",
+        "displayName": "Pinecone environment variables",
+        "description": "PINECONE_API_KEY, PINECONE_INDEX and PINECONE_HOST",
+        "entries": [
+          {
+            "envKey": "PINECONE_API_KEY",
+            "outputKey": "apiKey"
+          },
+          {
+            "envKey": "PINECONE_INDEX",
+            "outputKey": "indexName"
+          },
+          {
+            "envKey": "PINECONE_HOST",
+            "outputKey": "host"
+          }
+        ]
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "sourceCollection",
+        "targetTypeId": "collection",
+        "label": "created from"
+      },
+      {
+        "fieldKey": "sourceBackupId",
+        "targetTypeId": "backup",
+        "label": "restored from"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["backup"]
+    },
+    "postureChecks": [
+      {
+        "id": "pinecone-index-deletion-protection-off",
+        "title": "Deletion protection is off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "deletionProtection",
+            "when": "equals",
+            "value": "disabled"
+          }
+        ],
+        "reason": "Anyone with a control-plane key can delete this index and every record in it in one call. Enable deletion protection on indexes you would not want to rebuild."
+      }
+    ],
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Fullness",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Index fullness"
+      },
+      {
+        "seriesLabel": "Storage Fullness (stats)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage fullness"
+      },
+      {
+        "seriesLabel": "Memory Fullness (stats)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory fullness"
+      }
+    ],
+    "iconKey": "index",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Index",
+    "pluralDisplayName": "Indexes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentType",
+        "label": "Deployment",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["managed", "pod", "byoc"],
+        "editable": false,
+        "description": "managed is serverless; pod is the older pod-based infrastructure"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "Ready",
+          "Initializing",
+          "InitializationFailed",
+          "Failed",
+          "ScalingUp",
+          "ScalingDown",
+          "ScalingUpPodSize",
+          "Terminating",
+          "Disabled"
+        ],
+        "editable": false
+      },
+      {
+        "key": "ready",
+        "label": "Ready",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["dense", "sparse", "integrated", "documents"],
+        "editable": false,
+        "description": "dense or sparse vectors, integrated (legacy: Pinecone embeds text with a hosted model), or documents (named fields with full-text search or hosted embeddings)"
+      },
+      {
+        "key": "vectorType",
+        "label": "Vector Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dimension",
+        "label": "Dimension",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metric",
+        "label": "Metric",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "embedModel",
+        "label": "Embedding Model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fullTextFields",
+        "label": "Full-Text Fields",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deletionProtection",
+        "label": "Deletion Protection",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["disabled", "enabled"],
+        "description": "While enabled, Pinecone refuses to delete the index"
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs, at most 20. Keys are letters, digits, _ or -, up to 80 characters; values up to 120."
+      },
+      {
+        "key": "readCapacityMode",
+        "label": "Read Capacity",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["OnDemand", "Dedicated"],
+        "description": "OnDemand bills per read unit. Dedicated provisions read nodes billed by the hour. Serverless and BYOC indexes only."
+      },
+      {
+        "key": "nodeType",
+        "label": "Read Node Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["b1", "t1"],
+        "description": "Dedicated read nodes: b1, or t1 with more processing power and memory"
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Dedicated read replicas (0 pauses reads), or pod replicas for a pod-based index (at least 1)"
+      },
+      {
+        "key": "shards",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "description": "Dedicated read shards, 250 GB of storage each. Fixed at creation for pod-based indexes."
+      },
+      {
+        "key": "podType",
+        "label": "Pod Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "s1.x1",
+          "s1.x2",
+          "s1.x4",
+          "s1.x8",
+          "p1.x1",
+          "p1.x2",
+          "p1.x4",
+          "p1.x8",
+          "p2.x1",
+          "p2.x2",
+          "p2.x4",
+          "p2.x8"
+        ],
+        "description": "Pod-based indexes only. Pods can be scaled up in size, never down."
+      },
+      {
+        "key": "pods",
+        "label": "Pods",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readCapacityState",
+        "label": "Read Capacity State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readCapacityError",
+        "label": "Read Capacity Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "namespaceCount",
+        "label": "Namespaces",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateHost",
+        "label": "Private Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceCollection",
+        "label": "Source Collection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceBackupId",
+        "label": "Restored From Backup",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cmekId",
+        "label": "CMEK Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "indexName",
+        "label": "Index Name",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host URL",
+        "sensitive": false,
+        "description": "Data-plane endpoint for upserts and queries",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "privateHost",
+        "label": "Private Host URL",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "The project API key this account uses"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection",
+    "description": "A static copy of a pod-based index",
+    "iconKey": "collection",
+    "supportsCreate": true,
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Initializing", "Ready", "Terminating", "Terminated"],
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dimension",
+        "label": "Dimension",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vectorCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup",
+    "description": "A backup of a serverless index, restorable into a new index",
+    "dependsOn": [
+      {
+        "fieldKey": "sourceIndexName",
+        "targetTypeId": "index",
+        "label": "backup of"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "sourceIndexName",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeBytes",
+      "sizeUnit": "bytes"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "sourceIndexDeletedAt",
+          "when": "notEquals",
+          "value": ""
+        }
+      ],
+      "reason": "The index this backup was taken from has been deleted; the backup is still stored"
+    },
+    "iconKey": "backup",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceIndexName",
+        "label": "Source Index",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "sourceIndexId",
+        "label": "Source Index ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceIndexDeletedAt",
+        "label": "Source Index Deleted",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Ready", "Initializing", "InitializationFailed"],
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "namespaceCount",
+        "label": "Namespaces",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup-schedule",
+    "parentTypeId": "index",
+    "showInSidebar": true,
+    "description": "Automatic daily, weekly or monthly backups of a serverless index",
+    "dependsOn": [
+      {
+        "fieldKey": "indexName",
+        "targetTypeId": "index",
+        "label": "backs up"
+      }
+    ],
+    "iconKey": "schedule",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Backup Schedule",
+    "pluralDisplayName": "Backup Schedules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "indexName",
+        "label": "Index",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "indexId",
+        "label": "Index ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frequency",
+        "label": "Frequency",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["daily", "weekly", "monthly"]
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "How long each scheduled backup is kept, at least 1 day"
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true,
+        "description": "Disabled schedules do not run. Re-enabling starts a backup right away."
+      },
+      {
+        "key": "nextScheduledRun",
+        "label": "Next Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "restore-job",
+    "description": "Restoring a backup into a new index",
+    "dependsOn": [
+      {
+        "fieldKey": "backupId",
+        "targetTypeId": "backup",
+        "label": "restores"
+      },
+      {
+        "fieldKey": "targetIndexName",
+        "targetTypeId": "index",
+        "label": "into"
+      }
+    ],
+    "iconKey": "restore",
+    "supportsDelete": false,
+    "displayName": "Restore Job",
+    "pluralDisplayName": "Restore Jobs",
+    "fields": [
+      {
+        "key": "restoreJobId",
+        "label": "Restore Job ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "backupId",
+        "label": "Backup",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "targetIndexName",
+        "label": "Target Index",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "targetIndexId",
+        "label": "Target Index ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Pending", "Completed", "Failed", "Cancelled"],
+        "editable": false
+      },
+      {
+        "key": "percentComplete",
+        "label": "Progress (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "assistant",
+    "description": "A Pinecone Assistant: a chat model grounded in uploaded files",
+    "iconKey": "assistant",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Assistant",
+    "pluralDisplayName": "Assistants",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Ready", "Initializing", "Failed", "Terminating", "InitializationFailed"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["us", "eu"],
+        "editable": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instructions",
+        "label": "Instructions",
+        "kind": "string",
+        "required": false,
+        "description": "Guidance applied to every response, at most 16 KB"
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata (JSON)",
+        "kind": "string",
+        "required": false,
+        "description": "A JSON object of your own labels, e.g. {\"team\": \"support\"}. At most 16 KB."
+      },
+      {
+        "key": "fileCount",
+        "label": "Files",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "assistantName",
+        "label": "Assistant Name",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A Pinecone project (Admin API): a container for indexes, assistants and API keys",
+    "iconKey": "project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "maxPods",
+        "label": "Max Pods",
+        "kind": "number",
+        "required": false,
+        "description": "Pods the project may run across pod-based indexes. 0 means serverless only."
+      },
+      {
+        "key": "forceEncryptionWithCmek",
+        "label": "Require CMEK Encryption",
+        "kind": "boolean",
+        "required": false,
+        "description": "Every new index must use a customer-managed key. Once turned on it cannot be turned off."
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "description": "A project API key and the roles it carries (Admin API)",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "adminIndicatorKey": "roles",
+      "adminValues": ["ProjectEditor"],
+      "parentKey": "projectName"
+    },
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "1 to 80 characters"
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, any of: ProjectEditor, ProjectViewer, ControlPlaneEditor, ControlPlaneViewer, DataPlaneEditor, DataPlaneViewer. Replaces the key's current roles."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKey",
+        "label": "API Key Value",
+        "sensitive": true,
+        "description": "Only available for keys created from Infrawrench; Pinecone shows a key once"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service-account",
+    "description": "An organization service account for the Admin API (OAuth client credentials)",
+    "principalRole": {
+      "role": "service-account"
+    },
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "1 to 80 characters"
+      },
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "sensitive": false
+      },
+      {
+        "key": "clientSecret",
+        "label": "Client Secret",
+        "sensitive": true,
+        "description": "Only available after creating or rotating from Infrawrench; Pinecone shows a secret once"
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

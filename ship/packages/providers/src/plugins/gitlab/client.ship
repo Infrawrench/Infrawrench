@@ -1,0 +1,2901 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, startsWith, indexOf, substring, len, replace, stripPrefix
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { numberText, compareLabels } from "std/intl"
+import { findMatches } from "std/regex"
+import { dict, includes, sorted } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepIfAble, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    environmentFilter,
+    glDelete,
+    glGet,
+    glGetAll,
+    glGetText,
+    glGraphql,
+    glPatch,
+    glPost,
+    glPut,
+    isAbsent,
+    isPermissionError,
+    resolveBaseUrl,
+    splitScoped,
+    statusOf,
+    totalOf
+} from "./api"
+import {
+    commaList,
+    hookEventFlags,
+    optionalDate,
+    optionalInt,
+    parseVariableLines,
+    truthy,
+    validateCron,
+    validateVariableKey
+} from "./inputs"
+import {
+    accessOf,
+    branchHasOnlyRole,
+    branchLevelEntries,
+    branchLevelValue,
+    branchRoleEdits,
+    branchRoleLevel,
+    branchRuleNeedsPatch,
+    mapContainerRepository,
+    mapDeployKey,
+    mapDeployToken,
+    mapEnvironment,
+    mapGroup,
+    mapHook,
+    mapMember,
+    mapPackage,
+    mapPipeline,
+    mapProject,
+    mapProtectedBranch,
+    mapRelease,
+    mapRunner,
+    mapSchedule,
+    mapVariable,
+    memberLevelEntries,
+    memberLevelValue
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    environmentSeries,
+    groupSeries,
+    projectSeries,
+    rangeOrDefault,
+    runnerSeries
+} from "./metrics"
+import {
+    detailKeyDeployments,
+    detailKeyFiles,
+    detailKeyHookEvents,
+    detailKeyJobs,
+    detailKeyPipelines,
+    detailKeyStatistics,
+    detailKeyStorage,
+    detailKeySubgroups,
+    renderGitLabDetail,
+    renderGitLabSidebar
+} from "./render"
+import { fetchGitLabSeats, isGitLabCom, removeGitLabSeat, topLevelGroups } from "./seats"
+import { listSecretDetectionFindings, resolveSecretDetectionFinding } from "./secret_detection"
+import { fetchGitLabVulnerabilities } from "./vulnerabilities"
+
+export func fanoutLimit() number { return 100 }
+const REPORT_PROJECT_LIMIT = 1000
+const PIPELINES_PER_PROJECT = 10
+const PIPELINE_LIMIT = 300
+const RUNNER_DETAIL_LIMIT = 100
+const MAINTAINER = 40
+
+func scopeOfProject(p: Json) Json {
+    var s = Json {
+        kind: "project",
+        id: p.text("id"),
+        path: p.text("path_with_namespace")
+    }
+    if p.text("web_url") != "" { s = s.set("webUrl", jsonValue(p.text("web_url"))) }
+    return s
+}
+
+func scopeOfGroup(g: Json) Json {
+    var s = Json {
+        kind: "group",
+        id: g.text("id"),
+        path: g.text("full_path")
+    }
+    if g.text("web_url") != "" { s = s.set("webUrl", jsonValue(g.text("web_url"))) }
+    return s
+}
+
+func featureEnabled(level: string) bool {
+    return level != "disabled"
+}
+
+func isMaintainer(p: Json) bool {
+    lvl := accessOf(p)
+    return lvl.kind() != "number" || lvl.asNum() >= MAINTAINER
+}
+
+export func stash(r: Json, data: Json) Json {
+    if data.kind() != "object" { return r }
+    var outs = r.get("resolvedOutputs")
+    if outs.kind() != "object" { outs = Json {} }
+    for k in data.keys() {
+        v := data.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        outs = outs.set(k, jsonValue(v.encode()))
+    }
+    return r.set("resolvedOutputs", outs)
+}
+
+export func splitVariable(rest: string) Json {
+    idx := indexOf(rest, "/")
+    if idx < 0 {
+        return Json { key: rest, envScope: "*" }
+    }
+    tail := substring(rest, idx + 1, len(rest))
+    return Json {
+        key: substring(rest, 0, idx),
+        envScope: tail != "" ? tail : "*"
+    }
+}
+
+export func parseListish(raw: string) string[] {
+    v := trim(raw)
+    if startsWith(v, "[") {
+        parsed := readJson(v)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                t := trim(item.asText())
+                if t != "" { out.push(t) }
+            }
+            return out
+        }
+    }
+    return commaList(v)
+}
+
+func stripPatternMatches(text: string, pattern: string) string {
+    matches := findMatches(pattern, "", text).list()
+    var out = text
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            out = replace(out, parts[0].asText(), "")
+        }
+    }
+    return out
+}
+
+export func cleanTrace(text: string) string {
+    var out = replace(text, "\r\n", "\n")
+    out = stripPatternMatches(out, "section_(start|end):\\d+:[A-Za-z0-9_.-]+(\\[[^\\]]*\\])?\\r?(\\x1b\\[0K)?")
+    out = stripPatternMatches(out, "\\x1b\\[[0-9;?]*[A-Za-z]")
+    out = replace(out, "\r", "\n")
+    return out
+}
+
+func slimJob(j: Json) Json {
+    projObj := j.get("project")
+    pipeObj := j.get("pipeline")
+    var out = Json {
+        id: j.get("id"),
+        name: j.text("name"),
+        status: j.text("status")
+    }
+    if j.text("stage") != "" { out = out.set("stage", jsonValue(j.text("stage"))) }
+    if j.get("duration").present() { out = out.set("duration", j.get("duration")) }
+    if j.get("queued_duration").present() { out = out.set("queued", j.get("queued_duration")) }
+    if j.get("allow_failure").kind() == "boolean" { out = out.set("allowFailure", j.get("allow_failure")) }
+    if j.text("failure_reason") != "" { out = out.set("failureReason", jsonValue(j.text("failure_reason"))) }
+    if j.text("web_url") != "" { out = out.set("url", jsonValue(j.text("web_url"))) }
+    if j.text("ref") != "" { out = out.set("ref", jsonValue(j.text("ref"))) }
+    if j.text("created_at") != "" { out = out.set("createdAt", jsonValue(j.text("created_at"))) }
+    if projObj.kind() == "object" && projObj.text("path_with_namespace") != "" {
+        out = out.set("project", jsonValue(projObj.text("path_with_namespace")))
+    }
+    if pipeObj.kind() == "object" && pipeObj.get("id").present() {
+        out = out.set("pipelineId", pipeObj.get("id"))
+    }
+    return out
+}
+
+func slimJobs(jobs: Json[]) Json[] {
+    var out: Json[] = []
+    for j in jobs { out.push(slimJob(j)) }
+    return out
+}
+
+func compactObj(body: Json) Json {
+    var out = Json {}
+    if body.kind() != "object" { return out }
+    for k in body.keys() {
+        v := body.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" {
+            t := trim(v.asText())
+            if t == "" { continue }
+            out = out.set(k, jsonValue(t))
+        } else {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+func compactKeepEmptyObj(body: Json) Json {
+    var out = Json {}
+    if body.kind() != "object" { return out }
+    for k in body.keys() {
+        v := body.get(k)
+        if !v.exists() { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+func deployTokenScopesList() string[] {
+    return [
+        "read_repository",
+        "read_registry",
+        "write_registry",
+        "read_package_registry",
+        "write_package_registry",
+        "read_virtual_registry",
+        "write_virtual_registry"
+    ]
+}
+
+func parseDeployTokenScopes(raw: string) Json {
+    items := parseListish(raw)
+    valid := deployTokenScopesList()
+    for s in items {
+        if !includes(valid, s) {
+            return Json {
+                ok: false,
+                error: "GitLab plugin: \"" + s + "\" is not a deploy token scope"
+            }
+        }
+    }
+    return Json { ok: true, scopes: items }
+}
+
+func hookEventOptions(kind: string) Json[] {
+    all := [
+        Json { id: "push", label: "Push" },
+        Json { id: "tag_push", label: "Tag push" },
+        Json { id: "merge_requests", label: "Merge requests" },
+        Json { id: "issues", label: "Issues" },
+        Json { id: "confidential_issues", label: "Confidential issues" },
+        Json { id: "note", label: "Comments" },
+        Json { id: "confidential_note", label: "Confidential comments" },
+        Json { id: "job", label: "Jobs" },
+        Json { id: "pipeline", label: "Pipelines" },
+        Json { id: "deployment", label: "Deployments" },
+        Json { id: "releases", label: "Releases" },
+        Json { id: "wiki_page", label: "Wiki pages" },
+        Json { id: "milestone", label: "Milestones" },
+        Json { id: "feature_flag", label: "Feature flags" },
+        Json { id: "subgroup", label: "Subgroups" },
+        Json { id: "member", label: "Members" },
+        Json { id: "project", label: "Projects" }
+    ]
+    var out: Json[] = []
+    for item in all {
+        id := item.text("id")
+        if kind == "group" || (id != "subgroup" && id != "member" && id != "project") {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+func scopeApi() Json {
+    return Json { id: "api", label: "Read and write the API (create, edit, delete, actions)" }
+}
+
+func scopeReadApi() Json {
+    return Json { id: "read_api", label: "Read the API (inventory, metrics, logs)" }
+}
+
+func scopeCreateRunner() Json {
+    return Json { id: "create_runner", label: "Create runners" }
+}
+
+func roleOwner() Json {
+    return Json { id: "owner", label: "Owner role on the top-level group" }
+}
+
+export func listGitLabCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "group" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return ClientReply.Err("Enter an access token first.", 0)
+    }
+    urlRes := resolveBaseUrl(credentials.text("url"))
+    if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), 0) }
+    ctx := Json {
+        baseUrl: urlRes.text("url"),
+        token,
+        caCert: trim(credentials.text("caCert"))
+    }
+    httpService := httpOf(services)
+    uRes := glGet(ctx, httpService, "/user", Json {})
+    if !uRes.flag("ok") {
+        if isPermissionError(uRes) {
+            return ClientReply.Err("GitLab rejected the token. Check that it has not expired and has the api or read_api scope.", uRes.num("status"))
+        }
+        return ClientReply.Err(uRes.text("error"), uRes.num("status"))
+    }
+    gRes := glGetAll(ctx, httpService, "/groups", Json { min_access_level: 10, order_by: "path" }, 5, true)
+    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+    var rawOpts: Json[] = []
+    for g in gRes.rows("items") {
+        desc := g.text("full_name") != "" ? g.text("full_name") : g.text("name")
+        rawOpts.push(Json {
+            id: g.text("id"),
+            label: g.text("full_path"),
+            description: desc
+        })
+    }
+    ordered := sorted(rawOpts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+export func createGitLabClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    return createGitLabClientWithSecrets(credentials, services, resourceTypes, secretsOf(services))
+}
+
+export func createGitLabClientWithSecrets(
+    credentials: Json,
+    services: HostServices,
+    resourceTypes: Json[],
+    secretsService: SecretHostServices
+) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    urlRes := resolveBaseUrl(credentials.text("url"))
+    if !urlRes.flag("ok") {
+        return null
+    }
+    ctx := Json {
+        baseUrl: urlRes.text("url"),
+        token,
+        caCert: trim(credentials.text("caCert"))
+    }
+    groupValue := trim(credentials.text("group"))
+    groupRef := groupValue != "" ? pathEncode(groupValue) : ""
+    httpService := httpOf(services)
+
+    cache := dict<Json>()
+
+    loadProjects := () => {
+        if cache.has("projects") {
+            return Json { ok: true, items: cache.getOr("projects", jsonValue([])) }
+        }
+        var res = Json {}
+        if groupRef != "" {
+            res = glGetAll(
+                ctx,
+                httpService,
+                "/groups/" + groupRef + "/projects",
+                Json {
+                    order_by: "last_activity_at",
+                    sort: "desc",
+                    statistics: true,
+                    include_subgroups: true,
+                    with_shared: false
+                },
+                100,
+                false
+            )
+        } else {
+            res = glGetAll(
+                ctx,
+                httpService,
+                "/projects",
+                Json {
+                    order_by: "last_activity_at",
+                    sort: "desc",
+                    statistics: true,
+                    membership: true
+                },
+                100,
+                false
+            )
+        }
+        if res.flag("ok") {
+            cache.put("projects", res.get("items"))
+        }
+        return res
+    }
+
+    loadActiveProjects := () => {
+        res := loadProjects()
+        if !res.flag("ok") { return res }
+        var active: Json[] = []
+        for p in res.rows("items") {
+            if !p.flag("archived") && p.text("marked_for_deletion_on") == "" {
+                active.push(p)
+            }
+        }
+        return Json { ok: true, items: active }
+    }
+
+    projectsPastFanout := (active: Json[]) => {
+        var past: Json[] = []
+        var i = fanoutLimit()
+        for i < active.length {
+            past.push(active[i])
+            i = i + 1
+        }
+        return past
+    }
+
+    sliceFanout := (active: Json[], tracked: bool) => {
+        if !tracked || active.length <= fanoutLimit() { return active }
+        var out: Json[] = []
+        var i = 0
+        for i < fanoutLimit() {
+            out.push(active[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    loadReportProjects := () => {
+        res := loadActiveProjects()
+        if !res.flag("ok") { return res }
+        return withinListCap(res.rows("items"), REPORT_PROJECT_LIMIT, "GitLab", "/projects")
+    }
+
+    loadGroups := () => {
+        if cache.has("groups") {
+            return Json { ok: true, items: cache.getOr("groups", jsonValue([])) }
+        }
+        if groupRef != "" {
+            rootRes := glGet(ctx, httpService, "/groups/" + groupRef, Json { with_projects: false })
+            if !rootRes.flag("ok") { return rootRes }
+            descRes := glGetAll(ctx, httpService, "/groups/" + groupRef + "/descendant_groups", Json {}, 100, false)
+            if !descRes.flag("ok") && descRes.flag("incompleteList") {
+                return descRes
+            }
+            var all: Json[] = [rootRes.get("body")]
+            if descRes.flag("ok") {
+                for g in descRes.rows("items") { all.push(g) }
+            }
+            cache.put("groups", jsonValue(all))
+            return Json { ok: true, items: all }
+        }
+        res := glGetAll(ctx, httpService, "/groups", Json { min_access_level: 10, order_by: "name" }, 100, false)
+        if res.flag("ok") {
+            cache.put("groups", res.get("items"))
+        }
+        return res
+    }
+
+    projectScope := (projectId: string) => {
+        pRes := loadProjects()
+        if pRes.flag("ok") {
+            for p in pRes.rows("items") {
+                if p.text("id") == projectId {
+                    return Json { ok: true, scope: scopeOfProject(p) }
+                }
+            }
+        }
+        oneRes := glGet(ctx, httpService, "/projects/" + pathEncode(projectId), Json {})
+        if !oneRes.flag("ok") { return oneRes }
+        return Json { ok: true, scope: scopeOfProject(oneRes.get("body")) }
+    }
+
+    groupScope := (groupId: string) => {
+        gRes := loadGroups()
+        if gRes.flag("ok") {
+            for g in gRes.rows("items") {
+                if g.text("id") == groupId {
+                    return Json { ok: true, scope: scopeOfGroup(g) }
+                }
+            }
+        }
+        oneRes := glGet(ctx, httpService, "/groups/" + pathEncode(groupId), Json {})
+        if !oneRes.flag("ok") { return oneRes }
+        return Json { ok: true, scope: scopeOfGroup(oneRes.get("body")) }
+    }
+
+    loadFanoutProjects := (accountId: string, pred: (p: Json) => bool) => {
+        actRes := loadActiveProjects()
+        if !actRes.flag("ok") { return actRes }
+        active := actRes.rows("items")
+        past := projectsPastFanout(active)
+        var tracked = true
+        if past.length > 0 {
+            var parentIds: string[] = []
+            for p in past {
+                parentIds.push(accountId + ":project:" + p.text("id"))
+            }
+            tracked = reportUnreadListPart(Json { parentResourceIds: parentIds })
+        }
+        var selected: Json[] = []
+        for p in sliceFanout(active, tracked) {
+            if !pred(p) { continue }
+            selected.push(p)
+        }
+        return Json { ok: true, items: selected }
+    }
+
+    fetchNamespace := (groupId: string) => {
+        res := glGet(ctx, httpService, "/namespaces/" + pathEncode(groupId), Json {})
+        return res.flag("ok") ? res.get("body") : jsonValue(null)
+    }
+
+    fetchGroupStorage := (fullPath: string) => {
+        res := glGraphql(
+            ctx,
+            httpService,
+            "query($path: ID!) { group(fullPath: $path) { storageSizeLimit additionalPurchasedStorageSize rootStorageStatistics { storageSize repositorySize lfsObjectsSize buildArtifactsSize pipelineArtifactsSize packagesSize containerRegistrySize wikiSize snippetsSize uploadsSize } } }",
+            Json { path: fullPath }
+        )
+        if !res.flag("ok") { return jsonValue(null) }
+        data := res.get("body").get("data")
+        return data.kind() == "object" ? data.get("group") : jsonValue(null)
+    }
+
+    loadRunners := (accountId: string) => {
+        byId := dict<Json>()
+        var idOrder: string[] = []
+        addRunners := (items: Json[]) => {
+            for r in items {
+                if r.text("runner_type") == "instance_type" && groupRef != "" { continue }
+                rId := r.text("id")
+                if !byId.has(rId) { idOrder.push(rId) }
+                byId.put(rId, r)
+            }
+        }
+        if groupRef != "" {
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return gRes }
+            for g in gRes.rows("items") {
+                rRes := glGetAll(ctx, httpService, "/groups/" + pathEncode(g.text("id")) + "/runners", Json { "type": "group_type" }, 100, false)
+                if !rRes.flag("ok") {
+                    if !isAbsent(rRes) { return rRes }
+                } else {
+                    addRunners(rRes.rows("items"))
+                }
+            }
+            actRes := loadActiveProjects()
+            if !actRes.flag("ok") { return actRes }
+            active := actRes.rows("items")
+            past := projectsPastFanout(active)
+            var tracked = true
+            if past.length > 0 {
+                tracked = reportUnreadListPart(Json { idPrefixes: [accountId + ":runner:"] })
+            }
+            for p in sliceFanout(active, tracked) {
+                if !isMaintainer(p) { continue }
+                rRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(p.text("id")) + "/runners", Json { "type": "project_type" }, 100, false)
+                if !rRes.flag("ok") {
+                    if !isAbsent(rRes) { return rRes }
+                } else {
+                    addRunners(rRes.rows("items"))
+                }
+            }
+        } else {
+            rRes := glGetAll(ctx, httpService, "/runners", Json {}, 100, false)
+            if !rRes.flag("ok") { return rRes }
+            addRunners(rRes.rows("items"))
+        }
+        var out: Json[] = []
+        var readCount = 0
+        for rId in idOrder {
+            r := byId.getOr(rId, Json {})
+            if readCount < RUNNER_DETAIL_LIMIT {
+                dRes := glGet(ctx, httpService, "/runners/" + pathEncode(rId), Json {})
+                out.push(dRes.flag("ok") ? dRes.get("body") : r)
+            } else {
+                out.push(r)
+            }
+            readCount = readCount + 1
+        }
+        return Json { ok: true, items: out }
+    }
+
+    // -------------------------------------------------------------------------
+    // listResources
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "group" {
+            cache.remove("groups")
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var out: Json[] = []
+            for g in gRes.rows("items") {
+                parentId := g.get("parent_id")
+                hasParent := parentId.present() && parentId.kind() != "null" && parentId.asText() != "" && parentId.asText() != "0"
+                ns := hasParent ? jsonValue(null) : fetchNamespace(g.text("id"))
+                out.push(mapGroup(accountId, g, ns))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "project" {
+            cache.remove("projects")
+            pRes := loadProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            projects := pRes.rows("items")
+            actRes := loadActiveProjects()
+            counted := dict<bool>()
+            if actRes.flag("ok") {
+                for p in sliceFanout(actRes.rows("items"), true) {
+                    counted.put(p.text("id"), true)
+                }
+            }
+            var out: Json[] = []
+            for p in projects {
+                pId := p.text("id")
+                var mrs = jsonValue(null)
+                if counted.has(pId) {
+                    mrRes := glGetText(ctx, httpService, "/projects/" + pathEncode(pId) + "/merge_requests", Json { state: "opened", per_page: 1, page: 1 })
+                    if mrRes.flag("ok") {
+                        mrs = totalOf(mrRes)
+                    }
+                }
+                out.push(mapProject(accountId, p, mrs))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "pipeline" {
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => featureEnabled(p.text("builds_access_level")) &&
+                    (p.get("jobs_enabled").kind() != "boolean" || p.flag("jobs_enabled")) &&
+                    !p.flag("empty_repo")
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                pRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipelines", Json {
+                    per_page: PIPELINES_PER_PROJECT,
+                    order_by: "id",
+                    sort: "desc"
+                })
+                if !pRes.flag("ok") {
+                    if isAbsent(pRes) { continue }
+                    return ClientReply.Err(pRes.text("error"), pRes.num("status"))
+                }
+                for item in pRes.get("body").list() {
+                    out.push(mapPipeline(accountId, s, item))
+                }
+            }
+            ordered := sorted(out, (a: Json, b: Json) => compareLabels(b.get("fields").text("createdAt"), a.get("fields").text("createdAt")))
+            var sliced: Json[] = []
+            var i = 0
+            for i < ordered.length && i < PIPELINE_LIMIT {
+                sliced.push(ordered[i])
+                i = i + 1
+            }
+            return ClientReply.Ok(jsonValue(sliced))
+        }
+
+        if typeId == "environment" {
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => featureEnabled(p.text("environments_access_level"))
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                eRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/environments", Json {}, 100, false)
+                if !eRes.flag("ok") {
+                    if isAbsent(eRes) { continue }
+                    return ClientReply.Err(eRes.text("error"), eRes.num("status"))
+                }
+                for e in eRes.rows("items") { out.push(mapEnvironment(accountId, s, e)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "protected-branch" {
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => !p.flag("empty_repo")
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                bRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/protected_branches", Json {}, 100, false)
+                if !bRes.flag("ok") {
+                    if isAbsent(bRes) { continue }
+                    return ClientReply.Err(bRes.text("error"), bRes.num("status"))
+                }
+                for b in bRes.rows("items") { out.push(mapProtectedBranch(accountId, s, b)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "project-variable" {
+            pList := loadFanoutProjects(accountId, isMaintainer)
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                vRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/variables", Json {}, 100, false)
+                if !vRes.flag("ok") {
+                    if isAbsent(vRes) { continue }
+                    return ClientReply.Err(vRes.text("error"), vRes.num("status"))
+                }
+                for v in vRes.rows("items") { out.push(mapVariable(accountId, s, v)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "group-variable" {
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var out: Json[] = []
+            for g in gRes.rows("items") {
+                s := scopeOfGroup(g)
+                vRes := glGetAll(ctx, httpService, "/groups/" + pathEncode(s.text("id")) + "/variables", Json {}, 100, false)
+                if !vRes.flag("ok") {
+                    if isAbsent(vRes) { continue }
+                    return ClientReply.Err(vRes.text("error"), vRes.num("status"))
+                }
+                for v in vRes.rows("items") { out.push(mapVariable(accountId, s, v)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "pipeline-schedule" {
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => featureEnabled(p.text("builds_access_level")) &&
+                    (p.get("jobs_enabled").kind() != "boolean" || p.flag("jobs_enabled"))
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                xRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipeline_schedules", Json {}, 100, false)
+                if !xRes.flag("ok") {
+                    if isAbsent(xRes) { continue }
+                    return ClientReply.Err(xRes.text("error"), xRes.num("status"))
+                }
+                for x in xRes.rows("items") { out.push(mapSchedule(accountId, s, x)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "container-repository" {
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => featureEnabled(p.text("container_registry_access_level")) &&
+                    (p.get("container_registry_enabled").kind() != "boolean" || p.flag("container_registry_enabled"))
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                rRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/registry/repositories", Json { tags_count: true }, 100, false)
+                if !rRes.flag("ok") {
+                    if isAbsent(rRes) { continue }
+                    return ClientReply.Err(rRes.text("error"), rRes.num("status"))
+                }
+                for r in rRes.rows("items") { out.push(mapContainerRepository(accountId, s, r)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "package" {
+            if groupRef != "" {
+                pRes := loadProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projMap := dict<Json>()
+                for p in pRes.rows("items") { projMap.put(p.text("id"), p) }
+                pkgRes := glGetAll(ctx, httpService, "/groups/" + groupRef + "/packages", Json { order_by: "created_at", sort: "desc" }, 100, false)
+                if !pkgRes.flag("ok") {
+                    if isAbsent(pkgRes) { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(pkgRes.text("error"), pkgRes.num("status"))
+                }
+                var out: Json[] = []
+                for pkg in pkgRes.rows("items") {
+                    pid := pkg.text("project_id")
+                    var scope = Json {
+                        kind: "project",
+                        id: pid != "" ? pid : "0",
+                        path: pkg.text("project_path") != "" ? pkg.text("project_path") : pid
+                    }
+                    if pid != "" && projMap.has(pid) {
+                        scope = scopeOfProject(projMap.getOr(pid, Json {}))
+                    }
+                    out.push(mapPackage(accountId, scope, pkg))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => p.get("packages_enabled").kind() != "boolean" || p.flag("packages_enabled")
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                pkgRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/packages", Json { order_by: "created_at", sort: "desc" }, 100, false)
+                if !pkgRes.flag("ok") {
+                    if isAbsent(pkgRes) { continue }
+                    return ClientReply.Err(pkgRes.text("error"), pkgRes.num("status"))
+                }
+                for pkg in pkgRes.rows("items") { out.push(mapPackage(accountId, s, pkg)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "deploy-key" {
+            pList := loadFanoutProjects(accountId, isMaintainer)
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                kRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/deploy_keys", Json {}, 100, false)
+                if !kRes.flag("ok") {
+                    if isAbsent(kRes) { continue }
+                    return ClientReply.Err(kRes.text("error"), kRes.num("status"))
+                }
+                for k in kRes.rows("items") { out.push(mapDeployKey(accountId, s, k)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "deploy-token" {
+            pList := loadFanoutProjects(accountId, isMaintainer)
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                tRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/deploy_tokens", Json {}, 100, false)
+                if !tRes.flag("ok") {
+                    if isAbsent(tRes) { continue }
+                    return ClientReply.Err(tRes.text("error"), tRes.num("status"))
+                }
+                for t in tRes.rows("items") { out.push(mapDeployToken(accountId, s, t)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "group-deploy-token" {
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var out: Json[] = []
+            for g in gRes.rows("items") {
+                s := scopeOfGroup(g)
+                tRes := glGetAll(ctx, httpService, "/groups/" + pathEncode(s.text("id")) + "/deploy_tokens", Json {}, 100, false)
+                if !tRes.flag("ok") {
+                    if isAbsent(tRes) { continue }
+                    return ClientReply.Err(tRes.text("error"), tRes.num("status"))
+                }
+                for t in tRes.rows("items") { out.push(mapDeployToken(accountId, s, t)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "project-webhook" {
+            pList := loadFanoutProjects(accountId, isMaintainer)
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                hRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/hooks", Json {}, 100, false)
+                if !hRes.flag("ok") {
+                    if isAbsent(hRes) { continue }
+                    return ClientReply.Err(hRes.text("error"), hRes.num("status"))
+                }
+                for h in hRes.rows("items") { out.push(mapHook(accountId, s, h)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "group-webhook" {
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var out: Json[] = []
+            for g in gRes.rows("items") {
+                s := scopeOfGroup(g)
+                hRes := glGetAll(ctx, httpService, "/groups/" + pathEncode(s.text("id")) + "/hooks", Json {}, 100, false)
+                if !hRes.flag("ok") {
+                    if isAbsent(hRes) { continue }
+                    return ClientReply.Err(hRes.text("error"), hRes.num("status"))
+                }
+                for h in hRes.rows("items") { out.push(mapHook(accountId, s, h)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "release" {
+            pList := loadFanoutProjects(
+                accountId,
+                (p: Json) => featureEnabled(p.text("releases_access_level")) && !p.flag("empty_repo")
+            )
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                rRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/releases", Json { per_page: 20 })
+                if !rRes.flag("ok") {
+                    if isAbsent(rRes) { continue }
+                    return ClientReply.Err(rRes.text("error"), rRes.num("status"))
+                }
+                for r in rRes.get("body").list() { out.push(mapRelease(accountId, s, r)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "project-member" {
+            pList := loadFanoutProjects(accountId, (_p: Json) => true)
+            if !pList.flag("ok") { return ClientReply.Err(pList.text("error"), pList.num("status")) }
+            var out: Json[] = []
+            for p in pList.rows("items") {
+                s := scopeOfProject(p)
+                mRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/members", Json {}, 100, false)
+                if !mRes.flag("ok") {
+                    if isAbsent(mRes) { continue }
+                    return ClientReply.Err(mRes.text("error"), mRes.num("status"))
+                }
+                for m in mRes.rows("items") { out.push(mapMember(accountId, s, m)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "group-member" {
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var out: Json[] = []
+            for g in gRes.rows("items") {
+                s := scopeOfGroup(g)
+                mRes := glGetAll(ctx, httpService, "/groups/" + pathEncode(s.text("id")) + "/members", Json {}, 100, false)
+                if !mRes.flag("ok") {
+                    if isAbsent(mRes) { continue }
+                    return ClientReply.Err(mRes.text("error"), mRes.num("status"))
+                }
+                for m in mRes.rows("items") { out.push(mapMember(accountId, s, m)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "runner" {
+            rRes := loadRunners(accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var out: Json[] = []
+            for r in rRes.rows("items") { out.push(mapRunner(accountId, r)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        return ClientReply.Err("GitLab plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // getResource
+    // -------------------------------------------------------------------------
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        parts := splitScoped(id)
+        ownerId := parts.text("scope")
+        rest := parts.text("rest")
+
+        if typeId == "group" {
+            gRes := glGet(ctx, httpService, "/groups/" + pathEncode(id), Json { with_projects: false })
+            if !gRes.flag("ok") { return gRes }
+            g := gRes.get("body")
+            parentId := g.get("parent_id")
+            isRoot := !parentId.present() || parentId.kind() == "null" || parentId.asText() == "" || parentId.asText() == "0"
+            ns := isRoot ? fetchNamespace(g.text("id")) : jsonValue(null)
+            storage := isRoot ? fetchGroupStorage(g.text("full_path")) : jsonValue(null)
+            subRes := glGet(ctx, httpService, "/groups/" + pathEncode(g.text("id")) + "/subgroups", Json { per_page: 50 })
+            var subs = jsonValue(null)
+            if subRes.flag("ok") {
+                var sList: Json[] = []
+                for s in subRes.get("body").list() {
+                    sList.push(Json { name: s.text("name"), path: s.text("full_path"), url: s.text("web_url") })
+                }
+                subs = jsonValue(sList)
+            }
+            var extra = Json {}
+            if storage.present() && storage.kind() != "null" { extra = extra.set(detailKeyStorage(), storage) }
+            if subs.present() && subs.kind() != "null" { extra = extra.set(detailKeySubgroups(), subs) }
+            return Json { ok: true, resource: stash(mapGroup(accountId, g, ns), extra) }
+        }
+
+        if typeId == "project" {
+            pRes := glGet(ctx, httpService, "/projects/" + pathEncode(id), Json { statistics: true })
+            if !pRes.flag("ok") { return pRes }
+            p := pRes.get("body")
+            pId := p.text("id")
+            mrRes := glGetText(ctx, httpService, "/projects/" + pathEncode(pId) + "/merge_requests", Json { state: "opened", per_page: 1, page: 1 })
+            mrs := mrRes.flag("ok") ? totalOf(mrRes) : jsonValue(null)
+            pipeRes := glGet(ctx, httpService, "/projects/" + pathEncode(pId) + "/pipelines", Json { per_page: 10, order_by: "id", sort: "desc" })
+            var extra = Json {}
+            if pipeRes.flag("ok") { extra = extra.set(detailKeyPipelines(), pipeRes.get("body")) }
+            if p.get("statistics").kind() == "object" { extra = extra.set(detailKeyStatistics(), p.get("statistics")) }
+            return Json { ok: true, resource: stash(mapProject(accountId, p, mrs), extra) }
+        }
+
+        if typeId == "pipeline" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            pRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipelines/" + pathEncode(rest), Json {})
+            if !pRes.flag("ok") { return pRes }
+            jRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipelines/" + pathEncode(rest) + "/jobs", Json {}, 3, true)
+            var extra = Json {}
+            if jRes.flag("ok") { extra = extra.set(detailKeyJobs(), jsonValue(slimJobs(jRes.rows("items")))) }
+            return Json { ok: true, resource: stash(mapPipeline(accountId, s, pRes.get("body")), extra) }
+        }
+
+        if typeId == "environment" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            eRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/environments/" + pathEncode(rest), Json {})
+            if !eRes.flag("ok") { return eRes }
+            e := eRes.get("body")
+            dQuery := environmentFilter(e.text("name")).merge(Json { order_by: "id", sort: "desc", per_page: 15 })
+            dRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/deployments", dQuery)
+            var extra = Json {}
+            if dRes.flag("ok") { extra = extra.set(detailKeyDeployments(), dRes.get("body")) }
+            return Json { ok: true, resource: stash(mapEnvironment(accountId, s, e), extra) }
+        }
+
+        if typeId == "protected-branch" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            bRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/protected_branches/" + pathEncode(rest), Json {})
+            if !bRes.flag("ok") { return bRes }
+            return Json { ok: true, resource: mapProtectedBranch(accountId, s, bRes.get("body")) }
+        }
+
+        if typeId == "project-variable" || typeId == "group-variable" {
+            kind := typeId == "project-variable" ? "project" : "group"
+            sRes := kind == "project" ? projectScope(ownerId) : groupScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            vp := splitVariable(rest)
+            q := Json {}.set("filter[environment_scope]", jsonValue(vp.text("envScope")))
+            vRes := glGet(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/variables/" + pathEncode(vp.text("key")), q)
+            if !vRes.flag("ok") { return vRes }
+            return Json { ok: true, resource: mapVariable(accountId, s, vRes.get("body")) }
+        }
+
+        if typeId == "pipeline-schedule" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            xRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipeline_schedules/" + pathEncode(rest), Json {})
+            if !xRes.flag("ok") { return xRes }
+            return Json { ok: true, resource: mapSchedule(accountId, s, xRes.get("body")) }
+        }
+
+        if typeId == "container-repository" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            rRes := glGet(ctx, httpService, "/registry/repositories/" + pathEncode(rest), Json { tags_count: true, size: true })
+            if !rRes.flag("ok") { return rRes }
+            return Json { ok: true, resource: mapContainerRepository(accountId, s, rRes.get("body")) }
+        }
+
+        if typeId == "package" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            pkgRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/packages/" + pathEncode(rest), Json {})
+            if !pkgRes.flag("ok") { return pkgRes }
+            fRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/packages/" + pathEncode(rest) + "/package_files", Json {}, 2, true)
+            var extra = Json {}
+            if fRes.flag("ok") { extra = extra.set(detailKeyFiles(), fRes.get("items")) }
+            return Json { ok: true, resource: stash(mapPackage(accountId, s, pkgRes.get("body")), extra) }
+        }
+
+        if typeId == "deploy-key" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            kRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/deploy_keys/" + pathEncode(rest), Json {})
+            if !kRes.flag("ok") { return kRes }
+            return Json { ok: true, resource: mapDeployKey(accountId, s, kRes.get("body")) }
+        }
+
+        if typeId == "deploy-token" || typeId == "group-deploy-token" {
+            kind := typeId == "deploy-token" ? "project" : "group"
+            sRes := kind == "project" ? projectScope(ownerId) : groupScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            tRes := glGet(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/deploy_tokens/" + pathEncode(rest), Json {})
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, resource: mapDeployToken(accountId, s, tRes.get("body")) }
+        }
+
+        if typeId == "project-webhook" || typeId == "group-webhook" {
+            kind := typeId == "project-webhook" ? "project" : "group"
+            sRes := kind == "project" ? projectScope(ownerId) : groupScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            hRes := glGet(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/hooks/" + pathEncode(rest), Json {})
+            if !hRes.flag("ok") { return hRes }
+            evRes := glGet(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/hooks/" + pathEncode(rest) + "/events", Json { per_page: 15 })
+            var extra = Json {}
+            if evRes.flag("ok") {
+                var evList: Json[] = []
+                for e in evRes.get("body").list() {
+                    reqData := e.get("request_data")
+                    at := e.text("created_at") != "" ? e.text("created_at") : (reqData.kind() == "object" ? reqData.text("created_at") : "")
+                    evList.push(Json {
+                        id: e.get("id"),
+                        trigger: e.text("trigger"),
+                        status: e.get("response_status"),
+                        executionDuration: e.get("execution_duration"),
+                        at
+                    })
+                }
+                extra = extra.set(detailKeyHookEvents(), jsonValue(evList))
+            }
+            return Json { ok: true, resource: stash(mapHook(accountId, s, hRes.get("body")), extra) }
+        }
+
+        if typeId == "release" {
+            sRes := projectScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            rRes := glGet(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/releases/" + pathEncode(rest), Json {})
+            if !rRes.flag("ok") { return rRes }
+            return Json { ok: true, resource: mapRelease(accountId, s, rRes.get("body")) }
+        }
+
+        if typeId == "project-member" || typeId == "group-member" {
+            kind := typeId == "project-member" ? "project" : "group"
+            sRes := kind == "project" ? projectScope(ownerId) : groupScope(ownerId)
+            if !sRes.flag("ok") { return sRes }
+            s := sRes.get("scope")
+            mRes := glGet(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/members/" + pathEncode(rest), Json {})
+            if !mRes.flag("ok") { return mRes }
+            return Json { ok: true, resource: mapMember(accountId, s, mRes.get("body")) }
+        }
+
+        if typeId == "runner" {
+            rRes := glGet(ctx, httpService, "/runners/" + pathEncode(id), Json {})
+            if !rRes.flag("ok") { return rRes }
+            jRes := glGet(ctx, httpService, "/runners/" + pathEncode(id) + "/jobs", Json { order_by: "id", sort: "desc", per_page: 15 })
+            var extra = Json {}
+            if jRes.flag("ok") { extra = extra.set(detailKeyJobs(), jsonValue(slimJobs(jRes.get("body").list()))) }
+            return Json { ok: true, resource: stash(mapRunner(accountId, rRes.get("body")), extra) }
+        }
+
+        return Json { ok: false, error: "GitLab plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    // -------------------------------------------------------------------------
+    // resolveOutput
+    // -------------------------------------------------------------------------
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "token" && (typeId == "deploy-token" || typeId == "group-deploy-token" || typeId == "runner") {
+            kept := readKept(secretsService, resourceId, "token")
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            secretVal := kept.text("value")
+            if secretVal == "" {
+                return ClientReply.Err("GitLab plugin: GitLab only shows a token once, and this one was not created from Infrawrench. Create a new one here to have it kept.", 0)
+            }
+            return ClientReply.Ok(jsonValue(secretVal))
+        }
+
+        gRes := getResourceInternal(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        resource := gRes.get("resource")
+        outs := resource.get("resolvedOutputs")
+        if outs.kind() == "object" && outs.get(outputKey).present() && outs.get(outputKey).kind() != "null" {
+            return ClientReply.Ok(jsonValue(outs.text(outputKey)))
+        }
+        fields := resource.get("fields")
+        if fields.kind() == "object" && fields.get(outputKey).present() && fields.get(outputKey).kind() != "null" {
+            return ClientReply.Ok(jsonValue(fields.text(outputKey)))
+        }
+        return ClientReply.Err("GitLab plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dashboard stats, metrics, quotas, security, seats, preflight
+    // -------------------------------------------------------------------------
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        gRes := getResourceInternal(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        f := gRes.get("resource").get("fields")
+        fmtStatNum := (key: string) => f.get(key).kind() == "number" ? numberText(f.num(key), "en-US", "", -1, -1) : "—"
+
+        if typeId == "project" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Open MRs", value: fmtStatNum("openMergeRequests") },
+                Json { label: "Open issues", value: fmtStatNum("openIssues") }
+            ]))
+        }
+        if typeId == "group" {
+            plan := f.text("plan") != "" ? f.text("plan") : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Plan", value: plan },
+                Json { label: "Compute min", value: fmtStatNum("computeMinutesUsed") }
+            ]))
+        }
+        if typeId == "pipeline" {
+            st := f.text("status")
+            variant := st == "success" ? "status-healthy" : (st == "failed" ? "status-error" : "default")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st != "" ? st : "—", variant }
+            ]))
+        }
+        if typeId == "runner" {
+            st := f.text("status")
+            variant := st == "online" ? "status-healthy" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st != "" ? st : "—", variant }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        rawRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        id := externalIdOf(resourceId)
+        timeRange := rangeOrDefault(rawRange, defaultMetricsWindowMs())
+
+        if typeId == "project" {
+            res := projectSeries(ctx, httpService, pathEncode(id), timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "runner" {
+            res := runnerSeries(ctx, httpService, pathEncode(id), timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "group" {
+            res := groupSeries(ctx, httpService, id, timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "environment" {
+            parts := splitScoped(id)
+            scopeId := parts.text("scope")
+            rest := parts.text("rest")
+            eRes := glGet(ctx, httpService, "/projects/" + pathEncode(scopeId) + "/environments/" + pathEncode(rest), Json {})
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+            res := environmentSeries(ctx, httpService, pathEncode(scopeId), eRes.get("body").text("name"), timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        if groupRef == "" { return ClientReply.Ok(jsonValue([])) }
+        gRes := loadGroups()
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        var out: Json[] = []
+        for g in gRes.rows("items") {
+            parentId := g.get("parent_id")
+            hasParent := parentId.present() && parentId.kind() != "null" && parentId.asText() != "" && parentId.asText() != "0"
+            if hasParent { continue }
+            gId := g.text("id")
+            fullPath := g.text("full_path")
+            ns := fetchNamespace(gId)
+            if ns.kind() == "object" {
+                baseVal := ns.get("shared_runners_minutes_limit")
+                ciUsage := ns.get("ci_minutes_usage")
+                usedVal := ciUsage.kind() == "object" ? ciUsage.get("total_minutes_used") : jsonValue(null)
+                if baseVal.kind() == "number" && baseVal.asNum() > 0 && usedVal.kind() == "number" {
+                    extra := ns.get("extra_shared_runners_minutes_limit").kind() == "number" ? ns.num("extra_shared_runners_minutes_limit") : 0
+                    out.push(Json {
+                        id: "compute-minutes/" + pathEncode(gId),
+                        service: "CI/CD",
+                        name: "Compute minutes (" + fullPath + ")",
+                        limit: baseVal.asNum() + extra,
+                        used: usedVal.asNum(),
+                        unit: "minutes",
+                        adjustable: true,
+                        docsUrl: "https://docs.gitlab.com/ci/pipelines/compute_minutes/"
+                    })
+                }
+            }
+            storage := fetchGroupStorage(fullPath)
+            if storage.kind() == "object" {
+                stoLimit := storage.get("storageSizeLimit").kind() == "number" ? storage.num("storageSizeLimit") : 0
+                addLimit := storage.get("additionalPurchasedStorageSize").kind() == "number" ? storage.num("additionalPurchasedStorageSize") : 0
+                stats := storage.get("rootStorageStatistics")
+                sizeVal := stats.kind() == "object" ? stats.get("storageSize") : jsonValue(null)
+                if stoLimit > 0 && sizeVal.kind() == "number" {
+                    out.push(Json {
+                        id: "storage/" + pathEncode(gId),
+                        service: "Storage",
+                        name: "Namespace storage (" + fullPath + ")",
+                        limit: stoLimit + addLimit,
+                        used: sizeVal.asNum(),
+                        unit: "bytes",
+                        adjustable: true,
+                        docsUrl: "https://docs.gitlab.com/user/storage_usage_quotas/"
+                    })
+                }
+            }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listLeakedSecrets", (args: Json[]) => {
+        query := args.length > 0 ? args[0] : Json {}
+        pRes := loadReportProjects()
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        res := listSecretDetectionFindings(ctx, httpService, pRes.rows("items"), query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(Json {
+            findings: res.get("findings"),
+            truncated: res.flag("truncated")
+        })
+    })
+
+    capabilities.put("resolveLeakedSecret", (args: Json[]) => {
+        ref := args.length > 0 ? args[0].asText() : ""
+        resolution := args.length > 1 ? args[1] : Json {}
+        res := resolveSecretDetectionFinding(ctx, httpService, ref, resolution)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+        if groupRef != "" {
+            gRes := loadGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            groups := gRes.rows("items")
+            rootPath := groups.length > 0 ? groups[0].text("full_path") : ""
+            if rootPath == "" {
+                return ClientReply.Err("GitLab plugin: the account's group was not found", 0)
+            }
+            actRes := loadActiveProjects()
+            projs := actRes.flag("ok") ? sliceFanout(actRes.rows("items"), true) : []
+            res := fetchGitLabVulnerabilities(ctx, httpService, Json { groupPath: rootPath, projects: projs })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("findings"))
+        }
+        pRes := loadReportProjects()
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        res := fetchGitLabVulnerabilities(ctx, httpService, Json { projects: pRes.get("items") })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("findings"))
+    })
+
+    capabilities.put("fetchSeats", (_args: Json[]) => {
+        res := fetchGitLabSeats(ctx, httpService, groupValue)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("seats"))
+    })
+
+    capabilities.put("removeSeat", (args: Json[]) => {
+        seat := args.length > 1 ? args[1] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        seatCtx := seat.get("context")
+        groupId := seatCtx.kind() == "object" && seatCtx.text("groupId") != "" ? seatCtx.text("groupId") : seat.text("seatKey")
+        memberId := seat.text("memberId")
+        label := seat.text("login") != "" ? seat.text("login") : memberId
+        res := removeGitLabSeat(ctx, httpService, groupId, memberId, label)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    seatsCheck := (canRead: bool) => {
+        if !isGitLabCom(ctx) {
+            return Json {
+                capabilityId: "seats",
+                status: "unknown",
+                message: "Seats are reported for GitLab.com subscriptions only; self-managed and Dedicated instances are licensed per instance."
+            }
+        }
+        if !canRead {
+            return Json {
+                capabilityId: "seats",
+                status: "missing",
+                missingPermissions: [scopeReadApi()]
+            }
+        }
+        gRes := topLevelGroups(ctx, httpService, groupValue)
+        if !gRes.flag("ok") {
+            if isPermissionError(gRes) {
+                return Json {
+                    capabilityId: "seats",
+                    status: "missing",
+                    missingPermissions: [roleOwner()]
+                }
+            }
+            return Json {
+                capabilityId: "seats",
+                status: "unknown",
+                message: gRes.text("error")
+            }
+        }
+        groups := gRes.rows("groups")
+        if groups.length == 0 {
+            return Json {
+                capabilityId: "seats",
+                status: "missing",
+                missingPermissions: [roleOwner()]
+            }
+        }
+        bRes := glGetText(ctx, httpService, "/groups/" + pathEncode(groups[0].text("id")) + "/billable_members", Json { per_page: 1 })
+        if !bRes.flag("ok") {
+            if isPermissionError(bRes) {
+                return Json {
+                    capabilityId: "seats",
+                    status: "missing",
+                    missingPermissions: [roleOwner()]
+                }
+            }
+            return Json {
+                capabilityId: "seats",
+                status: "unknown",
+                message: bRes.text("error")
+            }
+        }
+        return Json { capabilityId: "seats", status: "ok" }
+    }
+
+    verifyCredentialsFn := () => {
+        selfRes := glGet(ctx, httpService, "/personal_access_tokens/self", Json {})
+        if !selfRes.flag("ok") {
+            msg := isPermissionError(selfRes) ? "GitLab rejected the token." : selfRes.text("error")
+            var checks: Json[] = []
+            for capId in ["inventory", "manage", "runners", "secret-detection", "seats"] {
+                checks.push(Json { capabilityId: capId, status: "unknown", message: msg })
+            }
+            return ClientReply.Ok(Json { checks })
+        }
+        self := selfRes.get("body")
+        var scopes: string[] = []
+        for sc in self.rows("scopes") { scopes.push(sc.asText()) }
+        hasScope := (s: string) => includes(scopes, s)
+        missingCheck := (capId: string, perms: Json[]) => Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: perms,
+            helpLink: Json {
+                label: "Access token scopes",
+                url: "https://docs.gitlab.com/security/tokens/access_token_scopes/"
+            }
+        }
+        okCheck := (capId: string) => Json { capabilityId: capId, status: "ok" }
+
+        invCheck := hasScope("api") || hasScope("read_api")
+            ? okCheck("inventory")
+            : missingCheck("inventory", [scopeReadApi()])
+        mgrCheck := hasScope("api")
+            ? okCheck("manage")
+            : missingCheck("manage", [scopeApi()])
+        runCheck := hasScope("create_runner")
+            ? okCheck("runners")
+            : (hasScope("api")
+                ? Json {
+                    capabilityId: "runners",
+                    status: "unknown",
+                    message: "GitLab documents create_runner for creating runners; api may not be enough."
+                }
+                : missingCheck("runners", [scopeCreateRunner()]))
+        secCheck := hasScope("api")
+            ? okCheck("secret-detection")
+            : (hasScope("read_api")
+                ? Json {
+                    capabilityId: "secret-detection",
+                    status: "unknown",
+                    message: "read_api reads findings; resolving them after a rotation needs the api scope."
+                }
+                : missingCheck("secret-detection", [scopeReadApi()]))
+
+        var result = Json {
+            checks: [
+                invCheck,
+                mgrCheck,
+                runCheck,
+                secCheck,
+                seatsCheck(hasScope("api") || hasScope("read_api"))
+            ]
+        }
+        selfName := self.text("name")
+        if selfName != "" {
+            exp := self.text("expires_at")
+            identity := exp != "" ? selfName + " (expires " + exp + ")" : selfName
+            result = result.set("identity", jsonValue(identity))
+        }
+        return ClientReply.Ok(result)
+    }
+
+    // -------------------------------------------------------------------------
+    // Create forms
+    // -------------------------------------------------------------------------
+
+    projectOptions := (pred: (p: Json) => bool) => {
+        pRes := loadProjects()
+        var out: Json[] = []
+        if !pRes.flag("ok") { return out }
+        for p in pRes.rows("items") {
+            if p.flag("archived") || !pred(p) { continue }
+            out.push(Json { id: p.text("id"), label: p.text("path_with_namespace") })
+        }
+        return out
+    }
+
+    groupOptions := () => {
+        gRes := loadGroups()
+        var out: Json[] = []
+        if !gRes.flag("ok") { return out }
+        for g in gRes.rows("items") {
+            out.push(Json { id: g.text("id"), label: g.text("full_path") })
+        }
+        return out
+    }
+
+    ownerField := (kind: string, parentResourceId: string, pred: (p: Json) => bool) => {
+        var empty: Json[] = []
+        if parentResourceId != "" { return empty }
+        options := kind == "project" ? projectOptions(pred) : groupOptions()
+        var fld = Json {
+            key: kind,
+            label: kind == "project" ? "Project" : "Group",
+            kind: "select",
+            required: true,
+            options
+        }
+        if options.length > 0 {
+            fld = fld.set("defaultValue", jsonValue(options[0].text("id")))
+        }
+        return [fld]
+    }
+
+    refField := (projectId: string, key: string, label: string, withTags: bool, required: bool, description: string) => {
+        var base = Json { key, label, required }
+        if description != "" { base = base.set("description", jsonValue(description)) }
+        if projectId == "" {
+            return base.set("kind", jsonValue("text")).set("placeholder", jsonValue("main"))
+        }
+        pRes := glGet(ctx, httpService, "/projects/" + pathEncode(projectId), Json {})
+        bRes := glGet(ctx, httpService, "/projects/" + pathEncode(projectId) + "/repository/branches", Json { per_page: 100 })
+        var options: Json[] = []
+        if bRes.flag("ok") {
+            for b in bRes.get("body").list() {
+                options.push(Json { id: b.text("name"), label: b.text("name"), description: "Branch" })
+            }
+        }
+        if withTags {
+            tRes := glGet(ctx, httpService, "/projects/" + pathEncode(projectId) + "/repository/tags", Json { per_page: 50, order_by: "updated", sort: "desc" })
+            if tRes.flag("ok") {
+                for t in tRes.get("body").list() {
+                    options.push(Json { id: t.text("name"), label: t.text("name"), description: "Tag" })
+                }
+            }
+        }
+        if options.length == 0 {
+            return base.set("kind", jsonValue("text")).set("placeholder", jsonValue("main"))
+        }
+        var defVal = pRes.flag("ok") ? pRes.get("body").text("default_branch") : ""
+        if defVal == "" { defVal = options[0].text("id") }
+        var out = base.set("kind", jsonValue("select")).set("options", jsonValue(options))
+        if defVal != "" { out = out.set("defaultValue", jsonValue(defVal)) }
+        return out
+    }
+
+    accessLevelOptions := (entries: Json[], skip: number[]) => {
+        var out: Json[] = []
+        for entry in entries {
+            lvl := entry.num("level")
+            var skipIt = false
+            for s in skip {
+                if s == lvl { skipIt = true }
+            }
+            if skipIt { continue }
+            lbl := entry.text("label")
+            out.push(Json { id: lbl, label: lbl })
+        }
+        return out
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+        parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+        if typeId == "pipeline" {
+            var fields: Json[] = []
+            for fld in ownerField("project", parentResourceId, (p: Json) => featureEnabled(p.text("builds_access_level"))) { fields.push(fld) }
+            fields.push(refField(parent, "ref", "Branch or tag", true, true, ""))
+            fields.push(Json {
+                key: "variables",
+                label: "Variables",
+                kind: "text",
+                multiline: true,
+                required: false,
+                placeholder: "DEPLOY_ENV=staging\nDRY_RUN=true",
+                description: "One KEY=value per line, passed to every job in the pipeline."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "environment" {
+            var fields: Json[] = []
+            for fld in ownerField("project", parentResourceId, (_p: Json) => true) { fields.push(fld) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "staging" })
+            fields.push(Json { key: "externalUrl", label: "External URL", kind: "text", required: false, placeholder: "https://staging.example.com" })
+            fields.push(Json {
+                key: "tier",
+                label: "Tier",
+                kind: "select",
+                required: false,
+                defaultValue: "staging",
+                options: [
+                    Json { id: "production", label: "production" },
+                    Json { id: "staging", label: "staging" },
+                    Json { id: "testing", label: "testing" },
+                    Json { id: "development", label: "development" },
+                    Json { id: "other", label: "other" }
+                ]
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "protected-branch" {
+            var fields: Json[] = []
+            for fld in ownerField("project", parentResourceId, (_p: Json) => true) { fields.push(fld) }
+            var nameFld = refField(parent, "name", "Branch", false, true, "A branch, or a wildcard such as release/*.")
+            if parent == "" {
+                nameFld = nameFld.set("placeholder", jsonValue("main or release/*"))
+            }
+            fields.push(nameFld)
+            brOpts := accessLevelOptions(branchLevelEntries(), [60])
+            fields.push(Json { key: "pushAccess", label: "Allowed to push", kind: "select", required: true, defaultValue: "Maintainers", options: brOpts })
+            fields.push(Json { key: "mergeAccess", label: "Allowed to merge", kind: "select", required: true, defaultValue: "Maintainers", options: brOpts })
+            fields.push(Json {
+                key: "allowForcePush",
+                label: "Allow force push",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "project-variable" || typeId == "group-variable" {
+            kind := typeId == "project-variable" ? "project" : "group"
+            var fields: Json[] = []
+            for fld in ownerField(kind, parentResourceId, (_p: Json) => true) { fields.push(fld) }
+            fields.push(Json { key: "key", label: "Key", kind: "text", required: true, placeholder: "AWS_ACCESS_KEY_ID" })
+            fields.push(Json { key: "value", label: "Value", kind: "password", required: true, multiline: true })
+            fields.push(Json {
+                key: "variableType",
+                label: "Type",
+                kind: "select",
+                required: true,
+                defaultValue: "env_var",
+                options: [
+                    Json { id: "env_var", label: "Variable", description: "Set as an environment variable." },
+                    Json { id: "file", label: "File", description: "Written to a file; the variable holds its path." }
+                ]
+            })
+            fields.push(Json {
+                key: "environmentScope",
+                label: "Environment scope",
+                kind: "text",
+                required: false,
+                defaultValue: "*",
+                description: "* for all environments, or a name or wildcard such as production or review/*."
+            })
+            fields.push(Json {
+                key: "visibility",
+                label: "Visibility",
+                kind: "select",
+                required: true,
+                defaultValue: "masked",
+                options: [
+                    Json { id: "visible", label: "Visible", description: "Shown in job logs if printed." },
+                    Json { id: "masked", label: "Masked", description: "Replaced with [MASKED] in job logs." },
+                    Json { id: "hidden", label: "Masked and hidden", description: "Also never shown again in GitLab. Cannot be undone." }
+                ]
+            })
+            fields.push(Json {
+                key: "protected",
+                label: "Protect variable",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Protected", description: "Only pipelines on protected branches and tags." },
+                    Json { id: "false", label: "Not protected", description: "Every pipeline." }
+                ]
+            })
+            fields.push(Json {
+                key: "raw",
+                label: "Expand variable references",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "No (raw)", description: "$ is kept literally." },
+                    Json { id: "false", label: "Yes", description: "$OTHER_VAR in the value is expanded." }
+                ]
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "pipeline-schedule" {
+            var fields: Json[] = []
+            for fld in ownerField("project", parentResourceId, (p: Json) => featureEnabled(p.text("builds_access_level"))) { fields.push(fld) }
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "Nightly build" })
+            fields.push(refField(parent, "ref", "Branch or tag", true, true, ""))
+            fields.push(Json {
+                key: "cron",
+                label: "Cron schedule",
+                kind: "text",
+                required: true,
+                placeholder: "0 3 * * 1-5",
+                description: "Five fields: minute, hour, day of month, month, day of week."
+            })
+            fields.push(Json { key: "cronTimezone", label: "Time zone", kind: "text", required: false, defaultValue: "UTC", placeholder: "Europe/Berlin" })
+            fields.push(Json {
+                key: "active",
+                label: "Active",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [Json { id: "true", label: "Active" }, Json { id: "false", label: "Inactive" }]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "deploy-key" {
+            var fields: Json[] = []
+            for fld in ownerField("project", parentResourceId, isMaintainer) { fields.push(fld) }
+            fields.push(Json { key: "title", label: "Title", kind: "text", required: true, placeholder: "ci-deployer" })
+            fields.push(Json { key: "key", label: "Public key", kind: "ssh-key-picker", required: true, description: "The SSH public key, e.g. ssh-ed25519 AAAA..." })
+            fields.push(Json {
+                key: "canPush",
+                label: "Write access",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [Json { id: "false", label: "Read only" }, Json { id: "true", label: "Read and write" }]
+            })
+            fields.push(Json { key: "expiresAt", label: "Expires", kind: "datetime", datetimeMode: "datetime", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "deploy-token" || typeId == "group-deploy-token" {
+            kind := typeId == "deploy-token" ? "project" : "group"
+            var fields: Json[] = []
+            for fld in ownerField(kind, parentResourceId, isMaintainer) { fields.push(fld) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "kubernetes-pull" })
+            fields.push(Json {
+                key: "scopes",
+                label: "Scopes",
+                kind: "policy-picker",
+                required: true,
+                policies: [
+                    Json { id: "read_repository", label: "read_repository", description: "Clone the repository" },
+                    Json { id: "read_registry", label: "read_registry", description: "Pull container images" },
+                    Json { id: "write_registry", label: "write_registry", description: "Push container images" },
+                    Json { id: "read_package_registry", label: "read_package_registry", description: "Download packages" },
+                    Json { id: "write_package_registry", label: "write_package_registry", description: "Publish packages" }
+                ]
+            })
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: false, placeholder: "gitlab+deploy-token-1", description: "Leave empty for GitLab's default." })
+            fields.push(Json { key: "expiresAt", label: "Expires", kind: "datetime", datetimeMode: "datetime", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "project-webhook" || typeId == "group-webhook" {
+            kind := typeId == "project-webhook" ? "project" : "group"
+            var fields: Json[] = []
+            for fld in ownerField(kind, parentResourceId, isMaintainer) { fields.push(fld) }
+            fields.push(Json { key: "url", label: "URL", kind: "text", required: true, placeholder: "https://hooks.example.com/gitlab" })
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+            fields.push(Json { key: "events", label: "Events", kind: "policy-picker", required: true, policies: hookEventOptions(kind) })
+            fields.push(Json { key: "pushEventsBranchFilter", label: "Push branch filter", kind: "text", required: false, placeholder: "main", description: "Only send push events for matching branches (wildcards allowed)." })
+            fields.push(Json { key: "secretToken", label: "Secret token", kind: "password", required: false })
+            fields.push(Json {
+                key: "enableSslVerification",
+                label: "Verify TLS certificate",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [Json { id: "true", label: "Yes" }, Json { id: "false", label: "No" }]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "release" {
+            var fields: Json[] = []
+            for fld in ownerField("project", parentResourceId, (_p: Json) => true) { fields.push(fld) }
+            fields.push(Json { key: "tagName", label: "Tag", kind: "text", required: true, placeholder: "v1.4.0" })
+            fields.push(refField(parent, "ref", "Create tag from", false, false, "Only used when the tag does not exist yet."))
+            fields.push(Json { key: "name", label: "Release title", kind: "text", required: false })
+            fields.push(Json { key: "description", label: "Release notes", kind: "text", multiline: true, required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "project-member" || typeId == "group-member" {
+            kind := typeId == "project-member" ? "project" : "group"
+            var fields: Json[] = []
+            for fld in ownerField(kind, parentResourceId, (_p: Json) => true) { fields.push(fld) }
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: true, placeholder: "jane.doe", description: "The GitLab username to add." })
+            fields.push(Json { key: "accessLevel", label: "Role", kind: "select", required: true, defaultValue: "Developer", options: accessLevelOptions(memberLevelEntries(), [0, 5, 25]) })
+            fields.push(Json { key: "expiresAt", label: "Access expires", kind: "datetime", datetimeMode: "date", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "runner" {
+            groups := groupRef != "" ? groupOptions() : []
+            projects := projectOptions(isMaintainer)
+            var scopeOpts: Json[] = []
+            for g in groups {
+                scopeOpts.push(Json { id: "group:" + pathEncode(g.text("id")), label: g.text("label"), description: "Group runner" })
+            }
+            for p in projects {
+                scopeOpts.push(Json { id: "project:" + pathEncode(p.text("id")), label: p.text("label"), description: "Project runner" })
+            }
+            var scopeFld = Json { key: "scope", label: "Register to", kind: "select", required: true, options: scopeOpts }
+            if scopeOpts.length > 0 { scopeFld = scopeFld.set("defaultValue", jsonValue(scopeOpts[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    scopeFld,
+                    Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "build-01" },
+                    Json { key: "tagList", label: "Tags", kind: "string-list", required: false, description: "Jobs with these tags run on this runner." },
+                    Json {
+                        key: "runUntagged",
+                        label: "Run untagged jobs",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+                    },
+                    Json {
+                        key: "accessLevel",
+                        label: "Protected refs only",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "not_protected",
+                        options: [
+                            Json { id: "not_protected", label: "Any ref" },
+                            Json { id: "ref_protected", label: "Protected branches and tags only" }
+                        ]
+                    },
+                    Json { key: "maximumTimeout", label: "Maximum job timeout (seconds)", kind: "number", required: false, minValue: 600 }
+                ]
+            })
+        }
+
+        return ClientReply.Err("GitLab plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // createResource
+    // -------------------------------------------------------------------------
+
+    keepToken := (resource: Json, tokenVal: string) => {
+        if tokenVal == "" { return ClientReply.Ok(resource) }
+        if canKeep(secretsService) {
+            kept := keepValue(secretsService, resource.text("id"), "token", tokenVal)
+            return kept.flag("ok") ? ClientReply.Ok(resource) : ClientReply.Err(kept.text("error"), 0)
+        }
+        return ClientReply.Ok(Json {
+            resource,
+            warnings: [
+                Json {
+                    code: "token-not-kept",
+                    message: "Created, but this host cannot store secrets, so the token GitLab returned was not kept. Create another token from a host that can, or from GitLab."
+                }
+            ]
+        })
+    }
+
+    protectBranch := (projectId: string, name: string, hasPush: bool, pushVal: number, mergeVal: number, force: bool, codeOwners: bool, deployKeys: number[]) => {
+        var body = Json {
+            name,
+            merge_access_level: mergeVal,
+            allow_force_push: force
+        }
+        if hasPush { body = body.set("push_access_level", jsonValue(pushVal)) }
+        if codeOwners { body = body.set("code_owner_approval_required", jsonValue(true)) }
+        if deployKeys.length > 0 {
+            var allowed: Json[] = []
+            for dkId in deployKeys { allowed.push(Json { deploy_key_id: dkId }) }
+            body = body.set("allowed_to_push", jsonValue(allowed))
+        }
+        return glPost(ctx, httpService, "/projects/" + pathEncode(projectId) + "/protected_branches", Json {}, body)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+        parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+        need := (key: string, label: string) => {
+            v := trim(fields.text(key))
+            if v == "" { return Json { ok: false, error: "GitLab plugin: \"" + label + "\" is required" } }
+            return Json { ok: true, value: v }
+        }
+        ownerIdOf := (kind: string) => {
+            v := trim(fields.text(kind))
+            resVal := v != "" ? v : parent
+            if resVal == "" { return Json { ok: false, error: "GitLab plugin: pick a " + kind } }
+            return Json { ok: true, value: resVal }
+        }
+
+        if typeId == "pipeline" {
+            oRes := ownerIdOf("project")
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := projectScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            refRes := need("ref", "Branch or tag")
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), 0) }
+            varsRes := parseVariableLines(fields.text("variables"))
+            if !varsRes.flag("ok") { return ClientReply.Err(varsRes.text("error"), 0) }
+            var body = Json { ref: refRes.text("value") }
+            if varsRes.rows("items").length > 0 { body = body.set("variables", varsRes.get("items")) }
+            pRes := glPost(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipeline", Json {}, body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapPipeline(accountId, s, pRes.get("body")))
+        }
+
+        if typeId == "environment" {
+            oRes := ownerIdOf("project")
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := projectScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            nRes := need("name", "Name")
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+            body := compactObj(Json {
+                name: nRes.text("value"),
+                external_url: fields.text("externalUrl"),
+                tier: fields.text("tier"),
+                description: fields.text("description")
+            })
+            eRes := glPost(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/environments", Json {}, body)
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+            return ClientReply.Ok(mapEnvironment(accountId, s, eRes.get("body")))
+        }
+
+        if typeId == "protected-branch" {
+            oRes := ownerIdOf("project")
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := projectScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            nRes := need("name", "Branch")
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+            pushRes := branchLevelValue(fields.text("pushAccess"))
+            if !pushRes.flag("ok") { return ClientReply.Err(pushRes.text("error"), 0) }
+            mergeRes := branchLevelValue(fields.text("mergeAccess"))
+            if !mergeRes.flag("ok") { return ClientReply.Err(mergeRes.text("error"), 0) }
+            bRes := protectBranch(
+                s.text("id"),
+                nRes.text("value"),
+                true,
+                pushRes.flag("hasValue") ? pushRes.num("value") : 40,
+                mergeRes.flag("hasValue") ? mergeRes.num("value") : 40,
+                truthy(fields.text("allowForcePush")),
+                truthy(fields.text("codeOwnerApprovalRequired")),
+                []
+            )
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            return ClientReply.Ok(mapProtectedBranch(accountId, s, bRes.get("body")))
+        }
+
+        if typeId == "project-variable" || typeId == "group-variable" {
+            kind := typeId == "project-variable" ? "project" : "group"
+            oRes := ownerIdOf(kind)
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := kind == "project" ? projectScope(oRes.text("value")) : groupScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            kNeed := need("key", "Key")
+            if !kNeed.flag("ok") { return ClientReply.Err(kNeed.text("error"), 0) }
+            kValid := validateVariableKey(kNeed.text("value"))
+            if !kValid.flag("ok") { return ClientReply.Err(kValid.text("error"), 0) }
+            val := fields.text("value")
+            if val == "" { return ClientReply.Err("GitLab plugin: \"Value\" is required", 0) }
+            vis := fields.get("visibility").exists() && fields.text("visibility") != ""
+                ? fields.text("visibility")
+                : (truthy(fields.text("masked")) ? "masked" : "visible")
+            var body = Json {
+                key: kValid.text("key"),
+                value: val,
+                variable_type: fields.text("variableType") != "" ? fields.text("variableType") : "env_var",
+                environment_scope: trim(fields.text("environmentScope")) != "" ? trim(fields.text("environmentScope")) : "*"
+            }
+            if fields.get("protected").exists() {
+                body = body.set("protected", jsonValue(truthy(fields.text("protected"))))
+            }
+            if vis == "hidden" {
+                body = body.set("masked_and_hidden", jsonValue(true))
+            } else {
+                body = body.set("masked", jsonValue(vis == "masked"))
+            }
+            if fields.get("raw").exists() {
+                body = body.set("raw", jsonValue(truthy(fields.text("raw"))))
+            }
+            if trim(fields.text("description")) != "" {
+                body = body.set("description", jsonValue(trim(fields.text("description"))))
+            }
+            vRes := glPost(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/variables", Json {}, body)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            return ClientReply.Ok(mapVariable(accountId, s, vRes.get("body")))
+        }
+
+        if typeId == "pipeline-schedule" {
+            oRes := ownerIdOf("project")
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := projectScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            dRes := need("description", "Description")
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            rRes := need("ref", "Branch or tag")
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            cRes := validateCron(fields.text("cron"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            var body = Json {
+                description: dRes.text("value"),
+                ref: rRes.text("value"),
+                cron: cRes.text("value"),
+                cron_timezone: trim(fields.text("cronTimezone")) != "" ? trim(fields.text("cronTimezone")) : "UTC"
+            }
+            if fields.get("active").exists() {
+                body = body.set("active", jsonValue(truthy(fields.text("active"))))
+            }
+            xRes := glPost(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/pipeline_schedules", Json {}, body)
+            if !xRes.flag("ok") { return ClientReply.Err(xRes.text("error"), xRes.num("status")) }
+            return ClientReply.Ok(mapSchedule(accountId, s, xRes.get("body")))
+        }
+
+        if typeId == "deploy-key" {
+            oRes := ownerIdOf("project")
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := projectScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            tRes := need("title", "Title")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            kRes := need("key", "Public key")
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            expRes := optionalDate(fields.text("expiresAt"), "Expires")
+            if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+            body := compactObj(Json {
+                title: tRes.text("value"),
+                key: kRes.text("value"),
+                can_push: truthy(fields.text("canPush")),
+                expires_at: expRes.text("value")
+            })
+            res := glPost(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/deploy_keys", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapDeployKey(accountId, s, res.get("body")))
+        }
+
+        if typeId == "deploy-token" || typeId == "group-deploy-token" {
+            kind := typeId == "deploy-token" ? "project" : "group"
+            oRes := ownerIdOf(kind)
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := kind == "project" ? projectScope(oRes.text("value")) : groupScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            nRes := need("name", "Name")
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+            scRes := parseDeployTokenScopes(fields.text("scopes"))
+            if !scRes.flag("ok") { return ClientReply.Err(scRes.text("error"), 0) }
+            if scRes.rows("scopes").length == 0 {
+                return ClientReply.Err("GitLab plugin: pick at least one scope", 0)
+            }
+            expRes := optionalDate(fields.text("expiresAt"), "Expires")
+            if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+            body := compactObj(Json {
+                name: nRes.text("value"),
+                scopes: scRes.get("scopes"),
+                username: fields.text("username"),
+                expires_at: expRes.text("value")
+            })
+            tRes := glPost(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/deploy_tokens", Json {}, body)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            tokObj := tRes.get("body")
+            return keepToken(mapDeployToken(accountId, s, tokObj), tokObj.text("token"))
+        }
+
+        if typeId == "project-webhook" || typeId == "group-webhook" {
+            kind := typeId == "project-webhook" ? "project" : "group"
+            oRes := ownerIdOf(kind)
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := kind == "project" ? projectScope(oRes.text("value")) : groupScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            uRes := need("url", "URL")
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+            evRes := hookEventFlags(join(parseListish(fields.text("events")), ","), kind)
+            if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), 0) }
+            var body = Json {
+                url: uRes.text("value"),
+                name: fields.text("name"),
+                description: fields.text("description"),
+                push_events_branch_filter: fields.text("pushEventsBranchFilter"),
+                token: fields.text("secretToken")
+            }.merge(evRes.get("flags"))
+            if fields.get("enableSslVerification").exists() {
+                body = body.set("enable_ssl_verification", jsonValue(truthy(fields.text("enableSslVerification"))))
+            }
+            hRes := glPost(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/hooks", Json {}, compactObj(body))
+            if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), hRes.num("status")) }
+            return ClientReply.Ok(mapHook(accountId, s, hRes.get("body")))
+        }
+
+        if typeId == "release" {
+            oRes := ownerIdOf("project")
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := projectScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            tRes := need("tagName", "Tag")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            body := compactObj(Json {
+                tag_name: tRes.text("value"),
+                ref: fields.text("ref"),
+                name: fields.text("name"),
+                description: fields.text("description")
+            })
+            rRes := glPost(ctx, httpService, "/projects/" + pathEncode(s.text("id")) + "/releases", Json {}, body)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(mapRelease(accountId, s, rRes.get("body")))
+        }
+
+        if typeId == "project-member" || typeId == "group-member" {
+            kind := typeId == "project-member" ? "project" : "group"
+            oRes := ownerIdOf(kind)
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            sRes := kind == "project" ? projectScope(oRes.text("value")) : groupScope(oRes.text("value"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("scope")
+            uNeed := need("username", "Username")
+            if !uNeed.flag("ok") { return ClientReply.Err(uNeed.text("error"), 0) }
+            username := stripPrefix(uNeed.text("value"), "@")
+            uRes := glGet(ctx, httpService, "/users", Json { username })
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            users := uRes.get("body").list()
+            if users.length == 0 {
+                return ClientReply.Err("GitLab plugin: no GitLab user is called \"" + username + "\"", 0)
+            }
+            roleStr := fields.text("accessLevel") != "" ? fields.text("accessLevel") : "Developer"
+            roleRes := memberLevelValue(roleStr)
+            if !roleRes.flag("ok") { return ClientReply.Err(roleRes.text("error"), 0) }
+            expRes := optionalDate(fields.text("expiresAt"), "Access expires")
+            if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+            expVal := expRes.text("value")
+            expShort := len(expVal) >= 10 ? substring(expVal, 0, 10) : expVal
+            body := compactObj(Json {
+                user_id: users[0].get("id"),
+                access_level: roleRes.num("value"),
+                expires_at: expShort
+            })
+            mRes := glPost(ctx, httpService, "/" + kind + "s/" + pathEncode(s.text("id")) + "/members", Json {}, body)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            return ClientReply.Ok(mapMember(accountId, s, mRes.get("body")))
+        }
+
+        if typeId == "runner" {
+            scopeParts := split(fields.text("scope"), ":")
+            kind := scopeParts.length > 0 ? scopeParts[0] : ""
+            targetId := scopeParts.length > 1 ? scopeParts[1] : ""
+            if (kind != "group" && kind != "project") || targetId == "" {
+                return ClientReply.Err("GitLab plugin: pick where to register the runner", 0)
+            }
+            tags := parseListish(fields.text("tagList"))
+            maxToRes := optionalInt(fields.text("maximumTimeout"), "Maximum job timeout", 600)
+            if !maxToRes.flag("ok") { return ClientReply.Err(maxToRes.text("error"), 0) }
+            var body = Json {
+                runner_type: kind == "group" ? "group_type" : "project_type",
+                description: fields.text("description"),
+                access_level: fields.text("accessLevel")
+            }
+            if kind == "group" {
+                body = body.set("group_id", jsonValue(parseNumber(targetId)))
+            } else {
+                body = body.set("project_id", jsonValue(parseNumber(targetId)))
+            }
+            if tags.length > 0 { body = body.set("tag_list", jsonValue(tags)) }
+            if fields.get("runUntagged").exists() {
+                body = body.set("run_untagged", jsonValue(truthy(fields.text("runUntagged"))))
+            }
+            if maxToRes.flag("hasValue") {
+                body = body.set("maximum_timeout", jsonValue(maxToRes.num("value")))
+            }
+            cRes := glPost(ctx, httpService, "/user/runners", Json {}, compactObj(body))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            created := cRes.get("body")
+            rId := created.text("id")
+            dRes := glGet(ctx, httpService, "/runners/" + pathEncode(rId), Json {})
+            runnerObj := dRes.flag("ok") ? dRes.get("body") : Json { id: created.get("id") }
+            return keepToken(mapRunner(accountId, runnerObj), created.text("token"))
+        }
+
+        return ClientReply.Err("GitLab plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // updateResource
+    // -------------------------------------------------------------------------
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        parts := splitScoped(id)
+        ownerId := parts.text("scope")
+        rest := parts.text("rest")
+        hasF := (k: string) => fields.kind() == "object" && fields.get(k).exists()
+
+        if typeId == "group" {
+            var body = Json {}
+            if hasF("name") { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            if hasF("visibility") { body = body.set("visibility", jsonValue(trim(fields.text("visibility")))) }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/groups/" + pathEncode(id), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == "project" {
+            var body = Json {}
+            if hasF("name") { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            if hasF("visibility") { body = body.set("visibility", jsonValue(trim(fields.text("visibility")))) }
+            if hasF("defaultBranch") { body = body.set("default_branch", jsonValue(trim(fields.text("defaultBranch")))) }
+            if hasF("ciConfigPath") { body = body.set("ci_config_path", jsonValue(trim(fields.text("ciConfigPath")))) }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/projects/" + pathEncode(id), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == "environment" {
+            var body = Json {}
+            if hasF("externalUrl") { body = body.set("external_url", jsonValue(trim(fields.text("externalUrl")))) }
+            if hasF("tier") { body = body.set("tier", jsonValue(trim(fields.text("tier")))) }
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/projects/" + pathEncode(ownerId) + "/environments/" + pathEncode(rest), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == "protected-branch" {
+            bPath := "/projects/" + pathEncode(ownerId) + "/protected_branches/" + pathEncode(rest)
+            curRes := glGet(ctx, httpService, bPath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("body")
+            pushRes := branchLevelValue(fields.text("pushAccess"))
+            if !pushRes.flag("ok") { return ClientReply.Err(pushRes.text("error"), 0) }
+            mergeRes := branchLevelValue(fields.text("mergeAccess"))
+            if !mergeRes.flag("ok") { return ClientReply.Err(mergeRes.text("error"), 0) }
+            wantPushHas := pushRes.flag("hasValue")
+            wantPush := pushRes.num("value")
+            wantMergeHas := mergeRes.flag("hasValue")
+            wantMerge := mergeRes.num("value")
+
+            if (hasF("pushAccess") || hasF("mergeAccess")) && branchRuleNeedsPatch(current) {
+                var body = Json {}
+                if hasF("allowForcePush") { body = body.set("allow_force_push", jsonValue(truthy(fields.text("allowForcePush")))) }
+                if hasF("codeOwnerApprovalRequired") { body = body.set("code_owner_approval_required", jsonValue(truthy(fields.text("codeOwnerApprovalRequired")))) }
+                pEdits := branchRoleEdits(current.rows("push_access_levels"), wantPushHas, wantPush)
+                if pEdits.kind() == "array" { body = body.set("allowed_to_push", pEdits) }
+                mEdits := branchRoleEdits(current.rows("merge_access_levels"), wantMergeHas, wantMerge)
+                if mEdits.kind() == "array" { body = body.set("allowed_to_merge", mEdits) }
+                if body.keys().length > 0 {
+                    pRes := glPatch(ctx, httpService, bPath, Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                afterRes := glGet(ctx, httpService, bPath, Json {})
+                if !afterRes.flag("ok") { return ClientReply.Err(afterRes.text("error"), afterRes.num("status")) }
+                after := afterRes.get("body")
+                if !branchHasOnlyRole(after.rows("push_access_levels"), wantPushHas, wantPush) ||
+                    !branchHasOnlyRole(after.rows("merge_access_levels"), wantMergeHas, wantMerge) {
+                    return ClientReply.Err("GitLab plugin: GitLab did not take the new level for " + rest + ". This rule also names users, groups or custom unprotect access, which GitLab only lets a Premium or Ultimate project edit, so it was left in place. Change it in GitLab instead.", 0)
+                }
+            } else if hasF("pushAccess") || hasF("mergeAccess") {
+                delRes := glDelete(ctx, httpService, bPath, Json {})
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                var deployKeys: number[] = []
+                for e in current.rows("push_access_levels") {
+                    if e.get("deploy_key_id").kind() == "number" && e.num("deploy_key_id") != 0 {
+                        deployKeys.push(e.num("deploy_key_id"))
+                    }
+                }
+                prevPushVal := branchRoleLevel(current.rows("push_access_levels"))
+                beforeHasPush := prevPushVal.kind() == "number" || deployKeys.length == 0
+                beforePush := prevPushVal.kind() == "number" ? prevPushVal.asNum() : 40
+                prevMergeVal := branchRoleLevel(current.rows("merge_access_levels"))
+                beforeMerge := prevMergeVal.kind() == "number" ? prevMergeVal.asNum() : 40
+                beforeForce := current.flag("allow_force_push")
+                beforeCodeOwners := current.flag("code_owner_approval_required")
+
+                nextHasPush := wantPushHas || beforeHasPush
+                nextPush := wantPushHas ? wantPush : beforePush
+                nextMerge := wantMergeHas ? wantMerge : beforeMerge
+                nextForce := hasF("allowForcePush") ? truthy(fields.text("allowForcePush")) : beforeForce
+                nextCodeOwners := hasF("codeOwnerApprovalRequired") ? truthy(fields.text("codeOwnerApprovalRequired")) : beforeCodeOwners
+
+                reRes := protectBranch(ownerId, rest, nextHasPush, nextPush, nextMerge, nextForce, nextCodeOwners, deployKeys)
+                if !reRes.flag("ok") {
+                    rollRes := protectBranch(ownerId, rest, beforeHasPush, beforePush, beforeMerge, beforeForce, beforeCodeOwners, deployKeys)
+                    if !rollRes.flag("ok") {
+                        return ClientReply.Err("GitLab plugin: " + rest + " is now unprotected: its rule was removed to change it, and neither the new nor the old one could be added back (" + reRes.text("error") + ")", 0)
+                    }
+                    return ClientReply.Err(reRes.text("error"), reRes.num("status"))
+                }
+            } else {
+                var body = Json {}
+                if hasF("allowForcePush") { body = body.set("allow_force_push", jsonValue(truthy(fields.text("allowForcePush")))) }
+                if hasF("codeOwnerApprovalRequired") { body = body.set("code_owner_approval_required", jsonValue(truthy(fields.text("codeOwnerApprovalRequired")))) }
+                if body.keys().length > 0 {
+                    pRes := glPatch(ctx, httpService, bPath, Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            }
+        } else if typeId == "project-variable" || typeId == "group-variable" {
+            kind := typeId == "project-variable" ? "projects" : "groups"
+            vp := splitVariable(rest)
+            key := vp.text("key")
+            envScope := vp.text("envScope")
+            vPath := "/" + kind + "/" + pathEncode(ownerId) + "/variables/" + pathEncode(key)
+            filterQ := Json {}.set("filter[environment_scope]", jsonValue(envScope))
+            curRes := glGet(ctx, httpService, vPath, filterQ)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("body")
+            curScope := current.text("environment_scope")
+            if curScope != "" && curScope != envScope {
+                return ClientReply.Err("GitLab plugin: asked for " + key + " in the \"" + envScope + "\" scope and GitLab answered with the \"" + curScope + "\" scope, so nothing was changed.", 0)
+            }
+            var val = fields.text("value")
+            if val == "" {
+                curVal := current.get("value")
+                if !curVal.present() || curVal.kind() == "null" {
+                    return ClientReply.Err("GitLab plugin: this variable is hidden, so GitLab will not return its value. Type the value to change its settings.", 0)
+                }
+                val = curVal.asText()
+            }
+            var body = Json {
+                filter: Json { environment_scope: envScope },
+                value: val
+            }
+            if hasF("variableType") { body = body.set("variable_type", jsonValue(trim(fields.text("variableType")))) }
+            if hasF("environmentScope") && trim(fields.text("environmentScope")) != "" {
+                body = body.set("environment_scope", jsonValue(trim(fields.text("environmentScope"))))
+            }
+            if hasF("protected") { body = body.set("protected", jsonValue(truthy(fields.text("protected")))) }
+            if hasF("masked") { body = body.set("masked", jsonValue(truthy(fields.text("masked")))) }
+            if hasF("raw") { body = body.set("raw", jsonValue(truthy(fields.text("raw")))) }
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            uRes := glPut(ctx, httpService, vPath, filterQ, compactKeepEmptyObj(body))
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            newScope := hasF("environmentScope") && trim(fields.text("environmentScope")) != ""
+                ? trim(fields.text("environmentScope"))
+                : envScope
+            gRes := getResourceInternal(typeId, accountId + ":" + typeId + ":" + ownerId + "/" + key + "/" + newScope, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        } else if typeId == "pipeline-schedule" {
+            var body = Json {}
+            if hasF("description") && trim(fields.text("description")) != "" {
+                body = body.set("description", jsonValue(trim(fields.text("description"))))
+            }
+            if hasF("cron") {
+                cRes := validateCron(fields.text("cron"))
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                body = body.set("cron", jsonValue(cRes.text("value")))
+            }
+            if hasF("cronTimezone") && trim(fields.text("cronTimezone")) != "" {
+                body = body.set("cron_timezone", jsonValue(trim(fields.text("cronTimezone"))))
+            }
+            if hasF("ref") && trim(fields.text("ref")) != "" {
+                body = body.set("ref", jsonValue(trim(fields.text("ref"))))
+            }
+            if hasF("active") { body = body.set("active", jsonValue(truthy(fields.text("active")))) }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/projects/" + pathEncode(ownerId) + "/pipeline_schedules/" + pathEncode(rest), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == "deploy-key" {
+            var body = Json {}
+            if hasF("title") && trim(fields.text("title")) != "" {
+                body = body.set("title", jsonValue(trim(fields.text("title"))))
+            }
+            if hasF("canPush") { body = body.set("can_push", jsonValue(truthy(fields.text("canPush")))) }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/projects/" + pathEncode(ownerId) + "/deploy_keys/" + pathEncode(rest), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == "project-webhook" || typeId == "group-webhook" {
+            kind := typeId == "project-webhook" ? "project" : "group"
+            hPath := "/" + kind + "s/" + pathEncode(ownerId) + "/hooks/" + pathEncode(rest)
+            var urlVal = hasF("url") ? trim(fields.text("url")) : ""
+            if urlVal == "" {
+                curRes := glGet(ctx, httpService, hPath, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                urlVal = curRes.get("body").text("url")
+            }
+            var body = Json { url: urlVal }
+            if hasF("name") { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            if hasF("events") {
+                evRes := hookEventFlags(fields.text("events"), kind)
+                if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), 0) }
+                body = body.merge(evRes.get("flags"))
+            }
+            if hasF("pushEventsBranchFilter") { body = body.set("push_events_branch_filter", jsonValue(trim(fields.text("pushEventsBranchFilter")))) }
+            if hasF("enableSslVerification") { body = body.set("enable_ssl_verification", jsonValue(truthy(fields.text("enableSslVerification")))) }
+            if fields.text("secretToken") != "" { body = body.set("token", jsonValue(fields.text("secretToken"))) }
+            uRes := glPut(ctx, httpService, hPath, Json {}, body)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "release" {
+            var body = Json {}
+            if hasF("name") { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            if hasF("releasedAt") {
+                dRes := optionalDate(fields.text("releasedAt"), "Released")
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                if dRes.text("value") != "" {
+                    body = body.set("released_at", jsonValue(dRes.text("value")))
+                }
+            }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/projects/" + pathEncode(ownerId) + "/releases/" + pathEncode(rest), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else if typeId == "project-member" || typeId == "group-member" {
+            kind := typeId == "project-member" ? "projects" : "groups"
+            mPath := "/" + kind + "/" + pathEncode(ownerId) + "/members/" + pathEncode(rest)
+            curRes := glGet(ctx, httpService, mPath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("body")
+            var accessLevel = current.num("access_level")
+            if hasF("accessLevel") {
+                rRes := memberLevelValue(fields.text("accessLevel"))
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                accessLevel = rRes.num("value")
+            }
+            var expiresAt = current.text("expires_at")
+            if hasF("expiresAt") {
+                eRes := optionalDate(fields.text("expiresAt"), "Access expires")
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                ev := eRes.text("value")
+                expiresAt = len(ev) >= 10 ? substring(ev, 0, 10) : ev
+            }
+            uRes := glPut(ctx, httpService, mPath, Json {}, Json { access_level: accessLevel, expires_at: expiresAt })
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        } else if typeId == "runner" {
+            var body = Json {}
+            if hasF("description") { body = body.set("description", jsonValue(trim(fields.text("description")))) }
+            if hasF("tagList") { body = body.set("tag_list", jsonValue(parseListish(fields.text("tagList")))) }
+            if hasF("paused") { body = body.set("paused", jsonValue(truthy(fields.text("paused")))) }
+            if hasF("runUntagged") { body = body.set("run_untagged", jsonValue(truthy(fields.text("runUntagged")))) }
+            if hasF("locked") { body = body.set("locked", jsonValue(truthy(fields.text("locked")))) }
+            if hasF("accessLevel") && trim(fields.text("accessLevel")) != "" {
+                body = body.set("access_level", jsonValue(trim(fields.text("accessLevel"))))
+            }
+            if hasF("maximumTimeout") {
+                mRes := optionalInt(fields.text("maximumTimeout"), "Maximum job timeout", 600)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                if mRes.flag("hasValue") { body = body.set("maximum_timeout", jsonValue(mRes.num("value"))) }
+            }
+            if hasF("maintenanceNote") { body = body.set("maintenance_note", jsonValue(trim(fields.text("maintenanceNote")))) }
+            if body.keys().length > 0 {
+                uRes := glPut(ctx, httpService, "/runners/" + pathEncode(id), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+        } else {
+            return ClientReply.Err("GitLab plugin: cannot edit \"" + typeId + "\" from Infrawrench", 0)
+        }
+
+        gRes := getResourceInternal(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        return ClientReply.Ok(gRes.get("resource"))
+    }
+
+    // -------------------------------------------------------------------------
+    // deleteResource
+    // -------------------------------------------------------------------------
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+        parts := splitScoped(id)
+        o := parts.text("scope")
+        rest := parts.text("rest")
+
+        if typeId == "pipeline" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/pipelines/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "environment" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/environments/" + pathEncode(rest), Json {})
+            if !res.flag("ok") {
+                st := statusOf(res)
+                if st == 403 || st == 400 {
+                    return ClientReply.Err("GitLab plugin: GitLab only deletes stopped environments. Stop it first, then delete it.", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            return ClientReply.Void
+        }
+        if typeId == "protected-branch" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/protected_branches/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-variable" || typeId == "group-variable" {
+            vp := splitVariable(rest)
+            kind := typeId == "project-variable" ? "projects" : "groups"
+            q := Json {}.set("filter[environment_scope]", jsonValue(vp.text("envScope")))
+            res := glDelete(ctx, httpService, "/" + kind + "/" + pathEncode(o) + "/variables/" + pathEncode(vp.text("key")), q)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "pipeline-schedule" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/pipeline_schedules/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "container-repository" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/registry/repositories/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "package" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/packages/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "deploy-key" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/deploy_keys/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "deploy-token" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/deploy_tokens/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "group-deploy-token" {
+            res := glDelete(ctx, httpService, "/groups/" + pathEncode(o) + "/deploy_tokens/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-webhook" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/hooks/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "group-webhook" {
+            res := glDelete(ctx, httpService, "/groups/" + pathEncode(o) + "/hooks/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "release" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/releases/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-member" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/members/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "group-member" {
+            res := glDelete(ctx, httpService, "/groups/" + pathEncode(o) + "/members/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "runner" {
+            res := glDelete(ctx, httpService, "/runners/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("GitLab plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // invokeAction, getLogs, listArtifacts, exportCredential
+    // -------------------------------------------------------------------------
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resourceId != "" ? externalIdOf(resourceId) : resource.text("externalId")
+        parts := splitScoped(id)
+        o := parts.text("scope")
+        rest := parts.text("rest")
+        actParts := split(actionId, ":")
+        verb := actParts.length > 0 ? actParts[0] : ""
+        arg := actParts.length > 1 ? actParts[1] : ""
+
+        if typeId == "project" && (actionId == "archive" || actionId == "unarchive") {
+            res := glPost(ctx, httpService, "/projects/" + pathEncode(id) + "/" + actionId, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "pipeline" {
+            if actionId == "retry" || actionId == "cancel" {
+                res := glPost(ctx, httpService, "/projects/" + pathEncode(o) + "/pipelines/" + pathEncode(rest) + "/" + actionId, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if (verb == "retry-job" || verb == "cancel-job" || verb == "play-job") && arg != "" {
+                act := verb == "retry-job" ? "retry" : (verb == "cancel-job" ? "cancel" : "play")
+                res := glPost(ctx, httpService, "/projects/" + pathEncode(o) + "/jobs/" + pathEncode(arg) + "/" + act, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "environment" {
+            if actionId == "stop" {
+                res := glPost(ctx, httpService, "/projects/" + pathEncode(o) + "/environments/" + pathEncode(rest) + "/stop", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if (verb == "approve-deployment" || verb == "reject-deployment") && arg != "" {
+                st := verb == "approve-deployment" ? "approved" : "rejected"
+                res := glPost(ctx, httpService, "/projects/" + pathEncode(o) + "/deployments/" + pathEncode(arg) + "/approval", Json {}, Json { status: st })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "pipeline-schedule" {
+            if actionId == "play" || actionId == "take-ownership" {
+                act := actionId == "play" ? "play" : "take_ownership"
+                res := glPost(ctx, httpService, "/projects/" + pathEncode(o) + "/pipeline_schedules/" + pathEncode(rest) + "/" + act, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "activate" || actionId == "deactivate" {
+                res := glPut(ctx, httpService, "/projects/" + pathEncode(o) + "/pipeline_schedules/" + pathEncode(rest), Json {}, Json { active: actionId == "activate" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "container-repository" && actionId == "cleanup" {
+            res := glDelete(ctx, httpService, "/projects/" + pathEncode(o) + "/registry/repositories/" + pathEncode(rest) + "/tags", Json {
+                name_regex_delete: ".*",
+                keep_n: 10,
+                older_than: "30d"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if (typeId == "project-webhook" || typeId == "group-webhook") && actionId == "test" {
+            kind := typeId == "project-webhook" ? "projects" : "groups"
+            res := glPost(ctx, httpService, "/" + kind + "/" + pathEncode(o) + "/hooks/" + pathEncode(rest) + "/test/" + pathEncode("push_events"), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "runner" && (actionId == "pause" || actionId == "resume") {
+            res := glPut(ctx, httpService, "/runners/" + pathEncode(id), Json {}, Json { paused: actionId == "pause" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("GitLab plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "pipeline" {
+            return ClientReply.Err("GitLab plugin: \"" + typeId + "\" has no logs", 0)
+        }
+        parts := splitScoped(externalIdOf(resourceId))
+        o := parts.text("scope")
+        rest := parts.text("rest")
+        jRes := glGetAll(ctx, httpService, "/projects/" + pathEncode(o) + "/pipelines/" + pathEncode(rest) + "/jobs", Json {}, 3, true)
+        if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), jRes.num("status")) }
+        ordered := sorted(jRes.rows("items"), (a: Json, b: Json) => a.num("id") - b.num("id"))
+        jobLabel := (j: Json) => (j.text("stage") != "" ? j.text("stage") + " / " : "") + j.text("name") + " #" + j.text("id")
+
+        var containers: string[] = []
+        for j in ordered { containers.push(jobLabel(j)) }
+        if ordered.length == 0 {
+            return ClientReply.Ok(Json { text: "This pipeline has no jobs.\n", containers: [], activeContainer: "" })
+        }
+
+        wantContainer := params.text("container")
+        var pick = jsonValue(null)
+        if wantContainer != "" {
+            for j in ordered {
+                if jobLabel(j) == wantContainer {
+                    pick = j
+                    break
+                }
+            }
+        }
+        if !pick.present() {
+            for j in ordered {
+                if j.text("status") == "failed" {
+                    pick = j
+                    break
+                }
+            }
+        }
+        if !pick.present() {
+            for j in ordered {
+                if j.text("status") == "running" {
+                    pick = j
+                    break
+                }
+            }
+        }
+        if !pick.present() {
+            pick = ordered[ordered.length - 1]
+        }
+
+        tRes := glGetText(ctx, httpService, "/projects/" + pathEncode(o) + "/jobs/" + pathEncode(pick.text("id")) + "/trace", Json {})
+        var rawText = ""
+        if !tRes.flag("ok") {
+            if statusOf(tRes) != 404 { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            rawText = "No log for " + pick.text("name") + " (" + pick.text("status") + ").\n"
+        } else {
+            rawText = tRes.text("body")
+        }
+        lines := split(cleanTrace(rawText), "\n")
+        tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 0
+        var outLines = lines
+        if tailLines > 0 && lines.length > tailLines {
+            var sliced: string[] = []
+            var idx = lines.length - tailLines
+            for idx < lines.length {
+                sliced.push(lines[idx])
+                idx = idx + 1
+            }
+            outLines = sliced
+        }
+        return ClientReply.Ok(Json {
+            text: join(outLines, "\n") + "\n",
+            containers,
+            activeContainer: jobLabel(pick)
+        })
+    }
+
+    capabilities.put("listArtifacts", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 3 ? args[3] : (args.length > 2 && args[2].kind() == "object" ? args[2] : Json {})
+        parts := splitScoped(externalIdOf(resourceId))
+        o := parts.text("scope")
+        rest := parts.text("rest")
+        pageNum := parseNumber(params.text("pageToken") != "" ? params.text("pageToken") : "1")
+        page := finite(pageNum) && pageNum > 0 ? pageNum : 1
+        prefix := params.text("prefix")
+
+        if typeId == "container-repository" {
+            tRes := glGet(ctx, httpService, "/projects/" + pathEncode(o) + "/registry/repositories/" + pathEncode(rest) + "/tags", Json { per_page: 50, page })
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            tags := tRes.get("body").list()
+            var items: Json[] = []
+            for t in tags {
+                tName := t.text("name")
+                if prefix != "" && !startsWith(tName, prefix) { continue }
+                dRes := glGet(ctx, httpService, "/projects/" + pathEncode(o) + "/registry/repositories/" + pathEncode(rest) + "/tags/" + pathEncode(tName), Json {})
+                det := dRes.flag("ok") ? dRes.get("body") : t
+                var entry = Json {
+                    name: det.text("path") != "" ? det.text("path") : det.text("name"),
+                    version: det.text("name"),
+                    tags: [det.text("name")]
+                }
+                if det.text("digest") != "" { entry = entry.set("digest", jsonValue(det.text("digest"))) }
+                if det.get("total_size").kind() == "number" { entry = entry.set("sizeBytes", det.get("total_size")) }
+                if det.text("created_at") != "" { entry = entry.set("updatedAt", jsonValue(det.text("created_at"))) }
+                items.push(entry)
+            }
+            var out = Json { items }
+            if tags.length == 50 { out = out.set("nextPageToken", jsonValue("" + (page + 1))) }
+            return ClientReply.Ok(out)
+        }
+
+        if typeId == "package" {
+            fRes := glGet(ctx, httpService, "/projects/" + pathEncode(o) + "/packages/" + pathEncode(rest) + "/package_files", Json { per_page: 100, page })
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            files := fRes.get("body").list()
+            var items: Json[] = []
+            for f in files {
+                fn := f.text("file_name")
+                if prefix != "" && !startsWith(fn, prefix) { continue }
+                var entry = Json { name: fn }
+                if f.text("file_sha256") != "" { entry = entry.set("digest", jsonValue("sha256:" + f.text("file_sha256"))) }
+                if f.get("size").kind() == "number" { entry = entry.set("sizeBytes", f.get("size")) }
+                if f.text("created_at") != "" { entry = entry.set("updatedAt", jsonValue(f.text("created_at"))) }
+                items.push(entry)
+            }
+            var out = Json { items }
+            if files.length == 100 { out = out.set("nextPageToken", jsonValue("" + (page + 1))) }
+            return ClientReply.Ok(out)
+        }
+
+        return ClientReply.Err("GitLab plugin: \"" + typeId + "\" has no artifacts", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : (args.length > 2 ? args[2].asText() : "")
+        if typeId != "runner" || formatId != "runner-token" {
+            return ClientReply.Err("GitLab plugin: cannot export \"" + formatId + "\" for \"" + typeId + "\"", 0)
+        }
+        id := externalIdOf(resourceId)
+        res := glPost(ctx, httpService, "/runners/" + pathEncode(id) + "/reset_authentication_token", Json {}, jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        body := res.get("body")
+        tok := body.text("token")
+        if tok == "" { return ClientReply.Err("GitLab did not return a new runner token", 0) }
+        // Shown below as well, so not keeping it loses nothing.
+        _kept := keepIfAble(secretsService, resourceId, "token", tok)
+        var expFields: Json[] = [
+            Json { label: "Token", value: tok, sensitive: true, hint: "Only shown once" }
+        ]
+        if body.text("token_expires_at") != "" {
+            expFields.push(Json { label: "Expires", value: body.text("token_expires_at") })
+        }
+        return ClientReply.Ok(Json {
+            content: tok,
+            filename: "gitlab-runner-token.txt",
+            mimeType: "text/plain",
+            fields: expFields,
+            warning: "The previous token stopped working. Put this one in the runner's config.toml (token = ...) or run gitlab-runner register --token with it."
+        })
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: (resource: Json) => ClientReply.Ok(renderGitLabDetail(resource, ctx.text("baseUrl"), resourceTypes)),
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        verifyCredentials: verifyCredentialsFn,
+        getLogs: getLogsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: (resource: Json) => renderGitLabSidebar(resource),
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        fetchQuotas: fetchQuotasFn,
+        capabilities
+    }
+}

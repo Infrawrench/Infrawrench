@@ -1,0 +1,39 @@
+import { jsonField, jsonSet } from "std/json"
+import { setText } from "../services/form"
+import { action, project, selected, repoPath, read, dialogData, isDialog, confirm } from "./model"
+
+func response(next: string, dialog: string) string {
+    body := jsonSet("{}","view",next)
+    return dialog == "" ? body : jsonSet(body,"dialog",dialog)
+}
+
+export func processFileAction(org: string, token: string, repos: string, form: string, secrets: string, view: string, edits: string, command: string, described: string) string {
+    op := jsonField(command,"op")
+    next := edits == "{}" ? view : project(view,edits,action("sync"),described)
+    if jsonField(next,"error") != "" { return next }
+    message := confirm(command,jsonField(next,"dirty") == "true",jsonField(next,"invalid") == "true")
+    if message != "" {
+        prompt := setText(action("confirm"),"message",message)
+        after := op == "remove-scope" ? action("remove-env") : jsonSet(command,"confirmed","true")
+        return response(next,jsonSet(prompt,"after",after))
+    }
+    naming := op == "add-env" || op == "rename"
+    if isDialog(op) && (!naming || jsonField(command,"value") == "") {
+        if (op == "commit" || op == "download") && jsonField(next,"blocked") == "true" { return response(next,"") }
+        if op == "commit" && jsonField(next,"dirty") != "true" { return response(next,"") }
+        return response(next,dialogData(command,next,secrets))
+    }
+    var cmd = command
+    if op == "open" || op == "reload" || op == "committed" {
+        target := op == "open" ? repoPath(selected(repos,jsonField(form,"repoKey")),form) : jsonField(next,"target")
+        if jsonField(target,"repo") == "" { return "{\"error\":\"Select a repository\"}" }
+        cmd = read(org,token,target,op == "committed" ? "committed" : "open")
+        if jsonField(cmd,"error") != "" { return cmd }
+    }
+    updated := project(next,"{}",cmd,described)
+    if jsonField(updated,"error") != "" { return updated }
+    if op == "kind" && jsonField(command,"value") == "resource" {
+        return response(updated,setText(setText(command,"op","resource"),"value",""))
+    }
+    return response(updated,"")
+}

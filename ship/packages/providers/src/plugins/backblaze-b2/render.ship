@@ -1,0 +1,386 @@
+import { jsonValue } from "std/json"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs, pricingAsOf, storageUsdPerTbMonth } from "./usage"
+
+const CONSOLE = "https://secure.backblaze.com"
+
+func kvRow(key: string, val: Json, copyable: bool) Json {
+    if !val.present() { return jsonValue(null) }
+    if val.kind() == "string" && val.asText() == "" { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(rows: Json[]) Json {
+    var items: Json[] = []
+    for r in rows {
+        if r.present() && r.kind() == "object" {
+            items.push(r)
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", content, variant: "muted" }
+}
+
+func linkAction(label: string, url: string) Json {
+    return Json { kind: "action", label, variant: "ghost", action: Json { "type": "open-url", url } }
+}
+
+func visibilityLabel(v: string) string {
+    if v == "allPublic" { return "Public" }
+    if v == "allPrivate" { return "Private" }
+    return v
+}
+
+func renderAccount(r: Json) Json {
+    f := r.get("fields")
+    restricted := f.text("keyRestrictedTo") != "" ? f.text("keyRestrictedTo") : "All buckets"
+    expires := f.text("keyExpiresAt") != "" ? f.text("keyExpiresAt") : "Never"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Backblaze B2 account", f.text("s3Region")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Account", [
+                kvList([
+                    kvRow("Account ID", f.get("accountId"), true),
+                    kvRow("Region", f.get("s3Region"), false),
+                    kvRow("S3 endpoint", f.get("s3Endpoint"), true),
+                    kvRow("Buckets", f.get("bucketCount"), false),
+                    kvRow("Usage reports", f.get("usageReports"), false)
+                ])
+            ]),
+            sectionNode("This application key", [
+                kvList([
+                    kvRow("Capabilities", f.get("capabilities"), false),
+                    kvRow("Restricted to", jsonValue(restricted), false),
+                    kvRow("File name prefix", f.get("namePrefix"), false),
+                    kvRow("Expires", jsonValue(expires), false)
+                ])
+            ]),
+            sectionNode("Spend", [
+                mutedNode("Usage and estimated spend come from Backblaze's daily usage reports, priced at list ($" + storageUsdPerTbMonth() + "/TB-month storage, downloads free up to 3x stored, Class A to C calls free; rates as of " + pricingAsOf() + "). Backblaze support turns the reports on per account.")
+            ])
+        ],
+        headerActions: [
+            linkAction("Buckets", CONSOLE + "/b2_buckets.htm"),
+            linkAction("Application keys", CONSOLE + "/app_keys.htm"),
+            linkAction("Billing", CONSOLE + "/billing.htm")
+        ]
+    }
+}
+
+func renderBucket(r: Json) Json {
+    f := r.get("fields")
+    name := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    lock := f.get("objectLock").kind() == "boolean" && f.flag("objectLock")
+    bType := f.text("bucketType")
+    vis := visibilityLabel(bType)
+    encRaw := f.text("encryption")
+    encText := encRaw == "SSE-B2" ? "SSE-B2 (AES-256)" : (encRaw == "none" ? "Off" : "")
+    retMode := f.text("retentionMode")
+    retText := lock && retMode != "" && retMode != "none"
+        ? retMode + ", " + f.get("retentionDays").asText() + " days"
+        : (lock ? "None" : "")
+    s3Reg := f.text("s3Region")
+    endpoint := s3Reg != "" ? "https://s3." + s3Reg + ".backblazeb2.com" : ""
+
+    return Json {
+        title: name,
+        subtitle: joinSubtitle(["B2 bucket", vis, s3Reg]),
+        status: Json {
+            kind: "status-dot",
+            status: bType == "allPublic" ? "degraded" : "healthy",
+            label: vis
+        },
+        sections: [
+            sectionNode("Bucket", [
+                kvList([
+                    kvRow("Bucket ID", f.get("bucketId"), true),
+                    kvRow("Visibility", jsonValue(vis), false),
+                    kvRow("Default encryption", jsonValue(encText), false),
+                    kvRow("Object Lock", f.get("objectLock"), false),
+                    kvRow("Default retention", jsonValue(retText), false),
+                    kvRow("Default Cache-Control", f.get("cacheControl"), false),
+                    kvRow("Lifecycle rules", f.get("lifecycleRuleCount"), false),
+                    kvRow("CORS rules", f.get("corsRuleCount"), false),
+                    kvRow("Replication rules", f.get("replicationRuleCount"), false),
+                    kvRow("Replication destination", f.get("isReplicationDestination"), false),
+                    kvRow("Options", f.get("options"), false)
+                ])
+            ]),
+            sectionNode("S3-compatible access", [
+                kvList([
+                    kvRow("Endpoint", jsonValue(endpoint), true),
+                    kvRow("Region", f.get("s3Region"), true),
+                    kvRow("Bucket", jsonValue(name), true)
+                ]),
+                mutedNode("Use Get credentials to mint an application key limited to this bucket; its key ID and secret work as an S3 access key pair.")
+            ])
+        ],
+        customTabs: [
+            Json {
+                id: "rules",
+                label: "Rules",
+                childResourceTypeIds: ["lifecycle-rule", "cors-rule", "replication-rule", "notification-rule"]
+            }
+        ],
+        childTables: [
+            Json {
+                title: "Lifecycle rules",
+                typeId: "lifecycle-rule",
+                onRowClick: "edit",
+                emptyText: "No lifecycle rules: every version of every file is kept until you delete it.",
+                columns: [
+                    Json { key: "prefix", label: "Prefix", source: Json { kind: "field", fieldKey: "fileNamePrefix" }, format: "mono" },
+                    Json { key: "hide", label: "Hide after (days)", source: Json { kind: "field", fieldKey: "daysFromUploadingToHiding" } },
+                    Json { key: "delete", label: "Delete hidden after (days)", source: Json { kind: "field", fieldKey: "daysFromHidingToDeleting" } }
+                ]
+            },
+            Json {
+                title: "CORS rules",
+                typeId: "cors-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "name", label: "Name", source: Json { kind: "display-name" } },
+                    Json { key: "origins", label: "Origins", source: Json { kind: "field", fieldKey: "allowedOrigins" } },
+                    Json { key: "ops", label: "Operations", source: Json { kind: "field", fieldKey: "allowedOperations" } }
+                ]
+            },
+            Json {
+                title: "Replication rules",
+                typeId: "replication-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "name", label: "Name", source: Json { kind: "display-name" } },
+                    Json { key: "dest", label: "Destination", source: Json { kind: "field", fieldKey: "destinationBucketName" } },
+                    Json { key: "enabled", label: "Enabled", source: Json { kind: "field", fieldKey: "isEnabled" }, format: "boolean-yesno" }
+                ]
+            },
+            Json {
+                title: "Event notifications",
+                typeId: "notification-rule",
+                onRowClick: "navigate",
+                columns: [
+                    Json { key: "name", label: "Name", source: Json { kind: "display-name" } },
+                    Json { key: "url", label: "Webhook", source: Json { kind: "field", fieldKey: "url" }, format: "mono" },
+                    Json { key: "events", label: "Events", source: Json { kind: "field", fieldKey: "eventTypes" } },
+                    Json { key: "enabled", label: "Enabled", source: Json { kind: "field", fieldKey: "isEnabled" }, format: "boolean-yesno" }
+                ]
+            }
+        ],
+        storageBrowser: Json { bucketName: name },
+        headerActions: [linkAction("Open in console", CONSOLE + "/b2_buckets.htm")]
+    }
+}
+
+func renderLifecycle(r: Json) Json {
+    f := r.get("fields")
+    prefix := f.text("fileNamePrefix")
+    appliesTo := prefix != "" ? "Files starting with " + prefix : "Every file"
+    hideVal := f.get("daysFromUploadingToHiding")
+    hideText := hideVal.exists() ? hideVal.asText() + " days" : "Never"
+    delVal := f.get("daysFromHidingToDeleting")
+    delText := delVal.exists() ? delVal.asText() + " days" : "Never"
+    cancelVal := f.get("daysFromStartingToCancelingUnfinishedLargeFiles")
+    cancelText := cancelVal.exists() ? cancelVal.asText() + " days" : "Never"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Lifecycle rule", f.text("bucketName")]),
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvRow("Bucket", f.get("bucketName"), false),
+                    kvRow("Applies to", jsonValue(appliesTo), false),
+                    kvRow("Hide current version after", jsonValue(hideText), false),
+                    kvRow("Delete hidden versions after", jsonValue(delText), false),
+                    kvRow("Cancel unfinished large files after", jsonValue(cancelText), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderCors(r: Json) Json {
+    f := r.get("fields")
+    maxAgeVal := f.get("maxAgeSeconds")
+    maxAgeText := maxAgeVal.exists() ? maxAgeVal.asText() + " s" : ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["CORS rule", f.text("bucketName")]),
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvRow("Bucket", f.get("bucketName"), false),
+                    kvRow("Allowed origins", f.get("allowedOrigins"), false),
+                    kvRow("Allowed operations", f.get("allowedOperations"), false),
+                    kvRow("Allowed headers", f.get("allowedHeaders"), false),
+                    kvRow("Exposed headers", f.get("exposeHeaders"), false),
+                    kvRow("Max age", jsonValue(maxAgeText), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderReplication(r: Json) Json {
+    f := r.get("fields")
+    disabled := f.get("isEnabled").kind() == "boolean" && !f.flag("isEnabled")
+    dest := f.text("destinationBucketName") != "" ? f.text("destinationBucketName") : f.text("destinationBucketId")
+    prefix := f.text("fileNamePrefix") != "" ? f.text("fileNamePrefix") : "Every file"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Replication rule", f.text("bucketName")]),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "info" : "healthy",
+            label: disabled ? "Disabled" : "Enabled"
+        },
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvRow("Source bucket", f.get("bucketName"), false),
+                    kvRow("Destination bucket", jsonValue(dest), false),
+                    kvRow("File name prefix", jsonValue(prefix), false),
+                    kvRow("Priority", f.get("priority"), false),
+                    kvRow("Enabled", f.get("isEnabled"), false),
+                    kvRow("Includes existing files", f.get("includeExistingFiles"), false)
+                ]),
+                mutedNode("Replication status per file is reported in the X-Bz-Replication-Status header of each file.")
+            ])
+        ]
+    }
+}
+
+func renderNotification(r: Json) Json {
+    f := r.get("fields")
+    suspended := f.get("isSuspended").kind() == "boolean" && f.flag("isSuspended")
+    disabled := f.get("isEnabled").kind() == "boolean" && !f.flag("isEnabled")
+    statusDot := suspended ? "error" : (disabled ? "info" : "healthy")
+    statusLabel := suspended ? "Suspended" : (disabled ? "Disabled" : "Enabled")
+    prefix := f.text("objectNamePrefix") != "" ? f.text("objectNamePrefix") : "Every object"
+    var actions: Json[] = []
+    if suspended {
+        actions.push(Json {
+            kind: "action",
+            label: "Re-enable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "resume-notification",
+                successMessage: "Rule re-enabled"
+            }
+        })
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Event notification", f.text("bucketName")]),
+        status: Json { kind: "status-dot", status: statusDot, label: statusLabel },
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvRow("Bucket", f.get("bucketName"), false),
+                    kvRow("Webhook URL", f.get("url"), true),
+                    kvRow("Event types", f.get("eventTypes"), false),
+                    kvRow("Object name prefix", jsonValue(prefix), false),
+                    kvRow("Events per call", f.get("maxEventsPerBatch"), false),
+                    kvRow("Custom headers", f.get("customHeaders"), false),
+                    kvRow("Suspension reason", suspended ? f.get("suspensionReason") : jsonValue(""), false)
+                ]),
+                mutedNode("Each call is signed with the rule's signing secret in X-Bz-Event-Notification-Signature. Reveal it from the outputs.")
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderKey(r: Json) Json {
+    f := r.get("fields")
+    buckets := f.text("bucketNames") != "" ? f.text("bucketNames") : "All buckets"
+    expires := f.text("expiresAt") != "" ? f.text("expiresAt") : "Never"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Application key", f.text("applicationKeyId")]),
+        sections: [
+            sectionNode("Key", [
+                kvList([
+                    kvRow("Key ID", f.get("applicationKeyId"), true),
+                    kvRow("Capabilities", f.get("capabilities"), false),
+                    kvRow("Buckets", jsonValue(buckets), false),
+                    kvRow("File name prefix", f.get("namePrefix"), false),
+                    kvRow("Expires", jsonValue(expires), false),
+                    kvRow("Can manage keys or delete buckets", f.get("isAdmin"), false)
+                ]),
+                mutedNode("B2 only shows a key's secret when it is created. Keys created here keep their secret in the Application Key output; older keys can only be replaced.")
+            ])
+        ]
+    }
+}
+
+export func renderB2Detail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "account" {
+        schema = renderAccount(r)
+    } else if typeId == "bucket" {
+        schema = renderBucket(r)
+    } else if typeId == "lifecycle-rule" {
+        schema = renderLifecycle(r)
+    } else if typeId == "cors-rule" {
+        schema = renderCors(r)
+    } else if typeId == "replication-rule" {
+        schema = renderReplication(r)
+    } else if typeId == "notification-rule" {
+        schema = renderNotification(r)
+    } else if typeId == "application-key" {
+        schema = renderKey(r)
+    } else {
+        fields := r.get("fields")
+        var rows: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                rows.push(kvRow(k, fields.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(rows)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderB2Sidebar(r: Json) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    if typeId == "bucket" {
+        label := r.text("displayName") != "" ? r.text("displayName") : "bucket"
+        return Json {
+            id: r.text("id"),
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: f.text("bucketType") == "allPublic" ? "degraded" : "healthy"
+            }
+        }
+    }
+    if typeId == "notification-rule" && f.get("isSuspended").kind() == "boolean" && f.flag("isSuspended") {
+        label := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+        return Json {
+            id: r.text("id"),
+            label,
+            status: Json { kind: "status-dot", status: "error" }
+        }
+    }
+    label := r.text("displayName") != "" ? r.text("displayName")
+        : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    return Json { id: r.text("id"), label }
+}

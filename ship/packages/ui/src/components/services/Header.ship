@@ -1,0 +1,61 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { tierLabel } from "./Common"
+
+func serviceOwners(item: string) string {
+    var names = ""
+    for person in jsonSubArray(item,"owners") {
+        var name = jsonField(person,"name")
+        if name == "" { name = jsonField(person,"email") }
+        if name == "" { name = jsonField(person,"userId") }
+        names = names + (names == "" ? "" : ", ") + name
+    }
+    return names
+}
+
+export func DetailHeader(item: string, starred: bool, busy: bool, hasMembers: bool, star: () => void, back: () => void, action: (kind: string) => void) {
+    name := jsonField(item,"name")
+    team := jsonField(item,"ownerTeam")
+    owners := serviceOwners(item)
+    links := jsonSubArray(item,"links")
+    return (
+        <div class="flex flex-col shrink-0">
+            <button class="self-start text-xs text-on-surface-secondary hover:text-on-surface h-6 flex items-center" onClick={back}>← All services</button>
+            <div class="mt-1 flex items-start gap-3">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <div class="flex items-center gap-1">
+                        <span class="text-base font-semibold text-on-surface">{name}</span>
+                        <button ariaPressed={starred} ariaLabel={starred ? "Unstar " + name : "Star " + name} title={starred ? "Starred: listed first in ⌘K" : "Star to list it first in ⌘K"}
+                            class={starred ? "size-7 flex items-center justify-center rounded-md text-base text-warning hover:bg-surface-overlay" : "size-7 flex items-center justify-center rounded-md text-base text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-overlay"}
+                            onClick={star}>
+                            <span>{starred ? "★" : "☆"}</span>
+                        </button>
+                    </div>
+                    <div class="flex items-center gap-1 text-xs text-on-surface-faint">
+                        <span>{tierLabel(jsonField(item,"tier")) + " ·"}</span>
+                        <span class="font-mono">{jsonField(item,"slug")}</span>
+                        {team != "" ? (<span>{"· Team " + team}</span>) : null}
+                    </div>
+                    {owners != "" ? (<span class="text-xs text-on-surface-secondary">{"Owners: " + owners}</span>) : null}
+                    {jsonField(item,"description") != "" ? (<span class="mt-1 text-sm text-on-surface-secondary whitespace-normal">{jsonField(item,"description")}</span>) : null}
+                    {links.length > 0 ? (
+                        <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                            {links.map((itemLink) => (
+                                <button title={jsonField(itemLink,"url")} class="text-on-surface-secondary hover:underline"
+                                    onClick={() => { openExternalUrl(jsonField(itemLink,"url")) }}>{jsonField(itemLink,"label")}</button>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    {hasMembers ? (<button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                        onClick={() => { action("migration") }}>Estimate migration</button>) : null}
+                    <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                        onClick={() => { action("service-edit") }}>Edit</button>
+                    <button class="px-2 py-1 rounded-lg text-xs text-danger hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                        onClick={() => { action("service-delete") }}>Delete</button>
+                </div>
+            </div>
+        </div>
+    )
+}

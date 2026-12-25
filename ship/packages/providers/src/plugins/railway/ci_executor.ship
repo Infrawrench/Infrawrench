@@ -1,0 +1,421 @@
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { utf8 } from "std/bytes"
+import { indexOf, join, len, startsWith, substring, toLower } from "std/str"
+import { ceil, max } from "std/math"
+import {
+    ciComputeKey,
+    ciJobTag,
+    ciShellQuote,
+    parseCiContainerSize
+} from "@infrawrench/ship-plugin-base"
+import { nodes, railwayGql } from "./api"
+import { credentialWorkspaces } from "./oauth"
+
+export func ciDefaultMachine() string { return "2vcpu-4gb" }
+export func ciDefaultImage() string { return "buildpack-deps:noble-curl" }
+export func ciScriptVar() string { return "INFRAWRENCH_CI_JOB" }
+const PROJECT_PREFIX = "iwci-"
+const SERVICE_NAME = "job"
+const ENVIRONMENT_NAME = "ci"
+const PAGE = 100
+const MAX_PAGES = 50
+
+export func startCommand() string {
+    return "/bin/sh -c \"echo $" + ciScriptVar() + " | base64 -d > /tmp/iwci-job.sh && exec /bin/sh /tmp/iwci-job.sh\""
+}
+
+const Q_CI_PROJECTS = "query CiProjects($workspaceId: String, $after: String) { projects(workspaceId: $workspaceId, first: 100, after: $after) { edges { node { id name description createdAt deployments(first: 1) { edges { node { id status deploymentStopped } } } } } pageInfo { hasNextPage endCursor } } }"
+const Q_CI_PROJECT = "query CiProject($id: String!) { project(id: $id) { id environments(first: 5) { edges { node { id name } } } services(first: 5) { edges { node { id name } } } deployments(first: 1) { edges { node { id status deploymentStopped } } } } }"
+const Q_CI_DEPLOYMENT = "query CiDeployment($id: String!) { deployment(id: $id) { id status deploymentStopped } }"
+const M_CI_PROJECT_CREATE = "mutation CiProjectCreate($input: ProjectCreateInput!) { projectCreate(input: $input) { id environments(first: 5) { edges { node { id name } } } } }"
+const M_CI_PROJECT_DELETE = "mutation CiProjectDelete($id: String!) { projectDelete(id: $id) }"
+const M_CI_SERVICE_CREATE = "mutation CiServiceCreate($input: ServiceCreateInput!) { serviceCreate(input: $input) { id } }"
+const M_CI_INSTANCE_UPDATE = "mutation CiInstanceUpdate($serviceId: String!, $environmentId: String, $input: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input) }"
+const M_CI_LIMITS_UPDATE = "mutation CiLimitsUpdate($input: ServiceInstanceLimitsUpdateInput!) { serviceInstanceLimitsUpdate(input: $input) }"
+const M_CI_DEPLOY = "mutation CiDeploy($serviceId: String!, $environmentId: String!) { serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId) }"
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+func requireKind(kind: string) string {
+    if kind != "container" {
+        return "Railway runs CI jobs of kind `container` (a one-off deployment), not `" + kind + "`."
+    }
+    return ""
+}
+
+export func projectName(spec: Json) string {
+    return PROJECT_PREFIX + ciComputeKey(spec)
+}
+
+func parseTags(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        if v.kind() == "string" {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+export func jobScript(spec: Json) string {
+    argv := ciContainerCommand(ciBootstrapWithTools(spec.text("bootstrap")), spec.num("maxSeconds"))
+    var quoted: string[] = []
+    for a in argv { quoted.push(ciShellQuote(a)) }
+    return "#!/bin/sh\nexec " + join(quoted, " ") + "\n"
+}
+
+export func limitsFor(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if size.kind() != "object" {
+        return Json {
+            ok: false,
+            error: "`cloud.machine` for a Railway job is CPU and memory limits, like " + ciDefaultMachine() + ", not " + machine + "."
+        }
+    }
+    return Json {
+        ok: true,
+        limits: Json { vCPUs: size.num("vcpus"), memoryGB: size.num("memoryGb") }
+    }
+}
+
+func handleOf(project: string, envId: string, svcId: string, depId: string) Json {
+    var data = Json { project }
+    if envId != "" { data = data.set("environment", jsonValue(envId)) }
+    if svcId != "" { data = data.set("service", jsonValue(svcId)) }
+    if depId != "" { data = data.set("deployment", jsonValue(depId)) }
+    shortDep := len(depId) > 8 ? substring(depId, 0, 8) : depId
+    label := "railway project " + project + (depId != "" ? " deployment " + shortDep : "")
+    return Json {
+        id: depId != "" ? depId : project,
+        label,
+        data
+    }
+}
+
+func workspaceOf(ctx: Json, httpService: HttpHostServices) Json {
+    if ctx.text("workspaceId") != "" {
+        return Json { ok: true, workspaceId: ctx.text("workspaceId") }
+    }
+    res := credentialWorkspaces(ctx, httpService, ctx.flag("oauth"))
+    if !res.flag("ok") { return res }
+    all := res.rows("items")
+    if all.length == 1 && all[0].text("id") != "" {
+        return Json { ok: true, workspaceId: all[0].text("id") }
+    }
+    var msg = "This Railway token reaches no workspace to make CI projects in."
+    if all.length > 0 {
+        msg = "This Railway token reaches several workspaces. Pick the workspace CI jobs run in on the connection."
+    }
+    return Json { ok: false, error: msg }
+}
+
+func listProjects(ctx: Json, httpService: HttpHostServices, workspaceId: string) Json {
+    var out: Json[] = []
+    var after = ""
+    var page = 0
+    for page < MAX_PAGES {
+        var vars = Json { workspaceId }
+        if after != "" { vars = vars.set("after", jsonValue(after)) }
+        res := railwayGql(ctx, httpService, Q_CI_PROJECTS, vars)
+        if !res.flag("ok") { return res }
+        projs := res.get("data").get("projects")
+        for p in nodes(projs) { out.push(p) }
+        info := projs.kind() == "object" ? projs.get("pageInfo") : jsonValue(null)
+        if info.kind() != "object" || !info.flag("hasNextPage") || info.text("endCursor") == "" {
+            return Json { ok: true, items: out }
+        }
+        after = info.text("endCursor")
+        page = page + 1
+    }
+    return Json { ok: false, error: "The workspace has more than " + (PAGE * MAX_PAGES) + " projects to look through." }
+}
+
+export func deploymentState(d: Json) Json {
+    st := d.text("status")
+    if st == "SUCCESS" {
+        if d.flag("deploymentStopped") {
+            return Json { state: "stopped", detail: "The container exited 0." }
+        }
+        return Json { state: "running" }
+    }
+    if st == "SLEEPING" {
+        return Json { state: "running" }
+    }
+    if st == "CRASHED" || st == "FAILED" || st == "REMOVED" || st == "REMOVING" || st == "SKIPPED" {
+        return Json { state: "stopped", detail: "The deployment is " + toLower(st) + "." }
+    }
+    return Json { state: "starting" }
+}
+
+export func railwayCiPreflight(ctx: Json, httpService: HttpHostServices, kind: string) Json {
+    kindErr := requireKind(kind)
+    if kindErr != "" { return Json { ok: false, error: kindErr } }
+    var problems: string[] = []
+    wsRes := workspaceOf(ctx, httpService)
+    if !wsRes.flag("ok") {
+        problems.push(wsRes.text("error"))
+    } else {
+        res := railwayGql(ctx, httpService, Q_CI_PROJECTS, Json { workspaceId: wsRes.text("workspaceId") })
+        if !res.flag("ok") { problems.push(res.text("error")) }
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: problems.length == 0,
+            missing: [],
+            problems
+        }
+    }
+}
+
+export func railwayCiStart(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    kindErr := requireKind(spec.text("kind"))
+    if kindErr != "" { return Json { ok: false, error: kindErr } }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Railway services have no GPUs." }
+    }
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    limRes := limitsFor(machine)
+    if !limRes.flag("ok") { return limRes }
+    limits := limRes.get("limits")
+    script := jobScript(spec)
+    wsRes := workspaceOf(ctx, httpService)
+    if !wsRes.flag("ok") { return wsRes }
+    workspaceId := wsRes.text("workspaceId")
+    name := projectName(spec)
+
+    listRes := listProjects(ctx, httpService, workspaceId)
+    if !listRes.flag("ok") { return listRes }
+
+    var existing = jsonValue(null)
+    for p in listRes.rows("items") {
+        if p.text("name") == name {
+            existing = p
+            break
+        }
+    }
+
+    var projectId = ""
+    var environmentId = ""
+    var serviceId = ""
+    tagsObj := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+
+    if existing.kind() == "object" && existing.text("id") != "" {
+        existingTags := parseTags(existing.text("description"))
+        if existingTags.kind() != "object" || existingTags.text(ciJobTag()) != tagsObj.text(ciJobTag()) {
+            return Json {
+                ok: false,
+                error: "A Railway project named " + name + " already exists and is not this CI job's."
+            }
+        }
+        pRes := railwayGql(ctx, httpService, Q_CI_PROJECT, Json { id: existing.text("id") })
+        if !pRes.flag("ok") { return pRes }
+        proj := pRes.get("data").get("project")
+        projectId = existing.text("id")
+        envs := nodes(proj.get("environments"))
+        if envs.length > 0 { environmentId = envs[0].text("id") }
+        for s in nodes(proj.get("services")) {
+            if s.text("name") == SERVICE_NAME {
+                serviceId = s.text("id")
+                break
+            }
+        }
+        deps := nodes(proj.get("deployments"))
+        if deps.length > 0 && deps[0].text("id") != "" {
+            return Json {
+                ok: true,
+                handle: handleOf(projectId, environmentId, serviceId, deps[0].text("id"))
+            }
+        }
+    } else {
+        madeRes := railwayGql(ctx, httpService, M_CI_PROJECT_CREATE, Json {
+            input: Json {
+                name,
+                description: tagsObj.encode(),
+                workspaceId,
+                defaultEnvironmentName: ENVIRONMENT_NAME
+            }
+        })
+        if !madeRes.flag("ok") { return madeRes }
+        made := madeRes.get("data").get("projectCreate")
+        projectId = made.text("id")
+        envs := nodes(made.get("environments"))
+        if envs.length > 0 { environmentId = envs[0].text("id") }
+    }
+
+    if environmentId == "" {
+        return Json { ok: false, error: "Railway did not return the CI project's environment." }
+    }
+
+    if serviceId == "" {
+        var varsObj = Json {}
+        varsObj = varsObj.set(ciScriptVar(), jsonValue(utf8(script).base64()))
+        svcRes := railwayGql(ctx, httpService, M_CI_SERVICE_CREATE, Json {
+            input: Json {
+                projectId,
+                environmentId,
+                name: SERVICE_NAME,
+                variables: varsObj
+            }
+        })
+        if !svcRes.flag("ok") { return svcRes }
+        serviceId = svcRes.get("data").get("serviceCreate").text("id")
+    }
+
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    var updInput = Json {
+        source: Json { image },
+        startCommand: startCommand(),
+        restartPolicyType: "NEVER"
+    }
+    if spec.text("region") != "" {
+        updInput = updInput.set("region", jsonValue(spec.text("region")))
+    }
+    updRes := railwayGql(ctx, httpService, M_CI_INSTANCE_UPDATE, Json {
+        serviceId,
+        environmentId,
+        input: updInput
+    })
+    if !updRes.flag("ok") { return updRes }
+
+    limUpdRes := railwayGql(ctx, httpService, M_CI_LIMITS_UPDATE, Json {
+        input: Json {
+            serviceId,
+            environmentId,
+            vCPUs: limits.num("vCPUs"),
+            memoryGB: limits.num("memoryGB")
+        }
+    })
+    if !limUpdRes.flag("ok") { return limUpdRes }
+
+    depRes := railwayGql(ctx, httpService, M_CI_DEPLOY, Json { serviceId, environmentId })
+    if !depRes.flag("ok") { return depRes }
+    depId := depRes.get("data").text("serviceInstanceDeployV2")
+    return Json {
+        ok: true,
+        handle: handleOf(projectId, environmentId, serviceId, depId)
+    }
+}
+
+export func railwayCiStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    data := handle.get("data")
+    depId := data.kind() == "object" ? data.text("deployment") : ""
+    if depId != "" {
+        res := railwayGql(ctx, httpService, Q_CI_DEPLOYMENT, Json { id: depId })
+        if res.flag("ok") {
+            dep := res.get("data").get("deployment")
+            if dep.kind() == "object" {
+                return Json { ok: true, status: deploymentState(dep) }
+            }
+        } else {
+            st := res.num("status")
+            if st != 404 && st != 403 { return res }
+        }
+    }
+    project := data.kind() == "object" && data.text("project") != "" ? data.text("project") : handle.text("id")
+    wsRes := workspaceOf(ctx, httpService)
+    if !wsRes.flag("ok") { return wsRes }
+    listRes := listProjects(ctx, httpService, wsRes.text("workspaceId"))
+    if !listRes.flag("ok") { return listRes }
+    for p in listRes.rows("items") {
+        if p.text("id") == project {
+            return Json { ok: true, status: Json { state: "starting" } }
+        }
+    }
+    return Json { ok: true, status: Json { state: "gone" } }
+}
+
+export func railwayCiTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    data := handle.get("data")
+    project := data.kind() == "object" && data.text("project") != "" ? data.text("project") : handle.text("id")
+    res := railwayGql(ctx, httpService, M_CI_PROJECT_DELETE, Json { id: project })
+    if res.flag("ok") { return Json { ok: true } }
+    st := res.num("status")
+    if st == 404 { return Json { ok: true } }
+    if st != 403 { return res }
+    wsRes := workspaceOf(ctx, httpService)
+    if !wsRes.flag("ok") { return wsRes }
+    listRes := listProjects(ctx, httpService, wsRes.text("workspaceId"))
+    if !listRes.flag("ok") { return listRes }
+    for p in listRes.rows("items") {
+        if p.text("id") == project { return res }
+    }
+    return Json { ok: true }
+}
+
+export func railwayCiListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string) Json {
+    wsRes := workspaceOf(ctx, httpService)
+    if !wsRes.flag("ok") { return wsRes }
+    listRes := listProjects(ctx, httpService, wsRes.text("workspaceId"))
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for p in listRes.rows("items") {
+        pid := p.text("id")
+        if pid == "" || !startsWith(p.text("name"), PROJECT_PREFIX) { continue }
+        tags := parseTags(p.text("description"))
+        if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+        deps := nodes(p.get("deployments"))
+        hasDep := deps.length > 0
+        dep := hasDep ? deps[0] : jsonValue(null)
+        depId := hasDep ? dep.text("id") : ""
+        isLive := !hasDep || deploymentState(dep).text("state") != "stopped"
+        var entry = Json {
+            handle: handleOf(pid, "", "", depId),
+            tags,
+            live: isLive
+        }
+        if p.text("createdAt") != "" {
+            entry = entry.set("createdAt", jsonValue(p.text("createdAt")))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}

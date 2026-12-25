@@ -1,0 +1,1409 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    trim, split, join, len, substring, indexOf, contains, toLower
+} from "std/str"
+import { round, finite, pow } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { Dict, dict, includes } from "std/collections"
+import { findMatches } from "std/regex"
+import {
+    pathEncode,
+    requireListPage,
+    listPageError,
+    listTruncatedError,
+    followableLink
+} from "@infrawrench/ship-plugin-base"
+import {
+    ibmGet,
+    ibmFollowLink,
+    ibmRequestXml,
+    getToken,
+    accountIdOf,
+    isPermissionGapStatus
+} from "./api"
+import {
+    defaultRegion,
+    ibmRegions,
+    isCodeEngineRegion,
+    vpcQuery,
+    vpcBase,
+    codeEngineBase,
+    databasesBase,
+    resourceControllerBase,
+    containersBase,
+    cosConfigBase,
+    cosEndpoint,
+    crnService,
+    parseLocationConstraint
+} from "./regions"
+
+export func pluginId() string { return "ibm-cloud" }
+func vendorName() string { return "IBM Cloud" }
+func maxListPages() number { return 500 }
+
+export func vpcListQuery() Json {
+    return vpcQuery().set("limit", jsonValue(100))
+}
+
+func queryParamFromHref(href: string, key: string) string {
+    resolved := resolveUrl(href, "")
+    if resolved.kind() != "object" { return "" }
+    q := resolved.text("query")
+    if q == "" { return "" }
+    for pair in split(q, "&") {
+        eq := indexOf(pair, "=")
+        if eq < 0 { continue }
+        if substring(pair, 0, eq) == key {
+            return substring(pair, eq + 1, len(pair))
+        }
+    }
+    return ""
+}
+
+export func makeResource(
+    acctId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    createdAtRaw: string,
+    parentTypeId: string,
+    parentExtId: string
+) Json {
+    parsedMs := createdAtRaw != "" ? isoMillis(createdAtRaw) : 0
+    created := createdAtRaw != "" && finite(parsedMs) ? isoFromMillis(parsedMs) : isoFromMillis(0)
+    var cleanFields = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.present() && v.kind() != "null" {
+                cleanFields = cleanFields.set(k, v)
+            }
+        }
+    }
+    var cleanOutputs = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" {
+                cleanOutputs = cleanOutputs.set(k, jsonValue(v))
+            }
+        }
+    }
+    var res = Json {
+        id: acctId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId: acctId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields,
+        resolvedOutputs: cleanOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: created
+    }
+    if parentTypeId != "" && parentExtId != "" {
+        res = res.set("parentResourceId", jsonValue(acctId + ":" + parentTypeId + ":" + parentExtId))
+    }
+    return res
+}
+
+export func malformedIdError(ext: string) Json {
+    return Json { ok: false, status: 400, error: "IBM Cloud plugin: malformed id \"" + ext + "\"" }
+}
+
+export func notFoundError(typeId: string, id: string) Json {
+    return Json { ok: false, status: 404, error: "IBM Cloud plugin: " + typeId + " " + id + " not found" }
+}
+
+export func splitRegional(ext: string) Json {
+    i := indexOf(ext, "/")
+    if i <= 0 || i == len(ext) - 1 {
+        return malformedIdError(ext)
+    }
+    return Json {
+        ok: true,
+        region: substring(ext, 0, i),
+        id: substring(ext, i + 1, len(ext))
+    }
+}
+
+export func splitPool(ext: string) Json {
+    parts := split(ext, "/")
+    if parts.length != 2 || parts[0] == "" || parts[1] == "" {
+        return malformedIdError(ext)
+    }
+    return Json { ok: true, cluster: parts[0], pool: parts[1] }
+}
+
+export func splitApp(ext: string) Json {
+    parts := split(ext, "/")
+    if parts.length != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+        return malformedIdError(ext)
+    }
+    return Json { ok: true, region: parts[0], projectId: parts[1], name: parts[2] }
+}
+
+func refId(obj: Json) string {
+    return obj.kind() == "object" ? obj.text("id") : ""
+}
+
+// ---------------------------------------------------------------------------
+// Inventory (regions discovery & caching)
+
+func fallbackRegionList() Json[] {
+    var out: Json[] = []
+    for r in ibmRegions() {
+        out.push(Json { name: r.text("id") })
+    }
+    return out
+}
+
+func loadListedRegions(state: Dict<Json>, invCache: Dict<Json>, http: HttpHostServices, homeRegion: string) Json {
+    if invCache.has("listedRegions") {
+        return Json { ok: true, regions: invCache.getOr("listedRegions", jsonValue([])) }
+    }
+    baseRes := vpcBase(homeRegion)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmGet(state, http, baseRes.text("url"), "/regions", vpcQuery())
+    if !res.flag("ok") {
+        if isPermissionGapStatus(res.num("status")) {
+            fb := jsonValue(fallbackRegionList())
+            invCache.put("listedRegions", fb)
+            return Json { ok: true, regions: fb }
+        }
+        return res
+    }
+    body := res.get("body")
+    checked := requireListPage(body, vendorName(), "/regions", "regions")
+    if !checked.flag("ok") { return checked }
+    items := checked.rows("items")
+    chosen := items.length > 0 ? jsonValue(items) : jsonValue(fallbackRegionList())
+    invCache.put("listedRegions", chosen)
+    return Json { ok: true, regions: chosen }
+}
+
+export func inventoryRegions(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[]
+) Json {
+    if configured.length > 0 {
+        return Json { ok: true, regions: configured }
+    }
+    res := loadListedRegions(state, invCache, http, homeRegion)
+    if !res.flag("ok") { return res }
+    var names: string[] = []
+    for r in res.rows("regions") {
+        if r.text("name") != "" { names.push(r.text("name")) }
+    }
+    return Json { ok: true, regions: names }
+}
+
+export func inventoryUsableRegions(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[]
+) Json {
+    if configured.length > 0 {
+        return Json { ok: true, regions: configured }
+    }
+    res := loadListedRegions(state, invCache, http, homeRegion)
+    if !res.flag("ok") { return res }
+    listed := res.rows("regions")
+    var usable: string[] = []
+    var all: string[] = []
+    for r in listed {
+        name := r.text("name")
+        if name == "" { continue }
+        all.push(name)
+        if r.text("status") != "unavailable" {
+            usable.push(name)
+        }
+    }
+    return Json { ok: true, regions: usable.length > 0 ? usable : all }
+}
+
+func vpcRegionsFor(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    regionHint: string
+) Json {
+    if regionHint != "" {
+        return Json { ok: true, regions: [regionHint] }
+    }
+    return inventoryRegions(state, invCache, http, homeRegion, configured)
+}
+
+export func vpcList(
+    state: Dict<Json>,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    key: string,
+    extraQuery: Json
+) Json {
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    var out: Json[] = []
+    var start = ""
+    var n = 0
+    for n < maxListPages() {
+        var q = vpcListQuery()
+        if extraQuery.kind() == "object" {
+            for k in extraQuery.keys() {
+                q = q.set(k, extraQuery.get(k))
+            }
+        }
+        if start != "" { q = q.set("start", jsonValue(start)) }
+        res := ibmGet(state, http, baseUrl, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, key)
+        if !checked.flag("ok") { return checked }
+        for item in checked.rows("items") { out.push(item) }
+        nextObj := body.get("next")
+        href := nextObj.kind() == "object" ? nextObj.text("href") : ""
+        if href == "" { return Json { ok: true, items: out } }
+        start = queryParamFromHref(href, "start")
+        if start == "" {
+            errVal := listPageError(vendorName(), path, "next.href", jsonValue(href), body)
+            return Json { ok: false, error: errVal.errorMessage() }
+        }
+        n = n + 1
+    }
+    errVal := listTruncatedError(vendorName(), path, out.length, maxListPages(), 0)
+    return Json { ok: false, error: errVal.errorMessage() }
+}
+
+func ceList(
+    state: Dict<Json>,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    displayPath: string,
+    key: string
+) Json {
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    var out: Json[] = []
+    var start = ""
+    var n = 0
+    for n < maxListPages() {
+        var q = Json { limit: 100 }
+        if start != "" { q = q.set("start", jsonValue(start)) }
+        res := ibmGet(state, http, baseUrl, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), displayPath, key)
+        if !checked.flag("ok") { return checked }
+        for item in checked.rows("items") { out.push(item) }
+        nextObj := body.get("next")
+        var nextStart = ""
+        if nextObj.kind() == "object" {
+            nextStart = nextObj.text("start")
+            if nextStart == "" && nextObj.text("href") != "" {
+                nextStart = queryParamFromHref(nextObj.text("href"), "start")
+            }
+        }
+        if nextStart == "" { return Json { ok: true, items: out } }
+        start = nextStart
+        n = n + 1
+    }
+    errVal := listTruncatedError(vendorName(), displayPath, out.length, maxListPages(), 0)
+    return Json { ok: false, error: errVal.errorMessage() }
+}
+
+// ---------------------------------------------------------------------------
+// Account and resource groups
+
+export func listAccount(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string
+) Json {
+    tokRes := getToken(state, http, false)
+    if !tokRes.flag("ok") { return tokRes }
+    tok := tokRes.get("token")
+    regRes := inventoryRegions(state, invCache, http, homeRegion, configured)
+    var regions: string[] = [homeRegion]
+    if regRes.flag("ok") {
+        var rList: string[] = []
+        for r in regRes.rows("regions") { rList.push(r.asText()) }
+        if rList.length > 0 { regions = rList }
+    } else if contains(regRes.text("error"), "Refusing to read") || contains(regRes.text("error"), "stopped at") {
+        return regRes
+    }
+    ibmAcctId := tok.text("accountId")
+    return Json {
+        ok: true,
+        items: [
+            makeResource(
+                acctId,
+                "account",
+                ibmAcctId,
+                "IBM Cloud " + ibmAcctId,
+                Json {
+                    accountId: ibmAcctId,
+                    identity: tok.text("subject"),
+                    homeRegion,
+                    regions: join(regions, ", ")
+                },
+                Json { accountId: ibmAcctId },
+                "",
+                "",
+                ""
+            )
+        ]
+    }
+}
+
+export func fetchResourceGroups(state: Dict<Json>, http: HttpHostServices) Json {
+    acctRes := accountIdOf(state, http)
+    if !acctRes.flag("ok") { return acctRes }
+    res := ibmGet(state, http, resourceControllerBase(), "/v2/resource_groups", Json {
+        account_id: acctRes.text("accountId")
+    })
+    if !res.flag("ok") { return res }
+    return requireListPage(res.get("body"), vendorName(), "/v2/resource_groups", "resources")
+}
+
+export func listResourceGroups(state: Dict<Json>, http: HttpHostServices, acctId: string) Json {
+    res := fetchResourceGroups(state, http)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for g in res.rows("items") {
+        gid := g.text("id")
+        gname := g.text("name")
+        var fields = Json {
+            name: gname,
+            state: g.text("state"),
+            createdAt: g.text("created_at")
+        }
+        if g.get("default").kind() == "boolean" {
+            fields = fields.set("isDefault", g.get("default"))
+        }
+        out.push(makeResource(acctId, "resource-group", gid, gname, fields, Json { id: gid }, g.text("created_at"), "", ""))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// VPC resources
+
+func instanceIdFromTarget(target: Json) string {
+    if target.kind() != "object" { return "" }
+    href := target.text("href")
+    matches := findMatches("/instances/([^/]+)/network_interfaces/", "", href).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func mapInstance(acctId: string, region: string, inst: Json, floatingByNic: Dict<string>) Json {
+    pni := inst.get("primary_network_interface")
+    nicId := pni.kind() == "object" ? pni.text("id") : ""
+    iid := inst.text("id")
+    iname := inst.text("name")
+    vcpu := inst.get("vcpu")
+    gpu := inst.get("gpu")
+    boot := inst.get("boot_volume_attachment")
+    bootVol := boot.kind() == "object" ? boot.get("volume") : Json {}
+    sub := pni.kind() == "object" ? pni.get("subnet") : Json {}
+    pip := pni.kind() == "object" ? pni.get("primary_ip") : Json {}
+
+    var fields = Json {
+        name: iname,
+        region,
+        zone: inst.get("zone").text("name"),
+        profile: inst.get("profile").text("name"),
+        status: inst.text("status"),
+        image: inst.get("image").text("name"),
+        imageId: inst.get("image").text("id"),
+        vpcId: refId(inst.get("vpc")),
+        subnetId: sub.kind() == "object" ? sub.text("id") : "",
+        bootVolumeId: bootVol.kind() == "object" ? bootVol.text("id") : "",
+        sshUsername: "root",
+        resourceGroupId: refId(inst.get("resource_group")),
+        createdAt: inst.text("created_at")
+    }
+    if vcpu.kind() == "object" && vcpu.get("count").kind() == "number" {
+        fields = fields.set("vcpus", vcpu.get("count"))
+    }
+    if inst.get("memory").kind() == "number" {
+        fields = fields.set("memoryGb", inst.get("memory"))
+    }
+    if gpu.kind() == "object" && gpu.num("count") > 0 {
+        fields = fields.set("gpus", gpu.get("count"))
+    }
+    var outputs = Json { id: iid }
+    pubIp := floatingByNic.getOr(nicId, "")
+    if pubIp != "" { outputs = outputs.set("publicIp", jsonValue(pubIp)) }
+    privIp := pip.kind() == "object" ? pip.text("address") : ""
+    if privIp != "" { outputs = outputs.set("privateIp", jsonValue(privIp)) }
+    return makeResource(acctId, "instance", region + "/" + iid, iname, fields, outputs, inst.text("created_at"), "", "")
+}
+
+func floatingMapForRegion(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    res := vpcList(state, http, region, "/floating_ips", "floating_ips", Json {})
+    if !res.flag("ok") {
+        if isPermissionGapStatus(res.num("status")) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    return res
+}
+
+func buildFloatingDict(items: Json[]) Dict<string> {
+    byNic := dict<string>()
+    for f in items {
+        target := f.get("target")
+        tid := target.kind() == "object" ? target.text("id") : ""
+        addr := f.text("address")
+        if tid != "" && addr != "" {
+            byNic.put(tid, addr)
+        }
+    }
+    return byNic
+}
+
+export func getInstance(state: Dict<Json>, http: HttpHostServices, acctId: string, region: string, id: string) Json {
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmGet(state, http, baseRes.text("url"), "/instances/" + pathEncode(id), vpcQuery())
+    if !res.flag("ok") { return res }
+    flRes := floatingMapForRegion(state, http, region)
+    if !flRes.flag("ok") { return flRes }
+    return Json { ok: true, resource: mapInstance(acctId, region, res.get("body"), buildFloatingDict(flRes.rows("items"))) }
+}
+
+export func listInstances(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        iRes := vpcList(state, http, region, "/instances", "instances", Json {})
+        if !iRes.flag("ok") {
+            if isPermissionGapStatus(iRes.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = iRes
+                continue
+            }
+            return iRes
+        }
+        flRes := floatingMapForRegion(state, http, region)
+        if !flRes.flag("ok") { return flRes }
+        byNic := buildFloatingDict(flRes.rows("items"))
+        for inst in iRes.rows("items") {
+            out.push(mapInstance(acctId, region, inst, byNic))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length {
+        return lastRefused
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listVolumes(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := vpcList(state, http, region, "/volumes", "volumes", Json {})
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for v in res.rows("items") {
+            vid := v.text("id")
+            vname := v.text("name")
+            var attached: string[] = []
+            for a in v.rows("volume_attachments") {
+                instId := a.get("instance").text("id")
+                if instId != "" { attached.push(instId) }
+            }
+            var fields = Json {
+                name: vname,
+                region,
+                zone: v.get("zone").text("name"),
+                profile: v.get("profile").text("name"),
+                status: v.text("status"),
+                attachmentState: v.text("attachment_state"),
+                attachedTo: join(attached, ", "),
+                resourceGroupId: refId(v.get("resource_group")),
+                createdAt: v.text("created_at")
+            }
+            if v.get("capacity").kind() == "number" { fields = fields.set("capacityGb", v.get("capacity")) }
+            if v.get("iops").kind() == "number" { fields = fields.set("iops", v.get("iops")) }
+            out.push(makeResource(acctId, "volume", region + "/" + vid, vname, fields, Json { id: vid }, v.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func listVpcs(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := vpcList(state, http, region, "/vpcs", "vpcs", Json {})
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for v in res.rows("items") {
+            vid := v.text("id")
+            vname := v.text("name")
+            var fields = Json {
+                name: vname,
+                region,
+                status: v.text("status"),
+                defaultSecurityGroupId: refId(v.get("default_security_group")),
+                resourceGroupId: refId(v.get("resource_group")),
+                createdAt: v.text("created_at")
+            }
+            if v.get("classic_access").kind() == "boolean" {
+                fields = fields.set("classicAccess", v.get("classic_access"))
+            }
+            out.push(makeResource(acctId, "vpc", region + "/" + vid, vname, fields, Json { id: vid }, v.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func listSubnets(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := vpcList(state, http, region, "/subnets", "subnets", Json {})
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for s in res.rows("items") {
+            sid := s.text("id")
+            sname := s.text("name")
+            var fields = Json {
+                name: sname,
+                region,
+                zone: s.get("zone").text("name"),
+                vpcId: refId(s.get("vpc")),
+                cidrBlock: s.text("ipv4_cidr_block"),
+                publicGatewayId: refId(s.get("public_gateway")),
+                status: s.text("status"),
+                resourceGroupId: refId(s.get("resource_group")),
+                createdAt: s.text("created_at")
+            }
+            if s.get("available_ipv4_address_count").kind() == "number" {
+                fields = fields.set("availableIps", s.get("available_ipv4_address_count"))
+            }
+            if s.get("total_ipv4_address_count").kind() == "number" {
+                fields = fields.set("totalIps", s.get("total_ipv4_address_count"))
+            }
+            out.push(makeResource(acctId, "subnet", region + "/" + sid, sname, fields, Json { id: sid }, s.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func analyseRules(rules: Json[]) Json {
+    var inbound: Json[] = []
+    var open: string[] = []
+    var adminOpen = false
+    for r in rules {
+        if r.text("direction") != "inbound" { continue }
+        inbound.push(r)
+        remote := r.get("remote")
+        remoteStr := remote.kind() == "object" ? (remote.text("cidr_block") != "" ? remote.text("cidr_block") : remote.text("address")) : ""
+        if remoteStr != "0.0.0.0/0" && remoteStr != "::/0" { continue }
+        proto := toLower(r.text("protocol"))
+        hasPortMin := r.get("port_min").kind() == "number"
+        if proto == "all" || proto == "any" || ((proto == "tcp" || proto == "udp") && !hasPortMin) {
+            if !includes(open, "all") { open.push("all") }
+            adminOpen = true
+            continue
+        }
+        if proto != "tcp" { continue }
+        fromPort := hasPortMin ? r.num("port_min") : 1
+        toPort := r.get("port_max").kind() == "number" ? r.num("port_max") : 65535
+        portLabel := fromPort == toPort ? "" + fromPort : "" + fromPort + "-" + toPort
+        if !includes(open, portLabel) { open.push(portLabel) }
+        if (fromPort <= 22 && toPort >= 22) || (fromPort <= 3389 && toPort >= 3389) {
+            adminOpen = true
+        }
+    }
+    var summaryParts: string[] = []
+    for r in inbound {
+        ports := r.get("port_min").kind() == "number" ? " " + r.num("port_min") + "-" + r.num("port_max") : ""
+        remote := r.get("remote")
+        var remoteDesc = "any"
+        if remote.kind() == "object" {
+            if remote.text("cidr_block") != "" { remoteDesc = remote.text("cidr_block") }
+            else if remote.text("address") != "" { remoteDesc = remote.text("address") }
+            else if remote.text("name") != "" { remoteDesc = remote.text("name") }
+        }
+        proto := r.text("protocol") != "" ? r.text("protocol") : "all"
+        summaryParts.push(proto + ports + " from " + remoteDesc)
+    }
+    return Json {
+        inbound: join(summaryParts, "; "),
+        openPorts: join(open, ", "),
+        adminOpen
+    }
+}
+
+export func listSecurityGroups(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := vpcList(state, http, region, "/security_groups", "security_groups", Json {})
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for g in res.rows("items") {
+            gid := g.text("id")
+            gname := g.text("name")
+            rules := g.rows("rules")
+            a := analyseRules(rules)
+            fields := Json {
+                name: gname,
+                region,
+                vpcId: refId(g.get("vpc")),
+                inboundRules: a.text("inbound"),
+                ruleCount: rules.length,
+                targetCount: g.rows("targets").length,
+                internetOpenPorts: a.text("openPorts"),
+                adminPortsOpen: a.flag("adminOpen"),
+                resourceGroupId: refId(g.get("resource_group")),
+                createdAt: g.text("created_at")
+            }
+            out.push(makeResource(acctId, "security-group", region + "/" + gid, gname, fields, Json { id: gid }, g.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func listFloatingIps(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := vpcList(state, http, region, "/floating_ips", "floating_ips", Json {})
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for f in res.rows("items") {
+            fid := f.text("id")
+            fname := f.text("name")
+            target := f.get("target")
+            fields := Json {
+                name: fname,
+                region,
+                zone: f.get("zone").text("name"),
+                address: f.text("address"),
+                status: f.text("status"),
+                targetName: target.kind() == "object" ? target.text("name") : "",
+                instanceId: instanceIdFromTarget(target),
+                resourceGroupId: refId(f.get("resource_group")),
+                createdAt: f.text("created_at")
+            }
+            out.push(makeResource(acctId, "floating-ip", region + "/" + fid, fname, fields, Json { address: f.text("address"), id: fid }, f.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func listLoadBalancers(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := vpcList(state, http, region, "/load_balancers", "load_balancers", Json {})
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for lb in res.rows("items") {
+            lid := lb.text("id")
+            lname := lb.text("name")
+            var subIds: string[] = []
+            for s in lb.rows("subnets") {
+                if s.text("id") != "" { subIds.push(s.text("id")) }
+            }
+            var fields = Json {
+                name: lname,
+                region,
+                hostname: lb.text("hostname"),
+                profile: lb.get("profile").text("name"),
+                operatingStatus: lb.text("operating_status"),
+                status: lb.text("provisioning_status"),
+                listenerCount: lb.rows("listeners").length,
+                poolCount: lb.rows("pools").length,
+                subnetIds: join(subIds, ", "),
+                resourceGroupId: refId(lb.get("resource_group")),
+                createdAt: lb.text("created_at")
+            }
+            if lb.get("is_public").kind() == "boolean" {
+                fields = fields.set("isPublic", lb.get("is_public"))
+            }
+            out.push(makeResource(acctId, "load-balancer", region + "/" + lid, lname, fields, Json { hostname: lb.text("hostname"), id: lid }, lb.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func listKeysIn(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    return vpcList(state, http, region, "/keys", "keys", Json {})
+}
+
+export func listKeys(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := listKeysIn(state, http, region)
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for k in res.rows("items") {
+            kid := k.text("id")
+            kname := k.text("name")
+            var fields = Json {
+                name: kname,
+                region,
+                "type": k.text("type"),
+                fingerprint: k.text("fingerprint"),
+                resourceGroupId: refId(k.get("resource_group")),
+                createdAt: k.text("created_at")
+            }
+            if k.get("length").kind() == "number" { fields = fields.set("length", k.get("length")) }
+            out.push(makeResource(acctId, "ssh-key", region + "/" + kid, kname, fields, Json { id: kid, fingerprint: k.text("fingerprint") }, k.text("created_at"), "", ""))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Kubernetes Service
+
+export func mapCluster(acctId: string, c: Json) Json {
+    cid := c.text("id")
+    cname := c.text("name")
+    var fields = Json {
+        name: cname,
+        region: c.text("region"),
+        "type": c.text("type"),
+        provider: c.text("provider"),
+        version: c.text("masterKubeVersion"),
+        targetVersion: c.text("targetVersion"),
+        state: c.text("state"),
+        status: c.text("status"),
+        versionEndOfSupport: c.text("versionEOS"),
+        resourceGroupId: c.text("resourceGroup"),
+        createdAt: c.text("createdDate")
+    }
+    if c.get("workerCount").kind() == "number" { fields = fields.set("workerCount", c.get("workerCount")) }
+    return makeResource(acctId, "kubernetes-cluster", cid, cname, fields, Json { masterUrl: c.text("masterURL"), id: cid }, c.text("createdDate"), "", "")
+}
+
+func requireClusterArray(body: Json, path: string) Json {
+    val := !body.present() || body.kind() == "null" ? jsonValue([]) : body
+    return requireListPage(val, vendorName(), path, "")
+}
+
+export func listClusters(state: Dict<Json>, http: HttpHostServices, acctId: string, regionHint: string) Json {
+    vpcRes := ibmGet(state, http, containersBase(), "/v2/vpc/getClusters", Json { provider: "vpc-gen2" })
+    if !vpcRes.flag("ok") { return vpcRes }
+    vpcChecked := requireClusterArray(vpcRes.get("body"), "/v2/vpc/getClusters")
+    if !vpcChecked.flag("ok") { return vpcChecked }
+
+    var classicItems: Json[] = []
+    classicRes := ibmGet(state, http, containersBase(), "/v2/classic/getClusters", Json {})
+    if classicRes.flag("ok") {
+        clChecked := requireClusterArray(classicRes.get("body"), "/v2/classic/getClusters")
+        if !clChecked.flag("ok") { return clChecked }
+        classicItems = clChecked.rows("items")
+    } else if !isPermissionGapStatus(classicRes.num("status")) {
+        return classicRes
+    }
+
+    seen := dict<bool>()
+    var out: Json[] = []
+    for c in vpcChecked.rows("items") {
+        cid := c.text("id")
+        if cid == "" || seen.has(cid) { continue }
+        seen.put(cid, true)
+        if regionHint != "" && c.text("region") != regionHint { continue }
+        out.push(mapCluster(acctId, c))
+    }
+    for c in classicItems {
+        cid := c.text("id")
+        if cid == "" || seen.has(cid) { continue }
+        seen.put(cid, true)
+        if regionHint != "" && c.text("region") != regionHint { continue }
+        out.push(mapCluster(acctId, c))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getCluster(state: Dict<Json>, http: HttpHostServices, acctId: string, id: string) Json {
+    res := ibmGet(state, http, containersBase(), "/v2/getCluster", Json { cluster: id })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, resource: mapCluster(acctId, res.get("body")) }
+}
+
+export func poolsOf(state: Dict<Json>, http: HttpHostServices, acctId: string, clusterId: string) Json {
+    res := ibmGet(state, http, containersBase(), "/v2/getWorkerPools", Json { cluster: clusterId })
+    if !res.flag("ok") { return res }
+    checked := requireClusterArray(res.get("body"), "/v2/getWorkerPools")
+    if !checked.flag("ok") { return checked }
+    var out: Json[] = []
+    for p in checked.rows("items") {
+        pid := p.text("id")
+        pname := p.text("poolName") != "" ? p.text("poolName") : pid
+        zones := p.rows("zones")
+        var total = 0
+        var zoneIds: string[] = []
+        for z in zones {
+            total = total + z.num("workerCount")
+            if z.text("id") != "" { zoneIds.push(z.text("id")) }
+        }
+        var fields = Json {
+            name: pname,
+            clusterId,
+            flavor: p.text("flavor"),
+            zones: join(zoneIds, ", "),
+            operatingSystem: p.text("operatingSystem"),
+            state: p.get("lifecycle").text("actualState")
+        }
+        if p.get("workerCount").kind() == "number" { fields = fields.set("sizePerZone", p.get("workerCount")) }
+        if total > 0 { fields = fields.set("workerCount", jsonValue(total)) }
+        if p.get("autoscaleEnabled").kind() == "boolean" { fields = fields.set("autoscale", p.get("autoscaleEnabled")) }
+        out.push(makeResource(acctId, "worker-pool", clusterId + "/" + pid, pname, fields, Json { id: pid }, "", "kubernetes-cluster", clusterId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listWorkerPools(state: Dict<Json>, http: HttpHostServices, acctId: string, regionHint: string) Json {
+    clRes := listClusters(state, http, acctId, regionHint)
+    if !clRes.flag("ok") { return clRes }
+    var out: Json[] = []
+    for cl in clRes.rows("items") {
+        pRes := poolsOf(state, http, acctId, cl.text("externalId"))
+        if !pRes.flag("ok") {
+            if isPermissionGapStatus(pRes.num("status")) { continue }
+            return pRes
+        }
+        for item in pRes.rows("items") { out.push(item) }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Code Engine
+
+export func mapProject(acctId: string, region: string, p: Json) Json {
+    pid := p.text("id")
+    pname := p.text("name")
+    fields := Json {
+        name: pname,
+        region,
+        status: p.text("status"),
+        resourceGroupId: p.text("resource_group_id"),
+        createdAt: p.text("created_at")
+    }
+    return makeResource(acctId, "code-engine-project", region + "/" + pid, pname, fields, Json { id: pid }, p.text("created_at"), "", "")
+}
+
+export func mapApp(acctId: string, region: string, projectId: string, a: Json) Json {
+    aname := a.text("name")
+    var fields = Json {
+        name: aname,
+        region,
+        projectId,
+        image: a.text("image_reference"),
+        cpu: a.text("scale_cpu_limit"),
+        memory: a.text("scale_memory_limit"),
+        status: a.text("status"),
+        createdAt: a.text("created_at")
+    }
+    if a.get("image_port").kind() == "number" { fields = fields.set("port", a.get("image_port")) }
+    if a.get("scale_min_instances").kind() == "number" { fields = fields.set("minInstances", a.get("scale_min_instances")) }
+    if a.get("scale_max_instances").kind() == "number" { fields = fields.set("maxInstances", a.get("scale_max_instances")) }
+    return makeResource(
+        acctId,
+        "code-engine-app",
+        region + "/" + projectId + "/" + aname,
+        aname,
+        fields,
+        Json { url: a.text("endpoint"), internalUrl: a.text("endpoint_internal") },
+        a.text("created_at"),
+        "code-engine-project",
+        region + "/" + projectId
+    )
+}
+
+func ceRegionsFor(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    regionHint: string
+) Json {
+    regRes := vpcRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    var kept: string[] = []
+    for rVal in regRes.rows("regions") {
+        r := rVal.asText()
+        if isCodeEngineRegion(r) { kept.push(r) }
+    }
+    return Json { ok: true, regions: kept }
+}
+
+export func listProjects(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := ceRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        res := ceList(state, http, region, "/projects", "/projects", "projects")
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = res
+                continue
+            }
+            return res
+        }
+        for p in res.rows("items") {
+            out.push(mapProject(acctId, region, p))
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+export func listApps(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    acctId: string,
+    regionHint: string
+) Json {
+    regRes := ceRegionsFor(state, invCache, http, homeRegion, configured, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    regions := regRes.rows("regions")
+    var out: Json[] = []
+    var refusedCount = 0
+    var lastRefused = Json {}
+    for rVal in regions {
+        region := rVal.asText()
+        pRes := ceList(state, http, region, "/projects", "/projects", "projects")
+        if !pRes.flag("ok") {
+            if isPermissionGapStatus(pRes.num("status")) {
+                refusedCount = refusedCount + 1
+                lastRefused = pRes
+                continue
+            }
+            return pRes
+        }
+        for p in pRes.rows("items") {
+            pid := p.text("id")
+            aRes := ceList(state, http, region, "/projects/" + pathEncode(pid) + "/apps", "/projects/{project_id}/apps", "apps")
+            if !aRes.flag("ok") { return aRes }
+            for a in aRes.rows("items") {
+                out.push(mapApp(acctId, region, pid, a))
+            }
+        }
+    }
+    if regions.length > 0 && refusedCount == regions.length { return lastRefused }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Resource Controller (service instances, databases, COS)
+
+export func fetchResourceInstances(state: Dict<Json>, http: HttpHostServices) Json {
+    path := "/v2/resource_instances"
+    var out: Json[] = []
+    var pageUrl = resourceControllerBase() + path
+    var res = ibmGet(state, http, resourceControllerBase(), path, Json { limit: 100 })
+    var page = 1
+    for {
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, "resources")
+        if !checked.flag("ok") { return checked }
+        for item in checked.rows("items") { out.push(item) }
+        nextUrl := body.text("next_url")
+        if nextUrl == "" { return Json { ok: true, items: out } }
+        if page == maxListPages() {
+            errVal := listTruncatedError(vendorName(), path, out.length, maxListPages(), 0)
+            return Json { ok: false, error: errVal.errorMessage() }
+        }
+        followed := followableLink(nextUrl, pageUrl, vendorName(), path, [])
+        if !followed.flag("ok") { return followed }
+        pageUrl = followed.text("url")
+        res = ibmFollowLink(state, http, pageUrl)
+        page = page + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+export func isDatabaseService(service: string) bool {
+    return len(service) >= 14 && substring(service, 0, 14) == "databases-for-" || service == "messages-for-rabbitmq"
+}
+
+func isDedicatedService(service: string) bool {
+    return isDatabaseService(service) || service == "containers-kubernetes" || service == "codeengine" || service == "is"
+}
+
+export func mapServiceInstance(acctId: string, r: Json) Json {
+    crn := r.text("crn") != "" ? r.text("crn") : r.text("id")
+    rname := r.text("name")
+    fields := Json {
+        name: rname,
+        service: crnService(crn),
+        plan: r.text("resource_plan_id"),
+        region: r.text("region_id"),
+        guid: r.text("guid"),
+        state: r.text("state"),
+        resourceGroupId: r.text("resource_group_id"),
+        createdAt: r.text("created_at")
+    }
+    return makeResource(acctId, "service-instance", crn, rname, fields, Json { dashboardUrl: r.text("dashboard_url"), id: crn }, r.text("created_at"), "", "")
+}
+
+export func listServiceInstances(state: Dict<Json>, http: HttpHostServices, acctId: string) Json {
+    res := fetchResourceInstances(state, http)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.rows("items") {
+        crn := r.text("crn") != "" ? r.text("crn") : r.text("id")
+        if !isDedicatedService(crnService(crn)) {
+            out.push(mapServiceInstance(acctId, r))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func databaseResource(state: Dict<Json>, http: HttpHostServices, acctId: string, r: Json) Json {
+    crn := r.text("crn") != "" ? r.text("crn") : r.text("id")
+    region := r.text("region_id") != "" ? r.text("region_id") : defaultRegion()
+    var version = ""
+    var member = Json {}
+    dbBaseRes := databasesBase(region)
+    if dbBaseRes.flag("ok") {
+        dbBase := dbBaseRes.text("url")
+        infoRes := ibmGet(state, http, dbBase, "/deployments/" + pathEncode(crn), Json {})
+        if infoRes.flag("ok") {
+            version = infoRes.get("body").get("deployment").text("version")
+        }
+        grpRes := ibmGet(state, http, dbBase, "/deployments/" + pathEncode(crn) + "/groups", Json {})
+        if grpRes.flag("ok") {
+            groups := grpRes.get("body").rows("groups")
+            for g in groups {
+                if g.text("id") == "member" {
+                    member = g
+                    break
+                }
+            }
+            if member.kind() != "object" && groups.length > 0 {
+                member = groups[0]
+            }
+        }
+    }
+    var fields = Json {
+        name: r.text("name"),
+        region,
+        service: crnService(crn),
+        version,
+        plan: r.text("resource_plan_id"),
+        state: r.text("state"),
+        resourceGroupId: r.text("resource_group_id"),
+        createdAt: r.text("created_at")
+    }
+    if member.kind() == "object" {
+        if member.get("members").get("allocation_count").kind() == "number" {
+            fields = fields.set("members", member.get("members").get("allocation_count"))
+        }
+        if member.get("memory").get("allocation_mb").kind() == "number" {
+            fields = fields.set("memoryMb", member.get("memory").get("allocation_mb"))
+        }
+        if member.get("disk").get("allocation_mb").kind() == "number" {
+            fields = fields.set("diskMb", member.get("disk").get("allocation_mb"))
+        }
+        if member.get("cpu").get("allocation_count").kind() == "number" {
+            fields = fields.set("cpu", member.get("cpu").get("allocation_count"))
+        }
+    }
+    return makeResource(acctId, "database", crn, r.text("name"), fields, Json { id: crn }, r.text("created_at"), "", "")
+}
+
+export func listDatabases(state: Dict<Json>, http: HttpHostServices, acctId: string, regionHint: string) Json {
+    res := fetchResourceInstances(state, http)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.rows("items") {
+        crn := r.text("crn") != "" ? r.text("crn") : r.text("id")
+        if !isDatabaseService(crnService(crn)) { continue }
+        if regionHint != "" && r.text("region_id") != regionHint { continue }
+        out.push(databaseResource(state, http, acctId, r))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// COS buckets
+
+export func xmlValue(xml: string, tag: string) string {
+    matches := findMatches("<" + tag + ">([\\s\\S]*?)</" + tag + ">", "", xml).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? parts[1].asText() : ""
+}
+
+export func parseBucketList(xml: string) Json[] {
+    var out: Json[] = []
+    for m in findMatches("<Bucket>([\\s\\S]*?)</Bucket>", "", xml).list() {
+        parts := m.list()
+        if parts.length < 2 { continue }
+        block := parts[1].asText()
+        loc := parseLocationConstraint(xmlValue(block, "LocationConstraint"))
+        out.push(Json {
+            name: xmlValue(block, "Name"),
+            created: xmlValue(block, "CreationDate"),
+            location: loc.text("location"),
+            storageClass: loc.text("storageClass")
+        })
+    }
+    return out
+}
+
+export func listBuckets(state: Dict<Json>, http: HttpHostServices, acctId: string) Json {
+    res := fetchResourceInstances(state, http)
+    if !res.flag("ok") { return res }
+    var buckets: Json[] = []
+    for inst in res.rows("items") {
+        crn := inst.text("crn") != "" ? inst.text("crn") : inst.text("id")
+        guid := inst.text("guid")
+        if crnService(crn) != "cloud-object-storage" || guid == "" { continue }
+        xmlRes := ibmRequestXml(
+            state,
+            http,
+            "https://" + cosEndpoint("us") + "/?extended",
+            "GET",
+            Json {},
+            Json { "ibm-service-instance-id": guid, accept: "application/xml" },
+            "",
+            false
+        )
+        if !xmlRes.flag("ok") { return xmlRes }
+        xml := xmlRes.text("rawBody")
+        if !contains(xml, "<ListAllMyBucketsResult") {
+            errVal := listPageError(vendorName(), "/?extended", "ListAllMyBucketsResult", jsonValue(null), jsonValue(xml))
+            return Json { ok: false, error: errVal.errorMessage() }
+        }
+        parsed := parseBucketList(xml)
+        if xmlValue(xml, "IsTruncated") == "true" {
+            errVal := listTruncatedError(vendorName(), "/?extended", parsed.length, 0, 0)
+            return Json { ok: false, error: errVal.errorMessage() }
+        }
+        for b in parsed {
+            buckets.push(b.set("instance", jsonValue(guid)))
+        }
+    }
+    var out: Json[] = []
+    for b in buckets {
+        bname := b.text("name")
+        loc := b.text("location")
+        cfgRes := ibmGet(state, http, cosConfigBase(), "/b/" + pathEncode(bname), Json {})
+        cfg := cfgRes.flag("ok") ? cfgRes.get("body") : Json {}
+        var fields = Json {
+            name: bname,
+            location: loc,
+            storageClass: b.text("storageClass"),
+            serviceInstanceId: b.text("instance"),
+            createdAt: b.text("created")
+        }
+        if cfg.kind() == "object" {
+            if cfg.get("object_count").kind() == "number" {
+                fields = fields.set("objectCount", cfg.get("object_count"))
+            }
+            if cfg.get("bytes_used").kind() == "number" {
+                gb := round((cfg.num("bytes_used") / pow(1024, 3)) * 100) / 100
+                fields = fields.set("storageGb", jsonValue(gb))
+            }
+        }
+        out.push(makeResource(acctId, "cos-bucket", loc + "/" + bname, bname, fields, Json { name: bname, endpoint: cosEndpoint(loc) }, b.text("created"), "", ""))
+    }
+    return Json { ok: true, items: out }
+}

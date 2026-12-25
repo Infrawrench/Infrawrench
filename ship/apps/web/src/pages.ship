@@ -1,0 +1,35 @@
+import { matchPath, pathWithoutQuery, routeParam } from "std/router"
+
+// The pages that stand on their own, without a workspace around them.
+
+export struct Page {
+    // Empty for an address of the workspace.
+    name: string
+    // The invitation, shared terminal or status page in the address.
+    key: string
+}
+
+export func pageAt(address: string) Page {
+    path := pathWithoutQuery(address)
+    for name in ["onboarding", "claim", "link-agents", "admin"] {
+        if path == "/" + name || path == "/" + name + "/" { return Page { name, key: "" } }
+    }
+    for pattern in ["/invite/:key", "/share/:key", "/status/:key"] {
+        if matchPath(pattern, path) { return Page { name: pattern.slice(1, pattern.length - 5), key: routeParam(pattern, path, "key") } }
+    }
+    return Page { name: "", key: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func only_these_addresses_leave_the_workspace_out() {
+        assertEq(pageAt("/claim?code=ABCD-1234").name, "claim")
+        invite := pageAt("/invite/a%2Fb?x=1")
+        assertEq(invite.name + " " + invite.key, "invite a/b")
+        assertEq(pageAt("/status/rf-s1").key, "rf-s1")
+        for address in ["/home", "/org/o/status/x", "/status-pages", "/invite", "/administrators"] { assertEq(pageAt(address).name, "") }
+    }
+}

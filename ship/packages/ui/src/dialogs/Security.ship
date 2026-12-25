@@ -1,0 +1,93 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { RevokePrincipal } from "../components/accessReview/Editor"
+import { RevertDialog } from "../components/changes/Editor"
+import { ComplianceDialog } from "../components/compliance/Editor"
+import { ImportPlan } from "../components/iac/Editor"
+import { JitDecision } from "../components/jit/Editor"
+import { OffboardingDialog } from "../components/offboarding/Editor"
+import { Workspace } from "../state/Workspace"
+
+export func SecurityDialogHost(app: Workspace, kind: string, dialogId: string) {
+    if kind == "changes" && app.session.orgId != "" {
+        return (
+            <RevertDialog updated={() => { if app.dialog.instance == dialogId { app.tools.panelRevision = app.tools.panelRevision + 1 } }} org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                write={hasOrgPermission(app.session.grants,"resources:write")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "iac" && app.session.orgId != "" {
+        return (
+            <ImportPlan org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                finish={() => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                }} />
+        )
+    }
+    if kind == "compliance" && app.session.orgId != "" {
+        return (
+            <ComplianceDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                 changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "access-review" && app.session.orgId != "" {
+        return (
+            <RevokePrincipal org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                 changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "jit-access" && app.session.orgId != "" {
+        return (
+            <JitDecision org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                 changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "offboarding" && app.session.orgId != "" {
+        return (
+            <OffboardingDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                 changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(response: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if response != "" { app.tools.checklistUpdate = response }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}

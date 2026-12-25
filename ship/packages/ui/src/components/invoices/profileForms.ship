@@ -1,0 +1,66 @@
+import { jsonValue } from "std/json"
+import { map } from "std/collections"
+import { join, replace, words, trim, substring, toUpper, padStart } from "std/str"
+import { now } from "std/time"
+import { parseNumber } from "std/math"
+import { strings, nullable } from "../records"
+import { utcDate } from "../dates"
+import { profileProblem } from "./profileChecks"
+
+func blankBank() Json {
+    return Json {
+        accountName: null, bankName: null, iban: null, bic: null,
+        accountNumber: null, routingNumber: null, instructions: null
+    }
+}
+
+export func invoiceExample(prefix: string, year: bool, start: string) string {
+    return prefix + "-" + (year ? substring(utcDate(now()),0,4) + "-" : "") + padStart(start,4,"0")
+}
+
+export func profileDraft(profile: Json) Json {
+    return Json {
+        name: profile.text("name"), legalName: profile.text("legalName"), address: profile.text("address"),
+        taxId: profile.text("taxId"), poNumber: profile.text("poNumber"),
+        toEmails: join(strings(profile.rows("toEmails")),", "), ccEmails: join(strings(profile.rows("ccEmails")),", "),
+        currency: profile.text("currency"), terms: profile.text("paymentTermsDays"),
+        prefix: profile.get("numberPrefix").present() ? profile.text("numberPrefix") : "INV",
+        includeYear: !profile.get("numberIncludesYear").present() || profile.flag("numberIncludesYear"),
+        start: profile.get("numberStart").present() ? profile.text("numberStart") : "1",
+        taxRates: map(profile.rows("taxRates"),(tax: Json) => Json { name: tax.get("name"), rate: tax.text("rate") }),
+        bank: profile.get("bank").present() ? profile.get("bank") : blankBank(),
+        footer: profile.text("footer"), logo: profile.text("logo")
+    }
+}
+
+func emails(text: string) string[] {
+    return words(replace(replace(text,";"," "),","," "))
+}
+
+func optionalText(field: string) Json {
+    return field == "" ? jsonValue(null) : jsonValue(field)
+}
+
+export func checkProfile(input: Json) Json {
+    draft := input.get("draft")
+    var bank = blankBank()
+    for field in bank.keys() { bank = bank.set(field,optionalText(draft.get("bank").text(field))) }
+    terms := trim(draft.text("terms"))
+    rates := map(draft.rows("taxRates"),(tax: Json) => Json { name: tax.get("name"), rate: parseNumber(tax.text("rate")) })
+    prefix := trim(draft.text("prefix"))
+    start := parseNumber(draft.text("start"))
+    var body = Json {
+        name: draft.get("name"), legalName: optionalText(draft.text("legalName")), address: optionalText(draft.text("address")),
+        taxId: optionalText(draft.text("taxId")), poNumber: optionalText(draft.text("poNumber")),
+        toEmails: emails(draft.text("toEmails")), ccEmails: emails(draft.text("ccEmails")),
+        currency: nullable(toUpper(draft.text("currency"))),
+        paymentTermsDays: terms == "" ? jsonValue(null) : jsonValue(parseNumber(terms)),
+        numberPrefix: prefix, numberIncludesYear: draft.flag("includeYear"), numberStart: start, taxRates: rates, bank,
+        footer: optionalText(draft.text("footer")), logo: optionalText(draft.text("logo"))
+    }
+    issue := profileProblem(draft,body)
+    if issue != "" { return Json { error: issue } }
+    // Omit an unchanged logo. An explicit null tells the server to clear it.
+    if input.text("id") != "" && input.text("original") == body.text("logo") { body = body.dropKey("logo") }
+    return Json { body, example: invoiceExample(prefix,draft.flag("includeYear"),"" + start) }
+}

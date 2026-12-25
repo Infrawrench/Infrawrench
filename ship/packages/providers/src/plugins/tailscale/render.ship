@@ -1,0 +1,602 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join } from "std/str"
+import { fixed } from "std/math"
+import { includes, sorted } from "std/collections"
+import { labeledFieldItems } from "@infrawrench/ship-plugin-base"
+import { flowMetricsDefaultRangeMs } from "./network_flows"
+
+func adminConsoleUrl() string {
+    return "https://login.tailscale.com/admin"
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func parseOutputJson(resource: Json, key: string, fallback: Json) Json {
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return fallback }
+    raw := outputs.text(key)
+    if raw == "" { return fallback }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : fallback
+}
+
+func fieldListNode(resource: Json, resourceTypes: Json[], omit: string[]) Json {
+    fields := resource.get("fields")
+    var filtered = Json {}
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            if includes(omit, key) { continue }
+            val := fields.get(key)
+            if val.kind() == "boolean" {
+                filtered = filtered.set(key, jsonValue(val.asBool() ? "Yes" : "No"))
+            } else {
+                filtered = filtered.set(key, val)
+            }
+        }
+    }
+    return Json {
+        kind: "key-value-list",
+        items: labeledFieldItems(filtered, resourceTypes, resource.text("resourceTypeId"))
+    }
+}
+
+func fieldListOnlyNode(resource: Json, resourceTypes: Json[], keep: string[]) Json {
+    fields := resource.get("fields")
+    var filtered = Json {}
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            if !includes(keep, key) { continue }
+            val := fields.get(key)
+            if val.kind() == "boolean" {
+                filtered = filtered.set(key, jsonValue(val.asBool() ? "Yes" : "No"))
+            } else {
+                filtered = filtered.set(key, val)
+            }
+        }
+    }
+    return Json {
+        kind: "key-value-list",
+        items: labeledFieldItems(filtered, resourceTypes, resource.text("resourceTypeId"))
+    }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func makeDot(status: string, label: string) Json {
+    var d = Json { kind: "status-dot", status }
+    if label != "" { d = d.set("label", jsonValue(label)) }
+    return d
+}
+
+export func sidebarStatus(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fObj := resource.get("fields")
+    if rtId == "device" {
+        if !fObj.flag("authorized") { return makeDot("degraded", "Awaiting approval") }
+        return fObj.flag("connected") ? makeDot("healthy", "Connected") : makeDot("unknown", "Offline")
+    }
+    if rtId == "user" {
+        st := fObj.text("status")
+        if st == "suspended" { return makeDot("degraded", "Suspended") }
+        if st == "needs-approval" { return makeDot("provisioning", "Needs approval") }
+        if st == "over-billing-limit" { return makeDot("error", "Over billing limit") }
+        return fObj.flag("currentlyConnected") ? makeDot("healthy", "Connected") : makeDot("info", st != "" ? st : "Idle")
+    }
+    if rtId == "key" {
+        return (fObj.text("revoked") != "" || fObj.flag("invalid")) ? makeDot("degraded", "Revoked or expired") : makeDot("healthy", "Active")
+    }
+    if rtId == "posture-integration" {
+        return fObj.text("syncError") != "" ? makeDot("error", "Sync failing") : makeDot("healthy", "Syncing")
+    }
+    if rtId == "user-invite" {
+        return makeDot("provisioning", "Pending")
+    }
+    return makeDot("info", "")
+}
+
+func renderTailnet(resource: Json, resourceTypes: Json[]) Json {
+    streams := parseOutputJson(resource, "__streams__", jsonValue([])).list()
+    dnsKeys := ["magicDNS", "overrideLocalDNS", "nameservers", "searchPaths", "splitDNS"]
+    contactKeys := ["accountContact", "securityContact", "supportContact"]
+    nonSettings := [
+        "magicDNS", "overrideLocalDNS", "nameservers", "searchPaths", "splitDNS",
+        "accountContact", "securityContact", "supportContact"
+    ]
+
+    var sections: Json[] = [
+        makeSection("Settings", [fieldListNode(resource, resourceTypes, nonSettings)]),
+        makeSection("DNS", [fieldListOnlyNode(resource, resourceTypes, dnsKeys)]),
+        makeSection("Contacts", [fieldListOnlyNode(resource, resourceTypes, contactKeys)])
+    ]
+
+    var streamRows: Json[] = []
+    for s in streams {
+        cfg := s.get("config")
+        if cfg.kind() != "object" || cfg.text("destinationType") == "" { continue }
+        st := s.get("status")
+        var destParts: string[] = [cfg.text("destinationType")]
+        target := cfg.text("url") != "" ? cfg.text("url") : cfg.text("s3Bucket")
+        if target != "" { destParts.push(target) }
+        sentText := st.kind() == "object" && st.get("numEntriesSent").present() ? st.text("numEntriesSent") : ""
+        failedText := st.kind() == "object" && st.get("numFailedRequests").present() ? st.text("numFailedRequests") : ""
+        streamRows.push(Json {
+            cells: Json {
+                log: s.text("logType"),
+                destination: join(destParts, " · "),
+                lastActivity: st.kind() == "object" ? st.text("lastActivity") : "",
+                sent: sentText,
+                failed: failedText,
+                "error": st.kind() == "object" ? st.text("lastError") : ""
+            }
+        })
+    }
+
+    if streamRows.length > 0 {
+        sections.push(makeSection("Log streaming", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "log", label: "Logs" },
+                    Json { key: "destination", label: "Destination" },
+                    Json { key: "lastActivity", label: "Last upload" },
+                    Json { key: "sent", label: "Entries sent" },
+                    Json { key: "failed", label: "Failed requests" },
+                    Json { key: "error", label: "Last error" }
+                ],
+                rows: streamRows
+            }
+        ]))
+    } else {
+        sections.push(makeSection("Log streaming", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "No log streams are configured, or this token cannot read them."
+            }
+        ]))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Tailnet",
+        status: sidebarStatus(resource),
+        sections,
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Open admin console",
+                action: Json { "type": "open-url", url: adminConsoleUrl() + "/settings/general" }
+            }
+        ],
+        logs: Json { defaultTailLines: 200 },
+        metricsCapability: Json { defaultTimeRangeMs: flowMetricsDefaultRangeMs() }
+    }
+}
+
+func renderDevice(resource: Json, resourceTypes: Json[]) Json {
+    attributes := parseOutputJson(resource, "__attributes__", Json {})
+    connectivity := parseOutputJson(resource, "__connectivity__", Json {})
+
+    var sections: Json[] = [
+        makeSection("Device", [
+            fieldListNode(resource, resourceTypes, []),
+            Json {
+                kind: "text",
+                content: "Connect using the Tailscale IP from a machine on this tailnet. Infrawrench Cloud needs a network path to the tailnet; adding an API account alone does not provide one."
+            }
+        ])
+    ]
+
+    latencyObj := connectivity.kind() == "object" ? connectivity.get("latency") : jsonValue(null)
+    if latencyObj.kind() == "object" && latencyObj.keys().length > 0 {
+        var entries: Json[] = []
+        for region in latencyObj.keys() {
+            l := latencyObj.get(region)
+            hasMs := l.kind() == "object" && l.get("latencyMs").kind() == "number"
+            entries.push(Json {
+                region,
+                hasMs,
+                ms: hasMs ? l.num("latencyMs") : 1000000000,
+                preferred: l.kind() == "object" ? l.flag("preferred") : false
+            })
+        }
+        ordered := sorted(entries, (a: Json, b: Json) => a.num("ms") - b.num("ms"))
+        var latRows: Json[] = []
+        for entry in ordered {
+            latRows.push(Json {
+                cells: Json {
+                    region: entry.text("region"),
+                    latency: entry.flag("hasMs") ? fixed(entry.num("ms"), 1) + " ms" : "",
+                    preferred: entry.flag("preferred") ? "Yes" : ""
+                }
+            })
+        }
+        var latChildren: Json[] = [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "region", label: "Region" },
+                    Json { key: "latency", label: "Latency", width: "narrow" },
+                    Json { key: "preferred", label: "Preferred", width: "narrow" }
+                ],
+                rows: latRows
+            }
+        ]
+        endpoints := connectivity.rows("endpoints")
+        if endpoints.length > 0 {
+            var epList: string[] = []
+            for ep in endpoints { epList.push(ep.asText()) }
+            latChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "Endpoints: " + join(epList, ", ")
+            })
+        }
+        sections.push(makeSection("DERP latency", latChildren))
+    }
+
+    if attributes.kind() == "object" && attributes.keys().length > 0 {
+        var attrRows: Json[] = []
+        for key in attributes.keys() {
+            val := attributes.get(key)
+            valStr := val.kind() == "string" ? val.asText() : val.encode()
+            attrRows.push(Json {
+                cells: Json { key, value: valStr }
+            })
+        }
+        sections.push(makeSection("Posture attributes", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "key", label: "Attribute", mono: true },
+                    Json { key: "value", label: "Value" }
+                ],
+                rows: attrRows
+            }
+        ]))
+    }
+
+    authorized := resource.get("fields").flag("authorized")
+    var authAction = Json {}
+    if authorized {
+        authAction = Json {
+            kind: "action",
+            label: "Revoke approval",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "deauthorize",
+                confirmMessage: "Revoke this device's approval? It is disconnected from the tailnet until approved again.",
+                successMessage: "Device approval revoked."
+            }
+        }
+    } else {
+        authAction = Json {
+            kind: "action",
+            label: "Approve device",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "approve",
+                confirmMessage: "Approve this device to connect to your tailnet?",
+                successMessage: "Device approved."
+            }
+        }
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.get("fields").text("name"),
+        status: sidebarStatus(resource),
+        sections,
+        headerActions: [
+            refreshAction(),
+            authAction,
+            Json {
+                kind: "action",
+                label: "Expire device key",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "expire",
+                    destructive: true,
+                    confirmMessage: "Expire this device's key? It will need to authenticate again.",
+                    successMessage: "Device key expired."
+                }
+            }
+        ],
+        logs: Json { defaultTailLines: 200 },
+        metricsCapability: Json { defaultTimeRangeMs: flowMetricsDefaultRangeMs() }
+    }
+}
+
+func renderUser(resource: Json, resourceTypes: Json[]) Json {
+    st := resource.get("fields").text("status")
+    var actions: Json[] = [refreshAction()]
+    if st == "needs-approval" {
+        actions.push(Json {
+            kind: "action",
+            label: "Approve",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "approve",
+                successMessage: "User approved."
+            }
+        })
+    }
+    if st == "suspended" {
+        actions.push(Json {
+            kind: "action",
+            label: "Restore",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "restore",
+                successMessage: "User restored."
+            }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Suspend",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "suspend",
+                confirmMessage: "Suspend this user? Their devices lose access to the tailnet until they are restored.",
+                successMessage: "User suspended."
+            }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.get("fields").text("loginName"),
+        status: sidebarStatus(resource),
+        sections: [
+            makeSection("User", [
+                fieldListNode(resource, resourceTypes, []),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Deleting a user also removes every device they own."
+                }
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderService(resource: Json, resourceTypes: Json[]) Json {
+    hosts := parseOutputJson(resource, "__hosts__", jsonValue([])).list()
+    var pendingOpts: Json[] = []
+    var approvedOpts: Json[] = []
+    var hostRows: Json[] = []
+
+    for h in hosts {
+        nodeId := h.text("stableNodeID")
+        label := h.text("hostname") != "" ? h.text("hostname") : nodeId
+        approval := h.text("approvalLevel")
+        if approval == "not-approved" {
+            pendingOpts.push(Json { id: nodeId, label })
+        } else if approval != "" {
+            approvedOpts.push(Json { id: nodeId, label })
+        }
+        hostRows.push(Json {
+            cells: Json {
+                device: label,
+                approval,
+                configured: h.text("configured")
+            }
+        })
+    }
+
+    var actions: Json[] = [refreshAction()]
+    if pendingOpts.length > 0 {
+        actions.push(Json {
+            kind: "action",
+            label: "Approve host…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "approve-host",
+                title: "Approve a host for this Service",
+                fields: [
+                    Json {
+                        key: "deviceId",
+                        label: "Device",
+                        kind: "select",
+                        required: true,
+                        options: pendingOpts,
+                        defaultValue: pendingOpts[0].text("id")
+                    }
+                ],
+                submitLabel: "Approve"
+            }
+        })
+    }
+    if approvedOpts.length > 0 {
+        actions.push(Json {
+            kind: "action",
+            label: "Withdraw host…",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "revoke-host",
+                title: "Withdraw a host's approval",
+                description: "The device stops receiving this Service's traffic.",
+                fields: [
+                    Json {
+                        key: "deviceId",
+                        label: "Device",
+                        kind: "select",
+                        required: true,
+                        options: approvedOpts,
+                        defaultValue: approvedOpts[0].text("id")
+                    }
+                ],
+                submitLabel: "Withdraw",
+                danger: true
+            }
+        })
+    }
+
+    var hostChildren: Json[] = []
+    if hostRows.length > 0 {
+        hostChildren = [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "device", label: "Device" },
+                    Json { key: "approval", label: "Approval" },
+                    Json { key: "configured", label: "Configured" }
+                ],
+                rows: hostRows
+            }
+        ]
+    } else {
+        hostChildren = [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "No device advertises this Service yet. Run `tailscale serve --service=<name>` on a tagged host to add one."
+            }
+        ]
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.get("fields").text("name"),
+        status: sidebarStatus(resource),
+        sections: [
+            makeSection("Service", [fieldListNode(resource, resourceTypes, [])]),
+            makeSection("Hosts", hostChildren)
+        ],
+        headerActions: actions
+    }
+}
+
+export func renderTailscaleDetail(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    fObj := resource.get("fields")
+
+    if rtId == "tailnet" { return renderTailnet(resource, resourceTypes) }
+    if rtId == "device" { return renderDevice(resource, resourceTypes) }
+    if rtId == "user" { return renderUser(resource, resourceTypes) }
+    if rtId == "service" { return renderService(resource, resourceTypes) }
+
+    if rtId == "user-invite" {
+        var actions: Json[] = [refreshAction()]
+        if fObj.text("email") != "" {
+            actions.push(Json {
+                kind: "action",
+                label: "Resend email",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "resend",
+                    successMessage: "Invite email resent."
+                }
+            })
+        }
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Invite · " + fObj.text("role"),
+            status: sidebarStatus(resource),
+            sections: [
+                makeSection("Invite", [
+                    fieldListNode(resource, resourceTypes, []),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "The invite link is the sensitive inviteUrl output. Deleting the invite stops the link working."
+                    }
+                ])
+            ],
+            headerActions: actions
+        }
+    }
+
+    if rtId == "key" {
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: fObj.text("keyType") + " key",
+            status: sidebarStatus(resource),
+            sections: [
+                makeSection("Key", [
+                    fieldListNode(resource, resourceTypes, []),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Tailscale shows a key's secret only when it is created. Deleting a key revokes it; devices already joined with it stay connected."
+                    }
+                ])
+            ],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "webhook" {
+        var evRows: Json[] = []
+        for ev in split(fObj.text("subscriptions"), ",") {
+            t := trim(ev)
+            if t != "" {
+                evRows.push(Json { cells: Json { event: t } })
+            }
+        }
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Webhook",
+            status: sidebarStatus(resource),
+            sections: [
+                makeSection("Webhook", [fieldListNode(resource, resourceTypes, ["subscriptions"])]),
+                makeSection("Events", [
+                    Json {
+                        kind: "table",
+                        columns: [Json { key: "event", label: "Event", mono: true }],
+                        rows: evRows
+                    }
+                ])
+            ],
+            headerActions: [
+                refreshAction(),
+                Json {
+                    kind: "action",
+                    label: "Send test event",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "test",
+                        successMessage: "Test event queued."
+                    }
+                }
+            ]
+        }
+    }
+
+    if rtId == "posture-integration" {
+        var children: Json[] = [fieldListNode(resource, resourceTypes, [])]
+        if fObj.text("syncError") != "" {
+            children.push(Json {
+                kind: "text",
+                content: "Last sync failed: " + fObj.text("syncError")
+            })
+        }
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: "Device posture integration",
+            status: sidebarStatus(resource),
+            sections: [makeSection("Integration", children)],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        status: sidebarStatus(resource),
+        sections: [makeSection("Resource", [fieldListNode(resource, resourceTypes, [])])],
+        headerActions: [refreshAction()]
+    }
+}

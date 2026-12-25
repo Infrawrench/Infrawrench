@@ -1,0 +1,32 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func crdbStatusPageUrl() string {
+    return "https://status.cockroachlabs.cloud"
+}
+
+export func mapCrdbComponent(name: string) Json {
+    trimmed := trim(name)
+    providerWide := [
+        "Cloud Console",
+        "User Authentication",
+        "Shared Services",
+        "CockroachDB Cloud"
+    ]
+    if includes(providerWide, trimmed) {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    if testPattern("CockroachDB|Continuum", "i", trimmed) {
+        return Json { services: [trimmed], resourceTypes: ["crdb-cluster"] }
+    }
+    if testPattern("Telemetry|Metrics", "i", trimmed) {
+        return Json { services: [trimmed], resourceTypes: ["crdb-metric-export", "crdb-log-export"] }
+    }
+    return Json { services: [trimmed] }
+}
+
+export func parseCrdbStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, crdbStatusPageUrl(), mapCrdbComponent)
+}

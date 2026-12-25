@@ -1,0 +1,37 @@
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { editedInput, targetOptions } from "./inputs"
+import { orgRequest } from "../organization"
+
+export func estimatePath(id: string) string {
+    return id == "" ? "/migration-estimates" : "/migration-estimates/" + encodeUrlComponent(id)
+}
+
+export func estimateLocation(id: string) string {
+    return id == "" ? "/migration-estimates" : "/migration-estimates?estimate=" + encodeUrlComponent(id)
+}
+
+export func estimateTargets(org: string, token: string) string {
+    return targetOptions(orgRequest(org,token,"GET","/migration-estimates/targets",""))
+}
+
+export func estimateChange(field: string, value: string, id: string) string {
+    return "{\"field\":" + jsonQuote(field) + ",\"value\":" + jsonQuote(value) + ",\"resourceId\":" + jsonQuote(id) + "}"
+}
+
+export func saveEstimate(org: string, token: string, saved: string, change: string) string {
+    next := editedInput(saved,change)
+    if jsonField(next,"error") != "" { return next }
+    return orgRequest(org,token,"PUT",estimatePath(jsonField(saved,"id")),next)
+}
+
+export func serviceSource(id: string, name: string) string {
+    return "{\"label\":" + jsonQuote(name) + ",\"source\":{\"kind\":\"service\",\"serviceId\":" + jsonQuote(id) + "}}"
+}
+
+export func estimateDialog(mode: string, saved: string, result: string) string {
+    initial := jsonSet("{}","saved",saved)
+    if mode != "scenario" { return initial }
+    hint := jsonField(result,"name") + " on " + jsonField(result,"provider")
+    return jsonSet(jsonSet(initial,"hint",jsonQuote(hint)),"scenario",jsonQuote(jsonField(result,"scenario")))
+}

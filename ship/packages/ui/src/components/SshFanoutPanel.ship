@@ -1,0 +1,201 @@
+import { runOnHosts } from "@infrawrench/ship-providers/ssh/fanout"
+import { session } from "std/session"
+import { readJson, jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { trim } from "std/str"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { filterHosts, selectedHosts, toggleHosts, requiresKey, hostCount, hostSummary, fanoutPayload, loadFanout, processFanout, cloudFanout } from "./fanout/model"
+import { HostFilter, HostList, TrustPrompt } from "./fanout/Hosts"
+import { CommandBar } from "./fanout/Snippets"
+import { FanoutResults } from "./fanout/Results"
+
+export func SshFanoutPanel(org: string, token: string, desktop: bool, workspace: number, revision: number) {
+    var source = ""
+    var generation = 0
+    var view = ""
+    var keys = ""
+    var search = ""
+    var plugin = ""
+    var kind = ""
+    var tag = ""
+    var selected: string[] = []
+    var command = ""
+    var key = ""
+    var username = ""
+    var phase = "compose"
+    var preview = ""
+    var results = ""
+    var issue = ""
+    var freeze = ""
+    var question = ""
+    var answer = ""
+    var runId = 0
+
+    scope := "" + workspace + "/" + org + "/" + revision
+    if source != scope {
+        source = scope
+        generation = generation + 1
+        view = ""
+        keys = ""
+        search = ""
+        plugin = ""
+        kind = ""
+        tag = ""
+        selected = []
+        command = ""
+        key = ""
+        username = ""
+        phase = "compose"
+        preview = ""
+        results = ""
+        issue = ""
+        freeze = ""
+        question = ""
+        answer = ""
+        current := generation
+        oid := org
+        tok := token
+        spawn (() => {
+            data := loadFanout(oid,tok,desktop)
+            if generation == current { view = data == "" ? "{}" : data }
+        })()
+        if org != "" {
+            spawn (() => {
+                data := loadSettingsRawJson(oid,tok,"/ssh-keys")
+                if generation == current { keys = data }
+            })()
+        }
+    }
+    targets := jsonSubArray(view,"targets")
+    shown := filterHosts(targets,search,plugin,kind,tag)
+    hosts := selectedHosts(targets,selected)
+    needsKey := requiresKey(hosts)
+    payload := fanoutPayload(org == "",hosts,command,key,username)
+    if phase == "confirm" && preview != payload {
+        phase = "compose"
+        freeze = ""
+        issue = ""
+    }
+    busy := phase == "running"
+    if phase == "results" {
+        return (
+            <FanoutResults view={results} command={command} revision={runId} back={() => { phase = "compose"; freeze = ""; results = ""; preview = "" }} />
+        )
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 gap-3 p-3 overflow-y-auto" id="fanout">
+            <div class="flex flex-col shrink-0">
+                <span class="text-sm font-semibold text-on-surface">Fan-out SSH</span>
+                <span class="text-xs text-on-surface-muted whitespace-normal">Run one command across many hosts. Identical output is collapsed so the odd one out stands out.</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <input id="search-hosts" ariaLabel="Search hosts" placeholder="Search hosts…" value={search} onInput={(v: string) => { search = v }}
+                    class="w-48 bg-surface rounded border border-border px-2 py-1 text-sm text-on-surface focus:border-accent" />
+                <HostFilter id="fanout-plugin" label="Filter by plugin" all="All plugins" value={plugin} choices={jsonSubArray(view,"plugins")} change={(v: string) => { plugin = v }} />
+                {jsonSubArray(view,"types").length > 0 ? (
+                    <HostFilter id="fanout-type" label="Filter by resource type" all="All types" value={kind} choices={jsonSubArray(view,"types")} change={(v: string) => { kind = v }} />
+                ) : null}
+                {jsonSubArray(view,"tags").length > 0 ? (
+                    <HostFilter id="fanout-tag" label="Filter by tag" all="All tags" value={tag} choices={jsonSubArray(view,"tags")} change={(v: string) => { tag = v }} />
+                ) : null}
+                <button class="px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay" disabled={busy}
+                    onClick={() => { selected = toggleHosts(selected,shown) }}>Toggle all shown</button>
+                <span class="text-xs text-on-surface-muted">{"" + hosts.length + " of " + targets.length + " selected"}</span>
+            </div>
+            <HostList view={view} hosts={shown} selected={selected} busy={busy} change={(host: string) => { selected = toggleHosts(selected,[host]) }} />
+            <div class="flex flex-col gap-2 shrink-0">
+                <CommandBar org={org} token={token} scope={scope} command={command} busy={busy} insert={(v: string) => { command = v }} />
+                <textarea id="fanout-command" ariaLabel="Command" rows={3} disabled={busy} value={command} maxLength={4000} placeholder="uname -r"
+                    class="w-full h-[70px] rounded bg-surface border border-border px-2 py-1 text-sm text-on-surface font-mono focus:border-accent resize-y" onInput={(v: string) => { command = v }} />
+            </div>
+            {needsKey ? (
+                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    <span class="text-xs text-on-surface-muted">SSH key</span>
+                    <select id="fanout-key" ariaLabel="SSH key" value={key} disabled={busy} onChange={(v: string) => { key = v }}
+                        class="bg-surface border border-border rounded px-2 py-1 text-sm text-on-surface focus:border-accent">
+                        <option value="">Select a key…</option>
+                        {jsonArrayItems(keys).map((item) => (<option value={jsonField(item,"id")}>{jsonField(item,"name")}</option>))}
+                    </select>
+                    <input id="fanout-user" ariaLabel="Username override" placeholder="Username override (optional)" value={username} maxLength={64} disabled={busy}
+                        class="w-56 bg-surface border border-border rounded px-2 py-1 text-sm text-on-surface focus:border-accent" onInput={(v: string) => { username = v }} />
+                    <span class="text-xs text-on-surface-faint">Applies to VM hosts; SSH accounts use their own credentials.</span>
+                </div>
+            ) : null}
+            {issue != "" || hosts.length > 100 ? (<span class="text-sm text-danger">{hosts.length > 100 ? "Select at most 100 hosts." : issue}</span>) : null}
+            {phase == "compose" ? (
+                <button class="self-start px-3 py-1.5 rounded bg-accent text-on-accent text-sm font-medium hover:opacity-90 disabled:opacity-50 shrink-0"
+                    disabled={payload == ""} onClick={() => {
+                        if payload != "" && phase == "compose" {
+                            preview = payload
+                            freeze = ""
+                            issue = ""
+                            phase = "confirm"
+                        }
+                    }}>Run command…</button>
+            ) : (
+                <div class="border border-border rounded p-3 bg-surface-raised flex flex-col gap-2 shrink-0">
+                    <span class="text-sm font-medium text-on-surface">{"Run on " + hostCount(hosts.length) + "?"}</span>
+                    <span class="text-xs font-mono text-on-surface-secondary whitespace-pre-wrap bg-surface rounded p-2 max-h-24 overflow-y-auto">{trim(command)}</span>
+                    <span class="text-xs text-on-surface-muted truncate">{hostSummary(hosts)}</span>
+                    {freeze != "" ? (<span class="text-xs text-warning border border-amber-500/40 rounded p-2">{freeze}</span>) : null}
+                    {question != "" ? (<TrustPrompt question={question} answer={(v: string) => { if answer == "" { answer = v } }} />) : null}
+                    <div class="flex gap-2">
+                        <button class="px-3 py-1.5 rounded bg-accent text-on-accent text-sm font-medium hover:opacity-90 disabled:opacity-50" disabled={busy}
+                            onClick={() => {
+                                if phase != "confirm" || preview == "" || preview != payload { return }
+                                phase = "running"
+                                runId = runId + 1
+                                issue = ""
+                                question = ""
+                                answer = ""
+                                current := generation
+                                oid := org
+                                tok := token
+                                request := preview
+                                overrideFreeze := freeze != ""
+                                spawn (() => {
+                                    var result = ""
+                                    if oid != "" {
+                                        result = cloudFanout(oid,tok,request,overrideFreeze)
+                                    } else {
+                                        output := runOnHosts(readJson(request),session((line: string) => {
+                                            if current != generation { return false }
+                                            if line == "" { return true }
+                                            if jsonField(line,"question") != "" {
+                                                question = jsonField(line,"question")
+                                            }
+                                            return true
+                                        },() => {
+                                            if current != generation || question == "" || answer == "" { return "" }
+                                            reply := answer
+                                            question = ""
+                                            answer = ""
+                                            return reply
+                                        }))
+                                        if current != generation { return }
+                                        if jsonField(output,"results") != "" { result = processFanout(output) }
+                                        else if jsonField(output,"error") != "" { result = output }
+                                        else { issue = output }
+                                    }
+                                    if current != generation { return }
+                                    question = ""
+                                    answer = ""
+                                    freeze = jsonField(result,"freeze")
+                                    if issue == "" && jsonField(result,"groups") != "" {
+                                        results = result
+                                        phase = "results"
+                                    } else {
+                                        if issue == "" && freeze == "" {
+                                            issue = jsonField(result,"error") == "" ? "Fan-out run failed" : jsonField(result,"error")
+                                        }
+                                        phase = "confirm"
+                                    }
+                                })()
+                            }}>{freeze != "" ? (busy ? "Running…" : "Override freeze and run") : (busy ? "Running on " + hostCount(hosts.length) + "…" : "Run on " + hostCount(hosts.length))}</button>
+                        <button class="px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay" disabled={busy}
+                            onClick={() => { if phase == "confirm" { phase = "compose"; preview = ""; freeze = ""; issue = "" } }}>Cancel</button>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

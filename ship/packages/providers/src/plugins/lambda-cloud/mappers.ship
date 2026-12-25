@@ -1,0 +1,208 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, replace, startsWith, contains, indexOf, substring, len } from "std/str"
+import { round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { slice } from "std/collections"
+import { formatRules, openToInternet, sshOpenToInternet } from "./firewall"
+
+export func pluginId() string { return "lambda-cloud" }
+export func globalFirewallId() string { return "global" }
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    createdAt: string
+) Json {
+    timestamp := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : timestamp,
+        updatedAt: timestamp,
+        lastSyncedAt: timestamp
+    }
+}
+
+export func externalOf(resourceId: string) string {
+    if !contains(resourceId, ":") { return resourceId }
+    parts := split(resourceId, ":")
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+func joinList(items: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        v := item.asText()
+        if v != "" { out.push(v) }
+    }
+    return join(out, ", ")
+}
+
+export func formatTags(tags: Json[]) string {
+    var out: string[] = []
+    for t in tags {
+        out.push(t.text("key") + "=" + t.text("value"))
+    }
+    return join(out, ", ")
+}
+
+export func parseTags(text: string) Json[] {
+    var out: Json[] = []
+    normalized := replace(text, "\n", ",")
+    for rawPart in split(normalized, ",") {
+        p := trim(rawPart)
+        if p == "" { continue }
+        eq := indexOf(p, "=")
+        key := trim(eq < 0 ? p : substring(p, 0, eq))
+        if key == "" || startsWith(key, "lambda-ai-") { continue }
+        val := eq < 0 ? "" : trim(substring(p, eq + 1, len(p)))
+        out.push(Json { key, value: val })
+    }
+    return out
+}
+
+export func mapInstance(i: Json, accountId: string) Json {
+    id := i.text("id")
+    t := i.get("instance_type")
+    specs := t.get("specs")
+    region := i.get("region")
+    restart := i.get("actions").get("restart")
+    ip := i.text("ip")
+    var displayName = i.text("name")
+    if displayName == "" { displayName = t.text("name") }
+    if displayName == "" { displayName = id }
+
+    var fsIds: string[] = []
+    for m in i.rows("file_system_mounts") {
+        fid := m.text("file_system_id")
+        if fid != "" { fsIds.push(fid) }
+    }
+    var fwIds: string[] = []
+    for r in i.rows("firewall_rulesets") {
+        rid := r.text("id")
+        if rid != "" { fwIds.push(rid) }
+    }
+    var restartBlocked = ""
+    if restart.kind() == "object" && restart.get("available").kind() == "boolean" && !restart.flag("available") {
+        restartBlocked = restart.text("reason_description")
+        if restartBlocked == "" { restartBlocked = restart.text("reason_code") }
+        if restartBlocked == "" { restartBlocked = "unavailable" }
+    }
+
+    return makeInstance(
+        accountId,
+        "instance",
+        id,
+        displayName,
+        Json {
+            name: i.text("name"),
+            status: i.text("status"),
+            region: region.text("name"),
+            regionName: region.text("description"),
+            instanceType: t.text("name"),
+            gpuDescription: t.text("gpu_description"),
+            gpus: specs.num("gpus"),
+            vcpus: specs.num("vcpus"),
+            memoryGib: specs.num("memory_gib"),
+            storageGib: specs.num("storage_gib"),
+            architecture: t.text("architecture"),
+            pricePerHour: t.num("price_cents_per_hour") / 100,
+            imageFamily: i.get("image").text("family"),
+            sshKeyNames: joinList(i.rows("ssh_key_names")),
+            filesystemIds: join(fsIds, ", "),
+            firewallRulesetIds: join(fwIds, ", "),
+            tags: formatTags(i.rows("tags")),
+            hostname: i.text("hostname"),
+            firstHealthy: i.text("first_healthy"),
+            restartBlocked
+        },
+        Json {
+            ip,
+            privateIp: i.text("private_ip"),
+            sshCommand: ip != "" ? "ssh ubuntu@" + ip : ""
+        },
+        ""
+    )
+}
+
+export func mapFilesystem(fs: Json, accountId: string) Json {
+    id := fs.text("id")
+    name := fs.text("name")
+    bytesVal := fs.get("bytes_used")
+    usedGb := bytesVal.kind() == "number" ? round((bytesVal.asNum() / 1000000000) * 100) / 100 : 0
+    created := fs.text("created")
+    return makeInstance(
+        accountId,
+        "filesystem",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            region: fs.get("region").text("name"),
+            mountPoint: fs.text("mount_point"),
+            inUse: fs.flag("is_in_use"),
+            usedGb,
+            createdBy: fs.get("created_by").text("email"),
+            createdAt: created
+        },
+        Json {},
+        created
+    )
+}
+
+export func mapRuleset(r: Json, accountId: string, isGlobal: bool) Json {
+    id := r.text("id")
+    rules := r.rows("rules")
+    var name = r.text("name")
+    if name == "" && isGlobal { name = "Global" }
+    var fields = Json {
+        name,
+        rules: formatRules(rules),
+        ruleCount: rules.length,
+        openToInternet: openToInternet(rules),
+        sshOpenToInternet: sshOpenToInternet(rules)
+    }
+    created := r.text("created")
+    if !isGlobal {
+        fields = fields.set("region", jsonValue(r.get("region").text("name")))
+        fields = fields.set("instanceIds", jsonValue(joinList(r.rows("instance_ids"))))
+        fields = fields.set("createdAt", jsonValue(created))
+    }
+    return makeInstance(
+        accountId,
+        isGlobal ? "global-firewall" : "firewall-ruleset",
+        isGlobal ? globalFirewallId() : id,
+        isGlobal ? "Global firewall rules" : (name != "" ? name : id),
+        fields,
+        Json {},
+        created
+    )
+}
+
+export func mapSshKey(k: Json, accountId: string) Json {
+    id := k.text("id")
+    name := k.text("name")
+    return makeInstance(
+        accountId,
+        "ssh-key",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            publicKey: k.text("public_key")
+        },
+        Json {},
+        ""
+    )
+}

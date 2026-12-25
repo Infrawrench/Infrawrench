@@ -1,0 +1,365 @@
+import { jsonValue } from "std/json"
+import { split, startsWith, toLower, trim } from "std/str"
+import { findMatches } from "std/regex"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfBlock,
+    tfBool,
+    tfList,
+    tfNum,
+    tfRef,
+    tfStr
+} from "@infrawrench/ship-plugin-base"
+
+func parseStorageSku(sku: string) Json {
+    matches := findMatches("^(Standard|Premium)_([A-Z0-9]+)$", "i", sku).list()
+    if matches.length == 0 || matches[0].list().length < 3 {
+        return jsonValue(null)
+    }
+    return Json {
+        tier: matches[0].list()[1].asText(),
+        replication: matches[0].list()[2].asText()
+    }
+}
+
+func armImportId(resource: Json) string {
+    resId := resource.get("resolvedOutputs").text("resourceId")
+    if startsWith(resId, "/subscriptions/") { return resId }
+    return resource.text("externalId")
+}
+
+export func mapAzureTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    disp := resource.text("displayName")
+    ext := resource.text("externalId")
+
+    if rtId == "azure-resource-group" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        location := fieldString(fields, "location")
+        if name == "" || location == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "azurerm_resource_group",
+                name,
+                attributes: Json { name: tfStr(name), location: tfStr(location) },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-vnet" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        prefixes := fieldString(fields, "addressPrefixes")
+        if name == "" || rg == "" || location == "" || prefixes == "" { return jsonValue(null) }
+        var addressSpace: Json[] = []
+        for p in split(prefixes, ",") {
+            trimmed := trim(p)
+            if trimmed != "" { addressSpace.push(tfStr(trimmed)) }
+        }
+        if addressSpace.length == 0 { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "azurerm_virtual_network",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    resource_group_name: tfStr(rg),
+                    location: tfStr(location),
+                    address_space: tfList(addressSpace)
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-subnet" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        vnetName := fieldString(fields, "vnetName")
+        addressPrefix := fieldString(fields, "addressPrefix")
+        if name == "" || rg == "" || vnetName == "" || addressPrefix == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "azurerm_subnet",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    resource_group_name: tfStr(rg),
+                    virtual_network_name: tfStr(vnetName),
+                    address_prefixes: tfList([tfStr(addressPrefix)])
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-nsg" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        if name == "" || rg == "" || location == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "azurerm_network_security_group",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    resource_group_name: tfStr(rg),
+                    location: tfStr(location)
+                },
+                importId: ext,
+                comments: ["Security rules are not persisted; add them before applying."]
+            }
+        }
+    }
+
+    if rtId == "azure-storage-account" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        sku := fieldString(fields, "sku")
+        if name == "" || rg == "" || location == "" || sku == "" { return jsonValue(null) }
+        parsedSku := parseStorageSku(sku)
+        if !parsedSku.present() { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            resource_group_name: tfStr(rg),
+            location: tfStr(location),
+            account_tier: tfStr(parsedSku.text("tier")),
+            account_replication_type: tfStr(parsedSku.text("replication"))
+        }
+        kind := fieldString(fields, "kind")
+        if kind != "" { attrs = attrs.set("account_kind", tfStr(kind)) }
+        accessTier := fieldString(fields, "accessTier")
+        if accessTier != "" { attrs = attrs.set("access_tier", tfStr(accessTier)) }
+        if fieldBool(fields, "httpsOnly") {
+            attrs = attrs.set("https_traffic_only_enabled", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "azurerm_storage_account",
+                name,
+                attributes: attrs,
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-dns-zone" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        if name == "" || rg == "" { return jsonValue(null) }
+        if toLower(fieldString(fields, "zoneType")) == "private" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "azurerm_dns_zone",
+                name,
+                attributes: Json { name: tfStr(name), resource_group_name: tfStr(rg) },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-front-door" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        sku := fieldString(fields, "sku")
+        if name == "" || rg == "" || sku == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "azurerm_cdn_frontdoor_profile",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    resource_group_name: tfStr(rg),
+                    sku_name: tfStr(sku)
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-key-vault" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        sku := fieldString(fields, "sku")
+        if name == "" || rg == "" || location == "" || sku == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            resource_group_name: tfStr(rg),
+            location: tfStr(location),
+            tenant_id: tfRef("var.azure_tenant_id"),
+            sku_name: tfStr(toLower(sku)),
+            rbac_authorization_enabled: tfBool(fieldBool(fields, "enableRbacAuthorization"))
+        }
+        if fieldBool(fields, "enablePurgeProtection") {
+            attrs = attrs.set("purge_protection_enabled", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "azurerm_key_vault",
+                name,
+                attributes: attrs,
+                importId: ext,
+                comments: ["Access policies and role assignments are not retained by the lister."]
+            }
+        }
+    }
+
+    if rtId == "azure-redis-cache" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        sku := fieldString(fields, "sku")
+        capVal := fieldNumber(fields, "capacity")
+        if name == "" || rg == "" || location == "" || sku == "" || capVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        return Json {
+            resource: Json {
+                "type": "azurerm_redis_cache",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    resource_group_name: tfStr(rg),
+                    location: tfStr(location),
+                    capacity: tfNum(capVal.asNum()),
+                    family: tfStr(toLower(sku) == "premium" ? "P" : "C"),
+                    sku_name: tfStr(sku),
+                    enable_non_ssl_port: tfBool(fieldBool(fields, "nonSslPort"))
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "azure-container-app-environment" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        if name == "" || rg == "" || location == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            resource_group_name: tfStr(rg),
+            location: tfStr(location)
+        }
+        if fieldBool(fields, "zoneRedundant") {
+            attrs = attrs.set("zone_redundancy_enabled", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "azurerm_container_app_environment",
+                name,
+                attributes: attrs,
+                importId: armImportId(resource),
+                comments: [
+                    "Workload profiles, the infrastructure subnet and the Log Analytics link are not exported."
+                ]
+            }
+        }
+    }
+
+    if rtId == "azure-managed-redis" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        sku := fieldString(fields, "sku")
+        if name == "" || rg == "" || location == "" || sku == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            resource_group_name: tfStr(rg),
+            location: tfStr(location),
+            sku_name: tfStr(sku)
+        }
+        if fieldString(fields, "highAvailability") == "Disabled" {
+            attrs = attrs.set("high_availability_enabled", tfBool(false))
+        }
+        return Json {
+            resource: Json {
+                "type": "azurerm_managed_redis",
+                name,
+                attributes: attrs,
+                importId: armImportId(resource),
+                comments: [
+                    "The default database block (modules, eviction, persistence) is not exported."
+                ]
+            }
+        }
+    }
+
+    if rtId == "azure-ai-services" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rg := fieldString(fields, "resourceGroup")
+        location := fieldString(fields, "location")
+        kind := fieldString(fields, "kind")
+        sku := fieldString(fields, "sku")
+        if name == "" || rg == "" || location == "" || kind == "" || sku == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            resource_group_name: tfStr(rg),
+            location: tfStr(location),
+            kind: tfStr(kind),
+            sku_name: tfStr(sku)
+        }
+        subdomain := fieldString(fields, "customSubDomainName")
+        if subdomain != "" { attrs = attrs.set("custom_subdomain_name", tfStr(subdomain)) }
+        localAuthVal := fields.get("localAuthEnabled")
+        if localAuthVal.kind() == "boolean" && !localAuthVal.asBool() {
+            attrs = attrs.set("local_auth_enabled", tfBool(false))
+        }
+        return Json {
+            resource: Json {
+                "type": "azurerm_cognitive_account",
+                name,
+                attributes: attrs,
+                importId: armImportId(resource),
+                comments: ["Model deployments are separate azurerm_cognitive_deployment resources."]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func azureTerraformExport() Json {
+    return Json {
+        provider: Json { name: "azurerm", source: "hashicorp/azurerm", version: "~> 5.0" },
+        providerConfig: Json {
+            features: tfBlock(Json {}),
+            subscription_id: tfRef("var.azure_subscription_id"),
+            tenant_id: tfRef("var.azure_tenant_id"),
+            client_id: tfRef("var.azure_client_id"),
+            client_secret: tfRef("var.azure_client_secret")
+        },
+        variables: [
+            Json { name: "azure_subscription_id", description: "Azure subscription ID" },
+            Json { name: "azure_tenant_id", description: "Microsoft Entra tenant ID" },
+            Json { name: "azure_client_id", description: "Azure service principal client ID" },
+            Json {
+                name: "azure_client_secret",
+                description: "Azure service principal client secret",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "azure-resource-group",
+            "azure-vnet",
+            "azure-subnet",
+            "azure-nsg",
+            "azure-storage-account",
+            "azure-dns-zone",
+            "azure-key-vault",
+            "azure-redis-cache",
+            "azure-container-app-environment",
+            "azure-managed-redis",
+            "azure-ai-services",
+            "azure-front-door"
+        ]
+    }
+}

@@ -1,0 +1,81 @@
+import { readJson } from "std/json"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { textOr } from "../records"
+import { Showback } from "./AllocationRules"
+import { AccountCompliance } from "./tags/Compliance"
+import { tagBody, tagRows, reviseTags, validReport } from "./tags/model"
+
+export func TagPolicySettingsSection(raw: string, report: string, grants: string[], rules: string, saving: bool, version: number, saveError: string, busy: bool, added: string, virtualValues: string, retry: () => void, onManage: () => void, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    data := readJson(report)
+    policy := data.get("policy")
+    loadError := validReport(data) ? "" : textOr(data.text("error"),"Failed to load tag policy")
+    message := textOr(saveError,loadError)
+    editable := loadError == "" && hasOrgPermission(grants,"org:settings:write")
+    var rows = tagRows(policy)
+    var enforce = policy.flag("enforceOnCreate")
+    var counter = 0
+    var applied = version
+    if applied != version {
+        applied = version
+        rows = tagRows(policy)
+        enforce = policy.flag("enforceOnCreate")
+    }
+    return (
+        <div class="flex flex-col gap-6">
+            <p class="text-sm text-on-surface-muted whitespace-normal mb-px">Require every resource to carry tags like <code>owner</code> and <code>env</code>. Compliance is scored per account and untagged spend shows on the Costs page. With enforcement on, creating an untagged resource is rejected unless you hold <code>tag-policy:override</code>{"; overrides are audit-logged."}</p>
+            <div class="flex flex-col">
+                {message != "" ? (
+                    <div role="alert" class="mb-4 flex items-center gap-3 px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg">
+                        <span class="flex-1 whitespace-normal">{message}</span>
+                        {loadError != "" ? <button class="text-sm underline" onClick={retry}>Retry</button> : null}
+                    </div>
+                ) : null}
+                <div class="border border-border rounded-xl p-4 flex flex-col gap-3 bg-surface-raised/50">
+                    <span class="text-sm font-semibold">Required tags</span>
+                    {rows.length == 0 ? <span class="text-sm text-on-surface-muted">No required tags yet. Add keys every resource should carry.</span> : (
+                        <div class="flex flex-col gap-3">
+                            {rows.map((row) => (
+                                <div class="flex items-center gap-3">
+                                    <div class="flex-1 min-w-0">
+                                        <input disabled={!editable} id={"tag-key-" + row.id} ariaLabel="Tag key" value={row.key} placeholder="owner"
+                                            class="w-full min-w-0 px-3 py-1.5 text-sm bg-surface border border-border rounded-lg focus:border-border-strong disabled:opacity-60"
+                                            onInput={(v) => { rows = reviseTags(rows,row.id,"key",v) }} />
+                                    </div>
+                                    <div class="flex-2 min-w-0">
+                                        <input disabled={!editable} id={"tag-values-" + row.id} ariaLabel="Allowed values" value={row.values} placeholder="Allowed values, comma-separated (optional, e.g. prod, staging, dev)"
+                                            class="w-full min-w-0 px-3 py-1.5 text-sm bg-surface border border-border rounded-lg focus:border-border-strong disabled:opacity-60"
+                                            onInput={(v) => { rows = reviseTags(rows,row.id,"values",v) }} />
+                                    </div>
+                                    {editable ? <button class="text-xs text-danger hover:text-danger-strong" onClick={() => { rows = reviseTags(rows,row.id,"remove","") }}>Remove</button> : <div class="hidden" />}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    {editable ? (
+                        <div class="flex items-center justify-between gap-4 pt-1">
+                            <button class="text-sm text-info hover:text-info-strong" onClick={() => {
+                                rows = reviseTags(rows,"new-" + counter,"add","")
+                                counter = counter + 1
+                            }}>+ Add required tag</button>
+                            <div class="flex items-center gap-4">
+                                <label for="tag-enforce" class="flex gap-2 items-center text-sm text-on-surface-secondary">
+                                    <input type="checkbox" id="tag-enforce" ariaLabel="Enforce at create time" class="size-[13px]"
+                                        checked={enforce} onChange={(checked: bool) => { enforce = checked }} />
+                                    <span>Enforce at create time</span>
+                                </label>
+                                <button disabled={saving} class="px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg" onClick={() => {
+                                    if !saving { onAction("PUT","/tag-policy",tagBody(rows,enforce).encode(),"") }
+                                }}>{saving ? "Saving…" : version > 0 ? "Saved. Save again" : "Save policy"}</button>
+                            </div>
+                        </div>
+                    ) : <div class="hidden" />}
+                </div>
+            </div>
+            <div class="flex flex-col gap-8 mt-2">
+                <AccountCompliance accounts={data.rows("accounts")} />
+                {hasOrgPermission(grants,"costs:read") ? <Showback raw={raw} ruleSource={rules} busy={busy} added={added} virtualValues={virtualValues}
+                    editable={hasOrgPermission(grants,"costs:write")} onManage={onManage} onAction={onAction} /> : <div />}
+            </div>
+        </div>
+    )
+}

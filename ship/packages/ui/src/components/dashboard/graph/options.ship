@@ -1,0 +1,105 @@
+import { includes } from "std/collections"
+import { parseNumber } from "std/math"
+import { strings } from "../../records"
+import { totalsChart, graphDefaults } from "../drill"
+
+func withoutMetric(config: Json) Json {
+    return config.dropKey("unitCostMetricId").dropKey("unitCostMode").dropKey("unitCostScale")
+        .dropKey("unitCostGroupByLabel").dropKey("unitCostLabelFilters")
+}
+
+func measure(config: Json, value: string) Json {
+    if value == "cost" { return config.dropKey("measure").dropKey("usageUnit") }
+    var next = withoutMetric(config).dropKey("unitCostUsageUnit").dropKey("scenarioModelId").dropKey("adjusted")
+        .set("measure",value).set("showForecast",false)
+    if value == "count" {
+        next = next.dropKey("usageUnit").dropKey("cumulative")
+        if totalsChart(next.text("chartType")) { next = next.set("chartType","line") }
+    }
+    return next
+}
+
+func axis(config: Json, value: string) Json {
+    var next = config.dropKey("xAxisTagKey")
+    if value == "date" { return next.dropKey("xAxis").dropKey("segmentByDate") }
+    next = withoutMetric(next).dropKey("unitCostUsageUnit").dropKey("scenarioModelId").dropKey("cumulative").set("xAxis",value).set("showForecast",false)
+    if next.text("groupBy") == value { next = next.set("groupBy","none").dropKey("groupByTagKey") }
+    if next.text("binning") == "cumulative" { next = next.set("binning","daily") }
+    if totalsChart(next.text("chartType")) { next = next.set("chartType","stacked_bar") }
+    return next.text("measure") == "count" ? next.dropKey("measure") : next
+}
+
+func calculation(config: Json, mode: string, metrics: Json[]) Json {
+    if mode == "" { return withoutMetric(config).dropKey("unitCostUsageUnit") }
+    var next = config.dropKey("cumulative")
+    if mode == "usage_unit_cost" {
+        return withoutMetric(next).set("unitCostMode",mode).set("unitCostScale",config.get("unitCostScale"))
+    }
+    next = next.dropKey("unitCostUsageUnit")
+    next = mode == "unit_cost" ? next.dropKey("unitCostMode") : next.set("unitCostMode",mode)
+    if mode == "margin" { next = next.dropKey("unitCostScale") }
+    var selected = ""
+    for metric in metrics {
+        if mode == "margin" && metric.text("kind") != "currency" { continue }
+        if metric.text("id") == config.text("unitCostMetricId") { return next }
+        if selected == "" { selected = metric.text("id") }
+    }
+    return selected == "" ? next.dropKey("unitCostMetricId") : next.set("unitCostMetricId",selected)
+}
+
+func editLabel(config: Json, key: string, value: string) Json {
+    var filters: Json[] = []
+    for i, item := range config.rows("unitCostLabelFilters") {
+        if i > 0 {
+            filters.push(item)
+        } else if key == "labelOp" {
+            filters.push(item.set("op",value == "not_in" ? "not_in" : "in"))
+        } else {
+            var values: string[] = []
+            var selected = false
+            for label in strings(item.rows("values")) {
+                if label == value { selected = true } else { values.push(label) }
+            }
+            if !selected { values.push(value) }
+            filters.push(item.set("values",values))
+        }
+    }
+    return filters.length == 0 ? config : config.set("unitCostLabelFilters",filters)
+}
+
+export func changed(input: Json, change: Json, data: Json, today: string) Json {
+    var c = graphDefaults().merge(input)
+    if c.text("binning") == "cumulative" { c = c.set("binning","daily").set("cumulative",true) }
+    if !change.present() { return c }
+    key := change.text("key")
+    value := change.text("value")
+    if key == "chartType" || key == "binning" || key == "costBasis" { return c.set(key,value) }
+    if key == "measure" { return measure(c,value) }
+    if key == "xAxis" { return axis(c,value) }
+    if key == "groupBy" {
+        next := c.dropKey("groupByTagKey").dropKey("segmentByDate")
+        return value == "__date__" ? next.set("groupBy","none").set("segmentByDate",true) : next.set("groupBy",value)
+    }
+    if key == "dateRange" {
+        period := value == "custom" ? Json { kind: "absolute", from: today, to: today } : Json { kind: "relative", preset: value }
+        return c.set("dateRange",period)
+    }
+    if includes(["usageUnit","groupByTagKey","xAxisTagKey","scenarioModelId","unitCostUsageUnit","unitCostGroupByLabel"],key) {
+        return value == "" ? c.dropKey(key) : c.set(key,value)
+    }
+    if key == "comparisonStyle" { return value == "bars" ? c.set(key,value) : c.dropKey(key) }
+    if key == "showForecast" { return value == "true" ? c.set(key,true) : c.set(key,false).dropKey("scenarioModelId") }
+    if key == "cumulative" { return value == "true" ? c.set(key,true) : c.dropKey(key) }
+    if key == "comparePreviousPeriod" { return c.set(key,value == "true") }
+    if key == "calculation" { return calculation(c,value,data.rows("metrics")) }
+    if key == "unitCostMetricId" {
+        if c.text(key) != value { c = c.dropKey("unitCostLabelFilters").dropKey("unitCostGroupByLabel") }
+        return c.set(key,value)
+    }
+    if key == "unitCostScale" { return value == "1" ? c.dropKey(key) : c.set(key,parseNumber(value)) }
+    if key == "filterLabel" {
+        return value == "" ? c.dropKey("unitCostLabelFilters") : c.set("unitCostLabelFilters",[Json { key: value, op: "in", values: [] }])
+    }
+    if key == "labelOp" || key == "labelValue" { return editLabel(c,key,value) }
+    return Json { "error": "Unknown cost graph option." }
+}

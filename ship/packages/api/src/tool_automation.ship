@@ -1,0 +1,370 @@
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { clamp } from "std/math"
+import { testPattern } from "std/regex"
+import { join, startsWith, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { hasPermission, stringsOf } from "./auth"
+import { findRow } from "./found"
+import { Caller, Sent, ToolAnswer, ToolHandler, ask, gave, said, wrong } from "./tool_call"
+import { fine, issuesOf, picked, refused } from "./tool_help"
+import { infraWith } from "./workflow_run"
+import { checkSource, typingsInParts } from "./workflow_types"
+
+// The assistant's tools for workflows, custom graphs, schedules and GitHub.
+
+const INLINE_TYPINGS = 32000
+
+func nothing() Json { return jsonValue(null) }
+
+// What a route says the caller itself may do, whatever the tool needed.
+func own(call: Caller, method: string, path: string, body: Json) Sent { return ask(call, Json {}, method, path, body) }
+
+func problemOf(sent: Sent, gone: string) ToolAnswer {
+    if sent.status == 404 && gone != "" { return wrong(gone) }
+    issues := sent.status == 400 ? issuesOf(sent) : ""
+    return issues != "" ? wrong(issues) : refused(sent)
+}
+
+func problemLines(diagnostics: Json[], most: number, indent: string, category: bool) string {
+    var lines: string[] = []
+    for row in diagnostics {
+        if lines.length == most { break }
+        place := indent + row.num("line") + ":" + row.num("column")
+        code := "TS" + row.num("code")
+        lines.push(category ? place + "  " + row.text("category") + " " + code + "  " + row.text("message") : place + " " + code + " " + row.text("message"))
+    }
+    return join(lines, "\n")
+}
+
+// ---- Workflows ----
+
+func brief(wf: Json, withSource: bool) Json {
+    out := picked(wf, ["id", "name", "description", "trigger"]).set("metrics", wf.get("metricDefs")).merge(picked(wf, ["enabled", "lastRunAt", "nextRunAt", "updatedAt"]))
+    return withSource ? out.set("source", wf.get("source")) : out
+}
+
+func listWorkflows(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/workflows", Json {})
+    if !fine(sent) { return refused(sent) }
+    var out: Json[] = []
+    for wf in sent.body.list() { out.push(brief(wf, false)) }
+    return gave(jsonValue(out))
+}
+
+func getWorkflow(call: Caller, tool: Json, input: Json) ToolAnswer {
+    path := "/workflows/" + encodeUrlComponent(input.text("workflowId"))
+    sent := ask(call, tool, "GET", path, Json {})
+    if !fine(sent) { return problemOf(sent, "Workflow not found: " + input.text("workflowId")) }
+    limit := input.get("runLimit").kind() == "number" ? clamp(input.num("runLimit"), 0, 20) : 5
+    var out = brief(sent.body, true)
+    if hasPermission(call.who, "secrets:read") {
+        held := own(call, "GET", path + "/secrets", Json {}).body
+        out = out.merge(Json { secretIds: held.rows("secretIds"), assignedSecrets: held.rows("secrets") })
+    }
+    var runs: Json[] = []
+    for run in ask(call, tool, "GET", path + "/runs", Json {}).body.list() { if runs.length < limit { runs.push(run) } }
+    return gave(out.merge(Json { metricValues: ask(call, tool, "GET", path + "/metrics", Json {}).body, runs }))
+}
+
+struct Draft {
+    infra: Json
+    problem: string
+}
+
+func broken(problem: string) Draft { return Draft { infra: Json {}, problem } }
+
+func refsOf(rows: Json[]) Json[] {
+    var out: Json[] = []
+    for row in rows { out.push(Json { key: row.get("id"), name: row.get("name") }) }
+    return out
+}
+
+func secretsNamed(call: Caller, ids: string[]) Json[] {
+    var out: Json[] = []
+    for row in own(call, "GET", "/workflow-secrets", Json {}).body.list() { if includes(ids, row.text("id")) { out.push(row) } }
+    return out
+}
+
+// What `infra` offers a saved workflow, or the one described in the call.
+func draftOf(call: Caller, tool: Json, input: Json) Draft {
+    workflowId := input.text("workflowId")
+    chosen := input.get("secretIds").exists()
+    if (workflowId != "" || chosen) && !hasPermission(call.who, "secrets:read") { return broken("Missing permission: secrets:read") }
+    var metrics = input.rows("metrics")
+    var secrets: Json[] = []
+    var kind = input.text("triggerKind") != "" ? input.text("triggerKind") : "manual"
+    if workflowId != "" {
+        path := "/workflows/" + encodeUrlComponent(workflowId)
+        sent := ask(call, tool, "GET", path, Json {})
+        if !fine(sent) { return broken(sent.status == 404 ? "Workflow not found: " + workflowId : refused(sent).text) }
+        metrics = sent.body.rows("metricDefs")
+        if sent.body.get("trigger").text("kind") != "" { kind = sent.body.get("trigger").text("kind") }
+        secrets = own(call, "GET", path + "/secrets", Json {}).body.rows("secrets")
+    } else if chosen {
+        secrets = secretsNamed(call, stringsOf(input.get("secretIds")))
+    }
+    return Draft { infra: infraWith(call.ctx.services, call.who.orgId, metrics, refsOf(secrets), kind, input.flag("enrich")), problem: "" }
+}
+
+// The interfaces a name stands for: its own, or everything of a provider.
+func matching(types: Json[], wanted: string) string[] {
+    var out: string[] = []
+    for entry in types { if entry.text("name") == wanted { return [wanted] } }
+    var safe = ""
+    var i = 0
+    for i < wanted.length {
+        letter := substring(wanted, i, i + 1)
+        safe = safe + (testPattern("^[A-Za-z0-9_]$", "", letter) ? letter : "_")
+        i = i + 1
+    }
+    if testPattern("^[0-9]", "", safe) { safe = "_" + safe }
+    for entry in types {
+        name := entry.text("name")
+        if includes(["Account_" + safe, "AccountGroup_" + safe, "Sidecar_" + safe], name) || startsWith(name, "Resource_" + safe + "_") { out.push(name) }
+    }
+    return out
+}
+
+func namesOf(types: Json[]) string[] {
+    var out: string[] = []
+    for entry in types { out.push(entry.text("name")) }
+    return out
+}
+
+func chosenTypes(parts: Json, asked: string[]) ToolAnswer {
+    types := parts.rows("types")
+    var wanted: string[] = []
+    var unknown: string[] = []
+    for name in asked {
+        found := matching(types, name)
+        if found.length == 0 { unknown.push(name) }
+        for one in found { wanted.push(one) }
+    }
+    if wanted.length == 0 { return wrong("No interfaces match " + join(unknown, ", ") + ". Available: " + join(namesOf(types), ", ")) }
+    var texts: string[] = []
+    for entry in types { if includes(wanted, entry.text("name")) { texts.push(entry.text("dts")) } }
+    return said((unknown.length > 0 ? "// No interfaces match: " + join(unknown, ", ") + "\n\n" : "") + join(texts, "\n\n"))
+}
+
+func workflowTypes(call: Caller, tool: Json, input: Json) ToolAnswer {
+    draft := draftOf(call, tool, input)
+    if draft.problem != "" { return wrong(draft.problem) }
+    made := typingsInParts(draft.infra)
+    if made.problem != "" { return wrong("The typings could not be generated. Try again.") }
+    asked := stringsOf(input.get("typeNames"))
+    if asked.length > 0 { return chosenTypes(made.value, asked) }
+    full := made.value.text("full")
+    scope := input.text("scope")
+    if scope == "full" || (scope != "global" && full.length <= INLINE_TYPINGS) { return said(full) }
+    names := namesOf(made.value.rows("types"))
+    return said(made.value.text("global") + "\n// --- " + names.length + " named interfaces omitted (full typings are " + full.length +
+        " chars; scope: \"full\" returns everything) ---\n// The declarations above reference them by name: InfraAccounts → AccountGroup_<plugin> → Account_<plugin> → Resource_<plugin>_<type>.\n// Fetch only what you need by calling this tool with typeNames; a plugin id (e.g. \"kubernetes\") fetches all of that plugin's interfaces. Available:\n// " +
+        join(names, ", ") + "\n")
+}
+
+func checkWorkflow(call: Caller, tool: Json, input: Json) ToolAnswer {
+    draft := draftOf(call, tool, input)
+    if draft.problem != "" { return wrong(draft.problem) }
+    out := checkSource(input.text("source"), draft.infra, false)
+    return out.problem != "" ? wrong("The source could not be checked. Try again.") : gave(out.value)
+}
+
+func triggerOf(given: Json) Json {
+    kind := given.text("kind")
+    if kind == "cron" { return Json { kind, expression: given.text("expression") != "" ? given.text("expression") : "0 * * * *" }.merge(picked(given, ["timezone"])) }
+    if kind == "git" { return Json { kind, provider: "github", events: ["push"] }.merge(picked(given, ["repo", "branch", "installationId"])) }
+    if kind == "budget" { return Json { kind, budgetId: given.text("budgetId") }.merge(picked(given, ["percent", "metric"])) }
+    return Json { kind: "manual" }
+}
+
+func writeWorkflow(call: Caller, tool: Json, input: Json) ToolAnswer {
+    workflowId := input.text("workflowId")
+    chosen := input.get("secretIds").exists()
+    if (workflowId != "" || chosen) && !hasPermission(call.who, "secrets:read") { return wrong("Missing permission: secrets:read") }
+    path := "/workflows/" + encodeUrlComponent(workflowId)
+    var existing = Json {}
+    if workflowId != "" {
+        sent := ask(call, Json { permission: "workflows:read" }, "GET", path, Json {})
+        if !fine(sent) { return problemOf(sent, "Workflow not found: " + workflowId) }
+        existing = sent.body
+    }
+    trigger := input.get("trigger").present() ? triggerOf(input.get("trigger")) : existing.get("trigger").present() ? existing.get("trigger") : Json { kind: "manual" }
+    metrics := input.get("metrics").exists() ? input.rows("metrics") : existing.rows("metricDefs")
+    source := input.get("source").exists() ? input.text("source") : existing.text("source")
+    var checked = Json {}
+    if trim(source) != "" && !input.flag("skipTypecheck") {
+        var secrets: Json[] = []
+        if chosen { secrets = secretsNamed(call, stringsOf(input.get("secretIds"))) }
+        if !chosen && workflowId != "" { secrets = own(call, "GET", path + "/secrets", Json {}).body.rows("secrets") }
+        out := checkSource(source, infraWith(call.ctx.services, call.who.orgId, metrics, refsOf(secrets), trigger.text("kind"), false), false)
+        if out.problem != "" { return wrong("The source could not be checked, so nothing was saved. Try again.") }
+        checked = out.value
+        if checked.flag("hasErrors") {
+            return wrong("Not saved: the workflow source has type errors:\n" + problemLines(checked.rows("diagnostics"), 1000, "  ", true) + "\n\nCall get_workflow_typings to see the available `infra` API, fix the source, and call write_workflow again.")
+        }
+    }
+    var body = picked(input, ["name", "description", "source", "enabled", "secretIds"])
+    if input.get("trigger").present() { body = body.set("trigger", trigger) }
+    if input.get("metrics").exists() { body = body.set("metrics", jsonValue(metrics)) }
+    saved := workflowId != "" ? ask(call, tool, "PUT", path, body) : ask(call, tool, "POST", "/workflows", body)
+    if !fine(saved) { return problemOf(saved, workflowId != "" && !chosen ? "Workflow not found: " + workflowId : "") }
+    var held = Json {}
+    if workflowId != "" || chosen { held = own(call, "GET", "/workflows/" + saved.body.text("id") + "/secrets", Json {}).body }
+    var answer = brief(saved.body, true).merge(Json { secretIds: held.rows("secretIds"), assignedSecrets: held.rows("secrets") })
+    if checked.get("diagnostics").exists() {
+        note := checked.flag("degraded") ? Json { note: "Type checking was unavailable; only syntax was checked." } : Json {}
+        answer = answer.set("typecheck", Json { warnings: checked.rows("diagnostics") }.merge(note))
+    }
+    return gave(answer)
+}
+
+func runWorkflow(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/workflows/" + encodeUrlComponent(input.text("workflowId")) + "/run", Json {})
+    if !fine(sent) { return problemOf(sent, "Workflow not found: " + input.text("workflowId")) }
+    return gave(Json { runId: sent.body.get("runId") }.merge(sent.body.get("result")))
+}
+
+func deleteWorkflow(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "DELETE", "/workflows/" + encodeUrlComponent(input.text("workflowId")), Json {})
+    return fine(sent) ? gave(Json { "ok": true }) : problemOf(sent, "Workflow not found: " + input.text("workflowId"))
+}
+
+func writeSecret(call: Caller, tool: Json, input: Json) ToolAnswer {
+    body := picked(input, ["name", "description"])
+    secretId := input.text("secretId")
+    sent := secretId != "" ? ask(call, tool, "PATCH", "/workflow-secrets/" + encodeUrlComponent(secretId), body) : ask(call, tool, "POST", "/workflow-secrets", body)
+    if !fine(sent) { return problemOf(sent, "Workflow secret not found: " + input.text("secretId")) }
+    state := secretId == "" ? "not set" : "unchanged (" + (sent.body.flag("hasValue") ? "set" : "not set") + ")"
+    return gave(sent.body.set("valueStatus", jsonValue(state)))
+}
+
+func deleteSecret(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "DELETE", "/workflow-secrets/" + encodeUrlComponent(input.text("secretId")), Json {})
+    return fine(sent) ? gave(Json { "ok": true }) : problemOf(sent, "Workflow secret not found: " + input.text("secretId"))
+}
+
+// ---- Custom graphs ----
+
+func graphBrief(row: Json, withSource: bool) Json { return picked(row, withSource ? ["id", "name", "description", "createdAt", "updatedAt", "source"] : ["id", "name", "description", "createdAt", "updatedAt"]) }
+
+func graphPath(input: Json) string { return "/custom-graphs/" + encodeUrlComponent(input.text("graphId")) }
+
+func graphGone(input: Json) string { return "Custom graph not found: " + input.text("graphId") }
+
+func listGraphs(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/custom-graphs", Json {})
+    if !fine(sent) { return refused(sent) }
+    var out: Json[] = []
+    for row in sent.body.list() { out.push(graphBrief(row, false)) }
+    return gave(jsonValue(out))
+}
+
+func getGraph(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", graphPath(input), Json {})
+    return fine(sent) ? gave(graphBrief(sent.body, true)) : problemOf(sent, graphGone(input))
+}
+
+func graphTypes(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/custom-graphs/typings", Json {})
+    return fine(sent) ? said(sent.text) : refused(sent)
+}
+
+func writeGraph(call: Caller, tool: Json, input: Json) ToolAnswer {
+    reading := Json { permission: "dashboards:read" }
+    graphId := input.text("graphId")
+    if graphId != "" {
+        held := ask(call, reading, "GET", graphPath(input), Json {})
+        if !fine(held) { return problemOf(held, graphGone(input)) }
+    }
+    var note = Json {}
+    if input.get("source").exists() && trim(input.text("source")) != "" && !input.flag("skipTypecheck") {
+        checked := ask(call, reading, "POST", "/custom-graphs/check", Json { source: input.get("source") })
+        if !fine(checked) { return refused(checked) }
+        if checked.body.flag("hasErrors") {
+            return wrong("Not saved: the graph source has type errors:\n" + problemLines(checked.body.rows("diagnostics"), 20, "", false) + "\n\nCall get_custom_graph_typings to see the `graph` API, fix the source, and call write_custom_graph again.")
+        }
+        if checked.body.flag("degraded") { note = Json { note: "Type checking was unavailable; only syntax was checked." } }
+    }
+    body := picked(input, ["name", "description", "source"])
+    saved := graphId != "" ? ask(call, tool, "PUT", graphPath(input), body) : ask(call, tool, "POST", "/custom-graphs", body)
+    return fine(saved) ? gave(graphBrief(saved.body, true).merge(note)) : problemOf(saved, graphId != "" ? graphGone(input) : "")
+}
+
+func renderGraph(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", graphPath(input) + "/render", picked(input, ["controls", "button", "trigger"]))
+    return fine(sent) ? gave(sent.body) : problemOf(sent, graphGone(input))
+}
+
+func deleteGraph(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "DELETE", graphPath(input), Json {})
+    return fine(sent) ? gave(Json { "ok": true }) : problemOf(sent, graphGone(input))
+}
+
+// ---- Schedules and GitHub ----
+
+func createSchedule(call: Caller, tool: Json, input: Json) ToolAnswer {
+    body := picked(input, ["resourceId", "accountId", "daysOfWeek", "stopTime", "startTime", "timezone"])
+    sent := ask(call, tool, "POST", "/schedules", body)
+    if !fine(sent) { return problemOf(sent, "") }
+    preview := ask(call, Json { permission: "resources:read" }, "POST", "/schedules/preview", body)
+    schedule := sent.body.get("schedule").present() ? sent.body.get("schedule") : sent.body
+    return gave(Json { schedule, preview: fine(preview) ? preview.body : nothing() })
+}
+
+func issueSettings(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/github-issues", Json {})
+    return fine(sent) ? gave(picked(sent.body, ["settings", "installations"])) : refused(sent)
+}
+
+func pullRequest(call: Caller, tool: Json, input: Json, path: string) ToolAnswer {
+    // The route insists on some size. A blank one is never the recommended one,
+    // so without a size the planner says what stands in the way.
+    size := input.text("recommendedSizeId") != "" ? input.text("recommendedSizeId") : " "
+    change := input.text("sourceKind") == "oversized" ? Json { kind: "resize", recommendedSizeId: size } : Json { kind: "remove" }
+    sent := ask(call, tool, "POST", path, picked(input, ["sourceKind", "sourceId", "resourceId"]).set("change", change))
+    return fine(sent) ? gave(sent.body) : problemOf(sent, "")
+}
+
+export func automationTools() Dict<ToolHandler> {
+    out := dict<ToolHandler>()
+    out.put("list_workflows", listWorkflows)
+    out.put("get_workflow", getWorkflow)
+    out.put("get_workflow_typings", workflowTypes)
+    out.put("check_workflow_source", checkWorkflow)
+    out.put("write_workflow", writeWorkflow)
+    out.put("run_workflow", runWorkflow)
+    out.put("delete_workflow", deleteWorkflow)
+    out.put("write_workflow_secret", writeSecret)
+    out.put("delete_workflow_secret", deleteSecret)
+    out.put("list_custom_graphs", listGraphs)
+    out.put("get_custom_graph", getGraph)
+    out.put("get_custom_graph_typings", graphTypes)
+    out.put("write_custom_graph", writeGraph)
+    out.put("render_custom_graph", renderGraph)
+    out.put("delete_custom_graph", deleteGraph)
+    out.put("create_schedule", createSchedule)
+    out.put("get_github_issue_settings", issueSettings)
+    out.put("preview_iac_pull_request", (call: Caller, tool: Json, input: Json) => pullRequest(call, tool, input, "/github-issues/pull-requests/preview"))
+    out.put("open_iac_pull_request", (call: Caller, tool: Json, input: Json) => pullRequest(call, tool, input, "/github-issues/pull-requests"))
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_provider_stands_for_all_its_interfaces() {
+        types := [Json { name: "Account_aws" }, Json { name: "Resource_aws_s3" }, Json { name: "Resource_awsx_s3" }, Json { name: "Account_cloudflare_r2" }]
+        assertEq(join(matching(types, "aws"), ","), "Account_aws,Resource_aws_s3")
+        assertEq(join(matching(types, "cloudflare-r2"), ","), "Account_cloudflare_r2")
+        assertEq(join(matching(types, "Resource_awsx_s3"), ","), "Resource_awsx_s3")
+    }
+
+    [test]
+    func a_trigger_keeps_only_what_its_kind_uses() {
+        assertEq(triggerOf(Json { kind: "cron", repo: "a/b" }).encode(), "{\"kind\":\"cron\",\"expression\":\"0 * * * *\"}")
+        assertEq(triggerOf(Json { kind: "budget", budgetId: "b", percent: 80 }).encode(), "{\"kind\":\"budget\",\"budgetId\":\"b\",\"percent\":80}")
+    }
+}

@@ -1,0 +1,313 @@
+import { fetchOnce } from "std/host"
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, contains, toLower
+} from "std/str"
+import { floor, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+
+export func pluginId() string {
+    return "heroku"
+}
+
+export func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+export func enc(v: string) string {
+    return encodeUrlComponent(v)
+}
+
+export func makeInstance(opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    rawFields := opts.get("fields")
+    var cleanFields = Json {}
+    if rawFields.kind() == "object" {
+        for key in rawFields.keys() {
+            val := rawFields.get(key)
+            if val.present() && val.kind() != "null" {
+                cleanFields = cleanFields.set(key, val)
+            }
+        }
+    }
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    externalId := opts.text("externalId")
+    displayName := opts.text("displayName") != "" ? opts.text("displayName") : externalId
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    updatedAt := opts.text("updatedAt") != "" ? opts.text("updatedAt") : createdAt
+    outputsVal := opts.get("outputs")
+    resolvedOutputs := outputsVal.kind() == "object" ? outputsVal : Json {}
+
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: cleanFields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt,
+        lastSyncedAt: nowIso
+    }
+    parentTypeId := opts.text("parentTypeId")
+    parentExternalId := opts.text("parentExternalId")
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func externalOf(resourceId: string) string {
+    return externalIdOf(resourceId)
+}
+
+// Split a `<scope>/<id>` externalId (or a full host resource id) into its parts.
+export func parseScopedId(resourceIdOrExternal: string) Json {
+    external := externalOf(resourceIdOrExternal)
+    slash := indexOf(external, "/")
+    if slash <= 0 || slash == len(external) - 1 {
+        return Json {
+            ok: false,
+            error: "Heroku plugin: cannot parse resource id \"" + resourceIdOrExternal + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        scope: substring(external, 0, slash),
+        id: substring(external, slash + 1, len(external))
+    }
+}
+
+export func parseFormArg(raw: Json) Json {
+    var parsed = Json {}
+    if raw.kind() == "string" {
+        p := readJson(raw.asText())
+        if p.kind() == "object" { parsed = p }
+    } else if raw.kind() == "object" {
+        parsed = raw
+    }
+    var out = Json {}
+    for key in parsed.keys() {
+        val := parsed.get(key)
+        out = out.set(key, jsonValue(val.present() && val.kind() != "null" ? val.asText() : ""))
+    }
+    return out
+}
+
+export func parseJsonField(v: Json, fallback: Json) Json {
+    if v.kind() != "string" || v.asText() == "" { return fallback }
+    parsed := readJson(v.asText())
+    return parsed.present() ? parsed : fallback
+}
+
+// Rotate items based on the clock using the golden ratio to spread starts evenly.
+export func rotatedByClock(items: Json[]) Json[] {
+    if items.length <= 1 { return items }
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) % 1
+    start := floor(frac * items.length)
+    if start <= 0 || start >= items.length { return items }
+    var out: Json[] = []
+    var i = start
+    for i < items.length {
+        out.push(items[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        out.push(items[j])
+        j = j + 1
+    }
+    return out
+}
+
+export func pluginAction(label: string, actionId: string, opts: Json) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: opts.text("success")
+    }
+    if opts.text("confirm") != "" {
+        act = act.set("confirmMessage", jsonValue(opts.text("confirm")))
+    }
+    if opts.flag("destructive") {
+        act = act.set("destructive", jsonValue(true))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if opts.flag("danger") {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+export func fieldItems(resource: Json, resourceTypes: Json[], skip: string[]) Json[] {
+    typeId := resource.text("resourceTypeId")
+    var typeDef = jsonValue(null)
+    for rt in resourceTypes {
+        if rt.text("id") == typeId {
+            typeDef = rt
+            break
+        }
+    }
+    fields := resource.get("fields")
+    var items: Json[] = []
+    if typeDef.kind() != "object" { return items }
+    for def in typeDef.rows("fields") {
+        key := def.text("key")
+        if def.text("kind") == "password" || includes(skip, key) { continue }
+        val := fields.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        valText := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        var item = Json {
+            key: def.text("label"),
+            value: valText
+        }
+        if testPattern("(?:id|url|command|path)$", "i", key) {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return items
+}
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        msgVal := parsed.get("message")
+        if msgVal.kind() == "string" && msgVal.asText() != "" { return msgVal.asText() }
+        errVal := parsed.get("error")
+        if errVal.kind() == "string" && errVal.asText() != "" { return errVal.asText() }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func formatApiError(status: number, method: string, path: string, body: string) string {
+    return "Heroku API error " + status + " for " + method + " " + path + ": " + summarizeBody(body)
+}
+
+export func buildQueryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                parts.push(enc(key) + "=" + enc(item.asText()))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+            parts.push(enc(key) + "=" + enc(s))
+        }
+    }
+    return join(parts, "&")
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+export func sendRequest(services: HostServices, caCert: string, req: Json) Json {
+    url := req.text("url")
+    method := req.text("method") != "" ? req.text("method") : "GET"
+    headers := req.get("headers").kind() == "object" ? req.get("headers") : Json {}
+    hasBody := req.get("body").kind() == "string"
+    http := httpOf(services)
+
+    if http.request != null {
+        var reqObj = Json { url, method, headers }
+        if hasBody { reqObj = reqObj.set("body", req.get("body")) }
+        if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+        res := http.request(reqObj)
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Heroku network error" }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            body: res.text("body")
+        }
+    }
+
+    var fetchInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        fetchInput = fetchInput.set("bodyBase64", jsonValue(utf8(req.text("body")).base64()))
+    }
+    res := fetchOnce(fetchInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Heroku network error" }
+    }
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    bodyText := rawBytes.present() ? rawBytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        body: bodyText
+    }
+}
+
+export func sendBinaryRequest(services: HostServices, url: string, method: string, bodyBytes: Bytes) Json {
+    http := httpOf(services)
+    if http.requestBytes != null || http.request != null {
+        var reqObj = Json { url, method, headers: Json {} }
+        var res = Json {}
+        if http.requestBytes != null {
+            res = http.requestBytes(reqObj, bodyBytes)
+        } else if http.request != null {
+            reqObj = reqObj.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            res = http.request(reqObj)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, body: "", error: "Heroku binary upload failed" }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            body: res.text("body")
+        }
+    }
+
+    fetchInput := Json {
+        url,
+        method,
+        headers: Json {},
+        bodyBase64: bodyBytes.base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    res := fetchOnce(fetchInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, body: "", error: "Heroku binary upload failed" }
+    }
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    bodyText := rawBytes.present() ? rawBytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: bodyText
+    }
+}

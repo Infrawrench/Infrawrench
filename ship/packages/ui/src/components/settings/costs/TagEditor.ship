@@ -1,0 +1,99 @@
+import { concat, map } from "std/collections"
+import { primary, secondary } from "../styles"
+import { Field } from "./EditorFields"
+import { RuleEditor } from "./RuleEditor"
+import { StatsSummary } from "./VirtualTags"
+import { replaceRow, removeRow, swapRows } from "./form"
+import { newRule } from "./tagModel"
+
+export func TagEditor(org: string, token: string, draft: Json, options: Json, stats: Json, pending: string, failure: string,
+    change: (value: Json) => void, submit: (action: string) => void) {
+    rules := draft.rows("rules")
+    keys := map(options.rows("keys"),(choice: Json) => choice.text("value"))
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <div class="flex flex-col gap-3">
+                <div class="flex gap-3">
+                    <Field label="Name" id="vtag-name" kind="text" value={draft.text("name")} hint="Team" change={(v: string) => { change(draft.set("name",v)) }} />
+                    <Field label="Key" id="vtag-key" kind={draft.text("id") == "" ? "text" : "locked"} value={draft.text("key")} hint="team"
+                        change={(v: string) => { if draft.text("id") == "" { change(draft.set("key",v)) } }} />
+                </div>
+                <Field label="Description" id="vtag-description" kind="text" value={draft.text("description")} hint="" change={(v: string) => { change(draft.set("description",v)) }} />
+            </div>
+            <div class="flex flex-col gap-3">
+                <h3 class="text-sm font-semibold">Rules</h3>
+                <p class="text-xs text-on-surface-muted whitespace-normal">Rules evaluate top to bottom. A row takes the value of the first rule it matches.</p>
+                {rules.map((rule,i) => (
+                    <RuleEditor org={org} token={token} rule={rule} index={i} count={rules.length} tag={draft.text("key")} keys={keys} metrics={options.rows("metrics")}
+                        change={(next: Json) => { change(draft.set("rules",replaceRow(rules,i,next))) }}
+                        move={(delta: number) => { change(draft.set("rules",swapRows(rules,i,i+delta))) }}
+                        remove={() => { change(draft.set("rules",removeRow(rules,i))) }} />
+                ))}
+                <button class={secondary() + " self-start"} onClick={() => { change(draft.set("rules",concat(rules,[newRule()]))) }}>+ Add rule</button>
+            </div>
+            <Field label="Value for everything no rule matches (optional)" id="vtag-default" kind="text" value={draft.text("defaultValue")} hint="Leave empty to leave it unset"
+                change={(v: string) => { change(draft.set("defaultValue",v)) }} />
+            {stats.get("currencies").present() ? (
+                <div class="flex flex-col border border-border rounded-lg p-3">
+                    <h3 class="text-sm font-semibold">Preview: last 30 days</h3>
+                    <StatsSummary stats={stats} preview={true} />
+                </div>
+            ) : null}
+            {failure != "" ? <p role="alert" class="text-sm text-danger whitespace-normal">{failure}</p> : null}
+            <div class="flex justify-end gap-2">
+                <button class={secondary()} disabled={pending != ""} onClick={() => { submit("cancel") }}>Cancel</button>
+                <button class={secondary()} disabled={pending != ""} onClick={() => { submit("preview") }}>{pending == "preview" ? "Previewing…" : "Preview"}</button>
+                <button class={primary()} disabled={pending != ""} onClick={() => { submit("save") }}>{pending == "save" ? "Saving…" : "Save"}</button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains, controlHtml, controlClick, controlInput } from "std/testing"
+    import { tagDraft, tagInput } from "./tagModel"
+
+    [test]
+    func moving_virtual_tag_rule_retains_values_and_removing_leaves_other_intact() {
+        var draft = tagDraft(Json {}).set("name", "Team").set("key", "team")
+        var actions: string[] = []
+        view := () => TagEditor(
+            "",
+            "",
+            draft,
+            Json {},
+            Json {},
+            "",
+            "",
+            (next: Json) => { draft = next },
+            (action: string) => { actions.push(action) },
+        )
+        ruleValues := () => {
+            var vals: string[] = []
+            for rule in draft.rows("rules") {
+                vals.push(rule.text("value"))
+            }
+            return vals
+        }
+
+        controlInput(view(), "vtag-value-0", "Platform")
+        controlClick(view(), "+ Add rule")
+        assertEq(ruleValues(), ["Platform", ""])
+        controlInput(view(), "vtag-value-1", "Compute")
+        controlClick(view(), "Move rule down")
+        assertEq(ruleValues(), ["Compute", "Platform"])
+
+        submittedRules := tagInput(draft).get("body").rows("rules")
+        assertEq(submittedRules.length, 2)
+        assertEq(submittedRules[0].text("value"), "Compute")
+        assertEq(submittedRules[1].text("value"), "Platform")
+
+        controlClick(view(), "Remove")
+        assertEq(ruleValues(), ["Platform"])
+        assertContains(controlHtml(view(), "Move rule down"), " disabled")
+
+        controlClick(view(), "Cancel")
+        assertEq(actions, ["cancel"])
+    }
+}

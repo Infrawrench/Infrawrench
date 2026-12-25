@@ -1,0 +1,1088 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { indexOf, join, len, split, startsWith, substring, trim } from "std/str"
+import { finite, floor } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted } from "std/collections"
+import {
+    doDelete,
+    doDeleteBody,
+    doExternalRequest,
+    doGet,
+    doGetAll,
+    doPatch,
+    doPost,
+    doPut,
+    doRequestRawBody,
+    idSegment,
+    pickerOpts,
+    tailExternalId
+} from "./api"
+import {
+    mapAutoscalePool,
+    mapCdnEndpoint,
+    mapFirewall,
+    mapLoadBalancer,
+    mapUptimeCheck,
+    mapVpcNatGateway,
+    mapVpcPeering,
+    parseIdList,
+    uptimeRegions
+} from "./service_listers"
+
+export func parsePromptArgs(rawArgs: Json) Json {
+    var first = jsonValue(null)
+    if rawArgs.kind() == "array" {
+        first = rawArgs.at(0)
+    } else if rawArgs.kind() == "string" || rawArgs.kind() == "object" {
+        first = rawArgs
+    }
+    var parsed = jsonValue(null)
+    if first.kind() == "string" && first.asText() != "" {
+        parsed = readJson(first.asText())
+    } else if first.kind() == "object" {
+        parsed = first
+    }
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+    }
+    return out
+}
+
+func numberIn(raw: string, minVal: number, maxVal: number, label: string) Json {
+    t := trim(raw)
+    parsed := t != "" ? readJson(t) : jsonValue(null)
+    if parsed.kind() != "number" || !finite(parsed.asNum()) {
+        return Json { ok: false, error: label + " must be between " + minVal + " and " + maxVal + "." }
+    }
+    n := parsed.asNum()
+    if n < minVal || n > maxVal {
+        return Json { ok: false, error: label + " must be between " + minVal + " and " + maxVal + "." }
+    }
+    return Json { ok: true, value: n }
+}
+
+func parseNumList(raw: string) Json[] {
+    var out: Json[] = []
+    for item in parseIdList(raw) {
+        parsed := readJson(item)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            out.push(parsed)
+        }
+    }
+    return out
+}
+
+export func loadBalancerPutBody(lb: Json) Json {
+    readOnly := ["id", "ip", "ipv6", "status", "created_at", "algorithm", "size"]
+    var body = Json {}
+    if lb.kind() == "object" {
+        for k in lb.keys() {
+            if includes(readOnly, k) { continue }
+            v := lb.get(k)
+            if v.present() && v.kind() != "null" {
+                body = body.set(k, v)
+            }
+        }
+    }
+    reg := lb.get("region")
+    if reg.kind() == "object" && reg.text("slug") != "" {
+        body = body.set("region", jsonValue(reg.text("slug")))
+    }
+    if lb.text("tag") != "" {
+        body = body.dropKey("droplet_ids")
+    } else {
+        body = body.dropKey("tag")
+    }
+    return body
+}
+
+func putLoadBalancer(cfg: Json, http: HttpHostServices, id: string, mutate: (b: Json) => Json) Json {
+    seg := idSegment(id)
+    if !seg.flag("ok") { return seg }
+    path := "/load_balancers/" + seg.text("value")
+    curRes := doGet(cfg, http, path, Json {})
+    if !curRes.flag("ok") { return curRes }
+    baseBody := loadBalancerPutBody(curRes.get("body").get("load_balancer"))
+    mutated := mutate(baseBody)
+    if !mutated.flag("ok") { return mutated }
+    putRes := doRequestRawBody(cfg, http, "PUT", path, mutated.get("body").encode(), Json {}, "json")
+    if !putRes.flag("ok") { return putRes }
+    return Json { ok: true, lb: putRes.get("body").get("load_balancer") }
+}
+
+func firewallRulesFromPrompt(values: Json) Json {
+    protocol := values.text("protocol") != "" ? values.text("protocol") : "tcp"
+    addresses := parseIdList(values.text("addresses"))
+    addrList := addresses.length > 0 ? addresses : ["0.0.0.0/0", "::/0"]
+    rawPorts := trim(values.text("ports"))
+    ports := protocol == "icmp" ? "0" : (rawPorts != "" ? rawPorts : "0")
+    target := Json { addresses: addrList }
+    var rule = Json { protocol, ports }
+    if values.text("action") == "deny" {
+        rule = rule.set("action", jsonValue("deny"))
+    }
+    if values.text("direction") == "outbound" {
+        rule = rule.set("destinations", target)
+        return Json { outbound_rules: [rule] }
+    }
+    rule = rule.set("sources", target)
+    return Json { inbound_rules: [rule] }
+}
+
+export func updateDoServiceResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    fields: Json
+) Json {
+    id := tailExternalId(resourceId)
+    segRes := idSegment(id)
+    if !segRes.flag("ok") { return segRes }
+    seg := segRes.text("value")
+    has := (k: string) => fields.get(k).exists()
+
+    if typeId == "load-balancer" {
+        lbRes := putLoadBalancer(cfg, http, id, (body: Json) => {
+            var next = body
+            if has("name") { next = next.set("name", jsonValue(fields.text("name"))) }
+            if has("sizeUnit") {
+                n := numberIn(fields.text("sizeUnit"), 1, 100, "Nodes")
+                if !n.flag("ok") { return n }
+                next = next.set("size_unit", n.get("value"))
+            }
+            if has("httpIdleTimeoutSeconds") {
+                n := numberIn(fields.text("httpIdleTimeoutSeconds"), 30, 600, "HTTP idle timeout")
+                if !n.flag("ok") { return n }
+                next = next.set("http_idle_timeout_seconds", n.get("value"))
+            }
+            if has("redirectHttpToHttps") {
+                next = next.set("redirect_http_to_https", jsonValue(fields.text("redirectHttpToHttps") == "true"))
+            }
+            if has("enableProxyProtocol") {
+                next = next.set("enable_proxy_protocol", jsonValue(fields.text("enableProxyProtocol") == "true"))
+            }
+            if has("enableBackendKeepalive") {
+                next = next.set("enable_backend_keepalive", jsonValue(fields.text("enableBackendKeepalive") == "true"))
+            }
+            if has("tlsCipherPolicy") && fields.text("tlsCipherPolicy") != "" {
+                next = next.set("tls_cipher_policy", jsonValue(fields.text("tlsCipherPolicy")))
+            }
+            return Json { ok: true, body: next }
+        })
+        if !lbRes.flag("ok") { return lbRes }
+        return Json { ok: true, handled: true, item: mapLoadBalancer(lbRes.get("lb"), accountId) }
+    }
+
+    if typeId == "firewall" {
+        curRes := doGet(cfg, http, "/firewalls/" + seg, Json {})
+        if !curRes.flag("ok") { return curRes }
+        fw := curRes.get("body").get("firewall")
+        putRes := doPut(cfg, http, "/firewalls/" + seg, Json {}, Json {
+            name: has("name") ? fields.text("name") : fw.text("name"),
+            inbound_rules: fw.rows("inbound_rules"),
+            outbound_rules: fw.rows("outbound_rules"),
+            droplet_ids: fw.rows("droplet_ids"),
+            tags: fw.rows("tags")
+        })
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, handled: true, item: mapFirewall(putRes.get("body").get("firewall"), accountId) }
+    }
+
+    if typeId == "cdn-endpoint" {
+        var body = Json {}
+        if has("ttl") {
+            ttlNum := readJson(trim(fields.text("ttl")))
+            if ttlNum.kind() == "number" { body = body.set("ttl", ttlNum) }
+        }
+        if has("customDomain") { body = body.set("custom_domain", jsonValue(fields.text("customDomain"))) }
+        if has("certificateId") { body = body.set("certificate_id", jsonValue(fields.text("certificateId"))) }
+        putRes := doPut(cfg, http, "/cdn/endpoints/" + seg, Json {}, body)
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, handled: true, item: mapCdnEndpoint(putRes.get("body").get("endpoint"), accountId) }
+    }
+
+    if typeId == "uptime-check" {
+        curRes := doGet(cfg, http, "/uptime/checks/" + seg, Json {})
+        if !curRes.flag("ok") { return curRes }
+        chk := curRes.get("body").get("check")
+        var regs: string[] = []
+        if has("regions") {
+            regs = parseIdList(fields.text("regions"))
+        } else {
+            for r in chk.rows("regions") { regs.push(r.asText()) }
+        }
+        var valid: string[] = []
+        for vr in uptimeRegions() { valid.push(vr.text("id")) }
+        var bad: string[] = []
+        for r in regs {
+            if !includes(valid, r) { bad.push(r) }
+        }
+        if bad.length > 0 {
+            return Json { ok: false, error: "Unknown region " + join(bad, ", ") + ". Use any of: " + join(valid, ", ") + "." }
+        }
+        curEnabled := chk.get("enabled").kind() == "boolean" ? chk.flag("enabled") : true
+        putRes := doPut(cfg, http, "/uptime/checks/" + seg, Json {}, Json {
+            name: has("name") ? fields.text("name") : chk.text("name"),
+            "type": has("type") ? fields.text("type") : chk.text("type"),
+            target: has("target") ? fields.text("target") : chk.text("target"),
+            regions: regs,
+            enabled: has("enabled") ? fields.text("enabled") == "true" : curEnabled
+        })
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, handled: true, item: mapUptimeCheck(putRes.get("body").get("check"), accountId) }
+    }
+
+    if typeId == "vpc-nat-gateway" {
+        curRes := doGet(cfg, http, "/vpc_nat_gateways/" + seg, Json {})
+        if !curRes.flag("ok") { return curRes }
+        g := curRes.get("body").get("vpc_nat_gateway")
+        var sizeVal = g.get("size")
+        if has("size") {
+            n := numberIn(fields.text("size"), 1, 5, "Size")
+            if !n.flag("ok") { return n }
+            sizeVal = n.get("value")
+        }
+        var vpcsOut: Json[] = []
+        for v in g.rows("vpcs") {
+            var item = Json {}
+            if v.get("vpc_uuid").exists() { item = item.set("vpc_uuid", v.get("vpc_uuid")) }
+            if v.text("subnet_uuid") != "" { item = item.set("subnet_uuid", jsonValue(v.text("subnet_uuid"))) }
+            if v.get("default_gateway").kind() == "boolean" {
+                item = item.set("default_gateway", v.get("default_gateway"))
+            }
+            vpcsOut.push(item)
+        }
+        pickTimeout := (fk: string, ak: string) => {
+            if has(fk) && fields.text(fk) != "" {
+                p := readJson(trim(fields.text(fk)))
+                if p.kind() == "number" { return p }
+            }
+            return g.get(ak)
+        }
+        putRes := doPut(cfg, http, "/vpc_nat_gateways/" + seg, Json {}, Json {
+            name: has("name") ? fields.text("name") : g.text("name"),
+            size: sizeVal,
+            vpcs: vpcsOut,
+            udp_timeout_seconds: pickTimeout("udpTimeoutSeconds", "udp_timeout_seconds"),
+            tcp_timeout_seconds: pickTimeout("tcpTimeoutSeconds", "tcp_timeout_seconds"),
+            icmp_timeout_seconds: pickTimeout("icmpTimeoutSeconds", "icmp_timeout_seconds")
+        })
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, handled: true, item: mapVpcNatGateway(putRes.get("body").get("vpc_nat_gateway"), accountId) }
+    }
+
+    if typeId == "vpc-peering" {
+        patchRes := doPatch(cfg, http, "/vpc_peerings/" + seg, Json {}, Json { name: fields.text("name") })
+        if !patchRes.flag("ok") { return patchRes }
+        return Json { ok: true, handled: true, item: mapVpcPeering(patchRes.get("body").get("vpc_peering"), accountId) }
+    }
+
+    if typeId == "autoscale-pool" {
+        path := "/droplets/autoscale/" + seg
+        curRes := doGet(cfg, http, path, Json {})
+        if !curRes.flag("ok") { return curRes }
+        pool := curRes.get("body").get("autoscale_pool")
+        before := pool.get("config").kind() == "object" ? pool.get("config") : Json {}
+        mode := fields.text("mode") != "" ? fields.text("mode") : (before.get("target_number_instances").present() ? "static" : "dynamic")
+        pick := (fk: string, ak: string) => has(fk) ? fields.text(fk) : (before.get(ak).present() ? before.get(ak).asText() : "")
+
+        var config = Json {}
+        if mode == "static" {
+            rawTarget := pick("targetNumberInstances", "target_number_instances")
+            fallbackTarget := rawTarget != "" ? rawTarget : (pool.get("active_resources_count").present() ? pool.get("active_resources_count").asText() : "1")
+            n := numberIn(fallbackTarget, 1, 1000, "Fixed Droplet count")
+            if !n.flag("ok") { return n }
+            config = Json { target_number_instances: n.num("value") }
+        } else {
+            minN := numberIn(pick("minInstances", "min_instances"), 1, 500, "Min Droplets")
+            if !minN.flag("ok") { return minN }
+            maxN := numberIn(pick("maxInstances", "max_instances"), 1, 1000, "Max Droplets")
+            if !maxN.flag("ok") { return maxN }
+            config = Json {
+                min_instances: minN.num("value"),
+                max_instances: maxN.num("value")
+            }
+            var hasCpu = false
+            var cpuVal = 0
+            if has("targetCpuUtilization") {
+                if fields.text("targetCpuUtilization") != "" {
+                    c := numberIn(fields.text("targetCpuUtilization"), 5, 100, "Target CPU")
+                    if !c.flag("ok") { return c }
+                    hasCpu = true
+                    cpuVal = c.num("value") / 100
+                }
+            } else if before.get("target_cpu_utilization").present() {
+                hasCpu = true
+                cpuVal = before.num("target_cpu_utilization")
+            }
+            var hasMem = false
+            var memVal = 0
+            if has("targetMemoryUtilization") {
+                if fields.text("targetMemoryUtilization") != "" {
+                    m := numberIn(fields.text("targetMemoryUtilization"), 5, 100, "Target memory")
+                    if !m.flag("ok") { return m }
+                    hasMem = true
+                    memVal = m.num("value") / 100
+                }
+            } else if before.get("target_memory_utilization").present() {
+                hasMem = true
+                memVal = before.num("target_memory_utilization")
+            }
+            if !hasCpu && !hasMem {
+                return Json { ok: false, error: "A dynamic pool needs a target CPU or memory utilisation." }
+            }
+            if hasCpu { config = config.set("target_cpu_utilization", jsonValue(cpuVal)) }
+            if hasMem { config = config.set("target_memory_utilization", jsonValue(memVal)) }
+            cooldown := pick("cooldownMinutes", "cooldown_minutes")
+            if cooldown != "" {
+                cd := numberIn(cooldown, 5, 20, "Cooldown")
+                if !cd.flag("ok") { return cd }
+                config = config.set("cooldown_minutes", cd.get("value"))
+            }
+            if minN.num("value") > maxN.num("value") {
+                return Json { ok: false, error: "Min Droplets can't exceed Max Droplets." }
+            }
+        }
+        template := pool.get("droplet_template").kind() == "object" ? pool.get("droplet_template") : Json {}
+        body := Json {
+            name: pool.text("name"),
+            config,
+            droplet_template: template
+        }
+        putRes := doRequestRawBody(cfg, http, "PUT", path, body.encode(), Json {}, "json")
+        if !putRes.flag("ok") { return putRes }
+        return Json { ok: true, handled: true, item: mapAutoscalePool(putRes.get("body").get("autoscale_pool"), accountId) }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func deleteDoServiceResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    var prefix = ""
+    if typeId == "load-balancer" { prefix = "/load_balancers/" }
+    else if typeId == "firewall" { prefix = "/firewalls/" }
+    else if typeId == "certificate" { prefix = "/certificates/" }
+    else if typeId == "cdn-endpoint" { prefix = "/cdn/endpoints/" }
+    else if typeId == "uptime-check" { prefix = "/uptime/checks/" }
+    else if typeId == "vpc-nat-gateway" { prefix = "/vpc_nat_gateways/" }
+    else if typeId == "vpc-peering" { prefix = "/vpc_peerings/" }
+    else if typeId == "app" { prefix = "/apps/" }
+    else if typeId == "autoscale-pool" { prefix = "/droplets/autoscale/" }
+    if prefix == "" { return Json { ok: true, handled: false } }
+    seg := idSegment(tailExternalId(resourceId))
+    if !seg.flag("ok") { return seg }
+    res := doDelete(cfg, http, prefix + seg.text("value"), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, handled: true }
+}
+
+export func invokeDoServiceAction(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, actionId: string) Json {
+    segRes := idSegment(tailExternalId(resourceId))
+    if !segRes.flag("ok") { return segRes }
+    seg := segRes.text("value")
+
+    if typeId == "app" {
+        if actionId == "app-deploy" || actionId == "app-force-rebuild" {
+            res := doPost(cfg, http, "/apps/" + seg + "/deployments", Json {}, Json { force_build: actionId == "app-force-rebuild" })
+            return res.flag("ok") ? Json { ok: true, handled: true } : res
+        }
+        if actionId == "app-restart" {
+            res := doPost(cfg, http, "/apps/" + seg + "/restart", Json {}, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true } : res
+        }
+        if actionId == "app-cancel-deployment" {
+            appRes := doGet(cfg, http, "/apps/" + seg, Json {})
+            if !appRes.flag("ok") { return appRes }
+            app := appRes.get("body").get("app")
+            inProg := app.get("in_progress_deployment")
+            pend := app.get("pending_deployment")
+            depId := inProg.kind() == "object" && inProg.text("id") != "" ? inProg.text("id") : (pend.kind() == "object" ? pend.text("id") : "")
+            if depId == "" {
+                return Json { ok: false, error: "This app has no deployment in progress." }
+            }
+            dSeg := idSegment(depId)
+            if !dSeg.flag("ok") { return dSeg }
+            res := doPost(cfg, http, "/apps/" + seg + "/deployments/" + dSeg.text("value") + "/cancel", Json {}, jsonValue(null))
+            return res.flag("ok") ? Json { ok: true, handled: true } : res
+        }
+        if actionId == "app-commit-rollback" {
+            res := doPost(cfg, http, "/apps/" + seg + "/rollback/commit", Json {}, jsonValue(null))
+            return res.flag("ok") ? Json { ok: true, handled: true } : res
+        }
+        if actionId == "app-revert-rollback" {
+            res := doPost(cfg, http, "/apps/" + seg + "/rollback/revert", Json {}, jsonValue(null))
+            return res.flag("ok") ? Json { ok: true, handled: true } : res
+        }
+    }
+
+    if typeId == "uptime-check" && (actionId == "uptime-enable" || actionId == "uptime-disable") {
+        curRes := doGet(cfg, http, "/uptime/checks/" + seg, Json {})
+        if !curRes.flag("ok") { return curRes }
+        c := curRes.get("body").get("check")
+        putRes := doPut(cfg, http, "/uptime/checks/" + seg, Json {}, Json {
+            name: c.text("name"),
+            "type": c.text("type"),
+            target: c.text("target"),
+            regions: c.rows("regions"),
+            enabled: actionId == "uptime-enable"
+        })
+        return putRes.flag("ok") ? Json { ok: true, handled: true } : putRes
+    }
+
+    if typeId == "autoscale-pool" && actionId == "autoscale-delete-with-droplets" {
+        res := doDeleteBody(cfg, http, "/droplets/autoscale/" + seg + "/dangerous", jsonValue(null), Json { "X-Dangerous": "true" })
+        return res.flag("ok") ? Json { ok: true, handled: true } : res
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func executeDoServiceCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    id := tailExternalId(resourceId)
+    segRes := idSegment(id)
+    if !segRes.flag("ok") { return segRes }
+    seg := segRes.text("value")
+    values := parsePromptArgs(rawArgs)
+
+    if typeId == "load-balancer" {
+        if command == "lb-add-droplets" || command == "lb-remove-droplets" {
+            dropletIds := parseNumList(values.text("dropletIds"))
+            if dropletIds.length == 0 {
+                return Json { ok: false, error: "Pick at least one Droplet." }
+            }
+            body := Json { droplet_ids: dropletIds }
+            path := "/load_balancers/" + seg + "/droplets"
+            res := command == "lb-add-droplets" ? doPost(cfg, http, path, Json {}, body) : doDeleteBody(cfg, http, path, body, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "lb-add-rule" {
+            entry := values.text("entryProtocol") != "" ? values.text("entryProtocol") : "http"
+            ePort := numberIn(values.text("entryPort"), 1, 65535, "Entry port")
+            if !ePort.flag("ok") { return ePort }
+            tPort := numberIn(values.text("targetPort"), 1, 65535, "Target port")
+            if !tPort.flag("ok") { return tPort }
+            var rule = Json {
+                entry_protocol: entry,
+                entry_port: ePort.num("value"),
+                target_protocol: values.text("targetProtocol") != "" ? values.text("targetProtocol") : "http",
+                target_port: tPort.num("value")
+            }
+            if values.text("tlsPassthrough") == "true" {
+                rule = rule.set("tls_passthrough", jsonValue(true))
+            } else if includes(["https", "http2", "http3"], entry) {
+                if values.text("certificateId") == "" {
+                    return Json { ok: false, error: "A TLS entry protocol needs a certificate or TLS passthrough." }
+                }
+                rule = rule.set("certificate_id", jsonValue(values.text("certificateId")))
+            }
+            res := doPost(cfg, http, "/load_balancers/" + seg + "/forwarding_rules", Json {}, Json { forwarding_rules: [rule] })
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "lb-remove-rule" {
+            rule := readJson(values.text("rule"))
+            if rule.kind() != "object" {
+                return Json { ok: false, error: "Pick the rule to remove." }
+            }
+            res := doDeleteBody(cfg, http, "/load_balancers/" + seg + "/forwarding_rules", Json { forwarding_rules: [rule] }, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "lb-health-check" {
+            protocol := values.text("protocol") != "" ? values.text("protocol") : "http"
+            port := numberIn(values.text("port"), 1, 65535, "Port")
+            if !port.flag("ok") { return port }
+            interval := numberIn(values.text("checkIntervalSeconds"), 3, 300, "Interval")
+            if !interval.flag("ok") { return interval }
+            timeout := numberIn(values.text("responseTimeoutSeconds"), 3, 300, "Timeout")
+            if !timeout.flag("ok") { return timeout }
+            unhealthy := numberIn(values.text("unhealthyThreshold"), 2, 10, "Unhealthy threshold")
+            if !unhealthy.flag("ok") { return unhealthy }
+            healthy := numberIn(values.text("healthyThreshold"), 2, 10, "Healthy threshold")
+            if !healthy.flag("ok") { return healthy }
+            var hc = Json {
+                protocol,
+                port: port.num("value"),
+                check_interval_seconds: interval.num("value"),
+                response_timeout_seconds: timeout.num("value"),
+                unhealthy_threshold: unhealthy.num("value"),
+                healthy_threshold: healthy.num("value")
+            }
+            if protocol != "tcp" {
+                hc = hc.set("path", jsonValue(values.text("path") != "" ? values.text("path") : "/"))
+            }
+            res := putLoadBalancer(cfg, http, id, (body: Json) => Json { ok: true, body: body.set("health_check", hc) })
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+    }
+
+    if typeId == "firewall" {
+        if command == "fw-add-rule" {
+            res := doPost(cfg, http, "/firewalls/" + seg + "/rules", Json {}, firewallRulesFromPrompt(values))
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "fw-remove-rule" {
+            raw := values.text("rule")
+            sep := indexOf(raw, ":")
+            dir := sep >= 0 ? substring(raw, 0, sep) : ""
+            ruleJson := sep >= 0 ? substring(raw, sep + 1, len(raw)) : ""
+            rule := readJson(ruleJson)
+            if rule.kind() != "object" {
+                return Json { ok: false, error: "Pick the rule to remove." }
+            }
+            body := dir == "outbound" ? Json { outbound_rules: [rule] } : Json { inbound_rules: [rule] }
+            res := doDeleteBody(cfg, http, "/firewalls/" + seg + "/rules", body, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "fw-add-droplets" || command == "fw-remove-droplets" {
+            dropletIds := parseNumList(values.text("dropletIds"))
+            if dropletIds.length == 0 {
+                return Json { ok: false, error: "Pick at least one Droplet." }
+            }
+            body := Json { droplet_ids: dropletIds }
+            path := "/firewalls/" + seg + "/droplets"
+            res := command == "fw-add-droplets" ? doPost(cfg, http, path, Json {}, body) : doDeleteBody(cfg, http, path, body, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "fw-add-tags" || command == "fw-remove-tags" {
+            tags := parseIdList(values.text("tags"))
+            if tags.length == 0 {
+                return Json { ok: false, error: "Pick at least one tag." }
+            }
+            body := Json { tags }
+            path := "/firewalls/" + seg + "/tags"
+            res := command == "fw-add-tags" ? doPost(cfg, http, path, Json {}, body) : doDeleteBody(cfg, http, path, body, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+    }
+
+    if typeId == "cdn-endpoint" {
+        if command == "cdn-purge" {
+            files := parseIdList(values.text("files"))
+            res := doDeleteBody(cfg, http, "/cdn/endpoints/" + seg + "/cache", Json {
+                files: files.length > 0 ? files : ["*"]
+            }, Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "cdn-custom-domain" {
+            domain := trim(values.text("customDomain"))
+            if domain != "" && values.text("certificateId") == "" {
+                return Json { ok: false, error: "A custom domain needs a certificate that covers it." }
+            }
+            res := doPut(cfg, http, "/cdn/endpoints/" + seg, Json {}, Json {
+                custom_domain: domain,
+                certificate_id: domain != "" ? values.text("certificateId") : ""
+            })
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+    }
+
+    if typeId == "uptime-check" {
+        if command == "uptime-add-alert" {
+            alertType := values.text("type") != "" ? values.text("type") : "down"
+            slackUrl := trim(values.text("slackUrl"))
+            var slackList: Json[] = []
+            if slackUrl != "" {
+                slackList.push(Json {
+                    url: slackUrl,
+                    channel: values.text("slackChannel") != "" ? values.text("slackChannel") : "#alerts"
+                })
+            }
+            var body = Json {
+                name: values.text("name") != "" ? values.text("name") : alertType + " alert",
+                "type": alertType,
+                period: values.text("period") != "" ? values.text("period") : "2m",
+                notifications: Json {
+                    email: parseIdList(values.text("emails")),
+                    slack: slackList
+                }
+            }
+            if alertType == "latency" || alertType == "ssl_expiry" {
+                rawThresh := trim(values.text("threshold"))
+                parsedThresh := rawThresh != "" ? readJson(rawThresh) : jsonValue(null)
+                defaultThresh := alertType == "latency" ? 1000 : 30
+                thresh := parsedThresh.kind() == "number" && parsedThresh.asNum() > 0 ? parsedThresh.asNum() : defaultThresh
+                body = body.set("threshold", jsonValue(thresh))
+                body = body.set("comparison", jsonValue(alertType == "latency" ? "greater_than" : "less_than"))
+            }
+            res := doPost(cfg, http, "/uptime/checks/" + seg + "/alerts", Json {}, body)
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "uptime-delete-alert" {
+            alertId := values.text("alertId")
+            if alertId == "" { return Json { ok: false, error: "Missing alert id." } }
+            aSeg := idSegment(alertId)
+            if !aSeg.flag("ok") { return aSeg }
+            res := doDelete(cfg, http, "/uptime/checks/" + seg + "/alerts/" + aSeg.text("value"), Json {})
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+    }
+
+    if typeId == "app" {
+        if command == "app-rollback" {
+            depId := values.text("deploymentId")
+            if depId == "" { return Json { ok: false, error: "Pick the deployment to roll back to." } }
+            res := doPost(cfg, http, "/apps/" + seg + "/rollback", Json {}, Json {
+                deployment_id: depId,
+                skip_pin: values.text("pin") != "true"
+            })
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+        if command == "app-restart-components" {
+            components := parseIdList(values.text("components"))
+            body := components.length > 0 ? Json { components } : Json {}
+            res := doPost(cfg, http, "/apps/" + seg + "/restart", Json {}, body)
+            return res.flag("ok") ? Json { ok: true, handled: true, body: Json { ok: true } } : res
+        }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+func dropletOption(d: Json) Json {
+    slug := d.get("region").text("slug")
+    name := d.text("name") != "" ? d.text("name") : d.text("id")
+    return Json {
+        id: d.text("id"),
+        label: slug != "" ? name + " (" + slug + ")" : name,
+        region: slug
+    }
+}
+
+export func enrichDoServiceDetail(cfg: Json, http: HttpHostServices, resource: Json) Json {
+    id := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resource.text("id"))
+    segRes := idSegment(id)
+    if !segRes.flag("ok") { return resource }
+    seg := segRes.text("value")
+    rtId := resource.text("resourceTypeId")
+    var out = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+    if rtId == "load-balancer" {
+        dRes := doGetAll(cfg, http, "/droplets", "droplets", pickerOpts())
+        cRes := doGetAll(cfg, http, "/certificates", "certificates", pickerOpts())
+        region := resource.get("fields").text("region")
+        var dOpts: Json[] = []
+        if dRes.flag("ok") {
+            for d in dRes.rows("items") {
+                opt := dropletOption(d)
+                if region == "" || opt.text("region") == region { dOpts.push(opt) }
+            }
+        }
+        var cOpts: Json[] = []
+        if cRes.flag("ok") {
+            for c in cRes.rows("items") {
+                cOpts.push(Json { id: c.text("id"), label: c.text("name") != "" ? c.text("name") : c.text("id") })
+            }
+        }
+        out = out.set("__droplets__", jsonValue(jsonValue(dOpts).encode()))
+        out = out.set("__certificates__", jsonValue(jsonValue(cOpts).encode()))
+        return resource.set("resolvedOutputs", out)
+    }
+
+    if rtId == "firewall" {
+        dRes := doGetAll(cfg, http, "/droplets", "droplets", pickerOpts())
+        tRes := doGetAll(cfg, http, "/tags", "tags", pickerOpts())
+        var dOpts: Json[] = []
+        if dRes.flag("ok") {
+            for d in dRes.rows("items") { dOpts.push(dropletOption(d)) }
+        }
+        var tOpts: string[] = []
+        if tRes.flag("ok") {
+            for t in tRes.rows("items") {
+                if t.text("name") != "" { tOpts.push(t.text("name")) }
+            }
+        }
+        out = out.set("__droplets__", jsonValue(jsonValue(dOpts).encode()))
+        out = out.set("__tags__", jsonValue(jsonValue(tOpts).encode()))
+        return resource.set("resolvedOutputs", out)
+    }
+
+    if rtId == "cdn-endpoint" {
+        cRes := doGetAll(cfg, http, "/certificates", "certificates", pickerOpts())
+        var cOpts: Json[] = []
+        if cRes.flag("ok") {
+            for c in cRes.rows("items") {
+                cOpts.push(Json { id: c.text("id"), label: c.text("name") != "" ? c.text("name") : c.text("id") })
+            }
+        }
+        out = out.set("__certificates__", jsonValue(jsonValue(cOpts).encode()))
+        return resource.set("resolvedOutputs", out)
+    }
+
+    if rtId == "uptime-check" {
+        stRes := doGet(cfg, http, "/uptime/checks/" + seg + "/state", Json {})
+        alRes := doGetAll(cfg, http, "/uptime/checks/" + seg + "/alerts", "alerts", pickerOpts())
+        stObj := stRes.flag("ok") && stRes.get("body").get("state").kind() == "object" ? stRes.get("body").get("state") : Json {}
+        alerts := alRes.flag("ok") ? alRes.rows("items") : []
+        out = out.set("__state__", jsonValue(stObj.encode()))
+        out = out.set("__alerts__", jsonValue(jsonValue(alerts).encode()))
+        return resource.set("resolvedOutputs", out)
+    }
+
+    if rtId == "app" {
+        appRes := doGet(cfg, http, "/apps/" + seg, Json {})
+        depRes := doGet(cfg, http, "/apps/" + seg + "/deployments", Json { per_page: 20 })
+        var deps: Json[] = []
+        if depRes.flag("ok") {
+            for d in depRes.get("body").rows("deployments") {
+                deps.push(Json {
+                    id: d.text("id"),
+                    phase: d.text("phase"),
+                    cause: d.text("cause"),
+                    createdAt: d.text("created_at")
+                })
+            }
+        }
+        app := appRes.flag("ok") ? appRes.get("body").get("app") : Json {}
+        pinned := app.get("pinned_deployment").kind() == "object" ? app.get("pinned_deployment").text("id") : ""
+        var domains: Json[] = []
+        for dom in app.rows("domains") {
+            domains.push(Json {
+                domain: dom.get("spec").text("domain"),
+                phase: dom.text("phase")
+            })
+        }
+        out = out.set("__deployments__", jsonValue(jsonValue(deps).encode()))
+        out = out.set("__pinned__", jsonValue(pinned))
+        out = out.set("__domains__", jsonValue(jsonValue(domains).encode()))
+        return resource.set("resolvedOutputs", out)
+    }
+
+    if rtId == "autoscale-pool" {
+        memRes := doGetAll(cfg, http, "/droplets/autoscale/" + seg + "/members", "droplets", pickerOpts())
+        hisRes := doGet(cfg, http, "/droplets/autoscale/" + seg + "/history", Json { per_page: 20 })
+        members := memRes.flag("ok") ? memRes.rows("items") : []
+        history := hisRes.flag("ok") ? hisRes.get("body").rows("history") : []
+        out = out.set("__members__", jsonValue(jsonValue(members).encode()))
+        out = out.set("__history__", jsonValue(jsonValue(history).encode()))
+        return resource.set("resolvedOutputs", out)
+    }
+
+    return resource
+}
+
+export func appLogTypes() string[] {
+    return ["RUN", "BUILD", "DEPLOY", "RUN_RESTARTED"]
+}
+
+export func fetchDoAppLogs(cfg: Json, http: HttpHostServices, resourceId: string, params: Json) Json {
+    id := tailExternalId(resourceId)
+    segRes := idSegment(id)
+    containers := appLogTypes()
+    requested := params.text("container")
+    logType := includes(containers, requested) ? requested : "RUN"
+    tail := params.num("tailLines") > 0 ? params.num("tailLines") : 200
+    if !segRes.flag("ok") {
+        return Json { text: "Couldn't load " + logType + " logs: " + segRes.text("error") + "\n", containers, activeContainer: logType }
+    }
+    path := "/apps/" + segRes.text("value") + "/logs?type=" + logType + "&follow=false&tail_lines=" + encodeUrlComponent("" + tail)
+    res := doRequestRawBody(cfg, http, "GET", path, "", Json {}, "json")
+    if !res.flag("ok") {
+        return Json { text: "Couldn't load " + logType + " logs: " + res.text("error") + "\n", containers, activeContainer: logType }
+    }
+    var chunks: string[] = []
+    for uVal in res.get("body").rows("historic_urls") {
+        u := uVal.asText()
+        if !startsWith(u, "https://") && !startsWith(u, "http://") { continue }
+        chunkRes := doExternalRequest(http, "GET", u, u, Json {}, "", "text")
+        if chunkRes.flag("ok") && chunkRes.text("body") != "" {
+            chunks.push(chunkRes.text("body"))
+        }
+    }
+    var allLines: string[] = []
+    for line in split(join(chunks, "\n"), "\n") {
+        if line != "" { allLines.push(line) }
+    }
+    startIdx := allLines.length > tail ? allLines.length - tail : 0
+    var sliced: string[] = []
+    var i = startIdx
+    for i < allLines.length {
+        sliced.push(allLines[i])
+        i = i + 1
+    }
+    text := sliced.length > 0 ? join(sliced, "\n") + "\n" : "No " + logType + " logs available for the active deployment yet.\n"
+    return Json { text, containers, activeContainer: logType }
+}
+
+export func getDoAppSpec(cfg: Json, http: HttpHostServices, resourceId: string) Json {
+    seg := idSegment(tailExternalId(resourceId))
+    if !seg.flag("ok") { return seg }
+    res := doGet(cfg, http, "/apps/" + seg.text("value"), Json {})
+    if !res.flag("ok") { return res }
+    spec := res.get("body").get("app").get("spec")
+    specObj := spec.kind() == "object" ? spec : Json {}
+    return Json { ok: true, manifest: specObj.pretty() }
+}
+
+export func applyDoAppSpec(cfg: Json, http: HttpHostServices, resourceId: string, manifest: string) Json {
+    spec := readJson(manifest)
+    if !spec.exists() {
+        return Json { ok: false, error: "The app spec must be valid JSON." }
+    }
+    if spec.kind() != "object" {
+        return Json { ok: false, error: "The app spec must be a JSON object." }
+    }
+    seg := idSegment(tailExternalId(resourceId))
+    if !seg.flag("ok") { return seg }
+    res := doPut(cfg, http, "/apps/" + seg.text("value"), Json {}, Json { spec })
+    return res.flag("ok") ? Json { ok: true } : res
+}
+
+func promSeries(cfg: Json, http: HttpHostServices, path: string, query: Json, label: string, unit: string, doSplit: bool) Json[] {
+    res := doGet(cfg, http, path, query)
+    if !res.flag("ok") { return [] }
+    data := res.get("body").get("data")
+    if data.kind() != "object" { return [] }
+    var results: Json[] = []
+    for r in data.rows("result") {
+        if r.rows("values").length > 0 { results.push(r) }
+    }
+    if results.length == 0 { return [] }
+
+    var varying: string[] = []
+    if doSplit && results.length > 1 {
+        var allKeys: string[] = []
+        for r in results {
+            metric := r.get("metric")
+            if metric.kind() == "object" {
+                for k in metric.keys() {
+                    if !includes(allKeys, k) { allKeys.push(k) }
+                }
+            }
+        }
+        for k in allKeys {
+            var seen: string[] = []
+            for r in results {
+                v := r.get("metric").text(k)
+                if !includes(seen, v) { seen.push(v) }
+            }
+            if seen.length > 1 { varying.push(k) }
+        }
+    }
+
+    var targets: Json[] = []
+    if doSplit {
+        targets = results
+    } else {
+        targets.push(results[0])
+    }
+
+    var out: Json[] = []
+    for r in targets {
+        var suffixParts: string[] = []
+        for k in varying {
+            v := r.get("metric").text(k)
+            if v != "" { suffixParts.push(v) }
+        }
+        suffix := join(suffixParts, " ")
+        var points: Json[] = []
+        for pair in r.rows("values") {
+            if pair.kind() != "array" { continue }
+            tVal := readJson(pair.at(0).asText())
+            vVal := readJson(pair.at(1).asText())
+            if tVal.kind() == "number" && vVal.kind() == "number" {
+                points.push(Json { timestamp: tVal.asNum() * 1000, value: vVal.asNum() })
+            }
+        }
+        out.push(Json {
+            label: suffix != "" ? label + " (" + suffix + ")" : label,
+            unit,
+            points
+        })
+    }
+    return out
+}
+
+export func percentOfSeries(series: Json[], usedLabel: string, limitLabel: string, label: string) Json {
+    var used = jsonValue(null)
+    var limit = jsonValue(null)
+    for s in series {
+        if s.text("label") == usedLabel && !used.present() { used = s }
+        if s.text("label") == limitLabel && !limit.present() { limit = s }
+    }
+    if !used.present() || !limit.present() { return jsonValue(null) }
+    limits := dict<number>()
+    for p in limit.rows("points") {
+        limits.put("" + p.num("timestamp"), p.num("value"))
+    }
+    var points: Json[] = []
+    for p in used.rows("points") {
+        tk := "" + p.num("timestamp")
+        if !limits.has(tk) { continue }
+        cap := limits.getOr(tk, 0)
+        val := p.num("value")
+        if cap > 0 && finite(val) {
+            points.push(Json { timestamp: p.num("timestamp"), value: (val / cap) * 100 })
+        }
+    }
+    return points.length > 0 ? Json { label, unit: "%", points } : jsonValue(null)
+}
+
+func appDailyBandwidth(cfg: Json, http: HttpHostServices, appId: string, startMs: number, endMs: number) Json[] {
+    seg := idSegment(appId)
+    if !seg.flag("ok") { return [] }
+    dayMs := 86400000
+    var days: number[] = []
+    var d = floor(endMs / dayMs) * dayMs
+    floorStart := startMs - (startMs % dayMs)
+    for d >= floorStart && days.length < 31 {
+        days.push(d)
+        d = d - dayMs
+    }
+    var pts: Json[] = []
+    for day in days {
+        res := doGet(cfg, http, "/apps/" + seg.text("value") + "/metrics/bandwidth_daily", Json {
+            date: isoFromMillis(day)
+        })
+        if !res.flag("ok") { continue }
+        for row in res.get("body").rows("app_bandwidth_usage") {
+            aid := row.text("app_id")
+            if aid != "" && aid != appId { continue }
+            bw := readJson(row.text("bandwidth_bytes"))
+            if bw.kind() == "number" && finite(bw.asNum()) {
+                pts.push(Json { timestamp: day, value: bw.asNum() })
+            }
+            break
+        }
+    }
+    if pts.length == 0 { return [] }
+    ordered := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return [Json { label: "Bandwidth (daily)", unit: "bytes", points: ordered }]
+}
+
+export func fetchDoServiceMetrics(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    resource: Json,
+    timeRange: Json
+) Json {
+    id := tailExternalId(resourceId)
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.num("startMs") > 0 ? timeRange.num("startMs") : nowMs - 3600000
+    endMs := timeRange.kind() == "object" && timeRange.num("endMs") > 0 ? timeRange.num("endMs") : nowMs
+    start := "" + floor(startMs / 1000)
+    end := "" + floor(endMs / 1000)
+
+    if typeId == "load-balancer" {
+        defs := [
+            Json { name: "frontend_http_requests_per_second", label: "Requests/s", unit: "req/s", split: false },
+            Json { name: "frontend_http_responses", label: "Responses", unit: "resp/s", split: true },
+            Json { name: "frontend_connections_current", label: "Connections", unit: "", split: false },
+            Json { name: "frontend_connections_limit", label: "Connection Limit", unit: "", split: false },
+            Json { name: "frontend_cpu_utilization", label: "LB CPU", unit: "%", split: false },
+            Json { name: "frontend_network_throughput_http", label: "HTTP Throughput", unit: "bytes/s", split: false },
+            Json { name: "frontend_network_throughput_tcp", label: "TCP Throughput", unit: "bytes/s", split: false },
+            Json { name: "frontend_network_throughput_udp", label: "UDP Throughput", unit: "bytes/s", split: false },
+            Json { name: "frontend_nlb_tcp_network_throughput", label: "NLB TCP Throughput", unit: "bytes/s", split: false },
+            Json { name: "frontend_nlb_udp_network_throughput", label: "NLB UDP Throughput", unit: "bytes/s", split: false },
+            Json { name: "frontend_tls_connections_current", label: "TLS Connections", unit: "conn/s", split: false },
+            Json { name: "frontend_tls_connections_limit", label: "TLS Connection Limit", unit: "conn/s", split: false },
+            Json { name: "frontend_tls_connections_exceeding_rate_limit", label: "TLS Over Rate Limit", unit: "conn/s", split: false },
+            Json { name: "frontend_firewall_dropped_bytes", label: "Firewall Dropped", unit: "bytes", split: false },
+            Json { name: "frontend_firewall_dropped_packets", label: "Firewall Dropped Packets", unit: "", split: false },
+            Json { name: "droplets_http_response_time_avg", label: "Response Time (avg)", unit: "s", split: false },
+            Json { name: "droplets_http_response_time_50p", label: "Response Time (p50)", unit: "s", split: false },
+            Json { name: "droplets_http_response_time_95p", label: "Response Time (p95)", unit: "s", split: false },
+            Json { name: "droplets_http_response_time_99p", label: "Response Time (p99)", unit: "s", split: false },
+            Json { name: "droplets_http_session_duration_avg", label: "Session Duration (avg)", unit: "s", split: false },
+            Json { name: "droplets_http_session_duration_50p", label: "Session Duration (p50)", unit: "s", split: false },
+            Json { name: "droplets_http_session_duration_95p", label: "Session Duration (p95)", unit: "s", split: false },
+            Json { name: "droplets_queue_size", label: "Queue Size", unit: "", split: false },
+            Json { name: "droplets_connections", label: "Backend Connections", unit: "", split: true },
+            Json { name: "droplets_http_responses", label: "Backend Responses", unit: "resp/s", split: true },
+            Json { name: "droplets_health_checks", label: "Health Checks", unit: "", split: true },
+            Json { name: "droplets_downtime", label: "Downtime", unit: "s", split: true }
+        ]
+        var series: Json[] = []
+        for m in defs {
+            for s in promSeries(
+                cfg,
+                http,
+                "/monitoring/metrics/load_balancer/" + m.text("name"),
+                Json { lb_id: id, start, end },
+                m.text("label"),
+                m.text("unit"),
+                m.flag("split")
+            ) {
+                series.push(s)
+            }
+        }
+        connPct := percentOfSeries(series, "Connections", "Connection Limit", "Connections Used")
+        if connPct.present() { series.push(connPct) }
+        tlsPct := percentOfSeries(series, "TLS Connections", "TLS Connection Limit", "TLS Connection Rate Used")
+        if tlsPct.present() { series.push(tlsPct) }
+        return Json { handled: true, series }
+    }
+
+    if typeId == "autoscale-pool" {
+        defs := [
+            Json { name: "current_instances", label: "Droplets", unit: "" },
+            Json { name: "target_instances", label: "Target Droplets", unit: "" },
+            Json { name: "current_cpu_utilization", label: "CPU Utilization", unit: "%" },
+            Json { name: "target_cpu_utilization", label: "Target CPU", unit: "%" },
+            Json { name: "current_memory_utilization", label: "Memory Utilization", unit: "%" },
+            Json { name: "target_memory_utilization", label: "Target Memory", unit: "%" }
+        ]
+        var series: Json[] = []
+        for m in defs {
+            for s in promSeries(
+                cfg,
+                http,
+                "/monitoring/metrics/droplet_autoscale/" + m.text("name"),
+                Json { autoscale_pool_id: id, start, end },
+                m.text("label"),
+                m.text("unit"),
+                false
+            ) {
+                series.push(s)
+            }
+        }
+        return Json { handled: true, series }
+    }
+
+    if typeId == "app" {
+        rawComps := resource.kind() == "object" ? resource.get("fields").text("components") : ""
+        var comps: string[] = []
+        for c in split(rawComps, ",") {
+            t := trim(c)
+            if t != "" { comps.push(t) }
+        }
+        targets := comps.length > 0 ? comps : [""]
+        defs := [
+            Json { name: "cpu_percentage", label: "CPU", unit: "%" },
+            Json { name: "memory_percentage", label: "Memory", unit: "%" },
+            Json { name: "restart_count", label: "Restarts", unit: "" }
+        ]
+        var series: Json[] = []
+        for comp in targets {
+            for m in defs {
+                var q = Json { app_id: id, start, end }
+                if comp != "" { q = q.set("app_component", jsonValue(comp)) }
+                lbl := comp != "" && targets.length > 1 ? m.text("label") + " (" + comp + ")" : m.text("label")
+                for s in promSeries(cfg, http, "/monitoring/metrics/apps/" + m.text("name"), q, lbl, m.text("unit"), false) {
+                    series.push(s)
+                }
+            }
+        }
+        for bw in appDailyBandwidth(cfg, http, id, startMs, endMs) {
+            series.push(bw)
+        }
+        return Json { handled: true, series }
+    }
+
+    return Json { handled: false, series: [] }
+}

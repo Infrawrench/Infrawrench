@@ -1,0 +1,15 @@
+import { WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { loadExpandedApps } from "@infrawrench/ship-ui-core/navigation"
+
+export struct NavState {
+    route: string
+    tabs: WorkspaceTab[]
+    activeTab: string = "tab-home"
+    sidebarCollapsed: bool = false
+    homeQuery: string = ""
+    expandedApps: string[] = loadExpandedApps()
+    recentScope: string
+    recentTabs: WorkspaceTab[]
+    lastRecent: string = ""
+    toast: string = ""
+}

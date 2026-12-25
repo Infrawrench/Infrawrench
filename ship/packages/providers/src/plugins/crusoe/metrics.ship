@@ -1,0 +1,132 @@
+import { jsonValue } from "std/json"
+import { removeChars } from "std/str"
+import { max, ceil, floor, round, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { crusoeRequest, seg } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 3 * 3600000
+}
+
+func selector(vmId: string) string {
+    return "vm_id=\"" + removeChars(vmId, "\"\\") + "\""
+}
+
+export func stepSeconds(startMs: number, endMs: number) number {
+    return max(60, ceil((endMs - startMs) / 1000 / 300 / 60) * 60)
+}
+
+func parsePromNum(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" { return parseNumber(val.asText()) }
+    return parseNumber("")
+}
+
+export func toSeries(res: Json, label: string, unit: string) Json {
+    results := res.get("data").rows("result")
+    if results.length == 0 { return jsonValue(null) }
+    values := results[0].rows("values")
+    if values.length == 0 { return jsonValue(null) }
+    var points: Json[] = []
+    for pair in values {
+        tNum := parsePromNum(pair.at(0))
+        vNum := parsePromNum(pair.at(1))
+        if !finite(tNum) || !finite(vNum) { continue }
+        points.push(Json {
+            timestamp: round(tNum * 1000),
+            value: vNum
+        })
+    }
+    if points.length == 0 { return jsonValue(null) }
+    return Json { label, unit, points }
+}
+
+export func fetchVmMetrics(
+    creds: Json,
+    httpService: HttpHostServices,
+    projectId: string,
+    vmId: string,
+    timeRange: Json
+) Json[] {
+    endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+    step := stepSeconds(startMs, endMs)
+    sel := selector(vmId)
+    queries := [
+        [
+            "CPU Utilization",
+            "%",
+            "(sum(rate(crusoe_vm_cpu_seconds_total{" + sel + ",mode!=\"idle\"}[2m])) / sum(rate(crusoe_vm_cpu_seconds_total{" + sel + "}[2m]))) * 100"
+        ],
+        [
+            "Memory Utilization",
+            "%",
+            "(sum(crusoe_vm_memory_used_bytes{" + sel + "}) / sum(crusoe_vm_memory_total_bytes{" + sel + "})) * 100"
+        ],
+        [
+            "Network In",
+            "bytes/s",
+            "sum(rate(crusoe_vm_network_receive_bytes_total{" + sel + "}[2m]))"
+        ],
+        [
+            "Network Out",
+            "bytes/s",
+            "sum(rate(crusoe_vm_network_transmit_bytes_total{" + sel + "}[2m]))"
+        ],
+        [
+            "GPU Utilization",
+            "%",
+            "avg(DCGM_FI_DEV_GPU_UTIL{" + sel + "})"
+        ],
+        [
+            "GPU Memory Utilization",
+            "%",
+            "(sum(DCGM_FI_DEV_FB_USED{" + sel + "}) / (sum(DCGM_FI_DEV_FB_FREE{" + sel + "}) + sum(DCGM_FI_DEV_FB_USED{" + sel + "}))) * 100"
+        ],
+        [
+            "Tensor Core Activity",
+            "%",
+            "avg(DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{" + sel + "}) * 100"
+        ],
+        [
+            "GPU Power",
+            "W",
+            "sum(DCGM_FI_DEV_POWER_USAGE{" + sel + "})"
+        ],
+        [
+            "GPU Temperature",
+            "°C",
+            "max(DCGM_FI_DEV_GPU_TEMP{" + sel + "})"
+        ]
+    ]
+    path := "/projects/" + seg(projectId) + "/metrics/timeseries/api/v1/query-range"
+    startSec := "" + floor(startMs / 1000)
+    endSec := "" + floor(endMs / 1000)
+    stepStr := "" + step + "s"
+
+    var out: Json[] = []
+    for q in queries {
+        res := crusoeRequest(
+            creds,
+            httpService,
+            "GET",
+            path,
+            Json {
+                query: q[2],
+                start: startSec,
+                end: endSec,
+                step: stepStr
+            },
+            jsonValue(null),
+            "json",
+            true
+        )
+        if !res.flag("ok") { continue }
+        series := toSeries(res.get("body"), q[0], q[1])
+        if series.kind() == "object" {
+            out.push(series)
+        }
+    }
+    return out
+}

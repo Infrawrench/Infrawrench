@@ -1,0 +1,977 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, replace, startsWith, indexOf, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { includes, dict } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    vendorName,
+    normalizeRealm,
+    appUrl,
+    sfRequest,
+    offsetList,
+    formatTruncatedMessage
+} from "./api"
+import {
+    detectLabels,
+    makeInstance,
+    isoMs,
+    mapDetector,
+    mapIncident,
+    mapMutingRule,
+    mapGroup,
+    mapDashboard,
+    mapChart,
+    mapTeam,
+    mapMember,
+    mapIntegration,
+    mapToken,
+    mapSlo,
+    mapTest
+} from "./mappers"
+import {
+    appKey,
+    runsKey,
+    mutingFilterHelp,
+    renderSplunkDetail,
+    renderSplunkSidebar
+} from "./render"
+import {
+    metricsWindowMs,
+    rangeOrDefault,
+    runSignalFlow
+} from "./signalflow"
+import { verifySplunkCredentials } from "./preflight"
+
+export func orgUsageProgram() string {
+    return join([
+        "data('sf.org.numActiveTimeSeries').sum().publish(label='Active MTS')",
+        "data('sf.org.limit.activeTimeSeries').max().publish(label='Active MTS limit')",
+        "data('sf.org.numDatapointsReceived').sum().publish(label='Data points received')",
+        "data('sf.org.numResourcesMonitored', filter=filter('resourceType', 'hosts')).sum().publish(label='Hosts monitored')",
+        "data('sf.org.numResourcesMonitored', filter=filter('resourceType', 'containers')).sum().publish(label='Containers monitored')",
+        "data('sf.org.numCustomMetrics').sum().publish(label='Custom MTS')"
+    ], "\n")
+}
+
+func quotaPairs() Json[] {
+    return [
+        Json {
+            id: "active-mts",
+            name: "Active metric time series",
+            used: "sf.org.numActiveTimeSeries",
+            limit: "sf.org.limit.activeTimeSeries"
+        },
+        Json {
+            id: "custom-mts",
+            name: "Active custom metric time series",
+            used: "sf.org.numCustomMetrics",
+            limit: "sf.org.limit.customMetricMaxLimit"
+        },
+        Json {
+            id: "detectors",
+            name: "Detectors",
+            used: "sf.org.num.detector",
+            limit: "sf.org.limit.detector"
+        }
+    ]
+}
+
+func csvList(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func parseMutingFilters(raw: string) Json {
+    var out: Json[] = []
+    for part in csvList(raw) {
+        isNot := startsWith(part, "!")
+        body := isNot ? substring(part, 1, len(part)) : part
+        eq := indexOf(body, "=")
+        if eq <= 0 {
+            return Json {
+                ok: false,
+                items: [],
+                error: "Filter \"" + part + "\" must be written property=value."
+            }
+        }
+        out.push(Json {
+            property: trim(substring(body, 0, eq)),
+            propertyValue: trim(substring(body, eq + 1, len(body))),
+            NOT: isNot
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func reconcileRules(program: string, rules: Json[], severity: string) Json[] {
+    labels := detectLabels(program)
+    if labels.length == 0 { return rules }
+    sev := severity != "" ? severity : "Warning"
+    var out: Json[] = []
+    for label in labels {
+        var found = jsonValue(null)
+        for r in rules {
+            if r.text("detectLabel") == label {
+                found = r
+                break
+            }
+        }
+        if found.kind() == "object" {
+            out.push(found)
+        } else {
+            out.push(Json {
+                detectLabel: label,
+                severity: sev,
+                notifications: []
+            })
+        }
+    }
+    return out
+}
+
+func extIdOrRaw(resourceId: string) string {
+    ext := externalIdOf(resourceId)
+    return ext != "" ? ext : resourceId
+}
+
+func jsonFieldText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "boolean" { return val.asBool() ? "true" : "false" }
+    return ""
+}
+
+func joinJsonStrings(arr: Json) string {
+    var parts: string[] = []
+    for item in arr.list() {
+        if item.present() && item.kind() != "null" {
+            parts.push(item.asText())
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func createSplunkObservabilityClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    rawRealm := credentials.text("realm")
+    realm := normalizeRealm(rawRealm != "" ? rawRealm : "us0")
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    ctx := Json { realm, token, caCert }
+    app := appUrl(ctx)
+    synthPath := "/v2/synthetics"
+
+    scopedResult := (res: Json) => {
+        if res.flag("ok") { return res }
+        if res.num("status") == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    fetchOrganization := (accountId: string) => {
+        res := sfRequest(ctx, http, "GET", "/v2/organization", Json {}, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+        o := res.get("body")
+        id := o.text("id") != "" ? o.text("id") : "organization"
+        urls := o.rows("url")
+        firstUrl := urls.length > 0 && urls[0].asText() != "" ? urls[0].asText() : app
+        inst := makeInstance(
+            accountId,
+            "organization",
+            id,
+            o.text("organizationName") != "" ? o.text("organizationName") : id,
+            Json {
+                organizationName: o.get("organizationName"),
+                orgId: id,
+                realm,
+                accountType: o.get("accountType"),
+                accountStatus: o.get("accountStatus"),
+                accountRenews: o.get("accountRenews"),
+                accountValidUntil: isoMs(o.get("accountValidUntil")),
+                dpmLimit: o.get("dpmLimit"),
+                tokensExpiringSoon: joinJsonStrings(o.get("tokensExpiringInSevenDays")),
+                tokensExpiringMonth: joinJsonStrings(o.get("tokensExpiringInThirtyDays")),
+                created: isoMs(o.get("created"))
+            },
+            Json { orgId: id, realm, appUrl: firstUrl },
+            "",
+            ""
+        )
+        return Json { ok: true, resource: inst }
+    }
+
+    fetchTests := () => {
+        path := synthPath + "/tests"
+        pageSize := 100
+        maxPages := 100
+        var out: Json[] = []
+        var page = 1
+        for page <= maxPages {
+            res := sfRequest(ctx, http, "GET", path, Json { page, perPage: pageSize }, jsonValue(null))
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+            }
+            body := res.get("body")
+            check := requireListPage(body, vendorName(), path, "tests")
+            if !check.flag("ok") {
+                return Json { ok: false, status: 0, items: [], incomplete: true, error: check.text("error") }
+            }
+            tests := check.rows("items")
+            for t in tests { out.push(t) }
+            hasTotal := body.get("totalCount").kind() == "number"
+            total := body.num("totalCount")
+            if tests.length == 0 || (hasTotal ? out.length >= total : tests.length < pageSize) {
+                return Json { ok: true, items: out }
+            }
+            page = page + 1
+        }
+        return Json {
+            ok: false,
+            status: 0,
+            items: [],
+            incomplete: true,
+            error: formatTruncatedMessage(path, out.length, maxPages, 0)
+        }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            orgRes := fetchOrganization(accountId)
+            if !orgRes.flag("ok") { return Json { ok: false, status: orgRes.num("status"), items: [], error: orgRes.text("error") } }
+            return Json { ok: true, items: [orgRes.get("resource")] }
+        }
+        if typeId == "detector" {
+            res := scopedResult(offsetList(ctx, http, "/v2/detector", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDetector(accountId, d, app)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "incident" {
+            res := scopedResult(offsetList(ctx, http, "/v2/incident", Json { includeResolved: false }, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for inc in res.rows("items") {
+                if inc.text("incidentId") == "" { continue }
+                out.push(mapIncident(accountId, inc))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "muting-rule" {
+            res := scopedResult(offsetList(ctx, http, "/v2/alertmuting", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapMutingRule(accountId, m)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dashboard-group" {
+            res := scopedResult(offsetList(ctx, http, "/v2/dashboardgroup", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for g in res.rows("items") { out.push(mapGroup(accountId, g, app)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dashboard" {
+            res := scopedResult(offsetList(ctx, http, "/v2/dashboard", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDashboard(accountId, d, app)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "chart" {
+            chartRes := scopedResult(offsetList(ctx, http, "/v2/chart", Json {}, 0, "GET", jsonValue(null), ""))
+            if !chartRes.flag("ok") { return chartRes }
+            dashRes := offsetList(ctx, http, "/v2/dashboard", Json {}, 0, "GET", jsonValue(null), "")
+            if !dashRes.flag("ok") && dashRes.flag("incomplete") {
+                return dashRes
+            }
+            var ownerMap = Json {}
+            if dashRes.flag("ok") {
+                for d in dashRes.rows("items") {
+                    dId := d.text("id")
+                    if dId == "" { continue }
+                    for ch in d.rows("charts") {
+                        chId := ch.text("chartId")
+                        if chId != "" {
+                            ownerMap = ownerMap.set(chId, jsonValue(dId))
+                        }
+                    }
+                }
+            }
+            var out: Json[] = []
+            for c in chartRes.rows("items") {
+                cId := c.text("id")
+                out.push(mapChart(accountId, c, ownerMap.text(cId)))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "team" {
+            res := scopedResult(offsetList(ctx, http, "/v2/team", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapTeam(accountId, t)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "member" {
+            res := scopedResult(offsetList(ctx, http, "/v2/organization/member", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapMember(accountId, m)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "integration" {
+            res := scopedResult(offsetList(ctx, http, "/v2/integration", Json {}, 0, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for i in res.rows("items") { out.push(mapIntegration(accountId, i)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "org-token" {
+            res := scopedResult(offsetList(ctx, http, "/v2/token", Json {}, 500, "GET", jsonValue(null), ""))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapToken(accountId, t)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "slo" {
+            res := scopedResult(offsetList(ctx, http, "/v2/slo/search", Json {}, 0, "POST", Json {}, "id"))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSlo(accountId, s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "synthetic-test" {
+            res := scopedResult(fetchTests())
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapTest(accountId, t)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, status: 0, items: [], error: "Splunk Observability plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := extIdOrRaw(resourceId)
+        enc := pathEncode(id)
+        if typeId == "organization" {
+            return fetchOrganization(accountId)
+        }
+        if typeId == "detector" {
+            res := sfRequest(ctx, http, "GET", "/v2/detector/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapDetector(accountId, res.get("body"), app) }
+        }
+        if typeId == "incident" {
+            res := sfRequest(ctx, http, "GET", "/v2/incident/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapIncident(accountId, res.get("body")) }
+        }
+        if typeId == "muting-rule" {
+            res := sfRequest(ctx, http, "GET", "/v2/alertmuting/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapMutingRule(accountId, res.get("body")) }
+        }
+        if typeId == "dashboard-group" {
+            res := sfRequest(ctx, http, "GET", "/v2/dashboardgroup/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapGroup(accountId, res.get("body"), app) }
+        }
+        if typeId == "dashboard" {
+            res := sfRequest(ctx, http, "GET", "/v2/dashboard/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapDashboard(accountId, res.get("body"), app) }
+        }
+        if typeId == "chart" {
+            res := sfRequest(ctx, http, "GET", "/v2/chart/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapChart(accountId, res.get("body"), "") }
+        }
+        if typeId == "team" {
+            res := sfRequest(ctx, http, "GET", "/v2/team/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapTeam(accountId, res.get("body")) }
+        }
+        if typeId == "member" {
+            res := sfRequest(ctx, http, "GET", "/v2/organization/member/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapMember(accountId, res.get("body")) }
+        }
+        if typeId == "integration" {
+            res := sfRequest(ctx, http, "GET", "/v2/integration/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapIntegration(accountId, res.get("body")) }
+        }
+        if typeId == "org-token" {
+            res := sfRequest(ctx, http, "GET", "/v2/token/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapToken(accountId, res.get("body")) }
+        }
+        if typeId == "slo" {
+            res := sfRequest(ctx, http, "GET", "/v2/slo/" + enc, Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapSlo(accountId, res.get("body")) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, status: allRes.num("status"), error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId || item.text("externalId") == id {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Splunk Observability plugin: " + typeId + " " + id + " not found" }
+    }
+
+    replaceObject := (path: string, patchFn: (current: Json) => Json) => {
+        curRes := sfRequest(ctx, http, "GET", path, Json {}, jsonValue(null))
+        if !curRes.flag("ok") { return curRes }
+        updatedBody := patchFn(curRes.get("body"))
+        return sfRequest(ctx, http, "PUT", path, Json {}, updatedBody)
+    }
+
+    updateResourceInternal := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        enc := pathEncode(extIdOrRaw(resourceId))
+        fieldKeys := fields.keys()
+        applyNamed := (c: Json) => {
+            var next = c
+            nameVal := trim(fields.text("name"))
+            if nameVal != "" { next = next.set("name", jsonValue(nameVal)) }
+            if includes(fieldKeys, "description") {
+                next = next.set("description", jsonValue(fields.text("description")))
+            }
+            return next
+        }
+
+        if typeId == "detector" {
+            putRes := replaceObject("/v2/detector/" + enc, (c: Json) => {
+                var next = applyNamed(c)
+                if includes(fieldKeys, "tags") {
+                    next = next.set("tags", jsonValue(csvList(fields.text("tags"))))
+                }
+                prog := fields.text("programText")
+                if trim(prog) != "" {
+                    next = next.set("programText", jsonValue(prog))
+                    next = next.set("rules", jsonValue(reconcileRules(prog, c.rows("rules"), "Warning")))
+                }
+                return next
+            })
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else if typeId == "muting-rule" {
+            putRes := replaceObject("/v2/alertmuting/" + enc, (c: Json) => {
+                if includes(fieldKeys, "description") {
+                    return c.set("description", jsonValue(fields.text("description")))
+                }
+                return c
+            })
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else if typeId == "dashboard-group" {
+            putRes := replaceObject("/v2/dashboardgroup/" + enc, applyNamed)
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else if typeId == "dashboard" {
+            putRes := replaceObject("/v2/dashboard/" + enc, applyNamed)
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else if typeId == "chart" {
+            putRes := replaceObject("/v2/chart/" + enc, (c: Json) => {
+                var next = applyNamed(c)
+                prog := fields.text("programText")
+                if trim(prog) != "" {
+                    next = next.set("programText", jsonValue(prog))
+                }
+                return next
+            })
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else if typeId == "team" {
+            putRes := replaceObject("/v2/team/" + enc, applyNamed)
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else if typeId == "member" {
+            if includes(fieldKeys, "admin") {
+                putRes := sfRequest(ctx, http, "PUT", "/v2/organization/member/" + enc, Json {}, Json {
+                    admin: fields.text("admin") == "true"
+                })
+                if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+            }
+        } else if typeId == "org-token" {
+            putRes := replaceObject("/v2/token/" + enc, (c: Json) => {
+                var next = c.dropKey("secret")
+                if includes(fieldKeys, "description") {
+                    next = next.set("description", jsonValue(fields.text("description")))
+                }
+                if includes(fieldKeys, "disabled") {
+                    next = next.set("disabled", jsonValue(fields.text("disabled") == "true"))
+                }
+                return next
+            })
+            if !putRes.flag("ok") { return Json { ok: false, status: putRes.num("status"), error: putRes.text("error") } }
+        } else {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Splunk Observability plugin: \"" + typeId + "\" cannot be edited from Infrawrench"
+            }
+        }
+
+        return getResourceInternal(typeId, resourceId, accountId)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "org-token" || formatId != "rotate" {
+            return ClientReply.Err("Splunk Observability plugin: no credential \"" + formatId + "\" for \"" + typeId + "\"", 0)
+        }
+        name := extIdOrRaw(resourceId)
+        res := sfRequest(ctx, http, "POST", "/v2/token/" + pathEncode(name) + "/rotate", Json {}, jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        secret := res.get("body").text("secret")
+        if secret == "" {
+            return ClientReply.Err("Splunk did not return the new secret.", 0)
+        }
+        return ClientReply.Ok(Json {
+            content: secret,
+            filename: name + ".token",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Token name", value: name },
+                Json { label: "Secret", value: secret, sensitive: true, hint: "Only shown once" }
+            ],
+            warning: "The old secret stopped working. Save this one now: it cannot be shown again."
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() && outVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(jsonFieldText(outVal)))
+            }
+            fieldVal := r.get("fields").get(outputKey)
+            if fieldVal.present() && fieldVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(jsonFieldText(fieldVal)))
+            }
+            return ClientReply.Err("Splunk Observability plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        },
+        enrichDetail: (resource: Json) => {
+            extId := resource.text("externalId")
+            if resource.text("resourceTypeId") != "synthetic-test" || extId == "" {
+                return ClientReply.Ok(resource)
+            }
+            res := sfRequest(ctx, http, "GET", synthPath + "/tests/" + pathEncode(extId) + "/runs", Json { page: 1, perPage: 25 }, jsonValue(null))
+            runs := res.flag("ok") ? res.get("body").rows("runs") : []
+            resolved := resource.get("resolvedOutputs").set(runsKey(), jsonValue(jsonValue(runs).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", resolved))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var typeId = opts.text("resourceTypeId")
+            if typeId == "" { typeId = opts.text("typeId") }
+            if typeId == "" { typeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            window := rangeOrDefault(timeRange, metricsWindowMs())
+            if typeId == "organization" {
+                sfRes := runSignalFlow(ctx, http, orgUsageProgram(), window)
+                if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+                return ClientReply.Ok(sfRes.get("series"))
+            }
+            if typeId == "detector" || typeId == "chart" {
+                res := getResourceInternal(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                program := res.get("resource").get("fields").text("programText")
+                if program == "" { return ClientReply.Ok(jsonValue([])) }
+                sfRes := runSignalFlow(ctx, http, program, window)
+                if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+                return ClientReply.Ok(sfRes.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchQuotas: (_opts: Json) => {
+            endMs := now()
+            pairs := quotaPairs()
+            var lines: string[] = []
+            for q in pairs {
+                lines.push("data('" + q.text("used") + "').sum().publish(label='" + q.text("id") + ":used')")
+                lines.push("data('" + q.text("limit") + "').max().publish(label='" + q.text("id") + ":limit')")
+            }
+            sfRes := runSignalFlow(ctx, http, join(lines, "\n"), Json { startMs: endMs - 7200000, endMs })
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var latest = Json {}
+            for s in sfRes.rows("series") {
+                pts := s.rows("points")
+                if pts.length == 0 { continue }
+                last := pts[pts.length - 1]
+                lbl := s.text("label")
+                lblParts := split(lbl, " ")
+                key := lblParts.length > 0 ? lblParts[0] : lbl
+                latest = latest.set(key, last.get("value"))
+            }
+            var out: Json[] = []
+            for q in pairs {
+                qid := q.text("id")
+                usedNode := latest.get(qid + ":used")
+                limitNode := latest.get(qid + ":limit")
+                if usedNode.kind() != "number" || limitNode.kind() != "number" { continue }
+                limitVal := limitNode.asNum()
+                if limitVal <= 0 { continue }
+                out.push(Json {
+                    id: qid,
+                    service: "Splunk Observability Cloud",
+                    name: q.text("name"),
+                    used: usedNode.asNum(),
+                    limit: limitVal,
+                    region: realm
+                })
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        verifyCredentials: () => {
+            return ClientReply.Ok(verifySplunkCredentials(ctx, http))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var typeId = opts.text("resourceTypeId")
+            if typeId == "" { typeId = opts.text("typeId") }
+            if typeId == "" { typeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            if typeId == "detector" {
+                rc := r.get("fields").text("ruleCount")
+                return ClientReply.Ok(jsonValue([Json { label: "Rules", value: rc != "" ? rc : "0" }]))
+            }
+            if typeId == "organization" {
+                return ClientReply.Ok(jsonValue([Json { label: "Realm", value: realm }]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "detector" {
+                teamsRes := offsetList(ctx, http, "/v2/team", Json {}, 0, "GET", jsonValue(null), "")
+                var policies: Json[] = []
+                if teamsRes.flag("ok") {
+                    for t in teamsRes.rows("items") {
+                        tid := t.text("id")
+                        if tid == "" { continue }
+                        tname := t.text("name")
+                        policies.push(Json { id: tid, label: tname != "" ? tname : tid })
+                    }
+                }
+                var sevOpts: Json[] = []
+                for s in ["Critical", "Major", "Minor", "Warning", "Info"] {
+                    sevOpts.push(Json { id: s, label: s })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "High CPU" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "programText",
+                            label: "SignalFlow program",
+                            kind: "code",
+                            required: true,
+                            defaultValue: "A = data('cpu.utilization').mean(by=['host']).publish(label='A')\ndetect(when(A > threshold(90), lasting='5m')).publish('CPU over 90%')",
+                            description: "Each detect(...).publish('label') becomes an alert rule."
+                        },
+                        Json {
+                            key: "severity",
+                            label: "Severity",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "Warning",
+                            options: sevOpts
+                        },
+                        Json { key: "tags", label: "Tags", kind: "string-list", required: false },
+                        Json {
+                            key: "teams",
+                            label: "Teams",
+                            kind: "policy-picker",
+                            required: false,
+                            policies
+                        }
+                    ]
+                })
+            }
+            if typeId == "muting-rule" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "Release window" },
+                        Json { key: "filters", label: "Filters", kind: "text", required: false, multiline: true, description: mutingFilterHelp() },
+                        Json { key: "startTime", label: "Starts", kind: "datetime", datetimeMode: "epoch-ms", required: true },
+                        Json { key: "stopTime", label: "Ends", kind: "datetime", datetimeMode: "epoch-ms", required: false, description: "Leave empty to mute until ended by hand." },
+                        Json {
+                            key: "sendAlertsAfter",
+                            label: "Alert on still-active alerts when it ends",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "true",
+                            options: [
+                                Json { id: "true", label: "Yes" },
+                                Json { id: "false", label: "No" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            if typeId == "dashboard-group" || typeId == "team" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "member" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "email", label: "Email", kind: "text", required: true, placeholder: "jane@example.com" },
+                        Json { key: "fullName", label: "Name", kind: "text", required: false },
+                        Json {
+                            key: "admin",
+                            label: "Admin",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Splunk Observability plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "detector" {
+                program := fields.text("programText")
+                labels := detectLabels(program)
+                if labels.length == 0 {
+                    return ClientReply.Err("The program needs at least one detect(...).publish('label').", 0)
+                }
+                teamsRaw := fields.text("teams")
+                parsedTeams := readJson(teamsRaw != "" ? teamsRaw : "[]")
+                var teams: string[] = []
+                if parsedTeams.kind() == "array" {
+                    for item in parsedTeams.list() {
+                        if item.asText() != "" { teams.push(item.asText()) }
+                    }
+                } else {
+                    teams = csvList(teamsRaw)
+                }
+                sev := fields.text("severity") != "" ? fields.text("severity") : "Warning"
+                var rules: Json[] = []
+                for lbl in labels {
+                    rules.push(Json { detectLabel: lbl, severity: sev, notifications: [] })
+                }
+                res := sfRequest(ctx, http, "POST", "/v2/detector", Json {}, Json {
+                    name: trim(fields.text("name")),
+                    description: fields.text("description"),
+                    programText: program,
+                    rules,
+                    tags: csvList(fields.text("tags")),
+                    teams
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDetector(accountId, res.get("body"), app))
+            }
+
+            if typeId == "muting-rule" {
+                fltRes := parseMutingFilters(fields.text("filters"))
+                if !fltRes.flag("ok") { return ClientReply.Err(fltRes.text("error"), 0) }
+                startRaw := fields.text("startTime")
+                startParsed := startRaw != "" ? parseNumber(startRaw) : 0
+                startTime := finite(startParsed) && startParsed > 0 ? startParsed : now()
+                var body = Json {
+                    description: trim(fields.text("description")),
+                    filters: fltRes.get("items"),
+                    startTime,
+                    sendAlertsOnceMutingPeriodHasEnded: fields.text("sendAlertsAfter") != "false"
+                }
+                stopRaw := fields.text("stopTime")
+                if stopRaw != "" {
+                    stopParsed := parseNumber(stopRaw)
+                    if finite(stopParsed) && stopParsed != 0 {
+                        body = body.set("stopTime", jsonValue(stopParsed))
+                    }
+                }
+                res := sfRequest(ctx, http, "POST", "/v2/alertmuting", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMutingRule(accountId, res.get("body")))
+            }
+
+            if typeId == "dashboard-group" {
+                res := sfRequest(ctx, http, "POST", "/v2/dashboardgroup", Json {}, Json {
+                    name: trim(fields.text("name")),
+                    description: fields.text("description")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapGroup(accountId, res.get("body"), app))
+            }
+
+            if typeId == "team" {
+                res := sfRequest(ctx, http, "POST", "/v2/team", Json {}, Json {
+                    name: trim(fields.text("name")),
+                    description: fields.text("description"),
+                    members: []
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapTeam(accountId, res.get("body")))
+            }
+
+            if typeId == "member" {
+                var body = Json {
+                    email: trim(fields.text("email")),
+                    admin: fields.text("admin") == "true"
+                }
+                fn := trim(fields.text("fullName"))
+                if fn != "" { body = body.set("fullName", jsonValue(fn)) }
+                res := sfRequest(ctx, http, "POST", "/v2/organization/member", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMember(accountId, res.get("body")))
+            }
+
+            return ClientReply.Err("Splunk Observability plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateResourceInternal(typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            enc := pathEncode(extIdOrRaw(resourceId))
+            var target = ""
+            if typeId == "detector" { target = "/v2/detector/" + enc }
+            else if typeId == "muting-rule" { target = "/v2/alertmuting/" + enc }
+            else if typeId == "dashboard-group" { target = "/v2/dashboardgroup/" + enc }
+            else if typeId == "dashboard" { target = "/v2/dashboard/" + enc }
+            else if typeId == "chart" { target = "/v2/chart/" + enc }
+            else if typeId == "team" { target = "/v2/team/" + enc }
+            else if typeId == "member" { target = "/v2/organization/member/" + enc }
+            else if typeId == "integration" { target = "/v2/integration/" + enc }
+            else if typeId == "org-token" { target = "/v2/token/" + enc }
+            else if typeId == "slo" { target = "/v2/slo/" + enc }
+            else if typeId == "synthetic-test" { target = synthPath + "/tests/" + enc }
+
+            if target == "" {
+                return ClientReply.Err("Splunk Observability plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+            }
+            res := sfRequest(ctx, http, "DELETE", target, Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resourceId = resource.text("id")
+            if resourceId == "" { resourceId = resource.text("resourceId") }
+            accountId := resource.text("accountId")
+            ext := resource.text("externalId")
+            id := ext != "" ? ext : extIdOrRaw(resourceId)
+            enc := pathEncode(id)
+            key := typeId + ":" + actionId
+
+            if key == "detector:enable" || key == "detector:disable" {
+                dRes := sfRequest(ctx, http, "GET", "/v2/detector/" + enc, Json {}, jsonValue(null))
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                var labels: string[] = []
+                for r in dRes.get("body").rows("rules") {
+                    lbl := r.text("detectLabel")
+                    if lbl != "" { labels.push(lbl) }
+                }
+                putRes := sfRequest(ctx, http, "PUT", "/v2/detector/" + enc + "/" + actionId, Json {}, jsonValue(labels))
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "incident:clear" {
+                res := sfRequest(ctx, http, "PUT", "/v2/incident/" + enc + "/clear", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "muting-rule:unmute" {
+                res := sfRequest(ctx, http, "PUT", "/v2/alertmuting/" + enc + "/unmute", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "integration:enable" || key == "integration:disable" {
+                res := replaceObject("/v2/integration/" + enc, (c: Json) => c.set("enabled", jsonValue(actionId == "enable")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "integration:validate" {
+                res := sfRequest(ctx, http, "GET", "/v2/integration/validate/" + enc, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "org-token:enable" || key == "org-token:disable" {
+                res := updateResourceInternal("org-token", resourceId, accountId, Json {
+                    disabled: actionId == "disable" ? "true" : "false"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "synthetic-test:pause" || key == "synthetic-test:resume" {
+                verb := actionId == "pause" ? "pause" : "play"
+                numId := parseNumber(id)
+                res := sfRequest(ctx, http, "PUT", synthPath + "/tests/" + verb, Json {}, Json {
+                    testIds: [numId]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if key == "synthetic-test:run" {
+                res := sfRequest(ctx, http, "POST", synthPath + "/tests/" + enc + "/run_now", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Splunk Observability plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => {
+            resolved := resource.get("resolvedOutputs").set(appKey(), jsonValue(app))
+            return ClientReply.Ok(renderSplunkDetail(resource.set("resolvedOutputs", resolved), resourceTypes))
+        },
+        renderSidebarItem: (resource: Json) => {
+            return renderSplunkSidebar(resource)
+        },
+        capabilities
+    }
+}

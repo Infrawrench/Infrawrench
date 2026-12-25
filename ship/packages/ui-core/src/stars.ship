@@ -1,0 +1,45 @@
+import { Workflow } from "@infrawrench/ship-storage/schema/workflows"
+import { Resource, Account } from "@infrawrench/ship-storage/schema/resources"
+import { map } from "std/collections"
+import { sql, readRows } from "std/sqlite"
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonQuote } from "std/json"
+import { infrawrenchDbPath } from "./index"
+import { settingsApiDelete, settingsApiPut } from "./settings-api"
+
+export func isStarred(items: string[], kind: string, id: string) bool {
+    for item in items {
+        if jsonField(item,"kind") == kind && jsonField(item,"id") == id { return true }
+    }
+    return false
+}
+
+export func toggleObjectStar(items: string[], kind: string, id: string, name: string) string[] {
+    var out: string[] = []
+    if !isStarred(items,kind,id) {
+        out.push("{\"kind\":" + jsonQuote(kind) + ",\"id\":" + jsonQuote(id) + ",\"displayName\":" + jsonQuote(name) + "}")
+    }
+    for item in items {
+        if jsonField(item,"kind") != kind || jsonField(item,"id") != id { out.push(item) }
+    }
+    return out
+}
+
+export func saveObjectStar(org: string, token: string, kind: string, id: string, remove: bool) bool {
+    if org == "" || token == "" || id == "" || kind == "" { return false }
+    path := "/starred/" + encodeUrlComponent(kind) + "/" + encodeUrlComponent(id)
+    if remove { return jsonField(settingsApiDelete(org,token,path),"ok") == "true" }
+    item := jsonField(settingsApiPut(org,token,path,"{}"),"item")
+    return jsonField(item,"id") == id && jsonField(item,"kind") == kind
+}
+
+// The command palette only needs names and navigation metadata. Keep resource
+// payloads, outputs, credentials and workflow source out of its search index.
+export func localSearchItems() string[] {
+    query := sql`SELECT 'resource' AS kind,r.id,r.display_name AS displayName,r.account_id AS accountId,
+        r.plugin_id AS pluginId,r.resource_type_id AS resourceTypeId,r.resource_type_id AS subtitle,a.display_name AS accountName
+        FROM ${Resource} r JOIN ${Account} a ON r.account_id=a.id
+        WHERE r.deleted_at IS NULL AND a.deleted_at IS NULL AND r.resource_type_id!='__account__'
+        UNION ALL SELECT 'workflow',id,name,NULL,NULL,NULL,COALESCE(description,''),NULL FROM ${Workflow} WHERE deleted_at IS NULL`
+    return map(readRows(infrawrenchDbPath(), query).rows("rows"),(row: Json) => row.encode())
+}

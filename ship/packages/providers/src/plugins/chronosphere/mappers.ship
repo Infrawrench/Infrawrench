@@ -1,0 +1,409 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, replace, substring, len, contains } from "std/str"
+import { findMatches } from "std/regex"
+import { now, isoFromMillis } from "std/time"
+
+export func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, outputs: Json) Json {
+    timestamp := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" { resolved = resolved.set(k, jsonValue(v)) }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "chronosphere",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func labelsText(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in labels.keys() {
+        v := labels.get(k)
+        txt := v.kind() == "string" ? v.asText() : (v.kind() == "number" ? "" + v.asNum() : (v.kind() == "boolean" ? (v.asBool() ? "true" : "false") : ""))
+        parts.push(k + "=" + txt)
+    }
+    return join(parts, ", ")
+}
+
+func opSymbol(raw: string) string {
+    if raw == "GEQ" { return ">=" }
+    if raw == "GT" { return ">" }
+    if raw == "LEQ" { return "<=" }
+    if raw == "LT" { return "<" }
+    if raw == "EQ" { return "==" }
+    if raw == "NEQ" { return "!=" }
+    if raw == "EXISTS" { return "exists" }
+    if raw == "NOT_EXISTS" { return "not exists" }
+    if raw == "SIGNAL_NOT_EXISTS" { return "no signal" }
+    return raw != "" ? raw : "?"
+}
+
+export func describeConditions(sc: Json) string {
+    if sc.kind() != "object" { return "" }
+    defaults := sc.get("defaults")
+    var parts: string[] = []
+    for sev in ["warn", "critical"] {
+        sevObj := defaults.get(sev)
+        for c in sevObj.rows("conditions") {
+            op := opSymbol(c.text("op"))
+            valField := c.get("value")
+            hasVal := valField.present() && valField.kind() != "null" && !contains(op, "exists") && !contains(op, "signal")
+            valPart := hasVal ? " " + (valField.kind() == "number" ? "" + valField.asNum() : valField.asText()) : ""
+            sustain := c.num("sustain_secs")
+            sustainPart := sustain != 0 ? " for " + sustain + "s" : ""
+            parts.push(sev + ": " + op + valPart + sustainPart)
+        }
+    }
+    overrides := sc.rows("overrides").length
+    base := join(parts, "; ")
+    return overrides > 0 ? base + " (+" + overrides + " overrides)" : base
+}
+
+func joinStringList(rows: Json[], sep: string) string {
+    var parts: string[] = []
+    for r in rows {
+        t := r.asText()
+        if t != "" { parts.push(t) }
+    }
+    return join(parts, sep)
+}
+
+func routeTargets(r: Json) string {
+    if r.kind() != "object" { return "" }
+    var out: string[] = []
+    for slug in r.rows("notifier_slugs") {
+        s := slug.asText()
+        if s != "" { out.push(s) }
+    }
+    for d in r.rows("destinations") {
+        if d.get("email").kind() == "object" {
+            out.push("email " + joinStringList(d.get("email").rows("addresses"), " "))
+        }
+        if d.get("slack").kind() == "object" {
+            out.push("Slack " + joinStringList(d.get("slack").rows("channels"), " "))
+        }
+        if d.get("pagerduty").kind() == "object" { out.push("PagerDuty") }
+        if d.get("webhook").kind() == "object" { out.push("webhook") }
+        if d.get("ops_genie").kind() == "object" { out.push("OpsGenie") }
+        if d.get("victor_ops").kind() == "object" { out.push("VictorOps") }
+    }
+    return join(out, ", ")
+}
+
+func hostOf(url: string) string {
+    matches := findMatches("^https?://([^/]+)", "i", url).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func notifierType(n: Json) Json {
+    if n.get("slack").kind() == "object" {
+        return Json { type: "Slack", target: n.get("slack").text("channel") }
+    }
+    if n.get("pagerduty").kind() == "object" {
+        return Json { type: "PagerDuty", target: "" }
+    }
+    if n.get("ops_genie").kind() == "object" {
+        return Json { type: "OpsGenie", target: "" }
+    }
+    if n.get("victor_ops").kind() == "object" {
+        return Json { type: "VictorOps", target: n.get("victor_ops").text("routing_key") }
+    }
+    if n.get("email").kind() == "object" {
+        return Json { type: "Email", target: n.get("email").text("to") }
+    }
+    if n.get("webhook").kind() == "object" {
+        return Json { type: "Webhook", target: hostOf(n.get("webhook").text("url")) }
+    }
+    if n.get("discard").kind() == "object" {
+        return Json { type: "Discard", target: "" }
+    }
+    return Json { type: "Unknown", target: "" }
+}
+
+func filtersText(filters: Json[]) string {
+    var parts: string[] = []
+    for f in filters {
+        parts.push(f.text("name") + ":" + f.text("value_glob"))
+    }
+    return join(parts, " ")
+}
+
+func matcherText(m: Json) string {
+    t := m.text("type")
+    op := t == "NOT_EXACT" ? "!=" : (t == "REGEX" ? "=~" : (t == "NOT_REGEXP" ? "!~" : "="))
+    return m.text("name") + op + m.text("value")
+}
+
+func mapCollectionLike(accountId: string, typeId: string, x: Json, labels: string) Json {
+    slug := x.text("slug")
+    name := x.text("name") != "" ? x.text("name") : slug
+    return makeInstance(accountId, typeId, slug, name, Json {
+        name,
+        description: x.text("description"),
+        teamSlug: x.text("team_slug"),
+        notificationPolicySlug: x.text("notification_policy_slug"),
+        labels,
+        slug,
+        updatedAt: x.text("updated_at")
+    }, Json { slug })
+}
+
+export func mapConfig(accountId: string, typeId: string, x: Json, baseUrl: string) Json {
+    slug := x.text("slug")
+    name := x.text("name") != "" ? x.text("name") : slug
+    updatedAt := x.text("updated_at")
+
+    if typeId == "monitor" {
+        promQ := x.text("prometheus_query")
+        graphQ := x.text("graphite_query")
+        logQ := x.text("logging_query")
+        queryType := promQ != "" ? "PromQL" : (graphQ != "" ? "Graphite" : (logQ != "" ? "Logs" : ""))
+        query := promQ != "" ? promQ : (graphQ != "" ? graphQ : logQ)
+        sg := x.get("signal_grouping")
+        groupLabels := joinStringList(sg.rows("label_names"), ", ")
+        signalGrouping := sg.flag("signal_per_series")
+            ? "Per series"
+            : (groupLabels != "" ? "By " + groupLabels : "One signal")
+        colSlug := x.get("collection").text("slug") != "" ? x.get("collection").text("slug") : x.text("collection_slug")
+        intervalField := x.get("interval_secs")
+        return makeInstance(accountId, "monitor", slug, name, Json {
+            name,
+            description: x.text("description"),
+            query,
+            queryType,
+            intervalSecs: intervalField.kind() == "number" ? intervalField : jsonValue(null),
+            conditions: describeConditions(x.get("series_conditions")),
+            collectionSlug: colSlug,
+            bucketSlug: x.text("bucket_slug"),
+            notificationPolicySlug: x.text("notification_policy_slug"),
+            labels: labelsText(x.get("labels")),
+            signalGrouping,
+            scheduled: x.get("schedule").kind() == "object",
+            slug,
+            updatedAt
+        }, Json { slug })
+    }
+
+    if typeId == "notification-policy" {
+        routes := x.get("routes")
+        defaults := routes.get("defaults")
+        return makeInstance(accountId, "notification-policy", slug, name, Json {
+            name,
+            warnRoute: routeTargets(defaults.get("warn")),
+            criticalRoute: routeTargets(defaults.get("critical")),
+            overrideCount: routes.rows("overrides").length,
+            teamSlug: x.text("team_slug"),
+            slug,
+            updatedAt
+        }, Json { slug })
+    }
+
+    if typeId == "notifier" {
+        nt := notifierType(x)
+        return makeInstance(accountId, "notifier", slug, name, Json {
+            name,
+            skipResolved: x.flag("skip_resolved"),
+            type: nt.text("type"),
+            target: nt.text("target"),
+            slug,
+            updatedAt
+        }, Json { slug })
+    }
+
+    if typeId == "collection" {
+        return mapCollectionLike(accountId, "collection", x, "")
+    }
+
+    if typeId == "bucket" {
+        return mapCollectionLike(accountId, "bucket", x, labelsText(x.get("labels")))
+    }
+
+    if typeId == "team" {
+        emails := x.rows("user_emails")
+        return makeInstance(accountId, "team", slug, name, Json {
+            name,
+            description: x.text("description"),
+            userEmails: joinStringList(emails, ", "),
+            memberCount: emails.length,
+            slug,
+            updatedAt
+        }, Json { slug })
+    }
+
+    if typeId == "dashboard" {
+        colSlug := x.get("collection").text("slug") != "" ? x.get("collection").text("slug") : x.text("collection_slug")
+        return makeInstance(accountId, "dashboard", slug, name, Json {
+            name,
+            collectionSlug: colSlug,
+            labels: labelsText(x.get("labels")),
+            slug,
+            updatedAt
+        }, Json { url: baseUrl + "/dashboards/" + slug })
+    }
+
+    if typeId == "slo" {
+        sli := x.get("sli")
+        var indicator = ""
+        if sli.get("custom_timeslice_indicator").kind() == "object" {
+            indicator = "Timeslice: " + sli.get("custom_timeslice_indicator").text("query_template")
+        } else if sli.get("custom_indicator").kind() == "object" {
+            ci := sli.get("custom_indicator")
+            q := ci.text("good_query_template") != "" ? ci.text("good_query_template") : ci.text("bad_query_template")
+            indicator = "Good/bad: " + q
+        } else {
+            indicator = sli.text("slo_type")
+        }
+        if len(indicator) > 500 { indicator = substring(indicator, 0, 500) }
+        def := x.get("definition")
+        objVal := def.get("objective")
+        return makeInstance(accountId, "slo", slug, name, Json {
+            name,
+            description: x.text("description"),
+            objective: objVal.kind() == "number" ? objVal : jsonValue(null),
+            timeWindow: def.get("time_window").text("duration"),
+            indicator,
+            burnRateAlerting: def.flag("enable_burn_rate_alerting"),
+            collectionSlug: x.get("collection_ref").text("slug"),
+            notificationPolicySlug: x.text("notification_policy_slug"),
+            slug,
+            updatedAt
+        }, Json { slug })
+    }
+
+    if typeId == "rollup-rule" {
+        mode := x.text("mode") != "" ? x.text("mode") : "ENABLED"
+        return makeInstance(accountId, "rollup-rule", slug, name, Json {
+            name,
+            mode,
+            metricName: x.text("metric_name"),
+            aggregation: x.text("aggregation"),
+            filters: filtersText(x.rows("filters")),
+            dropRaw: x.flag("drop_raw"),
+            bucketSlug: x.text("bucket_slug"),
+            slug,
+            updatedAt
+        }, Json {})
+    }
+
+    if typeId == "drop-rule" {
+        mode := x.text("mode") != "" ? x.text("mode") : "ENABLED"
+        return makeInstance(accountId, "drop-rule", slug, name, Json {
+            name,
+            mode,
+            filters: filtersText(x.rows("filters")),
+            conditional: x.get("conditional_rate_based_drop").flag("enabled"),
+            dropNaN: x.flag("drop_nan_value"),
+            slug,
+            updatedAt
+        }, Json {})
+    }
+
+    if typeId == "recording-rule" {
+        intervalField := x.get("interval_secs")
+        return makeInstance(accountId, "recording-rule", slug, name, Json {
+            name,
+            metricName: x.text("metric_name"),
+            expr: x.text("prometheus_expr"),
+            intervalSecs: intervalField.kind() == "number" ? intervalField : jsonValue(null),
+            executionGroup: x.text("execution_group"),
+            bucketSlug: x.text("bucket_slug"),
+            slug,
+            updatedAt
+        }, Json {})
+    }
+
+    if typeId == "muting-rule" {
+        var matcherStrs: string[] = []
+        for m in x.rows("label_matchers") { matcherStrs.push(matcherText(m)) }
+        return makeInstance(accountId, "muting-rule", slug, name, Json {
+            name,
+            matchers: join(matcherStrs, ", "),
+            startsAt: x.text("starts_at"),
+            endsAt: x.text("ends_at"),
+            comment: x.text("comment"),
+            slug
+        }, Json {})
+    }
+
+    if typeId == "service-account" {
+        mr := x.get("metrics_restriction")
+        var restriction = ""
+        if mr.present() && mr.kind() != "null" {
+            encoded := mr.encode()
+            restriction = len(encoded) > 300 ? substring(encoded, 0, 300) : encoded
+        }
+        return makeInstance(accountId, "service-account", slug, name, Json {
+            name,
+            email: x.text("email"),
+            unrestricted: x.flag("unrestricted"),
+            restriction,
+            createdAt: x.text("created_at"),
+            slug
+        }, Json {})
+    }
+
+    // service
+    return makeInstance(accountId, "service", slug, name, Json {
+        name,
+        description: x.text("description"),
+        teamSlug: x.text("team_slug"),
+        notificationPolicySlug: x.text("notification_policy_slug"),
+        slug
+    }, Json {})
+}
+
+func matcherType(op: string) string {
+    if op == "!=" { return "NOT_EXACT" }
+    if op == "=~" { return "REGEX" }
+    if op == "!~" { return "NOT_REGEXP" }
+    return "EXACT"
+}
+
+export func parseMatchers(raw: string) Json {
+    normalized := replace(raw, "\n", ",")
+    var items: Json[] = []
+    for partRaw in split(normalized, ",") {
+        part := trim(partRaw)
+        if part == "" { continue }
+        matches := findMatches("^([A-Za-z_][A-Za-z0-9_.]*)\\s*(=~|!~|!=|=)\\s*(.*)$", "", part).list()
+        if matches.length == 0 || matches[0].list().length < 4 {
+            return Json {
+                ok: false,
+                items: [],
+                error: "Matcher \"" + part + "\" must look like label=value, label!=value, label=~regex or label!~regex."
+            }
+        }
+        groups := matches[0].list()
+        items.push(Json {
+            name: groups[1].asText(),
+            value: trim(groups[3].asText()),
+            type: matcherType(groups[2].asText())
+        })
+    }
+    return Json { ok: true, items }
+}

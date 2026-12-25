@@ -1,0 +1,74 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { sorted, compareText } from "std/collections"
+import { vultrGet } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+export func bandwidthSeries(bandwidth: Json, startMs: number, endMs: number) Json[] {
+    if bandwidth.kind() != "object" { return [] }
+    var matchedDays: string[] = []
+    for k in bandwidth.keys() {
+        if testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", k) {
+            matchedDays.push(k)
+        }
+    }
+    days := sorted(matchedDays, (a: string, b: string) => compareText(a, b))
+    var inboundPoints: Json[] = []
+    var outboundPoints: Json[] = []
+    for day in days {
+        timestamp := isoMillis(day + "T00:00:00Z")
+        if !finite(timestamp) || timestamp < startMs - 86400000 || timestamp > endMs {
+            continue
+        }
+        row := bandwidth.get(day)
+        inBytes := row.num("incoming_bytes")
+        outBytes := row.num("outgoing_bytes")
+        inboundPoints.push(Json { timestamp, value: inBytes / 1000000000 })
+        outboundPoints.push(Json { timestamp, value: outBytes / 1000000000 })
+    }
+    var out: Json[] = []
+    if inboundPoints.length > 0 {
+        out.push(Json { label: "Inbound Transfer", unit: "GB", points: inboundPoints })
+    }
+    if outboundPoints.length > 0 {
+        out.push(Json { label: "Outbound Transfer", unit: "GB", points: outboundPoints })
+    }
+    return out
+}
+
+export func fetchBandwidthMetrics(cfg: Json, http: HttpHostServices, path: string, timeRange: Json) Json[] {
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - defaultMetricsWindowMs()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    res := vultrGet(cfg, http, path, Json {})
+    if !res.flag("ok") { return [] }
+    bw := res.get("body").get("bandwidth")
+    return bandwidthSeries(bw, startMs, endMs)
+}
+
+export func fetchDatabaseMetrics(cfg: Json, http: HttpHostServices, databaseId: string) Json[] {
+    res := vultrGet(cfg, http, "/databases/" + databaseId + "/usage", Json {})
+    if !res.flag("ok") { return [] }
+    u := res.get("body").get("usage")
+    if u.kind() != "object" { return [] }
+    nowMs := now()
+    var out: Json[] = []
+    cpu := u.get("cpu")
+    if cpu.kind() == "object" && cpu.get("percentage").kind() == "number" && finite(cpu.num("percentage")) {
+        out.push(Json { label: "CPU Utilization", unit: "%", points: [Json { timestamp: nowMs, value: cpu.num("percentage") }] })
+    }
+    mem := u.get("memory")
+    if mem.kind() == "object" && mem.get("percentage").kind() == "number" && finite(mem.num("percentage")) {
+        out.push(Json { label: "Memory Used", unit: "%", points: [Json { timestamp: nowMs, value: mem.num("percentage") }] })
+    }
+    disk := u.get("disk")
+    if disk.kind() == "object" && disk.get("percentage").kind() == "number" && finite(disk.num("percentage")) {
+        out.push(Json { label: "Disk Used", unit: "%", points: [Json { timestamp: nowMs, value: disk.num("percentage") }] })
+    }
+    return out
+}

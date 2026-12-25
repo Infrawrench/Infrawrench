@@ -1,0 +1,1467 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, stripPrefix } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, Dict, sorted } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { createPagerDutyContext, pdGet, pdPost, pdPut, pdDelete, pdGetAll } from "./api"
+import { isPagerDutyOAuth } from "./oauth"
+import {
+    incidentReference,
+    mapBusinessService,
+    mapEscalationPolicy,
+    mapIncident,
+    mapMaintenanceWindow,
+    mapOrchestration,
+    mapSchedule,
+    mapService,
+    mapTeam,
+    mapUser,
+    teamNamesOf
+} from "./mappers"
+import { rangeOrDefault, serviceAnalytics, seriesFromRows } from "./metrics"
+import {
+    dateMs,
+    getIncident,
+    listIncidents,
+    listOnCallSources,
+    listTargets,
+    orchestrationRoutingKey,
+    registerWebhook,
+    removeWebhook,
+    resolveOnCall,
+    sendPagingEvent,
+    serviceRoutingKey,
+    updateIncident,
+    withFrom
+} from "./paging"
+import {
+    actAcknowledge,
+    actDeleteOverridePrefix,
+    actDisable,
+    actEnable,
+    actResolve,
+    alertsKey,
+    cmdAddNote,
+    cmdAddOverride,
+    cmdChangeEscalationPolicy,
+    cmdCreateIncident,
+    cmdEndMaintenance,
+    cmdReassign,
+    cmdSetPriority,
+    cmdSetUrgency,
+    cmdSnooze,
+    integrationsKey,
+    notesKey,
+    oncallKey,
+    openIncidentsKey,
+    overridesKey,
+    policiesKey,
+    prioritiesKey,
+    renderPagerDutyDetail,
+    renderPagerDutySidebar,
+    shiftsKey,
+    summaryKey,
+    urgencies,
+    usersKey
+} from "./render"
+
+func cacheTtlMs() number {
+    return 60000
+}
+
+func detailMaxPages() number {
+    return 20
+}
+
+func resolvedWindowMs() number {
+    return 7 * 24 * 3600000
+}
+
+func trimmedField(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+func minutesToSecondsResult(fields: Json, key: string) Json {
+    if !fields.get(key).exists() {
+        return Json { present: false }
+    }
+    raw := trimmedField(fields, key)
+    if raw == "" {
+        return Json { present: true, value: null }
+    }
+    n := parseNumber(raw)
+    if !finite(n) || n < 0 {
+        return Json { present: true, errMsg: "\"" + key + "\" must be a number of minutes." }
+    }
+    return Json { present: true, value: round(n * 60) }
+}
+
+export func parsePromptValues(rawArgs: Json) Json {
+    if rawArgs.kind() != "array" { return Json {} }
+    first := rawArgs.at(0)
+    if first.kind() != "string" || first.asText() == "" { return Json {} }
+    parsed := readJson(first.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+    }
+    return out
+}
+
+func parseIdList(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            t := item.asText()
+            if t != "" { out.push(t) }
+        }
+        return out
+    }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func makeRef(id: string, refType: string) Json {
+    return Json { id, "type": refType }
+}
+
+func ruleToKeep(rule: Json) Json {
+    var targets: Json[] = []
+    for t in rule.rows("targets") {
+        tid := t.text("id")
+        if tid == "" {
+            return Json { ok: false, error: "PagerDuty returned an escalation target that has no id" }
+        }
+        tType := t.text("type") != "" ? t.text("type") : "user_reference"
+        targets.push(makeRef(tid, tType))
+    }
+    var out = Json {
+        escalation_delay_in_minutes: rule.get("escalation_delay_in_minutes"),
+        targets
+    }
+    if rule.text("id") != "" {
+        out = out.set("id", jsonValue(rule.text("id")))
+    }
+    strat := rule.get("escalation_rule_assignment_strategy")
+    if strat.present() {
+        stratName := strat.kind() == "string" ? strat.asText() : strat.text("type")
+        if stratName != "assign_to_everyone" {
+            out = out.set("escalation_rule_assignment_strategy", strat)
+        }
+    }
+    return Json { ok: true, rule: out }
+}
+
+func readCached(cache: Dict<Json>, cacheKey: string, load: () => Json) Json {
+    if cache.has(cacheKey) {
+        entry := cache.getOr(cacheKey, Json {})
+        if now() - entry.num("at") < cacheTtlMs() {
+            return Json { ok: true, items: entry.get("items") }
+        }
+    }
+    res := load()
+    if !res.flag("ok") {
+        cache.remove(cacheKey)
+        return res
+    }
+    cache.put(cacheKey, Json { at: now(), items: res.get("items") })
+    return res
+}
+
+func invalidateCache(cache: Dict<Json>) void {
+    cache.remove("users")
+    cache.remove("policies")
+    cache.remove("userPicker")
+    cache.remove("policyPicker")
+    cache.remove("teams")
+}
+
+func loadTeamNames(ctx: Json, http: HttpHostServices, cache: Dict<Json>, refs: Json[]) Json {
+    var needsLookup = false
+    for r in refs {
+        if r.kind() == "object" && r.text("id") != "" && r.text("summary") == "" {
+            needsLookup = true
+            break
+        }
+    }
+    if !needsLookup {
+        return Json { ok: true, teams: [] }
+    }
+    res := readCached(cache, "teams", () => pdGetAll(ctx, http, "/teams", "teams", Json {}, 0, true))
+    if !res.flag("ok") {
+        if res.flag("incomplete") { return res }
+        return Json { ok: true, teams: [] }
+    }
+    return Json { ok: true, teams: res.get("items") }
+}
+
+func loadUserOptions(ctx: Json, http: HttpHostServices, cache: Dict<Json>) Json {
+    res := readCached(cache, "userPicker", () => pdGetAll(ctx, http, "/users", "users", Json {}, 0, true))
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for u in res.rows("items") {
+        uid := u.text("id")
+        nm := u.text("name") != "" ? u.text("name") : (u.text("email") != "" ? u.text("email") : uid)
+        var opt = Json { id: uid, name: nm }
+        if u.text("email") != "" { opt = opt.set("description", jsonValue(u.text("email"))) }
+        out.push(opt)
+    }
+    return Json { ok: true, items: out }
+}
+
+func loadPolicyOptions(ctx: Json, http: HttpHostServices, cache: Dict<Json>) Json {
+    res := readCached(
+        cache,
+        "policyPicker",
+        () => pdGetAll(ctx, http, "/escalation_policies", "escalation_policies", Json { sort_by: "name" }, 0, true)
+    )
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for p in res.rows("items") {
+        pid := p.text("id")
+        out.push(Json { id: pid, name: p.text("name") != "" ? p.text("name") : pid })
+    }
+    return Json { ok: true, items: out }
+}
+
+func loadPriorityOptions(ctx: Json, http: HttpHostServices) Json[] {
+    res := pdGetAll(ctx, http, "/priorities", "priorities", Json {}, 0, false)
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for p in res.rows("items") {
+        pid := p.text("id")
+        var opt = Json { id: pid, name: p.text("name") != "" ? p.text("name") : pid }
+        if p.text("description") != "" { opt = opt.set("description", jsonValue(p.text("description"))) }
+        out.push(opt)
+    }
+    return out
+}
+
+func loadOnCallRows(ctx: Json, http: HttpHostServices, policyId: string) Json[] {
+    res := pdGetAll(
+        ctx,
+        http,
+        "/oncalls",
+        "oncalls",
+        Json {
+            "escalation_policy_ids[]": [policyId],
+            "include[]": ["users"],
+            earliest: true
+        },
+        0,
+        false
+    )
+    if !res.flag("ok") { return [] }
+    var rows: Json[] = []
+    for o in res.rows("items") {
+        user := o.get("user")
+        nm := user.text("name") != "" ? user.text("name") : user.text("summary")
+        lvl := o.get("escalation_level").kind() == "number" ? o.num("escalation_level") : 1
+        rows.push(Json {
+            level: lvl,
+            name: nm,
+            email: user.text("email"),
+            schedule: o.get("schedule").text("summary"),
+            until: o.text("end")
+        })
+    }
+    return sorted(rows, (a: Json, b: Json) => a.num("level") - b.num("level"))
+}
+
+func toSelectOptions(options: Json[]) Json[] {
+    var out: Json[] = []
+    for o in options {
+        var opt = Json { id: o.text("id"), label: o.text("name") }
+        if o.text("description") != "" {
+            opt = opt.set("description", jsonValue(o.text("description")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func getResourceInternal(
+    ctx: Json,
+    http: HttpHostServices,
+    cache: Dict<Json>,
+    typeId: string,
+    resId: string,
+    accountId: string
+) Json {
+    ext := externalIdOf(resId)
+    idEnc := pathEncode(ext)
+
+    if typeId == "pagerduty-service" {
+        res := pdGet(ctx, http, "/services/" + idEnc, Json { "include[]": ["integrations", "teams"] }, Json {})
+        if !res.flag("ok") { return res }
+        s := res.get("body").get("service")
+        if s.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty service not found" }
+        }
+        mapped := mapService(accountId, s)
+        epId := s.get("escalation_policy").text("id")
+        oncall := epId != "" ? loadOnCallRows(ctx, http, epId) : []
+
+        anaRes := serviceAnalytics(ctx, http, ext, rangeOrDefault(jsonValue(null)), "")
+        summary := anaRes.flag("ok") && anaRes.rows("rows").length > 0 ? anaRes.rows("rows")[0] : jsonValue(null)
+
+        openRes := pdGetAll(
+            ctx,
+            http,
+            "/incidents",
+            "incidents",
+            Json {
+                "service_ids[]": [ext],
+                "statuses[]": ["triggered", "acknowledged"],
+                date_range: "all"
+            },
+            detailMaxPages(),
+            true
+        )
+        openList := openRes.flag("ok") ? openRes.rows("items") : []
+        polRes := loadPolicyOptions(ctx, http, cache)
+        policies := polRes.flag("ok") ? polRes.rows("items") : []
+        priorities := loadPriorityOptions(ctx, http)
+
+        var integRows: Json[] = []
+        for integ in s.rows("integrations") {
+            integRows.push(Json {
+                id: integ.text("id"),
+                name: integ.text("name") != "" ? integ.text("name") : integ.text("summary"),
+                "type": integ.text("type")
+            })
+        }
+        var incRows: Json[] = []
+        for inc in openList {
+            incRows.push(Json {
+                id: inc.text("id"),
+                ref: incidentReference(inc),
+                title: inc.text("title"),
+                status: inc.text("status"),
+                urgency: inc.text("urgency"),
+                at: inc.text("created_at")
+            })
+        }
+
+        var fields = mapped.get("fields")
+        fields = fields.set(oncallKey(), jsonValue(jsonValue(oncall).encode()))
+        if summary.present() {
+            fields = fields.set(summaryKey(), jsonValue(summary.encode()))
+        }
+        fields = fields.set(openIncidentsKey(), jsonValue(jsonValue(incRows).encode()))
+        fields = fields.set(integrationsKey(), jsonValue(jsonValue(integRows).encode()))
+        fields = fields.set(policiesKey(), jsonValue(jsonValue(policies).encode()))
+        fields = fields.set(prioritiesKey(), jsonValue(jsonValue(priorities).encode()))
+        return Json { ok: true, resource: mapped.set("fields", fields) }
+    }
+
+    if typeId == "pagerduty-escalation-policy" {
+        res := pdGet(
+            ctx,
+            http,
+            "/escalation_policies/" + idEnc,
+            Json { "include[]": ["services", "teams", "targets"] },
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        p := res.get("body").get("escalation_policy")
+        if p.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty escalation policy not found" }
+        }
+        mapped := mapEscalationPolicy(accountId, p)
+        oncall := loadOnCallRows(ctx, http, ext)
+        fields := mapped.get("fields").set(oncallKey(), jsonValue(jsonValue(oncall).encode()))
+        return Json { ok: true, resource: mapped.set("fields", fields) }
+    }
+
+    if typeId == "pagerduty-schedule" {
+        nowMs := now()
+        since := isoFromMillis(nowMs)
+        res := pdGet(
+            ctx,
+            http,
+            "/schedules/" + idEnc,
+            Json { since, until: isoFromMillis(nowMs + 7 * 24 * 3600000) },
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        sched := res.get("body").get("schedule")
+        if sched.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty schedule not found" }
+        }
+        mapped := mapSchedule(accountId, sched)
+        var shiftRows: Json[] = []
+        for entry in sched.get("final_schedule").rows("rendered_schedule_entries") {
+            shiftRows.push(Json {
+                name: entry.get("user").text("summary"),
+                start: entry.text("start"),
+                end: entry.text("end")
+            })
+        }
+        ovRes := pdGet(
+            ctx,
+            http,
+            "/schedules/" + idEnc + "/overrides",
+            Json { since, until: isoFromMillis(nowMs + 30 * 24 * 3600000), editable: true },
+            Json {}
+        )
+        var ovRows: Json[] = []
+        if ovRes.flag("ok") {
+            for o in ovRes.get("body").rows("overrides") {
+                ovRows.push(Json {
+                    id: o.text("id"),
+                    name: o.get("user").text("summary"),
+                    start: o.text("start"),
+                    end: o.text("end")
+                })
+            }
+        }
+        uRes := loadUserOptions(ctx, http, cache)
+        users := uRes.flag("ok") ? uRes.rows("items") : []
+
+        var fields = mapped.get("fields")
+        fields = fields.set(shiftsKey(), jsonValue(jsonValue(shiftRows).encode()))
+        fields = fields.set(overridesKey(), jsonValue(jsonValue(ovRows).encode()))
+        fields = fields.set(usersKey(), jsonValue(jsonValue(users).encode()))
+        return Json { ok: true, resource: mapped.set("fields", fields) }
+    }
+
+    if typeId == "pagerduty-team" {
+        res := pdGet(ctx, http, "/teams/" + idEnc, Json {}, Json {})
+        if !res.flag("ok") { return res }
+        team := res.get("body").get("team")
+        if team.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty team not found" }
+        }
+        tnRes := loadTeamNames(ctx, http, cache, [team.get("parent")])
+        if !tnRes.flag("ok") { return tnRes }
+        return Json { ok: true, resource: mapTeam(accountId, team, teamNamesOf(tnRes.rows("teams"))) }
+    }
+
+    if typeId == "pagerduty-user" {
+        res := pdGet(ctx, http, "/users/" + idEnc, Json { "include[]": ["teams"] }, Json {})
+        if !res.flag("ok") { return res }
+        u := res.get("body").get("user")
+        if u.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty user not found" }
+        }
+        return Json { ok: true, resource: mapUser(accountId, u) }
+    }
+
+    if typeId == "pagerduty-incident" {
+        res := pdGet(
+            ctx,
+            http,
+            "/incidents/" + idEnc,
+            Json { "include[]": ["assignees", "services", "priorities"] },
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        inc := res.get("body").get("incident")
+        if inc.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty incident not found" }
+        }
+        mapped := mapIncident(accountId, inc)
+
+        notesRes := pdGet(ctx, http, "/incidents/" + idEnc + "/notes", Json {}, Json {})
+        var noteRows: Json[] = []
+        if notesRes.flag("ok") {
+            for n in notesRes.get("body").rows("notes") {
+                noteRows.push(Json {
+                    at: n.text("created_at"),
+                    who: n.get("user").text("summary"),
+                    content: n.text("content")
+                })
+            }
+        }
+        alertsRes := pdGetAll(
+            ctx,
+            http,
+            "/incidents/" + idEnc + "/alerts",
+            "alerts",
+            Json { sort_by: "created_at:desc" },
+            detailMaxPages(),
+            true
+        )
+        var alertRows: Json[] = []
+        if alertsRes.flag("ok") {
+            for a in alertsRes.rows("items") {
+                alertRows.push(Json {
+                    key: a.text("alert_key"),
+                    status: a.text("status"),
+                    summary: a.text("summary"),
+                    at: a.text("created_at")
+                })
+            }
+        }
+        uRes := loadUserOptions(ctx, http, cache)
+        users := uRes.flag("ok") ? uRes.rows("items") : []
+        pRes := loadPolicyOptions(ctx, http, cache)
+        policies := pRes.flag("ok") ? pRes.rows("items") : []
+        priorities := loadPriorityOptions(ctx, http)
+
+        var fields = mapped.get("fields")
+        fields = fields.set(notesKey(), jsonValue(jsonValue(noteRows).encode()))
+        fields = fields.set(alertsKey(), jsonValue(jsonValue(alertRows).encode()))
+        fields = fields.set(usersKey(), jsonValue(jsonValue(users).encode()))
+        fields = fields.set(policiesKey(), jsonValue(jsonValue(policies).encode()))
+        fields = fields.set(prioritiesKey(), jsonValue(jsonValue(priorities).encode()))
+        return Json { ok: true, resource: mapped.set("fields", fields) }
+    }
+
+    if typeId == "pagerduty-maintenance-window" {
+        res := pdGet(
+            ctx,
+            http,
+            "/maintenance_windows/" + idEnc,
+            Json { "include[]": ["services"] },
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        mw := res.get("body").get("maintenance_window")
+        if mw.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty maintenance window not found" }
+        }
+        return Json { ok: true, resource: mapMaintenanceWindow(accountId, mw) }
+    }
+
+    if typeId == "pagerduty-business-service" {
+        res := pdGet(ctx, http, "/business_services/" + idEnc, Json {}, Json {})
+        if !res.flag("ok") { return res }
+        bs := res.get("body").get("business_service")
+        if bs.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty business service not found" }
+        }
+        tnRes := loadTeamNames(ctx, http, cache, [bs.get("team")])
+        if !tnRes.flag("ok") { return tnRes }
+        return Json { ok: true, resource: mapBusinessService(accountId, bs, teamNamesOf(tnRes.rows("teams"))) }
+    }
+
+    if typeId == "pagerduty-event-orchestration" {
+        res := pdGet(ctx, http, "/event_orchestrations/" + idEnc, Json {}, Json {})
+        if !res.flag("ok") { return res }
+        orch := res.get("body").get("orchestration")
+        if orch.kind() != "object" {
+            return Json { ok: false, status: 404, error: "PagerDuty event orchestration not found" }
+        }
+        tnRes := loadTeamNames(ctx, http, cache, [orch.get("team")])
+        if !tnRes.flag("ok") { return tnRes }
+        return Json { ok: true, resource: mapOrchestration(accountId, orch, teamNamesOf(tnRes.rows("teams"))) }
+    }
+
+    return Json { ok: false, error: "PagerDuty plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func putIncidentChange(ctx: Json, http: HttpHostServices, fromEmail: string, incidentId: string, change: Json) Json {
+    payload := change.set("type", jsonValue("incident_reference"))
+    return withFrom(fromEmail, "", (sender: string) => pdPut(
+        ctx,
+        http,
+        "/incidents/" + pathEncode(incidentId),
+        Json {},
+        Json { incident: payload },
+        Json { From: sender }
+    ))
+}
+
+export func createPagerDutyClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    region := trim(credentials.text("region")) == "eu" ? "eu" : "us"
+    caCert := credentials.text("caCert")
+    fromEmail := trim(credentials.text("fromEmail"))
+    bearer := isPagerDutyOAuth(credentials)
+    http := httpOf(services)
+    ctx := createPagerDutyContext(apiKey, bearer, region, caCert)
+
+    cache := dict<Json>()
+    routingKeyCache := dict<string>()
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := parsePromptValues(cmdArgs)
+        ext := externalIdOf(resId)
+        idEnc := pathEncode(ext)
+
+        if typeId == "pagerduty-service" && command == cmdCreateIncident() {
+            title := trim(values.text("title"))
+            if title == "" { return ClientReply.Err("Give the incident a title.", 0) }
+            priority := trim(values.text("priorityId"))
+            details := trim(values.text("details"))
+            urgency := values.text("urgency") != "" ? values.text("urgency") : "high"
+            var incBody = Json {
+                "type": "incident",
+                title,
+                service: makeRef(ext, "service_reference"),
+                urgency
+            }
+            if priority != "" { incBody = incBody.set("priority", makeRef(priority, "priority_reference")) }
+            if details != "" { incBody = incBody.set("body", Json { "type": "incident_body", details }) }
+            res := withFrom(fromEmail, "", (sender: string) => pdPost(
+                ctx,
+                http,
+                "/incidents",
+                Json {},
+                Json { incident: incBody },
+                Json { From: sender }
+            ))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+
+        if typeId == "pagerduty-service" && command == cmdChangeEscalationPolicy() {
+            policy := trim(values.text("escalationPolicyId"))
+            if policy == "" { return ClientReply.Err("Pick an escalation policy.", 0) }
+            res := pdPut(
+                ctx,
+                http,
+                "/services/" + idEnc,
+                Json {},
+                Json { service: Json { "type": "service", escalation_policy: makeRef(policy, "escalation_policy_reference") } },
+                Json {}
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+
+        if typeId == "pagerduty-schedule" && command == cmdAddOverride() {
+            user := trim(values.text("userId"))
+            start := trim(values.text("start"))
+            end := trim(values.text("end"))
+            if user == "" || start == "" || end == "" {
+                return ClientReply.Err("Pick who, from and to.", 0)
+            }
+            if isoMillis(end) <= isoMillis(start) {
+                return ClientReply.Err("The override must end after it starts.", 0)
+            }
+            res := pdPost(
+                ctx,
+                http,
+                "/schedules/" + idEnc + "/overrides",
+                Json {},
+                Json { overrides: [Json { start, end, user: makeRef(user, "user_reference") }] },
+                Json {}
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            if body.kind() == "array" {
+                for item in body.list() {
+                    if item.get("status").kind() == "number" && item.num("status") >= 400 {
+                        var errs: string[] = []
+                        for e in item.rows("errors") { errs.push(e.asText()) }
+                        return ClientReply.Err("PagerDuty refused the override: " + join(errs, "; "), item.num("status"))
+                    }
+                }
+            }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if typeId == "pagerduty-incident" {
+            if command == cmdReassign() {
+                parts := split(values.text("assignee"), ":")
+                kind := parts.length > 0 ? parts[0] : ""
+                target := parts.length > 1 ? parts[1] : ""
+                if target == "" { return ClientReply.Err("Pick who to assign it to.", 0) }
+                change := kind == "policy"
+                    ? Json { escalation_policy: makeRef(target, "escalation_policy_reference") }
+                    : Json { assignments: [Json { assignee: makeRef(target, "user_reference") }] }
+                res := putIncidentChange(ctx, http, fromEmail, ext, change)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+            if command == cmdAddNote() {
+                content := trim(values.text("content"))
+                if content == "" { return ClientReply.Err("Write the note.", 0) }
+                res := withFrom(fromEmail, "", (sender: string) => pdPost(
+                    ctx,
+                    http,
+                    "/incidents/" + idEnc + "/notes",
+                    Json {},
+                    Json { note: Json { content } },
+                    Json { From: sender }
+                ))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdSnooze() {
+                minsRaw := values.text("minutes")
+                mins := minsRaw != "" ? parseNumber(minsRaw) : 60
+                dur := round((finite(mins) ? mins : 60) * 60)
+                res := withFrom(fromEmail, "", (sender: string) => pdPost(
+                    ctx,
+                    http,
+                    "/incidents/" + idEnc + "/snooze",
+                    Json {},
+                    Json { duration: dur },
+                    Json { From: sender }
+                ))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdSetUrgency() {
+                urgency := values.text("urgency")
+                if urgency != "high" && urgency != "low" { return ClientReply.Err("Pick high or low.", 0) }
+                res := putIncidentChange(ctx, http, fromEmail, ext, Json { urgency })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+            if command == cmdSetPriority() {
+                priority := trim(values.text("priorityId"))
+                if priority == "" { return ClientReply.Err("Pick a priority.", 0) }
+                res := putIncidentChange(ctx, http, fromEmail, ext, Json { priority: makeRef(priority, "priority_reference") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true })
+            }
+        }
+
+        return ClientReply.Err("PagerDuty plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("listPagingTargets", (_args: Json[]) => {
+        res := listTargets(ctx, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("sendPagingEvent", (args: Json[]) => {
+        targetId := args.length > 0 ? args[0].asText() : ""
+        event := args.length > 1 ? args[1] : Json {}
+        res := sendPagingEvent(ctx, http, routingKeyCache, targetId, event)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listPagingOnCallSources", (_args: Json[]) => {
+        res := listOnCallSources(ctx, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("resolvePagingOnCall", (args: Json[]) => {
+        sourceId := args.length > 0 ? args[0].asText() : ""
+        atVal := args.length > 1 ? args[1] : jsonValue(null)
+        atMs := dateMs(atVal, now())
+        res := resolveOnCall(ctx, http, sourceId, atMs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("listPagingIncidents", (args: Json[]) => {
+        query := args.length > 0 ? args[0] : Json {}
+        res := listIncidents(ctx, http, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("getPagingIncident", (args: Json[]) => {
+        incidentId := args.length > 0 ? args[0].asText() : ""
+        res := getIncident(ctx, http, incidentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("incident"))
+    })
+
+    capabilities.put("updatePagingIncident", (args: Json[]) => {
+        incidentId := args.length > 0 ? args[0].asText() : ""
+        update := args.length > 1 ? args[1] : Json {}
+        res := updateIncident(ctx, http, fromEmail, incidentId, update)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("incident"))
+    })
+
+    capabilities.put("registerPagingWebhook", (args: Json[]) => {
+        url := args.length > 0 ? args[0].asText() : ""
+        res := registerWebhook(ctx, http, url)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("registration"))
+    })
+
+    capabilities.put("removePagingWebhook", (args: Json[]) => {
+        webhookId := args.length > 0 ? args[0].asText() : ""
+        res := removeWebhook(ctx, http, webhookId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "pagerduty-service" {
+                res := pdGetAll(
+                    ctx,
+                    http,
+                    "/services",
+                    "services",
+                    Json { "include[]": ["integrations", "teams"], sort_by: "name" },
+                    0,
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for s in res.rows("items") { out.push(mapService(accountId, s)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-escalation-policy" {
+                res := readCached(
+                    cache,
+                    "policies",
+                    () => pdGetAll(
+                        ctx,
+                        http,
+                        "/escalation_policies",
+                        "escalation_policies",
+                        Json { "include[]": ["services", "teams"], sort_by: "name" },
+                        0,
+                        false
+                    )
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for p in res.rows("items") { out.push(mapEscalationPolicy(accountId, p)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-schedule" {
+                res := pdGetAll(ctx, http, "/schedules", "schedules", Json {}, 0, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for s in res.rows("items") { out.push(mapSchedule(accountId, s)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-team" {
+                res := pdGetAll(ctx, http, "/teams", "teams", Json {}, 0, false)
+                var teams: Json[] = []
+                if !res.flag("ok") {
+                    if res.num("status") == 402 {
+                        return ClientReply.Ok(jsonValue([]))
+                    }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                teams = res.rows("items")
+                names := teamNamesOf(teams)
+                var out: Json[] = []
+                for t in teams { out.push(mapTeam(accountId, t, names)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-user" {
+                res := readCached(
+                    cache,
+                    "users",
+                    () => pdGetAll(ctx, http, "/users", "users", Json { "include[]": ["teams"] }, 0, false)
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for u in res.rows("items") { out.push(mapUser(accountId, u)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-incident" {
+                openRes := pdGetAll(
+                    ctx,
+                    http,
+                    "/incidents",
+                    "incidents",
+                    Json {
+                        "statuses[]": ["triggered", "acknowledged"],
+                        date_range: "all",
+                        "include[]": ["assignees"]
+                    },
+                    0,
+                    false
+                )
+                if !openRes.flag("ok") { return ClientReply.Err(openRes.text("error"), openRes.num("status")) }
+                nowMs := now()
+                resRes := pdGetAll(
+                    ctx,
+                    http,
+                    "/incidents",
+                    "incidents",
+                    Json {
+                        "statuses[]": ["resolved"],
+                        since: isoFromMillis(nowMs - resolvedWindowMs()),
+                        until: isoFromMillis(nowMs),
+                        "include[]": ["assignees"]
+                    },
+                    0,
+                    false
+                )
+                if !resRes.flag("ok") { return ClientReply.Err(resRes.text("error"), resRes.num("status")) }
+                var out: Json[] = []
+                for inc in openRes.rows("items") { out.push(mapIncident(accountId, inc)) }
+                for inc in resRes.rows("items") { out.push(mapIncident(accountId, inc)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-maintenance-window" {
+                res := pdGetAll(
+                    ctx,
+                    http,
+                    "/maintenance_windows",
+                    "maintenance_windows",
+                    Json { filter: "open" },
+                    0,
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for w in res.rows("items") { out.push(mapMaintenanceWindow(accountId, w)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-business-service" {
+                res := pdGetAll(ctx, http, "/business_services", "business_services", Json {}, 0, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                items := res.rows("items")
+                var teamRefs: Json[] = []
+                for b in items { teamRefs.push(b.get("team")) }
+                tnRes := loadTeamNames(ctx, http, cache, teamRefs)
+                if !tnRes.flag("ok") { return ClientReply.Err(tnRes.text("error"), tnRes.num("status")) }
+                names := teamNamesOf(tnRes.rows("teams"))
+                var out: Json[] = []
+                for b in items { out.push(mapBusinessService(accountId, b, names)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "pagerduty-event-orchestration" {
+                res := pdGetAll(ctx, http, "/event_orchestrations", "orchestrations", Json {}, 0, false)
+                if !res.flag("ok") {
+                    if res.num("status") == 403 {
+                        return ClientReply.Ok(jsonValue([]))
+                    }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                items := res.rows("items")
+                var teamRefs: Json[] = []
+                for o in items { teamRefs.push(o.get("team")) }
+                tnRes := loadTeamNames(ctx, http, cache, teamRefs)
+                if !tnRes.flag("ok") { return ClientReply.Err(tnRes.text("error"), tnRes.num("status")) }
+                names := teamNamesOf(tnRes.rows("teams"))
+                var out: Json[] = []
+                for o in items { out.push(mapOrchestration(accountId, o, names)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Err("PagerDuty plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+
+        getResource: (typeId: string, resId: string, accountId: string) => {
+            res := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resId: string, outputKey: string, _accountId: string) => {
+            ext := externalIdOf(resId)
+            pair := typeId + "/" + outputKey
+            if pair == "pagerduty-service/serviceId" ||
+                pair == "pagerduty-escalation-policy/escalationPolicyId" ||
+                pair == "pagerduty-schedule/scheduleId" ||
+                pair == "pagerduty-team/teamId" ||
+                pair == "pagerduty-business-service/businessServiceId" ||
+                pair == "pagerduty-event-orchestration/orchestrationId" {
+                return ClientReply.Ok(jsonValue(ext))
+            }
+            if pair == "pagerduty-service/eventsRoutingKey" {
+                res := serviceRoutingKey(ctx, http, ext, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue(res.text("key")))
+            }
+            if pair == "pagerduty-event-orchestration/routingKey" {
+                res := orchestrationRoutingKey(ctx, http, ext)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue(res.text("key")))
+            }
+            return ClientReply.Err("PagerDuty plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "pagerduty-service" { return ClientReply.Ok(jsonValue([])) }
+            res := serviceAnalytics(ctx, http, externalIdOf(resId), rangeOrDefault(timeRange), "day")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(seriesFromRows(res.rows("rows"))))
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "pagerduty-service" {
+                polRes := loadPolicyOptions(ctx, http, cache)
+                if !polRes.flag("ok") { return ClientReply.Err(polRes.text("error"), polRes.num("status")) }
+                var urgOpts: Json[] = []
+                for u in urgencies() {
+                    urgOpts.push(Json { id: u, label: u == "high" ? "High" : "Low" })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "checkout-api" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "escalationPolicyId",
+                            label: "Escalation policy",
+                            kind: "select",
+                            required: true,
+                            options: toSelectOptions(polRes.rows("items")),
+                            description: "Who is paged when this service opens an incident."
+                        },
+                        Json {
+                            key: "urgency",
+                            label: "Incident urgency",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "high",
+                            options: urgOpts
+                        },
+                        Json {
+                            key: "autoResolveMinutes",
+                            label: "Auto-resolve after (minutes)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "240",
+                            description: "Leave empty to never auto-resolve."
+                        },
+                        Json {
+                            key: "acknowledgementTimeoutMinutes",
+                            label: "Re-trigger after acknowledgement (minutes)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "30"
+                        }
+                    ]
+                })
+            }
+            if typeId == "pagerduty-escalation-policy" {
+                uRes := loadUserOptions(ctx, http, cache)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                sRes := pdGetAll(ctx, http, "/schedules", "schedules", Json {}, 0, true)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                var targets: Json[] = []
+                for s in sRes.rows("items") {
+                    sid := s.text("id")
+                    targets.push(Json {
+                        id: "schedule_reference:" + sid,
+                        label: s.text("name") != "" ? s.text("name") : sid,
+                        description: "Schedule"
+                    })
+                }
+                for u in uRes.rows("items") {
+                    targets.push(Json {
+                        id: "user_reference:" + u.text("id"),
+                        label: u.text("name"),
+                        description: u.text("description") != "" ? u.text("description") : "Person"
+                    })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "targets",
+                            label: "First level notifies",
+                            kind: "policy-picker",
+                            required: true,
+                            options: targets,
+                            description: "Schedules and people paged first. Add later levels in PagerDuty."
+                        },
+                        Json { key: "delayMinutes", label: "Escalate after (minutes)", kind: "number", required: false, defaultValue: "30" },
+                        Json { key: "numLoops", label: "Repeat times", kind: "number", required: false, defaultValue: "0", minValue: 0, maxValue: 9 }
+                    ]
+                })
+            }
+            if typeId == "pagerduty-team" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "pagerduty-maintenance-window" {
+                svcRes := pdGetAll(ctx, http, "/services", "services", Json { sort_by: "name" }, 0, true)
+                if !svcRes.flag("ok") { return ClientReply.Err(svcRes.text("error"), svcRes.num("status")) }
+                var svcOpts: Json[] = []
+                for s in svcRes.rows("items") {
+                    sid := s.text("id")
+                    svcOpts.push(Json { id: sid, label: s.text("name") != "" ? s.text("name") : sid })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "services", label: "Services", kind: "policy-picker", required: true, options: svcOpts },
+                        Json { key: "startTime", label: "Starts", kind: "datetime", required: true },
+                        Json { key: "endTime", label: "Ends", kind: "datetime", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "Database failover drill" }
+                    ]
+                })
+            }
+            if typeId == "pagerduty-business-service" {
+                tRes := pdGetAll(ctx, http, "/teams", "teams", Json {}, 0, true)
+                teams := tRes.flag("ok") ? tRes.rows("items") : []
+                var fields: Json[] = [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Checkout" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "pointOfContact", label: "Point of contact", kind: "text", required: false, placeholder: "#checkout-team or a phone number" }
+                ]
+                if teams.length > 0 {
+                    var teamOpts: Json[] = []
+                    for t in teams {
+                        tid := t.text("id")
+                        teamOpts.push(Json { id: tid, label: t.text("name") != "" ? t.text("name") : tid })
+                    }
+                    fields.push(Json { key: "teamId", label: "Owning team", kind: "select", required: false, options: teamOpts })
+                }
+                return ClientReply.Ok(Json { fields })
+            }
+            return ClientReply.Err("PagerDuty plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            invalidateCache(cache)
+
+            if typeId == "pagerduty-service" {
+                nm := trimmedField(fields, "name")
+                policy := trimmedField(fields, "escalationPolicyId")
+                if nm == "" || policy == "" {
+                    return ClientReply.Err("A service needs a name and an escalation policy.", 0)
+                }
+                resolveSec := minutesToSecondsResult(fields, "autoResolveMinutes")
+                if resolveSec.text("errMsg") != "" { return ClientReply.Err(resolveSec.text("errMsg"), 0) }
+                ackSec := minutesToSecondsResult(fields, "acknowledgementTimeoutMinutes")
+                if ackSec.text("errMsg") != "" { return ClientReply.Err(ackSec.text("errMsg"), 0) }
+                urgency := trimmedField(fields, "urgency") != "" ? trimmedField(fields, "urgency") : "high"
+                desc := trimmedField(fields, "description")
+
+                var svcBody = Json {
+                    "type": "service",
+                    name: nm,
+                    escalation_policy: makeRef(policy, "escalation_policy_reference"),
+                    auto_resolve_timeout: resolveSec.flag("present") ? resolveSec.get("value") : jsonValue(null),
+                    acknowledgement_timeout: ackSec.flag("present") ? ackSec.get("value") : jsonValue(null),
+                    alert_creation: "create_alerts_and_incidents",
+                    incident_urgency_rule: Json { "type": "constant", urgency }
+                }
+                if desc != "" { svcBody = svcBody.set("description", jsonValue(desc)) }
+                res := pdPost(ctx, http, "/services", Json {}, Json { service: svcBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                svc := res.get("body").get("service")
+                if svc.kind() != "object" { return ClientReply.Err("PagerDuty did not return the new service.", 0) }
+                return ClientReply.Ok(mapService(accountId, svc))
+            }
+
+            if typeId == "pagerduty-escalation-policy" {
+                nm := trimmedField(fields, "name")
+                var targets: Json[] = []
+                for rawT in parseIdList(trimmedField(fields, "targets")) {
+                    parts := split(rawT, ":")
+                    tType := parts.length > 0 && parts[0] != "" ? parts[0] : "user_reference"
+                    tid := parts.length > 1 ? parts[1] : ""
+                    targets.push(makeRef(tid, tType))
+                }
+                if nm == "" || targets.length == 0 {
+                    return ClientReply.Err("An escalation policy needs a name and someone to notify.", 0)
+                }
+                desc := trimmedField(fields, "description")
+                loopsRaw := trimmedField(fields, "numLoops")
+                delayRaw := trimmedField(fields, "delayMinutes")
+                loops := loopsRaw != "" ? parseNumber(loopsRaw) : 0
+                delay := delayRaw != "" ? parseNumber(delayRaw) : 30
+                var epBody = Json {
+                    "type": "escalation_policy",
+                    name: nm,
+                    num_loops: finite(loops) ? loops : 0,
+                    escalation_rules: [
+                        Json {
+                            escalation_delay_in_minutes: finite(delay) ? delay : 30,
+                            targets
+                        }
+                    ]
+                }
+                if desc != "" { epBody = epBody.set("description", jsonValue(desc)) }
+                res := pdPost(ctx, http, "/escalation_policies", Json {}, Json { escalation_policy: epBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                ep := res.get("body").get("escalation_policy")
+                if ep.kind() != "object" { return ClientReply.Err("PagerDuty did not return the new policy.", 0) }
+                return ClientReply.Ok(mapEscalationPolicy(accountId, ep))
+            }
+
+            if typeId == "pagerduty-team" {
+                desc := trimmedField(fields, "description")
+                var tBody = Json { "type": "team", name: trimmedField(fields, "name") }
+                if desc != "" { tBody = tBody.set("description", jsonValue(desc)) }
+                res := pdPost(ctx, http, "/teams", Json {}, Json { team: tBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                t := res.get("body").get("team")
+                if t.kind() != "object" { return ClientReply.Err("PagerDuty did not return the new team.", 0) }
+                return ClientReply.Ok(mapTeam(accountId, t, dict<string>()))
+            }
+
+            if typeId == "pagerduty-maintenance-window" {
+                svcIds := parseIdList(trimmedField(fields, "services"))
+                if svcIds.length == 0 { return ClientReply.Err("Pick at least one service.", 0) }
+                var svcRefs: Json[] = []
+                for s in svcIds { svcRefs.push(makeRef(s, "service_reference")) }
+                desc := trimmedField(fields, "description")
+                var mwBody = Json {
+                    "type": "maintenance_window",
+                    start_time: trimmedField(fields, "startTime"),
+                    end_time: trimmedField(fields, "endTime"),
+                    services: svcRefs
+                }
+                if desc != "" { mwBody = mwBody.set("description", jsonValue(desc)) }
+                res := withFrom(fromEmail, "", (sender: string) => pdPost(
+                    ctx,
+                    http,
+                    "/maintenance_windows",
+                    Json {},
+                    Json { maintenance_window: mwBody },
+                    Json { From: sender }
+                ))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                mw := res.get("body").get("maintenance_window")
+                if mw.kind() != "object" { return ClientReply.Err("PagerDuty did not return the window.", 0) }
+                return ClientReply.Ok(mapMaintenanceWindow(accountId, mw))
+            }
+
+            if typeId == "pagerduty-business-service" {
+                team := trimmedField(fields, "teamId")
+                desc := trimmedField(fields, "description")
+                contact := trimmedField(fields, "pointOfContact")
+                var bsBody = Json { name: trimmedField(fields, "name") }
+                if desc != "" { bsBody = bsBody.set("description", jsonValue(desc)) }
+                if contact != "" { bsBody = bsBody.set("point_of_contact", jsonValue(contact)) }
+                if team != "" { bsBody = bsBody.set("team", makeRef(team, "team_reference")) }
+                res := pdPost(ctx, http, "/business_services", Json {}, Json { business_service: bsBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                bs := res.get("body").get("business_service")
+                if bs.kind() != "object" { return ClientReply.Err("PagerDuty did not return the service.", 0) }
+                return ClientReply.Ok(mapBusinessService(accountId, bs, dict<string>()))
+            }
+
+            return ClientReply.Err("PagerDuty plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        updateResource: (typeId: string, resId: string, accountId: string, fields: Json) => {
+            idEnc := pathEncode(externalIdOf(resId))
+            invalidateCache(cache)
+
+            if typeId == "pagerduty-service" {
+                resolveSec := minutesToSecondsResult(fields, "autoResolveMinutes")
+                if resolveSec.text("errMsg") != "" { return ClientReply.Err(resolveSec.text("errMsg"), 0) }
+                ackSec := minutesToSecondsResult(fields, "acknowledgementTimeoutMinutes")
+                if ackSec.text("errMsg") != "" { return ClientReply.Err(ackSec.text("errMsg"), 0) }
+                var svcBody = Json { "type": "service" }
+                if fields.get("name").exists() { svcBody = svcBody.set("name", jsonValue(trimmedField(fields, "name"))) }
+                if fields.get("description").exists() { svcBody = svcBody.set("description", jsonValue(trimmedField(fields, "description"))) }
+                if resolveSec.flag("present") { svcBody = svcBody.set("auto_resolve_timeout", resolveSec.get("value")) }
+                if ackSec.flag("present") { svcBody = svcBody.set("acknowledgement_timeout", ackSec.get("value")) }
+                res := pdPut(ctx, http, "/services/" + idEnc, Json {}, Json { service: svcBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "pagerduty-escalation-policy" {
+                curRes := pdGet(
+                    ctx,
+                    http,
+                    "/escalation_policies/" + idEnc,
+                    Json { "include[]": ["escalation_rule_assignment_strategies"] },
+                    Json {}
+                )
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                p := curRes.get("body").get("escalation_policy")
+                if p.kind() != "object" { return ClientReply.Err("PagerDuty escalation policy not found", 404) }
+
+                var keptRules: Json[] = []
+                for r in p.rows("escalation_rules") {
+                    kRes := ruleToKeep(r)
+                    if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+                    keptRules.push(kRes.get("rule"))
+                }
+
+                var epBody = Json {
+                    "type": "escalation_policy",
+                    name: fields.get("name").exists() ? trimmedField(fields, "name") : p.text("name"),
+                    escalation_rules: keptRules
+                }
+                if fields.get("description").exists() {
+                    epBody = epBody.set("description", jsonValue(trimmedField(fields, "description")))
+                } else if p.get("description").exists() {
+                    epBody = epBody.set("description", p.get("description"))
+                }
+                if fields.get("numLoops").exists() {
+                    loopsRaw := trimmedField(fields, "numLoops")
+                    loops := loopsRaw != "" ? parseNumber(loopsRaw) : 0
+                    epBody = epBody.set("num_loops", jsonValue(finite(loops) ? loops : 0))
+                } else if p.get("num_loops").exists() {
+                    epBody = epBody.set("num_loops", p.get("num_loops"))
+                }
+                if p.text("on_call_handoff_notifications") != "" {
+                    epBody = epBody.set("on_call_handoff_notifications", p.get("on_call_handoff_notifications"))
+                }
+                pTeams := p.rows("teams")
+                if pTeams.length > 0 {
+                    var tRefs: Json[] = []
+                    for t in pTeams {
+                        tid := t.text("id")
+                        if tid == "" { return ClientReply.Err("PagerDuty returned a team on an escalation policy that has no id", 0) }
+                        tRefs.push(makeRef(tid, "team_reference"))
+                    }
+                    epBody = epBody.set("teams", jsonValue(tRefs))
+                }
+                res := pdPut(ctx, http, "/escalation_policies/" + idEnc, Json {}, Json { escalation_policy: epBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "pagerduty-team" {
+                var tBody = Json { "type": "team" }
+                if fields.get("name").exists() { tBody = tBody.set("name", jsonValue(trimmedField(fields, "name"))) }
+                if fields.get("description").exists() { tBody = tBody.set("description", jsonValue(trimmedField(fields, "description"))) }
+                res := pdPut(ctx, http, "/teams/" + idEnc, Json {}, Json { team: tBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "pagerduty-maintenance-window" {
+                var mwBody = Json { "type": "maintenance_window" }
+                if fields.get("description").exists() { mwBody = mwBody.set("description", jsonValue(trimmedField(fields, "description"))) }
+                if fields.get("startTime").exists() { mwBody = mwBody.set("start_time", jsonValue(trimmedField(fields, "startTime"))) }
+                if fields.get("endTime").exists() { mwBody = mwBody.set("end_time", jsonValue(trimmedField(fields, "endTime"))) }
+                res := pdPut(ctx, http, "/maintenance_windows/" + idEnc, Json {}, Json { maintenance_window: mwBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "pagerduty-business-service" {
+                var bsBody = Json {}
+                if fields.get("name").exists() { bsBody = bsBody.set("name", jsonValue(trimmedField(fields, "name"))) }
+                if fields.get("description").exists() { bsBody = bsBody.set("description", jsonValue(trimmedField(fields, "description"))) }
+                if fields.get("pointOfContact").exists() { bsBody = bsBody.set("point_of_contact", jsonValue(trimmedField(fields, "pointOfContact"))) }
+                res := pdPut(ctx, http, "/business_services/" + idEnc, Json {}, Json { business_service: bsBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "pagerduty-event-orchestration" {
+                var oBody = Json {}
+                if fields.get("name").exists() { oBody = oBody.set("name", jsonValue(trimmedField(fields, "name"))) }
+                if fields.get("description").exists() { oBody = oBody.set("description", jsonValue(trimmedField(fields, "description"))) }
+                res := pdPut(ctx, http, "/event_orchestrations/" + idEnc, Json {}, Json { orchestration: oBody }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, cache, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            return ClientReply.Err("PagerDuty plugin: editing \"" + typeId + "\" is not supported", 0)
+        },
+
+        deleteResource: (typeId: string, resId: string, _accountId: string) => {
+            idEnc := pathEncode(externalIdOf(resId))
+            var path = ""
+            if typeId == "pagerduty-service" {
+                path = "/services/" + idEnc
+            } else if typeId == "pagerduty-escalation-policy" {
+                path = "/escalation_policies/" + idEnc
+            } else if typeId == "pagerduty-schedule" {
+                path = "/schedules/" + idEnc
+            } else if typeId == "pagerduty-team" {
+                path = "/teams/" + idEnc
+            } else if typeId == "pagerduty-maintenance-window" {
+                path = "/maintenance_windows/" + idEnc
+            } else if typeId == "pagerduty-business-service" {
+                path = "/business_services/" + idEnc
+            } else if typeId == "pagerduty-event-orchestration" {
+                path = "/event_orchestrations/" + idEnc
+            }
+            if path == "" {
+                return ClientReply.Err("PagerDuty plugin: deleting \"" + typeId + "\" is not supported", 0)
+            }
+            invalidateCache(cache)
+            res := pdDelete(ctx, http, path, Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+            idEnc := pathEncode(ext)
+
+            if typeId == "pagerduty-incident" {
+                if actionId == actAcknowledge() {
+                    res := putIncidentChange(ctx, http, fromEmail, ext, Json { status: "acknowledged" })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == actResolve() {
+                    res := putIncidentChange(ctx, http, fromEmail, ext, Json { status: "resolved" })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "pagerduty-service" && (actionId == actDisable() || actionId == actEnable()) {
+                res := pdPut(
+                    ctx,
+                    http,
+                    "/services/" + idEnc,
+                    Json {},
+                    Json { service: Json { "type": "service", status: actionId == actDisable() ? "disabled" : "active" } },
+                    Json {}
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "pagerduty-schedule" && startsWith(actionId, actDeleteOverridePrefix()) {
+                ovId := stripPrefix(actionId, actDeleteOverridePrefix())
+                res := pdDelete(ctx, http, "/schedules/" + idEnc + "/overrides/" + pathEncode(ovId), Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "pagerduty-maintenance-window" && actionId == cmdEndMaintenance() {
+                res := pdPut(
+                    ctx,
+                    http,
+                    "/maintenance_windows/" + idEnc,
+                    Json {},
+                    Json { maintenance_window: Json { "type": "maintenance_window", end_time: isoFromMillis(now()) } },
+                    Json {}
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("PagerDuty plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderPagerDutyDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderPagerDutySidebar(resource),
+
+        capabilities
+    }
+}

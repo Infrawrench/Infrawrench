@@ -1,0 +1,26 @@
+import { readJson } from "std/json"
+import { parseDisabledProducts } from "@infrawrench/ship-ui-core/products"
+import { Workspace } from "../../../state/Workspace"
+import { toggleStringInList } from "../../../state/actions"
+import { orgRequest } from "../../organization"
+import { canToggleApp, policyFailure } from "../appPolicy"
+
+export func toggleProduct(app: Workspace, productId: string) {
+    if app.session.savingApps || !canToggleApp(app.session.grants,productId) { return }
+    disabled := toggleStringInList(app.session.disabledProducts,productId)
+    oid := app.session.orgId
+    tok := app.session.token
+    session := app.session.revision
+    app.session.policyRevision = app.session.policyRevision + 1
+    rev := app.session.policyRevision
+    app.session.savingApps = true
+    app.settings.appsIssue = ""
+    spawn (() => {
+        saved := orgRequest(oid,tok,"PUT","/products",Json { disabled }.encode())
+        if app.session.orgId != oid || app.session.revision != session || app.session.policyRevision != rev { return }
+        failure := policyFailure(readJson(saved),true)
+        if failure == "" { app.session.disabledProducts = parseDisabledProducts(saved) }
+        if app.settings.loaded == oid + ":apps" { app.settings.appsIssue = failure }
+        app.session.savingApps = false
+    })()
+}

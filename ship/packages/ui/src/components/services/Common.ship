@@ -1,0 +1,43 @@
+import { jsonField } from "std/json"
+
+export func tierLabel(tier: string) string {
+    return tier == "" || tier == "none" ? "Untiered" : "Tier " + tier
+}
+
+export func TierFilter(id: string, value: string, change: (v: string) => void) {
+    return (
+        <div class="flex flex-col min-w-0">
+            <label htmlFor={id} class="text-xs font-medium text-on-surface-secondary mb-1">Tier</label>
+            <select id={id} ariaLabel="Tier" value={value} onChange={change}
+                class="w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle">
+                <option value="">Any tier</option>
+                <option value="1">Tier 1</option>
+                <option value="2">Tier 2</option>
+                <option value="3">Tier 3</option>
+                <option value="4">Tier 4</option>
+                <option value="none">Untiered</option>
+            </select>
+        </div>
+    )
+}
+
+export func ServiceFailure(message: string, retry: () => void) {
+    return (
+        <div class="flex items-center gap-1 text-sm text-danger shrink-0" role="alert">
+            <span>{message}</span>
+            <button class="underline" onClick={retry}>Retry</button>
+        </div>
+    )
+}
+
+export func ScoreBadge(item: string) {
+    tint := jsonField(item,"color")
+    name := jsonField(item,"label")
+    return (
+        <div class="flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] text-on-surface tabular-nums whitespace-nowrap"
+            borderColor={tint} backgroundColor={tint == "" ? "" : tint + "22"} title={name}>
+            {name != "" ? (<span class="text-on-surface-secondary">{name + ":"}</span>) : null}
+            <span>{jsonField(item,"text")}</span>
+        </div>
+    )
+}

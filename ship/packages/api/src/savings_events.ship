@@ -1,0 +1,223 @@
+import { HttpReply, httpJson } from "std/http"
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { finite, trunc } from "std/math"
+import { len, substring, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, refusal, refused } from "./found"
+import { Batch, changeIn, together } from "./trials"
+import { viewOf } from "./cost_rows"
+import { realDay } from "./metric_values"
+import { Window, daySpan, dayOf, dayPlus } from "./ranges"
+import { realizedReport } from "./realized"
+import { carriesTags, tagsOf } from "./tags"
+
+// Savings people log by hand, what they add to the ones we saw ourselves, and
+// how a saving is measured.
+
+const LONGEST_REPORT_DAYS = 1100
+const LONGEST_NOTE = 500
+
+func nothing() Json { return jsonValue(null) }
+func nullable(text: string) Json { return text != "" ? jsonValue(text) : nothing() }
+func dayText(row: Json, column: string) Json { return row.text(column) != "" ? jsonValue(substring(row.text(column), 0, 10)) : nothing() }
+
+func wire(db: SqlDb, row: Json) Json {
+    account := row.text("account_id") != "" ? findRow(db, "SELECT display_name FROM accounts WHERE organization_id = $1 AND id = $2", [row.get("organization_id"), row.get("account_id")]).row : Json {}
+    return Json {
+        id: row.text("id"), kind: row.text("kind"), source: row.text("source"), title: row.text("title"), note: row.get("note"), occurredOn: dayText(row, "occurred_on"), endedOn: dayText(row, "ended_on"),
+        accountId: row.get("account_id"), accountName: nullable(account.text("display_name")), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), resourceId: row.get("resource_id"), resourceName: row.get("resource_name"),
+        costCentreId: row.get("cost_centre_id"), projectedMonthlyAmount: row.get("projected_monthly_amount").present() ? jsonValue(row.num("projected_monthly_amount")) : nothing(), currency: row.get("currency"),
+        horizonMonths: row.get("horizon_months").present() ? jsonValue(row.num("horizon_months")) : nothing(), costAnnotationId: row.get("cost_annotation_id"), createdByUserId: row.get("created_by_user_id"),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func eventOf(db: SqlDb, orgId: string, id: string) Outcome {
+    read := findRow(db, "SELECT * FROM savings_events WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    if read.problem != "" { return broken("Saving", read.problem) }
+    return read.row.text("id") != "" ? done(read.row) : refused(404, "Saving not found")
+}
+
+// ---------------------------------------------------------------------------
+// What somebody logs
+// ---------------------------------------------------------------------------
+
+func wrongEvent(body: Json) string {
+    if trim(body.text("title")) == "" { return "Give the saving a title" }
+    if !realDay(body.text("occurredOn")) { return "Pick the day the saving started" }
+    ended := body.text("endedOn")
+    if ended != "" && !realDay(ended) { return "The end date is not a date" }
+    if ended != "" && ended < body.text("occurredOn") { return "The end date is before the start date" }
+    if !finite(body.num("projectedMonthlyAmount")) || body.num("projectedMonthlyAmount") <= 0 { return "Enter a monthly amount above zero" }
+    return testPattern("^[A-Z]{3}$", "", body.text("currency")) ? "" : "Pick a currency"
+}
+
+func centreProblem(db: SqlDb, orgId: string, id: string) string {
+    if id == "" || findRow(db, "SELECT id FROM cost_centres WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row.text("id") != "" { return "" }
+    return "That cost centre does not exist in this organization"
+}
+
+// What the entry is about, kept as it was then. A deleted resource counts:
+// people log a clean-up after doing it.
+func linked(db: SqlDb, orgId: string, body: Json) Outcome {
+    if body.text("resourceId") != "" {
+        r := findRow(db, "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), body.get("resourceId")]).row
+        if r.text("id") == "" { return refused(400, "That resource does not exist in this organization") }
+        fields := jsonColumn(r, "fields_json")
+        var tags = nothing()
+        if carriesTags(fields) {
+            found := tagsOf(fields)
+            var held = Json {}
+            for key in found.keys() { held = held.set(key, jsonValue(found.getOr(key, ""))) }
+            tags = jsonValue(held.encode())
+        }
+        return done(Json { resource: r.get("id"), account: r.get("account_id"), plugin: r.get("plugin_id"), kind: r.get("resource_type_id"), external: r.get("external_id"), name: r.get("display_name"), tags })
+    }
+    none := Json { resource: nothing(), account: nothing(), plugin: nothing(), kind: nothing(), external: nothing(), name: nothing(), tags: nothing() }
+    if body.text("accountId") == "" { return done(none) }
+    a := findRow(db, "SELECT id, plugin_id FROM accounts WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), body.get("accountId")]).row
+    return a.text("id") != "" ? done(none.merge(Json { account: a.get("id"), plugin: a.get("plugin_id") })) : refused(400, "That account does not exist in this organization")
+}
+
+func noteFor(title: string) string {
+    text := "Saving: " + title
+    return len(text) > LONGEST_NOTE ? substring(text, 0, LONGEST_NOTE - 1) + "…" : text
+}
+
+// Logs one, or rewrites `was`. Its mark on the charts follows it.
+func keep(ctx: RouteContext, orgId: string, was: Json, body: Json) Outcome {
+    problem := wrongEvent(body)
+    if problem != "" { return refused(400, problem) }
+    lost := centreProblem(ctx.db, orgId, body.text("costCentreId"))
+    if lost != "" { return refused(400, lost) }
+    link := linked(ctx.db, orgId, body)
+    if link.problem != "" { return link }
+    on := link.value
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    title := trim(body.text("title"))
+    id := was.text("id") != "" ? was.text("id") : uuid()
+    fields := [
+        jsonValue(id), jsonValue(orgId), jsonValue(title), nullable(trim(body.text("note"))), body.get("occurredOn"), nullable(body.text("endedOn")), body.get("projectedMonthlyAmount"), body.get("currency"), nullable(body.text("costCentreId")),
+        body.get("horizonMonths").present() ? body.get("horizonMonths") : nothing(), on.get("resource"), on.get("account"), on.get("plugin"), on.get("kind"), on.get("external"), on.get("name"), on.get("tags"), now
+    ]
+    failed := together(ctx.db, (batch: Batch) => {
+        if was.text("id") != "" {
+            changeIn(batch, "UPDATE savings_events SET title = $3, note = $4, occurred_on = $5, ended_on = $6, projected_monthly_amount = $7, currency = $8, cost_centre_id = $9, horizon_months = $10, resource_id = $11, account_id = $12, plugin_id = $13, resource_type_id = $14, external_id = $15, resource_name = $16, tags = $17, updated_at = $18 WHERE id = $1 AND organization_id = $2", fields)
+            if was.text("cost_annotation_id") != "" { changeIn(batch, "UPDATE cost_annotations SET text = $2, start_date = $3, updated_at = $4 WHERE id = $1", [was.get("cost_annotation_id"), jsonValue(noteFor(title)), body.get("occurredOn"), now]) }
+            return
+        }
+        note := jsonValue(uuid())
+        who := nullable(ctx.principal.userId)
+        changeIn(batch, "INSERT INTO cost_annotations (id, organization_id, start_date, text, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)", [note, jsonValue(orgId), body.get("occurredOn"), jsonValue(noteFor(title)), who, now])
+        var all: Json[] = []
+        for f in fields { all.push(f) }
+        all.push(note)
+        all.push(who)
+        changeIn(batch, "INSERT INTO savings_events (id, organization_id, kind, source, title, note, occurred_on, ended_on, projected_monthly_amount, currency, cost_centre_id, horizon_months, resource_id, account_id, plugin_id, resource_type_id, external_id, resource_name, tags, created_at, updated_at, cost_annotation_id, created_by_user_id) VALUES ($1, $2, 'manual', 'manual', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19, $20)", all)
+    })
+    return failed != "" ? broken("Saving", failed) : eventOf(ctx.db, orgId, id)
+}
+
+// Any saving takes a note, a cost centre, a horizon and an end. What we saw
+// happen stays as it was.
+func annotate(ctx: RouteContext, orgId: string, was: Json, body: Json) Outcome {
+    lost := centreProblem(ctx.db, orgId, body.text("costCentreId"))
+    if lost != "" { return refused(400, lost) }
+    ended := body.text("endedOn")
+    if ended != "" && !realDay(ended) { return refused(400, "The end date is not a date") }
+    if ended != "" && ended < substring(was.text("occurred_on"), 0, 10) { return refused(400, "The end date is before the saving started") }
+    said := (key: string, column: string, value: Json) => body.get(key).exists() ? value : was.get(column)
+    kept := findRow(ctx.db, "UPDATE savings_events SET note = $3, cost_centre_id = $4, horizon_months = $5, ended_on = $6, updated_at = $7 WHERE id = $1 AND organization_id = $2 RETURNING *", [
+        was.get("id"), jsonValue(orgId), said("note", "note", nullable(trim(body.text("note")))), said("costCentreId", "cost_centre_id", nullable(body.text("costCentreId"))),
+        said("horizonMonths", "horizon_months", body.get("horizonMonths")), said("endedOn", "ended_on", nullable(ended)), jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    ])
+    if kept.problem != "" { return broken("Saving", kept.problem) }
+    return kept.row.text("id") != "" ? done(kept.row) : refused(404, "Saving not found")
+}
+
+// ---------------------------------------------------------------------------
+// How they are measured
+// ---------------------------------------------------------------------------
+
+export func savingsSettings(db: SqlDb, orgId: string) Json {
+    row := findRow(db, "SELECT horizon_months, shortfall_threshold_percent, baseline_window_days FROM org_savings_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    held := (column: string, usual: number) => row.get(column).present() ? row.num(column) : usual
+    return Json { horizonMonths: held("horizon_months", 12), shortfallThresholdPercent: held("shortfall_threshold_percent", 70), baselineWindowDays: held("baseline_window_days", 14) }
+}
+
+func report(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    now := currentMillis(ctx.services)
+    today := dayOf(now)
+    asked := (name: string, usual: string) => ctx.req.queryParam(name) != "" ? ctx.req.queryParam(name) : usual
+    first := asked("from", monthsBack(today, 11))
+    last := asked("to", dayPlus(today, -1))
+    if !realDay(first) || !realDay(last) { return jsonError(400, "from and to must be YYYY-MM-DD") }
+    if first > last { return jsonError(400, "from must not be after to") }
+    if daySpan(first, last) > LONGEST_REPORT_DAYS { return jsonError(400, "A savings report covers at most " + LONGEST_REPORT_DAYS + " days") }
+    out := realizedReport(viewOf(ctx, orgId), Window { first, last }, savingsSettings(ctx.db, orgId), now)
+    return out.text("error") != "" ? jsonError(503, out.text("error")) : httpJson(200, out, Json {})
+}
+
+// The first of the month that many months before this day's.
+func monthsBack(day: string, months: number) string {
+    var at = substring(day, 0, 7) + "-01"
+    for i := 0; i < months; i = i + 1 { at = substring(dayPlus(at, -1), 0, 7) + "-01" }
+    return at
+}
+
+export func savingsEventRoutes() Route[] {
+    base := "/api/org/:orgId/savings"
+    said := (ctx: RouteContext, saved: Outcome, action: string, about: Json) => {
+        if saved.problem != "" { return refusal(saved) }
+        recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, action, "savings_event", saved.value.text("id"), (Json { kind: saved.value.text("kind") }).merge(about))
+        return httpJson(200, wire(ctx.db, saved.value), Json {})
+    }
+    return [
+        Route { method: "GET", pattern: base + "/realized", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => report(ctx) },
+        Route { method: "POST", pattern: base + "/events", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => said(ctx, keep(ctx, paramOf(ctx, "orgId"), Json {}, ctx.bodyJson), "savings_event.create", Json { occurredOn: ctx.bodyJson.get("occurredOn") }) },
+        Route { method: "PUT", pattern: base + "/events/:id", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            was := eventOf(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+            if was.problem != "" { return refusal(was) }
+            if was.value.text("kind") != "manual" { return jsonError(400, "Only manual entries can be rewritten; an automatic saving takes a note, a cost centre, a horizon and an end date") }
+            return said(ctx, keep(ctx, paramOf(ctx, "orgId"), was.value, ctx.bodyJson), "savings_event.update", Json {})
+        } },
+        Route { method: "PATCH", pattern: base + "/events/:id", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            was := eventOf(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+            if was.problem != "" { return refusal(was) }
+            var fields: string[] = []
+            for key in ["note", "costCentreId", "horizonMonths", "endedOn"] { if ctx.bodyJson.get(key).exists() { fields.push(key) } }
+            return said(ctx, annotate(ctx, paramOf(ctx, "orgId"), was.value, ctx.bodyJson), "savings_event.update", Json { fields })
+        } },
+        Route { method: "DELETE", pattern: base + "/events/:id", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            was := eventOf(ctx.db, orgId, paramOf(ctx, "id"))
+            if was.problem != "" { return refusal(was) }
+            failed := together(ctx.db, (batch: Batch) => {
+                changeIn(batch, "DELETE FROM savings_events WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), was.value.get("id")])
+                if was.value.text("cost_annotation_id") != "" { changeIn(batch, "DELETE FROM cost_annotations WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), was.value.get("cost_annotation_id")]) }
+            })
+            if failed != "" { return refusal(broken("Saving", failed)) }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "savings_event.delete", "savings_event", was.value.text("id"), Json { kind: was.value.text("kind"), title: was.value.text("title") })
+            return httpJson(200, Json { ok: true }, Json {})
+        } },
+        Route { method: "GET", pattern: base + "/settings", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => httpJson(200, savingsSettings(ctx.db, paramOf(ctx, "orgId")), Json {}) },
+        Route { method: "PUT", pattern: base + "/settings", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            b := ctx.bodyJson
+            whole := (key: string) => jsonValue(trunc(b.num(key)))
+            next := Json { horizonMonths: whole("horizonMonths"), shortfallThresholdPercent: whole("shortfallThresholdPercent"), baselineWindowDays: whole("baselineWindowDays") }
+            kept := findRow(ctx.db, "INSERT INTO org_savings_settings (organization_id, horizon_months, shortfall_threshold_percent, baseline_window_days, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (organization_id) DO UPDATE SET horizon_months = EXCLUDED.horizon_months, shortfall_threshold_percent = EXCLUDED.shortfall_threshold_percent, baseline_window_days = EXCLUDED.baseline_window_days, updated_at = EXCLUDED.updated_at RETURNING organization_id", [
+                jsonValue(orgId), next.get("horizonMonths"), next.get("shortfallThresholdPercent"), next.get("baselineWindowDays"), jsonValue(isoFromMillis(currentMillis(ctx.services)))
+            ])
+            if kept.problem != "" { return refusal(broken("Savings settings", kept.problem)) }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "savings_settings.update", "organization", orgId, next)
+            return httpJson(200, next, Json {})
+        } }
+    ]
+}

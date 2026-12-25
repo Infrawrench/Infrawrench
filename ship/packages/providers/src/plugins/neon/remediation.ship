@@ -1,0 +1,40 @@
+import { startsWith, trim } from "std/str"
+import { pathEncode, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+// Remediation for Neon savings findings. `neonctl` has no command to suspend
+// or start a compute, so the commands are `curl` against the Neon API with a
+// bearer API key.
+export func neonRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    if resource.text("resourceTypeId") != "neon-endpoint" { return [] }
+
+    endpoint := trim(resource.text("externalId"))
+    project := remediationField(resource.get("fields"), "projectId")
+    if !startsWith(endpoint, "ep-") || project == "" { return [] }
+
+    base := "https://console.neon.tech/api/v2/projects/" + pathEncode(project) + "/endpoints/" + pathEncode(endpoint)
+    auth := "-H \"Authorization: Bearer $NEON_API_KEY\""
+    apiKeyPlaceholder := Json {
+        name: "NEON_API_KEY",
+        description: "A Neon API key with access to this project"
+    }
+
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS -X POST " + shellQuote(base + "/suspend") + " " + auth,
+            description: "Suspend the compute; it stops using compute units, though the next connection wakes it again.",
+            destructive: false,
+            placeholders: [apiKeyPlaceholder]
+        },
+        Json {
+            tool: "curl",
+            command: "curl -sS -X POST " + shellQuote(base + "/start") + " " + auth,
+            description: "Start the compute again.",
+            destructive: false,
+            placeholders: [apiKeyPlaceholder]
+        }
+    ]
+}

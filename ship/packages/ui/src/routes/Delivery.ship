@@ -1,0 +1,133 @@
+import { matchPath, pushPath, queryParam, replacePath } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { insertNewTab, navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { settingsPath } from "@infrawrench/ship-ui-core/settings"
+import { AgentsPanel } from "../components/agents/Panel"
+import { changeRoute } from "../components/changes/model"
+import { CiPanel } from "../components/ci/Panel"
+import { DeliveryMetricsPanel } from "../components/dora/Panel"
+import { EnvDiffPanel } from "../components/envDiff/Panel"
+import { EnvFilesPanel } from "../components/envFiles/Panel"
+import { EnvironmentsPanel } from "../components/environments/Panel"
+import { otherTerminals, terminalPath, terminalTitle } from "../components/terminal/model"
+import { Workspace } from "../state/Workspace"
+
+export func DeliveryRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <DeliveryMetricsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "dora-settings"
+            }} />
+    )
+}
+
+export func EnvironmentDiffRoute(app: Workspace) {
+    return (
+        <EnvDiffPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route} desktop={app.desktop}
+            navigate={(path: string) => {
+                if !matchPath("/environment-diff",app.nav.route) || app.nav.route == path { return }
+                app.nav.route = replacePath(path)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,path,"Env diff")
+            }} open={(row: string) => {
+                dest := changeRoute(row)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
+            }} />
+    )
+}
+
+export func EnvironmentsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <EnvironmentsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            edit={hasOrgPermission(app.session.grants,"resources:write")} destroy={hasOrgPermission(app.session.grants,"resources:delete")} manage={hasOrgPermission(app.session.grants,"org:settings:write")} open={(row: string) => {
+                dest := changeRoute(row)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
+            }}
+            modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "environments"
+            }} />
+    )
+}
+
+export func EnvFilesRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <EnvFilesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} commit={hasOrgPermission(app.session.grants,"github-issues:write")} resolve={hasOrgPermission(app.session.grants,"secrets:read")} create={hasOrgPermission(app.session.grants,"secrets:write")}
+            reply={app.tools.fileReply} settings={() => {
+                dest := settingsPath("github-issues")
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Settings")
+            }}
+            modal={(payload: string) => {
+                if app.dialog.scope != dialogScopeKey || app.dialog.kind != "" { return }
+                app.tools.fileSecret = ""
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "env-files"
+            }} />
+    )
+}
+
+export func CiRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <CiPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            write={hasOrgPermission(app.session.grants,"ci:write")} manage={hasOrgPermission(app.session.grants,"ci-access:write")} approve={hasOrgPermission(app.session.grants,"ci:approve")} billing={hasOrgPermission(app.session.grants,"billing:write")} selected={queryParam(app.nav.route,"run")}
+            activeGraph={app.dialog.kind == "ci" && jsonField(app.dialog.payload,"kind") == "graph" ? app.dialog.payload : ""}
+            syncGraph={(value: string) => {
+                if dialogScopeKey == app.dialog.scope && app.dialog.kind == "ci" && jsonField(app.dialog.payload,"kind") == "graph" {
+                    app.dialog.payload = jsonSet(app.dialog.payload,"pipeline",value)
+                }
+            }}
+            reply={app.tools.ciResult} dismiss={() => { app.tools.ciResult = jsonSet(app.tools.ciResult,"notice","null") }}
+            open={(id: string) => {
+                dest := id == "" ? "/ci" : "/ci?run=" + encodeUrlComponent(id)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"CI")
+            }} modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "ci"
+            }} />
+    )
+}
+
+export func AgentsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <AgentsPanel org={app.session.orgId} token={app.session.token} desktop={app.desktop} workspace={app.session.revision} revision={app.tools.panelRevision}
+            reply={app.tools.agentReply} credentials={() => {
+                dest := settingsPath("agents")
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Settings")
+            }}
+            terminal={(row: string, launch: string) => {
+                if app.dialog.scope != dialogScopeKey { return }
+                remaining := otherTerminals(app.nav.tabs,row)
+                if launch == "" {
+                    app.nav.tabs = remaining
+                    return
+                }
+                dest := terminalPath(row,true)
+                newId := uuid()
+                app.tools.agentLaunch = jsonSet(jsonSet("{}","tab",jsonQuote(newId)),"launch",launch)
+                app.nav.tabs = insertNewTab(remaining,app.nav.activeTab,newId,dest,terminalTitle(row))
+                app.nav.activeTab = newId
+                app.nav.route = pushPath(dest)
+            }}
+            modal={(payload: string) => {
+                if app.dialog.scope != dialogScopeKey || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "agents"
+            }} />
+    )
+}

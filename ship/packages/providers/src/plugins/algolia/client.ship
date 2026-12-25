@@ -1,0 +1,1279 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, startsWith, substring, toLower, len } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite, floor, max, min, round, parseNumber } from "std/math"
+import { dict, Dict, includes, sorted, compareText, reversed } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    listTruncatedError,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { algoliaAclLabel, algoliaAcls, isValidAcl } from "./acls"
+import {
+    analyticsCall,
+    crawlerCall,
+    hasCrawlerCreds,
+    isV3RefusedStatus,
+    keyFingerprint,
+    monitoringCall,
+    searchCall,
+    usageCall
+} from "./api"
+import {
+    applicationExternalId,
+    makeAlgoliaInstance,
+    mapAbTest,
+    mapApiKey,
+    mapCrawler,
+    mapIndex,
+    splitList
+} from "./mappers"
+import {
+    enrichCrawlStatsKey,
+    enrichIndexesKey,
+    enrichNoResultsKey,
+    enrichSourcesKey,
+    enrichTopSearchesKey,
+    renderAlgoliaDetail,
+    renderAlgoliaSidebarItem
+} from "./render"
+
+func indexTtlMs() number { return 30000 }
+func maxSettingsFetch() number { return 150 }
+func indexPageSize() number { return 1000 }
+func maxIndexPages() number { return 50 }
+func abTestPageSize() number { return 100 }
+func maxAbTestPages() number { return 100 }
+func crawlerPageSize() number { return 100 }
+func maxCrawlerPages() number { return 100 }
+func dayMs() number { return 86400000 }
+
+func abTestMetricsPayload() Json[] {
+    return [
+        Json { name: "clickThroughRate" },
+        Json { name: "conversionRate" }
+    ]
+}
+
+func dayIso(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func intField(fields: Json, key: string, label: string, minVal: number) Json {
+    if !fields.get(key).exists() { return Json { ok: true, hasValue: false, value: 0, error: "" } }
+    raw := trim(fields.text(key))
+    if raw == "" { return Json { ok: true, hasValue: false, value: 0, error: "" } }
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n || n < minVal {
+        return Json {
+            ok: false,
+            hasValue: false,
+            value: 0,
+            error: label + " must be a whole number of at least " + minVal + "."
+        }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+export func parseList(raw: string) string[] {
+    t := trim(raw)
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := trim(item.asText())
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+        return []
+    }
+    return splitList(t)
+}
+
+export func parseAcl(raw: string) Json {
+    items := parseList(raw)
+    var uniqueItems: string[] = []
+    for item in items {
+        if !includes(uniqueItems, item) {
+            uniqueItems.push(item)
+        }
+    }
+    var bad: string[] = []
+    var good: string[] = []
+    for a in uniqueItems {
+        if isValidAcl(a) {
+            good.push(a)
+        } else {
+            bad.push(a)
+        }
+    }
+    if bad.length > 0 {
+        return Json {
+            ok: false,
+            acls: [],
+            error: "Unknown ACL " + join(bad, ", ") + ". Use any of: " + join(algoliaAcls(), ", ") + "."
+        }
+    }
+    return Json { ok: true, acls: good, error: "" }
+}
+
+export func settingsPatch(fields: Json) Json {
+    var patch = Json {}
+    listKeys := [
+        "searchableAttributes",
+        "customRanking",
+        "attributesForFaceting",
+        "attributesToRetrieve",
+        "unretrievableAttributes",
+        "queryLanguages",
+        "indexLanguages",
+        "replicas"
+    ]
+    for k in listKeys {
+        if fields.get(k).exists() {
+            patch = patch.set(k, jsonValue(splitList(fields.text(k))))
+        }
+    }
+    hitsRes := intField(fields, "hitsPerPage", "Hits per page", 1)
+    if !hitsRes.flag("ok") { return Json { ok: false, patch: Json {}, error: hitsRes.text("error") } }
+    if hitsRes.flag("hasValue") { patch = patch.set("hitsPerPage", hitsRes.get("value")) }
+
+    limitRes := intField(fields, "paginationLimitedTo", "Pagination limit", 1)
+    if !limitRes.flag("ok") { return Json { ok: false, patch: Json {}, error: limitRes.text("error") } }
+    if limitRes.flag("hasValue") { patch = patch.set("paginationLimitedTo", limitRes.get("value")) }
+
+    distinctRes := intField(fields, "distinct", "Distinct", 0)
+    if !distinctRes.flag("ok") { return Json { ok: false, patch: Json {}, error: distinctRes.text("error") } }
+    if distinctRes.flag("hasValue") { patch = patch.set("distinct", distinctRes.get("value")) }
+
+    if fields.get("attributeForDistinct").exists() {
+        attr := trim(fields.text("attributeForDistinct"))
+        patch = patch.set("attributeForDistinct", attr != "" ? jsonValue(attr) : jsonValue(null))
+    }
+
+    typo := trim(fields.text("typoTolerance"))
+    if typo != "" {
+        if typo == "true" {
+            patch = patch.set("typoTolerance", jsonValue(true))
+        } else if typo == "false" {
+            patch = patch.set("typoTolerance", jsonValue(false))
+        } else {
+            patch = patch.set("typoTolerance", jsonValue(typo))
+        }
+    }
+
+    boolKeys := ["ignorePlurals", "removeStopWords", "enableRules", "enablePersonalization"]
+    for bk in boolKeys {
+        if fields.get(bk).exists() && fields.text(bk) != "" {
+            patch = patch.set(bk, jsonValue(fields.text(bk) == "true"))
+        }
+    }
+
+    enumKeys := ["queryType", "removeWordsIfNoResults", "mode"]
+    for ek in enumKeys {
+        ev := trim(fields.text(ek))
+        if ev != "" { patch = patch.set(ek, jsonValue(ev)) }
+    }
+
+    return Json { ok: true, patch, error: "" }
+}
+
+func appUsageSpecs() Json[] {
+    return [
+        Json { stat: "total_search_operations", label: "Search Operations", unit: "operations" },
+        Json { stat: "total_write_operations", label: "Write Operations", unit: "operations" },
+        Json { stat: "records", label: "Records", unit: "records" },
+        Json { stat: "data_size", label: "Data Size", unit: "bytes" },
+        Json { stat: "avg_processing_time", label: "Avg Processing Time", unit: "ms" },
+        Json { stat: "90p_processing_time", label: "p90 Processing Time", unit: "ms" },
+        Json { stat: "99p_processing_time", label: "p99 Processing Time", unit: "ms" },
+        Json { stat: "max_qps", label: "Max QPS", unit: "req/s" },
+        Json { stat: "used_search_capacity", label: "Search Capacity Used", unit: "%" },
+        Json { stat: "degraded_queries_max_capacity_queries_impacted", label: "Queries Degraded by Capacity", unit: "queries" }
+    ]
+}
+
+func indexUsageSpecs() Json[] {
+    return [
+        Json { stat: "total_search_operations", label: "Search Operations", unit: "operations" },
+        Json { stat: "total_write_operations", label: "Write Operations", unit: "operations" },
+        Json { stat: "records", label: "Records", unit: "records" },
+        Json { stat: "data_size", label: "Data Size", unit: "bytes" },
+        Json { stat: "avg_processing_time", label: "Avg Processing Time", unit: "ms" }
+    ]
+}
+
+export func usageSeries(res: Json, specs: Json[]) Json[] {
+    if res.kind() != "object" { return [] }
+    var out: Json[] = []
+    for spec in specs {
+        stat := spec.text("stat")
+        var pts: Json[] = []
+        for p in res.rows(stat) {
+            if p.get("t").kind() != "number" { continue }
+            tVal := p.num("t")
+            if !finite(tVal) { continue }
+            vNode := p.get("v")
+            var val = 0
+            if vNode.kind() == "number" {
+                val = vNode.asNum()
+            } else if vNode.kind() == "object" {
+                var best = 0
+                for k in vNode.keys() {
+                    kv := vNode.get(k)
+                    var kn = 0
+                    if kv.kind() == "number" {
+                        kn = kv.asNum()
+                    } else {
+                        kn = parseNumber(kv.asText())
+                    }
+                    if finite(kn) && kn > best {
+                        best = kn
+                    }
+                }
+                val = best
+            }
+            if finite(val) {
+                pts.push(Json { timestamp: tVal, value: val })
+            }
+        }
+        if pts.length > 0 {
+            out.push(Json {
+                label: spec.text("label"),
+                unit: spec.text("unit"),
+                points: pts
+            })
+        }
+    }
+    return out
+}
+
+func keyBody(fields: Json, current: Json) Json {
+    hasCur := current.kind() == "object"
+    var aclList: string[] = []
+    if fields.get("acl").exists() {
+        aclRes := parseAcl(fields.text("acl"))
+        if !aclRes.flag("ok") { return Json { ok: false, body: Json {}, error: aclRes.text("error") } }
+        for item in aclRes.rows("acls") { aclList.push(item.asText()) }
+    } else if hasCur {
+        for item in current.rows("acl") {
+            if item.asText() != "" { aclList.push(item.asText()) }
+        }
+    }
+
+    var body = Json { acl: aclList }
+
+    desc := fields.get("description").exists() ? trim(fields.text("description")) : (hasCur ? current.text("description") : "")
+    if desc != "" { body = body.set("description", jsonValue(desc)) }
+
+    var indexes: string[] = []
+    if fields.get("indexes").exists() {
+        indexes = parseList(fields.text("indexes"))
+    } else if hasCur {
+        for item in current.rows("indexes") {
+            if item.asText() != "" { indexes.push(item.asText()) }
+        }
+    }
+    if indexes.length > 0 { body = body.set("indexes", jsonValue(indexes)) }
+
+    var referers: string[] = []
+    if fields.get("referers").exists() {
+        referers = parseList(fields.text("referers"))
+    } else if hasCur {
+        for item in current.rows("referers") {
+            if item.asText() != "" { referers.push(item.asText()) }
+        }
+    }
+    if referers.length > 0 { body = body.set("referers", jsonValue(referers)) }
+
+    qp := fields.get("queryParameters").exists() ? trim(fields.text("queryParameters")) : (hasCur ? current.text("queryParameters") : "")
+    if qp != "" { body = body.set("queryParameters", jsonValue(qp)) }
+
+    hitsRes := intField(fields, "maxHitsPerQuery", "Max hits per query", 0)
+    if !hitsRes.flag("ok") { return Json { ok: false, body: Json {}, error: hitsRes.text("error") } }
+    maxHits := hitsRes.flag("hasValue") ? hitsRes.num("value") : (hasCur ? current.num("maxHitsPerQuery") : 0)
+    if maxHits > 0 { body = body.set("maxHitsPerQuery", jsonValue(maxHits)) }
+
+    qRes := intField(fields, "maxQueriesPerIPPerHour", "Max queries per IP per hour", 0)
+    if !qRes.flag("ok") { return Json { ok: false, body: Json {}, error: qRes.text("error") } }
+    maxQ := qRes.flag("hasValue") ? qRes.num("value") : (hasCur ? current.num("maxQueriesPerIPPerHour") : 0)
+    if maxQ > 0 { body = body.set("maxQueriesPerIPPerHour", jsonValue(maxQ)) }
+
+    expStr := fields.text("expiresAt")
+    if expStr != "" {
+        at := isoMillis(expStr)
+        if !finite(at) || at <= now() {
+            return Json { ok: false, body: Json {}, error: "Choose an expiry in the future." }
+        }
+        created := hasCur && current.num("createdAt") > 0 ? current.num("createdAt") : now()
+        body = body.set("validity", jsonValue(round((at - created) / 1000)))
+    } else {
+        valRes := intField(fields, "validity", "Validity", 0)
+        if !valRes.flag("ok") { return Json { ok: false, body: Json {}, error: valRes.text("error") } }
+        validity := valRes.flag("hasValue") ? valRes.num("value") : (hasCur ? current.num("validity") : 0)
+        if validity > 0 { body = body.set("validity", jsonValue(validity)) }
+    }
+
+    return Json { ok: true, body, error: "" }
+}
+
+func fetchIndexesImpl(creds: Json, http: HttpHostServices, indexCache: Dict<Json>) Json {
+    if indexCache.has("indexes") {
+        cached := indexCache.getOr("indexes", Json {})
+        if now() - cached.num("at") < indexTtlMs() {
+            return Json { ok: true, items: cached.get("items"), error: "", status: 200, incomplete: false }
+        }
+    }
+    path := "/1/indexes"
+    var out: Json[] = []
+    var page = 0
+    for page < maxIndexPages() {
+        res := searchCall(creds, http, "GET", path, Json { page, hitsPerPage: indexPageSize() }, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error"), status: res.num("status"), incomplete: false }
+        }
+        body := res.get("body")
+        req := requireListPage(body, "Algolia", path, "items")
+        if !req.flag("ok") {
+            return Json { ok: false, items: [], error: req.text("error"), status: 0, incomplete: true }
+        }
+        rows := req.rows("items")
+        for row in rows { out.push(row) }
+        nbPages := body.get("nbPages").kind() == "number" ? body.num("nbPages") : 0
+        more := nbPages > 0 ? page + 1 < nbPages : rows.length == indexPageSize()
+        if !more {
+            indexCache.put("indexes", Json { at: now(), items: out })
+            return Json { ok: true, items: out, error: "", status: 200, incomplete: false }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Algolia", path, out.length, maxIndexPages(), 0)
+    return Json { ok: false, items: [], error: truncErr.errorMessage(), status: 0, incomplete: true }
+}
+
+func fetchSettingsImpl(creds: Json, http: HttpHostServices, name: string) Json {
+    return searchCall(creds, http, "GET", "/1/indexes/" + pathEncode(name) + "/settings", Json {}, jsonValue(null))
+}
+
+func fetchKeysImpl(creds: Json, http: HttpHostServices) Json {
+    path := "/1/keys"
+    res := searchCall(creds, http, "GET", path, Json {}, jsonValue(null))
+    if !res.flag("ok") {
+        return Json { ok: false, items: [], error: res.text("error"), status: res.num("status"), incomplete: false }
+    }
+    req := requireListPage(res.get("body"), "Algolia", path, "keys")
+    if !req.flag("ok") {
+        return Json { ok: false, items: [], error: req.text("error"), status: 0, incomplete: true }
+    }
+    return Json { ok: true, items: req.get("items"), error: "", status: 200, incomplete: false }
+}
+
+func abTestCallWithFallback(creds: Json, http: HttpHostServices, method: string, v3Path: string, v2Path: string, query: Json, body: Json) Json {
+    res := analyticsCall(creds, http, method, v3Path, query, body)
+    if !res.flag("ok") && isV3RefusedStatus(res.num("status")) {
+        res2 := analyticsCall(creds, http, method, v2Path, query, body)
+        return res2.set("usedV2", jsonValue(true))
+    }
+    return res.set("usedV2", jsonValue(false))
+}
+
+func fetchAbTestRowsImpl(creds: Json, http: HttpHostServices) Json {
+    var useV2 = false
+    var out: Json[] = []
+    var page = 0
+    for page < maxAbTestPages() {
+        q := Json { offset: out.length, limit: abTestPageSize() }
+        var res = Json {}
+        if page == 0 {
+            res = abTestCallWithFallback(creds, http, "GET", "/3/abtests", "/2/abtests", q, jsonValue(null))
+            useV2 = res.flag("usedV2")
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 402 {
+                    return Json { ok: true, items: [], error: "", status: 200, incomplete: false }
+                }
+                if (st == 403 || isV3RefusedStatus(st)) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return Json { ok: true, items: [], error: "", status: 200, incomplete: false }
+                }
+                return Json { ok: false, items: [], error: res.text("error"), status: st, incomplete: false }
+            }
+        } else {
+            path := useV2 ? "/2/abtests" : "/3/abtests"
+            res = analyticsCall(creds, http, "GET", path, q, jsonValue(null))
+            if !res.flag("ok") {
+                return Json { ok: false, items: [], error: res.text("error"), status: res.num("status"), incomplete: false }
+            }
+        }
+        curPath := useV2 ? "/2/abtests" : "/3/abtests"
+        body := res.get("body")
+        req := requireListPage(body, "Algolia", curPath, "abtests")
+        if !req.flag("ok") {
+            return Json { ok: false, items: [], error: req.text("error"), status: 0, incomplete: true }
+        }
+        rows := req.rows("items")
+        for row in rows { out.push(row) }
+        total := body.num("total")
+        if rows.length == 0 || out.length >= total {
+            return Json { ok: true, items: out, error: "", status: 200, incomplete: false }
+        }
+        page = page + 1
+    }
+    finalPath := useV2 ? "/2/abtests" : "/3/abtests"
+    truncErr := listTruncatedError("Algolia", finalPath, out.length, maxAbTestPages(), 0)
+    return Json { ok: false, items: [], error: truncErr.errorMessage(), status: 0, incomplete: true }
+}
+
+func fetchCrawlerRowsImpl(creds: Json, http: HttpHostServices) Json {
+    appId := creds.text("appId")
+    path := "/1/crawlers"
+    var out: Json[] = []
+    var page = 1
+    for page <= maxCrawlerPages() {
+        res := crawlerCall(creds, http, "GET", path, Json {
+            appID: appId,
+            page,
+            itemsPerPage: crawlerPageSize()
+        }, jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if page == 1 && st == 404 {
+                reportUnreadListPart(Json { idPrefixes: [""] })
+                return Json { ok: true, items: [], error: "", status: 200, incomplete: false }
+            }
+            if page == 1 && st == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: true, items: [], error: "", status: 200, incomplete: false }
+            }
+            return Json { ok: false, items: [], error: res.text("error"), status: st, incomplete: false }
+        }
+        body := res.get("body")
+        var itemsCheckBody = body
+        if !body.get("items").exists() && body.get("total").kind() == "number" && body.num("total") == 0 {
+            itemsCheckBody = body.set("items", jsonValue([]))
+        }
+        req := requireListPage(itemsCheckBody, "Algolia", path, "items")
+        if !req.flag("ok") {
+            return Json { ok: false, items: [], error: req.text("error"), status: 0, incomplete: true }
+        }
+        rows := req.rows("items")
+        for row in rows { out.push(row) }
+        hasTotal := body.get("total").kind() == "number"
+        done := hasTotal ? out.length >= body.num("total") : rows.length < crawlerPageSize()
+        if done || rows.length == 0 {
+            return Json { ok: true, items: out, error: "", status: 200, incomplete: false }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Algolia", path, out.length, maxCrawlerPages(), 0)
+    return Json { ok: false, items: [], error: truncErr.errorMessage(), status: 0, incomplete: true }
+}
+
+func keyByFingerprintImpl(creds: Json, http: HttpHostServices, fp: string) Json {
+    kRes := fetchKeysImpl(creds, http)
+    if !kRes.flag("ok") { return Json { ok: false, key: null, error: kRes.text("error") } }
+    for k in kRes.rows("items") {
+        if keyFingerprint(k.text("value")) == fp {
+            return Json { ok: true, key: k, error: "" }
+        }
+    }
+    return Json { ok: false, key: null, error: "Algolia plugin: API key not found" }
+}
+
+func fetchClustersImpl(creds: Json, http: HttpHostServices) string[] {
+    if creds.text("monitoringApiKey") == "" { return [] }
+    res := monitoringCall(creds, http, "/1/inventory/servers", Json {})
+    if !res.flag("ok") { return [] }
+    var clusters: string[] = []
+    for s in res.get("body").rows("inventory") {
+        c := s.text("cluster")
+        if c != "" && !includes(clusters, c) {
+            clusters.push(c)
+        }
+    }
+    return sorted(clusters, compareText)
+}
+
+func buildApplicationImpl(creds: Json, http: HttpHostServices, indexCache: Dict<Json>, accountId: string) Json {
+    appId := creds.text("appId")
+    idxRes := fetchIndexesImpl(creds, http, indexCache)
+    if !idxRes.flag("ok") { return Json { ok: false, resource: null, error: idxRes.text("error") } }
+    indexes := idxRes.rows("items")
+    kRes := fetchKeysImpl(creds, http)
+    if !kRes.flag("ok") && kRes.flag("incomplete") {
+        return Json { ok: false, resource: null, error: kRes.text("error") }
+    }
+    keys := kRes.flag("ok") ? kRes.rows("items") : []
+    clusters := fetchClustersImpl(creds, http)
+    var totalRecords = 0
+    var totalDataSize = 0
+    for i in indexes {
+        if i.text("primary") == "" {
+            totalRecords = totalRecords + i.num("entries")
+        }
+        totalDataSize = totalDataSize + i.num("dataSize")
+    }
+    inst := makeAlgoliaInstance(
+        accountId,
+        "application",
+        applicationExternalId(),
+        appId,
+        Json {
+            appId,
+            indexCount: indexes.length,
+            records: totalRecords,
+            dataSize: totalDataSize,
+            apiKeyCount: keys.length,
+            region: join(clusters, ", ")
+        },
+        Json {
+            appId,
+            searchHost: toLower(appId) + "-dsn.algolia.net"
+        },
+        "",
+        ""
+    )
+    return Json { ok: true, resource: inst, error: "" }
+}
+
+func indexOptionsImpl(creds: Json, http: HttpHostServices, indexCache: Dict<Json>, primaryOnly: bool) Json[] {
+    idxRes := fetchIndexesImpl(creds, http, indexCache)
+    if !idxRes.flag("ok") { return [] }
+    var out: Json[] = []
+    for i in idxRes.rows("items") {
+        if primaryOnly && i.text("primary") != "" { continue }
+        name := i.text("name")
+        entries := i.get("entries").kind() == "number" ? i.num("entries") : 0
+        out.push(Json { id: name, label: name, description: "" + entries + " records" })
+    }
+    return out
+}
+
+func listResourcesImpl(creds: Json, http: HttpHostServices, indexCache: Dict<Json>, typeId: string, accountId: string) Json {
+    if typeId == "application" {
+        appRes := buildApplicationImpl(creds, http, indexCache, accountId)
+        if !appRes.flag("ok") { return Json { ok: false, items: [], error: appRes.text("error") } }
+        return Json { ok: true, items: [appRes.get("resource")], error: "" }
+    }
+    if typeId == "index" {
+        idxRes := fetchIndexesImpl(creds, http, indexCache)
+        if !idxRes.flag("ok") { return Json { ok: false, items: [], error: idxRes.text("error") } }
+        indexes := idxRes.rows("items")
+        var out: Json[] = []
+        var n = 0
+        for idx in indexes {
+            var stBody = jsonValue(null)
+            if n < maxSettingsFetch() {
+                sRes := fetchSettingsImpl(creds, http, idx.text("name"))
+                if sRes.flag("ok") {
+                    stBody = sRes.get("body")
+                } else if sRes.num("status") != 403 && sRes.num("status") != 404 {
+                    return Json { ok: false, items: [], error: sRes.text("error") }
+                }
+            }
+            out.push(mapIndex(idx, stBody, accountId))
+            n = n + 1
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "api-key" {
+        kRes := fetchKeysImpl(creds, http)
+        if !kRes.flag("ok") { return Json { ok: false, items: [], error: kRes.text("error") } }
+        var out: Json[] = []
+        for k in kRes.rows("items") {
+            out.push(mapApiKey(k, accountId))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "ab-test" {
+        abRes := fetchAbTestRowsImpl(creds, http)
+        if !abRes.flag("ok") { return Json { ok: false, items: [], error: abRes.text("error") } }
+        var out: Json[] = []
+        for t in abRes.rows("items") {
+            out.push(mapAbTest(t, accountId))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "crawler" {
+        if !hasCrawlerCreds(creds) { return Json { ok: true, items: [], error: "" } }
+        cRes := fetchCrawlerRowsImpl(creds, http)
+        if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+        var out: Json[] = []
+        for c in cRes.rows("items") {
+            cid := c.text("id")
+            fullRes := crawlerCall(creds, http, "GET", "/1/crawlers/" + pathEncode(cid), Json { withConfig: true }, jsonValue(null))
+            if fullRes.flag("ok") {
+                out.push(mapCrawler(cid, fullRes.get("body"), accountId))
+            } else {
+                st := fullRes.num("status")
+                if st == 404 { continue }
+                rowPrefix := accountId + ":crawler:" + cid
+                if (st == 400 || st == 403) && reportUnreadListPart(Json { idPrefixes: [rowPrefix] }) {
+                    continue
+                }
+                return Json { ok: false, items: [], error: fullRes.text("error") }
+            }
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    return Json { ok: false, items: [], error: "Algolia plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceImpl(creds: Json, http: HttpHostServices, indexCache: Dict<Json>, typeId: string, resourceId: string, accountId: string) Json {
+    id := externalIdOf(resourceId)
+    if typeId == "index" {
+        idxRes := fetchIndexesImpl(creds, http, indexCache)
+        if !idxRes.flag("ok") { return Json { ok: false, resource: null, error: idxRes.text("error") } }
+        sRes := fetchSettingsImpl(creds, http, id)
+        if !sRes.flag("ok") { return Json { ok: false, resource: null, error: sRes.text("error") } }
+        var meta = Json { name: id }
+        for i in idxRes.rows("items") {
+            if i.text("name") == id {
+                meta = i
+                break
+            }
+        }
+        return Json { ok: true, resource: mapIndex(meta, sRes.get("body"), accountId), error: "" }
+    }
+    if typeId == "api-key" {
+        kRes := keyByFingerprintImpl(creds, http, id)
+        if !kRes.flag("ok") { return Json { ok: false, resource: null, error: kRes.text("error") } }
+        return Json { ok: true, resource: mapApiKey(kRes.get("key"), accountId), error: "" }
+    }
+    if typeId == "ab-test" {
+        enc := pathEncode(id)
+        res := abTestCallWithFallback(creds, http, "GET", "/3/abtests/" + enc, "/2/abtests/" + enc, Json {}, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        return Json { ok: true, resource: mapAbTest(res.get("body"), accountId), error: "" }
+    }
+    if typeId == "crawler" {
+        res := crawlerCall(creds, http, "GET", "/1/crawlers/" + pathEncode(id), Json { withConfig: true }, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+        return Json { ok: true, resource: mapCrawler(id, res.get("body"), accountId), error: "" }
+    }
+    allRes := listResourcesImpl(creds, http, indexCache, typeId, accountId)
+    if !allRes.flag("ok") { return Json { ok: false, resource: null, error: allRes.text("error") } }
+    for r in allRes.rows("items") {
+        if r.text("id") == resourceId || r.text("externalId") == id {
+            return Json { ok: true, resource: r, error: "" }
+        }
+    }
+    return Json { ok: false, resource: null, error: "Algolia plugin: " + typeId + " " + id + " not found" }
+}
+
+func monitoringSeriesImpl(creds: Json, http: HttpHostServices) Json[] {
+    clusters := fetchClustersImpl(creds, http)
+    if clusters.length == 0 { return [] }
+    listStr := join(clusters, ",")
+    latRes := monitoringCall(creds, http, "/1/latency/" + listStr, Json {})
+    idxRes := monitoringCall(creds, http, "/1/indexing/" + listStr, Json {})
+    var out: Json[] = []
+    if latRes.flag("ok") {
+        latObj := latRes.get("body").get("metrics").get("latency")
+        if latObj.kind() == "object" {
+            for cluster in latObj.keys() {
+                var pts: Json[] = []
+                for p in latObj.rows(cluster) {
+                    val := p.get("v").kind() == "number" ? p.num("v") : parseNumber(p.text("v"))
+                    pts.push(Json { timestamp: p.num("t"), value: val })
+                }
+                out.push(Json { label: "Search Latency (" + cluster + ")", unit: "ms", points: pts })
+            }
+        }
+    }
+    if idxRes.flag("ok") {
+        idxObj := idxRes.get("body").get("metrics").get("indexing")
+        if idxObj.kind() == "object" {
+            for cluster in idxObj.keys() {
+                var pts: Json[] = []
+                for p in idxObj.rows(cluster) {
+                    val := p.get("v").kind() == "number" ? p.num("v") : parseNumber(p.text("v"))
+                    pts.push(Json { timestamp: p.num("t"), value: val })
+                }
+                out.push(Json { label: "Indexing Time (" + cluster + ")", unit: "ms", points: pts })
+            }
+        }
+    }
+    return out
+}
+
+func analyticsSeriesImpl(creds: Json, http: HttpHostServices, indexName: string, startDate: string, endDate: string) Json[] {
+    q := Json { index: indexName, startDate, endDate }
+    sRes := analyticsCall(creds, http, "GET", "/2/searches/count", q, jsonValue(null))
+    uRes := analyticsCall(creds, http, "GET", "/2/users/count", q, jsonValue(null))
+    nrRes := analyticsCall(creds, http, "GET", "/2/searches/noResultRate", q, jsonValue(null))
+    ctrRes := analyticsCall(creds, http, "GET", "/2/clicks/clickThroughRate", q, jsonValue(null))
+
+    var out: Json[] = []
+    seriesSpecs := [
+        Json { label: "Searches (analytics)", unit: "searches", field: "count", scale: 1, res: sRes },
+        Json { label: "Users", unit: "users", field: "count", scale: 1, res: uRes },
+        Json { label: "No-Result Rate", unit: "%", field: "rate", scale: 100, res: nrRes },
+        Json { label: "Click-Through Rate", unit: "%", field: "rate", scale: 100, res: ctrRes }
+    ]
+    for sp in seriesSpecs {
+        r := sp.get("res")
+        if !r.flag("ok") { continue }
+        fieldKey := sp.text("field")
+        scale := sp.num("scale")
+        var pts: Json[] = []
+        for d in r.get("body").rows("dates") {
+            vNode := d.get(fieldKey)
+            if vNode.kind() != "number" { continue }
+            timestamp := isoMillis(d.text("date") + "T00:00:00Z")
+            if finite(timestamp) {
+                pts.push(Json { timestamp, value: vNode.asNum() * scale })
+            }
+        }
+        if pts.length > 0 {
+            out.push(Json {
+                label: sp.text("label"),
+                unit: sp.text("unit"),
+                points: pts
+            })
+        }
+    }
+    return out
+}
+
+export func createAlgoliaClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    appId := trim(credentials.text("appId"))
+    apiKey := trim(credentials.text("apiKey"))
+    if appId == "" || apiKey == "" { return null }
+
+    creds := Json {
+        appId,
+        apiKey,
+        usageApiKey: trim(credentials.text("usageApiKey")),
+        monitoringApiKey: trim(credentials.text("monitoringApiKey")),
+        analyticsRegion: trim(credentials.text("analyticsRegion")),
+        crawlerUserId: trim(credentials.text("crawlerUserId")),
+        crawlerApiKey: trim(credentials.text("crawlerApiKey")),
+        caCert: credentials.text("caCert")
+    }
+    http := httpOf(services)
+    indexCache := dict<Json>()
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := fetchSettingsImpl(creds, http, externalIdOf(resourceId))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.get("body").pretty()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : ""
+        parsed := readJson(manifestText)
+        if parsed.kind() != "object" {
+            return ClientReply.Err("Settings must be a JSON object.", 0)
+        }
+        res := searchCall(creds, http, "PUT", "/1/indexes/" + pathEncode(externalIdOf(resourceId)) + "/settings", Json {}, parsed)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        indexCache.remove("indexes")
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        id := externalIdOf(resourceId)
+        vals := decodePromptArgs(cmdArgs)
+
+        if typeId == "index" && (command == "copyIndex" || command == "moveIndex") {
+            dest := trim(vals.text("destination"))
+            if dest == "" || dest == id {
+                return ClientReply.Err("Choose a different destination index.", 0)
+            }
+            var body = Json {
+                operation: command == "copyIndex" ? "copy" : "move",
+                destination: dest
+            }
+            scopeRaw := vals.text("scope")
+            if command == "copyIndex" && scopeRaw != "" && scopeRaw != "all" {
+                body = body.set("scope", jsonValue(splitList(scopeRaw)))
+            }
+            res := searchCall(creds, http, "POST", "/1/indexes/" + pathEncode(id) + "/operation", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            indexCache.remove("indexes")
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("Algolia plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(creds, http, indexCache, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(creds, http, indexCache, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "application" && outputKey == "adminApiKey" {
+                return ClientReply.Ok(jsonValue(apiKey))
+            }
+            if typeId == "api-key" && outputKey == "apiKey" {
+                kRes := keyByFingerprintImpl(creds, http, externalIdOf(resourceId))
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(kRes.get("key").text("value")))
+            }
+            res := getResourceImpl(creds, http, indexCache, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(res.get("resource").get("resolvedOutputs").text(outputKey)))
+        },
+
+        enrichDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+            id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            endMs := now()
+            startDate := dayIso(endMs - 7 * dayMs())
+            endDate := dayIso(endMs)
+
+            if typeId == "application" {
+                sRes := searchCall(creds, http, "GET", "/1/security/sources", Json {}, jsonValue(null))
+                if sRes.flag("ok") {
+                    srcList := sRes.get("body").list()
+                    if srcList.length > 0 {
+                        var rows: Json[] = []
+                        var srcNames: string[] = []
+                        for s in srcList {
+                            src := s.text("source")
+                            srcNames.push(src)
+                            rows.push(Json { source: src, description: s.text("description") })
+                        }
+                        fields = fields.set(enrichSourcesKey(), jsonValue(jsonValue(rows).encode()))
+                        fields = fields.set("allowedSources", jsonValue(join(srcNames, ", ")))
+                    }
+                }
+            } else if typeId == "index" {
+                enc := pathEncode(id)
+                synRes := searchCall(creds, http, "POST", "/1/indexes/" + enc + "/synonyms/search", Json {}, Json { query: "", hitsPerPage: 1 })
+                rulesRes := searchCall(creds, http, "POST", "/1/indexes/" + enc + "/rules/search", Json {}, Json { query: "", hitsPerPage: 1 })
+                topRes := analyticsCall(creds, http, "GET", "/2/searches", Json { index: id, limit: 10, startDate, endDate }, jsonValue(null))
+                noneRes := analyticsCall(creds, http, "GET", "/2/searches/noResults", Json { index: id, limit: 10, startDate, endDate }, jsonValue(null))
+                idxRes := fetchIndexesImpl(creds, http, indexCache)
+
+                if synRes.flag("ok") && synRes.get("body").get("nbHits").kind() == "number" {
+                    fields = fields.set("synonymCount", synRes.get("body").get("nbHits"))
+                }
+                if rulesRes.flag("ok") && rulesRes.get("body").get("nbHits").kind() == "number" {
+                    fields = fields.set("ruleCount", rulesRes.get("body").get("nbHits"))
+                }
+                if topRes.flag("ok") {
+                    topList := topRes.get("body").rows("searches")
+                    if topList.length > 0 {
+                        var rows: Json[] = []
+                        for s in topList {
+                            qText := s.text("search")
+                            rows.push(Json {
+                                search: qText != "" ? qText : "(empty)",
+                                count: "" + (s.get("count").kind() == "number" ? s.num("count") : 0),
+                                hits: s.get("nbHits").present() ? s.text("nbHits") : ""
+                            })
+                        }
+                        fields = fields.set(enrichTopSearchesKey(), jsonValue(jsonValue(rows).encode()))
+                    }
+                }
+                if noneRes.flag("ok") {
+                    noneList := noneRes.get("body").rows("searches")
+                    if noneList.length > 0 {
+                        var rows: Json[] = []
+                        for s in noneList {
+                            qText := s.text("search")
+                            rows.push(Json {
+                                search: qText != "" ? qText : "(empty)",
+                                count: "" + (s.get("count").kind() == "number" ? s.num("count") : 0)
+                            })
+                        }
+                        fields = fields.set(enrichNoResultsKey(), jsonValue(jsonValue(rows).encode()))
+                    }
+                }
+                var idxNames: string[] = []
+                if idxRes.flag("ok") {
+                    for i in idxRes.rows("items") { idxNames.push(i.text("name")) }
+                }
+                fields = fields.set(enrichIndexesKey(), jsonValue(jsonValue(idxNames).encode()))
+            } else if typeId == "crawler" {
+                statsRes := crawlerCall(creds, http, "GET", "/1/crawlers/" + pathEncode(id) + "/stats/urls", Json {}, jsonValue(null))
+                if !statsRes.flag("ok") {
+                    if !hasCrawlerCreds(creds) {
+                        return ClientReply.Err(statsRes.text("error"), statsRes.num("status"))
+                    }
+                } else {
+                    stats := statsRes.get("body")
+                    fields = fields.set("crawledUrls", jsonValue(stats.get("count").kind() == "number" ? stats.num("count") : 0))
+                    var rows: Json[] = []
+                    for d in stats.rows("data") {
+                        rows.push(Json {
+                            status: d.text("status"),
+                            reason: d.text("reason"),
+                            count: "" + (d.get("count").kind() == "number" ? d.num("count") : 0)
+                        })
+                    }
+                    fields = fields.set(enrichCrawlStatsKey(), jsonValue(jsonValue(rows).encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderAlgoliaDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderAlgoliaSidebarItem(resource),
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "index" {
+                var copyOpts: Json[] = [Json { id: "", label: "Empty index with the settings below" }]
+                for o in indexOptionsImpl(creds, http, indexCache, false) {
+                    copyOpts.push(o.set("label", jsonValue("Settings of " + o.text("label"))))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "products" },
+                        Json {
+                            key: "copyFrom",
+                            label: "Start from",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: copyOpts,
+                            description: "Copying another index's configuration copies settings, synonyms and rules, not records"
+                        },
+                        Json {
+                            key: "searchableAttributes",
+                            label: "Searchable attributes",
+                            kind: "string-list",
+                            required: false,
+                            placeholder: "title",
+                            showWhen: Json { fieldKey: "copyFrom", fieldValue: "" }
+                        },
+                        Json {
+                            key: "attributesForFaceting",
+                            label: "Facets",
+                            kind: "string-list",
+                            required: false,
+                            placeholder: "searchable(brand)",
+                            showWhen: Json { fieldKey: "copyFrom", fieldValue: "" }
+                        },
+                        Json {
+                            key: "customRanking",
+                            label: "Custom ranking",
+                            kind: "string-list",
+                            required: false,
+                            placeholder: "desc(popularity)",
+                            showWhen: Json { fieldKey: "copyFrom", fieldValue: "" }
+                        }
+                    ]
+                })
+            }
+            if typeId == "api-key" {
+                var aclPolicies: Json[] = []
+                for a in algoliaAcls() {
+                    aclPolicies.push(Json { id: a, label: a, description: algoliaAclLabel(a) })
+                }
+                var idxPolicies: Json[] = []
+                for o in indexOptionsImpl(creds, http, indexCache, false) {
+                    idxPolicies.push(Json { id: o.text("id"), label: o.text("label") })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "Storefront search" },
+                        Json { key: "acl", label: "Permissions", kind: "policy-picker", required: true, policies: aclPolicies },
+                        Json { key: "indexes", label: "Restrict to indices", kind: "policy-picker", required: false, description: "Leave empty for every index", policies: idxPolicies },
+                        Json { key: "referers", label: "Allowed referrers", kind: "string-list", required: false, placeholder: "https://example.com/*" },
+                        Json { key: "maxQueriesPerIPPerHour", label: "Max queries per IP per hour", kind: "number", required: false, minValue: 0 },
+                        Json { key: "maxHitsPerQuery", label: "Max hits per query", kind: "number", required: false, minValue: 0 },
+                        Json { key: "expiresAt", label: "Expires", kind: "datetime", datetimeMode: "datetime", required: false, description: "Leave empty for a key that never expires" }
+                    ]
+                })
+            }
+            if typeId == "ab-test" {
+                primaryOpts := indexOptionsImpl(creds, http, indexCache, true)
+                var allOpts: Json[] = []
+                for o in indexOptionsImpl(creds, http, indexCache, false) {
+                    allOpts.push(Json { id: o.text("id"), label: o.text("label") })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "indexA", label: "Variant A (control)", kind: "select", required: true, options: primaryOpts },
+                        Json { key: "indexB", label: "Variant B", kind: "select", required: true, options: allOpts, description: "Usually a replica of A with changed settings" },
+                        Json { key: "trafficB", label: "Traffic to B (%)", kind: "number", required: true, minValue: 1, maxValue: 99, defaultValue: "50" },
+                        Json { key: "endAt", label: "End", kind: "datetime", datetimeMode: "datetime", required: true }
+                    ]
+                })
+            }
+            return ClientReply.Err("Algolia plugin: cannot create \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "index" {
+                name := trim(fields.text("name"))
+                if name == "" || len(name) > 512 {
+                    return ClientReply.Err("Enter an index name.", 0)
+                }
+                copyFrom := trim(fields.text("copyFrom"))
+                if copyFrom != "" {
+                    res := searchCall(creds, http, "POST", "/1/indexes/" + pathEncode(copyFrom) + "/operation", Json {}, Json {
+                        operation: "copy",
+                        destination: name,
+                        scope: ["settings", "synonyms", "rules"]
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                } else {
+                    patchRes := settingsPatch(Json {
+                        searchableAttributes: fields.text("searchableAttributes"),
+                        attributesForFaceting: fields.text("attributesForFaceting"),
+                        customRanking: fields.text("customRanking")
+                    })
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), 0) }
+                    res := searchCall(creds, http, "PUT", "/1/indexes/" + pathEncode(name) + "/settings", Json {}, patchRes.get("patch"))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                indexCache.remove("indexes")
+                return ClientReply.Ok(mapIndex(Json { name, entries: 0 }, jsonValue(null), accountId))
+            }
+
+            if typeId == "api-key" {
+                bodyRes := keyBody(fields, jsonValue(null))
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                body := bodyRes.get("body")
+                if body.rows("acl").length == 0 {
+                    return ClientReply.Err("Pick at least one permission.", 0)
+                }
+                res := searchCall(creds, http, "POST", "/1/keys", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                resBody := res.get("body")
+                createdMs := isoMillis(resBody.text("createdAt"))
+                mapped := body.set("value", jsonValue(resBody.text("key"))).set("createdAt", jsonValue(finite(createdMs) ? createdMs : now()))
+                return ClientReply.Ok(mapApiKey(mapped, accountId))
+            }
+
+            if typeId == "ab-test" {
+                a := trim(fields.text("indexA"))
+                b := trim(fields.text("indexB"))
+                if a == "" || b == "" || a == b {
+                    return ClientReply.Err("Choose two different indices.", 0)
+                }
+                pctRes := intField(fields, "trafficB", "Traffic to B", 1)
+                if !pctRes.flag("ok") { return ClientReply.Err(pctRes.text("error"), 0) }
+                pct := pctRes.flag("hasValue") ? pctRes.num("value") : 50
+                if pct > 99 {
+                    return ClientReply.Err("Traffic to B must be between 1 and 99 percent.", 0)
+                }
+                endMs := isoMillis(trim(fields.text("endAt")))
+                if !finite(endMs) || endMs <= now() {
+                    return ClientReply.Err("Choose an end date in the future.", 0)
+                }
+                endIso := isoFromMillis(endMs)
+                testName := trim(fields.text("name"))
+                variants := [
+                    Json { index: a, trafficPercentage: 100 - pct },
+                    Json { index: b, trafficPercentage: pct }
+                ]
+                v2Body := Json { name: testName, variants, endAt: endIso }
+                v3Body := Json {
+                    name: testName,
+                    variants,
+                    endAt: endIso,
+                    metrics: abTestMetricsPayload(),
+                    configuration: Json { method: "frequentist" }
+                }
+                var res = analyticsCall(creds, http, "POST", "/3/abtests", Json {}, v3Body)
+                if !res.flag("ok") && isV3RefusedStatus(res.num("status")) {
+                    res = analyticsCall(creds, http, "POST", "/2/abtests", Json {}, v2Body)
+                }
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                abId := res.get("body").num("abTestID")
+                return ClientReply.Ok(mapAbTest(Json {
+                    abTestID: abId,
+                    name: testName,
+                    status: "active",
+                    endAt: endIso,
+                    variants
+                }, accountId))
+            }
+
+            return ClientReply.Err("Algolia plugin: cannot create \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "index" {
+                patchRes := settingsPatch(fields)
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), 0) }
+                patch := patchRes.get("patch")
+                if patch.keys().length > 0 {
+                    res := searchCall(creds, http, "PUT", "/1/indexes/" + pathEncode(id) + "/settings", Json { forwardToReplicas: false }, patch)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    indexCache.remove("indexes")
+                }
+                refreshed := getResourceImpl(creds, http, indexCache, typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "api-key" {
+                kRes := keyByFingerprintImpl(creds, http, id)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+                current := kRes.get("key")
+                bodyRes := keyBody(fields, current)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                body := bodyRes.get("body")
+                if body.rows("acl").length == 0 {
+                    return ClientReply.Err("An API key needs at least one permission.", 0)
+                }
+                putRes := searchCall(creds, http, "PUT", "/1/keys/" + pathEncode(current.text("value")), Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapApiKey(current.merge(body), accountId))
+            }
+
+            return ClientReply.Err("Algolia plugin: cannot update \"" + typeId + "\"", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "index" {
+                res := searchCall(creds, http, "DELETE", "/1/indexes/" + pathEncode(id), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                indexCache.remove("indexes")
+                return ClientReply.Void
+            }
+            if typeId == "api-key" {
+                kRes := keyByFingerprintImpl(creds, http, id)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+                res := searchCall(creds, http, "DELETE", "/1/keys/" + pathEncode(kRes.get("key").text("value")), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "ab-test" {
+                enc := pathEncode(id)
+                res := abTestCallWithFallback(creds, http, "DELETE", "/3/abtests/" + enc, "/2/abtests/" + enc, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "crawler" {
+                res := crawlerCall(creds, http, "DELETE", "/1/crawlers/" + pathEncode(id), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Algolia plugin: cannot delete \"" + typeId + "\"", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            id := externalIdOf(resourceId)
+
+            if typeId == "index" && actionId == "clear" {
+                res := searchCall(creds, http, "POST", "/1/indexes/" + pathEncode(id) + "/clear", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "ab-test" && actionId == "stop" {
+                enc := pathEncode(id)
+                res := abTestCallWithFallback(creds, http, "POST", "/3/abtests/" + enc + "/stop", "/2/abtests/" + enc + "/stop", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "crawler" && (actionId == "run" || actionId == "pause" || actionId == "reindex") {
+                res := crawlerCall(creds, http, "POST", "/1/crawlers/" + pathEncode(id) + "/" + actionId, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Algolia plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            validTypes := ["all", "query", "build", "error"]
+            requested := params.text("container")
+            logType := includes(validTypes, requested) ? requested : "all"
+            tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+            lengthVal := min(max(tailLines, 1), 1000)
+
+            var q = Json { length: lengthVal, type: logType }
+            if typeId == "index" {
+                q = q.set("indexName", jsonValue(externalIdOf(resourceId)))
+            }
+            res := searchCall(creds, http, "GET", "/1/logs", q, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rawLogs := reversed(res.get("body").rows("logs"))
+            var lines: string[] = []
+            for l in rawLogs {
+                procTime := l.get("processing_time_ms").present() ? l.text("processing_time_ms") : "?"
+                idxPart := l.text("index") != "" ? " index=" + l.text("index") : ""
+                hitsPart := l.get("query_nb_hits").present() && l.num("query_nb_hits") != 0 ? " hits=" + l.text("query_nb_hits") : ""
+                lines.push(l.text("timestamp") + " " + l.text("method") + " " + l.text("url") + " " + l.text("answer_code") + " " + procTime + "ms" + idxPart + hitsPart + " ip=" + l.text("ip") + "\n")
+            }
+            return ClientReply.Ok(Json {
+                text: join(lines, ""),
+                containers: validTypes,
+                activeContainer: logType
+            })
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 7 * dayMs()
+            hourly := endMs - startMs <= 7 * dayMs()
+            usageQuery := Json {
+                startDate: isoFromMillis(startMs),
+                endDate: isoFromMillis(endMs),
+                granularity: hourly ? "hourly" : "daily"
+            }
+
+            if typeId == "application" {
+                var out: Json[] = []
+                if creds.text("usageApiKey") != "" {
+                    specs := appUsageSpecs()
+                    var statKeys: string[] = []
+                    for sp in specs { statKeys.push(sp.text("stat")) }
+                    uRes := usageCall(creds, http, "/1/usage/" + join(statKeys, ","), usageQuery)
+                    if uRes.flag("ok") {
+                        for s in usageSeries(uRes.get("body"), specs) { out.push(s) }
+                    }
+                }
+                for s in monitoringSeriesImpl(creds, http) { out.push(s) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "index" {
+                indexName := externalIdOf(resourceId)
+                var out: Json[] = []
+                if creds.text("usageApiKey") != "" {
+                    specs := indexUsageSpecs()
+                    var statKeys: string[] = []
+                    for sp in specs { statKeys.push(sp.text("stat")) }
+                    uRes := usageCall(creds, http, "/1/usage/" + join(statKeys, ",") + "/" + pathEncode(indexName), usageQuery)
+                    if uRes.flag("ok") {
+                        for s in usageSeries(uRes.get("body"), specs) { out.push(s) }
+                    }
+                }
+                for s in analyticsSeriesImpl(creds, http, indexName, dayIso(startMs), dayIso(endMs)) { out.push(s) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        capabilities
+    }
+}

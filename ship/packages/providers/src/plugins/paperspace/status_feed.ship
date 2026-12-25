@@ -1,0 +1,24 @@
+import { toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapComponent(name: string) Json {
+    matches := findMatches("\\(([A-Z]+\\d+)\\)\\s*$", "", name).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return Json { regions: [toLower(matches[0].list()[1].asText())] }
+    }
+    if name == "API" || name == "Console" {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Gradient" {
+        return Json { services: [name], resourceTypes: ["deployment"] }
+    }
+    if name == "Desktop App & Streaming" {
+        return Json { services: [name], resourceTypes: ["machine"] }
+    }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.paperspace.com", mapComponent)
+}

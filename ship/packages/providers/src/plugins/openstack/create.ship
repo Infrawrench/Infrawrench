@@ -1,0 +1,989 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { utf8, noBytes } from "std/bytes"
+import { trim, split, join, len, substring, endsWith, contains, replace, toLower, toUpper } from "std/str"
+import { round } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { Dict, includes } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { osGet, osJson, osPaginate, osRequest } from "./api"
+import {
+    osFlavors,
+    osImages,
+    osLbList,
+    osNetworks,
+    osNeutron,
+    osProjectId,
+    osSecurityGroups
+} from "./cache"
+import {
+    rtContainer,
+    rtDnsRecordset,
+    rtDnsZone,
+    rtFloatingIp,
+    rtKeypair,
+    rtLbListener,
+    rtLbPool,
+    rtLoadBalancer,
+    rtNetwork,
+    rtRouter,
+    rtSecurityGroup,
+    rtServer,
+    rtSgRule,
+    rtStack,
+    rtSubnet,
+    rtVolume
+} from "./constants"
+import { numOr, parseOptionalNum, ruleBody, splitCsv, strVal } from "./mappers"
+import { ruleFields } from "./render"
+
+func selOpt(id: string, label: string, description: string) Json {
+    var opt = Json { id, label: label != "" ? label : id }
+    if description != "" { opt = opt.set("description", jsonValue(description)) }
+    return opt
+}
+
+func parentExt(parentResourceId: string) string {
+    return parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+}
+
+func fetchAzs(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, service: string) string[] {
+    res := osGet(cfg, tokenCache, http, service, "/os-availability-zone", Json {})
+    if !res.flag("ok") { return [] }
+    var out: string[] = []
+    for z in res.get("body").rows("availabilityZoneInfo") {
+        zState := z.get("zoneState")
+        if zState.kind() == "object" && zState.get("available").kind() == "boolean" && !zState.flag("available") {
+            continue
+        }
+        zName := z.text("zoneName")
+        if zName != "" { out.push(zName) }
+    }
+    return out
+}
+
+func imageOptions(images: Json[], projectId: string) Json[] {
+    var out: Json[] = []
+    for img in images {
+        if img.text("status") != "active" { continue }
+        name := strVal(img.get("name"))
+        var distro = strVal(img.get("os_distro"))
+        if distro == "" {
+            m := findMatches("^[a-z]+", "i", name).list()
+            if m.length > 0 && m[0].list().length > 0 {
+                distro = toLower(m[0].list()[0].asText())
+            } else {
+                distro = "other"
+            }
+        }
+        owned := img.text("owner") == projectId
+        var descParts: string[] = []
+        osVer := strVal(img.get("os_version"))
+        if osVer != "" { descParts.push(osVer) }
+        sz := img.num("size")
+        if sz > 0 {
+            gb := round((sz / 1073741824) * 10) / 10
+            descParts.push("" + gb + " GiB")
+        }
+        cat := owned ? "My Images" : (len(distro) > 0 ? toUpper(substring(distro, 0, 1)) + substring(distro, 1, len(distro)) : "Other")
+        out.push(Json {
+            id: strVal(img.get("id")),
+            label: name != "" ? name : strVal(img.get("id")),
+            description: join(descParts, " · "),
+            family: distro,
+            isOwned: owned,
+            category: cat
+        })
+    }
+    return out
+}
+
+func flavorCategory(name: string) string {
+    m := findMatches("^[^.\\-_]+", "", name).list()
+    if m.length > 0 && m[0].list().length > 0 && m[0].list()[0].asText() != "" {
+        return m[0].list()[0].asText()
+    }
+    return "Flavors"
+}
+
+export func openstackCreateConfig(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == rtServer() {
+        flvRes := osFlavors(cfg, tokenCache, cache, http)
+        flavors := flvRes.flag("ok") ? flvRes.rows("items") : []
+        imgRes := osImages(cfg, tokenCache, cache, http, false)
+        images := imgRes.flag("ok") ? imgRes.rows("items") : []
+        netRes := osNetworks(cfg, tokenCache, cache, http)
+        networks := netRes.flag("ok") ? netRes.rows("items") : []
+        kpRes := osGet(cfg, tokenCache, http, "compute", "/os-keypairs", Json {})
+        keypairs := kpRes.flag("ok") ? kpRes.get("body").rows("keypairs") : []
+        sgRes := osSecurityGroups(cfg, tokenCache, cache, http)
+        sgs := sgRes.flag("ok") ? sgRes.rows("items") : []
+        zones := fetchAzs(cfg, tokenCache, http, "compute")
+        pidRes := osProjectId(cfg, tokenCache, http)
+        pid := pidRes.flag("ok") ? pidRes.text("projectId") : ""
+
+        var sizes: Json[] = []
+        for fl in flavors {
+            flName := fl.text("name")
+            sizes.push(Json {
+                id: fl.text("id"),
+                label: flName,
+                vcpus: fl.num("vcpus"),
+                memoryMb: fl.num("ram"),
+                diskGb: fl.num("disk"),
+                category: flavorCategory(flName)
+            })
+        }
+
+        var internal: Json[] = []
+        var external: Json[] = []
+        for n in networks {
+            if n.flag("router:external") {
+                external.push(n)
+            } else {
+                internal.push(n)
+            }
+        }
+
+        var netOpts: Json[] = []
+        for n in internal {
+            nName := strVal(n.get("name"))
+            nId := strVal(n.get("id"))
+            netOpts.push(selOpt(nId, nName != "" ? nName : nId, n.flag("shared") ? "shared" : ""))
+        }
+        netOpts.push(selOpt("auto", "Auto-allocate", ""))
+        netOpts.push(selOpt("none", "No network", ""))
+        defaultNet := internal.length > 0 ? strVal(internal[0].get("id")) : "auto"
+
+        var kpOpts: Json[] = [selOpt("", "None / use SSH key below", "")]
+        for k in keypairs {
+            kName := k.get("keypair").text("name")
+            if kName != "" { kpOpts.push(selOpt(kName, kName, "")) }
+        }
+
+        var sgNames: string[] = []
+        var hasDefaultSg = false
+        for g in sgs {
+            gName := g.text("name")
+            if gName == "default" { hasDefaultSg = true }
+            if gName != "" && !includes(sgNames, gName) { sgNames.push(gName) }
+        }
+        var sgOpts: Json[] = [selOpt("", "Project default", "")]
+        for n in sgNames { sgOpts.push(selOpt(n, n, "")) }
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "web01" },
+            Json { key: "flavorRef", label: "Flavor", kind: "size-picker", required: true, sizes },
+            Json { key: "imageRef", label: "Image", kind: "image-picker", required: true, images: imageOptions(images, pid) },
+            Json { key: "network", label: "Network", kind: "select", required: true, options: netOpts, defaultValue: defaultNet },
+            Json { key: "keyName", label: "Key Pair", kind: "select", required: false, defaultValue: "", options: kpOpts },
+            Json {
+                key: "sshPublicKey",
+                label: "SSH Key",
+                kind: "ssh-key-picker",
+                required: false,
+                description: "Imported as a new key pair when no key pair is picked"
+            },
+            Json {
+                key: "securityGroup",
+                label: "Security Group",
+                kind: "select",
+                required: false,
+                defaultValue: hasDefaultSg ? "default" : "",
+                options: sgOpts
+            }
+        ]
+        if zones.length > 0 {
+            var zOpts: Json[] = [selOpt("", "Any", "")]
+            for z in zones { zOpts.push(selOpt(z, z, "")) }
+            fields.push(Json { key: "availabilityZone", label: "Availability Zone", kind: "select", required: false, defaultValue: "", options: zOpts })
+        }
+        fields.push(Json {
+            key: "bootFromVolume",
+            label: "Root Disk",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                selOpt("false", "Flavor's local disk", ""),
+                selOpt("true", "New Cinder volume", "")
+            ]
+        })
+        fields.push(Json {
+            key: "volumeSizeGb",
+            label: "Root Volume Size",
+            kind: "disk-slider",
+            required: false,
+            minGb: 1,
+            maxGb: 2048,
+            defaultGb: 20,
+            stepGb: 1,
+            showWhen: Json { fieldKey: "bootFromVolume", fieldValue: "true" }
+        })
+        if external.length > 0 {
+            var fipOpts: Json[] = [selOpt("", "None", "")]
+            for n in external {
+                fipOpts.push(selOpt(strVal(n.get("id")), "From " + strVal(n.get("name")), ""))
+            }
+            fields.push(Json { key: "floatingNetwork", label: "Floating IP", kind: "select", required: false, defaultValue: "", options: fipOpts })
+        }
+        fields.push(Json {
+            key: "userData",
+            label: "User Data",
+            kind: "code",
+            codeLanguage: "yaml",
+            required: false,
+            placeholder: "#cloud-config\npackages:\n  - nginx"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == rtKeypair() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "publicKey", label: "Public Key", kind: "ssh-key-picker", required: true }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtVolume() {
+        typesRes := osGet(cfg, tokenCache, http, "block-storage", "/types", Json {})
+        volTypes := typesRes.flag("ok") ? typesRes.get("body").rows("volume_types") : []
+        zones := fetchAzs(cfg, tokenCache, http, "block-storage")
+        imgRes := osImages(cfg, tokenCache, cache, http, false)
+        images := imgRes.flag("ok") ? imgRes.rows("items") : []
+        snapsRes := osPaginate(cfg, tokenCache, http, "block-storage", "/snapshots/detail", "snapshots", Json {}, Json {})
+        snaps := snapsRes.flag("ok") ? snapsRes.rows("items") : []
+        pidRes := osProjectId(cfg, tokenCache, http)
+        pid := pidRes.flag("ok") ? pidRes.text("projectId") : ""
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json { key: "size", label: "Size", kind: "disk-slider", required: true, minGb: 1, maxGb: 16384, defaultGb: 20, stepGb: 1 }
+        ]
+        if volTypes.length > 0 {
+            var vtOpts: Json[] = [selOpt("", "Default", "")]
+            for vt in volTypes {
+                vtOpts.push(selOpt(vt.text("name"), vt.text("name"), vt.text("description")))
+            }
+            fields.push(Json { key: "volumeType", label: "Volume Type", kind: "select", required: false, defaultValue: "", options: vtOpts })
+        }
+        if zones.length > 0 {
+            var zOpts: Json[] = [selOpt("", "Default", "")]
+            for z in zones { zOpts.push(selOpt(z, z, "")) }
+            fields.push(Json { key: "availabilityZone", label: "Availability Zone", kind: "select", required: false, defaultValue: "", options: zOpts })
+        }
+        var snapOpts: Json[] = []
+        for s in snaps {
+            sId := strVal(s.get("id"))
+            sName := strVal(s.get("name"))
+            snapOpts.push(selOpt(sId, sName != "" ? sName : sId, strVal(s.get("size")) + " GiB"))
+        }
+        fields.push(Json {
+            key: "source",
+            label: "Source",
+            kind: "select",
+            required: true,
+            defaultValue: "blank",
+            options: [
+                selOpt("blank", "Empty volume", ""),
+                selOpt("image", "From image", ""),
+                selOpt("snapshot", "From snapshot", "")
+            ]
+        })
+        fields.push(Json {
+            key: "imageRef",
+            label: "Image",
+            kind: "image-picker",
+            required: true,
+            images: imageOptions(images, pid),
+            showWhen: Json { fieldKey: "source", fieldValue: "image" }
+        })
+        fields.push(Json {
+            key: "snapshotId",
+            label: "Snapshot",
+            kind: "select",
+            required: true,
+            options: snapOpts,
+            showWhen: Json { fieldKey: "source", fieldValue: "snapshot" }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == rtNetwork() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "mtu", label: "MTU", kind: "number", required: false, placeholder: "1450" },
+                    Json {
+                        key: "cidr",
+                        label: "Subnet CIDR",
+                        kind: "text",
+                        required: false,
+                        placeholder: "10.10.0.0/24",
+                        description: "Creates a subnet on the new network too"
+                    },
+                    Json {
+                        key: "dnsNameservers",
+                        label: "Subnet DNS Servers",
+                        kind: "string-list",
+                        required: false,
+                        showWhen: Json { fieldKey: "cidr", fieldValuesNot: [""] }
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtSubnet() {
+        netRes := osNetworks(cfg, tokenCache, cache, http)
+        networks := netRes.flag("ok") ? netRes.rows("items") : []
+        var netOpts: Json[] = []
+        for n in networks {
+            if n.flag("router:external") { continue }
+            nId := strVal(n.get("id"))
+            nName := strVal(n.get("name"))
+            netOpts.push(selOpt(nId, nName != "" ? nName : nId, ""))
+        }
+        parent := parentExt(parentResourceId)
+        var netField = Json { key: "networkId", label: "Network", kind: "select", required: true, options: netOpts }
+        if parent != "" { netField = netField.set("defaultValue", jsonValue(parent)) }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    netField,
+                    Json { key: "name", label: "Name", kind: "text", required: false },
+                    Json { key: "cidr", label: "CIDR", kind: "text", required: true, placeholder: "10.10.1.0/24" },
+                    Json {
+                        key: "ipVersion",
+                        label: "IP Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "4",
+                        options: [selOpt("4", "IPv4", ""), selOpt("6", "IPv6", "")]
+                    },
+                    Json { key: "gatewayIp", label: "Gateway", kind: "text", required: false, placeholder: "Defaults to the first address" },
+                    Json {
+                        key: "enableDhcp",
+                        label: "DHCP",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [selOpt("true", "Enabled", ""), selOpt("false", "Disabled", "")]
+                    },
+                    Json { key: "dnsNameservers", label: "DNS Servers", kind: "string-list", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtRouter() {
+        netRes := osNetworks(cfg, tokenCache, cache, http)
+        networks := netRes.flag("ok") ? netRes.rows("items") : []
+        var extOpts: Json[] = [selOpt("", "None", "")]
+        var firstExt = ""
+        for n in networks {
+            if !n.flag("router:external") { continue }
+            nId := strVal(n.get("id"))
+            if firstExt == "" { firstExt = nId }
+            extOpts.push(selOpt(nId, strVal(n.get("name")), ""))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "externalNetworkId", label: "External Gateway", kind: "select", required: false, defaultValue: firstExt, options: extOpts },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtFloatingIp() {
+        netRes := osNetworks(cfg, tokenCache, cache, http)
+        networks := netRes.flag("ok") ? netRes.rows("items") : []
+        var extOpts: Json[] = []
+        var firstExt = ""
+        for n in networks {
+            if !n.flag("router:external") { continue }
+            nId := strVal(n.get("id"))
+            if firstExt == "" { firstExt = nId }
+            extOpts.push(selOpt(nId, strVal(n.get("name")), ""))
+        }
+        var poolField = Json { key: "networkId", label: "Pool", kind: "select", required: true, options: extOpts }
+        if firstExt != "" { poolField = poolField.set("defaultValue", jsonValue(firstExt)) }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    poolField,
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtSecurityGroup() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtSgRule() {
+        parent := parentExt(parentResourceId)
+        var fields: Json[] = []
+        if parent == "" {
+            sgRes := osSecurityGroups(cfg, tokenCache, cache, http)
+            sgs := sgRes.flag("ok") ? sgRes.rows("items") : []
+            var sgOpts: Json[] = []
+            for g in sgs { sgOpts.push(selOpt(g.text("id"), g.text("name"), "")) }
+            fields.push(Json { key: "securityGroupId", label: "Security Group", kind: "select", required: true, options: sgOpts })
+        }
+        for rf in ruleFields() { fields.push(rf) }
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == rtLoadBalancer() {
+        snRes := osNeutron(cfg, tokenCache, cache, http, "subnets", "subnets", false)
+        subnets := snRes.flag("ok") ? snRes.rows("items") : []
+        var snOpts: Json[] = []
+        for s in subnets {
+            sId := strVal(s.get("id"))
+            sName := strVal(s.get("name"))
+            shortId := len(sId) > 8 ? substring(sId, 0, 8) : sId
+            lbl := (sName != "" ? sName : shortId) + " (" + strVal(s.get("cidr")) + ")"
+            snOpts.push(selOpt(sId, lbl, ""))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "vipSubnetId", label: "VIP Subnet", kind: "select", required: true, options: snOpts },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtLbListener() || typeId == rtLbPool() {
+        parent := parentExt(parentResourceId)
+        var fields: Json[] = []
+        if parent == "" {
+            lbRes := osLbList(cfg, tokenCache, cache, http, "loadbalancers")
+            lbs := lbRes.flag("ok") ? lbRes.rows("items") : []
+            var lbOpts: Json[] = []
+            for l in lbs {
+                lId := strVal(l.get("id"))
+                lName := strVal(l.get("name"))
+                lbOpts.push(selOpt(lId, lName != "" ? lName : strVal(l.get("vip_address")), ""))
+            }
+            fields.push(Json { key: "loadBalancerId", label: "Load Balancer", kind: "select", required: true, options: lbOpts })
+        }
+        if typeId == rtLbListener() {
+            pRes := osLbList(cfg, tokenCache, cache, http, "pools")
+            pools := pRes.flag("ok") ? pRes.rows("items") : []
+            var poolOpts: Json[] = [selOpt("", "None", "")]
+            for p in pools {
+                pId := strVal(p.get("id"))
+                pName := strVal(p.get("name"))
+                shortId := len(pId) > 8 ? substring(pId, 0, 8) : pId
+                poolOpts.push(selOpt(pId, pName != "" ? pName : shortId, ""))
+            }
+            var protoOpts: Json[] = []
+            for pr in ["HTTP", "HTTPS", "TCP", "UDP", "SCTP", "TERMINATED_HTTPS", "PROMETHEUS"] {
+                protoOpts.push(selOpt(pr, pr, ""))
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+            fields.push(Json { key: "protocol", label: "Protocol", kind: "select", required: true, defaultValue: "HTTP", options: protoOpts })
+            fields.push(Json { key: "port", label: "Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 })
+            fields.push(Json { key: "defaultPoolId", label: "Default Pool", kind: "select", required: false, defaultValue: "", options: poolOpts })
+            return Json { ok: true, config: Json { fields } }
+        }
+        lRes := osLbList(cfg, tokenCache, cache, http, "listeners")
+        listeners := lRes.flag("ok") ? lRes.rows("items") : []
+        var listOpts: Json[] = [selOpt("", "None", "")]
+        for l in listeners {
+            lId := strVal(l.get("id"))
+            lName := strVal(l.get("name"))
+            lbl := lName != "" ? lName : strVal(l.get("protocol")) + ":" + strVal(l.get("protocol_port"))
+            listOpts.push(selOpt(lId, lbl, ""))
+        }
+        var protoOpts: Json[] = []
+        for pr in ["HTTP", "HTTPS", "TCP", "UDP", "PROXY", "PROXYV2", "SCTP"] {
+            protoOpts.push(selOpt(pr, pr, ""))
+        }
+        var algOpts: Json[] = []
+        for alg in ["ROUND_ROBIN", "LEAST_CONNECTIONS", "SOURCE_IP", "SOURCE_IP_PORT"] {
+            algOpts.push(selOpt(alg, alg, ""))
+        }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+        fields.push(Json { key: "protocol", label: "Protocol", kind: "select", required: true, defaultValue: "HTTP", options: protoOpts })
+        fields.push(Json { key: "lbAlgorithm", label: "Algorithm", kind: "select", required: true, defaultValue: "ROUND_ROBIN", options: algOpts })
+        fields.push(Json { key: "listenerId", label: "Default Pool of Listener", kind: "select", required: false, defaultValue: "", options: listOpts })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == rtContainer() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "publicRead",
+                        label: "Public Read",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            selOpt("false", "Private", ""),
+                            selOpt("true", "Public (anyone can read)", "")
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtDnsZone() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Domain", kind: "text", required: true, placeholder: "example.com" },
+                    Json { key: "email", label: "Admin Email", kind: "text", required: true, placeholder: "hostmaster@example.com" },
+                    Json { key: "ttl", label: "Default TTL", kind: "number", required: false, defaultValue: "3600" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtDnsRecordset() {
+        parent := parentExt(parentResourceId)
+        var fields: Json[] = []
+        if parent == "" {
+            zRes := osPaginate(cfg, tokenCache, http, "dns", "/v2/zones", "zones", Json {}, Json {})
+            zones := zRes.flag("ok") ? zRes.rows("items") : []
+            var zOpts: Json[] = []
+            for z in zones { zOpts.push(selOpt(strVal(z.get("id")), strVal(z.get("name")), "")) }
+            fields.push(Json { key: "zoneId", label: "Zone", kind: "select", required: true, options: zOpts })
+        }
+        var typeOpts: Json[] = []
+        for rt in ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "CAA", "NS", "PTR", "SSHFP"] {
+            typeOpts.push(selOpt(rt, rt, ""))
+        }
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "www",
+            description: "Relative to the zone, or a full name ending in a dot"
+        })
+        fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "A", options: typeOpts })
+        fields.push(Json { key: "records", label: "Records", kind: "string-list", required: true })
+        fields.push(Json { key: "ttl", label: "TTL", kind: "number", required: false, defaultValue: "3600" })
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == rtStack() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Stack Name", kind: "text", required: true },
+                    Json {
+                        key: "template",
+                        label: "Template (HOT)",
+                        kind: "code",
+                        codeLanguage: "yaml",
+                        required: true,
+                        placeholder: "heat_template_version: 2021-04-16\nresources:\n  net:\n    type: OS::Neutron::Net"
+                    },
+                    Json {
+                        key: "parameters",
+                        label: "Parameters",
+                        kind: "text",
+                        multiline: true,
+                        required: false,
+                        placeholder: "key_name=mykey\nflavor=m1.small"
+                    },
+                    Json { key: "timeoutMins", label: "Timeout (minutes)", kind: "number", required: false, defaultValue: "60" }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "OpenStack plugin: " + typeId + " cannot be created" }
+}
+
+export func openstackCreateResource(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    var warnings: Json[] = []
+
+    if typeId == rtServer() {
+        name := fields.text("name")
+        flavorRef := fields.text("flavorRef")
+        if name == "" || flavorRef == "" {
+            return Json { ok: false, status: 400, error: "A name and a flavor are required." }
+        }
+        var keyName = fields.text("keyName")
+        pub := trim(fields.text("sshPublicKey"))
+        if keyName == "" && pub != "" {
+            keyName = name + "-key"
+            kpRes := osJson(cfg, tokenCache, http, "compute", "POST", "/os-keypairs", Json {
+                body: Json { keypair: Json { name: keyName, public_key: pub } }
+            })
+            if !kpRes.flag("ok") && kpRes.num("status") != 409 {
+                return kpRes
+            }
+        }
+        net := fields.text("network") != "" ? fields.text("network") : "auto"
+        bootVolume := fields.text("bootFromVolume") == "true"
+        netsVal := (net == "auto" || net == "none") ? jsonValue(net) : jsonValue([Json { uuid: net }])
+        var server = Json {
+            name,
+            flavorRef,
+            networks: netsVal
+        }
+        if keyName != "" { server = server.set("key_name", jsonValue(keyName)) }
+        if fields.text("securityGroup") != "" {
+            server = server.set("security_groups", jsonValue([Json { name: fields.text("securityGroup") }]))
+        }
+        if fields.text("availabilityZone") != "" {
+            server = server.set("availability_zone", jsonValue(fields.text("availabilityZone")))
+        }
+        if fields.text("userData") != "" {
+            server = server.set("user_data", jsonValue(utf8(fields.text("userData")).base64()))
+        }
+        if bootVolume {
+            server = server.set("block_device_mapping_v2", jsonValue([
+                Json {
+                    boot_index: 0,
+                    uuid: fields.text("imageRef"),
+                    source_type: "image",
+                    destination_type: "volume",
+                    volume_size: numOr(fields.get("volumeSizeGb"), 20),
+                    delete_on_termination: true
+                }
+            ]))
+        } else {
+            server = server.set("imageRef", jsonValue(fields.text("imageRef")))
+        }
+        res := osJson(cfg, tokenCache, http, "compute", "POST", "/servers", Json { body: Json { server } })
+        if !res.flag("ok") { return res }
+        id := res.get("body").get("server").text("id")
+        if id == "" {
+            return Json { ok: false, status: 502, error: "Nova accepted the request but returned no server id" }
+        }
+        if fields.text("floatingNetwork") != "" {
+            var portId = ""
+            var fipErr = ""
+            var i = 0
+            for i < 30 && portId == "" {
+                pRes := osGet(cfg, tokenCache, http, "network", "/v2.0/ports", Json { device_id: id })
+                if !pRes.flag("ok") {
+                    fipErr = pRes.text("error")
+                    break
+                }
+                ports := pRes.get("body").rows("ports")
+                if ports.length > 0 { portId = ports[0].text("id") }
+                if portId == "" {
+                    sleep(3000)
+                }
+                i = i + 1
+            }
+            if fipErr == "" && portId == "" {
+                fipErr = "the server had no port after 90 seconds"
+            }
+            if fipErr == "" {
+                assocRes := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/floatingips", Json {
+                    body: Json { floatingip: Json { floating_network_id: fields.text("floatingNetwork"), port_id: portId } }
+                })
+                if !assocRes.flag("ok") {
+                    fipErr = assocRes.text("error")
+                }
+            }
+            if fipErr != "" {
+                warnings.push(Json {
+                    code: "floating-ip",
+                    message: "Server created, but no floating IP was attached: " + fipErr
+                })
+            }
+        }
+        return Json { ok: true, externalId: id, warnings }
+    }
+
+    if typeId == rtKeypair() {
+        name := fields.text("name")
+        pub := fields.text("publicKey")
+        if name == "" || pub == "" {
+            return Json { ok: false, status: 400, error: "A name and a public key are required." }
+        }
+        res := osJson(cfg, tokenCache, http, "compute", "POST", "/os-keypairs", Json {
+            body: Json { keypair: Json { name, public_key: trim(pub) } }
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: name, warnings }
+    }
+
+    if typeId == rtVolume() {
+        var vol = Json { size: numOr(fields.get("size"), 20) }
+        if fields.text("name") != "" { vol = vol.set("name", jsonValue(fields.text("name"))) }
+        if fields.text("description") != "" { vol = vol.set("description", jsonValue(fields.text("description"))) }
+        if fields.text("volumeType") != "" { vol = vol.set("volume_type", jsonValue(fields.text("volumeType"))) }
+        if fields.text("availabilityZone") != "" { vol = vol.set("availability_zone", jsonValue(fields.text("availabilityZone"))) }
+        if fields.text("source") == "image" && fields.text("imageRef") != "" {
+            vol = vol.set("imageRef", jsonValue(fields.text("imageRef")))
+        }
+        if fields.text("source") == "snapshot" && fields.text("snapshotId") != "" {
+            vol = vol.set("snapshot_id", jsonValue(fields.text("snapshotId")))
+        }
+        res := osJson(cfg, tokenCache, http, "block-storage", "POST", "/volumes", Json { body: Json { volume: vol } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("volume").text("id"), warnings }
+    }
+
+    if typeId == rtNetwork() {
+        var net = Json { name: fields.text("name") }
+        if fields.text("description") != "" { net = net.set("description", jsonValue(fields.text("description"))) }
+        if fields.text("mtu") != "" {
+            m := parseOptionalNum(fields.text("mtu"))
+            if m.kind() == "number" { net = net.set("mtu", m) }
+        }
+        res := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/networks", Json { body: Json { network: net } })
+        if !res.flag("ok") { return res }
+        id := res.get("body").get("network").text("id")
+        cidr := fields.text("cidr")
+        if cidr != "" {
+            subRes := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/subnets", Json {
+                body: Json {
+                    subnet: Json {
+                        network_id: id,
+                        cidr,
+                        ip_version: contains(cidr, ":") ? 6 : 4,
+                        name: fields.text("name") + "-subnet",
+                        dns_nameservers: splitCsv(fields.text("dnsNameservers"))
+                    }
+                }
+            })
+            if !subRes.flag("ok") {
+                warnings.push(Json {
+                    code: "subnet",
+                    message: "Network created, but the subnet failed: " + subRes.text("error")
+                })
+            }
+        }
+        return Json { ok: true, externalId: id, warnings }
+    }
+
+    if typeId == rtSubnet() {
+        networkId := fields.text("networkId") != "" ? fields.text("networkId") : parentExt(parentResourceId)
+        cidr := fields.text("cidr")
+        if networkId == "" || cidr == "" {
+            return Json { ok: false, status: 400, error: "A network and a CIDR are required." }
+        }
+        var sub = Json {
+            network_id: networkId,
+            cidr,
+            ip_version: numOr(fields.get("ipVersion"), 4),
+            enable_dhcp: fields.text("enableDhcp") != "false",
+            dns_nameservers: splitCsv(fields.text("dnsNameservers"))
+        }
+        if fields.text("name") != "" { sub = sub.set("name", jsonValue(fields.text("name"))) }
+        if fields.text("gatewayIp") != "" { sub = sub.set("gateway_ip", jsonValue(fields.text("gatewayIp"))) }
+        res := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/subnets", Json { body: Json { subnet: sub } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("subnet").text("id"), warnings }
+    }
+
+    if typeId == rtRouter() {
+        var r = Json { name: fields.text("name") }
+        if fields.text("description") != "" { r = r.set("description", jsonValue(fields.text("description"))) }
+        if fields.text("externalNetworkId") != "" {
+            r = r.set("external_gateway_info", Json { network_id: fields.text("externalNetworkId") })
+        }
+        res := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/routers", Json { body: Json { router: r } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("router").text("id"), warnings }
+    }
+
+    if typeId == rtFloatingIp() {
+        var fip = Json { floating_network_id: fields.text("networkId") }
+        if fields.text("description") != "" { fip = fip.set("description", jsonValue(fields.text("description"))) }
+        res := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/floatingips", Json { body: Json { floatingip: fip } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("floatingip").text("id"), warnings }
+    }
+
+    if typeId == rtSecurityGroup() {
+        res := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/security-groups", Json {
+            body: Json { security_group: Json { name: fields.text("name"), description: fields.text("description") } }
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("security_group").text("id"), warnings }
+    }
+
+    if typeId == rtSgRule() {
+        sg := parentExt(parentResourceId) != "" ? parentExt(parentResourceId) : fields.text("securityGroupId")
+        if sg == "" {
+            return Json { ok: false, status: 400, error: "Pick a security group." }
+        }
+        res := osJson(cfg, tokenCache, http, "network", "POST", "/v2.0/security-group-rules", Json { body: ruleBody(sg, fields) })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("security_group_rule").text("id"), warnings }
+    }
+
+    if typeId == rtLoadBalancer() {
+        var lb = Json { name: fields.text("name"), vip_subnet_id: fields.text("vipSubnetId") }
+        if fields.text("description") != "" { lb = lb.set("description", jsonValue(fields.text("description"))) }
+        res := osJson(cfg, tokenCache, http, "load-balancer", "POST", "/v2/lbaas/loadbalancers", Json { body: Json { loadbalancer: lb } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("loadbalancer").text("id"), warnings }
+    }
+
+    if typeId == rtLbListener() {
+        lb := parentExt(parentResourceId) != "" ? parentExt(parentResourceId) : fields.text("loadBalancerId")
+        var lst = Json {
+            loadbalancer_id: lb,
+            protocol: fields.text("protocol") != "" ? fields.text("protocol") : "HTTP",
+            protocol_port: numOr(fields.get("port"), 80)
+        }
+        if fields.text("name") != "" { lst = lst.set("name", jsonValue(fields.text("name"))) }
+        if fields.text("defaultPoolId") != "" { lst = lst.set("default_pool_id", jsonValue(fields.text("defaultPoolId"))) }
+        res := osJson(cfg, tokenCache, http, "load-balancer", "POST", "/v2/lbaas/listeners", Json { body: Json { listener: lst } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("listener").text("id"), warnings }
+    }
+
+    if typeId == rtLbPool() {
+        lb := parentExt(parentResourceId) != "" ? parentExt(parentResourceId) : fields.text("loadBalancerId")
+        var pool = Json {
+            protocol: fields.text("protocol") != "" ? fields.text("protocol") : "HTTP",
+            lb_algorithm: fields.text("lbAlgorithm") != "" ? fields.text("lbAlgorithm") : "ROUND_ROBIN"
+        }
+        if fields.text("listenerId") != "" {
+            pool = pool.set("listener_id", jsonValue(fields.text("listenerId")))
+        } else {
+            pool = pool.set("loadbalancer_id", jsonValue(lb))
+        }
+        if fields.text("name") != "" { pool = pool.set("name", jsonValue(fields.text("name"))) }
+        res := osJson(cfg, tokenCache, http, "load-balancer", "POST", "/v2/lbaas/pools", Json { body: Json { pool } })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").get("pool").text("id"), warnings }
+    }
+
+    if typeId == rtContainer() {
+        name := fields.text("name")
+        if name == "" {
+            return Json { ok: false, status: 400, error: "A name is required." }
+        }
+        hdrs := fields.text("publicRead") == "true" ? Json { "X-Container-Read": ".r:*,.rlistings" } : Json {}
+        res := osRequest(cfg, tokenCache, http, "object-store", "PUT", "/" + encodeUrlComponent(name), Json {
+            headers: hdrs,
+            rawBody: ""
+        }, noBytes(), false)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: name, warnings }
+    }
+
+    if typeId == rtDnsZone() {
+        rawName := fields.text("name")
+        name := endsWith(rawName, ".") ? rawName : rawName + "."
+        var body = Json { name, email: fields.text("email") }
+        if fields.text("ttl") != "" {
+            t := parseOptionalNum(fields.text("ttl"))
+            if t.kind() == "number" { body = body.set("ttl", t) }
+        }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        res := osJson(cfg, tokenCache, http, "dns", "POST", "/v2/zones", Json { body })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: res.get("body").text("id"), warnings }
+    }
+
+    if typeId == rtDnsRecordset() {
+        zoneId := parentExt(parentResourceId) != "" ? parentExt(parentResourceId) : fields.text("zoneId")
+        if zoneId == "" {
+            return Json { ok: false, status: 400, error: "Pick a zone." }
+        }
+        var name = fields.text("name")
+        if !endsWith(name, ".") {
+            zRes := osGet(cfg, tokenCache, http, "dns", "/v2/zones/" + encodeUrlComponent(zoneId), Json {})
+            if !zRes.flag("ok") { return zRes }
+            zName := zRes.get("body").text("name")
+            name = (name == "@" || name == "") ? zName : name + "." + zName
+        }
+        var body = Json {
+            name,
+            "type": fields.text("type") != "" ? fields.text("type") : "A",
+            records: splitCsv(fields.text("records"))
+        }
+        if fields.text("ttl") != "" {
+            t := parseOptionalNum(fields.text("ttl"))
+            if t.kind() == "number" { body = body.set("ttl", t) }
+        }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        res := osJson(cfg, tokenCache, http, "dns", "POST", "/v2/zones/" + encodeUrlComponent(zoneId) + "/recordsets", Json { body })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: zoneId + "/" + res.get("body").text("id"), warnings }
+    }
+
+    if typeId == rtStack() {
+        var params = Json {}
+        rawParams := replace(fields.text("parameters"), "\r", "")
+        for line in split(rawParams, "\n") {
+            eq := len(line) > 0 ? len(split(line, "=")[0]) : -1
+            if eq > 0 && eq < len(line) {
+                k := trim(substring(line, 0, eq))
+                val := trim(substring(line, eq + 1, len(line)))
+                if k != "" { params = params.set(k, jsonValue(val)) }
+            }
+        }
+        res := osJson(cfg, tokenCache, http, "orchestration", "POST", "/stacks", Json {
+            body: Json {
+                stack_name: fields.text("name"),
+                template: fields.text("template"),
+                parameters: params,
+                timeout_mins: numOr(fields.get("timeoutMins"), 60)
+            }
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, externalId: fields.text("name") + "/" + res.get("body").get("stack").text("id"), warnings }
+    }
+
+    return Json { ok: false, error: "OpenStack plugin: " + typeId + " cannot be created" }
+}

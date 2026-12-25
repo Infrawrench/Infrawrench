@@ -1,0 +1,13 @@
+import { openExternalUrl } from "std/app"
+
+export func PermissionPrompt(prompt: Json) {
+    return (
+        <div role="alert" class="flex flex-col rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
+            <p class="text-on-surface whitespace-normal">{"The Infrawrench GitHub App on "}<strong>{prompt.text("account")}</strong>{" has not been granted "}<code>{prompt.text("access")}</code>{" write access yet. An owner of that GitHub account needs to accept the app's updated permissions."}</p>
+            {prompt.text("url") != "" ? (
+                <button class="mt-2 self-start rounded-lg border border-border bg-surface-raised px-3 py-1 text-xs font-medium text-on-surface hover:border-border-strong"
+                    onClick={() => { openExternalUrl(prompt.text("url")) }}>Review permissions on GitHub</button>
+            ) : null}
+        </div>
+    )
+}

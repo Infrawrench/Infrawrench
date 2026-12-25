@@ -1,0 +1,115 @@
+import { now, withTimeout } from "std/time"
+import { dict, Dict } from "std/collections"
+import { ClientReply, PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, resourceTypes } from "./metadata"
+import { openClient, ownedBy, visiblePeer, peerBefore } from "./clients"
+
+func supportsLogs(client: PluginClient, row: Json) bool {
+    if client.getLogs == null { return false }
+    logs := replyJson(client.renderDetail(row)).get("logs")
+    return logs.present() && (logs.kind() != "boolean" || logs.asBool())
+}
+
+func stream(account: Json, row: Json) Json {
+    return Json {
+        resourceId: row.text("id"), displayName: row.text("displayName"), accountId: account.text("id"),
+        accountName: account.text("displayName"), resourceTypeId: row.text("resourceTypeId"), pluginId: row.text("pluginId")
+    }
+}
+
+// Determine which of the peer's resource types expose a logs tab before
+// requesting a listing. Cache the result only for this discovery request.
+func logTypes(catalog: Directory, client: PluginClient, pluginId: string, accountId: string) string[] {
+    var supported: string[] = []
+    if client.getLogs == null { return supported }
+    for kind in resourceTypes(catalog,pluginId).keys() {
+        sample := Json {
+            id: accountId + ":" + kind + ":__probe__", externalId: "__probe__", pluginId,
+            resourceTypeId: kind, accountId, displayName: "", fields: Json {}, resolvedOutputs: Json {},
+            secretStates: [], createdAt: "", updatedAt: ""
+        }
+        if supportsLogs(client,sample) { supported.push(kind) }
+    }
+    return supported
+}
+
+func peerStreams(catalog: Directory, account: Json, parent: Json, cache: Dict<string[]>, remaining: number) Json[] {
+    var rows: Json[] = []
+    accountId := account.text("id")
+    return match openClient(catalog,accountId) {
+        source: PluginClient => {
+            kind := resourceTypes(catalog,account.text("pluginId")).get(parent.text("resourceTypeId"))
+            deadline := now() + 10000
+            for link in kind.rows("peerIntegrations") {
+                if now() >= deadline || rows.length >= remaining { break }
+                pluginId := link.text("pluginId")
+                if !visiblePeer(link,parent.get("fields")) || (cache.has(pluginId) && cache.getOr(pluginId,[]).length == 0) { continue }
+                match peerBefore(catalog,accountId,source,parent,pluginId,deadline) {
+                    client: PluginClient => {
+                        if !cache.has(pluginId) { cache.put(pluginId,logTypes(catalog,client,pluginId,accountId)) }
+                        for typeId in cache.getOr(pluginId,[]) {
+                            if now() >= deadline || rows.length >= remaining { break }
+                            reply: ClientReply = withTimeout(
+                                deadline - now(),
+                                () => client.listResources(typeId, accountId),
+                                ClientReply.Err("Timed out", 0)
+                            )
+                            children := replyJson(reply)
+                            for row in children.list() {
+                                if now() >= deadline || rows.length >= remaining { break }
+                                if !ownedBy(accountId,pluginId,typeId,row) || !supportsLogs(client,row) { continue }
+                                rows.push(stream(account,row).merge(Json {
+                                    parentResourceId: parent.text("id"), parentDisplayName: parent.text("displayName")
+                                }))
+                            }
+                        }
+                    },
+                    null => {},
+                }
+            }
+            return rows
+        },
+        null => rows,
+    }
+}
+
+export func streams(catalog: Directory) Json {
+    var resources: Json[] = []
+    var parents: Json[] = []
+    limit := 500
+    for account in catalog.accounts.values() {
+        if resources.length >= limit { break }
+        id := account.text("id")
+        plugin := account.text("pluginId")
+        types := resourceTypes(catalog,plugin)
+        match openClient(catalog,id) {
+            client: PluginClient => {
+                for kind in types.keys() {
+                    if resources.length >= limit { break }
+                    peers := types.get(kind).rows("peerIntegrations").length > 0
+                    if !peers && client.getLogs == null { continue }
+                    reply: ClientReply = withTimeout(
+                        10000,
+                        () => client.listResources(kind, id),
+                        ClientReply.Err("Timed out", 0)
+                    )
+                    items := replyJson(reply)
+                    for row in items.list() {
+                        if resources.length >= limit { break }
+                        if !ownedBy(id,plugin,kind,row) { continue }
+                        if peers { parents.push(row) }
+                        if supportsLogs(client,row) { resources.push(stream(account,row)) }
+                    }
+                }
+            },
+            null => {},
+        }
+    }
+    cache := dict<string[]>()
+    for parent in parents {
+        if resources.length >= limit { break }
+        account := catalog.accounts.getOr(parent.text("accountId"),Json {})
+        for item in peerStreams(catalog,account,parent,cache,limit-resources.length) { resources.push(item) }
+    }
+    return Json { resources }
+}

@@ -1,0 +1,196 @@
+import { includes, map } from "std/collections"
+import { records, readRows, sql, transact, writeRows } from "std/sqlite"
+import { uuid } from "std/crypto"
+import { nowIso } from "std/time"
+import { substring, trim } from "std/str"
+import { SshKey, SshHostKey, SshTunnelConfig } from "./schema/access"
+import { CryptoDismissal } from "./schema/monitoring"
+import { Account, Resource } from "./schema/resources"
+
+// Never materialize encrypted columns or open the vault for the inventory.
+// Ship-created key registries are created lazily. A workspace may contain
+// both those registries and the tables created by Electron.
+export func inventoryRows(path: string) Json {
+    tables := readRows(path,sql`SELECT name FROM sqlite_master WHERE type='table'`)
+    if tables.text("error") != "" { return tables }
+    names := map(tables.rows("rows"),(row: Json) => row.text("name"))
+    var queries: Json[] = [
+        sql`SELECT id,plugin_id AS pluginId,resource_type_id AS resourceTypeId,
+            account_id AS accountId,display_name AS displayName,fields_json AS fields,outputs_json AS outputs
+            FROM ${Resource} WHERE deleted_at IS NULL`,
+        sql`SELECT id,display_name AS displayName FROM ${Account} WHERE deleted_at IS NULL`
+    ]
+    if includes(names,"crypto_dismissals") {
+        queries.push(sql`SELECT asset_key AS assetKey,reason,updated_at AS dismissedAt,NULL AS dismissedBy FROM ${CryptoDismissal}`)
+    } else { queries.push(sql`SELECT 1 WHERE FALSE`) }
+    if includes(names,"ssh_keys") {
+        queries.push(sql`SELECT 'ssh-keys' AS store,id,name AS label FROM ${SshKey}`)
+    }
+    if includes(names,"ssh_host_keys") {
+        queries.push(sql`SELECT 'trusted-ssh-hosts' AS store,id,host || ':' || port AS label,fingerprint FROM ${SshHostKey}`)
+    }
+    if includes(names,"ssh_tunnel_configs") {
+        queries.push(sql`SELECT 'ssh-tunnels' AS store,id,ssh_host || ':' || ssh_port AS label FROM ${SshTunnelConfig}`)
+    }
+    if includes(names,"local_ssh_keys") {
+        queries.push(sql`SELECT 'ssh-keys' AS store,id,name AS label FROM local_ssh_keys`)
+    }
+    if includes(names,"local_ssh_host_keys") {
+        queries.push(sql`SELECT 'trusted-ssh-hosts' AS store,host || ':' || port AS id,host || ':' || port AS label,fingerprint FROM local_ssh_host_keys`)
+    }
+    result := transact(path,"read",queries)
+    if result.text("error") != "" { return result }
+    groups := result.rows("results")
+    if groups.length < 3 { return Json { error: "The local inventory is incomplete." } }
+    var held: Json[] = []
+    var i = 3
+    for i < groups.length {
+        for item in groups[i].rows("rows") { held.push(item) }
+        i = i + 1
+    }
+    return Json { held, resources: groups[0].rows("rows"), accounts: groups[1].rows("rows"), dismissals: groups[2].rows("rows") }
+}
+
+export func saveDismissal(path: string, assetKey: string, reason: string, restore: bool) string {
+    if assetKey == "" { return "Invalid dismissal." }
+    if !records<CryptoDismissal>(path).ensure() { return "Could not open local dismissals." }
+    if restore {
+        result := writeRows(path,sql`DELETE FROM ${CryptoDismissal} WHERE asset_key=${assetKey}`)
+        if result.text("error") != "" { return result.text("error") }
+        return result.num("changes") == 0 ? "The dismissal was not found." : ""
+    }
+    id := uuid()
+    now := nowIso()
+    note := substring(trim(reason),0,500)
+    saved := writeRows(path,sql`INSERT INTO ${CryptoDismissal} (id,asset_key,reason,created_at,updated_at)
+        VALUES (${id},${assetKey},NULLIF(${note},''),${now},${now})
+        ON CONFLICT(asset_key) DO UPDATE SET reason=excluded.reason,updated_at=excluded.updated_at`)
+    return saved.text("error")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { contains } from "std/str"
+    import { accessTables } from "./schema/access"
+    import { monitoringTables } from "./schema/monitoring"
+    import { resourceTables } from "./schema/resources"
+
+    [test]
+    func inventory_rows_excludes_encrypted_columns_and_soft_deleted_records() {
+        dir := tempFolder("ship-inv-full-")
+        path := dir.path() + "/local.db"
+
+        var ddl: Json[] = []
+        for step in resourceTables() { ddl.push(step) }
+        for step in accessTables() { ddl.push(step) }
+        for step in monitoringTables() { ddl.push(step) }
+        ddl.push(sql`CREATE TABLE local_ssh_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL)`)
+        ddl.push(sql`CREATE TABLE local_ssh_host_keys (host TEXT NOT NULL, port INTEGER NOT NULL, fingerprint TEXT NOT NULL)`)
+        created := transact(path, "create", ddl)
+        assertEq(created.text("error"), "")
+
+        seeded := transact(path, "write", [
+            sql`INSERT INTO ${Account}(id, plugin_id, display_name, encrypted_credentials, credentials_iv)
+                VALUES ('acc-1', 'hetzner', 'Active Account', 'secret-account', 'secret-iv')`,
+            sql`INSERT INTO ${Account}(id, plugin_id, display_name, encrypted_credentials, credentials_iv, deleted_at)
+                VALUES ('acc-del', 'hetzner', 'Deleted Account', 'secret-deleted', 'secret-iv', '2026-01-01T00:00:00Z')`,
+            sql`INSERT INTO ${Resource}(id, plugin_id, resource_type_id, account_id, display_name, fields_json, outputs_json)
+                VALUES ('res-1', 'hetzner', 'ssh-key', 'acc-1', 'Demo', '{}', '{}')`,
+            sql`INSERT INTO ${Resource}(id, plugin_id, resource_type_id, account_id, display_name, fields_json, outputs_json, deleted_at)
+                VALUES ('res-del', 'hetzner', 'ssh-key', 'acc-1', 'Removed', '{}', '{}', '2026-01-01T00:00:00Z')`,
+            sql`INSERT INTO ${SshKey}(id, name, encrypted_key, key_iv)
+                VALUES ('ssh-1', 'Agent key', 'secret-key', 'secret-iv')`,
+            sql`INSERT INTO ${SshHostKey}(id, host, port, fingerprint)
+                VALUES ('host-1', 'example.invalid', 22, 'SHA256:fp-1')`,
+            sql`INSERT INTO ${SshTunnelConfig}(id, account_id, ssh_host, ssh_port, ssh_user, remote_host, remote_port, encrypted_private_key, private_key_iv)
+                VALUES ('tun-1', 'acc-1', 'bastion.invalid', 2222, 'ops', '127.0.0.1', 5432, 'secret-tunnel', 'secret-iv')`,
+            sql`INSERT INTO local_ssh_keys(id, name) VALUES ('local-ssh-1', 'Local key')`,
+            sql`INSERT INTO local_ssh_host_keys(host, port, fingerprint) VALUES ('local.invalid', 22, 'SHA256:fp-2')`
+        ])
+        assertEq(seeded.text("error"), "")
+
+        rows := inventoryRows(path)
+        assertEq(rows.text("error"), "")
+        encoded := rows.encode()
+        assert(!contains(encoded, "secret-account"))
+        assert(!contains(encoded, "secret-deleted"))
+        assert(!contains(encoded, "secret-key"))
+        assert(!contains(encoded, "secret-tunnel"))
+        assert(!contains(encoded, "secret-iv"))
+
+        assertEq(rows.rows("accounts").length, 1)
+        assertEq(rows.rows("accounts")[0].text("id"), "acc-1")
+        assertEq(rows.rows("resources").length, 1)
+        assertEq(rows.rows("resources")[0].text("id"), "res-1")
+        assertEq(rows.rows("dismissals").length, 0)
+
+        held := rows.rows("held")
+        assertEq(held.length, 5)
+        stores := map(held, (item: Json) => item.text("store"))
+        assert(includes(stores, "ssh-keys"))
+        assert(includes(stores, "trusted-ssh-hosts"))
+        assert(includes(stores, "ssh-tunnels"))
+
+        dir.close()
+    }
+
+    [test]
+    func inventory_rows_handles_minimal_schema_and_missing_db() {
+        dir := tempFolder("ship-inv-min-")
+        missingPath := dir.path() + "/does-not-exist.db"
+        assert(inventoryRows(missingPath).text("error") != "")
+
+        path := dir.path() + "/minimal.db"
+        created := transact(path, "create", resourceTables())
+        assertEq(created.text("error"), "")
+        inserted := writeRows(
+            path,
+            sql`INSERT INTO ${Account}(id, plugin_id, display_name, encrypted_credentials, credentials_iv)
+                VALUES ('acc-min', 'aws', 'Minimal', 'enc', 'iv')`
+        )
+        assertEq(inserted.text("error"), "")
+
+        rows := inventoryRows(path)
+        assertEq(rows.text("error"), "")
+        assertEq(rows.rows("accounts").length, 1)
+        assertEq(rows.rows("resources").length, 0)
+        assertEq(rows.rows("dismissals").length, 0)
+        assertEq(rows.rows("held").length, 0)
+
+        dir.close()
+    }
+
+    [test]
+    func save_dismissal_persists_updates_trims_and_restores() {
+        dir := tempFolder("ship-inv-dis-")
+        path := dir.path() + "/dismissals.db"
+        created := transact(path, "create", resourceTables())
+        assertEq(created.text("error"), "")
+
+        assertEq(saveDismissal(path, "", "ignored", false), "Invalid dismissal.")
+        assertEq(saveDismissal(path, "asset:1", "  reason  ", false), "")
+
+        firstRows := inventoryRows(path).rows("dismissals")
+        assertEq(firstRows.length, 1)
+        assertEq(firstRows[0].text("assetKey"), "asset:1")
+        assertEq(firstRows[0].text("reason"), "reason")
+
+        assertEq(saveDismissal(path, "asset:1", "updated", false), "")
+        updatedRows := inventoryRows(path).rows("dismissals")
+        assertEq(updatedRows.length, 1)
+        assertEq(updatedRows[0].text("reason"), "updated")
+
+        assertEq(saveDismissal(path, "asset:1", "   ", false), "")
+        blankRows := inventoryRows(path).rows("dismissals")
+        assertEq(blankRows.length, 1)
+        assertEq(blankRows[0].get("reason").kind(), "null")
+
+        assertEq(saveDismissal(path, "asset:1", "", true), "")
+        assertEq(inventoryRows(path).rows("dismissals").length, 0)
+        assertEq(saveDismissal(path, "asset:1", "", true), "The dismissal was not found.")
+
+        dir.close()
+    }
+}

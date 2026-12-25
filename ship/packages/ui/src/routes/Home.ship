@@ -1,0 +1,91 @@
+import { pushPath, queryParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { settingsPath } from "@infrawrench/ship-ui-core/settings"
+import { ProductPage, ProductsHomePanel } from "../components/ProductsHomePanel"
+import { toolDestination } from "../components/settings/GitSection"
+import { Workspace } from "../state/Workspace"
+
+export func HomeRoute(app: Workspace) {
+    return (
+        <ProductsHomePanel
+            showGit={app.settings.forgeVisible}
+            disabledProducts={app.session.disabledProducts}
+            homeQuery={app.nav.homeQuery}
+            hasCloudOrg={app.session.orgId != ""}
+            onQueryChange={(q: string) => { app.nav.homeQuery = q }}
+            onOpenProduct={(productId: string, name: string) => {
+                dest := "/home?product=" + productId
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, name)
+            }}
+            onOpenTool={(toolKey: string, label: string) => {
+                dest := toolDestination(toolKey,app.settings.forgeUrl)
+                if dest == "" { return }
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, toolKey == "git" ? "Settings" : label)
+            }}
+            onOpenDefaultDashboard={() => {
+                if app.dashboard.rows.length > 0 {
+                    var d = app.dashboard.rows[0]
+                    preferred := jsonField(app.dashboard.defaultId,"dashboardId")
+                    for dash in app.dashboard.rows {
+                        if dash.id == preferred || (preferred == "" && dash.isDefault) { d = dash }
+                    }
+                    dest := "/dashboard/" + encodeUrlComponent(d.id)
+                    app.nav.route = pushPath(dest)
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, d.name)
+                } else {
+                    app.dashboard.addingDashboard = true
+                }
+            }}
+            onOpenChat={() => {
+                app.nav.route = pushPath("/chat")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, "/chat", "Chat")
+            }}
+        />
+    )
+}
+
+export func ProductRoute(app: Workspace) {
+    return (
+        <ProductPage
+            showGit={app.settings.forgeVisible}
+            disabledProducts={app.session.disabledProducts}
+            productId={queryParam(app.nav.route, "product")}
+            hasCloudOrg={app.session.orgId != ""}
+            onGoHome={() => {
+                app.nav.route = pushPath("/home")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, "/home", "Home")
+            }}
+            onOpenTool={(toolKey: string, label: string) => {
+                dest := toolDestination(toolKey,app.settings.forgeUrl)
+                if dest == "" { return }
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, toolKey == "git" ? "Settings" : label)
+            }}
+            onOpenSettings={(key: string) => {
+                dest := settingsPath(key)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, "Settings")
+            }}
+            onSignInCloud={() => {
+                app.session.orgMenuOpen = false
+                if !app.session.signingIn && !app.session.signingOut { app.session.signInRequested = true }
+            }}
+        />
+    )
+}
+
+export func MissingRoute(app: Workspace) {
+    return (
+        <div class="flex flex-col items-start gap-3 p-6">
+            <h1 class="text-xl font-semibold text-on-surface">Page not found</h1>
+            <button class="text-sm text-on-surface-secondary hover:underline" onClick={() => {
+                app.nav.route = pushPath("/home")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,"Home")
+            }}>Go home</button>
+        </div>
+    )
+}

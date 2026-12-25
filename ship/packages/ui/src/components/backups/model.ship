@@ -1,0 +1,62 @@
+import { jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { policyInput, drillInput } from "./policy"
+import { coverageView } from "./coverageData"
+import { orgRequest } from "../organization"
+
+export func loadCoverage(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/backups","")
+    if jsonField(data,"error") != "" { return data }
+    policies := orgRequest(org,token,"GET","/backups/policies","")
+    if jsonField(policies,"error") != "" { return policies }
+    drills := orgRequest(org,token,"GET","/backups/drills","")
+    if jsonField(drills,"error") != "" { return drills }
+    return coverageView(data,policies,drills)
+}
+
+export func save(org: string, token: string, op: string, draft: string) string {
+    path := "/backups/policies"
+    id := jsonField(draft,"id")
+    if op == "drill" || op == "policy" {
+        body := op == "drill" ? drillInput(draft) : policyInput(draft)
+        if jsonField(body,"error") != "" { return body }
+        if op == "drill" { return orgRequest(org,token,"POST","/backups/drills",body) }
+        if id == "" { return orgRequest(org,token,"POST",path,body) }
+        return orgRequest(org,token,"PATCH",path + "/" + encodeUrlComponent(id),body)
+    }
+    if id != "" {
+        resource := path + "/" + encodeUrlComponent(id)
+        if op == "toggle" {
+            return orgRequest(org,token,"PATCH",resource,jsonField(draft,"enabled") == "true" ? "{\"enabled\":false}" : "{\"enabled\":true}")
+        }
+        if op == "delete" { return orgRequest(org,token,"DELETE",resource,"") }
+    }
+    return "{\"error\":\"Choose a backup policy.\"}"
+}
+
+export func tone(key: string) string {
+    if key == "verified" || key == "protected" { return "bg-emerald-500/10 text-success" }
+    if key == "critical" || key == "unprotected" || key == "failed" { return "bg-red-500/10 text-danger" }
+    if key == "high" { return "bg-orange-500/10 text-severe" }
+    if key == "medium" || key == "stale" { return "bg-amber-500/10 text-warning" }
+    if key == "automated" { return "bg-accent/10 text-info" }
+    return "bg-surface-overlay text-on-surface-tertiary"
+}
+
+export func pill(active: bool) string {
+    return "rounded-md border px-2.5 py-1 text-xs disabled:opacity-50 " + (active ? "border-transparent bg-surface-overlay text-on-surface" : "border-border text-on-surface-tertiary hover:text-on-surface-secondary")
+}
+
+export func Cards(cards: string[]) {
+    return (
+        <div class="flex gap-3 items-stretch shrink-0">
+            {cards.map((card) => (
+                <div class="rounded-xl border border-border p-4 flex flex-col flex-1 min-w-0 gap-1">
+                    <span class="text-xs text-on-surface-faint">{jsonField(card,"label")}</span>
+                    <span class={"text-2xl font-semibold tabular-nums " + (jsonField(card,"bad") == "true" ? "text-warning" : "text-on-surface")}>{jsonField(card,"value")}</span>
+                    {jsonField(card,"hint") != "" ? (<p class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(card,"hint")}</p>) : null}
+                </div>
+            ))}
+        </div>
+    )
+}

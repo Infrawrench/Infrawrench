@@ -1,0 +1,141 @@
+{
+  "id": "exoscale",
+  "egressHosts": ["*.exoscale.com", "*.exo.io"],
+  "displayName": "Exoscale",
+  "description": "Exoscale: billed spend from the monthly FOCUS billing report, organization quotas and balance, and compute instances, block storage and snapshots, templates, private networks, security groups, elastic IPs, SKS Kubernetes, network load balancers, instance pools, DBaaS, DNS and SOS object storage across every zone.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#DA291C\"/>\n  <g transform=\"translate(20,20) scale(2.5)\" fill=\"white\">\n    <path d=\"M12 1.608 0 22.392h1.665L12 4.593v2.929l-8.612 14.87H5.11L12 10.507v2.986l-5.167 8.9h1.722L12 16.477v2.929l-1.722 2.985H24Z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "Create a key in the Exoscale Portal under IAM, API Keys, with a role that allows the services you want to see (compute, dbaas, dns, sos, and billing for costs).",
+      "sensitive": false,
+      "placeholder": "EXO…",
+      "helpLink": {
+        "label": "How to create an API key",
+        "url": "https://community.exoscale.com/product/iam/how-to/api-keys/"
+      }
+    },
+    {
+      "key": "apiSecret",
+      "label": "API Secret",
+      "description": "The secret shown once when the key is created.",
+      "sensitive": true,
+      "placeholder": "Secret for the key above"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 62,
+    "chargeTypes": true
+  },
+  "credits": {
+    "label": "Account balance",
+    "topUpUrl": "https://portal.exoscale.com/billing"
+  },
+  "quotas": {
+    "label": "Organization quotas",
+    "increaseUrl": "https://portal.exoscale.com/organization/quotas"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "compute",
+        "label": "Instances, volumes and networking",
+        "requiredPermissions": [
+          {
+            "id": "compute",
+            "label": "compute service"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "managed",
+        "label": "SKS, DBaaS and load balancers",
+        "requiredPermissions": [
+          {
+            "id": "managed",
+            "label": "dbaas service"
+          }
+        ]
+      },
+      {
+        "id": "dns",
+        "label": "DNS zones and records",
+        "requiredPermissions": [
+          {
+            "id": "dns",
+            "label": "dns service"
+          }
+        ]
+      },
+      {
+        "id": "storage",
+        "label": "SOS buckets",
+        "requiredPermissions": [
+          {
+            "id": "storage",
+            "label": "sos service"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Billing reports and quotas",
+        "requiredPermissions": [
+          {
+            "id": "costs",
+            "label": "billing access"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://exoscalestatus.com/history.rss",
+    "format": "rss",
+    "statusPageUrl": "https://exoscalestatus.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 5
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Compute instance",
+        "defaults": {
+          "machine": "standard.medium",
+          "image": "Linux Ubuntu 24.04 LTS 64-bit",
+          "region": "ch-gva-2"
+        },
+        "typicalStartSeconds": 45,
+        "machineSuggestions": [
+          "standard.small",
+          "standard.medium",
+          "standard.large",
+          "standard.extra-large",
+          "standard.huge",
+          "cpu.extra-large"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Give the API key's role compute access",
+      "url": "https://portal.exoscale.com/iam/roles"
+    }
+  }
+}

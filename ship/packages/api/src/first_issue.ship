@@ -1,0 +1,63 @@
+import { includes } from "std/collections"
+import { floor } from "std/math"
+import { len } from "std/str"
+
+// The first thing wrong with a request body, in the words clients already know.
+// Each check answers "" when there is nothing to say.
+
+func kindShown(value: Json) string { return !value.exists() ? "undefined" : value.kind() }
+
+func mistyped(value: Json, wanted: string) string { return value.kind() == wanted ? "" : "Expected " + wanted + ", received " + kindShown(value) }
+
+// An object holding no other keys than these.
+export func objectIssue(value: Json, known: string[]) string {
+    if value.kind() != "object" { return mistyped(value, "object") }
+    for key in value.keys() { if !includes(known, key) { return "Unrecognized key(s) in object: '" + key + "'" } }
+    return ""
+}
+
+// A `most` of 0 is no limit.
+export func textIssue(value: Json, needed: bool, least: number, most: number) string {
+    if !value.exists() { return needed ? "Required" : "" }
+    if value.kind() != "string" { return mistyped(value, "string") }
+    size := len(value.asText())
+    if size < least { return "String must contain at least " + least + " character(s)" }
+    return most > 0 && size > most ? "String must contain at most " + most + " character(s)" : ""
+}
+
+export func flagIssue(value: Json) string { return value.exists() ? mistyped(value, "boolean") : "" }
+
+export func wholeIssue(value: Json, least: number, most: number) string {
+    if !value.exists() { return "" }
+    if value.kind() != "number" { return mistyped(value, "number") }
+    n := value.asNum()
+    if floor(n) != n { return "Expected integer, received float" }
+    return n < least ? "Number must be greater than or equal to " + least : (n > most ? "Number must be less than or equal to " + most : "")
+}
+
+export func listIssue(value: Json, least: number) string {
+    if !value.exists() { return "Required" }
+    if value.kind() != "array" { return mistyped(value, "array") }
+    return value.list().length < least ? "Array must contain at least " + least + " element(s)" : ""
+}
+
+export func firstOf(issues: string[]) string {
+    for issue in issues { if issue != "" { return issue } }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func the_first_problem_is_the_one_named() {
+        body := Json { name: "", port: 1.5, extra: true }
+        assertEq(objectIssue(body, ["name", "port"]), "Unrecognized key(s) in object: 'extra'")
+        assertEq(firstOf([textIssue(body.get("name"), true, 1, 9), wholeIssue(body.get("port"), 1, 9)]), "String must contain at least 1 character(s)")
+        assertEq(textIssue(body.get("gone"), true, 1, 9), "Required")
+        assertEq(textIssue(body.get("gone"), false, 1, 9), "")
+        assertEq(wholeIssue(body.get("port"), 1, 9), "Expected integer, received float")
+        assertEq(listIssue(body.get("name"), 1), "Expected array, received string")
+    }
+}

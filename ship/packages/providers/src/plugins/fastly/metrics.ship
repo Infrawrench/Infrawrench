@@ -1,0 +1,218 @@
+import { jsonValue } from "std/json"
+import { floor, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fastlyFetch, realtimeBase } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 86400000
+}
+
+export func bucketFor(spanMs: number) string {
+    if spanMs <= 10800000 { return "minute" }
+    if spanMs <= 691200000 { return "hour" }
+    return "day"
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" {
+        s := timeRange.num("startMs")
+        e := timeRange.num("endMs")
+        if e > s { return Json { startMs: s, endMs: e } }
+    }
+    win := windowMs > 0 ? windowMs : defaultMetricsWindowMs()
+    endMs := now()
+    return Json { startMs: endMs - win, endMs }
+}
+
+func numOf(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : 0
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func serviceStats(ctx: Json, serviceId: string, timeRange: Json, region: string, httpService: HttpHostServices) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    var q = Json {
+        "from": floor(startMs / 1000),
+        to: floor(endMs / 1000),
+        by: bucketFor(endMs - startMs)
+    }
+    if region != "" { q = q.set("region", jsonValue(region)) }
+    res := fastlyFetch(ctx, "/stats/service/" + encodeUrlComponent(serviceId), Json { query: q }, httpService)
+    if !res.flag("ok") { return res }
+    data := res.get("data").get("data")
+    var rows: Json[] = []
+    if data.kind() == "array" { rows = data.list() }
+    return Json { ok: true, rows }
+}
+
+export func aggregateStats(ctx: Json, timeRange: Json, httpService: HttpHostServices) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    res := fastlyFetch(ctx, "/stats/aggregate", Json {
+        query: Json {
+            "from": floor(startMs / 1000),
+            to: floor(endMs / 1000),
+            by: bucketFor(endMs - startMs)
+        }
+    }, httpService)
+    if !res.flag("ok") { return res }
+    data := res.get("data").get("data")
+    var rows: Json[] = []
+    if data.kind() == "array" { rows = data.list() }
+    return Json { ok: true, rows }
+}
+
+export func hitRatioPct(r: Json) Json {
+    hits := numOf(r.get("hits"))
+    miss := numOf(r.get("miss"))
+    if hits + miss > 0 { return jsonValue((hits / (hits + miss)) * 100) }
+    hr := r.get("hit_ratio")
+    if hr.present() && hr.kind() != "null" { return jsonValue(numOf(hr) * 100) }
+    return jsonValue(null)
+}
+
+func makeSeries(label: string, rows: Json[], valueFn: (r: Json) => Json, unit: string) Json {
+    var points: Json[] = []
+    for r in rows {
+        sec := numOf(r.get("start_time"))
+        if sec == 0 { continue }
+        v := valueFn(r)
+        if v.kind() != "number" || !finite(v.asNum()) { continue }
+        points.push(Json { timestamp: sec * 1000, value: v.asNum() })
+    }
+    ordered := sorted(points, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var out = Json { label, points: ordered }
+    if unit != "" { out = out.set("unit", jsonValue(unit)) }
+    return out
+}
+
+func hasAny(rows: Json[], key: string) bool {
+    for r in rows {
+        if numOf(r.get(key)) > 0 { return true }
+    }
+    return false
+}
+
+export func serviceSeriesFrom(rows: Json[]) Json[] {
+    var out: Json[] = [
+        makeSeries("Requests", rows, (r: Json) => jsonValue(numOf(r.get("requests"))), "requests"),
+        makeSeries("Bandwidth", rows, (r: Json) => jsonValue(numOf(r.get("bandwidth"))), "bytes"),
+        makeSeries("Cache hit ratio", rows, (r: Json) => hitRatioPct(r), "%"),
+        makeSeries("4xx responses", rows, (r: Json) => jsonValue(numOf(r.get("status_4xx"))), "responses"),
+        makeSeries("5xx responses", rows, (r: Json) => jsonValue(numOf(r.get("status_5xx"))), "responses"),
+        makeSeries("Errors", rows, (r: Json) => jsonValue(numOf(r.get("errors"))), "requests"),
+        makeSeries(
+            "Origin offload",
+            rows,
+            (r: Json) => r.get("origin_offload").present() && r.get("origin_offload").kind() != "null" ? jsonValue(numOf(r.get("origin_offload")) * 100) : jsonValue(null),
+            "%"
+        )
+    ]
+    if hasAny(rows, "compute_requests") {
+        out.push(makeSeries("Compute requests", rows, (r: Json) => jsonValue(numOf(r.get("compute_requests"))), "requests"))
+        out.push(makeSeries("Compute billed request time", rows, (r: Json) => jsonValue(numOf(r.get("compute_request_time_billed_ms"))), "ms"))
+        out.push(makeSeries("Compute CPU time", rows, (r: Json) => jsonValue(numOf(r.get("compute_execution_time_ms"))), "ms"))
+    }
+    if hasAny(rows, "imgopto") {
+        out.push(makeSeries("Image Optimizer responses", rows, (r: Json) => jsonValue(numOf(r.get("imgopto"))), "responses"))
+    }
+    if hasAny(rows, "ngwaf_requests_total_count") {
+        out.push(makeSeries("Next-Gen WAF inspected", rows, (r: Json) => jsonValue(numOf(r.get("ngwaf_requests_total_count"))), "requests"))
+        out.push(makeSeries("Next-Gen WAF blocked", rows, (r: Json) => jsonValue(numOf(r.get("ngwaf_requests_blocked_count"))), "requests"))
+    }
+    if hasAny(rows, "attack_blocked_req_body_bytes") || hasAny(rows, "waf_blocked") {
+        out.push(makeSeries(
+            "WAF blocked request bytes",
+            rows,
+            (r: Json) => jsonValue(numOf(r.get("attack_blocked_req_body_bytes")) + numOf(r.get("attack_blocked_req_header_bytes"))),
+            "bytes"
+        ))
+    }
+    if hasAny(rows, "log") {
+        out.push(makeSeries("Log lines streamed", rows, (r: Json) => jsonValue(numOf(r.get("log"))), "lines"))
+    }
+    return out
+}
+
+export func totalsOf(rows: Json[]) Json {
+    var requests = 0
+    var bandwidth = 0
+    var hits = 0
+    var miss = 0
+    var status4xx = 0
+    var status5xx = 0
+    var errors = 0
+    for r in rows {
+        requests = requests + numOf(r.get("requests"))
+        bandwidth = bandwidth + numOf(r.get("bandwidth"))
+        hits = hits + numOf(r.get("hits"))
+        miss = miss + numOf(r.get("miss"))
+        status4xx = status4xx + numOf(r.get("status_4xx"))
+        status5xx = status5xx + numOf(r.get("status_5xx"))
+        errors = errors + numOf(r.get("errors"))
+    }
+    var out = Json {
+        requests,
+        bandwidth,
+        status4xx,
+        status5xx,
+        errors
+    }
+    if hits + miss > 0 {
+        out = out.set("hitRatio", jsonValue((hits / (hits + miss)) * 100))
+    }
+    return out
+}
+
+export func realtimeSnapshot(ctx: Json, serviceId: string, httpService: HttpHostServices) Json {
+    res := fastlyFetch(ctx, "/v1/channel/" + encodeUrlComponent(serviceId) + "/ts/h", Json {
+        base: realtimeBase()
+    }, httpService)
+    if !res.flag("ok") { return res }
+    var entries: Json[] = []
+    for e in res.get("data").rows("data") {
+        if e.get("aggregated").kind() == "object" { entries.push(e) }
+    }
+    if entries.length == 0 {
+        return Json { ok: true, found: false, snapshot: null }
+    }
+    var requests = 0
+    var bytes = 0
+    var hits = 0
+    var miss = 0
+    var errors = 0
+    var s5xx = 0
+    for e in entries {
+        a := e.get("aggregated")
+        requests = requests + numOf(a.get("requests"))
+        bytes = bytes + numOf(a.get("resp_header_bytes")) + numOf(a.get("resp_body_bytes"))
+        hits = hits + numOf(a.get("hits"))
+        miss = miss + numOf(a.get("miss"))
+        errors = errors + numOf(a.get("errors"))
+        s5xx = s5xx + numOf(a.get("status_5xx"))
+    }
+    seconds := entries.length
+    var snap = Json {
+        seconds,
+        requestsPerSecond: requests / seconds,
+        bytesPerSecond: bytes / seconds,
+        errorsPerSecond: errors / seconds,
+        status5xxPerSecond: s5xx / seconds
+    }
+    if hits + miss > 0 {
+        snap = snap.set("hitRatio", jsonValue((hits / (hits + miss)) * 100))
+    }
+    return Json { ok: true, found: true, snapshot: snap }
+}

@@ -1,0 +1,271 @@
+import { includes, map, sorted, unique } from "std/collections"
+import { contains, endsWith, indexOf, lastIndexOf, len, startsWith, substring, toLower, trim } from "std/str"
+import { compareBase } from "std/intl"
+import { max } from "std/math"
+import { textOr } from "../records"
+
+export func changeKeys(keys: string[], target: string, add: bool) string[] {
+    if includes(keys,target) == add { return keys }
+    var next: string[] = []
+    for key in keys { if key != target { next.push(key) } }
+    if add { next.push(target) }
+    return next
+}
+
+export func keyIndex(keys: string[], target: string) number {
+    var i = 0
+    for key in keys {
+        if key == target { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+export func moveKey(keys: string[], target: string, direction: number) string[] {
+    source := keyIndex(keys,target)
+    dest := source + direction
+    if source < 0 || dest < 0 || dest >= keys.length { return keys }
+    var out: string[] = []
+    var i = 0
+    for key in keys {
+        out.push(i == source ? keys[dest] : i == dest ? target : key)
+        i = i + 1
+    }
+    return out
+}
+
+export func patternIssue(pattern: string) string {
+    text := trim(pattern)
+    if text == "" { return "Pattern is empty" }
+    if len(text) > 512 { return "Pattern is longer than 512 characters" }
+    if text == "*" { return "A lone * would hide every tag key" }
+    star := indexOf(text,"*")
+    if star != -1 && star != len(text) - 1 { return "* is only supported at the end of a pattern" }
+    return ""
+}
+
+export func tagKeysIssue(preferred: string[], hidden: string[]) string {
+    if hidden.length > 200 { return "At most 200 hidden keys" }
+    if preferred.length > 50 { return "At most 50 preferred keys" }
+    for pattern in hidden {
+        problem := patternIssue(pattern)
+        if problem != "" { return pattern + ": " + problem }
+    }
+    for key in preferred {
+        if trim(key) == "" { return "Preferred key is empty" }
+        if len(key) > 512 { return key + ": longer than 512 characters" }
+        if contains(key,"*") { return key + ": preferred keys are exact keys, not patterns" }
+        if includes(hidden,key) { return key + " is both hidden and preferred" }
+    }
+    return ""
+}
+
+// A preferred key is visible even when its namespace is hidden. Exact
+// entries take priority over prefixes for the Unhide action.
+export func keyStatus(key: string, pinned: string[], hidden: string[]) string {
+    if includes(pinned,key) { return "Preferred" }
+    if includes(hidden,key) { return "Hidden" }
+    for pattern in hidden {
+        if endsWith(pattern,"*") && startsWith(key,substring(pattern,0,len(pattern) - 1)) {
+            return "Hidden by " + pattern
+        }
+    }
+    return "Visible"
+}
+
+export func matchingKeys(keys: Json[], pinned: string[], hidden: string[], search: string, filter: string) Json[] {
+    query := toLower(trim(search))
+    var result: Json[] = []
+    for record in keys {
+        key := record.text("key")
+        if query != "" && !contains(toLower(key),query) { continue }
+        status := keyStatus(key,pinned,hidden)
+        concealed := startsWith(status,"Hidden")
+        if filter == "all" || (filter == "preferred" && status == "Preferred") || (filter == "hidden" && concealed) || (filter == "visible" && !concealed) {
+            result.push(record)
+        }
+    }
+    return result
+}
+
+export func visibleKeyRows(records: Json[], expanded: bool) Json[] {
+    if expanded || records.length <= 50 { return records }
+    var rows: Json[] = []
+    for record in records {
+        if rows.length == 50 { return rows }
+        rows.push(record)
+    }
+    return rows
+}
+
+export func hiddenCount(records: Json[], pinned: string[], pattern: string) number {
+    var count = 0
+    for record in records {
+        if startsWith(keyStatus(record.text("key"),pinned,[pattern]),"Hidden") { count = count + 1 }
+    }
+    return count
+}
+
+export func tagSuggestions(records: Json[], preferred: string[], hidden: string[]) Json[] {
+    names := unique(map(records,(row: Json) => row.text("key")))
+    var counts = Json {}
+    for key in names {
+        if includes(preferred,key) { continue }
+        cut := max(lastIndexOf(key,":"),lastIndexOf(key,"/"))
+        if cut <= 0 || cut == len(key) - 1 { continue }
+        prefix := substring(key,0,cut + 1)
+        pattern := prefix + "*"
+        if keyStatus(prefix,[],hidden) != "Visible" || includes(hidden,pattern) { continue }
+        counts = counts.set(pattern,counts.num(pattern) + 1)
+    }
+    var suggestions: Json[] = []
+    for pattern in counts.keys() {
+        keyCount := counts.num(pattern)
+        if keyCount >= 2 { suggestions.push(Json { pattern, keyCount }) }
+    }
+    ranked := sorted(suggestions,(a: Json,b: Json) => a.num("keyCount") == b.num("keyCount") ? compareBase(a.text("pattern"),b.text("pattern")) : b.num("keyCount") - a.num("keyCount"))
+    var first: Json[] = []
+    for entry in ranked {
+        if first.length == 6 { return first }
+        first.push(entry)
+    }
+    return first
+}
+
+export func tagResponseIssue(result: Json, saving: bool) string {
+    settings := saving ? result : result.get("settings")
+    if result.text("error") != "" { return result.text("error") }
+    if (saving || result.get("keys").kind() == "array") && settings.get("preferred").kind() == "array" && settings.get("hidden").kind() == "array" {
+        for key in settings.rows("preferred") { if key.kind() != "string" { return "Invalid preferred tag key" } }
+        for key in settings.rows("hidden") { if key.kind() != "string" { return "Invalid hidden tag key" } }
+        return ""
+    }
+    return textOr(result.text("message"),saving ? "Failed to save tag key settings" : "Failed to load tag keys")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func makeTagKeyRows(names: string[]) Json[] {
+        var rows: Json[] = []
+        for name in names {
+            rows.push(Json { key: name })
+        }
+        return rows
+    }
+
+    func repeatTagChar(ch: string, count: number) string {
+        var out = ""
+        for i := 0; i < count; i++ {
+            out = out + ch
+        }
+        return out
+    }
+
+    func fillTagList(val: string, count: number) string[] {
+        var out: string[] = []
+        for i := 0; i < count; i++ {
+            out.push(val)
+        }
+        return out
+    }
+
+    [test]
+    func tag_key_status_order_and_filtering_use_draft_order() {
+        hidden := ["aws:*", "aws:env"]
+        preferred := ["aws:owner", "team"]
+        assertEq(keyStatus("aws:owner", preferred, hidden), "Preferred")
+        assertEq(keyStatus("aws:env", preferred, hidden), "Hidden")
+        assertEq(keyStatus("aws:cost", preferred, hidden), "Hidden by aws:*")
+        assertEq(keyStatus("AWS:env", preferred, hidden), "Visible")
+
+        assertEq(moveKey(preferred, "team", -1), ["team", "aws:owner"])
+        assertEq(moveKey(preferred, "team", 1), preferred)
+        assertEq(changeKeys(hidden, "aws:*", true), hidden)
+        assertEq(changeKeys(preferred, "team", false), ["aws:owner"])
+
+        keys := makeTagKeyRows(["aws:env", "aws:owner", "AWS:env", "extra", "team"])
+        assertEq(map(matchingKeys(keys, preferred, hidden, "  AWS:  ", "all"), (r: Json) => r.text("key")), ["aws:env", "aws:owner", "AWS:env"])
+        assertEq(map(matchingKeys(keys, preferred, hidden, "  AWS:  ", "preferred"), (r: Json) => r.text("key")), ["aws:owner"])
+        assertEq(map(matchingKeys(keys, preferred, hidden, "  AWS:  ", "visible"), (r: Json) => r.text("key")), ["aws:owner", "AWS:env"])
+        assertEq(map(matchingKeys(keys, preferred, hidden, "  AWS:  ", "hidden"), (r: Json) => r.text("key")), ["aws:env"])
+
+        var manyNames: string[] = []
+        for i := 0; i < 60; i++ {
+            manyNames.push("id-" + i)
+        }
+        many := makeTagKeyRows(manyNames)
+        assertEq(visibleKeyRows(many, false).length, 50)
+        assertEq(visibleKeyRows(many, true).length, 60)
+    }
+
+    [test]
+    func tag_suggestions_pick_six_busiest_visible_namespaces() {
+        var names = [
+            "aws:one", "aws:two", "aws:two", "aws:owner",
+            "aws:sub:id", "aws:sub:team",
+            "private/team", "private/cost",
+            "no-prefix", ":invalid", "trailing:",
+        ]
+        for prefix in ["m", "x", "a", "d", "b", "g", "c"] {
+            names.push(prefix + "/one")
+            names.push(prefix + "/two")
+        }
+        rows := makeTagKeyRows(names)
+        preferred := ["aws:owner"]
+
+        var noHidden: string[] = []
+        s1 := tagSuggestions(rows, preferred, noHidden)
+        assertEq(s1.length, 6)
+        exp1 := ["a/*", "aws:*", "aws:sub:*", "b/*", "c/*", "d/*"]
+        for i, pat := range exp1 {
+            assert(s1[i].equivalent(Json { pattern: pat, keyCount: 2 }))
+        }
+
+        s2 := tagSuggestions(rows, preferred, ["aws:*"])
+        assertEq(s2.length, 6)
+        exp2 := ["a/*", "b/*", "c/*", "d/*", "g/*", "m/*"]
+        for i, pat := range exp2 {
+            assert(s2[i].equivalent(Json { pattern: pat, keyCount: 2 }))
+        }
+
+        s3 := tagSuggestions(rows, preferred, ["private/", "aws:sub:*"])
+        assertEq(s3.length, 6)
+        exp3 := ["a/*", "aws:*", "b/*", "c/*", "d/*", "g/*"]
+        for i, pat := range exp3 {
+            assert(s3[i].equivalent(Json { pattern: pat, keyCount: 2 }))
+        }
+    }
+
+    [test]
+    func tag_key_validation_enforces_wildcard_syntax_and_document_limits() {
+        longKey := repeatTagChar("a", 513)
+        assertEq(patternIssue(""), "Pattern is empty")
+        assertEq(patternIssue(" * "), "A lone * would hide every tag key")
+        assertEq(patternIssue("a*b"), "* is only supported at the end of a pattern")
+        assertEq(patternIssue("a**"), "* is only supported at the end of a pattern")
+        assertEq(patternIssue("valid:*"), "")
+        assertEq(patternIssue("*"), "A lone * would hide every tag key")
+        assertEq(patternIssue(longKey), "Pattern is longer than 512 characters")
+        assertEq(patternIssue("eXaCt"), "")
+
+        var emptyStrs: string[] = []
+        assertEq(tagKeysIssue(emptyStrs, ["*"]), "*: A lone * would hide every tag key")
+        assertEq(tagKeysIssue(["x"], ["x"]), "x is both hidden and preferred")
+        assertEq(tagKeysIssue(["x"], ["x*"]), "")
+        assertEq(tagKeysIssue(["*"], emptyStrs), "*: preferred keys are exact keys, not patterns")
+        assertEq(tagKeysIssue([" "], emptyStrs), "Preferred key is empty")
+        assertEq(tagKeysIssue([longKey], emptyStrs), longKey + ": longer than 512 characters")
+        assertEq(tagKeysIssue(fillTagList("a", 51), emptyStrs), "At most 50 preferred keys")
+        assertEq(tagKeysIssue(emptyStrs, fillTagList("b", 201)), "At most 200 hidden keys")
+
+        settings := Json { preferred: emptyStrs, hidden: emptyStrs }
+        var emptyRows: Json[] = []
+        assertEq(tagResponseIssue(Json { keys: emptyRows, settings }, false), "")
+        assertEq(tagResponseIssue(settings, true), "")
+        assertEq(tagResponseIssue(Json { "error": "Access denied" }, true), "Access denied")
+        assertContains(tagResponseIssue(Json { settings }, false), "Failed to load")
+        assertContains(tagResponseIssue(Json { preferred: [123], hidden: emptyStrs }, true), "Invalid")
+    }
+}

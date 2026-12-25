@@ -1,0 +1,86 @@
+import { metricLayout } from "../charts/metric"
+import { jsonField, jsonSubArray } from "std/json"
+import { systemLocale } from "std/intl"
+import { round, max, min, parseNumber } from "std/math"
+import { sleep } from "std/time"
+
+func nearestPoint(count: number, x: number, width: number, left: number) number {
+    if count <= 1 { return count - 1 }
+    return max(0,min(count - 1,round((x * width - left) * (count - 1) / (width - left - 4))))
+}
+
+export func MetricChart(node: string) {
+    var width = 0
+    var active = -1
+    var current = ""
+    var plot = ""
+    var request = 0
+    context := "" + width + "/" + node
+    if current != context && width > 0 {
+        request = request + 1
+        generation := request
+        current = context
+        active = -1
+        source := node
+        measured := width
+        spawn (() => {
+            sleep(80)
+            if request != generation { return }
+            result := metricLayout(source,measured,systemLocale())
+            if request == generation { plot = result }
+        })()
+    }
+    title := jsonField(node,"title")
+    rangeLabel := jsonField(node,"timeRangeLabel")
+    summary := jsonField(plot,"summary")
+    left := parseNumber(jsonField(plot,"left"))
+    size := parseNumber(jsonField(plot,"width"))
+    points := jsonSubArray(plot,"points")
+    selected := active >= 0 && active < points.length ? points[active] : ""
+    tickX := selected == "" ? 0 : parseNumber(jsonField(selected,"x"))
+    return (
+        <div class="flex flex-col w-full min-w-0">
+            {title != "" ? (<span class="text-sm font-medium text-on-surface-secondary mb-2">{title}</span>) : null}
+            <div class="w-full h-64 relative" role="img" tabIndex={0} ariaLabel={summary == "" ? title : summary}
+                onResize={(w: number, h: number) => { if w > 0 && width != round(w) { width = round(w) } }}
+                onHover={(inside: bool) => { if !inside { active = -1 } }}
+                onHoverPos={(x: number, y: number) => { if points.length > 0 { active = nearestPoint(points.length,x,size,left) } }}
+                onBlur={() => { active = -1 }}
+                onKeyDown={(key: string) => {
+                    if points.length > 0 {
+                        if key == "home" { active = 0 }
+                        if key == "end" { active = points.length - 1 }
+                        if key == "left" { active = active < 0 ? points.length - 1 : max(0,active - 1) }
+                        if key == "right" { active = min(points.length - 1,active + 1) }
+                        if key == "escape" { active = -1 }
+                    }
+                }}>
+                {plot == "{}" ? (<span role="alert" class="text-xs text-on-surface-muted">Could not load this chart.</span>) : plot != "" ? (
+                    <div class="relative size-full">
+                        <icon svg={jsonField(plot,"svg")} class="w-full h-64" />
+                        {jsonSubArray(plot,"labels").map((tick) => (
+                            <div class="absolute left-0 flex justify-end" pixelTop={parseNumber(jsonField(tick,"y")) - 7} pixelWidth={left - 8}>
+                                <span class="text-[11px] text-on-surface-tertiary">{jsonField(tick,"text")}</span>
+                            </div>
+                        ))}
+                        {jsonSubArray(plot,"axis").map((tick) => (
+                            <div class="absolute flex justify-center" pixelTop={228} pixelLeft={min(size - 50,max(0,parseNumber(jsonField(tick,"x")) - 25))} pixelWidth={50}>
+                                <span class="text-[11px] text-on-surface-tertiary">{jsonField(tick,"text")}</span>
+                            </div>
+                        ))}
+                        {selected != "" ? (
+                            <div class="absolute inset-0">
+                                <div class="absolute top-1 bg-border-strong" pixelLeft={tickX} pixelHeight={222} pixelWidth={1} />
+                                <div class="absolute top-8 rounded-lg border border-border-strong bg-surface-raised p-2 flex flex-col gap-1 shadow-lg" role="status" pixelLeft={max(0,min(size - 192,tickX > size - 204 ? tickX - 204 : tickX + 12))} pixelWidth={192}>
+                                    <span class="text-xs text-on-surface-muted">{jsonField(selected,"time")}</span>
+                                    {jsonSubArray(selected,"values").map((line) => (<span class="text-xs text-on-surface whitespace-normal">{jsonField("{\"v\":" + line + "}","v")}</span>))}
+                                </div>
+                            </div>
+                        ) : null}
+                    </div>
+                ) : null}
+            </div>
+            {rangeLabel != "" ? (<span class="text-xs text-on-surface-faint mt-1 text-right">{rangeLabel}</span>) : null}
+        </div>
+    )
+}

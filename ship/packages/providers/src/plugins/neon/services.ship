@@ -1,0 +1,1171 @@
+import { Bytes } from "std/bytes"
+import { jsonValue } from "std/json"
+import { endsWith, join, len, startsWith, substring } from "std/str"
+import { Dict } from "std/collections"
+import {
+    formatBytes,
+    listTruncatedError,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    BudgetWaiter,
+    SharedEntry,
+    branchUnread,
+    budgetHasRoom,
+    budgetRequest,
+    hasStringFields,
+    isNotEnabled,
+    isPermissionRefused,
+    isServiceUnavailable,
+    makeBudgetWaiters,
+    makeSharedReads,
+    makeUnboundedBudgetNums,
+    neonRawRequest,
+    reportUnreadParts,
+    requireValidRows,
+    resourceId,
+    rotationStart,
+    runBranches,
+    runProjectsToReadChildrenOf,
+    uploadPresignedBytes
+} from "./api"
+
+// ============================================================================
+// Snapshots
+// ============================================================================
+
+func snapshotRequiredFields() string[] {
+    return ["id", "name", "created_at"]
+}
+
+export func buildSnapshotResource(accountId: string, projectId: string, snap: Json) Json {
+    snapId := snap.text("id")
+    extId := projectId + "/" + snapId
+    var sizeStr = ""
+    if snap.get("full_size").kind() == "number" {
+        sizeStr = formatBytes(snap.num("full_size"))
+    } else if snap.get("diff_size").kind() == "number" {
+        sizeStr = formatBytes(snap.num("diff_size"))
+    }
+    sourceBranchId := snap.text("source_branch_id")
+    createdAt := snap.text("created_at")
+
+    var item = Json {
+        id: resourceId(accountId, "neon-snapshot", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-snapshot",
+        accountId,
+        displayName: snap.text("name"),
+        fields: Json {
+            name: snap.text("name"),
+            projectId,
+            sourceBranchId,
+            manual: snap.flag("manual"),
+            size: sizeStr,
+            lsn: snap.text("lsn"),
+            timestamp: snap.text("timestamp"),
+            createdAt,
+            expiresAt: snap.text("expires_at")
+        },
+        resolvedOutputs: Json { snapshotId: snapId, projectId },
+        secretStates: [],
+        externalId: extId,
+        createdAt,
+        updatedAt: createdAt
+    }
+    if sourceBranchId != "" {
+        item = item.set("parentResourceId", jsonValue(resourceId(accountId, "neon-branch", projectId + "/" + sourceBranchId)))
+    }
+    return item
+}
+
+export func listAllSnapshots(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    projRes := runProjectsToReadChildrenOf(apiKey, httpService, nums, waiters, shared, runCfg)
+    if !projRes.flag("ok") { return projRes }
+    projects := projRes.rows("items")
+    start := rotationStart(projects.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < projects.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < projects.length {
+        idx := (start + k) % projects.length
+        pid := projects[idx].text("id")
+        unreadPart := Json { idPrefixes: [resourceId(accountId, "neon-snapshot", pid + "/")] }
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/snapshots"
+        logPath := "/projects/" + pid + "/snapshots"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireValidRows(res.get("body"), logPath, "snapshots", snapshotRequiredFields())
+            if !checked.flag("ok") { return checked }
+            var mapped: Json[] = []
+            for snap in checked.rows("items") {
+                mapped.push(buildSnapshotResource(accountId, pid, snap))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(unreadPart)
+        } else if !isNotEnabled(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if projects.length > 0 && refused == projects.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+export func createSnapshot(
+    apiKey: string,
+    httpService: HttpHostServices,
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    name: string
+) Json {
+    var q = Json {}
+    if name != "" { q = q.set("name", jsonValue(name)) }
+    path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/snapshot"
+    res := neonRawRequest(apiKey, httpService, "POST", path, q, jsonValue(null))
+    if !res.flag("ok") { return res }
+    snap := res.get("body").get("snapshot")
+    if !hasStringFields(snap, snapshotRequiredFields()) {
+        return Json {
+            ok: false,
+            error: "Neon plugin: createSnapshot did not return a snapshot; the API response shape has changed."
+        }
+    }
+    return Json { ok: true, item: buildSnapshotResource(accountId, projectId, snap) }
+}
+
+export func restoreSnapshot(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    snapshotId: string
+) Json {
+    path := "/projects/" + pathEncode(projectId) + "/snapshots/" + pathEncode(snapshotId) + "/restore"
+    return neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json { finalize_restore: false })
+}
+
+// ============================================================================
+// Object Storage (Buckets, Objects, Credentials)
+// ============================================================================
+
+export func fetchBranchStorage(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string
+) Json {
+    path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/storage"
+    res := neonRawRequest(apiKey, httpService, "GET", path, Json {}, jsonValue(null))
+    if !res.flag("ok") {
+        if isServiceUnavailable(res) { return Json { ok: true, found: false } }
+        return res
+    }
+    body := res.get("body")
+    return Json {
+        ok: true,
+        found: true,
+        storage: Json {
+            s3Endpoint: body.text("s3_endpoint"),
+            region: body.text("region")
+        }
+    }
+}
+
+export func buildBucketResource(
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    bucket: Json,
+    storage: Json
+) Json {
+    name := bucket.text("name")
+    extId := projectId + "/" + branchId + "/" + name
+    region := storage.kind() == "object" ? storage.text("region") : ""
+    s3Endpoint := storage.kind() == "object" ? storage.text("s3Endpoint") : ""
+    createdAt := bucket.text("created_at")
+
+    return Json {
+        id: resourceId(accountId, "neon-bucket", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-bucket",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            accessLevel: bucket.text("access_level"),
+            projectId,
+            branchId,
+            region,
+            createdAt
+        },
+        resolvedOutputs: Json {
+            bucketName: name,
+            s3Endpoint,
+            region
+        },
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-branch", projectId + "/" + branchId),
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func listAllBuckets(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string,
+    bucketLocations: Dict<Json>
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        storagePath := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/storage"
+        sRes := budgetRequest(apiKey, httpService, nums, waiters, "GET", storagePath, Json {}, jsonValue(null))
+        if !sRes.flag("ok") {
+            if isPermissionRefused(sRes) {
+                refused = refused + 1
+                if refusal.kind() == "null" { refusal = sRes }
+                unreadParts.push(unreadPart)
+            } else if !isNotEnabled(sRes) {
+                return sRes
+            }
+            k = k + 1
+            continue
+        }
+        sBody := sRes.get("body")
+        storage := Json { s3Endpoint: sBody.text("s3_endpoint"), region: sBody.text("region") }
+
+        bucketsPath := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/buckets"
+        logPath := "/projects/" + pid + "/branches/" + bid + "/buckets"
+        bRes := budgetRequest(apiKey, httpService, nums, waiters, "GET", bucketsPath, Json {}, jsonValue(null))
+        if !bRes.flag("ok") {
+            if isPermissionRefused(bRes) {
+                refused = refused + 1
+                if refusal.kind() == "null" { refusal = bRes }
+                unreadParts.push(unreadPart)
+            } else if !isNotEnabled(bRes) {
+                return bRes
+            }
+            k = k + 1
+            continue
+        }
+        checked := requireListPage(bRes.get("body"), "Neon", logPath, "buckets")
+        if !checked.flag("ok") { return checked }
+        var mapped: Json[] = []
+        for bucket in checked.rows("items") {
+            bucketLocations.put(bucket.text("name"), Json { projectId: pid, branchId: bid })
+            mapped.push(buildBucketResource(accountId, pid, bid, bucket, storage))
+        }
+        slotsOut[idx] = mapped
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+export func locateBucket(
+    apiKey: string,
+    httpService: HttpHostServices,
+    bucketLocations: Dict<Json>,
+    bucketName: string
+) Json {
+    if bucketLocations.has(bucketName) {
+        return Json { ok: true, ref: bucketLocations.getOr(bucketName, Json {}) }
+    }
+    nums := makeUnboundedBudgetNums()
+    waiters := makeBudgetWaiters()
+    shared := makeSharedReads()
+    listRes := listAllBuckets(apiKey, httpService, nums, waiters, shared, Json {}, "", bucketLocations)
+    if !listRes.flag("ok") { return listRes }
+    if bucketLocations.has(bucketName) {
+        return Json { ok: true, ref: bucketLocations.getOr(bucketName, Json {}) }
+    }
+    return Json { ok: false, error: "Neon plugin: bucket \"" + bucketName + "\" not found on any branch" }
+}
+
+func trimPrefix(key: string, prefix: string) string {
+    if prefix != "" && startsWith(key, prefix) {
+        return substring(key, len(prefix), len(key))
+    }
+    return key
+}
+
+func trimTrailingSlash(s: string) string {
+    if endsWith(s, "/") {
+        return substring(s, 0, len(s) - 1)
+    }
+    return s
+}
+
+export func listBucketObjects(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string,
+    bucketName: string,
+    prefix: string
+) Json {
+    path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/buckets/" + pathEncode(bucketName) + "/objects"
+    logPath := "/projects/" + projectId + "/branches/" + branchId + "/buckets/" + bucketName + "/objects"
+    var results: Json[] = []
+    var cursor = ""
+    var page = 0
+
+    for page < 1000 {
+        var q = Json { prefix, delimiter: "/" }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := neonRawRequest(apiKey, httpService, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+
+        foldersCheck := requireListPage(body, "Neon", logPath, "folders")
+        if !foldersCheck.flag("ok") { return foldersCheck }
+        for folderNode in foldersCheck.rows("items") {
+            folder := folderNode.asText()
+            results.push(Json {
+                key: folder,
+                name: trimTrailingSlash(trimPrefix(folder, prefix)),
+                size: 0,
+                lastModified: "",
+                isDirectory: true
+            })
+        }
+
+        objectsCheck := requireListPage(body, "Neon", logPath, "objects")
+        if !objectsCheck.flag("ok") { return objectsCheck }
+        for obj in objectsCheck.rows("items") {
+            objKey := obj.text("key")
+            if objKey == prefix { continue }
+            results.push(Json {
+                key: objKey,
+                name: trimPrefix(objKey, prefix),
+                size: obj.num("size"),
+                lastModified: obj.text("last_modified"),
+                isDirectory: false
+            })
+        }
+
+        nextCursor := body.text("next_cursor")
+        if nextCursor == "" {
+            return Json { ok: true, items: results }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+
+    errVal := listTruncatedError("Neon", logPath, results.length, 1000, 0)
+    return Json { ok: false, error: errVal.errorMessage() }
+}
+
+export func uploadBucketObject(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string,
+    bucketName: string,
+    key: string,
+    bodyBytes: Bytes,
+    contentType: string
+) Json {
+    var reqBody = Json { operation: "upload" }
+    if contentType != "" {
+        reqBody = reqBody.set("content_type", jsonValue(contentType))
+    }
+    path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/buckets/" + pathEncode(bucketName) + "/objects/" + pathEncode(key) + "/presign"
+    res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, reqBody)
+    if !res.flag("ok") { return res }
+    presigned := res.get("body")
+    method := presigned.text("method") != "" ? presigned.text("method") : "PUT"
+    return uploadPresignedBytes(
+        httpService,
+        presigned.text("url"),
+        method,
+        presigned.get("headers"),
+        bodyBytes,
+        key
+    )
+}
+
+export func deleteBucketObject(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string,
+    bucketName: string,
+    key: string
+) Json {
+    base := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/buckets/" + pathEncode(bucketName)
+    if endsWith(key, "/") {
+        return neonRawRequest(apiKey, httpService, "DELETE", base + "/objects-by-prefix", Json { prefix: key }, jsonValue(null))
+    }
+    return neonRawRequest(apiKey, httpService, "DELETE", base + "/objects/" + pathEncode(key), Json {}, jsonValue(null))
+}
+
+export func buildCredentialResource(
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    cred: Json
+) Json {
+    tokenId := cred.text("token_id")
+    tokenIdShort := cred.text("token_id_short")
+    name := cred.text("name")
+    extId := projectId + "/" + branchId + "/" + tokenId
+    var scopes: string[] = []
+    for s in cred.rows("scopes") { scopes.push(s.asText()) }
+    createdAt := cred.text("created_at")
+
+    return Json {
+        id: resourceId(accountId, "neon-credential", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-credential",
+        accountId,
+        displayName: name != "" ? name : tokenIdShort,
+        fields: Json {
+            name,
+            tokenIdShort,
+            scopes: join(scopes, ", "),
+            projectId,
+            branchId,
+            createdAt,
+            lastUsedAt: cred.text("last_used_at"),
+            expiresAt: cred.text("expires_at")
+        },
+        resolvedOutputs: Json { tokenId },
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-branch", projectId + "/" + branchId),
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func listAllCredentials(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/credentials"
+        logPath := "/projects/" + pid + "/branches/" + bid + "/credentials"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireListPage(res.get("body"), "Neon", logPath, "credentials")
+            if !checked.flag("ok") { return checked }
+            var mapped: Json[] = []
+            for cred in checked.rows("items") {
+                if cred.text("revoked_at") != "" { continue }
+                mapped.push(buildCredentialResource(accountId, pid, bid, cred))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(unreadPart)
+        } else if !isNotEnabled(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+// ============================================================================
+// Functions & AI Gateway
+// ============================================================================
+
+func functionRequiredFields() string[] {
+    return ["id", "slug", "name", "invocation_url", "created_at"]
+}
+
+func buildFunctionResource(accountId: string, projectId: string, branchId: string, fn: Json) Json {
+    slug := fn.text("slug")
+    name := fn.text("name")
+    extId := projectId + "/" + branchId + "/" + slug
+    curDep := fn.get("current_deployment")
+    deployment := curDep.kind() == "object" ? curDep : fn.get("active_deployment")
+    createdAt := fn.text("created_at")
+
+    return Json {
+        id: resourceId(accountId, "neon-function", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-function",
+        accountId,
+        displayName: name != "" ? name : slug,
+        fields: Json {
+            name,
+            slug,
+            projectId,
+            branchId,
+            invocationUrl: fn.text("invocation_url"),
+            deploymentStatus: deployment.kind() == "object" ? deployment.text("status") : "",
+            runtime: deployment.kind() == "object" ? deployment.text("runtime") : "",
+            createdAt
+        },
+        resolvedOutputs: Json {
+            invocationUrl: fn.text("invocation_url"),
+            functionId: fn.text("id")
+        },
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-branch", projectId + "/" + branchId),
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func listFunctionsOfBranch(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    projectId: string,
+    branchId: string
+) Json {
+    path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/functions"
+    logPath := "/projects/" + projectId + "/branches/" + branchId + "/functions"
+    var results: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < 100 {
+        var q = Json { limit: 1000 }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireValidRows(body, logPath, "functions", functionRequiredFields())
+        if !checked.flag("ok") { return checked }
+        rows := checked.rows("items")
+        for row in rows { results.push(row) }
+        nextCursor := body.get("pagination").text("next")
+        if nextCursor == "" || rows.length == 0 {
+            return Json { ok: true, items: results }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    errVal := listTruncatedError("Neon", logPath, results.length, 100, 0)
+    return Json { ok: false, status: 0, error: errVal.errorMessage() }
+}
+
+export func listAllFunctions(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        fRes := listFunctionsOfBranch(apiKey, httpService, nums, waiters, pid, bid)
+        if fRes.flag("ok") {
+            var mapped: Json[] = []
+            for fn in fRes.rows("items") {
+                mapped.push(buildFunctionResource(accountId, pid, bid, fn))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(fRes) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = fRes }
+            unreadParts.push(unreadPart)
+        } else if !isNotEnabled(fRes) {
+            return fRes
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+func buildAiGatewayResource(accountId: string, projectId: string, branchId: string, baseUrl: string) Json {
+    extId := projectId + "/" + branchId
+    return Json {
+        id: resourceId(accountId, "neon-ai-gateway", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-ai-gateway",
+        accountId,
+        displayName: "AI Gateway",
+        fields: Json {
+            baseUrl,
+            projectId,
+            branchId
+        },
+        resolvedOutputs: Json { baseUrl },
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-branch", extId),
+        createdAt: "",
+        updatedAt: ""
+    }
+}
+
+export func listAllAiGateways(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/ai_gateway"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            body := res.get("body")
+            if body.flag("enabled") {
+                slotsOut[idx] = [buildAiGatewayResource(accountId, pid, bid, body.text("base_url"))]
+            }
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(unreadPart)
+        } else if !isNotEnabled(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+// ============================================================================
+// Neon Auth (Integration, OAuth Providers, Trusted Domains)
+// ============================================================================
+
+export func fetchAuthSnapshot(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string
+) Json {
+    base := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId)
+    intRes := neonRawRequest(apiKey, httpService, "GET", base + "/auth", Json {}, jsonValue(null))
+    if !intRes.flag("ok") {
+        if isServiceUnavailable(intRes) { return Json { ok: true, found: false } }
+        return intRes
+    }
+    var plugins = jsonValue(null)
+    plRes := neonRawRequest(apiKey, httpService, "GET", base + "/auth/plugins", Json {}, jsonValue(null))
+    if plRes.flag("ok") {
+        plugins = plRes.get("body")
+    } else if !isServiceUnavailable(plRes) {
+        return plRes
+    }
+    return Json {
+        ok: true,
+        found: true,
+        snapshot: Json { integration: intRes.get("body"), plugins }
+    }
+}
+
+export func buildAuthResource(
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    snapshot: Json
+) Json {
+    extId := projectId + "/" + branchId
+    integration := snapshot.get("integration")
+    plugins := snapshot.get("plugins")
+    name := integration.text("name")
+    createdAt := integration.text("created_at")
+    jwksUrl := integration.text("jwks_url")
+    baseUrl := integration.text("base_url")
+    emailEnabled := plugins.kind() == "object" && plugins.get("email_and_password").flag("enabled")
+    allowLocalhost := plugins.kind() == "object" && plugins.flag("allow_localhost")
+
+    return Json {
+        id: resourceId(accountId, "neon-auth", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-auth",
+        accountId,
+        displayName: name != "" ? name : "Auth",
+        fields: Json {
+            authProvider: integration.text("auth_provider"),
+            projectId,
+            branchId,
+            databaseName: integration.text("db_name"),
+            jwksUrl,
+            baseUrl,
+            emailAndPassword: emailEnabled,
+            allowLocalhost,
+            createdAt
+        },
+        resolvedOutputs: Json {
+            jwksUrl,
+            baseUrl,
+            projectId,
+            branchId
+        },
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-branch", extId),
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func listAllAuth(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        base := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid)
+        intRes := budgetRequest(apiKey, httpService, nums, waiters, "GET", base + "/auth", Json {}, jsonValue(null))
+        if !intRes.flag("ok") {
+            if isPermissionRefused(intRes) {
+                refused = refused + 1
+                if refusal.kind() == "null" { refusal = intRes }
+                unreadParts.push(unreadPart)
+            } else if !isNotEnabled(intRes) {
+                return intRes
+            }
+            k = k + 1
+            continue
+        }
+        var plugins = jsonValue(null)
+        plRes := budgetRequest(apiKey, httpService, nums, waiters, "GET", base + "/auth/plugins", Json {}, jsonValue(null))
+        if plRes.flag("ok") {
+            plugins = plRes.get("body")
+        } else if !isServiceUnavailable(plRes) {
+            return plRes
+        }
+        snap := Json { integration: intRes.get("body"), plugins }
+        slotsOut[idx] = [buildAuthResource(accountId, pid, bid, snap)]
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+export func buildOauthProviderResource(
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    provider: Json
+) Json {
+    providerId := provider.text("id")
+    extId := projectId + "/" + branchId + "/" + providerId
+    return Json {
+        id: resourceId(accountId, "neon-auth-oauth-provider", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-auth-oauth-provider",
+        accountId,
+        displayName: providerId,
+        fields: Json {
+            providerId,
+            "type": provider.text("type"),
+            clientId: provider.text("client_id"),
+            projectId,
+            branchId
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-auth", projectId + "/" + branchId),
+        createdAt: "",
+        updatedAt: ""
+    }
+}
+
+export func listAllOauthProviders(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/auth/oauth_providers"
+        logPath := "/projects/" + pid + "/branches/" + bid + "/auth/oauth_providers"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireListPage(res.get("body"), "Neon", logPath, "providers")
+            if !checked.flag("ok") { return checked }
+            var mapped: Json[] = []
+            for prov in checked.rows("items") {
+                mapped.push(buildOauthProviderResource(accountId, pid, bid, prov))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(unreadPart)
+        } else if !isNotEnabled(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+export func buildDomainResource(
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    entry: Json
+) Json {
+    domain := entry.text("domain")
+    extId := projectId + "/" + branchId + "/" + domain
+    return Json {
+        id: resourceId(accountId, "neon-auth-domain", extId),
+        pluginId: "neon",
+        resourceTypeId: "neon-auth-domain",
+        accountId,
+        displayName: domain,
+        fields: Json {
+            domain,
+            authProvider: entry.text("auth_provider"),
+            projectId,
+            branchId
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: resourceId(accountId, "neon-auth", projectId + "/" + branchId),
+        createdAt: "",
+        updatedAt: ""
+    }
+}
+
+export func listAllAuthDomains(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        unreadPart := branchUnread(accountId, pid, bid)
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/auth/domains"
+        logPath := "/projects/" + pid + "/branches/" + bid + "/auth/domains"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireListPage(res.get("body"), "Neon", logPath, "domains")
+            if !checked.flag("ok") { return checked }
+            var mapped: Json[] = []
+            for entry in checked.rows("items") {
+                mapped.push(buildDomainResource(accountId, pid, bid, entry))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(unreadPart)
+        } else if !isNotEnabled(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}

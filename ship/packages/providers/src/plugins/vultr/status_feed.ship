@@ -1,0 +1,120 @@
+import { readJson, jsonValue } from "std/json"
+import { trim, toLower, contains, words, join } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { dict, Dict, sorted, compareText, includes } from "std/collections"
+
+export func impactOf(subject: string) string {
+    s := toLower(subject)
+    if contains(s, "maintenance") { return "maintenance" }
+    if contains(s, "partial") || contains(s, "degraded") || contains(s, "latency") { return "minor" }
+    if contains(s, "outage") || contains(s, "down") { return "major" }
+    return "minor"
+}
+
+func stateOf(status: string) string {
+    s := toLower(status)
+    if s == "ongoing" || s == "" || s == "scheduled" || s == "in_progress" {
+        return "investigating"
+    }
+    if s == "monitoring" { return "monitoring" }
+    if s == "identified" { return "identified" }
+    return "resolved"
+}
+
+func isoOrEmpty(raw: string) string {
+    if raw == "" { return "" }
+    t := isoMillis(raw)
+    return finite(t) ? isoFromMillis(t) : ""
+}
+
+func addAlert(byId: Dict<Json>, idOrder: string[], alert: Json, region: string) void {
+    rawId := alert.text("id")
+    id := rawId != "" ? rawId : (region != "" ? region : "global") + ":" + alert.text("subject") + ":" + alert.text("start_date")
+    if byId.has(id) {
+        var existing = byId.getOr(id, Json {})
+        if region != "" {
+            var regions: string[] = []
+            for r in existing.rows("regions") {
+                regions.push(r.asText())
+            }
+            if !includes(regions, region) {
+                regions.push(region)
+                existing = existing.set("regions", jsonValue(regions))
+            }
+            existing = existing.dropKey("providerWide")
+            byId.put(id, existing)
+        }
+        return
+    }
+
+    entries := sorted(alert.rows("entries"), (a: Json, b: Json) => compareText(a.text("updated_at"), b.text("updated_at")))
+    hasLast := entries.length > 0
+    last := hasLast ? entries[entries.length - 1] : Json {}
+    state := stateOf(alert.text("status"))
+    trimmedSubject := trim(alert.text("subject"))
+    title := trimmedSubject != "" ? trimmedSubject : "Vultr service alert"
+    lastEntryIso := hasLast ? isoOrEmpty(last.text("updated_at")) : ""
+    lastUpdateAt := lastEntryIso != "" ? lastEntryIso : isoOrEmpty(alert.text("updated_at"))
+    startedIso := isoOrEmpty(alert.text("start_date"))
+    startedAt := startedIso != "" ? startedIso : "1970-01-01T00:00:00.000Z"
+    var regions: string[] = []
+    if region != "" { regions.push(region) }
+
+    var incident = Json {
+        externalId: id,
+        title,
+        state,
+        impact: impactOf(title),
+        url: "https://status.vultr.com",
+        startedAt,
+        regions,
+        services: []
+    }
+    if state == "resolved" && lastUpdateAt != "" {
+        incident = incident.set("resolvedAt", jsonValue(lastUpdateAt))
+    }
+    if lastUpdateAt != "" {
+        incident = incident.set("lastUpdateAt", jsonValue(lastUpdateAt))
+    }
+    lastMsg := hasLast ? last.text("message") : ""
+    if lastMsg != "" {
+        incident = incident.set("lastUpdateText", jsonValue(join(words(lastMsg), " ")))
+    }
+    if region == "" {
+        incident = incident.set("providerWide", jsonValue(true))
+    }
+    byId.put(id, incident)
+    idOrder.push(id)
+}
+
+export func parseStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Vultr status feed: not a JSON object" }
+    }
+    byId := dict<Json>()
+    var idOrder: string[] = []
+
+    regionsObj := parsed.get("regions")
+    if regionsObj.kind() == "object" {
+        for region in regionsObj.keys() {
+            info := regionsObj.get(region)
+            if info.kind() == "object" {
+                for alert in info.rows("alerts") {
+                    addAlert(byId, idOrder, alert, region)
+                }
+            }
+        }
+    }
+
+    for alert in parsed.rows("service_alerts") {
+        addAlert(byId, idOrder, alert, alert.text("region"))
+    }
+
+    var incidents: Json[] = []
+    for id in idOrder {
+        incidents.push(byId.getOr(id, Json {}))
+    }
+    return Json { ok: true, incidents }
+}

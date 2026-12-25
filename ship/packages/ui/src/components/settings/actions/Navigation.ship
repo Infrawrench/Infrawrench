@@ -1,0 +1,55 @@
+import { pushPath } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonQuote } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { settingsPath } from "@infrawrench/ship-ui-core/settings"
+import { roleTarget } from "../team/roles"
+import { settingsHost } from "../operations"
+import { Workspace } from "../../../state/Workspace"
+
+export func removeJitPolicy(app: Workspace, dialogScopeKey: string, id: string) {
+    if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" || !hasOrgPermission(app.session.grants,"org:settings:write") { return }
+    app.dialog.instance = uuid()
+    app.dialog.payload = "{\"action\":\"delete-policy\",\"id\":" + jsonQuote(id) + "}"
+    app.dialog.kind = "jit-access"
+}
+
+export func openWorkflows(app: Workspace) {
+    app.nav.route = pushPath("/workflows")
+    app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, "/workflows", "Workflows")
+}
+
+export func notificationView(app: Workspace, view: string) {
+    if app.settings.notificationView == view { app.settings.loaded = "" }
+    app.settings.notificationView = view
+}
+
+export func openTeamChecklist(app: Workspace, scope: string, id: string) {
+    current := settingsHost(app.session.orgId,app.session.token,app.session.revision,app.settings.revision,app.session.grants)
+    if id == "" || current.scope != scope || !hasOrgPermission(app.session.grants,"team:remove") { return }
+    dest := "/offboarding?offboarding=" + encodeUrlComponent(id)
+    app.nav.route = pushPath(dest)
+    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Offboarding")
+}
+
+export func roleDialog(app: Workspace, mode: string, role: string) {
+    if app.team.roleSaving || roleTarget(app.session.grants,mode,role,app.team.roles.roles).text("path") == "" { return }
+    app.team.roleDraft = role
+    app.team.roleIssue = ""
+    app.team.roleMode = mode
+}
+
+export func keyDialog(app: Workspace, dialogScopeKey: string, target: string) {
+    if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+    app.dialog.instance = uuid()
+    app.dialog.payload = target
+    app.dialog.kind = "access-key"
+}
+
+export func selectSection(app: Workspace, sk: string) {
+    dest := settingsPath(sk)
+    app.nav.route = pushPath(dest)
+    app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, "Settings")
+}

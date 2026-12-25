@@ -16,48 +16,20 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** Virtual file names the program is built from. */
-const WORKFLOW_FILE = "workflow.ts";
-const INFRA_FILE = "infra.d.ts";
-
-/** The lib file the workflow is checked against (must exist in the lib dir). */
-const ROOT_LIB = "lib.es2020.d.ts";
+import {
+  checkVirtualWorkflow,
+  ROOT_LIB,
+  type TypecheckWorkflowOptions,
+  type TypecheckResult,
+} from "./typecheck-core.js";
+export type {
+  TypecheckWorkflowOptions,
+  TypecheckResult,
+  WorkflowDiagnostic,
+} from "./typecheck-core.js";
 
 /** Only ever read files matching this out of the resolved lib directory. */
 const LIB_FILE_RE = /^lib\..*\.d\.ts$/;
-
-export interface WorkflowDiagnostic {
-  /** 1-based line in the workflow source. 0 when the position is unknown. */
-  line: number;
-  /** 1-based column. 0 when the position is unknown. */
-  column: number;
-  /** TypeScript diagnostic code, e.g. 2339. */
-  code: number;
-  category: "error" | "warning" | "suggestion" | "message";
-  message: string;
-}
-
-export interface TypecheckResult {
-  diagnostics: WorkflowDiagnostic[];
-  /** True when at least one diagnostic has `category: "error"`. */
-  hasErrors: boolean;
-  /**
-   * True when the TypeScript standard library could not be located, so only
-   * syntax was checked. Callers should surface this: a clean result is much
-   * weaker than a full check.
-   */
-  degraded: boolean;
-}
-
-export interface TypecheckWorkflowOptions {
-  source: string;
-  /** The generated ambient typings (see `generateInfraDts`). */
-  dts: string;
-  /** Override the lib directory (tests); otherwise auto-resolved. */
-  libDir?: string;
-  /** Cap on returned diagnostics. Default 50. */
-  limit?: number;
-}
 
 let cachedLibDir: string | null | undefined;
 
@@ -101,19 +73,6 @@ export function resolveTsLibDir(): string | null {
   return cachedLibDir;
 }
 
-function categoryOf(category: ts.DiagnosticCategory): WorkflowDiagnostic["category"] {
-  switch (category) {
-    case ts.DiagnosticCategory.Error:
-      return "error";
-    case ts.DiagnosticCategory.Warning:
-      return "warning";
-    case ts.DiagnosticCategory.Suggestion:
-      return "suggestion";
-    default:
-      return "message";
-  }
-}
-
 /**
  * Type-check a workflow body. Returns editor-equivalent diagnostics positioned
  * against the *original* source (1-based line/column).
@@ -123,18 +82,6 @@ export function typecheckWorkflow(opts: TypecheckWorkflowOptions): TypecheckResu
   // missing install does, never silently pass off a lib-less check as a real one.
   const override = opts.libDir;
   const libDir = override ? (hasStandardLib(override) ? override : null) : resolveTsLibDir();
-  const limit = opts.limit ?? 50;
-
-  // The sandbox evaluates the body as a module (see `buildProgram`), which is
-  // what makes top-level `await` legal. Appending the marker rather than
-  // prepending it keeps every original line number intact.
-  const source = `${opts.source}\nexport {};\n`;
-
-  const virtual = new Map<string, string>([
-    [INFRA_FILE, opts.dts],
-    [WORKFLOW_FILE, source],
-  ]);
-
   const readLib = (fileName: string): string | undefined => {
     if (!libDir) return undefined;
     if (dirname(fileName) !== libDir || !LIB_FILE_RE.test(basename(fileName))) return undefined;
@@ -145,71 +92,5 @@ export function typecheckWorkflow(opts: TypecheckWorkflowOptions): TypecheckResu
     }
   };
 
-  const readFile = (fileName: string): string | undefined =>
-    virtual.get(fileName) ?? readLib(fileName);
-
-  const host: ts.CompilerHost = {
-    fileExists: (fileName) => readFile(fileName) !== undefined,
-    readFile,
-    getSourceFile: (fileName, languageVersion) => {
-      const text = readFile(fileName);
-      return text === undefined
-        ? undefined
-        : ts.createSourceFile(fileName, text, languageVersion, true);
-    },
-    getDefaultLibFileName: () => (libDir ? join(libDir, ROOT_LIB) : ROOT_LIB),
-    getDefaultLibLocation: () => libDir ?? "",
-    writeFile: () => {},
-    getCurrentDirectory: () => "/",
-    getCanonicalFileName: (fileName) => fileName,
-    useCaseSensitiveFileNames: () => true,
-    getNewLine: () => "\n",
-  };
-
-  const program = ts.createProgram({
-    rootNames: [INFRA_FILE, WORKFLOW_FILE],
-    options: {
-      // Mirrors the Monaco editor's options so headless and in-editor
-      // diagnostics agree.
-      target: ts.ScriptTarget.ESNext,
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      lib: [ROOT_LIB],
-      strict: false,
-      noEmit: true,
-      skipLibCheck: true,
-      allowJs: false,
-      types: [],
-      ...(libDir ? {} : { noLib: true }),
-    },
-    host,
-  });
-
-  const sf = program.getSourceFile(WORKFLOW_FILE);
-  const raw = sf
-    ? [
-        ...program.getSyntacticDiagnostics(sf),
-        ...(libDir ? program.getSemanticDiagnostics(sf) : []),
-      ]
-    : [];
-
-  const diagnostics: WorkflowDiagnostic[] = raw.slice(0, limit).map((d) => {
-    const pos =
-      d.file && d.start !== undefined
-        ? d.file.getLineAndCharacterOfPosition(d.start)
-        : { line: -1, character: -1 };
-    return {
-      line: pos.line + 1,
-      column: pos.character + 1,
-      code: d.code,
-      category: categoryOf(d.category),
-      message: ts.flattenDiagnosticMessageText(d.messageText, " "),
-    };
-  });
-
-  return {
-    diagnostics,
-    hasErrors: diagnostics.some((d) => d.category === "error"),
-    degraded: !libDir,
-  };
+  return checkVirtualWorkflow(opts, libDir, readLib, libDir ? join(libDir, ROOT_LIB) : ROOT_LIB);
 }

@@ -1,0 +1,586 @@
+import { jsonValue } from "std/json"
+import { contains, toUpper } from "std/str"
+import { max, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import {
+    formatBytes, joinSubtitle, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { consoleUrl } from "./api"
+import { bootstrapHost } from "./mappers"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func createKafkaKeyCommand() string {
+    return "create-kafka-api-key"
+}
+
+export func createKafkaKeyAction() Json {
+    return Json {
+        label: "+ Create Kafka API key",
+        command: createKafkaKeyCommand(),
+        title: "Create a Kafka API key",
+        description: "Confluent shows a cluster API key's secret only once. Infrawrench creates the key and stores the secret with this account to browse topics and produce records.",
+        submitLabel: "Create key",
+        fields: [
+            Json {
+                key: "owner",
+                label: "Owner",
+                kind: "resource-picker",
+                required: false,
+                associationSources: [
+                    Json {
+                        pluginId: "confluent-cloud",
+                        resourceTypeId: "service-account",
+                        outputKey: "serviceAccountId"
+                    }
+                ],
+                description: "Leave empty to create the key for the owner of this account's Cloud API key, who already has their own access to the cluster. Pick a service account to create the key for it instead."
+            },
+            Json {
+                key: "grantRole",
+                label: "Grant the service account",
+                kind: "select",
+                required: false,
+                defaultValue: "CloudClusterAdmin",
+                showWhen: Json { fieldKey: "owner", fieldValuesNot: [""] },
+                options: [
+                    Json {
+                        id: "CloudClusterAdmin",
+                        label: "CloudClusterAdmin on this cluster (browse, create and delete topics, produce)"
+                    },
+                    Json {
+                        id: "",
+                        label: "Nothing: it already has a role binding or ACLs"
+                    }
+                ],
+                description: "A service account has no access until it is granted some. Creating the role binding needs the account's Cloud API key to belong to an OrganizationAdmin, EnvironmentAdmin or CloudClusterAdmin."
+            }
+        ]
+    }
+}
+
+func valText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    if val.kind() == "number" { return "" + val.asNum() }
+    return val.asText()
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    return Json { key, val, copyable }
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        t := valText(e.get("val"))
+        if t == "" { continue }
+        var item = Json { key: e.text("key"), value: t }
+        if e.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func noteNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { "type": "open-url", url } }
+}
+
+func numOf(v: Json) Json {
+    if v.kind() == "number" && finite(v.asNum()) { return v }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+func bytesText(v: Json) string {
+    n := numOf(v)
+    return n.kind() == "number" ? formatBytes(n.asNum()) : ""
+}
+
+func countText(v: Json) string {
+    n := numOf(v)
+    return n.kind() == "number" ? numberText(n.asNum(), "en-US", "", -1, -1) : ""
+}
+
+export func phaseStatus(phase: string) string {
+    p := toUpper(phase)
+    if p == "PROVISIONED" || p == "READY" || p == "RUNNING" { return "healthy" }
+    if p == "PROVISIONING" || p == "DEPROVISIONING" || p == "PENDING" || p == "PENDING_ACCEPT" { return "provisioning" }
+    if p == "FAILED" { return "error" }
+    if p == "" { return "info" }
+    return "degraded"
+}
+
+export func connectorStatus(state: string) string {
+    if state == "RUNNING" { return "healthy" }
+    if state == "PROVISIONING" { return "provisioning" }
+    if state == "DEGRADED" { return "degraded" }
+    if state == "FAILED" { return "error" }
+    if state == "PAUSED" { return "unknown" }
+    return "info"
+}
+
+func envUrl(env: string) string {
+    return consoleUrl() + "/environments/" + encodeUrlComponent(env) + "/clusters"
+}
+
+func clusterUrl(env: string, cluster: string) string {
+    return consoleUrl() + "/environments/" + encodeUrlComponent(env) + "/clusters/" + encodeUrlComponent(cluster) + "/overview"
+}
+
+export func ckuOptions(availability: string, current: number) number[] {
+    minCku := contains(toUpper(availability), "MULTI") ? 2 : 1
+    maxCku := max(24, current + 4)
+    var out: number[] = []
+    var n = minCku
+    for n <= maxCku {
+        out.push(n)
+        n = n + 1
+    }
+    return out
+}
+
+func resizeAction(r: Json) Json {
+    f := r.get("fields")
+    cType := f.text("clusterType")
+    if cType == "Dedicated" {
+        curJ := numOf(f.get("cku"))
+        current := curJ.kind() == "number" ? curJ.asNum() : 0
+        var opts: Json[] = []
+        for n in ckuOptions(f.text("availability"), current) {
+            unit := n == 1 ? "" : "s"
+            lbl := n == current ? ("" + n + " CKU" + unit + " (current)") : ("" + n + " CKU" + unit)
+            opts.push(Json { id: "" + n, label: lbl })
+        }
+        return Json {
+            kind: "action",
+            label: "Resize",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "resize",
+                title: "Resize Dedicated cluster",
+                fields: [
+                    Json {
+                        key: "cku",
+                        label: "CKUs",
+                        kind: "select",
+                        required: true,
+                        defaultValue: current > 0 ? "" + current : "",
+                        options: opts,
+                        description: "Billing follows the new size from the next hour. Expanding takes a while on large clusters, and Confluent refuses a shrink the cluster's current load or partition count cannot fit into."
+                    }
+                ],
+                submitLabel: "Resize"
+            }
+        }
+    }
+    if cType != "" {
+        curJ := numOf(f.get("maxEcku"))
+        current := curJ.kind() == "number" ? curJ.asNum() : 0
+        limit := max(32, current)
+        var opts: Json[] = []
+        var n = 1
+        for n <= limit {
+            opts.push(Json {
+                id: "" + n,
+                label: n == current ? ("" + n + " (current)") : ("" + n)
+            })
+            n = n + 1
+        }
+        return Json {
+            kind: "action",
+            label: "Change eCKU limit",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "resize",
+                title: "Change the eCKU ceiling",
+                description: "The cluster scales automatically up to this many eCKUs and is billed only for what it uses each hour. A lower ceiling caps cost and throughput.",
+                fields: [
+                    Json {
+                        key: "maxEcku",
+                        label: "Max eCKUs",
+                        kind: "select",
+                        required: true,
+                        defaultValue: current > 0 ? "" + current : "",
+                        options: opts
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+func renderEnvironment(r: Json) Json {
+    f := r.get("fields")
+    env := f.text("environmentId")
+    var actions: Json[] = []
+    if env != "" { actions.push(openUrlAction("Open in Confluent Cloud", envUrl(env))) }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Environment", env]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Environment" },
+        sections: [
+            makeSection("Environment", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Environment ID", jsonValue(env), true),
+                    kvEntry("Stream Governance", f.get("streamGovernance"), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderCluster(r: Json) Json {
+    f := r.get("fields")
+    env := f.text("environmentId")
+    id := f.text("clusterId") != "" ? f.text("clusterId") : r.text("externalId")
+    cType := f.text("clusterType")
+    phase := f.text("phase")
+    resize := resizeAction(r)
+
+    var clusterRows: Json[] = [
+        kvEntry("Cluster ID", jsonValue(id), true),
+        kvEntry("Type", jsonValue(cType), false)
+    ]
+    if cType == "Dedicated" {
+        clusterRows.push(kvEntry("CKUs", f.get("cku"), false))
+    } else {
+        clusterRows.push(kvEntry("Max eCKUs", f.get("maxEcku"), false))
+    }
+    clusterRows.push(kvEntry("Availability", f.get("availability"), false))
+    clusterRows.push(kvEntry("Cloud", f.get("cloud"), false))
+    clusterRows.push(kvEntry("Region", f.get("region"), false))
+    envDisplay := f.text("environmentName") != "" ? f.text("environmentName") : env
+    clusterRows.push(kvEntry("Environment", jsonValue(envDisplay), false))
+    clusterRows.push(kvEntry("Network", f.get("networkId"), false))
+    clusterRows.push(kvEntry("Deletion protection", f.get("deletionProtection"), false))
+    clusterRows.push(kvEntry("Created", f.get("createdAt"), false))
+
+    var usageChildren: Json[] = [
+        kvList([
+            kvEntry("Topics", jsonValue(countText(f.get("topics"))), false),
+            kvEntry("Partitions", jsonValue(countText(f.get("partitions"))), false),
+            kvEntry("Retained", jsonValue(bytesText(f.get("retainedBytes"))), false),
+            kvEntry("Produced (7 days)", jsonValue(bytesText(f.get("bytesIn7d"))), false),
+            kvEntry("Consumed (7 days)", jsonValue(bytesText(f.get("bytesOut7d"))), false)
+        ])
+    ]
+    if !f.get("bytesIn7d").exists() || f.get("bytesIn7d").kind() == "null" {
+        usageChildren.push(noteNode("Usage comes from the Metrics API, which needs the MetricsViewer role on the Cloud API key's owner."))
+    }
+
+    var actions: Json[] = []
+    if resize.present() { actions.push(resize) }
+    keyAct := createKafkaKeyAction()
+    actions.push(Json {
+        kind: "action",
+        label: "Create Kafka API key",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command: createKafkaKeyCommand(),
+            title: keyAct.text("title"),
+            description: keyAct.text("description"),
+            fields: keyAct.get("fields"),
+            submitLabel: keyAct.text("submitLabel")
+        }
+    })
+    if env != "" && id != "" {
+        actions.push(openUrlAction("Open in Confluent Cloud", clusterUrl(env, id)))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([cType != "" ? cType + " cluster" : "Kafka cluster", f.text("cloud"), f.text("region")]),
+        status: Json { kind: "status-dot", status: phaseStatus(phase), label: phase != "" ? phase : "Cluster" },
+        sections: [
+            makeSection("Cluster", [kvList(clusterRows)]),
+            makeSection("Endpoints", [
+                kvList([
+                    kvEntry("Bootstrap", jsonValue(bootstrapHost(f.text("bootstrapEndpoint"))), true),
+                    kvEntry("REST", f.get("restEndpoint"), true)
+                ])
+            ]),
+            makeSection("Usage", usageChildren)
+        ],
+        headerActions: actions
+    }
+}
+
+func renderConnector(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    env := f.text("environmentId")
+    cluster := f.text("clusterId")
+
+    var actions: Json[] = []
+    if state == "PAUSED" {
+        actions.push(Json {
+            kind: "action",
+            label: "Resume",
+            action: Json { "type": "plugin-action", actionId: "resume", successMessage: "Connector resumed." }
+        })
+    } else if state != "" && state != "PROVISIONING" {
+        actions.push(Json {
+            kind: "action",
+            label: "Pause",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "pause",
+                confirmMessage: "Pause this connector? It stops moving data until resumed, but its task hours keep billing.",
+                successMessage: "Connector paused."
+            }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Restart",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "restart",
+            confirmMessage: "Restart this connector and its tasks? Processing stops until they are back.",
+            successMessage: "Connector restart requested."
+        }
+    })
+    if env != "" && cluster != "" {
+        actions.push(openUrlAction("Open in Confluent Cloud", clusterUrl(env, cluster)))
+    }
+
+    var sections: Json[] = [
+        makeSection("Connector", [
+            kvList([
+                kvEntry("Connector ID", f.get("connectorId"), true),
+                kvEntry("Connector", f.get("connectorClass"), false),
+                kvEntry("Type", f.get("connectorType"), false),
+                kvEntry("State", jsonValue(state), false),
+                kvEntry("Tasks", f.get("tasks"), false),
+                kvEntry("Failed tasks", f.get("failedTasks"), false),
+                kvEntry("Max tasks", f.get("tasksMax"), false),
+                kvEntry("Kafka cluster", jsonValue(cluster), false),
+                kvEntry("Environment", jsonValue(env), false)
+            ])
+        ]),
+        makeSection("Last 7 days", [
+            kvList([
+                kvEntry("Records in", jsonValue(countText(f.get("recordsIn7d"))), false),
+                kvEntry("Records out", jsonValue(countText(f.get("recordsOut7d"))), false)
+            ])
+        ])
+    ]
+    if f.text("trace") != "" {
+        sections.push(makeSection("Last error", [
+            Json { kind: "text", variant: "mono", content: f.text("trace") }
+        ]))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Connector", f.text("connectorClass"), f.text("connectorType")]),
+        status: Json { kind: "status-dot", status: connectorStatus(state), label: state != "" ? state : "Connector" },
+        sections,
+        headerActions: actions
+    }
+}
+
+func simpleDetail(r: Json, kindLabel: string, rows: Json[], extra: Json[]) Json {
+    f := r.get("fields")
+    phase := f.text("phase") != "" ? f.text("phase") : f.text("state")
+    env := f.text("environmentId")
+    var children: Json[] = [kvList(rows)]
+    for ex in extra { children.push(ex) }
+    var actions: Json[] = []
+    if env != "" { actions.push(openUrlAction("Open in Confluent Cloud", envUrl(env))) }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([kindLabel, f.text("cloud"), f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: phase != "" ? phaseStatus(phase) : "info",
+            label: phase != "" ? phase : kindLabel
+        },
+        sections: [makeSection(kindLabel, children)],
+        headerActions: actions
+    }
+}
+
+export func renderConfluentDetail(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+
+    if rtId == "environment" {
+        schema = renderEnvironment(r)
+    } else if rtId == "kafka-cluster" {
+        schema = renderCluster(r)
+    } else if rtId == "connector" {
+        schema = renderConnector(r)
+    } else if rtId == "flink-compute-pool" {
+        schema = simpleDetail(r, "Flink compute pool", [
+            kvEntry("Compute pool ID", f.get("poolId"), true),
+            kvEntry("Max CFUs", f.get("maxCfu"), false),
+            kvEntry("Current CFUs", f.get("currentCfu"), false),
+            kvEntry("Cloud", f.get("cloud"), false),
+            kvEntry("Region", f.get("region"), false),
+            kvEntry("Default pool", f.get("defaultPool"), false),
+            kvEntry("Environment", f.get("environmentId"), false),
+            kvEntry("Created", f.get("createdAt"), false)
+        ], [])
+    } else if rtId == "ksqldb-cluster" {
+        schema = simpleDetail(r, "ksqlDB cluster", [
+            kvEntry("ksqlDB cluster ID", f.get("ksqlId"), true),
+            kvEntry("CSUs", f.get("csu"), false),
+            kvEntry("Paused", f.get("paused"), false),
+            kvEntry("Kafka cluster", f.get("kafkaClusterId"), false),
+            kvEntry("Endpoint", f.get("endpoint"), true),
+            kvEntry("Storage (GB)", f.get("storageGb"), false),
+            kvEntry("Topic prefix", f.get("topicPrefix"), false),
+            kvEntry("Environment", f.get("environmentId"), false),
+            kvEntry("Created", f.get("createdAt"), false)
+        ], [])
+    } else if rtId == "schema-registry" {
+        schema = simpleDetail(r, "Schema Registry", [
+            kvEntry("Schema Registry ID", f.get("registryId"), true),
+            kvEntry("Package", f.get("package"), false),
+            kvEntry("Endpoint", f.get("endpoint"), true),
+            kvEntry("Private endpoint", f.get("privateEndpoint"), true),
+            kvEntry("Environment", f.get("environmentId"), false)
+        ], [])
+    } else if rtId == "service-account" {
+        schema = Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Service account", f.text("serviceAccountId")]),
+            status: Json { kind: "status-dot", status: "info", label: "Service account" },
+            sections: [
+                makeSection("Service account", [
+                    kvList([
+                        kvEntry("Service account ID", f.get("serviceAccountId"), true),
+                        kvEntry("Description", f.get("description"), false),
+                        kvEntry("Created", f.get("createdAt"), false)
+                    ])
+                ])
+            ]
+        }
+    } else if rtId == "api-key" {
+        scKind := f.text("scopeKind") != "" ? f.text("scopeKind") : f.text("scope")
+        scLabel := f.text("scope") != "" ? f.text("scope") : "API key"
+        schema = Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["API key", scKind]),
+            status: Json { kind: "status-dot", status: "info", label: scLabel },
+            sections: [
+                makeSection("API key", [
+                    kvList([
+                        kvEntry("Key", f.get("keyId"), true),
+                        kvEntry("Description", f.get("description"), false),
+                        kvEntry("Owner", f.get("owner"), false),
+                        kvEntry("Owner type", f.get("ownerKind"), false),
+                        kvEntry("Scope", f.get("scope"), false),
+                        kvEntry("Scope type", f.get("scopeKind"), false),
+                        kvEntry("Environment", f.get("environmentId"), false),
+                        kvEntry("Created", f.get("createdAt"), false)
+                    ]),
+                    noteNode("Confluent never returns a key's secret after creation. Delete a key to revoke it.")
+                ])
+            ]
+        }
+    } else if rtId == "network" {
+        var extra: Json[] = []
+        if f.text("error") != "" { extra.push(noteNode(f.text("error"))) }
+        schema = simpleDetail(r, "Network", [
+            kvEntry("Network ID", f.get("networkId"), true),
+            kvEntry("Connection types", f.get("connectionTypes"), false),
+            kvEntry("CIDR", f.get("cidr"), false),
+            kvEntry("Zones", f.get("zones"), false),
+            kvEntry("DNS domain", f.get("dnsDomain"), true),
+            kvEntry("Idle since", f.get("idleSince"), false),
+            kvEntry("Environment", f.get("environmentId"), false)
+        ], extra)
+    } else if rtId == "network-connection" {
+        var extra: Json[] = []
+        if f.text("error") != "" { extra.push(noteNode(f.text("error"))) }
+        kindLbl := f.text("connectionKind") != "" ? f.text("connectionKind") : "Network connection"
+        schema = simpleDetail(r, kindLbl, [
+            kvEntry("Connection ID", f.get("connectionId"), true),
+            kvEntry("Kind", f.get("connectionKind"), false),
+            kvEntry("Network", f.get("networkId"), false),
+            kvEntry("Environment", f.get("environmentId"), false)
+        ], extra)
+    } else if rtId == "encryption-key" {
+        schema = simpleDetail(r, "Encryption key", [
+            kvEntry("Key ID", f.get("keyId"), true),
+            kvEntry("Provider", f.get("provider"), false),
+            kvEntry("Key", f.get("keyReference"), true),
+            kvEntry("Validation", f.get("validation"), false),
+            kvEntry("Validation region", f.get("validationRegion"), false),
+            kvEntry("Created", f.get("createdAt"), false)
+        ], [])
+    } else {
+        var entries: Json[] = []
+        if f.kind() == "object" {
+            for k in f.keys() { entries.push(kvEntry(k, f.get(k), false)) }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [makeSection("Details", [kvList(entries)])]
+        }
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricsWindowMs())
+}
+
+export func renderConfluentSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    lbl := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+
+    makeItem := (st: string, stLabel: string) => {
+        return Json {
+            id: r.text("id"),
+            label: lbl,
+            status: Json { kind: "status-dot", status: st, label: stLabel }
+        }
+    }
+
+    if rtId == "kafka-cluster" {
+        phase := f.text("phase")
+        cType := f.text("clusterType")
+        sizeLbl := cType == "Dedicated" && f.get("cku").present() ?
+            valText(f.get("cku")) + " CKU" :
+            cType
+        return makeItem(phaseStatus(phase), sizeLbl != "" ? sizeLbl : (phase != "" ? phase : "Cluster"))
+    }
+    if rtId == "connector" {
+        st := f.text("state")
+        return makeItem(connectorStatus(st), st != "" ? st : "Connector")
+    }
+    if rtId == "flink-compute-pool" || rtId == "ksqldb-cluster" || rtId == "schema-registry" ||
+        rtId == "network" || rtId == "network-connection" {
+        phase := f.text("phase")
+        return makeItem(phaseStatus(phase), phase != "" ? phase : (f.text("region") != "" ? f.text("region") : "Ready"))
+    }
+    if rtId == "api-key" {
+        return makeItem("info", f.text("scope") != "" ? f.text("scope") : "API key")
+    }
+    if rtId == "encryption-key" {
+        st := f.text("state")
+        return makeItem(st == "IN_USE" ? "healthy" : "info", st != "" ? st : "Key")
+    }
+    fallback := f.text("environmentId") != "" ? f.text("environmentId") :
+        (f.text("serviceAccountId") != "" ? f.text("serviceAccountId") : rtId)
+    return makeItem("info", fallback)
+}

@@ -1,0 +1,195 @@
+{
+  "id": "prometheus",
+  "egressHosts": [],
+  "displayName": "Prometheus",
+  "description": "Self-hosted Prometheus, or a compatible endpoint (Thanos, Mimir, Cortex, VictoriaMetrics): PromQL queries, scrape targets, rules and alerts, TSDB status and admin tools, and Alertmanager silences and alerts.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#E6522C\"/>\n  <g transform=\"translate(20,20) scale(2.5)\">\n    <path fill=\"#FFFFFF\" d=\"M12 0C5.373 0 0 5.372 0 12c0 6.627 5.373 12 12 12s12-5.373 12-12c0-6.628-5.373-12-12-12zm0 22.46c-1.885 0-3.414-1.26-3.414-2.814h6.828c0 1.553-1.528 2.813-3.414 2.813zm5.64-3.745H6.36v-2.046h11.28v2.046zm-.04-3.098H6.391c-.037-.043-.075-.086-.111-.13-1.155-1.401-1.427-2.133-1.69-2.879-.005-.025 1.4.287 2.395.511 0 0 .513.119 1.262.255-.72-.843-1.147-1.915-1.147-3.01 0-2.406 1.845-4.508 1.18-6.207.648.053 1.34 1.367 1.387 3.422.689-.951.977-2.69.977-3.755 0-1.103.727-2.385 1.454-2.429-.648 1.069.168 1.984.894 4.256.272.854.237 2.29.447 3.201.07-1.892.395-4.652 1.595-5.605-.529 1.2.079 2.702.494 3.424.671 1.164 1.078 2.047 1.078 3.716a4.642 4.642 0 01-1.11 2.996c.792-.149 1.34-.283 1.34-.283l2.573-.502s-.374 1.538-1.81 3.019z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "url",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Prometheus URL",
+      "description": "The server's base URL with its port: http://prometheus.internal:9090, a Thanos Query URL, Mimir or Cortex with its /prometheus prefix, or VictoriaMetrics (:8428, or vmselect's /select/0/prometheus). For a server on a private network, add an SSH tunnel to this account.",
+      "sensitive": false,
+      "placeholder": "http://prometheus.internal:9090"
+    },
+    {
+      "key": "username",
+      "label": "Username",
+      "description": "Only if the server or the proxy in front of it uses basic auth (web.config.yml basic_auth_users, an nginx or Grafana Cloud style gateway).",
+      "sensitive": false,
+      "optional": true
+    },
+    {
+      "key": "password",
+      "label": "Password",
+      "sensitive": true,
+      "optional": true
+    },
+    {
+      "key": "token",
+      "label": "Bearer Token",
+      "description": "Instead of basic auth: a bearer token, sent as Authorization: Bearer.",
+      "sensitive": true,
+      "optional": true,
+      "advanced": true
+    },
+    {
+      "key": "tenantId",
+      "label": "Tenant ID",
+      "description": "Multi-tenant Mimir or Cortex only: sent as X-Scope-OrgID on every request.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "team-a"
+    },
+    {
+      "key": "alertmanagerUrl",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Alertmanager URL",
+      "description": "Optional. Adds silences, notified alerts and receivers: http://alertmanager.internal:9093, or Mimir's /alertmanager. Uses the same credentials.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "http://alertmanager.internal:9093"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "query",
+        "product": "observability",
+        "label": "PromQL queries",
+        "description": "Run instant and range queries for the Query and Metrics tabs.",
+        "requiredPermissions": [
+          {
+            "id": "query",
+            "label": "Read access to /api/v1/query"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "targets",
+        "label": "Targets",
+        "description": "Scrape pools and target health. Thanos, Mimir and VictoriaMetrics may not offer this.",
+        "requiredPermissions": [
+          {
+            "id": "targets",
+            "label": "/api/v1/targets"
+          }
+        ]
+      },
+      {
+        "id": "rules",
+        "label": "Rules and alerts",
+        "description": "Recording and alerting rules and active alerts.",
+        "requiredPermissions": [
+          {
+            "id": "rules",
+            "label": "/api/v1/rules"
+          }
+        ]
+      },
+      {
+        "id": "status",
+        "label": "Server status",
+        "description": "Build and runtime information, TSDB statistics and the loaded configuration.",
+        "requiredPermissions": [
+          {
+            "id": "status",
+            "label": "/api/v1/status/*"
+          }
+        ]
+      },
+      {
+        "id": "alertmanager",
+        "label": "Alertmanager",
+        "description": "Silences, notified alerts and receivers. Needs an Alertmanager URL on the account.",
+        "requiredPermissions": [
+          {
+            "id": "alertmanager",
+            "label": "Alertmanager /api/v2/status"
+          }
+        ]
+      }
+    ]
+  },
+  "businessMetricSource": {
+    "label": "Prometheus metric",
+    "description": "Read a Prometheus series, such as requests served or orders placed, and store one value per day.",
+    "kind": "metric",
+    "readOnly": "enforced",
+    "fields": [
+      {
+        "key": "metric",
+        "label": "Metric",
+        "type": "select",
+        "required": true,
+        "allowCustom": true,
+        "description": "Every metric name the server knows. Counters usually end in _total."
+      },
+      {
+        "key": "matchers",
+        "label": "Label filter",
+        "type": "text",
+        "placeholder": "job=\"api\", status!~\"5..\"",
+        "description": "Optional PromQL label matchers, without the braces."
+      },
+      {
+        "key": "groupBy",
+        "label": "Break down by",
+        "type": "select",
+        "dependsOn": ["metric"],
+        "allowCustom": true,
+        "description": "Optional label. Each value becomes its own label on the metric."
+      },
+      {
+        "key": "mode",
+        "label": "Each day is",
+        "type": "select",
+        "required": true,
+        "defaultValue": "increase",
+        "options": [
+          {
+            "id": "increase",
+            "label": "The increase over the day",
+            "description": "Right for counters (_total)."
+          },
+          {
+            "id": "avg",
+            "label": "The average over the day",
+            "description": "For gauges."
+          },
+          {
+            "id": "max",
+            "label": "The maximum over the day"
+          },
+          {
+            "id": "min",
+            "label": "The minimum over the day"
+          },
+          {
+            "id": "last",
+            "label": "The last value of the day"
+          }
+        ]
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

@@ -1,0 +1,96 @@
+import { replace, len } from "std/str"
+import { sorted } from "std/collections"
+import { jsonValue } from "std/json"
+
+func redactText(text: string, secrets: string[]) string {
+    var result = text
+    for secret in secrets {
+        if secret != "" { result = replace(result,secret,"[REDACTED]") }
+    }
+    return result
+}
+
+func scrub(value: Json, secrets: string[]) Json {
+    if value.kind() == "string" { return jsonValue(redactText(value.asText(),secrets)) }
+    if value.kind() == "array" {
+        var items: Json[] = []
+        for item in value.list() { items.push(scrub(item,secrets)) }
+        return jsonValue(items)
+    }
+    if value.kind() != "object" { return value }
+    var result = Json {}
+    for key in value.keys() {
+        result = result.set(key,scrub(value.get(key),secrets))
+    }
+    return result
+}
+
+// Replace longer secrets first, before shortening messages for display.
+export func publicResult(value: Json, secrets: string[]) Json {
+    if secrets.length == 0 { return value }
+    return scrub(value,sorted(secrets,(a: string,b: string) => len(b) - len(a)))
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { contains } from "std/str"
+
+    [test]
+    func redacts_nested_strings_replacing_longer_secrets_first() {
+        payload := Json {
+            checks: [
+                Json {
+                    message: "fixture-value and fixture-value-extra",
+                    status: "ok"
+                }
+            ]
+        }
+        result := publicResult(payload, ["fixture-value", "fixture-value-extra"])
+        checks := result.rows("checks")
+        assertEq(checks.length, 1)
+        assertJsonEq(checks[0], Json {
+            message: "[REDACTED] and [REDACTED]",
+            status: "ok"
+        })
+        assert(!contains(result.encode(), "fixture-value"))
+    }
+
+    [test]
+    func ignores_empty_secrets_and_returns_unchanged_when_none() {
+        payload := Json { note: "keep public text", count: 42 }
+        var noSecrets: string[] = []
+        assertJsonEq(publicResult(payload, noSecrets), payload)
+
+        mixed := Json { note: "token=abc123 ok" }
+        redacted := publicResult(mixed, ["", "abc123", ""])
+        assertEq(redacted.text("note"), "token=[REDACTED] ok")
+    }
+
+    [test]
+    func scrubs_deeply_nested_arrays_and_preserves_non_strings() {
+        payload := Json {
+            nested: Json {
+                items: [
+                    jsonValue("prefix-secret-key-suffix"),
+                    jsonValue(7),
+                    jsonValue(true),
+                    jsonValue(null),
+                    Json { inner: "secret-key again" }
+                ]
+            },
+            flag: false,
+            total: 99
+        }
+        result := publicResult(payload, ["secret-key"])
+        items := result.get("nested").rows("items")
+        assertEq(items.length, 5)
+        assertEq(items[0].asText(), "prefix-[REDACTED]-suffix")
+        assertEq(items[1].asNum(), 7)
+        assertEq(items[2].asBool(), true)
+        assertEq(items[3].kind(), "null")
+        assertEq(items[4].text("inner"), "[REDACTED] again")
+        assertEq(result.flag("flag"), false)
+        assertEq(result.num("total"), 99)
+    }
+}

@@ -1,0 +1,344 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { max, ceil } from "std/math"
+import { startsWith, toLower, len, substring, join } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import {
+    ciComputeKey,
+    ciJobTag,
+    ciThrowawaySshKey
+} from "@infrawrench/ship-plugin-base"
+import { upcloudGet, upcloudSend, unwrap, unwrapList, strVal } from "./api"
+
+export func ciDefaultMachine() string { return "CLOUDNATIVE-2xCPU-4GB" }
+export func ciDefaultImage() string { return "Ubuntu Server 24.04 LTS" }
+export func ciDefaultRegion() string { return "de-fra1" }
+
+func createdLabel() string { return "iwci-created" }
+func diskGb() number { return 30 }
+
+func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func upcloudCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+func resolveTemplate(cfg: Json, http: HttpHostServices, image: string) Json {
+    if testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", image) {
+        return Json { ok: true, uuid: image }
+    }
+    res := upcloudGet(cfg, http, "/storage/template")
+    if !res.flag("ok") { return res }
+    templates := unwrap(res.get("body"), "storages", "storage")
+    lowerImg := toLower(image)
+    for t in templates {
+        title := strVal(t.get("title"))
+        tType := t.get("template_type")
+        isCloudInit := !tType.present() || strVal(tType) == "cloud-init"
+        if title != "" && startsWith(toLower(title), lowerImg) && isCloudInit {
+            uuid := strVal(t.get("uuid"))
+            if uuid != "" { return Json { ok: true, uuid } }
+        }
+    }
+    return Json { ok: true, uuid: "" }
+}
+
+func labelList(tags: Json, created: string) Json[] {
+    var out: Json[] = []
+    if tags.kind() == "object" {
+        for key in tags.keys() {
+            val := tags.text(key)
+            clipped := len(val) > 255 ? substring(val, 0, 255) : val
+            out.push(Json { key, value: clipped })
+        }
+    }
+    out.push(Json { key: createdLabel(), value: created })
+    return out
+}
+
+func labelsOf(server: Json) Json {
+    var out = Json {}
+    labelsObj := server.get("labels")
+    items := labelsObj.kind() == "object" ? labelsObj.rows("label") : []
+    for lbl in items {
+        k := strVal(lbl.get("key"))
+        if k != "" {
+            out = out.set(k, jsonValue(strVal(lbl.get("value"))))
+        }
+    }
+    return out
+}
+
+export func serverBody(spec: Json, templateUuid: string, created: string) Json {
+    name := upcloudCiMachineName(spec)
+    sshRes := ciThrowawaySshKey(name)
+    if !sshRes.flag("ok") {
+        return Json { ok: false, error: sshRes.text("error") }
+    }
+    rawTitle := spec.text("name")
+    title := len(rawTitle) > 255 ? substring(rawTitle, 0, 255) : rawTitle
+    zone := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    plan := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    return Json {
+        ok: true,
+        body: Json {
+            server: Json {
+                zone,
+                title,
+                hostname: name,
+                plan,
+                metadata: "yes",
+                user_data: ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds")),
+                login_user: Json {
+                    username: "root",
+                    ssh_keys: Json { ssh_key: [sshRes.text("publicKey")] }
+                },
+                password_delivery: "none",
+                simple_backup: "no",
+                labels: Json { label: labelList(spec.get("tags"), created) },
+                storage_devices: Json {
+                    storage_device: [
+                        Json {
+                            action: "clone",
+                            storage: templateUuid,
+                            title: name + "-disk",
+                            size: diskGb()
+                        }
+                    ]
+                },
+                networking: Json {
+                    interfaces: Json {
+                        "interface": [
+                            Json { "type": "public", ip_addresses: Json { ip_address: [Json { family: "IPv4" }] } },
+                            Json { "type": "utility", ip_addresses: Json { ip_address: [Json { family: "IPv4" }] } }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+}
+
+func handleOf(server: Json, zone: string) Json {
+    id := strVal(server.get("uuid"))
+    return Json { id, region: zone, label: "upcloud server " + id + " (" + zone + ")" }
+}
+
+func serversLabelled(cfg: Json, http: HttpHostServices, key: string, value: string) Json {
+    path := key == "" ? "/server" : "/server?label=" + encodeUrlComponent(key + "=" + value)
+    res := upcloudGet(cfg, http, path)
+    if !res.flag("ok") { return res }
+    return unwrapList(res.get("body"), "servers", "server", "/server")
+}
+
+export func upcloudCiPreflight(cfg: Json, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "UpCloud runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    var problems: string[] = []
+
+    accRes := upcloudGet(cfg, http, "/account")
+    if !accRes.flag("ok") {
+        problems.push("UpCloud refused a read of the account: " + accRes.text("error"))
+    }
+    srvRes := upcloudGet(cfg, http, "/server")
+    if !srvRes.flag("ok") {
+        problems.push("UpCloud refused a list of servers: " + srvRes.text("error"))
+    }
+    zoneRes := upcloudGet(cfg, http, "/zone")
+    if zoneRes.flag("ok") {
+        zones := unwrap(zoneRes.get("body"), "zones", "zone")
+        if zones.length > 0 {
+            var hasZone = false
+            for z in zones {
+                if strVal(z.get("id")) == where {
+                    hasZone = true
+                    break
+                }
+            }
+            if !hasZone {
+                problems.push("UpCloud has no zone `" + where + "`. Name one such as de-fra1, fi-hel1 or us-nyc1.")
+            }
+        }
+    }
+    tplRes := resolveTemplate(cfg, http, ciDefaultImage())
+    if tplRes.flag("ok") && tplRes.text("uuid") == "" {
+        problems.push("UpCloud offers no " + ciDefaultImage() + " cloud-init template to this account.")
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: problems.length == 0,
+            missing: [],
+            problems,
+            region: where
+        }
+    }
+}
+
+export func upcloudCiStart(cfg: Json, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "UpCloud runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On UpCloud a GPU comes with the plan: name a GPU plan in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    zone := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    name := upcloudCiMachineName(spec)
+    tags := spec.get("tags")
+    job := tags.kind() == "object" ? tags.text(ciJobTag()) : ""
+
+    if job != "" {
+        exRes := serversLabelled(cfg, http, ciJobTag(), job)
+        if !exRes.flag("ok") { return exRes }
+        for s in exRes.rows("items") {
+            lbls := labelsOf(s)
+            if (lbls.text(ciJobTag()) == job || strVal(s.get("hostname")) == name) && strVal(s.get("uuid")) != "" {
+                sZone := strVal(s.get("zone")) != "" ? strVal(s.get("zone")) : zone
+                return Json { ok: true, handle: handleOf(s, sZone) }
+            }
+        }
+    }
+
+    img := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    tplRes := resolveTemplate(cfg, http, img)
+    if !tplRes.flag("ok") { return tplRes }
+    tplUuid := tplRes.text("uuid")
+    if tplUuid == "" {
+        return Json { ok: false, error: "UpCloud has no cloud-init template `" + img + "`." }
+    }
+
+    created := isoFromMillis(now())
+    bodyRes := serverBody(spec, tplUuid, created)
+    if !bodyRes.flag("ok") { return bodyRes }
+    createRes := upcloudSend(cfg, http, "POST", "/server", bodyRes.get("body"))
+    if !createRes.flag("ok") { return createRes }
+    server := createRes.get("body").get("server")
+    if server.kind() != "object" || strVal(server.get("uuid")) == "" {
+        return Json { ok: false, error: "UpCloud created no server" }
+    }
+    sZone := strVal(server.get("zone")) != "" ? strVal(server.get("zone")) : zone
+    return Json { ok: true, handle: handleOf(server, sZone) }
+}
+
+func getServer(cfg: Json, http: HttpHostServices, uuid: string) Json {
+    res := upcloudGet(cfg, http, "/server/" + encodeUrlComponent(uuid))
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, found: false, server: Json {} }
+        }
+        return res
+    }
+    srv := res.get("body").get("server")
+    if srv.kind() != "object" {
+        return Json { ok: true, found: false, server: Json {} }
+    }
+    return Json { ok: true, found: true, server: srv }
+}
+
+export func upcloudCiStatus(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := getServer(cfg, http, handle.text("id"))
+    if !res.flag("ok") { return res }
+    if !res.flag("found") {
+        return Json { ok: true, status: Json { state: "gone" } }
+    }
+    status := strVal(res.get("server").get("state"))
+    state := status == "maintenance" ? "starting" : (status == "stopped" ? "stopped" : "running")
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+export func upcloudCiTeardownWithDelay(cfg: Json, http: HttpHostServices, handle: Json, delayMs: number) Json {
+    id := handle.text("id")
+    path := "/server/" + encodeUrlComponent(id)
+    srvRes := getServer(cfg, http, id)
+    if !srvRes.flag("ok") { return srvRes }
+    if !srvRes.flag("found") { return Json { ok: true } }
+    var server = srvRes.get("server")
+    var st = strVal(server.get("state"))
+
+    if st == "started" || st == "error" {
+        stopRes := upcloudSend(cfg, http, "POST", path + "/stop", Json { stop_server: Json { stop_type: "hard" } })
+        if !stopRes.flag("ok") {
+            code := stopRes.num("status")
+            if code == 404 { return Json { ok: true } }
+            if code != 409 { return stopRes }
+        }
+    }
+
+    var attemptNum = 0
+    for attemptNum < 12 && st != "stopped" {
+        if delayMs > 0 { sleep(delayMs) }
+        nextRes := getServer(cfg, http, id)
+        if !nextRes.flag("ok") { return nextRes }
+        if !nextRes.flag("found") { return Json { ok: true } }
+        server = nextRes.get("server")
+        st = strVal(server.get("state"))
+        attemptNum = attemptNum + 1
+    }
+
+    if st != "stopped" {
+        label := st != "" ? st : "busy"
+        return Json { ok: false, error: "UpCloud server " + id + " is " + label + "; it is removed once it stops." }
+    }
+
+    delRes := upcloudSend(cfg, http, "DELETE", path + "?storages=1&backups=delete", jsonValue(null))
+    if !delRes.flag("ok") && delRes.num("status") != 404 {
+        return delRes
+    }
+    return Json { ok: true }
+}
+
+export func upcloudCiTeardown(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    return upcloudCiTeardownWithDelay(cfg, http, handle, 5000)
+}
+
+export func upcloudCiListTagged(cfg: Json, http: HttpHostServices, tagKey: string) Json {
+    res := serversLabelled(cfg, http, "", "")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for server in res.rows("items") {
+        uuid := strVal(server.get("uuid"))
+        if uuid == "" { continue }
+        labels := labelsOf(server)
+        if !labels.get(tagKey).exists() { continue }
+        created := labels.text(createdLabel())
+        cleanLabels := labels.dropKey(createdLabel())
+        var item = Json {
+            handle: handleOf(server, strVal(server.get("zone"))),
+            tags: cleanLabels,
+            live: strVal(server.get("state")) != "stopped"
+        }
+        if created != "" {
+            item = item.set("createdAt", jsonValue(created))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out }
+}

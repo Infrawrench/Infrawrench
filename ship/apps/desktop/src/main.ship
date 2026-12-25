@@ -1,0 +1,7 @@
+// `@infrawrench/ship-desktop` — Native Zed GPUI 0.3 Desktop Entry (`surface/gpui`)
+// Mounts the modular `@infrawrench/ship-ui` component tree directly on native GPUI.
+
+import { integratedWindow } from "surface/gpui"
+import { InfrawrenchApp } from "@infrawrench/ship-ui"
+
+integratedWindow("Infrawrench", <InfrawrenchApp isDesktop={true} />)

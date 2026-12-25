@@ -1,0 +1,167 @@
+import { filter, includes, map } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { configurableProducts } from "@infrawrench/ship-ui-core/products"
+import { ask, checkSignedIn, openOrg, openSite } from "./cloud"
+import { Mistake, primaryClass } from "./parts"
+
+func freeLines() string[] {
+    return [
+        "1 user, 3 connected accounts", "All 153 plugins", "Dashboards, SSH terminal & SQL editor", "$5/mo of AI chat included",
+        "ombud.io: organization name (7+ chars), public repositories, plus 10 private (up to 2 GiB)",
+        "Infrawrench CI: 100 vCPU-minutes / month included", "Review agents, from the same AI allowance"
+    ]
+}
+
+func proLines() string[] {
+    return [
+        "Unlimited team members", "Unlimited cloud accounts", "Full audit trail", "Custom graphs", "API key management",
+        "Infrawrench CI, unlimited usage-billed runs",
+        "ombud.io: any organization name, unlimited private repositories, 10 GiB included", "Review agents, billed with your AI usage"
+    ]
+}
+
+func AppPicker(selected: string[], disabled: bool, toggle: (id: string) => void) {
+    return (
+        <ul class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {configurableProducts().map((app) => (
+                <li>
+                    <button id={"app-" + app.id} type="button" role="checkbox" ariaLabel={app.name} ariaChecked={includes(selected, app.id)} disabled={disabled}
+                        onClick={() => { toggle(app.id) }}
+                        class={"flex h-full w-full items-start gap-3 rounded-xl border-2 p-4 text-left transition-colors disabled:opacity-50 " + (includes(selected, app.id) ? "border-accent bg-surface-raised" : "border-border bg-transparent hover:border-border-strong")}>
+                        <span class="flex size-9 flex-shrink-0 items-center justify-center rounded-lg bg-surface-overlay">
+                            <icon name={app.id} class={"size-4.5 " + app.tintClass} />
+                        </span>
+                        <span class="min-w-0 flex-1">
+                            <span class="block text-sm font-medium text-on-surface">{app.name}</span>
+                            <span class="mt-0.5 block text-xs text-on-surface-muted">{app.tagline}</span>
+                        </span>
+                        <span class={"mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border " + (includes(selected, app.id) ? "border-accent bg-accent text-on-accent" : "border-border-strong")}>
+                            {includes(selected, app.id) ? <icon name="check" class="size-2.5" /> : null}
+                        </span>
+                    </button>
+                </li>
+            ))}
+        </ul>
+    )
+}
+
+export func OnboardingPage() {
+    everyApp := map(configurableProducts(), (app) => app.id)
+    var started = false
+    var step = "create"
+    var name = ""
+    var orgId = ""
+    // Everything to begin with: the question is what to leave out.
+    var apps = everyApp
+    var busy = false
+    var problem = ""
+    if !started {
+        started = true
+        spawn (() => { checkSignedIn() })()
+    }
+    create := () => {
+        typed := trim(name)
+        if typed == "" || busy { return }
+        busy = true
+        problem = ""
+        spawn (() => {
+            made := ask("POST", "/api/orgs", Json { displayName: typed })
+            busy = false
+            problem = made.problem
+            if made.problem != "" { return }
+            orgId = made.data.text("id")
+            step = "apps"
+        })()
+    }
+    saveApps := () => {
+        off := filter(everyApp, (id: string) => !includes(apps, id))
+        problem = ""
+        if off.length == 0 { step = "plan"; return }
+        busy = true
+        spawn (() => {
+            saved := ask("PUT", "/api/org/" + encodeUrlComponent(orgId) + "/products", Json { disabled: off })
+            busy = false
+            problem = saved.problem
+            if saved.problem == "" { step = "plan" }
+        })()
+    }
+    upgrade := () => {
+        busy = true
+        problem = ""
+        spawn (() => {
+            opened := ask("POST", "/api/org/" + encodeUrlComponent(orgId) + "/billing/checkout", Json {})
+            if opened.problem == "" && openSite(opened.data.text("url")) { return }
+            problem = opened.problem != "" ? opened.problem : "Failed to start checkout"
+            busy = false
+        })()
+    }
+    if step == "apps" {
+        return (
+            <div class="flex min-h-screen items-center justify-center bg-surface text-on-surface py-10">
+                <div class="w-full max-w-2xl px-6">
+                    <h1 class="text-2xl font-bold mb-2">Which apps will you use?</h1>
+                    <p class="text-sm text-on-surface-tertiary mb-6">Infrastructure is always on. The apps you leave out stay out of the way, and you can change this any time in Settings.</p>
+                    <AppPicker selected={apps} disabled={busy} toggle={(id: string) => {
+                        var next = filter(apps, (other: string) => other != id)
+                        if next.length == apps.length { next.push(id) }
+                        apps = next
+                    }} />
+                    {problem != "" ? <p role="alert" class="text-xs text-danger mt-4">{problem}</p> : null}
+                    <button id="onboarding-apps" type="button" disabled={busy} class={"mt-6 w-full " + primaryClass()} onClick={() => { saveApps() }}>{busy ? "Saving..." : "Continue"}</button>
+                </div>
+            </div>
+        )
+    }
+    if step == "plan" {
+        return (
+            <div class="flex min-h-screen items-center justify-center bg-surface text-on-surface py-10">
+                <div class="w-full max-w-2xl px-6">
+                    <h1 class="text-2xl font-bold mb-2">Choose your plan</h1>
+                    <p class="text-sm text-on-surface-tertiary mb-8">Your organization is ready. Start free, or unlock the full platform for your team.</p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
+                        <div class="border border-border rounded-xl p-5 flex flex-col">
+                            <h2 class="text-sm font-medium text-on-surface-secondary">Free</h2>
+                            <p class="text-2xl font-bold mt-1 mb-4">$0<span class="text-sm font-normal text-on-surface-muted">{" / month"}</span></p>
+                            <ul class="space-y-2 text-sm text-on-surface-tertiary mb-6 flex-1">
+                                {freeLines().map((line) => (<li>{line}</li>))}
+                                <li class="text-on-surface-faint">Short (6-char or fewer) organization names require Pro</li>
+                            </ul>
+                            <button type="button" disabled={busy} onClick={() => { openOrg(orgId) }}
+                                class="w-full px-4 py-2.5 text-sm font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface disabled:opacity-50 rounded-lg transition-colors">Continue with Free</button>
+                        </div>
+                        <div class="border border-accent rounded-xl p-5 flex flex-col">
+                            <div class="flex items-center justify-between">
+                                <h2 class="text-sm font-medium text-on-surface-secondary">Pro</h2>
+                                <span class="text-xs font-medium px-2 py-1 rounded-md bg-accent/10 text-info">Recommended</span>
+                            </div>
+                            <p class="text-2xl font-bold mt-1 mb-1">$50<span class="text-sm font-normal text-on-surface-muted">{" / seat / month"}</span></p>
+                            <p class="text-xs text-info mb-4">Includes a 1-month free trial</p>
+                            <ul class="space-y-2 text-sm text-on-surface-tertiary mb-6 flex-1">
+                                {proLines().map((line) => (<li>{line}</li>))}
+                            </ul>
+                            <button type="button" disabled={busy} onClick={() => { upgrade() }}
+                                class="w-full px-4 py-2.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg transition-colors">{busy ? "Redirecting..." : "Upgrade to Pro"}</button>
+                        </div>
+                    </div>
+                    <Mistake problem={problem} />
+                    <p class="text-xs text-on-surface-muted text-center">You can upgrade any time from Settings → Billing.</p>
+                </div>
+            </div>
+        )
+    }
+    return (
+        <div class="flex h-screen items-center justify-center bg-surface text-on-surface">
+            <div class="w-full max-w-md px-6">
+                <h1 class="text-2xl font-bold mb-2">Create your organization</h1>
+                <p class="text-sm text-on-surface-tertiary mb-8">Organizations let you manage infrastructure and collaborate with your team.</p>
+                <label htmlFor="onboarding-org-name" class="block text-sm font-medium text-on-surface-secondary mb-2">Organization name</label>
+                <input id="onboarding-org-name" type="text" autoFocus value={name} placeholder="My Company"
+                    onInput={(typed: string) => { name = typed }} onSubmit={() => { create() }}
+                    class="w-full bg-surface-overlay border border-border-strong rounded-lg px-4 py-3 text-sm text-on-surface-secondary placeholder:text-on-surface-faint focus:outline-none focus:border-border-strong mb-4" />
+                <Mistake problem={problem} />
+                <button type="button" disabled={busy || trim(name) == ""} class={"w-full " + primaryClass()} onClick={() => { create() }}>{busy ? "Creating..." : "Create Organization"}</button>
+            </div>
+        </div>
+    )
+}

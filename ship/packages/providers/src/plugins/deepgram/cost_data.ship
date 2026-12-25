@@ -1,0 +1,186 @@
+import { jsonValue } from "std/json"
+import { substring, len, join } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dgGet, listIn } from "./api"
+
+func scopeErrorMessage() string {
+    return "Deepgram refused the billing breakdown for this API key. Billing is readable only by admin- and owner-scope keys; a member-scope key cannot see spend. Replace this account's key with an admin or owner key from the project's Settings → API Keys."
+}
+
+func enterpriseNoDollarsMessage() string {
+    return "Deepgram returned billing activity for this account but no dollar amounts, so there is nothing to report as spend. Accounts billed under an enterprise contract are the usual reason, since their usage is priced outside the API. Check the balance and invoices in the Deepgram Console instead."
+}
+
+func nextDay(date: string) string {
+    ms := isoMillis(date + "T00:00:00.000Z") + 86400000
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : date
+}
+
+func isoDay(value: string) string {
+    if len(value) < 10 { return "" }
+    day := substring(value, 0, 10)
+    return testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) ? day : ""
+}
+
+func isScopeStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func fetchDeepgramCostData(
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    costRange: Json
+) Json {
+    projRes := dgGet(apiKey, caCert, http, "/v1/projects", Json {})
+    if !projRes.flag("ok") {
+        if isScopeStatus(projRes.num("status")) {
+            return Json { ok: false, isSetupError: true, rows: [], error: scopeErrorMessage() }
+        }
+        return Json { ok: false, isSetupError: false, rows: [], error: projRes.text("error") }
+    }
+    projListRes := listIn(projRes.get("body"), "projects", "/v1/projects")
+    if !projListRes.flag("ok") {
+        return Json { ok: false, isSetupError: false, rows: [], error: projListRes.text("error") }
+    }
+
+    var projectIds: string[] = []
+    for p in projListRes.rows("items") {
+        pid := p.text("project_id")
+        if pid != "" { projectIds.push(pid) }
+    }
+    if projectIds.length == 0 {
+        return Json { ok: true, rows: [] }
+    }
+
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    endDate := nextDay(toDate)
+
+    var bucketOrder: string[] = []
+    var bucketAmount = dict<number>()
+    var bucketDate = dict<string>()
+    var bucketService = dict<string>()
+    var bucketProject = dict<string>()
+    var bucketTags = dict<string>()
+
+    var sawResult = false
+    var sawDollars = false
+    var sawDatedRow = false
+    var succeeded = 0
+    var hadScopeFailure = false
+
+    for projectId in projectIds {
+        res := dgGet(
+            apiKey,
+            caCert,
+            http,
+            "/v1/projects/" + pathEncode(projectId) + "/billing/breakdown",
+            Json {
+                start: fromDate,
+                end: endDate,
+                grouping: ["line_item", "tags"]
+            }
+        )
+        if !res.flag("ok") {
+            if isScopeStatus(res.num("status")) {
+                hadScopeFailure = true
+                continue
+            }
+            return Json { ok: false, isSetupError: false, rows: [], error: res.text("error") }
+        }
+        succeeded = succeeded + 1
+
+        rowsRes := requireListPage(
+            res.get("body"),
+            "Deepgram",
+            "/v1/projects/{project_id}/billing/breakdown",
+            "results"
+        )
+        if !rowsRes.flag("ok") {
+            return Json { ok: false, isSetupError: false, rows: [], error: rowsRes.text("error") }
+        }
+
+        for item in rowsRes.rows("items") {
+            sawResult = true
+            dollarsVal := item.get("dollars")
+            if dollarsVal.kind() != "number" || !finite(dollarsVal.asNum()) { continue }
+            dollars := dollarsVal.asNum()
+            sawDollars = true
+
+            grouping := item.get("grouping")
+            date := isoDay(grouping.text("start"))
+            if date == "" { continue }
+            sawDatedRow = true
+            if date < fromDate || date > toDate { continue }
+            if dollars == 0 { continue }
+
+            service := grouping.text("line_item")
+            var rawTags: string[] = []
+            for t in grouping.rows("tags") {
+                rawTags.push(t.asText())
+            }
+            sortedTags := sorted(rawTags, compareText)
+            tagsJoined := join(sortedTags, ",")
+
+            key := date + "|" + service + "|" + projectId + "|" + tagsJoined
+            if bucketAmount.has(key) {
+                bucketAmount.put(key, bucketAmount.getOr(key, 0) + dollars)
+            } else {
+                bucketOrder.push(key)
+                bucketAmount.put(key, dollars)
+                bucketDate.put(key, date)
+                bucketService.put(key, service)
+                bucketProject.put(key, projectId)
+                bucketTags.put(key, tagsJoined)
+            }
+        }
+    }
+
+    if succeeded == 0 && hadScopeFailure {
+        return Json { ok: false, isSetupError: true, rows: [], error: scopeErrorMessage() }
+    }
+
+    if sawResult && !sawDollars {
+        return Json { ok: false, isSetupError: true, rows: [], error: enterpriseNoDollarsMessage() }
+    }
+
+    if sawDollars && !sawDatedRow {
+        return Json {
+            ok: false,
+            isSetupError: false,
+            rows: [],
+            error: "Deepgram plugin: the billing breakdown returned amounts with no bucket start date, so the spend cannot be attributed to a day."
+        }
+    }
+
+    var out: Json[] = []
+    for key in bucketOrder {
+        amt := bucketAmount.getOr(key, 0)
+        if amt == 0 { continue }
+        svc := bucketService.getOr(key, "")
+        tStr := bucketTags.getOr(key, "")
+        var tagsObj = Json { project: bucketProject.getOr(key, "") }
+        if tStr != "" {
+            tagsObj = tagsObj.set("tags", jsonValue(tStr))
+        }
+        var row = Json {
+            date: bucketDate.getOr(key, ""),
+            currency: "USD",
+            amount: amt,
+            tags: tagsObj
+        }
+        if svc != "" {
+            row = row.set("service", jsonValue(svc))
+        }
+        out.push(row)
+    }
+
+    return Json { ok: true, rows: out }
+}

@@ -1,0 +1,617 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { min, max } from "std/math"
+import {
+    trim, split, join, len, substring, startsWith
+} from "std/str"
+import { dict, reversed } from "std/collections"
+import { withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    defaultZone,
+    createExoscaleConfig,
+    exoGet,
+    exoPost,
+    zonalExt,
+    intOr,
+    strVal,
+    base64ToUtf8
+} from "./api"
+import {
+    loadTypeIndex,
+    dbaasPath,
+    liveBalance,
+    mapInstance,
+    mapVolume,
+    mapCluster,
+    mapNlb,
+    mapPrivateNetwork,
+    mapSecurityGroup,
+    listInstances,
+    listVolumes,
+    listVolumeSnapshots,
+    listSnapshots,
+    listTemplates,
+    listPrivateNetworks,
+    listSecurityGroups,
+    listElasticIps,
+    listClusters,
+    listNodepools,
+    listNlbs,
+    listInstancePools,
+    listDbaas,
+    listDbaasUsers,
+    listDbaasDatabases,
+    listDomains,
+    listRecords,
+    listBuckets,
+    listSshKeys,
+    listAntiAffinityGroups,
+    listOrganization
+} from "./listers"
+import {
+    getCreateConfig as buildCreateConfig,
+    createResource as doCreateResource
+} from "./create"
+import { applyUpdate } from "./update"
+import {
+    revealPassword,
+    deleteResource as doDeleteResource,
+    attachResource as doAttachResource,
+    invokeAction as doInvokeAction,
+    executeCommand as doExecuteCommand
+} from "./actions"
+import { enrichDetail as doEnrichDetail } from "./enrich"
+import {
+    renderDetail as buildDetail,
+    renderSidebarItem as buildSidebarItem,
+    dashboardStats as buildDashboardStats
+} from "./render"
+import { defaultMetricsWindowMs, fetchDbaasMetrics } from "./metrics"
+import { fetchExoscaleCostData } from "./cost_data"
+import { fetchQuotas as doFetchQuotas } from "./quotas"
+import {
+    listObjects,
+    uploadObject,
+    makeFolder,
+    deleteObject
+} from "./object_storage"
+import {
+    exoscaleCiPreflight,
+    exoscaleCiStart,
+    exoscaleCiStatus,
+    exoscaleCiTeardown,
+    exoscaleCiListTagged
+} from "./ci_executor"
+
+func pad2(n: number) string {
+    return n < 10 ? "0" + n : "" + n
+}
+
+func lastMonthYm() string {
+    iso := isoFromMillis(now())
+    y := intOr(substring(iso, 0, 4), 2026)
+    m := intOr(substring(iso, 5, 7), 1)
+    if m <= 1 {
+        return "" + (y - 1) + "-12"
+    }
+    return "" + y + "-" + pad2(m - 1)
+}
+
+func collapseSpaces(s: string) string {
+    var out = ""
+    var inSpace = false
+    for ch in split(trim(s), "") {
+        if ch == " " || ch == "\t" || ch == "\r" || ch == "\n" {
+            if !inSpace {
+                out = out + " "
+                inSpace = true
+            }
+        } else {
+            out = out + ch
+            inSpace = false
+        }
+    }
+    return out
+}
+
+func extractExtId(resourceId: string, accountId: string, typeId: string) string {
+    prefix := accountId + ":" + typeId + ":"
+    if startsWith(resourceId, prefix) {
+        return substring(resourceId, len(prefix), len(resourceId))
+    }
+    return resourceId
+}
+
+export func createExoscaleClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    cfg := createExoscaleConfig(creds)
+    if !cfg.flag("ok") {
+        return null
+    }
+    http := httpOf(services)
+
+    var typeCacheAt = 0
+    var typeCacheLoaded = false
+    var typeCacheData = Json {}
+
+    getTypes := () => {
+        nowMs := now()
+        if !typeCacheLoaded || nowMs - typeCacheAt > 6 * 3600000 {
+            typeCacheData = loadTypeIndex(cfg, http)
+            typeCacheAt = nowMs
+            typeCacheLoaded = true
+        }
+        return typeCacheData
+    }
+
+    listByType := (typeId: string, accountId: string) => {
+        if typeId == "instance" { return listInstances(cfg, http, accountId, getTypes()) }
+        if typeId == "block-storage" { return listVolumes(cfg, http, accountId) }
+        if typeId == "block-storage-snapshot" { return listVolumeSnapshots(cfg, http, accountId) }
+        if typeId == "snapshot" { return listSnapshots(cfg, http, accountId) }
+        if typeId == "template" { return listTemplates(cfg, http, accountId) }
+        if typeId == "private-network" { return listPrivateNetworks(cfg, http, accountId) }
+        if typeId == "security-group" { return listSecurityGroups(cfg, http, accountId) }
+        if typeId == "elastic-ip" { return listElasticIps(cfg, http, accountId) }
+        if typeId == "sks-cluster" { return listClusters(cfg, http, accountId) }
+        if typeId == "sks-nodepool" { return listNodepools(cfg, http, accountId, getTypes()) }
+        if typeId == "nlb" { return listNlbs(cfg, http, accountId) }
+        if typeId == "instance-pool" { return listInstancePools(cfg, http, accountId, getTypes()) }
+        if typeId == "dbaas" { return listDbaas(cfg, http, accountId) }
+        if typeId == "dbaas-user" { return listDbaasUsers(cfg, http, accountId) }
+        if typeId == "dbaas-database" { return listDbaasDatabases(cfg, http, accountId) }
+        if typeId == "dns-domain" { return listDomains(cfg, http, accountId) }
+        if typeId == "dns-record" { return listRecords(cfg, http, accountId) }
+        if typeId == "bucket" { return listBuckets(cfg, http, accountId) }
+        if typeId == "ssh-key" { return listSshKeys(cfg, http, accountId) }
+        if typeId == "anti-affinity-group" { return listAntiAffinityGroups(cfg, http, accountId) }
+        if typeId == "organization" { return listOrganization(cfg, http, accountId) }
+        return Json { ok: false, error: "Exoscale plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getSingleResource := (typeId: string, resourceId: string, accountId: string) => {
+        ext := extractExtId(resourceId, accountId, typeId)
+        zp := zonalExt(ext)
+        zone := zp.text("zone")
+        id := zp.text("id")
+
+        if typeId == "instance" {
+            res := exoGet(cfg, http, zone, "/instance/" + id)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapInstance(res.get("body"), zone, accountId, getTypes()) }
+        }
+        if typeId == "block-storage" {
+            res := exoGet(cfg, http, zone, "/block-storage/" + id)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapVolume(res.get("body"), zone, accountId) }
+        }
+        if typeId == "sks-cluster" {
+            res := exoGet(cfg, http, zone, "/sks-cluster/" + id)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapCluster(res.get("body"), zone, accountId) }
+        }
+        if typeId == "nlb" {
+            res := exoGet(cfg, http, zone, "/load-balancer/" + id)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapNlb(res.get("body"), zone, accountId) }
+        }
+        if typeId == "private-network" {
+            res := exoGet(cfg, http, zone, "/private-network/" + id)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapPrivateNetwork(res.get("body"), zone, accountId) }
+        }
+        if typeId == "security-group" {
+            res := exoGet(cfg, http, defaultZone(), "/security-group/" + ext)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapSecurityGroup(res.get("body"), accountId) }
+        }
+
+        allRes := listByType(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId || item.text("externalId") == ext {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json {
+            ok: false,
+            status: 404,
+            error: "Exoscale plugin: " + typeId + " " + ext + " not found"
+        }
+    }
+
+    fetchDbaasService := (ext: string) => {
+        zp := zonalExt(ext)
+        zone := zp.text("zone")
+        name := zp.text("id")
+        listRes := exoGet(cfg, http, defaultZone(), "/dbaas-service")
+        if !listRes.flag("ok") { return listRes }
+        var found = jsonValue(null)
+        for s in listRes.get("body").rows("dbaas-services") {
+            if strVal(s.get("name")) == name {
+                found = s
+                break
+            }
+        }
+        if !found.present() {
+            return Json { ok: false, status: 404, error: "Exoscale plugin: dbaas " + ext + " not found" }
+        }
+        svcZone := strVal(found.get("zone")) != "" ? strVal(found.get("zone")) : zone
+        family := dbaasPath(strVal(found.get("type")))
+        fullRes := exoGet(cfg, http, svcZone, "/dbaas-" + family + "/" + name)
+        if !fullRes.flag("ok") { return fullRes }
+        return Json { ok: true, service: found.merge(fullRes.get("body")) }
+    }
+
+    fetchKubeconfig := (ext: string) => {
+        zp := zonalExt(ext)
+        res := exoPost(cfg, http, zp.text("zone"), "/sks-cluster-kubeconfig/" + zp.text("id"), Json {
+            user: "infrawrench-admin",
+            groups: ["system:masters"],
+            ttl: 30 * 24 * 3600
+        })
+        if !res.flag("ok") { return res }
+        b64 := strVal(res.get("body").get("kubeconfig"))
+        return Json { ok: true, kubeconfig: b64 != "" ? base64ToUtf8(b64) : "" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        res := doAttachResource(cfg, http, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        res := doExecuteCommand(cfg, http, typeId, resourceId, command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+
+        if typeId == "sks-cluster" && formatId == "kubeconfig" {
+            rRes := getSingleResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            r := rRes.get("resource")
+            kRes := fetchKubeconfig(r.text("externalId"))
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            content := kRes.text("kubeconfig")
+            if content == "" {
+                return ClientReply.Err("Exoscale did not return a kubeconfig; try again once the cluster is running.", 0)
+            }
+            disp := r.text("displayName") != "" ? r.text("displayName") : "sks"
+            return ClientReply.Ok(Json {
+                content,
+                filename: disp + "-kubeconfig.yaml",
+                mimeType: "application/yaml",
+                warning: "This file grants full administrative access to the cluster for 30 days."
+            })
+        }
+        return ClientReply.Err("Exoscale plugin: no credential format \"" + formatId + "\" for " + typeId, 0)
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        res := uploadObject(cfg, http, bucket, key, file)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := makeFolder(cfg, http, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := deleteObject(cfg, http, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := exoscaleCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := exoscaleCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := exoscaleCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := exoscaleCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        rawRegions := args.length > 1 ? args[1] : jsonValue([])
+        var regions: string[] = []
+        if rawRegions.kind() == "array" {
+            for r in rawRegions.list() { regions.push(r.asText()) }
+        }
+        res := exoscaleCiListTagged(cfg, http, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listByType(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("items")))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getSingleResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            rRes := getSingleResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            resource := rRes.get("resource")
+            ext := resource.text("externalId")
+
+            if typeId == "sks-cluster" && outputKey == "kubeconfig" {
+                kRes := fetchKubeconfig(ext)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                return ClientReply.Ok(jsonValue(kRes.text("kubeconfig")))
+            }
+
+            if typeId == "dbaas" {
+                if outputKey == "connectionString" || outputKey == "host" || outputKey == "port" || outputKey == "username" || outputKey == "password" {
+                    sRes := fetchDbaasService(ext)
+                    if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                    svc := sRes.get("service")
+                    params := svc.get("uri-params").kind() == "object" ? svc.get("uri-params") : Json {}
+                    info := svc.get("connection-info").kind() == "object" ? svc.get("connection-info") : Json {}
+                    if outputKey == "connectionString" {
+                        uri := strVal(svc.get("uri"))
+                        if uri != "" { return ClientReply.Ok(jsonValue(uri)) }
+                        uris := info.rows("uri")
+                        return ClientReply.Ok(jsonValue(uris.length > 0 ? strVal(uris[0]) : ""))
+                    }
+                    if outputKey == "host" { return ClientReply.Ok(jsonValue(strVal(params.get("host")))) }
+                    if outputKey == "port" { return ClientReply.Ok(jsonValue(strVal(params.get("port")))) }
+                    if outputKey == "username" { return ClientReply.Ok(jsonValue(strVal(params.get("user")))) }
+                    if outputKey == "password" { return ClientReply.Ok(jsonValue(strVal(params.get("password")))) }
+                }
+            }
+
+            if typeId == "dbaas-user" && outputKey == "password" {
+                parts := split(ext, "/")
+                user := parts.length > 0 ? parts[parts.length - 1] : ""
+                var prefixParts: string[] = []
+                var pi = 0
+                for pi < parts.length - 1 {
+                    prefixParts.push(parts[pi])
+                    pi = pi + 1
+                }
+                svcRef := zonalExt(join(prefixParts, "/"))
+                pRes := revealPassword(cfg, http, svcRef.text("zone"), svcRef.text("id"), user)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(jsonValue(strVal(pRes.get("body").get("password"))))
+            }
+
+            outputs := resource.get("resolvedOutputs")
+            if outputs.kind() == "object" && outputs.get(outputKey).exists() {
+                return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+            }
+            return ClientReply.Err("Exoscale plugin: cannot resolve output \"" + outputKey + "\" for " + typeId, 0)
+        },
+        enrichDetail: (resource: Json) => {
+            return ClientReply.Ok(doEnrichDetail(cfg, http, resource))
+        },
+        renderDetail: (resource: Json) => {
+            schema := buildDetail(resource, resourceTypes)
+            return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+        },
+        renderSidebarItem: (resource: Json) => buildSidebarItem(resource),
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            rRes := getSingleResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(jsonValue(buildDashboardStats(rRes.get("resource"))))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "dbaas" { return ClientReply.Ok(jsonValue([])) }
+            rRes := getSingleResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            zp := zonalExt(rRes.get("resource").text("externalId"))
+            return ClientReply.Ok(jsonValue(fetchDbaasMetrics(cfg, http, zp.text("zone"), zp.text("id"), timeRange)))
+        },
+        getLogs: (typeId: string, resourceId: string, accountId: string, params: Json) => {
+            if typeId != "dbaas" {
+                return ClientReply.Err("Exoscale plugin: logs are available for DBaaS services only", 0)
+            }
+            rRes := getSingleResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            zp := zonalExt(rRes.get("resource").text("externalId"))
+            tailVal := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+            limit := min(tailVal, 1000)
+            logRes := exoPost(cfg, http, zp.text("zone"), "/dbaas-service-logs/" + zp.text("id"), Json {
+                limit,
+                "sort-order": "desc"
+            })
+            if !logRes.flag("ok") { return ClientReply.Err(logRes.text("error"), logRes.num("status")) }
+            entries := reversed(logRes.get("body").rows("logs"))
+            var lines: string[] = []
+            for entry in entries {
+                rawLine := strVal(entry.get("time")) + " " + strVal(entry.get("node")) + " " +
+                    strVal(entry.get("unit")) + " " + strVal(entry.get("message"))
+                lines.push(collapseSpaces(rawLine))
+            }
+            text := lines.length > 0 ? join(lines, "\n") + "\n" : ""
+            return ClientReply.Ok(Json {
+                text,
+                containers: ["service"],
+                activeContainer: "service"
+            })
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            res := buildCreateConfig(cfg, http, typeId, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            res := doCreateResource(cfg, http, typeId, accountId, fields, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            uRes := applyUpdate(cfg, http, typeId, resourceId, fields)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            gRes := getSingleResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            res := doDeleteResource(cfg, http, typeId, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            res := doInvokeAction(cfg, http, typeId, resourceId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchExoscaleCostData(cfg, http, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("rows")))
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            res := exoGet(cfg, http, defaultZone(), "/live-balance")
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    return ClientReply.Err("This API key's role cannot read the organization balance.", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            lb := liveBalance(res.get("body"))
+            balVal := lb.get("balance")
+            curr := strVal(lb.get("currency"))
+            if balVal.kind() != "number" || curr == "" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    key: "default",
+                    label: "Account balance",
+                    remaining: max(0, balVal.asNum()),
+                    currency: curr
+                }
+            ]))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := doFetchQuotas(cfg, http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("items")))
+        },
+        verifyCredentials: () => {
+            gz := defaultZone()
+            var identity = ""
+            orgRes := exoGet(cfg, http, gz, "/organization")
+            if orgRes.flag("ok") {
+                identity = strVal(orgRes.get("body").get("name"))
+            }
+            iamHelp := Json { label: "Manage IAM roles", url: "https://portal.exoscale.com/iam/roles" }
+            probes := [
+                Json { id: "compute", path: "/instance", permission: "compute service" },
+                Json { id: "managed", path: "/dbaas-service", permission: "dbaas service" },
+                Json { id: "dns", path: "/dns-domain", permission: "dns service" },
+                Json { id: "storage", path: "/sos-buckets-usage", permission: "sos service" },
+                Json { id: "costs", path: "/focus-report/" + lastMonthYm(), permission: "billing access" }
+            ]
+            var checks: Json[] = []
+            for p in probes {
+                pid := p.text("id")
+                pRes := exoGet(cfg, http, gz, p.text("path"))
+                if pRes.flag("ok") || (pid == "costs" && pRes.num("status") == 404) {
+                    checks.push(Json { capabilityId: pid, status: "ok" })
+                } else {
+                    st := pRes.num("status")
+                    if st == 401 || st == 403 {
+                        msg := st == 401 ?
+                            "Exoscale rejected the key. Check the key and secret, and that the key has not been revoked." :
+                            "The key's IAM role does not allow this. Add the service to the role in the Portal under IAM, Roles."
+                        checks.push(Json {
+                            capabilityId: pid,
+                            status: "missing",
+                            missingPermissions: [Json { id: pid, label: p.text("permission") }],
+                            message: msg,
+                            helpLink: iamHelp
+                        })
+                    } else {
+                        checks.push(Json {
+                            capabilityId: pid,
+                            status: "unknown",
+                            message: pRes.text("error")
+                        })
+                    }
+                }
+            }
+            var out = Json { checks }
+            if identity != "" { out = out.set("identity", jsonValue(identity)) }
+            return ClientReply.Ok(out)
+        },
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.present() ? prefix.asText() : ""
+            res := listObjects(cfg, http, bucket, prefixStr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("objects")))
+        },
+        capabilities
+    }
+}

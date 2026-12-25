@@ -1,0 +1,35 @@
+import { Workspace } from "../state/Workspace"
+import { SavedReportDialog } from "../components/costs/SavedReportDialog"
+import { FindingDialog } from "../components/costs/FindingDialog"
+import { AccessDialog } from "../components/settings/access/Dialog"
+import { CostDialog } from "../components/settings/costs/Dialog"
+import { BudgetActions } from "../components/dashboard/budgets/Actions"
+import { ConnectionsDialogHost } from "./Connections"
+import { CostsDialogHost } from "./Costs"
+import { DeliveryDialogHost } from "./Delivery"
+import { ObservabilityDialogHost } from "./Observability"
+import { OperationsDialogHost } from "./Operations"
+import { ReportsDialogHost } from "./Reports"
+import { ResourcesDialogHost } from "./Resources"
+import { SecurityDialogHost } from "./Security"
+import { WorkflowRemoval } from "./WorkflowRemoval"
+import { ServicesDialogHost } from "./Services"
+
+export func DialogOutlet(app: Workspace, kind: string, dialogId: string) {
+    if kind == "workflow-removal" { return <WorkflowRemoval app={app} instance={dialogId} /> }
+    if kind == "kube-console" || kind == "ssh-tunnel" || kind == "docker-setup" || kind == "import-yaml" || kind == "metric-ping" || kind == "ssh-install" || kind == "tunnel-expose" { return <ConnectionsDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "saved-cost-report" { return <SavedReportDialog app={app} instance={dialogId} /> }
+    if kind == "savings-finding" { return <FindingDialog app={app} instance={dialogId} /> }
+    if kind == "access-settings" { return <AccessDialog app={app} instance={dialogId} /> }
+    if kind == "cost-settings" { return <CostDialog app={app} instance={dialogId} /> }
+    if kind == "budget-action" { return <BudgetActions app={app} instance={dialogId} /> }
+    if kind == "heartbeat" || kind == "probe" || kind == "declare-incident" || kind == "status-pages" || kind == "metric-alerts" || kind == "slos" { return <ObservabilityDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "changes" || kind == "iac" || kind == "compliance" || kind == "access-review" || kind == "jit-access" || kind == "offboarding" { return <SecurityDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "dora-settings" || kind == "environments" || kind == "env-files" || kind == "access-key" || kind == "agents" || kind == "ci" { return <DeliveryDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "sleep-schedule" || kind == "resource-credentials" || kind == "terraform-export" || kind == "resource-delete" || kind == "resource-edit" || kind == "issue" || kind == "pull-request" || kind == "account" || kind == "create-resource" { return <ResourcesDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "invoice-modal" || kind == "efficiency-modal" || kind == "canvas-modal" || kind == "cost-report-modal" { return <CostsDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "report-columns" || kind == "report-filters" || kind == "report-details" || kind == "report-delete" || kind == "report-share" || kind == "estimate-scenario" || kind == "estimate-delete" || kind == "estimate-rename" || kind == "estimate-terraform" || kind == "migration" { return <ReportsDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "scorecard-edit" || kind == "scorecard-delete" || kind == "service-edit" || kind == "service-add" || kind == "service-delete" { return <ServicesDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    if kind == "search" || kind == "connection" || kind == "command" || kind == "association" || kind == "lease" { return <OperationsDialogHost app={app} kind={kind} dialogId={dialogId} /> }
+    return <div class="hidden" />
+}

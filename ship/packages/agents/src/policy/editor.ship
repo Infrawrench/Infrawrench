@@ -1,0 +1,121 @@
+import { jsonValue, readJson } from "std/json"
+import { dict, concat } from "std/collections"
+import { compact, policyForm } from "./document"
+import { catalog } from "./schema"
+import { problem } from "./issues"
+import { validatePolicy } from "./validate"
+
+export func policyEditor(context: Json, policy: Json) Json {
+    return Json { catalog: catalog(context), form: policyForm(policy) }
+}
+
+export func policyView(input: Json) Json {
+    issues := dict<Json[]>()
+    form := input.get("form")
+    text := input.get("text")
+    var source = jsonValue(null)
+    var invalid = false
+    var invalidRows: number[] = []
+    var duplicates: string[] = []
+    if text.exists() {
+        source = readJson(text.asText())
+        invalid = !source.exists()
+    } else if form.present() {
+        var settings = Json {}
+        for index, row := range form.rows("rows") {
+            path := row.text("path")
+            if path != "" && settings.get(path).exists() { duplicates.push(path) }
+            var value = row.get("value")
+            if row.get("raw").exists() {
+                parsed := readJson(row.text("raw"))
+                if !parsed.exists() { invalidRows.push(index) }
+                else { value = parsed }
+            }
+            settings = settings.set(path,Json { value, locked: row.get("locked") })
+        }
+        source = compact(Json {
+            organization: form.text("organization"), supportUrl: form.text("supportUrl"),
+            settings, limits: form.get("limits")
+        })
+    }
+    policy := validatePolicy(source,input.get("context"),issues)
+    for name in duplicates { problem(issues,name + " is listed twice.") }
+    convertible := invalidRows.length == 0 && duplicates.length == 0
+    valid := policy.present() && !issues.has("error") && !invalid && convertible
+    var result = Json {
+        issues: concat(issues.getOr("error",[]),issues.getOr("warning",[])),
+        valid, invalid, invalidRows, policy: valid ? compact(policy) : jsonValue(null)
+    }
+    if form.present() && source.present() && convertible { result = result.set("text",source.pretty() + "\n") }
+    if text.exists() && policy.present() { result = result.set("form",policyForm(policy)) }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    [test]
+    func policy_editor_bundles_catalog_and_initial_form() {
+        editor := policyEditor(Json { tool: "claude-code" }, Json { schemaVersion: 1, organization: "Farm" })
+        assertEq(editor.get("catalog").text("current"), "claudeAgent")
+        assertEq(editor.get("catalog").text("path"), "/etc/t3code/policy.json")
+        assertEq(editor.get("form").text("organization"), "Farm")
+        assertEq(editor.get("form").rows("rows").length, 0)
+    }
+
+    [test]
+    func policy_view_round_trips_typed_values_keeps_invalid_drafts_and_rejects_duplicates() {
+        context := Json { tool: "codex", access: "t3-connect" }
+        input := readJson("{\"schemaVersion\":1,\"organization\":\"Farm\",\"settings\":{\"defaultRuntimeMode\":{\"value\":\"approval-required\",\"locked\":true},\"company.locked\":{\"value\":[\"one\",1],\"locked\":false}}}")
+        form := policyForm(input)
+
+        first := policyView(Json { context, form })
+        assert(first.flag("valid"))
+        assert(first.get("text").exists())
+        assert(first.get("policy").present())
+
+        roundTripped := policyView(Json { context, text: first.text("text") })
+        assert(roundTripped.flag("valid"))
+        assertJsonEq(roundTripped.get("form"), form)
+
+        badJson := policyView(Json { context, text: "{" })
+        assert(badJson.flag("invalid"))
+        assert(!badJson.flag("valid"))
+        assert(!badJson.get("policy").present())
+
+        rows := form.rows("rows")
+        badRowForm := form.set("rows", [rows[0], rows[1].set("raw", "[")])
+        badRow := policyView(Json { context, form: badRowForm })
+        assert(!badRow.flag("valid"))
+        assert(!badRow.get("policy").present())
+        assert(!badRow.get("text").exists())
+        assertEq(badRow.get("invalidRows").list().length, 1)
+        assertEq(badRow.get("invalidRows").list()[0].asNum(), 1)
+
+        dupRow := rows[1].set("raw", "false").set("path", "defaultRuntimeMode")
+        dupForm := form.set("rows", [rows[0], dupRow])
+        dup := policyView(Json { context, form: dupForm })
+        assert(!dup.flag("valid"))
+        assert(!dup.get("policy").present())
+        assertContains(dup.get("issues").encode(), "defaultRuntimeMode is listed twice.")
+    }
+
+    [test]
+    func policy_view_refuses_empty_allowed_drivers_and_preserves_draft_text() {
+        form := Json {
+            organization: "Test",
+            supportUrl: "",
+            rows: [],
+            limits: Json { providers: Json { allowedDrivers: [] } }
+        }
+        checked := policyView(Json { context: Json { tool: "codex" }, form })
+        assert(!checked.flag("valid"))
+        assert(!checked.get("policy").present())
+        assert(checked.get("text").exists())
+        parsedText := readJson(checked.text("text"))
+        allowed := parsedText.get("limits").get("providers").get("allowedDrivers")
+        assertEq(allowed.kind(), "array")
+        assertEq(allowed.list().length, 0)
+    }
+}

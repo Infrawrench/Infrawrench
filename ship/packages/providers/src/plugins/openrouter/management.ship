@@ -1,0 +1,954 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, substring, len } from "std/str"
+import { finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+
+const DASH = "—"
+
+export func budgetIntervals() string[] {
+    return ["daily", "weekly", "monthly", "lifetime"]
+}
+
+func dataRegions() Json[] {
+    return [
+        Json { id: "global", label: "Global" },
+        Json { id: "us", label: "United States" },
+        Json { id: "europe", label: "Europe" }
+    ]
+}
+
+func resetOptions() Json[] {
+    return [
+        Json { id: "never", label: "Never (lifetime limit)" },
+        Json { id: "daily", label: "Daily" },
+        Json { id: "weekly", label: "Weekly" },
+        Json { id: "monthly", label: "Monthly" }
+    ]
+}
+
+func providerSortOptions() Json[] {
+    return [
+        Json { id: "default", label: "OpenRouter default (load balanced)" },
+        Json { id: "price", label: "Lowest price" },
+        Json { id: "throughput", label: "Highest throughput" },
+        Json { id: "latency", label: "Lowest latency" },
+        Json { id: "exacto", label: "Exacto (tool-calling quality)" }
+    ]
+}
+
+func yesNoOptions() Json[] {
+    return [
+        Json { id: "false", label: "No" },
+        Json { id: "true", label: "Yes" }
+    ]
+}
+
+func joinJsonStrings(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+export func parseList(raw: string) string[] {
+    trimmed := trim(raw)
+    if trimmed == "" { return [] }
+    if startsWith(trimmed, "[") {
+        parsed := readJson(trimmed)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    var out: string[] = []
+    for part in split(trimmed, ",") {
+        v := trim(part)
+        if v != "" { out.push(v) }
+    }
+    return out
+}
+
+func baseResource(
+    accountId: string,
+    typeId: string,
+    id: string,
+    displayName: string,
+    createdAt: string,
+    updatedAt: string
+) Json {
+    nowIsoStr := isoFromMillis(now())
+    created := createdAt != "" ? createdAt : nowIsoStr
+    updated := updatedAt != "" ? updatedAt : created
+    return Json {
+        id: accountId + ":" + typeId + ":" + id,
+        pluginId: "openrouter",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        externalId: id,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+export func mapGuardrail(accountId: string, g: Json, assignments: Json[], hasAssignments: bool) Json {
+    id := g.text("id")
+    name := g.text("name")
+    display := name != "" ? name : id
+    cfLen := g.rows("content_filters").length
+    cfbRows := g.rows("content_filter_builtins")
+    cfbLen := cfbRows.length
+
+    var fields = Json {
+        name,
+        guardrailId: id,
+        description: g.text("description"),
+        workspaceId: g.text("workspace_id"),
+        limitUsd: g.get("limit_usd").kind() == "number" ? g.num("limit_usd") : 0,
+        resetInterval: g.text("reset_interval") != "" ? g.text("reset_interval") : "never",
+        includeByokInBudgets: g.flag("include_byok_in_budgets"),
+        allowedProviders: joinJsonStrings(g.get("allowed_providers")),
+        ignoredProviders: joinJsonStrings(g.get("ignored_providers")),
+        allowedModels: joinJsonStrings(g.get("allowed_models")),
+        ignoredModels: joinJsonStrings(g.get("ignored_models")),
+        allowedDataRegions: joinJsonStrings(g.get("allowed_data_regions")),
+        enforceZdr: g.flag("enforce_zdr"),
+        enablePaidModelTraining: g.flag("enable_paid_model_training"),
+        enableFreeModelTraining: g.flag("enable_free_model_training"),
+        enableFreeModelPublication: g.flag("enable_free_model_publication"),
+        contentFilters: cfLen + cfbLen,
+        createdAt: g.text("created_at"),
+        updatedAt: g.text("updated_at")
+    }
+    var resolved = Json { guardrailId: id }
+    if hasAssignments {
+        var names: string[] = []
+        for a in assignments {
+            var label = a.text("key_name")
+            if label == "" { label = a.text("key_label") }
+            if label == "" { label = a.text("key_hash") }
+            names.push(label)
+        }
+        fields = fields.set("assignedKeys", jsonValue(join(names, ", ")))
+        resolved = resolved.set("__keyAssignments__", jsonValue(jsonValue(assignments).encode()))
+    }
+    if cfbLen > 0 {
+        resolved = resolved.set("__builtinFilters__", jsonValue(g.get("content_filter_builtins").encode()))
+    }
+    var res = baseResource(accountId, "guardrail", id, display, g.text("created_at"), g.text("updated_at"))
+    res = res.set("fields", fields)
+    return res.set("resolvedOutputs", resolved)
+}
+
+func findBudgetLimit(budgets: Json, interval: string) number {
+    if budgets.kind() != "object" { return 0 }
+    for b in budgets.rows("data") {
+        iv := b.text("reset_interval") != "" ? b.text("reset_interval") : "lifetime"
+        if iv == interval {
+            return b.get("limit_usd").kind() == "number" ? b.num("limit_usd") : 0
+        }
+    }
+    return 0
+}
+
+export func mapWorkspace(
+    accountId: string,
+    w: Json,
+    budgets: Json,
+    hasBudgets: bool,
+    memberCount: number,
+    hasMemberCount: bool
+) Json {
+    id := w.text("id")
+    name := w.text("name")
+    slug := w.text("slug")
+    var display = name
+    if display == "" { display = slug }
+    if display == "" { display = id }
+
+    var includeByok = w.flag("include_byok_in_budgets")
+    if hasBudgets && budgets.kind() == "object" && budgets.get("include_byok_in_budgets").kind() == "boolean" {
+        includeByok = budgets.flag("include_byok_in_budgets")
+    }
+
+    var fields = Json {
+        name,
+        workspaceId: id,
+        slug,
+        description: w.text("description"),
+        defaultTextModel: w.text("default_text_model"),
+        defaultImageModel: w.text("default_image_model"),
+        defaultProviderSort: w.text("default_provider_sort") != "" ? w.text("default_provider_sort") : "default",
+        defaultGuardrailId: w.text("default_guardrail_id"),
+        includeByokInBudgets: includeByok,
+        ioLoggingEnabled: w.flag("is_observability_io_logging_enabled"),
+        ioLoggingSamplingRate: w.get("io_logging_sampling_rate").kind() == "number" ? w.num("io_logging_sampling_rate") : 0,
+        broadcastEnabled: w.flag("is_observability_broadcast_enabled"),
+        dataDiscountLoggingEnabled: w.flag("is_data_discount_logging_enabled"),
+        createdAt: w.text("created_at"),
+        updatedAt: w.text("updated_at")
+    }
+    if hasBudgets {
+        fields = fields.set("budgetDaily", jsonValue(findBudgetLimit(budgets, "daily")))
+        fields = fields.set("budgetWeekly", jsonValue(findBudgetLimit(budgets, "weekly")))
+        fields = fields.set("budgetMonthly", jsonValue(findBudgetLimit(budgets, "monthly")))
+        fields = fields.set("budgetLifetime", jsonValue(findBudgetLimit(budgets, "lifetime")))
+    }
+    if hasMemberCount {
+        fields = fields.set("memberCount", jsonValue(memberCount))
+    }
+    var res = baseResource(accountId, "workspace", id, display, w.text("created_at"), w.text("updated_at"))
+    res = res.set("fields", fields)
+    return res.set("resolvedOutputs", Json { workspaceId: id, slug })
+}
+
+export func mapByok(accountId: string, b: Json) Json {
+    id := b.text("id")
+    provider := b.text("provider")
+    name := b.text("name")
+    label := b.text("label")
+    var display = name
+    if display == "" { display = label }
+    if display == "" { display = provider + " key" }
+    fields := Json {
+        name,
+        credentialId: id,
+        provider,
+        label,
+        workspaceId: b.text("workspace_id"),
+        disabled: b.flag("disabled"),
+        isFallback: b.flag("is_fallback"),
+        isByokOnly: b.flag("is_byok_only"),
+        isRequired: b.flag("is_required"),
+        declaredZdr: b.flag("declared_zdr"),
+        allowedModels: joinJsonStrings(b.get("allowed_models")),
+        restrictedToKeys: b.rows("allowed_api_key_hashes").length,
+        sortOrder: b.get("sort_order").kind() == "number" ? b.num("sort_order") : 0,
+        createdAt: b.text("created_at")
+    }
+    var res = baseResource(accountId, "byok-credential", id, display, b.text("created_at"), "")
+    res = res.set("fields", fields)
+    return res.set("resolvedOutputs", Json { credentialId: id, provider })
+}
+
+// ---------------------------------------------------------------- request bodies
+
+func parseMoney(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" {
+        return Json { ok: true, value: null }
+    }
+    parsed := parseNumber(trimmed)
+    if !finite(parsed) || parsed < 0 {
+        return Json { ok: false, error: "OpenRouter plugin: limits must be a non-negative dollar amount" }
+    }
+    if parsed == 0 {
+        return Json { ok: true, value: null }
+    }
+    return Json { ok: true, value: parsed }
+}
+
+export func guardrailBody(fields: Json) Json {
+    var body = Json {}
+    if fields.get("name").exists() {
+        body = body.set("name", jsonValue(fields.text("name")))
+    }
+    if fields.get("description").exists() {
+        desc := fields.text("description")
+        body = body.set("description", desc != "" ? jsonValue(desc) : jsonValue(null))
+    }
+    if fields.get("limitUsd").exists() {
+        m := parseMoney(fields.text("limitUsd"))
+        if !m.flag("ok") { return m }
+        body = body.set("limit_usd", m.get("value"))
+    }
+    if fields.get("resetInterval").exists() {
+        iv := fields.text("resetInterval")
+        body = body.set("reset_interval", iv == "never" || iv == "" ? jsonValue(null) : jsonValue(iv))
+    }
+    if fields.get("includeByokInBudgets").exists() {
+        body = body.set("include_byok_in_budgets", jsonValue(fields.text("includeByokInBudgets") == "true"))
+    }
+    if fields.get("allowedProviders").exists() {
+        body = body.set("allowed_providers", jsonValue(parseList(fields.text("allowedProviders"))))
+    }
+    if fields.get("ignoredProviders").exists() {
+        body = body.set("ignored_providers", jsonValue(parseList(fields.text("ignoredProviders"))))
+    }
+    if fields.get("allowedModels").exists() {
+        body = body.set("allowed_models", jsonValue(parseList(fields.text("allowedModels"))))
+    }
+    if fields.get("ignoredModels").exists() {
+        body = body.set("ignored_models", jsonValue(parseList(fields.text("ignoredModels"))))
+    }
+    if fields.get("allowedDataRegions").exists() {
+        body = body.set("allowed_data_regions", jsonValue(parseList(fields.text("allowedDataRegions"))))
+    }
+    if fields.get("enforceZdr").exists() {
+        body = body.set("enforce_zdr", jsonValue(fields.text("enforceZdr") == "true"))
+    }
+    if fields.get("enablePaidModelTraining").exists() {
+        body = body.set("enable_paid_model_training", jsonValue(fields.text("enablePaidModelTraining") == "true"))
+    }
+    if fields.get("enableFreeModelTraining").exists() {
+        body = body.set("enable_free_model_training", jsonValue(fields.text("enableFreeModelTraining") == "true"))
+    }
+    if fields.get("enableFreeModelPublication").exists() {
+        body = body.set("enable_free_model_publication", jsonValue(fields.text("enableFreeModelPublication") == "true"))
+    }
+    return Json { ok: true, body }
+}
+
+export func workspaceBody(fields: Json) Json {
+    var body = Json {}
+    if fields.get("name").exists() {
+        body = body.set("name", jsonValue(fields.text("name")))
+    }
+    if fields.get("slug").exists() {
+        body = body.set("slug", jsonValue(fields.text("slug")))
+    }
+    if fields.get("description").exists() {
+        desc := fields.text("description")
+        body = body.set("description", desc != "" ? jsonValue(desc) : jsonValue(null))
+    }
+    if fields.get("defaultTextModel").exists() {
+        v := fields.text("defaultTextModel")
+        body = body.set("default_text_model", v != "" ? jsonValue(v) : jsonValue(null))
+    }
+    if fields.get("defaultImageModel").exists() {
+        v := fields.text("defaultImageModel")
+        body = body.set("default_image_model", v != "" ? jsonValue(v) : jsonValue(null))
+    }
+    if fields.get("defaultProviderSort").exists() {
+        v := fields.text("defaultProviderSort")
+        body = body.set("default_provider_sort", v == "default" || v == "" ? jsonValue(null) : jsonValue(v))
+    }
+    if fields.get("ioLoggingEnabled").exists() {
+        body = body.set("is_observability_io_logging_enabled", jsonValue(fields.text("ioLoggingEnabled") == "true"))
+    }
+    if fields.get("ioLoggingSamplingRate").exists() && fields.text("ioLoggingSamplingRate") != "" {
+        rate := parseNumber(fields.text("ioLoggingSamplingRate"))
+        if !finite(rate) || rate < 0 || rate > 1 {
+            return Json { ok: false, error: "OpenRouter plugin: the I/O logging sampling rate must be between 0 and 1" }
+        }
+        body = body.set("io_logging_sampling_rate", jsonValue(rate))
+    }
+    if fields.get("broadcastEnabled").exists() {
+        body = body.set("is_observability_broadcast_enabled", jsonValue(fields.text("broadcastEnabled") == "true"))
+    }
+    if fields.get("dataDiscountLoggingEnabled").exists() {
+        body = body.set("is_data_discount_logging_enabled", jsonValue(fields.text("dataDiscountLoggingEnabled") == "true"))
+    }
+    return Json { ok: true, body }
+}
+
+export func workspaceBudgetChanges(fields: Json) Json {
+    pairs := [
+        Json { interval: "daily", key: "budgetDaily" },
+        Json { interval: "weekly", key: "budgetWeekly" },
+        Json { interval: "monthly", key: "budgetMonthly" },
+        Json { interval: "lifetime", key: "budgetLifetime" }
+    ]
+    var changes: Json[] = []
+    for pair in pairs {
+        k := pair.text("key")
+        if !fields.get(k).exists() { continue }
+        m := parseMoney(fields.text(k))
+        if !m.flag("ok") { return m }
+        changes.push(Json {
+            interval: pair.text("interval"),
+            limitUsd: m.get("value")
+        })
+    }
+    return Json { ok: true, changes }
+}
+
+export func byokBody(fields: Json) Json {
+    var body = Json {}
+    if fields.text("key") != "" {
+        body = body.set("key", jsonValue(fields.text("key")))
+    }
+    if fields.get("name").exists() {
+        n := fields.text("name")
+        body = body.set("name", n != "" ? jsonValue(n) : jsonValue(null))
+    }
+    if fields.get("disabled").exists() {
+        body = body.set("disabled", jsonValue(fields.text("disabled") == "true"))
+    }
+    if fields.get("isFallback").exists() {
+        body = body.set("is_fallback", jsonValue(fields.text("isFallback") == "true"))
+    }
+    if fields.get("isByokOnly").exists() {
+        body = body.set("is_byok_only", jsonValue(fields.text("isByokOnly") == "true"))
+    }
+    if fields.get("isRequired").exists() {
+        body = body.set("is_required", jsonValue(fields.text("isRequired") == "true"))
+    }
+    if fields.get("allowedModels").exists() {
+        body = body.set("allowed_models", jsonValue(parseList(fields.text("allowedModels"))))
+    }
+    return body
+}
+
+// ------------------------------------------------------------------ create forms
+
+func workspaceSelectOptions(sources: Json) Json[] {
+    var out: Json[] = []
+    for w in sources.rows("workspaces") {
+        id := w.text("id")
+        var label = w.text("name")
+        if label == "" { label = w.text("slug") }
+        if label == "" { label = id }
+        out.push(Json { id, label })
+    }
+    return out
+}
+
+export func guardrailCreateConfig(sources: Json) Json {
+    var providers: Json[] = []
+    for p in sources.rows("providers") {
+        slug := p.text("slug")
+        label := p.text("name") != "" ? p.text("name") : slug
+        providers.push(Json { id: slug, label })
+    }
+    var models: Json[] = []
+    for m in sources.rows("models") {
+        id := m.text("id")
+        label := m.text("name") != "" ? m.text("name") : id
+        parts := split(id, "/")
+        cat := parts.length > 0 ? parts[0] : ""
+        models.push(Json { id, label, category: cat })
+    }
+    var keys: Json[] = []
+    for k in sources.rows("keys") {
+        hash := k.text("hash")
+        var label = k.text("name")
+        if label == "" { label = k.text("label") }
+        if label == "" { label = substring(hash, 0, len(hash) < 12 ? len(hash) : 12) }
+        var item = Json { id: hash, label }
+        if k.text("label") != "" {
+            item = item.set("description", jsonValue(k.text("label")))
+        }
+        keys.push(item)
+    }
+    workspaces := workspaceSelectOptions(sources)
+
+    var fields: Json[] = [
+        Json { key: "name", label: "Name", kind: "text", required: true },
+        Json { key: "description", label: "Description", kind: "text", required: false }
+    ]
+    if workspaces.length > 0 {
+        var wsOpts: Json[] = [Json { id: "", label: "Default workspace" }]
+        for w in workspaces { wsOpts.push(w) }
+        fields.push(Json {
+            key: "workspaceId",
+            label: "Workspace",
+            kind: "select",
+            required: false,
+            options: wsOpts,
+            defaultValue: ""
+        })
+    }
+    fields.push(Json {
+        key: "limitUsd",
+        label: "Spend limit (USD)",
+        kind: "number",
+        required: false,
+        minValue: 0,
+        description: "Per key or member the guardrail covers. Leave blank for no limit."
+    })
+    fields.push(Json {
+        key: "resetInterval",
+        label: "Limit resets",
+        kind: "select",
+        required: false,
+        options: resetOptions(),
+        defaultValue: "never"
+    })
+    fields.push(Json {
+        key: "includeByokInBudgets",
+        label: "Count BYOK usage toward the limit",
+        kind: "select",
+        required: false,
+        options: yesNoOptions(),
+        defaultValue: "false"
+    })
+    fields.push(Json {
+        key: "allowedProviders",
+        label: "Allowed providers",
+        kind: "policy-picker",
+        required: false,
+        policies: providers,
+        description: "Only these providers may serve requests. Leave empty to allow all."
+    })
+    fields.push(Json {
+        key: "ignoredProviders",
+        label: "Blocked providers",
+        kind: "policy-picker",
+        required: false,
+        policies: providers
+    })
+    fields.push(Json {
+        key: "allowedModels",
+        label: "Allowed models",
+        kind: "policy-picker",
+        required: false,
+        policies: models,
+        description: "Only these models may be called. Leave empty to allow all."
+    })
+    fields.push(Json {
+        key: "ignoredModels",
+        label: "Blocked models",
+        kind: "policy-picker",
+        required: false,
+        policies: models
+    })
+    fields.push(Json {
+        key: "allowedDataRegions",
+        label: "Allowed data regions",
+        kind: "policy-picker",
+        required: false,
+        policies: dataRegions(),
+        description: "Restrict routing to providers processing data in these regions."
+    })
+    fields.push(Json {
+        key: "enforceZdr",
+        label: "Require zero data retention",
+        kind: "select",
+        required: false,
+        options: yesNoOptions(),
+        defaultValue: "false"
+    })
+    fields.push(Json {
+        key: "enablePaidModelTraining",
+        label: "Allow paid providers to train on prompts",
+        kind: "select",
+        required: false,
+        options: yesNoOptions(),
+        defaultValue: "false"
+    })
+    fields.push(Json {
+        key: "enableFreeModelTraining",
+        label: "Allow free providers to train on prompts",
+        kind: "select",
+        required: false,
+        options: yesNoOptions(),
+        defaultValue: "false"
+    })
+    fields.push(Json {
+        key: "assignedKeys",
+        label: "Apply to API keys",
+        kind: "policy-picker",
+        required: false,
+        policies: keys,
+        description: "Keys this guardrail is assigned to on creation."
+    })
+    return Json { fields }
+}
+
+export func workspaceCreateConfig(sources: Json) Json {
+    var models: Json[] = [Json { id: "", label: "None" }]
+    for m in sources.rows("models") {
+        id := m.text("id")
+        label := m.text("name") != "" ? m.text("name") : id
+        models.push(Json { id, label })
+    }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Production" },
+            Json {
+                key: "slug",
+                label: "Slug",
+                kind: "text",
+                required: true,
+                placeholder: "production",
+                description: "Lowercase identifier used in URLs and the workspace_ref path segment."
+            },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json {
+                key: "defaultTextModel",
+                label: "Default text model",
+                kind: "select",
+                required: false,
+                options: models,
+                defaultValue: ""
+            },
+            Json {
+                key: "defaultProviderSort",
+                label: "Default provider sort",
+                kind: "select",
+                required: false,
+                options: providerSortOptions(),
+                defaultValue: "default"
+            },
+            Json {
+                key: "budgetMonthly",
+                label: "Monthly budget (USD)",
+                kind: "number",
+                required: false,
+                minValue: 0,
+                description: "Leave blank for no budget. Daily, weekly and lifetime budgets can be set after creation."
+            }
+        ]
+    }
+}
+
+export func byokCreateConfig(sources: Json) Json {
+    var providers: Json[] = []
+    for p in sources.rows("providers") {
+        slug := p.text("slug")
+        label := p.text("name") != "" ? p.text("name") : slug
+        providers.push(Json { id: slug, label })
+    }
+    workspaces := workspaceSelectOptions(sources)
+    var fields: Json[] = [
+        Json {
+            key: "provider",
+            label: "Provider",
+            kind: "select",
+            required: true,
+            options: providers
+        },
+        Json {
+            key: "key",
+            label: "Provider API key",
+            kind: "password",
+            required: true,
+            description: "Your key for that provider. OpenRouter stores it encrypted and never returns it."
+        },
+        Json { key: "name", label: "Name", kind: "text", required: false }
+    ]
+    if workspaces.length > 0 {
+        var wsOpts: Json[] = [Json { id: "", label: "Default workspace" }]
+        for w in workspaces { wsOpts.push(w) }
+        fields.push(Json {
+            key: "workspaceId",
+            label: "Workspace",
+            kind: "select",
+            required: false,
+            options: wsOpts,
+            defaultValue: ""
+        })
+    }
+    fields.push(Json {
+        key: "isFallback",
+        label: "Fall back to OpenRouter credits when this key fails",
+        kind: "select",
+        required: false,
+        options: yesNoOptions(),
+        defaultValue: "false"
+    })
+    fields.push(Json {
+        key: "isByokOnly",
+        label: "Only ever use this key for the provider",
+        kind: "select",
+        required: false,
+        options: yesNoOptions(),
+        defaultValue: "false"
+    })
+    return Json { fields }
+}
+
+// --------------------------------------------------------------- detail views
+
+func fieldOr(fields: Json, key: string, fallback: string) string {
+    val := fields.get(key)
+    if !val.present() { return fallback }
+    s := val.asText()
+    return s != "" ? s : fallback
+}
+
+func yesText(fields: Json, key: string) string {
+    return fields.flag(key) ? "Yes" : "No"
+}
+
+func usdText(fields: Json, key: string) string {
+    n := fields.num(key)
+    return n > 0 ? "$" + fixed(n, 2) : "none"
+}
+
+func refreshActions() Json[] {
+    return [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+}
+
+func joinParts(prefix: string, val: string) string {
+    return val != "" ? prefix + " · " + val : prefix
+}
+
+export func renderGuardrailDetail(resource: Json) Json {
+    f := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    rawAssign := outputs.get("__keyAssignments__")
+    hasAssign := rawAssign.kind() == "string"
+    var assignments: Json[] = []
+    if hasAssign && rawAssign.asText() != "" {
+        parsed := readJson(rawAssign.asText())
+        if parsed.kind() == "array" { assignments = parsed.list() }
+    }
+    var builtins: Json[] = []
+    rawBuiltins := outputs.text("__builtinFilters__")
+    if rawBuiltins != "" {
+        parsed := readJson(rawBuiltins)
+        if parsed.kind() == "array" { builtins = parsed.list() }
+    }
+
+    policy := [
+        Json { key: "Allowed providers", value: fieldOr(f, "allowedProviders", "all") },
+        Json { key: "Blocked providers", value: fieldOr(f, "ignoredProviders", "none") },
+        Json { key: "Allowed models", value: fieldOr(f, "allowedModels", "all") },
+        Json { key: "Blocked models", value: fieldOr(f, "ignoredModels", "none") },
+        Json { key: "Allowed data regions", value: fieldOr(f, "allowedDataRegions", "any") },
+        Json { key: "Zero data retention", value: f.flag("enforceZdr") ? "Required" : "Not required" },
+        Json { key: "Paid-model training", value: f.flag("enablePaidModelTraining") ? "Allowed" : "Blocked" },
+        Json { key: "Free-model training", value: f.flag("enableFreeModelTraining") ? "Allowed" : "Blocked" },
+        Json { key: "Content filters", value: fieldOr(f, "contentFilters", "0") }
+    ]
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Guardrail",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "ID", value: fieldOr(f, "guardrailId", DASH), copyable: true },
+                        Json { key: "Description", value: fieldOr(f, "description", DASH) },
+                        Json { key: "Workspace", value: fieldOr(f, "workspaceId", "default") },
+                        Json { key: "Created", value: fieldOr(f, "createdAt", DASH) },
+                        Json { key: "Updated", value: fieldOr(f, "updatedAt", DASH) }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Budget",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Limit", value: usdText(f, "limitUsd") },
+                        Json { key: "Resets", value: fieldOr(f, "resetInterval", "never") },
+                        Json { key: "BYOK counts toward limit", value: yesText(f, "includeByokInBudgets") }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Routing policy",
+            children: [Json { kind: "key-value-list", items: policy }]
+        }
+    ]
+
+    if builtins.length > 0 {
+        var bRows: Json[] = []
+        for b in builtins {
+            bRows.push(Json {
+                cells: Json {
+                    slug: b.text("slug") != "" ? b.text("slug") : DASH,
+                    action: b.text("action") != "" ? b.text("action") : DASH
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Built-in content filters",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "slug", label: "Filter" },
+                        Json { key: "action", label: "Action" }
+                    ],
+                    rows: bRows
+                }
+            ]
+        })
+    }
+
+    var assignChildren: Json[] = []
+    if assignments.length > 0 {
+        var aRows: Json[] = []
+        for a in assignments {
+            var kName = a.text("key_name")
+            if kName == "" { kName = a.text("key_label") }
+            if kName == "" { kName = DASH }
+            aRows.push(Json {
+                cells: Json { name: kName, hash: a.text("key_hash") }
+            })
+        }
+        assignChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Key" },
+                Json { key: "hash", label: "Hash", mono: true }
+            ],
+            rows: aRows
+        })
+    } else {
+        var assignMsg = "No API keys are assigned to this guardrail."
+        if !hasAssign {
+            assignMsg = "The assigned keys did not load. Refresh to try again."
+        }
+        assignChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: assignMsg
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Assigned API keys",
+        children: assignChildren
+    })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenRouter Guardrail",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        headerActions: refreshActions()
+    }
+}
+
+export func renderWorkspaceDetail(resource: Json) Json {
+    f := resource.get("fields")
+    hasBudgets := f.get("budgetMonthly").present()
+    var wsItems: Json[] = [
+        Json { key: "ID", value: fieldOr(f, "workspaceId", DASH), copyable: true },
+        Json { key: "Slug", value: fieldOr(f, "slug", DASH), copyable: true },
+        Json { key: "Description", value: fieldOr(f, "description", DASH) },
+        Json { key: "Default text model", value: fieldOr(f, "defaultTextModel", "none") },
+        Json { key: "Default image model", value: fieldOr(f, "defaultImageModel", "none") },
+        Json { key: "Default provider sort", value: fieldOr(f, "defaultProviderSort", "default") },
+        Json { key: "Default guardrail", value: fieldOr(f, "defaultGuardrailId", "none") }
+    ]
+    if f.get("memberCount").present() {
+        wsItems.push(Json { key: "Members", value: f.get("memberCount").asText() })
+    }
+    wsItems.push(Json { key: "Created", value: fieldOr(f, "createdAt", DASH) })
+
+    var budgetChildren: Json[] = []
+    if hasBudgets {
+        budgetChildren.push(Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Daily", value: usdText(f, "budgetDaily") },
+                Json { key: "Weekly", value: usdText(f, "budgetWeekly") },
+                Json { key: "Monthly", value: usdText(f, "budgetMonthly") },
+                Json { key: "Lifetime", value: usdText(f, "budgetLifetime") },
+                Json { key: "BYOK counts toward budgets", value: yesText(f, "includeByokInBudgets") }
+            ]
+        })
+    } else {
+        budgetChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Open the workspace to load its budgets."
+        })
+    }
+
+    return Json {
+        metricsCapability: Json { defaultTimeRangeMs: 30 * 24 * 60 * 60 * 1000 },
+        title: resource.text("displayName"),
+        subtitle: joinParts("OpenRouter Workspace", f.text("slug")),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Workspace",
+                children: [Json { kind: "key-value-list", items: wsItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Budgets",
+                children: budgetChildren
+            },
+            Json {
+                kind: "section",
+                title: "Observability",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "I/O logging", value: yesText(f, "ioLoggingEnabled") },
+                            Json { key: "I/O logging sample rate", value: fixed(f.num("ioLoggingSamplingRate") * 100, 0) + "%" },
+                            Json { key: "Broadcast to destinations", value: yesText(f, "broadcastEnabled") },
+                            Json { key: "Data-discount logging", value: yesText(f, "dataDiscountLoggingEnabled") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: refreshActions()
+    }
+}
+
+export func renderByokDetail(resource: Json) Json {
+    f := resource.get("fields")
+    disabled := f.flag("disabled")
+    restricted := f.num("restrictedToKeys")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinParts("OpenRouter BYOK Credential", f.text("provider")),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "degraded" : "healthy",
+            label: disabled ? "Disabled" : "Active"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Credential",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "ID", value: fieldOr(f, "credentialId", DASH), copyable: true },
+                            Json { key: "Provider", value: fieldOr(f, "provider", DASH) },
+                            Json { key: "Key", value: fieldOr(f, "label", DASH) },
+                            Json { key: "Workspace", value: fieldOr(f, "workspaceId", "default") },
+                            Json { key: "Created", value: fieldOr(f, "createdAt", DASH) }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Routing",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Falls back to OpenRouter credits", value: yesText(f, "isFallback") },
+                            Json { key: "BYOK only", value: yesText(f, "isByokOnly") },
+                            Json { key: "Required", value: yesText(f, "isRequired") },
+                            Json { key: "Declared zero data retention", value: yesText(f, "declaredZdr") },
+                            Json { key: "Allowed models", value: fieldOr(f, "allowedModels", "all") },
+                            Json { key: "Restricted to API keys", value: restricted > 0 ? "" + restricted : "no" },
+                            Json { key: "Priority", value: fieldOr(f, "sortOrder", "0") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "The provider key itself is write-only. To rotate it, edit this credential's key in the OpenRouter dashboard or create a replacement here."
+                    }
+                ]
+            }
+        ],
+        headerActions: refreshActions()
+    }
+}

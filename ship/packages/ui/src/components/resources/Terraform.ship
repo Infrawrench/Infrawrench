@@ -1,0 +1,72 @@
+import { copyText } from "std/app"
+import { downloadText } from "std/dialog"
+import { jsonValue, readJson } from "std/json"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+
+// `target` names a resource, or only an account for everything in it.
+func exportTerraform(org: string, token: string, target: Json) Json {
+    if target.text("resourceId") == "" { return readJson(orgRequest(org, token, "GET", "/accounts/" + encodeUrlComponent(target.text("accountId")) + "/export-terraform", "")) }
+    path := "/resources/" + encodeUrlComponent(target.text("pluginId")) + "/" + encodeUrlComponent(target.text("resourceTypeId")) + "/export-terraform"
+    return readJson(orgRequest(org, token, "POST", path, Json { resourceId: target.get("resourceId"), accountId: target.get("accountId") }.encode()))
+}
+
+func plural(count: number, one: string, many: string) string { return count == 1 ? "1 " + one : count + " " + many }
+
+export func TerraformDialog(org: string, token: string, instance: string, target: Json, close: () => void) {
+    var current = ""
+    var result = jsonValue(null)
+    var problem = ""
+    var copied = false
+    if current != instance {
+        current = instance
+        result = jsonValue(null)
+        problem = ""
+        copied = false
+        spawn (() => {
+            answer := exportTerraform(org, token, target)
+            if current != instance { return }
+            problem = answer.text("error")
+            if problem == "" { result = answer }
+        })()
+    }
+    hcl := result.text("hcl")
+    unsupported := result.rows("unsupported")
+    quiet := "px-4 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary bg-surface-overlay hover:bg-surface-sunken rounded-lg disabled:opacity-50"
+    return (
+        <div role="dialog" ariaModal ariaLabel="Export to Terraform" class="absolute inset-0 bg-black/60 flex items-center justify-center p-4" onKeyDown={(key: string) => { if key == "escape" { close() } }}>
+            <div class="absolute inset-0" onClick={() => { close() }} />
+            <div class="bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[760px] max-w-full max-h-80/100 flex flex-col text-on-surface">
+                <div class="flex items-center justify-between px-6 py-4 border-b border-border shrink-0">
+                    <div class="flex flex-col gap-0.5 min-w-0">
+                        <h2 class="text-base font-semibold">Export to Terraform</h2>
+                        <span class="text-xs text-on-surface-faint truncate">{target.text("name")}</span>
+                    </div>
+                    <button ariaLabel="Close" class="text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { close() }}><icon name="x" class="size-[18px]" /></button>
+                </div>
+                <div class="flex flex-col gap-3 px-6 py-5 min-h-0 overflow-y-auto">
+                    {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : !result.present() ? <span role="status" class="text-sm text-on-surface-muted">Generating…</span> : null}
+                    {unsupported.length > 0 ? (
+                        <div class="rounded-lg bg-amber-500/10 border border-amber-500/40 px-3 py-2 flex flex-col gap-1 text-xs text-warning shrink-0 max-h-40 overflow-y-auto">
+                            <span class="whitespace-normal">{plural(unsupported.length, "resource has no Terraform mapping yet and was left out:", "resources have no Terraform mapping yet and were left out:")}</span>
+                            {unsupported.map((one) => (<span class="font-mono whitespace-normal">{one.text("displayName") + " (" + one.text("pluginId") + "/" + one.text("resourceTypeId") + ")" + (one.text("reason") != "" ? ": " + one.text("reason") : "")}</span>))}
+                        </div>
+                    ) : null}
+                    {hcl != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{plural(result.rows("exported").length, "resource", "resources") + " exported. Secrets are var.* inputs; set them locally (e.g. in a terraform.tfvars kept out of git), then run the terraform import hints to adopt the live resources."}</p> : null}
+                    {hcl != "" ? <div class="min-h-0 max-h-96 overflow-auto rounded-lg border border-border-strong bg-surface-sunken p-3"><pre class="text-xs font-mono text-on-surface-secondary whitespace-pre">{hcl}</pre></div> : null}
+                    {result.present() && hcl == "" ? <p class="text-sm text-on-surface-muted whitespace-normal">Nothing to export. None of these resources have a Terraform mapping yet.</p> : null}
+                </div>
+                <div class="px-6 py-4 border-t border-border flex justify-end gap-3 shrink-0">
+                    <button class={quiet} autoFocus onClick={() => { close() }}>Close</button>
+                    {hcl != "" ? <button class={quiet} onClick={() => {
+                        if !copyText(hcl) { problem = "Could not copy the configuration."; return }
+                        copied = true
+                        spawn (() => { sleep(1500); if current == instance { copied = false } })()
+                    }}>{copied ? "Copied" : "Copy HCL"}</button> : null}
+                    {hcl != "" ? <button class="px-4 py-2 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover rounded-lg" onClick={() => { if !downloadText("main.tf", hcl) { problem = "Could not save main.tf." } }}>Download main.tf</button> : null}
+                </div>
+            </div>
+        </div>
+    )
+}

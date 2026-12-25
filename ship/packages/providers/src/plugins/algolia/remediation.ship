@@ -1,0 +1,83 @@
+import { trim, len, substring, contains } from "std/str"
+import { remediationDateStamp, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func sanitizeFileSegment(raw: string) string {
+    allowed := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        out = out + (contains(allowed, ch) ? ch : "_")
+        i = i + 1
+    }
+    return out
+}
+
+func searchPlaceholders() Json[] {
+    return [
+        Json { name: "ALGOLIA_APPLICATION_ID", description: "The Algolia application id" },
+        Json { name: "ALGOLIA_API_KEY", description: "An Algolia API key with deleteIndex and settings ACLs" }
+    ]
+}
+
+func crawlerPlaceholders() Json[] {
+    return [
+        Json { name: "ALGOLIA_CRAWLER_USER_ID", description: "The Algolia Crawler user id" },
+        Json { name: "ALGOLIA_CRAWLER_API_KEY", description: "The Algolia Crawler API key" }
+    ]
+}
+
+export func algoliaRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if kind == "orphan" && typeId == "index" {
+        ext := trim(resource.text("externalId"))
+        name := ext != "" ? ext : remediationField(fields, "name")
+        if name == "" { return [] }
+        backup := sanitizeFileSegment(name) + "-settings-" + remediationDateStamp() + ".json"
+        return [
+            Json {
+                tool: "algolia",
+                command: "algolia settings get " + shellQuote(name) + " > " + shellQuote(backup),
+                description: "Save the index settings to a file so the index can be recreated.",
+                destructive: false,
+                placeholders: searchPlaceholders()
+            },
+            Json {
+                tool: "algolia",
+                command: "algolia indices delete " + shellQuote(name) + " --confirm",
+                description: "Delete the empty index and its settings.",
+                destructive: true,
+                placeholders: searchPlaceholders()
+            }
+        ]
+    }
+
+    if kind == "sleep-schedule" && typeId == "crawler" {
+        fieldId := remediationField(fields, "crawlerId")
+        id := fieldId != "" ? fieldId : trim(resource.text("externalId"))
+        if id == "" { return [] }
+        return [
+            Json {
+                tool: "algolia",
+                command: "algolia crawler pause " + shellQuote(id),
+                description: "Pause the crawler.",
+                destructive: false,
+                placeholders: crawlerPlaceholders()
+            },
+            Json {
+                tool: "algolia",
+                command: "algolia crawler run " + shellQuote(id),
+                description: "Resume the crawler.",
+                destructive: false,
+                placeholders: crawlerPlaceholders()
+            }
+        ]
+    }
+
+    return []
+}

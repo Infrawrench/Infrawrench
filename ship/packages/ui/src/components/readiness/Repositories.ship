@@ -1,0 +1,163 @@
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { toLower, splitOrEmpty } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { openExternalUrl } from "std/app"
+import { orgRequest } from "../organization"
+import { externalLink } from "../records"
+import { secondary, inputStyle } from "../settings/styles"
+import { repositories } from "../issues/destination"
+import { RepositoryRow } from "./RepositoryRow"
+import { getInventory, ReadinessHost } from "./model"
+
+export func availableRepositories(rows: Json[], options: Json[]) Json[] {
+    var existing: string[] = []
+    for row in rows { existing.push(toLower(row.text("repo"))) }
+    var choices: Json[] = []
+    for option in options {
+        name := option.text("fullName")
+        if name != "" && !includes(existing,toLower(name)) { choices.push(option) }
+    }
+    return choices
+}
+
+func Forge(link: Json) {
+    url := externalLink(link.text("url"))
+    domain := url == "" ? "" : splitOrEmpty(url,"/")[2]
+    return (
+        <div class="flex flex-col items-start mb-8 shrink-0">
+            <h2 class="mb-2 text-sm font-medium text-on-surface">Repositories</h2>
+            {domain != "" ? (
+                <button class={secondary()} onClick={() => { openExternalUrl(url) }}>{"Open Cryptography on " + domain}</button>
+            ) : (<p class="text-sm text-on-surface-faint">Your role cannot read the organization's repositories.</p>)}
+        </div>
+    )
+}
+
+export func Repositories(host: ReadinessHost, open: (location: string) => void) {
+    var owner = ""
+    var requested = ""
+    var revision = 0
+    var list = jsonValue(null)
+    var options = jsonValue(null)
+    var settings = jsonValue(null)
+    var forge = jsonValue(null)
+    var issue = ""
+    var actionIssue = ""
+    var expanded = ""
+    var adding = ""
+    var busy = ""
+    scope := host.scope
+    if owner != scope {
+        owner = scope
+        list = jsonValue(null); options = jsonValue(null)
+        settings = jsonValue(null); forge = jsonValue(null)
+        expanded = ""; adding = ""; busy = ""; actionIssue = ""
+        spawn (() => {
+            link := getInventory(host,"/forge")
+            if owner == scope { forge = link }
+        })()
+        if host.configure {
+            spawn (() => {
+                choices := repositories(host.org,host.token)
+                if owner == scope { options = choices }
+            })()
+            spawn (() => {
+                policy := getInventory(host,"/code/settings")
+                if owner == scope && policy.text("error") == "" { settings = policy }
+            })()
+        }
+    }
+    key := scope + "/" + revision
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            result := getInventory(host,"/code/repositories")
+            if requested != key { return }
+            if result.text("error") != "" { issue = result.text("error"); return }
+            list = result
+        })()
+    }
+    refresh := () => { if owner == scope { revision = revision + 1 } }
+    rows := list.rows("repositories")
+    choices := availableRepositories(rows,options.rows("rows"))
+    choice := options.get("byId").get(adding)
+    commit := (action: string, id: string, body: string) => {
+        if busy != "" || owner != scope { return }
+        if (action == "refresh" ? !host.write : !host.configure) { return }
+        var path = "/crypto/code/repositories"
+        var method = "POST"
+        if action == "settings" { path = "/crypto/code/settings"; method = "PUT" }
+        else if action != "add" {
+            if id == "" { return }
+            path = path + "/" + encodeUrlComponent(id)
+            if action == "refresh" { path = path + "/scan" }
+            else if action == "enable" { method = "PUT" }
+            else if action == "delete" { method = "DELETE" }
+            else { return }
+        }
+        busy = action + "/" + id
+        actionIssue = ""
+        spawn (() => {
+            result := readJson(orgRequest(host.org,host.token,method,path,body))
+            if owner != scope { return }
+            busy = ""
+            if result.text("error") != "" { actionIssue = result.text("error"); return }
+            if action == "settings" { settings = settings.merge(readJson(body)).merge(result) }
+            if action == "add" { adding = "" }
+            if action == "delete" && expanded == id { expanded = "" }
+            refresh()
+        })()
+    }
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="mb-8 flex flex-col shrink-0">
+                <div class="mb-2 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2">
+                        <h2 class="text-sm font-medium text-on-surface">GitHub repositories</h2>
+                        {list.present() ? <span class="text-sm text-on-surface-faint">{"" + rows.length}</span> : null}
+                    </div>
+                    <button class="text-xs text-on-surface-tertiary hover:text-on-surface" onClick={refresh}>Refresh</button>
+                </div>
+                {issue != "" ? <p role="alert" class="mb-2 text-xs text-danger whitespace-normal">{(list.present() ? "Couldn't refresh; showing the last loaded repositories. " : "Couldn't load the repositories: ") + issue}</p> : null}
+                {actionIssue != "" ? <p role="alert" class="mb-2 text-xs text-danger whitespace-normal">{actionIssue}</p> : null}
+                {!list.present() && issue == "" ? <p role="status" class="text-sm text-on-surface-faint">Loading…</p> : null}
+                {list.present() && !list.flag("appConfigured") ? <p class="mb-2 text-sm text-on-surface-faint whitespace-normal">This server has no GitHub App, so repositories are not scanned.</p> : null}
+                {list.present() && rows.length == 0 ? <p class="mb-2 text-sm text-on-surface-faint">No repository is scanned yet.</p> : null}
+                {rows.length > 0 ? (
+                    <div class="flex flex-col mb-3 rounded-xl border border-border">
+                        {rows.map((row) => (
+                            <RepositoryRow host={host} row={row} revision={revision} expanded={expanded == row.text("id")} busy={busy} open={open}
+                                expand={(target: string) => { expanded = target }} refresh={refresh} commit={commit} />
+                        ))}
+                    </div>
+                ) : null}
+                {host.configure && list.flag("appConfigured") ? (
+                    <div class="flex flex-col gap-3">
+                        <div class="flex flex-wrap items-end gap-2">
+                            <label class="flex flex-col flex-1 min-w-64">
+                                <span class="mb-1 text-xs text-on-surface-tertiary">Add a repository</span>
+                                <select class={inputStyle()} id="readiness-repository" ariaLabel="Add a repository" value={adding} onChange={(value: string) => { adding = value }}>
+                                    <option value="">{!options.present() ? "Loading…" : choices.length == 0 ? "No repositories available" : "Choose a repository"}</option>
+                                    {choices.map((item) => (<option value={item.text("id")}>{item.text("fullName")}</option>))}
+                                </select>
+                            </label>
+                            <button class={secondary()} disabled={busy != "" || !choice.present()} onClick={() => {
+                                if choice.present() { commit("add","",Json { installationId: choice.get("installationId"), repo: choice.text("fullName") }.encode()) }
+                            }}>{busy == "add/" ? "Adding…" : "Scan this repository"}</button>
+                        </div>
+                        {settings.present() ? (
+                            <label class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                                <input id="readiness-pr-checks" type="checkbox" class="size-[13px]" checked={settings.flag("prCheckEnabled")} disabled={busy != ""}
+                                    ariaLabel="Report new RSA or elliptic-curve cryptography in pull request checks" onChange={(next: bool) => { commit("settings","",Json { prCheckEnabled: next }.encode()) }} />
+                                <span>Report new RSA or elliptic-curve cryptography in pull request checks</span>
+                            </label>
+                        ) : null}
+                    </div>
+                ) : null}
+            </div>
+            {forge.flag("connected") ? (<Forge link={forge} />) : null}
+        </div>
+    )
+}

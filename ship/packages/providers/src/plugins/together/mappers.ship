@@ -1,0 +1,389 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { apiBase } from "./api"
+import { unixToIso, titleCase } from "./helpers"
+
+func nowIsoStr() string {
+    return isoFromMillis(now())
+}
+
+export func mapModel(model: Json, accountId: string) Json {
+    id := model.text("id")
+    name := model.text("display_name") != "" ? model.text("display_name") : id
+    createdRaw := unixToIso(model.get("created"))
+    createdAt := createdRaw != "" ? createdRaw : nowIsoStr()
+    pricing := model.get("pricing")
+
+    var fields = Json { name, modelId: id, createdAt }
+    if model.text("type") != "" { fields = fields.set("type", jsonValue(model.text("type"))) }
+    if model.text("organization") != "" { fields = fields.set("organization", jsonValue(model.text("organization"))) }
+    if model.get("context_length").present() { fields = fields.set("contextLength", model.get("context_length")) }
+    if model.text("license") != "" { fields = fields.set("license", jsonValue(model.text("license"))) }
+    if model.text("link") != "" { fields = fields.set("link", jsonValue(model.text("link"))) }
+    if pricing.get("input").present() { fields = fields.set("inputPrice", pricing.get("input")) }
+    if pricing.get("output").present() { fields = fields.set("outputPrice", pricing.get("output")) }
+    if pricing.get("hourly").present() { fields = fields.set("hourlyPrice", pricing.get("hourly")) }
+    if pricing.get("finetune").present() { fields = fields.set("finetunePrice", pricing.get("finetune")) }
+
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: "together",
+        resourceTypeId: "model",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            modelId: id,
+            modelName: name,
+            modelType: model.text("type")
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapFineTune(job: Json, accountId: string) Json {
+    id := job.text("id")
+    createdAt := job.text("created_at") != "" ? job.text("created_at") : nowIsoStr()
+    training := job.get("training_type")
+
+    var fields = Json { jobId: id, createdAt }
+    if job.text("status") != "" { fields = fields.set("status", jsonValue(job.text("status"))) }
+    if job.text("model") != "" { fields = fields.set("baseModel", jsonValue(job.text("model"))) }
+    if job.text("model_output_name") != "" { fields = fields.set("outputName", jsonValue(job.text("model_output_name"))) }
+    if job.text("training_file") != "" { fields = fields.set("trainingFile", jsonValue(job.text("training_file"))) }
+    if job.text("validation_file") != "" { fields = fields.set("validationFile", jsonValue(job.text("validation_file"))) }
+    if training.text("type") != "" { fields = fields.set("trainingType", jsonValue(training.text("type"))) }
+    if training.get("lora_r").present() { fields = fields.set("loraRank", training.get("lora_r")) }
+    if job.get("n_epochs").present() { fields = fields.set("epochs", job.get("n_epochs")) }
+    bsVal := job.get("batch_size")
+    if bsVal.present() {
+        bsNum := bsVal.kind() == "number" ? bsVal.asNum() : parseNumber(bsVal.asText())
+        if finite(bsNum) { fields = fields.set("batchSize", jsonValue(bsNum)) }
+    }
+    if job.get("learning_rate").present() { fields = fields.set("learningRate", job.get("learning_rate")) }
+    if job.get("token_count").present() { fields = fields.set("tokenCount", job.get("token_count")) }
+    if job.get("total_price").present() { fields = fields.set("totalPrice", job.get("total_price")) }
+    if job.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(job.text("updated_at"))) }
+
+    return Json {
+        id: accountId + ":fine-tune:" + id,
+        pluginId: "together",
+        resourceTypeId: "fine-tune",
+        accountId,
+        displayName: job.text("model_output_name") != "" ? job.text("model_output_name") : id,
+        fields,
+        resolvedOutputs: Json {
+            jobId: id,
+            outputName: job.text("model_output_name"),
+            status: job.text("status")
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: job.text("updated_at") != "" ? job.text("updated_at") : createdAt
+    }
+}
+
+export func mapFile(file: Json, accountId: string) Json {
+    id := file.text("id")
+    createdRaw := unixToIso(file.get("created_at"))
+    createdAt := createdRaw != "" ? createdRaw : nowIsoStr()
+    report := file.get("validation_report")
+    linesVal := file.get("LineCount").present() ? file.get("LineCount") : report.get("nlines")
+    filename := file.text("filename") != "" ? file.text("filename") : id
+
+    var fields = Json { filename, fileId: id, createdAt }
+    if file.text("purpose") != "" { fields = fields.set("purpose", jsonValue(file.text("purpose"))) }
+    if file.text("FileType") != "" { fields = fields.set("fileType", jsonValue(file.text("FileType"))) }
+    if file.get("bytes").present() { fields = fields.set("bytes", file.get("bytes")) }
+    if linesVal.present() { fields = fields.set("lineCount", linesVal) }
+    if file.text("processing_status") != "" { fields = fields.set("processingStatus", jsonValue(file.text("processing_status"))) }
+    if report.text("error") != "" { fields = fields.set("validationError", jsonValue(report.text("error"))) }
+
+    return Json {
+        id: accountId + ":file:" + id,
+        pluginId: "together",
+        resourceTypeId: "file",
+        accountId,
+        displayName: filename,
+        fields,
+        resolvedOutputs: Json { fileId: id, filename: file.text("filename") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapEndpoint(endpoint: Json, accountId: string) Json {
+    id := endpoint.text("id")
+    createdAt := endpoint.text("created_at") != "" ? endpoint.text("created_at") : nowIsoStr()
+    autoscaling := endpoint.get("autoscaling")
+    displayName := endpoint.text("display_name") != "" ? endpoint.text("display_name") : (endpoint.text("name") != "" ? endpoint.text("name") : id)
+
+    var fields = Json {
+        displayName,
+        endpointId: id,
+        model: endpoint.text("model"),
+        createdAt
+    }
+    if endpoint.text("name") != "" { fields = fields.set("name", jsonValue(endpoint.text("name"))) }
+    if endpoint.text("hardware") != "" { fields = fields.set("hardware", jsonValue(endpoint.text("hardware"))) }
+    if endpoint.text("state") != "" { fields = fields.set("state", jsonValue(endpoint.text("state"))) }
+    if autoscaling.get("min_replicas").present() { fields = fields.set("minReplicas", autoscaling.get("min_replicas")) }
+    if autoscaling.get("max_replicas").present() { fields = fields.set("maxReplicas", autoscaling.get("max_replicas")) }
+    if endpoint.text("type") != "" { fields = fields.set("type", jsonValue(endpoint.text("type"))) }
+    if endpoint.text("owner") != "" { fields = fields.set("owner", jsonValue(endpoint.text("owner"))) }
+
+    return Json {
+        id: accountId + ":endpoint:" + id,
+        pluginId: "together",
+        resourceTypeId: "endpoint",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {
+            endpointId: id,
+            endpointName: endpoint.text("name"),
+            baseUrl: apiBase()
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapManagedEndpoint(endpoint: Json, accountId: string) Json {
+    id := endpoint.text("id")
+    createdAt := endpoint.text("createdAt") != "" ? endpoint.text("createdAt") : nowIsoStr()
+    name := endpoint.text("name") != "" ? endpoint.text("name") : id
+
+    var fields = Json {
+        name,
+        endpointId: id,
+        deploymentCount: endpoint.rows("deployments").length,
+        createdAt
+    }
+    if endpoint.text("projectId") != "" { fields = fields.set("projectId", jsonValue(endpoint.text("projectId"))) }
+    if endpoint.text("endpointType") != "" { fields = fields.set("endpointType", jsonValue(endpoint.text("endpointType"))) }
+    if endpoint.text("visibility") != "" { fields = fields.set("visibility", jsonValue(endpoint.text("visibility"))) }
+    if endpoint.text("etag") != "" { fields = fields.set("etag", jsonValue(endpoint.text("etag"))) }
+    if endpoint.text("updatedAt") != "" { fields = fields.set("updatedAt", jsonValue(endpoint.text("updatedAt"))) }
+
+    return Json {
+        id: accountId + ":managed-endpoint:" + id,
+        pluginId: "together",
+        resourceTypeId: "managed-endpoint",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { endpointId: id, endpointName: endpoint.text("name") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: endpoint.text("updatedAt") != "" ? endpoint.text("updatedAt") : createdAt
+    }
+}
+
+export func mapCluster(cluster: Json, accountId: string) Json {
+    id := cluster.text("cluster_id")
+    createdAt := cluster.text("created_at") != "" ? cluster.text("created_at") : nowIsoStr()
+    name := cluster.text("cluster_name") != "" ? cluster.text("cluster_name") : id
+
+    var volumes: Json[] = []
+    for vol in cluster.rows("volumes") {
+        vid := vol.text("volume_id")
+        volumes.push(Json {
+            id: vid,
+            name: vol.text("volume_name") != "" ? vol.text("volume_name") : vid,
+            sizeTib: vol.get("size_tib").present() ? vol.get("size_tib") : jsonValue(null),
+            status: vol.text("status")
+        })
+    }
+    var workers: Json[] = []
+    for node in cluster.rows("gpu_worker_nodes") {
+        workers.push(Json {
+            host: node.text("host_name") != "" ? node.text("host_name") : node.text("node_id"),
+            status: node.text("status"),
+            gpus: node.get("num_gpus").present() ? node.get("num_gpus") : jsonValue(null),
+            cpus: node.get("num_cpu_cores").present() ? node.get("num_cpu_cores") : jsonValue(null),
+            memoryGib: node.get("memory_gib").present() ? node.get("memory_gib") : jsonValue(null)
+        })
+    }
+
+    var fields = Json {
+        clusterName: name,
+        clusterId: id,
+        gpuWorkerCount: workers.length,
+        controlPlaneCount: cluster.rows("control_plane_nodes").length,
+        createdAt
+    }
+    if cluster.text("status") != "" { fields = fields.set("status", jsonValue(cluster.text("status"))) }
+    if cluster.text("cluster_type") != "" { fields = fields.set("clusterType", jsonValue(cluster.text("cluster_type"))) }
+    if cluster.text("region") != "" { fields = fields.set("region", jsonValue(cluster.text("region"))) }
+    if cluster.text("gpu_type") != "" { fields = fields.set("gpuType", jsonValue(cluster.text("gpu_type"))) }
+    if cluster.get("num_gpus").present() { fields = fields.set("numGpus", cluster.get("num_gpus")) }
+    if cluster.get("num_reserved_gpus").present() { fields = fields.set("numReservedGpus", cluster.get("num_reserved_gpus")) }
+    if cluster.get("desired_preemptible_gpus").present() { fields = fields.set("desiredPreemptibleGpus", cluster.get("desired_preemptible_gpus")) }
+    if cluster.get("allocated_preemptible_gpus").present() { fields = fields.set("allocatedPreemptibleGpus", cluster.get("allocated_preemptible_gpus")) }
+    if cluster.text("billing_type") != "" { fields = fields.set("billingType", jsonValue(cluster.text("billing_type"))) }
+    if cluster.text("cuda_version") != "" { fields = fields.set("cudaVersion", jsonValue(cluster.text("cuda_version"))) }
+    if cluster.text("nvidia_driver_version") != "" { fields = fields.set("nvidiaDriverVersion", jsonValue(cluster.text("nvidia_driver_version"))) }
+    if cluster.get("num_cpu_workers").present() { fields = fields.set("numCpuWorkers", cluster.get("num_cpu_workers")) }
+    if volumes.length > 0 && volumes[0].text("id") != "" {
+        fields = fields.set("volumeId", jsonValue(volumes[0].text("id")))
+    }
+    if cluster.text("reservation_start_time") != "" { fields = fields.set("reservationStartTime", jsonValue(cluster.text("reservation_start_time"))) }
+    if cluster.text("reservation_end_time") != "" { fields = fields.set("reservationEndTime", jsonValue(cluster.text("reservation_end_time"))) }
+
+    return Json {
+        id: accountId + ":gpu-cluster:" + id,
+        pluginId: "together",
+        resourceTypeId: "gpu-cluster",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json {
+            clusterId: id,
+            clusterName: name,
+            region: cluster.text("region"),
+            __workers__: jsonValue(workers).encode(),
+            __volumes__: jsonValue(volumes).encode()
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapVolume(volume: Json, accountId: string) Json {
+    id := volume.text("volume_id")
+    name := volume.text("volume_name") != "" ? volume.text("volume_name") : id
+    timestamp := nowIsoStr()
+    var fields = Json { volumeName: name, volumeId: id }
+    if volume.get("size_tib").present() { fields = fields.set("sizeTib", volume.get("size_tib")) }
+    if volume.text("status") != "" { fields = fields.set("status", jsonValue(volume.text("status"))) }
+
+    return Json {
+        id: accountId + ":shared-volume:" + id,
+        pluginId: "together",
+        resourceTypeId: "shared-volume",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { volumeId: id, volumeName: name },
+        secretStates: [],
+        externalId: id,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func mapHardware(hardware: Json, accountId: string) Json {
+    id := hardware.text("id")
+    specs := hardware.get("specs")
+    createdAt := hardware.text("updated_at") != "" ? hardware.text("updated_at") : nowIsoStr()
+
+    var fields = Json { hardwareId: id }
+    if specs.text("gpu_type") != "" { fields = fields.set("gpuType", jsonValue(specs.text("gpu_type"))) }
+    if specs.get("gpu_count").present() { fields = fields.set("gpuCount", specs.get("gpu_count")) }
+    if specs.get("gpu_memory").present() { fields = fields.set("gpuMemoryGb", specs.get("gpu_memory")) }
+    if specs.text("gpu_link") != "" { fields = fields.set("gpuLink", jsonValue(specs.text("gpu_link"))) }
+    if hardware.get("pricing").get("cents_per_minute").present() {
+        fields = fields.set("centsPerMinute", hardware.get("pricing").get("cents_per_minute"))
+    }
+    if hardware.get("availability").text("status") != "" {
+        fields = fields.set("availability", jsonValue(hardware.get("availability").text("status")))
+    }
+    if hardware.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(hardware.text("updated_at"))) }
+
+    return Json {
+        id: accountId + ":hardware:" + id,
+        pluginId: "together",
+        resourceTypeId: "hardware",
+        accountId,
+        displayName: id,
+        fields,
+        resolvedOutputs: Json { hardwareId: id, gpuType: specs.text("gpu_type") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapBatch(batch: Json, accountId: string) Json {
+    id := batch.text("id")
+    createdAt := batch.text("created_at") != "" ? batch.text("created_at") : nowIsoStr()
+    shortId := len(id) > 8 ? substring(id, 0, 8) : id
+    displayName := batch.text("model_id") != "" ? batch.text("model_id") + " · " + shortId : id
+
+    var fields = Json { batchId: id, createdAt }
+    if batch.text("status") != "" { fields = fields.set("status", jsonValue(batch.text("status"))) }
+    if batch.text("model_id") != "" { fields = fields.set("model", jsonValue(batch.text("model_id"))) }
+    if batch.text("endpoint") != "" { fields = fields.set("endpoint", jsonValue(batch.text("endpoint"))) }
+    if batch.text("input_file_id") != "" { fields = fields.set("inputFileId", jsonValue(batch.text("input_file_id"))) }
+    if batch.text("output_file_id") != "" { fields = fields.set("outputFileId", jsonValue(batch.text("output_file_id"))) }
+    if batch.text("error_file_id") != "" { fields = fields.set("errorFileId", jsonValue(batch.text("error_file_id"))) }
+    if batch.get("file_size_bytes").present() { fields = fields.set("fileSizeBytes", batch.get("file_size_bytes")) }
+    if batch.get("progress").present() { fields = fields.set("progress", batch.get("progress")) }
+    if batch.text("job_deadline") != "" { fields = fields.set("jobDeadline", jsonValue(batch.text("job_deadline"))) }
+    if batch.text("error") != "" { fields = fields.set("error", jsonValue(batch.text("error"))) }
+    if batch.text("completed_at") != "" { fields = fields.set("completedAt", jsonValue(batch.text("completed_at"))) }
+
+    return Json {
+        id: accountId + ":batch:" + id,
+        pluginId: "together",
+        resourceTypeId: "batch",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { batchId: id, outputFileId: batch.text("output_file_id") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: batch.text("completed_at") != "" ? batch.text("completed_at") : createdAt
+    }
+}
+
+export func mapEvaluation(evaluation: Json, accountId: string) Json {
+    id := evaluation.text("workflow_id")
+    createdAt := evaluation.text("created_at") != "" ? evaluation.text("created_at") : nowIsoStr()
+    params := evaluation.get("parameters")
+    model := params.get("model").kind() == "string" ? params.text("model") : ""
+    judge := params.get("judge_model").kind() == "string" ? params.text("judge_model") : ""
+    evType := evaluation.text("type")
+    displayName := evType != "" ? titleCase(evType) + " · " + id : id
+
+    var fields = Json { workflowId: id, createdAt }
+    if evaluation.text("status") != "" { fields = fields.set("status", jsonValue(evaluation.text("status"))) }
+    if evType != "" { fields = fields.set("type", jsonValue(evType)) }
+    if evaluation.text("owner_id") != "" { fields = fields.set("ownerId", jsonValue(evaluation.text("owner_id"))) }
+    if model != "" { fields = fields.set("model", jsonValue(model)) }
+    if judge != "" { fields = fields.set("judgeModel", jsonValue(judge)) }
+    if params.kind() == "object" && params.keys().length > 0 {
+        fields = fields.set("parameters", jsonValue(params.encode()))
+    }
+    if evaluation.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(evaluation.text("updated_at"))) }
+
+    return Json {
+        id: accountId + ":evaluation:" + id,
+        pluginId: "together",
+        resourceTypeId: "evaluation",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { workflowId: id, status: evaluation.text("status") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: evaluation.text("updated_at") != "" ? evaluation.text("updated_at") : createdAt
+    }
+}

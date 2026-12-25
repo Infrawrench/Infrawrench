@@ -1,0 +1,209 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { floor, max, min, round } from "std/math"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { contains, toLower } from "std/str"
+import { ClientReply, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, secondsOf } from "./auth"
+import { activeFreeze } from "./freezes"
+import { findRow, rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { Alert, appUrl, nobodyElse, routeAlert } from "./deliver"
+
+// Leases that delete their resource when they run out. Nothing is deleted
+// before its time is up and two warnings have gone out, however late this runs.
+
+const CLAIM_SEC = 600
+const RETRY_SEC = 600
+const MAX_DELETES = 6
+const DAY = 86400
+const MIN_GAP_SEC = 600
+
+export struct LeaseStep {
+    // "first", "final", "delete" or "wait"
+    kind: string
+    until: number
+}
+
+// Times in Unix seconds, and 0 for a warning that has not gone out.
+export func nextLeaseStep(created: number, expires: number, first: number, final: number, now: number) LeaseStep {
+    life := max(0, expires - created)
+    firstAt := life <= DAY ? created : expires - min(3 * DAY, life / 3)
+    finalAt := life <= DAY ? created + life / 2 : expires - min(DAY, life / 12)
+    if first == 0 { return now >= firstAt ? LeaseStep { kind: "first", until: 0 } : LeaseStep { kind: "wait", until: firstAt } }
+    if final == 0 {
+        due := max(finalAt, first + max((expires - first) / 2, MIN_GAP_SEC))
+        return now >= due ? LeaseStep { kind: "final", until: 0 } : LeaseStep { kind: "wait", until: due }
+    }
+    return now >= expires ? LeaseStep { kind: "delete", until: 0 } : LeaseStep { kind: "wait", until: expires }
+}
+
+// Providers word it differently, but all of these mean it is already gone.
+export func alreadyGone(message: string) bool {
+    text := toLower(message)
+    for sign in ["not found", "notfound", "404", "does not exist", "no such", "already deleted", "nosuchentity", "nosuchbucket"] {
+        if contains(text, sign) { return true }
+    }
+    return false
+}
+
+// Delete a resource at its provider and then here. Returns what went wrong, or
+// nothing when it is gone.
+export func deleteAtProvider(services: ApiServices, orgId: string, accountId: string, typeId: string, resourceId: string) string {
+    reply := withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        if client.deleteResource == null { return ClientReply.Err(plugin.manifest.text("displayName") + " cannot delete " + typeId, 405) }
+        call := client.deleteResource
+        // Only an answer about the resource itself can mean that it is gone.
+        return match call(typeId, resourceId, accountId) {
+            ClientReply.Err(message, status) => alreadyGone(message) ? ClientReply.Void : ClientReply.Err(message, status),
+            other => other,
+        }
+    })
+    problem := match reply {
+        ClientReply.Err(message, _) => message != "" ? message : "The provider refused the delete",
+        _ => "",
+    }
+    if problem != "" { return problem }
+    match sqlExec(services.db, "UPDATE resources SET deleted_at = $1, updated_at = $1 WHERE organization_id = $2 AND id = $3 AND deleted_at IS NULL", [jsonValue(isoAt(currentUnixSec(services))), jsonValue(orgId), jsonValue(resourceId)]) {
+        ok(_) => {},
+        err(e) => { eprintln("Resource " + resourceId + " was deleted, but its row could not be updated: " + e.message) },
+    }
+    return ""
+}
+
+func span(seconds: number) string {
+    minutes := max(1, round(seconds / 60))
+    if minutes < 60 { return minutes + "m" }
+    hours := round(minutes / 60)
+    return hours < 48 ? hours + "h" : round(hours / 24) + "d"
+}
+
+func tell(services: ApiServices, lease: Json, title: string, body: string) void {
+    routed := routeAlert(services, Alert {
+        orgId: lease.text("organization_id"),
+        trigger: "expiryAlerts",
+        severity: "warning",
+        title,
+        body,
+        context: "",
+        url: appUrl(services, "/org/" + lease.text("organization_id") + "/expiring"),
+        pushData: Json { type: "expiry_alert", orgId: lease.text("organization_id") },
+        facts: Json {
+            accountId: lease.text("account_id"),
+            pluginId: lease.text("plugin_id"),
+            resourceTypeId: lease.text("resource_type_id"),
+            resourceId: lease.text("resource_id"),
+            key: lease.text("display_name")
+        }
+    }, nobodyElse(), "", false)
+    if routed.succeeded + routed.held == 0 { eprintln("[leases] nobody could be told: " + title) }
+}
+
+func record(services: ApiServices, lease: Json, action: string, problem: string) void {
+    var details = Json {
+        resourceId: lease.text("resource_id"),
+        pluginId: lease.text("plugin_id"),
+        resourceTypeId: lease.text("resource_type_id"),
+        displayName: lease.text("display_name")
+    }
+    if problem != "" { details = details.set("lastError", jsonValue(problem)) }
+    match sqlExec(
+        services.db,
+        "INSERT INTO audit_logs (id, organization_id, user_id, action, entity_type, entity_id, metadata, created_at) VALUES ($1, $2, $3, $4, 'resource_lease', $5, $6, $7)",
+        [jsonValue(uuid()), lease.get("organization_id"), lease.get("created_by_user_id"), jsonValue(action), lease.get("id"), jsonValue(details.encode()), jsonValue(isoAt(currentUnixSec(services)))]
+    ) {
+        ok(_) => {},
+        err(e) => { eprintln("[leases] audit entry not saved: " + e.message) },
+    }
+}
+
+// Move a lease this run has claimed. Someone who edited it since has changed
+// next_check_at, and then their schedule stands.
+func move(services: ApiServices, lease: Json, claim: string, changes: string, values: Json[]) bool {
+    var args: Json[] = [lease.get("id"), jsonValue(claim), jsonValue(isoAt(currentUnixSec(services)))]
+    for value in values { args.push(value) }
+    return match sqlExec(services.db, "UPDATE resource_leases SET updated_at = $3, " + changes + " WHERE id = $1 AND next_check_at = $2 AND status = 'active'", args) {
+        ok(info) => info.num("rowCount") > 0,
+        err(e) => {
+            eprintln("[leases] lease " + lease.text("id") + ": " + e.message)
+            return false
+        },
+    }
+}
+
+func advance(services: ApiServices, lease: Json, claim: string) void {
+    now := currentUnixSec(services)
+    expires := secondsOf(lease, "expires_at")
+    name := lease.text("display_name")
+    note := lease.text("note") != "" ? "\nNote: " + lease.text("note") : ""
+    step := nextLeaseStep(secondsOf(lease, "created_at"), expires, secondsOf(lease, "first_warning_at"), secondsOf(lease, "final_warning_at"), now)
+    if step.kind == "wait" {
+        _w := move(services, lease, claim, "next_check_at = $4", [jsonValue(isoFromMillis(round(step.until * 1000)))])
+        return
+    }
+    if step.kind != "delete" {
+        first := step.kind == "first"
+        after := nextLeaseStep(secondsOf(lease, "created_at"), expires, first ? now : secondsOf(lease, "first_warning_at"), first ? 0 : now, now)
+        next := isoFromMillis(round((after.kind == "wait" ? after.until : now) * 1000))
+        column := first ? "first_warning_at" : "final_warning_at"
+        if !move(services, lease, claim, column + " = $4, next_check_at = $5", [jsonValue(isoAt(now)), jsonValue(next)]) { return }
+        when := expires > now ? "in ~" + span(expires - now) : "as soon as it has been announced"
+        tell(
+            services,
+            lease,
+            first ? "Lease expiring: auto-delete of " + name + " is approaching" : "Lease expiring: " + name + " will be auto-deleted " + when,
+            (first ? name + " is leased until " + isoAt(expires) + " and will be deleted " + when + "." : "Final warning: " + name + " will be deleted " + when + " (lease expires " + isoAt(expires) + ").") + note + "\nCancel or extend the lease from the resource's Lease tab to keep it."
+        )
+        return
+    }
+
+    freeze := activeFreeze(services.db, lease.text("organization_id"), now)
+    if freeze.text("id") != "" {
+        _d := move(services, lease, claim, "next_check_at = $4, last_error = $5", [jsonValue(isoAt(now + RETRY_SEC)), jsonValue("Deferred: change freeze \"" + freeze.text("name") + "\" is in effect")])
+        return
+    }
+    found := findRow(services.db, "SELECT id, deleted_at FROM resources WHERE id = $1 AND organization_id = $2", [lease.get("resource_id"), lease.get("organization_id")])
+    if found.problem != "" {
+        // Not knowing is not the same as gone.
+        _r := move(services, lease, claim, "next_check_at = $4, last_error = $5", [jsonValue(isoAt(now + RETRY_SEC)), jsonValue(found.problem)])
+        return
+    }
+    stored := found.row
+    if !stored.present() || stored.get("deleted_at").present() {
+        _g := move(services, lease, claim, "status = 'deleted', completed_at = $4, next_check_at = NULL, last_error = NULL", [jsonValue(isoAt(now))])
+        return
+    }
+    problem := deleteAtProvider(services, lease.text("organization_id"), lease.text("account_id"), lease.text("resource_type_id"), lease.text("resource_id"))
+    if problem == "" {
+        _k := move(services, lease, claim, "status = 'deleted', completed_at = $4, next_check_at = NULL, last_error = NULL", [jsonValue(isoAt(now))])
+        record(services, lease, "resource_lease.auto_delete", "")
+        tell(services, lease, "Lease expired: " + name + " was deleted", name + " reached the end of its lease and was deleted as requested." + note)
+        return
+    }
+    attempts := lease.num("delete_attempts") + 1
+    eprintln("[leases] could not delete " + lease.text("resource_id") + ", attempt " + attempts + ": " + problem)
+    if attempts < MAX_DELETES {
+        _t := move(services, lease, claim, "next_check_at = $4, delete_attempts = $5, last_error = $6", [jsonValue(isoAt(now + RETRY_SEC)), jsonValue(attempts), jsonValue(problem)])
+        return
+    }
+    if !move(services, lease, claim, "status = 'failed', completed_at = $4, next_check_at = NULL, delete_attempts = $5, last_error = $6", [jsonValue(isoAt(now)), jsonValue(attempts), jsonValue(problem)]) { return }
+    record(services, lease, "resource_lease.give_up", problem)
+    tell(services, lease, "Lease auto-delete failed: " + name, name + "'s lease expired but the delete kept failing and was given up on.\nLast error: " + problem + "\nThe resource still exists. Delete it manually or re-arm the lease.")
+}
+
+export func runLeases(services: ApiServices) void {
+    now := isoAt(currentUnixSec(services))
+    due := rowsOrLog(services.db, "[leases]", "SELECT * FROM resource_leases WHERE auto_delete = $1 AND status = 'active' AND (next_check_at IS NULL OR next_check_at <= $2) LIMIT 20", [jsonValue(true), jsonValue(now)])
+    claim := isoAt(currentUnixSec(services) + CLAIM_SEC)
+    for lease in due {
+        // Of several servers, the one whose update lands does the work.
+        mine := match sqlExec(services.db, "UPDATE resource_leases SET next_check_at = $1 WHERE id = $2 AND status = 'active' AND (next_check_at IS NULL OR next_check_at <= $3)", [jsonValue(claim), lease.get("id"), jsonValue(now)]) {
+            ok(info) => info.num("rowCount") > 0,
+            err(_) => false,
+        }
+        if mine { advance(services, lease, claim) }
+    }
+}

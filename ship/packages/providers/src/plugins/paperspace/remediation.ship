@@ -1,0 +1,74 @@
+import { trim } from "std/str"
+import { remediationDateStamp, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func resourceRemediationId(resource: Json, fieldKey: string) string {
+    if fieldKey != "" {
+        fromField := trim(resource.get("fields").text(fieldKey))
+        if fromField != "" { return fromField }
+    }
+    return trim(resource.text("externalId"))
+}
+
+func pspaceCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "pspace",
+        command,
+        description,
+        destructive
+    }
+}
+
+export func paperspaceRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" { return [] }
+    resource := finding.get("resource")
+    typeId := resource.text("resourceTypeId")
+
+    if typeId == "machine" {
+        id := resourceRemediationId(resource, "")
+        if id == "" { return [] }
+        q := shellQuote(id)
+        if kind == "sleep-schedule" {
+            return [
+                pspaceCmd(
+                    "pspace machine stop " + q,
+                    "Stop the machine; compute stops billing, its disk keeps billing.",
+                    false
+                ),
+                pspaceCmd(
+                    "pspace machine start " + q,
+                    "Start the machine again.",
+                    false
+                )
+            ]
+        }
+        baseName := resource.text("displayName") != "" ? resource.text("displayName") : id
+        templateName := shellQuote(baseName + "-" + remediationDateStamp())
+        return [
+            pspaceCmd(
+                "pspace template create --name " + templateName + " --machine-id " + q,
+                "Save the machine's disk as a custom template (which bills its own storage); wait until it is ready before deleting.",
+                false
+            ),
+            pspaceCmd(
+                "pspace machine delete " + q,
+                "Delete the machine, its disk and its snapshots; only the template remains.",
+                true
+            )
+        ]
+    }
+
+    if typeId == "public-ip" && kind == "orphan" {
+        ip := resourceRemediationId(resource, "ip")
+        if ip == "" { return [] }
+        return [
+            pspaceCmd(
+                "pspace public-ip release " + shellQuote(ip),
+                "Release the unassigned static IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

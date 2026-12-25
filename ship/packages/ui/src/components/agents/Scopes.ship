@@ -1,0 +1,48 @@
+import { readJson, jsonArrayItems } from "std/json"
+import { includes, map } from "std/collections"
+import { strings } from "../records"
+import { toggleChoice } from "../services/form"
+
+func height(groups: Json[], columns: number) number {
+    if groups.length == 0 { return 34 }
+    var rows = 0
+    for group in groups {
+        n := group.rows("scopes").length
+        rows = rows + (columns == 1 ? n : (n + n % 2) / 2)
+    }
+    h := 18 + groups.length * 28 - 12 + rows * 20
+    return h > 256 ? 256 : h
+}
+
+export func ScopeChoices(groups: Json[], selected: string[], columns: number, disabled: bool, toggle: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            {groups.length == 0 ? (<span class="text-xs text-on-surface-tertiary">There is nothing here you can grant.</span>) : null}
+            {groups.map((group) => (
+                <div class="flex flex-col gap-1 shrink-0" role="group" ariaLabel={group.text("title")}>
+                    <span class="text-xs font-medium text-on-surface-secondary">{group.text("title")}</span>
+                    <div class="grid gap-x-4 gap-y-1" gridColumns={columns}>
+                        {group.rows("scopes").map((scope) => (
+                            <label class="flex items-center gap-2 text-xs" htmlFor={"agent-scope-" + scope.text("value")}>
+                                <input id={"agent-scope-" + scope.text("value")} type="checkbox" ariaLabel={scope.text("label")} checked={includes(selected,scope.text("value"))}
+                                    disabled={disabled} onChange={(checked: bool) => { if !disabled { toggle(scope.text("value")) } }} />
+                                <span>{scope.text("label")}</span>
+                            </label>
+                        ))}
+                    </div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Scopes(groups: string[], choices: string, columns: number, disabled: bool, change: (value: string) => void) {
+    items := map(groups,(item: string) => readJson(item))
+    selected := strings(readJson(choices).list())
+    return (
+        <div class="flex flex-col shrink-0 overflow-y-auto rounded border border-border bg-surface p-2" pixelHeight={height(items,columns)}>
+            <ScopeChoices groups={items} selected={selected} columns={columns} disabled={disabled}
+                toggle={(id: string) => { if !disabled { change(toggleChoice(jsonArrayItems(choices),id)) } }} />
+        </div>
+    )
+}

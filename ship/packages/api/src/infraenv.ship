@@ -1,0 +1,697 @@
+import { HttpReply, httpJson } from "std/http"
+import { SqlDb } from "std/sql"
+import { buildAad } from "std/crypto"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes } from "std/collections"
+import { contains, indexOf, join, len, replace, split, startsWith, substring, toLower, trim } from "std/str"
+import { clamp, trunc, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { ApiServices, Route, RouteContext, paramOf } from "./types"
+import { recordAuditEvent } from "./auth"
+import { Outcome, broken, done, findRow, findRows, openSecret, refusal, refused, rowsOrLog } from "./found"
+import { accountPlugin, withResource } from "./provider_call"
+
+// `.infraenv`: a committed map from variable names to where their values come
+// from. A value is {kind: "literal", value}, {kind: "resource", resourceId,
+// output}, {kind: "named-resource", match, output} or {kind: "secret", name}.
+// Nothing here is stored. Resolving asks the provider each time, so a password
+// changed there is in the next pull.
+
+const LONGEST = 262144
+// At most this many resources of one name are read, to say it is ambiguous.
+const NAMED = 10
+
+struct EnvSection {
+    name: string
+    entries: Json[]
+    vars: Json[]
+}
+
+export struct EnvFile {
+    // {line, message, key?}
+    problems: Json[]
+    // {key, value, line}
+    shared: Json[]
+    vars: Json[]
+    environments: EnvSection[]
+}
+
+struct Quoted {
+    value: string
+    // Where the text after it starts, or -1 if the quote never closed.
+    end: number
+}
+
+func charAt(text: string, i: number) string { return substring(text, i, i + 1) }
+func blankAt(text: string, i: number) bool { return i < len(text) && trim(charAt(text, i)) == "" }
+
+func doubleQuoted(text: string, start: number) Quoted {
+    var out = ""
+    var i = start + 1
+    for i < len(text) {
+        c := charAt(text, i)
+        if c == "\"" { return Quoted { value: out, end: i + 1 } }
+        if c == "\\" && i + 1 < len(text) {
+            i = i + 1
+            n := charAt(text, i)
+            out = out + (n == "n" ? "\n" : n == "r" ? "\r" : n == "t" ? "\t" : n)
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return Quoted { value: "", end: -1 }
+}
+
+func singleQuoted(text: string, start: number) Quoted {
+    rest := substring(text, start + 1, len(text))
+    close := indexOf(rest, "'")
+    return close < 0 ? Quoted { value: "", end: -1 } : Quoted { value: substring(rest, 0, close), end: start + 2 + close }
+}
+
+func onlyComment(rest: string) bool { return trim(rest) == "" || startsWith(trim(rest), "#") }
+
+func wrong(message: string) Json { return Json { problem: message } }
+
+// The arguments of `resource("a", "b")`, all double-quoted, or not `present`.
+func callArgs(text: string) Json {
+    var i = indexOf(text, "(") + 1
+    var args: string[] = []
+    for blankAt(text, i) { i = i + 1 }
+    if charAt(text, i) == ")" { return onlyComment(substring(text, i + 1, len(text))) ? jsonValue(args) : jsonValue(null) }
+    for true {
+        for blankAt(text, i) { i = i + 1 }
+        if charAt(text, i) != "\"" { return jsonValue(null) }
+        read := doubleQuoted(text, i)
+        if read.end < 0 { return jsonValue(null) }
+        args.push(read.value)
+        i = read.end
+        for blankAt(text, i) { i = i + 1 }
+        next := charAt(text, i)
+        i = i + 1
+        if next == ")" { return onlyComment(substring(text, i, len(text))) ? jsonValue(args) : jsonValue(null) }
+        if next != "," { return jsonValue(null) }
+    }
+    return jsonValue(null)
+}
+
+// `plugin/type` or `plugin/type@account`.
+func kindOf(kind: string, name: string) Json {
+    slash := indexOf(kind, "/")
+    if slash <= 0 { return jsonValue(null) }
+    rest := substring(kind, slash + 1, len(kind))
+    at := indexOf(rest, "@")
+    typeId := at < 0 ? rest : substring(rest, 0, at)
+    if typeId == "" || at == len(rest) - 1 { return jsonValue(null) }
+    found := Json { pluginId: substring(kind, 0, slash), resourceTypeId: typeId, name }
+    return at < 0 ? found : found.set("account", jsonValue(substring(rest, at + 1, len(rest))))
+}
+
+func kindText(wanted: Json) string { return wanted.text("pluginId") + "/" + wanted.text("resourceTypeId") + (wanted.get("account").present() ? "@" + wanted.text("account") : "") }
+
+func literal(value: string) Json { return Json { kind: "literal", value } }
+
+func readValue(raw: string) Json {
+    text := trim(raw)
+    if text == "" { return literal("") }
+    first := charAt(text, 0)
+    if first == "\"" || first == "'" {
+        read := first == "\"" ? doubleQuoted(text, 0) : singleQuoted(text, 0)
+        if read.end < 0 { return wrong("Unterminated quoted value") }
+        return onlyComment(substring(text, read.end, len(text))) ? literal(read.value) : wrong("Unexpected text after a quoted value")
+    }
+    if testPattern("^(resource|secret)\\s*\\(", "", text) {
+        args := callArgs(text)
+        if !args.present() { return wrong("Malformed reference: write resource(\"<id>\", \"<output>\") or secret(\"<name>\")") }
+        given := args.list()
+        if startsWith(text, "secret") {
+            return given.length == 1 && given[0].asText() != "" ? Json { kind: "secret", name: given[0] } : wrong("secret() takes one argument: secret(\"<name>\")")
+        }
+        if given.length == 3 {
+            wanted := kindOf(given[0].asText(), given[1].asText())
+            if !wanted.present() || given[1].asText() == "" || given[2].asText() == "" { return wrong("resource() by name takes resource(\"<plugin>/<type>[@<account>]\", \"<name>\", \"<output>\")") }
+            return Json { kind: "named-resource", "match": wanted, output: given[2] }
+        }
+        if given.length != 2 || given[0].asText() == "" || given[1].asText() == "" { return wrong("resource() takes resource(\"<id>\", \"<output>\") or resource(\"<plugin>/<type>\", \"<name>\", \"<output>\")") }
+        return Json { kind: "resource", resourceId: given[0], output: given[1] }
+    }
+    // As in dotenv, " #" starts a comment after a bare value.
+    var i = 0
+    for i < len(text) {
+        if blankAt(text, i) && charAt(text, i + 1) == "#" { return literal(trim(substring(text, 0, i))) }
+        i = i + 1
+    }
+    return literal(text)
+}
+
+func staysOpen(raw: string) bool { return startsWith(trim(raw), "\"") && doubleQuoted(trim(raw), 0).end < 0 }
+
+func keyFits(key: string) bool { return len(key) <= 256 && testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) }
+func nameFits(name: string) bool { return len(name) <= 64 && testPattern("^[A-Za-z0-9][A-Za-z0-9_-]*$", "", name) }
+
+func emptySection(name: string) EnvSection {
+    var none: Json[] = []
+    var noVars: Json[] = []
+    return EnvSection { name, entries: none, vars: noVars }
+}
+
+func hasKey(rows: Json[], key: string) bool {
+    for row in rows { if row.text("key") == key { return true } }
+    return false
+}
+
+func sectionNamed(file: EnvFile, name: string) EnvSection {
+    for one in file.environments { if one.name == name { return one } }
+    made := emptySection(name)
+    file.environments.push(made)
+    return made
+}
+
+export func parseInfraenv(source: string) EnvFile {
+    var problems: Json[] = []
+    var environments: EnvSection[] = []
+    // `kind` is "settings", "env" or "vars"; the base sections have no name.
+    base := emptySection("")
+    file := EnvFile { problems, shared: base.entries, vars: base.vars, environments }
+    var section = base
+    var kind = "env"
+    var declared: string[] = []
+    strays := dict<EnvSection>()
+    var count = 0
+    lines := split(replace(replace(source, "\r\n", "\n"), "\r", "\n"), "\n")
+    var i = 0
+    for i < lines.length {
+        number := i + 1
+        line := trim(lines[i])
+        i = i + 1
+        if line == "" || startsWith(line, "#") { continue }
+        if testPattern("^\\[[^\\]]*\\]\\s*(#.*)?$", "", line) {
+            name := trim(substring(line, 1, indexOf(line, "]")))
+            if name == "infrawrench" {
+                kind = "settings"
+            } else if name == "env" || name == "vars" {
+                kind = name
+                section = base
+            } else if startsWith(name, "env.") || startsWith(name, "vars.") {
+                kind = startsWith(name, "env.") ? "env" : "vars"
+                named := substring(name, len(kind) + 1, len(name))
+                if nameFits(named) {
+                    if includes(declared, kind + "." + named) { problems.push(Json { line: number, message: "[" + kind + "." + named + "] is declared twice" }) }
+                    declared.push(kind + "." + named)
+                    section = sectionNamed(file, named)
+                } else {
+                    problems.push(Json { line: number, message: "Invalid environment name \"" + named + "\": use letters, digits, - and _" })
+                    section = emptySection(named)
+                }
+            } else {
+                problems.push(Json { line: number, message: "Unknown section [" + name + "]: expected [infrawrench], [vars], [env], [vars.<name>] or [env.<name>]" })
+                kind = "env"
+                section = strays.has(name) ? strays.getOr(name, base) : emptySection(name)
+                strays.put(name, section)
+            }
+            continue
+        }
+        if !testPattern("^(export\\s+)?[^=\\s]+\\s*=", "", line) {
+            problems.push(Json { line: number, message: "Expected KEY = value" })
+            continue
+        }
+        equals := indexOf(line, "=")
+        named := trim(substring(line, 0, equals))
+        key := testPattern("^export\\s+\\S", "", named) ? trim(substring(named, 6, len(named))) : named
+        var raw = substring(line, equals + 1, len(line))
+        for i < lines.length && staysOpen(raw) {
+            raw = raw + "\n" + lines[i]
+            i = i + 1
+        }
+        value := readValue(raw)
+        failed := value.text("problem")
+        plain := value.text("kind") == "literal"
+        if kind == "settings" {
+            if key != "org" && key != "output" {
+                problems.push(Json { line: number, message: "Unknown setting \"" + key + "\": expected org or output" })
+            } else if failed != "" || !plain {
+                problems.push(Json { line: number, message: failed != "" ? failed : "The " + key + " setting takes a plain value" })
+            }
+            continue
+        }
+        if kind == "vars" {
+            if !keyFits(key) {
+                problems.push(Json { line: number, message: "Invalid substitution name \"" + key + "\": use letters, digits and _, not starting with a digit" })
+            } else if failed != "" || !plain {
+                problems.push(Json { line: number, message: failed != "" ? failed : key + ": a substitution takes a plain value, not a reference" })
+            } else if hasKey(section.vars, key) {
+                problems.push(Json { line: number, message: key + " is set twice in this section" })
+            } else {
+                section.vars.push(Json { key, value: value.get("value"), line: number })
+            }
+            continue
+        }
+        if !keyFits(key) {
+            problems.push(Json { line: number, key, message: "Invalid variable name \"" + key + "\": use letters, digits and _, not starting with a digit" })
+        } else if failed != "" {
+            problems.push(Json { line: number, key, message: failed })
+        } else if hasKey(section.entries, key) {
+            problems.push(Json { line: number, key, message: key + " is set twice in this section" })
+        } else {
+            count = count + 1
+            section.entries.push(Json { key, value, line: number })
+        }
+    }
+    if count > 2000 { problems.push(Json { line: 0, message: "Too many variables: at most 2000" }) }
+    if environments.length > 50 { problems.push(Json { line: 0, message: "Too many environments: at most 50" }) }
+    return file
+}
+
+func environmentOf(file: EnvFile, name: string) EnvSection {
+    if name != "" { for one in file.environments { if one.name == name { return one } } }
+    return emptySection("")
+}
+
+// What applies to an environment: the shared variables with its own on top.
+func entriesFor(file: EnvFile, name: string) Json[] {
+    own := environmentOf(file, name).entries
+    var out: Json[] = []
+    for entry in file.shared {
+        var used = entry
+        for mine in own { if mine.text("key") == entry.text("key") { used = mine } }
+        out.push(used)
+    }
+    for mine in own { if !hasKey(file.shared, mine.text("key")) { out.push(mine) } }
+    return out
+}
+
+func variablesFor(file: EnvFile, name: string, given: Json) Dict<string> {
+    out := dict<string>()
+    for v in file.vars { out.put(v.text("key"), v.text("value")) }
+    if name != "" {
+        out.put("environment", name)
+        for v in environmentOf(file, name).vars { out.put(v.text("key"), v.text("value")) }
+    }
+    for key in given.keys() { out.put(key, given.text(key)) }
+    return out
+}
+
+// `${name}` replaced; `$${` stays a literal `${`. Names without a value are
+// added to `missing`.
+func expandText(text: string, vars: Dict<string>, missing: string[]) string {
+    var out = ""
+    var rest = text
+    for true {
+        open := indexOf(rest, "${")
+        close := open < 0 ? -1 : indexOf(substring(rest, open, len(rest)), "}")
+        if close < 0 { return out + rest }
+        whole := substring(rest, open, open + close + 1)
+        name := trim(substring(whole, 2, len(whole) - 1))
+        if open > 0 && charAt(rest, open - 1) == "$" {
+            out = out + substring(rest, 0, open - 1) + whole
+        } else if vars.has(name) {
+            out = out + substring(rest, 0, open) + vars.getOr(name, "")
+        } else {
+            if !includes(missing, name) { missing.push(name) }
+            out = out + substring(rest, 0, open) + whole
+        }
+        rest = substring(rest, open + close + 1, len(rest))
+    }
+    return out
+}
+
+// A reference with its names filled in, or {problem}. A literal is as written.
+func expandValue(value: Json, vars: Dict<string>) Json {
+    if value.text("kind") == "literal" { return value }
+    var missing: string[] = []
+    var out = value
+    for key in ["resourceId", "name"] { if value.get(key).present() { out = out.set(key, jsonValue(expandText(value.text(key), vars, missing))) } }
+    if value.get("match").present() {
+        var wanted = value.get("match")
+        for key in ["pluginId", "resourceTypeId", "name", "account"] { if wanted.get(key).present() { wanted = wanted.set(key, jsonValue(expandText(wanted.text(key), vars, missing))) } }
+        out = out.set("match", wanted)
+    }
+    if value.get("output").present() { out = out.set("output", jsonValue(expandText(value.text("output"), vars, missing))) }
+    if missing.length == 0 { return out }
+    var names: string[] = []
+    for name in missing { names.push("${" + name + "}") }
+    return wrong("No value for " + join(names, ", ") + ": set it in [vars]" + (includes(missing, "environment") ? " or pick an environment" : ""))
+}
+
+func hasTemplate(value: Json) bool {
+    var none: string[] = []
+    if value.text("kind") == "literal" { return false }
+    return expandValue(value, dict<string>()).text("problem") != ""
+}
+
+func referenceKey(value: Json) string {
+    if value.text("kind") == "secret" { return "secret:" + value.text("name") }
+    if value.text("kind") == "resource" { return "id:" + value.text("resourceId") + "\0" + value.text("output") }
+    return "name:" + kindText(value.get("match")) + "\0" + value.get("match").text("name") + "\0" + value.text("output")
+}
+
+// Looking things up ----------------------------------------------------------
+
+const ROWS = "SELECT r.id, r.plugin_id, r.resource_type_id, r.account_id, r.parent_resource_id, r.display_name, a.display_name AS account_name FROM resources r INNER JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL"
+
+// {row, matches}. `row` is null unless exactly one resource fits.
+func lookUp(db: SqlDb, orgId: string, reference: Json) Json {
+    if reference.text("kind") == "resource" {
+        rows := rowsOrLog(db, "[env-files] resource", ROWS + " AND r.id = $2", [jsonValue(orgId), reference.get("resourceId")])
+        return Json { row: rows.length == 1 ? rows[0] : jsonValue(null), matches: rows.length }
+    }
+    wanted := reference.get("match")
+    var args = [jsonValue(orgId), wanted.get("pluginId"), wanted.get("resourceTypeId"), wanted.get("name")]
+    if wanted.get("account").present() { args.push(wanted.get("account")) }
+    rows := rowsOrLog(db, "[env-files] resource", ROWS + " AND r.plugin_id = $2 AND r.resource_type_id = $3 AND r.display_name = $4" + (args.length == 5 ? " AND a.display_name = $5" : "") + " ORDER BY r.id LIMIT " + NAMED, args)
+    return Json { row: rows.length == 1 ? rows[0] : jsonValue(null), matches: rows.length }
+}
+
+func secretRow(db: SqlDb, orgId: string, name: string) Json {
+    return findRow(db, "SELECT id, name, encrypted_value, encrypted_value_iv FROM workflow_secrets WHERE organization_id = $1 AND name = $2", [jsonValue(orgId), jsonValue(name)]).row
+}
+
+func hasValue(secret: Json) bool { return secret.text("encrypted_value") != "" && secret.text("encrypted_value_iv") != "" }
+
+func notFound(reference: Json, matches: number) string {
+    if reference.text("kind") == "resource" { return "No resource " + reference.text("resourceId") + " in this organization" }
+    wanted := reference.get("match")
+    what := kindText(wanted) + " named \"" + wanted.text("name") + "\""
+    if matches == 0 { return "No " + what + " in this organization" }
+    return (matches >= NAMED ? NAMED + " or more" : "" + matches) + " resources match " + what + ": add the account, as \"" + wanted.text("pluginId") + "/" + wanted.text("resourceTypeId") + "@<account>\", or pin one by id"
+}
+
+func typeOf(plugin: Plugin | null, typeId: string) Json {
+    return match plugin {
+        known: Plugin => {
+            for kind in known.resourceTypes { if kind.text("id") == typeId { return kind } }
+            return Json {}
+        },
+        _ => Json {},
+    }
+}
+
+func pluginName(plugin: Plugin | null, fallback: string) string { return match plugin { known: Plugin => known.manifest.text("displayName"), _ => fallback, } }
+
+func hides(output: Json) bool { return output.flag("sensitive") || output.flag("hidden") }
+
+func describeReference(services: ApiServices, reference: Json, found: Json) Json {
+    var out = Json { ref: referenceKey(reference), output: reference.get("output") }
+    out = reference.text("kind") == "resource" ? out.set("resourceId", reference.get("resourceId")) : out.merge(Json { "match": reference.get("match"), matches: found.get("matches") })
+    row := found.get("row")
+    if !row.present() { return out.merge(Json { found: false, outputKnown: false, sensitive: true }) }
+    plugin := accountPlugin(services, row.text("plugin_id"))
+    kind := typeOf(plugin, row.text("resource_type_id"))
+    var output = Json {}
+    for one in kind.rows("outputs") { if one.text("key") == reference.text("output") { output = one } }
+    known := output.text("key") != ""
+    out = out.merge(Json {
+        resourceId: row.get("id"),
+        found: true,
+        displayName: row.get("display_name"),
+        pluginId: row.get("plugin_id"),
+        pluginName: pluginName(plugin, row.text("plugin_id")),
+        resourceTypeId: row.get("resource_type_id"),
+        resourceTypeName: kind.text("displayName") != "" ? kind.text("displayName") : row.text("resource_type_id"),
+        accountId: row.get("account_id"),
+        accountName: row.get("account_name"),
+        outputKnown: known,
+        // An output the type does not declare may hold anything.
+        sensitive: !known || hides(output)
+    })
+    return known ? out.set("outputLabel", output.get("label")) : out
+}
+
+struct Noted {
+    seen: Dict<Json>
+}
+
+func note(into: Noted, entry: Json, message: string, scope: string) void {
+    said := scope != "" ? message + " (environment " + scope + ")" : message
+    into.seen.put(entry.num("line") + "\0" + said, Json { line: entry.num("line"), key: entry.get("key"), message: said })
+}
+
+// What every reference points at, and what is wrong with the file.
+export func describeInfraenv(services: ApiServices, orgId: string, source: string, given: Json) Outcome {
+    if len(source) > LONGEST { return refused(400, "The file is too large: at most " + LONGEST + " characters") }
+    file := parseInfraenv(source)
+    var scopes = [""]
+    for one in file.environments { scopes.push(one.name) }
+    unfilled := Noted { seen: dict<Json>() }
+    dangling := Noted { seen: dict<Json>() }
+    described := dict<Json>()
+    secrets := dict<Json>()
+    lookups := dict<Json>()
+    for scope in scopes {
+        vars := variablesFor(file, scope, given)
+        for entry in entriesFor(file, scope) {
+            value := expandValue(entry.get("value"), vars)
+            if value.text("problem") != "" {
+                note(unfilled, entry, value.text("problem"), scope)
+                continue
+            }
+            // Without substitutions a reference is the same in every environment.
+            where := hasTemplate(entry.get("value")) ? scope : ""
+            if value.text("kind") == "secret" {
+                name := value.text("name")
+                if !secrets.has(name) {
+                    row := secretRow(services.db, orgId, name)
+                    secrets.put(name, Json { name, found: row.present(), hasValue: hasValue(row) })
+                }
+                secret := secrets.getOr(name, Json {})
+                if !secret.flag("found") { note(dangling, entry, "No organization secret named " + name, where) } else if !secret.flag("hasValue") { note(dangling, entry, "The organization secret " + name + " has no value yet", where) }
+            } else if value.text("kind") != "literal" {
+                key := referenceKey(value)
+                if !described.has(key) {
+                    found := lookUp(services.db, orgId, value)
+                    lookups.put(key, found)
+                    described.put(key, describeReference(services, value, found))
+                }
+                about := described.getOr(key, Json {})
+                if !about.flag("found") { note(dangling, entry, notFound(value, lookups.getOr(key, Json {}).num("matches")), where) } else if !about.flag("outputKnown") { note(dangling, entry, about.text("resourceTypeName") + " has no output \"" + value.text("output") + "\"", where) }
+            }
+        }
+    }
+    var problems = file.problems
+    for key in unfilled.seen.keys() { problems.push(unfilled.seen.getOr(key, Json {})) }
+    for key in dangling.seen.keys() { problems.push(dangling.seen.getOr(key, Json {})) }
+    var environments: string[] = []
+    for one in file.environments { environments.push(one.name) }
+    var resources: Json[] = []
+    for key in described.keys() { resources.push(described.getOr(key, Json {})) }
+    var secretList: Json[] = []
+    for key in secrets.keys() { secretList.push(secrets.getOr(key, Json {})) }
+    return done(Json { problems, environments, resources, secrets: secretList })
+}
+
+// Values ---------------------------------------------------------------------
+
+func dotenvValue(value: string) string {
+    if testPattern("^[A-Za-z0-9_./:@%+,=~-]*$", "", value) && !contains(value, "\n") { return value }
+    if !contains(value, "'") && !contains(value, "\n") && !contains(value, "\r") { return "'" + value + "'" }
+    return "\"" + replace(replace(replace(replace(replace(value, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n"), "\r", "\\r"), "\t", "\\t") + "\""
+}
+
+// The first line is how the command line tool knows a file it wrote.
+func dotenvOf(values: Json[], source: string, environment: string) string {
+    var lines = [
+        "# Auto-generated by Infrawrench. Do not edit.",
+        "# Source: " + source + (environment != "" ? " (environment: " + environment + ")" : "") + ".",
+        "# Edit " + source + " instead, then run `infrawrench env pull` to regenerate this file.",
+        "# It holds secret values: keep it out of Git.",
+        ""
+    ]
+    for one in values { lines.push(one.text("key") + "=" + dotenvValue(one.text("value"))) }
+    return join(lines, "\n") + "\n"
+}
+
+// {value} or {problem}.
+func outputOf(services: ApiServices, orgId: string, row: Json, output: string) Json {
+    reply := withResource(services, orgId, row.text("account_id"), row.text("plugin_id"), row.text("parent_resource_id"), (_plugin: Plugin, client: PluginClient) => {
+        if client.resolveOutput == null { return ClientReply.Err("The provider cannot read this output", 400) }
+        resolve := client.resolveOutput
+        return resolve(row.text("resource_type_id"), row.text("id"), output, row.text("account_id"))
+    })
+    if !replyOk(reply) { return Json { problem: "Could not read " + output + " of " + row.text("display_name") + ": " + replyError(reply) } }
+    value := replyJson(reply)
+    return Json { value: value.kind() == "string" ? value : jsonValue(value.present() ? value.encode() : "") }
+}
+
+func secretValue(services: ApiServices, orgId: string, name: string) Json {
+    row := secretRow(services.db, orgId, name)
+    if !row.present() { return Json { problem: "No organization secret named " + name } }
+    if !hasValue(row) { return Json { problem: "The organization secret " + name + " has no value yet" } }
+    opened := openSecret(row.text("encrypted_value"), row.text("encrypted_value_iv"), services.encryptionKey, buildAad("workflowSecret", row.text("id"), "value"))
+    return opened.problem != "" ? Json { problem: "Could not read the organization secret " + name + ": " + opened.problem } : Json { value: opened.text }
+}
+
+// Every variable of one environment. One that cannot be read is reported and
+// left out, so it does not hold up the rest of a pull.
+export func resolveInfraenv(services: ApiServices, orgId: string, source: string, environment: string, given: Json, sourceName: string) Outcome {
+    if len(source) > LONGEST { return refused(400, "The file is too large: at most " + LONGEST + " characters") }
+    file := parseInfraenv(source)
+    if file.problems.length > 0 {
+        first := file.problems[0]
+        return refused(400, "The file has " + (file.problems.length == 1 ? "a problem" : file.problems.length + " problems") + ": " + (first.num("line") > 0 ? "line " + first.num("line") + ": " : "") + first.text("message"))
+    }
+    var names: string[] = []
+    for one in file.environments { names.push(one.name) }
+    if environment != "" && !includes(names, environment) {
+        return refused(400, "The file has no [env." + environment + "] section" + (names.length > 0 ? "; it declares " + join(names, ", ") : ""))
+    }
+    vars := variablesFor(file, environment, given)
+    // What several variables use is read once.
+    read := dict<Json>()
+    var values: Json[] = []
+    var problems: Json[] = []
+    for entry in entriesFor(file, environment) {
+        value := expandValue(entry.get("value"), vars)
+        var got = value
+        if value.text("problem") == "" && value.text("kind") != "literal" {
+            key := referenceKey(value)
+            if !read.has(key) {
+                if value.text("kind") == "secret" {
+                    read.put(key, secretValue(services, orgId, value.text("name")))
+                } else {
+                    found := lookUp(services.db, orgId, value)
+                    read.put(key, found.get("row").present() ? outputOf(services, orgId, found.get("row"), value.text("output")) : Json { problem: notFound(value, found.num("matches")) })
+                }
+            }
+            got = read.getOr(key, Json {})
+        }
+        if got.text("problem") != "" { problems.push(Json { line: entry.num("line"), key: entry.get("key"), message: got.get("problem") }) } else { values.push(Json { key: entry.get("key"), value: got.get("value") }) }
+    }
+    return done(Json {
+        environment: environment != "" ? jsonValue(environment) : jsonValue(null),
+        values,
+        problems,
+        dotenv: dotenvOf(values, sourceName != "" ? sourceName : ".infraenv", environment)
+    })
+}
+
+// Resources with outputs, for the editor's picker.
+func sourcesOf(services: ApiServices, orgId: string, wanted: string, limit: number) Outcome {
+    plugins := services.plugins ?? installedPlugins()
+    var args = [jsonValue(orgId)]
+    var kinds: string[] = []
+    for id in plugins.keys() {
+        match accountPlugin(services, id) {
+            plugin: Plugin => {
+                for kind in plugin.resourceTypes {
+                    if kind.rows("outputs").length == 0 { continue }
+                    args.push(jsonValue(id + ":" + kind.text("id")))
+                    kinds.push("$" + args.length)
+                }
+            },
+            _ => {},
+        }
+    }
+    var where = " AND r.plugin_id || ':' || r.resource_type_id IN (" + join(kinds, ", ") + ")"
+    if kinds.length == 0 { return done(Json { sources: kinds }) }
+    if wanted != "" {
+        args.push(jsonValue("%" + replace(replace(replace(toLower(wanted), "\\", "\\\\"), "%", "\\%"), "_", "\\_") + "%"))
+        like := " LIKE $" + args.length + " ESCAPE '\\'"
+        where = where + " AND (LOWER(r.display_name)" + like + " OR LOWER(r.id)" + like + " OR LOWER(r.resource_type_id)" + like + " OR LOWER(a.display_name)" + like + ")"
+    }
+    found := findRows(services.db, ROWS + where + " ORDER BY r.display_name LIMIT " + limit, args)
+    if found.problem != "" { return broken("[env-files] sources", found.problem) }
+    var sources: Json[] = []
+    for row in found.rows {
+        plugin := accountPlugin(services, row.text("plugin_id"))
+        kind := typeOf(plugin, row.text("resource_type_id"))
+        suggested := dict<string>()
+        templates := kind.rows("secretExportTemplates")
+        if templates.length > 0 { for one in templates[0].rows("entries") { suggested.put(one.text("outputKey"), one.text("envKey")) } }
+        var outputs: Json[] = []
+        for one in kind.rows("outputs") {
+            key := one.text("key")
+            shown := Json { key, label: one.get("label"), sensitive: hides(one) }
+            outputs.push(suggested.has(key) ? shown.set("suggestedKey", jsonValue(suggested.getOr(key, ""))) : shown)
+        }
+        sources.push(Json {
+            resourceId: row.get("id"),
+            displayName: row.get("display_name"),
+            pluginId: row.get("plugin_id"),
+            pluginName: pluginName(plugin, row.text("plugin_id")),
+            resourceTypeId: row.get("resource_type_id"),
+            resourceTypeName: kind.get("displayName"),
+            accountId: row.get("account_id"),
+            accountName: row.get("account_name"),
+            outputs
+        })
+    }
+    return done(Json { sources })
+}
+
+func answered(outcome: Outcome) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(200, outcome.value, Json {}) }
+
+export func infraenvRoutes() Route[] {
+    return [
+        Route { method: "POST", pattern: "/api/org/:orgId/env-files/describe", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => answered(describeInfraenv(ctx.services, paramOf(ctx, "orgId"), ctx.bodyJson.text("source"), ctx.bodyJson.get("vars"))) },
+        Route { method: "POST", pattern: "/api/org/:orgId/env-files/resolve", auth: "org", permission: "secrets:read", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            body := ctx.bodyJson
+            resolved := resolveInfraenv(ctx.services, orgId, body.text("source"), body.text("environment"), body.get("vars"), body.text("sourceName"))
+            if resolved.problem != "" { return refusal(resolved) }
+            // Names only: the values are the secrets this exists to hand out.
+            var variables: string[] = []
+            var failed: string[] = []
+            for one in resolved.value.rows("values") { variables.push(one.text("key")) }
+            for one in resolved.value.rows("problems") { failed.push(one.text("key")) }
+            recordAuditEvent(ctx.services, orgId, ctx.principal, "env_file.resolve", "env_file", body.text("sourceName") != "" ? body.text("sourceName") : ".infraenv", Json { environment: resolved.value.get("environment"), variables, failed })
+            return httpJson(200, resolved.value, Json {})
+        } },
+        Route { method: "GET", pattern: "/api/org/:orgId/env-files/sources", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => {
+            asked := ctx.req.queryParam("limit")
+            return answered(sourcesOf(ctx.services, paramOf(ctx, "orgId"), trim(ctx.req.queryParam("q")), asked != "" ? clamp(trunc(parseNumber(asked)), 1, 100) : 50))
+        } }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func problemsIn(source: string) string {
+        var out: string[] = []
+        for one in parseInfraenv(source).problems { out.push(one.num("line") + " " + one.text("message")) }
+        return join(out, "|")
+    }
+
+    [test]
+    func a_file_reads_like_production_reads_it() {
+        file := parseInfraenv("# top\nexport A = one two # note\nB=\"x\\n\\\"y\\\"\nz\"\nC=resource(\"r1\", \"host\") # db\n[vars]\nstage=dev\n[env.prod]\nD=resource(\"aws/rds@Main\", \"db-${stage}\", \"host\")\nA='1'\n[vars.prod]\nstage = prod\n")
+        assertEq(file.problems.length, 0)
+        assertEq(file.shared[0].get("value").text("value"), "one two")
+        assertEq(file.shared[1].get("value").text("value"), "x\n\"y\"\nz")
+        assertEq(file.shared[2].get("value").text("resourceId"), "r1")
+        entries := entriesFor(file, "prod")
+        assertEq(entries.length, 4)
+        assertEq(entries[0].get("value").text("value"), "1")
+        filled := expandValue(entries[3].get("value"), variablesFor(file, "prod", Json {}))
+        assertEq(filled.get("match").text("name"), "db-prod")
+        assertEq(filled.get("match").text("account"), "Main")
+        assertEq(expandValue(entries[3].get("value"), variablesFor(file, "prod", Json { stage: "qa" })).get("match").text("name"), "db-qa")
+    }
+
+    [test]
+    func what_is_wrong_is_said_with_its_line() {
+        assertEq(problemsIn("A"), "1 Expected KEY = value")
+        assertEq(problemsIn("A=1\nA=2\n[env.x]\n[env.x]"), "2 A is set twice in this section|4 [env.x] is declared twice")
+        assertEq(problemsIn("A=secret(\"a\", \"b\")\nB=resource(\"a\")\nC=\"x\" y\n[env.a b]\n[zz]"), "1 secret() takes one argument: secret(\"<name>\")|2 resource() takes resource(\"<id>\", \"<output>\") or resource(\"<plugin>/<type>\", \"<name>\", \"<output>\")|3 Unexpected text after a quoted value|4 Invalid environment name \"a b\": use letters, digits, - and _|5 Unknown section [zz]: expected [infrawrench], [vars], [env], [vars.<name>] or [env.<name>]")
+    }
+
+    [test]
+    func a_name_without_a_value_is_reported_and_an_escaped_one_is_kept() {
+        var missing: string[] = []
+        vars := dict<string>()
+        vars.put("a", "1")
+        assertEq(expandText("${a}-$${a}-${b}", vars, missing), "1-${a}-${b}")
+        assertEq(join(missing, ","), "b")
+    }
+
+    [test]
+    func dotenv_quotes_only_what_needs_it() {
+        assertEq(dotenvValue("a/b:1"), "a/b:1")
+        assertEq(dotenvValue("x y"), "'x y'")
+        assertEq(dotenvValue("it's"), "\"it's\"")
+        assertEq(dotenvValue("a\nb"), "\"a\\nb\"")
+    }
+}

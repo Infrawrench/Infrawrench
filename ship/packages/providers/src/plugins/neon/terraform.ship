@@ -1,0 +1,185 @@
+import { jsonValue } from "std/json"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfNum,
+    tfRef,
+    tfStr
+} from "@infrawrench/ship-plugin-base"
+
+// Terraform mapping for Neon: community provider `kislerdm/neon`.
+export func mapNeonTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "neon-project" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = resource.text("displayName") }
+        if name == "" { return jsonValue(null) }
+
+        var attributes = Json { name: tfStr(name) }
+        region := fieldString(fields, "region")
+        if region != "" { attributes = attributes.set("region_id", tfStr(region)) }
+        pgVersion := fieldNumber(fields, "pgVersion")
+        if pgVersion.kind() == "number" {
+            attributes = attributes.set("pg_version", tfNum(pgVersion.asNum()))
+        }
+
+        var resObj = Json {
+            "type": "neon_project",
+            name,
+            attributes
+        }
+        extId := resource.text("externalId")
+        if extId != "" { resObj = resObj.set("importId", jsonValue(extId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "neon-branch" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = resource.text("displayName") }
+        projectId := fieldString(fields, "projectId")
+        if name == "" || projectId == "" { return jsonValue(null) }
+
+        var attributes = Json {
+            project_id: tfStr(projectId),
+            name: tfStr(name)
+        }
+        if fieldBool(fields, "protected") {
+            attributes = attributes.set("protected", tfStr("yes"))
+        }
+
+        branchId := resource.text("externalId")
+        var resObj = Json {
+            "type": "neon_branch",
+            name,
+            attributes
+        }
+        if branchId != "" {
+            resObj = resObj.set("importId", jsonValue(projectId + "/" + branchId))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "neon-endpoint" {
+        projectId := fieldString(fields, "projectId")
+        branchId := fieldString(fields, "branchId")
+        if projectId == "" || branchId == "" { return jsonValue(null) }
+
+        var attributes = Json {
+            project_id: tfStr(projectId),
+            branch_id: tfStr(branchId)
+        }
+        epType := fieldString(fields, "type")
+        if epType != "" { attributes = attributes.set("type", tfStr(epType)) }
+        minCu := fieldNumber(fields, "autoscalingMinCu")
+        if minCu.kind() == "number" {
+            attributes = attributes.set("autoscaling_limit_min_cu", tfNum(minCu.asNum()))
+        }
+        maxCu := fieldNumber(fields, "autoscalingMaxCu")
+        if maxCu.kind() == "number" {
+            attributes = attributes.set("autoscaling_limit_max_cu", tfNum(maxCu.asNum()))
+        }
+        suspend := fieldNumber(fields, "suspendTimeout")
+        if suspend.kind() == "number" {
+            attributes = attributes.set("suspend_timeout_seconds", tfNum(suspend.asNum()))
+        }
+
+        var host = fieldString(fields, "host")
+        if host == "" { host = resource.text("displayName") }
+        resName := host != "" ? host : projectId + "-" + branchId
+
+        var resObj = Json {
+            "type": "neon_endpoint",
+            name: resName,
+            attributes
+        }
+        extId := resource.text("externalId")
+        if extId != "" { resObj = resObj.set("importId", jsonValue(extId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "neon-database" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = resource.text("displayName") }
+        projectId := fieldString(fields, "projectId")
+        branchId := fieldString(fields, "branchId")
+        if name == "" || projectId == "" || branchId == "" { return jsonValue(null) }
+
+        var attributes = Json {
+            project_id: tfStr(projectId),
+            branch_id: tfStr(branchId),
+            name: tfStr(name)
+        }
+        owner := fieldString(fields, "ownerName")
+        if owner != "" { attributes = attributes.set("owner_name", tfStr(owner)) }
+
+        return Json {
+            resource: Json {
+                "type": "neon_database",
+                name,
+                attributes,
+                importId: projectId + "/" + branchId + "/" + name
+            }
+        }
+    }
+
+    if rtId == "neon-role" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = resource.text("displayName") }
+        projectId := fieldString(fields, "projectId")
+        branchId := fieldString(fields, "branchId")
+        if name == "" || projectId == "" || branchId == "" { return jsonValue(null) }
+
+        var attributes = Json {
+            project_id: tfStr(projectId),
+            branch_id: tfStr(branchId),
+            name: tfStr(name)
+        }
+        if fieldBool(fields, "protected") {
+            attributes = attributes.set("protected", tfStr("yes"))
+        }
+
+        return Json {
+            resource: Json {
+                "type": "neon_role",
+                name,
+                attributes,
+                importId: projectId + "/" + branchId + "/" + name,
+                comments: [
+                    "Role passwords are not exported. Rotate credentials after import if needed."
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func neonTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "neon",
+            source: "kislerdm/neon",
+            version: "~> 0.6"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.neon_api_key")
+        },
+        variables: [
+            Json {
+                name: "neon_api_key",
+                description: "Neon API key (console.neon.tech → Account Settings → API Keys)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "neon-project",
+            "neon-branch",
+            "neon-endpoint",
+            "neon-database",
+            "neon-role"
+        ]
+    }
+}

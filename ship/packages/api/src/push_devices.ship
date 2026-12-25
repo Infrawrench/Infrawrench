@@ -1,0 +1,55 @@
+import { uuid } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { len, substring, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { broken, findRow, findRows, refusal } from "./found"
+
+// The phones a person gets notifications on.
+
+const NOT_A_TOKEN = "expoPushToken must be an ExponentPushToken[...] string"
+
+func register(ctx: RouteContext) HttpReply {
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Invalid request body") }
+    token := trim(body.text("expoPushToken"))
+    if body.get("expoPushToken").present() && body.get("expoPushToken").kind() != "string" { return jsonError(400, "expoPushToken must be a string") }
+    if !testPattern("^Expo(nent)?PushToken\\[.+\\]$", "", token) { return jsonError(400, NOT_A_TOKEN) }
+    if len(token) > 500 { return jsonError(400, "expoPushToken is too long") }
+    platform := body.text("platform")
+    if platform != "ios" && platform != "android" { return jsonError(400, "platform must be \"ios\" or \"android\"") }
+    if body.get("deviceName").present() && body.get("deviceName").kind() != "string" { return jsonError(400, "deviceName must be a string") }
+    name := substring(trim(body.text("deviceName")), 0, 100)
+    // A phone that changed hands moves to whoever signed in last.
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO push_devices (id, user_id, expo_push_token, platform, device_name, last_seen_at, failure_count, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 0, $6, $6) ON CONFLICT (expo_push_token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform, device_name = excluded.device_name, last_seen_at = excluded.last_seen_at, failure_count = 0, disabled_at = NULL, updated_at = excluded.updated_at RETURNING id",
+        [jsonValue(uuid()), jsonValue(ctx.principal.userId), jsonValue(token), jsonValue(platform), name != "" ? jsonValue(name) : jsonValue(null), jsonValue(isoFromMillis(currentMillis(ctx.services)))]
+    )
+    return saved.problem != "" ? refusal(broken("[push]", saved.problem)) : httpJson(200, Json { id: saved.row.text("id") }, Json {})
+}
+
+func listed(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT * FROM push_devices WHERE user_id = $1 ORDER BY created_at", [jsonValue(ctx.principal.userId)])
+    if found.problem != "" { return refusal(broken("[push]", found.problem)) }
+    var out: Json[] = []
+    for row in found.rows { out.push(Json { id: row.text("id"), platform: row.text("platform"), deviceName: row.get("device_name"), lastSeenAt: timeOrNull(row, "last_seen_at"), disabled: row.text("disabled_at") != "" }) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func remove(ctx: RouteContext) HttpReply {
+    gone := findRow(ctx.db, "DELETE FROM push_devices WHERE id = $1 AND user_id = $2 RETURNING id", [jsonValue(paramOf(ctx, "id")), jsonValue(ctx.principal.userId)])
+    if gone.problem != "" { return refusal(broken("[push]", gone.problem)) }
+    return gone.row.present() ? httpJson(200, Json { ok: true }, Json {}) : jsonError(404, "Device not found")
+}
+
+export func pushDeviceRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/push/devices", auth: "session", permission: "", handler: listed },
+        Route { method: "POST", pattern: "/api/push/devices", auth: "session", permission: "", handler: register },
+        Route { method: "DELETE", pattern: "/api/push/devices/:id", auth: "session", permission: "", handler: remove }
+    ]
+}

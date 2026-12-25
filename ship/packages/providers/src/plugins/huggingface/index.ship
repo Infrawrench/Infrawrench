@@ -1,0 +1,134 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim, join } from "std/str"
+import { ClientReply, HostServices, HttpHostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { createHuggingFaceClient } from "./client"
+import { hubBase, hfRequest } from "./http"
+import { completeHuggingFaceOAuth } from "./oauth"
+import { huggingfaceRemediationCommands } from "./remediation"
+import { parseHfStatusFeed } from "./status_feed"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listHuggingFaceCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "namespace" { return ClientReply.Ok(jsonValue([])) }
+    token := trim(creds.text("apiToken"))
+    if token == "" { return ClientReply.Err("Enter an access token first.", 0) }
+    http := httpOf(services)
+    ctx := Json { token, caCert: creds.text("caCert") }
+    res := hfRequest(ctx, http, "GET", hubBase() + "/api/whoami-v2", jsonValue(null))
+    if !res.flag("ok") {
+        if res.num("status") == 401 {
+            return ClientReply.Err("Hugging Face rejected the access token.", 401)
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+    me := res.get("body")
+    var options: Json[] = []
+    meName := me.text("name")
+    if meName != "" {
+        full := me.text("fullname")
+        options.push(Json {
+            id: meName,
+            label: full != "" ? full + " (" + meName + ")" : meName,
+            description: me.flag("isPro") ? "Your user · PRO" : "Your user"
+        })
+    }
+    for org in me.rows("orgs") {
+        oName := org.text("name")
+        if oName == "" { continue }
+        full := org.text("fullname")
+        var descParts: string[] = ["Organization"]
+        if org.text("plan") != "" { descParts.push(org.text("plan")) }
+        if org.text("roleInOrg") != "" { descParts.push(org.text("roleInOrg")) }
+        options.push(Json {
+            id: oName,
+            label: full != "" ? full + " (" + oName + ")" : oName,
+            description: join(descParts, " · ")
+        })
+    }
+    return ClientReply.Ok(jsonValue(options))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createHuggingFaceClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => feedRows(parseHfStatusFeed(body)),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listHuggingFaceCredentialOptions(fieldKey, creds, HostServices {}),
+        remediationCommands: (finding: Json) => huggingfaceRemediationCommands(finding),
+        completeOAuthConnection: (tokens: Json, http: HttpHostServices) => completeHuggingFaceOAuth(tokens, http)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "huggingface")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected huggingface resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"name\":\"tester\",\"orgs\":[],\"items\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":res-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-hf",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => { fail("expected PluginClient for huggingface") },
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "expected parseStatusFeed")
+        if parseFeed != null {
+            assertEq(parseFeed("{\"included\":[]}").length, 0)
+            assert(feedProblem(parseFeed("")) != "")
+        }
+    }
+}

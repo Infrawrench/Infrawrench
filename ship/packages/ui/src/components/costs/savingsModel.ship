@@ -1,0 +1,123 @@
+import { includes, compareText } from "std/collections"
+import { trim, len, toUpper } from "std/str"
+import { testPattern } from "std/regex"
+import { finite, round, parseNumber } from "std/math"
+import { nullable } from "../records"
+import { validDay } from "../dates"
+import { saveRecord } from "./feeds"
+
+export func statusLabels() Json {
+    return Json { ready: "Ready for review", in_progress: "In progress", completed: "Completed", archived: "Archived" }
+}
+
+export func findingChange(keys: string[], status: string, note: string) Json {
+    if keys.length == 0 || !includes(statusLabels().keys(),status) { return Json { error: "Select a finding and a status." } }
+    if keys.length > 500 { return Json { error: "At most 500 findings per change." } }
+    if len(trim(note)) > 1000 { return Json { error: "note must be at most 1000 characters." } }
+    body := Json { keys, status, note: nullable(note) }
+    return Json { method: "POST", path: "/savings/findings/status", body }
+}
+
+export func savingsInput(item: Json) Json {
+    if item.text("editable") == "none" { return Json { error: "This saving comes from a commitment and can’t be changed here." } }
+    first := item.text("occurredOn")
+    end := item.text("endedOn")
+    if !validDay(first) || (end != "" && (!validDay(end) || compareText(first,end) > 0)) { return Json { error: "Check the dates for this saving." } }
+    var body = Json { note: null, endedOn: null, horizonMonths: null, costCentreId: null }
+    note := trim(item.text("note"))
+    if len(note) > 2000 { return Json { error: "Keep the note under 2,000 characters." } }
+    if note != "" { body = body.set("note",note) }
+    if end != "" { body = body.set("endedOn",end) }
+    if item.text("costCentreId") != "" { body = body.set("costCentreId",item.text("costCentreId")) }
+    if item.text("horizonMonths") != "" {
+        months := parseNumber(item.text("horizonMonths"))
+        if !finite(months) || round(months) != months || months < 1 || months > 36 { return Json { error: "The horizon must be 1–36 months." } }
+        body = body.set("horizonMonths",months)
+    }
+    if item.text("editable") == "annotate" {
+        if item.text("id") == "" { return Json { error: "Choose a saving." } }
+        return saveRecord("/savings/events",item.text("id"),body).set("method","PATCH")
+    }
+    title := trim(item.text("title"))
+    projected := parseNumber(item.text("projectedMonthlyAmount"))
+    currency := toUpper(trim(item.text("currency")))
+    if title == "" || len(title) > 200 { return Json { error: "Enter a title up to 200 characters." } }
+    if !finite(projected) || projected <= 0 || projected > 1e8 { return Json { error: "Enter a positive monthly saving." } }
+    if !testPattern("^[A-Z]{3}$","",currency) { return Json { error: "Enter a three-letter currency code." } }
+    body = body.merge(Json { accountId: null, resourceId: null })
+    for key in ["accountId","resourceId"] {
+        if item.text(key) != "" { body = body.set(key,item.text(key)) }
+    }
+    body = body.merge(Json { title, occurredOn: first, projectedMonthlyAmount: projected, currency })
+    return saveRecord("/savings/events",item.text("id"),body)
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert } from "std/testing"
+
+    [test]
+    func savings_actions_keep_auto_rows_immutable_annotate_eligible_and_validate_new() {
+        evt := Json {
+            title: "Moved region",
+            occurredOn: "2026-01-01",
+            currency: "usd",
+            projectedMonthlyAmount: "12.50"
+        }
+        assert(savingsInput(evt).equivalent(Json {
+            method: "POST",
+            path: "/savings/events",
+            body: Json {
+                title: "Moved region",
+                occurredOn: "2026-01-01",
+                note: jsonValue(null),
+                endedOn: jsonValue(null),
+                currency: "USD",
+                projectedMonthlyAmount: 12.5,
+                accountId: jsonValue(null),
+                resourceId: jsonValue(null),
+                costCentreId: jsonValue(null),
+                horizonMonths: jsonValue(null)
+            }
+        }))
+
+        badPatches := [
+            Json { editable: "none" },
+            Json { editable: "annotate" },
+            Json { title: "" },
+            Json { currency: "US" },
+            Json { projectedMonthlyAmount: "-15" },
+            Json { endedOn: "2025-12-31" }
+        ]
+        for patch in badPatches {
+            assert(savingsInput(evt.merge(patch)).text("error") != "")
+        }
+
+        annotated := savingsInput(evt.merge(Json {
+            id: "e/1",
+            editable: "annotate",
+            note: " Confirmed ",
+            endedOn: "2026-02-15"
+        }))
+        assert(annotated.equivalent(Json {
+            method: "PATCH",
+            path: "/savings/events/e%2F1",
+            body: Json {
+                note: "Confirmed",
+                endedOn: "2026-02-15",
+                costCentreId: jsonValue(null),
+                horizonMonths: jsonValue(null)
+            }
+        }))
+
+        assert(findingChange(["a", "b"], "in_progress", " Assigned ").equivalent(Json {
+            method: "POST",
+            path: "/savings/findings/status",
+            body: Json { keys: ["a", "b"], status: "in_progress", note: "Assigned" }
+        }))
+        var emptyKeys: string[] = []
+        assert(findingChange(emptyKeys, "ready", "").text("error") != "")
+        assert(findingChange(["a"], "unsupported", "").text("error") != "")
+    }
+}

@@ -1,0 +1,907 @@
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { dateText, numberText } from "std/intl"
+import { jsonValue } from "std/json"
+import { abs, fixed, floor, max, min, precision, round, parseNumber } from "std/math"
+import { findMatches, matchPositions, testPattern } from "std/regex"
+import { join, replace, split, startsWith, substring, toLower, trim, trimEnd, asciiSlug } from "std/str"
+import { utcMillis, isoMillis } from "std/time"
+import { figureText, otherColor } from "./pdf_report"
+import { dayOf, dayPlus } from "./ranges"
+
+// Turns the answers behind dashboard cards, saved reports and canvas blocks
+// into sections of a printed report (see pdf_report.ship). Nothing is fetched
+// here.
+
+const MOST_ROWS = 50
+const OTHER = "__other__"
+
+// A section, and the line a message quotes from it, or "".
+export struct Card {
+    section: Json
+    highlight: string
+}
+
+func none() Json { return jsonValue(null) }
+
+func words_(text: string, tone: string) Json { return tone == "" ? Json { kind: "text", text } : Json { kind: "text", text, tone } }
+
+func plainCard(title: string, block: Json) Card { return Card { section: Json { title, blocks: [block] }, highlight: "" } }
+
+export func noteCard(title: string, note: string) Card { return plainCard(title, words_(note, "muted")) }
+
+export func failedCard(title: string, problem: string) Card { return plainCard(title != "" ? title : "Card", words_("This card could not be rendered: " + problem, "danger")) }
+
+export func noCostsCard(title: string) Card { return noteCard(title != "" ? title : "Cost card", "This card shows cost data, which your role does not include (costs:read).") }
+
+export func pdfName(name: string, fallback: string) string {
+    slug := asciiSlug(name, 80)
+    return (slug != "" ? slug : fallback) + ".pdf"
+}
+
+// What an attachment or a download is served with.
+export func pdfHeaders(name: string, size: number) Json {
+    return Json {
+        "content-type": "application/pdf",
+        "content-disposition": "attachment; filename=\"" + name + "\"; filename*=UTF-8''" + name,
+        "content-length": "" + size,
+        // Spend figures: no shared cache may keep a copy.
+        "cache-control": "private, no-store"
+    }
+}
+
+func money(amount: number, currency: string) string { return figureText(amount, Json { currency }, false) }
+
+func anyOr(text: string, fallback: string) string { return text != "" ? text : fallback }
+
+// ---------------------------------------------------------------------------
+// What a cost graph's settings say
+// ---------------------------------------------------------------------------
+
+func rangeName(preset: string) string {
+    return Json {
+        "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days", mtd: "Month to date", last_month: "Last month",
+        qtd: "Quarter to date", ytd: "Year to date", "6m": "Last 6 months", "12m": "Last 12 months"
+    }.text(preset)
+}
+
+func dimensionName(dimension: string) string {
+    return Json {
+        provider: "Provider", account: "Account", service: "Service", region: "Region", resource: "Resource", tag: "Tag",
+        charge_type: "Charge type", commitment: "Commitment", virtual_tag: "Virtual tag"
+    }.text(dimension)
+}
+
+func byName(dimension: string, key: string) string {
+    if dimension == "tag" { return trim("tag " + key) }
+    return dimension == "virtual_tag" ? trim("virtual tag " + key) : toLower(dimensionName(dimension))
+}
+
+func relative(config: Json) string { return config.get("dateRange").text("kind") == "relative" ? rangeName(config.get("dateRange").text("preset")) : "" }
+
+func round_(config: Json) bool { return config.text("chartType") == "pie" || config.text("chartType") == "donut" }
+
+func grouped(config: Json) bool { return config.text("groupBy") != "" && config.text("groupBy") != "none" }
+
+func binOf(config: Json) string {
+    bin := config.text("binning")
+    return bin == "" || bin == "cumulative" ? "daily" : bin
+}
+
+func runningTotal(config: Json) bool { return config.text("binning") == "cumulative" || config.flag("cumulative") }
+
+export func describeConfig(config: Json, first: string, last: string) string {
+    span := first + " to " + last
+    said := relative(config)
+    var parts: string[] = [said != "" ? said + " (" + span + ")" : span, binOf(config)]
+    if runningTotal(config) { parts.push("cumulative") }
+    if config.text("measure") == "usage" { parts.push("usage" + (config.text("usageUnit") != "" ? " in " + config.text("usageUnit") : "")) }
+    if config.text("measure") == "count" { parts.push("count") }
+    if config.text("xAxis") != "" && !round_(config) {
+        parts.push(byName(config.text("xAxis"), config.text("xAxisTagKey")) + " on the x axis")
+        if grouped(config) { parts.push("segmented by " + byName(config.text("groupBy"), config.text("groupByTagKey"))) } else if config.flag("segmentByDate") { parts.push("segmented by date bin") }
+    } else if grouped(config) {
+        parts.push("by " + byName(config.text("groupBy"), config.text("groupByTagKey")))
+    }
+    if config.text("costBasis") != "" { parts.push(config.text("costBasis") + " basis") }
+    if config.flag("adjusted") { parts.push("billing rules applied") }
+    if config.rows("filters").length > 0 || config.text("savedFilterId") != "" { parts.push("filtered") }
+    return join(parts, " · ")
+}
+
+export func shortDate(bucket: string, bin: string) string {
+    at := isoMillis(bucket + "T00:00:00.000Z")
+    if bin == "quarterly" && testPattern("^[0-9]{4}-[0-9]{2}-", "", bucket) { return "Q" + (floor((parseNumber(substring(bucket, 5, 7)) - 1) / 3) + 1) + " " + substring(bucket, 0, 4) }
+    return anyOr(dateText(at, bin == "monthly" ? "month" : "month-day", "en-US", "UTC"), bucket)
+}
+
+func percentChange(now: number, before: number) string {
+    if before == 0 { return "new" }
+    percent := (now - before) / before * 100
+    return (percent >= 0 ? "+" : "") + fixed(percent, 1) + "%"
+}
+
+func signedChange(now: number, before: number, format: Json) string { return (now > before ? "+" : (now < before ? "-" : "")) + figureText(abs(now - before), format, false) }
+
+// The three cells that set a figure beside the one before it.
+func beside(now: number, before: Json, format: Json) string[] {
+    if !before.present() { return ["-", "-", "-"] }
+    was := before.asNum()
+    return [figureText(was, format, false), signedChange(now, was, format), percentChange(now, was)]
+}
+
+// ---------------------------------------------------------------------------
+// Costs
+// ---------------------------------------------------------------------------
+
+func pointsTotal(points: Json[], running: bool) number {
+    if running { return points.length > 0 ? points[points.length - 1].num("amount") : 0 }
+    var sum = 0
+    for p in points { sum = sum + p.num("amount") }
+    return sum
+}
+
+func bucketsOf(lists: Json[]) string[] {
+    seen := dict<bool>()
+    for one in lists { for p in one.list() { seen.put(p.text("bucket"), true) } }
+    return sorted(seen.keys(), (a: string, b: string) => compareText(a, b))
+}
+
+// Every series added up, a figure for each bucket in order.
+func perBucket(series: Json[]) number[] {
+    sums := dict<number>()
+    for s in series { for p in s.rows("points") { sums.put(p.text("bucket"), sums.getOr(p.text("bucket"), 0) + p.num("amount")) } }
+    var out: number[] = []
+    for bucket in sorted(sums.keys(), (a: string, b: string) => compareText(a, b)) { out.push(sums.getOr(bucket, 0)) }
+    return out
+}
+
+// Values in the place of their bucket, and nothing where there is no value.
+func placed(buckets: string[], points: Json[], key: string) Json[] {
+    found := dict<Json>()
+    for p in points { found.put(p.text("bucket"), p.get(key)) }
+    var out: Json[] = []
+    for bucket in buckets { out.push(found.getOr(bucket, none())) }
+    return out
+}
+
+func ofCurrency(series: Json[], currency: string, any: bool) Json[] {
+    var out: Json[] = []
+    for s in series { if any || s.text("currency") == currency { out.push(s) } }
+    return out
+}
+
+func seriesName(s: Json) string { return s.text("key") == OTHER ? "Other" : anyOr(s.text("label"), "Total") }
+
+func coloured(entry: Json, other: bool) Json { return other ? entry.set("color", jsonValue(otherColor())) : entry }
+
+func beforeSeries(config: Json, values: Json[]) Json {
+    base := Json { label: "Previous period", values, color: "#9ca3af" }
+    bars := config.text("comparisonStyle") == "bars" && includes(["stacked_bar", "multi_bar"], config.text("chartType"))
+    return base.merge(bars ? Json { paired: true } : Json { dashed: true, overlay: true })
+}
+
+// Which rates turned the figures into one currency, or "".
+export func conversionNote(conversion: Json) string {
+    var parts: string[] = []
+    converted := conversion.rows("converted")
+    if converted.length > 0 {
+        var codes: string[] = []
+        firsts := dict<string>()
+        lasts := dict<string>()
+        for c in converted {
+            codes.push(c.text("currency"))
+            for r in c.rows("rates") {
+                source := anyOr(r.text("source"), "manual")
+                day := r.text("effectiveFrom")
+                if !firsts.has(source) || day < firsts.getOr(source, "") { firsts.put(source, day) }
+                if !lasts.has(source) || day > lasts.getOr(source, "") { lasts.put(source, day) }
+            }
+        }
+        var sources: string[] = []
+        for source in ["manual", "ecb"] {
+            if !firsts.has(source) { continue }
+            first := firsts.getOr(source, "")
+            last := lasts.getOr(source, "")
+            sources.push((source == "manual" ? "your organization's stated rates (" : "ECB reference rates (") + (first == last ? first : first + " to " + last) + ")")
+        }
+        parts.push(join(codes, ", ") + " converted to " + conversion.text("displayCurrency") + " at " + (sources.length > 0 ? join(sources, " and ") : "your organization's stated rates"))
+    }
+    var left: string[] = []
+    for code in conversion.rows("unconverted") { left.push(code.asText()) }
+    if left.length > 0 { parts.push(join(left, ", ") + " shown separately, no exchange rate covers this range") }
+    return parts.length > 0 ? join(parts, "; ") + "." : ""
+}
+
+// The parts of one answer that its charts, tables and notes all need.
+struct Costs {
+    config: Json
+    answer: Json
+    currencies: string[]
+    // Two currencies can't share an axis, so this one is drawn.
+    primary: string
+    measured: bool
+    format: Json
+    // What the figures are, for the head of a column.
+    header: string
+    series: Json[]
+    blocks: Json[]
+}
+
+func formatFor(c: Costs, currency: string) Json { return c.measured ? c.format : Json { currency } }
+
+func previousTotal(c: Costs, currency: string) Json { return c.answer.get("previousTotals").get(currency) }
+
+func rights(count: number) string[] {
+    var out: string[] = ["left"]
+    for out.length <= count { out.push("right") }
+    return out
+}
+
+func putNotes(c: Costs, where: string) void {
+    note := conversionNote(c.answer.get("conversion"))
+    if note != "" { c.blocks.push(words_(note, "muted")) }
+    if c.answer.get("adjustment").present() { c.blocks.push(words_("Billing rules applied: these are adjusted figures, not what the providers charged.", "muted")) }
+    if c.answer.text("measure") == "count" { c.blocks.push(words_("The total is the number of distinct values across the whole period, not the sum of the per-period counts.", "muted")) }
+    if c.currencies.length > 1 { c.blocks.push(words_("Charted in " + c.primary + "; spend in " + join(slice(c.currencies, 1, c.currencies.length), ", ") + " is " + where + ".", "muted")) }
+}
+
+export struct CostBlocks {
+    blocks: Json[]
+    // The headline figure and how it moved, each "" if there is none.
+    total: string
+    change: string
+}
+
+func finished(c: Costs) CostBlocks {
+    if c.currencies.length == 0 { return CostBlocks { blocks: c.blocks, total: "", change: "" } }
+    total := c.answer.get("totals").num(c.primary)
+    before := previousTotal(c, c.primary)
+    return CostBlocks { blocks: c.blocks, total: figureText(total, formatFor(c, c.primary), false), change: before.present() ? percentChange(total, before.asNum()) : "" }
+}
+
+func dateTable(c: Costs, buckets: string[], bin: string) void {
+    shown := slice(c.series, 0, 5)
+    compared := c.answer.get("comparison").present()
+    before := perBucket(c.answer.rows("comparison"))
+    var columns: string[] = ["Period"]
+    for s in shown { columns.push(seriesName(s)) }
+    columns.push("Total")
+    if compared { for name in ["Previous period", "Change", "Change %"] { columns.push(name) } }
+    var grid: Json[][] = []
+    for s in c.series { grid.push(placed(buckets, s.rows("points"), "amount")) }
+    var rows: string[][] = []
+    for i, bucket := range buckets {
+        var row: string[] = [shortDate(bucket, bin)]
+        var total = 0
+        for k, values := range grid {
+            if k < shown.length { row.push(values[i].present() ? figureText(values[i].asNum(), c.format, false) : "-") }
+            total = total + values[i].asNum()
+        }
+        row.push(figureText(total, c.format, false))
+        if compared { for cell in beside(total, i < before.length ? jsonValue(before[i]) : none(), c.format) { row.push(cell) } }
+        rows.push(row)
+    }
+    c.blocks.push(Json { kind: "table", columns, rows: slice(rows, max(0, rows.length - MOST_ROWS), rows.length), align: rights(columns.length - 1) })
+}
+
+func dateChart(c: Costs, buckets: string[], bin: string) void {
+    var drawn: Json[] = []
+    for s in c.series { drawn.push(coloured(Json { label: seriesName(s), values: placed(buckets, s.rows("points"), "amount") }, s.text("key") == OTHER)) }
+    if c.answer.get("comparison").present() {
+        // The first bucket of the period before stands with the first of this one.
+        before := perBucket(ofCurrency(c.answer.rows("comparison"), c.primary, false))
+        observed := dict<bool>()
+        for s in c.series { for p in s.rows("points") { observed.put(p.text("bucket"), true) } }
+        var values: Json[] = []
+        var next = 0
+        for bucket in buckets {
+            if !observed.has(bucket) {
+                values.push(none())
+                continue
+            }
+            values.push(next < before.length ? jsonValue(before[next]) : none())
+            next = next + 1
+        }
+        drawn.push(beforeSeries(c.config, values))
+    }
+    if c.answer.rows("forecast").length > 0 { drawn.push(Json { label: "Forecast", values: placed(buckets, c.answer.rows("forecast"), "amount"), color: "#60a5fa", dashed: true, overlay: true }) }
+    scenario := c.answer.get("scenario")
+    if scenario.rows("points").length > 0 { drawn.push(Json { label: "Scenario: " + scenario.text("modelName"), values: placed(buckets, scenario.rows("points"), "amount"), color: "#fbbf24", dashed: true, overlay: true }) }
+    var categories: string[] = []
+    for bucket in buckets { categories.push(shortDate(bucket, bin)) }
+    c.blocks.push(Json { kind: "chart", chartType: anyOr(c.config.text("chartType"), "stacked_bar"), categories, series: drawn, format: c.format })
+}
+
+// One row for each series, then the totals.
+func totalsTable(c: Costs, running: bool) void {
+    compared := c.answer.get("comparison").present()
+    var groups: Json[] = []
+    // A count is of distinct things, so only its total says anything.
+    if c.answer.text("measure") != "count" {
+        for s in c.series {
+            var before = none()
+            for past in c.answer.rows("comparison") { if !before.present() && past.text("key") == s.text("key") && past.text("currency") == s.text("currency") { before = jsonValue(pointsTotal(past.rows("points"), running)) } }
+            groups.push(Json { label: seriesName(s), amount: pointsTotal(s.rows("points"), running), before, currency: s.text("currency") })
+        }
+    }
+    var rows: string[][] = []
+    add := (label: string, amount: number, before: Json, currency: string) => {
+        format := formatFor(c, currency)
+        var row: string[] = [label, figureText(amount, format, false)]
+        if compared {
+            row.push(before.present() ? figureText(before.asNum(), format, false) : "-")
+            row.push(before.present() ? percentChange(amount, before.asNum()) : "-")
+        }
+        rows.push(row)
+    }
+    for g in sorted(groups, (a: Json, b: Json) => b.num("amount") - a.num("amount")) { add(g.text("label"), g.num("amount"), g.get("before"), g.text("currency")) }
+    for currency in c.currencies { add(c.currencies.length > 1 ? "Total (" + currency + ")" : "Total", c.answer.get("totals").num(currency), previousTotal(c, currency), currency) }
+    if rows.length == 0 { return }
+    var columns: string[] = [grouped(c.config) ? "Group" : "Series", c.header]
+    if compared {
+        columns.push("Previous period")
+        columns.push("Change")
+    }
+    c.blocks.push(Json { kind: "table", columns, rows: slice(rows, max(0, rows.length - MOST_ROWS), rows.length), align: rights(3) })
+}
+
+// Something other than dates along the bottom: a bar, and a row, for each value.
+func axisBlocks(c: Costs, bin: string) CostBlocks {
+    axis := c.answer.get("xAxis")
+    keyed := axis.text("dimension") == "tag" || axis.text("dimension") == "virtual_tag"
+    var keys: string[] = []
+    var names: string[] = []
+    for v in axis.rows("values") {
+        keys.push(v.text("key"))
+        names.push(v.text("label"))
+    }
+    var drawn: Json[] = []
+    var totals: number[] = []
+    for _ in keys { totals.push(0) }
+    for s in c.series {
+        values := placed(keys, s.rows("points"), "amount")
+        for i, value := range values { totals[i] = totals[i] + value.asNum() }
+        other := s.text("key") == OTHER
+        label := axis.text("segment") == "date" ? shortDate(s.text("key"), bin) : s.text("label")
+        drawn.push(coloured(Json { label: other ? "Other" : anyOr(label, "Total"), values }, other))
+    }
+    compared := c.answer.get("comparison").present()
+    was := dict<number>()
+    for s in ofCurrency(c.answer.rows("comparison"), c.primary, c.currencies.length == 0) {
+        for p in s.rows("points") { was.put(p.text("bucket"), was.getOr(p.text("bucket"), 0) + p.num("amount")) }
+    }
+    var before: Json[] = []
+    for key in keys { before.push(was.has(key) ? jsonValue(was.getOr(key, 0)) : none()) }
+
+    table := c.config.text("chartType") == "table"
+    if !table {
+        var all: Json[] = []
+        for one in drawn { all.push(one) }
+        if compared { all.push(beforeSeries(c.config, before)) }
+        c.blocks.push(Json { kind: "chart", chartType: anyOr(c.config.text("chartType"), "stacked_bar"), categories: names, series: all, format: c.format })
+    }
+    shown := table ? slice(drawn, 0, 5) : slice(drawn, 0, 0)
+    var columns: string[] = [keyed ? anyOr(axis.text("tagKey"), dimensionName(axis.text("dimension"))) : dimensionName(axis.text("dimension"))]
+    for one in shown { columns.push(one.text("label")) }
+    columns.push(c.header)
+    if compared { for name in ["Previous period", "Change", "Change %"] { columns.push(name) } }
+    var rows: string[][] = []
+    for i, name := range names {
+        var row: string[] = [name]
+        for one in shown {
+            value := one.rows("values")[i]
+            row.push(value.present() ? figureText(value.asNum(), c.format, false) : "-")
+        }
+        row.push(figureText(totals[i], c.format, false))
+        if compared { for cell in beside(totals[i], before[i], c.format) { row.push(cell) } }
+        rows.push(row)
+    }
+    for currency in c.currencies {
+        var row: string[] = [c.currencies.length > 1 ? "Total (" + currency + ")" : "Total"]
+        for _ in shown { row.push("") }
+        total := c.answer.get("totals").num(currency)
+        row.push(figureText(total, formatFor(c, currency), false))
+        if compared { for cell in beside(total, previousTotal(c, currency), formatFor(c, currency)) { row.push(cell) } }
+        rows.push(row)
+    }
+    c.blocks.push(Json { kind: "table", columns, rows: slice(rows, 0, MOST_ROWS), align: rights(columns.length - 1) })
+    putNotes(c, "in the totals")
+    return finished(c)
+}
+
+// The chart one cost answer draws, its totals, and what the reader should know.
+export func costBlocks(config: Json, answer: Json) CostBlocks {
+    var currencies: string[] = []
+    for code in answer.rows("currencies") { currencies.push(code.asText()) }
+    primary := currencies.length > 0 ? currencies[0] : ""
+    measured := answer.text("measure") != ""
+    unit := answer.text("usageUnit")
+    format := measured ? (unit != "" ? Json { unit } : Json {}) : (primary != "" ? Json { currency: primary } : Json {})
+    header := answer.text("measure") == "usage" ? "Usage" + (unit != "" ? " (" + unit + ")" : "") : (answer.text("measure") == "count" ? "Count" : "Spend")
+    c := Costs { config, answer, currencies, primary, measured, format, header, series: ofCurrency(answer.rows("series"), primary, primary == ""), blocks: [] }
+    bin := binOf(config)
+    running := runningTotal(config)
+    if answer.get("xAxis").present() && !round_(config) { return axisBlocks(c, bin) }
+
+    var lists: Json[] = [answer.get("forecast")]
+    for s in c.series { lists.push(s.get("points")) }
+    buckets := bucketsOf(lists)
+    if round_(config) {
+        var slices: Json[] = []
+        for s in c.series { slices.push(coloured(Json { label: seriesName(s), value: pointsTotal(s.rows("points"), running) }, s.text("key") == OTHER)) }
+        c.blocks.push(Json { kind: "pie", slices, format })
+    } else if config.text("chartType") == "table" { dateTable(c, buckets, bin) } else { dateChart(c, buckets, bin) }
+    totalsTable(c, running)
+    putNotes(c, "listed above")
+    return finished(c)
+}
+
+export func costCard(title: string, config: Json, answer: Json, first: string, last: string) Card {
+    out := costBlocks(config, answer)
+    span := relative(config)
+    said := title + ": " + out.total + (out.change != "" ? " (" + out.change + " vs previous period)" : "") + ", " + (span != "" ? toLower(span) : first + " to " + last)
+    return Card { section: Json { title, subtitle: describeConfig(config, first, last), blocks: out.blocks }, highlight: out.total != "" ? said : "" }
+}
+
+// ---------------------------------------------------------------------------
+// Unit costs
+// ---------------------------------------------------------------------------
+
+func unitFor(answer: Json, currency: string) string {
+    mode := answer.text("mode")
+    if mode == "margin" { return "%" }
+    scale := answer.num("scale")
+    prefix := scale == 100 ? "100 " : (scale == 1000 ? "1K " : (scale == 1000000 ? "1M " : (scale == 1000000000 ? "1B " : "")))
+    unit := prefix + anyOr(mode == "usage_unit_cost" ? answer.text("usageUnit") : answer.get("metric").text("unit"), "unit")
+    return mode == "raw_metric" ? trim(unit) : currency + " per " + unit
+}
+
+// Enough digits that a fraction of a cent never reads as free.
+export func unitValue(value: number, mode: string) string {
+    if mode == "margin" { return fixed(value * 100, 1) + "%" }
+    size := abs(value)
+    if size == 0 { return "0" }
+    if mode == "raw_metric" { return size >= 100 ? numberText(round(value), "en-US", "", -1, -1) : "" + round(value * 100) / 100 }
+    if size >= 100 { return fixed(value, 0) }
+    return size >= 1 ? fixed(value, 2) : (size >= 0.01 ? fixed(value, 4) : precision(value, 3))
+}
+
+func labelled(s: Json) string {
+    label := s.get("label")
+    return label.flag("other") ? "Other" : (label.get("value").present() ? label.text("value") : "(no label)")
+}
+
+func unitShown(answer: Json, s: Json) string { return s.get("overallValue").present() ? unitValue(s.num("overallValue"), answer.text("mode")) + " " + unitFor(answer, s.text("currency")) : "-" }
+
+export func unitBlocks(answer: Json) Json[] {
+    var lists: Json[] = []
+    for s in answer.rows("series") { lists.push(s.get("points")) }
+    buckets := bucketsOf(lists)
+    var categories: string[] = []
+    for bucket in buckets { categories.push(shortDate(bucket, "daily")) }
+    var series: Json[] = []
+    var items: Json[] = []
+    for s in answer.rows("series") {
+        split_ := s.get("label").present()
+        currency := s.text("currency")
+        series.push(Json { label: split_ ? labelled(s) + " (" + currency + ")" : unitFor(answer, currency), values: placed(buckets, s.rows("points"), "value") })
+        if items.length == 12 { continue }
+        margin := s.get("overallAbsoluteMargin").present() ? " · " + money(s.num("overallAbsoluteMargin"), currency) + " margin" : ""
+        items.push(Json { label: split_ ? labelled(s) + ", whole period" : "Whole period", value: unitShown(answer, s), caption: money(s.num("overallCost"), currency) + " spend" + margin })
+    }
+    return [Json { kind: "chart", chartType: "line", categories, series, format: Json {} }, Json { kind: "stats", items }]
+}
+
+export func unitCard(title: string, config: Json, answer: Json, first: string, last: string) Card {
+    by := anyOr(answer.get("metric").text("name"), anyOr(answer.text("usageUnit"), "usage"))
+    series := answer.rows("series")
+    return Card {
+        section: Json { title, subtitle: describeConfig(config, first, last) + " · " + (answer.text("mode") == "raw_metric" ? "plotting " : "divided by ") + by, blocks: unitBlocks(answer) },
+        highlight: series.length > 0 && series[0].get("overallValue").present() ? title + ": " + unitShown(answer, series[0]) : ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Savings, single figures, text and budgets
+// ---------------------------------------------------------------------------
+
+// Whole months back, up to yesterday.
+export func savingsSpan(config: Json, nowMs: number) Json {
+    today := dayOf(nowMs)
+    months := min(36, max(1, round(config.get("months").kind() == "number" ? config.num("months") : 12)))
+    first := dayOf(utcMillis(parseNumber(substring(today, 0, 4)), parseNumber(substring(today, 5, 7)) - (months - 1), 1))
+    yesterday := dayPlus(today, -1)
+    return Json { "from": first, to: yesterday < first ? first : yesterday }
+}
+
+export func savingsCard(title: string, config: Json, report: Json, span: Json) Card {
+    totals := report.rows("totals")
+    var blocks: Json[] = []
+    if totals.length == 0 {
+        blocks.push(words_("No savings recorded in this period. Resizes, orphan cleanups and sleep schedules are recorded as they happen; anything else can be logged by hand.", "muted"))
+    } else {
+        var items: Json[] = []
+        for t in totals { items.push(Json { label: "Realized (" + t.text("currency") + ")", value: money(t.num("realized"), t.text("currency")), caption: money(t.num("projected"), t.text("currency")) + " projected" }) }
+        blocks.push(Json { kind: "stats", items })
+        currency := totals[0].text("currency")
+        grouping := anyOr(config.text("grouping"), "month")
+        var rows: string[][] = []
+        for r in report.rows(grouping == "month" ? "byMonth" : (grouping == "kind" ? "byKind" : (grouping == "costCentre" ? "byCostCentre" : "byAccount"))) {
+            if r.text("currency") == currency && rows.length < MOST_ROWS { rows.push([grouping == "month" ? r.text("month") : r.text("label"), money(r.num("realized"), currency), money(r.num("projected"), currency)]) }
+        }
+        head := grouping == "month" ? "Month" : (grouping == "kind" ? "Action type" : (grouping == "costCentre" ? "Cost centre" : "Account"))
+        if rows.length > 0 { blocks.push(Json { kind: "table", columns: [head, "Realized", "Projected"], rows, align: rights(2) }) }
+    }
+    if report.num("shortfallCount") > 0 { blocks.push(words_(report.num("shortfallCount") + " action(s) are realizing less than projected.", "muted")) }
+    return Card {
+        section: Json { title: anyOr(title, "Realized savings"), subtitle: "Realized savings · " + span.text("from") + " to " + span.text("to"), blocks },
+        highlight: totals.length > 0 ? money(totals[0].num("realized"), totals[0].text("currency")) + " saved" : ""
+    }
+}
+
+// A figure on a tile. Money keeps its cents when it is small or a ratio.
+export func tileText(tile: Json) string {
+    if !tile.get("value").present() { return "-" }
+    value := tile.num("value")
+    unit := tile.text("unit")
+    if unit == "percent" { return round(value) + "%" }
+    if unit == "count" { return numberText(value, "en-US", "", -1, 0) }
+    if unit == "quantity" {
+        said := numberText(value, "en-US", "", -1, abs(value) < 10 && value != floor(value) ? 2 : 0)
+        return tile.text("perUnit") != "" ? said + " " + tile.text("perUnit") : said
+    }
+    digits := unit == "money_per_unit" || abs(value) < 10 ? 2 : 0
+    said := anyOr(numberText(value, "en-US", anyOr(tile.text("currency"), "USD"), digits, digits), fixed(value, digits))
+    return unit == "money_per_unit" && tile.text("perUnit") != "" ? said + " / " + tile.text("perUnit") : said
+}
+
+// "+12.4%", or "" for no change to speak of.
+func changeText(percent: Json, zeroSigned: bool) string {
+    if !percent.present() { return "" }
+    value := percent.asNum()
+    return (value > 0 || zeroSigned && value == 0 ? "+" : "") + fixed(value, 1) + "%"
+}
+
+func kpiSummary(source: Json) string {
+    measure := source.text("measure")
+    kind := source.text("kind")
+    if kind == "cost_report" {
+        said := Json { cost: "Spend", usage: "Usage", count: "Distinct count", unit_cost: "Unit cost", business_metric: "Business metric" }.text(measure)
+        return source.text("aggregation") == "daily_average" ? said + ", daily average" : said
+    }
+    if kind == "budget" { return Json { actual: "Spent this period", forecast: "Projected at period end", remaining: "Remaining", percent_used: "Percent used" }.text(measure) }
+    if kind == "commitments" { return "Commitment " + measure }
+    event := Json { rightsizing: "Right-sizing", orphan_deletion: "Orphan cleanup", sleep_schedule: "Sleep schedule", commitment: "Commitments", saas_seat: "SaaS seats", manual: "Logged manually" }.text(source.text("eventKind"))
+    return event != "" ? "Realized savings: " + event : "Realized savings"
+}
+
+func kpiChange(answer: Json) string {
+    if !answer.get("change").present() { return "" }
+    change := answer.num("change")
+    sign := change > 0 ? "+" : (change < 0 ? "-" : "")
+    if answer.text("unit") == "percent" { return sign + numberText(abs(change), "en-US", "", -1, 1) + " pts" }
+    size := answer.set("value", jsonValue(abs(change)))
+    return sign + tileText(answer.text("unit") == "money_per_unit" ? size.dropKey("perUnit") : size)
+}
+
+export func kpiCard(title: string, config: Json, answer: Json) Card {
+    summary := kpiSummary(config.get("source"))
+    label := anyOr(title, summary)
+    value := tileText(answer)
+    change := config.flag("comparePreviousPeriod") ? kpiChange(answer) : ""
+    percent := changeText(answer.get("changePercent"), false)
+    var captions: string[] = []
+    if answer.get("limit").present() { captions.push("of " + tileText(answer.set("value", answer.get("limit")))) }
+    if change != "" { captions.push(change + (percent != "" ? " (" + percent + ")" : "") + " vs previous period") }
+    var item = Json { label: summary, value }
+    if captions.length > 0 { item = item.set("caption", jsonValue(join(captions, ", "))) }
+    if answer.num("change") != 0 { item = item.set("tone", jsonValue(answer.num("change") > 0 == answer.flag("upIsGood") ? "good" : "bad")) }
+    var about: string[] = []
+    if answer.text("sourceName") != "" { about.push(answer.text("sourceName")) }
+    if title != "" { about.push(summary) }
+    if answer.text("from") != "" && answer.text("to") != "" { about.push(answer.text("from") == answer.text("to") ? answer.text("from") : answer.text("from") + " to " + answer.text("to")) }
+    var blocks: Json[] = [Json { kind: "stats", items: [item] }]
+    if answer.text("note") != "" { blocks.push(words_(answer.text("note"), "muted")) }
+    return Card { section: Json { title: label, subtitle: join(about, " · "), blocks }, highlight: label + ": " + value + (change != "" ? " (" + change + ")" : "") }
+}
+
+// Every match of a pattern swapped for what `say` makes of its groups.
+func swapped(pattern: string, text: string, say: (Json) => string) string {
+    starts := matchPositions(pattern, "", text)
+    if starts.length == 0 { return text }
+    found := findMatches(pattern, "", text).list()
+    var out = ""
+    var last = 0
+    for i, start := range starts {
+        out = out + substring(text, last, start) + say(found[i])
+        last = start + found[i].at(0).asText().length
+    }
+    return out + substring(text, last, text.length)
+}
+
+func plainInline(text: string) string {
+    first := (groups: Json) => groups.at(1).asText() + groups.at(2).asText()
+    images := swapped("!\\[([^\\]]*)\\]\\(([^)\\s]+)[^)]*\\)", text, (groups: Json) => groups.at(1).asText() != "" ? "[" + groups.at(1).asText() + "]" : "")
+    links := swapped("\\[([^\\]]+)\\]\\(([^)\\s]+)[^)]*\\)", images, (groups: Json) => groups.at(1).asText() == groups.at(2).asText() ? groups.at(2).asText() : groups.at(1).asText() + " (" + groups.at(2).asText() + ")")
+    strong := swapped("\\*\\*(.+?)\\*\\*|__(.+?)__", swapped("`([^`]+)`", links, first), first)
+    return swapped("~~(.+?)~~", swapped("\\*(.+?)\\*|_(.+?)_", strong, first), first)
+}
+
+// Markdown for paper: a paragraph, a heading or a bullet on each line, and a
+// link's address written after it.
+export func markdownLines(markdown: string) string[] {
+    var out: string[] = []
+    var paragraph: string[] = []
+    var code = false
+    flush := () => {
+        if paragraph.length > 0 { out.push(join(paragraph, " ")) }
+        paragraph = []
+    }
+    for raw in split(replace(replace(markdown, "\r\n", "\n"), "\r", "\n"), "\n") {
+        line := trim(raw)
+        if startsWith(line, "```") || startsWith(line, "~~~") {
+            flush()
+            code = !code
+            continue
+        }
+        if code {
+            if line != "" { out.push(trimEnd(raw)) }
+            continue
+        }
+        if line == "" || testPattern("^(-(\\s*-){2,}|\\*(\\s*\\*){2,}|_(\\s*_){2,})$", "", line) {
+            flush()
+            continue
+        }
+        heading := findMatches("^#{1,6}\\s+(.*)$", "", line).list()
+        bullet := findMatches("^([-*+]|\\d+[.)])\\s+(.*)$", "", line).list()
+        if heading.length > 0 {
+            flush()
+            out.push(plainInline(swapped("\\s+#+\\s*$", heading[0].at(1).asText(), (_groups: Json) => "")))
+        } else if bullet.length > 0 {
+            flush()
+            mark := bullet[0].at(1).asText()
+            out.push((mark.length > 1 ? mark : "-") + " " + plainInline(bullet[0].at(2).asText()))
+        } else {
+            paragraph.push(plainInline(startsWith(line, "> ") ? substring(line, 2, line.length) : (startsWith(line, ">") ? substring(line, 1, line.length) : line)))
+        }
+    }
+    flush()
+    return out
+}
+
+export func textCard(title: string, markdown: string) Card {
+    var blocks: Json[] = []
+    for line in markdownLines(markdown) { blocks.push(words_(line, "")) }
+    if blocks.length == 0 { blocks.push(words_("No text.", "muted")) }
+    return Card { section: Json { title: anyOr(title, "Notes"), blocks }, highlight: "" }
+}
+
+export func budgetCard(title: string, budget: Json) Card {
+    currency := budget.text("currency")
+    amount := budget.num("amountCents") / 100
+    actual := budget.num("actualCents") / 100
+    cents := budget.get("scenarioForecastCents").present() ? budget.get("scenarioForecastCents") : budget.get("forecastCents")
+    forecast := cents.asNum() / 100
+    var said: string[] = []
+    if cents.present() { said.push("Forecast for " + budget.text("month") + ": " + money(forecast, currency) + (forecast > amount ? ", over by " + money(forecast - amount, currency) : "") + ".") }
+    if budget.text("scenarioModelName") != "" { said.push("Forecast uses the scenario \"" + budget.text("scenarioModelName") + "\".") }
+    if budget.flag("useAdjustedSpend") { said.push("Measured on billing-rule-adjusted spend.") }
+    var crossed: string[] = []
+    for e in budget.rows("currentMonthEvents") { crossed.push(e.text("thresholdType") + " " + e.text("thresholdPercent") + "%") }
+    if crossed.length > 0 { said.push("Thresholds crossed this month: " + join(crossed, ", ") + ".") }
+    var markers: Json[] = []
+    for t in budget.rows("thresholds") { markers.push(Json { at: amount * t.num("percent") / 100, label: t.text("percent") + "%" + (t.text("type") == "forecast" ? " fc" : "") }) }
+    var block = Json { kind: "progress", label: budget.text("name"), value: actual, max: amount, markers, format: Json { currency } }
+    if cents.present() { block = block.set("projected", jsonValue(forecast)) }
+    if said.length > 0 { block = block.set("caption", jsonValue(join(said, " "))) }
+    return Card {
+        section: Json { title: anyOr(title, budget.text("name")), subtitle: "Budget · " + budget.text("month"), blocks: [block] },
+        highlight: budget.text("name") + ": " + money(actual, currency) + " of " + money(amount, currency) + " (" + (amount > 0 ? round(actual / amount * 100) : 0) + "%)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom graphs
+// ---------------------------------------------------------------------------
+
+func formatOf(source: Json) Json {
+    var out = Json {}
+    if source.text("currency") != "" { out = out.set("currency", source.get("currency")) }
+    return source.text("unit") != "" ? out.set("unit", source.get("unit")) : out
+}
+
+func statText(chart: Json) string { return chart.get("value").kind() == "number" ? figureText(chart.num("value"), formatOf(chart), false) : chart.text("value") }
+
+func graphSeries(chart: Json) Json {
+    // 1 and "1" are two places on the axis.
+    keyOf := (x: Json) => x.kind() + x.asText()
+    var xs: Json[] = []
+    seen := dict<bool>()
+    var dates = true
+    var numbers = true
+    for s in chart.rows("series") {
+        for p in s.rows("points") {
+            x := p.get("x")
+            if seen.has(keyOf(x)) { continue }
+            seen.put(keyOf(x), true)
+            xs.push(x)
+            if x.kind() != "number" { numbers = false }
+            if x.kind() != "string" || !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}", "", x.asText()) { dates = false }
+        }
+    }
+    if numbers { xs = sorted(xs, (a: Json, b: Json) => a.asNum() - b.asNum()) } else if dates { xs = sorted(xs, (a: Json, b: Json) => compareText(a.asText(), b.asText())) }
+    var categories: string[] = []
+    for x in xs { categories.push(dates ? shortDate(substring(x.asText(), 0, 10), "daily") : x.asText()) }
+    var series: Json[] = []
+    for s in chart.rows("series") {
+        found := dict<Json>()
+        for p in s.rows("points") { found.put(keyOf(p.get("x")), p.get("y")) }
+        var values: Json[] = []
+        for x in xs { values.push(found.getOr(keyOf(x), none())) }
+        one := Json { label: s.get("label").present() ? s.text("label") : s.text("key"), values }
+        series.push(s.text("color") != "" ? one.set("color", s.get("color")) : one)
+    }
+    return Json { kind: "chart", chartType: chart.text("type"), categories, series, format: formatOf(chart.get("yAxis")) }
+}
+
+export func graphBlocks(spec: Json) Json[] {
+    chart := spec.get("chart")
+    var blocks: Json[] = []
+    kind := chart.text("type")
+    if kind == "pie" {
+        blocks.push(Json { kind: "pie", slices: chart.get("slices"), format: formatOf(chart) })
+    } else if kind == "stat" {
+        item := Json { label: "Value", value: statText(chart) }
+        blocks.push(Json { kind: "stats", items: [chart.text("caption") != "" ? item.set("caption", chart.get("caption")) : item] })
+    } else if kind == "table" {
+        rows := chart.rows("rows")
+        var align: string[] = []
+        for c, _ := range chart.rows("columns") {
+            var figures = true
+            for row in rows { if row.at(c).kind() != "number" && row.at(c).kind() != "null" { figures = false } }
+            align.push(figures ? "right" : "left")
+        }
+        blocks.push(Json { kind: "table", columns: chart.get("columns"), rows: slice(rows, 0, MOST_ROWS), align })
+        if rows.length > MOST_ROWS { blocks.push(words_("Showing the first " + MOST_ROWS + " of " + rows.length + " rows.", "muted")) }
+    } else {
+        blocks.push(graphSeries(chart))
+    }
+    if spec.text("notice") != "" { blocks.push(words_(spec.text("notice"), "muted")) }
+    return blocks
+}
+
+export func graphFailure(answer: Json) string { return "The graph's script failed: " + (answer.get("error").present() ? answer.text("error") : "no output") }
+
+export func graphCard(title: string, answer: Json) Card {
+    spec := answer.get("spec")
+    name := anyOr(title, anyOr(spec.text("title"), "Custom graph"))
+    if !answer.flag("ok") || !spec.present() { return plainCard(name, words_(graphFailure(answer), "danger")) }
+    chart := spec.get("chart")
+    section := Json { title: name, blocks: graphBlocks(spec) }
+    return Card {
+        section: spec.text("title") != "" && spec.text("title") != name ? section.set("subtitle", spec.get("title")) : section,
+        highlight: chart.text("type") == "stat" ? name + ": " + statText(chart) + (chart.text("caption") != "" ? " (" + chart.text("caption") + ")" : "") : ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canvases
+// ---------------------------------------------------------------------------
+
+// Text with each `{{kpi}}` and `{{kpi.change}}` filled in. One that has no
+// figure reads "-", never the braces.
+export func filledText(text: string, kpis: Dict<Json>) string {
+    return swapped("\\{\\{\\s*([A-Za-z0-9_-]+)(?:\\.(change))?\\s*\\}\\}", text, (groups: Json) => {
+        tile := kpis.getOr(groups.at(1).asText(), Json {})
+        return groups.at(2).asText() == "change" ? anyOr(changeText(tile.get("changePercent"), true), "-") : tileText(tile)
+    })
+}
+
+func drawnSection(title: string, config: Json, result: Json) Card {
+    var section = Json { title }
+    if result.text("from") != "" && result.text("to") != "" && (result.get("unitCost").present() || result.get("cost").present()) { section = section.set("subtitle", jsonValue(describeConfig(config, result.text("from"), result.text("to")))) }
+    if result.get("unitCost").present() { return Card { section: section.set("blocks", jsonValue(unitBlocks(result.get("unitCost")))), highlight: "" } }
+    var empty: Json[] = []
+    if !result.get("cost").present() { return Card { section: section.set("blocks", jsonValue(empty)), highlight: "" } }
+    out := costBlocks(config, result.get("cost"))
+    return Card { section: section.set("blocks", jsonValue(out.blocks)), highlight: out.total != "" ? title + ": " + out.total + (out.change != "" ? " (" + out.change + ")" : "") : "" }
+}
+
+func canvasTable(block: Json, table: Json) Card {
+    binning := block.get("query").text("binning")
+    whole := binning == "none"
+    format := table.text("currency") != "" ? Json { currency: table.get("currency") } : Json {}
+    var columns: string[] = [""]
+    if !whole { for bucket in table.rows("columns") { columns.push(shortDate(bucket.asText(), binning)) } }
+    columns.push("Total")
+    var rows: string[][] = []
+    for r in table.rows("rows") {
+        var row: string[] = [r.text("label")]
+        if !whole { for v in r.rows("values") { row.push(figureText(v.asNum(), format, false)) } }
+        row.push(figureText(r.num("total"), format, false))
+        rows.push(row)
+    }
+    var blocks: Json[] = [Json { kind: "table", columns, rows, align: rights(columns.length - 1) }]
+    var others: string[] = []
+    for code in table.rows("otherCurrencies") { others.push(code.asText()) }
+    if others.length > 0 { blocks.push(words_("Spend in " + join(others, ", ") + " is not included in this table.", "muted")) }
+    return Card { section: Json { title: block.text("title"), subtitle: table.text("from") + " to " + table.text("to"), blocks }, highlight: "" }
+}
+
+func canvasBudgets(title: string, budgets: Json[]) Card {
+    var blocks: Json[] = []
+    for b in budgets {
+        var markers: Json[] = []
+        for t in b.rows("thresholds") { markers.push(Json { at: b.num("amountCents") * t.num("percent") / 10000, label: t.text("percent") + "%" }) }
+        one := Json { kind: "progress", label: b.text("name"), value: b.num("actualCents") / 100, max: b.num("amountCents") / 100, markers, format: Json { currency: b.text("currency") } }
+        blocks.push(b.get("forecastCents").present() ? one.set("projected", jsonValue(b.num("forecastCents") / 100)) : one)
+    }
+    if blocks.length == 0 { blocks.push(words_("No budgets to show.", "muted")) }
+    return Card { section: Json { title, blocks }, highlight: "" }
+}
+
+func canvasAnomalies(block: Json, result: Json) Card {
+    found := result.rows("anomalies")
+    var shown = words_("No anomalies in this window.", "muted")
+    if result.flag("withheld") { shown = words_("Anomalies are detected over all of the org's spend and are not shown to scoped viewers.", "muted") } else if found.length > 0 {
+        var rows: string[][] = []
+        for a in found {
+            dimension := a.text("dimension")
+            rows.push([
+                a.text("day"), (dimension == "provider" ? "Provider" : (dimension == "service" ? "Service" : dimension)) + ": " + a.text("dimensionKey"), money(a.num("actualCents") / 100, a.text("currency")),
+                a.text("kind") == "new_source" ? "none" : money(a.num("baselineCents") / 100, a.text("currency"))
+            ])
+        }
+        shown = Json { kind: "table", columns: ["Day", "Where", "Spend", "Usual"], rows, align: ["left", "left", "right", "right"] }
+    }
+    return Card { section: Json { title: block.text("title"), subtitle: "Last " + block.text("days") + " days", blocks: [shown] }, highlight: result.flag("withheld") ? "" : block.text("title") + ": " + found.length }
+}
+
+func canvasTile(title: string, tile: Json) Card {
+    value := tileText(tile)
+    change := changeText(tile.get("changePercent"), true)
+    var said: string[] = []
+    if change != "" { said.push(change + " vs previous period") }
+    if tile.text("note") != "" { said.push(tile.text("note")) }
+    item := Json { label: title, value }
+    return Card { section: Json { title, blocks: [Json { kind: "stats", items: [said.length > 0 ? item.set("caption", jsonValue(join(said, ". "))) : item] }] }, highlight: title + ": " + value + (change != "" ? " (" + change + ")" : "") }
+}
+
+func canvasCard(block: Json, result: Json) Card {
+    title := block.text("title")
+    kind := result.text("kind")
+    if result.text("error") != "" { return plainCard(kind == "text" ? "Text" : anyOr(title, kind), words_(result.text("error"), "danger")) }
+    if kind == "text" { return plainCard("", words_(result.text("text"), "")) }
+    if kind == "kpi" { return canvasTile(title, result.get("kpi")) }
+    if kind == "chart" { return drawnSection(title, block.get("config"), result) }
+    if kind == "cost_report" { return drawnSection(anyOr(title, result.get("report").text("name")), result.get("report").get("config"), result) }
+    if kind == "table" { return canvasTable(block, result.get("table")) }
+    if kind == "budgets" { return canvasBudgets(title, result.rows("budgets")) }
+    if kind == "anomalies" { return canvasAnomalies(block, result) }
+    return Card { section: Json { title: anyOr(title, anyOr(result.get("graph").text("name"), "Custom graph")), blocks: graphBlocks(result.get("spec")) }, highlight: "" }
+}
+
+export struct CanvasPages {
+    sections: Json[]
+    highlights: string[]
+}
+
+// `run` is what running the canvas answered, a result for each block.
+export func canvasPages(name: string, blocks: Json[], run: Json) CanvasPages {
+    out := CanvasPages { sections: [], highlights: [] }
+    results := run.rows("blocks")
+    for i, block := range blocks {
+        if i >= results.length { break }
+        card := canvasCard(block, results[i])
+        last := out.sections.length - 1
+        if card.section.text("title") != "" { out.sections.push(card.section) } else if last < 0 { out.sections.push(card.section.set("title", jsonValue(name))) } else {
+            // Words belong with what they are about.
+            var together: Json[] = []
+            for one in out.sections[last].rows("blocks") { together.push(one) }
+            for one in card.section.rows("blocks") { together.push(one) }
+            out.sections[last] = out.sections[last].set("blocks", jsonValue(together))
+        }
+        if card.highlight != "" { out.highlights.push(card.highlight) }
+    }
+    return out
+}

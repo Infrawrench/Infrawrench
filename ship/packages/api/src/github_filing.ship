@@ -1,0 +1,414 @@
+import { Dict, dict, includes } from "std/collections"
+import { uuid } from "std/crypto"
+import { numberText } from "std/intl"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { SqlDb, sqlQueryOne } from "std/sql"
+import { join, replace, startsWith, substring, trim } from "std/str"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, stringsOf } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { Gh, githubComment, githubCreateIssue, githubFindIssue, githubIssue, isConnected } from "./github"
+import { findingFingerprint } from "./issue_filing"
+import { getDomainRecord, listDomainRecords, upsertDomainRecord } from "./store"
+import { tagsOf } from "./tags"
+import { managedAddresses, resourceColumns } from "./terraform"
+
+// Files a finding as a GitHub issue, or says it again on the one it has. People
+// do it from the app, and alert rules do it by themselves.
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func money(amount: number, currency: string) string {
+    shown := numberText(amount, "en-US", currency, -1, -1)
+    return shown != "" ? shown : numberText(amount, "en-US", "", 2, 2) + " " + currency
+}
+
+func cell(text: string) string { return substring(replace(replace(replace(text, "|", "\\|"), "\r\n", " "), "\n", " "), 0, 500) }
+
+func unique(texts: string[]) string[] {
+    var out: string[] = []
+    for t in texts { if trim(t) != "" && !includes(out, t) { out.push(t) } }
+    return out
+}
+
+func githubSourceKindLabel(kind: string) string {
+    if kind == "cost_anomaly" { return "Cost anomaly" }
+    if kind == "orphan" { return "Orphaned resource" }
+    if kind == "oversized" { return "Oversized resource" }
+    if kind == "posture_finding" { return "Posture finding" }
+    if kind == "expiring" { return "Expiring credential" }
+    if kind == "probe" { return "Failed probe" }
+    if kind == "commitment_idle" { return "Idle commitment" }
+    if kind == "extended_support" { return "Extended support" }
+    if kind == "budget_alert" { return "Budget alert" }
+    return kind
+}
+
+func defaultGithubIssueSettingsJson() Json {
+    var emptyArr: Json[] = []
+    return Json {
+        enabled: false,
+        defaultRepo: jsonValue(null),
+        labels: ["infrawrench"],
+        assignees: emptyArr,
+        routes: emptyArr,
+        resolveAction: "comment",
+        pullRequestsEnabled: false,
+        iacSources: emptyArr,
+        acknowledgeOnDone: false,
+        updatedAt: jsonValue(null)
+    }
+}
+
+export func formatGithubIssueSettings(rec: Json) Json {
+    if rec.text("id") == "" {
+        return defaultGithubIssueSettingsJson()
+    }
+    var emptyArr: Json[] = []
+    defRepo := rec.get("defaultRepo").kind() == "object" ? rec.get("defaultRepo") : jsonValue(null)
+    labels := rec.get("labels").kind() == "array" ? rec.get("labels") : jsonValue(emptyArr)
+    assignees := rec.get("assignees").kind() == "array" ? rec.get("assignees") : jsonValue(emptyArr)
+    routes := rec.get("routes").kind() == "array" ? rec.get("routes") : jsonValue(emptyArr)
+    resolveAction := rec.text("resolveAction")
+    if resolveAction != "close" && resolveAction != "comment" && resolveAction != "none" {
+        resolveAction = "comment"
+    }
+    iacSources := rec.get("iacSources").kind() == "array" ? rec.get("iacSources") : jsonValue(emptyArr)
+    updatedAt := rec.text("updatedAtIso") != "" ? jsonValue(rec.text("updatedAtIso")) : (rec.num("updatedAt") > 0 ? jsonValue(isoAt(rec.num("updatedAt"))) : jsonValue(null))
+    return Json {
+        enabled: rec.flag("enabled"),
+        defaultRepo: defRepo,
+        labels,
+        assignees,
+        routes,
+        resolveAction,
+        pullRequestsEnabled: rec.flag("pullRequestsEnabled"),
+        iacSources,
+        acknowledgeOnDone: rec.flag("acknowledgeOnDone"),
+        updatedAt
+    }
+}
+
+export func loadGithubIssueSettings(services: ApiServices, orgId: string) Json {
+    rec := getDomainRecord(services.db, "github_issue_settings", orgId, "settings")
+    return formatGithubIssueSettings(rec)
+}
+
+export func formatGithubIssueLink(rec: Json) Json {
+    stCat := rec.text("statusCategory")
+    validCat := stCat == "todo" || stCat == "in_progress" || stCat == "done" || stCat == "canceled"
+    st := rec.text("state") == "closed" ? "closed" : "open"
+    prNum := rec.get("pullRequestNumber").kind() == "number" && rec.num("pullRequestNumber") > 0 ? jsonValue(rec.num("pullRequestNumber")) : jsonValue(null)
+    createdAt := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoAt(rec.num("createdAt"))
+    return Json {
+        id: rec.text("id"),
+        sourceKind: rec.text("sourceKind"),
+        sourceId: rec.text("sourceId"),
+        fingerprint: rec.text("fingerprint"),
+        repo: rec.text("repo"),
+        installationId: rec.num("installationId"),
+        issueNumber: rec.num("issueNumber"),
+        issueUrl: rec.text("issueUrl"),
+        state: st,
+        autoFiled: rec.flag("autoFiled"),
+        pullRequestNumber: prNum,
+        pullRequestUrl: orNull(rec.text("pullRequestUrl")),
+        status: orNull(rec.text("status")),
+        statusCategory: validCat ? jsonValue(stCat) : jsonValue(null),
+        assignee: orNull(rec.text("assignee")),
+        issueUpdatedAt: orNull(rec.text("issueUpdatedAt")),
+        statusSyncedAt: orNull(rec.text("statusSyncedAt")),
+        createdByUserId: orNull(rec.text("createdByUserId")),
+        createdAt,
+        resolvedAt: orNull(rec.text("resolvedAt"))
+    }
+}
+
+func sortAllocationRules(rules: Json[]) Json[] {
+    var out: Json[] = []
+    for r in rules { out.push(r) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curPrio := cur.num("priority")
+        curCreated := cur.num("createdAt")
+        var j = i - 1
+        for j >= 0 {
+            prev := out[j]
+            prevPrio := prev.num("priority")
+            prevCreated := prev.num("createdAt")
+            if prevPrio > curPrio || (prevPrio == curPrio && prevCreated > curCreated) {
+                out[j + 1] = out[j]
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+export func resolveFindingRoute(services: ApiServices, orgId: string, resourceId: string, settings: Json) Json {
+    var tags = dict<string>()
+    var costCentreId = ""
+    if resourceId != "" {
+        resRow := match sqlQueryOne(
+            services.db,
+            "SELECT account_id, plugin_id, CAST(fields_json AS TEXT) AS fields_json FROM resources WHERE organization_id = $1 AND id = $2",
+            [jsonValue(orgId), jsonValue(resourceId)]
+        ) {
+            err(_) => Json {},
+            ok(r) => r,
+        }
+        if resRow.present() && resRow.text("plugin_id") != "" {
+            rawFields := resRow.text("fields_json")
+            fieldsObj := rawFields != "" ? readJson(rawFields) : Json {}
+            tags = tagsOf(fieldsObj)
+            resAccountId := resRow.text("account_id")
+            resPluginId := resRow.text("plugin_id")
+            rules := sortAllocationRules(listDomainRecords(services.db, "cost_allocation_rules", orgId))
+            for rule in rules {
+                mObj := rule.get("match")
+                if mObj.kind() != "object" { continue }
+                if mObj.text("service") != "" { continue }
+                if mObj.text("accountId") != "" && mObj.text("accountId") != resAccountId { continue }
+                if mObj.text("pluginId") != "" && mObj.text("pluginId") != resPluginId { continue }
+                if mObj.text("tagKey") != "" {
+                    tk := mObj.text("tagKey")
+                    if !tags.has(tk) { continue }
+                    tv := mObj.text("tagValue")
+                    if tv != "" && tags.getOr(tk, "") != tv { continue }
+                }
+                costCentreId = rule.text("costCentreId")
+                break
+            }
+        }
+    }
+
+    orgLabels := stringsOf(settings.get("labels"))
+    orgAssignees := stringsOf(settings.get("assignees"))
+    routes := settings.rows("routes")
+    for rt in routes {
+        mObj := rt.get("match")
+        if mObj.kind() != "object" { continue }
+        mKind := mObj.text("kind")
+        var matched = false
+        if mKind == "cost_centre" {
+            matched = costCentreId != "" && costCentreId == mObj.text("costCentreId")
+        } else if mKind == "tag" {
+            tk := mObj.text("tagKey")
+            if tk != "" && tags.has(tk) {
+                tvVal := mObj.get("tagValue")
+                if !tvVal.exists() || tvVal.kind() == "null" {
+                    matched = true
+                } else {
+                    matched = tags.getOr(tk, "") == tvVal.asText()
+                }
+            }
+        }
+        if matched {
+            var combinedLabels: string[] = []
+            for l in orgLabels { combinedLabels.push(l) }
+            for l in stringsOf(rt.get("labels")) { combinedLabels.push(l) }
+            rtAssignees := stringsOf(rt.get("assignees"))
+            finalAssignees := rtAssignees.length > 0 ? rtAssignees : orgAssignees
+            return Json {
+                repo: rt.get("repo"),
+                labels: jsonValue(unique(combinedLabels)),
+                assignees: jsonValue(finalAssignees),
+                routeId: orNull(rt.text("id"))
+            }
+        }
+    }
+
+    return Json {
+        repo: settings.get("defaultRepo").kind() == "object" ? settings.get("defaultRepo") : jsonValue(null),
+        labels: jsonValue(orgLabels),
+        assignees: jsonValue(orgAssignees),
+        routeId: jsonValue(null)
+    }
+}
+
+export func openLinkFor(services: ApiServices, orgId: string, fingerprint: string) Json {
+    for link in listDomainRecords(services.db, "github_issue_links", orgId) { if link.text("fingerprint") == fingerprint && link.text("state") == "open" { return link } }
+    return Json {}
+}
+
+func refileComment(finding: Json, auto: bool) string {
+    var lines = [auto ? "Infrawrench detected this finding again." : "This finding was filed again from Infrawrench."]
+    cost := finding.get("monthlyCost")
+    if cost.kind() == "object" { lines.push("Current monthly cost: " + money(cost.num("amount"), cost.text("currency")) + ".") }
+    if trim(finding.text("note")) != "" {
+        lines.push("")
+        lines.push(trim(finding.text("note")))
+    }
+    if trim(finding.text("appUrl")) != "" {
+        lines.push("")
+        lines.push("[View in Infrawrench](" + trim(finding.text("appUrl")) + ")")
+    }
+    return join(lines, "\n")
+}
+
+func issueText(payload: Json, fingerprint: string, auto: bool, managed: Json) string {
+    var lines: string[] = []
+    lines.push("<!-- infrawrench-finding:" + fingerprint + " -->")
+    lines.push("**" + githubSourceKindLabel(payload.text("sourceKind")) + "** found by Infrawrench.")
+    lines.push("")
+    lines.push("> " + cell(payload.text("title")))
+
+    var evidence: Json[] = []
+    if payload.get("details").kind() == "array" {
+        for d in payload.rows("details") {
+            v := d.get("value")
+            if v.present() && v.kind() != "null" && !(v.kind() == "string" && v.asText() == "") {
+                evidence.push(d)
+            }
+        }
+    }
+    mc := payload.get("monthlyCost")
+    if mc.kind() == "object" && mc.get("amount").kind() == "number" {
+        evidence.push(Json {
+            label: "Monthly cost",
+            value: money(mc.num("amount"), mc.text("currency"))
+        })
+    }
+    if evidence.length > 0 {
+        lines.push("")
+        lines.push("| Evidence | |")
+        lines.push("| --- | --- |")
+        for row in evidence {
+            v := row.get("value")
+            vStr := v.kind() == "number" ? ("" + v.asNum()) : v.asText()
+            lines.push("| " + cell(row.text("label")) + " | " + cell(vStr) + " |")
+        }
+    }
+    note := trim(payload.text("note"))
+    if note != "" {
+        lines.push("")
+        lines.push(note)
+    }
+    if payload.get("remediation").kind() == "array" {
+        var cmds: string[] = []
+        for c in payload.rows("remediation") {
+            ct := trim(c.asText())
+            if ct != "" { cmds.push(replace(ct, "```", "'''")) }
+        }
+        if cmds.length > 0 {
+            lines.push("")
+            lines.push("### Remediation")
+            lines.push("")
+            lines.push("Review before running:")
+            lines.push("")
+            lines.push("```sh")
+            for c in cmds { lines.push(c) }
+            lines.push("```")
+        }
+    }
+    if managed.present() {
+        lines.push("")
+        lines.push("Managed by Terraform as `" + managed.text("address") + "`" + (managed.text("stateLabel") != "" ? " (state \"" + cell(managed.text("stateLabel")) + "\")" : "") + ": change it there rather than in the console, or the next apply reverts the fix.")
+    }
+    appUrl := trim(payload.text("appUrl"))
+    if appUrl != "" {
+        lines.push("")
+        lines.push("[View in Infrawrench](" + appUrl + ")")
+    }
+    lines.push("")
+    lines.push("<sub>" + (auto ? "Filed automatically by an Infrawrench alert routing rule." : "Filed from Infrawrench.") + " Filing this finding again comments here rather than opening a new issue.</sub>")
+    return substring(join(lines, "\n"), 0, 60000)
+}
+
+export struct Filing {
+    userId: string
+    // By an alert rule rather than a person.
+    auto: bool
+    // What the caller chose over the organization's routes, or null.
+    repo: Json
+    labels: Json
+    assignees: Json
+}
+
+export struct Filed {
+    // "created" or "commented".
+    action: string
+    link: Json
+    problem: string
+    status: number
+    // GitHub refused, and this is what it said.
+    refused: bool
+    answer: Gh
+}
+
+const NO_ANSWER = Gh { done: true, value: Json {}, status: 0, message: "", missing: "", installationId: 0 }
+
+func filedAs(action: string, link: Json) Filed { return Filed { action, link: formatGithubIssueLink(link), problem: "", status: 200, refused: false, answer: NO_ANSWER } }
+func notFiled(status: number, problem: string) Filed { return Filed { action: "", link: Json {}, problem, status, refused: false, answer: NO_ANSWER } }
+func refusedThere(answer: Gh) Filed { return Filed { action: "", link: Json {}, problem: answer.message != "" ? answer.message : "GitHub refused", status: 502, refused: true, answer } }
+
+func managedAt(services: ApiServices, orgId: string, resourceId: string) Json {
+    if resourceId == "" { return jsonValue(null) }
+    rows := rowsOrLog(services.db, "[github-issues] resource", "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(resourceId)])
+    return rows.length > 0 ? managedAddresses(services, orgId, rows).getOr(resourceId, jsonValue(null)) : jsonValue(null)
+}
+
+// `finding` is { sourceKind, sourceId, title } and, where known, { details,
+// note, resourceId, monthlyCost, remediation, appUrl }.
+export func fileFinding(services: ApiServices, orgId: string, finding: Json, how: Filing) Filed {
+    settings := loadGithubIssueSettings(services, orgId)
+    if !settings.flag("enabled") { return notFiled(409, "GitHub issue filing is turned off for this organization.") }
+    kind := finding.text("sourceKind")
+    mark := findingFingerprint(orgId, kind, finding.text("sourceId"))
+    stamp := currentUnixSec(services)
+    now := isoAt(stamp)
+    held := openLinkFor(services, orgId, mark)
+    if held.text("id") != "" {
+        there := githubIssue(services, held.num("installationId"), held.text("repo"), held.num("issueNumber"))
+        if !there.done { return refusedThere(there) }
+        if there.value.present() && there.value.text("state") != "closed" {
+            told := githubComment(services, held.num("installationId"), held.text("repo"), held.num("issueNumber"), refileComment(finding, how.auto))
+            if !told.done { return refusedThere(told) }
+            return filedAs("commented", upsertDomainRecord(services.db, "github_issue_links", orgId, held.text("id"), held.merge(Json { resolvedAt: jsonValue(null) }), stamp))
+        }
+        // Closed or gone on GitHub, and the finding is back: a new issue.
+        _closed := upsertDomainRecord(services.db, "github_issue_links", orgId, held.text("id"), held.merge(Json { state: "closed", resolvedAt: held.text("resolvedAt") != "" ? held.get("resolvedAt") : jsonValue(now) }), stamp)
+    }
+
+    route := resolveFindingRoute(services, orgId, finding.text("resourceId"), settings)
+    repo := how.repo.kind() == "object" ? how.repo : route.get("repo")
+    if repo.kind() != "object" || repo.num("installationId") <= 0 { return notFiled(400, "Choose a default repository in Settings \u2192 GitHub issues first.") }
+    install := repo.num("installationId")
+    name := repo.text("fullName")
+    if !isConnected(services, orgId, install) { return notFiled(400, "That GitHub installation is not connected to this organization.") }
+    // An open issue that carries our mark, but that we lost track of.
+    marked := githubFindIssue(services, install, name, "infrawrench-finding:" + mark)
+    if !marked.done { return refusedThere(marked) }
+    again := marked.value.present()
+    prefix := githubSourceKindLabel(kind) + ": "
+    title := startsWith(finding.text("title"), prefix) ? finding.text("title") : prefix + finding.text("title")
+    sent := again
+        ? githubComment(services, install, name, marked.value.num("number"), refileComment(finding, how.auto))
+        : githubCreateIssue(
+            services, install, name, title, issueText(finding, mark, how.auto, managedAt(services, orgId, finding.text("resourceId"))),
+            stringsOf(how.labels.kind() == "array" ? how.labels : route.get("labels")), stringsOf(how.assignees.kind() == "array" ? how.assignees : route.get("assignees"))
+        )
+    if !sent.done { return refusedThere(sent) }
+    issue := again ? marked.value : sent.value
+    saved := upsertDomainRecord(services.db, "github_issue_links", orgId, uuid(), Json {
+        sourceKind: kind, sourceId: finding.text("sourceId"), fingerprint: mark, repo: name, installationId: install, issueNumber: issue.num("number"), issueUrl: issue.text("url"),
+        state: "open", autoFiled: how.auto, pullRequestNumber: jsonValue(null), pullRequestUrl: jsonValue(null), status: "Open", statusCategory: "todo", assignee: jsonValue(null),
+        issueUpdatedAt: jsonValue(null), statusSyncedAt: now, createdByUserId: orNull(how.userId), createdAtIso: now, resolvedAt: jsonValue(null)
+    }, stamp)
+    // Another server filed the same one just now.
+    kept := saved.text("id") != "" ? saved : openLinkFor(services, orgId, mark)
+    return kept.text("id") != "" ? filedAs(again ? "commented" : "created", kept) : notFiled(502, "Failed to record the GitHub issue link")
+}
+
+// For an alert rule. Says whether GitHub took it.
+export func fileFromAlert(services: ApiServices, orgId: string, finding: Json) bool {
+    filed := fileFinding(services, orgId, finding, Filing { userId: "", auto: true, repo: jsonValue(null), labels: jsonValue(null), assignees: jsonValue(null) })
+    if filed.problem != "" { eprintln("[github-issues] filing " + finding.text("sourceKind") + " " + finding.text("sourceId") + " failed: " + filed.problem) }
+    return filed.problem == ""
+}

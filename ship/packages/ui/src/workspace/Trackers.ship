@@ -1,0 +1,25 @@
+import { watch } from "std/signal"
+import { filingPermissions, loadTracker } from "../components/issues/links"
+import { Workspace } from "../state/Workspace"
+
+export func watchTrackers(app: Workspace) {
+    watch(() => {
+        trackerAccess := filingPermissions(app.session.grants)
+        trackerKey := app.session.orgId == "" || app.session.token == "" ? "" : "" + app.session.revision + "/" + trackerAccess.encode()
+        if app.issues.filingScope != trackerKey {
+            app.issues.filingScope = trackerKey
+            app.issues.filingGeneration = app.issues.filingGeneration + 1
+            app.issues.trackers = Json {}
+            ticket := app.issues.filingGeneration
+            if trackerKey != "" {
+                for tracker in trackerAccess.keys() {
+                    write := trackerAccess.flag(tracker)
+                    spawn (() => {
+                        state := loadTracker(app.session.orgId,app.session.token,tracker,write)
+                        if app.issues.filingGeneration == ticket { app.issues.trackers = app.issues.trackers.set(tracker,state) }
+                    })()
+                }
+            }
+        }
+    })
+}

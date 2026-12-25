@@ -1,0 +1,54 @@
+import { encodeUrlComponent } from "std/url"
+import { loadLocalAccounts, localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { compareAccounts } from "@infrawrench/ship-providers/inventory"
+import { readJson, jsonField, jsonSet, jsonSubArray } from "std/json"
+import { orgRequest } from "../organization"
+import { invalid } from "../records"
+import { accountOptions, comparison } from "./rows"
+import { setText, addItem, itemBy } from "../services/form"
+
+export func accountList(org: string, token: string, desktop: bool) string {
+    var rows = "[]"
+    if org != "" {
+        result := orgRequest(org,token,"GET","/accounts","")
+        if jsonField(result,"error") != "" { return result }
+        rows = result
+    } else if desktop {
+        for account in loadLocalAccounts() {
+            data := setText(setText(setText("{}","id",account.id),"displayName",account.displayName),"pluginId",account.pluginId)
+            rows = addItem(rows,data)
+        }
+    }
+    return accountOptions(rows)
+}
+
+export func options(rows: string[], id: string) string[] {
+    provider := jsonField(itemBy(rows,"id",id),"pluginId")
+    var out: string[] = []
+    for row in rows {
+        if jsonField(row,"id") != id && (provider == "" || provider == jsonField(row,"pluginId")) { out.push(row) }
+    }
+    return out
+}
+
+export func pair(a: string, b: string) string {
+    root := "/environment-diff"
+    if a == "" { return root }
+    return root + "?a=" + encodeUrlComponent(a) + (b == "" ? "" : "&b=" + encodeUrlComponent(b))
+}
+
+func local(request: string) string {
+    result := compareAccounts(readJson(request).set("path",localAccountDbPath()))
+    return result.present() ? result.encode() : Json { "error": "Could not compare local accounts." }.encode()
+}
+
+export func compare(org: string, token: string, desktop: bool, a: string, b: string, provider: string, include: bool) string {
+    input := jsonSet(setText(setText("{}","a",a),"b",b),"identity",include ? "true" : "false")
+    path := pair(a,b) + (include ? "&includeIdentityFields=true" : "")
+    result := org != "" ? orgRequest(org,token,"GET",path,"") : desktop ? local(input) : "{\"error\":\"Sign in and choose two accounts to compare.\"}"
+    if jsonField(result,"error") != "" { return result }
+    if jsonField(result,"pluginId") != provider || jsonField(result,"includeIdentityFields") != (include ? "true" : "false") {
+        return invalid("The comparison does not match the selected provider or settings.")
+    }
+    return comparison(result,a,b)
+}

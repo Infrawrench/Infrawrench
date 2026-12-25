@@ -1,0 +1,2249 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, lastIndexOf, startsWith, replace
+} from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, includes, sorted, reversed } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { SecretHostServices, ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    readCredentials,
+    regionOfDomain,
+    createTokenState,
+    auth0ApiRequest,
+    walkPages,
+    readAllPages,
+    readCheckpoints
+} from "./api"
+import { usersPastSearch } from "./user_export"
+import {
+    metricsDefaultRangeMs,
+    renderAuth0Detail,
+    renderAuth0SidebarItem
+} from "./render"
+
+func pluginId() string { return "auth0" }
+func pickerOpts() Json { return Json { maxPages: 10, partial: true } }
+func maxEnabledClientReads() number { return 1000 }
+func userSearchPages() number { return 10 }
+func maxCustomDomainPages() number { return 100 }
+
+func actionTemplate() string {
+    return "/**\n * Handler that will be called during the execution of the flow.\n * @param {Event} event - Details about the context of the call.\n * @param {API} api - Methods that change the behavior of the flow.\n */\nexports.onExecutePostLogin = async (event, api) => {\n};\n"
+}
+
+func logTypeDescription(code: string) string {
+    if code == "s" { return "Successful login" }
+    if code == "f" { return "Failed login" }
+    if code == "fp" { return "Failed login (wrong password)" }
+    if code == "fu" { return "Failed login (invalid email/username)" }
+    if code == "ss" { return "Successful signup" }
+    if code == "fs" { return "Failed signup" }
+    if code == "seacft" { return "Successful code exchange" }
+    if code == "feacft" { return "Failed code exchange" }
+    if code == "seccft" { return "Successful client credentials exchange" }
+    if code == "feccft" { return "Failed client credentials exchange" }
+    if code == "sapi" { return "Management API write" }
+    if code == "fapi" { return "Failed Management API operation" }
+    if code == "limit_wc" { return "Blocked account (brute force)" }
+    if code == "limit_mu" { return "Blocked IP (too many logins)" }
+    if code == "pwd_leak" { return "Breached password" }
+    if code == "scp" { return "Password changed" }
+    if code == "fcp" { return "Password change failed" }
+    if code == "sv" { return "Email verified" }
+    if code == "slo" { return "Logout" }
+    if code == "gd_auth_succeed" { return "MFA succeeded" }
+    if code == "gd_auth_failed" { return "MFA failed" }
+    if code == "api_limit" { return "Rate limit reached" }
+    return ""
+}
+
+func parseBoolField(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true" || s == "1" || s == "yes")
+}
+
+func parseListString(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            t := item.asText()
+            if t != "" { out.push(t) }
+        }
+        return out
+    }
+    var out: string[] = []
+    for line in split(raw, "\n") {
+        for part in split(line, ",") {
+            t := trim(part)
+            if t != "" { out.push(t) }
+        }
+    }
+    return out
+}
+
+func jsonStringList(arr: Json) string[] {
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return out
+}
+
+func formatYmd(ms: number) string {
+    iso := isoFromMillis(ms)
+    return replace(substring(iso, 0, 10), "-", "")
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    extId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    createdAt: string,
+    updatedAt: string
+) Json {
+    created := createdAt != "" ? createdAt : "1970-01-01T00:00:00.000Z"
+    return Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : extId,
+        externalId: extId,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt: created,
+        updatedAt: updatedAt != "" ? updatedAt : created
+    }
+}
+
+func mapTenant(domain: string, accountId: string, s: Json, b: Json, activeUsers: Json) Json {
+    colors := b.get("colors")
+    bgVal := colors.get("page_background")
+    background := bgVal.kind() == "string" ? bgVal.asText() : ""
+    var fields = Json {
+        friendlyName: s.text("friendly_name"),
+        domain,
+        region: regionOfDomain(domain),
+        supportEmail: s.text("support_email"),
+        supportUrl: s.text("support_url"),
+        pictureUrl: s.text("picture_url"),
+        defaultAudience: s.text("default_audience"),
+        defaultDirectory: s.text("default_directory"),
+        enabledLocales: join(jsonStringList(s.get("enabled_locales")), ", "),
+        sandboxVersion: s.text("sandbox_version"),
+        brandPrimaryColor: colors.text("primary"),
+        brandBackgroundColor: background,
+        brandLogoUrl: b.text("logo_url"),
+        brandFaviconUrl: b.text("favicon_url")
+    }
+    if s.get("session_lifetime").kind() == "number" {
+        fields = fields.set("sessionLifetime", s.get("session_lifetime"))
+    }
+    if s.get("idle_session_lifetime").kind() == "number" {
+        fields = fields.set("idleSessionLifetime", s.get("idle_session_lifetime"))
+    }
+    if activeUsers.kind() == "number" {
+        fields = fields.set("activeUsers", activeUsers)
+    }
+    friendly := s.text("friendly_name")
+    return makeInstance(
+        accountId,
+        "tenant",
+        domain,
+        friendly != "" ? friendly : domain,
+        fields,
+        Json {
+            domain,
+            issuer: "https://" + domain + "/",
+            jwksUrl: "https://" + domain + "/.well-known/jwks.json"
+        },
+        "",
+        ""
+    )
+}
+
+func mapClient(domain: string, accountId: string, c: Json) Json {
+    id := c.text("client_id")
+    firstPartyVal := c.get("is_first_party")
+    isFirstParty := firstPartyVal.kind() != "boolean" || firstPartyVal.asBool()
+    return makeInstance(
+        accountId,
+        "application",
+        id,
+        c.text("name"),
+        Json {
+            name: c.text("name"),
+            description: c.text("description"),
+            appType: c.text("app_type"),
+            clientId: id,
+            callbacks: join(jsonStringList(c.get("callbacks")), ", "),
+            allowedLogoutUrls: join(jsonStringList(c.get("allowed_logout_urls")), ", "),
+            webOrigins: join(jsonStringList(c.get("web_origins")), ", "),
+            allowedOrigins: join(jsonStringList(c.get("allowed_origins")), ", "),
+            grantTypes: join(jsonStringList(c.get("grant_types")), ", "),
+            tokenEndpointAuthMethod: c.text("token_endpoint_auth_method"),
+            isFirstParty,
+            initiateLoginUri: c.text("initiate_login_uri"),
+            logoUri: c.text("logo_uri")
+        },
+        Json { clientId: id, domain },
+        c.text("created_at"),
+        c.text("updated_at")
+    )
+}
+
+func mapApi(accountId: string, r: Json) Json {
+    scopesArr := r.rows("scopes")
+    var scopeValues: string[] = []
+    for s in scopesArr { scopeValues.push(s.text("value")) }
+    var fields = Json {
+        name: r.text("name"),
+        identifier: r.text("identifier"),
+        signingAlg: r.text("signing_alg"),
+        allowOfflineAccess: r.flag("allow_offline_access"),
+        skipConsent: r.flag("skip_consent_for_verifiable_first_party_clients"),
+        enforcePolicies: r.flag("enforce_policies"),
+        tokenDialect: r.text("token_dialect"),
+        scopes: join(scopeValues, ", "),
+        isSystem: r.flag("is_system")
+    }
+    if r.get("token_lifetime").kind() == "number" {
+        fields = fields.set("tokenLifetime", r.get("token_lifetime"))
+    }
+    if r.get("token_lifetime_for_web").kind() == "number" {
+        fields = fields.set("tokenLifetimeForWeb", r.get("token_lifetime_for_web"))
+    }
+    name := r.text("name")
+    ident := r.text("identifier")
+    return makeInstance(
+        accountId,
+        "api",
+        r.text("id"),
+        name != "" ? name : ident,
+        fields,
+        Json {
+            identifier: ident,
+            apiId: r.text("id"),
+            __scopes__: jsonValue(scopesArr).encode()
+        },
+        "",
+        ""
+    )
+}
+
+func mapConnection(accountId: string, c: Json, enabledClients: string[]) Json {
+    displayName := c.text("display_name")
+    name := c.text("name")
+    return makeInstance(
+        accountId,
+        "connection",
+        c.text("id"),
+        displayName != "" ? displayName : name,
+        Json {
+            name,
+            displayName,
+            strategy: c.text("strategy"),
+            enabledClients: join(enabledClients, ", "),
+            isDomainConnection: c.flag("is_domain_connection"),
+            showAsButton: c.flag("show_as_button"),
+            realms: join(jsonStringList(c.get("realms")), ", ")
+        },
+        Json { connectionId: c.text("id"), name },
+        "",
+        ""
+    )
+}
+
+func mapUser(accountId: string, u: Json) Json {
+    id := u.text("user_id")
+    idents := u.rows("identities")
+    conn := idents.length > 0 ? idents[0].text("connection") : ""
+    var fields = Json {
+        email: u.text("email"),
+        name: u.text("name"),
+        nickname: u.text("nickname"),
+        emailVerified: u.flag("email_verified"),
+        blocked: u.flag("blocked"),
+        connection: conn,
+        userId: id,
+        lastLogin: u.text("last_login"),
+        lastIp: u.text("last_ip"),
+        createdAt: u.text("created_at")
+    }
+    if u.get("logins_count").kind() == "number" {
+        fields = fields.set("loginsCount", u.get("logins_count"))
+    }
+    email := u.text("email")
+    name := u.text("name")
+    disp := email != "" ? email : (name != "" ? name : id)
+    return makeInstance(
+        accountId,
+        "user",
+        id,
+        disp,
+        fields,
+        Json { userId: id },
+        u.text("created_at"),
+        u.text("updated_at")
+    )
+}
+
+func mapRole(accountId: string, r: Json, hasPermissions: bool, permissions: string[]) Json {
+    var fields = Json {
+        name: r.text("name"),
+        description: r.text("description")
+    }
+    if hasPermissions {
+        fields = fields.set("permissions", jsonValue(join(permissions, ", ")))
+    }
+    return makeInstance(
+        accountId,
+        "role",
+        r.text("id"),
+        r.text("name"),
+        fields,
+        Json { roleId: r.text("id") },
+        "",
+        ""
+    )
+}
+
+func mapOrganization(accountId: string, o: Json) Json {
+    branding := o.get("branding")
+    colors := branding.get("colors")
+    bgVal := colors.get("page_background")
+    background := bgVal.kind() == "string" ? bgVal.asText() : ""
+    displayName := o.text("display_name")
+    name := o.text("name")
+    return makeInstance(
+        accountId,
+        "organization",
+        o.text("id"),
+        displayName != "" ? displayName : name,
+        Json {
+            name,
+            displayName,
+            logoUrl: branding.text("logo_url"),
+            primaryColor: colors.text("primary"),
+            backgroundColor: background,
+            organizationId: o.text("id")
+        },
+        Json { organizationId: o.text("id"), name },
+        "",
+        ""
+    )
+}
+
+func mapAction(accountId: string, a: Json, boundSet: Json) Json {
+    triggers := a.rows("supported_triggers")
+    trigStr := triggers.length > 0 ? triggers[0].text("id") + "@" + triggers[0].text("version") : ""
+    var deps: string[] = []
+    for d in a.rows("dependencies") {
+        deps.push(d.text("name") + "@" + d.text("version"))
+    }
+    var secs: string[] = []
+    for s in a.rows("secrets") {
+        secs.push(s.text("name"))
+    }
+    depVer := a.get("deployed_version")
+    deployed := depVer.present() && depVer.kind() != "null" && depVer.asText() != "false" && depVer.asText() != ""
+    actionId := a.text("id")
+    return makeInstance(
+        accountId,
+        "action",
+        actionId,
+        a.text("name"),
+        Json {
+            name: a.text("name"),
+            trigger: trigStr,
+            runtime: a.text("runtime"),
+            status: a.text("status"),
+            deployed,
+            allChangesDeployed: a.flag("all_changes_deployed"),
+            bound: boundSet.flag(actionId),
+            dependencies: join(deps, ", "),
+            secrets: join(secs, ", "),
+            updatedAt: a.text("updated_at")
+        },
+        Json { actionId, __code__: a.text("code") },
+        a.text("created_at"),
+        a.text("updated_at")
+    )
+}
+
+func mapLogStream(accountId: string, s: Json) Json {
+    sink := s.get("sink")
+    var target = sink.text("httpEndpoint")
+    if target == "" && sink.text("datadogRegion") != "" {
+        target = "Datadog " + sink.text("datadogRegion")
+    }
+    if target == "" { target = sink.text("splunkDomain") }
+    if target == "" { target = sink.text("sumoSourceAddress") }
+    if target == "" && sink.text("awsAccountId") != "" {
+        target = "AWS " + sink.text("awsAccountId") + " " + sink.text("awsRegion")
+    }
+    if target == "" && sink.text("azureSubscriptionId") != "" {
+        target = "Azure " + sink.text("azureSubscriptionId")
+    }
+    if target == "" && sink.text("mixpanelProjectId") != "" {
+        target = "Mixpanel " + sink.text("mixpanelProjectId")
+    }
+    var filters: string[] = []
+    for fl in s.rows("filters") { filters.push(fl.text("name")) }
+    return makeInstance(
+        accountId,
+        "log-stream",
+        s.text("id"),
+        s.text("name"),
+        Json {
+            name: s.text("name"),
+            "type": s.text("type"),
+            status: s.text("status"),
+            target,
+            filters: join(filters, ", "),
+            isPriority: s.flag("isPriority")
+        },
+        Json { logStreamId: s.text("id") },
+        "",
+        ""
+    )
+}
+
+func mapCustomDomain(accountId: string, d: Json) Json {
+    verif := d.get("verification")
+    cert := d.get("certificate")
+    verifErr := verif.text("error_msg") != "" ? verif.text("error_msg") : cert.text("error_msg")
+    return makeInstance(
+        accountId,
+        "custom-domain",
+        d.text("custom_domain_id"),
+        d.text("domain"),
+        Json {
+            domain: d.text("domain"),
+            status: d.text("status"),
+            "type": d.text("type"),
+            primary: d.flag("primary"),
+            originDomainName: d.text("origin_domain_name"),
+            verificationStatus: verif.text("status"),
+            certificateStatus: cert.text("status"),
+            certificateRenewsBefore: cert.text("renews_before"),
+            tlsPolicy: d.text("tls_policy"),
+            customClientIpHeader: d.text("custom_client_ip_header")
+        },
+        Json {
+            domain: d.text("domain"),
+            originDomainName: d.text("origin_domain_name"),
+            __verification__: jsonValue(verif.rows("methods")).encode(),
+            __verificationError__: verifErr
+        },
+        "",
+        ""
+    )
+}
+
+func permissionsBody(ids: string[]) Json {
+    var perms: Json[] = []
+    for rawId in ids {
+        bar := lastIndexOf(rawId, "|")
+        rsIdent := bar < 0 ? "" : substring(rawId, 0, bar)
+        permName := bar < 0 ? rawId : substring(rawId, bar + 1, len(rawId))
+        perms.push(Json {
+            resource_server_identifier: rsIdent,
+            permission_name: permName
+        })
+    }
+    return Json { permissions: perms }
+}
+
+export func createAuth0Client(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createAuth0ClientWithSecrets(credentials, resourceTypes, services, secretsOf(services))
+}
+
+export func createAuth0ClientWithSecrets(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secrets: SecretHostServices
+) PluginClient | null {
+    credRes := readCredentials(credentials)
+    if !credRes.flag("ok") {
+        return null
+    }
+    creds := credRes.get("creds")
+    domain := creds.text("domain")
+    caCert := creds.text("caCert")
+    httpService := httpOf(services)
+    var tokenState = createTokenState()
+
+    req := (method: string, path: string, query: Json, body: Json) => {
+        res := auth0ApiRequest(creds, httpService, tokenState, method, path, query, body)
+        tokenState = res.get("state")
+        return res
+    }
+    apiGet := (path: string, query: Json) => req("GET", path, query, jsonValue(null))
+    apiPost := (path: string, query: Json, body: Json) => req("POST", path, query, body)
+    apiPatch := (path: string, query: Json, body: Json) => req("PATCH", path, query, body)
+    apiDelete := (path: string, query: Json, body: Json) => req("DELETE", path, query, body)
+
+    fetchPaged := (path: string, key: string, extraQuery: Json, opts: Json) => {
+        return readAllPages(path, key, (page: number, perPage: number) => {
+            var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+            q = q.set("page", jsonValue(page))
+                .set("per_page", jsonValue(perPage))
+                .set("include_totals", jsonValue(true))
+            return apiGet(path, q)
+        }, opts)
+    }
+
+    fetchCheckpointed := (path: string, key: string, opts: Json) => {
+        return readCheckpoints(path, key, (take: number, fromCursor: string) => {
+            var q = Json { take }
+            if fromCursor != "" { q = q.set("from", jsonValue(fromCursor)) }
+            return apiGet(path, q)
+        }, opts)
+    }
+
+    enabledClientIds := (connectionId: string) => {
+        path := "/connections/" + pathEncode(connectionId) + "/clients"
+        res := fetchCheckpointed(path, "clients", Json { take: 1000, maxPages: 10 })
+        if !res.flag("ok") { return res }
+        var ids: string[] = []
+        for c in res.rows("items") { ids.push(c.text("client_id")) }
+        return Json { "ok": true, ids }
+    }
+
+    rolePermissions := (roleId: string) => {
+        path := "/roles/" + pathEncode(roleId) + "/permissions"
+        return fetchPaged(path, "permissions", Json {}, Json {})
+    }
+
+    actionTriggers := () => {
+        var empty: Json[] = []
+        res := apiGet("/actions/triggers", Json {})
+        if !res.flag("ok") { return empty }
+        return res.get("body").rows("triggers")
+    }
+
+    triggerBindings := (trigger: string) => {
+        path := "/actions/triggers/" + pathEncode(trigger) + "/bindings"
+        return readAllPages(path, "bindings", (page: number, perPage: number) => {
+            return apiGet(path, Json { page })
+        }, Json { perPage: 20 })
+    }
+
+    boundActionIds := () => {
+        triggers := actionTriggers()
+        var uniqueIds: string[] = []
+        for t in triggers {
+            tid := t.text("id")
+            if tid != "" && !includes(uniqueIds, tid) { uniqueIds.push(tid) }
+        }
+        var boundSet = Json {}
+        for tid in uniqueIds {
+            bRes := triggerBindings(tid)
+            if !bRes.flag("ok") {
+                if bRes.flag("incompleteList") {
+                    return Json { "ok": false, "error": bRes.text("error"), incompleteList: true }
+                }
+                continue
+            }
+            for b in bRes.rows("items") {
+                aid := b.get("action").text("id")
+                if aid != "" { boundSet = boundSet.set(aid, jsonValue(true)) }
+            }
+        }
+        return Json { "ok": true, boundSet }
+    }
+
+    tenantResource := (accountId: string) => {
+        sRes := apiGet("/tenants/settings", Json {})
+        if !sRes.flag("ok") { return sRes }
+        bRes := apiGet("/branding", Json {})
+        branding := bRes.flag("ok") && bRes.get("body").kind() == "object" ? bRes.get("body") : Json {}
+        aRes := apiGet("/stats/active-users", Json {})
+        active := aRes.flag("ok") && aRes.get("body").kind() == "number" ? aRes.get("body") : jsonValue(null)
+        return Json { "ok": true, resource: mapTenant(domain, accountId, sRes.get("body"), branding, active) }
+    }
+
+    mapReadConnection := (accountId: string, c: Json) => {
+        cid := c.text("id")
+        var enabled = jsonStringList(c.get("enabled_clients"))
+        if cid != "" {
+            eRes := enabledClientIds(cid)
+            if eRes.flag("ok") {
+                enabled = jsonStringList(eRes.get("ids"))
+            }
+        }
+        return mapConnection(accountId, c, enabled)
+    }
+
+    listUsersImpl := (accountId: string) => {
+        walked := walkPages("/users", "users", (page: number, perPage: number) => {
+            return apiGet("/users", Json {
+                sort: "created_at:-1",
+                page,
+                per_page: perPage,
+                include_totals: true
+            })
+        }, Json { maxPages: userSearchPages(), totalIsEstimate: true })
+        if !walked.flag("ok") { return walked }
+        rows := walked.rows("rows")
+        if walked.text("cut") == "" {
+            return Json { "ok": true, items: rows }
+        }
+        return usersPastSearch(
+            (p: string) => apiGet(p, Json {}),
+            (p: string, b: Json) => apiPost(p, Json {}, b),
+            secrets,
+            httpService,
+            caCert,
+            accountId + ":tenant:" + domain,
+            rows
+        )
+    }
+
+    clientPolicies := () => {
+        var out: Json[] = []
+        res := fetchPaged("/clients", "clients", Json { is_global: false }, pickerOpts())
+        if !res.flag("ok") { return out }
+        for c in res.rows("items") {
+            appType := c.text("app_type")
+            out.push(Json {
+                id: c.text("client_id"),
+                label: c.text("name"),
+                category: appType != "" ? appType : "application"
+            })
+        }
+        return out
+    }
+
+    connectionOptions := (strategy: string) => {
+        var out: Json[] = []
+        q := strategy != "" ? Json { strategy: [strategy] } : Json {}
+        res := fetchPaged("/connections", "connections", q, pickerOpts())
+        if !res.flag("ok") { return out }
+        for c in res.rows("items") {
+            disp := c.text("display_name")
+            name := c.text("name")
+            out.push(Json {
+                id: name,
+                label: disp != "" ? disp : name,
+                description: c.text("strategy")
+            })
+        }
+        return out
+    }
+
+    connectionIdOptions := () => {
+        var out: Json[] = []
+        res := fetchPaged("/connections", "connections", Json {}, pickerOpts())
+        if !res.flag("ok") { return out }
+        for c in res.rows("items") {
+            disp := c.text("display_name")
+            name := c.text("name")
+            out.push(Json {
+                id: c.text("id"),
+                label: disp != "" ? disp : name,
+                description: c.text("strategy")
+            })
+        }
+        return out
+    }
+
+    permissionPolicies := () => {
+        var out: Json[] = []
+        res := fetchPaged("/resource-servers", "resource_servers", Json {}, pickerOpts())
+        if !res.flag("ok") { return out }
+        for apiItem in res.rows("items") {
+            ident := apiItem.text("identifier")
+            apiName := apiItem.text("name")
+            cat := apiName != "" ? apiName : ident
+            for sc in apiItem.rows("scopes") {
+                val := sc.text("value")
+                var opt = Json {
+                    id: ident + "|" + val,
+                    label: val,
+                    category: cat
+                }
+                if sc.text("description") != "" {
+                    opt = opt.set("description", jsonValue(sc.text("description")))
+                }
+                out.push(opt)
+            }
+        }
+        return out
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        rawId := externalIdOf(resourceId)
+        id := pathEncode(rawId)
+        if typeId == "tenant" {
+            return tenantResource(accountId)
+        }
+        if typeId == "application" {
+            res := apiGet("/clients/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapClient(domain, accountId, res.get("body")) }
+        }
+        if typeId == "api" {
+            res := apiGet("/resource-servers/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapApi(accountId, res.get("body")) }
+        }
+        if typeId == "connection" {
+            res := apiGet("/connections/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapReadConnection(accountId, res.get("body")) }
+        }
+        if typeId == "user" {
+            res := apiGet("/users/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapUser(accountId, res.get("body")) }
+        }
+        if typeId == "role" {
+            res := apiGet("/roles/" + id, Json {})
+            if !res.flag("ok") { return res }
+            pRes := rolePermissions(rawId)
+            if !pRes.flag("ok") && pRes.flag("incompleteList") {
+                return pRes
+            }
+            var perms: string[] = []
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    perms.push(p.text("resource_server_identifier") + ":" + p.text("permission_name"))
+                }
+            }
+            return Json { "ok": true, resource: mapRole(accountId, res.get("body"), true, perms) }
+        }
+        if typeId == "organization" {
+            res := apiGet("/organizations/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapOrganization(accountId, res.get("body")) }
+        }
+        if typeId == "action" {
+            res := apiGet("/actions/actions/" + id, Json {})
+            if !res.flag("ok") { return res }
+            bRes := boundActionIds()
+            if !bRes.flag("ok") { return bRes }
+            return Json { "ok": true, resource: mapAction(accountId, res.get("body"), bRes.get("boundSet")) }
+        }
+        if typeId == "log-stream" {
+            res := apiGet("/log-streams/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapLogStream(accountId, res.get("body")) }
+        }
+        if typeId == "custom-domain" {
+            res := apiGet("/custom-domains/" + id, Json {})
+            if !res.flag("ok") { return res }
+            return Json { "ok": true, resource: mapCustomDomain(accountId, res.get("body")) }
+        }
+        return Json { "ok": false, "error": "Auth0 plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "tenant" {
+            tRes := tenantResource(accountId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            return ClientReply.Ok(jsonValue([tRes.get("resource")]))
+        }
+        if typeId == "application" {
+            res := fetchPaged("/clients", "clients", Json { is_global: false }, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for c in res.rows("items") { out.push(mapClient(domain, accountId, c)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "api" {
+            res := fetchPaged("/resource-servers", "resource_servers", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapApi(accountId, r)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "connection" {
+            res := fetchCheckpointed("/connections", "connections", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rows := res.rows("items")
+            var needIds: string[] = []
+            for c in rows {
+                if !c.get("enabled_clients").present() && c.text("id") != "" {
+                    needIds.push(c.text("id"))
+                }
+            }
+            enabledMap := dict<string[]>()
+            if needIds.length <= maxEnabledClientReads() {
+                for cid in needIds {
+                    eRes := enabledClientIds(cid)
+                    if !eRes.flag("ok") {
+                        if eRes.flag("incompleteList") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                        continue
+                    }
+                    enabledMap.put(cid, jsonStringList(eRes.get("ids")))
+                }
+            }
+            var out: Json[] = []
+            for c in rows {
+                cid := c.text("id")
+                enabled := enabledMap.has(cid) ? enabledMap.getOr(cid, []) : jsonStringList(c.get("enabled_clients"))
+                out.push(mapConnection(accountId, c, enabled))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "user" {
+            uRes := listUsersImpl(accountId)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            var out: Json[] = []
+            for u in uRes.rows("items") { out.push(mapUser(accountId, u)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "role" {
+            res := fetchPaged("/roles", "roles", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapRole(accountId, r, false, [])) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "organization" {
+            res := fetchCheckpointed("/organizations", "organizations", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for o in res.rows("items") { out.push(mapOrganization(accountId, o)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "action" {
+            aRes := fetchPaged("/actions/actions", "actions", Json {}, Json {})
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            bRes := boundActionIds()
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            boundSet := bRes.get("boundSet")
+            var out: Json[] = []
+            for a in aRes.rows("items") { out.push(mapAction(accountId, a, boundSet)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "log-stream" {
+            res := apiGet("/log-streams", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for s in res.get("body").list() { out.push(mapLogStream(accountId, s)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "custom-domain" {
+            res := fetchCheckpointed("/custom-domains", "custom_domains", Json { maxPages: maxCustomDomainPages() })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapCustomDomain(accountId, d)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Err("Auth0 plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "application" && outputKey == "clientSecret" {
+            res := apiGet("/clients/" + pathEncode(externalIdOf(resourceId)), Json {
+                fields: "client_secret",
+                include_fields: true
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            secret := res.get("body").text("client_secret")
+            if secret == "" {
+                return ClientReply.Err("Auth0 plugin: this application has no client secret", 0)
+            }
+            return ClientReply.Ok(jsonValue(secret))
+        }
+        rRes := getResourceImpl(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        val := rRes.get("resource").get("resolvedOutputs").text(outputKey)
+        if val != "" { return ClientReply.Ok(jsonValue(val)) }
+        return ClientReply.Err("Auth0 plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    verifyCredentialsFn := () => {
+        var checks: Json[] = []
+        probes := [
+            ["tenant", "/tenants/settings", "read:tenant_settings"],
+            ["applications", "/clients", "read:clients"],
+            ["users", "/users", "read:users"],
+            ["actions", "/actions/actions", "read:actions"],
+            ["logs", "/logs", "read:logs"],
+            ["stats", "/stats/daily", "read:stats"]
+        ]
+        for p in probes {
+            capId := p[0]
+            path := p[1]
+            scope := p[2]
+            res := apiGet(path, Json { per_page: 1 })
+            if res.flag("ok") {
+                checks.push(Json { capabilityId: capId, status: "ok" })
+            } else {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    checks.push(Json {
+                        capabilityId: capId,
+                        status: "missing",
+                        missingPermissions: [Json { id: scope, label: scope }],
+                        message: res.text("error")
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: capId,
+                        status: "unknown",
+                        message: res.text("error")
+                    })
+                }
+            }
+        }
+        return ClientReply.Ok(Json { checks, identity: domain })
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if resourceTypeId != "tenant" { return ClientReply.Ok(jsonValue([])) }
+        endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - metricsDefaultRangeMs()
+        res := apiGet("/stats/daily", Json {
+            "from": formatYmd(startMs),
+            to: formatYmd(endMs)
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        days := res.get("body").list()
+        var parsedDays: Json[] = []
+        for d in days {
+            tsVal := isoMillis(d.text("date"))
+            if !finite(tsVal) { continue }
+            parsedDays.push(Json {
+                timestamp: tsVal,
+                logins: d.get("logins").kind() == "number" ? d.num("logins") : 0,
+                signups: d.get("signups").kind() == "number" ? d.num("signups") : 0,
+                leaked: d.get("leaked_passwords").kind() == "number" ? d.num("leaked_passwords") : 0
+            })
+        }
+        ordered := sorted(parsedDays, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        var loginPts: Json[] = []
+        var signupPts: Json[] = []
+        var leakedPts: Json[] = []
+        for d in ordered {
+            tVal := d.num("timestamp")
+            loginPts.push(Json { timestamp: tVal, value: d.num("logins") })
+            signupPts.push(Json { timestamp: tVal, value: d.num("signups") })
+            leakedPts.push(Json { timestamp: tVal, value: d.num("leaked") })
+        }
+        return ClientReply.Ok(jsonValue([
+            Json { label: "Logins", unit: "count", points: loginPts },
+            Json { label: "Signups", unit: "count", points: signupPts },
+            Json { label: "Leaked passwords", unit: "count", points: leakedPts }
+        ]))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := apiGet("/stats/active-users", Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        headers := res.get("headers")
+        limStr := headers.text("x-ratelimit-limit")
+        remStr := headers.text("x-ratelimit-remaining")
+        if limStr == "" || remStr == "" { return ClientReply.Ok(jsonValue([])) }
+        limit := parseNumber(limStr)
+        remaining := parseNumber(remStr)
+        if !finite(limit) || !finite(remaining) || limit <= 0 {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                id: "management-api-rate-limit",
+                service: "Management API",
+                name: "Management API request bucket",
+                limit,
+                used: max(0, limit - remaining),
+                unit: "requests",
+                adjustable: true,
+                docsUrl: "https://auth0.com/docs/troubleshoot/customer-support/operational-policies/rate-limit-policy"
+            }
+        ]))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        id := pathEncode(externalIdOf(resourceId))
+        if resourceTypeId == "tenant" {
+            today := formatYmd(now())
+            aRes := apiGet("/stats/active-users", Json {})
+            dRes := apiGet("/stats/daily", Json { "from": today, to: today })
+            activeText := aRes.flag("ok") && aRes.get("body").kind() == "number" ? "" + aRes.get("body").asNum() : "—"
+            var emptyDays: Json[] = []
+            days := dRes.flag("ok") ? dRes.get("body").list() : emptyDays
+            loginsVal := days.length > 0 && days[0].get("logins").kind() == "number" ? days[0].num("logins") : 0
+            signupsVal := days.length > 0 && days[0].get("signups").kind() == "number" ? days[0].num("signups") : 0
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Active users (30d)", value: activeText },
+                Json { label: "Logins today", value: "" + loginsVal },
+                Json { label: "Signups today", value: "" + signupsVal }
+            ]))
+        }
+        if resourceTypeId == "organization" {
+            mRes := apiGet("/organizations/" + id + "/members", Json { per_page: 1, include_totals: true })
+            tot := mRes.flag("ok") && mRes.get("body").get("total").kind() == "number"
+                ? "" + mRes.get("body").num("total")
+                : "—"
+            return ClientReply.Ok(jsonValue([Json { label: "Members", value: tot }]))
+        }
+        if resourceTypeId == "role" {
+            uRes := apiGet("/roles/" + id + "/users", Json { per_page: 1, include_totals: true })
+            tot := uRes.flag("ok") && uRes.get("body").get("total").kind() == "number"
+                ? "" + uRes.get("body").num("total")
+                : "—"
+            return ClientReply.Ok(jsonValue([Json { label: "Users", value: tot }]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        id := externalIdOf(resourceId)
+        tail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+        perPage := min(max(tail, 1), 100)
+        var logsRes = Json {}
+        if typeId == "user" {
+            logsRes = apiGet("/users/" + pathEncode(id) + "/logs", Json { per_page: perPage, sort: "date:-1" })
+        } else {
+            var q = ""
+            if typeId == "application" { q = "client_id:\"" + id + "\"" }
+            else if typeId == "connection" { q = "connection_id:\"" + id + "\"" }
+            else if typeId == "organization" { q = "organization_id:\"" + id + "\"" }
+            else if typeId != "tenant" {
+                return ClientReply.Err("Auth0 plugin: logs are shown on the tenant, applications, connections, users and organizations", 0)
+            }
+            var query = Json { per_page: perPage, sort: "date:-1" }
+            if q != "" { query = query.set("q", jsonValue(q)) }
+            logsRes = apiGet("/logs", query)
+        }
+        if !logsRes.flag("ok") { return ClientReply.Err(logsRes.text("error"), logsRes.num("status")) }
+        logs := reversed(logsRes.get("body").list())
+        var lines: string[] = []
+        for l in logs {
+            var parts: string[] = []
+            dateVal := l.get("date")
+            if dateVal.kind() == "string" && dateVal.asText() != "" { parts.push(dateVal.asText()) }
+            lType := l.text("type")
+            if lType != "" { parts.push(lType) }
+            tDesc := logTypeDescription(lType)
+            if tDesc != "" { parts.push(tDesc) }
+            desc := l.text("description")
+            if desc != "" { parts.push(desc) }
+            if l.text("client_name") != "" { parts.push("app=" + l.text("client_name")) }
+            if l.text("connection") != "" { parts.push("connection=" + l.text("connection")) }
+            if l.text("user_name") != "" { parts.push("user=" + l.text("user_name")) }
+            if l.text("ip") != "" { parts.push("ip=" + l.text("ip")) }
+            lines.push(join(parts, " ") + "\n")
+        }
+        return ClientReply.Ok(Json {
+            text: join(lines, ""),
+            containers: ["tenant-logs"],
+            activeContainer: "tenant-logs"
+        })
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "application" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "appType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "regular_web",
+                        options: [
+                            Json { id: "regular_web", label: "Regular web application" },
+                            Json { id: "spa", label: "Single-page application" },
+                            Json { id: "native", label: "Native (mobile or desktop)" },
+                            Json { id: "non_interactive", label: "Machine to machine" }
+                        ]
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "callbacks",
+                        label: "Allowed callback URLs",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add URL",
+                        showWhen: Json { fieldKey: "appType", fieldValuesNot: ["non_interactive"] }
+                    },
+                    Json {
+                        key: "allowedLogoutUrls",
+                        label: "Allowed logout URLs",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add URL",
+                        showWhen: Json { fieldKey: "appType", fieldValuesNot: ["non_interactive"] }
+                    },
+                    Json {
+                        key: "webOrigins",
+                        label: "Allowed web origins",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add origin",
+                        showWhen: Json { fieldKey: "appType", fieldValue: "spa" }
+                    }
+                ]
+            })
+        }
+        if typeId == "api" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "identifier",
+                        label: "Identifier (audience)",
+                        kind: "text",
+                        required: true,
+                        placeholder: "https://api.example.com",
+                        description: "A URI that names the API. It cannot be changed later."
+                    },
+                    Json {
+                        key: "signingAlg",
+                        label: "Signing algorithm",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "RS256",
+                        options: [
+                            Json { id: "RS256", label: "RS256 (asymmetric, recommended)" },
+                            Json { id: "PS256", label: "PS256" },
+                            Json { id: "HS256", label: "HS256 (shared secret)" }
+                        ]
+                    },
+                    Json {
+                        key: "scopes",
+                        label: "Permissions",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add permission",
+                        description: "Scopes such as read:invoices."
+                    }
+                ]
+            })
+        }
+        if typeId == "connection" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "Customers-DB",
+                        description: "Letters, digits and hyphens."
+                    },
+                    Json {
+                        key: "strategy",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "auth0",
+                        options: [Json { id: "auth0", label: "Database (username and password)" }],
+                        description: "Social and enterprise connections need provider credentials; add those in the Auth0 dashboard."
+                    },
+                    Json {
+                        key: "enabledClients",
+                        label: "Enable for applications",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: clientPolicies()
+                    }
+                ]
+            })
+        }
+        if typeId == "user" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "connection",
+                        label: "Database connection",
+                        kind: "select",
+                        required: true,
+                        options: connectionOptions("auth0")
+                    },
+                    Json { key: "email", label: "Email", kind: "text", required: true },
+                    Json { key: "password", label: "Password", kind: "password", required: true },
+                    Json { key: "name", label: "Name", kind: "text", required: false },
+                    Json {
+                        key: "emailVerified",
+                        label: "Email verified",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No, send a verification email" },
+                            Json { id: "true", label: "Yes, mark as verified" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "role" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "permissions",
+                        label: "Permissions",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: permissionPolicies()
+                    }
+                ]
+            })
+        }
+        if typeId == "organization" {
+            var connPolicies: Json[] = []
+            for c in connectionIdOptions() {
+                connPolicies.push(c.set("category", jsonValue("Connections")))
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "acme",
+                        description: "Lowercase letters, digits, - and _."
+                    },
+                    Json {
+                        key: "displayName",
+                        label: "Display name",
+                        kind: "text",
+                        required: false,
+                        placeholder: "Acme Inc."
+                    },
+                    Json { key: "logoUrl", label: "Logo URL", kind: "text", required: false },
+                    Json {
+                        key: "connections",
+                        label: "Enabled connections",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: connPolicies
+                    }
+                ]
+            })
+        }
+        if typeId == "action" {
+            triggers := actionTriggers()
+            var opts: Json[] = []
+            var defaultTrig = ""
+            for t in triggers {
+                st := t.text("status")
+                if st != "" && st != "CURRENT" { continue }
+                tid := t.text("id")
+                ver := t.text("version")
+                full := tid + "@" + ver
+                opts.push(Json { id: full, label: tid + " (" + ver + ")" })
+                if tid == "post-login" && defaultTrig == "" {
+                    defaultTrig = full
+                }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "trigger",
+                        label: "Trigger",
+                        kind: "select",
+                        required: true,
+                        options: opts,
+                        defaultValue: defaultTrig
+                    },
+                    Json {
+                        key: "runtime",
+                        label: "Runtime",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "node22",
+                        options: [
+                            Json { id: "node22", label: "Node 22" },
+                            Json { id: "node18", label: "Node 18" }
+                        ]
+                    },
+                    Json {
+                        key: "code",
+                        label: "Code",
+                        kind: "code",
+                        codeLanguage: "javascript",
+                        required: true,
+                        defaultValue: actionTemplate()
+                    }
+                ]
+            })
+        }
+        if typeId == "log-stream" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Destination",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "http",
+                        options: [
+                            Json { id: "http", label: "Custom webhook (HTTP)" },
+                            Json { id: "datadog", label: "Datadog" },
+                            Json { id: "splunk", label: "Splunk" },
+                            Json { id: "sumo", label: "Sumo Logic" }
+                        ]
+                    },
+                    Json {
+                        key: "httpEndpoint",
+                        label: "Endpoint URL",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "http" }
+                    },
+                    Json {
+                        key: "httpAuthorization",
+                        label: "Authorization header value",
+                        kind: "password",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "http" }
+                    },
+                    Json {
+                        key: "httpContentFormat",
+                        label: "Format",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "JSONLINES",
+                        options: [
+                            Json { id: "JSONLINES", label: "JSON lines" },
+                            Json { id: "JSONARRAY", label: "JSON array" },
+                            Json { id: "JSONOBJECT", label: "JSON object per request" }
+                        ],
+                        showWhen: Json { fieldKey: "type", fieldValue: "http" }
+                    },
+                    Json {
+                        key: "datadogApiKey",
+                        label: "Datadog API key",
+                        kind: "password",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "datadog" }
+                    },
+                    Json {
+                        key: "datadogRegion",
+                        label: "Datadog site",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "us",
+                        options: [
+                            Json { id: "us", label: "US1" },
+                            Json { id: "us3", label: "US3" },
+                            Json { id: "us5", label: "US5" },
+                            Json { id: "eu", label: "EU" }
+                        ],
+                        showWhen: Json { fieldKey: "type", fieldValue: "datadog" }
+                    },
+                    Json {
+                        key: "splunkDomain",
+                        label: "Splunk host",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "splunk" }
+                    },
+                    Json {
+                        key: "splunkPort",
+                        label: "Splunk HEC port",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "8088",
+                        showWhen: Json { fieldKey: "type", fieldValue: "splunk" }
+                    },
+                    Json {
+                        key: "splunkToken",
+                        label: "Splunk HEC token",
+                        kind: "password",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "splunk" }
+                    },
+                    Json {
+                        key: "sumoSourceAddress",
+                        label: "Sumo HTTP source URL",
+                        kind: "password",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValue: "sumo" }
+                    }
+                ]
+            })
+        }
+        if typeId == "custom-domain" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "domain",
+                        label: "Domain",
+                        kind: "text",
+                        required: true,
+                        placeholder: "login.example.com"
+                    },
+                    Json {
+                        key: "type",
+                        label: "Certificates",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "auth0_managed_certs",
+                        options: [
+                            Json { id: "auth0_managed_certs", label: "Auth0-managed (Auth0 issues and renews)" },
+                            Json { id: "self_managed_certs", label: "Self-managed (behind my own proxy)" }
+                        ]
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Auth0 plugin: cannot create resource type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId == "application" {
+            appType := fields.text("appType") != "" ? fields.text("appType") : "regular_web"
+            var body = Json {
+                name: fields.text("name"),
+                app_type: appType,
+                oidc_conformant: true
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            cbs := parseListString(fields.text("callbacks"))
+            if cbs.length > 0 { body = body.set("callbacks", jsonValue(cbs)) }
+            logouts := parseListString(fields.text("allowedLogoutUrls"))
+            if logouts.length > 0 { body = body.set("allowed_logout_urls", jsonValue(logouts)) }
+            webOrgs := parseListString(fields.text("webOrigins"))
+            if webOrgs.length > 0 { body = body.set("web_origins", jsonValue(webOrgs)) }
+            if appType == "spa" { body = body.set("token_endpoint_auth_method", jsonValue("none")) }
+            res := apiPost("/clients", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapClient(domain, accountId, res.get("body")))
+        }
+        if typeId == "api" {
+            var scopesArr: Json[] = []
+            for v in parseListString(fields.text("scopes")) {
+                scopesArr.push(Json { value: v, description: v })
+            }
+            alg := fields.text("signingAlg") != "" ? fields.text("signingAlg") : "RS256"
+            res := apiPost("/resource-servers", Json {}, Json {
+                name: fields.text("name"),
+                identifier: fields.text("identifier"),
+                signing_alg: alg,
+                scopes: scopesArr
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapApi(accountId, res.get("body")))
+        }
+        if typeId == "connection" {
+            strat := fields.text("strategy") != "" ? fields.text("strategy") : "auth0"
+            res := apiPost("/connections", Json {}, Json {
+                name: fields.text("name"),
+                strategy: strat
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            conn := res.get("body")
+            clients := parseListString(fields.text("enabledClients"))
+            if clients.length > 0 {
+                var patchBody: Json[] = []
+                for cid in clients {
+                    patchBody.push(Json { client_id: cid, status: true })
+                }
+                pRes := apiPatch("/connections/" + pathEncode(conn.text("id")) + "/clients", Json {}, jsonValue(patchBody))
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            return ClientReply.Ok(mapReadConnection(accountId, conn))
+        }
+        if typeId == "user" {
+            verified := fields.text("emailVerified") == "true"
+            var body = Json {
+                connection: fields.text("connection"),
+                email: fields.text("email"),
+                password: fields.text("password"),
+                email_verified: verified,
+                verify_email: !verified
+            }
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            res := apiPost("/users", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapUser(accountId, res.get("body")))
+        }
+        if typeId == "role" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := apiPost("/roles", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            role := res.get("body")
+            perms := parseListString(fields.text("permissions"))
+            if perms.length > 0 {
+                pRes := apiPost("/roles/" + pathEncode(role.text("id")) + "/permissions", Json {}, permissionsBody(perms))
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            var formattedPerms: string[] = []
+            for p in perms { formattedPerms.push(replace(p, "|", ":")) }
+            return ClientReply.Ok(mapRole(accountId, role, true, formattedPerms))
+        }
+        if typeId == "organization" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("displayName") != "" { body = body.set("display_name", jsonValue(fields.text("displayName"))) }
+            if fields.text("logoUrl") != "" { body = body.set("branding", Json { logo_url: fields.text("logoUrl") }) }
+            conns := parseListString(fields.text("connections"))
+            if conns.length > 0 {
+                var enabledConns: Json[] = []
+                for cid in conns { enabledConns.push(Json { connection_id: cid }) }
+                body = body.set("enabled_connections", jsonValue(enabledConns))
+            }
+            res := apiPost("/organizations", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganization(accountId, res.get("body")))
+        }
+        if typeId == "action" {
+            trigRaw := fields.text("trigger") != "" ? fields.text("trigger") : "post-login@v3"
+            atIdx := indexOf(trigRaw, "@")
+            trigId := atIdx < 0 ? trigRaw : substring(trigRaw, 0, atIdx)
+            var trigObj = Json { id: trigId }
+            if atIdx >= 0 {
+                trigObj = trigObj.set("version", jsonValue(substring(trigRaw, atIdx + 1, len(trigRaw))))
+            }
+            code := fields.text("code") != "" ? fields.text("code") : actionTemplate()
+            runtime := fields.text("runtime") != "" ? fields.text("runtime") : "node22"
+            res := apiPost("/actions/actions", Json {}, Json {
+                name: fields.text("name"),
+                supported_triggers: [trigObj],
+                code,
+                runtime
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapAction(accountId, res.get("body"), Json {}))
+        }
+        if typeId == "log-stream" {
+            streamType := fields.text("type") != "" ? fields.text("type") : "http"
+            var sink = jsonValue(null)
+            if streamType == "http" {
+                var s = Json {
+                    httpEndpoint: fields.text("httpEndpoint"),
+                    httpContentType: "application/json",
+                    httpContentFormat: fields.text("httpContentFormat") != "" ? fields.text("httpContentFormat") : "JSONLINES"
+                }
+                if fields.text("httpAuthorization") != "" {
+                    s = s.set("httpAuthorization", jsonValue(fields.text("httpAuthorization")))
+                }
+                sink = s
+            } else if streamType == "datadog" {
+                sink = Json {
+                    datadogApiKey: fields.text("datadogApiKey"),
+                    datadogRegion: fields.text("datadogRegion") != "" ? fields.text("datadogRegion") : "us"
+                }
+            } else if streamType == "splunk" {
+                sink = Json {
+                    splunkDomain: fields.text("splunkDomain"),
+                    splunkPort: fields.text("splunkPort") != "" ? fields.text("splunkPort") : "8088",
+                    splunkToken: fields.text("splunkToken"),
+                    splunkSecure: true
+                }
+            } else if streamType == "sumo" {
+                sink = Json { sumoSourceAddress: fields.text("sumoSourceAddress") }
+            } else {
+                return ClientReply.Err("Auth0 plugin: unsupported log stream type \"" + streamType + "\"", 0)
+            }
+            res := apiPost("/log-streams", Json {}, Json {
+                name: fields.text("name"),
+                "type": streamType,
+                sink
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapLogStream(accountId, res.get("body")))
+        }
+        if typeId == "custom-domain" {
+            certType := fields.text("type") != "" ? fields.text("type") : "auth0_managed_certs"
+            res := apiPost("/custom-domains", Json {}, Json {
+                domain: fields.text("domain"),
+                "type": certType
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapCustomDomain(accountId, res.get("body")))
+        }
+        return ClientReply.Err("Auth0 plugin: cannot create resource type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := pathEncode(externalIdOf(resourceId))
+        hasKey := (k: string) => fields.get(k).exists() && fields.get(k).kind() != "null"
+
+        if typeId == "tenant" {
+            var settings = Json {}
+            if hasKey("friendlyName") { settings = settings.set("friendly_name", jsonValue(fields.text("friendlyName"))) }
+            if hasKey("supportEmail") { settings = settings.set("support_email", jsonValue(fields.text("supportEmail"))) }
+            if hasKey("supportUrl") { settings = settings.set("support_url", jsonValue(fields.text("supportUrl"))) }
+            if hasKey("pictureUrl") { settings = settings.set("picture_url", jsonValue(fields.text("pictureUrl"))) }
+            if hasKey("defaultAudience") { settings = settings.set("default_audience", jsonValue(fields.text("defaultAudience"))) }
+            if hasKey("defaultDirectory") { settings = settings.set("default_directory", jsonValue(fields.text("defaultDirectory"))) }
+            if fields.text("sessionLifetime") != "" {
+                settings = settings.set("session_lifetime", jsonValue(parseNumber(fields.text("sessionLifetime"))))
+            }
+            if fields.text("idleSessionLifetime") != "" {
+                settings = settings.set("idle_session_lifetime", jsonValue(parseNumber(fields.text("idleSessionLifetime"))))
+            }
+            if hasKey("enabledLocales") {
+                settings = settings.set("enabled_locales", jsonValue(parseListString(fields.text("enabledLocales"))))
+            }
+            if settings.keys().length > 0 {
+                sRes := apiPatch("/tenants/settings", Json {}, settings)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            }
+            var branding = Json {}
+            var colors = Json {}
+            if fields.text("brandPrimaryColor") != "" { colors = colors.set("primary", jsonValue(fields.text("brandPrimaryColor"))) }
+            if fields.text("brandBackgroundColor") != "" { colors = colors.set("page_background", jsonValue(fields.text("brandBackgroundColor"))) }
+            if colors.keys().length > 0 { branding = branding.set("colors", colors) }
+            if hasKey("brandLogoUrl") { branding = branding.set("logo_url", jsonValue(fields.text("brandLogoUrl"))) }
+            if hasKey("brandFaviconUrl") { branding = branding.set("favicon_url", jsonValue(fields.text("brandFaviconUrl"))) }
+            if branding.keys().length > 0 {
+                bRes := apiPatch("/branding", Json {}, branding)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            }
+            tRes := tenantResource(accountId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            return ClientReply.Ok(tRes.get("resource"))
+        }
+        if typeId == "application" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey("description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            if hasKey("callbacks") { body = body.set("callbacks", jsonValue(parseListString(fields.text("callbacks")))) }
+            if hasKey("allowedLogoutUrls") { body = body.set("allowed_logout_urls", jsonValue(parseListString(fields.text("allowedLogoutUrls")))) }
+            if hasKey("webOrigins") { body = body.set("web_origins", jsonValue(parseListString(fields.text("webOrigins")))) }
+            if hasKey("allowedOrigins") { body = body.set("allowed_origins", jsonValue(parseListString(fields.text("allowedOrigins")))) }
+            if hasKey("initiateLoginUri") { body = body.set("initiate_login_uri", jsonValue(fields.text("initiateLoginUri"))) }
+            if hasKey("logoUri") { body = body.set("logo_uri", jsonValue(fields.text("logoUri"))) }
+            res := apiPatch("/clients/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapClient(domain, accountId, res.get("body")))
+        }
+        if typeId == "api" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("signingAlg") != "" { body = body.set("signing_alg", jsonValue(fields.text("signingAlg"))) }
+            if fields.text("tokenLifetime") != "" { body = body.set("token_lifetime", jsonValue(parseNumber(fields.text("tokenLifetime")))) }
+            if fields.text("tokenLifetimeForWeb") != "" { body = body.set("token_lifetime_for_web", jsonValue(parseNumber(fields.text("tokenLifetimeForWeb")))) }
+            offline := parseBoolField(fields, "allowOfflineAccess")
+            if offline.kind() == "boolean" { body = body.set("allow_offline_access", offline) }
+            skipConsent := parseBoolField(fields, "skipConsent")
+            if skipConsent.kind() == "boolean" { body = body.set("skip_consent_for_verifiable_first_party_clients", skipConsent) }
+            enforce := parseBoolField(fields, "enforcePolicies")
+            if enforce.kind() == "boolean" { body = body.set("enforce_policies", enforce) }
+            if fields.text("tokenDialect") != "" { body = body.set("token_dialect", jsonValue(fields.text("tokenDialect"))) }
+            res := apiPatch("/resource-servers/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapApi(accountId, res.get("body")))
+        }
+        if typeId == "connection" {
+            var body = Json {}
+            if hasKey("displayName") { body = body.set("display_name", jsonValue(fields.text("displayName"))) }
+            domConn := parseBoolField(fields, "isDomainConnection")
+            if domConn.kind() == "boolean" { body = body.set("is_domain_connection", domConn) }
+            btn := parseBoolField(fields, "showAsButton")
+            if btn.kind() == "boolean" { body = body.set("show_as_button", btn) }
+            res := apiPatch("/connections/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapReadConnection(accountId, res.get("body")))
+        }
+        if typeId == "user" {
+            var body = Json {}
+            if hasKey("email") { body = body.set("email", jsonValue(fields.text("email"))) }
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey("nickname") { body = body.set("nickname", jsonValue(fields.text("nickname"))) }
+            ver := parseBoolField(fields, "emailVerified")
+            if ver.kind() == "boolean" { body = body.set("email_verified", ver) }
+            blk := parseBoolField(fields, "blocked")
+            if blk.kind() == "boolean" { body = body.set("blocked", blk) }
+            res := apiPatch("/users/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapUser(accountId, res.get("body")))
+        }
+        if typeId == "role" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey("description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := apiPatch("/roles/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(rRes.get("resource"))
+        }
+        if typeId == "organization" {
+            curRes := apiGet("/organizations/" + id, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("body")
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasKey("displayName") { body = body.set("display_name", jsonValue(fields.text("displayName"))) }
+            if hasKey("logoUrl") || hasKey("primaryColor") || hasKey("backgroundColor") {
+                curBrand := current.get("branding")
+                var branding = curBrand.kind() == "object" ? curBrand : Json {}
+                curColors := branding.get("colors")
+                var colors = curColors.kind() == "object" ? curColors : Json {}
+                if hasKey("logoUrl") { branding = branding.set("logo_url", jsonValue(fields.text("logoUrl"))) }
+                if fields.text("primaryColor") != "" { colors = colors.set("primary", jsonValue(fields.text("primaryColor"))) }
+                if fields.text("backgroundColor") != "" { colors = colors.set("page_background", jsonValue(fields.text("backgroundColor"))) }
+                if colors.text("primary") != "" && colors.text("page_background") != "" {
+                    branding = branding.set("colors", colors)
+                }
+                body = body.set("branding", branding)
+            }
+            res := apiPatch("/organizations/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOrganization(accountId, res.get("body")))
+        }
+        if typeId == "action" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("runtime") != "" { body = body.set("runtime", jsonValue(fields.text("runtime"))) }
+            res := apiPatch("/actions/actions/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(rRes.get("resource"))
+        }
+        if typeId == "log-stream" {
+            var body = Json {}
+            if hasKey("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("status") != "" { body = body.set("status", jsonValue(fields.text("status"))) }
+            res := apiPatch("/log-streams/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapLogStream(accountId, res.get("body")))
+        }
+        if typeId == "custom-domain" {
+            var body = Json {}
+            if fields.text("tlsPolicy") != "" { body = body.set("tls_policy", jsonValue(fields.text("tlsPolicy"))) }
+            if hasKey("customClientIpHeader") { body = body.set("custom_client_ip_header", jsonValue(fields.text("customClientIpHeader"))) }
+            res := apiPatch("/custom-domains/" + id, Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapCustomDomain(accountId, res.get("body")))
+        }
+        return ClientReply.Err("Auth0 plugin: cannot update resource type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := pathEncode(externalIdOf(resourceId))
+        var res = Json {}
+        if typeId == "application" { res = apiDelete("/clients/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "api" { res = apiDelete("/resource-servers/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "connection" { res = apiDelete("/connections/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "user" { res = apiDelete("/users/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "role" { res = apiDelete("/roles/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "organization" { res = apiDelete("/organizations/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "action" { res = apiDelete("/actions/actions/" + id, Json { force: true }, jsonValue(null)) }
+        else if typeId == "log-stream" { res = apiDelete("/log-streams/" + id, Json {}, jsonValue(null)) }
+        else if typeId == "custom-domain" { res = apiDelete("/custom-domains/" + id, Json {}, jsonValue(null)) }
+        else { return ClientReply.Err("Auth0 plugin: cannot delete resource type \"" + typeId + "\"", 0) }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        raw := externalIdOf(resourceId)
+        id := pathEncode(raw)
+        key := typeId + ":" + actionId
+
+        if key == "application:rotate-secret" {
+            res := apiPost("/clients/" + id + "/rotate-secret", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "user:block" || key == "user:unblock" {
+            res := apiPatch("/users/" + id, Json {}, Json { blocked: actionId == "block" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "user:send-verification" {
+            res := apiPost("/jobs/verification-email", Json {}, Json { user_id: raw })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "user:reset-mfa" {
+            res := apiDelete("/users/" + id + "/authentication-methods", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "action:deploy" {
+            res := apiPost("/actions/actions/" + id + "/deploy", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "action:bind" {
+            aRes := apiGet("/actions/actions/" + id, Json {})
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            act := aRes.get("body")
+            triggers := act.rows("supported_triggers")
+            trigger := triggers.length > 0 ? triggers[0].text("id") : ""
+            if trigger == "" { return ClientReply.Err("Auth0 plugin: the action has no trigger", 0) }
+            bRes := triggerBindings(trigger)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            current := bRes.rows("items")
+            var bindings: Json[] = []
+            for b in current {
+                if b.get("action").text("id") == raw { return ClientReply.Void }
+                bindings.push(Json {
+                    ref: Json { "type": "binding_id", value: b.text("id") },
+                    display_name: b.text("display_name")
+                })
+            }
+            bindings.push(Json {
+                ref: Json { "type": "action_id", value: raw },
+                display_name: act.text("name")
+            })
+            pRes := apiPatch("/actions/triggers/" + pathEncode(trigger) + "/bindings", Json {}, Json { bindings })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "action:unbind" {
+            aRes := apiGet("/actions/actions/" + id, Json {})
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            act := aRes.get("body")
+            triggers := act.rows("supported_triggers")
+            trigger := triggers.length > 0 ? triggers[0].text("id") : ""
+            if trigger == "" { return ClientReply.Err("Auth0 plugin: the action has no trigger", 0) }
+            bRes := triggerBindings(trigger)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            var bindings: Json[] = []
+            for b in bRes.rows("items") {
+                if b.get("action").text("id") == raw { continue }
+                bindings.push(Json {
+                    ref: Json { "type": "binding_id", value: b.text("id") },
+                    display_name: b.text("display_name")
+                })
+            }
+            pRes := apiPatch("/actions/triggers/" + pathEncode(trigger) + "/bindings", Json {}, Json { bindings })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "custom-domain:verify" {
+            res := apiPost("/custom-domains/" + id + "/verify", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if key == "log-stream:pause" || key == "log-stream:resume" {
+            res := apiPatch("/log-streams/" + id, Json {}, Json { status: actionId == "pause" ? "paused" : "active" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Auth0 plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        raw := externalIdOf(resource.text("id"))
+        id := pathEncode(raw)
+        typeId := resource.text("resourceTypeId")
+        var outputs = resource.get("resolvedOutputs")
+        if outputs.kind() != "object" { outputs = Json {} }
+
+        if typeId == "user" {
+            rRes := fetchPaged("/users/" + id + "/roles", "roles", Json {}, pickerOpts())
+            allRes := fetchPaged("/roles", "roles", Json {}, pickerOpts())
+            var rolesOut: Json[] = []
+            if rRes.flag("ok") {
+                for r in rRes.rows("items") {
+                    rolesOut.push(Json { id: r.text("id"), label: r.text("name") })
+                }
+            }
+            var allRolesOut: Json[] = []
+            if allRes.flag("ok") {
+                for r in allRes.rows("items") {
+                    allRolesOut.push(Json {
+                        id: r.text("id"),
+                        label: r.text("name"),
+                        description: r.text("description")
+                    })
+                }
+            }
+            outputs = outputs
+                .set("__roles__", jsonValue(jsonValue(rolesOut).encode()))
+                .set("__roleOptions__", jsonValue(jsonValue(allRolesOut).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "role" {
+            pRes := rolePermissions(raw)
+            if !pRes.flag("ok") && pRes.flag("incompleteList") {
+                return ClientReply.Err(pRes.text("error"), pRes.num("status"))
+            }
+            var granted: string[] = []
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    granted.push(p.text("resource_server_identifier") + "|" + p.text("permission_name"))
+                }
+            }
+            allPerms := permissionPolicies()
+            outputs = outputs
+                .set("__granted__", jsonValue(jsonValue(granted).encode()))
+                .set("__permissionOptions__", jsonValue(jsonValue(allPerms).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "connection" {
+            eRes := enabledClientIds(raw)
+            var emptyIds: string[] = []
+            enabled := eRes.flag("ok") ? jsonStringList(eRes.get("ids")) : emptyIds
+            clients := clientPolicies()
+            var clientOpts: Json[] = []
+            for c in clients {
+                clientOpts.push(Json { id: c.text("id"), label: c.text("label") })
+            }
+            sRes := apiGet("/connections/" + id + "/status", Json {})
+            connStatus := sRes.flag("ok") ? "online" : (sRes.num("status") == 404 ? "" : "offline")
+            outputs = outputs
+                .set("__enabledClients__", jsonValue(jsonValue(enabled).encode()))
+                .set("__clientOptions__", jsonValue(jsonValue(clientOpts).encode()))
+                .set("__status__", jsonValue(connStatus))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "organization" {
+            mRes := fetchPaged("/organizations/" + id + "/members", "members", Json {}, pickerOpts())
+            uRes := fetchPaged("/users", "users", Json {}, Json { maxPages: 2, partial: true })
+            conns := connectionIdOptions()
+            eRes := fetchPaged("/organizations/" + id + "/enabled_connections", "enabled_connections", Json {}, pickerOpts())
+            clients := clientPolicies()
+
+            var membersOut: Json[] = []
+            if mRes.flag("ok") {
+                for m in mRes.rows("items") {
+                    lbl := m.text("email") != "" ? m.text("email") : (m.text("name") != "" ? m.text("name") : m.text("user_id"))
+                    membersOut.push(Json { id: m.text("user_id"), label: lbl })
+                }
+            }
+            var usersOut: Json[] = []
+            if uRes.flag("ok") {
+                for u in uRes.rows("items") {
+                    lbl := u.text("email") != "" ? u.text("email") : u.text("user_id")
+                    usersOut.push(Json { id: u.text("user_id"), label: lbl })
+                }
+            }
+            var enabledOut: Json[] = []
+            if eRes.flag("ok") {
+                for c in eRes.rows("items") {
+                    cname := c.get("connection").text("name")
+                    cid := c.text("connection_id")
+                    enabledOut.push(Json { id: cid, label: cname != "" ? cname : cid })
+                }
+            }
+            var clientOpts: Json[] = []
+            for c in clients {
+                clientOpts.push(Json { id: c.text("id"), label: c.text("label") })
+            }
+            outputs = outputs
+                .set("__members__", jsonValue(jsonValue(membersOut).encode()))
+                .set("__userOptions__", jsonValue(jsonValue(usersOut).encode()))
+                .set("__connectionOptions__", jsonValue(jsonValue(conns).encode()))
+                .set("__enabledConnections__", jsonValue(jsonValue(enabledOut).encode()))
+                .set("__clientOptions__", jsonValue(jsonValue(clientOpts).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("rerollOutput", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        outputKey := args.length > 2 ? args[2].asText() : ""
+        if typeId == "application" && outputKey == "clientSecret" {
+            res := apiPost("/clients/" + pathEncode(externalIdOf(resourceId)) + "/rotate-secret", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Auth0 plugin: cannot reissue \"" + outputKey + "\"", 0)
+    })
+
+    capabilities.put("getManifest", (_args: Json[]) => {
+        bfRes := apiGet("/attack-protection/brute-force-protection", Json {})
+        if !bfRes.flag("ok") { return ClientReply.Err(bfRes.text("error"), bfRes.num("status")) }
+        bpRes := apiGet("/attack-protection/breached-password-detection", Json {})
+        if !bpRes.flag("ok") { return ClientReply.Err(bpRes.text("error"), bpRes.num("status")) }
+        sitRes := apiGet("/attack-protection/suspicious-ip-throttling", Json {})
+        if !sitRes.flag("ok") { return ClientReply.Err(sitRes.text("error"), sitRes.num("status")) }
+        flagsRes := apiGet("/tenants/settings", Json {})
+        if !flagsRes.flag("ok") { return ClientReply.Err(flagsRes.text("error"), flagsRes.num("status")) }
+
+        bf := bfRes.get("body")
+        bp := bpRes.get("body")
+        sit := sitRes.get("body")
+        tf := flagsRes.get("body").get("flags")
+        maxAttempts := bf.get("max_attempts").kind() == "number" ? "" + bf.num("max_attempts") : "10"
+
+        settings := [
+            Json {
+                id: "bf.enabled",
+                label: "Brute-force protection",
+                group: "Attack protection",
+                control: "toggle",
+                value: bf.flag("enabled") ? "on" : "off"
+            },
+            Json {
+                id: "bf.max_attempts",
+                label: "Failed attempts before blocking",
+                group: "Attack protection",
+                control: "number",
+                value: maxAttempts
+            },
+            Json {
+                id: "bp.enabled",
+                label: "Breached password detection",
+                group: "Attack protection",
+                control: "toggle",
+                value: bp.flag("enabled") ? "on" : "off"
+            },
+            Json {
+                id: "sit.enabled",
+                label: "Suspicious IP throttling",
+                group: "Attack protection",
+                control: "toggle",
+                value: sit.flag("enabled") ? "on" : "off"
+            },
+            Json {
+                id: "flags.enable_client_connections",
+                label: "Enable new connections for all applications",
+                group: "Tenant flags",
+                control: "toggle",
+                value: tf.flag("enable_client_connections") ? "on" : "off"
+            },
+            Json {
+                id: "flags.disable_clickjack_protection_headers",
+                label: "Disable clickjacking protection headers",
+                group: "Tenant flags",
+                control: "toggle",
+                value: tf.flag("disable_clickjack_protection_headers") ? "on" : "off"
+            },
+            Json {
+                id: "flags.enable_public_signup_user_exists_error",
+                label: "Tell sign-up that the user already exists",
+                group: "Tenant flags",
+                control: "toggle",
+                value: tf.flag("enable_public_signup_user_exists_error") ? "on" : "off"
+            }
+        ]
+        return ClientReply.Ok(jsonValue(Json { settings }.encode()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        manifestStr := args.length > 2 ? args[2].asText() : "[]"
+        parsed := readJson(manifestStr)
+        if parsed.kind() != "array" {
+            return ClientReply.Err("Auth0 plugin: invalid manifest JSON", 0)
+        }
+        var bf = Json {}
+        var flags = Json {}
+        for change in parsed.list() {
+            cid := change.text("id")
+            val := change.text("value")
+            isOn := val == "on" || val == "true"
+            if cid == "bf.enabled" {
+                bf = bf.set("enabled", jsonValue(isOn))
+            } else if cid == "bf.max_attempts" {
+                bf = bf.set("max_attempts", jsonValue(parseNumber(val)))
+            } else if cid == "bp.enabled" {
+                res := apiPatch("/attack-protection/breached-password-detection", Json {}, Json { enabled: isOn })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if cid == "sit.enabled" {
+                res := apiPatch("/attack-protection/suspicious-ip-throttling", Json {}, Json { enabled: isOn })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if startsWith(cid, "flags.") {
+                flags = flags.set(substring(cid, 6, len(cid)), jsonValue(isOn))
+            }
+        }
+        if bf.keys().length > 0 {
+            res := apiPatch("/attack-protection/brute-force-protection", Json {}, bf)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+        if flags.keys().length > 0 {
+            res := apiPatch("/tenants/settings", Json {}, Json { flags })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        values := decodePromptArgs(cmdArgs)
+        raw := externalIdOf(resourceId)
+        id := pathEncode(raw)
+        key := typeId + ":" + command
+
+        if key == "action:edit-code" {
+            pRes := apiPatch("/actions/actions/" + id, Json {}, Json { code: values.text("code") })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            if values.text("deploy") == "true" {
+                dRes := apiPost("/actions/actions/" + id + "/deploy", Json {}, jsonValue(null))
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            }
+            return ClientReply.Ok(Json { "ok": true })
+        }
+        if key == "api:set-scopes" {
+            var scopes: Json[] = []
+            for v in parseListString(values.text("scopes")) {
+                scopes.push(Json { value: v, description: v })
+            }
+            res := apiPatch("/resource-servers/" + id, Json {}, Json { scopes })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "role:add-permissions" {
+            res := apiPost("/roles/" + id + "/permissions", Json {}, permissionsBody(parseListString(values.text("permissions"))))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "role:remove-permissions" {
+            res := apiDelete("/roles/" + id + "/permissions", Json {}, permissionsBody(parseListString(values.text("permissions"))))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "user:assign-roles" {
+            res := apiPost("/users/" + id + "/roles", Json {}, Json { roles: parseListString(values.text("roles")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "user:remove-roles" {
+            res := apiDelete("/users/" + id + "/roles", Json {}, Json { roles: parseListString(values.text("roles")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "connection:enable-clients" || key == "connection:disable-clients" {
+            var body: Json[] = []
+            enable := command == "enable-clients"
+            for cid in parseListString(values.text("clients")) {
+                body.push(Json { client_id: cid, status: enable })
+            }
+            res := apiPatch("/connections/" + id + "/clients", Json {}, jsonValue(body))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:add-members" {
+            res := apiPost("/organizations/" + id + "/members", Json {}, Json { members: parseListString(values.text("users")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:remove-members" {
+            res := apiDelete("/organizations/" + id + "/members", Json {}, Json { members: parseListString(values.text("users")) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:enable-connection" {
+            connId := values.text("connectionId")
+            if connId == "" { return ClientReply.Err("Auth0 plugin: choose a connection", 0) }
+            res := apiPost("/organizations/" + id + "/enabled_connections", Json {}, Json {
+                connection_id: connId,
+                assign_membership_on_login: values.text("autoMembership") == "true"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:disable-connection" {
+            connId := values.text("connectionId")
+            if connId == "" { return ClientReply.Err("Auth0 plugin: choose a connection", 0) }
+            res := apiDelete("/organizations/" + id + "/enabled_connections/" + pathEncode(connId), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if key == "organization:invite" {
+            clientId := values.text("clientId")
+            if clientId == "" { return ClientReply.Err("Auth0 plugin: choose an application", 0) }
+            email := values.text("email")
+            if email == "" { return ClientReply.Err("Auth0 plugin: choose an email address", 0) }
+            inviter := values.text("inviter") != "" ? values.text("inviter") : "Infrawrench"
+            var body = Json {
+                inviter: Json { name: inviter },
+                invitee: Json { email },
+                client_id: clientId,
+                send_invitation_email: true
+            }
+            if values.text("roles") != "" {
+                body = body.set("roles", jsonValue(parseListString(values.text("roles"))))
+            }
+            res := apiPost("/organizations/" + id + "/invitations", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        return ClientReply.Err("Auth0 plugin: unknown command \"" + command + "\" for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId == "user" && formatId == "password-reset-link" {
+            res := apiPost("/tickets/password-change", Json {}, Json {
+                user_id: externalIdOf(resourceId),
+                ttl_sec: 86400
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            ticket := res.get("body").text("ticket")
+            if ticket == "" { return ClientReply.Err("Auth0 plugin: Auth0 returned no ticket", 0) }
+            return ClientReply.Ok(Json {
+                content: ticket,
+                filename: "password-reset-link.txt",
+                mimeType: "text/plain",
+                fields: [
+                    Json {
+                        label: "Password reset link",
+                        value: ticket,
+                        sensitive: true,
+                        hint: "Valid for 24 hours"
+                    }
+                ],
+                warning: "Anyone with this link can set the user's password until it is used or expires."
+            })
+        }
+        return ClientReply.Err("Auth0 plugin: unknown credential format \"" + formatId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderAuth0Detail(resource, domain, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderAuth0SidebarItem(resource),
+        capabilities
+    }
+}

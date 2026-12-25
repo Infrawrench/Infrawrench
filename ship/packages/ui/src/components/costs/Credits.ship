@@ -1,0 +1,147 @@
+import { abs, round, fixed } from "std/math"
+import { len } from "std/str"
+import { numberText, systemLocale } from "std/intl"
+import { ExternalLink } from "./Labels"
+import { textOr } from "../records"
+
+export func runway(pot: Json) string {
+    if pot.flag("neverEmpties") { return "no spend observed" }
+    if !pot.get("runwayDays").present() { return "not enough history" }
+    days := pot.num("runwayDays")
+    if days <= 0 { return "exhausted" }
+    if days < 1 { return "less than a day" }
+    if days < 14 { return "" + round(days) + (round(days) == 1 ? " day" : " days") }
+    if days < 60 { return "" + round(days/7) + " weeks" }
+    if days < 730 { return "" + round(days/30) + " months" }
+    return "over 2 years"
+}
+
+export func credit(value: number, code: string) string {
+    formatted := len(code) == 3 ? numberText(value,systemLocale(),code,-1,abs(value) < 10 ? 2 : 0) : ""
+    return textOr(formatted,fixed(value,2)+" "+code)
+}
+
+export func BalanceHeading(title: string, summary: string) {
+    return (
+        <div class="flex flex-col gap-1">
+            <h2 class="text-sm font-semibold text-on-surface-secondary">{title}</h2>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{summary}</p>
+        </div>
+    )
+}
+
+func CreditBalance(pot: Json) {
+    currency := pot.text("currency")
+    color := pot.text("urgency") == "critical" ? "text-danger bg-red-500/10" : pot.text("urgency") == "warning" ?
+        "text-warning bg-amber-500/10" : "text-on-surface-tertiary bg-surface-overlay"
+    return (
+        <div class="p-3 flex items-center gap-3 flex-wrap">
+            <div class="flex flex-col gap-0.5 flex-1 min-w-0">
+                <div class="flex items-baseline gap-1 flex-wrap text-sm">
+                    <span class="font-medium text-on-surface-secondary">{pot.text("accountName")}</span>
+                    <span class="text-on-surface-muted">{"· "+pot.text("label")}</span>
+                </div>
+                <span class="text-xs text-on-surface-muted whitespace-normal">{credit(pot.num("remaining"),currency) +
+                    (pot.num("granted") > 0 ? " of " + credit(pot.num("granted"),currency) : "") +
+                    " · " + (pot.get("burnPerDay").present() ? credit(pot.num("burnPerDay"),currency)+"/day" : "—") +
+                    (pot.num("topUps") > 0 ? " · " + pot.text("topUps") + (pot.num("topUps") == 1 ? " top-up" : " top-ups") + " in the window" : "")}</span>
+                {pot.flag("limitedByExpiry") ? <span class="text-xs text-warning whitespace-normal">Limited by the credit’s own expiry, not the burn rate.</span> : null}
+            </div>
+            <span class={"text-xs px-2 py-0.5 rounded-md whitespace-nowrap " + color}>{runway(pot)}</span>
+            <ExternalLink label="Add credit" href={pot.text("topUpUrl")} />
+        </div>
+    )
+}
+
+export func CreditBurndown(data: Json) {
+    return (
+        <div class="flex flex-col gap-3">
+            <BalanceHeading title="Credit burndown" summary={"Prepaid balances and how long they last at the last " +
+                data.text("burnWindowDays") + " days’ burn rate. An empty balance means an outage."} />
+            {data.rows("pots").length > 0 ? (
+                <div class="border border-border rounded-xl flex flex-col overflow-hidden">
+                    {data.rows("pots").map((pot) => (<CreditBalance pot={pot} />))}
+                </div>
+            ) : null}
+            {data.rows("failures").map((entry) => (
+                <div class="flex gap-2 items-baseline">
+                    <span role="alert" class="text-xs text-warning whitespace-normal">{entry.text("accountName") + ": " + entry.text("error")}</span>
+                    <ExternalLink href={entry.text("helpUrl")} label={entry.text("helpLabel")} />
+                </div>
+            ))}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml } from "std/testing"
+
+    [test]
+    func credits_preserve_provider_currency_expiry_notice_and_top_up_counts() {
+        for amount in [0, 1.5, 10, 123.5] {
+            maxDigits := abs(amount) < 10 ? 2 : 0
+            assertEq(credit(amount, "USD"), numberText(amount, systemLocale(), "USD", -1, maxDigits))
+            assertEq(credit(amount, "JPY"), numberText(amount, systemLocale(), "JPY", -1, maxDigits))
+            assertEq(credit(amount, "credits"), fixed(amount, 2) + " credits")
+        }
+        assertEq(credit(3, "credits"), "3.00 credits")
+
+        html := renderHtml(<CreditBurndown data={Json {
+            burnWindowDays: 30,
+            pots: [
+                Json {
+                    accountName: "Demo",
+                    label: "Training credits",
+                    remaining: 3,
+                    currency: "credits",
+                    burnPerDay: null,
+                    topUps: 2,
+                    limitedByExpiry: true,
+                    runwayDays: 5,
+                },
+            ],
+        }} />)
+        for label in [
+            "3.00 credits",
+            "2 top-ups in the window",
+            "Limited by the credit’s own expiry",
+            "5 days",
+        ] {
+            assertContains(html, label)
+        }
+        assert(!contains(html, "Add credit"))
+    }
+
+    [test]
+    func credit_runway_formats_horizons_and_keeps_never_empties_separate() {
+        days := [0, 0.5, 1, 3, 14, 59, 90, 760]
+        expected := ["exhausted", "less than a day", "1 day", "3 days", "2 weeks", "8 weeks", "3 months", "over 2 years"]
+        assertEq(runway(Json { neverEmpties: false, runwayDays: null }), "not enough history")
+        assertEq(runway(Json { neverEmpties: true, runwayDays: null }), "no spend observed")
+        var i = 0
+        for i < days.length {
+            assertEq(runway(Json { neverEmpties: false, runwayDays: days[i] }), expected[i])
+            assertEq(runway(Json { neverEmpties: true, runwayDays: days[i] }), "no spend observed")
+            i = i + 1
+        }
+        html := renderHtml(<CreditBurndown data={Json {
+            burnWindowDays: 30,
+            pots: [Json {
+                accountName: "QA cloud",
+                label: "Platform credits",
+                remaining: 142.5,
+                currency: "USD",
+                granted: 500,
+                burnPerDay: 8,
+                topUps: 1,
+                runwayDays: 17.8125,
+                neverEmpties: false,
+                limitedByExpiry: false,
+                urgency: "ok"
+            }]
+        }} />)
+        assertContains(html, "Platform credits")
+    }
+}

@@ -1,0 +1,119 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { uuid } from "std/crypto"
+import { awaitRefresh } from "../live/watch"
+import { setText } from "../services/form"
+import { primary, secondary } from "../settings/styles"
+import { queue, decide } from "./model"
+import { Requests } from "./Requests"
+import { RequestForm } from "./Form"
+
+func Header(manage: bool, settings: () => void) {
+    return (
+        <div class="flex flex-wrap items-start justify-between gap-4 shrink-0">
+            <div class="flex flex-col max-w-[672px] min-w-0">
+                <h1 class="text-lg font-semibold text-on-surface">Just-in-time access</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Time-boxed cloud roles: ask for a role on an account for a set time with a reason, an approver says yes, and the access is removed from the provider when the time is up.</p>
+            </div>
+            {manage ? (<button class={secondary()} onClick={settings}>Manage policies</button>) : null}
+        </div>
+    )
+}
+
+export func JitAccessPanel(org: string, token: string, workspace: number, revision: number, read: bool, requestable: bool, manage: bool,
+    settings: () => void, modal: (payload: string) => void) {
+    var scope = ""
+    var requested = ""
+    var view = ""
+    var issue = ""
+    var actionIssue = ""
+    var refresh = 0
+    var busy = ""
+    var form = ""
+    var tick = 0
+    var armed = -1
+    var sequence = 0
+    context := org + "/" + workspace + (read ? "/read" : "/none")
+    if scope != context {
+        scope = context
+        view = ""
+        issue = ""
+        actionIssue = ""
+        busy = ""
+        requested = ""
+        form = ""
+    }
+    if org == "" {
+        return (
+            <div class="p-6">
+                <p class="text-sm text-on-surface-muted whitespace-normal">Just-in-time access needs Infrawrench Cloud. Sign in to an organization to request or approve access.</p>
+            </div>
+        )
+    }
+    if !read {
+        return (
+            <div class="p-6 flex flex-col">
+                <Header manage={manage} settings={settings} />
+                <p class="text-sm text-on-surface-muted whitespace-normal">{"Your role does not include access:read, so you cannot see just-in-time access requests."}</p>
+            </div>
+        )
+    }
+    // A closed tab can finish a wait, but only a mounted panel schedules
+    // another read.
+    if armed != tick {
+        armed = tick
+        spawn (() => { awaitRefresh(org, token, "jit-requests", Json {}, 15000, 300000); tick = tick + 1 })()
+    }
+    key := context + "/" + revision + "/" + refresh + "/" + tick
+    if requested != key {
+        requested = key
+        sequence = sequence + 1
+        generation := sequence
+        spawn (() => {
+            result := queue(org,token)
+            if scope != context || generation != sequence { return }
+            issue = jsonField(result,"error")
+            if issue == "" { view = result }
+        })()
+    }
+    policies := jsonSubArray(view,"policies")
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col">
+            <div class="p-6 flex flex-col gap-6 w-full max-w-[1024px] shrink-0">
+                <Header manage={manage} settings={settings} />
+                {actionIssue != "" || issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{actionIssue != "" ? actionIssue : issue}</p>) : null}
+                {requestable ? (
+                    <div class="flex flex-col border border-border rounded-xl p-5 shrink-0">
+                        {form != "" ? (
+                            <RequestForm org={org} token={token} instance={form} policies={policies} finish={(created: bool) => {
+                                if scope != context { return }
+                                form = ""
+                                if created { refresh = refresh + 1 }
+                            }} />
+                        ) : (
+                            <div class="flex items-center flex-wrap justify-between gap-4">
+                                <p class="text-sm text-on-surface-muted whitespace-normal">{view == "" ? "Loading…" : policies.length == 0 ? "No policy lets you request access yet. An admin adds them in Settings." : "Need a cloud role you do not hold? Ask for it for as long as you need it."}</p>
+                                <button class={primary()} disabled={policies.length == 0} onClick={() => { form = uuid() }}>Request access</button>
+                            </div>
+                        )}
+                    </div>
+                ) : null}
+                <Requests view={view} busy={busy} act={(id: string, action: string, value: string) => {
+                    if busy != "" { return }
+                    actionIssue = ""
+                    if action == "revoke" || action == "deny" {
+                        modal(setText(setText("{}","action",action),"id",id))
+                        return
+                    }
+                    busy = id
+                    spawn (() => {
+                        response := decide(org,token,id,action,value)
+                        if scope != context || busy != id { return }
+                        busy = ""
+                        actionIssue = jsonField(response,"error")
+                        if actionIssue == "" { refresh = refresh + 1 }
+                    })()
+                }} />
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,2482 @@
+import { httpJson, httpReply } from "std/http"
+import { SqlDb, sqlQuery, sqlQueryOne } from "std/sql"
+import { encrypt, decrypt, buildAad, hmacSha256, randomBytesHex, timingSafeEqual } from "std/crypto"
+import { dict, Dict, includes, compareText, slice } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim, toLower, toUpper, startsWith, endsWith, contains, split, join, replace, len, substring, indexOf } from "std/str"
+import { finite, trunc, min, clamp, parseNumber } from "std/math"
+import { isoFromMillis, utcMillis, isoMillis, dayInZone, wallMillis, instantFromWall } from "std/time"
+import { testPattern } from "std/regex"
+import { eprintln } from "std/io"
+import { encodeUrlComponent } from "std/url"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    newId,
+    listDomainRecords, listNewestRecords,
+    getDomainRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { addCalendarDays, computeUpcomingShifts, daysBetweenKeys, handoffInstantMs, parseIsoOrNeg, resolveOnCallShift, shiftIndexAt } from "../oncall"
+import { pagingRoutes } from "../paging"
+import { averages, dailyAverages } from "../metrics"
+import { probeSource } from "../monitors"
+import { servicesByResource } from "../service_members"
+import { Outcome, done, findRow, refusal, refused, rowsOrLog } from "../found"
+import { orgStatusIncidents } from "../status_feeds"
+import { announceIncident, durationText, incidentTimeline, servicesAffected } from "../incident_story"
+import { currentMillis, hasPermission, recordAuditEvent, timeOrNull } from "../auth"
+
+// ============================================================================
+// Domain record keys & limits
+// ============================================================================
+
+const DOMAIN_INCIDENTS = "incidents"
+const DOMAIN_INCIDENT_NOTES = "incident_notes"
+const DOMAIN_CHANGE_FREEZES = "change_freezes"
+const DOMAIN_PROBES = "probes"
+const DOMAIN_SYNTHETIC_PROBES = "synthetic_probes"
+
+const DOMAIN_ONCALL_SCHEDULES = "on_call_schedules"
+const DOMAIN_ONCALL_OVERRIDES = "on_call_overrides"
+
+
+const DOMAIN_RUNBOOKS = "runbooks"
+const DOMAIN_RUNBOOK_RUNS = "runbook_runs"
+
+const DOMAIN_STATUS_PAGES = "status_pages"
+const DOMAIN_STATUS_PAGE_NOTICES = "status_page_notices"
+
+const MS_PER_DAY = 86400000
+const PINNED_MOMENT_WINDOW_MINUTES = 60
+
+const INCIDENT_MOST_LISTED = 200
+const INCIDENT_MAX_TITLE = 200
+const INCIDENT_MAX_SUMMARY = 4000
+const INCIDENT_MAX_NOTE = 4000
+const INCIDENT_MAX_RESOURCES = 200
+const INCIDENT_MAX_ACCOUNTS = 50
+
+const ONCALL_MAX_SCHEDULES = 30
+const ONCALL_MAX_NAME = 80
+const ONCALL_MAX_PARTICIPANTS = 60
+const ONCALL_MIN_ROTATION_DAYS = 1
+const ONCALL_MAX_ROTATION_DAYS = 31
+const ONCALL_MAX_OVERRIDE_DAYS = 90
+const ONCALL_MAX_REASON = 200
+const ONCALL_MAX_PREVIEW_SHIFTS = 60
+
+
+const RUNBOOK_MAX_PER_ORG = 300
+const RUNBOOK_MAX_NAME = 120
+const RUNBOOK_MAX_DESC = 2000
+const RUNBOOK_MAX_STEPS = 60
+const RUNBOOK_MAX_STEP_TITLE = 200
+const RUNBOOK_MAX_STEP_BODY = 8000
+const RUNBOOK_MAX_RESOURCE_TYPES = 40
+const RUNBOOK_MAX_TAG_KEY = 128
+const RUNBOOK_MAX_TAG_VALUE = 256
+const RUNBOOK_MAX_NOTE = 4000
+const RUNBOOK_MAX_SUMMARY = 8000
+const RUNBOOK_MAX_RUNS_LIMIT = 200
+
+const STATUS_PAGE_MAX_PER_ORG = 20
+const STATUS_PAGE_MAX_COMPONENTS = 50
+const STATUS_PAGE_MAX_TITLE = 120
+const STATUS_PAGE_MAX_DESC = 1000
+const STATUS_PAGE_MAX_LABEL = 80
+const STATUS_PAGE_MAX_GROUP = 80
+const STATUS_PAGE_HISTORY_DAYS = 90
+const STATUS_PAGE_SLUG_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+const STATUS_PAGE_SLUG_LEN = 22
+
+const STATUS_NOTICE_DAYS = 14
+const STATUS_NOTICE_LIMIT = 10
+
+// ============================================================================
+// Shared utility helpers
+// ============================================================================
+
+func nowMsOf(ctx: RouteContext) number {
+    return currentMillis(ctx.services)
+}
+
+func nowIsoOf(ctx: RouteContext) string {
+    return isoFromMillis(nowMsOf(ctx))
+}
+
+func isoFromSec(sec: number) string {
+    if sec <= 0 { return isoFromMillis(0) }
+    return isoFromMillis(sec * 1000)
+}
+
+func hasKey(obj: Json, key: string) bool {
+    if obj.kind() != "object" { return false }
+    return includes(obj.keys(), key)
+}
+
+func nullableText(val: string) Json {
+    return val != "" ? jsonValue(val) : jsonValue(null)
+}
+
+func parseStrictInt(raw: string) number {
+    cleaned := trim(raw)
+    if !testPattern("^-?[0-9]+$", "", cleaned) { return -999999999 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n { return -999999999 }
+    return n
+}
+
+// Tabs and new lines stay. Somebody may read this in a terminal, which would
+// obey the rest.
+func stripControlChars(raw: string) string {
+    var out = ""
+    for ch in split(raw, "") { if !testPattern("[\\x00-\\x08\\x0B-\\x1F\\x7F-\\x9F]", "", ch) { out = out + ch } }
+    return out
+}
+
+func hexDigitVal(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx >= 0 ? idx : 0
+}
+
+func generateStatusPageSlug() string {
+    alphaLen := len(STATUS_PAGE_SLUG_ALPHABET)
+    limit := 256 - (256 % alphaLen)
+    var out = ""
+    for len(out) < STATUS_PAGE_SLUG_LEN {
+        hex := randomBytesHex(32)
+        var i = 0
+        hexLen := len(hex)
+        for i + 1 < hexLen && len(out) < STATUS_PAGE_SLUG_LEN {
+            hi := hexDigitVal(substring(hex, i, i + 1))
+            lo := hexDigitVal(substring(hex, i + 1, i + 2))
+            byteVal := hi * 16 + lo
+            if byteVal < limit {
+                pos := byteVal % alphaLen
+                out = out + substring(STATUS_PAGE_SLUG_ALPHABET, pos, pos + 1)
+            }
+            i = i + 2
+        }
+    }
+    return out
+}
+
+func lookupUserDisplay(db: SqlDb, userId: string) Json {
+    if userId == "" { return Json {} }
+    return match sqlQueryOne(
+        db,
+        "SELECT id, email, COALESCE(display_name, '') AS name FROM users WHERE id = $1",
+        [jsonValue(userId)]
+    ) {
+        ok(row) => row.present() ? row : Json {},
+        err(_) => Json {},
+    }
+}
+
+func userDisplayName(db: SqlDb, userId: string) string {
+    if userId == "" { return "" }
+    row := lookupUserDisplay(db, userId)
+    if row.text("id") == "" { return "" }
+    if trim(row.text("name")) != "" { return row.text("name") }
+    if trim(row.text("email")) != "" { return row.text("email") }
+    return row.text("id")
+}
+
+func loadUserMap(db: SqlDb) Dict<Json> {
+    usersMap := dict<Json>()
+    var empty: Json[] = []
+    match sqlQuery(db, "SELECT id, email, COALESCE(display_name, '') AS name FROM users", empty) {
+        ok(rows) => {
+            for row in rows {
+                uid := row.text("id")
+                if uid != "" { usersMap.put(uid, row) }
+            }
+        },
+        err(_) => {},
+    }
+    return usersMap
+}
+
+func loadOrgMemberIds(db: SqlDb, orgId: string) Dict<bool> {
+    members := dict<bool>()
+    match sqlQuery(
+        db,
+        "SELECT user_id FROM organization_members WHERE organization_id = $1",
+        [jsonValue(orgId)]
+    ) {
+        ok(rows) => {
+            for row in rows {
+                uid := row.text("user_id")
+                if uid != "" { members.put(uid, true) }
+            }
+        },
+        err(_) => {},
+    }
+    return members
+}
+
+func sortJsonByTextField(items: Json[], field: string, descending: bool) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.text(field)
+        var j = i - 1
+        for j >= 0 {
+            cmp := compareText(out[j].text(field), curVal)
+            shouldShift := descending ? (cmp < 0) : (cmp > 0)
+            if !shouldShift { break }
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByNumField(items: Json[], field: string, descending: bool) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.num(field)
+        var j = i - 1
+        for j >= 0 {
+            otherVal := out[j].num(field)
+            shouldShift := descending ? (otherVal < curVal) : (otherVal > curVal)
+            if !shouldShift { break }
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+struct StringArrayCheck {
+    valid: bool
+    message: string
+    values: string[]
+}
+
+func parseStringIdArray(raw: Json, maxItems: number, label: string) StringArrayCheck {
+    var empty: string[] = []
+    if !raw.exists() {
+        return StringArrayCheck { valid: true, message: "", values: empty }
+    }
+    if raw.kind() != "array" {
+        return StringArrayCheck { valid: false, message: "Expected an array of ids.", values: empty }
+    }
+    var out: string[] = []
+    seen := dict<bool>()
+    for item in raw.list() {
+        if item.kind() != "string" { continue }
+        val := trim(item.asText())
+        if val == "" { continue }
+        if seen.has(val) { continue }
+        seen.put(val, true)
+        out.push(val)
+    }
+    if out.length > maxItems {
+        return StringArrayCheck {
+            valid: false,
+            message: "At most " + maxItems + " " + label + " can be named on one incident.",
+            values: empty
+        }
+    }
+    return StringArrayCheck { valid: true, message: "", values: out }
+}
+
+func isValidHttpUrl(raw: string) bool {
+    cleaned := trim(raw)
+    lower := toLower(cleaned)
+    if !startsWith(lower, "http://") && !startsWith(lower, "https://") { return false }
+    if contains(cleaned, " ") || contains(cleaned, "\n") || contains(cleaned, "\r") { return false }
+    rest := startsWith(lower, "https://") ? substring(cleaned, 8, len(cleaned)) : substring(cleaned, 7, len(cleaned))
+    if len(rest) == 0 { return false }
+    slashIdx := indexOf(rest, "/")
+    host := slashIdx >= 0 ? substring(rest, 0, slashIdx) : rest
+    return len(host) > 0 && !startsWith(host, ".")
+}
+
+func isValidHttpsUrl(raw: string) bool {
+    cleaned := trim(raw)
+    lower := toLower(cleaned)
+    if !startsWith(lower, "https://") { return false }
+    if contains(cleaned, " ") || contains(cleaned, "\n") || contains(cleaned, "\r") { return false }
+    rest := substring(cleaned, 8, len(cleaned))
+    if len(rest) == 0 { return false }
+    slashIdx := indexOf(rest, "/")
+    host := slashIdx >= 0 ? substring(rest, 0, slashIdx) : rest
+    return len(host) > 0 && !startsWith(host, ".")
+}
+
+// ============================================================================
+// 1. INCIDENTS HELPERS
+// ============================================================================
+
+func isIncidentSeverity(val: string) bool {
+    return val == "sev1" || val == "sev2" || val == "sev3" || val == "sev4"
+}
+
+func isIncidentStatus(val: string) bool {
+    return val == "open" || val == "mitigated" || val == "resolved"
+}
+
+func incidentSeverityLabel(sev: string) string {
+    if sev == "sev1" { return "SEV1" }
+    if sev == "sev2" { return "SEV2" }
+    if sev == "sev3" { return "SEV3" }
+    if sev == "sev4" { return "SEV4" }
+    return toUpper(sev)
+}
+
+func incidentStatusLabel(st: string) string {
+    if st == "open" { return "Open" }
+    if st == "mitigated" { return "Mitigated" }
+    if st == "resolved" { return "Resolved" }
+    return st
+}
+
+func incidentArtifactLabel(kind: string) string {
+    if kind == "freeze" { return "Change freeze" }
+    if kind == "moment" { return "Pinned moment" }
+    if kind == "slack" { return "Slack" }
+    if kind == "status-page" { return "Status page" }
+    return kind
+}
+
+func stringsIn(raw: Json) string[] {
+    var out: string[] = []
+    for one in raw.list() { if one.kind() == "string" { out.push(one.asText()) } }
+    return out
+}
+
+func checkedTitle(raw: string) Outcome {
+    title := trim(stripControlChars(raw))
+    if title == "" { return refused(400, "An incident needs a title.") }
+    if len(title) > INCIDENT_MAX_TITLE { return refused(400, "The title must be " + INCIDENT_MAX_TITLE + " characters or fewer.") }
+    return done(Json { title })
+}
+
+// What a request gives besides the title, checked. A null severity or status is
+// as good as none.
+func incidentFields(body: Json) Outcome {
+    var out = Json {}
+    if body.get("severity").present() {
+        if !isIncidentSeverity(body.text("severity")) { return refused(400, "Unknown severity \"" + body.text("severity") + "\".") }
+        out = out.set("severity", body.get("severity"))
+    }
+    if body.get("status").present() {
+        if !isIncidentStatus(body.text("status")) { return refused(400, "Unknown status \"" + body.text("status") + "\".") }
+        out = out.set("status", body.get("status"))
+    }
+    if body.get("summary").exists() {
+        summary := trim(stripControlChars(body.text("summary")))
+        if len(summary) > INCIDENT_MAX_SUMMARY { return refused(400, "The summary must be " + INCIDENT_MAX_SUMMARY + " characters or fewer.") }
+        out = out.set("summary", nullableText(summary))
+    }
+    if body.text("startedAt") != "" {
+        started := parseIsoOrNeg(body.text("startedAt"))
+        if started < 0 { return refused(400, "`startedAt` is not a valid timestamp.") }
+        out = out.set("startedAt", jsonValue(isoFromMillis(started)))
+    }
+    if body.get("issueUrl").exists() { out = out.set("issueUrl", nullableText(trim(body.text("issueUrl")))) }
+    if body.get("affectedResourceIds").exists() {
+        ids := parseStringIdArray(body.get("affectedResourceIds"), INCIDENT_MAX_RESOURCES, "resources")
+        if !ids.valid { return refused(400, ids.message) }
+        out = out.set("affectedResourceIds", jsonValue(ids.values))
+    }
+    if body.get("affectedAccountIds").exists() {
+        ids := parseStringIdArray(body.get("affectedAccountIds"), INCIDENT_MAX_ACCOUNTS, "accounts")
+        if !ids.valid { return refused(400, ids.message) }
+        out = out.set("affectedAccountIds", jsonValue(ids.values))
+    }
+    return done(out)
+}
+
+func incidentToWire(rec: Json, noteCount: number) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : isoFromSec(rec.num("updatedAt"))
+    var resIds: string[] = []
+    for r in rec.rows("affectedResourceIds") { resIds.push(r.asText()) }
+    var accIds: string[] = []
+    for a in rec.rows("affectedAccountIds") { accIds.push(a.asText()) }
+    var arts: Json[] = []
+    for art in rec.rows("artifacts") { arts.push(art.set("request", art.get("request").present() ? art.get("request") : jsonValue(null))) }
+    return Json {
+        id: rec.text("id"),
+        title: rec.text("title"),
+        severity: rec.text("severity") != "" ? rec.text("severity") : "sev2",
+        status: rec.text("status") != "" ? rec.text("status") : "open",
+        summary: nullableText(rec.text("summary")),
+        startedAt: rec.text("startedAt") != "" ? rec.text("startedAt") : createdIso,
+        mitigatedAt: nullableText(rec.text("mitigatedAt")),
+        resolvedAt: nullableText(rec.text("resolvedAt")),
+        declaredByUserId: nullableText(rec.text("declaredByUserId")),
+        declaredByName: nullableText(rec.text("declaredByName")),
+        resolvedByUserId: nullableText(rec.text("resolvedByUserId")),
+        affectedResourceIds: resIds,
+        affectedAccountIds: accIds,
+        issueUrl: nullableText(rec.text("issueUrl")),
+        createdAt: createdIso,
+        updatedAt: updatedIso,
+        artifacts: arts,
+        noteCount: noteCount
+    }
+}
+
+func noteToWire(rec: Json) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    return Json {
+        id: rec.text("id"),
+        body: rec.text("body"),
+        authorUserId: nullableText(rec.text("authorUserId")),
+        authorName: nullableText(rec.text("authorName")),
+        occurredAt: rec.text("occurredAt") != "" ? rec.text("occurredAt") : createdIso,
+        createdAt: createdIso
+    }
+}
+
+func listNotesForIncident(db: SqlDb, orgId: string, incidentId: string) Json[] {
+    allNotes := listDomainRecords(db, DOMAIN_INCIDENT_NOTES, orgId)
+    var matching: Json[] = []
+    for n in allNotes {
+        if n.text("incidentId") == incidentId {
+            matching.push(noteToWire(n))
+        }
+    }
+    return sortJsonByTextField(matching, "occurredAt", false)
+}
+
+func countNotesByIncident(db: SqlDb, orgId: string) Dict<number> {
+    counts := dict<number>()
+    allNotes := listDomainRecords(db, DOMAIN_INCIDENT_NOTES, orgId)
+    for n in allNotes {
+        iid := n.text("incidentId")
+        if iid != "" {
+            counts.put(iid, counts.getOr(iid, 0) + 1)
+        }
+    }
+    return counts
+}
+
+func artifact(kind: string, status: string) Json { return Json { kind, status } }
+
+func freezeArtifact(ctx: RouteContext, orgId: string, incident: Json) Json {
+    if !hasPermission(ctx.principal, "freezes:write") { return artifact("freeze", "failed").set("error", jsonValue("Opening a change freeze needs the freezes:write permission.")) }
+    id := newId("frz")
+    name := "Incident: " + incident.text("title")
+    saved := upsertDomainRecord(ctx.db, DOMAIN_CHANGE_FREEZES, orgId, id, Json {
+        name, reason: "Automatically opened when this incident was declared. Lifted on resolve.", active: true, startsAt: nowIsoOf(ctx), endsAt: jsonValue(null), createdByUserId: nullableText(ctx.principal.userId)
+    }, nowUnix(ctx))
+    if saved.text("id") == "" { return artifact("freeze", "failed").set("error", jsonValue("The change freeze could not be opened.")) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.create", "change_freeze", id, Json { viaIncidentId: incident.get("id") })
+    return artifact("freeze", "created").merge(Json { label: name, refId: id })
+}
+
+func slackArtifact(ctx: RouteContext, orgId: string, incident: Json, phase: string) Json {
+    told := announceIncident(ctx.services, orgId, incident, phase)
+    return artifact("slack", told.status).merge(Json { label: nullableText(told.label), refId: nullableText(told.channel), refSecondary: nullableText(told.message), error: nullableText(told.problem) })
+}
+
+func noticeArtifact(ctx: RouteContext, orgId: string, incident: Json, pageId: string, componentIds: string[]) Json {
+    // A failure keeps what was asked for too, so that trying again does not
+    // announce an outage of the whole page.
+    asked := Json { statusPageId: pageId, componentIds }
+    fail := (why: string) => artifact("status-page", "failed").merge(Json { error: why, request: asked })
+    if getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId).text("id") == "" { return fail("That status page does not exist.") }
+    var shown: string[] = []
+    for row in rowsOrLog(ctx.db, "[incidents] status page", "SELECT id FROM status_page_components WHERE status_page_id = $1 ORDER BY position, id", [jsonValue(pageId)]) {
+        if includes(componentIds, row.text("id")) { shown.push(row.text("id")) }
+    }
+    id := newId("ntc")
+    saved := upsertDomainRecord(ctx.db, DOMAIN_STATUS_PAGE_NOTICES, orgId, id, Json {
+        statusPageId: pageId, incidentId: incident.get("id"), title: incident.get("title"), body: nullableText(incident.text("summary")), state: "investigating", affectedComponentIds: shown,
+        startedAt: incident.get("startedAt"), resolvedAt: jsonValue(null)
+    }, nowUnix(ctx))
+    if saved.text("id") == "" { return fail("The notice could not be posted.") }
+    return artifact("status-page", "created").merge(Json { label: incident.get("title"), refId: id, refSecondary: pageId, request: asked })
+}
+
+// One of a kind for each incident, so trying again replaces what failed.
+func keepArtifact(ctx: RouteContext, incidentId: string, made: Json) void {
+    asked := made.get("request")
+    at := jsonValue(nowIsoOf(ctx))
+    kept := findRow(ctx.db, "INSERT INTO incident_artifacts (id, incident_id, kind, status, label, ref_id, ref_secondary, error, request_json, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (incident_id, kind) DO UPDATE SET status = excluded.status, label = excluded.label, ref_id = excluded.ref_id, ref_secondary = excluded.ref_secondary, error = excluded.error, request_json = excluded.request_json, updated_at = excluded.updated_at RETURNING id", [
+        jsonValue(newId("art")), jsonValue(incidentId), made.get("kind"), made.get("status"), nullableText(made.text("label")), nullableText(made.text("refId")), nullableText(made.text("refSecondary")), nullableText(made.text("error")),
+        asked.present() ? jsonValue(asked.encode()) : jsonValue(null), at, at
+    ])
+    if kept.problem != "" { eprintln("[incidents] could not record " + made.text("kind") + ": " + kept.problem) }
+}
+
+// Puts away what the incident opened: only that, not whatever is in effect.
+func closeArtifact(ctx: RouteContext, orgId: string, incident: Json, kind: string) void {
+    var held = Json {}
+    for one in incident.rows("artifacts") { if one.text("kind") == kind { held = one } }
+    if (held.text("status") != "created" && held.text("status") != "close_failed") || held.text("refId") == "" { return }
+    now := jsonValue(nowIsoOf(ctx))
+    summary := trim(incident.text("summary"))
+    settled := kind == "freeze"
+        ? findRow(ctx.db, "UPDATE change_freezes SET active = FALSE, ends_at = $1, ended_by_user_id = $2, updated_at = $3 WHERE id = $4 AND organization_id = $5 RETURNING id", [now, nullableText(ctx.principal.userId), now, held.get("refId"), jsonValue(orgId)])
+        : findRow(ctx.db, "UPDATE status_page_notices SET state = 'resolved', resolved_at = $1, updated_at = $2, body = COALESCE($3, body) WHERE id = $4 RETURNING id", [now, now, nullableText(summary), held.get("refId")])
+    problem := settled.problem == "" ? jsonValue(null) : jsonValue((kind == "freeze" ? "Could not lift: " : "Could not close the public update: ") + settled.problem)
+    kept := findRow(ctx.db, "UPDATE incident_artifacts SET status = $1, error = $2, updated_at = $3 WHERE incident_id = $4 AND kind = $5 RETURNING id", [jsonValue(problem.present() ? "close_failed" : "closed"), problem, now, incident.get("id"), jsonValue(kind)])
+    if kept.problem != "" { eprintln("[incidents] could not record " + kind + ": " + kept.problem) }
+    // One that somebody deleted by hand is gone, which is what was wanted.
+    if kind == "freeze" && settled.row.present() { recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.end", "change_freeze", held.text("refId"), Json { viaIncidentId: incident.get("id") }) }
+}
+
+func incidentWire(db: SqlDb, orgId: string, incidentId: string) Json {
+    return incidentToWire(getDomainRecord(db, DOMAIN_INCIDENTS, orgId, incidentId), listNotesForIncident(db, orgId, incidentId).length)
+}
+
+func isoDisplay(raw: string) string {
+    ms := parseIsoOrNeg(raw)
+    if ms < 0 { return raw }
+    iso := isoFromMillis(ms)
+    cleaned := replace(iso, "T", " ")
+    dotIdx := indexOf(cleaned, ".")
+    if dotIdx >= 0 {
+        return substring(cleaned, 0, dotIdx) + "Z"
+    }
+    return cleaned
+}
+
+func escapeMdPipes(raw: string) string {
+    var out = replace(raw, "|", "\\|")
+    for contains(out, "\n\n") { out = replace(out, "\n\n", "\n") }
+    return replace(out, "\n", " ")
+}
+
+func fileSlug(title: string) string {
+    var out = ""
+    for ch in split(toLower(title), "") {
+        if testPattern("^[a-z0-9]$", "", ch) { out = out + ch } else if out != "" && !endsWith(out, "-") { out = out + "-" }
+    }
+    if endsWith(out, "-") { out = substring(out, 0, len(out) - 1) }
+    return out != "" ? substring(out, 0, 60) : "incident"
+}
+
+func renderPostmortem(ctx: RouteContext, orgId: string, incWire: Json, timeline: Json, notes: Json[]) Json {
+    nowIso := nowIsoOf(ctx)
+    var lines: string[] = []
+    lines.push("# " + incWire.text("title"))
+    lines.push("")
+    lines.push("**" + incidentSeverityLabel(incWire.text("severity")) + "** · " + incidentStatusLabel(incWire.text("status")))
+    lines.push("")
+    lines.push("| | |")
+    lines.push("| --- | --- |")
+    lines.push("| Started | " + isoDisplay(incWire.text("startedAt")) + " |")
+    mitAt := incWire.text("mitigatedAt")
+    resAt := incWire.text("resolvedAt")
+    lines.push("| Mitigated | " + (mitAt != "" ? isoDisplay(mitAt) : "not recorded") + " |")
+    lines.push("| Resolved | " + (resAt != "" ? isoDisplay(resAt) : "still open") + " |")
+    lines.push("| Duration | " + durationText(incWire.text("startedAt"), resAt != "" ? resAt : nowIso) + " |")
+    lines.push("| Time to mitigate | " + (mitAt != "" ? durationText(incWire.text("startedAt"), mitAt) : "not recorded") + " |")
+    declarer := incWire.text("declaredByName")
+    lines.push("| Declared by | " + (declarer != "" ? declarer : "unknown") + " |")
+    if ctx.services.baseUrl != "" {
+        base := ctx.services.baseUrl
+        for len(base) > 0 && substring(base, len(base) - 1, len(base)) == "/" {
+            base = substring(base, 0, len(base) - 1)
+        }
+        incUrl := base + "/org/" + encodeUrlComponent(orgId) + "/incidents/" + encodeUrlComponent(incWire.text("id"))
+        lines.push("| Incident | " + incUrl + " |")
+    }
+    lines.push("")
+
+    if incWire.text("summary") != "" {
+        lines.push("## Summary")
+        lines.push("")
+        lines.push(incWire.text("summary"))
+        lines.push("")
+    }
+
+    lines.push("## Affected resources")
+    lines.push("")
+    var resIds: string[] = []
+    for r in incWire.rows("affectedResourceIds") { resIds.push(r.asText()) }
+    if resIds.length == 0 {
+        lines.push("_None recorded._")
+    } else {
+        serving := servicesByResource(ctx.db, orgId, nowMsOf(ctx))
+        for rid in resIds {
+            var names: string[] = []
+            for service in serving.getOr(rid, []) { names.push(service.text("name")) }
+            belongs := names.length > 0 ? " · service: " + join(names, ", ") : ""
+            rRow := match sqlQueryOne(
+                ctx.db,
+                "SELECT id, display_name, plugin_id, resource_type_id FROM resources WHERE organization_id = $1 AND id = $2",
+                [jsonValue(orgId), jsonValue(rid)]
+            ) {
+                ok(r) => r.present() ? r : Json {},
+                err(_) => Json {},
+            }
+            if rRow.text("id") != "" {
+                rName := rRow.text("display_name") != "" ? rRow.text("display_name") : rid
+                pId := rRow.text("plugin_id")
+                rtId := rRow.text("resource_type_id")
+                suffix := pId != "" ? (" (" + pId + (rtId != "" ? "/" + rtId : "") + ")") : ""
+                lines.push("- " + rName + suffix + belongs)
+            } else {
+                lines.push("- " + rid + belongs)
+            }
+        }
+    }
+    lines.push("")
+
+    lines.push("## Timeline")
+    lines.push("")
+    tEntries := timeline.rows("entries")
+    if tEntries.length == 0 {
+        lines.push("_Nothing was recorded in the incident window._")
+    } else {
+        lines.push("| Time | Source | What happened |")
+        lines.push("| --- | --- | --- |")
+        for entry in tEntries {
+            what := entry.text("detail") != "" ? (entry.text("title") + ": " + entry.text("detail")) : entry.text("title")
+            lines.push("| " + isoDisplay(entry.text("at")) + " | " + entry.text("source") + " | " + escapeMdPipes(what) + " |")
+        }
+    }
+    lines.push("")
+
+    lines.push("## Notes")
+    lines.push("")
+    if notes.length == 0 {
+        lines.push("_No operator notes were written._")
+    } else {
+        for note in notes {
+            who := note.text("authorName") != "" ? (", " + note.text("authorName")) : ""
+            lines.push("- **" + isoDisplay(note.text("occurredAt")) + "**" + who + ": " + note.text("body"))
+        }
+    }
+    lines.push("")
+
+    arts := incWire.rows("artifacts")
+    if arts.length > 0 {
+        lines.push("## Artefacts")
+        lines.push("")
+        for art in arts {
+            aLabel := incidentArtifactLabel(art.text("kind"))
+            aSt := art.text("status")
+            aName := art.text("label") != "" ? (" (" + art.text("label") + ")") : ""
+            aErr := aSt == "failed" ? (" (" + (art.text("error") != "" ? art.text("error") : aSt) + ")") : ""
+            lines.push("- " + aLabel + ": " + aSt + aName + aErr)
+        }
+        lines.push("")
+    }
+
+    lines.push("## Impact")
+    lines.push("")
+    lines.push("<!-- Who was affected, how badly, and for how long. -->")
+    lines.push("")
+    lines.push("## Root cause")
+    lines.push("")
+    lines.push("<!-- What actually broke, and why it was able to. -->")
+    lines.push("")
+    lines.push("## What went well / what did not")
+    lines.push("")
+    lines.push("<!-- Detection, escalation, communication, tooling. -->")
+    lines.push("")
+    lines.push("## Action items")
+    lines.push("")
+    lines.push("- [ ] ")
+    lines.push("")
+
+    startedIso := incWire.text("startedAt")
+    datePart := len(startedIso) >= 10 ? substring(startedIso, 0, 10) : "undated"
+    filename := "postmortem-" + datePart + "-" + fileSlug(incWire.text("title")) + ".md"
+    return Json {
+        markdown: join(lines, "\n"),
+        filename: filename
+    }
+}
+
+// ============================================================================
+// 2. ON-CALL HELPERS (Calendar-day DST-safe arithmetic)
+// ============================================================================
+
+func isValidCalendarDate(raw: string) bool {
+    if !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", raw) { return false }
+    ms := isoMillis(raw + "T00:00:00Z")
+    if !finite(ms) { return false }
+    check := substring(isoFromMillis(ms), 0, 10)
+    return check == raw
+}
+
+func isValidTimeZone(zone: string) bool {
+    if trim(zone) == "" { return false }
+    return finite(wallMillis(0, zone)) && dayInZone(0, zone) != ""
+}
+
+func hydrateOnCallSchedule(rec: Json, usersMap: Dict<Json>) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : isoFromSec(rec.num("updatedAt"))
+    var participants: Json[] = []
+    for uidVal in rec.rows("participantUserIds") {
+        uid := uidVal.asText()
+        uRow := usersMap.getOr(uid, Json {})
+        participants.push(Json {
+            userId: uid,
+            name: nullableText(uRow.text("name")),
+            email: nullableText(uRow.text("email"))
+        })
+    }
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        timezone: rec.text("timezone"),
+        rotationDays: rec.num("rotationDays"),
+        handoffTime: rec.text("handoffTime"),
+        startDate: rec.text("startDate"),
+        participants: participants,
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func hydrateOnCallOverride(rec: Json, usersMap: Dict<Json>) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    uid := rec.text("userId")
+    uRow := usersMap.getOr(uid, Json {})
+    return Json {
+        id: rec.text("id"),
+        scheduleId: rec.text("scheduleId"),
+        userId: uid,
+        userName: nullableText(uRow.text("name")),
+        startsAt: rec.text("startsAt"),
+        endsAt: rec.text("endsAt"),
+        reason: nullableText(rec.text("reason")),
+        createdByUserId: nullableText(rec.text("createdByUserId")),
+        createdAt: createdIso
+    }
+}
+
+func validateOnCallScheduleFields(
+    name: string,
+    timezone: string,
+    rotationDays: number,
+    handoffTime: string,
+    startDate: string,
+    participantIds: string[]
+) string {
+    trimmed := trim(name)
+    if trimmed == "" { return "A name is required." }
+    if len(trimmed) > ONCALL_MAX_NAME { return "Name must be " + ONCALL_MAX_NAME + " characters or fewer." }
+    if !isValidTimeZone(timezone) { return "Choose a valid time zone." }
+    if !testPattern("^([01][0-9]|2[0-3]):[0-5][0-9]$", "", handoffTime) { return "The handover time must be HH:MM." }
+    if !isValidCalendarDate(startDate) { return "The start date must be a calendar date (YYYY-MM-DD)." }
+    if !finite(rotationDays) || trunc(rotationDays) != rotationDays || rotationDays < ONCALL_MIN_ROTATION_DAYS || rotationDays > ONCALL_MAX_ROTATION_DAYS {
+        return "A shift must be between " + ONCALL_MIN_ROTATION_DAYS + " and " + ONCALL_MAX_ROTATION_DAYS + " days."
+    }
+    if participantIds.length == 0 { return "Add at least one person to the rotation." }
+    if participantIds.length > ONCALL_MAX_PARTICIPANTS {
+        return "A rotation may have at most " + ONCALL_MAX_PARTICIPANTS + " people."
+    }
+    seen := dict<bool>()
+    for uid in participantIds {
+        if seen.has(uid) { return "Each person may appear in the rotation once." }
+        seen.put(uid, true)
+    }
+    return ""
+}
+
+// A schedule with its people, who is on call at that moment, and who follows.
+export func onCallAt(db: SqlDb, orgId: string, scheduleId: string, atMs: number) Json {
+    stored := getDomainRecord(db, DOMAIN_ONCALL_SCHEDULES, orgId, scheduleId)
+    if stored.text("id") == "" { return Json {} }
+    people := loadUserMap(db)
+    var covers: Json[] = []
+    for one in listDomainRecords(db, DOMAIN_ONCALL_OVERRIDES, orgId) { covers.push(hydrateOnCallOverride(one, people)) }
+    schedule := hydrateOnCallSchedule(stored, people)
+    return Json { schedule, shift: resolveOnCallShift(schedule, covers, atMs), next: resolveNextOnCall(schedule, atMs) }
+}
+
+export func resolveNextOnCall(schedule: Json, atMs: number) Json {
+    if !schedule.flag("enabled") { return jsonValue(null) }
+    parts := schedule.rows("participants")
+    if parts.length < 2 { return jsonValue(null) }
+    pos := shiftIndexAt(schedule, atMs)
+    if !pos.found { return jsonValue(null) }
+    return parts[(pos.index + 1) % parts.length]
+}
+
+
+// ============================================================================
+// 3. PAGING PROVIDERS HELPERS
+// ============================================================================
+
+func loadOrgAccountById(db: SqlDb, orgId: string, accountId: string) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT id, plugin_id, display_name, 'active' AS status FROM accounts WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(accountId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => row.present() ? row : Json {},
+    }
+}
+
+// ============================================================================
+// 4. RUNBOOKS HELPERS
+// ============================================================================
+
+func isRunbookStepKind(kind: string) bool {
+    return kind == "manual" || kind == "workflow" || kind == "link"
+}
+
+func isRunbookStepStatus(st: string) bool {
+    return st == "pending" || st == "done" || st == "skipped" || st == "failed"
+}
+
+// The steps with the right shape. What they say is checked with the rest.
+func runbookSteps(raw: Json) Outcome {
+    if raw.kind() != "array" { return refused(400, "steps must be an array") }
+    var out: Json[] = []
+    for step in raw.list() {
+        if step.kind() != "object" { return refused(400, "Each step must be an object") }
+        if step.get("kind").kind() != "string" || !isRunbookStepKind(step.text("kind")) { return refused(400, "Each step's kind must be manual, workflow or link") }
+        if step.get("title").kind() != "string" { return refused(400, "Each step needs a title") }
+        var kept = Json { id: step.get("id").kind() == "string" ? step.text("id") : newId("step"), kind: step.get("kind"), title: step.get("title"), body: step.get("body").kind() == "string" ? step.text("body") : "" }
+        // A step that was a link and now runs a workflow keeps no address.
+        wanted := match step.text("kind") { "workflow" => "workflowId", "link" => "url", _ => "", }
+        if wanted != "" && step.get(wanted).kind() == "string" { kept = kept.set(wanted, step.get(wanted)) }
+        out.push(kept)
+    }
+    return done(jsonValue(out))
+}
+
+// The fields a request gives, or why one of them will not do.
+func runbookFields(body: Json) Outcome {
+    if body.kind() != "object" { return refused(400, "Request body must be an object") }
+    var out = Json {}
+    if body.get("name").exists() {
+        if body.get("name").kind() != "string" { return refused(400, "name must be a string") }
+        out = out.set("name", body.get("name"))
+    }
+    for key in ["description", "tagKey", "tagValue"] {
+        given := body.get(key)
+        if !given.exists() { continue }
+        if given.present() && given.kind() != "string" { return refused(400, key + " must be a string or null") }
+        out = out.set(key, given)
+    }
+    if body.get("steps").exists() {
+        steps := runbookSteps(body.get("steps"))
+        if steps.problem != "" { return steps }
+        out = out.set("steps", steps.value)
+    }
+    if body.get("resourceTypeIds").exists() {
+        ids := body.get("resourceTypeIds")
+        if ids.kind() != "array" || stringsIn(ids).length != ids.list().length { return refused(400, "resourceTypeIds must be an array of strings") }
+        out = out.set("resourceTypeIds", ids)
+    }
+    if body.get("enabled").exists() {
+        if body.get("enabled").kind() != "boolean" { return refused(400, "enabled must be a boolean") }
+        out = out.set("enabled", body.get("enabled"))
+    }
+    return done(out)
+}
+
+func stepProblem(step: Json, at: number) string {
+    title := trim(step.text("title"))
+    if title == "" { return "Step " + at + " needs a title." }
+    if len(title) > RUNBOOK_MAX_STEP_TITLE { return "Step " + at + "'s title must be " + RUNBOOK_MAX_STEP_TITLE + " characters or fewer." }
+    if len(step.text("body")) > RUNBOOK_MAX_STEP_BODY { return "Step " + at + " is too long (" + RUNBOOK_MAX_STEP_BODY + " characters maximum)." }
+    if step.text("kind") == "workflow" && step.text("workflowId") == "" { return "Step " + at + " runs a workflow, so it needs one selected." }
+    if step.text("kind") == "link" {
+        if step.text("url") == "" { return "Step " + at + " is a link, so it needs a URL." }
+        if !isValidHttpsUrl(step.text("url")) { return "Step " + at + "'s URL must be an https:// address." }
+    }
+    return ""
+}
+
+func runbookProblem(book: Json) string {
+    name := trim(book.text("name"))
+    if name == "" { return "A name is required." }
+    if len(name) > RUNBOOK_MAX_NAME { return "Name must be " + RUNBOOK_MAX_NAME + " characters or fewer." }
+    if len(book.text("description")) > RUNBOOK_MAX_DESC { return "Description must be " + RUNBOOK_MAX_DESC + " characters or fewer." }
+    if book.get("resourceTypeIds").list().length > RUNBOOK_MAX_RESOURCE_TYPES { return "A runbook may name at most " + RUNBOOK_MAX_RESOURCE_TYPES + " resource types." }
+    if book.get("tagValue").present() && book.text("tagKey") == "" { return "A tag value needs a tag key." }
+    steps := book.rows("steps")
+    if steps.length > RUNBOOK_MAX_STEPS { return "A runbook may have at most " + RUNBOOK_MAX_STEPS + " steps." }
+    for i, step := range steps {
+        problem := stepProblem(step, i + 1)
+        if problem != "" { return problem }
+    }
+    return ""
+}
+
+// The column holds the types joined by commas.
+func storedTypes(rec: Json) Json {
+    var out: string[] = []
+    for id in split(rec.text("resourceTypeIds"), ",") { if id != "" { out.push(id) } }
+    return jsonValue(out)
+}
+
+func runbookWire(db: SqlDb, orgId: string, id: string) Json {
+    runs := findRow(db, "SELECT count(*) AS n, max(started_at) AS last FROM runbook_runs WHERE runbook_id = $1", [jsonValue(id)]).row
+    return runbookToWire(getDomainRecord(db, DOMAIN_RUNBOOKS, orgId, id), runs.num("n"), timeOrNull(runs, "last").asText())
+}
+
+// Checks the whole runbook and keeps it.
+func saveRunbook(ctx: RouteContext, orgId: string, id: string, book: Json) Outcome {
+    problem := runbookProblem(book)
+    if problem != "" { return refused(400, problem) }
+    name := trim(book.text("name"))
+    var steps: Json[] = []
+    for step in book.rows("steps") { steps.push(step.merge(Json { title: trim(step.text("title")), body: trim(step.text("body")) })) }
+    saved := upsertDomainRecord(ctx.db, DOMAIN_RUNBOOKS, orgId, id, book.merge(Json { name, description: nullableText(trim(book.text("description"))), steps, resourceTypeIds: join(stringsIn(book.get("resourceTypeIds")), ",") }), nowUnix(ctx))
+    if saved.text("id") != "" { return done(saved) }
+    // The table holds each name once, whoever was first.
+    taken := findRow(ctx.db, "SELECT id FROM runbooks WHERE organization_id = $1 AND name = $2 AND id <> $3", [jsonValue(orgId), jsonValue(name), jsonValue(id)])
+    return taken.row.present() ? refused(409, "A runbook called \"" + name + "\" already exists.") : refused(500, "Could not save this change")
+}
+
+func runbookToWire(rec: Json, runCount: number, lastRunAt: string) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : isoFromSec(rec.num("updatedAt"))
+    var steps: Json[] = []
+    for s in rec.rows("steps") { steps.push(s) }
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: nullableText(rec.text("description")),
+        steps: steps,
+        resourceTypeIds: storedTypes(rec),
+        tagKey: rec.get("tagKey").present() ? rec.get("tagKey") : jsonValue(null),
+        tagValue: rec.get("tagValue").present() ? rec.get("tagValue") : jsonValue(null),
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        createdByUserId: nullableText(rec.text("createdByUserId")),
+        createdByName: nullableText(rec.text("createdByName")),
+        createdAt: createdIso,
+        updatedAt: updatedIso,
+        runCount: runCount,
+        lastRunAt: nullableText(lastRunAt)
+    }
+}
+
+func runbookRunToWire(db: SqlDb, rec: Json) Json {
+    startedIso := rec.text("startedAt") != "" ? rec.text("startedAt") : isoFromSec(rec.num("createdAt"))
+    var steps: Json[] = []
+    for s in rec.rows("steps") { steps.push(s.dropKey("id").dropKey("position").set("actorName", s.text("actorUserId") != "" ? nullableText(userDisplayName(db, s.text("actorUserId"))) : jsonValue(null))) }
+    return Json {
+        id: rec.text("id"),
+        runbookId: rec.text("runbookId"),
+        runbookName: rec.text("runbookName"),
+        status: rec.text("status") != "" ? rec.text("status") : "running",
+        incidentId: nullableText(rec.text("incidentId")),
+        startedByUserId: nullableText(rec.text("startedByUserId")),
+        startedByName: nullableText(rec.text("startedByName")),
+        startedAt: startedIso,
+        completedAt: nullableText(rec.text("completedAt")),
+        summary: nullableText(rec.text("summary")),
+        steps: steps
+    }
+}
+
+// ============================================================================
+// 5. STATUS PAGES HELPERS
+// ============================================================================
+
+func findProbeInOrg(db: SqlDb, orgId: string, probeId: string) Json {
+    p1 := getDomainRecord(db, DOMAIN_PROBES, orgId, probeId)
+    if p1.text("id") != "" { return p1 }
+    p2 := getDomainRecord(db, DOMAIN_SYNTHETIC_PROBES, orgId, probeId)
+    if p2.text("id") != "" { return p2 }
+    return Json {}
+}
+
+func componentStateFromProbe(status: string, enabled: bool) string {
+    if !enabled { return "unknown" }
+    if status == "up" { return "operational" }
+    if status == "down" { return "down" }
+    return "unknown"
+}
+
+func rollUpPageState(components: Json[]) string {
+    var known = 0
+    var down = 0
+    for c in components {
+        st := c.text("state")
+        if st == "unknown" { continue }
+        known = known + 1
+        if st == "down" || st == "degraded" {
+            down = down + 1
+        }
+    }
+    if known == 0 { return "unknown" }
+    if down == 0 { return "operational" }
+    return down == known ? "major_outage" : "degraded"
+}
+
+func pageStateSummary(st: string) string {
+    if st == "operational" { return "All systems operational" }
+    if st == "degraded" { return "Some systems are experiencing issues" }
+    if st == "major_outage" { return "Major outage" }
+    return "Status unavailable"
+}
+
+struct ComponentsParseResult {
+    valid: bool
+    status: number
+    message: string
+    components: Json[]
+}
+
+func parseAndResolveStatusComponents(db: SqlDb, orgId: string, raw: Json) ComponentsParseResult {
+    var empty: Json[] = []
+    if raw.kind() != "array" {
+        return ComponentsParseResult { valid: false, status: 400, message: "components must be an array", components: empty }
+    }
+    items := raw.list()
+    if items.length > STATUS_PAGE_MAX_COMPONENTS {
+        return ComponentsParseResult {
+            valid: false,
+            status: 400,
+            message: "A page can publish at most " + STATUS_PAGE_MAX_COMPONENTS + " components.",
+            components: empty
+        }
+    }
+    seen := dict<bool>()
+    var out: Json[] = []
+    var idx = 0
+    for idx < items.length {
+        entry := items[idx]
+        if entry.kind() != "object" {
+            return ComponentsParseResult { valid: false, status: 400, message: "Each component must be an object", components: empty }
+        }
+        if entry.get("probeId").kind() != "string" || entry.text("probeId") == "" {
+            return ComponentsParseResult { valid: false, status: 400, message: "Each component needs a probeId", components: empty }
+        }
+        probeId := entry.text("probeId")
+        if seen.has(probeId) {
+            return ComponentsParseResult { valid: false, status: 400, message: "The same probe is listed twice.", components: empty }
+        }
+        seen.put(probeId, true)
+
+        var label = ""
+        if hasKey(entry, "label") {
+            lk := entry.get("label").kind()
+            if lk != "null" && lk != "string" {
+                return ComponentsParseResult { valid: false, status: 400, message: "Component label must be a string", components: empty }
+            }
+            if lk == "string" {
+                label = trim(entry.text("label"))
+                if len(label) > STATUS_PAGE_MAX_LABEL {
+                    return ComponentsParseResult {
+                        valid: false,
+                        status: 400,
+                        message: "Component names are limited to " + STATUS_PAGE_MAX_LABEL + " characters.",
+                        components: empty
+                    }
+                }
+            }
+        }
+        var groupName = ""
+        if hasKey(entry, "groupName") {
+            gk := entry.get("groupName").kind()
+            if gk != "null" && gk != "string" {
+                return ComponentsParseResult { valid: false, status: 400, message: "Component groupName must be a string", components: empty }
+            }
+            if gk == "string" {
+                groupName = trim(entry.text("groupName"))
+                if len(groupName) > STATUS_PAGE_MAX_GROUP {
+                    return ComponentsParseResult {
+                        valid: false,
+                        status: 400,
+                        message: "Group names are limited to " + STATUS_PAGE_MAX_GROUP + " characters.",
+                        components: empty
+                    }
+                }
+            }
+        }
+
+        if findProbeInOrg(db, orgId, probeId).text("id") == "" {
+            return ComponentsParseResult { valid: false, status: 404, message: "Probe not found in this organization", components: empty }
+        }
+        out.push(Json {
+            id: newId("spc"),
+            probeId: probeId,
+            label: nullableText(label),
+            groupName: nullableText(groupName),
+            position: idx
+        })
+        idx = idx + 1
+    }
+    return ComponentsParseResult { valid: true, status: 200, message: "", components: out }
+}
+
+// The fields a request gives. One of the wrong type is left alone.
+func statusPageFields(db: SqlDb, orgId: string, body: Json) Outcome {
+    var out = Json {}
+    if body.get("title").kind() == "string" {
+        title := trim(body.text("title"))
+        if title == "" { return refused(400, "A title is required.") }
+        if len(title) > STATUS_PAGE_MAX_TITLE { return refused(400, "Titles are limited to " + STATUS_PAGE_MAX_TITLE + " characters.") }
+        out = out.set("title", jsonValue(title))
+    }
+    for key in ["description", "supportUrl"] {
+        given := body.get(key)
+        if given.exists() && (!given.present() || given.kind() == "string") { out = out.set(key, nullableText(trim(given.asText()))) }
+    }
+    if body.get("description").kind() == "string" && len(body.text("description")) > STATUS_PAGE_MAX_DESC { return refused(400, "Descriptions are limited to " + STATUS_PAGE_MAX_DESC + " characters.") }
+    link := out.text("supportUrl")
+    if link != "" && !isValidHttpUrl(link) { return refused(400, testPattern("^[a-z][a-z0-9+.-]*:.", "i", link) && !testPattern("^https?:", "i", link) ? "Support links must be http or https." : "The support link must be a full URL, e.g. https://acme.com/support.") }
+    for key in ["published", "showHistory", "showUptime"] { if body.get(key).kind() == "boolean" { out = out.set(key, body.get(key)) } }
+    if body.get("components").exists() {
+        parts := parseAndResolveStatusComponents(db, orgId, body.get("components"))
+        if !parts.valid { return refused(parts.status, parts.message) }
+        out = out.set("components", jsonValue(parts.components))
+    }
+    return done(out)
+}
+
+func hydrateStatusPageWire(db: SqlDb, orgId: string, rec: Json) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : isoFromSec(rec.num("updatedAt"))
+    var comps: Json[] = []
+    var idx = 0
+    rawComps := rec.rows("components")
+    for idx < rawComps.length {
+        c := rawComps[idx]
+        probeId := c.text("probeId")
+        probe := findProbeInOrg(db, orgId, probeId)
+        pName := probe.text("name") != "" ? probe.text("name") : (c.text("label") != "" ? c.text("label") : probeId)
+        pStatus := probe.text("status")
+        if pStatus != "up" && pStatus != "down" { pStatus = "unknown" }
+        pEnabled := probe.text("id") != "" ? (probe.get("enabled").kind() == "boolean" ? probe.flag("enabled") : true) : true
+        comps.push(Json {
+            id: c.text("id"),
+            probeId: probeId,
+            label: nullableText(c.text("label")),
+            groupName: nullableText(c.text("groupName")),
+            position: idx,
+            probeName: pName,
+            probeStatus: pStatus,
+            probeEnabled: pEnabled
+        })
+        idx = idx + 1
+    }
+    return Json {
+        id: rec.text("id"),
+        slug: rec.text("slug"),
+        title: rec.text("title"),
+        description: nullableText(rec.text("description")),
+        published: rec.get("published").kind() == "boolean" ? rec.flag("published") : false,
+        showHistory: rec.get("showHistory").kind() == "boolean" ? rec.flag("showHistory") : true,
+        showUptime: rec.get("showUptime").kind() == "boolean" ? rec.flag("showUptime") : true,
+        supportUrl: nullableText(rec.text("supportUrl")),
+        components: comps,
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func buildPublicStatusPayload(ctx: RouteContext, orgId: string, pageRec: Json) Json {
+    nowMs := nowMsOf(ctx)
+    nowIso := isoFromMillis(nowMs)
+    showHistory := pageRec.get("showHistory").kind() == "boolean" ? pageRec.flag("showHistory") : true
+    showUptime := pageRec.get("showUptime").kind() == "boolean" ? pageRec.flag("showUptime") : true
+    historyDays := showHistory ? STATUS_PAGE_HISTORY_DAYS : 0
+
+    var measured: string[] = []
+    for c in pageRec.rows("components") { measured.push(probeSource(c.text("probeId"))) }
+    dayAgo := showUptime ? averages(ctx.db, orgId, "Up", nowMs - MS_PER_DAY, nowMs) : dict<number>()
+    past := historyDays > 0 ? dailyAverages(ctx.db, orgId, "Up", measured, nowMs - historyDays * MS_PER_DAY, nowMs) : dict<number>()
+
+    var pubComps: Json[] = []
+    for c in pageRec.rows("components") {
+        probeId := c.text("probeId")
+        probe := findProbeInOrg(ctx.db, orgId, probeId)
+        pName := probe.text("name") != "" ? probe.text("name") : probeId
+        pStatus := probe.text("status")
+        if pStatus != "up" && pStatus != "down" { pStatus = "unknown" }
+        pEnabled := probe.text("id") != "" ? (probe.get("enabled").kind() == "boolean" ? probe.flag("enabled") : true) : true
+        compState := componentStateFromProbe(pStatus, pEnabled)
+        pubName := trim(c.text("label")) != "" ? trim(c.text("label")) : pName
+
+        source := probeSource(probeId)
+        uptime24h := dayAgo.has(source) ? jsonValue(dayAgo.getOr(source, 0)) : jsonValue(null)
+
+        var bars: Json[] = []
+        if historyDays > 0 {
+            var dayOffset = historyDays - 1
+            for dayOffset >= 0 {
+                dayStr := substring(isoFromMillis(nowMs - dayOffset * MS_PER_DAY), 0, 10)
+                // A day without readings is a gap, never an outage and never perfect.
+                key := source + "\n" + dayStr
+                bars.push(Json { day: dayStr, uptime: past.has(key) ? jsonValue(past.getOr(key, 0)) : jsonValue(null) })
+                dayOffset = dayOffset - 1
+            }
+        }
+
+        pubComps.push(Json {
+            id: c.text("id"),
+            name: pubName,
+            groupName: nullableText(c.text("groupName")),
+            state: compState,
+            uptime24h: uptime24h,
+            history: bars
+        })
+    }
+
+    pageState := rollUpPageState(pubComps)
+    allNotices := listDomainRecords(ctx.db, DOMAIN_STATUS_PAGE_NOTICES, orgId)
+    var pubNotices: Json[] = []
+    cutoffMs := nowMs - STATUS_NOTICE_DAYS * MS_PER_DAY
+    for n in allNotices {
+        if n.text("statusPageId") != pageRec.text("id") { continue }
+        resAt := n.text("resolvedAt")
+        if resAt != "" {
+            rMs := parseIsoOrNeg(resAt)
+            if rMs >= 0 && rMs < cutoffMs { continue }
+        }
+        var compIds: string[] = []
+        for cid in n.rows("affectedComponentIds") { compIds.push(cid.asText()) }
+        pubNotices.push(Json {
+            id: n.text("id"),
+            title: n.text("title"),
+            body: nullableText(n.text("body")),
+            state: n.text("state") != "" ? n.text("state") : "investigating",
+            affectedComponentIds: compIds,
+            startedAt: n.text("startedAt") != "" ? n.text("startedAt") : isoFromSec(n.num("createdAt")),
+            resolvedAt: nullableText(resAt),
+            updatedAt: n.text("updatedAtIso") != "" ? n.text("updatedAtIso") : isoFromSec(n.num("updatedAt"))
+        })
+    }
+    pubNotices = slice(sortJsonByTextField(pubNotices, "startedAt", true), 0, STATUS_NOTICE_LIMIT)
+
+    return Json {
+        title: pageRec.text("title"),
+        description: nullableText(pageRec.text("description")),
+        state: pageState,
+        summary: pageStateSummary(pageState),
+        components: pubComps,
+        notices: pubNotices,
+        supportUrl: nullableText(pageRec.text("supportUrl")),
+        showHistory: showHistory,
+        showUptime: showUptime,
+        historyDays: historyDays,
+        generatedAt: nowIso
+    }
+}
+
+// ============================================================================
+// ROUTE GROUPS
+// ============================================================================
+
+func incidentRoutes() Route[] {
+    return [
+        // 1. GET /api/org/:orgId/incidents
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/incidents",
+            auth: "org",
+            permission: "incidents:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                statusFilter := trim(ctx.req.queryParam("status"))
+                if statusFilter != "" && statusFilter != "all" && !isIncidentStatus(statusFilter) {
+                    return jsonError(400, "Unknown status \"" + statusFilter + "\".")
+                }
+                recs := listDomainRecords(ctx.db, DOMAIN_INCIDENTS, orgId)
+                noteCounts := countNotesByIncident(ctx.db, orgId)
+                var items: Json[] = []
+                for rec in recs {
+                    wire := incidentToWire(rec, noteCounts.getOr(rec.text("id"), 0))
+                    if statusFilter != "" && statusFilter != "all" && wire.text("status") != statusFilter {
+                        continue
+                    }
+                    items.push(wire)
+                }
+                sorted := sortJsonByTextField(items, "startedAt", true)
+                return httpJson(200, Json { incidents: slice(sorted, 0, INCIDENT_MOST_LISTED) }, Json {})
+            }
+        },
+        // 2. POST /api/org/:orgId/incidents
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/incidents",
+            auth: "org",
+            permission: "incidents:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" { return jsonError(400, "Request body must be an object") }
+                body := ctx.bodyJson
+                given := incidentFields(body)
+                if given.problem != "" { return jsonError(400, given.problem) }
+                acts := body.get("actions")
+                if acts.present() && acts.kind() != "object" { return jsonError(400, "`actions` must be an object.") }
+                chosen := acts.get("statusPageComponentIds")
+                if chosen.exists() && chosen.kind() != "array" { return jsonError(400, "Expected an array of ids.") }
+                title := checkedTitle(body.text("title"))
+                if title.problem != "" { return jsonError(400, title.problem) }
+                record := Json {
+                    severity: "sev2", status: "open", summary: jsonValue(null), startedAt: nowIsoOf(ctx), mitigatedAt: jsonValue(null), resolvedAt: jsonValue(null), declaredByUserId: nullableText(ctx.principal.userId),
+                    resolvedByUserId: jsonValue(null), affectedResourceIds: [], affectedAccountIds: [], issueUrl: jsonValue(null)
+                }.merge(given.value.dropKey("status").dropKey("issueUrl")).merge(title.value)
+                freeze := acts.flag("openFreeze")
+                pin := !acts.get("pinMoment").exists() || acts.flag("pinMoment")
+                announce := !acts.get("postSlack").exists() || acts.flag("postSlack")
+                pageId := acts.text("statusPageId")
+
+                // The incident first. Everything after it may fail without
+                // losing it.
+                id := newId("inc")
+                if upsertDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, id, record, nowUnix(ctx)).text("id") == "" { return jsonError(500, "Incident operation failed") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "incident.declare", "incident", id, Json { title: record.get("title"), severity: record.get("severity"), actions: Json { openFreeze: freeze, pinMoment: pin, postSlack: announce, statusPageId: nullableText(pageId) } })
+                incident := incidentWire(ctx.db, orgId, id)
+                if pin { keepArtifact(ctx, id, artifact("moment", "created").merge(Json { label: "±" + PINNED_MOMENT_WINDOW_MINUTES + "m around " + incident.text("startedAt"), refId: incident.get("startedAt"), refSecondary: "" + PINNED_MOMENT_WINDOW_MINUTES })) }
+                if freeze { keepArtifact(ctx, id, freezeArtifact(ctx, orgId, incident)) }
+                if announce { keepArtifact(ctx, id, slackArtifact(ctx, orgId, incident, "declared")) }
+                if pageId != "" { keepArtifact(ctx, id, noticeArtifact(ctx, orgId, incident, pageId, stringsIn(chosen))) }
+                return httpJson(201, incidentWire(ctx.db, orgId, id), Json {})
+            }
+        },
+        // 3. GET /api/org/:orgId/incidents/:incidentId
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/incidents/:incidentId",
+            auth: "org",
+            permission: "incidents:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                rec := getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if rec.text("id") == "" { return jsonError(404, "Incident not found") }
+                notes := listNotesForIncident(ctx.db, orgId, incId)
+                wire := incidentToWire(rec, notes.length)
+                services := servicesAffected(ctx.services, orgId, wire.rows("affectedResourceIds"))
+                return httpJson(200, Json {
+                    incident: wire,
+                    notes: notes,
+                    affectedServices: services
+                }, Json {})
+            }
+        },
+        // 4. PATCH /api/org/:orgId/incidents/:incidentId
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/incidents/:incidentId",
+            auth: "org",
+            permission: "incidents:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                given := incidentFields(ctx.bodyJson)
+                if given.problem != "" { return jsonError(400, given.problem) }
+                existing := getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if existing.text("id") == "" { return jsonError(404, "Incident not found") }
+                var patch = given.value
+                if ctx.bodyJson.get("title").exists() {
+                    title := checkedTitle(ctx.bodyJson.text("title"))
+                    if title.problem != "" { return jsonError(400, title.problem) }
+                    patch = patch.merge(title.value)
+                }
+                now := jsonValue(nowIsoOf(ctx))
+                before := existing.text("status")
+                after := patch.text("status") != "" ? patch.text("status") : before
+                if after != before && after == "resolved" {
+                    ended := existing.text("resolvedAt") != "" ? existing.get("resolvedAt") : now
+                    // The impact stopped no later than this.
+                    patch = patch.merge(Json { resolvedAt: ended, resolvedByUserId: nullableText(ctx.principal.userId), mitigatedAt: existing.text("mitigatedAt") != "" ? existing.get("mitigatedAt") : ended })
+                } else if after != before {
+                    patch = patch.merge(Json { resolvedAt: jsonValue(null), resolvedByUserId: jsonValue(null), mitigatedAt: after == "open" ? jsonValue(null) : (existing.text("mitigatedAt") != "" ? existing.get("mitigatedAt") : now) })
+                }
+                // Only what changes, so that two people editing do not undo
+                // each other.
+                if upsertDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId, patch, nowUnix(ctx)).text("id") == "" { return jsonError(500, "Incident operation failed") }
+                incident := incidentWire(ctx.db, orgId, incId)
+                if after != before && after == "resolved" {
+                    closeArtifact(ctx, orgId, incident, "freeze")
+                    closeArtifact(ctx, orgId, incident, "status-page")
+                    keepArtifact(ctx, incId, slackArtifact(ctx, orgId, incident, "resolved"))
+                } else if before == "open" && after == "mitigated" {
+                    keepArtifact(ctx, incId, slackArtifact(ctx, orgId, incident, "mitigated"))
+                }
+                if after != before { recordAuditEvent(ctx.services, orgId, ctx.principal, "incident." + after, "incident", incId, Json { to: after }.set("from", jsonValue(before))) }
+                return httpJson(200, incidentWire(ctx.db, orgId, incId), Json {})
+            }
+        },
+        // 5. DELETE /api/org/:orgId/incidents/:incidentId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/incidents/:incidentId",
+            auth: "org",
+            permission: "incidents:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if !deleted { return jsonError(404, "Incident not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "incident.delete", "incident", incId, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 6. POST /api/org/:orgId/incidents/:incidentId/notes
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/incidents/:incidentId/notes",
+            auth: "org",
+            permission: "incidents:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                inc := getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if inc.text("id") == "" { return jsonError(404, "Incident not found") }
+
+                bodyText := trim(stripControlChars(ctx.bodyJson.text("body")))
+                if bodyText == "" { return jsonError(400, "A note needs something in it.") }
+                if len(bodyText) > INCIDENT_MAX_NOTE {
+                    return jsonError(400, "A note must be " + INCIDENT_MAX_NOTE + " characters or fewer.")
+                }
+                nowIso := nowIsoOf(ctx)
+                var occurredAt = nowIso
+                if hasKey(ctx.bodyJson, "occurredAt") && ctx.bodyJson.get("occurredAt").present() && trim(ctx.bodyJson.text("occurredAt")) != "" {
+                    oMs := parseIsoOrNeg(ctx.bodyJson.text("occurredAt"))
+                    if oMs < 0 { return jsonError(400, "`occurredAt` is not a valid timestamp.") }
+                    occurredAt = isoFromMillis(oMs)
+                }
+                stamp := nowUnix(ctx)
+                noteId := newId("not")
+                authorName := userDisplayName(ctx.db, ctx.principal.userId)
+                noteRec := Json {
+                    id: noteId,
+                    incidentId: incId,
+                    body: bodyText,
+                    authorUserId: nullableText(ctx.principal.userId),
+                    authorName: nullableText(authorName),
+                    occurredAt: occurredAt,
+                    createdAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_INCIDENT_NOTES, orgId, noteId, noteRec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                return httpJson(201, noteToWire(saved), Json {})
+            }
+        },
+        // 7. DELETE /api/org/:orgId/incidents/:incidentId/notes/:noteId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/incidents/:incidentId/notes/:noteId",
+            auth: "org",
+            permission: "incidents:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                noteId := paramOf(ctx, "noteId")
+                inc := getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if inc.text("id") == "" { return jsonError(404, "Incident not found") }
+                note := getDomainRecord(ctx.db, DOMAIN_INCIDENT_NOTES, orgId, noteId)
+                if note.text("id") == "" || note.text("incidentId") != incId {
+                    return jsonError(404, "Note not found")
+                }
+                removed := deleteDomainRecord(ctx.db, DOMAIN_INCIDENT_NOTES, orgId, noteId)
+                if !removed { return jsonError(404, "Note not found") }
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 8. GET /api/org/:orgId/incidents/:incidentId/postmortem
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/incidents/:incidentId/postmortem",
+            auth: "org",
+            permission: "incidents:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                rec := getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if rec.text("id") == "" { return jsonError(404, "Incident not found") }
+                notes := listNotesForIncident(ctx.db, orgId, incId)
+                wire := incidentToWire(rec, notes.length)
+                timeline := incidentTimeline(ctx, orgId, wire, notes)
+                pm := renderPostmortem(ctx, orgId, wire, timeline, notes)
+                return httpJson(200, pm, Json {})
+            }
+        },
+        // 9. POST /api/org/:orgId/incidents/:incidentId/retry-artifacts
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/incidents/:incidentId/retry-artifacts",
+            auth: "org",
+            permission: "incidents:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                if getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId).text("id") == "" { return jsonError(404, "Incident not found") }
+                incident := incidentWire(ctx.db, orgId, incId)
+                for held in incident.rows("artifacts") {
+                    kind := held.text("kind")
+                    if held.text("status") == "close_failed" { closeArtifact(ctx, orgId, incident, kind) }
+                    if held.text("status") != "failed" { continue }
+                    asked := held.get("request")
+                    pageId := asked.text("statusPageId") != "" ? asked.text("statusPageId") : held.text("refSecondary")
+                    if kind == "freeze" { keepArtifact(ctx, incId, freezeArtifact(ctx, orgId, incident)) }
+                    if kind == "slack" { keepArtifact(ctx, incId, slackArtifact(ctx, orgId, incident, incident.text("status") == "resolved" ? "resolved" : "declared")) }
+                    if kind == "status-page" && pageId != "" { keepArtifact(ctx, incId, noticeArtifact(ctx, orgId, incident, pageId, stringsIn(asked.get("componentIds")))) }
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "incident.retry_artifacts", "incident", incId, Json {})
+                return httpJson(200, incidentWire(ctx.db, orgId, incId), Json {})
+            }
+        },
+        // 10. GET /api/org/:orgId/incidents/:incidentId/timeline
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/incidents/:incidentId/timeline",
+            auth: "org",
+            permission: "incidents:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                incId := paramOf(ctx, "incidentId")
+                rec := getDomainRecord(ctx.db, DOMAIN_INCIDENTS, orgId, incId)
+                if rec.text("id") == "" { return jsonError(404, "Incident not found") }
+                notes := listNotesForIncident(ctx.db, orgId, incId)
+                wire := incidentToWire(rec, notes.length)
+                timeline := incidentTimeline(ctx, orgId, wire, notes)
+                return httpJson(200, timeline, Json {})
+            }
+        }
+    ]
+}
+
+func onCallRoutes() Route[] {
+    return [
+        // 11. GET /api/org/:orgId/on-call/now
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/on-call/now",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                nowMs := nowMsOf(ctx)
+                usersMap := loadUserMap(ctx.db)
+                rawScheds := listDomainRecords(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId)
+                rawOverrides := listDomainRecords(ctx.db, DOMAIN_ONCALL_OVERRIDES, orgId)
+                var overrides: Json[] = []
+                for ov in rawOverrides { overrides.push(hydrateOnCallOverride(ov, usersMap)) }
+                var scheds: Json[] = []
+                for sc in rawScheds { scheds.push(hydrateOnCallSchedule(sc, usersMap)) }
+                scheds = sortJsonByTextField(scheds, "name", false)
+
+                var entries: Json[] = []
+                for sc in scheds {
+                    entries.push(Json {
+                        scheduleId: sc.text("id"),
+                        scheduleName: sc.text("name"),
+                        enabled: sc.flag("enabled"),
+                        shift: resolveOnCallShift(sc, overrides, nowMs),
+                        next: resolveNextOnCall(sc, nowMs)
+                    })
+                }
+                return httpJson(200, Json {
+                    onCall: entries,
+                    generatedAt: isoFromMillis(nowMs)
+                }, Json {})
+            }
+        },
+        // 12. GET /api/org/:orgId/on-call/overrides
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/on-call/overrides",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                scheduleId := trim(ctx.req.queryParam("scheduleId"))
+                usersMap := loadUserMap(ctx.db)
+                rawOverrides := listDomainRecords(ctx.db, DOMAIN_ONCALL_OVERRIDES, orgId)
+                var items: Json[] = []
+                for ov in rawOverrides {
+                    if scheduleId != "" && ov.text("scheduleId") != scheduleId { continue }
+                    items.push(hydrateOnCallOverride(ov, usersMap))
+                }
+                sorted := sortJsonByTextField(items, "startsAt", false)
+                return httpJson(200, Json { overrides: sorted }, Json {})
+            }
+        },
+        // 13. POST /api/org/:orgId/on-call/overrides
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/on-call/overrides",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                body := ctx.bodyJson
+                if body.get("scheduleId").kind() != "string" { return jsonError(400, "scheduleId is required") }
+                if body.get("userId").kind() != "string" { return jsonError(400, "userId is required") }
+                if body.get("startsAt").kind() != "string" { return jsonError(400, "startsAt is required") }
+                if body.get("endsAt").kind() != "string" { return jsonError(400, "endsAt is required") }
+                scheduleId := trim(body.text("scheduleId"))
+                userId := trim(body.text("userId"))
+                startsAtRaw := body.text("startsAt")
+                endsAtRaw := body.text("endsAt")
+
+                var reason = ""
+                if hasKey(body, "reason") {
+                    rk := body.get("reason").kind()
+                    if rk != "null" && rk != "string" {
+                        return jsonError(400, "reason must be a string or null")
+                    }
+                    if rk == "string" { reason = trim(body.text("reason")) }
+                }
+
+                if userId == "" { return jsonError(400, "Choose who is covering.") }
+                sMs := parseIsoOrNeg(startsAtRaw)
+                eMs := parseIsoOrNeg(endsAtRaw)
+                if sMs < 0 || eMs < 0 { return jsonError(400, "The cover needs a start and an end.") }
+                if eMs <= sMs { return jsonError(400, "The cover must end after it starts.") }
+                if eMs - sMs > ONCALL_MAX_OVERRIDE_DAYS * MS_PER_DAY {
+                    return jsonError(400, "A cover may run for at most " + ONCALL_MAX_OVERRIDE_DAYS + " days. For anything longer, change the rotation.")
+                }
+                if len(reason) > ONCALL_MAX_REASON {
+                    return jsonError(400, "The reason must be " + ONCALL_MAX_REASON + " characters or fewer.")
+                }
+
+                sched := getDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, scheduleId)
+                if sched.text("id") == "" { return jsonError(404, "No such rotation.") }
+                members := loadOrgMemberIds(ctx.db, orgId)
+                if !members.has(userId) {
+                    return jsonError(400, "Everyone on call must be a member of this organization.")
+                }
+
+                nowIso := nowIsoOf(ctx)
+                stamp := nowUnix(ctx)
+                ovId := newId("oco")
+                ovRec := Json {
+                    id: ovId,
+                    scheduleId: scheduleId,
+                    userId: userId,
+                    startsAt: isoFromMillis(sMs),
+                    endsAt: isoFromMillis(eMs),
+                    reason: nullableText(reason),
+                    createdByUserId: nullableText(ctx.principal.userId),
+                    createdAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_ONCALL_OVERRIDES, orgId, ovId, ovRec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "on_call_override.create", "on_call_override", ovId, Json {
+                    scheduleId: scheduleId,
+                    coveringUserId: userId,
+                    startsAt: isoFromMillis(sMs),
+                    endsAt: isoFromMillis(eMs)
+                })
+                usersMap := loadUserMap(ctx.db)
+                return httpJson(200, hydrateOnCallOverride(saved, usersMap), Json {})
+            }
+        },
+        // 14. DELETE /api/org/:orgId/on-call/overrides/:overrideId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/on-call/overrides/:overrideId",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                ovId := paramOf(ctx, "overrideId")
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_ONCALL_OVERRIDES, orgId, ovId)
+                if !deleted { return jsonError(404, "No such cover") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "on_call_override.delete", "on_call_override", ovId, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 15. GET /api/org/:orgId/on-call/schedules
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/on-call/schedules",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                usersMap := loadUserMap(ctx.db)
+                rawScheds := listDomainRecords(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId)
+                var items: Json[] = []
+                for sc in rawScheds { items.push(hydrateOnCallSchedule(sc, usersMap)) }
+                sorted := sortJsonByTextField(items, "name", false)
+                return httpJson(200, Json { schedules: sorted }, Json {})
+            }
+        },
+        // 16. POST /api/org/:orgId/on-call/schedules
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/on-call/schedules",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                body := ctx.bodyJson
+                if hasKey(body, "name") && body.get("name").kind() != "string" { return jsonError(400, "name must be a string") }
+                if hasKey(body, "timezone") && body.get("timezone").kind() != "string" { return jsonError(400, "timezone must be a string") }
+                if hasKey(body, "handoffTime") && body.get("handoffTime").kind() != "string" { return jsonError(400, "handoffTime must be a string") }
+                if hasKey(body, "startDate") && body.get("startDate").kind() != "string" { return jsonError(400, "startDate must be a string") }
+                if hasKey(body, "rotationDays") {
+                    rk := body.get("rotationDays").kind()
+                    rv := body.num("rotationDays")
+                    if rk != "number" || !finite(rv) || trunc(rv) != rv {
+                        return jsonError(400, "rotationDays must be a whole number")
+                    }
+                }
+                if hasKey(body, "enabled") && body.get("enabled").kind() != "boolean" {
+                    return jsonError(400, "enabled must be a boolean")
+                }
+                var participantIds: string[] = []
+                if hasKey(body, "participantUserIds") {
+                    if body.get("participantUserIds").kind() != "array" {
+                        return jsonError(400, "participantUserIds must be an array of strings")
+                    }
+                    for item in body.rows("participantUserIds") {
+                        if item.kind() != "string" {
+                            return jsonError(400, "participantUserIds must be an array of strings")
+                        }
+                        participantIds.push(item.asText())
+                    }
+                }
+
+                name := trim(body.text("name"))
+                timezone := body.text("timezone")
+                rotDays := hasKey(body, "rotationDays") ? body.num("rotationDays") : -1
+                handoffTime := body.text("handoffTime")
+                startDate := body.text("startDate")
+                enabled := hasKey(body, "enabled") ? body.flag("enabled") : true
+
+                problem := validateOnCallScheduleFields(name, timezone, rotDays, handoffTime, startDate, participantIds)
+                if problem != "" { return jsonError(400, problem) }
+
+                members := loadOrgMemberIds(ctx.db, orgId)
+                for uid in participantIds {
+                    if !members.has(uid) {
+                        return jsonError(400, "Everyone on call must be a member of this organization.")
+                    }
+                }
+
+                existing := listDomainRecords(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId)
+                if existing.length >= ONCALL_MAX_SCHEDULES {
+                    return jsonError(400, "An organization may have " + ONCALL_MAX_SCHEDULES + " rotations.")
+                }
+                for sc in existing {
+                    if sc.text("name") == name {
+                        return jsonError(409, "A rotation called \"" + name + "\" already exists.")
+                    }
+                }
+
+                nowIso := nowIsoOf(ctx)
+                stamp := nowUnix(ctx)
+                schedId := newId("ocs")
+                schedRec := Json {
+                    id: schedId,
+                    name: name,
+                    timezone: timezone,
+                    rotationDays: rotDays,
+                    handoffTime: handoffTime,
+                    startDate: startDate,
+                    participantUserIds: participantIds,
+                    enabled: enabled,
+                    createdByUserId: nullableText(ctx.principal.userId),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, schedId, schedRec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "on_call_schedule.create", "on_call_schedule", schedId, Json {
+                    name: name,
+                    participants: participantIds.length
+                })
+                usersMap := loadUserMap(ctx.db)
+                return httpJson(200, hydrateOnCallSchedule(saved, usersMap), Json {})
+            }
+        },
+        // 17. PATCH /api/org/:orgId/on-call/schedules/:scheduleId
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/on-call/schedules/:scheduleId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                schedId := paramOf(ctx, "scheduleId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                body := ctx.bodyJson
+                var changed = false
+                if hasKey(body, "name") {
+                    if body.get("name").kind() != "string" { return jsonError(400, "name must be a string") }
+                    changed = true
+                }
+                if hasKey(body, "timezone") {
+                    if body.get("timezone").kind() != "string" { return jsonError(400, "timezone must be a string") }
+                    changed = true
+                }
+                if hasKey(body, "handoffTime") {
+                    if body.get("handoffTime").kind() != "string" { return jsonError(400, "handoffTime must be a string") }
+                    changed = true
+                }
+                if hasKey(body, "startDate") {
+                    if body.get("startDate").kind() != "string" { return jsonError(400, "startDate must be a string") }
+                    changed = true
+                }
+                if hasKey(body, "rotationDays") {
+                    rk := body.get("rotationDays").kind()
+                    rv := body.num("rotationDays")
+                    if rk != "number" || !finite(rv) || trunc(rv) != rv {
+                        return jsonError(400, "rotationDays must be a whole number")
+                    }
+                    changed = true
+                }
+                if hasKey(body, "participantUserIds") {
+                    if body.get("participantUserIds").kind() != "array" {
+                        return jsonError(400, "participantUserIds must be an array of strings")
+                    }
+                    for item in body.rows("participantUserIds") {
+                        if item.kind() != "string" {
+                            return jsonError(400, "participantUserIds must be an array of strings")
+                        }
+                    }
+                    changed = true
+                }
+                if hasKey(body, "enabled") {
+                    if body.get("enabled").kind() != "boolean" { return jsonError(400, "enabled must be a boolean") }
+                    changed = true
+                }
+                if !changed { return jsonError(400, "No changes supplied") }
+
+                current := getDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, schedId)
+                if current.text("id") == "" { return jsonError(404, "No such rotation.") }
+
+                name := hasKey(body, "name") ? trim(body.text("name")) : current.text("name")
+                timezone := hasKey(body, "timezone") ? body.text("timezone") : current.text("timezone")
+                rotDays := hasKey(body, "rotationDays") ? body.num("rotationDays") : current.num("rotationDays")
+                handoffTime := hasKey(body, "handoffTime") ? body.text("handoffTime") : current.text("handoffTime")
+                startDate := hasKey(body, "startDate") ? body.text("startDate") : current.text("startDate")
+                enabled := hasKey(body, "enabled") ? body.flag("enabled") : (current.get("enabled").kind() == "boolean" ? current.flag("enabled") : true)
+                var participantIds: string[] = []
+                if hasKey(body, "participantUserIds") {
+                    for item in body.rows("participantUserIds") { participantIds.push(item.asText()) }
+                } else {
+                    for item in current.rows("participantUserIds") { participantIds.push(item.asText()) }
+                }
+
+                problem := validateOnCallScheduleFields(name, timezone, rotDays, handoffTime, startDate, participantIds)
+                if problem != "" { return jsonError(400, problem) }
+
+                if hasKey(body, "participantUserIds") {
+                    members := loadOrgMemberIds(ctx.db, orgId)
+                    for uid in participantIds {
+                        if !members.has(uid) {
+                            return jsonError(400, "Everyone on call must be a member of this organization.")
+                        }
+                    }
+                }
+
+                allScheds := listDomainRecords(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId)
+                for sc in allScheds {
+                    if sc.text("id") != schedId && sc.text("name") == name {
+                        return jsonError(409, "A rotation called \"" + name + "\" already exists.")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                var next = Json { name, timezone, rotationDays: rotDays, handoffTime, startDate, enabled }
+                // The rows of the people are written anew, so only if they change.
+                if hasKey(body, "participantUserIds") { next = next.set("participantUserIds", jsonValue(participantIds)) }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, schedId, next, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "on_call_schedule.update", "on_call_schedule", schedId, Json {
+                    name: name,
+                    participants: participantIds.length,
+                    enabled: enabled
+                })
+                usersMap := loadUserMap(ctx.db)
+                return httpJson(200, hydrateOnCallSchedule(getDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, schedId), usersMap), Json {})
+            }
+        },
+        // 18. DELETE /api/org/:orgId/on-call/schedules/:scheduleId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/on-call/schedules/:scheduleId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                schedId := paramOf(ctx, "scheduleId")
+                removed := deleteDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, schedId)
+                if !removed { return jsonError(404, "No such rotation") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "on_call_schedule.delete", "on_call_schedule", schedId, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 19. GET /api/org/:orgId/on-call/schedules/:scheduleId/shifts
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/on-call/schedules/:scheduleId/shifts",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                schedId := paramOf(ctx, "scheduleId")
+                countRaw := trim(ctx.req.queryParam("count"))
+                var count = 8
+                if countRaw != "" {
+                    parsed := parseStrictInt(countRaw)
+                    if parsed < 1 || parsed > ONCALL_MAX_PREVIEW_SHIFTS {
+                        return jsonError(400, "count must be a whole number between 1 and " + ONCALL_MAX_PREVIEW_SHIFTS)
+                    }
+                    count = parsed
+                }
+                rec := getDomainRecord(ctx.db, DOMAIN_ONCALL_SCHEDULES, orgId, schedId)
+                if rec.text("id") == "" { return jsonError(404, "No such rotation") }
+
+                usersMap := loadUserMap(ctx.db)
+                sched := hydrateOnCallSchedule(rec, usersMap)
+                nowMs := nowMsOf(ctx)
+                shifts := computeUpcomingShifts(sched, nowMs, count)
+                var windowEndMs = -1
+                if shifts.length > 0 {
+                    lastShift := shifts[shifts.length - 1]
+                    windowEndMs = parseIsoOrNeg(lastShift.text("endsAt"))
+                }
+
+                rawOverrides := listDomainRecords(ctx.db, DOMAIN_ONCALL_OVERRIDES, orgId)
+                var overrides: Json[] = []
+                for ov in rawOverrides {
+                    if ov.text("scheduleId") != schedId { continue }
+                    sMs := parseIsoOrNeg(ov.text("startsAt"))
+                    eMs := parseIsoOrNeg(ov.text("endsAt"))
+                    if eMs < nowMs { continue }
+                    if windowEndMs >= 0 && sMs > windowEndMs { continue }
+                    overrides.push(hydrateOnCallOverride(ov, usersMap))
+                }
+                overrides = sortJsonByTextField(overrides, "startsAt", false)
+                return httpJson(200, Json { shifts: shifts, overrides: overrides }, Json {})
+            }
+        }
+    ]
+}
+
+func runbooksRoutes() Route[] {
+    return [
+        // 30. GET /api/org/:orgId/runbooks
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/runbooks",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                books := listDomainRecords(ctx.db, DOMAIN_RUNBOOKS, orgId)
+                runs := listDomainRecords(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId)
+                runCounts := dict<number>()
+                lastRunByBook := dict<string>()
+                for r in runs {
+                    bid := r.text("runbookId")
+                    if bid == "" { continue }
+                    runCounts.put(bid, runCounts.getOr(bid, 0) + 1)
+                    st := r.text("startedAt") != "" ? r.text("startedAt") : isoFromSec(r.num("createdAt"))
+                    prev := lastRunByBook.getOr(bid, "")
+                    if prev == "" || compareText(st, prev) > 0 {
+                        lastRunByBook.put(bid, st)
+                    }
+                }
+                var out: Json[] = []
+                for b in books {
+                    bid := b.text("id")
+                    out.push(runbookToWire(b, runCounts.getOr(bid, 0), lastRunByBook.getOr(bid, "")))
+                }
+                sorted := sortJsonByTextField(out, "name", false)
+                return httpJson(200, Json { runbooks: sorted }, Json {})
+            }
+        },
+        // 31. POST /api/org/:orgId/runbooks
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/runbooks",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                given := runbookFields(ctx.bodyJson)
+                if given.problem != "" { return refusal(given) }
+                if !given.value.get("name").present() { return jsonError(400, "name is required") }
+                book := Json { description: jsonValue(null), steps: [], resourceTypeIds: [], tagKey: jsonValue(null), tagValue: jsonValue(null), enabled: true }.merge(given.value).set("createdByUserId", nullableText(ctx.principal.userId))
+                problem := runbookProblem(book)
+                if problem != "" { return jsonError(400, problem) }
+                if listDomainRecords(ctx.db, DOMAIN_RUNBOOKS, orgId).length >= RUNBOOK_MAX_PER_ORG { return jsonError(400, "An organization may have " + RUNBOOK_MAX_PER_ORG + " runbooks.") }
+                id := newId("rbk")
+                saved := saveRunbook(ctx, orgId, id, book)
+                if saved.problem != "" { return refusal(saved) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "runbook.create", "runbook", id, Json { name: saved.value.text("name"), steps: book.rows("steps").length })
+                return httpJson(200, runbookWire(ctx.db, orgId, id), Json {})
+            }
+        },
+        // 32. GET /api/org/:orgId/runbooks/runs
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/runbooks/runs",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                runbookId := trim(ctx.req.queryParam("runbookId"))
+                incidentId := trim(ctx.req.queryParam("incidentId"))
+                limitRaw := trim(ctx.req.queryParam("limit"))
+                var lim = 50
+                if limitRaw != "" {
+                    parsed := parseStrictInt(limitRaw)
+                    if parsed < 1 || parsed > RUNBOOK_MAX_RUNS_LIMIT {
+                        return jsonError(400, "limit must be a whole number between 1 and " + RUNBOOK_MAX_RUNS_LIMIT)
+                    }
+                    lim = parsed
+                }
+                var asked: string[] = []
+                var values: Json[] = []
+                if runbookId != "" {
+                    values.push(jsonValue(runbookId))
+                    asked.push("t.runbook_id = $" + (values.length + 1))
+                }
+                if incidentId != "" {
+                    values.push(jsonValue(incidentId))
+                    asked.push("t.incident_id = $" + (values.length + 1))
+                }
+                var items: Json[] = []
+                for r in listNewestRecords(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId, join(asked, " AND "), values, "started_at", lim) {
+                    items.push(runbookRunToWire(ctx.db, r))
+                }
+                sorted := sortJsonByTextField(items, "startedAt", true)
+                var out: Json[] = []
+                var i = 0
+                cap := min(sorted.length, lim)
+                for i < cap {
+                    out.push(sorted[i])
+                    i = i + 1
+                }
+                return httpJson(200, Json { runs: out }, Json {})
+            }
+        },
+        // 33. GET /api/org/:orgId/runbooks/runs/:runId
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/runbooks/runs/:runId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                runId := paramOf(ctx, "runId")
+                rec := getDomainRecord(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId, runId)
+                if rec.text("id") == "" { return jsonError(404, "No such runbook run") }
+                return httpJson(200, runbookRunToWire(ctx.db, rec), Json {})
+            }
+        },
+        // 34. POST /api/org/:orgId/runbooks/runs/:runId/close
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/runbooks/runs/:runId/close",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                runId := paramOf(ctx, "runId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                body := ctx.bodyJson
+                st := body.text("status")
+                if st != "completed" && st != "abandoned" {
+                    return jsonError(400, "status must be completed or abandoned")
+                }
+                hasSummary := hasKey(body, "summary")
+                var summaryVal = jsonValue(null)
+                if hasSummary {
+                    sk := body.get("summary").kind()
+                    if sk != "null" && sk != "string" {
+                        return jsonError(400, "summary must be a string or null")
+                    }
+                    if sk == "string" {
+                        sText := body.text("summary")
+                        if len(sText) > RUNBOOK_MAX_SUMMARY {
+                            return jsonError(400, "A summary must be " + RUNBOOK_MAX_SUMMARY + " characters or fewer.")
+                        }
+                        summaryVal = jsonValue(sText)
+                    }
+                }
+                // Only a run that is under way, so that closing it twice does not
+                // move the time it ended.
+                closed := findRow(ctx.db, "UPDATE runbook_runs SET status = $1, completed_at = $2" + (hasSummary ? ", summary = $5" : "") + " WHERE id = $3 AND organization_id = $4 AND status = 'running' RETURNING id", hasSummary
+                    ? [jsonValue(st), jsonValue(nowIsoOf(ctx)), jsonValue(runId), jsonValue(orgId), summaryVal]
+                    : [jsonValue(st), jsonValue(nowIsoOf(ctx)), jsonValue(runId), jsonValue(orgId)])
+                if closed.problem != "" { return jsonError(500, "Could not save this change") }
+                saved := getDomainRecord(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId, runId)
+                if saved.text("id") == "" { return jsonError(404, "No such runbook run.") }
+                if !closed.row.present() { return jsonError(409, "This run is already closed.") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "runbook_run.close", "runbook_run", runId, Json { runbook: saved.text("runbookName"), status: st })
+                return httpJson(200, runbookRunToWire(ctx.db, saved), Json {})
+            }
+        },
+        // 35. PATCH /api/org/:orgId/runbooks/runs/:runId/steps/:stepId
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/runbooks/runs/:runId/steps/:stepId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                runId := paramOf(ctx, "runId")
+                stepId := paramOf(ctx, "stepId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                body := ctx.bodyJson
+                st := body.text("status")
+                if body.get("status").kind() != "string" || !isRunbookStepStatus(st) {
+                    return jsonError(400, "status must be one of pending, done, skipped, failed")
+                }
+                hasNote := hasKey(body, "note")
+                var noteVal = jsonValue(null)
+                if hasNote {
+                    nk := body.get("note").kind()
+                    if nk != "null" && nk != "string" { return jsonError(400, "note must be a string or null") }
+                    if nk == "string" {
+                        nText := body.text("note")
+                        if len(nText) > RUNBOOK_MAX_NOTE {
+                            return jsonError(400, "A note must be " + RUNBOOK_MAX_NOTE + " characters or fewer.")
+                        }
+                        noteVal = jsonValue(nText)
+                    }
+                }
+                hasWfRun := hasKey(body, "workflowRunId")
+                var wfRunVal = jsonValue(null)
+                if hasWfRun {
+                    wk := body.get("workflowRunId").kind()
+                    if wk != "null" && wk != "string" { return jsonError(400, "workflowRunId must be a string or null") }
+                    if wk == "string" { wfRunVal = jsonValue(body.text("workflowRunId")) }
+                }
+
+                rec := getDomainRecord(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId, runId)
+                if rec.text("id") == "" { return jsonError(404, "No such runbook run.") }
+                if rec.text("status") != "running" {
+                    return jsonError(400, "This run is closed. Start a new one to record another attempt.")
+                }
+
+                // Only this step: somebody else may be ticking another.
+                var args = [jsonValue(st), nullableText(ctx.principal.userId), jsonValue(nowIsoOf(ctx)), jsonValue(runId), jsonValue(stepId)]
+                var more = ""
+                if hasNote {
+                    args.push(noteVal)
+                    more = more + ", note = $" + args.length
+                }
+                if hasWfRun {
+                    args.push(wfRunVal)
+                    more = more + ", workflow_run_id = $" + args.length
+                }
+                ticked := findRow(ctx.db, "UPDATE runbook_run_steps SET status = $1, actor_user_id = $2, updated_at = $3" + more + " WHERE run_id = $4 AND step_id = $5 RETURNING id", args)
+                if ticked.problem != "" { return jsonError(500, "Could not save this change") }
+                if !ticked.row.present() { return jsonError(404, "No such step in this run.") }
+                return httpJson(200, runbookRunToWire(ctx.db, getDomainRecord(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId, runId)), Json {})
+            }
+        },
+        // 36. GET /api/org/:orgId/runbooks/:runbookId
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/runbooks/:runbookId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                book := runbookWire(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "runbookId"))
+                return book.text("id") == "" ? jsonError(404, "No such runbook") : httpJson(200, book, Json {})
+            }
+        },
+        // 37. PATCH /api/org/:orgId/runbooks/:runbookId
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/runbooks/:runbookId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "runbookId")
+                given := runbookFields(ctx.bodyJson)
+                if given.problem != "" { return refusal(given) }
+                if given.value.keys().length == 0 { return jsonError(400, "No changes supplied") }
+                current := getDomainRecord(ctx.db, DOMAIN_RUNBOOKS, orgId, id)
+                if current.text("id") == "" { return jsonError(404, "No such runbook.") }
+                saved := saveRunbook(ctx, orgId, id, current.set("resourceTypeIds", storedTypes(current)).merge(given.value))
+                if saved.problem != "" { return refusal(saved) }
+                book := runbookWire(ctx.db, orgId, id)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "runbook.update", "runbook", id, Json { name: book.get("name"), steps: book.rows("steps").length, enabled: book.get("enabled") })
+                return httpJson(200, book, Json {})
+            }
+        },
+        // 38. DELETE /api/org/:orgId/runbooks/:runbookId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/runbooks/:runbookId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rbId := paramOf(ctx, "runbookId")
+                removed := deleteDomainRecord(ctx.db, DOMAIN_RUNBOOKS, orgId, rbId)
+                if !removed { return jsonError(404, "No such runbook") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "runbook.delete", "runbook", rbId, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 39. POST /api/org/:orgId/runbooks/:runbookId/runs
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/runbooks/:runbookId/runs",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rbId := paramOf(ctx, "runbookId")
+                book := getDomainRecord(ctx.db, DOMAIN_RUNBOOKS, orgId, rbId)
+                if book.text("id") == "" { return jsonError(404, "No such runbook.") }
+
+                bookSteps := book.rows("steps")
+                if bookSteps.length == 0 {
+                    return jsonError(400, "This runbook has no steps yet, so there is nothing to run.")
+                }
+
+                var incidentId = ""
+                if ctx.bodyJson.kind() == "object" && ctx.bodyJson.get("incidentId").kind() == "string" {
+                    incidentId = ctx.bodyJson.text("incidentId")
+                }
+
+                nowIso := nowIsoOf(ctx)
+                stamp := nowUnix(ctx)
+                runId := newId("rbr")
+                starterName := userDisplayName(ctx.db, ctx.principal.userId)
+                var snapSteps: Json[] = []
+                for step in bookSteps {
+                    snapSteps.push(Json {
+                        stepId: step.text("id"),
+                        title: step.text("title"),
+                        kind: step.text("kind"),
+                        status: "pending",
+                        note: jsonValue(null),
+                        workflowRunId: jsonValue(null),
+                        actorUserId: jsonValue(null),
+                        actorName: jsonValue(null),
+                        updatedAt: jsonValue(null)
+                    })
+                }
+                runRec := Json {
+                    id: runId,
+                    runbookId: rbId,
+                    runbookName: book.text("name"),
+                    status: "running",
+                    incidentId: nullableText(incidentId),
+                    startedByUserId: nullableText(ctx.principal.userId),
+                    startedByName: nullableText(starterName),
+                    startedAt: nowIso,
+                    completedAt: jsonValue(null),
+                    summary: jsonValue(null),
+                    steps: snapSteps
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_RUNBOOK_RUNS, orgId, runId, runRec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "runbook_run.start", "runbook_run", runId, Json {
+                    runbook: book.text("name"),
+                    incidentId: nullableText(incidentId)
+                })
+                return httpJson(200, runbookRunToWire(ctx.db, saved), Json {})
+            }
+        }
+    ]
+}
+
+func statusPagesRoutes() Route[] {
+    return [
+        // 40. GET /api/org/:orgId/status-pages
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/status-pages",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                recs := listDomainRecords(ctx.db, DOMAIN_STATUS_PAGES, orgId)
+                sortedRecs := sortJsonByNumField(recs, "createdAt", false)
+                var pages: Json[] = []
+                for rec in sortedRecs {
+                    pages.push(hydrateStatusPageWire(ctx.db, orgId, rec))
+                }
+                return httpJson(200, Json { pages: pages }, Json {})
+            }
+        },
+        // 41. POST /api/org/:orgId/status-pages
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/status-pages",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                body := ctx.bodyJson
+                if body.get("title").kind() != "string" {
+                    return jsonError(400, "title is required")
+                }
+                given := statusPageFields(ctx.db, orgId, body)
+                if given.problem != "" { return refusal(given) }
+
+                existing := listDomainRecords(ctx.db, DOMAIN_STATUS_PAGES, orgId)
+                if existing.length >= STATUS_PAGE_MAX_PER_ORG {
+                    return jsonError(400, "Organizations are limited to " + STATUS_PAGE_MAX_PER_ORG + " status pages")
+                }
+
+                pageId := newId("stp")
+                saved := upsertDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId, Json {
+                    slug: generateStatusPageSlug(), description: jsonValue(null), published: false, showHistory: true, showUptime: true, supportUrl: jsonValue(null), components: [], createdByUserId: nullableText(ctx.principal.userId)
+                }.merge(given.value), nowUnix(ctx))
+                if saved.text("id") == "" { return jsonError(500, "Status page operation failed") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "status_page.create", "status_page", pageId, Json { title: saved.get("title"), published: saved.get("published") })
+                return httpJson(201, hydrateStatusPageWire(ctx.db, orgId, saved), Json {})
+            }
+        },
+        // 42. PUT /api/org/:orgId/status-pages/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/status-pages/:id",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pageId := paramOf(ctx, "id")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                existing := getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId)
+                if existing.text("id") == "" { return jsonError(404, "Status page not found") }
+
+                given := statusPageFields(ctx.db, orgId, ctx.bodyJson)
+                if given.problem != "" { return refusal(given) }
+                // Only what changes: the components are left alone unless given.
+                saved := upsertDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId, given.value, nowUnix(ctx))
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                wire := hydrateStatusPageWire(ctx.db, orgId, getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId))
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "status_page.update", "status_page", pageId, Json {
+                    published: wire.flag("published"),
+                    componentCount: wire.rows("components").length
+                })
+                return httpJson(200, wire, Json {})
+            }
+        },
+        // 43. DELETE /api/org/:orgId/status-pages/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/status-pages/:id",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pageId := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId)
+                if existing.text("id") == "" { return jsonError(404, "Status page not found") }
+                removed := deleteDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId)
+                if !removed { return jsonError(404, "Status page not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "status_page.delete", "status_page", pageId, Json {
+                    title: existing.text("title")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 44. POST /api/org/:orgId/status-pages/:id/rotate-slug
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/status-pages/:id/rotate-slug",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pageId := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId)
+                if existing.text("id") == "" { return jsonError(404, "Status page not found") }
+
+                saved := upsertDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId, Json { slug: generateStatusPageSlug() }, nowUnix(ctx))
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "status_page.rotate_slug", "status_page", pageId, Json {})
+                return httpJson(200, hydrateStatusPageWire(ctx.db, orgId, getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId)), Json {})
+            }
+        },
+        // 45. GET /api/status/:slug (public, unauthenticated)
+        Route {
+            method: "GET",
+            pattern: "/api/status/:slug",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                slug := paramOf(ctx, "slug")
+                if trim(slug) == "" { return jsonError(404, "Status page not found") }
+                slugRec := match sqlQueryOne(ctx.db, "SELECT id, organization_id FROM status_pages WHERE slug = $1", [jsonValue(slug)]) {
+                    ok(row) => row.present() ? row : Json {},
+                    err(_) => Json {},
+                }
+                if slugRec.text("id") == "" { return jsonError(404, "Status page not found") }
+                orgId := slugRec.text("organization_id")
+                pageId := slugRec.text("id")
+                pageRec := getDomainRecord(ctx.db, DOMAIN_STATUS_PAGES, orgId, pageId)
+                // Unpublished page and unknown slug return the exact same 404
+                if pageRec.text("id") == "" || !pageRec.flag("published") {
+                    return jsonError(404, "Status page not found")
+                }
+                payload := buildPublicStatusPayload(ctx, orgId, pageRec)
+                return httpJson(200, payload, Json {
+                    "Cache-Control": "public, max-age=60",
+                    "X-Robots-Tag": "noindex"
+                })
+            }
+        }
+    ]
+}
+
+func statusIncidentsRoutes() Route[] {
+    return [
+        // 46. GET /api/org/:orgId/status-incidents
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/status-incidents",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                found := orgStatusIncidents(ctx.services, orgId)
+                return found.problem != "" ? refusal(found) : httpJson(200, found.value, Json {})
+            }
+        }
+    ]
+}
+
+export func wave4_incidents_oncallDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, incidentRoutes())
+    routes = appendRoutes(routes, onCallRoutes())
+    routes = appendRoutes(routes, pagingRoutes())
+    routes = appendRoutes(routes, runbooksRoutes())
+    routes = appendRoutes(routes, statusPagesRoutes())
+    routes = appendRoutes(routes, statusIncidentsRoutes())
+    return Domain { name: "wave4_incidents_oncall", routes }
+}

@@ -1,0 +1,812 @@
+import { jsonValue } from "std/json"
+import { trim, split, replace, indexOf, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes, dict } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    resolveHost,
+    makePostHogConfig,
+    posthogGet,
+    posthogPost,
+    posthogPatch,
+    posthogDelete,
+    posthogGetAll,
+    isProjectObjectType,
+    objectRouteSegment,
+    isSoftDeletedType
+} from "./api"
+import { fetchPostHogCost, spendSeries } from "./cost_data"
+import {
+    levelIdOf,
+    rolloutAction,
+    makeInstance,
+    mapMember,
+    mapProject,
+    mapProjectObject,
+    productUsage,
+    splitScoped,
+    variantKeys
+} from "./mappers"
+import { verifyPostHogCredentials } from "./preflight"
+import { eventSeries, hogqlString, rangeOrDefault, runHogQL, metricsWindowMs } from "./query"
+import { baseKey, renderPostHogDetail, renderPostHogSidebar } from "./render"
+
+func csvList(raw: string) string[] {
+    if raw == "" { return [] }
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func withRollout(filters: Json, rollout: number) Json {
+    base := filters.kind() == "object" ? filters : Json {}
+    existing := base.rows("groups")
+    var groups: Json[] = []
+    if existing.length > 0 {
+        for g in existing { groups.push(g) }
+    } else {
+        groups.push(Json { properties: [] })
+    }
+    first := groups[0].kind() == "object" ? groups[0] : Json { properties: [] }
+    groups[0] = first.set("rollout_percentage", jsonValue(rollout))
+    return base.set("groups", jsonValue(groups))
+}
+
+func versionBody(flag: Json) Json {
+    v := flag.get("version")
+    if v.kind() == "number" {
+        return Json { version: v.asNum() }
+    }
+    return Json {}
+}
+
+func parseOptionalNum(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? jsonValue(val.asNum()) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        n := parseNumber(t)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func listOrganizations(cfg: Json, httpService: HttpHostServices) Json {
+    return posthogGetAll(cfg, httpService, "/api/organizations/", "results", Json {})
+}
+
+export func createPostHogClient(credentials: Json, services: HostServices, types: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    regionIn := credentials.text("region") != "" ? credentials.text("region") : "us"
+    resolved := resolveHost(regionIn, credentials.text("host"))
+    baseUrl := resolved.text("baseUrl")
+    region := resolved.text("region")
+    caCert := credentials.text("caCert")
+    cfg := makePostHogConfig(baseUrl, region, apiKey, caCert)
+    httpService := httpOf(services)
+    orgSetting := trim(credentials.text("organizationId"))
+    var cachedOrgId = ""
+
+    resolveOrgId := () => {
+        if orgSetting != "" {
+            return Json { ok: true, id: orgSetting, error: "" }
+        }
+        if cachedOrgId != "" {
+            return Json { ok: true, id: cachedOrgId, error: "" }
+        }
+        res := posthogGet(cfg, httpService, "/api/organizations/@current/", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, id: "", status: res.num("status"), error: res.text("error") }
+        }
+        id := res.get("body").text("id")
+        cachedOrgId = id
+        return Json { ok: true, id, error: "" }
+    }
+
+    fetchProjects := () => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") {
+            return Json {
+                ok: false,
+                incompleteList: false,
+                status: orgRes.num("status"),
+                items: [],
+                error: orgRes.text("error")
+            }
+        }
+        org := pathEncode(orgRes.text("id"))
+        return posthogGetAll(cfg, httpService, "/api/organizations/" + org + "/projects/", "results", Json {})
+    }
+
+    getObject := (typeId: string, projectId: string, id: string) => {
+        seg := objectRouteSegment(typeId)
+        return posthogGet(cfg, httpService, "/api/projects/" + pathEncode(projectId) + "/" + seg + "/" + pathEncode(id) + "/", Json {})
+    }
+
+    patchObject := (typeId: string, projectId: string, id: string, body: Json) => {
+        seg := objectRouteSegment(typeId)
+        return posthogPatch(cfg, httpService, "/api/projects/" + pathEncode(projectId) + "/" + seg + "/" + pathEncode(id) + "/", Json {}, body)
+    }
+
+    fetchOrganization := (accountId: string) => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") {
+            return Json { ok: false, resource: null, error: orgRes.text("error") }
+        }
+        id := orgRes.text("id")
+        oRes := posthogGet(cfg, httpService, "/api/organizations/" + pathEncode(id) + "/", Json {})
+        if !oRes.flag("ok") {
+            return Json { ok: false, resource: null, error: oRes.text("error") }
+        }
+        org := oRes.get("body")
+        var billing = Json {}
+        if region != "self-hosted" {
+            bRes := posthogGet(cfg, httpService, "/api/billing/", Json {})
+            if bRes.flag("ok") && bRes.get("body").kind() == "object" {
+                billing = bRes.get("body")
+            }
+        }
+        period := billing.get("billing_period")
+        plan := billing.text("subscription_level") != "" ? billing.text("subscription_level") : billing.text("billing_plan")
+        currRaw := billing.get("current_total_amount_usd_after_discount").present() ? billing.get("current_total_amount_usd_after_discount") : billing.get("current_total_amount_usd")
+        projRaw := billing.get("projected_total_amount_usd_after_discount").present() ? billing.get("projected_total_amount_usd_after_discount") : billing.get("projected_total_amount_usd")
+        orgProjects := org.get("projects")
+        projectCount := orgProjects.kind() == "array" ? jsonValue(orgProjects.list().length) : jsonValue(null)
+
+        var fields = Json {
+            name: org.get("name"),
+            slug: org.get("slug"),
+            plan,
+            memberCount: org.get("member_count"),
+            projectCount,
+            currentTotalUsd: parseOptionalNum(currRaw),
+            projectedTotalUsd: parseOptionalNum(projRaw),
+            periodStart: period.get("current_period_start"),
+            periodEnd: period.get("current_period_end"),
+            region,
+            createdAt: org.get("created_at")
+        }
+        if period.text("interval") != "year" {
+            usage := productUsage(billing.get("products"))
+            fields = fields.merge(usage)
+        }
+        displayName := org.text("name") != "" ? org.text("name") : id
+        inst := makeInstance(accountId, "organization", id, displayName, fields, Json { organizationId: id }, "", "")
+        return Json { ok: true, resource: inst, error: "" }
+    }
+
+    listMembersInternal := (accountId: string) => {
+        orgRes := resolveOrgId()
+        if !orgRes.flag("ok") {
+            return Json { ok: false, items: [], error: orgRes.text("error") }
+        }
+        org := pathEncode(orgRes.text("id"))
+        res := posthogGetAll(cfg, httpService, "/api/organizations/" + org + "/members/", "results", Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 403 {
+                return Json { ok: true, items: [], error: "" }
+            }
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        var out: Json[] = []
+        for m in res.rows("items") {
+            out.push(mapMember(accountId, m))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    listObjectsInternal := (typeId: string, accountId: string) => {
+        pRes := fetchProjects()
+        if !pRes.flag("ok") {
+            return Json { ok: false, items: [], error: pRes.text("error") }
+        }
+        seg := objectRouteSegment(typeId)
+        var out: Json[] = []
+        for p in pRes.rows("items") {
+            pid := p.text("id")
+            oRes := posthogGetAll(cfg, httpService, "/api/projects/" + pathEncode(pid) + "/" + seg + "/", "results", Json {})
+            if !oRes.flag("ok") {
+                st := oRes.num("status")
+                if st == 403 || st == 404 { continue }
+                return Json { ok: false, items: [], error: oRes.text("error") }
+            }
+            for row in oRes.rows("items") {
+                if row.flag("deleted") { continue }
+                out.push(mapProjectObject(accountId, typeId, pid, row, baseUrl, region))
+            }
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extRaw := externalIdOf(resourceId)
+        ext := extRaw != "" ? extRaw : resourceId
+        if typeId == "organization" {
+            return fetchOrganization(accountId)
+        }
+        if typeId == "project" {
+            orgRes := resolveOrgId()
+            if !orgRes.flag("ok") {
+                return Json { ok: false, resource: null, error: orgRes.text("error") }
+            }
+            pRes := posthogGet(cfg, httpService, "/api/organizations/" + pathEncode(orgRes.text("id")) + "/projects/" + pathEncode(ext) + "/", Json {})
+            if !pRes.flag("ok") {
+                return Json { ok: false, resource: null, error: pRes.text("error") }
+            }
+            return Json { ok: true, resource: mapProject(accountId, pRes.get("body"), baseUrl, region), error: "" }
+        }
+        if typeId == "member" {
+            mRes := listMembersInternal(accountId)
+            if !mRes.flag("ok") {
+                return Json { ok: false, resource: null, error: mRes.text("error") }
+            }
+            for m in mRes.rows("items") {
+                if m.text("externalId") == ext {
+                    return Json { ok: true, resource: m, error: "" }
+                }
+            }
+            return Json { ok: false, resource: null, error: "PostHog plugin: member " + ext + " not found" }
+        }
+        if !isProjectObjectType(typeId) {
+            return Json { ok: false, resource: null, error: "PostHog plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        sc := splitScoped(ext)
+        if !sc.flag("ok") {
+            return Json { ok: false, resource: null, error: sc.text("error") }
+        }
+        pid := sc.text("projectId")
+        id := sc.text("id")
+        oRes := getObject(typeId, pid, id)
+        if !oRes.flag("ok") {
+            return Json { ok: false, resource: null, error: oRes.text("error") }
+        }
+        return Json { ok: true, resource: mapProjectObject(accountId, typeId, pid, oRes.get("body"), baseUrl, region), error: "" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        started := now()
+        extRaw := externalIdOf(resourceId)
+        projectId := extRaw != "" ? extRaw : resourceId
+        qRes := runHogQL(cfg, httpService, projectId, sql)
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        columns := qRes.rows("columns")
+        var mappedRows: Json[] = []
+        for rawRow in qRes.rows("rows") {
+            vals := rawRow.list()
+            var rowObj = Json {}
+            var i = 0
+            for i < columns.length {
+                colName := columns[i].asText()
+                if i < vals.length {
+                    v := vals[i]
+                    if v.kind() == "object" || v.kind() == "array" {
+                        rowObj = rowObj.set(colName, jsonValue(v.encode()))
+                    } else {
+                        rowObj = rowObj.set(colName, v)
+                    }
+                } else {
+                    rowObj = rowObj.set(colName, jsonValue(null))
+                }
+                i = i + 1
+            }
+            mappedRows.push(rowObj)
+        }
+        return ClientReply.Ok(Json {
+            rows: mappedRows,
+            durationMs: now() - started
+        })
+    })
+
+    capabilities.put("introspectResource", (_args: Json[]) => {
+        tableNames := ["events", "persons", "sessions", "groups", "person_distinct_ids"]
+        var out: Json[] = []
+        for name in tableNames {
+            out.push(Json { name, columns: [] })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "organization" {
+                res := fetchOrganization(accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(jsonValue([res.get("resource")]))
+            }
+            if typeId == "project" {
+                pRes := fetchProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                var out: Json[] = []
+                for p in pRes.rows("items") {
+                    out.push(mapProject(accountId, p, baseUrl, region))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "member" {
+                mRes := listMembersInternal(accountId)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                return ClientReply.Ok(mRes.get("items"))
+            }
+            if !isProjectObjectType(typeId) {
+                return ClientReply.Err("PostHog plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            oRes := listObjectsInternal(typeId, accountId)
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+            return ClientReply.Ok(oRes.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := r.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Err("PostHog plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            extRaw := externalIdOf(resourceId)
+            ext := extRaw != "" ? extRaw : resourceId
+
+            if typeId == "organization" {
+                rObj := rangeOrDefault(timeRange, 30 * 24 * 3600000)
+                sRes := spendSeries(cfg, httpService, rObj)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Ok(sRes.get("series"))
+            }
+            rObj := rangeOrDefault(timeRange, metricsWindowMs())
+            if typeId == "project" {
+                eRes := eventSeries(cfg, httpService, ext, rObj, "Events", "")
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                return ClientReply.Ok(eRes.get("series"))
+            }
+            if typeId == "feature-flag" {
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                sc := splitScoped(ext)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                flagKey := gRes.get("resource").get("fields").text("key")
+                extraWhere := "event = '$feature_flag_called' AND properties.$feature_flag = " + hogqlString(flagKey)
+                eRes := eventSeries(cfg, httpService, sc.text("projectId"), rObj, "Evaluations", extraWhere)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                return ClientReply.Ok(eRes.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            rangeObj := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            var names = Json {}
+            pRes := fetchProjects()
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    pid := p.text("id")
+                    pName := p.text("name")
+                    names = names.set(pid, jsonValue(pName != "" ? pName : pid))
+                }
+            } else if pRes.flag("incompleteList") {
+                return ClientReply.Err(pRes.text("error"), 0)
+            }
+            cRes := fetchPostHogCost(cfg, httpService, rangeObj, names)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            return ClientReply.Ok(cRes.get("rows"))
+        },
+
+        verifyCredentials: () => {
+            var org = ""
+            var firstProject = ""
+            orgRes := resolveOrgId()
+            if orgRes.flag("ok") {
+                org = orgRes.text("id")
+                pRes := fetchProjects()
+                if pRes.flag("ok") {
+                    items := pRes.rows("items")
+                    if items.length > 0 {
+                        firstProject = items[0].text("id")
+                    }
+                }
+            }
+            return ClientReply.Ok(verifyPostHogCredentials(cfg, httpService, org, firstProject))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                pRes := fetchProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projects := pRes.rows("items")
+                var options: Json[] = []
+                for p in projects {
+                    pid := p.text("id")
+                    pName := p.text("name")
+                    options.push(Json { id: pid, label: pName != "" ? pName : pid })
+                }
+                var pField = Json {
+                    key: "projectId",
+                    label: "Project",
+                    kind: "select",
+                    required: true,
+                    options
+                }
+                if projects.length > 0 {
+                    pField = pField.set("defaultValue", jsonValue(projects[0].text("id")))
+                }
+                fields.push(pField)
+            }
+
+            if typeId == "feature-flag" {
+                fields.push(Json {
+                    key: "key",
+                    label: "Key",
+                    kind: "text",
+                    required: true,
+                    placeholder: "new-checkout",
+                    description: "Used in code. Letters, numbers, hyphens and underscores; cannot be changed later."
+                })
+                fields.push(Json { key: "name", label: "Description", kind: "text", required: false })
+                fields.push(Json {
+                    key: "rolloutPercentage",
+                    label: "Roll out to (%)",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "0",
+                    minValue: 0,
+                    maxValue: 100
+                })
+                fields.push(Json {
+                    key: "active",
+                    label: "Enabled",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "true",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ]
+                })
+                fields.push(Json { key: "tags", label: "Tags", kind: "string-list", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "dashboard" {
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "annotation" {
+                fields.push(Json {
+                    key: "content",
+                    label: "Note",
+                    kind: "text",
+                    required: true,
+                    placeholder: "Deployed v2.4"
+                })
+                fields.push(Json { key: "dateMarker", label: "When", kind: "datetime", required: true })
+                fields.push(Json {
+                    key: "scope",
+                    label: "Shown on",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "project",
+                    options: [
+                        Json { id: "project", label: "This project" },
+                        Json { id: "organization", label: "Every project in the organization" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("PostHog plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+            pid := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("projectId")
+            if pid == "" { return ClientReply.Err("Pick a project.", 0) }
+            project := pathEncode(pid)
+
+            if typeId == "feature-flag" {
+                key := trim(fields.text("key"))
+                if !testPattern("^[A-Za-z0-9_-]+$", "", key) {
+                    return ClientReply.Err("The key may only use letters, numbers, hyphens and underscores.", 0)
+                }
+                rolloutStr := fields.text("rolloutPercentage")
+                rolloutNum := rolloutStr != "" ? parseNumber(rolloutStr) : 0
+                rolloutVal := finite(rolloutNum) ? rolloutNum : 0
+                body := Json {
+                    key,
+                    name: fields.text("name"),
+                    active: fields.text("active") != "false",
+                    filters: withRollout(Json { groups: [] }, rolloutVal),
+                    tags: csvList(fields.text("tags"))
+                }
+                cRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/feature_flags/", Json {}, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapProjectObject(accountId, typeId, pid, cRes.get("body"), baseUrl, region))
+            }
+
+            if typeId == "dashboard" {
+                body := Json {
+                    name: trim(fields.text("name")),
+                    description: fields.text("description")
+                }
+                cRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/dashboards/", Json {}, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapProjectObject(accountId, typeId, pid, cRes.get("body"), baseUrl, region))
+            }
+
+            if typeId == "annotation" {
+                dmRaw := fields.text("dateMarker")
+                dmMs := isoMillis(dmRaw)
+                if !finite(dmMs) { return ClientReply.Err("PostHog plugin: invalid dateMarker", 0) }
+                scope := fields.text("scope") != "" ? fields.text("scope") : "project"
+                body := Json {
+                    content: trim(fields.text("content")),
+                    date_marker: isoFromMillis(dmMs),
+                    scope
+                }
+                cRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/annotations/", Json {}, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                return ClientReply.Ok(mapProjectObject(accountId, typeId, pid, cRes.get("body"), baseUrl, region))
+            }
+
+            return ClientReply.Err("PostHog plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extRaw := externalIdOf(resourceId)
+            ext := extRaw != "" ? extRaw : resourceId
+
+            if typeId == "member" {
+                lvl := levelIdOf(fields.text("level"))
+                if lvl >= 0 {
+                    orgRes := resolveOrgId()
+                    if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                    pRes := posthogPatch(
+                        cfg,
+                        httpService,
+                        "/api/organizations/" + pathEncode(orgRes.text("id")) + "/members/" + pathEncode(ext) + "/",
+                        Json {},
+                        Json { level: lvl }
+                    )
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            sc := splitScoped(ext)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            pid := sc.text("projectId")
+            id := sc.text("id")
+
+            if typeId == "feature-flag" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("active").exists() { body = body.set("active", jsonValue(fields.text("active") == "true")) }
+                if fields.get("tags").exists() { body = body.set("tags", jsonValue(csvList(fields.text("tags")))) }
+                var hasRollout = false
+                var rolloutVal = 0
+                if fields.get("rolloutPercentage").exists() && fields.text("rolloutPercentage") != "" {
+                    parsed := parseNumber(fields.text("rolloutPercentage"))
+                    if !finite(parsed) || parsed < 0 || parsed > 100 {
+                        return ClientReply.Err("Rollout must be between 0 and 100.", 0)
+                    }
+                    hasRollout = true
+                    rolloutVal = parsed
+                }
+                if hasRollout || body.keys().length > 0 {
+                    curRes := getObject(typeId, pid, id)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    current := curRes.get("body")
+                    if hasRollout {
+                        body = body.set("filters", withRollout(current.get("filters"), rolloutVal))
+                    }
+                    body = body.merge(versionBody(current))
+                    pRes := patchObject(typeId, pid, id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            } else if typeId == "dashboard" {
+                var body = Json {}
+                trimmedName := trim(fields.text("name"))
+                if trimmedName != "" { body = body.set("name", jsonValue(trimmedName)) }
+                if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+                if fields.get("pinned").exists() { body = body.set("pinned", jsonValue(fields.text("pinned") == "true")) }
+                if fields.get("tags").exists() { body = body.set("tags", jsonValue(csvList(fields.text("tags")))) }
+                if body.keys().length > 0 {
+                    pRes := patchObject(typeId, pid, id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            } else if includes(["experiment", "cohort", "insight", "action"], typeId) {
+                var body = Json {}
+                trimmedName := trim(fields.text("name"))
+                if trimmedName != "" { body = body.set("name", jsonValue(trimmedName)) }
+                if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+                if body.keys().length > 0 {
+                    pRes := patchObject(typeId, pid, id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            } else if typeId == "annotation" {
+                var body = Json {}
+                trimmedContent := trim(fields.text("content"))
+                if trimmedContent != "" { body = body.set("content", jsonValue(trimmedContent)) }
+                if body.keys().length > 0 {
+                    pRes := patchObject(typeId, pid, id, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            } else {
+                return ClientReply.Err("PostHog plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+            }
+
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extRaw := externalIdOf(resourceId)
+            ext := extRaw != "" ? extRaw : resourceId
+
+            if typeId == "member" {
+                orgRes := resolveOrgId()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+                dRes := posthogDelete(
+                    cfg,
+                    httpService,
+                    "/api/organizations/" + pathEncode(orgRes.text("id")) + "/members/" + pathEncode(ext) + "/",
+                    Json {}
+                )
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "organization" || typeId == "project" {
+                return ClientReply.Err("PostHog plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+            }
+            if !isProjectObjectType(typeId) {
+                return ClientReply.Err("PostHog plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            sc := splitScoped(ext)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            pid := sc.text("projectId")
+            id := sc.text("id")
+
+            if typeId == "batch-export" {
+                dRes := posthogDelete(cfg, httpService, "/api/projects/" + pathEncode(pid) + "/batch_exports/" + pathEncode(id) + "/", Json {})
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            var body = Json { deleted: true }
+            if typeId == "feature-flag" {
+                curRes := getObject(typeId, pid, id)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                body = body.merge(versionBody(curRes.get("body")))
+            }
+            if !isSoftDeletedType(typeId) {
+                return ClientReply.Err("PostHog plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            pRes := patchObject(typeId, pid, id, body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extRaw := externalIdOf(resourceId)
+            ext := extRaw != "" ? extRaw : resourceId
+
+            sc := splitScoped(ext)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            pid := sc.text("projectId")
+            id := sc.text("id")
+            project := pathEncode(pid)
+            target := pathEncode(id)
+
+            if typeId == "feature-flag" {
+                colonIdx := indexOf(actionId, ":")
+                actionHead := colonIdx >= 0 ? substring(actionId, 0, colonIdx) : actionId
+                variant := colonIdx >= 0 ? substring(actionId, colonIdx + 1, len(actionId)) : ""
+                if actionHead == rolloutAction() {
+                    curRes := getObject("feature-flag", pid, id)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    current := curRes.get("body")
+                    variants := variantKeys(current.get("filters"))
+                    if variants.length > 0 && variant == "" {
+                        var joined = ""
+                        var i = 0
+                        for i < variants.length {
+                            if i > 0 { joined = joined + ", " }
+                            joined = joined + variants[i]
+                            i = i + 1
+                        }
+                        return ClientReply.Err("This flag has variants. Pick the variant to give everyone: " + joined + ".", 0)
+                    }
+                    if variant != "" && !includes(variants, variant) {
+                        return ClientReply.Err("This flag has no variant \"" + variant + "\". Refresh it and try again.", 0)
+                    }
+                    ver := current.get("version")
+                    var body = Json { version: ver.kind() == "number" ? ver : jsonValue(null) }
+                    if variant != "" {
+                        body = body.set("variant_key", jsonValue(variant))
+                    }
+                    rRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/feature_flags/" + target + "/roll_out_to_everyone/", Json {}, body)
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "enable" || actionId == "disable" {
+                    curRes := getObject("feature-flag", pid, id)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    rRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/feature_flags/" + target + "/" + actionId + "/", Json {}, versionBody(curRes.get("body")))
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+
+            if typeId == "experiment" && includes(["launch", "pause", "resume", "archive", "end"], actionId) {
+                rRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/experiments/" + target + "/" + actionId + "/", Json {}, Json {})
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "batch-export" && (actionId == "pause" || actionId == "unpause") {
+                rRes := posthogPost(cfg, httpService, "/api/projects/" + project + "/batch_exports/" + target + "/" + actionId + "/", Json {}, Json {})
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "hog-function" && (actionId == "enable" || actionId == "disable") {
+                pRes := patchObject("hog-function", pid, id, Json { enabled: actionId == "enable" })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("PostHog plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => {
+            outputs := resource.get("resolvedOutputs")
+            withBase := resource.set("resolvedOutputs", (outputs.kind() == "object" ? outputs : Json {}).set(baseKey(), jsonValue(baseUrl)))
+            return ClientReply.Ok(renderPostHogDetail(withBase, types))
+        },
+
+        renderSidebarItem: (resource: Json) => renderPostHogSidebar(resource, types),
+
+        capabilities
+    }
+}

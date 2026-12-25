@@ -1,0 +1,813 @@
+import { readJson } from "std/json"
+import { trim, split, startsWith, stripPrefix, substring, len, toLower, toUpper, contains } from "std/str"
+import { round, fixed, finite } from "std/math"
+import { includes } from "std/collections"
+import { formatBytes } from "@infrawrench/ship-plugin-base"
+import {
+    geminiVoices,
+    defaultVoice,
+    ttsModels,
+    defaultTtsModel,
+    defaultSttModel,
+    ttsLanguages,
+    acceptedAudioTypes,
+    maxInlineAudioBytes,
+    speechHelpText
+} from "./speech_catalog"
+
+export func shortName(resourceName: string) string {
+    parts := split(resourceName, "/")
+    if parts.length == 0 { return resourceName }
+    return parts[parts.length - 1]
+}
+
+export func parseEvents(raw: string) string[] {
+    value := trim(raw)
+    if value == "" { return [] }
+    if startsWith(value, "[") {
+        parsed := readJson(value)
+        if parsed.kind() == "array" {
+            var arr: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { arr.push(s) }
+            }
+            return arr
+        }
+    }
+    var out: string[] = []
+    for chunk in split(value, ",") {
+        entry := trim(chunk)
+        if entry != "" && !includes(out, entry) {
+            out.push(entry)
+        }
+    }
+    return out
+}
+
+export func formatTokens(tokens: number) string {
+    if !finite(tokens) || tokens == 0 { return "—" }
+    if tokens >= 1000000 {
+        digits := tokens % 1000000 != 0 ? 1 : 0
+        return fixed(tokens / 1000000, digits) + "M tokens"
+    }
+    if tokens >= 1000 {
+        return "" + round(tokens / 1000) + "k tokens"
+    }
+    return "" + tokens + " tokens"
+}
+
+export func prettyBatchState(state: string) string {
+    if state == "" { return "—" }
+    stripped := startsWith(state, "BATCH_STATE_") ? stripPrefix(state, "BATCH_STATE_") : state
+    lower := toLower(stripped)
+    if len(lower) == 0 { return "—" }
+    return toUpper(substring(lower, 0, 1)) + substring(lower, 1, len(lower))
+}
+
+export func batchStatusDot(state: string) string {
+    if state == "BATCH_STATE_SUCCEEDED" { return "healthy" }
+    if state == "BATCH_STATE_FAILED" { return "error" }
+    if state == "BATCH_STATE_CANCELLED" || state == "BATCH_STATE_EXPIRED" { return "degraded" }
+    if state == "BATCH_STATE_PENDING" || state == "BATCH_STATE_RUNNING" { return "provisioning" }
+    return "info"
+}
+
+export func fileStatusDot(state: string) string {
+    if state == "ACTIVE" { return "healthy" }
+    if state == "FAILED" { return "error" }
+    if state == "PROCESSING" { return "provisioning" }
+    return "info"
+}
+
+export func documentStatusDot(state: string) string {
+    if state == "STATE_ACTIVE" { return "healthy" }
+    if state == "STATE_FAILED" { return "error" }
+    if state == "STATE_PENDING" { return "provisioning" }
+    return "info"
+}
+
+export func tunedModelStatusDot(state: string) string {
+    if state == "ACTIVE" { return "healthy" }
+    if state == "FAILED" { return "error" }
+    if state == "CREATING" { return "provisioning" }
+    return "info"
+}
+
+export func webhookStatusDot(state: string) string {
+    if state == "enabled" { return "healthy" }
+    if state == "disabled_due_to_failed_deliveries" { return "error" }
+    if state == "disabled" { return "degraded" }
+    return "unknown"
+}
+
+func fieldOrDash(fields: Json, key: string) string {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "—" }
+    if val.kind() == "string" {
+        return val.asText() != "" ? val.asText() : "—"
+    }
+    if val.kind() == "number" {
+        return val.asNum() != 0 ? "" + val.asNum() : "—"
+    }
+    return val.asText() != "" ? val.asText() : "—"
+}
+
+func fieldRawOrDash(fields: Json, key: string) string {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "—" }
+    return val.asText()
+}
+
+func keyValuesFrom(fields: Json) Json[] {
+    var items: Json[] = []
+    if fields.kind() != "object" { return items }
+    for key in fields.keys() {
+        items.push(Json { key, value: fields.text(key) })
+    }
+    return items
+}
+
+func customVoiceOptions(resource: Json) Json[] {
+    outputs := resource.get("resolvedOutputs")
+    stashed := outputs.kind() == "object" ? outputs.text("__customVoices__") : ""
+    if stashed == "" { return [] }
+    parsed := readJson(stashed)
+    if parsed.kind() == "array" { return parsed.list() }
+    return []
+}
+
+func speechModelOptions(resource: Json) Json[] {
+    outputs := resource.get("resolvedOutputs")
+    stashed := outputs.kind() == "object" ? outputs.text("__sttModels__") : ""
+    var sttModels: Json[] = []
+    if stashed != "" {
+        parsed := readJson(stashed)
+        if parsed.kind() == "array" {
+            sttModels = parsed.list()
+        }
+    }
+    if sttModels.length == 0 {
+        sttModels = [
+            Json {
+                id: defaultSttModel(),
+                label: defaultSttModel(),
+                description: "Transcription via generateContent"
+            }
+        ]
+    }
+    ttsList := ttsModels()
+    var ttsIds: string[] = []
+    var merged: Json[] = []
+    for item in ttsList {
+        ttsIds.push(item.text("id"))
+        merged.push(item)
+    }
+    for item in sttModels {
+        if !includes(ttsIds, item.text("id")) {
+            merged.push(item)
+        }
+    }
+    return merged
+}
+
+func quotaSection() Json {
+    return Json {
+        kind: "section",
+        title: "Quota & Billing",
+        children: [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "The Gemini API has no admin, usage, quota or billing endpoints. Rate limits, usage and spend are in AI Studio and the Google Cloud console for the key's project."
+            },
+            Json {
+                kind: "link",
+                label: "Open Google AI Studio",
+                url: "https://aistudio.google.com/app/apikey"
+            },
+            Json {
+                kind: "link",
+                label: "Rate limits and tiers",
+                url: "https://ai.google.dev/gemini-api/docs/rate-limits"
+            }
+        ]
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    methods := fields.text("supportedGenerationMethods")
+    modelId := resource.text("externalId")
+    isTtsModel := contains(modelId, "-tts")
+
+    var allVoices: Json[] = []
+    for cv in customVoiceOptions(resource) {
+        allVoices.push(cv)
+    }
+    for pv in geminiVoices() {
+        allVoices.push(pv)
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini Model · " + modelId,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Model",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Model ID", value: modelId, copyable: true },
+                            Json { key: "Resource Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+                            Json { key: "Version", value: fieldOrDash(fields, "version") },
+                            Json { key: "Base Model", value: fieldOrDash(fields, "baseModelId") },
+                            Json { key: "Description", value: fieldOrDash(fields, "descriptionText") },
+                            Json { key: "Thinking", value: fields.flag("thinking") ? "Yes" : "No" }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Limits",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Input Token Limit", value: formatTokens(fields.num("inputTokenLimit")) },
+                            Json { key: "Output Token Limit", value: formatTokens(fields.num("outputTokenLimit")) },
+                            Json { key: "Supported Generation Methods", value: methods != "" ? methods : "—" }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Sampling Defaults",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Temperature", value: fieldRawOrDash(fields, "temperature") },
+                            Json { key: "Max Temperature", value: fieldRawOrDash(fields, "maxTemperature") },
+                            Json { key: "Top P", value: fieldRawOrDash(fields, "topP") },
+                            Json { key: "Top K", value: fieldRawOrDash(fields, "topK") }
+                        ]
+                    }
+                ]
+            },
+            quotaSection()
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } },
+            Json { kind: "action", label: "API reference", action: Json { type: "open-url", url: "https://ai.google.dev/api/models" } }
+        ],
+        speechPanel: Json {
+            modes: ["tts", "stt"],
+            subtitle: isTtsModel ? "Synthesize speech with this TTS model, or transcribe a clip" : "Synthesize speech, or transcribe a clip with a Gemini model",
+            helpText: speechHelpText(),
+            voices: allVoices,
+            defaultVoice: defaultVoice(),
+            voiceLabel: "Voice",
+            models: speechModelOptions(resource),
+            defaultModel: isTtsModel ? modelId : defaultTtsModel(),
+            languages: ttsLanguages(),
+            defaultLanguage: "",
+            acceptedAudioTypes: acceptedAudioTypes(),
+            maxAudioBytes: maxInlineAudioBytes(),
+            maxCharacters: 5000,
+            synthesizeLabel: "Synthesize",
+            transcribeLabel: "Transcribe"
+        }
+    }
+}
+
+func renderTunedModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    baseShort := shortName(fields.text("baseModel"))
+
+    var mainItems: Json[] = [
+        Json { key: "Resource Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+        Json { key: "State", value: state != "" ? state : "—" },
+        Json { key: "Base Model", value: fieldOrDash(fields, "baseModel") }
+    ]
+    if fields.text("sourceTunedModel") != "" {
+        mainItems.push(Json { key: "Tuned From", value: fields.text("sourceTunedModel") })
+    }
+    mainItems.push(Json { key: "Description", value: fieldOrDash(fields, "descriptionText") })
+    mainItems.push(Json { key: "Created", value: fieldOrDash(fields, "createTime") })
+    mainItems.push(Json { key: "Updated", value: fieldOrDash(fields, "updateTime") })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini Tuned Model · " + (baseShort != "" ? baseShort : "unknown base"),
+        status: Json { kind: "status-dot", status: tunedModelStatusDot(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Tuned Model",
+                children: [Json { kind: "key-value-list", items: mainItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Tuning Task",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Started", value: fieldOrDash(fields, "tuningStartTime") },
+                            Json { key: "Completed", value: fieldOrDash(fields, "tuningCompleteTime") },
+                            Json { key: "Epochs", value: fieldOrDash(fields, "epochCount") },
+                            Json { key: "Batch Size", value: fieldOrDash(fields, "batchSize") },
+                            Json { key: "Learning Rate", value: fieldOrDash(fields, "learningRate") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Inference Defaults",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Temperature", value: fieldRawOrDash(fields, "temperature") },
+                            Json { key: "Top P", value: fieldRawOrDash(fields, "topP") },
+                            Json { key: "Top K", value: fieldRawOrDash(fields, "topK") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func parseSizeNum(fields: Json) number {
+    val := fields.get("sizeBytes")
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" && val.asText() != "" {
+        parsed := readJson(val.asText())
+        if parsed.kind() == "number" { return parsed.asNum() }
+    }
+    return 0
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    errMsg := fields.text("errorMessage")
+    mime := fields.text("mimeType")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "File",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Resource Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+                        Json { key: "URI", value: fieldOrDash(fields, "uri"), copyable: true },
+                        Json { key: "MIME Type", value: fieldOrDash(fields, "mimeType") },
+                        Json { key: "Size", value: formatBytes(parseSizeNum(fields)) },
+                        Json { key: "State", value: state != "" ? state : "—" },
+                        Json { key: "Source", value: fieldOrDash(fields, "source") },
+                        Json { key: "SHA-256", value: fieldOrDash(fields, "sha256Hash") }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Lifetime",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Created", value: fieldOrDash(fields, "createTime") },
+                        Json { key: "Updated", value: fieldOrDash(fields, "updateTime") },
+                        Json { key: "Expires", value: fieldOrDash(fields, "expirationTime") }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "The Files API deletes uploads automatically 48 hours after they are created. Storage is capped at 20 GB per project and 2 GB per file."
+                }
+            ]
+        }
+    ]
+
+    if errMsg != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Error",
+            children: [Json { kind: "text", variant: "mono", content: errMsg }]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini File · " + (mime != "" ? mime : "unknown type"),
+        status: Json { kind: "status-dot", status: fileStatusDot(state) },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderCachedContentDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    modelShort := shortName(fields.text("model"))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini Context Cache · " + (modelShort != "" ? modelShort : "unknown model"),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Cache",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Resource Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+                            Json { key: "Model", value: fieldOrDash(fields, "model") },
+                            Json { key: "Cached Tokens", value: formatTokens(fields.num("totalTokenCount")) },
+                            Json { key: "TTL", value: fieldOrDash(fields, "ttl") },
+                            Json { key: "Expires", value: fieldOrDash(fields, "expireTime") },
+                            Json { key: "Created", value: fieldOrDash(fields, "createTime") },
+                            Json { key: "Updated", value: fieldOrDash(fields, "updateTime") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Cached tokens are billed at a reduced rate on every request that uses this cache. Only the expiry can be changed after creation: edit the ttl (for example \"3600s\")."
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    cancellable := state == "BATCH_STATE_PENDING" || state == "BATCH_STATE_RUNNING"
+    errMsg := fields.text("errorMessage")
+    modelShort := shortName(fields.text("model"))
+
+    var batchItems: Json[] = [
+        Json { key: "Operation Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+        Json { key: "State", value: prettyBatchState(state) },
+        Json { key: "Model", value: fieldOrDash(fields, "model") },
+        Json { key: "Priority", value: "" + fields.num("priority") }
+    ]
+    if fields.text("inputFileName") != "" {
+        batchItems.push(Json { key: "Input File", value: fields.text("inputFileName"), copyable: true })
+    }
+    batchItems.push(Json { key: "Done", value: fields.flag("done") ? "Yes" : "No" })
+    batchItems.push(Json { key: "Created", value: fieldOrDash(fields, "createTime") })
+    batchItems.push(Json { key: "Updated", value: fieldOrDash(fields, "updateTime") })
+    batchItems.push(Json { key: "Ended", value: fieldOrDash(fields, "endTime") })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Batch",
+            children: [Json { kind: "key-value-list", items: batchItems }]
+        },
+        Json {
+            kind: "section",
+            title: "Requests",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Total", value: "" + fields.num("requestCount") },
+                        Json { key: "Successful", value: "" + fields.num("successfulRequestCount") },
+                        Json { key: "Failed", value: "" + fields.num("failedRequestCount") },
+                        Json { key: "Pending", value: "" + fields.num("pendingRequestCount") }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Batch requests are billed at half the interactive rate, with a 24-hour target turnaround."
+                }
+            ]
+        }
+    ]
+
+    if fields.text("outputFileName") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Output",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Results File", value: fields.text("outputFileName"), copyable: true }
+                    ]
+                }
+            ]
+        })
+    }
+
+    if errMsg != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Error",
+            children: [Json { kind: "text", variant: "mono", content: errMsg }]
+        })
+    }
+
+    var actions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+    ]
+    if cancellable {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel batch",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this batch? Requests already completed stay billed; the rest are dropped.",
+                successMessage: "Batch cancelled."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini Batch · " + (modelShort != "" ? modelShort : "unknown model"),
+        status: Json { kind: "status-dot", status: batchStatusDot(state) },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderFileSearchStoreDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    failed := fields.num("failedDocumentsCount")
+    pending := fields.num("pendingDocumentsCount")
+    dot := failed > 0 ? "degraded" : (pending > 0 ? "provisioning" : "healthy")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini File Search Store",
+        status: Json { kind: "status-dot", status: dot },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Store",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Resource Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+                            Json { key: "Embedding Model", value: fieldOrDash(fields, "embeddingModel") },
+                            Json { key: "Size", value: formatBytes(parseSizeNum(fields)) },
+                            Json { key: "Created", value: fieldOrDash(fields, "createTime") },
+                            Json { key: "Updated", value: fieldOrDash(fields, "updateTime") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Documents",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Active", value: "" + fields.num("activeDocumentsCount") },
+                            Json { key: "Pending", value: "" + fields.num("pendingDocumentsCount") },
+                            Json { key: "Failed", value: "" + fields.num("failedDocumentsCount") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Query this store by passing its resource name to the file_search tool on a generateContent request. Deleting the store also deletes every document in it."
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderFileSearchDocumentDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    mime := fields.text("mimeType")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Document",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Resource Name", value: fieldRawOrDash(fields, "name"), copyable: true },
+                        Json { key: "Store", value: fieldOrDash(fields, "storeName"), copyable: true },
+                        Json { key: "MIME Type", value: fieldOrDash(fields, "mimeType") },
+                        Json { key: "State", value: state != "" ? state : "—" },
+                        Json { key: "Size", value: formatBytes(parseSizeNum(fields)) },
+                        Json { key: "Created", value: fieldOrDash(fields, "createTime") },
+                        Json { key: "Updated", value: fieldOrDash(fields, "updateTime") }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    if fields.text("customMetadata") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Custom Metadata",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "mono",
+                    copyable: true,
+                    content: fields.text("customMetadata")
+                }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "File Search Document · " + (mime != "" ? mime : "unknown type"),
+        status: Json { kind: "status-dot", status: documentStatusDot(state) },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderWebhookDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    helpNote := state == "disabled_due_to_failed_deliveries" ?
+        "Gemini disabled this webhook after repeated failed deliveries. Fix the endpoint, then edit the webhook and set its state back to enabled." :
+        "Every delivery is signed. Use Get credentials to rotate the signing secret and copy the new one; the old one keeps working for 24 hours."
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: fields.text("uri"),
+        status: Json {
+            kind: "status-dot",
+            status: webhookStatusDot(state),
+            label: state != "" ? state : "unknown"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Webhook",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Webhook ID", value: resource.text("externalId"), copyable: true },
+                            Json { key: "Name", value: fieldOrDash(fields, "displayName") },
+                            Json { key: "Endpoint", value: fieldOrDash(fields, "uri"), copyable: true },
+                            Json { key: "Events", value: fieldOrDash(fields, "subscribedEvents") },
+                            Json { key: "State", value: state != "" ? state : "—" },
+                            Json { key: "Signing Secrets", value: fieldOrDash(fields, "signingSecrets") },
+                            Json { key: "Created", value: fieldOrDash(fields, "createTime") },
+                            Json { key: "Updated", value: fieldOrDash(fields, "updateTime") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: helpNote
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Send test ping",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "ping-webhook",
+                    successMessage: "Ping sent."
+                }
+            }
+        ]
+    }
+}
+
+func renderVoiceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    voiceType := fields.text("type")
+
+    var items: Json[] = [
+        Json { key: "Voice ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Name", value: fieldOrDash(fields, "displayName") },
+        Json { key: "Type", value: voiceType != "" ? voiceType : "—" }
+    ]
+    if fields.text("model") != "" { items.push(Json { key: "Created With", value: fields.text("model") }) }
+    if fields.text("languageCode") != "" { items.push(Json { key: "Language", value: fields.text("languageCode") }) }
+    if fields.text("gender") != "" { items.push(Json { key: "Gender", value: fields.text("gender") }) }
+    if fields.text("accent") != "" { items.push(Json { key: "Accent", value: fields.text("accent") }) }
+    if fields.text("persona") != "" { items.push(Json { key: "Persona", value: fields.text("persona") }) }
+    if fields.text("pitch") != "" { items.push(Json { key: "Pitch", value: fields.text("pitch") }) }
+    items.push(Json { key: "Expires", value: fieldOrDash(fields, "expireTime") })
+
+    var children: Json[] = [Json { kind: "key-value-list", items }]
+    if fields.text("prompt") != "" {
+        children.push(Json {
+            kind: "text",
+            variant: "body",
+            copyable: true,
+            content: fields.text("prompt")
+        })
+    }
+    children.push(Json {
+        kind: "text",
+        variant: "muted",
+        content: "Pick this voice in any Gemini model's Speech tab, or pass its id as the voice in speech_config. Stored voices expire after a year without use; every synthesis extends the expiry."
+    })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Custom " + voiceType + " voice",
+        status: Json { kind: "status-dot", status: "healthy", label: voiceType },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Voice",
+                children
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+export func renderGeminiDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "model" { return renderModelDetail(resource) }
+    if typeId == "tuned-model" { return renderTunedModelDetail(resource) }
+    if typeId == "file" { return renderFileDetail(resource) }
+    if typeId == "cached-content" { return renderCachedContentDetail(resource) }
+    if typeId == "batch" { return renderBatchDetail(resource) }
+    if typeId == "file-search-store" { return renderFileSearchStoreDetail(resource) }
+    if typeId == "file-search-document" { return renderFileSearchDocumentDetail(resource) }
+    if typeId == "webhook" { return renderWebhookDetail(resource) }
+    if typeId == "voice" { return renderVoiceDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Gemini",
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items: keyValuesFrom(resource.get("fields")) }]
+            }
+        ]
+    }
+}
+
+export func renderGeminiSidebarItem(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    id := resource.text("id")
+    label := resource.text("displayName")
+
+    if typeId == "file" {
+        return Json { id, label, status: Json { kind: "status-dot", status: fileStatusDot(fields.text("state")) } }
+    }
+    if typeId == "tuned-model" {
+        return Json { id, label, status: Json { kind: "status-dot", status: tunedModelStatusDot(fields.text("state")) } }
+    }
+    if typeId == "batch" {
+        return Json { id, label, status: Json { kind: "status-dot", status: batchStatusDot(fields.text("state")) } }
+    }
+    if typeId == "file-search-document" {
+        return Json { id, label, status: Json { kind: "status-dot", status: documentStatusDot(fields.text("state")) } }
+    }
+    if typeId == "file-search-store" {
+        dot := fields.num("failedDocumentsCount") > 0 ? "degraded" : "healthy"
+        return Json { id, label, status: Json { kind: "status-dot", status: dot } }
+    }
+    if typeId == "webhook" {
+        return Json { id, label, status: Json { kind: "status-dot", status: webhookStatusDot(fields.text("state")) } }
+    }
+    return Json { id, label, status: Json { kind: "status-dot", status: "healthy" } }
+}

@@ -1,0 +1,160 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import { Dict } from "std/collections"
+import { listTruncatedError, requireListPage } from "@infrawrench/ship-plugin-base"
+import { osGet, osPaginate, osToken } from "./api"
+
+func cacheTtlMs() number { return 10000 }
+func containerPageSize() number { return 1000 }
+func maxContainerPages() number { return 50 }
+
+export func invalidateCache(cache: Dict<Json>) void {
+    for k in cache.keys() {
+        cache.remove(k)
+    }
+}
+
+func getCached(cache: Dict<Json>, key: string) Json {
+    if !cache.has(key) { return jsonValue(null) }
+    entry := cache.getOr(key, jsonValue(null))
+    if entry.kind() == "object" && now() - entry.num("at") < cacheTtlMs() {
+        return entry.get("value")
+    }
+    cache.remove(key)
+    return jsonValue(null)
+}
+
+func putCached(cache: Dict<Json>, key: string, value: Json) void {
+    cache.put(key, Json { at: now(), value })
+}
+
+export func osProjectId(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices) Json {
+    tRes := osToken(cfg, tokenCache, http, false)
+    if !tRes.flag("ok") { return tRes }
+    return Json { ok: true, projectId: tRes.get("tokenInfo").text("projectId") }
+}
+
+export func osServers(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    hit := getCached(cache, "servers")
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    res := osPaginate(cfg, tokenCache, http, "compute", "/servers/detail", "servers", Json {}, Json {})
+    if !res.flag("ok") { return res }
+    putCached(cache, "servers", res.get("items"))
+    return res
+}
+
+export func osFlavors(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    hit := getCached(cache, "flavors")
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    res := osPaginate(cfg, tokenCache, http, "compute", "/flavors/detail", "flavors", Json {}, Json { limit: 1000 })
+    if !res.flag("ok") { return res }
+    putCached(cache, "flavors", res.get("items"))
+    return res
+}
+
+export func osNeutron(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    path: string,
+    key: string,
+    projectScoped: bool
+) Json {
+    var pid = ""
+    if projectScoped {
+        pRes := osProjectId(cfg, tokenCache, http)
+        if !pRes.flag("ok") { return pRes }
+        pid = pRes.text("projectId")
+    }
+    cacheKey := "neutron:" + path + ":" + pid
+    hit := getCached(cache, cacheKey)
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    q := pid != "" ? Json { project_id: pid } : Json {}
+    res := osPaginate(cfg, tokenCache, http, "network", "/v2.0/" + path, key, q, Json {})
+    if !res.flag("ok") { return res }
+    putCached(cache, cacheKey, res.get("items"))
+    return res
+}
+
+export func osNetworks(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    return osNeutron(cfg, tokenCache, cache, http, "networks", "networks", false)
+}
+
+export func osPorts(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    return osNeutron(cfg, tokenCache, cache, http, "ports", "ports", true)
+}
+
+export func osImages(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices, owned: bool) Json {
+    cacheKey := "images:" + (owned ? "true" : "false")
+    hit := getCached(cache, cacheKey)
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    var q = Json {}
+    if owned {
+        pRes := osProjectId(cfg, tokenCache, http)
+        if !pRes.flag("ok") { return pRes }
+        q = Json { owner: pRes.text("projectId") }
+    }
+    res := osPaginate(cfg, tokenCache, http, "image", "/v2/images", "images", q, Json { limit: 200 })
+    if !res.flag("ok") { return res }
+    putCached(cache, cacheKey, res.get("items"))
+    return res
+}
+
+export func osVolumes(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    hit := getCached(cache, "volumes")
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    res := osPaginate(cfg, tokenCache, http, "block-storage", "/volumes/detail", "volumes", Json {}, Json {})
+    if !res.flag("ok") { return res }
+    putCached(cache, "volumes", res.get("items"))
+    return res
+}
+
+export func osSecurityGroups(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    return osNeutron(cfg, tokenCache, cache, http, "security-groups", "security_groups", true)
+}
+
+export func osContainers(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices) Json {
+    hit := getCached(cache, "containers")
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    var out: Json[] = []
+    var marker = ""
+    var page = 0
+    for page < maxContainerPages() {
+        var q = Json { format: "json", limit: containerPageSize() }
+        if marker != "" { q = q.set("marker", jsonValue(marker)) }
+        res := osGet(cfg, tokenCache, http, "object-store", "", q)
+        if !res.flag("ok") { return res }
+        if res.flag("empty") {
+            putCached(cache, "containers", jsonValue(out))
+            return Json { ok: true, items: out }
+        }
+        checked := requireListPage(res.get("body"), "OpenStack", "/v1/{account}", "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 502, error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        for r in rows { out.push(r) }
+        if rows.length < containerPageSize() {
+            putCached(cache, "containers", jsonValue(out))
+            return Json { ok: true, items: out }
+        }
+        marker = rows[rows.length - 1].text("name")
+        page = page + 1
+    }
+    truncErr := listTruncatedError("OpenStack", "/v1/{account}", out.length, maxContainerPages(), 0)
+    return Json { ok: false, status: 502, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func osLbList(cfg: Json, tokenCache: Dict<Json>, cache: Dict<Json>, http: HttpHostServices, kind: string) Json {
+    pRes := osProjectId(cfg, tokenCache, http)
+    if !pRes.flag("ok") { return pRes }
+    cacheKey := "lb:" + kind
+    hit := getCached(cache, cacheKey)
+    if hit.kind() == "array" { return Json { ok: true, items: hit } }
+    res := osPaginate(cfg, tokenCache, http, "load-balancer", "/v2/lbaas/" + kind, kind, Json { project_id: pRes.text("projectId") }, Json {})
+    if !res.flag("ok") { return res }
+    putCached(cache, cacheKey, res.get("items"))
+    return res
+}

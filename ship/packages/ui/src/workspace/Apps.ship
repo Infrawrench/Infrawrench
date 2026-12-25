@@ -1,0 +1,21 @@
+import { watch } from "std/signal"
+import { isApps, tabsOf } from "../components/apps/model"
+import { keepHosts } from "../components/apps/session"
+import { Workspace } from "../state/Workspace"
+
+// A host is forgotten with its last tab, and all of them with the workspace.
+export func watchApps(app: Workspace) {
+    var revision = 0
+    watch(() => {
+        tabs := app.nav.tabs
+        keepHosts(tabs, app.session.revision)
+        var kept = Json {}
+        for key in app.tools.appHosts.keys() {
+            var listed = false
+            for tab in tabsOf(tabs, key) { if isApps(tab.path) { listed = true } }
+            if listed && revision == app.session.revision { kept = kept.set(key, app.tools.appHosts.get(key)) }
+        }
+        revision = app.session.revision
+        if kept.keys().length != app.tools.appHosts.keys().length { app.tools.appHosts = kept }
+    })
+}

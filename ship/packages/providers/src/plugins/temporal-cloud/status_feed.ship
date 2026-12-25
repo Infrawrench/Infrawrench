@@ -1,0 +1,41 @@
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func temporalStatusPageUrl() string {
+    return "https://status.temporal.io"
+}
+
+export func regionIdForComponent(name: string) string {
+    if testPattern("^[a-z]+(-[a-z]+)+-\\d+$", "", name) {
+        return "aws-" + name
+    }
+    if testPattern("^[a-z]+-[a-z]+\\d+$", "", name) {
+        return "gcp-" + name
+    }
+    return ""
+}
+
+func mapTemporalComponent(name: string) Json {
+    groups := [
+        "Amazon Web Services (AWS)",
+        "Google Cloud Provider (GCP)",
+        "Global Services"
+    ]
+    if includes(groups, name) {
+        return Json { providerWide: true }
+    }
+    region := regionIdForComponent(name)
+    if region != "" {
+        return Json { regions: [region] }
+    }
+    providerWide := ["Auth(n)/Auth(z)", "Cloud Ops API"]
+    if includes(providerWide, name) {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseTemporalStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, temporalStatusPageUrl(), mapTemporalComponent)
+}

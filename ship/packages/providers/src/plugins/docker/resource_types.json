@@ -1,0 +1,215 @@
+[
+  {
+    "id": "docker-container",
+    "description": "A Docker container managed by the local or remote Docker daemon.",
+    "dependsOn": [
+      {
+        "fieldKey": "image",
+        "targetTypeId": "docker-image",
+        "targetKey": "tags",
+        "label": "runs image"
+      },
+      {
+        "fieldKey": "image",
+        "targetTypeId": "docker-image",
+        "label": "runs image"
+      },
+      {
+        "fieldKey": "networks",
+        "targetTypeId": "docker-network",
+        "targetKey": "name",
+        "label": "attached to"
+      },
+      {
+        "fieldKey": "volumes",
+        "targetTypeId": "docker-volume",
+        "label": "mounts"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "container",
+    "displayName": "Container",
+    "pluralDisplayName": "Containers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ports",
+        "label": "Ports",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "networks",
+        "label": "Networks",
+        "kind": "string",
+        "required": false,
+        "description": "Names of the Docker networks this container is attached to"
+      },
+      {
+        "key": "volumes",
+        "label": "Volumes",
+        "kind": "string",
+        "required": false,
+        "description": "Names of the Docker volumes this container mounts (bind mounts excluded)"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "containerId",
+        "label": "Container ID",
+        "sensitive": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "docker-image",
+    "description": "A Docker image available to the local or remote Docker daemon.",
+    "iconKey": "container",
+    "displayName": "Image",
+    "pluralDisplayName": "Images",
+    "fields": [
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "containers",
+        "label": "Containers",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "imageId",
+        "label": "Image ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "docker-volume",
+    "description": "A Docker volume managed by the local or remote Docker daemon.",
+    "supportsCreate": true,
+    "iconKey": "database",
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "driver",
+        "label": "Driver",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mountpoint",
+        "label": "Mountpoint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "volumeName",
+        "label": "Volume Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "docker-network",
+    "description": "A Docker network managed by the local or remote Docker daemon.",
+    "supportsCreate": true,
+    "iconKey": "network",
+    "displayName": "Network",
+    "pluralDisplayName": "Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "driver",
+        "label": "Driver",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subnet",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "internal",
+        "label": "Internal",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

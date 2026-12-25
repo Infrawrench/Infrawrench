@@ -1,0 +1,535 @@
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { trim, endsWith } from "std/str"
+import { dict, includes } from "std/collections"
+import { withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    makeApiConfig,
+    linodeGet,
+    linodeGetAll,
+    trailingId,
+    decodeBase64Text,
+    splitSlashPair
+} from "./api"
+import {
+    listLinodes,
+    listVolumes,
+    listNodeBalancers,
+    listLkeClusters,
+    listLkePools,
+    listBuckets,
+    listDatabases,
+    listFirewalls,
+    listVpcs,
+    listReservedIps,
+    listDomains,
+    listDomainRecords,
+    listImages,
+    listStackScripts,
+    listAccount,
+    listInvoices,
+    mapLinode,
+    mapDatabase
+} from "./listers"
+import { catalogTtlMs, loadPriceCatalog } from "./pricing"
+import { estimateFromCatalog, sizePricing } from "./estimate"
+import { fetchLinodeCostData } from "./cost_data"
+import { fetchCredits } from "./credits"
+import { buildLkeNodeRates } from "./lke_node_rates"
+import {
+    getCreateConfig as getLinodeCreateConfig,
+    createResource as createLinodeResource
+} from "./create"
+import { applyUpdate } from "./update"
+import {
+    deleteResource as deleteLinodeResource,
+    attachResource as attachLinodeResource,
+    invokeAction as invokeLinodeAction,
+    executeCommand as executeLinodeCommand
+} from "./actions"
+import { enrichDetail as enrichLinodeDetail } from "./enrich"
+import {
+    renderDetail as renderLinodeDetail,
+    renderSidebarItem as renderLinodeSidebarItem,
+    dashboardStats
+} from "./render"
+import {
+    defaultMetricsWindowMs,
+    fetchLinodeMetrics,
+    fetchNodeBalancerMetrics,
+    fetchDatabaseMetrics
+} from "./metrics"
+import { verifyLinodeCredentials } from "./preflight"
+import {
+    linodeCiPreflight,
+    linodeCiStart,
+    linodeCiStatus,
+    linodeCiTeardown,
+    linodeCiListTagged
+} from "./ci_executor"
+import {
+    listObjects,
+    uploadObject,
+    makeFolder,
+    deleteObject
+} from "./object_storage"
+
+export func createLinodeClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := trim(creds.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    caCert := creds.text("caCert")
+    http := httpOf(services)
+    cfg := makeApiConfig(token, caCert, "")
+
+    var catalogCached = false
+    var catalogAt = 0
+    var catalogVal = Json {}
+
+    getCatalog := () => {
+        nowMs := now()
+        if catalogCached && (nowMs - catalogAt) <= catalogTtlMs() {
+            return Json { ok: true, catalog: catalogVal }
+        }
+        res := loadPriceCatalog(cfg, http)
+        if !res.flag("ok") { return res }
+        if res.flag("complete") {
+            catalogVal = res.get("catalog")
+            catalogAt = nowMs
+            catalogCached = true
+        }
+        return Json { ok: true, catalog: res.get("catalog") }
+    }
+
+    listByType := (typeId: string, accountId: string) => {
+        if typeId == "linode" { return listLinodes(cfg, http, accountId) }
+        if typeId == "volume" { return listVolumes(cfg, http, accountId) }
+        if typeId == "nodebalancer" { return listNodeBalancers(cfg, http, accountId) }
+        if typeId == "lke-cluster" { return listLkeClusters(cfg, http, accountId) }
+        if typeId == "lke-node-pool" { return listLkePools(cfg, http, accountId) }
+        if typeId == "bucket" { return listBuckets(cfg, http, accountId) }
+        if typeId == "database" { return listDatabases(cfg, http, accountId) }
+        if typeId == "firewall" { return listFirewalls(cfg, http, accountId) }
+        if typeId == "vpc" { return listVpcs(cfg, http, accountId) }
+        if typeId == "reserved-ip" { return listReservedIps(cfg, http, accountId) }
+        if typeId == "domain" { return listDomains(cfg, http, accountId) }
+        if typeId == "domain-record" { return listDomainRecords(cfg, http, accountId) }
+        if typeId == "image" { return listImages(cfg, http, accountId) }
+        if typeId == "stackscript" { return listStackScripts(cfg, http, accountId) }
+        if typeId == "account" { return listAccount(cfg, http, accountId) }
+        if typeId == "invoice" { return listInvoices(cfg, http, accountId) }
+        return Json { ok: false, error: "Linode plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getSingleResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := trailingId(resourceId)
+        if id == "" {
+            return Json { ok: false, error: "Cannot parse resource ID \"" + resourceId + "\"" }
+        }
+        if typeId == "linode" {
+            lRes := linodeGet(cfg, http, "/linode/instances/" + id, Json {}, Json {})
+            if !lRes.flag("ok") { return lRes }
+            fwRes := linodeGetAll(cfg, http, "/linode/instances/" + id + "/firewalls", "data", Json {}, Json {}, false)
+            hasFw := fwRes.flag("ok")
+            var fwIds: string[] = []
+            if hasFw {
+                for fw in fwRes.rows("items") { fwIds.push(fw.text("id")) }
+            }
+            return Json { ok: true, resource: mapLinode(lRes.get("body"), accountId, hasFw, fwIds) }
+        }
+        if typeId == "database" {
+            pair := splitSlashPair(id)
+            engine := pair.text("first")
+            dbId := pair.text("second")
+            dRes := linodeGet(cfg, http, "/databases/" + engine + "/instances/" + dbId, Json {}, Json {})
+            if !dRes.flag("ok") { return dRes }
+            body := dRes.get("body")
+            withEng := body.text("engine") != "" ? body : body.set("engine", jsonValue(engine))
+            return Json { ok: true, resource: mapDatabase(withEng, accountId) }
+        }
+        allRes := listByType(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "Linode plugin: " + typeId + " " + id + " not found" }
+    }
+
+    resolveDatabaseOutput := (id: string, outputKey: string) => {
+        pair := splitSlashPair(id)
+        engine := pair.text("first")
+        dbId := pair.text("second")
+        if outputKey == "caCertificate" {
+            sslRes := linodeGet(cfg, http, "/databases/" + engine + "/instances/" + dbId + "/ssl", Json {}, Json {})
+            if !sslRes.flag("ok") { return sslRes }
+            ca := sslRes.get("body").text("ca_certificate")
+            return Json { ok: true, value: ca != "" ? decodeBase64Text(ca) : "" }
+        }
+        dbRes := linodeGet(cfg, http, "/databases/" + engine + "/instances/" + dbId, Json {}, Json {})
+        if !dbRes.flag("ok") { return dbRes }
+        db := dbRes.get("body")
+        hosts := db.get("hosts")
+        host := hosts.kind() == "object" ? hosts.text("primary") : ""
+        portVal := db.get("port")
+        port := portVal.kind() == "number" && portVal.asNum() > 0 ? "" + portVal.asNum() :
+            (engine == "postgresql" ? "5432" : "3306")
+        dbName := db.text("platform") == "rdbms-legacy" ?
+            (engine == "postgresql" ? "postgres" : "mysql") :
+            "defaultdb"
+        if outputKey == "host" { return Json { ok: true, value: host } }
+        if outputKey == "port" { return Json { ok: true, value: port } }
+        if outputKey == "database" { return Json { ok: true, value: dbName } }
+
+        credRes := linodeGet(cfg, http, "/databases/" + engine + "/instances/" + dbId + "/credentials", Json {}, Json {})
+        if !credRes.flag("ok") { return credRes }
+        credBody := credRes.get("body")
+        user := credBody.text("username")
+        pass := credBody.text("password")
+        if outputKey == "username" { return Json { ok: true, value: user } }
+        if outputKey == "password" { return Json { ok: true, value: pass } }
+        if outputKey == "connectionString" {
+            encUser := encodeUrlComponent(user)
+            encPass := encodeUrlComponent(pass)
+            conn := engine == "postgresql" ?
+                "postgresql://" + encUser + ":" + encPass + "@" + host + ":" + port + "/" + dbName + "?sslmode=require" :
+                "mysql://" + encUser + ":" + encPass + "@" + host + ":" + port + "/" + dbName
+            return Json { ok: true, value: conn }
+        }
+        return Json { ok: false, error: "Linode plugin: unknown database output \"" + outputKey + "\"" }
+    }
+
+    nodeHourlyRates := (clusterId: string) => {
+        cRes := linodeGet(cfg, http, "/lke/clusters/" + clusterId, Json {}, Json {})
+        if !cRes.flag("ok") { return "" }
+        pRes := linodeGetAll(cfg, http, "/lke/clusters/" + clusterId + "/pools", "data", Json {}, Json {}, false)
+        if !pRes.flag("ok") { return "" }
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return "" }
+        return buildLkeNodeRates(cRes.get("body"), pRes.rows("items"), catRes.get("catalog"))
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listByType(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := trailingId(resourceId)
+        if id == "" { return ClientReply.Err("Cannot parse resource ID \"" + resourceId + "\"", 0) }
+
+        if typeId == "database" {
+            dRes := resolveDatabaseOutput(id, outputKey)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Ok(jsonValue(dRes.text("value")))
+        }
+        if typeId == "lke-cluster" {
+            if outputKey == "clusterId" { return ClientReply.Ok(jsonValue(id)) }
+            if outputKey == "kubeconfig" {
+                kRes := linodeGet(cfg, http, "/lke/clusters/" + id + "/kubeconfig", Json {}, Json {})
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                kc := kRes.get("body").text("kubeconfig")
+                return ClientReply.Ok(jsonValue(kc != "" ? decodeBase64Text(kc) : ""))
+            }
+            if outputKey == "apiEndpoint" {
+                eRes := linodeGetAll(cfg, http, "/lke/clusters/" + id + "/api-endpoints", "data", Json {}, Json {}, false)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                eps := eRes.rows("items")
+                return ClientReply.Ok(jsonValue(eps.length > 0 ? eps[0].text("endpoint") : ""))
+            }
+            if outputKey == "nodeHourlyRates" {
+                return ClientReply.Ok(jsonValue(nodeHourlyRates(id)))
+            }
+        }
+        gRes := getSingleResource(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        resource := gRes.get("resource")
+        outputs := resource.get("resolvedOutputs")
+        if outputs.kind() == "object" && outputs.get(outputKey).exists() {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        if endsWith(outputKey, "Id") {
+            return ClientReply.Ok(jsonValue(resource.text("externalId")))
+        }
+        return ClientReply.Err("Linode plugin: cannot resolve output \"" + outputKey + "\" for " + typeId, 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        return ClientReply.Ok(enrichLinodeDetail(cfg, http, getCatalog, resource))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderLinodeDetail(resource, resourceTypes)
+        withMetrics := withDetailMetricsCapability(
+            schema,
+            resourceTypes,
+            resource.text("resourceTypeId"),
+            defaultMetricsWindowMs()
+        )
+        return ClientReply.Ok(withMetrics)
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderLinodeSidebarItem(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(dashboardStats(res.get("resource"))))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        id := trailingId(resourceId)
+        if id == "" { return ClientReply.Err("Cannot parse resource ID \"" + resourceId + "\"", 0) }
+        if typeId == "linode" {
+            return ClientReply.Ok(jsonValue(fetchLinodeMetrics(cfg, http, id, timeRange)))
+        }
+        if typeId == "nodebalancer" {
+            return ClientReply.Ok(jsonValue(fetchNodeBalancerMetrics(cfg, http, id, timeRange)))
+        }
+        if typeId == "database" {
+            pair := splitSlashPair(id)
+            dbId := pair.text("second") != "" ? pair.text("second") : id
+            return ClientReply.Ok(jsonValue(fetchDatabaseMetrics(cfg, http, dbId, timeRange)))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := getLinodeCreateConfig(cfg, http, getCatalog, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := createLinodeResource(cfg, http, typeId, accountId, fields, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        upRes := applyUpdate(cfg, http, typeId, resourceId, fields)
+        if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+        getRes := getSingleResource(typeId, resourceId, accountId)
+        if !getRes.flag("ok") { return ClientReply.Err(getRes.text("error"), getRes.num("status")) }
+        return ClientReply.Ok(getRes.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        res := deleteLinodeResource(cfg, http, typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        res := invokeLinodeAction(cfg, http, typeId, resourceId, actionId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    getCreateSizePricingFn := (typeId: string, request: Json) => {
+        if !includes(["linode", "lke-cluster", "lke-node-pool"], typeId) {
+            return ClientReply.Ok(Json {})
+        }
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return ClientReply.Err(catRes.text("error"), catRes.num("status")) }
+        var sizeIds: string[] = []
+        for s in request.rows("sizes") {
+            sid := s.text("id")
+            if sid != "" { sizeIds.push(sid) }
+        }
+        return ClientReply.Ok(sizePricing(catRes.get("catalog"), request.text("regionId"), sizeIds))
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return ClientReply.Ok(jsonValue(null)) }
+        return ClientReply.Ok(estimateFromCatalog(catRes.get("catalog"), typeId, fields))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchLinodeCostData(cfg, http, getCatalog, costRange, 0)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := fetchCredits(cfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyLinodeCredentials(cfg, http))
+    }
+
+    listStorageObjectsFn := (bucket: string, prefixVal: Json) => {
+        prefix := prefixVal.present() && prefixVal.kind() == "string" ? prefixVal.asText() : ""
+        res := listObjects(cfg, http, bucket, prefix)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("objects")))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        res := attachLinodeResource(cfg, http, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        res := executeLinodeCommand(cfg, http, typeId, resourceId, command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "lke-cluster" || formatId != "kubeconfig" {
+            return ClientReply.Err("Linode plugin: no credential format \"" + formatId + "\" for " + typeId, 0)
+        }
+        id := trailingId(resourceId)
+        if id == "" { return ClientReply.Err("Cannot parse resource ID \"" + resourceId + "\"", 0) }
+        kRes := linodeGet(cfg, http, "/lke/clusters/" + id + "/kubeconfig", Json {}, Json {})
+        if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+        kc := kRes.get("body").text("kubeconfig")
+        if kc == "" {
+            return ClientReply.Err("Linode has not issued a kubeconfig for this cluster yet; try again once it is ready.", 0)
+        }
+        return ClientReply.Ok(Json {
+            content: decodeBase64Text(kc),
+            filename: "lke-" + id + "-kubeconfig.yaml",
+            mimeType: "application/yaml",
+            warning: "This file grants full administrative access to the cluster. Regenerate the kubeconfig from the cluster page if it leaks."
+        })
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := linodeCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := linodeCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := linodeCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := linodeCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := linodeCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        res := uploadObject(cfg, http, bucket, key, file)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := makeFolder(cfg, http, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := deleteObject(cfg, http, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}

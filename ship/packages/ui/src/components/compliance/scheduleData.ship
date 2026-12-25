@@ -1,0 +1,71 @@
+import { words, replace, join, trim } from "std/str"
+import { map, range } from "std/collections"
+import { readJson } from "std/json"
+import { localTimeZone, isoMillis } from "std/time"
+import { parseNumber } from "std/math"
+import { dateText, systemLocale } from "std/intl"
+import { hourLabel } from "../dates"
+import { invalid, strings, textOr } from "../records"
+
+func sendTime(iso: string) string {
+    if iso == "" { return "" }
+    return replace(dateText(isoMillis(iso),"short-time",systemLocale(),"")," at ",", ")
+}
+
+func recipients(s: Json) string {
+    var targets: string[] = []
+    slack := s.rows("slackChannelIds").length
+    teams := s.rows("teamsWebhookIds").length
+    emails := s.rows("emailRecipients").length
+    if slack > 0 { targets.push("" + slack + " Slack channel(s)") }
+    if teams > 0 { targets.push("" + teams + " Teams webhook(s)") }
+    if emails > 0 { targets.push("" + emails + " email(s)") }
+    return "To " + textOr(join(targets,", "),"no destinations")
+}
+
+func schedule(s: Json) Json {
+    results := Json { pending: "Sending…", succeeded: "Delivered", partial: "Partially delivered", failed: "Failed", no_targets: "No live destinations" }
+    status := s.text("lastStatus")
+    when := sendTime(s.text("lastSentAt"))
+    next := s.flag("enabled") ? sendTime(s.text("nextSendAt")) : ""
+    var last = status == "" ? "Not sent yet" : textOr(results.text(status),status)
+    if status != "" && status != "failed" && when != "" { last = last + " · last sent " + when }
+    if next != "" { last = last + " · next " + next }
+    cadence := s.text("cadence") == "quarterly" ? "Quarterly" : "Monthly"
+    label := cadence + ", day " + s.text("sendDayOfMonth") + " at " + hourLabel(s.num("hour")) + " " + s.text("timezone")
+    return s.merge(Json { label, targets: recipients(s), last })
+}
+
+export func schedules(reply: string) string {
+    data := readJson(reply)
+    if data.get("error").present() { return reply }
+    items := map(data.list(),(s: Json) => schedule(s))
+    return Json { items }.encode()
+}
+
+func maxRecipients() number { return 20 }
+
+export func scheduleEditor(input: string) string {
+    data := readJson(input)
+    row := data.get("row")
+    days := map(range(1,32,1),(id: number) => Json { id, label: id == 31 ? "31 (month end)" : "Day " + id })
+    hours := map(range(0,24,1),(id: number) => Json { id, label: hourLabel(id) })
+    fields := Json {
+        frameworkId: textOr(row.text("frameworkId"),data.text("framework")), cadence: textOr(row.text("cadence"),"quarterly"),
+        sendDayOfMonth: row.get("sendDayOfMonth").present() ? row.num("sendDayOfMonth") : 3,
+        hour: row.get("hour").present() ? row.num("hour") : 8, timezone: textOr(row.text("timezone"),textOr(localTimeZone(),"UTC")),
+        slackChannelIds: row.rows("slackChannelIds"), teamsWebhookIds: row.rows("teamsWebhookIds"),
+        emails: join(strings(row.rows("emailRecipients")),", "), enabled: !row.get("enabled").present() || row.flag("enabled")
+    }
+    return Json { limit: maxRecipients(), days, hours, fields }.encode()
+}
+
+export func scheduleBody(raw: string) string {
+    fields := readJson(raw)
+    emailRecipients := words(replace(replace(fields.text("emails"),","," "),";"," "))
+    if emailRecipients.length > maxRecipients() { return invalid("Too many email recipients.") }
+    return fields.dropKey("emails").merge(Json {
+        emailRecipients, sendDayOfMonth: parseNumber(fields.text("sendDayOfMonth")),
+        hour: parseNumber(fields.text("hour")), timezone: textOr(trim(fields.text("timezone")),"UTC")
+    }).encode()
+}

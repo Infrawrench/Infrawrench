@@ -1,0 +1,211 @@
+import { jsonValue } from "std/json"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { includes } from "std/collections"
+import { withoutLentNames } from "@infrawrench/ship-providers/drivers/dial"
+import { findRow } from "./found"
+import { accountPlugin, peerReachable, peerShown, withCredentials, withLinkedCredentials } from "./provider_call"
+import { withOwnHost } from "./ssh_account"
+import { ApiServices } from "./types"
+
+// The provider's client CI uses: a connection's own, or for a resource granted
+// as its peer (a managed cluster as a `kubernetes` connection) the one its
+// credentials lead to.
+
+// What provider_call says when there is nothing to call.
+const GONE = "The account this belongs to is no longer connected."
+const MISSING = "This provider is not installed."
+
+export struct Reached {
+    // The client and its plugin, when there is one.
+    clients: PluginClient[]
+    plugins: Plugin[]
+    credentials: Json
+    // Its credentials lead to this server's end of a tunnel.
+    rewritten: bool
+    // Why CI may not use it, and why it could not be made; both "" when it is
+    // merely gone.
+    refused: string
+    failure: string
+}
+
+func none(refused: string, failure: string) Reached {
+    var clients: PluginClient[] = []
+    var plugins: Plugin[] = []
+    return Reached { clients, plugins, credentials: Json {}, rewritten: false, refused, failure }
+}
+
+func take(into: Reached, plugin: Plugin, client: PluginClient, credentials: Json) ClientReply {
+    into.plugins.push(plugin)
+    into.clients.push(client)
+    into.credentials = credentials
+    said := credentials.encode()
+    into.rewritten = withoutLentNames(said) != said
+    return ClientReply.Void
+}
+
+func settled(got: Reached, reply: ClientReply) Reached {
+    if replyOk(reply) || got.clients.length > 0 { return got }
+    why := replyError(reply)
+    return includes([GONE, MISSING], why) ? none("", "") : none("", withoutLentNames(why))
+}
+
+export func accountClient(services: ApiServices, orgId: string, accountId: string) Reached {
+    got := none("", "")
+    reply := withCredentials(withOwnHost(services, orgId, accountId), orgId, accountId, (plugin: Plugin, client: PluginClient, credentials: Json) => take(got, plugin, client, credentials))
+    return settled(got, reply)
+}
+
+// One of the things only some providers can do.
+export func can(got: Reached, name: string) bool {
+    if got.clients.length == 0 { return false }
+    client := got.clients[0]
+    if client.capabilities == null { return false }
+    capabilities := client.capabilities
+    return capabilities.has(name)
+}
+
+export func perform(got: Reached, name: string, args: Json[]) ClientReply {
+    missing := ClientReply.Err("The connection can no longer do that.", 0)
+    if !can(got, name) { return missing }
+    client := got.clients[0]
+    if client.capabilities == null { return missing }
+    capabilities := client.capabilities
+    call := capabilities.getOr(name, (_args: Json[]) => missing)
+    return match call(args) {
+        ClientReply.Err(message, status) => ClientReply.Err(withoutLentNames(message), status),
+        other => other,
+    }
+}
+
+func plainText(value: Json) string { return value.kind() == "string" ? value.asText() : value.encode() }
+
+// Why a resource cannot be used as this peer, or "".
+func unavailableAs(declared: Json, fields: Json) string {
+    gate := declared.get("availableWhen")
+    if !gate.present() { return "" }
+    value := fields.get(gate.text("fieldKey"))
+    return value.present() && plainText(value) == gate.text("equals") ? "" : gate.text("reason")
+}
+
+func throughTunnelOf(services: ApiServices, accountId: string) bool {
+    return findRow(services.db, "SELECT id FROM ssh_tunnel_configs WHERE account_id = $1 LIMIT 1", [jsonValue(accountId)]).row.present()
+}
+
+// Why credentials that lead to this server's end of a tunnel are not lent.
+export func tunnelRefusal(services: ApiServices, accountId: string, got: Reached) string {
+    if !got.rewritten { return "" }
+    return throughTunnelOf(services, accountId)
+        ? "Infrawrench reaches its connection through an SSH tunnel of its own, which a job cannot use; lend it to jobs that can reach it directly, or connect it without the tunnel"
+        : "Infrawrench reaches its connection through a local endpoint of its own, which a job cannot use"
+}
+
+func linkFor(plugin: Plugin, typeId: string, peerId: string) Json {
+    for t in plugin.resourceTypes {
+        if t.text("id") != typeId { continue }
+        for link in t.rows("peerIntegrations") { if link.text("pluginId") == peerId && link.get("ci").present() { return link } }
+    }
+    return jsonValue(null)
+}
+
+// What CI reads instead of what the peer's own pages do.
+func forCi(link: Json) Json {
+    own := link.get("ci").rows("credentialMappings")
+    var keys: string[] = []
+    for m in own { keys.push(m.text("credentialKey")) }
+    var mappings: Json[] = []
+    for m in link.rows("credentialMappings") { if !includes(keys, m.text("credentialKey")) { mappings.push(m) } }
+    for m in own { mappings.push(m) }
+    return link.set("credentialMappings", jsonValue(mappings))
+}
+
+// `resource` is {id, accountId, typeId}. `use` is "lend", "run" or "teardown":
+// taking down what was started refuses nothing it can avoid refusing.
+export func peerClient(services: ApiServices, orgId: string, resource: Json, peerId: string, use: string) Reached {
+    accountId := resource.text("accountId")
+    typeId := resource.text("typeId")
+    parent := accountClient(services, orgId, accountId)
+    if parent.clients.length == 0 { return parent }
+    plugin := parent.plugins[0]
+    client := parent.clients[0]
+    // The account's own plugin is not a peer of its resources.
+    if plugin.manifest.text("id") == peerId { return none("", "") }
+    link := linkFor(plugin, typeId, peerId)
+    if !link.present() { return none("it is no longer offered to CI as `" + peerId + "`", "") }
+    if use != "teardown" {
+        get := client.getResource
+        there := get(typeId, resource.text("id"), accountId)
+        if !replyOk(there) || !replyJson(there).present() { return none("its provider no longer lists it", "") }
+        why := unavailableAs(link.get("ci"), replyJson(there).get("fields"))
+        if why != "" { return none(why, "") }
+    }
+    got := none("", "")
+    reply := withLinkedCredentials(services, client, accountId, typeId, resource.text("id"), forCi(link), (peer: Plugin, made: PluginClient, credentials: Json) => take(got, peer, made, credentials))
+    settledOn := settled(got, reply)
+    if settledOn.clients.length > 0 && use != "teardown" {
+        tunnelled := tunnelRefusal(services, accountId, settledOn)
+        if tunnelled != "" { return none(tunnelled, "") }
+    }
+    return settledOn
+}
+
+func kept(from_: Json, keys: string[]) Json {
+    var out = Json {}
+    for key in keys { if from_.get(key).exists() && from_.get(key).kind() != "null" { out = out.set(key, from_.get(key)) } }
+    return out
+}
+
+// What a plugin can run for CI, or null.
+export func executorInfo(manifest: Json) Json {
+    given := manifest.get("ciExecutor")
+    if !given.present() { return jsonValue(null) }
+    var kinds: Json[] = []
+    for k in given.rows("kinds") {
+        var one = Json { kind: k.text("kind"), label: k.text("label"), defaults: k.get("defaults").kind() == "object" ? k.get("defaults") : Json {} }
+        one = one.merge(kept(k, ["typicalStartSeconds", "minimumBillingSeconds"]))
+        if k.flag("gpus") { one = one.set("gpus", jsonValue(true)) }
+        kinds.push(one.merge(kept(k, ["machineSuggestions", "regionLabel"])))
+    }
+    return Json { kinds, helpLink: given.get("helpLink").present() ? given.get("helpLink") : jsonValue(null) }
+}
+
+// What a plugin lends a job, or null.
+export func credentialInfo(manifest: Json) Json {
+    given := manifest.get("ciCredential")
+    return given.present() ? Json { description: given.text("description"), shortLived: given.flag("shortLived"), namespaces: given.flag("namespaces") } : jsonValue(null)
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+// What a resource can be used as by CI. `resource` is {pluginId, typeId, fields}.
+export func peerOptions(services: ApiServices, resource: Json) Json[] {
+    var out: Json[] = []
+    var seen: string[] = []
+    fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+    links := match accountPlugin(services, resource.text("pluginId")) {
+        plugin: Plugin => linksOf(plugin, resource.text("typeId")),
+        _ => out,
+    }
+    for link in links {
+        peerId := link.text("pluginId")
+        if !peerShown(link, fields) || !link.get("ci").present() || includes(seen, peerId) { continue }
+        manifest := match accountPlugin(services, peerId) { peer: Plugin => peer.manifest, _ => Json {}, }
+        credential := credentialInfo(manifest)
+        executor := executorInfo(manifest)
+        if !credential.present() && !executor.present() { continue }
+        seen.push(peerId)
+        declared := link.get("ci")
+        out.push(Json {
+            pluginId: peerId, pluginName: manifest.text("displayName"), credential, executor,
+            lends: declared.text("lends"), reach: declared.text("reach"), lifetime: declared.text("lifetime"),
+            unavailable: orNull(unavailableAs(declared, fields)),
+            unreachable: link.get("unreachableWhen").present() && !peerReachable(link, fields) ? link.get("unreachableWhen").get("title") : jsonValue(null)
+        })
+    }
+    return out
+}
+
+func linksOf(plugin: Plugin, typeId: string) Json[] {
+    var none_: Json[] = []
+    for t in plugin.resourceTypes { if t.text("id") == typeId { return t.rows("peerIntegrations") } }
+    return none_
+}

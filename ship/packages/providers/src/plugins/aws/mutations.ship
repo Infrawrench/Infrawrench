@@ -1,0 +1,1770 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, stripPrefix
+} from "std/str"
+import { trunc, finite, min } from "std/math"
+import { now, sleep } from "std/time"
+import { utf8, fromBase64 } from "std/bytes"
+import { randomBytesHex } from "std/crypto"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    typedListS3Objects,
+    typedUploadS3Object,
+    typedMakeS3Folder,
+    typedDeleteS3Object,
+    typedGetS3BucketPolicy,
+    typedPutS3BucketPolicy
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { xmlList, xmlEscape } from "./xml"
+import {
+    credsFor,
+    ec2Call,
+    ec2QueryCall,
+    queryPostCall,
+    jsonCall,
+    restJsonCall,
+    jsonGetCall,
+    fetchSigned,
+    hostForService
+} from "./transport"
+
+const CLOUDFRONT_ALIAS_HOSTED_ZONE_ID = "Z2FDTNDATAQYW2"
+
+const POLICY_LAMBDA_BASIC_EXEC = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+const POLICY_STEP_FUNCTIONS_BASIC_EXEC = "arn:aws:iam::aws:policy/service-role/AWSStepFunctionsBasicExecutionRole"
+const POLICY_CODEBUILD_DEV_ACCESS = "arn:aws:iam::aws:policy/AWSCodeBuildDeveloperAccess"
+const POLICY_ECS_TASK_EXEC = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+const POLICY_EKS_CLUSTER = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
+const POLICY_EKS_WORKER_NODE = "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+const POLICY_EKS_CNI = "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
+const POLICY_ECR_READ_ONLY = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+const POLICY_SAGEMAKER_FULL_ACCESS = "arn:aws:iam::aws:policy/AmazonSageMakerFullAccess"
+
+func unwrapResource(gRes: Json) Json {
+    if gRes.get("ok").kind() == "boolean" {
+        if !gRes.flag("ok") { return gRes }
+        if gRes.get("resource").kind() == "object" {
+            return Json { ok: true, resource: gRes.get("resource") }
+        }
+        if gRes.get("data").kind() == "object" {
+            return Json { ok: true, resource: gRes.get("data") }
+        }
+        return Json { ok: true, resource: gRes }
+    }
+    if gRes.kind() == "object" && (gRes.get("fields").kind() == "object" || gRes.text("id") != "" || gRes.text("externalId") != "") {
+        return Json { ok: true, resource: gRes }
+    }
+    return Json { ok: false, error: "AWS plugin: failed to load resource" }
+}
+
+func numFromJsonOr(val: Json, fallback: number) number {
+    if !val.exists() || !val.present() { return fallback }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : fallback
+    }
+    raw := trim(val.asText())
+    if raw == "" { return fallback }
+    parsed := readJson(raw)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed.asNum()
+    }
+    return fallback
+}
+
+func intField(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.exists() || !val.present() {
+        return Json { ok: true, hasValue: false, value: 0 }
+    }
+    if val.kind() == "number" {
+        n := val.asNum()
+        if !finite(n) {
+            return Json { ok: false, error: key + " must be a number" }
+        }
+        return Json { ok: true, hasValue: true, value: trunc(n) }
+    }
+    raw := trim(val.asText())
+    if raw == "" {
+        return Json { ok: true, hasValue: false, value: 0 }
+    }
+    parsed := readJson(raw)
+    if parsed.kind() != "number" || !finite(parsed.asNum()) {
+        return Json { ok: false, error: key + " must be a number" }
+    }
+    return Json { ok: true, hasValue: true, value: trunc(parsed.asNum()) }
+}
+
+func checkBounds(key: string, fieldRes: Json, minVal: number, maxVal: number, hasMax: bool) Json {
+    if !fieldRes.flag("ok") { return fieldRes }
+    if !fieldRes.flag("hasValue") { return Json { ok: true } }
+    v := fieldRes.num("value")
+    if v < minVal || (hasMax && v > maxVal) {
+        msg := !hasMax ? (key + " must be at least " + minVal) : (key + " must be between " + minVal + " and " + maxVal)
+        return Json { ok: false, error: msg }
+    }
+    return Json { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Update handlers (update-handlers.ts)
+// ---------------------------------------------------------------------------
+
+func buildLambdaConfigurationUpdate(fields: Json) Json {
+    var body = Json {}
+    memRes := intField(fields, "memorySize")
+    memChk := checkBounds("memorySize", memRes, 128, 32768, true)
+    if !memChk.flag("ok") { return memChk }
+    if memRes.flag("hasValue") {
+        body = body.set("MemorySize", jsonValue(memRes.num("value")))
+    }
+
+    toRes := intField(fields, "timeout")
+    toChk := checkBounds("timeout", toRes, 1, 900, true)
+    if !toChk.flag("ok") { return toChk }
+    if toRes.flag("hasValue") {
+        body = body.set("Timeout", jsonValue(toRes.num("value")))
+    }
+
+    tmpRes := intField(fields, "ephemeralStorageMb")
+    tmpChk := checkBounds("ephemeralStorageMb", tmpRes, 512, 10240, true)
+    if !tmpChk.flag("ok") { return tmpChk }
+    if tmpRes.flag("hasValue") {
+        body = body.set("EphemeralStorage", Json { Size: tmpRes.num("value") })
+    }
+
+    rt := fields.text("runtime")
+    if rt != "" {
+        body = body.set("Runtime", jsonValue(rt))
+    }
+
+    logFmt := fields.text("logFormat")
+    appLevel := fields.text("applicationLogLevel")
+    sysLevel := fields.text("systemLogLevel")
+    if logFmt == "Text" {
+        body = body.set("LoggingConfig", Json { LogFormat: "Text" })
+    } else if logFmt == "JSON" || appLevel != "" || sysLevel != "" {
+        var logCfg = Json { LogFormat: "JSON" }
+        if appLevel != "" {
+            logCfg = logCfg.set("ApplicationLogLevel", jsonValue(appLevel))
+        }
+        if sysLevel != "" {
+            logCfg = logCfg.set("SystemLogLevel", jsonValue(sysLevel))
+        }
+        body = body.set("LoggingConfig", logCfg)
+    }
+
+    return Json { ok: true, body }
+}
+
+export func updateLambdaFunction(creds: Json, http: HttpHostServices, name: string, fields: Json) Json {
+    built := buildLambdaConfigurationUpdate(fields)
+    if !built.flag("ok") { return built }
+    body := built.get("body")
+    if body.keys().length == 0 {
+        return Json { ok: true, data: Json {} }
+    }
+    path := "/2015-03-31/functions/" + encodeUrlComponent(name) + "/configuration"
+    return restJsonCall(creds, http, "lambda", path, body, "PUT")
+}
+
+export func buildServerlessCacheModifyParams(name: string, fields: Json, currentFields: Json) Json {
+    var params = Json { ServerlessCacheName: name }
+    descVal := fields.get("description")
+    if descVal.exists() && descVal.kind() != "null" {
+        params = params.set("Description", jsonValue(descVal.asText()))
+    }
+
+    storageRes := intField(fields, "maxDataStorageGb")
+    storageChk := checkBounds("maxDataStorageGb", storageRes, 0, 0, false)
+    if !storageChk.flag("ok") { return storageChk }
+
+    ecpuRes := intField(fields, "maxEcpuPerSecond")
+    ecpuChk := checkBounds("maxEcpuPerSecond", ecpuRes, 0, 0, false)
+    if !ecpuChk.flag("ok") { return ecpuChk }
+
+    if storageRes.flag("hasValue") || ecpuRes.flag("hasValue") {
+        s := storageRes.flag("hasValue") ? storageRes.num("value") : numFromJsonOr(currentFields.get("maxDataStorageGb"), 0)
+        e := ecpuRes.flag("hasValue") ? ecpuRes.num("value") : numFromJsonOr(currentFields.get("maxEcpuPerSecond"), 0)
+        if s > 0 {
+            params = params.set("CacheUsageLimits.DataStorage.Maximum", jsonValue("" + s))
+            params = params.set("CacheUsageLimits.DataStorage.Unit", jsonValue("GB"))
+        }
+        if e > 0 {
+            params = params.set("CacheUsageLimits.ECPUPerSecond.Maximum", jsonValue("" + e))
+        }
+    }
+
+    retRes := intField(fields, "snapshotRetentionLimit")
+    retChk := checkBounds("snapshotRetentionLimit", retRes, 0, 35, true)
+    if !retChk.flag("ok") { return retChk }
+    if retRes.flag("hasValue") {
+        params = params.set("SnapshotRetentionLimit", jsonValue("" + retRes.num("value")))
+    }
+
+    dailySnap := fields.text("dailySnapshotTime")
+    if dailySnap != "" {
+        params = params.set("DailySnapshotTime", jsonValue(dailySnap))
+    }
+
+    return Json { ok: true, params }
+}
+
+export func modifyServerlessCache(creds: Json, http: HttpHostServices, params: Json) Json {
+    var effParams = params
+    if params.get("ok").kind() == "boolean" {
+        if !params.flag("ok") { return params }
+        if params.get("params").kind() == "object" {
+            effParams = params.get("params")
+        }
+    }
+    res := queryPostCall(creds, http, "elasticache", "ModifyServerlessCache", "2015-02-02", effParams)
+    return res.flag("ok") ? Json { ok: true } : res
+}
+
+func buildKmsKeyUpdate(keyId: string, fields: Json) Json[] {
+    var calls: Json[] = []
+    descVal := fields.get("description")
+    if descVal.exists() && descVal.kind() != "null" {
+        calls.push(Json {
+            target: "TrentService.UpdateKeyDescription",
+            body: Json { KeyId: keyId, Description: descVal.asText() }
+        })
+    }
+    rot := fields.text("rotationEnabled")
+    if rot == "true" || rot == "false" {
+        target := rot == "true" ? "TrentService.EnableKeyRotation" : "TrentService.DisableKeyRotation"
+        calls.push(Json {
+            target,
+            body: Json { KeyId: keyId }
+        })
+    }
+    return calls
+}
+
+export func updateKmsKey(creds: Json, http: HttpHostServices, keyId: string, fields: Json) Json {
+    calls := buildKmsKeyUpdate(keyId, fields)
+    for callSpec in calls {
+        res := jsonCall(creds, http, "kms", callSpec.text("target"), callSpec.get("body"))
+        if !res.flag("ok") { return res }
+    }
+    return Json { ok: true }
+}
+
+export func updateTransferServer(creds: Json, http: HttpHostServices, serverId: string, fields: Json) Json {
+    policy := fields.text("securityPolicy")
+    if policy == "" { return Json { ok: true } }
+    res := jsonCall(creds, http, "transfer", "TransferService.UpdateServer", Json {
+        ServerId: serverId,
+        SecurityPolicyName: policy
+    })
+    return res.flag("ok") ? Json { ok: true } : res
+}
+
+func buildApiGatewayDomainPatch(fields: Json, currentFields: Json) Json[] {
+    policy := fields.text("securityPolicy")
+    if policy == "" { return [] }
+    var ops: Json[] = [Json { op: "replace", path: "/securityPolicy", value: policy }]
+    if startsWith(policy, "SecurityPolicy_") && currentFields.text("endpointAccessMode") == "" {
+        ops.push(Json { op: "replace", path: "/endpointAccessMode", value: "BASIC" })
+    }
+    return ops
+}
+
+export func updateApiGatewayDomain(creds: Json, http: HttpHostServices, fields: Json, currentFields: Json) Json {
+    patchOps := buildApiGatewayDomainPatch(fields, currentFields)
+    if patchOps.length == 0 { return Json { ok: true } }
+    domainName := currentFields.text("domainName")
+    if domainName == "" {
+        return Json { ok: false, error: "Cannot determine the domain name" }
+    }
+    domainNameId := currentFields.text("domainNameId")
+    query := domainNameId != "" ? "?domainNameId=" + encodeUrlComponent(domainNameId) : ""
+    path := "/domainnames/" + encodeUrlComponent(domainName) + query
+    res := restJsonCall(creds, http, "apigateway", path, Json { patchOperations: jsonValue(patchOps) }, "PATCH")
+    return res.flag("ok") ? Json { ok: true } : res
+}
+
+// ---------------------------------------------------------------------------
+// Delete handlers (delete-handlers.ts)
+// ---------------------------------------------------------------------------
+
+func deleteEksClusterWithNodeGroups(creds: Json, http: HttpHostServices, clusterName: string) Json {
+    host := hostForService(creds, "eks")
+    encoded := encodeUrlComponent(clusterName)
+
+    var nodegroups: string[] = []
+    listRes := jsonGetCall(creds, http, "eks", "/clusters/" + encoded + "/node-groups")
+    if listRes.flag("ok") {
+        for ng in listRes.get("data").rows("nodegroups") {
+            ngName := ng.asText()
+            if ngName != "" { nodegroups.push(ngName) }
+        }
+    }
+
+    for ng in nodegroups {
+        fetchSigned(creds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/clusters/" + encoded + "/node-groups/" + encodeUrlComponent(ng),
+            headers: Json { Host: host },
+            service: "eks"
+        })
+    }
+
+    if nodegroups.length == 0 {
+        delRes := fetchSigned(creds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/clusters/" + encoded,
+            headers: Json { Host: host },
+            service: "eks"
+        })
+        return delRes.flag("ok") ? Json { ok: true } : delRes
+    }
+
+    spawn (() => {
+        deadline := now() + 1800000
+        for now() < deadline {
+            sleep(30000)
+            pollRes := jsonGetCall(creds, http, "eks", "/clusters/" + encoded + "/node-groups")
+            if !pollRes.flag("ok") { break }
+            if pollRes.get("data").rows("nodegroups").length == 0 { break }
+        }
+        fetchSigned(creds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/clusters/" + encoded,
+            headers: Json { Host: host },
+            service: "eks"
+        })
+    })()
+
+    return Json { ok: true }
+}
+
+export func deleteAwsResource(
+    creds: Json,
+    http: HttpHostServices,
+    getResourceFn: (t: string, r: string, a: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    gRes := unwrapResource(getResourceFn(typeId, resourceId, accountId))
+    if !gRes.flag("ok") { return gRes }
+    resource := gRes.get("resource")
+    externalId := resource.text("externalId")
+    resFields := resource.get("fields")
+    resOutputs := resource.get("resolvedOutputs")
+    region := resFields.text("region") != "" ? resFields.text("region") : creds.text("region")
+    rCreds := credsFor(creds, region)
+
+    if typeId == "ec2-instance" {
+        res := ec2Call(rCreds, http, "TerminateInstances", Json { "InstanceId.1": externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "ebs-volume" {
+        res := ec2Call(rCreds, http, "DeleteVolume", Json { VolumeId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "vpc" {
+        res := ec2Call(rCreds, http, "DeleteVpc", Json { VpcId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "subnet" {
+        res := ec2Call(rCreds, http, "DeleteSubnet", Json { SubnetId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "security-group" {
+        res := ec2Call(rCreds, http, "DeleteSecurityGroup", Json { GroupId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "nat-gateway" {
+        res := ec2Call(rCreds, http, "DeleteNatGateway", Json { NatGatewayId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "elastic-ip" {
+        res := ec2Call(rCreds, http, "ReleaseAddress", Json { AllocationId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "s3-bucket" {
+        res := jsonCall(rCreds, http, "s3", "AmazonS3.DeleteBucket", Json { Bucket: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "lambda-function" {
+        getRes := jsonGetCall(rCreds, http, "lambda", "/2015-03-31/functions/" + encodeUrlComponent(externalId))
+        if !getRes.flag("ok") { return getRes }
+        host := hostForService(rCreds, "lambda")
+        delRes := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/2015-03-31/functions/" + encodeUrlComponent(externalId),
+            headers: Json { Host: host },
+            service: "lambda"
+        })
+        return delRes.flag("ok") ? Json { ok: true } : delRes
+    }
+    if typeId == "sqs-queue" {
+        queueUrl := resFields.text("queueUrl")
+        res := jsonCall(rCreds, http, "sqs", "AmazonSQS.DeleteQueue", Json { QueueUrl: queueUrl })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "sns-topic" {
+        topicArn := resFields.text("topicArn")
+        res := jsonCall(rCreds, http, "sns", "SNS.DeleteTopic", Json { TopicArn: topicArn })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "dynamodb-table" {
+        res := jsonCall(rCreds, http, "dynamodb", "DynamoDB_20120810.DeleteTable", Json { TableName: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "secrets-manager-secret" {
+        res := jsonCall(rCreds, http, "secretsmanager", "secretsmanager.DeleteSecret", Json {
+            SecretId: externalId,
+            ForceDeleteWithoutRecovery: true
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "ecr-repository" {
+        res := jsonCall(rCreds, http, "ecr", "AmazonEC2ContainerRegistry_V20150921.DeleteRepository", Json {
+            repositoryName: externalId,
+            force: true
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "cloudformation-stack" {
+        res := jsonCall(rCreds, http, "cloudformation", "CloudFormation.DeleteStack", Json { StackName: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "ssm-parameter" {
+        res := jsonCall(rCreds, http, "ssm", "AmazonSSM.DeleteParameter", Json { Name: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "cloudwatch-alarm" {
+        res := queryPostCall(rCreds, http, "monitoring", "DeleteAlarms", "2010-08-01", Json {
+            "AlarmNames.member.1": externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "cloudwatch-log-group" {
+        res := jsonCall(rCreds, http, "logs", "Logs_20140328.DeleteLogGroup", Json { logGroupName: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "internet-gateway" {
+        res := ec2Call(rCreds, http, "DeleteInternetGateway", Json { InternetGatewayId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "cloudtrail-trail" {
+        res := jsonCall(rCreds, http, "cloudtrail", "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.DeleteTrail", Json {
+            Name: externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "sagemaker-endpoint" {
+        res := jsonCall(rCreds, http, "sagemaker", "SageMaker.DeleteEndpoint", Json { EndpointName: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "ecs-service" {
+        parts := split(externalId, "/")
+        cluster := parts.length > 0 ? parts[0] : ""
+        service := parts.length > 1 ? parts[1] : ""
+        res := jsonCall(rCreds, http, "ecs", "AmazonEC2ContainerServiceV20141113.DeleteService", Json {
+            cluster,
+            service,
+            force: true
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "elasticache-cluster" {
+        res := queryPostCall(rCreds, http, "elasticache", "DeleteCacheCluster", "2015-02-02", Json {
+            CacheClusterId: externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "elasticache-serverless-cache" {
+        res := queryPostCall(rCreds, http, "elasticache", "DeleteServerlessCache", "2015-02-02", Json {
+            ServerlessCacheName: externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "rds-instance" {
+        res := queryPostCall(rCreds, http, "rds", "DeleteDBInstance", "2014-10-31", Json {
+            DBInstanceIdentifier: externalId,
+            SkipFinalSnapshot: "true",
+            DeleteAutomatedBackups: "true"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "rds-cluster" {
+        res := queryPostCall(rCreds, http, "rds", "DeleteDBCluster", "2014-10-31", Json {
+            DBClusterIdentifier: externalId,
+            SkipFinalSnapshot: "true"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "redshift-cluster" {
+        res := ec2QueryCall(rCreds, http, "redshift", "DeleteCluster", "2012-12-01", Json {
+            ClusterIdentifier: externalId,
+            SkipFinalClusterSnapshot: "true"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "opensearch-domain" {
+        host := hostForService(rCreds, "es")
+        res := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/2021-01-01/opensearch/domain/" + encodeUrlComponent(externalId),
+            headers: Json { Host: host },
+            service: "es"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "route53-hosted-zone" {
+        host := hostForService(rCreds, "route53")
+        res := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/2013-04-01/hostedzone/" + externalId,
+            headers: Json { Host: host },
+            service: "route53",
+            region: "us-east-1"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "route53-record-set" {
+        parts := split(externalId, ":")
+        zoneId := parts.length > 0 ? parts[0] : ""
+        recordName := parts.length > 1 ? parts[1] : ""
+        recordType := parts.length > 2 ? parts[2] : ""
+        ttl := numFromJsonOr(resFields.get("ttl"), 300)
+        valuesStr := resFields.text("values")
+        var recXml = ""
+        for v in split(valuesStr, ", ") {
+            if v != "" {
+                recXml = recXml + "<ResourceRecord><Value>" + v + "</Value></ResourceRecord>"
+            }
+        }
+        xmlBody := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">" +
+            "<ChangeBatch><Changes><Change>" +
+            "<Action>DELETE</Action>" +
+            "<ResourceRecordSet>" +
+            "<Name>" + recordName + "</Name>" +
+            "<Type>" + recordType + "</Type>" +
+            "<TTL>" + ttl + "</TTL>" +
+            "<ResourceRecords>" + recXml + "</ResourceRecords>" +
+            "</ResourceRecordSet>" +
+            "</Change></Changes></ChangeBatch>" +
+            "</ChangeResourceRecordSetsRequest>"
+        host := hostForService(rCreds, "route53")
+        res := fetchSigned(rCreds, http, Json {
+            method: "POST",
+            url: "https://" + host + "/2013-04-01/hostedzone/" + zoneId + "/rrset",
+            headers: Json { Host: host, "Content-Type": "application/xml" },
+            body: xmlBody,
+            service: "route53",
+            region: "us-east-1"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "alb" {
+        albArn := resOutputs.text("loadBalancerArn")
+        res := ec2QueryCall(rCreds, http, "elasticloadbalancing", "DeleteLoadBalancer", "2015-12-01", Json {
+            LoadBalancerArn: albArn
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "classic-elb" {
+        res := ec2QueryCall(rCreds, http, "elasticloadbalancing", "DeleteLoadBalancer", "2012-06-01", Json {
+            LoadBalancerName: externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "target-group" {
+        tgArn := resOutputs.text("targetGroupArn")
+        res := ec2QueryCall(rCreds, http, "elasticloadbalancing", "DeleteTargetGroup", "2015-12-01", Json {
+            TargetGroupArn: tgArn
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "auto-scaling-group" {
+        res := ec2QueryCall(rCreds, http, "autoscaling", "DeleteAutoScalingGroup", "2011-01-01", Json {
+            AutoScalingGroupName: externalId,
+            ForceDelete: "true"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "step-function" {
+        smArn := resOutputs.text("stateMachineArn")
+        res := jsonCall(rCreds, http, "states", "AWSStepFunctions.DeleteStateMachine", Json {
+            stateMachineArn: smArn
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "eventbridge-rule" {
+        res := jsonCall(rCreds, http, "events", "AWSEvents.DeleteRule", Json {
+            Name: externalId,
+            Force: true
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "kinesis-stream" {
+        res := jsonCall(rCreds, http, "kinesis", "Kinesis_20131202.DeleteStream", Json {
+            StreamName: externalId,
+            EnforceConsumerDeletion: true
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "efs-file-system" {
+        host := hostForService(rCreds, "elasticfilesystem")
+        res := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/2015-02-01/file-systems/" + encodeUrlComponent(externalId),
+            headers: Json { Host: host },
+            service: "elasticfilesystem"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "api-gateway" {
+        host := hostForService(rCreds, "apigateway")
+        res := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/v2/apis/" + encodeUrlComponent(externalId),
+            headers: Json { Host: host },
+            service: "apigateway"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "apprunner-service" {
+        serviceArn := resOutputs.text("serviceArn")
+        res := jsonCall(rCreds, http, "apprunner", "AppRunner.DeleteService", Json {
+            ServiceArn: serviceArn
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "codebuild-project" {
+        res := jsonCall(rCreds, http, "codebuild", "CodeBuild_20161006.DeleteProject", Json { name: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "codepipeline-pipeline" {
+        res := jsonCall(rCreds, http, "codepipeline", "CodePipeline_20150709.DeletePipeline", Json { name: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "batch-job-queue" {
+        updRes := jsonCall(rCreds, http, "batch", "AWSBatch.UpdateJobQueue", Json {
+            jobQueue: externalId,
+            state: "DISABLED"
+        })
+        if !updRes.flag("ok") { return updRes }
+        delRes := jsonCall(rCreds, http, "batch", "AWSBatch.DeleteJobQueue", Json { jobQueue: externalId })
+        return delRes.flag("ok") ? Json { ok: true } : delRes
+    }
+    if typeId == "msk-cluster" {
+        clusterArn := resOutputs.text("clusterArn")
+        host := hostForService(rCreds, "kafka")
+        res := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/v1/clusters/" + encodeUrlComponent(clusterArn),
+            headers: Json { Host: host },
+            service: "kafka"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "neptune-cluster" {
+        res := queryPostCall(rCreds, http, "neptune", "DeleteDBCluster", "2014-10-31", Json {
+            DBClusterIdentifier: externalId,
+            SkipFinalSnapshot: "true"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "documentdb-cluster" {
+        res := queryPostCall(rCreds, http, "rds", "DeleteDBCluster", "2014-10-31", Json {
+            DBClusterIdentifier: externalId,
+            SkipFinalSnapshot: "true"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "mq-broker" {
+        host := hostForService(rCreds, "mq")
+        res := fetchSigned(rCreds, http, Json {
+            method: "DELETE",
+            url: "https://" + host + "/v1/brokers/" + encodeUrlComponent(externalId),
+            headers: Json { Host: host },
+            service: "mq"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "glue-database" {
+        res := jsonCall(rCreds, http, "glue", "AWSGlue.DeleteDatabase", Json { Name: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "iam-user" {
+        res := queryPostCall(rCreds, http, "iam", "DeleteUser", "2010-05-08", Json { UserName: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "iam-role" {
+        res := queryPostCall(rCreds, http, "iam", "DeleteRole", "2010-05-08", Json { RoleName: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "acm-certificate" {
+        res := jsonCall(rCreds, http, "acm", "CertificateManager.DeleteCertificate", Json {
+            CertificateArn: externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "kms-key" {
+        res := jsonCall(rCreds, http, "kms", "TrentService.ScheduleKeyDeletion", Json {
+            KeyId: externalId,
+            PendingWindowInDays: 30
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "ec2-key-pair" {
+        res := ec2Call(rCreds, http, "DeleteKeyPair", Json { KeyPairId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "iam-server-certificate" {
+        res := queryPostCall(rCreds, http, "iam", "DeleteServerCertificate", "2010-05-08", Json {
+            ServerCertificateName: externalId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "transfer-server" {
+        res := jsonCall(rCreds, http, "transfer", "TransferService.DeleteServer", Json { ServerId: externalId })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+    if typeId == "waf-web-acl" {
+        webAclId := resOutputs.text("webAclId")
+        wafDetail := jsonCall(rCreds, http, "wafv2", "AWSWAF_20190729.GetWebACL", Json {
+            Name: externalId,
+            Scope: "REGIONAL",
+            Id: webAclId
+        })
+        if !wafDetail.flag("ok") { return wafDetail }
+        lockToken := wafDetail.get("data").text("LockToken")
+        delRes := jsonCall(rCreds, http, "wafv2", "AWSWAF_20190729.DeleteWebACL", Json {
+            Name: externalId,
+            Scope: "REGIONAL",
+            Id: webAclId,
+            LockToken: lockToken
+        })
+        return delRes.flag("ok") ? Json { ok: true } : delRes
+    }
+    if typeId == "eks-cluster" {
+        return deleteEksClusterWithNodeGroups(rCreds, http, externalId)
+    }
+
+    return Json { ok: false, error: "AWS plugin: deleteResource not supported for type \"" + typeId + "\"" }
+}
+
+// ---------------------------------------------------------------------------
+// Attach handlers (attach-handlers.ts)
+// ---------------------------------------------------------------------------
+
+func checkVpcMatch(source: Json, target: Json, sourceLabel: string, targetLabel: string) Json {
+    sourceVpcId := source.get("fields").text("vpcId")
+    targetVpcId := target.get("fields").text("vpcId")
+    if sourceVpcId != "" && targetVpcId != "" && sourceVpcId != targetVpcId {
+        return Json {
+            ok: false,
+            error: sourceLabel + " VPC " + sourceVpcId + " does not match " + targetLabel + " VPC " + targetVpcId + "."
+        }
+    }
+    return Json { ok: true }
+}
+
+func upsertDefaultRoute(creds: Json, http: HttpHostServices, routeTableId: string, targetKey: string, targetId: string) Json {
+    params := Json {
+        RouteTableId: routeTableId,
+        DestinationCidrBlock: "0.0.0.0/0"
+    }.set(targetKey, jsonValue(targetId))
+    res := ec2Call(creds, http, "CreateRoute", params)
+    if res.flag("ok") { return Json { ok: true } }
+    errText := res.text("code") + " " + res.text("error")
+    if !testPattern("RouteAlreadyExists|InvalidRoute\\.Duplicate", "i", errText) {
+        return res
+    }
+    repRes := ec2Call(creds, http, "ReplaceRoute", params)
+    return repRes.flag("ok") ? Json { ok: true } : repRes
+}
+
+func upsertRoute53Alias(
+    creds: Json,
+    http: HttpHostServices,
+    hostedZoneId: string,
+    recordName: string,
+    recordType: string,
+    aliasHostedZoneId: string,
+    aliasDnsName: string
+) Json {
+    host := hostForService(creds, "route53")
+    url := "https://" + host + "/2013-04-01/hostedzone/" + hostedZoneId + "/rrset"
+    bodyXml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+        "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">" +
+        "<ChangeBatch><Changes><Change>" +
+        "<Action>UPSERT</Action>" +
+        "<ResourceRecordSet>" +
+        "<Name>" + xmlEscape(recordName) + "</Name>" +
+        "<Type>" + xmlEscape(recordType) + "</Type>" +
+        "<AliasTarget>" +
+        "<HostedZoneId>" + xmlEscape(aliasHostedZoneId) + "</HostedZoneId>" +
+        "<DNSName>" + xmlEscape(aliasDnsName) + "</DNSName>" +
+        "<EvaluateTargetHealth>false</EvaluateTargetHealth>" +
+        "</AliasTarget>" +
+        "</ResourceRecordSet>" +
+        "</Change></Changes></ChangeBatch>" +
+        "</ChangeResourceRecordSetsRequest>"
+    res := fetchSigned(creds, http, Json {
+        method: "POST",
+        url,
+        headers: Json { Host: host, "Content-Type": "application/xml" },
+        body: bodyXml,
+        service: "route53",
+        region: "us-east-1"
+    })
+    return res.flag("ok") ? Json { ok: true } : res
+}
+
+export func attachAwsResource(
+    creds: Json,
+    http: HttpHostServices,
+    getResourceFn: (t: string, r: string, a: string) => Json,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string,
+    accountId: string
+) Json {
+    if sourceTypeId == "elastic-ip" && targetTypeId == "ec2-instance" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        ipRes := sRes.get("resource")
+        instRes := tRes.get("resource")
+        allocationId := ipRes.get("fields").text("allocationId") != "" ? ipRes.get("fields").text("allocationId") : ipRes.get("resolvedOutputs").text("allocationId")
+        instanceId := instRes.get("fields").text("instanceId") != "" ? instRes.get("fields").text("instanceId") : instRes.get("resolvedOutputs").text("instanceId")
+        if allocationId == "" || instanceId == "" {
+            return Json { ok: false, error: "Cannot determine AllocationId or InstanceId for attachment" }
+        }
+        region := instRes.get("fields").text("region") != "" ? instRes.get("fields").text("region") : creds.text("region")
+        res := ec2Call(credsFor(creds, region), http, "AssociateAddress", Json {
+            AllocationId: allocationId,
+            InstanceId: instanceId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "elastic-ip" && targetTypeId == "subnet" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        ipRes := sRes.get("resource")
+        subRes := tRes.get("resource")
+        allocationId := ipRes.get("fields").text("allocationId") != "" ? ipRes.get("fields").text("allocationId") : ipRes.get("resolvedOutputs").text("allocationId")
+        subnetId := subRes.get("fields").text("subnetId") != "" ? subRes.get("fields").text("subnetId") : subRes.text("externalId")
+        if allocationId == "" || subnetId == "" {
+            return Json { ok: false, error: "Cannot determine AllocationId or SubnetId for NAT gateway creation" }
+        }
+        if ipRes.get("fields").text("associationId") != "" {
+            return Json {
+                ok: false,
+                error: "Elastic IP is already associated; disassociate it before creating a NAT gateway."
+            }
+        }
+        var region = subRes.get("fields").text("region")
+        if region == "" { region = ipRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        res := ec2Call(credsFor(creds, region), http, "CreateNatGateway", Json {
+            AllocationId: allocationId,
+            SubnetId: subnetId,
+            ConnectivityType: "public"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "ebs-volume" && targetTypeId == "ec2-instance" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        volRes := sRes.get("resource")
+        instRes := tRes.get("resource")
+        volumeId := volRes.get("fields").text("volumeId") != "" ? volRes.get("fields").text("volumeId") : volRes.text("externalId")
+        instanceId := instRes.get("fields").text("instanceId") != "" ? instRes.get("fields").text("instanceId") : instRes.text("externalId")
+        volumeAz := volRes.get("fields").text("availabilityZone")
+        instanceAz := instRes.get("fields").text("availabilityZone")
+        if volumeId == "" || instanceId == "" {
+            return Json { ok: false, error: "Cannot determine VolumeId or InstanceId for attachment" }
+        }
+        if volumeAz != "" && instanceAz != "" && volumeAz != instanceAz {
+            return Json {
+                ok: false,
+                error: "Volume AZ " + volumeAz + " does not match instance AZ " + instanceAz + " (EBS volumes must be in the same AZ as the instance)."
+            }
+        }
+        region := instRes.get("fields").text("region") != "" ? instRes.get("fields").text("region") : creds.text("region")
+        res := ec2Call(credsFor(creds, region), http, "AttachVolume", Json {
+            VolumeId: volumeId,
+            InstanceId: instanceId,
+            Device: "/dev/sdf"
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "security-group" && targetTypeId == "ec2-instance" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        sgRes := sRes.get("resource")
+        instRes := tRes.get("resource")
+        sgId := sgRes.get("fields").text("groupId") != "" ? sgRes.get("fields").text("groupId") : sgRes.text("externalId")
+        instanceId := instRes.get("fields").text("instanceId") != "" ? instRes.get("fields").text("instanceId") : instRes.text("externalId")
+        if sgId == "" || instanceId == "" {
+            return Json { ok: false, error: "Cannot determine security group or instance id for attachment" }
+        }
+        region := instRes.get("fields").text("region") != "" ? instRes.get("fields").text("region") : creds.text("region")
+        rCreds := credsFor(creds, region)
+        descRes := ec2Call(rCreds, http, "DescribeInstances", Json { "InstanceId.1": instanceId })
+        if !descRes.flag("ok") { return descRes }
+        reservations := xmlList(descRes.get("data"), "reservationSet", "item")
+        insts := reservations.length > 0 ? xmlList(reservations[0], "instancesSet", "item") : []
+        currentGroups := insts.length > 0 ? xmlList(insts[0], "groupSet", "item") : []
+        var current: string[] = []
+        for g in currentGroups {
+            gid := g.text("groupId")
+            if gid != "" { current.push(gid) }
+        }
+        if includes(current, sgId) { return Json { ok: true } }
+        current.push(sgId)
+        var params = Json { InstanceId: instanceId }
+        var idx = 0
+        for idx < current.length {
+            params = params.set("GroupId." + (idx + 1), jsonValue(current[idx]))
+            idx = idx + 1
+        }
+        modRes := ec2Call(rCreds, http, "ModifyInstanceAttribute", params)
+        return modRes.flag("ok") ? Json { ok: true } : modRes
+    }
+
+    if sourceTypeId == "target-group" && targetTypeId == "ec2-instance" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        tgRes := sRes.get("resource")
+        instRes := tRes.get("resource")
+        var targetGroupArn = tgRes.get("fields").text("targetGroupArn")
+        if targetGroupArn == "" { targetGroupArn = tgRes.get("resolvedOutputs").text("targetGroupArn") }
+        if targetGroupArn == "" { targetGroupArn = tgRes.text("externalId") }
+        instanceId := instRes.get("fields").text("instanceId") != "" ? instRes.get("fields").text("instanceId") : instRes.text("externalId")
+        if targetGroupArn == "" || instanceId == "" {
+            return Json { ok: false, error: "Cannot determine TargetGroupArn or InstanceId for target registration" }
+        }
+        targetType := tgRes.get("fields").text("targetType") != "" ? tgRes.get("fields").text("targetType") : "instance"
+        if targetType != "" && targetType != "instance" {
+            return Json { ok: false, error: "Target group target type " + targetType + " cannot register EC2 instances" }
+        }
+        targetVpcId := tgRes.get("fields").text("vpcId")
+        instanceVpcId := instRes.get("fields").text("vpcId")
+        if targetVpcId != "" && instanceVpcId != "" && targetVpcId != instanceVpcId {
+            return Json {
+                ok: false,
+                error: "Target group VPC " + targetVpcId + " does not match instance VPC " + instanceVpcId + "."
+            }
+        }
+        var region = instRes.get("fields").text("region")
+        if region == "" { region = tgRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        res := ec2QueryCall(credsFor(creds, region), http, "elasticloadbalancing", "RegisterTargets", "2015-12-01", Json {
+            TargetGroupArn: targetGroupArn,
+            "Targets.member.1.Id": instanceId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "internet-gateway" && targetTypeId == "vpc" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        gwRes := sRes.get("resource")
+        vpcRes := tRes.get("resource")
+        gatewayId := gwRes.get("fields").text("internetGatewayId") != "" ? gwRes.get("fields").text("internetGatewayId") : gwRes.text("externalId")
+        vpcId := vpcRes.get("fields").text("vpcId") != "" ? vpcRes.get("fields").text("vpcId") : vpcRes.text("externalId")
+        if gatewayId == "" || vpcId == "" {
+            return Json { ok: false, error: "Cannot determine InternetGatewayId or VpcId for attachment" }
+        }
+        if gwRes.get("fields").text("vpcId") == vpcId { return Json { ok: true } }
+        var region = vpcRes.get("fields").text("region")
+        if region == "" { region = gwRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        res := ec2Call(credsFor(creds, region), http, "AttachInternetGateway", Json {
+            InternetGatewayId: gatewayId,
+            VpcId: vpcId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "route-table" && targetTypeId == "subnet" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        rtRes := sRes.get("resource")
+        subRes := tRes.get("resource")
+        routeTableId := rtRes.get("fields").text("routeTableId") != "" ? rtRes.get("fields").text("routeTableId") : rtRes.text("externalId")
+        subnetId := subRes.get("fields").text("subnetId") != "" ? subRes.get("fields").text("subnetId") : subRes.text("externalId")
+        if routeTableId == "" || subnetId == "" {
+            return Json { ok: false, error: "Cannot determine RouteTableId or SubnetId for association" }
+        }
+        vpcChk := checkVpcMatch(rtRes, subRes, "Route table", "subnet")
+        if !vpcChk.flag("ok") { return vpcChk }
+        var region = subRes.get("fields").text("region")
+        if region == "" { region = rtRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        res := ec2Call(credsFor(creds, region), http, "AssociateRouteTable", Json {
+            RouteTableId: routeTableId,
+            SubnetId: subnetId
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "internet-gateway" && targetTypeId == "route-table" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        gwRes := sRes.get("resource")
+        rtRes := tRes.get("resource")
+        gatewayId := gwRes.get("fields").text("internetGatewayId") != "" ? gwRes.get("fields").text("internetGatewayId") : gwRes.text("externalId")
+        routeTableId := rtRes.get("fields").text("routeTableId") != "" ? rtRes.get("fields").text("routeTableId") : rtRes.text("externalId")
+        if gatewayId == "" || routeTableId == "" {
+            return Json { ok: false, error: "Cannot determine InternetGatewayId or RouteTableId for route creation" }
+        }
+        vpcChk := checkVpcMatch(gwRes, rtRes, "Internet gateway", "route table")
+        if !vpcChk.flag("ok") { return vpcChk }
+        var region = rtRes.get("fields").text("region")
+        if region == "" { region = gwRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        return upsertDefaultRoute(credsFor(creds, region), http, routeTableId, "GatewayId", gatewayId)
+    }
+
+    if sourceTypeId == "nat-gateway" && targetTypeId == "route-table" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        gwRes := sRes.get("resource")
+        rtRes := tRes.get("resource")
+        gatewayId := gwRes.get("fields").text("natGatewayId") != "" ? gwRes.get("fields").text("natGatewayId") : gwRes.text("externalId")
+        routeTableId := rtRes.get("fields").text("routeTableId") != "" ? rtRes.get("fields").text("routeTableId") : rtRes.text("externalId")
+        if gatewayId == "" || routeTableId == "" {
+            return Json { ok: false, error: "Cannot determine NatGatewayId or RouteTableId for route creation" }
+        }
+        vpcChk := checkVpcMatch(gwRes, rtRes, "NAT gateway", "route table")
+        if !vpcChk.flag("ok") { return vpcChk }
+        var region = rtRes.get("fields").text("region")
+        if region == "" { region = gwRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        return upsertDefaultRoute(credsFor(creds, region), http, routeTableId, "NatGatewayId", gatewayId)
+    }
+
+    if sourceTypeId == "auto-scaling-group" && targetTypeId == "target-group" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        asgRes := sRes.get("resource")
+        tgRes := tRes.get("resource")
+        asgName := asgRes.get("fields").text("name") != "" ? asgRes.get("fields").text("name") : asgRes.text("externalId")
+        var targetGroupArn = tgRes.get("resolvedOutputs").text("targetGroupArn")
+        if targetGroupArn == "" { targetGroupArn = tgRes.get("fields").text("targetGroupArn") }
+        if targetGroupArn == "" { targetGroupArn = tgRes.text("externalId") }
+        if asgName == "" || targetGroupArn == "" {
+            return Json { ok: false, error: "Cannot determine AutoScalingGroupName or TargetGroupARN for attachment" }
+        }
+        var region = asgRes.get("fields").text("region")
+        if region == "" { region = tgRes.get("fields").text("region") }
+        if region == "" { region = creds.text("region") }
+        res := ec2QueryCall(credsFor(creds, region), http, "autoscaling", "AttachLoadBalancerTargetGroups", "2011-01-01", Json {
+            AutoScalingGroupName: asgName,
+            "TargetGroupARNs.member.1": targetGroupArn
+        })
+        return res.flag("ok") ? Json { ok: true } : res
+    }
+
+    if sourceTypeId == "route53-record-set" && targetTypeId == "alb" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        recRes := sRes.get("resource")
+        lbRes := tRes.get("resource")
+        hostedZoneId := recRes.get("fields").text("hostedZoneId")
+        recordName := recRes.get("fields").text("name")
+        recordType := recRes.get("fields").text("type") != "" ? recRes.get("fields").text("type") : "A"
+        lbDnsName := lbRes.get("resolvedOutputs").text("dnsName")
+        lbZoneId := lbRes.get("resolvedOutputs").text("canonicalHostedZoneId")
+        if hostedZoneId == "" || recordName == "" || lbDnsName == "" || lbZoneId == "" {
+            return Json { ok: false, error: "Cannot determine Route53 record or load balancer alias target" }
+        }
+        if recordType != "A" && recordType != "AAAA" {
+            return Json {
+                ok: false,
+                error: "Route53 alias records to load balancers must be A or AAAA, got " + recordType
+            }
+        }
+        return upsertRoute53Alias(creds, http, hostedZoneId, recordName, recordType, lbZoneId, lbDnsName)
+    }
+
+    if sourceTypeId == "route53-record-set" && targetTypeId == "cloudfront-distribution" {
+        sRes := unwrapResource(getResourceFn(sourceTypeId, sourceResourceId, accountId))
+        if !sRes.flag("ok") { return sRes }
+        tRes := unwrapResource(getResourceFn(targetTypeId, targetResourceId, accountId))
+        if !tRes.flag("ok") { return tRes }
+        recRes := sRes.get("resource")
+        distRes := tRes.get("resource")
+        hostedZoneId := recRes.get("fields").text("hostedZoneId")
+        recordName := recRes.get("fields").text("name")
+        recordType := recRes.get("fields").text("type") != "" ? recRes.get("fields").text("type") : "A"
+        distDomain := distRes.get("fields").text("domainName")
+        if hostedZoneId == "" || recordName == "" || distDomain == "" {
+            return Json { ok: false, error: "Cannot determine Route53 record or CloudFront alias target" }
+        }
+        if recordType != "A" && recordType != "AAAA" {
+            return Json {
+                ok: false,
+                error: "Route53 alias records to CloudFront distributions must be A or AAAA, got " + recordType
+            }
+        }
+        return upsertRoute53Alias(
+            creds,
+            http,
+            hostedZoneId,
+            recordName,
+            recordType,
+            CLOUDFRONT_ALIAS_HOSTED_ZONE_ID,
+            distDomain
+        )
+    }
+
+    return Json {
+        ok: false,
+        error: "AWS plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Field actions & IAM role generator (field-actions.ts, iam-role-generator.ts)
+// ---------------------------------------------------------------------------
+
+func generateServiceRole(
+    creds: Json,
+    http: HttpHostServices,
+    principalService: string,
+    managedPolicyArns: string[],
+    namePrefix: string,
+    description: string
+) Json {
+    suffix := substring(randomBytesHex(4), 0, 6)
+    rawName := namePrefix + suffix
+    roleName := substring(rawName, 0, min(len(rawName), 64))
+    policyDoc := Json {
+        Version: "2012-10-17",
+        Statement: [
+            Json {
+                Effect: "Allow",
+                Principal: Json { Service: principalService },
+                Action: "sts:AssumeRole"
+            }
+        ]
+    }.encode()
+
+    var createParams = Json {
+        RoleName: roleName,
+        AssumeRolePolicyDocument: policyDoc
+    }
+    if description != "" {
+        createParams = createParams.set("Description", jsonValue(description))
+    }
+
+    createRes := queryPostCall(creds, http, "iam", "CreateRole", "2010-05-08", createParams)
+    if !createRes.flag("ok") { return createRes }
+    roleArn := createRes.get("data").get("CreateRoleResult").get("Role").text("Arn")
+    if roleArn == "" {
+        return Json { ok: false, error: "IAM CreateRole did not return an Arn" }
+    }
+
+    for arn in managedPolicyArns {
+        attRes := queryPostCall(creds, http, "iam", "AttachRolePolicy", "2010-05-08", Json {
+            RoleName: roleName,
+            PolicyArn: arn
+        })
+        if !attRes.flag("ok") { return attRes }
+    }
+
+    sleep(8000)
+
+    return Json {
+        ok: true,
+        value: roleArn,
+        option: Json { id: roleArn, label: roleName }
+    }
+}
+
+export func executeAwsFieldAction(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    fieldKey: string,
+    actionId: string,
+    fields: Json,
+    actionFields: Json
+) Json {
+    if typeId == "lambda-function" && fieldKey == "role" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "lambda.amazonaws.com",
+            [POLICY_LAMBDA_BASIC_EXEC],
+            "infrawrench-lambda-exec-",
+            "Lambda execution role created by Infrawrench"
+        )
+    }
+    if typeId == "step-function" && fieldKey == "roleArn" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "states.amazonaws.com",
+            [POLICY_STEP_FUNCTIONS_BASIC_EXEC],
+            "infrawrench-states-",
+            "Step Functions state-machine role created by Infrawrench"
+        )
+    }
+    if typeId == "codebuild-project" && fieldKey == "serviceRole" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "codebuild.amazonaws.com",
+            [POLICY_CODEBUILD_DEV_ACCESS],
+            "infrawrench-codebuild-",
+            "CodeBuild service role created by Infrawrench"
+        )
+    }
+    if typeId == "ecs-service" && fieldKey == "taskRoleArn" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "ecs-tasks.amazonaws.com",
+            [POLICY_ECS_TASK_EXEC],
+            "infrawrench-ecs-task-",
+            "ECS task execution role created by Infrawrench"
+        )
+    }
+    if typeId == "eks-cluster" && fieldKey == "roleArn" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "eks.amazonaws.com",
+            [POLICY_EKS_CLUSTER],
+            "infrawrench-eks-cluster-",
+            "EKS cluster role created by Infrawrench"
+        )
+    }
+    if typeId == "eks-cluster" && fieldKey == "nodeRoleArn" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "ec2.amazonaws.com",
+            [POLICY_EKS_WORKER_NODE, POLICY_EKS_CNI, POLICY_ECR_READ_ONLY],
+            "infrawrench-eks-node-",
+            "EKS managed node group role created by Infrawrench"
+        )
+    }
+    if typeId == "sagemaker-endpoint" && fieldKey == "roleArn" && actionId == "generate-role" {
+        return generateServiceRole(
+            creds,
+            http,
+            "sagemaker.amazonaws.com",
+            [POLICY_SAGEMAKER_FULL_ACCESS],
+            "infrawrench-sagemaker-",
+            "SageMaker execution role created by Infrawrench"
+        )
+    }
+    if typeId == "ec2-instance" && fieldKey == "securityGroup" && actionId == "create-sg" {
+        region := fields.text("region") != "" ? fields.text("region") : creds.text("region")
+        rCreds := credsFor(creds, region)
+        sgName := trim(actionFields.text("sgName")) != "" ? trim(actionFields.text("sgName")) : ("infrawrench-sg-" + now())
+        sgDesc := trim(actionFields.text("sgDescription")) != "" ? trim(actionFields.text("sgDescription")) : "Created by Infrawrench"
+        cidr := trim(actionFields.text("sgSourceCidr")) != "" ? trim(actionFields.text("sgSourceCidr")) : "0.0.0.0/0"
+
+        var vpcId = trim(fields.text("network"))
+        if vpcId == "" {
+            vpcsRes := ec2Call(rCreds, http, "DescribeVpcs", Json {
+                "Filter.1.Name": "is-default",
+                "Filter.1.Value": "true"
+            })
+            if !vpcsRes.flag("ok") { return vpcsRes }
+            vpcItems := xmlList(vpcsRes.get("data"), "vpcSet", "item")
+            vpcId = vpcItems.length > 0 ? vpcItems[0].text("vpcId") : ""
+            if vpcId == "" {
+                return Json {
+                    ok: false,
+                    error: "No VPC selected and no default VPC found in this region. Pick a VPC above first, or create one in the AWS console."
+                }
+            }
+        }
+
+        created := ec2Call(rCreds, http, "CreateSecurityGroup", Json {
+            GroupName: sgName,
+            GroupDescription: sgDesc,
+            VpcId: vpcId
+        })
+        if !created.flag("ok") { return created }
+        groupId := created.get("data").text("groupId")
+        if groupId == "" {
+            return Json { ok: false, error: "CreateSecurityGroup returned no groupId" }
+        }
+
+        var ports: Json[] = []
+        if actionFields.text("sgAllowSsh") == "true" {
+            ports.push(Json { fromPort: 22, toPort: 22, label: "SSH" })
+        }
+        if actionFields.text("sgAllowHttp") == "true" {
+            ports.push(Json { fromPort: 80, toPort: 80, label: "HTTP" })
+        }
+        if actionFields.text("sgAllowHttps") == "true" {
+            ports.push(Json { fromPort: 443, toPort: 443, label: "HTTPS" })
+        }
+        if ports.length > 0 {
+            var params = Json { GroupId: groupId }
+            var idx = 0
+            for idx < ports.length {
+                p := ports[idx]
+                n := idx + 1
+                params = params.set("IpPermissions." + n + ".IpProtocol", jsonValue("tcp"))
+                params = params.set("IpPermissions." + n + ".FromPort", jsonValue("" + p.num("fromPort")))
+                params = params.set("IpPermissions." + n + ".ToPort", jsonValue("" + p.num("toPort")))
+                params = params.set("IpPermissions." + n + ".IpRanges.1.CidrIp", jsonValue(cidr))
+                params = params.set("IpPermissions." + n + ".IpRanges.1.Description", jsonValue(p.text("label") + " from " + cidr + " (Infrawrench)"))
+                idx = idx + 1
+            }
+            authRes := ec2Call(rCreds, http, "AuthorizeSecurityGroupIngress", params)
+            if !authRes.flag("ok") { return authRes }
+        }
+
+        return Json {
+            ok: true,
+            value: groupId,
+            option: Json { id: groupId, label: sgName + " (" + groupId + ")" }
+        }
+    }
+
+    return Json {
+        ok: false,
+        error: "AWS plugin: no field action registered for " + typeId + "." + fieldKey + " / " + actionId
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publish handlers (publish-handlers.ts)
+// ---------------------------------------------------------------------------
+
+func regionForResource(creds: Json, resource: Json) string {
+    r := resource.get("fields").text("region")
+    return r != "" ? r : creds.text("region")
+}
+
+func extraString(payload: Json, key: string) string {
+    extras := payload.get("extras")
+    if extras.kind() != "object" { return "" }
+    v := extras.get(key)
+    return v.kind() == "string" ? v.asText() : ""
+}
+
+func extraMap(payload: Json, key: string) Json {
+    extras := payload.get("extras")
+    if extras.kind() != "object" { return Json {} }
+    v := extras.get(key)
+    return v.kind() == "object" ? v : Json {}
+}
+
+export func publishSqs(creds: Json, http: HttpHostServices, resource: Json, payload: Json) Json {
+    queueUrl := resource.get("fields").text("queueUrl")
+    if queueUrl == "" {
+        return Json { ok: false, error: "Missing queueUrl on SQS resource." }
+    }
+    delayRaw := trim(extraString(payload, "delaySeconds"))
+    messageGroupId := extraString(payload, "messageGroupId")
+    attributes := extraMap(payload, "attributes")
+
+    var body = Json {
+        QueueUrl: queueUrl,
+        MessageBody: payload.text("body")
+    }
+    if delayRaw != "" {
+        parsedDelay := readJson(delayRaw)
+        if parsedDelay.kind() == "number" {
+            body = body.set("DelaySeconds", parsedDelay)
+        }
+    }
+    if trim(messageGroupId) != "" {
+        body = body.set("MessageGroupId", jsonValue(messageGroupId))
+    }
+    if attributes.keys().length > 0 {
+        var msgAttrs = Json {}
+        for k in attributes.keys() {
+            if trim(k) == "" { continue }
+            msgAttrs = msgAttrs.set(k, Json { DataType: "String", StringValue: attributes.text(k) })
+        }
+        body = body.set("MessageAttributes", msgAttrs)
+    }
+
+    res := jsonCall(
+        credsFor(creds, regionForResource(creds, resource)),
+        http,
+        "sqs",
+        "AmazonSQS.SendMessage",
+        body
+    )
+    if !res.flag("ok") { return res }
+    msgId := res.get("data").text("MessageId")
+    var out = Json {
+        ok: true,
+        summary: msgId != "" ? "Sent, MessageId " + msgId : "Sent."
+    }
+    if msgId != "" { out = out.set("id", jsonValue(msgId)) }
+    return out
+}
+
+export func publishSns(creds: Json, http: HttpHostServices, resource: Json, payload: Json) Json {
+    topicArn := resource.get("fields").text("topicArn")
+    if topicArn == "" {
+        return Json { ok: false, error: "Missing topicArn on SNS resource." }
+    }
+    subject := extraString(payload, "subject")
+    attributes := extraMap(payload, "attributes")
+
+    var params = Json {
+        TopicArn: topicArn,
+        Message: payload.text("body")
+    }
+    if trim(subject) != "" {
+        params = params.set("Subject", jsonValue(subject))
+    }
+    var idx = 1
+    for k in attributes.keys() {
+        if trim(k) == "" { continue }
+        params = params.set("MessageAttributes.entry." + idx + ".Name", jsonValue(k))
+        params = params.set("MessageAttributes.entry." + idx + ".Value.DataType", jsonValue("String"))
+        params = params.set("MessageAttributes.entry." + idx + ".Value.StringValue", jsonValue(attributes.text(k)))
+        idx = idx + 1
+    }
+
+    res := queryPostCall(
+        credsFor(creds, regionForResource(creds, resource)),
+        http,
+        "sns",
+        "Publish",
+        "2010-03-31",
+        params
+    )
+    if !res.flag("ok") { return res }
+    msgId := res.get("data").get("PublishResult").text("MessageId")
+    var out = Json {
+        ok: true,
+        summary: msgId != "" ? "Published, MessageId " + msgId : "Published."
+    }
+    if msgId != "" { out = out.set("id", jsonValue(msgId)) }
+    return out
+}
+
+export func publishKinesis(creds: Json, http: HttpHostServices, resource: Json, payload: Json) Json {
+    streamName := resource.get("fields").text("streamName") != "" ? resource.get("fields").text("streamName") : resource.text("externalId")
+    if streamName == "" {
+        return Json { ok: false, error: "Missing streamName on Kinesis resource." }
+    }
+    partitionKey := extraString(payload, "partitionKey")
+    if trim(partitionKey) == "" {
+        return Json { ok: false, error: "Partition key is required." }
+    }
+    b64 := utf8(payload.text("body")).base64()
+    res := jsonCall(
+        credsFor(creds, regionForResource(creds, resource)),
+        http,
+        "kinesis",
+        "Kinesis_20131202.PutRecord",
+        Json {
+            StreamName: streamName,
+            Data: b64,
+            PartitionKey: partitionKey
+        }
+    )
+    if !res.flag("ok") { return res }
+    seqNum := res.get("data").text("SequenceNumber")
+    shardId := res.get("data").text("ShardId")
+    shardLabel := shardId != "" ? shardId : "?"
+    var out = Json {
+        ok: true,
+        summary: seqNum != "" ? "Put record, shard " + shardLabel + " seq " + seqNum : "Record put."
+    }
+    if seqNum != "" { out = out.set("id", jsonValue(seqNum)) }
+    return out
+}
+
+export func publishEventBridge(creds: Json, http: HttpHostServices, resource: Json, payload: Json) Json {
+    evObj := payload.get("event")
+    var srcName = extraString(payload, "source")
+    if srcName == "" { srcName = evObj.text("source") }
+    var detailType = extraString(payload, "detailType")
+    if detailType == "" { detailType = evObj.text("type") }
+    var eventBusName = extraString(payload, "eventBusName")
+    if eventBusName == "" { eventBusName = resource.get("fields").text("eventBusName") }
+    if eventBusName == "" { eventBusName = "default" }
+    if trim(srcName) == "" {
+        return Json { ok: false, error: "Event source is required." }
+    }
+    if trim(detailType) == "" {
+        return Json { ok: false, error: "Detail type is required." }
+    }
+
+    entry := Json {
+        Source: srcName,
+        DetailType: detailType,
+        Detail: payload.text("body"),
+        EventBusName: eventBusName
+    }
+    res := jsonCall(
+        credsFor(creds, regionForResource(creds, resource)),
+        http,
+        "events",
+        "AWSEvents.PutEvents",
+        Json { Entries: [entry] }
+    )
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    entries := data.rows("Entries")
+    if data.num("FailedEntryCount") > 0 {
+        first := entries.length > 0 ? entries[0] : Json {}
+        errCode := first.text("ErrorCode") != "" ? first.text("ErrorCode") : "unknown"
+        errMsg := first.text("ErrorMessage") != "" ? first.text("ErrorMessage") : "no detail"
+        return Json {
+            ok: false,
+            error: "EventBridge rejected the event: " + errCode + ": " + errMsg
+        }
+    }
+    evId := entries.length > 0 ? entries[0].text("EventId") : ""
+    var out = Json {
+        ok: true,
+        summary: evId != "" ? "Sent, EventId " + evId : "Event sent."
+    }
+    if evId != "" { out = out.set("id", jsonValue(evId)) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Resolve outputs (resolve-output.ts)
+// ---------------------------------------------------------------------------
+
+export func resolveAwsOutput(
+    creds: Json,
+    http: HttpHostServices,
+    getResourceFn: (t: string, r: string, a: string) => Json,
+    exportCredFn: (t: string, r: string, a: string, fmt: string) => Json,
+    typeId: string,
+    resourceId: string,
+    outputKey: string,
+    accountId: string
+) Json {
+    if typeId == "acm-certificate" && (outputKey == "dnsRecords" || outputKey == "domainValidationStatus") {
+        gRes := unwrapResource(getResourceFn(typeId, resourceId, accountId))
+        if !gRes.flag("ok") { return gRes }
+        resource := gRes.get("resource")
+        externalId := resource.text("externalId")
+        if externalId == "" { return Json { ok: true, value: "" } }
+        region := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : creds.text("region")
+        detailRes := jsonCall(
+            credsFor(creds, region),
+            http,
+            "acm",
+            "CertificateManager.DescribeCertificate",
+            Json { CertificateArn: externalId }
+        )
+        if !detailRes.flag("ok") { return Json { ok: true, value: "" } }
+        cert := detailRes.get("data").get("Certificate")
+        if cert.kind() != "object" { return Json { ok: true, value: "" } }
+        dvos := cert.rows("DomainValidationOptions")
+        if dvos.length == 0 { return Json { ok: true, value: "" } }
+        if outputKey == "dnsRecords" {
+            var records: string[] = []
+            for dvo in dvos {
+                rr := dvo.get("ResourceRecord")
+                if rr.kind() != "object" { continue }
+                rrName := rr.text("Name")
+                if rrName == "" { continue }
+                rrType := rr.text("Type") != "" ? rr.text("Type") : "CNAME"
+                rrVal := rr.text("Value")
+                records.push(rrType + " " + rrName + " -> " + rrVal)
+            }
+            return Json { ok: true, value: join(records, "\n") }
+        }
+        var statuses: string[] = []
+        for dvo in dvos {
+            statuses.push(dvo.text("DomainName") + " (" + dvo.text("ValidationMethod") + "): " + dvo.text("ValidationStatus"))
+        }
+        return Json { ok: true, value: join(statuses, "\n") }
+    }
+
+    if typeId == "iam-user" && outputKey == "accessKey" {
+        expRes := exportCredFn(typeId, resourceId, accountId, "access-key")
+        if expRes.get("ok").kind() == "boolean" && !expRes.flag("ok") {
+            return expRes
+        }
+        var content = ""
+        if expRes.get("credential").kind() == "object" {
+            content = expRes.get("credential").text("content")
+        } else if expRes.get("data").kind() == "object" {
+            content = expRes.get("data").text("content")
+        } else {
+            content = expRes.text("content")
+        }
+        return Json { ok: true, value: content }
+    }
+
+    if typeId == "msk-cluster" && outputKey == "bootstrapBrokers" {
+        gRes := unwrapResource(getResourceFn(typeId, resourceId, accountId))
+        if !gRes.flag("ok") { return gRes }
+        resource := gRes.get("resource")
+        arn := resource.get("resolvedOutputs").text("clusterArn")
+        if arn == "" { return Json { ok: true, value: "" } }
+        region := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : creds.text("region")
+        detailRes := jsonGetCall(
+            credsFor(creds, region),
+            http,
+            "kafka",
+            "/v1/clusters/" + encodeUrlComponent(arn) + "/bootstrap-brokers"
+        )
+        if !detailRes.flag("ok") { return Json { ok: true, value: "" } }
+        d := detailRes.get("data")
+        var broker = d.text("BootstrapBrokerStringSaslScram")
+        if broker == "" { broker = d.text("BootstrapBrokerStringPublicSaslScram") }
+        if broker == "" { broker = d.text("BootstrapBrokerStringTls") }
+        if broker == "" { broker = d.text("BootstrapBrokerString") }
+        if broker == "" { broker = d.text("BootstrapBrokerStringSaslIam") }
+        if broker == "" { broker = d.text("BootstrapBrokerStringPublicSaslIam") }
+        return Json { ok: true, value: broker }
+    }
+
+    if typeId == "ecr-repository" && (outputKey == "serverUrl" || outputKey == "username" || outputKey == "password" || outputKey == "dockerConfigJson") {
+        if outputKey == "username" {
+            return Json { ok: true, value: "AWS" }
+        }
+        gRes := unwrapResource(getResourceFn(typeId, resourceId, accountId))
+        if !gRes.flag("ok") { return gRes }
+        resource := gRes.get("resource")
+        repoUri := resource.get("resolvedOutputs").text("repositoryUri")
+        uriParts := split(repoUri, "/")
+        serverFromUri := uriParts.length > 0 ? uriParts[0] : ""
+        if outputKey == "serverUrl" {
+            return Json { ok: true, value: serverFromUri }
+        }
+        region := resource.get("fields").text("region") != "" ? resource.get("fields").text("region") : creds.text("region")
+        authRes := jsonCall(
+            credsFor(creds, region),
+            http,
+            "ecr",
+            "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken",
+            Json {}
+        )
+        if !authRes.flag("ok") { return authRes }
+        authRows := authRes.get("data").rows("authorizationData")
+        auth := authRows.length > 0 ? authRows[0] : Json {}
+        token := auth.text("authorizationToken")
+        if token == "" {
+            return Json { ok: false, error: "ECR GetAuthorizationToken returned no authorization data." }
+        }
+        if outputKey == "dockerConfigJson" {
+            var serverUrl = serverFromUri
+            if serverUrl == "" {
+                pe := stripPrefix(stripPrefix(auth.text("proxyEndpoint"), "https://"), "http://")
+                serverUrl = pe
+            }
+            var authsObj = Json {}
+            authsObj = authsObj.set(serverUrl, Json { auth: token })
+            return Json { ok: true, value: Json { auths: authsObj }.encode() }
+        }
+        decodedBytes := fromBase64(token)
+        if !decodedBytes.present() {
+            return Json { ok: false, error: "ECR returned a malformed authorization token (no user:password)." }
+        }
+        decoded := decodedBytes.text()
+        sep := indexOf(decoded, ":")
+        if sep < 0 {
+            return Json { ok: false, error: "ECR returned a malformed authorization token (no user:password)." }
+        }
+        return Json { ok: true, value: substring(decoded, sep + 1, len(decoded)) }
+    }
+
+    gRes := unwrapResource(getResourceFn(typeId, resourceId, accountId))
+    if !gRes.flag("ok") { return gRes }
+    resource := gRes.get("resource")
+    val := resource.get("resolvedOutputs").get(outputKey)
+    if !val.exists() || val.kind() == "null" {
+        return Json {
+            ok: false,
+            error: "AWS plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\""
+        }
+    }
+    return Json { ok: true, value: val.asText() }
+}
+
+// ---------------------------------------------------------------------------
+// S3 storage helpers (s3-storage.ts via @infrawrench/ship-plugin-base)
+// ---------------------------------------------------------------------------
+
+func s3Cfg(creds: Json) Json {
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    var cfg = Json {
+        accessKey: creds.text("accessKeyId"),
+        secretKey: creds.text("secretAccessKey"),
+        region
+    }
+    sessionToken := creds.text("sessionToken")
+    if sessionToken != "" {
+        cfg = cfg.set("sessionToken", jsonValue(sessionToken))
+    }
+    return cfg
+}
+
+export func awsListStorageObjects(creds: Json, http: HttpHostServices, bucket: string, prefix: string) Json {
+    return typedListS3Objects(s3Cfg(creds), bucket, prefix, http)
+}
+
+export func awsUploadStorageObject(
+    creds: Json,
+    http: HttpHostServices,
+    bucket: string,
+    key: string,
+    bodyBase64: string,
+    contentType: string
+) Json {
+    return typedUploadS3Object(s3Cfg(creds), bucket, key, bodyBase64, contentType, http)
+}
+
+export func awsMakeStorageFolder(creds: Json, http: HttpHostServices, bucket: string, key: string) Json {
+    return typedMakeS3Folder(s3Cfg(creds), bucket, key, http)
+}
+
+export func awsDeleteStorageObject(creds: Json, http: HttpHostServices, bucket: string, key: string) Json {
+    return typedDeleteS3Object(s3Cfg(creds), bucket, key, http)
+}
+
+export func awsGetBucketPolicy(creds: Json, http: HttpHostServices, bucket: string) Json {
+    return typedGetS3BucketPolicy(s3Cfg(creds), bucket, http)
+}
+
+export func awsPutBucketPolicy(creds: Json, http: HttpHostServices, bucket: string, policy: string) Json {
+    return typedPutS3BucketPolicy(s3Cfg(creds), bucket, policy, http)
+}

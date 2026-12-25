@@ -1,0 +1,6 @@
+[package]
+name = "@infrawrench/ship-storage"
+version = "0.1.0"
+kind = "lib"
+entry = "src/accounts.ship"
+target = "both"

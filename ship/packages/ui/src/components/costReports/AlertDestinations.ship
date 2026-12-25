@@ -1,0 +1,50 @@
+import { jsonField, jsonStrings, jsonSubArray, jsonArrayItems } from "std/json"
+import { hasChoice, toggleChoice } from "../services/form"
+import { EmailRecipients } from "../EmailRecipients"
+import { reportButtonStyle } from "./model"
+
+func groupChoices(options: string[], selected: string[], picker: bool) string[] {
+    var available: string[] = []
+    for item in options {
+        if (jsonField(item,"paging") == "true" && !hasChoice(selected,jsonField(item,"key"))) == picker { available.push(item) }
+    }
+    return available
+}
+
+export func AlertDestinations(instance: string, options: string, selection: string, recipients: string[], choose: (selection: string) => void, emails: (entries: string[]) => void) {
+    var adding = ""
+    var loaded = ""
+    if instance != loaded { loaded = instance; adding = "" }
+    choices := jsonSubArray(options,"choices")
+    picked := jsonArrayItems(selection)
+    paging := groupChoices(choices,picked,true)
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center gap-4">
+                {groupChoices(choices,picked,false).map((item) => (
+                    <label class="flex items-center gap-1.5 text-xs text-on-surface-secondary">
+                            <input type="checkbox" class="size-3.5" id={"report-alert-" + jsonField(item,"key")} ariaLabel={jsonField(item,"label")}
+                                checked={hasChoice(picked,jsonField(item,"key"))} onChange={(value: bool) => { choose(toggleChoice(picked,jsonField(item,"key"))) }} />
+                            <span>{jsonField(item,"label")}</span>
+                    </label>
+                ))}
+            </div>
+            {jsonField(options,"empty") == "true" ? (<span class="text-xs text-on-surface-faint whitespace-normal">Connect a Slack or Teams channel in Settings to send alerts to it.</span>) : null}
+            {paging.length > 0 ? (
+                <div class="flex items-center gap-2">
+                    <select id="report-alert-paging" ariaLabel="Paging provider destination" class="flex-1 text-sm rounded-lg bg-surface border border-border px-2.5 py-1.5"
+                        value={adding} onChange={(value: string) => { adding = value }}>
+                        <option value="">Send to a paging provider…</option>
+                        {paging.map((item) => (<option value={jsonField(item,"key")}>{jsonField(item,"label")}</option>))}
+                    </select>
+                    <button class={reportButtonStyle()} disabled={adding == ""} onClick={() => { choose(toggleChoice(picked,adding)); adding = "" }}>Add</button>
+                </div>
+            ) : null}
+            {jsonStrings(jsonField(options,"errors")).map((message) => (<span role="alert" class="text-xs text-danger whitespace-normal">{message}</span>))}
+            {jsonField(options,"email") != "" ? (
+                <EmailRecipients instance={instance} prefix="report-alert" options={jsonField(options,"email")} entries={recipients} change={emails}
+                    description="An HTML and plain-text email with a link back to Infrawrench and an unsubscribe link. Email has no acknowledge button." />
+            ) : null}
+        </div>
+    )
+}

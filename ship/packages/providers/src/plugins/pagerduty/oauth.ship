@@ -1,0 +1,124 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64 } from "std/bytes"
+import { trim, split, replace, len, startsWith, decodeBase64Url } from "std/str"
+import { testPattern } from "std/regex"
+import { oauthCredentialKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { restBase } from "./api"
+
+export func isPagerDutyOAuth(credentials: Json) bool {
+    if credentials.kind() != "object" { return false }
+    grant := credentials.get(oauthCredentialKey())
+    if grant.present() {
+        if grant.kind() != "string" || grant.asText() != "" {
+            return true
+        }
+    }
+    token := trim(credentials.text("apiKey"))
+    return startsWith(token, "pdus+_") || startsWith(token, "pdua+_")
+}
+
+func decodeJwtPayload(part: string) string {
+    decoded := decodeBase64Url(part)
+    if decoded != "" { return decoded }
+    var b64 = replace(part, "-", "+")
+    b64 = replace(b64, "_", "/")
+    rem := len(b64) % 4
+    if rem == 2 {
+        b64 = b64 + "=="
+    } else if rem == 3 {
+        b64 = b64 + "="
+    }
+    bytes := fromBase64(b64)
+    return bytes.present() && bytes.validUtf8() ? bytes.text() : ""
+}
+
+export func decodeIdToken(idToken: string) Json {
+    if idToken == "" { return jsonValue(null) }
+    parts := split(idToken, ".")
+    if parts.length < 2 || parts[1] == "" { return jsonValue(null) }
+    text := decodeJwtPayload(parts[1])
+    if text == "" { return jsonValue(null) }
+    parsed := readJson(text)
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+func regionFromClaims(claims: Json) string {
+    if claims.kind() != "object" { return "" }
+    audVal := claims.get("aud")
+    var auds: string[] = []
+    if audVal.kind() == "array" {
+        for item in audVal.list() {
+            if item.kind() == "string" { auds.push(item.asText()) }
+        }
+    } else if audVal.kind() == "string" && audVal.asText() != "" {
+        auds.push(audVal.asText())
+    }
+    for a in auds {
+        if startsWith(a, "https://api.eu.pagerduty.com") { return "eu" }
+    }
+    for a in auds {
+        if startsWith(a, "https://api.pagerduty.com") { return "us" }
+    }
+    reg := claims.text("region")
+    if reg != "" {
+        return testPattern("^(?:eu|europe)", "i", reg) ? "eu" : "us"
+    }
+    return ""
+}
+
+func readMe(http: HttpHostServices, token: string, region: string) Json {
+    if token == "" { return jsonValue(null) }
+    res := typedRestRequest(Json {
+        vendor: "PagerDuty",
+        url: restBase(region) + "/users/me",
+        errorPath: "/users/me",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/vnd.pagerduty+json;version=2"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+    if !res.flag("ok") { return jsonValue(null) }
+    user := res.get("body").get("user")
+    return user.kind() == "object" ? user : jsonValue(null)
+}
+
+export func completePagerDutyOAuth(tokens: Json, http: HttpHostServices) Json {
+    raw := tokens.get("raw")
+    idToken := raw.kind() == "object" ? raw.text("id_token") : ""
+    claims := decodeIdToken(idToken)
+    accessToken := tokens.text("accessToken")
+
+    var region = regionFromClaims(claims)
+    var me = jsonValue(null)
+    if region != "" {
+        me = readMe(http, accessToken, region)
+    } else {
+        for candidate in ["us", "eu"] {
+            found := readMe(http, accessToken, candidate)
+            if found.kind() == "object" {
+                me = found
+                region = candidate
+                break
+            }
+        }
+    }
+    var creds = Json { region: region != "" ? region : "us" }
+    if me.kind() == "object" && me.text("email") != "" {
+        creds = creds.set("fromEmail", jsonValue(me.text("email")))
+    }
+    subdomain := claims.kind() == "object" ? claims.text("subdomain") : ""
+    meEmail := me.kind() == "object" ? me.text("email") : ""
+    label := subdomain != "" ? subdomain : meEmail
+    if label != "" {
+        return Json {
+            credentials: creds,
+            accountName: "PagerDuty (" + label + ")"
+        }
+    }
+    return Json { credentials: creds }
+}

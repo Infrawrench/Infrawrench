@@ -1,0 +1,91 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { setText } from "../services/form"
+
+func Source(row: string, last: bool) {
+    url := jsonField(row,"url")
+    help := jsonField(row,"help")
+    return (
+        <div class={"flex flex-col gap-1 px-4 py-2.5 text-xs " + (last ? "" : "border-b border-border")}>
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <div class="flex">
+                    <span class="font-medium text-on-surface">{jsonField(row,"label")}</span>
+                    <span class="text-on-surface-tertiary">{jsonField(row,"account")}</span>
+                </div>
+                <div class="flex items-center gap-1 text-on-surface-faint">
+                    <span>{jsonField(row,"status")}</span>
+                    {url != "" ? (<button class="underline" onClick={() => { openExternalUrl(url) }}>Open console</button>) : null}
+                </div>
+            </div>
+            {jsonField(row,"error") != "" ? (
+                <div role="alert" class="flex flex-wrap items-center gap-1 text-danger">
+                    <span class="whitespace-normal">{jsonField(row,"error")}</span>
+                    {help != "" ? (<button class="underline" onClick={() => { openExternalUrl(help) }}>{jsonField(row,"hint")}</button>) : null}
+                </div>
+            ) : null}
+            {jsonField(row,"partial") == "true" ? (
+                <span class="text-on-surface-faint whitespace-normal">This scanner reports a bounded subset, so an artifact missing here is not proof that it is clean.</span>
+            ) : null}
+        </div>
+    )
+}
+
+func Alerts(settings: string, busy: bool, issue: string, save: (patch: string) => void) {
+    enabled := jsonField(settings,"alertsEnabled") == "true"
+    last := jsonField(settings,"last")
+    return (
+        <div class="flex flex-col gap-3 rounded-xl border border-border p-4 min-w-0">
+            <h2 class="text-sm font-medium text-on-surface">Alerts</h2>
+            <label htmlFor="vuln-alerts" class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                <input id="vuln-alerts" type="checkbox" class="size-[13px] shrink-0" ariaLabel="Send vulnerability alerts" checked={enabled} disabled={busy}
+                    onChange={(v: bool) => { save(jsonSet("{}","alertsEnabled",v ? "true" : "false")) }} />
+                <span class="whitespace-normal">Send vulnerability alerts</span>
+            </label>
+            <div class="flex flex-col items-start gap-1">
+                <label htmlFor="vulnerability-min-severity" class="text-xs text-on-surface-tertiary">Minimum severity</label>
+                <select id="vulnerability-min-severity" ariaLabel="Minimum severity" disabled={busy || !enabled} value={jsonField(settings,"minSeverity")}
+                    class="rounded-lg border border-border bg-surface-raised px-2 py-1 text-sm text-on-surface w-[144px]"
+                    onChange={(v: string) => { save(setText("{}","minSeverity",v == "high" ? "high" : "critical")) }}>
+                    <option value="critical">Critical only</option>
+                    <option value="high">Critical and high</option>
+                </select>
+                <p class="text-xs text-on-surface-faint whitespace-normal">Findings in the CISA Known Exploited Vulnerabilities catalog always alert.</p>
+            </div>
+            <label htmlFor="vuln-running-only" class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                <input id="vuln-running-only" ariaLabel="Only alert on findings that are running" type="checkbox" checked={jsonField(settings,"runningOnly") == "true"}
+                    class="size-[13px] shrink-0" disabled={!enabled || busy} onChange={(v: bool) => { save(jsonSet("{}","runningOnly",v ? "true" : "false")) }} />
+                <span class="flex-1 whitespace-normal">Only alert on findings that are running</span>
+            </label>
+            {last != "" ? (<p class="text-xs text-on-surface-tertiary">{"Last alert sent " + last + "."}</p>) : null}
+            {issue != "" ? (<p role="alert" class="text-xs text-danger whitespace-normal">{issue}</p>) : null}
+        </div>
+    )
+}
+
+export func Sources(view: string, settings: string, busy: bool, issue: string, save: (patch: string) => void) {
+    rows := jsonSubArray(view,"sources")
+    kev := jsonField(view,"known")
+    return (
+        <div class="flex shrink-0">
+            <div percentWidth={66.667} class="flex flex-col pr-4">
+                <h2 class="mb-2 text-sm font-medium text-on-surface">Sources</h2>
+                {rows.length == 0 ? (
+                    <div class="rounded-xl border border-border p-4 text-sm text-on-surface-secondary flex flex-col">
+                        <p class="font-medium text-on-surface">No connected account reports vulnerabilities</p>
+                        <p class="mt-1 text-xs text-on-surface-tertiary whitespace-normal">{"Findings come from each provider's own scanner: Amazon Inspector, Artifact Analysis, Defender for Cloud, Dependabot, GitLab and JFrog Xray. Connect an account with one of them to see its findings here. Providers without scanners are omitted, so missing coverage is never shown as zero findings."}</p>
+                    </div>
+                ) : (
+                    <div class="flex flex-col rounded-xl border border-border">
+                        {rows.map((item,i) => (<Source row={item} last={i == rows.length - 1} />))}
+                    </div>
+                )}
+                <p class="mt-2 text-xs text-on-surface-faint whitespace-normal">{"Read from the last collection; nothing here contacts a provider." + (kev != "" ? " CISA KEV catalog updated " + kev + "." : "")}</p>
+            </div>
+            {settings != "" ? (
+                <div class="pl-2 flex-1 min-w-0 flex flex-col">
+                    <Alerts settings={settings} busy={busy} issue={issue} save={save} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

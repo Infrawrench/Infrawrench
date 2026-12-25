@@ -1,0 +1,453 @@
+import { readJson } from "std/json"
+import { nullable } from "../records"
+import { invoiceListData } from "./listing"
+import { invoiceDetail } from "./invoiceView"
+import { invoiceAction } from "./transitions"
+import { customerDraft, customerInput, previewRequest, assignmentDraft, assignmentBody, raiseInvoice } from "./accountInputs"
+import { profileDraft, checkProfile } from "./profileForms"
+import { logoProblem } from "./profileChecks"
+import { pricingProblem, pricingValues } from "./rules"
+import { pricingPreview } from "./amounts"
+import { unassignedView, assignmentPreview } from "./scope"
+
+func model(kind: string, input: Json, locale: string) Json {
+    if kind == "list" { return invoiceListData(input,locale) }
+    if kind == "detail" { return invoiceDetail(input.get("invoice"),locale) }
+    if kind == "action" { return invoiceAction(input) }
+    if kind == "customer" { return customerInput(input.get("draft")) }
+    if kind == "new" { return Json { customer: customerDraft(Json {}), profile: profileDraft(Json {}) } }
+    if kind == "profile" { return checkProfile(input) }
+    if kind == "logo" { return Json { error: nullable(logoProblem(input.text("data"))) } }
+    if kind == "pricing" { return Json { error: nullable(pricingProblem(pricingValues(input.get("pricing")))) } }
+    if kind == "quote" { return previewRequest(input) }
+    if kind == "pricing-preview" { return pricingPreview(input.get("result"),locale) }
+    if kind == "raise" { return raiseInvoice(input.text("id"),input.get("draft")) }
+    if kind == "unassigned" { return unassignedView(input.get("result"),locale) }
+    if kind == "assignment" { return Json { draft: assignmentDraft(input.get("initial"),input.text("first")) } }
+    if kind == "assign" { return assignmentBody(input.get("draft"),input.flag("preview")) }
+    if kind == "preview" { return assignmentPreview(input.get("result"),locale) }
+    return Json { error: "Unsupported invoice request." }
+}
+
+export func invoiceData(kind: string, raw: string, locale: string) string {
+    return model(kind,readJson(raw),locale).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { join, toLower } from "std/str"
+    import { isoMillis } from "std/time"
+    import { previousPeriod } from "../dates"
+    import { strings } from "../records"
+
+    func runModel(kind: string, payload: Json) Json {
+        return readJson(invoiceData(kind, payload.encode(), "en-GB"))
+    }
+
+    func actionFor(invoice: Json, action: string, reason: string, supersede: bool) Json {
+        return runModel("action", Json { invoice, action, reason, supersede })
+    }
+
+    func detailFor(invoice: Json) Json {
+        return runModel("detail", Json { invoice })
+    }
+
+    func baseInvoice(id: string, status: string, number: Json, issuedAt: Json, sentAt: Json, delivery: Json, live: bool) Json {
+        return Json {
+            id,
+            managedAccountId: "customer",
+            managedAccountName: "Acorn Labs",
+            number,
+            status,
+            periodFrom: "2026-11-01",
+            periodTo: "2026-11-30",
+            currency: "GBP",
+            totals: Json {
+                collected: Json { GBP: 1200 },
+                adjustment: Json { GBP: 60 },
+                adjusted: Json { GBP: 1260 },
+                billed: Json { GBP: 1260 }
+            },
+            issuedAt,
+            sentAt,
+            delivery,
+            voidedAt: null,
+            voidReason: null,
+            supersedesInvoiceId: null,
+            supersededByInvoiceId: null,
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            notes: "Hosting for November",
+            lines: [
+                Json {
+                    kind: "cost_centre",
+                    refId: "platform",
+                    label: "Platform",
+                    currency: "GBP",
+                    collected: 1200,
+                    adjustment: 60,
+                    adjusted: 1260,
+                    rate: 1,
+                    billed: 1260
+                }
+            ],
+            derivation: Json {
+                costBasis: "amortized",
+                applyBillingRules: true,
+                rateDate: "2026-11-30",
+                rates: [],
+                unconverted: [],
+                rules: [],
+                scope: Json {
+                    costCentres: [Json { id: "platform", name: "Platform" }],
+                    accounts: []
+                },
+                missingScope: []
+            },
+            billing: Json {
+                profileId: "north",
+                profileName: "UK services",
+                legalName: "Acorn Labs Limited",
+                attention: "Harper Bell",
+                address: "Harbour House\nLiverpool",
+                taxId: null,
+                poNumber: "PO-1024",
+                to: ["accounts@example.invalid", "billing@example.invalid"],
+                cc: [],
+                paymentTermsDays: 30,
+                issueDate: "2026-12-01",
+                dueDate: "2026-12-31",
+                taxRates: [],
+                bank: null,
+                footer: "Thank you for your business.",
+                logoId: null,
+                numberPrefix: "INV",
+                numberIncludesYear: true
+            },
+            live,
+            computedAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    func draftSample() Json {
+        return baseInvoice("draft", "draft", jsonValue(null), jsonValue(null), jsonValue(null), jsonValue(null), true)
+    }
+
+    func approvedSample() Json {
+        return baseInvoice("issued", "approved", jsonValue("INV-2026-0002"), jsonValue("2026-12-01T10:00:00Z"), jsonValue(null), jsonValue(null), false)
+    }
+
+    func sentSample() Json {
+        delivery := Json {
+            status: "succeeded",
+            recipients: ["accounts@example.invalid", "billing@example.invalid"],
+            delivered: 2,
+            attemptedAt: "2026-12-01T10:00:00Z",
+            deliveredAt: "2026-12-01T10:00:00Z",
+            attempts: 1,
+            error: null
+        }
+        return baseInvoice("sent", "sent", jsonValue("INV-2026-0001"), jsonValue("2026-12-01T10:00:00Z"), jsonValue("2026-12-01T10:00:00Z"), delivery, false)
+    }
+
+    func profileSample() Json {
+        return Json {
+            id: "north",
+            name: "UK services",
+            legalName: "Acorn Labs Limited",
+            address: null,
+            taxId: null,
+            poNumber: "PO-1024",
+            toEmails: ["billing@example.invalid"],
+            ccEmails: [],
+            currency: "GBP",
+            paymentTermsDays: 30,
+            numberPrefix: "INV",
+            numberIncludesYear: true,
+            numberStart: 1,
+            taxRates: [],
+            bank: null,
+            footer: "Thank you for your business.",
+            logo: null,
+            managedAccountIds: ["customer"],
+            createdByUserId: null,
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    func customerSample() Json {
+        return Json {
+            id: "customer",
+            name: "Acorn Labs",
+            contactName: "Harper Bell",
+            contactEmail: "accounts@example.invalid",
+            billingAddress: "Harbour House\nLiverpool",
+            billingCurrency: "GBP",
+            costBasis: "amortized",
+            applyBillingRules: true,
+            pricing: Json {
+                rerate: Json { enabled: false, scope: [], fallbackUpliftPercent: 0, uplifts: [] },
+                discounts: Json { mode: "pass_through" },
+                credits: Json { mode: "pass_through" },
+                commitmentBenefits: Json { mode: "pass_through" }
+            },
+            notes: null,
+            billingProfileId: "north",
+            costCentreIds: ["platform"],
+            accountIds: [],
+            invoiceCount: 3
+        }
+    }
+
+    [test]
+    func invoice_periods_are_utc_calendar_dates_inclusive_and_limited_in_leap_years() {
+        leapMonth := previousPeriod(isoMillis("2024-03-01T00:00:00Z"), 1)
+        assert(leapMonth.equivalent(Json { from: "2024-02-01", to: "2024-02-29" }))
+        assertEq(previousPeriod(isoMillis("2026-01-01T05:00:00Z"), 1).text("from"), "2025-12-01")
+
+        for invalidDay in ["2025-02-29", "2025-2-1", "2025-04-31", ""] {
+            raised := runModel("raise", Json { id: "customer", draft: Json { from: invalidDay, to: "2025-06-01" } })
+            assert(raised.text("error") != "")
+        }
+        reversed := runModel("raise", Json { id: "customer", draft: Json { from: "2025-09-01", to: "2025-08-31" } })
+        assert(reversed.text("error") != "")
+
+        yearDraft := Json { from: "2024-01-01", to: "2024-12-31", notes: "  " }
+        assert(runModel("raise", Json { id: "customer", draft: yearDraft }).get("body").equivalent(Json {
+            periodFrom: "2024-01-01",
+            periodTo: "2024-12-31",
+            managedAccountId: "customer"
+        }))
+        tooLong := runModel("raise", Json { id: "customer", draft: yearDraft.set("to", "2025-01-01") })
+        assertContains(tooLong.text("error"), "366")
+    }
+
+    [test]
+    func draft_frozen_void_and_delivered_statuses_share_blockers_for_display_and_dispatch() {
+        draft := draftSample()
+        approved := approvedSample()
+        sent := sentSample()
+
+        assert(actionFor(draft, "approve", "", false).equivalent(Json {}))
+        assertContains(toLower(actionFor(draft, "send", "", false).text("error")), "approve")
+        assertContains(actionFor(approved, "delete", "", false).text("error"), "frozen")
+
+        unconvertedDraft := draft.set("derivation", draft.get("derivation").set("unconverted", ["USD"]))
+        assertContains(actionFor(unconvertedDraft, "approve", "", false).text("error"), "USD")
+        assertContains(actionFor(approved, "void", " ", true).text("error"), "reason")
+        assert(actionFor(sent, "void", " contract change ", true).equivalent(Json {
+            body: Json { reason: "contract change", supersede: true }
+        }))
+        assert(actionFor(approved, "send", "", false).equivalent(Json { body: Json { resend: false } }))
+        assert(actionFor(approved, "resend", "", false).text("error") != "")
+        assert(actionFor(sent, "send", "", false).text("error") != "")
+        assert(actionFor(sent, "resend", "", false).equivalent(Json { body: Json { resend: true } }))
+
+        voided := sent.set("status", "void")
+        for act in ["delete", "approve", "send", "resend", "void"] {
+            assert(actionFor(voided, act, "duplicate", false).text("error") != "")
+        }
+
+        retry := sent.set("delivery", sent.get("delivery").merge(Json { status: "failed", delivered: 0 }))
+        assertEq(detailFor(retry).text("send"), "Retry delivery")
+        assert(actionFor(retry, "send", "", false).equivalent(Json { body: Json { resend: false } }))
+        assertContains(detailFor(sent.set("delivery", null)).text("resendConfirm"), "another copy")
+    }
+
+    [test]
+    func line_currencies_missing_exchange_rates_effect_attribution_and_delivery_details() {
+        draft := draftSample()
+        sent := sentSample()
+        line := draft.rows("lines")[0].merge(Json {
+            currency: "USD",
+            billed: null,
+            rate: null,
+            effects: [Json { key: "fee", amount: 60 }]
+        })
+        modified := draft.merge(Json {
+            lines: [line],
+            derivation: draft.get("derivation").merge(Json {
+                unconverted: ["USD"],
+                effects: [Json { key: "fee", label: "Contract", totals: Json { USD: 60 } }]
+            })
+        })
+        row := detailFor(modified)
+        firstLine := row.rows("lines")[0]
+        assertEq(firstLine.text("rate"), "no rate")
+        assertEq(firstLine.text("billed"), "US$1,260.00")
+        assertEq(firstLine.rows("effects")[0].text("label"), "Contract")
+        assertEq(firstLine.rows("effects")[0].text("amount"), "+US$60.00")
+        assertContains(join(strings(row.get("billing").rows("address")), "\n"), "PO-1024")
+        assertContains(row.get("derivation").rows("warnings")[0].asText(), "USD")
+        assertContains(detailFor(sent).get("delivery").text("text"), "recipient")
+
+        unassigned := runModel("unassigned", Json {
+            result: Json {
+                totals: Json {},
+                rows: [Json { amounts: Json { GBP: 0, USD: -10, EUR: 2 } }]
+            }
+        })
+        assertEq(unassigned.rows("entries")[0].text("amount"), "-US$10.00 + €2.00")
+    }
+
+    [test]
+    func profile_validation_preserves_replaces_and_explicitly_clears_old_logo() {
+        existing := profileSample().set("logo", "data:image/png;base64,iVBORw0KGgo=")
+        listed := runModel("list", Json {
+            customers: [],
+            profiles: [existing],
+            invoices: [],
+            providers: [],
+            centres: [],
+            accounts: [],
+            services: []
+        })
+        fields := listed.rows("profiles")[0].get("draft")
+
+        kept := runModel("profile", Json { draft: fields, id: existing.text("id"), original: existing.text("logo") })
+        assert(!kept.get("body").get("logo").exists())
+
+        cleared := runModel("profile", Json { draft: fields.set("logo", ""), id: existing.text("id"), original: existing.text("logo") })
+        assertEq(cleared.get("body").get("logo").kind(), "null")
+
+        replaced := runModel("profile", Json { draft: fields.set("logo", "data:image/jpeg;base64,/9j/"), id: existing.text("id"), original: existing.text("logo") })
+        assertContains(replaced.get("body").text("logo"), "jpeg")
+
+        badScheme := runModel("profile", Json { draft: fields.set("logo", "file:///photo.png"), id: existing.text("id"), original: existing.text("logo") })
+        assertContains(badScheme.text("error"), "PNG")
+
+        badTax := runModel("profile", Json { draft: fields.set("taxRates", [Json { name: "VAT", rate: "" }]) })
+        assert(badTax.text("error") != "")
+
+        badName := runModel("profile", Json { draft: fields.merge(Json { name: "", toEmails: "invalid" }) })
+        assert(badName.text("error") != "")
+
+        multi := runModel("profile", Json { draft: fields.set("toEmails", "a@example.org, b@example.org; c@example.org") })
+        assert(multi.get("body").get("toEmails").equivalent(jsonValue(["a@example.org", "b@example.org", "c@example.org"])))
+    }
+
+    [test]
+    func invalid_or_duplicate_uplifts_and_invalid_discounts_cannot_bypass_validation() {
+        fields := runModel("new", Json {}).get("customer")
+        assert(runModel("customer", Json { draft: fields }).text("error") != "")
+
+        named := fields.set("name", "Customer")
+        entry := Json { pluginId: "aws", service: null, percent: 10 }
+        basePricing := named.get("pricing")
+        dupPricing := basePricing.set("rerate", basePricing.get("rerate").merge(Json {
+            enabled: true,
+            uplifts: [entry, entry]
+        }))
+        assertContains(runModel("customer", Json { draft: named.set("pricing", dupPricing) }).text("error"), "two fallback uplifts")
+        assertContains(runModel("quote", Json { id: "c", month: "2026-02", pricing: dupPricing }).text("error"), "two fallback uplifts")
+
+        for percent in [" ", "100", "0", "n/a", "Infinity"] {
+            badPricing := basePricing.set("credits", Json { mode: "partial", passThroughPercent: percent })
+            assertContains(runModel("pricing", Json { pricing: badPricing }).text("error"), "between")
+            assert(!runModel("customer", Json { draft: named.set("pricing", badPricing) }).get("body").exists())
+        }
+        assert(runModel("quote", Json { id: "c", month: "2026-13", pricing: basePricing }).text("error") != "")
+    }
+
+    [test]
+    func bulk_invoice_choices_retain_owner_full_filter_path_and_unindented_label() {
+        centres := [
+            Json { id: "platform", name: "Platform", description: null, parentId: null },
+            Json { id: "data", name: "Data", description: null, parentId: null },
+            Json { id: "compute", name: "Compute", parentId: "platform" },
+            Json { id: "deep", name: "Compute", parentId: "compute" }
+        ]
+        owner := customerSample().merge(Json {
+            accountIds: ["acct"],
+            costCentreIds: ["platform", "deep"]
+        })
+        accounts := [Json { id: "acct", pluginId: "aws", displayName: "Production" }]
+        view := runModel("list", Json { centres, accounts, customers: [owner] })
+
+        wantCentres := [
+            Json { id: "platform", name: "Platform", label: "Platform", depth: 0, owner: "Acorn Labs" },
+            Json { id: "compute", name: "Platform → Compute", label: "Compute", depth: 1, owner: "" },
+            Json { id: "deep", name: "Platform → Compute → Compute", label: "Compute", depth: 2, owner: "Acorn Labs" }
+        ]
+        for expected in wantCentres {
+            var found = false
+            for row in view.rows("centres") {
+                if row.equivalent(expected) { found = true }
+            }
+            assert(found)
+        }
+        assert(view.get("accounts").equivalent(jsonValue([
+            Json { id: "acct", pluginId: "aws", name: "Production", owner: "Acorn Labs" }
+        ])))
+    }
+
+    [test]
+    func unallocated_rows_remain_visible_and_cannot_enter_bulk_selection() {
+        unassignedData := Json {
+            periodFrom: "2026-11-01",
+            periodTo: "2026-11-30",
+            rows: [
+                Json { kind: "cost_centre", id: "data", name: "Data", pluginId: null, amounts: Json { GBP: 120, USD: 30 } },
+                Json { kind: "unallocated", id: null, amounts: Json { GBP: 1 } }
+            ],
+            totals: Json {
+                unassigned: Json { GBP: 120, USD: 30 },
+                assigned: Json { GBP: 1200 },
+                all: Json { GBP: 1320, USD: 30 }
+            },
+            assignable: 1
+        }
+        displayed := runModel("unassigned", Json { result: unassignedData })
+        assert(displayed.get("keys").equivalent(jsonValue(["cost_centre:data"])))
+        assertEq(displayed.rows("entries").length, 2)
+
+        choice := runModel("assignment", Json {
+            initial: Json {
+                keys: ["cost_centre:data", "unallocated:null", "account:prod"],
+                target: "",
+                from: "2026-10-01",
+                to: "2026-10-31"
+            },
+            first: "customer"
+        }).get("draft")
+        expected := Json { managedAccountId: null, costCentreIds: ["data"], accountIds: ["prod"] }
+        assert(runModel("assign", Json { draft: choice, preview: false }).get("body").equivalent(expected))
+        assert(runModel("assign", Json { draft: choice, preview: true }).get("body").equivalent(expected.merge(Json {
+            periodFrom: "2026-10-01",
+            periodTo: "2026-10-31"
+        })))
+
+        emptyChoice := runModel("assignment", Json { initial: Json {}, first: "customer" }).get("draft")
+        assertContains(toLower(runModel("assign", Json { draft: emptyChoice, preview: false }).text("error")), "select")
+
+        previewItem := Json {
+            kind: "cost_centre",
+            id: "data",
+            name: "Data",
+            fromManagedAccountId: null,
+            fromManagedAccountName: null,
+            amounts: Json { GBP: 120, USD: 30 },
+            unchanged: false
+        }
+        previewResult := Json {
+            periodFrom: "2026-11-01",
+            periodTo: "2026-11-30",
+            target: Json { id: "customer", name: "Acorn Labs" },
+            items: [previewItem, previewItem.set("unchanged", true)],
+            moves: [],
+            total: Json { GBP: 120, USD: 30 },
+            affectedDrafts: 1,
+            warnings: []
+        }
+        preview := runModel("preview", Json { result: previewResult })
+        assertEq(preview.num("changing"), 1)
+        var hasWarning = false
+        for warning in preview.rows("warnings") {
+            if warning.asText() == "1 draft invoice will change." { hasWarning = true }
+        }
+        assert(hasWarning)
+    }
+}

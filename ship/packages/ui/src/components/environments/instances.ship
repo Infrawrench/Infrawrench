@@ -1,0 +1,108 @@
+import { readJson, jsonValue } from "std/json"
+import { map, sorted, includes } from "std/collections"
+import { isoMillis } from "std/time"
+import { join } from "std/str"
+import { round, floor, min, max, finite, fixed, parseNumber } from "std/math"
+import { numberText, compareLabels, systemLocale } from "std/intl"
+import { carbon, textOr } from "../records"
+
+export func count(n: number, label: string) string {
+    return "" + n + " " + label + (n == 1 ? "" : "s")
+}
+
+func remaining(expires: string, time: number) string {
+    ms := isoMillis(expires)-time
+    if !finite(ms) { return "unknown" }
+    if ms <= 0 { return "expired" }
+    minutes := floor(ms/60000)
+    if minutes < 60 { return "" + minutes + "m" }
+    hours := floor(minutes/60)
+    if hours < 48 { return "" + hours + "h" + (minutes%60 == 0 ? "" : " " + (minutes%60) + "m") }
+    return "" + floor(hours/24) + "d" + (hours%24 == 0 ? "" : " " + (hours%24) + "h")
+}
+
+func instance(row: Json, time: number) Json {
+    states := Json { creating: "Creating", active: "Running", partial: "Partially created", "tearing-down": "Tearing down", deleted: "Torn down", failed: "Failed" }
+    status := row.text("status")
+    statusLabel := states.text(status)
+    live := includes(["creating","active","partial","tearing-down"],status)
+    var created = 0
+    members := row.rows("members")
+    for item in members {
+        if item.text("status") == "created" { created = created+1 }
+    }
+    expiry := live ? " · expires in " + remaining(row.text("expiresAt"),time) : ""
+    summary := statusLabel + " · " + created + "/" + members.length + " resources" + expiry
+    confirmation := "Tear down \"" + row.text("name") + "\"? This deletes its " + count(members.length,"resource") + "."
+    return row.merge(Json { live, summary, statusLabel, confirmation })
+}
+
+export func refreshInstances(raw: string, time: number) string {
+    rows := map(readJson(raw).list(),(r: Json) => instance(r,time))
+    return jsonValue(rows).encode()
+}
+
+func templateRow(t: Json) Json {
+    resources := count(t.rows("members").length,"resource")
+    parameters := t.rows("parameters")
+    var parts = [resources,count(parameters.length,"parameter")]
+    if t.num("activeInstanceCount") > 0 { parts.push(t.text("activeInstanceCount") + " live") }
+    if t.text("description") != "" { parts.push(t.text("description")) }
+    var defaults = Json {}
+    for p in parameters {
+        if p.text("defaultValue") != "" { defaults = defaults.set(p.text("key"),p.get("defaultValue")) }
+    }
+    confirmation := "Delete the template \"" + t.text("name") + "\"? Environments already stamped out of it keep running and keep their TTL."
+    return t.merge(Json { summary: join(parts," · "), resources, defaults, confirmation })
+}
+
+func hours(value: string, fallback: number, ceiling: number) number {
+    n := round(parseNumber(value))
+    if !finite(n) || n == 0 { return min(fallback,ceiling) }
+    return min(max(1,n),ceiling)
+}
+
+func limits(settings: Json) Json {
+    hardMax := 720
+    maxTtlHours := hours(settings.text("maxTtlHours"),168,hardMax)
+    defaultTtlHours := hours(settings.text("defaultTtlHours"),24,maxTtlHours)
+    choices := Json { "4": "4 hours", "24": "1 day", "72": "3 days", "168": "1 week" }
+    var presets: Json[] = []
+    for n in [4,24,72,168] {
+        if n <= maxTtlHours { presets.push(Json { hours: n, label: choices.text("" + n) }) }
+    }
+    return Json { maxTtlHours, defaultTtlHours, hardMax, presets }
+}
+
+export func inventory(items: string, active: string, providers: string, prefs: string, time: number) string {
+    templates := map(readJson(items).rows("templates"),(t: Json) => templateRow(t))
+    instances := map(readJson(active).rows("instances"),(r: Json) => instance(r,time))
+    var choices: Json[] = []
+    for row in readJson(providers).list() {
+        label := row.text("displayName") + " (" + row.text("pluginId") + ")"
+        choices.push(Json { id: row.get("id"), label })
+    }
+    accounts := sorted(choices,(a: Json,b: Json) => compareLabels(a.text("label"),b.text("label")))
+    return Json { instances, templates, settings: limits(readJson(prefs)), accounts }.encode()
+}
+
+export func estimatePrice(raw: string) string {
+    data := readJson(raw)
+    amount := data.get("monthlyAmount")
+    if !includes(["number","null"],amount.kind()) || data.get("partial").kind() != "boolean" {
+        return Json { unavailable: true }.encode()
+    }
+    currency := data.text("currency")
+    var label = "Could not be priced"
+    if amount.present() && currency != "" {
+        price := numberText(amount.asNum(),systemLocale(),currency,-1,2)
+        label = (data.flag("partial") ? "At least " : "") + textOr(price,fixed(amount.asNum(),2) + " " + currency) + "/month"
+    }
+    n := data.num("unpricedCount")
+    kg := data.get("monthlyKgCo2e")
+    unknown := data.num("uncarbonedCount")
+    return Json {
+        amount, currency: data.get("currency"), label, missing: n > 0 ? " · " + count(n,"resource") + " unpriced" : "",
+        carbon: kg.present() ? "~" + carbon(kg.asNum()) + " CO2e/month" : "", uncarboned: unknown > 0 ? " · " + unknown + " not estimated" : ""
+    }.encode()
+}

@@ -1,0 +1,236 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, startsWith, indexOf, lastIndexOf, substring, len, replace } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { sorted, dict } from "std/collections"
+
+func unescapePromLabelValue(raw: string) string {
+    step1 := replace(raw, "\\n", "\n")
+    n := len(step1)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(step1, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            next := substring(step1, i + 1, i + 2)
+            if next == "\"" || next == "\\" {
+                out = out + next
+                i = i + 2
+                continue
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func parsePromLabels(body: string) Json {
+    var labels = Json {}
+    matches := findMatches("([a-zA-Z_][a-zA-Z0-9_]*)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\"", "", body).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length < 3 { continue }
+        key := parts[1].asText()
+        raw := parts[2].asText()
+        if key == "" { continue }
+        labels = labels.set(key, jsonValue(unescapePromLabelValue(raw)))
+    }
+    return labels
+}
+
+// Parse Prometheus text exposition: `name{a="b",c="d"} value [timestamp]`.
+export func parsePromText(text: string) Json[] {
+    var samples: Json[] = []
+    for rawLine in split(text, "\n") {
+        line := trim(rawLine)
+        if line == "" || startsWith(line, "#") { continue }
+        brace := indexOf(line, "{")
+        space := indexOf(line, " ")
+        var name = ""
+        var labels = Json {}
+        var rest = ""
+        if brace != -1 && (space == -1 || brace < space) {
+            closeIdx := lastIndexOf(line, "}")
+            if closeIdx == -1 { continue }
+            name = substring(line, 0, brace)
+            labels = parsePromLabels(substring(line, brace + 1, closeIdx))
+            rest = trim(substring(line, closeIdx + 1, len(line)))
+        } else {
+            if space == -1 { continue }
+            name = substring(line, 0, space)
+            rest = trim(substring(line, space + 1, len(line)))
+        }
+        tokens := findMatches("[^\\s]+", "", rest).list()
+        if tokens.length == 0 { continue }
+        firstTok := tokens[0].list()
+        if firstTok.length == 0 { continue }
+        val := parseNumber(firstTok[0].asText())
+        if !finite(val) { continue }
+        samples.push(Json { name, labels, value: val })
+    }
+    return samples
+}
+
+// Sum of every sample matching `name`. Returns null Json when none matched.
+export func sumSamples(samples: Json[], name: string) Json {
+    var found = false
+    var total = 0
+    for s in samples {
+        if s.text("name") == name {
+            found = true
+            total = total + s.num("value")
+        }
+    }
+    return found ? jsonValue(total) : jsonValue(null)
+}
+
+// Prometheus `histogram_quantile` over cumulative `le` buckets summed across
+// series, with linear interpolation inside the bucket. Returns null Json when
+// the histogram is empty.
+export func histogramQuantile(samples: Json[], name: string, q: number) Json {
+    var boundKeys: string[] = []
+    boundVals := dict<number>()
+    countVals := dict<number>()
+    var hasInf = false
+    var infCount = 0
+
+    for s in samples {
+        if s.text("name") != name { continue }
+        labels := s.get("labels")
+        leVal := labels.get("le")
+        if !leVal.exists() || leVal.kind() != "string" { continue }
+        le := leVal.asText()
+        v := s.num("value")
+        if le == "+Inf" {
+            hasInf = true
+            infCount = infCount + v
+            continue
+        }
+        bound := parseNumber(le)
+        if !finite(bound) { continue }
+        bKey := "" + bound
+        if countVals.has(bKey) {
+            countVals.put(bKey, countVals.getOr(bKey, 0) + v)
+        } else {
+            boundKeys.push(bKey)
+            boundVals.put(bKey, bound)
+            countVals.put(bKey, v)
+        }
+    }
+
+    var finiteBuckets: Json[] = []
+    for bKey in boundKeys {
+        finiteBuckets.push(Json {
+            bound: boundVals.getOr(bKey, 0),
+            count: countVals.getOr(bKey, 0)
+        })
+    }
+    ordered := sorted(finiteBuckets, (a: Json, b: Json) => a.num("bound") - b.num("bound"))
+
+    bucketCount := ordered.length + (hasInf ? 1 : 0)
+    if bucketCount < 2 { return jsonValue(null) }
+
+    total := hasInf ? infCount : ordered[ordered.length - 1].num("count")
+    if !(total > 0) { return jsonValue(null) }
+
+    rank := q * total
+    var prevBound = 0
+    var prevCount = 0
+    for b in ordered {
+        bound := b.num("bound")
+        count := b.num("count")
+        if count >= rank {
+            if count == prevCount { return jsonValue(bound) }
+            return jsonValue(prevBound + (bound - prevBound) * ((rank - prevCount) / (count - prevCount)))
+        }
+        prevBound = bound
+        prevCount = count
+    }
+    if hasInf && infCount >= rank {
+        return jsonValue(prevBound)
+    }
+    return jsonValue(prevBound)
+}
+
+func meanSamples(samples: Json[], name: string) Json {
+    var count = 0
+    var total = 0
+    for s in samples {
+        if s.text("name") == name {
+            count = count + 1
+            total = total + s.num("value")
+        }
+    }
+    return count > 0 ? jsonValue(total / count) : jsonValue(null)
+}
+
+func setIfNumber(obj: Json, key: string, val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return obj.set(key, val)
+    }
+    return obj
+}
+
+export func liveDeploymentMetrics(samples: Json[]) Json {
+    if samples.length == 0 { return jsonValue(null) }
+    prompt := sumSamples(samples, "tokens_prompt_total:sum_by_deployment")
+    cached := sumSamples(samples, "tokens_cached_prompt_total:sum_by_deployment")
+    kvBlocks := meanSamples(samples, "generator_kv_blocks_fraction:avg_by_deployment")
+    kvSlots := meanSamples(samples, "generator_kv_slots_fraction:avg_by_deployment")
+
+    var live = Json {}
+    live = setIfNumber(live, "requestsPerSec", sumSamples(samples, "request_counter_total:sum_by_deployment"))
+    live = setIfNumber(live, "errorsPerSec", sumSamples(samples, "requests_error_total:sum_by_deployment"))
+    live = setIfNumber(live, "promptTokensPerSec", prompt)
+    if prompt.kind() == "number" && prompt.asNum() != 0 && cached.kind() == "number" {
+        live = live.set("cachedPromptPct", jsonValue((100 * cached.asNum()) / prompt.asNum()))
+    }
+    live = setIfNumber(live, "ttftP50", histogramQuantile(samples, "latency_to_first_token_ms_bucket:sum_by_deployment", 0.5))
+    live = setIfNumber(live, "ttftP99", histogramQuantile(samples, "latency_to_first_token_ms_bucket:sum_by_deployment", 0.99))
+    live = setIfNumber(live, "e2eP50", histogramQuantile(samples, "latency_overall_ms_bucket:sum_by_deployment", 0.5))
+    live = setIfNumber(live, "e2eP99", histogramQuantile(samples, "latency_overall_ms_bucket:sum_by_deployment", 0.99))
+    live = setIfNumber(live, "perTokenP50", histogramQuantile(samples, "latency_generation_per_token_ms_bucket:sum_by_deployment", 0.5))
+    live = setIfNumber(live, "generationQueueP50", histogramQuantile(samples, "latency_generation_queue_ms_bucket:sum_by_deployment", 0.5))
+    live = setIfNumber(live, "prefillP50", histogramQuantile(samples, "latency_prefill_ms_bucket:sum_by_deployment", 0.5))
+    live = setIfNumber(live, "prefillQueueP50", histogramQuantile(samples, "latency_prefill_queue_ms_bucket:sum_by_deployment", 0.5))
+    live = setIfNumber(live, "concurrentRequests", sumSamples(samples, "requests_coordinator_concurrent_count:avg_by_deployment"))
+    if kvBlocks.kind() == "number" {
+        live = live.set("kvBlocksPct", jsonValue(kvBlocks.asNum() * 100))
+    }
+    if kvSlots.kind() == "number" {
+        live = live.set("kvSlotsPct", jsonValue(kvSlots.asNum() * 100))
+    }
+    return live.keys().length > 0 ? live : jsonValue(null)
+}
+
+func lastPart(method: string) string {
+    slash := lastIndexOf(method, "/")
+    if slash < 0 { return method }
+    return substring(method, slash + 1, len(method))
+}
+
+// Format one audit log entry: time, outcome, who, what, on which resource.
+export func formatAuditLogEntry(entry: Json) string {
+    statusObj := entry.get("status")
+    code := statusObj.text("code") != "" ? statusObj.text("code") : "OK"
+    who := entry.text("principal") != "" ? entry.text("principal") : (entry.text("apiKeyId") != "" ? "api-key:" + entry.text("apiKeyId") : "")
+
+    var headParts: string[] = []
+    if entry.text("timestamp") != "" { headParts.push(entry.text("timestamp")) }
+    if code != "" { headParts.push(code) }
+    if who != "" { headParts.push(who) }
+    meth := lastPart(entry.text("method"))
+    if meth != "" { headParts.push(meth) }
+    if entry.text("resource") != "" { headParts.push(entry.text("resource")) }
+    if entry.text("message") != "" { headParts.push(entry.text("message")) }
+    head := join(headParts, " ")
+
+    var extra: string[] = []
+    if code != "OK" && statusObj.text("message") != "" {
+        extra.push(statusObj.text("message"))
+    }
+    if entry.text("clientIp") != "" { extra.push("ip=" + entry.text("clientIp")) }
+    if entry.text("userAgent") != "" { extra.push("ua=" + entry.text("userAgent")) }
+    return extra.length > 0 ? head + " (" + join(extra, ", ") + ")" : head
+}

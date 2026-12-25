@@ -1,0 +1,1679 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith
+} from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    requireListPage,
+    withinListCap,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    buildContext,
+    consulRequest,
+    encodeKey,
+    extractHost,
+    isPermissionRefused,
+    joinId,
+    splitId
+} from "./api"
+import {
+    configKinds,
+    configTemplate as makeConfigTemplate,
+    consulWrittenConfigKinds,
+    makeInstance,
+    intentionId,
+    mapCheck,
+    mapConfigEntry,
+    mapIntention,
+    mapNamespace,
+    mapNode,
+    mapPartition,
+    mapPeering,
+    mapPolicy,
+    mapRole,
+    mapService,
+    mapSession,
+    mapToken,
+    parseMeta,
+    writableConfigKinds
+} from "./mappers"
+import {
+    editRulesCommand,
+    renderConsulDetail,
+    renderConsulSidebar
+} from "./render"
+
+func maxChecks() number { return 100000 }
+func maxPolicyRuleReads() number { return 1000 }
+func kvPageSize() number { return 200 }
+func builtInPolicyId() string { return "00000000-0000-0000-0000-000000000001" }
+func anonymousTokenId() string { return "00000000-0000-0000-0000-000000000002" }
+
+func policyTemplate() string {
+    return "service_prefix \"\" {\n  policy = \"read\"\n}\n\nnode_prefix \"\" {\n  policy = \"read\"\n}\n"
+}
+
+export func configTemplate(kind: string, name: string) string {
+    return makeConfigTemplate(kind, name)
+}
+
+func splitCommaList(raw: string) string[] {
+    if raw == "" { return [] }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+// A policy-picker answers a JSON array; text fields a comma list. Normalised to a comma list.
+export func pickerList(raw: string) string {
+    t := trim(raw)
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var items: string[] = []
+            for item in parsed.list() {
+                items.push(item.asText())
+            }
+            return join(items, ",")
+        }
+    }
+    return t
+}
+
+func makeNameLinks(raw: string) Json[] {
+    var out: Json[] = []
+    for name in splitCommaList(raw) {
+        out.push(Json { Name: name })
+    }
+    return out
+}
+
+func makeServiceIdentities(raw: string) Json[] {
+    var out: Json[] = []
+    for svc in splitCommaList(raw) {
+        out.push(Json { ServiceName: svc })
+    }
+    return out
+}
+
+func isOptionalEmpty(status: number, errMsg: string) bool {
+    if status == 404 || status == 501 { return true }
+    if status == 400 && testPattern("not (supported|enabled)|ACL support disabled|enterprise", "i", errMsg) {
+        return true
+    }
+    if (status == 400 || status == 500) && testPattern("must be enabled", "i", errMsg) {
+        return true
+    }
+    if status == 401 && testPattern("ACL support disabled", "i", errMsg) {
+        return true
+    }
+    return false
+}
+
+func parseConfigEntry(raw: string, fallbackKind: string) Json {
+    parsed := readJson(raw)
+    if !parsed.exists() {
+        return Json { ok: false, status: 400, error: "Consul plugin: the config entry is not valid JSON" }
+    }
+    if parsed.kind() != "object" {
+        return Json { ok: false, status: 400, error: "Consul plugin: the config entry must be a JSON object" }
+    }
+    var entry = parsed
+    if fallbackKind != "" && entry.text("Kind") == "" {
+        entry = entry.set("Kind", jsonValue(fallbackKind))
+    }
+    kind := entry.text("Kind")
+    name := entry.text("Name")
+    if kind == "" || name == "" {
+        return Json { ok: false, status: 400, error: "Consul plugin: the config entry needs Kind and Name" }
+    }
+    if includes(consulWrittenConfigKinds(), kind) {
+        return Json {
+            ok: false,
+            status: 400,
+            error: "Consul plugin: Consul writes " + kind + " entries itself, from the api-gateway and its routes; edit those instead"
+        }
+    }
+    return Json { ok: true, entry }
+}
+
+func preflightProbes() Json[] {
+    return [
+        Json {
+            id: "catalog",
+            path: "/catalog/services",
+            query: Json {},
+            requiredPermissions: [
+                Json {
+                    id: "node_prefix \"\" { policy = \"read\" }  service_prefix \"\" { policy = \"read\" }",
+                    label: "node and service read"
+                }
+            ]
+        },
+        Json {
+            id: "kv",
+            path: "/kv/",
+            query: Json { keys: true, separator: "/" },
+            requiredPermissions: [
+                Json {
+                    id: "key_prefix \"\" { policy = \"write\" }",
+                    label: "key write"
+                }
+            ]
+        },
+        Json {
+            id: "mesh",
+            path: "/connect/intentions",
+            query: Json {},
+            requiredPermissions: [
+                Json {
+                    id: "mesh = \"write\"  service_prefix \"\" { policy = \"write\" intentions = \"write\" }",
+                    label: "mesh and intentions write"
+                }
+            ]
+        },
+        Json {
+            id: "acl",
+            path: "/acl/policies",
+            query: Json {},
+            requiredPermissions: [
+                Json {
+                    id: "acl = \"write\"",
+                    label: "acl write"
+                }
+            ]
+        },
+        Json {
+            id: "operator",
+            path: "/operator/raft/configuration",
+            query: Json {},
+            requiredPermissions: [
+                Json {
+                    id: "operator = \"write\"  peering = \"write\"",
+                    label: "operator and peering write"
+                }
+            ]
+        }
+    ]
+}
+
+export func createConsulClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    ctxRes := buildContext(credentials)
+    if !ctxRes.flag("ok") {
+        return null
+    }
+    ctx := ctxRes
+    http := httpOf(services)
+
+    apiGet := (path: string, query: Json) => {
+        return consulRequest(ctx, http, path, Json { method: "GET", query })
+    }
+
+    apiPut := (path: string, body: Json, hasBody: bool, query: Json) => {
+        return consulRequest(ctx, http, path, Json { method: "PUT", body, hasBody, query })
+    }
+
+    apiPost := (path: string, body: Json) => {
+        return consulRequest(ctx, http, path, Json { method: "POST", body, hasBody: true })
+    }
+
+    apiDelete := (path: string, query: Json) => {
+        return consulRequest(ctx, http, path, Json { method: "DELETE", query })
+    }
+
+    readRows := (path: string) => {
+        res := apiGet(path, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), incomplete: false, rows: [], filteredByAcls: false }
+        }
+        body := res.get("body")
+        if body.kind() == "null" {
+            return Json { ok: true, status: res.num("status"), rows: [], filteredByAcls: res.flag("filteredByAcls"), incomplete: false, error: "" }
+        }
+        checked := requireListPage(body, "Consul", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: checked.text("error"), incomplete: true, rows: [], filteredByAcls: false }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            rows: checked.get("items"),
+            filteredByAcls: res.flag("filteredByAcls"),
+            incomplete: false,
+            error: ""
+        }
+    }
+
+    listed := (path: string, idPrefixes: string[]) => {
+        res := readRows(path)
+        if !res.flag("ok") { return res }
+        if res.flag("filteredByAcls") {
+            reportUnreadListPart(Json { idPrefixes })
+        }
+        return res
+    }
+
+    optionalListed := (path: string, idPrefixes: string[]) => {
+        res := listed(path, idPrefixes)
+        if res.flag("ok") { return res }
+        if !res.flag("incomplete") && isOptionalEmpty(res.num("status"), res.text("error")) {
+            return Json { ok: true, status: 200, rows: [], filteredByAcls: false, incomplete: false, error: "" }
+        }
+        return res
+    }
+
+    serviceTags := (keepFiltered: bool) => {
+        path := "/catalog/services"
+        res := apiGet(path, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), incomplete: false, body: Json {} }
+        }
+        body := res.get("body")
+        if body.kind() == "null" {
+            return Json { ok: true, status: res.num("status"), body: Json {}, incomplete: false, error: "" }
+        }
+        if body.kind() != "object" {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: "Consul answered " + path + " with a page that is not a list: it was a " + body.kind() + ". Refusing to read that as the end of the list.",
+                incomplete: true,
+                body: Json {}
+            }
+        }
+        if keepFiltered && res.flag("filteredByAcls") {
+            reportUnreadListPart(Json { idPrefixes: [""] })
+        }
+        return Json { ok: true, status: res.num("status"), body, incomplete: false, error: "" }
+    }
+
+    readChecksOrRefused := (path: string) => {
+        res := readRows(path)
+        if res.flag("ok") { return res }
+        if !res.flag("incomplete") && isPermissionRefused(res.num("status"), res.text("error")) {
+            return Json { ok: true, status: 200, rows: [], incomplete: false, error: "" }
+        }
+        return res
+    }
+
+    buildCluster := (accountId: string) => {
+        leaderRes := apiGet("/status/leader", Json {})
+        if !leaderRes.flag("ok") {
+            return Json { ok: false, status: leaderRes.num("status"), error: leaderRes.text("error") }
+        }
+        leader := leaderRes.get("body").asText()
+        selfRes := apiGet("/agent/self", Json {})
+        raftRes := apiGet("/operator/raft/configuration", Json {})
+        autoRes := apiGet("/operator/autopilot/health", Json {})
+        dcsRes := apiGet("/catalog/datacenters", Json {})
+        membersRes := apiGet("/agent/members", Json {})
+        nodesRes := apiGet("/catalog/nodes", Json {})
+        svcsRes := apiGet("/catalog/services", Json {})
+        checksRes := readRows("/health/state/any")
+        if !checksRes.flag("ok") && checksRes.flag("incomplete") {
+            return Json { ok: false, status: checksRes.num("status"), error: checksRes.text("error") }
+        }
+
+        selfCfg := selfRes.flag("ok") && selfRes.get("body").kind() == "object" ? selfRes.get("body").get("Config") : Json {}
+        dc := selfCfg.text("Datacenter") != "" ? selfCfg.text("Datacenter") : ctx.text("datacenter")
+        host := extractHost(ctx.text("address"))
+        title := (dc != "" ? dc : "consul") + " · " + host
+
+        var fields = Json {
+            address: ctx.text("address"),
+            datacenter: dc,
+            leader
+        }
+        if selfCfg.kind() == "object" {
+            if selfCfg.get("Version").present() { fields = fields.set("version", selfCfg.get("Version")) }
+            if selfCfg.get("NodeName").present() { fields = fields.set("agentNode", selfCfg.get("NodeName")) }
+            if selfCfg.get("Server").kind() == "boolean" { fields = fields.set("agentIsServer", selfCfg.get("Server")) }
+        }
+        if raftRes.flag("ok") && raftRes.get("body").kind() == "object" {
+            servers := raftRes.get("body").rows("Servers")
+            fields = fields.set("raftServers", jsonValue(servers.length))
+            var voters = 0
+            for srv in servers {
+                if srv.flag("Voter") { voters = voters + 1 }
+            }
+            fields = fields.set("voters", jsonValue(voters))
+        }
+        if autoRes.flag("ok") && autoRes.get("body").kind() == "object" {
+            ab := autoRes.get("body")
+            if ab.get("Healthy").kind() == "boolean" { fields = fields.set("healthy", ab.get("Healthy")) }
+            if ab.get("FailureTolerance").kind() == "number" { fields = fields.set("failureTolerance", ab.get("FailureTolerance")) }
+        }
+        if dcsRes.flag("ok") && dcsRes.get("body").kind() == "array" {
+            var dcList: string[] = []
+            for d in dcsRes.get("body").list() { dcList.push(d.asText()) }
+            fields = fields.set("datacenters", jsonValue(join(dcList, ", ")))
+        }
+        if membersRes.flag("ok") && membersRes.get("body").kind() == "array" {
+            fields = fields.set("members", jsonValue(membersRes.get("body").list().length))
+        }
+        if nodesRes.flag("ok") && nodesRes.get("body").kind() == "array" {
+            fields = fields.set("nodes", jsonValue(nodesRes.get("body").list().length))
+        }
+        if svcsRes.flag("ok") && svcsRes.get("body").kind() == "object" {
+            fields = fields.set("services", jsonValue(svcsRes.get("body").keys().length))
+        }
+        if checksRes.flag("ok") {
+            var crit = 0
+            var warn = 0
+            for ch in checksRes.rows("rows") {
+                st := ch.text("Status")
+                if st == "critical" { crit = crit + 1 }
+                else if st == "warning" { warn = warn + 1 }
+            }
+            fields = fields.set("criticalChecks", jsonValue(crit))
+            fields = fields.set("warningChecks", jsonValue(warn))
+        }
+
+        item := makeInstance(
+            accountId,
+            "consul-cluster",
+            "cluster",
+            title,
+            fields,
+            Json { address: ctx.text("address"), datacenter: dc }
+        )
+        return Json { ok: true, resource: item }
+    }
+
+    listConfigEntries := (accountId: string) => {
+        var all: Json[] = []
+        for k in configKinds() {
+            prefix := accountId + ":consul-config-entry:" + k + "/"
+            res := optionalListed("/config/" + k, [prefix])
+            if !res.flag("ok") {
+                errMsg := res.text("error")
+                if !res.flag("incomplete") && testPattern("invalid config entry kind", "i", errMsg) {
+                    continue
+                }
+                if !res.flag("incomplete") && isPermissionRefused(res.num("status"), errMsg) &&
+                    reportUnreadListPart(Json { idPrefixes: [prefix] }) {
+                    continue
+                }
+                return Json { ok: false, status: res.num("status"), error: errMsg, items: [] }
+            }
+            for e in res.rows("rows") {
+                all.push(mapConfigEntry(accountId, e))
+            }
+        }
+        return Json { ok: true, status: 200, items: all, error: "" }
+    }
+
+    listPolicies := (accountId: string) => {
+        listedRes := optionalListed("/acl/policies", [""])
+        if !listedRes.flag("ok") {
+            return Json { ok: false, status: listedRes.num("status"), error: listedRes.text("error"), items: [] }
+        }
+        rows := listedRes.rows("rows")
+        reads := min(rows.length, maxPolicyRuleReads())
+        var out: Json[] = []
+        var i = 0
+        for i < rows.length {
+            p := rows[i]
+            if i < reads && p.text("ID") != "" {
+                detailRes := apiGet("/acl/policy/" + encodeUrlComponent(p.text("ID")), Json {})
+                if detailRes.flag("ok") && detailRes.get("body").kind() == "object" {
+                    out.push(mapPolicy(accountId, detailRes.get("body")))
+                } else if detailRes.num("status") == 403 || detailRes.num("status") == 404 {
+                    out.push(mapPolicy(accountId, p))
+                } else {
+                    return Json { ok: false, status: detailRes.num("status"), error: detailRes.text("error"), items: [] }
+                }
+            } else {
+                out.push(mapPolicy(accountId, p))
+            }
+            i = i + 1
+        }
+        return Json { ok: true, status: 200, items: out, error: "" }
+    }
+
+    listType := (typeId: string, accountId: string) => {
+        if typeId == "consul-cluster" {
+            res := buildCluster(accountId)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            return Json { ok: true, status: 200, items: [res.get("resource")], error: "" }
+        }
+        if typeId == "consul-node" {
+            nodesRes := listed("/catalog/nodes", [""])
+            if !nodesRes.flag("ok") { return Json { ok: false, status: nodesRes.num("status"), error: nodesRes.text("error"), items: [] } }
+            checksRes := readChecksOrRefused("/health/state/any")
+            if !checksRes.flag("ok") { return Json { ok: false, status: checksRes.num("status"), error: checksRes.text("error"), items: [] } }
+            allChecks := checksRes.rows("rows")
+            var items: Json[] = []
+            for n in nodesRes.rows("rows") {
+                nodeName := n.text("Node")
+                var nodeChecks: Json[] = []
+                for ch in allChecks {
+                    if ch.text("Node") == nodeName { nodeChecks.push(ch) }
+                }
+                items.push(mapNode(accountId, n, nodeChecks, jsonValue(null)))
+            }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-service" {
+            svcsRes := serviceTags(true)
+            if !svcsRes.flag("ok") { return Json { ok: false, status: svcsRes.num("status"), error: svcsRes.text("error"), items: [] } }
+            checksRes := readChecksOrRefused("/health/state/any")
+            if !checksRes.flag("ok") { return Json { ok: false, status: checksRes.num("status"), error: checksRes.text("error"), items: [] } }
+            allChecks := checksRes.rows("rows")
+            svcsBody := svcsRes.get("body")
+            var items: Json[] = []
+            for name in svcsBody.keys() {
+                var tags: string[] = []
+                for t in svcsBody.rows(name) { tags.push(t.asText()) }
+                var svcChecks: Json[] = []
+                for ch in allChecks {
+                    if ch.text("ServiceName") == name { svcChecks.push(ch) }
+                }
+                extra := name == "consul" ? Json { kind: "consul servers" } : Json {}
+                items.push(mapService(accountId, name, tags, svcChecks, extra))
+            }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-check" {
+            res := listed("/health/state/any", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            capped := withinListCap(res.rows("rows"), maxChecks(), "Consul", "/health/state/any")
+            if !capped.flag("ok") { return Json { ok: false, status: 0, error: capped.text("error"), items: [] } }
+            var items: Json[] = []
+            for c in capped.rows("items") { items.push(mapCheck(accountId, c)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-intention" {
+            res := optionalListed("/connect/intentions", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for item in res.rows("rows") { items.push(mapIntention(accountId, item)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-config-entry" {
+            return listConfigEntries(accountId)
+        }
+        if typeId == "consul-acl-policy" {
+            return listPolicies(accountId)
+        }
+        if typeId == "consul-acl-role" {
+            res := optionalListed("/acl/roles", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for r in res.rows("rows") { items.push(mapRole(accountId, r)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-acl-token" {
+            res := optionalListed("/acl/tokens", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for t in res.rows("rows") { items.push(mapToken(accountId, t)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-session" {
+            res := listed("/session/list", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for s in res.rows("rows") { items.push(mapSession(accountId, s)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-peering" {
+            res := optionalListed("/peerings", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for p in res.rows("rows") { items.push(mapPeering(accountId, p)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-namespace" {
+            res := optionalListed("/namespaces", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for n in res.rows("rows") { items.push(mapNamespace(accountId, n)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "consul-partition" {
+            res := optionalListed("/partitions", [""])
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] } }
+            var items: Json[] = []
+            for p in res.rows("rows") { items.push(mapPartition(accountId, p)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        return Json { ok: true, status: 200, items: [], error: "" }
+    }
+
+    fetchResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "consul-cluster" {
+            return buildCluster(accountId)
+        }
+        if typeId == "consul-node" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            name := sp.rows("parts")[0].asText()
+            svcRes := apiGet("/catalog/node-services/" + encodeUrlComponent(name), Json {})
+            if !svcRes.flag("ok") { return Json { ok: false, status: svcRes.num("status"), error: svcRes.text("error") } }
+            checksRes := readChecksOrRefused("/health/node/" + encodeUrlComponent(name))
+            if !checksRes.flag("ok") { return Json { ok: false, status: checksRes.num("status"), error: checksRes.text("error") } }
+            body := svcRes.get("body")
+            if body.kind() != "object" || body.get("Node").kind() != "object" {
+                return Json { ok: false, status: 404, error: "Consul plugin: node \"" + name + "\" is not in the catalog" }
+            }
+            return Json {
+                ok: true,
+                resource: mapNode(accountId, body.get("Node"), checksRes.rows("rows"), jsonValue(body.rows("Services").length))
+            }
+        }
+        if typeId == "consul-service" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            name := parts[0].asText()
+            ns := parts.length > 1 ? parts[1].asText() : ""
+            q := ns != "" ? Json { ns } : Json {}
+            res := apiGet("/health/service/" + encodeUrlComponent(name), q)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            rows := res.get("body").list()
+            var tags: string[] = []
+            var checks: Json[] = []
+            for row in rows {
+                for t in row.get("Service").rows("Tags") { tags.push(t.asText()) }
+                for c in row.rows("Checks") { checks.push(c) }
+            }
+            var extra = Json { instances: rows.length }
+            if rows.length > 0 && rows[0].get("Service").text("Kind") != "" {
+                extra = extra.set("kind", jsonValue(rows[0].get("Service").text("Kind")))
+            }
+            if ns != "" { extra = extra.set("namespace", jsonValue(ns)) }
+            return Json { ok: true, resource: mapService(accountId, name, tags, checks, extra) }
+        }
+        if typeId == "consul-intention" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            source := parts[0].asText()
+            destination := parts[1].asText()
+            if startsWith(source, "peer:") {
+                res := apiGet("/connect/intentions", Json {})
+                if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+                for item in res.get("body").list() {
+                    if intentionId(item) == id {
+                        return Json { ok: true, resource: mapIntention(accountId, item) }
+                    }
+                }
+                return Json { ok: false, status: 404, error: "Consul plugin: intention not found" }
+            }
+            res := apiGet("/connect/intentions/exact", Json { source, destination })
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapIntention(accountId, res.get("body")) }
+        }
+        if typeId == "consul-config-entry" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            kind := parts[0].asText()
+            name := parts[1].asText()
+            ns := parts.length > 2 ? parts[2].asText() : ""
+            q := ns != "" ? Json { ns } : Json {}
+            res := apiGet("/config/" + encodeUrlComponent(kind) + "/" + encodeUrlComponent(name), q)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapConfigEntry(accountId, res.get("body")) }
+        }
+        if typeId == "consul-acl-policy" {
+            res := apiGet("/acl/policy/" + encodeUrlComponent(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapPolicy(accountId, res.get("body")) }
+        }
+        if typeId == "consul-acl-role" {
+            res := apiGet("/acl/role/" + encodeUrlComponent(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapRole(accountId, res.get("body")) }
+        }
+        if typeId == "consul-acl-token" {
+            res := apiGet("/acl/token/" + encodeUrlComponent(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapToken(accountId, res.get("body")) }
+        }
+        if typeId == "consul-session" {
+            res := apiGet("/session/info/" + encodeUrlComponent(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            rows := res.get("body").list()
+            if rows.length == 0 {
+                return Json { ok: false, status: 404, error: "Consul plugin: the session no longer exists" }
+            }
+            return Json { ok: true, resource: mapSession(accountId, rows[0]) }
+        }
+        if typeId == "consul-peering" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            name := sp.rows("parts")[0].asText()
+            res := apiGet("/peering/" + encodeUrlComponent(name), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapPeering(accountId, res.get("body")) }
+        }
+        if typeId == "consul-namespace" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            name := sp.rows("parts")[0].asText()
+            res := apiGet("/namespace/" + encodeUrlComponent(name), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapNamespace(accountId, res.get("body")) }
+        }
+        if typeId == "consul-partition" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            name := sp.rows("parts")[0].asText()
+            res := apiGet("/partition/" + encodeUrlComponent(name), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            p := res.get("body")
+            return Json {
+                ok: true,
+                resource: makeInstance(
+                    accountId,
+                    "consul-partition",
+                    id,
+                    p.text("Name"),
+                    Json { name: p.get("Name"), description: p.get("Description") },
+                    Json { name: p.text("Name") }
+                )
+            }
+        }
+        if typeId == "consul-check" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            node := parts[0].asText()
+            checkId := parts[1].asText()
+            res := apiGet("/health/node/" + encodeUrlComponent(node), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            for ch in res.get("body").list() {
+                if ch.text("CheckID") == checkId {
+                    return Json { ok: true, resource: mapCheck(accountId, ch) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Consul plugin: check not found" }
+        }
+        return Json { ok: false, status: 404, error: "Consul plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    doUpdateResource := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        has := (k: string) => fields.get(k).exists()
+        text := (k: string) => trim(fields.text(k))
+
+        if typeId == "consul-intention" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            source := parts[0].asText()
+            destination := parts[1].asText()
+            if startsWith(source, "peer:") {
+                return Json { ok: false, status: 400, error: "Consul plugin: intentions from a peer are edited in the service-intentions config entry" }
+            }
+            curRes := apiGet("/connect/intentions/exact", Json { source, destination })
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            l7 := cur.rows("Permissions").length > 0
+            if l7 && has("action") && text("action") != "" {
+                return Json { ok: false, status: 400, error: "Consul plugin: this is an L7 intention; change its permissions in the service-intentions config entry" }
+            }
+            var payload = Json {
+                SourceType: cur.text("SourceType") != "" ? cur.text("SourceType") : "consul",
+                Description: has("description") ? text("description") : cur.text("Description")
+            }
+            if l7 {
+                payload = payload.set("Permissions", cur.get("Permissions"))
+            } else {
+                payload = payload.set("Action", jsonValue(has("action") ? text("action") : cur.text("Action")))
+            }
+            putRes := apiPut("/connect/intentions/exact", payload, true, Json { source, destination })
+            if !putRes.flag("ok") { return putRes }
+            return fetchResource(typeId, resourceId, accountId)
+        }
+
+        if typeId == "consul-acl-policy" {
+            curRes := apiGet("/acl/policy/" + encodeUrlComponent(id), Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            dcs := has("datacenters") ? jsonValue(splitCommaList(fields.text("datacenters"))) :
+                (cur.get("Datacenters").kind() == "array" ? cur.get("Datacenters") : jsonValue([]))
+            payload := Json {
+                ID: id,
+                Name: has("name") ? text("name") : cur.text("Name"),
+                Description: has("description") ? text("description") : cur.text("Description"),
+                Rules: has("rules") ? fields.text("rules") : cur.text("Rules"),
+                Datacenters: dcs
+            }
+            putRes := apiPut("/acl/policy/" + encodeUrlComponent(id), payload, true, Json {})
+            if !putRes.flag("ok") { return putRes }
+            return fetchResource(typeId, resourceId, accountId)
+        }
+
+        if typeId == "consul-acl-role" {
+            curRes := apiGet("/acl/role/" + encodeUrlComponent(id), Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            var payload = cur.kind() == "object" ? cur : Json {}
+            payload = payload.set("ID", jsonValue(id))
+            if has("name") { payload = payload.set("Name", jsonValue(text("name"))) }
+            if has("description") { payload = payload.set("Description", jsonValue(text("description"))) }
+            if has("policies") {
+                payload = payload.set("Policies", jsonValue(makeNameLinks(pickerList(fields.text("policies")))))
+            }
+            if has("serviceIdentities") {
+                payload = payload.set("ServiceIdentities", jsonValue(makeServiceIdentities(fields.text("serviceIdentities"))))
+            }
+            putRes := apiPut("/acl/role/" + encodeUrlComponent(id), payload, true, Json {})
+            if !putRes.flag("ok") { return putRes }
+            return fetchResource(typeId, resourceId, accountId)
+        }
+
+        if typeId == "consul-acl-token" {
+            curRes := apiGet("/acl/token/" + encodeUrlComponent(id), Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            var payload = Json {
+                AccessorID: id,
+                Description: has("description") ? text("description") : cur.text("Description"),
+                Policies: has("policies") ? jsonValue(makeNameLinks(pickerList(fields.text("policies")))) : cur.get("Policies"),
+                Roles: has("roles") ? jsonValue(makeNameLinks(pickerList(fields.text("roles")))) : cur.get("Roles"),
+                ServiceIdentities: has("serviceIdentities") ? jsonValue(makeServiceIdentities(fields.text("serviceIdentities"))) : cur.get("ServiceIdentities"),
+                NodeIdentities: cur.get("NodeIdentities"),
+                Local: cur.get("Local")
+            }
+            putRes := apiPut("/acl/token/" + encodeUrlComponent(id), payload, true, Json {})
+            if !putRes.flag("ok") { return putRes }
+            return fetchResource(typeId, resourceId, accountId)
+        }
+
+        if typeId == "consul-namespace" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            name := sp.rows("parts")[0].asText()
+            curRes := apiGet("/namespace/" + encodeUrlComponent(name), Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            var payload = cur.kind() == "object" ? cur : Json {}
+            payload = payload.set("Name", jsonValue(name))
+            if has("description") { payload = payload.set("Description", jsonValue(text("description"))) }
+            if has("meta") { payload = payload.set("Meta", parseMeta(fields.text("meta"))) }
+            putRes := apiPut("/namespace/" + encodeUrlComponent(name), payload, true, Json {})
+            if !putRes.flag("ok") { return putRes }
+            return fetchResource(typeId, resourceId, accountId)
+        }
+
+        if typeId == "consul-partition" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            name := sp.rows("parts")[0].asText()
+            putRes := apiPut("/partition/" + encodeUrlComponent(name), Json { Name: name, Description: text("description") }, true, Json {})
+            if !putRes.flag("ok") { return putRes }
+            return fetchResource(typeId, resourceId, accountId)
+        }
+
+        return Json { ok: false, status: 400, error: "Consul plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain-specific capabilities
+    // -------------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listKvKeys", (args: Json[]) => {
+        params := args.length > 3 ? args[3] : Json {}
+        prefix := params.text("prefix")
+        res := apiGet("/kv/" + encodeKey(prefix), Json { keys: true })
+        var keys: string[] = []
+        if !res.flag("ok") {
+            if res.num("status") != 404 {
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+        } else {
+            for k in res.get("body").list() {
+                keys.push(k.asText())
+            }
+        }
+        sortedKeys := sorted(keys, compareText)
+        rawCursor := params.text("cursor")
+        parsedStart := rawCursor != "" ? parseNumber(rawCursor) : 0
+        start := finite(parsedStart) && parsedStart > 0 ? parsedStart : 0
+        rawLimit := params.get("limit").kind() == "number" ? params.num("limit") : kvPageSize()
+        size := min(max(rawLimit, 1), 1000)
+
+        var items: Json[] = []
+        var i = start
+        end := min(start + size, sortedKeys.length)
+        for i < end {
+            items.push(Json { name: sortedKeys[i] })
+            i = i + 1
+        }
+        var out = Json { items }
+        if start + size < sortedKeys.length {
+            out = out.set("nextCursor", jsonValue("" + (start + size)))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("getKvValue", (args: Json[]) => {
+        key := args.length > 3 ? args[3].asText() : ""
+        res := consulRequest(ctx, http, "/kv/" + encodeKey(key), Json {
+            method: "GET",
+            query: Json { raw: true },
+            text: true
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("body")))
+    })
+
+    capabilities.put("putKvValue", (args: Json[]) => {
+        key := args.length > 3 ? args[3].asText() : ""
+        value := args.length > 4 ? args[4].asText() : ""
+        res := consulRequest(ctx, http, "/kv/" + encodeKey(key), Json {
+            method: "PUT",
+            hasRaw: true,
+            raw: value
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        if res.get("body").kind() == "boolean" && !res.get("body").asBool() {
+            return ClientReply.Err("Consul plugin: the write was refused (the key is locked by a session)", 0)
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteKvKey", (args: Json[]) => {
+        key := args.length > 3 ? args[3].asText() : ""
+        res := apiDelete("/kv/" + encodeKey(key), Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        v := decodePromptArgs(rawCmdArgs)
+        if typeId == "consul-acl-policy" && command == editRulesCommand() {
+            res := doUpdateResource(typeId, resourceId, accountId, Json { rules: v.text("rules") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("Consul plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sp := splitId(externalIdOf(resourceId), 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+        parts := sp.rows("parts")
+        kind := parts[0].asText()
+        name := parts[1].asText()
+        ns := parts.length > 2 ? parts[2].asText() : ""
+        q := ns != "" ? Json { ns } : Json {}
+        res := apiGet("/config/" + encodeUrlComponent(kind) + "/" + encodeUrlComponent(name), q)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        cleaned := res.get("body").dropKey("CreateIndex").dropKey("ModifyIndex").dropKey("Hash")
+        return ClientReply.Ok(jsonValue(cleaned.pretty()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : ""
+        sp := splitId(externalIdOf(resourceId), 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+        parts := sp.rows("parts")
+        kind := parts[0].asText()
+        name := parts[1].asText()
+        ns := parts.length > 2 ? parts[2].asText() : ""
+        parsed := parseConfigEntry(manifestText, kind)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), parsed.num("status")) }
+        entry := parsed.get("entry")
+        if entry.text("Kind") != kind || entry.text("Name") != name {
+            return ClientReply.Err("Consul plugin: Kind and Name must stay " + kind + "/" + name + "; create a new entry instead", 400)
+        }
+        qGet := ns != "" ? Json { ns } : Json {}
+        curRes := apiGet("/config/" + encodeUrlComponent(kind) + "/" + encodeUrlComponent(name), qGet)
+        if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+        var qPut = Json {}
+        modIdx := curRes.get("body").num("ModifyIndex")
+        if modIdx > 0 { qPut = qPut.set("cas", jsonValue(modIdx)) }
+        if ns != "" { qPut = qPut.set("ns", jsonValue(ns)) }
+        putRes := apiPut("/config", entry, true, qPut)
+        if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        if putRes.get("body").kind() == "boolean" && !putRes.get("body").asBool() {
+            return ClientReply.Err("Consul plugin: the entry changed since it was opened; reload and try again", 409)
+        }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listType(typeId, accountId)
+            if !res.flag("ok") {
+                if isPermissionRefused(res.num("status"), res.text("error")) &&
+                    reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            id := externalIdOf(resourceId)
+            if typeId == "consul-acl-token" && outputKey == "secretId" {
+                res := apiGet("/acl/token/" + encodeUrlComponent(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue(res.get("body").text("SecretID")))
+            }
+            if typeId == "consul-acl-policy" && outputKey == "rules" {
+                res := apiGet("/acl/policy/" + encodeUrlComponent(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue(res.get("body").text("Rules")))
+            }
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() && outVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(outVal.asText()))
+            }
+            fieldVal := r.get("fields").get(outputKey)
+            if fieldVal.present() && fieldVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(fieldVal.asText()))
+            }
+            return ClientReply.Ok(jsonValue(""))
+        },
+        enrichDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+            if typeId == "consul-service" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Ok(resource) }
+                parts := sp.rows("parts")
+                name := parts[0].asText()
+                ns := parts.length > 1 ? parts[1].asText() : ""
+                q := ns != "" ? Json { ns } : Json {}
+                res := apiGet("/health/service/" + encodeUrlComponent(name), q)
+                if !res.flag("ok") { return ClientReply.Ok(resource) }
+                var instRows: Json[] = []
+                for row in res.get("body").list() {
+                    var worst = "passing"
+                    for ch in row.rows("Checks") {
+                        st := ch.text("Status")
+                        if st == "critical" {
+                            worst = "critical"
+                        } else if st == "warning" && worst != "critical" {
+                            worst = "warning"
+                        }
+                    }
+                    svcObj := row.get("Service")
+                    nodeObj := row.get("Node")
+                    addr := svcObj.text("Address") != "" ? svcObj.text("Address") : nodeObj.text("Address")
+                    port := svcObj.get("Port").present() ? svcObj.get("Port").asText() : ""
+                    var tags: string[] = []
+                    for t in svcObj.rows("Tags") { tags.push(t.asText()) }
+                    instRows.push(Json {
+                        id: svcObj.text("ID"),
+                        node: nodeObj.text("Node"),
+                        address: addr + ":" + port,
+                        tags: join(tags, ", "),
+                        health: worst
+                    })
+                }
+                updated := resource.set("resolvedOutputs", outputs.set("__instances__", jsonValue(jsonValue(instRows).encode())))
+                return ClientReply.Ok(updated)
+            }
+
+            if typeId == "consul-node" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Ok(resource) }
+                name := sp.rows("parts")[0].asText()
+                res := apiGet("/catalog/node-services/" + encodeUrlComponent(name), Json {})
+                if !res.flag("ok") || res.get("body").kind() != "object" { return ClientReply.Ok(resource) }
+                var svcRows: Json[] = []
+                for s in res.get("body").rows("Services") {
+                    var tags: string[] = []
+                    for t in s.rows("Tags") { tags.push(t.asText()) }
+                    port := s.get("Port").present() ? s.get("Port").asText() : ""
+                    svcRows.push(Json {
+                        id: s.text("ID"),
+                        service: s.text("Service"),
+                        port,
+                        tags: join(tags, ", ")
+                    })
+                }
+                updated := resource.set("resolvedOutputs", outputs.set("__services__", jsonValue(jsonValue(svcRows).encode())))
+                return ClientReply.Ok(updated)
+            }
+
+            if typeId == "consul-acl-policy" && !outputs.get("rules").exists() {
+                res := apiGet("/acl/policy/" + encodeUrlComponent(id), Json {})
+                if !res.flag("ok") || res.get("body").kind() != "object" { return ClientReply.Ok(resource) }
+                rulesVal := res.get("body").get("Rules")
+                if rulesVal.present() && rulesVal.kind() != "null" {
+                    updated := resource.set("resolvedOutputs", outputs.set("rules", jsonValue(rulesVal.asText())))
+                    return ClientReply.Ok(updated)
+                }
+            }
+
+            return ClientReply.Ok(resource)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            if typeId != "consul-cluster" && typeId != "consul-service" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            critKey := typeId == "consul-cluster" ? "criticalChecks" : "critical"
+            critical := f.get(critKey).kind() == "number" ? f.num(critKey) : 0
+            firstStat := typeId == "consul-cluster" ?
+                Json { label: "Services", value: f.get("services").present() ? f.get("services").asText() : "?" } :
+                Json { label: "Instances", value: f.get("instances").present() ? f.get("instances").asText() : "?" }
+            secondStat := Json {
+                label: "Critical",
+                value: "" + critical,
+                variant: critical > 0 ? "status-error" : "status-healthy"
+            }
+            return ClientReply.Ok(jsonValue([firstStat, secondStat]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            timestamp := now()
+
+            if typeId == "consul-service" {
+                res := fetchResource(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("resource").get("fields")
+                var series: Json[] = []
+                if f.get("instances").kind() == "number" && finite(f.num("instances")) {
+                    series.push(Json { label: "Instances", unit: "count", points: [Json { timestamp, value: f.num("instances") }] })
+                }
+                if f.get("critical").kind() == "number" && finite(f.num("critical")) {
+                    series.push(Json { label: "Critical checks", unit: "count", points: [Json { timestamp, value: f.num("critical") }] })
+                }
+                return ClientReply.Ok(jsonValue(series))
+            }
+
+            if typeId != "consul-cluster" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+
+            res := apiGet("/agent/metrics", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            m := res.get("body")
+            gaugeMap := Json {
+                "consul.raft.leader.oldestLogAge": Json { label: "Oldest Raft log age", unit: "ms" },
+                "consul.autopilot.failure_tolerance": Json { label: "Failure tolerance", unit: "count" },
+                "consul.autopilot.healthy": Json { label: "Autopilot healthy", unit: "bool" },
+                "consul.catalog.service.count": Json { label: "Services", unit: "count" },
+                "consul.runtime.num_goroutines": Json { label: "Goroutines", unit: "count" },
+                "consul.runtime.alloc_bytes": Json { label: "Memory allocated", unit: "bytes" },
+                "consul.consul.members.clients": Json { label: "Client members", unit: "count" },
+                "consul.consul.members.servers": Json { label: "Server members", unit: "count" },
+                "consul.consul.state.nodes": Json { label: "Nodes", unit: "count" },
+                "consul.consul.state.services": Json { label: "Service instances", unit: "count" },
+                "consul.consul.state.kv_entries": Json { label: "KV entries", unit: "count" }
+            }
+            sampleMap := Json {
+                "consul.raft.commitTime": Json { label: "Raft commit time", unit: "ms" },
+                "consul.kvs.apply": Json { label: "KV apply time", unit: "ms" },
+                "consul.rpc.request": Json { label: "RPC requests", unit: "count" }
+            }
+            var out: Json[] = []
+            for g in m.rows("Gauges") {
+                gName := g.text("Name")
+                meta := gaugeMap.get(gName)
+                if meta.kind() == "object" && g.get("Value").kind() == "number" && finite(g.num("Value")) {
+                    out.push(Json {
+                        label: meta.text("label"),
+                        unit: meta.text("unit"),
+                        points: [Json { timestamp, value: g.num("Value") }]
+                    })
+                }
+            }
+            for s in m.rows("Samples") {
+                sName := s.text("Name")
+                meta := sampleMap.get(sName)
+                if meta.kind() == "object" && s.get("Mean").kind() == "number" && finite(s.num("Mean")) {
+                    out.push(Json {
+                        label: meta.text("label"),
+                        unit: meta.text("unit"),
+                        points: [Json { timestamp, value: s.num("Mean") }]
+                    })
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        verifyCredentials: () => {
+            var checks: Json[] = []
+            for p in preflightProbes() {
+                capId := p.text("id")
+                res := apiGet(p.text("path"), p.get("query"))
+                if res.flag("ok") {
+                    checks.push(Json { capabilityId: capId, status: "ok" })
+                } else {
+                    st := res.num("status")
+                    errMsg := res.text("error")
+                    if st == 404 && capId == "kv" {
+                        checks.push(Json { capabilityId: "kv", status: "ok" })
+                    } else if testPattern("ACL support disabled", "i", errMsg) {
+                        checks.push(Json { capabilityId: capId, status: "ok" })
+                    } else if st == 403 || st == 401 {
+                        checks.push(Json {
+                            capabilityId: capId,
+                            status: "missing",
+                            missingPermissions: p.get("requiredPermissions")
+                        })
+                    } else {
+                        checks.push(Json { capabilityId: capId, status: "unknown", message: errMsg })
+                    }
+                }
+            }
+            var out = Json { checks }
+            selfRes := apiGet("/acl/token/self", Json {})
+            if selfRes.flag("ok") && selfRes.get("body").kind() == "object" {
+                selfBody := selfRes.get("body")
+                accId := selfBody.text("AccessorID")
+                if accId != "" {
+                    desc := selfBody.text("Description")
+                    prefix := len(accId) > 8 ? substring(accId, 0, 8) : accId
+                    out = out.set("identity", jsonValue((desc != "" ? desc : accId) + " (" + prefix + ")"))
+                }
+            }
+            return ClientReply.Ok(out)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "consul-intention" {
+                svcsRes := apiGet("/catalog/services", Json {})
+                var opts: Json[] = [Json { id: "*", label: "* (every service)" }]
+                if svcsRes.flag("ok") && svcsRes.get("body").kind() == "object" {
+                    for s in svcsRes.get("body").keys() {
+                        if s != "consul" {
+                            opts.push(Json { id: s, label: s })
+                        }
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "source", label: "Source service", kind: "select", required: true, options: opts },
+                        Json { key: "destination", label: "Destination service", kind: "select", required: true, options: opts },
+                        Json {
+                            key: "action",
+                            label: "Action",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "allow",
+                            options: [
+                                Json { id: "allow", label: "Allow" },
+                                Json { id: "deny", label: "Deny" }
+                            ]
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "consul-config-entry" {
+                var kindOpts: Json[] = []
+                for k in writableConfigKinds() {
+                    kindOpts.push(Json { id: k, label: k })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "kind",
+                            label: "Kind",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "service-defaults",
+                            options: kindOpts
+                        },
+                        Json {
+                            key: "entry",
+                            label: "Entry (JSON)",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: true,
+                            defaultValue: makeConfigTemplate("service-defaults", "web"),
+                            description: "Kind and Name in the document are what Consul uses. Starter shown for service-defaults."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "consul-acl-policy" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "web-read" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "rules",
+                            label: "Rules (HCL)",
+                            kind: "code",
+                            codeLanguage: "hcl",
+                            required: true,
+                            defaultValue: policyTemplate()
+                        },
+                        Json {
+                            key: "datacenters",
+                            label: "Datacenters",
+                            kind: "string-list",
+                            required: false,
+                            placeholder: "Empty: all"
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "consul-acl-role" || typeId == "consul-acl-token" {
+                polRes := apiGet("/acl/policies", Json {})
+                var polOpts: Json[] = []
+                if polRes.flag("ok") && polRes.get("body").kind() == "array" {
+                    for p in polRes.get("body").list() {
+                        var opt = Json { id: p.text("Name"), label: p.text("Name") }
+                        if p.text("Description") != "" {
+                            opt = opt.set("description", jsonValue(p.text("Description")))
+                        }
+                        polOpts.push(opt)
+                    }
+                }
+                var fields: Json[] = []
+                if typeId == "consul-acl-role" {
+                    fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+                    fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+                } else {
+                    fields.push(Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "ci-deployer" })
+                }
+                fields.push(Json { key: "policies", label: "Policies", kind: "policy-picker", required: false, options: polOpts })
+                if typeId == "consul-acl-token" {
+                    roleRes := apiGet("/acl/roles", Json {})
+                    var roleOpts: Json[] = []
+                    if roleRes.flag("ok") && roleRes.get("body").kind() == "array" {
+                        for r in roleRes.get("body").list() {
+                            roleOpts.push(Json { id: r.text("Name"), label: r.text("Name") })
+                        }
+                    }
+                    fields.push(Json { key: "roles", label: "Roles", kind: "policy-picker", required: false, options: roleOpts })
+                }
+                fields.push(Json { key: "serviceIdentities", label: "Service identities", kind: "string-list", required: false, placeholder: "web" })
+                if typeId == "consul-acl-token" {
+                    fields.push(Json {
+                        key: "local",
+                        label: "Local to this datacenter",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ]
+                    })
+                    fields.push(Json {
+                        key: "ttl",
+                        label: "Expires after",
+                        kind: "text",
+                        required: false,
+                        placeholder: "720h (empty: never)"
+                    })
+                }
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "consul-peering" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Peer name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "cluster-02",
+                            description: "How this cluster refers to the other one."
+                        },
+                        Json {
+                            key: "mode",
+                            label: "This cluster",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "generate",
+                            options: [
+                                Json {
+                                    id: "generate",
+                                    label: "Generates a token",
+                                    description: "Give the token to the other cluster to establish the peering."
+                                },
+                                Json {
+                                    id: "establish",
+                                    label: "Establishes with a token",
+                                    description: "Paste the token the other cluster generated."
+                                }
+                            ]
+                        },
+                        Json {
+                            key: "token",
+                            label: "Peering token",
+                            kind: "text",
+                            multiline: true,
+                            required: false,
+                            showWhen: Json { fieldKey: "mode", fieldValue: "establish" }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "consul-namespace" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "meta", label: "Metadata", kind: "text", required: false, placeholder: "team=payments" }
+                    ]
+                })
+            }
+
+            if typeId == "consul-partition" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Consul plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            text := (k: string) => trim(fields.text(k))
+            resourceRef := (ext: string) => accountId + ":" + typeId + ":" + ext
+
+            if typeId == "consul-intention" {
+                source := text("source")
+                if source == "" { return ClientReply.Err("Consul plugin: a source service is required", 0) }
+                destination := text("destination")
+                if destination == "" { return ClientReply.Err("Consul plugin: a destination service is required", 0) }
+                putRes := apiPut(
+                    "/connect/intentions/exact",
+                    Json {
+                        SourceType: "consul",
+                        Action: text("action") != "" ? text("action") : "allow",
+                        Description: text("description")
+                    },
+                    true,
+                    Json { source, destination }
+                )
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                res := fetchResource(typeId, resourceRef(joinId([source, destination])), accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "consul-config-entry" {
+                parsed := parseConfigEntry(fields.text("entry"), text("kind"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), parsed.num("status")) }
+                entry := parsed.get("entry")
+                putRes := apiPut("/config", entry, true, Json {})
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                if putRes.get("body").kind() == "boolean" && !putRes.get("body").asBool() {
+                    return ClientReply.Err("Consul plugin: Consul refused the config entry", 0)
+                }
+                res := fetchResource(typeId, resourceRef(joinId([entry.text("Kind"), entry.text("Name")])), accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "consul-acl-policy" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("Consul plugin: a name is required", 0) }
+                var payload = Json {
+                    Name: name,
+                    Description: text("description"),
+                    Rules: fields.text("rules")
+                }
+                dcs := splitCommaList(fields.text("datacenters"))
+                if dcs.length > 0 { payload = payload.set("Datacenters", jsonValue(dcs)) }
+                putRes := apiPut("/acl/policy", payload, true, Json {})
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapPolicy(accountId, putRes.get("body")))
+            }
+
+            if typeId == "consul-acl-role" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("Consul plugin: a name is required", 0) }
+                payload := Json {
+                    Name: name,
+                    Description: text("description"),
+                    Policies: makeNameLinks(pickerList(fields.text("policies"))),
+                    ServiceIdentities: makeServiceIdentities(fields.text("serviceIdentities"))
+                }
+                putRes := apiPut("/acl/role", payload, true, Json {})
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapRole(accountId, putRes.get("body")))
+            }
+
+            if typeId == "consul-acl-token" {
+                var payload = Json {
+                    Description: text("description"),
+                    Policies: makeNameLinks(pickerList(fields.text("policies"))),
+                    Roles: makeNameLinks(pickerList(fields.text("roles"))),
+                    ServiceIdentities: makeServiceIdentities(fields.text("serviceIdentities")),
+                    Local: text("local") == "true"
+                }
+                if text("ttl") != "" { payload = payload.set("ExpirationTTL", jsonValue(text("ttl"))) }
+                putRes := apiPut("/acl/token", payload, true, Json {})
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                body := putRes.get("body")
+                var mapped = mapToken(accountId, body)
+                secretId := body.text("SecretID")
+                if secretId != "" {
+                    mapped = mapped.set("secretStates", jsonValue([
+                        Json {
+                            fieldKey: "secretId",
+                            resolution: Json { kind: "plaintext", value: secretId }
+                        }
+                    ]))
+                }
+                return ClientReply.Ok(mapped)
+            }
+
+            if typeId == "consul-peering" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("Consul plugin: a peer name is required", 0) }
+                if text("mode") == "establish" {
+                    tok := text("token")
+                    if tok == "" { return ClientReply.Err("Consul plugin: the peering token is required", 0) }
+                    postRes := apiPost("/peering/establish", Json { PeerName: name, PeeringToken: tok })
+                    if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                    res := fetchResource(typeId, resourceRef(joinId([name])), accountId)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(res.get("resource"))
+                }
+                postRes := apiPost("/peering/token", Json { PeerName: name })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                got := fetchResource(typeId, resourceRef(joinId([name])), accountId)
+                var r = got.flag("ok") ? got.get("resource") :
+                    makeInstance(accountId, typeId, joinId([name]), name, Json { name, state: "PENDING" }, Json {})
+                peeringTok := postRes.get("body").text("PeeringToken")
+                if peeringTok != "" {
+                    r = r.set("resolvedOutputs", r.get("resolvedOutputs").set("peeringToken", jsonValue(peeringTok)))
+                    r = r.set("secretStates", jsonValue([
+                        Json {
+                            fieldKey: "peeringToken",
+                            resolution: Json { kind: "plaintext", value: peeringTok }
+                        }
+                    ]))
+                }
+                return ClientReply.Ok(r)
+            }
+
+            if typeId == "consul-namespace" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("Consul plugin: a name is required", 0) }
+                putRes := apiPut("/namespace", Json {
+                    Name: name,
+                    Description: text("description"),
+                    Meta: parseMeta(fields.text("meta"))
+                }, true, Json {})
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                res := fetchResource(typeId, resourceRef(joinId([name])), accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "consul-partition" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("Consul plugin: a name is required", 0) }
+                putRes := apiPut("/partition", Json { Name: name, Description: text("description") }, true, Json {})
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                res := fetchResource(typeId, resourceRef(joinId([name])), accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            return ClientReply.Err("Consul plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := doUpdateResource(typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "consul-node" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                var body = Json { Node: name }
+                if ctx.text("datacenter") != "" { body = body.set("Datacenter", jsonValue(ctx.text("datacenter"))) }
+                res := apiPut("/catalog/deregister", body, true, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-intention" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                source := parts[0].asText()
+                destination := parts[1].asText()
+                if startsWith(source, "peer:") {
+                    return ClientReply.Err("Consul plugin: intentions from a peer are removed in the service-intentions config entry", 400)
+                }
+                res := apiDelete("/connect/intentions/exact", Json { source, destination })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-config-entry" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                kind := parts[0].asText()
+                name := parts[1].asText()
+                ns := parts.length > 2 ? parts[2].asText() : ""
+                q := ns != "" ? Json { ns } : Json {}
+                res := apiDelete("/config/" + encodeUrlComponent(kind) + "/" + encodeUrlComponent(name), q)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-acl-policy" {
+                if id == builtInPolicyId() {
+                    return ClientReply.Err("Consul plugin: global-management is built in", 400)
+                }
+                res := apiDelete("/acl/policy/" + encodeUrlComponent(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-acl-role" {
+                res := apiDelete("/acl/role/" + encodeUrlComponent(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-acl-token" {
+                if id == anonymousTokenId() {
+                    return ClientReply.Err("Consul plugin: the anonymous token cannot be deleted", 400)
+                }
+                selfRes := apiGet("/acl/token/self", Json {})
+                if selfRes.flag("ok") && selfRes.get("body").text("AccessorID") == id {
+                    return ClientReply.Err("Consul plugin: refusing to delete the token this connection uses", 400)
+                }
+                res := apiDelete("/acl/token/" + encodeUrlComponent(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-session" {
+                res := apiPut("/session/destroy/" + encodeUrlComponent(id), jsonValue(null), false, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-peering" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                res := apiDelete("/peering/" + encodeUrlComponent(name), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-namespace" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                if name == "default" {
+                    return ClientReply.Err("Consul plugin: the default namespace cannot be deleted", 400)
+                }
+                res := apiDelete("/namespace/" + encodeUrlComponent(name), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "consul-partition" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                if name == "default" {
+                    return ClientReply.Err("Consul plugin: the default partition cannot be deleted", 400)
+                }
+                res := apiDelete("/partition/" + encodeUrlComponent(name), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Consul plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+            if typeId == "consul-session" && actionId == "renew" {
+                res := apiPut("/session/renew/" + encodeUrlComponent(id), jsonValue(null), false, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Consul plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderConsulDetail(resource, ctx.text("address"), resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderConsulSidebar(resource),
+        capabilities
+    }
+}

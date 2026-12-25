@@ -1,0 +1,119 @@
+import { sql } from "std/sqlite"
+import { AgentSettings } from "@infrawrench/ship-storage/agentSchema"
+import { readJson, jsonValue } from "std/json"
+import { includes, dict } from "std/collections"
+import { validatePolicy } from "@infrawrench/ship-agents/policy/validate"
+import { AgentContext, rows, save, unavailable } from "./context"
+import { machineSettings } from "./catalog"
+
+export func storedPolicy(row: Json) Json {
+    raw := readJson(row.text("t3_policy_json"))
+    if !raw.present() { return jsonValue(null) }
+    issues := dict<Json[]>()
+    policy := validatePolicy(raw,Json {},issues)
+    return issues.has("error") ? jsonValue(null) : policy
+}
+
+export func accessSettings(row: Json) Json {
+    surface := row.text("surface")
+    return Json {
+        accountId: row.text("account_id"),pluginId: row.text("plugin_id"),resourceTypeId: row.text("resource_type_id"),
+        tool: row.text("tool"),surface: includes(["t3-code","nibblets"],surface) ? surface : "terminal",
+        serviceAccountIds: readJson(row.text("service_account_ids_json")).list(),
+        t3Access: row.text("t3_access") == "tailscale" ? "tailscale" : "t3-connect",t3Policy: storedPolicy(row)
+    }
+}
+
+export func settings(ctx: AgentContext) Json {
+    result := rows(ctx,sql`SELECT * FROM ${AgentSettings} LIMIT 1`)
+    if !result.present() { return unavailable() }
+    row := result.at(0)
+    if !row.present() { return jsonValue(null) }
+    return accessSettings(row).set("fields",readJson(row.text("fields_json")))
+}
+
+export func policyValue(policy: Json) Json {
+    return policy.present() ? jsonValue(policy.encode()) : jsonValue(null)
+}
+
+export func saveSettings(ctx: AgentContext, input: Json) Json {
+    choice := machineSettings(ctx.catalog,input,false)
+    if choice.text("error") != "" { return choice }
+    var policy = input.get("t3Policy")
+    if !policy.exists() {
+        // Preserve a concurrently edited policy when only defaults change.
+        current := settings(ctx)
+        if current.text("error") != "" { return current }
+        policy = current.get("t3Policy").present() ? current.get("t3Policy") : jsonValue(null)
+    } else if policy.present() {
+        issues := dict<Json[]>()
+        policy = validatePolicy(policy,Json {},issues)
+        if !policy.present() || issues.has("error") {
+            problems := issues.getOr("error",[])
+            reason := problems.length > 0 ? problems[0].text("text") : "not a policy"
+            return Json { error: "Invalid T3 Code policy: " + reason }
+        }
+    }
+    update := sql`INSERT INTO ${AgentSettings} (
+        id, account_id, plugin_id, resource_type_id, tool, surface, fields_json,
+        service_account_ids_json, t3_access, t3_policy_json, updated_at
+    ) VALUES (
+        'default', ${choice.get("accountId")}, ${choice.get("pluginId")}, ${choice.get("resourceTypeId")},
+        ${choice.get("tool")}, ${choice.get("surface")}, ${choice.get("fields").encode()},
+        ${choice.get("serviceAccountIds").encode()}, ${choice.get("t3Access")}, ${policyValue(policy)}, datetime('now')
+    )
+        ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,plugin_id=excluded.plugin_id,
+        resource_type_id=excluded.resource_type_id,tool=excluded.tool,surface=excluded.surface,
+        fields_json=excluded.fields_json,service_account_ids_json=excluded.service_account_ids_json,
+        t3_access=excluded.t3_access,t3_policy_json=CASE WHEN ${input.get("t3Policy").exists()} THEN excluded.t3_policy_json ELSE agent_settings.t3_policy_json END,
+        updated_at=excluded.updated_at`
+    if !save(ctx,update) { return unavailable() }
+    return settings(ctx)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { map } from "std/collections"
+    import { machines } from "./catalog"
+    import { makeAgentFixture } from "./test_fixture"
+
+    [test]
+    func machine_defaults_and_policy_use_separate_updates_and_hide_secret_keys() {
+        f := makeAgentFixture()
+        defer f.close()
+
+        choices := machines(f.catalog)
+        assertEq(choices.length, 1)
+        fieldKeys := map(choices[0].rows("createFields"), (item: Json) => item.text("key"))
+        assertEq(fieldKeys, ["region"])
+
+        ctx := f.context(true)
+        assertEq(settings(ctx).kind(), "null")
+
+        policy := Json { schemaVersion: 1, organization: "Demo" }
+        stored := saveSettings(ctx, f.defaults.set("t3Policy", policy))
+        assert(stored.get("fields").equivalent(Json { region: "test" }))
+        assert(stored.get("t3Policy").equivalent(policy))
+
+        second := f.context(true)
+        changes := saveSettings(second, f.defaults.set("tool", "claude-code"))
+        assert(changes.get("t3Policy").equivalent(policy))
+
+        invalidChanges := [
+            f.defaults.set("t3Policy", Json {}),
+            f.defaults.set("fields", Json { secret: "x" }),
+            f.defaults.set("accountId", "wrong"),
+            f.defaults.set("tool", "other"),
+            f.defaults.set("pluginId", "wrong")
+        ]
+        for bad in invalidChanges {
+            res := saveSettings(ctx, bad)
+            assert(res.text("error") != "", "expected validation error for invalid settings")
+        }
+
+        assert(settings(ctx).equivalent(changes))
+        cleared := saveSettings(ctx, f.defaults.set("t3Policy", jsonValue(null)))
+        assertEq(cleared.get("t3Policy").kind(), "null")
+    }
+}

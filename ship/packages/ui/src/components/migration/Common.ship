@@ -1,0 +1,19 @@
+export func secondary() string {
+    return "rounded-lg border border-border px-2.5 py-1 text-sm text-on-surface-secondary hover:text-on-surface hover:bg-surface-sunken disabled:opacity-50"
+}
+
+export func primary() string {
+    return "rounded-lg bg-accent px-3 py-1 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+}
+
+export func inputClass() string {
+    return "rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+export func EstimateLabel(id: string, text: string) {
+    return (<label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor={id}>{text}</label>)
+}
+
+export func EstimateError(text: string) {
+    return (<span role="alert" class="mb-3 text-sm text-danger whitespace-normal">{text}</span>)
+}

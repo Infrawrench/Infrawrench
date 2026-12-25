@@ -1,0 +1,219 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, substring, len, join, contains } from "std/str"
+import { min } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func crdbApiBase() string {
+    return "https://cockroachlabs.cloud"
+}
+
+export func ccVersion() string {
+    return "2026-09-15"
+}
+
+export func crdbVendor() string {
+    return "CockroachDB Cloud"
+}
+
+export func buildCrdbQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func withCrdbQuery(url: string, query: Json) string {
+    qs := buildCrdbQuery(query)
+    if qs == "" { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + qs
+}
+
+export func toCrdbError(status: number, path: string, raw: string) string {
+    var message = ""
+    parsed := readJson(raw)
+    if parsed.exists() && parsed.kind() == "object" {
+        if parsed.get("message").kind() == "string" {
+            message = parsed.text("message")
+        }
+    } else {
+        message = len(raw) > 300 ? substring(raw, 0, min(len(raw), 300)) : raw
+    }
+    if status == 401 {
+        return "CockroachDB Cloud API error 401: the API key was rejected. Create a new key for a service account under Organization > Access Management > Service Accounts."
+    }
+    if status == 429 {
+        return "CockroachDB Cloud API error 429 for " + path + ": rate limited (10 requests a second). Try again shortly."
+    }
+    return "CockroachDB Cloud API error " + status + " for " + path + (message != "" ? ": " + message : "")
+}
+
+export func crdbRequest(
+    ctx: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: crdbVendor(),
+        url: withCrdbQuery(crdbApiBase() + path, query),
+        errorPath: path,
+        method,
+        headers: Json {
+            Authorization: "Bearer " + ctx.text("token"),
+            Accept: "application/json",
+            "Cc-Version": ccVersion()
+        },
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        sep := indexOf(rawErr, ": ")
+        rawBody := sep >= 0 ? substring(rawErr, sep + 2, len(rawErr)) : rawErr
+        return Json {
+            ok: false,
+            status,
+            error: toCrdbError(status, path, rawBody)
+        }
+    }
+
+    status := res.num("status")
+    rawText := res.text("body")
+    if rawText == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(rawText)
+    if method == "GET" {
+        if !parsed.exists() {
+            return Json {
+                ok: false,
+                status,
+                error: "CockroachDB Cloud answered " + path + " with a body that is not JSON."
+            }
+        }
+        return Json { ok: true, status, body: parsed }
+    }
+    if parsed.exists() {
+        return Json { ok: true, status: 200, body: parsed }
+    }
+    return Json { ok: true, status: 200, body: rawText }
+}
+
+export func crdbGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return crdbRequest(ctx, http, "GET", path, query, jsonValue(null))
+}
+
+export func crdbPost(ctx: Json, http: HttpHostServices, path: string, body: Json) Json {
+    return crdbRequest(ctx, http, "POST", path, Json {}, body)
+}
+
+export func crdbPatch(ctx: Json, http: HttpHostServices, path: string, body: Json) Json {
+    return crdbRequest(ctx, http, "PATCH", path, Json {}, body)
+}
+
+export func crdbPut(ctx: Json, http: HttpHostServices, path: string, body: Json) Json {
+    return crdbRequest(ctx, http, "PUT", path, Json {}, body)
+}
+
+export func crdbDelete(ctx: Json, http: HttpHostServices, path: string) Json {
+    return crdbRequest(ctx, http, "DELETE", path, Json {}, jsonValue(null))
+}
+
+export func namesNextPage(page: Json) bool {
+    if page.kind() != "object" { return false }
+    pag := page.get("pagination")
+    if pag.kind() != "object" { return false }
+    return pag.text("next_page") != ""
+}
+
+export func crdbGetAll(
+    ctx: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    optionalKey: bool
+) Json {
+    pageSize := 200
+    maxPages := 100
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("pagination.limit", jsonValue(pageSize))
+        if cursor != "" {
+            q = q.set("pagination.page", jsonValue(cursor))
+        }
+        res := crdbGet(ctx, http, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        var items: Json[] = []
+        if optionalKey && (body.kind() != "object" || !body.get(listKey).exists()) {
+            items = []
+        } else {
+            check := requireListPage(body, crdbVendor(), path, listKey)
+            if !check.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    items: [],
+                    incomplete: true,
+                    error: check.text("error")
+                }
+            }
+            items = check.rows("items")
+        }
+        for row in items { all.push(row) }
+        nextPage := body.kind() == "object" && body.get("pagination").kind() == "object"
+            ? body.get("pagination").text("next_page")
+            : ""
+        if nextPage == "" {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextPage
+        pages = pages + 1
+    }
+    truncErr := listTruncatedError(crdbVendor(), path, all.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: truncErr.errorMessage()
+    }
+}

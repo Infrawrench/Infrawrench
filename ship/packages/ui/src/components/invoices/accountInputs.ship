@@ -1,0 +1,91 @@
+import { trim, toUpper, substring, startsWith, len } from "std/str"
+import { testPattern } from "std/regex"
+import { now, isoMillis } from "std/time"
+import { nullable, textOr, strings } from "../records"
+import { validDay, previousPeriod } from "../dates"
+import { pricingValues, pricingProblem, defaultPricing, invoiceLimits } from "./rules"
+
+export func customerDraft(account: Json) Json {
+    return Json {
+        name: account.text("name"), contactName: account.text("contactName"), contactEmail: account.text("contactEmail"),
+        billingAddress: account.text("billingAddress"), billingCurrency: textOr(account.text("billingCurrency"),"USD"),
+        costBasis: textOr(account.text("costBasis"),"amortized"),
+        applyBillingRules: !account.get("applyBillingRules").present() || account.flag("applyBillingRules"),
+        pricing: account.get("pricing").present() ? pricingValues(account.get("pricing")) : defaultPricing(),
+        billingProfileId: account.text("billingProfileId"), costCentreIds: account.rows("costCentreIds"), accountIds: account.rows("accountIds")
+    }
+}
+
+export func customerInput(draft: Json) Json {
+    pricing := pricingValues(draft.get("pricing"))
+    issue := pricingProblem(pricing)
+    if issue != "" { return Json { error: issue } }
+    name := trim(draft.text("name"))
+    if name == "" { return Json { error: "Name the customer." } }
+    return Json { body: Json {
+        name, contactName: nullable(draft.text("contactName")), contactEmail: nullable(draft.text("contactEmail")),
+        billingAddress: nullable(draft.text("billingAddress")), billingCurrency: toUpper(trim(draft.text("billingCurrency"))),
+        costBasis: draft.get("costBasis"), applyBillingRules: draft.flag("applyBillingRules"), pricing,
+        billingProfileId: nullable(draft.text("billingProfileId")), costCentreIds: draft.rows("costCentreIds"), accountIds: draft.rows("accountIds")
+    } }
+}
+
+export func previewRequest(input: Json) Json {
+    pricing := pricingValues(input.get("pricing"))
+    issue := pricingProblem(pricing)
+    if issue != "" { return Json { error: issue } }
+    id := input.text("id")
+    month := input.text("month")
+    if id == "" || !testPattern("^[0-9]{4}-(0[1-9]|1[012])$","",month) {
+        return Json { error: "Select the customer and preview month." }
+    }
+    return Json { body: Json { managedAccountId: id, pricing, month } }
+}
+
+func period(draft: Json) Json {
+    start := draft.text("from")
+    end := draft.text("to")
+    if !validDay(start) || !validDay(end) || isoMillis(start) > isoMillis(end) {
+        return Json { error: "Choose a valid period." }
+    }
+    return Json { periodFrom: start, periodTo: end }
+}
+
+export func raiseInvoice(id: string, draft: Json) Json {
+    if id == "" { return Json { error: "Choose a customer." } }
+    dates := period(draft)
+    if dates.get("error").present() { return dates }
+    days := (isoMillis(dates.text("periodTo"))-isoMillis(dates.text("periodFrom"))) / 86400000
+    if days >= invoiceLimits().num("maxPeriodDays") { return Json { error: "An invoice can cover at most 366 days." } }
+    body := dates.set("managedAccountId",id)
+    notes := trim(draft.text("notes"))
+    return Json { body: notes != "" ? body.set("notes",notes) : body }
+}
+
+export func assignmentDraft(initial: Json, first: string) Json {
+    var costCentreIds: string[] = []
+    var accountIds: string[] = []
+    for key in strings(initial.rows("keys")) {
+        if startsWith(key,"cost_centre:") { costCentreIds.push(substring(key,12,len(key))) }
+        if startsWith(key,"account:") { accountIds.push(substring(key,8,len(key))) }
+    }
+    target := initial.get("target").present() ? initial.text("target") : first
+    var dates = previousPeriod(now(),1)
+    if initial.text("from") != "" && initial.text("to") != "" {
+        dates = Json { from: initial.get("from"), to: initial.get("to") }
+    }
+    return dates.merge(Json { target, costCentreIds, accountIds })
+}
+
+export func assignmentBody(draft: Json, preview: bool) Json {
+    costCentreIds := draft.rows("costCentreIds")
+    accountIds := draft.rows("accountIds")
+    if costCentreIds.length == 0 && accountIds.length == 0 {
+        return Json { error: "Select cost centres or accounts to see what moves." }
+    }
+    body := Json { managedAccountId: nullable(draft.text("target")), costCentreIds, accountIds }
+    if !preview { return Json { body } }
+    dates := period(draft)
+    if dates.get("error").present() { return dates }
+    return Json { body: body.merge(dates) }
+}

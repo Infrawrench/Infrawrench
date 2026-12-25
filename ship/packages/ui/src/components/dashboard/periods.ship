@@ -1,0 +1,68 @@
+import { utcMillis, isoMillis } from "std/time"
+import { substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { dateText } from "std/intl"
+import { utcDate } from "../dates"
+
+export func costDates(period: Json, today: number) Json {
+    if period.text("kind") == "absolute" { return Json { from: period.get("from"), to: period.get("to") } }
+    preset := period.text("preset")
+    to := utcDate(today)
+    year := parseNumber(substring(to,0,4))
+    month := parseNumber(substring(to,5,7))
+    day := parseNumber(substring(to,8,10))
+    if preset == "last_month" {
+        return Json { from: utcDate(utcMillis(year,month-1,1)), to: utcDate(utcMillis(year,month,0)) }
+    }
+    var start = today
+    if preset == "7d" || preset == "30d" || preset == "90d" {
+        start = today-(preset == "7d" ? 6 : preset == "30d" ? 29 : 89)*86400000
+    } else if preset == "mtd" {
+        start = utcMillis(year,month,1)
+    } else if preset == "qtd" {
+        start = utcMillis(year,floor((month-1)/3)*3+1,1)
+    } else if preset == "ytd" {
+        start = utcMillis(year,1,1)
+    } else if preset == "6m" || preset == "12m" {
+        start = utcMillis(year,month-(preset == "6m" ? 6 : 12),day)
+    } else {
+        return Json { "error": "Choose a date range." }
+    }
+    return Json { from: utcDate(start), to }
+}
+
+export func bucketLabel(bucket: string, binning: string, locale: string) string {
+    hourly := len(bucket) > 10 && substring(bucket,10,11) == "T"
+    day := hourly ? substring(bucket,0,10) : bucket
+    time := isoMillis(day)
+    if !finite(time) { return bucket }
+    if hourly { return dateText(time,"month-day",locale,"UTC") + " " + substring(bucket,11,16) }
+    if binning == "quarterly" {
+        month := parseNumber(substring(day,5,7))
+        return "Q" + (floor((month-1)/3)+1) + " " + substring(day,0,4)
+    }
+    return dateText(time,binning == "monthly" ? "month" : "month-day",locale,"UTC")
+}
+
+export func bucketStart(day: string, binning: string) string {
+    if binning == "monthly" { return substring(day,0,7)+"-01" }
+    if binning == "quarterly" {
+        month := parseNumber(substring(day,5,7))
+        return utcDate(utcMillis(parseNumber(substring(day,0,4)),floor((month-1)/3)*3+1,1))
+    }
+    if binning == "weekly" {
+        days := floor(isoMillis(day)/86400000)
+        return utcDate((days-((days+3)%7+7)%7)*86400000)
+    }
+    return day
+}
+
+export func costRangeOptions() Json[] {
+    return [
+        Json { id: "7d", label: "Last 7 days" }, Json { id: "30d", label: "Last 30 days" },
+        Json { id: "90d", label: "Last 90 days" }, Json { id: "mtd", label: "Month to date" },
+        Json { id: "last_month", label: "Last month" }, Json { id: "qtd", label: "Quarter to date" },
+        Json { id: "ytd", label: "Year to date" }, Json { id: "6m", label: "Last 6 months" },
+        Json { id: "12m", label: "Last 12 months" }
+    ]
+}

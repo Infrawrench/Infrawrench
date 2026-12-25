@@ -1,0 +1,66 @@
+import { inspectProvider } from "@infrawrench/ship-providers"
+import { readJson, jsonQuote, jsonField } from "std/json"
+import { httpGet, httpPostWithTimeout } from "std/http"
+import { encodeUrlComponent } from "std/url"
+import { cloudBaseUrl } from "./index"
+
+func localInspection(action: string, body: string) string {
+    request := readJson("{" + body + "}").set("action",action)
+    response := inspectProvider(request)
+    return response.present() && !response.get("error").present() ? response.encode() : ""
+}
+
+export func inspectAccount(desktop: bool, org: string, token: string, plugin: string, key: string, credentials: string) string {
+    body := "\"pluginId\":" + jsonQuote(plugin) + ",\"credentials\":" + credentials + (key == "" ? "" : ",\"fieldKey\":" + jsonQuote(key))
+    if desktop { return localInspection(key == "" ? "preflight" : "choices",body) }
+    if org == "" || token == "" { return "" }
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/accounts/" + (key == "" ? "preflight" : "credential-options")
+    return httpPostWithTimeout(url,token,"{" + body + "}",30)
+}
+
+export func generatePolicy(desktop: bool, org: string, token: string, plugin: string, ids: string[]) string {
+    if ids.length == 0 { return "" }
+    var query = ""
+    var values = ""
+    for id in ids {
+        query = query + (query == "" ? "" : ",") + id
+        values = values + (values == "" ? "" : ",") + jsonQuote(id)
+    }
+    if desktop {
+        body := "\"pluginId\":" + jsonQuote(plugin) + ",\"capabilityIds\":[" + values + "]"
+        return jsonField(localInspection("template",body),"template")
+    }
+    if org == "" || token == "" { return "" }
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/accounts/plugins/" + encodeUrlComponent(plugin) + "/policy-template?capabilities=" + encodeUrlComponent(query)
+    return jsonField(httpGet(url,token),"template")
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func generate_policy_builds_scoped_aws_template_without_credentials() {
+        raw := generatePolicy(true, "", "", "aws", ["resources"])
+        assert(raw != "")
+        tpl := readJson(raw)
+        doc := tpl.text("document")
+        assertContains(doc, "ec2:Describe")
+        assert(!contains(doc, "ce:GetCost"))
+
+        var emptyIds: string[] = []
+        assertEq(generatePolicy(true, "", "", "aws", emptyIds), "")
+        assertEq(generatePolicy(true, "", "", "aws", ["unknown"]), "")
+        assertEq(generatePolicy(false, "", "", "aws", ["resources"]), "")
+        assertEq(generatePolicy(false, "org-1", "", "aws", ["resources"]), "")
+    }
+
+    [test]
+    func inspect_account_rejects_missing_prerequisites_and_unauthenticated_cloud() {
+        assertEq(inspectAccount(true, "", "", "aws", "secretAccessKey", "{}"), "")
+        assertEq(inspectAccount(true, "", "", "nonexistent-provider", "", "{}"), "")
+        assertEq(inspectAccount(false, "", "", "aws", "", "{}"), "")
+        assertEq(inspectAccount(false, "org-1", "", "aws", "", "{}"), "")
+    }
+}

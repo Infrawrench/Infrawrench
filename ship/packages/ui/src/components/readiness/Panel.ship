@@ -1,0 +1,87 @@
+import { jsonValue } from "std/json"
+import { exportInventory } from "@infrawrench/ship-ui-core/inventory/export"
+import { localInventory } from "@infrawrench/ship-ui-core/inventory/workspace"
+import { secondary } from "../settings/styles"
+import { Assets } from "./Assets"
+import { Endpoints } from "./Endpoints"
+import { Repositories } from "./Repositories"
+import { Settings } from "./Settings"
+import { Summary } from "./Summary"
+import { localSummary } from "./local"
+import { ReadinessHost, getInventory } from "./model"
+
+export func ReadinessPanel(host: ReadinessHost, revision: number, open: (location: string) => void, notice: (message: string) => void) {
+    var owner = ""
+    var requested = ""
+    var generation = 0
+    var reload = 0
+    var inventory = jsonValue(null)
+    var summary = jsonValue(null)
+    var issue = ""
+    var exporting = false
+    var exportIssue = ""
+    scope := host.scope
+    cloud := host.org != ""
+    if owner != scope {
+        owner = scope
+        inventory = jsonValue(null)
+        summary = jsonValue(null)
+        issue = ""; exporting = false; exportIssue = ""
+    }
+    version := revision + reload
+    request := scope + "/" + version
+    if requested != request {
+        requested = request
+        generation = generation + 1
+        ticket := generation
+        issue = ""
+        spawn (() => {
+            result := cloud ? getInventory(host,"") : localInventory()
+            if requested != request || generation != ticket { return }
+            if result.text("error") != "" {
+                issue = result.text("error")
+                if !cloud && !inventory.present() { inventory = result }
+                return
+            }
+            if !cloud { inventory = result }
+            summary = cloud ? result : localSummary(result)
+        })()
+    }
+    refresh := () => { if owner == scope { reload = reload + 1 } }
+    download := () => {
+        if exporting || owner != scope { return }
+        exporting = true
+        exportIssue = ""
+        spawn (() => {
+            failure := exportInventory(host.org,host.token)
+            if owner != scope { return }
+            exportIssue = failure
+            exporting = false
+            if failure == "" { notice("Saved CBOM to Downloads") }
+        })()
+    }
+    return (
+        <div class="flex-1 overflow-y-auto">
+            <div class="flex flex-col p-6">
+                <div class="flex flex-wrap items-center justify-between gap-3 mb-4 shrink-0">
+                    <h1 class="text-xl font-semibold text-on-surface">Quantum readiness</h1>
+                    <button class={secondary()} disabled={exporting} onClick={download}>{exporting ? "Exporting…" : "Download CBOM"}</button>
+                </div>
+                {exportIssue != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{"Couldn't export the CBOM: " + exportIssue}</p>) : null}
+                {issue != "" ? (
+                    <div class="mb-4 flex items-center gap-2 text-sm text-danger">
+                        <span class="whitespace-normal">{(summary.present() ? "Couldn't refresh; showing the last loaded counts. " : "Couldn't load the inventory: ") + issue}</span>
+                        <button class="underline" onClick={refresh}>Retry</button>
+                    </div>
+                ) : null}
+                {!summary.present() && issue == "" ? (<p role="status" class="mb-4 text-sm text-on-surface-faint">Reading synced resources…</p>) : null}
+                {summary.present() ? (<Summary data={summary} cloud={cloud} />) : null}
+                <Assets host={host} revision={version} held={false} repository="" local={inventory} open={open} changed={refresh} />
+                {cloud ? (<Endpoints host={host} revision={version} open={open} changed={refresh} />) : null}
+                <Assets host={host} revision={version} held={true} repository="" local={inventory} open={open} changed={refresh} />
+                {cloud ? (<Repositories host={host} open={open} />) : null}
+                {cloud && host.configure ? (<Settings host={host} changed={refresh} />) : null}
+            </div>
+        </div>
+    )
+}

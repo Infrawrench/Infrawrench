@@ -1,0 +1,235 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, contains, startsWith, stripPrefix } from "std/str"
+import { round, finite, min } from "std/math"
+import { testPattern } from "std/regex"
+import { isoMillis } from "std/time"
+import { Dict, includes } from "std/collections"
+
+export func gib(bytesVal: Json) number {
+    if bytesVal.kind() != "number" { return 0 }
+    n := bytesVal.asNum()
+    if !finite(n) { return 0 }
+    return round((n / 1073741824) * 100) / 100
+}
+
+export func strVal(v: Json) string {
+    if !v.present() { return "" }
+    return v.asText()
+}
+
+export func isUuidLike(v: string) bool {
+    return testPattern("^[0-9a-f]{32}$", "i", v) || testPattern("^[0-9a-f-]{36}$", "i", v)
+}
+
+export func splitCsv(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func parseOptionalNum(raw: string) Json {
+    var s = trim(raw)
+    if s == "" { return jsonValue(null) }
+    if testPattern("^\\+[0-9.]", "", s) {
+        s = stripPrefix(s, "+")
+    }
+    if startsWith(s, ".") {
+        s = "0" + s
+    } else if startsWith(s, "-.") {
+        s = "-0" + substring(s, 1, len(s))
+    }
+    parsed := readJson(s)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return jsonValue(parsed.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func numOr(v: Json, fallback: number) number {
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    if v.kind() == "string" {
+        parsed := parseOptionalNum(v.asText())
+        if parsed.kind() == "number" { return parsed.asNum() }
+    }
+    return fallback
+}
+
+func firstIpv4(ips: string[]) string {
+    for ip in ips {
+        if !contains(ip, ":") { return ip }
+    }
+    return ""
+}
+
+export func serverAddresses(s: Json) Json {
+    var fixed: string[] = []
+    var floating: string[] = []
+    addrs := s.get("addresses")
+    if addrs.kind() == "object" {
+        for netName in addrs.keys() {
+            for a in addrs.rows(netName) {
+                addr := a.text("addr")
+                if addr == "" { continue }
+                if a.text("OS-EXT-IPS:type") == "floating" {
+                    floating.push(addr)
+                } else {
+                    fixed.push(addr)
+                }
+            }
+        }
+    }
+    v4Fixed := firstIpv4(fixed)
+    privateIp := v4Fixed != "" ? v4Fixed : (fixed.length > 0 ? fixed[0] : "")
+    v4Floating := firstIpv4(floating)
+    publicIp := v4Floating != "" ? v4Floating : (floating.length > 0 ? floating[0] : privateIp)
+    return Json { fixed, floating, publicIp, privateIp }
+}
+
+export func mapServerFields(s: Json, networkIdsByName: Dict<string>) Json {
+    addrs := serverAddresses(s)
+    addrsObj := s.get("addresses")
+    netNames := addrsObj.kind() == "object" ? addrsObj.keys() : []
+    var netIds: string[] = []
+    for n in netNames {
+        nid := networkIdsByName.getOr(n, "")
+        if nid != "" { netIds.push(nid) }
+    }
+    imgVal := s.get("image")
+    imageId := imgVal.kind() == "object" ? imgVal.text("id") : ""
+    flavor := s.get("flavor")
+    flavorName := flavor.text("original_name") != "" ? flavor.text("original_name") : flavor.text("id")
+
+    var sgNames: string[] = []
+    for g in s.rows("security_groups") {
+        gname := g.text("name")
+        if gname != "" && !includes(sgNames, gname) {
+            sgNames.push(gname)
+        }
+    }
+    var volIds: string[] = []
+    for v in s.rows("os-extended-volumes:volumes_attached") {
+        vid := v.text("id")
+        if vid != "" { volIds.push(vid) }
+    }
+    var tagList: string[] = []
+    for tg in s.rows("tags") {
+        tagList.push(tg.asText())
+    }
+    var fixedList: string[] = []
+    for fip in addrs.rows("fixed") { fixedList.push(fip.asText()) }
+    var floatingList: string[] = []
+    for fl in addrs.rows("floating") { floatingList.push(fl.asText()) }
+
+    return Json {
+        name: s.text("name"),
+        description: strVal(s.get("description")),
+        status: s.text("status"),
+        flavor: flavorName,
+        vcpus: flavor.kind() == "object" ? flavor.num("vcpus") : 0,
+        ramMb: flavor.kind() == "object" ? flavor.num("ram") : 0,
+        diskGb: flavor.kind() == "object" ? flavor.num("disk") : 0,
+        imageId,
+        keyName: strVal(s.get("key_name")),
+        availabilityZone: s.text("OS-EXT-AZ:availability_zone"),
+        networkNames: join(netNames, ", "),
+        networkIds: join(netIds, ", "),
+        fixedIps: join(fixedList, ", "),
+        floatingIps: join(floatingList, ", "),
+        securityGroups: join(sgNames, ", "),
+        volumeIds: join(volIds, ", "),
+        locked: s.flag("locked"),
+        tags: join(tagList, ", "),
+        createdAt: strVal(s.get("created"))
+    }
+}
+
+export func mapRuleFields(r: Json) Json {
+    var fields = Json {
+        direction: r.text("direction"),
+        ethertype: r.text("ethertype"),
+        protocol: strVal(r.get("protocol")),
+        remoteIpPrefix: strVal(r.get("remote_ip_prefix")),
+        remoteGroupId: strVal(r.get("remote_group_id")),
+        description: strVal(r.get("description")),
+        securityGroupId: r.text("security_group_id")
+    }
+    if r.get("port_range_min").kind() == "number" {
+        fields = fields.set("portRangeMin", jsonValue(r.num("port_range_min")))
+    }
+    if r.get("port_range_max").kind() == "number" {
+        fields = fields.set("portRangeMax", jsonValue(r.num("port_range_max")))
+    }
+    return fields
+}
+
+export func describeRule(r: Json) string {
+    protoVal := r.get("protocol")
+    proto := protoVal.present() ? protoVal.asText() : "any"
+    minVal := r.get("port_range_min")
+    maxVal := r.get("port_range_max")
+    var ports = ""
+    if minVal.present() {
+        minNum := minVal.asNum()
+        maxNum := maxVal.present() ? maxVal.asNum() : minNum
+        ports = minNum == maxNum ? ":" + minNum : ":" + minNum + "-" + maxNum
+    }
+    var remote = "any"
+    if r.get("remote_ip_prefix").present() {
+        remote = r.text("remote_ip_prefix")
+    } else if r.text("remote_group_id") != "" {
+        rg := r.text("remote_group_id")
+        remote = "group " + substring(rg, 0, min(8, len(rg)))
+    }
+    direction := r.text("direction")
+    prep := direction == "ingress" ? "from" : "to"
+    return direction + " " + r.text("ethertype") + " " + proto + ports + " " + prep + " " + remote
+}
+
+export func isPublicReadAcl(acl: string) bool {
+    return acl != "" && testPattern("(^|,)\\s*\\.r:\\*", "", acl)
+}
+
+export func measuresToPoints(measures: Json[], scale: number) Json[] {
+    var out: Json[] = []
+    for m in measures {
+        parts := m.list()
+        if parts.length < 3 { continue }
+        tMs := isoMillis(parts[0].asText())
+        val := parts[2].asNum() * scale
+        if finite(tMs) && finite(val) {
+            out.push(Json { timestamp: tMs, value: val })
+        }
+    }
+    return out
+}
+
+export func ruleBody(securityGroupId: string, v: Json) Json {
+    proto := v.text("protocol")
+    minNum := parseOptionalNum(v.text("portMin"))
+    maxText := v.text("portMax")
+    maxNum := maxText != "" ? parseOptionalNum(maxText) : minNum
+    var rule = Json {
+        security_group_id: securityGroupId,
+        direction: v.text("direction") != "" ? v.text("direction") : "ingress",
+        ethertype: v.text("ethertype") != "" ? v.text("ethertype") : "IPv4"
+    }
+    if proto != "" {
+        rule = rule.set("protocol", jsonValue(proto))
+    }
+    if proto != "" && proto != "icmp" && minNum.kind() == "number" {
+        rule = rule.set("port_range_min", minNum)
+        if maxNum.kind() == "number" {
+            rule = rule.set("port_range_max", maxNum)
+        }
+    }
+    if v.text("remoteIpPrefix") != "" {
+        rule = rule.set("remote_ip_prefix", jsonValue(v.text("remoteIpPrefix")))
+    }
+    if v.text("description") != "" {
+        rule = rule.set("description", jsonValue(v.text("description")))
+    }
+    return Json { security_group_rule: rule }
+}

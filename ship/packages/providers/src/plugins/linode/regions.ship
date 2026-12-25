@@ -1,0 +1,112 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { includes } from "std/collections"
+import { linodeGetAll } from "./api"
+
+func flagForCountry(country: string) string {
+    c := toLower(country)
+    if c == "us" { return "🇺🇸" }
+    if c == "ca" { return "🇨🇦" }
+    if c == "gb" { return "🇬🇧" }
+    if c == "de" { return "🇩🇪" }
+    if c == "fr" { return "🇫🇷" }
+    if c == "se" { return "🇸🇪" }
+    if c == "es" { return "🇪🇸" }
+    if c == "it" { return "🇮🇹" }
+    if c == "nl" { return "🇳🇱" }
+    if c == "sg" { return "🇸🇬" }
+    if c == "jp" { return "🇯🇵" }
+    if c == "in" { return "🇮🇳" }
+    if c == "au" { return "🇦🇺" }
+    if c == "id" { return "🇮🇩" }
+    if c == "br" { return "🇧🇷" }
+    return ""
+}
+
+export func knownRegions() Json[] {
+    return [
+        Json { id: "us-east", label: "Newark, NJ", country: "us" },
+        Json { id: "us-central", label: "Dallas, TX", country: "us" },
+        Json { id: "us-west", label: "Fremont, CA", country: "us" },
+        Json { id: "us-southeast", label: "Atlanta, GA", country: "us" },
+        Json { id: "us-iad", label: "Washington, DC", country: "us" },
+        Json { id: "us-iad-2", label: "Washington 2, DC", country: "us" },
+        Json { id: "us-ord", label: "Chicago, IL", country: "us" },
+        Json { id: "us-sea", label: "Seattle, WA", country: "us" },
+        Json { id: "us-mia", label: "Miami, FL", country: "us" },
+        Json { id: "us-lax", label: "Los Angeles, CA", country: "us" },
+        Json { id: "ca-central", label: "Toronto, CA", country: "ca" },
+        Json { id: "eu-west", label: "London, UK", country: "gb" },
+        Json { id: "gb-lon", label: "London 2, UK", country: "gb" },
+        Json { id: "eu-central", label: "Frankfurt, DE", country: "de" },
+        Json { id: "de-fra-2", label: "Frankfurt 2, DE", country: "de" },
+        Json { id: "fr-par", label: "Paris, FR", country: "fr" },
+        Json { id: "fr-par-2", label: "Paris 2, FR", country: "fr" },
+        Json { id: "se-sto", label: "Stockholm, SE", country: "se" },
+        Json { id: "es-mad", label: "Madrid, ES", country: "es" },
+        Json { id: "it-mil", label: "Milan, IT", country: "it" },
+        Json { id: "nl-ams", label: "Amsterdam, NL", country: "nl" },
+        Json { id: "ap-south", label: "Singapore, SG", country: "sg" },
+        Json { id: "sg-sin-2", label: "Singapore 2, SG", country: "sg" },
+        Json { id: "ap-northeast", label: "Tokyo 2, JP", country: "jp" },
+        Json { id: "jp-tyo-3", label: "Tokyo 3, JP", country: "jp" },
+        Json { id: "jp-osa", label: "Osaka, JP", country: "jp" },
+        Json { id: "ap-west", label: "Mumbai, IN", country: "in" },
+        Json { id: "in-bom-2", label: "Mumbai 2, IN", country: "in" },
+        Json { id: "in-maa", label: "Chennai, IN", country: "in" },
+        Json { id: "ap-southeast", label: "Sydney, AU", country: "au" },
+        Json { id: "au-mel", label: "Melbourne, AU", country: "au" },
+        Json { id: "id-cgk", label: "Jakarta, ID", country: "id" },
+        Json { id: "br-gru", label: "Sao Paulo, BR", country: "br" }
+    ]
+}
+
+func findKnownRegion(id: string) Json {
+    for k in knownRegions() {
+        if k.text("id") == id { return k }
+    }
+    return jsonValue(null)
+}
+
+export func regionOption(r: Json) Json {
+    id := r.text("id")
+    known := findKnownRegion(id)
+    country := r.text("country") != "" ? r.text("country") : (known.present() ? known.text("country") : "")
+    label := r.text("label") != "" ? r.text("label") : (known.present() ? known.text("label") : id)
+    flag := flagForCountry(country)
+    var out = Json { id, label, location: id }
+    if flag != "" {
+        out = out.set("flag", jsonValue(flag))
+    }
+    return out
+}
+
+export func regionOptions(cfg: Json, http: HttpHostServices, capability: string) Json[] {
+    res := linodeGetAll(cfg, http, "/regions", "data", Json {}, Json {}, true)
+    if res.flag("ok") {
+        var usable: Json[] = []
+        for r in res.rows("items") {
+            st := r.text("status")
+            if st != "" && st != "ok" { continue }
+            var caps: string[] = []
+            for c in r.rows("capabilities") { caps.push(c.asText()) }
+            if includes(caps, capability) {
+                usable.push(regionOption(r))
+            }
+        }
+        if usable.length > 0 { return usable }
+    }
+    var fallback: Json[] = []
+    for k in knownRegions() {
+        fallback.push(regionOption(k))
+    }
+    return fallback
+}
+
+export func regionLabel(id: string) string {
+    if id == "" { return "" }
+    known := findKnownRegion(id)
+    if known.present() { return known.text("label") }
+    return id
+}

@@ -1,0 +1,110 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { oauthCredentialKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { formatOwner, githubHeaders, resolveHost } from "./api"
+
+const OAUTH_API = "https://api.github.com"
+
+export func isOAuthConnected(credentials: Json) bool {
+    if credentials.kind() != "object" { return false }
+    return credentials.text(oauthCredentialKey()) != ""
+}
+
+export func validateOAuthHost(credentials: Json) string {
+    if !isOAuthConnected(credentials) { return "" }
+    hostRes := resolveHost(credentials.text("host"))
+    if !hostRes.flag("ok") { return hostRes.text("error") }
+    if hostRes.flag("dataResidency") {
+        return "Connect with GitHub works for github.com only. For a GHE.com enterprise, use a token instead."
+    }
+    return ""
+}
+
+export func installationOwners(installations: Json[]) Json[] {
+    var out: Json[] = []
+    for inst in installations {
+        if inst.kind() != "object" { continue }
+        targetType := toLower(inst.text("target_type"))
+        acct := inst.get("account")
+        if acct.kind() != "object" { continue }
+        if targetType == "organization" && acct.text("login") != "" {
+            login := acct.text("login")
+            name := acct.text("name")
+            out.push(Json {
+                id: formatOwner(Json { kind: "org", slug: login }),
+                label: name != "" ? name : login,
+                description: "Organization " + login
+            })
+        } else if targetType == "enterprise" && acct.text("slug") != "" {
+            slug := acct.text("slug")
+            name := acct.text("name")
+            out.push(Json {
+                id: formatOwner(Json { kind: "enterprise", slug }),
+                label: name != "" ? name : slug,
+                description: "Enterprise " + slug
+            })
+        }
+    }
+    return out
+}
+
+func oauthGetJson(httpService: HttpHostServices, token: string, path: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "GitHub",
+        url: OAUTH_API + path,
+        errorPath: path,
+        method: "GET",
+        headers: githubHeaders(token),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return Json { ok: false } }
+    parsed := res.get("body")
+    if !parsed.present() || (parsed.kind() != "object" && parsed.kind() != "array") {
+        return Json { ok: false }
+    }
+    return Json { ok: true, body: parsed }
+}
+
+export func fetchUserInstallations(httpService: HttpHostServices, token: string) Json {
+    var all: Json[] = []
+    var page = 1
+    for page <= 10 {
+        res := oauthGetJson(httpService, token, "/user/installations?per_page=100&page=" + page)
+        if !res.flag("ok") {
+            return Json { ok: false, installations: [] }
+        }
+        batch := res.get("body").rows("installations")
+        for inst in batch {
+            all.push(inst)
+        }
+        if batch.length < 100 { break }
+        page = page + 1
+    }
+    return Json { ok: true, installations: all }
+}
+
+export func completeGitHubOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    token := tokens.text("accessToken")
+    var credentials = Json { host: "github.com" }
+    userRes := oauthGetJson(httpService, token, "/user")
+    instRes := fetchUserInstallations(httpService, token)
+    var owners: Json[] = []
+    if instRes.flag("ok") {
+        owners = installationOwners(instRes.rows("installations"))
+    }
+    var accountName = ""
+    if owners.length == 1 {
+        credentials = credentials.set("owner", jsonValue(owners[0].text("id")))
+        accountName = "GitHub " + owners[0].text("label")
+    } else if userRes.flag("ok") && userRes.get("body").text("login") != "" {
+        accountName = "GitHub (" + userRes.get("body").text("login") + ")"
+    }
+    var out = Json { credentials }
+    if accountName != "" {
+        out = out.set("accountName", jsonValue(accountName))
+    }
+    return out
+}

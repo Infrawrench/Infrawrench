@@ -1,0 +1,398 @@
+import { filter, includes, map } from "std/collections"
+import { countLabel } from "../records"
+import { fixed, round, finite, parseNumber } from "std/math"
+import { jsonValue, readJson } from "std/json"
+import { queryParam } from "std/router"
+import { findMatches } from "std/regex"
+import { contains, join, len, replace, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localKv } from "@infrawrench/ship-providers/live/documents"
+import { quotedCell } from "../csv"
+import { orgRequest } from "../organization"
+
+// What the data consoles ask for and how they show it.
+
+// Who a console speaks for: a resource, and the way to it when it is inside
+// another one.
+export struct Target {
+    org: string
+    token: string
+    accountId: string
+    typeId: string
+    resourceId: string
+    pluginId: string
+    parentId: string
+}
+
+export func targetOf(org: string, token: string, view: Json, path: string) Target {
+    return Target {
+        org, token, accountId: view.text("accountId"), typeId: view.text("resourceTypeId"), resourceId: view.text("resourceId"),
+        pluginId: view.text("pluginId"), parentId: queryParam(path, "parent")
+    }
+}
+
+// The server's words are the answer when something is refused.
+export struct Answer {
+    value: Json
+    problem: string
+}
+
+export func ask(to: Target, path: string, body: Json) Answer {
+    reply := readJson(orgRequest(to.org, to.token, "POST", path, body.encode()))
+    if reply.kind() == "object" && reply.text("error") != "" { return Answer { value: jsonValue(null), problem: reply.text("error") } }
+    return Answer { value: reply, problem: "" }
+}
+
+func placed(to: Target, body: Json) Json {
+    base := body.set("accountId", to.accountId)
+    return to.parentId == "" ? base : base.merge(Json { pluginId: to.pluginId, parentResourceId: to.parentId })
+}
+
+export func askSql(to: Target, action: string, body: Json) Answer {
+    return ask(to, "/sql/" + action, placed(to, body.merge(Json { resourceId: to.resourceId, resourceTypeId: to.typeId })))
+}
+
+export func askKv(to: Target, command: string, args: Json[]) Answer {
+    if to.org == "" {
+        said := localKv(placed(to, Json { path: localAccountDbPath(), command, args }))
+        problem := said.present() ? said.text("error") : "Could not reach this account."
+        return Answer { value: said.get("result"), problem }
+    }
+    reply := ask(to, "/kv/command", placed(to, Json { command, args }))
+    return reply.problem != "" ? reply : Answer { value: reply.value.get("result"), problem: "" }
+}
+
+// What a resource's page offers -------------------------------------------------
+
+export func consoleTabs(view: string) string[] {
+    shown := readJson(view)
+    schema := shown.get("detailSchema")
+    var tabs: string[] = []
+    if schema.get("sqlEditor").present() { tabs.push("SQL") }
+    // Firestore's own protocol and DynamoDB are other browsers.
+    if schema.get("noSqlBrowser").text("driver") == "mongodb-peer" { tabs.push("Documents") }
+    return tabs
+}
+
+export func peerTabs(view: string) string[] {
+    var tabs: string[] = []
+    for i, _stub := range readJson(view).rows("peerIntegrationStubs") { tabs.push("peer:" + i) }
+    return tabs
+}
+
+export func isConsoleTab(tab: string) bool { return tab == "SQL" || startsWith(tab, "peer:") }
+
+export func consoleTabLabel(view: string, tab: string) string {
+    if tab != "SQL" { return peerStub(view, tab).text("tabLabel") }
+    language := readJson(view).get("detailSchema").get("sqlEditor").text("queryLanguage")
+    return language != "" ? language + " Editor" : "SQL Editor"
+}
+
+// The other provider a tab belongs to, or null.
+export func peerStub(view: string, tab: string) Json {
+    if !startsWith(tab, "peer:") { return jsonValue(null) }
+    stubs := readJson(view).rows("peerIntegrationStubs")
+    at := parseNumber(substring(tab, 5, len(tab)))
+    return at < stubs.length ? stubs[at] : jsonValue(null)
+}
+
+// SQL ------------------------------------------------------------------------
+
+// What the editor opens with and runs once. An editor for another language
+// never gets SQL it cannot read.
+export func openingQuery(editor: Json) string {
+    if editor.get("defaultQuery").present() { return editor.text("defaultQuery") }
+    return editor.text("queryLanguage") != "" ? "" : "SELECT 1;"
+}
+
+export func browseQuery(editor: Json, table: string) string {
+    if editor.get("tableQuery").present() { return replace(editor.text("tableQuery"), "{table}", table) }
+    return editor.text("queryLanguage") != "" ? "" : "SELECT * FROM " + table + " LIMIT 100;"
+}
+
+export func tableNamed(sql: string) string {
+    found := findMatches("\\bFROM\\s+[\"`]?([a-z_][a-z0-9_]*)[\"`]?", "i", sql)
+    return found.at(0).at(1).asText()
+}
+
+export func shownCell(value: Json) string {
+    if !value.present() { return "NULL" }
+    return value.kind() == "object" || value.kind() == "array" ? value.encode() : value.asText()
+}
+
+// What a cell holds while its row is being edited.
+export func editedCell(value: Json) string { return value.present() ? shownCell(value) : "" }
+
+export func rowsCsv(rows: Json[], columns: string[]) string {
+    var lines = [join(map(columns, (name: string) => quotedCell(name)), ",")]
+    for row in rows { lines.push(join(map(columns, (name: string) => quotedCell(editedCell(row.get(name)))), ",")) }
+    return "\ufeff" + join(lines, "\r\n")
+}
+
+export func csvFilename(sql: string, at: string) string {
+    table := tableNamed(sql)
+    return (table != "" ? table : "query") + "-" + replace(replace(at, ":", "-"), ".", "-") + ".csv"
+}
+
+const CASTS = Json {
+    "timestamp without time zone": "timestamp", "timestamp with time zone": "timestamptz", "date": "date", "time without time zone": "time",
+    "boolean": "boolean", "integer": "integer", "bigint": "bigint", "smallint": "smallint", "numeric": "numeric", "decimal": "numeric",
+    "double precision": "float8", "real": "float4", "uuid": "uuid", "json": "json", "jsonb": "jsonb"
+}
+
+export func tableMeta(tables: Json[], name: string) Json {
+    for t in tables { if t.text("name") == name { return t } }
+    return Json {}
+}
+
+export func keysOf(table: Json) string[] { return map(table.rows("pkColumns"), (key: Json) => key.asText()) }
+
+export func tablesMatching(tables: Json[], search: string) Json[] {
+    return filter(tables, (table: Json) => search == "" || contains(toLower(table.text("name")), toLower(search)))
+}
+
+// Whether every row names itself, so that one can be changed.
+export func editable(table: Json, columns: string[]) bool {
+    keys := table.rows("pkColumns")
+    for key in keys { if !includes(columns, key.asText()) { return false } }
+    return keys.length > 0
+}
+
+// The statement that keeps what changed in one row, or nothing.
+export func rowUpdate(driver: string, table: Json, columns: string[], row: Json, edits: Json) Json {
+    mysql := driver == "mysql"
+    quote := (name: string) => mysql ? "`" + replace(name, "`", "``") + "`" : "\"" + replace(name, "\"", "\"\"") + "\""
+    var types = Json {}
+    for c in table.rows("columns") { types = types.set(c.text("name"), c.get("type")) }
+    keys := keysOf(table)
+    var params: Json[] = []
+    slot := (name: string, at: number) => {
+        cast := CASTS.text(types.text(name))
+        return mysql ? "?" : "$" + at + (cast != "" ? "::" + cast : "")
+    }
+    var changes: string[] = []
+    for name in columns {
+        if includes(keys, name) || edits.text(name) == editedCell(row.get(name)) { continue }
+        params.push(edits.text(name) == "" ? jsonValue(null) : edits.get(name))
+        changes.push(quote(name) + " = " + slot(name, params.length))
+    }
+    if changes.length == 0 { return Json {} }
+    var which: string[] = []
+    for name in keys {
+        params.push(row.get(name))
+        which.push(quote(name) + " = " + slot(name, params.length))
+    }
+    return Json { sql: "UPDATE " + quote(table.text("name")) + " SET " + join(changes, ", ") + " WHERE " + join(which, " AND "), params }
+}
+
+export func bytesLabel(n: number) string {
+    if !finite(n) || n <= 0 { return "0 B" }
+    if n < 1024 { return "" + n + " B" }
+    var size = n / 1024
+    for unit in ["KiB", "MiB", "GiB"] {
+        if size < 1024 { return fixed(size, 2) + " " + unit }
+        size = size / 1024
+    }
+    return fixed(size, 2) + " TiB"
+}
+
+export func usdLabel(n: number) string {
+    if !finite(n) || n <= 0 { return "$0.00" }
+    if n < 0.01 { return "< $0.01" }
+    return "$" + fixed(n, n < 1 ? 4 : 2)
+}
+
+export func estimateLabel(estimate: Json) string {
+    if estimate.flag("cacheHit") { return "cache hit · free" }
+    size := bytesLabel(estimate.num("bytesProcessed"))
+    return estimate.get("estimatedCostUsd").kind() == "number" ? size + " · " + usdLabel(estimate.num("estimatedCostUsd")) : size
+}
+
+// How wide a column has to be for what is in it.
+export func columnWidth(name: string, rows: Json[], extra: number) number {
+    var most = len(name) + extra
+    for i, row := range rows {
+        if i >= 100 { break }
+        size := len(shownCell(row.get(name)))
+        if size > most { most = size }
+    }
+    wide := most * 7.3 + 26
+    return wide > 320 ? 320 : round(wide < 60 ? 60 : wide)
+}
+
+// Key-value -------------------------------------------------------------------
+
+export func words(line: string) string[] {
+    var out: string[] = []
+    var current = ""
+    var closing = ""
+    for ch in split(line, "") {
+        if closing != "" {
+            if ch == closing { closing = "" } else { current = current + ch }
+        } else if ch == "\"" || ch == "'" {
+            closing = ch
+        } else if ch == " " {
+            if current != "" { out.push(current) }
+            current = ""
+        } else { current = current + ch }
+    }
+    if current != "" { out.push(current) }
+    return out
+}
+
+// A number is sent as one only when that keeps every digit of it.
+export func kvArgument(word: string) Json {
+    number := parseNumber(word)
+    return finite(number) && "" + number == word ? jsonValue(number) : jsonValue(word)
+}
+
+export func kvText(value: Json) string {
+    if !value.exists() { return "" }
+    if !value.present() { return "(nil)" }
+    if value.kind() == "array" {
+        var lines: string[] = []
+        for i, item := range value.list() { lines.push("" + (i + 1) + ") " + kvText(item)) }
+        return join(lines, "\n")
+    }
+    return value.kind() == "string" || value.kind() == "number" ? value.asText() : value.encode()
+}
+
+export func kvProfile(driver: string) Json {
+    if driver == "redis" { return Json { label: "Redis", examples: "PING, KEYS *, GET mykey", placeholder: "PING" } }
+    if driver == "memcached" { return Json { label: "Memcached", examples: "STATS, get key, set key value 60", placeholder: "STATS" } }
+    if driver == "mongodb" { return Json { label: "MongoDB", examples: "listDatabases, dbStats, serverVersion", placeholder: "listDatabases" } }
+    if driver == "kafka" { return Json { label: "Kafka", examples: "listTopics, describeCluster, describeTopic <name>", placeholder: "listTopics" } }
+    if driver == "nats" { return Json { label: "NATS", examples: "info, streams, stream <name>, kv-keys <bucket>, publish <subject> <body>", placeholder: "info" } }
+    return Json { label: driver == "" ? "Console" : toUpper(substring(driver, 0, 1)) + substring(driver, 1, len(driver)), examples: "type a command and press Enter", placeholder: "command" }
+}
+
+// Documents --------------------------------------------------------------------
+
+export const PAGE = 25
+
+export func pageSize() number { return PAGE }
+
+export func idLabel(id: Json) string {
+    if !id.present() { return "" }
+    if id.get("$oid").kind() == "string" { return id.text("$oid") }
+    return id.kind() == "object" || id.kind() == "array" ? id.encode() : id.asText()
+}
+
+export func preview(value: Json) string {
+    if !value.present() { return "null" }
+    kind := value.kind()
+    if kind == "string" {
+        text := value.asText()
+        return len(text) > 40 ? "\"" + substring(text, 0, 37) + "...\"" : "\"" + text + "\""
+    }
+    if kind == "array" { return "[" + value.list().length + "]" }
+    if kind != "object" { return value.asText() }
+    keys := value.keys()
+    if keys.length == 1 && keys[0] == "$oid" { return idLabel(value) }
+    if keys.length == 1 && keys[0] == "$date" { return shownCell(value.get("$date")) }
+    return "{" + keys.length + "}"
+}
+
+// The first few fields after the one that names it.
+export func previews(doc: Json, naming: string) Json[] {
+    var out: Json[] = []
+    for key in doc.keys() { if key != naming && out.length < 4 { out.push(Json { key, text: preview(doc.get(key)) }) } }
+    return out
+}
+
+export func parsedObject(text: string) Json {
+    value := readJson(trim(text))
+    return value.kind() == "object" ? value : jsonValue(null)
+}
+
+export func sameId(doc: Json) string { return "{\"_id\":" + doc.get("_id").encode() + "}" }
+
+export func pagesIn(total: number) number {
+    whole := (total - total % PAGE) / PAGE
+    pages := total % PAGE == 0 ? whole : whole + 1
+    return pages < 1 ? 1 : pages
+}
+
+export func documentsLabel(total: number, filter: string) string {
+    return (total == 1 ? "1 document" : countLabel(total) + " documents") + (filter != "{}" ? " (filtered)" : "")
+}
+
+// Accounts a Firestore database can be browsed with: those whose provider
+// opens collections of documents.
+export func documentAccounts(accounts: Json[], catalog: Json[]) Json[] {
+    var plugins: string[] = []
+    for p in catalog { if p.text("kvBrowser") == "documents" { plugins.push(p.text("id")) } }
+    var out: Json[] = []
+    for a in accounts { if includes(plugins, a.text("pluginId")) { out.push(Json { id: a.get("id"), name: a.get("displayName") }) } }
+    return out
+}
+
+export func accountNamed(accounts: Json[], id: string) string {
+    for a in accounts { if a.text("id") == id { return a.text("name") } }
+    return id
+}
+
+// Peer panes --------------------------------------------------------------------
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_console_line_splits_like_a_shell_and_keeps_every_digit() {
+        assertEq(join(words("SET \"a b\" 'c \"d\"'  7"), "|"), "SET|a b|c \"d\"|7")
+        assertEq(kvArgument("42").kind(), "number")
+        for word in ["0042", "9007199254740993", "1e3", "0x10", "+5", "abc"] { assertEq(kvArgument(word).asText(), word); assertEq(kvArgument(word).kind(), "string") }
+    }
+
+    [test]
+    func a_reply_is_shown_as_redis_shows_it() {
+        assertEq(kvText(jsonValue(null)), "(nil)")
+        assertEq(kvText(readJson("[\"a\",null,3]")), "1) a\n2) (nil)\n3) 3")
+        assertEq(kvText(readJson("{\"a\":true}")), "{\"a\":true}")
+    }
+
+    [test]
+    func editors_open_with_their_own_language() {
+        assertEq(openingQuery(Json {}), "SELECT 1;")
+        assertEq(openingQuery(Json { queryLanguage: "PromQL" }), "")
+        assertEq(browseQuery(Json { queryLanguage: "PromQL" }, "up"), "")
+        assertEq(browseQuery(Json { tableQuery: "['{table}'] | take {table}" }, "x"), "['x'] | take x")
+        assertEq(tableNamed("select a\n from \"Orders\" where 1"), "Orders")
+        assertEq(tableNamed("SELECT 1"), "")
+    }
+
+    [test]
+    func an_edit_touches_one_row_and_only_what_changed() {
+        table := Json { name: "it\"ems", pkColumns: ["id"], columns: [Json { name: "id", type: "bigint" }, Json { name: "qty", type: "integer" }, Json { name: "note", type: "text" }] }
+        row := Json { id: "9007199254740993", qty: 3, note: "x", tags: Json { a: 1 } }
+        cols := ["id", "qty", "note", "tags"]
+        same := Json { id: "9", qty: "3", note: "x", tags: "{\"a\":1}" }
+        assertEq(rowUpdate("postgres", table, cols, row, same).keys().length, 0)
+        got := rowUpdate("postgres", table, cols, row, same.merge(Json { qty: "4", note: "" }))
+        assertEq(got.text("sql"), "UPDATE \"it\"\"ems\" SET \"qty\" = $1::integer, \"note\" = $2 WHERE \"id\" = $3::bigint")
+        assertEq(got.get("params").encode(), "[\"4\",null,\"9007199254740993\"]")
+        assertEq(rowUpdate("mysql", table, cols, row, same.set("qty", "4")).text("sql"), "UPDATE `it\"ems` SET `qty` = ? WHERE `id` = ?")
+        assert(!editable(table, ["qty"]))
+        assert(!editable(Json {}, cols))
+    }
+
+    [test]
+    func csv_keeps_what_the_query_returned() {
+        rows := [Json { a: "x,\"y\"", b: jsonValue(null) }, Json { a: Json { k: 1 }, b: false }]
+        assertEq(rowsCsv(rows, ["a", "b"]), "\ufeffa,b\r\n\"x,\"\"y\"\"\",\r\n\"{\"\"k\"\":1}\",false")
+        assertEq(csvFilename("select * from t", "2026-01-02T03:04:05.678Z"), "t-2026-01-02T03-04-05-678Z.csv")
+    }
+
+    [test]
+    func documents_are_summed_up_in_a_line() {
+        assertEq(preview(readJson("{\"$oid\":\"64f0\"}")), "64f0")
+        assertEq(preview(readJson("{\"$date\":\"2024-01-01T00:00:00Z\"}")), "2024-01-01T00:00:00Z")
+        assertEq(preview(readJson("[1,2]")), "[2]")
+        assertEq(previews(readJson("{\"_id\":1,\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}"), "_id").length, 4)
+        assertEq(sameId(readJson("{\"_id\":{\"$oid\":\"64f0\"},\"a\":1}")), "{\"_id\":{\"$oid\":\"64f0\"}}")
+        assertEq(pagesIn(0), 1)
+        assertEq(pagesIn(25), 1)
+        assertEq(pagesIn(26), 2)
+    }
+}

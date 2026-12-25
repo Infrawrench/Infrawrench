@@ -1,0 +1,186 @@
+import { concat } from "std/collections"
+import { join, replace } from "std/str"
+import { textOr } from "./records"
+
+// Savings and issue drafts use the same provider-supplied steps. A managed
+// resource's configuration must be considered before any direct CLI change.
+export func orderedRemediationCommands(info: Json) Json[] {
+    return concat(info.get("iac").rows("commands"),info.rows("commands"))
+}
+
+export func remediationToolLabel(name: string) string {
+    tools := Json {
+        "aws-cli": "AWS CLI", az: "Azure CLI", scw: "Scaleway CLI", "linode-cli": "Linode CLI",
+        oci: "OCI CLI", terraform: "Terraform", confluent: "Confluent CLI", atlas: "Atlas CLI",
+        gh: "GitHub CLI", twilio: "Twilio CLI", "snowflake-sql": "Snowflake SQL", anyscale: "Anyscale CLI",
+    }
+    return textOr(tools.text(name),name)
+}
+
+func comment(value: string) string {
+    // Keep multiline descriptions and addresses inside the comment.
+    return replace(replace(value,"\r"," "),"\n"," ")
+}
+
+export func remediationScript(info: Json) string {
+    var lines: string[] = []
+    for field in info.rows("placeholders") {
+        lines.push("# export " + comment(field.text("name")) + "=...   # " + comment(field.text("description")))
+    }
+    iac := info.get("iac")
+    if iac.present() {
+        lines.push("# Managed by Terraform at " + comment(iac.text("address")) +
+            ": change the configuration rather than running the CLI commands below.")
+    }
+    for step in orderedRemediationCommands(info) {
+        lines.push("# " + (step.flag("destructive") ? "[DESTRUCTIVE] " : "") + comment(step.text("description")))
+        lines.push(step.text("command"))
+    }
+    return join(lines,"\n")
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { split, startsWith } from "std/str"
+    import { assertEq, assertJsonEq } from "std/testing"
+
+    func sampleRemediation() Json {
+        return Json {
+            iac: Json {
+                address: "example_machine.small",
+                stateLabel: "Example state",
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ],
+                attributeChanges: [
+                    Json { attribute: "old", from: "true", to: jsonValue(null) },
+                    Json { attribute: "size", from: jsonValue(null), to: "small" }
+                ]
+            },
+            placeholders: [Json { name: "PROFILE", description: "Choose a profile" }],
+            commands: [
+                Json {
+                    tool: "aws-cli",
+                    command: "fixture:save '$PROFILE'",
+                    description: "Back up",
+                    destructive: false
+                },
+                Json {
+                    tool: "example",
+                    command: "fixture:change '<test>'",
+                    description: "Remove <test>",
+                    destructive: true
+                }
+            ]
+        }
+    }
+
+    [test]
+    func ordering_script_and_tool_labels_match_contract() {
+        supplied := sampleRemediation()
+        tfCmd := supplied.get("iac").rows("commands")[0]
+        cliCmd1 := supplied.rows("commands")[0]
+        cliCmd2 := supplied.rows("commands")[1]
+
+        allCmds := orderedRemediationCommands(supplied)
+        assertEq(allCmds.length, 3)
+        assertJsonEq(allCmds[0], tfCmd)
+        assertJsonEq(allCmds[1], cliCmd1)
+        assertJsonEq(allCmds[2], cliCmd2)
+        assertEq(
+            remediationScript(supplied),
+            "# export PROFILE=...   # Choose a profile\n" +
+            "# Managed by Terraform at example_machine.small: change the configuration rather than running the CLI commands below.\n" +
+            "# Review state\n" +
+            "fixture:review\n" +
+            "# Back up\n" +
+            "fixture:save '$PROFILE'\n" +
+            "# [DESTRUCTIVE] Remove <test>\n" +
+            "fixture:change '<test>'"
+        )
+
+        noIac := supplied.set("iac", jsonValue(null))
+        noIacCmds := orderedRemediationCommands(noIac)
+        assertEq(noIacCmds.length, 2)
+        assertJsonEq(noIacCmds[0], cliCmd1)
+        assertJsonEq(noIacCmds[1], cliCmd2)
+        assertEq(
+            remediationScript(noIac),
+            "# export PROFILE=...   # Choose a profile\n" +
+            "# Back up\n" +
+            "fixture:save '$PROFILE'\n" +
+            "# [DESTRUCTIVE] Remove <test>\n" +
+            "fixture:change '<test>'"
+        )
+
+        tfOnly := supplied.set("commands", [])
+        tfOnlyCmds := orderedRemediationCommands(tfOnly)
+        assertEq(tfOnlyCmds.length, 1)
+        assertJsonEq(tfOnlyCmds[0], tfCmd)
+        assertEq(
+            remediationScript(tfOnly),
+            "# export PROFILE=...   # Choose a profile\n" +
+            "# Managed by Terraform at example_machine.small: change the configuration rather than running the CLI commands below.\n" +
+            "# Review state\n" +
+            "fixture:review"
+        )
+
+        hintOnly := supplied.set("commands", []).set("iac", supplied.get("iac").set("commands", []))
+        assertEq(orderedRemediationCommands(hintOnly).length, 0)
+        assertEq(
+            remediationScript(hintOnly),
+            "# export PROFILE=...   # Choose a profile\n" +
+            "# Managed by Terraform at example_machine.small: change the configuration rather than running the CLI commands below."
+        )
+
+        empty := Json { commands: [], placeholders: [], iac: jsonValue(null) }
+        assertEq(orderedRemediationCommands(empty).length, 0)
+        assertEq(remediationScript(empty), "")
+
+        assertEq(orderedRemediationCommands(jsonValue(null)).length, 0)
+        assertEq(remediationScript(jsonValue(null)), "")
+
+        tools := [
+            "aws-cli", "az", "scw", "linode-cli", "oci", "terraform", "confluent", "atlas",
+            "gh", "twilio", "snowflake-sql", "anyscale", "kubectl", "gcloud", "curl", "hcloud",
+            "doctl", "example"
+        ]
+        expectedLabels := [
+            "AWS CLI", "Azure CLI", "Scaleway CLI", "Linode CLI", "OCI CLI", "Terraform",
+            "Confluent CLI", "Atlas CLI", "GitHub CLI", "Twilio CLI", "Snowflake SQL",
+            "Anyscale CLI", "kubectl", "gcloud", "curl", "hcloud", "doctl", "example"
+        ]
+        var i = 0
+        for i < tools.length {
+            assertEq(remediationToolLabel(tools[i]), expectedLabels[i])
+            i = i + 1
+        }
+    }
+
+    [test]
+    func multiline_annotations_remain_comments_while_commands_keep_exact_content() {
+        supplied := sampleRemediation()
+        info := Json {
+            placeholders: [Json { name: "A\nB", description: "first\rsecond" }],
+            iac: supplied.get("iac").set("commands", []).set("address", "fixture\naddress"),
+            commands: [
+                supplied.rows("commands")[0]
+                    .set("description", "multi\nline")
+                    .set("command", "fixture:a\nfixture:b")
+            ]
+        }
+        var nonComments: string[] = []
+        for line in split(remediationScript(info), "\n") {
+            if !startsWith(line, "# ") {
+                nonComments.push(line)
+            }
+        }
+        assertEq(nonComments, ["fixture:a", "fixture:b"])
+    }
+}

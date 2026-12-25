@@ -1,0 +1,364 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { replace, split, substring, trim } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, now, sleep } from "std/time"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { decodePromptArgs, externalIdOf } from "@infrawrench/ship-plugin-base"
+import { doGet, doPost, idSegment } from "./api"
+
+func awaitAction(cfg: Json, http: HttpHostServices, postBody: Json, maxAttempts: number, intervalMs: number) Json {
+    action := postBody.kind() == "object" ? postBody.get("action") : jsonValue(null)
+    if action.kind() != "object" { return Json { ok: true } }
+    actionId := action.text("id")
+    if actionId == "" { return Json { ok: true } }
+    status := action.text("status")
+    if status != "" && status != "in-progress" { return Json { ok: true } }
+    seg := idSegment(actionId)
+    if !seg.flag("ok") { return Json { ok: true } }
+
+    var i = 0
+    for i < maxAttempts {
+        sleep(intervalMs)
+        polled := doGet(cfg, http, "/actions/" + seg.text("value"), Json {})
+        if polled.flag("ok") {
+            st := polled.get("body").get("action").text("status")
+            if st == "completed" { return Json { ok: true } }
+            if st == "errored" {
+                return Json { ok: false, error: "DigitalOcean reported the action as errored" }
+            }
+        }
+        i = i + 1
+    }
+    return Json { ok: true }
+}
+
+func awaitDropletState(
+    cfg: Json,
+    http: HttpHostServices,
+    dropletId: string,
+    predicate: (droplet: Json) => bool,
+    maxAttempts: number,
+    intervalMs: number
+) void {
+    seg := idSegment(dropletId)
+    if !seg.flag("ok") { return }
+    var i = 0
+    for i < maxAttempts {
+        sleep(intervalMs)
+        res := doGet(cfg, http, "/droplets/" + seg.text("value"), Json {})
+        if res.flag("ok") && predicate(res.get("body").get("droplet")) {
+            return
+        }
+        i = i + 1
+    }
+}
+
+func dropletHasFeature(droplet: Json, name: string) bool {
+    for f in droplet.rows("features") {
+        if f.asText() == name { return true }
+    }
+    return false
+}
+
+export func invokeDropletAction(
+    cfg: Json,
+    http: HttpHostServices,
+    getResource: (typeId: string, resId: string, accountId: string) => Json,
+    resourceId: string,
+    accountId: string,
+    actionId: string
+) Json {
+    id := externalIdOf(resourceId)
+    seg := idSegment(id)
+    if !seg.flag("ok") { return seg }
+
+    if actionId == "snapshot" {
+        res := getResource("droplet", resourceId, accountId)
+        if !res.flag("ok") { return res }
+        droplet := res.get("item")
+        base := droplet.get("fields").text("name") != "" ? droplet.get("fields").text("name") : "droplet-" + id
+        iso := isoFromMillis(now())
+        stamp := substring(replace(replace(iso, ":", "-"), ".", "-"), 0, 19)
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "snapshot",
+            name: base + "-" + stamp
+        })
+        return postRes.flag("ok") ? Json { ok: true } : postRes
+    }
+
+    simpleActions := [
+        "power_on",
+        "power_off",
+        "power_cycle",
+        "shutdown",
+        "reboot",
+        "enable_backups",
+        "disable_backups",
+        "enable_ipv6",
+        "password_reset"
+    ]
+    if !includes(simpleActions, actionId) {
+        return Json { ok: false, error: "DigitalOcean plugin: unsupported droplet action \"" + actionId + "\"" }
+    }
+
+    postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+        "type": actionId
+    })
+    if !postRes.flag("ok") { return postRes }
+    waitRes := awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+    if !waitRes.flag("ok") { return waitRes }
+
+    if actionId == "enable_backups" {
+        awaitDropletState(cfg, http, id, (d: Json) => dropletHasFeature(d, "backups") || d.get("next_backup_window").present(), 8, 1000)
+    } else if actionId == "disable_backups" {
+        awaitDropletState(cfg, http, id, (d: Json) => !dropletHasFeature(d, "backups") && !d.get("next_backup_window").present(), 8, 1000)
+    } else if actionId == "enable_ipv6" {
+        awaitDropletState(cfg, http, id, (d: Json) => {
+            if dropletHasFeature(d, "ipv6") { return true }
+            nets := d.get("networks")
+            if nets.kind() == "object" {
+                for n in nets.rows("v6") {
+                    if n.text("ip_address") != "" { return true }
+                }
+            }
+            return false
+        }, 8, 1000)
+    }
+    return Json { ok: true }
+}
+
+export func executeDropletCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    resourceId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    id := externalIdOf(resourceId)
+    seg := idSegment(id)
+    if !seg.flag("ok") { return seg }
+    values := decodePromptArgs(rawArgs)
+
+    if command == "rename" {
+        name := trim(values.text("name"))
+        if name == "" { return Json { ok: false, error: "New name is required" } }
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "rename",
+            name
+        })
+        if !postRes.flag("ok") { return postRes }
+        waitRes := awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+        if !waitRes.flag("ok") { return waitRes }
+        return Json { ok: true, body: null }
+    }
+
+    if command == "snapshot-named" {
+        name := trim(values.text("name"))
+        if name == "" { return Json { ok: false, error: "Snapshot name is required" } }
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "snapshot",
+            name
+        })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, body: null }
+    }
+
+    if command == "resize" {
+        size := trim(values.text("size"))
+        disk := values.text("disk") == "true"
+        if size == "" { return Json { ok: false, error: "New size slug is required" } }
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "resize",
+            size,
+            disk
+        })
+        if !postRes.flag("ok") { return postRes }
+        waitRes := awaitAction(cfg, http, postRes.get("body"), disk ? 6 : 12, 1000)
+        if !waitRes.flag("ok") { return waitRes }
+        return Json { ok: true, body: null }
+    }
+
+    if command == "rebuild" {
+        image := trim(values.text("image"))
+        if image == "" { return Json { ok: false, error: "Image slug or id is required" } }
+        imgPayload := testPattern("^\\d+$", "", image) ? readJson(image) : jsonValue(image)
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "rebuild",
+            image: imgPayload
+        })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, body: null }
+    }
+
+    if command == "restore" {
+        imgParsed := readJson(trim(values.text("image")))
+        if imgParsed.kind() != "number" || !finite(imgParsed.asNum()) {
+            return Json { ok: false, error: "Backup or snapshot id is required" }
+        }
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "restore",
+            image: imgParsed.asNum()
+        })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, body: null }
+    }
+
+    if command == "change-backup-policy" {
+        plan := values.text("plan") != "" ? values.text("plan") : "daily"
+        hourParsed := values.text("hour") != "" ? readJson(trim(values.text("hour"))) : jsonValue(4)
+        hour := hourParsed.kind() == "number" ? hourParsed.asNum() : 4
+        weekday := values.text("weekday") != "" ? values.text("weekday") : "SUN"
+        var policy = Json { plan, hour }
+        if plan == "weekly" { policy = policy.set("weekday", jsonValue(weekday)) }
+        postRes := doPost(cfg, http, "/droplets/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "change_backup_policy",
+            backup_policy: policy
+        })
+        if !postRes.flag("ok") { return postRes }
+        waitRes := awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+        if !waitRes.flag("ok") { return waitRes }
+        return Json { ok: true, body: null }
+    }
+
+    return Json { ok: false, error: "DigitalOcean plugin: unknown droplet command \"" + command + "\"" }
+}
+
+export func invokeVolumeAction(
+    cfg: Json,
+    http: HttpHostServices,
+    getResource: (typeId: string, resId: string, accountId: string) => Json,
+    resourceId: string,
+    accountId: string,
+    actionId: string
+) Json {
+    id := externalIdOf(resourceId)
+    seg := idSegment(id)
+    if !seg.flag("ok") { return seg }
+    if actionId != "detach" {
+        return Json { ok: false, error: "DigitalOcean plugin: unsupported volume action \"" + actionId + "\"" }
+    }
+    volRes := getResource("volume", resourceId, accountId)
+    if !volRes.flag("ok") { return volRes }
+    vol := volRes.get("item")
+    region := vol.get("fields").text("region")
+    var dIds: string[] = []
+    for part in split(vol.get("fields").text("dropletIds"), ",") {
+        t := trim(part)
+        if t != "" { dIds.push(t) }
+    }
+    if dIds.length == 0 {
+        return Json { ok: false, error: "Volume is not attached to any droplet" }
+    }
+    for did in dIds {
+        didNum := readJson(did)
+        postRes := doPost(cfg, http, "/volumes/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "detach",
+            droplet_id: didNum.kind() == "number" ? didNum.asNum() : 0,
+            region
+        })
+        if !postRes.flag("ok") { return postRes }
+        waitRes := awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+        if !waitRes.flag("ok") { return waitRes }
+    }
+    return Json { ok: true }
+}
+
+export func executeVolumeCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    getResource: (typeId: string, resId: string, accountId: string) => Json,
+    resourceId: string,
+    accountId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    id := externalIdOf(resourceId)
+    seg := idSegment(id)
+    if !seg.flag("ok") { return seg }
+    values := decodePromptArgs(rawArgs)
+
+    if command == "volume-resize" {
+        sz := readJson(trim(values.text("sizeGb")))
+        if sz.kind() != "number" || !finite(sz.asNum()) || sz.asNum() <= 0 {
+            return Json { ok: false, error: "New size in GiB is required" }
+        }
+        volRes := getResource("volume", resourceId, accountId)
+        if !volRes.flag("ok") { return volRes }
+        region := volRes.get("item").get("fields").text("region")
+        postRes := doPost(cfg, http, "/volumes/" + seg.text("value") + "/actions", Json {}, Json {
+            "type": "resize",
+            size_gigabytes: sz.asNum(),
+            region
+        })
+        if !postRes.flag("ok") { return postRes }
+        waitRes := awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+        if !waitRes.flag("ok") { return waitRes }
+        return Json { ok: true, body: null }
+    }
+
+    if command == "volume-snapshot" {
+        name := trim(values.text("name"))
+        if name == "" { return Json { ok: false, error: "Snapshot name is required" } }
+        postRes := doPost(cfg, http, "/volumes/" + seg.text("value") + "/snapshots", Json {}, Json { name })
+        if !postRes.flag("ok") { return postRes }
+        return Json { ok: true, body: null }
+    }
+
+    return Json { ok: false, error: "DigitalOcean plugin: unknown volume command \"" + command + "\"" }
+}
+
+export func invokeReservedIpAction(
+    cfg: Json,
+    http: HttpHostServices,
+    getResource: (typeId: string, resId: string, accountId: string) => Json,
+    resourceId: string,
+    accountId: string,
+    actionId: string
+) Json {
+    ip := externalIdOf(resourceId)
+    seg := idSegment(ip)
+    if !seg.flag("ok") { return seg }
+    if actionId != "reserved-ip-unassign" {
+        return Json { ok: false, error: "DigitalOcean plugin: unsupported reserved IP action \"" + actionId + "\"" }
+    }
+    ipRes := getResource("reserved-ip", resourceId, accountId)
+    if !ipRes.flag("ok") { return ipRes }
+    if ipRes.get("item").get("fields").text("dropletId") == "" {
+        return Json { ok: false, error: "Reserved IP is not assigned to any Droplet" }
+    }
+    postRes := doPost(cfg, http, "/reserved_ips/" + seg.text("value") + "/actions", Json {}, Json {
+        "type": "unassign"
+    })
+    if !postRes.flag("ok") { return postRes }
+    return awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+}
+
+export func executeReservedIpCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    resourceId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    ip := externalIdOf(resourceId)
+    seg := idSegment(ip)
+    if !seg.flag("ok") { return seg }
+    if command != "reserved-ip-assign" {
+        return Json { ok: false, error: "DigitalOcean plugin: unknown reserved IP command \"" + command + "\"" }
+    }
+    values := decodePromptArgs(rawArgs)
+    did := readJson(trim(values.text("dropletId")))
+    if did.kind() != "number" || !finite(did.asNum()) || did.asNum() <= 0 {
+        return Json { ok: false, error: "Pick a Droplet to assign this reserved IP to" }
+    }
+    postRes := doPost(cfg, http, "/reserved_ips/" + seg.text("value") + "/actions", Json {}, Json {
+        "type": "assign",
+        droplet_id: did.asNum()
+    })
+    if !postRes.flag("ok") { return postRes }
+    waitRes := awaitAction(cfg, http, postRes.get("body"), 12, 1000)
+    if !waitRes.flag("ok") { return waitRes }
+    return Json { ok: true, body: null }
+}

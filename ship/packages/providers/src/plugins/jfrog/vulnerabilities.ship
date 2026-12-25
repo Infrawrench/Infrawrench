@@ -1,0 +1,458 @@
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, indexOf, lastIndexOf, contains, toLower
+} from "std/str"
+import { finite, min, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { Dict, dict, slice } from "std/collections"
+import {
+    listPageError, listTruncatedError, normalizeVulnerabilityFindings,
+    normalizeVulnerabilitySeverity, requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { encodePath, jfrogFetch } from "./api"
+
+export func maxXrayRepos() number {
+    return 1000
+}
+
+export func maxXrayArtifacts() number {
+    return 10000
+}
+
+func summaryBatchSize() number {
+    return 10
+}
+
+func scannablePatterns(pkg: string) string[] {
+    if pkg == "docker" || pkg == "oci" { return ["manifest.json"] }
+    if pkg == "maven" || pkg == "gradle" || pkg == "ivy" || pkg == "sbt" { return ["*.jar", "*.war", "*.ear"] }
+    if pkg == "npm" || pkg == "helm" { return ["*.tgz"] }
+    if pkg == "pypi" { return ["*.whl", "*.tar.gz", "*.zip"] }
+    if pkg == "nuget" { return ["*.nupkg"] }
+    if pkg == "go" || pkg == "composer" { return ["*.zip"] }
+    if pkg == "rpm" { return ["*.rpm"] }
+    if pkg == "debian" { return ["*.deb"] }
+    if pkg == "alpine" { return ["*.apk"] }
+    if pkg == "gems" { return ["*.gem"] }
+    if pkg == "cargo" { return ["*.crate"] }
+    if pkg == "conda" { return ["*.conda", "*.tar.bz2"] }
+    return []
+}
+
+func mapEcosystem(scheme: string) string {
+    if scheme == "gav" { return "maven" }
+    if scheme == "alpine" { return "apk" }
+    return scheme
+}
+
+func severityFromCvssScore(score: number) string {
+    if !finite(score) || score <= 0 { return "unknown" }
+    if score >= 9 { return "critical" }
+    if score >= 7 { return "high" }
+    if score >= 4 { return "medium" }
+    return "low"
+}
+
+export func parseCvss(raw: string) Json {
+    if raw == "" { return Json {} }
+    slash := indexOf(raw, "/")
+    head := slash < 0 ? raw : substring(raw, 0, slash)
+    rest := slash < 0 ? "" : substring(raw, slash + 1, len(raw))
+    score := parseNumber(head)
+    var out = Json {}
+    if head != "" && finite(score) {
+        out = out.set("score", jsonValue(score))
+    }
+    if rest != "" {
+        out = out.set("vector", jsonValue(rest))
+    }
+    return out
+}
+
+export func parseComponentId(id: string) Json {
+    matches := findMatches("^([a-z0-9-]+)://(.+)$", "i", id).list()
+    if matches.length == 0 { return Json {} }
+    parts := matches[0].list()
+    if parts.length < 3 { return Json {} }
+    scheme := toLower(parts[1].asText())
+    rest := parts[2].asText()
+    colon := lastIndexOf(rest, ":")
+    var out = Json {
+        ecosystem: mapEcosystem(scheme),
+        name: colon > 0 ? substring(rest, 0, colon) : rest
+    }
+    if colon > 0 {
+        out = out.set("version", jsonValue(substring(rest, colon + 1, len(rest))))
+    }
+    return out
+}
+
+func stripSchemeHost(url: string) string {
+    matches := findMatches("^https?://", "i", url).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        prefix := matches[0].list()[0].asText()
+        return substring(url, len(prefix), len(url))
+    }
+    return url
+}
+
+func stripLeadingSlashes(s: string) string {
+    var out = s
+    for len(out) > 0 && substring(out, 0, 1) == "/" {
+        out = substring(out, 1, len(out))
+    }
+    return out
+}
+
+export func targetFor(baseUrl: string, repo: Json, item: Json) Json {
+    storageRepo := item.text("repo")
+    name := item.text("name")
+    if storageRepo == "" || name == "" { return jsonValue(null) }
+    rawPath := item.text("path")
+    pathPart := rawPath != "" && rawPath != "." ? rawPath : ""
+    var fullParts: string[] = [storageRepo]
+    if pathPart != "" { fullParts.push(pathPart) }
+    fullParts.push(name)
+    full := join(fullParts, "/")
+    uiUrl := baseUrl + "/ui/repos/tree/General/" + encodePath(full)
+    xrayPath := "default/" + full
+    sha256 := toLower(item.text("sha256"))
+
+    pkg := toLower(repo.text("packageType"))
+    if pkg == "docker" || pkg == "oci" {
+        var segs: string[] = []
+        for s in split(pathPart, "/") {
+            if s != "" { segs.push(s) }
+        }
+        if segs.length < 2 { return jsonValue(null) }
+        lastSeg := segs[segs.length - 1]
+        imgSegs := slice(segs, 0, segs.length - 1)
+        host := stripSchemeHost(baseUrl)
+        dMatches := findMatches("^sha256(?:__|:)([0-9a-f]{64})$", "i", lastSeg).list()
+        isDigestFolder := dMatches.length > 0 && dMatches[0].list().length > 1
+        var digest = ""
+        if isDigestFolder {
+            digest = "sha256:" + toLower(dMatches[0].list()[1].asText())
+        } else if sha256 != "" {
+            digest = "sha256:" + sha256
+        }
+        var artifact = Json {
+            kind: "image",
+            name: host + "/" + repo.text("key") + "/" + join(imgSegs, "/"),
+            url: uiUrl
+        }
+        if digest != "" {
+            artifact = artifact.set("digest", jsonValue(digest))
+        }
+        if !isDigestFolder {
+            artifact = artifact.set("tags", jsonValue([lastSeg]))
+        }
+        var t = Json { xrayPath, artifact }
+        if sha256 != "" { t = t.set("sha256", jsonValue(sha256)) }
+        return t
+    }
+
+    var t = Json {
+        xrayPath,
+        artifact: Json {
+            kind: "package",
+            name: full,
+            url: uiUrl
+        }
+    }
+    if sha256 != "" { t = t.set("sha256", jsonValue(sha256)) }
+    return t
+}
+
+export func aqlFor(storageRepo: string, patterns: string[], limit: number) string {
+    var names: Json[] = []
+    for p in patterns {
+        if contains(p, "*") {
+            names.push(Json { name: Json { "$match": p } })
+        } else {
+            names.push(Json { name: Json { "$eq": p } })
+        }
+    }
+    var criteria = Json {
+        repo: storageRepo,
+        "type": "file"
+    }
+    if names.length == 1 {
+        criteria = criteria.set("name", names[0].get("name"))
+    } else {
+        criteria = criteria.set("$or", jsonValue(names))
+    }
+    return "items.find(" + criteria.encode() + ")" +
+        ".include(\"repo\",\"path\",\"name\",\"sha256\",\"modified\")" +
+        ".sort({\"$desc\":[\"modified\"]})" +
+        ".limit(" + limit + ")"
+}
+
+export func findingsFromSummary(res: Json, targets: Dict<Json>) Json[] {
+    var out: Json[] = []
+    if res.kind() != "object" { return out }
+    bySha := dict<Json>()
+    for t in targets.values() {
+        sha := t.text("sha256")
+        if sha != "" { bySha.put(sha, t) }
+    }
+
+    for a in res.rows("artifacts") {
+        gen := a.get("general")
+        rawPath := stripLeadingSlashes(gen.text("path"))
+        var target = targets.getOr(rawPath, jsonValue(null))
+        if !target.present() {
+            target = targets.getOr("default/" + rawPath, jsonValue(null))
+        }
+        if !target.present() {
+            target = bySha.getOr(toLower(gen.text("sha256")), jsonValue(null))
+        }
+        if !target.present() { continue }
+
+        tXrayPath := target.text("xrayPath")
+        tArtifact := target.get("artifact")
+        tUrl := tArtifact.text("url")
+
+        for issue in a.rows("issues") {
+            if toLower(issue.text("issue_type")) != "security" { continue }
+            issueId := issue.text("issue_id")
+            var cves: string[] = []
+            for c in issue.rows("cves") {
+                cv := c.text("cve")
+                if cv != "" { cves.push(cv) }
+            }
+            advisoryId := cves.length > 0 ? cves[0] : issueId
+            if advisoryId == "" { continue }
+
+            var aliases: string[] = []
+            var ci = 1
+            for ci < cves.length {
+                aliases.push(cves[ci])
+                ci = ci + 1
+            }
+            if issueId != "" && issueId != advisoryId {
+                aliases.push(issueId)
+            }
+
+            cvesRows := issue.rows("cves")
+            firstCve := cvesRows.length > 0 ? cvesRows[0] : Json {}
+            cvss3 := parseCvss(firstCve.text("cvss_v3"))
+            scored := cvss3.get("score").kind() == "number" ? cvss3 : parseCvss(firstCve.text("cvss_v2"))
+
+            title := issue.text("summary") != "" ? issue.text("summary") : issue.get("extended_information").text("short_description")
+            rawSev := normalizeVulnerabilitySeverity(issue.text("severity"))
+            sev := rawSev != "unknown" ? rawSev :
+                (scored.get("score").kind() == "number" ? severityFromCvssScore(scored.num("score")) : "unknown")
+
+            var base = Json {
+                advisoryId,
+                severity: sev,
+                artifact: tArtifact
+            }
+            if aliases.length > 0 { base = base.set("aliases", jsonValue(aliases)) }
+            if title != "" { base = base.set("title", jsonValue(title)) }
+            if scored.get("score").kind() == "number" { base = base.set("cvssScore", scored.get("score")) }
+            if scored.text("vector") != "" { base = base.set("cvssVector", jsonValue(scored.text("vector"))) }
+            if tUrl != "" { base = base.set("url", jsonValue(tUrl)) }
+
+            idPart := issueId != "" ? issueId : advisoryId
+            components := issue.rows("components")
+            if components.length == 0 {
+                out.push(base.set("id", jsonValue(tXrayPath + "|" + idPart)))
+                continue
+            }
+            for comp in components {
+                compId := comp.text("component_id")
+                parsed := parseComponentId(compId)
+                var fixedVers: string[] = []
+                for fv in comp.rows("fixed_versions") {
+                    if fv.asText() != "" { fixedVers.push(fv.asText()) }
+                }
+                installed := comp.text("version") != "" ? comp.text("version") : parsed.text("version")
+                var item = base.set("id", jsonValue(tXrayPath + "|" + idPart + "|" + compId))
+                if parsed.text("name") != "" {
+                    item = item.set("packageName", jsonValue(parsed.text("name")))
+                }
+                if parsed.text("ecosystem") != "" {
+                    item = item.set("packageEcosystem", jsonValue(parsed.text("ecosystem")))
+                } else if comp.text("pkg_type") != "" {
+                    item = item.set("packageEcosystem", jsonValue(toLower(comp.text("pkg_type"))))
+                }
+                if installed != "" {
+                    item = item.set("installedVersion", jsonValue(installed))
+                }
+                if fixedVers.length > 0 {
+                    item = item.set("fixedVersion", jsonValue(fixedVers[0]))
+                    item = item.set("fixAvailable", jsonValue(true))
+                }
+                out.push(item)
+            }
+        }
+    }
+    return out
+}
+
+func readSummary(ctx: Json, httpService: HttpHostServices, version: string, paths: string[]) Json {
+    path := "/xray/api/" + version + "/summary/artifact"
+    res := jfrogFetch(ctx, httpService, path, Json {
+        method: "POST",
+        body: Json { paths }
+    })
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 404 && version == "v1" {
+            return Json {
+                ok: false,
+                status: 404,
+                isAccessError: true,
+                incompleteList: false,
+                error: "Xray is not available on this JFrog Platform (the summary API answered 404). Vulnerability findings need an Xray subscription."
+            }
+        }
+        if status == 401 || status == 403 {
+            return Json {
+                ok: false,
+                status,
+                isAccessError: true,
+                incompleteList: false,
+                error: "JFrog refused the Xray artifact summary (HTTP " + status + "). The token needs Read on the indexed repositories, and the platform needs an Xray subscription."
+            }
+        }
+        return Json {
+            ok: false,
+            status,
+            isAccessError: false,
+            incompleteList: false,
+            error: res.text("error")
+        }
+    }
+    body := res.get("body")
+    hasArtifacts := body.kind() == "object" && body.get("artifacts").exists()
+    hasErrors := body.kind() == "object" && body.get("errors").exists()
+    if !hasArtifacts && !hasErrors {
+        lpErr := listPageError("JFrog Xray", path, "artifacts", jsonValue(null), body)
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            isAccessError: false,
+            incompleteList: true,
+            error: lpErr.errorMessage()
+        }
+    }
+    return Json { ok: true, status: 200, body, isAccessError: false, incompleteList: false, error: "" }
+}
+
+export func fetchJfrogVulnerabilityFindings(ctx: Json, httpService: HttpHostServices, repos: Json[]) Json {
+    var indexed: Json[] = []
+    for r in repos {
+        if r.flag("xrayIndex") && r.text("rclass") != "virtual" && scannablePatterns(toLower(r.text("packageType"))).length > 0 {
+            indexed.push(r)
+        }
+    }
+    if indexed.length > maxXrayRepos() {
+        truncErr := listTruncatedError("JFrog Xray", "repositories with Xray indexing on", indexed.length, 0, maxXrayRepos())
+        return Json { ok: false, findings: [], error: truncErr.errorMessage(), isAccessError: false, incompleteList: true }
+    }
+
+    targets := dict<Json>()
+    baseUrl := ctx.text("baseUrl")
+    for repo in indexed {
+        repoKey := repo.text("key")
+        storageRepo := repo.text("rclass") == "remote" ? repoKey + "-cache" : repoKey
+        limit := maxXrayArtifacts() - targets.keys().length + 1
+        patterns := scannablePatterns(toLower(repo.text("packageType")))
+        aqlRes := jfrogFetch(ctx, httpService, "/artifactory/api/search/aql", Json {
+            method: "POST",
+            body: aqlFor(storageRepo, patterns, limit),
+            contentType: "text/plain"
+        })
+        if !aqlRes.flag("ok") {
+            status := aqlRes.num("status")
+            if status == 401 || status == 403 {
+                return Json {
+                    ok: false,
+                    findings: [],
+                    isAccessError: true,
+                    incompleteList: false,
+                    error: "JFrog refused the artifact search in " + repoKey + " (HTTP " + status + "). The token needs Read on the indexed repositories, and the platform needs an Xray subscription."
+                }
+            }
+            return Json { ok: false, findings: [], isAccessError: false, incompleteList: false, error: aqlRes.text("error") }
+        }
+        checked := requireListPage(aqlRes.get("body"), "JFrog Xray", "/artifactory/api/search/aql", "results")
+        if !checked.flag("ok") {
+            return Json { ok: false, findings: [], isAccessError: false, incompleteList: true, error: checked.text("error") }
+        }
+        for item in checked.rows("items") {
+            t := targetFor(baseUrl, repo, item)
+            if t.present() {
+                targets.put(t.text("xrayPath"), t)
+            }
+        }
+        if targets.keys().length > maxXrayArtifacts() {
+            truncErr := listTruncatedError("JFrog Xray", "scannable artifacts", targets.keys().length, 0, maxXrayArtifacts())
+            return Json { ok: false, findings: [], error: truncErr.errorMessage(), isAccessError: false, incompleteList: true }
+        }
+    }
+
+    paths := targets.keys()
+    if paths.length == 0 {
+        return Json { ok: true, findings: [], error: "", isAccessError: false, incompleteList: false }
+    }
+
+    var batches: string[][] = []
+    var idx = 0
+    for idx < paths.length {
+        end := min(idx + summaryBatchSize(), paths.length)
+        batches.push(slice(paths, idx, end))
+        idx = end
+    }
+
+    var version = "v2"
+    var firstRes = readSummary(ctx, httpService, version, batches[0])
+    if !firstRes.flag("ok") && firstRes.num("status") == 404 {
+        version = "v1"
+        firstRes = readSummary(ctx, httpService, version, batches[0])
+    }
+    if !firstRes.flag("ok") {
+        return Json {
+            ok: false,
+            findings: [],
+            error: firstRes.text("error"),
+            isAccessError: firstRes.flag("isAccessError"),
+            incompleteList: firstRes.flag("incompleteList")
+        }
+    }
+
+    var findings: Json[] = []
+    for f in findingsFromSummary(firstRes.get("body"), targets) {
+        findings.push(f)
+    }
+
+    var bi = 1
+    for bi < batches.length {
+        bRes := readSummary(ctx, httpService, version, batches[bi])
+        if !bRes.flag("ok") {
+            return Json {
+                ok: false,
+                findings: [],
+                error: bRes.text("error"),
+                isAccessError: bRes.flag("isAccessError"),
+                incompleteList: bRes.flag("incompleteList")
+            }
+        }
+        for f in findingsFromSummary(bRes.get("body"), targets) {
+            findings.push(f)
+        }
+        bi = bi + 1
+    }
+
+    return Json {
+        ok: true,
+        findings: normalizeVulnerabilityFindings(findings),
+        error: "",
+        isAccessError: false,
+        incompleteList: false
+    }
+}

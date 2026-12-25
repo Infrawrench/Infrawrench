@@ -1,0 +1,1175 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, split, startsWith, stripPrefix } from "std/str"
+import { round } from "std/math"
+import { sorted, compareText } from "std/collections"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import {
+    linodeGet,
+    linodeGetAll,
+    linodePost,
+    trailingId,
+    listValue,
+    parseIntOr,
+    parseIntOpt,
+    randomRootPassword
+} from "./api"
+import {
+    mapBucket,
+    mapDatabase,
+    mapDomain,
+    mapDomainRecord,
+    mapFirewall,
+    mapImage,
+    mapLinode,
+    mapLkeCluster,
+    mapLkePool,
+    mapNodeBalancer,
+    mapReservedIp,
+    mapStackScript,
+    mapVolume,
+    mapVpc
+} from "./listers"
+import { monthlyOf, planCategory, regionalPrice } from "./pricing"
+import { regionOptions } from "./regions"
+
+export func linodeSizeOptions(catalog: Json, excludeGpu: bool) Json[] {
+    var out: Json[] = []
+    for t in catalog.rows("linodeTypes") {
+        if excludeGpu && t.num("gpus") > 0 { continue }
+        pVal := monthlyOf(regionalPrice(t, ""))
+        id := t.text("id")
+        var opt = Json {
+            id,
+            label: t.text("label") != "" ? t.text("label") : id,
+            vcpus: t.num("vcpus"),
+            memoryMb: t.num("memory"),
+            diskGb: round(t.num("disk") / 1024),
+            category: planCategory(t.text("class"))
+        }
+        if pVal.kind() == "number" {
+            opt = opt.set("priceMonthly", jsonValue(pVal.asNum()))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func imageOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := linodeGetAll(cfg, http, "/images", "data", Json {}, Json {}, true)
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for img in res.rows("items") {
+        if img.text("status") != "available" || img.flag("deprecated") { continue }
+        isPub := img.flag("is_public")
+        cat := isPub ? (img.text("vendor") != "" ? img.text("vendor") : "Other") : "My Images"
+        id := img.text("id")
+        var opt = Json {
+            id,
+            label: img.text("label") != "" ? img.text("label") : id,
+            category: cat,
+            isOwned: !isPub
+        }
+        if img.text("description") != "" {
+            opt = opt.set("description", jsonValue(img.text("description")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func firewallPicker(key: string) Json {
+    return Json {
+        key,
+        label: "Cloud Firewall",
+        kind: "resource-picker",
+        required: false,
+        description: "Protect it with an existing Cloud Firewall",
+        associationSources: [
+            Json { pluginId: "linode", resourceTypeId: "firewall", outputKey: "firewallId" }
+        ]
+    }
+}
+
+func tagsField() Json {
+    return Json {
+        key: "tags",
+        label: "Tags",
+        kind: "string-list",
+        required: false,
+        addLabel: "Add tag"
+    }
+}
+
+func yesNo(key: string, label: string, defVal: string, description: string) Json {
+    var out = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: defVal,
+        options: [
+            Json { id: "true", label: "Yes" },
+            Json { id: "false", label: "No" }
+        ]
+    }
+    if description != "" {
+        out = out.set("description", jsonValue(description))
+    }
+    return out
+}
+
+func findOptionId(items: Json[], preferred: string) string {
+    for item in items {
+        if item.text("id") == preferred { return preferred }
+    }
+    return items.length > 0 ? items[0].text("id") : ""
+}
+
+func findOptionPrefix(items: Json[], prefix: string) string {
+    for item in items {
+        if startsWith(item.text("id"), prefix) { return item.text("id") }
+    }
+    return items.length > 0 ? items[0].text("id") : ""
+}
+
+func compareEngineDesc(a: Json, b: Json) number {
+    la := a.text("label")
+    lb := b.text("label")
+    pa := split(la, " ")
+    pb := split(lb, " ")
+    nameCmp := compareText(pb[0], pa[0])
+    if nameCmp != 0 { return nameCmp }
+    va := pa.length > 1 ? parseIntOr(split(pa[1], ".")[0], 0) : 0
+    vb := pb.length > 1 ? parseIntOr(split(pb[1], ".")[0], 0) : 0
+    if vb != va { return vb - va }
+    return compareText(lb, la)
+}
+
+export func getCreateConfig(
+    cfg: Json,
+    http: HttpHostServices,
+    getCatalog: () => Json,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "linode" {
+        regions := regionOptions(cfg, http, "Linodes")
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return catRes }
+        sizes := linodeSizeOptions(catRes.get("catalog"), false)
+        images := imageOptions(cfg, http)
+        defaultImage := findOptionId(images, "linode/ubuntu24.04")
+        var imgField = Json {
+            key: "image",
+            label: "Image",
+            kind: "image-picker",
+            required: true,
+            images
+        }
+        if defaultImage != "" { imgField = imgField.set("defaultValue", jsonValue(defaultImage)) }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: findOptionId(regions, "us-east")
+                    },
+                    Json {
+                        key: "type",
+                        label: "Plan",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        defaultValue: findOptionId(sizes, "g6-standard-1")
+                    },
+                    imgField,
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json {
+                        key: "rootPass",
+                        label: "Root Password",
+                        kind: "password",
+                        required: false,
+                        description: "Leave empty to generate a strong random password; sign in with your SSH key instead"
+                    },
+                    yesNo("backupsEnabled", "Backups", "false", "The Backups add-on is billed per plan on top of the Linode"),
+                    yesNo("privateIp", "Private IPv4", "false", "Adds a private address in the region's private network"),
+                    firewallPicker("firewallId"),
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "volume" {
+        regions := regionOptions(cfg, http, "Block Storage")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "label",
+                        label: "Label",
+                        kind: "text",
+                        required: true,
+                        description: "Up to 32 characters"
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: false,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : "",
+                        description: "Ignored when attaching to a Linode, which decides the region"
+                    },
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 10,
+                        maxGb: 16384,
+                        defaultGb: 20,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "linodeId",
+                        label: "Attach to Linode",
+                        kind: "resource-picker",
+                        required: false,
+                        associationSources: [
+                            Json { pluginId: "linode", resourceTypeId: "linode", outputKey: "linodeId" }
+                        ]
+                    },
+                    yesNo("encryption", "Encryption", "true", ""),
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "nodebalancer" {
+        regions := regionOptions(cfg, http, "NodeBalancers")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: false },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : ""
+                    },
+                    Json {
+                        key: "clientConnThrottle",
+                        label: "Connection Throttle",
+                        kind: "number",
+                        required: false,
+                        minValue: 0,
+                        maxValue: 20,
+                        defaultValue: "0",
+                        description: "New connections per second per client IP; 0 disables throttling"
+                    },
+                    firewallPicker("firewallId"),
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "lke-cluster" {
+        regions := regionOptions(cfg, http, "Kubernetes")
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return catRes }
+        verRes := linodeGetAll(cfg, http, "/lke/versions", "data", Json {}, Json {}, true)
+        var verOpts: Json[] = []
+        if verRes.flag("ok") {
+            for v in verRes.rows("items") {
+                vid := v.text("id")
+                verOpts.push(Json { id: vid, label: vid })
+            }
+        }
+        sizes := linodeSizeOptions(catRes.get("catalog"), true)
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : ""
+                    },
+                    Json {
+                        key: "k8sVersion",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        options: verOpts,
+                        defaultValue: verOpts.length > 0 ? verOpts[0].text("id") : ""
+                    },
+                    yesNo("highAvailability", "HA Control Plane", "false", "Replicated control plane, billed per cluster; cannot be turned off later"),
+                    Json {
+                        key: "nodeType",
+                        label: "Node Plan",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        defaultValue: findOptionId(sizes, "g6-standard-2")
+                    },
+                    Json {
+                        key: "nodeCount",
+                        label: "Nodes",
+                        kind: "number",
+                        required: true,
+                        minValue: 1,
+                        maxValue: 100,
+                        defaultValue: "3"
+                    },
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "lke-node-pool" {
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return catRes }
+        sizes := linodeSizeOptions(catRes.get("catalog"), false)
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            fields.push(Json {
+                key: "clusterId",
+                label: "Cluster",
+                kind: "resource-picker",
+                required: true,
+                associationSources: [
+                    Json { pluginId: "linode", resourceTypeId: "lke-cluster", outputKey: "clusterId" }
+                ]
+            })
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Node Plan",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            defaultValue: findOptionId(sizes, "g6-standard-2")
+        })
+        fields.push(Json {
+            key: "count",
+            label: "Nodes",
+            kind: "number",
+            required: true,
+            minValue: 1,
+            maxValue: 100,
+            defaultValue: "3"
+        })
+        fields.push(yesNo("autoscalerEnabled", "Autoscaler", "false", ""))
+        fields.push(Json {
+            key: "autoscalerMin",
+            label: "Autoscaler Minimum",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            maxValue: 100,
+            defaultValue: "1",
+            showWhen: Json { fieldKey: "autoscalerEnabled", fieldValue: "true" }
+        })
+        fields.push(Json {
+            key: "autoscalerMax",
+            label: "Autoscaler Maximum",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            maxValue: 100,
+            defaultValue: "5",
+            showWhen: Json { fieldKey: "autoscalerEnabled", fieldValue: "true" }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "bucket" {
+        regions := regionOptions(cfg, http, "Object Storage")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "3 to 63 lowercase letters, digits, dashes and periods; unique within the region"
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : ""
+                    },
+                    Json {
+                        key: "acl",
+                        label: "Access",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "private",
+                        options: [
+                            Json { id: "private", label: "Private" },
+                            Json { id: "authenticated-read", label: "Authenticated read" },
+                            Json { id: "public-read", label: "Public read" },
+                            Json { id: "public-read-write", label: "Public read and write" }
+                        ]
+                    },
+                    yesNo("corsEnabled", "CORS", "true", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "database" {
+        regions := regionOptions(cfg, http, "Managed Databases")
+        catRes := getCatalog()
+        if !catRes.flag("ok") { return catRes }
+        catalog := catRes.get("catalog")
+        engRes := linodeGetAll(cfg, http, "/databases/engines", "data", Json {}, Json {}, true)
+        var rawEngines: Json[] = []
+        if engRes.flag("ok") {
+            for e in engRes.rows("items") {
+                engName := e.text("engine") == "postgresql" ? "PostgreSQL" : "MySQL"
+                rawEngines.push(Json {
+                    id: e.text("id"),
+                    label: trim(engName + " " + e.text("version"))
+                })
+            }
+        }
+        engOpts := sorted(rawEngines, (a: Json, b: Json) => compareEngineDesc(a, b))
+
+        var sizes: Json[] = []
+        for t in catalog.rows("databaseTypes") {
+            var singlePrice = jsonValue(null)
+            enginesObj := t.get("engines")
+            if enginesObj.kind() == "object" {
+                for row in enginesObj.rows("mysql") {
+                    if row.num("quantity") == 1 {
+                        p := row.get("price")
+                        if p.kind() == "object" && p.get("monthly").kind() == "number" {
+                            singlePrice = p.get("monthly")
+                        }
+                        break
+                    }
+                }
+            }
+            id := t.text("id")
+            rawLabel := t.text("label") != "" ? t.text("label") : id
+            lbl := startsWith(rawLabel, "DBaaS - ") ? stripPrefix(rawLabel, "DBaaS - ") : rawLabel
+            var opt = Json {
+                id,
+                label: lbl,
+                vcpus: t.num("vcpus"),
+                memoryMb: t.num("memory"),
+                diskGb: round(t.num("disk") / 1024),
+                category: planCategory(t.text("class"))
+            }
+            if singlePrice.kind() == "number" {
+                opt = opt.set("priceMonthly", singlePrice)
+            }
+            sizes.push(opt)
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json {
+                        key: "engineVersion",
+                        label: "Engine",
+                        kind: "select",
+                        required: true,
+                        options: engOpts,
+                        defaultValue: findOptionPrefix(engOpts, "postgresql")
+                    },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : ""
+                    },
+                    Json {
+                        key: "type",
+                        label: "Node Plan",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        defaultValue: findOptionId(sizes, "g6-nanode-1")
+                    },
+                    Json {
+                        key: "clusterSize",
+                        label: "Nodes",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "1",
+                        options: [
+                            Json { id: "1", label: "1 node" },
+                            Json { id: "3", label: "3 nodes (high availability)" }
+                        ]
+                    },
+                    Json {
+                        key: "allowList",
+                        label: "Allowed IPs",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "Add IP or CIDR",
+                        description: "Addresses allowed to connect; leave empty to block all access until you add one"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "firewall" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json {
+                        key: "inboundPolicy",
+                        label: "Default Inbound",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "DROP",
+                        options: [
+                            Json { id: "DROP", label: "Drop (only allow what rules permit)" },
+                            Json { id: "ACCEPT", label: "Accept" }
+                        ]
+                    },
+                    Json {
+                        key: "outboundPolicy",
+                        label: "Default Outbound",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "ACCEPT",
+                        options: [
+                            Json { id: "ACCEPT", label: "Accept" },
+                            Json { id: "DROP", label: "Drop" }
+                        ]
+                    },
+                    yesNo("allowSsh", "Allow SSH (TCP 22)", "true", ""),
+                    yesNo("allowWeb", "Allow HTTP and HTTPS (TCP 80, 443)", "false", ""),
+                    yesNo("allowPing", "Allow ping (ICMP)", "true", ""),
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "domain" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "domain",
+                        label: "Domain",
+                        kind: "text",
+                        required: true,
+                        placeholder: "example.com"
+                    },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "master",
+                        options: [
+                            Json { id: "master", label: "Primary (Linode is authoritative)" },
+                            Json { id: "slave", label: "Secondary (mirror another nameserver)" }
+                        ]
+                    },
+                    Json {
+                        key: "soaEmail",
+                        label: "SOA Email",
+                        kind: "text",
+                        required: false,
+                        description: "Required for primary domains",
+                        showWhen: Json { fieldKey: "type", fieldValue: "master" }
+                    },
+                    Json {
+                        key: "masterIps",
+                        label: "Primary Nameserver IPs",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "Add IP",
+                        showWhen: Json { fieldKey: "type", fieldValue: "slave" }
+                    },
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "domain-record" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            domRes := linodeGetAll(cfg, http, "/domains", "data", Json {}, Json {}, true)
+            var domOpts: Json[] = []
+            if domRes.flag("ok") {
+                for d in domRes.rows("items") {
+                    did := d.text("id")
+                    domOpts.push(Json { id: did, label: d.text("domain") != "" ? d.text("domain") : did })
+                }
+            }
+            fields.push(Json {
+                key: "domainId",
+                label: "Domain",
+                kind: "select",
+                required: true,
+                options: domOpts
+            })
+        }
+        var typeOpts: Json[] = []
+        for rt in ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "CAA", "NS"] {
+            typeOpts.push(Json { id: rt, label: rt })
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "A",
+            options: typeOpts
+        })
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: false,
+            description: "Relative to the domain; leave empty for the apex"
+        })
+        for cf in dnsContentField(Json { key: "target", label: "Target" }) {
+            fields.push(cf)
+        }
+        fields.push(Json {
+            key: "ttlSec",
+            label: "TTL (seconds)",
+            kind: "number",
+            required: false,
+            defaultValue: "0",
+            description: "0 uses the domain's default"
+        })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            minValue: 0,
+            maxValue: 255,
+            defaultValue: "10",
+            showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] }
+        })
+        fields.push(Json {
+            key: "weight",
+            label: "Weight",
+            kind: "number",
+            required: false,
+            minValue: 0,
+            maxValue: 65535,
+            showWhen: Json { fieldKey: "type", fieldValue: "SRV" }
+        })
+        fields.push(Json {
+            key: "port",
+            label: "Port",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            maxValue: 65535,
+            showWhen: Json { fieldKey: "type", fieldValue: "SRV" }
+        })
+        fields.push(Json {
+            key: "service",
+            label: "Service",
+            kind: "text",
+            required: false,
+            placeholder: "sip",
+            showWhen: Json { fieldKey: "type", fieldValue: "SRV" }
+        })
+        fields.push(Json {
+            key: "protocol",
+            label: "Protocol",
+            kind: "text",
+            required: false,
+            placeholder: "tcp",
+            showWhen: Json { fieldKey: "type", fieldValue: "SRV" }
+        })
+        fields.push(Json {
+            key: "tag",
+            label: "CAA Tag",
+            kind: "select",
+            required: false,
+            defaultValue: "issue",
+            options: [
+                Json { id: "issue", label: "issue" },
+                Json { id: "issuewild", label: "issuewild" },
+                Json { id: "iodef", label: "iodef" }
+            ],
+            showWhen: Json { fieldKey: "type", fieldValue: "CAA" }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "vpc" {
+        regions := regionOptions(cfg, http, "VPCs")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : ""
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "subnetLabel",
+                        label: "First Subnet Label",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "default"
+                    },
+                    Json {
+                        key: "subnetIpv4",
+                        label: "First Subnet Range",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "10.0.0.0/24",
+                        description: "A private IPv4 range in CIDR form"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "image" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "linodeId",
+                        label: "Linode",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "The Linode whose primary disk is captured",
+                        associationSources: [
+                            Json { pluginId: "linode", resourceTypeId: "linode", outputKey: "linodeId" }
+                        ]
+                    },
+                    Json { key: "label", label: "Label", kind: "text", required: false },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    yesNo("cloudInit", "Supports cloud-init", "true", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "stackscript" {
+        images := imageOptions(cfg, http)
+        var policies: Json[] = []
+        for img in images {
+            if !img.flag("isOwned") {
+                policies.push(Json {
+                    id: img.text("id"),
+                    label: img.text("label"),
+                    category: img.text("category") != "" ? img.text("category") : "Other"
+                })
+            }
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "images",
+                        label: "Compatible Images",
+                        kind: "policy-picker",
+                        required: true,
+                        policies
+                    },
+                    Json {
+                        key: "script",
+                        label: "Script",
+                        kind: "code",
+                        required: true,
+                        codeLanguage: "shell",
+                        defaultValue: "#!/bin/bash\n"
+                    },
+                    yesNo("isPublic", "Public", "false", "Public StackScripts can never be made private again")
+                ]
+            }
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        regions := regionOptions(cfg, http, "Linodes")
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions,
+                        defaultValue: regions.length > 0 ? regions[0].text("id") : ""
+                    },
+                    tagsField()
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Linode plugin: no create form for \"" + typeId + "\"" }
+}
+
+export func firewallRulesFromForm(fields: Json) Json {
+    anywhere := Json { ipv4: ["0.0.0.0/0"], ipv6: ["::/0"] }
+    var inbound: Json[] = []
+    if fields.text("allowSsh") != "false" {
+        inbound.push(Json {
+            label: "allow-ssh",
+            action: "ACCEPT",
+            protocol: "TCP",
+            ports: "22",
+            addresses: anywhere
+        })
+    }
+    if fields.text("allowWeb") == "true" {
+        inbound.push(Json {
+            label: "allow-web",
+            action: "ACCEPT",
+            protocol: "TCP",
+            ports: "80,443",
+            addresses: anywhere
+        })
+    }
+    if fields.text("allowPing") != "false" {
+        inbound.push(Json {
+            label: "allow-ping",
+            action: "ACCEPT",
+            protocol: "ICMP",
+            addresses: anywhere
+        })
+    }
+    inPol := fields.text("inboundPolicy") != "" ? fields.text("inboundPolicy") : "DROP"
+    outPol := fields.text("outboundPolicy") != "" ? fields.text("outboundPolicy") : "ACCEPT"
+    return Json {
+        inbound_policy: inPol,
+        outbound_policy: outPol,
+        inbound,
+        outbound: []
+    }
+}
+
+export func recordBody(fields: Json) Json {
+    recType := fields.text("type") != "" ? fields.text("type") : "A"
+    rawName := trim(fields.text("name"))
+    var body = Json {
+        "type": recType,
+        name: rawName == "@" ? "" : rawName,
+        target: fields.text("target")
+    }
+    ttlOpt := parseIntOpt(fields.text("ttlSec"))
+    if ttlOpt.kind() == "number" {
+        body = body.set("ttl_sec", ttlOpt)
+    }
+    if recType == "MX" || recType == "SRV" {
+        body = body.set("priority", jsonValue(parseIntOr(fields.text("priority"), 10)))
+    }
+    if recType == "SRV" {
+        body = body.set("weight", jsonValue(parseIntOr(fields.text("weight"), 0)))
+        body = body.set("port", jsonValue(parseIntOr(fields.text("port"), 0)))
+        if fields.text("service") != "" { body = body.set("service", jsonValue(fields.text("service"))) }
+        if fields.text("protocol") != "" { body = body.set("protocol", jsonValue(fields.text("protocol"))) }
+    }
+    if recType == "CAA" {
+        tag := fields.text("tag") != "" ? fields.text("tag") : "issue"
+        body = body.set("tag", jsonValue(tag))
+    }
+    return body
+}
+
+export func createResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    tagList := listValue(fields.text("tags"))
+
+    if typeId == "linode" {
+        sshKey := trim(fields.text("sshPublicKey"))
+        fwOpt := parseIntOpt(fields.text("firewallId"))
+        rootPass := fields.text("rootPass") != "" ? fields.text("rootPass") : randomRootPassword()
+        var body = Json {
+            label: fields.text("label"),
+            region: fields.text("region"),
+            "type": fields.text("type"),
+            image: fields.text("image"),
+            root_pass: rootPass,
+            backups_enabled: fields.text("backupsEnabled") == "true",
+            private_ip: fields.text("privateIp") == "true"
+        }
+        if sshKey != "" { body = body.set("authorized_keys", jsonValue([sshKey])) }
+        if fwOpt.kind() == "number" && fwOpt.asNum() > 0 { body = body.set("firewall_id", fwOpt) }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+
+        res := linodePost(cfg, http, "/linode/instances", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        fwIds := fwOpt.kind() == "number" && fwOpt.asNum() > 0 ? ["" + fwOpt.asNum()] : []
+        return Json { ok: true, resource: mapLinode(res.get("body"), accountId, true, fwIds) }
+    }
+
+    if typeId == "volume" {
+        lidOpt := parseIntOpt(fields.text("linodeId"))
+        var body = Json {
+            label: fields.text("label"),
+            size: parseIntOr(fields.text("sizeGb"), 20),
+            encryption: fields.text("encryption") == "false" ? "disabled" : "enabled"
+        }
+        if lidOpt.kind() == "number" && lidOpt.asNum() > 0 {
+            body = body.set("linode_id", lidOpt)
+        } else {
+            body = body.set("region", jsonValue(fields.text("region")))
+        }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+        res := linodePost(cfg, http, "/volumes", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapVolume(res.get("body"), accountId) }
+    }
+
+    if typeId == "nodebalancer" {
+        fwOpt := parseIntOpt(fields.text("firewallId"))
+        var body = Json {
+            region: fields.text("region"),
+            client_conn_throttle: parseIntOr(fields.text("clientConnThrottle"), 0)
+        }
+        if fields.text("label") != "" { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fwOpt.kind() == "number" && fwOpt.asNum() > 0 { body = body.set("firewall_id", fwOpt) }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+        res := linodePost(cfg, http, "/nodebalancers", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        fwIds := fwOpt.kind() == "number" && fwOpt.asNum() > 0 ? ["" + fwOpt.asNum()] : []
+        return Json { ok: true, resource: mapNodeBalancer(res.get("body"), accountId, true, [], true, fwIds) }
+    }
+
+    if typeId == "lke-cluster" {
+        nodeCount := parseIntOr(fields.text("nodeCount"), 3)
+        var pool = Json { count: nodeCount }
+        if fields.get("nodeType").exists() {
+            pool = pool.set("type", jsonValue(fields.text("nodeType")))
+        }
+        var body = Json {
+            label: fields.text("label"),
+            region: fields.text("region"),
+            k8s_version: fields.text("k8sVersion"),
+            control_plane: Json { high_availability: fields.text("highAvailability") == "true" },
+            node_pools: [pool]
+        }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+        res := linodePost(cfg, http, "/lke/clusters", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        fakePools := [Json { id: 0, "type": fields.text("nodeType"), count: nodeCount }]
+        return Json { ok: true, resource: mapLkeCluster(res.get("body"), accountId, true, fakePools) }
+    }
+
+    if typeId == "lke-node-pool" {
+        clusterId := fields.text("clusterId") != "" ? fields.text("clusterId") :
+            (parentResourceId != "" ? trailingId(parentResourceId) : "")
+        if clusterId == "" {
+            return Json { ok: false, error: "Pick the cluster to add the node pool to." }
+        }
+        var body = Json {
+            "type": fields.text("type"),
+            count: parseIntOr(fields.text("count"), 3)
+        }
+        if fields.text("autoscalerEnabled") == "true" {
+            body = body.set("autoscaler", Json {
+                enabled: true,
+                min: parseIntOr(fields.text("autoscalerMin"), 1),
+                max: parseIntOr(fields.text("autoscalerMax"), 5)
+            })
+        }
+        poolRes := linodePost(cfg, http, "/lke/clusters/" + clusterId + "/pools", Json {}, body, Json {})
+        if !poolRes.flag("ok") { return poolRes }
+        clusterRes := linodeGet(cfg, http, "/lke/clusters/" + clusterId, Json {}, Json {})
+        if !clusterRes.flag("ok") { return clusterRes }
+        return Json { ok: true, resource: mapLkePool(poolRes.get("body"), clusterRes.get("body"), accountId) }
+    }
+
+    if typeId == "bucket" {
+        acl := fields.text("acl") != "" ? fields.text("acl") : "private"
+        cors := fields.text("corsEnabled") != "false"
+        res := linodePost(cfg, http, "/object-storage/buckets", Json {}, Json {
+            label: fields.text("name"),
+            region: fields.text("region"),
+            acl,
+            cors_enabled: cors
+        }, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapBucket(res.get("body"), accountId, true, Json { acl, cors_enabled: cors }) }
+    }
+
+    if typeId == "database" {
+        engVer := fields.text("engineVersion")
+        engParts := split(engVer, "/")
+        engine := engParts.length > 0 && engParts[0] == "postgresql" ? "postgresql" : "mysql"
+        res := linodePost(cfg, http, "/databases/" + engine + "/instances", Json {}, Json {
+            label: fields.text("label"),
+            engine: engVer,
+            region: fields.text("region"),
+            "type": fields.text("type"),
+            cluster_size: parseIntOr(fields.text("clusterSize"), 1),
+            allow_list: listValue(fields.text("allowList"))
+        }, Json {})
+        if !res.flag("ok") { return res }
+        created := res.get("body")
+        withEng := created.text("engine") != "" ? created : created.set("engine", jsonValue(engine))
+        return Json { ok: true, resource: mapDatabase(withEng, accountId) }
+    }
+
+    if typeId == "firewall" {
+        var body = Json {
+            label: fields.text("label"),
+            rules: firewallRulesFromForm(fields)
+        }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+        res := linodePost(cfg, http, "/networking/firewalls", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapFirewall(res.get("body"), accountId) }
+    }
+
+    if typeId == "domain" {
+        domType := fields.text("type") != "" ? fields.text("type") : "master"
+        var body = Json {
+            domain: fields.text("domain"),
+            "type": domType
+        }
+        if fields.text("soaEmail") != "" { body = body.set("soa_email", jsonValue(fields.text("soaEmail"))) }
+        if domType == "slave" { body = body.set("master_ips", jsonValue(listValue(fields.text("masterIps")))) }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+        res := linodePost(cfg, http, "/domains", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapDomain(res.get("body"), accountId, true, 0) }
+    }
+
+    if typeId == "domain-record" {
+        domainId := fields.text("domainId") != "" ? fields.text("domainId") :
+            (parentResourceId != "" ? trailingId(parentResourceId) : "")
+        if domainId == "" {
+            return Json { ok: false, error: "Pick the domain to add the record to." }
+        }
+        domRes := linodeGet(cfg, http, "/domains/" + domainId, Json {}, Json {})
+        if !domRes.flag("ok") { return domRes }
+        recRes := linodePost(cfg, http, "/domains/" + domainId + "/records", Json {}, recordBody(fields), Json {})
+        if !recRes.flag("ok") { return recRes }
+        return Json { ok: true, resource: mapDomainRecord(recRes.get("body"), domRes.get("body"), accountId) }
+    }
+
+    if typeId == "vpc" {
+        var body = Json {
+            label: fields.text("label"),
+            region: fields.text("region")
+        }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        subIpv4 := trim(fields.text("subnetIpv4"))
+        if subIpv4 != "" {
+            subLabel := fields.text("subnetLabel") != "" ? fields.text("subnetLabel") : "default"
+            body = body.set("subnets", jsonValue([Json { label: subLabel, ipv4: subIpv4 }]))
+        }
+        res := linodePost(cfg, http, "/vpcs", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapVpc(res.get("body"), accountId) }
+    }
+
+    if typeId == "image" {
+        lidOpt := parseIntOpt(fields.text("linodeId"))
+        if lidOpt.kind() != "number" || lidOpt.asNum() <= 0 {
+            return Json { ok: false, error: "Pick the Linode to capture." }
+        }
+        disksRes := linodeGetAll(cfg, http, "/linode/instances/" + lidOpt.asNum() + "/disks", "data", Json {}, Json {}, false)
+        if !disksRes.flag("ok") { return disksRes }
+        var bestDisk = jsonValue(null)
+        var bestSize = -1
+        for d in disksRes.rows("items") {
+            if d.text("filesystem") == "swap" { continue }
+            sz := d.num("size")
+            if !bestDisk.present() || sz > bestSize {
+                bestDisk = d
+                bestSize = sz
+            }
+        }
+        if !bestDisk.present() {
+            return Json { ok: false, error: "That Linode has no disk that can be captured." }
+        }
+        var body = Json {
+            disk_id: bestDisk.num("id"),
+            cloud_init: fields.text("cloudInit") != "false"
+        }
+        if fields.text("label") != "" { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        res := linodePost(cfg, http, "/images", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapImage(res.get("body"), accountId) }
+    }
+
+    if typeId == "stackscript" {
+        res := linodePost(cfg, http, "/linode/stackscripts", Json {}, Json {
+            label: fields.text("label"),
+            description: fields.text("description"),
+            images: listValue(fields.text("images")),
+            script: fields.text("script"),
+            is_public: fields.text("isPublic") == "true"
+        }, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapStackScript(res.get("body"), accountId) }
+    }
+
+    if typeId == "reserved-ip" {
+        var body = Json { region: fields.text("region") }
+        if tagList.length > 0 { body = body.set("tags", jsonValue(tagList)) }
+        res := linodePost(cfg, http, "/networking/reserved/ips", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapReservedIp(res.get("body"), accountId) }
+    }
+
+    return Json { ok: false, error: "Linode plugin: cannot create \"" + typeId + "\"" }
+}

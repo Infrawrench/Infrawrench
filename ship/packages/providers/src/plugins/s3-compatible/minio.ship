@@ -1,0 +1,93 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, endsWith, substring, len, join } from "std/str"
+import { min } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+
+func trimTrailingSlashes(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func encodeQuery(query: Json) string {
+    if !query.present() || query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(query.text(k)))
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+export func minioRawGet(cfg: Json, prefix: string, path: string, query: Json, httpService: HttpHostServices) Json {
+    url := trimTrailingSlashes(cfg.text("endpoint")) + "/minio/admin/" + prefix + path + encodeQuery(query)
+    var opts = Json {
+        accessKey: cfg.text("accessKey"),
+        secretKey: cfg.text("secretKey"),
+        region: cfg.text("region"),
+        service: "s3",
+        method: "GET",
+        url,
+        headers: Json {}
+    }
+    if cfg.text("sessionToken") != "" {
+        opts = opts.set("sessionToken", jsonValue(cfg.text("sessionToken")))
+    }
+    if cfg.text("caCert") != "" {
+        opts = opts.set("caCert", jsonValue(cfg.text("caCert")))
+    }
+    res := typedSignedS3Fetch(opts, httpService)
+    return Json {
+        status: res.num("status"),
+        body: res.text("bodyText"),
+        error: res.text("error")
+    }
+}
+
+export func minioParseGet(res: Json, path: string) Json {
+    status := res.num("status")
+    body := res.text("body")
+    if status < 200 || status >= 300 {
+        var message = substring(body, 0, min(len(body), 200))
+        if body != "" {
+            parsed := readJson(body)
+            if parsed.kind() == "object" && parsed.text("Message") != "" {
+                message = parsed.text("Message")
+            }
+        }
+        if status == 0 && res.text("error") != "" {
+            message = res.text("error")
+        }
+        return Json {
+            ok: false,
+            status,
+            code: "AdminAPI",
+            error: "MinIO admin " + path + " failed (" + status + "): " + message
+        }
+    }
+    parsed := readJson(body)
+    if !parsed.exists() {
+        return Json {
+            ok: false,
+            status,
+            code: "AdminAPI",
+            error: "MinIO admin " + path + " returned invalid JSON"
+        }
+    }
+    return Json { ok: true, data: parsed }
+}
+
+// Server vendor from the S3 `Server` response header.
+export func detectServer(serverHeader: string) string {
+    h := trim(serverHeader)
+    if testPattern("minio", "i", h) { return "MinIO" }
+    if testPattern("ceph|rgw", "i", h) { return "Ceph RGW" }
+    if testPattern("garage", "i", h) { return "Garage" }
+    if testPattern("seaweed", "i", h) { return "SeaweedFS" }
+    if testPattern("amazons3", "i", h) { return "Amazon S3" }
+    return h != "" ? h : "Unknown"
+}

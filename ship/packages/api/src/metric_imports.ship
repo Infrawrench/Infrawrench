@@ -1,0 +1,619 @@
+import { Dict, concat, dict, includes, sorted } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { compareLabels } from "std/intl"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, pow, round, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { SqlDb, sqlExec } from "std/sql"
+import { join, len, substring, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis, withTimeout, dayInZone, isoMillis } from "std/time"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { businessMetricSqlProblem } from "@infrawrench/ship-providers/plugins/mysql/business_metric"
+import { ClientReply, Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { labelsKey, metricBodyProblems, metricNamed, plainLabels, realDay } from "./metric_values"
+import { accountPlugin, callProvider } from "./provider_call"
+import { refusedBody } from "./cost_bodies"
+import { isTrue } from "./team"
+import { Batch, changeIn, together } from "./trials"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+
+// Business metrics that fill themselves, on a schedule, from what a connected
+// account can be asked.
+
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+const MAX_ROWS = 50000
+const SOURCE_MS = 120000
+const PICKER_MS = 30000
+const MOST_DAYS = 730
+const HISTORY = 50
+const STALE_MS = 1800000
+const AGGREGATIONS = ["sum", "average", "min", "max", "last", "count"]
+const SCHEDULES = ["every_6_hours", "every_12_hours", "daily", "weekly"]
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func hoursOf(schedule: string) number {
+    if schedule == "every_6_hours" { return 6 }
+    if schedule == "every_12_hours" { return 12 }
+    return schedule == "weekly" ? 168 : 24
+}
+
+// Whole days, both included.
+struct Window {
+    first: string
+    last: string
+}
+
+func moved(day: string, by: number) string { return substring(isoFromMillis(isoMillis(day + "T00:00:00Z") + by * DAY_MS), 0, 10) }
+
+// The days a scheduled run restates end yesterday, where the importer is.
+func usualWindow(days: number, zone: string, now: number) Window {
+    last := moved(dayInZone(now, zone), 0 - 1)
+    return Window { first: moved(last, 1 - max(1, days)), last }
+}
+
+func windowProblem(w: Window) string {
+    if !realDay(w.first) || !realDay(w.last) { return "from and to must be YYYY-MM-DD days." }
+    if w.first > w.last { return "from must not be after to." }
+    span := round((isoMillis(w.last + "T00:00:00Z") - isoMillis(w.first + "T00:00:00Z")) / DAY_MS) + 1
+    return span > MOST_DAYS ? "One run reads at most " + MOST_DAYS + " days." : ""
+}
+
+func zoneProblem(zone: string) string {
+    known := testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", zone) && dayInZone(0, zone) != ""
+    return known ? "" : "Unknown timezone \"" + zone + "\"."
+}
+
+// After a failure it comes back sooner, but no sooner each time.
+func nextRun(schedule: string, failures: number, now: number) number {
+    usual := hoursOf(schedule) * HOUR_MS
+    return now + (failures > 0 ? min(usual, HOUR_MS * pow(2, failures - 1)) : usual)
+}
+
+// One value for each day and label.
+func totalled(points: Json[], how: string) Json[] {
+    groups := dict<Json[]>()
+    for p in points {
+        key := p.text("date") + "\n" + p.text("label")
+        held := groups.getOr(key, [])
+        held.push(p)
+        groups.put(key, held)
+    }
+    var out: Json[] = []
+    for group in groups.values() {
+        var sum = 0
+        var low = group[0].num("value")
+        var high = low
+        for p in group {
+            sum = sum + p.num("value")
+            low = min(low, p.num("value"))
+            high = max(high, p.num("value"))
+        }
+        var value = sum
+        if how == "average" { value = sum / group.length }
+        if how == "min" { value = low }
+        if how == "max" { value = high }
+        if how == "last" { value = group[group.length - 1].num("value") }
+        if how == "count" { value = group.length }
+        one := Json { date: group[0].get("date"), value }
+        out.push(group[0].text("label") != "" ? one.set("label", group[0].get("label")) : one)
+    }
+    return sorted(out, (a: Json, b: Json) => {
+        if a.text("date") != b.text("date") { return a.text("date") < b.text("date") ? 0 - 1 : 1 }
+        return compareLabels(a.text("label"), b.text("label"))
+    })
+}
+
+// The account's side -------------------------------------------------------------
+
+struct Source {
+    declared: Json
+    pluginId: string
+    problem: string
+    status: number
+}
+
+func noSource(status: number, problem: string) Source { return Source { declared: Json {}, pluginId: "", problem, status } }
+
+func sourceOf(services: ApiServices, orgId: string, accountId: string) Source {
+    found := findRow(services.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)])
+    if found.problem != "" {
+        eprintln("[metric-import] " + found.problem)
+        return noSource(500, "The account could not be read.")
+    }
+    if !found.row.present() { return noSource(404, "The account is no longer connected.") }
+    return match accountPlugin(services, found.row.text("plugin_id")) {
+        plugin: Plugin => {
+            declared := plugin.manifest.get("businessMetricSource")
+            if declared.kind() != "object" { return noSource(400, plugin.manifest.text("displayName") + " accounts cannot feed a business metric.") }
+            return Source { declared, pluginId: found.row.text("plugin_id"), problem: "", status: 200 }
+        },
+        _ => noSource(404, "The account is no longer connected."),
+    }
+}
+
+struct Params {
+    clean: Json
+    problem: string
+}
+
+func wrongParams(problem: string) Params { return Params { clean: Json {}, problem } }
+
+func checkParams(declared: Json, given: Json) Params {
+    keys := given.kind() == "object" ? given.keys() : []
+    if keys.length > 20 { return wrongParams("Too many source parameters.") }
+    fields := dict<Json>()
+    for field in declared.rows("fields") { fields.put(field.text("key"), field) }
+    var clean = Json {}
+    for key in keys {
+        if !fields.has(key) { return wrongParams("Unknown source parameter \"" + key + "\".") }
+        field := fields.getOr(key, Json {})
+        label := "\"" + field.text("label") + "\""
+        raw := given.get(key)
+        if raw.kind() != "string" { return wrongParams(label + " must be a string.") }
+        if len(raw.asText()) > 20000 { return wrongParams(label + " is too long.") }
+        text := trim(raw.asText())
+        if field.text("type") == "number" && text != "" && !finite(parseNumber(text)) { return wrongParams(label + " must be a number.") }
+        clean = clean.set(key, field.text("type") == "sql" ? raw : jsonValue(text))
+    }
+    for field in declared.rows("fields") {
+        value := clean.text(field.text("key"))
+        if field.flag("required") && value == "" { return wrongParams("\"" + field.text("label") + "\" is required.") }
+        if field.text("type") == "sql" && value != "" {
+            problem := businessMetricSqlProblem(value)
+            if problem != "" { return wrongParams(problem) }
+        }
+    }
+    return Params { clean, problem: "" }
+}
+
+// Asks the account, but waits only so long.
+func ask(services: ApiServices, orgId: string, accountId: string, name: string, args: Json[], ms: number) ClientReply {
+    late := ClientReply.Err("The source did not answer within " + round(ms / 1000) + "s.", 504)
+    return withTimeout(ms, () => callProvider(services, orgId, accountId, name, args), late)
+}
+
+struct Reading {
+    read: number
+    values: Json[]
+    notes: string[]
+    problem: string
+    status: number
+}
+
+func unread(status: number, problem: string) Reading { return Reading { read: 0, values: [], notes: [], problem, status } }
+
+// Only the days asked about count: a query that ignored them would otherwise
+// quietly rewrite the metric's whole history.
+func sift(answer: Json, w: Window, how: string) Reading {
+    points := answer.rows("points")
+    if points.length > MAX_ROWS { return unread(400, "The source returned more than " + MAX_ROWS + " points. Aggregate per day in the query.") }
+    var inside: Json[] = []
+    for i, p := range points {
+        if !realDay(p.text("date")) || p.get("value").kind() != "number" || !finite(p.num("value")) { return unread(400, "The source returned an unreadable point at position " + (i + 1) + ".") }
+        if p.text("date") >= w.first && p.text("date") <= w.last { inside.push(p) }
+    }
+    var notes: string[] = []
+    for note in answer.rows("notes") { notes.push(note.asText()) }
+    if inside.length < points.length { notes.push((points.length - inside.length) + " points outside the window were ignored.") }
+    return Reading { read: inside.length, values: totalled(inside, how), notes, problem: "", status: 200 }
+}
+
+func readSource(services: ApiServices, orgId: string, accountId: string, params: Json, w: Window, zone: string, how: string) Reading {
+    source := sourceOf(services, orgId, accountId)
+    if source.problem != "" { return unread(source.status, source.problem) }
+    // What was allowed when it was saved may not be any more.
+    checked := checkParams(source.declared, params)
+    if checked.problem != "" { return unread(400, checked.problem) }
+    asked := Json { "from": w.first, to: w.last, timezone: zone, maxRows: MAX_ROWS, timeoutMs: SOURCE_MS }
+    reply := ask(services, orgId, accountId, "runBusinessMetricSource", [jsonValue(accountId), checked.clean, asked], SOURCE_MS)
+    if !replyOk(reply) { return unread(400, replyError(reply)) }
+    return sift(replyJson(reply), w, how)
+}
+
+// Running ------------------------------------------------------------------------
+
+// Each day read is replaced whole, labels and all.
+func restate(services: ApiServices, orgId: string, metricId: string, values: Json[], userId: string) string {
+    var days: string[] = []
+    for v in values { if days.length == 0 || days[days.length - 1] != v.text("date") { days.push(v.text("date")) } }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    return together(services.db, (batch: Batch) => {
+        for start := 0; start < days.length; start = start + 500 {
+            args := [jsonValue(metricId)]
+            var marks: string[] = []
+            for i := start; i < min(days.length, start + 500); i++ {
+                args.push(jsonValue(days[i]))
+                marks.push("$" + args.length)
+            }
+            changeIn(batch, "DELETE FROM business_metric_values WHERE metric_id = $1 AND day IN (" + join(marks, ", ") + ")", args)
+        }
+        for start := 0; start < values.length; start = start + 500 {
+            args := [jsonValue(orgId), jsonValue(metricId), orNull(userId), now]
+            var marks: string[] = []
+            for i := start; i < min(values.length, start + 500); i++ {
+                labels := plainLabels(Json { label: substring(trim(values[i].text("label")), 0, 200) })
+                n := args.length
+                for one in [jsonValue(uuid()), values[i].get("date"), values[i].get("value"), jsonValue(labels.encode()), jsonValue(labelsKey(labels))] { args.push(one) }
+                marks.push("($" + (n + 1) + ", $1, $2, $" + (n + 2) + ", $" + (n + 3) + ", $" + (n + 4) + ", $" + (n + 5) + ", 'import', $3, $4, $4)")
+            }
+            changeIn(batch, "INSERT INTO business_metric_values (id, organization_id, metric_id, day, value, labels, label, source, updated_by_user_id, created_at, updated_at) VALUES " + join(marks, ", "), args)
+        }
+    })
+}
+
+func write(db: SqlDb, what: string, sql: string, args: Json[]) bool {
+    return match sqlExec(db, sql, args) {
+        ok(_) => true,
+        err(e) => {
+            eprintln("[metric-import] " + what + ": " + e.message)
+            return false
+        },
+    }
+}
+
+func distinctDays(values: Json[]) number {
+    days := dict<bool>()
+    for v in values { days.put(v.text("date"), true) }
+    return days.keys().length
+}
+
+// Nothing, when not even the start of it could be written down.
+func runImporter(services: ApiServices, importer: Json, trigger: string, userId: string, w: Window) Json {
+    orgId := importer.text("organization_id")
+    id := uuid()
+    started := currentMillis(services)
+    begun := write(
+        services.db, "start",
+        "INSERT INTO business_metric_import_runs (id, organization_id, importer_id, trigger, status, from_day, to_day, triggered_by_user_id, started_at) VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8)",
+        [jsonValue(id), jsonValue(orgId), importer.get("id"), jsonValue(trigger), jsonValue(w.first), jsonValue(w.last), orNull(userId), jsonValue(isoFromMillis(started))]
+    )
+    if !begun { return jsonValue(null) }
+    how := includes(AGGREGATIONS, importer.text("aggregation")) ? importer.text("aggregation") : "sum"
+    got := readSource(services, orgId, importer.text("account_id"), jsonColumn(importer, "params"), w, importer.text("timezone"), how)
+    var problem = got.problem
+    var days = 0
+    if problem == "" && got.values.length > 0 {
+        problem = restate(services, orgId, importer.text("metric_id"), got.values, userId)
+        if problem == "" { days = distinctDays(got.values) }
+    }
+    if problem == "" && days == 0 { got.notes.push("The source returned no values for this window.") }
+    problem = substring(problem, 0, 2000)
+    status := problem == "" ? "success" : "error"
+    ended := currentMillis(services)
+    _kept := write(
+        services.db, "finish",
+        "UPDATE business_metric_import_runs SET status = $2, error = $3, points_read = $4, days_written = $5, notes = $6, finished_at = $7, duration_ms = $8 WHERE id = $1",
+        [jsonValue(id), jsonValue(status), orNull(problem), jsonValue(got.read), jsonValue(days), jsonValue(jsonValue(got.notes).encode()), jsonValue(isoFromMillis(ended)), jsonValue(ended - started)]
+    )
+    failures := problem != "" ? importer.num("consecutive_failures") + 1 : 0
+    // The claim already moved a scheduled run on; a failure comes back sooner,
+    // and one made by hand starts the wait again.
+    again := problem != "" || trigger == "manual"
+    args := [importer.get("id"), jsonValue(isoFromMillis(ended)), jsonValue(status), orNull(problem), jsonValue(failures)]
+    if again { args.push(jsonValue(isoFromMillis(nextRun(importer.text("schedule"), failures, ended)))) }
+    _told := write(services.db, "importer", "UPDATE business_metric_importers SET last_run_at = $2, last_status = $3, last_error = $4, consecutive_failures = $5" + (again ? ", next_run_at = $6" : "") + " WHERE id = $1", args)
+    _pruned := write(
+        services.db, "history",
+        "DELETE FROM business_metric_import_runs WHERE importer_id = $1 AND started_at < (SELECT started_at FROM business_metric_import_runs WHERE importer_id = $1 ORDER BY started_at DESC LIMIT 1 OFFSET " + (HISTORY - 1) + ")",
+        [importer.get("id")]
+    )
+    if problem != "" { eprintln("[metric-import] importer " + importer.text("id") + " failed: " + problem) }
+    return findRow(services.db, "SELECT * FROM business_metric_import_runs WHERE id = $1", [jsonValue(id)]).row
+}
+
+export func importMetrics(services: ApiServices) void {
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    // What a stopped server left behind.
+    _tidied := write(services.db, "stale", "UPDATE business_metric_import_runs SET status = 'error', error = 'The run did not finish (the process stopped).', finished_at = $1 WHERE status = 'running' AND started_at < $2", [stamp, jsonValue(isoFromMillis(now - STALE_MS))])
+    due := "SELECT i.id, i.schedule FROM business_metric_importers i JOIN business_metrics m ON m.id = i.metric_id AND m.deleted_at IS NULL WHERE i.enabled = TRUE AND i.next_run_at <= $1 ORDER BY i.next_run_at LIMIT 3"
+    for one in rowsOrLog(services.db, "[metric-import]", due, [stamp]) {
+        next := jsonValue(isoFromMillis(now + hoursOf(one.text("schedule")) * HOUR_MS))
+        // Of several servers, the one whose update lands does the work.
+        for importer in rowsOrLog(services.db, "[metric-import] claim", "UPDATE business_metric_importers SET next_run_at = $2 WHERE id = $1 AND enabled = TRUE AND next_run_at <= $3 RETURNING *", [one.get("id"), next, stamp]) {
+            _ran := runImporter(services, importer, "schedule", "", usualWindow(importer.num("backfill_days"), importer.text("timezone"), currentMillis(services)))
+        }
+    }
+}
+
+// For people ---------------------------------------------------------------------
+
+func importerRow(db: SqlDb, orgId: string, metricId: string) Json {
+    return findRow(db, "SELECT i.*, a.display_name AS account_name, a.plugin_id FROM business_metric_importers i LEFT JOIN accounts a ON a.id = i.account_id AND a.organization_id = i.organization_id WHERE i.organization_id = $1 AND i.metric_id = $2 LIMIT 1", [jsonValue(orgId), jsonValue(metricId)]).row
+}
+
+func sourceLabel(pluginId: string) Json {
+    return match installedPlugin(pluginId) {
+        plugin: Plugin => orNull(plugin.manifest.get("businessMetricSource").text("label")),
+        _ => jsonValue(null),
+    }
+}
+
+func plainStatus(status: string) Json { return status == "success" || status == "error" ? jsonValue(status) : jsonValue(null) }
+
+func importerWire(row: Json) Json {
+    enabled := isTrue(row, "enabled")
+    return Json {
+        id: row.get("id"), metricId: row.get("metric_id"), accountId: row.get("account_id"), accountName: orNull(row.text("account_name")), pluginId: orNull(row.text("plugin_id")), sourceLabel: sourceLabel(row.text("plugin_id")),
+        params: jsonColumn(row, "params"), schedule: includes(SCHEDULES, row.text("schedule")) ? row.text("schedule") : "daily", backfillDays: row.num("backfill_days"), timezone: row.get("timezone"),
+        aggregation: includes(AGGREGATIONS, row.text("aggregation")) ? row.text("aggregation") : "sum", enabled, nextRunAt: enabled ? timeOrNull(row, "next_run_at") : jsonValue(null),
+        lastRunAt: timeOrNull(row, "last_run_at"), lastStatus: plainStatus(row.text("last_status")), lastError: orNull(row.text("last_error")), consecutiveFailures: row.num("consecutive_failures"),
+        createdByUserId: orNull(row.text("created_by_user_id")), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+// What a list of metrics says about the importer of one.
+export func importerSummary(db: SqlDb, orgId: string, metricId: string) Json {
+    row := importerRow(db, orgId, metricId)
+    if !row.present() { return jsonValue(null) }
+    full := importerWire(row)
+    var out = Json {}
+    for key in ["accountId", "accountName", "pluginId", "sourceLabel", "enabled", "lastRunAt", "lastStatus", "lastError"] { out = out.set(key, full.get(key)) }
+    return out
+}
+
+func dayText(row: Json, key: string) string { return substring(row.text(key), 0, 10) }
+
+func runWire(row: Json) Json {
+    status := row.text("status")
+    return Json {
+        id: row.get("id"), importerId: row.get("importer_id"), trigger: row.text("trigger") == "manual" ? "manual" : "schedule", status: status == "success" || status == "error" ? status : "running",
+        "from": dayText(row, "from_day"), to: dayText(row, "to_day"), pointsRead: row.num("points_read"), daysWritten: row.num("days_written"), "error": orNull(row.text("error")), notes: jsonColumn(row, "notes"),
+        startedAt: timeOrNull(row, "started_at"), finishedAt: timeOrNull(row, "finished_at"), durationMs: row.get("duration_ms").present() ? jsonValue(row.num("duration_ms")) : jsonValue(null)
+    }
+}
+
+// Importers run queries with an account's credentials.
+func mayImport(ctx: RouteContext) bool { return hasPermission(ctx.principal, "costs:write") && hasPermission(ctx.principal, "resources:execute") }
+
+func sources(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name", [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return jsonError(500, "Internal server error") }
+    var out: Json[] = []
+    for row in found.rows {
+        manifest := match accountPlugin(ctx.services, row.text("plugin_id")) {
+            plugin: Plugin => plugin.manifest,
+            _ => Json {},
+        }
+        if manifest.get("businessMetricSource").kind() != "object" { continue }
+        out.push(Json { accountId: row.get("id"), accountName: row.get("display_name"), pluginId: row.get("plugin_id"), pluginName: manifest.get("displayName"), source: manifest.get("businessMetricSource") })
+    }
+    return httpJson(200, Json { sources: out }, Json {})
+}
+
+func pickerOptions(ctx: RouteContext) HttpReply {
+    if !mayImport(ctx) { return jsonError(403, "Missing permission: resources:execute") }
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    issues := metricBodyProblems("options", body)
+    if issues.length > 0 { return refusedBody("Invalid options request", issues) }
+    fieldKey := body.text("fieldKey")
+    source := sourceOf(ctx.services, orgId, body.text("accountId"))
+    if source.problem != "" { return jsonError(source.status, source.problem) }
+    var field = Json {}
+    for one in source.declared.rows("fields") { if one.text("key") == fieldKey { field = one } }
+    if !field.get("key").present() { return jsonError(400, "Unknown field \"" + fieldKey + "\".") }
+    if field.get("options").kind() == "array" { return httpJson(200, Json { options: field.get("options") }, Json {}) }
+    var none: Json[] = []
+    empty := httpJson(200, Json { options: none }, Json {})
+    if field.text("type") != "select" { return empty }
+    for need in field.rows("dependsOn") { if body.get("params").text(need.asText()) == "" { return empty } }
+    reply := ask(ctx.services, orgId, body.text("accountId"), "listBusinessMetricSourceOptions", [jsonValue(body.text("accountId")), jsonValue(fieldKey), body.get("params")], PICKER_MS)
+    return replyOk(reply) ? httpJson(200, Json { options: replyJson(reply) }, Json {}) : jsonError(400, replyError(reply))
+}
+
+func given(body: Json, usual: Window) Window {
+    return Window { first: body.get("from").exists() ? body.text("from") : usual.first, last: body.get("to").exists() ? body.text("to") : usual.last }
+}
+
+func preview(ctx: RouteContext) HttpReply {
+    if !mayImport(ctx) { return jsonError(403, "Missing permission: resources:execute") }
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    issues := metricBodyProblems("preview", body)
+    if issues.length > 0 { return refusedBody("Invalid preview request", issues) }
+    zone := body.get("timezone").exists() ? body.text("timezone") : "UTC"
+    if zoneProblem(zone) != "" { return jsonError(400, zoneProblem(zone)) }
+    started := currentMillis(ctx.services)
+    w := given(body, usualWindow(14, zone, started))
+    if windowProblem(w) != "" { return jsonError(400, windowProblem(w)) }
+    accountId := body.text("accountId")
+    var values: Json[] = []
+    if body.flag("dryRun") {
+        source := sourceOf(ctx.services, orgId, accountId)
+        if source.problem != "" { return jsonError(source.status, source.problem) }
+        if !source.declared.flag("supportsDryRun") { return jsonError(400, "This source has no dry run. Use Preview instead.") }
+        checked := checkParams(source.declared, body.get("params"))
+        if checked.problem != "" { return jsonError(400, checked.problem) }
+        reply := ask(ctx.services, orgId, accountId, "dryRunBusinessMetricSource", [jsonValue(accountId), checked.clean, Json { "from": w.first, to: w.last, timezone: zone, maxRows: MAX_ROWS, timeoutMs: PICKER_MS }], PICKER_MS)
+        if !replyOk(reply) { return jsonError(400, replyError(reply)) }
+        dry := replyJson(reply)
+        said := Json { valid: dry.flag("valid"), message: dry.get("message") }
+        return httpJson(200, Json {
+            "from": w.first, to: w.last, values, pointsRead: 0, days: 0, notes: values, durationMs: currentMillis(ctx.services) - started,
+            dryRun: dry.get("bytesProcessed").present() ? said.set("bytesProcessed", dry.get("bytesProcessed")) : said
+        }, Json {})
+    }
+    got := readSource(ctx.services, orgId, accountId, body.get("params"), w, zone, body.get("aggregation").exists() ? body.text("aggregation") : "sum")
+    if got.problem != "" { return jsonError(got.status, got.problem) }
+    for i := max(0, got.values.length - 400); i < got.values.length; i++ { values.push(got.values[i]) }
+    return httpJson(200, Json { "from": w.first, to: w.last, values, pointsRead: got.read, days: distinctDays(got.values), notes: got.notes, durationMs: currentMillis(ctx.services) - started }, Json {})
+}
+
+func show(ctx: RouteContext) HttpReply {
+    metric := metricNamed(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+    if !metric.present() { return jsonError(404, "Not found") }
+    row := importerRow(ctx.db, paramOf(ctx, "orgId"), metric.text("id"))
+    return httpJson(200, Json { importer: row.present() ? importerWire(row) : jsonValue(null) }, Json {})
+}
+
+func sameParams(a: Json, b: Json) bool {
+    if a.keys().length != b.keys().length { return false }
+    for key in a.keys() { if !b.get(key).exists() || a.text(key) != b.text(key) { return false } }
+    return true
+}
+
+func save(ctx: RouteContext) HttpReply {
+    if !mayImport(ctx) { return jsonError(403, "Missing permission: resources:execute") }
+    orgId := paramOf(ctx, "orgId")
+    metric := metricNamed(ctx.db, orgId, paramOf(ctx, "id"))
+    if !metric.present() { return jsonError(404, "Not found") }
+    body := ctx.bodyJson
+    issues := metricBodyProblems("importer", body)
+    if issues.length > 0 { return refusedBody("Invalid importer", issues) }
+    schedule := body.get("schedule").exists() ? body.text("schedule") : "daily"
+    zone := trim(body.text("timezone")) != "" ? trim(body.text("timezone")) : "UTC"
+    if zoneProblem(zone) != "" { return jsonError(400, zoneProblem(zone)) }
+    days := body.get("backfillDays").exists() ? body.get("backfillDays") : jsonValue(7)
+    source := sourceOf(ctx.services, orgId, body.text("accountId"))
+    if source.problem != "" { return jsonError(source.status, source.problem) }
+    checked := checkParams(source.declared, body.get("params"))
+    if checked.problem != "" { return jsonError(400, checked.problem) }
+    enabled := body.get("enabled").exists() ? body.flag("enabled") : true
+    how := body.get("aggregation").exists() ? body.text("aggregation") : "sum"
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    held := importerRow(ctx.db, orgId, metric.text("id"))
+    // Anything that changes what it reads has it run again at once.
+    rearm := held.text("account_id") != body.text("accountId") || !sameParams(jsonColumn(held, "params"), checked.clean) || held.text("schedule") != schedule || (!isTrue(held, "enabled") && enabled)
+    values := [body.get("accountId"), jsonValue(checked.clean.encode()), jsonValue(schedule), days, jsonValue(zone), jsonValue(how), jsonValue(enabled), now]
+    saved := held.present()
+        ? write(ctx.db, "save", "UPDATE business_metric_importers SET account_id = $1, params = $2, schedule = $3, backfill_days = $4, timezone = $5, aggregation = $6, enabled = $7, updated_at = $8" + (rearm ? ", next_run_at = $8, consecutive_failures = 0" : "") + " WHERE id = $9", concat(values, [held.get("id")]))
+        : write(ctx.db, "save", "INSERT INTO business_metric_importers (account_id, params, schedule, backfill_days, timezone, aggregation, enabled, updated_at, created_at, next_run_at, id, organization_id, metric_id, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $8, $9, $10, $11, $12)", concat(values, [jsonValue(uuid()), jsonValue(orgId), metric.get("id"), orNull(ctx.principal.userId)]))
+    if !saved { return jsonError(500, "Internal server error") }
+    importer := importerWire(importerRow(ctx.db, orgId, metric.text("id")))
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.importer.save", "business_metric", metric.text("id"), Json { key: metric.get("key"), accountId: importer.get("accountId"), pluginId: importer.get("pluginId"), schedule, enabled })
+    return httpJson(200, importer, Json {})
+}
+
+func remove(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    metric := metricNamed(ctx.db, orgId, paramOf(ctx, "id"))
+    if !metric.present() { return jsonError(404, "Not found") }
+    gone := findRows(ctx.db, "DELETE FROM business_metric_importers WHERE organization_id = $1 AND metric_id = $2 RETURNING id", [jsonValue(orgId), metric.get("id")])
+    if gone.problem != "" { return jsonError(500, "Internal server error") }
+    if gone.rows.length == 0 { return jsonError(404, "Not found") }
+    // Postgres removes these with it; SQLite only when told to.
+    _runs := write(ctx.db, "history", "DELETE FROM business_metric_import_runs WHERE importer_id = $1", [gone.rows[0].get("id")])
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.importer.delete", "business_metric", metric.text("id"), Json { key: metric.get("key") })
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func runNow(ctx: RouteContext) HttpReply {
+    if !mayImport(ctx) { return jsonError(403, "Missing permission: resources:execute") }
+    orgId := paramOf(ctx, "orgId")
+    metric := metricNamed(ctx.db, orgId, paramOf(ctx, "id"))
+    if !metric.present() { return jsonError(404, "Not found") }
+    body := ctx.bodyJson
+    issues := metricBodyProblems("run", body.present() ? body : Json {})
+    if issues.length > 0 { return refusedBody("Invalid run request", issues) }
+    importer := importerRow(ctx.db, orgId, metric.text("id"))
+    if !importer.present() { return jsonError(404, "This metric has no importer.") }
+    w := given(body, usualWindow(importer.num("backfill_days"), importer.text("timezone"), currentMillis(ctx.services)))
+    if windowProblem(w) != "" { return jsonError(400, windowProblem(w)) }
+    row := runImporter(ctx.services, importer, "manual", ctx.principal.userId, w)
+    if !row.present() { return jsonError(500, "Internal server error") }
+    run := runWire(row)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "business_metric.importer.run", "business_metric", metric.text("id"), Json { key: metric.get("key"), "from": run.get("from"), to: run.get("to"), status: run.get("status"), days: run.get("daysWritten") })
+    return httpJson(200, run, Json {})
+}
+
+func history(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    metric := metricNamed(ctx.db, orgId, paramOf(ctx, "id"))
+    if !metric.present() { return jsonError(404, "Not found") }
+    raw := ctx.req.queryParam("limit")
+    limit := raw != "" ? parseNumber(raw) : 20
+    if !finite(limit) || floor(limit) != limit || limit < 1 || limit > HISTORY { return jsonError(400, "limit must be an integer between 1 and " + HISTORY) }
+    found := findRows(ctx.db, "SELECT r.* FROM business_metric_import_runs r JOIN business_metric_importers i ON i.id = r.importer_id WHERE i.organization_id = $1 AND i.metric_id = $2 ORDER BY r.started_at DESC LIMIT " + limit, [jsonValue(orgId), metric.get("id")])
+    if found.problem != "" { return jsonError(500, "Internal server error") }
+    var runs: Json[] = []
+    for row in found.rows { runs.push(runWire(row)) }
+    return httpJson(200, Json { runs }, Json {})
+}
+
+export func importerRoutes() Route[] {
+    base := "/api/org/:orgId/business-metrics/"
+    return [
+        Route { method: "GET", pattern: base + "importer-sources", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => sources(ctx) },
+        Route { method: "POST", pattern: base + "importer-options", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => pickerOptions(ctx) },
+        Route { method: "POST", pattern: base + "importer-preview", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => preview(ctx) },
+        Route { method: "GET", pattern: base + ":id/importer", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => show(ctx) },
+        Route { method: "PUT", pattern: base + ":id/importer", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => save(ctx) },
+        Route { method: "DELETE", pattern: base + ":id/importer", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => remove(ctx) },
+        Route { method: "POST", pattern: base + ":id/importer/run", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => runNow(ctx) },
+        Route { method: "GET", pattern: base + ":id/importer/runs", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => history(ctx) }
+    ]
+}
+
+mod tests {
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices, PluginClient } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_run_restates_its_days_and_a_failure_comes_back_sooner() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        run := (sql: string, args: Json[]) => { assertEq(findRow(db, sql, args).problem, "") }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        run("INSERT INTO business_metrics (id, organization_id, key, name, unit) VALUES ('m', 'o', 'orders', 'Orders', 'orders')", [])
+        // In Auckland it is already the 11th, so yesterday is the 10th.
+        run("INSERT INTO business_metric_importers (id, organization_id, metric_id, account_id, params, schedule, backfill_days, timezone, next_run_at) VALUES ('i', 'o', 'm', 'a', '{\"sql\":\"select 1\"}', 'weekly', 2, 'Pacific/Auckland', '2026-06-10T12:00:00.000Z')", [])
+        for day in ["2026-06-08", "2026-06-09", "2026-06-10"] { run("INSERT INTO business_metric_values (id, organization_id, metric_id, day, value, labels, label, source) VALUES ($1, 'o', 'm', $1, 99, '{}', 'old', 'api')", [jsonValue(day)]) }
+        var asked: string[] = []
+        var answer = ClientReply.Ok(Json { points: [Json { date: "2026-06-10", value: 2, label: "eu" }, Json { date: "2026-06-10", value: 3, label: "eu" }, Json { date: "2026-06-10", value: 4 }, Json { date: "2026-06-08", value: 1 }] })
+        abilities := dict<async (args: Json[]) => ClientReply>()
+        abilities.put("runBusinessMetricSource", (args: Json[]) => {
+            asked.push(args[1].text("sql") + " " + args[2].text("from") + " " + args[2].text("to"))
+            return answer
+        })
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake", businessMetricSource: Json { label: "Fake SQL", fields: [Json { key: "sql", label: "Query", "type": "sql", required: true }] } },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void, getResource: (_t: string, _r: string, _a: string) => ClientReply.Void, renderDetail: (_r: Json) => ClientReply.Void, capabilities: abilities
+            }
+        })
+        clock := [isoMillis("2026-06-10T12:30:00Z") / 1000]
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => clock[0] }
+        importMetrics(services)
+        importMetrics(services)
+        assertEq(join(asked, ";"), "select 1 2026-06-09 2026-06-10")
+        var kept: string[] = []
+        for v in rowsOrLog(db, "", "SELECT day, value, label, labels FROM business_metric_values ORDER BY day, label", []) { kept.push(v.text("day") + "=" + v.num("value") + v.text("label") + v.text("labels")) }
+        // The 9th had no answer and the 8th was not asked about: both stand.
+        assertEq(join(kept, " "), "2026-06-08=99old{} 2026-06-09=99old{} 2026-06-10=4{} 2026-06-10=5eu{\"label\":\"eu\"}")
+        last := () => runWire(findRow(db, "SELECT * FROM business_metric_import_runs ORDER BY started_at DESC LIMIT 1", []).row)
+        assertEq(last().text("status") + last().num("pointsRead") + last().num("daysWritten") + last().get("notes").encode(), "success31[\"1 points outside the window were ignored.\"]")
+        next := () => timeOrNull(findRow(db, "SELECT * FROM business_metric_importers", []).row, "next_run_at").asText()
+        assertEq(isoMillis(next()), isoMillis("2026-06-17T12:30:00Z"))
+        // A week later the source is down: an hour, then two, not a week.
+        answer = ClientReply.Err("No such table", 400)
+        clock[0] = isoMillis("2026-06-17T12:30:00Z") / 1000
+        importMetrics(services)
+        assertEq(isoMillis(next()), isoMillis("2026-06-17T13:30:00Z"))
+        clock[0] = clock[0] + 3600
+        importMetrics(services)
+        assertEq(isoMillis(next()), isoMillis("2026-06-17T15:30:00Z"))
+        assertEq(last().text("error"), "No such table")
+        // Saved long ago or not, it may only read.
+        run("UPDATE business_metric_importers SET params = '{\"sql\":\"delete from orders\"}', next_run_at = '2026-06-17T13:30:00.000Z'", [])
+        importMetrics(services)
+        assertEq(asked.length, 3)
+    }
+}

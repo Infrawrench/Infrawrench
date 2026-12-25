@@ -1,0 +1,77 @@
+import { startsWith } from "std/str"
+import { readOAuthGrantState } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const OAUTH_TOKEN_PREFIX = "pscale_oauth_"
+
+export func planetscaleApi() string {
+    return "https://api.planetscale.com/v1"
+}
+
+export func isPlanetScaleOAuth(credentials: Json) bool {
+    grant := readOAuthGrantState(credentials)
+    if grant.present() && grant.kind() == "object" {
+        return true
+    }
+    return startsWith(credentials.text("serviceTokenSecret"), OAUTH_TOKEN_PREFIX)
+}
+
+export func planetscaleAuthorization(credentials: Json) Json {
+    secret := credentials.text("serviceTokenSecret")
+    if secret == "" {
+        return Json {
+            ok: false,
+            header: "",
+            error: "PlanetScale plugin: missing serviceTokenSecret credential"
+        }
+    }
+    if isPlanetScaleOAuth(credentials) {
+        return Json {
+            ok: true,
+            header: "Bearer " + secret
+        }
+    }
+    tokenId := credentials.text("serviceTokenId")
+    if tokenId == "" {
+        return Json {
+            ok: false,
+            header: "",
+            error: "PlanetScale plugin: missing serviceTokenId credential"
+        }
+    }
+    return Json {
+        ok: true,
+        header: tokenId + ":" + secret
+    }
+}
+
+export func completePlanetScaleOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    if accessToken == "" { return Json {} }
+    res := typedRestRequest(Json {
+        vendor: "PlanetScale",
+        url: planetscaleApi() + "/organizations",
+        errorPath: "/organizations",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return Json {} }
+    body := res.get("body")
+    if body.kind() != "object" { return Json {} }
+    for org in body.rows("data") {
+        name := org.text("name")
+        if name != "" {
+            return Json {
+                credentials: Json { organizationName: name },
+                accountName: "PlanetScale (" + name + ")"
+            }
+        }
+    }
+    return Json {}
+}

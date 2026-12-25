@@ -1,0 +1,139 @@
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { max, round } from "std/math"
+import { rowAmountForBasis, rowDimensionValue } from "./cost_rows"
+
+// Spend by something other than dates along the bottom of a chart: a value for
+// each service, say, split by region or by month.
+
+const OTHER = "__other__"
+// Between the parts of a cell's name. Never in a dimension's value.
+const GAP = "\u001f"
+
+export struct Axis {
+    dimension: string
+    tagKey: string
+    // What each bar is split by: "none", "dimension" or "date".
+    segment: string
+    groupBy: string
+    groupKey: string
+}
+
+export func axisOf(body: Json, groupBy: string) Axis {
+    dimension := body.text("xAxis")
+    segment := groupBy != "none" ? "dimension" : (body.flag("segmentByDate") ? "date" : "none")
+    return Axis { dimension, tagKey: body.text("xAxisTagKey"), segment, groupBy, groupKey: body.text("groupByTagKey") }
+}
+
+// Why this can't be drawn, or "".
+export func axisProblem(axis: Axis, body: Json, cumulative: bool) string {
+    if (axis.dimension == "tag" || axis.dimension == "virtual_tag") && axis.tagKey == "" { return "Pick which key's values go on the X axis." }
+    if axis.dimension == axis.groupBy && axis.tagKey == axis.groupKey { return "Segment the bars by a different dimension from the one on the X axis." }
+    if body.flag("segmentByDate") && axis.groupBy != "none" { return "Segment the bars by a dimension or by date bin, not both." }
+    if cumulative { return "Running totals accumulate over time, so they need the date X axis." }
+    if body.flag("forecast") { return "Forecasts project over time, so they need the date X axis." }
+    return body.text("measure") == "count" ? "Count is drawn per date bin, so it needs the date X axis." : ""
+}
+
+export struct Pivot {
+    // The values along the axis, the largest first and "Other" last.
+    keys: string[]
+    series: Json[]
+    currencies: string[]
+    totals: Json
+}
+
+// Names by their total, the largest first, without "Other".
+func ranked(totals: Dict<number>) string[] {
+    var out: string[] = []
+    for key in totals.keys() { if key != OTHER { out.push(key) } }
+    return sorted(out, (a: string, b: string) => totals.getOr(b, 0) != totals.getOr(a, 0) ? totals.getOr(b, 0) - totals.getOr(a, 0) : compareText(a, b))
+}
+
+func add(sums: Dict<number>, key: string, amount: number) void { sums.put(key, sums.getOr(key, 0) + amount) }
+
+// `keep` fixes the axis instead of ranking it: how the period before is laid
+// onto this one, so a value is always set against itself.
+export func pivoted(rows: Json[], axis: Axis, segment: string, topN: number, basis: string, usage: bool, binOf: (string) => string, keep: string[]) Pivot {
+    byKey := dict<number>()
+    bySegment := dict<number>()
+    amountOf := (row: Json) => usage ? row.num("usageAmount") : rowAmountForBasis(row, basis)
+    segmentOf := (row: Json) => segment == "dimension" ? rowDimensionValue(row, axis.groupBy, axis.groupKey) : (segment == "date" ? binOf(row.text("date")) : "")
+    for row in rows {
+        add(byKey, rowDimensionValue(row, axis.dimension, axis.tagKey), amountOf(row))
+        add(bySegment, segmentOf(row), amountOf(row))
+    }
+
+    var keys: string[] = []
+    for key in keep.length > 0 ? keep : slice(ranked(byKey), 0, max(1, topN)) { if key != OTHER { keys.push(key) } }
+    var folded = includes(keep, OTHER)
+    for key in byKey.keys() { if !includes(keys, key) { folded = true } }
+    known := slice(keys, 0, keys.length)
+    if folded { keys.push(OTHER) }
+
+    var segments = sorted(bySegment.keys(), (a: string, b: string) => compareText(a, b))
+    if segment == "dimension" {
+        all := ranked(bySegment)
+        segments = slice(all, 0, max(1, topN))
+        if all.length > segments.length || bySegment.has(OTHER) { segments.push(OTHER) }
+    }
+
+    cells := dict<number>()
+    held := dict<bool>()
+    codes := dict<bool>()
+    for row in rows {
+        code := usage ? "" : row.text("currency")
+        key := rowDimensionValue(row, axis.dimension, axis.tagKey)
+        part := segmentOf(row)
+        name := (includes(segments, part) ? part : OTHER) + GAP + code
+        held.put(name, true)
+        codes.put(code, true)
+        add(cells, name + GAP + (includes(known, key) ? key : OTHER), amountOf(row))
+    }
+    currencies := sorted(codes.keys(), (a: string, b: string) => compareText(a, b))
+    var series: Json[] = []
+    var totals = Json {}
+    for part in segments {
+        for code in currencies {
+            name := part + GAP + code
+            if !held.has(name) { continue }
+            var points: Json[] = []
+            for key in keys {
+                if !cells.has(name + GAP + key) { continue }
+                amount := round(cells.getOr(name + GAP + key, 0) * 1000000) / 1000000
+                points.push(Json { bucket: key, amount })
+                totals = totals.set(code, jsonValue(totals.num(code) + amount))
+            }
+            series.push(Json { key: part, label: part == OTHER ? "Other" : (part == "" ? "Total" : part), currency: code, points })
+        }
+    }
+    return Pivot { keys, series, currencies, totals }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func row(service: string, region: string, date: string, amount: number) Json { return Json { service, region, date, amount, currency: "USD", provider: "aws" } }
+
+    [test]
+    func a_value_is_compared_with_itself() {
+        now := [row("ec2", "eu", "2026-02-01", 30), row("s3", "eu", "2026-02-02", 20), row("rds", "us", "2026-02-02", 5), row("sqs", "us", "2026-02-02", 1)]
+        axis := axisOf(Json { xAxis: "service" }, "region")
+        same := (day: string) => day
+        out := pivoted(now, axis, axis.segment, 2, "cash", false, same, [])
+        assertEq(jsonValue(out.keys).encode(), "[\"ec2\",\"s3\",\"__other__\"]")
+        assertEq(out.series[0].text("key") + out.series[0].rows("points").length + out.series[1].text("key") + out.series[1].rows("points")[0].num("amount"), "eu2us6")
+        // Last month rds was the largest. It still counts as "Other" here.
+        past := pivoted([row("rds", "eu", "2026-01-01", 900), row("s3", "eu", "2026-01-01", 4)], axis, "none", 2, "cash", false, same, out.keys)
+        assertEq(jsonValue(past.series).encode(), "[{\"key\":\"\",\"label\":\"Total\",\"currency\":\"USD\",\"points\":[{\"bucket\":\"s3\",\"amount\":4},{\"bucket\":\"__other__\",\"amount\":900}]}]")
+    }
+
+    [test]
+    func a_running_total_needs_dates() {
+        axis := axisOf(Json { xAxis: "service" }, "service")
+        assertEq(axisProblem(axis, Json {}, false), "Segment the bars by a different dimension from the one on the X axis.")
+        assertEq(axisProblem(axisOf(Json { xAxis: "tag" }, "none"), Json {}, false), "Pick which key's values go on the X axis.")
+        assertEq(axisProblem(axisOf(Json { xAxis: "region" }, "none"), Json {}, true), "Running totals accumulate over time, so they need the date X axis.")
+    }
+}

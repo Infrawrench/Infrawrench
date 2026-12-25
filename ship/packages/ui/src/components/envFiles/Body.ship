@@ -1,0 +1,79 @@
+import { jsonField, jsonFieldKind, jsonSubArray, jsonStrings } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { copyText } from "std/app"
+import { downloadText } from "std/dialog"
+import { max, min } from "std/math"
+import { sleep } from "std/time"
+import { field, action, selected } from "./model"
+import { secondary, primary, inputClass, preferredWidth } from "./styles"
+import { Repository } from "./Repository"
+import { Variables } from "./Rows"
+
+func FileText(view: string, edits: string, busy: bool, update: (id: string,value: string) => void) {
+    var copied = false
+    var issue = ""
+    source := field(edits,"source",jsonField(view,"text"))
+    rows := min(40,max(12,splitOrEmpty(source,"\n").length + 1))
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex gap-2 justify-end">
+                <button class={secondary()} disabled={busy} onClick={() => {
+                    copied = copyText(source)
+                    issue = copied ? "" : "Could not copy this file."
+                    spawn (() => { sleep(1500); copied = false })()
+                }}>{copied ? "Copied" : "Copy"}</button>
+                <button class={secondary()} disabled={busy} onClick={() => {
+                    issue = downloadText(jsonField(view,"filename"),source) ? "" : "Could not download this file."
+                }}>{"Download " + jsonField(view,"filename")}</button>
+            </div>
+            <textarea id="env-files-text" rows={rows} ariaLabel="File contents" disabled={busy} spellCheck="false"
+                class={inputClass() + " font-mono text-xs leading-5"} value={source} onInput={(v: string) => { update("source",v) }} />
+            {issue != "" ? (<p role="alert" class="text-sm text-danger">{issue}</p>) : null}
+            <div class="flex flex-col gap-1">
+                {jsonSubArray(view,"problems").map((p) => (
+                    <span class="text-warning text-xs whitespace-normal">{(jsonField(p,"line") == "0" ? "" : "Line " + jsonField(p,"line") + ": ") + jsonField(p,"message")}</span>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func tab(active: bool) string {
+    return "-mb-px border-b-2 px-3 py-1.5 text-sm " + (active ? "border-accent text-on-surface" : "border-transparent text-on-surface-secondary hover:text-on-surface")
+}
+
+export func Body(view: string, edits: string, repos: string, form: string, branches: string, secrets: string, failure: string,
+    commit: bool, resolve: bool, create: bool, busy: bool, opening: bool, change: (fields: string) => void, retry: () => void,
+    settings: () => void, update: (id: string,value: string) => void, send: (command: string) => void) {
+    loaded := jsonFieldKind(view,"target") == "object"
+    dirty := edits != "{}" || jsonField(view,"dirty") == "true"
+    blocked := busy || view == "" || (edits == "{}" && jsonField(view,"blocked") == "true")
+    file := jsonField(view,"mode") == "file"
+    width := min(976,preferredWidth(view,selected(repos,jsonField(form,"repoKey")),jsonStrings(branches)))
+    return (
+        <div class="flex flex-col flex-1 overflow-y-auto min-w-0 min-h-0 px-6">
+            <div class="py-6 max-w-full mx-auto flex flex-col gap-6 shrink-0" pixelWidth={width}>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h2 class="text-base font-semibold">Environment files</h2>
+                    <div class="flex flex-wrap gap-2">
+                        <button class={secondary()} disabled={busy} onClick={() => { send(action("new")) }}>New file</button>
+                        <button class={secondary()} disabled={busy} onClick={() => { send(action("import-dialog")) }}>Import</button>
+                        {resolve ? (<button class={secondary()} disabled={blocked} onClick={() => { send(action("download")) }}>Download .env</button>) : null}
+                        {loaded && commit ? (<button class={primary()} disabled={blocked || !dirty} onClick={() => { send(action("commit")) }}>Commit</button>) : null}
+                    </div>
+                </div>
+                <Repository repos={repos} form={form} options={branches} busy={opening} view={view} unsaved={dirty} failure={failure}
+                    width={width} change={change} retry={retry} settings={settings} open={() => { send(action("open")) }} />
+                <div class="flex items-center gap-1 border-b border-border">
+                    <button class={tab(!file)} ariaPressed={!file} disabled={busy} onClick={() => { if file { send(action("variables")) } }}>Variables</button>
+                    <button class={tab(file)} ariaPressed={file} disabled={busy} onClick={() => { if !file { send(action("file")) } }}>File</button>
+                </div>
+                {file ? (
+                    <FileText view={view} edits={edits} busy={busy} update={update} />
+                ) : (
+                    <Variables view={view} edits={edits} secrets={secrets} create={create} busy={busy} update={update} send={send} />
+                )}
+            </div>
+        </div>
+    )
+}

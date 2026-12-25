@@ -1,0 +1,79 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { badge } from "./model"
+
+func option(active: bool) string {
+    return "px-2.5 py-1 text-xs " + (active ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")
+}
+
+export func Grants(issues: string[]) {
+    return (
+        <div role="alert" ariaLabel="Just-in-time grants that did not end" class="mb-4 flex flex-col gap-2 border border-red-500/40 bg-red-500/5 rounded-xl p-4 shrink-0">
+            <h2 class="text-sm font-semibold text-danger">Just-in-time grants that did not end</h2>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{"These grants are still held, or may be, after the window an approver agreed to. Infrawrench keeps retrying; remove them in the provider's console if it cannot."}</p>
+            <div class="flex flex-col gap-1">
+                {issues.map((grant) => (
+                    <div class="flex flex-col">
+                        <span class="text-sm text-on-surface-secondary whitespace-normal">{jsonField(grant,"problem")}</span>
+                        {jsonField(grant,"detail") != "" ? (<span class="text-xs text-danger whitespace-normal">{jsonField(grant,"detail")}</span>) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func Windows(days: string, downloading: bool, choose: (days: string) => void, download: (format: string) => void) {
+    return (
+        <div class="flex flex-wrap items-center gap-3 mb-4 text-xs shrink-0">
+            <div role="group" ariaLabel="Staleness window" class="flex items-center gap-1">
+                <span class="text-on-surface-faint mr-1">Unused for</span>
+                <div class="flex rounded-lg border border-border overflow-hidden">
+                    {["30","90","180","365"].map((period) => (
+                        <button class={option(period == days)} ariaPressed={period == days} onClick={() => { choose(period) }}>{period + "d"}</button>
+                    ))}
+                </div>
+            </div>
+            <div role="group" ariaLabel="Export the review" class="flex items-center gap-1">
+                <span class="text-on-surface-faint mr-1">Export</span>
+                <div class="flex rounded-lg border border-border overflow-hidden">
+                    <button class={option(false)} disabled={downloading} onClick={() => { download("csv") }}>CSV</button>
+                    <button class={option(false)} disabled={downloading} onClick={() => { download("json") }}>JSON</button>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func Summary(view: string) {
+    return (
+        <div class="flex flex-wrap items-center gap-2 mb-4 shrink-0">
+            {jsonSubArray(view,"chips").map((chip) => (
+                <div class={"flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium " + badge(jsonField(chip,"key"))}>
+                    <span class="tabular-nums">{jsonField(chip,"count")}</span>
+                    <span>{jsonField(chip,"label")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Switcher(view: string, principals: bool, by: string, show: (all: bool) => void, group: (by: string) => void) {
+    return (
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-4 text-xs shrink-0">
+            <div role="group" ariaLabel="View" class="flex rounded-lg border border-border overflow-hidden">
+                <button class={option(!principals)} ariaPressed={!principals} onClick={() => { show(false) }}>{jsonField(view,"findingsLabel")}</button>
+                <button class={option(principals)} ariaPressed={principals} onClick={() => { show(true) }}>{jsonField(view,"principalsLabel")}</button>
+            </div>
+            {!principals ? (
+                <div role="group" ariaLabel="Group findings by" class="flex items-center gap-1">
+                    <span class="text-on-surface-faint mr-1">Group by</span>
+                    <div class="flex rounded-lg border border-border overflow-hidden">
+                        <button class={option(by == "severity")} ariaPressed={by == "severity"} onClick={() => { group("severity") }}>Severity</button>
+                        <button class={option(by == "account")} ariaPressed={by == "account"} onClick={() => { group("account") }}>Account</button>
+                        <button class={option(by == "role")} ariaPressed={by == "role"} onClick={() => { group("role") }}>Kind</button>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

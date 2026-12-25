@@ -1,0 +1,208 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, substring, startsWith, contains } from "std/str"
+import { round } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { Dict, dict, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dotcomGet, downloadTextUrl, ghecGet, ownerSegment } from "./api"
+import { normalizeId, runnerOs } from "./products"
+import { fetchMonthItems, isoDay, monthsBetween } from "./usage"
+
+export func metricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    win := windowMs > 0 ? windowMs : metricsWindowMs()
+    return Json { startMs: endMs - win, endMs }
+}
+
+func dayIso(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func dayMs(iso: string) number {
+    return isoMillis(iso + "T00:00:00Z")
+}
+
+func seriesFrom(label: string, unit: string, byDay: Dict<number>) Json {
+    keys := byDay.keys()
+    if keys.length == 0 { return jsonValue(null) }
+    ordered := sorted(keys, compareText)
+    var points: Json[] = []
+    for day in ordered {
+        v := byDay.getOr(day, 0)
+        points.push(Json {
+            timestamp: dayMs(day),
+            value: round(v * 1000) / 1000
+        })
+    }
+    return Json { label, unit, points }
+}
+
+type DayValues = Dict<number>
+
+func addDayValue(mapVal: Dict<DayValues>, seriesKey: string, day: string, val: number) void {
+    if !mapVal.has(seriesKey) {
+        mapVal.put(seriesKey, dict<number>())
+    }
+    inner := mapVal.getOr(seriesKey, dict<number>())
+    inner.put(day, inner.getOr(day, 0) + val)
+    mapVal.put(seriesKey, inner)
+}
+
+export func usageSeries(items: Json[], timeRange: Json) Json[] {
+    fromDate := dayIso(timeRange.num("startMs"))
+    toDate := dayIso(timeRange.num("endMs"))
+    minutes := dict<DayValues>()
+    other := dict<DayValues>()
+
+    for item in items {
+        day := isoDay(item.text("date"))
+        if day == "" || day < fromDate || day > toDate { continue }
+        sku := normalizeId(item.text("sku"))
+        unit := normalizeId(item.text("unitType"))
+        qty := item.get("quantity").kind() == "number" ? item.num("quantity") : 0
+        os := runnerOs(sku)
+        if os != "" && unit == "minutes" {
+            addDayValue(minutes, os, day, qty)
+        }
+        if startsWith(sku, "codespaces_compute") {
+            addDayValue(other, "Codespaces compute", day, qty)
+        }
+        if unit == "requests" || contains(sku, "premium_request") {
+            addDayValue(other, "Premium requests", day, qty)
+        } else if contains(unit, "credit") || contains(sku, "ai_credit") {
+            addDayValue(other, "AI credits", day, qty)
+        }
+        net := item.get("netAmount").kind() == "number" ? item.num("netAmount") : 0
+        addDayValue(other, "Net spend", day, net)
+    }
+
+    var out: Json[] = []
+    for os in ["Linux", "Windows", "macOS"] {
+        if minutes.has(os) {
+            built := seriesFrom("Actions minutes (" + os + ")", "min", minutes.getOr(os, dict<number>()))
+            if built.kind() == "object" { out.push(built) }
+        }
+    }
+
+    otherDefs := [
+        Json { label: "Codespaces compute", unit: "hours" },
+        Json { label: "Premium requests", unit: "requests" },
+        Json { label: "AI credits", unit: "credits" },
+        Json { label: "Net spend", unit: "USD" }
+    ]
+    for def in otherDefs {
+        lbl := def.text("label")
+        if other.has(lbl) {
+            built := seriesFrom(lbl, def.text("unit"), other.getOr(lbl, dict<number>()))
+            if built.kind() == "object" { out.push(built) }
+        }
+    }
+    return out
+}
+
+export func parseCopilotReport(bodies: string[]) Json[] {
+    days := dict<Json>()
+    var order: string[] = []
+    for body in bodies {
+        for rawLine in split(body, "\n") {
+            trimmed := trim(rawLine)
+            if trimmed == "" { continue }
+            record := readJson(trimmed)
+            if record.kind() != "object" { continue }
+            entries := record.get("day_totals").kind() == "array" ? record.rows("day_totals") : [record]
+            for e in entries {
+                d := e.text("day")
+                if d != "" {
+                    dayKey := substring(d, 0, 10)
+                    if !days.has(dayKey) { order.push(dayKey) }
+                    days.put(dayKey, e)
+                }
+            }
+        }
+    }
+    var out: Json[] = []
+    for k in order {
+        out.push(days.getOr(k, Json {}))
+    }
+    return out
+}
+
+export func copilotActiveUserSeries(ctx: Json, httpService: HttpHostServices, timeRange: Json) Json {
+    owner := ctx.get("owner")
+    slug := ownerSegment(owner)
+    var res = Json {}
+    if owner.text("kind") == "org" {
+        res = dotcomGet(ctx, httpService, "/orgs/" + slug + "/copilot/metrics/reports/organization-28-day/latest", jsonValue(null))
+    } else {
+        res = ghecGet(ctx, httpService, "/enterprises/" + slug + "/copilot/metrics/reports/enterprise-28-day/latest", jsonValue(null))
+    }
+    if !res.flag("ok") { return res }
+
+    var bodies: string[] = []
+    for linkVal in res.get("body").rows("download_links") {
+        link := linkVal.asText()
+        if link == "" { continue }
+        dl := downloadTextUrl(ctx, httpService, link)
+        if !dl.flag("ok") { return dl }
+        bodies.push(dl.text("text"))
+    }
+
+    fromDate := dayIso(timeRange.num("startMs"))
+    toDate := dayIso(timeRange.num("endMs"))
+    daily := dict<number>()
+    weekly := dict<number>()
+    for d in parseCopilotReport(bodies) {
+        day := substring(d.text("day"), 0, 10)
+        if day == "" || day < fromDate || day > toDate { continue }
+        if d.get("daily_active_users").kind() == "number" {
+            daily.put(day, d.num("daily_active_users"))
+        }
+        if d.get("weekly_active_users").kind() == "number" {
+            weekly.put(day, d.num("weekly_active_users"))
+        }
+    }
+
+    var out: Json[] = []
+    sDaily := seriesFrom("Copilot daily active users", "users", daily)
+    if sDaily.kind() == "object" { out.push(sDaily) }
+    sWeekly := seriesFrom("Copilot weekly active users", "users", weekly)
+    if sWeekly.kind() == "object" { out.push(sWeekly) }
+    return Json { ok: true, series: out }
+}
+
+export func billingAccountSeries(ctx: Json, httpService: HttpHostServices, timeRange: Json) Json[] {
+    var out: Json[] = []
+
+    var usageItems: Json[] = []
+    var usageOk = true
+    for ym in monthsBetween(dayIso(timeRange.num("startMs")), dayIso(timeRange.num("endMs"))) {
+        mRes := fetchMonthItems(ctx, httpService, ym, jsonValue(null), jsonValue(null))
+        if !mRes.flag("ok") {
+            usageOk = false
+            break
+        }
+        for item in mRes.rows("items") {
+            usageItems.push(item)
+        }
+    }
+    if usageOk {
+        for s in usageSeries(usageItems, timeRange) {
+            out.push(s)
+        }
+    }
+
+    copRes := copilotActiveUserSeries(ctx, httpService, timeRange)
+    if copRes.flag("ok") {
+        for s in copRes.rows("series") {
+            out.push(s)
+        }
+    }
+    return out
+}

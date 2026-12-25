@@ -1,0 +1,73 @@
+import { trim } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func resourceTargetId(resource: Json, fieldKey: string) string {
+    fromField := remediationField(resource.get("fields"), fieldKey)
+    if fromField != "" { return fromField }
+    return trim(resource.text("externalId"))
+}
+
+export func huggingfaceRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    namespace := remediationField(resource.get("fields"), "namespace")
+    nsFlag := namespace != "" ? " --namespace " + shellQuote(namespace) : ""
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "hf-inference-endpoint" {
+        name := resourceTargetId(resource, "name")
+        if name == "" { return [] }
+        return [
+            Json {
+                tool: "hf",
+                command: "hf endpoints pause" + nsFlag + " " + shellQuote(name),
+                description: "Pause the Inference Endpoint; it stops billing and stays paused until resumed, unlike scale-to-zero.",
+                destructive: false
+            },
+            Json {
+                tool: "hf",
+                command: "hf endpoints resume" + nsFlag + " " + shellQuote(name),
+                description: "Resume the Inference Endpoint.",
+                destructive: false
+            }
+        ]
+    }
+    if rtId == "hf-space" {
+        repoId := resourceTargetId(resource, "repoId")
+        if repoId == "" { return [] }
+        return [
+            Json {
+                tool: "hf",
+                command: "hf spaces pause " + shellQuote(repoId),
+                description: "Pause the Space; paid hardware stops billing until the Space is restarted.",
+                destructive: false
+            },
+            Json {
+                tool: "hf",
+                command: "hf spaces restart " + shellQuote(repoId),
+                description: "Restart the Space on its configured hardware.",
+                destructive: false
+            }
+        ]
+    }
+    if rtId == "hf-scheduled-job" {
+        id := resourceTargetId(resource, "scheduledJobId")
+        if id == "" { return [] }
+        return [
+            Json {
+                tool: "hf",
+                command: "hf jobs scheduled suspend" + nsFlag + " " + shellQuote(id),
+                description: "Suspend the scheduled Job so no new runs start.",
+                destructive: false
+            },
+            Json {
+                tool: "hf",
+                command: "hf jobs scheduled resume" + nsFlag + " " + shellQuote(id),
+                description: "Resume the schedule.",
+                destructive: false
+            }
+        ]
+    }
+    return []
+}

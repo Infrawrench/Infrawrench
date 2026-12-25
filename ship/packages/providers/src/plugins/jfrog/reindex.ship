@@ -1,0 +1,24 @@
+import { toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+
+export func reindexPath(packageType: string, key: string) string {
+    pkg := toLower(packageType)
+    k := encodeUrlComponent(key)
+    if pkg == "npm" { return "/artifactory/api/npm/" + k + "/reindex" }
+    if pkg == "pypi" { return "/artifactory/api/pypi/" + k + "/reindex" }
+    if pkg == "helm" { return "/artifactory/api/helm/" + k + "/reindex" }
+    if pkg == "debian" { return "/artifactory/api/deb/reindex/" + k }
+    if pkg == "rpm" { return "/artifactory/api/yum/" + k }
+    if pkg == "nuget" { return "/artifactory/api/nuget/" + k + "/reindex" }
+    if pkg == "alpine" { return "/artifactory/api/alpine/" + k + "/reindex" }
+    if pkg == "cargo" { return "/artifactory/api/cargo/" + k + "/reindex" }
+    if pkg == "conda" { return "/artifactory/api/conda/" + k + "/reindex" }
+    if pkg == "cran" { return "/artifactory/api/cran/reindex/" + k }
+    if pkg == "conan" { return "/artifactory/api/conan/" + k + "/reindex" }
+    if pkg == "cocoapods" { return "/artifactory/api/cocoapods/" + k + "/reindex" }
+    if pkg == "terraform" { return "/artifactory/api/terraform/" + k + "/reindex" }
+    if pkg == "pub" { return "/artifactory/api/pub/" + k + "/reindex" }
+    if pkg == "swift" { return "/artifactory/api/swift/" + k + "/reindex" }
+    if pkg == "opkg" { return "/artifactory/api/opkg/reindex/" + k }
+    return ""
+}

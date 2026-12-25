@@ -1,0 +1,107 @@
+import { trim, toLower, stripPrefix } from "std/str"
+import { max, min, finite, parseNumber } from "std/math"
+import { jsonValue } from "std/json"
+
+export func defaultActiveStoragePerGbh() number { return 0.042 }
+export func defaultRetainedStoragePerGbh() number { return 0.00105 }
+export func businessPlanMinimumUsd() number { return 500 }
+export func planUsageShare() number { return 0.1 }
+
+func parseRate(raw: string, hasFallback: bool, fallback: number) Json {
+    text := stripPrefix(trim(raw), "$")
+    if text == "" {
+        if hasFallback {
+            return Json { ok: true, hasValue: true, value: fallback, error: "" }
+        }
+        return Json { ok: true, hasValue: false, value: 0, error: "" }
+    }
+    n := parseNumber(text)
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            hasValue: false,
+            value: 0,
+            error: "Temporal Cloud plugin: \"" + raw + "\" is not a valid price"
+        }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+export func ratesFromCredentials(credentials: Json) Json {
+    rawPlan := toLower(trim(credentials.text("plan")))
+    plan := (rawPlan == "developer" || rawPlan == "enterprise" || rawPlan == "none") ? rawPlan : "business"
+
+    actionsRes := parseRate(credentials.text("actionsPricePerMillion"), false, 0)
+    if !actionsRes.flag("ok") {
+        return Json { ok: false, rates: Json {}, error: actionsRes.text("error") }
+    }
+    activeRes := parseRate(credentials.text("activeStoragePricePerGbh"), true, defaultActiveStoragePerGbh())
+    if !activeRes.flag("ok") {
+        return Json { ok: false, rates: Json {}, error: activeRes.text("error") }
+    }
+    retainedRes := parseRate(credentials.text("retainedStoragePricePerGbh"), true, defaultRetainedStoragePerGbh())
+    if !retainedRes.flag("ok") {
+        return Json { ok: false, rates: Json {}, error: retainedRes.text("error") }
+    }
+
+    var rates = Json {
+        plan,
+        activeStoragePerGbh: activeRes.num("value"),
+        retainedStoragePerGbh: retainedRes.num("value")
+    }
+    if actionsRes.flag("hasValue") {
+        rates = rates.set("actionsPerMillion", jsonValue(actionsRes.num("value")))
+    }
+    return Json { ok: true, rates, error: "" }
+}
+
+export func actionsCost(before: number, after: number, rates: Json) number {
+    if after <= before { return 0 }
+    overrideVal := rates.get("actionsPerMillion")
+    if overrideVal.kind() == "number" {
+        return ((after - before) / 1000000) * overrideVal.asNum()
+    }
+    if rates.text("plan") == "developer" {
+        return ((after - before) / 1000000) * 50
+    }
+    tiers := [
+        Json { ceiling: 5000000, price: 50 },
+        Json { ceiling: 10000000, price: 45 },
+        Json { ceiling: 20000000, price: 40 },
+        Json { ceiling: 50000000, price: 35 },
+        Json { ceiling: 100000000, price: 30 }
+    ]
+    var cost = 0
+    var floorVal = 0
+    for tier in tiers {
+        ceiling := tier.num("ceiling")
+        price := tier.num("price")
+        lo := max(before, floorVal)
+        hi := min(after, ceiling)
+        if hi > lo {
+            cost = cost + ((hi - lo) / 1000000) * price
+        }
+        floorVal = ceiling
+        if after <= ceiling { return cost }
+    }
+    loFinal := max(before, floorVal)
+    if after > loFinal {
+        cost = cost + ((after - loFinal) / 1000000) * 25
+    }
+    return cost
+}
+
+export func byteSecondsToGbh(byteSeconds: number) number {
+    return byteSeconds / 1000000000 / 3600
+}
+
+export func planCost(usageSpend: number, days: number, daysInMonthVal: number, rates: Json) number {
+    plan := rates.text("plan")
+    if plan == "developer" {
+        return usageSpend * planUsageShare()
+    }
+    if plan == "business" {
+        return max((businessPlanMinimumUsd() * days) / daysInMonthVal, usageSpend * planUsageShare())
+    }
+    return 0
+}

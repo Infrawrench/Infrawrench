@@ -1,0 +1,73 @@
+import { jsonSubArray, jsonField } from "std/json"
+import { parseNumber } from "std/math"
+
+func badgeColor(status: string) string {
+    if status == "full" || status == "exhausted" { return "bg-red-500/10 text-danger" }
+    if status == "critical" { return "bg-orange-500/10 text-severe" }
+    if status == "trending" || status == "watch" { return "bg-amber-500/10 text-warning" }
+    return "bg-surface-overlay text-on-surface-tertiary"
+}
+
+export func tone(status: string) string {
+    if status == "full" || status == "exhausted" { return "text-danger" }
+    if status == "critical" { return "text-severe" }
+    if status == "trending" || status == "watch" { return "text-warning" }
+    return "text-on-surface-tertiary"
+}
+
+func barColor(status: string) string {
+    if status == "full" || status == "exhausted" { return "bg-red-500" }
+    if status == "critical" { return "bg-orange-500" }
+    if status == "trending" || status == "watch" { return "bg-amber-500" }
+    return "bg-on-surface-faint"
+}
+
+export func Badges(view: string) {
+    return (
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+            {jsonSubArray(view,"badges").map((badge) => (
+                <div class={"flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium " + badgeColor(jsonField(badge,"status"))}>
+                    <span class="tabular-nums">{jsonField(badge,"count")}</span>
+                    <span>{jsonField(badge,"label")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func RiskFilter(active: bool, toggle: () => void) {
+    return (
+        <button ariaPressed={active} class="rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary hover:text-on-surface-secondary" onClick={toggle}>{active ? "Showing at risk only" : "Show all"}</button>
+    )
+}
+
+export func Meter(row: string, marker: string, threshold: number) {
+    return (
+        <div class="flex-1 min-w-24 px-3">
+            <div class="relative h-2 w-full overflow-hidden rounded-full bg-surface-overlay" role="img"
+                ariaLabel={jsonField(row,"percent") + " of the limit used"}>
+                <div class={"h-full rounded-full " + barColor(jsonField(row,"status"))} percentWidth={parseNumber(jsonField(row,"width"))} />
+                {marker != "" ? (<div class="absolute inset-y-0 w-px bg-on-surface-faint/60" percentLeft={threshold} title={marker} />) : null}
+            </div>
+        </div>
+    )
+}
+
+export func Amount(row: string, width: number) {
+    return (
+        <div class="flex items-baseline justify-end shrink-0 px-3 text-sm tabular-nums" pixelWidth={width}>
+            <span class="text-on-surface-secondary">{jsonField(row,"used")}</span>
+            <span class="ml-1 text-on-surface-faint">{jsonField(row,"total")}</span>
+            {jsonField(row,"source") != "" ? (<span class="ml-1 text-[11px] text-on-surface-faint" title={jsonField(row,"basis")}>{jsonField(row,"source")}</span>) : null}
+        </div>
+    )
+}
+
+export func FeedError(runway: bool, issue: string, retry: () => void) {
+    return (
+        <div class="flex items-center gap-1 text-sm text-danger" role="alert">
+            <span class="whitespace-normal">{(runway ? "Couldn't load the capacity runway: " : "Couldn't load the quota radar: ") + issue}</span>
+            <button class="underline" onClick={retry}>Retry</button>
+        </div>
+    )
+}

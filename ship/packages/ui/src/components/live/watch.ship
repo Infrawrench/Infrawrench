@@ -1,0 +1,263 @@
+[cfg(target = "ts")]
+import { filter } from "std/collections"
+import { now, sleep } from "std/time"
+[cfg(target = "ts")]
+import { JsValue, construct, jsGlobal, jsListener, jsUndefined, sync } from "std/js"
+[cfg(target = "ts")]
+import { readJson } from "std/json"
+[cfg(target = "ts")]
+import { orgRequest } from "../organization"
+[cfg(target = "ts")]
+import { Line, Member, backoff, leave, lineClosed, lineDue, lineHeard, renewed } from "./line"
+
+// Panels keep their own fetch and ask here when to run it again: when the
+// server says the data moved, or on the panel's interval where the server has
+// no such channel. While there is one, a slow refetch still catches what the
+// database doesn't write, such as a freeze that starts on its own.
+
+// Longer than any gap between two questions from a panel that is on screen,
+// also in a background tab.
+[cfg(target = "ts")]
+const FORGET = 90000
+
+// Kept by the panel, so that it goes with it.
+export struct Wait {
+    key: string = ""
+    news: number = 0
+    at: number = 0
+}
+
+// True when the panel should fetch again. The first question starts the wait.
+export func refreshDue(wait: Wait, org: string, token: string, topic: string, ids: Json, fallback: number, safety: number) bool {
+    news := newsOf(org, token, ids.set("topic", topic))
+    key := org + "/" + topic + "/" + ids.encode()
+    current := now()
+    if wait.key != key {
+        wait.key = key
+        wait.news = news
+        wait.at = current
+        return false
+    }
+    due := (news >= 0 && wait.news >= 0 && news != wait.news) || current - wait.at >= (news >= 0 ? safety : fallback)
+    wait.news = news
+    if due { wait.at = current }
+    return due
+}
+
+export func awaitRefresh(org: string, token: string, topic: string, ids: Json, fallback: number, safety: number) void {
+    wait := Wait {}
+    for !refreshDue(wait, org, token, topic, ids, fallback, safety) { sleep(500) }
+}
+
+// The desktop app's sockets can't name a protocol, which Neon needs, so it polls.
+[cfg(not(target = "ts"))]
+func newsOf(_org: string, _token: string, _ask: Json) number { return -1 }
+
+[cfg(target = "ts")]
+struct Watch {
+    key: string
+    org: string
+    token: string
+    member: Member
+    line: Open | null
+}
+
+[cfg(target = "ts")]
+struct Open {
+    line: Line
+    socket: JsValue
+    // Tells an old socket's last words from the current one's.
+    turn: number
+    up: bool
+    openAt: number
+    tries: number
+}
+
+[cfg(target = "ts")]
+struct Watches {
+    list: Watch[]
+    lines: Open[]
+    running: bool
+}
+
+[cfg(target = "ts")]
+const watches = Watches { list: [], lines: [], running: false }
+
+// -1 while there is no push channel for it.
+[cfg(target = "ts")]
+func newsOf(org: string, token: string, ask: Json) number {
+    if org == "" { return -1 }
+    key := org + "/" + ask.encode()
+    var held: Watch | null = null
+    for one in watches.list { if one.key == key { held = one } }
+    if held == null {
+        fresh := Watch { key, org, token, member: Member { ask }, line: null }
+        watches.list.push(fresh)
+        held = fresh
+        begin(fresh)
+    }
+    return match held {
+        watch: Watch => heard(watch, token),
+        _ => -1,
+    }
+}
+
+[cfg(target = "ts")]
+func heard(watch: Watch, token: string) number {
+    watch.token = token
+    watch.member.seen = now()
+    return watch.member.driver == "neon" ? watch.member.news : -1
+}
+
+[cfg(target = "ts")]
+func ticketFor(watch: Watch) Json { return readJson(orgRequest(watch.org, watch.token, "POST", "/live/tickets", watch.member.ask.encode())) }
+
+[cfg(target = "ts")]
+func begin(watch: Watch) void {
+    watch.member.seen = now()
+    spawn (() => {
+        ticket := ticketFor(watch)
+        if ticket.text("driver") != "neon" || ticket.text("url") == "" || !jsGlobal("WebSocket").callable() {
+            watch.member.driver = "poll"
+            return
+        }
+        var line: Open | null = null
+        for one in watches.lines { if one.line.url == ticket.text("url") && !one.line.dead { line = one } }
+        if line == null {
+            fresh := Open { line: Line { url: ticket.text("url"), members: [], touched: [] }, socket: jsUndefined(), turn: 0, up: false, openAt: 0, tries: 0 }
+            watches.lines.push(fresh)
+            line = fresh
+        }
+        match line {
+            open: Open => { join(open, watch, ticket) },
+            _ => {},
+        }
+    })()
+}
+
+[cfg(target = "ts")]
+func join(open: Open, watch: Watch, ticket: Json) void {
+    if !renewed(open.line, watch.member, ticket) {
+        watch.member.driver = "poll"
+        return
+    }
+    watch.member.driver = "neon"
+    watch.line = open
+    open.line.members.push(watch.member)
+    tell(open, lineDue(open.line, now()))
+    if !watches.running {
+        watches.running = true
+        spawn (() => {
+            for watches.lines.length > 0 {
+                keep()
+                sleep(1000)
+            }
+            watches.running = false
+        })()
+    }
+}
+
+[cfg(target = "ts")]
+func tell(open: Open, messages: Json[]) void {
+    for message in messages { if open.up { sync(open.socket.send(message.encode())) } }
+}
+
+[cfg(target = "ts")]
+func dial(open: Open) void {
+    open.turn = open.turn + 1
+    turn := open.turn
+    socket := construct(jsGlobal("WebSocket")(open.line.url, "neon.realtime.v2"))
+    if socket.failed() {
+        open.line.dead = true
+        return
+    }
+    open.socket = socket
+    open.up = true
+    open.line.lost = false
+    open.line.heardAt = now()
+    open.line.pingedAt = 0
+    on := (name: string, handle: (event: JsValue) => void) => {
+        sync(socket.addEventListener(name, jsListener((args: JsValue[]) => { if open.turn == turn { handle(args[0]) } }, () => {})))
+    }
+    on("message", (event: JsValue) => {
+        tell(open, lineHeard(open.line, readJson(event.text("data")), now()))
+        if open.line.lost || open.line.dead { hangUp(open) }
+    })
+    on("close", (_event: JsValue) => { hangUp(open) })
+}
+
+[cfg(target = "ts")]
+func hangUp(open: Open) void {
+    if !open.up { return }
+    open.up = false
+    open.turn = open.turn + 1
+    // One that lasted was not part of a run of failures.
+    open.tries = open.line.ready && now() - open.openAt > 30000 ? 1 : open.tries + 1
+    open.openAt = now() + backoff(open.tries)
+    lineClosed(open.line)
+    sync(open.socket.close())
+}
+
+// Once a second: drops what nobody shows any more, renews what runs out and
+// reconnects what was lost.
+[cfg(target = "ts")]
+func keep() void {
+    current := now()
+    for watch in watches.list {
+        gone := watch.member.seen < current - FORGET
+        match watch.line {
+            open: Open => {
+                if gone || open.line.dead || watch.member.driver != "neon" {
+                    tell(open, leave(open.line, watch.member))
+                    watch.line = null
+                    if !gone { watch.member.driver = "poll" }
+                } else { renew(open, watch, current) }
+            },
+            _ => {},
+        }
+    }
+    watches.list = filter(watches.list, (one: Watch) => one.member.seen >= current - FORGET)
+    for open in watches.lines {
+        if open.line.members.length == 0 || open.line.dead {
+            open.line.members = []
+            hangUp(open)
+        } else if !open.up {
+            if current >= open.openAt {
+                open.openAt = current
+                dial(open)
+            }
+        } else if open.line.pingedAt > 0 && current - open.line.pingedAt > 10000 {
+            hangUp(open)
+        } else if open.line.pingedAt == 0 && current - open.line.heardAt > (open.line.ready ? 20000 : 30000) {
+            open.line.pingedAt = current
+            if open.line.ready { tell(open, [Json { "type": "ping", token: "" + current }]) } else { hangUp(open) }
+        } else { tell(open, lineDue(open.line, current)) }
+    }
+    watches.lines = filter(watches.lines, (one: Open) => one.line.members.length > 0)
+}
+
+// The server checks the permission again each time, so somebody who lost it
+// stops hearing within the minute.
+[cfg(target = "ts")]
+func renew(open: Open, watch: Watch, current: number) void {
+    member := watch.member
+    if member.asking || current < member.askAt || member.expiresAt - 10000 > current { return }
+    member.asking = true
+    spawn (() => {
+        ticket := ticketFor(watch)
+        member.asking = false
+        if ticket.text("driver") == "" {
+            member.askAt = now() + 1000
+            return
+        }
+        if watch.line == null || member.driver != "neon" { return }
+        if !renewed(open.line, member, ticket) {
+            tell(open, leave(open.line, member))
+            watch.line = null
+            // Start over, as a new watch that only counts on.
+            watches.list = filter(watches.list, (one: Watch) => one.key != watch.key)
+            return
+        }
+        if member.liveId != "" { tell(open, [Json { "type": "renew", live_id: member.liveId, authorization: member.capability }]) }
+    })()
+}

@@ -1,0 +1,160 @@
+// Who and what can get into an organization's accounts, and which of that
+// access should be questioned. Providers declare which resources are people,
+// roles or keys, and which fields say so.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { isoFromMillis } from "std/time"
+import { SqlDb } from "std/sql"
+import { contains, toLower, trim } from "std/str"
+import { jsonColumn, secondsOf, timeOrNull } from "./auth"
+import { rowsOrLog } from "./found"
+import { Item, identity, momentOf, orNull, written } from "./inventory"
+import { ownersOf } from "./owners"
+
+const DAY = 86400000
+
+// Yes, no, or null when the provider does not say.
+func yesNo(value: Json) Json {
+    if value.kind() == "boolean" { return value }
+    if value.kind() == "number" { return jsonValue(value.asNum() != 0) }
+    word := value.kind() == "string" ? toLower(trim(value.asText())) : ""
+    if includes(["true", "1", "yes", "enabled", "on"], word) { return jsonValue(true) }
+    return includes(["false", "0", "no", "disabled", "off"], word) ? jsonValue(false) : jsonValue(null)
+}
+
+func isAdmin(item: Item, role: Json) Json {
+    key := role.text("adminIndicatorKey")
+    value := key != "" ? item.fields.get(key) : jsonValue(null)
+    if !value.present() || (value.kind() == "string" && value.asText() == "") { return jsonValue(null) }
+    if !role.get("adminValues").present() { return yesNo(value) }
+    held := toLower(trim(written(value)))
+    for v in role.rows("adminValues") { if toLower(trim(v.asText())) == held { return jsonValue(true) } }
+    return jsonValue(false)
+}
+
+func when(at: number) Json { return at < 0 ? jsonValue(null) : jsonValue(isoFromMillis(at)) }
+
+func principalOf(item: Item, owner: Json, now: number, staleDays: number) Json {
+    role := item.declared.get("principalRole")
+    used := momentOf(item.fields.get(role.text("lastUsedKey") != "" ? role.text("lastUsedKey") : "lastUsedAt"))
+    made := momentOf(item.fields.get(role.text("createdKey") != "" ? role.text("createdKey") : "createdAt"))
+    idle := floor((now - used) / DAY)
+    parent := role.text("parentKey") != "" ? trim(written(item.fields.get(role.text("parentKey")))) : ""
+    return identity(item).merge(Json {
+        role: role.text("role"), lastUsedAt: when(used), daysSinceLastUsed: used < 0 ? jsonValue(null) : jsonValue(idle),
+        activity: used < 0 ? "unknown" : idle >= staleDays ? "stale" : "active",
+        createdAt: when(made), ageDays: made < 0 ? jsonValue(null) : jsonValue(floor((now - made) / DAY)),
+        admin: isAdmin(item, role), mfa: role.text("mfaKey") != "" ? yesNo(item.fields.get(role.text("mfaKey"))) : jsonValue(null),
+        parent: orNull(parent), owner, revokeActionId: orNull(role.text("revokeActionId"))
+    })
+}
+
+func days(n: number) string { return n + " day" + (n == 1 ? "" : "s") }
+
+func findingsAbout(p: Json, staleDays: number, overdue: Json) Json[] {
+    var out: Json[] = []
+    where := p.text("resourceTypeName") + " \"" + p.text("displayName") + "\" in " + p.text("accountName")
+    admin := p.flag("admin")
+    add := (rule: string, title: string, severity: string, reason: string) => {
+        out.push(Json { resourceId: p.get("resourceId"), ruleId: "access-review:" + rule, title, severity, reason, principal: p })
+    }
+    if p.text("activity") == "stale" {
+        add("stale-principal", "Unused for " + staleDays + "+ days", admin ? "high" : "medium", where + " was last used " + days(p.num("daysSinceLastUsed")) + " ago. Standing access nobody exercises is access nobody notices being abused. Revoke it, or record why it has to stay.")
+    }
+    if admin {
+        add("admin-principal", "Administrative or wildcard permissions", "high", where + " holds administrative or wildcard permissions. Confirm it still needs them, and that the people who can use it are the people you would name if asked.")
+    }
+    if overdue.text("label") != "" {
+        late := 0 - overdue.num("daysRemaining")
+        add("key-past-rotation", "Past its rotation budget", late > 180 ? "high" : "medium", where + " is " + days(late) + " past the rotation budget its provider plugin declares (" + overdue.text("label") + "). Rotate it, or shorten the budget if this one is genuinely meant to be long-lived.")
+    }
+    if !p.get("owner").present() {
+        add("no-recorded-owner", "No recorded owner", "low", "Nobody is recorded as owning " + where + ". An access review is only as good as its ability to ask somebody \"do you still need this?\" Record an owner on the resource.")
+    }
+    if p.get("mfa").kind() == "boolean" && !p.flag("mfa") {
+        add("no-mfa", "No multi-factor authentication", admin ? "critical" : "high", where + " signs in without a second factor. A stolen password is the whole account.")
+    }
+    return out
+}
+
+func rank(severity: string) number { return severity == "critical" ? 0 : severity == "high" ? 1 : severity == "medium" ? 2 : 3 }
+
+func order(a: Json, b: Json) number {
+    if rank(a.text("severity")) != rank(b.text("severity")) { return rank(a.text("severity")) - rank(b.text("severity")) }
+    account := compareLabels(a.get("principal").text("accountName"), b.get("principal").text("accountName"))
+    if account != 0 { return account }
+    named := compareLabels(a.get("principal").text("displayName"), b.get("principal").text("displayName"))
+    return named != 0 ? named : compareLabels(a.text("ruleId"), b.text("ruleId"))
+}
+
+// Temporary access that should have ended and has not.
+export func lingering(db: SqlDb, orgId: string, now: number) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(db, "[access review]", "SELECT * FROM jit_access_requests WHERE organization_id = $1 AND status IN ('granting', 'active', 'revoking', 'revoke_failed')", [jsonValue(orgId)]) {
+        ends := secondsOf(row, "grant_expires_at")
+        var kind = ""
+        if row.text("status") == "revoke_failed" {
+            kind = contains(row.text("last_error"), "still reports the grant") ? "still_present" : "revoke_failed"
+        } else if ends > 0 && ends * 1000 + 600000 < now { kind = "overdue" }
+        if kind == "" { continue }
+        out.push(Json {
+            requestId: row.get("id"), kind, accountId: row.get("account_id"), accountName: row.get("account_name"), pluginId: row.get("plugin_id"), scopeName: row.get("scope_name"), roleName: row.get("role_name"),
+            principalName: row.get("principal_name"), userName: row.get("user_name"), grantExpiresAt: timeOrNull(row, "grant_expires_at"), lastError: row.get("last_error"), revokeAttempts: row.get("revoke_attempts")
+        })
+    }
+    return out
+}
+
+// `deadlines` is the org's expiry list; anything judged by age that is past
+// due needs rotating. `dismissals` is keyed by resource, a newline, and rule.
+export func accessReview(db: SqlDb, orgId: string, items: Item[], deadlines: Json, dismissals: Dict<Json>, now: number, staleDays: number) Json {
+    owners := ownersOf(db, orgId)
+    late := dict<Json>()
+    for d in deadlines.rows("items") {
+        if d.text("basis") != "age" || d.num("daysRemaining") >= 0 { continue }
+        if d.num("daysRemaining") < late.getOr(d.text("resourceId"), Json { daysRemaining: 0 }).num("daysRemaining") { late.put(d.text("resourceId"), d) }
+    }
+    var all: Json[] = []
+    for item in items {
+        if item.connected && item.declared.get("principalRole").present() { all.push(principalOf(item, owners.getOr(item.id, jsonValue(null)), now, staleDays)) }
+    }
+    principals := sorted(all, (a: Json, b: Json) => {
+        for key in ["accountName", "resourceTypeName", "displayName"] {
+            by := compareLabels(a.text(key), b.text(key))
+            if by != 0 { return by }
+        }
+        return compareLabels(a.text("resourceId"), b.text("resourceId"))
+    })
+    var open: Json[] = []
+    var accepted: Json[] = []
+    var byRole = Json {}
+    for r in ["user", "group", "role", "service-account", "key", "binding"] { byRole = byRole.set(r, jsonValue(0)) }
+    var unknown = 0
+    for p in principals {
+        byRole = byRole.set(p.text("role"), jsonValue(byRole.num(p.text("role")) + 1))
+        if p.text("activity") == "unknown" { unknown = unknown + 1 }
+        for f in findingsAbout(p, staleDays, late.getOr(p.text("resourceId"), Json {})) {
+            key := f.text("resourceId") + "\n" + f.text("ruleId")
+            if dismissals.has(key) { accepted.push(f.set("dismissal", dismissals.getOr(key, Json {}))) } else { open.push(f) }
+        }
+    }
+    findings := sorted(open, order)
+    dismissed := sorted(accepted, (a: Json, b: Json) => {
+        by := compareLabels(b.get("dismissal").text("dismissedAt"), a.get("dismissal").text("dismissedAt"))
+        return by != 0 ? by : order(a, b)
+    })
+    var counts = Json { critical: 0, high: 0, medium: 0, low: 0 }
+    var byRule = Json {}
+    for r in ["stale-principal", "admin-principal", "key-past-rotation", "no-recorded-owner", "no-mfa"] { byRule = byRule.set("access-review:" + r, jsonValue(0)) }
+    for f in findings {
+        counts = counts.set(f.text("severity"), jsonValue(counts.num(f.text("severity")) + 1))
+        byRule = byRule.set(f.text("ruleId"), jsonValue(byRule.num(f.text("ruleId")) + 1))
+    }
+    return Json {
+        principals: jsonValue(principals), findings: jsonValue(findings), totalCount: findings.length, counts, byRule, byRole,
+        dismissed: jsonValue(dismissed), dismissedCount: dismissed.length, unknownActivityCount: unknown, staleDays, generatedAt: isoFromMillis(now),
+        jitGrantIssues: jsonValue(lingering(db, orgId, now))
+    }
+}

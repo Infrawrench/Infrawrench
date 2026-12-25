@@ -1,0 +1,84 @@
+import { sleep } from "std/time"
+import { jsonSet, jsonQuote, jsonField, jsonStrings, jsonArrayItems } from "std/json"
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { hasChoice, setText } from "../services/form"
+import { inputClass } from "../migration/Common"
+import { orgRequest } from "../organization"
+import { MultiSelect } from "../MultiSelect"
+
+func tagOptions(choices: string, chosen: string) string[] {
+    var rows: string[] = []
+    seen := jsonArrayItems(choices)
+    for id in jsonStrings(choices) { rows.push("{\"id\":" + jsonQuote(id) + ",\"label\":" + jsonQuote(id) + "}") }
+    for id in jsonStrings(chosen) {
+        if !hasChoice(seen,id) { rows.push("{\"id\":" + jsonQuote(id) + ",\"label\":" + jsonQuote(id) + "}") }
+    }
+    return rows
+}
+
+export func TagCondition(org: string, token: string, instance: string, id: string, tag: string, options: string,
+    expanded: bool, expand: (open: bool) => void, edit: (next: string) => void) {
+    var loaded = ""
+    var data = ""
+    key := jsonField(tag,"key")
+    op := jsonField(tag,"op")
+    source := jsonField(tag,"source")
+    needsValues := op == "in" || op == "not_in"
+    values := jsonField(tag,"values")
+    keys := jsonStrings(jsonField(options,source == "tag" ? "tagKeys" : "virtualTagKeys"))
+    path := "/resource-reports/tag-values?source=" + encodeUrlComponent(source) + "&key=" + encodeUrlComponent(trim(key))
+    scope := needsValues && trim(key) != "" ? instance + id + path : ""
+    if scope != loaded {
+        loaded = scope
+        data = ""
+        if scope != "" {
+            oid := org
+            tok := token
+            current := scope
+            spawn (() => {
+                sleep(250)
+                if loaded != current { return }
+                response := orgRequest(oid,tok,"GET",path,"")
+                if loaded == current { data = response }
+            })()
+        }
+    }
+    issue := jsonField(data,"error")
+    choices := tagOptions(jsonField(data,"values"),values)
+    return (
+        <div class="flex flex-col rounded-lg border border-border p-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <select id={id + "-source"} class={inputClass() + " w-[108px]"} ariaLabel="Tag source" value={source}
+                    onChange={(v: string) => {
+                        expand(false)
+                        edit(jsonSet(setText(setText(tag,"source",v),"key",""),"values","[]"))
+                    }}>
+                    <option value="tag">Tag</option>
+                    {jsonStrings(jsonField(options,"virtualTagKeys")).length > 0 || source == "virtual_tag" ? (<option value="virtual_tag">Virtual tag</option>) : null}
+                </select>
+                <input id={id + "-key"} class={inputClass() + " w-48"} ariaLabel="Tag key" value={key} placeholder="Key" suggestions={keys}
+                    onInput={(v: string) => { expand(false); edit(jsonSet(setText(tag,"key",v),"values","[]")) }} />
+                <select id={id + "-op"} ariaLabel="Condition" class={inputClass() + " w-[104px]"} value={op}
+                    onChange={(v: string) => {
+                        expand(false)
+                        edit(jsonSet(setText(tag,"op",v),"values",v == "in" || v == "not_in" ? values : "[]"))
+                    }}>
+                    <option value="in">is any of</option>
+                    <option value="not_in">is none of</option>
+                    <option value="exists">is set</option>
+                    <option value="missing">is not set</option>
+                </select>
+                <div class="flex-1" />
+                <button class="text-xs text-on-surface-faint hover:text-danger" onClick={() => { expand(false); edit("") }}>Remove</button>
+            </div>
+            {needsValues ? (
+                <div class="flex flex-col mt-2">
+                    <MultiSelect id={id + "-values"} label="Values" hint="Pick values" options={choices} value={values} expanded={expanded} expand={expand}
+                        status={issue != "" ? issue : data == "" ? "Loading values…" : "No values seen for this key yet."}
+                        change={(next: string) => { edit(jsonSet(tag,"values",next)) }} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

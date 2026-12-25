@@ -1,0 +1,245 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, replace } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes, dict } from "std/collections"
+import { vultrGet, vultrAll, trailingId } from "./api"
+import { planSizeOption } from "./catalog"
+import { imageOptions, instancePolicyOptions } from "./create"
+
+func stash(resource: Json, values: Json) Json {
+    var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    for k in values.keys() {
+        val := values.get(k)
+        if val.present() && val.kind() != "null" {
+            outputs = outputs.set("__" + k + "__", jsonValue(val.encode()))
+        }
+    }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+export func enrichDetail(cfg: Json, http: HttpHostServices, getPlans: () => Json, resource: Json) Json {
+    id := trailingId(resource.text("id"))
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "instance" {
+        region := fields.text("region")
+        upgradesRes := vultrGet(cfg, http, "/instances/" + id + "/upgrades", Json {})
+        plansRes := getPlans()
+        backupsRes := vultrAll(cfg, http, "/backups", "backups", Json { instance_id: id })
+        snapsRes := vultrAll(cfg, http, "/snapshots", "snapshots", Json {})
+        schedRes := vultrGet(cfg, http, "/instances/" + id + "/backup-schedule", Json {})
+        vpcsRes := vultrAll(cfg, http, "/instances/" + id + "/vpcs", "vpcs", Json {})
+        allVpcsRes := vultrAll(cfg, http, "/vpcs", "vpcs", Json {})
+        images := imageOptions(cfg, http)
+
+        var upgradePlanIds: string[] = []
+        if upgradesRes.flag("ok") {
+            up := upgradesRes.get("body").get("upgrades")
+            if up.kind() == "object" {
+                for pid in up.rows("plans") {
+                    if pid.asText() != "" { upgradePlanIds.push(pid.asText()) }
+                }
+            }
+        }
+        var resizeOptions: Json[] = []
+        if plansRes.flag("ok") {
+            for p in plansRes.rows("plans") {
+                if includes(upgradePlanIds, p.text("id")) {
+                    resizeOptions.push(planSizeOption(p, region))
+                }
+            }
+        }
+
+        vpcNames := dict<string>()
+        var regionVpcs: Json[] = []
+        if allVpcsRes.flag("ok") {
+            for v in allVpcsRes.rows("items") {
+                vid := v.text("id")
+                vname := v.text("description") != "" ? v.text("description") : vid
+                vpcNames.put(vid, vname)
+                if v.text("region") == region {
+                    regionVpcs.push(Json { id: vid, label: vname })
+                }
+            }
+        }
+
+        var backups: Json[] = []
+        if backupsRes.flag("ok") {
+            for b in backupsRes.rows("items") {
+                bid := b.text("id")
+                desc := b.text("description") != "" ? b.text("description") : bid
+                dt := replace(substring(b.text("date_created"), 0, 16), "T", " ")
+                backups.push(Json { id: bid, label: desc + " (" + dt + ")" })
+            }
+        }
+
+        var snapshots: Json[] = []
+        if snapsRes.flag("ok") {
+            for s in snapsRes.rows("items") {
+                if s.text("status") != "complete" { continue }
+                sid := s.text("id")
+                snapshots.push(Json { id: sid, label: s.text("description") != "" ? s.text("description") : sid })
+            }
+        }
+
+        var stashed = Json {
+            resizePlans: resizeOptions,
+            backups,
+            snapshots,
+            regionVpcs,
+            images
+        }
+        if schedRes.flag("ok") {
+            bs := schedRes.get("body").get("backup_schedule")
+            if bs.present() && bs.kind() != "null" {
+                stashed = stashed.set("backupSchedule", bs)
+            }
+        }
+        if vpcsRes.flag("ok") {
+            var instVpcs: Json[] = []
+            for v in vpcsRes.rows("items") {
+                vid := v.text("id")
+                instVpcs.push(Json {
+                    id: vid,
+                    name: vpcNames.getOr(vid, vid),
+                    ip: v.text("ip_address")
+                })
+            }
+            stashed = stashed.set("vpcs", jsonValue(instVpcs))
+        }
+        return stash(resource, stashed)
+    }
+
+    if rtId == "firewall-group" {
+        rulesRes := vultrAll(cfg, http, "/firewalls/" + id + "/rules", "firewall_rules", Json {})
+        if rulesRes.flag("ok") {
+            return stash(resource, Json { rules: rulesRes.get("items") })
+        }
+        return resource
+    }
+
+    if rtId == "load-balancer" {
+        lbRes := vultrGet(cfg, http, "/load-balancers/" + id, Json {})
+        instances := instancePolicyOptions(cfg, http)
+        var stashed = Json { instanceOptions: instances }
+        if lbRes.flag("ok") {
+            lb := lbRes.get("body").get("load_balancer")
+            if lb.present() && lb.kind() != "null" {
+                stashed = stashed.set("lb", lb)
+            }
+        }
+        return stash(resource, stashed)
+    }
+
+    if rtId == "kubernetes-cluster" {
+        clusterRes := vultrGet(cfg, http, "/kubernetes/clusters/" + id, Json {})
+        upgradesRes := vultrGet(cfg, http, "/kubernetes/clusters/" + id + "/available-upgrades", Json {})
+        var stashed = Json {
+            upgrades: upgradesRes.flag("ok") ? upgradesRes.get("body").rows("available_upgrades") : []
+        }
+        if clusterRes.flag("ok") {
+            vke := clusterRes.get("body").get("vke_cluster")
+            if vke.kind() == "object" && vke.get("node_pools").kind() == "array" {
+                stashed = stashed.set("nodePools", vke.get("node_pools"))
+            }
+        }
+        return stash(resource, stashed)
+    }
+
+    if rtId == "node-pool" {
+        slash := indexOf(id, "/")
+        if slash < 0 { return resource }
+        clusterId := substring(id, 0, slash)
+        poolId := substring(id, slash + 1, len(id))
+        poolRes := vultrGet(cfg, http, "/kubernetes/clusters/" + clusterId + "/node-pools/" + poolId, Json {})
+        if poolRes.flag("ok") {
+            np := poolRes.get("body").get("node_pool")
+            if np.kind() == "object" && np.get("nodes").kind() == "array" {
+                return stash(resource, Json { nodes: np.get("nodes") })
+            }
+        }
+        return resource
+    }
+
+    if rtId == "database" {
+        versRes := vultrGet(cfg, http, "/databases/" + id + "/version-upgrade", Json {})
+        usageRes := vultrGet(cfg, http, "/databases/" + id + "/usage", Json {})
+        backupsRes := vultrGet(cfg, http, "/databases/" + id + "/backups", Json {})
+        plansRes := vultrAll(cfg, http, "/databases/plans", "plans", Json { engine: fields.text("engine") })
+
+        var plans: Json[] = []
+        if plansRes.flag("ok") {
+            for p in plansRes.rows("items") {
+                pid := p.text("id")
+                nodes := p.get("number_of_nodes").kind() == "number" ? p.num("number_of_nodes") : 1
+                var opt = Json {
+                    id: pid,
+                    label: pid,
+                    vcpus: p.num("vcpu_count"),
+                    memoryMb: p.num("ram"),
+                    diskGb: p.num("disk"),
+                    category: "" + nodes + " node(s)"
+                }
+                if p.get("monthly_cost").kind() == "number" {
+                    opt = opt.set("priceMonthly", p.get("monthly_cost"))
+                }
+                plans.push(opt)
+            }
+        }
+
+        var stashed = Json {
+            versions: versRes.flag("ok") ? versRes.get("body").rows("available_versions") : [],
+            plans
+        }
+        if usageRes.flag("ok") {
+            u := usageRes.get("body").get("usage")
+            if u.present() && u.kind() != "null" { stashed = stashed.set("usage", u) }
+        }
+        if backupsRes.flag("ok") {
+            stashed = stashed.set("backups", backupsRes.get("body"))
+        }
+        return stash(resource, stashed)
+    }
+
+    if rtId == "vpc" {
+        attRes := vultrAll(cfg, http, "/vpcs/" + id + "/attachments", "attachments", Json {})
+        if attRes.flag("ok") {
+            return stash(resource, Json { attachments: attRes.get("items") })
+        }
+        return resource
+    }
+
+    if rtId == "domain" {
+        soaRes := vultrGet(cfg, http, "/domains/" + encodeUrlComponent(id) + "/soa", Json {})
+        if !soaRes.flag("ok") { return resource }
+        soa := soaRes.get("body").get("dns_soa")
+        if soa.kind() != "object" { return resource }
+        nextFields := fields
+            .set("soaPrimary", jsonValue(soa.text("nsprimary")))
+            .set("soaEmail", jsonValue(soa.text("email")))
+        return resource.set("fields", nextFields)
+    }
+
+    if rtId == "invoice" {
+        itemsRes := vultrAll(cfg, http, "/billing/invoices/" + id + "/items", "invoice_items", Json {})
+        if itemsRes.flag("ok") {
+            return stash(resource, Json { items: itemsRes.get("items") })
+        }
+        return resource
+    }
+
+    if rtId == "account" {
+        pendingRes := vultrGet(cfg, http, "/billing/pending-charges", Json {})
+        if pendingRes.flag("ok") {
+            pc := pendingRes.get("body").get("pending_charges")
+            if pc.present() && pc.kind() != "null" {
+                return stash(resource, Json { pending: pc })
+            }
+        }
+        return resource
+    }
+
+    return resource
+}

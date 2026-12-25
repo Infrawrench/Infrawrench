@@ -1,0 +1,1115 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, indexOf, stripSuffix
+} from "std/str"
+import { ceil, log, pow, finite } from "std/math"
+import { findMatches } from "std/regex"
+import { dict, Dict, unique } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import {
+    listerGet, gcpPaginate, gcpPaginateAggregated,
+    makeResourceId, nowIso, lastSegment, joinRefs,
+    isApiDisabledRes, isPermissionRefusalRes, isWholeTypeRefusalRes, isParentGoneRes,
+    parseNumOr, stripZoneLetter
+} from "./api"
+import { certificateKeyAlgorithm } from "./x509"
+
+func subnetRef(selfLink: string) string {
+    m := findMatches("/regions/([^/]+)/subnetworks/([^/?]+)", "", selfLink).list()
+    if m.length > 0 && m[0].list().length >= 3 {
+        return m[0].list()[1].asText() + "/" + m[0].list()[2].asText()
+    }
+    return ""
+}
+
+func groupManagerKey(url: string) string {
+    m := findMatches("/((?:zones|regions)/[^/]+/instanceGroupManagers/[^/?]+)", "", url).list()
+    if m.length > 0 && m[0].list().length >= 2 {
+        return m[0].list()[1].asText()
+    }
+    return ""
+}
+
+func locationOfFullName(fullName: string) string {
+    parts := split(fullName, "/locations/")
+    if parts.length < 2 { return "" }
+    sub := split(parts[1], "/")
+    return sub.length > 0 ? sub[0] : ""
+}
+
+func caKeySpecAlgorithm(specAlg: string) string {
+    if specAlg == "RSA_PSS_2048_SHA256" || specAlg == "RSA_PKCS1_2048_SHA256" { return "RSA-2048" }
+    if specAlg == "RSA_PSS_3072_SHA256" || specAlg == "RSA_PKCS1_3072_SHA256" { return "RSA-3072" }
+    if specAlg == "RSA_PSS_4096_SHA256" || specAlg == "RSA_PKCS1_4096_SHA256" { return "RSA-4096" }
+    if specAlg == "EC_P256_SHA256" { return "ECDSA-P256" }
+    if specAlg == "EC_P384_SHA384" { return "ECDSA-P384" }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+export func listGcpProjects(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "gcp-project", "https://cloudresourcemanager.googleapis.com/v1/projects", "projects", Json { filter: "lifecycleState:ACTIVE" })
+    var items: Json[] = []
+    if res.flag("ok") {
+        items = res.rows("items")
+    } else if res.num("status") == 403 {
+        items = [Json { projectId: p, name: p, projectNumber: "", lifecycleState: "ACTIVE" }]
+    } else {
+        return res
+    }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for proj in items {
+        lc := proj.text("lifecycleState") != "" ? proj.text("lifecycleState") : "ACTIVE"
+        if lc != "ACTIVE" { continue }
+        pid := proj.text("projectId")
+        name := proj.text("name") != "" ? proj.text("name") : pid
+        out.push(Json {
+            id: makeResourceId(accountId, "gcp-project", pid),
+            pluginId: "gcp",
+            resourceTypeId: "gcp-project",
+            accountId,
+            displayName: name,
+            fields: Json {
+                projectId: pid,
+                name,
+                projectNumber: proj.text("projectNumber"),
+                state: lc
+            },
+            resolvedOutputs: Json { projectId: pid },
+            secretStates: [],
+            externalId: pid,
+            createdAt: proj.text("createTime") != "" ? proj.text("createTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Compute Engine: Instances, Disks, GKE, Instance Templates, Instance Groups, Health Checks, Backend Services, Forwarding Rules
+// ---------------------------------------------------------------------------
+
+export func listGceInstances(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "gce-instance", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/instances", "instances")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for inst in res.rows("items") {
+        name := inst.text("name")
+        numericId := inst.text("id")
+        zone := lastSegment(inst.text("zone"))
+        machineType := lastSegment(inst.text("machineType"))
+        status := inst.text("status")
+        nets := inst.rows("networkInterfaces")
+        var externalIp = ""
+        var internalIp = ""
+        if nets.length > 0 {
+            internalIp = nets[0].text("networkIP")
+            ac := nets[0].rows("accessConfigs")
+            if ac.length > 0 { externalIp = ac[0].text("natIP") }
+        }
+        var netNames: string[] = []
+        var subNames: string[] = []
+        for n in nets {
+            netNames.push(lastSegment(n.text("network")))
+            subNames.push(subnetRef(n.text("subnetwork")))
+        }
+        var saEmails: string[] = []
+        for sa in inst.rows("serviceAccounts") {
+            saEmails.push(sa.text("email"))
+        }
+        var sshUsername = ""
+        for m in inst.get("metadata").rows("items") {
+            if m.text("key") == "ssh-keys" {
+                val := m.text("value")
+                if val != "" {
+                    firstLine := split(val, "\n")[0]
+                    cIdx := indexOf(firstLine, ":")
+                    if cIdx > 0 { sshUsername = substring(firstLine, 0, cIdx) }
+                }
+            }
+        }
+        extId := p + "/" + zone + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "gce-instance", extId),
+            pluginId: "gcp",
+            resourceTypeId: "gce-instance",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                numericId,
+                zone,
+                machineType,
+                status,
+                sshUsername,
+                networkName: joinRefs(netNames),
+                subnetwork: joinRefs(subNames),
+                serviceAccounts: joinRefs(saEmails)
+            },
+            resolvedOutputs: Json { externalIp, internalIp },
+            secretStates: [],
+            externalId: extId,
+            createdAt: inst.text("creationTimestamp") != "" ? inst.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listGceDisks(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "gce-disk", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/disks", "disks")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for disk in res.rows("items") {
+        name := disk.text("name")
+        zone := lastSegment(disk.text("zone"))
+        dType := lastSegment(disk.text("type"))
+        var users: string[] = []
+        for u in disk.rows("users") { users.push(lastSegment(u.asText())) }
+        extId := p + "/" + zone + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "gce-disk", extId),
+            pluginId: "gcp",
+            resourceTypeId: "gce-disk",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                zone,
+                sizeGb: parseNumOr(disk.text("sizeGb"), disk.get("sizeGb").kind() == "number" ? disk.num("sizeGb") : 0),
+                "type": dType,
+                status: disk.text("status"),
+                attachedTo: join(users, ",")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: disk.text("creationTimestamp") != "" ? disk.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func gkeAutoscalerMaxNodes(cluster: Json) Json {
+    if cluster.get("autopilot").flag("enabled") { return jsonValue(null) }
+    if cluster.get("autoscaling").flag("enableNodeAutoprovisioning") { return jsonValue(null) }
+    pools := cluster.rows("nodePools")
+    if pools.length == 0 { return jsonValue(null) }
+    clusterZones := cluster.rows("locations").length
+    var total = 0
+    for pool in pools {
+        auto := pool.get("autoscaling")
+        if !auto.flag("enabled") { return jsonValue(null) }
+        if auto.get("totalMaxNodeCount").present() {
+            pm := auto.get("totalMaxNodeCount").kind() == "number" ? auto.num("totalMaxNodeCount") : parseNumOr(auto.text("totalMaxNodeCount"), -1)
+            if !finite(pm) || pm < 0 { return jsonValue(null) }
+            total = total + pm
+            continue
+        }
+        perZone := auto.get("maxNodeCount").kind() == "number" ? auto.num("maxNodeCount") : parseNumOr(auto.text("maxNodeCount"), 0)
+        if !finite(perZone) { return jsonValue(null) }
+        pZones := pool.rows("locations").length
+        zones := pZones > 0 ? pZones : (clusterZones > 0 ? clusterZones : 1)
+        total = total + perZone * zones
+    }
+    return total > 0 ? jsonValue(total) : jsonValue(null)
+}
+
+export func listGkeClusters(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := listerGet(ctx, httpService, accountId, "gke-cluster", "https://container.googleapis.com/v1/projects/" + p + "/locations/-/clusters")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for c in res.get("data").rows("clusters") {
+        name := c.text("name")
+        location := c.text("location")
+        pools := c.rows("nodePools")
+        firstPool := pools.length > 0 ? pools[0] : Json {}
+        nodeCfg := firstPool.get("config")
+        nodeCount := firstPool.get("initialNodeCount").kind() == "number" ? firstPool.num("initialNodeCount") : 0
+        networkName := c.text("network")
+        subnetName := c.text("subnetwork")
+        subnetwork := subnetName != "" ? stripZoneLetter(location) + "/" + subnetName : ""
+        serviceAccount := nodeCfg.text("serviceAccount")
+        maxNodes := gkeAutoscalerMaxNodes(c)
+
+        var fields = Json {
+            name,
+            location,
+            version: c.text("currentMasterVersion"),
+            releaseChannel: c.get("releaseChannel").text("channel"),
+            machineType: nodeCfg.text("machineType"),
+            diskSizeGb: nodeCfg.get("diskSizeGb").kind() == "number" ? nodeCfg.num("diskSizeGb") : 0,
+            nodeCount,
+            status: c.text("status"),
+            networkName,
+            subnetwork,
+            serviceAccount
+        }
+        if maxNodes.kind() == "number" {
+            fields = fields.set("maxNodeCount", maxNodes)
+        }
+        out.push(Json {
+            id: makeResourceId(accountId, "gke-cluster", p + "/" + location + "/" + name),
+            pluginId: "gcp",
+            resourceTypeId: "gke-cluster",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json { clusterEndpoint: c.text("endpoint") },
+            secretStates: [],
+            externalId: name,
+            createdAt: c.text("createTime") != "" ? c.text("createTime") : tsNow,
+            updatedAt: c.text("updateTime") != "" ? c.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listInstanceTemplates(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "instance-template", "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/instanceTemplates", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for tpl in res.rows("items") {
+        name := tpl.text("name")
+        selfLink := tpl.text("selfLink")
+        props := tpl.get("properties")
+        disks := props.rows("disks")
+        var bootDisk = disks.length > 0 ? disks[0] : Json {}
+        for d in disks {
+            if d.flag("boot") { bootDisk = d; break }
+        }
+        bootParams := bootDisk.get("initializeParams")
+        out.push(Json {
+            id: makeResourceId(accountId, "instance-template", name),
+            pluginId: "gcp",
+            resourceTypeId: "instance-template",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                machineType: props.text("machineType"),
+                sourceImage: lastSegment(bootParams.text("sourceImage")),
+                diskSizeGb: parseNumOr(bootParams.text("diskSizeGb"), bootParams.get("diskSizeGb").kind() == "number" ? bootParams.num("diskSizeGb") : 0),
+                description: tpl.text("description")
+            },
+            resolvedOutputs: Json { selfLink },
+            secretStates: [],
+            externalId: name,
+            createdAt: tpl.text("creationTimestamp") != "" ? tpl.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listInstanceGroups(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "instance-group", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/instanceGroupManagers", "instanceGroupManagers")
+    if !res.flag("ok") { return res }
+
+    var maxReplicas: Dict<number> = dict<number>()
+    autoRes := gcpPaginateAggregated(ctx, httpService, accountId, "instance-group", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/autoscalers", "autoscalers")
+    if autoRes.flag("ok") {
+        for a in autoRes.rows("items") {
+            policy := a.get("autoscalingPolicy")
+            if policy.text("mode") == "OFF" { continue }
+            maxN := policy.get("maxNumReplicas").kind() == "number" ? policy.num("maxNumReplicas") : parseNumOr(policy.text("maxNumReplicas"), 0)
+            key := groupManagerKey(a.text("target"))
+            if key != "" && finite(maxN) && maxN > 0 {
+                maxReplicas.put(key, maxN)
+            }
+        }
+    }
+
+    var out: Json[] = []
+    tsNow := nowIso()
+    for igm in res.rows("items") {
+        name := igm.text("name")
+        zone := lastSegment(igm.text("zone"))
+        region := lastSegment(igm.text("region"))
+        instTpl := lastSegment(igm.text("instanceTemplate"))
+        igmStatus := igm.get("status")
+        hasStatus := igmStatus.kind() == "object"
+        stStr := hasStatus ? (igmStatus.flag("isStable") ? "RUNNING" : "UPDATING") : ""
+        selfLink := igm.text("instanceGroup") != "" ? igm.text("instanceGroup") : igm.text("selfLink")
+        gmKey := zone != "" ? "zones/" + zone + "/instanceGroupManagers/" + name : "regions/" + region + "/instanceGroupManagers/" + name
+        targetSize := igm.get("targetSize").kind() == "number" ? igm.num("targetSize") : 0
+        var fields = Json {
+            name,
+            zone,
+            region,
+            size: targetSize,
+            isManaged: true,
+            targetSize,
+            instanceTemplate: instTpl,
+            status: stStr
+        }
+        if maxReplicas.has(gmKey) {
+            fields = fields.set("autoscalerMaxSize", jsonValue(maxReplicas.getOr(gmKey, 0)))
+        }
+        extId := (zone != "" ? zone : region) + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "instance-group", extId),
+            pluginId: "gcp",
+            resourceTypeId: "instance-group",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: selfLink != "" ? Json { selfLink } : Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: igm.text("creationTimestamp") != "" ? igm.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listHealthChecks(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "health-check", "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/healthChecks", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for hc in res.rows("items") {
+        name := hc.text("name")
+        var hcType = "TCP"
+        var port = 0
+        if hc.get("httpHealthCheck").kind() == "object" {
+            hcType = "HTTP"
+            pObj := hc.get("httpHealthCheck")
+            port = pObj.get("port").kind() == "number" ? pObj.num("port") : 80
+        } else if hc.get("httpsHealthCheck").kind() == "object" {
+            hcType = "HTTPS"
+            pObj := hc.get("httpsHealthCheck")
+            port = pObj.get("port").kind() == "number" ? pObj.num("port") : 443
+        } else if hc.get("tcpHealthCheck").kind() == "object" {
+            hcType = "TCP"
+            pObj := hc.get("tcpHealthCheck")
+            port = pObj.get("port").kind() == "number" ? pObj.num("port") : 0
+        }
+        selfLink := hc.text("selfLink")
+        out.push(Json {
+            id: makeResourceId(accountId, "health-check", name),
+            pluginId: "gcp",
+            resourceTypeId: "health-check",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                "type": hcType,
+                port,
+                checkIntervalSec: hc.get("checkIntervalSec").kind() == "number" ? hc.num("checkIntervalSec") : 5,
+                timeoutSec: hc.get("timeoutSec").kind() == "number" ? hc.num("timeoutSec") : 5,
+                healthyThreshold: hc.get("healthyThreshold").kind() == "number" ? hc.num("healthyThreshold") : 2,
+                unhealthyThreshold: hc.get("unhealthyThreshold").kind() == "number" ? hc.num("unhealthyThreshold") : 2
+            },
+            resolvedOutputs: selfLink != "" ? Json { selfLink } : Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: hc.text("creationTimestamp") != "" ? hc.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listBackendServices(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "backend-service", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/backendServices", "backendServices")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for bs in res.rows("items") {
+        name := bs.text("name")
+        backends := bs.rows("backends")
+        hcs := bs.rows("healthChecks")
+        draining := bs.get("connectionDraining")
+        selfLink := bs.text("selfLink")
+        region := lastSegment(bs.text("region"))
+        extId := (region != "" ? region : "global") + "/" + name
+        var hcNames: string[] = []
+        for h in hcs { hcNames.push(lastSegment(h.asText())) }
+        var bgNames: string[] = []
+        for b in backends { bgNames.push(lastSegment(b.text("group"))) }
+        out.push(Json {
+            id: makeResourceId(accountId, "backend-service", extId),
+            pluginId: "gcp",
+            resourceTypeId: "backend-service",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                description: bs.text("description"),
+                protocol: bs.text("protocol"),
+                port: bs.get("port").kind() == "number" ? bs.num("port") : 0,
+                portName: bs.text("portName"),
+                loadBalancingScheme: bs.text("loadBalancingScheme"),
+                timeoutSec: bs.get("timeoutSec").kind() == "number" ? bs.num("timeoutSec") : 0,
+                connectionDrainingTimeoutSec: draining.get("drainingTimeoutSec").kind() == "number" ? draining.num("drainingTimeoutSec") : 0,
+                healthCheckCount: hcs.length,
+                healthCheckNames: joinRefs(hcNames),
+                backendCount: backends.length,
+                backendGroups: joinRefs(bgNames),
+                enableCDN: bs.flag("enableCDN"),
+                sessionAffinity: bs.text("sessionAffinity") != "" ? bs.text("sessionAffinity") : "NONE"
+            },
+            resolvedOutputs: selfLink != "" ? Json { selfLink } : Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: bs.text("creationTimestamp") != "" ? bs.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listForwardingRules(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "forwarding-rule", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/forwardingRules", "forwardingRules")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for fr in res.rows("items") {
+        name := fr.text("name")
+        reg := lastSegment(fr.text("region"))
+        region := reg != "" ? reg : "global"
+        ipAddress := fr.text("IPAddress")
+        extId := region + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "forwarding-rule", extId),
+            pluginId: "gcp",
+            resourceTypeId: "forwarding-rule",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                IPAddress: ipAddress,
+                IPProtocol: fr.text("IPProtocol"),
+                portRange: fr.text("portRange"),
+                target: lastSegment(fr.text("target")),
+                loadBalancingScheme: fr.text("loadBalancingScheme"),
+                networkTier: fr.text("networkTier")
+            },
+            resolvedOutputs: Json { IPAddress: ipAddress },
+            secretStates: [],
+            externalId: extId,
+            createdAt: fr.text("creationTimestamp") != "" ? fr.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Networking: VPC, Firewall, Subnet, Static IP, Router, NAT, SSL Certificates
+// ---------------------------------------------------------------------------
+
+export func listVpcNetworks(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "vpc-network", "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/networks", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for net in res.rows("items") {
+        name := net.text("name")
+        selfLink := net.text("selfLink") != "" ? net.text("selfLink") : "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/networks/" + name
+        extId := p + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "vpc-network", extId),
+            pluginId: "gcp",
+            resourceTypeId: "vpc-network",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                description: net.text("description"),
+                autoCreateSubnetworks: net.flag("autoCreateSubnetworks"),
+                mtu: net.get("mtu").kind() == "number" ? net.num("mtu") : 1460,
+                subnetCount: net.rows("subnetworks").length
+            },
+            resolvedOutputs: Json { selfLink },
+            secretStates: [],
+            externalId: extId,
+            createdAt: net.text("creationTimestamp") != "" ? net.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func formatFirewallRules(items: Json[]) string {
+    var parts: string[] = []
+    for item in items {
+        proto := item.text("IPProtocol")
+        var ports: string[] = []
+        for p in item.rows("ports") { ports.push(p.asText()) }
+        parts.push(ports.length > 0 ? proto + ":" + join(ports, ",") : proto)
+    }
+    return join(parts, "; ")
+}
+
+export func listFirewallRules(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "firewall-rule", "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/firewalls", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for fw in res.rows("items") {
+        name := fw.text("name")
+        var srcs: string[] = []
+        for s in fw.rows("sourceRanges") { srcs.push(s.asText()) }
+        var dsts: string[] = []
+        for d in fw.rows("destinationRanges") { dsts.push(d.asText()) }
+        allowed := formatFirewallRules(fw.rows("allowed"))
+        denied := formatFirewallRules(fw.rows("denied"))
+        action := allowed != "" ? "ALLOW" : (denied != "" ? "DENY" : "")
+        out.push(Json {
+            id: makeResourceId(accountId, "firewall-rule", name),
+            pluginId: "gcp",
+            resourceTypeId: "firewall-rule",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                network: lastSegment(fw.text("network")),
+                direction: fw.text("direction"),
+                priority: fw.get("priority").kind() == "number" ? fw.num("priority") : 1000,
+                action,
+                sourceRanges: join(srcs, ", "),
+                destinationRanges: join(dsts, ", "),
+                allowed,
+                denied,
+                disabled: fw.flag("disabled")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: fw.text("creationTimestamp") != "" ? fw.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSubnets(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "subnet", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/subnetworks", "subnetworks")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for sub in res.rows("items") {
+        name := sub.text("name")
+        region := lastSegment(sub.text("region"))
+        extId := region + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "subnet", extId),
+            pluginId: "gcp",
+            resourceTypeId: "subnet",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                network: lastSegment(sub.text("network")),
+                ipCidrRange: sub.text("ipCidrRange"),
+                gatewayAddress: sub.text("gatewayAddress"),
+                privateIpGoogleAccess: sub.flag("privateIpGoogleAccess"),
+                purpose: sub.text("purpose") != "" ? sub.text("purpose") : "PRIVATE",
+                stackType: sub.text("stackType")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: extId,
+            createdAt: sub.text("creationTimestamp") != "" ? sub.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listStaticIps(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "static-ip", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/addresses", "addresses")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for addr in res.rows("items") {
+        name := addr.text("name")
+        region := lastSegment(addr.text("region"))
+        address := addr.text("address")
+        extId := region + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "static-ip", extId),
+            pluginId: "gcp",
+            resourceTypeId: "static-ip",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                address,
+                addressType: addr.text("addressType"),
+                status: addr.text("status"),
+                networkTier: addr.text("networkTier"),
+                ipVersion: addr.text("ipVersion") != "" ? addr.text("ipVersion") : "IPV4"
+            },
+            resolvedOutputs: Json { address },
+            secretStates: [],
+            externalId: extId,
+            createdAt: addr.text("creationTimestamp") != "" ? addr.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudRouters(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "cloud-router", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/routers", "routers")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for router in res.rows("items") {
+        name := router.text("name")
+        region := lastSegment(router.text("region"))
+        selfLink := router.text("selfLink") != "" ? router.text("selfLink") : "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/routers/" + name
+        bgp := router.get("bgp")
+        extId := region + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "cloud-router", extId),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-router",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                network: lastSegment(router.text("network")),
+                bgpAsn: bgp.get("asn").kind() == "number" ? bgp.num("asn") : 0,
+                natCount: router.rows("nats").length
+            },
+            resolvedOutputs: Json { selfLink },
+            secretStates: [],
+            externalId: extId,
+            createdAt: router.text("creationTimestamp") != "" ? router.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func natPortsPerVm(nat: Json) number {
+    if nat.flag("enableDynamicPortAllocation") {
+        mx := nat.get("maxPortsPerVm").kind() == "number" ? nat.num("maxPortsPerVm") : parseNumOr(nat.text("maxPortsPerVm"), 0)
+        return finite(mx) && mx > 0 ? mx : 65536
+    }
+    mn := nat.get("minPortsPerVm").kind() == "number" ? nat.num("minPortsPerVm") : parseNumOr(nat.text("minPortsPerVm"), 0)
+    if !finite(mn) || mn <= 0 { return 64 }
+    return pow(2, ceil(log(mn) / log(2)))
+}
+
+export func listCloudNats(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "cloud-nat", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/routers", "routers")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for router in res.rows("items") {
+        routerName := router.text("name")
+        region := lastSegment(router.text("region"))
+        for nat in router.rows("nats") {
+            natName := nat.text("name")
+            extId := region + "/" + routerName + "/" + natName
+            out.push(Json {
+                id: makeResourceId(accountId, "cloud-nat", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-nat",
+                accountId,
+                displayName: natName,
+                fields: Json {
+                    name: natName,
+                    region,
+                    router: routerName,
+                    natIpAllocateOption: nat.text("natIpAllocateOption"),
+                    sourceSubnetworkIpRangesToNat: nat.text("sourceSubnetworkIpRangesToNat"),
+                    portsPerVm: natPortsPerVm(nat),
+                    status: "ACTIVE"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSslCertificates(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "ssl-certificate", "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/sslCertificates", "items", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for cert in res.rows("items") {
+        name := cert.text("name")
+        managed := cert.get("managed")
+        var domains: string[] = []
+        for d in managed.rows("domains") { domains.push(d.asText()) }
+        status := managed.text("status") != "" ? managed.text("status") : "ACTIVE"
+        out.push(Json {
+            id: makeResourceId(accountId, "ssl-certificate", name),
+            pluginId: "gcp",
+            resourceTypeId: "ssl-certificate",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                "type": cert.text("type") != "" ? cert.text("type") : "SELF_MANAGED",
+                status,
+                domains: join(domains, ", "),
+                expireTime: cert.text("expireTime"),
+                keyAlgorithm: certificateKeyAlgorithm(cert.text("certificate"))
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: cert.text("creationTimestamp") != "" ? cert.text("creationTimestamp") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// TLS: SSL Policies, Certificate Manager, CA Pools, Certificate Authorities
+// ---------------------------------------------------------------------------
+
+export func sslPolicyInstance(accountId: string, policy: Json) Json {
+    name := policy.text("name")
+    region := lastSegment(policy.text("region"))
+    extId := region != "" ? "regions/" + region + "/sslPolicies/" + name : "global/sslPolicies/" + name
+    var customF: string[] = []
+    for f in policy.rows("customFeatures") { customF.push(f.asText()) }
+    var warnings: string[] = []
+    for w in policy.rows("warnings") {
+        msg := w.text("message") != "" ? w.text("message") : w.text("code")
+        if msg != "" { warnings.push(msg) }
+    }
+    tsNow := nowIso()
+    return Json {
+        id: makeResourceId(accountId, "ssl-policy", extId),
+        pluginId: "gcp",
+        resourceTypeId: "ssl-policy",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            scope: region != "" ? region : "global",
+            description: policy.text("description"),
+            profile: policy.text("profile"),
+            minTlsVersion: policy.text("minTlsVersion"),
+            postQuantumKeyExchange: policy.text("postQuantumKeyExchange") != "" ? policy.text("postQuantumKeyExchange") : "DEFAULT",
+            customFeatures: join(customF, ", "),
+            enabledFeatureCount: policy.rows("enabledFeatures").length,
+            warnings: join(warnings, "; ")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        createdAt: policy.text("creationTimestamp") != "" ? policy.text("creationTimestamp") : tsNow,
+        updatedAt: tsNow
+    }
+}
+
+export func listSslPolicies(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginateAggregated(ctx, httpService, accountId, "ssl-policy", "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/sslPolicies", "sslPolicies")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for pol in res.rows("items") { out.push(sslPolicyInstance(accountId, pol)) }
+    return Json { ok: true, items: out }
+}
+
+export func listCertificateManagerCertificates(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    typeId := "certificate-manager-certificate"
+    res := gcpPaginate(ctx, httpService, accountId, typeId, "https://certificatemanager.googleapis.com/v1/projects/" + p + "/locations/-/certificates", "certificates", Json {})
+    if !res.flag("ok") {
+        if isApiDisabledRes(res) && reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, typeId, "")] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for cert in res.rows("items") {
+        fullName := cert.text("name")
+        name := lastSegment(fullName)
+        managed := cert.get("managed")
+        identity := cert.get("managedIdentity")
+        cType := managed.kind() == "object" ? "MANAGED" : (identity.kind() == "object" ? "MANAGED_IDENTITY" : "SELF_MANAGED")
+        var sans: string[] = []
+        for s in cert.rows("sanDnsnames") { sans.push(s.asText()) }
+        if sans.length == 0 {
+            for d in managed.rows("domains") { sans.push(d.asText()) }
+        }
+        domains := join(sans, ", ")
+        st := managed.text("state") != "" ? managed.text("state") : (identity.text("state") != "" ? identity.text("state") : "ACTIVE")
+        out.push(Json {
+            id: makeResourceId(accountId, typeId, fullName),
+            pluginId: "gcp",
+            resourceTypeId: typeId,
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: locationOfFullName(fullName),
+                "type": cType,
+                state: st,
+                scope: cert.text("scope") != "" ? cert.text("scope") : "DEFAULT",
+                domains,
+                expireTime: cert.text("expireTime"),
+                keyAlgorithm: certificateKeyAlgorithm(cert.text("pemCertificate")),
+                issuanceConfig: lastSegment(managed.text("issuanceConfig")),
+                inUse: cert.rows("usedBy").length > 0,
+                description: cert.text("description")
+            },
+            resolvedOutputs: Json { domains },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: cert.text("createTime") != "" ? cert.text("createTime") : tsNow,
+            updatedAt: cert.text("updateTime") != "" ? cert.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func describeAllowedKeyType(kt: Json) string {
+    rsa := kt.get("rsa")
+    if rsa.kind() == "object" {
+        mn := parseNumOr(rsa.text("minModulusSize"), rsa.get("minModulusSize").kind() == "number" ? rsa.num("minModulusSize") : 0)
+        mx := parseNumOr(rsa.text("maxModulusSize"), rsa.get("maxModulusSize").kind() == "number" ? rsa.num("maxModulusSize") : 0)
+        if mn > 0 && mx > 0 { return mn == mx ? "RSA " + mn : "RSA " + mn + " to " + mx }
+        if mn > 0 { return "RSA " + mn + " or larger" }
+        if mx > 0 { return "RSA up to " + mx }
+        return "RSA"
+    }
+    ec := kt.get("ellipticCurve")
+    if ec.kind() == "object" {
+        alg := ec.text("signatureAlgorithm")
+        if alg == "ECDSA_P256" { return "ECDSA P-256" }
+        if alg == "ECDSA_P384" { return "ECDSA P-384" }
+        if alg == "EDDSA_25519" { return "Ed25519" }
+        return "Any elliptic curve"
+    }
+    return ""
+}
+
+export func listCaPools(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "ca-pool", "https://privateca.googleapis.com/v1/projects/" + p + "/locations/-/caPools", "caPools", Json {})
+    if !res.flag("ok") {
+        if isApiDisabledRes(res) && reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, "ca-pool", "")] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for pool in res.rows("items") {
+        fullName := pool.text("name")
+        name := lastSegment(fullName)
+        policy := pool.get("issuancePolicy")
+        pub := pool.get("publishingOptions")
+        var kts: string[] = []
+        for kt in policy.rows("allowedKeyTypes") {
+            d := describeAllowedKeyType(kt)
+            if d != "" { kts.push(d) }
+        }
+        ktStr := kts.length > 0 ? join(unique(kts), ", ") : "Any"
+        out.push(Json {
+            id: makeResourceId(accountId, "ca-pool", fullName),
+            pluginId: "gcp",
+            resourceTypeId: "ca-pool",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                location: locationOfFullName(fullName),
+                tier: pool.text("tier"),
+                allowedKeyTypes: ktStr,
+                maximumLifetime: policy.text("maximumLifetime"),
+                publishCaCert: pub.flag("publishCaCert"),
+                publishCrl: pub.flag("publishCrl")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            createdAt: tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCertificateAuthorities(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    typeId := "certificate-authority"
+    res := gcpPaginate(ctx, httpService, accountId, typeId, "https://privateca.googleapis.com/v1/projects/" + p + "/locations/-/caPools/-/certificateAuthorities", "certificateAuthorities", Json {})
+    if !res.flag("ok") {
+        if isApiDisabledRes(res) && reportUnreadListPart(Json { idPrefixes: [makeResourceId(accountId, typeId, "")] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for ca in res.rows("items") {
+        fullName := ca.text("name")
+        name := lastSegment(fullName)
+        poolParts := split(fullName, "/certificateAuthorities/")
+        poolName := poolParts.length > 0 ? poolParts[0] : ""
+        keySpec := ca.get("keySpec")
+        specAlg := keySpec.text("algorithm")
+        kmsVer := keySpec.text("cloudKmsKeyVersion")
+        pemList := ca.rows("pemCaCertificates")
+        ownCert := pemList.length > 0 ? pemList[0].asText() : ""
+        descs := ca.rows("caCertificateDescriptions")
+        subjDesc := descs.length > 0 ? descs[0].get("subjectDescription") : Json {}
+        cfgSubj := ca.get("config").get("subjectConfig").get("subject")
+        cn := subjDesc.get("subject").text("commonName") != "" ? subjDesc.get("subject").text("commonName") : cfgSubj.text("commonName")
+        keyAlg := certificateKeyAlgorithm(ownCert)
+        if keyAlg == "" { keyAlg = caKeySpecAlgorithm(specAlg) }
+        out.push(Json {
+            id: makeResourceId(accountId, typeId, fullName),
+            pluginId: "gcp",
+            resourceTypeId: typeId,
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                caPool: lastSegment(poolName),
+                location: locationOfFullName(fullName),
+                "type": ca.text("type"),
+                tier: ca.text("tier"),
+                state: ca.text("state"),
+                keyAlgorithm: keyAlg,
+                keySpec: specAlg != "" ? specAlg : kmsVer,
+                commonName: cn,
+                lifetime: ca.text("lifetime"),
+                expireTime: subjDesc.text("notAfterTime")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: fullName,
+            parentResourceId: makeResourceId(accountId, "ca-pool", poolName),
+            createdAt: ca.text("createTime") != "" ? ca.text("createTime") : tsNow,
+            updatedAt: ca.text("updateTime") != "" ? ca.text("updateTime") : tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Cloud DNS: Managed Zones & Record Sets
+// ---------------------------------------------------------------------------
+
+export func listCloudDnsZones(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    res := gcpPaginate(ctx, httpService, accountId, "cloud-dns-zone", "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones", "managedZones", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    tsNow := nowIso()
+    for z in res.rows("items") {
+        name := z.text("name")
+        dnsName := z.text("dnsName")
+        var nsList: string[] = []
+        for ns in z.rows("nameServers") { nsList.push(ns.asText()) }
+        nsStr := join(nsList, ", ")
+        disp := stripSuffix(dnsName, ".")
+        out.push(Json {
+            id: makeResourceId(accountId, "cloud-dns-zone", name),
+            pluginId: "gcp",
+            resourceTypeId: "cloud-dns-zone",
+            accountId,
+            displayName: disp != "" ? disp : name,
+            fields: Json {
+                name,
+                dnsName,
+                description: z.text("description"),
+                visibility: z.text("visibility") != "" ? z.text("visibility") : "public",
+                nameservers: nsStr,
+                dnssecState: z.get("dnssecConfig").text("state") != "" ? z.get("dnssecConfig").text("state") : "off"
+            },
+            resolvedOutputs: Json { nameservers: nsStr },
+            secretStates: [],
+            externalId: name,
+            createdAt: z.text("creationTime") != "" ? z.text("creationTime") : tsNow,
+            updatedAt: tsNow
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCloudDnsRecordSets(ctx: Json, httpService: HttpHostServices, accountId: string, p: string) Json {
+    zRes := gcpPaginate(ctx, httpService, accountId, "cloud-dns-record-set", "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones", "managedZones", Json {})
+    if !zRes.flag("ok") { return zRes }
+    var out: Json[] = []
+    var answered = false
+    var refusal = jsonValue(null)
+    var denied = false
+    tsNow := nowIso()
+
+    for zone in zRes.rows("items") {
+        zoneName := zone.text("name")
+        dnsName := zone.text("dnsName")
+        dispZone := stripSuffix(dnsName, ".") != "" ? stripSuffix(dnsName, ".") : zoneName
+        rrRes := gcpPaginate(ctx, httpService, accountId, "cloud-dns-record-set", "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones/" + zoneName + "/rrsets", "rrsets", Json {})
+        if !rrRes.flag("ok") {
+            if isParentGoneRes(rrRes) { continue }
+            if isPermissionRefusalRes(rrRes) {
+                if !isApiDisabledRes(rrRes) && !refusal.present() { refusal = rrRes }
+                if isWholeTypeRefusalRes(rrRes) { denied = true }
+                kept := reportUnreadListPart(Json { parentResourceIds: [makeResourceId(accountId, "cloud-dns-zone", zoneName)] })
+                if !kept { return rrRes }
+                continue
+            }
+            return rrRes
+        }
+        answered = true
+        for rr in rrRes.rows("items") {
+            rType := rr.text("type")
+            rName := rr.text("name")
+            var rrs: string[] = []
+            for d in rr.rows("rrdatas") { rrs.push(d.asText()) }
+            ttl := rr.get("ttl").kind() == "number" ? rr.num("ttl") : 300
+            recKey := rType + ":" + rName
+            shortName := stripSuffix(rName, ".")
+            extId := zoneName + "/" + recKey
+            out.push(Json {
+                id: makeResourceId(accountId, "cloud-dns-record-set", extId),
+                pluginId: "gcp",
+                resourceTypeId: "cloud-dns-record-set",
+                accountId,
+                displayName: rType + " " + shortName,
+                fields: Json {
+                    "type": rType,
+                    name: shortName,
+                    rrdatas: join(rrs, ", "),
+                    ttl,
+                    zoneName: dispZone
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                parentResourceId: makeResourceId(accountId, "cloud-dns-zone", zoneName),
+                createdAt: tsNow,
+                updatedAt: tsNow
+            })
+        }
+    }
+    if refusal.present() && !answered {
+        if !denied || !reportUnreadListPart(Json { idPrefixes: [""] }) { return refusal }
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}

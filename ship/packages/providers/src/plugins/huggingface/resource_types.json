@@ -1,0 +1,1076 @@
+[
+  {
+    "id": "hf-inference-endpoint",
+    "apiDocsUrl": "https://huggingface.co/docs/inference-endpoints/api_reference",
+    "description": "A dedicated Hugging Face Inference Endpoint: a model served on reserved CPU, GPU or Inferentia compute with autoscaling",
+    "dependsOn": [
+      {
+        "fieldKey": "repository",
+        "targetTypeId": "hf-model",
+        "label": "serves"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "state",
+      "runningValues": ["running", "initializing", "pending", "updating", "scaledToZero"],
+      "stoppedValues": ["paused"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "deployment",
+    "displayName": "Inference Endpoint",
+    "pluralDisplayName": "Inference Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Model Repository",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "revision",
+        "label": "Revision",
+        "kind": "string",
+        "required": false,
+        "description": "Commit SHA or branch to serve. Leave empty to follow the latest commit on main."
+      },
+      {
+        "key": "task",
+        "label": "Task",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "framework",
+        "label": "Framework",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vendor",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accelerator",
+        "label": "Accelerator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceSize",
+        "label": "Instance Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minReplica",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false,
+        "description": "Set to 0 to let the endpoint scale to zero when idle."
+      },
+      {
+        "key": "maxReplica",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "scaleToZeroTimeout",
+        "label": "Scale-to-Zero Timeout (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "Minutes of inactivity before scaling to zero. Only applies when Min Replicas is 0."
+      },
+      {
+        "key": "type",
+        "label": "Security Level",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["public", "authenticated", "private"],
+        "description": "public: anyone can call it. authenticated: callers need a Hugging Face token with access to the namespace. private: reachable only over AWS PrivateLink."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readyReplica",
+        "label": "Ready Replicas",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetReplica",
+        "label": "Target Replicas",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricePerHour",
+        "label": "Price per Replica-Hour (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "message",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Endpoint URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "name",
+        "label": "Endpoint Name",
+        "sensitive": false
+      },
+      {
+        "key": "chatCompletionsUrl",
+        "label": "OpenAI-Compatible Chat URL",
+        "sensitive": false,
+        "description": "`{url}/v1/chat/completions`, served by TGI, vLLM and SGLang containers."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-model",
+    "description": "A model repository on the Hugging Face Hub owned by this namespace",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "cpu",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "repoId",
+        "label": "Repository",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["public", "private"]
+      },
+      {
+        "key": "gated",
+        "label": "Gated Access",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["off", "auto", "manual"],
+        "description": "Require users to request access. auto approves requests, manual waits for you."
+      },
+      {
+        "key": "discussionsDisabled",
+        "label": "Discussions Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "pipelineTag",
+        "label": "Task",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "libraryName",
+        "label": "Library",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "downloads",
+        "label": "Downloads (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "likes",
+        "label": "Likes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedStorage",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repoId",
+        "label": "Repository ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Hub URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-dataset",
+    "description": "A dataset repository on the Hugging Face Hub owned by this namespace",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "Dataset",
+    "pluralDisplayName": "Datasets",
+    "fields": [
+      {
+        "key": "repoId",
+        "label": "Repository",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["public", "private"]
+      },
+      {
+        "key": "gated",
+        "label": "Gated Access",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["off", "auto", "manual"],
+        "description": "Require users to request access. auto approves requests, manual waits for you."
+      },
+      {
+        "key": "discussionsDisabled",
+        "label": "Discussions Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "downloads",
+        "label": "Downloads (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "likes",
+        "label": "Likes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedStorage",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repoId",
+        "label": "Repository ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Hub URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-space",
+    "description": "A Hugging Face Space: a Gradio, Docker or static app hosted on Hub hardware",
+    "lifecycle": {
+      "startActionId": "restart",
+      "stopActionId": "pause",
+      "statusFieldKey": "stage",
+      "runningValues": [
+        "RUNNING",
+        "RUNNING_BUILDING",
+        "BUILDING",
+        "APP_STARTING",
+        "RUNNING_APP_STARTING"
+      ],
+      "stoppedValues": ["PAUSED", "STOPPED", "SLEEPING"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "app",
+    "displayName": "Space",
+    "pluralDisplayName": "Spaces",
+    "fields": [
+      {
+        "key": "repoId",
+        "label": "Space",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["public", "private", "protected"],
+        "description": "protected: the app is public but its code and files stay private."
+      },
+      {
+        "key": "discussionsDisabled",
+        "label": "Discussions Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sdk",
+        "label": "SDK",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stage",
+        "label": "Stage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hardware",
+        "label": "Hardware",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requestedHardware",
+        "label": "Requested Hardware",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sleepTimeSeconds",
+        "label": "Sleep Time (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storage",
+        "label": "Persistent Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subdomain",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "likes",
+        "label": "Likes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repoId",
+        "label": "Space ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Hub URL",
+        "sensitive": false
+      },
+      {
+        "key": "appUrl",
+        "label": "App URL",
+        "sensitive": false,
+        "description": "https://{subdomain}.hf.space",
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-job",
+    "description": "A containerised compute job run on Hugging Face Jobs hardware",
+    "dependsOn": [
+      {
+        "fieldKey": "spaceId",
+        "targetTypeId": "hf-space",
+        "label": "runs image of"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "terminal",
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "stage",
+        "label": "Stage",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dockerImage",
+        "label": "Image",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "spaceId",
+        "label": "Space Image",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "command",
+        "label": "Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "flavor",
+        "label": "Hardware",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "timeoutSeconds",
+        "label": "Timeout (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "runningSecs",
+        "label": "Running Time (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-scheduled-job",
+    "description": "A Hugging Face Job that runs on a cron schedule",
+    "dependsOn": [
+      {
+        "fieldKey": "lastJobId",
+        "targetTypeId": "hf-job",
+        "label": "last ran"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "suspended",
+      "runningValues": ["false"],
+      "stoppedValues": ["true"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "clock",
+    "displayName": "Scheduled Job",
+    "pluralDisplayName": "Scheduled Jobs",
+    "fields": [
+      {
+        "key": "scheduledJobId",
+        "label": "Scheduled Job ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "schedule": "cron",
+        "description": "Cron expression (UTC), or @hourly, @daily, @weekly, @monthly, @yearly."
+      },
+      {
+        "key": "suspended",
+        "label": "Suspended",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suspendReason",
+        "label": "Suspend Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "concurrency",
+        "label": "Allow Overlapping Runs",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dockerImage",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "command",
+        "label": "Command",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "flavor",
+        "label": "Hardware",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastJobId",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunAt",
+        "label": "Last Run At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextRunAt",
+        "label": "Next Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scheduledJobId",
+        "label": "Scheduled Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-provider-model",
+    "description": "A model available through Hugging Face Inference Providers, with each partner provider's price, context length and latency",
+    "iconKey": "sparkles",
+    "displayName": "Inference Provider Model",
+    "pluralDisplayName": "Inference Provider Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ownedBy",
+        "label": "Owned By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inputModalities",
+        "label": "Input",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputModalities",
+        "label": "Output",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "providers",
+        "label": "Providers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "providerCount",
+        "label": "Provider Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "cheapestInput",
+        "label": "Cheapest Input (USD / 1M tokens)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cheapestOutput",
+        "label": "Cheapest Output (USD / 1M tokens)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxContextLength",
+        "label": "Max Context Length",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false
+      },
+      {
+        "key": "baseUrl",
+        "label": "OpenAI-Compatible Base URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-service-account",
+    "description": "A non-human organization member whose access tokens are not tied to any person (Team and Enterprise)",
+    "credentialFormats": [
+      {
+        "id": "read-token",
+        "label": "New read token",
+        "description": "Read access to the organization's repositories (org.read, repo.content.read).",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}-read-token.txt"
+      },
+      {
+        "id": "write-token",
+        "label": "New write token",
+        "description": "Read and write access to the organization's repositories (org.read, repo.write).",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}-write-token.txt"
+      },
+      {
+        "id": "inference-token",
+        "label": "New inference token",
+        "description": "Calls Inference Providers and the organization's Inference Endpoints, nothing else.",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}-inference-token.txt"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "serviceAccountId",
+        "label": "ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tokenCount",
+        "label": "Tokens",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-member-token",
+    "description": "An organization member's access token as the organization sees it: role, last use and approval state (Team and Enterprise)",
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Token due for rotation"
+      }
+    ],
+    "iconKey": "key",
+    "displayName": "Member Access Token",
+    "pluralDisplayName": "Member Access Tokens",
+    "fields": [
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "last4",
+        "label": "Ends With",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Approval",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hf-webhook",
+    "description": "A Hub webhook that posts repository and discussion events to a URL or starts a Job",
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "url",
+        "label": "Target",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "watched",
+        "label": "Watching",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domains",
+        "label": "Events",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hasSecret",
+        "label": "Signed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "lastTriggerAt",
+        "label": "Last Triggered",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,166 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { activity, badge } from "./model"
+import { PrincipalName } from "./Principals"
+
+struct Sizes {
+    name: number
+    kind: number
+    account: number
+    used: number
+    owner: number
+    level: number
+    actions: number
+    total: number
+}
+
+func sizes(rows: string[], history: bool) Sizes {
+    var name = 0
+    var kind = 0
+    var account = 0
+    var used = 0
+    var owner = 0
+    var level = 0
+    var actions = 24 + measureText(history ? "Restore" : "Dismiss",12,400)
+    for row in rows {
+        name = max(name,32 + measureText(jsonField(row,"displayName"),14,500))
+        account = max(account,24 + measureText(jsonField(row,"plugin") + " · " + jsonField(row,"account"),12,400))
+        level = max(level,(history ? 50 : 48) + measureText(jsonField(row,"badge"),11,500))
+        if !history {
+            name = max(name,32 + measureText(jsonField(row,"via"),12,400))
+            kind = max(kind,42 + measureText(jsonField(row,"kind"),12,400))
+            used = max(used,24 + measureText(jsonField(row,"used"),12,400))
+            owner = max(owner,24 + measureText(jsonField(row,"owner"),12,400))
+            if jsonField(row,"revokeActionId") != "" {
+                actions = 36 + measureText("Revoke",12,400) + measureText("Dismiss",12,400)
+            }
+        }
+    }
+    total := name + kind + account + used + owner + level + actions + 168
+    return Sizes { name: name, kind: kind, account: account, used: used, owner: owner, level: level, actions: actions, total: total }
+}
+
+func Account(row: string) {
+    return (
+        <div role="cell" class="px-3 flex text-xs">
+            <span class="text-on-surface-tertiary">{jsonField(row,"plugin")}</span>
+            <span class="text-on-surface-faint">{"\u00a0· " + jsonField(row,"account")}</span>
+        </div>
+    )
+}
+
+func Reason(row: string, value: string, pending: bool, change: (reason: string) => void, confirm: () => void, cancel: () => void) {
+    return (
+        <div class="mt-2 flex items-center flex-wrap gap-2 whitespace-normal" onClick={() => {}}>
+            <input class="min-w-56 flex-1 rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface"
+                id="access-reason" maxLength={500} placeholder="Why is this acceptable? (optional)" autoFocus
+                ariaLabel={"Reason for dismissing " + jsonField(row,"title") + " on " + jsonField(row,"displayName")}
+                value={value} onInput={change} />
+            <button disabled={pending} class="rounded-lg border border-border px-2 py-1 text-xs text-on-surface hover:bg-surface-overlay disabled:opacity-50"
+                onClick={confirm}>{pending ? "Dismissing…" : "Confirm"}</button>
+            <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary" onClick={cancel}>Cancel</button>
+        </div>
+    )
+}
+
+func Group(group: string, editing: string, pending: string, reason: string, open: (row: string) => void,
+    edit: (key: string) => void, change: (reason: string) => void, revoke: (row: string) => void, confirm: (row: string) => void) {
+    rows := jsonSubArray(group,"items")
+    w := sizes(rows,false)
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-center justify-between gap-3">
+                <div class="flex gap-2 text-sm">
+                    <h2 class="text-sm font-medium text-on-surface">{jsonField(group,"title")}</h2>
+                    {jsonField(group,"subtitle") != "" ? (<span class="text-on-surface-tertiary">{jsonField(group,"subtitle")}</span>) : null}
+                </div>
+                <span class="text-xs text-on-surface-faint">{jsonField(group,"count")}</span>
+            </div>
+            <div class="border border-border rounded-xl flex flex-col overflow-x-auto shrink-0" role="table">
+                <div class="flex flex-col" pixelMinWidth={w.total}>
+                    {rows.map((row,i) => (
+                        <div role="row" tabIndex={0} ariaLabel={jsonField(row,"displayName") + ", " + jsonField(row,"title")}
+                            class={"flex items-start py-2.5 whitespace-nowrap cursor-pointer hover:bg-surface-raised " + (i + 1 < rows.length ? "border-b border-border" : "")} onClick={() => { open(row) }}>
+                            <div pixelWidth={w.name}><PrincipalName item={row} /></div>
+                            <div pixelWidth={w.kind} role="cell" class="flex px-3 pt-0.5">
+                                <span class="rounded-md border border-border px-2 text-xs leading-[18px] text-on-surface-tertiary">{jsonField(row,"kind")}</span>
+                            </div>
+                            <div pixelWidth={w.account}><Account row={row} /></div>
+                            <span pixelWidth={w.used} role="cell" class={"px-3 text-xs whitespace-nowrap " + activity(row)}>{jsonField(row,"used")}</span>
+                            <span pixelWidth={w.owner} role="cell" class={"px-3 text-xs whitespace-nowrap " + (jsonField(row,"owner") == "Unowned" ? "text-on-surface-faint" : "text-on-surface-tertiary")}>{jsonField(row,"owner")}</span>
+                            <div class="flex-1 min-w-0 px-3 flex flex-col" role="cell">
+                                <span class="font-medium text-sm text-on-surface whitespace-normal">{jsonField(row,"title")}</span>
+                                <span class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(row,"reason")}</span>
+                                {editing == jsonField(row,"key") ? (
+                                    <Reason row={row} value={reason} change={change} pending={pending == editing} confirm={() => { confirm(row) }} cancel={() => { edit("") }} />
+                                ) : null}
+                            </div>
+                            <div role="cell" pixelWidth={w.level} class="flex px-4 pt-0.5 justify-end">
+                                <span class={"rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium " + badge(jsonField(row,"severity"))}>{jsonField(row,"badge")}</span>
+                            </div>
+                            <div role="cell" pixelWidth={w.actions} class="flex px-3 pt-0.5 justify-end gap-3" onClick={() => {}}>
+                                {jsonField(row,"revokeActionId") != "" ? (
+                                    <button disabled={pending != ""} class="text-xs text-danger hover:text-danger-strong disabled:opacity-50" onClick={() => { revoke(row) }}>Revoke</button>
+                                ) : null}
+                                <button disabled={pending != ""} class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50"
+                                    onClick={() => { edit(jsonField(row,"key")) }}>Dismiss</button>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func Findings(groups: string[], accepted: bool, editing: string, pending: string, reason: string, open: (row: string) => void,
+    edit: (key: string) => void, change: (reason: string) => void, revoke: (row: string) => void, confirm: (row: string) => void) {
+    if groups.length == 0 {
+        return (<p class="text-sm text-on-surface-faint whitespace-normal">{accepted ? "No open findings. Everything flagged has been accepted; see the dismissed list below." : "No open findings across your synced principals."}</p>)
+    }
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            {groups.map((group) => (
+                <Group group={group} editing={editing} pending={pending} reason={reason} open={open} edit={edit} change={change} revoke={revoke} confirm={confirm} />
+            ))}
+        </div>
+    )
+}
+
+export func History(rows: string[], expanded: bool, pending: string, toggle: () => void, open: (row: string) => void, restore: (row: string) => void) {
+    w := sizes(rows,true)
+    return (
+        <div class="mt-8 flex flex-col shrink-0">
+            <button ariaExpanded={expanded} class="my-0.5 self-start flex items-center gap-1 text-sm font-medium text-on-surface-secondary hover:text-on-surface" onClick={toggle}>
+                <icon class="size-3" name={expanded ? "chevron-down" : "chevron-right"} />
+                <span>{"Dismissed (" + rows.length + ")"}</span>
+            </button>
+            <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">Accepted risks. Still evaluated, but hidden from the list above and from security alerts until restored. Included in the exported evidence file.</p>
+            {expanded ? (
+                <div class="mt-3 border border-border rounded-xl flex flex-col overflow-x-auto shrink-0" role="table">
+                    <div class="flex flex-col" pixelMinWidth={w.total}>
+                        {rows.map((row,i) => (
+                            <div role="row" tabIndex={0} ariaLabel={jsonField(row,"displayName") + ", " + jsonField(row,"title")} onClick={() => { open(row) }}
+                                class={"flex items-start py-2.5 whitespace-nowrap cursor-pointer hover:bg-surface-raised " + (i + 1 < rows.length ? "border-b border-border" : "")}>
+                                <span role="cell" class="px-4 text-sm font-medium text-on-surface-secondary" pixelWidth={w.name}>{jsonField(row,"displayName")}</span>
+                                <div pixelWidth={w.account}><Account row={row} /></div>
+                                <div class="px-3 flex flex-col flex-1 min-w-0" role="cell">
+                                    <span class="text-sm font-medium text-on-surface-tertiary whitespace-normal">{jsonField(row,"title")}</span>
+                                    <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"dismissal")}</span>
+                                </div>
+                                <div role="cell" pixelWidth={w.level} class="flex px-4 pt-0.5 justify-end">
+                                    <span class="rounded-md border border-border px-2 py-0.5 text-[11px] leading-4 font-medium text-on-surface-tertiary">{jsonField(row,"badge")}</span>
+                                </div>
+                                <div role="cell" pixelWidth={w.actions} class="flex px-3 pt-0.5 justify-end">
+                                    <button disabled={pending != ""} class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50"
+                                        onClick={() => { restore(row) }}>{pending == jsonField(row,"key") ? "Restoring…" : "Restore"}</button>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

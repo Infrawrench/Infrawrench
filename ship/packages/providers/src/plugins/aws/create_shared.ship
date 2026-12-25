@@ -1,0 +1,456 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, len, substring, indexOf, contains, toLower
+} from "std/str"
+import { floor, finite } from "std/math"
+import { now, isoFromMillis, sleep } from "std/time"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { randomBytesHex } from "std/crypto"
+import { testPattern, findMatches } from "std/regex"
+import { sorted, compareText } from "std/collections"
+import { xmlList } from "./xml"
+import { ec2Call, ec2QueryCall, queryPostCall, jsonCall, makeId } from "./transport"
+import { awsRegions } from "./constants"
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_DIGITS = "0123456789abcdef"
+
+func hexDigitVal(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf(HEX_DIGITS, toLower(ch))
+}
+
+export func bytesToBase64(vals: number[]) string {
+    var out = ""
+    var i = 0
+    n := vals.length
+    for i < n {
+        b0 := vals[i]
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        b1 := has1 ? vals[i + 1] : 0
+        b2 := has2 ? vals[i + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(BASE64_ALPHABET, c0, c0 + 1)
+        out = out + substring(BASE64_ALPHABET, c1, c1 + 1)
+        out = out + (has1 ? substring(BASE64_ALPHABET, c2, c2 + 1) : "=")
+        out = out + (has2 ? substring(BASE64_ALPHABET, c3, c3 + 1) : "=")
+        i = i + 3
+    }
+    return out
+}
+
+export func hexToByteArray(hex: string) number[] {
+    var out: number[] = []
+    n := len(hex)
+    var i = 0
+    for i + 1 < n {
+        hi := hexDigitVal(substring(hex, i, i + 1))
+        lo := hexDigitVal(substring(hex, i + 1, i + 2))
+        if hi >= 0 && lo >= 0 {
+            out.push(hi * 16 + lo)
+        }
+        i = i + 2
+    }
+    return out
+}
+
+export func percentDecode(raw: string) string {
+    if !contains(raw, "%") { return raw }
+    var parts: Bytes[] = []
+    var pctBytes: number[] = []
+    var literalStart = 0
+    var i = 0
+    n := len(raw)
+    for i < n {
+        if substring(raw, i, i + 1) == "%" {
+            if i + 2 >= n { return raw }
+            hi := hexDigitVal(substring(raw, i + 1, i + 2))
+            lo := hexDigitVal(substring(raw, i + 2, i + 3))
+            if hi < 0 || lo < 0 { return raw }
+            if i > literalStart {
+                parts.push(utf8(substring(raw, literalStart, i)))
+            }
+            pctBytes.push(hi * 16 + lo)
+            i = i + 3
+            literalStart = i
+        } else {
+            if pctBytes.length > 0 {
+                chunk := fromBase64(bytesToBase64(pctBytes))
+                if !chunk.present() { return raw }
+                parts.push(chunk)
+                pctBytes = []
+            }
+            i = i + 1
+        }
+    }
+    if pctBytes.length > 0 {
+        chunk := fromBase64(bytesToBase64(pctBytes))
+        if !chunk.present() { return raw }
+        parts.push(chunk)
+    }
+    if literalStart < n {
+        parts.push(utf8(substring(raw, literalStart, n)))
+    }
+    combined := concatBytes(parts)
+    if !combined.present() || !combined.validUtf8() { return raw }
+    return combined.text()
+}
+
+// ---------------------------------------------------------------------------
+// Shared form / result helpers (create-handlers/shared.ts)
+// ---------------------------------------------------------------------------
+
+export func fieldOr(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.exists() || !v.present() || v.kind() == "null" { return fallback }
+    return v.asText()
+}
+
+export func fieldNonEmpty(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.exists() || !v.present() || v.kind() == "null" { return fallback }
+    txt := v.asText()
+    return txt != "" ? txt : fallback
+}
+
+export func parseNumberOr(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    parsed := readJson(t)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed.asNum()
+    }
+    return fallback
+}
+
+export func parseIntOr(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    matches := findMatches("^[+-]?\\d+", "", t).list()
+    if matches.length == 0 || matches[0].list().length == 0 { return fallback }
+    token := matches[0].list()[0].asText()
+    parsed := readJson(token)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed.asNum()
+    }
+    return fallback
+}
+
+export func nowIsoStr() string {
+    return isoFromMillis(now())
+}
+
+export func regionField(defaultRegion: string, description: string) Json {
+    var field = Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: awsRegions(),
+        defaultValue: defaultRegion
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+export func externalIdAfterSecondColon(resourceId: string) string {
+    if resourceId == "" { return "" }
+    first := indexOf(resourceId, ":")
+    if first < 0 { return "" }
+    rest := substring(resourceId, first + 1, len(resourceId))
+    second := indexOf(rest, ":")
+    if second < 0 { return "" }
+    return substring(rest, second + 1, len(rest))
+}
+
+export func configOk(config: Json) Json {
+    return Json { ok: true, handled: true, config }
+}
+
+export func resourceOk(resource: Json) Json {
+    return Json { ok: true, handled: true, resource }
+}
+
+export func createNotHandled() Json {
+    return Json { ok: false, handled: false }
+}
+
+export func createErr(msg: string) Json {
+    return Json { ok: false, handled: true, error: msg }
+}
+
+export func wrapCallErr(res: Json) Json {
+    msg := res.text("error")
+    return Json { ok: false, handled: true, error: msg != "" ? msg : "AWS request failed" }
+}
+
+export func makeCreatedResource(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    resFields: Json,
+    resolvedOutputs: Json,
+    nowIso: string
+) Json {
+    return Json {
+        id: makeId(accountId, typeId, externalId),
+        pluginId: "aws",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: resFields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AMI Lookup (ami-lookup.ts)
+// ---------------------------------------------------------------------------
+
+// Derive CPU architecture ("x86_64" | "arm64") from an EC2 instance type.
+export func instanceTypeArch(instanceType: string) string {
+    parts := split(instanceType, ".")
+    family := parts.length > 0 ? parts[0] : ""
+    if family == "a1" { return "arm64" }
+    if testPattern("^[a-z]+\\d+g[a-z]*$", "", family) { return "arm64" }
+    return "x86_64"
+}
+
+// Default SSH username for each logical image family (empty string if unknown).
+export func familySshUsername(family: string) string {
+    if family == "al2023" || family == "amzn2" { return "ec2-user" }
+    if family == "ubuntu-2204" || family == "ubuntu-2404" || family == "ubuntu-2604" { return "ubuntu" }
+    if family == "debian-12" || family == "debian-13" { return "admin" }
+    if family == "rhel-9" || family == "rhel-10" || family == "sles-15" { return "ec2-user" }
+    return ""
+}
+
+export func isImageFamily(value: string) bool {
+    return familySshUsername(value) != ""
+}
+
+func ssmPathFor(family: string, arch: string) string {
+    if family == "al2023" {
+        return "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-" + arch
+    }
+    if family == "amzn2" {
+        return "/aws/service/ami-amazon-linux-latest/amzn2-ami-kernel-5.10-hvm-" + arch + "-gp2"
+    }
+    ubuntuArch := arch == "x86_64" ? "amd64" : "arm64"
+    if family == "ubuntu-2204" {
+        return "/aws/service/canonical/ubuntu/server/22.04/stable/current/" + ubuntuArch + "/hvm/ebs-gp3/ami-id"
+    }
+    if family == "ubuntu-2404" {
+        return "/aws/service/canonical/ubuntu/server/24.04/stable/current/" + ubuntuArch + "/hvm/ebs-gp3/ami-id"
+    }
+    if family == "ubuntu-2604" {
+        return "/aws/service/canonical/ubuntu/server/26.04/stable/current/" + ubuntuArch + "/hvm/ebs-gp3/ami-id"
+    }
+    if family == "debian-12" {
+        return "/aws/service/debian/release/bookworm/latest/" + ubuntuArch
+    }
+    if family == "debian-13" {
+        return "/aws/service/debian/release/13/latest/" + ubuntuArch
+    }
+    return ""
+}
+
+func describeImagesQuery(family: string, arch: string) Json {
+    if family == "rhel-9" {
+        return Json {
+            owner: "309956199498",
+            namePattern: "RHEL-9.*_HVM-*-" + arch + "-*-Hourly2-GP*"
+        }
+    }
+    if family == "rhel-10" {
+        return Json {
+            owner: "309956199498",
+            namePattern: "RHEL-10.*_HVM-*-" + arch + "-*-Hourly2-GP*"
+        }
+    }
+    if family == "sles-15" {
+        return Json {
+            owner: "013907871322",
+            namePattern: "suse-sles-15-sp*-v*-hvm-ssd-" + arch
+        }
+    }
+    return Json {}
+}
+
+func resolveViaSsm(creds: Json, http: HttpHostServices, path: string) Json {
+    res := jsonCall(creds, http, "ssm", "AmazonSSM.GetParameter", Json { Name: path })
+    if !res.flag("ok") { return res }
+    val := res.get("data").get("Parameter").text("Value")
+    if val == "" {
+        return Json { ok: false, error: "SSM parameter " + path + " returned no value" }
+    }
+    return Json { ok: true, imageId: val }
+}
+
+func resolveViaDescribeImages(creds: Json, http: HttpHostServices, owner: string, namePattern: string, arch: string) Json {
+    res := ec2Call(creds, http, "DescribeImages", Json {
+        "Owner.1": owner,
+        "Filter.1.Name": "name",
+        "Filter.1.Value.1": namePattern,
+        "Filter.2.Name": "architecture",
+        "Filter.2.Value.1": arch,
+        "Filter.3.Name": "virtualization-type",
+        "Filter.3.Value.1": "hvm",
+        "Filter.4.Name": "root-device-type",
+        "Filter.4.Value.1": "ebs",
+        "Filter.5.Name": "state",
+        "Filter.5.Value.1": "available"
+    })
+    if !res.flag("ok") { return res }
+    images := xmlList(res.get("data"), "imagesSet", "item")
+    if images.length == 0 {
+        return Json {
+            ok: false,
+            error: "No AMIs found for owner=" + owner + " name=" + namePattern + " arch=" + arch
+        }
+    }
+    ordered := sorted(images, (a: Json, b: Json) => compareText(b.text("creationDate"), a.text("creationDate")))
+    imageId := ordered[0].text("imageId")
+    if imageId == "" {
+        return Json { ok: false, error: "DescribeImages returned no imageId" }
+    }
+    return Json { ok: true, imageId }
+}
+
+// Resolve a logical image family + architecture to a concrete AMI ID for creds.region.
+// Returns Json { ok: true, imageId } or Json { ok: false, error }.
+export func resolveAmiId(creds: Json, http: HttpHostServices, family: string, arch: string) Json {
+    ssmPath := ssmPathFor(family, arch)
+    if ssmPath != "" {
+        return resolveViaSsm(creds, http, ssmPath)
+    }
+    q := describeImagesQuery(family, arch)
+    if q.text("owner") != "" {
+        return resolveViaDescribeImages(creds, http, q.text("owner"), q.text("namePattern"), arch)
+    }
+    return Json { ok: false, error: "No AMI lookup configured for family=" + family }
+}
+
+// ---------------------------------------------------------------------------
+// IAM Policy listing helpers (iam-policies.ts)
+// ---------------------------------------------------------------------------
+
+export func listAllIamPolicies(creds: Json, http: HttpHostServices, scope: string) Json {
+    var all: Json[] = []
+    var marker = ""
+    var page = 0
+    for page < 20 {
+        var params = Json { Scope: scope, MaxItems: "1000" }
+        if marker != "" {
+            params = params.set("Marker", jsonValue(marker))
+        }
+        res := ec2QueryCall(creds, http, "iam", "ListPolicies", "2010-05-08", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("ListPoliciesResult")
+        for p in xmlList(result, "Policies", "member") {
+            all.push(p)
+        }
+        if result.text("IsTruncated") != "true" { break }
+        nextMarker := result.text("Marker")
+        if nextMarker == "" { break }
+        marker = nextMarker
+        page = page + 1
+    }
+    return Json { ok: true, items: jsonValue(all) }
+}
+
+export func policiesToOptions(raw: Json[], category: string) Json[] {
+    var options: Json[] = []
+    for p in raw {
+        arn := p.text("Arn")
+        if arn == "" { continue }
+        name := p.text("PolicyName") != "" ? p.text("PolicyName") : arn
+        var option = Json { id: arn, label: name, category }
+        desc := p.text("Description")
+        if desc != "" {
+            option = option.set("description", jsonValue(desc))
+        }
+        options.push(option)
+    }
+    return sorted(options, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+}
+
+// ---------------------------------------------------------------------------
+// IAM Service Role Generator (iam-role-generator.ts)
+// ---------------------------------------------------------------------------
+
+func buildTrustPolicyDoc(principalVal: Json) string {
+    var serviceVal = principalVal
+    if principalVal.kind() == "array" {
+        arr := principalVal.list()
+        if arr.length == 1 {
+            serviceVal = arr[0]
+        }
+    }
+    doc := Json {
+        Version: "2012-10-17",
+        Statement: [
+            Json {
+                Effect: "Allow",
+                Principal: Json { Service: serviceVal },
+                Action: "sts:AssumeRole"
+            }
+        ]
+    }
+    return doc.encode()
+}
+
+func generateRoleName(namePrefix: string) string {
+    suffix := substring(randomBytesHex(4), 0, 6)
+    combined := namePrefix + suffix
+    return len(combined) > 64 ? substring(combined, 0, 64) : combined
+}
+
+// Mint a fresh IAM role with trust policy and managed policies, then settle for IAM propagation.
+// request: { principalService: string | string[], managedPolicyArns: string[], namePrefix: string, description?: string }
+// Returns Json { ok: true, roleName, roleArn } or Json { ok: false, error }.
+export func generateServiceRole(creds: Json, http: HttpHostServices, request: Json) Json {
+    roleName := generateRoleName(request.text("namePrefix"))
+    var createParams = Json {
+        RoleName: roleName,
+        AssumeRolePolicyDocument: buildTrustPolicyDoc(request.get("principalService"))
+    }
+    desc := request.text("description")
+    if desc != "" {
+        createParams = createParams.set("Description", jsonValue(desc))
+    }
+
+    createRes := queryPostCall(creds, http, "iam", "CreateRole", "2010-05-08", createParams)
+    if !createRes.flag("ok") { return createRes }
+    roleArn := createRes.get("data").get("CreateRoleResult").get("Role").text("Arn")
+    if roleArn == "" {
+        return Json { ok: false, error: "IAM CreateRole did not return an Arn" }
+    }
+
+    for arnItem in request.rows("managedPolicyArns") {
+        arn := arnItem.asText()
+        if arn == "" { continue }
+        attachRes := queryPostCall(creds, http, "iam", "AttachRolePolicy", "2010-05-08", Json {
+            RoleName: roleName,
+            PolicyArn: arn
+        })
+        if !attachRes.flag("ok") { return attachRes }
+    }
+
+    // Let IAM replicate so the caller's PassRole succeeds.
+    sleep(8000)
+
+    return Json { ok: true, roleName, roleArn }
+}

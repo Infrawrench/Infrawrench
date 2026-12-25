@@ -1,0 +1,189 @@
+import { jsonValue } from "std/json"
+import { trim, contains, substring, len } from "std/str"
+import { max } from "std/math"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+import { splitSlashPair } from "./api"
+
+func diskPlaceholder() Json {
+    return Json {
+        name: "LINODE_DISK_ID",
+        description: "ID of the Linode's main disk, from the disks-list command above"
+    }
+}
+
+func extractResourceId(resource: Json, fallbackField: string) string {
+    ext := trim(resource.text("externalId"))
+    if ext != "" { return ext }
+    if fallbackField != "" {
+        return remediationField(resource.get("fields"), fallbackField)
+    }
+    return ""
+}
+
+func databaseTarget(resource: Json) Json {
+    ext := trim(resource.text("externalId"))
+    var maybeEngine = ""
+    var maybeId = ext
+    if contains(ext, "/") {
+        pair := splitSlashPair(ext)
+        maybeEngine = pair.text("first")
+        maybeId = pair.text("second")
+    }
+    engine := maybeEngine != "" ? maybeEngine : remediationField(resource.get("fields"), "engine")
+    if engine != "mysql" && engine != "postgresql" { return jsonValue(null) }
+    if maybeId == "" { return jsonValue(null) }
+    return Json { engine, id: maybeId }
+}
+
+func preDeleteLabel(resource: Json, maxLen: number) string {
+    suffix := "-pre-delete-" + remediationDateStamp()
+    labelField := remediationField(resource.get("fields"), "label")
+    disp := trim(resource.text("displayName"))
+    base := labelField != "" ? labelField : (disp != "" ? disp : "backup")
+    keep := max(1, maxLen - len(suffix))
+    trimmedBase := len(base) > keep ? substring(base, 0, keep) : base
+    return trimmedBase + suffix
+}
+
+export func linodeRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        if rtId != "linode" { return [] }
+        id := extractResourceId(resource, "")
+        targetSize := finding.text("targetSize")
+        if id == "" || targetSize == "" { return [] }
+        return [
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli linodes resize " + shellQuote(id) + " --type " + shellQuote(targetSize),
+                description: "Resize the Linode to " + targetSize + "; Linode powers it off, migrates it and boots it again, which causes downtime.",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId == "linode" {
+            id := extractResourceId(resource, "")
+            if id == "" { return [] }
+            return [
+                Json {
+                    tool: "linode-cli",
+                    command: "linode-cli linodes shutdown " + shellQuote(id),
+                    description: "Shut the Linode down (Linode keeps billing a powered-off Linode; only deleting it stops charges).",
+                    destructive: false
+                },
+                Json {
+                    tool: "linode-cli",
+                    command: "linode-cli linodes boot " + shellQuote(id),
+                    description: "Boot the Linode again.",
+                    destructive: false
+                }
+            ]
+        }
+        if rtId == "database" {
+            db := databaseTarget(resource)
+            if !db.present() { return [] }
+            engine := db.text("engine")
+            id := db.text("id")
+            return [
+                Json {
+                    tool: "linode-cli",
+                    command: "linode-cli databases " + engine + "-suspend " + shellQuote(id),
+                    description: "Suspend the database cluster, which pauses its billing.",
+                    destructive: false
+                },
+                Json {
+                    tool: "linode-cli",
+                    command: "linode-cli databases " + engine + "-resume " + shellQuote(id),
+                    description: "Resume the database cluster.",
+                    destructive: false
+                }
+            ]
+        }
+        return []
+    }
+
+    // orphan
+    if rtId == "volume" {
+        id := extractResourceId(resource, "")
+        if id == "" { return [] }
+        return [
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli volumes clone " + shellQuote(id) + " --label " + shellQuote(preDeleteLabel(resource, 32)),
+                description: "Clone the volume as a restore point (the clone is billed like any volume, so delete it once you are sure).",
+                destructive: false
+            },
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli volumes delete " + shellQuote(id),
+                description: "Delete the detached volume and all of its data.",
+                destructive: true
+            }
+        ]
+    }
+
+    if rtId == "linode" {
+        id := extractResourceId(resource, "")
+        if id == "" { return [] }
+        return [
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli linodes disks-list " + shellQuote(id),
+                description: "List the Linode's disks to find the one to keep as an image.",
+                destructive: false
+            },
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli images create --disk_id \"$LINODE_DISK_ID\" --label " + shellQuote(preDeleteLabel(resource, 50)),
+                description: "Capture the disk as a private image so the Linode can be recreated later.",
+                destructive: false,
+                placeholders: [diskPlaceholder()]
+            },
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli linodes delete " + shellQuote(id),
+                description: "Delete the powered-off Linode and its disks, which stops its billing.",
+                destructive: true
+            }
+        ]
+    }
+
+    if rtId == "reserved-ip" {
+        ip := extractResourceId(resource, "address")
+        if ip == "" { return [] }
+        return [
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli networking reserved-ip-delete " + shellQuote(ip),
+                description: "Unreserve the unassigned IP; the address cannot be got back.",
+                destructive: true
+            }
+        ]
+    }
+
+    if rtId == "nodebalancer" {
+        id := extractResourceId(resource, "")
+        if id == "" { return [] }
+        return [
+            Json {
+                tool: "linode-cli",
+                command: "linode-cli nodebalancers delete " + shellQuote(id),
+                description: "Delete the NodeBalancer that has no backend nodes; its IPs are released.",
+                destructive: true
+            }
+        ]
+    }
+
+    return []
+}

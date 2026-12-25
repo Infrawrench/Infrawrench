@@ -1,0 +1,370 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, toLower, join } from "std/str"
+import { fixed } from "std/math"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+
+export func enrichQuotasKey() string { return "__quotas" }
+export func enrichInvoiceKey() string { return "__invoice" }
+export func enrichRolesKey() string { return "__roles" }
+
+func inProgressStatuses() string[] {
+    return [
+        "PENDING",
+        "PROVISIONING",
+        "SCHEDULED",
+        "ALLOCATING",
+        "STARTING",
+        "CANCELING",
+        "STOPPING"
+    ]
+}
+
+export func resourceStatus(resource: Json) string {
+    s := toUpper(resource.get("fields").text("status"))
+    rt := resource.text("resourceTypeId")
+    if rt == "app" || rt == "service" || rt == "deployment" || rt == "instance" {
+        if s == "HEALTHY" { return "healthy" }
+        if s == "DEGRADED" { return "degraded" }
+        if s == "UNHEALTHY" || s == "ERROR" || s == "ERRORING" { return "error" }
+        if s == "PAUSED" || s == "SLEEPING" || s == "STOPPED" || s == "CANCELED" || s == "STASHED" {
+            return "info"
+        }
+        if includes(inProgressStatuses(), s) || s == "RESUMING" || s == "PAUSING" {
+            return "provisioning"
+        }
+        return "info"
+    }
+    if rt == "domain" {
+        if s == "ACTIVE" { return "healthy" }
+        if s == "ERROR" { return "error" }
+        return "provisioning"
+    }
+    if rt == "volume" || rt == "snapshot" {
+        v := toLower(s)
+        if v == "attached" || v == "available" { return "healthy" }
+        if v == "detached" { return "info" }
+        return "provisioning"
+    }
+    if rt == "organization" {
+        if s == "ACTIVE" { return "healthy" }
+        if s == "WARNING" { return "degraded" }
+        return "error"
+    }
+    return "info"
+}
+
+func pluginActionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptActionNode(label: string, command: string, description: string, fields: Json[], submitLabel: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json {
+            "type": "prompt-nosql-command",
+            command,
+            title: label,
+            description,
+            fields,
+            submitLabel
+        }
+    }
+}
+
+export func consoleUrl(resource: Json) string {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    if rt == "service" { return "https://app.koyeb.com/services/" + resource.text("externalId") }
+    if rt == "app" { return "https://app.koyeb.com/apps/" + resource.text("externalId") }
+    if rt == "deployment" || rt == "instance" {
+        sid := f.text("serviceId")
+        return sid != "" ? "https://app.koyeb.com/services/" + sid : ""
+    }
+    if rt == "secret" { return "https://app.koyeb.com/secrets" }
+    if rt == "domain" { return "https://app.koyeb.com/domains" }
+    if rt == "volume" || rt == "snapshot" { return "https://app.koyeb.com/volumes" }
+    if rt == "organization" { return "https://app.koyeb.com/settings" }
+    return ""
+}
+
+func headerActions(resource: Json) Json[] {
+    f := resource.get("fields")
+    s := f.text("status")
+    rt := resource.text("resourceTypeId")
+    var actions: Json[] = []
+    if rt == "app" || rt == "service" {
+        if rt == "service" && s != "PAUSED" {
+            actions.push(pluginActionNode("Redeploy", "redeploy", "", "Redeploy started.", false))
+            actions.push(pluginActionNode("Rebuild Without Cache", "redeploy-no-cache", "", "Rebuild started without the build cache.", false))
+            if f.text("type") != "DATABASE" {
+                minDef := f.get("minScale").present() ? f.text("minScale") : "1"
+                actions.push(promptActionNode(
+                    "Set Instances",
+                    "scale",
+                    "Run a fixed number of instances per region. Edit min and max instances to change autoscaling instead.",
+                    [
+                        Json {
+                            key: "instances",
+                            label: "Instances",
+                            kind: "number",
+                            required: true,
+                            minValue: 0,
+                            defaultValue: minDef
+                        }
+                    ],
+                    "Scale"
+                ))
+            }
+        }
+        if s == "PAUSED" || s == "PAUSING" {
+            actions.push(pluginActionNode("Resume", "resume", "", "Resume requested.", false))
+        } else {
+            confirmText := rt == "app" ?
+                "Pause every service in this app? Paused services stop billing for compute." :
+                "Pause this service? It stops serving and stops billing for compute."
+            actions.push(pluginActionNode("Pause", "pause", confirmText, "Pause requested.", true))
+        }
+    } else if rt == "deployment" {
+        if includes(inProgressStatuses(), s) {
+            actions.push(pluginActionNode("Cancel", "cancel", "Cancel this deployment?", "Cancellation requested.", true))
+        }
+        if !f.flag("active") && (s == "STOPPED" || s == "HEALTHY" || s == "STASHED") {
+            actions.push(pluginActionNode("Redeploy This Version", "rollback", "Deploy this version's definition (and commit) again?", "Rollback deployment started.", false))
+        }
+    } else if rt == "domain" {
+        if f.text("type") == "CUSTOM" {
+            actions.push(pluginActionNode("Check DNS", "refresh", "", "Domain check requested.", false))
+        }
+    } else if rt == "volume" {
+        volName := f.text("name") != "" ? f.text("name") : "volume"
+        actions.push(promptActionNode(
+            "Take Snapshot",
+            "snapshot",
+            "Snapshot the volume. Snapshots can seed new volumes.",
+            [
+                Json {
+                    key: "name",
+                    label: "Snapshot name",
+                    kind: "text",
+                    required: true,
+                    defaultValue: volName + "-snapshot"
+                }
+            ],
+            "Snapshot"
+        ))
+    }
+    url := consoleUrl(resource)
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open in Koyeb",
+            action: Json { "type": "open-url", url }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+func koyebFieldItems(resource: Json, resourceTypes: Json[]) Json[] {
+    rt := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for typeDef in resourceTypes {
+        if typeDef.text("id") != rt { continue }
+        for defField in typeDef.rows("fields") {
+            if defField.text("kind") == "password" { continue }
+            fKey := defField.text("key")
+            val := fields.get(fKey)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            displayVal := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            var item = Json { key: defField.text("label"), value: displayVal }
+            if testPattern("(id|url|command|path)$", "i", fKey) {
+                item = item.set("copyable", jsonValue(true))
+            }
+            items.push(item)
+        }
+    }
+    return items
+}
+
+func enrichedSections(resource: Json) Json[] {
+    f := resource.get("fields")
+    var out: Json[] = []
+    quotasRaw := f.text(enrichQuotasKey())
+    if quotasRaw != "" {
+        quotas := readJson(quotasRaw).list()
+        if quotas.length > 0 {
+            var qRows: Json[] = []
+            for q in quotas {
+                unitStr := q.text("unit")
+                usedStr := q.text("used") + (unitStr != "" ? " " + unitStr : "")
+                qRows.push(Json {
+                    cells: Json {
+                        name: q.text("name"),
+                        used: usedStr,
+                        limit: q.text("limit")
+                    }
+                })
+            }
+            out.push(Json {
+                kind: "section",
+                title: "Quotas",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "name", label: "Limit" },
+                            Json { key: "used", label: "Used" },
+                            Json { key: "limit", label: "Allowed" }
+                        ],
+                        rows: qRows
+                    }
+                ]
+            })
+        }
+    }
+    invRaw := f.text(enrichInvoiceKey())
+    if invRaw != "" {
+        invoice := readJson(invRaw).list()
+        if invoice.length > 0 {
+            var invRows: Json[] = []
+            for line in invoice {
+                qtyStr := line.get("quantity").present() ? line.text("quantity") : ""
+                invRows.push(Json {
+                    cells: Json {
+                        label: line.text("label"),
+                        quantity: qtyStr,
+                        amount: fixed(line.num("amount"), 2)
+                    }
+                })
+            }
+            out.push(Json {
+                kind: "section",
+                title: "Current Invoice",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "label", label: "Item" },
+                            Json { key: "quantity", label: "Quantity" },
+                            Json { key: "amount", label: "Amount (USD)" }
+                        ],
+                        rows: invRows
+                    }
+                ]
+            })
+        }
+    }
+    rolesRaw := f.text(enrichRolesKey())
+    if rolesRaw != "" {
+        rolesList := readJson(rolesRaw).list()
+        if rolesList.length > 0 {
+            var rStrings: string[] = []
+            for r in rolesList { rStrings.push(r.asText()) }
+            out.push(Json {
+                kind: "section",
+                title: "Database Roles",
+                children: [
+                    Json { kind: "text", content: join(rStrings, ", "), variant: "mono" }
+                ]
+            })
+        }
+    }
+    return out
+}
+
+export func renderKoyebDetail(resource: Json, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json { kind: "key-value-list", items: koyebFieldItems(resource, resourceTypes) }
+            ]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, rt)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoints",
+            children: [
+                Json { kind: "key-value-list", items: outputs }
+            ]
+        })
+    }
+    for sec in enrichedSections(resource) {
+        sections.push(sec)
+    }
+
+    hasLogs := (rt == "service" || rt == "deployment" || rt == "instance") && f.text("type") != "DATABASE"
+    regText := f.text("regions") != "" ? f.text("regions") : f.text("region")
+    typeLower := f.text("type") != "" ? toLower(f.text("type")) : ""
+    subtitle := joinSubtitle([
+        resourceTypeDisplayName(resourceTypes, rt),
+        typeLower,
+        f.text("appName"),
+        regText
+    ])
+
+    var statusNode = Json {
+        kind: "status-dot",
+        status: resourceStatus(resource)
+    }
+    if f.text("status") != "" {
+        statusNode = statusNode.set("label", jsonValue(toLower(f.text("status"))))
+    }
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: statusNode,
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if hasLogs {
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+export func renderKoyebSidebarItem(resource: Json) Json {
+    label := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

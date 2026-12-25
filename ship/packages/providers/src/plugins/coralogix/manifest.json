@@ -1,0 +1,306 @@
+{
+  "id": "coralogix",
+  "egressHosts": [
+    "api.eu1.coralogix.com",
+    "api.eu2.coralogix.com",
+    "api.us1.coralogix.com",
+    "api.us2.coralogix.com",
+    "api.us3.coralogix.com",
+    "api.ap1.coralogix.com",
+    "api.ap2.coralogix.com",
+    "api.ap3.coralogix.com",
+    "api.gov1.coralogixgov.us"
+  ],
+  "displayName": "Coralogix",
+  "description": "Observability platform for logs, metrics and traces. Track usage and estimated cost by pillar and TCO priority, watch the daily quota, and manage alerts, dashboards, TCO policies, parsing rules, enrichments, webhooks and Events2Metrics.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#FFFFFF\"/><g transform=\"translate(4.09,4.09) scale(0.66)\"><circle cx=\"69.6\" cy=\"69.6\" r=\"62.6\" fill=\"#3CC48F\"/><path fill=\"#AEFFDC\" d=\"M69.6,139.1C31.2,139.1,0,107.9,0,69.6C0,31.2,31.2,0,69.6,0s69.6,31.2,69.6,69.6C139.1,107.9,107.9,139.1,69.6,139.1z M69.6,13.8c-30.7,0-55.7,25-55.7,55.7c0,30.7,25,55.7,55.7,55.7s55.7-25,55.7-55.7C125.3,38.8,100.3,13.8,69.6,13.8z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "region",
+      "label": "Coralogix Region",
+      "description": "The region (Coralogix domain) your team lives in, read from the address you sign in at: team.coralogix.com is EU1, team.app.eu2.coralogix.com is EU2, team.app.coralogix.us is US1, team.app.cx498.coralogix.com is US2. Keys only work in their own region.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "eu1",
+      "regions": [
+        {
+          "id": "eu1",
+          "label": "EU1",
+          "location": "AWS eu-west-1 (Ireland), coralogix.com",
+          "flag": "🇮🇪"
+        },
+        {
+          "id": "eu2",
+          "label": "EU2",
+          "location": "AWS eu-north-1 (Stockholm), app.eu2.coralogix.com",
+          "flag": "🇸🇪"
+        },
+        {
+          "id": "us1",
+          "label": "US1",
+          "location": "AWS us-east-2 (Ohio), app.coralogix.us",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us2",
+          "label": "US2",
+          "location": "AWS us-west-2 (Oregon), app.cx498.coralogix.com",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us3",
+          "label": "US3",
+          "location": "GCP us-central1 (Iowa), app.us3.coralogix.com",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "ap1",
+          "label": "AP1",
+          "location": "AWS ap-south-1 (Mumbai), app.coralogix.in",
+          "flag": "🇮🇳"
+        },
+        {
+          "id": "ap2",
+          "label": "AP2",
+          "location": "AWS ap-southeast-1 (Singapore), app.coralogixsg.com",
+          "flag": "🇸🇬"
+        },
+        {
+          "id": "ap3",
+          "label": "AP3",
+          "location": "AWS ap-southeast-3 (Jakarta), app.ap3.coralogix.com",
+          "flag": "🇮🇩"
+        },
+        {
+          "id": "gov1",
+          "label": "GOV1",
+          "location": "AWS GovCloud us-gov-west-1, app.gov1.coralogixgov.us",
+          "flag": "🇺🇸"
+        }
+      ],
+      "helpLink": {
+        "label": "Find your Coralogix domain",
+        "url": "https://coralogix.com/docs/user-guides/account-management/account-settings/coralogix-domain/"
+      }
+    },
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Team API key from Settings, API Keys (a Personal key works too, with its owner's permissions). Attach the DataUsage preset for usage and cost, and the Alerts, Dashboards, TCOPolicies, ParsingRules, Enrichments, OutboundWebhooks and Events2Metrics presets for the matching resources. Not a Send-Your-Data key: those only ingest data.",
+      "sensitive": true,
+      "helpLink": {
+        "label": "Create a Coralogix API key",
+        "url": "https://coralogix.com/docs/user-guides/account-management/api-keys/api-keys/"
+      }
+    },
+    {
+      "key": "unitPrice",
+      "label": "Price per Unit (USD)",
+      "description": "What one Coralogix unit costs on your plan. Coralogix reports usage in units, not money, so cost is units multiplied by this price. Leave the published $1.50 per unit or enter your contracted rate. You can edit it later.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "1.50",
+      "placeholder": "1.50",
+      "helpLink": {
+        "label": "How Coralogix units are priced",
+        "url": "https://coralogix.com/docs/user-guides/account-management/payment-and-billing/data-usage/"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3,
+    "estimated": true
+  },
+  "quotas": {
+    "label": "Quota and limits",
+    "increaseUrl": "https://coralogix.com/docs/user-guides/account-management/payment-and-billing/quota-rules/",
+    "partial": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "costs",
+        "label": "Data usage and cost",
+        "description": "Daily units and GB by pillar and TCO priority, priced into estimated cost, and the team's daily quota usage.",
+        "requiredPermissions": [
+          {
+            "id": "data-usage:Read",
+            "label": "View Data Usage Metrics"
+          },
+          {
+            "id": "data-usage:Manage",
+            "label": "Enable and disable Data Usage Metrics"
+          }
+        ]
+      },
+      {
+        "id": "alerts",
+        "label": "Alerts",
+        "description": "List alert definitions and their trigger history; edit, enable and disable them.",
+        "requiredPermissions": [
+          {
+            "id": "alerts:ReadConfig",
+            "label": "View alert settings"
+          },
+          {
+            "id": "alerts:UpdateConfig",
+            "label": "Manage alert settings"
+          }
+        ]
+      },
+      {
+        "id": "dashboards",
+        "label": "Dashboards",
+        "requiredPermissions": [
+          {
+            "id": "team-dashboards:Read",
+            "label": "View public Custom Dashboards"
+          },
+          {
+            "id": "team-dashboards:Update",
+            "label": "Manage public Custom Dashboards"
+          }
+        ]
+      },
+      {
+        "id": "tco",
+        "label": "TCO policies",
+        "description": "List TCO policies, change their priority and chart the volume they match.",
+        "requiredPermissions": [
+          {
+            "id": "logs.tco:ReadPolicies",
+            "label": "View log TCO policies"
+          },
+          {
+            "id": "logs.tco:UpdatePolicies",
+            "label": "Manage log TCO policies"
+          },
+          {
+            "id": "spans.tco:ReadPolicies",
+            "label": "View tracing TCO policies"
+          },
+          {
+            "id": "spans.tco:UpdatePolicies",
+            "label": "Manage tracing TCO policies"
+          }
+        ]
+      },
+      {
+        "id": "parsing",
+        "label": "Parsing rules",
+        "requiredPermissions": [
+          {
+            "id": "parsing-rules:ReadConfig",
+            "label": "View parsing rules"
+          },
+          {
+            "id": "parsing-rules:UpdateConfig",
+            "label": "Manage parsing rules"
+          }
+        ]
+      },
+      {
+        "id": "enrichments",
+        "label": "Enrichments",
+        "requiredPermissions": [
+          {
+            "id": "geo-enrichment:ReadConfig",
+            "label": "View Geo Enrichment"
+          },
+          {
+            "id": "geo-enrichment:UpdateConfig",
+            "label": "Manage Geo Enrichment"
+          },
+          {
+            "id": "security-enrichment:ReadConfig",
+            "label": "View threat intelligence enrichment"
+          },
+          {
+            "id": "team-custom-enrichment:ReadConfig",
+            "label": "View Custom Enrichment"
+          },
+          {
+            "id": "team-custom-enrichment:UpdateConfig",
+            "label": "Manage Custom Enrichment"
+          },
+          {
+            "id": "cloud-metadata-enrichment:ReadConfig",
+            "label": "View AWS Enrichment"
+          }
+        ]
+      },
+      {
+        "id": "webhooks",
+        "label": "Outbound webhooks",
+        "requiredPermissions": [
+          {
+            "id": "outbound-webhooks:ReadConfig",
+            "label": "View outbound webhooks"
+          },
+          {
+            "id": "outbound-webhooks:UpdateConfig",
+            "label": "Manage outbound webhooks"
+          }
+        ]
+      },
+      {
+        "id": "quota",
+        "label": "Quota rules",
+        "description": "How the daily quota is shared between entity types, and editing it.",
+        "requiredPermissions": [
+          {
+            "id": "team-quota-rules:Read",
+            "label": "View team quota rules"
+          },
+          {
+            "id": "team-quota-rules:Manage",
+            "label": "Manage team quota rules"
+          }
+        ]
+      },
+      {
+        "id": "events2metrics",
+        "label": "Events2Metrics",
+        "requiredPermissions": [
+          {
+            "id": "logs.events2metrics:ReadConfig",
+            "label": "View Events2Metrics for logs"
+          },
+          {
+            "id": "logs.events2metrics:UpdateConfig",
+            "label": "Manage Events2Metrics for logs"
+          },
+          {
+            "id": "spans.events2metrics:ReadConfig",
+            "label": "View Events2Metrics for spans"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "API key presets and permissions",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://status.coralogix.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.coralogix.com"
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 2
+  }
+}

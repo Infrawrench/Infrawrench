@@ -1,0 +1,214 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { toLower, containsText } from "std/str"
+import { exportOrgPdf } from "@infrawrench/ship-ui-core/dashboards"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { DeliverySection } from "../delivery/DeliveryDialog"
+import { Conversation } from "../chat/Conversation"
+import { conversationPath } from "../chat/model"
+import { CanvasBlocks } from "./Blocks"
+import { CanvasHeader, ProposedChange } from "./Header"
+import { canvasModel, canvasPath, canvasCommand, saveCanvas, readCanvas, drawCanvas, runCanvas } from "./model"
+
+export func CanvasDetail(trackers: Json, onFile: (finding: Json) => void, org: string, token: string, id: string, scope: string, revision: number, starred: bool, starDisabled: bool,
+    back: () => void, star: (name: string) => void, dashboard: (board: string) => void, modal: (data: string) => void,
+    annotate: (date: string, note: string) => void, refreshChats: () => void) {
+    var owner = ""
+    var generation = 0
+    var loaded = ""
+    var reload = 0
+    var canvas = ""
+    var missing = false
+    var issue = ""
+    var busy = false
+    var pdf = false
+    var view = ""
+    var thread = ""
+    var chat = false
+    var chatData = ""
+    var seen = ""
+    var proposal = ""
+    var preview = false
+    var refresh = 0
+    var running = false
+    var queried = ""
+    var previewView = ""
+    if owner != scope {
+        owner = scope
+        generation = generation + 1
+        loaded = ""
+        reload = 0
+        canvas = ""
+        issue = ""
+        missing = false
+        busy = false
+        pdf = false
+        view = ""
+        thread = ""
+        chat = false
+        chatData = ""
+        seen = ""
+        proposal = ""
+        preview = false
+        refresh = 0
+        running = false
+        queried = ""
+        previewView = ""
+    }
+    path := canvasPath(id)
+    version := scope + "/" + generation + "/" + revision + "/" + reload
+    if loaded != version {
+        ticket := version
+        loaded = ticket
+        issue = ""
+        fresh := canvas == ""
+        spawn (() => {
+            next := readCanvas(org,token,id)
+            if loaded != ticket { return }
+            message := jsonField(next,"error")
+            if message != "" {
+                missing = containsText(toLower(message),"not found") || containsText(message,"404")
+                issue = message
+                return
+            }
+            missing = false
+            canvas = next
+            if thread == "" { thread = jsonField(next,"conversationId") }
+            if fresh && thread != "" && jsonSubArray(jsonField(next,"spec"),"blocks").length == 0 { chat = true }
+            if fresh && thread != "" {
+                detail := orgRequest(org,token,"GET",conversationPath(thread),"")
+                if loaded == ticket && jsonField(detail,"error") == "" { chatData = detail }
+            }
+        })()
+    }
+    if chatData != "" && seen != chatData {
+        data := chatData
+        seen = data
+        ticket := generation
+        spawn (() => {
+            response := canvasModel("proposal",setText(data,"id",id))
+            if generation != ticket || seen != data { return }
+            next := jsonField(response,"proposal")
+            if next != proposal { preview = false; previewView = ""; proposal = next }
+        })()
+    }
+    showing := preview && proposal != ""
+    runKey := scope + "/" + generation + "/" + revision + "/" + jsonField(canvas,"updatedAt") + "/" + refresh + "/" + (showing ? proposal : "")
+    if canvas != "" && queried != runKey {
+        ticket := runKey
+        queried = ticket
+        running = true
+        current := canvas
+        proposed := showing ? proposal : ""
+        if proposed != "" { previewView = "" }
+        spawn (() => {
+            response := runCanvas(org,token,id,proposed)
+            if queried != ticket { return }
+            failure := jsonField(response,"error")
+            next := drawCanvas(current,failure == "" ? response : "",proposed)
+            if queried != ticket { return }
+            running = false
+            issue = failure == "" ? jsonField(next,"error") : failure
+            if proposed != "" { previewView = next } else if issue == "" || view == "" { view = next }
+        })()
+    }
+    if missing {
+        return (
+            <div class="flex flex-col flex-1 items-center justify-center gap-2 text-sm text-on-surface-faint">
+                <span>This canvas was deleted or is not shared with you.</span>
+                <button class="underline" onClick={back}>All canvases</button>
+            </div>
+        )
+    }
+    placements := jsonSubArray(canvas,"placements")
+    return (
+        <div class="flex flex-1 min-h-0">
+            <div id={"canvas-" + id} class="flex-1 flex flex-col min-w-0 overflow-y-auto">
+                <div class="mx-auto w-full max-w-5xl p-6 flex flex-col gap-4 shrink-0">
+                    <CanvasHeader canvas={canvas} refreshed={jsonField(view,"refreshed")} busy={busy} running={running} chat={chat} pdf={pdf}
+                        starred={starred} starDisabled={starDisabled} act={(action: string) => {
+                            if action == "back" { back(); return }
+                            if action == "run" { refresh = refresh + 1; return }
+                            if action == "star" { star(jsonField(canvas,"name")); return }
+                            ticket := generation
+                            if action == "pdf" {
+                                pdf = true
+                                name := jsonField(canvas,"name")
+                                spawn (() => {
+                                    saved := exportOrgPdf(org,token,path,name,"canvas")
+                                    if generation != ticket { return }
+                                    pdf = false
+                                    issue = saved ? "" : "Couldn't export the canvas as a PDF."
+                                })()
+                                return
+                            }
+                            if action == "chat" {
+                                if thread != "" { chat = !chat; return }
+                                busy = true
+                                spawn (() => {
+                                    result := orgRequest(org,token,"POST",path + "/conversation","{}")
+                                    if generation != ticket { return }
+                                    busy = false
+                                    issue = jsonField(result,"error")
+                                    if jsonField(result,"conversationId") != "" {
+                                        thread = jsonField(result,"conversationId")
+                                        chat = true
+                                        refreshChats()
+                                    }
+                                })()
+                                return
+                            }
+                            modal(setText(canvasCommand(action,canvas,""),"placements",jsonField(view,"placements")))
+                        }} />
+                    {issue != "" ? (
+                        <div role="alert" class="flex gap-2 text-sm text-danger">
+                            <span class="whitespace-normal">{issue}</span>
+                            {canvas == "" ? (<button class="underline" onClick={() => { reload = reload + 1 }}>Retry</button>) : null}
+                        </div>
+                    ) : null}
+                    {proposal != "" ? (<ProposedChange proposal={proposal} preview={showing} toggle={() => { preview = !preview }} />) : null}
+                    <CanvasBlocks trackers={trackers} onFile={onFile} view={showing ? previewView : view} org={org} token={token} scope={runKey} compact={false}
+                        editing={!showing} busy={busy} annotate={annotate}
+                        edit={(action: string, block: string) => {
+                            if busy || showing || canvas == "" { return }
+                            command := canvasCommand(action,canvas,block)
+                            if action == "chart" { modal(command); return }
+                            busy = true
+                            issue = ""
+                            ticket := generation
+                            spawn (() => {
+                                response := saveCanvas(org,token,command)
+                                if generation != ticket { return }
+                                busy = false
+                                issue = jsonField(response,"error")
+                                if issue == "" {
+                                    canvas = response
+                                    refresh = refresh + 1
+                                }
+                            })()
+                        }} />
+                    {placements.length > 0 ? (
+                        <div class="flex flex-wrap items-center gap-1 text-xs text-on-surface-faint">
+                            <span>Shown on:</span>
+                            {placements.map((board) => (
+                                <button class="underline hover:text-on-surface-secondary" onClick={() => { dashboard(board) }}>{jsonField(board,"dashboardName")}</button>
+                            ))}
+                        </div>
+                    ) : null}
+                    <DeliverySection org={org} token={token} instance={version} path={path + "/notifications"} dashboard={false} canManage={true}
+                        choose={(mode: string, row: string) => {
+                            data := canvasCommand(mode == "confirm" ? "delete-schedule" : "schedule",canvas,"")
+                            modal(row == "" ? data : jsonSet(data,"delivery",row))
+                        }} />
+                </div>
+            </div>
+            {chat && thread != "" && canvas != "" ? (
+                <div class="w-[420px] shrink-0 border-l border-border min-h-0 flex flex-col">
+                    <Conversation org={org} token={token} id={thread} scope={scope} title="Chat" model="" placeholder="Ask for a change, e.g. split by region"
+                        initial={jsonSubArray(jsonField(canvas,"spec"),"blocks").length == 0 ? jsonField(canvas,"prompt") : ""}
+                        activity={(data: string) => { chatData = data; reload = reload + 1; refreshChats() }} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

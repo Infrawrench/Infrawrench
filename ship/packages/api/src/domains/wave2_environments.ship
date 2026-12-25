@@ -1,0 +1,543 @@
+import { scheduleRoutes } from "../schedules"
+import { Side, compareSides } from "../environment_diff"
+import { environmentRoutes } from "../environment_templates"
+import { activeFreeze } from "../freezes"
+import { httpJson } from "std/http"
+import { SqlDb, sqlQueryOne } from "std/sql"
+import { jsonValue } from "std/json"
+import { dict, includes, sorted } from "std/collections"
+import { trim, contains, split, replace, len, substring, indexOf } from "std/str"
+import { floor, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { Gh, connectedTo, githubBranchSha, githubConfigured, githubCreateBranch, githubDefaultBranch, githubFile, githubPullRequest, githubPutFile, githubRefusal, githubRepos, isConnected, repoNameFits, repoPathFits } from "../github"
+import { compareLabels } from "std/intl"
+import { nowUnix, newId, listDomainRecords, getDomainRecord, upsertDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { currentMillis, hasPermission, isoAt, recordAuditEvent } from "../auth"
+import { rowsOrLog } from "../found"
+import { leaseRoutes } from "../lease_routes"
+import { infraenvRoutes, parseInfraenv } from "../infraenv"
+import { accountPlugin } from "../provider_call"
+
+// ---------------------------------------------------------------------------
+// Shared Helpers
+// ---------------------------------------------------------------------------
+
+const MAX_INFRAENV_LENGTH = 262144
+const OFFSET_DATETIME_RE = "^\\d{4}-\\d{2}-\\d{2}T([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d(\\.\\d+)?)?(Z|[+-]\\d{2}:?\\d{2})$"
+
+func actorIdOf(ctx: RouteContext) string {
+    if ctx.principal.userId != "" { return ctx.principal.userId }
+    if ctx.principal.apiKeyId != "" { return ctx.principal.apiKeyId }
+    return ctx.principal.agentId
+}
+
+func unixToIso(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func parseNonNegInt(raw: string) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return -1 }
+    digits := "0123456789"
+    var acc = 0
+    var i = 0
+    n := len(cleaned)
+    for i < n {
+        ch := substring(cleaned, i, i + 1)
+        d := indexOf(digits, ch)
+        if d < 0 { return -1 }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    return acc
+}
+
+func parseIsoTimestampMs(raw: string) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return -1 }
+    if !testPattern(OFFSET_DATETIME_RE, "", cleaned) { return -1 }
+    ms := isoMillis(cleaned)
+    if !finite(ms) { return -1 }
+    return ms
+}
+
+func resolvePlugin(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        p := ctx.services.plugins
+        if p.has(pluginId) {
+            return p.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func pluginDisplayName(ctx: RouteContext, pluginId: string) string {
+    return match resolvePlugin(ctx, pluginId) {
+        plugin: Plugin => {
+            n := plugin.manifest.text("displayName")
+            return n != "" ? n : pluginId
+        },
+        _ => pluginId,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Change Freezes (6 routes)
+// ---------------------------------------------------------------------------
+
+const FREEZE_DOMAIN = "change_freezes"
+
+func formatFreezeWire(rec: Json) Json {
+    reasonVal := rec.get("reason").kind() == "string" ? jsonValue(rec.text("reason")) : jsonValue(null)
+    endsVal := rec.get("endsAt").kind() == "string" && rec.text("endsAt") != "" ? jsonValue(rec.text("endsAt")) : jsonValue(null)
+    createdByVal := rec.get("createdByUserId").kind() == "string" && rec.text("createdByUserId") != "" ? jsonValue(rec.text("createdByUserId")) : jsonValue(null)
+    endedByVal := rec.get("endedByUserId").kind() == "string" && rec.text("endedByUserId") != "" ? jsonValue(rec.text("endedByUserId")) : jsonValue(null)
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        reason: reasonVal,
+        startsAt: rec.text("startsAt"),
+        endsAt: endsVal,
+        active: rec.flag("active"),
+        createdByUserId: createdByVal,
+        endedByUserId: endedByVal,
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func validateFreezeBody(body: Json, nowMs: number) Json {
+    if body.kind() != "object" {
+        return Json { valid: false, message: "Invalid freeze window" }
+    }
+    allowed := ["name", "reason", "startsAt", "endsAt"]
+    for k in body.keys() {
+        if !includes(allowed, k) {
+            return Json { valid: false, message: "Invalid freeze window" }
+        }
+    }
+    if body.get("name").kind() != "string" {
+        return Json { valid: false, message: "Invalid freeze window" }
+    }
+    name := body.text("name")
+    if name == "" || len(name) > 120 {
+        return Json { valid: false, message: "Invalid freeze window" }
+    }
+    var reasonJson = jsonValue(null)
+    if body.get("reason").exists() && body.get("reason").kind() != "null" {
+        if body.get("reason").kind() != "string" || len(body.text("reason")) > 2000 {
+            return Json { valid: false, message: "Invalid freeze window" }
+        }
+        reasonJson = jsonValue(body.text("reason"))
+    }
+    var startsMs = nowMs
+    var startsIso = isoFromMillis(nowMs)
+    if body.get("startsAt").exists() && body.get("startsAt").kind() != "null" {
+        if body.get("startsAt").kind() != "string" {
+            return Json { valid: false, message: "Invalid freeze window" }
+        }
+        parsedStart := parseIsoTimestampMs(body.text("startsAt"))
+        if parsedStart < 0 {
+            return Json { valid: false, message: "Invalid freeze window" }
+        }
+        startsMs = parsedStart
+        startsIso = isoFromMillis(parsedStart)
+    }
+    var endsJson = jsonValue(null)
+    if body.get("endsAt").exists() && body.get("endsAt").kind() != "null" {
+        if body.get("endsAt").kind() != "string" {
+            return Json { valid: false, message: "Invalid freeze window" }
+        }
+        parsedEnd := parseIsoTimestampMs(body.text("endsAt"))
+        if parsedEnd < 0 {
+            return Json { valid: false, message: "Invalid freeze window" }
+        }
+        if parsedEnd <= startsMs {
+            return Json { valid: false, message: "endsAt must be after startsAt" }
+        }
+        endsJson = jsonValue(isoFromMillis(parsedEnd))
+    }
+    return Json {
+        valid: true,
+        name,
+        reason: reasonJson,
+        startsAt: startsIso,
+        endsAt: endsJson
+    }
+}
+
+func changeFreezesRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/change-freezes",
+            auth: "org",
+            permission: "freezes:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := listDomainRecords(ctx.db, FREEZE_DOMAIN, orgId)
+                var out: Json[] = []
+                for rec in rows {
+                    out.push(formatFreezeWire(rec))
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/change-freezes/status",
+            auth: "org",
+            permission: "freezes:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                active := getDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, activeFreeze(ctx.db, orgId, stamp).text("id"))
+                if active.text("id") == "" {
+                    return httpJson(200, Json { freeze: jsonValue(null) }, Json {})
+                }
+                return httpJson(200, Json { freeze: formatFreezeWire(active) }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/change-freezes",
+            auth: "org",
+            permission: "freezes:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                v := validateFreezeBody(ctx.bodyJson, currentMillis(ctx.services))
+                if !v.flag("valid") {
+                    return jsonError(400, v.text("message"))
+                }
+                freezeId := newId("frz")
+                nowIso := unixToIso(stamp)
+                actor := actorIdOf(ctx)
+                rec := Json {
+                    id: freezeId,
+                    name: v.text("name"),
+                    reason: v.get("reason"),
+                    startsAt: v.text("startsAt"),
+                    endsAt: v.get("endsAt"),
+                    active: true,
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    endedByUserId: jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, freezeId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create change freeze") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.create", "change_freeze", freezeId, Json {
+                    name: v.text("name"),
+                    startsAt: v.text("startsAt"),
+                    endsAt: v.get("endsAt")
+                })
+                return httpJson(200, formatFreezeWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/change-freezes/:id",
+            auth: "org",
+            permission: "freezes:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                freezeId := paramOf(ctx, "id")
+                stamp := nowUnix(ctx)
+                v := validateFreezeBody(ctx.bodyJson, currentMillis(ctx.services))
+                if !v.flag("valid") {
+                    return jsonError(400, v.text("message"))
+                }
+                existing := getDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, freezeId)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                nowIso := unixToIso(stamp)
+                updated := existing.merge(Json {
+                    name: v.text("name"),
+                    reason: v.get("reason"),
+                    // Left out, it began when it did.
+                    startsAt: ctx.bodyJson.text("startsAt") != "" ? v.get("startsAt") : existing.get("startsAt"),
+                    endsAt: v.get("endsAt"),
+                    updatedAtIso: nowIso
+                })
+                saved := upsertDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, freezeId, updated, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to update change freeze") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.update", "change_freeze", freezeId, Json {
+                    name: v.text("name"),
+                    endsAt: v.get("endsAt")
+                })
+                return httpJson(200, formatFreezeWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/change-freezes/:id/end",
+            auth: "org",
+            permission: "freezes:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                freezeId := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, freezeId)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                actor := actorIdOf(ctx)
+                updated := existing.merge(Json {
+                    active: false,
+                    endsAt: isoFromMillis(currentMillis(ctx.services)),
+                    endedByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    updatedAtIso: nowIso
+                })
+                saved := upsertDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, freezeId, updated, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to end change freeze") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.end", "change_freeze", freezeId, Json {
+                    name: saved.text("name")
+                })
+                return httpJson(200, formatFreezeWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/change-freezes/:id",
+            auth: "org",
+            permission: "freezes:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                freezeId := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, FREEZE_DOMAIN, orgId, freezeId)
+                if !deleted { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.delete", "change_freeze", freezeId, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+func findOrgAccount(db: SqlDb, orgId: string, accountId: string) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT id, plugin_id, display_name, 'active' AS status FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+        [jsonValue(accountId), jsonValue(orgId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => {
+            if !row.present() || row.text("id") == "" { return Json {} }
+            return row
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Environment Diff (1 route)
+// ---------------------------------------------------------------------------
+
+func sideOf(db: SqlDb, orgId: string, account: Json) Side {
+    rows := rowsOrLog(
+        db,
+        "Environment diff",
+        "SELECT id, resource_type_id, external_id, display_name, fields_json, outputs_json FROM resources WHERE organization_id = $1 AND account_id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), account.get("id")]
+    )
+    return Side { accountId: account.text("id"), accountName: account.text("display_name"), rows }
+}
+
+func environmentDiffRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/environment-diff",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountAId := trim(ctx.req.queryParam("a"))
+                accountBId := trim(ctx.req.queryParam("b"))
+                if accountAId == "" || accountBId == "" {
+                    return jsonError(400, "Both a and b account ids are required")
+                }
+                if accountAId == accountBId {
+                    return jsonError(400, "a and b must be different accounts")
+                }
+                rtFilter := trim(ctx.req.queryParam("resourceTypeId"))
+                includeIdentity := ctx.req.queryParam("includeIdentityFields") == "true"
+
+                accA := findOrgAccount(ctx.db, orgId, accountAId)
+                if accA.text("id") == "" {
+                    return jsonError(404, "No account " + accountAId + " in this organization.")
+                }
+                accB := findOrgAccount(ctx.db, orgId, accountBId)
+                if accB.text("id") == "" {
+                    return jsonError(404, "No account " + accountBId + " in this organization.")
+                }
+                if accA.text("plugin_id") != accB.text("plugin_id") {
+                    named := (account: Json) => "\"" + account.text("display_name") + "\" (" + account.text("plugin_id") + ")"
+                    return jsonError(400, named(accA) + " and " + named(accB) + " use different providers; an environment diff compares two accounts of the same provider.")
+                }
+                pluginId := accA.text("plugin_id")
+                names := dict<string>()
+                match accountPlugin(ctx.services, pluginId) {
+                    plugin: Plugin => { for kind in plugin.resourceTypes { names.put(kind.text("id"), kind.text("displayName")) } },
+                    _ => {},
+                }
+                compared := compareSides(sideOf(ctx.db, orgId, accA), sideOf(ctx.db, orgId, accB), names, rtFilter, includeIdentity)
+                return httpJson(200, compared.merge(Json { pluginId, pluginName: pluginDisplayName(ctx, pluginId), generatedAt: unixToIso(nowUnix(ctx)) }), Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 5. Environment Files (.infraenv) (6 routes)
+// ---------------------------------------------------------------------------
+
+
+// Why a file cannot be read or written for this organization, if it cannot.
+func envRepoProblem(services: ApiServices, orgId: string, installationId: number, repo: string, path: string) Json {
+    if !repoNameFits(repo) { return Json { status: 400, message: "Invalid repository name: " + repo } }
+    if !isConnected(services, orgId, installationId) { return Json { status: 404, message: "That GitHub installation is not connected to this organization" } }
+    return repoPathFits(path) ? Json {} : Json { status: 400, message: "Invalid path in the repository: " + path }
+}
+
+func envBranch(services: ApiServices, installationId: number, repo: string, branch: string) Gh {
+    return branch != "" ? Gh { done: true, value: jsonValue(branch), status: 200, message: "", missing: "", installationId } : githubDefaultBranch(services, installationId, repo)
+}
+
+func uniqueSuffix() string { return replace(substring(uuid(), 0, 13), "-", "") }
+
+func envFilesRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/env-files/repos",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if !githubConfigured() { return httpJson(200, Json { appConfigured: false, repos: [] }, Json {}) }
+                var repos: Json[] = []
+                for install in connectedTo(ctx.services, orgId) {
+                    // One account that cannot be read does not hide the others.
+                    found := githubRepos(ctx.services, install.num("id"))
+                    if !found.done { continue }
+                    for r in found.value.list() { repos.push(Json { installationId: install.num("id"), fullName: r.text("fullName"), defaultBranch: r.text("defaultBranch") != "" ? r.get("defaultBranch") : jsonValue(null) }) }
+                }
+                return httpJson(200, Json { appConfigured: true, repos: jsonValue(sorted(repos, (a: Json, b: Json) => compareLabels(a.text("fullName"), b.text("fullName")))) }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/env-files/repo-file",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                instRaw := trim(ctx.req.queryParam("installationId"))
+                repo := trim(ctx.req.queryParam("repo"))
+                filePath := trim(ctx.req.queryParam("path"))
+                branch := trim(ctx.req.queryParam("branch"))
+                instId := parseNonNegInt(instRaw)
+                if instId < 0 || repo == "" || !contains(repo, "/") || filePath == "" {
+                    return jsonError(400, "installationId, repo (owner/name), and path are required")
+                }
+                refused := envRepoProblem(ctx.services, orgId, instId, repo, filePath)
+                if refused.num("status") > 0 { return jsonError(refused.num("status"), refused.text("message")) }
+                at := envBranch(ctx.services, instId, repo, branch)
+                if !at.done { return githubRefusal(ctx.services, at) }
+                file := githubFile(ctx.services, instId, repo, filePath, at.value.asText())
+                if !file.done { return githubRefusal(ctx.services, file) }
+                orNull := (key: string) => file.value.present() ? file.value.get(key) : jsonValue(null)
+                return httpJson(200, Json { path: filePath, branch: at.value, content: orNull("content"), sha: orNull("sha") }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/env-files/commit",
+            auth: "org",
+            permission: "github-issues:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Invalid .infraenv commit")
+                }
+                if body.get("installationId").kind() != "number" {
+                    return jsonError(400, "installationId is required")
+                }
+                instId := floor(body.num("installationId"))
+                repo := trim(body.text("repo"))
+                filePath := trim(body.text("path"))
+                content := body.text("content")
+                mode := trim(body.text("mode"))
+                if repo == "" || !contains(repo, "/") || filePath == "" {
+                    return jsonError(400, "repo (owner/name) and path are required")
+                }
+                if body.get("content").kind() != "string" || len(content) > MAX_INFRAENV_LENGTH {
+                    return jsonError(400, "Invalid .infraenv content")
+                }
+                if mode != "commit" && mode != "pull-request" {
+                    return jsonError(400, "mode must be commit or pull-request")
+                }
+                refused := envRepoProblem(ctx.services, orgId, instId, repo, filePath)
+                if refused.num("status") > 0 { return jsonError(refused.num("status"), refused.text("message")) }
+                syntaxProblems := parseInfraenv(content).problems
+                if syntaxProblems.length > 0 {
+                    first := syntaxProblems[0]
+                    return jsonError(400, "Refusing to commit a file that does not parse: " + (first.num("line") > 0 ? "line " + first.num("line") + ": " : "") + first.text("message"))
+                }
+                at := envBranch(ctx.services, instId, repo, trim(body.text("branch")))
+                if !at.done { return githubRefusal(ctx.services, at) }
+                base := at.value.asText()
+                current := githubFile(ctx.services, instId, repo, filePath, base)
+                if !current.done { return githubRefusal(ctx.services, current) }
+                sha := body.text("sha")
+                if current.value.text("sha") != sha {
+                    return jsonError(400, filePath + (current.value.present() ? " changed on " + base + " since it was opened." : " no longer exists on " + base + ".") + " Reopen it and apply your changes again.")
+                }
+                parts := split(filePath, "/")
+                message := trim(body.text("message")) != "" ? trim(body.text("message")) : "Update " + parts[parts.length - 1]
+                var branch = base
+                if mode == "pull-request" {
+                    head := githubBranchSha(ctx.services, instId, repo, base)
+                    if !head.done { return githubRefusal(ctx.services, head) }
+                    branch = "infrawrench/env-" + uniqueSuffix()
+                    made := githubCreateBranch(ctx.services, instId, repo, branch, head.value.asText())
+                    if !made.done { return githubRefusal(ctx.services, made) }
+                }
+                commit := githubPutFile(ctx.services, instId, repo, filePath, branch, content, sha, message)
+                if !commit.done { return githubRefusal(ctx.services, commit) }
+                var pullRequest = jsonValue(null)
+                if mode == "pull-request" {
+                    about := "Updates `" + filePath + "` from Infrawrench.\n\nThis file holds references to resource outputs and organization secrets, never their values. Run `infrawrench env pull` after merging to regenerate your `.env`."
+                    opened := githubPullRequest(ctx.services, instId, repo, message, branch, base, about)
+                    if !opened.done { return githubRefusal(ctx.services, opened) }
+                    pullRequest = opened.value
+                }
+                commitSha := commit.value.text("commitSha")
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "env_file.commit", "env_file", repo + ":" + filePath, Json { repo, path: filePath, mode, branch, commitSha, pullRequest: pullRequest.present() ? pullRequest.get("url") : pullRequest })
+                return httpJson(200, Json { mode, branch, commitSha, commitUrl: commit.value.get("commitUrl"), pullRequest }, Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Exported Domain Entrypoint (38 routes total)
+// ---------------------------------------------------------------------------
+
+export func wave2_environmentsDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, environmentRoutes())
+    routes = appendRoutes(routes, infraenvRoutes())
+    routes = appendRoutes(routes, envFilesRoutes())
+    routes = appendRoutes(routes, environmentDiffRoutes())
+    routes = appendRoutes(routes, leaseRoutes())
+    routes = appendRoutes(routes, scheduleRoutes())
+    routes = appendRoutes(routes, changeFreezesRoutes())
+    return Domain { name: "wave2_environments", routes }
+}

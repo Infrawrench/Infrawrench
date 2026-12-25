@@ -1,0 +1,662 @@
+import { jsonValue, readJson } from "std/json"
+import { endsWith, replace, toLower } from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import {
+    joinSubtitle, resourceTypeDisplayName, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { costMetricsWindowMs, defaultMetricsWindowMs } from "./metrics"
+import { tiersByProvider, isDedicatedTier, tierLabel } from "./tiers"
+
+const ATLAS_URL = "https://cloud.mongodb.com"
+
+export func invoiceSummaryKey() string { return "__invoiceSummary__" }
+export func recentInvoicesKey() string { return "__recentInvoices__" }
+export func availableTiersKey() string { return "__availableTiers__" }
+
+func fmtUsdCents(cents: number) string {
+    return "$" + numberText(cents / 100, "en-US", "", 2, 2)
+}
+
+func fmtBytesBin(val: Json) string {
+    if !val.present() { return "" }
+    n := val.kind() == "number" ? val.asNum() : parseNumber(val.asText())
+    if !finite(n) || n <= 0 { return "" }
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var v = n
+    var i = 0
+    for v >= 1024 && i < units.length - 1 {
+        v = v / 1024
+        i = i + 1
+    }
+    return fixed(v, i == 0 ? 0 : 1) + " " + units[i]
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    if !val.present() { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvNode(entries: Json[]) Json {
+    var list: Json[] = []
+    for e in entries {
+        if e.present() { list.push(e) }
+    }
+    return Json { kind: "key-value-list", items: list }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openInAtlas(url: string) Json {
+    return Json {
+        kind: "action",
+        label: "Open in Atlas",
+        variant: "ghost",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func pluginActionNode(label: string, actionId: string, confirm: string, success: string, variant: string) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if success != "" { act = act.set("successMessage", jsonValue(success)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func promptNode(label: string, command: string, title: string, description: string, fields: Json[], submitLabel: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command,
+            title,
+            description,
+            fields,
+            submitLabel
+        }
+    }
+}
+
+export func stateStatus(state: string, paused: bool) string {
+    if paused { return "info" }
+    if state == "IDLE" { return "healthy" }
+    if state == "CREATING" || state == "UPDATING" { return "provisioning" }
+    if state == "REPAIRING" { return "degraded" }
+    return "unknown"
+}
+
+func stateLabel(state: string, paused: bool) string {
+    if paused { return "Paused" }
+    if state == "IDLE" { return "Available" }
+    if state == "CREATING" { return "Creating" }
+    if state == "UPDATING" { return "Updating" }
+    if state == "REPAIRING" { return "Repairing" }
+    if state == "DELETING" { return "Deleting" }
+    return state != "" ? state : "Unknown"
+}
+
+export func addAccessEntryFields() Json[] {
+    return [
+        Json {
+            key: "entry",
+            label: "IP address or CIDR block",
+            kind: "text",
+            required: true,
+            placeholder: "203.0.113.7 or 10.0.0.0/16",
+            description: "A single address is stored as a /32. Use 0.0.0.0/0 only if you mean anyone on the internet."
+        },
+        Json {
+            key: "comment",
+            label: "Comment",
+            kind: "text",
+            required: false,
+            placeholder: "Office VPN"
+        },
+        Json {
+            key: "expiresInHours",
+            label: "Keep for",
+            kind: "select",
+            required: true,
+            defaultValue: "",
+            options: [
+                Json { id: "", label: "Permanently" },
+                Json { id: "6", label: "6 hours" },
+                Json { id: "24", label: "1 day" },
+                Json { id: "168", label: "1 week" }
+            ],
+            description: "Temporary entries are removed by Atlas when they expire."
+        }
+    ]
+}
+
+export func snapshotFields() Json[] {
+    return [
+        Json {
+            key: "description",
+            label: "Description",
+            kind: "text",
+            required: true,
+            defaultValue: "On-demand snapshot from Infrawrench"
+        },
+        Json {
+            key: "retentionInDays",
+            label: "Keep for (days)",
+            kind: "number",
+            required: true,
+            defaultValue: "7",
+            minValue: 1,
+            maxValue: 365
+        }
+    ]
+}
+
+func tierOptionsFor(r: Json) Json[] {
+    rawLive := r.get("resolvedOutputs").text(availableTiersKey())
+    var tiers: string[] = []
+    if rawLive != "" {
+        parsed := readJson(rawLive)
+        if parsed.kind() == "array" {
+            for item in parsed.list() {
+                t := item.asText()
+                if t != "" { tiers.push(t) }
+            }
+        }
+    }
+    if tiers.length == 0 {
+        tiers = tiersByProvider(r.get("fields").text("provider"))
+    }
+    var opts: Json[] = []
+    for t in tiers {
+        if isDedicatedTier(t) {
+            opts.push(Json { id: t, label: tierLabel(t) })
+        }
+    }
+    return opts
+}
+
+func buildCostTable(label: string, rows: Json[]) Json {
+    var hasExtra = false
+    for x in rows {
+        if x.text("extra") != "" { hasExtra = true }
+    }
+    var cols: Json[] = [Json { key: "name", label, width: "wide" }]
+    if hasExtra { cols.push(Json { key: "extra", label: "Project" }) }
+    cols.push(Json { key: "amount", label: "Charges" })
+
+    var tRows: Json[] = []
+    var i = 0
+    for i < rows.length && i < 15 {
+        x := rows[i]
+        var cells = Json { name: x.text("name"), amount: fmtUsdCents(x.num("cents")) }
+        if x.text("extra") != "" { cells = cells.set("extra", jsonValue(x.text("extra"))) }
+        tRows.push(Json { cells })
+        i = i + 1
+    }
+    return Json { kind: "table", columns: cols, rows: tRows }
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    orgId := f.text("orgId")
+    rawSummary := r.get("resolvedOutputs").text(invoiceSummaryKey())
+    summary := rawSummary != "" ? readJson(rawSummary) : jsonValue(null)
+    rawRecent := r.get("resolvedOutputs").text(recentInvoicesKey())
+    recent := rawRecent != "" ? readJson(rawRecent) : jsonValue(null)
+
+    var sections: Json[] = [
+        sectionNode("Organization", [
+            kvNode([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Organization ID", jsonValue(orgId), true),
+                kvEntry("Projects", f.get("projectCount"), false)
+            ])
+        ])
+    ]
+    if summary.present() && summary.kind() == "object" {
+        var svcRows: Json[] = []
+        for x in summary.rows("byService") {
+            svcRows.push(Json { name: x.text("service"), cents: x.num("cents") })
+        }
+        var projRows: Json[] = []
+        for x in summary.rows("byProject") {
+            projRows.push(Json { name: x.text("project"), cents: x.num("cents") })
+        }
+        sections.push(sectionNode("Pending invoice (" + summary.text("month") + ")", [
+            kvNode([kvEntry("Month to date", jsonValue(fmtUsdCents(summary.num("totalCents"))), false)]),
+            buildCostTable("Service", svcRows)
+        ]))
+        sections.push(sectionNode("By project", [buildCostTable("Project", projRows)]))
+
+        byCluster := summary.rows("byCluster")
+        if byCluster.length > 0 {
+            var clRows: Json[] = []
+            for x in byCluster {
+                clRows.push(Json { name: x.text("cluster"), cents: x.num("cents"), extra: x.text("project") })
+            }
+            sections.push(sectionNode("By cluster", [buildCostTable("Cluster", clRows)]))
+        }
+    } else {
+        sections.push(sectionNode("Charges", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Invoice details need the Organization Billing Viewer role (or Billing Admin or Owner) on the service account or API key."
+            }
+        ]))
+    }
+
+    if recent.present() && recent.kind() == "array" && recent.list().length > 0 {
+        var rRows: Json[] = []
+        for x in recent.list() {
+            rRows.push(Json {
+                cells: Json {
+                    month: x.text("month"),
+                    status: toLower(x.text("status")),
+                    amount: fmtUsdCents(x.num("cents"))
+                }
+            })
+        }
+        sections.push(sectionNode("Recent invoices", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "month", label: "Month" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "amount", label: "Amount billed" }
+                ],
+                rows: rRows
+            }
+        ]))
+    }
+
+    var headerActions: Json[] = []
+    if orgId != "" {
+        headerActions.push(openInAtlas(ATLAS_URL + "/v2#/org/" + orgId + "/billing/overview"))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Atlas organization",
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions
+    }
+}
+
+func renderProject(r: Json) Json {
+    f := r.get("fields")
+    groupId := f.text("groupId")
+    var headerActions: Json[] = [
+        promptNode(
+            "+ Add IP access entry",
+            "add-ip-access-entry",
+            "Add IP access list entry",
+            "Allow an address or range to connect to this project's clusters.",
+            addAccessEntryFields(),
+            "Add entry"
+        )
+    ]
+    if groupId != "" {
+        headerActions.push(openInAtlas(ATLAS_URL + "/v2/" + groupId + "#/overview"))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Project", groupId]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Project" },
+        sections: [
+            sectionNode("Project", [
+                kvNode([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Project ID", jsonValue(groupId), true),
+                    kvEntry("Clusters", f.get("clusterCount"), false),
+                    kvEntry("Created", f.get("created"), false),
+                    kvEntry("Tags", f.get("tags"), false)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderCluster(r: Json) Json {
+    f := r.get("fields")
+    groupId := f.text("groupId")
+    cName := f.text("name")
+    tier := f.text("instanceSize")
+    dedicated := f.flag("dedicated")
+    paused := f.flag("paused")
+    var actions: Json[] = []
+    if dedicated {
+        if paused {
+            actions.push(pluginActionNode("Resume", "resume", "", "Resuming the cluster", ""))
+        } else {
+            actions.push(pluginActionNode(
+                "Pause",
+                "pause",
+                "Pause this cluster? Connections are refused until it is resumed. Storage and backups are still billed, and Atlas resumes it automatically after 30 days.",
+                "Pausing the cluster",
+                ""
+            ))
+        }
+        options := tierOptionsFor(r)
+        if options.length > 0 && !paused {
+            desc := f.flag("autoScalingCompute") ? "Compute auto-scaling is on, so Atlas may move the tier again within its limits. Atlas resizes one node at a time with no downtime." : "Atlas resizes one node at a time with no downtime."
+            actions.push(promptNode(
+                "Scale tier",
+                "scale-tier",
+                "Scale cluster tier",
+                desc,
+                [Json {
+                    key: "instanceSize",
+                    label: "Tier",
+                    kind: "select",
+                    required: true,
+                    defaultValue: tier,
+                    options
+                }],
+                "Scale"
+            ))
+        }
+        if f.flag("backupEnabled") {
+            actions.push(promptNode(
+                "Take snapshot",
+                "take-snapshot",
+                "Take on-demand snapshot",
+                "Atlas takes the snapshot now and keeps it for the number of days you choose.",
+                snapshotFields(),
+                "Take snapshot"
+            ))
+        }
+    }
+    if groupId != "" && cName != "" {
+        actions.push(openInAtlas(ATLAS_URL + "/v2/" + groupId + "#/clusters/detail/" + encodeUrlComponent(cName)))
+    }
+
+    var autoscale = "Off"
+    if f.flag("autoScalingCompute") {
+        minT := f.text("minInstanceSize")
+        maxT := f.text("maxInstanceSize")
+        autoscale = (minT != "" || maxT != "") ? ("On (" + minT + " to " + maxT + ")") : "On"
+    }
+    regionDisplay := f.text("regions") != "" ? f.text("regions") : f.text("region")
+    ro := r.get("resolvedOutputs")
+    srvOut := ro.get("standardSrv").present() ? ro.get("standardSrv") : f.get("standardSrv")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([tier, f.text("provider"), f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: stateStatus(f.text("stateName"), paused),
+            label: stateLabel(f.text("stateName"), paused)
+        },
+        sections: [
+            sectionNode("Cluster", [
+                kvNode([
+                    kvEntry("Tier", jsonValue(tier), false),
+                    kvEntry("Cloud", f.get("provider"), false),
+                    kvEntry("Region", jsonValue(regionDisplay), false),
+                    kvEntry("Type", f.get("clusterType"), false),
+                    kvEntry("MongoDB version", f.get("mongoDBVersion"), false),
+                    kvEntry("Electable nodes", f.get("nodeCount"), false),
+                    kvEntry("Shards", f.get("shardCount"), false),
+                    kvEntry("Storage (GB)", f.get("diskSizeGB"), false),
+                    kvEntry("Project", f.get("projectName"), false),
+                    kvEntry("Created", f.get("createDate"), false),
+                    kvEntry("Tags", f.get("tags"), false)
+                ])
+            ]),
+            sectionNode("Scaling and protection", [
+                kvNode([
+                    kvEntry("Compute auto-scaling", jsonValue(autoscale), false),
+                    kvEntry("Storage auto-scaling", f.get("autoScalingDisk"), false),
+                    kvEntry("Termination protection", f.get("terminationProtectionEnabled"), false),
+                    kvEntry("Cloud backup", f.get("backupEnabled"), false),
+                    kvEntry("Continuous backup", f.get("pitEnabled"), false)
+                ])
+            ]),
+            sectionNode("Connect", [
+                kvNode([
+                    kvEntry("Connection string (SRV)", srvOut, true),
+                    kvEntry("Connection string", ro.get("standard"), true)
+                ]),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "The MongoDB tab browses this cluster's data through a connection user Infrawrench creates. The project's IP access list must allow Infrawrench's address."
+                }
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderFlex(r: Json) Json {
+    f := r.get("fields")
+    groupId := f.text("groupId")
+    cName := f.text("name")
+    var headerActions: Json[] = []
+    if groupId != "" && cName != "" {
+        headerActions.push(openInAtlas(ATLAS_URL + "/v2/" + groupId + "#/clusters/detail/" + encodeUrlComponent(cName)))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Flex", f.text("provider"), f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: stateStatus(f.text("stateName"), false),
+            label: stateLabel(f.text("stateName"), false)
+        },
+        sections: [
+            sectionNode("Flex cluster", [
+                kvNode([
+                    kvEntry("Cloud", f.get("provider"), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("MongoDB version", f.get("mongoDBVersion"), false),
+                    kvEntry("Storage (GB)", f.get("diskSizeGB"), false),
+                    kvEntry("Backup", f.get("backupEnabled"), false),
+                    kvEntry("Termination protection", f.get("terminationProtectionEnabled"), false),
+                    kvEntry("Project", f.get("projectName"), false),
+                    kvEntry("Created", f.get("createDate"), false),
+                    kvEntry("Connection string (SRV)", f.get("standardSrv"), true)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func genericStatus(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "backup-snapshot" {
+        s := f.text("status")
+        var st = "unknown"
+        if s == "completed" { st = "healthy" }
+        else if s == "failed" { st = "error" }
+        else if s == "queued" || s == "inProgress" { st = "provisioning" }
+        return Json { kind: "status-dot", status: st, label: s != "" ? s : "Unknown" }
+    }
+    if rtId == "alert" {
+        s := f.text("status")
+        sev := f.text("severity")
+        var st = "healthy"
+        if s == "OPEN" {
+            st = (sev == "CRITICAL" || sev == "ERROR") ? "error" : "degraded"
+        } else if s == "TRACKING" {
+            st = "info"
+        }
+        low := toLower(s)
+        lbl := f.text("acknowledgedUntil") != "" ? (low + " (acknowledged)") : (low != "" ? low : "unknown")
+        return Json { kind: "status-dot", status: st, label: lbl }
+    }
+    if rtId == "alert-configuration" {
+        en := f.flag("enabled")
+        return Json { kind: "status-dot", status: en ? "healthy" : "unknown", label: en ? "Enabled" : "Disabled" }
+    }
+    if rtId == "search-index" {
+        s := f.text("status")
+        var st = "unknown"
+        if s == "READY" { st = "healthy" }
+        else if s == "FAILED" { st = "error" }
+        else if s == "STALE" { st = "degraded" }
+        else if s == "BUILDING" || s == "PENDING" { st = "provisioning" }
+        low := toLower(s)
+        return Json { kind: "status-dot", status: st, label: low != "" ? low : "unknown" }
+    }
+    if rtId == "online-archive" {
+        s := f.text("state")
+        var st = "unknown"
+        if s == "ACTIVE" { st = "healthy" }
+        else if s == "ORPHANED" { st = "degraded" }
+        else if s == "PAUSED" || s == "PAUSING" { st = "info" }
+        else if s == "PENDING" { st = "provisioning" }
+        low := toLower(s)
+        return Json { kind: "status-dot", status: st, label: low != "" ? low : "unknown" }
+    }
+    if rtId == "private-endpoint-service" {
+        s := f.text("status")
+        var st = "unknown"
+        if s == "AVAILABLE" { st = "healthy" }
+        else if s == "FAILED" { st = "error" }
+        else if s == "INITIATING" || s == "WAITING_FOR_USER" { st = "provisioning" }
+        low := replace(toLower(s), "_", " ")
+        return Json { kind: "status-dot", status: st, label: low != "" ? low : "unknown" }
+    }
+    return Json {
+        kind: "status-dot",
+        status: "healthy",
+        label: resourceTypeDisplayName(resourceTypes, rtId)
+    }
+}
+
+func genericActions(r: Json) Json[] {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "alert" {
+        if f.text("status") != "OPEN" { return [] }
+        if f.text("acknowledgedUntil") != "" {
+            return [pluginActionNode("Unacknowledge", "unacknowledge", "", "Acknowledgement cleared", "")]
+        }
+        return [promptNode(
+            "Acknowledge",
+            "acknowledge",
+            "Acknowledge alert",
+            "Atlas stops notifying about this alert until the acknowledgement ends.",
+            [
+                Json {
+                    key: "hours",
+                    label: "Acknowledge for",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "24",
+                    options: [
+                        Json { id: "1", label: "1 hour" },
+                        Json { id: "4", label: "4 hours" },
+                        Json { id: "24", label: "1 day" },
+                        Json { id: "168", label: "1 week" }
+                    ]
+                },
+                Json { key: "comment", label: "Comment", kind: "text", required: false }
+            ],
+            "Acknowledge"
+        )]
+    }
+    if rtId == "alert-configuration" {
+        if f.flag("enabled") {
+            return [pluginActionNode("Disable", "disable", "Disable this alert configuration? It stops raising alerts until you enable it again.", "", "")]
+        }
+        return [pluginActionNode("Enable", "enable", "", "", "")]
+    }
+    if rtId == "online-archive" {
+        s := f.text("state")
+        if s == "ACTIVE" {
+            return [pluginActionNode("Pause", "pause", "Pause archiving for this collection?", "", "")]
+        }
+        if s == "PAUSED" {
+            return [pluginActionNode("Resume", "resume", "", "", "")]
+        }
+        return []
+    }
+    return []
+}
+
+func findTypeDef(resourceTypes: Json[], rtId: string) Json {
+    for t in resourceTypes {
+        if t.text("id") == rtId { return t }
+    }
+    return jsonValue(null)
+}
+
+func renderGeneric(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    typeDef := findTypeDef(resourceTypes, rtId)
+    var entries: Json[] = []
+    if typeDef.present() {
+        for field in typeDef.rows("fields") {
+            fKey := field.text("key")
+            if fKey == "groupId" || fKey == "hasAtlasAdmin" { continue }
+            lbl := field.text("label") != "" ? field.text("label") : fKey
+            val := fKey == "storageSizeBytes" ? jsonValue(fmtBytesBin(f.get(fKey))) : f.get(fKey)
+            entries.push(kvEntry(lbl, val, endsWith(fKey, "Id")))
+        }
+    }
+    entries.push(kvEntry("Project ID", f.get("groupId"), true))
+    typeName := typeDef.present() && typeDef.text("displayName") != "" ? typeDef.text("displayName") : rtId
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([typeName, f.text("clusterName"), f.text("projectName")]),
+        status: genericStatus(r, resourceTypes),
+        sections: [sectionNode(typeName, [kvNode(entries)])],
+        headerActions: genericActions(r)
+    }
+}
+
+export func renderAtlasDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    var windowMs = defaultMetricsWindowMs()
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+        windowMs = costMetricsWindowMs()
+    } else if rtId == "project" {
+        schema = renderProject(r)
+    } else if rtId == "cluster" {
+        schema = renderCluster(r)
+    } else if rtId == "flex-cluster" {
+        schema = renderFlex(r)
+    } else {
+        schema = renderGeneric(r, resourceTypes)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, windowMs)
+}
+
+export func renderAtlasSidebar(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    var st = genericStatus(r, resourceTypes)
+    if rtId == "cluster" || rtId == "flex-cluster" {
+        paused := f.flag("paused")
+        st = Json {
+            kind: "status-dot",
+            status: stateStatus(f.text("stateName"), paused),
+            label: stateLabel(f.text("stateName"), paused)
+        }
+    }
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName"),
+        status: st
+    }
+}

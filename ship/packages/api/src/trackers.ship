@@ -1,0 +1,194 @@
+import { buildAad, encrypt, randomToken, uuid } from "std/crypto"
+import { HttpReply } from "std/http"
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { join, len, substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices, jsonError } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { appUrl } from "./deliver"
+import { findRow, findRows, openSecret, rowsOrLog } from "./found"
+import { isCategory } from "./issue_readings"
+import { isTrue } from "./team"
+
+// What Jira and Linear have in common: a connection with a secret, a webhook
+// for live status, and links from findings to the issues filed for them. The
+// two keep their rows in tables of the same shape.
+
+export struct Tracker {
+    name: string
+    label: string
+    connections: string
+    links: string
+    // How a link names its issue: the column, and the name the API gives it.
+    column: string
+    field: string
+}
+
+export func jiraTracker() Tracker { return Tracker { name: "jira", label: "Jira", connections: "jira_integrations", links: "jira_issue_links", column: "issue_key", field: "issueKey" } }
+
+export func linearTracker() Tracker { return Tracker { name: "linear", label: "Linear", connections: "linear_integrations", links: "linear_issue_links", column: "issue_identifier", field: "issueIdentifier" } }
+
+// Answers --------------------------------------------------------------------
+
+// What the tracker said. `status` is its HTTP status, 0 when it was never
+// asked (nothing is connected, no answer), and -1 when we failed ourselves.
+export struct Answer {
+    value: Json
+    status: number
+    problem: string
+}
+
+export func said(value: Json) Answer { return Answer { value, status: 200, problem: "" } }
+export func refusedBy(status: number, problem: string) Answer { return Answer { value: jsonValue(null), status, problem } }
+export func ourFault(problem: string) Answer { return refusedBy(-1, problem) }
+
+// 400 is for the caller to put right, 502 is the tracker being unhappy.
+export func trackerRefusal(t: Tracker, a: Answer) HttpReply {
+    if a.status < 0 {
+        eprintln("[" + t.name + "] " + a.problem)
+        return jsonError(500, t.label + " request failed")
+    }
+    return jsonError(a.status == 0 || a.status == 400 || a.status == 422 ? 400 : 502, a.problem)
+}
+
+export func notConnected(t: Tracker) Answer { return refusedBy(0, t.label + " is not connected for this organization.") }
+
+// The connection -------------------------------------------------------------
+
+export func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func when(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+// The row, or null when nothing is connected.
+export func connectionOf(services: ApiServices, t: Tracker, orgId: string) Answer {
+    found := findRow(services.db, "SELECT * FROM " + t.connections + " WHERE organization_id = $1", [jsonValue(orgId)])
+    return found.problem != "" ? ourFault(found.problem) : said(found.row)
+}
+
+export func hintOf(secret: string) string { return "…" + (len(secret) > 4 ? substring(secret, len(secret) - 4, len(secret)) : secret) }
+
+export func webhookUrl(services: ApiServices, t: Tracker, token: string) string { return appUrl(services, "/api/issue-webhooks/" + t.name + "/" + token) }
+
+export func noAddress(t: Tracker) Answer { return refusedBy(0, "This Infrawrench server has no APP_URL configured, so " + t.label + " has no address to send status changes to.") }
+
+export func webhookState(services: ApiServices, t: Tracker, row: Json) Json {
+    known := row.text("webhook_mode") == "registered" || row.text("webhook_mode") == "manual"
+    return Json {
+        mode: known ? row.get("webhook_mode") : jsonValue(null),
+        url: known && row.text("webhook_token") != "" ? orNull(webhookUrl(services, t, row.text("webhook_token"))) : jsonValue(null),
+        lastDeliveryAt: timeOrNull(row, "webhook_last_delivery_at")
+    }
+}
+
+export struct Sealed {
+    text: string
+    iv: string
+    problem: string
+}
+
+export func sealFor(services: ApiServices, t: Tracker, orgId: string, name: string, secret: string) Sealed {
+    return match encrypt(secret, services.encryptionKey, buildAad(t.name, orgId, name)) {
+        ok(v) => Sealed { text: v.ciphertext, iv: v.iv, problem: "" },
+        err(e) => Sealed { text: "", iv: "", problem: e.message != "" ? e.message : "It could not be encrypted" },
+    }
+}
+
+export func acknowledgesOnDone(services: ApiServices, t: Tracker, orgId: string) bool {
+    found := connectionOf(services, t, orgId)
+    if found.problem != "" { eprintln("[" + t.name + "] " + found.problem) }
+    return isTrue(found.value, "acknowledge_on_done")
+}
+
+export func removeConnection(services: ApiServices, t: Tracker, orgId: string) Answer {
+    found := findRow(services.db, "DELETE FROM " + t.connections + " WHERE organization_id = $1 RETURNING organization_id", [jsonValue(orgId)])
+    return found.problem != "" ? ourFault(found.problem) : said(jsonValue(found.row.present()))
+}
+
+// The webhook ----------------------------------------------------------------
+
+// 43 characters that are safe in an address.
+export func freshSecret() string { return randomToken("", 32) }
+
+export struct Hook {
+    orgId: string
+    secret: string
+    // The database did not answer, which is not the same as an unknown token.
+    problem: string
+}
+
+export func webhookByToken(services: ApiServices, t: Tracker, token: string) Hook {
+    found := findRow(services.db, "SELECT organization_id, encrypted_webhook_secret, webhook_secret_iv FROM " + t.connections + " WHERE webhook_token = $1", [jsonValue(token)])
+    orgId := found.row.text("organization_id")
+    if found.problem != "" || found.row.text("encrypted_webhook_secret") == "" || found.row.text("webhook_secret_iv") == "" { return Hook { orgId: "", secret: "", problem: found.problem } }
+    opened := openSecret(found.row.text("encrypted_webhook_secret"), found.row.text("webhook_secret_iv"), services.encryptionKey, buildAad(t.name, orgId, "webhookSecret"))
+    if opened.problem != "" { eprintln("[" + t.name + "] the webhook secret of " + orgId + ": " + opened.problem) }
+    return Hook { orgId: opened.problem == "" ? orgId : "", secret: opened.text, problem: "" }
+}
+
+// So that the settings can show the webhook is alive.
+export func webhookDelivered(services: ApiServices, t: Tracker, orgId: string) void {
+    _kept := rowsOrLog(services.db, "[" + t.name + "] webhook delivery", "UPDATE " + t.connections + " SET webhook_last_delivery_at = $2 WHERE organization_id = $1 RETURNING organization_id", [jsonValue(orgId), when(services)])
+}
+
+// The connection as it then stands. `remoteId` is empty for one a person adds.
+export func keepWebhook(services: ApiServices, t: Tracker, orgId: string, token: string, secret: string, remoteId: string) Answer {
+    sealed := sealFor(services, t, orgId, "webhookSecret", secret)
+    if sealed.problem != "" { return ourFault(sealed.problem) }
+    found := findRow(services.db, "UPDATE " + t.connections + " SET webhook_token = $2, webhook_mode = $3, webhook_remote_id = $4, encrypted_webhook_secret = $5, webhook_secret_iv = $6, webhook_last_delivery_at = NULL, updated_at = $7 WHERE organization_id = $1 RETURNING *", [
+        jsonValue(orgId), jsonValue(token), jsonValue(remoteId != "" ? "registered" : "manual"), orNull(remoteId), jsonValue(sealed.text), jsonValue(sealed.iv), when(services)
+    ])
+    if found.problem != "" { return ourFault(found.problem) }
+    return found.row.present() ? said(found.row) : notConnected(t)
+}
+
+export func forgetWebhook(services: ApiServices, t: Tracker, orgId: string) Answer {
+    found := findRow(services.db, "UPDATE " + t.connections + " SET webhook_token = NULL, webhook_mode = NULL, webhook_remote_id = NULL, encrypted_webhook_secret = NULL, webhook_secret_iv = NULL, webhook_last_delivery_at = NULL, updated_at = $2 WHERE organization_id = $1 RETURNING organization_id", [jsonValue(orgId), when(services)])
+    return found.problem != "" ? ourFault(found.problem) : said(jsonValue(true))
+}
+
+// Links ----------------------------------------------------------------------
+
+export func linkJson(t: Tracker, row: Json) Json {
+    link := Json {
+        id: row.text("id"), sourceKind: row.text("source_kind"), sourceId: row.text("source_id"), issueUrl: row.text("issue_url"),
+        status: orNull(row.text("status")), statusCategory: isCategory(row.text("status_category")) ? row.get("status_category") : jsonValue(null), assignee: orNull(row.text("assignee")),
+        issueUpdatedAt: timeOrNull(row, "issue_updated_at"), statusSyncedAt: timeOrNull(row, "status_synced_at"),
+        createdByUserId: orNull(row.text("created_by_user_id")), createdAt: timeOrNull(row, "created_at")
+    }
+    return link.set(t.field, jsonValue(row.text(t.column)))
+}
+
+// Filing twice for one issue keeps one link.
+export func keepLink(services: ApiServices, t: Tracker, orgId: string, userId: string, kind: string, sourceId: string, handle: string, url: string, issueId: string) Answer {
+    found := findRow(services.db, "INSERT INTO " + t.links + " (id, organization_id, source_kind, source_id, " + t.column + ", issue_url, issue_id, created_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (organization_id, source_kind, source_id, " + t.column + ") DO UPDATE SET issue_url = excluded.issue_url RETURNING *", [
+        jsonValue(uuid()), jsonValue(orgId), jsonValue(kind), jsonValue(sourceId), jsonValue(handle), jsonValue(url), orNull(issueId), orNull(userId), when(services)
+    ])
+    if found.problem != "" { return ourFault(found.problem) }
+    return found.row.present() ? said(linkJson(t, found.row)) : refusedBy(0, "Failed to record the " + t.label + " issue link")
+}
+
+// "$3, $4, $5" for a list whose first value is number `first`.
+export func places(first: number, count: number) string {
+    var out: string[] = []
+    for out.length < count { out.push("$" + (first + out.length)) }
+    return join(out, ", ")
+}
+
+// Newest first. A page about something else still shows when this fails, only
+// without its "already filed" marks.
+export func linksOf(services: ApiServices, t: Tracker, orgId: string, kind: string, sourceIds: string[]) Json[] {
+    var args = [jsonValue(orgId)]
+    var only = ""
+    if kind != "" {
+        args.push(jsonValue(kind))
+        only = " AND source_kind = $2"
+    }
+    if sourceIds.length > 0 { only = only + " AND source_id IN (" + places(args.length + 1, sourceIds.length) + ")" }
+    for id in sourceIds { args.push(jsonValue(id)) }
+    found := findRows(services.db, "SELECT * FROM " + t.links + " WHERE organization_id = $1" + only + " ORDER BY created_at DESC", args)
+    if found.problem != "" { eprintln("[" + t.name + "] links: " + found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(linkJson(t, row)) }
+    return out
+}

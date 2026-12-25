@@ -1,0 +1,75 @@
+import { SqlDb } from "std/sql"
+import { eprintln } from "std/io"
+import { substring } from "std/str"
+import { ruleClaims } from "./cost_rows"
+import { dayPlus, daySpan } from "./ranges"
+import { readRules, ruleSummary } from "./billing_rules"
+import { invoiceOnly } from "./msp_pricing"
+
+// The billing rules an organization layers on what its providers charged:
+// markups, moves and flat fees.
+
+export struct Adjustments {
+    // What the reader is told was applied.
+    rules: Json[]
+    factors: Json[]
+    moves: Json[]
+    fixed: Json[]
+}
+
+export func adjustmentsOf(db: SqlDb, orgId: string) Adjustments {
+    read := readRules(db, orgId)
+    if read.problem != "" { eprintln("Billing rules: " + read.problem) }
+    return adjustmentsFrom(read.rows)
+}
+
+export func adjustmentsFrom(rules: Json[]) Adjustments {
+    out := Adjustments { rules: [], factors: [], moves: [], fixed: [] }
+    for rule in rules {
+        if !rule.flag("enabled") { continue }
+        adj := rule.get("adjustment")
+        kind := adj.text("kind")
+        // The other kinds only make sense on an invoice.
+        if invoiceOnly(kind) { continue }
+        if kind == "percentage" { out.factors.push(Json { "match": rule.get("match"), factor: 1 + adj.num("percent") / 100 }) }
+        if kind == "reallocation" { out.moves.push(Json { "match": rule.get("match"), kind: adj.text("targetKind"), id: adj.text("targetId") }) }
+        if kind == "fixed" { out.fixed.push(adj.merge(Json { ruleId: rule.text("id"), name: rule.text("name") })) }
+        out.rules.push(ruleSummary(rule))
+    }
+    return out
+}
+
+// A row with every markup that applies to it.
+export func markedUp(adjustments: Adjustments, row: Json) Json {
+    var factor = 1
+    for f in adjustments.factors { if ruleClaims(f.get("match"), row) { factor = factor * f.num("factor") } }
+    if factor == 1 { return row }
+    return row.merge(Json { amount: row.num("amount") * factor, amortizedAmount: row.num("amortizedAmount") * factor, blendedAmount: row.num("blendedAmount") * factor })
+}
+
+// Where the first rule that claims a row moves it, if anywhere.
+export func moveOf(adjustments: Adjustments, row: Json) Json {
+    for m in adjustments.moves { if ruleClaims(m.get("match"), row) { return m } }
+    return Json {}
+}
+
+// What a flat charge comes to between two days. Part of a month costs its share.
+export func fixedCharge(amount: number, period: string, fromDay: string, toDay: string) number {
+    var total = 0
+    var day = fromDay
+    for day <= toDay {
+        month := substring(day, 0, 7)
+        nextMonth := substring(dayPlus(month + "-28", 4), 0, 7) + "-01"
+        total = total + (period == "daily" ? amount : amount / (daySpan(month + "-01", nextMonth) - 1))
+        day = dayPlus(day, 1)
+    }
+    return total
+}
+
+// Everything that decides which rows these touch.
+export func claimsOf(adjustments: Adjustments) Json[] {
+    var out: Json[] = []
+    for f in adjustments.factors { out.push(f) }
+    for m in adjustments.moves { out.push(m) }
+    return out
+}

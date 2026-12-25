@@ -1,0 +1,323 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import {
+    trim, split, join, len, substring, indexOf, endsWith,
+    stripPrefix, replace, toLower, toBase64, trimEndChars
+} from "std/str"
+import { floor } from "std/math"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+func decodeComponent(s: string) string {
+    return decodeUrlComponent(s)
+}
+
+func stripTrailingPath(value: string, suffixes: string[]) string {
+    lower := toLower(value)
+    for suf in suffixes {
+        if endsWith(lower, suf) {
+            return substring(value, 0, len(value) - len(suf))
+        }
+    }
+    return value
+}
+
+// `prom:9090/graph` -> `http://prom:9090`; keeps path prefixes such as Mimir's `/prometheus`.
+export func normaliseUrl(raw: string, kind: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        useHttp := testPattern(":(9090|9093|8428|10902)(/|$)", "", value) || testPattern("^(localhost|127\\.)", "", value)
+        value = (useHttp ? "http://" : "https://") + value
+    }
+    qIdx := indexOf(value, "?")
+    if qIdx >= 0 { value = substring(value, 0, qIdx) }
+    hIdx := indexOf(value, "#")
+    if hIdx >= 0 { value = substring(value, 0, hIdx) }
+    value = trimEndChars(value, "/")
+    if kind == "alertmanager" {
+        value = stripTrailingPath(value, ["/api/v2", "/api/v1"])
+    } else {
+        value = stripTrailingPath(value, ["/api/v1", "/graph", "/query", "/targets", "/alerts", "/rules"])
+    }
+    return trimEndChars(value, "/")
+}
+
+export func buildContext(credentials: Json) Json {
+    baseUrl := normaliseUrl(credentials.text("url"), "prometheus")
+    if baseUrl == "" {
+        return Json { ok: false, error: "Prometheus plugin: missing the Prometheus URL" }
+    }
+    am := normaliseUrl(credentials.text("alertmanagerUrl"), "alertmanager")
+    token := trim(credentials.text("token"))
+    username := trim(credentials.text("username"))
+    password := credentials.text("password")
+    tenant := trim(credentials.text("tenantId"))
+    var headers = Json {}
+    if token != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + token))
+    } else if username != "" {
+        headers = headers.set("Authorization", jsonValue("Basic " + toBase64(username + ":" + password)))
+    }
+    if tenant != "" {
+        headers = headers.set("X-Scope-OrgID", jsonValue(tenant))
+    }
+    caCert := credentials.text("caCert")
+    return Json {
+        ok: true,
+        baseUrl,
+        alertmanagerUrl: am,
+        headers,
+        caCert: trim(caCert) != "" ? caCert : ""
+    }
+}
+
+export func buildPromQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.kind() == "number" ? "" + item.asNum() : item.kind() == "boolean" ? (item.asBool() ? "true" : "false") : item.asText()
+                parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+            if s == "" { continue }
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func detailOf(text: string) string {
+    parsed := readJson(text)
+    if parsed.kind() == "object" {
+        errText := parsed.text("error")
+        if errText != "" {
+            errType := parsed.text("errorType")
+            return errType != "" ? errType + ": " + errText : errText
+        }
+        msgText := parsed.text("message")
+        if msgText != "" { return msgText }
+    }
+    return substring(text, 0, 500)
+}
+
+func hintOf(status: number) string {
+    if status == 401 { return " (check the username and password or token)" }
+    if status == 404 { return " (this server does not offer this endpoint)" }
+    return ""
+}
+
+func rawRequest(ctx: Json, http: HttpHostServices, url: string, opts: Json) Json {
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    var headers = Json { Accept: "application/json" }
+    ctxHeaders := ctx.get("headers")
+    if ctxHeaders.kind() == "object" {
+        for k in ctxHeaders.keys() {
+            headers = headers.set(k, jsonValue(ctxHeaders.text(k)))
+        }
+    }
+    var finalUrl = url
+    var bodyStr = ""
+    var hasBody = false
+    if opts.flag("form") {
+        qs := buildPromQuery(opts.get("query"))
+        bodyStr = stripPrefix(qs, "?")
+        hasBody = true
+        headers = headers.set("Content-Type", jsonValue("application/x-www-form-urlencoded"))
+    } else {
+        finalUrl = finalUrl + buildPromQuery(opts.get("query"))
+        bodyVal := opts.get("body")
+        if bodyVal.exists() && bodyVal.kind() != "missing" {
+            bodyStr = bodyVal.encode()
+            hasBody = true
+            headers = headers.set("Content-Type", jsonValue("application/json"))
+        }
+    }
+
+    caCert := ctx.text("caCert")
+    if http.request != null {
+        var req = Json { url: finalUrl, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyStr)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := http.request(req)
+        if !res.present() {
+            return Json { status: 0, text: "" }
+        }
+        return Json { status: res.num("status"), text: res.text("body") }
+    }
+
+    var reqInput = Json { url: finalUrl, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { status: 0, text: "" }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    return Json { status: res.num("status"), text: bytes.present() ? bytes.text() : "" }
+}
+
+// A Prometheus API call: unwraps `{status: "success", data}` and turns
+// `{status: "error", errorType, error}` into an error result with status.
+export func promFetch(ctx: Json, http: HttpHostServices, path: string, opts: Json) Json {
+    res := rawRequest(ctx, http, ctx.text("baseUrl") + path, opts)
+    status := res.num("status")
+    text := res.text("text")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "Prometheus API error " + status + " for " + path + ": " + detailOf(text) + hintOf(status)
+        }
+    }
+    if text == "" {
+        return Json { ok: true, status, data: null }
+    }
+    parsed := readJson(text)
+    if !parsed.exists() {
+        return Json { ok: true, status, data: text }
+    }
+    if parsed.kind() == "object" && parsed.text("status") == "error" {
+        errType := parsed.text("errorType") != "" ? parsed.text("errorType") : "error"
+        return Json {
+            ok: false,
+            status: 422,
+            error: "Prometheus: " + errType + ": " + parsed.text("error")
+        }
+    }
+    if parsed.kind() == "object" && parsed.get("data").exists() {
+        return Json { ok: true, status, data: parsed.get("data") }
+    }
+    return Json { ok: true, status, data: parsed }
+}
+
+// An Alertmanager v2 call. Returns status 400 when no Alertmanager URL is configured.
+export func amFetch(ctx: Json, http: HttpHostServices, path: string, opts: Json) Json {
+    amUrl := ctx.text("alertmanagerUrl")
+    if amUrl == "" {
+        return Json {
+            ok: false,
+            status: 400,
+            error: "Prometheus plugin: add an Alertmanager URL to this account to manage silences"
+        }
+    }
+    res := rawRequest(ctx, http, amUrl + "/api/v2" + path, opts)
+    status := res.num("status")
+    text := res.text("text")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "Alertmanager API error " + status + " for " + path + ": " + detailOf(text) + hintOf(status)
+        }
+    }
+    if text == "" {
+        return Json { ok: true, status, data: null }
+    }
+    parsed := readJson(text)
+    if !parsed.exists() {
+        return Json { ok: true, status, data: text }
+    }
+    return Json { ok: true, status, data: parsed }
+}
+
+export func joinId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts {
+        encoded.push(encodeUrlComponent(p))
+    }
+    return join(encoded, "/")
+}
+
+export func splitId(id: string, count: number) Json {
+    rawParts := split(id, "/")
+    var decoded: string[] = []
+    for p in rawParts {
+        decoded.push(decodeComponent(p))
+    }
+    if decoded.length < count {
+        return Json { ok: false, status: 400, error: "Prometheus plugin: malformed id \"" + id + "\"" }
+    }
+    return Json { ok: true, parts: decoded }
+}
+
+func hexNibble(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx >= 0 ? idx : 0
+}
+
+func toHex8(val: number) string {
+    digits := "0123456789abcdef"
+    var v = val
+    var chars: string[] = []
+    var i = 0
+    for i < 8 {
+        nib := v % 16
+        chars.push(substring(digits, nib, nib + 1))
+        v = floor(v / 16)
+        i = i + 1
+    }
+    var out = ""
+    var j = 7
+    for j >= 0 {
+        out = out + chars[j]
+        j = j - 1
+    }
+    return out
+}
+
+// Stable short id for a label set (FNV-1a 32-bit over sorted pairs).
+export func labelsKey(labels: Json) string {
+    var keys: string[] = []
+    if labels.kind() == "object" {
+        keys = sorted(labels.keys(), compareText)
+    }
+    var pairs: string[] = []
+    for k in keys {
+        pairs.push(k + "=" + labels.text(k))
+    }
+    s := join(pairs, "\u0000")
+    hex := bytesToHex(utf8(s))
+    var h = 2166136261
+    var i = 0
+    n := len(hex)
+    for i + 1 < n {
+        b := hexNibble(substring(hex, i, i + 1)) * 16 + hexNibble(substring(hex, i + 1, i + 2))
+        lowByte := h % 256
+        x := (h - lowByte) + (lowByte ^ b)
+        lo := x % 65536
+        hi := floor(x / 65536)
+        mid := (lo * 256 + hi * 403) % 65536
+        h = (lo * 403 + mid * 65536) % 4294967296
+        i = i + 2
+    }
+    return toHex8(h)
+}
+
+export func labelText(labels: Json, skip: string[]) string {
+    if labels.kind() != "object" { return "" }
+    keys := sorted(labels.keys(), compareText)
+    var out: string[] = []
+    for k in keys {
+        if includes(skip, k) { continue }
+        out.push(k + "=\"" + labels.text(k) + "\"")
+    }
+    return join(out, ", ")
+}
+
+// Escape a value for use inside a PromQL `"..."` label matcher.
+export func promString(v: string) string {
+    var out = replace(v, "\\", "\\\\")
+    out = replace(out, "\"", "\\\"")
+    return replace(out, "\n", "\\n")
+}

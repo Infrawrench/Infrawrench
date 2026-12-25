@@ -1,0 +1,98 @@
+import { strings } from "../../records"
+import { toggleItem } from "../costs/form"
+import { rotationPosition } from "./rotation"
+import { personLabel, onCallSaveStyle, onCallFieldStyle } from "./people"
+
+func Member(member: Json, position: number, busy: bool, toggle: () => void) {
+    active := position > 0
+    name := personLabel(member)
+    color := active ? "border-transparent bg-surface-overlay text-on-surface" : "border-border text-on-surface-tertiary hover:text-on-surface-secondary"
+    return (
+        <button ariaPressed={active} ariaLabel={active ? "" + position + name : name} disabled={busy} onClick={toggle}
+            class={"flex items-center rounded-md border px-2.5 py-1 transition-colors " + color}>
+            {active ? (<span class="mr-1 tabular-nums text-on-surface-faint">{"" + position}</span>) : null}
+            <span>{name}</span>
+        </button>
+    )
+}
+
+export func RotationEditor(draft: Json, members: Json[], busy: bool, change: (next: Json) => void, save: () => void, cancel: () => void) {
+    field := "rounded-lg border border-border bg-surface px-2.5 py-1.5 text-sm text-on-surface"
+    ids := strings(draft.rows("participantUserIds"))
+    return (
+        <div class="flex flex-col gap-3 rounded-xl border border-border p-4 shrink-0">
+            <label class={onCallFieldStyle()} for="rotation-name">
+                <span>Name</span>
+                <input ariaLabel="Name" id="rotation-name" value={draft.text("name")} maxLength={80} placeholder="Platform primary" class={field}
+                    disabled={busy} onInput={(value: string) => { change(draft.set("name",value)) }} />
+            </label>
+            <div class="grid gap-3 grid-cols-2">
+                <label class={onCallFieldStyle()} for="rotation-zone">
+                    <span>Time zone</span>
+                    <input ariaLabel="Time zone" id="rotation-zone" value={draft.text("timezone")} placeholder="Europe/London" class={field}
+                        disabled={busy} onInput={(value: string) => { change(draft.set("timezone",value)) }} />
+                </label>
+                <label class={onCallFieldStyle()} for="rotation-time">
+                    <span>Handover time</span>
+                    <input ariaLabel="Handover time" id="rotation-time" type="time" value={draft.text("handoffTime")} class={field}
+                        disabled={busy} onInput={(value: string) => { change(draft.set("handoffTime",value)) }} />
+                </label>
+                <label class={onCallFieldStyle()} for="rotation-days">
+                    <span>Shift length (days)</span>
+                    <input ariaLabel="Shift length (days)" id="rotation-days" type="number" value={draft.text("rotationDays")} min={1} max={31} class={field}
+                        disabled={busy} onInput={(value: string) => { change(draft.set("rotationDays",value)) }} />
+                </label>
+                <label class={onCallFieldStyle()} for="rotation-start">
+                    <span>First shift starts</span>
+                    <input ariaLabel="First shift starts" id="rotation-start" type="date" value={draft.text("startDate")} class={field}
+                        disabled={busy} onInput={(value: string) => { change(draft.set("startDate",value)) }} />
+                </label>
+            </div>
+            <div class="flex flex-col" role="group" ariaLabel="Rotation order">
+                <span class="text-xs text-on-surface-tertiary">Rotation order (click to add, click again to remove)</span>
+                <div class="flex flex-wrap gap-1.5 text-xs">
+                    {members.map((member: Json) => (
+                        <Member member={member} position={rotationPosition(ids,member.text("id"))} busy={busy}
+                            toggle={() => { change(draft.set("participantUserIds",toggleItem(ids,member.text("id")))) }} />
+                    ))}
+                </div>
+            </div>
+            <label class="flex items-center gap-2 text-xs text-on-surface-tertiary" for="rotation-live">
+                <input type="checkbox" ariaLabel="Rotation is live" id="rotation-live" checked={draft.flag("enabled")} class="size-[13px]" disabled={busy}
+                    onChange={(enabled: bool) => { change(draft.set("enabled",enabled)) }} />
+                <span>Rotation is live</span>
+            </label>
+            <div class="flex gap-2">
+                <button class={onCallSaveStyle()} disabled={busy} onClick={save}>Save</button>
+                <button class="rounded-lg border border-border px-3 py-1.5 text-xs text-on-surface-tertiary" disabled={busy} onClick={cancel}>Cancel</button>
+            </div>
+        </div>
+    )
+}
+
+export func CoverEditor(members: Json[], draft: Json, busy: bool, change: (next: Json) => void, save: () => void) {
+    field := "rounded-lg border border-border bg-surface px-2 py-1 text-sm text-on-surface"
+    return (
+        <div class="mt-3 flex flex-wrap items-end gap-2 rounded-lg border border-border p-3">
+            <label class={onCallFieldStyle() + " w-[125px]"} for="cover-member">
+                <span>Who is covering</span>
+                <select id="cover-member" ariaLabel="Who is covering" value={draft.text("userId")} class={field} disabled={busy}
+                    onChange={(value: string) => { change(draft.set("userId",value)) }}>
+                    <option value="">Choose…</option>
+                    {members.map((person: Json) => (<option value={person.text("id")}>{personLabel(person)}</option>))}
+                </select>
+            </label>
+            <label class={onCallFieldStyle() + " w-[191px]"} for="cover-from">
+                <span>From</span>
+                <input type="datetime-local" id="cover-from" ariaLabel="From" value={draft.text("startsAt")} class={field}
+                    disabled={busy} onInput={(value: string) => { change(draft.set("startsAt",value)) }} />
+            </label>
+            <label class={onCallFieldStyle() + " w-[191px]"} for="cover-until">
+                <span>Until</span>
+                <input type="datetime-local" id="cover-until" ariaLabel="Until" value={draft.text("endsAt")} class={field}
+                    disabled={busy} onInput={(value: string) => { change(draft.set("endsAt",value)) }} />
+            </label>
+            <button class={onCallSaveStyle()} disabled={busy} onClick={save}>Save cover</button>
+        </div>
+    )
+}

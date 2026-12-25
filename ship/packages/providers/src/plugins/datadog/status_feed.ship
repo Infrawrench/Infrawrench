@@ -1,0 +1,16 @@
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func parseDatadogStatusFeed(body: string) Json[] {
+    providerWide := ["Web Application", "Monitors", "Metrics and Infra Monitoring"]
+    ignored := ["www.datadoghq.com", "Mobile Application", "Package Repositories"]
+    statusPageUrl := "https://status.datadoghq.com"
+    return parseStatuspageIncidents(body, statusPageUrl, (name: string) => {
+        if includes(ignored, name) { return jsonValue(null) }
+        if includes(providerWide, name) {
+            return Json { services: [name], providerWide: true }
+        }
+        return Json { services: [name] }
+    })
+}

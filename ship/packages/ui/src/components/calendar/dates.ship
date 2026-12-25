@@ -1,0 +1,337 @@
+import { readJson } from "std/json"
+import { map, groupBy, sorted, includes, slice, compareText } from "std/collections"
+import { isoFromMillis, utcMillis, dayInZone, isoMillis } from "std/time"
+import { parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { dateText } from "std/intl"
+import { substring, join } from "std/str"
+import { dateLabel } from "../records"
+
+func eventLabels() Json {
+    return Json {
+        "change-freeze": "Freezes", "sleep-schedule": "Sleep windows", expiry: "Deadlines",
+        "commitment-expiry": "Commitments", "workflow-schedule": "Scheduled runs", incident: "Incidents"
+    }
+}
+
+func names(values: Json[]) string {
+    labels := eventLabels()
+    return join(map(values,(v: Json) => labels.text(v.asText())),", ")
+}
+
+func parts(values: Json[]) string[] {
+    return map(values,(v: Json) => v.asText())
+}
+
+func dayKey(ms: number) string {
+    return substring(isoFromMillis(ms),0,10)
+}
+
+// Anchor the grid in UTC. A local day can contain 23 or 25 hours.
+export func monthWindow(raw: string) Json {
+    options := readJson(raw)
+    stamp := dayKey(options.num("stamp"))
+    pivot := utcMillis(parseNumber(substring(stamp,0,4)),parseNumber(substring(stamp,5,7))+options.num("offset"),1)
+    day := 86400000
+    leading := ((pivot / day + 3) % 7 + 7) % 7
+    start := pivot - leading * day
+    hidden := parts(options.rows("hidden"))
+    var shown: string[] = []
+    labels := eventLabels()
+    for kind in labels.keys() {
+        if !includes(hidden,kind) { shown.push(kind) }
+    }
+    var query = "from=" + encodeUrlComponent(isoFromMillis(start)) + "&to=" + encodeUrlComponent(isoFromMillis(start+42*day))
+    if shown.length > 0 && shown.length < labels.keys().length { query = query + "&kinds=" + encodeUrlComponent(join(shown,",")) }
+    anchor := dayKey(pivot)
+    return Json { query, start, pivot, selected: shown, month: parseNumber(substring(anchor,5,7)), year: parseNumber(substring(anchor,0,4)) }
+}
+
+func dayEvents(events: Json[], shown: string[], locale: string, zone: string) Json {
+    var entries: Json[] = []
+    for event in events {
+        start := isoMillis(event.text("startsAt"))
+        end := isoMillis(event.text("endsAt"))
+        first := dayInZone(start,zone)
+        last := end > start ? dayInZone(end,zone) : first
+        if first != "" && last != "" && includes(shown,event.text("kind")) {
+            chip := Json {
+                title: event.get("title"), detail: event.get("detail"), kind: event.get("kind"), severity: event.get("severity"),
+                time: event.flag("allDay") ? "All day" : dateText(start,"time",locale,zone)
+            }
+            firstDay := isoMillis(first + "T00:00:00Z")
+            lastDay := isoMillis(last + "T00:00:00Z")
+            for i := 0; i <= 400 && firstDay + i * 86400000 <= lastDay; i++ {
+                entries.push(Json { key: dayKey(firstDay + i*86400000), chip })
+            }
+        }
+    }
+    var days = Json {}
+    for items in groupBy(entries,(e: Json) => e.text("key")) {
+        days = days.set(items[0].text("key"),map(items,(e: Json) => e.get("chip")))
+    }
+    return days
+}
+
+func heading(key: string, locale: string) string {
+    return dateText(isoMillis(key + "T12:00:00Z"),"long-day",locale,"UTC")
+}
+
+export func calendarView(raw: string, response: string, locale: string, zone: string) string {
+    windowData := monthWindow(raw)
+    data := readJson(response)
+    shown := parts(windowData.rows("selected"))
+    today := dayInZone(readJson(raw).num("stamp"),zone)
+    days := dayEvents(data.rows("events"),shown,locale,zone)
+    var cells: Json[] = []
+    var weekdays: string[] = []
+    for week := 0; week < 6; week++ {
+        var row: Json[] = []
+        for col := 0; col < 7; col++ {
+            stamp := windowData.num("start") + (week*7 + col)*86400000
+            key := dayKey(stamp)
+            title := heading(key,locale)
+            events := days.rows(key)
+            if week == 0 { weekdays.push(dateText(stamp,"weekday",locale,"UTC")) }
+            row.push(Json {
+                key, title, day: parseNumber(substring(key,8,10)), inside: parseNumber(substring(key,5,7)) == windowData.num("month"),
+                last: col == 6, today: key == today, label: title + ": " + events.length + " events",
+                chips: slice(events,0,3), more: events.length > 3 ? "+" + (events.length-3) + " more" : ""
+            })
+        }
+        cells.push(Json { cells: row })
+    }
+    var kinds: Json[] = []
+    labels := eventLabels()
+    empty := parts(data.rows("emptyKinds"))
+    for id in labels.keys() {
+        kinds.push(Json { id, label: labels.text(id), shown: includes(shown,id), empty: includes(empty,id) })
+    }
+    var agenda: Json[] = []
+    for key in sorted(days.keys(),(a: string, b: string) => compareText(a,b)) {
+        agenda.push(Json { key, title: heading(key,locale), events: days.get(key) })
+    }
+    return Json {
+        zone, title: dateText(windowData.num("pivot"),"month-long",locale,"UTC"),
+        weekdays, cells, kinds, failed: names(data.rows("failedKinds")), agenda
+    }.encode()
+}
+
+// The feed URL belongs only to the one-time create response.
+export func feedList(raw: string) string {
+    var live: Json[] = []
+    var revoked: string[] = []
+    for sub in readJson(raw).rows("subscriptions") {
+        name := sub.text("name")
+        if sub.text("revokedAt") != "" {
+            revoked.push(name + ": revoked " + dateLabel(sub.text("revokedAt"),"date"))
+        } else {
+            kinds := sub.rows("kinds")
+            last := sub.text("lastAccessedAt")
+            live.push(Json {
+                id: sub.get("id"), name, kinds: kinds.length > 0 ? names(kinds) : "Everything",
+                last: last != "" ? "Last fetched " + dateLabel(last,"instant") : "Never fetched"
+            })
+        }
+    }
+    return Json { live, revoked }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    func sampleRange() Json {
+        return Json {
+            stamp: isoMillis("2026-12-15T10:00:01Z"),
+            offset: 0,
+            hidden: []
+        }
+    }
+
+    func sampleCalendarData() Json {
+        return Json {
+            events: [
+                Json {
+                    id: "change-freeze",
+                    kind: "change-freeze",
+                    title: "Release freeze",
+                    detail: "Allow emergency fixes only.",
+                    startsAt: "2026-12-04T10:00:00Z",
+                    endsAt: "2026-12-07T00:00:00Z",
+                    openEnded: false,
+                    allDay: true,
+                    severity: "info",
+                    link: null
+                },
+                Json {
+                    id: "sleep-schedule",
+                    kind: "sleep-schedule",
+                    title: "Staging offline",
+                    detail: null,
+                    startsAt: "2026-12-10T20:00:00Z",
+                    endsAt: "2026-12-11T08:00:00Z",
+                    openEnded: false,
+                    allDay: false,
+                    severity: "info",
+                    link: null
+                },
+                Json {
+                    id: "expiry",
+                    kind: "expiry",
+                    title: "TLS renewal",
+                    detail: "Gateway certificate",
+                    startsAt: "2026-12-15T09:00:00Z",
+                    endsAt: null,
+                    openEnded: false,
+                    allDay: false,
+                    severity: "warning",
+                    link: null
+                },
+                Json {
+                    id: "incident",
+                    kind: "incident",
+                    title: "Queue delay",
+                    detail: "Consumer capacity restored.",
+                    startsAt: "2026-12-15T10:00:00Z",
+                    endsAt: null,
+                    openEnded: false,
+                    allDay: false,
+                    severity: "critical",
+                    link: null
+                },
+                Json {
+                    id: "workflow-schedule",
+                    kind: "workflow-schedule",
+                    title: "Weekly backup",
+                    detail: null,
+                    startsAt: "2026-12-15T11:00:00Z",
+                    endsAt: null,
+                    openEnded: false,
+                    allDay: false,
+                    severity: "info",
+                    link: null
+                },
+                Json {
+                    id: "commitment-expiry",
+                    kind: "commitment-expiry",
+                    title: "Reserved capacity",
+                    detail: "Review term",
+                    startsAt: "2026-12-15T17:00:00Z",
+                    endsAt: null,
+                    openEnded: false,
+                    allDay: false,
+                    severity: "info",
+                    link: null
+                }
+            ],
+            from: "2026-11-30T00:00:00.000Z",
+            to: "2027-01-11T00:00:00.000Z",
+            emptyKinds: [],
+            failedKinds: [],
+            generatedAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    [test]
+    func calendar_uses_entire_monday_first_window_and_exclusive_end_across_years() {
+        rangeVal := sampleRange()
+        data := sampleCalendarData()
+        query := monthWindow(rangeVal.encode()).text("query")
+        expectedQuery := "from=" + encodeUrlComponent("2026-11-30T00:00:00.000Z") +
+            "&to=" + encodeUrlComponent("2027-01-11T00:00:00.000Z")
+        assertEq(query, expectedQuery)
+
+        view := readJson(calendarView(rangeVal.encode(), data.encode(), "en-GB", "Europe/London"))
+        var totalCells = 0
+        var todayCell = Json {}
+        for week in view.rows("cells") {
+            for cell in week.rows("cells") {
+                totalCells = totalCells + 1
+                if cell.flag("today") { todayCell = cell }
+            }
+        }
+        assertEq(totalCells, 42)
+        assertEq(todayCell.text("key"), "2026-12-15")
+        assertEq(todayCell.text("more"), "+1 more")
+        assertEq(todayCell.rows("chips").length, 3)
+
+        var todayAgendaCount = 0
+        for day in view.rows("agenda") {
+            if day.text("key") == todayCell.text("key") {
+                todayAgendaCount = day.rows("events").length
+            }
+        }
+        assertEq(todayAgendaCount, 4)
+
+        nextMonth := monthWindow(rangeVal.set("offset", 1).encode())
+        assertEq(nextMonth.num("year"), 2027)
+        assertEq(nextMonth.num("month"), 1)
+
+        allKinds := [
+            "change-freeze",
+            "sleep-schedule",
+            "expiry",
+            "commitment-expiry",
+            "workflow-schedule",
+            "incident"
+        ]
+        hiddenView := readJson(calendarView(rangeVal.set("hidden", allKinds).encode(), data.encode(), "en-US", "UTC"))
+        assertEq(hiddenView.rows("agenda").length, 0)
+        for kindRow in hiddenView.rows("kinds") {
+            assertEq(kindRow.flag("shown"), false)
+        }
+    }
+
+    [test]
+    func events_span_local_midnight_month_names_stay_keyed_to_utc_and_lists_withhold_private_urls() {
+        rangeVal := sampleRange()
+        data := sampleCalendarData()
+        midnightEvent := data.rows("events")[0].merge(Json {
+            startsAt: "2027-01-01T07:59:00Z",
+            endsAt: "2027-01-01T08:01:00Z",
+            allDay: false
+        })
+        view := readJson(calendarView(
+            rangeVal.encode(),
+            data.set("events", [midnightEvent]).encode(),
+            "en-US",
+            "America/Los_Angeles"
+        ))
+        assertEq(view.text("title"), "December 2026")
+        var agendaKeys: string[] = []
+        for day in view.rows("agenda") {
+            agendaKeys.push(day.text("key"))
+        }
+        assertEq(agendaKeys, ["2026-12-31", "2027-01-01"])
+
+        subs := Json {
+            subscriptions: [
+                Json {
+                    id: "20000000-0000-4000-8000-000000000029",
+                    name: "Platform duty",
+                    kinds: ["incident", "change-freeze"],
+                    createdAt: "2026-12-15T10:00:00Z",
+                    lastAccessedAt: null,
+                    revokedAt: null,
+                    url: "private-url"
+                },
+                Json {
+                    id: "20000000-0000-4000-8000-000000000030",
+                    name: "Old feed",
+                    kinds: ["incident", "change-freeze"],
+                    createdAt: "2026-12-15T10:00:00Z",
+                    lastAccessedAt: null,
+                    revokedAt: "2026-12-15T10:00:00Z",
+                    url: "private-url"
+                }
+            ]
+        }
+        listRaw := feedList(subs.encode())
+        list := readJson(listRaw)
+        assertEq(list.rows("live").length, 1)
+        assertEq(list.rows("revoked").length, 1)
+        assert(!contains(listRaw, "private-url"))
+    }
+}

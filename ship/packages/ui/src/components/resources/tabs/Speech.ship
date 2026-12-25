@@ -1,0 +1,250 @@
+import { copyText } from "std/app"
+import { includes } from "std/collections"
+import { downloadBase64 } from "std/dialog"
+import { fixed } from "std/math"
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import { len, toUpper } from "std/str"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { clipEnding, clipProblem, clipSize, clipTypes, languageFor, languagesOf, largestClip, spokenProblem, transcriptLine } from "./clips"
+import { chooseFiles } from "./localFile"
+import { bar, field, heading, quiet, strong } from "./look"
+import { bytesIn, canPlay, canRecord, play, recordSound } from "./voice"
+
+const BOX = "rounded-md border border-border bg-surface-overlay/40 p-3 flex flex-col gap-2"
+
+func Choice(label: string, options: Json[], value: string, locked: bool, change: (value: string) => void) {
+    var picked = jsonValue(null)
+    var empty = false
+    for option in options {
+        if option.text("id") == value { picked = option }
+        if option.text("id") == "" { empty = true }
+    }
+    return (
+        <div class="flex flex-col gap-1 max-w-sm">
+            <span class="text-xs font-semibold text-on-surface-muted">{label}</span>
+            <select ariaLabel={label} disabled={locked} value={value} class={field() + " w-full"} onChange={change}>
+                {value == "" && !empty ? <option value="">Select…</option> : null}
+                {options.map((option) => (<option value={option.text("id")}>{option.text("label")}</option>))}
+            </select>
+            {picked.text("description") != "" ? <span class="text-xs text-on-surface-faint whitespace-normal">{picked.text("description")}</span> : null}
+        </div>
+    )
+}
+
+func Problem(text: string) { return <p role="alert" class="text-xs text-danger font-mono bg-red-500/10 border border-red-500/30 rounded-md px-3 py-2 whitespace-pre-wrap">{text}</p> }
+
+func seconds(value: Json) string { return value.kind() == "number" ? fixed(value.asNum(), 2) + "s" : "—" }
+
+// Tries the speech of a provider: text to a clip, and a clip to text.
+export func Speech(target: Target, scope: string, capability: Json) {
+    var current = ""
+    var model = ""
+    var voice = ""
+    var language = ""
+    var words = ""
+    var speaking = false
+    var speakProblem = ""
+    // {data, type, name, note}
+    var clip = jsonValue(null)
+    // {data, type, name, size}
+    var heard = jsonValue(null)
+    var hearing = false
+    var hearProblem = ""
+    var result = jsonValue(null)
+    var timed = false
+    var playing = ""
+    var recording = false
+    // Sound stops soon after this page is left, since then nothing ticks.
+    var ticked = 0
+    if current != scope {
+        current = scope
+        models := capability.rows("models")
+        voices := capability.rows("voices")
+        languages := capability.rows("languages")
+        model = capability.text("defaultModel") != "" ? capability.text("defaultModel") : models.length > 0 ? models[0].text("id") : ""
+        voice = capability.text("defaultVoice") != "" ? capability.text("defaultVoice") : voices.length > 0 ? voices[0].text("id") : ""
+        language = languageFor(capability, model, capability.get("defaultLanguage").kind() == "string" ? capability.text("defaultLanguage") : languages.length > 0 ? languages[0].text("id") : "")
+        words = capability.text("defaultText")
+        speaking = false
+        speakProblem = ""
+        clip = jsonValue(null)
+        heard = jsonValue(null)
+        hearing = false
+        hearProblem = ""
+        result = jsonValue(null)
+        playing = ""
+        recording = false
+    }
+    var modes: string[] = []
+    for mode in capability.rows("modes") { modes.push(mode.asText()) }
+    most := capability.num("maxCharacters")
+    limit := largestClip(capability)
+    listen := (which: string, sound: Json) => {
+        if playing != "" { playing = ""; return }
+        playing = which
+        ticked = now()
+        mine := scope
+        spawn (() => {
+            problem := play(sound.text("type"), sound.text("data"), () => current == mine && playing == which && now() - ticked < 3000)
+            if current != mine { return }
+            if playing == which { playing = "" }
+            if problem != "" && which == "made" { speakProblem = problem }
+            if problem != "" && which == "heard" { hearProblem = problem }
+        })()
+    }
+    speak := () => {
+        if speaking { return }
+        speakProblem = spokenProblem(words, most)
+        if speakProblem != "" { return }
+        speaking = true
+        playing = ""
+        mine := scope
+        var body = Json { text: words }
+        if voice != "" { body = body.set("voiceId", voice) }
+        if model != "" { body = body.set("modelId", model) }
+        spawn (() => {
+            answer := askResource(target, "synthesize", body)
+            if current != mine { return }
+            speaking = false
+            speakProblem = answer.problem
+            if answer.problem != "" { return }
+            made := answer.value.get("result")
+            size := clipSize(bytesIn(made.text("audioBase64")))
+            note := made.text("summary") != "" ? made.text("summary") : made.get("characters").kind() == "number" ? size + " · " + made.num("characters") + " characters billed" : size
+            clip = Json { data: made.get("audioBase64"), "type": made.get("mimeType"), name: made.text("fileName") != "" ? made.text("fileName") : "speech" + clipEnding(made.text("mimeType")), note }
+        })()
+    }
+    attach := (name: string, held: Json) => {
+        size := bytesIn(held.text("data"))
+        hearProblem = held.text("error") != "" ? held.text("error") : clipProblem(name, size, limit)
+        if hearProblem != "" { return }
+        result = jsonValue(null)
+        playing = ""
+        heard = Json { data: held.get("data"), "type": held.get("type"), name, size }
+    }
+    record := () => {
+        if recording { recording = false; return }
+        hearProblem = ""
+        playing = ""
+        ticked = now()
+        mine := scope
+        spawn (() => {
+            held := recordSound(() => { recording = true; ticked = now() }, () => current == mine && recording && now() - ticked < 3000)
+            if current != mine { return }
+            recording = false
+            attach("recording" + clipEnding(held.text("type")), held)
+        })()
+    }
+    pick := () => {
+        mine := scope
+        spawn (() => {
+            for file in chooseFiles(clipTypes(capability), false, false) {
+                held := file.problem != "" ? Json { "error": file.problem } : file.read()
+                if current == mine { attach(file.name, held) }
+                return
+            }
+        })()
+    }
+    transcribe := () => {
+        if hearing || !heard.present() { return }
+        hearing = true
+        hearProblem = ""
+        mine := scope
+        var body = Json { audioBase64: heard.get("data"), mimeType: heard.get("type"), fileName: heard.get("name") }
+        if model != "" { body = body.set("modelId", model) }
+        if language != "" { body = body.set("language", language) }
+        spawn (() => {
+            answer := askResource(target, "transcribe", body)
+            if current != mine { return }
+            hearing = false
+            hearProblem = answer.problem
+            if answer.problem == "" { result = answer.value.get("result") }
+            timed = false
+        })()
+    }
+    languages := languagesOf(capability, model)
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            {playing != "" || recording ? <div class="h-0" intervalMs={500} onTick={() => { ticked = now() }} /> : null}
+            <div class={bar()}>
+                <span class={heading()}>{toUpper(capability.text("tabLabel") == "" ? "Speech" : capability.text("tabLabel"))}</span>
+                {capability.text("subtitle") != "" ? <span class="text-xs text-on-surface-tertiary truncate">{capability.text("subtitle")}</span> : null}
+            </div>
+            {capability.text("disabledReason") != "" ? <p class="p-4 text-sm text-on-surface-tertiary max-w-2xl whitespace-normal">{capability.text("disabledReason")}</p> : (
+                <div class="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-5">
+                    {capability.text("helpText") != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{capability.text("helpText")}</p> : null}
+                    {capability.rows("models").length > 0 ? <Choice label={capability.text("modelLabel") == "" ? "Model" : capability.text("modelLabel")} options={capability.rows("models")} value={model} locked={speaking || hearing} change={(v: string) => { model = v; language = languageFor(capability, v, language) }} /> : null}
+                    {includes(modes, "tts") ? (
+                        <div role="region" ariaLabel="Text to speech" class="flex flex-col gap-3 shrink-0">
+                            <h2 class={heading()}>TEXT TO SPEECH</h2>
+                            {capability.rows("voices").length > 0 ? <Choice label={capability.text("voiceLabel") == "" ? "Voice" : capability.text("voiceLabel")} options={capability.rows("voices")} value={voice} locked={speaking} change={(v: string) => { voice = v }} /> : null}
+                            <textarea id="speech-text" ariaLabel="Text to synthesize" rows={4} placeholder="Type something to hear it spoken…" value={words} class={field() + " w-full h-28 resize-y"} onInput={(v: string) => { words = v }} />
+                            {most > 0 ? <span class={len(words) > most ? "text-xs text-danger" : "text-xs text-on-surface-faint"}>{len(words) + " / " + most + " characters"}</span> : null}
+                            {speakProblem != "" ? <Problem text={speakProblem} /> : null}
+                            <div class="flex"><button class={strong()} disabled={speaking} onClick={() => { speak() }}>{speaking ? "Synthesizing…" : capability.text("synthesizeLabel") == "" ? "Synthesize" : capability.text("synthesizeLabel")}</button></div>
+                            {clip.present() ? (
+                                <div class={BOX}>
+                                    <span class="text-xs text-on-surface-tertiary whitespace-normal">{clip.text("note")}</span>
+                                    <div class="flex gap-2">
+                                        {canPlay() ? <button class={quiet()} disabled={recording} onClick={() => { listen("made", clip) }}>{playing == "made" ? "Stop" : "Play"}</button> : null}
+                                        <button class={quiet()} onClick={() => { if !downloadBase64(clip.text("name"), clip.text("data")) { speakProblem = "Could not save the clip." } }}>Download</button>
+                                    </div>
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
+                    {includes(modes, "tts") && includes(modes, "stt") ? <div class="border-t border-border shrink-0" /> : null}
+                    {includes(modes, "stt") ? (
+                        <div role="region" ariaLabel="Speech to text" class="flex flex-col gap-3 shrink-0">
+                            <h2 class={heading()}>SPEECH TO TEXT</h2>
+                            {languages.length > 0 ? <Choice label={capability.text("languageLabel") == "" ? "Language" : capability.text("languageLabel")} options={languages} value={language} locked={hearing} change={(v: string) => { language = v }} /> : null}
+                            <div class="flex flex-wrap items-center gap-2">
+                                {canRecord() && !capability.flag("disableRecording") ? <button class={quiet()} disabled={hearing} onClick={() => { record() }}>{recording ? "Stop recording" : "Record"}</button> : null}
+                                <button class={quiet()} disabled={hearing || recording} onClick={() => { pick() }}>Upload a clip</button>
+                                {capability.flag("disableRecording") || !canRecord() ? (
+                                    <span class="text-xs text-on-surface-faint whitespace-normal">{!capability.flag("disableRecording") ? "Microphone recording needs a browser with MediaRecorder. Upload a clip instead."
+                                        : capability.text("recordingDisabledReason") != "" ? capability.text("recordingDisabledReason") : "This provider does not accept browser recordings. Upload a clip instead."}</span>
+                                ) : null}
+                            </div>
+                            {recording ? <span role="status" class="text-xs text-danger">Recording… speak now, then press Stop.</span> : null}
+                            {heard.present() ? (
+                                <div class={BOX}>
+                                    <span class="text-xs text-on-surface-tertiary truncate">{heard.text("name") + " · " + clipSize(heard.num("size"))}</span>
+                                    <div class="flex gap-2">
+                                        {canPlay() ? <button class={quiet()} onClick={() => { listen("heard", heard) }}>{playing == "heard" ? "Stop" : "Play"}</button> : null}
+                                        <button class={quiet()} disabled={hearing} onClick={() => { heard = jsonValue(null); result = jsonValue(null); playing = "" }}>Clear</button>
+                                    </div>
+                                </div>
+                            ) : null}
+                            {hearProblem != "" ? <Problem text={hearProblem} /> : null}
+                            <div class="flex items-center gap-2">
+                                <button class={strong()} disabled={hearing || recording || !heard.present()} onClick={() => { transcribe() }}>{hearing ? "Transcribing…" : capability.text("transcribeLabel") == "" ? "Transcribe" : capability.text("transcribeLabel")}</button>
+                                {!heard.present() ? <span class="text-xs text-on-surface-faint">Record or upload a clip first.</span> : null}
+                            </div>
+                            {result.present() ? (
+                                <div class={BOX}>
+                                    <p class="text-sm text-on-surface whitespace-pre-wrap break-words select-text">{result.text("text") == "" ? "(no speech detected)" : result.text("text")}</p>
+                                    <div class="flex items-center gap-3">
+                                        <span class="text-xs text-on-surface-tertiary whitespace-normal">{transcriptLine(result)}</span>
+                                        <button class="text-xs text-accent" onClick={() => { _copied := copyText(result.text("text")) }}>Copy</button>
+                                        {result.rows("words").length > 0 ? <button class="text-xs text-accent" onClick={() => { timed = !timed }}>{timed ? "Hide word timings" : "Show word timings (" + result.rows("words").length + ")"}</button> : null}
+                                    </div>
+                                    {timed ? (
+                                        <div role="table" ariaLabel="Word timings" class="flex flex-col max-h-64 overflow-y-auto text-xs">
+                                            <div role="row" class="flex gap-2 text-on-surface-muted"><span class="flex-1">Word</span><span class="w-20">Start</span><span class="w-20">End</span><span class="w-28">Speaker</span></div>
+                                            {result.rows("words").map((word) => (
+                                                <div role="row" class="flex gap-2 text-on-surface-secondary border-t border-border py-0.5"><span class="flex-1">{word.text("text")}</span><span class="w-20">{seconds(word.get("start"))}</span><span class="w-20">{seconds(word.get("end"))}</span><span class="w-28 truncate">{word.text("speaker") == "" ? "—" : word.text("speaker")}</span></div>
+                                            ))}
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
+                </div>
+            )}
+        </div>
+    )
+}

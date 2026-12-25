@@ -1,0 +1,132 @@
+import { jsonField, jsonSubArray, jsonStrings, jsonArrayItems } from "std/json"
+import { hasChoice, toggleChoice } from "../services/form"
+import { invoiceLabel } from "./model"
+
+func Effects(items: string[]) {
+    return (
+        <div class="flex flex-col gap-0.5 text-xs">
+            {items.map((row) => (
+                <div class="flex justify-between gap-3">
+                    <span class="text-on-surface-secondary whitespace-normal">{jsonField(row,"label")}</span>
+                    <span class="text-on-surface">{jsonField(row,"amount")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func PricingBreakdown(data: string) {
+    effects := jsonSubArray(data,"effects")
+    services := jsonSubArray(data,"services")
+    return (
+        <div class="flex flex-col gap-2">
+            {effects.length > 0 ? (
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-on-surface">What changed what, in order</span>
+                    <Effects items={effects} />
+                </div>
+            ) : null}
+            {jsonField(data,"hasCoverage") == "true" ? (
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-on-surface">Re-rating coverage</span>
+                    {jsonSubArray(data,"coverage").map((row) => (
+                        <span class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(row,"text")}</span>
+                    ))}
+                    {services.length > 0 ? (
+                        <div class="flex flex-col gap-0.5 text-xs text-on-surface-secondary">
+                            <div class="flex gap-2 text-on-surface-faint">
+                                <span class="flex-1">Service</span><span class="w-28 text-right">List-priced</span><span class="w-28 text-right">Fallback</span>
+                            </div>
+                            {services.map((service) => (
+                                <div class="flex gap-2">
+                                    <span class="flex-1 truncate">{jsonField(service,"name")}</span>
+                                    <span class="w-28 text-right">{jsonField(service,"priced")}</span>
+                                    <span class="w-28 text-right">{jsonField(service,"fallback")}</span>
+                                </div>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            {jsonStrings(jsonField(data,"warnings")).map((warning) => (
+                <span class="text-warning whitespace-normal">{warning}</span>
+            ))}
+        </div>
+    )
+}
+
+export func InvoiceLines(data: string) {
+    lines := jsonSubArray(data,"lines")
+    var owner = ""
+    var expanded = "[]"
+    if owner != jsonField(data,"id") {
+        owner = jsonField(data,"id")
+        expanded = "[]"
+    }
+    visible := jsonArrayItems(expanded)
+    return (
+        <div class="flex flex-col gap-2">
+            <span class="text-base font-semibold text-on-surface">Lines</span>
+            {lines.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No spend in this period for anything this customer owns.</span>
+            ) : (
+                <div class="overflow-x-auto rounded-lg border border-border">
+                    <div class="min-w-[720px] flex flex-col text-sm text-on-surface">
+                        <div class="flex text-xs tracking-wide text-on-surface-faint px-3 py-2">
+                            <span class="flex-1">LINE</span>
+                            <span class="w-15/100 text-right">COLLECTED</span><span class="w-18/100 text-right">ADJUSTMENT</span>
+                            <span class="w-31/200 text-right">SUBTOTAL</span><span class="w-9/100 text-right">RATE</span>
+                            <span class="w-19/100 text-right">INVOICED</span>
+                        </div>
+                        {lines.map((row) => (
+                            <div class="flex flex-col">
+                                <div class="flex items-center px-3 py-2 text-on-surface-secondary">
+                                    <div class="flex-1 min-w-0 flex gap-2 items-center">
+                                        {jsonSubArray(row,"effects").length > 0 ? (
+                                            <button ariaLabel="Show what changed this line" ariaExpanded={hasChoice(visible,jsonField(row,"id"))}
+                                                onClick={() => { expanded = toggleChoice(visible,jsonField(row,"id")) }}>
+                                                <icon name={hasChoice(visible,jsonField(row,"id")) ? "chevron-down" : "chevron-right"} class="size-3" />
+                                            </button>
+                                        ) : null}
+                                        <span class="text-on-surface truncate">{jsonField(row,"name")}</span>
+                                        <span class={invoiceLabel()}>{jsonField(row,"kind")}</span>
+                                    </div>
+                                    <span class="w-15/100 text-right tabular-nums text-on-surface-faint">{jsonField(row,"collected")}</span>
+                                    <span class="w-18/100 text-right tabular-nums text-on-surface-faint">{jsonField(row,"adjustment")}</span>
+                                    <span class="w-31/200 text-right tabular-nums text-on-surface">{jsonField(row,"subtotal")}</span>
+                                    <span class={"w-9/100 text-right tabular-nums " + (jsonField(row,"rate") == "no rate" ? "text-warning" : "text-on-surface-faint")}>{jsonField(row,"rate")}</span>
+                                    <span class="w-19/100 text-right tabular-nums text-on-surface">{jsonField(row,"billed")}</span>
+                                </div>
+                                {hasChoice(visible,jsonField(row,"id")) ? (
+                                    <div class="bg-surface-sunken px-6 py-2"><Effects items={jsonSubArray(row,"effects")} /></div>
+                                ) : null}
+                            </div>
+                        ))}
+                        <div class="flex items-center justify-between border-t border-border px-3 py-2">
+                            <span>Total</span><span class="font-semibold tabular-nums">{jsonField(data,"total")}</span>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Derivation(data: string) {
+    return (
+        <div class="flex flex-col gap-2">
+            <span class="text-base font-semibold text-on-surface">How this total was reached</span>
+            <div class="flex flex-col gap-2 rounded-lg border border-border bg-surface-sunken p-3 text-sm text-on-surface">
+                <span class="whitespace-normal">{jsonField(data,"scope")}</span>
+                <span class="text-on-surface-faint whitespace-normal">{jsonField(data,"rules")}</span>
+                <span class="text-on-surface-faint whitespace-normal">{jsonField(data,"rates")}</span>
+                {jsonStrings(jsonField(data,"pricing")).map((line) => (
+                    <span class="text-on-surface-faint whitespace-normal">{line}</span>
+                ))}
+                {jsonSubArray(data,"effects").length > 0 || jsonField(data,"hasCoverage") == "true" || jsonSubArray(data,"warnings").length > 0 ? (
+                    <PricingBreakdown data={data} />
+                ) : null}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,40 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { max, ceil } from "std/math"
+
+export func fieldClass() string {
+    return "rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle disabled:opacity-60"
+}
+export func inputClass() string { return "w-full " + fieldClass() }
+export func labelClass() string { return "text-xs font-medium text-on-surface-secondary mb-1" }
+export func primary() string {
+    return "rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50 shrink-0"
+}
+export func secondary() string {
+    return "rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm hover:border-border-strong disabled:opacity-50 shrink-0"
+}
+export func quiet() string {
+    return "rounded-lg px-2 py-1 text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50 shrink-0"
+}
+export func chip(active: bool) string {
+    return "rounded-full border px-3 py-1 text-xs " + (active ? "border-accent bg-accent/10" : "border-border text-on-surface-secondary hover:border-border-strong")
+}
+
+// The desktop shell shrink-wraps the panel. The repository grid has three
+// proportional tracks and the variables row has two fixed-width pickers.
+export func preferredWidth(view: string, repo: string, branches: string[]) number {
+    var branch = repo == "" ? 178 : max(134,measureText("Default (" + jsonField(repo,"defaultBranch") + ")",14,400) + 42)
+    for name in branches { branch = max(branch,measureText(name,14,400) + 42) }
+    var width = 34 + 36 + ceil(measureText("Open",14,500)) + 24 + 4.5 * branch
+    if jsonField(view,"mode") != "file" {
+        for row in jsonSubArray(view,"rows") {
+            if jsonField(row,"inherited") == "true" {
+                width = max(width,746)
+            } else {
+                value := jsonField(row,"kind") == "resource" && jsonField(row,"picked") == "true" ? max(192,measureText(jsonField(row,"summary"),14,400) + 74) : 192
+                width = max(width,26 + 224 + 160 + 24 + value + 61 + (jsonField(row,"overrides") == "true" ? 128 : 0))
+            }
+        }
+    }
+    return ceil(width)
+}

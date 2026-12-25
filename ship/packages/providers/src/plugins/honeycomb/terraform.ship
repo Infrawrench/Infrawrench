@@ -1,0 +1,309 @@
+import { jsonValue } from "std/json"
+import { split, trim, toLower, len, substring, contains } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+import { parseTags } from "./mappers"
+
+func slugOf(path: string, idx: number) string {
+    parts := split(path, "/")
+    if idx < 0 || idx >= parts.length { return "" }
+    return parts[idx]
+}
+
+func lastSegment(path: string) string {
+    parts := split(path, "/")
+    if parts.length == 0 { return "" }
+    return parts[parts.length - 1]
+}
+
+func cleanVarSuffix(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            out = out + toLower(ch)
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func mapHoneycombTerraformResource(resource: Json) Json {
+    envComment := "Applies to the environment whose configuration key the provider holds."
+    fields := resource.get("fields")
+    ext := resource.text("externalId")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "environment" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        color := fieldString(fields, "color")
+        if color != "" { attributes = attributes.set("color", tfStr(color)) }
+        envId := fieldString(fields, "environmentId")
+        var resObj = Json {
+            "type": "honeycombio_environment",
+            name,
+            attributes,
+            comments: ["Managed with the management key (api_key_id / api_key_secret)."]
+        }
+        if envId != "" { resObj = resObj.set("importId", jsonValue(envId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "dataset" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        depth := fieldNumber(fields, "expandJsonDepth")
+        if depth.kind() == "number" {
+            attributes = attributes.set("expand_json_depth", tfNum(depth.asNum()))
+        }
+        if fields.get("deleteProtected").kind() == "boolean" && !fields.flag("deleteProtected") {
+            attributes = attributes.set("delete_protected", tfBool(false))
+        }
+        return Json {
+            resource: Json {
+                "type": "honeycombio_dataset",
+                name,
+                attributes,
+                importId: slugOf(ext, 1),
+                comments: [envComment]
+            }
+        }
+    }
+
+    if rtId == "column" {
+        keyName := fieldString(fields, "keyName")
+        dataset := fieldString(fields, "dataset")
+        if keyName == "" || dataset == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(keyName),
+            dataset: tfStr(dataset)
+        }
+        cType := fieldString(fields, "type")
+        if cType != "" { attributes = attributes.set("type", tfStr(cType)) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        if fields.get("hidden").kind() == "boolean" && fields.flag("hidden") {
+            attributes = attributes.set("hidden", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "honeycombio_column",
+                name: dataset + "_" + keyName,
+                attributes,
+                importId: dataset + "/" + keyName,
+                comments: [envComment]
+            }
+        }
+    }
+
+    if rtId == "derived-column" {
+        alias := fieldString(fields, "alias")
+        expression := fieldString(fields, "expression")
+        if alias == "" || expression == "" { return jsonValue(null) }
+        dataset := fieldString(fields, "dataset")
+        var attributes = Json {
+            alias: tfStr(alias),
+            expression: tfStr(expression)
+        }
+        if dataset != "" { attributes = attributes.set("dataset", tfStr(dataset)) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "honeycombio_derived_column",
+                name: alias,
+                attributes,
+                importId: dataset != "" ? dataset + "/" + alias : alias,
+                comments: [dataset != "" ? envComment : "Environment-wide (no dataset). " + envComment]
+            }
+        }
+    }
+
+    if rtId == "slo" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        sli := fieldString(fields, "sli")
+        target := fieldNumber(fields, "targetPercent")
+        period := fieldNumber(fields, "timePeriodDays")
+        if name == "" || sli == "" || target.kind() != "number" || period.kind() != "number" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            name: tfStr(name),
+            sli: tfStr(sli),
+            target_percentage: tfNum(target.asNum()),
+            time_period: tfNum(period.asNum())
+        }
+        var dsVals: Json[] = []
+        for part in split(fieldString(fields, "datasets"), ",") {
+            s := trim(part)
+            if s != "" { dsVals.push(tfStr(s)) }
+        }
+        if dsVals.length > 0 {
+            attributes = attributes.set("datasets", tfList(dsVals))
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        tags := parseTags(fieldString(fields, "tags"))
+        if tags.length > 0 {
+            var tagMap = Json {}
+            for t in tags {
+                tagMap = tagMap.set(t.text("key"), tfStr(t.text("value")))
+            }
+            attributes = attributes.set("tags", tfMap(tagMap))
+        }
+        dataset := fieldString(fields, "dataset")
+        sid := lastSegment(ext)
+        return Json {
+            resource: Json {
+                "type": "honeycombio_slo",
+                name,
+                attributes,
+                importId: dataset != "" ? dataset + "/" + sid : sid,
+                comments: [envComment]
+            }
+        }
+    }
+
+    if rtId == "marker-setting" {
+        mType := fieldString(fields, "type")
+        color := fieldString(fields, "color")
+        if mType == "" || color == "" { return jsonValue(null) }
+        dataset := fieldString(fields, "dataset")
+        var attributes = Json {
+            "type": tfStr(mType),
+            color: tfStr(color)
+        }
+        if dataset != "" { attributes = attributes.set("dataset", tfStr(dataset)) }
+        return Json {
+            resource: Json {
+                "type": "honeycombio_marker_setting",
+                name: (dataset != "" ? dataset : "all") + "_" + mType,
+                attributes,
+                comments: [envComment]
+            }
+        }
+    }
+
+    if rtId == "recipient" {
+        rType := fieldString(fields, "type")
+        target := fieldString(fields, "target")
+        if target == "" { return jsonValue(null) }
+        if rType == "email" {
+            return Json {
+                resource: Json {
+                    "type": "honeycombio_email_recipient",
+                    name: target,
+                    attributes: Json { address: tfStr(target) },
+                    importId: ext
+                }
+            }
+        }
+        if rType == "slack" {
+            return Json {
+                resource: Json {
+                    "type": "honeycombio_slack_recipient",
+                    name: target,
+                    attributes: Json { channel: tfStr(target) },
+                    importId: ext
+                }
+            }
+        }
+        if rType == "webhook" {
+            url := fieldString(fields, "url")
+            if url == "" { return jsonValue(null) }
+            return Json {
+                resource: Json {
+                    "type": "honeycombio_webhook_recipient",
+                    name: target,
+                    attributes: Json { name: tfStr(target), url: tfStr(url) },
+                    importId: ext,
+                    comments: ["The webhook secret, headers and templates are not carried over."]
+                }
+            }
+        }
+        if rType == "pagerduty" {
+            vName := "honeycomb_pagerduty_key_" + cleanVarSuffix(target)
+            return Json {
+                resource: Json {
+                    "type": "honeycombio_pagerduty_recipient",
+                    name: target,
+                    attributes: Json {
+                        integration_name: tfStr(target),
+                        integration_key: tfRef("var." + vName)
+                    },
+                    importId: ext
+                },
+                variables: [
+                    Json {
+                        name: vName,
+                        description: "PagerDuty integration key for " + target,
+                        sensitive: true
+                    }
+                ]
+            }
+        }
+        return jsonValue(null)
+    }
+
+    return jsonValue(null)
+}
+
+export func honeycombTerraformExport() Json {
+    return Json {
+        provider: Json { name: "honeycombio", source: "honeycombio/honeycombio", version: "~> 0.55" },
+        providerConfig: Json {
+            api_key: tfRef("var.honeycomb_api_key"),
+            api_key_id: tfRef("var.honeycomb_key_id"),
+            api_key_secret: tfRef("var.honeycomb_key_secret"),
+            api_url: tfRef("var.honeycomb_api_url")
+        },
+        variables: [
+            Json {
+                name: "honeycomb_api_key",
+                description: "Honeycomb configuration key for the environment being managed",
+                sensitive: true
+            },
+            Json {
+                name: "honeycomb_key_id",
+                description: "Honeycomb management key ID"
+            },
+            Json {
+                name: "honeycomb_key_secret",
+                description: "Honeycomb management key secret",
+                sensitive: true
+            },
+            Json {
+                name: "honeycomb_api_url",
+                description: "https://api.honeycomb.io (US) or https://api.eu1.honeycomb.io (EU)"
+            }
+        ],
+        supportedResourceTypeIds: [
+            "environment",
+            "dataset",
+            "column",
+            "derived-column",
+            "slo",
+            "marker-setting",
+            "recipient"
+        ]
+    }
+}

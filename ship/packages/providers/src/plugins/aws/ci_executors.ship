@@ -1,0 +1,1352 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, contains, toBase64
+} from "std/str"
+import { ceil, floor, round, max, min } from "std/math"
+import { now, sleep, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, unique } from "std/collections"
+import {
+    ciJobTag, ciLendSeconds, ciComputeKey, parseCiContainerSize
+} from "@infrawrench/ship-plugin-base"
+import { parseXml, ensureArray, xmlList } from "./xml"
+import {
+    credsFor, ec2Call, queryPostCall, jsonCall, fetchSigned, encodeFormParams
+} from "./transport"
+import { simulateCallerActions } from "./hooks"
+
+// ===========================================================================
+// Shared CI constants & helpers (ci-calls.ts + ami-lookup.ts)
+// ===========================================================================
+
+const SIMULATE_PERMISSION = Json {
+    permission: "iam:SimulatePrincipalPolicy",
+    label: "Check the other permissions (this kind's writes have no dry run)"
+}
+
+func errCode(res: Json) string {
+    return res.kind() == "object" ? res.text("code") : ""
+}
+
+func isUnauthorizedRes(res: Json) bool {
+    c := errCode(res)
+    return c == "UnauthorizedOperation" || c == "AccessDenied" || c == "AccessDeniedException"
+}
+
+func isClosedToKey(res: Json) bool {
+    c := errCode(res)
+    return isUnauthorizedRes(res) || c == "SubscriptionRequiredException" || c == "OptInRequired"
+}
+
+func awsCiPermissionCheck(
+    creds: Json,
+    http: HttpHostServices,
+    needed: Json[],
+    resourceForAccount: (acct: string) => string
+) Json {
+    var actions: string[] = []
+    for p in needed { actions.push(p.text("permission")) }
+    simRes := simulateCallerActions(creds, http, actions, resourceForAccount)
+    if !simRes.flag("ok") {
+        return Json {
+            missing: [],
+            problems: ["AWS did not answer a permission check: " + simRes.text("error")]
+        }
+    }
+    if !simRes.flag("available") {
+        return Json { missing: [SIMULATE_PERMISSION], problems: [] }
+    }
+    verdicts := simRes.get("verdicts")
+    var missing: Json[] = []
+    for p in needed {
+        if !verdicts.flag(p.text("permission")) {
+            missing.push(p)
+        }
+    }
+    return Json { missing, problems: [] }
+}
+
+func instanceTypeArch(instanceType: string) string {
+    parts := split(instanceType, ".")
+    family := parts.length > 0 ? parts[0] : ""
+    if family == "a1" { return "arm64" }
+    if testPattern("^[a-z]+\\d+g[a-z]*$", "", family) { return "arm64" }
+    return "x86_64"
+}
+
+func isoOfVal(v: Json) string {
+    if v.kind() == "number" { return isoFromMillis(v.asNum() * 1000) }
+    if v.kind() == "string" { return v.asText() }
+    return ""
+}
+
+func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+// ===========================================================================
+// 1. EC2 VM CI Executor (ci-executor.ts)
+// ===========================================================================
+
+const EC2_DEFAULT_MACHINE = "t3.large"
+const ROOT_VOLUME_GIB = "40"
+
+const EC2_PERM_RUN = Json { permission: "ec2:RunInstances", label: "Start the job's instance" }
+const EC2_PERM_TAG = Json { permission: "ec2:CreateTags", label: "Tag it as a CI job's" }
+const EC2_PERM_IMAGE = Json { permission: "ssm:GetParameters", label: "Find the latest Ubuntu image" }
+const EC2_PERM_DESCRIBE = Json { permission: "ec2:DescribeInstances", label: "Follow it and find leftovers" }
+const EC2_PERM_TERMINATE = Json { permission: "ec2:TerminateInstances", label: "Remove it when the job ends" }
+
+func ec2DefaultImage(machine: string) string {
+    arch := instanceTypeArch(machine) == "arm64" ? "arm64" : "amd64"
+    return "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/" + arch + "/hvm/ebs-gp3/ami-id"
+}
+
+func ec2UserData(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+func ec2AddTagParams(params: Json, prefix: string, tags: Json) Json {
+    if tags.kind() != "object" { return params }
+    var out = params
+    var i = 1
+    for k in tags.keys() {
+        v := tags.text(k)
+        shortV := len(v) > 256 ? substring(v, 0, 256) : v
+        out = out.set(prefix + ".Tag." + i + ".Key", jsonValue(k))
+        out = out.set(prefix + ".Tag." + i + ".Value", jsonValue(shortV))
+        i = i + 1
+    }
+    return out
+}
+
+func ec2RunParams(spec: Json, clientToken: string) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : EC2_DEFAULT_MACHINE
+    specImage := spec.text("image")
+    image := specImage != "" && specImage != "Ubuntu 24.04" ? specImage : ec2DefaultImage(machine)
+    token := len(clientToken) > 64 ? substring(clientToken, 0, 64) : clientToken
+    specTags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    instTags := specTags.set("Name", jsonValue(spec.text("name")))
+
+    var params = Json {
+        ImageId: image,
+        InstanceType: machine,
+        MinCount: "1",
+        MaxCount: "1",
+        UserData: toBase64(ec2UserData(spec.text("bootstrap"), spec.num("maxSeconds"))),
+        InstanceInitiatedShutdownBehavior: "terminate",
+        ClientToken: token,
+        "MetadataOptions.HttpTokens": "required",
+        "TagSpecification.1.ResourceType": "instance"
+    }
+    params = ec2AddTagParams(params, "TagSpecification.1", instTags)
+    params = params.set("TagSpecification.2.ResourceType", jsonValue("volume"))
+    params = ec2AddTagParams(params, "TagSpecification.2", specTags)
+
+    if startsWith(image, "resolve:ssm:/aws/service/canonical/") {
+        params = params.set("BlockDeviceMapping.1.DeviceName", jsonValue("/dev/sda1"))
+        params = params.set("BlockDeviceMapping.1.Ebs.VolumeSize", jsonValue(ROOT_VOLUME_GIB))
+        params = params.set("BlockDeviceMapping.1.Ebs.VolumeType", jsonValue("gp3"))
+        params = params.set("BlockDeviceMapping.1.Ebs.DeleteOnTermination", jsonValue("true"))
+    }
+    return params
+}
+
+func ec2InstancesOf(data: Json) Json[] {
+    var out: Json[] = []
+    for res in xmlList(data, "reservationSet", "item") {
+        for inst in xmlList(res, "instancesSet", "item") {
+            out.push(inst)
+        }
+    }
+    return out
+}
+
+func ec2TagsOf(instance: Json) Json {
+    var out = Json {}
+    for tag in xmlList(instance, "tagSet", "item") {
+        if tag.kind() != "object" { continue }
+        k := tag.text("key")
+        if k != "" { out = out.set(k, jsonValue(tag.text("value"))) }
+    }
+    return out
+}
+
+func ec2HandleOf(instanceId: string, region: string) Json {
+    return Json {
+        id: instanceId,
+        region,
+        label: "aws ec2 " + instanceId + " (" + region + ")"
+    }
+}
+
+func ec2Preflight(creds: Json, http: HttpHostServices, where: string) Json {
+    regional := credsFor(creds, where)
+    var missing: Json[] = []
+    var problems: string[] = []
+    spec := Json {
+        kind: "vm",
+        bootstrap: "#!/bin/sh\ntrue\n",
+        tags: Json { "infrawrench-ci": "preflight" },
+        name: "infrawrench-ci-preflight",
+        maxSeconds: 600
+    }
+    runRes := ec2Call(regional, http, "RunInstances", ec2RunParams(spec, "preflight").set("DryRun", jsonValue("true")))
+    if !runRes.flag("ok") && errCode(runRes) != "DryRunOperation" {
+        if isUnauthorizedRes(runRes) {
+            missing.push(EC2_PERM_RUN)
+            missing.push(EC2_PERM_TAG)
+        } else if testPattern("ssm|parameter", "i", runRes.text("error")) {
+            missing.push(EC2_PERM_IMAGE)
+        } else {
+            problems.push("EC2 refused a test launch in " + where + ": " + runRes.text("error"))
+        }
+    }
+
+    descRes := ec2Call(regional, http, "DescribeInstances", Json { DryRun: "true", MaxResults: "5" })
+    if !descRes.flag("ok") && errCode(descRes) != "DryRunOperation" && isUnauthorizedRes(descRes) {
+        missing.push(EC2_PERM_DESCRIBE)
+    }
+
+    termRes := ec2Call(regional, http, "TerminateInstances", Json {
+        DryRun: "true",
+        "InstanceId.1": "i-0000000000000000f"
+    })
+    if !termRes.flag("ok") && errCode(termRes) != "DryRunOperation" && isUnauthorizedRes(termRes) {
+        missing.push(EC2_PERM_TERMINATE)
+    }
+
+    vpcRes := ec2Call(regional, http, "DescribeVpcs", Json {
+        "Filter.1.Name": "isDefault",
+        "Filter.1.Value.1": "true"
+    })
+    if vpcRes.flag("ok") {
+        if xmlList(vpcRes.get("data"), "vpcSet", "item").length == 0 {
+            problems.push("There is no default VPC in " + where + ", which a CI instance starts in. Create one in the VPC console (Actions, Create default VPC), or use another region.")
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+func ec2Start(creds: Json, http: HttpHostServices, where: string, spec: Json) Json {
+    if spec.text("gpu") != "" && spec.text("machine") == "" {
+        return Json {
+            ok: false,
+            error: "On AWS a GPU comes with the instance type: name one in `cloud.machine`, e.g. g5.xlarge."
+        }
+    }
+    tags := spec.get("tags")
+    jobId := tags.kind() == "object" ? tags.text(ciJobTag()) : ""
+    token := jobId != "" ? jobId : spec.text("name")
+    res := ec2Call(credsFor(creds, where), http, "RunInstances", ec2RunParams(spec, token))
+    if !res.flag("ok") { return res }
+    insts := xmlList(res.get("data"), "instancesSet", "item")
+    instId := insts.length > 0 ? insts[0].text("instanceId") : ""
+    if instId == "" { return Json { ok: false, error: "EC2 started no instance" } }
+    return Json { ok: true, handle: ec2HandleOf(instId, where) }
+}
+
+func ec2Status(creds: Json, http: HttpHostServices, where: string, handle: Json) Json {
+    res := ec2Call(credsFor(creds, where), http, "DescribeInstances", Json {
+        "InstanceId.1": handle.text("id")
+    })
+    if !res.flag("ok") {
+        if errCode(res) == "InvalidInstanceID.NotFound" {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    insts := ec2InstancesOf(res.get("data"))
+    if insts.length == 0 { return Json { ok: true, status: Json { state: "gone" } } }
+    inst := insts[0]
+    sName := inst.get("instanceState").text("name")
+    var state = "stopped"
+    if sName == "pending" {
+        state = "starting"
+    } else if sName == "running" {
+        state = "running"
+    } else if sName == "terminated" {
+        state = "gone"
+    }
+    detail := inst.get("stateReason").text("message")
+    var statusObj = Json { state }
+    if detail != "" { statusObj = statusObj.set("detail", jsonValue(detail)) }
+    return Json { ok: true, status: statusObj }
+}
+
+func ec2Teardown(creds: Json, http: HttpHostServices, where: string, handle: Json) Json {
+    res := ec2Call(credsFor(creds, where), http, "TerminateInstances", Json {
+        "InstanceId.1": handle.text("id")
+    })
+    if !res.flag("ok") && errCode(res) != "InvalidInstanceID.NotFound" { return res }
+    return Json { ok: true }
+}
+
+func ec2ListTagged(creds: Json, http: HttpHostServices, tagKey: string, regionList: string[]) Json {
+    var out: Json[] = []
+    for reg in regionList {
+        regional := credsFor(creds, reg)
+        var nextToken = ""
+        for true {
+            var params = Json {
+                "Filter.1.Name": "tag-key",
+                "Filter.1.Value.1": tagKey,
+                "Filter.2.Name": "instance-state-name",
+                "Filter.2.Value.1": "pending",
+                "Filter.2.Value.2": "running",
+                "Filter.2.Value.3": "stopping",
+                "Filter.2.Value.4": "stopped",
+                "Filter.2.Value.5": "shutting-down",
+                MaxResults: "200"
+            }
+            if nextToken != "" { params = params.set("NextToken", jsonValue(nextToken)) }
+            res := ec2Call(regional, http, "DescribeInstances", params)
+            if !res.flag("ok") { return res }
+            data := res.get("data")
+            for inst in ec2InstancesOf(data) {
+                instId := inst.text("instanceId")
+                if instId == "" { continue }
+                st := inst.get("instanceState").text("name")
+                var entry = Json {
+                    handle: ec2HandleOf(instId, reg),
+                    tags: ec2TagsOf(inst),
+                    live: st == "pending" || st == "running"
+                }
+                lt := inst.text("launchTime")
+                if lt != "" { entry = entry.set("createdAt", jsonValue(lt)) }
+                out.push(entry)
+            }
+            nextToken = data.text("nextToken")
+            if nextToken == "" { break }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ===========================================================================
+// 2. ECS Fargate CI Executor (ci-ecs.ts)
+// ===========================================================================
+
+const ECS_CI_CLUSTER = "infrawrench-ci"
+const ECS_FAMILY_PREFIX = "infrawrench-ci-"
+const ECS_TARGET = "AmazonEC2ContainerServiceV20141113"
+const ECS_DEFAULT_MACHINE = "2vcpu-4gb"
+const ECS_DEFAULT_IMAGE = "public.ecr.aws/docker/library/buildpack-deps:noble-curl"
+
+func ecsPermissions() Json[] {
+    return [
+        Json { permission: "ecs:CreateCluster", label: "Make the CI cluster on first use" },
+        Json { permission: "ecs:DescribeClusters", label: "Find the CI cluster" },
+        Json { permission: "ecs:RegisterTaskDefinition", label: "Describe the job's container" },
+        Json { permission: "ecs:DescribeTaskDefinition", label: "Reuse it when a start is retried" },
+        Json { permission: "ecs:ListTaskDefinitions", label: "Find leftover task definitions" },
+        Json { permission: "ecs:DeregisterTaskDefinition", label: "Retire it when the job ends" },
+        Json { permission: "ecs:DeleteTaskDefinitions", label: "Delete it when the job ends" },
+        Json { permission: "ecs:RunTask", label: "Start the job's task" },
+        Json { permission: "ecs:TagResource", label: "Tag it as a CI job's" },
+        Json { permission: "ecs:DescribeTasks", label: "Follow it" },
+        Json { permission: "ecs:ListTasks", label: "Find leftovers" },
+        Json { permission: "ecs:StopTask", label: "Stop it when the job ends" },
+        Json { permission: "ec2:DescribeSubnets", label: "Find the default VPC's subnets" }
+    ]
+}
+
+func fargateSize(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if size.present() && size.kind() == "object" {
+        vcpus := size.num("vcpus")
+        mem := size.num("memoryGb")
+        var minMem = -1
+        var maxMem = -1
+        var step = 1
+        if vcpus == 0.25 {
+            minMem = 0.5
+            maxMem = 2
+            step = 0.5
+        } else if vcpus == 0.5 {
+            minMem = 1
+            maxMem = 4
+            step = 1
+        } else if vcpus == 1 {
+            minMem = 2
+            maxMem = 8
+            step = 1
+        } else if vcpus == 2 {
+            minMem = 4
+            maxMem = 16
+            step = 1
+        } else if vcpus == 4 {
+            minMem = 8
+            maxMem = 30
+            step = 1
+        } else if vcpus == 8 {
+            minMem = 16
+            maxMem = 60
+            step = 4
+        } else if vcpus == 16 {
+            minMem = 32
+            maxMem = 120
+            step = 8
+        }
+        if minMem > 0 {
+            steps := (mem - minMem) / step
+            fits := mem >= minMem && mem <= maxMem &&
+                (floor(steps) == steps || (vcpus == 0.25 && mem == 1))
+            if fits {
+                return Json {
+                    ok: true,
+                    cpu: "" + round(vcpus * 1024),
+                    memory: "" + round(mem * 1024)
+                }
+            }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "Fargate sizes a task by vCPUs and memory, as `<vCPUs>vcpu-<GiB>gb` from its table of pairs (e.g. " + ECS_DEFAULT_MACHINE + ", 4vcpu-8gb, 8vcpu-16gb), not `" + machine + "`."
+    }
+}
+
+func isEcsNotFound(res: Json) bool {
+    c := errCode(res)
+    if c == "ClusterNotFoundException" || c == "ResourceNotFoundException" { return true }
+    if c == "InvalidParameterException" || c == "ClientException" {
+        return testPattern("not found|does not exist|cannot be found|unable to describe task definition", "i", res.text("error"))
+    }
+    return false
+}
+
+func ecsTagArray(tags: Json) Json[] {
+    var out: Json[] = []
+    if tags.kind() != "object" { return out }
+    for k in tags.keys() {
+        v := tags.text(k)
+        sk := len(k) > 128 ? substring(k, 0, 128) : k
+        sv := len(v) > 256 ? substring(v, 0, 256) : v
+        out.push(Json { key: sk, value: sv })
+    }
+    return out
+}
+
+func ecsTagsOf(raw: Json) Json {
+    var out = Json {}
+    for tag in ensureArray(raw) {
+        if tag.kind() != "object" { continue }
+        k := tag.text("key")
+        if k != "" { out = out.set(k, jsonValue(tag.text("value"))) }
+    }
+    return out
+}
+
+func ecsArnTail(arn: string) string {
+    parts := split(arn, "/")
+    last := parts.length > 0 ? parts[parts.length - 1] : ""
+    return last != "" ? last : arn
+}
+
+func ecsHandleOf(arn: string, region: string, taskDefinition: string) Json {
+    isTask := contains(arn, ":task/")
+    lbl := isTask ?
+        "aws ecs task " + ecsArnTail(arn) + " (" + region + ")" :
+        "aws ecs task definition " + ecsArnTail(arn) + " (" + region + ")"
+    return Json {
+        id: arn,
+        region,
+        label: lbl,
+        data: Json { kind: "container", cluster: ECS_CI_CLUSTER, taskDefinition }
+    }
+}
+
+func ecsDefaultSubnets(creds: Json, http: HttpHostServices, region: string) Json {
+    res := ec2Call(credsFor(creds, region), http, "DescribeSubnets", Json {
+        "Filter.1.Name": "default-for-az",
+        "Filter.1.Value.1": "true"
+    })
+    if !res.flag("ok") { return res }
+    var subnets: string[] = []
+    for s in xmlList(res.get("data"), "subnetSet", "item") {
+        sid := s.text("subnetId")
+        if sid != "" && subnets.length < 16 { subnets.push(sid) }
+    }
+    return Json { ok: true, subnets }
+}
+
+func ecsEnsureCluster(creds: Json, http: HttpHostServices, region: string) Json {
+    regional := credsFor(creds, region)
+    descRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".DescribeClusters", Json {
+        clusters: [ECS_CI_CLUSTER]
+    })
+    if !descRes.flag("ok") { return descRes }
+    for c in descRes.get("data").rows("clusters") {
+        if c.text("status") == "ACTIVE" { return Json { ok: true } }
+    }
+    createRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".CreateCluster", Json {
+        clusterName: ECS_CI_CLUSTER
+    })
+    if createRes.flag("ok") { return Json { ok: true } }
+    againRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".DescribeClusters", Json {
+        clusters: [ECS_CI_CLUSTER]
+    })
+    if againRes.flag("ok") {
+        for c in againRes.get("data").rows("clusters") {
+            if c.text("status") == "ACTIVE" { return Json { ok: true } }
+        }
+    }
+    return createRes
+}
+
+func ecsRemoveTaskDefinition(creds: Json, http: HttpHostServices, region: string, taskDef: string) Json {
+    regional := credsFor(creds, region)
+    deregRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".DeregisterTaskDefinition", Json {
+        taskDefinition: taskDef
+    })
+    if !deregRes.flag("ok") && !isEcsNotFound(deregRes) && !testPattern("INACTIVE|already", "i", deregRes.text("error")) {
+        return deregRes
+    }
+    delRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".DeleteTaskDefinitions", Json {
+        taskDefinitions: [taskDef]
+    })
+    if !delRes.flag("ok") && !isEcsNotFound(delRes) {
+        return delRes
+    }
+    return Json { ok: true }
+}
+
+func ecsPreflight(creds: Json, http: HttpHostServices, where: string) Json {
+    permRes := awsCiPermissionCheck(creds, http, ecsPermissions(), (_a: string) => "")
+    var missing = permRes.rows("missing")
+    var problems: string[] = []
+    for pr in permRes.rows("problems") { problems.push(pr.asText()) }
+
+    subRes := ecsDefaultSubnets(creds, http, where)
+    if subRes.flag("ok") {
+        if subRes.rows("subnets").length == 0 {
+            problems.push("There is no default VPC in " + where + ", whose subnets a CI task starts in. Create one in the VPC console (Actions, Create default VPC), or use another region.")
+        }
+    } else if !isUnauthorizedRes(subRes) {
+        problems.push("EC2 did not list the subnets in " + where + ": " + subRes.text("error"))
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+func ecsStart(creds: Json, http: HttpHostServices, where: string, spec: Json) Json {
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Fargate tasks have no GPUs: use the `vm` kind (EC2) for a GPU job." }
+    }
+    subRes := ecsDefaultSubnets(creds, http, where)
+    if !subRes.flag("ok") { return subRes }
+    subnets := subRes.rows("subnets")
+    if subnets.length == 0 {
+        return Json {
+            ok: false,
+            error: "There is no default VPC in " + where + ", whose subnets a CI task starts in. Create one in the VPC console (Actions, Create default VPC), or use another region."
+        }
+    }
+
+    sizeRes := fargateSize(spec.text("machine") != "" ? spec.text("machine") : ECS_DEFAULT_MACHINE)
+    if !sizeRes.flag("ok") { return sizeRes }
+
+    clRes := ecsEnsureCluster(creds, http, where)
+    if !clRes.flag("ok") { return clRes }
+
+    regional := credsFor(creds, where)
+    key := ciComputeKey(spec)
+    family := ECS_FAMILY_PREFIX + key
+    argv := ciContainerCommand(spec.text("bootstrap"), spec.num("maxSeconds"))
+    specTags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    allTags := ecsTagArray(specTags.set("Name", jsonValue(spec.text("name"))))
+    image := spec.text("image") != "" ? spec.text("image") : ECS_DEFAULT_IMAGE
+
+    var taskDefArn = ""
+    foundTd := jsonCall(regional, http, "ecs", ECS_TARGET + ".DescribeTaskDefinition", Json {
+        taskDefinition: family
+    })
+    if foundTd.flag("ok") {
+        tdObj := foundTd.get("data").get("taskDefinition")
+        if tdObj.kind() == "object" && tdObj.text("status") == "ACTIVE" && tdObj.text("taskDefinitionArn") != "" {
+            taskDefArn = tdObj.text("taskDefinitionArn")
+        }
+    } else if !isEcsNotFound(foundTd) {
+        return foundTd
+    }
+
+    if taskDefArn == "" {
+        regRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".RegisterTaskDefinition", Json {
+            family,
+            requiresCompatibilities: ["FARGATE"],
+            networkMode: "awsvpc",
+            cpu: sizeRes.text("cpu"),
+            memory: sizeRes.text("memory"),
+            runtimePlatform: Json {
+                operatingSystemFamily: "LINUX",
+                cpuArchitecture: "X86_64"
+            },
+            containerDefinitions: [Json {
+                name: "job",
+                image,
+                essential: true,
+                entryPoint: [argv[0], argv[1]],
+                command: [argv[2], argv[3], argv[4]]
+            }],
+            tags: allTags
+        })
+        if !regRes.flag("ok") { return regRes }
+        taskDefArn = regRes.get("data").get("taskDefinition").text("taskDefinitionArn")
+        if taskDefArn == "" {
+            return Json { ok: false, error: "ECS registered no task definition" }
+        }
+    }
+
+    runRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".RunTask", Json {
+        cluster: ECS_CI_CLUSTER,
+        taskDefinition: taskDefArn,
+        launchType: "FARGATE",
+        count: 1,
+        clientToken: key,
+        startedBy: "infrawrench-ci",
+        networkConfiguration: Json {
+            awsvpcConfiguration: Json {
+                subnets,
+                assignPublicIp: "ENABLED"
+            }
+        },
+        tags: allTags,
+        enableECSManagedTags: true
+    })
+    if !runRes.flag("ok") { return runRes }
+    tasks := runRes.get("data").rows("tasks")
+    taskArn := tasks.length > 0 ? tasks[0].text("taskArn") : ""
+    if taskArn == "" {
+        ecsRemoveTaskDefinition(creds, http, where, taskDefArn)
+        failures := runRes.get("data").rows("failures")
+        var fParts: string[] = []
+        if failures.length > 0 {
+            if failures[0].text("reason") != "" { fParts.push(failures[0].text("reason")) }
+            if failures[0].text("detail") != "" { fParts.push(failures[0].text("detail")) }
+        }
+        suffix := fParts.length > 0 ? ": " + join(fParts, ", ") : ""
+        return Json { ok: false, error: "ECS started no task" + suffix }
+    }
+    return Json { ok: true, handle: ecsHandleOf(taskArn, where, taskDefArn) }
+}
+
+func ecsStatus(creds: Json, http: HttpHostServices, where: string, handle: Json) Json {
+    id := handle.text("id")
+    if !contains(id, ":task/") {
+        return Json { ok: true, status: Json { state: "gone" } }
+    }
+    res := jsonCall(credsFor(creds, where), http, "ecs", ECS_TARGET + ".DescribeTasks", Json {
+        cluster: ECS_CI_CLUSTER,
+        tasks: [id],
+        include: ["TAGS"]
+    })
+    if !res.flag("ok") {
+        if isEcsNotFound(res) { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    tasks := res.get("data").rows("tasks")
+    if tasks.length == 0 { return Json { ok: true, status: Json { state: "gone" } } }
+    task := tasks[0]
+    st := task.text("lastStatus")
+    var state = "stopped"
+    if st == "PROVISIONING" || st == "PENDING" || st == "ACTIVATING" {
+        state = "starting"
+    } else if st == "RUNNING" {
+        state = "running"
+    } else if st == "STOPPED" || st == "DELETED" {
+        state = "gone"
+    }
+    var statusObj = Json { state }
+    if task.text("stoppedReason") != "" {
+        statusObj = statusObj.set("detail", jsonValue(task.text("stoppedReason")))
+    }
+    return Json { ok: true, status: statusObj }
+}
+
+func ecsTeardown(creds: Json, http: HttpHostServices, where: string, handle: Json) Json {
+    id := handle.text("id")
+    data := handle.get("data")
+    cluster := data.kind() == "object" && data.text("cluster") != "" ? data.text("cluster") : ECS_CI_CLUSTER
+    if contains(id, ":task/") {
+        stopRes := jsonCall(credsFor(creds, where), http, "ecs", ECS_TARGET + ".StopTask", Json {
+            cluster,
+            task: id,
+            reason: "Infrawrench CI: the job ended"
+        })
+        if !stopRes.flag("ok") && !isEcsNotFound(stopRes) && !testPattern("stopped|STOPPED", "", stopRes.text("error")) {
+            return stopRes
+        }
+    }
+    taskDef := data.kind() == "object" ? data.text("taskDefinition") : ""
+    if taskDef != "" {
+        rmRes := ecsRemoveTaskDefinition(creds, http, where, taskDef)
+        if !rmRes.flag("ok") { return rmRes }
+    }
+    return Json { ok: true }
+}
+
+func ecsListTagged(creds: Json, http: HttpHostServices, region: string, tagKey: string) Json {
+    regional := credsFor(creds, region)
+    var out: Json[] = []
+    runningDefs := dict<bool>()
+    var taskArns: string[] = []
+    var nextToken = ""
+    for true {
+        var body = Json { cluster: ECS_CI_CLUSTER, desiredStatus: "RUNNING", maxResults: 100 }
+        if nextToken != "" { body = body.set("nextToken", jsonValue(nextToken)) }
+        pageRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".ListTasks", body)
+        if !pageRes.flag("ok") {
+            if isEcsNotFound(pageRes) { break }
+            return pageRes
+        }
+        data := pageRes.get("data")
+        for a in data.rows("taskArns") {
+            if a.asText() != "" { taskArns.push(a.asText()) }
+        }
+        nextToken = data.text("nextToken")
+        if nextToken == "" { break }
+    }
+
+    var idx = 0
+    for idx < taskArns.length {
+        var batch: string[] = []
+        var j = idx
+        for j < taskArns.length && j < idx + 100 {
+            batch.push(taskArns[j])
+            j = j + 1
+        }
+        descRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".DescribeTasks", Json {
+            cluster: ECS_CI_CLUSTER,
+            tasks: batch,
+            include: ["TAGS"]
+        })
+        if !descRes.flag("ok") { return descRes }
+        for task in descRes.get("data").rows("tasks") {
+            tArn := task.text("taskArn")
+            tags := ecsTagsOf(task.get("tags"))
+            if tArn == "" || !tags.get(tagKey).exists() { continue }
+            tdArn := task.text("taskDefinitionArn")
+            if tdArn != "" { runningDefs.put(tdArn, true) }
+            cleanTags := tags.dropKey("Name")
+            st := task.text("lastStatus")
+            var entry = Json {
+                handle: ecsHandleOf(tArn, region, tdArn),
+                tags: cleanTags,
+                live: st != "STOPPED" && st != "DELETED"
+            }
+            created := isoOfVal(task.get("createdAt"))
+            if created != "" { entry = entry.set("createdAt", jsonValue(created)) }
+            out.push(entry)
+        }
+        idx = idx + 100
+    }
+
+    // Active task definitions whose task has already stopped.
+    nextToken = ""
+    for true {
+        var body = Json { familyPrefix: ECS_FAMILY_PREFIX, status: "ACTIVE", maxResults: 100 }
+        if nextToken != "" { body = body.set("nextToken", jsonValue(nextToken)) }
+        pageRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".ListTaskDefinitions", body)
+        if !pageRes.flag("ok") { return pageRes }
+        data := pageRes.get("data")
+        for arnVal in data.rows("taskDefinitionArns") {
+            arn := arnVal.asText()
+            if arn == "" || runningDefs.has(arn) { continue }
+            foundRes := jsonCall(regional, http, "ecs", ECS_TARGET + ".DescribeTaskDefinition", Json {
+                taskDefinition: arn,
+                include: ["TAGS"]
+            })
+            if !foundRes.flag("ok") { return foundRes }
+            foundData := foundRes.get("data")
+            tags := ecsTagsOf(foundData.get("tags"))
+            if !tags.get(tagKey).exists() { continue }
+            cleanTags := tags.dropKey("Name")
+            var entry = Json {
+                handle: ecsHandleOf(arn, region, arn),
+                tags: cleanTags,
+                live: false
+            }
+            regAt := isoOfVal(foundData.get("taskDefinition").get("registeredAt"))
+            if regAt != "" { entry = entry.set("createdAt", jsonValue(regAt)) }
+            out.push(entry)
+        }
+        nextToken = data.text("nextToken")
+        if nextToken == "" { break }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ===========================================================================
+// 3. CodeBuild CI Executor (ci-codebuild.ts)
+// ===========================================================================
+
+const CB_CI_PROJECT = "infrawrench-ci"
+const CB_CI_ROLE = "infrawrench-ci-codebuild"
+const CB_TARGET = "CodeBuild_20161006"
+const IAM_VERSION = "2010-05-08"
+const CB_TAGS_VARIABLE = "INFRAWRENCH_CI_TAGS"
+const CB_DEFAULT_MACHINE = "BUILD_GENERAL1_MEDIUM"
+const CB_DEFAULT_IMAGE = "aws/codebuild/standard:8.0"
+const CB_ARM_IMAGE = "aws/codebuild/amazonlinux-aarch64-standard:3.0"
+const CB_MAX_TIMEOUT_MINUTES = 2160
+
+func cbRoleTrustPolicy() string {
+    return Json {
+        Version: "2012-10-17",
+        Statement: [Json {
+            Effect: "Allow",
+            Principal: Json { Service: "codebuild.amazonaws.com" },
+            Action: "sts:AssumeRole"
+        }]
+    }.encode()
+}
+
+const CB_PERM_PASS_ROLE = Json {
+    permission: "iam:PassRole",
+    label: "Give that role to the CI project"
+}
+
+func cbBasePermissions() Json[] {
+    return [
+        Json { permission: "codebuild:BatchGetProjects", label: "Find the CI project" },
+        Json { permission: "codebuild:CreateProject", label: "Make the CI project on first use" },
+        Json { permission: "codebuild:StartBuild", label: "Start the job's build" },
+        Json { permission: "codebuild:BatchGetBuilds", label: "Follow it and find leftovers" },
+        Json { permission: "codebuild:ListBuildsForProject", label: "Find leftovers" },
+        Json { permission: "codebuild:StopBuild", label: "Stop it when the job ends" },
+        Json { permission: "iam:GetRole", label: "Find the build's role" },
+        Json { permission: "iam:CreateRole", label: "Make the build's role, which has no permissions, on first use" }
+    ]
+}
+
+func isCbNotFound(res: Json) bool {
+    c := errCode(res)
+    return c == "ResourceNotFoundException" || c == "NoSuchEntity"
+}
+
+func cbBuildspec(bootstrap: string) string {
+    encoded := toBase64(bootstrap)
+    return join([
+        "version: 0.2",
+        "phases:",
+        "  build:",
+        "    commands:",
+        "      - 'echo " + encoded + " | base64 -d > /tmp/iwci-bootstrap.sh && sh /tmp/iwci-bootstrap.sh'",
+        ""
+    ], "\n")
+}
+
+func cbTimeoutMinutes(maxSeconds: number) number {
+    return min(CB_MAX_TIMEOUT_MINUTES, max(5, ceil(maxSeconds / 60)))
+}
+
+func cbArnOfRoleData(data: Json) string {
+    var result = data.get("GetRoleResult")
+    if result.kind() != "object" { result = data.get("CreateRoleResult") }
+    if result.kind() != "object" { result = data }
+    role := result.get("Role")
+    return role.kind() == "object" ? role.text("Arn") : ""
+}
+
+func cbEnsureRoleArn(creds: Json, http: HttpHostServices) Json {
+    getRes := queryPostCall(creds, http, "iam", "GetRole", IAM_VERSION, Json { RoleName: CB_CI_ROLE })
+    if getRes.flag("ok") {
+        found := cbArnOfRoleData(getRes.get("data"))
+        if found != "" { return Json { ok: true, arn: found } }
+    } else if !isCbNotFound(getRes) {
+        return getRes
+    }
+
+    createRes := queryPostCall(creds, http, "iam", "CreateRole", IAM_VERSION, Json {
+        RoleName: CB_CI_ROLE,
+        AssumeRolePolicyDocument: cbRoleTrustPolicy(),
+        Description: "Infrawrench CI builds run as this role. It has no permissions, so a build holds no useful AWS credentials."
+    })
+    if createRes.flag("ok") {
+        made := cbArnOfRoleData(createRes.get("data"))
+        if made != "" { return Json { ok: true, arn: made } }
+    } else if errCode(createRes) != "EntityAlreadyExists" {
+        return createRes
+    }
+
+    againRes := queryPostCall(creds, http, "iam", "GetRole", IAM_VERSION, Json { RoleName: CB_CI_ROLE })
+    if !againRes.flag("ok") { return againRes }
+    again := cbArnOfRoleData(againRes.get("data"))
+    if again == "" { return Json { ok: false, error: "IAM did not answer the role " + CB_CI_ROLE } }
+    return Json { ok: true, arn: again }
+}
+
+func cbEnsureProject(creds: Json, http: HttpHostServices, region: string) Json {
+    regional := credsFor(creds, region)
+    foundRes := jsonCall(regional, http, "codebuild", CB_TARGET + ".BatchGetProjects", Json {
+        names: [CB_CI_PROJECT]
+    })
+    if !foundRes.flag("ok") { return foundRes }
+    if foundRes.get("data").rows("projects").length > 0 { return Json { ok: true } }
+
+    roleRes := cbEnsureRoleArn(creds, http)
+    if !roleRes.flag("ok") { return roleRes }
+    body := Json {
+        name: CB_CI_PROJECT,
+        description: "Infrawrench CI cloud jobs. Each build is one job; the job's script comes with it.",
+        source: Json { "type": "NO_SOURCE", buildspec: cbBuildspec("true\n") },
+        artifacts: Json { "type": "NO_ARTIFACTS" },
+        environment: Json {
+            "type": "LINUX_CONTAINER",
+            image: CB_DEFAULT_IMAGE,
+            computeType: CB_DEFAULT_MACHINE,
+            privilegedMode: true
+        },
+        serviceRole: roleRes.text("arn"),
+        timeoutInMinutes: 60,
+        logsConfig: Json {
+            cloudWatchLogs: Json { status: "DISABLED" },
+            s3Logs: Json { status: "DISABLED" }
+        }
+    }
+
+    var attempt = 0
+    for true {
+        createRes := jsonCall(regional, http, "codebuild", CB_TARGET + ".CreateProject", body)
+        if createRes.flag("ok") || errCode(createRes) == "ResourceAlreadyExistsException" {
+            return Json { ok: true }
+        }
+        roleNotReady := errCode(createRes) == "InvalidInputException" &&
+            testPattern("role|assume", "i", createRes.text("error"))
+        if !roleNotReady || attempt >= 5 { return createRes }
+        sleep(5000)
+        attempt = attempt + 1
+    }
+    return Json { ok: false, error: "CodeBuild project creation failed" }
+}
+
+func cbHandleOf(id: string, region: string) Json {
+    parts := split(id, ":")
+    shortId := parts.length > 0 && parts[parts.length - 1] != "" ? parts[parts.length - 1] : id
+    return Json {
+        id,
+        region,
+        label: "aws codebuild " + shortId + " (" + region + ")",
+        data: Json { kind: "build" }
+    }
+}
+
+func cbPreflight(creds: Json, http: HttpHostServices, where: string) Json {
+    base := awsCiPermissionCheck(creds, http, cbBasePermissions(), (_a: string) => "")
+    pass := awsCiPermissionCheck(
+        creds,
+        http,
+        [CB_PERM_PASS_ROLE],
+        (acct: string) => "arn:aws:iam::" + acct + ":role/" + CB_CI_ROLE
+    )
+    var missing: Json[] = []
+    seenPerm := dict<bool>()
+    for p in base.rows("missing") {
+        pk := p.text("permission")
+        if !seenPerm.has(pk) {
+            seenPerm.put(pk, true)
+            missing.push(p)
+        }
+    }
+    for p in pass.rows("missing") {
+        pk := p.text("permission")
+        if !seenPerm.has(pk) {
+            seenPerm.put(pk, true)
+            missing.push(p)
+        }
+    }
+    var problems: string[] = []
+    seenProb := dict<bool>()
+    for pr in base.rows("problems") {
+        s := pr.asText()
+        if !seenProb.has(s) {
+            seenProb.put(s, true)
+            problems.push(s)
+        }
+    }
+    for pr in pass.rows("problems") {
+        s := pr.asText()
+        if !seenProb.has(s) {
+            seenProb.put(s, true)
+            problems.push(s)
+        }
+    }
+
+    if seenPerm.has("iam:CreateRole") {
+        getRoleRes := queryPostCall(creds, http, "iam", "GetRole", IAM_VERSION, Json { RoleName: CB_CI_ROLE })
+        if getRoleRes.flag("ok") && cbArnOfRoleData(getRoleRes.get("data")) != "" {
+            var filtered: Json[] = []
+            for p in missing {
+                if p.text("permission") != "iam:CreateRole" { filtered.push(p) }
+            }
+            missing = filtered
+        }
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+func cbStart(creds: Json, http: HttpHostServices, where: string, spec: Json) Json {
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "CodeBuild has no GPU builds here: use the `vm` kind (EC2) for a GPU job." }
+    }
+    projRes := cbEnsureProject(creds, http, where)
+    if !projRes.flag("ok") { return projRes }
+
+    machine := spec.text("machine") != "" ? spec.text("machine") : CB_DEFAULT_MACHINE
+    arm := testPattern("^ARM_|^BUILD_GENERAL1_.*_ARM|aarch64|arm64", "i", machine)
+    image := spec.text("image") != "" ? spec.text("image") : (arm ? CB_ARM_IMAGE : CB_DEFAULT_IMAGE)
+    envType := (arm || testPattern("aarch64|arm64", "i", image)) ? "ARM_CONTAINER" : "LINUX_CONTAINER"
+    pullCreds := startsWith(image, "aws/codebuild/") ? "CODEBUILD" : "SERVICE_ROLE"
+    tagsObj := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+
+    res := jsonCall(credsFor(creds, where), http, "codebuild", CB_TARGET + ".StartBuild", Json {
+        projectName: CB_CI_PROJECT,
+        idempotencyToken: ciComputeKey(spec),
+        sourceTypeOverride: "NO_SOURCE",
+        buildspecOverride: cbBuildspec(spec.text("bootstrap")),
+        imageOverride: image,
+        environmentTypeOverride: envType,
+        computeTypeOverride: machine,
+        privilegedModeOverride: true,
+        imagePullCredentialsTypeOverride: pullCreds,
+        timeoutInMinutesOverride: cbTimeoutMinutes(spec.num("maxSeconds")),
+        queuedTimeoutInMinutesOverride: 60,
+        environmentVariablesOverride: [Json {
+            name: CB_TAGS_VARIABLE,
+            value: tagsObj.encode(),
+            "type": "PLAINTEXT"
+        }],
+        logsConfigOverride: Json {
+            cloudWatchLogs: Json { status: "DISABLED" },
+            s3Logs: Json { status: "DISABLED" }
+        }
+    })
+    if !res.flag("ok") { return res }
+    id := res.get("data").get("build").text("id")
+    if id == "" { return Json { ok: false, error: "CodeBuild started no build" } }
+    return Json { ok: true, handle: cbHandleOf(id, where) }
+}
+
+func cbStatus(creds: Json, http: HttpHostServices, where: string, handle: Json) Json {
+    res := jsonCall(credsFor(creds, where), http, "codebuild", CB_TARGET + ".BatchGetBuilds", Json {
+        ids: [handle.text("id")]
+    })
+    if !res.flag("ok") {
+        if isCbNotFound(res) { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    builds := res.get("data").rows("builds")
+    if builds.length == 0 { return Json { ok: true, status: Json { state: "gone" } } }
+    build := builds[0]
+    bStatus := build.text("buildStatus")
+    if build.flag("buildComplete") || (bStatus != "" && bStatus != "IN_PROGRESS") {
+        var st = Json { state: "gone" }
+        if bStatus != "" { st = st.set("detail", jsonValue(bStatus)) }
+        return Json { ok: true, status: st }
+    }
+    phase := build.text("currentPhase")
+    isStarting := includes(["SUBMITTED", "QUEUED", "PROVISIONING"], phase)
+    var st = Json { state: isStarting ? "starting" : "running" }
+    if phase != "" { st = st.set("detail", jsonValue(phase)) }
+    return Json { ok: true, status: st }
+}
+
+func cbTeardown(creds: Json, http: HttpHostServices, where: string, handle: Json) Json {
+    regional := credsFor(creds, where)
+    id := handle.text("id")
+    res := jsonCall(regional, http, "codebuild", CB_TARGET + ".StopBuild", Json { id })
+    if res.flag("ok") || isCbNotFound(res) { return Json { ok: true } }
+    if errCode(res) == "InvalidInputException" {
+        getRes := jsonCall(regional, http, "codebuild", CB_TARGET + ".BatchGetBuilds", Json { ids: [id] })
+        if getRes.flag("ok") {
+            builds := getRes.get("data").rows("builds")
+            if builds.length == 0 || builds[0].flag("buildComplete") {
+                return Json { ok: true }
+            }
+        }
+    }
+    return res
+}
+
+func cbTagsOf(build: Json) Json {
+    envObj := build.get("environment")
+    if envObj.kind() != "object" { return jsonValue(null) }
+    var raw = ""
+    for v in envObj.rows("environmentVariables") {
+        if v.text("name") == CB_TAGS_VARIABLE {
+            raw = v.text("value")
+            break
+        }
+    }
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for k in parsed.keys() {
+        val := parsed.get(k)
+        if val.kind() == "string" { out = out.set(k, val) }
+    }
+    return out
+}
+
+func cbListTagged(creds: Json, http: HttpHostServices, region: string, tagKey: string) Json {
+    regional := credsFor(creds, region)
+    var out: Json[] = []
+    oldest := now() - (CB_MAX_TIMEOUT_MINUTES + 120) * 60000
+    var nextToken = ""
+    for true {
+        var body = Json { projectName: CB_CI_PROJECT }
+        if nextToken != "" { body = body.set("nextToken", jsonValue(nextToken)) }
+        pageRes := jsonCall(regional, http, "codebuild", CB_TARGET + ".ListBuildsForProject", body)
+        if !pageRes.flag("ok") {
+            if isCbNotFound(pageRes) { return Json { ok: true, items: out } }
+            return pageRes
+        }
+        data := pageRes.get("data")
+        ids := data.rows("ids")
+        var older = ids.length == 0
+        var i = 0
+        for i < ids.length {
+            var batch: string[] = []
+            var j = i
+            for j < ids.length && j < i + 100 {
+                if ids[j].asText() != "" { batch.push(ids[j].asText()) }
+                j = j + 1
+            }
+            if batch.length > 0 {
+                bgRes := jsonCall(regional, http, "codebuild", CB_TARGET + ".BatchGetBuilds", Json { ids: batch })
+                if !bgRes.flag("ok") { return bgRes }
+                for build in bgRes.get("data").rows("builds") {
+                    started := isoOfVal(build.get("startTime"))
+                    if started != "" && isoMillis(started) < oldest { older = true }
+                    bId := build.text("id")
+                    if bId == "" || build.flag("buildComplete") { continue }
+                    tags := cbTagsOf(build)
+                    if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+                    var entry = Json {
+                        handle: cbHandleOf(bId, region),
+                        tags,
+                        live: true
+                    }
+                    if started != "" { entry = entry.set("createdAt", jsonValue(started)) }
+                    out.push(entry)
+                }
+            }
+            i = i + 100
+        }
+        nextToken = older ? "" : data.text("nextToken")
+        if nextToken == "" { break }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ===========================================================================
+// 4. Unified AWS CI Executor Exports
+// ===========================================================================
+
+export func awsCiPreflight(creds: Json, http: HttpHostServices, kind: string, region: string) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    where := region != "" ? region : homeRegion
+    if kind == "vm" { return ec2Preflight(creds, http, where) }
+    if kind == "container" { return ecsPreflight(creds, http, where) }
+    if kind == "build" { return cbPreflight(creds, http, where) }
+    return Json { ok: false, error: "AWS runs CI jobs of kind `vm`, `container`, or `build`, not `" + kind + "`." }
+}
+
+export func awsCiStart(creds: Json, http: HttpHostServices, spec: Json) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    where := spec.text("region") != "" ? spec.text("region") : homeRegion
+    kind := spec.text("kind")
+    if kind == "vm" { return ec2Start(creds, http, where, spec) }
+    if kind == "container" { return ecsStart(creds, http, where, spec) }
+    if kind == "build" { return cbStart(creds, http, where, spec) }
+    return Json { ok: false, error: "AWS runs CI jobs of kind `vm`, `container`, or `build`, not `" + kind + "`." }
+}
+
+export func awsCiStatus(creds: Json, http: HttpHostServices, handle: Json) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    where := handle.text("region") != "" ? handle.text("region") : homeRegion
+    kind := handle.get("data").text("kind")
+    if kind == "container" { return ecsStatus(creds, http, where, handle) }
+    if kind == "build" { return cbStatus(creds, http, where, handle) }
+    return ec2Status(creds, http, where, handle)
+}
+
+export func awsCiTeardown(creds: Json, http: HttpHostServices, handle: Json) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    where := handle.text("region") != "" ? handle.text("region") : homeRegion
+    kind := handle.get("data").text("kind")
+    if kind == "container" { return ecsTeardown(creds, http, where, handle) }
+    if kind == "build" { return cbTeardown(creds, http, where, handle) }
+    return ec2Teardown(creds, http, where, handle)
+}
+
+export func awsCiListTagged(creds: Json, http: HttpHostServices, tagKey: string, regions: string[]) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    regionList := regions.length > 0 ? unique(regions) : [homeRegion]
+    ec2Res := ec2ListTagged(creds, http, tagKey, regionList)
+    if !ec2Res.flag("ok") { return ec2Res }
+    var out = ec2Res.rows("items")
+    for reg in regionList {
+        ecsRes := ecsListTagged(creds, http, reg, tagKey)
+        if ecsRes.flag("ok") {
+            for item in ecsRes.rows("items") { out.push(item) }
+        } else if !isClosedToKey(ecsRes) {
+            return ecsRes
+        }
+        cbRes := cbListTagged(creds, http, reg, tagKey)
+        if cbRes.flag("ok") {
+            for item in cbRes.rows("items") { out.push(item) }
+        } else if !isClosedToKey(cbRes) {
+            return cbRes
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ===========================================================================
+// 5. AWS CI Credential Lending (ci-credential.ts)
+// ===========================================================================
+
+const STS_MIN_SECONDS = 900
+const STS_MAX_SECONDS = 129600
+
+func stsHostFor(region: string) string {
+    suffix := startsWith(region, "cn-") ? "amazonaws.com.cn" : "amazonaws.com"
+    return "sts." + region + "." + suffix
+}
+
+export func awsLendCiCredential(creds: Json, http: HttpHostServices, request: Json) Json {
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    reqTtl := request.num("ttlSeconds")
+    rawTtl := reqTtl > 0 ? reqTtl : ciLendSeconds()
+    seconds := min(STS_MAX_SECONDS, max(STS_MIN_SECONDS, ceil(rawTtl)))
+
+    host := stsHostFor(region)
+    body := encodeFormParams(Json {
+        Action: "GetSessionToken",
+        Version: "2011-06-15",
+        DurationSeconds: "" + seconds
+    })
+    res := fetchSigned(credsFor(creds, region), http, Json {
+        method: "POST",
+        url: "https://" + host + "/",
+        headers: Json {
+            Host: host,
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body,
+        service: "sts",
+        region
+    })
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            error: "STS would not mint session credentials for this connection's access key (" + res.text("error") + ")"
+        }
+    }
+
+    parsed := parseXml(res.text("bodyText"))
+    var result = parsed.get("GetSessionTokenResult")
+    if result.kind() != "object" {
+        result = parsed.get("GetSessionTokenResponse").get("GetSessionTokenResult")
+    }
+    credsNode := result.kind() == "object" ? result.get("Credentials") : Json {}
+    accessKeyId := credsNode.kind() == "object" ? trim(credsNode.text("AccessKeyId")) : ""
+    secretAccessKey := credsNode.kind() == "object" ? trim(credsNode.text("SecretAccessKey")) : ""
+    sessionToken := credsNode.kind() == "object" ? trim(credsNode.text("SessionToken")) : ""
+    if accessKeyId == "" || secretAccessKey == "" || sessionToken == "" {
+        return Json { ok: false, error: "STS answered GetSessionToken without credentials" }
+    }
+    expiration := trim(credsNode.text("Expiration"))
+    profile := request.text("alias")
+
+    var material = Json {
+        env: Json {
+            AWS_ACCESS_KEY_ID: accessKeyId,
+            AWS_SECRET_ACCESS_KEY: secretAccessKey,
+            AWS_SESSION_TOKEN: sessionToken,
+            AWS_REGION: [Json { text: region }],
+            AWS_DEFAULT_REGION: [Json { text: region }]
+        },
+        files: [
+            Json {
+                path: "/root/.aws/credentials",
+                mode: "600",
+                content: [
+                    Json { text: "[" + profile + "]\naws_access_key_id = " },
+                    Json { secret: accessKeyId },
+                    Json { text: "\naws_secret_access_key = " },
+                    Json { secret: secretAccessKey },
+                    Json { text: "\naws_session_token = " },
+                    Json { secret: sessionToken },
+                    Json { text: "\n" }
+                ]
+            },
+            Json {
+                path: "/root/.aws/config",
+                mode: "600",
+                content: [Json { text: "[profile " + profile + "]\nregion = " + region + "\n" }]
+            }
+        ],
+        summary: "STS session credentials, " + round(seconds / 60) + " minutes"
+    }
+    if expiration != "" {
+        material = material.set("expiresAt", jsonValue(expiration))
+    }
+    return Json { ok: true, result: material }
+}

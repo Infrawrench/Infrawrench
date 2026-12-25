@@ -1,0 +1,1026 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+
+export func metricsDefaultRangeMs() number { return 24 * 60 * 60 * 1000 }
+
+func domainStateDot(state: string) string {
+    if state == "verified" || state == "legacy_verified" { return "healthy" }
+    if state == "pending" || state == "unverified" { return "provisioning" }
+    if state == "failed" { return "error" }
+    return "info"
+}
+
+func membershipStatusDot(status: string) string {
+    if status == "active" { return "healthy" }
+    if status == "inactive" { return "degraded" }
+    if status == "pending" { return "provisioning" }
+    return "info"
+}
+
+func invitationStateDot(state: string) string {
+    if state == "accepted" { return "healthy" }
+    if state == "pending" { return "provisioning" }
+    if state == "expired" { return "error" }
+    if state == "revoked" { return "degraded" }
+    return "info"
+}
+
+func connectionStateDot(state: string) string {
+    if state == "active" { return "healthy" }
+    if state == "validating" { return "provisioning" }
+    if state == "inactive" { return "degraded" }
+    return "info"
+}
+
+func directoryStateDot(state: string) string {
+    if state == "linked" { return "healthy" }
+    if state == "validating" { return "provisioning" }
+    if state == "invalid_credentials" { return "error" }
+    if state == "unlinked" || state == "deleting" { return "degraded" }
+    return "info"
+}
+
+func apiKeyStatus(resource: Json) string {
+    expStr := resource.get("fields").text("expiresAt")
+    if expStr == "" { return "healthy" }
+    expMs := isoMillis(expStr)
+    if finite(expMs) && expMs <= now() { return "error" }
+    return "healthy"
+}
+
+func fStr(resource: Json, key: string) string {
+    val := resource.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return val.asText()
+}
+
+func fDash(resource: Json, key: string) string {
+    s := fStr(resource, key)
+    return s != "" ? s : "—"
+}
+
+func stashedArray(resource: Json, key: string) Json[] {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func csvSplit(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func fullNameOrDash(resource: Json) string {
+    var parts: string[] = []
+    fn := fStr(resource, "firstName")
+    ln := fStr(resource, "lastName")
+    if fn != "" { parts.push(fn) }
+    if ln != "" { parts.push(ln) }
+    return parts.length > 0 ? join(parts, " ") : "—"
+}
+
+func kvBlock(resource: Json, rows: string[][]) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for pair in rows {
+        label := pair[0]
+        key := pair[1]
+        val := fields.get(key)
+        var text = "—"
+        if val.kind() == "boolean" {
+            text = val.asBool() ? "Yes" : "No"
+        } else if val.present() && val.kind() != "null" && val.asText() != "" {
+            text = val.asText()
+        }
+        items.push(Json { key: label, value: text })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func dashboardAction() Json {
+    return Json { kind: "action", label: "Open Dashboard", action: Json { "type": "open-url", url: "https://dashboard.workos.com/" } }
+}
+
+func renderOrganizationDetail(resource: Json) Json {
+    domains := stashedArray(resource, "__domains__")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Organization",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Organization ID", value: fStr(resource, "organizationId"), copyable: true },
+                        Json { key: "Name", value: fStr(resource, "name") },
+                        Json { key: "External ID", value: fDash(resource, "externalId") },
+                        Json { key: "Created", value: fDash(resource, "createdAt") }
+                    ]
+                }
+            ]
+        }
+    ]
+    if domains.length > 0 {
+        var domRows: Json[] = []
+        for d in domains {
+            st := d.text("state")
+            domRows.push(Json { cells: Json { domain: d.text("domain"), state: st != "" ? st : "—" } })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Domains",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "domain", label: "Domain", mono: true },
+                        Json { key: "state", label: "State", width: "narrow" }
+                    ],
+                    rows: domRows
+                }
+            ]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "WorkOS organization",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        logs: Json { defaultTailLines: 100 },
+        metricsCapability: Json { defaultTimeRangeMs: metricsDefaultRangeMs() },
+        headerActions: [refreshAction(), dashboardAction()]
+    }
+}
+
+func renderUserDetail(resource: Json) Json {
+    verified := resource.get("fields").flag("emailVerified")
+    lastSignIn := fStr(resource, "lastSignInAt")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "User",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "User ID", value: fStr(resource, "userId"), copyable: true },
+                        Json { key: "Email", value: fStr(resource, "email"), copyable: true },
+                        Json { key: "Name", value: fullNameOrDash(resource) },
+                        Json { key: "Email Verified", value: verified ? "Yes" : "No" },
+                        Json { key: "External ID", value: fDash(resource, "externalId") },
+                        Json { key: "Locale", value: fDash(resource, "locale") },
+                        Json { key: "Last Sign-In", value: lastSignIn != "" ? lastSignIn : "Never" },
+                        Json { key: "Created", value: fDash(resource, "createdAt") }
+                    ]
+                }
+            ]
+        }
+    ]
+    sessions := stashedArray(resource, "__sessions__")
+    if sessions.length > 0 {
+        var sessRows: Json[] = []
+        for s in sessions {
+            imp := s.get("impersonator")
+            methodText := imp.kind() == "object" && imp.present() ? "impersonation by " + imp.text("email") : s.text("auth_method")
+            expText := s.text("ended_at") != "" ? s.text("ended_at") : s.text("expires_at")
+            sessRows.push(Json {
+                cells: Json {
+                    status: s.text("status"),
+                    method: methodText,
+                    ip: s.text("ip_address"),
+                    agent: s.text("user_agent"),
+                    created: s.text("created_at"),
+                    expires: expText
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Sessions (" + sessions.length + ")",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "status", label: "Status", width: "narrow" },
+                        Json { key: "method", label: "Method" },
+                        Json { key: "ip", label: "IP address", mono: true },
+                        Json { key: "agent", label: "User agent" },
+                        Json { key: "created", label: "Started" },
+                        Json { key: "expires", label: "Expires" }
+                    ],
+                    rows: sessRows
+                }
+            ]
+        })
+    }
+
+    var headerActions: Json[] = [refreshAction()]
+    if !verified {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Send verification email",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "send-verification-email",
+                successMessage: "Verification email sent."
+            }
+        })
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Sign out everywhere",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "revoke-sessions",
+            confirmMessage: "Revoke every active session for this user? They are signed out of every device and must sign in again.",
+            successMessage: "Sessions revoked."
+        }
+    })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "WorkOS user",
+        status: Json {
+            kind: "status-dot",
+            status: verified ? "healthy" : "degraded",
+            label: verified ? "Verified" : "Unverified"
+        },
+        sections,
+        headerActions
+    }
+}
+
+func renderMembershipDetail(resource: Json) Json {
+    status := fStr(resource, "status")
+    directoryManaged := resource.get("fields").flag("directoryManaged")
+    var headerActions: Json[] = [refreshAction()]
+    if !directoryManaged && status == "active" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Deactivate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "deactivate",
+                confirmMessage: "Deactivate this membership? The user loses access to the organization but keeps their role assignments for reactivation.",
+                successMessage: "Membership deactivated."
+            }
+        })
+    }
+    if !directoryManaged && status == "inactive" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Reactivate",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "reactivate",
+                successMessage: "Membership reactivated."
+            }
+        })
+    }
+    var children: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "User", value: fDash(resource, "userEmail") },
+                Json { key: "User ID", value: fStr(resource, "userId"), copyable: true },
+                Json { key: "Organization ID", value: fStr(resource, "organizationId"), copyable: true },
+                Json { key: "Role", value: fDash(resource, "role") },
+                Json { key: "All Roles", value: fDash(resource, "roles") },
+                Json { key: "Status", value: status != "" ? status : "—" },
+                Json { key: "Directory Managed", value: directoryManaged ? "Yes" : "No" },
+                Json { key: "Created", value: fDash(resource, "createdAt") }
+            ]
+        }
+    ]
+    if directoryManaged {
+        children.push(Json {
+            kind: "text",
+            content: "This membership is managed by Directory Sync; the directory provider would overwrite changes made here.",
+            variant: "muted"
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Membership · " + (status != "" ? status : "unknown"),
+        status: Json { kind: "status-dot", status: membershipStatusDot(status) },
+        sections: [Json { kind: "section", title: "Membership", children }],
+        headerActions
+    }
+}
+
+func renderInvitationDetail(resource: Json) Json {
+    state := fStr(resource, "state")
+    var headerActions: Json[] = [refreshAction()]
+    if state == "pending" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Resend",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "resend",
+                successMessage: "Invitation email resent."
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Revoke",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "revoke",
+                confirmMessage: "Revoke this invitation? The accept link stops working immediately.",
+                successMessage: "Invitation revoked."
+            }
+        })
+    }
+    roleSlug := fStr(resource, "roleSlug")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Invitation · " + (state != "" ? state : "unknown"),
+        status: Json { kind: "status-dot", status: invitationStateDot(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Invitation",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Email", value: fStr(resource, "email"), copyable: true },
+                            Json { key: "State", value: state != "" ? state : "—" },
+                            Json { key: "Role", value: roleSlug != "" ? roleSlug : "Default" },
+                            Json { key: "Organization ID", value: fDash(resource, "organizationId") },
+                            Json { key: "Expires", value: fDash(resource, "expiresAt") },
+                            Json { key: "Accepted", value: fDash(resource, "acceptedAt") },
+                            Json { key: "Revoked", value: fDash(resource, "revokedAt") },
+                            Json { key: "Created", value: fDash(resource, "createdAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderConnectionDetail(resource: Json) Json {
+    state := fStr(resource, "state")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["SSO connection", fStr(resource, "connectionType")]),
+        status: Json { kind: "status-dot", status: connectionStateDot(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Connection",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Connection ID", value: resource.text("externalId"), copyable: true },
+                            Json { key: "Type", value: fDash(resource, "connectionType") },
+                            Json { key: "State", value: state != "" ? state : "—" },
+                            Json { key: "Domains", value: fDash(resource, "domains") },
+                            Json { key: "Organization ID", value: fStr(resource, "organizationId"), copyable: true },
+                            Json { key: "Created", value: fDash(resource, "createdAt") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Set up and reconfigure connections through the organization's Admin Portal link (Get credentials on the organization) or the WorkOS dashboard. Rename or delete them here.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction(), dashboardAction()]
+    }
+}
+
+func renderDirectoryDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fStr(resource, "state")
+    activeUsers := fields.get("activeUsers").kind() == "number" ? "" + fields.num("activeUsers") : "0"
+    inactiveUsers := fields.get("inactiveUsers").kind() == "number" ? "" + fields.num("inactiveUsers") : "0"
+    groupCount := fields.get("groupCount").kind() == "number" ? "" + fields.num("groupCount") : "0"
+
+    var children: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Directory ID", value: resource.text("externalId"), copyable: true },
+                Json { key: "Provider", value: fDash(resource, "type") },
+                Json { key: "State", value: state != "" ? state : "—" },
+                Json { key: "Organization ID", value: fStr(resource, "organizationId"), copyable: true },
+                Json { key: "External Key", value: fDash(resource, "externalKey") },
+                Json { key: "Active Users", value: activeUsers },
+                Json { key: "Inactive Users", value: inactiveUsers },
+                Json { key: "Groups", value: groupCount },
+                Json { key: "Created", value: fDash(resource, "createdAt") }
+            ]
+        }
+    ]
+    if state == "invalid_credentials" {
+        children.push(Json {
+            kind: "text",
+            content: "The directory provider is rejecting WorkOS's credentials. Reconnect it from the dashboard or an Admin Portal session."
+        })
+    }
+    var headerActions: Json[] = [refreshAction()]
+    if state == "linked" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Sync now",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "sync",
+                successMessage: "Sync queued. Changes arrive as the provider responds."
+            }
+        })
+    }
+    headerActions.push(dashboardAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Directory", fStr(resource, "type")]),
+        status: Json { kind: "status-dot", status: directoryStateDot(state) },
+        sections: [Json { kind: "section", title: "Directory", children }],
+        headerActions
+    }
+}
+
+func renderDirectoryUserDetail(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Directory user",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Directory User",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "ID", value: resource.text("externalId"), copyable: true },
+                            Json { key: "Email", value: fDash(resource, "email") },
+                            Json { key: "Name", value: fullNameOrDash(resource) },
+                            Json { key: "IdP ID", value: fDash(resource, "idpId") },
+                            Json { key: "Directory ID", value: fStr(resource, "directoryId"), copyable: true },
+                            Json { key: "Created", value: fDash(resource, "createdAt") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Read-only. The identity provider owns this record.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderDirectoryGroupDetail(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Directory group",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Directory Group",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "ID", value: resource.text("externalId"), copyable: true },
+                            Json { key: "Name", value: fDash(resource, "name") },
+                            Json { key: "IdP ID", value: fDash(resource, "idpId") },
+                            Json { key: "Directory ID", value: fStr(resource, "directoryId"), copyable: true },
+                            Json { key: "Created", value: fDash(resource, "createdAt") }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Read-only. The identity provider owns this group.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderRoleDetail(resource: Json) Json {
+    perms := csvSplit(fStr(resource, "permissions"))
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Role",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Slug", value: fStr(resource, "slug"), copyable: true },
+                        Json { key: "Name", value: fDash(resource, "name") },
+                        Json { key: "Description", value: fDash(resource, "description") },
+                        Json { key: "Scope", value: fDash(resource, "type") },
+                        Json { key: "Created", value: fDash(resource, "createdAt") }
+                    ]
+                }
+            ]
+        }
+    ]
+    if perms.length > 0 {
+        var permRows: Json[] = []
+        for p in perms { permRows.push(Json { cells: Json { permission: p } }) }
+        sections.push(Json {
+            kind: "section",
+            title: "Permissions",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "permission", label: "Permission", mono: true }],
+                    rows: permRows
+                }
+            ]
+        })
+    }
+    options := stashedArray(resource, "__permissionOptions__")
+    var headerActions: Json[] = [refreshAction()]
+    if options.length > 0 {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Edit permissions…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "set-permissions",
+                title: "Role permissions",
+                description: "Replaces the role's permissions with this selection. Everyone holding the role is affected immediately.",
+                fields: [
+                    Json {
+                        key: "permissions",
+                        label: "Permissions",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: options,
+                        defaultValue: jsonValue(perms).encode()
+                    }
+                ],
+                submitLabel: "Save permissions"
+            }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId") == "organization-role" ? "WorkOS organization role" : "WorkOS role",
+        status: Json { kind: "status-dot", status: "info" },
+        sections,
+        headerActions
+    }
+}
+
+func renderOrganizationDomainDetail(resource: Json) Json {
+    state := fStr(resource, "state")
+    verified := state == "verified" || state == "legacy_verified"
+    txtName := fStr(resource, "txtRecordName")
+    txtValue := fStr(resource, "txtRecordValue")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Domain",
+            children: [
+                kvBlock(resource, [
+                    ["Domain", "domain"],
+                    ["State", "state"],
+                    ["Verification", "verificationStrategy"],
+                    ["Organization ID", "organizationId"],
+                    ["Created", "createdAt"]
+                ])
+            ]
+        }
+    ]
+    if !verified && txtName != "" && txtValue != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "DNS verification",
+            children: [
+                Json { kind: "text", content: "Publish this TXT record at your DNS provider, then choose Verify." },
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Type", value: "TXT" },
+                        Json { key: "Name", value: txtName, copyable: true },
+                        Json { key: "Value", value: txtValue, copyable: true }
+                    ]
+                }
+            ]
+        })
+    }
+    var headerActions: Json[] = [refreshAction()]
+    if !verified {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Verify",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "verify",
+                successMessage: "Verification requested. Refresh to see the result."
+            }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Organization domain · " + (state != "" ? state : "unknown"),
+        status: Json { kind: "status-dot", status: domainStateDot(state) },
+        sections,
+        headerActions
+    }
+}
+
+func renderPermissionDetail(resource: Json) Json {
+    system := resource.get("fields").flag("system")
+    var children: Json[] = [
+        kvBlock(resource, [
+            ["Slug", "slug"],
+            ["Name", "name"],
+            ["Description", "description"],
+            ["Resource type", "resourceTypeSlug"],
+            ["System", "system"],
+            ["Created", "createdAt"]
+        ])
+    ]
+    if system {
+        children.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "WorkOS manages system permissions; they cannot be deleted."
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "WorkOS permission",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [Json { kind: "section", title: "Permission", children }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    status := apiKeyStatus(resource)
+    var headerActions: Json[] = [refreshAction()]
+    if status != "error" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Expire now",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "expire",
+                confirmMessage: "Expire this API key now? Requests using it start failing immediately.",
+                successMessage: "API key expired."
+            }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Organization API key",
+        status: Json {
+            kind: "status-dot",
+            status,
+            label: status == "error" ? "Expired" : "Active"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "API Key",
+                children: [
+                    kvBlock(resource, [
+                        ["Name", "name"],
+                        ["Key", "obfuscatedValue"],
+                        ["Permissions", "permissions"],
+                        ["Last used", "lastUsedAt"],
+                        ["Expires", "expiresAt"],
+                        ["Organization ID", "organizationId"],
+                        ["Created", "createdAt"]
+                    ]),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "The full key is only returned when it is created; it is kept as the sensitive apiKey output of keys created here."
+                    }
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderFeatureFlagDetail(resource: Json) Json {
+    enabled := resource.get("fields").flag("enabled")
+    targets := stashedArray(resource, "__targets__")
+    var targetField = Json {
+        key: "target",
+        label: "Organization or user",
+        kind: "select",
+        required: true,
+        options: targets
+    }
+    if targets.length > 0 {
+        targetField = targetField.set("defaultValue", jsonValue(targets[0].text("id")))
+    }
+    var toggleAction = Json {
+        kind: "action",
+        label: enabled ? "Disable" : "Enable",
+        action: Json {
+            "type": "plugin-action",
+            actionId: enabled ? "disable" : "enable",
+            confirmMessage: enabled ? "Disable this flag? Everyone falls back to its default value." : "Enable this flag in this environment?",
+            successMessage: enabled ? "Flag disabled." : "Flag enabled."
+        }
+    }
+    if enabled { toggleAction = toggleAction.set("variant", jsonValue("danger")) }
+
+    var headerActions: Json[] = [refreshAction(), toggleAction]
+    if targets.length > 0 {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Add target…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-target",
+                title: "Target an organization or user",
+                fields: [targetField],
+                submitLabel: "Add target"
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Remove target…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "remove-target",
+                title: "Stop targeting an organization or user",
+                fields: [targetField],
+                submitLabel: "Remove target",
+                danger: true
+            }
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Feature flag · " + fStr(resource, "slug"),
+        status: Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "degraded",
+            label: enabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Flag",
+                children: [
+                    kvBlock(resource, [
+                        ["Slug", "slug"],
+                        ["Name", "name"],
+                        ["Description", "description"],
+                        ["Enabled", "enabled"],
+                        ["Default value", "defaultValue"],
+                        ["Tags", "tags"],
+                        ["Owner", "owner"],
+                        ["Created", "createdAt"]
+                    ])
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderGroupDetail(resource: Json) Json {
+    members := stashedArray(resource, "__members__")
+    candidates := stashedArray(resource, "__candidates__")
+    var headerActions: Json[] = [refreshAction()]
+    if candidates.length > 0 {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Add member…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-member",
+                title: "Add a member to this group",
+                fields: [
+                    Json {
+                        key: "membershipId",
+                        label: "Member",
+                        kind: "select",
+                        required: true,
+                        options: candidates,
+                        defaultValue: candidates[0].text("id")
+                    }
+                ],
+                submitLabel: "Add"
+            }
+        })
+    }
+    if members.length > 0 {
+        var remOpts: Json[] = []
+        for m in members {
+            remOpts.push(Json { id: m.text("id"), label: m.text("label") })
+        }
+        headerActions.push(Json {
+            kind: "action",
+            label: "Remove member…",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "remove-member",
+                title: "Remove a member from this group",
+                fields: [
+                    Json {
+                        key: "membershipId",
+                        label: "Member",
+                        kind: "select",
+                        required: true,
+                        options: remOpts,
+                        defaultValue: members[0].text("id")
+                    }
+                ],
+                submitLabel: "Remove",
+                danger: true
+            }
+        })
+    }
+    var memberChildren: Json[] = []
+    if members.length > 0 {
+        var rows: Json[] = []
+        for m in members {
+            rows.push(Json { cells: Json { member: m.text("label"), status: m.text("status") } })
+        }
+        memberChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "member", label: "Member" },
+                Json { key: "status", label: "Status", width: "narrow" }
+            ],
+            rows
+        })
+    } else {
+        memberChildren.push(Json { kind: "text", variant: "muted", content: "No members yet." })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "WorkOS group",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Group",
+                children: [
+                    kvBlock(resource, [
+                        ["Name", "name"],
+                        ["Description", "description"],
+                        ["Organization ID", "organizationId"],
+                        ["Created", "createdAt"]
+                    ])
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Members (" + members.length + ")",
+                children: memberChildren
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderWebhookEndpointDetail(resource: Json) Json {
+    status := fStr(resource, "status")
+    events := csvSplit(fStr(resource, "events"))
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Endpoint",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "ID", value: resource.text("externalId"), copyable: true },
+                        Json { key: "URL", value: fStr(resource, "endpointUrl"), copyable: true },
+                        Json { key: "Status", value: status != "" ? status : "—" },
+                        Json { key: "Created", value: fDash(resource, "createdAt") }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    content: "The signing secret is available as the sensitive `signingSecret` output, for verifying webhook payload signatures.",
+                    variant: "muted"
+                }
+            ]
+        }
+    ]
+    if events.length > 0 {
+        var evRows: Json[] = []
+        for ev in events { evRows.push(Json { cells: Json { event: ev } }) }
+        sections.push(Json {
+            kind: "section",
+            title: "Subscribed Events (" + events.length + ")",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "event", label: "Event", mono: true }],
+                    rows: evRows
+                }
+            ]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Webhook endpoint · " + (status != "" ? status : "unknown"),
+        status: Json { kind: "status-dot", status: status == "enabled" ? "healthy" : "degraded" },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderWorkosDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "organization" { return renderOrganizationDetail(resource) }
+    if typeId == "user" { return renderUserDetail(resource) }
+    if typeId == "organization-membership" { return renderMembershipDetail(resource) }
+    if typeId == "invitation" { return renderInvitationDetail(resource) }
+    if typeId == "connection" { return renderConnectionDetail(resource) }
+    if typeId == "directory" { return renderDirectoryDetail(resource) }
+    if typeId == "directory-user" { return renderDirectoryUserDetail(resource) }
+    if typeId == "directory-group" { return renderDirectoryGroupDetail(resource) }
+    if typeId == "role" || typeId == "organization-role" { return renderRoleDetail(resource) }
+    if typeId == "webhook-endpoint" { return renderWebhookEndpointDetail(resource) }
+    if typeId == "organization-domain" { return renderOrganizationDomainDetail(resource) }
+    if typeId == "permission" { return renderPermissionDetail(resource) }
+    if typeId == "organization-api-key" { return renderApiKeyDetail(resource) }
+    if typeId == "feature-flag" { return renderFeatureFlagDetail(resource) }
+    if typeId == "group" { return renderGroupDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: typeId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Resource",
+                children: [Json { kind: "text", content: typeId }]
+            }
+        ],
+        headerActions: []
+    }
+}
+
+export func renderWorkosSidebarItem(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var status = "info"
+    if typeId == "organization" {
+        status = "healthy"
+    } else if typeId == "user" {
+        status = fields.flag("emailVerified") ? "healthy" : "degraded"
+    } else if typeId == "organization-membership" {
+        status = membershipStatusDot(fStr(resource, "status"))
+    } else if typeId == "invitation" {
+        status = invitationStateDot(fStr(resource, "state"))
+    } else if typeId == "connection" {
+        status = connectionStateDot(fStr(resource, "state"))
+    } else if typeId == "directory" {
+        status = directoryStateDot(fStr(resource, "state"))
+    } else if typeId == "webhook-endpoint" {
+        status = fStr(resource, "status") == "enabled" ? "healthy" : "degraded"
+    } else if typeId == "organization-domain" {
+        status = domainStateDot(fStr(resource, "state"))
+    } else if typeId == "organization-api-key" {
+        status = apiKeyStatus(resource)
+    } else if typeId == "feature-flag" {
+        status = fields.flag("enabled") ? "healthy" : "degraded"
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status }
+    }
+}

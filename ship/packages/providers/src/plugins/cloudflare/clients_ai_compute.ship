@@ -1,0 +1,739 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, indexOf } from "std/str"
+import { finite } from "std/math"
+import { Dict, includes, sorted, compareText } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cfGet, cfPost, cfPut, cfPatch, cfDelete, cfListPaged, cfListCursor,
+    getAccountId, applyAuthErrorHint, listPageCheck,
+    nowIso, strVal, numVal, parseNumJson, splitSlash2
+} from "./api"
+
+// ── Workers AI Models ───────────────────────────────────────────────────────
+
+func fetchTextGenerationModels(state: Dict<Json>, httpService: HttpHostServices) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    path := "/accounts/" + cfAccountId + "/ai/models/search"
+    var out: Json[] = []
+    var page = 1
+    for page <= 100 {
+        res := cfGet(state, httpService, path, Json {
+            per_page: 100,
+            task: "Text Generation",
+            page
+        })
+        if !res.flag("ok") { return res }
+        checked := listPageCheck(res.get("envelope"), path, "result")
+        if !checked.flag("ok") { return checked }
+        rows := checked.rows("items")
+        for r in rows { out.push(r) }
+        if rows.length < 100 { return Json { ok: true, items: out } }
+        page = page + 1
+    }
+    return Json { ok: false, incompleteList: true, error: "Cloudflare API list for " + path + " exceeded 100 pages (" + out.length + " items)" }
+}
+
+export func listTextGenerationModelNames(state: Dict<Json>, httpService: HttpHostServices) Json {
+    res := fetchTextGenerationModels(state, httpService)
+    if !res.flag("ok") { return res }
+    var names: string[] = []
+    for m in res.rows("items") {
+        n := m.text("name") != "" ? m.text("name") : m.text("id")
+        if n != "" { names.push(n) }
+    }
+    return Json { ok: true, names }
+}
+
+export func listWorkersAiModels(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    res := fetchTextGenerationModels(state, httpService)
+    if !res.flag("ok") { return res }
+    timestamp := nowIso()
+    var out: Json[] = []
+    for m in res.rows("items") {
+        name := m.text("name") != "" ? m.text("name") : m.text("id")
+        taskObj := m.get("task")
+        taskName := taskObj.kind() == "object" && taskObj.text("name") != "" ? taskObj.text("name") : "Text Generation"
+        out.push(Json {
+            id: accountId + ":workers-ai-model:" + name,
+            pluginId: "cloudflare",
+            resourceTypeId: "workers-ai-model",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                task: taskName,
+                description: m.text("description")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+// ── Vectorize Indexes ───────────────────────────────────────────────────────
+
+func mapVectorizeIndex(idx: Json, accountId: string) Json {
+    name := idx.text("name")
+    cfg := idx.get("config")
+    createdOn := idx.text("created_on")
+    modifiedOn := idx.text("modified_on")
+    return Json {
+        id: accountId + ":vectorize-index:" + name,
+        pluginId: "cloudflare",
+        resourceTypeId: "vectorize-index",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            dimensions: cfg.kind() == "object" ? numVal(cfg.get("dimensions"), 0) : 0,
+            metric: cfg.kind() == "object" ? cfg.text("metric") : "",
+            description: idx.text("description")
+        },
+        resolvedOutputs: Json { indexName: name },
+        secretStates: [],
+        externalId: name,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listVectorizeIndexes(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Vectorize indexes", "Account · Vectorize:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/vectorize/v2/indexes", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Vectorize indexes", "Account · Vectorize:Read") }
+    var out: Json[] = []
+    for idx in res.rows("items") { out.push(mapVectorizeIndex(idx, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func createVectorizeIndex(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    rawMetric := fields.text("metric")
+    metric := includes(["cosine", "euclidean", "dot-product"], rawMetric) ? rawMetric : "cosine"
+    var body = Json {
+        name: fields.text("name"),
+        config: Json {
+            dimensions: numVal(fields.get("dimensions"), 768),
+            metric
+        }
+    }
+    if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/vectorize/v2/indexes", body)
+    if !res.flag("ok") { return res }
+    r := res.get("result").kind() == "object" ? res.get("result") : Json { name: fields.text("name") }
+    return Json { ok: true, item: mapVectorizeIndex(r, accountId) }
+}
+
+export func deleteVectorizeIndex(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/vectorize/v2/indexes/" + pathEncode(externalId))
+}
+
+// ── AI Gateway ──────────────────────────────────────────────────────────────
+
+func boolStr(v: Json) string {
+    return v.present() && v.kind() == "boolean" && v.asBool() ? "true" : "false"
+}
+
+func numOrEmptyStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return strVal(v)
+}
+
+func mapAiGateway(gw: Json, accountId: string) Json {
+    id := gw.text("id")
+    createdAt := gw.text("created_at")
+    modifiedAt := gw.text("modified_at")
+    return Json {
+        id: accountId + ":ai-gateway:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "ai-gateway",
+        accountId,
+        displayName: id,
+        fields: Json {
+            id,
+            cacheTtl: numOrEmptyStr(gw.get("cache_ttl")),
+            cacheInvalidateOnUpdate: boolStr(gw.get("cache_invalidate_on_update")),
+            collectLogs: boolStr(gw.get("collect_logs")),
+            rateLimitingLimit: numOrEmptyStr(gw.get("rate_limiting_limit")),
+            rateLimitingInterval: numOrEmptyStr(gw.get("rate_limiting_interval")),
+            rateLimitingTechnique: gw.text("rate_limiting_technique"),
+            authentication: boolStr(gw.get("authentication")),
+            logpush: boolStr(gw.get("logpush"))
+        },
+        resolvedOutputs: Json { gatewayId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: modifiedAt != "" ? modifiedAt : nowIso()
+    }
+}
+
+export func listAiGateways(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "AI Gateways", "Account · AI Gateway:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-gateway/gateways", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "AI Gateways", "Account · AI Gateway:Read") }
+    var out: Json[] = []
+    for gw in res.rows("items") { out.push(mapAiGateway(gw, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getAiGateway(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-gateway/gateways/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapAiGateway(res.get("result"), accountId) }
+}
+
+func nullableNum(raw: string) Json {
+    n := parseNumJson(raw)
+    return n.kind() == "number" ? n : jsonValue(null)
+}
+
+export func createAiGateway(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var body = Json {
+        id: fields.text("id"),
+        cache_invalidate_on_update: fields.text("cacheInvalidateOnUpdate") == "true",
+        cache_ttl: nullableNum(fields.text("cacheTtl")),
+        collect_logs: fields.text("collectLogs") != "false",
+        rate_limiting_interval: nullableNum(fields.text("rateLimitingInterval")),
+        rate_limiting_limit: nullableNum(fields.text("rateLimitingLimit")),
+        authentication: fields.text("authentication") == "true",
+        logpush: fields.text("logpush") == "true"
+    }
+    tech := fields.text("rateLimitingTechnique")
+    if tech != "" { body = body.set("rate_limiting_technique", jsonValue(tech)) }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-gateway/gateways", body)
+    if !res.flag("ok") { return res }
+    r := res.get("result").kind() == "object" ? res.get("result") : Json { id: fields.text("id") }
+    return Json { ok: true, item: mapAiGateway(r, accountId) }
+}
+
+export func editAiGateway(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, merged: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var body = Json {
+        cache_invalidate_on_update: merged.text("cacheInvalidateOnUpdate") == "true",
+        cache_ttl: nullableNum(merged.text("cacheTtl")),
+        collect_logs: merged.text("collectLogs") != "false",
+        rate_limiting_interval: nullableNum(merged.text("rateLimitingInterval")),
+        rate_limiting_limit: nullableNum(merged.text("rateLimitingLimit")),
+        authentication: merged.text("authentication") == "true",
+        logpush: merged.text("logpush") == "true"
+    }
+    tech := merged.text("rateLimitingTechnique")
+    if tech != "" { body = body.set("rate_limiting_technique", jsonValue(tech)) }
+    res := cfPut(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-gateway/gateways/" + pathEncode(externalId), body)
+    if !res.flag("ok") { return res }
+    r := res.get("result").kind() == "object" ? res.get("result") : Json { id: externalId }
+    return Json { ok: true, item: mapAiGateway(r, accountId) }
+}
+
+export func deleteAiGateway(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-gateway/gateways/" + pathEncode(externalId))
+}
+
+// ── AI Search ───────────────────────────────────────────────────────────────
+
+func mapAiSearchInstance(inst: Json, accountId: string) Json {
+    id := inst.text("id")
+    createdAt := inst.text("created_at")
+    modifiedAt := inst.text("modified_at")
+    return Json {
+        id: accountId + ":ai-search:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "ai-search",
+        accountId,
+        displayName: id,
+        fields: Json {
+            id,
+            source: inst.text("type"),
+            aiSearchModel: inst.text("ai_search_model"),
+            embeddingModel: inst.text("embedding_model"),
+            vectorizeName: inst.text("namespace"),
+            status: inst.text("status"),
+            paused: inst.flag("paused") ? "true" : "false",
+            lastActivity: inst.text("last_activity")
+        },
+        resolvedOutputs: Json { instanceId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: modifiedAt != "" ? modifiedAt : nowIso()
+    }
+}
+
+export func listAiSearchInstances(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "AI Search instances", "Account · AI Search:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-search/instances", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "AI Search instances", "Account · AI Search:Read") }
+    var out: Json[] = []
+    for inst in res.rows("items") { out.push(mapAiSearchInstance(inst, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func deleteAiSearchInstance(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/ai-search/instances/" + pathEncode(externalId))
+}
+
+// ── Durable Object Namespaces ───────────────────────────────────────────────
+
+func mapDoNamespace(ns: Json, accountId: string) Json {
+    id := ns.text("id")
+    name := ns.text("name")
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":durable-object-namespace:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "durable-object-namespace",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            "class": ns.text("class"),
+            script: ns.text("script"),
+            useSqlite: ns.flag("use_sqlite")
+        },
+        resolvedOutputs: Json { namespaceId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listDurableObjectNamespaces(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Durable Object namespaces", "Account · Workers Scripts:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/workers/durable_objects/namespaces", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Durable Object namespaces", "Account · Workers Scripts:Read") }
+    var out: Json[] = []
+    for ns in res.rows("items") { out.push(mapDoNamespace(ns, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func listDurableObjectInstances(state: Dict<Json>, httpService: HttpHostServices, namespaceId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Durable Object instances", "Account · Workers Scripts:Read") }
+    path := "/accounts/" + acctRes.text("accountId") + "/workers/durable_objects/namespaces/" + pathEncode(namespaceId) + "/objects"
+    var instances: Json[] = []
+    var cursor = ""
+    var truncated = false
+    var page = 0
+    for page < 10 {
+        var q = Json { limit: 1000 }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := cfGet(state, httpService, path, q)
+        if !res.flag("ok") { return applyAuthErrorHint(res, "Durable Object instances", "Account · Workers Scripts:Read") }
+        rows := res.get("result").list()
+        for obj in rows {
+            if instances.length >= 500 {
+                truncated = true
+                return Json { ok: true, instances, truncated }
+            }
+            instances.push(Json {
+                id: obj.text("id"),
+                hasStoredData: obj.flag("hasStoredData")
+            })
+        }
+        ri := res.get("resultInfo")
+        nextCursor := ri.kind() == "object" ? ri.text("cursor") : ""
+        if nextCursor == "" || nextCursor == cursor || rows.length == 0 {
+            return Json { ok: true, instances, truncated }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    return Json { ok: true, instances, truncated: true }
+}
+
+// ── Workflows ───────────────────────────────────────────────────────────────
+
+export func workflowInstanceActions() string[] {
+    return ["pause", "resume", "terminate", "restart"]
+}
+
+export func actionsForWorkflowStatus(status: string) string[] {
+    if status == "queued" || status == "running" || status == "waiting" {
+        return ["pause", "terminate", "restart"]
+    }
+    if status == "paused" || status == "waitingForPause" {
+        return ["resume", "terminate", "restart"]
+    }
+    if status == "errored" || status == "terminated" || status == "complete" {
+        return ["restart"]
+    }
+    return []
+}
+
+func mapWorkflow(w: Json, accountId: string) Json {
+    name := w.text("name")
+    counts := w.get("instances")
+    var crons: string[] = []
+    var nextRuns: string[] = []
+    for sc in w.rows("schedules") {
+        c := sc.text("cron")
+        if c != "" { crons.push(c) }
+        nr := sc.text("next_instance")
+        if nr != "" { nextRuns.push(nr) }
+    }
+    orderedNext := sorted(nextRuns, (a: string, b: string) => compareText(a, b))
+    createdOn := w.text("created_on")
+    modifiedOn := w.text("modified_on")
+    return Json {
+        id: accountId + ":workflow:" + name,
+        pluginId: "cloudflare",
+        resourceTypeId: "workflow",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            className: w.text("class_name"),
+            scriptName: w.text("script_name"),
+            running: counts.kind() == "object" ? numVal(counts.get("running"), 0) : 0,
+            queued: counts.kind() == "object" ? numVal(counts.get("queued"), 0) : 0,
+            waiting: (counts.kind() == "object" ? numVal(counts.get("waiting"), 0) : 0) +
+                (counts.kind() == "object" ? numVal(counts.get("waitingForPause"), 0) : 0),
+            paused: counts.kind() == "object" ? numVal(counts.get("paused"), 0) : 0,
+            errored: counts.kind() == "object" ? numVal(counts.get("errored"), 0) : 0,
+            complete: counts.kind() == "object" ? numVal(counts.get("complete"), 0) : 0,
+            terminated: counts.kind() == "object" ? numVal(counts.get("terminated"), 0) : 0,
+            schedules: join(crons, ", "),
+            nextScheduledRun: orderedNext.length > 0 ? orderedNext[0] : "",
+            lastTriggered: w.text("triggered_on"),
+            workflowId: w.text("id")
+        },
+        resolvedOutputs: Json { workflowName: name },
+        secretStates: [],
+        externalId: name,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listWorkflows(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Workflows", "Account · Workers Scripts:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/workflows", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Workflows", "Account · Workers Scripts:Read") }
+    var out: Json[] = []
+    for w in res.rows("items") { out.push(mapWorkflow(w, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getWorkflow(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/workflows/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapWorkflow(res.get("result"), accountId) }
+}
+
+export func deleteWorkflow(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/workflows/" + pathEncode(externalId))
+}
+
+export func listRecentWorkflowInstances(state: Dict<Json>, httpService: HttpHostServices, workflowName: string, limit: number) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(
+        state,
+        httpService,
+        "/accounts/" + acctRes.text("accountId") + "/workflows/" + pathEncode(workflowName) + "/instances",
+        Json { per_page: limit, direction: "desc", page: 1 }
+    )
+    if !res.flag("ok") { return res }
+    rows := res.get("result").list()
+    var instances: Json[] = []
+    var truncated = false
+    for r in rows {
+        if instances.length >= limit {
+            truncated = true
+            break
+        }
+        instances.push(Json {
+            id: r.text("id"),
+            status: r.text("status"),
+            triggerSource: r.text("trigger_source"),
+            createdOn: r.text("created_on"),
+            startedOn: r.text("started_on"),
+            endedOn: r.text("ended_on"),
+            versionId: r.text("version_id")
+        })
+    }
+    ri := res.get("resultInfo")
+    if !truncated && ri.kind() == "object" && ri.num("total_pages") > 1 {
+        truncated = true
+    }
+    return Json { ok: true, instances, truncated }
+}
+
+export func triggerWorkflowInstance(state: Dict<Json>, httpService: HttpHostServices, workflowName: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/workflows/" + pathEncode(workflowName) + "/instances", Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, id: res.get("result").text("id") }
+}
+
+export func changeWorkflowInstanceStatus(state: Dict<Json>, httpService: HttpHostServices, workflowName: string, instanceId: string, action: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfPatch(
+        state,
+        httpService,
+        "/accounts/" + acctRes.text("accountId") + "/workflows/" + pathEncode(workflowName) + "/instances/" + pathEncode(instanceId) + "/status",
+        Json { status: action }
+    )
+}
+
+// ── Secrets Store ───────────────────────────────────────────────────────────
+
+export func secretScopesList() Json[] {
+    return [
+        Json { id: "workers", label: "Workers", field: "scopeWorkers" },
+        Json { id: "ai_gateway", label: "AI Gateway", field: "scopeAiGateway" },
+        Json { id: "access", label: "Access", field: "scopeAccess" },
+        Json { id: "containers", label: "Containers", field: "scopeContainers" },
+        Json { id: "dex", label: "Digital Experience Monitoring", field: "scopeDex" },
+        Json { id: "websearch", label: "Web Search", field: "scopeWebsearch" }
+    ]
+}
+
+export func parseSecretScopes(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    var rawItems: string[] = []
+    parsed := readJson(t)
+    if parsed.kind() == "array" {
+        for item in parsed.list() { rawItems.push(trim(strVal(item))) }
+    } else if parsed.kind() == "string" {
+        rawItems.push(trim(parsed.asText()))
+    } else {
+        for p in split(t, ",") { rawItems.push(trim(p)) }
+    }
+    var known: string[] = []
+    for sc in secretScopesList() { known.push(sc.text("id")) }
+    var out: string[] = []
+    for item in rawItems {
+        if includes(known, item) && !includes(out, item) { out.push(item) }
+    }
+    return out
+}
+
+func mapStoreSecret(s: Json, store: Json, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    storeId := store.text("id")
+    storeName := store.text("name")
+    var scopes: string[] = []
+    for sc in s.rows("scopes") { scopes.push(strVal(sc)) }
+    var fields = Json {
+        name,
+        storeName,
+        storeId,
+        status: s.text("status"),
+        scopes: join(scopes, ", "),
+        comment: s.text("comment"),
+        value: "",
+        created: s.text("created"),
+        modified: s.text("modified")
+    }
+    for scDef in secretScopesList() {
+        fields = fields.set(scDef.text("field"), jsonValue(includes(scopes, scDef.text("id"))))
+    }
+    created := s.text("created")
+    modified := s.text("modified")
+    return Json {
+        id: accountId + ":secrets-store-secret:" + storeId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "secrets-store-secret",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields,
+        resolvedOutputs: Json { secretName: name, storeId },
+        secretStates: [],
+        externalId: storeId + "/" + id,
+        createdAt: created != "" ? created : nowIso(),
+        updatedAt: modified != "" ? modified : nowIso()
+    }
+}
+
+export func listSecretsStores(state: Dict<Json>, httpService: HttpHostServices) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/secrets_store/stores", Json {}, 50, 50)
+    if !res.flag("ok") { return res }
+    var stores: Json[] = []
+    for s in res.rows("items") {
+        stores.push(Json { id: s.text("id"), name: s.text("name") })
+    }
+    return Json { ok: true, stores }
+}
+
+export func listStoreSecrets(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Secrets Store secrets", "Account · Secrets Store:Read") }
+    cfAccountId := acctRes.text("accountId")
+    storesRes := listSecretsStores(state, httpService)
+    if !storesRes.flag("ok") { return applyAuthErrorHint(storesRes, "Secrets Store secrets", "Account · Secrets Store:Read") }
+    var out: Json[] = []
+    for store in storesRes.rows("stores") {
+        sRes := cfListPaged(state, httpService, "/accounts/" + cfAccountId + "/secrets_store/stores/" + pathEncode(store.text("id")) + "/secrets", Json {}, 50, 50)
+        if !sRes.flag("ok") { return applyAuthErrorHint(sRes, "Secrets Store secrets", "Account · Secrets Store:Read") }
+        for sec in sRes.rows("items") {
+            out.push(mapStoreSecret(sec, store, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getSecretStoreOptions(state: Dict<Json>, httpService: HttpHostServices) Json {
+    storesRes := listSecretsStores(state, httpService)
+    if !storesRes.flag("ok") { return storesRes }
+    stores := storesRes.rows("stores")
+    if stores.length == 0 {
+        return Json { ok: true, options: [Json { id: "__new__", label: "Create a store (default_secrets_store)" }] }
+    }
+    var opts: Json[] = []
+    for s in stores {
+        opts.push(Json { id: s.text("id"), label: s.text("name") != "" ? s.text("name") : s.text("id") })
+    }
+    return Json { ok: true, options: opts }
+}
+
+export func createStoreSecret(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    name := trim(fields.text("name"))
+    val := fields.text("value")
+    if name == "" { return Json { ok: false, error: "A secret name is required." } }
+    if val == "" { return Json { ok: false, error: "A secret value is required." } }
+    scopes := parseSecretScopes(fields.text("scopes"))
+    if scopes.length == 0 { return Json { ok: false, error: "Pick at least one service that can use the secret." } }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    reqStoreId := fields.text("storeId")
+    var store = Json { id: reqStoreId, name: "" }
+    if reqStoreId != "" && reqStoreId != "__new__" {
+        storesRes := listSecretsStores(state, httpService)
+        if storesRes.flag("ok") {
+            for st in storesRes.rows("stores") {
+                if st.text("id") == reqStoreId { store = st; break }
+            }
+        }
+    } else {
+        createdStore := cfPost(state, httpService, "/accounts/" + cfAccountId + "/secrets_store/stores", Json {
+            name: "default_secrets_store"
+        })
+        if !createdStore.flag("ok") { return createdStore }
+        cs := createdStore.get("result")
+        store = Json { id: cs.text("id"), name: cs.text("name") != "" ? cs.text("name") : "default_secrets_store" }
+    }
+
+    var itemBody = Json { name, value: val, scopes }
+    comment := trim(fields.text("comment"))
+    if comment != "" { itemBody = itemBody.set("comment", jsonValue(comment)) }
+
+    res := cfPost(
+        state,
+        httpService,
+        "/accounts/" + cfAccountId + "/secrets_store/stores/" + pathEncode(store.text("id")) + "/secrets",
+        jsonValue([itemBody])
+    )
+    if !res.flag("ok") { return res }
+    rVal := res.get("result")
+    var created = jsonValue(null)
+    if rVal.kind() == "array" && rVal.list().length > 0 {
+        created = rVal.list()[0]
+    } else if rVal.kind() == "object" {
+        created = rVal
+    }
+    if created.kind() != "object" {
+        return Json { ok: false, error: "Cloudflare did not return the created secret." }
+    }
+    return Json { ok: true, item: mapStoreSecret(created, store, accountId) }
+}
+
+export func editStoreSecret(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json, changedKeys: string[]) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Cloudflare plugin: malformed secret id \"" + externalId + "\"" } }
+    storeId := pair.text("first")
+    secretId := pair.text("second")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    var scopes: string[] = []
+    for scDef in secretScopesList() {
+        if fields.text(scDef.text("field")) == "true" { scopes.push(scDef.text("id")) }
+    }
+    if scopes.length == 0 {
+        return Json { ok: false, error: "A secret must stay scoped to at least one service." }
+    }
+    var body = Json {
+        scopes,
+        comment: fields.text("comment")
+    }
+    val := fields.text("value")
+    if includes(changedKeys, "value") && val != "" {
+        body = body.set("value", jsonValue(val))
+    }
+    res := cfPatch(
+        state,
+        httpService,
+        "/accounts/" + cfAccountId + "/secrets_store/stores/" + pathEncode(storeId) + "/secrets/" + pathEncode(secretId),
+        body
+    )
+    if !res.flag("ok") { return res }
+    store := Json { id: storeId, name: fields.text("storeName") }
+    return Json { ok: true, item: mapStoreSecret(res.get("result"), store, accountId) }
+}
+
+export func deleteStoreSecret(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Cloudflare plugin: malformed secret id \"" + externalId + "\"" } }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(
+        state,
+        httpService,
+        "/accounts/" + acctRes.text("accountId") + "/secrets_store/stores/" + pathEncode(pair.text("first")) + "/secrets/" + pathEncode(pair.text("second"))
+    )
+}
+
+export func getSecretsQuota(state: Dict<Json>, httpService: HttpHostServices) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/secrets_store/quota", Json {})
+    if !res.flag("ok") { return res }
+    raw := res.get("result")
+    secretsObj := raw.get("secrets").kind() == "object" ? raw.get("secrets") : raw
+    qVal := secretsObj.get("quota")
+    uVal := secretsObj.get("usage")
+    if qVal.kind() != "number" || uVal.kind() != "number" {
+        return Json { ok: true, quota: null }
+    }
+    return Json { ok: true, quota: Json { quota: qVal.asNum(), usage: uVal.asNum() } }
+}

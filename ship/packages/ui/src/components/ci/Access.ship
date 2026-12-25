@@ -1,0 +1,195 @@
+import { accessOverview } from "./permissions"
+import { jsonField, jsonArrayItems, jsonSet, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { uuid } from "std/crypto"
+import { sleep } from "std/time"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { subtitle, Pending, Issue } from "./Common"
+import { request } from "./model"
+import { Tile } from "./Scope"
+import { rows, ConnectionsSummary, AccessRows } from "./AccessRows"
+import { Grant } from "./Grant"
+
+func searchItems(data: string) string[] {
+    var items: string[] = []
+    for row in jsonArrayItems(data) {
+        if jsonField(row,"accountId") != "" && items.length < 20 { items.push(row) }
+    }
+    return items
+}
+
+func targetFor(row: string, edit: bool) string {
+    id := jsonField(row,edit ? "resourceId" : "id")
+    name := jsonField(row,edit ? "resourceName" : "displayName")
+    detail := (edit ? "" : jsonField(row,"resourceTypeLabel") + " · ") + jsonField(row,"accountName")
+    header := setText(setText(setText("{}","name",name),"detail",detail),"pluginId",jsonField(row,"pluginId"))
+    target := setText(setText(header,"resourceId",id),"instance",uuid())
+    return edit ? jsonSet(target,"editing",row) : target
+}
+
+func ResourceSearch(org: string, token: string, context: string, query: string,
+    change: (value: string) => void, choose: (target: string) => void) {
+    var current = ""
+    var generation = 0
+    var found = ""
+    var problem = ""
+    q := trim(query)
+    key := context + "/" + q
+    if current != key {
+        current = key
+        generation = generation + 1
+        seq := generation
+        found = ""
+        problem = ""
+        if q.length >= 2 {
+            spawn (() => {
+                sleep(250)
+                if seq != generation { return }
+                result := orgRequest(org,token,"GET","/search?q=" + encodeUrlComponent(q) + "&kinds=resource","")
+                if seq != generation { return }
+                problem = jsonField(result,"error")
+                found = result
+            })()
+        }
+    }
+    items := searchItems(found)
+    return (
+        <div class="flex flex-col gap-1.5 shrink-0">
+            <div class="relative flex items-center gap-3 rounded-lg border border-border-strong bg-surface px-3 py-2.5">
+                <icon name="search" class="size-4 shrink-0 text-on-surface-faint" />
+                <input id="ci-resource" ariaLabel="Search for resources" placeholder="Search for resources" type="search" autoComplete="off"
+                    class="flex-1 min-w-0 text-sm text-on-surface placeholder:text-on-surface-faint" value={query}
+                    onInput={change} onKeyDown={(k: string) => { if k == "escape" && query != "" { change("") } }} />
+            </div>
+            {q.length >= 2 ? (
+                problem != "" ? <Issue text={problem} /> : found == "" ? (
+                    <p role="status" class="px-1 text-xs text-on-surface-faint">Searching…</p>
+                ) : items.length == 0 ? (
+                    <p class="px-1 text-xs text-on-surface-muted">No resource matches.</p>
+                ) : (
+                    <div ariaLabel="Resources" class={rows() + " overflow-y-auto max-h-60"}>
+                        {items.map((hit) => (
+                            <button class="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-surface-overlay"
+                                onClick={() => { choose(targetFor(hit,false)) }}>
+                                <Tile plugin={jsonField(hit,"pluginId")} small={true} keyIcon={false} />
+                                <div class="flex flex-col min-w-0 flex-1">
+                                    <span class="truncate text-sm text-on-surface">{jsonField(hit,"displayName")}</span>
+                                    <span class="truncate text-xs text-on-surface-faint">{jsonField(hit,"resourceTypeLabel") + " · " + jsonField(hit,"accountName")}</span>
+                                </div>
+                            </button>
+                        ))}
+                    </div>
+                )
+            ) : null}
+        </div>
+    )
+}
+
+func Heading(title: string) {
+    return (
+        <div class="flex min-h-7 items-center">
+            <h4 class="text-xs font-semibold text-on-surface-muted">{title}</h4>
+        </div>
+    )
+}
+
+func loadAccess(org: string, token: string, status: string, repos: string) string {
+    overview := request(org,token,"/access")
+    if jsonField(overview,"error") != "" { return overview }
+    git := orgRequest(org,token,"GET","/git/repositories","")
+    return accessOverview(overview,status,repos,git)
+}
+
+export func Access(org: string, token: string, workspace: number, revision: number, status: string, repos: string,
+    manage: bool, narrow: bool, modal: (payload: string) => void) {
+    var scope = ""
+    var current = ""
+    var reload = 0
+    var view = ""
+    var issue = ""
+    var query = ""
+    var granting = ""
+    var deleting = ""
+    var busy = false
+    context := org + "/" + workspace + (manage ? "/manage" : narrow ? "/remove" : "/read")
+    if scope != context {
+        scope = context
+        view = ""
+        issue = ""
+        query = ""
+        granting = ""
+        deleting = ""
+        busy = false
+    }
+    key := context + "/" + revision + "/" + reload + "/" + jsonField(status,"accounts")
+    if current != key && repos != "" {
+        current = key
+        spawn (() => {
+            result := loadAccess(org,token,status,repos)
+            if current != key { return }
+            issue = jsonField(result,"error")
+            if issue == "" { view = result }
+        })()
+    }
+    if deleting != "" && !busy && (manage || narrow) {
+        path := deleting
+        deleting = ""
+        busy = true
+        issue = ""
+        spawn (() => {
+            result := orgRequest(org,token,"DELETE","/ci/access/" + path,"")
+            if scope != context { return }
+            busy = false
+            issue = jsonField(result,"error")
+            if issue == "" { reload = reload + 1 }
+        })()
+    }
+    repositories := jsonField(view,"repositories")
+    return (
+        <div ariaLabel="CI access" class="flex flex-col shrink-0 rounded border border-border bg-surface-raised p-4 gap-4">
+            <h3 class={subtitle()}>CI access</h3>
+            {view == "" && issue == "" ? <Pending /> : null}
+            {view != "" ? (
+                <div class="flex flex-col gap-4">
+                    <ConnectionsSummary view={view} manage={manage} show={(id: string) => {
+                        payload := jsonSet(jsonSet("{\"kind\":\"connections\"}","connections",jsonField(view,"connections")),"repositories",repositories)
+                        modal(setText(payload,"selected",id))
+                    }} />
+                    <div class="flex flex-col gap-2 border-t border-border pt-4">
+                        <Heading title="Resources jobs may read" />
+                        {manage && granting == "" ? (
+                            <ResourceSearch org={org} token={token} context={context} query={query} change={(q: string) => { query = q }}
+                                choose={(target: string) => { granting = target }} />
+                        ) : null}
+                        {manage && granting != "" ? (
+                            <Grant org={org} token={token} context={context} target={granting} repositories={repositories}
+                                again={() => { granting = "" }}
+                                done={(changed: bool) => {
+                                    if scope != context { return }
+                                    query = ""
+                                    granting = ""
+                                    if changed { reload = reload + 1 }
+                                }} />
+                        ) : null}
+                        <AccessRows items={jsonSubArray(view,"grants")} ssh={false} manage={manage} narrow={narrow} busy={busy}
+                            edit={(row: string) => { granting = targetFor(row,true) }}
+                            revoke={(kind: string, id: string) => {
+                                if id != "" && id != "." && id != ".." { deleting = kind + "/" + encodeUrlComponent(id) }
+                            }} />
+                    </div>
+                    <div class="flex flex-col gap-2 border-t border-border pt-4">
+                        <Heading title="SSH keys lent to CI" />
+                        <AccessRows items={jsonSubArray(view,"sshKeys")} ssh={true} manage={manage} narrow={narrow} busy={busy}
+                            edit={(row: string) => { return }}
+                            revoke={(kind: string, id: string) => {
+                                if id != "" && id != "." && id != ".." { deleting = kind + "/" + encodeUrlComponent(id) }
+                            }} />
+                    </div>
+                </div>
+            ) : null}
+            {issue != "" ? <Issue text={issue} /> : null}
+        </div>
+    )
+}

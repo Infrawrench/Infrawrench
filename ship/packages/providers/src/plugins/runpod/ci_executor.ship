@@ -1,0 +1,500 @@
+import { jsonValue, readJson } from "std/json"
+import { join, startsWith, substring, len, toLower } from "std/str"
+import { ceil, max } from "std/math"
+import { utf8, fromBase64 } from "std/bytes"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    ciComputeKey,
+    ciJobTag,
+    ciGpuMatches,
+    parseCiGpu,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { runpodGet, runpodPost, runpodDelete, runpodListAll, createdPod } from "./api"
+
+export func ciDefaultMachine() string { return "cpu3c-2" }
+export func ciDefaultImage() string { return "docker.io/library/buildpack-deps:noble-curl" }
+export func tagsEnv() string { return "INFRAWRENCH_CI_TAGS" }
+
+func permRead() Json {
+    return Json { permission: "Read Only", label: "Follow the job's pod and find leftovers" }
+}
+
+func permWrite() Json {
+    return Json { permission: "All", label: "Create the job's pod and terminate it when the job ends" }
+}
+
+export func machineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func encodeTags(tags: Json) string {
+    return utf8(tags.encode()).base64()
+}
+
+export func decodeTags(value: string) Json {
+    if value == "" { return jsonValue(null) }
+    decoded := fromBase64(value)
+    if !decoded.present() { return jsonValue(null) }
+    parsed := readJson(decoded.text())
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        if v.kind() == "string" {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+func stripShebang(script: string) string {
+    matches := findMatches("^#![^\\n]*\\n", "", script).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        prefix := matches[0].list()[0].asText()
+        if prefix != "" && startsWith(script, prefix) {
+            return substring(script, len(prefix), len(script))
+        }
+    }
+    return script
+}
+
+func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func podCommand(bootstrap: string, maxSeconds: number) Json {
+    cmdParts := ciContainerCommand(ciBootstrapWithTools(bootstrap), maxSeconds)
+    watchdog := cmdParts.length > 2 ? cmdParts[2] : ""
+    script := cmdParts.length > 4 ? cmdParts[4] : ""
+    outer := join([
+        "iwci_key=\"${RUNPOD_API_KEY:-}\"",
+        "unset RUNPOD_API_KEY",
+        "sh -c \"$1\" iwci \"$2\"",
+        "status=$?",
+        "if [ -n \"$iwci_key\" ] && [ -n \"${RUNPOD_POD_ID:-}\" ]; then",
+        "  curl -fsS -m 30 -X DELETE -H \"Authorization: Bearer $iwci_key\" \"https://api.runpod.io/v2/pods/$RUNPOD_POD_ID\" >/dev/null 2>&1 || true",
+        "fi",
+        "exit \"$status\""
+    ], "\n")
+    return Json {
+        entrypoint: ["/bin/sh", "-c", outer],
+        cmd: ["iwci", watchdog, script]
+    }
+}
+
+func isPowerOfTwoAtLeastTwo(n: number) bool {
+    if n < 2 { return false }
+    var p = 2
+    for p < n {
+        p = p * 2
+    }
+    return p == n
+}
+
+// cpu3c-2, cpu5c:8 or bare cpu3c (2 vCPUs).
+// Returns { ok, matched, cpu, error }.
+export func parseCpuMachine(machine: string) Json {
+    matches := findMatches("^\\s*(cpu\\d+[a-z]+)(?:[-:](\\d+))?\\s*$", "i", machine).list()
+    if matches.length == 0 {
+        return Json { ok: true, matched: false, cpu: null, error: "" }
+    }
+    caps := matches[0].list()
+    flavor := toLower(caps[1].asText())
+    vcpuStr := caps.length > 2 && caps[2].asText() != "" ? caps[2].asText() : "2"
+    parsed := readJson(vcpuStr)
+    vcpuCount := parsed.kind() == "number" ? parsed.asNum() : 0
+    if !isPowerOfTwoAtLeastTwo(vcpuCount) {
+        return Json {
+            ok: false,
+            matched: true,
+            cpu: null,
+            error: "A Runpod CPU pod has a power of two vCPUs from 2, so `" + machine + "` will not do; try " + flavor + "-4."
+        }
+    }
+    return Json {
+        ok: true,
+        matched: true,
+        cpu: Json { id: flavor, vcpuCount },
+        error: ""
+    }
+}
+
+func gpuKey(name: string) string {
+    brands := ["nvidia", "amd", "geforce", "tesla"]
+    var words: string[] = []
+    for m in findMatches("[a-z0-9]+", "", toLower(name)).list() {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        w := parts[0].asText()
+        if w != "" && !includes(brands, w) {
+            words.push(w)
+        }
+    }
+    return join(words, "")
+}
+
+export func resolveGpuType(gpus: Json[], gpuType: string) Json {
+    want := gpuKey(gpuType)
+    for g in gpus {
+        if gpuKey(g.text("id")) == want || gpuKey(g.text("name")) == want {
+            return Json { ok: true, gpu: g, error: "" }
+        }
+    }
+    var matches: Json[] = []
+    for g in gpus {
+        if ciGpuMatches(jsonValue(g.text("id")), jsonValue(gpuType)) ||
+            ciGpuMatches(jsonValue(g.text("name")), jsonValue(gpuType)) {
+            matches.push(g)
+        }
+    }
+    if matches.length == 1 {
+        return Json { ok: true, gpu: matches[0], error: "" }
+    }
+    if matches.length == 0 {
+        var some: string[] = []
+        var i = 0
+        for i < gpus.length && i < 12 {
+            some.push(gpus[i].text("name"))
+            i = i + 1
+        }
+        hint := some.length > 0 ? "; it has " + join(some, ", ") + " and more" : ""
+        return Json {
+            ok: false,
+            gpu: null,
+            error: "Runpod has no GPU type `" + gpuType + "`" + hint + "."
+        }
+    }
+    var labels: string[] = []
+    for m in matches {
+        labels.push(m.text("name") + " (" + m.text("id") + ")")
+    }
+    return Json {
+        ok: false,
+        gpu: null,
+        error: "`" + gpuType + "` is more than one Runpod GPU type: " + join(labels, ", ") + ". Name one in `cloud.gpu`."
+    }
+}
+
+export func computeOf(spec: Json, gpus: Json[]) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    cpuRes := parseCpuMachine(machine)
+    if !cpuRes.flag("ok") {
+        return Json { ok: false, compute: null, error: cpuRes.text("error") }
+    }
+    hasCpu := cpuRes.flag("matched")
+    gpuSpec := spec.text("gpu")
+
+    if gpuSpec == "" {
+        if hasCpu {
+            return Json { ok: true, compute: Json { cpu: cpuRes.get("cpu") }, error: "" }
+        }
+        resolved := resolveGpuType(gpus, machine)
+        if !resolved.flag("ok") {
+            return Json { ok: false, compute: null, error: resolved.text("error") }
+        }
+        return Json {
+            ok: true,
+            compute: Json { gpu: Json { id: resolved.get("gpu").text("id"), count: 1 } },
+            error: ""
+        }
+    }
+
+    parsedGpu := parseCiGpu(gpuSpec)
+    if !parsedGpu.present() {
+        return Json { ok: false, compute: null, error: "Invalid GPU specification: " + gpuSpec }
+    }
+    wantType := parsedGpu.text("type")
+    count := parsedGpu.num("count")
+
+    chosenRes := resolveGpuType(gpus, wantType)
+    if !chosenRes.flag("ok") {
+        return Json { ok: false, compute: null, error: chosenRes.text("error") }
+    }
+    chosen := chosenRes.get("gpu")
+
+    if !hasCpu {
+        namedRes := resolveGpuType(gpus, machine)
+        if !namedRes.flag("ok") {
+            return Json { ok: false, compute: null, error: namedRes.text("error") }
+        }
+        named := namedRes.get("gpu")
+        if named.text("id") != chosen.text("id") {
+            return Json {
+                ok: false,
+                compute: null,
+                error: "`cloud.machine` names " + named.text("name") + " and `cloud.gpu` " + chosen.text("name") + "; name one GPU type."
+            }
+        }
+    }
+
+    maxCountObj := chosen.get("maxCount")
+    if maxCountObj.kind() == "object" && maxCountObj.get("secure").kind() == "number" {
+        most := maxCountObj.num("secure")
+        if most > 0 && count > most {
+            return Json {
+                ok: false,
+                compute: null,
+                error: "A Runpod pod has at most " + most + " " + chosen.text("name") + " GPUs, not " + count + "."
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        compute: Json { gpu: Json { id: chosen.text("id"), count } },
+        error: ""
+    }
+}
+
+export func podBody(spec: Json, gpus: Json[]) Json {
+    compRes := computeOf(spec, gpus)
+    if !compRes.flag("ok") {
+        return Json { ok: false, body: null, error: compRes.text("error") }
+    }
+    cmd := podCommand(spec.text("bootstrap"), spec.num("maxSeconds"))
+    var env = Json {}
+    env = env.set(tagsEnv(), jsonValue(encodeTags(spec.get("tags"))))
+    var body = Json {
+        name: machineName(spec),
+        image: spec.text("image") != "" ? spec.text("image") : ciDefaultImage(),
+        entrypoint: cmd.get("entrypoint"),
+        cmd: cmd.get("cmd"),
+        env,
+        cloud: "SECURE"
+    }
+    if spec.text("region") != "" {
+        body = body.set("dataCenterIds", jsonValue([spec.text("region")]))
+    }
+    comp := compRes.get("compute")
+    if comp.get("cpu").present() {
+        body = body.set("cpu", comp.get("cpu"))
+    }
+    if comp.get("gpu").present() {
+        body = body.set("gpu", comp.get("gpu"))
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+func handleOf(pod: Json, fallbackRegion: string) Json {
+    podId := pod.text("id")
+    where := pod.text("dataCenterId") != "" ? pod.text("dataCenterId") : fallbackRegion
+    var out = Json {
+        id: podId,
+        label: "runpod pod " + podId + (where != "" ? " (" + where + ")" : "")
+    }
+    if where != "" {
+        out = out.set("region", jsonValue(where))
+    }
+    return out
+}
+
+func tagsOfPod(pod: Json) Json {
+    env := pod.get("env")
+    if env.kind() != "object" { return jsonValue(null) }
+    return decodeTags(env.text(tagsEnv()))
+}
+
+export func runpodCiPreflight(cfg: Json, httpService: HttpHostServices, kind: string, region: string) Json {
+    if kind != "container" {
+        return Json {
+            ok: false,
+            result: null,
+            error: "Runpod runs CI jobs of kind `container` (a pod), not `" + kind + "`."
+        }
+    }
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    readRes := runpodGet(cfg, httpService, "/v2/pods", Json { limit: 1 })
+    if !readRes.flag("ok") {
+        st := readRes.num("status")
+        if st == 401 || st == 403 {
+            missing.push(permRead())
+        } else {
+            problems.push("Runpod refused a read: " + readRes.text("error"))
+        }
+    }
+
+    writeRes := runpodDelete(cfg, httpService, "/v2/pods/" + pathEncode("iwci-preflight-0"))
+    if !writeRes.flag("ok") {
+        st := writeRes.num("status")
+        if st == 401 || st == 403 {
+            missing.push(permWrite())
+        }
+    }
+
+    if region != "" {
+        dcRes := runpodGet(cfg, httpService, "/v2/catalog/datacenters", Json {})
+        if dcRes.flag("ok") {
+            dcs := dcRes.get("body").rows("dataCenters")
+            if dcRes.get("body").get("dataCenters").kind() == "array" {
+                var found = false
+                for d in dcs {
+                    if d.text("id") == region { found = true }
+                }
+                if !found {
+                    problems.push(
+                        "Runpod has no data center `" + region + "`. Name one such as US-TX-3, US-KS-2 or EU-RO-1, or leave `cloud.region` out to let Runpod choose."
+                    )
+                }
+            }
+        }
+    }
+
+    var res = Json {
+        ok: missing.length == 0 && problems.length == 0,
+        missing,
+        problems
+    }
+    if region != "" {
+        res = res.set("region", jsonValue(region))
+    }
+    return Json { ok: true, result: res, error: "" }
+}
+
+export func runpodCiStart(cfg: Json, httpService: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "container" {
+        return Json {
+            ok: false,
+            handle: null,
+            error: "Runpod runs CI jobs of kind `container` (a pod), not `" + kind + "`."
+        }
+    }
+
+    podsRes := runpodListAll(cfg, httpService, "/v2/pods", "pods")
+    if !podsRes.flag("ok") {
+        return Json { ok: false, handle: null, error: podsRes.text("error") }
+    }
+    targetName := machineName(spec)
+    tags := spec.get("tags")
+    hasJob := tags.kind() == "object" && tags.get(ciJobTag()).exists()
+    jobVal := hasJob ? tags.text(ciJobTag()) : ""
+
+    for p in podsRes.rows("items") {
+        if p.text("name") == targetName && p.text("status") != "TERMINATED" {
+            podTags := tagsOfPod(p)
+            if !hasJob || (podTags.kind() == "object" && podTags.text(ciJobTag()) == jobVal) {
+                return Json { ok: true, handle: handleOf(p, spec.text("region")), error: "" }
+            }
+        }
+    }
+
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    cpuCheck := parseCpuMachine(machine)
+    needCatalog := spec.text("gpu") != "" || !cpuCheck.flag("matched")
+    var gpus: Json[] = []
+    if needCatalog {
+        catRes := runpodGet(cfg, httpService, "/v2/catalog/gpus", Json {})
+        if !catRes.flag("ok") {
+            return Json { ok: false, handle: null, error: catRes.text("error") }
+        }
+        gpus = catRes.get("body").rows("gpus")
+    }
+
+    bodyRes := podBody(spec, gpus)
+    if !bodyRes.flag("ok") {
+        return Json { ok: false, handle: null, error: bodyRes.text("error") }
+    }
+    createRes := runpodPost(cfg, httpService, "/v2/pods", bodyRes.get("body"))
+    if !createRes.flag("ok") {
+        return Json { ok: false, handle: null, error: createRes.text("error") }
+    }
+    podCheck := createdPod(createRes.get("body"))
+    if !podCheck.flag("ok") {
+        return Json { ok: false, handle: null, error: podCheck.text("error") }
+    }
+    pod := podCheck.get("pod")
+    if pod.kind() != "object" || pod.text("id") == "" {
+        return Json { ok: false, handle: null, error: "Runpod created no pod" }
+    }
+    return Json { ok: true, handle: handleOf(pod, spec.text("region")), error: "" }
+}
+
+export func runpodCiStatus(cfg: Json, httpService: HttpHostServices, handle: Json) Json {
+    res := runpodGet(cfg, httpService, "/v2/pods/" + pathEncode(handle.text("id")), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" }, error: "" }
+        }
+        return Json { ok: false, status: null, error: res.text("error") }
+    }
+    pod := res.get("body")
+    if pod.kind() != "object" {
+        return Json { ok: true, status: Json { state: "gone" }, error: "" }
+    }
+    st := pod.text("status")
+    state := st == "PROVISIONING" || st == "STARTING" ? "starting" :
+        (st == "RUNNING" ? "running" : (st == "TERMINATED" ? "gone" : "stopped"))
+    return Json { ok: true, status: Json { state, detail: st }, error: "" }
+}
+
+export func runpodCiTeardown(cfg: Json, httpService: HttpHostServices, handle: Json) Json {
+    res := runpodDelete(cfg, httpService, "/v2/pods/" + pathEncode(handle.text("id")))
+    if !res.flag("ok") && res.num("status") != 404 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func runpodCiListTagged(cfg: Json, httpService: HttpHostServices, tagKey: string) Json {
+    podsRes := runpodListAll(cfg, httpService, "/v2/pods", "pods")
+    if !podsRes.flag("ok") {
+        return Json { ok: false, items: [], error: podsRes.text("error") }
+    }
+    var out: Json[] = []
+    for pod in podsRes.rows("items") {
+        if pod.text("status") == "TERMINATED" { continue }
+        tags := tagsOfPod(pod)
+        if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+        st := pod.text("status")
+        live := st == "PROVISIONING" || st == "STARTING" || st == "RUNNING"
+        var entry = Json {
+            handle: handleOf(pod, ""),
+            tags,
+            live
+        }
+        if pod.text("createdAt") != "" {
+            entry = entry.set("createdAt", jsonValue(pod.text("createdAt")))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out, error: "" }
+}

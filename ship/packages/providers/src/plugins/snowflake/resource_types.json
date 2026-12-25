@@ -1,0 +1,1130 @@
+[
+  {
+    "id": "snowflake-account",
+    "description": "The connected Snowflake account. Shows spend by service, the remaining capacity balance when the role can see organization usage, credits by warehouse, cost attributed to query tags, users, roles and warehouses, and warehouse recommendations.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountLocator",
+        "label": "Account Locator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "currentRole",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentWarehouse",
+        "label": "Warehouse",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "costBasis",
+        "label": "Cost Basis",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Month-to-Date Cost",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountUrl",
+        "label": "Account URL",
+        "sensitive": false
+      },
+      {
+        "key": "accountLocator",
+        "label": "Account Locator",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-warehouse",
+    "description": "A virtual warehouse: the compute Snowflake bills credits for while it runs. Suspend, resume, resize, change auto-suspend, assign a resource monitor, chart credits and query load, and run SQL on it.",
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "state",
+      "runningValues": ["STARTED", "RESIZING", "RESUMING"],
+      "stoppedValues": ["SUSPENDED", "SUSPENDING"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "autoSuspendNever",
+          "when": "equals",
+          "value": "true"
+        },
+        {
+          "fieldKey": "state",
+          "when": "equals",
+          "value": "STARTED"
+        }
+      ],
+      "reason": "Running with auto-suspend turned off, so it bills credits for every idle second until someone suspends it."
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "server",
+    "displayName": "Warehouse",
+    "pluralDisplayName": "Warehouses",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "X-Small",
+          "Small",
+          "Medium",
+          "Large",
+          "X-Large",
+          "2X-Large",
+          "3X-Large",
+          "4X-Large",
+          "5X-Large",
+          "6X-Large"
+        ],
+        "description": "Each size up doubles the credits per hour (X-Small is 1 credit an hour) and roughly the compute."
+      },
+      {
+        "key": "autoSuspend",
+        "label": "Auto-Suspend (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds of inactivity before the warehouse suspends. 0 means it never suspends. Snowflake bills at least 60 seconds every time a warehouse resumes, so 60 to 300 seconds suits most workloads."
+      },
+      {
+        "key": "autoResume",
+        "label": "Auto-Resume",
+        "kind": "boolean",
+        "required": false,
+        "description": "Resume automatically when a query arrives."
+      },
+      {
+        "key": "minClusterCount",
+        "label": "Min Clusters",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "maxClusterCount",
+        "label": "Max Clusters",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Above 1 makes this a multi-cluster warehouse (Enterprise edition and up)."
+      },
+      {
+        "key": "scalingPolicy",
+        "label": "Scaling Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["STANDARD", "ECONOMY"],
+        "description": "STANDARD starts clusters as soon as queries queue; ECONOMY waits until a new cluster would be kept busy for six minutes."
+      },
+      {
+        "key": "queryAcceleration",
+        "label": "Query Acceleration",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceMonitor",
+        "label": "Resource Monitor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "running",
+        "label": "Running Queries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queued",
+        "label": "Queued Queries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startedClusters",
+        "label": "Started Clusters",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "generation",
+        "label": "Generation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "credits30d",
+        "label": "Credits (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoSuspendNever",
+        "label": "Never Auto-Suspends",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resumedOn",
+        "label": "Last Resumed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Warehouse Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-database",
+    "description": "A Snowflake database. Shows its storage, Time Travel retention and schemas; change the retention or comment, chart storage, and run SQL in it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "database",
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "retentionTime",
+        "label": "Time Travel Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "Days of Time Travel kept for tables in this database. Longer retention stores more data (0 to 1 on Standard edition, up to 90 on Enterprise)."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "origin",
+        "label": "Origin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageBytes",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "failsafeBytes",
+        "label": "Fail-safe (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-schema",
+    "parentTypeId": "snowflake-database",
+    "description": "A schema in a Snowflake database. Change its retention or comment, or run SQL in it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsRestQuery": true,
+    "iconKey": "folder",
+    "displayName": "Schema",
+    "pluralDisplayName": "Schemas",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "retentionTime",
+        "label": "Time Travel Retention (days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managedAccess",
+        "label": "Managed Access",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "transient",
+        "label": "Transient",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-resource-monitor",
+    "description": "A credit quota on warehouses or the whole account, with notify and suspend thresholds. Create one, change the quota and thresholds, and assign it to warehouses.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Resource Monitor",
+    "pluralDisplayName": "Resource Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "creditQuota",
+        "label": "Credit Quota",
+        "kind": "number",
+        "required": false,
+        "description": "Credits allowed per interval. Empty means no quota (notifications only)."
+      },
+      {
+        "key": "frequency",
+        "label": "Resets",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["MONTHLY", "WEEKLY", "DAILY", "YEARLY", "NEVER"]
+      },
+      {
+        "key": "notifyAt",
+        "label": "Notify At (%)",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated percentages of the quota that send an email, e.g. 75,90."
+      },
+      {
+        "key": "suspendAt",
+        "label": "Suspend At (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Suspend the warehouses once running queries finish."
+      },
+      {
+        "key": "suspendImmediatelyAt",
+        "label": "Suspend Immediately At (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Suspend the warehouses and cancel running queries."
+      },
+      {
+        "key": "usedCredits",
+        "label": "Used Credits",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "remainingCredits",
+        "label": "Remaining Credits",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "level",
+        "label": "Level",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warehouses",
+        "label": "Warehouses",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startTime",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endTime",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Monitor Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-user",
+    "description": "A Snowflake user. Shows how it signs in (password, key pair, MFA), its defaults and last login; change the defaults, or disable and re-enable it.",
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastSuccessLogin",
+      "createdKey": "createdOn",
+      "adminIndicatorKey": "defaultRole",
+      "adminValues": ["ACCOUNTADMIN", "SECURITYADMIN", "ORGADMIN", "GLOBALORGADMIN"],
+      "mfaKey": "hasMfa",
+      "revokeActionId": "disable"
+    },
+    "supportsUpdate": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "defaultRole",
+        "label": "Default Role",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultWarehouse",
+        "label": "Default Warehouse",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "loginName",
+        "label": "Login Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasPassword",
+        "label": "Has Password",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasRsaPublicKey",
+        "label": "Has Key Pair",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasMfa",
+        "label": "MFA",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSuccessLogin",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "loginName",
+        "label": "Login Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-role",
+    "description": "An account role, with how many users and roles it is granted to and how many roles it inherits. Create, comment or drop roles.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Role",
+    "pluralDisplayName": "Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "assignedToUsers",
+        "label": "Users",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grantedToRoles",
+        "label": "Granted to Roles",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grantedRoles",
+        "label": "Inherited Roles",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Role Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-task",
+    "description": "A scheduled or triggered task. Suspend, resume or run it now, and change its schedule.",
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "state",
+      "runningValues": ["started"],
+      "stoppedValues": ["suspended"]
+    },
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "clock",
+    "displayName": "Task",
+    "pluralDisplayName": "Tasks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "schedule": "cron",
+        "description": "e.g. 60 MINUTE or USING CRON 0 9 * * * UTC. Empty for child tasks."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "warehouse",
+        "label": "Warehouse",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "predecessors",
+        "label": "Runs After",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "condition",
+        "label": "Condition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "definition",
+        "label": "Definition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSuspendedReason",
+        "label": "Last Suspended Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-pipe",
+    "description": "A Snowpipe that loads files from a stage as they arrive. Shows its execution state and pending files; pause, resume or refresh it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "pipeline",
+    "displayName": "Pipe",
+    "pluralDisplayName": "Pipes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "executionState",
+        "label": "Execution State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingFileCount",
+        "label": "Pending Files",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastIngested",
+        "label": "Last Ingested",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "definition",
+        "label": "Definition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notificationChannel",
+        "label": "Notification Channel",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "integration",
+        "label": "Integration",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pattern",
+        "label": "Pattern",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "invalidReason",
+        "label": "Invalid Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snowflake-dynamic-table",
+    "description": "A dynamic table that Snowflake keeps refreshed from its query. Change the target lag, suspend, resume or refresh it now.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "table",
+    "displayName": "Dynamic Table",
+    "pluralDisplayName": "Dynamic Tables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "targetLag",
+        "label": "Target Lag",
+        "kind": "string",
+        "required": false,
+        "description": "How stale the table may get, e.g. 5 minutes, 1 hour, or DOWNSTREAM."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schedulingState",
+        "label": "Scheduling State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "refreshMode",
+        "label": "Refresh Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warehouse",
+        "label": "Warehouse",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rows",
+        "label": "Rows",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytes",
+        "label": "Bytes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "dataTimestamp",
+        "label": "Data As Of",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "schema",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdOn",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

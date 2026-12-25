@@ -1,0 +1,96 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { encodeUrlComponent } from "std/url"
+import { startsWith } from "std/str"
+import { PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+
+export func listObjects(client: PluginClient, bucket: string, prefix: Json) Json {
+    if client.listStorageObjects == null { return jsonValue(null) }
+    found := replyJson(client.listStorageObjects(bucket, prefix))
+    if found.kind() != "array" { return jsonValue(null) }
+    var objects: Json[] = []
+    for item in found.list() {
+        objects.push(Json { key: item.get("key"), name: item.get("name"), size: item.get("size"),
+            lastModified: item.get("lastModified"), isDirectory: item.get("isDirectory") })
+    }
+    return jsonValue(objects)
+}
+
+func fetchBytes(url: string, headers: Json, maxRedirects: number) Json {
+    var current = url
+    var hops = 0
+    for hops <= maxRedirects {
+        res := fetchOnce(Json { url: current, method: "GET", headers, maxBytes: 524288, timeoutMs: 60000 })
+        if !res.present() { return jsonValue(null) }
+        status := res.num("status")
+        if status >= 300 && status < 400 && hops < maxRedirects {
+            loc := res.get("headers").text("location")
+            if loc == "" { return jsonValue(null) }
+            current = loc
+            headers = Json {}
+            hops = hops + 1
+            continue
+        }
+        if status != 200 { return jsonValue(null) }
+        bytes := fromBase64(res.text("bodyBase64"))
+        if !bytes.present() { return jsonValue(null) }
+        return Json { base64: bytes.base64(), text: bytes.text() }
+    }
+    return jsonValue(null)
+}
+
+func downloadGcp(bucket: string, key: string, token: string) Json {
+    url := "https://storage.googleapis.com/storage/v1/b/" + encodeUrlComponent(bucket) + "/o/" + encodeUrlComponent(key) + "?alt=media"
+    return fetchBytes(url, Json { Authorization: "Bearer " + token }, 0)
+}
+
+func uploadthingApiKey(token: string) string {
+    if !startsWith(token, "{") { return token }
+    parsed := readJson(token)
+    if parsed.exists() && parsed.get("apiKey").kind() == "string" {
+        return parsed.text("apiKey")
+    }
+    return token
+}
+
+func downloadUploadthing(key: string, token: string) Json {
+    apiKey := uploadthingApiKey(token)
+    if apiKey == "" { return jsonValue(null) }
+    body := Json { fileKey: key }.encode()
+    grant := fetchOnce(Json {
+        url: "https://api.uploadthing.com/v6/requestFileAccess",
+        method: "POST",
+        headers: Json { "Content-Type": "application/json", "x-uploadthing-api-key": apiKey },
+        bodyBase64: utf8(body).base64(),
+        maxBytes: 65536,
+        timeoutMs: 60000
+    })
+    if !grant.present() || grant.num("status") < 200 || grant.num("status") >= 300 { return jsonValue(null) }
+    grantBytes := fromBase64(grant.text("bodyBase64"))
+    if !grantBytes.present() { return jsonValue(null) }
+    parsed := readJson(grantBytes.text())
+    href := parsed.text("ufsUrl")
+    if href == "" { href = parsed.text("url") }
+    if href == "" { return jsonValue(null) }
+    return fetchBytes(href, Json {}, 5)
+}
+
+export func readObject(plugin: string, client: PluginClient, bucket: string, key: string) Json {
+    failed := jsonValue(null)
+    if plugin != "gcp" && plugin != "uploadthing" { return failed }
+    objects := listObjects(client,bucket,jsonValue(key))
+    var found = false
+    for item in objects.list() {
+        if item.text("key") == key && !item.flag("isDirectory") && item.get("size").kind() == "number" && item.num("size") >= 0 && item.num("size") <= 524288 {
+            found = true
+        }
+    }
+    if !found { return failed }
+    if client.getStorageAccessToken == null { return failed }
+    token := replyJson(client.getStorageAccessToken())
+    if !token.present() { return failed }
+    tok := token.asText()
+    if plugin == "gcp" { return downloadGcp(bucket, key, tok) }
+    return downloadUploadthing(key, tok)
+}

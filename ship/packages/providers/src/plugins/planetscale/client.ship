@@ -1,0 +1,1757 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, indexOf, substring, len, startsWith, toUpper, replace } from "std/str"
+import { floor, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { planetscaleApi, planetscaleAuthorization } from "./oauth"
+import { fetchPlanetScaleCostData } from "./cost_data"
+import { fetchBranchMetrics } from "./metrics"
+import { fetchInsightsLog } from "./insights_log"
+import { psRegionsTable, engineLabel, databaseStatus, renderPlanetScaleDetail, renderPlanetScaleSidebar } from "./render"
+
+func webhookEvents() string[] {
+    return [
+        "branch.ready",
+        "branch.anomaly",
+        "branch.out_of_memory",
+        "branch.primary_promoted",
+        "branch.primary_switchover_imminent",
+        "branch.schema_recommendation",
+        "branch.sleeping",
+        "branch.start_maintenance",
+        "backup.failed",
+        "backup.succeeded",
+        "cluster.storage",
+        "database.access_request",
+        "deploy_request.opened",
+        "deploy_request.queued",
+        "deploy_request.in_progress",
+        "deploy_request.pending_cutover",
+        "deploy_request.schema_applied",
+        "deploy_request.errored",
+        "deploy_request.reverted",
+        "deploy_request.closed",
+        "keyspace.storage"
+    ]
+}
+
+func postgresInheritedRoles() Json[] {
+    return [
+        Json { id: "pg_read_all_data", description: "Read every table, view and sequence" },
+        Json { id: "pg_write_all_data", description: "Write every table, view and sequence" },
+        Json { id: "pg_monitor", description: "Read monitoring views and functions" },
+        Json { id: "pg_read_all_settings", description: "Read every configuration setting" },
+        Json { id: "pg_read_all_stats", description: "Read every pg_stat_* view" },
+        Json { id: "pg_stat_scan_tables", description: "Run monitoring functions that lock tables" },
+        Json { id: "pg_signal_backend", description: "Cancel or terminate other sessions" },
+        Json { id: "pg_maintain", description: "VACUUM, ANALYZE, REINDEX and similar on any relation" },
+        Json { id: "pg_checkpoint", description: "Run CHECKPOINT" },
+        Json { id: "pg_create_subscription", description: "Create logical replication subscriptions" },
+        Json { id: "pg_use_reserved_connections", description: "Use reserved connection slots" },
+        Json { id: "postgres", description: "Full administrative access (superuser equivalent)" }
+    ]
+}
+
+func databaseBoolSettings() Json[] {
+    return [
+        Json { fieldKey: "deletionProtected", readKey: "deletion_protected", writeKey: "deletion_protected" },
+        Json { fieldKey: "requireApprovalForDeploy", readKey: "require_approval_for_deploy", writeKey: "require_approval_for_deploy" },
+        Json { fieldKey: "restrictBranchRegion", readKey: "restrict_branch_region", writeKey: "restrict_branch_region" },
+        Json { fieldKey: "productionBranchWebConsole", readKey: "production_branch_web_console", writeKey: "production_branch_web_console" },
+        Json { fieldKey: "insightsRawQueries", readKey: "insights_raw_queries", writeKey: "insights_raw_queries" },
+        Json { fieldKey: "allowDataBranching", readKey: "allow_data_branching", writeKey: "allow_data_branching" },
+        Json { fieldKey: "foreignKeysEnabled", readKey: "foreign_keys_enabled", writeKey: "allow_foreign_key_constraints" },
+        Json { fieldKey: "automaticMigrations", readKey: "automatic_migrations", writeKey: "automatic_migrations" }
+    ]
+}
+
+func databaseStringSettings() Json[] {
+    return [
+        Json { fieldKey: "defaultBranch", readKey: "default_branch", writeKey: "default_branch" },
+        Json { fieldKey: "migrationFramework", readKey: "migration_framework", writeKey: "migration_framework" },
+        Json { fieldKey: "migrationTableName", readKey: "migration_table_name", writeKey: "migration_table_name" }
+    ]
+}
+
+func enc(s: string) string {
+    return encodeUrlComponent(s)
+}
+
+func unwrapObject(val: Json) Json {
+    if val.kind() == "object" {
+        inner := val.get("data")
+        if inner.present() && inner.kind() == "object" {
+            return inner
+        }
+    }
+    return val
+}
+
+func splitList(value: string) string[] {
+    normalized := replace(value, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func parseEventList(value: string) string[] {
+    trimmed := trim(value)
+    if trimmed == "" { return [] }
+    if startsWith(trimmed, "[") {
+        parsed := readJson(trimmed)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitList(trimmed)
+}
+
+func postgresUrl(username: string, password: string, host: string) string {
+    return "postgresql://" + enc(username) + ":" + enc(password) + "@" + host + ":5432/postgres?sslmode=require"
+}
+
+func formatClusterBytes(bytes: number) string {
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var n = bytes
+    var i = 0
+    for n >= 1024 && i < units.length - 1 {
+        n = n / 1024
+        i = i + 1
+    }
+    numStr := floor(n) == n ? ("" + n) : fixed(n, 1)
+    return numStr + " " + units[i]
+}
+
+func clusterSizeField(key: string, engine: string, options: Json[]) Json {
+    var field = Json {
+        key,
+        label: "Cluster Size",
+        kind: "select",
+        required: true,
+        options,
+        showWhen: Json { fieldKey: "kind", fieldValue: engine }
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return field
+}
+
+func safetyField(key: string, label: string) Json {
+    return Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        description: "Block or warn on statements without a WHERE clause.",
+        options: [
+            Json { id: "", label: "Default" },
+            Json { id: "off", label: "Off" },
+            Json { id: "warn", label: "Warn" },
+            Json { id: "on", label: "Block" }
+        ],
+        defaultValue: ""
+    }
+}
+
+func parseBranchId(resourceId: string) Json {
+    ext := externalIdOf(resourceId)
+    slash := indexOf(ext, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse branch resource id." }
+    }
+    dbName := substring(ext, 0, slash)
+    branchName := substring(ext, slash + 1, len(ext))
+    if dbName == "" || branchName == "" {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse branch resource id." }
+    }
+    return Json { ok: true, databaseName: dbName, branchName }
+}
+
+func parsePasswordId(resourceId: string) Json {
+    ext := externalIdOf(resourceId)
+    parts := split(ext, "/")
+    if parts.length < 3 || parts[0] == "" || parts[1] == "" {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse password resource id." }
+    }
+    var rest: string[] = []
+    var i = 2
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    pwId := join(rest, "/")
+    if pwId == "" {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse password resource id." }
+    }
+    return Json { ok: true, databaseName: parts[0], branchName: parts[1], passwordId: pwId }
+}
+
+func parseDatabaseScopedId(resourceId: string) Json {
+    ext := externalIdOf(resourceId)
+    slash := indexOf(ext, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse resource id." }
+    }
+    dbName := substring(ext, 0, slash)
+    id := substring(ext, slash + 1, len(ext))
+    if dbName == "" || id == "" {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse resource id." }
+    }
+    return Json { ok: true, databaseName: dbName, id }
+}
+
+func parseDeployRequestId(resourceId: string) Json {
+    ext := externalIdOf(resourceId)
+    slash := indexOf(ext, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse deploy request resource id." }
+    }
+    dbName := substring(ext, 0, slash)
+    numStr := substring(ext, slash + 1, len(ext))
+    if dbName == "" || numStr == "" {
+        return Json { ok: false, error: "PlanetScale plugin: cannot parse deploy request resource id." }
+    }
+    return Json { ok: true, databaseName: dbName, number: numStr }
+}
+
+func resolveBranchTarget(fields: Json, parentResourceId: string) Json {
+    if parentResourceId != "" {
+        return parseBranchId(parentResourceId)
+    }
+    ref := fields.text("branchRef")
+    slash := indexOf(ref, "/")
+    dbName := slash > 0 ? substring(ref, 0, slash) : fields.text("databaseName")
+    branchName := slash > 0 ? substring(ref, slash + 1, len(ref)) : fields.text("branchName")
+    if dbName == "" || branchName == "" {
+        return Json { ok: false, error: "PlanetScale plugin: a database and branch are required." }
+    }
+    return Json { ok: true, databaseName: dbName, branchName }
+}
+
+func psFetch(cfg: Json, httpService: HttpHostServices, method: string, path: string, body: Json) Json {
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "PlanetScale",
+        url: cfg.text("baseUrl") + path,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+func dbPath(orgName: string, databaseName: string) string {
+    return "/organizations/" + enc(orgName) + "/databases/" + enc(databaseName)
+}
+
+func branchPath(orgName: string, databaseName: string, branchName: string) string {
+    return dbPath(orgName, databaseName) + "/branches/" + enc(branchName)
+}
+
+func toDatabaseResource(db: Json, accountId: string, nowIso: string) Json {
+    name := db.text("name")
+    kind := db.text("kind") != "" ? db.text("kind") : "mysql"
+    regionSlug := db.get("region").kind() == "object" ? db.get("region").text("slug") : ""
+    var fields = Json {
+        name,
+        kind,
+        region: regionSlug,
+        state: db.text("state"),
+        plan: db.text("plan"),
+        branchesCount: db.get("branches_count").kind() == "number" ? db.num("branches_count") : 0,
+        htmlUrl: db.text("html_url"),
+        createdAt: db.text("created_at"),
+        updatedAt: db.text("updated_at"),
+        defaultBranch: db.text("default_branch"),
+        deletionProtected: db.flag("deletion_protected"),
+        requireApprovalForDeploy: db.flag("require_approval_for_deploy"),
+        restrictBranchRegion: db.flag("restrict_branch_region"),
+        productionBranchWebConsole: db.flag("production_branch_web_console"),
+        insightsRawQueries: db.flag("insights_raw_queries"),
+        allowDataBranching: db.flag("allow_data_branching"),
+        foreignKeysEnabled: db.flag("foreign_keys_enabled"),
+        automaticMigrations: db.flag("automatic_migrations"),
+        migrationFramework: db.text("migration_framework"),
+        migrationTableName: db.text("migration_table_name")
+    }
+    if db.get("development_branches_limit").kind() == "number" {
+        fields = fields.set("developmentBranchesLimit", db.get("development_branches_limit"))
+    }
+    return Json {
+        id: accountId + ":ps-database:" + name,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-database",
+        accountId,
+        displayName: name,
+        externalId: name,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func toBranchResource(orgName: string, branch: Json, databaseName: string, accountId: string, nowIso: string) Json {
+    name := branch.text("name")
+    kind := branch.text("kind") != "" ? branch.text("kind") : "mysql"
+    regionSlug := branch.get("region").kind() == "object" ? branch.get("region").text("slug") : ""
+    return Json {
+        id: accountId + ":ps-branch:" + databaseName + "/" + name,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-branch",
+        accountId,
+        displayName: name,
+        externalId: databaseName + "/" + name,
+        parentResourceId: accountId + ":ps-database:" + databaseName,
+        fields: Json {
+            id: branch.text("id"),
+            name,
+            organization: orgName,
+            databaseName,
+            kind,
+            parentBranch: branch.text("parent_branch"),
+            region: regionSlug,
+            clusterName: branch.text("cluster_name"),
+            production: branch.flag("production"),
+            ready: branch.flag("ready"),
+            safeMigrations: branch.flag("safe_migrations"),
+            deletionProtected: branch.flag("deletion_protected"),
+            createdAt: branch.text("created_at")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func toPasswordResource(orgName: string, password: Json, databaseName: string, branchName: string, accountId: string, nowIso: string) Json {
+    pid := password.text("id")
+    var cidrs: string[] = []
+    for c in password.rows("cidrs") {
+        if c.asText() != "" { cidrs.push(c.asText()) }
+    }
+    return Json {
+        id: accountId + ":ps-password:" + databaseName + "/" + branchName + "/" + pid,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-password",
+        accountId,
+        displayName: password.text("name"),
+        externalId: databaseName + "/" + branchName + "/" + pid,
+        parentResourceId: accountId + ":ps-branch:" + databaseName + "/" + branchName,
+        fields: Json {
+            name: password.text("name"),
+            organization: orgName,
+            databaseName,
+            branchName,
+            role: password.text("role"),
+            username: password.text("username"),
+            host: password.text("access_host_url"),
+            expired: password.flag("expired"),
+            replica: password.flag("replica"),
+            renewable: password.flag("renewable"),
+            cidrs: join(cidrs, ", "),
+            createdAt: password.text("created_at"),
+            expiresAt: password.text("expires_at"),
+            lastUsedAt: password.text("last_used_at")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func toRoleResource(orgName: string, role: Json, databaseName: string, branchName: string, accountId: string, nowIso: string) Json {
+    rid := role.text("id")
+    var inherited: string[] = []
+    for r in role.rows("inherited_roles") {
+        if r.asText() != "" { inherited.push(r.asText()) }
+    }
+    qss := role.get("query_safety_settings")
+    display := role.text("name") != "" ? role.text("name") :
+        role.text("username") != "" ? role.text("username") :
+        rid
+    createdAt := role.text("created_at") != "" ? role.text("created_at") : nowIso
+    return Json {
+        id: accountId + ":ps-role:" + databaseName + "/" + branchName + "/" + rid,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-role",
+        accountId,
+        displayName: display,
+        externalId: databaseName + "/" + branchName + "/" + rid,
+        parentResourceId: accountId + ":ps-branch:" + databaseName + "/" + branchName,
+        fields: Json {
+            id: rid,
+            name: role.text("name"),
+            organization: orgName,
+            databaseName,
+            branchName,
+            username: role.text("username"),
+            host: role.text("access_host_url"),
+            inheritedRoles: join(inherited, ", "),
+            superuser: includes(inherited, "postgres"),
+            "default": role.flag("default"),
+            expired: role.flag("expired"),
+            requireWhereOnDelete: qss.kind() == "object" ? qss.text("require_where_on_delete") : "",
+            requireWhereOnUpdate: qss.kind() == "object" ? qss.text("require_where_on_update") : "",
+            createdAt: role.text("created_at"),
+            expiresAt: role.text("expires_at")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt,
+        updatedAt: nowIso
+    }
+}
+
+func toDeployRequestResource(request: Json, databaseName: string, accountId: string, nowIso: string) Json {
+    num := request.num("number")
+    state := request.text("deployed_at") != "" ? "deployed" :
+        (request.text("closed_at") != "" || request.text("state") == "closed") ? "closed" :
+        "open"
+    dep := request.get("deployment")
+    depState := request.text("deployment_state") != "" ? request.text("deployment_state") :
+        (dep.kind() == "object" ? dep.text("state") : "")
+    var opCount = 0
+    if dep.kind() == "object" {
+        if dep.get("deploy_operation_summaries").kind() == "array" {
+            opCount = dep.rows("deploy_operation_summaries").length
+        } else if dep.get("deploy_operations").kind() == "array" {
+            opCount = dep.rows("deploy_operations").length
+        }
+    }
+    branch := request.text("branch")
+    intoBranch := request.text("into_branch")
+    return Json {
+        id: accountId + ":ps-deploy-request:" + databaseName + "/" + num,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-deploy-request",
+        accountId,
+        displayName: "#" + num + " " + branch + " -> " + intoBranch,
+        externalId: databaseName + "/" + num,
+        parentResourceId: accountId + ":ps-database:" + databaseName,
+        fields: Json {
+            number: num,
+            databaseName,
+            branch,
+            intoBranch,
+            approved: request.flag("approved"),
+            state,
+            deploymentState: depState,
+            notes: request.text("notes"),
+            deployable: dep.kind() == "object" ? dep.flag("deployable") : false,
+            htmlUrl: request.text("html_url"),
+            createdAt: request.text("created_at"),
+            updatedAt: request.text("updated_at"),
+            deployedAt: request.text("deployed_at"),
+            closedAt: request.text("closed_at"),
+            deploymentStartedAt: dep.kind() == "object" ? dep.text("started_at") : "",
+            deploymentFinishedAt: dep.kind() == "object" ? dep.text("finished_at") : "",
+            deployOperationCount: opCount
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func toBackupResource(backup: Json, databaseName: string, branchName: string, accountId: string, nowIso: string) Json {
+    bid := backup.text("id")
+    pol := backup.get("backup_policy")
+    polName := pol.kind() == "object" ? (pol.text("display_name") != "" ? pol.text("display_name") : pol.text("name")) : ""
+    return Json {
+        id: accountId + ":ps-backup:" + databaseName + "/" + branchName + "/" + bid,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-backup",
+        accountId,
+        displayName: backup.text("name"),
+        externalId: databaseName + "/" + branchName + "/" + bid,
+        parentResourceId: accountId + ":ps-branch:" + databaseName + "/" + branchName,
+        fields: Json {
+            id: bid,
+            name: backup.text("name"),
+            databaseName,
+            branchName,
+            state: backup.text("state"),
+            size: backup.get("size").kind() == "number" ? backup.num("size") : 0,
+            protected: backup.flag("protected"),
+            required: backup.flag("required"),
+            policyName: polName,
+            createdAt: backup.text("created_at"),
+            startedAt: backup.text("started_at"),
+            completedAt: backup.text("completed_at"),
+            expiresAt: backup.text("expires_at")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func toWebhookResource(hook: Json, databaseName: string, accountId: string) Json {
+    nowIso := isoFromMillis(now())
+    hid := hook.text("id")
+    var events: string[] = []
+    for ev in hook.rows("events") {
+        if ev.asText() != "" { events.push(ev.asText()) }
+    }
+    enabledVal := hook.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+    var fields = Json {
+        url: hook.text("url"),
+        databaseName,
+        events: join(events, ", "),
+        enabled,
+        authorizationHeaderConfigured: hook.flag("authorization_header_configured"),
+        lastSentAt: hook.text("last_sent_at"),
+        createdAt: hook.text("created_at")
+    }
+    if hook.get("last_sent_success").kind() == "boolean" {
+        fields = fields.set("lastSentSuccess", hook.get("last_sent_success"))
+    }
+    createdAt := hook.text("created_at") != "" ? hook.text("created_at") : nowIso
+    return Json {
+        id: accountId + ":ps-webhook:" + databaseName + "/" + hid,
+        pluginId: "planetscale",
+        resourceTypeId: "ps-webhook",
+        accountId,
+        displayName: hook.text("url"),
+        externalId: databaseName + "/" + hid,
+        parentResourceId: accountId + ":ps-database:" + databaseName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt,
+        updatedAt: nowIso
+    }
+}
+
+export func createPlanetScaleClient(creds: Json, services: HostServices) PluginClient | null {
+    authRes := planetscaleAuthorization(creds)
+    if !authRes.flag("ok") {
+        return null
+    }
+    orgName := creds.text("organizationName")
+    if orgName == "" {
+        return null
+    }
+    caCert := creds.text("caCert")
+    httpService := httpOf(services)
+    cfg := Json {
+        baseUrl: planetscaleApi(),
+        headers: Json {
+            Authorization: authRes.text("header"),
+            Accept: "application/json"
+        },
+        caCert
+    }
+
+    fetchDatabases := () => {
+        res := psFetch(cfg, httpService, "GET", "/organizations/" + enc(orgName) + "/databases", jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error"), items: [] } }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("data") : []
+        return Json { ok: true, items }
+    }
+
+    fetchBranches := (databaseName: string) => {
+        res := psFetch(cfg, httpService, "GET", dbPath(orgName, databaseName) + "/branches", jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error"), items: [] } }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("data") : []
+        return Json { ok: true, items }
+    }
+
+    listAllBranches := (accountId: string) => {
+        dbRes := fetchDatabases()
+        if !dbRes.flag("ok") { return Json { ok: false, error: dbRes.text("error"), items: [] } }
+        nowIso := isoFromMillis(now())
+        var out: Json[] = []
+        for db in dbRes.rows("items") {
+            dbName := db.text("name")
+            dbKind := db.text("kind") != "" ? db.text("kind") : "mysql"
+            bRes := fetchBranches(dbName)
+            if !bRes.flag("ok") { return Json { ok: false, error: bRes.text("error"), items: [] } }
+            for b in bRes.rows("items") {
+                bWithKind := b.text("kind") != "" ? b : b.set("kind", jsonValue(dbKind))
+                out.push(toBranchResource(orgName, bWithKind, dbName, accountId, nowIso))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "ps-database" {
+            dbRes := fetchDatabases()
+            if !dbRes.flag("ok") { return Json { ok: false, error: dbRes.text("error"), items: [] } }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for db in dbRes.rows("items") {
+                out.push(toDatabaseResource(db, accountId, nowIso))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "ps-branch" {
+            return listAllBranches(accountId)
+        }
+
+        if typeId == "ps-password" {
+            brRes := listAllBranches(accountId)
+            if !brRes.flag("ok") { return brRes }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for branch in brRes.rows("items") {
+                f := branch.get("fields")
+                kind := f.text("kind") != "" ? f.text("kind") : "mysql"
+                if kind != "mysql" { continue }
+                dbName := f.text("databaseName")
+                bName := f.text("name")
+                pwRes := psFetch(cfg, httpService, "GET", branchPath(orgName, dbName, bName) + "/passwords", jsonValue(null))
+                if !pwRes.flag("ok") { return Json { ok: false, error: pwRes.text("error"), items: [] } }
+                for pw in pwRes.get("body").rows("data") {
+                    out.push(toPasswordResource(orgName, pw, dbName, bName, accountId, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "ps-role" {
+            brRes := listAllBranches(accountId)
+            if !brRes.flag("ok") { return brRes }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for branch in brRes.rows("items") {
+                f := branch.get("fields")
+                if f.text("kind") != "postgresql" { continue }
+                dbName := f.text("databaseName")
+                bName := f.text("name")
+                rRes := psFetch(cfg, httpService, "GET", branchPath(orgName, dbName, bName) + "/roles", jsonValue(null))
+                if !rRes.flag("ok") { return Json { ok: false, error: rRes.text("error"), items: [] } }
+                for role in rRes.get("body").rows("data") {
+                    out.push(toRoleResource(orgName, role, dbName, bName, accountId, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "ps-deploy-request" {
+            dbRes := fetchDatabases()
+            if !dbRes.flag("ok") { return Json { ok: false, error: dbRes.text("error"), items: [] } }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for db in dbRes.rows("items") {
+                dbName := db.text("name")
+                drRes := psFetch(cfg, httpService, "GET", dbPath(orgName, dbName) + "/deploy-requests", jsonValue(null))
+                if !drRes.flag("ok") { return Json { ok: false, error: drRes.text("error"), items: [] } }
+                for req in drRes.get("body").rows("data") {
+                    out.push(toDeployRequestResource(req, dbName, accountId, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "ps-backup" {
+            brRes := listAllBranches(accountId)
+            if !brRes.flag("ok") { return brRes }
+            nowIso := isoFromMillis(now())
+            var out: Json[] = []
+            for branch in brRes.rows("items") {
+                f := branch.get("fields")
+                dbName := f.text("databaseName")
+                bName := f.text("name")
+                bkRes := psFetch(cfg, httpService, "GET", branchPath(orgName, dbName, bName) + "/backups", jsonValue(null))
+                if !bkRes.flag("ok") { return Json { ok: false, error: bkRes.text("error"), items: [] } }
+                for bk in bkRes.get("body").rows("data") {
+                    out.push(toBackupResource(bk, dbName, bName, accountId, nowIso))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "ps-webhook" {
+            dbRes := fetchDatabases()
+            if !dbRes.flag("ok") { return Json { ok: false, error: dbRes.text("error"), items: [] } }
+            var out: Json[] = []
+            for db in dbRes.rows("items") {
+                dbName := db.text("name")
+                whRes := psFetch(cfg, httpService, "GET", dbPath(orgName, dbName) + "/webhooks", jsonValue(null))
+                if !whRes.flag("ok") { return Json { ok: false, error: whRes.text("error"), items: [] } }
+                for hook in whRes.get("body").rows("data") {
+                    out.push(toWebhookResource(hook, dbName, accountId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        return Json { ok: false, error: "PlanetScale plugin: unknown resource type \"" + typeId + "\"", items: [] }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        listed := listResourcesImpl(typeId, accountId)
+        if !listed.flag("ok") { return Json { ok: false, error: listed.text("error") } }
+        for r in listed.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "PlanetScale plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    fetchRegionOptions := () => {
+        tbl := psRegionsTable()
+        res := psFetch(cfg, httpService, "GET", "/organizations/" + enc(orgName) + "/regions?per_page=100", jsonValue(null))
+        if res.flag("ok") && res.get("body").kind() == "object" {
+            var regions: Json[] = []
+            for r in res.get("body").rows("data") {
+                if r.get("enabled").kind() == "boolean" && !r.flag("enabled") { continue }
+                slug := r.text("slug")
+                var engines: string[] = []
+                if !(r.get("mysql_supported").kind() == "boolean" && !r.flag("mysql_supported")) {
+                    engines.push("mysql")
+                }
+                if r.flag("postgresql_supported") {
+                    engines.push("postgresql")
+                }
+                fallback := tbl.get(slug)
+                loc := r.text("location") != "" ? r.text("location") :
+                    r.text("display_name") != "" ? r.text("display_name") :
+                    (fallback.kind() == "object" ? fallback.text("location") : slug)
+                var opt = Json {
+                    id: slug,
+                    label: slug,
+                    location: loc,
+                    availableFor: engines
+                }
+                if fallback.kind() == "object" && fallback.text("flag") != "" {
+                    opt = opt.set("flag", jsonValue(fallback.text("flag")))
+                }
+                regions.push(opt)
+            }
+            if regions.length > 0 { return regions }
+        }
+        var out: Json[] = []
+        for id in tbl.keys() {
+            info := tbl.get(id)
+            out.push(Json {
+                id,
+                label: id,
+                location: info.text("location"),
+                flag: info.text("flag")
+            })
+        }
+        return out
+    }
+
+    fetchClusterSizeOptions := (engine: string) => {
+        var out: Json[] = []
+        res := psFetch(cfg, httpService, "GET", "/organizations/" + enc(orgName) + "/cluster-size-skus?engine=" + engine, jsonValue(null))
+        if !res.flag("ok") { return out }
+        body := res.get("body")
+        rawList := body.kind() == "array" ? body.list() : (body.kind() == "object" ? body.rows("data") : [])
+        var enabled: Json[] = []
+        for sku in rawList {
+            if sku.get("enabled").kind() == "boolean" && !sku.flag("enabled") { continue }
+            enabled.push(sku)
+        }
+        ordered := sorted(enabled, (a: Json, b: Json) => a.num("sort_order") - b.num("sort_order"))
+        for sku in ordered {
+            var parts: string[] = []
+            cpuVal := sku.get("cpu")
+            if cpuVal.present() && cpuVal.asText() != "" {
+                parts.push(cpuVal.asText() + " vCPU")
+            }
+            if sku.get("ram").kind() == "number" && sku.num("ram") > 0 {
+                parts.push(formatClusterBytes(sku.num("ram")))
+            }
+            if sku.flag("development") && !sku.flag("production") {
+                parts.push("development only")
+            }
+            skuName := sku.text("name")
+            var opt = Json {
+                id: skuName,
+                label: sku.text("display_name") != "" ? sku.text("display_name") : skuName
+            }
+            if parts.length > 0 {
+                opt = opt.set("description", jsonValue(join(parts, " · ")))
+            }
+            out.push(opt)
+        }
+        return out
+    }
+
+    branchPickerFields := (engine: string) => {
+        dbRes := fetchDatabases()
+        if !dbRes.flag("ok") { return Json { ok: false, error: dbRes.text("error"), fields: [] } }
+        var options: Json[] = []
+        for db in dbRes.rows("items") {
+            dbKind := db.text("kind") != "" ? db.text("kind") : "mysql"
+            if engine != "" && dbKind != engine { continue }
+            dbName := db.text("name")
+            bRes := fetchBranches(dbName)
+            if !bRes.flag("ok") { return Json { ok: false, error: bRes.text("error"), fields: [] } }
+            for b in bRes.rows("items") {
+                bName := b.text("name")
+                var opt = Json {
+                    id: dbName + "/" + bName,
+                    label: dbName + " / " + bName
+                }
+                if b.flag("production") {
+                    opt = opt.set("description", jsonValue("production"))
+                }
+                options.push(opt)
+            }
+        }
+        var field = Json {
+            key: "branchRef",
+            label: "Branch",
+            kind: "select",
+            required: true,
+            options
+        }
+        if options.length > 0 {
+            field = field.set("defaultValue", jsonValue(options[0].text("id")))
+        }
+        return Json { ok: true, fields: [field] }
+    }
+
+    renewPasswordImpl := (resourceId: string, accountId: string) => {
+        parsed := parsePasswordId(resourceId)
+        if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+        dbName := parsed.text("databaseName")
+        bName := parsed.text("branchName")
+        pwId := parsed.text("passwordId")
+        res := psFetch(cfg, httpService, "POST", branchPath(orgName, dbName, bName) + "/passwords/" + enc(pwId) + "/renew", jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return Json {
+            ok: true,
+            resource: toPasswordResource(orgName, unwrapObject(res.get("body")), dbName, bName, accountId, isoFromMillis(now()))
+        }
+    }
+
+    invokeActionImpl := (typeId: string, resourceId: string, actionId: string, accountId: string) => {
+        if typeId == "ps-branch" {
+            parsed := parseBranchId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            path := branchPath(orgName, parsed.text("databaseName"), parsed.text("branchName"))
+            if actionId == "promote" {
+                res := psFetch(cfg, httpService, "POST", path + "/promote", jsonValue(null))
+                return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+            }
+            if actionId == "demote" {
+                res := psFetch(cfg, httpService, "POST", path + "/demote", jsonValue(null))
+                return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+            }
+            if actionId == "enable-safe-migrations" {
+                res := psFetch(cfg, httpService, "POST", path + "/safe-migrations", jsonValue(null))
+                return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+            }
+            if actionId == "disable-safe-migrations" {
+                res := psFetch(cfg, httpService, "DELETE", path + "/safe-migrations", jsonValue(null))
+                return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+            }
+        }
+
+        if typeId == "ps-deploy-request" {
+            parsed := parseDeployRequestId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            path := dbPath(orgName, parsed.text("databaseName")) + "/deploy-requests/" + enc(parsed.text("number"))
+            var suffix = ""
+            if actionId == "deploy" { suffix = "deploy" }
+            if actionId == "apply" { suffix = "apply-deploy" }
+            if actionId == "cancel" { suffix = "cancel" }
+            if actionId == "skip-revert" { suffix = "skip-revert" }
+            if actionId == "revert" { suffix = "revert" }
+            if suffix != "" {
+                res := psFetch(cfg, httpService, "POST", path + "/" + suffix, jsonValue(null))
+                return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+            }
+            if actionId == "close" {
+                res := psFetch(cfg, httpService, "PATCH", path, Json { state: "closed" })
+                return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+            }
+        }
+
+        if typeId == "ps-password" && actionId == "renew" {
+            res := renewPasswordImpl(resourceId, accountId)
+            return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+        }
+
+        if typeId == "ps-role" && (actionId == "renew" || actionId == "reset-password") {
+            parsed := parsePasswordId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            suffix := actionId == "renew" ? "renew" : "reset"
+            res := psFetch(cfg, httpService, "POST", branchPath(orgName, parsed.text("databaseName"), parsed.text("branchName")) + "/roles/" + enc(parsed.text("passwordId")) + "/" + suffix, jsonValue(null))
+            return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+        }
+
+        if typeId == "ps-webhook" && actionId == "test" {
+            parsed := parseDatabaseScopedId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, error: parsed.text("error") } }
+            res := psFetch(cfg, httpService, "POST", dbPath(orgName, parsed.text("databaseName")) + "/webhooks/" + enc(parsed.text("id")) + "/test", jsonValue(null))
+            return res.flag("ok") ? Json { ok: true } : Json { ok: false, error: res.text("error") }
+        }
+
+        return Json { ok: false, error: "PlanetScale plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "ps-branch" && targetTypeId == "ps-branch" {
+            sRes := getResourceImpl(sourceTypeId, sourceResourceId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            tRes := getResourceImpl(targetTypeId, targetResourceId, accountId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            sf := sRes.get("resource").get("fields")
+            tf := tRes.get("resource").get("fields")
+            sourceDb := sf.text("databaseName")
+            targetDb := tf.text("databaseName")
+            sourceBranch := sf.text("name")
+            targetBranch := tf.text("name")
+            if sourceDb == "" || targetDb == "" || sourceBranch == "" || targetBranch == "" {
+                return ClientReply.Err("PlanetScale plugin: missing branch identity for deploy request.", 0)
+            }
+            if sourceDb != targetDb {
+                return ClientReply.Err("PlanetScale plugin: deploy requests require branches in the same database.", 0)
+            }
+            if sourceBranch == targetBranch {
+                return ClientReply.Err("PlanetScale plugin: cannot create a deploy request into the same branch.", 0)
+            }
+            res := psFetch(cfg, httpService, "POST", dbPath(orgName, sourceDb) + "/deploy-requests", Json {
+                branch: sourceBranch,
+                into_branch: targetBranch,
+                notes: "Created by Infrawrench resource association."
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("PlanetScale plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    capabilities.put("renewPassword", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        res := renewPasswordImpl(resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("resource"))
+    })
+
+    capabilities.put("promoteBranch", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := invokeActionImpl("ps-branch", resourceId, "promote", "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("closeDeployRequest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := invokeActionImpl("ps-deploy-request", resourceId, "close", "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("applyDeployRequest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := invokeActionImpl("ps-deploy-request", resourceId, "apply", "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "ps-branch" && outputKey == "connectionString" {
+                parsed := parseBranchId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                dbName := parsed.text("databaseName")
+                bName := parsed.text("branchName")
+                path := branchPath(orgName, dbName, bName)
+                bRes := psFetch(cfg, httpService, "GET", path, jsonValue(null))
+                branch := bRes.flag("ok") ? unwrapObject(bRes.get("body")) : jsonValue(null)
+
+                if branch.kind() == "object" && branch.text("kind") == "postgresql" {
+                    roleRes := psFetch(cfg, httpService, "POST", path + "/roles", Json { name: "infrawrench-" + now() })
+                    if !roleRes.flag("ok") { return ClientReply.Err(roleRes.text("error"), roleRes.num("status")) }
+                    role := unwrapObject(roleRes.get("body"))
+                    return ClientReply.Ok(jsonValue(postgresUrl(role.text("username"), role.text("password"), role.text("access_host_url"))))
+                }
+
+                pwRes := psFetch(cfg, httpService, "POST", path + "/passwords", Json { name: "infrawrench-" + now() })
+                if !pwRes.flag("ok") { return ClientReply.Err(pwRes.text("error"), pwRes.num("status")) }
+                pw := unwrapObject(pwRes.get("body"))
+                return ClientReply.Ok(jsonValue("mysql://" + enc(pw.text("username")) + ":" + enc(pw.text("plain_text")) + "@" + pw.text("access_host_url") + "/" + dbName))
+            }
+
+            if typeId == "ps-role" && outputKey == "connectionString" {
+                return ClientReply.Err("PlanetScale plugin: a role's password is shown only when the role is created. Reset the role's password or create a new role to get a fresh connection string.", 0)
+            }
+
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("resource").get("fields")
+
+            if typeId == "ps-database" {
+                if outputKey == "databaseName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "region" { return ClientReply.Ok(jsonValue(f.text("region"))) }
+            }
+            if typeId == "ps-branch" {
+                if outputKey == "branchName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "databaseName" { return ClientReply.Ok(jsonValue(f.text("databaseName"))) }
+            }
+            if typeId == "ps-password" || typeId == "ps-role" {
+                if outputKey == "username" { return ClientReply.Ok(jsonValue(f.text("username"))) }
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(f.text("host"))) }
+            }
+            if typeId == "ps-deploy-request" {
+                if outputKey == "deployRequestNumber" { return ClientReply.Ok(jsonValue(f.text("number"))) }
+                if outputKey == "sourceBranch" { return ClientReply.Ok(jsonValue(f.text("branch"))) }
+                if outputKey == "targetBranch" { return ClientReply.Ok(jsonValue(f.text("intoBranch"))) }
+            }
+            if typeId == "ps-backup" {
+                if outputKey == "backupName" { return ClientReply.Ok(jsonValue(f.text("name"))) }
+                if outputKey == "backupId" { return ClientReply.Ok(jsonValue(f.text("id"))) }
+            }
+            if typeId == "ps-webhook" && outputKey == "url" {
+                return ClientReply.Ok(jsonValue(f.text("url")))
+            }
+
+            return ClientReply.Err("PlanetScale plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderPlanetScaleDetail(resource)),
+
+        renderSidebarItem: (resource: Json) => renderPlanetScaleSidebar(resource),
+
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+            if typeId == "ps-database" {
+                regions := fetchRegionOptions()
+                mysqlSizes := fetchClusterSizeOptions("mysql")
+                postgresSizes := fetchClusterSizeOptions("postgresql")
+                var defaultRegion = "us-east"
+                var foundUsEast = false
+                for r in regions {
+                    if r.text("id") == "us-east" { foundUsEast = true }
+                }
+                if !foundUsEast && regions.length > 0 {
+                    defaultRegion = regions[0].text("id")
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Database Name", kind: "text", required: true },
+                        Json {
+                            key: "kind",
+                            label: "Engine",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "mysql", label: "Vitess (MySQL-compatible)" },
+                                Json { id: "postgresql", label: "Postgres" }
+                            ],
+                            defaultValue: "mysql"
+                        },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            regions,
+                            defaultValue: defaultRegion,
+                            filterByFieldKey: "kind"
+                        },
+                        clusterSizeField("clusterSizeMysql", "mysql", mysqlSizes),
+                        clusterSizeField("clusterSizePostgres", "postgresql", postgresSizes)
+                    ]
+                })
+            }
+
+            if typeId == "ps-branch" {
+                parentExternalId := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+                dbRes := fetchDatabases()
+                if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), 0) }
+                databases := dbRes.rows("items")
+                var dbOptions: Json[] = []
+                for db in databases {
+                    dbOptions.push(Json { id: db.text("name"), label: db.text("name") })
+                }
+                branchSourceDb := parentExternalId != "" ? parentExternalId : (databases.length > 0 ? databases[0].text("name") : "")
+                var parentBranchOptions: Json[] = []
+                var hasMain = false
+                if branchSourceDb != "" {
+                    bRes := fetchBranches(branchSourceDb)
+                    if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                    for b in bRes.rows("items") {
+                        bName := b.text("name")
+                        if bName == "main" { hasMain = true }
+                        parentBranchOptions.push(Json { id: bName, label: bName })
+                    }
+                }
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    var dbField = Json {
+                        key: "databaseName",
+                        label: "Database",
+                        kind: "select",
+                        required: true,
+                        options: dbOptions
+                    }
+                    if dbOptions.length > 0 {
+                        dbField = dbField.set("defaultValue", jsonValue(dbOptions[0].text("id")))
+                    }
+                    fields.push(dbField)
+                }
+                fields.push(Json { key: "name", label: "Branch Name", kind: "text", required: true })
+                var pbField = Json {
+                    key: "parentBranch",
+                    label: "Branch From",
+                    kind: "select",
+                    required: true,
+                    options: parentBranchOptions
+                }
+                if hasMain {
+                    pbField = pbField.set("defaultValue", jsonValue("main"))
+                } else if parentBranchOptions.length > 0 {
+                    pbField = pbField.set("defaultValue", jsonValue(parentBranchOptions[0].text("id")))
+                }
+                fields.push(pbField)
+                fields.push(Json {
+                    key: "seedData",
+                    label: "Data",
+                    kind: "select",
+                    required: false,
+                    description: "Schema only, or seed the branch with data from the parent's latest backup (Vitess databases with data branching on).",
+                    options: [
+                        Json { id: "", label: "Schema only" },
+                        Json { id: "last_successful_backup", label: "Data from the latest backup" }
+                    ],
+                    defaultValue: ""
+                })
+                fields.push(Json {
+                    key: "deletionProtected",
+                    label: "Deletion Protection",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "false", label: "Off" },
+                        Json { id: "true", label: "On" }
+                    ],
+                    defaultValue: "false"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "ps-password" {
+                hasParent := parentResourceId != "" && parseBranchId(parentResourceId).flag("ok")
+                var fields: Json[] = []
+                if !hasParent {
+                    bpRes := branchPickerFields("mysql")
+                    if !bpRes.flag("ok") { return ClientReply.Err(bpRes.text("error"), 0) }
+                    for f in bpRes.rows("fields") { fields.push(f) }
+                }
+                fields.push(Json { key: "name", label: "Password Name", kind: "text", required: false })
+                fields.push(Json {
+                    key: "role",
+                    label: "Role",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "reader",
+                    options: [
+                        Json { id: "reader", label: "Reader" },
+                        Json { id: "writer", label: "Writer" },
+                        Json { id: "readwriter", label: "Read/Write" },
+                        Json { id: "admin", label: "Admin" }
+                    ]
+                })
+                fields.push(Json { key: "ttl", label: "TTL seconds", kind: "number", required: false })
+                fields.push(Json {
+                    key: "replica",
+                    label: "Route to Replicas",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "false", label: "No, use the primary" },
+                        Json { id: "true", label: "Yes, read-only replica connections" }
+                    ],
+                    defaultValue: "false"
+                })
+                fields.push(Json {
+                    key: "cidrs",
+                    label: "Allowed CIDRs",
+                    kind: "string-list",
+                    required: false,
+                    addLabel: "Add CIDR"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "ps-role" {
+                hasParent := parentResourceId != "" && parseBranchId(parentResourceId).flag("ok")
+                var fields: Json[] = []
+                if !hasParent {
+                    bpRes := branchPickerFields("postgresql")
+                    if !bpRes.flag("ok") { return ClientReply.Err(bpRes.text("error"), 0) }
+                    for f in bpRes.rows("fields") { fields.push(f) }
+                }
+                var policies: Json[] = []
+                for r in postgresInheritedRoles() {
+                    policies.push(Json {
+                        id: r.text("id"),
+                        label: r.text("id"),
+                        description: r.text("description")
+                    })
+                }
+                fields.push(Json { key: "name", label: "Role Name", kind: "text", required: false })
+                fields.push(Json {
+                    key: "inheritedRoles",
+                    label: "Grants",
+                    kind: "policy-picker",
+                    required: false,
+                    description: "Built-in Postgres roles this role inherits. Leave empty for none.",
+                    policies
+                })
+                fields.push(Json {
+                    key: "ttl",
+                    label: "Expires After (seconds)",
+                    kind: "number",
+                    required: false,
+                    description: "Leave blank for a role that never expires."
+                })
+                fields.push(safetyField("requireWhereOnDelete", "Require WHERE on DELETE"))
+                fields.push(safetyField("requireWhereOnUpdate", "Require WHERE on UPDATE"))
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "ps-backup" {
+                hasParent := parentResourceId != "" && parseBranchId(parentResourceId).flag("ok")
+                var fields: Json[] = []
+                if !hasParent {
+                    bpRes := branchPickerFields("")
+                    if !bpRes.flag("ok") { return ClientReply.Err(bpRes.text("error"), 0) }
+                    for f in bpRes.rows("fields") { fields.push(f) }
+                }
+                var unitOptions: Json[] = []
+                for u in ["hour", "day", "week", "month", "year"] {
+                    lbl := toUpper(substring(u, 0, 1)) + substring(u, 1, len(u)) + "s"
+                    unitOptions.push(Json { id: u, label: lbl })
+                }
+                fields.push(Json { key: "name", label: "Backup Name", kind: "text", required: false })
+                fields.push(Json {
+                    key: "retentionValue",
+                    label: "Keep For",
+                    kind: "number",
+                    required: true,
+                    minValue: 1,
+                    maxValue: 1000,
+                    defaultValue: "7"
+                })
+                fields.push(Json {
+                    key: "retentionUnit",
+                    label: "Unit",
+                    kind: "select",
+                    required: true,
+                    options: unitOptions,
+                    defaultValue: "day"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "ps-webhook" {
+                parentDb := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+                var fields: Json[] = []
+                if parentDb == "" {
+                    dbRes := fetchDatabases()
+                    if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), 0) }
+                    var dbOpts: Json[] = []
+                    for db in dbRes.rows("items") {
+                        dbOpts.push(Json { id: db.text("name"), label: db.text("name") })
+                    }
+                    var dbField = Json {
+                        key: "databaseName",
+                        label: "Database",
+                        kind: "select",
+                        required: true,
+                        options: dbOpts
+                    }
+                    if dbOpts.length > 0 {
+                        dbField = dbField.set("defaultValue", jsonValue(dbOpts[0].text("id")))
+                    }
+                    fields.push(dbField)
+                }
+                var policies: Json[] = []
+                for ev in webhookEvents() {
+                    dot := indexOf(ev, ".")
+                    cat := dot >= 0 ? substring(ev, 0, dot) : ""
+                    policies.push(Json { id: ev, label: ev, category: cat })
+                }
+                fields.push(Json {
+                    key: "url",
+                    label: "URL",
+                    kind: "text",
+                    required: true,
+                    placeholder: "https://example.com/planetscale"
+                })
+                fields.push(Json {
+                    key: "events",
+                    label: "Events",
+                    kind: "policy-picker",
+                    required: true,
+                    policies
+                })
+                fields.push(Json {
+                    key: "authorizationHeader",
+                    label: "Authorization Header",
+                    kind: "password",
+                    required: false,
+                    description: "Optional value PlanetScale sends verbatim as the Authorization header."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("PlanetScale plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+            if typeId == "ps-database" {
+                kind := fields.text("kind") != "" ? fields.text("kind") : "mysql"
+                clusterSize := kind == "postgresql" ? fields.text("clusterSizePostgres") : fields.text("clusterSizeMysql")
+                var body = Json {
+                    name: fields.text("name"),
+                    region: fields.text("region")
+                }
+                if clusterSize != "" { body = body.set("cluster_size", jsonValue(clusterSize)) }
+                if fields.text("kind") != "" { body = body.set("kind", jsonValue(kind)) }
+                res := psFetch(cfg, httpService, "POST", "/organizations/" + enc(orgName) + "/databases", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                db := unwrapObject(res.get("body"))
+                var patched = db
+                if patched.text("state") == "" { patched = patched.set("state", jsonValue("ready")) }
+                if patched.text("kind") == "" { patched = patched.set("kind", jsonValue(kind)) }
+                return ClientReply.Ok(toDatabaseResource(patched, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-branch" {
+                parentExternalId := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+                dbName := fields.text("databaseName") != "" ? fields.text("databaseName") : parentExternalId
+                var body = Json {
+                    name: fields.text("name"),
+                    parent_branch: fields.text("parentBranch")
+                }
+                if fields.text("seedData") != "" {
+                    body = body.set("seed_data", jsonValue(fields.text("seedData")))
+                }
+                if fields.text("deletionProtected") == "true" {
+                    body = body.set("deletion_protected", jsonValue(true))
+                }
+                res := psFetch(cfg, httpService, "POST", dbPath(orgName, dbName) + "/branches", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                branch := unwrapObject(res.get("body"))
+                return ClientReply.Ok(toBranchResource(orgName, branch, dbName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-password" {
+                target := resolveBranchTarget(fields, parentResourceId)
+                if !target.flag("ok") {
+                    return ClientReply.Err("PlanetScale plugin: password creation requires a database and branch.", 0)
+                }
+                dbName := target.text("databaseName")
+                bName := target.text("branchName")
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("role") != "" { body = body.set("role", jsonValue(fields.text("role"))) }
+                if fields.text("ttl") != "" { body = body.set("ttl", jsonValue(parseNumber(fields.text("ttl")))) }
+                if fields.text("replica") == "true" { body = body.set("replica", jsonValue(true)) }
+                if fields.text("cidrs") != "" { body = body.set("cidrs", jsonValue(splitList(fields.text("cidrs")))) }
+                res := psFetch(cfg, httpService, "POST", branchPath(orgName, dbName, bName) + "/passwords", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toPasswordResource(orgName, unwrapObject(res.get("body")), dbName, bName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-role" {
+                target := resolveBranchTarget(fields, parentResourceId)
+                if !target.flag("ok") { return ClientReply.Err(target.text("error"), 0) }
+                dbName := target.text("databaseName")
+                bName := target.text("branchName")
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("ttl") != "" { body = body.set("ttl", jsonValue(parseNumber(fields.text("ttl")))) }
+                inherited := parseEventList(fields.text("inheritedRoles"))
+                if inherited.length > 0 { body = body.set("inherited_roles", jsonValue(inherited)) }
+                if fields.text("requireWhereOnDelete") != "" {
+                    body = body.set("require_where_on_delete", jsonValue(fields.text("requireWhereOnDelete")))
+                }
+                if fields.text("requireWhereOnUpdate") != "" {
+                    body = body.set("require_where_on_update", jsonValue(fields.text("requireWhereOnUpdate")))
+                }
+                res := psFetch(cfg, httpService, "POST", branchPath(orgName, dbName, bName) + "/roles", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                role := unwrapObject(res.get("body"))
+                var resource = toRoleResource(orgName, role, dbName, bName, accountId, isoFromMillis(now()))
+                if role.text("password") != "" && role.text("username") != "" && role.text("access_host_url") != "" {
+                    conn := postgresUrl(role.text("username"), role.text("password"), role.text("access_host_url"))
+                    resource = resource.set("resolvedOutputs", resource.get("resolvedOutputs").set("connectionString", jsonValue(conn)))
+                }
+                return ClientReply.Ok(resource)
+            }
+
+            if typeId == "ps-backup" {
+                target := resolveBranchTarget(fields, parentResourceId)
+                if !target.flag("ok") { return ClientReply.Err(target.text("error"), 0) }
+                dbName := target.text("databaseName")
+                bName := target.text("branchName")
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("retentionValue") != "" {
+                    body = body.set("retention_value", jsonValue(parseNumber(fields.text("retentionValue"))))
+                }
+                if fields.text("retentionUnit") != "" {
+                    body = body.set("retention_unit", jsonValue(fields.text("retentionUnit")))
+                }
+                res := psFetch(cfg, httpService, "POST", branchPath(orgName, dbName, bName) + "/backups", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toBackupResource(unwrapObject(res.get("body")), dbName, bName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-webhook" {
+                dbName := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("databaseName")
+                if dbName == "" { return ClientReply.Err("PlanetScale plugin: a database is required.", 0) }
+                url := trim(fields.text("url"))
+                if url == "" { return ClientReply.Err("PlanetScale plugin: a webhook URL is required.", 0) }
+                var body = Json {
+                    url,
+                    enabled: true,
+                    events: parseEventList(fields.text("events"))
+                }
+                if fields.text("authorizationHeader") != "" {
+                    body = body.set("authorization_header", jsonValue(fields.text("authorizationHeader")))
+                }
+                res := psFetch(cfg, httpService, "POST", dbPath(orgName, dbName) + "/webhooks", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toWebhookResource(unwrapObject(res.get("body")), dbName, accountId))
+            }
+
+            return ClientReply.Err("PlanetScale plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId == "ps-database" {
+                ext := externalIdOf(resourceId)
+                res := psFetch(cfg, httpService, "DELETE", dbPath(orgName, ext), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "ps-branch" {
+                parsed := parseBranchId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                res := psFetch(cfg, httpService, "DELETE", branchPath(orgName, parsed.text("databaseName"), parsed.text("branchName")), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "ps-password" || typeId == "ps-role" || typeId == "ps-backup" {
+                parsed := parsePasswordId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                collection := typeId == "ps-password" ? "passwords" : (typeId == "ps-role" ? "roles" : "backups")
+                res := psFetch(cfg, httpService, "DELETE", branchPath(orgName, parsed.text("databaseName"), parsed.text("branchName")) + "/" + collection + "/" + enc(parsed.text("passwordId")), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "ps-webhook" {
+                parsed := parseDatabaseScopedId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                res := psFetch(cfg, httpService, "DELETE", dbPath(orgName, parsed.text("databaseName")) + "/webhooks/" + enc(parsed.text("id")), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("PlanetScale plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId == "ps-password" {
+                parsed := parsePasswordId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                dbName := parsed.text("databaseName")
+                bName := parsed.text("branchName")
+                pwId := parsed.text("passwordId")
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("cidrs").exists() { body = body.set("cidrs", jsonValue(splitList(fields.text("cidrs")))) }
+                res := psFetch(cfg, httpService, "PATCH", branchPath(orgName, dbName, bName) + "/passwords/" + enc(pwId), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toPasswordResource(orgName, unwrapObject(res.get("body")), dbName, bName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-role" {
+                parsed := parsePasswordId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                dbName := parsed.text("databaseName")
+                bName := parsed.text("branchName")
+                roleId := parsed.text("passwordId")
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("requireWhereOnDelete") != "" {
+                    body = body.set("require_where_on_delete", jsonValue(fields.text("requireWhereOnDelete")))
+                }
+                if fields.text("requireWhereOnUpdate") != "" {
+                    body = body.set("require_where_on_update", jsonValue(fields.text("requireWhereOnUpdate")))
+                }
+                res := psFetch(cfg, httpService, "PATCH", branchPath(orgName, dbName, bName) + "/roles/" + enc(roleId), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toRoleResource(orgName, unwrapObject(res.get("body")), dbName, bName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-database" {
+                dbName := externalIdOf(resourceId)
+                curRes := psFetch(cfg, httpService, "GET", dbPath(orgName, dbName), jsonValue(null))
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := unwrapObject(curRes.get("body"))
+                var body = Json {}
+                for spec in databaseBoolSettings() {
+                    val := fields.get(spec.text("fieldKey"))
+                    if !val.exists() || val.asText() == "" { continue }
+                    next := val.asText() == "true"
+                    if next != current.flag(spec.text("readKey")) {
+                        body = body.set(spec.text("writeKey"), jsonValue(next))
+                    }
+                }
+                for spec in databaseStringSettings() {
+                    val := fields.get(spec.text("fieldKey"))
+                    if !val.exists() { continue }
+                    trimmed := trim(val.asText())
+                    if trimmed == "" { continue }
+                    if trimmed != current.text(spec.text("readKey")) {
+                        body = body.set(spec.text("writeKey"), jsonValue(trimmed))
+                    }
+                }
+                limitStr := fields.text("developmentBranchesLimit")
+                if limitStr != "" {
+                    limitNum := parseNumber(limitStr)
+                    curLim := current.get("development_branches_limit")
+                    curHas := curLim.kind() == "number"
+                    if finite(limitNum) && (!curHas || limitNum != curLim.asNum()) {
+                        body = body.set("development_branches_limit", jsonValue(limitNum))
+                    }
+                }
+                var updated = current
+                if body.keys().length > 0 {
+                    patchRes := psFetch(cfg, httpService, "PATCH", dbPath(orgName, dbName), body)
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                    updated = unwrapObject(patchRes.get("body"))
+                }
+                return ClientReply.Ok(toDatabaseResource(updated, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-branch" {
+                parsed := parseBranchId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                dbName := parsed.text("databaseName")
+                bName := parsed.text("branchName")
+                var body = Json {}
+                if fields.get("deletionProtected").exists() && fields.text("deletionProtected") != "" {
+                    body = body.set("deletion_protected", jsonValue(fields.text("deletionProtected") == "true"))
+                }
+                res := psFetch(cfg, httpService, "PATCH", branchPath(orgName, dbName, bName), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toBranchResource(orgName, unwrapObject(res.get("body")), dbName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-backup" {
+                parsed := parsePasswordId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                dbName := parsed.text("databaseName")
+                bName := parsed.text("branchName")
+                bkId := parsed.text("passwordId")
+                res := psFetch(cfg, httpService, "PATCH", branchPath(orgName, dbName, bName) + "/backups/" + enc(bkId), Json {
+                    protected: fields.text("protected") == "true"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toBackupResource(unwrapObject(res.get("body")), dbName, bName, accountId, isoFromMillis(now())))
+            }
+
+            if typeId == "ps-webhook" {
+                parsed := parseDatabaseScopedId(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                dbName := parsed.text("databaseName")
+                whId := parsed.text("id")
+                var body = Json {}
+                if fields.text("url") != "" { body = body.set("url", jsonValue(fields.text("url"))) }
+                if fields.get("events").exists() { body = body.set("events", jsonValue(parseEventList(fields.text("events")))) }
+                if fields.get("enabled").exists() && fields.text("enabled") != "" {
+                    body = body.set("enabled", jsonValue(fields.text("enabled") == "true"))
+                }
+                if fields.text("authorizationHeader") != "" {
+                    body = body.set("authorization_header", jsonValue(fields.text("authorizationHeader")))
+                }
+                res := psFetch(cfg, httpService, "PATCH", dbPath(orgName, dbName) + "/webhooks/" + enc(whId), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toWebhookResource(unwrapObject(res.get("body")), dbName, accountId))
+            }
+
+            return ClientReply.Err("PlanetScale plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            res := invokeActionImpl(typeId, resourceId, actionId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Void
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            if typeId == "ps-database" {
+                res := getResourceImpl(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                f := res.get("resource").get("fields")
+                state := f.text("state")
+                st := databaseStatus(state)
+                variant := st == "healthy" ? "status-healthy" :
+                    (st == "provisioning" || st == "degraded") ? "status-degraded" :
+                    "status-error"
+                var stats: Json[] = [
+                    Json { label: "Region", value: f.text("region") },
+                    Json { label: "State", value: state, variant }
+                ]
+                if f.text("kind") != "" {
+                    stats.push(Json { label: "Engine", value: engineLabel(f.text("kind")) })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            if typeId == "ps-branch" {
+                res := getResourceImpl(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                f := res.get("resource").get("fields")
+                var stats: Json[] = [
+                    Json { label: "Production", value: f.flag("production") ? "Yes" : "No" },
+                    Json { label: "Ready", value: f.flag("ready") ? "Yes" : "No" }
+                ]
+                if f.text("clusterName") != "" {
+                    stats.push(Json { label: "Cluster", value: f.text("clusterName") })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            if typeId == "ps-password" {
+                res := getResourceImpl(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                f := res.get("resource").get("fields")
+                expired := f.flag("expired")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Role", value: f.text("role") },
+                    Json { label: "Expired", value: expired ? "Yes" : "No", variant: expired ? "status-error" : "status-healthy" }
+                ]))
+            }
+
+            if typeId == "ps-deploy-request" {
+                res := getResourceImpl(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                f := res.get("resource").get("fields")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: f.text("state") },
+                    Json { label: "Approved", value: f.flag("approved") ? "Yes" : "No" }
+                ]))
+            }
+
+            if typeId == "ps-backup" {
+                res := getResourceImpl(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                f := res.get("resource").get("fields")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: f.text("state") },
+                    Json { label: "Size", value: f.text("size") }
+                ]))
+            }
+
+            dbRes := fetchDatabases()
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), 0) }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Version", value: "PlanetScale" },
+                Json { label: "Databases", value: "" + dbRes.rows("items").length }
+            ]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : jsonValue(null)
+            if typeId != "ps-branch" { return ClientReply.Ok(jsonValue([])) }
+            parsed := parseBranchId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            series := fetchBranchMetrics(cfg, httpService, branchPath(orgName, parsed.text("databaseName"), parsed.text("branchName")), timeRange)
+            return ClientReply.Ok(jsonValue(series))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            params := options.kind() == "object" ? options : Json {}
+            if typeId != "ps-branch" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            parsed := parseBranchId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := fetchInsightsLog(cfg, httpService, branchPath(orgName, parsed.text("databaseName"), parsed.text("branchName")), params)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("result"))
+        },
+
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchPlanetScaleCostData(cfg, httpService, orgName, dateRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        capabilities
+    }
+}

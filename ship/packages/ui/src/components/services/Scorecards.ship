@@ -1,0 +1,125 @@
+import { scoreOverview } from "./scoreData"
+import { orgRequest } from "../organization"
+import { formatNumericDateTime } from "std/time"
+import { jsonField, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { ServiceFailure } from "./Common"
+import { primary } from "./form"
+import { OrgGrade } from "./Grade"
+import { ServiceNav } from "./Nav"
+import { ScoreMatrix } from "./Matrix"
+
+func ScoreDefinition(card: string, busy: string, evaluate: (id: string) => void, modal: (kind: string, data: string) => void) {
+    id := jsonField(card,"id")
+    description := jsonField(card,"description")
+    date := jsonField(card,"lastEvaluatedAt")
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3 flex items-start gap-3 shrink-0">
+            <div class="flex flex-col flex-1 min-w-0">
+                <div class="flex items-center gap-2">
+                    <span class="font-medium text-sm text-on-surface truncate">{jsonField(card,"name")}</span>
+                    {jsonField(card,"enabled") == "false" ? (<span class="text-xs text-on-surface-faint">Disabled</span>) : null}
+                    {jsonField(card,"isDefault") == "true" ? (<span class="text-xs text-on-surface-faint">Default</span>) : null}
+                </div>
+                {description != "" ? (<span class="text-xs text-on-surface-secondary whitespace-normal">{description}</span>) : null}
+                <span class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">{jsonField(card,"summary") + " · " + (date == "" ? "not evaluated yet" : "evaluated " + formatNumericDateTime(date))}</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+                <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy != ""}
+                    onClick={() => { evaluate(id) }}>{busy == id ? "Evaluating…" : "Evaluate now"}</button>
+                <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy != ""}
+                    onClick={() => { modal("scorecard-edit",card) }}>Edit</button>
+                <button class="px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy != ""}
+                    onClick={() => { modal("scorecard-delete",card) }}>Delete</button>
+            </div>
+        </div>
+    )
+}
+
+export func Scorecards(org: string, token: string, scope: string, open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    var previous = ""
+    var loaded = ""
+    var data = ""
+    var issue = ""
+    var busy = ""
+    var attempt = 0
+    var refresh = 0
+    var jump = -1
+    if previous != scope {
+        previous = scope
+        data = ""
+        busy = ""
+        jump = -1
+    }
+    key := scope + "/" + attempt
+    if loaded != key {
+        loaded = key
+        issue = ""
+        oid := org
+        tok := token
+        spawn (() => {
+            response := orgRequest(oid,tok,"GET","/scorecards/overview","")
+            if loaded != key { return }
+            next := scoreOverview(response)
+            if loaded != key { return }
+            issue = jsonField(next,"error")
+            if issue == "" { data = next }
+        })()
+    }
+    cards := jsonSubArray(data,"cards")
+    return (
+        <div id={"scorecards-" + scope} class="flex flex-col flex-1 min-h-0 gap-5 py-6 overflow-y-auto" scrollStartIndex={jump}>
+            <div class="w-full max-w-5xl mx-auto flex flex-col px-6 shrink-0">
+                <ServiceNav scorecards={true} open={open} />
+                {issue != "" ? (<ServiceFailure message={issue} retry={() => { attempt = attempt + 1 }} />) : null}
+            </div>
+            <OrgGrade org={org} token={token} scope={scope} refresh={refresh} resetJump={() => { jump = -1 }}
+                open={(path: string, title: string) => {
+                    if path == "#matrix" {
+                        // Keep the request until the user returns to the link.
+                        // A timer can expire before the host renders a frame.
+                        jump = 2
+                    } else {
+                        open(path,title)
+                    }
+                }} />
+            <ScoreMatrix data={data} scope={scope} loading={issue == "" && data == ""} open={open} />
+            <div class="w-full max-w-5xl mx-auto flex flex-col px-6 shrink-0 gap-2 pt-1">
+                <div class="flex items-center justify-between">
+                    <div class="flex flex-col">
+                        <span class="text-base font-semibold text-on-surface">Scorecards</span>
+                        <span class="text-xs text-on-surface-faint">Scores are refreshed hourly. Evaluate now to see the effect of a change.</span>
+                    </div>
+                    <button class={primary()} onClick={() => { modal("scorecard-edit","") }}>New scorecard</button>
+                </div>
+                {data != "" && cards.length == 0 ? (<span class="text-sm text-on-surface-faint">No scorecards. Create one to start scoring services.</span>) : null}
+                {cards.map((card) => (
+                    <ScoreDefinition card={card} busy={busy} modal={modal}
+                        evaluate={(id: string) => {
+                            if busy != "" { return }
+                            busy = id
+                            issue = ""
+                            oid := org
+                            tok := token
+                            spawn (() => {
+                                response := orgRequest(oid,tok,"POST","/scorecards/" + encodeUrlComponent(id) + "/evaluate","")
+                                if loaded != key { return }
+                                busy = ""
+                                issue = jsonField(response,"error")
+                                if issue != "" { return }
+                                refresh = refresh + 1
+                                if jsonField(response,"scorecards") != "" {
+                                    next := scoreOverview(response)
+                                    if loaded != key { return }
+                                    issue = jsonField(next,"error")
+                                    if issue == "" { data = next }
+                                } else {
+                                    attempt = attempt + 1
+                                }
+                            })()
+                        }} />
+                ))}
+            </div>
+        </div>
+    )
+}

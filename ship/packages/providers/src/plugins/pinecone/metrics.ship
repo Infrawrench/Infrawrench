@@ -1,0 +1,181 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, startsWith, indexOf, lastIndexOf, substring, len, replace, words, toLower } from "std/str"
+import { finite } from "std/math"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiHost, describeIndexStats, prometheusTargets, prometheusScrape } from "./api"
+
+func metricSpec(name: string) Json {
+    if name == "pinecone_db_record_total" { return Json { label: "Records (Prometheus)", unit: "records", scale: 1 } }
+    if name == "pinecone_db_storage_size_bytes" { return Json { label: "Storage Size", unit: "bytes", scale: 1 } }
+    if name == "pinecone_db_op_upsert_count" { return Json { label: "Upserts (cumulative)", unit: "requests", scale: 1 } }
+    if name == "pinecone_db_op_query_count" { return Json { label: "Queries (cumulative)", unit: "requests", scale: 1 } }
+    if name == "pinecone_db_op_fetch_count" { return Json { label: "Fetches (cumulative)", unit: "requests", scale: 1 } }
+    if name == "pinecone_db_op_update_count" { return Json { label: "Updates (cumulative)", unit: "requests", scale: 1 } }
+    if name == "pinecone_db_op_delete_count" { return Json { label: "Deletes (cumulative)", unit: "requests", scale: 1 } }
+    if name == "pinecone_db_op_list_count" { return Json { label: "Lists (cumulative)", unit: "requests", scale: 1 } }
+    if name == "pinecone_db_op_query_duration_sum" { return Json { label: "Query Time (cumulative)", unit: "ms", scale: 1 } }
+    if name == "pinecone_db_op_upsert_duration_sum" { return Json { label: "Upsert Time (cumulative)", unit: "ms", scale: 1 } }
+    if name == "pinecone_db_read_unit_count" { return Json { label: "Read Units (cumulative)", unit: "RU", scale: 1 } }
+    if name == "pinecone_db_write_unit_count" { return Json { label: "Write Units (cumulative)", unit: "WU", scale: 1 } }
+    if name == "pinecone_db_drn_cpu_usage_percent" { return Json { label: "Read Node CPU", unit: "%", scale: 1 } }
+    if name == "pinecone_db_index_fullness" { return Json { label: "Index Fullness", unit: "%", scale: 100 } }
+    if name == "pinecone_db_memory_fullness" { return Json { label: "Memory Fullness", unit: "%", scale: 100 } }
+    if name == "pinecone_db_storage_fullness" { return Json { label: "Storage Fullness", unit: "%", scale: 100 } }
+    if name == "pinecone_db_scheduled_backup_failure_total" { return Json { label: "Scheduled Backup Failures", unit: "failures", scale: 1 } }
+    return jsonValue(null)
+}
+
+func isAveragedMetric(name: string) bool {
+    return includes([
+        "pinecone_db_drn_cpu_usage_percent",
+        "pinecone_db_index_fullness",
+        "pinecone_db_memory_fullness",
+        "pinecone_db_storage_fullness"
+    ], name)
+}
+
+func parsePromNumber(token: string) Json {
+    raw := trim(token)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+export func parsePrometheusText(text: string) Json[] {
+    var out: Json[] = []
+    for raw in split(text, "\n") {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        brace := indexOf(line, "{")
+        var name = ""
+        var rest = ""
+        var labels = Json {}
+        if brace >= 0 {
+            name = substring(line, 0, brace)
+            closeIdx := lastIndexOf(line, "}")
+            if closeIdx < brace { continue }
+            body := substring(line, brace + 1, closeIdx)
+            matches := findMatches("([A-Za-z_][A-Za-z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\"", "", body).list()
+            for m in matches {
+                parts := m.list()
+                if parts.length >= 3 {
+                    k := parts[1].asText()
+                    var v = parts[2].asText()
+                    v = replace(v, "\\\"", "\"")
+                    v = replace(v, "\\n", "\n")
+                    v = replace(v, "\\\\", "\\")
+                    labels = labels.set(k, jsonValue(v))
+                }
+            }
+            rest = trim(substring(line, closeIdx + 1, len(line)))
+        } else {
+            toks := words(line)
+            if toks.length < 2 { continue }
+            name = toks[0]
+            rest = toks[1]
+        }
+        valToks := words(rest)
+        if valToks.length == 0 { continue }
+        parsedVal := parsePromNumber(valToks[0])
+        if parsedVal.kind() != "number" { continue }
+        out.push(Json { name, labels, value: parsedVal.asNum() })
+    }
+    return out
+}
+
+export func prometheusSeries(samples: Json[], indexName: string, nowMs: number) Json[] {
+    sums := dict<number>()
+    counts := dict<number>()
+    var order: string[] = []
+    for s in samples {
+        labels := s.get("labels")
+        if labels.text("index_name") != indexName { continue }
+        name := s.text("name")
+        spec := metricSpec(name)
+        if !spec.present() { continue }
+        if !sums.has(name) { order.push(name) }
+        sums.put(name, sums.getOr(name, 0) + s.num("value"))
+        counts.put(name, counts.getOr(name, 0) + 1)
+    }
+    var out: Json[] = []
+    for name in order {
+        spec := metricSpec(name)
+        total := sums.getOr(name, 0)
+        cnt := counts.getOr(name, 1)
+        val := isAveragedMetric(name) ? (total / cnt) : total
+        out.push(Json {
+            label: spec.text("label"),
+            unit: spec.text("unit"),
+            points: [Json { timestamp: nowMs, value: val * spec.num("scale") }]
+        })
+    }
+    return out
+}
+
+export func statsSeries(stats: Json, nowMs: number) Json[] {
+    var out: Json[] = []
+    if stats.kind() != "object" { return out }
+    totalVec := stats.get("totalVectorCount")
+    if totalVec.kind() == "number" && finite(totalVec.asNum()) {
+        out.push(Json { label: "Records", unit: "records", points: [Json { timestamp: nowMs, value: totalVec.asNum() }] })
+    }
+    nsObj := stats.get("namespaces")
+    nsCount := nsObj.kind() == "object" ? nsObj.keys().length : 0
+    out.push(Json { label: "Namespaces", unit: "namespaces", points: [Json { timestamp: nowMs, value: nsCount }] })
+    idxFull := stats.get("indexFullness")
+    if idxFull.kind() == "number" && finite(idxFull.asNum()) && idxFull.asNum() != 0 {
+        out.push(Json { label: "Fullness", unit: "%", points: [Json { timestamp: nowMs, value: idxFull.asNum() * 100 }] })
+    }
+    memFull := stats.get("memoryFullness")
+    if memFull.kind() == "number" && finite(memFull.asNum()) && memFull.asNum() != 0 {
+        out.push(Json { label: "Memory Fullness (stats)", unit: "%", points: [Json { timestamp: nowMs, value: memFull.asNum() * 100 }] })
+    }
+    stoFull := stats.get("storageFullness")
+    if stoFull.kind() == "number" && finite(stoFull.asNum()) && stoFull.asNum() != 0 {
+        out.push(Json { label: "Storage Fullness (stats)", unit: "%", points: [Json { timestamp: nowMs, value: stoFull.asNum() * 100 }] })
+    }
+    return out
+}
+
+export func fetchIndexStats(creds: Json, httpService: HttpHostServices, host: string) Json {
+    return describeIndexStats(creds, httpService, host)
+}
+
+export func scrapeProject(creds: Json, httpService: HttpHostServices, projectId: string) Json[] {
+    base := apiHost() + "/prometheus/projects/" + pathEncode(projectId) + "/metrics"
+    var discRes = prometheusTargets(creds, httpService, base + "/discovery")
+    if !discRes.flag("ok") {
+        if discRes.num("status") == 404 {
+            discRes = prometheusTargets(creds, httpService, base + "/discover")
+        }
+        if !discRes.flag("ok") { return [] }
+    }
+    var targets: string[] = []
+    for entry in discRes.get("body").list() {
+        for t in entry.rows("targets") {
+            s := t.asText()
+            if s != "" { targets.push(s) }
+        }
+    }
+    var all: Json[] = []
+    var i = 0
+    for i < targets.length && i < 20 {
+        t := targets[i]
+        lower := toLower(t)
+        targetUrl := startsWith(lower, "http://") || startsWith(lower, "https://") ? t : "https://" + t
+        sRes := prometheusScrape(creds, httpService, targetUrl)
+        if sRes.flag("ok") {
+            for sample in parsePrometheusText(sRes.text("body")) {
+                all.push(sample)
+            }
+        }
+        i = i + 1
+    }
+    return all
+}

@@ -1,0 +1,113 @@
+import { chooseTextDocumentWithLimit } from "std/dialog"
+import { readJson } from "std/json"
+import { strings } from "../../records"
+import { orgRequest } from "../../organization"
+import { primary } from "../styles"
+import { replaceImportFile, parseCostCsv } from "./costCsv"
+import { buildSourceRows } from "./sourceRows"
+import { overlaps, uploadInput, sendRows } from "./uploadModel"
+import { CsvMapper } from "./CsvMapper"
+import { UploadPreview } from "./UploadPreview"
+
+export func UploadWizard(org: string, token: string, instance: string, source: Json, history: Json, desktop: bool, changed: () => void) {
+    var owner = ""
+    var fileName = ""
+    var table = Json {}
+    var plan = Json {}
+    var result = Json {}
+    var picking = false
+    var mode = ""
+    var sent = -1
+    var failure = ""
+    var done = ""
+    reset := () => {
+        fileName = ""; table = Json {}; plan = Json { currency: plan.text("currency") }; result = Json {}
+        picking = false; sent = -1; mode = ""; failure = ""
+    }
+    if owner != instance {
+        owner = instance
+        reset()
+        plan = Json { currency: source.text("defaultCurrency") }
+        done = ""
+    }
+    update := (next: Json) => {
+        if sent >= 0 || owner != instance { return }
+        plan = next
+        // A mapping change can change the range to replace. Ask again.
+        mode = ""; failure = ""
+        result = buildSourceRows(table,next)
+    }
+    pick := () => {
+        if picking || sent >= 0 { return }
+        picking = true
+        spawn (() => {
+            file := chooseTextDocumentWithLimit(".csv,.tsv,.txt,text/csv",9007199254740991)
+            if owner != instance { return }
+            picking = false
+            if file.length == 0 { return }
+            failure = ""; done = ""
+            if file.length != 3 || file[0] != "ok" { failure = "Could not read the file"; return }
+            parsed := parseCostCsv(file[2])
+            headers := strings(parsed.rows("headers"))
+            if headers.length == 0 || parsed.rows("rows").length == 0 {
+                failure = "That file has no header row or no data rows."
+                return
+            }
+            fileName = file[1]
+            table = parsed
+            update(replaceImportFile(headers,plan))
+        })()
+    }
+    overlap := overlaps(history,result)
+    input := uploadInput(source.text("id"),fileName,plan.text("format"),result,history,mode,desktop)
+    total := result.rows("rows").length
+    busy := sent >= 0
+    upload := () => {
+        if sent >= 0 || picking || owner != instance || input.text("error") != "" { return }
+        payload := result.rows("rows")
+        sent = 0
+        failure = ""; done = ""
+        spawn (() => {
+            finished := sendRows(input,payload,(path: string, body: Json) => {
+                if owner != instance { return Json { error: "The active source changed." } }
+                return readJson(orgRequest(org,token,"POST",path,body.encode()))
+            },(count: number) => { if owner == instance { sent = count } })
+            if owner != instance { return }
+            sent = -1
+            failure = finished.text("error")
+            if failure == "" && (!finished.get("rowCount").present() || finished.text("fromDate") == "" || finished.text("toDate") == "") {
+                failure = "Could not confirm upload completion. Check the upload history before retrying."
+            }
+            if failure == "" {
+                done = "Uploaded " + finished.text("rowCount") + " daily row(s) covering " + finished.text("fromDate") + " to " + finished.text("toDate") + "."
+                reset()
+            } else { mode = "" }
+            changed()
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-wrap items-center gap-3">
+                <button class={primary()} disabled={picking || busy} onClick={pick}>{fileName == "" ? "Upload a file" : "Choose a different file"}</button>
+                <span class="text-xs text-on-surface-muted">CSV with a header row, or a FinOps FOCUS export.</span>
+            </div>
+            {done != "" ? <span role="status" class="text-xs text-success">{done}</span> : null}
+            {failure != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{failure}</span> : null}
+            {fileName != "" ? (
+                <div class="flex flex-col border border-border rounded-lg p-3 gap-3 bg-surface-raised/40">
+                    <CsvMapper headers={strings(table.rows("headers"))} fileName={fileName} plan={plan} ambiguous={result.flag("ambiguousDates")} change={update} />
+                    <UploadPreview result={result} overlap={overlap} mode={mode} busy={busy} choose={(v: string) => { mode = v }} />
+                    {input.text("error") != "" && total > 0 && (overlap.length == 0 || mode != "") ? (
+                        <span class="text-warning text-xs whitespace-normal">{input.text("error")}</span>
+                    ) : null}
+                    <div class="flex items-center gap-3">
+                        <button class={primary()} disabled={picking || busy || input.text("error") != ""} onClick={upload}>
+                            {busy ? "Uploading " + sent + " / " + total + "…" : "Upload " + total + " row(s)"}
+                        </button>
+                        <button class="text-xs text-on-surface-muted hover:text-on-surface-secondary" disabled={busy || picking} onClick={reset}>Cancel</button>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

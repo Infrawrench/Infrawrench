@@ -1,0 +1,74 @@
+import { jsonField, jsonFieldKind, jsonQuote, jsonValue, readJson } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { openExternalUrl, copyText } from "std/app"
+import { encodeUrlComponent } from "std/url"
+import { queryParam } from "std/router"
+import { managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { askResource, localTarget } from "./tabs/ask"
+import { settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+
+export func resourceIdentity(path: string, view: string) string {
+    parent := queryParam(path,"parent")
+    return "\"accountId\":" + jsonQuote(jsonField(view,"accountId")) + ",\"resourceTypeId\":" + jsonQuote(jsonField(view,"resourceTypeId")) + ",\"resourceId\":" + jsonQuote(jsonField(view,"resourceId")) + ",\"pluginId\":" + jsonQuote(jsonField(view,"pluginId")) + (parent == "" ? "" : ",\"parentResourceId\":" + jsonQuote(parent))
+}
+
+export func dispatchResourceAction(node: string, view: string, path: string, org: string, open: (dest: string, title: string) => void, modal: (kind: string, data: string) => void, notify: (message: string) => void, refresh: () => void) {
+    placeholder := jsonField(node,"kind") == "secret-placeholder"
+    action := placeholder ? node : jsonField(node,"action")
+    kind := placeholder ? "reroll-secret" : jsonField(action,"type")
+    key := jsonField(action,"fieldKey")
+    if kind == "refresh-resource" { refresh(); return }
+    if kind == "open-url" {
+        if !openExternalUrl(jsonField(action,"url")) { notify("Could not open this URL.") }
+        return
+    }
+    if kind == "copy-to-clipboard" {
+        fields := jsonField(view,"resourceFields")
+        valueType := jsonFieldKind(fields,key)
+        if key == "" || (valueType != "string" && valueType != "number" && valueType != "boolean") { notify("Field unavailable."); return }
+        notify(copyText(jsonField(fields,key)) ? "Copied" : "Could not copy this value.")
+        return
+    }
+    if kind == "navigate-to-resource" {
+        rid := jsonField(action,"resourceId")
+        plugin := jsonField(action,"pluginId")
+        resourceType := jsonField(action,"resourceTypeId")
+        parts := splitOrEmpty(rid,":")
+        account := parts.length > 1 ? parts[0] : jsonField(view,"accountId")
+        if rid == "" || plugin == "" || resourceType == "" || account == "" { notify("This resource has no destination."); return }
+        open("/resource/" + encodeUrlComponent(account) + "/" + encodeUrlComponent(rid) + "?plugin=" + encodeUrlComponent(plugin) + "&type=" + encodeUrlComponent(resourceType),jsonField(node,"label"))
+        return
+    }
+    if kind == "reroll-parent-output" {
+        notify("Reroll has no upstream parent to delegate to.")
+        return
+    }
+    command := (kind == "plugin-action" && jsonField(action,"actionId") != "") || (kind == "prompt-nosql-command" && (jsonField(action,"command") != "" || jsonField(action,"blocked") == "true"))
+    if org == "" && !(command && managedAccount(jsonField(view,"accountId"))) { notify("This snapshot has no linked account credentials. Reconnect the account first."); return }
+    if kind == "reroll-secret" && key != "" {
+        modal("association","{\"resourceId\":" + jsonQuote(jsonField(view,"resourceId")) + ",\"fieldKey\":" + jsonQuote(key) + "}")
+        return
+    }
+    if command {
+        modal("command","{" + resourceIdentity(path,view) + ",\"node\":" + node + "}")
+        return
+    }
+    notify("This action is unavailable.")
+}
+
+export func executeResourceCommand(org: string, token: string, target: string, values: string) string {
+    action := jsonField(jsonField(target,"node"),"action")
+    plugin := jsonField(action,"type") == "plugin-action"
+    if jsonField(action,"blocked") == "true" { return "Action unavailable." }
+    if org == "" {
+        body := plugin ? Json { actionId: jsonField(action,"actionId") } : Json { command: jsonField(action,"command"), args: [jsonValue(values)] }
+        return askResource(localTarget(readJson(target)),plugin ? "action" : "nosql",body).problem
+    }
+    parent := jsonField(target,"parentResourceId")
+    suffix := parent == "" ? "" : ",\"parentResourceId\":" + jsonQuote(parent)
+    payload := plugin ? "\"actionId\":" + jsonQuote(jsonField(action,"actionId")) : "\"command\":" + jsonQuote(jsonField(action,"command")) + ",\"args\":[" + jsonQuote(values) + "]"
+    result := settingsApiPost(org,token,plugin ? "/resources/invoke-action" : "/resources/nosql-command","{" + resourceIdentity("",target) + suffix + "," + payload + "}")
+    if jsonField(result,"error") != "" { return jsonField(result,"error") }
+    if plugin ? jsonField(result,"ok") == "true" : jsonFieldKind(result,"result") != "" { return "" }
+    return "Action failed"
+}

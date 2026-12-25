@@ -1,0 +1,1327 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, replace, contains, substring, len, toLower
+} from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { numberText } from "std/intl"
+import {
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    postmarkFetch,
+    listPaged,
+    isAccessDeniedStatus
+} from "./api"
+import {
+    pmResourceId,
+    splitScoped,
+    mapServer,
+    mapMessageStream,
+    mapDomain,
+    mapDnsRecords,
+    mapSenderSignature,
+    mapWebhook,
+    mapTemplate,
+    mapInboundRule,
+    triggersFrom
+} from "./mappers"
+import { outboundOverview, rangeOrDefault, statsSeries } from "./metrics"
+import {
+    overviewKey,
+    deliveryKey,
+    bouncesKey,
+    messagesKey,
+    suppressionsKey,
+    webhookStatsKey,
+    cmdAddSuppressions,
+    cmdRemoveSuppressions,
+    cmdReactivateBounce,
+    renderPostmarkDetail,
+    renderPostmarkSidebar
+} from "./render"
+
+func cacheTtlMs() number { return 60000 }
+func suppressionBatchSize() number { return 50 }
+
+func serverColors() string[] {
+    return ["Purple", "Blue", "Turquoise", "Green", "Red", "Yellow", "Grey", "Orange"]
+}
+
+func trackLinksValues() string[] {
+    return ["None", "HtmlAndText", "HtmlOnly", "TextOnly"]
+}
+
+func unsubscribeHandlingValues() string[] {
+    return ["none", "Postmark", "Custom"]
+}
+
+func optBoolVal(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true")
+}
+
+func trimmedField(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+export func parsePromptValues(rawArgs: Json) Json {
+    parsed := decodePromptArgs(rawArgs)
+    var out = Json {}
+    if parsed.kind() == "object" {
+        for k in parsed.keys() {
+            v := parsed.get(k)
+            out = out.set(k, jsonValue(v.present() && v.kind() != "null" ? v.asText() : ""))
+        }
+    }
+    return out
+}
+
+export func parseAddresses(raw: string) string[] {
+    var norm = replace(raw, "\r", " ")
+    norm = replace(norm, "\n", " ")
+    norm = replace(norm, "\t", " ")
+    norm = replace(norm, ",", " ")
+    norm = replace(norm, ";", " ")
+    var out: string[] = []
+    for part in split(norm, " ") {
+        s := trim(part)
+        if s != "" && contains(s, "@") && !includes(out, s) {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+export func serverBody(fields: Json) Json {
+    fieldMap := Json {
+        name: "Name",
+        color: "Color",
+        smtpApiActivated: "SmtpApiActivated",
+        rawEmailEnabled: "RawEmailEnabled",
+        trackOpens: "TrackOpens",
+        trackLinks: "TrackLinks",
+        inboundHookUrl: "InboundHookUrl",
+        inboundDomain: "InboundDomain",
+        inboundSpamThreshold: "InboundSpamThreshold",
+        postFirstOpenOnly: "PostFirstOpenOnly",
+        includeBounceContentInHook: "IncludeBounceContentInHook",
+        enableSmtpApiErrorHooks: "EnableSmtpApiErrorHooks"
+    }
+    boolKeys := [
+        "smtpApiActivated",
+        "rawEmailEnabled",
+        "trackOpens",
+        "postFirstOpenOnly",
+        "includeBounceContentInHook",
+        "enableSmtpApiErrorHooks"
+    ]
+    var body = Json {}
+    for key in fieldMap.keys() {
+        if !fields.get(key).exists() { continue }
+        param := fieldMap.text(key)
+        raw := trim(fields.text(key))
+        if includes(boolKeys, key) {
+            b := optBoolVal(fields, key)
+            if b.present() { body = body.set(param, b) }
+        } else if key == "inboundSpamThreshold" {
+            if raw != "" {
+                n := parseNumber(raw)
+                if !finite(n) || n < 0 {
+                    return Json {
+                        ok: false,
+                        error: "Postmark plugin: the spam threshold must be 0 or more"
+                    }
+                }
+                body = body.set(param, jsonValue(n))
+            }
+        } else {
+            body = body.set(param, jsonValue(raw))
+        }
+    }
+    return Json { ok: true, body }
+}
+
+func stashOutputs(resource: Json, extras: Json) Json {
+    var out = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    if extras.kind() == "object" {
+        for k in extras.keys() {
+            v := extras.get(k)
+            if v.present() && v.kind() != "null" {
+                out = out.set(k, jsonValue(v.encode()))
+            }
+        }
+    }
+    return resource.set("resolvedOutputs", out)
+}
+
+func textField(key: string, label: string, opts: Json) Json {
+    base := Json { key, label, kind: "text", required: false }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func toggleField(key: string, label: string, defaultVal: bool, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: defaultVal ? "true" : "false",
+        options: [
+            Json { id: "true", label: "On" },
+            Json { id: "false", label: "Off" }
+        ]
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+func concatJsonArrays(first: Json[], second: Json[]) Json[] {
+    var out: Json[] = []
+    for item in first { out.push(item) }
+    for item in second { out.push(item) }
+    return out
+}
+
+export func createPostmarkClient(creds: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    accountToken := trim(creds.text("accountToken"))
+    serverToken := trim(creds.text("serverToken"))
+    if accountToken == "" && serverToken == "" {
+        return null
+    }
+    caCert := creds.text("caCert")
+    transport := Json { caCert }
+    http := httpOf(services)
+
+    var serverCache = jsonValue(null)
+    var serverCacheAt = 0
+    var domainCache = jsonValue(null)
+    var domainCacheAt = 0
+
+    invalidate := () => {
+        serverCache = jsonValue(null)
+        serverCacheAt = 0
+        domainCache = jsonValue(null)
+        domainCacheAt = 0
+    }
+
+    accountReq := (path: string, method: string, query: Json, body: Json) => {
+        if accountToken == "" {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Postmark plugin: this needs the account API token (Account, API Tokens in Postmark), not a server token"
+            }
+        }
+        return postmarkFetch(transport, http, "account", accountToken, path, method, query, body)
+    }
+
+    serverReq := (token: string, path: string, method: string, query: Json, body: Json) => {
+        return postmarkFetch(transport, http, "server", token, path, method, query, body)
+    }
+
+    fetchServers := () => {
+        if serverCache.kind() == "array" && (now() - serverCacheAt) < cacheTtlMs() {
+            return Json { ok: true, items: serverCache }
+        }
+        var entries: Json[] = []
+        if accountToken != "" {
+            res := listPaged(transport, http, "account", accountToken, "/servers", "Servers", Json {}, 0)
+            if !res.flag("ok") { return res }
+            for s in res.rows("items") {
+                id := s.get("ID").kind() == "number" ? "" + s.num("ID") : s.text("ID")
+                name := s.text("Name") != "" ? s.text("Name") : id
+                tokens := s.rows("ApiTokens")
+                tok := tokens.length > 0 ? tokens[0].asText() : ""
+                entries.push(Json {
+                    server: s,
+                    ref: Json { id, name },
+                    token: tok
+                })
+            }
+        } else {
+            res := serverReq(serverToken, "/server", "GET", Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+            s := res.get("body")
+            id := s.get("ID").kind() == "number" ? "" + s.num("ID") : s.text("ID")
+            name := s.text("Name") != "" ? s.text("Name") : id
+            entries.push(Json {
+                server: s,
+                ref: Json { id, name },
+                token: serverToken
+            })
+        }
+        serverCache = jsonValue(entries)
+        serverCacheAt = now()
+        return Json { ok: true, items: entries }
+    }
+
+    findServerEntry := (serverId: string) => {
+        res := fetchServers()
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        for entry in res.rows("items") {
+            if entry.get("ref").text("id") == serverId {
+                if entry.text("token") == "" {
+                    return Json {
+                        ok: false,
+                        error: "Postmark plugin: Postmark returned no API token for server " + serverId
+                    }
+                }
+                return Json { ok: true, entry }
+            }
+        }
+        return Json {
+            ok: false,
+            error: "Postmark plugin: server " + serverId + " not found for this token"
+        }
+    }
+
+    listForServer := (typeId: string, accountId: string, e: Json) => {
+        if typeId == "postmark-message-stream" {
+            res := serverReq(e.text("token"), "/message-streams", "GET", Json {
+                MessageStreamType: "All",
+                IncludeArchivedStreams: true
+            }, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+            check := requireListPage(res.get("body"), "Postmark", "/message-streams", "MessageStreams")
+            if !check.flag("ok") { return Json { ok: false, status: 0, items: [], error: check.text("error") } }
+            var out: Json[] = []
+            for s in check.rows("items") { out.push(mapMessageStream(accountId, e.get("ref"), s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "postmark-webhook" {
+            res := serverReq(e.text("token"), "/webhooks", "GET", Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+            check := requireListPage(res.get("body"), "Postmark", "/webhooks", "Webhooks")
+            if !check.flag("ok") { return Json { ok: false, status: 0, items: [], error: check.text("error") } }
+            var out: Json[] = []
+            for w in check.rows("items") { out.push(mapWebhook(accountId, e.get("ref"), w)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "postmark-template" {
+            res := listPaged(transport, http, "server", e.text("token"), "/templates", "Templates", Json { TemplateType: "All" }, 0)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapTemplate(accountId, e.get("ref"), t)) }
+            return Json { ok: true, items: out }
+        }
+        res := listPaged(transport, http, "server", e.text("token"), "/triggers/inboundrules", "InboundRules", Json {}, 0)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") { out.push(mapInboundRule(accountId, e.get("ref"), r)) }
+        return Json { ok: true, items: out }
+    }
+
+    perServer := (accountId: string, typeId: string) => {
+        sRes := fetchServers()
+        if !sRes.flag("ok") { return Json { ok: false, items: [], error: sRes.text("error") } }
+        var out: Json[] = []
+        var unread: string[] = []
+        var refusal = ""
+        for entry in sRes.rows("items") {
+            sid := entry.get("ref").text("id")
+            if entry.text("token") == "" {
+                unread.push(sid)
+                continue
+            }
+            part := listForServer(typeId, accountId, entry)
+            if !part.flag("ok") {
+                if !isAccessDeniedStatus(part.num("status")) {
+                    return Json { ok: false, items: [], error: part.text("error") }
+                }
+                if refusal == "" { refusal = part.text("error") }
+                unread.push(sid)
+                continue
+            }
+            for item in part.rows("items") { out.push(item) }
+        }
+        if unread.length > 0 {
+            orderedUnread := sorted(unread, compareText)
+            var parentIds: string[] = []
+            for sid in orderedUnread {
+                parentIds.push(pmResourceId(accountId, "postmark-server", sid))
+            }
+            reported := reportUnreadListPart(Json { parentResourceIds: parentIds })
+            if !reported && refusal != "" {
+                return Json { ok: false, items: [], error: refusal }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchDomains := () => {
+        if accountToken == "" { return Json { ok: true, items: [] } }
+        if domainCache.kind() == "array" && (now() - domainCacheAt) < cacheTtlMs() {
+            return Json { ok: true, items: domainCache }
+        }
+        res := listPaged(transport, http, "account", accountToken, "/domains", "Domains", Json {}, 0)
+        if !res.flag("ok") { return res }
+        var entries: Json[] = []
+        for d in res.rows("items") {
+            if !d.get("ID").present() || d.get("ID").kind() == "null" {
+                entries.push(Json { domain: d })
+                continue
+            }
+            did := d.get("ID").kind() == "number" ? "" + d.num("ID") : d.text("ID")
+            det := accountReq("/domains/" + pathEncode(did), "GET", Json {}, jsonValue(null))
+            if det.flag("ok") {
+                entries.push(Json { domain: det.get("body") })
+            } else if det.num("status") == 404 {
+                entries.push(Json { domain: d })
+            } else {
+                entries.push(Json { domain: d, detailError: det.text("error") })
+            }
+        }
+        domainCache = jsonValue(entries)
+        domainCacheAt = now()
+        return Json { ok: true, items: entries }
+    }
+
+    listInternal := (typeId: string, accountId: string) => {
+        if typeId == "postmark-server" {
+            res := fetchServers()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for e in res.rows("items") { out.push(mapServer(accountId, e.get("server"))) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "postmark-message-stream" || typeId == "postmark-webhook" || typeId == "postmark-template" || typeId == "postmark-inbound-rule" {
+            return perServer(accountId, typeId)
+        }
+
+        if typeId == "postmark-domain" {
+            res := fetchDomains()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDomain(accountId, d.get("domain"))) }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "postmark-dns-record" {
+            res := fetchDomains()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for d in res.rows("items") {
+                if d.text("detailError") != "" {
+                    return Json { ok: false, items: [], error: d.text("detailError") }
+                }
+                for rec in mapDnsRecords(accountId, d.get("domain")) {
+                    out.push(rec)
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == "postmark-sender-signature" {
+            if accountToken == "" { return Json { ok: true, items: [] } }
+            res := listPaged(transport, http, "account", accountToken, "/senders", "SenderSignatures", Json {}, 0)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSenderSignature(accountId, s)) }
+            return Json { ok: true, items: out }
+        }
+
+        return Json { ok: false, items: [], error: "Postmark plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    loadServer := (accountId: string, serverId: string) => {
+        eRes := findServerEntry(serverId)
+        if !eRes.flag("ok") { return eRes }
+        entry := eRes.get("entry")
+        tok := entry.text("token")
+        sRes := accountToken != ""
+            ? accountReq("/servers/" + pathEncode(serverId), "GET", Json {}, jsonValue(null))
+            : serverReq(tok, "/server", "GET", Json {}, jsonValue(null))
+        if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+
+        var extras = Json {}
+        ovRes := outboundOverview(transport, http, tok, "")
+        if ovRes.flag("ok") { extras = extras.set(overviewKey(), ovRes.get("body")) }
+        delRes := serverReq(tok, "/deliverystats", "GET", Json {}, jsonValue(null))
+        if delRes.flag("ok") { extras = extras.set(deliveryKey(), delRes.get("body")) }
+        bRes := serverReq(tok, "/bounces", "GET", Json { count: 25, offset: 0 }, jsonValue(null))
+        if bRes.flag("ok") { extras = extras.set(bouncesKey(), jsonValue(bRes.get("body").rows("Bounces"))) }
+        mRes := serverReq(tok, "/messages/outbound", "GET", Json { count: 25, offset: 0 }, jsonValue(null))
+        if mRes.flag("ok") { extras = extras.set(messagesKey(), jsonValue(mRes.get("body").rows("Messages"))) }
+
+        return Json { ok: true, resource: stashOutputs(mapServer(accountId, sRes.get("body")), extras) }
+    }
+
+    getInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == "postmark-server" {
+            return loadServer(accountId, ext)
+        }
+        if typeId == "postmark-message-stream" {
+            scoped := splitScoped(ext)
+            eRes := findServerEntry(scoped.text("serverId"))
+            if !eRes.flag("ok") { return eRes }
+            entry := eRes.get("entry")
+            tok := entry.text("token")
+            sid := scoped.text("id")
+            sRes := serverReq(tok, "/message-streams/" + pathEncode(sid), "GET", Json {}, jsonValue(null))
+            if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+            s := sRes.get("body")
+            inst := mapMessageStream(accountId, entry.get("ref"), s)
+            if s.text("MessageStreamType") == "Inbound" {
+                return Json { ok: true, resource: inst }
+            }
+            var extras = Json {}
+            ovRes := outboundOverview(transport, http, tok, sid)
+            if ovRes.flag("ok") { extras = extras.set(overviewKey(), ovRes.get("body")) }
+            supRes := serverReq(tok, "/message-streams/" + pathEncode(sid) + "/suppressions/dump", "GET", Json {}, jsonValue(null))
+            if supRes.flag("ok") {
+                var limited: Json[] = []
+                for row in supRes.get("body").rows("Suppressions") {
+                    if limited.length >= 200 { break }
+                    limited.push(row)
+                }
+                extras = extras.set(suppressionsKey(), jsonValue(limited))
+            }
+            return Json { ok: true, resource: stashOutputs(inst, extras) }
+        }
+        if typeId == "postmark-webhook" {
+            scoped := splitScoped(ext)
+            eRes := findServerEntry(scoped.text("serverId"))
+            if !eRes.flag("ok") { return eRes }
+            entry := eRes.get("entry")
+            tok := entry.text("token")
+            wid := scoped.text("id")
+            wRes := serverReq(tok, "/webhooks/" + pathEncode(wid), "GET", Json {}, jsonValue(null))
+            if !wRes.flag("ok") { return Json { ok: false, error: wRes.text("error") } }
+            var extras = Json {}
+            stRes := serverReq(tok, "/webhooks/" + pathEncode(wid) + "/statistics", "GET", Json {}, jsonValue(null))
+            if stRes.flag("ok") { extras = extras.set(webhookStatsKey(), stRes.get("body")) }
+            return Json { ok: true, resource: stashOutputs(mapWebhook(accountId, entry.get("ref"), wRes.get("body")), extras) }
+        }
+        if typeId == "postmark-template" {
+            scoped := splitScoped(ext)
+            eRes := findServerEntry(scoped.text("serverId"))
+            if !eRes.flag("ok") { return eRes }
+            entry := eRes.get("entry")
+            tRes := serverReq(entry.text("token"), "/templates/" + pathEncode(scoped.text("id")), "GET", Json {}, jsonValue(null))
+            if !tRes.flag("ok") { return Json { ok: false, error: tRes.text("error") } }
+            return Json { ok: true, resource: mapTemplate(accountId, entry.get("ref"), tRes.get("body")) }
+        }
+        if typeId == "postmark-domain" {
+            dRes := accountReq("/domains/" + pathEncode(ext), "GET", Json {}, jsonValue(null))
+            if !dRes.flag("ok") { return Json { ok: false, error: dRes.text("error") } }
+            return Json { ok: true, resource: mapDomain(accountId, dRes.get("body")) }
+        }
+        if typeId == "postmark-dns-record" {
+            scoped := splitScoped(ext)
+            dRes := accountReq("/domains/" + pathEncode(scoped.text("serverId")), "GET", Json {}, jsonValue(null))
+            if !dRes.flag("ok") { return Json { ok: false, error: dRes.text("error") } }
+            for rec in mapDnsRecords(accountId, dRes.get("body")) {
+                if rec.text("externalId") == ext {
+                    return Json { ok: true, resource: rec }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Postmark plugin: " + typeId + " " + resourceId + " not found" }
+        }
+        if typeId == "postmark-sender-signature" {
+            sRes := accountReq("/senders/" + pathEncode(ext), "GET", Json {}, jsonValue(null))
+            if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+            return Json { ok: true, resource: mapSenderSignature(accountId, sRes.get("body")) }
+        }
+        allRes := listInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId || item.text("externalId") == ext {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Postmark plugin: " + typeId + " " + resourceId + " not found" }
+    }
+
+    serverField := (parentResourceId: string) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        sRes := fetchServers()
+        if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+        var options: Json[] = []
+        for e in sRes.rows("items") {
+            if e.text("token") == "" { continue }
+            options.push(Json {
+                id: e.get("ref").text("id"),
+                label: e.get("ref").text("name"),
+                description: e.get("server").text("DeliveryType")
+            })
+        }
+        var picker = Json {
+            key: "serverId",
+            label: "Server",
+            kind: "select",
+            required: true,
+            options
+        }
+        if options.length > 0 {
+            picker = picker.set("defaultValue", jsonValue(options[0].text("id")))
+        }
+        return Json { ok: true, fields: [picker] }
+    }
+
+    parentServerId := (fields: Json, parentResourceId: string) => {
+        fromParent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+        sid := fromParent != "" ? fromParent : trimmedField(fields, "serverId")
+        if sid == "" {
+            return Json { ok: false, error: "Postmark plugin: pick a server" }
+        }
+        return Json { ok: true, value: sid }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : Json {}
+        values := parsePromptValues(rawArgs)
+        ext := externalIdOf(resourceId)
+
+        if typeId == "postmark-message-stream" && (command == cmdAddSuppressions() || command == cmdRemoveSuppressions()) {
+            scoped := splitScoped(ext)
+            eRes := findServerEntry(scoped.text("serverId"))
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            emails := parseAddresses(values.text("emails"))
+            if emails.length == 0 { return ClientReply.Err("Enter at least one email address.", 0) }
+            suffix := command == cmdRemoveSuppressions() ? "/delete" : ""
+            path := "/message-streams/" + pathEncode(scoped.text("id")) + "/suppressions" + suffix
+            var failed: string[] = []
+            var idx = 0
+            for idx < emails.length {
+                var batch: Json[] = []
+                var j = 0
+                for j < suppressionBatchSize() && (idx + j) < emails.length {
+                    batch.push(Json { EmailAddress: emails[idx + j] })
+                    j = j + 1
+                }
+                res := serverReq(eRes.get("entry").text("token"), path, "POST", Json {}, Json { Suppressions: batch })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                for s in res.get("body").rows("Suppressions") {
+                    if s.text("Status") == "Failed" {
+                        msg := s.text("Message") != "" ? s.text("Message") : "failed"
+                        failed.push(s.text("EmailAddress") + ": " + msg)
+                    }
+                }
+                idx = idx + suppressionBatchSize()
+            }
+            if failed.length > 0 {
+                return ClientReply.Err("Some addresses were not changed. " + join(failed, "; "), 0)
+            }
+            return ClientReply.Ok(Json { ok: true, count: emails.length })
+        }
+
+        if typeId == "postmark-server" && command == cmdReactivateBounce() {
+            eRes := findServerEntry(ext)
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            bounceId := trim(values.text("bounceId"))
+            if bounceId == "" { return ClientReply.Err("Pick a bounce to reactivate.", 0) }
+            res := serverReq(eRes.get("entry").text("token"), "/bounces/" + pathEncode(bounceId) + "/activate", "PUT", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+
+        return ClientReply.Err("Postmark plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "postmark-server" && outputKey == "serverToken" {
+                eRes := findServerEntry(externalIdOf(resourceId))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(eRes.get("entry").text("token")))
+            }
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            field := res.get("resource").get("fields").get(outputKey)
+            if field.exists() && field.kind() != "null" {
+                return ClientReply.Ok(jsonValue(field.asText()))
+            }
+            return ClientReply.Err("Postmark plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            if rtId != "postmark-server" && rtId != "postmark-message-stream" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            ext := externalIdOf(resourceId)
+            scoped := rtId == "postmark-server" ? Json { serverId: ext, id: "" } : splitScoped(ext)
+            eRes := findServerEntry(scoped.text("serverId"))
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            ovRes := outboundOverview(transport, http, eRes.get("entry").text("token"), scoped.text("id"))
+            if !ovRes.flag("ok") { return ClientReply.Err(ovRes.text("error"), ovRes.num("status")) }
+            o := ovRes.get("body")
+            sent := o.get("Sent").kind() == "number" ? o.num("Sent") : 0
+            rate := o.get("BounceRate").kind() == "number" ? o.num("BounceRate") : 0
+            variant := rate >= 10 ? "status-error" : rate >= 5 ? "status-degraded" : "status-healthy"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Sent (30d)", value: numberText(sent, "en-US", "", -1, -1) },
+                Json { label: "Bounce rate", value: fixed(rate, 2) + "%", variant }
+            ]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            rawRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            timeRange := rangeOrDefault(rawRange)
+            ext := externalIdOf(resourceId)
+            if rtId == "postmark-server" {
+                eRes := findServerEntry(ext)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                sRes := statsSeries(transport, http, eRes.get("entry").text("token"), timeRange, "")
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Ok(sRes.get("items"))
+            }
+            if rtId == "postmark-message-stream" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                sRes := statsSeries(transport, http, eRes.get("entry").text("token"), timeRange, scoped.text("id"))
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                return ClientReply.Ok(sRes.get("items"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+
+            if typeId == "postmark-server" {
+                var colorOpts: Json[] = []
+                for c in serverColors() { colorOpts.push(Json { id: c, label: c }) }
+                var linkOpts: Json[] = []
+                for t in trackLinksValues() { linkOpts.push(Json { id: t, label: t }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        textField("name", "Name", Json { required: true, description: "Needs the account API token." }),
+                        Json {
+                            key: "color",
+                            label: "Color",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "Blue",
+                            options: colorOpts
+                        },
+                        Json {
+                            key: "deliveryType",
+                            label: "Delivery",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "Live",
+                            description: "Sandbox servers accept mail but never deliver it. This cannot be changed later.",
+                            options: [
+                                Json { id: "Live", label: "Live" },
+                                Json { id: "Sandbox", label: "Sandbox" }
+                            ]
+                        },
+                        toggleField("trackOpens", "Track opens", false, ""),
+                        Json {
+                            key: "trackLinks",
+                            label: "Track links",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "None",
+                            options: linkOpts
+                        },
+                        toggleField("smtpApiActivated", "SMTP", true, "Allow sending over SMTP as well as the API.")
+                    ]
+                })
+            }
+
+            if typeId == "postmark-message-stream" {
+                sf := serverField(parentStr)
+                if !sf.flag("ok") { return ClientReply.Err(sf.text("error"), 0) }
+                var unsubOpts: Json[] = [Json { id: "", label: "Postmark default for the type" }]
+                for u in unsubscribeHandlingValues() { unsubOpts.push(Json { id: u, label: u }) }
+                return ClientReply.Ok(Json {
+                    fields: concatJsonArrays(sf.rows("fields"), [
+                        textField("streamId", "Stream ID", Json {
+                            required: true,
+                            placeholder: "newsletters",
+                            description: "What your app passes as MessageStream when sending. Lowercase letters, numbers and dashes; it cannot be changed later."
+                        }),
+                        textField("name", "Name", Json { required: true }),
+                        Json {
+                            key: "messageStreamType",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "Transactional",
+                            options: [
+                                Json { id: "Transactional", label: "Transactional", description: "One-to-one mail your app triggers." },
+                                Json { id: "Broadcasts", label: "Broadcasts", description: "Newsletters and announcements to many recipients." }
+                            ]
+                        },
+                        textField("description", "Description", Json {}),
+                        Json {
+                            key: "unsubscribeHandlingType",
+                            label: "Unsubscribe handling",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: unsubOpts
+                        }
+                    ])
+                })
+            }
+
+            if typeId == "postmark-domain" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        textField("name", "Domain", Json { required: true, placeholder: "example.com" }),
+                        textField("returnPathDomain", "Return-Path domain", Json {
+                            placeholder: "pm-bounces.example.com",
+                            description: "Optional subdomain with a CNAME to pm.mtasv.net, for DMARC-aligned SPF."
+                        })
+                    ]
+                })
+            }
+
+            if typeId == "postmark-sender-signature" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        textField("emailAddress", "From address", Json { required: true, placeholder: "support@example.com" }),
+                        textField("name", "From name", Json { required: true }),
+                        textField("replyToEmailAddress", "Reply-To", Json {}),
+                        textField("returnPathDomain", "Return-Path domain", Json {}),
+                        textField("confirmationPersonalNote", "Note in the confirmation email", Json {
+                            description: "Up to 400 characters, shown to whoever confirms the address."
+                        })
+                    ]
+                })
+            }
+
+            if typeId == "postmark-webhook" {
+                parentId := parentStr != "" ? externalIdOf(parentStr) : ""
+                sRes := fetchServers()
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                var options: Json[] = []
+                for e in sRes.rows("items") {
+                    tok := e.text("token")
+                    sid := e.get("ref").text("id")
+                    sName := e.get("ref").text("name")
+                    if tok == "" || (parentId != "" && sid != parentId) { continue }
+                    mRes := serverReq(tok, "/message-streams", "GET", Json { MessageStreamType: "All" }, jsonValue(null))
+                    if !mRes.flag("ok") { continue }
+                    for s in mRes.get("body").rows("MessageStreams") {
+                        mid := s.text("ID")
+                        if mid == "" { continue }
+                        mName := s.text("Name") != "" ? s.text("Name") : mid
+                        options.push(Json {
+                            id: sid + "|" + mid,
+                            label: parentId != "" ? mName : sName + ": " + mName,
+                            description: s.text("MessageStreamType")
+                        })
+                    }
+                }
+                var streamPicker = Json {
+                    key: "serverStream",
+                    label: "Message stream",
+                    kind: "select",
+                    required: true,
+                    options
+                }
+                if options.length > 0 {
+                    streamPicker = streamPicker.set("defaultValue", jsonValue(options[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        streamPicker,
+                        Json { key: "url", label: "URL", kind: "text", required: true, placeholder: "https://example.com/postmark" },
+                        toggleField("delivery", "Delivery", true, ""),
+                        toggleField("bounce", "Bounce", true, ""),
+                        toggleField("bounceIncludeContent", "Include bounce content", false, ""),
+                        toggleField("spamComplaint", "Spam complaint", true, ""),
+                        toggleField("open", "Open", false, ""),
+                        toggleField("postFirstOpenOnly", "Only the first open", false, ""),
+                        toggleField("click", "Click", false, ""),
+                        toggleField("subscriptionChange", "Subscription change", false, ""),
+                        Json { key: "httpAuthUsername", label: "Basic auth username", kind: "text", required: false },
+                        Json { key: "httpAuthPassword", label: "Basic auth password", kind: "password", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "postmark-template" {
+                sf := serverField(parentStr)
+                if !sf.flag("ok") { return ClientReply.Err(sf.text("error"), 0) }
+                return ClientReply.Ok(Json {
+                    fields: concatJsonArrays(sf.rows("fields"), [
+                        textField("name", "Name", Json { required: true }),
+                        textField("alias", "Alias", Json {
+                            placeholder: "welcome-email",
+                            description: "Lets your app send by name instead of ID."
+                        }),
+                        Json {
+                            key: "templateType",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "Standard",
+                            options: [
+                                Json { id: "Standard", label: "Standard" },
+                                Json {
+                                    id: "Layout",
+                                    label: "Layout",
+                                    description: "A wrapper other templates render inside; must contain {{{@content}}}."
+                                }
+                            ]
+                        },
+                        textField("layoutTemplate", "Layout alias", Json {
+                            showWhen: Json { fieldKey: "templateType", fieldValue: "Standard" },
+                            description: "Optional alias of a layout on the same server."
+                        }),
+                        textField("subject", "Subject", Json {
+                            required: true,
+                            showWhen: Json { fieldKey: "templateType", fieldValue: "Standard" }
+                        }),
+                        Json {
+                            key: "htmlBody",
+                            label: "HTML body",
+                            kind: "code",
+                            codeLanguage: "html",
+                            required: false
+                        },
+                        textField("textBody", "Text body", Json { multiline: true })
+                    ])
+                })
+            }
+
+            if typeId == "postmark-inbound-rule" {
+                sf := serverField(parentStr)
+                if !sf.flag("ok") { return ClientReply.Err(sf.text("error"), 0) }
+                return ClientReply.Ok(Json {
+                    fields: concatJsonArrays(sf.rows("fields"), [
+                        textField("rule", "Address or domain to block", Json {
+                            required: true,
+                            placeholder: "spammer@example.com or example.com"
+                        })
+                    ])
+                })
+            }
+
+            return ClientReply.Err("Postmark plugin: \"" + typeId + "\" cannot be created from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            invalidate()
+
+            if typeId == "postmark-server" {
+                delivery := trimmedField(fields, "deliveryType")
+                var body = Json {
+                    Name: trimmedField(fields, "name"),
+                    DeliveryType: delivery != "" ? delivery : "Live"
+                }
+                if trimmedField(fields, "color") != "" { body = body.set("Color", jsonValue(trimmedField(fields, "color"))) }
+                toVal := optBoolVal(fields, "trackOpens")
+                if toVal.present() { body = body.set("TrackOpens", toVal) }
+                if trimmedField(fields, "trackLinks") != "" { body = body.set("TrackLinks", jsonValue(trimmedField(fields, "trackLinks"))) }
+                smtpVal := optBoolVal(fields, "smtpApiActivated")
+                if smtpVal.present() { body = body.set("SmtpApiActivated", smtpVal) }
+                res := accountReq("/servers", "POST", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapServer(accountId, res.get("body")))
+            }
+
+            if typeId == "postmark-message-stream" {
+                ps := parentServerId(fields, parentStr)
+                if !ps.flag("ok") { return ClientReply.Err(ps.text("error"), 0) }
+                eRes := findServerEntry(ps.text("value"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                mType := trimmedField(fields, "messageStreamType")
+                var body = Json {
+                    ID: toLower(trimmedField(fields, "streamId")),
+                    Name: trimmedField(fields, "name"),
+                    MessageStreamType: mType != "" ? mType : "Transactional"
+                }
+                if trimmedField(fields, "description") != "" {
+                    body = body.set("Description", jsonValue(trimmedField(fields, "description")))
+                }
+                handling := trimmedField(fields, "unsubscribeHandlingType")
+                if handling != "" {
+                    body = body.set("SubscriptionManagementConfiguration", Json { UnsubscribeHandlingType: handling })
+                }
+                res := serverReq(entry.text("token"), "/message-streams", "POST", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMessageStream(accountId, entry.get("ref"), res.get("body")))
+            }
+
+            if typeId == "postmark-domain" {
+                var body = Json { Name: trimmedField(fields, "name") }
+                if trimmedField(fields, "returnPathDomain") != "" {
+                    body = body.set("ReturnPathDomain", jsonValue(trimmedField(fields, "returnPathDomain")))
+                }
+                res := accountReq("/domains", "POST", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDomain(accountId, res.get("body")))
+            }
+
+            if typeId == "postmark-sender-signature" {
+                var body = Json {
+                    FromEmail: trimmedField(fields, "emailAddress"),
+                    Name: trimmedField(fields, "name")
+                }
+                if trimmedField(fields, "replyToEmailAddress") != "" {
+                    body = body.set("ReplyToEmail", jsonValue(trimmedField(fields, "replyToEmailAddress")))
+                }
+                if trimmedField(fields, "returnPathDomain") != "" {
+                    body = body.set("ReturnPathDomain", jsonValue(trimmedField(fields, "returnPathDomain")))
+                }
+                note := trimmedField(fields, "confirmationPersonalNote")
+                if note != "" {
+                    clipped := len(note) > 400 ? substring(note, 0, 400) : note
+                    body = body.set("ConfirmationPersonalNote", jsonValue(clipped))
+                }
+                res := accountReq("/senders", "POST", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSenderSignature(accountId, res.get("body")))
+            }
+
+            if typeId == "postmark-webhook" {
+                ss := split(trimmedField(fields, "serverStream"), "|")
+                rawSid := ss.length > 0 ? ss[0] : ""
+                stream := ss.length > 1 && ss[1] != "" ? ss[1] : "outbound"
+                var sid = rawSid
+                if sid == "" {
+                    ps := parentServerId(fields, parentStr)
+                    if !ps.flag("ok") { return ClientReply.Err(ps.text("error"), 0) }
+                    sid = ps.text("value")
+                }
+                eRes := findServerEntry(sid)
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                url := trimmedField(fields, "url")
+                if !testPattern("^https?://", "i", url) {
+                    return ClientReply.Err("Postmark plugin: the webhook URL must start with https://", 0)
+                }
+                var body = Json {
+                    Url: url,
+                    MessageStream: stream,
+                    Triggers: triggersFrom(fields)
+                }
+                user := trimmedField(fields, "httpAuthUsername")
+                if user != "" {
+                    body = body.set("HttpAuth", Json {
+                        Username: user,
+                        Password: fields.text("httpAuthPassword")
+                    })
+                }
+                res := serverReq(entry.text("token"), "/webhooks", "POST", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapWebhook(accountId, entry.get("ref"), res.get("body")))
+            }
+
+            if typeId == "postmark-template" {
+                ps := parentServerId(fields, parentStr)
+                if !ps.flag("ok") { return ClientReply.Err(ps.text("error"), 0) }
+                eRes := findServerEntry(ps.text("value"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                isLayout := trimmedField(fields, "templateType") == "Layout"
+                tName := trimmedField(fields, "name")
+                var body = Json {
+                    Name: tName,
+                    TemplateType: isLayout ? "Layout" : "Standard"
+                }
+                if trimmedField(fields, "alias") != "" { body = body.set("Alias", jsonValue(trimmedField(fields, "alias"))) }
+                if !isLayout && trimmedField(fields, "subject") != "" {
+                    body = body.set("Subject", jsonValue(trimmedField(fields, "subject")))
+                }
+                if !isLayout && trimmedField(fields, "layoutTemplate") != "" {
+                    body = body.set("LayoutTemplate", jsonValue(trimmedField(fields, "layoutTemplate")))
+                }
+                if fields.text("htmlBody") != "" { body = body.set("HtmlBody", jsonValue(fields.text("htmlBody"))) }
+                if fields.text("textBody") != "" { body = body.set("TextBody", jsonValue(fields.text("textBody"))) }
+                res := serverReq(entry.text("token"), "/templates", "POST", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                if created.text("Name") == "" {
+                    created = created.set("Name", jsonValue(tName))
+                }
+                return ClientReply.Ok(mapTemplate(accountId, entry.get("ref"), created))
+            }
+
+            if typeId == "postmark-inbound-rule" {
+                ps := parentServerId(fields, parentStr)
+                if !ps.flag("ok") { return ClientReply.Err(ps.text("error"), 0) }
+                eRes := findServerEntry(ps.text("value"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                res := serverReq(entry.text("token"), "/triggers/inboundrules", "POST", Json {}, Json {
+                    Rule: trimmedField(fields, "rule")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapInboundRule(accountId, entry.get("ref"), res.get("body")))
+            }
+
+            return ClientReply.Err("Postmark plugin: \"" + typeId + "\" cannot be created from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            ext := externalIdOf(resourceId)
+            invalidate()
+
+            if typeId == "postmark-server" {
+                bodyRes := serverBody(fields)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                res := accountToken != ""
+                    ? accountReq("/servers/" + pathEncode(ext), "PUT", Json {}, bodyRes.get("body"))
+                    : serverReq(serverToken, "/server", "PUT", Json {}, bodyRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                loaded := getInternal(typeId, resourceId, accountId)
+                if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                return ClientReply.Ok(loaded.get("resource"))
+            }
+
+            if typeId == "postmark-message-stream" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("Name", jsonValue(trimmedField(fields, "name"))) }
+                if fields.get("description").exists() { body = body.set("Description", jsonValue(trimmedField(fields, "description"))) }
+                handling := trimmedField(fields, "unsubscribeHandlingType")
+                if handling != "" {
+                    body = body.set("SubscriptionManagementConfiguration", Json { UnsubscribeHandlingType: handling })
+                }
+                res := serverReq(entry.text("token"), "/message-streams/" + pathEncode(scoped.text("id")), "PATCH", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMessageStream(accountId, entry.get("ref"), res.get("body")))
+            }
+
+            if typeId == "postmark-domain" {
+                res := accountReq("/domains/" + pathEncode(ext), "PUT", Json {}, Json {
+                    ReturnPathDomain: trimmedField(fields, "returnPathDomain")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDomain(accountId, res.get("body")))
+            }
+
+            if typeId == "postmark-sender-signature" {
+                curRes := accountReq("/senders/" + pathEncode(ext), "GET", Json {}, jsonValue(null))
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                var body = Json {
+                    Name: fields.get("name").exists() ? trimmedField(fields, "name") : current.text("Name")
+                }
+                if fields.get("replyToEmailAddress").exists() {
+                    body = body.set("ReplyToEmail", jsonValue(trimmedField(fields, "replyToEmailAddress")))
+                }
+                if fields.get("returnPathDomain").exists() {
+                    body = body.set("ReturnPathDomain", jsonValue(trimmedField(fields, "returnPathDomain")))
+                }
+                res := accountReq("/senders/" + pathEncode(ext), "PUT", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSenderSignature(accountId, res.get("body")))
+            }
+
+            if typeId == "postmark-webhook" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                tok := entry.text("token")
+                wid := scoped.text("id")
+                curRes := serverReq(tok, "/webhooks/" + pathEncode(wid), "GET", Json {}, jsonValue(null))
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                merged := mapWebhook(accountId, entry.get("ref"), current).get("fields").merge(fields)
+                var body = Json { Triggers: triggersFrom(merged) }
+                if fields.get("url").exists() {
+                    body = body.set("Url", jsonValue(trimmedField(fields, "url")))
+                }
+                if fields.get("httpAuthUsername").exists() || fields.text("httpAuthPassword") != "" {
+                    curAuth := current.get("HttpAuth")
+                    curUser := curAuth.kind() == "object" ? curAuth.text("Username") : ""
+                    curPass := curAuth.kind() == "object" ? curAuth.text("Password") : ""
+                    user := fields.get("httpAuthUsername").exists() ? trimmedField(fields, "httpAuthUsername") : curUser
+                    pass := fields.text("httpAuthPassword") != "" ? fields.text("httpAuthPassword") : curPass
+                    body = body.set("HttpAuth", user != "" ? Json { Username: user, Password: pass } : Json { Username: "", Password: "" })
+                }
+                res := serverReq(tok, "/webhooks/" + pathEncode(wid), "PUT", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapWebhook(accountId, entry.get("ref"), res.get("body")))
+            }
+
+            if typeId == "postmark-template" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                entry := eRes.get("entry")
+                tMap := Json {
+                    name: "Name",
+                    alias: "Alias",
+                    subject: "Subject",
+                    htmlBody: "HtmlBody",
+                    textBody: "TextBody",
+                    layoutTemplate: "LayoutTemplate"
+                }
+                var body = Json {}
+                for k in tMap.keys() {
+                    if !fields.get(k).exists() { continue }
+                    val := (k == "htmlBody" || k == "textBody") ? fields.text(k) : trimmedField(fields, k)
+                    body = body.set(tMap.text(k), jsonValue(val))
+                }
+                res := serverReq(entry.text("token"), "/templates/" + pathEncode(scoped.text("id")), "PUT", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                loaded := getInternal(typeId, resourceId, accountId)
+                if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                return ClientReply.Ok(loaded.get("resource"))
+            }
+
+            return ClientReply.Err("Postmark plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            invalidate()
+
+            if typeId == "postmark-server" {
+                res := accountReq("/servers/" + pathEncode(ext), "DELETE", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "postmark-message-stream" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                res := serverReq(eRes.get("entry").text("token"), "/message-streams/" + pathEncode(scoped.text("id")) + "/archive", "POST", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "postmark-domain" {
+                res := accountReq("/domains/" + pathEncode(ext), "DELETE", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "postmark-sender-signature" {
+                res := accountReq("/senders/" + pathEncode(ext), "DELETE", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "postmark-webhook" || typeId == "postmark-template" || typeId == "postmark-inbound-rule" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                base := typeId == "postmark-webhook" ? "/webhooks"
+                    : typeId == "postmark-template" ? "/templates"
+                    : "/triggers/inboundrules"
+                res := serverReq(eRes.get("entry").text("token"), base + "/" + pathEncode(scoped.text("id")), "DELETE", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Postmark plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+            invalidate()
+
+            if typeId == "postmark-domain" {
+                base := "/domains/" + pathEncode(ext)
+                if actionId == "verify-dkim" {
+                    res := accountReq(base + "/verifyDkim", "PUT", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    d := res.get("body")
+                    if !d.flag("DKIMVerified") && d.text("DKIMPendingHost") == "" {
+                        return ClientReply.Err("Postmark has not found the DKIM TXT record yet. DNS changes can take a while to show up.", 0)
+                    }
+                    return ClientReply.Void
+                }
+                if actionId == "verify-return-path" {
+                    res := accountReq(base + "/verifyReturnPath", "PUT", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    d := res.get("body")
+                    if d.kind() == "object" && d.get("ReturnPathDomainVerified").kind() == "boolean" && !d.flag("ReturnPathDomainVerified") {
+                        return ClientReply.Err("Postmark has not found the Return-Path CNAME yet. DNS changes can take a while to show up.", 0)
+                    }
+                    return ClientReply.Void
+                }
+                if actionId == "rotate-dkim" {
+                    res := accountReq(base + "/rotatedkim", "POST", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+
+            if typeId == "postmark-sender-signature" && actionId == "resend-confirmation" {
+                res := accountReq("/senders/" + pathEncode(ext) + "/resend", "POST", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "postmark-message-stream" && (actionId == "archive" || actionId == "unarchive") {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                res := serverReq(eRes.get("entry").text("token"), "/message-streams/" + pathEncode(scoped.text("id")) + "/" + actionId, "POST", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "postmark-webhook" && actionId == "verify" {
+                scoped := splitScoped(ext)
+                eRes := findServerEntry(scoped.text("serverId"))
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+                res := serverReq(eRes.get("entry").text("token"), "/webhooks/" + pathEncode(scoped.text("id")) + "/verify", "POST", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                if body.kind() == "object" && body.get("Success").kind() == "boolean" && !body.flag("Success") {
+                    var failed: string[] = []
+                    for r in body.rows("Results") {
+                        if r.get("Success").kind() == "boolean" && !r.flag("Success") {
+                            msg := r.text("Message") != "" ? r.text("Message") : "failed"
+                            failed.push(r.text("TriggerType") + ": " + msg)
+                        }
+                    }
+                    detail := failed.length > 0 ? join(failed, "; ") : body.text("Message")
+                    return ClientReply.Err(trim("Postmark could not reach the endpoint. " + detail), 0)
+                }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Postmark plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderPostmarkDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderPostmarkSidebar(resource),
+
+        capabilities
+    }
+}

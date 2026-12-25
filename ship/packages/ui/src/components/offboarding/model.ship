@@ -1,0 +1,111 @@
+import { present, identity } from "./checklist"
+import { needsMember, transferRequest } from "./transfer"
+import { jsonField, jsonSet, jsonQuote, jsonSubArray, jsonArrayItems } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { splitOrEmpty } from "std/str"
+import { nowIso } from "std/time"
+import { downloadText } from "std/dialog"
+import { orgRequest } from "../organization"
+import { indexed, itemBy, setText, replaceItem } from "../services/form"
+
+func path(id: string) string {
+    return id == "" ? "/offboardings" : "/offboardings/" + encodeUrlComponent(id)
+}
+
+export func readChecklist(org: string, token: string, id: string) string {
+    reply := orgRequest(org,token,"GET",path(id),"")
+    if id != "" && jsonField(reply,"error") == "" && jsonField(reply,"id") != id { return "{\"error\":\"Unknown offboarding.\"}" }
+    return present(id == "" ? "list" : "detail",reply,"")
+}
+
+export func startChecklist(org: string, token: string, email: string, aliases: string) string {
+    body := identity(email,aliases,"")
+    if jsonField(body,"error") != "" { return body }
+    return orgRequest(org,token,"POST",path(""),body)
+}
+
+export func exportChecklist(org: string, token: string, view: string) string {
+    data := orgRequest(org,token,"GET",path(jsonField(view,"id")) + "/export?format=csv","")
+    if jsonField(data,"error") != "" { return jsonField(data,"error") }
+    name := "offboarding-" + jsonField(view,"email") + "-" + splitOrEmpty(nowIso(),"T")[0] + ".csv"
+    return downloadText(name,data) ? "" : "Could not export the checklist."
+}
+
+export func update(org: string, token: string, view: string, operation: string, row: string, value: string, members: Json) string {
+    root := path(jsonField(view,"id"))
+    var method = "PATCH"
+    var url = root
+    var body = ""
+    if operation == "rescan" { url = root + "/rescan"; method = "POST" }
+    if operation == "status" && (value == "open" || value == "completed") { body = setText("{}","status",value) }
+    if operation == "alias" {
+        body = identity(jsonField(view,"email"),value,jsonField(view,"aliases"))
+        if jsonField(body,"error") != "" || jsonField(body,"unchanged") == "true" { return body }
+    }
+    if operation == "remove-alias" {
+        aliases := jsonField(view,"aliases")
+        for entry in indexed(jsonArrayItems(aliases)) {
+            if entry.data == jsonQuote(value) { body = jsonSet("{}","aliases",replaceItem(aliases,entry.index,"")) }
+        }
+    }
+    id := jsonField(row,"id")
+    if id != "" {
+        url = root + "/items/" + encodeUrlComponent(id)
+        if operation == "matchState" || operation == "status" { body = setText("{}",operation,value) }
+        if needsMember(operation) {
+            request := transferRequest(view,id,operation,value,members)
+            if request.text("error") != "" { return request.encode() }
+            method = request.text("method")
+            url = request.text("path")
+            body = request.get("body").encode()
+        }
+    }
+    if body == "" && operation != "rescan" { return "{\"error\":\"No change to send.\"}" }
+    reply := orgRequest(org,token,method,url,body)
+    if jsonField(reply,"error") != "" { return reply }
+    if id == "" { return present("detail",reply,"") }
+    updated := method == "PATCH" ? reply : jsonField(reply,"item")
+    if jsonField(updated,"id") != id { return "{\"error\":\"Unexpected checklist item.\"}" }
+    result := present("replace",jsonField(view,"source"),updated)
+    return setText(result,"notice",jsonField(reply,"message"))
+}
+
+export func cancellation(id: string) string {
+    return setText("{\"action\":\"cancel\",\"message\":\"Cancel this offboarding?\"}","checklist",id)
+}
+
+export func confirmation(id: string, row: string, action: string) string {
+    choice := itemBy(jsonSubArray(row,"actions"),"id",action)
+    if choice == "" || jsonField(choice,"transfer") == "true" { return "" }
+    target := setText(setText(setText("{}","checklist",id),"item",jsonField(row,"id")),"action",action)
+    return setText(target,"message",jsonField(choice,"label") + ": " + jsonField(row,"title") + "? This can't be undone from here.")
+}
+
+export func confirmChange(org: string, token: string, input: string, instance: string) string {
+    id := jsonField(input,"checklist")
+    action := jsonField(input,"action")
+    target := jsonField(input,"item")
+    if id == "" || (action != "cancel" && target == "") { return "{\"error\":\"Missing offboarding target.\"}" }
+    root := path(id)
+    var reply = ""
+    if action == "cancel" {
+        reply = orgRequest(org,token,"PATCH",root,"{\"status\":\"canceled\"}")
+    } else {
+        url := root + "/items/" + encodeUrlComponent(target) + "/action"
+        reply = orgRequest(org,token,"POST",url,setText("{}","action",action))
+    }
+    if jsonField(reply,"error") != "" { return reply }
+    return jsonSet(setText(input,"instance",instance),"reply",reply)
+}
+
+export func applyConfirmation(org: string, token: string, view: string, response: string) string {
+    id := jsonField(view,"id")
+    reply := jsonField(response,"reply")
+    action := jsonField(response,"action")
+    if action == "cancel" && jsonField(reply,"id") == id { return present("detail",reply,"") }
+    item := jsonField(reply,"item")
+    if jsonField(item,"id") != jsonField(response,"item") { return "{\"error\":\"Unexpected checklist item.\"}" }
+    // Removing a member also revokes their keys. Only that action needs a fresh checklist.
+    if action == "remove-member" { return readChecklist(org,token,id) }
+    return present("replace",jsonField(view,"source"),item)
+}

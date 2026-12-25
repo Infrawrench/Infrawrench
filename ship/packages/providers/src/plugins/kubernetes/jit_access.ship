@@ -1,0 +1,236 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith, contains, indexOf, substring, len, join } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { k8sFetch } from "./shared"
+
+export func clusterScope() string { return "*cluster*" }
+func rbacPrefix() string { return "/apis/rbac.authorization.k8s.io/v1" }
+func rbacGroup() string { return "rbac.authorization.k8s.io" }
+
+export func jitGrantName(grantId: string) Json {
+    matches := findMatches("[a-z0-9]+", "", toLower(grantId)).list()
+    var parts: string[] = []
+    for m in matches {
+        g := m.list()
+        if g.length > 0 && g[0].asText() != "" {
+            parts.push(g[0].asText())
+        }
+    }
+    compact := join(parts, "")
+    if compact == "" {
+        return Json { ok: false, error: "jitGrantName: empty grant id" }
+    }
+    trimmed := len(compact) > 48 ? substring(compact, 0, 48) : compact
+    return Json { ok: true, name: "iw-jit-" + trimmed }
+}
+
+func hasStatus(res: Json, code: number) bool {
+    if res.num("status") == code { return true }
+    return testPattern("\\b" + code + "\\b", "", res.text("error"))
+}
+
+export func listK8sJitScopes(parsed: Json, services: HostServices) Json {
+    res := k8sFetch(parsed, services, "/api/v1/namespaces", Json {})
+    if !res.flag("ok") { return res }
+    var names: string[] = []
+    for n in res.get("data").rows("items") {
+        nm := n.get("metadata").text("name")
+        if nm != "" { names.push(nm) }
+    }
+    ordered := sorted(names, (a: string, b: string) => compareText(a, b))
+    var scopes: Json[] = [Json {
+        id: clusterScope(),
+        name: "Whole cluster",
+        description: "A ClusterRoleBinding: the role applies in every namespace"
+    }]
+    for name in ordered {
+        scopes.push(Json { id: name, name })
+    }
+    return Json { ok: true, scopes }
+}
+
+export func parseRoleId(roleId: string) Json {
+    idx := indexOf(roleId, ":")
+    if idx < 1 {
+        return Json { ok: false, error: "Not a Kubernetes role reference: " + roleId }
+    }
+    kind := substring(roleId, 0, idx)
+    name := substring(roleId, idx + 1, len(roleId))
+    if name == "" || (kind != "Role" && kind != "ClusterRole") {
+        return Json { ok: false, error: "Not a Kubernetes role reference: " + roleId }
+    }
+    return Json { ok: true, kind, name }
+}
+
+export func listK8sJitRoles(parsed: Json, services: HostServices, scopeId: string) Json {
+    crRes := k8sFetch(parsed, services, rbacPrefix() + "/clusterroles", Json {})
+    if !crRes.flag("ok") { return crRes }
+    var roles: Json[] = []
+    for r in crRes.get("data").rows("items") {
+        name := r.get("metadata").text("name")
+        if name == "" || startsWith(name, "system:") { continue }
+        roles.push(Json {
+            id: "ClusterRole:" + name,
+            name,
+            description: "ClusterRole",
+            privileged: name == "cluster-admin" || name == "admin"
+        })
+    }
+    if scopeId != clusterScope() {
+        locRes := k8sFetch(parsed, services, rbacPrefix() + "/namespaces/" + encodeUrlComponent(scopeId) + "/roles", Json {})
+        if !locRes.flag("ok") { return locRes }
+        for r in locRes.get("data").rows("items") {
+            name := r.get("metadata").text("name")
+            if name == "" { continue }
+            roles.push(Json {
+                id: "Role:" + name,
+                name,
+                description: "Role in " + scopeId
+            })
+        }
+    }
+    ordered := sorted(roles, (a: Json, b: Json) => compareText(a.text("name"), b.text("name")))
+    return Json { ok: true, roles: ordered }
+}
+
+export func resolveK8sJitPrincipal(identity: Json) Json {
+    email := trim(identity.text("email"))
+    if email == "" { return jsonValue(null) }
+    name := identity.text("name") != "" ? identity.text("name") : email
+    return Json { id: email, name, kind: "user", email }
+}
+
+export func listK8sJitPrincipals(parsed: Json, services: HostServices, query: string) Json {
+    rbRes := k8sFetch(parsed, services, rbacPrefix() + "/rolebindings", Json {})
+    if !rbRes.flag("ok") { return rbRes }
+    crbRes := k8sFetch(parsed, services, rbacPrefix() + "/clusterrolebindings", Json {})
+    if !crbRes.flag("ok") { return crbRes }
+
+    needle := toLower(trim(query))
+    seen := dict<Json>()
+    var bindings: Json[] = []
+    for b in rbRes.get("data").rows("items") { bindings.push(b) }
+    for b in crbRes.get("data").rows("items") { bindings.push(b) }
+
+    for b in bindings {
+        for s in b.rows("subjects") {
+            sKind := s.text("kind")
+            sName := s.text("name")
+            if (sKind != "User" && sKind != "Group") || sName == "" { continue }
+            if startsWith(sName, "system:") { continue }
+            if needle != "" && !contains(toLower(sName), needle) { continue }
+            kind := sKind == "Group" ? "group" : "user"
+            seen.put(kind + ":" + sName, Json {
+                id: sName,
+                name: sName,
+                kind,
+                email: contains(sName, "@") ? jsonValue(sName) : jsonValue(null)
+            })
+        }
+    }
+    var out: Json[] = []
+    for k in seen.keys() { out.push(seen.getOr(k, Json {})) }
+    ordered := sorted(out, (a: Json, b: Json) => compareText(a.text("name"), b.text("name")))
+    return Json { ok: true, principals: ordered }
+}
+
+func bindingPath(spec: Json, name: string) string {
+    tail := name != "" ? "/" + encodeUrlComponent(name) : ""
+    scopeId := spec.text("scopeId")
+    if scopeId == clusterScope() {
+        return rbacPrefix() + "/clusterrolebindings" + tail
+    }
+    return rbacPrefix() + "/namespaces/" + encodeUrlComponent(scopeId) + "/rolebindings" + tail
+}
+
+export func buildJitBinding(spec: Json) Json {
+    role := parseRoleId(spec.text("roleId"))
+    if !role.flag("ok") { return role }
+    isCluster := spec.text("scopeId") == clusterScope()
+    if isCluster && role.text("kind") == "Role" {
+        return Json { ok: false, error: "A namespaced Role cannot be granted across the whole cluster." }
+    }
+    nameRes := jitGrantName(spec.text("grantId"))
+    if !nameRes.flag("ok") { return nameRes }
+    name := nameRes.text("name")
+
+    var labels = Json {}
+    labels = labels.set("app.kubernetes.io/managed-by", jsonValue("infrawrench"))
+    labels = labels.set("infrawrench.com/jit-grant", jsonValue(name))
+
+    var annotations = Json {}
+    annotations = annotations.set("infrawrench.com/jit-expires-at", jsonValue(spec.text("expiresAt")))
+    reason := spec.text("reason")
+    if reason != "" {
+        rVal := len(reason) > 500 ? substring(reason, 0, 500) : reason
+        annotations = annotations.set("infrawrench.com/jit-reason", jsonValue(rVal))
+    }
+
+    var meta = Json { name, labels, annotations }
+    if !isCluster {
+        meta = meta.set("namespace", jsonValue(spec.text("scopeId")))
+    }
+
+    principal := spec.get("principal")
+    body := Json {
+        apiVersion: rbacGroup() + "/v1",
+        kind: isCluster ? "ClusterRoleBinding" : "RoleBinding",
+        metadata: meta,
+        roleRef: Json { apiGroup: rbacGroup(), kind: role.text("kind"), name: role.text("name") },
+        subjects: [Json {
+            kind: principal.text("kind") == "group" ? "Group" : "User",
+            apiGroup: rbacGroup(),
+            name: principal.text("id")
+        }]
+    }
+    return Json { ok: true, name, body }
+}
+
+export func grantK8sJitAccess(parsed: Json, services: HostServices, spec: Json) Json {
+    built := buildJitBinding(spec)
+    if !built.flag("ok") { return built }
+    name := built.text("name")
+    var hdrs = Json {}
+    hdrs = hdrs.set("Content-Type", jsonValue("application/json"))
+    res := k8sFetch(parsed, services, bindingPath(spec, ""), Json {
+        method: "POST",
+        headers: hdrs,
+        body: built.get("body").encode()
+    })
+    if !res.flag("ok") {
+        if !hasStatus(res, 409) { return res }
+        var patchHdrs = Json {}
+        patchHdrs = patchHdrs.set("Content-Type", jsonValue("application/merge-patch+json"))
+        var patchAnn = Json {}
+        patchAnn = patchAnn.set("infrawrench.com/jit-expires-at", jsonValue(spec.text("expiresAt")))
+        patchBody := Json { metadata: Json { annotations: patchAnn } }
+        k8sFetch(parsed, services, bindingPath(spec, name), Json {
+            method: "PATCH",
+            headers: patchHdrs,
+            body: patchBody.encode()
+        })
+    }
+    return Json { ok: true, result: Json { ref: name } }
+}
+
+export func revokeK8sJitAccess(parsed: Json, services: HostServices, spec: Json) Json {
+    nameRes := jitGrantName(spec.text("grantId"))
+    if !nameRes.flag("ok") { return nameRes }
+    res := k8sFetch(parsed, services, bindingPath(spec, nameRes.text("name")), Json { method: "DELETE" })
+    if !res.flag("ok") && !hasStatus(res, 404) { return res }
+    return Json { ok: true }
+}
+
+export func checkK8sJitAccess(parsed: Json, services: HostServices, spec: Json) Json {
+    nameRes := jitGrantName(spec.text("grantId"))
+    if !nameRes.flag("ok") { return nameRes }
+    res := k8sFetch(parsed, services, bindingPath(spec, nameRes.text("name")), Json {})
+    if !res.flag("ok") {
+        if hasStatus(res, 404) { return Json { ok: true, presence: "absent" } }
+        return res
+    }
+    return Json { ok: true, presence: "present" }
+}

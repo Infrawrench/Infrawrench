@@ -1,0 +1,83 @@
+import { localConnection } from "@infrawrench/ship-providers/live/connect"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import { readJson, jsonField, jsonSubArray, jsonQuote } from "std/json"
+import { session } from "std/session"
+import { Asking, cloudTask, localTask } from "../ssh/onHost"
+import { connectionRequest } from "./connections"
+
+export struct OutputKey {
+    output: string
+    key: string
+}
+
+export func connectionTarget(view: string) string {
+    return "{\"accountId\":" + jsonQuote(jsonField(view,"accountId")) + ",\"resourceId\":" + jsonQuote(jsonField(view,"resourceId")) + ",\"resourceTypeId\":" + jsonQuote(jsonField(view,"resourceTypeId")) + ",\"pluginId\":" + jsonQuote(jsonField(view,"pluginId")) + ",\"name\":" + jsonQuote(jsonField(view,"resourceDisplayName")) + ",\"sshHost\":" + jsonQuote(jsonField(view,"sshHost")) + ",\"defaultSshUsername\":" + jsonQuote(jsonField(view,"defaultSshUsername")) + "}"
+}
+
+export func connectionTemplates(org: string, token: string, source: string, target: string) string {
+    if org == "" {
+        origin := readJson(source)
+        input := Json { action: "templates", path: localAccountDbPath(), sourceAccountId: origin.get("accountId"), sourceResourceTypeId: origin.get("resourceTypeId"), target: readJson(target) }
+        return localConnection(input, session((_line: string) => true, () => ""))
+    }
+    body := "{\"sourcePluginId\":" + jsonQuote(jsonField(source,"pluginId")) + ",\"sourceResourceTypeId\":" + jsonQuote(jsonField(source,"resourceTypeId")) + ",\"targetAccountId\":" + jsonQuote(jsonField(target,"accountId")) + ",\"targetPluginId\":" + jsonQuote(jsonField(target,"pluginId")) + "}"
+    return settingsApiPost(org,token,"/connect/templates",body)
+}
+
+export func templateKeys(response: string, id: string) OutputKey[] {
+    var out: OutputKey[] = []
+    for template in jsonSubArray(response,"templates") {
+        if jsonField(template,"id") == id {
+            for row in jsonSubArray(template,"entries") {
+                out.push(OutputKey { output: jsonField(row,"outputKey"), key: jsonField(row,"envKey") })
+            }
+        }
+    }
+    return out
+}
+
+export func changeOutputKey(entries: OutputKey[], output: string, value: string) OutputKey[] {
+    var out: OutputKey[] = []
+    for entry in entries {
+        out.push(OutputKey { output: entry.output, key: entry.output == output ? value : entry.key })
+    }
+    return out
+}
+
+export func templateLabel(template: string) string {
+    label := jsonField(template,"label")
+    return label == "" ? jsonField(template,"displayName") : label
+}
+
+export func templateSpaces(response: string) string[] {
+    var out: string[] = []
+    for item in jsonSubArray(response,"namespaces") {
+        name := jsonField("{\"name\":" + item + "}","name")
+        if name != "" { out.push(name) }
+    }
+    return out
+}
+
+export func connectionBody(source: string, target: string, template: string, effective: string, keys: OutputKey[], mode: string, namespace: string, name: string, user: string, keyId: string, port: number, path: string, append: bool, format: string) string {
+    var entries: Json[] = []
+    for row in keys { entries.push(Json { key: row.key, output: row.output }) }
+    return Json {
+        source: readJson(source), target: readJson(target), templateId: template, effectiveType: effective,
+        entries, destination: mode, namespace, name, user, keyId, port, path, append, format
+    }.encode()
+}
+
+// Returns what went wrong, or "".
+export func submitConnection(org: string, token: string, input: string, asking: Asking) string {
+    draft := readJson(input).set("local", org == "")
+    form := connectionRequest(draft.encode())
+    if form.text("error") != "" { return form.text("error") }
+    body := form.get("body")
+    secret := draft.text("destination") == "secret"
+    answer := org == ""
+        ? localTask("connect", body.merge(Json { action: secret ? "secret" : "env", target: draft.get("target"), sshHost: body.get("targetSshHost"), sshUser: body.get("sshUsername") }), asking)
+        : cloudTask(org, token, secret ? "/connect/secret-export" : "/connect/env-deploy", body, 90, asking)
+    if answer.text("error") != "" { return answer.text("error") }
+    return answer.flag("ok") ? "" : "Couldn’t confirm the connection."
+}

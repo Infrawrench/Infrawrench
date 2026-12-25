@@ -1,0 +1,220 @@
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { join, len, split, startsWith, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { jsonColumn, stringsOf } from "./auth"
+import { Lending, resourceColumns, branchColumn, lendingRows, mostEntries, readGranted, refusedLend, valueProblem, whoAllowed } from "./ci_lend_values"
+import { scopeRefusal } from "./ci_scope"
+import { gitForgeBase } from "./git_forge"
+import { isCommit, readToken, repoPath } from "./git_tokens"
+import { githubFile } from "./github"
+import { entriesIn, expanded, hasEnvironment, parseEnvFile, substitutions } from "./ci_infraenv"
+import { ask } from "./outbound"
+
+// `.infraenv` files lent to a run's jobs. The file is the repository's, so
+// anyone who can push can edit it: what a job gets from it is decided by the
+// same grants as everything else, never by the file. One variable that may not
+// be lent refuses the whole file, so a job never runs with an empty value.
+
+const MOST_SOURCE = 262144
+const NAMED_LIMIT = 10
+
+// The name the runners look a file's variables up by.
+func useKey(use: Json) string {
+    var out = Json { path: use.get("path") }
+    if use.get("environment").kind() == "string" { out = out.set("environment", use.get("environment")) }
+    var vars = Json {}
+    for name in sorted(use.get("vars").keys(), compareText) { vars = vars.set(name, use.get("vars").get(name)) }
+    return (vars.keys().length > 0 ? out.set("vars", vars) : out).encode()
+}
+
+struct Source {
+    text: string
+    found: bool
+    problem: string
+}
+
+func unread(problem: string) Source { return Source { text: "", found: false, problem } }
+
+func fromForge(lending: Lending, path: string) Source {
+    run := lending.run
+    if !isCommit(run.text("sha")) { return unread("") }
+    token := readToken(lending.services, run.text("git_repository_id"), "env-file", 600)
+    if token.problem != "" { return unread(token.problem) }
+    var parts: string[] = []
+    for part in split(path, "/") { if part != "" { parts.push(encodeUrlComponent(part)) } }
+    reply := ask(lending.services, Json { method: "GET", url: gitForgeBase() + "/" + repoPath(run.text("repo_full_name")) + "/raw/" + run.text("sha") + "/" + join(parts, "/"), own: true, timeoutMs: 20000, headers: Json { authorization: "Bearer " + token.token, "user-agent": "infrawrench-ci" } })
+    status := reply.num("status")
+    if status == 404 { return unread("") }
+    if status == 0 { return unread(reply.text("error")) }
+    if status < 200 || status >= 300 { return unread("ombud.io answered " + status + " for " + path) }
+    return Source { text: reply.text("body"), found: true, problem: "" }
+}
+
+func sourceOf(lending: Lending, path: string) Source {
+    run := lending.run
+    if run.text("git_repository_id") != "" { return fromForge(lending, path) }
+    got := githubFile(lending.services, run.num("installation_id"), run.text("repo_full_name"), path, run.text("sha"))
+    if !got.done { return unread(got.message) }
+    return got.value.present() ? Source { text: got.value.text("content"), found: true, problem: "" } : unread("")
+}
+
+// A resource some variable reads: {variable, output, row}.
+struct Uses {
+    items: Json[]
+    refused: string
+}
+
+func one(problem: string) Uses {
+    var items: Json[] = []
+    return Uses { items, refused: problem }
+}
+
+func resourceFor(lending: Lending, variable: string, where: string, value: Json) Uses {
+    reads := "`" + variable + "` in " + where + " reads "
+    if value.text("kind") == "resource" {
+        rows := lendingRows(lending, "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(lending.orgId), value.get("resourceId")])
+        return rows.length > 0 ? Uses { items: rows, refused: "" } : one(reads + "resource " + value.text("resourceId") + ", which is not in this organization")
+    }
+    account := value.text("account")
+    var args = [jsonValue(lending.orgId), value.get("pluginId"), value.get("typeId"), value.get("name")]
+    if account != "" { args.push(jsonValue(account)) }
+    rows := lendingRows(lending, "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND plugin_id = $2 AND resource_type_id = $3 AND display_name = $4 AND deleted_at IS NULL AND account_id IN (SELECT id FROM accounts" + (account != "" ? " WHERE display_name = $5" : "") + ") ORDER BY id LIMIT " + NAMED_LIMIT, args)
+    kind := value.text("pluginId") + "/" + value.text("typeId")
+    what := "a " + kind + (account != "" ? "@" + account : "") + " named \"" + value.text("name") + "\""
+    if rows.length == 0 { return one(reads + what + ", and there is none") }
+    if rows.length > 1 { return one(reads + what + ", and " + (rows.length >= NAMED_LIMIT ? NAMED_LIMIT + " or more" : "" + rows.length) + " match; add the account, as \"" + kind + "@<account>\", or pin one by id") }
+    return Uses { items: rows, refused: "" }
+}
+
+func namesOf(grants: Json[]) string {
+    var names: string[] = []
+    for g in grants { names.push(g.text("ci_name")) }
+    return join(names, ", ")
+}
+
+// The grant a variable is lent under, or {refused}.
+func grantFor(lending: Lending, variable: string, output: string, resource: Json, where: string) Json {
+    run := lending.run
+    shown := resource.text("display_name")
+    what := "`" + variable + "` in " + where + " reads " + output + " of " + shown + " (" + resource.text("plugin_id") + "/" + resource.text("resource_type_id") + ")"
+    grants := lendingRows(lending, "SELECT * FROM ci_resource_grants WHERE organization_id = $1 AND resource_id = $2", [jsonValue(lending.orgId), resource.get("id")])
+    if grants.length == 0 { return Json { refused: what + ", which is not granted to CI; grant " + shown + " to CI with the output " + output + " for " + run.text("repo_full_name") } }
+    var current: Json[] = []
+    var covering: Json[] = []
+    for g in grants {
+        if g.num("resource_incarnation") != resource.num("incarnation") { continue }
+        current.push(g)
+        if scopeRefusal("", run, lending.personal, jsonColumn(g, "repos"), branchColumn(g, "branch_pattern")) == "" { covering.push(g) }
+    }
+    if current.length == 0 { return Json { refused: what + ", which was deleted and created again since it was granted to CI; grant it again" } }
+    if covering.length == 0 { return Json { refused: what + ", which is not granted to CI for " + run.text("repo_full_name") + " on " + run.text("head_ref") + "; widen its grant (" + namesOf(current) + ") to this repository and branch" } }
+    for g in covering { if includes(stringsOf(jsonColumn(g, "outputs")), output) { return g } }
+    return Json { refused: what + ", an output that is not granted to CI; tick " + output + " on its grant (" + namesOf(covering) + ")" }
+}
+
+func lendFile(lending: Lending, use: Json) Json {
+    path := use.text("path")
+    environment := use.text("environment")
+    where := path + (environment != "" ? " (environment " + environment + ")" : "")
+    repo := lending.run.text("repo_full_name")
+    sha := substring(lending.run.text("sha"), 0, 7)
+    source := sourceOf(lending, path)
+    if source.problem != "" { return refusedLend(path + " could not be read at " + sha + ": " + source.problem) }
+    if !source.found { return refusedLend(path + " is not in " + repo + " at " + sha) }
+    if len(source.text) > MOST_SOURCE { return refusedLend(path + " is larger than " + MOST_SOURCE + " characters, the most an environment file may be") }
+    file := parseEnvFile(source.text)
+    if file.problems.length > 0 {
+        worst := file.problems[0]
+        return refusedLend(path + " has " + (file.problems.length == 1 ? "a problem" : file.problems.length + " problems") + ": " + (worst.num("line") > 0 ? "line " + worst.num("line") + ": " : "") + worst.text("message"))
+    }
+    if file.org != "" && file.org != lending.orgId { return refusedLend(path + " is pinned to another organization (`org` under [infrawrench]), so it is not resolved for this one") }
+    if environment != "" && !hasEnvironment(file, environment) { return refusedLend(path + " has no [env." + environment + "] section") }
+
+    vars := substitutions(file, environment, use.get("vars").kind() == "object" ? use.get("vars") : Json {})
+    var env = Json {}
+    var secrets = Json {}
+    var summary: string[] = []
+    var byId: Json[] = []
+    var byName: Json[] = []
+    for entry in entriesIn(file, environment) {
+        key := entry.text("key")
+        variable := "`" + key + "` in " + where + " (line " + entry.num("line") + ")"
+        if startsWith(key, "IWCI_") { return refusedLend(variable + ": `IWCI_*` variables are the runner's") }
+        value := expanded(entry.get("value"), vars)
+        if value.text("problem") != "" { return refusedLend(variable + ": " + value.text("problem") + ", or in the job's `env-file.vars`") }
+        kind := value.text("kind")
+        if kind == "literal" {
+            shown := jsonValue([Json { text: value.text("value") }])
+            problem := valueProblem(shown)
+            if problem != "" { return refusedLend(variable + " " + problem) }
+            env = env.set(key, shown)
+            summary.push(key)
+        } else if kind == "secret" {
+            name := value.text("name")
+            if split(name, "").length > 128 || name == "" || testPattern("\\p{Cc}", "", name) { return refusedLend(variable + " reads secret(\"" + name + "\"), which is not a secret's name") }
+            // Only its name: the runners fill it in from the run's own secrets.
+            secrets = secrets.set(key, jsonValue(name))
+            summary.push(key + " (CI secret " + name + ")")
+        } else if kind == "resource" { byId.push(Json { key, value }) } else { byName.push(Json { key, value }) }
+    }
+
+    // Everything is found, then checked, before any of it is read.
+    for item in byName { byId.push(item) }
+    var uses: Json[] = []
+    for item in byId {
+        found := resourceFor(lending, item.text("key"), where, item.get("value"))
+        if found.refused != "" { return refusedLend(found.refused) }
+        uses.push(Json { variable: item.get("key"), output: item.get("value").get("output"), row: found.items[0] })
+    }
+    var granted: Json[] = []
+    for use_ in uses {
+        grant := grantFor(lending, use_.text("variable"), use_.text("output"), use_.get("row"), where)
+        if grant.text("refused") != "" { return refusedLend(grant.text("refused")) }
+        granted.push(use_.set("grant", grant))
+    }
+    values := dict<string>()
+    parts := dict<Json>()
+    for g in granted {
+        variable := g.text("variable")
+        output := g.text("output")
+        row := g.get("row")
+        about := "`" + variable + "` in " + where + ": " + output + " of " + row.text("display_name") + " "
+        key := row.text("id") + "\u0000" + output
+        if !values.has(key) {
+            read := readGranted(lending.services, lending.orgId, g.get("grant"), row, output)
+            if read.problem != "" { return refusedLend(about + "could not be read: " + read.problem) }
+            values.put(key, read.value)
+        }
+        value := jsonValue(values.getOr(key, ""))
+        if value.asText() == "" { return refusedLend(about + "is empty") }
+        problem := valueProblem(value)
+        if problem != "" { return refusedLend(about + problem) }
+        env = env.set(variable, value)
+        summary.push(variable + " (resource " + g.get("grant").text("ci_name") + ", " + output + ")")
+        id := g.get("grant").text("id")
+        said := parts.getOr(id, Json { grant: g.get("grant"), text: "" })
+        parts.put(id, said.set("text", jsonValue((said.text("text") != "" ? said.text("text") + ", " : "") + output + " as " + variable)))
+    }
+
+    // By name, never by value.
+    for part in parts.values() {
+        lending.records.push(Json { kind: "resource", name: part.get("grant").get("ci_name"), entityId: part.get("grant").get("id"), allowedBy: whoAllowed(part.get("grant")), summary: substring("outputs " + part.text("text") + " through " + where, 0, 1024) })
+    }
+    lending.records.push(Json { kind: "env-file", name: where, entityId: repo + ":" + path, allowedBy: jsonValue(null), summary: substring(summary.length + " variables from " + path + " at " + sha + ": " + join(summary, ", "), 0, 4096) })
+    var out = Json {}
+    if env.keys().length > 0 { out = out.set("env", env) }
+    return secrets.keys().length > 0 ? out.set("secrets", secrets) : out
+}
+
+export func lendEnvFiles(lending: Lending, access: Json[]) Json {
+    var out = Json {}
+    for job in access {
+        use := job.get("envFile")
+        if use.kind() != "object" { continue }
+        key := useKey(use)
+        if !out.get(key).exists() && out.keys().length < mostEntries() { out = out.set(key, lendFile(lending, use)) }
+    }
+    return out
+}

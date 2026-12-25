@@ -1,0 +1,141 @@
+import { includes } from "std/collections"
+import { split, trim, toLower } from "std/str"
+
+export func defaultVoice() string { return "alloy" }
+export func defaultTtsModel() string { return "gpt-4o-mini-tts-2025-12-15" }
+export func defaultSttModel() string { return "gpt-4o-transcribe" }
+export func diarizeModel() string { return "gpt-4o-transcribe-diarize" }
+export func verboseJsonModel() string { return "whisper-1" }
+export func autoLanguage() string { return "auto" }
+export func maxTtsCharacters() number { return 4096 }
+export func maxAudioBytes() number { return 25 * 1024 * 1024 }
+
+export func ttsVoices() Json[] {
+    return [
+        Json { id: "alloy", label: "Alloy", description: "Neutral, even-toned (the API default)" },
+        Json { id: "ash", label: "Ash", description: "Warm and conversational" },
+        Json { id: "ballad", label: "Ballad", description: "Soft, expressive, slower cadence" },
+        Json { id: "coral", label: "Coral", description: "Bright and upbeat" },
+        Json { id: "echo", label: "Echo", description: "Calm and measured" },
+        Json { id: "sage", label: "Sage", description: "Steady and reassuring" },
+        Json { id: "shimmer", label: "Shimmer", description: "Light and airy" },
+        Json { id: "verse", label: "Verse", description: "Narrative, story-telling delivery" },
+        Json { id: "marin", label: "Marin", description: "Natural conversational voice" },
+        Json { id: "cedar", label: "Cedar", description: "Deeper, grounded conversational voice" }
+    ]
+}
+
+export func speechModels() Json[] {
+    return [
+        Json {
+            id: defaultTtsModel(),
+            label: "gpt-4o-mini-tts (2025-12-15)",
+            description: "Text-to-speech · steerable with the tone instructions box"
+        },
+        Json { id: "tts-1", label: "tts-1", description: "Text-to-speech · lowest latency, no steering" },
+        Json { id: "tts-1-hd", label: "tts-1-hd", description: "Text-to-speech · higher fidelity" },
+        Json {
+            id: "gpt-4o-transcribe",
+            label: "gpt-4o-transcribe",
+            description: "Transcription · highest accuracy"
+        },
+        Json {
+            id: "gpt-4o-mini-transcribe",
+            label: "gpt-4o-mini-transcribe",
+            description: "Transcription · cheaper and faster"
+        },
+        Json {
+            id: "gpt-transcribe",
+            label: "gpt-transcribe",
+            description: "Transcription · supports keyword biasing and multi-language hints"
+        },
+        Json {
+            id: "whisper-1",
+            label: "whisper-1",
+            description: "Transcription · the only model that returns word timestamps"
+        },
+        Json {
+            id: diarizeModel(),
+            label: "gpt-4o-transcribe-diarize",
+            description: "Transcription · labels each segment with a speaker"
+        }
+    ]
+}
+
+export func sttLanguages() Json[] {
+    return [
+        Json { id: autoLanguage(), label: "Auto-detect" },
+        Json { id: "en", label: "English" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "pl", label: "Polish" },
+        Json { id: "ru", label: "Russian" },
+        Json { id: "uk", label: "Ukrainian" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "zh", label: "Chinese" }
+    ]
+}
+
+export func acceptedAudioTypes() string[] {
+    return [
+        "audio/flac",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/mpga",
+        "audio/m4a",
+        "audio/ogg",
+        "audio/wav",
+        "audio/webm",
+        "video/mp4",
+        "video/mpeg",
+        "video/webm",
+        ".flac",
+        ".mp3",
+        ".mp4",
+        ".mpeg",
+        ".mpga",
+        ".m4a",
+        ".ogg",
+        ".wav",
+        ".webm"
+    ]
+}
+
+export func isTtsModel(modelId: string) bool {
+    return includes(["gpt-4o-mini-tts-2025-12-15", "gpt-4o-mini-tts", "tts-1", "tts-1-hd"], modelId)
+}
+
+export func isSttModel(modelId: string) bool {
+    return includes([
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+        "gpt-4o-mini-transcribe-2025-12-15",
+        "gpt-transcribe",
+        "whisper-1",
+        "gpt-4o-transcribe-diarize"
+    ], modelId)
+}
+
+export func isLegacyTtsModel(modelId: string) bool {
+    return includes(["tts-1", "tts-1-hd"], modelId)
+}
+
+export func audioFileName(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" || base == "video/webm" { return "clip.webm" }
+    if base == "audio/mp4" || base == "video/mp4" || base == "audio/x-m4a" { return "clip.mp4" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "clip.mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave" { return "clip.wav" }
+    if base == "audio/ogg" { return "clip.ogg" }
+    if base == "audio/flac" || base == "audio/x-flac" { return "clip.flac" }
+    return "clip.webm"
+}

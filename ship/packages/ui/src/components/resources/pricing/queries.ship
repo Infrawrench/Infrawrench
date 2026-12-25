@@ -1,0 +1,292 @@
+import { compareText, concat, filter, includes, map, sorted, unique } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { join, len, replace, split, startsWith, stripPrefix, substring, toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+
+// What a resource's page asks the instance price warehouse, and what it makes
+// of the answers. The server only ever runs these as read-only queries.
+
+const LIST_ONLY = "usage_type NOT LIKE '%Unused%' AND usage_type NOT LIKE 'ExtendedSupport%'"
+
+// The columns of a price that tell its variants apart. Others are "variant.<key>".
+func pricingDimensions() string[] {
+    return ["operating_system", "tenancy", "database_engine", "database_edition", "deployment_option", "deployment_model", "engine_media_type", "cache_engine", "software_type", "component", "pre_installed_sw", "license_model", "capacity_status"]
+}
+
+func quoted(value: string) string { return "'" + replace(replace(value, "\\", "\\\\"), "'", "\\'") + "'" }
+
+func selected(selection: Json) string {
+    var sql = ""
+    for key in selection.keys() {
+        // A price that does not say is one for every value.
+        value := " IN (" + quoted(selection.text(key)) + ", '')"
+        if includes(pricingDimensions(), key) { sql = sql + " AND " + key + value }
+        else if testPattern("^variant\\.[A-Za-z0-9_]+$", "", key) { sql = sql + " AND variant[" + quoted(stripPrefix(key, "variant.")) + "]" + value }
+    }
+    return sql
+}
+
+// "instanceFamily" and "instance_family" as "Instance Family".
+func titled(key: string) string {
+    plain := replace(replace(key, "_", " "), "-", " ")
+    var spaced = ""
+    for i := 0; i < len(plain); i++ { spaced = spaced + (testPattern("^[a-z0-9][A-Z]$", "", i == 0 ? "" : substring(plain, i - 1, i + 1)) ? " " : "") + plain[i] }
+    var words: string[] = []
+    for word in split(spaced, " ") { if word != "" { words.push(toUpper(substring(word, 0, 1)) + substring(word, 1, len(word))) } }
+    return join(words, " ")
+}
+
+func ofType(platform: string, name: string) string { return "platform = " + quoted(platform) + " AND instance_type = " + quoted(name) }
+
+export func specsSql(platform: string, name: string) string {
+    return "SELECT family, architecture, vcpu, memory_gib, gpus, gpu_memory_gib, gpu_model, processor, clock_speed_ghz, network_performance, storage, category, current_generation, regions_offered, first_listed, retired_at, attributes FROM instance_types WHERE " + ofType(platform, name) + " LIMIT 1"
+}
+
+export func freshnessSql(platform: string) string { return "SELECT argMax(price_list_to, synced_at) AS asOf FROM sync_state WHERE source = " + quoted(platform) }
+
+export func regionsSql(platform: string, name: string) string { return "SELECT DISTINCT region FROM prices WHERE " + ofType(platform, name) + " AND current AND pricing = 'on_demand' ORDER BY region" }
+
+export func regionNamesSql(platform: string) string { return "SELECT region, location FROM regions WHERE source = " + quoted(platform) + " LIMIT 2000" }
+
+export func offersSql(platform: string, name: string, region: string) string {
+    return "SELECT pricing, lease, offering_class, purchase_option, " + join(pricingDimensions(), ", ") + ", variant, hourly_usd, upfront_usd, effective_hourly_usd FROM prices WHERE " + ofType(platform, name) + " AND region = " + quoted(region) + " AND current AND " + LIST_ONLY
+}
+
+export func byRegionSql(platform: string, name: string, selection: Json) string {
+    return "SELECT region, toUnixTimestamp(valid_from) AS validFrom, toUnixTimestamp(valid_to) AS validTo, effective_hourly_usd AS price FROM prices WHERE " + ofType(platform, name) + " AND pricing = 'on_demand' AND " + LIST_ONLY + selected(selection)
+}
+
+export func spotByRegionSql(platform: string, name: string, selection: Json) string {
+    return "SELECT region, min(effective_hourly_usd) AS price FROM prices WHERE " + ofType(platform, name) + " AND pricing = 'spot' AND current" + selected(selection) + " GROUP BY region"
+}
+
+export func historySql(platform: string, name: string, region: string, selection: Json) string {
+    return "SELECT pricing, lease, offering_class, purchase_option, toUnixTimestamp(valid_from) AS validFrom, toUnixTimestamp(valid_to) AS validTo, effective_hourly_usd AS price FROM prices WHERE " + ofType(platform, name) + " AND region = " + quoted(region) + " AND pricing != 'spot' AND " + LIST_ONLY + selected(selection) + " ORDER BY valid_from"
+}
+
+// One point a day, which is all that a chart can show.
+export func spotHistorySql(platform: string, name: string, region: string, selection: Json) string {
+    return "SELECT toUnixTimestamp(toStartOfDay(valid_from)) AS at, min(effective_hourly_usd) AS price FROM prices WHERE " + ofType(platform, name) + " AND region = " + quoted(region) + " AND pricing = 'spot'" + selected(selection) + " GROUP BY at ORDER BY at"
+}
+
+export func familySql(platform: string, family: string, region: string, selection: Json) string {
+    return "SELECT instance_type AS instanceType, any(vcpu) AS vcpu, any(memory_gib) AS memoryGib, any(gpus) AS gpus, min(effective_hourly_usd) AS price FROM prices WHERE platform = " + quoted(platform) + " AND family = " + quoted(family) + " AND region = " + quoted(region) + " AND current AND pricing = 'on_demand' AND " + LIST_ONLY + selected(selection) + " GROUP BY instance_type ORDER BY price, instance_type"
+}
+
+export func changesSql(platform: string, name: string, region: string) string {
+    return "SELECT attribute, toUnixTimestamp(at) AS at, value FROM attribute_changes WHERE " + ofType(platform, name) + " AND region IN (" + quoted(region) + ", '') ORDER BY at"
+}
+
+// The type's own page on the price site.
+export func pricePage(platform: string, name: string, region: string) string {
+    paths := Json { azure: "/azure/vms", gcp: "/gcp/compute", alibaba: "/alibaba/ecs", runpod: "/runpod/pods" }
+    base := paths.text(platform) != "" ? paths.text(platform) : "/aws/" + encodeUrlComponent(platform)
+    return "https://instances.infrawrench.com" + base + "/" + encodeUrlComponent(name) + (region == "" ? "" : "?region=" + encodeUrlComponent(region))
+}
+
+// One object a row, by the names of its columns.
+export func namedRows(answer: Json) Json[] {
+    columns := answer.rows("columns")
+    return map(answer.rows("rows"), (row: Json) => {
+        var named = Json {}
+        for i, column := range columns { named = named.set(column.text("name"), row.at(i)) }
+        return named
+    })
+}
+
+export struct Offer {
+    pricing: string
+    lease: string
+    // Such as "standard|No Upfront".
+    term: string
+    // Of what tells variants apart, only what this one has.
+    dimensions: Json
+    hourly: number
+    upfront: number
+    effective: number
+}
+
+export func offersOf(rows: Json[]) Offer[] {
+    return map(rows, (row: Json) => {
+        var dimensions = Json {}
+        for key in pricingDimensions() { if row.text(key) != "" { dimensions = dimensions.set(key, row.text(key)) } }
+        // A map arrives as text.
+        variant := readJson(row.text("variant"))
+        if variant.kind() == "object" { for key in variant.keys() { if variant.text(key) != "" { dimensions = dimensions.set("variant." + key, variant.text(key)) } } }
+        return Offer { pricing: row.text("pricing"), lease: row.text("lease"), term: termOf(row), dimensions, hourly: row.num("hourly_usd"), upfront: row.num("upfront_usd"), effective: row.num("effective_hourly_usd") }
+    })
+}
+
+export func termOf(row: Json) string { return row.text("offering_class") + "|" + row.text("purchase_option") }
+
+export struct Choice {
+    key: string
+    values: string[]
+    value: string
+}
+
+export struct Selection {
+    values: Json
+    // Only those with more than one value to choose from.
+    choices: Choice[]
+}
+
+func ordered(values: string[]) string[] { return sorted(unique(values), (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0) }
+
+// The variant on sale that is nearest to what is wanted, a list of {key, value}
+// with the most important first. Each choice narrows what the next can offer;
+// one that nobody asked about opens at its cheapest.
+export func resolveSelection(offers: Offer[], wanted: Json[]) Selection {
+    onDemand := filter(offers, (offer: Offer) => offer.pricing == "on_demand")
+    var pool = onDemand.length > 0 ? onDemand : offers
+    var variants: string[] = []
+    for offer in pool { for key in offer.dimensions.keys() { if startsWith(key, "variant.") { variants.push(key) } } }
+    canonical := concat(pricingDimensions(), ordered(variants))
+    var values = Json {}
+    var found: Choice[] = []
+    for key in unique(concat(map(wanted, (want: Json) => want.text("key")), canonical)) {
+        var listed: string[] = []
+        for offer in pool { if offer.dimensions.text(key) != "" { listed.push(offer.dimensions.text(key)) } }
+        options := ordered(listed)
+        if options.length == 0 { continue }
+        var value = ""
+        for want in wanted { if want.text("key") == key && includes(options, want.text("value")) { value = want.text("value") } }
+        if value == "" {
+            var lowest = 0
+            for offer in pool {
+                own := offer.dimensions.text(key)
+                if own != "" && (value == "" || offer.effective < lowest) { value = own; lowest = offer.effective }
+            }
+        }
+        values = values.set(key, value)
+        if options.length > 1 { found.push(Choice { key, values: options, value }) }
+        chosen := value
+        pool = filter(pool, (offer: Offer) => offer.dimensions.text(key) == chosen)
+    }
+    var choices: Choice[] = []
+    for key in canonical { for choice in found { if choice.key == key { choices.push(choice) } } }
+    return Selection { values, choices }
+}
+
+// An offer that does not say matches whatever was selected.
+export func offerFits(offer: Offer, selection: Json) bool {
+    for key in selection.keys() {
+        own := offer.dimensions.text(key)
+        if own != "" && own != selection.text(key) { return false }
+    }
+    return true
+}
+
+// "1yr" or "3mo" in months. Anything else sorts last.
+export func leaseMonths(lease: string) number {
+    found := findMatches("^([0-9]+)\\s*(yr|mo)", "", lease).list()
+    return found.length == 0 ? 100000 : parseNumber(found[0].at(1).asText()) * (found[0].at(2).asText() == "yr" ? 12 : 1)
+}
+
+export func usualTerm(terms: string[]) string { return includes(terms, "standard|No Upfront") ? "standard|No Upfront" : terms.length > 0 ? terms[0] : "" }
+
+// Prices and when each held, {validFrom, validTo, price}, as {at, v} steps. A
+// null `v` is when nothing was on sale. The lowest price counts, since one
+// variant may be listed twice.
+export func priceSteps(periods: Json[]) Json[] {
+    var moments: number[] = []
+    for period in periods {
+        moments.push(period.num("validFrom"))
+        if period.get("validTo").present() { moments.push(period.num("validTo")) }
+    }
+    var steps: Json[] = []
+    var last = "none"
+    for at in sorted(unique(moments), (a: number, b: number) => a - b) {
+        var lowest = jsonValue(null)
+        for period in periods {
+            if period.num("validFrom") > at || (period.get("validTo").present() && period.num("validTo") <= at) { continue }
+            if !lowest.present() || period.num("price") < lowest.asNum() { lowest = period.get("price") }
+        }
+        if lowest.encode() != last { steps.push(Json { at, v: lowest }) }
+        last = lowest.encode()
+    }
+    return steps
+}
+
+// How many regions sold it, over time.
+export func regionSteps(rows: Json[]) Json[] {
+    var changes: Json[] = []
+    for region in unique(map(rows, (row: Json) => row.text("region"))) {
+        var priced = false
+        for step in priceSteps(filter(rows, (row: Json) => row.text("region") == region)) {
+            on := step.get("v").present()
+            if on != priced { changes.push(Json { at: step.get("at"), by: on ? 1 : -1 }) }
+            priced = on
+        }
+    }
+    var steps: Json[] = []
+    var count = 0
+    for at in sorted(unique(map(changes, (change: Json) => change.num("at"))), (a: number, b: number) => a - b) {
+        for change in changes { if change.num("at") == at { count = count + change.num("by") } }
+        steps.push(Json { at, v: count })
+    }
+    return steps
+}
+
+export func dimensionTitle(key: string) string {
+    names := Json {
+        operating_system: "Operating system", tenancy: "Tenancy", license_model: "License model", pre_installed_sw: "Pre-installed software", capacity_status: "Capacity status", database_engine: "Database engine",
+        database_edition: "Database edition", deployment_option: "Deployment option", deployment_model: "Deployment model", engine_media_type: "Engine media type", cache_engine: "Cache engine", software_type: "Software type", component: "Component"
+    }
+    return names.text(key) != "" ? names.text(key) : titled(stripPrefix(key, "variant."))
+}
+
+// Every published attribute, {key, title, value}, by name.
+export func attributesOf(specs: Json) Json[] {
+    read := readJson(specs.text("attributes"))
+    if read.kind() != "object" { return [] }
+    return map(sorted(read.keys(), (a: string, b: string) => compareText(a, b)), (key: string) => Json { key, title: titled(key), value: read.get(key) })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+
+    func offer(pricing: string, os: string, tenancy: string, price: number) Json { return Json { pricing, operating_system: os, tenancy, variant: "{\"cpu\":\"\"}", effective_hourly_usd: price } }
+
+    [test]
+    func a_selection_only_offers_what_is_sold() {
+        offers := offersOf([offer("on_demand", "Linux", "Shared", 1), offer("on_demand", "Windows", "Shared", 2), offer("on_demand", "Windows", "Dedicated", 3), offer("spot", "RHEL", "Shared", 0)])
+        opened := resolveSelection(offers, [])
+        assertEq(opened.values.encode(), "{\"operating_system\":\"Linux\",\"tenancy\":\"Shared\"}")
+        assertEq(opened.choices.length, 1)
+        // What was picked last wins over what cannot go with it.
+        picked := resolveSelection(offers, [Json { key: "tenancy", value: "Dedicated" }, Json { key: "operating_system", value: "Linux" }])
+        assertEq(picked.values.text("operating_system"), "Windows")
+        assertEq(picked.choices[0].key, "tenancy")
+        assert(offerFits(offers[0], Json { license_model: "x", tenancy: "Shared" }))
+        assert(!offerFits(offers[2], opened.values))
+    }
+
+    [test]
+    func prices_hold_until_they_change() {
+        periods := [Json { region: "a", validFrom: 1, validTo: 5, price: 3 }, Json { region: "a", validFrom: 2, validTo: 4, price: 2 }, Json { region: "b", validFrom: 4, validTo: jsonValue(null), price: 3 }]
+        assertEq(jsonValue(priceSteps(periods)).encode(), "[{\"at\":1,\"v\":3},{\"at\":2,\"v\":2},{\"at\":4,\"v\":3}]")
+        assertEq(jsonValue(priceSteps([periods[0]])).encode(), "[{\"at\":1,\"v\":3},{\"at\":5,\"v\":null}]")
+        assertEq(jsonValue(regionSteps(periods)).encode(), "[{\"at\":1,\"v\":1},{\"at\":4,\"v\":2},{\"at\":5,\"v\":1}]")
+    }
+
+    [test]
+    func names_are_quoted_and_leases_ordered() {
+        assert(contains(regionsSql("ec2", "m5'--"), "instance_type = 'm5\\'--'"))
+        assertEq(selected(Json { tenancy: "Shared", "variant.gpuCount": "2", "x; DROP": "1" }), " AND tenancy IN ('Shared', '') AND variant['gpuCount'] IN ('2', '')")
+        assertEq(leaseMonths("3yr") + leaseMonths("6mo"), 42)
+        assertEq(pricePage("gcp", "n2-standard-2", "us east"), "https://instances.infrawrench.com/gcp/compute/n2-standard-2?region=us%20east")
+        assertEq(dimensionTitle("variant.gpuCount"), "Gpu Count")
+    }
+
+    [test]
+    func rows_are_named_by_column() {
+        answer := Json { columns: [Json { name: "region" }, Json { name: "price" }], rows: jsonValue([jsonValue(["a", 1]), jsonValue(["b", 2])]) }
+        held := Json {}.set("regions", Json { rows: namedRows(answer), loading: false })
+        assertEq(held.get("regions").get("rows").encode(), "[{\"region\":\"a\",\"price\":1},{\"region\":\"b\",\"price\":2}]")
+    }
+}

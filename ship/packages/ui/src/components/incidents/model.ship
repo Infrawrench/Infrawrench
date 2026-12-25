@@ -1,0 +1,74 @@
+import { now } from "std/time"
+import { declaration } from "./declaration"
+import { incidentRows, pagerRows, incidentSummary, timelineView } from "./records"
+import { jsonField, jsonFieldKind } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+
+export func declareIncident(org: string, token: string, seed: string, fields: string) string {
+    result := declaration(seed,fields)
+    if jsonFieldKind(result,"body") != "object" { return result }
+    response := orgRequest(org,token,"POST","/incidents",jsonField(result,"body"))
+    if jsonField(response,"error") == "" && jsonField(response,"id") == "" { return "{\"error\":\"Check the incident list before retrying. The server did not return an incident ID.\"}" }
+    return response
+}
+
+export func incidentRoute(id: string) string {
+    return id == "" ? "/incidents" : "/incidents?incident=" + encodeUrlComponent(id)
+}
+
+export func incidentList(org: string, token: string, filter: string, pager: bool) string {
+    path := pager ? "/paging-incidents" + (filter == "all" || filter == "resolved" ? "?status=all" : "") : "/incidents" + (filter == "all" ? "" : "?status=" + encodeUrlComponent(filter))
+    data := orgRequest(org,token,"GET",path,"")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"incidents") != "array" { return "{\"error\":\"Could not read incidents.\"}" }
+    return pager ? pagerRows(data) : incidentRows(data,filter,now())
+}
+
+export func providerAction(org: string, token: string, row: string, action: string) string {
+    id := jsonField(row,"id")
+    ack := action == "acknowledge" && jsonField(row,"canAcknowledge") == "true"
+    resolve := action == "resolve" && jsonField(row,"canResolve") == "true"
+    if id == "" || (!ack && !resolve) { return "{\"error\":\"That paging provider action is unavailable.\"}" }
+    return orgRequest(org,token,"POST","/paging-incidents/" + encodeUrlComponent(id) + "/" + action,"")
+}
+
+func incidentPath(id: string) string {
+    return "/incidents/" + encodeUrlComponent(id)
+}
+
+export func incidentDetail(org: string, token: string, id: string, timeline: bool) string {
+    path := incidentPath(id) + (timeline ? "/timeline" : "")
+    data := orgRequest(org,token,"GET",path,"")
+    if jsonField(data,"error") != "" { return data }
+    actual := timeline ? jsonField(data,"incidentId") : jsonField(jsonField(data,"incident"),"id")
+    if actual != id { return "{\"error\":\"Could not read this incident.\"}" }
+    return timeline ? timelineView(data) : incidentSummary(data,now())
+}
+
+export func incidentAction(org: string, token: string, id: string, action: string, note: string) string {
+    path := incidentPath(id)
+    if action == "postmortem" { return orgRequest(org,token,"GET",path + "/postmortem","") }
+    if action == "retry" { return orgRequest(org,token,"POST",path + "/retry-artifacts","") }
+    if action == "note" && trim(note) != "" {
+        return orgRequest(org,token,"POST",path + "/notes",setText("{}","body",trim(note)))
+    }
+    if action == "open" || action == "mitigated" || action == "resolved" {
+        return orgRequest(org,token,"PATCH",path,setText("{}","status",action))
+    }
+    return "{\"error\":\"That incident action is unavailable.\"}"
+}
+
+export func incidentButton(selected: bool) string {
+    return "rounded-lg text-xs " + (selected ? "bg-accent text-on-accent" : "bg-surface-sunken text-on-surface-secondary hover:bg-surface")
+}
+
+export func statusTone(status: string) string {
+    return status == "open" || status == "triggered" ? "text-danger" : status == "mitigated" || status == "acknowledged" ? "text-warning" : "text-on-surface-faint"
+}
+
+export func severityTone(severity: string) string {
+    return severity == "sev1" ? "bg-red-600 text-white" : severity == "sev2" ? "bg-orange-600 text-white" : severity == "sev3" ? "bg-amber-600 text-white" : "bg-surface-sunken text-on-surface-secondary"
+}

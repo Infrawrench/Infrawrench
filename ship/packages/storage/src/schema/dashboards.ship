@@ -1,0 +1,47 @@
+import { defaultNow, index, primaryKey, references, unique } from "std/orm"
+import { schema } from "std/sqlite"
+import { Resource } from "./resources"
+import { Workflow } from "./workflows"
+
+export struct Dashboard {
+    [primaryKey] id: string
+    name: string
+    isDefault: bool = false
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+}
+
+[unique("dashboardId", "resourceId")]
+export struct DashboardPin {
+    [primaryKey] id: string
+    [references(Dashboard.id, "cascade")] dashboardId: string
+    [references(Resource.id, "cascade")] resourceId: string
+    gridX: number = 0
+    gridY: number = 0
+    gridW: number = 1
+    gridH: number = 1
+    [defaultNow] createdAt: string
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+}
+
+[index("dashboard_workflow_pins_dashboard_idx", "dashboardId")]
+[unique("dashboardId", "workflowId")]
+export struct DashboardWorkflowPin {
+    [primaryKey] id: string
+    [references(Dashboard.id, "cascade")] dashboardId: string
+    [references(Workflow.id, "cascade")] workflowId: string
+    gridX: number = 0
+    cloudId?: string
+    syncVersion: number = 0
+    deletedAt?: string
+    [defaultNow] createdAt: string
+}
+
+export func dashboardTables() Json[] {
+    return schema<Dashboard, DashboardPin, DashboardWorkflowPin>()
+}

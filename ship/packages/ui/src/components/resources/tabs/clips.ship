@@ -1,0 +1,94 @@
+import { includes } from "std/collections"
+import { fixed, round } from "std/math"
+import { join, len, split, toLower, trim } from "std/str"
+
+// The limits and the wording of speech.
+
+// The smallest limit of the providers.
+export func largestClip(capability: Json) number { return capability.get("maxAudioBytes").kind() == "number" ? capability.num("maxAudioBytes") : 26214400 }
+
+export func clipTypes(capability: Json) string {
+    var kinds: string[] = []
+    for kind in capability.rows("acceptedAudioTypes") { kinds.push(kind.asText()) }
+    return kinds.length > 0 ? join(kinds, ",") : "audio/*,.mp3,.wav,.m4a,.flac,.ogg,.webm,.mp4"
+}
+
+export func clipEnding(mime: string) string {
+    endings := Json {
+        "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/wav": ".wav", "audio/wave": ".wav", "audio/x-wav": ".wav", "audio/ogg": ".ogg", "audio/opus": ".ogg", "audio/webm": ".webm",
+        "audio/mp4": ".m4a", "audio/aac": ".m4a", "audio/x-m4a": ".m4a", "audio/flac": ".flac", "audio/l16": ".pcm", "audio/pcm": ".pcm"
+    }
+    known := endings.text(toLower(trim(split(mime, ";")[0])))
+    return known == "" ? ".audio" : known
+}
+
+export func clipSize(bytes: number) string {
+    if bytes < 1024 { return bytes + " B" }
+    return bytes < 1048576 ? fixed(bytes / 1024, 1) + " KB" : fixed(bytes / 1048576, 1) + " MB"
+}
+
+export func spokenProblem(text: string, most: number) string {
+    if trim(text) == "" { return "Enter some text to synthesize." }
+    return most > 0 && len(text) > most ? "Text is " + len(text) + " characters; the limit is " + most + "." : ""
+}
+
+export func clipProblem(name: string, bytes: number, most: number) string { return bytes <= most ? "" : name + " is " + clipSize(bytes) + "; the limit is " + clipSize(most) + "." }
+
+export func transcriptLine(result: Json) string {
+    if result.text("summary") != "" { return result.text("summary") }
+    var parts: string[] = []
+    if result.get("durationSeconds").kind() == "number" { parts.push(fixed(result.num("durationSeconds"), 1) + "s of audio") }
+    if result.text("language") != "" { parts.push(result.text("language")) }
+    if result.get("confidence").kind() == "number" { parts.push(round(result.num("confidence") * 100) + "% confidence") }
+    return join(parts, " · ")
+}
+
+// A model may take only some of the languages.
+export func languagesOf(capability: Json, model: string) Json[] {
+    all := capability.rows("languages")
+    for entry in capability.rows("models") {
+        if entry.text("id") != model || entry.get("languageIds").kind() != "array" { continue }
+        var allowed: string[] = []
+        for id in entry.rows("languageIds") { allowed.push(id.asText()) }
+        var some: Json[] = []
+        for language in all { if includes(allowed, language.text("id")) { some.push(language) } }
+        return some.length > 0 ? some : all
+    }
+    return all
+}
+
+func offers(languages: Json[], id: string) bool {
+    for language in languages { if language.text("id") == id { return true } }
+    return false
+}
+
+export func languageFor(capability: Json, model: string, chosen: string) string {
+    offered := languagesOf(capability, model)
+    if offers(offered, chosen) || offered.length == 0 { return chosen }
+    usual := capability.get("defaultLanguage")
+    return usual.kind() == "string" && offers(offered, usual.asText()) ? usual.asText() : offered[0].text("id")
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_model_narrows_the_languages() {
+        offer := Json { languages: [Json { id: "" }, Json { id: "en" }, Json { id: "de" }], models: [Json { id: "small", languageIds: ["en"] }, Json { id: "odd", languageIds: ["xx"] }], defaultLanguage: "" }
+        assertEq(languageFor(offer, "small", "de"), "en")
+        assertEq(languageFor(offer, "large", "de"), "de")
+        assertEq(languageFor(offer, "large", "fr"), "")
+        assertEq(languagesOf(offer, "odd").length, 3)
+    }
+
+    [test]
+    func clips_and_text_are_refused_before_they_are_sent() {
+        assertEq(clipProblem("a.wav", 26214401, largestClip(Json {})), "a.wav is 25.0 MB; the limit is 25.0 MB.")
+        assertEq(clipProblem("a.wav", 26214400, largestClip(Json {})), "")
+        assertEq(spokenProblem("four", 3), "Text is 4 characters; the limit is 3.")
+        assertEq(spokenProblem("four", 0), "")
+        assertEq(transcriptLine(Json { durationSeconds: 2, language: "en", confidence: 0.876 }), "2.0s of audio · en · 88% confidence")
+        assertEq(clipEnding("audio/webm;codecs=opus"), ".webm")
+    }
+}

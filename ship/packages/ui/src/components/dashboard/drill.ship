@@ -1,0 +1,116 @@
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import { concat, slice } from "std/collections"
+import { textOr } from "../records"
+import { dimensions, dimensionLabel, keyed } from "./query/dimensions"
+import { costDates } from "./periods"
+
+export func graphDefaults() Json {
+    return Json { version: 1, chartType: "stacked_bar", binning: "daily", dateRange: Json { kind: "relative", preset: "30d" },
+        groupBy: "provider", filters: [], topN: 5, comparePreviousPeriod: false, showForecast: false }
+}
+
+export func totalsChart(kind: string) bool {
+    return kind == "pie" || kind == "donut"
+}
+
+export func costRequest(view: Json) Json {
+    dates := costDates(view.get("dateRange"),now())
+    var request = dates.merge(Json { binning: view.get("binning"), groupBy: view.get("groupBy"),
+        filters: view.get("filters"), topN: view.get("topN"), comparePreviousPeriod: view.get("comparePreviousPeriod"), forecast: view.get("showForecast") })
+    for key in ["groupByTagKey","savedFilterId","costBasis"] {
+        if view.text(key) != "" { request = request.set(key,view.text(key)) }
+    }
+    if view.flag("showForecast") && view.text("scenarioModelId") != "" { request = request.set("scenarioModelId",view.text("scenarioModelId")) }
+    if view.flag("adjusted") { request = request.set("adjusted",true) }
+    if view.flag("cumulative") { request = request.set("cumulative",true) }
+    if view.text("measure") != "" && view.text("measure") != "cost" { request = request.set("measure",view.text("measure")) }
+    if view.text("measure") == "usage" && view.text("usageUnit") != "" { request = request.set("usageUnit",view.text("usageUnit")) }
+    if view.text("xAxis") != "" && !totalsChart(view.text("chartType")) {
+        request = request.set("xAxis",view.text("xAxis"))
+        if view.text("xAxisTagKey") != "" { request = request.set("xAxisTagKey",view.text("xAxisTagKey")) }
+        if view.flag("segmentByDate") && view.text("groupBy") == "none" { request = request.set("segmentByDate",true) }
+    }
+    return request
+}
+
+func applyStep(view: Json, step: Json) Json {
+    source := step.get("from")
+    target := step.get("to")
+    var filters: Json[] = []
+    for f in view.rows("filters") {
+        if f.text("op") != "in" || f.text("dimension") != source.text("dimension") || f.text("tagKey") != source.text("tagKey") {
+            filters.push(f)
+        }
+    }
+    filters.push(source.merge(Json { op: "in", values: [step.get("value")] }))
+    axis := view.text("xAxis") != ""
+    key := axis ? "xAxis" : "groupBy"
+    var next = view.set("filters",filters).set(key,target.text("dimension")).dropKey(key+"TagKey")
+    if target.text("tagKey") != "" { next = next.set(key+"TagKey",target.text("tagKey")) }
+    if axis && next.text("groupBy") == target.text("dimension") && next.text("groupByTagKey") == target.text("tagKey") {
+        next = next.set("groupBy","none").dropKey("groupByTagKey")
+    }
+    return next
+}
+
+export func drillView(config: Json, steps: Json[]) Json {
+    var view = graphDefaults().merge(config)
+    for step in steps { view = applyStep(view,step) }
+    return view
+}
+
+func sourceDimension(view: Json) Json {
+    axis := view.text("xAxis") != ""
+    if view.text("unitCostMetricId") != "" || view.text("unitCostMode") == "usage_unit_cost" { return jsonValue(null) }
+    if !axis && (view.text("groupBy") == "none" || view.text("measure") == "count") { return jsonValue(null) }
+    key := axis ? "xAxis" : "groupBy"
+    tag := view.text(key+"TagKey")
+    source := Json { dimension: view.text(key) }
+    return tag == "" ? source : source.set("tagKey",tag)
+}
+
+func selection(path: Json[], item: Json, source: Json, to: string, menu: bool) Json {
+    key := item.text("key")
+    label := item.text("label")
+    step := Json { from: source, value: key, label, to: Json { dimension: to } }
+    return Json { label: menu ? dimensionLabel(to) : label, key: menu ? to : key, next: concat(path,[step]), options: [] }
+}
+
+export func drillChoices(view: Json, path: Json[], values: Json[]) Json[] {
+    source := sourceDimension(view)
+    if !source.present() { return [] }
+    dimension := source.text("dimension")
+    hierarchy := Json { provider: "service", account: "service", service: "region", region: "resource", charge_type: "service", commitment: "resource" }
+    target := hierarchy.text(dimension)
+    var choices: Json[] = []
+    for item in values {
+        if item.text("key") == "__other__" { continue }
+        if target != "" {
+            choices.push(selection(path,item,source,target,false))
+        } else {
+            var options: Json[] = []
+            for d in dimensions() {
+                if d != dimension && !keyed(d) { options.push(selection(path,item,source,d,true)) }
+            }
+            choices.push(Json { key: item.text("key"), label: item.text("label"), next: [], options })
+        }
+    }
+    return choices
+}
+
+export func breadcrumbs(path: Json[]) Json[] {
+    var crumbs: Json[] = []
+    for i, step := range path {
+        label := textOr(step.text("label"),textOr(step.text("value"),"(no value)"))
+        crumbs.push(Json { label, next: slice(path,0,i+1) })
+    }
+    return crumbs
+}
+
+export func drillIndex(choices: Json[], key: string) number {
+    for i, choice := range choices {
+        if choice.text("key") == key { return i+1 }
+    }
+    return 0
+}

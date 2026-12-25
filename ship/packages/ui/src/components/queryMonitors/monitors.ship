@@ -1,0 +1,115 @@
+import { jsonValue, readJson, indexBy } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { join } from "std/str"
+import { slice, map } from "std/collections"
+import { textOr, dateLabel } from "../records"
+import { limits } from "./validation"
+
+func labels() Json {
+    return Json { "ok": "OK", breaching: "Breaching", unknown: "Not known" }
+}
+
+func operators() Json {
+    return Json { gt: ">", gte: "≥", lt: "<", lte: "≤", eq: "=", neq: "≠" }
+}
+
+func choice(accountId: string, resourceId: Json, resourceTypeId: Json, label: string) Json {
+    key := encodeUrlComponent(accountId) + "/" + encodeUrlComponent(resourceId.asText())
+    return Json { key, accountId, resourceId, resourceTypeId, label }
+}
+
+func targetOptions(account: Json) Json[] {
+    var options: Json[] = []
+    id := account.text("id")
+    if account.flag("accountSql") { options.push(choice(id,jsonValue(null),jsonValue(null),"Entire account")) }
+    for resource in account.rows("resources") {
+        name := resource.text("name") + " · " + resource.text("typeName")
+        options.push(choice(id,resource.get("id"),resource.get("resourceTypeId"),name))
+    }
+    return options
+}
+
+export func queryDraft(target: Json, m: Json) Json {
+    return Json {
+        target, name: m.text("name"), description: m.text("description"),
+        sql: m.get("sql").present() ? m.text("sql") : "SELECT count(*) FROM ",
+        mode: textOr(m.text("mode"),"scalar"), operator: textOr(m.text("operator"),"gt"), threshold: textOr(m.text("threshold"),"0"),
+        intervalMinutes: textOr(m.text("intervalMinutes"),"15"), consecutiveBreaches: textOr(m.text("consecutiveBreaches"),"1"),
+        enabled: !m.get("enabled").present() || m.flag("enabled")
+    }
+}
+
+func monitor(m: Json, byKey: Json) Json {
+    resource := m.text("resourceName")
+    account := m.text("accountName")
+    label := m.text("resourceId") != "" ? textOr(resource,"Current resource") : textOr(account,"Current account")
+    target := choice(m.text("accountId"),m.get("resourceId"),m.get("resourceTypeId"),label)
+    current := byKey.get(target.text("key"))
+    subject := m.text("mode") == "rowCount" ? "row count" : "value"
+    var parts = [subject + " " + operators().text(m.text("operator")) + " " + m.text("threshold")]
+    if resource != "" { parts.push(resource) }
+    if account != "" { parts.push(account) }
+    value := m.get("lastValue").present() ? "last " + m.text("lastValue") : "no value yet"
+    stamp := dateLabel(m.text("lastRunAt"),"instant")
+    return Json {
+        id: m.get("id"), name: m.get("name"), state: m.get("state"), label: labels().get(m.text("state")),
+        enabled: m.get("enabled"), sql: m.get("sql"), description: m.get("description"), "error": m.get("lastError"),
+        condition: join(parts," · "), last: value + (stamp == "" ? "" : " · " + stamp),
+        orphan: current.present() ? jsonValue(null) : target, draft: queryDraft(current.present() ? current : target,m)
+    }
+}
+
+export func queryView(raw: string, providers: string) string {
+    var groups: Json[] = []
+    var options: Json[] = []
+    for account in readJson(providers).rows("accounts") {
+        items := targetOptions(account)
+        if items.length > 0 {
+            groups.push(Json { label: account.get("name"), options: items })
+            for item in items { options.push(item) }
+        }
+    }
+    byKey := indexBy(options,"key")
+    draft := options.length == 0 ? jsonValue(null) : queryDraft(options[0],Json {})
+    names := operators()
+    choices := map(names.keys(),(id: string) => Json { id, label: names.get(id) })
+    rows := map(readJson(raw).rows("monitors"),(m: Json) => monitor(m,byKey))
+    return Json { groups, options, limits: limits(), draft, operators: choices, rows }.encode()
+}
+
+export func resultView(raw: string) string {
+    data := readJson(raw)
+    state := data.text("state")
+    value := data.get("value").present() ? "value " + data.text("value") : "no comparable value"
+    rows := data.rows("rows")
+    sample := rows.length == 0 ? "" : jsonValue(slice(rows,0,5)).pretty()
+    return Json { state, label: labels().get(state), value, duration: data.text("durationMs") + "ms", problem: data.get("error"), sample }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { queryInput, sqlProblem } from "./validation"
+
+    [test]
+    func preview_permits_an_unnamed_monitor_but_still_rejects_multiple_statements() {
+        var emptyResources: Json[] = []
+        targets := Json {
+            accounts: [
+                Json { id: "a", name: "Monitor", accountSql: true, resources: emptyResources }
+            ]
+        }
+        query := readJson(queryView("{\"monitors\":[]}", targets.encode())).get("draft").set("sql", "SELECT 1")
+        assertEq(sqlProblem("/* read */ SELECT 'it''s; valid' ; -- done"), "")
+        assertContains(sqlProblem("SELECT 1; SELECT 2"), "one statement")
+
+        previewBody := readJson(queryInput(query.encode(), true)).get("body")
+        assertEq(previewBody.text("accountId"), "a")
+        assertEq(previewBody.text("sql"), "SELECT 1")
+        assertEq(previewBody.num("threshold"), 0)
+        assert(!previewBody.get("name").exists())
+
+        assert(readJson(queryInput(query.encode(), false)).text("error") != "")
+        assert(readJson(queryInput(query.set("sql", "SELECT 1;SELECT 2").encode(), true)).text("error") != "")
+    }
+}

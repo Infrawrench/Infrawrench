@@ -1,0 +1,2542 @@
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { endsWith, join, replace, split, substring, trim } from "std/str"
+import { finite, round, parseNumber } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { Dict, dict, includes } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    BudgetWaiter,
+    SharedEntry,
+    branchUnread,
+    budgetHasRoom,
+    budgetRequest,
+    isDefaultBranch,
+    isNotFound,
+    isPermissionRefused,
+    isSettledRefusal,
+    listAllProjects,
+    listBranchesOfProject,
+    makeBudgetWaiters,
+    makeLookupBudgetNums,
+    makePollBudgetNums,
+    makeSharedReads,
+    makeUnboundedBudgetNums,
+    neonRawRequest,
+    parseBranchExternalId,
+    projectUnread,
+    reportUnreadParts,
+    resourceId,
+    rotationStart,
+    runBranches,
+    runProjectDetails,
+    runProjectList,
+    runProjectsToReadChildrenOf,
+    runReadBranches,
+    sharedBegin,
+    sharedFinish
+} from "./api"
+import { lendNeonKey } from "./ci_credential"
+import { fetchNeonCostData } from "./cost_data"
+import { fetchBranchLogs } from "./logs"
+import { fetchBranchUsageSeries, fetchProjectUsageSeries } from "./metrics"
+import {
+    buildDashboardStats,
+    neonRegionInfo,
+    neonStaticRegions,
+    renderNeonDetail,
+    renderNeonSidebarItem
+} from "./render"
+import {
+    buildAuthResource,
+    buildBucketResource,
+    buildCredentialResource,
+    buildDomainResource,
+    buildOauthProviderResource,
+    createSnapshot,
+    deleteBucketObject,
+    fetchAuthSnapshot,
+    fetchBranchStorage,
+    listAllAiGateways,
+    listAllAuth,
+    listAllAuthDomains,
+    listAllBuckets,
+    listAllCredentials,
+    listAllFunctions,
+    listAllOauthProviders,
+    listAllSnapshots,
+    listBucketObjects,
+    locateBucket,
+    restoreSnapshot,
+    uploadBucketObject
+} from "./services"
+
+func computeUnits() string[] {
+    return [
+        "0.25", "0.5", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+        "11", "12", "13", "14", "15", "16", "18", "20", "22", "24", "26",
+        "28", "30", "32", "34", "36", "38", "40", "42", "44", "46", "48",
+        "50", "52", "54", "56"
+    ]
+}
+
+func suspendOptions() Json[] {
+    return [
+        Json { id: "", label: "Plan default" },
+        Json { id: "300", label: "5 minutes" },
+        Json { id: "900", label: "15 minutes" },
+        Json { id: "3600", label: "1 hour" },
+        Json { id: "86400", label: "1 day" },
+        Json { id: "-1", label: "Never (always on)" }
+    ]
+}
+
+func pgVersions() string[] {
+    return ["18", "17", "16", "15", "14"]
+}
+
+func scopeBundleOptions() Json[] {
+    return [
+        Json { id: "storage-rw", label: "Object Storage: read & write" },
+        Json { id: "storage-ro", label: "Object Storage: read only" },
+        Json { id: "ai-gateway", label: "AI Gateway: invoke models" },
+        Json { id: "functions", label: "Functions: invoke" },
+        Json { id: "all", label: "All branch services" }
+    ]
+}
+
+func scopesForBundle(bundleId: string) string[] {
+    if bundleId == "storage-ro" { return ["storage:read"] }
+    if bundleId == "ai-gateway" { return ["ai_gateway:invoke"] }
+    if bundleId == "functions" { return ["functions:invoke"] }
+    if bundleId == "all" {
+        return ["storage:read", "storage:write", "ai_gateway:invoke", "functions:invoke"]
+    }
+    return ["storage:read", "storage:write"]
+}
+
+func jsonToString(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "number" { return "" + v.asNum() }
+    if v.kind() == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.asText()
+}
+
+func parseCsv(value: string) string[] {
+    if value == "" { return [] }
+    var out: string[] = []
+    for part in split(value, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func sliceJoin(parts: string[], startIdx: number, sep: string) string {
+    var out: string[] = []
+    var i = startIdx
+    for i < parts.length {
+        out.push(parts[i])
+        i = i + 1
+    }
+    return join(out, sep)
+}
+
+func positiveNum(node: Json) Json {
+    if node.kind() == "number" && finite(node.asNum()) && node.asNum() > 0 {
+        return jsonValue(node.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func projectConsumptionFields(quota: Json, detail: Json) Json {
+    var out = Json {}
+    if quota.kind() == "object" {
+        aq := positiveNum(quota.get("active_time_seconds"))
+        if aq.kind() == "number" { out = out.set("activeTimeQuotaSeconds", aq) }
+        wq := positiveNum(quota.get("written_data_bytes"))
+        if wq.kind() == "number" { out = out.set("writtenDataQuotaBytes", wq) }
+    }
+    if detail.kind() != "object" { return out }
+    plan := detail.get("owner").text("subscription_type")
+    if plan != "" { out = out.set("plan", jsonValue(plan)) }
+    if detail.text("consumption_period_start") != "" {
+        out = out.set("consumptionPeriodStart", jsonValue(detail.text("consumption_period_start")))
+    }
+    if detail.text("consumption_period_end") != "" {
+        out = out.set("consumptionPeriodEnd", jsonValue(detail.text("consumption_period_end")))
+    }
+    if detail.get("compute_time_seconds").kind() == "number" {
+        cuHours := round((detail.num("compute_time_seconds") / 3600) * 1000) / 1000
+        out = out.set("computeCuHours", jsonValue(cuHours))
+    }
+    if detail.get("active_time_seconds").kind() == "number" {
+        out = out.set("activeTimeSeconds", jsonValue(detail.num("active_time_seconds")))
+    }
+    if detail.get("data_transfer_bytes").kind() == "number" {
+        out = out.set("dataTransferBytes", jsonValue(detail.num("data_transfer_bytes")))
+    }
+    if detail.get("written_data_bytes").kind() == "number" {
+        out = out.set("writtenDataBytes", jsonValue(detail.num("written_data_bytes")))
+    }
+    return out
+}
+
+func endpointSettings(fields: Json) Json {
+    var out = Json {}
+    minStr := fields.text("autoscalingMinCu")
+    maxStr := fields.text("autoscalingMaxCu")
+    var hasMin = false
+    var minVal = 0
+    if minStr != "" {
+        n := parseNumber(minStr)
+        if finite(n) {
+            hasMin = true
+            minVal = n
+            out = out.set("autoscaling_limit_min_cu", jsonValue(n))
+        }
+    }
+    var hasMax = false
+    var maxVal = 0
+    if maxStr != "" {
+        n := parseNumber(maxStr)
+        if finite(n) {
+            hasMax = true
+            maxVal = n
+            out = out.set("autoscaling_limit_max_cu", jsonValue(n))
+        }
+    }
+    if hasMin && hasMax && maxVal < minVal {
+        return Json { ok: false, error: "Neon plugin: max compute must be at least the min compute" }
+    }
+    suspendStr := fields.text("suspendTimeout")
+    if suspendStr != "" {
+        sn := parseNumber(suspendStr)
+        if finite(sn) {
+            out = out.set("suspend_timeout_seconds", jsonValue(sn))
+        }
+    }
+    return Json { ok: true, settings: out }
+}
+
+// --- Core resource builders -------------------------------------------------
+
+func buildProjectResource(accountId: string, p: Json, detail: Json) Json {
+    pid := p.text("id")
+    var fields = Json {
+        name: p.text("name"),
+        region: p.text("region_id"),
+        pgVersion: jsonToString(p.get("pg_version")),
+        orgId: p.text("org_id"),
+        proxyHost: p.text("proxy_host"),
+        computeLastActiveAt: p.text("compute_last_active_at"),
+        createdAt: p.text("created_at")
+    }
+    ret := p.get("history_retention_seconds")
+    if ret.kind() == "number" {
+        fields = fields.set("historyRetentionSeconds", ret)
+    }
+    consumption := projectConsumptionFields(p.get("settings").get("quota"), detail)
+    for k in consumption.keys() {
+        fields = fields.set(k, consumption.get(k))
+    }
+
+    return Json {
+        id: resourceId(accountId, "neon-project", pid),
+        pluginId: "neon",
+        resourceTypeId: "neon-project",
+        accountId,
+        displayName: p.text("name"),
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: pid,
+        createdAt: p.text("created_at"),
+        updatedAt: p.text("updated_at")
+    }
+}
+
+func buildBranchResource(accountId: string, projectId: string, b: Json, limitNode: Json) Json {
+    bid := b.text("id")
+    bProj := b.text("project_id") != "" ? b.text("project_id") : projectId
+    var fields = Json {
+        name: b.text("name"),
+        projectId: bProj,
+        parentId: b.text("parent_id"),
+        primary: isDefaultBranch(b),
+        currentState: b.text("current_state"),
+        initSource: b.text("init_source"),
+        lastResetAt: b.text("last_reset_at"),
+        protected: b.flag("protected"),
+        expiresAt: b.text("expires_at"),
+        createdAt: b.text("created_at")
+    }
+    if b.get("logical_size").kind() == "number" {
+        fields = fields.set("logicalSize", b.get("logical_size"))
+    }
+    if limitNode.kind() == "number" && limitNode.asNum() > 0 {
+        fields = fields.set("logicalSizeLimit", limitNode)
+    }
+    return Json {
+        id: resourceId(accountId, "neon-branch", projectId + "/" + bid),
+        pluginId: "neon",
+        resourceTypeId: "neon-branch",
+        accountId,
+        displayName: b.text("name"),
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: bid,
+        parentResourceId: resourceId(accountId, "neon-project", projectId),
+        createdAt: b.text("created_at"),
+        updatedAt: b.text("updated_at")
+    }
+}
+
+func buildEndpointResource(accountId: string, projectId: string, ep: Json) Json {
+    epId := ep.text("id")
+    branchId := ep.text("branch_id")
+    return Json {
+        id: resourceId(accountId, "neon-endpoint", projectId + "/" + epId),
+        pluginId: "neon",
+        resourceTypeId: "neon-endpoint",
+        accountId,
+        displayName: ep.text("host"),
+        fields: Json {
+            host: ep.text("host"),
+            name: ep.text("name"),
+            projectId: ep.text("project_id") != "" ? ep.text("project_id") : projectId,
+            branchId,
+            currentState: ep.text("current_state"),
+            "type": ep.text("type"),
+            regionId: ep.text("region_id"),
+            lastActive: ep.text("last_active"),
+            autoscalingMinCu: jsonToString(ep.get("autoscaling_limit_min_cu")),
+            autoscalingMaxCu: jsonToString(ep.get("autoscaling_limit_max_cu")),
+            suspendTimeout: jsonToString(ep.get("suspend_timeout_seconds"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: epId,
+        parentResourceId: resourceId(accountId, "neon-branch", projectId + "/" + branchId),
+        createdAt: ep.text("created_at"),
+        updatedAt: ep.text("updated_at")
+    }
+}
+
+func buildDatabaseResource(accountId: string, projectId: string, branchId: string, db: Json) Json {
+    name := db.text("name")
+    bId := db.text("branch_id") != "" ? db.text("branch_id") : branchId
+    return Json {
+        id: resourceId(accountId, "neon-database", projectId + "/" + branchId + "/" + name),
+        pluginId: "neon",
+        resourceTypeId: "neon-database",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            projectId,
+            branchId: bId,
+            ownerName: db.text("owner_name")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: jsonToString(db.get("id")),
+        parentResourceId: resourceId(accountId, "neon-branch", projectId + "/" + branchId),
+        createdAt: db.text("created_at"),
+        updatedAt: db.text("updated_at")
+    }
+}
+
+func buildRoleResource(accountId: string, projectId: string, branchId: string, r: Json) Json {
+    name := r.text("name")
+    return Json {
+        id: resourceId(accountId, "neon-role", projectId + "/" + branchId + "/" + name),
+        pluginId: "neon",
+        resourceTypeId: "neon-role",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            projectId,
+            branchId,
+            protected: r.flag("protected")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: name,
+        parentResourceId: resourceId(accountId, "neon-branch", projectId + "/" + branchId),
+        createdAt: r.text("created_at"),
+        updatedAt: r.text("updated_at")
+    }
+}
+
+func buildDataApiResource(
+    accountId: string,
+    projectId: string,
+    branchId: string,
+    databaseName: string,
+    dataApi: Json
+) Json {
+    settings := dataApi.get("settings")
+    var schemasList: string[] = []
+    if dataApi.get("available_schemas").kind() == "array" {
+        for s in dataApi.rows("available_schemas") { schemasList.push(s.asText()) }
+    } else if settings.kind() == "object" && settings.get("db_schemas").kind() == "array" {
+        for s in settings.rows("db_schemas") { schemasList.push(s.asText()) }
+    }
+    anonRole := settings.kind() == "object" ? settings.text("db_anon_role") : ""
+
+    return Json {
+        id: resourceId(accountId, "neon-data-api", projectId + "/" + branchId + "/" + databaseName),
+        pluginId: "neon",
+        resourceTypeId: "neon-data-api",
+        accountId,
+        displayName: databaseName,
+        fields: Json {
+            url: dataApi.text("url"),
+            status: dataApi.text("status"),
+            projectId,
+            branchId,
+            database: databaseName,
+            schemas: join(schemasList, ", "),
+            anonymousRole: anonRole
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: databaseName,
+        parentResourceId: resourceId(accountId, "neon-database", projectId + "/" + branchId + "/" + databaseName),
+        createdAt: "",
+        updatedAt: ""
+    }
+}
+
+// --- Core resource listers --------------------------------------------------
+
+func listProjectsImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    pRes := runProjectList(apiKey, httpService, nums, waiters, shared)
+    if !pRes.flag("ok") { return pRes }
+    projects := pRes.rows("items")
+    details := runProjectDetails(apiKey, httpService, nums, waiters, shared, runCfg, projects)
+    var out: Json[] = []
+    for p in projects {
+        pid := p.text("id")
+        det := details.has(pid) ? details.getOr(pid, jsonValue(null)) : jsonValue(null)
+        out.push(buildProjectResource(accountId, p, det))
+    }
+    return Json { ok: true, items: out }
+}
+
+func listAllBranchesImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    bRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !bRes.flag("ok") { return bRes }
+    var out: Json[] = []
+    for entry in bRes.rows("rows") {
+        out.push(buildBranchResource(
+            accountId,
+            entry.text("projectId"),
+            entry.get("branch"),
+            entry.get("logicalSizeLimitBytes")
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+func listAllEndpointsImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    projRes := runProjectsToReadChildrenOf(apiKey, httpService, nums, waiters, shared, runCfg)
+    if !projRes.flag("ok") { return projRes }
+    projects := projRes.rows("items")
+    start := rotationStart(projects.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < projects.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < projects.length {
+        idx := (start + k) % projects.length
+        pid := projects[idx].text("id")
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(projectUnread(accountId, pid))
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/endpoints"
+        logPath := "/projects/" + pid + "/endpoints"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireListPage(res.get("body"), "Neon", logPath, "endpoints")
+            if !checked.flag("ok") { return checked }
+            var mapped: Json[] = []
+            for ep in checked.rows("items") {
+                mapped.push(buildEndpointResource(accountId, pid, ep))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(projectUnread(accountId, pid))
+        } else if !isNotFound(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if projects.length > 0 && refused == projects.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+func readDatabasesImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    hit := sharedBegin(shared, "databases")
+    if hit.flag("hit") { return hit.get("data") }
+
+    brRes := runReadBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") {
+        sharedFinish(shared, "databases", brRes)
+        return brRes
+    }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    for part in brRes.rows("unread") { unreadParts.push(part) }
+    var refusal = brRes.get("refusal")
+    var refused = 0
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(branchUnread(accountId, pid, bid))
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/databases"
+        logPath := "/projects/" + pid + "/branches/" + bid + "/databases"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireListPage(res.get("body"), "Neon", logPath, "databases")
+            if !checked.flag("ok") {
+                sharedFinish(shared, "databases", checked)
+                return checked
+            }
+            var mapped: Json[] = []
+            for db in checked.rows("items") {
+                mapped.push(buildDatabaseResource(accountId, pid, bid, db))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(branchUnread(accountId, pid, bid))
+        } else if !isNotFound(res) {
+            sharedFinish(shared, "databases", res)
+            return res
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    out := Json { ok: true, rows: all, unread: unreadParts, refusal }
+    sharedFinish(shared, "databases", out)
+    return out
+}
+
+func listAllDatabasesImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    readRes := readDatabasesImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !readRes.flag("ok") { return readRes }
+    rep := reportUnreadParts(readRes.rows("unread"), readRes.get("refusal"), nums)
+    if !rep.flag("ok") { return rep }
+    return Json { ok: true, items: readRes.rows("rows") }
+}
+
+func listAllRolesImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    brRes := runBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !brRes.flag("ok") { return brRes }
+    branches := brRes.rows("rows")
+    start := rotationStart(branches.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < branches.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < branches.length {
+        idx := (start + k) % branches.length
+        br := branches[idx]
+        pid := br.text("projectId")
+        bid := br.text("branchId")
+        if !budgetHasRoom(nums, false) {
+            unreadParts.push(branchUnread(accountId, pid, bid))
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/roles"
+        logPath := "/projects/" + pid + "/branches/" + bid + "/roles"
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            checked := requireListPage(res.get("body"), "Neon", logPath, "roles")
+            if !checked.flag("ok") { return checked }
+            var mapped: Json[] = []
+            for r in checked.rows("items") {
+                mapped.push(buildRoleResource(accountId, pid, bid, r))
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(branchUnread(accountId, pid, bid))
+        } else if !isNotFound(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if branches.length > 0 && refused == branches.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+func listAllDataApisImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    dbRes := readDatabasesImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !dbRes.flag("ok") { return dbRes }
+    repDb := reportUnreadParts(dbRes.rows("unread"), dbRes.get("refusal"), nums)
+    if !repDb.flag("ok") { return repDb }
+
+    databases := dbRes.rows("rows")
+    start := rotationStart(databases.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < databases.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < databases.length {
+        idx := (start + k) % databases.length
+        db := databases[idx]
+        fields := db.get("fields")
+        pid := fields.text("projectId")
+        bid := fields.text("branchId")
+        dbName := fields.text("name")
+        if pid == "" || bid == "" || dbName == "" {
+            k = k + 1
+            continue
+        }
+        unreadPart := Json { parentResourceIds: [db.text("id")] }
+        if !budgetHasRoom(nums, true) {
+            unreadParts.push(unreadPart)
+            k = k + 1
+            continue
+        }
+        path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/data-api/" + pathEncode(dbName)
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+        if res.flag("ok") {
+            slotsOut[idx] = [buildDataApiResource(accountId, pid, bid, dbName, res.get("body"))]
+        } else if isPermissionRefused(res) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = res }
+            unreadParts.push(unreadPart)
+        } else if res.num("status") == 401 || !isSettledRefusal(res) {
+            return res
+        }
+        k = k + 1
+    }
+
+    if databases.length > 0 && refused == databases.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+    rep := reportUnreadParts(unreadParts, refusal, nums)
+    if !rep.flag("ok") { return rep }
+
+    var all: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { all.push(item) }
+    }
+    return Json { ok: true, items: all }
+}
+
+func readTypeImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    bucketLocations: Dict<Json>,
+    typeId: string,
+    accountId: string
+) Json {
+    if typeId == "neon-project" {
+        return listProjectsImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-branch" {
+        return listAllBranchesImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-endpoint" {
+        return listAllEndpointsImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-database" {
+        return listAllDatabasesImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-role" {
+        return listAllRolesImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-data-api" {
+        return listAllDataApisImpl(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-snapshot" {
+        return listAllSnapshots(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-bucket" {
+        return listAllBuckets(apiKey, httpService, nums, waiters, shared, runCfg, accountId, bucketLocations)
+    }
+    if typeId == "neon-credential" {
+        return listAllCredentials(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-function" {
+        return listAllFunctions(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-ai-gateway" {
+        return listAllAiGateways(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-auth" {
+        return listAllAuth(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-auth-oauth-provider" {
+        return listAllOauthProviders(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    if typeId == "neon-auth-domain" {
+        return listAllAuthDomains(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    }
+    return Json { ok: false, status: 0, error: "Neon plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func listTypeImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    bucketLocations: Dict<Json>,
+    typeId: string,
+    accountId: string
+) Json {
+    res := readTypeImpl(apiKey, httpService, nums, waiters, shared, runCfg, bucketLocations, typeId, accountId)
+    if res.flag("ok") { return res }
+    if res.flag("unkept") {
+        refusal := res.get("refusal")
+        if refusal.kind() == "object" {
+            return refusal
+        }
+        if nums.getOr("bounded", 0) == 0 {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Neon plugin: part of this list was left unread, where nothing keeps the rest."
+            }
+        }
+        unboundedNums := makeUnboundedBudgetNums()
+        unboundedWaiters := makeBudgetWaiters()
+        unboundedShared := makeSharedReads()
+        retry := readTypeImpl(
+            apiKey,
+            httpService,
+            unboundedNums,
+            unboundedWaiters,
+            unboundedShared,
+            Json {},
+            bucketLocations,
+            typeId,
+            accountId
+        )
+        if retry.flag("ok") { return retry }
+        if retry.flag("unkept") {
+            rRef := retry.get("refusal")
+            if rRef.kind() == "object" { return rRef }
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Neon plugin: part of this list was left unread, where nothing keeps the rest."
+            }
+        }
+        if isPermissionRefused(retry) {
+            if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: true, items: [] }
+            }
+        }
+        return retry
+    }
+    if isPermissionRefused(res) {
+        if reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [] }
+        }
+    }
+    return res
+}
+
+func getResourceImpl(
+    apiKey: string,
+    httpService: HttpHostServices,
+    bucketLocations: Dict<Json>,
+    typeId: string,
+    resourceIdVal: string,
+    accountId: string
+) Json {
+    lookupNums := makeLookupBudgetNums()
+    lookupWaiters := makeBudgetWaiters()
+    lookupShared := makeSharedReads()
+    var runCfg = Json {}
+    if typeId == "neon-project" {
+        runCfg = Json { detailOf: externalIdOf(resourceIdVal) }
+    } else {
+        parts := split(externalIdOf(resourceIdVal), "/")
+        if parts.length > 0 && parts[0] != "" {
+            runCfg = Json { onlyProject: parts[0] }
+        }
+    }
+    res := listTypeImpl(
+        apiKey,
+        httpService,
+        lookupNums,
+        lookupWaiters,
+        lookupShared,
+        runCfg,
+        bucketLocations,
+        typeId,
+        accountId
+    )
+    if !res.flag("ok") { return res }
+    for item in res.rows("items") {
+        if item.text("id") == resourceIdVal {
+            return Json { ok: true, item }
+        }
+    }
+    return Json { ok: false, error: "Neon plugin: resource " + typeId + "/" + resourceIdVal + " not found" }
+}
+
+func parseBranchScoped(resourceIdVal: string, label: string) Json {
+    parts := split(externalIdOf(resourceIdVal), "/")
+    projectId := parts.length > 0 ? parts[0] : ""
+    branchId := parts.length > 1 ? parts[1] : ""
+    name := sliceJoin(parts, 2, "/")
+    if projectId == "" || branchId == "" || name == "" {
+        return Json { ok: false, error: "Neon plugin: cannot parse " + label + " ID" }
+    }
+    return Json { ok: true, projectId, branchId, name }
+}
+
+func resolveCreateBranchRef(fields: Json, parentResourceId: string) Json {
+    if parentResourceId != "" {
+        ref := parseBranchExternalId(externalIdOf(parentResourceId))
+        if ref.text("projectId") != "" && ref.text("branchId") != "" {
+            return Json { ok: true, projectId: ref.text("projectId"), branchId: ref.text("branchId") }
+        }
+    }
+    projectId := fields.text("projectId")
+    branchId := fields.text("branchId")
+    if projectId == "" || branchId == "" {
+        return Json { ok: false, error: "Neon plugin: a project and branch are required" }
+    }
+    return Json { ok: true, projectId, branchId }
+}
+
+func fetchAllProjectsSimple(apiKey: string, httpService: HttpHostServices) Json {
+    nums := makeUnboundedBudgetNums()
+    waiters := makeBudgetWaiters()
+    return listAllProjects(apiKey, httpService, nums, waiters, false, [])
+}
+
+func fetchRegionOptions(apiKey: string, httpService: HttpHostServices) Json[] {
+    res := neonRawRequest(apiKey, httpService, "GET", "/regions", Json {}, jsonValue(null))
+    if res.flag("ok") {
+        regions := res.get("body").rows("regions")
+        if regions.length > 0 {
+            var out: Json[] = []
+            for r in regions {
+                rid := r.text("region_id")
+                info := neonRegionInfo(rid)
+                loc := info.kind() == "object" ? info.text("location") : r.text("name")
+                var item = Json { id: rid, label: rid, location: loc }
+                if info.kind() == "object" && info.text("flag") != "" {
+                    item = item.set("flag", jsonValue(info.text("flag")))
+                }
+                out.push(item)
+            }
+            return out
+        }
+    }
+    return neonStaticRegions()
+}
+
+func branchScopedCreateFields(apiKey: string, httpService: HttpHostServices, parentResourceId: string) Json {
+    if parentResourceId != "" {
+        return Json { ok: true, fields: [] }
+    }
+    projRes := fetchAllProjectsSimple(apiKey, httpService)
+    if !projRes.flag("ok") { return projRes }
+    var projectOptions: Json[] = []
+    for p in projRes.rows("items") {
+        projectOptions.push(Json { id: p.text("id"), label: p.text("name") })
+    }
+
+    var branchOptions: Json[] = []
+    if projectOptions.length > 0 {
+        firstPid := projectOptions[0].text("id")
+        bRes := neonRawRequest(
+            apiKey,
+            httpService,
+            "GET",
+            "/projects/" + pathEncode(firstPid) + "/branches",
+            Json {},
+            jsonValue(null)
+        )
+        if !bRes.flag("ok") { return bRes }
+        for b in bRes.get("body").rows("branches") {
+            suffix := isDefaultBranch(b) ? " (primary)" : ""
+            branchOptions.push(Json { id: b.text("id"), label: b.text("name") + suffix })
+        }
+    }
+
+    var pField = Json {
+        key: "projectId",
+        label: "Project",
+        kind: "select",
+        required: true,
+        options: projectOptions
+    }
+    if projectOptions.length > 0 {
+        pField = pField.set("defaultValue", jsonValue(projectOptions[0].text("id")))
+    }
+
+    var bField = Json {
+        key: "branchId",
+        label: "Branch",
+        kind: "select",
+        required: true,
+        options: branchOptions
+    }
+    if branchOptions.length > 0 {
+        bField = bField.set("defaultValue", jsonValue(branchOptions[0].text("id")))
+    }
+
+    return Json { ok: true, fields: [pField, bField] }
+}
+
+func getConnectionUri(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string,
+    databaseName: string,
+    roleName: string
+) Json {
+    path := "/projects/" + pathEncode(projectId) + "/connection_uri"
+    q := Json {
+        branch_id: branchId,
+        database_name: databaseName,
+        role_name: roleName
+    }
+    res := neonRawRequest(apiKey, httpService, "GET", path, q, jsonValue(null))
+    if !res.flag("ok") { return res }
+    return Json { ok: true, uri: res.get("body").text("uri") }
+}
+
+func resolveOrgId(apiKey: string, httpService: HttpHostServices, projectId: string) string {
+    res := neonRawRequest(apiKey, httpService, "GET", "/projects/" + pathEncode(projectId), Json {}, jsonValue(null))
+    if !res.flag("ok") { return "" }
+    return res.get("body").get("project").text("org_id")
+}
+
+// ============================================================================
+// Client Factory
+// ============================================================================
+
+export func createNeonClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    httpService := httpOf(services)
+    bucketLocations := dict<Json>()
+    pollNums := makePollBudgetNums()
+    pollWaiters := makeBudgetWaiters()
+    pollShared := makeSharedReads()
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("lendCiCredential", (_args: Json[]) => {
+        res := lendNeonKey(apiKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("rerollOutput", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceIdVal := args.length > 1 ? args[1].asText() : ""
+        outputKey := args.length > 2 ? args[2].asText() : ""
+        accountId := args.length > 3 ? args[3].asText() : ""
+
+        if outputKey != "connectionString" && outputKey != "password" {
+            return ClientReply.Err("Neon plugin: cannot reroll output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        }
+
+        var projectId = ""
+        var branchId = ""
+        var roleName = ""
+
+        if typeId == "neon-role" {
+            gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            fields := gRes.get("item").get("fields")
+            projectId = fields.text("projectId")
+            branchId = fields.text("branchId")
+            roleName = fields.text("name")
+        } else if typeId == "neon-database" {
+            gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            fields := gRes.get("item").get("fields")
+            projectId = fields.text("projectId")
+            branchId = fields.text("branchId")
+            roleName = fields.text("ownerName") != "" ? fields.text("ownerName") : "neondb_owner"
+        } else if typeId == "neon-branch" {
+            gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            resource := gRes.get("item")
+            projectId = resource.get("fields").text("projectId")
+            branchId = resource.text("externalId")
+            dbRes := neonRawRequest(
+                apiKey,
+                httpService,
+                "GET",
+                "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/databases",
+                Json {},
+                jsonValue(null)
+            )
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            dbs := dbRes.get("body").rows("databases")
+            if dbs.length == 0 { return ClientReply.Err("Neon plugin: no databases on branch to reroll", 0) }
+            roleName = dbs[0].text("owner_name")
+        } else if typeId == "neon-project" {
+            gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            projectId = gRes.get("item").text("externalId")
+            nums := makeUnboundedBudgetNums()
+            waiters := makeBudgetWaiters()
+            bRes := listBranchesOfProject(apiKey, httpService, nums, waiters, projectId)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            branches := bRes.rows("items")
+            if branches.length == 0 { return ClientReply.Err("Neon plugin: no branches to reroll", 0) }
+            var primary = branches[0]
+            for b in branches {
+                if isDefaultBranch(b) {
+                    primary = b
+                    break
+                }
+            }
+            branchId = primary.text("id")
+            dbRes := neonRawRequest(
+                apiKey,
+                httpService,
+                "GET",
+                "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/databases",
+                Json {},
+                jsonValue(null)
+            )
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            dbs := dbRes.get("body").rows("databases")
+            if dbs.length == 0 { return ClientReply.Err("Neon plugin: no databases on primary branch to reroll", 0) }
+            roleName = dbs[0].text("owner_name")
+        } else {
+            return ClientReply.Err("Neon plugin: rerollOutput not supported for type \"" + typeId + "\"", 0)
+        }
+
+        if projectId == "" || branchId == "" || roleName == "" {
+            return ClientReply.Err("Neon plugin: project/branch/role required to reset password", 0)
+        }
+        path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/roles/" + pathEncode(roleName) + "/reset_password"
+        res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceIdVal := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+
+        if typeId == "neon-branch" && command == "restore" {
+            ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+            pid := ref.text("projectId")
+            bid := ref.text("branchId")
+            if pid == "" || bid == "" { return ClientReply.Err("Neon plugin: cannot parse branch ID", 0) }
+            values := decodePromptArgs(cmdArgs)
+            timestamp := trim(values.text("timestamp"))
+            if timestamp == "" {
+                return ClientReply.Err("Neon plugin: pick the moment to restore to", 0)
+            }
+            var preserveName = trim(values.text("preserveUnderName"))
+            if preserveName == "" {
+                stamp := replace(replace(substring(isoFromMillis(now()), 0, 19), ":", "-"), "T", "-")
+                preserveName = bid + "-before-restore-" + stamp
+            }
+            path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/restore"
+            res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json {
+                source_branch_id: bid,
+                source_timestamp: timestamp,
+                preserve_under_name: preserveName
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("Neon plugin: unknown command \"" + command + "\" for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        locRes := locateBucket(apiKey, httpService, bucketLocations, bucket)
+        if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+        ref := locRes.get("ref")
+
+        var bodyBase64 = ""
+        var bodyText = ""
+        var hasBase64 = false
+        var ct = ""
+        if file.kind() == "object" {
+            if file.text("contentType") != "" {
+                ct = file.text("contentType")
+            } else if file.text("type") != "" {
+                ct = file.text("type")
+            }
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+                hasBase64 = true
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+                hasBase64 = true
+            } else if file.get("body").kind() == "string" {
+                bodyText = file.text("body")
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+            hasBase64 = bodyBase64 != ""
+        }
+        var bodyBytes = utf8(bodyText)
+        if hasBase64 {
+            decoded := fromBase64(bodyBase64)
+            if !decoded.present() {
+                return ClientReply.Err("Neon plugin: could not read file bytes", 0)
+            }
+            bodyBytes = decoded
+        }
+
+        res := uploadBucketObject(
+            apiKey,
+            httpService,
+            ref.text("projectId"),
+            ref.text("branchId"),
+            bucket,
+            key,
+            bodyBytes,
+            ct
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        locRes := locateBucket(apiKey, httpService, bucketLocations, bucket)
+        if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+        ref := locRes.get("ref")
+        folderKey := endsWith(key, "/") ? key : key + "/"
+        res := uploadBucketObject(
+            apiKey,
+            httpService,
+            ref.text("projectId"),
+            ref.text("branchId"),
+            bucket,
+            folderKey,
+            utf8(""),
+            ""
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        locRes := locateBucket(apiKey, httpService, bucketLocations, bucket)
+        if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+        ref := locRes.get("ref")
+        res := deleteBucketObject(apiKey, httpService, ref.text("projectId"), ref.text("branchId"), bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listTypeImpl(
+                apiKey,
+                httpService,
+                pollNums,
+                pollWaiters,
+                pollShared,
+                Json {},
+                bucketLocations,
+                typeId,
+                accountId
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceIdVal: string, accountId: string) => {
+            res := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+
+        resolveOutput: (typeId: string, resourceIdVal: string, outputKey: string, accountId: string) => {
+            if typeId == "neon-project" {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                resource := gRes.get("item")
+                if outputKey == "connectionString" {
+                    projectId := resource.text("externalId")
+                    nums := makeUnboundedBudgetNums()
+                    waiters := makeBudgetWaiters()
+                    bRes := listBranchesOfProject(apiKey, httpService, nums, waiters, projectId)
+                    if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                    branches := bRes.rows("items")
+                    if branches.length == 0 {
+                        return ClientReply.Err("Neon plugin: no branches found on project", 0)
+                    }
+                    var primary = branches[0]
+                    for b in branches {
+                        if isDefaultBranch(b) {
+                            primary = b
+                            break
+                        }
+                    }
+                    primaryId := primary.text("id")
+                    dbRes := neonRawRequest(
+                        apiKey,
+                        httpService,
+                        "GET",
+                        "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(primaryId) + "/databases",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                    dbs := dbRes.get("body").rows("databases")
+                    if dbs.length == 0 {
+                        return ClientReply.Err("Neon plugin: no databases found on primary branch", 0)
+                    }
+                    uRes := getConnectionUri(apiKey, httpService, projectId, primaryId, dbs[0].text("name"), dbs[0].text("owner_name"))
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                    return ClientReply.Ok(jsonValue(uRes.text("uri")))
+                }
+                if outputKey == "projectId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "region" { return ClientReply.Ok(jsonValue(resource.get("fields").text("region"))) }
+                if outputKey == "pgVersion" { return ClientReply.Ok(jsonValue(resource.get("fields").text("pgVersion"))) }
+            }
+
+            if typeId == "neon-branch" {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                resource := gRes.get("item")
+                if outputKey == "connectionString" {
+                    projectId := resource.get("fields").text("projectId")
+                    branchId := resource.text("externalId")
+                    dbRes := neonRawRequest(
+                        apiKey,
+                        httpService,
+                        "GET",
+                        "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/databases",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                    dbs := dbRes.get("body").rows("databases")
+                    if dbs.length == 0 {
+                        return ClientReply.Err("Neon plugin: no databases found on this branch", 0)
+                    }
+                    uRes := getConnectionUri(apiKey, httpService, projectId, branchId, dbs[0].text("name"), dbs[0].text("owner_name"))
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                    return ClientReply.Ok(jsonValue(uRes.text("uri")))
+                }
+                if outputKey == "branchId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+                if outputKey == "projectId" { return ClientReply.Ok(jsonValue(resource.get("fields").text("projectId"))) }
+            }
+
+            if typeId == "neon-endpoint" {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                resource := gRes.get("item")
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(resource.get("fields").text("host"))) }
+                if outputKey == "endpointId" { return ClientReply.Ok(jsonValue(resource.text("externalId"))) }
+            }
+
+            if typeId == "neon-database" {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                resource := gRes.get("item")
+                fields := resource.get("fields")
+                if outputKey == "connectionString" {
+                    roleName := fields.text("ownerName") != "" ? fields.text("ownerName") : "neondb_owner"
+                    uRes := getConnectionUri(
+                        apiKey,
+                        httpService,
+                        fields.text("projectId"),
+                        fields.text("branchId"),
+                        fields.text("name"),
+                        roleName
+                    )
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                    return ClientReply.Ok(jsonValue(uRes.text("uri")))
+                }
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(fields.text("host"))) }
+                if outputKey == "database" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+            }
+
+            if typeId == "neon-role" {
+                if outputKey == "password" {
+                    gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    fields := gRes.get("item").get("fields")
+                    path := "/projects/" + pathEncode(fields.text("projectId")) + "/branches/" + pathEncode(fields.text("branchId")) + "/roles/" + pathEncode(fields.text("name")) + "/reveal_password"
+                    pRes := neonRawRequest(apiKey, httpService, "GET", path, Json {}, jsonValue(null))
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    return ClientReply.Ok(jsonValue(pRes.get("body").text("password")))
+                }
+            }
+
+            if typeId == "neon-data-api" {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(gRes.get("item").get("fields").text("url"))) }
+            }
+
+            if typeId == "neon-credential" && (outputKey == "apiToken" || outputKey == "s3SecretAccessKey") {
+                return ClientReply.Err("Neon plugin: credential secrets are shown only once, when the credential is created. Create a new credential to get fresh values.", 0)
+            }
+
+            if includes(["neon-snapshot", "neon-bucket", "neon-credential", "neon-function", "neon-ai-gateway", "neon-auth"], typeId) {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                valNode := gRes.get("item").get("resolvedOutputs").get(outputKey)
+                if valNode.kind() == "string" && valNode.asText() != "" {
+                    return ClientReply.Ok(jsonValue(valNode.asText()))
+                }
+            }
+
+            return ClientReply.Err("Neon plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceIdVal := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            gRes := getResourceImpl(apiKey, httpService, bucketLocations, rtId, resourceIdVal, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(jsonValue(buildDashboardStats(rtId, gRes.get("item"))))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceIdVal := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+            var projectId = ""
+            var branchId = ""
+            if rtId == "neon-project" {
+                parts := split(resourceIdVal, ":")
+                projectId = parts.length > 0 ? parts[parts.length - 1] : ""
+            } else {
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, rtId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                resource := gRes.get("item")
+                projectId = resource.get("fields").text("projectId")
+                if projectId == "" {
+                    parts := split(resourceIdVal, ":")
+                    if parts.length > 2 { projectId = parts[2] }
+                }
+                if rtId == "neon-branch" {
+                    branchId = resource.text("externalId")
+                }
+            }
+            if projectId == "" { return ClientReply.Ok(jsonValue([])) }
+
+            orgId := resolveOrgId(apiKey, httpService, projectId)
+            series := branchId != "" ? fetchBranchUsageSeries(apiKey, httpService, orgId, projectId, branchId, timeRange) : fetchProjectUsageSeries(apiKey, httpService, orgId, projectId, timeRange)
+            return ClientReply.Ok(jsonValue(series))
+        },
+
+        getLogs: (typeId: string, resourceIdVal: string, accountId: string, params: Json) => {
+            if typeId != "neon-branch" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            resource := gRes.get("item")
+            projectId := resource.get("fields").text("projectId")
+            branchId := resource.text("externalId")
+            if projectId == "" || branchId == "" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            lRes := fetchBranchLogs(apiKey, httpService, projectId, branchId, params)
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            return ClientReply.Ok(lRes.get("result"))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            cRes := fetchNeonCostData(apiKey, httpService, costRange)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            return ClientReply.Ok(cRes.get("rows"))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderNeonDetail(resource)),
+
+        renderSidebarItem: (resource: Json) => renderNeonSidebarItem(resource),
+
+        getCreateConfig: (typeId: string, parentResourceIdNode: Json) => {
+            parentResourceId := parentResourceIdNode.present() && parentResourceIdNode.kind() == "string" ? parentResourceIdNode.asText() : ""
+
+            if typeId == "neon-snapshot" {
+                base := branchScopedCreateFields(apiKey, httpService, parentResourceId)
+                if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                var fields = base.rows("fields")
+                fields.push(Json {
+                    key: "name",
+                    label: "Snapshot Name",
+                    kind: "text",
+                    required: false,
+                    placeholder: "Leave blank to let Neon name it"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-bucket" {
+                base := branchScopedCreateFields(apiKey, httpService, parentResourceId)
+                if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                var fields = base.rows("fields")
+                fields.push(Json { key: "name", label: "Bucket Name", kind: "text", required: true })
+                fields.push(Json {
+                    key: "accessLevel",
+                    label: "Access Level",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "private", label: "Private: all access requires credentials" },
+                        Json { id: "public_read", label: "Public read: anyone can read objects" }
+                    ],
+                    defaultValue: "private"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-credential" {
+                base := branchScopedCreateFields(apiKey, httpService, parentResourceId)
+                if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                var fields = base.rows("fields")
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+                fields.push(Json {
+                    key: "scopes",
+                    label: "Grants",
+                    kind: "select",
+                    required: true,
+                    description: "What this credential is allowed to do on the branch.",
+                    options: scopeBundleOptions(),
+                    defaultValue: "storage-rw"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-auth" {
+                base := branchScopedCreateFields(apiKey, httpService, parentResourceId)
+                if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                var fields = base.rows("fields")
+                fields.push(Json {
+                    key: "databaseName",
+                    label: "Database",
+                    kind: "text",
+                    required: false,
+                    description: "Database to hold the neon_auth schema. Defaults to the branch's own default."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-auth-oauth-provider" {
+                base := branchScopedCreateFields(apiKey, httpService, parentResourceId)
+                if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                var fields = base.rows("fields")
+                fields.push(Json {
+                    key: "providerId",
+                    label: "Provider",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "google", label: "Google" },
+                        Json { id: "github", label: "GitHub" },
+                        Json { id: "microsoft", label: "Microsoft" },
+                        Json { id: "vercel", label: "Vercel" }
+                    ],
+                    defaultValue: "google"
+                })
+                fields.push(Json {
+                    key: "clientId",
+                    label: "Client ID",
+                    kind: "text",
+                    required: false,
+                    description: "Leave blank to use Neon's shared development credentials."
+                })
+                fields.push(Json { key: "clientSecret", label: "Client Secret", kind: "password", required: false })
+                fields.push(Json {
+                    key: "microsoftTenantId",
+                    label: "Microsoft Tenant ID",
+                    kind: "text",
+                    required: false,
+                    showWhen: Json { fieldKey: "providerId", fieldValue: "microsoft" }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-auth-domain" {
+                base := branchScopedCreateFields(apiKey, httpService, parentResourceId)
+                if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                var fields = base.rows("fields")
+                fields.push(Json {
+                    key: "domain",
+                    label: "Domain",
+                    kind: "text",
+                    required: true,
+                    placeholder: "https://app.example.com"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-project" {
+                regions := fetchRegionOptions(apiKey, httpService)
+                var defaultRegion = "aws-us-east-2"
+                var foundUsEast2 = false
+                for r in regions {
+                    if r.text("id") == "aws-us-east-2" { foundUsEast2 = true }
+                }
+                if !foundUsEast2 && regions.length > 0 {
+                    defaultRegion = regions[0].text("id")
+                }
+                var pgOpts: Json[] = []
+                for v in pgVersions() {
+                    pgOpts.push(Json { id: v, label: "PostgreSQL " + v })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Project Name", kind: "text", required: true },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            regions,
+                            defaultValue: defaultRegion
+                        },
+                        Json {
+                            key: "pgVersion",
+                            label: "PostgreSQL Version",
+                            kind: "select",
+                            required: true,
+                            options: pgOpts,
+                            defaultValue: "18"
+                        },
+                        Json {
+                            key: "historyRetentionSeconds",
+                            label: "Restore Window",
+                            kind: "select",
+                            required: false,
+                            description: "How far back branches can be restored. Your plan caps the maximum.",
+                            options: [
+                                Json { id: "", label: "Plan default" },
+                                Json { id: "21600", label: "6 hours" },
+                                Json { id: "86400", label: "1 day" },
+                                Json { id: "604800", label: "7 days" },
+                                Json { id: "1209600", label: "14 days" },
+                                Json { id: "2592000", label: "30 days" }
+                            ],
+                            defaultValue: ""
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "neon-branch" {
+                var fields: Json[] = []
+                var scopedProjectId = parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+                if parentResourceId == "" {
+                    projRes := fetchAllProjectsSimple(apiKey, httpService)
+                    if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+                    var projectOptions: Json[] = []
+                    for p in projRes.rows("items") {
+                        projectOptions.push(Json { id: p.text("id"), label: p.text("name") })
+                    }
+                    var pField = Json {
+                        key: "projectId",
+                        label: "Project",
+                        kind: "select",
+                        required: true,
+                        options: projectOptions
+                    }
+                    if projectOptions.length > 0 {
+                        scopedProjectId = projectOptions[0].text("id")
+                        pField = pField.set("defaultValue", jsonValue(scopedProjectId))
+                    }
+                    fields.push(pField)
+                }
+
+                var parentOptions: Json[] = [Json { id: "", label: "Default branch" }]
+                if scopedProjectId != "" {
+                    bRes := neonRawRequest(
+                        apiKey,
+                        httpService,
+                        "GET",
+                        "/projects/" + pathEncode(scopedProjectId) + "/branches",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if bRes.flag("ok") {
+                        for b in bRes.get("body").rows("branches") {
+                            suffix := isDefaultBranch(b) ? " (default)" : ""
+                            parentOptions.push(Json { id: b.text("id"), label: b.text("name") + suffix })
+                        }
+                    }
+                }
+
+                fields.push(Json { key: "name", label: "Branch Name", kind: "text", required: true })
+                fields.push(Json {
+                    key: "parentId",
+                    label: "Branch From",
+                    kind: "select",
+                    required: false,
+                    options: parentOptions,
+                    defaultValue: ""
+                })
+                fields.push(Json {
+                    key: "initSource",
+                    label: "Contents",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "parent-data", label: "Schema and data" },
+                        Json { id: "schema-only", label: "Schema only (no data)" }
+                    ],
+                    defaultValue: "parent-data"
+                })
+                fields.push(Json {
+                    key: "parentTimestamp",
+                    label: "As Of",
+                    kind: "datetime",
+                    required: false,
+                    description: "Branch from the parent's state at this moment instead of now. Must fall inside the project's restore window.",
+                    showWhen: Json { fieldKey: "initSource", fieldValue: "parent-data" }
+                })
+                fields.push(Json {
+                    key: "expiresAt",
+                    label: "Delete Automatically At",
+                    kind: "datetime",
+                    required: false,
+                    description: "Neon deletes the branch at this time (at most 30 days ahead)."
+                })
+                fields.push(Json {
+                    key: "protected",
+                    label: "Protected",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "false", label: "No" },
+                        Json { id: "true", label: "Yes (paid plans)" }
+                    ],
+                    defaultValue: "false"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-database" {
+                parentExt := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+                pRef := parseBranchExternalId(parentExt)
+                var scopedProjectId = pRef.text("projectId")
+                var scopedBranchId = pRef.text("branchId")
+                var fields: Json[] = []
+
+                if parentResourceId == "" {
+                    base := branchScopedCreateFields(apiKey, httpService, "")
+                    if !base.flag("ok") { return ClientReply.Err(base.text("error"), base.num("status")) }
+                    for f in base.rows("fields") {
+                        fields.push(f)
+                        if f.text("key") == "projectId" { scopedProjectId = f.text("defaultValue") }
+                        if f.text("key") == "branchId" { scopedBranchId = f.text("defaultValue") }
+                    }
+                }
+
+                var roleOptions: Json[] = []
+                if scopedProjectId != "" && scopedBranchId != "" {
+                    rRes := neonRawRequest(
+                        apiKey,
+                        httpService,
+                        "GET",
+                        "/projects/" + pathEncode(scopedProjectId) + "/branches/" + pathEncode(scopedBranchId) + "/roles",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if rRes.flag("ok") {
+                        for r in rRes.get("body").rows("roles") {
+                            roleOptions.push(Json { id: r.text("name"), label: r.text("name") })
+                        }
+                    }
+                }
+                if roleOptions.length == 0 {
+                    roleOptions.push(Json { id: "neondb_owner", label: "neondb_owner" })
+                }
+
+                fields.push(Json { key: "name", label: "Database Name", kind: "text", required: true })
+                fields.push(Json {
+                    key: "ownerName",
+                    label: "Owner Role",
+                    kind: "select",
+                    required: true,
+                    options: roleOptions,
+                    defaultValue: roleOptions[0].text("id")
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-role" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    projRes := fetchAllProjectsSimple(apiKey, httpService)
+                    if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+                    var branchOptions: Json[] = []
+                    for p in projRes.rows("items") {
+                        pid := p.text("id")
+                        pName := p.text("name")
+                        bRes := neonRawRequest(apiKey, httpService, "GET", "/projects/" + pathEncode(pid) + "/branches", Json {}, jsonValue(null))
+                        if bRes.flag("ok") {
+                            for b in bRes.get("body").rows("branches") {
+                                branchOptions.push(Json {
+                                    id: pid + "/" + b.text("id"),
+                                    label: pName + " / " + b.text("name")
+                                })
+                            }
+                        }
+                    }
+                    var pbField = Json {
+                        key: "projectBranch",
+                        label: "Project / Branch",
+                        kind: "select",
+                        required: true,
+                        options: branchOptions
+                    }
+                    if branchOptions.length > 0 {
+                        pbField = pbField.set("defaultValue", jsonValue(branchOptions[0].text("id")))
+                    }
+                    fields.push(pbField)
+                }
+                fields.push(Json { key: "name", label: "Role Name", kind: "text", required: true })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-endpoint" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    projRes := fetchAllProjectsSimple(apiKey, httpService)
+                    if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+                    var branchOptions: Json[] = []
+                    for p in projRes.rows("items") {
+                        pid := p.text("id")
+                        pName := p.text("name")
+                        bRes := neonRawRequest(apiKey, httpService, "GET", "/projects/" + pathEncode(pid) + "/branches", Json {}, jsonValue(null))
+                        if bRes.flag("ok") {
+                            for b in bRes.get("body").rows("branches") {
+                                branchOptions.push(Json {
+                                    id: pid + "/" + b.text("id"),
+                                    label: pName + " / " + b.text("name")
+                                })
+                            }
+                        }
+                    }
+                    var pbField = Json {
+                        key: "projectBranch",
+                        label: "Project / Branch",
+                        kind: "select",
+                        required: true,
+                        options: branchOptions
+                    }
+                    if branchOptions.length > 0 {
+                        pbField = pbField.set("defaultValue", jsonValue(branchOptions[0].text("id")))
+                    }
+                    fields.push(pbField)
+                }
+                fields.push(Json {
+                    key: "type",
+                    label: "Endpoint Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "read_write", label: "Read-Write" },
+                        Json { id: "read_only", label: "Read-Only" }
+                    ],
+                    defaultValue: "read_write"
+                })
+                var cuOptions: Json[] = [Json { id: "", label: "Project default" }]
+                for cu in computeUnits() {
+                    cuOptions.push(Json { id: cu, label: cu + " CU" })
+                }
+                fields.push(Json {
+                    key: "autoscalingMinCu",
+                    label: "Min Compute",
+                    kind: "select",
+                    required: false,
+                    options: cuOptions,
+                    defaultValue: ""
+                })
+                fields.push(Json {
+                    key: "autoscalingMaxCu",
+                    label: "Max Compute",
+                    kind: "select",
+                    required: false,
+                    description: "At most 8 CU above the minimum; sizes above 16 CU are fixed.",
+                    options: cuOptions,
+                    defaultValue: ""
+                })
+                fields.push(Json {
+                    key: "suspendTimeout",
+                    label: "Scale to Zero After",
+                    kind: "select",
+                    required: false,
+                    options: suspendOptions(),
+                    defaultValue: ""
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "neon-data-api" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    lookupNums := makeLookupBudgetNums()
+                    lookupWaiters := makeBudgetWaiters()
+                    lookupShared := makeSharedReads()
+                    dbRes := listAllDatabasesImpl(apiKey, httpService, lookupNums, lookupWaiters, lookupShared, Json {}, "create")
+                    if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                    var options: Json[] = []
+                    for db in dbRes.rows("items") {
+                        f := db.get("fields")
+                        pid := f.text("projectId")
+                        bid := f.text("branchId")
+                        dName := f.text("name")
+                        options.push(Json {
+                            id: pid + "/" + bid + "/" + dName,
+                            label: pid + " / " + bid + " / " + dName
+                        })
+                    }
+                    var dbField = Json {
+                        key: "databaseRef",
+                        label: "Database",
+                        kind: "select",
+                        required: true,
+                        options
+                    }
+                    if options.length > 0 {
+                        dbField = dbField.set("defaultValue", jsonValue(options[0].text("id")))
+                    }
+                    fields.push(dbField)
+                }
+                fields.push(Json {
+                    key: "authProvider",
+                    label: "Auth Provider",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "", label: "Default" },
+                        Json { id: "external", label: "External JWT" },
+                        Json { id: "neon_auth", label: "Neon Auth" }
+                    ],
+                    defaultValue: ""
+                })
+                fields.push(Json { key: "providerName", label: "Provider Name", kind: "text", required: false })
+                fields.push(Json { key: "jwksUrl", label: "JWKS URL", kind: "text", required: false })
+                fields.push(Json { key: "jwtAudience", label: "JWT Audience", kind: "text", required: false })
+                fields.push(Json {
+                    key: "anonymousRole",
+                    label: "Anonymous Role",
+                    kind: "text",
+                    required: false,
+                    defaultValue: "anonymous"
+                })
+                fields.push(Json {
+                    key: "schemas",
+                    label: "Schemas",
+                    kind: "string-list",
+                    required: false,
+                    defaultValue: "public"
+                })
+                fields.push(Json { key: "corsAllowedOrigins", label: "CORS Allowed Origins", kind: "text", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("Neon plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdNode: Json) => {
+            parentResourceId := parentResourceIdNode.present() && parentResourceIdNode.kind() == "string" ? parentResourceIdNode.asText() : ""
+
+            if typeId == "neon-snapshot" {
+                ref := resolveCreateBranchRef(fields, parentResourceId)
+                if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+                sRes := createSnapshot(apiKey, httpService, accountId, ref.text("projectId"), ref.text("branchId"), fields.text("name"))
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                return ClientReply.Ok(sRes.get("item"))
+            }
+
+            if typeId == "neon-bucket" {
+                ref := resolveCreateBranchRef(fields, parentResourceId)
+                if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+                pid := ref.text("projectId")
+                bid := ref.text("branchId")
+                name := fields.text("name")
+                accessLevel := fields.text("accessLevel") == "public_read" ? "public_read" : "private"
+                path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/buckets"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json { name, access_level: accessLevel })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                stRes := fetchBranchStorage(apiKey, httpService, pid, bid)
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                storage := stRes.flag("found") ? stRes.get("storage") : jsonValue(null)
+                bucketLocations.put(name, Json { projectId: pid, branchId: bid })
+                return ClientReply.Ok(buildBucketResource(accountId, pid, bid, res.get("body").get("bucket"), storage))
+            }
+
+            if typeId == "neon-credential" {
+                ref := resolveCreateBranchRef(fields, parentResourceId)
+                if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+                pid := ref.text("projectId")
+                bid := ref.text("branchId")
+                scopes := scopesForBundle(fields.text("scopes"))
+                var body = Json { scopes, principal_type: "user" }
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/credentials"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                resource := buildCredentialResource(accountId, pid, bid, created)
+                var outputs = resource.get("resolvedOutputs")
+                outputs = outputs.set("apiToken", jsonValue(created.text("api_token")))
+                outputs = outputs.set("s3SecretAccessKey", jsonValue(created.text("s3_secret_access_key")))
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            if typeId == "neon-auth" {
+                ref := resolveCreateBranchRef(fields, parentResourceId)
+                if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+                pid := ref.text("projectId")
+                bid := ref.text("branchId")
+                var body = Json { auth_provider: "better_auth" }
+                if fields.text("databaseName") != "" {
+                    body = body.set("database_name", jsonValue(fields.text("databaseName")))
+                }
+                path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/auth"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                snapRes := fetchAuthSnapshot(apiKey, httpService, pid, bid)
+                if !snapRes.flag("ok") { return ClientReply.Err(snapRes.text("error"), snapRes.num("status")) }
+                if !snapRes.flag("found") {
+                    return ClientReply.Err("Neon plugin: auth was enabled but could not be read back", 0)
+                }
+                return ClientReply.Ok(buildAuthResource(accountId, pid, bid, snapRes.get("snapshot")))
+            }
+
+            if typeId == "neon-auth-oauth-provider" {
+                ref := resolveCreateBranchRef(fields, parentResourceId)
+                if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+                pid := ref.text("projectId")
+                bid := ref.text("branchId")
+                provId := fields.text("providerId") != "" ? fields.text("providerId") : "google"
+                var body = Json { id: provId }
+                if fields.text("clientId") != "" { body = body.set("client_id", jsonValue(fields.text("clientId"))) }
+                if fields.text("clientSecret") != "" { body = body.set("client_secret", jsonValue(fields.text("clientSecret"))) }
+                if fields.text("microsoftTenantId") != "" { body = body.set("microsoft_tenant_id", jsonValue(fields.text("microsoftTenantId"))) }
+                path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/auth/oauth_providers"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildOauthProviderResource(accountId, pid, bid, res.get("body")))
+            }
+
+            if typeId == "neon-auth-domain" {
+                ref := resolveCreateBranchRef(fields, parentResourceId)
+                if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+                pid := ref.text("projectId")
+                bid := ref.text("branchId")
+                domain := fields.text("domain")
+                path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/auth/domains"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json { domain, auth_provider: "better_auth" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildDomainResource(accountId, pid, bid, Json { domain, auth_provider: "better_auth" }))
+            }
+
+            parentExternalId := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+            if typeId == "neon-project" {
+                pgStr := fields.text("pgVersion")
+                pgVersion := pgStr != "" ? parseNumber(pgStr) : 18
+                var projBody = Json {
+                    name: fields.text("name"),
+                    region_id: fields.text("region"),
+                    pg_version: finite(pgVersion) ? pgVersion : 18
+                }
+                retStr := fields.text("historyRetentionSeconds")
+                if retStr != "" {
+                    retNum := parseNumber(retStr)
+                    if finite(retNum) {
+                        projBody = projBody.set("history_retention_seconds", jsonValue(retNum))
+                    }
+                }
+                res := neonRawRequest(apiKey, httpService, "POST", "/projects", Json {}, Json { project: projBody })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                proj := res.get("body").get("project")
+                return ClientReply.Ok(buildProjectResource(accountId, proj, proj))
+            }
+
+            if typeId == "neon-branch" {
+                projectId := fields.text("projectId") != "" ? fields.text("projectId") : parentExternalId
+                if projectId == "" {
+                    return ClientReply.Err("Neon plugin: projectId is required to create a branch", 0)
+                }
+                schemaOnly := fields.text("initSource") == "schema-only"
+                parentTimestamp := schemaOnly ? "" : fields.text("parentTimestamp")
+                var brBody = Json { name: fields.text("name") }
+                if fields.text("parentId") != "" { brBody = brBody.set("parent_id", jsonValue(fields.text("parentId"))) }
+                if schemaOnly { brBody = brBody.set("init_source", jsonValue("schema-only")) }
+                if parentTimestamp != "" { brBody = brBody.set("parent_timestamp", jsonValue(parentTimestamp)) }
+                if fields.text("expiresAt") != "" { brBody = brBody.set("expires_at", jsonValue(fields.text("expiresAt"))) }
+                if fields.text("protected") == "true" { brBody = brBody.set("protected", jsonValue(true)) }
+
+                reqBody := Json {
+                    branch: brBody,
+                    endpoints: [Json { "type": "read_write" }]
+                }
+                res := neonRawRequest(apiKey, httpService, "POST", "/projects/" + pathEncode(projectId) + "/branches", Json {}, reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildBranchResource(accountId, projectId, res.get("body").get("branch"), jsonValue(null)))
+            }
+
+            if typeId == "neon-database" {
+                pRef := parseBranchExternalId(parentExternalId)
+                projectId := fields.text("projectId") != "" ? fields.text("projectId") : pRef.text("projectId")
+                branchId := fields.text("branchId") != "" ? fields.text("branchId") : pRef.text("branchId")
+                if projectId == "" || branchId == "" {
+                    return ClientReply.Err("Neon plugin: projectId and branchId are required to create a database", 0)
+                }
+                ownerName := fields.text("ownerName") != "" ? fields.text("ownerName") : "neondb_owner"
+                path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/databases"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json {
+                    database: Json { name: fields.text("name"), owner_name: ownerName }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildDatabaseResource(accountId, projectId, branchId, res.get("body").get("database")))
+            }
+
+            if typeId == "neon-role" {
+                pbRaw := fields.text("projectBranch") != "" ? fields.text("projectBranch") : parentExternalId
+                pb := parseBranchExternalId(pbRaw)
+                projectId := pb.text("projectId")
+                branchId := pb.text("branchId")
+                if projectId == "" || branchId == "" {
+                    return ClientReply.Err("Neon plugin: projectBranch is required to create a role", 0)
+                }
+                path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/roles"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json {
+                    role: Json { name: fields.text("name") }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildRoleResource(accountId, projectId, branchId, res.get("body").get("role")))
+            }
+
+            if typeId == "neon-endpoint" {
+                pbRaw := fields.text("projectBranch") != "" ? fields.text("projectBranch") : parentExternalId
+                pb := parseBranchExternalId(pbRaw)
+                projectId := pb.text("projectId")
+                branchId := pb.text("branchId")
+                if projectId == "" || branchId == "" {
+                    return ClientReply.Err("Neon plugin: projectBranch is required to create an endpoint", 0)
+                }
+                sRes := endpointSettings(fields)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                epType := fields.text("type") == "read_only" ? "read_only" : "read_write"
+                var epBody = Json { branch_id: branchId, "type": epType }
+                sObj := sRes.get("settings")
+                for sk in sObj.keys() { epBody = epBody.set(sk, sObj.get(sk)) }
+                path := "/projects/" + pathEncode(projectId) + "/endpoints"
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, Json { endpoint: epBody })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildEndpointResource(accountId, projectId, res.get("body").get("endpoint")))
+            }
+
+            if typeId == "neon-data-api" {
+                parentParts := split(parentExternalId, "/")
+                selectedParts := split(fields.text("databaseRef"), "/")
+                var projectId = fields.text("projectId")
+                if projectId == "" && parentParts.length > 0 { projectId = parentParts[0] }
+                if projectId == "" && selectedParts.length > 0 { projectId = selectedParts[0] }
+
+                var branchId = fields.text("branchId")
+                if branchId == "" && parentParts.length > 1 { branchId = parentParts[1] }
+                if branchId == "" && selectedParts.length > 1 { branchId = selectedParts[1] }
+
+                var databaseName = fields.text("databaseName")
+                if databaseName == "" && parentParts.length > 2 { databaseName = sliceJoin(parentParts, 2, "/") }
+                if databaseName == "" && selectedParts.length > 2 { databaseName = sliceJoin(selectedParts, 2, "/") }
+
+                if projectId == "" || branchId == "" || databaseName == "" {
+                    return ClientReply.Err("Neon plugin: project, branch, and database are required for Data API", 0)
+                }
+
+                schemas := parseCsv(fields.text("schemas"))
+                var settings = Json {}
+                var hasSettings = false
+                if fields.text("anonymousRole") != "" {
+                    settings = settings.set("db_anon_role", jsonValue(fields.text("anonymousRole")))
+                    hasSettings = true
+                }
+                if schemas.length > 0 {
+                    settings = settings.set("db_schemas", jsonValue(schemas))
+                    hasSettings = true
+                }
+                if fields.text("corsAllowedOrigins") != "" {
+                    settings = settings.set("server_cors_allowed_origins", jsonValue(fields.text("corsAllowedOrigins")))
+                    hasSettings = true
+                }
+
+                var body = Json {}
+                if fields.text("authProvider") != "" {
+                    ap := fields.text("authProvider") == "neon_auth" ? "neon_auth" : "external"
+                    body = body.set("auth_provider", jsonValue(ap))
+                }
+                if fields.text("providerName") != "" { body = body.set("provider_name", jsonValue(fields.text("providerName"))) }
+                if fields.text("jwksUrl") != "" { body = body.set("jwks_url", jsonValue(fields.text("jwksUrl"))) }
+                if fields.text("jwtAudience") != "" { body = body.set("jwt_audience", jsonValue(fields.text("jwtAudience"))) }
+                if hasSettings { body = body.set("settings", settings) }
+
+                path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/data-api/" + pathEncode(databaseName)
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                dataApi := Json {
+                    url: res.get("body").text("url"),
+                    status: "created",
+                    settings: hasSettings ? settings : jsonValue(null)
+                }
+                return ClientReply.Ok(buildDataApiResource(accountId, projectId, branchId, databaseName, dataApi))
+            }
+
+            return ClientReply.Err("Neon plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceIdVal: string, accountId: string, fields: Json) => {
+            if typeId == "neon-project" {
+                projectId := externalIdOf(resourceIdVal)
+                var projBody = Json {}
+                if fields.text("name") != "" { projBody = projBody.set("name", jsonValue(fields.text("name"))) }
+                retStr := fields.text("historyRetentionSeconds")
+                if retStr != "" {
+                    rn := parseNumber(retStr)
+                    if finite(rn) { projBody = projBody.set("history_retention_seconds", jsonValue(rn)) }
+                }
+                res := neonRawRequest(apiKey, httpService, "PATCH", "/projects/" + pathEncode(projectId), Json {}, Json { project: projBody })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                proj := res.get("body").get("project")
+                return ClientReply.Ok(buildProjectResource(accountId, proj, proj))
+            }
+
+            if typeId == "neon-branch" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                projectId := ref.text("projectId")
+                branchId := ref.text("branchId")
+                if projectId == "" || branchId == "" { return ClientReply.Err("Neon plugin: cannot parse branch ID", 0) }
+                var brBody = Json {}
+                if fields.text("name") != "" { brBody = brBody.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("protected") != "" {
+                    brBody = brBody.set("protected", jsonValue(fields.text("protected") == "true"))
+                }
+                if fields.get("expiresAt").present() {
+                    exp := trim(fields.text("expiresAt"))
+                    brBody = brBody.set("expires_at", exp != "" ? jsonValue(exp) : jsonValue(null))
+                }
+                path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId)
+                res := neonRawRequest(apiKey, httpService, "PATCH", path, Json {}, Json { branch: brBody })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildBranchResource(accountId, projectId, res.get("body").get("branch"), jsonValue(null)))
+            }
+
+            if typeId == "neon-endpoint" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                projectId := ref.text("projectId")
+                endpointId := ref.text("branchId")
+                if projectId == "" || endpointId == "" { return ClientReply.Err("Neon plugin: cannot parse endpoint ID", 0) }
+                sRes := endpointSettings(fields)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                var epBody = sRes.get("settings")
+                if fields.text("name") != "" { epBody = epBody.set("name", jsonValue(fields.text("name"))) }
+                path := "/projects/" + pathEncode(projectId) + "/endpoints/" + pathEncode(endpointId)
+                res := neonRawRequest(apiKey, httpService, "PATCH", path, Json {}, Json { endpoint: epBody })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildEndpointResource(accountId, projectId, res.get("body").get("endpoint")))
+            }
+
+            if typeId == "neon-database" {
+                parsed := parseBranchScoped(resourceIdVal, "database")
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                owner := trim(fields.text("ownerName"))
+                if owner == "" { return ClientReply.Err("Neon plugin: a database needs an owner role", 0) }
+                pid := parsed.text("projectId")
+                bid := parsed.text("branchId")
+                dbName := parsed.text("name")
+                path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/databases/" + pathEncode(dbName)
+                res := neonRawRequest(apiKey, httpService, "PATCH", path, Json {}, Json {
+                    database: Json { owner_name: owner }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(buildDatabaseResource(accountId, pid, bid, res.get("body").get("database")))
+            }
+
+            return ClientReply.Err("Neon plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        deleteResource: (typeId: string, resourceIdVal: string, accountId: string) => {
+            if typeId == "neon-snapshot" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                if ref.text("projectId") == "" || ref.text("branchId") == "" {
+                    return ClientReply.Err("Neon plugin: cannot parse snapshot ID", 0)
+                }
+                path := "/projects/" + pathEncode(ref.text("projectId")) + "/snapshots/" + pathEncode(ref.text("branchId"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-bucket" {
+                p := parseBranchScoped(resourceIdVal, "bucket")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/buckets/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-credential" {
+                p := parseBranchScoped(resourceIdVal, "credential")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/credentials/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-function" {
+                p := parseBranchScoped(resourceIdVal, "function")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/functions/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-auth" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                if ref.text("projectId") == "" || ref.text("branchId") == "" {
+                    return ClientReply.Err("Neon plugin: cannot parse auth ID", 0)
+                }
+                path := "/projects/" + pathEncode(ref.text("projectId")) + "/branches/" + pathEncode(ref.text("branchId")) + "/auth"
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, Json { delete_data: false })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-auth-oauth-provider" {
+                p := parseBranchScoped(resourceIdVal, "OAuth provider")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/auth/oauth_providers/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-auth-domain" {
+                p := parseBranchScoped(resourceIdVal, "trusted domain")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                gRes := getResourceImpl(apiKey, httpService, bucketLocations, typeId, resourceIdVal, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                ap := gRes.get("item").get("fields").text("authProvider")
+                if ap == "" { ap = "better_auth" }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/auth/domains"
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, Json {
+                    auth_provider: ap,
+                    domains: [Json { domain: p.text("name") }]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-project" {
+                parts := split(resourceIdVal, ":")
+                projectId := parts.length > 0 ? parts[parts.length - 1] : ""
+                if projectId == "" { return ClientReply.Err("Neon plugin: cannot parse project ID", 0) }
+                res := neonRawRequest(apiKey, httpService, "DELETE", "/projects/" + pathEncode(projectId), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-branch" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                if ref.text("projectId") == "" || ref.text("branchId") == "" {
+                    return ClientReply.Err("Neon plugin: cannot parse branch ID", 0)
+                }
+                path := "/projects/" + pathEncode(ref.text("projectId")) + "/branches/" + pathEncode(ref.text("branchId"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-database" {
+                p := parseBranchScoped(resourceIdVal, "database")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/databases/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-endpoint" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                if ref.text("projectId") == "" || ref.text("branchId") == "" {
+                    return ClientReply.Err("Neon plugin: cannot parse endpoint ID", 0)
+                }
+                path := "/projects/" + pathEncode(ref.text("projectId")) + "/endpoints/" + pathEncode(ref.text("branchId"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-role" {
+                p := parseBranchScoped(resourceIdVal, "role")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/roles/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-data-api" {
+                p := parseBranchScoped(resourceIdVal, "Data API")
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                path := "/projects/" + pathEncode(p.text("projectId")) + "/branches/" + pathEncode(p.text("branchId")) + "/data-api/" + pathEncode(p.text("name"))
+                res := neonRawRequest(apiKey, httpService, "DELETE", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Neon plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceIdVal := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+
+            if typeId == "neon-snapshot" && actionId == "restore" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                if ref.text("projectId") == "" || ref.text("branchId") == "" {
+                    return ClientReply.Err("Neon plugin: cannot parse snapshot ID", 0)
+                }
+                res := restoreSnapshot(apiKey, httpService, ref.text("projectId"), ref.text("branchId"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-endpoint" && (actionId == "start" || actionId == "suspend" || actionId == "restart") {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                if ref.text("projectId") == "" || ref.text("branchId") == "" {
+                    return ClientReply.Err("Neon plugin: cannot parse endpoint ID", 0)
+                }
+                path := "/projects/" + pathEncode(ref.text("projectId")) + "/endpoints/" + pathEncode(ref.text("branchId")) + "/" + actionId
+                res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "neon-branch" {
+                ref := parseBranchExternalId(externalIdOf(resourceIdVal))
+                pid := ref.text("projectId")
+                bid := ref.text("branchId")
+                if pid == "" || bid == "" { return ClientReply.Err("Neon plugin: cannot parse branch ID", 0) }
+
+                if actionId == "set-default" {
+                    path := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid) + "/set_as_default"
+                    res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+
+                if actionId == "reset-from-parent" {
+                    bPath := "/projects/" + pathEncode(pid) + "/branches/" + pathEncode(bid)
+                    bRes := neonRawRequest(apiKey, httpService, "GET", bPath, Json {}, jsonValue(null))
+                    if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                    parentId := bRes.get("body").get("branch").text("parent_id")
+                    if parentId == "" {
+                        return ClientReply.Err("Neon plugin: a root branch has no parent to reset from", 0)
+                    }
+                    rRes := neonRawRequest(apiKey, httpService, "POST", bPath + "/restore", Json {}, Json { source_branch_id: parentId })
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+
+            return ClientReply.Err("Neon plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        listStorageObjects: (bucket: string, prefixNode: Json) => {
+            prefix := prefixNode.present() && prefixNode.kind() == "string" ? prefixNode.asText() : ""
+            locRes := locateBucket(apiKey, httpService, bucketLocations, bucket)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            ref := locRes.get("ref")
+            res := listBucketObjects(apiKey, httpService, ref.text("projectId"), ref.text("branchId"), bucket, prefix)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        capabilities
+    }
+}

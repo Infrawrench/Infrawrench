@@ -1,0 +1,284 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { substring, split } from "std/str"
+import { max, trunc, finite } from "std/math"
+import { dict } from "std/collections"
+import { hetznerGetAll, parseIntOr } from "./api"
+import {
+    bytesPerTb,
+    cappedCost,
+    mulDiv,
+    parseDecimal,
+    percentOf,
+    proratedDailyCost,
+    toNumber
+} from "./pricing"
+
+func isoDay(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func startOfDayMs(day: string) number {
+    return isoMillis(day + "T00:00:00.000Z")
+}
+
+func periodStartDay(day: string) string {
+    return substring(day, 0, 7) + "-01"
+}
+
+func daysInMonth(day: string) number {
+    year := parseIntOr(substring(day, 0, 4), 2026)
+    month := parseIntOr(substring(day, 5, 7), 1)
+    first := utcMillis(year, month, 1)
+    nextFirst := utcMillis(year, month + 1, 1)
+    return trunc((nextFirst - first) / 86400000)
+}
+
+func inRange(day: string, costRange: Json) bool {
+    return day >= costRange.text("fromDate") && day <= costRange.text("toDate")
+}
+
+func createdMs(created: string, fallback: number) number {
+    if created == "" { return fallback }
+    parsed := isoMillis(created)
+    return finite(parsed) ? parsed : fallback
+}
+
+func locationName(loc: Json, dc: Json) string {
+    if loc.kind() == "object" && loc.text("name") != "" {
+        return loc.text("name")
+    }
+    if dc.kind() == "object" {
+        dcLoc := dc.get("location")
+        if dcLoc.kind() == "object" && dcLoc.text("name") != "" {
+            return dcLoc.text("name")
+        }
+        dcName := dc.text("name")
+        if dcName != "" {
+            parts := split(dcName, "-")
+            if parts.length > 0 { return parts[0] }
+        }
+    }
+    return ""
+}
+
+func rateFor(table: Json, typeName: string, location: string) Json {
+    if table.kind() != "object" || typeName == "" || location == "" { return jsonValue(null) }
+    byLoc := table.get(typeName)
+    if byLoc.kind() != "object" { return jsonValue(null) }
+    return byLoc.get(location)
+}
+
+func dailyCappedAmount(rate: Json, resourceCreatedMs: number, periodStartMs: number, dayStartMs: number, dayEndMs: number) number {
+    start := max(resourceCreatedMs, periodStartMs)
+    toEnd := cappedCost(rate, start, dayEndMs)
+    toStart := cappedCost(rate, start, dayStartMs)
+    delta := toNumber(toEnd - toStart)
+    return delta > 0 ? delta : 0
+}
+
+func coveredMsInDay(resourceCreatedMs: number, dayStartMs: number, dayEndMs: number) number {
+    return max(0, dayEndMs - max(resourceCreatedMs, dayStartMs))
+}
+
+func trafficOverageAmount(outgoingVal: Json, includedVal: number, perTbTraffic: number) Json {
+    used := outgoingVal.kind() == "number" ? max(0, trunc(outgoingVal.asNum())) : 0
+    allowance := max(0, trunc(includedVal))
+    overageBytes := used > allowance ? used - allowance : 0
+    if overageBytes == 0 || perTbTraffic == 0 {
+        return Json { amount: 0, overageBytes: 0 }
+    }
+    return Json {
+        amount: mulDiv(perTbTraffic, overageBytes, bytesPerTb()),
+        overageBytes
+    }
+}
+
+export func fetchHetznerCostData(
+    cloudCfg: Json,
+    http: HttpHostServices,
+    loadRateCard: () => Json,
+    nowMs: number,
+    costRange: Json
+) Json {
+    today := isoDay(nowMs)
+    periodStart := periodStartDay(today)
+    emitDaily := inRange(today, costRange)
+    emitTraffic := inRange(periodStart, costRange)
+    if !emitDaily && !emitTraffic {
+        return Json { ok: true, rows: [] }
+    }
+
+    cardRes := loadRateCard()
+    if !cardRes.flag("ok") { return cardRes }
+    card := cardRes.get("card")
+    currency := card.text("currency")
+
+    srvRes := hetznerGetAll(cloudCfg, http, "/servers", "servers", Json {})
+    if !srvRes.flag("ok") { return srvRes }
+    servers := srvRes.rows("items")
+
+    lbRes := hetznerGetAll(cloudCfg, http, "/load_balancers", "load_balancers", Json {})
+    if !lbRes.flag("ok") { return lbRes }
+    loadBalancers := lbRes.rows("items")
+
+    var volumes: Json[] = []
+    var primaryIps: Json[] = []
+    var floatingIps: Json[] = []
+    var snapshots: Json[] = []
+
+    if emitDaily {
+        vRes := hetznerGetAll(cloudCfg, http, "/volumes", "volumes", Json {})
+        if !vRes.flag("ok") { return vRes }
+        volumes = vRes.rows("items")
+
+        pRes := hetznerGetAll(cloudCfg, http, "/primary_ips", "primary_ips", Json {})
+        if !pRes.flag("ok") { return pRes }
+        primaryIps = pRes.rows("items")
+
+        fRes := hetznerGetAll(cloudCfg, http, "/floating_ips", "floating_ips", Json {})
+        if !fRes.flag("ok") { return fRes }
+        floatingIps = fRes.rows("items")
+
+        iRes := hetznerGetAll(cloudCfg, http, "/images", "images", Json { "type": ["snapshot"] })
+        if !iRes.flag("ok") { return iRes }
+        snapshots = iRes.rows("items")
+    }
+
+    rowMap := dict<Json>()
+    var rowKeys: string[] = []
+
+    addRow := (date: string, service: string, region: string, resourceId: string, amount: number, usageAmt: Json, usageUnit: string) => {
+        if !finite(amount) || amount <= 0 { return false }
+        key := date + "\u0000" + service + "\u0000" + region + "\u0000" + resourceId
+        if rowMap.has(key) {
+            existing := rowMap.getOr(key, Json {})
+            nextAmt := toNumber(existing.num("amount") + amount)
+            rowMap.put(key, existing.set("amount", jsonValue(nextAmt)))
+            return true
+        }
+        var row = Json {
+            date,
+            service,
+            currency,
+            amount: toNumber(amount)
+        }
+        if region != "" { row = row.set("region", jsonValue(region)) }
+        if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+        if usageAmt.kind() == "number" && usageUnit != "" {
+            row = row.set("usageAmount", jsonValue(toNumber(usageAmt.asNum())))
+            row = row.set("usageUnit", jsonValue(usageUnit))
+        }
+        rowMap.put(key, row)
+        rowKeys.push(key)
+        return true
+    }
+
+    dayStartMs := startOfDayMs(today)
+    dayEndMs := dayStartMs + 86400000
+    periodStartMs := startOfDayMs(periodStart)
+    monthDays := daysInMonth(today)
+    backupPct := card.num("serverBackupPercent")
+
+    for server in servers {
+        region := locationName(server.get("location"), server.get("datacenter"))
+        stObj := server.get("server_type")
+        typeName := stObj.kind() == "object" ? stObj.text("name") : ""
+        rate := rateFor(card.get("serverTypes"), typeName, region)
+        if rate.kind() != "object" { continue }
+        resourceId := server.text("id")
+        created := createdMs(server.text("created"), periodStartMs)
+
+        if emitDaily {
+            amount := dailyCappedAmount(rate, created, periodStartMs, dayStartMs, dayEndMs)
+            addRow(today, "Server", region, resourceId, amount, jsonValue(null), "")
+            if server.text("backup_window") != "" && backupPct > 0 {
+                addRow(today, "Server Backup", region, resourceId, percentOf(amount, backupPct), jsonValue(null), "")
+            }
+        }
+        if emitTraffic {
+            incVal := server.get("included_traffic").kind() == "number" ? server.num("included_traffic") : rate.num("includedTraffic")
+            ov := trafficOverageAmount(server.get("outgoing_traffic"), incVal, rate.num("perTbTraffic"))
+            ovAmt := ov.num("amount")
+            ovBytes := ov.num("overageBytes")
+            addRow(periodStart, "Traffic", region, resourceId, ovAmt, jsonValue(mulDiv(1, ovBytes, bytesPerTb())), "TB")
+        }
+    }
+
+    for lb in loadBalancers {
+        region := locationName(lb.get("location"), jsonValue(null))
+        lbt := lb.get("load_balancer_type")
+        typeName := lbt.kind() == "object" ? lbt.text("name") : ""
+        rate := rateFor(card.get("loadBalancerTypes"), typeName, region)
+        if rate.kind() != "object" { continue }
+        resourceId := lb.text("id")
+        created := createdMs(lb.text("created"), periodStartMs)
+
+        if emitDaily {
+            amount := dailyCappedAmount(rate, created, periodStartMs, dayStartMs, dayEndMs)
+            addRow(today, "Load Balancer", region, resourceId, amount, jsonValue(null), "")
+        }
+        if emitTraffic {
+            incVal := lb.get("included_traffic").kind() == "number" ? lb.num("included_traffic") : rate.num("includedTraffic")
+            ov := trafficOverageAmount(lb.get("outgoing_traffic"), incVal, rate.num("perTbTraffic"))
+            ovAmt := ov.num("amount")
+            ovBytes := ov.num("overageBytes")
+            addRow(periodStart, "Traffic", region, resourceId, ovAmt, jsonValue(mulDiv(1, ovBytes, bytesPerTb())), "TB")
+        }
+    }
+
+    if emitDaily {
+        volRate := card.num("volumePerGbMonth")
+        for vol in volumes {
+            region := locationName(vol.get("location"), jsonValue(null))
+            size := max(0, trunc(vol.num("size")))
+            if size == 0 || volRate == 0 { continue }
+            covered := coveredMsInDay(createdMs(vol.text("created"), dayStartMs), dayStartMs, dayEndMs)
+            amt := proratedDailyCost(toNumber(volRate * size), covered, monthDays)
+            addRow(today, "Volume", region, vol.text("id"), amt, jsonValue(size), "GB")
+        }
+
+        for ip in primaryIps {
+            region := locationName(ip.get("location"), ip.get("datacenter"))
+            rate := rateFor(card.get("primaryIps"), ip.text("type"), region)
+            if rate.kind() != "object" { continue }
+            amt := dailyCappedAmount(rate, createdMs(ip.text("created"), periodStartMs), periodStartMs, dayStartMs, dayEndMs)
+            addRow(today, "Primary IP", region, ip.text("id"), amt, jsonValue(null), "")
+        }
+
+        fipTable := card.get("floatingIps")
+        fipFallback := card.get("floatingIpFallbackMonthly")
+        for ip in floatingIps {
+            region := locationName(ip.get("home_location"), jsonValue(null))
+            byLoc := fipTable.kind() == "object" ? fipTable.get(ip.text("type")) : jsonValue(null)
+            entry := byLoc.kind() == "object" ? byLoc.get(region) : jsonValue(null)
+            monthlyVal := entry.kind() == "number" ? entry : fipFallback
+            if monthlyVal.kind() != "number" || monthlyVal.asNum() == 0 { continue }
+            covered := coveredMsInDay(createdMs(ip.text("created"), dayStartMs), dayStartMs, dayEndMs)
+            amt := proratedDailyCost(monthlyVal.asNum(), covered, monthDays)
+            addRow(today, "Floating IP", region, ip.text("id"), amt, jsonValue(null), "")
+        }
+
+        imgRate := card.num("imagePerGbMonth")
+        for snap in snapshots {
+            sType := snap.text("type")
+            if sType != "" && sType != "snapshot" { continue }
+            szVal := snap.get("image_size")
+            if szVal.kind() != "number" || szVal.asNum() <= 0 || imgRate == 0 { continue }
+            decRes := parseDecimal(szVal, "image_size")
+            if !decRes.flag("ok") { continue }
+            scaledGb := decRes.num("value")
+            monthly := toNumber(imgRate * scaledGb)
+            covered := coveredMsInDay(createdMs(snap.text("created"), dayStartMs), dayStartMs, dayEndMs)
+            amt := proratedDailyCost(monthly, covered, monthDays)
+            addRow(today, "Snapshot", "", snap.text("id"), amt, jsonValue(scaledGb), "GB")
+        }
+    }
+
+    var rows: Json[] = []
+    for k in rowKeys {
+        rows.push(rowMap.getOr(k, Json {}))
+    }
+    return Json { ok: true, rows }
+}

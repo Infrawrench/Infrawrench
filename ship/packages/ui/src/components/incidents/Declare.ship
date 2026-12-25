@@ -1,0 +1,146 @@
+import { jsonField, jsonSet, jsonSubArray, jsonStrings } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { setText, itemBy, toggleChoice, hasChoice } from "../services/form"
+import { incidentDraft } from "./declaration"
+import { declareIncident, incidentButton } from "./model"
+
+func IncidentOption(fields: string, key: string, label: string, help: string, busy: bool, change: (next: string) => void) {
+    return (
+        <label class="flex items-start gap-2 py-1">
+            <input type="checkbox" class="mt-0.5 size-[13px]" id={"declare-" + key} ariaLabel={label} disabled={busy} checked={jsonField(fields,key) == "true"}
+                onChange={(v: bool) => { change(jsonSet(fields,key,v ? "true" : "false")) }} />
+            <div class="flex flex-col flex-1 min-w-0">
+                <span class="text-sm text-on-surface">{label}</span>
+                <span class="text-xs text-on-surface-faint whitespace-normal">{help}</span>
+            </div>
+        </label>
+    )
+}
+
+func IncidentActions(fields: string, pages: string[], busy: bool, change: (next: string) => void) {
+    selected := itemBy(pages,"id",jsonField(fields,"page"))
+    components := jsonSubArray(selected,"components")
+    chosen := jsonStrings(jsonField(fields,"components"))
+    label := "h-6 pt-1 text-xs font-medium text-on-surface-secondary"
+    return (
+        <div class="relative rounded-xl border border-border p-3 pt-[18px] flex flex-col mt-4" role="group" ariaLabel="And do this">
+            <span class="absolute left-3 -top-2 bg-surface-raised px-0.5 text-xs font-medium text-on-surface-secondary">And do this</span>
+            <IncidentOption fields={fields} busy={busy} change={change} key="postSlack" label="Announce it"
+                help="Through your alert routing rules, so it lands wherever your alerts already do." />
+            <IncidentOption fields={fields} busy={busy} change={change} key="pinMoment" label="Pin the moment"
+                help={"Remembers when this started so \"what changed around then\" stays one click away."} />
+            <IncidentOption fields={fields} busy={busy} change={change} key="openFreeze" label="Freeze changes"
+                help="Blocks destructive actions org-wide until this incident resolves. Needs the change-freeze permission." />
+            {pages.length > 0 ? (
+                <div class="pt-2 flex flex-col">
+                    <span class={label}>Tell the public</span>
+                    <select id="declare-page" ariaLabel="Tell the public" disabled={busy} value={jsonField(fields,"page")}
+                        class="mt-1 w-full rounded-lg border border-border bg-surface-sunken px-3 py-2 text-sm text-on-surface"
+                        onChange={(v: string) => { change(jsonSet(setText(fields,"page",v),"components","[]")) }}>
+                        <option value="">{"Don't post publicly"}</option>
+                        {pages.map((page) => (<option value={jsonField(page,"id")}>{jsonField(page,"title") + (jsonField(page,"published") == "true" ? "" : " (unpublished)")}</option>))}
+                    </select>
+                    {components.length > 0 ? (
+                        <div class="mt-2 flex flex-col">
+                            <span class="text-xs text-on-surface-faint whitespace-normal">Affected components (leave all unticked to report the whole page).</span>
+                            <div class="mt-1 flex flex-wrap gap-2">
+                                {components.map((part) => (
+                                    <button ariaPressed={hasChoice(chosen,jsonField(part,"id"))} disabled={busy}
+                                        class={incidentButton(hasChoice(chosen,jsonField(part,"id"))) + " px-2 py-1"}
+                                        onClick={() => { change(jsonSet(fields,"components",toggleChoice(chosen,jsonField(part,"id")))) }}>
+                                        {jsonField(part,"label") != "" ? jsonField(part,"label") : jsonField(part,"probeName") != "" ? jsonField(part,"probeName") : "Component"}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func DeclareIncidentModal(org: string, token: string, instance: string, seed: string, write: bool, changeBusy: (saving: bool) => void, finish: (id: string) => void) {
+    var current = ""
+    var fields = ""
+    var options = ""
+    var targets = ""
+    var issue = ""
+    var saving = false
+    if current != instance {
+        current = instance
+        fields = ""
+        options = ""
+        targets = ""
+        issue = ""
+        saving = false
+        spawn (() => {
+            draft := incidentDraft(seed)
+            if current != instance { return }
+            fields = jsonField(draft,"fields")
+            options = draft
+            issue = jsonField(draft,"error")
+            pages := orgRequest(org,token,"GET","/status-pages","")
+            if current == instance { targets = pages }
+        })()
+    }
+    label := "h-6 pt-1 text-xs font-medium text-on-surface-secondary"
+    input := "mt-1 w-full rounded-lg border border-border bg-surface-sunken px-3 py-2 text-sm text-on-surface"
+    locked := !write || fields == "" || saving
+    invalid := trim(jsonField(fields,"title")) == ""
+    return (
+        <div role="dialog" ariaLabel="Declare an incident" ariaModal class="absolute inset-0 bg-black/50 flex items-center justify-center">
+            <div class="w-[512px] max-w-94/100 max-h-90/100 overflow-y-auto rounded-2xl border border-border bg-surface-raised p-5 shadow-xl flex flex-col">
+                <h2 class="text-base font-semibold text-on-surface">Declare an incident</h2>
+                <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">Records the incident first, then does whatever you tick below. If one of those fails, the incident still stands and the failure is shown against it.</span>
+                {fields == "" ? (<span class="mt-4 text-sm text-on-surface-faint">Loading…</span>) : (
+                    <div class="mt-4 flex flex-col gap-4">
+                        <div class="flex flex-col">
+                            <span class={label}>What is happening?</span>
+                            <input id="declare-title" ariaLabel="What is happening?" autoFocus maxLength={200} class={input} disabled={locked}
+                                placeholder="Checkout is returning 500s" value={jsonField(fields,"title")} onInput={(v: string) => { fields = setText(fields,"title",v) }} />
+                        </div>
+                        <div class="flex flex-col">
+                            <span class="text-xs font-medium text-on-surface-secondary">Severity</span>
+                            <div class="mt-1 flex gap-2 flex-wrap" role="group" ariaLabel="Severity">
+                                {jsonSubArray(options,"severities").map((sev) => (
+                                    <button title={jsonField(sev,"description")} ariaPressed={jsonField(sev,"id") == jsonField(fields,"severity")} disabled={locked}
+                                        class={incidentButton(jsonField(sev,"id") == jsonField(fields,"severity")) + " px-3 py-1.5"}
+                                        onClick={() => { fields = setText(fields,"severity",jsonField(sev,"id")) }}>{jsonField(sev,"label")}</button>
+                                ))}
+                            </div>
+                        </div>
+                        <div class="flex flex-col">
+                            <div class="flex gap-1"><span class={label}>Summary</span><span class="text-xs text-on-surface-faint">(optional)</span></div>
+                            <textarea id="declare-summary" class={input + " h-[58px]"} ariaLabel="Summary" rows={2} maxLength={4000} value={jsonField(fields,"summary")}
+                                disabled={locked} placeholder="What you know so far. Goes to Slack and, if you publish, to the status page."
+                                onInput={(v: string) => { fields = setText(fields,"summary",v) }} />
+                        </div>
+                        <IncidentActions fields={fields} pages={jsonSubArray(targets,"pages")} busy={locked} change={(next: string) => { fields = next }} />
+                    </div>
+                )}
+                {issue != "" ? (<span role="alert" class="mt-4 text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                <div class="mt-5 flex gap-2 justify-end">
+                    <button disabled={saving} class="px-3 py-1.5 rounded-lg text-sm text-on-surface-secondary hover:bg-surface-sunken" onClick={() => { finish("") }}>Cancel</button>
+                    <button class="px-3 py-1.5 rounded-lg text-sm bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white"
+                        disabled={locked || invalid} onClick={() => {
+                            if locked || invalid || saving { return }
+                            saving = true
+                            changeBusy(true)
+                            issue = ""
+                            snapshot := fields
+                            spawn (() => {
+                                response := declareIncident(org,token,seed,snapshot)
+                                if current != instance { return }
+                                changeBusy(false)
+                                saving = false
+                                issue = jsonField(response,"error")
+                                if issue == "" { finish(jsonField(response,"id")) }
+                            })()
+                        }}>{saving ? "Declaring…" : "Declare"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

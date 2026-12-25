@@ -1,0 +1,62 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { ChangeBadge, FieldChanges, RevertButton } from "../../changes/Parts"
+import { RevertDialog } from "../../changes/Editor"
+import { changePage } from "../../changes/model"
+import { Target } from "../../consoles/model"
+import { Trouble, Waiting } from "./look"
+
+// What was seen to change about one resource.
+export func Changes(target: Target, scope: string, write: bool) {
+    var current = ""
+    var page = ""
+    var loading = false
+    var reverting = ""
+    var attempt = 0
+    load := () => {
+        loading = true
+        mine := scope
+        spawn (() => {
+            reply := changePage(target.org, target.token, "/changes/resource?resourceId=" + encodeUrlComponent(target.resourceId))
+            if current != mine { return }
+            loading = false
+            page = reply
+        })()
+    }
+    if current != scope {
+        current = scope
+        page = ""
+        reverting = ""
+        load()
+    }
+    rows := jsonSubArray(page, "rows")
+    return (
+        <div class="relative flex flex-col flex-1 min-h-0">
+            <div class="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                {loading && page == "" ? <Waiting text="Loading…" /> : jsonField(page, "error") != "" ? <Trouble text={jsonField(page, "error")} /> : rows.length == 0 ? (
+                    <div class="flex flex-col items-center justify-center gap-2 py-16 text-sm text-on-surface-muted">
+                        <p>No changes recorded yet.</p>
+                        <p class="text-xs text-on-surface-faint max-w-md text-center whitespace-normal">Changes are recorded as each sync runs. New resources show events after a few poll cycles.</p>
+                    </div>
+                ) : (
+                    <div class="p-6 flex flex-col gap-4">
+                        {rows.map((entry) => (
+                            <div class="flex flex-col border border-border rounded-xl px-4 py-3">
+                                <div class="flex items-center gap-2">
+                                    <ChangeBadge kind={jsonField(entry, "changeKind")} label={jsonField(entry, "label")} />
+                                    <span class="text-xs text-on-surface-tertiary">{jsonField(entry, "when")}</span>
+                                    {jsonField(entry, "reverted") != "" ? <span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary" title={"Reverted on " + jsonField(entry, "reverted") + "."}>reverted</span> : null}
+                                    <div class="ml-auto"><RevertButton entry={entry} write={write} preview={() => { attempt = attempt + 1; reverting = entry }} /></div>
+                                </div>
+                                {jsonSubArray(entry, "diff").length > 0 ? <FieldChanges row={entry} /> : null}
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </div>
+            {reverting != "" ? (
+                <RevertDialog org={target.org} token={target.token} instance={scope + "/" + attempt} target={reverting} write={write} updated={() => { load() }} changeBusy={(_busy: bool) => {}} finish={(_refresh: bool) => { reverting = "" }} />
+            ) : null}
+        </div>
+    )
+}

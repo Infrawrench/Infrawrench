@@ -1,0 +1,640 @@
+import { Bytes, bytesOf, concatBytes, fromBase64, utf8 } from "std/bytes"
+import { includes } from "std/collections"
+import { bytesToHex, randomBytes, timingSafeEqual } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, parseNumber } from "std/math"
+import { TcpConn, dialTcp, tcpReadExact, tcpWrite } from "std/net"
+import { contains, indexOf, lastIndexOf, len, replace, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { now, sleep } from "std/time"
+import { ClientReply } from "@infrawrench/ship-plugin-base/types"
+import { int64Text } from "@infrawrench/ship-providers/drivers/bson"
+import { dialEndpoint } from "@infrawrench/ship-providers/drivers/dial"
+import { endpointOf, hostAndPort } from "@infrawrench/ship-providers/drivers/endpoints"
+import { kafkaReason } from "./kafka_reasons"
+import { prove, scramField } from "@infrawrench/ship-providers/drivers/mongodb"
+import { rawBytes } from "./mysql"
+
+// Kafka and what speaks its protocol, from version 1.0 on: connections for one
+// call only. A cluster names its own brokers, and each of those addresses is
+// checked before it is connected to, as the first one was.
+
+const CONNECT_MS = 8000
+const REQUEST_MS = 12000
+const LARGEST_ANSWER = 67108864
+const TOPIC_MS = 5000
+const LEADERS_MS = 10000
+
+struct Setup {
+    brokers: string[]
+    tls: bool
+    caCert: string
+    // "" for none
+    mechanism: string
+    user: string
+    password: string
+    problem: string
+}
+
+func setupOf(connection: string) Setup {
+    text := trim(connection)
+    out := Setup { brokers: [], tls: false, caCert: "", mechanism: "", user: "", password: "", problem: "" }
+    var hosts = text
+    mark := indexOf(text, "://")
+    if mark > 0 {
+        rest := substring(text, mark + 3, len(text))
+        var end = len(rest)
+        for m in ["/", "?", "#"] { if indexOf(rest, m) >= 0 && indexOf(rest, m) < end { end = indexOf(rest, m) } }
+        authority := substring(rest, 0, end)
+        at := lastIndexOf(authority, "@") + 1
+        // Several hosts are more than a URL has, so they are read apart.
+        url := endpointOf("kafka://" + substring(authority, 0, at) + "brokers" + replace(substring(rest, end, len(rest)), "+", "%20"), ["kafka"], 9092)
+        query := url.query
+        hosts = substring(authority, at, len(authority))
+        if hosts == "" { hosts = url.path }
+        if query.text("brokers") != "" { hosts = query.text("brokers") }
+        out.user = query.get("user").exists() ? query.text("user") : url.user
+        out.password = query.get("password").exists() ? query.text("password") : url.password
+        asked := query.text("sasl")
+        out.mechanism = asked != "" ? toUpper(asked) : (out.user != "" || out.password != "" ? "PLAIN" : "")
+        if asked != "" && !includes(["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"], out.mechanism) { out.problem = "Unsupported SASL mechanism: " + asked }
+        out.tls = query.text("ssl") == "true" || query.text("ssl") == "1" || toLower(substring(text, 0, mark)) == "kafkas"
+        if query.text("ssl_ca") != "" {
+            out.caCert = fromBase64(query.text("ssl_ca")).text()
+            out.tls = true
+            if out.caCert == "" { out.problem = "The certificate in ssl_ca is not base64" }
+        }
+    }
+    for host in split(hosts, ",") { if trim(host) != "" { out.brokers.push(trim(host)) } }
+    if out.brokers.length == 0 && out.problem == "" { out.problem = "Kafka driver: no bootstrap brokers in connection string" }
+    return out
+}
+
+// Writing: the highest byte first. ------------------------------------------
+
+func big(value: number, size: number) number[] {
+    var out: number[] = []
+    var unit = 1
+    for out.length < size {
+        out.push(0)
+        unit = unit * 256
+    }
+    // Two's complement, for -1.
+    var left = value < 0 ? -(value + 1) : value
+    var i = size - 1
+    for i >= 0 {
+        out[i] = value < 0 ? 255 - left % 256 : left % 256
+        left = floor(left / 256)
+        i = i - 1
+    }
+    return out
+}
+
+func whole(value: number, size: number) Bytes { return bytesOf(big(value, size)) }
+func words(text: string) Bytes { return concatBytes([whole(utf8(text).size(), 2), utf8(text)]) }
+func listed(items: Bytes[]) Bytes {
+    var all: Bytes[] = [whole(items.length, 4)]
+    for item in items { all.push(item) }
+    return concatBytes(all)
+}
+
+// Reading -------------------------------------------------------------------
+
+struct Cursor {
+    body: Bytes
+    at: number
+    short: bool
+}
+
+func piece(c: Cursor, size: number) Bytes {
+    if size < 0 || c.at + size > c.body.size() {
+        c.short = true
+        return utf8("")
+    }
+    c.at = c.at + size
+    return c.body.slice(c.at - size, c.at)
+}
+
+func number_(c: Cursor, size: number) number {
+    b := piece(c, size)
+    if c.short { return 0 }
+    var out = 0
+    var unit = 1
+    var i = 0
+    for i < size {
+        out = out * 256 + b.at(i)
+        unit = unit * 256
+        i = i + 1
+    }
+    return b.at(0) >= 128 ? out - unit : out
+}
+
+func long(c: Cursor) string {
+    b := piece(c, 8)
+    var turned: number[] = []
+    for turned.length < b.size() { turned.push(b.at(7 - turned.length)) }
+    return c.short ? "0" : int64Text(bytesOf(turned), 0)
+}
+
+func text(c: Cursor) Json {
+    size := number_(c, 2)
+    return size < 0 ? jsonValue(null) : jsonValue(piece(c, size).text())
+}
+
+func blob(c: Cursor) Json {
+    size := number_(c, 4)
+    return size < 0 ? jsonValue(null) : rawBytes(piece(c, size))
+}
+
+func list(c: Cursor, item: (c: Cursor) => Json) Json {
+    count := number_(c, 4)
+    var out: Json[] = []
+    for out.length < count && !c.short { out.push(item(c)) }
+    return jsonValue(out)
+}
+
+func ids(c: Cursor) Json { return list(c, (d: Cursor) => jsonValue(number_(d, 4))) }
+
+// Connections ---------------------------------------------------------------
+
+struct Link {
+    conn: TcpConn
+    node: number
+    order: number
+}
+
+struct Cluster {
+    setup: Setup
+    // Every connection of this call, so that all are closed.
+    links: Link[]
+    brokers: Json[]
+    controller: number
+    id: Json
+}
+
+struct Reply {
+    c: Cursor
+    problem: string
+}
+
+func failed(problem: string) Reply { return Reply { c: Cursor { body: utf8(""), at: 0, short: true }, problem } }
+
+func ask(link: Link, name: string, key: number, version: number, body: Bytes) Reply {
+    link.order = link.order + 1
+    late := "Request " + name + "(key: " + key + ", version: " + version + ") timed out"
+    gone := (code: string, message: string) => code == "TIMEOUT" ? late : (contains(message, "closed") ? "Closed connection" : "Connection error: " + message)
+    message := concatBytes([whole(key, 2), whole(version, 2), whole(link.order, 4), words("infrawrench"), body])
+    sent := match tcpWrite(link.conn, concatBytes([whole(message.size(), 4), message])) { ok(_) => "", err(e) => gone(e.code, e.message), }
+    if sent != "" { return failed(sent) }
+    head := match tcpReadExact(link.conn, 8) { ok(b) => Reply { c: Cursor { body: b, at: 0, short: false }, problem: "" }, err(e) => failed(gone(e.code, e.message)), }
+    if head.problem != "" { return head }
+    size := number_(head.c, 4) - 4
+    if number_(head.c, 4) != link.order || size < 0 { return failed("The server does not speak the Kafka protocol") }
+    if size > LARGEST_ANSWER { return failed("The answer is larger than 64 MB") }
+    return match tcpReadExact(link.conn, size) { ok(b) => Reply { c: Cursor { body: b, at: 0, short: false }, problem: "" }, err(e) => failed(gone(e.code, e.message)), }
+}
+
+// The answer once it has been read, or why it cannot be used.
+func readFully(reply: Reply) string { return reply.c.short ? "The server's answer ends early" : "" }
+
+func authStep(link: Link, given: string) Json {
+    reply := ask(link, "SaslAuthenticate", 36, 0, concatBytes([whole(utf8(given).size(), 4), utf8(given)]))
+    if reply.problem != "" { return Json { problem: reply.problem } }
+    code := number_(reply.c, 2)
+    said := text(reply.c)
+    if code != 0 { return Json { problem: "SASL authentication failed: " + (said.asText() != "" ? said.asText() : kafkaReason(code)) } }
+    size := number_(reply.c, 4)
+    return Json { problem: "", said: size > 0 ? piece(reply.c, size).text() : "" }
+}
+
+func authenticate(link: Link, setup: Setup) string {
+    hello := ask(link, "SaslHandshake", 17, 1, words(setup.mechanism))
+    if hello.problem != "" { return hello.problem }
+    code := number_(hello.c, 2)
+    if code != 0 { return code == 33 ? "SASL " + setup.mechanism + " mechanism is not supported by the server" : kafkaReason(code) }
+    if setup.mechanism == "PLAIN" { return authStep(link, "\0" + setup.user + "\0" + setup.password).text("problem") }
+    nonce := bytesToHex(randomBytes(18))
+    first := "n=" + replace(replace(setup.user, "=", "=3D"), ",", "=2C") + ",r=" + nonce
+    begun := authStep(link, "n,," + first)
+    if begun.text("problem") != "" { return begun.text("problem") }
+    proof := prove(setup.mechanism == "SCRAM-SHA-256" ? "sha256" : "sha512", setup.password, first, begun.text("said"), nonce)
+    if proof.problem != "" { return "SASL: " + proof.problem }
+    ended := authStep(link, proof.message)
+    if ended.text("problem") != "" { return ended.text("problem") }
+    return timingSafeEqual(scramField(ended.text("said"), "v"), proof.expected) ? "" : "The server could not show that it knows the password"
+}
+
+struct Opened {
+    link: Link | null
+    problem: string
+}
+
+func open(cluster: Cluster, host: string, port: number, node: number) Opened {
+    refuse := (problem: string) => Opened { link: null, problem }
+    dial := dialEndpoint("Kafka broker", host, port)
+    if dial.problem != "" { return refuse(dial.problem) }
+    setup := cluster.setup
+    return match dialTcp(host, port, Json { address: dial.address, tls: setup.tls, caCert: setup.caCert, connectTimeoutMs: CONNECT_MS, timeoutMs: REQUEST_MS }) {
+        err(e) => refuse(e.code == "TIMEOUT" ? "ETIMEDOUT" : "Connection error: " + e.message),
+        ok(conn) => {
+            link := Link { conn, node, order: 0 }
+            cluster.links.push(link)
+            return Opened { link, problem: setup.mechanism != "" ? authenticate(link, setup) : "" }
+        },
+    }
+}
+
+// The first broker that lets us in.
+func start(cluster: Cluster) Opened {
+    var last = Opened { link: null, problem: "" }
+    for written in cluster.setup.brokers {
+        to := hostAndPort(written, 9092)
+        last = to.problem != "" ? Opened { link: null, problem: to.problem } : open(cluster, to.host, to.port, -1)
+        if last.problem == "" { return last }
+    }
+    return last
+}
+
+// A broker by its number. When there is only one it is the one already
+// connected, whatever it calls itself: behind a tunnel its own name for itself
+// leads nowhere.
+func broker(cluster: Cluster, node: number) Opened {
+    if cluster.brokers.length == 1 { return Opened { link: cluster.links[cluster.links.length - 1], problem: "" } }
+    for link in cluster.links { if link.node == node { return Opened { link, problem: "" } } }
+    for b in cluster.brokers { if b.num("nodeId") == node { return open(cluster, b.text("host"), b.num("port"), node) } }
+    return Opened { link: null, problem: "Broker " + node + " not found in the cached metadata" }
+}
+
+// Asking --------------------------------------------------------------------
+
+func partition(c: Cursor) Json { return Json { partitionErrorCode: number_(c, 2), partitionId: number_(c, 4), leader: number_(c, 4), replicas: ids(c), isr: ids(c), offlineReplicas: ids(c) } }
+
+func topicOf(c: Cursor) Json {
+    code := number_(c, 2)
+    name := text(c)
+    _internal := piece(c, 1)
+    return Json { code, name, partitions: list(c, partition) }
+}
+
+struct Seen {
+    topics: Json[]
+    problem: string
+}
+
+// The brokers, and the topics asked for: every one, or none. `make` lets a
+// broker that is set up for it create a missing one, as producing always has.
+func look(cluster: Cluster, link: Link, topics: string[], every: bool, make: bool) Seen {
+    var names: Bytes[] = []
+    for t in topics { names.push(words(t)) }
+    reply := ask(link, "Metadata", 3, 5, concatBytes([every ? whole(-1, 4) : listed(names), bytesOf([make ? 1 : 0])]))
+    if reply.problem != "" { return Seen { topics: [], problem: reply.problem } }
+    c := reply.c
+    _throttle := number_(c, 4)
+    brokers := list(c, (d: Cursor) => {
+        one := Json { nodeId: number_(d, 4), host: text(d), port: number_(d, 4) }
+        _rack := text(d)
+        return one
+    })
+    id := text(c)
+    controller := number_(c, 4)
+    found := list(c, topicOf)
+    problem := readFully(reply)
+    if problem == "" {
+        cluster.brokers = brokers.list()
+        cluster.id = id
+        cluster.controller = controller
+    }
+    return Seen { topics: found.list(), problem }
+}
+
+func troubleOf(topic: Json) number {
+    if topic.num("code") != 0 { return topic.num("code") }
+    for p in topic.rows("partitions") { if p.num("partitionErrorCode") != 0 { return p.num("partitionErrorCode") } }
+    return 0
+}
+
+func wrong(problem: string) ClientReply { return ClientReply.Err(problem, 400) }
+
+// Asks the broker that a name or a number leads to, and reads its answer.
+func onBroker(cluster: Cluster, node: number, name: string, key: number, version: number, body: Bytes, read: (c: Cursor) => ClientReply) ClientReply {
+    to := broker(cluster, node)
+    return match to.link {
+        link: Link => {
+            if to.problem != "" { return wrong(to.problem) }
+            reply := ask(link, name, key, version, body)
+            if reply.problem != "" { return wrong(reply.problem) }
+            answer := read(reply.c)
+            short := readFully(reply)
+            return short != "" ? wrong(short) : answer
+        },
+        _ => wrong(to.problem),
+    }
+}
+
+func onCoordinator(cluster: Cluster, link: Link, group: string, name: string, key: number, version: number, body: Bytes, read: (c: Cursor) => ClientReply) ClientReply {
+    reply := ask(link, "FindCoordinator", 10, 1, concatBytes([words(group), bytesOf([0])]))
+    if reply.problem != "" { return wrong(reply.problem) }
+    _throttle := number_(reply.c, 4)
+    code := number_(reply.c, 2)
+    if code != 0 { return wrong(kafkaReason(code)) }
+    _said := text(reply.c)
+    node := number_(reply.c, 4)
+    short := readFully(reply)
+    return short != "" ? wrong(short) : onBroker(cluster, node, name, key, version, body, read)
+}
+
+func listGroups(cluster: Cluster) ClientReply {
+    var groups: Json[] = []
+    for b in cluster.brokers {
+        reply := onBroker(cluster, b.num("nodeId"), "ListGroups", 16, 0, utf8(""), (c: Cursor) => {
+            code := number_(c, 2)
+            if code != 0 { return wrong(kafkaReason(code)) }
+            for g in list(c, (d: Cursor) => Json { groupId: text(d), protocolType: text(d) }).list() { groups.push(g) }
+            return ClientReply.Void
+        })
+        var problem = ""
+        match reply { ClientReply.Err(message, _) => { problem = message }, _ => {}, }
+        if problem != "" { return wrong(problem) }
+    }
+    return ClientReply.Ok(jsonValue(groups))
+}
+
+func describeGroup(cluster: Cluster, link: Link, group: string) ClientReply {
+    return onCoordinator(cluster, link, group, "DescribeGroups", 15, 0, listed([words(group)]), (c: Cursor) => {
+        found := list(c, (d: Cursor) => Json {
+            errorCode: number_(d, 2), groupId: text(d), state: text(d), protocolType: text(d), protocol: text(d),
+            members: list(d, (m: Cursor) => Json { memberId: text(m), clientId: text(m), clientHost: text(m), memberMetadata: blob(m), memberAssignment: blob(m) })
+        }).at(0)
+        if found.num("errorCode") != 0 { return wrong(kafkaReason(found.num("errorCode"))) }
+        return ClientReply.Ok(found.present() ? found : jsonValue(null))
+    })
+}
+
+func fetchOffsets(cluster: Cluster, link: Link, group: string) ClientReply {
+    return onCoordinator(cluster, link, group, "OffsetFetch", 9, 3, concatBytes([words(group), whole(-1, 4)]), (c: Cursor) => {
+        _throttle := number_(c, 4)
+        var bad = 0
+        topics := list(c, (d: Cursor) => Json { topic: text(d), partitions: list(d, (p: Cursor) => {
+            one := Json { partition: number_(p, 4), offset: long(p) }
+            note := text(p)
+            code := number_(p, 2)
+            if code != 0 && bad == 0 { bad = code }
+            return one.set("metadata", note.asText() != "" ? note : jsonValue(null))
+        }) })
+        code := number_(c, 2)
+        if code != 0 { bad = code }
+        return bad != 0 ? wrong(kafkaReason(bad)) : ClientReply.Ok(topics)
+    })
+}
+
+func deleteGroup(cluster: Cluster, link: Link, group: string) ClientReply {
+    return onCoordinator(cluster, link, group, "DeleteGroups", 42, 0, listed([words(group)]), (c: Cursor) => {
+        _throttle := number_(c, 4)
+        code := list(c, (d: Cursor) => Json { group: text(d), code: number_(d, 2) }).at(0).num("code")
+        return code != 0 ? wrong("Error in DeleteGroups: " + kafkaReason(code)) : ClientReply.Ok(Json { "ok": true })
+    })
+}
+
+func createTopic(cluster: Cluster, link: Link, name: string, partitions: number, copies: number) ClientReply {
+    var bad = 0
+    var said = ""
+    body := concatBytes([listed([concatBytes([words(name), whole(partitions, 4), whole(copies, 2), whole(0, 4), whole(0, 4)])]), whole(TOPIC_MS, 4), bytesOf([0])])
+    made := onBroker(cluster, cluster.controller, "CreateTopics", 19, 2, body, (c: Cursor) => {
+        _throttle := number_(c, 4)
+        for t in list(c, (d: Cursor) => Json { topic: text(d), code: number_(d, 2), said: text(d) }).list() {
+            bad = t.num("code")
+            said = t.text("said")
+        }
+        // One that is there already is as good as made.
+        return bad != 0 && bad != 36 ? wrong("Topic creation errors: " + (said != "" ? said : kafkaReason(bad))) : ClientReply.Ok(Json { "ok": true })
+    })
+    var problem = ""
+    match made { ClientReply.Err(message, _) => { problem = message }, _ => {}, }
+    if problem != "" { return wrong(problem) }
+    until := now() + LEADERS_MS
+    for now() < until {
+        seen := look(cluster, link, [name], false, false)
+        if seen.problem != "" { return wrong(seen.problem) }
+        code := seen.topics.length > 0 ? troubleOf(seen.topics[0]) : 3
+        if code == 0 { return made }
+        if code != 3 && code != 5 { return wrong(kafkaReason(code)) }
+        sleep(100)
+    }
+    return wrong("Timed out while waiting for topic leaders")
+}
+
+func deleteTopic(cluster: Cluster, name: string) ClientReply {
+    return onBroker(cluster, cluster.controller, "DeleteTopics", 20, 1, concatBytes([listed([words(name)]), whole(TOPIC_MS, 4)]), (c: Cursor) => {
+        _throttle := number_(c, 4)
+        code := list(c, (d: Cursor) => Json { topic: text(d), code: number_(d, 2) }).at(0).num("code")
+        return code != 0 ? wrong(kafkaReason(code)) : ClientReply.Ok(Json { "ok": true })
+    })
+}
+
+// Producing -----------------------------------------------------------------
+
+const ALL_32 = 4294967296
+
+func times(a: number, b: number) number { return (floor(a / 65536) * b % 65536 * 65536 + a % 65536 * b) % ALL_32 }
+
+func either(a: number, b: number) number { return (floor(a / 65536) ^ floor(b / 65536)) * 65536 + (a % 65536 ^ b % 65536) }
+
+// Which partition a key belongs to has to agree with every other client.
+export func murmur2(data: Bytes) number {
+    m := 1540483477
+    size := data.size()
+    var h = either(2538058380, size)
+    var at = 0
+    for at + 4 <= size {
+        var k = data.at(at) + data.at(at + 1) * 256 + data.at(at + 2) * 65536 + data.at(at + 3) * 16777216
+        k = times(k, m)
+        k = times(either(k, floor(k / 16777216)), m)
+        h = either(times(h, m), k)
+        at = at + 4
+    }
+    if at < size {
+        var rest = 0
+        var unit = 1
+        for at < size {
+            rest = rest + data.at(at) * unit
+            unit = unit * 256
+            at = at + 1
+        }
+        h = times(either(h, rest), m)
+    }
+    h = times(either(h, floor(h / 8192)), m)
+    return either(h, floor(h / 32768))
+}
+
+// CRC-32C, as four bytes.
+func checksum(data: Bytes) Bytes {
+    var table: number[] = []
+    for table.length < 256 {
+        var c = table.length
+        for _ in [0, 1, 2, 3, 4, 5, 6, 7] { c = (c & 1) == 1 ? (c >> 1 & 2147483647) ^ 2197175160 : c >> 1 & 2147483647 }
+        table.push(c)
+    }
+    var crc = -1
+    var i = 0
+    for i < data.size() {
+        crc = table[(crc ^ data.at(i)) & 255] ^ (crc >> 8 & 16777215)
+        i = i + 1
+    }
+    done := crc ^ -1
+    return bytesOf([done >> 24 & 255, done >> 16 & 255, done >> 8 & 255, done & 255])
+}
+
+// A length, where -1 stands for nothing at all.
+func variable(value: number) Bytes {
+    var left = value < 0 ? -value * 2 - 1 : value * 2
+    var out: number[] = []
+    for left >= 128 {
+        out.push(left % 128 + 128)
+        left = floor(left / 128)
+    }
+    out.push(left)
+    return bytesOf(out)
+}
+
+func sized(body: Bytes) Bytes { return concatBytes([variable(body.size()), body]) }
+
+func batch(key: Bytes, value: Bytes, headers: Json, millis: number) Bytes {
+    var pairs: Bytes[] = []
+    var count = 0
+    for name in headers.keys() {
+        given := headers.get(name)
+        for one in given.kind() == "array" ? given.list() : [given] {
+            pairs.push(sized(utf8(name)))
+            pairs.push(sized(utf8(one.asText())))
+            count = count + 1
+        }
+    }
+    record := concatBytes([bytesOf([0, 0, 0]), key.size() > 0 ? sized(key) : variable(-1), sized(value), variable(count), concatBytes(pairs)])
+    body := concatBytes([whole(0, 2), whole(0, 4), whole(millis, 8), whole(millis, 8), whole(-1, 8), whole(0, 2), whole(0, 4), whole(1, 4), sized(record)])
+    inner := concatBytes([whole(0, 4), bytesOf([2]), checksum(body), body])
+    return concatBytes([whole(0, 8), whole(inner.size(), 4), inner])
+}
+
+func produce(cluster: Cluster, link: Link, args: Json[]) ClientReply {
+    topic := argument(args, 0)
+    if topic == "" { return wrong("produce requires a topic name") }
+    asked := trim(argument(args, 4))
+    var chosen = asked != "" ? parseNumber(asked) : -1
+    if asked != "" && (!finite(chosen) || floor(chosen) != chosen || chosen < 0) { return wrong("produce partition must be a zero-based integer") }
+    seen := look(cluster, link, [topic], false, true)
+    if seen.problem != "" { return wrong(seen.problem) }
+    if seen.topics.length == 0 { return wrong(kafkaReason(3)) }
+    code := troubleOf(seen.topics[0])
+    if code != 0 { return wrong(kafkaReason(code)) }
+    key := utf8(argument(args, 2))
+    all := seen.topics[0].rows("partitions")
+    var ready: number[] = []
+    for p in all { if p.num("leader") >= 0 { ready.push(p.num("partitionId")) } }
+    if asked == "" {
+        if key.size() > 0 { chosen = murmur2(key) % 2147483648 % all.length } else if ready.length > 0 { chosen = ready[(randomBytes(1).at(0) * 256 + randomBytes(1).at(0)) % ready.length] }
+    }
+    var leader = -1
+    for p in all { if p.num("partitionId") == chosen { leader = p.num("leader") } }
+    if leader < 0 { return wrong(kafkaReason(includes(ready, chosen) ? 5 : 3)) }
+    // Headers that cannot be read are left out, as they are elsewhere.
+    records := batch(key, utf8(argument(args, 1)), readJson(argument(args, 3)), now())
+    body := concatBytes([whole(-1, 2), whole(-1, 2), whole(30000, 4), listed([concatBytes([words(topic), listed([concatBytes([whole(chosen, 4), whole(records.size(), 4), records])])])])])
+    return onBroker(cluster, leader, "Produce", 0, 3, body, (c: Cursor) => {
+        first := list(c, (d: Cursor) => Json { topic: text(d), partitions: list(d, (p: Cursor) => {
+            one := Json { partition: number_(p, 4), code: number_(p, 2), offset: long(p) }
+            _appended := long(p)
+            return one
+        }) }).at(0).get("partitions").at(0)
+        if first.num("code") != 0 { return wrong(kafkaReason(first.num("code"))) }
+        return ClientReply.Ok(first.dropKey("code"))
+    })
+}
+
+// Commands ------------------------------------------------------------------
+
+func argument(args: Json[], at: number) string {
+    if at >= args.length { return "" }
+    return args[at].kind() == "object" || args[at].kind() == "array" ? args[at].encode() : args[at].asText()
+}
+
+func explained(problem: string, setup: Setup) string {
+    if contains(problem, "ETIMEDOUT") || contains(problem, "ECONNREFUSED") { return "Cannot connect to Kafka at " + brokersOf(setup) + ". Verify the brokers are reachable. For private clusters (AWS MSK, Aiven on private network), bind the account to a bastion." }
+    if startsWith(problem, "Failed to resolve") { return "Cannot resolve Kafka host (" + brokersOf(setup) + "). Check the connection URL." }
+    if contains(problem, "SASL") || contains(problem, "Authentication") { return "Kafka authentication failed. Check sasl mechanism, user, and password." }
+    return problem
+}
+
+func brokersOf(setup: Setup) string {
+    var out = ""
+    for b in setup.brokers { out = out + (out != "" ? "," : "") + b }
+    return out
+}
+
+const NEEDS = Json { describeTopic: "a topic name", createTopic: "a name", deleteTopic: "a name", describeGroup: "a groupId", fetchOffsets: "a groupId", deleteGroup: "a groupId", listTopics: "", listGroups: "", describeCluster: "", produce: "" }
+
+func run(cluster: Cluster, link: Link, command: string, args: Json[]) ClientReply {
+    if command == "produce" { return produce(cluster, link, args) }
+    name := argument(args, 0)
+    seen := look(cluster, link, command == "describeTopic" ? [name] : [], command == "listTopics", false)
+    if seen.problem != "" { return wrong(seen.problem) }
+    if command == "describeCluster" { return ClientReply.Ok(Json { brokers: jsonValue(cluster.brokers), controller: cluster.controller < 0 ? jsonValue(null) : jsonValue(cluster.controller), clusterId: cluster.id }) }
+    if command == "listTopics" {
+        var names: Json[] = []
+        for t in seen.topics { names.push(t.get("name")) }
+        return ClientReply.Ok(jsonValue(names))
+    }
+    if command == "describeTopic" {
+        if seen.topics.length == 0 { return ClientReply.Ok(jsonValue(null)) }
+        code := troubleOf(seen.topics[0])
+        return code != 0 ? wrong(kafkaReason(code)) : ClientReply.Ok(seen.topics[0].dropKey("code"))
+    }
+    if command == "createTopic" {
+        partitions := argument(args, 1) != "" ? parseNumber(argument(args, 1)) : 1
+        copies := argument(args, 2) != "" ? parseNumber(argument(args, 2)) : 1
+        for n in [partitions, copies] { if !finite(n) || floor(n) != n || n < -1 || n > 32767 { return wrong("createTopic takes whole numbers of partitions and replicas") } }
+        return createTopic(cluster, link, name, partitions, copies)
+    }
+    if command == "deleteTopic" { return deleteTopic(cluster, name) }
+    if command == "listGroups" { return listGroups(cluster) }
+    if command == "describeGroup" { return describeGroup(cluster, link, name) }
+    if command == "fetchOffsets" { return fetchOffsets(cluster, link, name) }
+    return deleteGroup(cluster, link, name)
+}
+
+export func kafkaCommand(connection: string, args: Json[]) ClientReply {
+    command := argument(args, 0)
+    var rest: Json[] = []
+    for i, arg := range args { if i > 0 { rest.push(arg) } }
+    if !NEEDS.get(command).exists() { return wrong("Kafka driver: unknown command \"" + command + "\"") }
+    if NEEDS.text(command) != "" && argument(rest, 0) == "" { return wrong(command + " requires " + NEEDS.text(command)) }
+    setup := setupOf(connection)
+    if setup.problem != "" { return wrong(setup.problem) }
+    cluster := Cluster { setup, links: [], brokers: [], controller: -1, id: jsonValue(null) }
+    first := start(cluster)
+    var reply = wrong(first.problem)
+    if first.problem == "" { match first.link { link: Link => { reply = run(cluster, link, command, rest) }, _ => {}, } }
+    for link in cluster.links { link.conn.close() }
+    return match reply { ClientReply.Err(message, status) => ClientReply.Err(explained(message, setup), status), _ => reply, }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_connection_string_may_name_several_brokers() {
+        s := setupOf("kafkas://us%40er:p%2Bw@a.example.com:9093,b.example.com?sasl=scram-sha-512")
+        assertEq(brokersOf(s) + " " + s.mechanism + " " + s.user + " " + s.password, "a.example.com:9093,b.example.com SCRAM-SHA-512 us@er p+w")
+        assert(s.tls)
+        q := setupOf("kafka://?brokers=a:1,b:2&user=u&password=a+b&ssl_ca=UEVN")
+        assertEq(brokersOf(q) + " " + q.mechanism + " " + q.password + " " + q.caCert, "a:1,b:2 PLAIN a b PEM")
+        assert(q.tls)
+        assertEq(brokersOf(setupOf("a:9092, b:9092")), "a:9092,b:9092")
+        for bad in ["", "kafka://", "kafka://h?sasl=gssapi", "kafka://h?ssl_ca=***"] { assert(setupOf(bad).problem != "", bad) }
+    }
+
+    // What kafkajs works out for the same keys.
+    [test]
+    func keys_go_where_other_clients_send_them() {
+        for pair in [["21", "3321034988"], ["foobar", "3504634814"], ["a-little-bit-long-string", "3308985760"], ["abc", "479470107"]] { assertEq("" + murmur2(utf8(pair[0])), pair[1]) }
+        assertEq(bytesToHex(checksum(utf8("123456789"))), "e3069283")
+    }
+}

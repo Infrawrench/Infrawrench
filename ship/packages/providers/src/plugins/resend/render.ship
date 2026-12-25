@@ -1,0 +1,808 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, replace } from "std/str"
+import { round } from "std/math"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { resendDashboardBase } from "./api"
+import {
+    typeAccount,
+    typeApiKey,
+    typeAutomation,
+    typeBroadcast,
+    typeContact,
+    typeContactProperty,
+    typeDnsRecord,
+    typeDomain,
+    typeEmail,
+    typeOAuthGrant,
+    typeSegment,
+    typeSuppression,
+    typeTemplate,
+    typeTopic,
+    typeWebhook
+} from "./mappers"
+
+export func defaultMetricsWindowMs() number { return 7 * 24 * 60 * 60 * 1000 }
+
+export func stashRecords() string { return "__records__" }
+export func stashDeliveries() string { return "__deliveries__" }
+export func stashSteps() string { return "__steps__" }
+export func stashRuns() string { return "__runs__" }
+export func stashContacts() string { return "__contacts__" }
+
+func parseStash(resource: Json, key: string) Json {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func fieldStr(r: Json, key: string) string {
+    val := r.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return val.asText()
+}
+
+func dash(v: string) string {
+    return v != "" ? v : "—"
+}
+
+func yesNoVal(val: Json) string {
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    return "—"
+}
+
+func human(v: string) string {
+    return replace(v, "_", " ")
+}
+
+func kvNode(pairs: Json[], copyableKeys: string[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        k := p.text("k")
+        v := p.text("v")
+        var item = Json { key: k, value: dash(v) }
+        if includes(copyableKeys, k) && v != "" {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvPair(k: string, v: string) Json {
+    return Json { k, v }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var actSpec = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { actSpec = actSpec.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { actSpec = actSpec.set("successMessage", jsonValue(successMsg)) }
+    if destructive { actSpec = actSpec.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: actSpec }
+    if destructive { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { "type": "open-url", url } }
+}
+
+func statusDot(st: string, label: string) Json {
+    var node = Json { kind: "status-dot", status: st }
+    if label != "" { node = node.set("label", jsonValue(label)) }
+    return node
+}
+
+func fmtLocaleNum(n: number) string {
+    t := numberText(n, "", "", -1, -1)
+    return t != "" ? t : "" + n
+}
+
+func usageText(r: Json, usedKey: string, limitKey: string) string {
+    used := r.get("fields").num(usedKey)
+    limit := r.get("fields").num(limitKey)
+    if limit > 0 {
+        return fmtLocaleNum(used) + " of " + fmtLocaleNum(limit)
+    }
+    return fmtLocaleNum(used)
+}
+
+export func statusFor(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    st := fieldStr(r, "status")
+    f := r.get("fields")
+
+    if rtId == typeAccount() {
+        used := f.num("emailsThisPeriod")
+        limit := f.num("monthlyLimit")
+        if limit > 0 && used >= limit {
+            return statusDot("error", "Monthly email quota reached: sending is blocked")
+        }
+        if limit > 0 && used >= limit * 0.9 {
+            return statusDot("degraded", "" + round((100 * used) / limit) + "% of the monthly email quota used")
+        }
+        return statusDot("healthy", "Active")
+    }
+    if rtId == typeDomain() {
+        if st == "verified" { return statusDot("healthy", "Verified") }
+        if st == "failed" || st == "partially_failed" {
+            return statusDot("error", "Verification " + human(st) + ": check the required DNS records")
+        }
+        if st == "not_started" {
+            return statusDot("degraded", "Verification not started: add the DNS records, then Verify")
+        }
+        lbl := human(st)
+        return statusDot("provisioning", "Verification " + (lbl != "" ? lbl : "pending"))
+    }
+    if rtId == typeDnsRecord() {
+        if st == "verified" { return statusDot("healthy", "Verified") }
+        if st == "failed" { return statusDot("error", "Resend could not find this record") }
+        if st == "temporary_failure" { return statusDot("degraded", "Temporary lookup failure; Resend will retry") }
+        lbl := human(st)
+        return statusDot("provisioning", lbl != "" ? lbl : "Pending")
+    }
+    if rtId == typeWebhook() {
+        return st == "disabled" ? statusDot("degraded", "Disabled: receives no events") : statusDot("healthy", "Enabled")
+    }
+    if rtId == typeEmail() {
+        ev := fieldStr(r, "lastEvent")
+        if includes(["bounced", "failed", "complained"], ev) {
+            return statusDot("error", "Last event: " + human(ev))
+        }
+        if includes(["suppressed", "delivery_delayed", "canceled"], ev) {
+            return statusDot("degraded", "Last event: " + human(ev))
+        }
+        if includes(["queued", "scheduled", "sent"], ev) {
+            return statusDot("provisioning", human(ev))
+        }
+        lbl := human(ev)
+        return statusDot("healthy", lbl != "" ? lbl : "Sent")
+    }
+    if rtId == typeBroadcast() {
+        if st == "sent" { return statusDot("healthy", "Sent") }
+        if st == "queued" || st == "scheduled" || st == "sending" {
+            return statusDot("provisioning", human(st))
+        }
+        if st == "failed" { return statusDot("error", "Broadcast failed") }
+        lbl := human(st)
+        return statusDot("info", lbl != "" ? lbl : "Draft")
+    }
+    if rtId == typeTemplate() {
+        if st == "published" {
+            if f.flag("hasUnpublishedVersions") {
+                return statusDot("info", "Published, with unpublished changes")
+            }
+            return statusDot("healthy", "Published")
+        }
+        return statusDot("info", "Draft")
+    }
+    if rtId == typeAutomation() {
+        return st == "enabled" ? statusDot("healthy", "Enabled") : statusDot("info", "Disabled")
+    }
+    if rtId == typeContact() {
+        return f.flag("unsubscribed") ? statusDot("info", "Unsubscribed") : statusDot("healthy", "Subscribed")
+    }
+    if rtId == typeSuppression() {
+        lbl := human(fieldStr(r, "origin"))
+        return statusDot("info", lbl != "" ? lbl : "Suppressed")
+    }
+    if rtId == typeOAuthGrant() {
+        return fieldStr(r, "revokedAt") != "" ? statusDot("info", "Revoked") : statusDot("healthy", "Active")
+    }
+    return statusDot("healthy", "")
+}
+
+export func renderResendSidebarItem(r: Json) Json {
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName"),
+        status: statusFor(r)
+    }
+}
+
+func makeHeader(r: Json, subtitle: string, sections: Json[], extraActions: Json[]) Json {
+    var actions: Json[] = [refreshAction()]
+    for a in extraActions { actions.push(a) }
+    return Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: statusFor(r),
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderBase(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    id := r.text("externalId")
+    f := r.get("fields")
+
+    if rtId == typeAccount() {
+        base := makeHeader(
+            r,
+            "Resend Account",
+            [
+                makeSection("Emails", [
+                    kvNode([
+                        kvPair("Today", usageText(r, "emailsToday", "dailyLimit")),
+                        kvPair("This Billing Period", usageText(r, "emailsThisPeriod", "monthlyLimit")),
+                        kvPair("Sent This Period", fieldStr(r, "sentThisPeriod")),
+                        kvPair("Received This Period", fieldStr(r, "receivedThisPeriod")),
+                        kvPair("Period Resets", fieldStr(r, "periodResetsAt"))
+                    ], [])
+                ]),
+                makeSection("Plan Usage", [
+                    kvNode([
+                        kvPair("Contacts", usageText(r, "contacts", "contactsLimit")),
+                        kvPair("Domains", usageText(r, "domains", "domainsLimit")),
+                        kvPair("Segments", usageText(r, "segments", "segmentsLimit")),
+                        kvPair("Broadcasts Sent", fieldStr(r, "broadcastsSent")),
+                        kvPair("Automation Runs", usageText(r, "automationRuns", "automationRunsLimit")),
+                        kvPair("AI Credits", usageText(r, "aiCredits", "aiCreditsLimit")),
+                        kvPair("API Rate Limit", fieldStr(r, "rateLimit"))
+                    ], []),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Resend has no billing API, so spend stays in the Resend dashboard. The limits above also feed the Quotas page. The Logs tab shows API requests and sent and received emails."
+                    }
+                ])
+            ],
+            [openUrlAction("Billing", resendDashboardBase() + "/settings/billing")]
+        )
+        return base.set("logs", Json { defaultTailLines: 100 })
+    }
+
+    if rtId == typeDomain() {
+        recordsVal := parseStash(r, stashRecords())
+        var records: Json[] = []
+        if recordsVal.kind() == "array" { records = recordsVal.list() }
+        verifiedText := fieldStr(r, "recordsVerified") != "" ? fieldStr(r, "recordsVerified") : "0"
+        totalText := fieldStr(r, "recordsTotal") != "" ? fieldStr(r, "recordsTotal") : "0"
+        tlsText := fieldStr(r, "tls") != "" ? fieldStr(r, "tls") : "Not reported by Resend"
+
+        var dnsChildren: Json[] = []
+        if records.length > 0 {
+            var rows: Json[] = []
+            for rec in records {
+                rows.push(Json {
+                    cells: Json {
+                        purpose: rec.text("purpose"),
+                        "type": rec.text("type"),
+                        name: rec.text("name"),
+                        value: rec.text("value"),
+                        priority: rec.text("priority"),
+                        status: human(rec.text("status"))
+                    }
+                })
+            }
+            dnsChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "purpose", label: "Purpose" },
+                    Json { key: "type", label: "Type" },
+                    Json { key: "name", label: "Host", mono: true },
+                    Json { key: "value", label: "Value", mono: true, width: "wide" },
+                    Json { key: "priority", label: "Priority", width: "narrow" },
+                    Json { key: "status", label: "Status" }
+                ],
+                rows
+            })
+        } else {
+            dnsChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "Open the domain's Required DNS Records to see each record."
+            })
+        }
+        dnsChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Resend does not host DNS. Create these records at your DNS provider, then use Verify. They also appear on the Domains page."
+        })
+
+        return makeHeader(
+            r,
+            joinSubtitle(["Resend Domain", fieldStr(r, "region")]),
+            [
+                makeSection("Domain", [
+                    kvNode([
+                        kvPair("Domain", fieldStr(r, "name")),
+                        kvPair("Status", human(fieldStr(r, "status"))),
+                        kvPair("Region", fieldStr(r, "region")),
+                        kvPair("Sending", fieldStr(r, "sending")),
+                        kvPair("Receiving", fieldStr(r, "receiving")),
+                        kvPair("Open Tracking", yesNoVal(f.get("openTracking"))),
+                        kvPair("Click Tracking", yesNoVal(f.get("clickTracking"))),
+                        kvPair("Tracking Subdomain", fieldStr(r, "trackingSubdomain")),
+                        kvPair("TLS", tlsText),
+                        kvPair("Domain ID", fieldStr(r, "domainId")),
+                        kvPair("Created", fieldStr(r, "createdAt"))
+                    ], ["Domain ID"])
+                ]),
+                makeSection("DNS Records (" + verifiedText + " of " + totalText + " verified)", dnsChildren)
+            ],
+            [
+                pluginAction("Verify", "verify", "", "Verification started. Records can take a while to propagate.", false),
+                openUrlAction("Open in Resend", resendDashboardBase() + "/domains/" + id)
+            ]
+        )
+    }
+
+    if rtId == typeDnsRecord() {
+        ttlVal := fieldStr(r, "ttl") != "" ? fieldStr(r, "ttl") : "Auto"
+        return makeHeader(
+            r,
+            joinSubtitle(["Resend DNS Record", fieldStr(r, "purpose")]),
+            [
+                makeSection("Record", [
+                    kvNode([
+                        kvPair("Purpose", fieldStr(r, "purpose")),
+                        kvPair("Type", fieldStr(r, "type")),
+                        kvPair("Host", fieldStr(r, "name")),
+                        kvPair("Value", fieldStr(r, "content")),
+                        kvPair("Priority", fieldStr(r, "priority")),
+                        kvPair("TTL", ttlVal),
+                        kvPair("Status", human(fieldStr(r, "status"))),
+                        kvPair("Domain", fieldStr(r, "domainName"))
+                    ], ["Host", "Value"]),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Create this record at your DNS provider, then use Verify on the domain."
+                    }
+                ])
+            ],
+            []
+        )
+    }
+
+    if rtId == typeApiKey() {
+        lastUsed := fieldStr(r, "lastUsedAt") != "" ? fieldStr(r, "lastUsedAt") : "Never"
+        return makeHeader(
+            r,
+            "Resend API Key",
+            [
+                makeSection("API Key", [
+                    kvNode([
+                        kvPair("Name", fieldStr(r, "name")),
+                        kvPair("Last Used", lastUsed),
+                        kvPair("Created", fieldStr(r, "createdAt")),
+                        kvPair("API Key ID", fieldStr(r, "apiKeyId"))
+                    ], ["API Key ID"]),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Resend shows a key's token once, when it is created. Keys created from Infrawrench keep it as the Token output; others cannot be read back."
+                    }
+                ])
+            ],
+            []
+        )
+    }
+
+    if rtId == typeWebhook() {
+        deliveriesVal := parseStash(r, stashDeliveries())
+        hasDeliveries := deliveriesVal.kind() == "array"
+        var deliveries: Json[] = []
+        if hasDeliveries { deliveries = deliveriesVal.list() }
+        disabled := fieldStr(r, "status") == "disabled"
+        var failedCount = 0
+        for d in deliveries {
+            if d.text("status") == "failed" { failedCount = failedCount + 1 }
+        }
+
+        var eventRows: Json[] = []
+        for rawEv in split(fieldStr(r, "events"), ",") {
+            ev := trim(rawEv)
+            if ev != "" { eventRows.push(Json { cells: Json { event: ev } }) }
+        }
+
+        var sections: Json[] = [
+            makeSection("Webhook", [
+                kvNode([
+                    kvPair("Endpoint", fieldStr(r, "endpoint")),
+                    kvPair("Status", fieldStr(r, "status")),
+                    kvPair("Webhook ID", fieldStr(r, "webhookId")),
+                    kvPair("Created", fieldStr(r, "createdAt"))
+                ], ["Endpoint", "Webhook ID"])
+            ]),
+            makeSection("Events", [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "event", label: "Event", mono: true }],
+                    rows: eventRows
+                }
+            ])
+        ]
+
+        if hasDeliveries {
+            delivTitle := failedCount > 0 ? "Recent Deliveries (" + failedCount + " failed)" : "Recent Deliveries"
+            if deliveries.length == 0 {
+                sections.push(makeSection(delivTitle, [
+                    Json { kind: "text", variant: "muted", content: "No deliveries yet." }
+                ]))
+            } else {
+                var dRows: Json[] = []
+                for d in deliveries {
+                    actCell := d.text("status") == "failed" ? pluginAction("Replay", "replay:" + d.text("id"), "", "Event replayed.", false) : jsonValue("")
+                    dRows.push(Json {
+                        cells: Json {
+                            createdAt: d.text("createdAt"),
+                            "type": d.text("type"),
+                            status: d.text("status"),
+                            action: actCell
+                        }
+                    })
+                }
+                sections.push(makeSection(delivTitle, [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "createdAt", label: "Time" },
+                            Json { key: "type", label: "Event" },
+                            Json { key: "status", label: "Status" },
+                            Json { key: "action", label: "" }
+                        ],
+                        rows: dRows
+                    }
+                ]))
+            }
+        }
+
+        toggleAct := disabled ? pluginAction("Enable", "enable", "", "Webhook enabled.", false) : pluginAction(
+            "Disable",
+            "disable",
+            "Disable this webhook? Resend stops sending it events until you enable it again.",
+            "Webhook disabled.",
+            false
+        )
+        rotateAct := pluginAction(
+            "Rotate signing secret",
+            "rotate-secret",
+            "Rotate the signing secret? Signatures made with the old secret stop verifying, so update your receiver with the new Signing Secret output right away.",
+            "Signing secret rotated.",
+            false
+        )
+
+        base := makeHeader(
+            r,
+            joinSubtitle(["Resend Webhook", fieldStr(r, "status")]),
+            sections,
+            [toggleAct, rotateAct]
+        )
+        return base.set("logs", Json { defaultTailLines: 100 })
+    }
+
+    if rtId == typeEmail() {
+        scheduled := fieldStr(r, "lastEvent") == "scheduled"
+        var actions: Json[] = []
+        if scheduled {
+            actions.push(pluginAction("Cancel", "cancel", "Cancel this scheduled email?", "Email canceled.", true))
+        }
+        actions.push(openUrlAction("Open in Resend", resendDashboardBase() + "/emails/" + id))
+        return makeHeader(
+            r,
+            joinSubtitle(["Resend Email", fieldStr(r, "lastEvent")]),
+            [
+                makeSection("Email", [
+                    kvNode([
+                        kvPair("Subject", fieldStr(r, "subject")),
+                        kvPair("From", fieldStr(r, "from")),
+                        kvPair("To", fieldStr(r, "to")),
+                        kvPair("Cc", fieldStr(r, "cc")),
+                        kvPair("Last Event", human(fieldStr(r, "lastEvent"))),
+                        kvPair("Scheduled For", fieldStr(r, "scheduledAt")),
+                        kvPair("Message-ID", fieldStr(r, "messageId")),
+                        kvPair("Email ID", fieldStr(r, "emailId")),
+                        kvPair("Created", fieldStr(r, "createdAt"))
+                    ], ["Email ID", "Message-ID"])
+                ])
+            ],
+            actions
+        )
+    }
+
+    if rtId == typeBroadcast() {
+        st := fieldStr(r, "status")
+        draft := st == "draft" || st == ""
+        var actions: Json[] = []
+        if draft {
+            actions.push(pluginAction(
+                "Send now",
+                "send",
+                "Send this broadcast to every subscribed contact in its segment now? This cannot be undone.",
+                "Broadcast queued.",
+                false
+            ))
+        }
+        if st == "scheduled" {
+            actions.push(pluginAction(
+                "Cancel",
+                "cancel",
+                "Cancel this scheduled broadcast? It returns to draft.",
+                "Broadcast canceled.",
+                false
+            ))
+        }
+        actions.push(pluginAction("Duplicate", "duplicate", "", "Broadcast duplicated as a draft.", false))
+        actions.push(openUrlAction("Open in Resend", resendDashboardBase() + "/broadcasts/" + id))
+        return makeHeader(
+            r,
+            joinSubtitle(["Resend Broadcast", st]),
+            [
+                makeSection("Broadcast", [
+                    kvNode([
+                        kvPair("Name", fieldStr(r, "name")),
+                        kvPair("Subject", fieldStr(r, "subject")),
+                        kvPair("From", fieldStr(r, "from")),
+                        kvPair("Reply-To", fieldStr(r, "replyTo")),
+                        kvPair("Preview Text", fieldStr(r, "previewText")),
+                        kvPair("Segment", fieldStr(r, "segmentId")),
+                        kvPair("Topic", fieldStr(r, "topicId")),
+                        kvPair("Status", st),
+                        kvPair("Scheduled For", fieldStr(r, "scheduledAt")),
+                        kvPair("Sent", fieldStr(r, "sentAt")),
+                        kvPair("Broadcast ID", fieldStr(r, "broadcastId"))
+                    ], ["Broadcast ID"])
+                ])
+            ],
+            actions
+        )
+    }
+
+    if rtId == typeTemplate() {
+        return makeHeader(
+            r,
+            joinSubtitle(["Resend Template", fieldStr(r, "status")]),
+            [
+                makeSection("Template", [
+                    kvNode([
+                        kvPair("Name", fieldStr(r, "name")),
+                        kvPair("Alias", fieldStr(r, "alias")),
+                        kvPair("From", fieldStr(r, "from")),
+                        kvPair("Subject", fieldStr(r, "subject")),
+                        kvPair("Status", fieldStr(r, "status")),
+                        kvPair("Unpublished Changes", yesNoVal(f.get("hasUnpublishedVersions"))),
+                        kvPair("Published", fieldStr(r, "publishedAt")),
+                        kvPair("Template ID", fieldStr(r, "templateId")),
+                        kvPair("Updated", fieldStr(r, "updatedAt"))
+                    ], ["Template ID", "Alias"])
+                ])
+            ],
+            [
+                pluginAction("Publish", "publish", "", "Template published.", false),
+                pluginAction("Duplicate", "duplicate", "", "Template duplicated.", false),
+                openUrlAction("Open in Resend", resendDashboardBase() + "/templates/" + id)
+            ]
+        )
+    }
+
+    if rtId == typeSegment() {
+        contactsVal := parseStash(r, stashContacts())
+        var sections: Json[] = [
+            makeSection("Segment", [
+                kvNode([
+                    kvPair("Name", fieldStr(r, "name")),
+                    kvPair("Segment ID", fieldStr(r, "segmentId")),
+                    kvPair("Created", fieldStr(r, "createdAt"))
+                ], ["Segment ID"])
+            ])
+        ]
+        if contactsVal.kind() == "array" {
+            contacts := contactsVal.list()
+            cTitle := contacts.length >= 100 ? "Contacts (first 100)" : "Contacts (" + contacts.length + ")"
+            var cRows: Json[] = []
+            for c in contacts {
+                cRows.push(Json {
+                    cells: Json {
+                        email: c.text("email"),
+                        unsubscribed: yesNoVal(c.get("unsubscribed"))
+                    }
+                })
+            }
+            sections.push(makeSection(cTitle, [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "email", label: "Email" },
+                        Json { key: "unsubscribed", label: "Unsubscribed" }
+                    ],
+                    rows: cRows
+                }
+            ]))
+        }
+        return makeHeader(r, "Resend Segment", sections, [])
+    }
+
+    if rtId == typeTopic() {
+        return makeHeader(
+            r,
+            "Resend Topic",
+            [
+                makeSection("Topic", [
+                    kvNode([
+                        kvPair("Name", fieldStr(r, "name")),
+                        kvPair("Description", fieldStr(r, "description")),
+                        kvPair("Default", human(fieldStr(r, "defaultSubscription"))),
+                        kvPair("Visibility", fieldStr(r, "visibility")),
+                        kvPair("Topic ID", fieldStr(r, "topicId"))
+                    ], ["Topic ID"])
+                ])
+            ],
+            []
+        )
+    }
+
+    if rtId == typeContact() {
+        return makeHeader(
+            r,
+            "Resend Contact",
+            [
+                makeSection("Contact", [
+                    kvNode([
+                        kvPair("Email", fieldStr(r, "email")),
+                        kvPair("First Name", fieldStr(r, "firstName")),
+                        kvPair("Last Name", fieldStr(r, "lastName")),
+                        kvPair("Unsubscribed", yesNoVal(f.get("unsubscribed"))),
+                        kvPair("Contact ID", fieldStr(r, "contactId")),
+                        kvPair("Created", fieldStr(r, "createdAt"))
+                    ], ["Contact ID"])
+                ])
+            ],
+            []
+        )
+    }
+
+    if rtId == typeContactProperty() {
+        return makeHeader(
+            r,
+            "Resend Contact Property",
+            [
+                makeSection("Property", [
+                    kvNode([
+                        kvPair("Key", fieldStr(r, "key")),
+                        kvPair("Type", fieldStr(r, "type")),
+                        kvPair("Fallback Value", fieldStr(r, "fallbackValue")),
+                        kvPair("Created", fieldStr(r, "createdAt"))
+                    ], [])
+                ])
+            ],
+            []
+        )
+    }
+
+    if rtId == typeSuppression() {
+        return makeHeader(
+            r,
+            "Resend Suppression",
+            [
+                makeSection("Suppression", [
+                    kvNode([
+                        kvPair("Email", fieldStr(r, "email")),
+                        kvPair("Origin", fieldStr(r, "origin")),
+                        kvPair("Source", fieldStr(r, "sourceId")),
+                        kvPair("Created", fieldStr(r, "createdAt"))
+                    ], []),
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Delete the suppression to let Resend send to this address again."
+                    }
+                ])
+            ],
+            []
+        )
+    }
+
+    if rtId == typeAutomation() {
+        stepsVal := parseStash(r, stashSteps())
+        runsVal := parseStash(r, stashRuns())
+        enabled := fieldStr(r, "status") == "enabled"
+
+        var sections: Json[] = [
+            makeSection("Automation", [
+                kvNode([
+                    kvPair("Name", fieldStr(r, "name")),
+                    kvPair("Status", fieldStr(r, "status")),
+                    kvPair("Automation ID", fieldStr(r, "automationId")),
+                    kvPair("Updated", fieldStr(r, "updatedAt"))
+                ], ["Automation ID"])
+            ])
+        ]
+        if stepsVal.kind() == "array" && stepsVal.list().length > 0 {
+            var sRows: Json[] = []
+            for st in stepsVal.list() {
+                sRows.push(Json {
+                    cells: Json {
+                        key: st.text("key"),
+                        "type": human(st.text("type")),
+                        config: st.text("config")
+                    }
+                })
+            }
+            sections.push(makeSection("Steps", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "key", label: "Step", mono: true },
+                        Json { key: "type", label: "Type" },
+                        Json { key: "config", label: "Configuration", mono: true, width: "wide" }
+                    ],
+                    rows: sRows
+                }
+            ]))
+        }
+        if runsVal.kind() == "array" && runsVal.list().length > 0 {
+            var rRows: Json[] = []
+            for run in runsVal.list() {
+                rRows.push(Json {
+                    cells: Json {
+                        createdAt: run.text("createdAt"),
+                        status: human(run.text("status")),
+                        id: run.text("id")
+                    }
+                })
+            }
+            sections.push(makeSection("Recent Runs", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "createdAt", label: "Started" },
+                        Json { key: "status", label: "Status" },
+                        Json { key: "id", label: "Run ID", mono: true }
+                    ],
+                    rows: rRows
+                }
+            ]))
+        }
+
+        toggleAct := enabled ? pluginAction("Disable", "disable", "", "Automation disabled.", false) : pluginAction("Enable", "enable", "", "Automation enabled.", false)
+        return makeHeader(
+            r,
+            "Resend Automation",
+            sections,
+            [
+                toggleAct,
+                pluginAction("Stop runs", "stop", "Stop every run of this automation that is in progress?", "Runs stopped.", true),
+                pluginAction("Duplicate", "duplicate", "", "Automation duplicated.", false)
+            ]
+        )
+    }
+
+    if rtId == typeOAuthGrant() {
+        return makeHeader(
+            r,
+            "Resend OAuth Grant",
+            [
+                makeSection("Grant", [
+                    kvNode([
+                        kvPair("App", fieldStr(r, "clientName")),
+                        kvPair("Client ID", fieldStr(r, "clientId")),
+                        kvPair("Scopes", fieldStr(r, "scopes")),
+                        kvPair("Granted", fieldStr(r, "createdAt")),
+                        kvPair("Revoked", fieldStr(r, "revokedAt")),
+                        kvPair("Revoked Reason", fieldStr(r, "revokedReason"))
+                    ], [])
+                ])
+            ],
+            []
+        )
+    }
+
+    return makeHeader(r, "Resend", [makeSection("Details", [kvNode([kvPair("ID", id)], [])])], [])
+}
+
+export func renderResendDetail(r: Json, resourceTypes: Json[]) Json {
+    base := renderBase(r)
+    return withDetailMetricsCapability(base, resourceTypes, r.text("resourceTypeId"), defaultMetricsWindowMs())
+}

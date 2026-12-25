@@ -1,0 +1,1776 @@
+[
+  {
+    "id": "workspace",
+    "description": "A Render workspace (personal account or team) the API key can reach",
+    "iconKey": "team",
+    "postureChecks": [
+      {
+        "id": "render-workspace-no-2fa",
+        "title": "Two-factor authentication not enforced",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "twoFactorAuthEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Members of this workspace can sign in to Render with only a password, and a stolen password reaches every service, database and secret in it."
+      }
+    ],
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Owner Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["user", "team"]
+      },
+      {
+        "key": "twoFactorAuthEnabled",
+        "label": "Two-Factor Auth Enforced",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ownerId",
+        "label": "Workspace ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service",
+    "apiDocsUrl": "https://api-docs.render.com/reference/create-service",
+    "description": "A Render service: web service, private service, background worker, cron job or static site",
+    "equivalence": [
+      {
+        "category": "container-app",
+        "when": {
+          "fieldKey": "serviceType",
+          "oneOf": ["web_service", "private_service", "background_worker"]
+        },
+        "createFields": {
+          "type": "web_service"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in environment"
+      },
+      {
+        "fieldKey": "ownerId",
+        "targetTypeId": "workspace",
+        "label": "in workspace"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "status",
+      "runningValues": ["active"],
+      "stoppedValues": ["suspended"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "suspenders",
+          "when": "equals",
+          "value": "user"
+        }
+      ],
+      "reason": "Suspended by a user: it serves nothing, but any attached disk keeps billing and its configuration keeps drifting from what is deployed."
+    },
+    "secretExportTemplates": [
+      {
+        "id": "service-url",
+        "displayName": "Service URL",
+        "description": "The public URL of this service",
+        "entries": [
+          {
+            "envKey": "SERVICE_URL",
+            "outputKey": "url"
+          }
+        ]
+      }
+    ],
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serviceType",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "web_service",
+          "private_service",
+          "background_worker",
+          "cron_job",
+          "static_site"
+        ],
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "suspended"],
+        "editable": false
+      },
+      {
+        "key": "suspenders",
+        "label": "Suspended By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["oregon", "ohio", "virginia", "frankfurt", "singapore"],
+        "editable": false,
+        "sizing": "region",
+        "showcase": true
+      },
+      {
+        "key": "plan",
+        "label": "Instance Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["free", "starter", "standard", "pro", "pro_plus", "pro_max", "pro_ultra"],
+        "sizing": "instance-type",
+        "description": "Changing the instance type redeploys the service."
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["node", "python", "ruby", "go", "rust", "elixir", "docker", "image"],
+        "editable": false
+      },
+      {
+        "key": "repo",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "rootDir",
+        "label": "Root Directory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "imagePath",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoDeploy",
+        "label": "Auto-Deploy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["commit", "checksPass", "off"],
+        "description": "Deploy on every commit, only after CI checks pass, or never automatically."
+      },
+      {
+        "key": "buildCommand",
+        "label": "Build Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "startCommand",
+        "label": "Start Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "preDeployCommand",
+        "label": "Pre-Deploy Command",
+        "kind": "string",
+        "required": false,
+        "description": "Runs before each deploy, e.g. database migrations."
+      },
+      {
+        "key": "publishPath",
+        "label": "Publish Directory",
+        "kind": "string",
+        "required": false,
+        "description": "Static sites only: the directory the build writes."
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron",
+        "description": "Cron jobs only: a cron expression in UTC, e.g. 0 * * * *."
+      },
+      {
+        "key": "healthCheckPath",
+        "label": "Health Check Path",
+        "kind": "string",
+        "required": false,
+        "description": "Web services only: a path that returns 200 when the service is healthy."
+      },
+      {
+        "key": "previews",
+        "label": "Preview Environments",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["off", "manual", "automatic"],
+        "description": "Pull request previews for this service."
+      },
+      {
+        "key": "maxShutdownDelaySeconds",
+        "label": "Max Shutdown Delay (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds Render waits after SIGTERM before SIGKILL (1 to 300)."
+      },
+      {
+        "key": "numInstances",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "autoscalingEnabled",
+        "label": "Autoscaling",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoscalingMin",
+        "label": "Autoscaling Min",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoscalingMax",
+        "label": "Autoscaling Max",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoscalingCpuPercent",
+        "label": "Autoscaling CPU Target (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoscalingMemoryPercent",
+        "label": "Autoscaling Memory Target (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenanceMode",
+        "label": "Maintenance Mode",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskId",
+        "label": "Disk",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSuccessfulRunAt",
+        "label": "Last Successful Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "sshAddress",
+        "label": "SSH Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deploy",
+    "description": "A build and release of a Render service",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "label": "deploy of"
+      }
+    ],
+    "iconKey": "deployment",
+    "displayName": "Deploy",
+    "pluralDisplayName": "Deploys",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "trigger",
+        "label": "Trigger",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "commitId",
+        "label": "Commit",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "commitMessage",
+        "label": "Commit Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "imageRef",
+        "label": "Image",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deployId",
+        "label": "Deploy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "env-var",
+    "description": "An environment variable set directly on a Render service",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "label": "set on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Environment Variable",
+    "pluralDisplayName": "Environment Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "New value. Leave blank to keep the current one. The service picks it up on its next deploy."
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "custom-domain",
+    "description": "A custom domain routed to a Render web service or static site",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "label": "routes to"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "globe",
+    "displayName": "Custom Domain",
+    "pluralDisplayName": "Custom Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "domainType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["apex", "subdomain"]
+      },
+      {
+        "key": "verificationStatus",
+        "label": "Verification",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["verified", "unverified"]
+      },
+      {
+        "key": "redirectForName",
+        "label": "Redirects To",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicSuffix",
+        "label": "Public Suffix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "job",
+    "description": "A one-off command run on a copy of a Render service",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "label": "runs on"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "terminal",
+    "displayName": "One-Off Job",
+    "pluralDisplayName": "One-Off Jobs",
+    "fields": [
+      {
+        "key": "startCommand",
+        "label": "Command",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["pending", "running", "succeeded", "failed", "canceled"]
+      },
+      {
+        "key": "planId",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "disk",
+    "description": "A persistent SSD attached to a Render service",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used %",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      }
+    ],
+    "iconKey": "volume",
+    "displayName": "Disk",
+    "pluralDisplayName": "Disks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGB",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Disks can only grow. The service must be running for a resize to apply."
+      },
+      {
+        "key": "mountPath",
+        "label": "Mount Path",
+        "kind": "string",
+        "required": true,
+        "description": "Absolute path inside the service, e.g. /var/data."
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "diskId",
+        "label": "Disk ID",
+        "sensitive": false
+      },
+      {
+        "key": "mountPath",
+        "label": "Mount Path",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "postgres",
+    "description": "A managed Render Postgres instance",
+    "equivalence": "managed-postgres",
+    "dependsOn": [
+      {
+        "fieldKey": "primaryPostgresId",
+        "targetTypeId": "postgres",
+        "label": "replica of"
+      },
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in environment"
+      },
+      {
+        "fieldKey": "ownerId",
+        "targetTypeId": "workspace",
+        "label": "in workspace"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Free database expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "render-postgres-open-to-internet",
+        "title": "Accepts connections from any IP",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "openToInternet",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The access control list includes 0.0.0.0/0, so anyone who learns the password can connect from anywhere. Narrow it to the addresses that need it, or clear it to allow only Render's private network."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used %",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "iconKey": "database",
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "status",
+      "runningValues": ["available"],
+      "stoppedValues": ["suspended"]
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "unreachableWhen": {
+          "fieldsEmpty": ["allowedCidrs"],
+          "title": "This database only accepts connections from Render's private network.",
+          "suggestions": [
+            "Add this machine's IP address to Allowed Sources (Edit), or",
+            "Connect from a service running on Render."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "database-url",
+        "displayName": "Database URL",
+        "description": "DATABASE_URL for clients outside Render",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      },
+      {
+        "id": "internal-database-url",
+        "displayName": "Internal Database URL",
+        "description": "DATABASE_URL for services running in the same Render region",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "internalConnectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Postgres",
+    "pluralDisplayName": "Postgres Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "sizing": "instance-type",
+        "description": "Changing the instance type restarts the database."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["oregon", "ohio", "virginia", "frankfurt", "singapore"],
+        "editable": false,
+        "sizing": "region",
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Postgres Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["primary", "replica"],
+        "editable": false
+      },
+      {
+        "key": "primaryPostgresId",
+        "label": "Primary",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "databaseUser",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskSizeGB",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Storage can only grow."
+      },
+      {
+        "key": "diskAutoscalingEnabled",
+        "label": "Storage Autoscaling",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "highAvailabilityEnabled",
+        "label": "High Availability",
+        "kind": "boolean",
+        "required": false,
+        "description": "Keeps a standby in another zone. Pro instance types and above."
+      },
+      {
+        "key": "readReplicaCount",
+        "label": "Read Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "allowedCidrs",
+        "label": "Allowed Sources",
+        "kind": "string",
+        "required": false,
+        "description": "CIDR blocks allowed to connect from outside Render, comma separated. Empty means only services on Render's private network can connect."
+      },
+      {
+        "key": "openToInternet",
+        "label": "Open to Any IP",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suspended",
+        "label": "Suspended",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenanceScheduledAt",
+        "label": "Maintenance Scheduled",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "External Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "internalConnectionString",
+        "label": "Internal Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "poolConnectionString",
+        "label": "Pooled Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "psqlCommand",
+        "label": "psql Command",
+        "sensitive": true,
+        "hidden": true
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "sensitive": false
+      },
+      {
+        "key": "databaseUser",
+        "label": "User",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "key-value",
+    "description": "A managed Render Key Value (Redis-compatible Valkey) instance",
+    "equivalence": "managed-redis",
+    "dependsOn": [
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in environment"
+      },
+      {
+        "fieldKey": "ownerId",
+        "targetTypeId": "workspace",
+        "label": "in workspace"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "render-key-value-open-to-internet",
+        "title": "Accepts connections from any IP",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "openToInternet",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The access control list includes 0.0.0.0/0, so anyone who learns the connection string can read and write the data from anywhere."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "cache",
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "status",
+      "runningValues": ["available"],
+      "stoppedValues": ["suspended"]
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Keys",
+        "unreachableWhen": {
+          "fieldsEmpty": ["allowedCidrs"],
+          "title": "This instance only accepts connections from Render's private network.",
+          "suggestions": [
+            "Add this machine's IP address to Allowed Sources (Edit), or",
+            "Connect from a service running on Render."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "redis-url",
+        "displayName": "Redis URL",
+        "description": "REDIS_URL for services running in the same Render region",
+        "entries": [
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "internalConnectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Key Value",
+    "pluralDisplayName": "Key Value Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Instance Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "sizing": "instance-type",
+        "enumValues": ["free", "starter", "standard", "pro", "pro_plus"],
+        "description": "Changing the instance type restarts the instance."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["oregon", "ohio", "virginia", "frankfurt", "singapore"],
+        "editable": false,
+        "sizing": "region",
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "maxmemoryPolicy",
+        "label": "Eviction Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "noeviction",
+          "allkeys_lru",
+          "allkeys_lfu",
+          "allkeys_random",
+          "volatile_lru",
+          "volatile_lfu",
+          "volatile_random",
+          "volatile_ttl"
+        ]
+      },
+      {
+        "key": "persistenceMode",
+        "label": "Persistence",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["journal_snapshot", "snapshot", "off"]
+      },
+      {
+        "key": "allowedCidrs",
+        "label": "Allowed Sources",
+        "kind": "string",
+        "required": false,
+        "description": "CIDR blocks allowed to connect from outside Render, comma separated. Empty means only services on Render's private network can connect."
+      },
+      {
+        "key": "openToInternet",
+        "label": "Open to Any IP",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenanceScheduledAt",
+        "label": "Maintenance Scheduled",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "External Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "internalConnectionString",
+        "label": "Internal Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "cliCommand",
+        "label": "CLI Command",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "env-group",
+    "description": "A shared set of environment variables and secret files linked to services",
+    "dependsOn": [
+      {
+        "fieldKey": "linkedServiceIds",
+        "targetTypeId": "service",
+        "label": "linked to"
+      },
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in environment"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "attachTargets": [
+      {
+        "pluginId": "render",
+        "resourceTypeId": "service",
+        "verb": "Link to"
+      }
+    ],
+    "displayName": "Environment Group",
+    "pluralDisplayName": "Environment Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "varCount",
+        "label": "Variables",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "secretFileCount",
+        "label": "Secret Files",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "linkedServiceIds",
+        "label": "Linked Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "linkedServices",
+        "label": "Linked Service Names",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "envGroupId",
+        "label": "Environment Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "env-group-var",
+    "description": "An environment variable in a Render environment group",
+    "parentTypeId": "env-group",
+    "dependsOn": [
+      {
+        "fieldKey": "envGroupId",
+        "targetTypeId": "env-group",
+        "label": "in group"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Group Variable",
+    "pluralDisplayName": "Group Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "New value. Leave blank to keep the current one."
+      },
+      {
+        "key": "envGroupId",
+        "label": "Environment Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "envGroupName",
+        "label": "Group Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "project",
+    "description": "A Render project grouping services and datastores into environments",
+    "dependsOn": [
+      {
+        "fieldKey": "ownerId",
+        "targetTypeId": "workspace",
+        "label": "in workspace"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "folder",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "environmentCount",
+        "label": "Environments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "environment",
+    "description": "An environment (production, staging, …) inside a Render project",
+    "parentTypeId": "project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "layers",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "protectedStatus",
+        "label": "Protection",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["unprotected", "protected"],
+        "description": "Protected environments only let admins make destructive changes."
+      },
+      {
+        "key": "networkIsolationEnabled",
+        "label": "Network Isolation",
+        "kind": "boolean",
+        "required": false,
+        "description": "Block private-network traffic from other environments."
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "databaseCount",
+        "label": "Postgres",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "keyValueCount",
+        "label": "Key Value",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "blueprint",
+    "description": "An infrastructure-as-code Blueprint (render.yaml) synced from a Git repository",
+    "supportsUpdate": true,
+    "iconKey": "code",
+    "displayName": "Blueprint",
+    "pluralDisplayName": "Blueprints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["created", "paused", "in_sync", "syncing", "error"],
+        "editable": false
+      },
+      {
+        "key": "autoSync",
+        "label": "Auto Sync",
+        "kind": "boolean",
+        "required": false,
+        "description": "Apply changes to render.yaml automatically on every push."
+      },
+      {
+        "key": "repo",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "path",
+        "label": "Blueprint Path",
+        "kind": "string",
+        "required": false,
+        "description": "Path to the YAML file."
+      },
+      {
+        "key": "lastSync",
+        "label": "Last Sync",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "blueprintId",
+        "label": "Blueprint ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "maintenance",
+    "description": "Scheduled or recent Render maintenance on a service or datastore",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceId",
+        "label": "maintains"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "calendar",
+    "displayName": "Maintenance Run",
+    "pluralDisplayName": "Maintenance Runs",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "scheduled",
+          "in_progress",
+          "user_fix_required",
+          "cancelled",
+          "succeeded",
+          "failed"
+        ],
+        "editable": false
+      },
+      {
+        "key": "scheduledAt",
+        "label": "Scheduled For",
+        "kind": "string",
+        "required": false,
+        "description": "ISO 8601 time (UTC) to move the maintenance to, before the deadline."
+      },
+      {
+        "key": "pendingMaintenanceBy",
+        "label": "Must Run By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceName",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

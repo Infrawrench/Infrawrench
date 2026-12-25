@@ -1,0 +1,93 @@
+import { Workflow, WorkflowMetric, WorkflowRun } from "@infrawrench/ship-storage/schema/workflows"
+import { readJson, jsonValue, indexBy } from "std/json"
+import { isoFromMillis, now } from "std/time"
+import { uuid } from "std/crypto"
+import { trim, len } from "std/str"
+import { Dict, includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { sql, transact } from "std/sqlite"
+import { containsSecret } from "./interaction"
+
+export func prepare(input: Json, interactive: bool) Json {
+    id := input.text("id")
+    var steps: Json[] = []
+    if input.get("source").exists() {
+        source := input.text("source")
+        if trim(source) == "" { return Json { "error": "Enter workflow source first." } }
+        if len(source) > 131072 { return Json { "error": "Source exceeds 128 KiB." } }
+        if interactive {
+            steps.push(sql`UPDATE ${Workflow} SET source = ${source}, updated_at = ${isoFromMillis(now())}
+                WHERE id = ${id} AND deleted_at IS NULL`.set("minChanges", 1))
+        }
+    }
+    steps.push(sql`SELECT name, source, metric_defs FROM ${Workflow}
+        WHERE id = ${id} AND deleted_at IS NULL`.set("minRows", 1))
+    steps.push(sql`SELECT key, value FROM ${WorkflowMetric}
+        WHERE workflow_id = ${id} AND deleted_at IS NULL`)
+    result := transact(input.text("path"),interactive ? "write" : "read",steps)
+    if result.text("error") != "" { return Json { "error": "Workflow not found." } }
+    rows := result.get("results")
+    workflow := rows.at(steps.length-2).get("rows").at(0)
+    source := input.get("source").exists() ? input.text("source") : workflow.text("source")
+    if trim(source) == "" { return Json { "error": "Enter workflow source first." } }
+    if len(source) > 131072 { return Json { "error": "Source exceeds 128 KiB." } }
+    var metrics = Json {}
+    for row in rows.at(steps.length-1).rows("rows") {
+        value := row.get("value").present() ? readJson(row.text("value")) : jsonValue(null)
+        if !value.exists() { return Json { "error": "Could not read workflow metrics." } }
+        metrics = metrics.set(row.text("key"),value)
+    }
+    definitions := indexBy(readJson(workflow.text("metric_defs")).list(),"key")
+    return Json { id, name: workflow.text("name"), source, definitions, metrics }
+}
+
+export func setMetric(writes: Dict<Json>, definitions: Json, secrets: string[], key: string, value: Json) string | null {
+    if containsSecret(jsonValue(key),secrets) || containsSecret(value,secrets) {
+        return "Secret values cannot be used in prompts or metrics."
+    }
+    if !testPattern("^[a-zA-Z_][a-zA-Z0-9_]{0,63}$","",key) || !includes(["null","number","string","boolean"],value.kind()) {
+        return "Invalid workflow metric."
+    }
+    expected := definitions.get(key).text("type")
+    if expected != "" && value.present() && value.kind() != expected {
+        return "Expected " + expected + " for metric " + key
+    }
+    if writes.size() >= 100 && !writes.has(key) { return "Too many metrics." }
+    writes.put(key,value)
+    return null
+}
+
+func serialized(value: Json) Json {
+    return value.exists() ? jsonValue(value.encode()) : jsonValue(null)
+}
+
+// Commit status, output and buffered metric changes together. The workflow
+// must still exist and a second attempt cannot replace an existing run.
+export func recordRun(input: Json, trigger: string, result: Json, writes: Dict<Json>) string {
+    id := input.text("id")
+    runId := input.text("runId") == "" ? uuid() : input.text("runId")
+    started := isoFromMillis(result.num("startedAt"))
+    finished := isoFromMillis(result.num("finishedAt"))
+    mark := sql`UPDATE ${Workflow} SET last_run_at = ${finished}, updated_at = ${finished}
+        WHERE id = ${id} AND deleted_at IS NULL`
+    var steps = [mark.set("minChanges", 1)]
+    if result.text("status") == "success" {
+        for key in writes.keys() {
+            value := writes.getOr(key,jsonValue(null))
+            kind := value.present() ? value.kind() : "number"
+            steps.push(sql`INSERT INTO ${WorkflowMetric}(id, workflow_id, key, label, type, value, updated_at)
+                VALUES (${uuid()}, ${id}, ${key}, ${key}, ${kind}, ${value.encode()}, ${finished})
+                ON CONFLICT(workflow_id, key) DO UPDATE SET value = excluded.value,
+                    updated_at = excluded.updated_at WHERE deleted_at IS NULL`)
+        }
+    }
+    steps.push(sql`INSERT INTO ${WorkflowRun}
+        (id, workflow_id, status, trigger_source, logs, output, error, started_at, finished_at, duration_ms, created_at)
+        VALUES (${runId}, ${id}, ${result.get("status")}, ${trigger}, ${serialized(result.get("logs"))},
+            ${serialized(result.get("output"))}, ${serialized(result.get("error"))},
+            ${started}, ${finished}, ${result.get("durationMs")}, ${started})`)
+    saved := transact(input.text("path"),"write",steps)
+    if saved.text("error") == "" { return "" }
+    if saved.text("error") == "condition failed" { return "Workflow was deleted." }
+    return "Could not save the workflow run."
+}

@@ -1,0 +1,70 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonStrings, jsonField, jsonSet, jsonQuote } from "std/json"
+import { downloadText } from "std/dialog"
+import { systemLocale } from "std/intl"
+import { trim } from "std/str"
+import { reportTable, exportName } from "./rows"
+import { availableOptions } from "./catalog"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func reportLocation(id: string) string {
+    return id == "" ? "/resource-reports" : "/resource-reports?report=" + encodeUrlComponent(id)
+}
+
+export func reportPath(id: string) string {
+    return id == "" ? "/resource-reports" : "/resource-reports/" + encodeUrlComponent(id)
+}
+
+export func reportFolders(org: string, token: string) string {
+    raw := orgRequest(org,token,"GET","/resource-reports/folders","")
+    return jsonField(raw,"error") == "" ? raw : "[]"
+}
+
+export func reportOptions(org: string, token: string, types: string) string {
+    path := "/resource-reports/options" + (types == "" ? "" : "?types=" + encodeUrlComponent(types))
+    raw := orgRequest(org,token,"GET",path,"")
+    // Core columns and fixed limits are usable while the inventory is unavailable.
+    return availableOptions(jsonField(raw,"error") == "" ? raw : "")
+}
+
+export func reportRows(org: string, token: string, config: string, offset: number) string {
+    body := "{\"config\":" + config + ",\"offset\":" + offset + ",\"limit\":" + jsonField(config,"pageSize") + "}"
+    return reportTable(orgRequest(org,token,"POST","/resource-reports/query",body),systemLocale())
+}
+
+export func saveReport(org: string, token: string, id: string, config: string, name: string, description: string, folder: string) string {
+    var payload = "{\"name\":" + jsonQuote(trim(name)) + ",\"config\":" + config + ",\"folderId\":" + (folder == "" ? "null" : jsonQuote(folder)) + "}"
+    if trim(description) != "" { payload = setText(payload,"description",trim(description)) }
+    answer := orgRequest(org,token,id == "" ? "POST" : "PUT",reportPath(id),payload)
+    if jsonField(answer,"error") == "" && jsonField(answer,"id") == "" { return "{\"error\":\"Could not read the saved report.\"}" }
+    return answer
+}
+
+export func exportReport(org: string, token: string, config: string, name: string) string {
+    title := trim(name) == "" ? "Resource report" : trim(name)
+    body := "{\"config\":" + config + ",\"name\":" + jsonQuote(title) + "}"
+    data := orgRequest(org,token,"POST","/resource-reports/csv",body)
+    if jsonField(data,"error") != "" { return jsonField(data,"error") }
+    filename := exportName(title)
+    return downloadText(filename,data) ? "" : "Couldn’t save the file."
+}
+
+export func sortedReport(view: string, column: string, cost: bool) string {
+    sort := jsonField(view,"sort")
+    desc := jsonField(sort,"column") == column ? jsonField(sort,"direction") == "asc" : cost
+    return jsonSet(jsonField(view,"config"),"sort","{\"column\":" + jsonQuote(column) + ",\"direction\":" + jsonQuote(desc ? "desc" : "asc") + "}")
+}
+
+export func reportSelection(selection: string) string {
+    count := jsonStrings(selection).length
+    return "{\"label\":" + jsonQuote("" + count + " selected resources") + ",\"source\":{\"kind\":\"resources\",\"resourceIds\":" + selection + "}}"
+}
+
+export func reportDialog(config: string, saved: string, options: string, scope: string) string {
+    var payload = jsonSet("{}","config",config)
+    if saved != "" { payload = jsonSet(payload,"saved",saved) }
+    if options != "" { payload = jsonSet(payload,"options",options) }
+    payload = setText(payload,"scope",scope)
+    return payload
+}

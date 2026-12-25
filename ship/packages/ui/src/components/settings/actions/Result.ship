@@ -1,0 +1,13 @@
+import { jsonField } from "std/json"
+import { Workspace } from "../../../state/Workspace"
+import { SettingsRequest } from "./Request"
+
+export func finishSettings(app: Workspace, job: SettingsRequest, response: string) {
+    failure := jsonField(response,"error")
+    if failure != "" {
+        app.nav.toast = failure
+    } else {
+        app.settings.loaded = ""
+        if job.notice != "" && (job.method == "GET" || response != "") { app.nav.toast = job.notice }
+    }
+}

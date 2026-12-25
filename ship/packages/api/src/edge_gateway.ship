@@ -1,0 +1,100 @@
+import { HttpRequest, HttpReply, httpReply, httpJson, httpText } from "std/http"
+import { timingSafeEqual } from "std/crypto"
+import { routeRequest } from "./gateway_routes"
+
+export const GATEWAY_SECRET_HEADER = "x-iw-gateway-secret"
+export const SESSION_HANDOFF_HEADER = "x-iw-session-handoff"
+export const GATEWAY_ONLY_HEADER = "x-iw-gateway-only"
+export const LAMBDA_MAX_REQUEST_BYTES = 4194304
+
+export func gatewaySecretHeader() string { return GATEWAY_SECRET_HEADER }
+export func sessionHandoffHeader() string { return SESSION_HANDOFF_HEADER }
+export func lambdaMaxRequestBytes() number { return LAMBDA_MAX_REQUEST_BYTES }
+
+export func hasGatewaySecret(req: HttpRequest, expectedSecret: string) bool {
+    if expectedSecret == "" { return false }
+    presented := req.header(GATEWAY_SECRET_HEADER)
+    if presented == "" { return false }
+    return timingSafeEqual(presented, expectedSecret)
+}
+
+export func sessionHandoffReply(reason: string) HttpReply {
+    return httpReply(421, Json { "x-iw-session-handoff": reason }, "")
+}
+
+export func handleLambdaGateway(
+    req: HttpRequest,
+    secret: string,
+    apiHandle: async (r: HttpRequest) => HttpReply,
+    accountNeedsSession: async (accountId: string) => bool
+) HttpReply {
+    if !hasGatewaySecret(req, secret) {
+        return httpText(403, "Forbidden", Json {})
+    }
+    pathname := req.path()
+    if pathname == "/healthz" {
+        return httpText(200, "ok", Json {})
+    }
+    route := routeRequest(req.method(), pathname, req.header("upgrade"))
+    if route.text("target") == "gateway" && route.text("tier") == "session" {
+        return sessionHandoffReply("route")
+    }
+    accountId := route.text("accountId")
+    if accountId != "" {
+        needsSession := accountNeedsSession(accountId)
+        if needsSession {
+            return sessionHandoffReply("bastion-bound account")
+        }
+    }
+    reply := apiHandle(req)
+    if reply.header(GATEWAY_ONLY_HEADER) != "" {
+        return sessionHandoffReply("process-local state")
+    }
+    return reply
+}
+
+export func gatewayUnavailableReply() HttpReply {
+    return httpJson(
+        503,
+        Json { error: "This request could not be completed here. Please try again." },
+        Json { "retry-after": "1" }
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { makeHttpRequest } from "std/http"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func lambda_gateway_enforces_secret_and_handoff() {
+        okHandler := (r: HttpRequest) => httpText(200, "handled:" + r.path(), Json {})
+        noBastion := (id: string) => false
+        bastionBound := (id: string) => id == "acc_bastion"
+
+        reqNoSecret := makeHttpRequest("GET", "https://app.test/api/plugins", Json {}, "")
+        assert(!hasGatewaySecret(reqNoSecret, "sec-123"))
+        r403 := handleLambdaGateway(reqNoSecret, "sec-123", okHandler, noBastion)
+        assertEq(r403.status(), 403)
+
+        reqHealth := makeHttpRequest("GET", "https://app.test/healthz", Json { "x-iw-gateway-secret": "sec-123" }, "")
+        rHealth := handleLambdaGateway(reqHealth, "sec-123", okHandler, noBastion)
+        assertEq(rHealth.status(), 200)
+        assertEq(rHealth.bodyText(), "ok")
+
+        reqWs := makeHttpRequest("GET", "https://app.test/api/ws", Json { "x-iw-gateway-secret": "sec-123" }, "")
+        rWs := handleLambdaGateway(reqWs, "sec-123", okHandler, noBastion)
+        assertEq(rWs.status(), 421)
+        assertEq(rWs.header(SESSION_HANDOFF_HEADER), "route")
+
+        reqBastion := makeHttpRequest("POST", "https://app.test/api/org/o1/accounts/acc_bastion/sync", Json { "x-iw-gateway-secret": "sec-123" }, "")
+        rBastion := handleLambdaGateway(reqBastion, "sec-123", okHandler, bastionBound)
+        assertEq(rBastion.status(), 421)
+        assertEq(rBastion.header(SESSION_HANDOFF_HEADER), "bastion-bound account")
+
+        reqOk := makeHttpRequest("GET", "https://app.test/api/plugins", Json { "x-iw-gateway-secret": "sec-123" }, "")
+        rOk := handleLambdaGateway(reqOk, "sec-123", okHandler, noBastion)
+        assertEq(rOk.status(), 200)
+        assertEq(rOk.bodyText(), "handled:/api/plugins")
+    }
+}

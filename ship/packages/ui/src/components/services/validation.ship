@@ -1,0 +1,191 @@
+import { readJson, jsonValue } from "std/json"
+import { includes, map } from "std/collections"
+import { trim, len, toUpper } from "std/str"
+import { resolveUrl } from "std/url"
+import { testPattern } from "std/regex"
+import { finite, parseNumber } from "std/math"
+import { nullable, invalid } from "../records"
+import { serviceLimits, serviceDefaults, tierDescriptions, currencies } from "./definitions"
+
+export func serviceDraft(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    item := data.get("service")
+    settings := item.present() ? item : serviceDefaults()
+    slug := settings.text("slug")
+    return settings.merge(Json {
+        previousSlug: slug, slug, tier: settings.text("tier"), monthlyBudget: settings.text("monthlyBudget"),
+        budgetCurrency: settings.get("budgetCurrency").present() ? settings.text("budgetCurrency") : "USD",
+        descriptions: tierDescriptions(), limits: serviceLimits(), currencies: currencies()
+    }).encode()
+}
+
+func membershipRule(source: Json) Json {
+    raw := source.text("kind")
+    kind := includes(["name","virtual_tag","tag"],raw) ? raw : "tag"
+    name := kind == "name"
+    op := source.text("nameMatch")
+    mode := includes(["contains","prefix","suffix","exact"],op) ? op : "contains"
+    return Json {
+        kind, key: name ? jsonValue(null) : nullable(source.text("key")), value: nullable(source.text("value")),
+        nameMatch: name ? jsonValue(mode) : jsonValue(null),
+        pluginId: nullable(source.text("pluginId")), accountId: nullable(source.text("accountId"))
+    }
+}
+
+func ruleProblem(rule: Json, index: number, limit: number) string {
+    prefix := "Rule " + (index+1) + ": "
+    kind := rule.text("kind")
+    key := rule.text("key")
+    value := rule.text("value")
+    if kind != "name" && key == "" { return prefix + "choose a tag key." }
+    if kind == "virtual_tag" && value == "" { return prefix + "choose a virtual tag value." }
+    if kind == "name" && value == "" { return prefix + "enter the name to match." }
+    if len(value) > limit { return prefix + "the value is too long." }
+    if len(key) > limit { return prefix + "the key is too long." }
+    return ""
+}
+
+func serviceProblem(data: Json, hasTier: bool, hasBudget: bool) string {
+    limits := serviceLimits()
+    if data.text("name") == "" { return "Give the service a name." }
+    if len(data.text("name")) > limits.num("nameMaxLength") {
+        return "Names are at most " + limits.text("nameMaxLength") + " characters."
+    }
+    slug := data.text("slug")
+    if slug != "" && (len(slug) > limits.num("slugMaxLength") || !testPattern("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$","",slug)) {
+        return "The slug may contain lower-case letters, digits and dashes, and cannot start or end with a dash."
+    }
+    if len(data.text("description")) > limits.num("descriptionMaxLength") {
+        return "Descriptions are at most " + limits.text("descriptionMaxLength") + " characters."
+    }
+    if hasTier && !includes([1,2,3,4],data.num("tier")) { return "The tier must be 1, 2, 3 or 4." }
+    if len(data.text("ownerTeam")) > limits.num("ownerTeamMaxLength") {
+        return "Team names are at most " + limits.text("ownerTeamMaxLength") + " characters."
+    }
+    if data.rows("ownerUserIds").length > limits.num("maxOwners") { return "A service can have at most " + limits.text("maxOwners") + " owners." }
+    if data.rows("links").length > limits.num("maxLinks") { return "A service can have at most " + limits.text("maxLinks") + " links." }
+    for link in data.rows("links") {
+        label := link.text("label")
+        if label == "" { return "Every link needs a label." }
+        if len(label) > limits.num("linkLabelMaxLength") { return "A link label is too long." }
+        url := resolveUrl(link.text("url"),"")
+        if len(link.text("url")) > limits.num("linkUrlMaxLength") || !includes(["http","https"],url.text("scheme")) {
+            return "\"" + label + "\" is not an http or https URL."
+        }
+        if url.flag("credentials") { return "Remove credentials from \"" + label + "\"." }
+    }
+    if data.rows("sloIds").length > limits.num("maxSlos") { return "A service can link at most " + limits.text("maxSlos") + " SLOs." }
+    if data.rows("runbookIds").length > limits.num("maxRunbooks") { return "A service can link at most " + limits.text("maxRunbooks") + " runbooks." }
+    if data.rows("rules").length > limits.num("maxRules") { return "A service can have at most " + limits.text("maxRules") + " membership rules." }
+    for i, rule := range data.rows("rules") {
+        problem := ruleProblem(rule,i,limits.num("ruleValueMaxLength"))
+        if problem != "" { return problem }
+    }
+    if hasBudget {
+        if data.get("monthlyBudget").kind() != "number" || !finite(data.num("monthlyBudget")) || data.num("monthlyBudget") < 0 {
+            return "The monthly budget must be zero or more."
+        }
+        if !testPattern("^[A-Z]{3}$","",data.text("budgetCurrency")) { return "Choose the budget's currency." }
+    }
+    return ""
+}
+
+export func prepareService(raw: string) string {
+    draft := readJson(raw)
+    slug := trim(draft.text("slug"))
+    hasTier := draft.text("tier") != ""
+    amount := trim(draft.text("monthlyBudget"))
+    links := map(draft.rows("links"),(link: Json) => Json { label: trim(link.text("label")), url: trim(link.text("url")) })
+    var input = Json {
+        name: trim(draft.text("name")), description: nullable(draft.text("description")),
+        tier: hasTier ? jsonValue(parseNumber(draft.text("tier"))) : jsonValue(null),
+        ownerTeam: nullable(draft.text("ownerTeam")), ownerUserIds: draft.rows("ownerUserIds"), links,
+        onCallScheduleId: nullable(draft.text("onCallScheduleId")), sloIds: draft.rows("sloIds"), runbookIds: draft.rows("runbookIds"),
+        rules: map(draft.rows("rules"),(rule: Json) => membershipRule(rule)),
+        monthlyBudget: amount == "" ? jsonValue(null) : jsonValue(parseNumber(amount)),
+        budgetCurrency: amount == "" ? jsonValue(null) : nullable(toUpper(draft.text("budgetCurrency")))
+    }
+    if slug != "" && draft.text("previousSlug") != slug { input = input.set("slug",slug) }
+    problem := serviceProblem(input,hasTier,amount != "")
+    if problem != "" { return invalid(problem) }
+    return Json { input }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func service_editor_round_trips_decimals_and_linked_ids_omitting_unchanged_slug() {
+        draft := readJson(serviceDraft("{}"))
+        assert(readJson(prepareService(draft.encode())).equivalent(Json { error: "Give the service a name." }))
+
+        input := draft.merge(Json {
+            name: "  Accounts  ",
+            slug: "accounts",
+            tier: "3",
+            monthlyBudget: " 0.25 ",
+            budgetCurrency: " gbp ",
+            ownerUserIds: ["user1"],
+            sloIds: ["slo"],
+            runbookIds: ["playbook"],
+            rules: [
+                Json {
+                    kind: "name",
+                    key: "ignored",
+                    value: " backup ",
+                    nameMatch: null,
+                    accountId: "a",
+                    pluginId: null
+                }
+            ]
+        })
+
+        prepared := readJson(prepareService(input.encode())).get("input")
+        assertEq(prepared.text("name"), "Accounts")
+        assertEq(prepared.text("slug"), "accounts")
+        assertEq(prepared.num("tier"), 3)
+        assertEq(prepared.num("monthlyBudget"), 0.25)
+        assertEq(prepared.text("budgetCurrency"), "GBP")
+        expectedRules := jsonValue([
+            Json {
+                kind: "name",
+                key: null,
+                value: "backup",
+                nameMatch: "contains",
+                accountId: "a",
+                pluginId: null
+            }
+        ])
+        assert(prepared.get("rules").equivalent(expectedRules))
+
+        againDraft := serviceDraft(Json { service: prepared.set("id", "account") }.encode())
+        again := readJson(prepareService(againDraft)).get("input")
+        assert(!again.get("slug").exists())
+        assert(prepared.equivalent(again.set("slug", prepared.get("slug"))))
+
+        noBudget := readJson(prepareService(input.set("monthlyBudget", "").encode())).get("input")
+        assertEq(noBudget.get("budgetCurrency").kind(), "null")
+        assertEq(noBudget.get("monthlyBudget").kind(), "null")
+    }
+
+    [test]
+    func invalid_service_inputs_fail_validation_before_network_requests() {
+        form := readJson(serviceDraft("{}")).set("name", "Deploy")
+        patches := [
+            Json { tier: "invalid" },
+            Json { tier: "0" },
+            Json { links: [Json { label: "Open", url: "https://me:secret@example.test" }] },
+            Json { monthlyBudget: "NaN" },
+            Json { monthlyBudget: "-1" },
+            Json { slug: "Deploy" },
+            Json { links: [Json { label: "Open", url: "file:///etc/hosts" }] }
+        ]
+        for patch in patches {
+            response := readJson(prepareService(form.merge(patch).encode()))
+            assert(response.text("error") != "")
+            assert(!response.get("input").exists())
+        }
+    }
+}

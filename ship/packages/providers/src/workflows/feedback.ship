@@ -1,0 +1,48 @@
+import { split, len, substring } from "std/str"
+import { max, min } from "std/math"
+import { findMatches } from "std/regex"
+
+export func validCheck(input: Json) bool {
+    source := input.get("source")
+    if source.kind() != "string" || len(source.asText()) > 131072 { return false }
+    types := input.get("cloudTypes")
+    if types.exists() && (types.kind() != "string" || types.asText() == "" || len(types.asText()) > 2097152) { return false }
+    return true
+}
+
+export func checkOptions(input: Json, types: string) Json {
+    declarations := types + "\ndeclare const console: Record<\"log\" | \"debug\" | \"info\" | \"warn\" | \"error\", (...parts: unknown[]) => void>;\n"
+    editor := input.get("editor")
+    var options = Json { source: input.text("source"), dts: declarations, limit: 20 }
+    if editor.flag("suggest") { options = options.set("completeAt",editor.get("offset")) }
+    return options
+}
+
+export func failure(input: Json) Json {
+    return Json { id: input.get("editor").get("id"), "error": "Could not check the workflow source.", diagnostics: [], completions: [] }
+}
+
+// TypeScript and the native editor both index UTF-16 code units.
+export func feedback(input: Json, checked: Json) Json {
+    if checked.get("diagnostics").kind() != "array" { return failure(input) }
+    if !input.get("editor").present() { return checked }
+    source := input.text("source")
+    var starts: number[] = []
+    var offset = 0
+    for line in split(source,"\n") {
+        starts.push(offset)
+        offset = offset + len(line) + 1
+    }
+    var diagnostics: Json[] = []
+    for issue in checked.rows("diagnostics") {
+        line := issue.num("line") - 1
+        start := (line >= 0 && line < starts.length ? starts[line] : 0) + max(0,issue.num("column") - 1)
+        ident := findMatches("^[a-zA-Z_$][a-zA-Z0-9_$]*","",substring(source,start,len(source))).at(0).at(0).asText()
+        message := issue.text("message")
+        diagnostics.push(Json {
+            start, length: max(1,len(ident)), message: substring(message,0,min(600,len(message))),
+            category: issue.text("category")
+        })
+    }
+    return Json { id: input.get("editor").get("id"), diagnostics, completions: checked.rows("completions") }
+}

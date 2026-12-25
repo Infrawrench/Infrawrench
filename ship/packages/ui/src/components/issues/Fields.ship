@@ -1,0 +1,85 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { strings } from "../records"
+import { trackerLabel } from "./links"
+import { GithubFields } from "./GithubFields"
+
+export func IssueFields(org: string, token: string, trackers: string[], tracker: string,
+    options: Json, types: Json, repos: Json, prompt: Json, draft: Json, form: Json, busy: bool,
+    choose: (tracker: string) => void, edit: (field: string, value: Json) => void) {
+    style := "w-full px-3 py-1.5 text-sm bg-surface border border-border rounded-lg focus:outline-none focus:border-border-strong disabled:opacity-60"
+    label := "text-xs text-on-surface-tertiary mb-1"
+    loaded := options.get("rows").present()
+    hasTypes := types.get("rows").present()
+    rows := options.rows("rows")
+    choices := types.rows("rows")
+    summary := tracker == "jira" ? "Summary" : "Title"
+    description := tracker == "github" ? "Note (the evidence table is added for you)" : "Description"
+    body := tracker == "github" ? "note" : "description"
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            {trackers.length > 1 ? (
+                <div role="radiogroup" ariaLabel="Tracker" class="flex gap-2">
+                    {trackers.map((name) => (
+                        <button role="radio" ariaChecked={tracker == name} disabled={busy} onClick={() => { choose(name) }}
+                            class={"px-3 py-1.5 text-sm font-medium rounded-lg border " + (tracker == name ? "border-accent text-info bg-accent/10" : "border-border text-on-surface-secondary hover:bg-surface-overlay")}>
+                            {trackerLabel(name)}
+                        </button>
+                    ))}
+                </div>
+            ) : null}
+            {tracker == "jira" ? (
+                <div class="flex gap-3">
+                    <div class="flex flex-col min-w-0 flex-1">
+                        <label class={label} for="issue-project">Project</label>
+                        <select id="issue-project" ariaLabel="Project" class={style} disabled={busy || !loaded}
+                            value={form.text("project")} onChange={(value: string) => { edit("project",jsonValue(value)) }}>
+                            <option value="">{loaded ? "Select a project" : "Loading…"}</option>
+                            {rows.map((item) => (
+                                <option value={item.text("key")}>{item.text("name") + " (" + item.text("key") + ")"}</option>
+                            ))}
+                        </select>
+                    </div>
+                    <div class="flex flex-col min-w-0 flex-1">
+                        <label class={label} for="issue-type">Issue type</label>
+                        <select id="issue-type" ariaLabel="Issue type" class={style} disabled={busy || !hasTypes || form.text("project") == ""}
+                            value={form.text("type")} onChange={(value: string) => { edit("type",jsonValue(value)) }}>
+                            <option value="">{form.text("project") == "" ? "Pick a project first" : hasTypes ? "Select a type" : "Loading…"}</option>
+                            {choices.map((item) => (
+                                <option value={item.text("id")}>{item.text("name")}</option>
+                            ))}
+                        </select>
+                    </div>
+                </div>
+            ) : tracker == "linear" ? (
+                <div class="flex flex-col">
+                    <label class={label} for="issue-team">Team</label>
+                    <select id="issue-team" ariaLabel="Team" class={style} disabled={busy || !loaded}
+                        value={form.text("team")} onChange={(value: string) => { edit("team",jsonValue(value)) }}>
+                        <option value="">{loaded ? "Select a team" : "Loading…"}</option>
+                        {rows.map((item) => (
+                            <option value={item.text("id")}>{item.text("name") + " (" + item.text("key") + ")"}</option>
+                        ))}
+                    </select>
+                </div>
+            ) : tracker == "github" ? (
+                <GithubFields org={org} token={token} form={form} repos={repos} prompt={prompt} style={style} busy={busy} edit={edit} />
+            ) : null}
+            {tracker != "" ? (
+                <div class="flex flex-col gap-3">
+                    <div class="flex flex-col">
+                        <label class={label} for="issue-summary">{summary}</label>
+                        <input id="issue-summary" ariaLabel={summary} maxLength={255} class={style} disabled={busy}
+                            value={form.text("summary")} onInput={(value: string) => { edit("summary",jsonValue(value)) }} />
+                    </div>
+                    <div class="flex flex-col pb-1.5">
+                        <label class={label} for="issue-body">{description}</label>
+                        <textarea id="issue-body" ariaLabel={description} disabled={busy} rows={tracker == "github" ? 4 : 8}
+                            value={form.text(body)} class={style + " font-mono text-xs"} onInput={(value: string) => { edit(body,jsonValue(value)) }} />
+                    </div>
+                    {tracker == "jira" && draft.rows("labels").length > 0 ? <p class="text-xs text-on-surface-muted">{"Labels: " + join(strings(draft.rows("labels")),", ")}</p> : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

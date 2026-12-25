@@ -1,0 +1,147 @@
+import { includes } from "std/collections"
+import { HttpReply, httpJson, httpStream, streamWriteBytes } from "std/http"
+import { jsonValue } from "std/json"
+import { SqlDb } from "std/sql"
+import { join } from "std/str"
+import { assert } from "std/testing"
+import { testPattern } from "std/regex"
+import { Route, RouteContext, jsonError, paramOf } from "../types"
+import { currentUnixSec, stringsOf } from "../auth"
+import { cancelJob, jobJson, ownJob, ownJobs, pieceOf, queueJob } from "../cost_jobs"
+import { findRow } from "../found"
+import { savedWindow } from "../ranges"
+import { getDomainRecord } from "../store"
+import { canSee } from "../sharing"
+
+// Exports a person starts and downloads. `../cost_jobs` writes the files.
+
+const DAY = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+const NATIVE = ["provider", "account", "service", "region", "resource", "charge_type", "commitment"]
+
+export struct Scope {
+    filters: Json
+    problem: string
+}
+
+type Filters = async (db: SqlDb, orgId: string, body: Json) => Scope
+
+struct Source {
+    value: Json
+    first: string
+    last: string
+    problem: string
+    status: number
+}
+
+func refused(problem: string, status: number) Source { return Source { value: Json {}, first: "", last: "", problem, status } }
+
+func distinct(value: Json) string[] {
+    var out: string[] = []
+    for one in stringsOf(value) { if !includes(out, one) { out.push(one) } }
+    return out
+}
+
+func fromReport(ctx: RouteContext, orgId: string, id: string, filters: Filters) Source {
+    report := getDomainRecord(ctx.db, "cost_reports", orgId, id)
+    if report.text("id") == "" || report.flag("deleted") || !canSee(ctx, orgId, "cost_report", id) { return refused("Cost report not found", 404) }
+    config := report.get("config")
+    scope := filters(ctx.db, orgId, Json { filters: config.rows("filters"), savedFilterId: config.text("savedFilterId") })
+    if scope.problem != "" { return refused(scope.problem, 400) }
+    picked := config.get("dateRange")
+    w := savedWindow(picked.asText() == "custom" ? Json { "from": config.text("customFrom"), to: config.text("customTo") } : picked, currentUnixSec(ctx.services))
+    group := config.text("groupBy")
+    var dimensions: string[] = []
+    var tagKeys: string[] = []
+    var virtualKeys: string[] = []
+    if group == "tag" { if config.text("groupByTagKey") != "" { tagKeys.push(config.text("groupByTagKey")) } } else {
+        if group == "virtual_tag" { if config.text("groupByTagKey") != "" { virtualKeys.push(config.text("groupByTagKey")) } } else {
+            if includes(NATIVE, group) { dimensions.push(group) }
+        }
+    }
+    var value = Json { kind: "report", reportId: id, reportName: report.text("name"), filters: scope.filters, dimensions, tagKeys, virtualTagKeys: virtualKeys }
+    if config.text("costBasis") != "" { value = value.set("costBasis", config.get("costBasis")) }
+    mode := config.text("unitCostMode") != "" ? config.text("unitCostMode") : "unit_cost"
+    var unit = Json {}
+    if mode == "usage_unit_cost" && config.text("unitCostUsageUnit") != "" { unit = Json { metricId: jsonValue(null), metricName: config.text("unitCostUsageUnit"), mode, usageUnit: config.text("unitCostUsageUnit") } } else {
+        // A metric that is gone leaves its columns out.
+        metric := findRow(ctx.db, "SELECT id, key FROM business_metrics WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(config.text("unitCostMetricId")), jsonValue(orgId)]).row
+        if metric.text("id") != "" { unit = Json { metricId: metric.text("id"), metricName: metric.text("key"), mode } }
+    }
+    if unit.text("mode") != "" {
+        if config.get("unitCostScale").present() && mode != "margin" { unit = unit.set("scale", config.get("unitCostScale")) }
+        value = value.set("unitCost", unit)
+    }
+    return Source { value, first: w.first, last: w.last, problem: "", status: 200 }
+}
+
+func fromQuery(ctx: RouteContext, orgId: string, query: Json, filters: Filters) Source {
+    dimensions := distinct(query.get("dimensions"))
+    var unknown: string[] = []
+    for d in dimensions { if !includes(NATIVE, d) { unknown.push(d) } }
+    if unknown.length > 0 { return refused("Unknown dimension" + (unknown.length > 1 ? "s" : "") + ": " + join(unknown, ", ") + ". Use any of " + join(NATIVE, ", ") + "; tags go in tagKeys.", 400) }
+    scope := filters(ctx.db, orgId, query)
+    if scope.problem != "" { return refused(scope.problem, 400) }
+    var value = Json { kind: "query", filters: scope.filters, dimensions, tagKeys: distinct(query.get("tagKeys")), virtualTagKeys: distinct(query.get("virtualTagKeys")) }
+    if query.rows("chargeTypes").length > 0 { value = value.set("chargeTypes", query.get("chargeTypes")) }
+    if query.text("costBasis") != "" { value = value.set("costBasis", query.get("costBasis")) }
+    return Source { value, first: ctx.bodyJson.text("from"), last: ctx.bodyJson.text("to"), problem: "", status: 200 }
+}
+
+func create(ctx: RouteContext, filters: Filters) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    asked := body.get("query").kind() == "object"
+    if (body.text("reportId") != "") == asked { return jsonError(400, "Send exactly one of reportId and query.") }
+    if asked && (body.text("from") == "" || body.text("to") == "") { return jsonError(400, "An export of a query needs from and to.") }
+    source := asked ? fromQuery(ctx, orgId, body.get("query"), filters) : fromReport(ctx, orgId, body.text("reportId"), filters)
+    if source.problem != "" { return jsonError(source.status, source.problem) }
+    first := body.text("from") != "" ? body.text("from") : source.first
+    last := body.text("to") != "" ? body.text("to") : source.last
+    if !testPattern(DAY, "", first) || !testPattern(DAY, "", last) { return jsonError(400, "from and to must be YYYY-MM-DD.") }
+    if first > last { return jsonError(400, "from must not be after to.") }
+    format := body.text("format")
+    version := format == "focus" ? (body.text("focusVersion") != "" ? body.text("focusVersion") : "1.4") : ""
+    made := queueJob(ctx.services, orgId, ctx.principal, source.value, format, version, first, last)
+    return made.problem != "" ? jsonError(made.status, made.problem) : httpJson(202, jobJson(made.row), Json {})
+}
+
+func mine(ctx: RouteContext) Json { return ownJob(ctx.db, paramOf(ctx, "orgId"), ctx.principal.userId, paramOf(ctx, "jobId")) }
+
+func download(ctx: RouteContext) HttpReply {
+    job := mine(ctx)
+    status := job.text("status")
+    if status == "" { return jsonError(404, "Export job not found") }
+    if status == "expired" || status == "cancelled" { return jsonError(410, "This export's file has been deleted. Run the export again.") }
+    if status != "succeeded" { return jsonError(409, "The export is " + status + ", not ready to download.") }
+    db := ctx.db
+    id := job.text("id")
+    count := job.num("chunk_count")
+    return httpStream(200, Json { "content-type": job.get("content_type"), "content-disposition": "attachment; filename=\"" + job.text("file_name") + "\"", "content-length": "" + job.num("byte_count"), "cache-control": "no-store" }, (out) => {
+        var n = 0
+        for n < count {
+            piece := pieceOf(db, id, n)
+            // Deleted halfway. Breaking off tells the browser the file is not whole.
+            assert(piece.present(), "The export's file was deleted while it was being downloaded")
+            if !streamWriteBytes(out, piece) { break }
+            n = n + 1
+        }
+    })
+}
+
+func route(method: string, tail: string, handler: (ctx: RouteContext) => HttpReply) Route { return Route { method, pattern: "/api/org/:orgId/costs/exports/jobs" + tail, auth: "org", permission: "costs:read", handler } }
+
+export func exportJobRoutes(filters: Filters) Route[] {
+    return [
+        route("GET", "", (ctx: RouteContext) => httpJson(200, Json { jobs: ownJobs(ctx.db, paramOf(ctx, "orgId"), ctx.principal.userId) }, Json {})),
+        route("POST", "", (ctx: RouteContext) => create(ctx, filters)),
+        route("GET", "/:jobId", (ctx: RouteContext) => {
+            job := mine(ctx)
+            return job.text("id") == "" ? jsonError(404, "Export job not found") : httpJson(200, jobJson(job), Json {})
+        }),
+        route("DELETE", "/:jobId", (ctx: RouteContext) => {
+            job := mine(ctx)
+            return job.text("id") == "" ? jsonError(404, "Export job not found") : httpJson(200, jobJson(cancelJob(ctx.services, job)), Json {})
+        }),
+        route("GET", "/:jobId/download", (ctx: RouteContext) => download(ctx))
+    ]
+}

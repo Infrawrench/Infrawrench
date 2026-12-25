@@ -1,0 +1,379 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import { decodePromptArgs, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+import {
+    defaultZone,
+    exoGet,
+    exoPost,
+    exoPut,
+    exoDelete,
+    exoSettle,
+    byId,
+    intOr,
+    intOpt,
+    trailingId,
+    zonal,
+    strVal
+} from "./api"
+import { dbaasPath, sosEndpoint } from "./listers"
+import { instanceTypeId } from "./update"
+
+func lookupDbaasType(cfg: Json, http: HttpHostServices, name: string) Json {
+    res := exoGet(cfg, http, defaultZone(), "/dbaas-service")
+    if !res.flag("ok") { return res }
+    for s in res.get("body").rows("dbaas-services") {
+        if strVal(s.get("name")) == name {
+            t := strVal(s.get("type"))
+            if t != "" { return Json { ok: true, dbType: t } }
+        }
+    }
+    return Json { ok: false, error: "That database service no longer exists." }
+}
+
+export func revealPassword(cfg: Json, http: HttpHostServices, zone: string, service: string, username: string) Json {
+    tRes := lookupDbaasType(cfg, http, service)
+    if !tRes.flag("ok") { return tRes }
+    return exoGet(
+        cfg,
+        http,
+        zone,
+        "/dbaas-" + dbaasPath(tRes.text("dbType")) + "/" + service + "/user/" + pathEncode(username) + "/password/reveal"
+    )
+}
+
+export func deleteResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    zp := zonal(resourceId)
+    zone := zp.text("zone")
+    id := zp.text("id")
+    raw := trailingId(resourceId)
+    gz := defaultZone()
+
+    if typeId == "instance" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/instance/" + id))
+    }
+    if typeId == "block-storage" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/block-storage/" + id))
+    }
+    if typeId == "block-storage-snapshot" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/block-storage-snapshot/" + id))
+    }
+    if typeId == "snapshot" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/snapshot/" + id))
+    }
+    if typeId == "template" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/template/" + id))
+    }
+    if typeId == "private-network" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/private-network/" + id))
+    }
+    if typeId == "security-group" {
+        return exoSettle(cfg, http, gz, exoDelete(cfg, http, gz, "/security-group/" + raw))
+    }
+    if typeId == "elastic-ip" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/elastic-ip/" + id))
+    }
+    if typeId == "sks-cluster" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/sks-cluster/" + id))
+    }
+    if typeId == "sks-nodepool" {
+        parts := split(id, "/")
+        cid := parts.length > 0 ? parts[0] : ""
+        pid := parts.length > 1 ? parts[1] : ""
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/sks-cluster/" + cid + "/nodepool/" + pid))
+    }
+    if typeId == "nlb" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/load-balancer/" + id))
+    }
+    if typeId == "instance-pool" {
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/instance-pool/" + id))
+    }
+    if typeId == "dbaas" {
+        tRes := lookupDbaasType(cfg, http, id)
+        if !tRes.flag("ok") { return tRes }
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/dbaas-" + dbaasPath(tRes.text("dbType")) + "/" + id))
+    }
+    if typeId == "dbaas-user" || typeId == "dbaas-database" {
+        parts := split(id, "/")
+        svc := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        tRes := lookupDbaasType(cfg, http, svc)
+        if !tRes.flag("ok") { return tRes }
+        family := dbaasPath(tRes.text("dbType"))
+        sub := typeId == "dbaas-user" ? "/user/" : "/database/"
+        return exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/dbaas-" + family + "/" + svc + sub + pathEncode(name)))
+    }
+    if typeId == "dns-domain" {
+        return exoSettle(cfg, http, gz, exoDelete(cfg, http, gz, "/dns-domain/" + raw))
+    }
+    if typeId == "dns-record" {
+        parts := split(raw, "/")
+        domainId := parts.length > 0 ? parts[0] : ""
+        recordId := parts.length > 1 ? parts[1] : ""
+        return exoSettle(cfg, http, gz, exoDelete(cfg, http, gz, "/dns-domain/" + domainId + "/record/" + recordId))
+    }
+    if typeId == "ssh-key" {
+        return exoSettle(cfg, http, gz, exoDelete(cfg, http, gz, "/ssh-key/" + pathEncode(raw)))
+    }
+    if typeId == "anti-affinity-group" {
+        return exoSettle(cfg, http, gz, exoDelete(cfg, http, gz, "/anti-affinity-group/" + raw))
+    }
+    if typeId == "bucket" {
+        res := typedSignedS3Fetch(Json {
+            accessKey: cfg.text("apiKey"),
+            secretKey: cfg.text("apiSecret"),
+            region: zone,
+            service: "s3",
+            method: "DELETE",
+            url: sosEndpoint(zone) + "/" + pathEncode(id),
+            caCert: cfg.text("caCert")
+        }, http)
+        if !res.flag("ok") && res.num("status") != 404 {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: "SOS refused to delete the bucket (it must be empty): " + res.num("status")
+            }
+        }
+        return Json { ok: true }
+    }
+    return Json { ok: false, error: "Exoscale plugin: \"" + typeId + "\" cannot be deleted here" }
+}
+
+export func attachResource(
+    cfg: Json,
+    http: HttpHostServices,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string
+) Json {
+    if targetTypeId != "instance" {
+        return Json { ok: false, error: "Exoscale plugin: cannot attach to " + targetTypeId }
+    }
+    target := zonal(targetResourceId)
+    body := Json { instance: Json { id: target.text("id") } }
+
+    if sourceTypeId == "block-storage" {
+        s := zonal(sourceResourceId)
+        return exoSettle(cfg, http, s.text("zone"), exoPut(cfg, http, s.text("zone"), "/block-storage/" + s.text("id") + ":attach", body))
+    }
+    if sourceTypeId == "elastic-ip" {
+        s := zonal(sourceResourceId)
+        return exoSettle(cfg, http, s.text("zone"), exoPut(cfg, http, s.text("zone"), "/elastic-ip/" + s.text("id") + ":attach", body))
+    }
+    if sourceTypeId == "private-network" {
+        s := zonal(sourceResourceId)
+        return exoSettle(cfg, http, s.text("zone"), exoPut(cfg, http, s.text("zone"), "/private-network/" + s.text("id") + ":attach", body))
+    }
+    if sourceTypeId == "security-group" {
+        tz := target.text("zone")
+        return exoSettle(cfg, http, tz, exoPut(cfg, http, tz, "/security-group/" + trailingId(sourceResourceId) + ":attach", body))
+    }
+    return Json { ok: false, error: "Exoscale plugin: cannot attach " + sourceTypeId + " to an instance" }
+}
+
+export func invokeAction(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, actionId: string) Json {
+    zp := zonal(resourceId)
+    zone := zp.text("zone")
+    id := zp.text("id")
+
+    if typeId == "instance" {
+        if actionId == "start" {
+            return exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":start", Json {}))
+        }
+        if actionId == "stop" {
+            return exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":stop", jsonValue(null)))
+        }
+        if actionId == "reboot" {
+            return exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":reboot", jsonValue(null)))
+        }
+        if actionId == "add-protection" {
+            return exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":add-protection", jsonValue(null)))
+        }
+        if actionId == "remove-protection" {
+            return exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":remove-protection", jsonValue(null)))
+        }
+        if actionId == "snapshot" {
+            return exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/instance/" + id + ":create-snapshot", jsonValue(null)))
+        }
+    }
+    if typeId == "block-storage" && actionId == "detach" {
+        return exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/block-storage/" + id + ":detach", jsonValue(null)))
+    }
+    if typeId == "dbaas" && actionId == "maintenance" {
+        tRes := lookupDbaasType(cfg, http, id)
+        if !tRes.flag("ok") { return tRes }
+        return exoPut(cfg, http, zone, "/dbaas-" + dbaasPath(tRes.text("dbType")) + "/" + id + "/maintenance/start", jsonValue(null))
+    }
+    return Json { ok: false, error: "Exoscale plugin: unknown action \"" + actionId + "\" for " + typeId }
+}
+
+export func executeCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    cmdArgs: Json
+) Json {
+    zp := zonal(resourceId)
+    zone := zp.text("zone")
+    id := zp.text("id")
+    gz := defaultZone()
+    v := decodePromptArgs(cmdArgs)
+    key := typeId + ":" + command
+
+    if key == "instance:scale" {
+        tRes := instanceTypeId(cfg, http, v.text("instanceType"))
+        if !tRes.flag("ok") { return tRes }
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":scale", Json {
+            "instance-type": byId(tRes.text("id"))
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "instance:resize-disk" {
+        var body = Json {}
+        dVal := intOpt(v.text("diskGb"))
+        if dVal.kind() == "number" { body = body.set("disk-size", dVal) }
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":resize-disk", body))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "instance:revert-snapshot" {
+        if v.text("snapshotId") == "" {
+            return Json { ok: false, error: "Pick a snapshot." }
+        }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/instance/" + id + ":revert-snapshot", Json {
+            id: v.text("snapshotId")
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "instance:reset" {
+        var body = Json {}
+        if v.text("template") != "" { body = body.set("template", Json { id: v.text("template") }) }
+        if v.text("diskGb") != "" {
+            dVal := intOpt(v.text("diskGb"))
+            if dVal.kind() == "number" { body = body.set("disk-size", dVal) }
+        }
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/instance/" + id + ":reset", body))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "instance:detach-security-group" {
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/security-group/" + v.text("securityGroupId") + ":detach", Json {
+            instance: Json { id }
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "instance:detach-elastic-ip" {
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/elastic-ip/" + v.text("elasticIpId") + ":detach", Json {
+            instance: Json { id }
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "instance:detach-private-network" {
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/private-network/" + v.text("networkId") + ":detach", Json {
+            instance: Json { id }
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "block-storage:attach" {
+        if v.text("instanceId") == "" { return Json { ok: false, error: "Pick the instance." } }
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/block-storage/" + id + ":attach", Json {
+            instance: Json { id: v.text("instanceId") }
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "block-storage:snapshot" {
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/block-storage/" + id + ":create-snapshot", Json {
+            name: v.text("name")
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "elastic-ip:attach" {
+        if v.text("instanceId") == "" { return Json { ok: false, error: "Pick the instance." } }
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/elastic-ip/" + id + ":attach", Json {
+            instance: Json { id: v.text("instanceId") }
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "security-group:add-rule" {
+        proto := v.text("protocol") != "" ? v.text("protocol") : "tcp"
+        portParts := split(v.text("ports"), "-")
+        startStr := portParts.length > 0 ? trim(portParts[0]) : ""
+        endStr := portParts.length > 1 ? trim(portParts[1]) : ""
+        var body = Json {
+            "flow-direction": v.text("direction") != "" ? v.text("direction") : "ingress",
+            protocol: proto
+        }
+        if v.text("sourceGroupId") != "" {
+            body = body.set("security-group", Json { id: v.text("sourceGroupId") })
+        } else {
+            body = body.set("network", jsonValue(v.text("network") != "" ? v.text("network") : "0.0.0.0/0"))
+        }
+        if (proto == "tcp" || proto == "udp") && startStr != "" {
+            sNum := intOr(startStr, 0)
+            eNum := endStr != "" ? intOr(endStr, sNum) : sNum
+            body = body.set("start-port", jsonValue(sNum))
+            body = body.set("end-port", jsonValue(eNum))
+        }
+        if proto == "icmp" {
+            body = body.set("icmp", Json { "type": 8, code: 0 })
+        }
+        if v.text("description") != "" {
+            body = body.set("description", jsonValue(v.text("description")))
+        }
+        opRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/security-group/" + trailingId(resourceId) + "/rules", body))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "security-group:remove-rule" {
+        opRes := exoSettle(cfg, http, gz, exoDelete(cfg, http, gz, "/security-group/" + trailingId(resourceId) + "/rules/" + v.text("ruleId")))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "sks-cluster:upgrade" {
+        if v.text("version") == "" { return Json { ok: false, error: "Pick the version." } }
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/sks-cluster/" + id + "/upgrade", Json {
+            version: v.text("version")
+        }))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "sks-cluster:upgrade-level" {
+        opRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/sks-cluster/" + id + "/upgrade-service-level", jsonValue(null)))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "nlb:add-service" {
+        hMode := v.text("healthMode") != "" ? v.text("healthMode") : "tcp"
+        tPort := intOr(v.text("targetPort"), 80)
+        var hc = Json {
+            mode: hMode,
+            port: tPort,
+            interval: 10,
+            timeout: 5,
+            retries: 1
+        }
+        if hMode != "tcp" {
+            hc = hc.set("uri", jsonValue(v.text("healthUri") != "" ? v.text("healthUri") : "/"))
+        }
+        body := Json {
+            name: v.text("name"),
+            "instance-pool": byId(v.text("poolId")),
+            protocol: v.text("protocol") != "" ? v.text("protocol") : "tcp",
+            strategy: v.text("strategy") != "" ? v.text("strategy") : "round-robin",
+            port: intOr(v.text("port"), 80),
+            "target-port": tPort,
+            healthcheck: hc
+        }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/load-balancer/" + id + "/service", body))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "nlb:remove-service" {
+        opRes := exoSettle(cfg, http, zone, exoDelete(cfg, http, zone, "/load-balancer/" + id + "/service/" + v.text("serviceId")))
+        return opRes.flag("ok") ? Json { ok: true, result: opRes.get("op") } : opRes
+    }
+    if key == "dbaas:reveal-password" {
+        pRes := revealPassword(cfg, http, zone, id, v.text("username"))
+        return pRes.flag("ok") ? Json { ok: true, result: pRes.get("body") } : pRes
+    }
+
+    return Json { ok: false, error: "Exoscale plugin: unknown command \"" + command + "\" for " + typeId }
+}

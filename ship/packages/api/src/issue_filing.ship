@@ -1,0 +1,95 @@
+import { sha256 } from "std/crypto"
+import { slice } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { githubCloseIssue, githubComment } from "./github"
+import { places } from "./trackers"
+
+// A finding's GitHub issue, after the finding is gone or came back.
+
+export struct Finding {
+    // "cost_anomaly", "orphan" and the like.
+    kind: string
+    id: string
+}
+
+// The same finding always gets the same mark. The organization is in it, so
+// two that share a repository never answer on each other's issues.
+export func findingFingerprint(orgId: string, kind: string, id: string) string { return substring(sha256(orgId + "\0" + kind + "\0" + id), 0, 24) }
+
+export struct Settled {
+    closed: number
+    commented: number
+}
+
+const PAGE = 500
+
+// Closes the issues, or only says so on them, as the organization chose. Each
+// is told once. GitHub being away is logged and never fails what called this.
+export func resolveFindingIssues(services: ApiServices, orgId: string, findings: Finding[], reason: string) Settled {
+    var settled = Settled { closed: 0, commented: 0 }
+    if findings.length == 0 { return settled }
+    settings := findRow(services.db, "SELECT resolve_action FROM github_issue_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if settings.problem != "" {
+        eprintln("[github-issues] settings: " + settings.problem)
+        return settled
+    }
+    how := settings.row.text("resolve_action") != "" ? settings.row.text("resolve_action") : "comment"
+    for at in pagesOf(findings) {
+        marks := marksOf(orgId, findings, at)
+        for row in rowsOrLog(services.db, "[github-issues] links", "SELECT id, installation_id, repo, issue_number FROM github_issue_links WHERE organization_id = $1 AND state = 'open' AND resolved_at IS NULL AND fingerprint IN (" + places(2, marks.length) + ")", argsWith([jsonValue(orgId)], marks)) {
+            problem := tell(services, row, how, reason)
+            if problem != "" {
+                eprintln("[github-issues] resolving " + row.text("repo") + "#" + row.num("issue_number") + " failed: " + problem)
+                continue
+            }
+            now := isoFromMillis(currentMillis(services))
+            kept := rowsOrLog(services.db, "[github-issues] resolved", "UPDATE github_issue_links SET resolved_at = $2, updated_at = $3" + (how == "close" ? ", state = 'closed'" : "") + " WHERE id = $1 RETURNING id", [row.get("id"), jsonValue(now), jsonValue(now)])
+            if kept.length == 0 { continue }
+            if how == "close" { settled.closed = settled.closed + 1 }
+            if how == "comment" { settled.commented = settled.commented + 1 }
+        }
+    }
+    return settled
+}
+
+func tell(services: ApiServices, row: Json, how: string, reason: string) string {
+    if how == "none" { return "" }
+    id := row.num("installation_id")
+    commented := githubComment(services, id, row.text("repo"), row.num("issue_number"), "Infrawrench no longer sees this finding: " + reason + (how == "close" ? " Closing." : ""))
+    if !commented.done || how != "close" { return commented.message }
+    return githubCloseIssue(services, id, row.text("repo"), row.num("issue_number")).message
+}
+
+func pagesOf(findings: Finding[]) number[] {
+    var out: number[] = []
+    for out.length * PAGE < findings.length { out.push(out.length * PAGE) }
+    return out
+}
+
+func marksOf(orgId: string, findings: Finding[], at: number) Json[] {
+    var out: Json[] = []
+    for f in slice(findings, at, at + PAGE) { out.push(jsonValue(findingFingerprint(orgId, f.kind, f.id))) }
+    return out
+}
+
+func argsWith(first: Json[], more: Json[]) Json[] {
+    var out: Json[] = []
+    for a in first { out.push(a) }
+    for a in more { out.push(a) }
+    return out
+}
+
+// The findings are back: the next time they go away their issues are told again.
+export func reopenResolvedLinks(services: ApiServices, orgId: string, findings: Finding[]) void {
+    now := isoFromMillis(currentMillis(services))
+    for at in pagesOf(findings) {
+        marks := marksOf(orgId, findings, at)
+        _back := rowsOrLog(services.db, "[github-issues] reopened", "UPDATE github_issue_links SET resolved_at = NULL, updated_at = $2 WHERE organization_id = $1 AND state = 'open' AND resolved_at IS NOT NULL AND fingerprint IN (" + places(3, marks.length) + ") RETURNING id", argsWith([jsonValue(orgId), jsonValue(now)], marks))
+    }
+}

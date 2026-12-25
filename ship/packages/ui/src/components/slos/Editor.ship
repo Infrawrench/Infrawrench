@@ -1,0 +1,138 @@
+import { jsonField, jsonSubArray, jsonStrings, jsonSet } from "std/json"
+import { budgetHint } from "./fields"
+import { orgRequest } from "../organization"
+import { setText, serviceLimit } from "../services/form"
+import { SloSources, sloInput, sloLabel } from "./Sources"
+import { applySlo, sloButton } from "./model"
+
+func FreezeFields(fields: string, busy: bool, change: (next: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1">
+                <span class={sloLabel()}>Duration</span>
+                <select id="slo-freeze-duration" ariaLabel="Duration" class={sloInput()} value={jsonField(fields,"duration")} disabled={busy}
+                    onChange={(v: string) => { change(setText(fields,"duration",v)) }}>
+                    {jsonSubArray(fields,"durations").map((d) => (<option value={jsonField(d,"id")}>{jsonField(d,"label")}</option>))}
+                </select>
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class={sloLabel()}>Reason (optional)</span>
+                <input id="slo-freeze-reason" ariaLabel="Reason (optional)" placeholder="Error budget exhausted" class={sloInput()} disabled={busy}
+                    value={jsonField(fields,"reason")} onInput={(v: string) => { change(setText(fields,"reason",v)) }} />
+            </div>
+        </div>
+    )
+}
+
+func SloToggle(fields: string, name: string, label: string, help: string, busy: bool, change: (next: string) => void) {
+    return (
+        <label class="flex items-start gap-2 text-sm text-on-surface">
+            <input type="checkbox" id={"slo-" + name} ariaLabel={label} class="mt-0.5 size-[13px]" disabled={busy} checked={jsonField(fields,name) == "true"}
+                onChange={(v: bool) => { change(jsonSet(fields,name,v ? "true" : "false")) }} />
+            <div class="flex-1 min-w-0 flex flex-col">
+                <span class="whitespace-normal">{label}</span>
+                <span class="text-xs text-on-surface-faint whitespace-normal">{help}</span>
+            </div>
+        </label>
+    )
+}
+
+func SloForm(initial: string, fields: string, sources: string, busy: bool, change: (next: string) => void) {
+    hint := budgetHint(fields)
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1">
+                <span class={sloLabel()}>Name</span>
+                <input id="slo-name" ariaLabel="Name" class={sloInput()} maxLength={serviceLimit(fields,"maxNameLength")} placeholder="Checkout API availability"
+                    disabled={busy} value={jsonField(fields,"name")} onInput={(v: string) => { change(setText(fields,"name",v)) }} />
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class={sloLabel()}>Description (optional)</span>
+                <input id="slo-description" ariaLabel="Description (optional)" class={sloInput()} maxLength={serviceLimit(fields,"maxDescriptionLength")}
+                    disabled={busy} value={jsonField(fields,"description")} onInput={(v: string) => { change(setText(fields,"description",v)) }} />
+            </div>
+            <SloSources fields={fields} initial={initial} sources={sources} busy={busy} change={change} />
+            <div class="flex gap-3">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <span class={sloLabel()}>Target (%)</span>
+                    <input id="slo-target" ariaLabel="Target (%)" type="number" step="0.01" min={serviceLimit(fields,"minTargetPercent")} max={serviceLimit(fields,"maxTargetPercent")}
+                        class={sloInput()} disabled={busy} suggestions={jsonStrings(jsonField(fields,"presets"))}
+                        value={jsonField(fields,"target")} onInput={(v: string) => { change(setText(fields,"target",v)) }} />
+                </div>
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <span class={sloLabel()}>Rolling window</span>
+                    <select id="slo-window" ariaLabel="Rolling window" class={sloInput()} disabled={busy}
+                        value={jsonField(fields,"window")} onChange={(v: string) => { change(setText(fields,"window",v)) }}>
+                        {jsonStrings(jsonField(fields,"windows")).map((days) => (<option value={days}>{days + " days"}</option>))}
+                    </select>
+                </div>
+            </div>
+            {hint != "" ? (<span class="text-xs text-on-surface-faint -mt-1 whitespace-normal" role="status">{hint}</span>) : null}
+            <SloToggle fields={fields} name="alertsEnabled" label="Alert on burn rate" busy={busy} change={change}
+                help="Pages on a fast burn, opens a ticket-level alert on a slow one, through your alert routing rules." />
+            <SloToggle fields={fields} name="suggestFreeze" label="Suggest a change freeze when the budget runs out" busy={busy} change={change}
+                help="A suggestion only: nothing is frozen until somebody starts the freeze." />
+        </div>
+    )
+}
+
+export func SloEditor(org: string, token: string, instance: string, target: string, write: bool, freeze: bool,
+    changeBusy: (busy: bool) => void, finish: (refresh: bool, id: string) => void) {
+    var current = ""
+    var fields = ""
+    var sources = ""
+    var issue = ""
+    var saving = false
+    action := jsonField(target,"action")
+    removing := action == "delete"
+    freezing := action == "freeze"
+    editing := !removing && !freezing
+    allowed := freezing ? freeze : write
+    title := removing ? "Delete SLO" : freezing ? "Start a change freeze" : action == "new" ? "New SLO" : "Edit SLO"
+    submit := removing ? "Delete" : freezing ? "Start freeze" : action == "new" ? "Create SLO" : "Save"
+    if current != instance {
+        current = instance
+        fields = jsonField(target,"fields")
+        issue = ""
+        saving = false
+        sources = ""
+        if editing {
+            spawn (() => {
+                result := orgRequest(org,token,"GET","/slos/sources","")
+                if current == instance { sources = result }
+            })()
+        }
+    }
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish(false,"") } }} />
+            <div class={(editing ? "w-[512px]" : "w-[416px]") + " max-h-90/100 max-w-92/100 flex flex-col overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl"}>
+                <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{removing ? jsonField(target,"confirm") : freezing ? "Blocks destructive changes org-wide until it ends. It is an ordinary freeze: it shows on the operations calendar and can be ended early in Settings." : "Every minute with data is one event. The SLI is the share of good minutes over the rolling window, and the error budget is what the target leaves over."}</span>
+                <div class="mt-4 flex flex-col gap-3">
+                    {editing ? (<SloForm initial={jsonField(target,"fields")} fields={fields} sources={sources} busy={saving} change={(next: string) => { fields = next; issue = "" }} />) : null}
+                    {freezing ? (<FreezeFields fields={fields} busy={saving} change={(next: string) => { fields = next; issue = "" }} />) : null}
+                    {issue != "" ? (<span class="text-sm text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                    <div class={editing ? "mt-1 flex justify-end gap-2" : "flex justify-end gap-2"}>
+                        <button disabled={saving} class="rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50" onClick={() => { finish(false,"") }}>Cancel</button>
+                        <button disabled={!allowed || saving} class={removing ? "rounded-lg px-3 py-1.5 text-sm bg-red-600 text-white" : sloButton()}
+                            onClick={() => {
+                                if !allowed || saving { return }
+                                saved := fields
+                                saving = true
+                                changeBusy(true)
+                                spawn (() => {
+                                    response := applySlo(org,token,target,saved)
+                                    if current != instance { return }
+                                    saving = false
+                                    changeBusy(false)
+                                    issue = jsonField(response,"error")
+                                    if issue == "" { finish(true,action == "new" ? jsonField(response,"id") : removing ? "" : jsonField(target,"id")) }
+                                })()
+                            }}>{saving ? (freezing ? "Starting…" : "Saving…") : submit}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

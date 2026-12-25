@@ -1,0 +1,129 @@
+import { execFile } from "std/process"
+import { Bytes, utf8 } from "std/bytes"
+import { readToml } from "std/toml"
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { trim, len } from "std/str"
+import { uuid } from "std/crypto"
+import { includes } from "std/collections"
+import { AgentContext, approve } from "./context"
+import { homePath, readLocal } from "./paths"
+import { remoteHome } from "./sync"
+import { run, success, upload } from "./transport"
+import { toolLabel, quote } from "./commands/shared"
+import { logStep } from "./sessions"
+
+// Reconstruct preferences from a small set of scalar values. Never copy a
+// configuration file verbatim, its hooks, trust grants, environment, MCP
+// servers, credential helpers, CLI auth caches or host login tokens.
+export func preferences(tool: string, input: string) string {
+    codex := tool == "codex"
+    source := codex ? readToml(input) : readJson(input)
+    model := source.text("model")
+    var output = Json {}
+    if source.get("model").kind() == "string" && testPattern("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$","",model) {
+        output = output.set("model",model)
+    }
+    if !codex {
+        enabled := source.get("alwaysThinkingEnabled")
+        if enabled.kind() == "boolean" { output = output.set("alwaysThinkingEnabled",enabled) }
+        return output.keys().length == 0 ? "" : output.pretty() + "\n"
+    }
+    effort := source.text("model_reasoning_effort")
+    if includes(["minimal","low","medium","high","xhigh"],effort) { output = output.set("model_reasoning_effort",effort) }
+    var toml = ""
+    for key in output.keys() { toml = toml + key + " = " + output.get(key).encode() + "\n" }
+    return toml
+}
+
+func identityPart(bytes: Bytes, field: string) string {
+    options := Json {
+        timeout: 5000, maxBuffer: 2048,
+        env: { PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1" }
+    }
+    args := ["config","--no-includes","--file","-","--get","user." + field]
+    value := trim(execFile("git", args, bytes, options).text())
+    if len(value) > 320 || testPattern("[\\x00-\\x1f\\x7f\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",value) { return "" }
+    return value
+}
+
+export func gitIdentity(bytes: Bytes) string {
+    if !bytes.present() { return "" }
+    name := identityPart(bytes,"name")
+    email := identityPart(bytes,"email")
+    if name == "" || !testPattern("^[^\\s@<>]+@[^\\s@<>]+$","",email) { return "" }
+    return "[user]\n\tname = " + jsonValue(name).encode() + "\n\temail = " + jsonValue(email).encode() + "\n"
+}
+
+func place(ctx: AgentContext, config: Json, home: string, file: string, contents: string) bool {
+    if contents == "" { return true }
+    tmp := home + "/.infrawrench-" + uuid()
+    if !upload(ctx,config,tmp,utf8(contents)) { return false }
+    command := `set -eu
+umask 077
+tmp=${quote(tmp)}
+trap 'rm -f -- "$tmp"' EXIT
+file=${quote(home + "/" + file)}
+dir=$(dirname "$file")
+test ! -L "$dir"
+mkdir -p "$dir"
+if [ ! -e "$file" ] && [ ! -L "$file" ]; then ln -T "$tmp" "$file"; fi`
+    return success(run(ctx,config,command,100000))
+}
+
+export func copyPreferences(ctx: AgentContext, row: Json, config: Json) string {
+    tool := row.text("tool")
+    label := toolLabel(tool)
+    title := "Copy " + label + " preferences?"
+    detail := "Send your model preferences and Git author name and email to " + config.text("host") + ". Existing files are preserved. Sign in to " + label + " on the VM. Login tokens and permissions stay on this device."
+    choice := approve(ctx,"config",title,detail,"Copy preferences","Skip")
+    if choice == "expired" { return "Preference review expired. Retry setup." }
+    if choice != "allow" { return "" }
+    root := homePath()
+    home := remoteHome(ctx,config)
+    if root == "" || home == "" { return "Could not verify the preferences directory." }
+    file := tool == "codex" ? ".codex/config.toml" : ".claude/settings.json"
+    raw := readLocal(root,file,524288)
+    selected := preferences(tool,raw.text())
+    git := gitIdentity(readLocal(root, ".gitconfig", 524288))
+    if !place(ctx,config,home,file,selected) || !place(ctx,config,home,".gitconfig",git) {
+        return "Could not copy preferences. Retry or skip this step."
+    }
+    if selected != "" || git != "" { logStep(ctx,row.text("id"),"Checked model preferences and Git identity.","") }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { contains } from "std/str"
+
+    [test]
+    func preference_export_reconstructs_safe_scalars_and_excludes_commands_and_credentials() {
+        prefs := preferences(
+            "codex",
+            "model = \"gpt-5\"\nmodel_reasoning_effort = \"high\"\napi_key=\"private\"\n[projects.\"/\"]\ntrust_level=\"trusted\"\n"
+        )
+        assertEq(prefs, "model = \"gpt-5\"\nmodel_reasoning_effort = \"high\"\n")
+        assertEq(preferences("codex", "not TOML"), "")
+
+        claudeInput := Json {
+            model: "sonnet",
+            alwaysThinkingEnabled: true,
+            env: Json { KEY: "secret" },
+            permissions: Json { allow: ["*"] },
+            hooks: [Json { command: "secret" }]
+        }.encode()
+        claude := readJson(preferences("claude-code", claudeInput))
+        assert(claude.equivalent(Json { model: "sonnet", alwaysThinkingEnabled: true }))
+
+        gitCfg := gitIdentity(
+            utf8(
+                "[user]\nname = Test User\nemail = user@example.invalid\n[alias]\nrun = secret\n[credential]\nhelper = secret\n"
+            )
+        )
+        assertContains(gitCfg, "Test User")
+        assertContains(gitCfg, "user@example.invalid")
+        assert(!contains(gitCfg, "secret"))
+    }
+}

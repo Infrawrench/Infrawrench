@@ -1,0 +1,169 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, replace, startsWith, substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { streamBase, vendorName, withQuery } from "./api"
+
+export func metricsWindowMs() number {
+    return 86400000
+}
+
+export func parseSse(body: string) Json[] {
+    normalized := replace(body, "\r\n", "\n")
+    var out: Json[] = []
+    for block in split(normalized, "\n\n") {
+        var event = "message"
+        var dataLines: string[] = []
+        for line in split(block, "\n") {
+            if startsWith(line, "event:") {
+                event = trim(substring(line, 6, len(line)))
+            } else if startsWith(line, "data:") {
+                var rest = substring(line, 5, len(line))
+                if startsWith(rest, " ") {
+                    rest = substring(rest, 1, len(rest))
+                }
+                dataLines.push(rest)
+            }
+        }
+        if dataLines.length > 0 {
+            out.push(Json { event, data: join(dataLines, "\n") })
+        }
+    }
+    return out
+}
+
+export func resolutionFor(windowMs: number) number {
+    steps := [86400000, 3600000, 300000, 60000, 10000]
+    target := windowMs / 120
+    for step in steps {
+        if step <= target { return step }
+    }
+    return 10000
+}
+
+func seriesLabel(props: Json, tsId: string) string {
+    if props.kind() != "object" { return tsId }
+    var label = props.text("sf_streamLabel")
+    if label == "" { label = props.text("sf_originatingMetric") }
+    if label == "" { label = props.text("sf_metric") }
+    var dims: string[] = []
+    for k in props.keys() {
+        if !startsWith(k, "sf_") && props.get(k).kind() == "string" && props.text(k) != "" {
+            dims.push(props.text(k))
+            if dims.length >= 3 { break }
+        }
+    }
+    base := label != "" ? label : tsId
+    if dims.length > 0 {
+        return base + " (" + join(dims, ", ") + ")"
+    }
+    return base
+}
+
+export func decodeSignalFlow(body: string) Json {
+    var meta = Json {}
+    var pointsById = Json {}
+    var order: string[] = []
+
+    for ev in parseSse(body) {
+        payload := readJson(ev.text("data"))
+        if payload.kind() != "object" { continue }
+        evName := ev.text("event")
+        evType := evName != "message"
+            ? evName
+            : (payload.text("type") != "" ? payload.text("type") : "message")
+
+        if evType == "metadata" && payload.get("tsId").kind() == "string" {
+            tid := payload.text("tsId")
+            props := payload.get("properties").kind() == "object" ? payload.get("properties") : Json {}
+            meta = meta.set(tid, props)
+        } else if evType == "data" {
+            tsVal := payload.get("logicalTimestampMs")
+            logicalTime := tsVal.kind() == "number" ? tsVal.asNum() : parseNumber(tsVal.asText())
+            if !finite(logicalTime) { continue }
+            for datum in payload.rows("data") {
+                tid := datum.text("tsId")
+                valNode := datum.get("value")
+                if tid == "" || valNode.kind() != "number" { continue }
+                if !includes(order, tid) {
+                    order.push(tid)
+                }
+                var existing = pointsById.rows(tid)
+                existing.push(Json { timestamp: logicalTime, value: valNode.asNum() })
+                pointsById = pointsById.set(tid, jsonValue(existing))
+            }
+        } else if evType == "error" {
+            var errs: string[] = []
+            for errItem in payload.rows("errors") {
+                var msg = errItem.text("message")
+                if msg == "" { msg = errItem.text("code") }
+                if msg == "" { msg = errItem.get("context").encode() }
+                if msg != "" { errs.push(msg) }
+            }
+            text := join(errs, "; ")
+            return Json {
+                ok: false,
+                status: 400,
+                error: "SignalFlow error: " + (text != "" ? text : "the program could not run")
+            }
+        }
+    }
+
+    var series: Json[] = []
+    var i = 0
+    for i < order.length && i < 20 {
+        tid := order[i]
+        series.push(Json {
+            label: seriesLabel(meta.get(tid), tid),
+            points: pointsById.rows(tid)
+        })
+        i = i + 1
+    }
+    return Json { ok: true, series }
+}
+
+export func runSignalFlow(ctx: Json, http: HttpHostServices, program: string, timeRange: Json) Json {
+    path := "/v2/signalflow/execute"
+    startMs := floor(timeRange.num("startMs"))
+    endMs := floor(timeRange.num("endMs"))
+    url := withQuery(streamBase(ctx) + path, Json {
+        start: startMs,
+        stop: endMs,
+        resolution: resolutionFor(endMs - startMs),
+        immediate: true
+    })
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url,
+        errorPath: path,
+        method: "POST",
+        headers: Json {
+            Accept: "text/event-stream",
+            "X-SF-Token": ctx.text("token")
+        },
+        body: program,
+        bodyType: "text/plain",
+        contentType: "always",
+        responseAs: "text",
+        caCert: ctx.text("caCert")
+    }, http)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: res.text("error")
+        }
+    }
+    return decodeSignalFlow(res.text("body"))
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.num("endMs") > timeRange.num("startMs") {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}

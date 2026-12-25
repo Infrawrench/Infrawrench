@@ -1,0 +1,282 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, indexOf, substring, len, startsWith, endsWith, replace } from "std/str"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func truncatedListMessage(path: string, items: number, maxPages: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    capStr := "" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + read + ")"
+    return "InfluxDB: " + path + " has more than Infrawrench reads. It stopped at " + capStr + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func regions() Json[] {
+    return [
+        Json {
+            id: "us-east-1-1",
+            label: "AWS US East (Virginia)",
+            location: "us-east-1-1.aws.cloud2.influxdata.com",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "eu-central-1-1",
+            label: "AWS EU Frankfurt",
+            location: "eu-central-1-1.aws.cloud2.influxdata.com",
+            flag: "🇩🇪"
+        },
+        Json {
+            id: "us-west-2-1",
+            label: "AWS US West (Oregon) 1",
+            location: "us-west-2-1.aws.cloud2.influxdata.com",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "us-west-2-2",
+            label: "AWS US West (Oregon) 2",
+            location: "us-west-2-2.aws.cloud2.influxdata.com",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "us-central1-1",
+            label: "GCP US Central (Iowa)",
+            location: "us-central1-1.gcp.cloud2.influxdata.com",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "westeurope-1",
+            label: "Azure West Europe (Amsterdam)",
+            location: "westeurope-1.azure.cloud2.influxdata.com",
+            flag: "🇳🇱"
+        },
+        Json {
+            id: "eastus-1",
+            label: "Azure East US (Virginia)",
+            location: "eastus-1.azure.cloud2.influxdata.com",
+            flag: "🇺🇸"
+        }
+    ]
+}
+
+export func regionLocation(region: string) string {
+    for r in regions() {
+        if r.text("id") == region {
+            return r.text("location")
+        }
+    }
+    return ""
+}
+
+export func hostFor(region: string) string {
+    loc := regionLocation(region)
+    if loc == "" { return "" }
+    return "https://" + loc
+}
+
+export func dedicatedApiBase() string {
+    return "https://console.influxdata.com/api/v0"
+}
+
+export func isUnavailableStatus(status: number) bool {
+    return status == 403 || status == 404 || status == 405 || status == 501
+}
+
+export func friendlyError(status: number, raw: string) string {
+    if status == 401 {
+        return "InfluxDB API error 401: the token was rejected. Check the token and that the region matches the one your organization is in."
+    }
+    start := indexOf(raw, "{")
+    if start >= 0 {
+        parsed := readJson(substring(raw, start, len(raw)))
+        if parsed.kind() == "object" {
+            detail := parsed.text("message") != "" ? parsed.text("message") : parsed.text("error")
+            if detail != "" {
+                return "InfluxDB API error " + status + ": " + detail
+            }
+        }
+    }
+    return raw
+}
+
+export func cloudRequest(
+    httpService: HttpHostServices,
+    host: string,
+    token: string,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    responseAs: string,
+    acceptHeader: string
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    accept := acceptHeader != "" ? acceptHeader : "application/json"
+    res := typedRestRequest(Json {
+        vendor: "InfluxDB",
+        url: host + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: accept,
+            Authorization: "Token " + token
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: responseAs != "" ? responseAs : "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return Json {
+            ok: false,
+            status,
+            error: friendlyError(status, res.text("error"))
+        }
+    }
+    return res
+}
+
+export func cloudGetAll(
+    httpService: HttpHostServices,
+    host: string,
+    token: string,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number
+) Json {
+    size := pageSize > 0 ? pageSize : 100
+    limit := maxPages > 0 ? maxPages : 100
+    var all: Json[] = []
+    var offset = 0
+    var page = 0
+    for page < limit {
+        baseQ := query.kind() == "object" ? query : Json {}
+        q := baseQ.set("offset", jsonValue(offset)).set("limit", jsonValue(size))
+        res := cloudRequest(httpService, host, token, "GET", path, q, jsonValue(null), "json", "application/json")
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), "InfluxDB", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        items := checked.rows("items")
+        for item in items {
+            all.push(item)
+        }
+        if items.length == 0 || items.length < size {
+            return Json { ok: true, items: all }
+        }
+        offset = offset + items.length
+        page = page + 1
+    }
+    return Json { ok: false, status: 0, error: truncatedListMessage(path, all.length, limit) }
+}
+
+export func dedicatedRequest(
+    httpService: HttpHostServices,
+    accountId: string,
+    clusterId: string,
+    token: string,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    baseUrl := dedicatedApiBase() + "/accounts/" + pathEncode(accountId) + "/clusters/" + pathEncode(clusterId)
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "InfluxDB",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + token
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return Json {
+            ok: false,
+            status,
+            error: friendlyError(status, res.text("error"))
+        }
+    }
+    return res
+}
+
+func splitCsvLine(line: string) string[] {
+    var out: string[] = []
+    var cur = ""
+    var quoted = false
+    n := len(line)
+    var i = 0
+    for i < n {
+        ch := substring(line, i, i + 1)
+        if quoted {
+            if ch == "\"" && i + 1 < n && substring(line, i + 1, i + 2) == "\"" {
+                cur = cur + "\""
+                i = i + 2
+                continue
+            } else if ch == "\"" {
+                quoted = false
+            } else {
+                cur = cur + ch
+            }
+        } else if ch == "\"" {
+            quoted = true
+        } else if ch == "," {
+            out.push(cur)
+            cur = ""
+        } else {
+            cur = cur + ch
+        }
+        i = i + 1
+    }
+    out.push(cur)
+    return out
+}
+
+export func parseAnnotatedCsv(text: string) Json[] {
+    var rows: Json[] = []
+    var header: string[] = []
+    var hasHeader = false
+    normalized := replace(text, "\r\n", "\n")
+    for raw in split(normalized, "\n") {
+        line := endsWith(raw, "\r") ? substring(raw, 0, len(raw) - 1) : raw
+        if trim(line) == "" {
+            hasHeader = false
+            header = []
+            continue
+        }
+        if startsWith(line, "#") {
+            continue
+        }
+        cells := splitCsvLine(line)
+        if !hasHeader {
+            header = cells
+            hasHeader = true
+            continue
+        }
+        var row = Json {}
+        var idx = 0
+        for idx < header.length {
+            col := header[idx]
+            if col != "" && col != "result" && col != "table" {
+                val := idx < cells.length ? cells[idx] : ""
+                row = row.set(col, jsonValue(val))
+            }
+            idx = idx + 1
+        }
+        rows.push(row)
+    }
+    return rows
+}

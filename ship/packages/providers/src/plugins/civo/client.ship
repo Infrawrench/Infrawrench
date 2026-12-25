@@ -1,0 +1,630 @@
+import { utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dict } from "std/collections"
+import {
+    reportUnreadListPart,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { civoGet, isAccessRefusal, regional } from "./api"
+import {
+    fetchAllRegions,
+    fallbackRegions,
+    offeringRegions,
+    regionOption
+} from "./regions"
+import {
+    mapInstance,
+    mapCluster,
+    mapDatabase,
+    listInstances,
+    listVolumes,
+    listVolumeSnapshots,
+    listInstanceSnapshots,
+    listClusters,
+    listPools,
+    listDatabases,
+    listDatabaseBackups,
+    listLoadBalancers,
+    listFirewalls,
+    listNetworks,
+    listIps,
+    listDomains,
+    listDnsRecords,
+    listObjectStores,
+    listCredentials,
+    listSshKeys,
+    listAccount
+} from "./listers"
+import { getCreateConfig as buildCreateConfig, createResource as doCreateResource } from "./create"
+import { applyUpdate } from "./update"
+import {
+    deleteResource as doDeleteResource,
+    attachResource as doAttachResource,
+    invokeAction as doInvokeAction,
+    executeCommand as doExecuteCommand
+} from "./actions"
+import { enrichDetail as doEnrichDetail } from "./enrich"
+import {
+    renderDetail as doRenderDetail,
+    renderSidebarItem as doRenderSidebarItem,
+    dashboardStats
+} from "./render"
+import { fetchQuotas as doFetchQuotas } from "./quotas"
+import {
+    loadStoreAccess,
+    listStoreObjects,
+    uploadStoreObject,
+    makeStoreFolder,
+    deleteStoreObject
+} from "./object_storage"
+import {
+    civoCiPreflight,
+    civoCiStart,
+    civoCiStatus,
+    civoCiTeardown,
+    civoCiListTagged
+} from "./ci_executor"
+
+export func connectionString(db: Json) string {
+    host := db.text("dns_entry") != "" ? db.text("dns_entry") : db.text("public_ipv4")
+    user := encodeUrlComponent(db.text("username"))
+    pass := encodeUrlComponent(db.text("password"))
+    portVal := db.get("port")
+    port := portVal.present() && portVal.kind() != "null" ? portVal.asText() : ""
+    pg := startsWith(toLower(db.text("software")), "postgres")
+    if pg {
+        return "postgresql://" + user + ":" + pass + "@" + host + ":" + port + "/postgres?sslmode=require"
+    }
+    return "mysql://" + user + ":" + pass + "@" + host + ":" + port + "/mysql"
+}
+
+func preflightProbes() Json[] {
+    return [
+        Json { id: "compute", label: "Instances, volumes and networking", path: "/instances" },
+        Json { id: "kubernetes", label: "Kubernetes", path: "/kubernetes/clusters" },
+        Json { id: "databases", label: "Databases", path: "/databases" },
+        Json { id: "dns", label: "DNS", path: "/dns" },
+        Json { id: "quota", label: "Quota and usage", path: "/quota" }
+    ]
+}
+
+export func createCivoClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    var cfg = Json { apiKey }
+    if caCert != "" { cfg = cfg.set("caCert", jsonValue(caCert)) }
+
+    var regionsCached = false
+    var cachedRegions: Json[] = []
+    storeCache := dict<Json>()
+
+    getAllRegions := () => {
+        if regionsCached {
+            return Json { ok: true, regions: cachedRegions }
+        }
+        res := fetchAllRegions(cfg, http)
+        if !res.flag("ok") {
+            regionsCached = false
+            return res
+        }
+        cachedRegions = res.rows("regions")
+        regionsCached = true
+        return Json { ok: true, regions: cachedRegions }
+    }
+
+    regionsOrKnown := () => {
+        res := getAllRegions()
+        return res.flag("ok") ? res.rows("regions") : fallbackRegions()
+    }
+
+    regionCodes := (feature: string) => {
+        res := getAllRegions()
+        if !res.flag("ok") { return res }
+        var codes: string[] = []
+        for r in offeringRegions(res.rows("regions"), feature) {
+            codes.push(r.text("code"))
+        }
+        return Json { ok: true, codes }
+    }
+
+    regionOptionsFor := (feature: string) => {
+        var out: Json[] = []
+        for r in offeringRegions(regionsOrKnown(), feature) {
+            out.push(regionOption(r))
+        }
+        return out
+    }
+
+    probeRegion := () => {
+        all := regionsOrKnown()
+        return all.length > 0 ? all[0].text("code") : ""
+    }
+
+    loadList := (typeId: string, accountId: string) => {
+        if typeId == "instance" {
+            rc := regionCodes("iaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listInstances(cfg, http, codes, accountId)
+        }
+        if typeId == "volume" {
+            rc := regionCodes("volume")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listVolumes(cfg, http, codes, accountId)
+        }
+        if typeId == "volume-snapshot" {
+            rc := regionCodes("volume")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listVolumeSnapshots(cfg, http, codes, accountId)
+        }
+        if typeId == "instance-snapshot" {
+            rc := regionCodes("iaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listInstanceSnapshots(cfg, http, codes, accountId)
+        }
+        if typeId == "kubernetes-cluster" {
+            rc := regionCodes("kubernetes")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listClusters(cfg, http, codes, accountId)
+        }
+        if typeId == "node-pool" {
+            rc := regionCodes("kubernetes")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listPools(cfg, http, codes, accountId)
+        }
+        if typeId == "database" {
+            rc := regionCodes("dbaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listDatabases(cfg, http, codes, accountId)
+        }
+        if typeId == "database-backup" {
+            rc := regionCodes("dbaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listDatabaseBackups(cfg, http, codes, accountId)
+        }
+        if typeId == "load-balancer" {
+            rc := regionCodes("loadbalancer")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listLoadBalancers(cfg, http, codes, accountId)
+        }
+        if typeId == "firewall" {
+            rc := regionCodes("iaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listFirewalls(cfg, http, codes, accountId)
+        }
+        if typeId == "network" {
+            rc := regionCodes("iaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listNetworks(cfg, http, codes, accountId)
+        }
+        if typeId == "reserved-ip" {
+            rc := regionCodes("iaas")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listIps(cfg, http, codes, accountId)
+        }
+        if typeId == "domain" {
+            return listDomains(cfg, http, accountId)
+        }
+        if typeId == "dns-record" {
+            return listDnsRecords(cfg, http, accountId)
+        }
+        if typeId == "object-store" {
+            rc := regionCodes("object_store")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listObjectStores(cfg, http, codes, accountId)
+        }
+        if typeId == "object-store-credential" {
+            rc := regionCodes("object_store")
+            if !rc.flag("ok") { return rc }
+            var codes: string[] = []
+            for c in rc.rows("codes") { codes.push(c.asText()) }
+            return listCredentials(cfg, http, codes, accountId)
+        }
+        if typeId == "ssh-key" {
+            return listSshKeys(cfg, http, accountId)
+        }
+        if typeId == "account" {
+            return listAccount(cfg, http, accountId)
+        }
+        return Json { ok: false, error: "Civo plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    loadListWithRefusalGuard := (typeId: string, accountId: string) => {
+        res := loadList(typeId, accountId)
+        if !res.flag("ok") {
+            if isAccessRefusal(res) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        return res
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        regObj := regional(resourceId)
+        region := regObj.text("region")
+        id := regObj.text("id")
+        if typeId == "instance" {
+            res := civoGet(cfg, http, "/instances/" + id, Json { region })
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapInstance(res.get("body"), region, accountId) }
+        }
+        if typeId == "kubernetes-cluster" {
+            res := civoGet(cfg, http, "/kubernetes/clusters/" + id, Json { region })
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapCluster(res.get("body"), region, accountId) }
+        }
+        if typeId == "database" {
+            res := civoGet(cfg, http, "/databases/" + id, Json { region })
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDatabase(res.get("body"), region, accountId) }
+        }
+        listRes := loadListWithRefusalGuard(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Civo plugin: " + typeId + " " + id + " not found" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := loadListWithRefusalGuard(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOne(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        regObj := regional(resourceId)
+        region := regObj.text("region")
+        id := regObj.text("id")
+
+        if typeId == "kubernetes-cluster" && (outputKey == "kubeconfig" || outputKey == "apiEndpoint") {
+            res := civoGet(cfg, http, "/kubernetes/clusters/" + id, Json { region })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            c := res.get("body")
+            return ClientReply.Ok(jsonValue(outputKey == "kubeconfig" ? c.text("kubeconfig") : c.text("api_endpoint")))
+        }
+        if typeId == "instance" && outputKey == "initialPassword" {
+            res := civoGet(cfg, http, "/instances/" + id, Json { region })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.get("body").text("initial_password")))
+        }
+        if typeId == "database" {
+            if outputKey == "connectionString" || outputKey == "host" || outputKey == "port" ||
+                outputKey == "username" || outputKey == "password" || outputKey == "database" {
+                res := civoGet(cfg, http, "/databases/" + id, Json { region })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                db := res.get("body")
+                if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(connectionString(db))) }
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(db.text("dns_entry") != "" ? db.text("dns_entry") : db.text("public_ipv4"))) }
+                if outputKey == "port" {
+                    p := db.get("port")
+                    return ClientReply.Ok(jsonValue(p.present() && p.kind() != "null" ? p.asText() : ""))
+                }
+                if outputKey == "username" { return ClientReply.Ok(jsonValue(db.text("username"))) }
+                if outputKey == "password" { return ClientReply.Ok(jsonValue(db.text("password"))) }
+                if outputKey == "database" {
+                    return ClientReply.Ok(jsonValue(startsWith(toLower(db.text("software")), "postgres") ? "postgres" : "mysql"))
+                }
+            }
+        }
+        if typeId == "object-store-credential" && (outputKey == "secretKey" || outputKey == "accessKey") {
+            res := civoGet(cfg, http, "/objectstore/credentials/" + id, Json { region })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            c := res.get("body")
+            return ClientReply.Ok(jsonValue(outputKey == "secretKey" ? c.text("secret_access_key_id") : c.text("access_key_id")))
+        }
+        if typeId == "object-store" && (outputKey == "secretKey" || outputKey == "accessKey") {
+            acc := loadStoreAccess(cfg, http, storeCache, region + "/" + id)
+            if !acc.flag("ok") { return ClientReply.Err(acc.text("error"), acc.num("status")) }
+            s3Cfg := acc.get("s3Cfg")
+            return ClientReply.Ok(jsonValue(outputKey == "secretKey" ? s3Cfg.text("secretKey") : s3Cfg.text("accessKey")))
+        }
+
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        outputs := loaded.get("item").get("resolvedOutputs")
+        val := outputs.get(outputKey)
+        if val.exists() && val.kind() != "null" {
+            return ClientReply.Ok(jsonValue(val.asText()))
+        }
+        return ClientReply.Err("Civo plugin: cannot resolve output \"" + outputKey + "\" for " + typeId, 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        return ClientReply.Ok(doEnrichDetail(cfg, http, resource))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := doRenderDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 0))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return doRenderSidebarItem(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        return ClientReply.Ok(jsonValue(dashboardStats(loaded.get("item"))))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+        res := buildCreateConfig(cfg, http, regionOptionsFor, typeId, parentStr)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+        res := doCreateResource(cfg, http, typeId, accountId, fields, parentStr)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        upRes := applyUpdate(cfg, http, typeId, resourceId, fields)
+        if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        return ClientReply.Ok(loaded.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        res := doDeleteResource(cfg, http, typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        res := doInvokeAction(cfg, http, typeId, resourceId, actionId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := doFetchQuotas(cfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("quotas"))
+    }
+
+    verifyCredentialsFn := () => {
+        region := probeRegion()
+        var checks: Json[] = []
+        for p in preflightProbes() {
+            pid := p.text("id")
+            q := (region != "" && pid != "dns" && pid != "quota") ? Json { region } : Json {}
+            res := civoGet(cfg, http, p.text("path"), q)
+            if res.flag("ok") {
+                checks.push(Json { capabilityId: pid, status: "ok" })
+            } else {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    checks.push(Json {
+                        capabilityId: pid,
+                        status: "missing",
+                        missingPermissions: [Json { id: "api-key", label: "Account API key" }],
+                        message: "Civo rejected the key. Copy a key from Profile, Security, API Keys.",
+                        helpLink: Json {
+                            label: "Open Civo security settings",
+                            url: "https://dashboard.civo.com/security"
+                        }
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: pid,
+                        status: "unknown",
+                        message: res.text("error")
+                    })
+                }
+            }
+        }
+        return ClientReply.Ok(Json { checks })
+    }
+
+    listStorageObjectsFn := (bucket: string, prefix: Json) => {
+        prefixStr := prefix.present() && prefix.kind() != "null" ? prefix.asText() : ""
+        res := listStoreObjects(cfg, http, storeCache, bucket, prefixStr)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("objects"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        res := doAttachResource(cfg, http, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        res := doExecuteCommand(cfg, http, typeId, resourceId, command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("body"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "kubernetes-cluster" || formatId != "kubeconfig" {
+            return ClientReply.Err("Civo plugin: no credential format \"" + formatId + "\" for " + typeId, 0)
+        }
+        regObj := regional(resourceId)
+        region := regObj.text("region")
+        id := regObj.text("id")
+        res := civoGet(cfg, http, "/kubernetes/clusters/" + id, Json { region })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        c := res.get("body")
+        kc := c.text("kubeconfig")
+        if kc == "" {
+            return ClientReply.Err("Civo has not issued a kubeconfig for this cluster yet; try again once it is ready.", 0)
+        }
+        cname := c.text("name") != "" ? c.text("name") : id
+        return ClientReply.Ok(Json {
+            content: kc,
+            filename: cname + "-kubeconfig.yaml",
+            mimeType: "application/yaml",
+            warning: "This file grants full administrative access to the cluster."
+        })
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+            contentType = file.text("contentType") != "" ? file.text("contentType") : file.text("type")
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        res := uploadStoreObject(cfg, http, storeCache, bucket, key, bodyBase64, contentType)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := makeStoreFolder(cfg, http, storeCache, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := deleteStoreObject(cfg, http, storeCache, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := civoCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := civoCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := civoCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := civoCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        rawRegions := args.length > 1 ? args[1] : jsonValue([])
+        var regions: string[] = []
+        for r in rawRegions.list() {
+            if r.asText() != "" { regions.push(r.asText()) }
+        }
+        res := civoCiListTagged(cfg, http, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}

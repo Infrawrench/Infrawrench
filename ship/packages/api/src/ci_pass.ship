@@ -1,0 +1,133 @@
+import { dict } from "std/collections"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { fixed, floor, max, round } from "std/math"
+import { contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { accountOwnerKey, ciConfigured, gitOwnerKey, proxyRead } from "./ci_base"
+import { admitRun } from "./ci_groups"
+import { dispatchRun, syncRun } from "./ci_runs"
+import { fireDueSchedules, refreshSchedules } from "./ci_schedules"
+import { findRow, rowsOrLog } from "./found"
+import { requestOwn } from "./outbound"
+import { planOf } from "./team"
+
+// Keeps CI moving without anybody watching, and reports what it used.
+
+const OLDEST_MS = 2937600000
+
+const checkedAt = dict<number>()
+
+func followRun(services: ApiServices, row: Json) void {
+    now := currentMillis(services)
+    id := row.text("id")
+    jobChecks := now - checkedAt.getOr(id, 0) >= 5000
+    if jobChecks { checkedAt.put(id, now) }
+    outcome := syncRun(services, row, jobChecks)
+    if outcome == "ended" || outcome == "settled" { checkedAt.remove(id) }
+}
+
+export func scheduleCi(services: ApiServices) void {
+    if !ciConfigured() { return }
+    _queued := fireDueSchedules(services)
+    refreshSchedules(services)
+}
+
+export func followCi(services: ApiServices) void {
+    if !ciConfigured() { return }
+    for row in rowsOrLog(services.db, "ci", "SELECT * FROM ci_runs WHERE status = 'pending' ORDER BY created_at LIMIT 20", []) { _went := admitRun(services, row, jsonValue(null)) }
+    var work: Task<void>[] = []
+    for row in rowsOrLog(services.db, "ci", "SELECT id FROM ci_runs WHERE status = 'queued' AND next_attempt_at <= $1 ORDER BY next_attempt_at LIMIT 20", [jsonValue(isoFromMillis(currentMillis(services)))]) { work.push(spawn dispatchRun(services, row.text("id"))) }
+    for one in work { one.result() }
+    var following: Task<void>[] = []
+    for row in rowsOrLog(services.db, "ci", "SELECT * FROM ci_runs WHERE status = 'running' ORDER BY started_at LIMIT 50", []) { following.push(spawn followRun(services, row)) }
+    for one in following { one.result() }
+}
+
+func setting(name: string) string {
+    given := envGet(name)
+    return given != null ? given : ""
+}
+
+func meter(name: string) string { return setting("INFRAWRENCH_STRIPE_CI_" + name + "_METER_EVENT") }
+
+// One use of a metered price. The same `identifier` is only ever billed once.
+export func sendMeter(services: ApiServices, event: string, identifier: string, customer: string, value: number, at: number) bool {
+    fields := [["event_name", event], ["identifier", identifier], ["timestamp", "" + floor(at / 1000)], ["payload[stripe_customer_id]", customer], ["payload[value]", fixed(value, 3)]]
+    var body = ""
+    for field in fields { body = body + (body != "" ? "&" : "") + encodeUrlComponent(field[0]) + "=" + encodeUrlComponent(field[1]) }
+    reply := requestOwn(services, "POST", "https://api.stripe.com/v1/billing/meter_events", Json { authorization: "Bearer " + setting("STRIPE_SECRET_KEY"), "content-type": "application/x-www-form-urlencoded" }, body)
+    status := reply.num("status")
+    // Stripe already has it from an earlier try.
+    if status >= 200 && status < 300 || status == 400 && contains(reply.text("body"), "resource_already_exists") { return true }
+    eprintln("Stripe did not take the meter event " + identifier + " (" + status + "); will retry")
+    return false
+}
+
+// Whom to bill: a customer id, "never", or "" when that is not known yet.
+func customerOf(services: ApiServices, orgId: string) string {
+    org := findRow(services.db, "SELECT o.id, (SELECT s.stripe_customer_id FROM subscriptions s WHERE s.organization_id = o.id LIMIT 1) AS customer FROM organizations o WHERE o.id = $1", [jsonValue(orgId)])
+    if org.problem != "" { return "" }
+    if org.row.text("id") == "" { return "never" }
+    plan := planOf(services, orgId)
+    return !plan.paid || plan.reason == "trial" || plan.reason == "complimentary" ? "never" : org.row.text("customer")
+}
+
+func reportRuns(services: ApiServices) void {
+    if setting("STRIPE_SECRET_KEY") == "" || meter("VCPU") == "" && meter("MEMORY") == "" && meter("STORAGE") == "" { return }
+    now := currentMillis(services)
+    for row in rowsOrLog(services.db, "ci", "SELECT id, organization_id, vcpu_seconds, memory_gib_seconds, finished_at FROM ci_runs WHERE usage_reported_at IS NULL AND vcpu_seconds IS NOT NULL AND finished_at IS NOT NULL ORDER BY finished_at LIMIT 50", []) {
+        ended := isoMillis(row.text("finished_at"))
+        old := now - ended > OLDEST_MS
+        if old { eprintln("[ci] run " + row.text("id") + "'s usage is older than Stripe accepts; not billed") }
+        customer := old ? "never" : customerOf(services, row.text("organization_id"))
+        var settled = customer != ""
+        if settled && customer != "never" {
+            if meter("VCPU") != "" && row.num("vcpu_seconds") > 0 { settled = sendMeter(services, meter("VCPU"), "ci-" + row.text("id") + "-vcpu", customer, row.num("vcpu_seconds"), ended) }
+            if settled && meter("MEMORY") != "" && row.num("memory_gib_seconds") > 0 { settled = sendMeter(services, meter("MEMORY"), "ci-" + row.text("id") + "-memory", customer, row.num("memory_gib_seconds"), ended) }
+        }
+        if settled { _done := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET usage_reported_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(now)), row.get("id")]) }
+    }
+}
+
+func sampleStorage(services: ApiServices) void {
+    if meter("STORAGE") == "" { return }
+    hour := jsonValue(isoFromMillis(floor(currentMillis(services) / 3600000) * 3600000))
+    var owners: Json[] = []
+    for row in rowsOrLog(services.db, "ci", "SELECT DISTINCT organization_id, account_login FROM ci_accounts", []) { owners.push(Json { org: row.text("organization_id"), key: accountOwnerKey(row.text("account_login")) }) }
+    for row in rowsOrLog(services.db, "ci", "SELECT DISTINCT organization_id, namespace FROM ci_git_repositories", []) { owners.push(Json { org: row.text("organization_id"), key: gitOwnerKey(row.text("namespace")) }) }
+    for owner in owners {
+        held := findRow(services.db, "SELECT id FROM ci_storage_samples WHERE owner_key = $1 AND hour = $2", [owner.get("key"), hour])
+        if held.problem == "" && held.row.text("id") == "" {
+            read := proxyRead(services, "GET", "/v1/storage/" + encodeUrlComponent(owner.text("key")), "")
+            if read.problem != "" { eprintln("[ci] could not sample the storage of " + owner.text("key") + ": " + read.problem) } else {
+                _kept := rowsOrLog(services.db, "ci", "INSERT INTO ci_storage_samples (id, organization_id, owner_key, hour, bytes) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", [jsonValue(uuid()), owner.get("org"), owner.get("key"), hour, jsonValue(max(0, round(read.value.num("used_bytes"))))])
+            }
+        }
+    }
+}
+
+func reportStorage(services: ApiServices) void {
+    if meter("STORAGE") == "" || setting("STRIPE_SECRET_KEY") == "" { return }
+    now := currentMillis(services)
+    for row in rowsOrLog(services.db, "ci", "SELECT id, organization_id, hour, CAST(bytes AS double precision) AS bytes FROM ci_storage_samples WHERE reported_at IS NULL ORDER BY hour LIMIT 50", []) {
+        at := isoMillis(row.text("hour"))
+        customer := now - at > OLDEST_MS || row.num("bytes") == 0 ? "never" : customerOf(services, row.text("organization_id"))
+        settled := customer == "never" || customer != "" && sendMeter(services, meter("STORAGE"), "ci-storage-" + row.text("id"), customer, row.num("bytes") / 1073741824, at)
+        if settled { _done := rowsOrLog(services.db, "ci", "UPDATE ci_storage_samples SET reported_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(now)), row.get("id")]) }
+    }
+}
+
+export func tidyCi(services: ApiServices) void {
+    if !ciConfigured() { return }
+    now := currentMillis(services)
+    _expired := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET status = 'rejected', status_reason = 'Nobody approved it within 14 days.', finished_at = $1, updated_at = $1 WHERE status = 'awaiting_approval' AND created_at <= $2", [jsonValue(isoFromMillis(now)), jsonValue(isoFromMillis(now - 1209600000))])
+    reportRuns(services)
+    sampleStorage(services)
+    reportStorage(services)
+}

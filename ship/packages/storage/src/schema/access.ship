@@ -1,0 +1,38 @@
+import { defaultNow, primaryKey, references, unique } from "std/orm"
+import { schema } from "std/sqlite"
+import { Account } from "./resources"
+
+export struct SshKey {
+    [primaryKey] id: string
+    name: string
+    encryptedKey: string
+    keyIv: string
+    [defaultNow] createdAt: string
+}
+
+[unique("host", "port")]
+export struct SshHostKey {
+    [primaryKey] id: string
+    host: string
+    port: number
+    fingerprint: string
+    [defaultNow] createdAt: string
+    [defaultNow] updatedAt: string
+}
+
+export struct SshTunnelConfig {
+    [primaryKey] id: string
+    [unique] [references(Account.id, "cascade")] accountId: string
+    sshHost: string
+    sshPort: number = 22
+    sshUser: string = "root"
+    remoteHost: string = "127.0.0.1"
+    remotePort: number
+    encryptedPrivateKey: string
+    privateKeyIv: string
+    [defaultNow] createdAt: string
+}
+
+export func accessTables() Json[] {
+    return schema<SshKey, SshHostKey, SshTunnelConfig>()
+}

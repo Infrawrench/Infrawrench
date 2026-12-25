@@ -1,0 +1,254 @@
+import { readDir } from "std/fs"
+import { includes } from "std/collections"
+import { endsWith, join } from "std/str"
+import { cloneable } from "@infrawrench/ship-agents/project"
+import { AgentContext } from "./context"
+import { folder, approved, readLocal } from "./paths"
+import { detectRuntimes, packageManagers } from "./runtimes"
+import { resolveRuntime } from "./releases"
+import { toolLabel } from "./commands/shared"
+import { projectConfig, reviewConfig } from "./projectConfig"
+
+func projectFiles(ctx: AgentContext, root: string) Json {
+    if !approved(ctx,root) { return Json { error: "Repository changed after approval." } }
+    return match readDir(root) {
+        ok(names) => inspectFiles(root, names)
+        err(_) => Json { error: "Could not inspect the selected repository." }
+    }
+}
+
+func inspectFiles(root: string, names: string[]) Json {
+    var files = Json {}
+    for name in names {
+        if endsWith(name,".gemspec") { files = files.set("gemspec",true) }
+        if endsWith(name,".php") { files = files.set("php",true) }
+        if includes(["pnpm-lock.yaml","yarn.lock","package-lock.json","bun.lock","bun.lockb","composer.lock","Gemfile.lock","go.sum"],name) {
+            files = files.set(name,true)
+        }
+        if includes([".tool-versions",".mise.toml",".nvmrc",".node-version","package.json","go.mod",".ruby-version","Gemfile",".php-version","composer.json"],name) {
+            raw := readLocal(root,name,1048576)
+            if raw.present() { files = files.set(name,raw.text()) }
+        }
+    }
+    return files
+}
+
+func folderPlan(ctx: AgentContext, path: string, tool: string, workspaceName: string) Json {
+    choice := folder(ctx,path,"")
+    if choice.text("error") != "" { return choice }
+    root := choice.text("root")
+    files := projectFiles(ctx,root)
+    if files.text("error") != "" { return files }
+    candidates := detectRuntimes(files,tool)
+    if candidates.length == 0 {
+        return Json { error: "Could not determine a supported project runtime. Add package.json/.nvmrc, composer.json/.php-version, Gemfile/.ruby-version, go.mod, or .tool-versions." }
+    }
+    var runtimes: Json[] = []
+    for item in candidates {
+        runtime := resolveRuntime(item)
+        if runtime.text("error") != "" { return runtime }
+        runtimes.push(runtime)
+    }
+    var plan = Json { source: "local-folder",workspaceName,runtimes,packageManagers: packageManagers(files),configSources: [],warnings: [] }
+    if !approved(ctx,root) { return Json { error: "Repository changed after approval." } }
+    raw := readLocal(root,".infrawrench/agent.json",262144)
+    if raw.present() {
+        checked := projectConfig(raw.text())
+        if checked.text("warning") != "" { return plan.set("warnings",[checked.text("warning")]) }
+        config := checked.get("config")
+        if !reviewConfig(ctx,config) { return Json { error: "Project resources were not approved." } }
+        plan = plan.set("repoConfig",config)
+    }
+    return plan
+}
+
+export func setupPlan(ctx: AgentContext, settings: Json, repo: string, workspaceName: string) Json {
+    surface := settings.text("surface")
+    tool := settings.text("tool")
+    label := toolLabel(tool)
+    plan := Json { source: "git-url",workspaceName,runtimes: [],packageManagers: [],configSources: [] }
+    if surface == "nibblets" {
+        return plan.set("warnings",[
+            "No repository checkout on this VM. Nibblets installs its own stack with Docker or Podman.",
+            "The server is not linked to this organization. Link it later from Nibblets' Settings → Linked apps.",
+            "Signing in to an agent CLI and Nibblets Connect are interactive; finish them from the session's Authorize terminal."
+        ])
+    }
+    if surface == "t3-code" {
+        runtime := Json { language: "node",version: "24",versionSource: "project",source: "T3 Code server engines.node (^22.16 || ^23.11 || >=24.10)",
+            reasons: ["The T3 Code server runs on Node",label + "'s CLI, which T3 Code drives, runs on Node"] }
+        warnings := ["No repository checkout on this VM. Add projects from inside T3 Code."]
+        if settings.text("t3Access") == "tailscale" {
+            warnings.push("T3 Code is reached over your tailnet (Tailscale Serve), not T3 Connect. Pairing and the " + label + " sign-in are interactive; finish them from the session's Authorize terminal.")
+        } else {
+            warnings.push("T3 Connect authorization and the " + label + " sign-in are interactive browser flows; finish them from the session's Authorize terminal.")
+        }
+        policy := settings.get("t3Policy")
+        if policy.present() { warnings.push("T3 Code is managed by " + policy.text("organization") + ": the organization's policy is installed at /etc/t3code/policy.json.") }
+        return plan.merge(Json { runtimes: [runtime],warnings })
+    }
+    if !cloneable(repo) { return folderPlan(ctx,repo,tool,workspaceName) }
+    node := Json { language: "node",version: "latest",versionSource: "latest",source: "mise latest resolver at setup time",
+        reasons: [label + " requires Node for its CLI package"] }
+    return plan.merge(Json { initialCloneUrl: repo,runtimes: [node],warnings: [
+        "Git URL sessions are cloned on the VM, so project runtime detection is deferred until the repository is available remotely."
+    ] })
+}
+
+export func planLogs(plan: Json, surface: string) string[] {
+    label := surface == "nibblets" ? "Nibblets server" : surface == "t3-code" ? "T3 Code server" : "Agent"
+    logs := [label + " session created.","Setup policy: conservative detection.","Setup plan: workspace ~/" + plan.text("workspaceName") + "."]
+    if plan.text("initialCloneUrl") != "" { logs.push("Setup plan: initial workspace pull from Git remote.") }
+    var runtimes: string[] = []
+    for item in plan.rows("runtimes") {
+        runtimes.push(item.text("language") + " " + item.text("version") + " (" + item.text("versionSource") + ")")
+    }
+    if runtimes.length > 0 { logs.push("Setup plan: runtimes " + join(runtimes,", ") + ".") }
+    var managers: string[] = []
+    for item in plan.rows("packageManagers") { managers.push(item.asText()) }
+    if managers.length > 0 { logs.push("Setup plan: package managers " + join(managers,", ") + ".") }
+    for warning in plan.rows("warnings") { logs.push("Setup plan warning: " + warning.asText()) }
+    logs.push("Provisioning VM with selected provider defaults.")
+    return logs
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { tempFolder, realPath, createFile } from "std/fs"
+    import { utf8 } from "std/bytes"
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { map } from "std/collections"
+    import { makeAgentFixture, runGit, runCmd } from "./test_fixture"
+
+    [test]
+    func local_plan_reads_only_live_approved_folder_and_asks_separately_about_resources() {
+        f := makeAgentFixture()
+        defer f.close()
+        temp := tempFolder("ship-local-plan-")
+        defer temp.close()
+
+        root := realPath(temp.path())
+        repo := root + "/demo"
+        runGit(root, ["init", "-q", repo])
+
+        assert(createFile(repo + "/.nvmrc", utf8("v22.8.1\n"), false))
+        assert(createFile(
+            repo + "/package.json",
+            utf8(Json { engines: Json { node: ">=20" }, packageManager: "pnpm@9+hash" }.encode()),
+            false
+        ))
+        assert(createFile(repo + "/pnpm-lock.yaml", utf8(""), false))
+        assert(createFile(root + "/outside", utf8("private"), false))
+        assert(runCmd(root, "/bin/ln", ["-s", root + "/outside", repo + "/.ruby-version"]).present())
+        assert(createFile(
+            repo + "/.infrawrench/agent.json",
+            utf8(Json {
+                resources: [Json {
+                    pluginId: "db",
+                    resourceTypeId: "branch",
+                    env: Json { URL: "{{outputs.url}}" }
+                }],
+                env: Json { NAME: "private value" }
+            }.encode()),
+            false
+        ))
+
+        f.accept(false)
+        ctx := f.context(true)
+        denied := setupPlan(ctx, f.defaults, repo, "demo")
+        assertContains(denied.text("error"), "canceled")
+        assert(!approved(ctx, repo))
+
+        f.accept(true)
+        accepted := setupPlan(ctx, f.defaults, repo, "demo")
+        assertEq(accepted.text("source"), "local-folder")
+        assertEq(accepted.rows("runtimes").length, 1)
+        assertEq(accepted.rows("runtimes")[0].text("language"), "node")
+        assertEq(accepted.rows("runtimes")[0].text("version"), "22.8.1")
+        assert(accepted.get("packageManagers").equivalent(jsonValue(["pnpm@9"])))
+
+        kinds := map(f.events, (item: Json) => item.get("question").text("kind"))
+        assertEq(kinds, ["folder", "folder", "resources"])
+        lastDetail := f.events[f.events.length - 1].get("question").text("detail")
+        assertContains(lastDetail, "URL")
+        assert(!contains(jsonValue(f.events).encode(), "private value"))
+
+        assert(!readLocal(repo, ".ruby-version", 256).present())
+        assert(!readLocal(repo, "../outside", 256).present())
+        assert(!readLocal(repo, ".nvmrc", 2).present())
+        assert(!contains(join(planLogs(accepted, "terminal"), "\n"), "private value"))
+
+        f.accept(false)
+        rejectedResources := setupPlan(ctx, f.defaults, repo, "demo")
+        assertContains(rejectedResources.text("error"), "not approved")
+
+        assert(runCmd(root, "/bin/mv", [repo, root + "/moved"]).present())
+        assert(runCmd(root, "/bin/mkdir", [repo]).present())
+        assert(!approved(ctx, repo))
+        movedErr := setupPlan(ctx, f.defaults, repo, "demo")
+        assertContains(movedErr.text("error"), "canceled")
+    }
+
+    [test]
+    func t3_and_nibblets_plan_without_inspecting_a_repository() {
+        f := makeAgentFixture()
+        defer f.close()
+
+        ctx := f.context(false)
+        policy := Json { schemaVersion: 1, organization: "Demo" }
+        for tool in ["codex", "claude-code"] {
+            label := tool == "claude-code" ? "Claude Code" : "Codex"
+            for t3Access in ["t3-connect", "tailscale"] {
+                plan := setupPlan(
+                    ctx,
+                    Json { surface: "t3-code", t3Access, tool, t3Policy: policy },
+                    "",
+                    "projects"
+                )
+                accessWarning := t3Access == "tailscale" ?
+                    "T3 Code is reached over your tailnet (Tailscale Serve), not T3 Connect. Pairing and the " + label + " sign-in are interactive; finish them from the session's Authorize terminal." :
+                    "T3 Connect authorization and the " + label + " sign-in are interactive browser flows; finish them from the session's Authorize terminal."
+                expected := Json {
+                    source: "git-url",
+                    workspaceName: "projects",
+                    runtimes: [Json {
+                        language: "node",
+                        version: "24",
+                        versionSource: "project",
+                        source: "T3 Code server engines.node (^22.16 || ^23.11 || >=24.10)",
+                        reasons: [
+                            "The T3 Code server runs on Node",
+                            label + "'s CLI, which T3 Code drives, runs on Node"
+                        ]
+                    }],
+                    packageManagers: [],
+                    configSources: [],
+                    warnings: [
+                        "No repository checkout on this VM. Add projects from inside T3 Code.",
+                        accessWarning,
+                        "T3 Code is managed by Demo: the organization's policy is installed at /etc/t3code/policy.json."
+                    ]
+                }
+                assert(plan.equivalent(expected))
+            }
+        }
+
+        nibPlan := setupPlan(ctx, Json { surface: "nibblets" }, "", "nibblets")
+        expectedNib := Json {
+            source: "git-url",
+            workspaceName: "nibblets",
+            runtimes: [],
+            packageManagers: [],
+            configSources: [],
+            warnings: [
+                "No repository checkout on this VM. Nibblets installs its own stack with Docker or Podman.",
+                "The server is not linked to this organization. Link it later from Nibblets' Settings → Linked apps.",
+                "Signing in to an agent CLI and Nibblets Connect are interactive; finish them from the session's Authorize terminal."
+            ]
+        }
+        assert(nibPlan.equivalent(expectedNib))
+        assertEq(f.events.length, 0)
+    }
+}

@@ -1,0 +1,160 @@
+import { encodeUrlComponent } from "std/url"
+import { systemLocale } from "std/intl"
+import { readJson, jsonField, jsonQuote, jsonSubArray, jsonSet } from "std/json"
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { loadSettingsRawJson, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import { budgetEditor } from "./budgets/editor"
+import { budgetError } from "./budgets/input"
+import { invalid } from "../records"
+import { orgRequest } from "../organization"
+import { saveWidget } from "./WidgetApi"
+import { NewBudgetModal } from "./NewBudgetModal"
+
+func options(org: string, token: string, current: string, picker: bool) string {
+    if org == "" || token == "" {
+        empty := budgetEditor("[]",current,"[]","[]",systemLocale())
+        return jsonSet(empty,"recipientsList",invalid(costsSignIn()))
+    }
+    raw := loadSettingsRawJson(org,token,"/budgets")
+    if jsonField(raw,"error") != "" { return raw }
+    if readJson(raw).kind() != "array" { return invalid(jsonField(raw,"message") == "" ? "Could not load budgets." : jsonField(raw,"message")) }
+    if picker { return budgetEditor(raw,current,"","",systemLocale()) }
+    status := loadSettingsRawJson(org,token,"/costs/status")
+    recipients := loadSettingsRawJson(org,token,"/alert-email")
+    members := jsonField(recipients,"members")
+    saved := loadSettingsRawJson(org,token,"/saved-cost-filters")
+    models := loadSettingsRawJson(org,token,"/cost-scenarios")
+    var view = budgetEditor(raw,current,members,saved,systemLocale())
+    if status != "" { view = jsonSet(view,"status",status) }
+    if recipients != "" { view = jsonSet(view,"recipientsList",recipients) }
+    if saved != "" { view = jsonSet(view,"saved",saved) }
+    if models != "" { view = jsonSet(view,"scenarios",models) }
+    return view
+}
+
+func remainingBudgets(budgets: string[], cards: DashboardCardItem[]) string[] {
+    var choices: string[] = []
+    for entry in budgets {
+        var shown = false
+        for card in cards {
+            if card.kind == "budget" && jsonField(card.config,"budgetId") == jsonField(entry,"id") { shown = true }
+        }
+        if !shown { choices.push(entry) }
+    }
+    return choices
+}
+
+func saveBudget(org: string, token: string, id: string, input: string) string {
+    problem := budgetError(input)
+    if problem != "" { return invalid(problem) }
+    if org == "" || token == "" { return invalid(costsSignIn()) }
+    path := id == "" ? "/budgets" : "/budgets/" + encodeUrlComponent(id)
+    return orgRequest(org,token,id == "" ? "POST" : "PUT",path,input)
+}
+
+export func BudgetDialog(org: string, token: string, session: string, dashboard: string, current: string,
+    picker: bool, cards: DashboardCardItem[], close: () => void, saved: () => void) {
+    var loaded = ""
+    var model = ""
+    var issue = ""
+    var busy = false
+    var request = ""
+    var created = ""
+    var pending = ""
+    if loaded != session {
+        loaded = session
+        model = ""
+        issue = ""
+        busy = false
+        request = ""
+        created = ""
+        pending = ""
+        spawn (() => {
+            data := options(org,token,current,picker)
+            if loaded == session { model = data; issue = jsonField(data,"error") }
+        })()
+    }
+    if request != "" && !busy {
+        payload := request
+        request = ""
+        id := jsonField(current,"id")
+        existing := created
+        busy = true
+        issue = ""
+        spawn (() => {
+            // Retry a failed pin without creating a second budget.
+            var budget = existing
+            if picker {
+                budget = payload
+            } else if existing == "" {
+                budget = saveBudget(org,token,id,payload)
+            }
+            if loaded != session { return }
+            problem := jsonField(budget,"error")
+            // Updates can return no content. Only creation and placement need a returned ID.
+            bid := !picker && id != "" ? id : jsonField(budget,"id")
+            if problem != "" || bid == "" {
+                busy = false
+                issue = problem == "" ? "Could not confirm the budget was saved." : problem
+                return
+            }
+            if dashboard != "" && id == "" {
+                config := "{\"version\":1,\"budgetId\":" + jsonQuote(bid) + "}"
+                problem := saveWidget(org,token,dashboard,"","budget",jsonField(payload,"name"),config)
+                if loaded != session { return }
+                if problem != "" {
+                    busy = false
+                    if !picker { created = budget; pending = payload }
+                    issue = (picker ? "" : "Budget saved. Could not add the card. ") + problem
+                    return
+                }
+            }
+            busy = false
+            saved()
+        })()
+    }
+    list := jsonSubArray(model,"existing")
+    choices := remainingBudgets(list,cards)
+    if !picker && model != "" && jsonField(model,"error") == "" && created == "" {
+        return (
+            <NewBudgetModal instance={session} initial={model} saving={busy} problem={issue}
+                accounts={jsonSubArray(jsonField(model,"status"),"accounts")} parents={jsonSubArray(model,"parents")}
+                emailOptions={jsonField(model,"recipientsList")} saved={jsonSubArray(model,"saved")}
+                scenarios={jsonSubArray(jsonField(model,"scenarios"),"models")}
+                load={(dimension: string, tag: string) => loadSettingsRawJson(org,token,"/costs/dimensions?dimension=" + encodeUrlComponent(dimension) + (tag == "" ? "" : "&tagKey=" + encodeUrlComponent(tag)))}
+                createFilter={(payload: string) => settingsApiPost(org,token,"/saved-cost-filters",payload)}
+                onClose={() => { if !busy { close() } }}
+                onSave={(payload: string) => { if !busy { request = payload } }} />
+        )
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={picker ? "Add an existing budget" : "Budget"} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-5">
+            <div class="absolute inset-0" onClick={() => { if !busy { close() } }} />
+            <div class="relative bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-full max-w-[420px] flex flex-col p-6">
+                <span role="heading" class="text-base font-semibold text-on-surface mb-1">{picker ? "Add an existing budget" : "Budget"}</span>
+                {picker ? (<span class="text-xs text-on-surface-faint whitespace-normal mb-4">Shows a card for a budget you already have. The budget itself is unchanged, and removing the card later leaves it alone.</span>) : null}
+                {issue != "" ? (<span class="text-sm text-danger whitespace-normal mb-3" role="alert">{issue}</span>) : null}
+                {model == "" ? (<span class="text-sm text-on-surface-faint" role="status">Loading budgets…</span>) : picker && choices.length == 0 && issue == "" ? (
+                    <span class="text-sm text-on-surface-faint whitespace-normal">{list.length == 0 ? "This org has no budgets yet. Create one instead." : "Every budget is already on this dashboard."}</span>
+                ) : null}
+                {picker ? (
+                    <div class="flex flex-col gap-1 max-h-80 overflow-y-auto">
+                        {choices.map((item) => (
+                            <button class="w-full text-left rounded-lg px-3 py-2 hover:bg-surface-sunken disabled:opacity-50 flex items-center justify-between gap-3" disabled={busy}
+                                onClick={() => { request = item }}>
+                                <span class="truncate text-sm text-on-surface">{jsonField(item,"name")}</span>
+                                <span class="shrink-0 text-xs text-on-surface-faint">{jsonField(item,"summary")}</span>
+                            </button>
+                        ))}
+                    </div>
+                ) : null}
+                <div class="mt-5 flex justify-end gap-2">
+                    <button class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" disabled={busy} onClick={close}>Cancel</button>
+                    {jsonField(model,"error") != "" ? (<button class="rounded-lg bg-accent px-3 py-1.5 text-sm text-on-accent" disabled={busy} onClick={() => { loaded = "" }}>Retry</button>) : null}
+                    {created != "" && pending != "" ? (<button class="rounded-lg bg-accent px-3 py-1.5 text-sm text-on-accent" disabled={busy} onClick={() => { request = pending }}>Retry adding card</button>) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

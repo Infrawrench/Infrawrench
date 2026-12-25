@@ -1,0 +1,57 @@
+import { trim, indexOf, len, substring } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+import { tService, tAddon } from "./types"
+
+export func northflankRemediationCommands(finding: Json) Json[] {
+    if finding.kind() != "object" || finding.text("kind") != "sleep-schedule" {
+        return []
+    }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+    kind := rtId == tService() ? "service" : (rtId == tAddon() ? "addon" : "")
+    if kind == "" { return [] }
+
+    extId := trim(resource.text("externalId"))
+    slash := indexOf(extId, "/")
+    if slash <= 0 || slash == len(extId) - 1 { return [] }
+    project := substring(extId, 0, slash)
+    id := substring(extId, slash + 1, len(extId))
+    target := "--projectId " + shellQuote(project) + " --" + kind + "Id " + shellQuote(id)
+
+    fields := resource.get("fields")
+    instVal := fields.kind() == "object" ? fields.get("instances") : Json {}
+    var stored = -1
+    if instVal.kind() == "number" {
+        stored = instVal.asNum()
+    } else if instVal.kind() == "string" && instVal.asText() != "" {
+        parsed := parseNumber(instVal.asText())
+        if finite(parsed) { stored = parsed }
+    }
+    isValidInt := finite(stored) && floor(stored) == stored && stored > 0
+    inputFlag := kind == "service" && isValidInt ?
+        " --input " + shellQuote((Json { instances: stored }).encode()) : ""
+
+    pauseDesc := kind == "service" ?
+        "Pause the service; it scales to zero instances and stops billing for compute." :
+        "Pause the addon; its compute stops billing while its storage is kept."
+    resumeDesc := inputFlag != "" ?
+        ("Resume it with " + stored + " instance" + (stored == 1 ? "" : "s") + ".") :
+        "Resume it."
+
+    return [
+        Json {
+            tool: "northflank",
+            command: "northflank pause " + kind + " " + target,
+            description: pauseDesc,
+            destructive: false
+        },
+        Json {
+            tool: "northflank",
+            command: "northflank resume " + kind + " " + target + inputFlag,
+            description: resumeDesc,
+            destructive: false
+        }
+    ]
+}

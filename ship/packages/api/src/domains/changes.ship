@@ -1,0 +1,190 @@
+import { HttpReply, httpJson } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { trim } from "std/str"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "../auth"
+import { isTrue } from "../team"
+import { viewOf } from "../cost_rows"
+import { costImpacts, impactBasis, impactDays, noteImpact } from "../change_impact"
+import { readChange, revertChange, revertPreview } from "../change_revert"
+import { Outcome, broken, done, findRow, findRows, refusal } from "../found"
+import { freezeRefusal } from "../freezes"
+
+// What changed about resources, what it cost, and putting it back.
+
+func orgOf(ctx: RouteContext) string { return paramOf(ctx, "orgId") }
+
+func reply(outcome: Outcome) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(200, outcome.value, Json {}) }
+
+// The whole number a query value starts with.
+func pageNumber(raw: string, fallback: number, most: number) number {
+    found := findMatches("^\\s*[+-]?[0-9]+", "", raw).list()
+    asked := found.length > 0 ? parseNumber(trim(found[0].at(0).asText())) : fallback
+    return min(max(finite(asked) && asked != 0 ? floor(asked) : fallback, 1), most)
+}
+
+func changeJson(row: Json) Json {
+    return Json {
+        id: row.text("id"), resourceId: row.text("resource_id"), accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"),
+        displayName: row.text("display_name"), changeKind: row.text("change_kind"), diff: jsonColumn(row, "diff"), origin: row.get("origin"),
+        createdAt: timeOrNull(row, "created_at"), revertedAt: timeOrNull(row, "reverted_at")
+    }
+}
+
+func listed(ctx: RouteContext) HttpReply {
+    kind := ctx.req.queryParam("kind")
+    if kind != "" && kind != "created" && kind != "updated" && kind != "deleted" { return jsonError(400, "Unknown change kind \"" + kind + "\"") }
+    var args = [jsonValue(orgOf(ctx))]
+    var where = "c.organization_id = $1"
+    add := (test: string, value: string) => {
+        args.push(jsonValue(value))
+        where = where + " AND c." + test + " $" + args.length
+    }
+    if ctx.req.queryParam("accountId") != "" { add("account_id =", ctx.req.queryParam("accountId")) }
+    if ctx.req.queryParam("resourceId") != "" { add("resource_id =", ctx.req.queryParam("resourceId")) }
+    if kind != "" { add("change_kind =", kind) }
+    for end in [["from", "created_at >="], ["to", "created_at <="]] {
+        given := ctx.req.queryParam(end[0])
+        if given == "" { continue }
+        if !finite(isoMillis(given)) { return jsonError(400, end[0] + " must be a date") }
+        add(end[1], isoFromMillis(isoMillis(given)))
+    }
+    size := pageNumber(ctx.req.queryParam("pageSize"), 50, 200)
+    skip := (pageNumber(ctx.req.queryParam("page"), 1, 1000000000) - 1) * size
+    total := findRow(ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM resource_changes c WHERE " + where, args)
+    read := findRows(ctx.db, "SELECT c.*, a.display_name AS account_name FROM resource_changes c LEFT JOIN accounts a ON a.id = c.account_id WHERE " + where + " ORDER BY c.created_at DESC, c.id DESC LIMIT " + size + " OFFSET " + skip, args)
+    if total.problem + read.problem != "" { return reply(broken("Changes", total.problem + read.problem)) }
+    var entries: Json[] = []
+    for row in read.rows { entries.push(changeJson(row).set("accountName", row.get("account_name"))) }
+    return httpJson(200, Json { entries, total: total.row.num("n") }, Json {})
+}
+
+func ofResource(ctx: RouteContext) HttpReply {
+    if ctx.req.queryParam("resourceId") == "" { return jsonError(400, "resourceId is required") }
+    read := findRows(ctx.db, "SELECT * FROM resource_changes WHERE organization_id = $1 AND resource_id = $2 ORDER BY created_at DESC, id DESC LIMIT " + pageNumber(ctx.req.queryParam("limit"), 50, 200), [jsonValue(orgOf(ctx)), jsonValue(ctx.req.queryParam("resourceId"))])
+    if read.problem != "" { return reply(broken("Changes", read.problem)) }
+    var entries: Json[] = []
+    for row in read.rows { entries.push(changeJson(row)) }
+    return httpJson(200, Json { entries }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Drift alerts
+// ---------------------------------------------------------------------------
+
+const ALERT_COLUMNS = "notify_created, notify_updated, notify_deleted, cooldown_minutes, min_changes, account_ids, last_notified_at"
+
+func alertSettings(ctx: RouteContext) Outcome {
+    read := findRow(ctx.db, "SELECT " + ALERT_COLUMNS + " FROM org_drift_alert_settings WHERE organization_id = $1", [jsonValue(orgOf(ctx))])
+    if read.problem != "" { return broken("Drift alert settings", read.problem) }
+    row := read.row
+    var none: string[] = []
+    if row.keys().length == 0 { return done(Json { notifyCreated: true, notifyUpdated: false, notifyDeleted: true, cooldownMinutes: 60, minChanges: 1, accountIds: none, lastNotifiedAt: jsonValue(null) }) }
+    return done(Json {
+        notifyCreated: isTrue(row, "notify_created"), notifyUpdated: isTrue(row, "notify_updated"), notifyDeleted: isTrue(row, "notify_deleted"), cooldownMinutes: row.num("cooldown_minutes"),
+        minChanges: row.num("min_changes"), accountIds: stringsOf(jsonColumn(row, "account_ids")), lastNotifiedAt: timeOrNull(row, "last_notified_at")
+    })
+}
+
+func wholeBetween(value: number, least: number, most: number, label: string) string {
+    if !finite(value) || floor(value) != value { return label + " must be a whole number" }
+    return value < least || value > most ? label + " must be between " + least + " and " + most : ""
+}
+
+func saveAlertSettings(ctx: RouteContext) HttpReply {
+    body := ctx.bodyJson
+    held := alertSettings(ctx)
+    if held.problem != "" { return refusal(held) }
+    var next = held.value
+    var given = 0
+    for want in [["notifyCreated", "boolean", "a boolean"], ["notifyUpdated", "boolean", "a boolean"], ["notifyDeleted", "boolean", "a boolean"], ["cooldownMinutes", "number", "a number"], ["minChanges", "number", "a number"]] {
+        value := body.get(want[0])
+        if !value.exists() { continue }
+        if value.kind() != want[1] { return jsonError(400, want[0] + " must be " + want[2]) }
+        next = next.set(want[0], value)
+        given = given + 1
+    }
+    if body.get("accountIds").exists() {
+        var texts = body.get("accountIds").kind() == "array"
+        for id in body.rows("accountIds") { if id.kind() != "string" { texts = false } }
+        if !texts { return jsonError(400, "accountIds must be an array of account ids") }
+        next = next.set("accountIds", body.get("accountIds"))
+        given = given + 1
+    }
+    if given == 0 { return jsonError(400, "No settings supplied") }
+    cooldown := wholeBetween(next.num("cooldownMinutes"), 5, 1440, "cooldownMinutes")
+    least := wholeBetween(next.num("minChanges"), 1, 1000, "minChanges")
+    if cooldown + least != "" { return jsonError(400, cooldown != "" ? cooldown : least) }
+    if next.rows("accountIds").length > 200 { return jsonError(400, "accountIds may name at most 200 accounts; leave it empty for all accounts") }
+    saved := findRow(ctx.db,
+        "INSERT INTO org_drift_alert_settings (organization_id, notify_created, notify_updated, notify_deleted, cooldown_minutes, min_changes, account_ids, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) ON CONFLICT (organization_id) DO UPDATE SET notify_created = excluded.notify_created, notify_updated = excluded.notify_updated, notify_deleted = excluded.notify_deleted, cooldown_minutes = excluded.cooldown_minutes, min_changes = excluded.min_changes, account_ids = excluded.account_ids, updated_at = excluded.updated_at RETURNING organization_id",
+        [jsonValue(orgOf(ctx)), next.get("notifyCreated"), next.get("notifyUpdated"), next.get("notifyDeleted"), next.get("cooldownMinutes"), next.get("minChanges"), jsonValue(next.get("accountIds").encode()), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+    return saved.problem != "" ? reply(broken("Drift alert settings", saved.problem)) : reply(alertSettings(ctx))
+}
+
+// ---------------------------------------------------------------------------
+// What it cost
+// ---------------------------------------------------------------------------
+
+func impacts(ctx: RouteContext) HttpReply {
+    if !hasPermission(ctx.principal, "resources:read") { return jsonError(403, "Missing permission: resources:read") }
+    ids := ctx.bodyJson.get("changeIds")
+    var texts = ids.kind() == "array"
+    for id in ids.list() { if id.kind() != "string" { texts = false } }
+    if !texts { return jsonError(400, "changeIds must be an array of change ids") }
+    if ids.list().length > 50 { return jsonError(400, "At most 50 changeIds per request") }
+    basis := impactBasis(ctx.bodyJson.get("costBasis"))
+    if basis == "" { return jsonError(400, "costBasis must be cash or amortized") }
+    out := costImpacts(ctx.services, viewOf(ctx, orgOf(ctx)), stringsOf(ids), impactDays(ctx.bodyJson.get("windowDays")), basis)
+    return out.problem != "" ? refusal(out) : httpJson(200, Json { impacts: out.value }, Json {})
+}
+
+func noted(ctx: RouteContext) HttpReply {
+    body := ctx.bodyJson
+    if body.text("subjectKind") != "change" { return jsonError(400, "subjectKind must be change") }
+    id := body.get("subjectId").kind() == "string" ? body.text("subjectId") : ""
+    if id == "" { return jsonError(400, "subjectId is required") }
+    basis := impactBasis(body.get("costBasis"))
+    if basis == "" { return jsonError(400, "costBasis must be cash or amortized") }
+    out := noteImpact(ctx.services, viewOf(ctx, orgOf(ctx)), id, impactDays(body.get("windowDays")), basis, ctx.principal.userId)
+    if out.problem == "" { recordAuditEvent(ctx.services, orgOf(ctx), ctx.principal, "cost_annotation.create", "cost_annotation", out.value.text("annotationId"), Json { subjectKind: "change", subjectId: id, source: "change-impact" }) }
+    return reply(out)
+}
+
+func reverted(ctx: RouteContext) HttpReply {
+    orgId := orgOf(ctx)
+    found := readChange(ctx.db, orgId, paramOf(ctx, "changeId"))
+    if found.problem != "" { return refusal(found) }
+    change := found.value
+    if !change.get("reverted_at").present() {
+        frozen := freezeRefusal(ctx, orgId, "resource.change_revert", "resource", change.text("resource_id"), Json { pluginId: change.text("plugin_id"), resourceTypeId: change.text("resource_type_id"), changeId: change.text("id") })
+        if frozen != null { return frozen }
+    }
+    return reply(revertChange(ctx.services, orgId, change, ctx.principal.userId, (outcome: string, fields: string[]) => {
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.change_revert", "resource", change.text("resource_id"), Json {
+            changeId: change.text("id"), pluginId: change.text("plugin_id"), resourceTypeId: change.text("resource_type_id"), fieldKeys: fields, changeRecordedAt: timeOrNull(change, "created_at"), outcome
+        })
+    }))
+}
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId" + path, auth: "org", permission, handler }
+}
+
+export func changesDomain() Domain {
+    routes := [
+        route("GET", "/changes", "resources:read", (ctx: RouteContext) => listed(ctx)),
+        route("GET", "/changes/alert-settings", "org:settings:write", (ctx: RouteContext) => reply(alertSettings(ctx))),
+        route("PUT", "/changes/alert-settings", "org:settings:write", (ctx: RouteContext) => saveAlertSettings(ctx)),
+        route("POST", "/changes/cost-impacts", "costs:read", (ctx: RouteContext) => impacts(ctx)),
+        route("GET", "/changes/resource", "resources:read", (ctx: RouteContext) => ofResource(ctx)),
+        route("GET", "/changes/:changeId/revert", "resources:write", (ctx: RouteContext) => reply(revertPreview(ctx.services, orgOf(ctx), paramOf(ctx, "changeId")))),
+        route("POST", "/changes/:changeId/revert", "resources:write", (ctx: RouteContext) => reverted(ctx)),
+        route("POST", "/cost-annotations/change-impact", "costs:write", (ctx: RouteContext) => noted(ctx))
+    ]
+    return Domain { name: "changes", routes }
+}

@@ -1,0 +1,1004 @@
+import { whyRefused } from "../credential_text"
+import { searchRoutes } from "../search"
+import { pagesRoutes } from "../external_pages"
+import { syncRoutes } from "../desktop_sync"
+import { closeAccountTunnels } from "../tunnels"
+import { preflightReport } from "../preflight"
+import { bastionChanged } from "../bastion"
+import { findRow, refusal, rowsOrLog, broken } from "../found"
+import { applyConfig, configSections, exportConfig, readConfigDocument, sectionProblem, sectionsIn } from "../org_config"
+import { Accepted, Change, Fresh, acceptCredentials, changeCredentials, editCredentials, freshCredentials, oauthSummary, startConnection, withoutSecrets } from "../provider_oauth"
+import { clientOf, hostThrough } from "../hosts"
+import { everyType, syncResources } from "../account_sync"
+import { planOf } from "../team"
+import { HttpReply, httpJson } from "std/http"
+import { sqlQuery, sqlQueryOne, sqlExec } from "std/sql"
+import { encrypt, decrypt, buildAad, uuid } from "std/crypto"
+import { Dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, contains, split, replace } from "std/str"
+import { installedPlugins, installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin, PluginClient, replyOk, replyJson, replyError } from "@infrawrench/ship-plugin-base/types"
+import { resourceColumns, exportTerraform, instanceOf } from "../terraform"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    listDomainRecords,
+    getDomainRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { isoAt, jsonColumn, recordAuditEvent, timeOrNull } from "../auth"
+
+// ============================================================================
+// Shared Helpers
+// ============================================================================
+
+func joinStrings(items: string[], sep: string) string {
+    var out = ""
+    var i = 0
+    for i < items.length {
+        if i > 0 { out = out + sep }
+        out = out + items[i]
+        i = i + 1
+    }
+    return out
+}
+
+func jsonStringArray(val: Json) string[] {
+    var out: string[] = []
+    if val.kind() != "array" { return out }
+    for item in val.list() {
+        s := trim(item.asText())
+        if s != "" && !includes(out, s) {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+func jsonArrayFromStrings(items: string[]) Json {
+    var out: Json[] = []
+    for s in items {
+        out.push(jsonValue(s))
+    }
+    return jsonValue(out)
+}
+
+func hasKey(obj: Json, key: string) bool {
+    if obj.kind() != "object" { return false }
+    return includes(obj.keys(), key)
+}
+
+func resolvePlugin(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        custom := ctx.services.plugins
+        if custom.has(pluginId) {
+            return custom.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func allPluginsCatalog(ctx: RouteContext) Dict<Plugin> {
+    catalog := installedPlugins()
+    if ctx.services.plugins != null {
+        custom := ctx.services.plugins
+        for id in custom.keys() {
+            match custom.getOr(id, null) {
+                p: Plugin => { catalog.put(id, p) },
+                _ => {},
+            }
+        }
+    }
+    return catalog
+}
+
+func validProductIds() string[] {
+    return ["infrastructure", "costs", "observability", "incidents", "security", "delivery", "automation"]
+}
+
+func isCostsOnlyProducts(productsVal: Json) bool {
+    if productsVal.kind() != "array" { return false }
+    items := jsonStringArray(productsVal)
+    return items.length == 1 && items[0] == "costs"
+}
+
+func decryptAccountCreds(ctx: RouteContext, accountId: string, row: Json) Json {
+    ct := row.text("credentials_ciphertext")
+    iv := row.text("credentials_iv")
+    if ct == "" {
+        return Json { ok: true, credentials: Json {} }
+    }
+    if ctx.services.encryptionKey == "" {
+        return Json { ok: false, error: "Server encryption key not configured" }
+    }
+    aad := buildAad("account", accountId, "credentials")
+    return match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+        ok(plain) => Json { ok: true, credentials: readJson(plain) },
+        err(_) => Json { ok: false, error: "Failed to decrypt account credentials" },
+    }
+}
+
+func checkServerCredentials(plugin: Plugin, creds: Json, ctx: RouteContext) string {
+    if plugin.validateServerCredentials != null {
+        fn := plugin.validateServerCredentials
+        ver := fn(creds, ctx.services.hostServices)
+        if !replyOk(ver) {
+            msg := replyError(ver)
+            return msg != "" ? msg : "Credentials are not permitted on this server"
+        }
+        // The usual refusal is the answer itself.
+        return replyJson(ver).kind() == "string" ? replyJson(ver).asText() : ""
+    }
+    return ""
+}
+
+// Credentials somebody submitted, with a connection's grant opened, or why
+// they cannot be used here.
+func takeCredentials(ctx: RouteContext, plugin: Plugin, submitted: Json) Accepted {
+    taken := acceptCredentials(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId, plugin.manifest, submitted)
+    problem := taken.problem != "" ? taken.problem : checkServerCredentials(plugin, taken.credentials, ctx)
+    return Accepted { credentials: taken.credentials, status: taken.status, problem }
+}
+
+func formatResourceRow(row: Json, includeAccountId: bool) Json {
+    fieldsRaw := row.text("fields_json")
+    outputsRaw := row.text("outputs_json")
+    fieldsObj := fieldsRaw != "" ? readJson(fieldsRaw) : Json {}
+    outputsObj := outputsRaw != "" ? readJson(outputsRaw) : Json {}
+    extId := row.text("external_id")
+    parentId := row.text("parent_resource_id")
+    var out = Json {
+        id: row.text("id"),
+        pluginId: row.text("plugin_id"),
+        resourceTypeId: row.text("resource_type_id"),
+        displayName: row.text("display_name"),
+        externalId: extId != "" ? jsonValue(extId) : jsonValue(null),
+        fieldsJson: fieldsObj.kind() == "object" ? fieldsObj : Json {},
+        outputsJson: outputsObj.kind() == "object" ? outputsObj : Json {},
+        parentResourceId: parentId != "" ? jsonValue(parentId) : jsonValue(null)
+    }
+    if includeAccountId {
+        out = out.set("accountId", jsonValue(row.text("account_id")))
+    }
+    return out
+}
+
+func summarizePlugin(p: Plugin) Json {
+    m := p.manifest
+    var credFields: Json[] = []
+    for f in m.rows("credentialFields") {
+        var item = Json {
+            key: f.text("key"),
+            label: f.text("label")
+        }
+        if f.text("description") != "" { item = item.set("description", f.get("description")) }
+        if f.get("placeholder").present() { item = item.set("placeholder", f.get("placeholder")) }
+        if f.get("sensitive").kind() == "boolean" { item = item.set("sensitive", f.get("sensitive")) }
+        if f.get("multiline").kind() == "boolean" { item = item.set("multiline", f.get("multiline")) }
+        if f.text("defaultValue") != "" { item = item.set("defaultValue", f.get("defaultValue")) }
+        if f.get("regions").kind() == "array" { item = item.set("regions", f.get("regions")) }
+        if f.get("optional").kind() == "boolean" { item = item.set("optional", f.get("optional")) }
+        if f.get("advanced").kind() == "boolean" { item = item.set("advanced", f.get("advanced")) }
+        if f.get("accountReference").present() { item = item.set("accountReference", f.get("accountReference")) }
+        if f.get("providerOptions").present() { item = item.set("providerOptions", f.get("providerOptions")) }
+        if f.get("helpLink").present() { item = item.set("helpLink", f.get("helpLink")) }
+        credFields.push(item)
+    }
+
+    var summary = Json {
+        id: m.text("id"),
+        displayName: m.text("displayName"),
+        logoSvg: m.text("logoSvg"),
+        credentialFields: credFields,
+        preflight: m.get("preflight").kind() == "object" ? m.get("preflight") : jsonValue(null)
+    }
+    if m.get("sshTunnel").kind() == "object" {
+        summary = summary.set("sshTunnel", m.get("sshTunnel"))
+    }
+    if m.get("jumpHost").kind() == "boolean" {
+        summary = summary.set("jumpHost", m.get("jumpHost"))
+    }
+    kvDriver := m.get("kvDriver")
+    if kvDriver.kind() == "object" && kvDriver.text("browser") != "" {
+        summary = summary.set("kvBrowser", kvDriver.get("browser"))
+    }
+    // Only when this server can run it.
+    oauth := oauthSummary(m)
+    if oauth.present() { summary = summary.set("oauth", oauth) }
+    return summary
+}
+
+func summarizeResourceType(rt: Json) Json {
+    var showcase: Json[] = []
+    for f in rt.rows("fields") {
+        if f.flag("showcase") || f.flag("showInCard") {
+            showcase.push(Json { key: f.text("key"), label: f.text("label") })
+        }
+    }
+    var out = Json {
+        id: rt.text("id"),
+        displayName: rt.text("displayName"),
+        pluralDisplayName: rt.text("pluralDisplayName") != "" ? rt.text("pluralDisplayName") : rt.text("displayName"),
+        showcase: jsonValue(showcase),
+        supportsCreate: rt.flag("supportsCreate")
+    }
+    if rt.text("iconKey") != "" { out = out.set("iconKey", rt.get("iconKey")) }
+    if rt.text("parentTypeId") != "" { out = out.set("parentTypeId", rt.get("parentTypeId")) }
+    if rt.flag("showInSidebar") { out = out.set("showInSidebar", jsonValue(true)) }
+    if rt.flag("accountRoot") { out = out.set("accountRoot", jsonValue(true)) }
+    if rt.get("attachTargets").kind() == "array" { out = out.set("attachTargets", rt.get("attachTargets")) }
+    if rt.get("sshEndpoint").present() && rt.get("sshEndpoint").kind() != "boolean" || rt.flag("sshEndpoint") {
+        out = out.set("isSshHost", jsonValue(true))
+    }
+    if rt.flag("sshTunnelAttachSource") { out = out.set("sshTunnelAttachSource", jsonValue(true)) }
+    if rt.get("lifecycle").kind() == "object" { out = out.set("schedulable", jsonValue(true)) }
+    return out
+}
+
+// ============================================================================
+// 1. Accounts & Provider OAuth Routes (15 routes)
+// ============================================================================
+
+// Why this account's resources cannot be synced, or null.
+func refuseSync(ctx: RouteContext, orgId: string, accountId: string) HttpReply | null {
+    found := findRow(ctx.db, "SELECT id, products FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)])
+    if found.problem != "" { return jsonError(500, "The account could not be read") }
+    if found.row.text("id") == "" { return jsonError(404, "Account not found") }
+    if isCostsOnlyProducts(jsonColumn(found.row, "products")) {
+        return jsonError(400, "This account is connected for Costs only, so its resources are not synced. Add another app to the connection to sync them.")
+    }
+    return null
+}
+
+// Read everything an account has from its provider into the inventory.
+func syncAccount(ctx: RouteContext, orgId: string, accountId: string) HttpReply {
+    refused := refuseSync(ctx, orgId, accountId)
+    if refused != null { return refused }
+    result := syncResources(ctx.services, orgId, accountId, [], everyType)
+    if result.problem != "" { return jsonError(result.status, result.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "account.sync", "account", accountId, Json { synced: result.resources.length })
+    var out = Json { synced: result.resources.length }
+    var incomplete: Json[] = []
+    for f in result.failed { if f.flag("incomplete") { incomplete.push(Json { resourceTypeId: f.text("typeId"), message: f.text("message") }) } }
+    if incomplete.length > 0 { out = out.set("incompleteLists", jsonValue(incomplete)) }
+    return httpJson(200, out, Json {})
+}
+
+const FREE_ACCOUNTS = 3
+
+// The apps a connection is for: null for all of them, or an `error`.
+func chosenProducts(submitted: Json) Json {
+    if !submitted.present() { return Json { products: jsonValue(null) } }
+    if submitted.kind() != "array" { return Json { error: "products must be an array of product ids or null" } }
+    chosen := jsonStringArray(submitted)
+    if chosen.length == 0 { return Json { error: "products must not be empty" } }
+    allowed := validProductIds()
+    for id in chosen {
+        if !includes(allowed, id) { return Json { error: "Unknown product id: " + id } }
+    }
+    return Json { products: jsonArrayFromStrings(chosen) }
+}
+
+// Whether a bastion belongs to the organization in the path.
+func hasBastionVm(ctx: RouteContext, id: string) bool {
+    return findRow(ctx.db, "SELECT id FROM bastion_vms WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(paramOf(ctx, "orgId"))]).row.text("id") != ""
+}
+
+func createAccount(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    pluginId := trim(body.text("pluginId"))
+    displayName := trim(body.text("displayName"))
+    if pluginId == "" || displayName == "" { return jsonError(400, "pluginId and displayName are required") }
+    submitted := body.get("credentials").kind() == "object" ? body.get("credentials") : Json {}
+    taken := match resolvePlugin(ctx, pluginId) {
+        plugin: Plugin => takeCredentials(ctx, plugin, submitted),
+        _ => Accepted { credentials: submitted, status: jsonValue(null), problem: "Unknown plugin: " + pluginId },
+    }
+    if taken.problem != "" { return jsonError(400, taken.problem) }
+    products := chosenProducts(body.get("products"))
+    if products.text("error") != "" { return jsonError(400, products.text("error")) }
+    if !planOf(ctx.services, orgId).paid {
+        count := match sqlQueryOne(ctx.db, "SELECT COUNT(*) AS cnt FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) {
+            ok(row) => row.num("cnt"),
+            err(_) => FREE_ACCOUNTS,
+        }
+        if count >= FREE_ACCOUNTS {
+            return jsonError(402, "The free plan includes " + FREE_ACCOUNTS + " connected accounts. Upgrade to Pro to add more.")
+        }
+    }
+    bastionId := body.text("bastionId")
+    if bastionId != "" && !hasBastionVm(ctx, bastionId) { return jsonError(400, "Bastion not found") }
+
+    id := uuid()
+    sealed := encrypt(taken.credentials.encode(), ctx.services.encryptionKey, buildAad("account", id, "credentials"))
+    saved := match sealed {
+        err(_) => false,
+        ok(secret) => match sqlExec(
+            ctx.db,
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv, bastion_id, products, oauth_status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)",
+            [
+                jsonValue(id), jsonValue(orgId), jsonValue(pluginId), jsonValue(displayName),
+                jsonValue(secret.ciphertext), jsonValue(secret.iv),
+                bastionId != "" ? jsonValue(bastionId) : jsonValue(null),
+                products.get("products").present() ? jsonValue(products.get("products").encode()) : jsonValue(null),
+                taken.status,
+                jsonValue(isoAt(nowUnix(ctx)))
+            ]
+        ) {
+            ok(_) => true,
+            err(_) => false,
+        },
+    }
+    if !saved { return jsonError(500, "Failed to save account") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "account.create", "account", id, Json { pluginId, displayName })
+
+    if bastionId != "" { bastionChanged(ctx.services, bastionId) }
+
+    // The account stays when its first sync fails: the caller shows why.
+    var out = Json { id }
+    if !isCostsOnlyProducts(products.get("products")) {
+        synced := syncAccount(ctx, orgId, id)
+        if synced.status() != 200 { out = out.set("syncError", Json { message: readJson(synced.bodyText()).text("error") }) }
+    }
+    return httpJson(200, out, Json {})
+}
+
+func listAccounts(ctx: RouteContext) HttpReply {
+    return match sqlQuery(
+        ctx.db,
+        "SELECT id, plugin_id, display_name, bastion_id, oauth_status, products, created_at FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL",
+        [jsonValue(paramOf(ctx, "orgId"))]
+    ) {
+        err(e) => refusal(broken("[accounts]", e.message)),
+        ok(rows) => {
+            var out: Json[] = []
+            for row in rows {
+                products := jsonColumn(row, "products")
+                out.push(Json {
+                    id: row.text("id"),
+                    pluginId: row.text("plugin_id"),
+                    displayName: row.text("display_name"),
+                    bastionId: row.text("bastion_id") != "" ? jsonValue(row.text("bastion_id")) : jsonValue(null),
+                    oauthStatus: row.text("oauth_status") != "" ? jsonValue(row.text("oauth_status")) : jsonValue(null),
+                    products: products.kind() == "array" ? products : jsonValue(null),
+                    createdAt: timeOrNull(row, "created_at")
+                })
+            }
+            return httpJson(200, jsonValue(out), Json {})
+        },
+    }
+}
+
+func accountsExtensionRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/org/:orgId/accounts", auth: "org", permission: "accounts:read", handler: (ctx: RouteContext) => listAccounts(ctx) },
+        Route { method: "POST", pattern: "/api/org/:orgId/accounts", auth: "org", permission: "accounts:write", handler: (ctx: RouteContext) => createAccount(ctx) },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/accounts/plugins",
+            auth: "org",
+            permission: "accounts:read",
+            handler: (ctx: RouteContext) => {
+                catalog := allPluginsCatalog(ctx)
+                var items: Json[] = []
+                for id in catalog.keys() {
+                    match resolvePlugin(ctx, id) {
+                        p: Plugin => { items.push(summarizePlugin(p)) },
+                        _ => {},
+                    }
+                }
+                return httpJson(200, jsonValue(items), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/accounts/plugins/:pluginId/policy-template",
+            auth: "org",
+            permission: "accounts:read",
+            handler: (ctx: RouteContext) => {
+                pluginId := paramOf(ctx, "pluginId")
+                return match resolvePlugin(ctx, pluginId) {
+                    plugin: Plugin => {
+                        preflightDecl := plugin.manifest.get("preflight")
+                        if preflightDecl.kind() != "object" || !preflightDecl.get("templateFormat").present() || plugin.policyTemplate == null {
+                            return jsonError(400, "Plugin does not provide a policy template")
+                        }
+                        var declaredIds: string[] = []
+                        for cap in preflightDecl.rows("capabilities") {
+                            cid := cap.text("id")
+                            if cid != "" { declaredIds.push(cid) }
+                        }
+                        rawCaps := trim(ctx.req.queryParam("capabilities"))
+                        var requested: string[] = []
+                        if rawCaps != "" {
+                            for part in split(rawCaps, ",") {
+                                cleaned := trim(part)
+                                if cleaned != "" && !includes(requested, cleaned) {
+                                    requested.push(cleaned)
+                                }
+                            }
+                        }
+                        var unknown: string[] = []
+                        for cid in requested {
+                            if !includes(declaredIds, cid) {
+                                unknown.push(cid)
+                            }
+                        }
+                        if unknown.length > 0 {
+                            return jsonError(400, "Unknown capability ids: " + joinStrings(unknown, ", "))
+                        }
+                        chosen := requested.length > 0 ? requested : declaredIds
+                        var capArgs: Json[] = []
+                        for cid in chosen { capArgs.push(jsonValue(cid)) }
+                        fn := plugin.policyTemplate
+                        if fn == null {
+                            return jsonError(400, "Plugin does not provide a policy template")
+                        }
+                        res := fn(capArgs)
+                        if !replyOk(res) {
+                            return jsonError(400, replyError(res))
+                        }
+                        return httpJson(200, Json { template: replyJson(res) }, Json {})
+                    },
+                    _ => jsonError(404, "Plugin not found"),
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/accounts/preflight",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                creds := ctx.bodyJson.get("credentials")
+                if pluginId == "" || creds.kind() != "object" {
+                    return jsonError(400, "pluginId and credentials are required")
+                }
+                bastionId := trim(ctx.bodyJson.text("bastionId"))
+                if bastionId != "" && !hasBastionVm(ctx, bastionId) { return jsonError(400, "Bastion not found") }
+                return match resolvePlugin(ctx, pluginId) {
+                    plugin: Plugin => {
+                        taken := takeCredentials(ctx, plugin, creds)
+                        if taken.problem != "" { return jsonError(400, taken.problem) }
+                        return match plugin.createClient(taken.credentials, hostThrough(ctx.services, "", bastionId, plugin.manifest, taken.credentials)) {
+                            client: PluginClient => httpJson(200, preflightReport(plugin, client), Json {}),
+                            _ => jsonError(400, whyRefused(plugin.manifest, taken.credentials)),
+                        }
+                    },
+                    _ => jsonError(404, "Plugin not found"),
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/accounts/credential-options",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                fieldKey := trim(ctx.bodyJson.text("fieldKey"))
+                creds := ctx.bodyJson.get("credentials")
+                if pluginId == "" || fieldKey == "" || creds.kind() != "object" {
+                    return jsonError(400, "pluginId, fieldKey and credentials are required")
+                }
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                if accountId != "" {
+                    acctRow := match sqlQueryOne(
+                        ctx.db,
+                        "SELECT id, plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                        [jsonValue(accountId), jsonValue(orgId)]
+                    ) {
+                        ok(r) => r,
+                        err(_) => Json {},
+                    }
+                    if !acctRow.present() || acctRow.text("id") == "" || acctRow.text("plugin_id") != pluginId {
+                        return jsonError(404, "Account not found")
+                    }
+                } else {
+                    bastionId := trim(ctx.bodyJson.text("bastionId"))
+                    if bastionId != "" && !hasBastionVm(ctx, bastionId) { return jsonError(400, "Bastion not found") }
+                }
+                return match resolvePlugin(ctx, pluginId) {
+                    plugin: Plugin => {
+                        var hasProviderOpts = false
+                        for f in plugin.manifest.rows("credentialFields") {
+                            if f.text("key") == fieldKey && f.get("providerOptions").kind() == "object" {
+                                hasProviderOpts = true
+                            }
+                        }
+                        if !hasProviderOpts || plugin.listCredentialOptions == null {
+                            return jsonError(400, "This field has no provider options")
+                        }
+                        taken := takeCredentials(ctx, plugin, creds)
+                        if taken.problem != "" { return jsonError(400, taken.problem) }
+                        fn := plugin.listCredentialOptions
+                        if fn == null {
+                            return jsonError(400, "This field has no provider options")
+                        }
+                        res := fn(fieldKey, taken.credentials)
+                        if !replyOk(res) {
+                            return jsonError(400, replyError(res))
+                        }
+                        opts := replyJson(res)
+                        var emptyOpts: Json[] = []
+                        return httpJson(200, Json { options: opts.kind() == "array" ? opts : jsonValue(emptyOpts) }, Json {})
+                    },
+                    _ => jsonError(404, "Plugin not found"),
+                }
+            }
+        },
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/accounts/:id",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                body := ctx.bodyJson
+                hasName := hasKey(body, "displayName")
+                hasBastion := hasKey(body, "bastionId")
+                hasProducts := hasKey(body, "products")
+                if !hasName && !hasBastion && !hasProducts {
+                    return jsonError(400, "Nothing to update")
+                }
+
+                found := findRow(ctx.db, "SELECT id, display_name, bastion_id, products FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)])
+                if found.problem != "" { return jsonError(500, "Failed to update account") }
+                existing := found.row
+                if hasName && (body.get("displayName").kind() != "string" || trim(body.text("displayName")) == "") { return jsonError(400, "displayName is required") }
+                if hasBastion && body.get("bastionId").present() && !hasBastionVm(ctx, body.text("bastionId")) { return jsonError(400, "Bastion not found") }
+                if existing.text("id") == "" { return jsonError(404, "Account not found") }
+                chosen := hasProducts ? chosenProducts(body.get("products")) : Json { products: jsonColumn(existing, "products") }
+                if chosen.text("error") != "" { return jsonError(400, chosen.text("error")) }
+                name := hasName ? body.get("displayName") : existing.get("display_name")
+                bastion := hasBastion ? (body.get("bastionId").present() ? body.get("bastionId") : jsonValue(null)) : existing.get("bastion_id")
+                products := chosen.get("products").present() ? chosen.get("products") : jsonValue(null)
+                at := jsonValue(isoAt(nowUnix(ctx)))
+                saved := findRow(
+                    ctx.db,
+                    "UPDATE accounts SET display_name = $1, bastion_id = $2, products = $3, updated_at = $4 WHERE id = $5 AND organization_id = $6 AND deleted_at IS NULL RETURNING id",
+                    [name, bastion, products.present() ? jsonValue(products.encode()) : jsonValue(null), at, jsonValue(accountId), jsonValue(orgId)]
+                )
+                if saved.problem != "" { return jsonError(500, "Failed to update account") }
+                if saved.row.text("id") == "" { return jsonError(404, "Account not found") }
+                // What the change added is due now, not when its old schedule comes round.
+                if hasProducts { _due := findRow(ctx.db, "UPDATE accounts SET next_poll_at = $1, cost_next_poll_at = $2 WHERE id = $3 RETURNING id", [at, at, jsonValue(accountId)]) }
+                if hasBastion {
+                    before := existing.text("bastion_id")
+                    after := bastion.present() ? bastion.asText() : ""
+                    if before != "" && before != after { bastionChanged(ctx.services, before) }
+                    if after != "" { bastionChanged(ctx.services, after) }
+                }
+                out := Json { displayName: name, bastionId: bastion, products }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "account.update", "account", accountId, out)
+                return httpJson(200, out.set("id", jsonValue(accountId)), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/accounts/:id",
+            auth: "org",
+            permission: "accounts:delete",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                // A connection running cloud jobs is what takes their machines down again.
+                live := findRow(ctx.db, "SELECT COUNT(*) AS n FROM ci_cloud_jobs WHERE organization_id = $1 AND account_id = $2 AND state IN ('claiming', 'starting', 'running', 'tearing_down')", [jsonValue(orgId), jsonValue(accountId)])
+                if live.problem != "" { return jsonError(500, "Could not check this connection's cloud jobs") }
+                if live.row.num("n") > 0 { return jsonError(409, "This connection has " + live.row.num("n") + " CI cloud job(s) running or being torn down. Cancel them, or wait for them to end, then delete it.") }
+                bastionId := findRow(ctx.db, "SELECT bastion_id FROM accounts WHERE id = $1 AND organization_id = $2", [jsonValue(accountId), jsonValue(orgId)]).row.text("bastion_id")
+                return match sqlExec(
+                    ctx.db,
+                    "DELETE FROM accounts WHERE id = $1 AND organization_id = $2",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    err(e) => refusal(broken("[accounts]", e.message)),
+                    ok(info) => {
+                        if info.num("rowCount") == 0 { return jsonError(404, "Account not found") }
+                        stamp := nowUnix(ctx)
+                        match sqlExec(
+                            ctx.db,
+                            "UPDATE resources SET deleted_at = $1 WHERE account_id = $2 AND organization_id = $3 AND deleted_at IS NULL",
+                            [jsonValue(isoAt(stamp)), jsonValue(accountId), jsonValue(orgId)]
+                        ) {
+                            ok(_) => {},
+                            err(_) => {},
+                        }
+                        closeAccountTunnels(accountId)
+                        if bastionId != "" { bastionChanged(ctx.services, bastionId) }
+                        recordAuditEvent(ctx.services, orgId, ctx.principal, "account.delete", "account", accountId, Json {})
+                        return httpJson(200, Json { ok: true }, Json {})
+                    },
+                }
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/accounts/:id/credentials",
+            auth: "org",
+            permission: "secrets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                row := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id, oauth_status, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => Json {},
+                }
+                if !row.present() || row.text("id") == "" {
+                    return jsonError(404, "Account not found")
+                }
+                dec := decryptAccountCreds(ctx, accountId, row)
+                if !dec.flag("ok") {
+                    return jsonError(500, dec.text("error"))
+                }
+                creds := dec.get("credentials")
+                // One whose connection is gone still shows what is stored, so
+                // that it can be connected again.
+                held := match resolvePlugin(ctx, row.text("plugin_id")) {
+                    plugin: Plugin => row.text("oauth_status") == "reconnect_required" ? Fresh { credentials: creds, problem: "", revoked: false } : freshCredentials(ctx.services, orgId, accountId, plugin.manifest, creds),
+                    _ => Fresh { credentials: creds, problem: "", revoked: false },
+                }
+                if held.problem != "" && !held.revoked { return jsonError(500, held.problem) }
+                shown := withoutSecrets(held.revoked ? creds : held.credentials)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "account.credentials.read", "account", accountId, Json {})
+                return httpJson(200, shown.kind() == "object" ? shown : Json {}, Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/accounts/:id/credentials",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                submitted := ctx.bodyJson.get("credentials")
+                if submitted.kind() != "object" {
+                    return jsonError(400, "credentials object is required")
+                }
+                existing := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id, oauth_status, bastion_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => Json {},
+                }
+                if !existing.present() || existing.text("id") == "" {
+                    return jsonError(404, "Account not found")
+                }
+                pluginId := existing.text("plugin_id")
+                known := resolvePlugin(ctx, pluginId)
+                refused := match known {
+                    plugin: Plugin => checkServerCredentials(plugin, submitted, ctx),
+                    _ => "",
+                }
+                if refused != "" { return jsonError(400, refused) }
+                var unusable = ""
+                saved := changeCredentials(ctx.services, orgId, accountId, (stored: Json) => {
+                    next := match known {
+                        plugin: Plugin => editCredentials(ctx.services, orgId, ctx.principal.userId, plugin.manifest, submitted, stored, existing.text("oauth_status")),
+                        _ => Accepted { credentials: submitted.dropKey("__oauth"), status: jsonValue(null), problem: "" },
+                    }
+                    unusable = next.problem
+                    return Change { credentials: next.credentials, save: next.problem == "", status: next.status, problem: next.problem }
+                })
+                if unusable != "" { return jsonError(400, unusable) }
+                if saved.problem != "" { return jsonError(500, "Failed to update credentials") }
+                // An edit is usually the fix for what the last pass complained
+                // about, so both passes are due now.
+                at := jsonValue(isoAt(nowUnix(ctx)))
+                due := findRow(ctx.db, "UPDATE accounts SET next_poll_at = $1, poll_failure_count = 0, cost_next_poll_at = $2, cost_poll_failure_count = 0, cost_poll_error = NULL, cost_poll_error_help_label = NULL, cost_poll_error_help_url = NULL, updated_at = $3 WHERE id = $4 AND organization_id = $5 RETURNING id", [at, at, at, jsonValue(accountId), jsonValue(orgId)])
+                if due.problem != "" { return jsonError(500, "Failed to update credentials") }
+                bastionId := existing.text("bastion_id")
+                if bastionId != "" { bastionChanged(ctx.services, bastionId) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "account.credentials.rotate", "account", accountId, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/accounts/:id/detail",
+            auth: "org",
+            permission: "accounts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                row := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id, display_name, oauth_status, products, 'active' AS status, created_at, updated_at FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => Json {},
+                }
+                if !row.present() || row.text("id") == "" {
+                    return jsonError(404, "Account not found")
+                }
+                pluginId := row.text("plugin_id")
+                oauthStatus := row.text("oauth_status") != "" ? row.get("oauth_status") : jsonValue(null)
+                products := jsonColumn(row, "products").kind() == "array" ? jsonColumn(row, "products") : jsonValue(null)
+
+                var resourceTypes: Json[] = []
+                var pluginDisplayName = ""
+                var pluginLogoSvg = ""
+                match resolvePlugin(ctx, pluginId) {
+                    plugin: Plugin => {
+                        pluginDisplayName = plugin.manifest.text("displayName")
+                        pluginLogoSvg = plugin.manifest.text("logoSvg")
+                        for rt in plugin.resourceTypes {
+                            resourceTypes.push(summarizeResourceType(rt))
+                        }
+                    },
+                    _ => {},
+                }
+                return httpJson(200, Json {
+                    account: Json {
+                        id: row.text("id"),
+                        pluginId,
+                        displayName: row.text("display_name"),
+                        oauthStatus,
+                        products
+                    },
+                    resourceTypes,
+                    pluginDisplayName,
+                    pluginLogoSvg
+                }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/accounts/:id/export-terraform",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                acct := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => Json {},
+                }
+                if !acct.present() || acct.text("id") == "" {
+                    return jsonError(404, "Account not found")
+                }
+                var held: Json[] = []
+                for row in rowsOrLog(ctx.db, "terraform", "SELECT " + resourceColumns() + " FROM resources WHERE account_id = $1 AND organization_id = $2 AND deleted_at IS NULL ORDER BY id", [jsonValue(accountId), jsonValue(orgId)]) { held.push(instanceOf(row)) }
+                return httpJson(200, exportTerraform(ctx.services, held), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/accounts/:id/preflight",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                row := match sqlQueryOne(
+                    ctx.db,
+                    "SELECT id, plugin_id, encrypted_credentials AS credentials_ciphertext, credentials_iv FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    ok(r) => r,
+                    err(_) => Json {},
+                }
+                if !row.present() || row.text("id") == "" {
+                    return jsonError(404, "Account or plugin not found")
+                }
+                return match resolvePlugin(ctx, row.text("plugin_id")) {
+                    plugin: Plugin => {
+                        dec := decryptAccountCreds(ctx, accountId, row)
+                        if !dec.flag("ok") {
+                            return jsonError(400, dec.text("error"))
+                        }
+                        held := freshCredentials(ctx.services, orgId, accountId, plugin.manifest, dec.get("credentials"))
+                        if held.problem != "" { return jsonError(400, held.problem) }
+                        return match clientOf(ctx.services, accountId, plugin, held.credentials, false) {
+                            client: PluginClient => httpJson(200, preflightReport(plugin, client), Json {}),
+                            _ => jsonError(400, whyRefused(plugin.manifest, held.credentials)),
+                        }
+                    },
+                    _ => jsonError(404, "Account or plugin not found"),
+                }
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/accounts/:id/resources",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                topLevelOnly := ctx.req.queryParam("topLevelOnly") == "true"
+
+                var excludedTypeIds: string[] = []
+                var sidebarChildTypeIds: string[] = []
+                if topLevelOnly {
+                    catalog := allPluginsCatalog(ctx)
+                    for pid in catalog.keys() {
+                        match resolvePlugin(ctx, pid) {
+                            p: Plugin => {
+                                var rootId = ""
+                                for rt in p.resourceTypes {
+                                    if rt.flag("accountRoot") && rt.text("parentTypeId") == "" {
+                                        rootId = rt.text("id")
+                                        excludedTypeIds.push(rootId)
+                                    }
+                                }
+                                for rt in p.resourceTypes {
+                                    pt := rt.text("parentTypeId")
+                                    if pt != "" && (rt.flag("showInSidebar") || (rootId != "" && pt == rootId)) {
+                                        sidebarChildTypeIds.push(rt.text("id"))
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+
+                return match sqlQuery(
+                    ctx.db,
+                    "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json, parent_resource_id, last_synced_at FROM resources WHERE account_id = $1 AND organization_id = $2 AND deleted_at IS NULL ORDER BY display_name ASC",
+                    [jsonValue(accountId), jsonValue(orgId)]
+                ) {
+                    err(e) => refusal(broken("[accounts]", e.message)),
+                    ok(rows) => {
+                        var items: Json[] = []
+                        for row in rows {
+                            formatted := formatResourceRow(row, true)
+                            if topLevelOnly {
+                                rtId := formatted.text("resourceTypeId")
+                                if includes(excludedTypeIds, rtId) { continue }
+                                hasParent := formatted.get("parentResourceId").present() && formatted.text("parentResourceId") != ""
+                                if hasParent && !includes(sidebarChildTypeIds, rtId) { continue }
+                            }
+                            items.push(formatted)
+                        }
+                        return httpJson(200, jsonValue(items), Json {})
+                    },
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/accounts/:id/sync",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                return syncAccount(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/accounts/:id/sync-type/:typeId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := paramOf(ctx, "id")
+                typeId := paramOf(ctx, "typeId")
+                refused := refuseSync(ctx, orgId, accountId)
+                if refused != null { return refused }
+                result := syncResources(ctx.services, orgId, accountId, [typeId], everyType)
+                if result.problem != "" { return jsonError(result.status, result.problem) }
+                if result.failed.length > 0 {
+                    message := result.failed[0].text("message")
+                    return jsonError(contains(toLower(message), "not found") ? 404 : 500, message != "" ? message : "Sync failed")
+                }
+                if result.read.length == 0 { return jsonError(404, "Resource type \"" + typeId + "\" not found") }
+                return httpJson(200, jsonValue(result.resources), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/provider-oauth/:pluginId/authorize",
+            auth: "org",
+            permission: "accounts:write",
+            handler: (ctx: RouteContext) => startConnection(ctx, resolvePlugin(ctx, paramOf(ctx, "pluginId")))
+        }
+    ]
+}
+
+// ============================================================================
+// 2. Managed Accounts Routes (8 routes)
+// ============================================================================
+
+// ============================================================================
+// 3. Desktop Cloud Sync Routes (3 routes)
+// ============================================================================
+
+// ============================================================================
+// 4. Search & Starred Routes (4 routes)
+// ============================================================================
+
+// ============================================================================
+// 5. Pages Routes (2 routes)
+// ============================================================================
+
+// ============================================================================
+// 6. Config as Code Routes (3 routes)
+// ============================================================================
+
+func appliedConfig(ctx: RouteContext, apply: bool) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    if !body.present() { return jsonError(400, "Expected a valid JSON body") }
+    read := readConfigDocument(body.get("document").present() ? body.get("document") : body)
+    if read.message != "" { return jsonError(400, read.message) }
+    sections := sectionsIn(read.value)
+    lacking := sectionProblem(ctx.principal.permissions, sections, apply)
+    if lacking != "" { return jsonError(403, lacking) }
+    replacing := body.text("mode") == "replace"
+    ran := applyConfig(ctx.services, orgId, ctx.principal.userId, read.value, replacing, apply)
+    if ran.problem != "" { return refusal(ran) }
+    if apply {
+        counts := ran.value.get("counts")
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "org_config.apply", "org_config", orgId, Json {
+            mode: replacing ? "replace" : "merge", sections, created: counts.num("create"), updated: counts.num("update"), deleted: counts.num("delete")
+        })
+    }
+    return httpJson(200, ran.value, Json {})
+}
+
+func exportedConfig(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    raw := ctx.req.queryParam("sections")
+    var wanted: string[] = []
+    var unknown: string[] = []
+    for part in split(raw, ",") {
+        section := trim(part)
+        if section == "" { continue }
+        if includes(configSections(), section) { wanted.push(section) } else { unknown.push(section) }
+    }
+    if unknown.length > 0 { return jsonError(400, "Unknown section(s): " + joinStrings(unknown, ", ") + ". Valid sections: " + joinStrings(configSections(), ", ") + ".") }
+    asked := raw == "" ? configSections() : wanted
+    lacking := sectionProblem(ctx.principal.permissions, asked, false)
+    if lacking != "" { return jsonError(403, lacking) }
+    name := findRow(ctx.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)]).row.text("display_name")
+    // Naming nothing means everything.
+    out := exportConfig(ctx.services, orgId, name != "" ? name : orgId, asked.length > 0 ? asked : configSections())
+    if out.problem != "" { return refusal(out) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "org_config.export", "org_config", orgId, Json { sections: asked })
+    return httpJson(200, out.value, Json {})
+}
+
+func configAsCodeRoutes() Route[] {
+    at := "/api/org/:orgId/config/"
+    return [
+        Route { method: "GET", pattern: at + "export", auth: "org", permission: "config:read", handler: exportedConfig },
+        Route { method: "POST", pattern: at + "plan", auth: "org", permission: "config:read", handler: (ctx: RouteContext) => appliedConfig(ctx, false) },
+        Route { method: "POST", pattern: at + "apply", auth: "org", permission: "config:write", handler: (ctx: RouteContext) => appliedConfig(ctx, true) }
+    ]
+}
+
+// ============================================================================
+// Domain Entry Point (35 routes)
+// ============================================================================
+
+export func wave1_accounts_syncDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, accountsExtensionRoutes())
+    routes = appendRoutes(routes, syncRoutes())
+    routes = appendRoutes(routes, searchRoutes())
+    routes = appendRoutes(routes, pagesRoutes())
+    routes = appendRoutes(routes, configAsCodeRoutes())
+    return Domain { name: "wave1_accounts_sync", routes }
+}

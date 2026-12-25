@@ -1,0 +1,77 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, toUpper, substring, len } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+import { tRedis, tVector, tSearch, tQStash, tSchedule, tQueue, tUrlGroup } from "./constants"
+
+export func upstashStatusPageUrl() string {
+    return "https://status.upstash.com"
+}
+
+func gcpRegion(raw: string) string {
+    lower := toLower(raw)
+    m := findMatches("^(.*)-(\\d+)$", "", lower).list()
+    if m.length > 0 && m[0].list().length >= 3 {
+        return m[0].list()[1].asText() + m[0].list()[2].asText()
+    }
+    return lower
+}
+
+export func mapUpstashComponent(name: string) Json {
+    n := trim(name)
+    if testPattern("^context7|^box$", "i", n) { return jsonValue(null) }
+    if testPattern("console", "i", n) {
+        return Json { services: [n], providerWide: true }
+    }
+    if testPattern("^redis (global|regional)$", "i", n) {
+        return Json { services: [n], resourceTypes: [tRedis()] }
+    }
+    if testPattern("^vector$", "i", n) {
+        return Json { services: [n], resourceTypes: [tVector()] }
+    }
+    if testPattern("^qstash$", "i", n) {
+        return Json { services: [n], resourceTypes: [tQStash(), tSchedule(), tQueue(), tUrlGroup()] }
+    }
+    if testPattern("^search$", "i", n) {
+        return Json { services: [n], resourceTypes: [tSearch()] }
+    }
+    bracket := findMatches("\\(([a-z0-9-]+)\\)\\s*$", "i", n).list()
+    if bracket.length > 0 && bracket[0].list().length >= 2 {
+        return Json {
+            services: ["Redis"],
+            regions: [toLower(bracket[0].list()[1].asText())],
+            resourceTypes: [tRedis()]
+        }
+    }
+    vec := findMatches("^(AWS|GCP) - (.+)$", "i", n).list()
+    if vec.length > 0 && vec[0].list().length >= 3 {
+        return Json {
+            services: ["Vector"],
+            regions: [toLower(vec[0].list()[2].asText())],
+            resourceTypes: [tVector()]
+        }
+    }
+    reg := findMatches("^(AWS|GCP) (.+)$", "i", n).list()
+    if reg.length > 0 && reg[0].list().length >= 3 {
+        cloud := toUpper(reg[0].list()[1].asText())
+        rawReg := reg[0].list()[2].asText()
+        region := cloud == "GCP" ? gcpRegion(rawReg) : toLower(rawReg)
+        return Json {
+            services: ["Redis"],
+            regions: [region],
+            resourceTypes: [tRedis()]
+        }
+    }
+    if testPattern("^[A-Z]{2}-[A-Z]+-\\d$", "", n) {
+        return Json {
+            services: ["QStash"],
+            regions: [toLower(n)],
+            resourceTypes: [tQStash(), tSchedule(), tQueue(), tUrlGroup()]
+        }
+    }
+    return Json { services: [n] }
+}
+
+export func parseUpstashStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, upstashStatusPageUrl(), mapUpstashComponent)
+}

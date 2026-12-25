@@ -1,0 +1,235 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { join, len, replace, substring } from "std/str"
+import { round } from "std/math"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, secondsOf, stringsOf } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { Alert, appUrl, nobodyElse, reached, routeAlert } from "./deliver"
+import { Event, publishEvent } from "./events"
+import { pageSettled } from "./paging"
+import { pageEveryone } from "./twilio"
+import { isTrue } from "./team"
+
+// What people are told when reading an account keeps failing, and when what is
+// running there changed without them.
+
+func run(services: ApiServices, what: string, sql: string, args: Json[]) {
+    match sqlExec(services.db, sql, args) {
+        ok(_) => {},
+        err(e) => { eprintln("[" + what + "] " + e.message) },
+    }
+}
+
+func short(text: string, limit: number) string { return len(text) <= limit ? text : substring(text, 0, limit - 1) + "…" }
+
+func lifecycleKey(accountId: string, typeId: string) string { return "sync:" + accountId + ":" + typeId }
+
+export func syncWorked(services: ApiServices, orgId: string, accountId: string, accountName: string, typeId: string) void {
+    args := [jsonValue(orgId), jsonValue(accountId), jsonValue(typeId)]
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    closed := rowsOrLog(services.db, "[sync] recovery", "UPDATE paging_incidents SET closed_at = $4 WHERE organization_id = $1 AND account_id = $2 AND resource_type_id = $3 AND closed_at IS NULL RETURNING id, paged_at", [args[0], args[1], args[2], now])
+    for incident in closed {
+        // One that nobody was told about was never news.
+        if secondsOf(incident, "paged_at") == 0 { continue }
+        _queued := publishEvent(services, orgId, Event {
+            kind: "account.sync.recovered", severity: "info", title: "Sync recovered: " + accountName, url: "", accountId, environment: "",
+            key: "sync:" + incident.text("id") + ":recovered", data: Json { accountId, accountName, resourceTypeId: typeId, incidentId: incident.text("id") }
+        })
+    }
+    if closed.length > 0 { pageSettled(services, orgId, lifecycleKey(accountId, typeId), "resolved") }
+    run(services, "sync", "DELETE FROM account_sync_failures WHERE organization_id = $1 AND account_id = $2 AND resource_type_id = $3", args)
+}
+
+export func syncFailed(services: ApiServices, orgId: string, accountId: string, accountName: string, typeId: string, message: string) void {
+    settings := findRow(services.db, "SELECT enabled, failure_threshold, window_minutes, cooldown_minutes FROM twilio_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    if !isTrue(settings, "enabled") { return }
+    now := currentUnixSec(services)
+    problem := short(message != "" ? message : "Unknown error", 500)
+    minutes := settings.num("window_minutes")
+    cutoff := jsonValue(isoAt(now - minutes * 60))
+    where := [jsonValue(orgId), jsonValue(accountId), jsonValue(typeId)]
+    run(services, "sync", "INSERT INTO account_sync_failures (id, organization_id, account_id, resource_type_id, error, failed_at) VALUES ($1, $2, $3, $4, $5, $6)", [jsonValue(uuid()), where[0], where[1], where[2], jsonValue(problem), jsonValue(isoAt(now))])
+    run(services, "sync", "DELETE FROM account_sync_failures WHERE organization_id = $1 AND account_id = $2 AND resource_type_id = $3 AND failed_at < $4", [where[0], where[1], where[2], cutoff])
+    count := findRow(services.db, "SELECT COUNT(*) AS n FROM account_sync_failures WHERE organization_id = $1 AND account_id = $2 AND resource_type_id = $3", where).row.num("n")
+    if count < settings.num("failure_threshold") { return }
+
+    // One open incident for each kind of resource, however many servers see it.
+    run(services, "sync", "INSERT INTO paging_incidents (id, organization_id, account_id, resource_type_id, opened_at, error) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING", [jsonValue(uuid()), where[0], where[1], where[2], jsonValue(isoAt(now)), jsonValue(problem)])
+    incident := findRow(services.db, "SELECT id, paged_at FROM paging_incidents WHERE organization_id = $1 AND account_id = $2 AND resource_type_id = $3 AND closed_at IS NULL", where).row
+    if incident.text("id") == "" { return }
+    paged := secondsOf(incident, "paged_at")
+    if paged > 0 && now - paged < settings.num("cooldown_minutes") * 60 { return }
+    said := "infrawrench: " + accountName + " (" + typeId + ") failed " + count + "× in " + minutes + " min: " + short(problem, 200)
+    phoned := pageEveryone(services, orgId, said, true)
+    // Each page is its own event, so one after the cooldown is told again.
+    _queued := publishEvent(services, orgId, Event {
+        kind: "account.sync.failing", severity: "warning", title: "Sync failure: " + accountName, url: "", accountId, environment: "",
+        key: "sync:" + incident.text("id") + ":" + isoAt(now),
+        data: Json { accountId, accountName, resourceTypeId: typeId, incidentId: incident.text("id"), error: problem, failureCount: count, windowMinutes: minutes }
+    })
+    routed := routeAlert(services, Alert {
+        orgId,
+        trigger: "syncIncidents",
+        severity: "critical",
+        title: "Sync failure: " + accountName,
+        body: said,
+        context: typeId + " · " + count + " failures in " + minutes + " min",
+        url: "",
+        pushData: Json { type: "sync_incident", orgId, accountId, resourceTypeId: typeId, incidentId: incident.text("id") },
+        facts: Json { accountId, resourceTypeId: typeId, lifecycleKey: lifecycleKey(accountId, typeId) }
+    }, nobodyElse(), "", false)
+    if phoned.succeeded > 0 || reached(routed) {
+        run(services, "sync", "UPDATE paging_incidents SET paged_at = $2 WHERE id = $1", [incident.get("id"), jsonValue(isoAt(now))])
+    } else {
+        eprintln("[sync] nobody could be told about incident " + incident.text("id") + "; trying again at the next poll")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drift
+// ---------------------------------------------------------------------------
+
+const MOST_CHANGES = 500
+const MOST_LISTED = 12
+const MOST_FIELDS = 4
+
+struct Drift {
+    title: string
+    body: string
+    accountIds: string[]
+    total: number
+    counts: Json
+}
+
+func itemLine(row: Json, withAccount: bool) string {
+    kind := row.text("change_kind")
+    name := row.text("account_name") != "" ? row.text("account_name") : row.text("account_id")
+    line := "• " + kind + " · " + row.text("resource_type_id") + " \"" + row.text("display_name") + "\"" + (withAccount ? " (" + name + ")" : "")
+    var fields: string[] = []
+    diff := Json { diff: jsonColumn(row, "diff") }
+    for change in diff.rows("diff") { fields.push(change.text("field")) }
+    if kind != "updated" || fields.length == 0 { return line }
+    var shown: string[] = []
+    for f in fields { if shown.length < MOST_FIELDS { shown.push(f) } }
+    more := fields.length - shown.length
+    return line + ": " + join(shown, ", ") + (more > 0 ? " +" + more + " more" : "")
+}
+
+func summarize(rows: Json[], since: number) Drift {
+    truncated := rows.length > MOST_CHANGES
+    var total = 0
+    var counts = Json { created: 0, updated: 0, deleted: 0 }
+    var accountIds: string[] = []
+    var accountName = ""
+    var kept: Json[] = []
+    for row in rows {
+        if total == MOST_CHANGES { break }
+        total = total + 1
+        kept.push(row)
+        kind := row.text("change_kind")
+        counts = counts.set(kind, jsonValue(counts.num(kind) + 1))
+        if !includes(accountIds, row.text("account_id")) {
+            accountIds.push(row.text("account_id"))
+            accountName = row.text("account_name")
+        }
+    }
+    said := "" + total + (truncated ? "+" : "") + " change" + (total == 1 && !truncated ? "" : "s")
+    alone := accountIds.length == 1
+    scope := alone ? (accountName != "" ? accountName : "1 account") : "" + accountIds.length + " accounts"
+    var lines = ["*" + said + "* across " + scope + " since " + substring(replace(isoAt(since), "T", " "), 0, 16) + " UTC"]
+    lines.push("" + counts.num("created") + " created · " + counts.num("updated") + " updated · " + counts.num("deleted") + " deleted")
+    var listed = 0
+    if total > 0 { lines.push("") }
+    for kind in ["created", "deleted", "updated"] {
+        for row in kept {
+            if row.text("change_kind") != kind || listed == MOST_LISTED { continue }
+            listed = listed + 1
+            lines.push(itemLine(row, !alone))
+        }
+    }
+    left := total - listed
+    if truncated { lines.push("…and more (open the change timeline for the full window)") }
+    else if left > 0 { lines.push("…and " + left + " more change" + (left == 1 ? "" : "s") + " in the change timeline") }
+    return Drift {
+        title: "Infrastructure drift: " + said + (alone && accountName != "" && !truncated ? " in " + accountName : ""),
+        body: join(lines, "\n"), accountIds, total, counts
+    }
+}
+
+func flagOr(row: Json, column: string, fallback: bool) bool { return row.get(column).present() ? isTrue(row, column) : fallback }
+
+// Tells people what changed since they were last told, at most once in each
+// cooldown. `kinds` is what this read found: created, updated or deleted.
+export func tellOfDrift(services: ApiServices, orgId: string, accountId: string, kinds: string[]) void {
+    if kinds.length == 0 { return }
+    db := services.db
+    found := findRow(db, "SELECT * FROM org_drift_alert_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if found.problem != "" {
+        eprintln("[drift] " + found.problem)
+        return
+    }
+    row := found.row
+    var wanted: string[] = []
+    if flagOr(row, "notify_created", true) { wanted.push("created") }
+    if flagOr(row, "notify_updated", false) { wanted.push("updated") }
+    if flagOr(row, "notify_deleted", true) { wanted.push("deleted") }
+    accounts := stringsOf(jsonColumn(row, "account_ids"))
+    var matters = false
+    for kind in kinds { if includes(wanted, kind) { matters = true } }
+    if !matters || (accounts.length > 0 && !includes(accounts, accountId)) { return }
+
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    cooldown := (row.get("cooldown_minutes").present() ? row.num("cooldown_minutes") : 60) * 60
+    prior := secondsOf(row, "last_notified_at")
+    claimed := findRow(
+        db,
+        "INSERT INTO org_drift_alert_settings (organization_id, last_notified_at) VALUES ($1, $2) ON CONFLICT (organization_id) DO UPDATE SET last_notified_at = excluded.last_notified_at, updated_at = excluded.last_notified_at WHERE org_drift_alert_settings.last_notified_at IS NULL OR org_drift_alert_settings.last_notified_at <= $3 RETURNING organization_id",
+        [jsonValue(orgId), stamp, jsonValue(isoAt(now - cooldown))]
+    )
+    if claimed.row.text("organization_id") == "" { return }
+
+    since := prior > 0 ? prior : now - cooldown
+    // One is always a kind asked for, so the list is never empty.
+    args := [jsonValue(orgId), jsonValue(isoAt(since))]
+    var marks: string[] = []
+    for kind in wanted {
+        args.push(jsonValue(kind))
+        marks.push("$" + args.length)
+    }
+    var changes: Json[] = []
+    for change in rowsOrLog(db, "[drift]", "SELECT c.account_id, a.display_name AS account_name, c.resource_type_id, c.display_name, c.change_kind, c.diff FROM resource_changes c LEFT JOIN accounts a ON a.id = c.account_id WHERE c.organization_id = $1 AND c.created_at > $2 AND c.change_kind IN (" + join(marks, ", ") + ") ORDER BY c.created_at DESC, c.id DESC LIMIT " + (accounts.length > 0 ? 5000 : MOST_CHANGES + 1), args) {
+        if accounts.length == 0 || includes(accounts, change.text("account_id")) { changes.push(change) }
+    }
+    least := row.num("min_changes") > 1 ? row.num("min_changes") : 1
+    var told = false
+    if changes.length >= least {
+        drift := summarize(changes, since)
+        alone := drift.accountIds.length == 1
+        var push = Json { type: "resource_drift", orgId, changeCount: drift.total, since: isoAt(since) }
+        if alone { push = push.set("accountId", jsonValue(drift.accountIds[0])) }
+        // A window nobody was told about is read again, so its size is in the key.
+        _queued := publishEvent(services, orgId, Event {
+            kind: "drift.detected", severity: "info", title: drift.title, url: appUrl(services, "/org/" + orgId + "/changes"), accountId: alone ? drift.accountIds[0] : "", environment: "",
+            key: "drift:" + isoAt(since) + ":" + drift.total, data: Json { since: isoAt(since), changeCount: drift.total, accountIds: drift.accountIds }.merge(drift.counts)
+        })
+        told = reached(routeAlert(services, Alert {
+            orgId,
+            trigger: "resourceDrift",
+            severity: "info",
+            title: drift.title,
+            body: drift.body,
+            context: "" + drift.accountIds.length + " account" + (alone ? "" : "s") + " · since " + isoAt(since),
+            url: appUrl(services, "/org/" + orgId + "/changes"),
+            pushData: push,
+            // About several accounts, it belongs to none of them.
+            facts: alone ? Json { accountId: drift.accountIds[0] } : Json {}
+        }, nobodyElse(), "", false))
+    }
+    // Nobody heard, so the next message has to cover these changes too.
+    if !told { run(services, "drift", "UPDATE org_drift_alert_settings SET last_notified_at = $3 WHERE organization_id = $1 AND last_notified_at = $2", [jsonValue(orgId), stamp, prior > 0 ? jsonValue(isoAt(prior)) : jsonValue(null)]) }
+}

@@ -1,0 +1,165 @@
+import { readJson, jsonField, jsonSet, jsonStrings, jsonSubArray } from "std/json"
+import { sleep } from "std/time"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { estimateChange } from "./estimate"
+import { ResourceInput, changeInput, inputError, resourceInputs } from "./form"
+import { createTarget, providerValues, saveProviderResource } from "./create-model"
+
+func EditField(item: ResourceInput, locked: bool, change: (value: string) => void) {
+    field := item.field
+    id := "resource-edit-" + item.key
+    label := jsonField(field,"label")
+    kind := jsonField(field,"kind")
+    required := jsonField(field,"required") == "true"
+    description := jsonField(field,"description")
+    control := "w-full px-3 py-2 text-sm bg-surface-overlay border border-border rounded-lg text-on-surface focus:border-accent-subtle"
+    return (
+        <div class="flex flex-col">
+            {kind == "boolean" ? (
+                <div class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                    <input type="checkbox" id={id} ariaLabel={label} disabled={locked} checked={item.value == "true"} onChange={(checked: bool) => { change(checked ? "true" : "false") }} />
+                    <button disabled={locked} class="text-left" onClick={() => { change(item.value == "true" ? "false" : "true") }}>{label}</button>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-1.5">
+                    <div class="flex gap-0.5 text-xs font-medium text-on-surface-secondary">
+                        <span>{label}</span>
+                        {required ? (<span class="text-danger">*</span>) : null}
+                    </div>
+                    {kind == "enum" ? (
+                        <select id={id} ariaLabel={label} disabled={locked} class={control} value={item.value} onChange={change}>
+                            {!required ? (<option value="">(none)</option>) : null}
+                            {jsonStrings(jsonField(field,"enumValues")).map((option) => (<option value={option}>{option}</option>))}
+                        </select>
+                    ) : kind == "password" ? (
+                        <input type="password" id={id} ariaLabel={label} disabled={locked} class={control} value={item.value} placeholder="Leave blank to keep current" autoComplete="new-password" onInput={change} />
+                    ) : (
+                        <input type={kind == "number" ? "number" : "text"} id={id} ariaLabel={label} disabled={locked} class={control} value={item.value} onInput={change} />
+                    )}
+                </div>
+            )}
+            {description != "" ? (<span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{description}</span>) : null}
+        </div>
+    )
+}
+
+func Projection(delta: string) {
+    var expanded = false
+    price := jsonField(delta,"price")
+    change := jsonField(delta,"change")
+    carbon := jsonField(delta,"carbon")
+    if change == "" && carbon == "" { return <div /> }
+    return (
+        <div class="flex flex-col gap-3 mb-3">
+            {change != "" ? (
+                <div class="rounded-lg border border-success/30 bg-success/10 px-3 py-2 flex flex-col gap-2">
+                    <button ariaExpanded={expanded} class="text-xs font-medium text-success flex items-center gap-1" onClick={() => { expanded = !expanded }}>
+                        <icon name={expanded ? "chevron-down" : "chevron-right"} class="size-3" />{change}
+                    </button>
+                    {expanded ? (
+                        <div class="flex flex-col gap-1 border-t border-success/20 pt-2 text-xs">
+                            {jsonSubArray(price,"items").map((item) => (
+                                <div class="flex justify-between gap-2">
+                                    <span>{jsonField(item,"label")}</span><span>{jsonField(item,"price")}</span>
+                                </div>
+                            ))}
+                            <div class="flex justify-between gap-2 font-medium"><span>{jsonField(price,"partial") == "true" ? "At least" : "Total"}</span><span>{jsonField(price,"label")}</span></div>
+                            {jsonStrings(jsonField(price,"notes")).map((note) => (<span class="text-on-surface-faint whitespace-normal">{note}</span>))}
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            {carbon != "" ? (<span class="text-xs text-on-surface-tertiary" title="Estimated, not measured">{"Estimated carbon: " + carbon}</span>) : null}
+        </div>
+    )
+}
+
+export func EditResourceDialog(org: string, token: string, instance: string, target: string, allowed: bool, changeBusy: (busy: bool) => void, finish: (result: string) => void) {
+    var current = ""
+    var inputs: ResourceInput[] = []
+    var baseline = ""
+    var sampled = ""
+    var projection = ""
+    var revision = 0
+    var saving = false
+    var issue = ""
+    title := "Edit " + jsonField(target,"typeName")
+    identity := setText(createTarget(target),"resourceId",jsonField(target,"resourceId"))
+    if current != instance {
+        current = instance
+        inputs = resourceInputs(jsonSubArray(target,"schema"),jsonField(target,"values"))
+        saving = false
+        issue = allowed ? "" : "You need permission to edit resources in this organization."
+        baseline = ""
+        sampled = "{}"
+        projection = ""
+        revision = revision + 1
+        if allowed && org != "" {
+            spawn (() => {
+                response := orgRequest(org,token,"POST","/resources/cost-estimate",identity)
+                if current == instance { baseline = response }
+            })()
+        }
+    }
+    preview := providerValues(inputs,true,true)
+    if baseline != "" && preview != sampled {
+        sampled = preview
+        revision = revision + 1
+        projection = ""
+        if preview != "{}" {
+            ticket := revision
+            data := jsonSet(identity,"fields",preview)
+            spawn (() => {
+                sleep(220)
+                if current != instance || ticket != revision { return }
+                after := orgRequest(org,token,"POST","/resources/cost-estimate",data)
+                if current != instance || ticket != revision { return }
+                delta := estimateChange(readJson(baseline),readJson(after)).encode()
+                if current == instance && ticket == revision { projection = delta }
+            })()
+        }
+    }
+    problem := inputError(inputs)
+    disabled := !allowed || saving || providerValues(inputs,false,true) == "{}" || problem != ""
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { inputs = []; finish("") } }} />
+            <div class="bg-surface-raised border border-border-strong rounded-xl shadow-2xl flex flex-col w-[520px] max-w-96/100 max-h-72/100 text-on-surface">
+                <div class="flex items-center justify-between px-6 py-4 border-b border-border shrink-0">
+                    <h2 class="text-base font-semibold">{title}</h2>
+                    <button disabled={saving} ariaLabel="Close" class="text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { inputs = []; finish("") }}><icon name="x" class="size-[18px]" /></button>
+                </div>
+                <div class="overflow-y-auto flex flex-col gap-5 px-6 py-5">
+                    {inputs.length == 0 ? (<span class="text-sm text-on-surface-muted">This resource has no editable fields.</span>) : null}
+                    {inputs.map((item) => (
+                        <EditField item={item} locked={saving || !allowed} change={(value: string) => { inputs = changeInput(inputs,item.key,value); issue = "" }} />
+                    ))}
+                </div>
+                <div class="px-6 py-4 border-t border-border shrink-0 flex flex-col">
+                    <Projection delta={projection} />
+                    {issue != "" ? (<span role="alert" class="mb-3 rounded bg-danger/10 px-3 py-2 text-xs text-danger whitespace-normal">{issue}</span>) : null}
+                    <div class="flex gap-3">
+                        <button disabled={saving} class="flex-1 px-4 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary bg-surface-overlay hover:bg-surface-sunken rounded-lg" onClick={() => { inputs = []; finish("") }}>Cancel</button>
+                        <button disabled={disabled} title={problem} class="flex-1 px-4 py-2 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50 rounded-lg"
+                            onClick={() => {
+                                if saving || disabled || !allowed { return }
+                                saving = true
+                                issue = ""
+                                changeBusy(true)
+                                values := providerValues(inputs,false,true)
+                                spawn (() => {
+                                    result := saveProviderResource(org,token,target,values)
+                                    if current != instance { return }
+                                    saving = false
+                                    changeBusy(false)
+                                    issue = jsonField(result,"error")
+                                    if issue == "" { inputs = []; finish(result) }
+                                })()
+                            }}>{saving ? "Saving..." : "Save changes"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

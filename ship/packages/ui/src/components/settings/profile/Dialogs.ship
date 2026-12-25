@@ -1,0 +1,72 @@
+import { len } from "std/str"
+import { digits, safeEnrollmentImage } from "./model"
+
+export func EnrollDialog(enrollment: Json, busy: bool, problem: string, dismiss: () => void, submit: (value: string) => void) {
+    var code = ""
+    image := safeEnrollmentImage(enrollment.text("qrCode"))
+    enabled := !busy && len(code) == 6 && !enrollment.flag("expired")
+    return (
+        <div role="dialog" ariaModal ariaLabel="Add authenticator app" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { dismiss() }} />
+            <div class="relative w-full max-w-md flex flex-col rounded-xl border border-border-strong bg-surface-raised shadow-2xl">
+                <div class="flex items-center justify-between px-5 py-4 border-b border-border">
+                    <h2 class="text-sm font-semibold text-on-surface-secondary">Add authenticator app</h2>
+                    <button disabled={busy} class="text-on-surface-faint hover:text-on-surface-tertiary text-lg" ariaLabel="Close" onClick={() => { dismiss() }}>×</button>
+                </div>
+                <div class="flex flex-col p-5 gap-4">
+                    {enrollment.text("factorId") == "" ? (
+                        <span class="text-sm text-on-surface-muted whitespace-normal">{problem != "" ? problem : "Preparing your authenticator setup…"}</span>
+                    ) : (
+                        <div class="flex flex-col gap-4">
+                            <span class="text-xs text-on-surface-muted whitespace-normal">Scan this code with your authenticator app, then enter the six-digit code it shows.</span>
+                            {image != "" ? (
+                                <div class="flex w-40 h-40 self-center bg-white rounded-lg p-2">
+                                    <img src={image} alt="Two-factor enrolment QR code" class="w-full h-full" />
+                                </div>
+                            ) : null}
+                            {enrollment.text("secret") != "" ? (
+                                <div class="flex flex-col gap-1">
+                                    <label for="totp-key" class="text-xs text-on-surface-tertiary">Or enter this key manually</label>
+                                    <input id="totp-key" ariaLabel="Or enter this key manually" readOnly value={enrollment.text("secret")}
+                                        class="w-full bg-surface-overlay rounded-lg border border-border-strong px-3 py-2 font-mono text-xs text-on-surface-secondary" />
+                                </div>
+                            ) : null}
+                            <div class="flex flex-col gap-1">
+                                <label for="totp-code" class="text-xs text-on-surface-tertiary">Six-digit code</label>
+                                <input id="totp-code" ariaLabel="Six-digit code" autoFocus inputMode="numeric" autoComplete="one-time-code"
+                                    value={code} placeholder="123456" class="w-full bg-surface-overlay rounded-lg border border-border-strong px-3 py-2 font-mono text-sm text-on-surface-secondary tracking-widest"
+                                    onInput={(value) => { code = digits(value) }} onSubmit={() => { if enabled { submit(code) } }} />
+                            </div>
+                            {problem != "" ? <span class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                            <button disabled={!enabled} class={enabled ? "w-full justify-center px-3 py-1.5 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover rounded-lg" : "w-full justify-center px-3 py-1.5 text-sm font-medium text-on-accent bg-accent/50 rounded-lg"}
+                                onClick={() => { if enabled { submit(code) } }}>{busy ? "Verifying…" : "Turn on two-factor"}</button>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func DeleteDialog(email: string, busy: bool, problem: string, dismiss: () => void, submit: (value: string) => void) {
+    var typed = ""
+    matches := !busy && email != "" && typed == email
+    return (
+        <div role="dialog" ariaModal ariaLabel="Delete account" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { dismiss() }} />
+            <div class="relative w-[420px] p-6 flex flex-col rounded-xl border border-border-strong bg-surface-raised shadow-2xl">
+                <h2 class="text-sm font-semibold text-on-surface mb-1">Delete account</h2>
+                <span class="text-xs text-on-surface-tertiary mb-4 whitespace-normal">This action cannot be undone. To confirm, type {email} below.</span>
+                <input id="confirm-delete-input" autoFocus ariaLabel={"Type " + email + " to confirm"} placeholder={email} value={typed}
+                    class="w-full px-3 py-2 text-sm bg-surface-overlay border border-border-strong rounded-lg text-on-surface"
+                    onInput={(value) => { typed = value }} onSubmit={() => { if matches { submit(typed) } }} />
+                {problem != "" ? <span class="mt-2 text-xs text-danger whitespace-normal">{problem}</span> : null}
+                <div class="flex justify-end gap-2 mt-4">
+                    <button disabled={busy} class="px-3 py-1.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary rounded-lg" onClick={() => { dismiss() }}>Cancel</button>
+                    <button disabled={!matches} class="px-3 py-1.5 text-xs bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white rounded-lg"
+                        onClick={() => { if matches { submit(typed) } }}>{busy ? "Deleting…" : "Delete account"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,583 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { fixed } from "std/math"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { enc, fieldItems, parseJsonField, pluginAction } from "./kit"
+
+export func enrichReleasesKey() string { return "__releases" }
+export func enrichSizesKey() string { return "__sizes" }
+export func enrichPlansKey() string { return "__plans" }
+export func enrichCouplingsKey() string { return "__couplings" }
+export func enrichReviewConfigKey() string { return "__reviewConfig" }
+export func enrichMembersKey() string { return "__members" }
+export func enrichFormationKey() string { return "__formation" }
+
+export func resourceStatus(resource: Json) string {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    statusText := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+
+    if typeId == "app" {
+        return fields.flag("maintenance") ? "degraded" : "healthy"
+    }
+    if typeId == "formation" {
+        return fields.flag("running") ? "healthy" : "info"
+    }
+    if typeId == "dyno" {
+        if statusText == "up" || statusText == "idle" { return "healthy" }
+        if statusText == "starting" { return "provisioning" }
+        if statusText == "crashed" { return "error" }
+        return "degraded"
+    }
+    if typeId == "release" {
+        if statusText == "succeeded" { return fields.flag("current") ? "healthy" : "info" }
+        if statusText == "pending" { return "provisioning" }
+        if statusText == "failed" { return "error" }
+        return "info"
+    }
+    if typeId == "add-on" {
+        if statusText == "provisioned" { return "healthy" }
+        if statusText == "provisioning" { return "provisioning" }
+        return "degraded"
+    }
+    if typeId == "domain" {
+        acm := fields.text("acmStatus")
+        if acm == "failed" { return "error" }
+        if statusText == "succeeded" || statusText == "none" || acm == "cert issued" { return "healthy" }
+        return "provisioning"
+    }
+    if typeId == "review-app" {
+        if statusText == "created" { return "healthy" }
+        if statusText == "errored" { return "error" }
+        if statusText == "deleted" || statusText == "deleting" { return "degraded" }
+        return "provisioning"
+    }
+    if typeId == "space" {
+        return statusText == "allocated" ? "healthy" : "provisioning"
+    }
+    return "info"
+}
+
+func promptAction(label: string, command: string, description: string, fields: Json[], submitLabel: string, danger: bool) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title: label,
+        description,
+        fields,
+        submitLabel
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func appActions(fields: Json) Json[] {
+    sizes := parseJsonField(fields.get(enrichSizesKey()), jsonValue([])).list()
+    allReleases := parseJsonField(fields.get(enrichReleasesKey()), jsonValue([])).list()
+    var rollbackReleases: Json[] = []
+    for rel in allReleases {
+        if rel.flag("eligible_for_rollback") && !rel.flag("current") {
+            rollbackReleases.push(rel)
+        }
+    }
+
+    var dynoFields: Json[] = [
+        Json {
+            key: "command",
+            label: "Command",
+            kind: "text",
+            required: true,
+            placeholder: "rake db:migrate"
+        }
+    ]
+    if sizes.length > 0 {
+        var sizeOpts: Json[] = [Json { id: "", label: "Default for the app" }]
+        for sz in sizes {
+            sname := sz.text("name")
+            sizeOpts.push(Json { id: sname, label: sname })
+        }
+        dynoFields.push(Json {
+            key: "size",
+            label: "Dyno size",
+            kind: "select",
+            required: false,
+            defaultValue: "",
+            options: sizeOpts
+        })
+    }
+
+    var actions: Json[] = [
+        pluginAction("Restart All Dynos", "restart-all", Json {
+            confirm: "Restart every dyno of this app?",
+            success: "Restart requested."
+        }),
+        promptAction(
+            "Run One-Off Dyno",
+            "runDyno",
+            "Runs a command in a detached one-off dyno with the app's config. Its output goes to the app's logs.",
+            dynoFields,
+            "Run",
+            false
+        ),
+        pluginAction("Clear Build Cache", "clear-cache", Json {
+            confirm: "Clear the build cache? The next build starts from scratch.",
+            success: "Build cache cleared."
+        })
+    ]
+
+    if rollbackReleases.length > 0 {
+        var relOpts: Json[] = []
+        for rel in rollbackReleases {
+            var opt = Json {
+                id: rel.text("id"),
+                label: "v" + rel.num("version")
+            }
+            if rel.text("description") != "" {
+                opt = opt.set("description", jsonValue(rel.text("description")))
+            }
+            relOpts.push(opt)
+        }
+        actions.push(promptAction(
+            "Roll Back",
+            "rollback",
+            "Creates a new release with the chosen release's slug and config vars. Add-ons are not changed.",
+            [
+                Json {
+                    key: "release",
+                    label: "Roll back to",
+                    kind: "select",
+                    required: true,
+                    defaultValue: rollbackReleases[0].text("id"),
+                    options: relOpts
+                }
+            ],
+            "Roll Back",
+            false
+        ))
+    }
+
+    if fields.flag("acm") {
+        actions.push(pluginAction("Refresh Certificates", "refresh-acm", Json {
+            success: "Automated Certificate Management refresh requested."
+        }))
+    }
+    return actions
+}
+
+func nextStageOf(stage: string) string {
+    if stage == "development" { return "staging" }
+    if stage == "staging" { return "production" }
+    return ""
+}
+
+func pipelineActions(fields: Json) Json[] {
+    couplings := parseJsonField(fields.get(enrichCouplingsKey()), jsonValue([])).list()
+    var actions: Json[] = []
+    var sources: Json[] = []
+    for c in couplings {
+        st := c.text("stage")
+        if st == "development" || st == "staging" {
+            sources.push(c)
+        }
+    }
+    if sources.length > 0 {
+        var srcOpts: Json[] = []
+        for c in sources {
+            nextStage := nextStageOf(c.text("stage"))
+            var targets: string[] = []
+            for t in couplings {
+                if t.text("stage") == nextStage {
+                    targets.push(t.text("appName"))
+                }
+            }
+            desc := targets.length > 0 ? "to " + join(targets, ", ") : "no apps in the next stage"
+            srcOpts.push(Json {
+                id: c.text("appId"),
+                label: c.text("appName") + " (" + c.text("stage") + ")",
+                description: desc
+            })
+        }
+        actions.push(promptAction(
+            "Promote",
+            "promote",
+            "Copies the source app's current slug to every app in the next stage. Config vars stay per app.",
+            [
+                Json {
+                    key: "source",
+                    label: "Promote from",
+                    kind: "select",
+                    required: true,
+                    defaultValue: sources[0].text("appId"),
+                    options: srcOpts
+                }
+            ],
+            "Promote",
+            false
+        ))
+    }
+
+    review := parseJsonField(fields.get(enrichReviewConfigKey()), jsonValue(null))
+    if review.kind() == "object" {
+        staleVal := review.flag("destroy_stale_apps") && review.num("stale_days") > 0 ? "" + review.num("stale_days") : ""
+        actions.push(promptAction(
+            "Review App Settings",
+            "reviewConfig",
+            "How review apps are created and cleaned up for this pipeline.",
+            [
+                Json {
+                    key: "automatic",
+                    label: "Create a review app for every pull request",
+                    kind: "select",
+                    required: true,
+                    defaultValue: review.flag("automatic_review_apps") ? "true" : "false",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No, only on request" }
+                    ]
+                },
+                Json {
+                    key: "waitForCi",
+                    label: "Wait for CI to pass first",
+                    kind: "select",
+                    required: true,
+                    defaultValue: review.flag("wait_for_ci") ? "true" : "false",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ]
+                },
+                Json {
+                    key: "staleDays",
+                    label: "Delete stale review apps after (days)",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    maxValue: 30,
+                    defaultValue: staleVal,
+                    description: "Blank keeps them until the pull request closes."
+                }
+            ],
+            "Save",
+            false
+        ))
+    }
+    return actions
+}
+
+export func consoleUrl(resource: Json) string {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "pipeline" {
+        return "https://dashboard.heroku.com/pipelines/" + resource.text("externalId")
+    }
+    if typeId == "space" {
+        return "https://dashboard.heroku.com/spaces/" + enc(fields.text("name"))
+    }
+    if typeId == "team" {
+        return "https://dashboard.heroku.com/teams/" + enc(fields.text("name"))
+    }
+    if typeId == "add-on" {
+        return fields.text("webUrl")
+    }
+    app := fields.text("appName") != "" ? fields.text("appName") : (typeId == "app" ? fields.text("name") : "")
+    return app != "" ? "https://dashboard.heroku.com/apps/" + enc(app) : ""
+}
+
+func headerActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+
+    if typeId == "app" {
+        actions = appActions(fields)
+    } else if typeId == "formation" {
+        actions.push(pluginAction("Restart", "restart", Json { success: "Restart requested." }))
+        if fields.flag("running") {
+            actions.push(pluginAction("Stop", "stop", Json {
+                confirm: "Scale this process type to zero dynos?",
+                success: "Process type stopped.",
+                danger: true
+            }))
+        } else {
+            actions.push(pluginAction("Start", "start", Json { success: "Scaled to one dyno." }))
+        }
+    } else if typeId == "dyno" {
+        actions.push(pluginAction("Restart", "restart", Json { success: "Dyno restarting." }))
+        actions.push(pluginAction("Stop", "stop", Json {
+            confirm: "Stop this dyno? The formation starts a replacement unless it is a one-off.",
+            success: "Dyno stopped.",
+            danger: true
+        }))
+    } else if typeId == "release" {
+        if fields.flag("eligibleForRollback") && !fields.flag("current") {
+            actions.push(pluginAction("Roll Back to This Release", "rollback", Json {
+                confirm: "Create a new release with this release's code and config vars?",
+                success: "Rollback release created."
+            }))
+        }
+    } else if typeId == "add-on" {
+        plans := parseJsonField(fields.get(enrichPlansKey()), jsonValue([])).list()
+        if plans.length > 1 {
+            var planOpts: Json[] = []
+            for p in plans {
+                pName := p.text("name")
+                pLabel := p.text("human_name") != "" ? p.text("human_name") : pName
+                var opt = Json { id: pName, label: pLabel }
+                price := p.get("price")
+                if price.kind() == "object" && price.get("cents").kind() == "number" {
+                    unit := price.text("unit") != "" ? price.text("unit") : "month"
+                    opt = opt.set("description", jsonValue("$" + fixed(price.num("cents") / 100, 2) + " / " + unit))
+                }
+                planOpts.push(opt)
+            }
+            actions.push(promptAction(
+                "Change Plan",
+                "changePlan",
+                "Moves the add-on to another plan of the same service. Some services migrate data and briefly go read-only.",
+                [
+                    Json {
+                        key: "plan",
+                        label: "Plan",
+                        kind: "select",
+                        required: true,
+                        defaultValue: fields.text("plan"),
+                        options: planOpts
+                    }
+                ],
+                "Change",
+                false
+            ))
+        }
+    } else if typeId == "pipeline" {
+        actions = pipelineActions(fields)
+    }
+
+    url := consoleUrl(resource)
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open in Heroku",
+            action: Json { "type": "open-url", url }
+        })
+    }
+    if typeId == "app" && fields.text("webUrl") != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open App",
+            action: Json { "type": "open-url", url: fields.text("webUrl") }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+func makeTableSection(title: string, columns: Json[], rows: Json[]) Json {
+    if rows.length == 0 { return jsonValue(null) }
+    var tableRows: Json[] = []
+    for cells in rows {
+        tableRows.push(Json { cells })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+func enrichedSections(resource: Json) Json[] {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var out: Json[] = []
+
+    if typeId == "app" {
+        formation := parseJsonField(fields.get(enrichFormationKey()), jsonValue([])).list()
+        var fmRows: Json[] = []
+        for p in formation {
+            fmRows.push(Json {
+                "type": p.text("type"),
+                quantity: "" + p.num("quantity"),
+                size: p.text("size"),
+                command: p.text("command")
+            })
+        }
+        fmSec := makeTableSection(
+            "Formation",
+            [
+                Json { key: "type", label: "Process" },
+                Json { key: "quantity", label: "Dynos" },
+                Json { key: "size", label: "Size" },
+                Json { key: "command", label: "Command", mono: true, width: "wide" }
+            ],
+            fmRows
+        )
+        if fmSec.present() { out.push(fmSec) }
+
+        releases := parseJsonField(fields.get(enrichReleasesKey()), jsonValue([])).list()
+        var relRows: Json[] = []
+        var ri = 0
+        for ri < releases.length && ri < 10 {
+            r := releases[ri]
+            verLabel := "v" + r.num("version") + (r.flag("current") ? " (current)" : "")
+            relRows.push(Json {
+                version: verLabel,
+                description: r.text("description"),
+                status: r.text("status"),
+                created: r.text("created_at")
+            })
+            ri = ri + 1
+        }
+        relSec := makeTableSection(
+            "Recent Releases",
+            [
+                Json { key: "version", label: "Version", width: "narrow" },
+                Json { key: "description", label: "Description", width: "wide" },
+                Json { key: "status", label: "Status" },
+                Json { key: "created", label: "Created" }
+            ],
+            relRows
+        )
+        if relSec.present() { out.push(relSec) }
+    }
+
+    couplings := parseJsonField(fields.get(enrichCouplingsKey()), jsonValue([])).list()
+    var coupRows: Json[] = []
+    for c in couplings {
+        coupRows.push(Json {
+            stage: c.text("stage"),
+            app: c.text("appName")
+        })
+    }
+    coupSec := makeTableSection(
+        "Stages",
+        [
+            Json { key: "stage", label: "Stage" },
+            Json { key: "app", label: "App" }
+        ],
+        coupRows
+    )
+    if coupSec.present() { out.push(coupSec) }
+
+    members := parseJsonField(fields.get(enrichMembersKey()), jsonValue([])).list()
+    var memRows: Json[] = []
+    for m in members {
+        memRows.push(Json {
+            email: m.text("email"),
+            name: m.get("user").text("name"),
+            role: m.text("role"),
+            mfa: m.flag("two_factor_authentication") ? "On" : "Off"
+        })
+    }
+    memSec := makeTableSection(
+        "Members",
+        [
+            Json { key: "email", label: "Email" },
+            Json { key: "name", label: "Name" },
+            Json { key: "role", label: "Role" },
+            Json { key: "mfa", label: "2FA" }
+        ],
+        memRows
+    )
+    if memSec.present() { out.push(memSec) }
+
+    return out
+}
+
+export func renderHerokuDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: fieldItems(resource, resourceTypes, ["token"])
+                }
+            ]
+        }
+    ]
+
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoints",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: outputs
+                }
+            ]
+        })
+    }
+
+    for sec in enrichedSections(resource) {
+        sections.push(sec)
+    }
+
+    statusLabel := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+    var statusDot = Json {
+        kind: "status-dot",
+        status: resourceStatus(resource)
+    }
+    if statusLabel != "" {
+        statusDot = statusDot.set("label", jsonValue(statusLabel))
+    }
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            resourceTypeDisplayName(resourceTypes, typeId),
+            fields.text("appName"),
+            fields.text("region"),
+            fields.text("team")
+        ]),
+        status: statusDot,
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if includes(["app", "dyno", "formation"], typeId) {
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+export func renderHerokuSidebarItem(resource: Json) Json {
+    label := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json {
+            kind: "status-dot",
+            status: resourceStatus(resource)
+        }
+    }
+}

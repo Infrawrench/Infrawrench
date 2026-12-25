@@ -1,0 +1,875 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, replace, toLower, toUpper
+} from "std/str"
+import { floor, round, max, finite, fixed, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, Dict } from "std/collections"
+import { credsFor, queryPostCall } from "./transport"
+import { ensureArray } from "./xml"
+import { isAccessDeniedError } from "./errors"
+import {
+    pricingHoursPerMonth,
+    fetchNatGatewayHourlyUsd,
+    fetchLoadBalancerHourlyUsd,
+    fetchElastiCacheNodeHourlyUsd,
+    fetchDynamoDbRates,
+    fetchRdsMonthlyPrice
+} from "./pricing"
+
+const DAY_SECONDS = 86400
+const MB = 1000000
+const MAX_QUERIES_PER_CALL = 500
+const SECONDS_PER_MONTH = pricingHoursPerMonth() * 3600
+
+// ---------------------------------------------------------------------------
+// Formatting & pure helpers
+// ---------------------------------------------------------------------------
+
+export func requiredCoverage(lookbackDays: number) number {
+    return max(1, lookbackDays - 2)
+}
+
+func oldEnough(fields: Json, windowStartMs: number) bool {
+    if fields.kind() != "object" { return true }
+    raw := fields.text("createdTime")
+    if raw == "" { return true }
+    t := isoMillis(raw)
+    return !finite(t) || t <= windowStartMs
+}
+
+func fmtBytes(n: number) string {
+    if n < 1000 { return "" + round(n) + " B" }
+    if n < MB { return fixed(n / 1000, 1) + " KB" }
+    if n < 1000 * MB { return fixed(n / MB, 1) + " MB" }
+    return fixed(n / (1000 * MB), 1) + " GB"
+}
+
+func fmtCount(n: number) string {
+    rounded := round(n)
+    neg := rounded < 0
+    absStr := "" + (neg ? -rounded : rounded)
+    total := len(absStr)
+    if total <= 3 { return neg ? "-" + absStr : absStr }
+    var out = ""
+    var i = 0
+    for i < total {
+        rem := total - i
+        if i > 0 && rem % 3 == 0 {
+            out = out + ","
+        }
+        out = out + substring(absStr, i, i + 1)
+        i = i + 1
+    }
+    return neg ? "-" + out : out
+}
+
+func fmtPercent(n: number) string {
+    v := parseNumber(fixed(n, 2))
+    return "" + (finite(v) ? v : n) + "%"
+}
+
+func roundTo3(n: number) number {
+    v := parseNumber(fixed(n, 3))
+    return finite(v) ? v : n
+}
+
+func sumVals(vals: number[]) Json {
+    if vals.length == 0 { return jsonValue(null) }
+    var total = 0
+    for v in vals { total = total + v }
+    return jsonValue(total)
+}
+
+func maxVals(vals: number[]) Json {
+    if vals.length == 0 { return jsonValue(null) }
+    var best = vals[0]
+    var i = 1
+    for i < vals.length {
+        if vals[i] > best { best = vals[i] }
+        i = i + 1
+    }
+    return jsonValue(best)
+}
+
+func meanVals(vals: number[]) Json {
+    if vals.length == 0 { return jsonValue(null) }
+    var total = 0
+    for v in vals { total = total + v }
+    return jsonValue(total / vals.length)
+}
+
+func readSeries(results: Dict<Json>, qid: string) number[] {
+    if !results.has(qid) { return [] }
+    var out: number[] = []
+    for item in results.getOr(qid, jsonValue([])).list() {
+        if item.kind() == "number" && finite(item.asNum()) {
+            out.push(item.asNum())
+        }
+    }
+    return out
+}
+
+func makeEvidence(
+    metric: string,
+    label: string,
+    statistic: string,
+    val: Json,
+    unit: string,
+    threshold: Json
+) Json {
+    var ev = Json {
+        metric,
+        label,
+        statistic,
+        value: val,
+        unit
+    }
+    if threshold.kind() == "number" {
+        ev = ev.set("threshold", threshold).set("comparison", jsonValue("atMost"))
+    }
+    return ev
+}
+
+export func elbv2Dimension(arn: string) string {
+    parts := split(arn, ":loadbalancer/")
+    if parts.length == 0 { return "" }
+    sliceVal := parts[parts.length - 1]
+    return startsWith(sliceVal, "app/") || startsWith(sliceVal, "net/") ? sliceVal : ""
+}
+
+func searchValue(value: string) string {
+    var s = replace(value, "'", "")
+    s = replace(s, "\\", "\\\\")
+    s = replace(s, "\"", "\\\"")
+    s = replace(s, "(", "\\(")
+    s = replace(s, ")", "\\)")
+    return "\"" + s + "\""
+}
+
+export func searchExpression(aggregate: string, schema: string, filters: Json, stat: string) string {
+    var terms: string[] = []
+    if filters.kind() == "object" {
+        for k in filters.keys() {
+            terms.push(k + "=" + searchValue(filters.text(k)))
+        }
+    }
+    return aggregate + "(SEARCH('" + schema + " " + join(terms, " ") + "', '" + stat + "', " + DAY_SECONDS + "))"
+}
+
+func thresholdNum(thresholds: Json, key: string, fallback: number) number {
+    if thresholds.kind() != "object" { return fallback }
+    v := thresholds.get(key)
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    return fallback
+}
+
+func fieldNumOr(fields: Json, key: string, fallback: number) number {
+    if fields.kind() != "object" { return fallback }
+    v := fields.get(key)
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    raw := trim(v.asText())
+    if raw == "" { return fallback }
+    n := parseNumber(raw)
+    return finite(n) ? n : fallback
+}
+
+// ---------------------------------------------------------------------------
+// CloudWatch GetMetricData
+// ---------------------------------------------------------------------------
+
+export func getMetricData(
+    creds: Json,
+    http: HttpHostServices,
+    queries: Json[],
+    startIso: string,
+    endIso: string
+) Json {
+    out := dict<Json>()
+    for q in queries {
+        out.put(q.text("id"), jsonValue([]))
+    }
+
+    var offset = 0
+    for offset < queries.length {
+        var batch: Json[] = []
+        var j = offset
+        for j < queries.length && j < offset + MAX_QUERIES_PER_CALL {
+            batch.push(queries[j])
+            j = j + 1
+        }
+
+        var nextToken = ""
+        var page = 0
+        for page < 20 {
+            var params = Json {
+                StartTime: startIso,
+                EndTime: endIso,
+                ScanBy: "TimestampAscending"
+            }
+            if nextToken != "" {
+                params = params.set("NextToken", jsonValue(nextToken))
+            }
+            var idx = 0
+            for idx < batch.length {
+                q := batch[idx]
+                prefix := "MetricDataQueries.member." + (idx + 1)
+                params = params.set(prefix + ".Id", jsonValue(q.text("id")))
+                expr := q.text("expression")
+                if expr != "" {
+                    params = params.set(prefix + ".Expression", jsonValue(expr))
+                    params = params.set(prefix + ".Period", jsonValue("" + DAY_SECONDS))
+                } else {
+                    params = params.set(prefix + ".MetricStat.Metric.Namespace", jsonValue(q.text("namespace")))
+                    params = params.set(prefix + ".MetricStat.Metric.MetricName", jsonValue(q.text("metric")))
+                    dims := q.rows("dimensions")
+                    var dIdx = 0
+                    for dIdx < dims.length {
+                        d := dims[dIdx]
+                        dPrefix := prefix + ".MetricStat.Metric.Dimensions.member." + (dIdx + 1)
+                        params = params.set(dPrefix + ".Name", jsonValue(d.text("Name")))
+                        params = params.set(dPrefix + ".Value", jsonValue(d.text("Value")))
+                        dIdx = dIdx + 1
+                    }
+                    params = params.set(prefix + ".MetricStat.Period", jsonValue("" + DAY_SECONDS))
+                    params = params.set(prefix + ".MetricStat.Stat", jsonValue(q.text("stat")))
+                }
+                params = params.set(prefix + ".ReturnData", jsonValue("true"))
+                idx = idx + 1
+            }
+
+            rawRes := queryPostCall(creds, http, "monitoring", "GetMetricData", "2010-08-01", params)
+            if !rawRes.flag("ok") {
+                if isAccessDeniedError(rawRes) {
+                    return Json {
+                        ok: false,
+                        isIdleFindingAccessError: true,
+                        error: "CloudWatch denied GetMetricData in " + creds.text("region") + ": " + rawRes.text("error") + ". Add cloudwatch:GetMetricData to the credential's policy.",
+                        help: Json {
+                            label: "CloudWatch permissions",
+                            url: "https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_GetMetricData.html"
+                        }
+                    }
+                }
+                return rawRes
+            }
+
+            data := rawRes.get("data")
+            errNode := data.get("Error")
+            if errNode.kind() == "object" {
+                code := errNode.text("Code")
+                message := errNode.text("Message") != "" ? errNode.text("Message") : code
+                if testPattern("AccessDenied|UnauthorizedOperation|NotAuthorized", "i", code) {
+                    return Json {
+                        ok: false,
+                        isIdleFindingAccessError: true,
+                        error: "CloudWatch denied GetMetricData in " + creds.text("region") + ": " + message + ". Add cloudwatch:GetMetricData to the credential's policy.",
+                        help: Json {
+                            label: "CloudWatch permissions",
+                            url: "https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_GetMetricData.html"
+                        }
+                    }
+                }
+                return Json {
+                    ok: false,
+                    error: "CloudWatch GetMetricData failed in " + creds.text("region") + ": " + message
+                }
+            }
+
+            result := data.get("GetMetricDataResult").kind() == "object" ? data.get("GetMetricDataResult") : data
+            mdr := result.get("MetricDataResults")
+            members := ensureArray(mdr.kind() == "object" ? mdr.get("member") : jsonValue(null))
+            for m in members {
+                id := m.text("Id")
+                if !out.has(id) { continue }
+                valsContainer := m.get("Values")
+                valMembers := ensureArray(valsContainer.kind() == "object" ? valsContainer.get("member") : jsonValue(null))
+                var cur = out.getOr(id, jsonValue([])).list()
+                for vm in valMembers {
+                    rawV := trim(vm.asText())
+                    if rawV == "" { continue }
+                    n := parseNumber(rawV)
+                    if finite(n) { cur.push(jsonValue(n)) }
+                }
+                out.put(id, jsonValue(cur))
+            }
+
+            nextToken = result.text("NextToken")
+            if nextToken == "" { break }
+            page = page + 1
+        }
+
+        offset = offset + MAX_QUERIES_PER_CALL
+    }
+
+    var resultsObj = Json {}
+    for k in out.keys() {
+        resultsObj = resultsObj.set(k, out.getOr(k, jsonValue([])))
+    }
+    return Json { ok: true, results: resultsObj }
+}
+
+// ---------------------------------------------------------------------------
+// Per-rule query plans
+// ---------------------------------------------------------------------------
+
+func nextQid(counter: number[]) string {
+    counter[0] = counter[0] + 1
+    return "q" + counter[0]
+}
+
+func planNatGateway(resource: Json, thresholds: Json, counter: number[]) Json {
+    f := resource.get("fields")
+    id := f.text("natGatewayId") != "" ? f.text("natGatewayId") : resource.text("externalId")
+    state := f.text("state") != "" ? f.text("state") : "available"
+    if id == "" || state != "available" { return jsonValue(null) }
+    regional := (f.text("availabilityMode") != "" ? f.text("availabilityMode") : "zonal") == "regional"
+
+    qBytesOutId := nextQid(counter)
+    qConnsId := nextQid(counter)
+    qBytesInId := nextQid(counter)
+    var queries: Json[] = []
+    if regional {
+        schema := "{AWS/NATGateway,AvailabilityZone,NatGatewayId}"
+        queries.push(Json {
+            id: qBytesOutId,
+            expression: searchExpression("SUM", schema, Json { NatGatewayId: id, MetricName: "BytesOutToDestination" }, "Sum")
+        })
+        queries.push(Json {
+            id: qConnsId,
+            expression: searchExpression("MAX", schema, Json { NatGatewayId: id, MetricName: "ActiveConnectionCount" }, "Maximum")
+        })
+        queries.push(Json {
+            id: qBytesInId,
+            expression: searchExpression("SUM", schema, Json { NatGatewayId: id, MetricName: "BytesInFromSource" }, "Sum")
+        })
+    } else {
+        dims := [Json { Name: "NatGatewayId", Value: id }]
+        queries.push(Json { id: qBytesOutId, namespace: "AWS/NATGateway", metric: "BytesOutToDestination", dimensions: jsonValue(dims), stat: "Sum" })
+        queries.push(Json { id: qConnsId, namespace: "AWS/NATGateway", metric: "ActiveConnectionCount", dimensions: jsonValue(dims), stat: "Maximum" })
+        queries.push(Json { id: qBytesInId, namespace: "AWS/NATGateway", metric: "BytesInFromSource", dimensions: jsonValue(dims), stat: "Sum" })
+    }
+    return Json {
+        ruleId: "nat-gateway",
+        resource,
+        queries: jsonValue(queries),
+        meta: Json {
+            bytesOutId: qBytesOutId,
+            connsId: qConnsId,
+            bytesInId: qBytesInId,
+            maxBytes: thresholdNum(thresholds, "maxBytesOut", 1 * MB),
+            maxConns: thresholdNum(thresholds, "maxActiveConnections", 0)
+        }
+    }
+}
+
+func planElbv2(resource: Json, thresholds: Json, counter: number[]) Json {
+    f := resource.get("fields")
+    lbType := f.text("type") != "" ? f.text("type") : "application"
+    if lbType != "application" && lbType != "network" { return jsonValue(null) }
+    state := f.text("state") != "" ? f.text("state") : "active"
+    if state != "active" { return jsonValue(null) }
+    dim := elbv2Dimension(resource.get("resolvedOutputs").text("loadBalancerArn"))
+    if dim == "" { return jsonValue(null) }
+
+    ns := lbType == "network" ? "AWS/NetworkELB" : "AWS/ApplicationELB"
+    dims := [Json { Name: "LoadBalancer", Value: dim }]
+    trafficName := lbType == "network" ? "NewFlowCount" : "RequestCount"
+    qTrafficId := nextQid(counter)
+    qBytesId := nextQid(counter)
+    qLcusId := nextQid(counter)
+    qHealthyId := nextQid(counter)
+    queries := [
+        Json { id: qTrafficId, namespace: ns, metric: trafficName, dimensions: jsonValue(dims), stat: "Sum" },
+        Json { id: qBytesId, namespace: ns, metric: "ProcessedBytes", dimensions: jsonValue(dims), stat: "Sum" },
+        Json { id: qLcusId, namespace: ns, metric: "ConsumedLCUs", dimensions: jsonValue(dims), stat: "Sum" },
+        Json {
+            id: qHealthyId,
+            expression: searchExpression("MAX", "{" + ns + ",LoadBalancer,TargetGroup}", Json { LoadBalancer: dim, MetricName: "HealthyHostCount" }, "Maximum")
+        }
+    ]
+    return Json {
+        ruleId: "load-balancer",
+        resource,
+        queries: jsonValue(queries),
+        meta: Json {
+            lbType,
+            trafficName,
+            trafficId: qTrafficId,
+            bytesId: qBytesId,
+            lcusId: qLcusId,
+            healthyId: qHealthyId,
+            maxRequests: thresholdNum(thresholds, "maxRequests", 100),
+            maxBytes: thresholdNum(thresholds, "maxProcessedBytes", 10 * MB)
+        }
+    }
+}
+
+func planClassicElb(resource: Json, thresholds: Json, windowStartMs: number, counter: number[]) Json {
+    f := resource.get("fields")
+    name := f.text("name") != "" ? f.text("name") : resource.text("externalId")
+    if name == "" { return jsonValue(null) }
+    if f.get("createdTime").kind() != "string" || !oldEnough(f, windowStartMs) {
+        return jsonValue(null)
+    }
+    dims := [Json { Name: "LoadBalancerName", Value: name }]
+    qReqId := nextQid(counter)
+    qHealthyId := nextQid(counter)
+    queries := [
+        Json { id: qReqId, namespace: "AWS/ELB", metric: "RequestCount", dimensions: jsonValue(dims), stat: "Sum" },
+        Json { id: qHealthyId, namespace: "AWS/ELB", metric: "HealthyHostCount", dimensions: jsonValue(dims), stat: "Maximum" }
+    ]
+    return Json {
+        ruleId: "classic-load-balancer",
+        resource,
+        queries: jsonValue(queries),
+        meta: Json {
+            requestsId: qReqId,
+            healthyId: qHealthyId,
+            maxRequests: thresholdNum(thresholds, "maxRequests", 100)
+        }
+    }
+}
+
+func planElastiCache(resource: Json, thresholds: Json, counter: number[]) Json {
+    f := resource.get("fields")
+    clusterId := f.text("clusterId") != "" ? f.text("clusterId") : resource.text("externalId")
+    status := f.text("status") != "" ? f.text("status") : "available"
+    if clusterId == "" || status != "available" { return jsonValue(null) }
+    memcached := toLower(f.text("engine")) == "memcached"
+    schema := "{AWS/ElastiCache,CacheClusterId,CacheNodeId}"
+    qConnsId := nextQid(counter)
+    qReadsId := nextQid(counter)
+    qWritesId := nextQid(counter)
+    queries := [
+        Json { id: qConnsId, expression: searchExpression("MAX", schema, Json { CacheClusterId: clusterId, MetricName: "CurrConnections" }, "Maximum") },
+        Json { id: qReadsId, expression: searchExpression("SUM", schema, Json { CacheClusterId: clusterId, MetricName: memcached ? "CmdGet" : "GetTypeCmds" }, "Sum") },
+        Json { id: qWritesId, expression: searchExpression("SUM", schema, Json { CacheClusterId: clusterId, MetricName: memcached ? "CmdSet" : "SetTypeCmds" }, "Sum") }
+    ]
+    return Json {
+        ruleId: "elasticache-cluster",
+        resource,
+        queries: jsonValue(queries),
+        meta: Json {
+            memcached,
+            connsId: qConnsId,
+            readsId: qReadsId,
+            writesId: qWritesId,
+            maxConns: thresholdNum(thresholds, "maxConnections", 6),
+            maxCommands: thresholdNum(thresholds, "maxCommands", 100)
+        }
+    }
+}
+
+func planDynamoDb(resource: Json, thresholds: Json, counter: number[]) Json {
+    f := resource.get("fields")
+    billingMode := toUpper(f.text("billingMode") != "" ? f.text("billingMode") : "PROVISIONED")
+    if billingMode != "PROVISIONED" { return jsonValue(null) }
+    table := f.text("tableName") != "" ? f.text("tableName") : resource.text("externalId")
+    if table == "" { return jsonValue(null) }
+    dims := [Json { Name: "TableName", Value: table }]
+    qReadsId := nextQid(counter)
+    qWritesId := nextQid(counter)
+    qProvReadsId := nextQid(counter)
+    qProvWritesId := nextQid(counter)
+    queries := [
+        Json { id: qReadsId, namespace: "AWS/DynamoDB", metric: "ConsumedReadCapacityUnits", dimensions: jsonValue(dims), stat: "Sum" },
+        Json { id: qWritesId, namespace: "AWS/DynamoDB", metric: "ConsumedWriteCapacityUnits", dimensions: jsonValue(dims), stat: "Sum" },
+        Json { id: qProvReadsId, namespace: "AWS/DynamoDB", metric: "ProvisionedReadCapacityUnits", dimensions: jsonValue(dims), stat: "Average" },
+        Json { id: qProvWritesId, namespace: "AWS/DynamoDB", metric: "ProvisionedWriteCapacityUnits", dimensions: jsonValue(dims), stat: "Average" }
+    ]
+    return Json {
+        ruleId: "dynamodb-provisioned",
+        resource,
+        queries: jsonValue(queries),
+        meta: Json {
+            readsId: qReadsId,
+            writesId: qWritesId,
+            provReadsId: qProvReadsId,
+            provWritesId: qProvWritesId,
+            maxUtil: thresholdNum(thresholds, "maxUtilization", 5)
+        }
+    }
+}
+
+func planRds(resource: Json, thresholds: Json, counter: number[]) Json {
+    f := resource.get("fields")
+    if f.text("status") != "available" { return jsonValue(null) }
+    id := f.text("dbInstanceId") != "" ? f.text("dbInstanceId") : resource.text("externalId")
+    if id == "" { return jsonValue(null) }
+    qConnsId := nextQid(counter)
+    queries := [
+        Json {
+            id: qConnsId,
+            namespace: "AWS/RDS",
+            metric: "DatabaseConnections",
+            dimensions: jsonValue([Json { Name: "DBInstanceIdentifier", Value: id }]),
+            stat: "Maximum"
+        }
+    ]
+    return Json {
+        ruleId: "rds-instance",
+        resource,
+        queries: jsonValue(queries),
+        meta: Json {
+            connsId: qConnsId,
+            maxConns: thresholdNum(thresholds, "maxConnections", 0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-rule judges
+// ---------------------------------------------------------------------------
+
+func judgePlan(plan: Json, results: Dict<Json>, lookbackDays: number, dynamoUsage: Dict<Json>) Json {
+    ruleId := plan.text("ruleId")
+    meta := plan.get("meta")
+    minCov := requiredCoverage(lookbackDays)
+
+    if ruleId == "nat-gateway" {
+        outDays := readSeries(results, meta.text("bytesOutId"))
+        connDays := readSeries(results, meta.text("connsId"))
+        if outDays.length < minCov { return jsonValue(null) }
+        outVal := sumVals(outDays)
+        peakVal := maxVals(connDays)
+        maxBytes := meta.num("maxBytes")
+        maxConns := meta.num("maxConns")
+        if outVal.kind() != "number" || outVal.asNum() > maxBytes { return jsonValue(null) }
+        if peakVal.kind() == "number" && peakVal.asNum() > maxConns { return jsonValue(null) }
+        bytesInVal := sumVals(readSeries(results, meta.text("bytesInId")))
+        reason := "Sent " + fmtBytes(outVal.asNum()) + " to the internet" +
+            (peakVal.kind() == "number" ? " with at most " + fmtCount(peakVal.asNum()) + " active connections" : "") +
+            " over " + lookbackDays + " days"
+        return Json {
+            reason,
+            evidence: jsonValue([
+                makeEvidence("BytesOutToDestination", "Bytes sent to destinations", "sum", outVal, "bytes", jsonValue(maxBytes)),
+                makeEvidence("ActiveConnectionCount", "Peak active connections", "max", peakVal, "count", jsonValue(maxConns)),
+                makeEvidence("BytesInFromSource", "Bytes received from the VPC", "sum", bytesInVal, "bytes", jsonValue(null))
+            ])
+        }
+    }
+
+    if ruleId == "load-balancer" {
+        lcuDays := readSeries(results, meta.text("lcusId"))
+        if lcuDays.length < minCov { return jsonValue(null) }
+        trafficSum := sumVals(readSeries(results, meta.text("trafficId")))
+        bytesSum := sumVals(readSeries(results, meta.text("bytesId")))
+        requests := trafficSum.kind() == "number" ? trafficSum.asNum() : 0
+        processed := bytesSum.kind() == "number" ? bytesSum.asNum() : 0
+        healthyDays := readSeries(results, meta.text("healthyId"))
+        healthyPeak := maxVals(healthyDays)
+        noHealthyTargets := healthyDays.length >= minCov && healthyPeak.kind() == "number" && healthyPeak.asNum() == 0
+        maxRequests := meta.num("maxRequests")
+        maxBytes := meta.num("maxBytes")
+        quiet := requests <= maxRequests && processed <= maxBytes
+        if !quiet && !noHealthyTargets { return jsonValue(null) }
+        lbType := meta.text("lbType")
+        noun := lbType == "network" ? "new flows" : "requests"
+        reason := noHealthyTargets ?
+            "No healthy target in " + lookbackDays + " days (" + fmtCount(requests) + " " + noun + ")" :
+            fmtCount(requests) + " " + noun + " and " + fmtBytes(processed) + " processed over " + lookbackDays + " days"
+        return Json {
+            reason,
+            evidence: jsonValue([
+                makeEvidence(meta.text("trafficName"), lbType == "network" ? "New flows" : "Requests", "sum", jsonValue(requests), "count", jsonValue(maxRequests)),
+                makeEvidence("ProcessedBytes", "Processed bytes", "sum", jsonValue(processed), "bytes", jsonValue(maxBytes)),
+                makeEvidence("HealthyHostCount", "Peak healthy targets", "max", healthyPeak, "count", jsonValue(null))
+            ])
+        }
+    }
+
+    if ruleId == "classic-load-balancer" {
+        reqSum := sumVals(readSeries(results, meta.text("requestsId")))
+        total := reqSum.kind() == "number" ? reqSum.asNum() : 0
+        healthyPeak := maxVals(readSeries(results, meta.text("healthyId")))
+        noHealthy := healthyPeak.kind() != "number" || healthyPeak.asNum() == 0
+        maxRequests := meta.num("maxRequests")
+        if total > maxRequests && !noHealthy { return jsonValue(null) }
+        reason := noHealthy ?
+            "No healthy registered instance in " + lookbackDays + " days (" + fmtCount(total) + " requests)" :
+            fmtCount(total) + " requests over " + lookbackDays + " days"
+        return Json {
+            reason,
+            evidence: jsonValue([
+                makeEvidence("RequestCount", "Requests", "sum", jsonValue(total), "count", jsonValue(maxRequests)),
+                makeEvidence("HealthyHostCount", "Peak healthy instances", "max", healthyPeak, "count", jsonValue(null))
+            ])
+        }
+    }
+
+    if ruleId == "elasticache-cluster" {
+        connDays := readSeries(results, meta.text("connsId"))
+        if connDays.length < minCov { return jsonValue(null) }
+        peak := maxVals(connDays)
+        readsSum := sumVals(readSeries(results, meta.text("readsId")))
+        writesSum := sumVals(readSeries(results, meta.text("writesId")))
+        commands := (readsSum.kind() == "number" ? readsSum.asNum() : 0) +
+            (writesSum.kind() == "number" ? writesSum.asNum() : 0)
+        maxConns := meta.num("maxConns")
+        maxCommands := meta.num("maxCommands")
+        if peak.kind() != "number" || peak.asNum() > maxConns || commands > maxCommands {
+            return jsonValue(null)
+        }
+        cmdMetric := meta.flag("memcached") ? "CmdGet+CmdSet" : "GetTypeCmds+SetTypeCmds"
+        return Json {
+            reason: "At most " + fmtCount(peak.asNum()) + " connections per node and " + fmtCount(commands) + " reads and writes over " + lookbackDays + " days",
+            evidence: jsonValue([
+                makeEvidence("CurrConnections", "Peak connections per node", "max", peak, "count", jsonValue(maxConns)),
+                makeEvidence(cmdMetric, "Read and write commands", "sum", jsonValue(commands), "count", jsonValue(maxCommands))
+            ])
+        }
+    }
+
+    if ruleId == "dynamodb-provisioned" {
+        provReadDays := readSeries(results, meta.text("provReadsId"))
+        if provReadDays.length < minCov { return jsonValue(null) }
+        readDays := readSeries(results, meta.text("readsId"))
+        writeDays := readSeries(results, meta.text("writesId"))
+        if readDays.length < minCov { return jsonValue(null) }
+        f := plan.get("resource").get("fields")
+        prMean := meanVals(provReadDays)
+        pwMean := meanVals(readSeries(results, meta.text("provWritesId")))
+        provisionedReads := prMean.kind() == "number" ? prMean.asNum() : fieldNumOr(f, "provisionedReadCapacityUnits", 0)
+        provisionedWrites := pwMean.kind() == "number" ? pwMean.asNum() : fieldNumOr(f, "provisionedWriteCapacityUnits", 0)
+        if !(provisionedReads > 0) && !(provisionedWrites > 0) { return jsonValue(null) }
+        windowSeconds := readDays.length * DAY_SECONDS
+        crSum := sumVals(readDays)
+        cwSum := sumVals(writeDays)
+        consumedReads := crSum.kind() == "number" ? crSum.asNum() : 0
+        consumedWrites := cwSum.kind() == "number" ? cwSum.asNum() : 0
+        readUtil := provisionedReads > 0 ? (consumedReads / (provisionedReads * windowSeconds)) * 100 : 0
+        writeUtil := provisionedWrites > 0 ? (consumedWrites / (provisionedWrites * windowSeconds)) * 100 : 0
+        maxUtil := meta.num("maxUtil")
+        if readUtil > maxUtil || writeUtil > maxUtil { return jsonValue(null) }
+        resId := plan.get("resource").text("id")
+        dynamoUsage.put(resId, Json {
+            consumedReads,
+            consumedWrites,
+            provisionedReads,
+            provisionedWrites,
+            windowSeconds
+        })
+        return Json {
+            reason: "Used " + fmtPercent(readUtil) + " of provisioned reads and " + fmtPercent(writeUtil) + " of writes over " + lookbackDays + " days",
+            evidence: jsonValue([
+                makeEvidence("ConsumedReadCapacityUnits", "Read capacity used", "average", jsonValue(roundTo3(readUtil)), "percent", jsonValue(maxUtil)),
+                makeEvidence("ConsumedWriteCapacityUnits", "Write capacity used", "average", jsonValue(roundTo3(writeUtil)), "percent", jsonValue(maxUtil)),
+                makeEvidence("ProvisionedReadCapacityUnits", "Provisioned read units", "average", jsonValue(provisionedReads), "count", jsonValue(null)),
+                makeEvidence("ProvisionedWriteCapacityUnits", "Provisioned write units", "average", jsonValue(provisionedWrites), "count", jsonValue(null))
+            ])
+        }
+    }
+
+    if ruleId == "rds-instance" {
+        days := readSeries(results, meta.text("connsId"))
+        if days.length < minCov { return jsonValue(null) }
+        peak := maxVals(days)
+        maxConns := meta.num("maxConns")
+        if peak.kind() != "number" || peak.asNum() > maxConns { return jsonValue(null) }
+        return Json {
+            reason: "At most " + fmtCount(peak.asNum()) + " database connections over " + lookbackDays + " days",
+            evidence: jsonValue([
+                makeEvidence("DatabaseConnections", "Peak connections", "max", peak, "count", jsonValue(maxConns))
+            ])
+        }
+    }
+
+    return jsonValue(null)
+}
+
+// ---------------------------------------------------------------------------
+// Savings estimates per finding
+// ---------------------------------------------------------------------------
+
+func estimateIdleFinding(
+    plan: Json,
+    creds: Json,
+    http: HttpHostServices,
+    region: string,
+    dynamoUsage: Dict<Json>
+) Json {
+    ruleId := plan.text("ruleId")
+    res := plan.get("resource")
+    f := res.get("fields")
+    var amountVal = jsonValue(null)
+    var note = ""
+
+    if ruleId == "nat-gateway" {
+        regional := (f.text("availabilityMode") != "" ? f.text("availabilityMode") : "zonal") == "regional"
+        hourly := fetchNatGatewayHourlyUsd(creds, http, region, regional)
+        if hourly.kind() == "number" {
+            amountVal = jsonValue(hourly.asNum() * pricingHoursPerMonth())
+        }
+        note = regional ?
+            "Gateway hours for one zone; a regional gateway bills each active zone. The public IPv4 address bills separately until it is released." :
+            "Gateway hours only; the public IPv4 address bills separately until it is released."
+    } else if ruleId == "load-balancer" {
+        kind := f.text("type") == "network" ? "network" : "application"
+        hourly := fetchLoadBalancerHourlyUsd(creds, http, region, kind)
+        if hourly.kind() == "number" {
+            amountVal = jsonValue(hourly.asNum() * pricingHoursPerMonth())
+        }
+        note = "Load balancer hours; capacity units are near zero when idle."
+    } else if ruleId == "classic-load-balancer" {
+        hourly := fetchLoadBalancerHourlyUsd(creds, http, region, "classic")
+        if hourly.kind() == "number" {
+            amountVal = jsonValue(hourly.asNum() * pricingHoursPerMonth())
+        }
+        note = "Load balancer hours; data processed is near zero when idle."
+    } else if ruleId == "elasticache-cluster" {
+        hourly := fetchElastiCacheNodeHourlyUsd(creds, http, region, f.text("nodeType"), f.text("engine"))
+        nodes := max(1, fieldNumOr(f, "numNodes", 1))
+        if hourly.kind() == "number" {
+            amountVal = jsonValue(hourly.asNum() * nodes * pricingHoursPerMonth())
+        }
+        note = "On-demand node hours."
+    } else if ruleId == "dynamodb-provisioned" {
+        resId := res.text("id")
+        if dynamoUsage.has(resId) {
+            usage := dynamoUsage.getOr(resId, Json {})
+            rates := fetchDynamoDbRates(creds, http, region)
+            if rates.kind() == "object" {
+                provisioned := (usage.num("provisionedReads") * rates.num("readCapacityHour") +
+                    usage.num("provisionedWrites") * rates.num("writeCapacityHour")) * pricingHoursPerMonth()
+                scale := SECONDS_PER_MONTH / usage.num("windowSeconds")
+                onDemand := (usage.num("consumedReads") * rates.num("readRequestUnit") +
+                    usage.num("consumedWrites") * rates.num("writeRequestUnit")) * scale
+                saving := provisioned - onDemand
+                if saving > 0 {
+                    amountVal = jsonValue(saving)
+                }
+                note = "Table-level provisioned capacity against the same usage on demand; global secondary indexes and the free tier are not included."
+            }
+        }
+    } else if ruleId == "rds-instance" {
+        multiAz := f.get("multiAZ").kind() == "boolean" ? f.flag("multiAZ") : f.text("multiAZ") == "true"
+        amountVal = fetchRdsMonthlyPrice(creds, http, region, f.text("instanceClass"), f.text("engine"), multiAz)
+        note = "Instance hours while stopped; storage keeps billing."
+    }
+
+    if amountVal.kind() != "number" || !finite(amountVal.asNum()) {
+        return jsonValue(null)
+    }
+    var est = Json {
+        monthlyAmount: round(amountVal.asNum() * 100) / 100,
+        currency: "USD",
+        basis: "list-price"
+    }
+    if note != "" { est = est.set("note", jsonValue(note)) }
+    return est
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+export func fetchAwsIdleFindings(creds: Json, http: HttpHostServices, request: Json) Json {
+    endVal := request.get("windowEnd")
+    var rawEndMs = 0
+    if endVal.kind() == "number" {
+        rawEndMs = endVal.asNum()
+    } else {
+        rawEndMs = isoMillis(endVal.asText())
+    }
+    if !finite(rawEndMs) {
+        return Json { ok: false, error: "Invalid windowEnd in idle scan request" }
+    }
+    dayMs := DAY_SECONDS * 1000
+    endMs := floor(rawEndMs / dayMs) * dayMs
+    lookbackDays := request.num("lookbackDays")
+    startMs := endMs - lookbackDays * dayMs
+    startIso := isoFromMillis(startMs)
+    endIso := isoFromMillis(endMs)
+
+    rules := request.get("rules")
+    var counter: number[] = [0]
+    var plans: Json[] = []
+    for resource in request.rows("resources") {
+        if !oldEnough(resource.get("fields"), startMs) { continue }
+        rtId := resource.text("resourceTypeId")
+        var plan = jsonValue(null)
+        if rtId == "nat-gateway" && rules.get("nat-gateway").kind() == "object" {
+            plan = planNatGateway(resource, rules.get("nat-gateway").get("thresholds"), counter)
+        } else if rtId == "alb" && rules.get("load-balancer").kind() == "object" {
+            plan = planElbv2(resource, rules.get("load-balancer").get("thresholds"), counter)
+        } else if rtId == "classic-elb" && rules.get("classic-load-balancer").kind() == "object" {
+            plan = planClassicElb(resource, rules.get("classic-load-balancer").get("thresholds"), startMs, counter)
+        } else if rtId == "elasticache-cluster" && rules.get("elasticache-cluster").kind() == "object" {
+            plan = planElastiCache(resource, rules.get("elasticache-cluster").get("thresholds"), counter)
+        } else if rtId == "dynamodb-table" && rules.get("dynamodb-provisioned").kind() == "object" {
+            plan = planDynamoDb(resource, rules.get("dynamodb-provisioned").get("thresholds"), counter)
+        } else if rtId == "rds-instance" && rules.get("rds-instance").kind() == "object" {
+            plan = planRds(resource, rules.get("rds-instance").get("thresholds"), counter)
+        }
+        if plan.present() { plans.push(plan) }
+    }
+
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    byRegion := dict<Json>()
+    var regionOrder: string[] = []
+    for plan in plans {
+        rRegion := plan.get("resource").get("fields").text("region")
+        region := rRegion != "" ? rRegion : homeRegion
+        if !byRegion.has(region) {
+            byRegion.put(region, jsonValue([plan]))
+            regionOrder.push(region)
+        } else {
+            var list = byRegion.getOr(region, jsonValue([])).list()
+            list.push(plan)
+            byRegion.put(region, jsonValue(list))
+        }
+    }
+
+    dynamoUsage := dict<Json>()
+    var findings: Json[] = []
+
+    for region in regionOrder {
+        regionPlans := byRegion.getOr(region, jsonValue([])).list()
+        var queries: Json[] = []
+        for plan in regionPlans {
+            for q in plan.rows("queries") {
+                queries.push(q)
+            }
+        }
+        regionCreds := credsFor(creds, region)
+        metricsRes := getMetricData(regionCreds, http, queries, startIso, endIso)
+        if !metricsRes.flag("ok") { return metricsRes }
+
+        resultsObj := metricsRes.get("results")
+        resultsDict := dict<Json>()
+        for qid in resultsObj.keys() {
+            resultsDict.put(qid, resultsObj.get(qid))
+        }
+
+        for plan in regionPlans {
+            verdict := judgePlan(plan, resultsDict, lookbackDays, dynamoUsage)
+            if !verdict.present() { continue }
+            estimate := estimateIdleFinding(plan, regionCreds, http, region, dynamoUsage)
+            res := plan.get("resource")
+            extId := res.text("externalId")
+            resId := res.text("id")
+            var remFields = Json { region }
+            lbArn := res.get("resolvedOutputs").text("loadBalancerArn")
+            if lbArn != "" {
+                remFields = remFields.set("loadBalancerArn", jsonValue(lbArn))
+            }
+            findings.push(Json {
+                ruleId: plan.text("ruleId"),
+                subjectKey: extId != "" ? extId : resId,
+                resourceId: resId,
+                resourceTypeId: res.text("resourceTypeId"),
+                displayName: res.text("displayName"),
+                reason: verdict.text("reason"),
+                evidence: verdict.get("evidence"),
+                estimate,
+                fields: remFields
+            })
+        }
+    }
+
+    return Json { ok: true, items: jsonValue(findings) }
+}

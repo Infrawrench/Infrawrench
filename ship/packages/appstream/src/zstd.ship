@@ -1,0 +1,540 @@
+import { Bytes } from "std/bytes"
+import { floor, min } from "std/math"
+import { u16, u32 } from "./wire"
+
+// Unpacks Zstandard (RFC 8878), which the host packs pictures and sound with.
+// No browser has it for a page to use. A checksum is skipped, not checked.
+
+export struct Plain {
+    data: number[]
+    problem: string
+}
+
+// Everything a frame's blocks hand on to the next.
+struct State {
+    src: Bytes
+    out: number[]
+    limit: number
+    huffman: Table
+    lengths: Table
+    offsets: Table
+    matches: Table
+    recent: number[]
+    problem: string
+}
+
+// A decoding table: what `peek` bits mean, and how many of them were it. For
+// the state machines (FSE) also the state to go on from.
+struct Table {
+    bits: number
+    symbols: number[]
+    counts: number[]
+    next: number[]
+}
+
+func noTable() Table {
+    var none: number[] = []
+    return Table { bits: -1, symbols: none, counts: none, next: none }
+}
+
+func power(bits: number) number {
+    var out = 1
+    var i = 0
+    for i < bits {
+        out = out * 2
+        i = i + 1
+    }
+    return out
+}
+
+func highBit(value: number) number {
+    var bit = 0
+    var rest = floor(value / 2)
+    for rest > 0 {
+        rest = floor(rest / 2)
+        bit = bit + 1
+    }
+    return bit
+}
+
+// Up to 16 bits, `at` bits after `start`. Bits before the start are zero.
+func bitsAt(src: Bytes, start: number, at: number, count: number) number {
+    if count == 0 { return 0 }
+    if at < 0 {
+        if at + count <= 0 { return 0 }
+        return bitsAt(src, start, 0, count + at) << -at
+    }
+    byte := start + (at >> 3)
+    size := src.size()
+    first := src.at(byte)
+    second := byte + 1 < size ? src.at(byte + 1) : 0
+    third := byte + 2 < size ? src.at(byte + 2) : 0
+    return ((first | (second << 8) | (third << 16)) >> (at & 7)) & ((1 << count) - 1)
+}
+
+// Bits written forwards and read backwards, from a mark at the very end.
+struct Back {
+    start: number
+    // How many are left. Below zero: more was read than there is.
+    left: number
+}
+
+func openBack(state: State, start: number, end: number) Back {
+    last := end > start ? state.src.at(end - 1) : 0
+    if last <= 0 {
+        state.problem = "broken bit stream"
+        return Back { start, left: 0 }
+    }
+    return Back { start, left: (end - start - 1) * 8 + highBit(last) }
+}
+
+func take(src: Bytes, back: Back, count: number) number {
+    if count > 16 {
+        high := take(src, back, count - 16)
+        return high * 65536 + take(src, back, 16)
+    }
+    back.left = back.left - count
+    return bitsAt(src, back.start, back.left, count)
+}
+
+// ---- Tables ----
+
+func machine(chances: number[], bits: number) Table {
+    size := power(bits)
+    var symbols: number[] = []
+    var i = 0
+    for i < size {
+        symbols.push(0)
+        i = i + 1
+    }
+    var states: number[] = []
+    var high = size
+    for symbol, chance := range chances {
+        states.push(chance == -1 ? 1 : chance)
+        if chance == -1 {
+            high = high - 1
+            symbols[high] = symbol
+        }
+    }
+    step := floor(size / 2) + floor(size / 8) + 3
+    var place = 0
+    for symbol, chance := range chances {
+        var left = chance
+        for left > 0 {
+            symbols[place] = symbol
+            place = (place + step) % size
+            for place >= high { place = (place + step) % size }
+            left = left - 1
+        }
+    }
+    var counts: number[] = []
+    var next: number[] = []
+    for symbol in symbols {
+        value := states[symbol]
+        states[symbol] = value + 1
+        count := bits - highBit(value)
+        counts.push(count)
+        next.push(value * power(count) - size)
+    }
+    return Table { bits, symbols, counts, next }
+}
+
+struct Chances {
+    table: Table
+    // Where what follows starts.
+    end: number
+}
+
+func readMachine(state: State, start: number, end: number, most: number, symbols: number) Chances {
+    src := state.src
+    bad := () => {
+        state.problem = "broken table"
+        return Chances { table: noTable(), end }
+    }
+    bits := bitsAt(src, start, 0, 4) + 5
+    if start >= end || bits > most { return bad() }
+    var at = 4
+    var left = power(bits)
+    var chances: number[] = []
+    for left > 0 {
+        if chances.length >= symbols || start + (at >> 3) >= end { return bad() }
+        count := highBit(left + 1) + 1
+        value := bitsAt(src, start, at, count)
+        low := power(count - 1)
+        spare := power(count) - 1 - (left + 1)
+        var chance = value
+        if value % low < spare {
+            chance = value % low
+            at = at + count - 1
+        } else {
+            if value >= low { chance = value - spare }
+            at = at + count
+        }
+        chance = chance - 1
+        left = left - (chance < 0 ? -chance : chance)
+        chances.push(chance)
+        if chance == 0 {
+            var more = 3
+            for more == 3 {
+                more = bitsAt(src, start, at, 2)
+                at = at + 2
+                var i = 0
+                for i < more {
+                    chances.push(0)
+                    i = i + 1
+                }
+            }
+        }
+    }
+    after := start + floor((at + 7) / 8)
+    if left < 0 || chances.length > symbols || after > end { return bad() }
+    return Chances { table: machine(chances, bits), end: after }
+}
+
+func readHuffman(state: State, start: number, end: number) number {
+    src := state.src
+    head := src.at(start)
+    var weights: number[] = []
+    var after = start + 1
+    if start >= end {
+        state.problem = "broken table"
+        return end
+    }
+    if head >= 128 {
+        count := head - 127
+        after = after + floor((count + 1) / 2)
+        if after > end {
+            state.problem = "broken table"
+            return end
+        }
+        var i = 0
+        for i < count {
+            pair := src.at(start + 1 + (i >> 1))
+            weights.push(i % 2 == 0 ? pair >> 4 : pair & 15)
+            i = i + 1
+        }
+    } else {
+        after = after + head
+        if after > end {
+            state.problem = "broken table"
+            return end
+        }
+        read := readMachine(state, start + 1, after, 6, 256)
+        if state.problem != "" { return end }
+        table := read.table
+        back := openBack(state, read.end, after)
+        var one = take(src, back, table.bits)
+        var two = take(src, back, table.bits)
+        for state.problem == "" {
+            weights.push(table.symbols[one])
+            one = table.next[one] + take(src, back, table.counts[one])
+            if back.left < 0 {
+                weights.push(table.symbols[two])
+                break
+            }
+            weights.push(table.symbols[two])
+            two = table.next[two] + take(src, back, table.counts[two])
+            if back.left < 0 {
+                weights.push(table.symbols[one])
+                break
+            }
+            if weights.length > 255 { state.problem = "broken table" }
+        }
+    }
+    // The last weight is not written: it is what makes the sum a power of two.
+    var sum = 0
+    for weight in weights { if weight > 0 { sum = sum + power(weight - 1) } }
+    bits := highBit(sum) + 1
+    rest := power(bits) - sum
+    last := highBit(rest) + 1
+    if sum == 0 || bits > 11 || power(last - 1) != rest || weights.length > 255 {
+        state.problem = "broken table"
+        return end
+    }
+    weights.push(last)
+    var symbols: number[] = []
+    var counts: number[] = []
+    var none: number[] = []
+    var weight = 1
+    for weight <= bits {
+        for symbol, own := range weights {
+            if own != weight { continue }
+            var i = power(weight - 1)
+            for i > 0 {
+                symbols.push(symbol)
+                counts.push(bits + 1 - weight)
+                i = i - 1
+            }
+        }
+        weight = weight + 1
+    }
+    state.huffman = Table { bits, symbols, counts, next: none }
+    return after
+}
+
+// ---- Literals ----
+
+func huffmanStream(state: State, start: number, end: number, count: number, out: number[]) void {
+    src := state.src
+    table := state.huffman
+    back := openBack(state, start, end)
+    if state.problem != "" { return }
+    bits := table.bits
+    symbols := table.symbols
+    counts := table.counts
+    base := back.start
+    var left = back.left
+    var i = 0
+    for i < count {
+        seen := bitsAt(src, base, left - bits, bits)
+        out.push(symbols[seen])
+        left = left - counts[seen]
+        i = i + 1
+    }
+    if left != 0 { state.problem = "broken literals" }
+}
+
+struct Literals {
+    data: number[]
+    end: number
+}
+
+func readLiterals(state: State, start: number, end: number) Literals {
+    src := state.src
+    var data: number[] = []
+    bad := () => {
+        state.problem = "broken literals"
+        return Literals { data, end }
+    }
+    if start >= end { return bad() }
+    head := src.at(start)
+    kind := head & 3
+    form := (head >> 2) & 3
+    if kind < 2 {
+        size := form == 1 ? 2 : (form == 3 ? 3 : 1)
+        if start + size > end { return bad() }
+        count := size == 1 ? head >> 3 : (size == 2 ? u16(src, start) >> 4 : (u16(src, start) + src.at(start + 2) * 65536) >> 4)
+        at := start + size
+        if at + (kind == 0 ? count : 1) > end || count > 131072 { return bad() }
+        var i = 0
+        for i < count {
+            data.push(src.at(kind == 0 ? at + i : at))
+            i = i + 1
+        }
+        return Literals { data, end: at + (kind == 0 ? count : 1) }
+    }
+    size := form < 2 ? 3 : form + 2
+    width := form < 2 ? 10 : (form == 2 ? 14 : 18)
+    if start + size > end { return bad() }
+    var value = 0
+    var i = size - 1
+    for i >= 0 {
+        value = value * 256 + src.at(start + i)
+        i = i - 1
+    }
+    value = floor(value / 16)
+    count := value % power(width)
+    packed := floor(value / power(width))
+    var at = start + size
+    after := at + packed
+    if after > end || count > 131072 { return bad() }
+    if kind == 2 { at = readHuffman(state, at, after) }
+    if state.problem != "" { return Literals { data, end } }
+    if state.huffman.bits < 0 { return bad() }
+    if form == 0 {
+        huffmanStream(state, at, after, count, data)
+        return Literals { data, end: after }
+    }
+    if at + 6 > after { return bad() }
+    one := at + 6 + u16(src, at)
+    two := one + u16(src, at + 2)
+    three := two + u16(src, at + 4)
+    each := floor((count + 3) / 4)
+    if three > after || each * 3 > count { return bad() }
+    huffmanStream(state, at + 6, one, each, data)
+    huffmanStream(state, one, two, each, data)
+    huffmanStream(state, two, three, each, data)
+    huffmanStream(state, three, after, count - each * 3, data)
+    return Literals { data, end: after }
+}
+
+// ---- Sequences: copy some literals, then some of what is already there ----
+
+const LENGTH_BASE = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+const LENGTH_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const MATCH_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+const MATCH_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const LENGTH_CHANCES = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const MATCH_CHANCES = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+const OFFSET_CHANCES = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+// One of the three tables, as its mode says: ready-made, one symbol, written
+// here, or the same as before.
+func pickTable(state: State, mode: number, before: Table, ready: number[], readyBits: number, most: number, symbols: number, at: number, end: number) Chances {
+    if mode == 0 { return Chances { table: machine(ready, readyBits), end: at } }
+    if mode == 1 && at < end && state.src.at(at) < symbols { return Chances { table: Table { bits: 0, symbols: [state.src.at(at)], counts: [0], next: [0] }, end: at + 1 } }
+    if mode == 2 { return readMachine(state, at, end, most, symbols) }
+    if mode != 3 || before.bits < 0 { state.problem = "broken table" }
+    return Chances { table: before, end: at }
+}
+
+func copyLiterals(out: number[], literals: number[], at: number, count: number) void {
+    end := at + count
+    var i = at
+    for i < end {
+        out.push(literals[i])
+        i = i + 1
+    }
+}
+
+func readBlock(state: State, start: number, end: number) void {
+    src := state.src
+    out := state.out
+    literals := readLiterals(state, start, end)
+    if state.problem != "" { return }
+    bad := () => { state.problem = "broken sequences" }
+    var at = literals.end
+    if at >= end { return bad() }
+    var count = src.at(at)
+    at = at + 1
+    if count >= 128 {
+        size := count == 255 ? 2 : 1
+        if at + size > end { return bad() }
+        count = count == 255 ? u16(src, at) + 32512 : (count - 128) * 256 + src.at(at)
+        at = at + size
+    }
+    if count == 0 {
+        if out.length + literals.data.length > state.limit { return bad() }
+        return copyLiterals(out, literals.data, 0, literals.data.length)
+    }
+    if at >= end { return bad() }
+    modes := src.at(at)
+    lengthsRead := pickTable(state, modes >> 6, state.lengths, LENGTH_CHANCES, 6, 9, 36, at + 1, end)
+    if state.problem != "" { return }
+    offsetsRead := pickTable(state, (modes >> 4) & 3, state.offsets, OFFSET_CHANCES, 5, 8, 32, lengthsRead.end, end)
+    if state.problem != "" { return }
+    matchesRead := pickTable(state, (modes >> 2) & 3, state.matches, MATCH_CHANCES, 6, 9, 53, offsetsRead.end, end)
+    if state.problem != "" { return }
+    lengths := lengthsRead.table
+    offsets := offsetsRead.table
+    matches := matchesRead.table
+    state.lengths = lengths
+    state.offsets = offsets
+    state.matches = matches
+
+    back := openBack(state, matchesRead.end, end)
+    if state.problem != "" { return }
+    var lengthAt = take(src, back, lengths.bits)
+    var offsetAt = take(src, back, offsets.bits)
+    var matchAt = take(src, back, matches.bits)
+    recent := state.recent
+    var used = 0
+    var left = count
+    for left > 0 {
+        left = left - 1
+        lengthCode := lengths.symbols[lengthAt]
+        offsetCode := offsets.symbols[offsetAt]
+        matchCode := matches.symbols[matchAt]
+        raw := power(offsetCode) + take(src, back, offsetCode)
+        size := MATCH_BASE[matchCode] + take(src, back, MATCH_BITS[matchCode])
+        fresh := LENGTH_BASE[lengthCode] + take(src, back, LENGTH_BITS[lengthCode])
+
+        // 1 to 3 mean an offset used lately, counted from the second when no
+        // literals come first.
+        var offset = raw - 3
+        if raw > 3 {
+            recent[2] = recent[1]
+            recent[1] = recent[0]
+            recent[0] = offset
+        } else {
+            which := fresh == 0 ? raw : raw - 1
+            offset = which == 3 ? recent[0] - 1 : recent[which]
+            if which > 1 { recent[2] = recent[1] }
+            if which > 0 {
+                recent[1] = recent[0]
+                recent[0] = offset
+            }
+        }
+        if used + fresh > literals.data.length || out.length + fresh + size > state.limit { return bad() }
+        copyLiterals(out, literals.data, used, fresh)
+        used = used + fresh
+        if offset < 1 || offset > out.length { return bad() }
+        var source = out.length - offset
+        stop := source + size
+        for source < stop {
+            out.push(out[source])
+            source = source + 1
+        }
+        if left > 0 {
+            lengthAt = lengths.next[lengthAt] + take(src, back, lengths.counts[lengthAt])
+            matchAt = matches.next[matchAt] + take(src, back, matches.counts[matchAt])
+            offsetAt = offsets.next[offsetAt] + take(src, back, offsets.counts[offsetAt])
+        }
+    }
+    if back.left != 0 || out.length + literals.data.length - used > state.limit { return bad() }
+    copyLiterals(out, literals.data, used, literals.data.length - used)
+}
+
+// ---- Frames ----
+
+// Gives where the frame ends.
+func readFrame(state: State, start: number) number {
+    src := state.src
+    size := src.size()
+    bad := (problem: string) => {
+        state.problem = problem
+        return size
+    }
+    if size - start < 6 { return bad("truncated") }
+    magic := u32(src, start)
+    if magic >= 407710288 && magic <= 407710303 {
+        // A frame to skip.
+        if size - start < 8 + u32(src, start + 4) { return bad("truncated") }
+        return start + 8 + u32(src, start + 4)
+    }
+    if magic != 4247762216 { return bad("not zstd data") }
+    head := src.at(start + 4)
+    single := (head >> 5) & 1
+    if (head & 3) != 0 { return bad("a dictionary is needed") }
+    counted := head >> 6
+    var at = start + 5 + (single == 1 ? 0 : 1) + (counted == 0 ? single : power(counted))
+    state.huffman = noTable()
+    state.lengths = noTable()
+    state.offsets = noTable()
+    state.matches = noTable()
+    state.recent = [1, 4, 8]
+    var last = false
+    for !last {
+        if at + 3 > size { return bad("truncated") }
+        block := u16(src, at) + src.at(at + 2) * 65536
+        at = at + 3
+        last = block % 2 == 1
+        kind := (block >> 1) & 3
+        length := block >> 3
+        if kind == 3 { return bad("broken block") }
+        if at + (kind == 1 ? 1 : length) > size { return bad("truncated") }
+        if kind == 2 {
+            readBlock(state, at, at + length)
+            if state.problem != "" { return size }
+        } else {
+            if state.out.length + length > state.limit { return bad("more data than expected") }
+            var i = 0
+            for i < length {
+                state.out.push(src.at(kind == 0 ? at + i : at))
+                i = i + 1
+            }
+        }
+        at = at + (kind == 1 ? 1 : length)
+    }
+    return min(size, at + ((head >> 2) & 1) * 4)
+}
+
+// At most `limit` bytes come out.
+export func unzstd(src: Bytes, limit: number) Plain {
+    var out: number[] = []
+    state := State { src, out, limit, huffman: noTable(), lengths: noTable(), offsets: noTable(), matches: noTable(), recent: [1, 4, 8], problem: "" }
+    var at = 0
+    for state.problem == "" && at < src.size() { at = readFrame(state, at) }
+    if src.size() == 0 { state.problem = "truncated" }
+    return Plain { data: out, problem: state.problem != "" ? "zstd: " + state.problem : "" }
+}

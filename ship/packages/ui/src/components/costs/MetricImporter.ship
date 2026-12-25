@@ -1,0 +1,182 @@
+import { readJson } from "std/json"
+import { orgRequest } from "../organization"
+import { dateLabel } from "../records"
+import { zoneChoices } from "../dates"
+import { importerPath, importSchedules, aggregations, sourceAccount, selectSource, changeParameter,
+    importerDraft, importerInput, importerRun } from "./metricImporterModel"
+import { ImporterField } from "./ImporterField"
+import { primary, secondary, field, AmountRow, Empty } from "./Labels"
+
+func RunHistory(id: string, runs: Json, save: (job: Json) => void) {
+    var first = ""
+    var last = ""
+    job := importerRun(id,first,last)
+    return (
+        <div class="flex flex-col gap-2 border-t border-border pt-3">
+            <h4 class="text-sm font-semibold">Run now</h4>
+            <p class="text-xs text-on-surface-faint whitespace-normal">Use the saved importer. Leave the dates blank to use its usual window.</p>
+            <div class="flex gap-2 items-end">
+                <div class="flex flex-col flex-1 gap-1 text-xs">
+                    <span>From</span>
+                    <input type="date" ariaLabel="From" class={field()} value={first} onInput={(v) => { first = v }} />
+                </div>
+                <div class="flex flex-col flex-1 gap-1 text-xs">
+                    <span>To</span>
+                    <input type="date" ariaLabel="To" class={field()} value={last} onInput={(v) => { last = v }} />
+                </div>
+                <button class={secondary()} disabled={job.text("error") != ""} onClick={() => { save(job) }}>Run now</button>
+            </div>
+            {job.text("error") != "" ? <span role="alert" class="text-sm text-danger">{job.text("error")}</span> : null}
+            <h4 class="text-sm font-semibold">Run history</h4>
+            {runs.text("error") != "" ? <span role="alert" class="text-sm text-danger">{runs.text("error")}</span> :
+                runs.rows("runs").length == 0 ? <Empty text="No runs yet." /> : null}
+            {runs.rows("runs").map((row) => (
+                <AmountRow label={row.text("from") + " → " + row.text("to")} detail={row.text("error") == "" ?
+                    row.text("pointsRead") + " points · " + row.text("daysWritten") + " days written" : row.text("error")}
+                    value={row.text("status")} note={dateLabel(row.text("startedAt"),"instant")} />
+            ))}
+        </div>
+    )
+}
+
+func Preview(importer: Json, account: Json, id: string, busy: (next: bool) => void, org: string, token: string) {
+    var loading = false
+    var result = Json {}
+    var current = ""
+    request := importerInput(id,account,importer,"preview")
+    key := org + request.encode()
+    if key != current { current = key; result = Json {} }
+    show := (mode: string) => {
+        job := importerInput(id,account,importer,mode)
+        if loading || job.text("error") != "" { return }
+        loading = true
+        busy(true)
+        spawn (() => {
+            response := readJson(orgRequest(org,token,"POST",job.text("path"),job.get("body").encode()))
+            loading = false
+            busy(false)
+            if current == key { result = response }
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex gap-2 items-center">
+                <button class={secondary()} disabled={loading || request.text("error") != ""} onClick={() => { show("preview") }}>Preview last 14 days</button>
+                {account.get("source").flag("supportsDryRun") ? <button class={secondary()} disabled={loading || request.text("error") != ""}
+                    onClick={() => { show("dry") }}>Dry run</button> : null}
+                {loading ? <span role="status" class="text-sm">Running…</span> : null}
+            </div>
+            {result.text("error") != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{result.text("error")}</span> : null}
+            {result.get("dryRun").present() ? <p class="text-sm whitespace-normal">{result.get("dryRun").text("message")}</p> : null}
+            {result.get("days").present() ? <p class="text-sm">{result.text("days") + " days · " + result.text("pointsRead") + " points"}</p> : null}
+            {result.rows("notes").map((note) => (<span class="text-xs text-on-surface-muted whitespace-normal">{note.asText()}</span>))}
+            {result.rows("values").map((row) => (<AmountRow label={row.text("date")} detail={row.text("label")} value={row.text("value")} note="" />))}
+        </div>
+    )
+}
+
+func Choice(label: string, choices: Json, value: string, change: (next: string) => void) {
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <span>{label}</span>
+            <select ariaLabel={label} class={field()} value={value} onChange={(v: string) => { change(v) }}>
+                {choices.keys().map((id) => (<option value={id}>{choices.text(id)}</option>))}
+            </select>
+        </div>
+    )
+}
+
+export func MetricImporter(org: string, token: string, metric: Json, close: () => void, save: (job: Json) => void) {
+    var loaded = false
+    var owner = ""
+    var failure = ""
+    var draft = Json {}
+    var current = Json {}
+    var sources: Json[] = []
+    var runs = Json {}
+    var busy = false
+    id := metric.text("id")
+    root := importerPath(id)
+    key := org + root
+    if key != owner && root != "" && org != "" {
+        owner = key
+        loaded = false
+        failure = ""
+        spawn (() => {
+            available := readJson(orgRequest(org,token,"GET","/business-metrics/importer-sources",""))
+            existing := readJson(orgRequest(org,token,"GET",root,""))
+            history := readJson(orgRequest(org,token,"GET",root + "/runs?limit=20",""))
+            if owner != key { return }
+            failure = available.text("error") != "" ? available.text("error") : existing.text("error")
+            sources = available.rows("sources")
+            current = existing.get("importer")
+            draft = importerDraft(existing.get("importer"),available.rows("sources"))
+            runs = history
+            loaded = true
+        })()
+    }
+    account := sourceAccount(sources,draft.text("accountId"))
+    source := account.get("source")
+    job := importerInput(id,account,draft,"save")
+    return (
+        <div role="region" ariaLabel={"Importer for " + metric.text("name")} class="flex flex-col gap-3 rounded-xl p-4 bg-surface-raised border border-border">
+            <h3 class="text-base font-semibold">{"Import " + metric.text("name") + " on a schedule"}</h3>
+            {!loaded ? <span role="status" class="text-sm">Loading…</span> : failure != "" ? (
+                <div role="alert" class="flex gap-2 text-sm text-danger">
+                    <span>{failure}</span>
+                    <button class="underline" onClick={() => { owner = "" }}>Retry</button>
+                </div>
+            ) : sources.length == 0 ? <Empty text="No connected accounts can supply business metrics." /> : (
+                <div class="flex flex-col gap-3">
+                    <div class="flex flex-col gap-1 text-xs">
+                        <span>Source account</span>
+                        <select class={field()} ariaLabel="Source account" value={draft.text("accountId")} onChange={(value: string) => {
+                            draft = selectSource(draft,sourceAccount(sources,value))
+                        }}>
+                            {account.text("accountId") == "" ? <option value="">Choose…</option> : null}
+                            {sources.map((entry) => (<option value={entry.text("accountId")}>{entry.text("accountName") + " · " + entry.get("source").text("label")}</option>))}
+                        </select>
+                        <p class="text-on-surface-faint whitespace-normal">{source.text("description") +
+                            (source.text("readOnly") == "enforced" ? " Read-only access is enforced by the provider." :
+                                source.text("readOnly") == "validated" ? " Only single SELECT or WITH statements are accepted. Use a read-only role as well." : "")}</p>
+                    </div>
+                    {source.text("kind") == "sql" ? <p class="text-xs whitespace-normal">Return one row per day with day and value columns and an optional label.</p> : null}
+                    {source.rows("fields").map((item) => (
+                        <ImporterField org={org} token={token} account={account.text("accountId")} item={item} params={draft.get("params")}
+                            change={(value: string) => { draft = draft.set("params",changeParameter(source,draft.get("params"),item.text("key"),value)) }} />
+                    ))}
+                    <div class="grid grid-cols-2 gap-2">
+                        <Choice label="Aggregation" choices={aggregations()} value={draft.text("aggregation")} change={(v: string) => { draft = draft.set("aggregation",v) }} />
+                        <Choice label="Schedule" choices={importSchedules()} value={draft.text("schedule")} change={(v: string) => { draft = draft.set("schedule",v) }} />
+                        <div class="flex flex-col gap-1 text-xs">
+                            <span>Trailing days</span>
+                            <input ariaLabel="Trailing days" min={1} max={730} type="number" value={draft.text("backfillDays")} class={field()}
+                                onInput={(v) => { draft = draft.set("backfillDays",v) }} />
+                        </div>
+                        <div class="flex flex-col gap-1 text-xs">
+                            <span>Timezone</span>
+                            <select class={field()} ariaLabel="Timezone" value={draft.text("timezone")} onChange={(v: string) => { draft = draft.set("timezone",v) }}>
+                                {zoneChoices(draft.text("timezone")).map((zone) => (<option value={zone}>{zone}</option>))}
+                            </select>
+                        </div>
+                    </div>
+                    <div class="flex gap-2 items-center text-sm">
+                        <input ariaLabel="Run on the schedule" type="checkbox" checked={draft.flag("enabled")} onChange={(v: bool) => { draft = draft.set("enabled",v) }} />
+                        <span>Run on the schedule</span>
+                    </div>
+                    {job.text("error") != "" ? <p class="text-sm text-warning">{job.text("error")}</p> : null}
+                    <Preview id={id} importer={draft} account={account} busy={(next: bool) => { busy = next }} org={org} token={token} />
+                </div>
+            )}
+            {current.text("id") != "" ? <RunHistory id={id} runs={runs} save={save} /> : null}
+            <div class="flex items-center gap-2">
+                {current.text("id") != "" ? <button class="text-sm text-danger underline" disabled={busy} onClick={() => {
+                    save(Json { method: "DELETE", path: root, prompt: "Remove this importer? Values already reported will be kept." })
+                }}>Remove importer</button> : null}
+                <div class="flex-1" />
+                <button class={secondary()} disabled={busy} onClick={close}>Close</button>
+                <button class={primary()} disabled={busy || !loaded || failure != "" || job.text("error") != ""} onClick={() => { save(job) }}>Save importer</button>
+            </div>
+        </div>
+    )
+}

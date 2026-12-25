@@ -1,0 +1,387 @@
+import { indexBy, jsonValue } from "std/json"
+import { sorted, includes } from "std/collections"
+import { isoFromMillis, isoMillis } from "std/time"
+import { len, substring, trim, toLower, startsWith } from "std/str"
+import { findMatches, testPattern } from "std/regex"
+import { compareLabels } from "std/intl"
+import { finite, floor, parseNumber } from "std/math"
+import { typeKey, typeIndex, identity } from "./records"
+
+export func instant(value: Json) Json {
+    text := trim(value.asText())
+    if value.kind() == "number" || testPattern("^[0-9]+(\\.[0-9]+)?$","",text) {
+        epoch := parseNumber(text)
+        if !finite(epoch) || epoch < 100000000 { return jsonValue(null) }
+        return jsonValue(epoch >= 1000000000000 ? epoch : epoch * 1000)
+    }
+    if value.kind() != "string" || text == "" { return jsonValue(null) }
+    // Go providers can include both a numeric time zone and its abbreviation.
+    go := findMatches("^([0-9-]+) ([0-9:.]+) ([+-][0-9]{2})([0-9]{2})( [A-Z]{3,4})?$","",text).at(0)
+    if go.present() {
+        return jsonValue(isoMillis(go.at(1).asText() + "T" + go.at(2).asText() + go.at(3).asText() + ":" + go.at(4).asText()))
+    }
+    return jsonValue(isoMillis(text))
+}
+
+func severity(days: number, lead: number) string {
+    if days < 0 { return "expired" }
+    if days < 7 { return "critical" }
+    if days < 30 { return "warning" }
+    return days <= lead ? "upcoming" : "ok"
+}
+
+func version(raw: string) string {
+    text := toLower(trim(raw))
+    return testPattern("^v[0-9]","",text) ? substring(text,1,len(text)) : text
+}
+
+func oneOf(options: Json[], value: string) bool {
+    for item in options {
+        if toLower(item.asText()) == toLower(trim(value)) { return true }
+    }
+    return false
+}
+
+// Expiry and local savings must pick the same calendar entry. A boolean
+// flag or an object is not a provider version, even if it stringifies.
+export func supportValue(value: Json) string {
+    if value.kind() == "string" { return trim(value.asText()) }
+    return value.kind() == "number" && finite(value.asNum()) ? value.asText() : ""
+}
+
+export func supportRelease(decl: Json, fields: Json) Json {
+    current := version(supportValue(fields.get(decl.text("versionFieldKey"))))
+    engine := supportValue(fields.get(decl.text("engineFieldKey")))
+    if current == "" { return jsonValue(null) }
+    for release in decl.rows("releases") {
+        if release.get("engines").present() && (engine == "" || !oneOf(release.rows("engines"),engine)) { continue }
+        for key in release.rows("versions") {
+            prefix := version(key.asText())
+            if prefix == "" || !startsWith(current,prefix) { continue }
+            if !testPattern("^[0-9a-z]","",substring(current,len(prefix),len(current))) { return release }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func chargedByPolicy(decl: Json, fields: Json) bool {
+    for condition in decl.rows("chargedWhen") {
+        actual := supportValue(fields.get(condition.text("fieldKey")))
+        if condition.get("in").present() {
+            if actual == "" || !oneOf(condition.rows("in"),actual) { return false }
+        } else if actual != "" && condition.get("notIn").present() && oneOf(condition.rows("notIn"),actual) { return false }
+    }
+    return true
+}
+
+func deadline(info: Json, key: string, kind: string, label: string, basis: string, due: number, time: number, lead: number) Json {
+    remaining := floor((due - time) / 86400000)
+    return info.merge(Json {
+        fieldKey: key, kind, label, basis, dueAt: isoFromMillis(due),
+        daysRemaining: remaining, severity: severity(remaining,lead)
+    })
+}
+
+func support(info: Json, decl: Json, fields: Json, time: number, lead: number) Json {
+    release := supportRelease(decl,fields)
+    if !release.present() { return jsonValue(null) }
+    key := decl.text("versionFieldKey")
+    name := release.text("product") + " " + trim(fields.text(key)) + ": "
+    start := isoMillis(release.text("standardSupportEnds") + "T00:00:00Z") + 86400000
+    if !finite(start) { return jsonValue(null) }
+    if time < start {
+        label := release.get("surcharge").present() && chargedByPolicy(decl,fields) ? "extended support surcharge starts" : "standard support ends"
+        return deadline(info,key,"extended-support",name + label,"expiry",start,time,lead)
+    }
+    end := isoMillis(release.text("extendedSupportEnds") + "T00:00:00Z") + 86400000
+    if !finite(end) { return jsonValue(null) }
+    return deadline(info,key,"extended-support",name + "extended support ends (forced upgrade)","expiry",end,time,lead)
+}
+
+func order(a: Json, b: Json) number {
+    due := compareLabels(a.text("dueAt"),b.text("dueAt"))
+    if due != 0 { return due }
+    name := compareLabels(a.text("displayName"),b.text("displayName"))
+    return name != 0 ? name : compareLabels(a.text("fieldKey"),b.text("fieldKey"))
+}
+
+export func expiryFeed(input: Json, time: number, lead: number) Json {
+    if input.text("error") != "" { return input }
+    types := typeIndex(input)
+    accounts := indexBy(input.rows("accounts"),"id")
+    var items: Json[] = []
+    for resource in input.rows("resources") {
+        kind := types.get(typeKey(resource))
+        account := accounts.get(resource.text("accountId"))
+        fields := resource.get("fields")
+        if !kind.present() || !account.present() || fields.kind() != "object" { continue }
+        info := identity(resource,kind,account)
+        for rule in kind.rows("expiryFields") {
+            key := rule.text("fieldKey")
+            age := rule.text("from") == "created"
+            var date = instant(fields.get(key))
+            if !date.present() && age && rule.text("fallbackFieldKey") != "" {
+                date = instant(fields.get(rule.text("fallbackFieldKey")))
+            }
+            if !date.present() { continue }
+            category := rule.text("kind")
+            defaultAge := includes(["access-key","api-token","secret-version"],category) ? 90 : 365
+            days := rule.get("maxAgeDays").present() ? rule.num("maxAgeDays") : defaultAge
+            due := date.asNum() + (age ? days * 86400000 : 0)
+            items.push(deadline(info,key,category,rule.text("label"),age ? "age" : "expiry",due,time,lead))
+        }
+        if kind.get("extendedSupport").present() {
+            item := support(info,kind.get("extendedSupport"),fields,time,lead)
+            if item.present() { items.push(item) }
+        }
+    }
+    var counts = Json { expired: 0, critical: 0, warning: 0, upcoming: 0, ok: 0 }
+    for item in items {
+        level := item.text("severity")
+        counts = counts.set(level,counts.num(level) + 1)
+    }
+    return Json { items: sorted(items,(a: Json,b: Json) => order(a,b)), totalCount: items.length, counts, leadDays: lead, generatedAt: isoFromMillis(time) }
+}
+
+[cfg(test)]
+mod tests {
+    import { inventoryDefinitions } from "@infrawrench/ship-plugins/catalog"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func saved_deadlines_follow_desktop_cutoffs_for_epoch_iso_go_timestamps_and_age_fallback() {
+        nowMs := isoMillis("2026-07-05T00:00:00Z")
+        var dateValues: Json[] = [
+            jsonValue("bad"),
+            jsonValue(0),
+            jsonValue(null),
+            jsonValue(""),
+            jsonValue(nowMs / 1000),
+            jsonValue("" + nowMs),
+            jsonValue("2026-07-05 03:00:00 +0300 EAT")
+        ]
+        for offset in [-1, 0, 1, 6, 7, 29, 30, 59, 60, 61, 90] {
+            dateValues.push(jsonValue(isoFromMillis(nowMs + offset * 86400000)))
+        }
+
+        resourceTypes := [
+            Json {
+                id: "key",
+                displayName: "Key",
+                expiryFields: [
+                    Json {
+                        kind: "access-key",
+                        fieldKey: "created",
+                        fallbackFieldKey: "backup",
+                        from: "created",
+                        label: "Age"
+                    },
+                    Json {
+                        kind: "tls-cert",
+                        fieldKey: "deadline",
+                        from: "expiry",
+                        label: "Expiry"
+                    }
+                ]
+            }
+        ]
+        var resources: Json[] = []
+        var idx = 0
+        for val in dateValues {
+            resources.push(Json {
+                id: "" + idx,
+                accountId: "lab",
+                pluginId: "p",
+                displayName: "Resource " + idx,
+                externalId: jsonValue(null),
+                resourceTypeId: "key",
+                fields: Json { created: val, backup: "2026-01-01", deadline: val }
+            })
+            idx = idx + 1
+        }
+        input := Json {
+            plugins: [Json { id: "p", displayName: "Fixture", resourceTypes: resourceTypes }],
+            accounts: [Json { id: "lab", displayName: "Lab", pluginId: "p" }],
+            resources: resources
+        }
+
+        expectedUpcoming := [1, 3, 10]
+        expectedOk := [18, 16, 9]
+        leads := [30, 60, 90]
+        var li = 0
+        for li < leads.length {
+            lead := leads[li]
+            feed := expiryFeed(input, nowMs, lead)
+            assertEq(feed.num("totalCount"), 32)
+            assertEq(feed.num("leadDays"), lead)
+            assertEq(feed.text("generatedAt"), isoFromMillis(nowMs))
+
+            counts := feed.get("counts")
+            assertEq(counts.num("expired"), 5)
+            assertEq(counts.num("critical"), 6)
+            assertEq(counts.num("warning"), 2)
+            assertEq(counts.num("upcoming"), expectedUpcoming[li])
+            assertEq(counts.num("ok"), expectedOk[li])
+
+            items := feed.rows("items")
+            assertEq(items.length, 32)
+            // First 4 items are fallback created dates ("2026-01-01" + 90d = 2026-04-01, -95 days).
+            assertEq(items[0].text("resourceId"), "0")
+            assertEq(items[0].text("fieldKey"), "created")
+            assertEq(items[0].text("basis"), "age")
+            assertEq(items[0].num("daysRemaining"), -95)
+            assertEq(items[0].text("severity"), "expired")
+            assertEq(items[4].text("fieldKey"), "deadline")
+            assertEq(items[4].text("basis"), "expiry")
+            assertEq(items[4].num("daysRemaining"), -1)
+            assertEq(items[4].text("severity"), "expired")
+
+            // Epoch seconds (id 4), ms string (id 5), Go EAT (id 6) and ISO 0d (id 8) all land at 0d.
+            var zeroDeadlines = 0
+            for entry in items {
+                if entry.text("fieldKey") == "deadline" && entry.num("daysRemaining") == 0 {
+                    zeroDeadlines = zeroDeadlines + 1
+                    assertEq(entry.text("severity"), "critical")
+                }
+            }
+            assertEq(zeroDeadlines, 4)
+
+            // Verify monotonic sort order by (dueAt, displayName, fieldKey).
+            var i = 1
+            for i < items.length {
+                assert(order(items[i - 1], items[i]) <= 0)
+                i = i + 1
+            }
+            li = li + 1
+        }
+    }
+
+    [test]
+    func support_calendar_deadlines_use_provider_declarations_release_boundaries_and_charge_conditions() {
+        plugins := inventoryDefinitions()
+        var accounts: Json[] = []
+        var resources: Json[] = []
+        for plugin in plugins.list() {
+            pid := plugin.text("id")
+            accounts.push(Json {
+                id: pid,
+                displayName: plugin.text("displayName"),
+                pluginId: pid
+            })
+            for resType in plugin.rows("resourceTypes") {
+                decl := resType.get("extendedSupport")
+                if !decl.present() { continue }
+                verKey := decl.text("versionFieldKey")
+                engKey := decl.text("engineFieldKey")
+                var ri = 0
+                for release in decl.rows("releases") {
+                    var fields = Json {}
+                    fields = fields.set(verKey, "v" + release.rows("versions")[0].asText() + ".3")
+                    engines := release.rows("engines")
+                    if engKey != "" && engines.length > 0 {
+                        fields = fields.set(engKey, engines[0])
+                    }
+                    resources.push(Json {
+                        accountId: pid,
+                        id: pid + ":" + resType.text("id") + ":" + ri,
+                        pluginId: pid,
+                        displayName: "Service " + ri,
+                        externalId: jsonValue(null),
+                        resourceTypeId: resType.text("id"),
+                        fields: fields
+                    })
+                    ri = ri + 1
+                }
+            }
+        }
+        assert(resources.length > 0)
+        input := Json { plugins: plugins, accounts: accounts, resources: resources }
+
+        for year in [2023, 2026, 2029, 2033] {
+            nowMs := isoMillis("" + year + "-06-04T00:00:00Z")
+            feed := expiryFeed(input, nowMs, 60)
+            items := feed.rows("items")
+            assertEq(feed.num("totalCount"), items.length)
+            assertEq(feed.num("leadDays"), 60)
+            assertEq(feed.text("generatedAt"), isoFromMillis(nowMs))
+
+            counts := feed.get("counts")
+            totalCounts := counts.num("expired") + counts.num("critical") +
+                counts.num("warning") + counts.num("upcoming") + counts.num("ok")
+            assertEq(totalCounts, items.length)
+
+            var i = 0
+            for i < items.length {
+                entry := items[i]
+                assertEq(entry.text("kind"), "extended-support")
+                assertEq(entry.text("basis"), "expiry")
+                assertEq(entry.text("severity"), severity(entry.num("daysRemaining"), 60))
+                if i > 0 {
+                    assert(order(items[i - 1], entry) <= 0)
+                }
+                i = i + 1
+            }
+            if year == 2023 {
+                assert(counts.num("ok") > 0)
+            }
+            if year == 2033 {
+                assert(counts.num("expired") > 0)
+            }
+        }
+
+        // Verify version prefix boundaries, value sanitization, and charge conditions.
+        assertEq(supportValue(jsonValue(true)), "")
+        assertEq(supportValue(Json { v: "1.0" }), "")
+        assertEq(supportValue(jsonValue(14)), "14")
+
+        sampleDecl := Json {
+            versionFieldKey: "version",
+            engineFieldKey: "engine",
+            chargedWhen: [
+                Json { fieldKey: "tier", "in": ["standard"] },
+                Json { fieldKey: "plan", notIn: ["free"] }
+            ],
+            releases: [
+                Json {
+                    product: "Demo",
+                    versions: ["1.3"],
+                    engines: ["pg"],
+                    standardSupportEnds: "2026-01-01",
+                    extendedSupportEnds: "2027-01-01"
+                },
+                Json {
+                    product: "Demo",
+                    versions: ["1.30"],
+                    engines: ["pg"],
+                    standardSupportEnds: "2026-06-01",
+                    extendedSupportEnds: "2027-06-01",
+                    surcharge: true
+                }
+            ]
+        }
+        matched := supportRelease(sampleDecl, Json { version: "v1.30.3", engine: "PG" })
+        assertEq(matched.text("standardSupportEnds"), "2026-06-01")
+        assert(!supportRelease(sampleDecl, Json { version: "v1.30.3", engine: "mysql" }).present())
+        assertEq(chargedByPolicy(sampleDecl, Json { tier: "standard", plan: "pro" }), true)
+        assertEq(chargedByPolicy(sampleDecl, Json { tier: "standard", plan: "free" }), false)
+        assertEq(chargedByPolicy(sampleDecl, Json { tier: "basic", plan: "pro" }), false)
+
+        beforeStd := support(
+            Json { displayName: "db" },
+            sampleDecl,
+            Json { version: "v1.30.3", engine: "pg", tier: "standard", plan: "pro" },
+            isoMillis("2026-05-01T00:00:00Z"),
+            60
+        )
+        assertContains(beforeStd.text("label"), "extended support surcharge starts")
+
+        afterStd := support(
+            Json { displayName: "db" },
+            sampleDecl,
+            Json { version: "v1.30.3", engine: "pg", tier: "standard", plan: "pro" },
+            isoMillis("2026-07-01T00:00:00Z"),
+            60
+        )
+        assertContains(afterStd.text("label"), "extended support ends (forced upgrade)")
+    }
+}

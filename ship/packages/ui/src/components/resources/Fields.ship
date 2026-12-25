@@ -1,0 +1,186 @@
+import { jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { toUpper } from "std/str"
+import { parseNumber } from "std/math"
+import { copyText, openExternalUrl } from "std/app"
+import { MetricChart } from "./MetricChart"
+import { sleep } from "std/time"
+
+export func StatusMark(state: string) {
+    status := jsonField(state,"status")
+    return (
+        <div class="flex items-center gap-1.5">
+            {status == "error" || status == "degraded" ? (<icon name="incidents" class={status == "error" ? "size-3.5 text-danger" : "size-3.5 text-warning"} />) : null}
+            <span class="text-xs text-on-surface-tertiary">{jsonField(state,"label")}</span>
+        </div>
+    )
+}
+
+func CopyValue(value: string) {
+    var copied = ""
+    return (
+        <button ariaLabel={copied == "yes" ? "Copied" : "Copy"} title={copied == "yes" ? "Copied" : "Copy"}
+            class={copied == "yes" ? "size-6 rounded shrink-0 flex items-center justify-center text-success bg-success/10" : "size-6 shrink-0 flex items-center justify-center rounded text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-overlay"}
+            onClick={() => {
+                if copyText(value) {
+                    copied = "yes"
+                    spawn (() => { sleep(1200); copied = "" })()
+                } else { copied = "failed" }
+            }}>
+            <icon name={copied == "yes" ? "check" : (copied == "failed" ? "incidents" : "copy")} class="size-3.5" />
+        </button>
+    )
+}
+
+func Attribute(item: string, scope: string, last: bool, dispatch: (action: string) => void) {
+    var revealed = ""
+    var interaction = 0
+    slot := scope + "/" + jsonField(item,"key")
+    if revealed != "" && revealed != slot { revealed = "" }
+    value := jsonField(item,"value")
+    resolution := jsonField(value,"resolution")
+    secret := jsonField(item,"sensitive") == "true"
+    return (
+        <div class={last ? "flex items-start justify-between gap-4 py-1.5" : "flex items-start justify-between gap-4 py-1.5 border-b border-border"}>
+            <span class="text-xs text-on-surface-muted shrink-0 w-32">{jsonField(item,"key")}</span>
+            {jsonFieldKind(item,"value") == "object" ? (
+                <div class="flex gap-2 items-center">
+                    <span class="text-xs text-on-surface-muted">{jsonField(resolution,"kind") == "output-ref" ? "from: " + jsonField(resolution,"sourceResourceId") : "•••••"}</span>
+                    <button class="text-xs text-accent hover:underline" onClick={() => { dispatch(value) }}>Reroll</button>
+                </div>
+            ) : (
+                <div class="flex flex-1 min-w-0 justify-end gap-4 items-start">
+                    {secret ? (
+                        <button class="text-sm text-on-surface-secondary font-mono" ariaLabel={revealed == slot ? "Hide value" : "Reveal value"}
+                            onClick={() => {
+                                interaction = interaction + 1
+                                epoch := interaction
+                                revealed = revealed == slot ? "" : slot
+                                if revealed != "" {
+                                    spawn (() => { sleep(15000); if epoch == interaction { revealed = "" } })()
+                                }
+                            }} onBlur={() => { revealed = "" }}>
+                            {revealed == slot ? value : "••••••••"}
+                        </button>
+                    ) : (<span class="text-sm text-on-surface-secondary text-right whitespace-normal">{value}</span>)}
+                    {secret || jsonField(item,"copyable") == "true" ? (<CopyValue value={value} />) : null}
+                </div>
+            )}
+        </div>
+    )
+}
+
+func Action(node: string, dispatch: (action: string) => void) {
+    variant := jsonField(node,"variant")
+    return (
+        <button class={variant == "danger" ? "px-3 py-1.5 rounded text-sm bg-red-900 text-danger-strong hover:bg-red-800" : (variant == "ghost" ? "px-3 py-1.5 rounded text-sm text-on-surface-tertiary hover:bg-surface-overlay" : "px-3 py-1.5 rounded text-sm text-on-surface-secondary bg-surface-overlay hover:bg-surface-sunken")}
+            onClick={() => { dispatch(node) }}>{jsonField(node,"label")}</button>
+    )
+}
+
+func columnWidth(column: string) string {
+    width := jsonField(column,"width")
+    if width == "narrow" { return "w-24 shrink-0 px-4 py-3" }
+    return width == "wide" ? "flex-1 min-w-48 px-4 py-3" : "flex-1 min-w-24 px-4 py-3"
+}
+
+func TableCell(col: string, row: string, first: bool, emphasize: bool, dispatch: (action: string) => void) {
+    key := jsonField(col,"key")
+    cells := jsonField(row,"cells")
+    value := jsonField(cells,key)
+    indent := first && jsonField(row,"depth") != "" ? parseNumber(jsonField(row,"depth")) * 16 : 0
+    color := value == "" ? "text-on-surface-faint" : (emphasize && first ? "font-medium text-on-surface" : "text-on-surface-secondary")
+    return (
+        <div class={columnWidth(col)}>
+            {jsonFieldKind(cells,key) == "object" ? (
+                <Action node={value} dispatch={dispatch} />
+            ) : (
+                <div class="flex min-w-0 w-full items-start">
+                    {indent > 0 ? (<div class="shrink-0" pixelWidth={indent} />) : null}
+                    <span class={"text-sm whitespace-normal min-w-0 flex-1 " + color + (jsonField(col,"mono") == "true" ? " font-mono" : "")}>{value == "" ? "-" : value}</span>
+                </div>
+            )}
+        </div>
+    )
+}
+
+func DetailTable(node: string, dispatch: (action: string) => void) {
+    columns := jsonSubArray(node,"columns")
+    rows := jsonSubArray(node,"rows")
+    emphasize := jsonField(node,"emphasizeFirstColumn") == "true"
+    return (
+        <div class="flex flex-col overflow-x-auto rounded border border-border bg-surface-overlay/40">
+            <div class="flex border-b border-border bg-surface-overlay/60">
+                {columns.map((col) => (<span class={columnWidth(col) + " text-xs text-on-surface-muted font-semibold tracking-wide"}>{toUpper(jsonField(col,"label"))}</span>))}
+            </div>
+            {rows.length == 0 ? (<span class="text-xs text-on-surface-muted p-4 text-center">No rows</span>) : null}
+            {rows.map((row) => (
+                <div class={row == rows[rows.length - 1] ? "flex hover:bg-surface-overlay/40" : "flex border-b border-border hover:bg-surface-overlay/40"}>
+                    {columns.map((col) => (
+                        <TableCell col={col} row={row} first={col == columns[0]} emphasize={emphasize} dispatch={dispatch} />
+                    ))}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func DetailNode(node: string, level: number, scope: string, dispatch: (action: string) => void) {
+    kind := jsonField(node,"kind")
+    variant := jsonField(node,"variant")
+    color := jsonField(node,"color")
+    items := jsonSubArray(node,"items")
+    label := jsonField(node,"label")
+    if level > 16 { return <span class="text-xs text-danger">Section nested too deeply</span> }
+    if kind == "metric-chart" && jsonSubArray(node,"series").length > 0 { return <MetricChart node={node} /> }
+    if kind == "key-value-list" {
+        return (
+            <div class="flex flex-col">
+                {items.map((item) => (<Attribute scope={scope} item={item} last={item == items[items.length - 1]} dispatch={dispatch} />))}
+            </div>
+        )
+    }
+    if kind == "section" {
+        return (
+            <div class="flex flex-col gap-3">
+                {jsonField(node,"title") != "" ? (<span class="text-xs font-semibold tracking-wide text-on-surface-muted">{toUpper(jsonField(node,"title"))}</span>) : null}
+                {jsonSubArray(node,"children").map((child) => (<DetailNode scope={scope} node={child} level={level + 1} dispatch={dispatch} />))}
+            </div>
+        )
+    }
+    if kind == "grid" {
+        return (
+            <div class={jsonField(node,"columns") == "1" ? "flex flex-col gap-4" : jsonField(node,"columns") == "4" ? "grid grid-cols-4 gap-4" : jsonField(node,"columns") == "3" ? "grid grid-cols-3 gap-4" : "grid grid-cols-2 gap-4"}>
+                {items.map((item) => (<div class="flex flex-col min-w-0"><DetailNode scope={scope} node={item} level={level + 1} dispatch={dispatch} /></div>))}
+            </div>
+        )
+    }
+    if kind == "badge" {
+        return (
+            <div class="flex">
+                <span class={color == "green" ? "text-xs px-2 py-0.5 rounded text-success bg-success/10" : (color == "red" ? "text-xs px-2 py-0.5 rounded text-danger bg-danger/10" : (color == "yellow" ? "text-xs px-2 py-0.5 rounded text-warning bg-warning/10" : (color == "blue" ? "text-xs px-2 py-0.5 rounded text-info bg-info/10" : "text-xs px-2 py-0.5 rounded text-on-surface-secondary bg-surface-raised")))}>{label}</span>
+            </div>
+        )
+    }
+    if kind == "status-dot" { return <StatusMark state={node} /> }
+    if kind == "table" { return <DetailTable node={node} dispatch={dispatch} /> }
+    if kind == "action" { return <div class="flex"><Action node={node} dispatch={dispatch} /></div> }
+    if kind == "link" {
+        url := jsonField(node,"url")
+        return (
+            <div class="flex">
+                <button class="text-accent text-sm underline" onClick={() => { openExternalUrl(url) }}>{label}</button>
+            </div>
+        )
+    }
+    if variant == "mono" {
+        return (
+            <div class="flex items-start gap-2 p-3 rounded bg-surface-raised/50">
+                <span class="flex-1 text-xs font-mono text-on-surface-secondary whitespace-pre-wrap">{jsonField(node,"content")}</span>
+                {jsonField(node,"copyable") == "true" ? (<CopyValue value={jsonField(node,"content")} />) : null}
+            </div>
+        )
+    }
+    return (
+        <p class={variant == "muted" ? "text-xs text-on-surface-muted whitespace-normal" : (variant == "heading" ? "text-lg font-semibold text-on-surface whitespace-normal" : (variant == "subheading" ? "text-sm font-medium text-on-surface-secondary whitespace-normal" : "text-sm text-on-surface-secondary whitespace-normal"))}>{jsonField(node,"content")}</p>
+    )
+}

@@ -1,0 +1,26 @@
+import { SshClient, sshExec } from "std/ssh"
+import { HostReview } from "./trust"
+import { withConnection } from "./connection"
+
+export struct Command {
+    command: string
+    stdin: Json
+    timeout: number
+    limit: number
+    progress?: async (text: string) => bool
+}
+
+export func execute(path: string, config: Json, review: HostReview, request: Command) Json {
+    onData := (chunk: string) => {
+        if request.progress != null {
+            cb := request.progress
+            return cb(chunk)
+        }
+        return true
+    }
+    hasStdin := request.stdin.present()
+    stdinText := hasStdin ? request.stdin.asText() : ""
+    return withConnection(path, config, review, request.timeout, (client: SshClient) => {
+        return sshExec(client, request.command, stdinText, hasStdin, request.limit, onData)
+    })
+}

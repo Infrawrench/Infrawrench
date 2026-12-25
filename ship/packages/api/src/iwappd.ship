@@ -1,0 +1,108 @@
+import { gzip } from "std/archive"
+import { Bytes, fromBase64, noBytes } from "std/bytes"
+import { get as envGet } from "std/env"
+import { fetchOnce } from "std/host"
+import { eprintln } from "std/io"
+import { JsValue, call, jsDeferred, jsUndefined, sync } from "std/js"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { lastIndexOf, len, substring, trim } from "std/str"
+import { now } from "std/time"
+import { endTar, feedTar, readTar } from "./tar"
+import { unxz } from "./xz"
+
+// The program that runs applications on a customer's host. It is built apart
+// from this server, which downloads the current build and keeps it a while.
+
+const ORIGIN = "https://iwappd-hash-asset-downloader.infrawrench.com"
+const X86 = "iwappd-x86_64-unknown-linux-musl"
+const ARM = "iwappd-aarch64-unknown-linux-musl"
+const KEEP_MS = 600000
+const LARGEST_ARCHIVE = 67108864
+const LARGEST_UNPACKED = 268435456
+
+export struct Program {
+    // Gzipped.
+    data: Bytes
+    problem: string
+}
+
+struct Builds {
+    hash: string
+    x86: Bytes
+    arm: Bytes
+    checkedAt: number
+}
+
+struct Shelf {
+    builds: Builds
+    // The download under way, for whoever else needs it meanwhile.
+    loading: JsValue
+}
+
+const shelf = Shelf { builds: Builds { hash: "", x86: noBytes(), arm: noBytes(), checkedAt: 0 }, loading: jsUndefined() }
+
+struct Fetched {
+    data: Bytes
+    problem: string
+}
+
+func origin() string { return envGet("IWAPPD_DOWNLOAD_URL") != "" ? envGet("IWAPPD_DOWNLOAD_URL") : ORIGIN }
+
+func download(url: string, what: string) Fetched {
+    reply := fetchOnce(Json { url, method: "GET", headers: Json {}, maxBytes: LARGEST_ARCHIVE, timeoutMs: 120000 })
+    if !reply.present() { return Fetched { data: noBytes(), problem: "Fetching " + what + " from " + url + " failed" } }
+    status := reply.num("status")
+    return Fetched { data: fromBase64(reply.text("bodyBase64")), problem: status >= 200 && status < 300 ? "" : "Fetching " + what + " from " + url + " failed with HTTP " + status }
+}
+
+// Gives why it could not, or "".
+func refresh() string {
+    latest := download(origin() + "/latest", "the iwappd latest pointer")
+    if latest.problem != "" { return latest.problem }
+    hash := trim(latest.data.text())
+    // It decides the next address to fetch.
+    if !testPattern("^[0-9a-f]{64}$", "", hash) { return "The iwappd latest pointer is not a sha256 hex digest (got " + jsonValue(substring(hash, 0, 80)).encode() + ")" }
+    if hash == shelf.builds.hash {
+        shelf.builds.checkedAt = now()
+        return ""
+    }
+    url := origin() + "/" + hash
+    archive := download(url, "the iwappd archive")
+    if archive.problem != "" { return archive.problem }
+    unpacked := unxz(archive.data, LARGEST_UNPACKED)
+    if unpacked.problem != "" { return "The iwappd archive could not be read: " + unpacked.problem }
+    var x86 = noBytes()
+    var arm = noBytes()
+    base := (path: string) => substring(path, lastIndexOf(path, "/") + 1, len(path))
+    tar := readTar((path: string) => base(path) == X86 || base(path) == ARM, (path: string, content: Bytes) => {
+        if base(path) == X86 { x86 = content } else { arm = content }
+    })
+    _more := feedTar(tar, unpacked.data)
+    problem := endTar(tar)
+    if problem != "" { return "The iwappd archive could not be read: " + problem }
+    if !x86.present() || !arm.present() { return url + " is missing " + (!x86.present() ? X86 : ARM) }
+    shelf.builds = Builds { hash, x86: gzip(x86), arm: gzip(arm), checkedAt: now() }
+    return ""
+}
+
+// `arch` is "x86_64" or "aarch64".
+export func iwappdFor(arch: string) Program {
+    var problem = ""
+    if shelf.builds.hash == "" || now() - shelf.builds.checkedAt >= KEEP_MS {
+        if shelf.loading.present() { problem = call(shelf.loading.wait()).asText() } else {
+            done := jsDeferred()
+            shelf.loading = done
+            problem = refresh()
+            if problem != "" && shelf.builds.hash != "" {
+                // The build at hand still works.
+                eprintln("Refreshing the iwappd binaries failed; serving the cached build: " + problem)
+                shelf.builds.checkedAt = now()
+                problem = ""
+            }
+            shelf.loading = jsUndefined()
+            _told := sync(done.resolve(problem))
+        }
+    }
+    return Program { data: arch == "x86_64" ? shelf.builds.x86 : shelf.builds.arm, problem }
+}

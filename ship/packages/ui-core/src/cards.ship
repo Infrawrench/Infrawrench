@@ -1,0 +1,224 @@
+import { encodeUrlComponent } from "std/url"
+import { httpGet } from "std/http"
+import { jsonArrayItems, jsonField, jsonSet, jsonSubArray } from "std/json"
+import { compareText, map, sorted, unique } from "std/collections"
+import { dashboardApi } from "./dashboards"
+import { listDashboard } from "./desktop/dashboard"
+import { cloudBaseUrl, infrawrenchDbPath } from "./index"
+import { DashboardCardItem, DashboardRow } from "./models"
+import { unsignedValue } from "./numbers"
+
+func group(kind: string) number {
+    return kind == "resource" ? 0 : kind == "workflow" ? 1 : 2
+}
+
+export func sortDashboardCardsByGridX(cards: DashboardCardItem[]) DashboardCardItem[] {
+    // Older dashboards numbered each card type independently. Preserve those
+    // groups until a reorder writes a single sequence across all card types.
+    unified := unique(map(cards,(card: DashboardCardItem) => card.gridX)).length == cards.length
+    return sorted(cards,(a: DashboardCardItem,b: DashboardCardItem) => {
+        rank := group(a.kind)-group(b.kind)
+        if !unified && rank != 0 { return rank }
+        if a.gridX != b.gridX { return a.gridX-b.gridX }
+        return compareText(a.resourceId,b.resourceId)
+    })
+}
+
+export func isDefaultDashboard(dashboards: DashboardRow[], dashboardId: string) bool {
+    if dashboardId == "dashboard-home" {
+        return true
+    }
+    for d in dashboards {
+        if d.id == dashboardId && d.isDefault {
+            return true
+        }
+    }
+    return false
+}
+
+func attachBudgetChildren(budget: string, budgets: string[]) string {
+    var children = ""
+    id := jsonField(budget,"id")
+    for child in budgets {
+        if jsonField(child,"parentBudgetId") == id {
+            if children != "" { children = children + "," }
+            children = children + child
+        }
+    }
+    if children == "" { return budget }
+    return jsonSet(budget,"children","[" + children + "]")
+}
+
+export struct DashboardContents {
+    title: string
+    cards: DashboardCardItem[]
+    error: string
+}
+
+export func loadDashboardContents(activeOrgId: string, bearerToken: string, dashboardId: string) DashboardContents {
+    var out: DashboardCardItem[] = []
+    if dashboardId == "" || (activeOrgId != "" && bearerToken == "") { return DashboardContents { title: "", cards: out, error: "Select a dashboard and sign in to continue." } }
+    cloud := activeOrgId != ""
+    raw := cloud ? httpGet(dashboardApi(activeOrgId) + "/" + encodeUrlComponent(dashboardId),bearerToken) : listDashboard(infrawrenchDbPath(),dashboardId)
+    if raw != "" {
+        widgets := jsonSubArray(raw,"widgets")
+        var needsBudgets = false
+        var needsReports = false
+        for widget in widgets {
+            if jsonField(widget,"kind") == "cost_report" { needsReports = true }
+            if jsonField(widget,"kind") == "budget" { needsBudgets = true }
+        }
+        var reports: string[] = []
+        if cloud && needsReports {
+            reports = jsonArrayItems(httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/cost-reports",bearerToken))
+        }
+        var budgetRows: string[] = []
+        if cloud && needsBudgets {
+            budgetRows = jsonArrayItems(httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/budgets",bearerToken))
+        }
+        for p in jsonSubArray(raw, "pins") {
+            rid := jsonField(p, "resourceId")
+            pid := jsonField(p, "pinId")
+            dn := jsonField(p, "displayName")
+            pl := jsonField(p, "pluginId")
+            rt := jsonField(p, "resourceTypeId")
+            aid := jsonField(p, "accountId")
+            gx := unsignedValue(jsonField(p, "gridX"), 0)
+            out.push(DashboardCardItem {
+                id: pid == "" ? rid : pid,
+                kind: "resource",
+                title: dn == "" ? rid : dn,
+                subtitle: pl == "" ? "Pinned resource" : pl + " · " + rt,
+                detail: cloud ? rid : jsonField(p,"fields"),
+                accountId: aid,
+                resourceId: rid,
+                gridX: gx,
+                gridW: 1, gridH: 1, config: "",
+                pluginId: pl, graphId: "",
+            })
+        }
+        for w in jsonSubArray(raw, "workflowPins") {
+            wid := jsonField(w, "workflowId")
+            nm := jsonField(w, "name")
+            gx := unsignedValue(jsonField(w, "gridX"), 0)
+            out.push(DashboardCardItem {
+                id: "wf-" + wid,
+                kind: "workflow",
+                title: nm == "" ? "Workflow" : nm,
+                subtitle: "Workflow",
+                detail: w,
+                accountId: "",
+                resourceId: wid,
+                gridX: gx,
+                gridW: 1, gridH: 1, config: "",
+                pluginId: "", graphId: "",
+            })
+        }
+        for widget in widgets {
+            id := jsonField(widget,"id")
+            kind := jsonField(widget,"kind")
+            config := jsonField(widget,"config")
+            var title = jsonField(widget,"title")
+            var detail = jsonField(config,"markdown")
+            if kind == "cost_report" {
+                for report in reports {
+                    if jsonField(report,"id") == jsonField(config,"reportId") {
+                        detail = jsonField(report,"config")
+                        title = jsonField(report,"name")
+                    }
+                }
+            }
+            if kind == "budget" {
+                detail = ""
+                for budget in budgetRows {
+                    if jsonField(budget,"id") == jsonField(config,"budgetId") {
+                        detail = attachBudgetChildren(budget,budgetRows)
+                        title = jsonField(budget,"name")
+                    }
+                }
+            }
+            out.push(DashboardCardItem {
+                id: "wg-" + id, kind: kind, title: title, subtitle: kind,
+                detail: detail, accountId: "", resourceId: id, config: config,
+                gridX: unsignedValue(jsonField(widget,"gridX"),0),
+                gridW: unsignedValue(jsonField(widget,"gridW"),1),
+                gridH: unsignedValue(jsonField(widget,"gridH"),1),
+                pluginId: "", graphId: jsonField(config,"graphId"),
+            })
+        }
+        return DashboardContents {
+            title: jsonField(jsonField(raw,"dashboard"),"name"),
+            cards: sortDashboardCardsByGridX(out),
+            error: jsonField(raw,"error"),
+        }
+    }
+    return DashboardContents { title: "", cards: out, error: "Could not load the dashboard." }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { reversed } from "std/collections"
+    import { moveDashboardCard } from "./dashboards"
+
+    func makeCard(id: string, kind: string, gridX: number, gridW: number) DashboardCardItem {
+        prefix := kind == "resource" ? "pin-" : kind == "workflow" ? "wf-" : "wg-"
+        return DashboardCardItem {
+            id: prefix + id,
+            kind,
+            title: "Card " + id,
+            subtitle: kind,
+            detail: "Details for " + id,
+            accountId: "demo",
+            resourceId: id,
+            gridX,
+            gridW,
+            gridH: 1,
+            config: "{}",
+            pluginId: "sample",
+            graphId: "",
+        }
+    }
+
+    func refKey(item: DashboardCardItem) string {
+        refKind := item.kind == "resource" || item.kind == "workflow" ? item.kind : "widget"
+        return refKind + ":" + item.resourceId + "@" + item.gridX
+    }
+
+    [test]
+    func historical_per_kind_positions_and_globally_ordered_mixed_dashboards() {
+        cards := [
+            makeCard("one", "resource", 0, 1),
+            makeCard("two", "workflow", 1, 1),
+            makeCard("three", "cost_graph", 2, 2),
+            makeCard("four", "budget", 3, 1),
+        ]
+        legacy := [
+            makeCard("x", "workflow", 1, 1),
+            makeCard("w", "budget", 1, 1),
+            makeCard("t", "cost_graph", 1, 1),
+            makeCard("z", "resource", 2, 1),
+            makeCard("m", "workflow", 0, 1),
+            makeCard("b", "resource", 0, 1),
+        ]
+        expectedLegacy := [
+            "resource:b@0",
+            "resource:z@2",
+            "workflow:m@0",
+            "workflow:x@1",
+            "widget:t@1",
+            "widget:w@1",
+        ]
+        assertEq(map(sortDashboardCardsByGridX(legacy), (item: DashboardCardItem) => refKey(item)), expectedLegacy)
+        assertEq(map(sortDashboardCardsByGridX(reversed(legacy)), (item: DashboardCardItem) => refKey(item)), expectedLegacy)
+        assertEq(
+            map(sortDashboardCardsByGridX(reversed(cards)), (item: DashboardCardItem) => refKey(item)),
+            ["resource:one@0", "workflow:two@1", "widget:three@2", "widget:four@3"],
+        )
+        moved := moveDashboardCard(cards, cards[3].id, cards[0].id)
+        assertEq(
+            map(sortDashboardCardsByGridX(moved), (item: DashboardCardItem) => refKey(item)),
+            ["widget:four@0", "resource:one@1", "workflow:two@2", "widget:three@3"],
+        )
+    }
+}

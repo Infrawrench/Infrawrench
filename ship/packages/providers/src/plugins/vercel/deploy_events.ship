@@ -1,0 +1,69 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func mapDeployStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "ready" { return "success" }
+    if s == "error" { return "failure" }
+    if s == "canceled" { return "canceled" }
+    return "in_progress"
+}
+
+export func vercelDeployTargetOf(resource: Json) Json {
+    projectId := readField(resource, "projectId")
+    if projectId == "" { return jsonValue(null) }
+    return Json {
+        resourceTypeId: "vercel-project",
+        externalId: projectId
+    }
+}
+
+export func vercelToDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    var at = deployTime(fields.get("readyAt"))
+    if at == "" {
+        at = deployTime(fields.get("createdAt"))
+    }
+    if at == "" { return jsonValue(null) }
+
+    var name = target.kind() == "object" ? readField(target, "name") : ""
+    if name == "" { name = readField(resource, "name") }
+    if name == "" { name = resource.text("displayName") }
+
+    envVal := readField(resource, "target")
+    environment := envVal != "" ? envVal : "preview"
+    repoStr := target.kind() == "object" ? readField(target, "gitRepo") : ""
+    shaStr := readField(resource, "gitCommitSha")
+    inspUrl := readField(resource, "inspectorUrl")
+    depUrl := readField(resource, "url")
+    urlStr := inspUrl != "" ? inspUrl : depUrl
+
+    return Json {
+        kind: "deployment",
+        name,
+        environment,
+        repository: repoStr != "" ? jsonValue(repoStr) : jsonValue(null),
+        commitSha: shaStr != "" ? jsonValue(shaStr) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status: mapDeployStatus(readField(resource, "state")),
+        isRollback: false,
+        url: urlStr != "" ? jsonValue(urlStr) : jsonValue(null)
+    }
+}
+
+export func vercelDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["vercel-deployment"]
+    }
+}

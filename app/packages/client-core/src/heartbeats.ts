@@ -293,12 +293,19 @@ export function heartbeatPingUrls(pingUrl: string): Record<HeartbeatPingKind, st
  */
 export function heartbeatCurlSnippet(pingUrl: string, command = "./your-job.sh"): string {
   const urls = heartbeatPingUrls(pingUrl);
+  // This text is pasted into a POSIX shell. Keep a URL one literal argument
+  // even if it contains quotes or shell metacharacters, and disable curl's
+  // range expansion. Only the caller-supplied job command is shell code.
+  const ping = (url: string) =>
+    "curl -gfsS -m 10 --retry 3 -o /dev/null --proto '=http,https' -- '" +
+    url.replaceAll("'", "'\\''") +
+    "'";
   return [
-    `curl -fsS -m 10 --retry 3 -o /dev/null ${urls.start}`,
+    ping(urls.start),
     `if ${command}; then`,
-    `  curl -fsS -m 10 --retry 3 -o /dev/null ${urls.success}`,
+    `  ${ping(urls.success)}`,
     "else",
-    `  curl -fsS -m 10 --retry 3 -o /dev/null ${urls.fail}`,
+    `  ${ping(urls.fail)}`,
     "fi",
   ].join("\n");
 }

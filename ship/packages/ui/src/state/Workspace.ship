@@ -1,0 +1,110 @@
+import { initI18n } from "@infrawrench/ship-ui-core/i18n"
+import { loadSavedLocale, loadSavedOrgId, loadSavedOrgName } from "@infrawrench/ship-ui-core/profile"
+import { loadAllResources, loadMetricPings } from "@infrawrench/ship-ui-core/resources"
+import { initializeLocalWorkspace } from "@infrawrench/ship-ui-core"
+import { DesktopLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+import { readAddress } from "@infrawrench/ship-ui-core/addresses"
+import { currentPath, matchPath, replacePath } from "std/router"
+import { loadLocalAccounts } from "@infrawrench/ship-ui-core/accounts"
+import { loadLocalDashboards } from "@infrawrench/ship-ui-core/dashboards"
+import { MetricPingRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { initialWorkspaceTabs, loadRecentTabs } from "@infrawrench/ship-ui-core/navigation"
+import { checkShellInstalled } from "@infrawrench/ship-ui-core/session"
+import { AccountState } from "./AccountState"
+import { returnMessage, withoutReturnResult } from "./returnResult"
+import { AiState } from "./AiState"
+import { AllocationState } from "./AllocationState"
+import { ChatState } from "./ChatState"
+import { CostsState } from "./CostsState"
+import { CurrencyState } from "./CurrencyState"
+import { DashboardState } from "./DashboardState"
+import { DialogState } from "./DialogState"
+import { InboxState } from "./InboxState"
+import { IssuesState } from "./IssuesState"
+import { NavState } from "./NavState"
+import { NoticeState } from "./NoticeState"
+import { OauthState } from "./OauthState"
+import { PaletteState } from "./PaletteState"
+import { ProfileState } from "./ProfileState"
+import { SecretsState } from "./SecretsState"
+import { SessionState } from "./SessionState"
+import { SettingsState } from "./SettingsState"
+import { StarsState } from "./StarsState"
+import { TeamState } from "./TeamState"
+import { ToolsState } from "./ToolsState"
+import { WidgetsState } from "./WidgetsState"
+import { WorkflowState } from "./WorkflowState"
+
+// A window owns these handles. Callbacks share the handle, while every
+// view tracks the fields it reads, including reads through nested stores.
+export struct Workspace {
+    readonly desktop: bool
+    readonly initialOrg: string
+    readonly resources: ResourceRow[]
+    readonly pings: MetricPingRow[]
+    readonly session: SessionState
+    readonly nav: NavState
+    readonly palette: PaletteState = PaletteState {}
+    readonly stars: StarsState = StarsState {}
+    readonly dashboard: DashboardState
+    readonly widgets: WidgetsState = WidgetsState {}
+    readonly account: AccountState
+    readonly oauth: OauthState = OauthState {}
+    readonly profile: ProfileState = ProfileState {}
+    readonly settings: SettingsState = SettingsState {}
+    readonly team: TeamState = TeamState {}
+    readonly allocation: AllocationState = AllocationState {}
+    readonly currency: CurrencyState = CurrencyState {}
+    readonly ai: AiState = AiState {}
+    readonly issues: IssuesState = IssuesState {}
+    readonly costs: CostsState = CostsState {}
+    readonly chat: ChatState = ChatState {}
+    readonly workflow: WorkflowState = WorkflowState {}
+    readonly inbox: InboxState = InboxState {}
+    readonly secrets: SecretsState = SecretsState {}
+    readonly tools: ToolsState = ToolsState {}
+    readonly dialog: DialogState = DialogState {}
+    readonly notices: NoticeState = NoticeState {}
+}
+
+export func createWorkspace(isDesktop: bool, login: DesktopLogin) Workspace {
+    initialTok := login.handle
+    savedOrgId := initialTok != "" ? loadSavedOrgId() : ""
+    savedOrgName := savedOrgId != "" ? loadSavedOrgName() : "Local"
+    savedLocale := loadSavedLocale()
+    if isDesktop && savedOrgId == "" { initializeLocalWorkspace() }
+    initI18n(savedLocale)
+    allResources := loadAllResources()
+    metricPings := loadMetricPings()
+    arrived := currentPath()
+    entry := withoutReturnResult(arrived)
+    if entry != arrived { replacePath(entry) }
+    linked := readAddress(entry)
+    route := linked.orgId == "" ? entry : replacePath(linked.path)
+    recentScope := savedOrgId == "" ? "local" : ""
+    return Workspace {
+        desktop: isDesktop, initialOrg: savedOrgId, resources: allResources, pings: metricPings,
+        session: SessionState {
+            entry, entryOrg: linked.orgId,
+            orgId: savedOrgId,
+            orgName: savedOrgName,
+            token: initialTok, login,
+            locale: savedLocale,
+            shellInstalled: !isDesktop || checkShellInstalled(),
+            restoreBrowser: !isDesktop
+        },
+        nav: NavState {
+            route: route, toast: returnMessage(arrived),
+            tabs: initialWorkspaceTabs(matchPath("/moment",route) ? "/changes" : route),
+            recentScope: recentScope,
+            recentTabs: loadRecentTabs(recentScope)
+        },
+        dashboard: DashboardState {
+            rows: savedOrgId == "" ? loadLocalDashboards() : []
+        },
+        account: AccountState {
+            rows: savedOrgId == "" ? loadLocalAccounts() : [],
+            scope: savedOrgId
+        },
+    }
+}

@@ -1,0 +1,278 @@
+import { readJson, indexBy } from "std/json"
+import { concat, reversed } from "std/collections"
+import { formatNumericDateTime } from "std/time"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { orgRequest } from "../organization"
+import { textOr, externalLink } from "../records"
+
+export func trackerLabel(tracker: string) string {
+    names := Json { jira: "Jira", linear: "Linear", github: "GitHub" }
+    return names.text(tracker)
+}
+
+export func trackerPath(tracker: string) string {
+    if tracker == "github" { return "/github-issues" }
+    if tracker == "jira" || tracker == "linear" { return "/" + tracker }
+    return ""
+}
+
+export func filingPermissions(grants: string[]) Json {
+    var access = Json {}
+    for name in ["jira","linear","github"] {
+        permission := name == "github" ? "github-issues" : name
+        if hasOrgPermission(grants,permission + ":read") {
+            access = access.set(name,hasOrgPermission(grants,permission + ":write"))
+        }
+    }
+    return access
+}
+
+func sourceKey(row: Json) string {
+    return row.text("sourceKind") + ":" + row.text("sourceId")
+}
+
+export func badge(tracker: string, row: Json) Json {
+    label := tracker == "github" ? "#" + row.text("issueNumber") : tracker == "jira" ? row.text("issueKey") : row.text("issueIdentifier")
+    target := (tracker == "github" ? row.text("repo") : "") + label
+    category := row.text("statusCategory")
+    defaults := Json { todo: "To do", in_progress: "In progress", done: "Done", canceled: "Canceled" }
+    style := Json { todo: "bg-on-surface-faint", in_progress: "bg-info", done: "bg-success", canceled: "bg-on-surface-faint opacity-50" }
+    assigned := row.text("assignee") == "" ? "Unassigned" : "Assigned to " + row.text("assignee")
+    date := row.text("issueUpdatedAt")
+    return Json {
+        key: sourceKey(row), label, title: "Filed in " + trackerLabel(tracker) + " as " + target,
+        url: externalLink(row.text("issueUrl")), active: tracker != "github" || row.text("state") == "open",
+        status: textOr(row.text("status"),defaults.text(category)),
+        tone: textOr(style.text(category),"bg-on-surface-faint"),
+        pullNumber: row.text("pullRequestNumber"), pullUrl: externalLink(row.text("pullRequestUrl")),
+        hint: date == "" ? assigned : assigned + " · Updated " + formatNumericDateTime(date),
+    }
+}
+
+export func trackerState(tracker: string, writable: bool, config: Json, links: Json[]) Json {
+    status := tracker == "github" ? config : config.get("integration")
+    connected := tracker == "github" ? status.get("settings").flag("enabled") : status.present()
+    var closed: Json[] = []
+    var active: Json[] = []
+    // The API orders links newest-first. indexBy keeps the last entry, so a
+    // still-open GitHub issue wins even if a newer closed issue also exists.
+    for link in reversed(links) {
+        if link.text("sourceKind") == "" || link.text("sourceId") == "" { continue }
+        item := badge(tracker,link)
+        if item.flag("active") { active.push(item) } else { closed.push(item) }
+    }
+    return Json {
+        available: writable && connected, status, links: indexBy(concat(closed,active),"key"),
+        allowPullRequests: writable && tracker == "github" && status.get("settings").flag("pullRequestsEnabled"),
+    }
+}
+
+export func loadTracker(org: string, token: string, tracker: string, writable: bool) Json {
+    path := trackerPath(tracker)
+    if path == "" || org == "" || token == "" { return Json {} }
+    config := readJson(orgRequest(org,token,"GET",path,""))
+    links := readJson(orgRequest(org,token,"GET",path + "/links",""))
+    return trackerState(tracker,writable,config,links.list())
+}
+
+export func recordIssue(state: Json, tracker: string, link: Json) Json {
+    account := state.get(tracker)
+    if !account.flag("available") || link.text("sourceKind") == "" || link.text("sourceId") == "" { return state }
+    links := account.get("links").set(sourceKey(link),badge(tracker,link))
+    return state.set(tracker,account.set("links",links))
+}
+
+export func filingOptions(state: Json, finding: Json) Json {
+    var badges: Json[] = []
+    var trackers: string[] = []
+    if finding.text("sourceKind") == "" || finding.text("sourceId") == "" { return Json { badges, trackers, label: "" } }
+    var filed = false
+    for tracker in ["jira","linear","github"] {
+        account := state.get(tracker)
+        existing := account.get("links").get(sourceKey(finding))
+        if existing.present() {
+            badges.push(existing)
+            if existing.flag("active") { filed = true }
+        }
+        if account.flag("available") { trackers.push(tracker) }
+    }
+    if filed { trackers = [] }
+    label := trackers.length == 0 ? "" : trackers.length > 1 ? "File an issue" : "File in " + trackerLabel(trackers[0])
+    return Json { badges, trackers, label }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { postureIssue } from "./draft"
+
+    func sampleFinding() Json {
+        return postureIssue(Json {
+            resourceId: "bucket-1",
+            ruleId: "public",
+            title: "Public bucket",
+            displayName: "Assets",
+            reason: "Public read",
+            label: "Critical",
+            category: "public-exposure",
+            externalId: null
+        })
+    }
+
+    func sampleGithubConfig() Json {
+        return Json {
+            settings: Json { enabled: true, pullRequestsEnabled: false },
+            installations: [
+                Json { installationId: 17, accountLogin: "example", issues: "write", checked: true },
+                Json {
+                    installationId: 18,
+                    accountLogin: "review",
+                    issues: "read",
+                    checked: true,
+                    manageUrl: "https://example.invalid/permissions"
+                }
+            ]
+        }
+    }
+
+    func sampleJiraConfig() Json {
+        return Json {
+            integration: Json {
+                siteUrl: "https://example.invalid",
+                defaultProjectKey: "OPS",
+                defaultIssueTypeId: "bug"
+            }
+        }
+    }
+
+    func sampleLinearConfig() Json {
+        return Json { integration: Json { defaultTeamId: null } }
+    }
+
+    func sampleGithubLink() Json {
+        return Json {
+            sourceId: "bucket-1:public",
+            sourceKind: "posture_finding",
+            id: "github-link",
+            fingerprint: "finding",
+            installationId: 17,
+            autoFiled: false,
+            pullRequestNumber: null,
+            pullRequestUrl: null,
+            createdByUserId: null,
+            createdAt: "2026-01-01T00:00:00Z",
+            resolvedAt: null,
+            issueUrl: "https://example.invalid/issues/72",
+            issueNumber: 72,
+            repo: "example/checkout",
+            state: "open"
+        }
+    }
+
+    [test]
+    func separates_reading_from_filing_and_clears_inaccessible_trackers() {
+        var emptyGrants: string[] = []
+        assert(filingPermissions(emptyGrants).equivalent(Json {}))
+        assert(filingPermissions(["\"jira:write\"", "\"github-issues:read\"", "\"linear:*\""]).equivalent(Json {
+            github: false,
+            linear: true
+        }))
+        assert(filingPermissions(["\"*\""]).equivalent(Json {
+            github: true,
+            linear: true,
+            jira: true
+        }))
+
+        finding := sampleFinding()
+        readOnlyWithLink := Json { github: trackerState("github", false, sampleGithubConfig(), [sampleGithubLink()]) }
+        view := filingOptions(readOnlyWithLink, finding)
+        assertEq(view.rows("trackers").length, 0)
+        assertEq(view.rows("badges")[0].text("label"), "#72")
+
+        var noLinks: Json[] = []
+        readOnlyEmpty := Json { github: trackerState("github", false, sampleGithubConfig(), noLinks) }
+        assertEq(filingOptions(readOnlyEmpty, finding).text("label"), "")
+    }
+
+    [test]
+    func open_github_links_take_precedence_and_closed_only_can_be_filed_again() {
+        finding := sampleFinding()
+        cfg := sampleGithubConfig()
+        baseLink := sampleGithubLink()
+        closedLink := baseLink.merge(Json { issueNumber: 74, state: "closed", statusCategory: "done" })
+        olderClosed := closedLink.set("issueNumber", 70)
+        openLink := baseLink.set("issueNumber", 73)
+
+        // Open links beat closed links; among the same state, the newest (first) wins.
+        orderings := [
+            Json { links: [closedLink, openLink, baseLink], expectedBadge: "#73", expectedLabel: "" },
+            Json { links: [openLink, closedLink], expectedBadge: "#73", expectedLabel: "" },
+            Json { links: [closedLink, olderClosed], expectedBadge: "#74", expectedLabel: "File in GitHub" },
+            Json { links: [baseLink, openLink], expectedBadge: "#72", expectedLabel: "" }
+        ]
+        for entry in orderings {
+            selected := filingOptions(Json { github: trackerState("github", true, cfg, entry.rows("links")) }, finding)
+            var labels: string[] = []
+            for item in selected.rows("badges") {
+                labels.push(item.text("label"))
+            }
+            assertEq(labels, [entry.text("expectedBadge")])
+            assertEq(selected.text("label"), entry.text("expectedLabel"))
+        }
+
+        prior := Json { github: trackerState("github", true, cfg, [closedLink, olderClosed]) }
+        view := filingOptions(prior, finding)
+        assertEq(view.text("label"), "File in GitHub")
+        assertEq(view.rows("badges").length, 1)
+        assertEq(view.rows("badges")[0].text("label"), "#74")
+        assertEq(view.rows("badges")[0].text("status"), "Done")
+
+        nextState := recordIssue(prior, "github", baseLink.set("issueNumber", 75))
+        afterFiling := filingOptions(nextState, finding)
+        assertEq(afterFiling.text("label"), "")
+        assertEq(afterFiling.rows("badges").length, 1)
+        assertEq(afterFiling.rows("badges")[0].text("label"), "#75")
+        assertEq(afterFiling.rows("badges")[0].flag("active"), true)
+
+        unrelated := Json { github: trackerState("github", true, cfg, [baseLink.set("sourceId", "other")]) }
+        assertEq(filingOptions(unrelated, finding).rows("badges").length, 0)
+    }
+
+    [test]
+    func one_tracker_opens_own_form_and_filed_issue_hides_all_create_controls() {
+        finding := sampleFinding()
+        var noLinks: Json[] = []
+        jira := trackerState("jira", true, sampleJiraConfig(), noLinks)
+        linear := trackerState("linear", true, sampleLinearConfig(), noLinks)
+
+        assertEq(filingOptions(Json { jira }, finding).text("label"), "File in Jira")
+        assertEq(filingOptions(Json { linear }, finding).text("label"), "File in Linear")
+        assertEq(filingOptions(Json { jira, linear }, finding).text("label"), "File an issue")
+
+        ticket := Json {
+            sourceId: "bucket-1:public",
+            sourceKind: "posture_finding",
+            issueKey: "OPS-1",
+            status: "",
+            statusCategory: "todo",
+            assignee: "Alex"
+        }
+        combined := Json {
+            jira: trackerState("jira", false, sampleJiraConfig(), [ticket]),
+            linear,
+            github: trackerState("github", true, sampleGithubConfig(), [sampleGithubLink()])
+        }
+        opts := filingOptions(combined, finding)
+        assertEq(opts.text("label"), "")
+        assertEq(opts.rows("trackers").length, 0)
+        assertEq(opts.rows("badges").length, 2)
+        assertEq(opts.rows("badges")[0].text("label"), "OPS-1")
+        assertEq(opts.rows("badges")[0].text("status"), "To do")
+        assertEq(opts.rows("badges")[0].text("hint"), "Assigned to Alex")
+        assertEq(opts.rows("badges")[1].text("label"), "#72")
+        assertEq(opts.rows("badges")[1].text("status"), "")
+
+        missing := filingOptions(Json { jira }, postureIssue(Json { ruleId: "missing-resource" }))
+        assert(missing.equivalent(Json { label: "", trackers: [], badges: [] }))
+    }
+}

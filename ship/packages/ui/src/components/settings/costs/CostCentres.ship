@@ -1,0 +1,233 @@
+import { indexBy } from "std/json"
+import { trim } from "std/str"
+import { compactInput, Alert } from "./controls"
+import { primary } from "../styles"
+import { parentProblem, centreInput, centreRemoval } from "./centres"
+
+func ParentPicker(label: string, id: string, value: string, rows: Json[], byId: Json, busy: bool, change: (parent: string) => void) {
+    return (
+        <select ariaLabel={label} id={"cost-parent-" + id} value={value} disabled={busy}
+            class={compactInput() + (id == "" ? " min-w-[100px]" : " max-w-44")}
+            onChange={(next: string) => {
+                if next != value && !busy && parentProblem(byId,id,next) == "" { change(next) }
+            }}>
+            <option value="">Top level</option>
+            {rows.map((row) => row.text("id") != id ? (
+                <option value={row.text("id")} disabled={parentProblem(byId,id,row.text("id")) != ""} title={parentProblem(byId,id,row.text("id"))}>{row.text("path")}</option>
+            ) : null)}
+        </select>
+    )
+}
+
+export func CostCentres(page: Json, manage: () => void, onAction: (job: Json) => void) {
+    var scope = ""
+    var adding = ""
+    var parent = ""
+    var editing = ""
+    var name = ""
+    var done = ""
+    if scope != page.text("scope") {
+        scope = page.text("scope")
+        adding = ""; parent = ""; editing = ""; name = ""; done = ""
+    }
+    saved := page.get("saved")
+    if done != saved.text("ticket") {
+        done = saved.text("ticket")
+        if saved.text("action") == "add" { adding = "" }
+        if saved.text("action") == "rename" || saved.text("id") == editing { editing = "" }
+    }
+    rows := page.rows("items")
+    byId := indexBy(rows,"id")
+    if parent != "" && page.flag("loaded") && !byId.get(parent).present() { parent = "" }
+    writable := page.flag("write")
+    busy := page.text("pending") != ""
+    canAdd := !busy && trim(adding) != "" && parentProblem(byId,"",parent) == ""
+    rename := (row: Json) => {
+        if busy || editing != row.text("id") { return }
+        if trim(name) == "" || trim(name) == row.text("name") { editing = ""; return }
+        onAction(centreInput(rows,"rename",editing,name,""))
+    }
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <div class="flex flex-col">
+                <h1 class="text-xl font-semibold">Cost Centres</h1>
+                <p class="mt-1 text-sm text-on-surface-muted whitespace-normal">The tree spend is allocated to for showback. Centres nest up to 4 levels deep, and a centre’s total includes its subtree.</p>
+                <div class="flex flex-wrap items-center mt-2 text-sm text-on-surface-muted">
+                    <span class="mr-1 whitespace-normal">Each cost row is allocated to one centre by the</span>
+                    <button class="mr-1 text-info hover:text-info-strong underline" onClick={() => { manage() }}>allocation rules</button>
+                    <span class="mr-1 whitespace-normal">on the Tag Policy page. Unmatched spend reports as</span>
+                    <span>“Unallocated”.</span>
+                </div>
+            </div>
+            <Alert page={page} onAction={onAction} />
+            {page.flag("loaded") ? (
+                <div class="flex flex-col gap-6">
+                    <div class="border border-border rounded-xl flex flex-col">
+                        {rows.length == 0 ? (
+                            <p class="px-4 py-3 text-sm text-on-surface-muted whitespace-normal">No cost centres yet. Add one below, then map spend onto it with an allocation rule.</p>
+                        ) : rows.map((row,i) => (
+                            <div class={"flex items-center gap-3 px-4 py-2" + (i == 0 ? "" : " border-t border-border/50")}>
+                                <div class={"flex-1 min-w-0 flex items-center gap-2 " + (row.num("depth") == 0 ? "" : row.num("depth") == 1 ? "pl-5" : row.num("depth") == 2 ? "pl-10" : "pl-15")}>
+                                    {row.num("depth") > 0 ? <span class="text-xs text-on-surface-muted">└</span> : null}
+                                    {editing == row.text("id") && writable ? (
+                                        <input id={"cost-rename-" + editing} autoFocus value={name} readOnly={busy} maxLength={120} ariaLabel={"Rename " + row.text("name")}
+                                            class={compactInput() + " w-[178px] shrink-0"} onInput={(v) => { name = v }} onSubmit={() => { rename(row) }}
+                                            onKeyDown={(key: string) => { if key == "escape" { editing = "" } }}
+                                            onBlur={() => { rename(row) }} />
+                                    ) : <span class="truncate text-sm text-on-surface-secondary">{row.text("name")}</span>}
+                                    <span class="text-xs text-on-surface-muted shrink-0">{row.text("label")}</span>
+                                </div>
+                                {writable ? (
+                                    <div class="flex items-center gap-2 shrink-0">
+                                        <ParentPicker label={"Move " + row.text("name")} id={row.text("id")} value={row.text("parentId")} rows={rows} byId={byId} busy={busy}
+                                            change={(v: string) => { onAction(centreInput(rows,"move",row.text("id"),"",v)) }} />
+                                        <button disabled={busy} class="text-xs text-on-surface-muted hover:text-on-surface-secondary disabled:opacity-40"
+                                            onClick={() => { editing = row.text("id"); name = row.text("name") }}>Rename</button>
+                                        <button disabled={busy} class="text-xs text-danger hover:text-danger-strong disabled:opacity-40"
+                                            onClick={() => { onAction(Json { action: "delete", row, question: centreRemoval(rows,row) }) }}>Delete</button>
+                                    </div>
+                                ) : null}
+                            </div>
+                        ))}
+                    </div>
+                    {writable ? (
+                        <div class="border border-border rounded-xl p-4 flex flex-col gap-3 bg-surface-raised/50">
+                            <span class="text-sm font-semibold">Add a cost centre</span>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <input id="cost-centre-name" ariaLabel="Cost centre name" value={adding} placeholder="e.g. Platform" maxLength={120} readOnly={busy}
+                                    class={compactInput() + " w-[178px]"} onInput={(v) => { adding = v }}
+                                    onSubmit={() => { if canAdd { onAction(centreInput(rows,"add","",adding,parent)) } }} />
+                                <span class="text-sm text-on-surface-muted">under</span>
+                                <ParentPicker label="Parent cost centre" id="" value={parent} rows={rows} byId={byId} busy={busy} change={(v: string) => { parent = v }} />
+                                <button class={primary()} disabled={!canAdd} onClick={() => { if canAdd { onAction(centreInput(rows,"add","",adding,parent)) } }}>Add</button>
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml, controlHtml, controlClick, controlInput, controlChange, controlBlur } from "std/testing"
+    import { BillingRules } from "./BillingRules"
+    import { VirtualTags } from "./VirtualTags"
+    import { CostExports } from "./CostExports"
+    import { CustomSources } from "./CustomSources"
+
+    [test]
+    func read_only_cost_settings_hide_authoring_controls_and_show_retryable_read_failures() {
+        emptyPage := Json { scope: "fixture", loaded: true, items: [] }
+        createPage := emptyPage.set("write", true)
+        failedPage := Json { scope: "fixture", error: "Read failed" }
+        noop := () => {}
+        ignoreAction := (_job: Json) => {}
+
+        controls := ["Cost centre name", "Rule name", "New virtual tag", "New export", "Source name"]
+        blanks := [
+            "No cost centres yet.",
+            "No billing rules.",
+            "No virtual tags yet.",
+            "No exports yet.",
+            "No custom cost sources yet.",
+        ]
+        pages := [emptyPage, createPage, failedPage]
+
+        var si = 0
+        for si < controls.length {
+            var rendered: string[] = []
+            for p in pages {
+                if si == 0 {
+                    rendered.push(renderHtml(CostCentres(p, noop, ignoreAction)))
+                } else if si == 1 {
+                    rendered.push(renderHtml(BillingRules("", "", p, noop, ignoreAction)))
+                } else if si == 2 {
+                    rendered.push(renderHtml(VirtualTags(p, false, ignoreAction)))
+                } else if si == 3 {
+                    rendered.push(renderHtml(CostExports(p, ignoreAction)))
+                } else {
+                    rendered.push(renderHtml(CustomSources("", "", p, ignoreAction)))
+                }
+            }
+            assertContains(rendered[0], blanks[si])
+            assert(!contains(rendered[0], controls[si]))
+            assertContains(rendered[1], controls[si])
+            assertContains(rendered[2], "Read failed")
+            assertContains(rendered[2], "Retry")
+            assert(!contains(rendered[2], blanks[si]))
+            si = si + 1
+        }
+    }
+
+    [test]
+    func cost_centre_can_be_added_and_blank_names_never_dispatch() {
+        createPage := Json { scope: "fixture", loaded: true, write: true, items: [] }
+        var jobs: Json[] = []
+        page := CostCentres(createPage, () => {}, (job: Json) => { jobs.push(job) })
+
+        controlInput(page, "Cost centre name", "   ")
+        assertContains(controlHtml(page, "Add"), " disabled")
+        controlClick(page, "Add")
+        assertEq(jobs.length, 0)
+
+        controlInput(page, "Cost centre name", " Platform ")
+        addHtml := controlHtml(page, "Add")
+        assert(!contains(addHtml, " disabled>") && !contains(addHtml, " disabled "))
+        controlClick(page, "Add")
+        assertEq(jobs.length, 1)
+        assertEq(jobs[0].text("method"), "POST")
+        assertEq(jobs[0].text("action"), "add")
+        assertEq(jobs[0].text("id"), "")
+        assertEq(jobs[0].get("body").text("name"), "Platform")
+        assert(!jobs[0].get("body").get("parentId").present())
+    }
+
+    [test]
+    func renaming_and_moving_nested_cost_centre_preserves_parent_and_cancels_blank_blur() {
+        var jobs: Json[] = []
+        page := CostCentres(
+            Json {
+                scope: "fixture",
+                loaded: true,
+                write: true,
+                items: [
+                    Json { id: "team", name: "Platform", description: "Ops", parentId: "dept", depth: 1, height: 1 },
+                    Json { id: "dept", name: "Engineering", parentId: null, depth: 0, height: 2 },
+                ],
+            },
+            () => {},
+            (job: Json) => { jobs.push(job) },
+        )
+
+        controlClick(page, "Rename")
+        controlInput(page, "Rename Platform", "   ")
+        controlBlur(page, "Rename Platform")
+        assertEq(jobs.length, 0)
+        assert(!contains(renderHtml(page), "Rename Platform"))
+
+        controlClick(page, "Rename")
+        controlInput(page, "Rename Platform", "  Infrastructure ")
+        controlBlur(page, "Rename Platform")
+        assertEq(jobs.length, 1)
+        assertEq(jobs[0].text("action"), "rename")
+        assertEq(jobs[0].text("method"), "PUT")
+        assertEq(jobs[0].text("id"), "team")
+        assertEq(jobs[0].get("body").text("name"), "Infrastructure")
+        assertEq(jobs[0].get("body").text("description"), "Ops")
+
+        controlChange(page, "Move Engineering", "team")
+        assertEq(jobs.length, 1)
+
+        controlChange(page, "Move Platform", "")
+        assertEq(jobs.length, 2)
+        assertEq(jobs[1].text("action"), "move")
+        assertEq(jobs[1].text("method"), "PUT")
+        assertEq(jobs[1].text("id"), "team")
+        assertEq(jobs[1].get("body").text("name"), "Platform")
+        assertEq(jobs[1].get("body").text("description"), "Ops")
+        assert(!jobs[1].get("body").get("parentId").present())
+    }
+}
